@@ -296,9 +296,13 @@ func (s *server) check(dir string) {
 
 	byFile := make(map[string][]map[string]any)
 	for _, d := range ps.diags {
+		severity := 1 // error
+		if d.warning {
+			severity = 2
+		}
 		byFile[d.file] = append(byFile[d.file], map[string]any{
 			"range":    lspRange{position{d.line, d.col}, position{d.line, d.col + 1}},
-			"severity": 1,
+			"severity": severity,
 			"source":   "gloss",
 			"message":  d.msg,
 		})

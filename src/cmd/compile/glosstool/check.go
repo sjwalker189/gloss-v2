@@ -29,6 +29,7 @@ type diag struct {
 	file      string
 	line, col int
 	msg       string
+	warning   bool
 }
 
 // A pkgState is the result of checking a package.
@@ -181,7 +182,7 @@ func (s *server) checkPackage(dir string) *pkgState {
 		}
 		f, _ := syntax.Parse(syntax.NewFileBase(path), strings.NewReader(text), func(err error) {
 			if e, ok := err.(syntax.Error); ok {
-				ps.diags = append(ps.diags, diag{path, int(e.Pos.Line()) - 1, int(e.Pos.Col()) - 1, e.Msg})
+				ps.diags = append(ps.diags, diag{path, int(e.Pos.Line()) - 1, int(e.Pos.Col()) - 1, e.Msg, false})
 			}
 		}, nil, syntax.CheckBranches|syntax.GlossMode)
 		if f == nil || f.PkgName == nil {
@@ -225,8 +226,11 @@ func (s *server) checkPackage(dir string) *pkgState {
 		Sizes:        types2.SizesFor("gc", runtime.GOARCH),
 		Error: func(err error) {
 			if e, ok := err.(types2.Error); ok {
-				ps.diags = append(ps.diags, diag{e.Pos.Base().Filename(), int(e.Pos.Line()) - 1, int(e.Pos.Col()) - 1, e.Msg})
+				ps.diags = append(ps.diags, diag{e.Pos.Base().Filename(), int(e.Pos.Line()) - 1, int(e.Pos.Col()) - 1, e.Msg, false})
 			}
+		},
+		GlossWarn: func(pos syntax.Pos, msg string) {
+			ps.diags = append(ps.diags, diag{pos.Base().Filename(), int(pos.Line()) - 1, int(pos.Col()) - 1, msg, true})
 		},
 	}
 	if path != preludePath {

@@ -274,6 +274,30 @@ type (
 		expr
 	}
 
+	// Gloss: `text${x}text...`
+	// A template literal: Parts are the texts between the
+	// expressions (len(Parts) == len(Exprs)+1), with \${ replaced by ${.
+	TemplateLit struct {
+		Parts  []string
+		Exprs  []Expr
+		Rquote Pos // position of the last part
+		expr
+	}
+
+	// Gloss: todo or todo as Message
+	// Not yet implemented code: it has any type and panics.
+	TodoExpr struct {
+		Message Expr // or nil
+		expr
+	}
+
+	// Gloss: echo X
+	// Prints X with its position to standard error and evaluates to X.
+	EchoExpr struct {
+		X Expr
+		expr
+	}
+
 	// Gloss: switch Init; Tag { Body }
 	// A switch expression. Each clause has a Value instead of a Body.
 	SwitchExpr struct {

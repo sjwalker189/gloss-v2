@@ -64,7 +64,8 @@ func FormatGloss(src []byte) ([]byte, error) {
 		}
 	}
 
-	leading := false // the current line starts with closing brackets
+	var tmplStart []uint // first lines of the template literals being scanned
+	leading := false     // the current line starts with closing brackets
 	var leadLine uint
 	var s scanner
 	s.init(bytes.NewReader(src), func(line, col uint, msg string) {
@@ -84,6 +85,19 @@ func FormatGloss(src []byte) ([]byte, error) {
 		}
 		if s.tok == _Literal && s.kind == StringLit && strings.HasPrefix(s.lit, "`") {
 			markVerbatim(line, s.lit)
+		}
+		// A template literal is kept as written from its second line
+		// to its end, including its ${ } expressions.
+		if s.tok == _Literal && s.kind == TemplateHeadLit {
+			tmplStart = append(tmplStart, line)
+		}
+		if s.tok == _Literal && s.kind == TemplateTailLit && len(tmplStart) > 0 {
+			start := tmplStart[len(tmplStart)-1]
+			tmplStart = tmplStart[:len(tmplStart)-1]
+			end := line + uint(strings.Count(s.lit, "\n"))
+			for l := start + 1; l <= end && int(l) < len(verbatim); l++ {
+				verbatim[l] = true
+			}
 		}
 		closer := s.tok == _Rparen || s.tok == _Rbrack || s.tok == _Rbrace
 		if int(line) < len(seen) && !seen[line] && s.tok != _Semi {

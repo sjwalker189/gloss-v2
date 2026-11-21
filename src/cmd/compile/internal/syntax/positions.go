@@ -203,6 +203,16 @@ func EndPos(n Node) Pos {
 			m = n.ElemList[len(n.ElemList)-1]
 		case *IsExpr:
 			m = n.Type
+		case *TemplateLit:
+			return n.Rquote
+		case *TodoExpr:
+			if n.Message == nil {
+				p := n.Pos()
+				return MakePos(p.Base(), p.Line(), p.Col()+4)
+			}
+			m = n.Message
+		case *EchoExpr:
+			m = n.X
 		case *TryExpr:
 			p := EndPos(n.X)
 			return MakePos(p.Base(), p.Line(), p.Col()+1)

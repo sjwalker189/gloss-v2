@@ -495,6 +495,31 @@ func (p *printer) printRawNode(n Node) {
 	case *TryExpr:
 		p.print(n.X, _Question)
 
+	case *TemplateLit:
+		for i, part := range n.Parts {
+			text := strings.ReplaceAll(part, "${", "\\${")
+			switch {
+			case i == 0:
+				text = "`" + text
+			default:
+				text = "}" + text
+			}
+			if i < len(n.Exprs) {
+				p.print(_Name, text+"${", n.Exprs[i])
+			} else {
+				p.print(_Name, text+"`")
+			}
+		}
+
+	case *TodoExpr:
+		p.print(_Name, "todo")
+		if n.Message != nil {
+			p.print(blank, _Name, "as", blank, n.Message)
+		}
+
+	case *EchoExpr:
+		p.print(_Name, "echo", blank, n.X)
+
 	case *SwitchExpr:
 		p.print(_Switch, blank)
 		if n.Init != nil {

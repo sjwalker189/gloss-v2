@@ -125,6 +125,10 @@ type Config struct {
 	// tools such as the Gloss language server).
 	GlossNoLower bool
 
+	// GlossWarn, if not nil, is called with the warnings about Gloss code
+	// that compiles but should not be published: todo and echo.
+	GlossWarn func(pos syntax.Pos, msg string)
+
 	// GoVersion describes the accepted Go language version. The string must
 	// start with a prefix of the form "go%d.%d" (e.g. "go1.20", "go1.21rc1", or
 	// "go1.21.0") or it must be empty; an empty string disables Go language

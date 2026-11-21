@@ -25,7 +25,7 @@ import (
 // flattenGloss lowers the switch expressions and x? expressions in the
 // function bodies of files.
 func (check *Checker) flattenGloss(files []*syntax.File) {
-	if len(check.tries) == 0 && len(check.switchExprs) == 0 && len(check.goResults) == 0 {
+	if len(check.tries) == 0 && len(check.switchExprs) == 0 && len(check.goResults) == 0 && len(check.todos) == 0 && len(check.echos) == 0 {
 		return
 	}
 	var bodies []*syntax.BlockStmt
@@ -58,10 +58,17 @@ func (check *Checker) containsFlattened(n syntax.Node) bool {
 	found := false
 	syntax.Inspect(n, func(n syntax.Node) bool {
 		switch n := n.(type) {
-		case *syntax.TryExpr, *syntax.SwitchExpr:
+		case *syntax.TryExpr, *syntax.SwitchExpr, *syntax.TodoExpr, *syntax.EchoExpr:
 			found = true
+		case *syntax.Name:
+			if _, ok := check.todos[n]; ok {
+				found = true
+			}
 		case *syntax.CallExpr:
 			if check.goResults[n] != nil {
+				found = true
+			}
+			if _, ok := check.echos[n]; ok {
 				found = true
 			}
 		case *syntax.FuncLit:
@@ -167,8 +174,13 @@ func (check *Checker) flattenStmt1(s syntax.Stmt) []syntax.Stmt {
 			break
 		}
 		x := f.expr(s.X)
+		_, isTodo := check.todos[syntax.Unparen(s.X)]
+		_, isEcho := check.echos[syntax.Unparen(s.X)]
 		switch syntax.Unparen(s.X).(type) {
 		case *syntax.TryExpr, *syntax.SwitchExpr:
+			isTodo = true
+		}
+		if isTodo || isEcho {
 			// The value is not used.
 			_ = x
 			return f.out
@@ -397,6 +409,12 @@ func (f *flattener) keepUnpack(old, new syntax.Expr) syntax.Expr {
 func (f *flattener) expr(e syntax.Expr) syntax.Expr {
 	if e == nil || !f.l.check.containsFlattened(e) {
 		return e
+	}
+	if _, ok := f.l.check.todos[e]; ok {
+		return f.todo(e)
+	}
+	if arg, ok := f.l.check.echos[e]; ok {
+		return f.keepUnpack(e, f.echo(e, arg))
 	}
 	switch e := e.(type) {
 	case *syntax.TryExpr:

@@ -441,7 +441,23 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 		// function and method calls and receive operations can appear
 		// in statement context. Such statements may be parenthesized."
 		var x operand
+		if check.gloss() {
+			// Gloss: todo and echo x are statements.
+			switch t := syntax.Unparen(s.X).(type) {
+			case *syntax.TodoExpr:
+				check.todoExpr(&x, t, t.Message, nil, true)
+				return
+			case *syntax.Name:
+				if check.isTodoName(t) {
+					check.todoExpr(&x, t, nil, nil, true)
+					return
+				}
+			}
+		}
 		kind := check.rawExpr(nil, &x, s.X, nil, false)
+		if _, ok := check.echos[syntax.Unparen(s.X)]; ok && x.isValid() {
+			return
+		}
 		var msg string
 		var code Code
 		switch x.mode() {

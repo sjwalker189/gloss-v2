@@ -155,7 +155,38 @@ module.exports = grammar(Go, {
       $.is_expression,
       $.cast_expression,
       $.auto_cast_expression,
+      $.echo_expression,
+      $.todo_expression,
     ),
+
+    // `text ${expr} text`: a raw string with substitutions
+    raw_string_literal: $ => seq(
+      '`',
+      repeat(choice(
+        alias(token.immediate(prec(1, /([^`$\\]|\\(.|\n)|\$[^{`])+/)), $.raw_string_literal_content),
+        alias(token.immediate('$'), $.raw_string_literal_content),
+        $.template_substitution,
+      )),
+      token.immediate('`'),
+    ),
+
+    template_substitution: $ => seq(
+      token.immediate('${'),
+      field('expression', $._expression),
+      '}',
+    ),
+
+    // echo x
+    echo_expression: $ => prec.right(PREC.unary - 1, seq(
+      'echo',
+      field('operand', $._expression),
+    )),
+
+    // todo, todo as "message"
+    todo_expression: $ => prec.right(seq(
+      'todo',
+      optional(seq('as', field('message', $._expression))),
+    )),
 
     // x => x * 2, (a, b int) => { ... }
     arrow_function: $ => prec.right(PREC.arrow, seq(

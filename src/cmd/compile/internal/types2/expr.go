@@ -301,7 +301,7 @@ func (check *Checker) updateExprType(x syntax.Expr, typ Type, final bool) {
 		// Gloss: like a comparison or call, the operands do not depend on
 		// the result type.
 
-	case *syntax.Name, *syntax.BasicLit, *syntax.SelectorExpr:
+	case *syntax.Name, *syntax.BasicLit, *syntax.SelectorExpr, *syntax.TemplateLit:
 		// An identifier denoting a constant, a constant literal,
 		// or a qualified identifier (imported untyped constant).
 		// No operands to take care of.
@@ -796,9 +796,9 @@ func init() {
 func (check *Checker) binary(x *operand, e syntax.Expr, lhs, rhs syntax.Expr, op syntax.Operator) {
 	var y operand
 
-	if (op == syntax.Eql || op == syntax.Neq) && check.gloss() && (check.needsExpected(lhs) || check.needsExpected(rhs)) {
-		// Gloss: in a == .V, a == None and a == {...}, the operand
-		// takes the type of the other one.
+	if !isShift(op) && check.gloss() && (check.needsExpected(lhs) || check.needsExpected(rhs)) {
+		// Gloss: in a == .V, a == None, a == {...} and n + todo, the
+		// operand takes the type of the other one.
 		if check.needsExpected(lhs) && !check.needsExpected(rhs) {
 			check.expr(nil, &y, rhs)
 			check.exprExpected(nil, x, lhs, y.typ())
@@ -1073,6 +1073,13 @@ func (check *Checker) exprInternal(T *target, x *operand, e syntax.Expr, hint Ty
 		goto Error // error was reported before
 
 	case *syntax.Name:
+		if check.isTodoName(e) {
+			check.todoExpr(x, e, nil, hint, false)
+			if !x.isValid() {
+				goto Error
+			}
+			break
+		}
 		if check.gloss() && check.isContextName(e) {
 			check.contextExpr(x, e)
 			if !x.isValid() {
@@ -1131,6 +1138,25 @@ func (check *Checker) exprInternal(T *target, x *operand, e syntax.Expr, hint Ty
 
 	case *syntax.SwitchExpr:
 		check.switchExpr(x, e, hint)
+		if !x.isValid() {
+			goto Error
+		}
+
+	case *syntax.TemplateLit:
+		check.hasTemplates = true
+		check.templateLit(x, e)
+		if !x.isValid() {
+			goto Error
+		}
+
+	case *syntax.TodoExpr:
+		check.todoExpr(x, e, e.Message, hint, false)
+		if !x.isValid() {
+			goto Error
+		}
+
+	case *syntax.EchoExpr:
+		check.echoExpr(x, e, e.X, hint)
 		if !x.isValid() {
 			goto Error
 		}

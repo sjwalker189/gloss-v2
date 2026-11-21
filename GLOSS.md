@@ -100,6 +100,9 @@ func (f File[Open]) Close() File[Closed]   // f is moved: using it again is an e
 | Collection methods | `Map`, `Filter`, `Reduce`, `Find`, `Any`, `All`, `GroupBy`, ... on all slices and maps (Go's `map` keyword rules out lowercase `map`); `xs.Iter()` gives a lazy `Seq` whose `Filter`/`Map`/`Take`/`Reduce`/`Collect` chains run as one loop without allocating |
 | Implicit context | `context`: deadline, done channel, logger, values; stored in the goroutine; inherited by new goroutines |
 | Typestate | methods of instantiations (`func (f File[Open]) ...`), `move struct` types with use-after-move checking |
+| Template literals | `` `hello ${name}, ${n + 1}` ``: backtick strings interpolate `${expr}` (strings as they are, other values as `fmt.Sprint` formats them); `\${` is a literal `${`; without `${` they are Go raw strings |
+| `echo` | `echo x` (or `echo(x)`) prints `file:line` and `x` in Gloss syntax (`Inspect(x)`) to standard error and evaluates to `x`; the compiler warns about each one |
+| `todo` | `todo` and `todo as "message"`: an expression of any (expected) type, or a statement ending a function, that panics if evaluated; the compiler warns about each one |
 | Go interop | import any Go package; calls of functions returning `(..., error)` used as a single value are `Result`s, while `v, err := f()` still works |
 
 ### Tools
@@ -132,6 +135,11 @@ func (f File[Open]) Close() File[Closed]   // f is moved: using it again is an e
   and `select` cases; `?` in arrow functions whose result type is
   inferred.
 - Go packages importing Gloss packages; `go vet` on Gloss packages.
+- `echo` and `todo` are predeclared names, not keywords, so they can be
+  shadowed; with a shadowed `echo`, `echo x` is an error and `echo(x)`,
+  `echo - x` and `echo[i]` keep their Go meaning. The tree-sitter grammar
+  treats them as keywords (so `echo.New()` from a package named echo
+  highlights oddly).
 - Variant constructors and methods of instantiations as function values.
 - `fmt` prints enums, unions and tuples as the structs they are made of
   (`Option` and `Result` have `String` methods; give other enums one).

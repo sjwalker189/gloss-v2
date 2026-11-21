@@ -135,6 +135,9 @@ type Checker struct {
 	prelude         *Package                               // the Gloss prelude, if any
 	isExprs         map[*syntax.IsExpr]int                 // checked x is T expressions: index of member T
 	narrowings      []narrowing                            // narrowed variables, for lowering
+	todos           map[syntax.Expr]todoInfo               // Gloss: todo expressions
+	echos           map[syntax.Expr]syntax.Expr            // Gloss: echo expressions and their operands
+	hasTemplates    bool                                   // Gloss: the package has template literals
 	nilCompares     []nilCompare                           // Gloss: comparisons of unions with nil
 	exprNarrowings  map[*Var]*exprNarrowing                // Gloss: variables narrowed in the right operand of x is T && ...
 	narrowVar       *Var                                   // variable switched on, narrowed in union cases

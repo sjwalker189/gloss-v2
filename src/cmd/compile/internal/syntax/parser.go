@@ -1050,6 +1050,9 @@ func (p *parser) operand(keep_parens bool) Expr {
 		return p.name()
 
 	case _Literal:
+		if p.gloss && (p.kind == TemplateHeadLit || p.kind == StringLit && strings.HasPrefix(p.lit, "`") && strings.Contains(p.lit, "\\${")) {
+			return p.templateLit()
+		}
 		return p.oliteral()
 
 	case _Dot:
@@ -3225,6 +3228,21 @@ func (p *parser) arrowBody(pos Pos, params []*Field) *FuncLit {
 func (p *parser) glossName() Expr {
 	n := p.name()
 	switch {
+	case n.Value == "todo" && p.tok == _Name && p.lit == "as":
+		// todo as message
+		p.next()
+		t := new(TodoExpr)
+		t.pos = n.pos
+		t.Message = p.expr()
+		return t
+
+	case n.Value == "echo" && p.echoOperand(n.pos):
+		// echo x
+		e := new(EchoExpr)
+		e.pos = n.pos
+		e.X = p.expr()
+		return e
+
 	case p.tok == _FatArrow:
 		// x => body
 		par := new(Field)
@@ -3531,4 +3549,98 @@ func (p *parser) typeDeclType() Expr {
 	}
 	st.TagList = tags
 	return st
+}
+
+// echoOperand reports whether the current token, after the name echo
+// at pos, starts the operand of echo x. Tokens that can't follow a name
+// in Go always do. A token that can (an operator, ( or [) does only if it
+// is separated from echo by a space and, for an operator, attached to
+// its operand: echo -x and echo (a, b) are echo x, while echo - x,
+// echo(x) and echo[i] keep their Go meaning (with a shadowed echo).
+func (p *parser) echoOperand(pos Pos) bool {
+	switch p.tok {
+	case _Name, _Literal, _Func, _Switch, _Map, _Chan, _Struct, _Interface:
+		return true
+	}
+	spaced := p.line != pos.Line() || p.col > pos.Col()+4
+	if !spaced {
+		return false
+	}
+	switch p.tok {
+	case _Lparen:
+		return true
+	case _Lbrack:
+		return p.peek(0) == _Rbrack // echo []T{...}
+	}
+	width := uint(0)
+	switch p.tok {
+	case _Star:
+		width = 1
+	case _Arrow:
+		width = 2
+	case _Operator:
+		switch p.op {
+		case Not, Sub, Add, Xor, And, Tilde:
+			width = 1
+		}
+	}
+	if width == 0 {
+		return false
+	}
+	p.peek(0)
+	next := p.ahead[0]
+	return next.line == p.line && next.col == p.col+width
+}
+
+// templateLit parses a template literal `text${x}text...`. The scanner
+// returns its parts as literals of kind TemplateHeadLit,
+// TemplateMiddleLit and TemplateTailLit around the tokens of the
+// expressions (or a StringLit without expressions).
+func (p *parser) templateLit() *TemplateLit {
+	t := new(TemplateLit)
+	t.pos = p.pos()
+	if p.kind == StringLit {
+		t.Parts = []string{templateText(p.lit[1 : len(p.lit)-1])}
+		t.Rquote = p.pos()
+		p.next()
+		return t
+	}
+	t.Parts = []string{templateText(p.lit[1 : len(p.lit)-2])}
+	p.next()
+	for {
+		if p.tok == _Literal && (p.kind == TemplateMiddleLit || p.kind == TemplateTailLit) {
+			p.syntaxError("expected expression in ${ } of template literal")
+			t.Exprs = append(t.Exprs, p.badExpr())
+		} else {
+			p.xnest++
+			t.Exprs = append(t.Exprs, p.expr())
+			p.xnest--
+		}
+		if p.tok != _Literal || p.kind != TemplateMiddleLit && p.kind != TemplateTailLit {
+			p.syntaxError("expected } in template literal")
+			t.Parts = append(t.Parts, "")
+			t.Rquote = p.pos()
+			return t
+		}
+		lit := p.lit
+		t.Rquote = p.pos()
+		if p.kind == TemplateTailLit {
+			end := len(lit)
+			if p.bad || !strings.HasSuffix(lit, "`") {
+				end = len(lit) + 1
+			}
+			t.Parts = append(t.Parts, templateText(lit[1:end-1]))
+			p.next()
+			return t
+		}
+		t.Parts = append(t.Parts, templateText(lit[1:len(lit)-2]))
+		p.next()
+	}
+}
+
+// templateText returns the text of a part of a template literal: like a
+// raw string, without carriage returns, and with \${ standing for ${.
+func templateText(s string) string {
+	s = strings.ReplaceAll(s, "\r", "")
+	return strings.ReplaceAll(s, "\\${", "${")
 }

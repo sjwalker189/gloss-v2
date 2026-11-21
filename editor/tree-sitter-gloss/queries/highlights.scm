@@ -174,7 +174,10 @@
 ; Literals
 (interpreted_string_literal) @string
 
-(raw_string_literal) @string
+(raw_string_literal
+  "`" @string)
+
+(raw_string_literal_content) @string
 
 (rune_literal) @character
 
@@ -260,6 +263,20 @@
 ] @keyword.type
 
 "is" @keyword.operator
+
+[
+  "echo"
+  "todo"
+] @keyword.debug
+
+(todo_expression
+  "as" @keyword)
+
+(template_substitution
+  [
+    "${"
+    "}"
+  ] @punctuation.special)
 
 [
   "cast"

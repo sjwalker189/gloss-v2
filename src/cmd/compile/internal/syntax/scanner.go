@@ -42,6 +42,10 @@ type scanner struct {
 	kind      LitKind  // valid if tok is _Literal
 	op        Operator // valid if tok is _Operator, _Star, _AssignOp, or _IncOp
 	prec      int      // valid if tok is _Operator, _Star, _AssignOp, or _IncOp
+
+	// Gloss: for each template literal whose ${ expression is being
+	// scanned, the number of unclosed { in that expression.
+	tmpl []int
 }
 
 func (s *scanner) init(src io.Reader, errh func(line, col uint, msg string), mode uint) {
@@ -130,6 +134,10 @@ redo:
 
 	case '`':
 		s.rawString()
+		if s.mode&glossTokens != 0 && s.kind == TemplateHeadLit {
+			s.tmpl = append(s.tmpl, 0)
+			s.nlsemi = false
+		}
 
 	case '\'':
 		s.rune()
@@ -145,6 +153,9 @@ redo:
 	case '{':
 		s.nextch()
 		s.tok = _Lbrace
+		if n := len(s.tmpl); n > 0 {
+			s.tmpl[n-1]++
+		}
 
 	case ',':
 		s.nextch()
@@ -166,6 +177,19 @@ redo:
 		s.tok = _Rbrack
 
 	case '}':
+		if n := len(s.tmpl); n > 0 && s.tmpl[n-1] == 0 {
+			// Gloss: the end of a ${ expression of a template literal.
+			s.tmpl = s.tmpl[:n-1]
+			s.templateText(TemplateMiddleLit, TemplateTailLit)
+			if s.kind == TemplateMiddleLit {
+				s.tmpl = append(s.tmpl, 0)
+				s.nlsemi = false
+			}
+			break
+		}
+		if n := len(s.tmpl); n > 0 {
+			s.tmpl[n-1]--
+		}
 		s.nextch()
 		s.nlsemi = true
 		s.tok = _Rbrace
@@ -720,6 +744,11 @@ func (s *scanner) stdString() {
 }
 
 func (s *scanner) rawString() {
+	if s.mode&glossTokens != 0 {
+		// Gloss: a raw string with ${ is a template literal.
+		s.templateText(TemplateHeadLit, StringLit)
+		return
+	}
 	ok := true
 	s.nextch()
 
@@ -740,6 +769,41 @@ func (s *scanner) rawString() {
 	// value).
 
 	s.setLit(StringLit, ok)
+}
+
+// templateText scans the text of a template literal from the current
+// ` or } up to and including the next ${ (a literal of kind open) or the
+// closing ` (kind closed). \${ stands for ${.
+func (s *scanner) templateText(open, closed LitKind) {
+	ok := true
+	s.nextch()
+	for {
+		switch s.ch {
+		case '`':
+			s.nextch()
+			s.setLit(closed, ok)
+			return
+		case '\\':
+			s.nextch()
+			if s.ch == '$' {
+				s.nextch()
+			}
+			continue
+		case '$':
+			s.nextch()
+			if s.ch == '{' {
+				s.nextch()
+				s.setLit(open, ok)
+				return
+			}
+			continue
+		case -1:
+			s.errorAtf(0, "string not terminated")
+			s.setLit(closed, false)
+			return
+		}
+		s.nextch()
+	}
 }
 
 func (s *scanner) comment(text string) {

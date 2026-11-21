@@ -107,6 +107,12 @@ const (
 	ImagLit
 	RuneLit
 	StringLit
+
+	// Gloss: the parts of a template literal `a${x}b${y}c`: the head
+	// "`a${", middles "}b${" and the tail "}c`".
+	TemplateHeadLit
+	TemplateMiddleLit
+	TemplateTailLit
 )
 
 type Operator uint

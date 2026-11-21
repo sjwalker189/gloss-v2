@@ -171,6 +171,14 @@ func (check *Checker) instantiateSignature(pos syntax.Pos, expr syntax.Expr, typ
 func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 	hint := check.callHint
 	check.callHint = nil
+	if check.isEchoCall(call) {
+		// Gloss: echo(x) is echo x.
+		check.echoExpr(x, call, call.ArgList[0], hint)
+		if !x.isValid() {
+			return statement
+		}
+		return expression
+	}
 	if check.gloss() {
 		if ref, handled, ok := check.variantOf(call.Fun, hint); handled {
 			if !ok {

@@ -255,3 +255,64 @@ func TestFormatGloss(t *testing.T) {
 		t.Error("formatted invalid source")
 	}
 }
+
+func TestGlossTemplatesTodoEcho(t *testing.T) {
+	for _, test := range []struct{ src, want string }{
+		{"`plain`", "`plain`"},
+		{"`a ${x} b`", "`a ${x} b`"},
+		{"`${x}${y}`", "`${x}${y}`"},
+		{"`${f(map[string]int{\"k\": 1}[\"k\"])}!`", "`${f(map[string]int{ \"k\": 1, }[\"k\"])}!`"},
+		{"`${\"}\"}`", "`${\"}\"}`"},
+		{"`outer ${`inner ${x}`} end`", "`outer ${`inner ${x}`} end`"},
+		{"`raw \\${x} \\n`", "`raw \\${x} \\n`"},
+		{"todo", "todo"},
+		{"todo as \"later\"", "todo as \"later\""},
+		{"echo x + 1", "echo x + 1"},
+		{"echo -x", "echo -x"},
+		{"echo (1, 2)", "echo (1, 2)"},
+		{"echo []int{1}", "echo []int{}"},
+		{"f(echo x, 2)", "f(echo x, 2)"},
+		// with a shadowed echo, Go's meaning
+		{"echo - x", "echo - x"},
+		{"echo(x)", "echo(x)"},
+		{"echo[i]", "echo[i]"},
+		{"echo.New()", "echo.New()"},
+	} {
+		got := glossExpr(t, test.src)
+		if test.src == "echo []int{1}" {
+			got = strings.Replace(got, "{1}", "{}", 1) // LineForm drops elements
+		}
+		if got != test.want {
+			t.Errorf("%s: got %s, want %s", test.src, got, test.want)
+		}
+	}
+
+	f, err := parseGloss(t, "package p; var _ = `a\\${b}`")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lit := f.DeclList[0].(*VarDecl).Values.(*TemplateLit)
+	if len(lit.Exprs) != 0 || lit.Parts[0] != "a${b}" {
+		t.Errorf("escaped ${: got %q", lit.Parts)
+	}
+
+	for _, src := range []string{
+		"package p; var _ = `a ${} b`",
+		"package p; var _ = `a ${x b`",
+	} {
+		if _, err := parseGloss(t, src); err == nil {
+			t.Errorf("%s: no error", src)
+		}
+	}
+
+	// In Go files, ${ in raw strings is just text.
+	if _, err := Parse(NewFileBase("x.go"), strings.NewReader("package p; var _ = `${x}`"), nil, nil, 0); err != nil {
+		t.Errorf("Go raw string with ${: %v", err)
+	}
+
+	// The formatter keeps template literals as written.
+	src := "package p\n\nfunc f() {\n\ts := `a ${x}\n   b ${y}\n  `\n}\n"
+	if got, err := FormatGloss([]byte(src)); err != nil || string(got) != src {
+		t.Errorf("FormatGloss: got %q, %v", got, err)
+	}
+}

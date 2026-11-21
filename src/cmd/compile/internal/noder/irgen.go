@@ -68,6 +68,9 @@ recheck:
 	if base.Flag.ErrorURL {
 		conf.ErrorURL = " [go.dev/e/%s]"
 	}
+	conf.GlossWarn = func(pos syntax.Pos, msg string) {
+		base.WarnfAt(m.makeXPos(pos), "warning: %s", msg)
+	}
 	info := &types2.Info{
 		StoreTypesInSyntax: true,
 		Defs:               make(map[*syntax.Name]types2.Object),

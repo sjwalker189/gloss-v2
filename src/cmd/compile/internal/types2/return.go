@@ -30,6 +30,9 @@ func (check *Checker) isTerminating(s syntax.Stmt, label string) bool {
 		if call, ok := syntax.Unparen(s.X).(*syntax.CallExpr); ok && check.isPanic[call] {
 			return true
 		}
+		if check.isTodo(s.X) {
+			return true // Gloss: todo panics
+		}
 
 	case *syntax.ReturnStmt:
 		return true

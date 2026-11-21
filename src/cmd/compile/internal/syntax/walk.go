@@ -157,6 +157,17 @@ func (w walker) node(n Node) {
 	case *TryExpr:
 		w.node(n.X)
 
+	case *TemplateLit:
+		w.exprList(n.Exprs)
+
+	case *TodoExpr:
+		if n.Message != nil {
+			w.node(n.Message)
+		}
+
+	case *EchoExpr:
+		w.node(n.X)
+
 	case *SwitchExpr:
 		if n.Init != nil {
 			w.node(n.Init)
