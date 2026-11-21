@@ -25,7 +25,7 @@ import (
 // flattenGloss lowers the switch expressions and x? expressions in the
 // function bodies of files.
 func (check *Checker) flattenGloss(files []*syntax.File) {
-	if len(check.tries) == 0 && len(check.switchExprs) == 0 && len(check.goResults) == 0 && len(check.todos) == 0 && len(check.echos) == 0 {
+	if len(check.tries) == 0 && len(check.switchExprs) == 0 && len(check.goResults) == 0 && len(check.todos) == 0 && len(check.echos) == 0 && len(check.loopCalls) == 0 {
 		return
 	}
 	var bodies []*syntax.BlockStmt
@@ -37,7 +37,9 @@ func (check *Checker) flattenGloss(files []*syntax.File) {
 					bodies = append(bodies, n.Body)
 				}
 			case *syntax.FuncLit:
-				bodies = append(bodies, n.Body)
+				if !check.expandedFns[n] { // see gloss_loops.go
+					bodies = append(bodies, n.Body)
+				}
 			}
 			return true
 		})
@@ -69,6 +71,9 @@ func (check *Checker) containsFlattened(n syntax.Node) bool {
 				found = true
 			}
 			if _, ok := check.echos[n]; ok {
+				found = true
+			}
+			if check.loopCalls[n] != nil {
 				found = true
 			}
 		case *syntax.FuncLit:
@@ -176,6 +181,9 @@ func (check *Checker) flattenStmt1(s syntax.Stmt) []syntax.Stmt {
 		x := f.expr(s.X)
 		_, isTodo := check.todos[syntax.Unparen(s.X)]
 		_, isEcho := check.echos[syntax.Unparen(s.X)]
+		if c, ok := syntax.Unparen(s.X).(*syntax.CallExpr); ok && check.loopCalls[c] != nil {
+			isEcho = true // the value, if any, is not used
+		}
 		switch syntax.Unparen(s.X).(type) {
 		case *syntax.TryExpr, *syntax.SwitchExpr:
 			isTodo = true
@@ -416,6 +424,11 @@ func (f *flattener) expr(e syntax.Expr) syntax.Expr {
 	if arg, ok := f.l.check.echos[e]; ok {
 		return f.keepUnpack(e, f.echo(e, arg))
 	}
+	if c, ok := e.(*syntax.CallExpr); ok {
+		if lc := f.l.check.loopCalls[c]; lc != nil {
+			return f.loop(c, lc)
+		}
+	}
 	switch e := e.(type) {
 	case *syntax.TryExpr:
 		return f.keepUnpack(e, f.try(e))
@@ -520,6 +533,9 @@ func (f *flattener) try(e *syntax.TryExpr) syntax.Expr {
 	l := f.l
 	check := l.check
 	info := check.tries[e]
+	if c, ok := syntax.Unparen(e.X).(*syntax.CallExpr); ok && check.goResults[c] != nil && !info.option {
+		return f.tryGoResult(e, c, info)
+	}
 	x := f.expr(e.X)
 	tv, tn := l.newVar(".t", info.typ)
 	f.out = append(f.out, l.define(tn, x))
@@ -538,14 +554,51 @@ func (f *flattener) try(e *syntax.TryExpr) syntax.Expr {
 
 	var errVal syntax.Expr
 	if !info.option {
-		fv := enum.fields[info.failIdx]
-		errVal = l.expr(t.sel(info.typ, fv, info.failIdx).sel(fv.typ, AsTupleType(fv.typ).fields[0], 0))
+		slot := EnumPayloadSlots(enum, info.failIdx)[0]
+		errVal = l.expr(t.sel(info.typ, enum.fields[slot], slot))
 	}
 	ret := f.tryReturn(info, errVal, e.Pos())
 	f.out = append(f.out, l.ifStmt(cond, []syntax.Stmt{ret}))
 
-	ov := enum.fields[info.okIndex]
-	return l.expr(t.sel(info.typ, ov, info.okIndex).sel(ov.typ, AsTupleType(ov.typ).fields[0], 0))
+	slot := EnumPayloadSlots(enum, info.okIndex)[0]
+	return l.expr(t.sel(info.typ, enum.fields[slot], slot))
+}
+
+// tryGoResult flattens f()?, where f is a Go function returning
+// (..., error) used as a Result, without constructing the Result:
+//
+//	r1, ..., err := f()
+//	if err != nil { return ... err }
+//
+// and returns r1 (or the tuple of r1, ...).
+func (f *flattener) tryGoResult(e *syntax.TryExpr, c *syntax.CallExpr, info *tryInfo) syntax.Expr {
+	l := f.l
+	f.call(c)
+	results := l.check.exprType(c).(*Tuple)
+	n := results.Len()
+	lhs := new(syntax.ListExpr)
+	lhs.SetPos(c.Pos())
+	vars := make([]*Var, n)
+	for i := range n {
+		v, name := l.newVar(".r", results.At(i).typ)
+		vars[i] = v
+		lhs.ElemList = append(lhs.ElemList, name)
+	}
+	f.out = append(f.out, l.define2(lhs, c))
+	errv := vars[n-1]
+	ret := f.tryReturn(info, l.use(errv), e.Pos())
+	f.out = append(f.out, l.ifStmt(l.binary(syntax.Neq, l.use(errv), l.nilOf(errv.typ), Typ[Bool]), []syntax.Stmt{ret}))
+	if n == 2 {
+		return l.use(vars[0])
+	}
+	tup := new(syntax.TupleExpr)
+	tup.SetPos(c.Pos())
+	for _, v := range vars[:n-1] {
+		tup.ElemList = append(tup.ElemList, l.use(v))
+	}
+	typ := l.check.goResults[c]
+	l.check.recordTypeAndValue(tup, value, variantElem(typ, enumVariantIndex(AsEnumType(typ), "Ok")), nil)
+	return tup
 }
 
 // variantValue returns an expression constructing the variant name of the

@@ -42,8 +42,38 @@ func IsGlossEnum(t Type) (variants []string, ok bool) {
 	if s == nil {
 		return nil, false
 	}
-	for _, f := range s.fields[:len(s.fields)-1] {
+	for _, f := range enumVariants(s).fields {
 		variants = append(variants, f.name)
 	}
 	return variants, true
+}
+
+// IsGlossStaticMethod reports whether f is a method of the Gloss prelude
+// that is called statically only: every method of the collection types
+// Slice, Map and Seq, and every method but String of Option and Result.
+// Like generic methods, these methods are not in their types' run-time
+// method sets and do not satisfy interfaces; the compiler instantiates
+// each one only where it is called, so that a program using Option[T]
+// or calling a slice method doesn't compile every prelude method for
+// every element type.
+func IsGlossStaticMethod(f *Func) bool {
+	if f == nil || f.pkg == nil || f.pkg.path != "gloss/core" {
+		return false
+	}
+	sig, _ := f.typ.(*Signature)
+	if sig == nil || sig.recv == nil {
+		return false
+	}
+	rt, _ := deref(sig.recv.typ)
+	named, _ := Unalias(rt).(*Named)
+	if named == nil {
+		return false
+	}
+	switch named.Origin().obj.name {
+	case "Slice", "Map", "Seq":
+		return true
+	case "Option", "Result":
+		return f.name != "String"
+	}
+	return false
 }

@@ -160,7 +160,7 @@ func (w *typeWriter) typ(typ Type) {
 		if isEnumStruct(t) {
 			// Gloss enum type
 			w.string("enum{")
-			for i, f := range t.fields[:len(t.fields)-1] {
+			for i, f := range enumVariants(t).fields {
 				if i > 0 {
 					w.string("; ")
 				}

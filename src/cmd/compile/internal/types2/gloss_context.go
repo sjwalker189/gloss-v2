@@ -325,3 +325,64 @@ func replaceInIface(f reflect.Value, replace func(syntax.Expr) syntax.Expr, seen
 	}
 	replaceExprs(f.Elem(), replace, seen)
 }
+
+// replaceSome replaces, in files, each expression e for which match
+// returns true by replace(e). It finds the expressions with the syntax
+// package's walker and only updates their immediate parents with
+// reflection, which is much faster than replaceExprs on whole files.
+// Nested matches are replaced first, so replace sees the replacements of
+// the matches inside e.
+func replaceSome(files []*syntax.File, match func(syntax.Expr) bool, replace func(syntax.Expr) syntax.Expr) {
+	type hit struct {
+		parent syntax.Node
+		e      syntax.Expr
+	}
+	var hits []hit
+	for _, file := range files {
+		var stack []syntax.Node
+		syntax.Inspect(file, func(n syntax.Node) bool {
+			if n == nil {
+				stack = stack[:len(stack)-1]
+				return false
+			}
+			if e, ok := n.(syntax.Expr); ok && match(e) && len(stack) > 0 {
+				hits = append(hits, hit{stack[len(stack)-1], e})
+			}
+			stack = append(stack, n)
+			return true
+		})
+	}
+	for i := len(hits) - 1; i >= 0; i-- {
+		h := hits[i]
+		replaceChild(reflect.ValueOf(h.parent), h.e, replace(h.e))
+	}
+}
+
+// replaceChild replaces the child old of the node v (a pointer to a syntax
+// node struct) by new.
+func replaceChild(v reflect.Value, old, new syntax.Expr) {
+	s := v.Elem()
+	for i := range s.NumField() {
+		f := s.Field(i)
+		if !f.CanSet() {
+			continue
+		}
+		switch f.Kind() {
+		case reflect.Interface:
+			if !f.IsNil() && f.Type() == exprType && f.Interface() == old {
+				f.Set(reflect.ValueOf(new))
+				return
+			}
+		case reflect.Slice:
+			if f.Type().Elem() == exprType {
+				for j := range f.Len() {
+					if e := f.Index(j); !e.IsNil() && e.Interface() == old {
+						e.Set(reflect.ValueOf(new))
+						return
+					}
+				}
+			}
+		}
+	}
+	panic("replaceChild: child not found")
+}

@@ -97,7 +97,7 @@ func (f File[Open]) Close() File[Closed]   // f is moved: using it again is an e
 | Switch expressions | `switch x { case p: v ... }` as an expression |
 | `?` | on `Result`/`Option` (any enum with `Ok`/`Err` or `Some`/`None`) and on `error` values; works in functions returning `Result`, `Option` or `(..., error)` |
 | Unions | `A \| B \| nil`; implicit membership and widening; `x is T`; `u == nil`; narrowing in switches, `if` and `&&` chains; `[T A \| B]` is still a Go type-set constraint |
-| Collection methods | `Map`, `Filter`, `Reduce`, `Find`, `Any`, `All`, `GroupBy`, ... on all slices and maps (Go's `map` keyword rules out lowercase `map`); `xs.Iter()` gives a lazy `Seq` whose `Filter`/`Map`/`Take`/`Reduce`/`Collect` chains run as one loop without allocating |
+| Collection methods | `Map`, `Filter`, `Reduce`, `Find`, `Any`, `All`, `GroupBy`, ... on all slices and maps (Go's `map` keyword rules out lowercase `map`); `xs.Iter()` gives a lazy `Seq` whose `Filter`/`Map`/`Take`/`Reduce`/`Collect` chains run as one loop without allocating. Calls with arrow-function literals are expanded by the compiler into loops (and lazy chains into a single loop), so they compile like hand-written loops |
 | Implicit context | `context`: deadline, done channel, logger, values; stored in the goroutine; inherited by new goroutines |
 | Typestate | methods of instantiations (`func (f File[Open]) ...`), `move struct` types with use-after-move checking |
 | Template literals | `` `hello ${name}, ${n + 1}` ``: backtick strings interpolate `${expr}` (strings as they are, other values as `fmt.Sprint` formats them); `\${` is a literal `${`; without `${` they are Go raw strings |
@@ -128,9 +128,12 @@ func (f File[Open]) Close() File[Closed]   // f is moved: using it again is an e
 
 ### Not yet supported
 
-- Overlapping enum payloads: an enum is as large as its payloads together
-  (plus its tag, which is stored last, in their padding when possible), and
-  stack allocation of changed contexts.
+- Fully overlapping enum payloads. Payload fields share storage only with
+  fields of identical types in other variants (each slot keeps its Go type,
+  so the garbage collector's pointer maps stay static), so an enum whose
+  variants hold different types is still as large as those types together,
+  plus its tag (stored last, in their padding when possible).
+- Stack allocation of changed contexts.
 - `?` and switch expressions in `for` post statements, `case` expressions
   and `select` cases; `?` in arrow functions whose result type is
   inferred.
@@ -141,6 +144,11 @@ func (f File[Open]) Close() File[Closed]   // f is moved: using it again is an e
   treats them as keywords (so `echo.New()` from a package named echo
   highlights oddly).
 - Variant constructors and methods of instantiations as function values.
+- The prelude's methods of `Slice`, `Map` and `Seq`, and of `Option` and
+  `Result` except `String`, are called statically only: they don't
+  satisfy interfaces. This lets the compiler instantiate each one only
+  where it is called, instead of every prelude method for every element
+  type a program uses.
 - `fmt` prints enums, unions and tuples as the structs they are made of
   (`Option` and `Result` have `String` methods; give other enums one).
 - `gloss fmt` fixes indentation and blank lines but not spacing within a

@@ -11,20 +11,31 @@
 // is represented as the struct type
 //
 //	struct {
-//		Circle struct{ r float64 }  `gloss:"variant"`
-//		Rect   (float64, float64)   `gloss:"variant"`
-//		Empty  struct{}             `gloss:"variant"`
-//		_tag   uint8                `gloss:"enum"`
+//		_    [0]struct {                       `gloss:"variants"`
+//			Circle struct{ r float64 }        `gloss:"variant,1"`
+//			Rect   (float64, float64)         `gloss:"variant,1,2"`
+//			Empty  struct{}                   `gloss:"variant"`
+//		}
+//		_0   float64
+//		_1   float64
+//		_tag uint8                            `gloss:"enum"`
 //	}
 //
-// whose last field holds the index of the value's variant and whose
-// other fields (in variant order) hold the variants' payloads. The tag is
-// last so that it fits in the payloads' trailing padding, and so that a
-// zero-size last payload (a unit variant) does not need padding: a struct for a struct
-// variant, a tuple for a tuple variant, and struct{} for a unit variant.
-// Only the payload of the value's variant is set; the others are zero,
-// so that enum values compare equal exactly when they have the same
-// variant and equal payloads.
+// The zero-size first field describes the variants: their names, their
+// payloads (a struct for a struct variant, a tuple for a tuple variant,
+// struct{} for a unit variant), and in each variant's tag the indices of
+// the struct fields (slots) that hold its payload's fields. The last
+// field holds the index of the value's variant.
+//
+// The payloads share storage: each payload field is stored in a slot of
+// exactly its type, and variants reuse the slots of other variants when
+// their field types are identical (Circle's r and Rect's first element
+// share _0). Because each slot keeps its Go type, the garbage collector's
+// pointer map stays static and floats compare as floats. Only the slots of
+// the value's variant are set; the others are zero, so that enum values
+// compare equal exactly when they have the same variant and equal
+// payloads. The tag is last so that it fits in the slots' trailing
+// padding.
 //
 // Values of enum types are constructed with T.V (unit variants),
 // T.V(args) (tuple variants), and T.V{elems} (struct variants), where T
@@ -36,14 +47,17 @@ package types2
 
 import (
 	"cmd/compile/internal/syntax"
+	"strconv"
+	"strings"
 
 	. "internal/types/errors"
 )
 
 const (
-	enumTag    = `gloss:"enum"`
-	variantTag = `gloss:"variant"`
-	enumTagFld = "_tag"
+	enumTag     = `gloss:"enum"`
+	variantsTag = `gloss:"variants"`
+	variantTag  = `gloss:"variant` // followed by ,slot... and "
+	enumTagFld  = "_tag"
 )
 
 // AsEnumType returns the struct type representing the enum type t, or
@@ -61,27 +75,61 @@ func AsEnumType(t Type) *Struct {
 
 // isEnumStruct reports whether s represents an enum type.
 func isEnumStruct(s *Struct) bool {
-	return len(s.fields) > 0 && len(s.tags) == len(s.fields) && s.tags[len(s.tags)-1] == enumTag
+	return len(s.fields) >= 2 && len(s.tags) == len(s.fields) && s.tags[len(s.tags)-1] == enumTag && s.tags[0] == variantsTag
 }
 
+// enumVariants returns the struct describing the variants of the enum
+// struct s: the element type of its zero-size first field.
+func enumVariants(s *Struct) *Struct {
+	return s.fields[0].typ.(*Array).elem.(*Struct)
+}
+
+// enumVariantField returns the field describing variant i of the enum
+// struct s: its name is the variant's name and its type the payload's.
+func enumVariantField(s *Struct, i int) *Var { return enumVariants(s).fields[i] }
+
 // EnumVariant returns the name and payload type of variant i of the enum
-// struct s, and reports whether it is a tuple variant.
+// struct s.
 func EnumVariant(s *Struct, i int) (name string, payload Type) {
-	f := s.fields[i]
+	f := enumVariantField(s, i)
 	return f.name, f.typ
 }
 
 // NumEnumVariants returns the number of variants of the enum struct s.
-func NumEnumVariants(s *Struct) int { return len(s.fields) - 1 }
+func NumEnumVariants(s *Struct) int { return len(enumVariants(s).fields) }
+
+// EnumPayloadSlots returns, for each field of the payload of variant i of
+// the enum struct s, the index of the field of s (the slot) holding it.
+func EnumPayloadSlots(s *Struct, i int) []int {
+	tag := enumVariants(s).tags[i]
+	tag = strings.TrimSuffix(strings.TrimPrefix(tag, variantTag), `"`)
+	var slots []int
+	for _, f := range strings.Split(tag, ",") {
+		if f != "" {
+			n, _ := strconv.Atoi(f)
+			slots = append(slots, n)
+		}
+	}
+	return slots
+}
 
 // enumVariantIndex returns the index of the variant named name, or -1.
 func enumVariantIndex(s *Struct, name string) int {
-	for i, f := range s.fields[:len(s.fields)-1] {
+	for i, f := range enumVariants(s).fields {
 		if f.name == name {
 			return i
 		}
 	}
 	return -1
+}
+
+// payloadFields returns the fields of a variant's payload (a struct or
+// tuple type), or nil for a unit variant.
+func payloadFields(payload Type) []*Var {
+	if s, _ := payload.Underlying().(*Struct); s != nil {
+		return s.fields
+	}
+	return nil
 }
 
 // A variantKind describes the payload of a variant.
@@ -112,8 +160,8 @@ func (check *Checker) enumType(e *syntax.EnumType) Type {
 	if len(e.VariantList) > 255 {
 		check.error(e, DuplicateDecl, "enum type has more than 255 variants")
 	}
-	var fields []*Var
-	var tags []string
+	var variants, slots []*Var
+	var vtags []string
 	seen := make(map[string]bool)
 	for _, v := range e.VariantList {
 		name := v.Name.Value
@@ -148,8 +196,35 @@ func (check *Checker) enumType(e *syntax.EnumType) Type {
 		}
 		fld := NewField(v.Name.Pos(), check.pkg, name, payload, false)
 		check.recordDef(v.Name, fld)
-		fields = append(fields, fld)
-		tags = append(tags, variantTag)
+		variants = append(variants, fld)
+
+		// Store each payload field in a slot of its type, reusing the
+		// slots of earlier variants (but each slot at most once per
+		// variant).
+		tag := variantTag
+		used := make(map[int]bool)
+		for _, pf := range payloadFields(payload) {
+			k := -1
+			for i, sl := range slots {
+				if !used[i] && Identical(sl.typ, pf.typ) {
+					k = i
+					break
+				}
+			}
+			if k < 0 {
+				k = len(slots)
+				slots = append(slots, NewField(v.Name.Pos(), check.pkg, "_"+strconv.Itoa(k), pf.typ, false))
+			}
+			used[k] = true
+			tag += "," + strconv.Itoa(1+k)
+		}
+		vtags = append(vtags, tag+`"`)
+	}
+	fields := []*Var{NewField(e.Pos(), check.pkg, "_", NewArray(NewStruct(variants, vtags), 0), false)}
+	tags := []string{variantsTag}
+	for _, sl := range slots {
+		fields = append(fields, sl)
+		tags = append(tags, "")
 	}
 	fields = append(fields, NewField(e.Pos(), check.pkg, enumTagFld, Typ[Uint8], false))
 	tags = append(tags, enumTag)
@@ -166,8 +241,8 @@ type variantRef struct {
 	index int     // index of the variant
 }
 
-func (r variantRef) name() string      { return r.s.fields[r.index].name }
-func (r variantRef) payload() Type     { return r.s.fields[r.index].typ }
+func (r variantRef) name() string      { return enumVariantField(r.s, r.index).name }
+func (r variantRef) payload() Type     { return enumVariantField(r.s, r.index).typ }
 func (r variantRef) kind() variantKind { return kindOfVariant(r.payload()) }
 
 // generic reports whether the enum type is generic and not instantiated.

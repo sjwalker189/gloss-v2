@@ -26,8 +26,8 @@
 package types2
 
 import (
-	"reflect"
 	"cmd/compile/internal/syntax"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -497,39 +497,37 @@ func (check *Checker) lowerNilCompares(files []*syntax.File) {
 		byOp[c.op] = c
 	}
 	check.nilCompares = nil
-	for _, file := range files {
-		replaceExprs(reflect.ValueOf(file), func(e syntax.Expr) syntax.Expr {
-			c, ok := byOp[e]
-			if !ok {
-				return nil
-			}
-			var typ Type = Typ[Bool]
-			if tv, ok := check.Types[e]; ok && tv.Type != nil {
-				typ = tv.Type
-			} else if tv := e.GetTypeInfo(); tv.Type != nil {
-				typ = tv.Type
-			}
-			is := new(syntax.IsExpr)
-			is.SetPos(c.op.Pos())
-			is.X = c.u
-			is.Type = syntax.NewName(c.op.Pos(), "nil")
-			if check.isExprs == nil {
-				check.isExprs = make(map[*syntax.IsExpr]int)
-			}
-			check.isExprs[is] = c.index
-			if m := check.IsExprs; m != nil {
-				m[is] = c.index
-			}
-			check.recordTypeAndValue(is, value, typ, nil)
-			if c.op.Op == syntax.Eql {
-				return is
-			}
-			not := new(syntax.Operation)
-			not.SetPos(c.op.Pos())
-			not.Op = syntax.Not
-			not.X = is
-			check.recordTypeAndValue(not, value, typ, nil)
-			return not
-		}, make(map[any]bool))
-	}
+	replaceSome(files, func(e syntax.Expr) bool {
+		_, ok := byOp[e]
+		return ok
+	}, func(e syntax.Expr) syntax.Expr {
+		c := byOp[e]
+		var typ Type = Typ[Bool]
+		if tv, ok := check.Types[e]; ok && tv.Type != nil {
+			typ = tv.Type
+		} else if tv := e.GetTypeInfo(); tv.Type != nil {
+			typ = tv.Type
+		}
+		is := new(syntax.IsExpr)
+		is.SetPos(c.op.Pos())
+		is.X = c.u
+		is.Type = syntax.NewName(c.op.Pos(), "nil")
+		if check.isExprs == nil {
+			check.isExprs = make(map[*syntax.IsExpr]int)
+		}
+		check.isExprs[is] = c.index
+		if m := check.IsExprs; m != nil {
+			m[is] = c.index
+		}
+		check.recordTypeAndValue(is, value, typ, nil)
+		if c.op.Op == syntax.Eql {
+			return is
+		}
+		not := new(syntax.Operation)
+		not.SetPos(c.op.Pos())
+		not.Op = syntax.Not
+		not.X = is
+		check.recordTypeAndValue(not, value, typ, nil)
+		return not
+	})
 }

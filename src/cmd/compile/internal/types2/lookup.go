@@ -449,6 +449,13 @@ func (check *Checker) missingMethod(V, T Type, static bool, equivalent func(x, y
 				break
 			}
 
+			// Gloss: statically called prelude methods don't satisfy
+			// interfaces (see IsGlossStaticMethod).
+			if IsGlossStaticMethod(f) {
+				state = notFound
+				break
+			}
+
 			// methods may not have a fully set up signature yet
 			if check != nil {
 				check.objDecl(f)

@@ -7,6 +7,7 @@
 package goroot
 
 import (
+	"internal/gloss"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,7 +26,7 @@ func IsStandardPackage(readDir func(string) ([]os.DirEntry, error), goroot, comp
 			return false
 		}
 		for _, dirent := range dirents {
-			if strings.HasSuffix(dirent.Name(), ".go") {
+			if gloss.IsSourceFile(dirent.Name()) { // Gloss: .go or .gl
 				return true
 			}
 		}

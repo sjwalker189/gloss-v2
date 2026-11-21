@@ -236,11 +236,13 @@ var depsRules = `
 
 	log !< FMT;
 
+	# Gloss: internal/goroot recognizes .gl files.
+	FMT, internal/gloss < internal/goroot;
+
 	# Misc packages needing only FMT.
 	FMT
 	< html,
 	  internal/dag,
-	  internal/goroot,
 	  internal/types/errors,
 	  mime/quotedprintable,
 	  net/internal/socktest,

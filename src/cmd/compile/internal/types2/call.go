@@ -903,6 +903,10 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 		goto Error
 	}
 
+	if es := AsEnumType(x.typ()); es != nil && check.gloss() && x.mode() != typexpr && enumVariantIndex(es, sel) >= 0 {
+		check.errorf(e.Sel, MissingFieldOrMethod, "cannot select %s of enum %s: use a switch to examine its variant", sel, x.typ())
+		goto Error
+	}
 	obj, index, indirect = lookupFieldOrMethod(x.typ(), x.mode() == variable, check.pkg, sel, false)
 	if obj == nil && check.gloss() && x.mode() != typexpr && check.extensionReceiver(x, e) {
 		// Gloss: a method of the prelude type for slices or maps

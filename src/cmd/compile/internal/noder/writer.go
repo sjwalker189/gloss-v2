@@ -798,7 +798,7 @@ func (pw *pkgWriter) objIdx(obj types2.Object) index {
 		dict.implicits = decl.implicits
 	}
 
-	if isGenericMethod(obj.Type()) {
+	if isLazyMethod(obj) {
 		dict.receivers = asTypeParamSlice(obj.Type().(*types2.Signature).RecvTypeParams())
 	}
 
@@ -894,7 +894,7 @@ func (w *writer) doObj(wext *writer, obj types2.Object) pkgbits.CodeObj {
 		sig := obj.Type().(*types2.Signature)
 
 		w.pos(obj)
-		if isGenericMethod(sig) {
+		if isLazyMethod(obj) {
 			w.Bool(true) // generic method
 
 			w.selector(obj)
@@ -941,7 +941,7 @@ func (w *writer) doObj(wext *writer, obj types2.Object) pkgbits.CodeObj {
 		var methods, gmethods []*types2.Func
 		for i := range named.NumMethods() {
 			m := named.Method(i)
-			if isGenericMethod(m.Type()) {
+			if isLazyMethod(m) {
 				gmethods = append(gmethods, m)
 			} else {
 				methods = append(methods, m)
@@ -1106,7 +1106,7 @@ func (w *writer) qualifiedIdent(obj types2.Object) {
 
 	// Generic methods are promoted to objects and thus need qualified identifiers.
 	// They must be contextualized by their defining type.
-	if isGenericMethod(obj.Type()) {
+	if isLazyMethod(obj) {
 		recv := obj.Type().(*types2.Signature).Recv().Type()
 		fstr := "%s.%s"
 		if _, ok := recv.(*types2.Pointer); ok {
@@ -2411,7 +2411,7 @@ func (w *writer) methodExpr(expr *syntax.SelectorExpr, recv types2.Type, sel *ty
 	w.typ(recv)
 
 	// only pass the signature if it's not a generic method
-	if isGenericMethod(sig) {
+	if isLazyMethod(fun) {
 		assert(w.Version().Has(pkgbits.GenericMethods))
 		w.Bool(true)
 	} else {
@@ -2441,7 +2441,7 @@ func (w *writer) methodExpr(expr *syntax.SelectorExpr, recv types2.Type, sel *ty
 	if isConcreteMethod(sig) {
 		tname, tExplicits := splitNamed(types2.Unalias(deref2(recv)).(*types2.Named))
 		var info objInfo
-		if isGenericMethod(sig) {
+		if isLazyMethod(fun) {
 			// For generic methods, the shaped object is the method itself.
 			mExplicits := asTypeSlice(w.p.info.Instances[expr.Sel].TypeArgs)
 			info = w.p.objInstIdx(fun.Origin(), slices.Concat(tExplicits, mExplicits), w.dict)
@@ -2852,6 +2852,15 @@ func isConcreteMethod(typ types2.Type) bool {
 func isGenericMethod(typ types2.Type) bool {
 	sig, ok := typ.(*types2.Signature)
 	return ok && sig.Recv() != nil && sig.TypeParams().Len() > 0
+}
+
+// isLazyMethod reports whether the method obj is encoded and instantiated
+// like a generic method: separately from its type's method set, and only
+// where it is called. That holds for generic methods and for the Gloss
+// prelude's statically called methods (see types2.IsGlossStaticMethod).
+func isLazyMethod(obj types2.Object) bool {
+	f, ok := obj.(*types2.Func)
+	return ok && (isGenericMethod(f.Type()) || types2.IsGlossStaticMethod(f.Origin()))
 }
 
 // op writes an Op into the bitstream.
@@ -3658,24 +3667,48 @@ func (w *writer) convHeader(pos poser, src, dst types2.Type) {
 // variantLit writes the Gloss expression expr constructing a value of
 // variant index of an enum type as a struct literal (see exprCompLit):
 // the literal sets the enum's tag field to the variant's index and the
-// variant's payload field to the payload, if any. expr is a unit variant,
-// the call of a tuple variant, or the composite literal of a struct
-// variant.
+// slots holding the variant's payload fields to the payload's elements
+// (see types2's gloss_enum.go). expr is a unit variant, the call of a
+// tuple variant, or the composite literal of a struct variant.
 func (w *writer) variantLit(expr syntax.Expr, index int) {
 	typ := w.p.typeOf(expr)
 	enum := types2.AsEnumType(typ)
 	_, payload := types2.EnumVariant(enum, index)
 	pstr := types2.CoreType(payload).(*types2.Struct)
+	slots := types2.EnumPayloadSlots(enum, index)
+
+	// The payload's elements, as (payload field index, value) pairs.
+	type elem struct {
+		field int
+		value syntax.Expr
+	}
+	var elems []elem
+	switch expr := syntax.Unparen(expr).(type) {
+	case *syntax.CallExpr:
+		for i, arg := range expr.ArgList {
+			elems = append(elems, elem{i, arg})
+		}
+	case *syntax.CompositeLit:
+		for i, e := range expr.ElemList {
+			if kv, ok := e.(*syntax.KeyValueExpr); ok {
+				_, idx, _ := types2.LookupFieldOrMethod(pstr, false, w.p.curpkg, kv.Key.(*syntax.Name).Value)
+				if len(idx) != 1 {
+					w.p.fatalf(kv, "unexpected variant field %v", syntax.String(kv.Key))
+				}
+				elems = append(elems, elem{idx[0], kv.Value})
+			} else {
+				elems = append(elems, elem{i, e})
+			}
+		}
+	case *syntax.Name, *syntax.SelectorExpr, *syntax.ImplicitSelector:
+	default:
+		w.p.fatalf(expr, "unexpected variant expression %v", syntax.String(expr))
+	}
 
 	w.Sync(pkgbits.SyncCompLit)
 	w.pos(expr)
 	w.typ(typ)
-
-	n := 1
-	if pstr.NumFields() > 0 {
-		n = 2
-	}
-	w.Int(-n) // keyed elements
+	w.Int(-(1 + len(elems))) // keyed elements
 
 	// tag
 	tag := types2.EnumTagIndex(enum)
@@ -3686,24 +3719,11 @@ func (w *writer) variantLit(expr syntax.Expr, index int) {
 	w.typ(enum.Field(tag).Type())
 	w.Value(constant.MakeInt64(int64(index)))
 
-	if n == 1 {
-		return
-	}
-
-	// payload
-	w.pos(expr)
-	w.Int(index)
-	w.Code(exprCompLit)
-	w.Sync(pkgbits.SyncCompLit)
-	w.pos(expr)
-	w.typ(payload)
-	switch expr := syntax.Unparen(expr).(type) {
-	case *syntax.CallExpr:
-		w.structElems(pstr, true, expr.ArgList)
-	case *syntax.CompositeLit:
-		w.structElems(pstr, expr.NKeys == 0, expr.ElemList)
-	default:
-		w.p.fatalf(expr, "unexpected variant expression %v", syntax.String(expr))
+	// payload fields, in their slots
+	for _, el := range elems {
+		w.pos(el.value)
+		w.Int(slots[el.field])
+		w.implicitConvExpr(pstr.Field(el.field).Type(), el.value)
 	}
 }
 

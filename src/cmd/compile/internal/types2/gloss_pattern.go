@@ -393,7 +393,7 @@ func arity(t Type, c ctor) []Type {
 	}
 	var s *Struct
 	if e := AsEnumType(t); e != nil {
-		s, _ = e.fields[c.variant].typ.Underlying().(*Struct)
+		s, _ = enumVariantField(e, c.variant).typ.Underlying().(*Struct)
 	} else {
 		s = AsTupleType(t)
 	}
@@ -547,7 +547,7 @@ func (check *Checker) showCtor(t Type, c ctor, sub []string) string {
 		}
 	}
 	if e := AsEnumType(t); e != nil {
-		f := e.fields[c.variant]
+		f := enumVariantField(e, c.variant)
 		switch kindOfVariant(f.typ) {
 		case unitVariant:
 			return "." + f.name

@@ -135,6 +135,8 @@ type Checker struct {
 	prelude         *Package                               // the Gloss prelude, if any
 	isExprs         map[*syntax.IsExpr]int                 // checked x is T expressions: index of member T
 	narrowings      []narrowing                            // narrowed variables, for lowering
+	loopCalls       map[*syntax.CallExpr]*loopCall         // Gloss: prelude method calls expanded into loops
+	expandedFns     map[*syntax.FuncLit]bool               // Gloss: arrow functions whose bodies moved into loops
 	todos           map[syntax.Expr]todoInfo               // Gloss: todo expressions
 	echos           map[syntax.Expr]syntax.Expr            // Gloss: echo expressions and their operands
 	hasTemplates    bool                                   // Gloss: the package has template literals

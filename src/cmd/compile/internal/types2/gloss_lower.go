@@ -33,6 +33,7 @@ func (check *Checker) lowerGloss(files []*syntax.File) {
 	check.exprNarrowings = nil
 	check.lowerNilCompares(files)
 	check.lowerTemplates(files)
+	check.findLoopCalls(files)
 	check.flattenGloss(files)
 	check.lowerContext(files)
 }
@@ -153,6 +154,18 @@ func (l *lowerer) ifStmt(cond syntax.Expr, then []syntax.Stmt) syntax.Stmt {
 	return s
 }
 
+// endBlock sets the end of the block of the if statement (or block) s to
+// end, and returns s.
+func endBlock(s syntax.Stmt, end syntax.Pos) syntax.Stmt {
+	switch s := s.(type) {
+	case *syntax.IfStmt:
+		s.Then.Rbrace = end
+	case *syntax.BlockStmt:
+		s.Rbrace = end
+	}
+	return s
+}
+
 // breakTo returns a break statement leaving target.
 func (l *lowerer) breakTo(target syntax.Stmt) *syntax.BranchStmt {
 	s := new(syntax.BranchStmt)
@@ -198,6 +211,9 @@ func (l *lowerer) breakTo(target syntax.Stmt) *syntax.BranchStmt {
 // The switch statement keeps its identity, so that break statements in
 // the bodies and labels on the switch remain valid.
 func (check *Checker) lowerPatternSwitch(ps patternSwitchStmt) {
+	if check.lowerTagSwitch(ps) {
+		return
+	}
 	s := ps.stmt
 	l := &lowerer{check, s.Pos()}
 
@@ -205,9 +221,15 @@ func (check *Checker) lowerPatternSwitch(ps patternSwitchStmt) {
 	list := []syntax.Stmt{l.define(tmpName, s.Tag)}
 	var defaultBody []syntax.Stmt
 	var defaultPos syntax.Pos
-	for _, pc := range ps.clauses {
+	for ci, pc := range ps.clauses {
 		c := pc.clause
 		l.pos = c.Pos()
+		// The blocks made for the clause end where the clause ends, so
+		// that the scopes of statements in its body nest inside them.
+		end := s.Rbrace
+		if ci+1 < len(ps.clauses) {
+			end = ps.clauses[ci+1].clause.Pos()
+		}
 		if pc.pats == nil {
 			defaultBody = c.Body
 			defaultPos = c.Pos()
@@ -233,11 +255,11 @@ func (check *Checker) lowerPatternSwitch(ps patternSwitchStmt) {
 		}
 		body := append(append([]syntax.Stmt(nil), c.Body...), l.breakTo(s))
 		if c.Guard != nil {
-			then = append(then, l.ifStmt(c.Guard, body))
+			then = append(then, endBlock(l.ifStmt(c.Guard, body), end))
 		} else {
 			then = append(then, body...)
 		}
-		list = append(list, l.ifStmt(cond, then))
+		list = append(list, endBlock(l.ifStmt(cond, then), end))
 	}
 	if defaultBody != nil && len(ps.clauses) > 0 && ps.clauses[len(ps.clauses)-1].pats != nil {
 		// The default clause is not last: its body now follows the
@@ -258,10 +280,206 @@ func (check *Checker) lowerPatternSwitch(ps patternSwitchStmt) {
 	s.Body = []*syntax.CaseClause{dflt}
 }
 
+// lowerTagSwitch lowers the pattern switch ps, if it is a switch on the
+// variant of an enum (or the member of a union) of a simple form, to a
+// switch on the tag:
+//
+//	switch .subject := x; .subject._tag {
+//	case 0:
+//		if <rest of first pattern for variant 0> { binds; body; break }
+//		...
+//	case 1:
+//		...
+//	default:
+//		<default body>
+//	}
+//
+// which the compiler can dispatch with a jump table or binary search
+// instead of testing the cases in turn. Breaks in the bodies still leave
+// the switch. It reports whether it lowered ps; if not, ps is lowered
+// case by case (see lowerPatternSwitch).
+//
+// The form requires that every case has a single variant or member
+// pattern, that the cases of each variant are adjacent (so that the
+// cases stay in source order), that the switch has no init statement,
+// and, if there is a default body, that the last case of each variant
+// always matches (otherwise a variant whose cases all fail would have to
+// continue with the default body).
+func (check *Checker) lowerTagSwitch(ps patternSwitchStmt) bool {
+	s := ps.stmt
+	if s.Init != nil {
+		return false
+	}
+	var tagF *Var
+	var tagIdx int
+	if e := AsEnumType(ps.subject); e != nil {
+		tagF, tagIdx = enumTagField(e), EnumTagIndex(e)
+	} else if u := AsUnionType(ps.subject); u != nil {
+		tagF, tagIdx = u.fields[0], 0
+	} else {
+		return false
+	}
+
+	l := &lowerer{check, s.Pos()}
+
+	// Without guards, no code runs between the dispatch on the tag and
+	// the bindings, so a subject that is a local variable v or *v can be
+	// read in place instead of being copied first.
+	var subject path
+	var tmpName *syntax.Name
+	if v, deref := check.localSubject(s.Tag); v != nil && !hasGuards(ps) {
+		subject = path{v: v, deref: deref}
+	} else {
+		var tmp *Var
+		tmp, tmpName = l.newVar(".subject", ps.subject)
+		subject = path{v: tmp}
+	}
+
+	// Group the cases by tag, in source order.
+	type group struct {
+		tag   int
+		items []*patternClause
+	}
+	var groups []*group
+	var dflt *patternClause
+	seen := make(map[int]bool)
+	for i := range ps.clauses {
+		pc := ps.clauses[i]
+		if pc.pats == nil {
+			dflt = ps.clauses[i]
+			groups = append(groups, nil) // the default's position
+			continue
+		}
+		if len(pc.pats) != 1 || pc.pats[0] == nil {
+			return false
+		}
+		p := pc.pats[0]
+		if p.kind != patVariant && p.kind != patUnion {
+			return false
+		}
+		if n := len(groups); n > 0 && groups[n-1] != nil && groups[n-1].tag == p.index {
+			groups[n-1].items = append(groups[n-1].items, pc)
+			continue
+		}
+		if seen[p.index] {
+			return false // not adjacent
+		}
+		seen[p.index] = true
+		groups = append(groups, &group{tag: p.index, items: []*patternClause{pc}})
+	}
+	if dflt != nil && len(dflt.clause.Body) > 0 {
+		for _, g := range groups {
+			if g == nil {
+				continue
+			}
+			last := g.items[len(g.items)-1]
+			if last.clause.Guard != nil || l.restTest(last.pats[0], subject) != nil {
+				return false
+			}
+		}
+	}
+
+	// The end of each source case: the start of the next one.
+	ends := make(map[*syntax.CaseClause]syntax.Pos)
+	for i, pc := range ps.clauses {
+		end := s.Rbrace
+		if i+1 < len(ps.clauses) {
+			end = ps.clauses[i+1].clause.Pos()
+		}
+		ends[pc.clause] = end
+	}
+
+	var clauses []*syntax.CaseClause
+	for _, g := range groups {
+		if g == nil {
+			clauses = append(clauses, dflt.clause)
+			continue
+		}
+		first := g.items[0].clause
+		cc := new(syntax.CaseClause)
+		cc.SetPos(first.Pos())
+		cc.Colon = first.Colon
+		l.pos = first.Pos()
+		cc.Cases = l.intConst(tagF.typ, int64(g.tag))
+		for _, pc := range g.items {
+			c := pc.clause
+			l.pos = c.Pos()
+			end := ends[c]
+			p := pc.pats[0]
+			then := l.patternBinds(p, subject)
+			body := append(append([]syntax.Stmt(nil), c.Body...), l.breakTo(s))
+			if c.Guard != nil {
+				then = append(then, endBlock(l.ifStmt(c.Guard, body), end))
+			} else {
+				then = append(then, body...)
+			}
+			cc.Body = append(cc.Body, endBlock(l.ifStmt(l.restTest(p, subject), then), end))
+		}
+		clauses = append(clauses, cc)
+	}
+
+	l.pos = s.Pos()
+	if tmpName != nil {
+		s.Init = l.define(tmpName, s.Tag)
+	}
+	s.Tag = l.expr(subject.sel(ps.subject, tagF, tagIdx))
+	s.Body = clauses
+	return true
+}
+
+// localSubject returns the local variable v if the switch subject e is v
+// or *v, and reports whether it is *v.
+func (check *Checker) localSubject(e syntax.Expr) (v *Var, deref bool) {
+	e = syntax.Unparen(e)
+	if op, ok := e.(*syntax.Operation); ok && op.Op == syntax.Mul && op.Y == nil {
+		e, deref = syntax.Unparen(op.X), true
+	}
+	n, ok := e.(*syntax.Name)
+	if !ok || check.Uses == nil {
+		return nil, false
+	}
+	v, _ = check.Uses[n].(*Var)
+	if v == nil || v.Kind() == PackageVar || v.Kind() == FieldVar {
+		return nil, false
+	}
+	if deref {
+		if _, ok := v.typ.Underlying().(*Pointer); !ok {
+			return nil, false
+		}
+	}
+	return v, deref
+}
+
+func hasGuards(ps patternSwitchStmt) bool {
+	for _, pc := range ps.clauses {
+		if pc.clause.Guard != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// restTest returns the test of the pattern p, a variant or union member
+// pattern, on the value at x, without the test of the tag: the tests of
+// its sub-patterns, or nil if there are none.
+func (l *lowerer) restTest(p *pattern, x path) syntax.Expr {
+	if p.kind != patVariant {
+		return nil
+	}
+	enum := AsEnumType(p.typ)
+	slots := EnumPayloadSlots(enum, p.index)
+	var cond syntax.Expr
+	for _, el := range p.elems {
+		cond = l.and(cond, l.patternTest(el.pat, x.sel(p.typ, enum.fields[slots[el.field]], slots[el.field])))
+	}
+	return cond
+}
+
 // A path is an access path to a part of a matched value: a variable
 // followed by field selections.
 type path struct {
 	v     *Var
+	deref bool // the path starts at *v
 	steps []pathStep
 }
 
@@ -274,12 +492,20 @@ type pathStep struct {
 // sel returns the path p.f.
 func (p path) sel(recv Type, f *Var, index int) path {
 	steps := append(append([]pathStep(nil), p.steps...), pathStep{recv, f, index})
-	return path{p.v, steps}
+	return path{p.v, p.deref, steps}
 }
 
 // expr returns a new expression for the path p.
 func (l *lowerer) expr(p path) syntax.Expr {
 	var x syntax.Expr = l.use(p.v)
+	if p.deref {
+		op := new(syntax.Operation)
+		op.SetPos(l.pos)
+		op.Op = syntax.Mul
+		op.X = x
+		l.check.recordTypeAndValue(op, variable, p.v.typ.Underlying().(*Pointer).base, nil)
+		x = op
+	}
 	for _, st := range p.steps {
 		x = l.field(x, st.recv, st.f, st.index)
 	}
@@ -313,10 +539,9 @@ func (l *lowerer) patternTest(p *pattern, x path) syntax.Expr {
 		enum := AsEnumType(p.typ)
 		tag := enumTagField(enum)
 		cond := syntax.Expr(l.binary(syntax.Eql, l.expr(x.sel(p.typ, tag, EnumTagIndex(enum))), l.intConst(tag.typ, int64(p.index)), Typ[Bool]))
-		vf := enum.fields[p.index]
-		payload, _ := vf.typ.Underlying().(*Struct)
+		slots := EnumPayloadSlots(enum, p.index)
 		for _, el := range p.elems {
-			px := x.sel(p.typ, vf, p.index).sel(vf.typ, payload.fields[el.field], el.field)
+			px := x.sel(p.typ, enum.fields[slots[el.field]], slots[el.field])
 			cond = l.and(cond, l.patternTest(el.pat, px))
 		}
 		return cond
@@ -352,11 +577,10 @@ func (l *lowerer) patternBinds(p *pattern, x path) []syntax.Stmt {
 
 	case patVariant:
 		enum := AsEnumType(p.typ)
-		vf := enum.fields[p.index]
-		payload, _ := vf.typ.Underlying().(*Struct)
+		slots := EnumPayloadSlots(enum, p.index)
 		var list []syntax.Stmt
 		for _, el := range p.elems {
-			px := x.sel(p.typ, vf, p.index).sel(vf.typ, payload.fields[el.field], el.field)
+			px := x.sel(p.typ, enum.fields[slots[el.field]], slots[el.field])
 			list = append(list, l.patternBinds(el.pat, px)...)
 		}
 		return list

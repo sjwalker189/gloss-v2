@@ -21,7 +21,6 @@ import (
 	"go/constant"
 	. "internal/types/errors"
 	"path/filepath"
-	"reflect"
 	"strconv"
 )
 
@@ -167,45 +166,40 @@ func (check *Checker) lowerTemplates(files []*syntax.File) {
 	if !check.hasTemplates {
 		return
 	}
-	for _, file := range files {
-		replaceExprs(reflect.ValueOf(file), func(e syntax.Expr) syntax.Expr {
-			t, ok := e.(*syntax.TemplateLit)
-			if !ok {
-				return nil
+	replaceSome(files, func(e syntax.Expr) bool {
+		_, ok := e.(*syntax.TemplateLit)
+		return ok
+	}, func(e syntax.Expr) syntax.Expr {
+		t := e.(*syntax.TemplateLit)
+		l := &lowerer{check, t.Pos()}
+		if len(t.Exprs) == 0 {
+			typ := check.exprType(t)
+			if typ == nil {
+				typ = Typ[String]
 			}
-			l := &lowerer{check, t.Pos()}
-			if len(t.Exprs) == 0 {
-				typ := check.exprType(t)
-				if typ == nil {
-					typ = Typ[String]
-				}
-				return l.stringConst(typ, t.Parts[0])
+			return l.stringConst(typ, t.Parts[0])
+		}
+		var sum syntax.Expr
+		add := func(x syntax.Expr) {
+			if sum == nil {
+				sum = x
+			} else {
+				sum = l.binary(syntax.Add, sum, x, Typ[String])
 			}
-			var sum syntax.Expr
-			add := func(x syntax.Expr) {
-				if sum == nil {
-					sum = x
-				} else {
-					sum = l.binary(syntax.Add, sum, x, Typ[String])
-				}
+		}
+		for i, part := range t.Parts {
+			if part != "" || i == 0 && len(t.Exprs) == 0 {
+				add(l.stringConst(Typ[String], part))
 			}
-			for i, part := range t.Parts {
-				if part != "" || i == 0 && len(t.Exprs) == 0 {
-					add(l.stringConst(Typ[String], part))
-				}
-				if i < len(t.Exprs) {
-					x := t.Exprs[i]
-					if typ := check.exprType(x); typ == nil || !Identical(typ, Typ[String]) {
-						l.pos = x.Pos()
-						x = l.call(check.preludeFunc("Gloss_str"), x)
-						l.pos = t.Pos()
-					}
-					add(x)
-				}
+			if i < len(t.Exprs) {
+				x := t.Exprs[i]
+				l.pos = x.Pos()
+				add(l.templateString(x))
+				l.pos = t.Pos()
 			}
-			return sum
-		}, make(map[any]bool))
-	}
+		}
+		return sum
+	})
 }
 
 // stringConst returns the string constant s of type typ.
@@ -276,4 +270,67 @@ func (f *flattener) echo(e, arg syntax.Expr) syntax.Expr {
 	stmt.X = call
 	f.out = append(f.out, stmt)
 	return l.use(tv)
+}
+
+// templateString returns an expression formatting x for a template
+// literal. Values of basic types without methods are formatted with
+// strconv through small prelude helpers (as fmt.Sprint would format them,
+// without boxing them in an interface); other values with Gloss_str,
+// which uses fmt.Sprint.
+func (l *lowerer) templateString(x syntax.Expr) syntax.Expr {
+	check := l.check
+	typ := check.exprType(x)
+	if typ == nil {
+		return l.call(check.preludeFunc("Gloss_str"), x)
+	}
+	if Identical(typ, Typ[String]) {
+		return x
+	}
+	b, _ := typ.Underlying().(*Basic)
+	if b == nil || hasFormatMethod(typ) {
+		return l.call(check.preludeFunc("Gloss_str"), x)
+	}
+	info := b.Info()
+	switch {
+	case info&IsString != 0:
+		return l.convert(Typ[String], x)
+	case info&IsBoolean != 0:
+		return l.call(check.preludeFunc("Gloss_strBool"), l.convert(Typ[Bool], x))
+	case info&IsInteger != 0 && info&IsUnsigned != 0:
+		return l.call(check.preludeFunc("Gloss_strUint"), l.convert(Typ[Uint64], x))
+	case info&IsInteger != 0:
+		return l.call(check.preludeFunc("Gloss_strInt"), l.convert(Typ[Int64], x))
+	case b.kind == Float32:
+		return l.call(check.preludeFunc("Gloss_strFloat32"), l.convert(Typ[Float32], x))
+	case info&IsFloat != 0:
+		return l.call(check.preludeFunc("Gloss_strFloat64"), l.convert(Typ[Float64], x))
+	}
+	return l.call(check.preludeFunc("Gloss_str"), x)
+}
+
+// hasFormatMethod reports whether values of type t have a String or Error
+// method, which fmt.Sprint would use.
+func hasFormatMethod(t Type) bool {
+	for _, name := range []string{"String", "Error"} {
+		if obj, _, _ := LookupFieldOrMethod(t, true, nil, name); obj != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// convert returns the conversion to(x), or x if it already has type to.
+func (l *lowerer) convert(to *Basic, x syntax.Expr) syntax.Expr {
+	if typ := l.check.exprType(x); typ != nil && Identical(typ, to) {
+		return x
+	}
+	fun := syntax.NewName(l.pos, to.name)
+	l.check.recordUse(fun, Universe.Lookup(to.name))
+	l.check.recordTypeAndValue(fun, typexpr, to, nil)
+	c := new(syntax.CallExpr)
+	c.SetPos(l.pos)
+	c.Fun = fun
+	c.ArgList = []syntax.Expr{x}
+	l.check.recordTypeAndValue(c, value, to, nil)
+	return c
 }

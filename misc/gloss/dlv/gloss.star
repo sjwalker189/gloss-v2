@@ -18,7 +18,7 @@
 # Gloss lowers enums, unions and tuples to ordinary structs, so plain
 # `print` works too; `gp` just decodes the layout:
 #
-#	enum   struct{ <variant payload structs...>; _tag uint8 }  (tag is last)
+#	enum   struct{ _ [0]struct{ <variants with slot lists in tags> }; _0 T0; ...; _tag uint8 }
 #	union  struct{ _tag uint8; [Nil struct{}]; V1 T1; V2 T2 ... }
 #	tuple  struct{ F0 T0 `gloss:"tuple"`; F1 T1 ... }
 
@@ -48,7 +48,60 @@ def _is_tuple(v):
     return True
 
 def _is_enum(v):
-    return v.Kind == _STRUCT and len(v.Children) > 0 and _is_tag(v.Children[-1])
+    return v.Kind == _STRUCT and len(v.Children) > 1 and _is_tag(v.Children[-1]) and v.Children[0].Name.split(".")[-1] == "_"
+
+def _split_top(text, sep):
+    # Splits text at sep where it isn't nested in braces or quotes.
+    parts, depth, quoted, cur, i = [], 0, False, "", 0
+    for _ in range(len(text)):
+        if i >= len(text):
+            break
+        c = text[i]
+        if c == "\\" and quoted:
+            cur += text[i:i + 2]
+            i += 2
+            continue
+        if c == '"':
+            quoted = not quoted
+        elif not quoted and c == "{":
+            depth += 1
+        elif not quoted and c == "}":
+            depth -= 1
+        if not quoted and depth == 0 and text[i:i + len(sep)] == sep:
+            parts.append(cur)
+            cur = ""
+            i += len(sep)
+            continue
+        cur += c
+        i += 1
+    if cur.strip() != "":
+        parts.append(cur)
+    return parts
+
+def _variants(v):
+    # Decodes the type of the zero-size first field:
+    # [0]struct { Name payload "gloss:\"variant,1,2\""; ... }
+    t = v.Children[0].RealType or v.Children[0].Type
+    body = t[t.find("{") + 1:t.rfind("}")]
+    out = []
+    for f in _split_top(body, "; "):
+        f = f.strip()
+        name = f.split(" ")[0].split(".")[-1]
+        q = f.rfind(" \"")
+        payload = f[len(f.split(" ")[0]) + 1:q] if q > 0 else f[len(f.split(" ")[0]) + 1:]
+        tag = f[q:] if q > 0 else ""
+        nums = tag.replace("\\", "").replace('"', "").split("variant")[-1]
+        slots = [int(n) for n in nums.split(",") if n.strip().isdigit()]
+        kind = "unit"
+        fields = []
+        if "tuple" in payload:
+            kind = "tuple"
+        elif payload.strip() != "struct {}":
+            kind = "struct"
+            inner = payload[payload.find("{") + 1:payload.rfind("}")]
+            fields = [p.strip().split(" ")[0].split(".")[-1] for p in _split_top(inner, "; ")]
+        out.append((name, kind, slots, fields))
+    return out
 
 def _is_union(v):
     return v.Kind == _STRUCT and len(v.Children) > 0 and _is_tag(v.Children[0])
@@ -60,13 +113,6 @@ def _short(typ):
 
 def _fields(v):
     return ", ".join([c.Name.split(".")[-1] + ": " + _fmt(c) for c in v.Children])
-
-def _payload(name, p):
-    if len(p.Children) == 0:
-        return name
-    if _is_tuple(p):
-        return name + "(" + ", ".join([_fmt(c) for c in p.Children]) + ")"
-    return name + "{" + _fields(p) + "}"
 
 def _fmt(v):
     if v.Unreadable:
@@ -83,15 +129,19 @@ def _fmt(v):
         return v.Type
     if _is_enum(v):
         tag = int(v.Children[-1].Value)
-        variants = v.Children[:-1]
+        variants = _variants(v)
         if tag >= len(variants):
             return v.Type + "<bad tag " + str(tag) + ">"
-        p = variants[tag]
-        name = p.Name.split(".")[-1]
+        name, kind, slots, fields = variants[tag]
         typ = _short(v.Type)
-        if typ in ("Option", "Result"):
-            return _payload(name, p)
-        return _payload(typ + "." + name, p)
+        if typ not in ("Option", "Result"):
+            name = typ + "." + name
+        vals = [_fmt(v.Children[s]) for s in slots if s < len(v.Children)]
+        if kind == "unit":
+            return name
+        if kind == "tuple":
+            return name + "(" + ", ".join(vals) + ")"
+        return name + "{" + ", ".join([fields[i] + ": " + vals[i] for i in range(min(len(fields), len(vals)))]) + "}"
     if _is_union(v):
         tag = int(v.Children[0].Value)
         arms = v.Children[1:]

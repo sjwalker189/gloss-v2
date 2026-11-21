@@ -193,13 +193,13 @@ func tryVariants(t Type) (okIndex, failIndex int, option, ok bool) {
 		return 0, 0, false, false
 	}
 	oneElem := func(i int) bool {
-		tup := AsTupleType(s.fields[i].typ)
+		tup := AsTupleType(enumVariantField(s, i).typ)
 		return tup != nil && len(tup.fields) == 1
 	}
 	if i, j := enumVariantIndex(s, "Ok"), enumVariantIndex(s, "Err"); i >= 0 && j >= 0 && oneElem(i) && oneElem(j) {
 		return i, j, false, true
 	}
-	if i, j := enumVariantIndex(s, "Some"), enumVariantIndex(s, "None"); i >= 0 && j >= 0 && oneElem(i) && kindOfVariant(s.fields[j].typ) == unitVariant {
+	if i, j := enumVariantIndex(s, "Some"), enumVariantIndex(s, "None"); i >= 0 && j >= 0 && oneElem(i) && kindOfVariant(enumVariantField(s, j).typ) == unitVariant {
 		return i, j, true, true
 	}
 	return 0, 0, false, false
@@ -208,7 +208,7 @@ func tryVariants(t Type) (okIndex, failIndex int, option, ok bool) {
 // variantElem returns the type of the single element of tuple variant
 // index of the enum type t.
 func variantElem(t Type, index int) Type {
-	return AsTupleType(AsEnumType(t).fields[index].typ).fields[0].typ
+	return AsTupleType(enumVariantField(AsEnumType(t), index).typ).fields[0].typ
 }
 
 // tryExpr type-checks x?: if x is the Ok (or Some) variant, x? is its
