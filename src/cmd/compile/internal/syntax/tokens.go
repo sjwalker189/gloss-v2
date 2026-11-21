@@ -68,6 +68,10 @@ const (
 	_Type        // type
 	_Var         // var
 
+	// Gloss tokens (only produced when scanning Gloss source)
+	_FatArrow // =>
+	_Question // ?
+
 	// empty line comment to exclude it from .String
 	tokenCount //
 )

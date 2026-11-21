@@ -593,6 +593,11 @@ type g struct {
 	// valgrindStackID is used to track what memory is used for stacks when a program is
 	// built with the "valgrind" build tag, otherwise it is unused.
 	valgrindStackID uintptr
+
+	// glossctx is the Gloss implicit context of the goroutine, a
+	// *gloss/core.Context, or nil (see gloss.go). New goroutines start
+	// with the context of the goroutine creating them.
+	glossctx unsafe.Pointer
 }
 
 // gTrackingPeriod is the number of transitions out of _Grunning between

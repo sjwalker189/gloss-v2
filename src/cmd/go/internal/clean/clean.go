@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"internal/gloss"
 	"io"
 	"io/fs"
 	"os"
@@ -354,8 +355,13 @@ func clean(p *load.Package) {
 			toRemove[base+".test"] = true
 			toRemove[base+".test.exe"] = true
 		}
+		if base, found := strings.CutSuffix(name, "_test"+gloss.Ext); found {
+			toRemove[base+".test"] = true
+			toRemove[base+".test.exe"] = true
+		}
 
-		if base, found := strings.CutSuffix(name, ".go"); found {
+		if gloss.IsSourceFile(name) {
+			base := gloss.TrimSourceExt(name)
 			// TODO(adg,rsc): check that this .go file is actually
 			// in "package main", and therefore capable of building
 			// to an executable file.

@@ -38,6 +38,13 @@ func StartPos(n Node) Pos {
 			return n.Pos()
 		case *KeyValueExpr:
 			m = n.Key
+		case *UnionType:
+			m = n.ElemList[0]
+		case *IsExpr:
+			m = n.X
+		// case *SpreadExpr:
+		// case *AutoCastExpr:
+		// case *TransmuteExpr:
 		// case *FuncLit:
 		// case *ParenExpr:
 		case *SelectorExpr:
@@ -184,6 +191,31 @@ func EndPos(n Node) Pos {
 			return n.Rbrace
 		case *KeyValueExpr:
 			m = n.Value
+		case *SpreadExpr:
+			m = n.X
+		case *TupleExpr:
+			return n.Rparen
+		case *EnumType:
+			return n.Rbrace
+		case *ImplicitSelector:
+			m = n.Sel
+		case *UnionType:
+			m = n.ElemList[len(n.ElemList)-1]
+		case *IsExpr:
+			m = n.Type
+		case *TryExpr:
+			p := EndPos(n.X)
+			return MakePos(p.Base(), p.Line(), p.Col()+1)
+		case *SwitchExpr:
+			return n.Rbrace
+		case *TupleType:
+			return n.Rparen
+		case *AutoCastExpr:
+			m = n.X
+		case *TransmuteExpr:
+			m = n.X
+		case *OverloadDecl:
+			return n.Rbrace
 		case *FuncLit:
 			m = n.Body
 		case *ParenExpr:

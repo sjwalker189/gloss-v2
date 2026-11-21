@@ -15,6 +15,16 @@ import (
 // conversion type-checks the conversion T(x).
 // The result is in x.
 func (check *Checker) conversion(x *operand, T Type) {
+	if check.gloss() && !Identical(x.typ(), T) {
+		// Gloss: converting a member value to a union is like assigning it.
+		if u := AsUnionType(T); u != nil && check.unionAssignment(x, T, u, "conversion") {
+			if x.isValid() {
+				x.mode_ = value
+				x.typ_ = T
+			}
+			return
+		}
+	}
 	constArg := x.mode() == constant_
 
 	constConvertibleTo := func(T Type, val *constant.Value) bool {

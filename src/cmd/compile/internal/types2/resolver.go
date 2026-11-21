@@ -202,6 +202,10 @@ func (check *Checker) importPackage(pos syntax.Pos, path, dir string) *Package {
 func (check *Checker) collectObjects() {
 	pkg := check.pkg
 
+	if check.gloss() && check.conf.GlossPrelude != "" && pkg.path != check.conf.GlossPrelude {
+		check.declarePrelude()
+	}
+
 	// pkgImports is the set of packages already imported by any package file seen
 	// so far. Used to avoid duplicate entries in pkg.imports. Allocate and populate
 	// it (pkg.imports may not be empty if we are checking test files incrementally).
@@ -467,6 +471,10 @@ func (check *Checker) collectObjects() {
 				// them with their receiver base type, below.
 				check.objMap[obj] = info
 				obj.setOrder(uint32(len(check.objMap)))
+
+			case *syntax.OverloadDecl:
+				obj := &OverloadSet{object: object{nil, s.Name.Pos(), pkg, s.Name.Value, nil, 0, nopos}, decl: s}
+				check.declarePkgObj(s.Name, obj, &declInfo{file: fileScope, version: check.version})
 
 			default:
 				check.errorf(s, InvalidSyntaxTree, "unknown syntax.Decl node %T", s)

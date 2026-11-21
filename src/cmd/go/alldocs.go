@@ -20,6 +20,7 @@
 //	env         print Go environment information
 //	fix         apply fixes suggested by static checkers
 //	fmt         gofmt (reformat) package sources
+//	lsp         run the Gloss language server
 //	generate    generate Go files by processing source
 //	get         add dependencies to current module and install them
 //	install     compile and install packages and dependencies
@@ -552,6 +553,17 @@
 // To run gofmt with specific options, run gofmt itself.
 //
 // See also: go fix, go vet.
+//
+// # Run the Gloss language server
+//
+// Usage:
+//
+//	go lsp
+//
+// Lsp runs the Gloss language server, which speaks the Language Server
+// Protocol over standard input and output. It reports the errors of Gloss
+// packages and provides hover information, definitions, completion,
+// document symbols and formatting for Gloss (.gl) files.
 //
 // # Generate Go files by processing source
 //

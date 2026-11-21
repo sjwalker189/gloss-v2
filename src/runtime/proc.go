@@ -4533,6 +4533,7 @@ func gdestroy(gp *g) {
 	gp._defer = nil // should be true already but just in case.
 	gp._panic = nil // non-nil for Goexit during panic. points at stack-allocated data.
 	gp.writebuf = nil
+	gp.glossctx = nil
 	gp.waitreason = waitReasonZero
 	gp.param = nil
 	gp.labels = nil
@@ -5390,6 +5391,7 @@ func newproc1(fn *funcval, callergp *g, callerpc uintptr, parked bool, waitreaso
 	newg.sched.g = guintptr(unsafe.Pointer(newg))
 	gostartcallfn(&newg.sched, fn)
 	newg.parentGoid = callergp.goid
+	newg.glossctx = callergp.glossctx
 	newg.gopc = callerpc
 	newg.ancestors = saveAncestors(callergp)
 	newg.startpc = fn.fn

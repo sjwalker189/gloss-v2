@@ -30,6 +30,7 @@ const (
 	commaok                      // like value, but operand may be used in a comma,ok expression
 	commaerr                     // like commaok, but second value is error, not boolean
 	cgofunc                      // operand is a cgo function
+	deferred                     // Gloss: call argument whose checking waits for its parameter type (see checkDeferredArgs)
 )
 
 var operandModeString = [...]string{
@@ -45,6 +46,7 @@ var operandModeString = [...]string{
 	commaok:   "comma, ok expression",
 	commaerr:  "comma, error expression",
 	cgofunc:   "cgo function",
+	deferred:  "deferred argument",
 }
 
 // An operand represents an intermediate value during type checking.

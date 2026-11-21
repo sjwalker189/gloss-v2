@@ -115,6 +115,9 @@ func (check *Checker) objDecl(obj Object) {
 				// as an empty signature, which makes it impossible to
 				// initialize a variable with the function.
 			}
+		case *OverloadSet:
+			check.errorf(obj, InvalidCall, "overload set %s refers to itself", obj.name)
+			obj.setType(Typ[Invalid])
 		default:
 			panic("unreachable")
 		}
@@ -160,6 +163,8 @@ func (check *Checker) objDecl(obj Object) {
 	case *Func:
 		// functions may be recursive - no need to track dependencies
 		check.funcDecl(obj, d)
+	case *OverloadSet:
+		check.overloadDecl(obj)
 	default:
 		panic("unreachable")
 	}
@@ -382,7 +387,7 @@ func (check *Checker) varDecl(obj *Var, lhs []*Var, typ, init syntax.Expr) {
 	if lhs == nil || len(lhs) == 1 {
 		assert(lhs == nil || lhs[0] == obj)
 		var x operand
-		check.expr(newTarget(obj.typ, obj.name), &x, init)
+		check.exprExpected(newTarget(obj.typ, obj.name), &x, init, obj.typ)
 		check.initVar(obj, &x, "variable declaration")
 		return
 	}

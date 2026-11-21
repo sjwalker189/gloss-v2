@@ -16,6 +16,7 @@ type Mode uint
 // Modes supported by the parser.
 const (
 	CheckBranches Mode = 1 << iota // check correct use of labels, break, continue, and goto statements
+	GlossMode                      // parse Gloss (.gl) syntax instead of Go syntax
 )
 
 // Error describes a syntax error. Error implements the error interface.

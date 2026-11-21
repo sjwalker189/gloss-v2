@@ -37,6 +37,12 @@ func (check *Checker) assignment(x *operand, T Type, context string) {
 		return
 	}
 
+	if check.gloss() && T != nil {
+		if u := AsUnionType(T); u != nil && check.unionAssignment(x, T, u, context) {
+			return
+		}
+	}
+
 	if isUntyped(x.typ()) {
 		target := T
 		// spec: "If an untyped constant is assigned to a variable of interface
@@ -265,7 +271,7 @@ func (check *Checker) assignVar(lhs, rhs syntax.Expr, x *operand, context string
 			}
 		}
 		x = new(operand)
-		check.expr(target, x, rhs)
+		check.exprExpected(target, x, rhs, T)
 	}
 
 	if T == nil && context == "assignment" {
@@ -400,14 +406,14 @@ func (check *Checker) initVars(lhs []*Var, orig_rhs []syntax.Expr, returnStmt sy
 
 	// If we have a n:n mapping from lhs variable to rhs expression,
 	// each value can be assigned to its corresponding variable.
-	if l == r && !isCall {
+	if l == r && (!isCall || l == 1 && check.gloss()) {
 		var x operand
 		for i, lhs := range lhs {
 			desc := lhs.name
 			if returnStmt != nil && desc == "" {
 				desc = "result variable"
 			}
-			check.expr(newTarget(lhs.typ, desc), &x, orig_rhs[i])
+			check.exprExpected(newTarget(lhs.typ, desc), &x, orig_rhs[i], lhs.typ)
 			check.initVar(lhs, &x, context)
 		}
 		return
@@ -435,6 +441,9 @@ func (check *Checker) initVars(lhs []*Var, orig_rhs []syntax.Expr, returnStmt sy
 	}
 
 	rhs, commaOk := check.multiExpr(orig_rhs[0], l == 2 && returnStmt == nil)
+	if check.gloss() {
+		rhs = check.adjustTupleRhs(orig_rhs[0], rhs, l)
+	}
 	r = len(rhs)
 	if l == r {
 		for i, lhs := range lhs {
@@ -484,7 +493,7 @@ func (check *Checker) assignVars(lhs, orig_rhs []syntax.Expr) {
 
 	// If we have a n:n mapping from lhs variable to rhs expression,
 	// each value can be assigned to its corresponding variable.
-	if l == r && !isCall {
+	if l == r && (!isCall || l == 1 && check.gloss()) {
 		for i, lhs := range lhs {
 			check.assignVar(lhs, orig_rhs[i], nil, context)
 		}
@@ -504,6 +513,9 @@ func (check *Checker) assignVars(lhs, orig_rhs []syntax.Expr) {
 	}
 
 	rhs, commaOk := check.multiExpr(orig_rhs[0], l == 2)
+	if check.gloss() {
+		rhs = check.adjustTupleRhs(orig_rhs[0], rhs, l)
+	}
 	r = len(rhs)
 	if l == r {
 		for i, lhs := range lhs {

@@ -1,0 +1,377 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// This file implements a language server for Gloss (the Language Server
+// Protocol over standard input and output).
+
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// A message is a JSON-RPC 2.0 request, response or notification.
+type message struct {
+	JSONRPC string           `json:"jsonrpc"`
+	ID      *json.RawMessage `json:"id,omitempty"`
+	Method  string           `json:"method,omitempty"`
+	Params  json.RawMessage  `json:"params,omitempty"`
+	Result  any              `json:"result,omitempty"`
+	Error   *rpcError        `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type position struct {
+	Line      int `json:"line"`
+	Character int `json:"character"`
+}
+
+type lspRange struct {
+	Start position `json:"start"`
+	End   position `json:"end"`
+}
+
+type location struct {
+	URI   string   `json:"uri"`
+	Range lspRange `json:"range"`
+}
+
+type textDocumentPosition struct {
+	TextDocument struct {
+		URI string `json:"uri"`
+	} `json:"textDocument"`
+	Position position `json:"position"`
+}
+
+// A server is the state of the language server.
+type server struct {
+	out   *bufio.Writer
+	outMu sync.Mutex
+
+	mu       sync.Mutex
+	docs     map[string]string    // open documents: path -> text
+	checked  map[string]*pkgState // package directory -> last check
+	timers   map[string]*time.Timer
+	diagFor  map[string][]string // package directory -> files with diagnostics
+	shutdown bool
+}
+
+func runLSP(in io.Reader, out io.Writer) error {
+	s := &server{
+		out:     bufio.NewWriter(out),
+		docs:    make(map[string]string),
+		checked: make(map[string]*pkgState),
+		timers:  make(map[string]*time.Timer),
+		diagFor: make(map[string][]string),
+	}
+	r := bufio.NewReader(in)
+	for {
+		msg, err := readMessage(r)
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if msg.Method == "exit" {
+			return nil
+		}
+		s.handle(msg)
+	}
+}
+
+func readMessage(r *bufio.Reader) (*message, error) {
+	length := -1
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			return nil, err
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" {
+			break
+		}
+		if v, ok := strings.CutPrefix(line, "Content-Length:"); ok {
+			length, err = strconv.Atoi(strings.TrimSpace(v))
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if length < 0 {
+		return nil, fmt.Errorf("missing Content-Length")
+	}
+	body := make([]byte, length)
+	if _, err := io.ReadFull(r, body); err != nil {
+		return nil, err
+	}
+	msg := new(message)
+	if err := json.Unmarshal(body, msg); err != nil {
+		return nil, err
+	}
+	return msg, nil
+}
+
+func (s *server) send(msg *message) {
+	msg.JSONRPC = "2.0"
+	body, err := json.Marshal(msg)
+	if err != nil {
+		return
+	}
+	s.outMu.Lock()
+	defer s.outMu.Unlock()
+	fmt.Fprintf(s.out, "Content-Length: %d\r\n\r\n", len(body))
+	s.out.Write(body)
+	s.out.Flush()
+}
+
+func (s *server) reply(id *json.RawMessage, result any) {
+	if id == nil {
+		return
+	}
+	if result == nil {
+		result = json.RawMessage("null")
+	}
+	s.send(&message{ID: id, Result: result})
+}
+
+func (s *server) notify(method string, params any) {
+	p, _ := json.Marshal(params)
+	s.send(&message{Method: method, Params: p})
+}
+
+func (s *server) handle(msg *message) {
+	switch msg.Method {
+	case "initialize":
+		s.reply(msg.ID, map[string]any{
+			"capabilities": map[string]any{
+				"textDocumentSync":           1, // full
+				"hoverProvider":              true,
+				"definitionProvider":         true,
+				"documentFormattingProvider": true,
+				"documentSymbolProvider":     true,
+				"completionProvider": map[string]any{
+					"triggerCharacters": []string{"."},
+				},
+			},
+			"serverInfo": map[string]any{"name": "gloss", "version": "0.1"},
+		})
+	case "initialized":
+	case "shutdown":
+		s.shutdown = true
+		s.reply(msg.ID, nil)
+	case "textDocument/didOpen":
+		var p struct {
+			TextDocument struct {
+				URI  string `json:"uri"`
+				Text string `json:"text"`
+			} `json:"textDocument"`
+		}
+		json.Unmarshal(msg.Params, &p)
+		s.setDoc(p.TextDocument.URI, p.TextDocument.Text, 0)
+	case "textDocument/didChange":
+		var p struct {
+			TextDocument struct {
+				URI string `json:"uri"`
+			} `json:"textDocument"`
+			ContentChanges []struct {
+				Text string `json:"text"`
+			} `json:"contentChanges"`
+		}
+		json.Unmarshal(msg.Params, &p)
+		if n := len(p.ContentChanges); n > 0 {
+			s.setDoc(p.TextDocument.URI, p.ContentChanges[n-1].Text, 300*time.Millisecond)
+		}
+	case "textDocument/didSave":
+		var p struct {
+			TextDocument struct {
+				URI string `json:"uri"`
+			} `json:"textDocument"`
+		}
+		json.Unmarshal(msg.Params, &p)
+		s.schedule(filepath.Dir(uriToPath(p.TextDocument.URI)), 0)
+	case "textDocument/didClose":
+		var p struct {
+			TextDocument struct {
+				URI string `json:"uri"`
+			} `json:"textDocument"`
+		}
+		json.Unmarshal(msg.Params, &p)
+		s.mu.Lock()
+		delete(s.docs, uriToPath(p.TextDocument.URI))
+		s.mu.Unlock()
+	case "textDocument/hover":
+		var p textDocumentPosition
+		json.Unmarshal(msg.Params, &p)
+		s.reply(msg.ID, s.hover(uriToPath(p.TextDocument.URI), p.Position))
+	case "textDocument/definition":
+		var p textDocumentPosition
+		json.Unmarshal(msg.Params, &p)
+		s.reply(msg.ID, s.definition(uriToPath(p.TextDocument.URI), p.Position))
+	case "textDocument/completion":
+		var p textDocumentPosition
+		json.Unmarshal(msg.Params, &p)
+		s.reply(msg.ID, s.completion(uriToPath(p.TextDocument.URI), p.Position))
+	case "textDocument/formatting":
+		var p struct {
+			TextDocument struct {
+				URI string `json:"uri"`
+			} `json:"textDocument"`
+		}
+		json.Unmarshal(msg.Params, &p)
+		s.reply(msg.ID, s.format(uriToPath(p.TextDocument.URI)))
+	case "textDocument/documentSymbol":
+		var p struct {
+			TextDocument struct {
+				URI string `json:"uri"`
+			} `json:"textDocument"`
+		}
+		json.Unmarshal(msg.Params, &p)
+		s.reply(msg.ID, s.symbols(uriToPath(p.TextDocument.URI)))
+	default:
+		if msg.ID != nil && msg.Method != "" {
+			s.send(&message{ID: msg.ID, Error: &rpcError{Code: -32601, Message: "method not supported: " + msg.Method}})
+		}
+	}
+}
+
+// setDoc records the text of the open document uri and schedules a check
+// of its package after delay.
+func (s *server) setDoc(uri, text string, delay time.Duration) {
+	path := uriToPath(uri)
+	s.mu.Lock()
+	s.docs[path] = text
+	s.mu.Unlock()
+	s.schedule(filepath.Dir(path), delay)
+}
+
+// schedule (re)checks the package in dir after delay.
+func (s *server) schedule(dir string, delay time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t := s.timers[dir]; t != nil {
+		t.Stop()
+	}
+	s.timers[dir] = time.AfterFunc(delay, func() { s.check(dir) })
+}
+
+// text returns the current text of the file path: the open document's, or
+// the file's on disk.
+func (s *server) text(path string) (string, bool) {
+	s.mu.Lock()
+	t, ok := s.docs[path]
+	s.mu.Unlock()
+	if ok {
+		return t, true
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", false
+	}
+	return string(b), true
+}
+
+// check type-checks the package in dir and publishes its diagnostics.
+func (s *server) check(dir string) {
+	ps := s.checkPackage(dir)
+	s.mu.Lock()
+	s.checked[dir] = ps
+	old := s.diagFor[dir]
+	s.mu.Unlock()
+
+	byFile := make(map[string][]map[string]any)
+	for _, d := range ps.diags {
+		byFile[d.file] = append(byFile[d.file], map[string]any{
+			"range":    lspRange{position{d.line, d.col}, position{d.line, d.col + 1}},
+			"severity": 1,
+			"source":   "gloss",
+			"message":  d.msg,
+		})
+	}
+	var files []string
+	for _, f := range ps.files {
+		files = append(files, f)
+	}
+	for _, f := range old {
+		if _, ok := byFile[f]; !ok {
+			byFile[f] = nil
+		}
+	}
+	for _, f := range files {
+		if _, ok := byFile[f]; !ok {
+			byFile[f] = nil
+		}
+	}
+	var reported []string
+	for f, diags := range byFile {
+		if diags == nil {
+			diags = []map[string]any{}
+		}
+		s.notify("textDocument/publishDiagnostics", map[string]any{
+			"uri":         pathToURI(f),
+			"diagnostics": diags,
+		})
+		reported = append(reported, f)
+	}
+	s.mu.Lock()
+	s.diagFor[dir] = reported
+	s.mu.Unlock()
+}
+
+// state returns the last check of the package of path, checking it now if
+// it was not checked yet.
+func (s *server) state(path string) *pkgState {
+	dir := filepath.Dir(path)
+	s.mu.Lock()
+	ps := s.checked[dir]
+	s.mu.Unlock()
+	if ps == nil {
+		s.check(dir)
+		s.mu.Lock()
+		ps = s.checked[dir]
+		s.mu.Unlock()
+	}
+	return ps
+}
+
+func (s *server) format(path string) any {
+	text, ok := s.text(path)
+	if !ok {
+		return nil
+	}
+	out, err := formatSource([]byte(text))
+	if err != nil || string(out) == text {
+		return []any{}
+	}
+	lines := strings.Count(text, "\n") + 1
+	return []any{map[string]any{
+		"range":   lspRange{position{0, 0}, position{lines, 0}},
+		"newText": string(out),
+	}}
+}
+
+func uriToPath(uri string) string {
+	if u, err := url.Parse(uri); err == nil && u.Scheme == "file" {
+		return filepath.Clean(u.Path)
+	}
+	return uri
+}
+
+func pathToURI(path string) string {
+	return (&url.URL{Scheme: "file", Path: path}).String()
+}

@@ -1,0 +1,563 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// This file type-checks Gloss packages for the language server and
+// answers queries about them.
+
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+
+	"cmd/compile/internal/importer"
+	"cmd/compile/internal/syntax"
+	"cmd/compile/internal/types2"
+)
+
+// A diag is a diagnostic: a 0-based position in a file and a message.
+type diag struct {
+	file      string
+	line, col int
+	msg       string
+}
+
+// A pkgState is the result of checking a package.
+type pkgState struct {
+	dir   string
+	files map[string]string // path -> path, for the package's files
+	asts  map[string]*syntax.File
+	pkg   *types2.Package
+	info  *types2.Info
+	diags []diag
+}
+
+const preludePath = "gloss/core"
+
+var (
+	exportMu sync.Mutex
+	exports  = make(map[string]string) // import path -> export data file
+	pkgPaths = make(map[string]string) // directory -> import path
+)
+
+// goroot returns the GOROOT of the Gloss toolchain.
+func goroot() string {
+	if r := os.Getenv("GOROOT"); r != "" {
+		return r
+	}
+	return runtime.GOROOT()
+}
+
+// goList runs the gloss command's list subcommand in dir.
+func goList(dir string, args ...string) (string, error) {
+	cmd := exec.Command(filepath.Join(goroot(), "bin", "go"), append([]string{"list"}, args...)...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOROOT="+goroot())
+	var out, errb bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errb
+	err := cmd.Run()
+	if err != nil && out.Len() == 0 {
+		return "", fmt.Errorf("%v: %s", err, errb.String())
+	}
+	return out.String(), nil
+}
+
+// resolveExports finds the export data of the packages paths (and their
+// dependencies), building them if needed.
+func resolveExports(dir string, paths []string) {
+	exportMu.Lock()
+	var missing []string
+	for _, p := range paths {
+		if _, ok := exports[p]; !ok && p != "C" && p != "unsafe" {
+			missing = append(missing, p)
+		}
+	}
+	exportMu.Unlock()
+	if len(missing) == 0 {
+		return
+	}
+	out, err := goList(dir, append([]string{"-e", "-deps", "-export", "-f", "{{.ImportPath}}\t{{.Export}}"}, missing...)...)
+	if err != nil {
+		return
+	}
+	exportMu.Lock()
+	defer exportMu.Unlock()
+	for _, line := range strings.Split(out, "\n") {
+		path, file, ok := strings.Cut(line, "\t")
+		if ok && file != "" {
+			exports[path] = file
+		}
+	}
+}
+
+// packagePath returns the import path of the package in dir.
+func packagePath(dir string) string {
+	exportMu.Lock()
+	p, ok := pkgPaths[dir]
+	exportMu.Unlock()
+	if ok {
+		return p
+	}
+	out, err := goList(dir, "-e", "-f", "{{.ImportPath}}", ".")
+	p = strings.TrimSpace(out)
+	if err != nil || p == "" {
+		p = filepath.Base(dir)
+	}
+	exportMu.Lock()
+	pkgPaths[dir] = p
+	exportMu.Unlock()
+	return p
+}
+
+// exportImporter imports packages from their export data.
+type exportImporter struct {
+	dir      string
+	packages map[string]*types2.Package
+}
+
+func (im *exportImporter) Import(path string) (*types2.Package, error) {
+	if path == "unsafe" {
+		return types2.Unsafe, nil
+	}
+	resolveExports(im.dir, []string{path})
+	exportMu.Lock()
+	file := exports[path]
+	exportMu.Unlock()
+	if file == "" {
+		return nil, fmt.Errorf("could not find export data for %q", path)
+	}
+	return importer.Import(im.packages, path, im.dir, func(string) (io.ReadCloser, error) {
+		return os.Open(file)
+	})
+}
+
+// checkPackage parses and type-checks the Gloss package in dir, using the
+// open documents' text.
+func (s *server) checkPackage(dir string) *pkgState {
+	ps := &pkgState{dir: dir, files: make(map[string]string), asts: make(map[string]*syntax.File)}
+	entries, _ := os.ReadDir(dir)
+	names := make(map[string]bool)
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".gl") {
+			names[filepath.Join(dir, e.Name())] = true
+		}
+	}
+	s.mu.Lock()
+	for path := range s.docs {
+		if filepath.Dir(path) == dir && strings.HasSuffix(path, ".gl") {
+			names[path] = true
+		}
+	}
+	s.mu.Unlock()
+
+	// Parse, keeping the files of the package (not of an external test
+	// package).
+	var parsed []*syntax.File
+	pkgName := ""
+	var sorted []string
+	for n := range names {
+		sorted = append(sorted, n)
+	}
+	sort.Strings(sorted)
+	type parsedFile struct {
+		path string
+		f    *syntax.File
+	}
+	var all []parsedFile
+	for _, path := range sorted {
+		text, ok := s.text(path)
+		if !ok {
+			continue
+		}
+		f, _ := syntax.Parse(syntax.NewFileBase(path), strings.NewReader(text), func(err error) {
+			if e, ok := err.(syntax.Error); ok {
+				ps.diags = append(ps.diags, diag{path, int(e.Pos.Line()) - 1, int(e.Pos.Col()) - 1, e.Msg})
+			}
+		}, nil, syntax.CheckBranches|syntax.GlossMode)
+		if f == nil || f.PkgName == nil {
+			continue
+		}
+		all = append(all, parsedFile{path, f})
+		if !strings.HasSuffix(path, "_test.gl") && pkgName == "" {
+			pkgName = f.PkgName.Value
+		}
+	}
+	for _, pf := range all {
+		if pkgName != "" && pf.f.PkgName.Value != pkgName {
+			continue // an external test package
+		}
+		parsed = append(parsed, pf.f)
+		ps.files[pf.path] = pf.path
+		ps.asts[pf.path] = pf.f
+	}
+	if len(parsed) == 0 {
+		return ps
+	}
+
+	// Resolve the imports.
+	imports := []string{preludePath}
+	for _, f := range parsed {
+		for _, d := range f.DeclList {
+			if id, ok := d.(*syntax.ImportDecl); ok && id.Path != nil {
+				if p, err := unquote(id.Path.Value); err == nil {
+					imports = append(imports, p)
+				}
+			}
+		}
+	}
+	resolveExports(dir, imports)
+
+	path := packagePath(dir)
+	conf := types2.Config{
+		Gloss:        true,
+		GlossNoLower: true,
+		Importer:     &exportImporter{dir: dir, packages: make(map[string]*types2.Package)},
+		Sizes:        types2.SizesFor("gc", runtime.GOARCH),
+		Error: func(err error) {
+			if e, ok := err.(types2.Error); ok {
+				ps.diags = append(ps.diags, diag{e.Pos.Base().Filename(), int(e.Pos.Line()) - 1, int(e.Pos.Col()) - 1, e.Msg})
+			}
+		},
+	}
+	if path != preludePath {
+		conf.GlossPrelude = preludePath
+	}
+	ps.info = &types2.Info{
+		Types:      make(map[syntax.Expr]types2.TypeAndValue),
+		Defs:       make(map[*syntax.Name]types2.Object),
+		Uses:       make(map[*syntax.Name]types2.Object),
+		Selections: make(map[*syntax.SelectorExpr]*types2.Selection),
+		Scopes:     make(map[syntax.Node]*types2.Scope),
+	}
+	ps.pkg, _ = conf.Check(path, parsed, ps.info)
+	return ps
+}
+
+func unquote(s string) (string, error) {
+	if len(s) >= 2 && (s[0] == '"' || s[0] == '`') {
+		return s[1 : len(s)-1], nil
+	}
+	return "", fmt.Errorf("bad import %s", s)
+}
+
+// nameAt returns the name at the 0-based position p in the file path.
+func (ps *pkgState) nameAt(path string, p position) *syntax.Name {
+	f := ps.asts[path]
+	if f == nil {
+		return nil
+	}
+	var found *syntax.Name
+	syntax.Inspect(f, func(n syntax.Node) bool {
+		if found != nil {
+			return false
+		}
+		if name, ok := n.(*syntax.Name); ok {
+			pos := name.Pos()
+			if int(pos.Line())-1 == p.Line && int(pos.Col())-1 <= p.Character && p.Character <= int(pos.Col())-1+len(name.Value) {
+				found = name
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func (ps *pkgState) objectOf(n *syntax.Name) types2.Object {
+	if ps.info == nil {
+		return nil
+	}
+	if obj := ps.info.Uses[n]; obj != nil {
+		return obj
+	}
+	return ps.info.Defs[n]
+}
+
+func (s *server) hover(path string, p position) any {
+	ps := s.state(path)
+	n := ps.nameAt(path, p)
+	if n == nil {
+		return nil
+	}
+	var text string
+	if obj := ps.objectOf(n); obj != nil {
+		text = types2.ObjectString(obj, types2.RelativeTo(ps.pkg))
+	} else if tv, ok := ps.info.Types[n]; ok && tv.Type != nil {
+		text = n.Value + " " + types2.TypeString(tv.Type, types2.RelativeTo(ps.pkg))
+	}
+	if text == "" {
+		return nil
+	}
+	return map[string]any{
+		"contents": map[string]any{"kind": "markdown", "value": "```gloss\n" + text + "\n```"},
+	}
+}
+
+func (s *server) definition(path string, p position) any {
+	ps := s.state(path)
+	n := ps.nameAt(path, p)
+	if n == nil {
+		return nil
+	}
+	obj := ps.objectOf(n)
+	if obj == nil || !obj.Pos().IsKnown() {
+		return nil
+	}
+	pos := obj.Pos()
+	file := pos.Base().Filename()
+	if rest, ok := strings.CutPrefix(file, "$GOROOT"); ok {
+		file = goroot() + rest
+	}
+	if !filepath.IsAbs(file) {
+		return nil
+	}
+	l := position{int(pos.Line()) - 1, int(pos.Col()) - 1}
+	return location{URI: pathToURI(file), Range: lspRange{l, l}}
+}
+
+// completion items kinds (LSP CompletionItemKind)
+const (
+	kindMethod     = 2
+	kindFunction   = 3
+	kindField      = 5
+	kindVariable   = 6
+	kindModule     = 9
+	kindConstant   = 21
+	kindStruct     = 22
+	kindEnumMember = 20
+	kindKeyword    = 14
+)
+
+func objectKind(obj types2.Object) int {
+	switch obj := obj.(type) {
+	case *types2.Func:
+		if obj.Type().(*types2.Signature).Recv() != nil {
+			return kindMethod
+		}
+		return kindFunction
+	case *types2.Var:
+		if obj.IsField() {
+			return kindField
+		}
+		return kindVariable
+	case *types2.Const:
+		return kindConstant
+	case *types2.TypeName:
+		return kindStruct
+	case *types2.PkgName:
+		return kindModule
+	}
+	return kindVariable
+}
+
+var keywords = []string{"break", "case", "chan", "const", "continue", "default", "defer", "else", "enum", "fallthrough", "for", "func", "go", "goto", "if", "import", "interface", "map", "move", "package", "range", "return", "select", "struct", "switch", "type", "var"}
+
+func (s *server) completion(path string, p position) any {
+	text, _ := s.text(path)
+	lines := strings.Split(text, "\n")
+	if p.Line >= len(lines) {
+		return []any{}
+	}
+	line := lines[p.Line]
+	if p.Character > len(line) {
+		p.Character = len(line)
+	}
+	before := line[:p.Character]
+
+	// Check the current text now: the completion is requested right after
+	// an edit.
+	s.check(filepath.Dir(path))
+	ps := s.state(path)
+
+	prefix := before[len(strings.TrimRightFunc(before, isIdentRune)):]
+	items := []map[string]any{}
+	add := func(label string, kind int, detail string) {
+		if strings.HasPrefix(label, prefix) && !strings.HasPrefix(label, "Gloss_") && !strings.Contains(label, ".") {
+			items = append(items, map[string]any{"label": label, "kind": kind, "detail": detail})
+		}
+	}
+	qual := types2.RelativeTo(ps.pkg)
+	if ps.info == nil {
+		return items
+	}
+
+	rest := strings.TrimSuffix(before, prefix)
+	if strings.HasSuffix(rest, ".") {
+		// x.prefix: find the operand before the dot.
+		col := len(rest) - 1
+		n := ps.nameAt(path, position{p.Line, col - 1})
+		if n == nil {
+			return items
+		}
+		obj := ps.objectOf(n)
+		switch obj := obj.(type) {
+		case *types2.PkgName:
+			scope := obj.Imported().Scope()
+			for _, name := range scope.Names() {
+				if o := scope.Lookup(name); o != nil && o.Exported() {
+					add(name, objectKind(o), types2.ObjectString(o, qual))
+				}
+			}
+			return items
+		case *types2.TypeName:
+			if variants, ok := types2.IsGlossEnum(obj.Type()); ok {
+				for _, v := range variants {
+					add(v, kindEnumMember, obj.Name()+"."+v)
+				}
+			}
+			return items
+		}
+		var typ types2.Type
+		if obj != nil {
+			typ = obj.Type()
+		} else if tv, ok := ps.info.Types[n]; ok {
+			typ = tv.Type
+		}
+		if typ == nil {
+			return items
+		}
+		for _, o := range members(typ) {
+			add(o.Name(), objectKind(o), types2.ObjectString(o, qual))
+		}
+		return items
+	}
+
+	// A name: the names in scope.
+	pos := syntax.MakePos(fileBase(ps, path), uint(p.Line+1), uint(p.Character+1))
+	if ps.pkg != nil {
+		scope := ps.pkg.Scope().Innermost(pos)
+		if scope == nil {
+			scope = ps.pkg.Scope()
+		}
+		seen := make(map[string]bool)
+		for sc := scope; sc != nil; sc = sc.Parent() {
+			for _, name := range sc.Names() {
+				if seen[name] {
+					continue
+				}
+				seen[name] = true
+				o := sc.Lookup(name)
+				add(name, objectKind(o), types2.ObjectString(o, qual))
+			}
+		}
+	}
+	for _, k := range keywords {
+		add(k, kindKeyword, "")
+	}
+	return items
+}
+
+func fileBase(ps *pkgState, path string) *syntax.PosBase {
+	if f := ps.asts[path]; f != nil {
+		return f.Pos().Base()
+	}
+	return syntax.NewFileBase(path)
+}
+
+func isIdentRune(r rune) bool {
+	return r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r > 127
+}
+
+// members returns the fields and methods of values of type t.
+func members(t types2.Type) []types2.Object {
+	var list []types2.Object
+	seen := make(map[string]bool)
+	addMethods := func(t types2.Type) {
+		if n, ok := types2.Unalias(t).(*types2.Named); ok {
+			for i := range n.NumMethods() {
+				m := n.Method(i)
+				if !seen[m.Name()] {
+					seen[m.Name()] = true
+					list = append(list, m)
+				}
+			}
+		}
+	}
+	if p, ok := t.Underlying().(*types2.Pointer); ok {
+		t = p.Elem()
+	}
+	addMethods(t)
+	if st, ok := t.Underlying().(*types2.Struct); ok {
+		if _, isEnum := types2.IsGlossEnum(t); !isEnum && types2.AsUnionType(t) == nil {
+			for i := range st.NumFields() {
+				f := st.Field(i)
+				if f.Name() != "_" && !seen[f.Name()] {
+					seen[f.Name()] = true
+					list = append(list, f)
+				}
+			}
+		}
+	}
+	if it, ok := t.Underlying().(*types2.Interface); ok {
+		for i := range it.NumMethods() {
+			list = append(list, it.Method(i))
+		}
+	}
+	return list
+}
+
+func (s *server) symbols(path string) any {
+	text, ok := s.text(path)
+	if !ok {
+		return []any{}
+	}
+	f, _ := syntax.Parse(syntax.NewFileBase(path), strings.NewReader(text), func(error) {}, nil, syntax.GlossMode)
+	syms := []map[string]any{}
+	if f == nil {
+		return syms
+	}
+	add := func(name *syntax.Name, kind int, end syntax.Pos) {
+		if name == nil || name.Value == "_" {
+			return
+		}
+		start := position{int(name.Pos().Line()) - 1, int(name.Pos().Col()) - 1}
+		stop := position{int(end.Line()) - 1, int(end.Col()) - 1}
+		if stop.Line < start.Line {
+			stop = start
+		}
+		r := lspRange{position{start.Line, 0}, stop}
+		sel := lspRange{start, position{start.Line, start.Character + len(name.Value)}}
+		syms = append(syms, map[string]any{"name": name.Value, "kind": kind, "range": r, "selectionRange": sel})
+	}
+	for _, d := range f.DeclList {
+		switch d := d.(type) {
+		case *syntax.FuncDecl:
+			kind := 12 // Function
+			if d.Recv != nil {
+				kind = 6 // Method
+			}
+			add(d.Name, kind, syntax.EndPos(d))
+		case *syntax.OverloadDecl:
+			add(d.Name, 12, syntax.EndPos(d))
+		case *syntax.TypeDecl:
+			kind := 23 // Struct
+			switch d.Type.(type) {
+			case *syntax.EnumType:
+				kind = 10 // Enum
+			case *syntax.InterfaceType:
+				kind = 11 // Interface
+			}
+			add(d.Name, kind, syntax.EndPos(d))
+		case *syntax.VarDecl:
+			for _, n := range d.NameList {
+				add(n, 13, syntax.EndPos(d)) // Variable
+			}
+		case *syntax.ConstDecl:
+			for _, n := range d.NameList {
+				add(n, 14, syntax.EndPos(d)) // Constant
+			}
+		}
+	}
+	return syms
+}
+
+func formatSource(src []byte) ([]byte, error) { return syntax.FormatGloss(src) }

@@ -23,8 +23,9 @@ import (
 // by calling the error handler. If no flag is set, comments
 // are ignored.
 const (
-	comments   uint = 1 << iota // call handler for all comments
-	directives                  // call handler for directives only
+	comments    uint = 1 << iota // call handler for all comments
+	directives                   // call handler for directives only
+	glossTokens                  // scan Gloss-only tokens such as =>
 )
 
 type scanner struct {
@@ -168,6 +169,16 @@ redo:
 		s.nextch()
 		s.nlsemi = true
 		s.tok = _Rbrace
+
+	case '?':
+		if s.mode&glossTokens == 0 {
+			s.errorf("invalid character %#U", s.ch)
+			s.nextch()
+			goto redo
+		}
+		s.nextch()
+		s.nlsemi = true
+		s.tok = _Question
 
 	case ':':
 		s.nextch()
@@ -328,6 +339,11 @@ redo:
 			s.nextch()
 			s.op, s.prec = Eql, precCmp
 			s.tok = _Operator
+			break
+		}
+		if s.ch == '>' && s.mode&glossTokens != 0 {
+			s.nextch()
+			s.tok = _FatArrow
 			break
 		}
 		s.tok = _Assign

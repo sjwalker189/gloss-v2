@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"go/token"
+	"internal/gloss"
 	"internal/lazyregexp"
 	"io"
 	"io/fs"
@@ -1166,7 +1167,7 @@ func (b *Builder) loadCachedCompiledGoFiles(a *Action) error {
 	for name := range strings.SplitSeq(string(list), "\n") {
 		if name == "" { // end of list
 			continue
-		} else if !strings.HasSuffix(name, ".go") {
+		} else if !gloss.IsSourceFile(name) {
 			continue
 		}
 		if strings.HasPrefix(name, "./") {
@@ -1334,6 +1335,13 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 	if vcfg == nil {
 		// Vet config should only be missing if the build failed.
 		return fmt.Errorf("vet config not found")
+	}
+
+	if isGlossPackage(a.Package) {
+		// vet analyzes packages with go/types, which only understands Go.
+		// Gloss packages are not vetted; their dependents simply see no
+		// vet facts for them.
+		return nil
 	}
 
 	sh := b.Shell(a)
@@ -3734,4 +3742,17 @@ func encodeArg(arg string) string {
 	}
 	b.WriteByte('"')
 	return b.String()
+}
+
+// isGlossPackage reports whether p is a Gloss package: one made of .gl
+// files rather than .go files.
+func isGlossPackage(p *load.Package) bool {
+	for _, files := range [][]string{p.GoFiles, p.TestGoFiles, p.XTestGoFiles} {
+		for _, f := range files {
+			if gloss.IsGlossFile(f) {
+				return true
+			}
+		}
+	}
+	return false
 }

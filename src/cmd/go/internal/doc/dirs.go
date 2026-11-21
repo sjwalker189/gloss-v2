@@ -7,6 +7,7 @@ package doc
 import (
 	"bytes"
 	"fmt"
+	"internal/gloss"
 	"log"
 	"os"
 	"os/exec"
@@ -118,7 +119,7 @@ func (d *Dirs) bfsWalkRoot(root Dir) {
 				// For plain files, remember if this directory contains any .go
 				// source files, but ignore them otherwise.
 				if !entry.IsDir() {
-					if !hasGoFiles && strings.HasSuffix(name, ".go") {
+					if !hasGoFiles && gloss.IsSourceFile(name) {
 						hasGoFiles = true
 					}
 					continue

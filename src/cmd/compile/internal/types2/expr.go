@@ -296,6 +296,10 @@ func (check *Checker) updateExprType(x syntax.Expr, typ Type, final bool) {
 		// The respective calls take care of calling updateExprType
 		// for the arguments if necessary.
 
+	case *syntax.IsExpr, *syntax.TryExpr, *syntax.SwitchExpr:
+		// Gloss: like a comparison or call, the operands do not depend on
+		// the result type.
+
 	case *syntax.Name, *syntax.BasicLit, *syntax.SelectorExpr:
 		// An identifier denoting a constant, a constant literal,
 		// or a qualified identifier (imported untyped constant).
@@ -1047,6 +1051,24 @@ func (check *Checker) exprInternal(T *target, x *operand, e syntax.Expr, hint Ty
 		goto Error // error was reported before
 
 	case *syntax.Name:
+		if check.gloss() && check.isContextName(e) {
+			check.contextExpr(x, e)
+			if !x.isValid() {
+				goto Error
+			}
+			break
+		}
+		if check.gloss() && hint != nil {
+			if ref, handled, ok := check.variantOf(e, hint); handled {
+				if ok {
+					check.unitVariant(x, e, ref, hint)
+				}
+				if !x.isValid() {
+					goto Error
+				}
+				break
+			}
+		}
 		check.ident(x, e, false)
 
 	case *syntax.DotsType:
@@ -1064,7 +1086,54 @@ func (check *Checker) exprInternal(T *target, x *operand, e syntax.Expr, hint Ty
 		}
 
 	case *syntax.FuncLit:
-		check.funcLit(x, e)
+		if e.Arrow {
+			check.arrowFunc(x, e, hint)
+		} else {
+			check.funcLit(x, e)
+		}
+		if !x.isValid() {
+			goto Error
+		}
+
+	case *syntax.TupleExpr:
+		check.tupleExpr(x, e, hint)
+		if !x.isValid() {
+			goto Error
+		}
+
+	case *syntax.IsExpr:
+		check.isExpr(x, e)
+		if !x.isValid() {
+			goto Error
+		}
+
+	case *syntax.SwitchExpr:
+		check.switchExpr(x, e, hint)
+		if !x.isValid() {
+			goto Error
+		}
+
+	case *syntax.TryExpr:
+		check.tryExpr(x, e)
+		if !x.isValid() {
+			goto Error
+		}
+		x.expr = e
+		return statement // like a call, x? may be used as a statement
+
+	case *syntax.SpreadExpr:
+		check.use(e.X)
+		check.error(e, InvalidSyntaxTree, "spread element outside of composite literal")
+		goto Error
+
+	case *syntax.AutoCastExpr:
+		check.autoCast(x, e, hint)
+		if !x.isValid() {
+			goto Error
+		}
+
+	case *syntax.TransmuteExpr:
+		check.transmute(x, e)
 		if !x.isValid() {
 			goto Error
 		}
@@ -1077,11 +1146,27 @@ func (check *Checker) exprInternal(T *target, x *operand, e syntax.Expr, hint Ty
 
 	case *syntax.ParenExpr:
 		// type inference doesn't go past parentheses (target type T = nil)
-		kind := check.rawExpr(nil, x, e.X, nil, false)
+		// Gloss: the expected type does.
+		var phint Type
+		if check.gloss() {
+			phint = hint
+		}
+		kind := check.rawExpr(nil, x, e.X, phint, false)
 		x.expr = e
 		return kind
 
 	case *syntax.SelectorExpr:
+		if check.gloss() {
+			if ref, handled, ok := check.variantOf(e, hint); handled {
+				if ok {
+					check.unitVariant(x, e, ref, hint)
+				}
+				if !x.isValid() {
+					goto Error
+				}
+				break
+			}
+		}
 		check.selector(x, e, false)
 
 	case *syntax.IndexExpr:
@@ -1138,7 +1223,20 @@ func (check *Checker) exprInternal(T *target, x *operand, e syntax.Expr, hint Ty
 		goto Error
 
 	case *syntax.CallExpr:
+		if check.gloss() {
+			check.callHint = hint
+		}
 		return check.callExpr(x, e)
+
+	case *syntax.ImplicitSelector:
+		if ref, handled, ok := check.variantOf(e, hint); handled && ok {
+			check.unitVariant(x, e, ref, hint)
+		} else {
+			x.invalidate()
+		}
+		if !x.isValid() {
+			goto Error
+		}
 
 	case *syntax.ListExpr:
 		// catch-all for unexpected expression lists
@@ -1426,6 +1524,11 @@ func (check *Checker) singleValue(x *operand) {
 		// tuple types are never named - no need for underlying type below
 		if t, ok := x.typ().(*Tuple); ok {
 			assert(t.Len() != 1)
+			if check.gloss() {
+				// Gloss: the results form a tuple value.
+				check.packTuple(x, t)
+				return
+			}
 			check.errorf(x, TooManyValues, "multiple-value %s in single-value context", x)
 			x.invalidate()
 		}

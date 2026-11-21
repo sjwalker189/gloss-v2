@@ -169,6 +169,23 @@ func (check *Checker) instantiateSignature(pos syntax.Pos, expr syntax.Expr, typ
 }
 
 func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
+	hint := check.callHint
+	check.callHint = nil
+	if check.gloss() {
+		if ref, handled, ok := check.variantOf(call.Fun, hint); handled {
+			if !ok {
+				check.use(call.ArgList...)
+				x.invalidate()
+				x.expr = call
+				return statement
+			}
+			return check.variantCall(x, call, ref, hint)
+		}
+		if set := check.overloadSetOf(call.Fun); set != nil {
+			return check.overloadCall(x, call, set)
+		}
+	}
+
 	var inst *syntax.IndexExpr // function instantiation, if any
 	if iexpr, _ := call.Fun.(*syntax.IndexExpr); iexpr != nil {
 		if check.indexExpr(x, iexpr) {
@@ -307,6 +324,7 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 
 	// evaluate arguments
 	args, atargs := check.genericExprList(call.ArgList)
+	check.resultHint = hint
 	sig = check.arguments(call, sig, targs, xlist, args, atargs)
 
 	if wasGeneric && sig.TypeParams().Len() == 0 {
@@ -395,10 +413,19 @@ func (check *Checker) genericExprList(elist []syntax.Expr) (resList []*operand, 
 		infer = false
 	}
 
+	if check.gloss() && hasArgSpread(elist) {
+		return check.glossArgList(elist), nil
+	}
+
 	if n == 1 {
 		// single value (possibly a partially instantiated function), or a multi-valued expression
 		e := elist[0]
 		var x operand
+		if check.gloss() && needsExpectedType(e) {
+			// Gloss: checked once the parameter type is known.
+			resList = []*operand{{mode_: deferred, expr: e}}
+			return
+		}
 		if inst, _ := e.(*syntax.IndexExpr); inst != nil && check.indexExpr(&x, inst) {
 			// x is a generic function.
 			targs := check.funcInst(nil, x.Pos(), &x, inst, infer)
@@ -434,6 +461,11 @@ func (check *Checker) genericExprList(elist []syntax.Expr) (resList []*operand, 
 		targsList = make([][]Type, n)
 		for i, e := range elist {
 			var x operand
+			if check.gloss() && needsExpectedType(e) {
+				// Gloss: checked once the parameter type is known.
+				resList[i] = &operand{mode_: deferred, expr: e}
+				continue
+			}
 			if inst, _ := e.(*syntax.IndexExpr); inst != nil && check.indexExpr(&x, inst) {
 				// x is a generic function.
 				targs := check.funcInst(nil, x.Pos(), &x, inst, infer)
@@ -471,6 +503,16 @@ func (check *Checker) genericExprList(elist []syntax.Expr) (resList []*operand, 
 // If an error occurred, the result signature is the incoming sig.
 func (check *Checker) arguments(call *syntax.CallExpr, sig *Signature, targs []Type, xlist []syntax.Expr, args []*operand, atargs [][]Type) (rsig *Signature) {
 	rsig = sig
+
+	resultHint := check.resultHint
+	check.resultHint = nil
+
+	if check.gloss() {
+		var ok bool
+		if args, ok = check.adjustTupleArgs(call, sig, args); !ok {
+			return
+		}
+	}
 
 	// Function call argument/parameter count requirements
 	//
@@ -575,6 +617,16 @@ func (check *Checker) arguments(call *syntax.CallExpr, sig *Signature, targs []T
 	}
 	assert(len(tparams) == len(targs))
 
+	// Gloss: check the arguments that need their parameter type.
+	if check.gloss() {
+		for _, a := range args {
+			if a.mode() == deferred {
+				check.checkDeferredArgs(call.Pos(), sig, n, sigParams, tparams, targs, args, resultHint)
+				break
+			}
+		}
+	}
+
 	// collect type parameters from generic function arguments
 	var genericArgs []int // indices of generic function arguments
 	if enableReverseTypeInference {
@@ -621,7 +673,17 @@ func (check *Checker) arguments(call *syntax.CallExpr, sig *Signature, targs []T
 	// infer missing type arguments of callee and function arguments
 	if len(tparams) > 0 {
 		err := check.newError(CannotInferTypeArgs)
-		targs = check.infer(call.Pos(), tparams, targs, sigParams, args, false, err)
+		var inferred []Type
+		if check.gloss() && resultHint != nil {
+			// Gloss: also infer type arguments from the result type
+			// expected by the context, if that succeeds.
+			inferred = check.inferFromResult(call.Pos(), sig, tparams, n, targs, sigParams, args, resultHint)
+		}
+		if inferred != nil {
+			targs = inferred
+		} else {
+			targs = check.infer(call.Pos(), tparams, targs, sigParams, args, false, err)
+		}
 		if targs == nil {
 			// TODO(gri) If infer inferred the first targs[:n], consider instantiating
 			//           the call signature for better error messages/gopls behavior.
@@ -778,6 +840,9 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 				x.mode_ = builtin
 				x.typ_ = exp.typ
 				x.id = exp.id
+			case *OverloadSet:
+				check.errorf(e.Sel, InvalidCall, "cannot use overload set %s as value (it can only be called)", ExprString(e))
+				goto Error
 			default:
 				check.dump("%v: unexpected object %v", atPos(e.Sel), exp)
 				panic("unreachable")
@@ -794,6 +859,13 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 		goto Error
 	case invalid:
 		goto Error
+	}
+
+	if check.gloss() {
+		if i, ok := tupleIndex(sel); ok {
+			check.tupleSelector(x, e, i)
+			return
+		}
 	}
 
 	// We cannot select on an incomplete type; make sure it's complete.
@@ -823,6 +895,14 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 	}
 
 	obj, index, indirect = lookupFieldOrMethod(x.typ(), x.mode() == variable, check.pkg, sel, false)
+	if obj == nil && check.gloss() && x.mode() != typexpr && check.extensionReceiver(x, e) {
+		// Gloss: a method of the prelude type for slices or maps
+		obj, index, indirect = lookupFieldOrMethod(x.typ(), false, check.pkg, sel, false)
+	}
+	if obj == nil && check.gloss() && x.mode() != typexpr && check.specializedSelector(x, e, sel) {
+		// Gloss: a method of an instantiation
+		return
+	}
 	if obj == nil {
 		// Don't report another error if the underlying type was invalid (go.dev/issue/49541).
 		if !isValid(x.typ().Underlying()) {
@@ -860,6 +940,10 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 	case *Var:
 		if x.mode() == typexpr {
 			check.errorf(e.X, MissingFieldOrMethod, "operand for field selector %s must be value of type %s", sel, x.typ())
+			goto Error
+		}
+		if check.gloss() && isEnumValue(x.typ()) {
+			check.errorf(e.Sel, MissingFieldOrMethod, "cannot select %s of enum %s: use a switch to examine its variant", sel, x.typ())
 			goto Error
 		}
 
@@ -974,6 +1058,9 @@ func (check *Checker) use1(e syntax.Expr, lhs bool) bool {
 	switch n := syntax.Unparen(e).(type) {
 	case nil:
 		// nothing to do
+	case *syntax.SpreadExpr:
+		// Gloss: an element of an invalid composite literal
+		return check.use1(n.X, lhs)
 	case *syntax.Name:
 		// don't report an error evaluating blank
 		if n.Value == "_" {

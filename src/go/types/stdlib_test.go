@@ -455,6 +455,9 @@ func pkgFilenames(dir string, includeTest bool) ([]string, error) {
 	}
 	var filenames []string
 	for _, name := range pkg.GoFiles {
+		if strings.HasSuffix(name, ".gl") {
+			return nil, nil // a Gloss package, which go/types does not support
+		}
 		filenames = append(filenames, filepath.Join(pkg.Dir, name))
 	}
 	if includeTest {

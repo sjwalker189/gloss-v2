@@ -664,6 +664,13 @@ func (w *Walker) importFrom(fromPath, fromDir string, mode types.ImportMode) (*a
 	}
 
 	filenames := append(append([]string{}, info.GoFiles...), info.CgoFiles...)
+	for _, file := range filenames {
+		if strings.HasSuffix(file, ".gl") {
+			// A Gloss package, which go/parser does not support: its API
+			// is not checked.
+			return nil, &build.NoGoError{Dir: dir}
+		}
+	}
 
 	// Parse package files.
 	var files []*ast.File

@@ -1,0 +1,104 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Glosstool provides the Gloss formatter and language server. It is run
+// by the gloss command:
+//
+//	gloss fmt [-l] [-w] files...   (go tool glosstool fmt ...)
+//	gloss lsp                      (go tool glosstool lsp)
+//
+// It lives in cmd/compile so that it can use the compiler's Gloss parser
+// and type checker.
+package main
+
+import (
+	"bytes"
+	"flag"
+	"fmt"
+	"os"
+
+	"cmd/compile/internal/syntax"
+)
+
+func usage() {
+	fmt.Fprintf(os.Stderr, "usage: glosstool fmt [-l] [-w] [files...]\n       glosstool lsp\n")
+	os.Exit(2)
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+	}
+	switch os.Args[1] {
+	case "fmt":
+		os.Exit(runFmt(os.Args[2:]))
+	case "lsp":
+		if err := runLSP(os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "glosstool lsp:", err)
+			os.Exit(1)
+		}
+	default:
+		usage()
+	}
+}
+
+// runFmt formats the named Gloss files (or standard input).
+func runFmt(args []string) int {
+	fs := flag.NewFlagSet("fmt", flag.ExitOnError)
+	list := fs.Bool("l", false, "list files whose formatting differs")
+	write := fs.Bool("w", false, "write the result to the files")
+	fs.Parse(args)
+
+	if fs.NArg() == 0 {
+		src, err := readAll(os.Stdin)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		out, err := syntax.FormatGloss(src)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "<standard input>:", err)
+			return 1
+		}
+		os.Stdout.Write(out)
+		return 0
+	}
+
+	status := 0
+	for _, file := range fs.Args() {
+		src, err := os.ReadFile(file)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			status = 1
+			continue
+		}
+		out, err := syntax.FormatGloss(src)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%s: %v\n", file, err)
+			status = 1
+			continue
+		}
+		changed := !bytes.Equal(src, out)
+		if *list && changed {
+			fmt.Println(file)
+		}
+		if *write {
+			if changed {
+				if err := os.WriteFile(file, out, 0o666); err != nil {
+					fmt.Fprintln(os.Stderr, err)
+					status = 1
+				}
+			}
+		} else if !*list {
+			os.Stdout.Write(out)
+		}
+	}
+	return status
+}
+
+func readAll(f *os.File) ([]byte, error) {
+	var b bytes.Buffer
+	_, err := b.ReadFrom(f)
+	return b.Bytes(), err
+}

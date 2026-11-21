@@ -9,8 +9,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"internal/gloss"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"cmd/go/internal/base"
 	"cmd/go/internal/cfg"
@@ -50,6 +53,20 @@ See also: go fix, go vet.
 }
 
 func runFmt(ctx context.Context, cmd *base.Command, args []string) {
+	// Gloss files named on the command line are formatted directly,
+	// without loading their packages.
+	if len(args) > 0 && !slices.ContainsFunc(args, func(a string) bool { return !gloss.IsGlossFile(a) }) {
+		runGlossFmt(args)
+		return
+	}
+
+	var glossFiles []string
+	defer func() {
+		if len(glossFiles) > 0 {
+			runGlossFmt(glossFiles)
+		}
+	}()
+
 	moduleLoader := modload.NewLoader()
 	printed := false
 	gofmt := gofmtPath()
@@ -83,6 +100,11 @@ func runFmt(ctx context.Context, cmd *base.Command, args []string) {
 		// not to packages in subdirectories.
 		files := base.RelPaths(pkg.InternalAllGoFiles())
 		for _, file := range files {
+			if gloss.IsGlossFile(file) {
+				// Gloss files are formatted by glosstool.
+				glossFiles = append(glossFiles, file)
+				continue
+			}
 			gofmtArgs = append(gofmtArgs, file)
 			gofmtArgLen += 1 + len(file) // plus separator
 			if gofmtArgLen >= sys.ExecArgLengthLimit {
@@ -112,4 +134,16 @@ func gofmtPath() string {
 
 	// fallback to looking for gofmt in $PATH
 	return "gofmt"
+}
+
+// runGlossFmt formats the Gloss files with "go tool glosstool fmt -l -w".
+func runGlossFmt(files []string) {
+	args := append([]string{base.Tool("glosstool"), "fmt", "-l", "-w"}, files...)
+	if cfg.BuildN || cfg.BuildX {
+		fmt.Fprintln(os.Stderr, strings.Join(args, " "))
+	}
+	if cfg.BuildN {
+		return
+	}
+	base.Run(args)
 }

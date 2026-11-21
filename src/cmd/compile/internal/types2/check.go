@@ -117,7 +117,31 @@ type Checker struct {
 	ctxt *Context // context for de-duplicating instances
 	pkg  *Package
 	*Info
-	nextID  uint64                 // unique Id for type parameters (first valid Id is 1)
+	nextID uint64 // unique Id for type parameters (first valid Id is 1)
+
+	// Gloss
+	unknownTParams []*TypeParam // type parameters not inferred yet while checking deferred call arguments
+	inferPartial   bool         // infer returns partial results instead of failing (see checkDeferredArgs)
+	callHint       Type         // expected type of the call being checked (see callExpr)
+	// patternSwitches holds the checked pattern switch statements, in
+	// order, for lowering (see gloss_lower.go).
+	patternSwitches []patternSwitchStmt
+	reported        bool // an error was reported (see variantPattern)
+	switchExprs     map[*syntax.SwitchExpr]*switchExprInfo
+	tries           map[*syntax.TryExpr]*tryInfo
+	goResults       map[*syntax.CallExpr]Type              // calls whose (..., error) results are a Result
+	prelude         *Package                               // the Gloss prelude, if any
+	isExprs         map[*syntax.IsExpr]int                 // checked x is T expressions: index of member T
+	narrowings      []narrowing                            // narrowed variables, for lowering
+	narrowVar       *Var                                   // variable switched on, narrowed in union cases
+	contextRefs     map[*syntax.Name]bool                  // names denoting the implicit context
+	specSelectors   map[*syntax.SelectorExpr]*specSelector // methods of instantiations
+	resultHint      Type                                   // expected result type of the call whose arguments are being checked
+	// inferring holds the signatures of the arrow functions whose results
+	// are being inferred from their first return statement. The value is
+	// the return statement of an expression-bodied arrow function.
+	inferring map[*Signature]*syntax.ReturnStmt
+
 	objMap  map[Object]*declInfo   // maps package-level objects and (non-interface) methods to declaration info
 	objList []Object               // source-ordered keys of objMap
 	impMap  map[importKey]*Package // maps (import path, source directory) to (complete or fake) package
@@ -430,6 +454,10 @@ func (check *Checker) checkFiles(files []*syntax.File) {
 	print("== initFiles ==")
 	check.initFiles(files)
 
+	if check.conf.Gloss {
+		check.specializeMethods(files)
+	}
+
 	print("== collectObjects ==")
 	check.collectObjects()
 
@@ -459,9 +487,19 @@ func (check *Checker) checkFiles(files []*syntax.File) {
 	print("== recordUntyped ==")
 	check.recordUntyped()
 
+	if check.conf.Gloss {
+		print("== moveCheck ==")
+		check.moveCheck(files)
+	}
+
 	if check.firstErr == nil {
 		// TODO(mdempsky): Ensure monomorph is safe when errors exist.
 		check.monomorph()
+	}
+
+	if check.firstErr == nil && check.conf.Gloss && !check.conf.GlossNoLower {
+		print("== lowerGloss ==")
+		check.lowerGloss(files)
 	}
 
 	check.pkg.goVersion = check.conf.GoVersion

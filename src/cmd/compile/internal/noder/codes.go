@@ -63,6 +63,13 @@ const (
 	exprRecv
 	exprReshape
 	exprRuntimeBuiltin // a reference to a runtime function from transformed syntax. Followed by string name, e.g., "panicrangeexit"
+
+	// Gloss
+	exprGlossSpreadLit // struct literal with spread elements
+	exprGlossTransmute // transmute(T) x
+	exprGlossPack      // the results of a multi-valued call packed into a tuple
+	exprGlossTemp      // a value stored in temporary k, which later expressions refer to
+	exprGlossTempRef   // a reference to temporary k
 )
 
 type codeAssign int

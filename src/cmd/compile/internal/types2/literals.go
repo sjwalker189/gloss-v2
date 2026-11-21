@@ -105,6 +105,18 @@ func (check *Checker) funcLit(x *operand, e *syntax.FuncLit) {
 }
 
 func (check *Checker) compositeLit(x *operand, e *syntax.CompositeLit, hint Type) {
+	if check.gloss() && e.Type != nil {
+		if ref, handled, ok := check.variantOf(e.Type, hint); handled {
+			if ok {
+				check.variantLit(x, e, ref, hint)
+			} else {
+				check.use(e.ElemList...)
+				x.invalidate()
+			}
+			return
+		}
+	}
+
 	var typ, base Type
 	var isElem bool // true if composite literal is an element of an enclosing composite literal
 
@@ -137,12 +149,29 @@ func (check *Checker) compositeLit(x *operand, e *syntax.CompositeLit, hint Type
 
 	default:
 		// TODO(gri) provide better error messages depending on context
-		check.error(e, UntypedLit, "missing type in composite literal")
+		if check.gloss() {
+			check.error(e, UntypedLit, "cannot infer type of composite literal (no type expected by context)")
+		} else {
+			check.error(e, UntypedLit, "missing type in composite literal")
+		}
 		// continue with invalid type so that elements are "used" (go.dev/issue/69092)
 		typ = Typ[Invalid]
 		base = typ
 	}
 
+	if check.gloss() && AsEnumType(base) != nil {
+		check.errorf(e, InvalidLit, "cannot construct enum %s with a composite literal: construct one of its variants", typ)
+		check.use(e.ElemList...)
+		x.invalidate()
+		return
+	}
+
+	check.compositeLitBody(x, e, typ, base, isElem)
+}
+
+// compositeLitBody type-checks the elements of the composite literal e of
+// type typ (with base type base) and sets x to the literal.
+func (check *Checker) compositeLitBody(x *operand, e *syntax.CompositeLit, typ, base Type, isElem bool) {
 	// We cannot create a literal of an incomplete type; make sure it's complete.
 	if !check.isComplete(base) {
 		x.invalidate()
@@ -158,6 +187,10 @@ func (check *Checker) compositeLit(x *operand, e *syntax.CompositeLit, hint Type
 		// we mention the struct type only if it clarifies the error
 		// (e.g., a duplicate field error doesn't need the struct type).
 		fields := utyp.fields
+		if check.gloss() && hasSpread(e) {
+			check.spreadStructLit(e, base, utyp)
+			break
+		}
 		if _, ok := e.ElemList[0].(*syntax.KeyValueExpr); ok {
 			// all elements must have keys
 			visited := make(trie[*Var])
@@ -170,7 +203,15 @@ func (check *Checker) compositeLit(x *operand, e *syntax.CompositeLit, hint Type
 				key, _ := kv.Key.(*syntax.Name)
 				// do all possible checks early (before exiting due to errors)
 				// so we don't drop information on the floor
-				check.genericExpr(x, kv.Value, nil)
+				var vhint Type // Gloss: the field type is the expected type of the value
+				if check.gloss() && key != nil {
+					if obj, _, _ := lookupFieldOrMethod(utyp, false, check.pkg, key.Value, false); obj != nil {
+						if fld, _ := obj.(*Var); fld != nil {
+							vhint = fld.typ
+						}
+					}
+				}
+				check.genericExpr(x, kv.Value, vhint)
 				if key == nil {
 					check.errorf(kv, InvalidLitField, "invalid field name %s in struct literal", kv.Key)
 					continue
@@ -214,7 +255,11 @@ func (check *Checker) compositeLit(x *operand, e *syntax.CompositeLit, hint Type
 					check.error(kv, MixedStructLit, "mixture of field:value and value elements in struct literal")
 					continue
 				}
-				check.genericExpr(x, e, nil)
+				var vhint Type // Gloss: the field type is the expected type of the value
+				if check.gloss() && i < len(fields) {
+					vhint = fields[i].typ
+				}
+				check.genericExpr(x, e, vhint)
 				if i >= len(fields) {
 					check.errorf(x, InvalidStructLit, "too many values in struct literal of type %s", base)
 					break // cannot continue

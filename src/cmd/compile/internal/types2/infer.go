@@ -36,7 +36,7 @@ func (check *Checker) infer(pos syntax.Pos, tparams []*TypeParam, targs []Type, 
 	// be able to use it either.
 	if check.conf.Error != nil {
 		defer func() {
-			assert(inferred == nil || len(inferred) == len(tparams) && !slices.Contains(inferred, nil))
+			assert(inferred == nil || len(inferred) == len(tparams) && (check.inferPartial || !slices.Contains(inferred, nil)))
 		}()
 	}
 
@@ -449,6 +449,11 @@ func (check *Checker) infer(pos syntax.Pos, tparams []*TypeParam, targs []Type, 
 	// Don't let such inferences escape; instead treat them as unresolved.
 	for i, typ := range inferred {
 		if typ == nil || isParameterized(tparams, typ) {
+			if check.inferPartial {
+				// Gloss: report what was inferred (see checkDeferredArgs).
+				inferred[i] = nil
+				continue
+			}
 			obj := tparams[i].obj
 			err.addf(pos, "cannot infer %s (declared at %v)", obj.name, obj.pos)
 			return nil

@@ -71,7 +71,7 @@ var (
 
 	// dirs are the directories to look for *.go files in.
 	// TODO(bradfitz): just use all directories?
-	dirs = []string{".", "ken", "chan", "interface", "internal/runtime/sys", "syntax", "dwarf", "fixedbugs", "codegen", "abi", "typeparam", "typeparam/mdempsky", "arenas", "simd"}
+	dirs = []string{".", "ken", "chan", "interface", "internal/runtime/sys", "syntax", "dwarf", "fixedbugs", "codegen", "abi", "typeparam", "typeparam/mdempsky", "arenas", "simd", "gloss"}
 )
 
 // Test is the main entrypoint that runs tests in the GOROOT/test directory.
@@ -175,7 +175,7 @@ func goFiles(t *testing.T, dir string) []string {
 	names := []string{}
 	for _, file := range files {
 		name := file.Name()
-		if !strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".go") && shardMatch(name) {
+		if !strings.HasPrefix(name, ".") && isSrcFile(name) && shardMatch(name) {
 			names = append(names, name)
 		}
 	}
@@ -202,7 +202,7 @@ func compileInDir(runcmd runCmd, dir string, flags []string, importcfg string, p
 	if pkgname == "main" {
 		cmd = append(cmd, "-p=main")
 	} else {
-		pkgname = path.Join("test", strings.TrimSuffix(names[0], ".go"))
+		pkgname = path.Join("test", trimSrcExt(names[0]))
 		cmd = append(cmd, "-o", pkgname+".a", "-p", pkgname)
 	}
 	cmd = append(cmd, flags...)
@@ -243,8 +243,8 @@ func linkFile(runcmd runCmd, outfile, infile string, importcfg string, ldflags [
 	if importcfg == "" {
 		importcfg = stdlibImportcfgFile()
 	}
-	if strings.HasSuffix(infile, ".go") {
-		infile = infile[:len(infile)-3] + ".o"
+	if isSrcFile(infile) {
+		infile = trimSrcExt(infile) + ".o"
 	}
 	cmd := []string{goTool, "tool", "link", "-s", "-w", "-buildid=test", "-o", outfile, "-importcfg=" + importcfg}
 	if *linkshared {
@@ -303,7 +303,7 @@ func (t test) goFileName() string {
 }
 
 func (t test) goDirName() string {
-	return filepath.Join(t.dir, strings.ReplaceAll(t.goFile, ".go", ".dir"))
+	return filepath.Join(t.dir, trimSrcExt(t.goFile)+".dir")
 }
 
 // goDirFiles returns .go files in dir.
@@ -313,7 +313,7 @@ func goDirFiles(dir string) (filter []fs.DirEntry, _ error) {
 		return nil, err
 	}
 	for _, goFile := range files {
-		if filepath.Ext(goFile.Name()) == ".go" {
+		if isSrcFile(goFile.Name()) {
 			filter = append(filter, goFile)
 		}
 	}
@@ -703,7 +703,7 @@ func (t test) run() error {
 	importcfg := func(pkgs []*goDirPkg) string {
 		cfg := stdlibImportcfg()
 		for _, pkg := range pkgs {
-			pkgpath := path.Join("test", strings.TrimSuffix(pkg.files[0], ".go"))
+			pkgpath := path.Join("test", trimSrcExt(pkg.files[0]))
 			cfg += "\npackagefile " + pkgpath + "=" + filepath.Join(tempDir, pkgpath+".a")
 		}
 		filename := filepath.Join(tempDir, "importcfg")
@@ -969,7 +969,7 @@ func (t test) run() error {
 		var asms []string
 		for _, file := range files {
 			switch filepath.Ext(file.Name()) {
-			case ".go":
+			case ".go", ".gl":
 				gos = append(gos, filepath.Join(longdir, file.Name()))
 			case ".s":
 				asms = append(asms, filepath.Join(longdir, file.Name()))
@@ -1172,8 +1172,7 @@ var findExecCmd = sync.OnceValue(func() (execCmd []string) {
 func (t test) checkExpectedOutput(gotBytes []byte) error {
 	got := string(gotBytes)
 	filename := filepath.Join(t.dir, t.goFile)
-	filename = filename[:len(filename)-len(".go")]
-	filename += ".out"
+	filename = trimSrcExt(filename) + ".out"
 	b, err := os.ReadFile(filepath.Join(t.gorootTestDir, filename))
 	if errors.Is(err, fs.ErrNotExist) {
 		// File is allowed to be missing, in which case output should be empty.
@@ -2069,4 +2068,18 @@ func replacePrefix(s, old, new string) string {
 		s = new + s[len(old):]
 	}
 	return s
+}
+
+// isSrcFile reports whether name is a Go (.go) or Gloss (.gl) source file.
+// Tests in the test/gloss directory are Gloss files.
+func isSrcFile(name string) bool {
+	return strings.HasSuffix(name, ".go") || strings.HasSuffix(name, ".gl")
+}
+
+// trimSrcExt removes the .go or .gl extension from name.
+func trimSrcExt(name string) string {
+	if s, ok := strings.CutSuffix(name, ".go"); ok {
+		return s
+	}
+	return strings.TrimSuffix(name, ".gl")
 }

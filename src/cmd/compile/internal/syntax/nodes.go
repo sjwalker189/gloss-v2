@@ -43,6 +43,7 @@ type File struct {
 	DeclList  []Decl
 	EOF       Pos
 	GoVersion string
+	Gloss     bool // file was parsed in GlossMode
 	node
 }
 
@@ -118,6 +119,32 @@ type (
 		decl
 	}
 )
+
+// Gloss: a variant of an enum type:
+//
+//	Name
+//	Name(ElemList)
+//	Name{FieldList}
+type Variant struct {
+	Name      *Name
+	ElemList  []Expr   // tuple variant element types, if Tuple
+	FieldList []*Field // struct variant fields, if Struct
+	TagList   []*BasicLit
+	Tuple     bool // Name(ElemList)
+	Struct    bool // Name{FieldList}
+	node
+}
+
+// Gloss: func Name = { List }
+// An explicit overload set: a call of Name calls the function in List
+// whose parameters match the call's arguments.
+type OverloadDecl struct {
+	Pragma Pragma
+	Name   *Name
+	List   []Expr
+	Rbrace Pos
+	decl
+}
 
 func (d *FuncDecl) String() string {
 	return fmt.Sprintf("FuncDecl{Name:%v}", d.Name)
@@ -196,6 +223,103 @@ type (
 	FuncLit struct {
 		Type *FuncType
 		Body *BlockStmt
+		// Gloss: Arrow reports whether the literal was written as an arrow
+		// function, (params) => body. The parameters of an arrow function
+		// may have no type (Field.Type == nil) and its result types are
+		// never written: both are inferred by the type checker.
+		Arrow bool
+		// Gloss: ArrowExpr reports whether the arrow function's body was
+		// an expression, x => expr. The parser represents that body as a
+		// block holding the single statement "return expr"; the type
+		// checker turns it into the expression statement "expr" if the
+		// function has no results.
+		ArrowExpr bool
+		expr
+	}
+
+	// Gloss: enum { VariantList }
+	EnumType struct {
+		VariantList []*Variant
+		Rbrace      Pos
+		expr
+	}
+
+	// Gloss: T1 | T2 | ...
+	// A union type. A member may be nil.
+	UnionType struct {
+		ElemList []Expr
+		expr
+	}
+
+	// Gloss: X is Type
+	// Whether the value of X, of a union type, has the member type Type.
+	IsExpr struct {
+		X    Expr
+		Type Expr
+		expr
+	}
+
+	// Gloss: .Sel
+	// A variant of the enum type expected by the context.
+	ImplicitSelector struct {
+		Sel *Name
+		expr
+	}
+
+	// Gloss: X?
+	// X is a Result or Option: X? is its Ok or Some value; for an Err
+	// or None, the enclosing function returns it.
+	TryExpr struct {
+		X Expr
+		expr
+	}
+
+	// Gloss: switch Init; Tag { Body }
+	// A switch expression. Each clause has a Value instead of a Body.
+	SwitchExpr struct {
+		Init   SimpleStmt
+		Tag    Expr // incl. *TypeSwitchGuard
+		Body   []*CaseClause
+		Rbrace Pos
+		expr
+	}
+
+	// Gloss: (X, Y, ...), (X,), ()
+	// A tuple value.
+	TupleExpr struct {
+		ElemList []Expr
+		Rparen   Pos
+		expr
+	}
+
+	// Gloss: (T, U, ...), (T,), ()
+	// A tuple type.
+	TupleType struct {
+		ElemList []Expr
+		Rparen   Pos
+		expr
+	}
+
+	// Gloss: ...X
+	// A spread element in a composite literal, or a tuple spread into
+	// the arguments of a call.
+	SpreadExpr struct {
+		X Expr
+		expr
+	}
+
+	// Gloss: auto_cast X
+	// X converted to the type expected by the context.
+	AutoCastExpr struct {
+		X Expr
+		expr
+	}
+
+	// Gloss: transmute(Type) X
+	// The bits of X reinterpreted as a value of Type.
+	TransmuteExpr struct {
+		Type Expr
+		X    Expr
 		expr
 	}
 
@@ -461,7 +585,9 @@ type (
 
 	CaseClause struct {
 		Cases Expr // nil means default clause
+		Guard Expr // Gloss: case Cases if Guard; or nil
 		Body  []Stmt
+		Value Expr // Gloss: the value of the clause of a switch expression
 		Colon Pos
 		node
 	}

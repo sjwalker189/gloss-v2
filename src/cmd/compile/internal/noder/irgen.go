@@ -58,6 +58,8 @@ recheck:
 	}
 	conf := types2.Config{
 		Context:            ctxt,
+		Gloss:              isGlossPackage(noders),
+		GlossPrelude:       glossPrelude,
 		GoVersion:          base.Flag.Lang,
 		IgnoreBranchErrors: true, // parser already checked via syntax.CheckBranches mode
 		Importer:           &importer,
@@ -75,6 +77,11 @@ recheck:
 		Scopes:             make(map[syntax.Node]*types2.Scope),
 		Instances:          make(map[*syntax.Name]types2.Instance),
 		FileVersions:       make(map[*syntax.PosBase]string),
+		Spreads:            make(map[*syntax.CompositeLit][]types2.SpreadField),
+		TuplePacks:         make(map[syntax.Expr]types2.Type),
+		TupleUnpacks:       make(map[syntax.Expr]bool),
+		Variants:           make(map[syntax.Expr]int),
+		IsExprs:            make(map[*syntax.IsExpr]int),
 		// expand as needed
 	}
 	conf.Error = func(err error) {
@@ -319,3 +326,7 @@ func (f *cycleFinder) visit(typ0 types2.Type) bool {
 		}
 	}
 }
+
+// glossPrelude is the import path of the Gloss prelude (see
+// types2.Config.GlossPrelude).
+const glossPrelude = "gloss/core"

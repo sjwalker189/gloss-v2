@@ -69,6 +69,8 @@ type pkgWriter struct {
 	pkgbits.PkgEncoder
 
 	m                     posMap
+	gloss                 bool // writing a Gloss package
+	glossTemps            int  // number of Gloss temporaries allocated (see exprGlossTemp)
 	curpkg                *types2.Package
 	info                  *types2.Info
 	rangeFuncBodyClosures map[*syntax.FuncLit]bool // non-public information, e.g., which functions are closures range function bodies?
@@ -165,6 +167,12 @@ func (pw *pkgWriter) maybeTypeAndValue(x syntax.Expr) (syntax.TypeAndValue, bool
 
 // typeOf returns the Type of the given value expression.
 func (pw *pkgWriter) typeOf(expr syntax.Expr) types2.Type {
+	if pw.gloss {
+		if typ, ok := pw.info.TuplePacks[syntax.Unparen(expr)]; ok {
+			// Gloss: the results of the call are packed into a tuple.
+			return typ
+		}
+	}
 	tv := pw.typeAndValue(expr)
 	if !tv.IsValue() {
 		pw.fatalf(expr, "expected value: %v", syntax.String(expr))
@@ -195,6 +203,10 @@ type writer struct {
 	closureVarsIdx map[*types2.Var]int // index of previously seen free variables
 
 	dict *writerDict
+
+	// packing is the Gloss multi-valued call currently being written as
+	// the operand of its exprGlossPack (see expr).
+	packing syntax.Expr
 
 	// derived tracks whether the type being written out references any
 	// type parameters. It's unused for writing non-type things.
@@ -857,6 +869,15 @@ func (w *writer) doObj(wext *writer, obj types2.Object) pkgbits.CodeObj {
 		w.typ(obj.Type())
 		w.Value(obj.Val())
 		return pkgbits.ObjConst
+
+	case *types2.OverloadSet:
+		w.pos(obj)
+		funcs := obj.Funcs()
+		w.Len(len(funcs))
+		for _, fn := range funcs {
+			w.obj(fn, nil)
+		}
+		return pkgbits.ObjOverload
 
 	case *types2.Func:
 		if base.Flag.LowerH > 0 {
@@ -1882,6 +1903,28 @@ func (w *writer) expr(expr syntax.Expr) {
 
 	expr = syntax.Unparen(expr) // skip parens; unneeded after typecheck
 
+	if w.p.gloss {
+		if index, ok := w.p.info.Variants[expr]; ok {
+			w.Code(exprCompLit)
+			w.variantLit(expr, index)
+			return
+		}
+	}
+
+	if w.p.gloss && expr != w.packing {
+		if typ, ok := w.p.info.TuplePacks[expr]; ok {
+			// Gloss: pack the call's results into a tuple.
+			w.Code(exprGlossPack)
+			w.pos(expr)
+			w.typ(typ)
+			saved := w.packing
+			w.packing = expr
+			w.expr(expr)
+			w.packing = saved
+			return
+		}
+	}
+
 	obj, inst := lookupObj(w.p, expr)
 	targs := asTypeSlice(inst.TypeArgs)
 
@@ -1909,6 +1952,15 @@ func (w *writer) expr(expr syntax.Expr) {
 			return
 		}
 
+		if _, isNil := obj.(*types2.Nil); isNil && w.p.gloss && types2.AsUnionType(tv.Type) != nil {
+			// Gloss: nil of a union type is its zero value.
+			w.Code(exprCompLit)
+			w.Sync(pkgbits.SyncCompLit)
+			w.pos(expr)
+			w.typ(tv.Type)
+			w.Int(0)
+			return
+		}
 		if _, isNil := obj.(*types2.Nil); isNil {
 			w.Code(exprZero)
 			w.pos(expr)
@@ -1956,8 +2008,41 @@ func (w *writer) expr(expr syntax.Expr) {
 		w.p.unexpected("expression", expr)
 
 	case *syntax.CompositeLit:
+		if fields, ok := w.p.info.Spreads[expr]; ok {
+			w.Code(exprGlossSpreadLit)
+			w.spreadLit(expr, fields)
+			break
+		}
 		w.Code(exprCompLit)
 		w.compLit(expr)
+
+	case *syntax.TupleExpr:
+		w.Code(exprCompLit)
+		w.tupleLit(expr)
+
+	case *syntax.IsExpr:
+		// x is T: x._tag == index of T
+		u := types2.AsUnionType(w.p.typeOf(expr.X))
+		w.Code(exprBinaryOp)
+		w.op(binOps[syntax.Eql])
+		w.Code(exprFieldVal)
+		w.expr(expr.X)
+		w.pos(expr)
+		w.selector(u.Field(0))
+		w.pos(expr)
+		w.Code(exprConst)
+		w.pos(expr)
+		w.typ(u.Field(0).Type())
+		w.Value(constant.MakeInt64(int64(w.p.info.IsExprs[expr])))
+
+	case *syntax.AutoCastExpr:
+		w.convertExpr(w.p.typeOf(expr), expr.X, false)
+
+	case *syntax.TransmuteExpr:
+		w.Code(exprGlossTransmute)
+		w.pos(expr)
+		w.typ(w.p.typeOf(expr))
+		w.expr(expr.X)
 
 	case *syntax.FuncLit:
 		w.Code(exprFuncLit)
@@ -2397,6 +2482,10 @@ func (w *writer) methodExpr(expr *syntax.SelectorExpr, recv types2.Type, sel *ty
 func (w *writer) multiExpr(pos poser, dstType func(int) types2.Type, exprs []syntax.Expr) {
 	w.Sync(pkgbits.SyncMultiExpr)
 
+	if w.p.gloss && w.glossMultiExpr(dstType, exprs) {
+		return
+	}
+
 	if len(exprs) == 1 {
 		expr := exprs[0]
 		if tuple, ok := w.p.typeOf(expr).(*types2.Tuple); ok {
@@ -2442,6 +2531,13 @@ func (w *writer) implicitConvExpr(dst types2.Type, expr syntax.Expr) {
 
 func (w *writer) convertExpr(dst types2.Type, expr syntax.Expr, implicit bool) {
 	src := w.p.typeOf(expr)
+
+	if w.p.gloss && dst != nil && !types2.Identical(src, dst) {
+		if u := types2.AsUnionType(dst); u != nil {
+			w.unionValue(expr, src, dst, u)
+			return
+		}
+	}
 
 	// Omit implicit no-op conversions.
 	identical := dst == nil || types2.Identical(src, dst)
@@ -2833,6 +2929,10 @@ func (c *declCollector) Visit(n syntax.Node) syntax.Visitor {
 	case *syntax.ConstDecl:
 		pw.checkPragmas(n.Pragma, 0, false)
 
+	case *syntax.OverloadDecl:
+		pw.checkPragmas(n.Pragma, 0, false)
+		return nil
+
 	case *syntax.FuncDecl:
 		pw.checkPragmas(n.Pragma, funcPragmas, false)
 
@@ -2988,6 +3088,9 @@ func (w *writer) pkgDecl(decl syntax.Decl) {
 		w.p.unexpected("declaration", decl)
 
 	case *syntax.ImportDecl:
+
+	case *syntax.OverloadDecl:
+		// Gloss: overload sets have no code; their calls call functions.
 
 	case *syntax.ConstDecl:
 		w.Code(declOther)
@@ -3397,4 +3500,322 @@ func (pw *pkgWriter) terminates(stmt syntax.Stmt) bool {
 	}
 
 	return false
+}
+
+// spreadLit writes the Gloss struct literal lit with spread elements.
+// fields describes how the elements initialize the literal's fields.
+//
+// The elements are written in source order; the reader evaluates each
+// into a temporary. Then each initialized field is written with the
+// element providing its value, and for a spread element, the field of
+// the spread source selected for it.
+func (w *writer) spreadLit(lit *syntax.CompositeLit, fields []types2.SpreadField) {
+	typ := w.p.typeOf(lit)
+
+	w.Sync(pkgbits.SyncCompLit)
+	w.pos(lit)
+	w.typ(typ)
+
+	if ptr, ok := types2.CoreType(typ).(*types2.Pointer); ok {
+		typ = ptr.Elem()
+	}
+	str := types2.CoreType(typ).(*types2.Struct)
+
+	w.Len(len(lit.ElemList))
+	for _, elem := range lit.ElemList {
+		switch elem := elem.(type) {
+		default:
+			w.p.unexpected("spread literal element", elem)
+		case *syntax.SpreadExpr:
+			w.pos(elem)
+			w.expr(elem.X)
+		case *syntax.KeyValueExpr:
+			w.pos(elem.Key)
+			fld := w.p.info.Uses[elem.Key.(*syntax.Name)].(*types2.Var)
+			w.implicitConvExpr(fld.Type(), elem.Value)
+		}
+	}
+
+	w.Len(len(fields))
+	for _, f := range fields {
+		w.Len(f.Index)
+		w.Len(f.Elem)
+		if w.Bool(f.Source != nil) {
+			w.selector(f.Source)
+			src, dst := f.Source.Type(), str.Field(f.Index).Type()
+			if w.Bool(!types2.Identical(src, dst)) {
+				w.typ(dst)
+				w.convRTTI(src, dst)
+			}
+		}
+	}
+}
+
+// tupleLit writes the Gloss tuple expression expr as a struct literal
+// (see exprCompLit).
+func (w *writer) tupleLit(expr *syntax.TupleExpr) {
+	typ := w.p.typeOf(expr)
+
+	w.Sync(pkgbits.SyncCompLit)
+	w.pos(expr)
+	w.typ(typ)
+
+	if !w.Version().Has(pkgbits.CompactCompLiterals) {
+		w.p.fatalf(expr, "Gloss tuples require compact composite literals")
+	}
+	w.structElems(types2.CoreType(typ).(*types2.Struct), true, expr.ElemList)
+}
+
+// glossMultiExpr writes exprs (see multiExpr) if they contain Gloss
+// tuples to expand: a tuple value destructured into several variables, or
+// tuples spread into call arguments with ...t. It reports whether it
+// wrote exprs.
+//
+// The expanded values are written as N:N values: each tuple is stored in
+// a temporary when its first element is evaluated, and its other
+// elements are selected from that temporary.
+func (w *writer) glossMultiExpr(dstType func(int) types2.Type, exprs []syntax.Expr) bool {
+	type piece struct {
+		expr syntax.Expr
+		tup  *types2.Struct // non-nil if expr is a tuple to expand
+	}
+	var pieces []piece
+	expand := false
+	for _, e := range exprs {
+		x := e
+		if s, ok := e.(*syntax.SpreadExpr); ok {
+			x = s.X
+		} else if len(exprs) != 1 || !w.p.info.TupleUnpacks[syntax.Unparen(e)] {
+			pieces = append(pieces, piece{e, nil})
+			continue
+		}
+		expand = true
+		pieces = append(pieces, piece{x, types2.AsTupleType(w.p.typeOf(x))})
+	}
+	if !expand {
+		return false
+	}
+
+	n := 0
+	for _, pc := range pieces {
+		if pc.tup != nil {
+			n += pc.tup.NumFields()
+		} else {
+			n++
+		}
+	}
+
+	w.Bool(false) // N:N assignment
+	w.Len(n)
+	i := 0
+	for _, pc := range pieces {
+		if pc.tup == nil {
+			w.implicitConvExpr(dstType(i), pc.expr)
+			i++
+			continue
+		}
+		k := w.p.glossTemps
+		w.p.glossTemps++
+		for j := 0; j < pc.tup.NumFields(); j++ {
+			f := pc.tup.Field(j)
+			if dst := dstType(i); dst != nil && !types2.Identical(f.Type(), dst) {
+				w.convHeader(pc.expr, f.Type(), dst)
+			}
+			w.Code(exprFieldVal)
+			if j == 0 {
+				w.Code(exprGlossTemp)
+				w.Len(k)
+				w.pos(pc.expr)
+				w.expr(pc.expr)
+			} else {
+				w.Code(exprGlossTempRef)
+				w.Len(k)
+			}
+			w.pos(pc.expr)
+			w.selector(f)
+			i++
+		}
+	}
+	return true
+}
+
+// convHeader writes the header of the implicit conversion of a value of
+// type src to type dst at pos (see convertExpr). The value must be
+// written next.
+func (w *writer) convHeader(pos poser, src, dst types2.Type) {
+	if !types2.AssignableTo(src, dst) {
+		w.p.fatalf(pos, "%v is not assignable to %v", src, dst)
+	}
+	w.Code(exprConvert)
+	w.Bool(true) // implicit
+	w.typ(dst)
+	w.pos(pos)
+	w.convRTTI(src, dst)
+	w.Bool(isTypeParam(dst))
+	w.Bool(false) // not identical
+}
+
+// variantLit writes the Gloss expression expr constructing a value of
+// variant index of an enum type as a struct literal (see exprCompLit):
+// the literal sets the enum's tag field to the variant's index and the
+// variant's payload field to the payload, if any. expr is a unit variant,
+// the call of a tuple variant, or the composite literal of a struct
+// variant.
+func (w *writer) variantLit(expr syntax.Expr, index int) {
+	typ := w.p.typeOf(expr)
+	enum := types2.AsEnumType(typ)
+	_, payload := types2.EnumVariant(enum, index)
+	pstr := types2.CoreType(payload).(*types2.Struct)
+
+	w.Sync(pkgbits.SyncCompLit)
+	w.pos(expr)
+	w.typ(typ)
+
+	n := 1
+	if pstr.NumFields() > 0 {
+		n = 2
+	}
+	w.Int(-n) // keyed elements
+
+	// tag
+	tag := types2.EnumTagIndex(enum)
+	w.pos(expr)
+	w.Int(tag)
+	w.Code(exprConst)
+	w.pos(expr)
+	w.typ(enum.Field(tag).Type())
+	w.Value(constant.MakeInt64(int64(index)))
+
+	if n == 1 {
+		return
+	}
+
+	// payload
+	w.pos(expr)
+	w.Int(index)
+	w.Code(exprCompLit)
+	w.Sync(pkgbits.SyncCompLit)
+	w.pos(expr)
+	w.typ(payload)
+	switch expr := syntax.Unparen(expr).(type) {
+	case *syntax.CallExpr:
+		w.structElems(pstr, true, expr.ArgList)
+	case *syntax.CompositeLit:
+		w.structElems(pstr, expr.NKeys == 0, expr.ElemList)
+	default:
+		w.p.fatalf(expr, "unexpected variant expression %v", syntax.String(expr))
+	}
+}
+
+// unionValue writes the value of expr, of the member type src of the
+// Gloss union type dst (with struct u), as a value of dst: a struct
+// literal setting the union's tag to the member's index and the member's
+// field to the value.
+func (w *writer) unionValue(expr syntax.Expr, src, dst types2.Type, u *types2.Struct) {
+	if su := types2.AsUnionType(src); su != nil {
+		w.unionWiden(expr, src, dst, su, u)
+		return
+	}
+	index := -1
+	for i := 1; i < u.NumFields(); i++ {
+		f := u.Field(i)
+		if f.Name() != "Nil" && types2.Identical(f.Type(), src) {
+			index = i - 1
+			break
+		}
+	}
+	if index < 0 {
+		w.p.fatalf(expr, "%v is not a member of %v", src, dst)
+	}
+
+	w.Code(exprCompLit)
+	w.Sync(pkgbits.SyncCompLit)
+	w.pos(expr)
+	w.typ(dst)
+	w.Int(-2) // keyed elements
+
+	w.pos(expr)
+	w.Int(0)
+	w.Code(exprConst)
+	w.pos(expr)
+	w.typ(u.Field(0).Type())
+	w.Value(constant.MakeInt64(int64(index)))
+
+	w.pos(expr)
+	w.Int(index + 1)
+	w.expr(expr)
+}
+
+// unionMemberIndex returns the index of the member of the union u whose
+// field is f, or -1.
+func unionMemberIndex(u *types2.Struct, f *types2.Var) int {
+	for i := 1; i < u.NumFields(); i++ {
+		g := u.Field(i)
+		if g.Name() == "Nil" && f.Name() == "Nil" || g.Name() != "Nil" && f.Name() != "Nil" && types2.Identical(g.Type(), f.Type()) {
+			return i - 1
+		}
+	}
+	return -1
+}
+
+// unionWiden writes the value of expr, of the union type src (with struct
+// su), as a value of the union type dst (with struct du), whose members
+// include src's members: with t holding the value,
+//
+//	dst{_tag: [n]uint8{perm...}[t._tag], Vj: t.Vi, ...}
+//
+// where perm maps the member indices of src to those of dst.
+func (w *writer) unionWiden(expr syntax.Expr, src, dst types2.Type, su, du *types2.Struct) {
+	n := su.NumFields() - 1
+	perm := make([]int, n)
+	for i := range perm {
+		perm[i] = unionMemberIndex(du, su.Field(i+1))
+		if perm[i] < 0 {
+			w.p.fatalf(expr, "%v is not a subset of %v", src, dst)
+		}
+	}
+	tagType := du.Field(0).Type()
+	k := w.p.glossTemps
+	w.p.glossTemps++
+
+	w.Code(exprCompLit)
+	w.Sync(pkgbits.SyncCompLit)
+	w.pos(expr)
+	w.typ(dst)
+	w.Int(-(1 + n)) // keyed elements
+
+	// tag
+	w.pos(expr)
+	w.Int(0)
+	w.Code(exprIndex)
+	w.Code(exprCompLit)
+	w.Sync(pkgbits.SyncCompLit)
+	w.pos(expr)
+	w.typ(types2.NewArray(tagType, int64(n)))
+	w.Int(n)
+	for _, p := range perm {
+		w.Code(exprConst)
+		w.pos(expr)
+		w.typ(tagType)
+		w.Value(constant.MakeInt64(int64(p)))
+	}
+	w.pos(expr)
+	w.Code(exprFieldVal)
+	w.Code(exprGlossTemp)
+	w.Len(k)
+	w.pos(expr)
+	w.expr(expr)
+	w.pos(expr)
+	w.selector(su.Field(0))
+
+	// payloads
+	for i, p := range perm {
+		w.pos(expr)
+		w.Int(p + 1)
+		w.Code(exprFieldVal)
+		w.Code(exprGlossTempRef)
+		w.Len(k)
+		w.pos(expr)
+		w.selector(su.Field(i + 1))
+	}
 }

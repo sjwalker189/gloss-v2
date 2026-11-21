@@ -110,6 +110,21 @@ type Config struct {
 	// type checker will initialize this field with a newly created context.
 	Context *Context
 
+	// Gloss reports whether the package is a Gloss package (made of .gl
+	// files). Gloss packages are checked with Gloss semantics; all other
+	// packages are checked with exact Go semantics.
+	Gloss bool
+
+	// GlossPrelude is the import path of the Gloss prelude package, if
+	// any. The exported names of the prelude are declared in a scope
+	// between the universe and the package scope of a Gloss package.
+	GlossPrelude string
+
+	// GlossNoLower disables the lowering of Gloss constructs to Go syntax
+	// after a successful check, leaving the syntax trees as parsed (for
+	// tools such as the Gloss language server).
+	GlossNoLower bool
+
 	// GoVersion describes the accepted Go language version. The string must
 	// start with a prefix of the form "go%d.%d" (e.g. "go1.20", "go1.21rc1", or
 	// "go1.21.0") or it must be empty; an empty string disables Go language
@@ -308,6 +323,28 @@ type Info struct {
 	// Version strings begin with “go”, like “go1.21”, and
 	// are suitable for use with the [go/version] package.
 	FileVersions map[*syntax.PosBase]string
+
+	// Gloss: Spreads maps struct literals with spread elements to the
+	// fields they initialize, in field order (see SpreadField).
+	Spreads map[*syntax.CompositeLit][]SpreadField
+
+	// Gloss: TuplePacks maps multi-valued calls whose results are used as
+	// a single tuple value to the tuple type.
+	TuplePacks map[syntax.Expr]Type
+
+	// Gloss: TupleUnpacks records the tuple values that are destructured,
+	// that is assigned to as many variables as they have elements.
+	TupleUnpacks map[syntax.Expr]bool
+
+	// Gloss: Variants maps the expressions constructing enum values to
+	// the index of the variant they construct. The expression is the
+	// unit variant (T.V, .V, V), the call of a tuple variant, or the
+	// composite literal of a struct variant.
+	Variants map[syntax.Expr]int
+
+	// Gloss: IsExprs maps x is T expressions to the index of the member T
+	// in the union type of x.
+	IsExprs map[*syntax.IsExpr]int
 }
 
 func (info *Info) recordTypes() bool {

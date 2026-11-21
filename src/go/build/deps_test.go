@@ -53,6 +53,7 @@ var depsRules = `
 	  internal/godebugs,
 	  internal/goexperiment,
 	  internal/goos,
+	  internal/gloss,
 	  internal/goversion,
 	  internal/nettrace,
 	  internal/platform,
@@ -376,8 +377,11 @@ var depsRules = `
 	go/doc/comment, go/parser, internal/lazyregexp, text/template
 	< go/doc;
 
-	go/build/constraint, go/doc, go/parser, internal/buildcfg, internal/goroot, internal/goversion, internal/platform, internal/syslist
+	go/build/constraint, go/doc, go/parser, internal/buildcfg, internal/gloss, internal/goroot, internal/goversion, internal/platform, internal/syslist
 	< go/build;
+
+	# Gloss prelude
+	iter, time, unsafe < gloss/core;
 
 	# images
 	FMT, compress/lzw, compress/zlib

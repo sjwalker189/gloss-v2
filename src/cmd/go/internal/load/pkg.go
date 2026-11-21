@@ -14,6 +14,7 @@ import (
 	"go/build"
 	"go/scanner"
 	"go/token"
+	"internal/gloss"
 	"internal/godebug"
 	"internal/platform"
 	"io/fs"
@@ -1440,7 +1441,7 @@ HaveGoMod:
 func hasGoFiles(dir string) bool {
 	files, _ := os.ReadDir(dir)
 	for _, f := range files {
-		if !f.IsDir() && strings.HasSuffix(f.Name(), ".go") {
+		if !f.IsDir() && gloss.IsSourceFile(f.Name()) {
 			return true
 		}
 	}
@@ -1776,7 +1777,7 @@ func (p *Package) exeFromFiles() string {
 		return ""
 	}
 	_, elem := filepath.Split(src)
-	return elem[:len(elem)-len(".go")]
+	return gloss.TrimSourceExt(elem)
 }
 
 // DefaultExecName returns the default executable name for a package
@@ -1942,6 +1943,16 @@ func (p *Package) load(ld *modload.Loader, ctx context.Context, opts PackageOpts
 		importPaths = append(importPaths, path)
 		if forCompiler {
 			p.Internal.CompiledImports = append(p.Internal.CompiledImports, path)
+		}
+	}
+
+	// Gloss packages implicitly import the Gloss prelude.
+	if !opts.IgnoreImports && p.ImportPath != GlossPrelude {
+		if hasGlossFiles(p.GoFiles, p.TestGoFiles) {
+			addImport(GlossPrelude, true)
+		}
+		if hasGlossFiles(p.XTestGoFiles) && !slices.Contains(p.XTestImports, GlossPrelude) {
+			p.XTestImports = append(p.XTestImports, GlossPrelude)
 		}
 	}
 
@@ -2942,8 +2953,8 @@ func PackagesAndErrors(ld *modload.Loader, ctx context.Context, opts PackageOpts
 		// Listing is only supported with all patterns referring to either:
 		// - Files that are part of the same directory.
 		// - Explicit package paths or patterns.
-		if strings.HasSuffix(p, ".go") {
-			// We need to test whether the path is an actual Go file and not a
+		if gloss.IsSourceFile(p) {
+			// We need to test whether the path is an actual Go or Gloss file and not a
 			// package path or pattern ending in '.go' (see golang.org/issue/34653).
 			if fi, err := fsys.Stat(p); err == nil && !fi.IsDir() {
 				pkgs := []*Package{GoFilesPackage(ld, ctx, opts, patterns)}
@@ -3282,13 +3293,13 @@ func GoFilesPackage(ld *modload.Loader, ctx context.Context, opts PackageOpts, g
 	modload.Init(ld)
 
 	for _, f := range gofiles {
-		if !strings.HasSuffix(f, ".go") {
+		if !gloss.IsSourceFile(f) {
 			pkg := new(Package)
 			pkg.Internal.Local = true
 			pkg.Internal.CmdlineFiles = true
 			pkg.Name = f
 			pkg.Error = &PackageError{
-				Err: fmt.Errorf("named files must be .go files: %s", pkg.Name),
+				Err: fmt.Errorf("named files must be .go or .gl files: %s", pkg.Name),
 			}
 			pkg.Incomplete = true
 			return pkg
@@ -3649,4 +3660,21 @@ func SelectCoverPackages(s *modload.Loader, roots []*Package, match []func(*modl
 	}
 
 	return covered
+}
+
+// GlossPrelude is the import path of the Gloss prelude, which Gloss
+// packages import implicitly.
+const GlossPrelude = "gloss/core"
+
+// hasGlossFiles reports whether any of the file lists contains a Gloss
+// (.gl) source file.
+func hasGlossFiles(lists ...[]string) bool {
+	for _, list := range lists {
+		for _, f := range list {
+			if gloss.IsGlossFile(f) {
+				return true
+			}
+		}
+	}
+	return false
 }

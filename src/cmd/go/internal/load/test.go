@@ -14,7 +14,10 @@ import (
 	"go/doc"
 	"go/parser"
 	"go/token"
+	"internal/gloss"
+	"internal/lazyregexp"
 	"internal/lazytemplate"
+	"io"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -736,6 +739,9 @@ func (t *testFuncs) load(filename, pkg string, doImport, seen *bool) error {
 		return err
 	}
 	defer src.Close()
+	if gloss.IsGlossFile(filename) {
+		return t.loadGloss(src, pkg, doImport, seen)
+	}
 	f, err := parser.ParseFile(testFileSet, filename, src, parser.ParseComments|parser.SkipObjectResolution)
 	if err != nil {
 		return err
@@ -890,3 +896,42 @@ func main() {
 }
 
 `)
+
+// glossTestFunc matches the declaration of a test function in a Gloss
+// file: func Name(param *testing.Kind).
+var glossTestFunc = lazyregexp.New(`^func ([A-Za-z_][A-Za-z0-9_]*)\(\s*[A-Za-z_][A-Za-z0-9_]*\s+\*testing\.([TBFM])\s*\)`)
+
+// loadGloss is like load for a Gloss (.gl) test file, which go/parser
+// cannot parse: it finds the test functions by their declarations, which
+// must be at the start of a line. Examples are not supported.
+func (t *testFuncs) loadGloss(src io.Reader, pkg string, doImport, seen *bool) error {
+	data, err := io.ReadAll(src)
+	if err != nil {
+		return err
+	}
+	*doImport = true // the test file is imported anyway
+	for line := range strings.SplitSeq(string(data), "\n") {
+		m := glossTestFunc.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		name, kind := m[1], m[2]
+		switch {
+		case name == "TestMain" && kind == "M":
+			if t.TestMain != nil {
+				return errors.New("multiple definitions of TestMain")
+			}
+			t.TestMain = &testFunc{pkg, name, "", false}
+		case isTest(name, "Test") && kind == "T":
+			t.Tests = append(t.Tests, testFunc{pkg, name, "", false})
+		case isTest(name, "Benchmark") && kind == "B":
+			t.Benchmarks = append(t.Benchmarks, testFunc{pkg, name, "", false})
+		case isTest(name, "Fuzz") && kind == "F":
+			t.FuzzTargets = append(t.FuzzTargets, testFunc{pkg, name, "", false})
+		default:
+			continue
+		}
+		*seen = true
+	}
+	return nil
+}

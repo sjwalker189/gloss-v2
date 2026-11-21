@@ -74,6 +74,7 @@ var bootstrapDirs = []string{
 	"cmd/internal/cov/covcmd",
 	"internal/bisect",
 	"internal/buildcfg",
+	"internal/gloss",
 	"internal/exportdata",
 	"internal/goarch",
 	"internal/godebugs",

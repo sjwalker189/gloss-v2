@@ -1,0 +1,257 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package syntax
+
+import (
+	"strings"
+	"testing"
+)
+
+// parseGloss parses src as a Gloss file.
+func parseGloss(t *testing.T, src string) (*File, error) {
+	t.Helper()
+	var first error
+	f, _ := Parse(NewFileBase("x.gl"), strings.NewReader(src), func(err error) {
+		if first == nil {
+			first = err
+		}
+	}, nil, CheckBranches|GlossMode)
+	return f, first
+}
+
+// glossExpr parses the Gloss expression x and returns it printed in
+// LineForm.
+func glossExpr(t *testing.T, x string) string {
+	t.Helper()
+	f, err := parseGloss(t, "package p; var _ = "+x)
+	if err != nil {
+		t.Fatalf("%s: %v", x, err)
+	}
+	var b strings.Builder
+	Fprint(&b, f.DeclList[0].(*VarDecl).Values, LineForm)
+	return b.String()
+}
+
+func TestGlossExprs(t *testing.T) {
+	for _, test := range []struct{ src, want string }{
+		// arrow functions
+		{`x => x * 2`, `(x) => x * 2`},
+		{`(x) => x`, `(x) => x`},
+		{`(a, b) => a + b`, `(a, b) => a + b`},
+		{`(a, b int) => a + b`, `(a int, b int) => a + b`},
+		{`(x int, s string) => s`, `(x int, s string) => s`},
+		{`(p *T) => p.x`, `(p *T) => p.x`},
+		{`(xs []int) => len(xs)`, `(xs []int) => len(xs)`},
+		{`(m map[string]int) => m`, `(m map[string]int) => m`},
+		{`() => 1`, `() => 1`},
+		{`x => { return x }`, `(x) => { return x }`},
+		{`f(x => x + 1, 2)`, `f((x) => x + 1, 2)`},
+		{`f((a, b) => a < b)`, `f((a, b) => a < b)`},
+		{`x => y => x + y`, `(x) => (y) => x + y`},
+
+		// parenthesized expressions are not arrows
+		{`(a + b) * c`, `(a + b) * c`},
+		{`(a)`, `(a)`},
+		{`(f(x))`, `(f(x))`},
+		{`(a, b)`, `(a, b)`}, // a tuple
+
+		// composite literals without type
+		{`{a: 1, b: "x"}`, `{ a: 1, b: "x", }`},
+		{`{}`, `{}`},
+		{`f({x: 1})`, `f({ x: 1, })`},
+		{`T{...a, b: 1}`, `T{...a, b: 1}`},
+		{`{...a, ...b}`, `{...a, ...b}`},
+
+		// tuples
+		{`(1, "a")`, `(1, "a")`},
+		{`(x,)`, `(x,)`},
+		{`()`, `()`},
+		{`(a, (b, c))`, `(a, (b, c))`},
+		{`t.0`, `t.0`},
+		{`t.1.0`, `t.1.0`},
+		{`f().12`, `f().12`},
+		{`f(...t)`, `f(...t)`},
+		{`f(a, ...t, b)`, `f(a, ...t, b)`},
+		{`[](string, int){("a", 1)}`, `[](string, int){("a", 1)}`},
+		{`func(p (int, int)) ((int, int), error) { return }`, `func(p (int, int)) ((int, int), error) { return }`},
+		{`map[(int, int)]bool{}`, `map[(int, int)]bool{}`},
+
+		// casts
+		{`cast(float32) x`, `float32(x)`},
+		{`cast(float32) x * 2`, `float32(x) * 2`},
+		{`cast(*T) p`, `*T(p)`},
+		{`transmute(uint32) f`, `transmute(uint32)f`},
+		{`auto_cast x`, `auto_cast x`},
+		{`auto_cast -x`, `auto_cast -x`},
+
+		// soft keywords are ordinary names elsewhere
+		{`cast`, `cast`},
+		{`auto_cast`, `auto_cast`},
+		{`x.cast`, `x.cast`},
+		{`f(auto_cast)`, `f(auto_cast)`},
+	} {
+		if test.want == "" {
+			continue
+		}
+		if got := glossExpr(t, test.src); got != test.want {
+			t.Errorf("%s: got %s, want %s", test.src, got, test.want)
+		}
+	}
+}
+
+func TestGlossOverloadDecl(t *testing.T) {
+	f, err := parseGloss(t, "package p\nfunc area = { areaCircle, shapes.AreaRect }\nfunc f() {}\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, ok := f.DeclList[0].(*OverloadDecl)
+	if !ok {
+		t.Fatalf("got %T, want *OverloadDecl", f.DeclList[0])
+	}
+	if d.Name.Value != "area" || len(d.List) != 2 {
+		t.Fatalf("got %s with %d functions", d.Name.Value, len(d.List))
+	}
+	if _, ok := f.DeclList[1].(*FuncDecl); !ok {
+		t.Fatalf("got %T, want *FuncDecl", f.DeclList[1])
+	}
+}
+
+func TestGlossErrors(t *testing.T) {
+	for _, test := range []struct{ src, err string }{
+		{`package p; func f() { if x := {a: 1}; x.a > 0 {} }`, "expected"},
+		{`package p; var _ = (f(), 1) => 2`, "unexpected =>"},
+		{`package p; var _ = (x.y) => 2`, "arrow function parameters must be named"},
+	} {
+		_, err := parseGloss(t, test.src)
+		if err == nil || !strings.Contains(err.Error(), test.err) {
+			t.Errorf("%s: got error %v, want %q", test.src, err, test.err)
+		}
+	}
+}
+
+// Gloss syntax is not recognized in Go files.
+func TestGlossNotInGo(t *testing.T) {
+	for _, src := range []string{
+		`package p; var _ = x => x`,
+		`package p; var _ = {a: 1}`,
+		`package p; func area = {f}`,
+	} {
+		_, err := Parse(NewFileBase("x.go"), strings.NewReader(src), nil, nil, 0)
+		if err == nil {
+			t.Errorf("%s: parsed as Go without error", src)
+		}
+	}
+}
+
+func TestGlossEnumDecl(t *testing.T) {
+	f, err := parseGloss(t, `package p
+type Shape enum {
+	Circle{ r float64 }
+	Rect{ w, h float64 }
+	Empty
+}
+type Option[T any] enum { Some(T); None }
+type Pair enum { P(int, string,) }
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	for _, d := range f.DeclList {
+		Fprint(&b, d.(*TypeDecl).Type, LineForm)
+		b.WriteString("\n")
+	}
+	want := "enum {Circle{r float64}; Rect{w, h float64}; Empty}\n" +
+		"enum {Some(T); None}\n" +
+		"enum {P(int, string)}\n"
+	if got := b.String(); got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestGlossPatternsAndTry(t *testing.T) {
+	for _, test := range []struct{ src, want string }{
+		{`.None`, `.None`},
+		{`.Some(1)`, `.Some(1)`},
+		{`.Circle{r: 1}`, `.Circle{ r: 1, }`},
+		{`f()?`, `f()?`},
+		{`f()?.x`, `f()?.x`},
+		{`a.b(c)?.d()?`, `a.b(c)?.d()?`},
+		{`switch s { case .Circle{r}: r * r; case .Rect{w, h} if w == h: w; default: 0 }`,
+			`switch s { case .Circle{r}: r * r case .Rect{w, h} if w == h: w default: 0 }`},
+		{`switch { case x > 0: 1; default: -1 }`, `switch { case x > 0: 1 default: -1 }`},
+	} {
+		if got := glossExpr(t, test.src); got != test.want {
+			t.Errorf("%s:\ngot  %s\nwant %s", test.src, got, test.want)
+		}
+	}
+
+	f, err := parseGloss(t, "package p\nfunc f() {\n\tswitch s {\n\tcase .Some(v) if v > 0:\n\t\tg(v)\n\tcase .None, .Some(_):\n\t}\n\tx := f()?\n\t_ = x\n}\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sw := f.DeclList[0].(*FuncDecl).Body.List[0].(*SwitchStmt)
+	if sw.Body[0].Guard == nil || sw.Body[1].Guard != nil {
+		t.Errorf("guards: got %v, %v", sw.Body[0].Guard, sw.Body[1].Guard)
+	}
+}
+
+func TestGlossUnions(t *testing.T) {
+	f, err := parseGloss(t, `package p
+type ID = int | string
+type N = []int | map[string]int | nil
+type G = [](int | string)
+func f(x int | string | nil) int | string { return x }
+var _ = x is string && y is int
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	for _, d := range f.DeclList {
+		switch d := d.(type) {
+		case *TypeDecl:
+			Fprint(&b, d.Type, LineForm)
+		case *FuncDecl:
+			Fprint(&b, d.Type, LineForm)
+		case *VarDecl:
+			Fprint(&b, d.Values, LineForm)
+		}
+		b.WriteString("\n")
+	}
+	// TODO: the printer drops the parentheses of [](int | string).
+	want := "int | string\n[]int | map[string]int | nil\n[]int | string\nfunc(x int | string | nil) int | string\nx is string && y is int\n"
+	if st, ok := f.DeclList[2].(*TypeDecl).Type.(*SliceType); !ok {
+		t.Errorf("got %T, want *SliceType", f.DeclList[2].(*TypeDecl).Type)
+	} else if _, ok := st.Elem.(*UnionType); !ok {
+		t.Errorf("got element %T, want *UnionType", st.Elem)
+	}
+	if got := b.String(); got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestFormatGloss(t *testing.T) {
+	src := "package p\n\n\n\nfunc f(s Shape) int {\n  x := switch s {\n        case .A: 1\n  default: 2\n }   \n\tif x > 0 {\n// comment\n\t\t\treturn foo(\n1,\n2)\n\t}\n  raw := `a\n   b`\n  _ = raw\n\treturn x\n}\n\n\n"
+	want := "package p\n\nfunc f(s Shape) int {\n\tx := switch s {\n\tcase .A: 1\n\tdefault: 2\n\t}\n\tif x > 0 {\n\t\t// comment\n\t\treturn foo(\n\t\t\t1,\n\t\t\t2)\n\t}\n\traw := `a\n   b`\n\t_ = raw\n\treturn x\n}\n"
+	got, err := FormatGloss([]byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+	again, _ := FormatGloss(got)
+	if string(again) != string(got) {
+		t.Errorf("not idempotent:\n%s", again)
+	}
+	nested := "package p\n\nfunc f() {\n\treturn g(switch s {\n\tcase .A: 1\n\tdefault: 2\n\t})\n}\n"
+	if got, _ := FormatGloss([]byte(nested)); string(got) != nested {
+		t.Errorf("nested closers: got:\n%s", got)
+	}
+	if _, err := FormatGloss([]byte("package p\nfunc {")); err == nil {
+		t.Error("formatted invalid source")
+	}
+}

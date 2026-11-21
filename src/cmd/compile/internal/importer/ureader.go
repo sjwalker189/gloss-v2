@@ -438,6 +438,15 @@ func (pr *pkgReader) objIdx(idx pkgbits.Index) (*types2.Package, string) {
 			val := r.Value()
 			return types2.NewConst(pos, objPkg, objName, typ, val)
 
+		case pkgbits.ObjOverload:
+			pos := r.pos()
+			funcs := make([]*types2.Func, r.Len())
+			for i := range funcs {
+				obj, _ := r.obj()
+				funcs[i] = obj.(*types2.Func)
+			}
+			return types2.NewOverloadSet(pos, objPkg, objName, funcs)
+
 		case pkgbits.ObjFunc:
 			pos := r.pos()
 			if r.Version().Has(pkgbits.GenericMethods) {

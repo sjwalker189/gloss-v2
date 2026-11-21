@@ -20,6 +20,15 @@ type parser struct {
 	file  *PosBase
 	errh  ErrorHandler
 	mode  Mode
+	gloss bool // parsing Gloss syntax (mode&GlossMode != 0)
+
+	// ahead holds tokens scanned beyond the current token (see peek).
+	// It is only used when parsing Gloss syntax.
+	ahead []tokenState
+
+	// typeDepth is the nesting depth of the type being parsed. A union
+	// T1 | T2 is only parsed at depth 0 (see typeOrNil).
+	typeDepth int
 	pragh PragmaHandler
 	scanner
 
@@ -40,7 +49,13 @@ func (p *parser) init(file *PosBase, r io.Reader, errh ErrorHandler, pragh Pragm
 	p.file = file
 	p.errh = errh
 	p.mode = mode
+	p.gloss = mode&GlossMode != 0
+	p.ahead = p.ahead[:0]
 	p.pragh = pragh
+	scanMode := directives
+	if p.gloss {
+		scanMode |= glossTokens
+	}
 	p.scanner.init(
 		r,
 		// Error and directive handler for scanner.
@@ -86,7 +101,7 @@ func (p *parser) init(file *PosBase, r io.Reader, errh ErrorHandler, pragh Pragm
 				}
 			}
 		},
-		directives,
+		scanMode,
 	)
 
 	p.base = file
@@ -410,6 +425,7 @@ func (p *parser) fileOrNil() *File {
 
 	f := new(File)
 	f.pos = p.pos()
+	f.Gloss = p.gloss
 
 	// PackageClause
 	f.GoVersion = p.goVersion
@@ -455,6 +471,10 @@ func (p *parser) fileOrNil() *File {
 
 		case _Func:
 			p.next()
+			if p.gloss && p.tok == _Name && p.peek(0) == _Assign {
+				f.DeclList = append(f.DeclList, p.overloadDecl())
+				break
+			}
 			if d := p.funcDeclOrNil(); d != nil {
 				f.DeclList = append(f.DeclList, d)
 			}
@@ -660,7 +680,7 @@ func (p *parser) typeDecl(group *Group) Decl {
 				// d.Name "[" pname ptype "," ...
 				d.TParamList = p.paramList(pname, ptype, _Rbrack, true, false) // ptype may be nil
 				d.Alias = p.gotAssign()
-				d.Type = p.typeOrNil()
+				d.Type = p.typeDeclType()
 			} else {
 				// d.Name "[" pname "]" ...
 				// d.Name "[" x ...
@@ -676,7 +696,7 @@ func (p *parser) typeDecl(group *Group) Decl {
 		}
 	} else {
 		d.Alias = p.gotAssign()
-		d.Type = p.typeOrNil()
+		d.Type = p.typeDeclType()
 	}
 
 	if d.Type == nil {
@@ -876,7 +896,17 @@ func (p *parser) binaryExpr(x Expr, prec int) Expr {
 	if x == nil {
 		x = p.unaryExpr()
 	}
-	for (p.tok == _Operator || p.tok == _Star) && p.prec > prec {
+	for (p.tok == _Operator || p.tok == _Star || p.gloss && p.tok == _Name && p.lit == "is" && precCmp > prec) && p.prec > prec || p.gloss && p.tok == _Name && p.lit == "is" && precCmp > prec {
+		if p.tok == _Name {
+			// Gloss: x is T
+			t := new(IsExpr)
+			t.pos = p.pos()
+			p.next()
+			t.X = x
+			t.Type = p.type_()
+			x = t
+			continue
+		}
 		t := new(Operation)
 		t.pos = p.pos()
 		t.Op = p.op
@@ -1014,16 +1044,70 @@ func (p *parser) operand(keep_parens bool) Expr {
 
 	switch p.tok {
 	case _Name:
+		if p.gloss {
+			return p.glossName()
+		}
 		return p.name()
 
 	case _Literal:
 		return p.oliteral()
 
+	case _Dot:
+		// Gloss: .Name is a variant of the expected enum type.
+		if p.gloss && p.peek(0) == _Name {
+			s := new(ImplicitSelector)
+			s.pos = p.pos()
+			p.next()
+			s.Sel = p.name()
+			return s
+		}
+		x := p.badExpr()
+		p.syntaxError("expected expression")
+		p.advance(_Rparen, _Rbrack, _Rbrace)
+		return x
+
+	case _Switch:
+		if p.gloss {
+			return p.switchExpr()
+		}
+		x := p.badExpr()
+		p.syntaxError("expected expression")
+		p.advance(_Rparen, _Rbrack, _Rbrace)
+		return x
+
+	case _Lbrace:
+		// Gloss: a composite literal whose type is inferred from the
+		// context, {k: v, ...}. As with other composite literals, it
+		// must be parenthesized in the header of an if, for, or switch.
+		if p.gloss && p.xnest >= 0 {
+			return p.complitexpr()
+		}
+		x := p.badExpr()
+		p.syntaxError("expected expression")
+		p.advance(_Rparen, _Rbrack, _Rbrace)
+		return x
+
 	case _Lparen:
+		if p.gloss && p.arrowAhead() {
+			return p.arrowFunc()
+		}
 		pos := p.pos()
 		p.next()
 		p.xnest++
+		if p.gloss && p.tok == _Rparen {
+			// Gloss: () is the empty tuple.
+			t := new(TupleExpr)
+			t.pos = pos
+			t.Rparen = p.pos()
+			p.next()
+			p.xnest--
+			return t
+		}
 		x := p.expr()
+		if p.gloss && p.tok == _Comma {
+			// Gloss: (x, y, ...) is a tuple.
+			return p.tupleExpr(pos, x)
+		}
 		p.xnest--
 		p.want(_Rparen)
 
@@ -1114,6 +1198,26 @@ loop:
 	for {
 		pos := p.pos()
 		switch p.tok {
+		case _Question:
+			// Gloss: x?
+			t := new(TryExpr)
+			t.pos = pos
+			t.X = x
+			p.next()
+			x = t
+
+		case _Literal:
+			// Gloss: x.0 is scanned as x followed by the literal .0.
+			if !p.gloss || !isTupleIndexLit(p.lit, p.kind) {
+				break loop
+			}
+			t := new(SelectorExpr)
+			t.pos = pos
+			t.X = x
+			t.Sel = NewName(pos, p.lit[1:])
+			p.next()
+			x = t
+
 		case _Dot:
 			p.next()
 			switch p.tok {
@@ -1222,7 +1326,7 @@ loop:
 			// determine if '{' belongs to a composite literal or a block statement
 			complit_ok := false
 			switch t.(type) {
-			case *Name, *SelectorExpr:
+			case *Name, *SelectorExpr, *ImplicitSelector:
 				if p.xnest >= 0 {
 					// x is possibly a composite literal type
 					complit_ok = true
@@ -1296,6 +1400,16 @@ func (p *parser) complitexpr() *CompositeLit {
 	p.xnest++
 	p.want(_Lbrace)
 	x.Rbrace = p.list("composite literal", _Comma, _Rbrace, func() bool {
+		if p.gloss && p.tok == _DotDotDot {
+			// Gloss: '...' Expression
+			s := new(SpreadExpr)
+			s.pos = p.pos()
+			p.next()
+			s.X = p.expr()
+			x.ElemList = append(x.ElemList, s)
+			return false
+		}
+
 		// value
 		e := p.bare_complitexpr()
 		if p.tok == _Colon {
@@ -1350,6 +1464,30 @@ func newIndirect(pos Pos, typ Expr) Expr {
 //	TypeLit  = ArrayType | StructType | PointerType | FunctionType | InterfaceType |
 //		      SliceType | MapType | Channel_Type .
 func (p *parser) typeOrNil() Expr {
+	if !p.gloss {
+		return p.typeOrNil1()
+	}
+	// Gloss: T1 | T2 | ... is a union type. The union binds loosest:
+	// []int | string is a union of []int and string.
+	p.typeDepth++
+	t := p.typeOrNil1()
+	p.typeDepth--
+	if t == nil || p.typeDepth != 0 || p.tok != _Operator || p.op != Or {
+		return t
+	}
+	u := new(UnionType)
+	u.pos = t.Pos()
+	u.ElemList = []Expr{t}
+	for p.tok == _Operator && p.op == Or {
+		p.next()
+		p.typeDepth++
+		u.ElemList = append(u.ElemList, p.type_())
+		p.typeDepth--
+	}
+	return u
+}
+
+func (p *parser) typeOrNil1() Expr {
 	if trace {
 		defer p.trace("typeOrNil")()
 	}
@@ -1416,11 +1554,22 @@ func (p *parser) typeOrNil() Expr {
 		return p.interfaceType()
 
 	case _Name:
+		if p.gloss && p.lit == "enum" && p.peek(0) == _Lbrace {
+			return p.enumType()
+		}
 		return p.qualifiedName(nil)
 
 	case _Lparen:
 		p.next()
+		depth := p.typeDepth
+		p.typeDepth = 0 // unions are allowed in parentheses
+		if p.gloss && (p.tok == _Rparen || p.tok != _Rparen && p.tupleTypeAhead()) {
+			t := p.tupleType(pos)
+			p.typeDepth = depth
+			return t
+		}
 		t := p.type_()
+		p.typeDepth = depth
 		p.want(_Rparen)
 		// The parser doesn't keep unnecessary parentheses.
 		// Set the flag below to keep them, for testing
@@ -1630,6 +1779,7 @@ func (p *parser) fieldDecl(styp *StructType) {
 	if trace {
 		defer p.trace("fieldDecl")()
 	}
+	defer p.resetTypeDepth()()
 
 	pos := p.pos()
 	switch p.tok {
@@ -1905,6 +2055,7 @@ func (p *parser) paramDeclOrNil(name *Name, follow token) *Field {
 	if trace {
 		defer p.trace("paramDeclOrNil")()
 	}
+	defer p.resetTypeDepth()()
 
 	// type set notation is ok in type parameter lists
 	typeSetsOk := follow == _Rbrack
@@ -2546,6 +2697,10 @@ func (p *parser) caseClause() *CaseClause {
 	case _Case:
 		p.next()
 		c.Cases = p.exprList()
+		if p.gloss && p.got(_If) {
+			// Gloss: case pattern if guard:
+			c.Guard = p.expr()
+		}
 
 	case _Default:
 		p.next()
@@ -2744,6 +2899,15 @@ func (p *parser) argList() (list []Expr, hasDots bool) {
 
 	p.xnest++
 	p.list("argument list", _Comma, _Rparen, func() bool {
+		if p.gloss && p.tok == _DotDotDot {
+			// Gloss: ...tuple spreads a tuple into the arguments.
+			s := new(SpreadExpr)
+			s.pos = p.pos()
+			p.next()
+			s.X = p.expr()
+			list = append(list, s)
+			return false
+		}
 		list = append(list, p.expr())
 		hasDots = p.got(_DotDotDot)
 		return hasDots
@@ -2905,4 +3069,462 @@ func UnpackListExpr(x Expr) []Expr {
 	default:
 		return []Expr{x}
 	}
+}
+
+// ----------------------------------------------------------------------------
+// Gloss
+
+// tokenState is the scanner state describing one token.
+type tokenState struct {
+	line, col uint
+	blank     bool
+	tok       token
+	lit       string
+	bad       bool
+	kind      LitKind
+	op        Operator
+	prec      int
+}
+
+func (p *parser) tokenState() tokenState {
+	s := &p.scanner
+	return tokenState{s.line, s.col, s.blank, s.tok, s.lit, s.bad, s.kind, s.op, s.prec}
+}
+
+func (p *parser) setTokenState(t tokenState) {
+	s := &p.scanner
+	s.line, s.col, s.blank, s.tok, s.lit, s.bad, s.kind, s.op, s.prec = t.line, t.col, t.blank, t.tok, t.lit, t.bad, t.kind, t.op, t.prec
+}
+
+// next advances to the next token. Tokens already scanned by peek are
+// consumed first.
+func (p *parser) next() {
+	if len(p.ahead) > 0 {
+		p.setTokenState(p.ahead[0])
+		p.ahead = p.ahead[1:]
+		return
+	}
+	p.scanner.next()
+}
+
+// peek returns the i'th token after the current token (peek(0) is the
+// next token) without consuming any tokens.
+func (p *parser) peek(i int) token {
+	for len(p.ahead) <= i {
+		cur := p.tokenState()
+		p.scanner.next()
+		p.ahead = append(p.ahead, p.tokenState())
+		p.setTokenState(cur)
+	}
+	return p.ahead[i].tok
+}
+
+// arrowAhead reports whether the current '(' token starts the parameter
+// list of an arrow function, that is, whether the matching ')' is
+// followed by '=>'.
+func (p *parser) arrowAhead() bool {
+	// An arrow parameter list is empty or starts with a name.
+	if t := p.peek(0); t != _Rparen && t != _Name {
+		return false
+	}
+	depth := 0
+	for i := 0; ; i++ {
+		switch p.peek(i) {
+		case _Lparen, _Lbrack, _Lbrace:
+			depth++
+		case _Rparen, _Rbrack, _Rbrace:
+			if depth == 0 {
+				return p.peek(i+1) == _FatArrow
+			}
+			depth--
+		case _EOF:
+			return false
+		case _Literal, _Operator, _AssignOp, _IncOp, _Assign, _Define, _Semi, _Colon, _FatArrow:
+			// None of these can appear in a parameter list outside
+			// brackets: this is a parenthesized expression.
+			if depth == 0 {
+				return false
+			}
+		}
+	}
+}
+
+// arrowFunc parses an arrow function whose parameter list starts at the
+// current '(' token.
+//
+//	ArrowFunc = "(" [ ParameterList [ "," ] ] ")" "=>" ArrowBody .
+func (p *parser) arrowFunc() *FuncLit {
+	if trace {
+		defer p.trace("arrowFunc")()
+	}
+
+	pos := p.pos()
+	p.want(_Lparen)
+	params := p.paramList(nil, nil, _Rparen, false, true)
+
+	// In (a, b) => ..., a and b are parameter names, not types.
+	unnamed := true
+	for _, f := range params {
+		if f.Name != nil {
+			unnamed = false
+			break
+		}
+	}
+	if unnamed {
+		for _, f := range params {
+			name, ok := f.Type.(*Name)
+			if !ok {
+				p.errorAt(f.Pos(), "arrow function parameters must be named")
+				continue
+			}
+			f.Name = name
+			f.Type = nil
+		}
+	}
+	return p.arrowBody(pos, params)
+}
+
+// arrowBody parses the "=> body" part of an arrow function.
+//
+//	ArrowBody = "=>" ( Block | Expression ) .
+func (p *parser) arrowBody(pos Pos, params []*Field) *FuncLit {
+	f := new(FuncLit)
+	f.pos = pos
+	f.Arrow = true
+	f.Type = new(FuncType)
+	f.Type.pos = pos
+	f.Type.ParamList = params
+
+	p.want(_FatArrow)
+	p.xnest++
+	if p.tok == _Lbrace {
+		f.Body = p.funcBody()
+	} else {
+		p.fnest++
+		s := new(ReturnStmt)
+		s.pos = p.pos()
+		s.Results = p.expr()
+		p.fnest--
+		f.Body = new(BlockStmt)
+		f.Body.pos = s.pos
+		f.Body.List = []Stmt{s}
+		f.Body.Rbrace = EndPos(s.Results)
+		f.ArrowExpr = true
+	}
+	p.xnest--
+	return f
+}
+
+// glossName parses a name in operand position. Besides plain names, it
+// recognizes the arrow function x => body and the soft keywords cast,
+// transmute and auto_cast.
+func (p *parser) glossName() Expr {
+	n := p.name()
+	switch {
+	case p.tok == _FatArrow:
+		// x => body
+		par := new(Field)
+		par.pos = n.pos
+		par.Name = n
+		return p.arrowBody(n.pos, []*Field{par})
+
+	case (n.Value == "cast" || n.Value == "transmute") && p.tok == _Lparen:
+		// cast(Type) x, transmute(Type) x
+		p.next()
+		p.xnest++
+		typ := p.type_()
+		p.xnest--
+		p.want(_Rparen)
+		x := p.unaryExpr()
+		if n.Value == "transmute" {
+			t := new(TransmuteExpr)
+			t.pos = n.pos
+			t.Type = typ
+			t.X = x
+			return t
+		}
+		// cast(T) x is the conversion T(x).
+		c := new(CallExpr)
+		c.pos = n.pos
+		c.Fun = typ
+		c.ArgList = []Expr{x}
+		return c
+
+	case n.Value == "auto_cast" && p.startsOperand():
+		// auto_cast x
+		a := new(AutoCastExpr)
+		a.pos = n.pos
+		a.X = p.unaryExpr()
+		return a
+	}
+	return n
+}
+
+// startsOperand reports whether the current token can start a unary
+// expression.
+func (p *parser) startsOperand() bool {
+	switch p.tok {
+	case _Name, _Literal, _Lparen, _Lbrack, _Lbrace, _Func, _Map, _Chan, _Struct, _Interface, _Star, _Arrow:
+		return true
+	case _Operator:
+		switch p.op {
+		case Add, Sub, Not, Xor, And, Tilde:
+			return true
+		}
+	}
+	return false
+}
+
+// overloadDecl parses an overload set declaration after the func keyword.
+//
+//	OverloadDecl = "func" identifier "=" "{" [ ExpressionList [ "," ] ] "}" .
+func (p *parser) overloadDecl() *OverloadDecl {
+	if trace {
+		defer p.trace("overloadDecl")()
+	}
+
+	d := new(OverloadDecl)
+	d.pos = p.pos()
+	d.Pragma = p.takePragma()
+	d.Name = p.name()
+	p.want(_Assign)
+	if !p.got(_Lbrace) {
+		p.syntaxError("expected { after = in overload set declaration")
+		p.advance(_Semi, _Rbrace)
+		return d
+	}
+	p.xnest++
+	d.Rbrace = p.list("overload set", _Comma, _Rbrace, func() bool {
+		d.List = append(d.List, p.expr())
+		return false
+	})
+	p.xnest--
+	return d
+}
+
+// tupleExpr parses the rest of the tuple expression (x, ...) after its
+// first element x. The current token is the ',' following x.
+func (p *parser) tupleExpr(pos Pos, x Expr) *TupleExpr {
+	t := new(TupleExpr)
+	t.pos = pos
+	t.ElemList = []Expr{x}
+	for p.got(_Comma) && p.tok != _Rparen {
+		t.ElemList = append(t.ElemList, p.expr())
+	}
+	p.xnest--
+	t.Rparen = p.pos()
+	p.want(_Rparen)
+	return t
+}
+
+// tupleTypeAhead reports whether the type following the current '('
+// token's successor is followed by ',' and thus starts a tuple type.
+// The current token is the first token after '('.
+func (p *parser) tupleTypeAhead() bool {
+	depth := 0
+	for i := -1; ; i++ {
+		var tok token
+		if i < 0 {
+			tok = p.tok
+		} else {
+			tok = p.peek(i)
+		}
+		switch tok {
+		case _Lparen, _Lbrack, _Lbrace:
+			depth++
+		case _Rparen, _Rbrack, _Rbrace:
+			if depth == 0 {
+				return false
+			}
+			depth--
+		case _Comma:
+			if depth == 0 {
+				return true
+			}
+		case _EOF, _Semi:
+			if depth == 0 {
+				return false
+			}
+		}
+	}
+}
+
+// tupleType parses a tuple type after its opening '('.
+//
+//	TupleType = "(" [ Type { "," Type } [ "," ] ] ")" .
+func (p *parser) tupleType(pos Pos) *TupleType {
+	t := new(TupleType)
+	t.pos = pos
+	for p.tok != _Rparen && p.tok != _EOF {
+		t.ElemList = append(t.ElemList, p.type_())
+		if !p.got(_Comma) {
+			break
+		}
+	}
+	t.Rparen = p.pos()
+	p.want(_Rparen)
+	return t
+}
+
+// isTupleIndexLit reports whether the literal lit of the given kind is a
+// tuple index selector such as .0 or .12, which the scanner scans as a
+// floating-point literal.
+func isTupleIndexLit(lit string, kind LitKind) bool {
+	if kind != FloatLit || len(lit) < 2 || lit[0] != '.' {
+		return false
+	}
+	for _, c := range lit[1:] {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return lit == ".0" || lit[1] != '0'
+}
+
+// enumType parses an enum type. The current token is the name "enum".
+//
+//	EnumType = "enum" "{" { Variant ";" } "}" .
+//	Variant  = identifier [ "(" [ TypeList [ "," ] ] ")" | "{" { FieldDecl ";" } "}" ] .
+func (p *parser) enumType() *EnumType {
+	if trace {
+		defer p.trace("enumType")()
+	}
+
+	t := new(EnumType)
+	t.pos = p.pos()
+	p.next() // enum
+	p.want(_Lbrace)
+	for p.tok != _EOF && p.tok != _Rbrace {
+		v := new(Variant)
+		v.pos = p.pos()
+		v.Name = p.name()
+		switch p.tok {
+		case _Lparen:
+			p.next()
+			v.Tuple = true
+			p.xnest++
+			for p.tok != _EOF && p.tok != _Rparen {
+				v.ElemList = append(v.ElemList, p.type_())
+				if !p.got(_Comma) {
+					break
+				}
+			}
+			p.xnest--
+			p.want(_Rparen)
+		case _Lbrace:
+			p.next()
+			v.Struct = true
+			st := new(StructType)
+			p.xnest++
+			p.list("variant", _Semi, _Rbrace, func() bool {
+				p.fieldDecl(st)
+				return false
+			})
+			p.xnest--
+			v.FieldList, v.TagList = st.FieldList, st.TagList
+		}
+		t.VariantList = append(t.VariantList, v)
+		if !p.got(_Semi) && p.tok != _Rbrace {
+			p.syntaxError("in enum; expected ; or } after variant")
+			p.advance(_Semi, _Rbrace)
+			p.got(_Semi)
+		}
+	}
+	t.Rbrace = p.pos()
+	p.want(_Rbrace)
+	return t
+}
+
+// switchExpr parses a switch expression. The current token is switch.
+//
+//	SwitchExpr = "switch" [ SimpleStmt ";" ] [ Expression ] "{" { SwitchArm } "}" .
+//	SwitchArm  = ( "case" ExpressionList [ "if" Expression ] | "default" ) ":" Expression ";" .
+func (p *parser) switchExpr() *SwitchExpr {
+	if trace {
+		defer p.trace("switchExpr")()
+	}
+
+	s := new(SwitchExpr)
+	s.pos = p.pos()
+	outer := p.xnest
+	p.xnest = 0 // the header may use composite literals like a switch statement
+	s.Init, s.Tag, _ = p.header(_Switch)
+	if !p.got(_Lbrace) {
+		p.syntaxError("missing { after switch clause")
+		p.advance(_Case, _Default, _Rbrace)
+	}
+	p.xnest++
+	for p.tok != _EOF && p.tok != _Rbrace {
+		c := new(CaseClause)
+		c.pos = p.pos()
+		switch p.tok {
+		case _Case:
+			p.next()
+			c.Cases = p.exprList()
+			if p.got(_If) {
+				c.Guard = p.expr()
+			}
+		case _Default:
+			p.next()
+		default:
+			p.syntaxError("expected case or default or }")
+			p.advance(_Colon, _Case, _Default, _Rbrace)
+		}
+		c.Colon = p.pos()
+		p.want(_Colon)
+		c.Value = p.expr()
+		s.Body = append(s.Body, c)
+		if !p.got(_Semi) && p.tok != _Rbrace {
+			p.syntaxError("in switch expression; expected ; or } after case value")
+			p.advance(_Case, _Default, _Rbrace)
+		}
+	}
+	p.xnest = outer
+	s.Rbrace = p.pos()
+	p.want(_Rbrace)
+	return s
+}
+
+// resetTypeDepth sets the type nesting depth to 0, so that a union type
+// may be parsed, and returns a function restoring it. Field and parameter
+// types are such types: in struct{ x int | string }, the type of x is a
+// union.
+func (p *parser) resetTypeDepth() func() {
+	depth := p.typeDepth
+	p.typeDepth = 0
+	return func() { p.typeDepth = depth }
+}
+
+// typeDeclType parses the type of a type declaration. In Gloss, the type
+// may be a move struct type: a struct type whose values are moved, not
+// copied, by assignments (affine values). A move struct type is marked
+// by a first, blank field of type struct{} with the tag `gloss:"move"`.
+func (p *parser) typeDeclType() Expr {
+	if !p.gloss || p.tok != _Name || p.lit != "move" || p.peek(0) != _Struct {
+		return p.typeOrNil()
+	}
+	pos := p.pos()
+	p.next() // move
+	st, _ := p.typeOrNil().(*StructType)
+	if st == nil {
+		p.errorAt(pos, "move must be followed by a struct type")
+		return p.badExpr()
+	}
+	marker := new(Field)
+	marker.pos = pos
+	marker.Name = NewName(pos, "_")
+	marker.Type = new(StructType)
+	marker.Type.(*StructType).pos = pos
+	tag := new(BasicLit)
+	tag.pos = pos
+	tag.Value = "`gloss:\"move\"`"
+	tag.Kind = StringLit
+	st.FieldList = append([]*Field{marker}, st.FieldList...)
+	tags := make([]*BasicLit, len(st.FieldList))
+	tags[0] = tag
+	for i, t := range st.TagList {
+		tags[i+1] = t
+	}
+	st.TagList = tags
+	return st
 }

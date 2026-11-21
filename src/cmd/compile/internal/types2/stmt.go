@@ -517,6 +517,12 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 		check.suspendedCall(kind, s.Call)
 
 	case *syntax.ReturnStmt:
+		if check.gloss() {
+			if _, ok := check.inferring[check.sig]; ok {
+				check.inferReturn(s)
+				break
+			}
+		}
 		res := check.sig.results
 		// Return with implicit results allowed for function with named results.
 		// (If one is named, all are named.)
@@ -595,7 +601,18 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 		if x.isValid() && !allBoolean(x.typ()) {
 			check.error(s.Cond, InvalidCond, "non-boolean condition in if statement")
 		}
+		if is, ok := syntax.Unparen(s.Cond).(*syntax.IsExpr); ok && check.gloss() && x.isValid() {
+			// Gloss: in if x is T { ... }, x has type T.
+			if v := check.narrowedVar(is.X); v != nil {
+				check.openScope(s.Then, "block")
+				check.narrow(s.Then, v, check.isExprs[is])
+				check.stmtList(inner, s.Then.List)
+				check.closeScope()
+				goto Else
+			}
+		}
 		check.stmt(inner, s.Then)
+	Else:
 		// The parser produces a correct AST but if it was modified
 		// elsewhere the else branch may be invalid. Check again.
 		switch s.Else.(type) {
@@ -721,6 +738,23 @@ func (check *Checker) switchStmt(inner stmtContext, s *syntax.SwitchStmt) {
 		// By checking assignment of x to an invisible temporary
 		// (as a compiler would), we get all the relevant checks.
 		check.assignment(&x, nil, "switch expression")
+		if check.gloss() && x.isValid() && isPatternSubject(x.typ()) {
+			// Gloss: a pattern switch
+			saved := check.narrowVar
+			check.narrowVar = nil
+			if AsUnionType(x.typ()) != nil {
+				check.narrowVar = check.narrowedVar(s.Tag)
+			}
+			ps := check.patternClauses(s, x.typ(), s.Body, func(c *syntax.CaseClause) {
+				nv := check.narrowVar
+				check.narrowVar = saved
+				check.stmtList(inner, c.Body)
+				check.narrowVar = nv
+			})
+			check.narrowVar = saved
+			check.patternSwitches = append(check.patternSwitches, patternSwitchStmt{s, ps})
+			return
+		}
 		if x.isValid() && !Comparable(x.typ()) && !hasNil(x.typ()) {
 			check.errorf(&x, InvalidExprSwitch, "cannot switch on %s (%s is not comparable)", &x, x.typ())
 			x.invalidate()
@@ -754,6 +788,9 @@ func (check *Checker) switchStmt(inner stmtContext, s *syntax.SwitchStmt) {
 			inner |= finalSwitchCase
 		}
 		check.caseValues(&x, syntax.UnpackListExpr(clause.Cases), seen)
+		if clause.Guard != nil {
+			check.error(clause.Guard, InvalidExprSwitch, "case guards are only allowed when switching on an enum or tuple")
+		}
 		check.openScope(clause, "case")
 		check.stmtList(inner, clause.Body)
 		check.closeScope()

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"internal/buildcfg"
+	"internal/gloss"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -55,7 +56,11 @@ func LoadPackage(filenames []string) {
 				}
 				defer f.Close()
 
-				p.file, _ = syntax.Parse(fbase, f, p.error, p.pragma, syntax.CheckBranches) // errors are tracked via p.error
+				mode := syntax.CheckBranches
+				if gloss.IsGlossFile(filename) {
+					mode |= syntax.GlossMode
+				}
+				p.file, _ = syntax.Parse(fbase, f, p.error, p.pragma, mode) // errors are tracked via p.error
 			}()
 		}
 	}()
@@ -72,6 +77,10 @@ func LoadPackage(filenames []string) {
 		lines += p.file.EOF.Line()
 	}
 	base.Timer.AddEvent(int64(lines), "lines")
+
+	if !checkGlossFiles(&m, noders) {
+		base.ErrorExit()
+	}
 
 	unified(m, noders)
 }
@@ -478,4 +487,32 @@ func checkEmbed(decl *syntax.VarDecl, haveEmbed, withinFunc bool) error {
 	default:
 		return nil
 	}
+}
+
+// checkGlossFiles reports an error and returns false if a package mixes
+// Go (.go) and Gloss (.gl) source files. A package is checked either
+// entirely with Go semantics or entirely with Gloss semantics.
+func checkGlossFiles(m *posMap, noders []*noder) bool {
+	var goFile, glFile *syntax.File
+	for _, p := range noders {
+		if p.file.Gloss {
+			if glFile == nil {
+				glFile = p.file
+			}
+		} else if goFile == nil {
+			goFile = p.file
+		}
+	}
+	if goFile != nil && glFile != nil {
+		base.ErrorfAt(m.makeXPos(glFile.Pos()), 0, "package mixes Go and Gloss files: %s and %s",
+			goFile.Pos().RelFilename(), glFile.Pos().RelFilename())
+		return false
+	}
+	return true
+}
+
+// isGlossPackage reports whether the package being compiled is made of
+// Gloss (.gl) source files.
+func isGlossPackage(noders []*noder) bool {
+	return len(noders) > 0 && noders[0].file.Gloss
 }

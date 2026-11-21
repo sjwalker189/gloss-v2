@@ -63,6 +63,10 @@ func parseFiles(t *testing.T, filenames []string, srcs [][]byte, mode syntax.Mod
 	for i, filename := range filenames {
 		base := syntax.NewFileBase(filename)
 		r := bytes.NewReader(srcs[i])
+		mode := mode
+		if strings.HasSuffix(filename, ".gl") {
+			mode |= syntax.GlossMode
+		}
 		file, err := syntax.Parse(base, r, errh, nil, mode)
 		if file == nil {
 			t.Fatalf("%s: %s", filename, err)
@@ -143,6 +147,7 @@ func testFiles(t *testing.T, filenames []string, srcs [][]byte, colDelta uint, m
 
 	// set up typechecker
 	var conf Config
+	conf.Gloss = len(files) > 0 && files[0].Gloss
 	conf.Trace = manual && testing.Verbose()
 	conf.Importer = defaultImporter()
 	conf.Error = func(err error) {
@@ -395,6 +400,9 @@ func TestFixedbugs(t *testing.T) {
 	testDirFiles(t, "../../../../internal/types/testdata/fixedbugs", 100, false)
 }                            // TODO(gri) narrow column tolerance
 func TestLocal(t *testing.T) { testDirFiles(t, "testdata/local", 0, false) }
+
+// TestGloss checks Gloss (.gl) files.
+func TestGloss(t *testing.T) { testDirFiles(t, "testdata/gloss", 0, false) }
 
 func testDirFiles(t *testing.T, dir string, colDelta uint, manual bool) {
 	testenv.MustHaveGoBuild(t)

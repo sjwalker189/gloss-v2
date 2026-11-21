@@ -362,6 +362,10 @@ func (p *printer) printRawNode(n Node) {
 		p.print(_Name, n.Value) // _Name requires actual value following immediately
 
 	case *FuncLit:
+		if n.Arrow {
+			p.printArrowFunc(n)
+			break
+		}
 		p.print(n.Type, blank)
 		if n.Body != nil {
 			if p.form == ShortForm {
@@ -450,6 +454,78 @@ func (p *printer) printRawNode(n Node) {
 
 	case *KeyValueExpr:
 		p.print(n.Key, _Colon, blank, n.Value)
+
+	case *SpreadExpr:
+		p.print(_DotDotDot, n.X)
+
+	case *EnumType:
+		p.print(_Name, "enum", blank, _Lbrace)
+		for i, v := range n.VariantList {
+			if i > 0 {
+				p.print(_Semi, blank)
+			}
+			p.print(v.Name)
+			switch {
+			case v.Tuple:
+				p.print(_Lparen)
+				p.printExprList(v.ElemList)
+				p.print(_Rparen)
+			case v.Struct:
+				p.print(_Lbrace)
+				p.printFieldList(v.FieldList, v.TagList, _Semi)
+				p.print(_Rbrace)
+			}
+		}
+		p.print(_Rbrace)
+
+	case *ImplicitSelector:
+		p.print(_Dot, n.Sel)
+
+	case *UnionType:
+		for i, e := range n.ElemList {
+			if i > 0 {
+				p.print(blank, Or, blank)
+			}
+			p.print(e)
+		}
+
+	case *IsExpr:
+		p.print(n.X, blank, _Name, "is", blank, n.Type)
+
+	case *TryExpr:
+		p.print(n.X, _Question)
+
+	case *SwitchExpr:
+		p.print(_Switch, blank)
+		if n.Init != nil {
+			p.print(n.Init, _Semi, blank)
+		}
+		if n.Tag != nil {
+			p.print(n.Tag, blank)
+		}
+		p.printSwitchBody(n.Body)
+
+	case *TupleExpr:
+		p.print(_Lparen)
+		p.printExprList(n.ElemList)
+		if len(n.ElemList) == 1 {
+			p.print(_Comma)
+		}
+		p.print(_Rparen)
+
+	case *TupleType:
+		p.print(_Lparen)
+		p.printExprList(n.ElemList)
+		if len(n.ElemList) == 1 {
+			p.print(_Comma)
+		}
+		p.print(_Rparen)
+
+	case *AutoCastExpr:
+		p.print(_Name, "auto_cast", blank, n.X)
+
+	case *TransmuteExpr:
+		p.print(_Name, "transmute", _Lparen, n.Type, _Rparen, n.X)
 
 	case *ListExpr:
 		p.printExprList(n.ElemList)
@@ -681,6 +757,11 @@ func (p *printer) printRawNode(n Node) {
 			p.print(blank, _Assign, blank, n.Values)
 		}
 
+	case *OverloadDecl:
+		p.print(_Func, blank, n.Name, blank, _Assign, blank, _Lbrace)
+		p.printExprList(n.List)
+		p.print(_Rbrace)
+
 	case *FuncDecl:
 		p.print(_Func, blank)
 		if r := n.Recv; r != nil {
@@ -813,7 +894,7 @@ func groupFor(d Decl) (token, *Group) {
 		return _Type, d.Group
 	case *VarDecl:
 		return _Var, d.Group
-	case *FuncDecl:
+	case *FuncDecl, *OverloadDecl:
 		return _Func, nil
 	default:
 		panic("unreachable")
@@ -993,10 +1074,16 @@ func (p *printer) printSelectBody(list []*CommClause) {
 func (p *printer) printCaseClause(c *CaseClause, braces bool) {
 	if c.Cases != nil {
 		p.print(_Case, blank, c.Cases)
+		if c.Guard != nil {
+			p.print(blank, _If, blank, c.Guard)
+		}
 	} else {
 		p.print(_Default)
 	}
 	p.print(_Colon)
+	if c.Value != nil {
+		p.print(blank, c.Value)
+	}
 	if len(c.Body) > 0 {
 		p.print(newline, indent)
 		p.printStmtList(c.Body, braces)
@@ -1017,4 +1104,35 @@ func (p *printer) printCommClause(c *CommClause, braces bool) {
 		p.printStmtList(c.Body, braces)
 		p.print(outdent)
 	}
+}
+
+// printArrowFunc prints the Gloss arrow function f.
+func (p *printer) printArrowFunc(f *FuncLit) {
+	p.print(_Lparen)
+	for i, par := range f.Type.ParamList {
+		if i > 0 {
+			p.print(_Comma, blank)
+		}
+		if par.Name != nil {
+			p.print(par.Name)
+			if par.Type != nil {
+				p.print(blank)
+			}
+		}
+		if par.Type != nil {
+			p.print(par.Type)
+		}
+	}
+	p.print(_Rparen, blank, _FatArrow, blank)
+	if f.ArrowExpr && len(f.Body.List) == 1 {
+		switch s := f.Body.List[0].(type) {
+		case *ReturnStmt:
+			p.print(s.Results)
+			return
+		case *ExprStmt:
+			p.print(s.X)
+			return
+		}
+	}
+	p.print(f.Body)
 }

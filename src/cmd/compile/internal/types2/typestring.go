@@ -143,6 +143,54 @@ func (w *typeWriter) typ(typ Type) {
 		w.typ(t.elem)
 
 	case *Struct:
+		if len(t.tags) > 0 && t.tags[0] == unionTag {
+			// Gloss union type
+			for i := range len(t.fields) - 1 {
+				if i > 0 {
+					w.string(" | ")
+				}
+				if m := unionMember(t, i); m != nil {
+					w.typ(m)
+				} else {
+					w.string("nil")
+				}
+			}
+			break
+		}
+		if isEnumStruct(t) {
+			// Gloss enum type
+			w.string("enum{")
+			for i, f := range t.fields[:len(t.fields)-1] {
+				if i > 0 {
+					w.string("; ")
+				}
+				w.string(f.name)
+				switch p, _ := f.typ.(*Struct); {
+				case p == nil || len(p.fields) == 0:
+				case isTupleStruct(p):
+					w.typ(p)
+				default:
+					w.string(strings.TrimPrefix(TypeString(p, w.qf), "struct"))
+				}
+			}
+			w.byte('}')
+			break
+		}
+		if isTupleStruct(t) {
+			// Gloss tuple type
+			w.byte('(')
+			for i, f := range t.fields {
+				if i > 0 {
+					w.string(", ")
+				}
+				w.typ(f.typ)
+			}
+			if len(t.fields) == 1 {
+				w.byte(',')
+			}
+			w.byte(')')
+			break
+		}
 		w.string("struct{")
 		for i, f := range t.fields {
 			if i > 0 {

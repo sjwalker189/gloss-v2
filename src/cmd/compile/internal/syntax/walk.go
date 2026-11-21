@@ -128,6 +128,60 @@ func (w walker) node(n Node) {
 		w.node(n.Type)
 		w.node(n.Body)
 
+	case *SpreadExpr:
+		w.node(n.X)
+
+	case *TupleExpr:
+		w.exprList(n.ElemList)
+
+	case *EnumType:
+		for _, v := range n.VariantList {
+			w.node(v)
+		}
+
+	case *Variant:
+		w.node(n.Name)
+		w.exprList(n.ElemList)
+		w.fieldList(n.FieldList)
+
+	case *ImplicitSelector:
+		w.node(n.Sel)
+
+	case *UnionType:
+		w.exprList(n.ElemList)
+
+	case *IsExpr:
+		w.node(n.X)
+		w.node(n.Type)
+
+	case *TryExpr:
+		w.node(n.X)
+
+	case *SwitchExpr:
+		if n.Init != nil {
+			w.node(n.Init)
+		}
+		if n.Tag != nil {
+			w.node(n.Tag)
+		}
+		for _, s := range n.Body {
+			w.node(s)
+		}
+
+	case *TupleType:
+		w.exprList(n.ElemList)
+
+	case *AutoCastExpr:
+		w.node(n.X)
+
+	case *TransmuteExpr:
+		w.node(n.Type)
+		w.node(n.X)
+
+	case *OverloadDecl:
+		w.node(n.Name)
+		w.exprList(n.List)
+
 	case *ParenExpr:
 		w.node(n.X)
 
@@ -195,7 +249,9 @@ func (w walker) node(n Node) {
 		if n.Name != nil {
 			w.node(n.Name)
 		}
-		w.node(n.Type)
+		if n.Type != nil { // nil for untyped Gloss arrow function parameters
+			w.node(n.Type)
+		}
 
 	case *InterfaceType:
 		w.fieldList(n.MethodList)
@@ -300,7 +356,13 @@ func (w walker) node(n Node) {
 		if n.Cases != nil {
 			w.node(n.Cases)
 		}
+		if n.Guard != nil {
+			w.node(n.Guard)
+		}
 		w.stmtList(n.Body)
+		if n.Value != nil {
+			w.node(n.Value)
+		}
 
 	case *CommClause:
 		if n.Comm != nil {

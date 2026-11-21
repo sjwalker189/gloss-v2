@@ -381,7 +381,11 @@ func typecheckFiles(path string, filenames []string, importer Importer) (*Packag
 	for _, filename := range filenames {
 		var errs []error
 		errh := func(err error) { errs = append(errs, err) }
-		file, err := syntax.ParseFile(filename, errh, nil, 0)
+		var mode syntax.Mode
+		if strings.HasSuffix(filename, ".gl") {
+			mode = syntax.GlossMode // a Gloss package
+		}
+		file, err := syntax.ParseFile(filename, errh, nil, mode)
 		if err != nil {
 			return nil, errors.Join(errs...)
 		}
@@ -405,6 +409,7 @@ func typecheckFiles(path string, filenames []string, importer Importer) (*Packag
 			errs = append(errs, err)
 		},
 		Importer: importer,
+		Gloss:    len(files) > 0 && files[0].Gloss,
 	}
 	info := Info{Uses: make(map[*syntax.Name]Object)}
 	pkg, _ := conf.Check(path, files, &info)

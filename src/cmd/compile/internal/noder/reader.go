@@ -101,6 +101,9 @@ type reader struct {
 
 	dict *readerDict
 
+	// glossTemps holds the Gloss temporaries (see exprGlossTemp).
+	glossTemps map[int]*ir.Name
+
 	// funcLitGen is a counter for closure names.
 	funcLitGen int
 	// rangeLitGen is a counter for range func closure names.
@@ -780,6 +783,12 @@ func (pr *pkgReader) objIdxMayFail(idx index, implicits, explicits []*types.Type
 		setType(name, typ)
 		name.SetAlias(true)
 		return name, nil
+
+	case pkgbits.ObjOverload:
+		// Gloss overload sets have no IR: calls of them refer to the
+		// chosen function directly.
+		base.FatalfAt(src.NoXPos, "unexpected reference to overload set %v", sym)
+		panic("unreachable")
 
 	case pkgbits.ObjConst:
 		name := do(ir.OLITERAL, false)
@@ -2587,6 +2596,38 @@ func (r *reader) expr() (res ir.Node) {
 
 		return x
 
+	case exprGlossSpreadLit:
+		return r.spreadLit()
+
+	case exprGlossPack:
+		pos := r.pos()
+		typ := r.typ()
+		return packTuple(r, pos, typ, r.expr())
+
+	case exprGlossTemp:
+		k := r.Len()
+		pos := r.pos()
+		x := r.expr()
+		var init ir.Nodes
+		tmp := r.tempCopy(pos, x, &init)
+		if r.glossTemps == nil {
+			r.glossTemps = make(map[int]*ir.Name)
+		}
+		r.glossTemps[k] = tmp
+		return ir.InitExpr(init, tmp)
+
+	case exprGlossTempRef:
+		k := r.Len()
+		tmp, ok := r.glossTemps[k]
+		assert(ok)
+		return tmp
+
+	case exprGlossTransmute:
+		pos := r.pos()
+		typ := r.typ()
+		x := r.expr()
+		return transmute(r, pos, typ, x)
+
 	case exprConvert:
 		implicit := r.Bool()
 		typ := r.typ()
@@ -4296,4 +4337,82 @@ func shapeSig(fn *ir.Func, dict *readerDict) *types.Type {
 	typ := types.NewSignature(recv, params, results)
 	typ.SetHasShape(true)
 	return typ
+}
+
+// spreadLit reads a Gloss struct literal with spread elements (see
+// writer.spreadLit). Each element is evaluated into a temporary, in
+// source order, before the struct is constructed from them.
+func (r *reader) spreadLit() ir.Node {
+	r.Sync(pkgbits.SyncCompLit)
+	pos := r.pos()
+	typ0 := r.typ()
+
+	typ := typ0
+	if typ.IsPtr() {
+		typ = typ.Elem()
+	}
+
+	var init ir.Nodes
+	temps := make([]*ir.Name, r.Len())
+	for i := range temps {
+		epos := r.pos()
+		temps[i] = r.tempCopy(epos, r.expr(), &init)
+	}
+
+	elems := make([]ir.Node, r.Len())
+	for i := range elems {
+		field := typ.Field(r.Len())
+		var val ir.Node = temps[r.Len()]
+		if r.Bool() {
+			val = typecheck.XDotField(pos, val, r.selector())
+			val = typecheck.Expr(val)
+			if r.Bool() {
+				dst := r.typ()
+				n := ir.NewConvExpr(pos, ir.OCONV, dst, val)
+				n.TypeWord, n.SrcRType = r.convRTTI(pos)
+				n.SetImplicit(true)
+				val = typecheck.Expr(n)
+			}
+		}
+		elems[i] = ir.NewStructKeyExpr(pos, field, val)
+	}
+
+	lit := typecheck.Expr(ir.NewCompLitExpr(pos, ir.OCOMPLIT, typ, elems))
+	if typ0.IsPtr() {
+		lit = typecheck.Expr(typecheck.NodAddrAt(pos, lit))
+		lit.SetType(typ0)
+	}
+	return ir.InitExpr(init, lit)
+}
+
+// transmute returns the Gloss expression transmute(typ) x: the bits of x
+// reinterpreted as a value of type typ, *(*typ)(unsafe.Pointer(&tmp))
+// where tmp holds x. The type checker ensured that typ and x's type have
+// the same size and contain no pointers.
+func transmute(r *reader, pos src.XPos, typ *types.Type, x ir.Node) ir.Node {
+	var init ir.Nodes
+	tmp := r.tempCopy(pos, x, &init)
+	addr := typecheck.NodAddrAt(pos, tmp)
+	up := typecheck.Expr(ir.NewConvExpr(pos, ir.OCONV, types.Types[types.TUNSAFEPTR], addr))
+	ptr := typecheck.Expr(ir.NewConvExpr(pos, ir.OCONV, types.NewPtr(typ), up))
+	return ir.InitExpr(init, typecheck.Expr(ir.NewStarExpr(pos, ptr)))
+}
+
+// packTuple returns the results of the multi-valued call packed into a
+// value of the Gloss tuple type typ: tmp0, tmp1, ... := call, followed by
+// the struct literal typ{tmp0, tmp1, ...}.
+func packTuple(r *reader, pos src.XPos, typ *types.Type, call ir.Node) ir.Node {
+	as := ir.NewAssignListStmt(pos, ir.OAS2, nil, []ir.Node{call})
+	as.Def = true
+	elems := make([]ir.Node, typ.NumFields())
+	for i := range elems {
+		f := typ.Field(i)
+		tmp := r.temp(pos, f.Type)
+		tmp.Defn = as
+		as.PtrInit().Append(ir.NewDecl(pos, ir.ODCL, tmp))
+		as.Lhs.Append(tmp)
+		elems[i] = ir.NewStructKeyExpr(pos, f, tmp)
+	}
+	lit := typecheck.Expr(ir.NewCompLitExpr(pos, ir.OCOMPLIT, typ, elems))
+	return ir.InitExpr([]ir.Node{typecheck.Stmt(as)}, lit)
 }

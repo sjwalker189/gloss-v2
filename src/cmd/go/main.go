@@ -28,6 +28,7 @@ import (
 	"cmd/go/internal/generate"
 	"cmd/go/internal/help"
 	"cmd/go/internal/list"
+	"cmd/go/internal/lspcmd"
 	"cmd/go/internal/modcmd"
 	"cmd/go/internal/modfetch"
 	"cmd/go/internal/modget"
@@ -56,6 +57,7 @@ func init() {
 		envcmd.CmdEnv,
 		vet.CmdFix,
 		fmtcmd.CmdFmt,
+		lspcmd.CmdLsp,
 		generate.CmdGenerate,
 		modget.CmdGet,
 		work.CmdInstall,

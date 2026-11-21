@@ -128,6 +128,10 @@ func (check *Checker) ident(x *operand, e *syntax.Name, wantType bool) {
 	case *Nil:
 		x.mode_ = nilvalue
 
+	case *OverloadSet:
+		check.errorf(e, InvalidCall, "cannot use overload set %s as value (it can only be called)", e.Value)
+		return
+
 	default:
 		panic("unreachable")
 	}
@@ -241,6 +245,32 @@ func (check *Checker) typInternal(e0 syntax.Expr, def *TypeName) (T Type) {
 	}
 
 	switch e := e0.(type) {
+	case *syntax.TupleType:
+		if check.gloss() {
+			return check.tupleTypeExpr(e)
+		}
+
+	case *syntax.EnumType:
+		if check.gloss() {
+			return check.enumType(e)
+		}
+
+	case *syntax.UnionType:
+		if check.gloss() {
+			return check.unionTypeExpr(e.ElemList)
+		}
+
+	case *syntax.TupleExpr:
+		if check.gloss() {
+			// a tuple type in a type argument list, which is parsed as an
+			// expression
+			elems := make([]Type, len(e.ElemList))
+			for i, el := range e.ElemList {
+				elems[i] = check.varType(el)
+			}
+			return NewTupleType(check.pkg, elems...)
+		}
+
 	case *syntax.BadExpr:
 		// ignore - error reported before
 
@@ -313,6 +343,10 @@ func (check *Checker) typInternal(e0 syntax.Expr, def *TypeName) (T Type) {
 		return typ
 
 	case *syntax.Operation:
+		if check.gloss() && e.Op == syntax.Or && e.Y != nil {
+			// Gloss: a union in a type argument list
+			return check.unionTypeExpr(unionElems(e))
+		}
 		if e.Op == syntax.Mul && e.Y == nil {
 			typ := new(Pointer)
 			typ.base = Typ[Invalid] // avoid nil base in invalid recursive type declaration

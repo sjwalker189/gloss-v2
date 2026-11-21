@@ -54,6 +54,13 @@ func TestGenerate(t *testing.T) {
 func generate(t *testing.T, filename string, write bool) {
 	// parse src (cmd/compile/internal/types2)
 	srcFilename := filepath.FromSlash(runtime.GOROOT() + srcDir + filename)
+
+	// Gloss: types2 files extended for Gloss (which go/types does not
+	// support) are no longer the source of their go/types copies.
+	if src, err := os.ReadFile(srcFilename); err == nil && bytes.Contains(bytes.ToLower(src), []byte("gloss")) {
+		t.Logf("skipping %s: extended for Gloss", filename)
+		return
+	}
 	file, err := parser.ParseFile(fset, srcFilename, nil, parser.ParseComments|parser.SkipObjectResolution)
 	if err != nil {
 		t.Fatal(err)

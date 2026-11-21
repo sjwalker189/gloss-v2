@@ -1409,7 +1409,7 @@ var (
 	binExesIncludedInDistpack = []string{"cmd/go", "cmd/gofmt"}
 
 	// Keep in sync with the filter in cmd/distpack/pack.go.
-	toolsIncludedInDistpack = []string{"cmd/asm", "cmd/cgo", "cmd/compile", "cmd/cover", "cmd/fix", "cmd/link", "cmd/preprofile", "cmd/vet"}
+	toolsIncludedInDistpack = []string{"cmd/asm", "cmd/cgo", "cmd/compile", "cmd/cover", "cmd/fix", "cmd/link", "cmd/preprofile", "cmd/vet", "cmd/compile/glosstool"}
 
 	// We could install all tools in "cmd", but is unnecessary because we will
 	// remove them in distpack, so instead install the tools that will actually
@@ -1701,9 +1701,22 @@ func cmdbootstrap() {
 		run("", ShowOutput|CheckExit, gorootBinGo, "tool", "distpack")
 	}
 
+	installGlossCommand()
+
 	// Print trailing banner unless instructed otherwise.
 	if !noBanner {
 		banner()
+	}
+}
+
+// installGlossCommand installs the gloss command next to the go command.
+// gloss and go are the same binary: the gloss command builds packages made
+// of .gl files as well as .go files.
+func installGlossCommand() {
+	gloss := pathf("%s/gloss%s", gorootBin, exe)
+	xremove(gloss)
+	if err := os.Symlink("go"+exe, gloss); err != nil {
+		copyfile(gloss, gorootBinGo, writeExec)
 	}
 }
 

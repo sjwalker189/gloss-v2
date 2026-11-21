@@ -563,6 +563,10 @@ func writeObject(buf *bytes.Buffer, obj Object, qf Qualifier) {
 		buf.WriteString("nil")
 		return
 
+	case *OverloadSet: // Gloss
+		buf.WriteString("overload set")
+		typ = nil
+
 	default:
 		panic(fmt.Sprintf("writeObject(%T)", obj))
 	}
@@ -678,6 +682,8 @@ func objectKind(obj Object) string {
 	switch obj := obj.(type) {
 	case *PkgName:
 		return "package name"
+	case *OverloadSet: // Gloss
+		return "overload set"
 	case *Const:
 		return "constant"
 	case *TypeName:
