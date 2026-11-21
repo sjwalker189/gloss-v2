@@ -565,6 +565,10 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 		}
 
 	case *syntax.BranchStmt:
+		if check.shrunk() && (s.Tok == syntax.Goto || s.Tok == syntax.Fallthrough) {
+			check.errorf(s, UnsupportedFeature, "Gloss has no %s", s.Tok)
+			break
+		}
 		if s.Label != nil {
 			check.hasLabel = true
 			break // checked in 2nd pass (check.labels)
@@ -611,6 +615,11 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 		check.openScope(s, "if")
 		defer check.closeScope()
 
+		if s.Let != nil {
+			check.ifLet(inner, s)
+			check.ifElse(inner, s)
+			return
+		}
 		check.simpleStmt(s.Init)
 		var x operand
 		check.expr(nil, &x, s.Cond)
@@ -632,16 +641,7 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 		}
 		check.stmt(inner, s.Then)
 	Else:
-		// The parser produces a correct AST but if it was modified
-		// elsewhere the else branch may be invalid. Check again.
-		switch s.Else.(type) {
-		case nil:
-			// valid or error already reported
-		case *syntax.IfStmt, *syntax.BlockStmt:
-			check.stmt(inner, s.Else)
-		default:
-			check.error(s.Else, InvalidSyntaxTree, "invalid else branch in if statement")
-		}
+		check.ifElse(inner, s)
 
 	case *syntax.SwitchStmt:
 		inner |= breakOk
@@ -894,5 +894,19 @@ func (check *Checker) typeSwitchStmt(inner stmtContext, s *syntax.SwitchStmt, gu
 		if !used {
 			check.softErrorf(lhs, UnusedVar, "%s declared and not used", lhs.Value)
 		}
+	}
+}
+
+// ifElse checks the else branch of the if statement s.
+func (check *Checker) ifElse(inner stmtContext, s *syntax.IfStmt) {
+	// The parser produces a correct AST but if it was modified
+	// elsewhere the else branch may be invalid. Check again.
+	switch s.Else.(type) {
+	case nil:
+		// valid or error already reported
+	case *syntax.IfStmt, *syntax.BlockStmt:
+		check.stmt(inner, s.Else)
+	default:
+		check.error(s.Else, InvalidSyntaxTree, "invalid else branch in if statement")
 	}
 }

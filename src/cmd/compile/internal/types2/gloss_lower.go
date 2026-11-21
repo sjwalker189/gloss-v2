@@ -19,10 +19,15 @@ import (
 // lowerGloss lowers the Gloss constructs of the checked package files.
 func (check *Checker) lowerGloss(files []*syntax.File) {
 	check.lowerSpecializedCalls(files)
+	check.lowerRefs()
 	for _, ps := range check.patternSwitches {
 		check.lowerPatternSwitch(ps)
 	}
 	check.patternSwitches = nil
+	for _, s := range check.ifLets {
+		check.lowerIfLet(s)
+	}
+	check.ifLets = nil
 	for _, n := range check.narrowings {
 		check.lowerNarrowing(n)
 	}
@@ -485,8 +490,14 @@ type path struct {
 
 type pathStep struct {
 	recv  Type
-	f     *Var
+	f     *Var // nil: the step dereferences a Ref of type recv
 	index int
+}
+
+// derefStep returns the path *p, for a p of the Ref type recv.
+func (p path) derefStep(recv Type) path {
+	steps := append(append([]pathStep(nil), p.steps...), pathStep{recv, nil, 0})
+	return path{p.v, p.deref, steps}
 }
 
 // sel returns the path p.f.
@@ -507,6 +518,15 @@ func (l *lowerer) expr(p path) syntax.Expr {
 		x = op
 	}
 	for _, st := range p.steps {
+		if st.f == nil {
+			op := new(syntax.Operation)
+			op.SetPos(l.pos)
+			op.Op = syntax.Mul
+			op.X = x
+			l.check.recordTypeAndValue(op, variable, refBase(st.recv), nil)
+			x = op
+			continue
+		}
 		x = l.field(x, st.recv, st.f, st.index)
 	}
 	return x
@@ -534,6 +554,11 @@ func (l *lowerer) patternTest(p *pattern, x path) syntax.Expr {
 			cond = l.and(cond, l.patternTest(el.pat, x.sel(p.typ, tup.fields[el.field], el.field)))
 		}
 		return cond
+
+	case patDeref:
+		// A nil Ref (the zero value of a Ref field) matches nothing.
+		notNil := l.binary(syntax.Neq, l.expr(x), l.nilOf(p.typ), Typ[Bool])
+		return l.and(notNil, l.patternTest(p.elems[0].pat, x.derefStep(p.typ)))
 
 	case patVariant:
 		enum := AsEnumType(p.typ)
@@ -574,6 +599,9 @@ func (l *lowerer) patternBinds(p *pattern, x path) []syntax.Stmt {
 			list = append(list, l.patternBinds(el.pat, x.sel(p.typ, tup.fields[el.field], el.field))...)
 		}
 		return list
+
+	case patDeref:
+		return l.patternBinds(p.elems[0].pat, x.derefStep(p.typ))
 
 	case patVariant:
 		enum := AsEnumType(p.typ)

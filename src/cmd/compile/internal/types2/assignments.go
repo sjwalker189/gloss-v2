@@ -244,6 +244,9 @@ func (check *Checker) lhsVar(lhs syntax.Expr) Type {
 		check.errorf(&x, UnassignableOperand, "cannot assign to %s (neither addressable nor a map index expression)", x.expr)
 		return Typ[Invalid]
 	}
+	if !check.checkMutable(lhs, "assign to") {
+		return Typ[Invalid]
+	}
 
 	return x.typ()
 }

@@ -37,6 +37,9 @@ func (check *Checker) ident(x *operand, e *syntax.Name, wantType bool) {
 	}
 
 	check.recordUse(e, obj)
+	if !check.checkUniverse(e, obj) {
+		return
+	}
 	if n := check.exprNarrowings[asVar(obj)]; n != nil {
 		n.names[e] = true
 	}
@@ -351,6 +354,9 @@ func (check *Checker) typInternal(e0 syntax.Expr, def *TypeName) (T Type) {
 			return check.unionTypeExpr(unionElems(e))
 		}
 		if e.Op == syntax.Mul && e.Y == nil {
+			if check.shrunk() && !check.refStars[e] {
+				check.error(e0, UnsupportedFeature, "Gloss has no pointer types: use Ref[T] for a shared, mutable value")
+			}
 			typ := new(Pointer)
 			typ.base = Typ[Invalid] // avoid nil base in invalid recursive type declaration
 			typ.base = check.varType(e.X)

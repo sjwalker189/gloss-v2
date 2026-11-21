@@ -680,6 +680,9 @@ func (p *printer) printRawNode(n Node) {
 		if n.Init != nil {
 			p.print(n.Init, _Semi, blank)
 		}
+		if n.Let != nil {
+			p.print(_Name, "let", blank, n.Let, blank, _Assign, blank)
+		}
 		p.print(n.Cond, blank, n.Then)
 		if n.Else != nil {
 			p.print(blank, _Else, blank, n.Else)

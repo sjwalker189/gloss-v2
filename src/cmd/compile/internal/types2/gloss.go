@@ -65,6 +65,12 @@ func (check *Checker) needsExpected(e syntax.Expr) bool {
 	if needsExpectedType(e) {
 		return true
 	}
+	if c, ok := syntax.Unparen(e).(*syntax.CallExpr); ok && len(c.ArgList) == 1 {
+		// Ref(v) passes the expected type on to v.
+		if ok, targ := check.refFun(c.Fun); ok && targ == nil {
+			return check.needsExpected(c.ArgList[0])
+		}
+	}
 	if n, ok := syntax.Unparen(e).(*syntax.Name); ok && n.Value != "_" {
 		_, obj := check.lookupScope(n.Value)
 		return obj == nil
@@ -800,6 +806,8 @@ func (check *Checker) declarePrelude() {
 			scope.insert(name, obj)
 		}
 	}
+	// Gloss: float is float64.
+	scope.insert("float", NewTypeName(nopos, nil, "float", Typ[Float64]))
 	check.pkg.scope.parent = scope
 }
 

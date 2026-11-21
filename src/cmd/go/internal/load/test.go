@@ -898,8 +898,9 @@ func main() {
 `)
 
 // glossTestFunc matches the declaration of a test function in a Gloss
-// file: func Name(param *testing.Kind).
-var glossTestFunc = lazyregexp.New(`^func ([A-Za-z_][A-Za-z0-9_]*)\(\s*[A-Za-z_][A-Za-z0-9_]*\s+\*testing\.([TBFM])\s*\)`)
+// file: func Name(param Ref[testing.Kind]), or *testing.Kind in older
+// Gloss.
+var glossTestFunc = lazyregexp.New(`^func ([A-Za-z_][A-Za-z0-9_]*)\(\s*[A-Za-z_][A-Za-z0-9_]*\s+(?:\*testing\.([TBFM])|Ref\[testing\.([TBFM])\])\s*\)`)
 
 // loadGloss is like load for a Gloss (.gl) test file, which go/parser
 // cannot parse: it finds the test functions by their declarations, which
@@ -915,7 +916,7 @@ func (t *testFuncs) loadGloss(src io.Reader, pkg string, doImport, seen *bool) e
 		if m == nil {
 			continue
 		}
-		name, kind := m[1], m[2]
+		name, kind := m[1], m[2]+m[3]
 		switch {
 		case name == "TestMain" && kind == "M":
 			if t.TestMain != nil {

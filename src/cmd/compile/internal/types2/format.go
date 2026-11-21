@@ -132,7 +132,8 @@ func (check *Checker) dump(format string, args ...any) {
 
 func (check *Checker) qualifier(pkg *Package) string {
 	// Qualify the package unless it's the package being type-checked.
-	if pkg != check.pkg {
+	// Gloss: or the prelude, whose names are visible everywhere.
+	if pkg != check.pkg && (check.prelude == nil || pkg != check.prelude) {
 		if check.pkgPathMap == nil {
 			check.pkgPathMap = make(map[string]map[string]bool)
 			check.seenPkgMap = make(map[*Package]bool)

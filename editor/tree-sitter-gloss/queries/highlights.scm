@@ -264,6 +264,9 @@
 
 "is" @keyword.operator
 
+(if_statement
+  "let" @keyword.conditional)
+
 [
   "echo"
   "todo"

@@ -126,7 +126,12 @@ type Checker struct {
 	// patternSwitches holds the checked pattern switch statements, in
 	// order, for lowering (see gloss_lower.go).
 	patternSwitches []patternSwitchStmt
-	reported        bool // an error was reported (see variantPattern)
+	ifLets          []ifLetStmt                // Gloss: checked if let statements, for lowering
+	refs            map[*syntax.CallExpr]Type  // Gloss: Ref(v) calls and the type of v
+	refCalls        map[*syntax.CallExpr]Type  // Gloss: r.Get() and r.Set(v) calls and the type of *r
+	calling         *syntax.CallExpr           // Gloss: the call whose function is being checked
+	refStars        map[*syntax.Operation]bool // Gloss: *T receiver types written as Ref[T]
+	reported        bool                       // an error was reported (see variantPattern)
 	switchExprs     map[*syntax.SwitchExpr]*switchExprInfo
 	tries           map[*syntax.TryExpr]*tryInfo
 	goResults       map[*syntax.CallExpr]Type              // calls whose (..., error) results are a Result
@@ -464,6 +469,7 @@ func (check *Checker) checkFiles(files []*syntax.File) {
 	check.initFiles(files)
 
 	if check.conf.Gloss {
+		check.refReceivers(files)
 		check.specializeMethods(files)
 	}
 

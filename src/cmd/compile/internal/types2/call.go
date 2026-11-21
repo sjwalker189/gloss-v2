@@ -192,6 +192,9 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 		if set := check.overloadSetOf(call.Fun); set != nil {
 			return check.overloadCall(x, call, set)
 		}
+		if ok, targ := check.refFun(call.Fun); ok {
+			return check.refCall(x, call, targ, hint)
+		}
 	}
 
 	var inst *syntax.IndexExpr // function instantiation, if any
@@ -206,7 +209,10 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 		x.expr = iexpr
 		check.record(x)
 	} else {
+		outer := check.calling
+		check.calling = call
 		check.exprOrType(x, call.Fun, true)
+		check.calling = outer
 	}
 	// x.typ may be generic
 
@@ -916,6 +922,10 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 		// Gloss: a method of an instantiation
 		return
 	}
+	if obj == nil && check.gloss() && check.refMethod(x, e) {
+		// Gloss: r.Get or r.Set of a Ref
+		return
+	}
 	if obj == nil {
 		// Don't report another error if the underlying type was invalid (go.dev/issue/49541).
 		if !isValid(x.typ().Underlying()) {
@@ -1019,6 +1029,15 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 			// TODO(gri) If we needed to take into account the receiver's
 			// addressability, should we report the type &(x.typ) instead?
 			check.recordSelection(e, MethodVal, x.typ(), obj, index, indirect)
+			if check.shrunk() && !indirect {
+				// Gloss: calling a method with a Ref receiver on a
+				// variable changes it.
+				if _, ok := obj.typ.(*Signature).recv.typ.(*Pointer); ok {
+					if _, ok := x.typ().Underlying().(*Pointer); !ok {
+						check.checkMutable(e.X, "call "+sel+" (it has a Ref receiver) on")
+					}
+				}
+			}
 
 			x.mode_ = value
 

@@ -322,6 +322,9 @@ func (w walker) node(n Node) {
 		if n.Init != nil {
 			w.node(n.Init)
 		}
+		if n.Let != nil {
+			w.node(n.Let)
+		}
 		w.node(n.Cond)
 		w.node(n.Then)
 		if n.Else != nil {

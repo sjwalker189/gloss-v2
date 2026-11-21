@@ -14,9 +14,10 @@ toolchain compiles Go code to the same machine code as upstream Go
 
 ## The language
 
-Gloss is Go plus the following. Every feature is lowered to ordinary Go
-before code generation, so the optimizer, the garbage collector and the
-debugger work unchanged.
+Gloss is Go, minus some of Go (see [Removed from Go](#removed-from-go)),
+plus the following. Every feature is lowered to ordinary Go before code
+generation, so the optimizer, the garbage collector and the debugger work
+unchanged.
 
 ```gloss
 // Enums (sum types) and pattern matching
@@ -80,8 +81,20 @@ func handle(r Request) {
 // Typestate: methods of instantiations and move types
 type File[S any] move struct{ fd int }
 func (f File[Closed]) Open() Result[File[Open], error]
-func (f *File[Open]) Read(b []byte) Result[int, error]
+func (f Ref[File[Open]]) Read(b []byte) Result[int, error]  // borrows f
 func (f File[Open]) Close() File[Closed]   // f is moved: using it again is an error
+
+// No pointers: shared, mutable state is a Ref; parameters are immutable
+type Counter struct{ n int }
+func (c Ref[Counter]) Inc() { c.n++ }      // a Ref receiver can change c
+c := Ref(Counter{})
+c.Inc()
+n := c.Get().n
+
+// if let
+if let Some(u) = users.Get(id) {
+	greet(u)
+}
 ```
 
 | Feature | Notes |
@@ -92,7 +105,11 @@ func (f File[Open]) Close() File[Closed]   // f is moved: using it again is an e
 | Overload sets | `func name = { f, g }`; resolved by argument types at compile time |
 | Casts | `cast(T) x`, `transmute(T) x` (same size, no pointers), `auto_cast x` |
 | Tuples | `(a, b)`, `t.0`, destructuring, `f(...t)`; multi-valued calls are tuples where a value is expected; `f(...xs)` and `append(xs, ...ys)` also spread slices, like Go's `xs...` |
-| Enums | unit, tuple and struct variants; generic enums; `T.V`, `.V` (expected type, including arguments and `==` operands) or `V`; `&T.V(...)` allocates; the zero value is the first variant (`None` for `Option`) |
+| Enums | unit, tuple and struct variants; generic enums; `T.V`, `.V` (expected type, including arguments and `==` operands) or `V`; recursive enums hold `Ref[T]`s (`.Add(Ref(l), Ref(r))`); the zero value is the first variant (`None` for `Option`) |
+| `Ref[T]` | the only way to share mutable state: `Ref(v)` makes one holding a copy of `v` (its type from `v` or the context: `Ref({x: 1})`), `r.Get()` copies the value out, `r.Set(v)` replaces it, `r.f` selects (and assigns) a field, methods declared with a `Ref[T]` receiver can change it; refs are compared by identity. `Ref[T]` is a prelude alias for Go's `*T`, so a Ref costs what a pointer costs, and pointers returned by Go packages are Refs |
+| Immutable parameters | parameters and receivers can't be assigned or changed in place (`p.x = 1`, `n++`), as in OCaml; local variables can. What a parameter refers to can change: the value of a Ref, and the elements of slices and maps. A method with a `Ref[T]` receiver can be called on a local variable of type `T` (it borrows it) but not on a parameter |
+| `if let` | `if let pattern = x { ... } else ...`: the block runs if the enum, tuple or union value `x` matches the pattern, with its bindings in scope; need not be exhaustive |
+| `float` | the predeclared `float` is `float64` |
 | Pattern switches | on enums, tuples and unions; bindings, nested patterns, guards, exhaustiveness checking |
 | Switch expressions | `switch x { case p: v ... }` as an expression |
 | `?` | on `Result`/`Option` (any enum with `Ok`/`Err` or `Some`/`None`) and on `error` values; works in functions returning `Result`, `Option` or `(..., error)` |
@@ -104,6 +121,26 @@ func (f File[Open]) Close() File[Closed]   // f is moved: using it again is an e
 | `echo` | `echo x` (or `echo(x)`) prints `file:line` and `x` in Gloss syntax (`Inspect(x)`) to standard error and evaluates to `x`; the compiler warns about each one |
 | `todo` | `todo` and `todo as "message"`: an expression of any (expected) type, or a statement ending a function, that panics if evaluated; the compiler warns about each one |
 | Go interop | import any Go package; calls of functions returning `(..., error)` used as a single value are `Result`s, while `v, err := f()` still works |
+
+### Removed from Go
+
+Gloss code can't use these Go features (they are compile errors in Gloss
+packages, except the standard Gloss packages `gloss/...`, which are the
+layer between Gloss and Go):
+
+| Removed | Instead |
+|---|---|
+| Pointer types `*T`, `&x`, `*p`, `new` | `Ref[T]`, `Ref(v)`, `r.Get()`, `r.Set(v)` |
+| Changing parameters and receivers | a local copy, a new value returned, or a `Ref` |
+| `iota` | enums |
+| `goto`, `fallthrough` | labeled `break`/`continue`, several values in one `case` |
+| `complex64`, `complex128`, `complex`, `real`, `imag`, `uintptr` | (none) |
+| Struct embedding | a named field, and spread (`{...base, x: 1}`) to copy fields; interface embedding stays |
+
+Test functions take `Ref[testing.T]` (or `Ref[testing.B]`, ...).
+This is the first step of the smaller Gloss explored on the `shrink`
+branch: Gloss still imports Go packages, as a bridge until it has its own
+standard library.
 
 ### Tools
 
@@ -153,6 +190,15 @@ func (f File[Open]) Close() File[Closed]   // f is moved: using it again is an e
   (`Option` and `Result` have `String` methods; give other enums one).
 - `gloss fmt` fixes indentation and blank lines but not spacing within a
   line.
+- A `Ref` can't be `nil` in Gloss code, but pointers returned by Go
+  packages can be, and they are Refs: check them (`r != nil`) until Gloss
+  has its own standard library.
+- Recursive enums box their recursive payloads by hand with `Ref`; the
+  compiler doesn't box them automatically yet. `.Leaf` inside a conversion
+  (`Tree(.Leaf)`) still has no expected type; use `Tree.Leaf`.
+- Error messages print a `Ref[T]` as `*T` where the type didn't come from
+  a `Ref[T]` written in the source.
+- `r.Get` and `r.Set` can only be called, not used as function values.
 
 ## Building
 

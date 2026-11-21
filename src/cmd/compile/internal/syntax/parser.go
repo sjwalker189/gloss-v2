@@ -29,7 +29,7 @@ type parser struct {
 	// typeDepth is the nesting depth of the type being parsed. A union
 	// T1 | T2 is only parsed at depth 0 (see typeOrNil).
 	typeDepth int
-	pragh PragmaHandler
+	pragh     PragmaHandler
 	scanner
 
 	base      *PosBase // current position base
@@ -2629,7 +2629,23 @@ func (p *parser) ifStmt() *IfStmt {
 	s := new(IfStmt)
 	s.pos = p.pos()
 
-	s.Init, s.Cond, _ = p.header(_If)
+	if p.gloss && p.peek(0) == _Name && p.peekLit(0) == "let" {
+		// Gloss: if let pattern = x { ... }
+		p.want(_If)
+		p.next()
+		s.Let = p.expr()
+		if p.tok != _Assign {
+			p.syntaxError("expected = after if let pattern")
+		} else {
+			p.next()
+		}
+		outer := p.xnest
+		p.xnest = -1
+		s.Cond = p.expr()
+		p.xnest = outer
+	} else {
+		s.Init, s.Cond, _ = p.header(_If)
+	}
 	s.Then = p.blockStmt("if clause")
 
 	if p.got(_Else) {
@@ -3124,6 +3140,12 @@ func (p *parser) peek(i int) token {
 		p.setTokenState(cur)
 	}
 	return p.ahead[i].tok
+}
+
+// peekLit returns the literal of the i'th token after the current token.
+func (p *parser) peekLit(i int) string {
+	p.peek(i)
+	return p.ahead[i].lit
 }
 
 // arrowAhead reports whether the current '(' token starts the parameter

@@ -411,6 +411,13 @@ func typecheckFiles(path string, filenames []string, importer Importer) (*Packag
 		Importer: importer,
 		Gloss:    len(files) > 0 && files[0].Gloss,
 	}
+	if conf.Gloss {
+		// Gloss: the standard Gloss packages (gloss/...) are known by
+		// their import paths.
+		if i := strings.LastIndex(path, "/src/"); i >= 0 {
+			path = path[i+len("/src/"):]
+		}
+	}
 	info := Info{Uses: make(map[*syntax.Name]Object)}
 	pkg, _ := conf.Check(path, files, &info)
 	err := errors.Join(errs...)

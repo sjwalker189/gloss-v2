@@ -302,6 +302,31 @@ module.exports = grammar(Go, {
 
     literal_element: ($, original) => choice(original, $.spread_element),
 
+    // if let Some(x) = opt { ... } else { ... }
+    if_statement: $ => seq(
+      'if',
+      choice(
+        seq(
+          optional(seq(
+            field('initializer', $._simple_statement),
+            ';',
+          )),
+          field('condition', $._expression),
+        ),
+        seq(
+          'let',
+          field('pattern', $._expression),
+          '=',
+          field('value', $._expression),
+        ),
+      ),
+      field('consequence', $.block),
+      optional(seq(
+        'else',
+        field('alternative', choice($.block, $.if_statement)),
+      )),
+    ),
+
     // ...src
     spread_element: $ => seq('...', $._expression),
 

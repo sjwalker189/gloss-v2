@@ -47,6 +47,7 @@ const (
 	patTuple                  // (p, ...)
 	patValue                  // expr
 	patUnion                  // T (a member type of a union), binding v if not nil
+	patDeref                  // a pattern matching the value of a Ref (elems[0])
 )
 
 // A pattern is a checked pattern.
@@ -71,7 +72,33 @@ type patElem struct {
 // isPatternSubject reports whether a switch on values of type t is a
 // pattern switch.
 func isPatternSubject(t Type) bool {
+	if base := refBase(t); base != nil {
+		t = base // patterns match the value of a Ref
+	}
 	return AsEnumType(t) != nil || AsTupleType(t) != nil || AsUnionType(t) != nil
+}
+
+// refBase returns T if t is a Ref[T] (a pointer type), or nil.
+func refBase(t Type) Type {
+	if p, _ := Unalias(t).(*Pointer); p != nil {
+		return p.base
+	}
+	return nil
+}
+
+// isDerefPattern reports whether e, a pattern for values of type Ref[T],
+// matches the value of the Ref: whether it is a variant, tuple or
+// literal pattern rather than a wildcard or a binding.
+func isDerefPattern(e syntax.Expr, typ Type) bool {
+	base := refBase(typ)
+	if base == nil || AsEnumType(base) == nil && AsTupleType(base) == nil && AsUnionType(base) == nil {
+		return false
+	}
+	switch syntax.Unparen(e).(type) {
+	case *syntax.ImplicitSelector, *syntax.SelectorExpr, *syntax.CallExpr, *syntax.CompositeLit, *syntax.TupleExpr:
+		return true
+	}
+	return false
 }
 
 // A patternClause is a clause of a pattern switch.
@@ -154,6 +181,16 @@ func (check *Checker) patternClauses(pos poser, subject Type, clauses []*syntax.
 // pattern is invalid.
 func (check *Checker) pattern(e syntax.Expr, typ Type, top bool, binds *[]*Var) *pattern {
 	p := &pattern{typ: typ, expr: e}
+	if check.gloss() && isDerefPattern(e, typ) {
+		// Gloss: .Neg(.Num(n)) matches through the Ref of Neg.
+		sub := check.pattern(e, refBase(typ), top, binds)
+		if sub == nil {
+			return nil
+		}
+		p.kind = patDeref
+		p.elems = []patElem{{0, sub}}
+		return p
+	}
 	if u := AsUnionType(typ); u != nil {
 		// A member type of the union.
 		index := check.unionMemberOf(e, u, typ)
@@ -375,7 +412,7 @@ func ctorOf(p *pattern) ctor {
 	switch p.kind {
 	case patVariant, patUnion:
 		return ctor{variant: p.index}
-	case patTuple:
+	case patTuple, patDeref:
 		return tupleCtor
 	}
 	if p.val != nil {
@@ -388,6 +425,9 @@ func isWild(p *pattern) bool { return p.kind == patWild || p.kind == patBind }
 
 // arity returns the types of the sub-values of constructor c of type t.
 func arity(t Type, c ctor) []Type {
+	if base := refBase(t); base != nil && c.variant == 0 {
+		return []Type{base} // a Ref's value
+	}
 	if c.variant < 0 || AsUnionType(t) != nil {
 		return nil
 	}
@@ -423,7 +463,7 @@ func allCtors(t Type) ([]ctor, bool) {
 		}
 		return ctors, true
 	}
-	if AsTupleType(t) != nil {
+	if AsTupleType(t) != nil || refBase(t) != nil {
 		return []ctor{tupleCtor}, true
 	}
 	if b, _ := t.Underlying().(*Basic); b != nil && b.info&IsBoolean != 0 {
@@ -538,6 +578,12 @@ func (check *Checker) showCtor(t Type, c ctor, sub []string) string {
 			return check.sprintf("%s", m)
 		}
 		return "nil"
+	}
+	if refBase(t) != nil {
+		if sub == nil {
+			return "_"
+		}
+		return sub[0] // a pattern for the Ref's value
 	}
 	types := arity(t, c)
 	if sub == nil {

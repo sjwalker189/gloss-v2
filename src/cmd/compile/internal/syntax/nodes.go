@@ -570,6 +570,7 @@ type (
 
 	IfStmt struct {
 		Init SimpleStmt
+		Let  Expr // Gloss: if let Let = Cond: the pattern, or nil
 		Cond Expr
 		Then *BlockStmt
 		Else Stmt // either nil, *IfStmt, or *BlockStmt
