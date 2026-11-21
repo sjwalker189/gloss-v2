@@ -26,6 +26,7 @@
 package types2
 
 import (
+	"reflect"
 	"cmd/compile/internal/syntax"
 	"slices"
 	"strconv"
@@ -341,4 +342,194 @@ func (check *Checker) lowerNarrowing(n narrowing) {
 	check.recordDef(name, n.v)
 	sel := l.field(l.use(n.orig), n.typ, u.fields[n.index+1], n.index+1)
 	n.block.List = append([]syntax.Stmt{l.define(name, sel)}, n.block.List...)
+}
+
+// constraintUnion returns the Go type set expression A | B | ... for the
+// Gloss union type u written as a type parameter constraint.
+func constraintUnion(u *syntax.UnionType) syntax.Expr {
+	x := u.ElemList[0]
+	for _, y := range u.ElemList[1:] {
+		op := new(syntax.Operation)
+		op.SetPos(y.Pos())
+		op.Op = syntax.Or
+		op.X = x
+		op.Y = y
+		x = op
+	}
+	return x
+}
+
+// A narrowableIs is a test x is T of a local variable x.
+type narrowableIs struct {
+	is *syntax.IsExpr
+	v  *Var
+}
+
+// narrowable returns the tests x is T of local variables among the
+// operands of the && chain cond (or cond itself) that type-checked.
+func (check *Checker) narrowable(cond syntax.Expr) []narrowableIs {
+	var list []narrowableIs
+	seen := make(map[*Var]bool)
+	var walk func(e syntax.Expr)
+	walk = func(e syntax.Expr) {
+		switch e := syntax.Unparen(e).(type) {
+		case *syntax.Operation:
+			if e.Op == syntax.AndAnd && e.Y != nil {
+				walk(e.X)
+				walk(e.Y)
+			}
+		case *syntax.IsExpr:
+			if _, ok := check.isExprs[e]; !ok {
+				return
+			}
+			if v := check.narrowedVar(e.X); v != nil && !seen[v] {
+				seen[v] = true
+				list = append(list, narrowableIs{e, v})
+			}
+		}
+	}
+	walk(cond)
+	return list
+}
+
+// An exprNarrowing is a variable narrowed in the right operand of &&.
+type exprNarrowing struct {
+	and   syntax.Expr // the && operation
+	orig  *Var
+	typ   Type // union type
+	index int
+	names map[*syntax.Name]bool // uses of the narrowed variable
+}
+
+func asVar(obj Object) *Var {
+	v, _ := obj.(*Var)
+	return v
+}
+
+// narrowedRhs type-checks the right operand rhs of the && operation e
+// with left operand lhs, narrowing the variables tested with is in lhs.
+func (check *Checker) narrowedRhs(y *operand, e, lhs, rhs syntax.Expr) {
+	narrowed := check.narrowable(lhs)
+	if len(narrowed) == 0 {
+		check.expr(nil, y, rhs)
+		return
+	}
+	check.openScope(rhs, "narrowing")
+	defer check.closeScope()
+	pos := syntax.StartPos(rhs)
+	for _, n := range narrowed {
+		index := check.isExprs[n.is]
+		m := unionMember(AsUnionType(n.v.typ), index)
+		if m == nil {
+			continue
+		}
+		v := newVar(LocalVar, n.v.pos, check.pkg, n.v.name, m)
+		check.declare(check.scope, nil, v, pos)
+		check.usedVars[v] = true
+		check.usedVars[n.v] = true
+		if check.exprNarrowings == nil {
+			check.exprNarrowings = make(map[*Var]*exprNarrowing)
+		}
+		check.exprNarrowings[v] = &exprNarrowing{e, n.v, n.v.typ, index, make(map[*syntax.Name]bool)}
+	}
+	check.expr(nil, y, rhs)
+}
+
+// lowerExprNarrowing replaces the uses of a variable narrowed in the
+// right operand of && by the selection of its member: orig.V.
+func (check *Checker) lowerExprNarrowing(n *exprNarrowing) {
+	if len(n.names) == 0 {
+		return
+	}
+	u := AsUnionType(n.typ)
+	replaceNames(reflect.ValueOf(n.and), n.names, func(name *syntax.Name) syntax.Expr {
+		l := &lowerer{check, name.Pos()}
+		return l.field(l.use(n.orig), n.typ, u.fields[n.index+1], n.index+1)
+	}, make(map[any]bool))
+}
+
+// A nilCompare is a comparison u == nil or u != nil of a union value u
+// with a nil member, which is lowered to u is nil or !(u is nil).
+type nilCompare struct {
+	op    *syntax.Operation
+	u     syntax.Expr // the union operand
+	index int         // of the nil member
+}
+
+// nilComparison type-checks the comparison x op y if one operand is nil
+// and the other is a union with a nil member, and reports whether it did.
+func (check *Checker) nilComparison(x, y *operand, e syntax.Expr, op syntax.Operator) bool {
+	opn, _ := e.(*syntax.Operation)
+	if opn == nil {
+		return false
+	}
+	u, other := x, y
+	if u.isNil() {
+		u, other = y, x
+	}
+	if !other.isNil() {
+		return false
+	}
+	ut := AsUnionType(u.typ())
+	if ut == nil {
+		return false
+	}
+	index := unionMemberIndex(ut, nil)
+	if index < 0 {
+		return false
+	}
+	check.nilCompares = append(check.nilCompares, nilCompare{opn, u.expr, index})
+	x.mode_ = value
+	x.typ_ = Typ[UntypedBool]
+	x.val = nil
+	x.expr = e
+	return true
+}
+
+// lowerNilCompares replaces the comparisons of unions with nil in files
+// by is tests.
+func (check *Checker) lowerNilCompares(files []*syntax.File) {
+	if len(check.nilCompares) == 0 {
+		return
+	}
+	byOp := make(map[syntax.Expr]nilCompare)
+	for _, c := range check.nilCompares {
+		byOp[c.op] = c
+	}
+	check.nilCompares = nil
+	for _, file := range files {
+		replaceExprs(reflect.ValueOf(file), func(e syntax.Expr) syntax.Expr {
+			c, ok := byOp[e]
+			if !ok {
+				return nil
+			}
+			var typ Type = Typ[Bool]
+			if tv, ok := check.Types[e]; ok && tv.Type != nil {
+				typ = tv.Type
+			} else if tv := e.GetTypeInfo(); tv.Type != nil {
+				typ = tv.Type
+			}
+			is := new(syntax.IsExpr)
+			is.SetPos(c.op.Pos())
+			is.X = c.u
+			is.Type = syntax.NewName(c.op.Pos(), "nil")
+			if check.isExprs == nil {
+				check.isExprs = make(map[*syntax.IsExpr]int)
+			}
+			check.isExprs[is] = c.index
+			if m := check.IsExprs; m != nil {
+				m[is] = c.index
+			}
+			check.recordTypeAndValue(is, value, typ, nil)
+			if c.op.Op == syntax.Eql {
+				return is
+			}
+			not := new(syntax.Operation)
+			not.SetPos(c.op.Pos())
+			not.Op = syntax.Not
+			not.X = is
+			check.recordTypeAndValue(not, value, typ, nil)
+			return not
+		}, make(map[any]bool))
+	}
 }

@@ -563,6 +563,9 @@ func (check *Checker) collectTypeParams(dst **TypeParamList, list []*syntax.Fiel
 }
 
 func (check *Checker) bound(x syntax.Expr) Type {
+	if u, _ := x.(*syntax.UnionType); u != nil {
+		x = constraintUnion(u) // Gloss: [T A | B] is a type set, not a union value type
+	}
 	// A type set literal of the form ~T and A|B may only appear as constraint;
 	// embed it in an implicit interface so that only interface type-checking
 	// needs to take care of such type expressions.

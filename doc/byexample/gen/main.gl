@@ -1,0 +1,439 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Gen builds Gloss by Example. It runs every example listed in
+// examples.txt with the Gloss toolchain and renders the static site into
+// site/.
+//
+// Usage, from doc/byexample:
+//
+//	gloss run ./gen          # regenerate site/
+//	gloss run ./gen -check   # only run the examples
+//	gloss run ./gen -only enums,unions
+//
+// An example is a directory examples/<slug> holding <slug>.gl and any other
+// .gl files to show. Whole-line comments become the prose next to the code.
+// By default the example is run with "gloss run ."; a run.sh file in the
+// directory lists the commands to run instead, one per line: "$ cmd" must
+// succeed, "! cmd" must fail (to show a compiler error) and "# text" lines
+// are ignored.
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"html"
+	"html/template"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strings"
+)
+
+var (
+	check = flag.Bool("check", false, "run the examples without writing the site")
+	only  = flag.String("only", "", "comma-separated slugs of the examples to build")
+)
+
+type Section struct {
+	Title    string
+	Examples []*Example
+}
+
+type Example struct {
+	Title string
+	Slug  string
+	Files []*SourceFile
+	Runs  []Run
+	Prev  *Example
+	Next  *Example
+}
+
+type SourceFile struct {
+	Name     string
+	Segments []Segment
+}
+
+type Segment struct {
+	Doc  template.HTML
+	Code template.HTML
+}
+
+type Run struct {
+	Cmd    string
+	Output string
+}
+
+// A command of run.sh.
+type Command enum {
+	Succeeds(string)
+	Fails(string)
+}
+
+func main() {
+	flag.Parse()
+	sections := readIndex("examples.txt").Unwrap()
+	want := map[string]bool{}
+	for _, s := range strings.Split(*only, ",") {
+		if s != "" {
+			want[s] = true
+		}
+	}
+
+	var all []*Example
+	for _, s := range sections {
+		all = append(all, ...s.Examples)
+	}
+	for i, e := range all {
+		if i > 0 {
+			e.Prev = all[i-1]
+		}
+		if i+1 < len(all) {
+			e.Next = all[i+1]
+		}
+	}
+
+	failed := 0
+	for _, e := range all {
+		if len(want) > 0 && !want[e.Slug] {
+			continue
+		}
+		switch build(e) {
+		case .Ok(_):
+			fmt.Printf("ok   %s\n", e.Slug)
+		case .Err(err):
+			fmt.Printf("FAIL %s: %v\n", e.Slug, err)
+			failed++
+		}
+	}
+	if failed > 0 {
+		fmt.Printf("%d examples failed\n", failed)
+		os.Exit(1)
+	}
+	if *check {
+		return
+	}
+
+	if err := os.MkdirAll("site", 0o777); err != nil {
+		panic(err)
+	}
+	write("site/index.html", indexTmpl, sections).Unwrap()
+	write("site/site.css", nil, nil).Unwrap()
+	for _, e := range all {
+		if len(want) == 0 || want[e.Slug] {
+			write("site/"+e.Slug+".html", exampleTmpl, e).Unwrap()
+		}
+	}
+	fmt.Println("wrote site/")
+}
+
+// readIndex reads the list of examples: "# Title" starts a section and
+// every other non-blank line is the title of an example, optionally
+// followed by " | slug".
+func readIndex(name string) Result[[]*Section, error] {
+	data := os.ReadFile(name)?
+	var sections []*Section
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case line == "":
+		case strings.HasPrefix(line, "# "):
+			sections = append(sections, &Section{Title: line[2:]})
+		case len(sections) == 0:
+			return Err(errors.New("example outside of a section: " + line))
+		default:
+			// "Title | slug" overrides the slug derived from the title.
+			title, sl, ok := strings.Cut(line, " | ")
+			if !ok {
+				sl = slug(title)
+			}
+			s := sections[len(sections)-1]
+			s.Examples = append(s.Examples, &Example{Title: title, Slug: sl})
+		}
+	}
+	return Ok(sections)
+}
+
+var nonWord = regexp.MustCompile(`[^a-z0-9]+`)
+
+func slug(title string) string {
+	return strings.Trim(nonWord.ReplaceAllString(strings.ToLower(title), "-"), "-")
+}
+
+func build(e *Example) Result[(), error] {
+	dir := filepath.Join("examples", e.Slug)
+	names := sourceFiles(dir, e.Slug)?
+	for _, name := range names {
+		src := os.ReadFile(filepath.Join(dir, name))?
+		e.Files = append(e.Files, &SourceFile{Name: name, Segments: segments(string(src))})
+	}
+	e.Runs = nil
+	for _, c := range commands(dir)? {
+		cmd, wantOK := switch c {
+		case .Succeeds(s): (s, true)
+		case .Fails(s): (s, false)
+		}
+		out, ok := run(dir, cmd)
+		if ok != wantOK {
+			return Err(fmt.Errorf("%s: succeeded=%v, want %v:\n%s", cmd, ok, wantOK, out))
+		}
+		e.Runs = append(e.Runs, {Cmd: cmd, Output: out})
+	}
+	return Ok(())
+}
+
+// sourceFiles lists the .gl files of an example, the main one first.
+func sourceFiles(dir, slug string) Result[[]string, error] {
+	var names []string
+	filepath.WalkDir(dir, (path, d, err) => {
+		if err == nil && !d.IsDir() && strings.HasSuffix(path, ".gl") {
+			rel, _ := filepath.Rel(dir, path)
+			names = append(names, filepath.ToSlash(rel))
+		}
+		return err
+	})?
+	main := slug + ".gl"
+	sort.Slice(names, (i, j) => {
+		if (names[i] == main) != (names[j] == main) {
+			return names[i] == main
+		}
+		return names[i] < names[j]
+	})
+	if len(names) == 0 || names[0] != main {
+		return Err(fmt.Errorf("missing %s", filepath.Join(dir, main)))
+	}
+	return Ok(names)
+}
+
+func commands(dir string) Result[[]Command, error] {
+	data, err := os.ReadFile(filepath.Join(dir, "run.sh"))
+	if errors.Is(err, os.ErrNotExist) {
+		return Ok([]Command{.Succeeds("gloss run .")})
+	}
+	if err != nil {
+		return Err(err)
+	}
+	var cmds []Command
+	for _, line := range strings.Split(string(data), "\n") {
+		switch {
+		case strings.HasPrefix(line, "$ "):
+			cmds = append(cmds, .Succeeds(line[2:]))
+		case strings.HasPrefix(line, "! "):
+			cmds = append(cmds, .Fails(line[2:]))
+		}
+	}
+	return Ok(cmds)
+}
+
+var timing = regexp.MustCompile(`\b[0-9]+\.[0-9]+s\b`)
+
+// run runs cmd with sh in dir, with the Gloss toolchain first in $PATH.
+func run(dir, cmd string) (string, bool) {
+	goroot := os.Getenv("GOROOT")
+	if goroot == "" {
+		goroot = runtime.GOROOT()
+	}
+	c := exec.Command("sh", "-c", cmd)
+	c.Dir = dir
+	c.Env = append(os.Environ(),
+		"GOROOT="+goroot,
+		"PATH="+filepath.Join(goroot, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"GOFLAGS=", "NO_COLOR=1")
+	out, err := c.CombinedOutput()
+	s := string(out)
+	if strings.Contains(cmd, "gloss test") {
+		s = timing.ReplaceAllString(s, "0.01s") // keep the site stable
+	}
+	return s, err == nil
+}
+
+// segments splits source code into pairs of prose and code: a run of
+// whole-line comments is the prose for the code after it.
+func segments(src string) []Segment {
+	type seg struct{ doc, code []string }
+	var segs []*seg
+	cur := &seg{}
+	segs = append(segs, cur)
+	for _, line := range strings.Split(strings.TrimRight(src, "\n"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		isDoc := strings.HasPrefix(trimmed, "//") && !strings.HasPrefix(trimmed, "//go:")
+		switch {
+		case isDoc:
+			if len(cur.code) > 0 {
+				cur = &seg{}
+				segs = append(segs, cur)
+			}
+			text := strings.TrimPrefix(trimmed, "//")
+			text = strings.TrimPrefix(text, " ")
+			cur.doc = append(cur.doc, text)
+		case trimmed == "" && len(cur.code) == 0:
+			if len(cur.doc) > 0 {
+				cur.doc = append(cur.doc, "")
+			}
+		default:
+			cur.code = append(cur.code, line)
+		}
+	}
+	var out []Segment
+	for _, s := range segs {
+		for len(s.code) > 0 && strings.TrimSpace(s.code[len(s.code)-1]) == "" {
+			s.code = s.code[:len(s.code)-1]
+		}
+		if len(s.doc) == 0 && len(s.code) == 0 {
+			continue
+		}
+		out = append(out, {
+			Doc:  template.HTML(prose(s.doc)),
+			Code: template.HTML(highlight(strings.Join(s.code, "\n"))),
+		})
+	}
+	return out
+}
+
+var inlineCode = regexp.MustCompile("`([^`]+)`")
+
+// prose renders comment text: blank lines separate paragraphs, lines
+// indented with a tab are preformatted and `x` is code.
+func prose(lines []string) string {
+	var b strings.Builder
+	var para, pre []string
+	flush := () => {
+		if len(para) > 0 {
+			text := html.EscapeString(strings.Join(para, " "))
+			text = inlineCode.ReplaceAllString(text, "<code>$1</code>")
+			b.WriteString("<p>" + text + "</p>\n")
+			para = nil
+		}
+		if len(pre) > 0 {
+			b.WriteString("<pre class=\"shell\">" + html.EscapeString(strings.Join(pre, "\n")) + "</pre>\n")
+			pre = nil
+		}
+	}
+	for _, l := range lines {
+		switch {
+		case strings.HasPrefix(l, "\t"):
+			if len(para) > 0 {
+				p := pre
+				pre = nil
+				flush()
+				pre = p
+			}
+			pre = append(pre, l[1:])
+		case l == "":
+			flush()
+		default:
+			if len(pre) > 0 {
+				flush()
+			}
+			para = append(para, l)
+		}
+	}
+	flush()
+	return b.String()
+}
+
+var keywords = map[string]bool{}
+
+func init() {
+	for _, k := range strings.Fields(`break case chan const continue default defer else
+		fallthrough for func go goto if import interface map package range return
+		select struct switch type var enum move is cast transmute auto_cast`) {
+		keywords[k] = true
+	}
+}
+
+var builtins = map[string]bool{}
+
+func init() {
+	for _, k := range strings.Fields(`any bool byte comparable complex64 complex128 error
+		float32 float64 int int8 int16 int32 int64 rune string uint uint8 uint16
+		uint32 uint64 uintptr true false nil iota append cap clear close copy delete
+		len make max min new panic print println recover context Option Result
+		Some None Ok Err`) {
+		builtins[k] = true
+	}
+}
+
+func isIdent(c byte) bool {
+	return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c >= 0x80
+}
+
+// highlight marks up Gloss source: comments, strings, numbers, keywords,
+// predeclared names and the Gloss operators => and ?.
+func highlight(code string) string {
+	var b strings.Builder
+	span := (class, text string) => {
+		b.WriteString(`<span class="` + class + `">` + html.EscapeString(text) + `</span>`)
+	}
+	for i := 0; i < len(code); {
+		c := code[i]
+		switch {
+		case strings.HasPrefix(code[i:], "//"):
+			j := strings.IndexByte(code[i:], '\n')
+			if j < 0 {
+				j = len(code) - i
+			}
+			span("c", code[i:i+j])
+			i += j
+		case c == '"' || c == '\'' || c == '`':
+			j := i + 1
+			for j < len(code) && code[j] != c && (c == '`' || code[j] != '\n') {
+				if code[j] == '\\' && c != '`' {
+					j++
+				}
+				j++
+			}
+			j = min(j+1, len(code))
+			span("s", code[i:j])
+			i = j
+		case c >= '0' && c <= '9':
+			j := i
+			for j < len(code) && (isIdent(code[j]) || code[j] == '.' && j+1 < len(code) && code[j+1] >= '0' && code[j+1] <= '9') {
+				j++
+			}
+			span("n", code[i:j])
+			i = j
+		case isIdent(c):
+			j := i
+			for j < len(code) && isIdent(code[j]) {
+				j++
+			}
+			w := code[i:j]
+			switch {
+			case keywords[w]:
+				span("k", w)
+			case builtins[w]:
+				span("b", w)
+			default:
+				b.WriteString(html.EscapeString(w))
+			}
+			i = j
+		case strings.HasPrefix(code[i:], "=>"):
+			span("o", "=>")
+			i += 2
+		case c == '?':
+			span("o", "?")
+			i++
+		default:
+			b.WriteString(html.EscapeString(code[i : i+1]))
+			i++
+		}
+	}
+	return b.String()
+}
+
+func write(name string, t *template.Template, data any) Result[(), error] {
+	if t == nil {
+		os.WriteFile(name, []byte(css), 0o666)?
+		return Ok(())
+	}
+	var b strings.Builder
+	t.Execute(&b, data)?
+	os.WriteFile(name, []byte(b.String()), 0o666)?
+	return Ok(())
+}

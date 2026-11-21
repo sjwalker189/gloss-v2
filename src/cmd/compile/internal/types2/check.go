@@ -130,9 +130,13 @@ type Checker struct {
 	switchExprs     map[*syntax.SwitchExpr]*switchExprInfo
 	tries           map[*syntax.TryExpr]*tryInfo
 	goResults       map[*syntax.CallExpr]Type              // calls whose (..., error) results are a Result
+	variantExprs    map[syntax.Expr]bool                   // Gloss: expressions constructing enum values
+	sliceSpread     *syntax.SpreadExpr                     // Gloss: last argument ...s spreading a slice (see glossArgList)
 	prelude         *Package                               // the Gloss prelude, if any
 	isExprs         map[*syntax.IsExpr]int                 // checked x is T expressions: index of member T
 	narrowings      []narrowing                            // narrowed variables, for lowering
+	nilCompares     []nilCompare                           // Gloss: comparisons of unions with nil
+	exprNarrowings  map[*Var]*exprNarrowing                // Gloss: variables narrowed in the right operand of x is T && ...
 	narrowVar       *Var                                   // variable switched on, narrowed in union cases
 	contextRefs     map[*syntax.Name]bool                  // names denoting the implicit context
 	specSelectors   map[*syntax.SelectorExpr]*specSelector // methods of instantiations

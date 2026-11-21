@@ -262,8 +262,15 @@ func (check *Checker) glossArgList(elist []syntax.Expr) []*operand {
 				continue
 			}
 			tup := AsTupleType(x.typ())
+			if tup == nil && e == elist[len(elist)-1] && isSliceSpreadable(x.typ()) {
+				// ...s spreads the slice s into a variadic parameter,
+				// like Go's s... (see applySliceSpread).
+				check.sliceSpread = s
+				list = append(list, &x)
+				continue
+			}
 			if tup == nil {
-				check.errorf(s.X, InvalidCall, "cannot spread %s into arguments: not a tuple", &x)
+				check.errorf(s.X, InvalidCall, "cannot spread %s into arguments: not a tuple or the last argument", &x)
 				x.invalidate()
 				x.expr = s
 				list = append(list, &x)
@@ -274,7 +281,7 @@ func (check *Checker) glossArgList(elist []syntax.Expr) []*operand {
 			}
 			continue
 		}
-		if needsExpectedType(e) {
+		if check.needsExpected(e) {
 			list = append(list, &operand{mode_: deferred, expr: e})
 			continue
 		}
@@ -335,4 +342,69 @@ func (check *Checker) adjustTupleArgs(call *syntax.CallExpr, sig *Signature, arg
 		}
 	}
 	return args, true
+}
+
+// isSliceSpreadable reports whether a value of type t can be spread into a
+// variadic parameter with ...: whether it is a slice (or a string, for
+// append).
+func isSliceSpreadable(t Type) bool {
+	for _, u := range typeset(t) {
+		if _, ok := u.(*Slice); !ok && !(u != nil && isString(u)) {
+			return false
+		}
+	}
+	return true
+}
+
+// applySliceSpread rewrites the call f(a, ...s), where s is a slice, into
+// Go's f(a, s...) once its arguments args have been evaluated.
+func (check *Checker) applySliceSpread(call *syntax.CallExpr, args []*operand) {
+	s := check.sliceSpread
+	check.sliceSpread = nil
+	if s == nil || len(call.ArgList) == 0 || call.ArgList[len(call.ArgList)-1] != s {
+		return
+	}
+	if call.HasDots {
+		check.error(s, InvalidCall, "cannot use both ...s and s... in a call")
+		return
+	}
+	call.ArgList[len(call.ArgList)-1] = s.X
+	call.HasDots = true
+	if n := len(args); n > 0 && args[n-1].expr == s {
+		args[n-1].expr = s.X
+	}
+}
+
+// appendArgs evaluates the arguments of the call of the built-in append
+// in a Gloss package: ...s as the last argument is Go's s..., and the
+// appended elements take the element type of the slice as their expected
+// type, so that {...} literals and .Variant values can be appended.
+func (check *Checker) appendArgs(call *syntax.CallExpr) []*operand {
+	if n := len(call.ArgList); n > 0 && !call.HasDots {
+		if s, ok := call.ArgList[n-1].(*syntax.SpreadExpr); ok {
+			call.ArgList[n-1] = s.X
+			call.HasDots = true
+		}
+	}
+	if len(call.ArgList) == 0 {
+		return nil
+	}
+	args := make([]*operand, len(call.ArgList))
+	var x operand
+	check.expr(nil, &x, call.ArgList[0])
+	args[0] = &x
+	var elem Type
+	if x.isValid() {
+		elem, _ = sliceElem(&x)
+	}
+	for i, e := range call.ArgList[1:] {
+		var y operand
+		if elem != nil && !call.HasDots && check.needsExpected(e) {
+			check.exprExpected(nil, &y, e, elem)
+		} else {
+			check.expr(nil, &y, e)
+		}
+		args[i+1] = &y
+	}
+	return args
 }

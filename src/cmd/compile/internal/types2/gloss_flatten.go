@@ -384,6 +384,15 @@ func (f *flattener) lhs(x syntax.Expr) {
 	}
 }
 
+// keepUnpack records that the expression replacing old is destructured if
+// old was (a, b := switch ... or a, b := f()?), and returns it.
+func (f *flattener) keepUnpack(old, new syntax.Expr) syntax.Expr {
+	if m := f.l.check.TupleUnpacks; m != nil && m[old] {
+		m[new] = true
+	}
+	return new
+}
+
 // expr flattens the expression e and returns the expression replacing it.
 func (f *flattener) expr(e syntax.Expr) syntax.Expr {
 	if e == nil || !f.l.check.containsFlattened(e) {
@@ -391,9 +400,9 @@ func (f *flattener) expr(e syntax.Expr) syntax.Expr {
 	}
 	switch e := e.(type) {
 	case *syntax.TryExpr:
-		return f.try(e)
+		return f.keepUnpack(e, f.try(e))
 	case *syntax.SwitchExpr:
-		return f.switchExpr(e)
+		return f.keepUnpack(e, f.switchExpr(e))
 	case *syntax.ParenExpr:
 		e.X = f.expr(e.X)
 	case *syntax.Operation:
@@ -408,7 +417,7 @@ func (f *flattener) expr(e syntax.Expr) syntax.Expr {
 	case *syntax.CallExpr:
 		f.call(e)
 		if typ := f.l.check.goResults[e]; typ != nil {
-			return f.goResult(e, typ)
+			return f.keepUnpack(e, f.goResult(e, typ))
 		}
 	case *syntax.SelectorExpr:
 		e.X = f.expr(e.X)

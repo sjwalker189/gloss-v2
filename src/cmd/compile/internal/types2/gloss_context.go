@@ -265,6 +265,18 @@ var (
 // replaceNames replaces, in the syntax tree v, each expression that is a
 // name in names by the result of replace.
 func replaceNames(v reflect.Value, names map[*syntax.Name]bool, replace func(*syntax.Name) syntax.Expr, seen map[any]bool) {
+	replaceExprs(v, func(e syntax.Expr) syntax.Expr {
+		if n, ok := e.(*syntax.Name); ok && names[n] {
+			return replace(n)
+		}
+		return nil
+	}, seen)
+}
+
+// replaceExprs replaces, in the syntax tree v, each expression e for which
+// replace returns a non-nil expression by that expression (and then
+// continues inside the replacement).
+func replaceExprs(v reflect.Value, replace func(syntax.Expr) syntax.Expr, seen map[any]bool) {
 	if v.Kind() != reflect.Pointer || v.IsNil() || v.Elem().Kind() != reflect.Struct {
 		return
 	}
@@ -280,20 +292,20 @@ func replaceNames(v reflect.Value, names map[*syntax.Name]bool, replace func(*sy
 		}
 		switch f.Kind() {
 		case reflect.Interface:
-			replaceInIface(f, names, replace, seen)
+			replaceInIface(f, replace, seen)
 		case reflect.Pointer:
 			if f.Type().Implements(nodeType) {
-				replaceNames(f, names, replace, seen)
+				replaceExprs(f, replace, seen)
 			}
 		case reflect.Slice:
 			for j := range f.Len() {
 				e := f.Index(j)
 				switch e.Kind() {
 				case reflect.Interface:
-					replaceInIface(e, names, replace, seen)
+					replaceInIface(e, replace, seen)
 				case reflect.Pointer:
 					if e.Type().Implements(nodeType) {
-						replaceNames(e, names, replace, seen)
+						replaceExprs(e, replace, seen)
 					}
 				}
 			}
@@ -301,16 +313,15 @@ func replaceNames(v reflect.Value, names map[*syntax.Name]bool, replace func(*sy
 	}
 }
 
-func replaceInIface(f reflect.Value, names map[*syntax.Name]bool, replace func(*syntax.Name) syntax.Expr, seen map[any]bool) {
+func replaceInIface(f reflect.Value, replace func(syntax.Expr) syntax.Expr, seen map[any]bool) {
 	t := f.Type()
 	if f.IsNil() || t != exprType && t != stmtType && t != simpleStmtType && t != declType && t != nodeType {
 		return
 	}
-	if n, ok := f.Interface().(*syntax.Name); ok {
-		if names[n] && t == exprType {
-			f.Set(reflect.ValueOf(replace(n)))
+	if e, ok := f.Interface().(syntax.Expr); ok && t == exprType {
+		if r := replace(e); r != nil {
+			f.Set(reflect.ValueOf(r))
 		}
-		return
 	}
-	replaceNames(f.Elem(), names, replace, seen)
+	replaceExprs(f.Elem(), replace, seen)
 }

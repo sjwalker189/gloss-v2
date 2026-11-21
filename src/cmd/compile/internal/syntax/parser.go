@@ -2030,6 +2030,10 @@ func (p *parser) embeddedTerm() Expr {
 	if trace {
 		defer p.trace("embeddedTerm")()
 	}
+	// Gloss: A | B in a type set is parsed by embeddedElem, as in Go,
+	// not as a union type.
+	p.typeDepth++
+	defer func() { p.typeDepth-- }()
 
 	if p.tok == _Operator && p.op == Tilde {
 		t := new(Operation)

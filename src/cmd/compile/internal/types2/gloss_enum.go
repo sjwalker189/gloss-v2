@@ -309,6 +309,10 @@ func (check *Checker) recordVariant(e syntax.Expr, index int) {
 	if m := check.Variants; m != nil {
 		m[e] = index
 	}
+	if check.variantExprs == nil {
+		check.variantExprs = make(map[syntax.Expr]bool)
+	}
+	check.variantExprs[e] = true
 }
 
 // unitVariant type-checks the expression e denoting the unit variant ref.

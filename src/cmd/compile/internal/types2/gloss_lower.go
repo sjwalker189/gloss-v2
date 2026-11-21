@@ -27,6 +27,11 @@ func (check *Checker) lowerGloss(files []*syntax.File) {
 		check.lowerNarrowing(n)
 	}
 	check.narrowings = nil
+	for _, n := range check.exprNarrowings {
+		check.lowerExprNarrowing(n)
+	}
+	check.exprNarrowings = nil
+	check.lowerNilCompares(files)
 	check.flattenGloss(files)
 	check.lowerContext(files)
 }

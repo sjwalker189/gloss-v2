@@ -58,6 +58,20 @@ func needsExpectedType(e syntax.Expr) bool {
 	return false
 }
 
+// needsExpected is like needsExpectedType but also reports an
+// undeclared name, which may denote a unit variant of the expected enum
+// type (such as None).
+func (check *Checker) needsExpected(e syntax.Expr) bool {
+	if needsExpectedType(e) {
+		return true
+	}
+	if n, ok := syntax.Unparen(e).(*syntax.Name); ok && n.Value != "_" {
+		_, obj := check.lookupScope(n.Value)
+		return obj == nil
+	}
+	return false
+}
+
 // isUnknown reports whether t mentions a type parameter whose type
 // argument has not been inferred yet (see checkDeferredArgs).
 func (check *Checker) isUnknown(t Type) bool {
@@ -577,6 +591,7 @@ func (check *Checker) overloadCall(x *operand, call *syntax.CallExpr, set *Overl
 	}
 
 	args, _ := check.genericExprList(call.ArgList)
+	check.applySliceSpread(call, args)
 	for _, a := range args {
 		if a.mode() == invalid {
 			check.use(call.ArgList...)

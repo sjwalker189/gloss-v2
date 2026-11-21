@@ -138,7 +138,8 @@ func (check *Checker) unary(x *operand, e *syntax.Operation) {
 	case syntax.And:
 		// spec: "As an exception to the addressability
 		// requirement x may also be a composite literal."
-		if _, ok := syntax.Unparen(e.X).(*syntax.CompositeLit); !ok && x.mode() != variable {
+		// Gloss: so may a variant construction, such as &E.V(x).
+		if _, ok := syntax.Unparen(e.X).(*syntax.CompositeLit); !ok && x.mode() != variable && !check.variantExprs[syntax.Unparen(e.X)] {
 			check.errorf(x, UnaddressableOperand, invalidOp+"cannot take address of %s", x)
 			x.invalidate()
 			return
@@ -795,8 +796,25 @@ func init() {
 func (check *Checker) binary(x *operand, e syntax.Expr, lhs, rhs syntax.Expr, op syntax.Operator) {
 	var y operand
 
-	check.expr(nil, x, lhs)
-	check.expr(nil, &y, rhs)
+	if (op == syntax.Eql || op == syntax.Neq) && check.gloss() && (check.needsExpected(lhs) || check.needsExpected(rhs)) {
+		// Gloss: in a == .V, a == None and a == {...}, the operand
+		// takes the type of the other one.
+		if check.needsExpected(lhs) && !check.needsExpected(rhs) {
+			check.expr(nil, &y, rhs)
+			check.exprExpected(nil, x, lhs, y.typ())
+		} else {
+			check.expr(nil, x, lhs)
+			check.exprExpected(nil, &y, rhs, x.typ())
+		}
+	} else {
+		check.expr(nil, x, lhs)
+		if op == syntax.AndAnd && check.gloss() && x.isValid() {
+			// Gloss: in x is T && y, x has type T in y.
+			check.narrowedRhs(&y, e, lhs, rhs)
+		} else {
+			check.expr(nil, &y, rhs)
+		}
+	}
 
 	if !x.isValid() {
 		return
@@ -810,6 +828,10 @@ func (check *Checker) binary(x *operand, e syntax.Expr, lhs, rhs syntax.Expr, op
 	if isShift(op) {
 		check.shift(x, &y, e, op)
 		return
+	}
+
+	if (op == syntax.Eql || op == syntax.Neq) && check.gloss() && check.nilComparison(x, &y, e, op) {
+		return // Gloss: u == nil for a union u with a nil member
 	}
 
 	check.matchTypes(x, &y)

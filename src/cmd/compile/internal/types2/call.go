@@ -324,6 +324,7 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 
 	// evaluate arguments
 	args, atargs := check.genericExprList(call.ArgList)
+	check.applySliceSpread(call, args)
 	check.resultHint = hint
 	sig = check.arguments(call, sig, targs, xlist, args, atargs)
 
@@ -421,7 +422,7 @@ func (check *Checker) genericExprList(elist []syntax.Expr) (resList []*operand, 
 		// single value (possibly a partially instantiated function), or a multi-valued expression
 		e := elist[0]
 		var x operand
-		if check.gloss() && needsExpectedType(e) {
+		if check.gloss() && check.needsExpected(e) {
 			// Gloss: checked once the parameter type is known.
 			resList = []*operand{{mode_: deferred, expr: e}}
 			return
@@ -461,7 +462,7 @@ func (check *Checker) genericExprList(elist []syntax.Expr) (resList []*operand, 
 		targsList = make([][]Type, n)
 		for i, e := range elist {
 			var x operand
-			if check.gloss() && needsExpectedType(e) {
+			if check.gloss() && check.needsExpected(e) {
 				// Gloss: checked once the parameter type is known.
 				resList[i] = &operand{mode_: deferred, expr: e}
 				continue

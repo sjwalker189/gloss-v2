@@ -381,7 +381,7 @@ var depsRules = `
 	< go/build;
 
 	# Gloss prelude
-	iter, time, unsafe < gloss/core;
+	FMT, iter, time, unsafe < gloss/core;
 
 	# images
 	FMT, compress/lzw, compress/zlib

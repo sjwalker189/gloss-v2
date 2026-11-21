@@ -50,7 +50,11 @@ func (check *Checker) builtin(x *operand, call *syntax.CallExpr, id builtinId) (
 	switch id {
 	default:
 		// check all arguments
-		args = check.exprList(argList)
+		if id == _Append && check.gloss() {
+			args = check.appendArgs(call) // Gloss: ...s and expected types
+		} else {
+			args = check.exprList(argList)
+		}
 		nargs = len(args)
 		for _, a := range args {
 			if !a.isValid() {

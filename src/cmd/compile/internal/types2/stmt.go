@@ -601,11 +601,14 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 		if x.isValid() && !allBoolean(x.typ()) {
 			check.error(s.Cond, InvalidCond, "non-boolean condition in if statement")
 		}
-		if is, ok := syntax.Unparen(s.Cond).(*syntax.IsExpr); ok && check.gloss() && x.isValid() {
-			// Gloss: in if x is T { ... }, x has type T.
-			if v := check.narrowedVar(is.X); v != nil {
+		if check.gloss() && x.isValid() {
+			// Gloss: in if x is T { ... } and if x is T && ... { ... },
+			// x has type T.
+			if narrowed := check.narrowable(s.Cond); len(narrowed) > 0 {
 				check.openScope(s.Then, "block")
-				check.narrow(s.Then, v, check.isExprs[is])
+				for _, n := range narrowed {
+					check.narrow(s.Then, n.v, check.isExprs[n.is])
+				}
 				check.stmtList(inner, s.Then.List)
 				check.closeScope()
 				goto Else

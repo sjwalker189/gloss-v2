@@ -87,16 +87,16 @@ func (f File[Open]) Close() File[Closed]   // f is moved: using it again is an e
 | Feature | Notes |
 |---|---|
 | Arrow functions | `x => e`, `(a, b int) => { ... }`; parameter types from the expected function type; result types from the body |
-| Inferred struct literals | `{...}` takes its type from the context (assignment, argument, return, field, element) |
+| Inferred struct literals | `{...}` takes its type from the context (assignment, argument, `append` element, return, field, element, comparison operand) |
 | Spread | `T{...src, f: v}` copies same-named fields; later elements win |
 | Overload sets | `func name = { f, g }`; resolved by argument types at compile time |
 | Casts | `cast(T) x`, `transmute(T) x` (same size, no pointers), `auto_cast x` |
-| Tuples | `(a, b)`, `t.0`, destructuring, `f(...t)`; multi-valued calls are tuples where a value is expected |
-| Enums | unit, tuple and struct variants; generic enums; `T.V`, `.V` (expected type) or `V` |
+| Tuples | `(a, b)`, `t.0`, destructuring, `f(...t)`; multi-valued calls are tuples where a value is expected; `f(...xs)` and `append(xs, ...ys)` also spread slices, like Go's `xs...` |
+| Enums | unit, tuple and struct variants; generic enums; `T.V`, `.V` (expected type, including arguments and `==` operands) or `V`; `&T.V(...)` allocates; the zero value is the first variant (`None` for `Option`) |
 | Pattern switches | on enums, tuples and unions; bindings, nested patterns, guards, exhaustiveness checking |
 | Switch expressions | `switch x { case p: v ... }` as an expression |
 | `?` | on `Result`/`Option` (any enum with `Ok`/`Err` or `Some`/`None`) and on `error` values; works in functions returning `Result`, `Option` or `(..., error)` |
-| Unions | `A \| B \| nil`; implicit membership and widening; `x is T`; narrowing in switches and `if` |
+| Unions | `A \| B \| nil`; implicit membership and widening; `x is T`; `u == nil`; narrowing in switches, `if` and `&&` chains; `[T A \| B]` is still a Go type-set constraint |
 | Collection methods | `Map`, `Filter`, `Reduce`, `Find`, `Any`, `All`, `GroupBy`, ... on all slices and maps (Go's `map` keyword rules out lowercase `map`); `xs.Iter()` gives a lazy `Seq` whose `Filter`/`Map`/`Take`/`Reduce`/`Collect` chains run as one loop without allocating |
 | Implicit context | `context`: deadline, done channel, logger, values; stored in the goroutine; inherited by new goroutines |
 | Typestate | methods of instantiations (`func (f File[Open]) ...`), `move struct` types with use-after-move checking |
@@ -113,11 +113,18 @@ func (f File[Open]) Close() File[Closed]   // f is moved: using it again is an e
   variants), document symbols and formatting.
 - `editor/tree-sitter-gloss` is a tree-sitter grammar (Go's, extended)
   with highlight, local, indent and fold queries.
+- Debugging: Delve works on Gloss binaries (they are Go binaries; build
+  with `gloss build -gcflags=all="-N -l"`). Enums, unions and tuples are
+  plain structs in DWARF, so `print` shows their payloads and `_tag`;
+  `source $GOROOT/misc/gloss/dlv/gloss.star` adds a `gp` command that
+  prints them in Gloss syntax (`Shape.Rect{w: 2, h: 3}`, `Some(5)`,
+  `(1, "a")`, `string("x")`). On macOS, Delve needs developer mode
+  (`sudo DevToolsSecurity -enable`).
+- `doc/byexample` is Gloss by Example, a static site of runnable examples
+  (`gloss run ./doc/byexample/gen` regenerates it).
 
 ### Not yet supported
 
-- Debugger pretty-printers: enums and unions show in debuggers as structs
-  (variant payload fields and a `_tag` field).
 - Overlapping enum payloads: an enum is as large as its payloads together
   (plus its tag, which is stored last, in their padding when possible), and
   stack allocation of changed contexts.
@@ -126,6 +133,10 @@ func (f File[Open]) Close() File[Closed]   // f is moved: using it again is an e
   inferred.
 - Go packages importing Gloss packages; `go vet` on Gloss packages.
 - Variant constructors and methods of instantiations as function values.
+- `fmt` prints enums, unions and tuples as the structs they are made of
+  (`Option` and `Result` have `String` methods; give other enums one).
+- `gloss fmt` fixes indentation and blank lines but not spacing within a
+  line.
 
 ## Building
 
