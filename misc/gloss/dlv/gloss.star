@@ -141,7 +141,7 @@ def _fmt(v):
             return name
         if kind == "tuple":
             return name + "(" + ", ".join(vals) + ")"
-        return name + "{" + ", ".join([fields[i] + ": " + vals[i] for i in range(min(len(fields), len(vals)))]) + "}"
+        return name + "(" + ", ".join([fields[i] + ": " + vals[i] for i in range(min(len(fields), len(vals)))]) + ")"
     if _is_union(v):
         tag = int(v.Children[0].Value)
         arms = v.Children[1:]
@@ -153,7 +153,7 @@ def _fmt(v):
         return a.Type + "(" + _fmt(a) + ")"
     if _is_tuple(v):
         return "(" + ", ".join([_fmt(c) for c in v.Children]) + ")"
-    return _short(v.Type) + "{" + _fields(v) + "}"
+    return _short(v.Type) + "(" + _fields(v) + ")"
 
 def command_gp(args):
     "Print a Gloss value (enum, union, tuple, Option, Result) in Gloss syntax.\n\n\tgp <expr>"

@@ -385,3 +385,17 @@ func (check *Checker) checkMutable(x syntax.Expr, what string) bool {
 	}
 	return true
 }
+
+// odinConstCheck reports a Go const declaration in Gloss code, which
+// declares constants Odin-style: N :: v or N : T : v.
+func (check *Checker) odinConstCheck(d *syntax.ConstDecl) {
+	if !check.shrunk() || d.Odin {
+		return
+	}
+	n := d.NameList[0].Value
+	if d.Type != nil {
+		check.errorf(d, UnsupportedFeature, "Gloss declares constants as %s : %s : value, not with const", n, syntax.String(d.Type))
+	} else {
+		check.errorf(d, UnsupportedFeature, "Gloss declares constants as %s :: value, not with const", n)
+	}
+}

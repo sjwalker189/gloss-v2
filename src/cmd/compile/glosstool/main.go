@@ -33,6 +33,8 @@ func main() {
 	switch os.Args[1] {
 	case "fmt":
 		os.Exit(runFmt(os.Args[2:]))
+	case "fix":
+		os.Exit(runFix(os.Args[2:]))
 	case "lsp":
 		if err := runLSP(os.Stdin, os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, "glosstool lsp:", err)

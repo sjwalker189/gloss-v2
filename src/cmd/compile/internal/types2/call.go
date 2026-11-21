@@ -235,11 +235,31 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 			x.expr = call
 			return conversion
 		}
+		if check.gloss() && !call.Cast && AsEnumType(T) != nil && (len(call.ArgList) != 1 || hasLabels(call.ArgList)) {
+			check.errorf(call, InvalidCall, "cannot construct enum %s: construct one of its variants", T)
+			check.useElems(call.ArgList, false)
+			x.expr = call
+			return statement
+		}
+		if check.gloss() && !call.Cast && isConstructible(T) {
+			// Gloss: T(f: v, ...) constructs a struct value.
+			check.construction(x, call, T)
+			x.expr = call
+			if !x.isValid() {
+				return statement
+			}
+			return expression
+		}
 		switch n := len(call.ArgList); n {
 		case 0:
 			check.errorf(call, WrongArgCount, "missing argument in conversion to %s", T)
 		case 1:
-			check.expr(newTarget(T, "conversion"), x, call.ArgList[0])
+			if lit, ok := syntax.Unparen(call.ArgList[0]).(*syntax.CompositeLit); ok && check.gloss() && lit.Type == nil {
+				// Gloss: List[int64]([1, 2]) converts the literal of the type.
+				check.exprExpected(nil, x, call.ArgList[0], T)
+			} else {
+				check.expr(newTarget(T, "conversion"), x, call.ArgList[0])
+			}
 			if x.isValid() {
 				if t, _ := T.Underlying().(*Interface); t != nil && !isTypeParam(T) {
 					if !t.IsMethodSet() {

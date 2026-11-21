@@ -93,6 +93,21 @@ func (check *Checker) isUnknown(t Type) bool {
 func (check *Checker) checkDeferredArgs(pos syntax.Pos, sig *Signature, n int, params *Tuple, tparams []*TypeParam, targs []Type, args []*operand, resultHint Type) {
 	known := targs
 	if len(tparams) > 0 {
+		// List and map literals whose elements have types are checked
+		// first, so that they take part in inference: f([1, 2], x => x)
+		// infers the element type of f's list parameter.
+		for i, a := range args {
+			if a.mode() != deferred || !selfTypedLit(check, a.expr) {
+				continue
+			}
+			saved := check.unknownTParams
+			check.unknownTParams = tparams
+			check.rawExpr(nil, a, a.expr, params.vars[i].typ, false)
+			check.exclude(a, 1<<novalue|1<<builtin|1<<typexpr)
+			check.singleValue(a)
+			check.unknownTParams = saved
+		}
+
 		// Infer what we can from the arguments that are not deferred,
 		// and from the expected result type.
 		var ps []*Var
@@ -149,6 +164,25 @@ func (check *Checker) checkDeferredArgs(pos syntax.Pos, sig *Signature, n int, p
 		check.exclude(a, 1<<novalue|1<<builtin|1<<typexpr)
 		check.singleValue(a)
 	}
+}
+
+// selfTypedLit reports whether e is a list or map literal whose type can be
+// inferred from its elements.
+func selfTypedLit(check *Checker, e syntax.Expr) bool {
+	lit, ok := syntax.Unparen(e).(*syntax.CompositeLit)
+	if !ok || lit.Type != nil || lit.Form != syntax.ListLit && lit.Form != syntax.MapLit {
+		return false
+	}
+	for _, el := range lit.ElemList {
+		if kv, ok := el.(*syntax.KeyValueExpr); ok {
+			if !check.needsExpected(kv.Key) && !check.needsExpected(kv.Value) {
+				return true
+			}
+		} else if !check.needsExpected(el) {
+			return true
+		}
+	}
+	return false
 }
 
 // ----------------------------------------------------------------------------
@@ -788,12 +822,39 @@ func hasPointers(t Type) bool {
 // ----------------------------------------------------------------------------
 // Prelude
 
+// collectionAliases returns the generic aliases List[T any] = []T and
+// Map[K comparable, V any] = map[K]V, as declared by the prelude.
+func collectionAliases() []*Alias {
+	tparam := func(name string, constraint Type) *TypeParam {
+		return NewTypeParam(NewTypeName(nopos, nil, name, nil), constraint)
+	}
+	anyT := Universe.Lookup("any").Type()
+	t := tparam("T", anyT)
+	list := NewAlias(NewTypeName(nopos, nil, "List", nil), NewSlice(t))
+	list.SetTypeParams([]*TypeParam{t})
+	k, v := tparam("K", universeComparable.Type()), tparam("V", anyT)
+	m := NewAlias(NewTypeName(nopos, nil, "Map", nil), NewMap(k, v))
+	m.SetTypeParams([]*TypeParam{k, v})
+	return []*Alias{list, m}
+}
+
 // declarePrelude imports the Gloss prelude and declares its exported
 // names in a scope between the universe and the package scope, so that
 // they are visible in all files but shadowed by package declarations.
 func (check *Checker) declarePrelude() {
-	imp := check.importPackage(nopos, check.conf.GlossPrelude, "")
+	var imp *Package
+	if check.conf.GlossPrelude != "" {
+		imp = check.importPackage(nopos, check.conf.GlossPrelude, "")
+	}
 	if imp == nil || imp.fake {
+		// Without a prelude (as in tests), float, List and Map are
+		// still available.
+		scope := NewScope(Universe, nopos, nopos, "prelude")
+		scope.insert("float", NewTypeName(nopos, nil, "float", Typ[Float64]))
+		for _, a := range collectionAliases() {
+			scope.insert(a.obj.name, a.obj)
+		}
+		check.pkg.scope.parent = scope
 		return
 	}
 	check.prelude = imp
@@ -864,8 +925,8 @@ func (check *Checker) asGoResult(x *operand, t *Tuple) bool {
 
 // extensionReceiver reports whether x, the operand of the selector e, is
 // a slice or map that has the methods of the corresponding prelude type
-// (Slice or Map). If so, it converts x, and e.X, to that type: xs.Map(f)
-// becomes Slice[T](xs).Map(f).
+// (ListMethods or MapMethods). If so, it converts x, and e.X, to that type: xs.Map(f)
+// becomes ListMethods[T](xs).Map(f).
 func (check *Checker) extensionReceiver(x *operand, e *syntax.SelectorExpr) bool {
 	if check.prelude == nil || !isValid(x.typ()) {
 		return false
@@ -874,9 +935,9 @@ func (check *Checker) extensionReceiver(x *operand, e *syntax.SelectorExpr) bool
 	var targs []Type
 	switch u := x.typ().Underlying().(type) {
 	case *Slice:
-		name, targs = "Slice", []Type{u.elem}
+		name, targs = "ListMethods", []Type{u.elem}
 	case *Map:
-		name, targs = "Map", []Type{u.key, u.elem}
+		name, targs = "MapMethods", []Type{u.key, u.elem}
 	default:
 		return false
 	}

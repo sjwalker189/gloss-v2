@@ -383,19 +383,29 @@ func (p *printer) printRawNode(n Node) {
 		if n.Type != nil {
 			p.print(n.Type)
 		}
-		p.print(_Lbrace)
+		open, close := _Lbrace, _Rbrace
+		switch n.Form {
+		case ParenLit:
+			open, close = _Lparen, _Rparen
+		case ListLit, MapLit:
+			open, close = _Lbrack, _Rbrack
+		}
+		p.print(open)
+		if n.Form == MapLit && len(n.ElemList) == 0 {
+			p.print(_Colon)
+		}
 		if p.form == ShortForm {
 			if len(n.ElemList) > 0 {
 				p.print(_Name, "…")
 			}
 		} else {
-			if n.NKeys > 0 && n.NKeys == len(n.ElemList) {
+			if n.Form == BraceLit && n.NKeys > 0 && n.NKeys == len(n.ElemList) {
 				p.printExprLines(n.ElemList)
 			} else {
 				p.printExprList(n.ElemList)
 			}
 		}
-		p.print(_Rbrace)
+		p.print(close)
 
 	case *ParenExpr:
 		p.print(_Lparen, n.X, _Rparen)
@@ -430,6 +440,24 @@ func (p *printer) printRawNode(n Node) {
 		p.print(n.X, _Dot, _Lparen, _Type, _Rparen)
 
 	case *CallExpr:
+		if n.Pipe > 0 {
+			// Gloss: x |> f(args)
+			p.print(n.ArgList[n.Pipe-1], blank, Pipe, blank, n.Fun)
+			if n.Bare {
+				break
+			}
+			args := make([]Expr, len(n.ArgList))
+			copy(args, n.ArgList)
+			if n.Pipe == 1 {
+				args = args[1:]
+			} else {
+				args[n.Pipe-1] = NewName(n.Pos(), "_")
+			}
+			p.print(_Lparen)
+			p.printExprList(args)
+			p.print(_Rparen)
+			break
+		}
 		p.print(n.Fun, _Lparen)
 		p.printExprList(n.ArgList)
 		if n.HasDots {
@@ -469,6 +497,15 @@ func (p *printer) printRawNode(n Node) {
 			case v.Tuple:
 				p.print(_Lparen)
 				p.printExprList(v.ElemList)
+				p.print(_Rparen)
+			case v.Struct && v.Paren:
+				p.print(_Lparen)
+				for i, f := range v.FieldList {
+					if i > 0 {
+						p.print(_Comma, blank)
+					}
+					p.print(f.Name, blank, f.Type)
+				}
 				p.print(_Rparen)
 			case v.Struct:
 				p.print(_Lbrace)
@@ -748,6 +785,16 @@ func (p *printer) printRawNode(n Node) {
 		p.print(n.Path)
 
 	case *ConstDecl:
+		if n.Odin {
+			// Gloss: N :: v, N : T : v
+			p.printNameList(n.NameList)
+			if n.Type != nil {
+				p.print(blank, _Colon, blank, n.Type, blank, _Colon, blank, n.Values)
+			} else {
+				p.print(blank, _Colon, _Colon, blank, n.Values)
+			}
+			break
+		}
 		if n.Group == nil {
 			p.print(_Const, blank)
 		}

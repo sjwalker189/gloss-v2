@@ -202,7 +202,7 @@ func (check *Checker) importPackage(pos syntax.Pos, path, dir string) *Package {
 func (check *Checker) collectObjects() {
 	pkg := check.pkg
 
-	if check.gloss() && check.conf.GlossPrelude != "" && pkg.path != check.conf.GlossPrelude {
+	if check.gloss() && pkg.path != check.conf.GlossPrelude {
 		check.declarePrelude()
 	}
 
@@ -340,6 +340,7 @@ func (check *Checker) collectObjects() {
 				}
 
 			case *syntax.ConstDecl:
+				check.odinConstCheck(s)
 				// iota is the index of the current constDecl within the group
 				if first < 0 || s.Group == nil || file.DeclList[index-1].(*syntax.ConstDecl).Group != s.Group {
 					first = index

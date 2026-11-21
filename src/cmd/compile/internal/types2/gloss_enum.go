@@ -398,7 +398,7 @@ func (check *Checker) unitVariant(x *operand, e syntax.Expr, ref variantRef, hin
 		x.invalidate()
 		return
 	case structVariant:
-		check.errorf(variantPos(e), InvalidLit, "%s is a struct variant of %s: use %s{...}", ref.name(), ref.enumName(), ref.name())
+		check.errorf(variantPos(e), InvalidLit, "%s is a struct variant of %s: use %s(...)", ref.name(), ref.enumName(), ref.name())
 		x.invalidate()
 		return
 	}
@@ -414,12 +414,14 @@ func (check *Checker) unitVariant(x *operand, e syntax.Expr, ref variantRef, hin
 
 // variantCall type-checks the call of the tuple variant ref.
 func (check *Checker) variantCall(x *operand, call *syntax.CallExpr, ref variantRef, hint Type) exprKind {
-	if ref.kind() == structVariant {
-		check.errorf(variantPos(call.Fun), InvalidCall, "%s is a struct variant of %s: use %s{...}", ref.name(), ref.enumName(), ref.name())
-		check.use(call.ArgList...)
-		x.invalidate()
+	if ref.kind() == structVariant || hasLabels(call.ArgList) || hasSpread(constructLit(call, nil)) {
+		// Gloss: Rect(w: 2, h: 3) or Rect(2, 3)
+		check.variantConstruction(x, call, ref, hint)
 		x.expr = call
-		return statement
+		if !x.isValid() {
+			return statement
+		}
+		return expression
 	}
 	if ref.kind() == unitVariant {
 		check.errorf(variantPos(call.Fun), WrongArgCount, "%s is a unit variant of %s: use it without arguments", ref.name(), ref.enumName())
@@ -474,8 +476,12 @@ func (check *Checker) variantCall(x *operand, call *syntax.CallExpr, ref variant
 // variantLit type-checks the composite literal e of the struct variant ref.
 func (check *Checker) variantLit(x *operand, e *syntax.CompositeLit, ref variantRef, hint Type) {
 	if ref.kind() == tupleVariant {
-		check.errorf(variantPos(e.Type), InvalidLit, "%s is a tuple variant of %s: use %s(...)", ref.name(), ref.enumName(), ref.name())
-		check.use(e.ElemList...)
+		if e.Form == syntax.ParenLit {
+			check.errorf(variantPos(e.Type), InvalidLit, "%s is a tuple variant of %s: its elements have no labels", ref.name(), ref.enumName())
+		} else {
+			check.errorf(variantPos(e.Type), InvalidLit, "%s is a tuple variant of %s: use %s(...)", ref.name(), ref.enumName(), ref.name())
+		}
+		check.useElems(e.ElemList, false)
 		x.invalidate()
 		return
 	}

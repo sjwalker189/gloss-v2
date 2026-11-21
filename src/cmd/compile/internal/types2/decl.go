@@ -728,6 +728,7 @@ func (check *Checker) declStmt(list []syntax.Decl) {
 
 		switch s := decl.(type) {
 		case *syntax.ConstDecl:
+			check.odinConstCheck(s)
 			top := len(check.delayed)
 
 			// iota is the index of the current constDecl within the group

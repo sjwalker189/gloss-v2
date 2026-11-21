@@ -8,7 +8,8 @@ files), the Go-based language in this repository (see `../../GLOSS.md`).
 (vendored as `go.js`, MIT, see `LICENSE-tree-sitter-go`) with the Gloss
 constructs: enums, tuples, unions, `move struct` types, arrow functions,
 switch expressions and patterns with guards, `x?`, `x is T`, `.Variant`,
-`...spread`, `if let`, casts, overload sets, template literals (`` `a ${x}` ``), `echo` and `todo`. The queries in `queries/` are based
+`...spread`, `if let`, constructors (`User(name: "a")`, `(k: v)`), list and
+map literals (`[1, 2]`, `["a": 1]`, `[:]`), pipelines (`x |> f`), casts, overload sets, template literals (`` `a ${x}` ``), `echo` and `todo`. The queries in `queries/` are based
 on nvim-treesitter's Go queries (Apache-2.0).
 
 ```sh

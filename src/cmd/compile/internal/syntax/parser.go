@@ -480,6 +480,11 @@ func (p *parser) fileOrNil() *File {
 			}
 
 		default:
+			if p.gloss && p.tok == _Name && p.odinConstAhead() {
+				// Gloss: N :: v
+				f.DeclList = append(f.DeclList, p.odinConst())
+				break
+			}
 			if p.tok == _Lbrace && len(f.DeclList) > 0 && isEmptyFuncDecl(f.DeclList[len(f.DeclList)-1]) {
 				// opening { of function declaration on next line
 				p.syntaxError("unexpected semicolon or newline before {")
@@ -621,6 +626,76 @@ func (p *parser) constDecl(group *Group) Decl {
 		}
 	}
 
+	return d
+}
+
+// odinConstAhead reports whether the current name starts a Gloss
+// constant declaration, Odin-style: a list of names, ":", an optional
+// type, and ":" (N :: v or N : T : v). Nested labels (a: b: for ...) are
+// not constant declarations.
+func (p *parser) odinConstAhead() bool {
+	i := 0
+	for p.peek(i) == _Comma && p.peek(i+1) == _Name {
+		i += 2
+	}
+	if p.peek(i) != _Colon {
+		return false
+	}
+	i++
+	if p.peek(i) == _Colon {
+		return true
+	}
+	if isStmtKeyword(p.peek(i)) {
+		return false
+	}
+	depth := 0
+	for j := i; ; j++ {
+		switch p.peek(j) {
+		case _Lparen, _Lbrack, _Lbrace:
+			depth++
+		case _Rparen, _Rbrack, _Rbrace:
+			if depth == 0 {
+				return false
+			}
+			depth--
+		case _Colon:
+			if depth > 0 {
+				continue
+			}
+			if j == i || isStmtKeyword(p.peek(j+1)) {
+				return false
+			}
+			// a: b: c: is a chain of labels
+			return !(j == i+1 && p.peek(j+1) == _Name && p.peek(j+2) == _Colon)
+		case _Semi, _EOF, _Assign, _Define:
+			return false
+		}
+	}
+}
+
+func isStmtKeyword(t token) bool {
+	switch t {
+	case _For, _Switch, _Select, _If, _Go, _Defer, _Return, _Break, _Continue, _Goto, _Fallthrough, _Lbrace, _Semi, _EOF, _Rbrace:
+		return true
+	}
+	return false
+}
+
+// odinConst parses a Gloss constant declaration.
+//
+//	ConstDecl = IdentifierList ":" [ Type ] ":" ExpressionList .
+func (p *parser) odinConst() *ConstDecl {
+	d := new(ConstDecl)
+	d.pos = p.pos()
+	d.Pragma = p.takePragma()
+	d.Odin = true
+	d.NameList = p.nameList(p.name())
+	p.want(_Colon)
+	if p.tok != _Colon {
+		d.Type = p.type_()
+	}
+	p.want(_Colon)
+	d.Values = p.exprList()
 	return d
 }
 
@@ -907,6 +982,10 @@ func (p *parser) binaryExpr(x Expr, prec int) Expr {
 			x = t
 			continue
 		}
+		if p.op == Pipe {
+			x = p.pipe(x)
+			continue
+		}
 		t := new(Operation)
 		t.pos = p.pos()
 		t.Op = p.op
@@ -917,6 +996,41 @@ func (p *parser) binaryExpr(x Expr, prec int) Expr {
 		x = t
 	}
 	return x
+}
+
+// pipe parses the right-hand side of the Gloss pipeline x |> f. The
+// current token is |>. The pipeline is the call of f with x as its first
+// argument, or in place of the argument _ if there is one:
+//
+//	x |> f          f(x)
+//	x |> f(a, b)    f(x, a, b)
+//	x |> f(a, _)    f(a, x)
+func (p *parser) pipe(x Expr) Expr {
+	pos := p.pos()
+	if !p.gloss {
+		p.syntaxError("unexpected |>")
+	}
+	p.next()
+	f := p.binaryExpr(nil, precPipe)
+	if c, ok := f.(*CallExpr); ok && c.Pipe == 0 && !c.HasDots {
+		for i, arg := range c.ArgList {
+			if n, ok := arg.(*Name); ok && n.Value == "_" {
+				c.ArgList[i] = x
+				c.Pipe = i + 1
+				return c
+			}
+		}
+		c.ArgList = append([]Expr{x}, c.ArgList...)
+		c.Pipe = 1
+		return c
+	}
+	c := new(CallExpr)
+	c.pos = pos
+	c.Fun = f
+	c.ArgList = []Expr{x}
+	c.Pipe = 1
+	c.Bare = true
+	return c
 }
 
 // UnaryExpr = PrimaryExpr | unary_op UnaryExpr .
@@ -1106,7 +1220,15 @@ func (p *parser) operand(keep_parens bool) Expr {
 			p.xnest--
 			return t
 		}
+		if p.gloss && p.tok == _DotDotDot {
+			// Gloss: (...v, k: v) is a struct value.
+			return p.parenLit(pos, nil)
+		}
 		x := p.expr()
+		if p.gloss && p.tok == _Colon {
+			// Gloss: (k: v, ...) is a struct value.
+			return p.parenLit(pos, x)
+		}
 		if p.gloss && p.tok == _Comma {
 			// Gloss: (x, y, ...) is a tuple.
 			return p.tupleExpr(pos, x)
@@ -1154,7 +1276,13 @@ func (p *parser) operand(keep_parens bool) Expr {
 		}
 		return ftyp
 
-	case _Lbrack, _Chan, _Map, _Struct, _Interface:
+	case _Lbrack:
+		if p.gloss && !p.brackTypeAhead() {
+			return p.listLit()
+		}
+		return p.type_() // othertype
+
+	case _Chan, _Map, _Struct, _Interface:
 		return p.type_() // othertype
 
 	default:
@@ -2793,6 +2921,13 @@ func (p *parser) stmtOrNil() Stmt {
 	// Most statements (assignments) start with an identifier;
 	// look for it first before doing anything more expensive.
 	if p.tok == _Name {
+		if p.gloss && p.odinConstAhead() {
+			// Gloss: N :: v
+			s := new(DeclStmt)
+			s.pos = p.pos()
+			s.DeclList = []Decl{p.odinConst()}
+			return s
+		}
 		p.clearPragma()
 		lhs := p.exprList()
 		if label, ok := lhs.(*Name); ok && p.tok == _Colon {
@@ -2931,7 +3066,17 @@ func (p *parser) argList() (list []Expr, hasDots bool) {
 			list = append(list, s)
 			return false
 		}
-		list = append(list, p.expr())
+		e := p.expr()
+		if p.gloss && p.tok == _Colon {
+			// Gloss: name: value labels the argument of a constructor.
+			l := new(KeyValueExpr)
+			l.pos = p.pos()
+			p.next()
+			l.Key = e
+			l.Value = p.expr()
+			e = l
+		}
+		list = append(list, e)
 		hasDots = p.got(_DotDotDot)
 		return hasDots
 	})
@@ -3292,6 +3437,7 @@ func (p *parser) glossName() Expr {
 		c.pos = n.pos
 		c.Fun = typ
 		c.ArgList = []Expr{x}
+		c.Cast = true
 		return c
 
 	case n.Value == "auto_cast" && p.startsOperand():
@@ -3348,6 +3494,119 @@ func (p *parser) overloadDecl() *OverloadDecl {
 
 // tupleExpr parses the rest of the tuple expression (x, ...) after its
 // first element x. The current token is the ',' following x.
+// parenLit parses the rest of the Gloss struct value (k: v, ...v, ...)
+// whose type is inferred from the context. The opening ( has been
+// consumed. If first is not nil, it is the first key and the current
+// token is the colon after it.
+func (p *parser) parenLit(pos Pos, first Expr) *CompositeLit {
+	x := new(CompositeLit)
+	x.pos = pos
+	x.Form = ParenLit
+	elem := func(e Expr) {
+		if p.tok == _Colon {
+			l := new(KeyValueExpr)
+			l.pos = p.pos()
+			p.next()
+			l.Key = e
+			l.Value = p.expr()
+			e = l
+			x.NKeys++
+		}
+		x.ElemList = append(x.ElemList, e)
+	}
+	if first != nil {
+		elem(first)
+		if !p.got(_Comma) && p.tok != _Rparen {
+			p.syntaxError("in struct value; possibly missing comma or )")
+			p.advance(_Rparen, _Rbrack, _Rbrace)
+		}
+	}
+	x.Rbrace = p.list("struct value", _Comma, _Rparen, func() bool {
+		if p.tok == _DotDotDot {
+			s := new(SpreadExpr)
+			s.pos = p.pos()
+			p.next()
+			s.X = p.expr()
+			x.ElemList = append(x.ElemList, s)
+			return false
+		}
+		elem(p.expr())
+		return false
+	})
+	p.xnest--
+	return x
+}
+
+// brackTypeAhead reports whether the current [ token starts an array or
+// slice type, [N]T, [...]T or []T, rather than a Gloss list or map
+// literal: whether the matching ] is followed by a type.
+func (p *parser) brackTypeAhead() bool {
+	depth := 0
+	for i := 0; ; i++ {
+		switch p.peek(i) {
+		case _DotDotDot:
+			if i == 0 && p.peek(1) == _Rbrack {
+				return true
+			}
+		case _Lparen, _Lbrack, _Lbrace:
+			depth++
+		case _Rparen, _Rbrace:
+			depth--
+		case _Rbrack:
+			if depth == 0 {
+				switch p.peek(i + 1) {
+				case _Name, _Lbrack, _Star, _Map, _Chan, _Func, _Struct, _Interface, _Arrow:
+					return true
+				case _Lparen:
+					return i == 0 // [](T, U) but [x](y)
+				}
+				return false
+			}
+			depth--
+		case _Comma, _Colon:
+			if depth == 0 {
+				return false
+			}
+		case _EOF, _Semi:
+			return false
+		}
+	}
+}
+
+// listLit parses a Gloss list or map literal. The current token is [.
+//
+//	ListLit = "[" [ Expression { "," Expression } [ "," ] ] "]" .
+//	MapLit  = "[" ( ":" | KeyValue { "," KeyValue } [ "," ] ) "]" .
+func (p *parser) listLit() *CompositeLit {
+	x := new(CompositeLit)
+	x.pos = p.pos()
+	x.Form = ListLit
+	p.next()
+	p.xnest++
+	if p.tok == _Colon && p.peek(0) == _Rbrack {
+		// [:] is the empty map.
+		p.next()
+		x.Form = MapLit
+	}
+	x.Rbrace = p.list("list literal", _Comma, _Rbrack, func() bool {
+		e := p.expr()
+		if p.tok == _Colon {
+			l := new(KeyValueExpr)
+			l.pos = p.pos()
+			p.next()
+			l.Key = e
+			l.Value = p.expr()
+			e = l
+			x.NKeys++
+			x.Form = MapLit
+		}
+		x.ElemList = append(x.ElemList, e)
+		return false
+	})
+	p.xnest--
+	return x
+}
+
 func (p *parser) tupleExpr(pos Pos, x Expr) *TupleExpr {
 	t := new(TupleExpr)
 	t.pos = pos
@@ -3444,17 +3703,23 @@ func (p *parser) enumType() *EnumType {
 		v.Name = p.name()
 		switch p.tok {
 		case _Lparen:
+			// Name(T, ...) is a tuple variant, Name(f T, ...) a
+			// struct variant.
 			p.next()
-			v.Tuple = true
 			p.xnest++
-			for p.tok != _EOF && p.tok != _Rparen {
-				v.ElemList = append(v.ElemList, p.type_())
-				if !p.got(_Comma) {
-					break
+			list := p.paramList(nil, nil, _Rparen, false, false)
+			p.xnest--
+			if len(list) > 0 && list[0].Name != nil {
+				v.Struct = true
+				v.Paren = true
+				v.FieldList = list
+				v.TagList = make([]*BasicLit, len(list))
+			} else {
+				v.Tuple = true
+				for _, f := range list {
+					v.ElemList = append(v.ElemList, f.Type)
 				}
 			}
-			p.xnest--
-			p.want(_Rparen)
 		case _Lbrace:
 			p.next()
 			v.Struct = true
@@ -3592,7 +3857,7 @@ func (p *parser) echoOperand(pos Pos) bool {
 	case _Lparen:
 		return true
 	case _Lbrack:
-		return p.peek(0) == _Rbrack // echo []T{...}
+		return true // echo [1, 2], echo []T{...}
 	}
 	width := uint(0)
 	switch p.tok {

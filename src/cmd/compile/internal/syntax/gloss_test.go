@@ -86,6 +86,31 @@ func TestGlossExprs(t *testing.T) {
 		{`auto_cast x`, `auto_cast x`},
 		{`auto_cast -x`, `auto_cast -x`},
 
+		// constructors, lists, maps and pipelines
+		{`User(name: "a", age: 3)`, `User(name: "a", age: 3)`},
+		{`User(...u, age: 4)`, `User(...u, age: 4)`},
+		{`(name: "a", ...u)`, `(name: "a", ...u)`},
+		{`(...u, age: 4)`, `(...u, age: 4)`},
+		{`.Circle(r: 1)`, `.Circle(r: 1)`},
+		{`[1, 2, 3]`, `[1, 2, 3]`},
+		{`[]`, `[]`},
+		{`[x]`, `[x]`},
+		{`[a[0], b]`, `[a[0], b]`},
+		{`[[1], [2, 3]]`, `[[1], [2, 3]]`},
+		{`["a": 1, "b": 2]`, `["a": 1, "b": 2]`},
+		{`[:]`, `[:]`},
+		{`[]int{1}`, `[]int{1}`},
+		{`[3]int{}`, `[3]int{}`},
+		{`[...]int{1}`, `[...]int{1}`},
+		{`[n][]T{}`, `[n][]T{}`},
+		{`x |> f`, `x |> f`},
+		{`x |> f(1)`, `x |> f(1)`},
+		{`x |> f(1, _)`, `x |> f(1, _)`},
+		{`x |> f |> g(2) |> h`, `x |> f |> g(2) |> h`},
+		{`a + b |> f`, `a + b |> f`},
+		{`a |> f + 1`, `a |> f + 1`},
+		{`x |> f == y`, `x |> f == y`},
+
 		// soft keywords are ordinary names elsewhere
 		{`cast`, `cast`},
 		{`auto_cast`, `auto_cast`},
@@ -154,6 +179,11 @@ type Shape enum {
 }
 type Option[T any] enum { Some(T); None }
 type Pair enum { P(int, string,) }
+type Shape2 enum {
+	Circle(r float)
+	Rect(w, h float,)
+	Neg(Ref[Expr])
+}
 `)
 	if err != nil {
 		t.Fatal(err)
@@ -165,7 +195,8 @@ type Pair enum { P(int, string,) }
 	}
 	want := "enum {Circle{r float64}; Rect{w, h float64}; Empty}\n" +
 		"enum {Some(T); None}\n" +
-		"enum {P(int, string)}\n"
+		"enum {P(int, string)}\n" +
+		"enum {Circle(r float); Rect(w float, h float); Neg(Ref[Expr])}\n"
 	if got := b.String(); got != want {
 		t.Errorf("got\n%s\nwant\n%s", got, want)
 	}
@@ -314,5 +345,72 @@ func TestGlossTemplatesTodoEcho(t *testing.T) {
 	src := "package p\n\nfunc f() {\n\ts := `a ${x}\n   b ${y}\n  `\n}\n"
 	if got, err := FormatGloss([]byte(src)); err != nil || string(got) != src {
 		t.Errorf("FormatGloss: got %q, %v", got, err)
+	}
+}
+
+func TestGlossOdinConsts(t *testing.T) {
+	f, err := parseGloss(t, `package p
+Pi :: 3.14
+Max : int : 10
+A, B :: 1, "b"
+T : List[int] : nil
+func f() {
+	N :: 2
+	K : float : 0.5
+outer:
+	for {
+	inner: for {
+			break outer
+		}
+	}
+a: b: for {}
+	x := m[k: v]
+}
+`)
+	if err == nil {
+		t.Fatal("expected an error for m[k: v]")
+	}
+	f, err = parseGloss(t, `package p
+Pi :: 3.14
+Max : int : 10
+A, B :: 1, "b"
+func f() {
+	N :: 2
+	K : float : 0.5
+outer:
+	for {
+	inner: for {
+			if x { continue inner }
+			break outer
+		}
+	}
+a: b: for {
+		if x { goto a }
+		break b
+	}
+}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	for _, d := range f.DeclList[:3] {
+		Fprint(&b, d, LineForm)
+		b.WriteString("\n")
+	}
+	body := f.DeclList[3].(*FuncDecl).Body.List
+	for _, s := range body[:2] {
+		Fprint(&b, s, LineForm)
+		b.WriteString("\n")
+	}
+	if _, ok := body[2].(*LabeledStmt); !ok {
+		t.Errorf("outer: got %T, want *LabeledStmt", body[2])
+	}
+	if l, ok := body[3].(*LabeledStmt); !ok || l.Label.Value != "a" {
+		t.Errorf("a: b: got %T, want *LabeledStmt", body[3])
+	}
+	want := "Pi :: 3.14\nMax : int : 10\nA, B :: 1, \"b\"\nN :: 2\nK : float : 0.5\n"
+	if got := b.String(); got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
 	}
 }

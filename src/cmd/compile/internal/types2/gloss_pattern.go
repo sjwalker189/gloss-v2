@@ -250,11 +250,36 @@ func (check *Checker) pattern(e syntax.Expr, typ Type, top bool, binds *[]*Var) 
 			check.recordVariantPattern(e.Fun, ref)
 			p.kind = patVariant
 			p.index = ref.index
-			if ref.kind() != tupleVariant {
-				check.errorf(e, InvalidCall, "%s is not a tuple variant of %s", ref.name(), typ)
+			if ref.kind() == unitVariant {
+				check.errorf(e, InvalidCall, "%s is a unit variant of %s: match it without (...)", ref.name(), typ)
 				return nil
 			}
 			tup := ref.payload().Underlying().(*Struct)
+			if hasLabels(e.ArgList) {
+				// Gloss: .Rect(w: x, h: _) matches fields by name;
+				// fields not named match anything.
+				for _, arg := range e.ArgList {
+					kv, _ := arg.(*syntax.KeyValueExpr)
+					var key *syntax.Name
+					if kv != nil {
+						key, _ = kv.Key.(*syntax.Name)
+					}
+					if key == nil {
+						check.errorf(arg, InvalidLit, "mixture of field: pattern and positional patterns for %s", ref.name())
+						return nil
+					}
+					i := structFieldIndex(tup, check.pkg, key.Value)
+					if i < 0 || ref.kind() == tupleVariant {
+						check.errorf(key, MissingFieldOrMethod, "variant %s has no field %s", ref.name(), key.Value)
+						return nil
+					}
+					check.recordUse(key, tup.fields[i])
+					if sp := check.pattern(kv.Value, tup.fields[i].typ, false, binds); sp != nil {
+						p.elems = append(p.elems, patElem{i, sp})
+					}
+				}
+				return p
+			}
 			if len(e.ArgList) != len(tup.fields) {
 				check.errorf(variantPos(e.Fun), WrongArgCount, "wrong number of elements in pattern for %s: have %d, want %d", ref.name(), len(e.ArgList), len(tup.fields))
 				return nil

@@ -105,6 +105,38 @@ func (check *Checker) funcLit(x *operand, e *syntax.FuncLit) {
 }
 
 func (check *Checker) compositeLit(x *operand, e *syntax.CompositeLit, hint Type) {
+	if check.shrunk() && e.Form == syntax.BraceLit {
+		if e.Type != nil {
+			check.errorf(e, UnsupportedFeature, "Gloss has no composite literals: construct the value with %s(...), or write a list [...] or map [k: v]", syntax.String(e.Type))
+		} else {
+			check.error(e, UnsupportedFeature, "Gloss has no composite literals: write (k: v, ...) for a struct value, [...] for a list or [k: v] for a map")
+		}
+	}
+	if check.gloss() && e.Type == nil {
+		switch e.Form {
+		case syntax.ListLit, syntax.MapLit:
+			check.collectionLit(x, e, hint)
+			return
+		case syntax.ParenLit:
+			if hint == nil || check.isUnknown(hint) {
+				check.error(e, UntypedLit, "cannot infer type of struct value (no type expected by context)")
+				check.useElems(e.ElemList, false)
+				x.invalidate()
+				return
+			}
+			if u, _ := commonUnder(hint, nil); u != nil {
+				if b, ok := deref(u); ok {
+					u = b.Underlying()
+				}
+				if _, ok := u.(*Struct); !ok || !isConstructible(hint) && AsEnumType(hint) == nil {
+					check.errorf(e, IncompatibleAssign, "cannot use struct value as %s value", hint)
+					check.useElems(e.ElemList, false)
+					x.invalidate()
+					return
+				}
+			}
+		}
+	}
 	if check.gloss() && e.Type != nil {
 		if ref, handled, ok := check.variantOf(e.Type, hint); handled {
 			if ok {

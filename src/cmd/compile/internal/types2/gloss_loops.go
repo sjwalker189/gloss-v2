@@ -9,13 +9,13 @@
 //
 // becomes (with the receiver evaluated once, into a temporary)
 //
-//	t1 := make(Slice[int], 0, len(xs))
+//	t1 := make(List[int], 0, len(xs))
 //	for _, x := range xs {
 //		if x > 0 {
 //			t1 = append(t1, x)
 //		}
 //	}
-//	t2 := make(Slice[int], len(t1))
+//	t2 := make(List[int], len(t1))
 //	for i, x := range t1 {
 //		t2[i] = x * 2
 //	}
@@ -133,7 +133,7 @@ func (check *Checker) loopCallOf(call *syntax.CallExpr) *loopCall {
 	if named.Origin().obj.name == "Seq" {
 		return check.seqCallOf(call, sel, f)
 	}
-	if named.Origin().obj.name != "Slice" {
+	if named.Origin().obj.name != "ListMethods" {
 		return nil
 	}
 	nparams, ok := loopMethods[f.name]
@@ -292,7 +292,7 @@ func (check *Checker) seqCallOf(call *syntax.CallExpr, sel *syntax.SelectorExpr,
 			recv = syntax.Unparen(s.X)
 			continue
 		}
-		if s, m := check.preludeMethod(c, "Slice"); m != nil && m.name == "Iter" && len(c.ArgList) == 0 {
+		if s, m := check.preludeMethod(c, "ListMethods"); m != nil && m.name == "Iter" && len(c.ArgList) == 0 {
 			lc.seq.base, lc.seq.fromSlice = s.X, true
 			return lc
 		}

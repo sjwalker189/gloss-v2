@@ -156,6 +156,9 @@ const (
 	AndNot // &^
 	Shl    // <<
 	Shr    // >>
+
+	// precPipe (Gloss: between comparisons and additions, as in Gleam)
+	Pipe // |>
 )
 
 // Operator precedences
@@ -164,6 +167,7 @@ const (
 	precOrOr
 	precAndAnd
 	precCmp
+	precPipe
 	precAdd
 	precMul
 )

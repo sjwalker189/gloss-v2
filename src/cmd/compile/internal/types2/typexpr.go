@@ -335,6 +335,9 @@ func (check *Checker) typInternal(e0 syntax.Expr, def *TypeName) (T Type) {
 		// report error if we encountered [...]
 
 	case *syntax.SliceType:
+		if check.shrunk() {
+			check.errorf(e0, UnsupportedFeature, "Gloss has no slice types: use List[%s]", syntax.String(e.Elem))
+		}
 		typ := new(Slice)
 		typ.elem = check.varType(e.Elem)
 		return typ
@@ -384,6 +387,9 @@ func (check *Checker) typInternal(e0 syntax.Expr, def *TypeName) (T Type) {
 		return typ
 
 	case *syntax.MapType:
+		if check.shrunk() {
+			check.errorf(e0, UnsupportedFeature, "Gloss has no map types: use Map[%s, %s]", syntax.String(e.Key), syntax.String(e.Value))
+		}
 		typ := new(Map)
 		typ.key = check.varType(e.Key)
 		typ.elem = check.varType(e.Value)

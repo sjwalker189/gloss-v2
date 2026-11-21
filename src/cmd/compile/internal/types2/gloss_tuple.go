@@ -100,6 +100,11 @@ func (check *Checker) tupleTypeExpr(e *syntax.TupleType) Type {
 // its element types and the tuple has that type; otherwise each element
 // has its default type.
 func (check *Checker) tupleExpr(x *operand, e *syntax.TupleExpr, hint Type) {
+	if hint != nil && !check.isUnknown(hint) && isConstructible(hint) {
+		// Gloss: (1, 2) constructs a value of the expected struct type.
+		check.tupleConstruction(x, e, hint)
+		return
+	}
 	want := AsTupleType(hint)
 	if want != nil && len(want.fields) != len(e.ElemList) {
 		want = nil

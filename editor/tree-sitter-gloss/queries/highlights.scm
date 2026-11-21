@@ -339,3 +339,12 @@
 
 ((identifier) @constant.builtin
   (#eq? @constant.builtin "None"))
+
+(pipe_expression
+  "|>" @operator)
+
+(keyed_argument
+  label: (field_identifier) @variable.member)
+
+(constant_declaration
+  name: (identifier) @constant)

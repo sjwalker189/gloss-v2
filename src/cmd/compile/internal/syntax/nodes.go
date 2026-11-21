@@ -79,6 +79,7 @@ type (
 		NameList []*Name
 		Type     Expr // nil means no type
 		Values   Expr // nil means no values
+		Odin     bool // Gloss: NameList : Type : Values
 		decl
 	}
 
@@ -131,9 +132,20 @@ type Variant struct {
 	FieldList []*Field // struct variant fields, if Struct
 	TagList   []*BasicLit
 	Tuple     bool // Name(ElemList)
-	Struct    bool // Name{FieldList}
+	Struct    bool // Name{FieldList}, or Name(FieldList) if Paren
+	Paren     bool // Gloss: Name(f T, ...)
 	node
 }
+
+// A LitForm is the written form of a Gloss composite literal.
+type LitForm uint8
+
+const (
+	BraceLit LitForm = iota // T{...} or {...}
+	ParenLit                // (k: v, ...v): a struct value whose type is inferred
+	ListLit                 // [a, b, ...]
+	MapLit                  // [k: v, ...] or [:]
+)
 
 // Gloss: func Name = { List }
 // An explicit overload set: a call of Name calls the function in List
@@ -210,6 +222,7 @@ type (
 		ElemList []Expr
 		NKeys    int // number of elements with keys
 		Rbrace   Pos
+		Form     LitForm // Gloss: the literal's written form
 		expr
 	}
 
@@ -406,6 +419,9 @@ type (
 		Fun     Expr
 		ArgList []Expr // nil means no arguments
 		HasDots bool   // last argument is followed by ...
+		Pipe    int    // Gloss: if > 0, ArgList[Pipe-1] |> Fun(other args)
+		Bare    bool   // Gloss: x |> Fun, written without an argument list
+		Cast    bool   // Gloss: cast(Fun) x
 		expr
 	}
 

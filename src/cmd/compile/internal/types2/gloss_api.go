@@ -70,7 +70,7 @@ func IsGlossStaticMethod(f *Func) bool {
 		return false
 	}
 	switch named.Origin().obj.name {
-	case "Slice", "Map", "Seq":
+	case "ListMethods", "MapMethods", "Seq":
 		return true
 	case "Option", "Result":
 		return f.name != "String"

@@ -131,6 +131,7 @@ type Checker struct {
 	refCalls        map[*syntax.CallExpr]Type  // Gloss: r.Get() and r.Set(v) calls and the type of *r
 	calling         *syntax.CallExpr           // Gloss: the call whose function is being checked
 	refStars        map[*syntax.Operation]bool // Gloss: *T receiver types written as Ref[T]
+	constructs      []construct                // Gloss: constructions written as calls or tuples, for lowering
 	reported        bool                       // an error was reported (see variantPattern)
 	switchExprs     map[*syntax.SwitchExpr]*switchExprInfo
 	tries           map[*syntax.TryExpr]*tryInfo

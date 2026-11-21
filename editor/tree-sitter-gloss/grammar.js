@@ -53,10 +53,24 @@ module.exports = grammar(Go, {
     [$.expression_statement, $.literal_element],
     [$.for_clause],
     [$.type_parameter_declaration, $._simple_type],
+    [$._simple_type,$.labeled_statement,$.constant_declaration],
+    [$.labeled_statement,$.empty_labeled_statement,$._expression,$.constant_declaration],
+    [$._expression,$.constant_declaration],
   ]),
 
   rules: {
     _top_level_declaration: ($, original) => choice(original, $.overload_declaration),
+
+    _declaration: ($, original) => choice(original, $.constant_declaration),
+
+    // Pi :: 3.14, Max : int : 10 (Odin-style constants)
+    constant_declaration: $ => prec.dynamic(10, seq(
+      field('name', commaSep1($.identifier)),
+      ':',
+      optional(field('type', $._type)),
+      ':',
+      field('value', $.expression_list),
+    )),
 
     // func area = { areaCircle, areaRect }
     overload_declaration: $ => seq(
@@ -105,10 +119,11 @@ module.exports = grammar(Go, {
       '}',
     ),
 
+    // Circle(r float64), Num(int, string), Empty
     variant: $ => seq(
       field('name', alias($.identifier, $.variant_identifier)),
       optional(choice(
-        field('elements', seq('(', optional(seq(commaSep1($._type), optional(','))), ')')),
+        field('fields', $.parameter_list),
         field('fields', $.field_declaration_list),
       )),
     ),
@@ -157,6 +172,53 @@ module.exports = grammar(Go, {
       $.auto_cast_expression,
       $.echo_expression,
       $.todo_expression,
+      $.pipe_expression,
+      $.struct_value,
+      $.list_literal,
+      $.map_literal,
+    ),
+
+    // xs |> map(f) |> strings.Join(_, ", ")
+    pipe_expression: $ => prec.left(PREC.comparative, seq(
+      field('left', $._expression),
+      field('operator', '|>'),
+      field('right', $._expression),
+    )),
+
+    // name: "ada", in a constructor call User(name: "ada")
+    keyed_argument: $ => seq(
+      field('label', alias($.identifier, $.field_identifier)),
+      ':',
+      field('value', $._expression),
+    ),
+
+    // (name: "ada", ...u): a struct value whose type is inferred
+    struct_value: $ => seq(
+      '(',
+      choice($.keyed_argument, $.spread_element),
+      repeat(seq(',', choice($.keyed_argument, $.spread_element, $._expression))),
+      optional(','),
+      ')',
+    ),
+
+    // [1, 2, 3], []
+    list_literal: $ => prec(-1, seq(
+      '[',
+      optional(seq(commaSep1($._expression), optional(','))),
+      ']',
+    )),
+
+    // ["a": 1, "b": 2], [:]
+    map_literal: $ => seq(
+      '[',
+      choice(':', seq(commaSep1($.map_entry), optional(','))),
+      ']',
+    ),
+
+    map_entry: $ => seq(
+      field('key', $._expression),
+      ':',
+      field('value', $._expression),
     ),
 
     // `text ${expr} text`: a raw string with substitutions
@@ -333,8 +395,8 @@ module.exports = grammar(Go, {
     argument_list: $ => seq(
       '(',
       optional(seq(
-        choice($._expression, $.variadic_argument, $.spread_element),
-        repeat(seq(',', choice($._expression, $.variadic_argument, $.spread_element))),
+        choice($._expression, $.variadic_argument, $.spread_element, $.keyed_argument),
+        repeat(seq(',', choice($._expression, $.variadic_argument, $.spread_element, $.keyed_argument))),
         optional(','),
       )),
       ')',
