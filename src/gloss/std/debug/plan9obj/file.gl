@@ -1,0 +1,342 @@
+// Copyright 2014 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+/*
+Package plan9obj implements access to Plan 9 a.out object files.
+
+# Security
+
+This package is not designed to be hardened against adversarial inputs, and is
+outside the scope of https://go.dev/security/policy. In particular, only basic
+validation is done when parsing object files. As such, care should be taken when
+parsing untrusted inputs, as parsing malformed files may consume significant
+resources, or cause panics.
+*/
+package plan9obj
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"internal/saferio"
+	"io"
+	"os"
+)
+
+// A FileHeader represents a Plan 9 a.out file header.
+pub type FileHeader struct {
+	pub magic       uint32
+	pub bss         uint32
+	pub entry       uint64
+	pub ptrSize     int
+	pub loadAddress uint64
+	pub hdrSize     uint64
+}
+
+// A File represents an open Plan 9 a.out file.
+pub type File struct {
+	pub fileHeader FileHeader
+	pub sections []Ref[Section]
+	closer   io.Closer
+}
+
+// A SectionHeader represents a single Plan 9 a.out section header.
+// This structure doesn't exist on-disk, but eases navigation
+// through the object file.
+pub type SectionHeader struct {
+	pub name   string
+	pub size   uint32
+	pub offset uint32
+}
+
+// A Section represents a single section in a Plan 9 a.out file.
+pub type Section struct {
+	pub sectionHeader SectionHeader
+
+	// Embed ReaderAt for ReadAt method.
+	// Do not embed SectionReader directly
+	// to avoid having Read and Seek.
+	// If a client wants Read and Seek it must use
+	// Open() to avoid fighting over the seek offset
+	// with other clients.
+	pub readerAt io.ReaderAt
+	sr Ref[io.SectionReader]
+}
+
+pub fn (r Section) readAt(a0 []byte, a1 int64) (int, error) { return r.readerAt.readAt(a0, a1) }
+
+// Data reads and returns the contents of the Plan 9 a.out section.
+pub fn (s Ref[Section]) data() ([]byte, error) {
+	return saferio.readDataAt(s.sr, uint64(s.sectionHeader.size), 0)
+}
+
+// Open returns a new ReadSeeker reading the Plan 9 a.out section.
+pub fn (s Ref[Section]) open() io.ReadSeeker { return io.newSectionReader(s.sr, 0, 1<<63-1) }
+
+// A Symbol represents an entry in a Plan 9 a.out symbol table section.
+pub type Sym struct {
+	pub value uint64
+	pub Type  rune
+	pub name  string
+}
+
+/*
+ * Plan 9 a.out reader
+ */
+
+// formatError is returned by some operations if the data does
+// not have the correct format for an object file.
+type FormatError struct {
+	off int
+	msg string
+	val any
+}
+
+pub fn (e Ref[FormatError]) error() string {
+	msg := e.msg
+	if e.val != nil {
+		msg += fmt.sprintf(" '%v'", e.val)
+	}
+	msg += fmt.sprintf(" in record at byte %#x", e.off)
+	return msg
+}
+
+// Open opens the named file using [os.Open] and prepares it for use as a Plan 9 a.out binary.
+pub fn open(name string) (Ref[File], error) {
+	f, err := os.open(name)
+	if err != nil {
+		return nil, err
+	}
+	ff, err := newFile(f)
+	if err != nil {
+		f.close()
+		return nil, err
+	}
+	ff.closer = f
+	return ff, nil
+}
+
+// Close closes the [File].
+// If the [File] was created using [NewFile] directly instead of [Open],
+// Close has no effect.
+pub fn (f Ref[File]) close() error {
+	var err error
+	if f.closer != nil {
+		err = f.closer.close()
+		f.closer = nil
+	}
+	return err
+}
+
+fn parseMagic(magic []byte) (uint32, error) {
+	m := binary.bigEndian.uint32(magic)
+	switch m {
+	case magic386, magicAMD64, magicARM:
+		return m, nil
+	}
+	return 0, Ref(FormatError(0, "bad magic number", magic))
+}
+
+// NewFile creates a new [File] for accessing a Plan 9 binary in an underlying reader.
+// The Plan 9 binary is expected to start at position 0 in the ReaderAt.
+pub fn newFile(r io.ReaderAt) (Ref[File], error) {
+	sr := io.newSectionReader(r, 0, 1<<63-1)
+	// Read and decode Plan 9 magic
+	var magic [4]byte
+	if _, err := r.readAt(magic[:], 0); err != nil {
+		return nil, err
+	}
+	_, err := parseMagic(magic[:])
+	if err != nil {
+		return nil, err
+	}
+
+	ph := Ref(Prog())
+	if err := binary.read(sr, binary.bigEndian, ph); err != nil {
+		return nil, err
+	}
+
+	f := Ref(File(fileHeader: FileHeader(
+		magic:       ph.magic,
+		bss:         ph.bss,
+		entry:       uint64(ph.entry),
+		ptrSize:     4,
+		loadAddress: 0x1000,
+		hdrSize:     4 * 8,
+	)))
+
+	if ph.magic&magic64 != 0 {
+		if err := binary.read(sr, binary.bigEndian, &f.fileHeader.entry); err != nil {
+			return nil, err
+		}
+		f.fileHeader.ptrSize = 8
+		f.fileHeader.loadAddress = 0x200000
+		f.fileHeader.hdrSize += 8
+	}
+
+	var sects = []struct {
+		name string
+		size uint32
+	}([
+		("text", ph.text),
+		("data", ph.data),
+		("syms", ph.syms),
+		("spsz", ph.spsz),
+		("pcsz", ph.pcsz),
+	])
+
+	f.sections = make([]Ref[Section], 5)
+
+	off := uint32(f.fileHeader.hdrSize)
+
+	for i, sect := range sects {
+		s := Ref(Section())
+		s.sectionHeader = SectionHeader(
+			name:   sect.name,
+			size:   sect.size,
+			offset: off,
+		)
+		off += sect.size
+		s.sr = io.newSectionReader(r, int64(s.sectionHeader.offset), int64(s.sectionHeader.size))
+		s.readerAt = s.sr
+		f.sections[i] = s
+	}
+
+	return f, nil
+}
+
+fn walksymtab(data []byte, ptrsz int, fn_ fn(SymImpl) error) error {
+	var order binary.ByteOrder = binary.bigEndian
+	var s SymImpl
+	p := data
+	for len(p) >= 4 {
+		// Symbol type, value.
+		if len(p) < ptrsz {
+			return Ref(FormatError(len(data), "unexpected EOF", nil))
+		}
+		// fixed-width value
+		if ptrsz == 8 {
+			s.value = order.uint64(p[0:8])
+			p = p[8:]
+		} else {
+			s.value = uint64(order.uint32(p[0:4]))
+			p = p[4:]
+		}
+
+		if len(p) < 1 {
+			return Ref(FormatError(len(data), "unexpected EOF", nil))
+		}
+		typ := p[0] & 0x7F
+		s.typ = typ
+		p = p[1:]
+
+		// Name.
+		var i int
+		var nnul int
+		for i = 0; i < len(p); i++ {
+			if p[i] == 0 {
+				nnul = 1
+				break
+			}
+		}
+		switch typ {
+		case 'z', 'Z':
+			p = p[i+nnul:]
+			for i = 0; i+2 <= len(p); i += 2 {
+				if p[i] == 0 && p[i+1] == 0 {
+					nnul = 2
+					break
+				}
+			}
+		}
+		if len(p) < i+nnul {
+			return Ref(FormatError(len(data), "unexpected EOF", nil))
+		}
+		s.name = p[0:i]
+		i += nnul
+		p = p[i:]
+
+		fn_(s)
+	}
+	return nil
+}
+
+// newTable decodes the Go symbol table in data,
+// returning an in-memory representation.
+fn newTable(symtab []byte, ptrsz int) ([]Sym, error) {
+	var n int
+	err := walksymtab(symtab, ptrsz, fn(s SymImpl) error {
+		n++
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	fname := make(map[uint16]string)
+	syms := make([]Sym, 0, n)
+	err = walksymtab(symtab, ptrsz, fn(s SymImpl) error {
+		n := len(syms)
+		syms = syms[0 : n+1]
+		ts := &syms[n]
+		ts.Type = rune(s.typ)
+		ts.value = s.value
+		switch s.typ {
+		default:
+			ts.name = string(s.name)
+		case 'z', 'Z':
+			for i := 0; i < len(s.name); i += 2 {
+				eltIdx := binary.bigEndian.uint16(s.name[i : i+2])
+				elt, ok := fname[eltIdx]
+				if !ok {
+					return Ref(FormatError(-1, "bad filename code", eltIdx))
+				}
+				if n := len(ts.name); n > 0 && ts.name[n-1] != '/' {
+					ts.name += "/"
+				}
+				ts.name += elt
+			}
+		}
+		switch s.typ {
+		case 'f':
+			fname[uint16(s.value)] = ts.name
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return syms, nil
+}
+
+// ErrNoSymbols is returned by [File.Symbols] if there is no such section
+// in the File.
+pub var errNoSymbols = errors.new("no symbol section")
+
+// Symbols returns the symbol table for f.
+pub fn (f Ref[File]) symbols() ([]Sym, error) {
+	symtabSection := f.section("syms")
+	if symtabSection == nil {
+		return nil, errNoSymbols
+	}
+
+	symtab, err := symtabSection.data()
+	if err != nil {
+		return nil, errors.new("cannot load symbol section")
+	}
+
+	return newTable(symtab, f.fileHeader.ptrSize)
+}
+
+// Section returns a section with the given name, or nil if no such
+// section exists.
+pub fn (f Ref[File]) section(name string) Ref[Section] {
+	for _, s := range f.sections {
+		if s.sectionHeader.name == name {
+			return s
+		}
+	}
+	return nil
+}

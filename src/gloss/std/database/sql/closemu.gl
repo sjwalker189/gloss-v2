@@ -1,0 +1,116 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql
+
+import (
+	"sync"
+	"sync/atomic"
+)
+
+// A closingMutex is an RWMutex for synchronizing close.
+// Unlike a sync.RWMutex, RLock takes priority over Lock.
+// Reads can starve out close, but reads are safely reentrant.
+type ClosingMutex struct {
+	// state is 2*readers+writerWaiting.
+	//   0 is unlocked
+	//   1 is unlocked and a writer needs to wake
+	//   >0 is read-locked
+	//   <0 is write-locked
+	state atomic.Int64
+	mu    sync.Mutex
+	read  Ref[sync.Cond]
+	write Ref[sync.Cond]
+}
+
+pub fn (m Ref[ClosingMutex]) rLock() {
+	if m.tryRLock() {
+		return
+	}
+
+	// Wait for writer.
+	m.mu.lock()
+	defer m.mu.unlock()
+	for {
+		if m.tryRLock() {
+			return
+		}
+		m.init()
+		m.read.wait()
+	}
+}
+
+pub fn (m Ref[ClosingMutex]) rUnlock() {
+	for {
+		x := m.state.load()
+		if x < 2 {
+			panic("runlock of un-rlocked mutex")
+		}
+		if m.state.compareAndSwap(x, x-2) {
+			if x-2 == 1 {
+				// We were the last reader, and a writer is waiting.
+				// The lock makes sure the writer sees the broadcast.
+				m.mu.lock()
+				defer m.mu.unlock()
+				m.write.broadcast()
+			}
+			return
+		}
+	}
+}
+
+pub fn (m Ref[ClosingMutex]) lock() {
+	m.mu.lock()
+	defer m.mu.unlock()
+	for {
+		x := m.state.load()
+		if (x == 0 || x == 1) && m.state.compareAndSwap(x, -1) {
+			return
+		}
+		// Set writer waiting bit and sleep.
+		if x&1 == 0 && !m.state.compareAndSwap(x, x|1) {
+			continue
+		}
+		m.init()
+		m.write.wait()
+	}
+}
+
+pub fn (m Ref[ClosingMutex]) unlock() {
+	m.mu.lock()
+	defer m.mu.unlock()
+	if !m.state.compareAndSwap(-1, 0) {
+		panic("unlock of unlocked mutex")
+	}
+	if m.read != nil {
+		m.read.broadcast()
+		m.write.broadcast()
+	}
+}
+
+pub fn (m Ref[ClosingMutex]) tryRLock() bool {
+	for {
+		x := m.state.load()
+		// Fail if the mutex is write locked (x < 0)
+		// or unlocked with a writer waiting (x == 1).
+		//
+		// If the mutex is read-locked (x > 1), try to add a reader
+		// even if this starves out a waiting writer.
+		if x < 0 || x == 1 {
+			return false
+		}
+		if m.state.compareAndSwap(x, x+2) {
+			return true
+		}
+	}
+}
+
+fn (m Ref[ClosingMutex]) init() {
+	// Lazily create the read/write Conds.
+	// In the common, uncontended case, we'll never need them.
+	if m.read == nil {
+		m.read = sync.newCond(&m.mu)
+		m.write = sync.newCond(&m.mu)
+	}
+}

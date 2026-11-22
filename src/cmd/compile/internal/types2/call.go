@@ -264,6 +264,19 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 			}
 			return expression
 		}
+		if len(call.ArgList) == 0 && check.gloss() && !call.Cast && isTypeParam(T) {
+			// Gloss: T() is the zero value of the type parameter T,
+			// lowered to T(*new(T)).
+			if check.zeros == nil {
+				check.zeros = make(map[*syntax.CallExpr]Type)
+			}
+			check.zeros[call] = T
+			x.mode_ = value
+			x.typ_ = T
+			x.expr = call
+			check.recordTypeAndValue(call, value, T, nil)
+			return conversion
+		}
 		if len(call.ArgList) == 0 && check.gloss() && !call.Cast {
 			switch T.Underlying().(type) {
 			case *Slice, *Map, *Pointer, *Chan, *Signature, *Interface:

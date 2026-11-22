@@ -250,16 +250,21 @@ func (x *fixer) end(n syntax.Node) int {
 					e = o
 				}
 			}
+			if c, ok := m.(*syntax.CallExpr); ok && len(c.ArgList) == 0 {
+				// f() ends at f (syntax.EndPos): include the ().
+				lp := x.end(c.Fun)
+				for lp < len(x.src) && (x.src[lp] == ' ' || x.src[lp] == '\t') {
+					lp++
+				}
+				if lp < len(x.src) && x.src[lp] == '(' {
+					if rp, ok := x.match[lp]; ok && rp+1 > e {
+						e = rp + 1
+					}
+				}
+			}
 		}
 		return true
 	})
-	// A statement that is only a keyword (return, break) ends where it
-	// starts (syntax.EndPos): include the keyword.
-	if e == start {
-		for e < len(x.src) && (x.src[e] == '_' || 'a' <= x.src[e] && x.src[e] <= 'z' || 'A' <= x.src[e] && x.src[e] <= 'Z') {
-			e++
-		}
-	}
 	// An empty struct{} or interface{} ends at its keyword (syntax.EndPos):
 	// include its braces.
 	for _, kw := range []string{"struct", "interface"} {
@@ -273,6 +278,13 @@ func (x *fixer) end(n syntax.Node) int {
 					e = m + 1
 				}
 			}
+		}
+	}
+	// A statement that is only a keyword (return, break) ends where it
+	// starts (syntax.EndPos): include the keyword.
+	if e == start {
+		for e < len(x.src) && (x.src[e] == '_' || 'a' <= x.src[e] && x.src[e] <= 'z' || 'A' <= x.src[e] && x.src[e] <= 'Z') {
+			e++
 		}
 	}
 	// Include the closing brackets of brackets opened inside n.

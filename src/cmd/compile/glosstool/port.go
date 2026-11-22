@@ -294,6 +294,7 @@ func (p *porter) shadowed(n *syntax.Name, c string, obj types2.Object) bool {
 var glossPredeclared = map[string]bool{
 	"float": true, "inspect": true, "echo": true, "todo": true, "clone": true, "cmp": true,
 	"some": true, "none": true, "ok": true, "err": true,
+	"trace": true, "assert": true, // the type checker's test builtins
 }
 
 func (p *porter) note(pos syntax.Pos, format string, args ...any) {
@@ -634,6 +635,9 @@ func (p *porter) port(f *portFile) ([]byte, error) {
 	src, err = fixSourceMode(f.name, src, &packageInfo{variants: map[string][]string{}, types: map[string]syntax.Expr{}}, true)
 	if err != nil {
 		return nil, fmt.Errorf("fix: %v", err)
+	}
+	if os.Getenv("GLOSSPORTDEBUG") != "" {
+		fmt.Fprintf(os.Stderr, "---- %s after fix:\n%s", f.name, src)
 	}
 	src, err = fixTourSource(f.name, src)
 	if err != nil {
@@ -1487,6 +1491,9 @@ func (p *porter) compatCall(x *fixer, sel *syntax.SelectorExpr) bool {
 
 // zeroText returns Gloss source for the zero value of t.
 func (p *porter) zeroText(t types2.Type) string {
+	if _, isParam := t.(*types2.TypeParam); isParam {
+		return p.typeText(t) + "()"
+	}
 	switch u := t.Underlying().(type) {
 	case *types2.Basic:
 		if _, named := t.(*types2.Named); !named {

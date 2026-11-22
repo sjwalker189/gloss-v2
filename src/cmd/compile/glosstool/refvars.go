@@ -162,7 +162,7 @@ func (p *porter) refVarsIn(x *fixer, recv *syntax.Field, ftype *syntax.FuncType,
 								parent = stack[len(stack)-1]
 							}
 							switch parent := parent.(type) {
-							case *syntax.BlockStmt, *syntax.CaseClause:
+							case *syntax.BlockStmt, *syntax.CaseClause, *syntax.CommClause:
 								if !list {
 									locals[v].decl = n
 								} else {

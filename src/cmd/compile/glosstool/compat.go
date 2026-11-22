@@ -82,6 +82,7 @@ func init() {
 	compatTable["strconv.Unquote"] = compatEntry{helper: "strconvUnquote", text: "fn %s(s string) (string, error) {\n\tif Some(u) := strconv.unquote(s) {\n\t\treturn u, nil\n\t}\n\treturn \"\", errors.new(\"invalid syntax\")\n}"}
 	compatTable["strconv.ErrRange"] = compatEntry{sys: "strconvErrRange"}
 	compatTable["strconv.ErrSyntax"] = compatEntry{sys: "strconvErrSyntax"}
+	compatTable["errors.AsType"] = compatEntry{helper: "errorsAsType", text: "fn %s[E error](err error) (E, bool) {\n\tif Some(e) := errors.as[E](err) {\n\t\treturn e, true\n\t}\n\tvar zero E\n\treturn zero, false\n}"}
 	compatTable["errors.Unwrap"] = compatEntry{helper: "errorsUnwrap", text: "fn %s(err error) error {\n\tif Some(e) := errors.unwrap(err) {\n\t\treturn e\n\t}\n\treturn nil\n}"}
 	compatTable["strconv.UnquoteChar"] = compatEntry{helper: "strconvUnquoteChar", text: "fn %s(s string, quote byte) (rune, bool, string, error) {\n\tif Some(r) := strconv.unquoteChar(s, quote) {\n\t\tvalue, multibyte, tail := r\n\t\treturn value, multibyte, tail, nil\n\t}\n\treturn 0, false, \"\", errors.new(\"invalid syntax\")\n}"}
 	compatTable["strconv.QuotedPrefix"] = compatEntry{helper: "strconvQuotedPrefix", text: "fn %s(s string) (string, error) {\n\tif Some(q) := strconv.quotedPrefix(s) {\n\t\treturn q, nil\n\t}\n\treturn \"\", errors.new(\"invalid syntax\")\n}"}

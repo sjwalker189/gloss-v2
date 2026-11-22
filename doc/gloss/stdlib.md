@@ -211,6 +211,9 @@ Ports go bottom up, each wave using only the ones before it.
 | `text/template` | done: as Go's; complex constants become Go values through `gloss/sys`; executes like Go's on differential tests |
 | `html/template` | done: as Go's; escapes like Go's in every context on differential tests |
 | `go/token`, `go/scanner`, `go/ast`, `go/parser`, `go/printer`, `go/format`, `go/constant`, `go/doc`, `go/doc/comment`, `go/version`, `go/build/constraint` | done: as Go's; `format.source` formats Go's own sources exactly as Go's does; the rest identical on differential tests |
+| `debug/dwarf`, `debug/elf`, `debug/macho`, `debug/pe`, `debug/plan9obj`, `debug/gosym`, `debug/buildinfo` | done: as Go's; read Go's test binaries and the test executable identically |
+| `database/sql`, `database/sql/driver` | done: as Go's (`strconv.NumError` has `unwrap()` for Go's `Err`); a Gloss driver works through it |
+| `testing/fstest`, `testing/iotest`, `testing/quick`, `log/syslog`, `time/tzdata` | done: as Go's (`quick` makes complex values through `gloss/sys`) |
 | `path/filepath`, `expvar` | done: as Go's; identical to Go on differential tests |
 | `log/slog`, `log/slog/internal`, `log/slog/internal/buffer` | done: as Go's; the text and JSON handlers write what Go's do |
 | `encoding/xml` | done: as Go's; marshals, unmarshals and tokenizes like Go's |

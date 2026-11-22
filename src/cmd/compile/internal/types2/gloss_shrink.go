@@ -329,8 +329,20 @@ func (check *Checker) lowerRefs() {
 		c.Fun = name
 		c.ArgList = []syntax.Expr{sel.X, c.ArgList[0]}
 	}
+	for c, T := range check.zeros {
+		l := &lowerer{check, c.Pos()}
+		nw := l.builtinCall("new", makeSig(NewPointer(T), T), NewPointer(T), false, l.typeExpr(T))
+		deref := new(syntax.Operation)
+		deref.SetPos(c.Pos())
+		deref.Op = syntax.Mul
+		deref.X = nw
+		check.recordTypeAndValue(deref, variable, T, nil)
+		c.Fun = l.typeExpr(T)
+		c.ArgList = []syntax.Expr{deref}
+	}
 	check.refs = nil
 	check.refCalls = nil
+	check.zeros = nil
 }
 
 // ----------------------------------------------------------------------------

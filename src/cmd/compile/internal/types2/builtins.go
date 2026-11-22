@@ -791,6 +791,15 @@ func (check *Checker) builtin(x *operand, call *syntax.CallExpr, id builtinId) (
 		base := derefStructPtr(x.typ())
 		sel := selx.Sel.Value
 		obj, index, indirect := lookupFieldOrMethod(base, false, check.pkg, sel, false)
+		if obj == nil && check.gloss() {
+			// Gloss: the field of a pub type is declared capitalized.
+			for _, c := range glossGoNames(sel) {
+				if obj, index, indirect = lookupFieldOrMethod(base, false, check.pkg, c, false); obj != nil {
+					sel, selx.Sel.Value = c, c
+					break
+				}
+			}
+		}
 		switch obj.(type) {
 		case nil:
 			check.errorf(x, MissingFieldOrMethod, invalidArg+"%s has no single field %s", base, sel)

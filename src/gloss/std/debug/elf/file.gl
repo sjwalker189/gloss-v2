@@ -1,0 +1,1896 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+/*
+Package elf implements access to ELF object files.
+
+# Security
+
+This package is not designed to be hardened against adversarial inputs, and is
+outside the scope of https://go.dev/security/policy. In particular, only basic
+validation is done when parsing object files. As such, care should be taken when
+parsing untrusted inputs, as parsing malformed files may consume significant
+resources, or cause panics.
+*/
+package elf
+
+import "gloss/sys"
+
+import (
+	"bytes"
+	"compress/zlib"
+	"debug/dwarf"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"internal/saferio"
+	"internal/zstd"
+	"io"
+	"math"
+	"os"
+	"strings"
+	"unsafe"
+)
+
+// TODO: error reporting detail
+
+/*
+ * Internal ELF representation
+ */
+
+// A FileHeader represents an ELF file header.
+pub type FileHeader struct {
+	pub class      Class
+	pub data       Data
+	pub version    Version
+	pub OSABI      OSABI
+	pub ABIVersion uint8
+	pub byteOrder  binary.ByteOrder
+	pub Type       Type
+	pub machine    Machine
+	pub entry      uint64
+}
+
+// A File represents an open ELF file.
+pub type File struct {
+	pub fileHeader FileHeader
+	pub sections    []Ref[Section]
+	pub progs       []Ref[Prog]
+	closer      io.Closer
+	dynVers     []DynamicVersion
+	dynVerNeeds []DynamicVersionNeed
+	gnuVersym   []byte
+}
+
+// A SectionHeader represents a single ELF section header.
+pub type SectionHeader struct {
+	pub name      string
+	pub Type      SectionType
+	pub flags     SectionFlag
+	pub addr      uint64
+	pub offset    uint64
+	pub size      uint64
+	pub link      uint32
+	pub info      uint32
+	pub addralign uint64
+	pub entsize   uint64
+
+	// FileSize is the size of this section in the file in bytes.
+	// If a section is compressed, FileSize is the size of the
+	// compressed data, while Size (above) is the size of the
+	// uncompressed data.
+	pub fileSize uint64
+}
+
+// A Section represents a single section in an ELF file.
+pub type Section struct {
+	pub sectionHeader SectionHeader
+
+	// Embed ReaderAt for ReadAt method.
+	// Do not embed SectionReader directly
+	// to avoid having Read and Seek.
+	// If a client wants Read and Seek it must use
+	// Open() to avoid fighting over the seek offset
+	// with other clients.
+	//
+	// ReaderAt may be nil if the section is not easily available
+	// in a random-access form. For example, a compressed section
+	// may have a nil ReaderAt.
+	pub readerAt io.ReaderAt
+	sr Ref[io.SectionReader]
+
+	compressionType   CompressionType
+	compressionOffset int64
+}
+
+pub fn (r Section) readAt(a0 []byte, a1 int64) (int, error) { return r.readerAt.readAt(a0, a1) }
+
+// Data reads and returns the contents of the ELF section.
+// Even if the section is stored compressed in the ELF file,
+// Data returns uncompressed data.
+//
+// For an [SHT_NOBITS] section, Data always returns a non-nil error.
+pub fn (s Ref[Section]) data() ([]byte, error) {
+	return saferio.readData(s.open(), s.sectionHeader.size)
+}
+
+// stringTable reads and returns the string table given by the
+// specified link value.
+fn (f Ref[File]) stringTable(link uint32) ([]byte, error) {
+	if link <= 0 || link >= uint32(len(f.sections)) {
+		return nil, errors.new("section has invalid string table link")
+	}
+	return f.sections[link].data()
+}
+
+// Open returns a new ReadSeeker reading the ELF section.
+// Even if the section is stored compressed in the ELF file,
+// the ReadSeeker reads uncompressed data.
+//
+// For an [SHT_NOBITS] section, all calls to the opened reader
+// will return a non-nil error.
+pub fn (s Ref[Section]) open() io.ReadSeeker {
+	if s.sectionHeader.Type == SHT_NOBITS {
+		return io.newSectionReader(Ref(NobitsSectionReader()), 0, int64(s.sectionHeader.size))
+	}
+
+	var zrd fn(io.Reader) (io.ReadCloser, error)
+	if s.sectionHeader.flags&SHF_COMPRESSED == 0 {
+
+		if !strings.hasPrefix(s.sectionHeader.name, ".zdebug") {
+			return io.newSectionReader(s.sr, 0, 1<<63-1)
+		}
+
+		b := make([]byte, 12)
+		n, _ := s.sr.readAt(b, 0)
+		if n != 12 || string(b[:4]) != "ZLIB" {
+			return io.newSectionReader(s.sr, 0, 1<<63-1)
+		}
+
+		s.compressionOffset = 12
+		s.compressionType = COMPRESS_ZLIB
+		s.sectionHeader.size = binary.bigEndian.uint64(b[4:12])
+		zrd = zlib.newReader
+
+	} else if s.sectionHeader.flags&SHF_ALLOC != 0 {
+		return ErrorReader(Ref(FormatError(int64(s.sectionHeader.offset),
+			"SHF_COMPRESSED applies only to non-allocable sections", s.compressionType)))
+	}
+
+	switch s.compressionType {
+	case COMPRESS_ZLIB:
+		zrd = zlib.newReader
+	case COMPRESS_ZSTD:
+		zrd = fn(r io.Reader) (io.ReadCloser, error) {
+			return io.nopCloser(zstd.newReader(r)), nil
+		}
+	}
+
+	if zrd == nil {
+		return ErrorReader(Ref(FormatError(int64(s.sectionHeader.offset), "unknown compression type", s.compressionType)))
+	}
+
+	return Ref(ReadSeekerFromReader(
+		reset: fn() (io.Reader, error) {
+			fr := io.newSectionReader(s.sr, s.compressionOffset, int64(s.sectionHeader.fileSize)-s.compressionOffset)
+			return zrd(fr)
+		},
+		size: int64(s.sectionHeader.size),
+	))
+}
+
+// A ProgHeader represents a single ELF program header.
+pub type ProgHeader struct {
+	pub Type   ProgType
+	pub flags  ProgFlag
+	pub off    uint64
+	pub vaddr  uint64
+	pub paddr  uint64
+	pub filesz uint64
+	pub memsz  uint64
+	pub align  uint64
+}
+
+// A Prog represents a single ELF program header in an ELF binary.
+pub type Prog struct {
+	pub progHeader ProgHeader
+
+	// Embed ReaderAt for ReadAt method.
+	// Do not embed SectionReader directly
+	// to avoid having Read and Seek.
+	// If a client wants Read and Seek it must use
+	// Open() to avoid fighting over the seek offset
+	// with other clients.
+	pub readerAt io.ReaderAt
+	sr Ref[io.SectionReader]
+}
+
+pub fn (r Prog) readAt(a0 []byte, a1 int64) (int, error) { return r.readerAt.readAt(a0, a1) }
+
+// Open returns a new ReadSeeker reading the ELF program body.
+pub fn (p Ref[Prog]) open() io.ReadSeeker { return io.newSectionReader(p.sr, 0, 1<<63-1) }
+
+// A Symbol represents an entry in an ELF symbol table section.
+pub type Symbol struct {
+	pub name        string
+	pub info, other byte
+
+	// HasVersion reports whether the symbol has any version information.
+	// This will only be true for the dynamic symbol table.
+	pub hasVersion bool
+	// VersionIndex is the symbol's version index.
+	// Use the methods of the [VersionIndex] type to access it.
+	// This field is only meaningful if HasVersion is true.
+	pub versionIndex VersionIndex
+
+	pub section     SectionIndex
+	pub value, size uint64
+
+	// These fields are present only for the dynamic symbol table.
+	pub version string
+	pub library string
+}
+
+/*
+ * ELF reader
+ */
+
+pub type FormatError struct {
+	off int64
+	msg string
+	val any
+}
+
+pub fn (e Ref[FormatError]) error() string {
+	msg := e.msg
+	if e.val != nil {
+		msg += fmt.sprintf(" '%v' ", e.val)
+	}
+	msg += fmt.sprintf("in record at byte %#x", e.off)
+	return msg
+}
+
+// Open opens the named file using [os.Open] and prepares it for use as an ELF binary.
+pub fn open(name string) (Ref[File], error) {
+	f, err := os.open(name)
+	if err != nil {
+		return nil, err
+	}
+	ff, err := newFile(f)
+	if err != nil {
+		f.close()
+		return nil, err
+	}
+	ff.closer = f
+	return ff, nil
+}
+
+// Close closes the [File].
+// If the [File] was created using [NewFile] directly instead of [Open],
+// Close has no effect.
+pub fn (f Ref[File]) close() error {
+	var err error
+	if f.closer != nil {
+		err = f.closer.close()
+		f.closer = nil
+	}
+	return err
+}
+
+// SectionByType returns the first section in f with the
+// given type, or nil if there is no such section.
+pub fn (f Ref[File]) sectionByType(typ SectionType) Ref[Section] {
+	for _, s := range f.sections {
+		if s.sectionHeader.Type == typ {
+			return s
+		}
+	}
+	return nil
+}
+
+// NewFile creates a new [File] for accessing an ELF binary in an underlying reader.
+// The ELF binary is expected to start at position 0 in the ReaderAt.
+pub fn newFile(r io.ReaderAt) (Ref[File], error) {
+	sr := io.newSectionReader(r, 0, 1<<63-1)
+	// Read and decode ELF identifier
+	var ident [16]uint8
+	if _, err := r.readAt(ident[0:], 0); err != nil {
+		return nil, Ref(FormatError(0, "cannot read ELF identifier", err))
+	}
+	if ident[0] != '\x7f' || ident[1] != 'E' || ident[2] != 'L' || ident[3] != 'F' {
+		return nil, Ref(FormatError(0, "bad magic number", ident[0:4]))
+	}
+
+	f := Ref(File())
+	f.fileHeader.class = Class(ident[EI_CLASS])
+	switch f.fileHeader.class {
+	case ELFCLASS32:
+	case ELFCLASS64:
+		// ok
+	default:
+		return nil, Ref(FormatError(0, "unknown ELF class", f.fileHeader.class))
+	}
+
+	f.fileHeader.data = Data(ident[EI_DATA])
+	var bo binary.ByteOrder
+	switch f.fileHeader.data {
+	case ELFDATA2LSB:
+		bo = binary.littleEndian
+	case ELFDATA2MSB:
+		bo = binary.bigEndian
+	default:
+		return nil, Ref(FormatError(0, "unknown ELF data encoding", f.fileHeader.data))
+	}
+	f.fileHeader.byteOrder = bo
+
+	f.fileHeader.version = Version(ident[EI_VERSION])
+	if f.fileHeader.version != EV_CURRENT {
+		return nil, Ref(FormatError(0, "unknown ELF version", f.fileHeader.version))
+	}
+
+	f.fileHeader.OSABI = OSABI(ident[EI_OSABI])
+	f.fileHeader.ABIVersion = ident[EI_ABIVERSION]
+
+	// Read ELF file header
+	var phoff int64
+	var phentsize, phnum int
+	var shoff int64
+	var shentsize, shnum, shstrndx int
+	switch f.fileHeader.class {
+	case ELFCLASS32:
+		var hdr Header32
+		data := make([]byte, unsafe.Sizeof(hdr))
+		if _, err := sr.readAt(data, 0); err != nil {
+			return nil, err
+		}
+		f.fileHeader.Type = Type(bo.uint16(data[unsafe.Offsetof(hdr.Type):]))
+		f.fileHeader.machine = Machine(bo.uint16(data[unsafe.Offsetof(hdr.machine):]))
+		f.fileHeader.entry = uint64(bo.uint32(data[unsafe.Offsetof(hdr.entry):]))
+		if v := Version(bo.uint32(data[unsafe.Offsetof(hdr.version):])); v != f.fileHeader.version {
+			return nil, Ref(FormatError(0, "mismatched ELF version", v))
+		}
+		phoff = int64(bo.uint32(data[unsafe.Offsetof(hdr.phoff):]))
+		phentsize = int(bo.uint16(data[unsafe.Offsetof(hdr.phentsize):]))
+		phnum = int(bo.uint16(data[unsafe.Offsetof(hdr.phnum):]))
+		shoff = int64(bo.uint32(data[unsafe.Offsetof(hdr.shoff):]))
+		shentsize = int(bo.uint16(data[unsafe.Offsetof(hdr.shentsize):]))
+		shnum = int(bo.uint16(data[unsafe.Offsetof(hdr.shnum):]))
+		shstrndx = int(bo.uint16(data[unsafe.Offsetof(hdr.shstrndx):]))
+	case ELFCLASS64:
+		var hdr Header64
+		data := make([]byte, unsafe.Sizeof(hdr))
+		if _, err := sr.readAt(data, 0); err != nil {
+			return nil, err
+		}
+		f.fileHeader.Type = Type(bo.uint16(data[unsafe.Offsetof(hdr.Type):]))
+		f.fileHeader.machine = Machine(bo.uint16(data[unsafe.Offsetof(hdr.machine):]))
+		f.fileHeader.entry = bo.uint64(data[unsafe.Offsetof(hdr.entry):])
+		if v := Version(bo.uint32(data[unsafe.Offsetof(hdr.version):])); v != f.fileHeader.version {
+			return nil, Ref(FormatError(0, "mismatched ELF version", v))
+		}
+		phoff = int64(bo.uint64(data[unsafe.Offsetof(hdr.phoff):]))
+		phentsize = int(bo.uint16(data[unsafe.Offsetof(hdr.phentsize):]))
+		phnum = int(bo.uint16(data[unsafe.Offsetof(hdr.phnum):]))
+		shoff = int64(bo.uint64(data[unsafe.Offsetof(hdr.shoff):]))
+		shentsize = int(bo.uint16(data[unsafe.Offsetof(hdr.shentsize):]))
+		shnum = int(bo.uint16(data[unsafe.Offsetof(hdr.shnum):]))
+		shstrndx = int(bo.uint16(data[unsafe.Offsetof(hdr.shstrndx):]))
+	}
+
+	if shoff < 0 {
+		return nil, Ref(FormatError(0, "invalid shoff", shoff))
+	}
+	if phoff < 0 {
+		return nil, Ref(FormatError(0, "invalid phoff", phoff))
+	}
+
+	if shoff == 0 && shnum != 0 {
+		return nil, Ref(FormatError(0, "invalid ELF shnum for shoff=0", shnum))
+	}
+
+	if shnum > 0 && shstrndx >= shnum {
+		return nil, Ref(FormatError(0, "invalid ELF shstrndx", shstrndx))
+	}
+
+	var wantPhentsize, wantShentsize int
+	switch f.fileHeader.class {
+	case ELFCLASS32:
+		wantPhentsize = 8 * 4
+		wantShentsize = 10 * 4
+	case ELFCLASS64:
+		wantPhentsize = 2*4 + 6*8
+		wantShentsize = 4*4 + 6*8
+	}
+	if phnum > 0 && phentsize < wantPhentsize {
+		return nil, Ref(FormatError(0, "invalid ELF phentsize", phentsize))
+	}
+
+	// If the number of sections is greater than or equal to SHN_LORESERVE
+	// (0xff00), shnum has the value zero and the actual number of section
+	// header table entries is contained in the sh_size field of the section
+	// header at index 0.
+	//
+	// If the number of segments is greater than or equal to 0xffff,
+	// phnum has the value 0xffff, and the actual number of segments
+	// is contained in the sh_info field of the section header at
+	// index 0.
+	const pnXnum = 0xffff
+	if shoff > 0 && (shnum == 0 || phnum == pnXnum) {
+		var typ, link, info uint32
+		var size uint64
+		sr.seek(shoff, io.seekStart)
+		switch f.fileHeader.class {
+		case ELFCLASS32:
+			sh := Ref(Section32())
+			if err := binary.read(sr, bo, sh); err != nil {
+				return nil, err
+			}
+			size = uint64(sh.size)
+			typ = sh.Type
+			link = sh.link
+			info = sh.info
+		case ELFCLASS64:
+			sh := Ref(Section64())
+			if err := binary.read(sr, bo, sh); err != nil {
+				return nil, err
+			}
+			size = sh.size
+			typ = sh.Type
+			link = sh.link
+			info = sh.info
+		}
+
+		if SectionType(typ) != SHT_NULL {
+			return nil, Ref(FormatError(shoff, "invalid type of the initial section", SectionType(typ)))
+		}
+
+		if shnum == 0 {
+			if size < uint64(SHN_LORESERVE) {
+				return nil, Ref(FormatError(shoff, "invalid ELF shnum contained in sh_size", shnum))
+			}
+			shnum = int(size)
+		}
+
+		if phnum == pnXnum {
+			if info < 0xffff {
+				return nil, Ref(FormatError(shoff, "invalid ELF phnum contained in sh_info", info))
+			}
+			phnum = int(info)
+		}
+
+		// If the section name string table section index is greater than or
+		// equal to SHN_LORESERVE (0xff00), this member has the value
+		// SHN_XINDEX (0xffff) and the actual index of the section name
+		// string table section is contained in the sh_link field of the
+		// section header at index 0.
+		if shstrndx == int(SHN_XINDEX) {
+			shstrndx = int(link)
+			if shstrndx < int(SHN_LORESERVE) || shstrndx >= shnum {
+				return nil, Ref(FormatError(shoff, "invalid ELF shstrndx contained in sh_link", shstrndx))
+			}
+		}
+	}
+
+	// Read program headers
+	c := saferio.sliceCap[Ref[Prog]](uint64(phnum))
+	if c < 0 {
+		return nil, Ref(FormatError(0, "too many segments", phnum))
+	}
+	if phnum > 0 && ((1<<64)-1)/uint64(phnum) < uint64(phentsize) {
+		return nil, Ref(FormatError(0, "segment header overflow", phnum))
+	}
+	f.progs = make([]Ref[Prog], 0, c)
+	phdata, err := saferio.readDataAt(sr, uint64(phnum)*uint64(phentsize), phoff)
+	if err != nil {
+		return nil, err
+	}
+	for i := 0; i < phnum; i++ {
+		off := sys.Uintptr(i) * sys.Uintptr(phentsize)
+		p := Ref(Prog())
+		switch f.fileHeader.class {
+		case ELFCLASS32:
+			var ph Prog32
+			p.progHeader = ProgHeader(
+				Type:   ProgType(bo.uint32(phdata[off+unsafe.Offsetof(ph.Type):])),
+				flags:  ProgFlag(bo.uint32(phdata[off+unsafe.Offsetof(ph.flags):])),
+				off:    uint64(bo.uint32(phdata[off+unsafe.Offsetof(ph.off):])),
+				vaddr:  uint64(bo.uint32(phdata[off+unsafe.Offsetof(ph.vaddr):])),
+				paddr:  uint64(bo.uint32(phdata[off+unsafe.Offsetof(ph.paddr):])),
+				filesz: uint64(bo.uint32(phdata[off+unsafe.Offsetof(ph.filesz):])),
+				memsz:  uint64(bo.uint32(phdata[off+unsafe.Offsetof(ph.memsz):])),
+				align:  uint64(bo.uint32(phdata[off+unsafe.Offsetof(ph.align):])),
+			)
+		case ELFCLASS64:
+			var ph Prog64
+			p.progHeader = ProgHeader(
+				Type:   ProgType(bo.uint32(phdata[off+unsafe.Offsetof(ph.Type):])),
+				flags:  ProgFlag(bo.uint32(phdata[off+unsafe.Offsetof(ph.flags):])),
+				off:    bo.uint64(phdata[off+unsafe.Offsetof(ph.off):]),
+				vaddr:  bo.uint64(phdata[off+unsafe.Offsetof(ph.vaddr):]),
+				paddr:  bo.uint64(phdata[off+unsafe.Offsetof(ph.paddr):]),
+				filesz: bo.uint64(phdata[off+unsafe.Offsetof(ph.filesz):]),
+				memsz:  bo.uint64(phdata[off+unsafe.Offsetof(ph.memsz):]),
+				align:  bo.uint64(phdata[off+unsafe.Offsetof(ph.align):]),
+			)
+		}
+		if int64(p.progHeader.off) < 0 {
+			return nil, Ref(FormatError(phoff + int64(off), "invalid program header offset", p.progHeader.off))
+		}
+		if int64(p.progHeader.filesz) < 0 {
+			return nil, Ref(FormatError(phoff + int64(off), "invalid program header file size", p.progHeader.filesz))
+		}
+		p.sr = io.newSectionReader(r, int64(p.progHeader.off), int64(p.progHeader.filesz))
+		p.readerAt = p.sr
+		f.progs = append(f.progs, p)
+	}
+
+	if shnum > 0 && shentsize < wantShentsize {
+		return nil, Ref(FormatError(0, "invalid ELF shentsize", shentsize))
+	}
+
+	// Read section headers
+	c = saferio.sliceCap[Section](uint64(shnum))
+	if c < 0 {
+		return nil, Ref(FormatError(0, "too many sections", shnum))
+	}
+	if shnum > 0 && ((1<<64)-1)/uint64(shnum) < uint64(shentsize) {
+		return nil, Ref(FormatError(0, "section header overflow", shnum))
+	}
+	f.sections = make([]Ref[Section], 0, c)
+	names := make([]uint32, 0, c)
+	shdata, err := saferio.readDataAt(sr, uint64(shnum)*uint64(shentsize), shoff)
+	if err != nil {
+		return nil, err
+	}
+	for i := 0; i < shnum; i++ {
+		off := sys.Uintptr(i) * sys.Uintptr(shentsize)
+		s := Ref(Section())
+		switch f.fileHeader.class {
+		case ELFCLASS32:
+			var sh Section32
+			names = append(names, bo.uint32(shdata[off+unsafe.Offsetof(sh.name):]))
+			s.sectionHeader = SectionHeader(
+				Type:      SectionType(bo.uint32(shdata[off+unsafe.Offsetof(sh.Type):])),
+				flags:     SectionFlag(bo.uint32(shdata[off+unsafe.Offsetof(sh.flags):])),
+				addr:      uint64(bo.uint32(shdata[off+unsafe.Offsetof(sh.addr):])),
+				offset:    uint64(bo.uint32(shdata[off+unsafe.Offsetof(sh.off):])),
+				fileSize:  uint64(bo.uint32(shdata[off+unsafe.Offsetof(sh.size):])),
+				link:      bo.uint32(shdata[off+unsafe.Offsetof(sh.link):]),
+				info:      bo.uint32(shdata[off+unsafe.Offsetof(sh.info):]),
+				addralign: uint64(bo.uint32(shdata[off+unsafe.Offsetof(sh.addralign):])),
+				entsize:   uint64(bo.uint32(shdata[off+unsafe.Offsetof(sh.entsize):])),
+			)
+		case ELFCLASS64:
+			var sh Section64
+			names = append(names, bo.uint32(shdata[off+unsafe.Offsetof(sh.name):]))
+			s.sectionHeader = SectionHeader(
+				Type:      SectionType(bo.uint32(shdata[off+unsafe.Offsetof(sh.Type):])),
+				flags:     SectionFlag(bo.uint64(shdata[off+unsafe.Offsetof(sh.flags):])),
+				offset:    bo.uint64(shdata[off+unsafe.Offsetof(sh.off):]),
+				fileSize:  bo.uint64(shdata[off+unsafe.Offsetof(sh.size):]),
+				addr:      bo.uint64(shdata[off+unsafe.Offsetof(sh.addr):]),
+				link:      bo.uint32(shdata[off+unsafe.Offsetof(sh.link):]),
+				info:      bo.uint32(shdata[off+unsafe.Offsetof(sh.info):]),
+				addralign: bo.uint64(shdata[off+unsafe.Offsetof(sh.addralign):]),
+				entsize:   bo.uint64(shdata[off+unsafe.Offsetof(sh.entsize):]),
+			)
+		}
+		if int64(s.sectionHeader.offset) < 0 {
+			return nil, Ref(FormatError(shoff + int64(off), "invalid section offset", int64(s.sectionHeader.offset)))
+		}
+		if int64(s.sectionHeader.fileSize) < 0 {
+			return nil, Ref(FormatError(shoff + int64(off), "invalid section size", int64(s.sectionHeader.fileSize)))
+		}
+		s.sr = io.newSectionReader(r, int64(s.sectionHeader.offset), int64(s.sectionHeader.fileSize))
+
+		if s.sectionHeader.flags&SHF_COMPRESSED == 0 {
+			s.readerAt = s.sr
+			s.sectionHeader.size = s.sectionHeader.fileSize
+		} else {
+			// Read the compression header.
+			switch f.fileHeader.class {
+			case ELFCLASS32:
+				var ch Chdr32
+				chdata := make([]byte, unsafe.Sizeof(ch))
+				if _, err := s.sr.readAt(chdata, 0); err != nil {
+					return nil, err
+				}
+				s.compressionType = CompressionType(bo.uint32(chdata[unsafe.Offsetof(ch.Type):]))
+				s.sectionHeader.size = uint64(bo.uint32(chdata[unsafe.Offsetof(ch.size):]))
+				s.sectionHeader.addralign = uint64(bo.uint32(chdata[unsafe.Offsetof(ch.addralign):]))
+				s.compressionOffset = int64(unsafe.Sizeof(ch))
+			case ELFCLASS64:
+				var ch Chdr64
+				chdata := make([]byte, unsafe.Sizeof(ch))
+				if _, err := s.sr.readAt(chdata, 0); err != nil {
+					return nil, err
+				}
+				s.compressionType = CompressionType(bo.uint32(chdata[unsafe.Offsetof(ch.Type):]))
+				s.sectionHeader.size = bo.uint64(chdata[unsafe.Offsetof(ch.size):])
+				s.sectionHeader.addralign = bo.uint64(chdata[unsafe.Offsetof(ch.addralign):])
+				s.compressionOffset = int64(unsafe.Sizeof(ch))
+			}
+		}
+
+		f.sections = append(f.sections, s)
+	}
+
+	if len(f.sections) == 0 {
+		return f, nil
+	}
+
+	// Load section header string table.
+	if shstrndx == 0 {
+		// If the file has no section name string table,
+		// shstrndx holds the value SHN_UNDEF (0).
+		return f, nil
+	}
+	shstr := f.sections[shstrndx]
+	if shstr.sectionHeader.Type != SHT_STRTAB {
+		return nil, Ref(FormatError(shoff + int64(shstrndx*shentsize), "invalid ELF section name string table type", shstr.sectionHeader.Type))
+	}
+	shstrtab, err := shstr.data()
+	if err != nil {
+		return nil, err
+	}
+	for i, s := range f.sections {
+		var ok bool
+		s.sectionHeader.name, ok = getString(shstrtab, int(names[i]))
+		if !ok {
+			return nil, Ref(FormatError(shoff + int64(i*shentsize), "bad section name index", names[i]))
+		}
+	}
+
+	return f, nil
+}
+
+// getSymbols returns a slice of Symbols from parsing the symbol table
+// with the given type, along with the associated string table.
+fn (f Ref[File]) getSymbols(typ SectionType) ([]Symbol, []byte, error) {
+	switch f.fileHeader.class {
+	case ELFCLASS64:
+		return f.getSymbols64(typ)
+
+	case ELFCLASS32:
+		return f.getSymbols32(typ)
+	}
+
+	return nil, nil, errors.new("not implemented")
+}
+
+// ErrNoSymbols is returned by [File.Symbols] and [File.DynamicSymbols]
+// if there is no such section in the File.
+pub var errNoSymbols = errors.new("no symbol section")
+
+fn (f Ref[File]) getSymbols32(typ SectionType) ([]Symbol, []byte, error) {
+	symtabSection := f.sectionByType(typ)
+	if symtabSection == nil {
+		return nil, nil, errNoSymbols
+	}
+
+	data, err := symtabSection.data()
+	if err != nil {
+		return nil, nil, fmt.errorf("cannot load symbol section: %w", err)
+	}
+	if len(data) == 0 {
+		return nil, nil, errNoSymbols
+	}
+	if len(data)%sym32Size != 0 {
+		return nil, nil, errors.new("length of symbol section is not a multiple of SymSize")
+	}
+
+	strdata, err := f.stringTable(symtabSection.sectionHeader.link)
+	if err != nil {
+		return nil, nil, fmt.errorf("cannot load string table section: %w", err)
+	}
+
+	// The first entry is all zeros.
+	data = data[sym32Size:]
+
+	symbols := make([]Symbol, len(data)/sym32Size)
+
+	i := 0
+	var sym Sym32
+	for len(data) > 0 {
+		sym.name = f.fileHeader.byteOrder.uint32(data[0:4])
+		sym.value = f.fileHeader.byteOrder.uint32(data[4:8])
+		sym.size = f.fileHeader.byteOrder.uint32(data[8:12])
+		sym.info = data[12]
+		sym.other = data[13]
+		sym.shndx = f.fileHeader.byteOrder.uint16(data[14:16])
+		str, _ := getString(strdata, int(sym.name))
+		symbols[i].name = str
+		symbols[i].info = sym.info
+		symbols[i].other = sym.other
+		symbols[i].section = SectionIndex(sym.shndx)
+		symbols[i].value = uint64(sym.value)
+		symbols[i].size = uint64(sym.size)
+		i++
+		data = data[sym32Size:]
+	}
+
+	return symbols, strdata, nil
+}
+
+fn (f Ref[File]) getSymbols64(typ SectionType) ([]Symbol, []byte, error) {
+	symtabSection := f.sectionByType(typ)
+	if symtabSection == nil {
+		return nil, nil, errNoSymbols
+	}
+
+	data, err := symtabSection.data()
+	if err != nil {
+		return nil, nil, fmt.errorf("cannot load symbol section: %w", err)
+	}
+	if len(data) == 0 {
+		return nil, nil, errNoSymbols
+	}
+	if len(data)%sym64Size != 0 {
+		return nil, nil, errors.new("length of symbol section is not a multiple of Sym64Size")
+	}
+
+	strdata, err := f.stringTable(symtabSection.sectionHeader.link)
+	if err != nil {
+		return nil, nil, fmt.errorf("cannot load string table section: %w", err)
+	}
+
+	// The first entry is all zeros.
+	data = data[sym64Size:]
+
+	symbols := make([]Symbol, len(data)/sym64Size)
+
+	i := 0
+	var sym Sym64
+	for len(data) > 0 {
+		sym.name = f.fileHeader.byteOrder.uint32(data[0:4])
+		sym.info = data[4]
+		sym.other = data[5]
+		sym.shndx = f.fileHeader.byteOrder.uint16(data[6:8])
+		sym.value = f.fileHeader.byteOrder.uint64(data[8:16])
+		sym.size = f.fileHeader.byteOrder.uint64(data[16:24])
+		str, _ := getString(strdata, int(sym.name))
+		symbols[i].name = str
+		symbols[i].info = sym.info
+		symbols[i].other = sym.other
+		symbols[i].section = SectionIndex(sym.shndx)
+		symbols[i].value = sym.value
+		symbols[i].size = sym.size
+		i++
+		data = data[sym64Size:]
+	}
+
+	return symbols, strdata, nil
+}
+
+// getString extracts a string from an ELF string table.
+fn getString(section []byte, start int) (string, bool) {
+	if start < 0 || start >= len(section) {
+		return "", false
+	}
+
+	for end := start; end < len(section); end++ {
+		if section[end] == 0 {
+			return string(section[start:end]), true
+		}
+	}
+	return "", false
+}
+
+// Section returns a section with the given name, or nil if no such
+// section exists.
+pub fn (f Ref[File]) section(name string) Ref[Section] {
+	for _, s := range f.sections {
+		if s.sectionHeader.name == name {
+			return s
+		}
+	}
+	return nil
+}
+
+// applyRelocations applies relocations to dst. rels is a relocations section
+// in REL or RELA format.
+fn (f Ref[File]) applyRelocations(dst []byte, rels []byte) error {
+	switch {
+	case f.fileHeader.class == ELFCLASS64 && f.fileHeader.machine == EM_X86_64:
+		return f.applyRelocationsAMD64(dst, rels)
+	case f.fileHeader.class == ELFCLASS32 && f.fileHeader.machine == EM_386:
+		return f.applyRelocations386(dst, rels)
+	case f.fileHeader.class == ELFCLASS32 && f.fileHeader.machine == EM_ARM:
+		return f.applyRelocationsARM(dst, rels)
+	case f.fileHeader.class == ELFCLASS64 && f.fileHeader.machine == EM_AARCH64:
+		return f.applyRelocationsARM64(dst, rels)
+	case f.fileHeader.class == ELFCLASS32 && f.fileHeader.machine == EM_PPC:
+		return f.applyRelocationsPPC(dst, rels)
+	case f.fileHeader.class == ELFCLASS64 && f.fileHeader.machine == EM_PPC64:
+		return f.applyRelocationsPPC64(dst, rels)
+	case f.fileHeader.class == ELFCLASS32 && f.fileHeader.machine == EM_MIPS:
+		return f.applyRelocationsMIPS(dst, rels)
+	case f.fileHeader.class == ELFCLASS64 && f.fileHeader.machine == EM_MIPS:
+		return f.applyRelocationsMIPS64(dst, rels)
+	case f.fileHeader.class == ELFCLASS64 && f.fileHeader.machine == EM_LOONGARCH:
+		return f.applyRelocationsLOONG64(dst, rels)
+	case f.fileHeader.class == ELFCLASS64 && f.fileHeader.machine == EM_RISCV:
+		return f.applyRelocationsRISCV64(dst, rels)
+	case f.fileHeader.class == ELFCLASS64 && f.fileHeader.machine == EM_S390:
+		return f.applyRelocationss390x(dst, rels)
+	case f.fileHeader.class == ELFCLASS64 && f.fileHeader.machine == EM_SPARCV9:
+		return f.applyRelocationsSPARC64(dst, rels)
+	default:
+		return errors.new("applyRelocations: not implemented")
+	}
+}
+
+// canApplyRelocation reports whether we should try to apply a
+// relocation to a DWARF data section, given a pointer to the symbol
+// targeted by the relocation.
+// Most relocations in DWARF data tend to be section-relative, but
+// some target non-section symbols (for example, low_PC attrs on
+// subprogram or compilation unit DIEs that target function symbols).
+fn canApplyRelocation(sym Ref[Symbol]) bool {
+	return sym.section != SHN_UNDEF && sym.section < SHN_LORESERVE
+}
+
+fn (f Ref[File]) applyRelocationsAMD64(dst []byte, rels []byte) error {
+	// 24 is the size of Rela64.
+	if len(rels)%24 != 0 {
+		return errors.new("length of relocation section is not a multiple of 24")
+	}
+
+	symbols, _, err := f.getSymbols(SHT_SYMTAB)
+	if err != nil {
+		return err
+	}
+
+	b := bytes.newReader(rels)
+	rela := Ref(Rela64())
+
+	for b.len() > 0 {
+		binary.read(b, f.fileHeader.byteOrder, rela)
+		symNo := rela.info >> 32
+		t := R_X86_64(rela.info & 0xffff)
+
+		if symNo == 0 || symNo > uint64(len(symbols)) {
+			continue
+		}
+		sym := &symbols[symNo-1]
+		if !canApplyRelocation(sym) {
+			continue
+		}
+
+		// There are relocations, so this must be a normal
+		// object file.  The code below handles only basic relocations
+		// of the form S + A (symbol plus addend).
+
+		switch t {
+		case r_X86_64_64:
+			putUint(f.fileHeader.byteOrder, dst, rela.off, 8, sym.value, rela.addend, false)
+		case r_X86_64_32:
+			putUint(f.fileHeader.byteOrder, dst, rela.off, 4, sym.value, rela.addend, false)
+		}
+	}
+
+	return nil
+}
+
+fn (f Ref[File]) applyRelocations386(dst []byte, rels []byte) error {
+	// 8 is the size of Rel32.
+	if len(rels)%8 != 0 {
+		return errors.new("length of relocation section is not a multiple of 8")
+	}
+
+	symbols, _, err := f.getSymbols(SHT_SYMTAB)
+	if err != nil {
+		return err
+	}
+
+	b := bytes.newReader(rels)
+	rel := Ref(Rel32())
+
+	for b.len() > 0 {
+		binary.read(b, f.fileHeader.byteOrder, rel)
+		symNo := rel.info >> 8
+		t := R_386(rel.info & 0xff)
+
+		if symNo == 0 || symNo > uint32(len(symbols)) {
+			continue
+		}
+		sym := &symbols[symNo-1]
+
+		if t == r_386_32 {
+			putUint(f.fileHeader.byteOrder, dst, uint64(rel.off), 4, sym.value, 0, true)
+		}
+	}
+
+	return nil
+}
+
+fn (f Ref[File]) applyRelocationsARM(dst []byte, rels []byte) error {
+	// 8 is the size of Rel32.
+	if len(rels)%8 != 0 {
+		return errors.new("length of relocation section is not a multiple of 8")
+	}
+
+	symbols, _, err := f.getSymbols(SHT_SYMTAB)
+	if err != nil {
+		return err
+	}
+
+	b := bytes.newReader(rels)
+	rel := Ref(Rel32())
+
+	for b.len() > 0 {
+		binary.read(b, f.fileHeader.byteOrder, rel)
+		symNo := rel.info >> 8
+		t := R_ARM(rel.info & 0xff)
+
+		if symNo == 0 || symNo > uint32(len(symbols)) {
+			continue
+		}
+		sym := &symbols[symNo-1]
+
+		switch t {
+		case r_ARM_ABS32:
+			putUint(f.fileHeader.byteOrder, dst, uint64(rel.off), 4, sym.value, 0, true)
+		}
+	}
+
+	return nil
+}
+
+fn (f Ref[File]) applyRelocationsARM64(dst []byte, rels []byte) error {
+	// 24 is the size of Rela64.
+	if len(rels)%24 != 0 {
+		return errors.new("length of relocation section is not a multiple of 24")
+	}
+
+	symbols, _, err := f.getSymbols(SHT_SYMTAB)
+	if err != nil {
+		return err
+	}
+
+	b := bytes.newReader(rels)
+	rela := Ref(Rela64())
+
+	for b.len() > 0 {
+		binary.read(b, f.fileHeader.byteOrder, rela)
+		symNo := rela.info >> 32
+		t := R_AARCH64(rela.info & 0xffff)
+
+		if symNo == 0 || symNo > uint64(len(symbols)) {
+			continue
+		}
+		sym := &symbols[symNo-1]
+		if !canApplyRelocation(sym) {
+			continue
+		}
+
+		// There are relocations, so this must be a normal
+		// object file.  The code below handles only basic relocations
+		// of the form S + A (symbol plus addend).
+
+		switch t {
+		case r_AARCH64_ABS64:
+			putUint(f.fileHeader.byteOrder, dst, rela.off, 8, sym.value, rela.addend, false)
+		case r_AARCH64_ABS32:
+			putUint(f.fileHeader.byteOrder, dst, rela.off, 4, sym.value, rela.addend, false)
+		}
+	}
+
+	return nil
+}
+
+fn (f Ref[File]) applyRelocationsPPC(dst []byte, rels []byte) error {
+	// 12 is the size of Rela32.
+	if len(rels)%12 != 0 {
+		return errors.new("length of relocation section is not a multiple of 12")
+	}
+
+	symbols, _, err := f.getSymbols(SHT_SYMTAB)
+	if err != nil {
+		return err
+	}
+
+	b := bytes.newReader(rels)
+	rela := Ref(Rela32())
+
+	for b.len() > 0 {
+		binary.read(b, f.fileHeader.byteOrder, rela)
+		symNo := rela.info >> 8
+		t := R_PPC(rela.info & 0xff)
+
+		if symNo == 0 || symNo > uint32(len(symbols)) {
+			continue
+		}
+		sym := &symbols[symNo-1]
+		if !canApplyRelocation(sym) {
+			continue
+		}
+
+		switch t {
+		case r_PPC_ADDR32:
+			putUint(f.fileHeader.byteOrder, dst, uint64(rela.off), 4, sym.value, 0, false)
+		}
+	}
+
+	return nil
+}
+
+fn (f Ref[File]) applyRelocationsPPC64(dst []byte, rels []byte) error {
+	// 24 is the size of Rela64.
+	if len(rels)%24 != 0 {
+		return errors.new("length of relocation section is not a multiple of 24")
+	}
+
+	symbols, _, err := f.getSymbols(SHT_SYMTAB)
+	if err != nil {
+		return err
+	}
+
+	b := bytes.newReader(rels)
+	rela := Ref(Rela64())
+
+	for b.len() > 0 {
+		binary.read(b, f.fileHeader.byteOrder, rela)
+		symNo := rela.info >> 32
+		t := R_PPC64(rela.info & 0xffff)
+
+		if symNo == 0 || symNo > uint64(len(symbols)) {
+			continue
+		}
+		sym := &symbols[symNo-1]
+		if !canApplyRelocation(sym) {
+			continue
+		}
+
+		switch t {
+		case r_PPC64_ADDR64:
+			putUint(f.fileHeader.byteOrder, dst, rela.off, 8, sym.value, rela.addend, false)
+		case r_PPC64_ADDR32:
+			putUint(f.fileHeader.byteOrder, dst, rela.off, 4, sym.value, rela.addend, false)
+		}
+	}
+
+	return nil
+}
+
+fn (f Ref[File]) applyRelocationsMIPS(dst []byte, rels []byte) error {
+	// 8 is the size of Rel32.
+	if len(rels)%8 != 0 {
+		return errors.new("length of relocation section is not a multiple of 8")
+	}
+
+	symbols, _, err := f.getSymbols(SHT_SYMTAB)
+	if err != nil {
+		return err
+	}
+
+	b := bytes.newReader(rels)
+	rel := Ref(Rel32())
+
+	for b.len() > 0 {
+		binary.read(b, f.fileHeader.byteOrder, rel)
+		symNo := rel.info >> 8
+		t := R_MIPS(rel.info & 0xff)
+
+		if symNo == 0 || symNo > uint32(len(symbols)) {
+			continue
+		}
+		sym := &symbols[symNo-1]
+
+		switch t {
+		case r_MIPS_32:
+			putUint(f.fileHeader.byteOrder, dst, uint64(rel.off), 4, sym.value, 0, true)
+		}
+	}
+
+	return nil
+}
+
+fn (f Ref[File]) applyRelocationsMIPS64(dst []byte, rels []byte) error {
+	// 24 is the size of Rela64.
+	if len(rels)%24 != 0 {
+		return errors.new("length of relocation section is not a multiple of 24")
+	}
+
+	symbols, _, err := f.getSymbols(SHT_SYMTAB)
+	if err != nil {
+		return err
+	}
+
+	b := bytes.newReader(rels)
+	rela := Ref(Rela64())
+
+	for b.len() > 0 {
+		binary.read(b, f.fileHeader.byteOrder, rela)
+		var symNo uint64
+		var t R_MIPS
+		if f.fileHeader.byteOrder == binary.bigEndian {
+			symNo = rela.info >> 32
+			t = R_MIPS(rela.info & 0xff)
+		} else {
+			symNo = rela.info & 0xffffffff
+			t = R_MIPS(rela.info >> 56)
+		}
+
+		if symNo == 0 || symNo > uint64(len(symbols)) {
+			continue
+		}
+		sym := &symbols[symNo-1]
+		if !canApplyRelocation(sym) {
+			continue
+		}
+
+		switch t {
+		case r_MIPS_64:
+			putUint(f.fileHeader.byteOrder, dst, rela.off, 8, sym.value, rela.addend, false)
+		case r_MIPS_32:
+			putUint(f.fileHeader.byteOrder, dst, rela.off, 4, sym.value, rela.addend, false)
+		}
+	}
+
+	return nil
+}
+
+fn (f Ref[File]) applyRelocationsLOONG64(dst []byte, rels []byte) error {
+	// 24 is the size of Rela64.
+	if len(rels)%24 != 0 {
+		return errors.new("length of relocation section is not a multiple of 24")
+	}
+
+	symbols, _, err := f.getSymbols(SHT_SYMTAB)
+	if err != nil {
+		return err
+	}
+
+	b := bytes.newReader(rels)
+	rela := Ref(Rela64())
+
+	for b.len() > 0 {
+		binary.read(b, f.fileHeader.byteOrder, rela)
+		var symNo uint64
+		var t R_LARCH
+		symNo = rela.info >> 32
+		t = R_LARCH(rela.info & 0xffff)
+
+		if symNo == 0 || symNo > uint64(len(symbols)) {
+			continue
+		}
+		sym := &symbols[symNo-1]
+		if !canApplyRelocation(sym) {
+			continue
+		}
+
+		switch t {
+		case r_LARCH_64:
+			putUint(f.fileHeader.byteOrder, dst, rela.off, 8, sym.value, rela.addend, false)
+		case r_LARCH_32:
+			putUint(f.fileHeader.byteOrder, dst, rela.off, 4, sym.value, rela.addend, false)
+		}
+	}
+
+	return nil
+}
+
+fn (f Ref[File]) applyRelocationsRISCV64(dst []byte, rels []byte) error {
+	// 24 is the size of Rela64.
+	if len(rels)%24 != 0 {
+		return errors.new("length of relocation section is not a multiple of 24")
+	}
+
+	symbols, _, err := f.getSymbols(SHT_SYMTAB)
+	if err != nil {
+		return err
+	}
+
+	b := bytes.newReader(rels)
+	rela := Ref(Rela64())
+
+	for b.len() > 0 {
+		binary.read(b, f.fileHeader.byteOrder, rela)
+		symNo := rela.info >> 32
+		t := R_RISCV(rela.info & 0xffff)
+
+		if symNo == 0 || symNo > uint64(len(symbols)) {
+			continue
+		}
+		sym := &symbols[symNo-1]
+		if !canApplyRelocation(sym) {
+			continue
+		}
+
+		switch t {
+		case r_RISCV_64:
+			putUint(f.fileHeader.byteOrder, dst, rela.off, 8, sym.value, rela.addend, false)
+		case r_RISCV_32:
+			putUint(f.fileHeader.byteOrder, dst, rela.off, 4, sym.value, rela.addend, false)
+		}
+	}
+
+	return nil
+}
+
+fn (f Ref[File]) applyRelocationss390x(dst []byte, rels []byte) error {
+	// 24 is the size of Rela64.
+	if len(rels)%24 != 0 {
+		return errors.new("length of relocation section is not a multiple of 24")
+	}
+
+	symbols, _, err := f.getSymbols(SHT_SYMTAB)
+	if err != nil {
+		return err
+	}
+
+	b := bytes.newReader(rels)
+	rela := Ref(Rela64())
+
+	for b.len() > 0 {
+		binary.read(b, f.fileHeader.byteOrder, rela)
+		symNo := rela.info >> 32
+		t := R_390(rela.info & 0xffff)
+
+		if symNo == 0 || symNo > uint64(len(symbols)) {
+			continue
+		}
+		sym := &symbols[symNo-1]
+		if !canApplyRelocation(sym) {
+			continue
+		}
+
+		switch t {
+		case r_390_64:
+			putUint(f.fileHeader.byteOrder, dst, rela.off, 8, sym.value, rela.addend, false)
+		case r_390_32:
+			putUint(f.fileHeader.byteOrder, dst, rela.off, 4, sym.value, rela.addend, false)
+		}
+	}
+
+	return nil
+}
+
+fn (f Ref[File]) applyRelocationsSPARC64(dst []byte, rels []byte) error {
+	// 24 is the size of Rela64.
+	if len(rels)%24 != 0 {
+		return errors.new("length of relocation section is not a multiple of 24")
+	}
+
+	symbols, _, err := f.getSymbols(SHT_SYMTAB)
+	if err != nil {
+		return err
+	}
+
+	b := bytes.newReader(rels)
+	rela := Ref(Rela64())
+
+	for b.len() > 0 {
+		binary.read(b, f.fileHeader.byteOrder, rela)
+		symNo := rela.info >> 32
+		t := R_SPARC(rela.info & 0xff)
+
+		if symNo == 0 || symNo > uint64(len(symbols)) {
+			continue
+		}
+		sym := &symbols[symNo-1]
+		if !canApplyRelocation(sym) {
+			continue
+		}
+
+		switch t {
+		case r_SPARC_64, r_SPARC_UA64:
+			putUint(f.fileHeader.byteOrder, dst, rela.off, 8, sym.value, rela.addend, false)
+
+		case r_SPARC_32, r_SPARC_UA32:
+			putUint(f.fileHeader.byteOrder, dst, rela.off, 4, sym.value, rela.addend, false)
+		}
+	}
+
+	return nil
+}
+
+pub fn (f Ref[File]) DWARF() (Ref[dwarf.Data], error) {
+	dwarfSuffix := fn(s Ref[Section]) string {
+		switch {
+		case strings.hasPrefix(s.sectionHeader.name, ".debug_"):
+			return s.sectionHeader.name[7:]
+		case strings.hasPrefix(s.sectionHeader.name, ".zdebug_"):
+			return s.sectionHeader.name[8:]
+		default:
+			return ""
+		}
+
+	}
+	// sectionData gets the data for s, checks its size, and
+	// applies any applicable relations.
+	sectionData := fn(i int, s Ref[Section]) ([]byte, error) {
+		b, err := s.data()
+		if err != nil && uint64(len(b)) < s.sectionHeader.size {
+			return nil, err
+		}
+
+		if f.fileHeader.Type == ET_EXEC {
+			// Do not apply relocations to DWARF sections for ET_EXEC binaries.
+			// Relocations should already be applied, and .rela sections may
+			// contain incorrect data.
+			return b, nil
+		}
+
+		for _, r := range f.sections {
+			if r.sectionHeader.Type != SHT_RELA && r.sectionHeader.Type != SHT_REL {
+				continue
+			}
+			if int(r.sectionHeader.info) != i {
+				continue
+			}
+			rd, err := r.data()
+			if err != nil {
+				return nil, err
+			}
+			err = f.applyRelocations(b, rd)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return b, nil
+	}
+
+	// There are many DWARF sections, but these are the ones
+	// the debug/dwarf package started with.
+	var dat = map[string][]byte({"abbrev": nil, "info": nil, "str": nil, "line": nil, "ranges": nil})
+	for i, s := range f.sections {
+		suffix := dwarfSuffix(s)
+		if suffix == "" {
+			continue
+		}
+		if _, ok := dat[suffix]; !ok {
+			continue
+		}
+		b, err := sectionData(i, s)
+		if err != nil {
+			return nil, err
+		}
+		dat[suffix] = b
+	}
+
+	d, err := dwarf.new(dat["abbrev"], nil, nil, dat["info"], dat["line"], nil, dat["ranges"], dat["str"])
+	if err != nil {
+		return nil, err
+	}
+
+	// Look for DWARF4 .debug_types sections and DWARF5 sections.
+	for i, s := range f.sections {
+		suffix := dwarfSuffix(s)
+		if suffix == "" {
+			continue
+		}
+		if _, ok := dat[suffix]; ok {
+			// Already handled.
+			continue
+		}
+
+		b, err := sectionData(i, s)
+		if err != nil {
+			return nil, err
+		}
+
+		if suffix == "types" {
+			if err := d.addTypes(fmt.sprintf("types-%d", i), b); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := d.addSection(".debug_"+suffix, b); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	return d, nil
+}
+
+// Symbols returns the symbol table for f. The symbols will be listed in the order
+// they appear in f.
+//
+// For compatibility with Go 1.0, Symbols omits the null symbol at index 0.
+// After retrieving the symbols as symtab, an externally supplied index x
+// corresponds to symtab[x-1], not symtab[x].
+pub fn (f Ref[File]) symbols() ([]Symbol, error) {
+	sym, _, err := f.getSymbols(SHT_SYMTAB)
+	return sym, err
+}
+
+// DynamicSymbols returns the dynamic symbol table for f. The symbols
+// will be listed in the order they appear in f.
+//
+// If f has a symbol version table, the returned [File.Symbols] will have
+// initialized Version and Library fields.
+//
+// For compatibility with [File.Symbols], [File.DynamicSymbols] omits the null symbol at index 0.
+// After retrieving the symbols as symtab, an externally supplied index x
+// corresponds to symtab[x-1], not symtab[x].
+pub fn (f Ref[File]) dynamicSymbols() ([]Symbol, error) {
+	sym, str, err := f.getSymbols(SHT_DYNSYM)
+	if err != nil {
+		return nil, err
+	}
+	hasVersions, err := f.gnuVersionInit(str)
+	if err != nil {
+		return nil, err
+	}
+	if hasVersions {
+		for i := range sym {
+			sym[i].hasVersion, sym[i].versionIndex, sym[i].version, sym[i].library = f.gnuVersion(i)
+		}
+	}
+	return sym, nil
+}
+
+pub type ImportedSymbol struct {
+	pub name    string
+	pub version string
+	pub library string
+}
+
+// ImportedSymbols returns the names of all symbols
+// referred to by the binary f that are expected to be
+// satisfied by other libraries at dynamic load time.
+// It does not return weak symbols.
+pub fn (f Ref[File]) importedSymbols() ([]ImportedSymbol, error) {
+	sym, str, err := f.getSymbols(SHT_DYNSYM)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := f.gnuVersionInit(str); err != nil {
+		return nil, err
+	}
+	var all []ImportedSymbol
+	for i, s := range sym {
+		if ST_BIND(s.info) == STB_GLOBAL && s.section == SHN_UNDEF {
+			all = append(all, ImportedSymbol(name: s.name))
+			sym := &all[len(all)-1]
+			_, _, sym.version, sym.library = f.gnuVersion(i)
+		}
+	}
+	return all, nil
+}
+
+// VersionIndex is the type of a [Symbol] version index.
+pub type VersionIndex uint16
+
+// IsHidden reports whether the symbol is hidden within the version.
+// This means that the symbol can only be seen by specifying the exact version.
+pub fn (vi VersionIndex) isHidden() bool {
+	return vi&0x8000 != 0
+}
+
+// Index returns the version index.
+// If this is the value 0, it means that the symbol is local,
+// and is not visible externally.
+// If this is the value 1, it means that the symbol is in the base version,
+// and has no specific version; it may or may not match a
+// [DynamicVersion.Index] in the slice returned by [File.DynamicVersions].
+// Other values will match either [DynamicVersion.Index]
+// in the slice returned by [File.DynamicVersions],
+// or [DynamicVersionDep.Index] in the Needs field
+// of the elements of the slice returned by [File.DynamicVersionNeeds].
+// In general, a defined symbol will have an index referring
+// to DynamicVersions, and an undefined symbol will have an index
+// referring to some version in DynamicVersionNeeds.
+pub fn (vi VersionIndex) index() uint16 {
+	return uint16(vi & 0x7fff)
+}
+
+// DynamicVersion is a version defined by a dynamic object.
+// This describes entries in the ELF SHT_GNU_verdef section.
+// We assume that the vd_version field is 1.
+// Note that the name of the version appears here;
+// it is not in the first Deps entry as it is in the ELF file.
+pub type DynamicVersion struct {
+	pub name  string // Name of version defined by this index.
+	pub index uint16 // Version index.
+	pub flags DynamicVersionFlag
+	pub deps  []string // Names of versions that this version depends upon.
+}
+
+// DynamicVersionNeed describes a shared library needed by a dynamic object,
+// with a list of the versions needed from that shared library.
+// This describes entries in the ELF SHT_GNU_verneed section.
+// We assume that the vn_version field is 1.
+pub type DynamicVersionNeed struct {
+	pub name  string              // Shared library name.
+	pub needs []DynamicVersionDep // Dependencies.
+}
+
+// DynamicVersionDep is a version needed from some shared library.
+pub type DynamicVersionDep struct {
+	pub flags DynamicVersionFlag
+	pub index uint16 // Version index.
+	pub dep   string // Name of required version.
+}
+
+// dynamicVersions returns version information for a dynamic object.
+fn (f Ref[File]) dynamicVersionsImpl(str []byte) error {
+	if f.dynVers != nil {
+		// Already initialized.
+		return nil
+	}
+
+	// Accumulate verdef information.
+	vd := f.sectionByType(SHT_GNU_VERDEF)
+	if vd == nil {
+		return nil
+	}
+	d, _ := vd.data()
+
+	var dynVers []DynamicVersion
+	i := 0
+	for {
+		if i+20 > len(d) {
+			break
+		}
+		version := f.fileHeader.byteOrder.uint16(d[i : i+2])
+		if version != 1 {
+			return Ref(FormatError(int64(vd.sectionHeader.offset + uint64(i)), "unexpected dynamic version", version))
+		}
+		flags := DynamicVersionFlag(f.fileHeader.byteOrder.uint16(d[i+2 : i+4]))
+		ndx := f.fileHeader.byteOrder.uint16(d[i+4 : i+6])
+		cnt := f.fileHeader.byteOrder.uint16(d[i+6 : i+8])
+		aux := f.fileHeader.byteOrder.uint32(d[i+12 : i+16])
+		next := f.fileHeader.byteOrder.uint32(d[i+16 : i+20])
+
+		if cnt == 0 {
+			return Ref(FormatError(int64(vd.sectionHeader.offset + uint64(i)), "dynamic version has no name", nil))
+		}
+
+		var name string
+		var depName string
+		var deps []string
+		j := i + int(aux)
+		for c := 0; c < int(cnt); c++ {
+			if j+8 > len(d) {
+				break
+			}
+			vname := f.fileHeader.byteOrder.uint32(d[j : j+4])
+			vnext := f.fileHeader.byteOrder.uint32(d[j+4 : j+8])
+			depName, _ = getString(str, int(vname))
+
+			if c == 0 {
+				name = depName
+			} else {
+				deps = append(deps, depName)
+			}
+
+			if vnext == 0 {
+				break
+			}
+			j += int(vnext)
+		}
+
+		dynVers = append(dynVers, DynamicVersion(
+			name:  name,
+			index: ndx,
+			flags: flags,
+			deps:  deps,
+		))
+
+		if next == 0 {
+			break
+		}
+		i += int(next)
+	}
+
+	f.dynVers = dynVers
+
+	return nil
+}
+
+// DynamicVersions returns version information for a dynamic object.
+pub fn (f Ref[File]) dynamicVersions() ([]DynamicVersion, error) {
+	if f.dynVers == nil {
+		_, str, err := f.getSymbols(SHT_DYNSYM)
+		if err != nil {
+			return nil, err
+		}
+		hasVersions, err := f.gnuVersionInit(str)
+		if err != nil {
+			return nil, err
+		}
+		if !hasVersions {
+			return nil, errors.new("DynamicVersions: missing version table")
+		}
+	}
+
+	return f.dynVers, nil
+}
+
+// dynamicVersionNeeds returns version dependencies for a dynamic object.
+fn (f Ref[File]) dynamicVersionNeedsImpl(str []byte) error {
+	if f.dynVerNeeds != nil {
+		// Already initialized.
+		return nil
+	}
+
+	// Accumulate verneed information.
+	vn := f.sectionByType(SHT_GNU_VERNEED)
+	if vn == nil {
+		return nil
+	}
+	d, _ := vn.data()
+
+	var dynVerNeeds []DynamicVersionNeed
+	i := 0
+	for {
+		if i+16 > len(d) {
+			break
+		}
+		vers := f.fileHeader.byteOrder.uint16(d[i : i+2])
+		if vers != 1 {
+			return Ref(FormatError(int64(vn.sectionHeader.offset + uint64(i)), "unexpected dynamic need version", vers))
+		}
+		cnt := f.fileHeader.byteOrder.uint16(d[i+2 : i+4])
+		fileoff := f.fileHeader.byteOrder.uint32(d[i+4 : i+8])
+		aux := f.fileHeader.byteOrder.uint32(d[i+8 : i+12])
+		next := f.fileHeader.byteOrder.uint32(d[i+12 : i+16])
+		file, _ := getString(str, int(fileoff))
+
+		var deps []DynamicVersionDep
+		j := i + int(aux)
+		for c := 0; c < int(cnt); c++ {
+			if j+16 > len(d) {
+				break
+			}
+			flags := DynamicVersionFlag(f.fileHeader.byteOrder.uint16(d[j+4 : j+6]))
+			index := f.fileHeader.byteOrder.uint16(d[j+6 : j+8])
+			nameoff := f.fileHeader.byteOrder.uint32(d[j+8 : j+12])
+			next := f.fileHeader.byteOrder.uint32(d[j+12 : j+16])
+			depName, _ := getString(str, int(nameoff))
+
+			deps = append(deps, DynamicVersionDep(
+				flags: flags,
+				index: index,
+				dep:   depName,
+			))
+
+			if next == 0 {
+				break
+			}
+			j += int(next)
+		}
+
+		dynVerNeeds = append(dynVerNeeds, DynamicVersionNeed(
+			name:  file,
+			needs: deps,
+		))
+
+		if next == 0 {
+			break
+		}
+		i += int(next)
+	}
+
+	f.dynVerNeeds = dynVerNeeds
+
+	return nil
+}
+
+// DynamicVersionNeeds returns version dependencies for a dynamic object.
+pub fn (f Ref[File]) dynamicVersionNeeds() ([]DynamicVersionNeed, error) {
+	if f.dynVerNeeds == nil {
+		_, str, err := f.getSymbols(SHT_DYNSYM)
+		if err != nil {
+			return nil, err
+		}
+		hasVersions, err := f.gnuVersionInit(str)
+		if err != nil {
+			return nil, err
+		}
+		if !hasVersions {
+			return nil, errors.new("DynamicVersionNeeds: missing version table")
+		}
+	}
+
+	return f.dynVerNeeds, nil
+}
+
+// gnuVersionInit parses the GNU version tables
+// for use by calls to gnuVersion.
+// It reports whether any version tables were found.
+fn (f Ref[File]) gnuVersionInit(str []byte) (bool, error) {
+	// Versym parallels symbol table, indexing into verneed.
+	vs := f.sectionByType(SHT_GNU_VERSYM)
+	if vs == nil {
+		return false, nil
+	}
+	d, _ := vs.data()
+
+	f.gnuVersym = d
+	if err := f.dynamicVersionsImpl(str); err != nil {
+		return false, err
+	}
+	if err := f.dynamicVersionNeedsImpl(str); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// gnuVersion adds Library and Version information to sym,
+// which came from offset i of the symbol table.
+fn (f Ref[File]) gnuVersion(i int) (hasVersion bool, versionIndex VersionIndex, version string, library string) {
+	i_ := i
+	// Each entry is two bytes; skip undef entry at beginning.
+	i_ = (i_ + 1) * 2
+	if i_ >= len(f.gnuVersym) {
+		return false, 0, "", ""
+	}
+	s := f.gnuVersym[i_:]
+	if len(s) < 2 {
+		return false, 0, "", ""
+	}
+	vi := VersionIndex(f.fileHeader.byteOrder.uint16(s))
+	ndx := vi.index()
+
+	if ndx == 0 || ndx == 1 {
+		return true, vi, "", ""
+	}
+
+	for _, v := range f.dynVerNeeds {
+		for _, n := range v.needs {
+			if ndx == n.index {
+				return true, vi, n.dep, v.name
+			}
+		}
+	}
+
+	for _, v := range f.dynVers {
+		if ndx == v.index {
+			return true, vi, v.name, ""
+		}
+	}
+
+	return false, 0, "", ""
+}
+
+// ImportedLibraries returns the names of all libraries
+// referred to by the binary f that are expected to be
+// linked with the binary at dynamic link time.
+pub fn (f Ref[File]) importedLibraries() ([]string, error) {
+	return f.dynString(DT_NEEDED)
+}
+
+// DynString returns the strings listed for the given tag in the file's dynamic
+// section.
+//
+// The tag must be one that takes string values: [DT_NEEDED], [DT_SONAME], [DT_RPATH], or
+// [DT_RUNPATH].
+pub fn (f Ref[File]) dynString(tag DynTag) ([]string, error) {
+	switch tag {
+	case DT_NEEDED, DT_SONAME, DT_RPATH, DT_RUNPATH:
+	default:
+		return nil, fmt.errorf("non-string-valued tag %v", tag)
+	}
+	ds := f.sectionByType(SHT_DYNAMIC)
+	if ds == nil {
+		// not dynamic, so no libraries
+		return nil, nil
+	}
+	d, err := ds.data()
+	if err != nil {
+		return nil, err
+	}
+
+	dynSize := 8
+	if f.fileHeader.class == ELFCLASS64 {
+		dynSize = 16
+	}
+	if len(d)%dynSize != 0 {
+		return nil, errors.new("length of dynamic section is not a multiple of dynamic entry size")
+	}
+
+	str, err := f.stringTable(ds.sectionHeader.link)
+	if err != nil {
+		return nil, err
+	}
+	var all []string
+	for len(d) > 0 {
+		var t DynTag
+		var v uint64
+		switch f.fileHeader.class {
+		case ELFCLASS32:
+			t = DynTag(f.fileHeader.byteOrder.uint32(d[0:4]))
+			v = uint64(f.fileHeader.byteOrder.uint32(d[4:8]))
+			d = d[8:]
+		case ELFCLASS64:
+			t = DynTag(f.fileHeader.byteOrder.uint64(d[0:8]))
+			v = f.fileHeader.byteOrder.uint64(d[8:16])
+			d = d[16:]
+		}
+		if t == tag {
+			s, ok := getString(str, int(v))
+			if ok {
+				all = append(all, s)
+			}
+		}
+	}
+	return all, nil
+}
+
+// DynValue returns the values listed for the given tag in the file's dynamic
+// section.
+pub fn (f Ref[File]) dynValue(tag DynTag) ([]uint64, error) {
+	ds := f.sectionByType(SHT_DYNAMIC)
+	if ds == nil {
+		return nil, nil
+	}
+	d, err := ds.data()
+	if err != nil {
+		return nil, err
+	}
+
+	dynSize := 8
+	if f.fileHeader.class == ELFCLASS64 {
+		dynSize = 16
+	}
+	if len(d)%dynSize != 0 {
+		return nil, errors.new("length of dynamic section is not a multiple of dynamic entry size")
+	}
+
+	// Parse the .dynamic section as a string of bytes.
+	var vals []uint64
+	for len(d) > 0 {
+		var t DynTag
+		var v uint64
+		switch f.fileHeader.class {
+		case ELFCLASS32:
+			t = DynTag(f.fileHeader.byteOrder.uint32(d[0:4]))
+			v = uint64(f.fileHeader.byteOrder.uint32(d[4:8]))
+			d = d[8:]
+		case ELFCLASS64:
+			t = DynTag(f.fileHeader.byteOrder.uint64(d[0:8]))
+			v = f.fileHeader.byteOrder.uint64(d[8:16])
+			d = d[16:]
+		}
+		if t == tag {
+			vals = append(vals, v)
+		}
+	}
+	return vals, nil
+}
+
+type NobitsSectionReader struct{}
+
+pub fn (Ref[NobitsSectionReader]) readAt(p []byte, off int64) (n int, err error) {
+	return 0, errors.new("unexpected read from SHT_NOBITS section")
+}
+
+// putUint writes a relocation to slice
+// at offset start of length length (4 or 8 bytes),
+// adding sym+addend to the existing value if readUint is true,
+// or just writing sym+addend if readUint is false.
+// If the write would extend beyond the end of slice, putUint does nothing.
+// If the addend is negative, putUint does nothing.
+// If the addition would overflow, putUint does nothing.
+fn putUint(byteOrder binary.ByteOrder, slice []byte, start, length, sym uint64, addend int64, readUint bool) {
+	if start+length > uint64(len(slice)) || math.maxUint64-start < length {
+		return
+	}
+	if addend < 0 {
+		return
+	}
+
+	s := slice[start : start+length]
+
+	switch length {
+	case 4:
+		ae := uint32(addend)
+		if readUint {
+			ae += byteOrder.uint32(s)
+		}
+		byteOrder.putUint32(s, uint32(sym)+ae)
+	case 8:
+		ae := uint64(addend)
+		if readUint {
+			ae += byteOrder.uint64(s)
+		}
+		byteOrder.putUint64(s, sym+ae)
+	default:
+		panic("can't happen")
+	}
+}

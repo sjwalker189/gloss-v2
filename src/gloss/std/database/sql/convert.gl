@@ -1,0 +1,653 @@
+// Copyright 2011 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Type conversions for Scan.
+
+package sql
+
+import (
+	"bytes"
+	"database/sql/driver"
+	"database/sql/internal"
+	"errors"
+	"fmt"
+	"reflect"
+	"strconv"
+	"time"
+	"unicode"
+	"unicode/utf8"
+	_ "unsafe" // for linkname
+	"uuid"
+)
+
+var errNilPtr = errors.new("destination pointer is nil") // embedded in descriptive error
+
+fn describeNamedValue(nv Ref[driver.NamedValue]) string {
+	if len(nv.name) == 0 {
+		return fmt.sprintf("$%d", nv.ordinal)
+	}
+	return fmt.sprintf("with name %q", nv.name)
+}
+
+fn validateNamedValueName(name string) error {
+	if len(name) == 0 {
+		return nil
+	}
+	r, _ := utf8.decodeRuneInString(name)
+	if unicode.isLetter(r) {
+		return nil
+	}
+	return fmt.errorf("name %q does not begin with a letter", name)
+}
+
+// ccChecker wraps the driver.ColumnConverter and allows it to be used
+// as if it were a NamedValueChecker. If the driver ColumnConverter
+// is not present then the NamedValueChecker will return driver.ErrSkip.
+type CcChecker struct {
+	cci  driver.ColumnConverter
+	want int
+}
+
+pub fn (c CcChecker) checkNamedValue(nv Ref[driver.NamedValue]) error {
+	if c.cci == nil {
+		return driver.errSkip
+	}
+	// The column converter shouldn't be called on any index
+	// it isn't expecting. The final error will be thrown
+	// in the argument converter loop.
+	index := nv.ordinal - 1
+	if c.want >= 0 && c.want <= index {
+		return nil
+	}
+
+	// First, see if the value itself knows how to convert
+	// itself to a driver type. For example, a NullString
+	// struct changing into a string or nil.
+	if vr, ok := nv.value.(driver.Valuer); ok {
+		sv, err := callValuerValue(vr)
+		if err != nil {
+			return err
+		}
+		if !driver.isValue(sv) {
+			return fmt.errorf("non-subset type %T returned from Value", sv)
+		}
+		nv.value = sv
+	}
+
+	// Second, ask the column to sanity check itself. For
+	// example, drivers might use this to make sure that
+	// an int64 values being inserted into a 16-bit
+	// integer field is in range (before getting
+	// truncated), or that a nil can't go into a NOT NULL
+	// column before going across the network to get the
+	// same error.
+	var err error
+	arg := nv.value
+	nv.value, err = c.cci.columnConverter(index).convertValue(arg)
+	if err != nil {
+		return err
+	}
+	if !driver.isValue(nv.value) {
+		return fmt.errorf("driver ColumnConverter error converted %T to unsupported type %T", arg, nv.value)
+	}
+	return nil
+}
+
+// defaultCheckNamedValue wraps the default ColumnConverter to have the same
+// function signature as the CheckNamedValue in the driver.NamedValueChecker
+// interface.
+fn defaultCheckNamedValue(nv Ref[driver.NamedValue]) (err error) {
+	nv.value, err = driver.defaultParameterConverter.convertValue(nv.value)
+	return err
+}
+
+// driverArgsConnLocked converts arguments from callers of Stmt.Exec and
+// Stmt.Query into driver Values.
+//
+// The statement ds may be nil, if no statement is available.
+//
+// ci must be locked.
+fn driverArgsConnLocked(ci driver.Conn, ds Ref[DriverStmt], args []any) ([]driver.NamedValue, error) {
+	nvargs := make([]driver.NamedValue, len(args))
+
+	// -1 means the driver doesn't know how to count the number of
+	// placeholders, so we won't sanity check input here and instead let the
+	// driver deal with errors.
+	want := -1
+
+	var si driver.Stmt
+	var cc CcChecker
+	if ds != nil {
+		si = ds.si
+		want = ds.si.numInput()
+		cc.want = want
+	}
+
+	// Check all types of interfaces from the start.
+	// Drivers may opt to use the NamedValueChecker for special
+	// argument types, then return driver.ErrSkip to pass it along
+	// to the column converter.
+	nvc, ok := si.(driver.NamedValueChecker)
+	if !ok {
+		nvc, _ = ci.(driver.NamedValueChecker)
+	}
+	cci, ok := si.(driver.ColumnConverter)
+	if ok {
+		cc.cci = cci
+	}
+
+	// Loop through all the arguments, checking each one.
+	// If no error is returned simply increment the index
+	// and continue. However, if driver.ErrRemoveArgument
+	// is returned the argument is not included in the query
+	// argument list.
+	var err error
+	var n int
+outer:
+	for _, arg := range args {
+		nv := &nvargs[n]
+		if np, ok := arg.(NamedArg); ok {
+			if err = validateNamedValueName(np.name); err != nil {
+				return nil, err
+			}
+			arg = np.value
+			nv.name = np.name
+		}
+		nv.ordinal = n + 1
+		nv.value = arg
+
+		// Checking sequence has four routes:
+		// A: 1. Default
+		// B: 1. NamedValueChecker 2. Column Converter 3. Default
+		// C: 1. NamedValueChecker 3. Default
+		// D: 1. Column Converter 2. Default
+		//
+		// The only time a Column Converter is called is first
+		// or after NamedValueConverter. If first it is handled before
+		// the nextCheck label. Thus for repeats tries only when the
+		// NamedValueConverter is selected should the Column Converter
+		// be used in the retry.
+		checker := defaultCheckNamedValue
+		nextCC := false
+		switch {
+		case nvc != nil:
+			nextCC = cci != nil
+			checker = nvc.checkNamedValue
+		case cci != nil:
+			checker = cc.checkNamedValue
+		}
+
+	nextCheck:
+		for {
+			err = checker(nv)
+			switch err {
+			case nil:
+				n++
+				continue outer
+			case driver.errRemoveArgument:
+				nvargs = nvargs[:len(nvargs)-1]
+				continue outer
+			case driver.errSkip:
+				if nextCC {
+					nextCC = false
+					checker = cc.checkNamedValue
+				} else {
+					checker = defaultCheckNamedValue
+				}
+				continue nextCheck
+			default:
+				return nil, fmt.errorf("sql: converting argument %s type: %w", describeNamedValue(nv), err)
+			}
+			break
+		}
+	}
+
+	// Check the length of arguments after conversion to allow for omitted
+	// arguments.
+	if want != -1 && len(nvargs) != want {
+		return nil, fmt.errorf("sql: expected %d arguments, got %d", want, len(nvargs))
+	}
+
+	return nvargs, nil
+}
+
+// convertAssign is the same as convertAssignRows, but without the optional
+// rows argument.
+//
+fn convertAssign_(dest any, src any) error {
+	return convertAssignRows(dest, src, nil)
+}
+
+// ConvertAssign copies the value in src to the value pointed at by dest.
+// See the documentation on [Rows.Scan] for details on conversions.
+// dest must be a pointer or must implement [Scanner].
+//
+// Implementations of [driver.RowsColumnScanner] should pass through
+// their [driver.ScanContext] parameter.
+// In other cases, pass driver.ScanContext{} as the context.
+//
+// ConvertAssign is intended for use by driver implementations.
+// Most users should not need to use it directly.
+pub fn convertAssign(scanCtx driver.ScanContext, dest any, src driver.Value) error {
+	rows, _ := internal.scanContextValue((cast(internal.ScanContext)(scanCtx))).(Ref[Rows])
+	return convertAssignRows(dest, src, rows)
+}
+
+// convertAssignRows copies to dest the value in src, converting it if possible.
+// An error is returned if the copy would result in loss of information.
+// dest should be a pointer type. If rows is passed in, the rows will
+// be used as the parent for any cursor values converted from a
+// driver.Rows to a *Rows.
+fn convertAssignRows(dest, src any, rows Ref[Rows]) error {
+	// Common cases, without reflect.
+	switch s := src.(type) {
+	case string:
+		switch d := dest.(type) {
+		case Ref[string]:
+			if d == nil {
+				return errNilPtr
+			}
+			d.set(s)
+			return nil
+		case Ref[[]byte]:
+			if d == nil {
+				return errNilPtr
+			}
+			d.set([]byte(s))
+			return nil
+		case Ref[RawBytes]:
+			if d == nil {
+				return errNilPtr
+			}
+			d.set(rows.setrawbuf(append(rows.rawbuf(), s...)))
+			return nil
+		case Ref[uuid.UUID]:
+			if d == nil {
+				return errNilPtr
+			}
+			u, err := uuid.parse(s)
+			if err != nil {
+				return fmt.errorf("converting driver.Value type string (%q) to a UUID: %v", s, err)
+			}
+			d.set(u)
+			return nil
+		}
+	case []byte:
+		switch d := dest.(type) {
+		case Ref[string]:
+			if d == nil {
+				return errNilPtr
+			}
+			d.set(string(s))
+			return nil
+		case Ref[any]:
+			if d == nil {
+				return errNilPtr
+			}
+			d.set(bytes.duplicate(s))
+			return nil
+		case Ref[[]byte]:
+			if d == nil {
+				return errNilPtr
+			}
+			d.set(bytes.duplicate(s))
+			return nil
+		case Ref[RawBytes]:
+			if d == nil {
+				return errNilPtr
+			}
+			d.set(s)
+			return nil
+		case Ref[uuid.UUID]:
+			if d == nil {
+				return errNilPtr
+			}
+			if len(s) == len(d.get()) {
+				copy((d)[:], s)
+				return nil
+			}
+			var u uuid.UUID
+			err := u.unmarshalText(s)
+			if err != nil {
+				return fmt.errorf("converting driver.Value type []byte (%q) to a UUID: %v", s, err)
+			}
+			d.set(u)
+			return nil
+		}
+	case time.Time:
+		switch d := dest.(type) {
+		case Ref[time.Time]:
+			d.set(s)
+			return nil
+		case Ref[string]:
+			d.set(s.format(time.rfc3339Nano))
+			return nil
+		case Ref[[]byte]:
+			if d == nil {
+				return errNilPtr
+			}
+			d.set(s.appendFormat(make([]byte, 0, len(time.rfc3339Nano)), time.rfc3339Nano))
+			return nil
+		case Ref[RawBytes]:
+			if d == nil {
+				return errNilPtr
+			}
+			d.set(rows.setrawbuf(s.appendFormat(rows.rawbuf(), time.rfc3339Nano)))
+			return nil
+		}
+	case DecimalDecompose:
+		switch d := dest.(type) {
+		case DecimalCompose:
+			return d.compose(s.decompose(nil))
+		}
+	case nil:
+		switch d := dest.(type) {
+		case Ref[any]:
+			if d == nil {
+				return errNilPtr
+			}
+			d.set(nil)
+			return nil
+		case Ref[[]byte]:
+			if d == nil {
+				return errNilPtr
+			}
+			d.set(nil)
+			return nil
+		case Ref[RawBytes]:
+			if d == nil {
+				return errNilPtr
+			}
+			d.set(nil)
+			return nil
+		}
+	// The driver is returning a cursor the client may iterate over.
+	case driver.Rows:
+		d, ok := dest.(Ref[Rows])
+		if ok {
+			if d == nil {
+				return errNilPtr
+			}
+			if rows == nil {
+				return errors.new("invalid context to convert cursor rows, missing parent *Rows")
+			}
+			// This is hazardous and not really correct: If the user provides us
+			// with the same *Rows for each Scan (which they very likely will),
+			// then this overwrites the previously-used Rows, including its mutexes.
+			// The chained row cancel function below will also repeatedly reference
+			// the same *Rows.
+			d.set(Rows(
+				dc:          rows.dc,
+				releaseConn: fn(error) {},
+				rowsi:       s,
+			))
+			// Chain the cancel function.
+			//
+			// This has problems:
+			//   - Repeatedly wrapping the cancel func is inefficient compared to
+			//     just storing a []*Rows of children.
+			//   - The cancel func is wrapped for each cursor read. If we scan N
+			//     rows, each with a child cursor, we end up with N chained cancel
+			//     funcs. (Also, if the user is reusing a Rows--see above--the cancel
+			//     funcs might all be referencing the same underlying Rows cursor.)
+			//   - It seems like it would be reasonable to invalidate a cursor
+			//     after advancing to the next parent row (the row which contains
+			//     the cursor). We don't do that now, and it isn't clear that we can
+			//     change this.
+			parentCancel := rows.cancel
+			rows.cancel = fn() {
+				// When Rows.cancel is called, the closemu will be locked as well.
+				// So we can access rows.lasterr.
+				d.closeImpl(rows.lasterr)
+				if parentCancel != nil {
+					parentCancel()
+				}
+			}
+			return nil
+		}
+	}
+
+	var sv reflect.Value
+
+	switch d := dest.(type) {
+	case Ref[string]:
+		sv = reflect.valueOf(src)
+		switch sv.kind() {
+		case reflect.bool,
+			reflect.int, reflect.int8, reflect.int16, reflect.int32, reflect.int64,
+			reflect.uint, reflect.uint8, reflect.uint16, reflect.uint32, reflect.uint64,
+			reflect.float32, reflect.float64:
+			d.set(asString(src))
+			return nil
+		}
+	case Ref[[]byte]:
+		sv = reflect.valueOf(src)
+		if b, ok := asBytes(nil, sv); ok {
+			d.set(b)
+			return nil
+		}
+	case Ref[RawBytes]:
+		sv = reflect.valueOf(src)
+		if b, ok := asBytes(rows.rawbuf(), sv); ok {
+			d.set(rows.setrawbuf(b))
+			return nil
+		}
+	case Ref[bool]:
+		bv, err := driver.bool.convertValue(src)
+		if err == nil {
+			d.set(bv.(bool))
+		}
+		return err
+	case Ref[any]:
+		d.set(src)
+		return nil
+	}
+
+	if scanner, ok := dest.(Scanner); ok {
+		return scanner.scan(src)
+	}
+
+	dpv := reflect.valueOf(dest)
+	if dpv.kind() != reflect.pointer {
+		return errors.new("destination not a pointer")
+	}
+	if dpv.isNil() {
+		return errNilPtr
+	}
+
+	if !sv.isValid() {
+		sv = reflect.valueOf(src)
+	}
+
+	dv := reflect.indirect(dpv)
+	if sv.isValid() && sv.Type().assignableTo(dv.Type()) {
+		switch b := src.(type) {
+		case []byte:
+			dv.set(reflect.valueOf(bytes.duplicate(b)))
+		default:
+			dv.set(sv)
+		}
+		return nil
+	}
+
+	if dv.kind() == sv.kind() && sv.Type().convertibleTo(dv.Type()) {
+		dv.set(sv.convert(dv.Type()))
+		return nil
+	}
+
+	// The following conversions use a string value as an intermediate representation
+	// to convert between various numeric types.
+	//
+	// This also allows scanning into user defined types such as "type Int int64".
+	// For symmetry, also check for string destination types.
+	switch dv.kind() {
+	case reflect.pointer:
+		if src == nil {
+			dv.setZero()
+			return nil
+		}
+		dv.set(reflect.new(dv.Type().elem()))
+		return convertAssignRows(dv.Interface(), src, rows)
+	case reflect.int, reflect.int8, reflect.int16, reflect.int32, reflect.int64:
+		if src == nil {
+			return fmt.errorf("converting NULL to %s is unsupported", dv.kind())
+		}
+		s := asString(src)
+		i64, err := strconvParseInt(s, 10, dv.Type().bits())
+		if err != nil {
+			err = strconvErr(err)
+			return fmt.errorf("converting driver.Value type %T (%q) to a %s: %v", src, s, dv.kind(), err)
+		}
+		dv.setInt(i64)
+		return nil
+	case reflect.uint, reflect.uint8, reflect.uint16, reflect.uint32, reflect.uint64:
+		if src == nil {
+			return fmt.errorf("converting NULL to %s is unsupported", dv.kind())
+		}
+		s := asString(src)
+		u64, err := strconvParseUint(s, 10, dv.Type().bits())
+		if err != nil {
+			err = strconvErr(err)
+			return fmt.errorf("converting driver.Value type %T (%q) to a %s: %v", src, s, dv.kind(), err)
+		}
+		dv.setUint(u64)
+		return nil
+	case reflect.float32, reflect.float64:
+		if src == nil {
+			return fmt.errorf("converting NULL to %s is unsupported", dv.kind())
+		}
+		s := asString(src)
+		f64, err := strconvParseFloat(s, dv.Type().bits())
+		if err != nil {
+			err = strconvErr(err)
+			return fmt.errorf("converting driver.Value type %T (%q) to a %s: %v", src, s, dv.kind(), err)
+		}
+		dv.setFloat(f64)
+		return nil
+	case reflect.string:
+		if src == nil {
+			return fmt.errorf("converting NULL to %s is unsupported", dv.kind())
+		}
+		switch v := src.(type) {
+		case string:
+			dv.setString(v)
+			return nil
+		case []byte:
+			dv.setString(string(v))
+			return nil
+		}
+	}
+
+	return fmt.errorf("unsupported Scan, storing driver.Value type %T into type %T", src, dest)
+}
+
+fn strconvErr(err error) error {
+	if ne, ok := err.(Ref[strconv.NumError]); ok {
+		return ne.unwrap()
+	}
+	return err
+}
+
+fn asString(src any) string {
+	switch v := src.(type) {
+	case string:
+		return v
+	case []byte:
+		return string(v)
+	}
+	rv := reflect.valueOf(src)
+	switch rv.kind() {
+	case reflect.int, reflect.int8, reflect.int16, reflect.int32, reflect.int64:
+		return strconv.formatInt(rv.int(), 10)
+	case reflect.uint, reflect.uint8, reflect.uint16, reflect.uint32, reflect.uint64:
+		return strconv.formatUint(rv.uint(), 10)
+	case reflect.float64:
+		return strconv.formatFloat(rv.float(), 'g', -1, 64)
+	case reflect.float32:
+		return strconv.formatFloat(rv.float(), 'g', -1, 32)
+	case reflect.bool:
+		return strconv.formatBool(rv.bool())
+	}
+	return fmt.sprintf("%v", src)
+}
+
+fn asBytes(buf []byte, rv reflect.Value) (b []byte, ok bool) {
+	switch rv.kind() {
+	case reflect.int, reflect.int8, reflect.int16, reflect.int32, reflect.int64:
+		return strconv.appendInt(buf, rv.int(), 10), true
+	case reflect.uint, reflect.uint8, reflect.uint16, reflect.uint32, reflect.uint64:
+		return strconv.appendUint(buf, rv.uint(), 10), true
+	case reflect.float32:
+		return strconv.appendFloat(buf, rv.float(), 'g', -1, 32), true
+	case reflect.float64:
+		return strconv.appendFloat(buf, rv.float(), 'g', -1, 64), true
+	case reflect.bool:
+		return strconv.appendBool(buf, rv.bool()), true
+	case reflect.string:
+		s := rv.string()
+		return append(buf, s...), true
+	}
+	return
+}
+
+var valuerReflectType = reflect.typeFor[driver.Valuer]()
+
+// callValuerValue returns vr.Value(), with one exception:
+// If vr.Value is an auto-generated method on a pointer type and the
+// pointer is nil, it would panic at runtime in the panicwrap
+// method. Treat it like nil instead.
+// Issue 8415.
+//
+// This is so people can implement driver.Value on value types and
+// still use nil pointers to those types to mean nil/NULL, just like
+// string/*string.
+//
+// This function is mirrored in the database/sql/driver package.
+fn callValuerValue(vr driver.Valuer) (v driver.Value, err error) {
+	if rv := reflect.valueOf(vr); rv.kind() == reflect.pointer &&
+		rv.isNil() &&
+		rv.Type().elem().implements(valuerReflectType) {
+		return nil, nil
+	}
+	return vr.value()
+}
+
+// decimal composes or decomposes a decimal value to and from individual parts.
+// There are four parts: a boolean negative flag, a form byte with three possible states
+// (finite=0, infinite=1, NaN=2), a base-2 big-endian integer
+// coefficient (also known as a significand) as a []byte, and an int32 exponent.
+// These are composed into a final value as "decimal = (neg) (form=finite) coefficient * 10 ^ exponent".
+// A zero length coefficient is a zero value.
+// The big-endian integer coefficient stores the most significant byte first (at coefficient[0]).
+// If the form is not finite the coefficient and exponent should be ignored.
+// The negative parameter may be set to true for any form, although implementations are not required
+// to respect the negative parameter in the non-finite form.
+//
+// Implementations may choose to set the negative parameter to true on a zero or NaN value,
+// but implementations that do not differentiate between negative and positive
+// zero or NaN values should ignore the negative parameter without error.
+// If an implementation does not support Infinity it may be converted into a NaN without error.
+// If a value is set that is larger than what is supported by an implementation,
+// an error must be returned.
+// Implementations must return an error if a NaN or Infinity is attempted to be set while neither
+// are supported.
+//
+// NOTE(kardianos): This is an experimental interface. See https://golang.org/issue/30870
+type Decimal interface {
+	DecimalDecompose
+	DecimalCompose
+}
+
+type DecimalDecompose interface {
+	// Decompose returns the internal decimal state in parts.
+	// If the provided buf has sufficient capacity, buf may be returned as the coefficient with
+	// the value set and length set as appropriate.
+	pub decompose(buf []byte) (form byte, negative bool, coefficient []byte, exponent int32)
+}
+
+type DecimalCompose interface {
+	// Compose sets the internal decimal value from parts. If the value cannot be
+	// represented then an error should be returned.
+	pub compose(form byte, negative bool, coefficient []byte, exponent int32) error
+}
