@@ -185,6 +185,7 @@ Ports go bottom up, each wave using only the ones before it.
 | `image/draw`, `image/png`, `image/gif`, `image/jpeg`, `image/internal/imageutil` | done: as Go's; the same pixels decoded and byte-identical encodings on Go's test images |
 | `math/rand` | done: as Go's (the deprecated global `seed` and `read` still to drop); the same sequences as Go's for every source and distribution |
 | `net/mail` | done: as Go's; identical to Go on differential tests |
+| `archive/tar`, `archive/zip`, `mime/multipart` | done: as Go's (embedded headers are named fields: `f.fileHeader.name`); read Go's test archives identically and write byte-identical archives |
 
 `glosstool port` picks Go's portable files, as for `mips64le` (a
 little-endian architecture without assembly in the standard library). What it can't

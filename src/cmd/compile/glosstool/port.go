@@ -38,6 +38,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -126,6 +127,7 @@ type porter struct {
 	pubMeths   map[string]bool          // "T.m" of pub methods, by new names
 	ifaceMeths map[string]bool          // unexported methods of exported interfaces
 	reffed     map[*types2.Var]bool     // locals refLocals made Refs
+	typePkgs   map[string]bool          // packages typeText named, when recording
 	keepRefs   map[types2.Object]bool   // objects whose uses keep the Go name
 	copies     map[types2.Object]string // changed parameters -> their local copies
 	late       []edit                   // closing insertions, after the others at the same offset
@@ -912,6 +914,7 @@ func (p *porter) promoted(x *fixer, sel *syntax.SelectorExpr) {
 // fields: Gloss has no embedding, and the methods may implement
 // interfaces.
 func (p *porter) forwardMethods(x *fixer, f *portFile) {
+	added := map[string]bool{} // imports added
 	for _, d := range f.ast.DeclList {
 		td, ok := d.(*syntax.TypeDecl)
 		if !ok {
@@ -929,6 +932,8 @@ func (p *porter) forwardMethods(x *fixer, f *portFile) {
 			continue
 		}
 		recvName := p.typeText(named)
+		p.typePkgs = map[string]bool{}
+		defer func() { p.typePkgs = nil }()
 		var b strings.Builder
 		seen := map[string]bool{}
 		// The Gloss names the type's own methods and fields take.
@@ -1019,6 +1024,14 @@ func (p *porter) forwardMethods(x *fixer, f *portFile) {
 			}
 		}
 		if b.Len() > 0 {
+			// Import the packages the methods' types name.
+			for path := range p.typePkgs {
+				if !importsPath(f.ast, path) && !added[path] {
+					added[path] = true
+					e := x.end(f.ast.PkgName)
+					x.replace(e, e, "\n\nimport "+strconv.Quote(path))
+				}
+			}
 			// After the line of the struct's closing brace.
 			o := x.off(td.Type.Pos())
 			for o < len(x.src) && x.src[o] != '{' {
@@ -1214,6 +1227,9 @@ func (p *porter) typeText(t types2.Type) string {
 	return types2.TypeString(t, func(pkg *types2.Package) string {
 		if pkg == p.pkg {
 			return ""
+		}
+		if p.typePkgs != nil {
+			p.typePkgs[pkg.Path()] = true
 		}
 		return pkg.Name()
 	})

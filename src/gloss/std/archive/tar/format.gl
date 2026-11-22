@@ -1,0 +1,309 @@
+// Copyright 2016 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package tar
+
+import "strings"
+
+// Format represents the tar archive format.
+//
+// The original tar format was introduced in Unix V7.
+// Since then, there have been multiple competing formats attempting to
+// standardize or extend the V7 format to overcome its limitations.
+// The most common formats are the USTAR, PAX, and GNU formats,
+// each with their own advantages and limitations.
+//
+// The following table captures the capabilities of each format:
+//
+//	                  |  USTAR |       PAX |       GNU
+//	------------------+--------+-----------+----------
+//	Name              |   256B | unlimited | unlimited
+//	Linkname          |   100B | unlimited | unlimited
+//	Size              | uint33 | unlimited |    uint89
+//	Mode              | uint21 |    uint21 |    uint57
+//	Uid/Gid           | uint21 | unlimited |    uint57
+//	Uname/Gname       |    32B | unlimited |       32B
+//	ModTime           | uint33 | unlimited |     int89
+//	AccessTime        |    n/a | unlimited |     int89
+//	ChangeTime        |    n/a | unlimited |     int89
+//	Devmajor/Devminor | uint21 |    uint21 |    uint57
+//	------------------+--------+-----------+----------
+//	string encoding   |  ASCII |     UTF-8 |    binary
+//	sub-second times  |     no |       yes |        no
+//	sparse files      |     no |       yes |       yes
+//
+// The table's upper portion shows the [Header] fields, where each format reports
+// the maximum number of bytes allowed for each string field and
+// the integer type used to store each numeric field
+// (where timestamps are stored as the number of seconds since the Unix epoch).
+//
+// The table's lower portion shows specialized features of each format,
+// such as supported string encodings, support for sub-second timestamps,
+// or support for sparse files.
+//
+// The Writer currently provides no support for sparse files.
+pub type Format int
+
+// Constants to identify various tar formats.
+pub const (
+	// FormatUnknown indicates that the format is unknown.
+	formatUnknown Format = 0
+	// FormatUSTAR represents the USTAR header format defined in POSIX.1-1988.
+	//
+	// While this format is compatible with most tar readers,
+	// the format has several limitations making it unsuitable for some usages.
+	// Most notably, it cannot support sparse files, files larger than 8GiB,
+	// filenames larger than 256 characters, and non-ASCII filenames.
+	//
+	// Reference:
+	//	http://pubs.opengroup.org/onlinepubs/9699919799/utilities/pax.html#tag_20_92_13_06
+	formatUSTAR Format = 2
+	// FormatPAX represents the PAX header format defined in POSIX.1-2001.
+	//
+	// PAX extends USTAR by writing a special file with Typeflag TypeXHeader
+	// preceding the original header. This file contains a set of key-value
+	// records, which are used to overcome USTAR's shortcomings, in addition to
+	// providing the ability to have sub-second resolution for timestamps.
+	//
+	// Some newer formats add their own extensions to PAX by defining their
+	// own keys and assigning certain semantic meaning to the associated values.
+	// For example, sparse file support in PAX is implemented using keys
+	// defined by the GNU manual (e.g., "GNU.sparse.map").
+	//
+	// Reference:
+	//	http://pubs.opengroup.org/onlinepubs/009695399/utilities/pax.html
+	formatPAX Format = 4
+	// FormatGNU represents the GNU header format.
+	//
+	// The GNU header format is older than the USTAR and PAX standards and
+	// is not compatible with them. The GNU format supports
+	// arbitrary file sizes, filenames of arbitrary encoding and length,
+	// sparse files, and other features.
+	//
+	// It is recommended that PAX be chosen over GNU unless the target
+	// application can only parse GNU formatted archives.
+	//
+	// Reference:
+	//	https://www.gnu.org/software/tar/manual/html_node/Standard.html
+	formatGNU Format = 8
+)
+
+const (
+	// Deliberately hide the meaning of constants from public API.
+	_ Format = 0 // Sequence of 0, 0, 1, 2, 4, 8, etc...
+	// The format of the original Unix V7 tar tool prior to standardization.
+	formatV7 Format = 1
+	// Schily's tar format, which is incompatible with USTAR.
+	// This does not cover STAR extensions to the PAX format; these fall under
+	// the PAX format.
+	formatSTAR Format = 16
+	formatMax Format = 32
+)
+
+fn (f Format) has(f2 Format) bool   { return f&f2 != 0 }
+fn (f Ref[Format]) mayBe(f2 Format)     { f.set(f.get() | (f2)) }
+fn (f Ref[Format]) mayOnlyBe(f2 Format) { f.set(f.get() & (f2)) }
+fn (f Ref[Format]) mustNotBe(f2 Format) { f.set(f.get() &^ (f2)) }
+
+var formatNames = map[Format]string({
+	formatV7: "V7", formatUSTAR: "USTAR", formatPAX: "PAX", formatGNU: "GNU", formatSTAR: "STAR",
+})
+
+pub fn (f Format) string() string {
+	var ss []string
+	for f2 := Format(1); f2 < formatMax; f2 <<= 1 {
+		if f.has(f2) {
+			ss = append(ss, formatNames[f2])
+		}
+	}
+	switch len(ss) {
+	case 0:
+		return "<unknown>"
+	case 1:
+		return ss[0]
+	default:
+		return "(" + strings.join(ss, " | ") + ")"
+	}
+}
+
+// Magics used to identify various formats.
+const (
+	magicGNU, versionGNU     = "ustar ", " \x00"
+	magicUSTAR, versionUSTAR = "ustar\x00", "00"
+	trailerSTAR              = "tar\x00"
+)
+
+// Size constants from various tar specifications.
+const (
+	blockSize  = 512 // Size of each block in a tar stream
+	nameSize   = 100 // Max length of the name field in USTAR format
+	prefixSize = 155 // Max length of the prefix field in USTAR format
+
+	// Max length of a special file (PAX header, GNU long name or link).
+	// This matches the limit used by libarchive.
+	maxSpecialFileSize = 1 << 20
+
+	// Maximum number of sparse file entries.
+	// We should never actually hit this limit
+	// (every sparse encoding will first be limited by maxSpecialFileSize),
+	// but this adds an additional layer of defense.
+	maxSparseFileEntries = 1 << 20
+)
+
+// blockPadding computes the number of bytes needed to pad offset up to the
+// nearest block edge where 0 <= n < blockSize.
+fn blockPadding(offset int64) (n int64) {
+	return -offset & (blockSize - 1)
+}
+
+var zeroBlock Block
+
+type Block [blockSize]byte
+
+// Convert block to any number of formats.
+fn (b Ref[Block]) toV7() Ref[HeaderV7]       { return (Ref[HeaderV7])(b) }
+fn (b Ref[Block]) toGNU() Ref[HeaderGNU]     { return (Ref[HeaderGNU])(b) }
+fn (b Ref[Block]) toSTAR() Ref[HeaderSTAR]   { return (Ref[HeaderSTAR])(b) }
+fn (b Ref[Block]) toUSTAR() Ref[HeaderUSTAR] { return (Ref[HeaderUSTAR])(b) }
+fn (b Ref[Block]) toSparse() SparseArray { return SparseArray(b[:]) }
+
+// getFormat checks that the block is a valid tar header based on the checksum.
+// It then attempts to guess the specific format based on magic values.
+// If the checksum fails, then FormatUnknown is returned.
+fn (b Ref[Block]) getFormat() Format {
+	// Verify checksum.
+	var p Parser
+	value := p.parseOctal(b.toV7().chksum())
+	chksum1, chksum2 := b.computeChecksum()
+	if p.err != nil || (value != chksum1 && value != chksum2) {
+		return formatUnknown
+	}
+
+	// Guess the magic values.
+	magic := string(b.toUSTAR().magic())
+	version := string(b.toUSTAR().version())
+	trailer := string(b.toSTAR().trailer())
+	switch {
+	case magic == magicUSTAR && trailer == trailerSTAR:
+		return formatSTAR
+	case magic == magicUSTAR:
+		return formatUSTAR | formatPAX
+	case magic == magicGNU && version == versionGNU:
+		return formatGNU
+	default:
+		return formatV7
+	}
+}
+
+// setFormat writes the magic values necessary for specified format
+// and then updates the checksum accordingly.
+fn (b Ref[Block]) setFormat(format Format) {
+	// Set the magic values.
+	switch {
+	case format.has(formatV7):
+		// Do nothing.
+	case format.has(formatGNU):
+		copy(b.toGNU().magic(), magicGNU)
+		copy(b.toGNU().version(), versionGNU)
+	case format.has(formatSTAR):
+		copy(b.toSTAR().magic(), magicUSTAR)
+		copy(b.toSTAR().version(), versionUSTAR)
+		copy(b.toSTAR().trailer(), trailerSTAR)
+	case format.has(formatUSTAR | formatPAX):
+		copy(b.toUSTAR().magic(), magicUSTAR)
+		copy(b.toUSTAR().version(), versionUSTAR)
+	default:
+		panic("invalid format")
+	}
+
+	// Update checksum.
+	// This field is special in that it is terminated by a NULL then space.
+	var f Formatter
+	field := b.toV7().chksum()
+	chksum, _ := b.computeChecksum() // Possible values are 256..128776
+	f.formatOctal(field[:7], chksum) // Never fails since 128776 < 262143
+	field[7] = ' '
+}
+
+// computeChecksum computes the checksum for the header block.
+// POSIX specifies a sum of the unsigned byte values, but the Sun tar used
+// signed byte values.
+// We compute and return both.
+fn (b Ref[Block]) computeChecksum() (unsigned, signed int64) {
+	for i, c := range b {
+		if 148 <= i && i < 156 {
+			c = ' ' // Treat the checksum field itself as all spaces.
+		}
+		unsigned += int64(c)
+		signed += int64(int8(c))
+	}
+	return unsigned, signed
+}
+
+// reset clears the block with all zeros.
+fn (b Ref[Block]) reset() {
+	b.set(Block([]))
+}
+
+type HeaderV7 [blockSize]byte
+
+fn (h Ref[HeaderV7]) name() []byte     { return h[000:][:100] }
+fn (h Ref[HeaderV7]) mode() []byte     { return h[100:][:8] }
+fn (h Ref[HeaderV7]) uid() []byte      { return h[108:][:8] }
+fn (h Ref[HeaderV7]) gid() []byte      { return h[116:][:8] }
+fn (h Ref[HeaderV7]) size() []byte     { return h[124:][:12] }
+fn (h Ref[HeaderV7]) modTime() []byte  { return h[136:][:12] }
+fn (h Ref[HeaderV7]) chksum() []byte   { return h[148:][:8] }
+fn (h Ref[HeaderV7]) typeFlag() []byte { return h[156:][:1] }
+fn (h Ref[HeaderV7]) linkName() []byte { return h[157:][:100] }
+
+type HeaderGNU [blockSize]byte
+
+fn (h Ref[HeaderGNU]) v7() Ref[HeaderV7]       { return (Ref[HeaderV7])(h) }
+fn (h Ref[HeaderGNU]) magic() []byte       { return h[257:][:6] }
+fn (h Ref[HeaderGNU]) version() []byte     { return h[263:][:2] }
+fn (h Ref[HeaderGNU]) userName() []byte    { return h[265:][:32] }
+fn (h Ref[HeaderGNU]) groupName() []byte   { return h[297:][:32] }
+fn (h Ref[HeaderGNU]) devMajor() []byte    { return h[329:][:8] }
+fn (h Ref[HeaderGNU]) devMinor() []byte    { return h[337:][:8] }
+fn (h Ref[HeaderGNU]) accessTime() []byte  { return h[345:][:12] }
+fn (h Ref[HeaderGNU]) changeTime() []byte  { return h[357:][:12] }
+fn (h Ref[HeaderGNU]) sparse() SparseArray { return SparseArray(h[386:][:24*4+1]) }
+fn (h Ref[HeaderGNU]) realSize() []byte    { return h[483:][:12] }
+
+type HeaderSTAR [blockSize]byte
+
+fn (h Ref[HeaderSTAR]) v7() Ref[HeaderV7]      { return (Ref[HeaderV7])(h) }
+fn (h Ref[HeaderSTAR]) magic() []byte      { return h[257:][:6] }
+fn (h Ref[HeaderSTAR]) version() []byte    { return h[263:][:2] }
+fn (h Ref[HeaderSTAR]) userName() []byte   { return h[265:][:32] }
+fn (h Ref[HeaderSTAR]) groupName() []byte  { return h[297:][:32] }
+fn (h Ref[HeaderSTAR]) devMajor() []byte   { return h[329:][:8] }
+fn (h Ref[HeaderSTAR]) devMinor() []byte   { return h[337:][:8] }
+fn (h Ref[HeaderSTAR]) prefix() []byte     { return h[345:][:131] }
+fn (h Ref[HeaderSTAR]) accessTime() []byte { return h[476:][:12] }
+fn (h Ref[HeaderSTAR]) changeTime() []byte { return h[488:][:12] }
+fn (h Ref[HeaderSTAR]) trailer() []byte    { return h[508:][:4] }
+
+type HeaderUSTAR [blockSize]byte
+
+fn (h Ref[HeaderUSTAR]) v7() Ref[HeaderV7]     { return (Ref[HeaderV7])(h) }
+fn (h Ref[HeaderUSTAR]) magic() []byte     { return h[257:][:6] }
+fn (h Ref[HeaderUSTAR]) version() []byte   { return h[263:][:2] }
+fn (h Ref[HeaderUSTAR]) userName() []byte  { return h[265:][:32] }
+fn (h Ref[HeaderUSTAR]) groupName() []byte { return h[297:][:32] }
+fn (h Ref[HeaderUSTAR]) devMajor() []byte  { return h[329:][:8] }
+fn (h Ref[HeaderUSTAR]) devMinor() []byte  { return h[337:][:8] }
+fn (h Ref[HeaderUSTAR]) prefix() []byte    { return h[345:][:155] }
+
+type SparseArray []byte
+
+fn (s SparseArray) entry(i int) SparseElem { return SparseElem(s[i*24:]) }
+fn (s SparseArray) isExtended() []byte     { return s[24*s.maxEntries():][:1] }
+fn (s SparseArray) maxEntries() int        { return len(s) / 24 }
+
+type SparseElem []byte
+
+fn (s SparseElem) offset() []byte { return s[00:][:12] }
+fn (s SparseElem) length() []byte { return s[12:][:12] }
