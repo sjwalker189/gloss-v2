@@ -46,8 +46,8 @@ routines (`IndexByte`, `Count`, `Equal`, `Compare`, `Index`) are in
 
 Some packages are the runtime's interface more than libraries: their
 types are what the scheduler, the garbage collector and the memory model
-know (`sync`, `sync/atomic`), or what generators and range-over-func are
-built on (`iter`). Their Gloss versions alias Go's types through
+know (`sync`, `sync/atomic`), what generators and range-over-func are
+built on (`iter`), or the runtime's clocks and timers (`time`). Their Gloss versions alias Go's types through
 `gloss/sys`, so Gloss and Go code share them, and their functions
 wrap Go's. The Odin runtime will implement them natively. Library code,
 the rest, is rewritten in Gloss.
@@ -194,6 +194,7 @@ Ports go bottom up, each wave using only the ones before it.
 | `image/draw`, `image/png`, `image/gif`, `image/jpeg`, `image/internal/imageutil` | done: as Go's; the same pixels decoded and byte-identical encodings on Go's test images |
 | `math/rand` | done: as Go's (the deprecated global `seed` and `read` still to drop); the same sequences as Go's for every source and distribution |
 | `math/rand/v2` | done: as Go's (`rand.n` is `N`; no `uintptr` in its constraint); PCG and ChaCha8 give Go's sequences |
+| `time` | done: runtime-backed (the runtime's clocks and timers): `Time`, `Duration`, `Location`, `Timer`, ... are Go's (through `gloss/sys`), so Go packages that take and return times work with Gloss code; functions wrap Go's; layouts and units are Gloss constants (`time.RFC3339`, `time.second`) |
 | `net/mail` | done: as Go's; identical to Go on differential tests |
 | `archive/tar`, `archive/zip`, `mime/multipart` | done: as Go's (embedded headers are named fields: `f.fileHeader.name`); read Go's test archives identically and write byte-identical archives |
 | `text/template/parse` | done: as Go's, but a complex constant's `NumberNode` holds `real` and `imag` parts (Gloss has no complex numbers); the same trees and errors as Go's |
