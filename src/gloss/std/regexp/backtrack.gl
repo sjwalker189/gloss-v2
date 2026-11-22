@@ -1,0 +1,373 @@
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// backtrack is a regular expression search with submatch
+// tracking for small regular expressions and texts. It allocates
+// a bit vector with (length of input) * (length of prog) bits,
+// to make sure it never explores the same (character position, instruction)
+// state multiple times. This limits the search to run in time linear in
+// the length of the test.
+//
+// backtrack is a fast replacement for the NFA code on small
+// regexps when onepass cannot be used.
+
+package regexp
+
+import (
+	"regexp/syntax"
+	"sync"
+)
+
+// A job is an entry on the backtracker's job stack. It holds
+// the instruction pc and the position in the input.
+type Job struct {
+	pc  uint32
+	arg bool
+	pos int
+}
+
+const (
+	visitedBits        = 32
+	maxBacktrackProg   = 500        // len(prog.Inst) <= max
+	maxBacktrackVector = 256 * 1024 // bit vector size <= max (bits)
+)
+
+// bitState holds state for the backtracker.
+type BitState struct {
+	end      int
+	cap      []int
+	matchcap []int
+	jobs     []Job
+	visited  []uint32
+
+	inputs Inputs
+}
+
+var bitStatePool sync.Pool
+
+fn newBitState() Ref[BitState] {
+	b, ok := bitStatePool.get().(Ref[BitState])
+	if !ok {
+		b = Ref(BitState())
+	}
+	return b
+}
+
+fn freeBitState(b Ref[BitState]) {
+	b.inputs.clear()
+	bitStatePool.put(b)
+}
+
+// maxBitStateLen returns the maximum length of a string to search with
+// the backtracker using prog.
+fn maxBitStateLen(prog Ref[syntax.Prog]) int {
+	if !shouldBacktrack(prog) {
+		return 0
+	}
+	return maxBacktrackVector / len(prog.inst)
+}
+
+// shouldBacktrack reports whether the program is too
+// long for the backtracker to run.
+fn shouldBacktrack(prog Ref[syntax.Prog]) bool {
+	return len(prog.inst) <= maxBacktrackProg
+}
+
+// reset resets the state of the backtracker.
+// end is the end position in the input.
+// ncap is the number of captures.
+fn (b Ref[BitState]) reset(prog Ref[syntax.Prog], end int, ncap int) {
+	b.end = end
+
+	if cap(b.jobs) == 0 {
+		b.jobs = make([]Job, 0, 256)
+	} else {
+		b.jobs = b.jobs[:0]
+	}
+
+	visitedSize := (len(prog.inst)*(end+1) + visitedBits - 1) / visitedBits
+	if cap(b.visited) < visitedSize {
+		b.visited = make([]uint32, visitedSize, maxBacktrackVector/visitedBits)
+	} else {
+		b.visited = b.visited[:visitedSize]
+		clear(b.visited) // set to 0
+	}
+
+	if cap(b.cap) < ncap {
+		b.cap = make([]int, ncap)
+	} else {
+		b.cap = b.cap[:ncap]
+	}
+	for i := range b.cap {
+		b.cap[i] = -1
+	}
+
+	if cap(b.matchcap) < ncap {
+		b.matchcap = make([]int, ncap)
+	} else {
+		b.matchcap = b.matchcap[:ncap]
+	}
+	for i := range b.matchcap {
+		b.matchcap[i] = -1
+	}
+}
+
+// shouldVisit reports whether the combination of (pc, pos) has not
+// been visited yet.
+fn (b Ref[BitState]) shouldVisit(pc uint32, pos int) bool {
+	n := uint(int(pc)*(b.end+1) + pos)
+	if b.visited[n/visitedBits]&(1<<(n&(visitedBits-1))) != 0 {
+		return false
+	}
+	b.visited[n/visitedBits] |= 1 << (n & (visitedBits - 1))
+	return true
+}
+
+// push pushes (pc, pos, arg) onto the job stack if it should be
+// visited.
+fn (b Ref[BitState]) push(re Ref[Regexp], pc uint32, pos int, arg bool) {
+	// Only check shouldVisit when arg is false.
+	// When arg is true, we are continuing a previous visit.
+	if re.prog.inst[pc].op != syntax.instFail && (arg || b.shouldVisit(pc, pos)) {
+		b.jobs = append(b.jobs, Job(pc: pc, arg: arg, pos: pos))
+	}
+}
+
+// tryBacktrack runs a backtracking search starting at pos.
+fn (re Ref[Regexp]) tryBacktrack(b Ref[BitState], i Input, pc uint32, pos int) bool {
+	longest := re.longest
+
+	b.push(re, pc, pos, false)
+jobs:
+	for len(b.jobs) > 0 {
+		l := len(b.jobs) - 1
+		// Pop job off the stack.
+		pc := b.jobs[l].pc
+		pos := b.jobs[l].pos
+		arg := b.jobs[l].arg
+		b.jobs = b.jobs[:l]
+
+		// Optimization: rather than push and pop,
+		// code that is going to Push and continue
+		// the loop simply updates ip, p, and arg
+		// and jumps to CheckAndLoop. We have to
+		// do the ShouldVisit check that Push
+		// would have, but we avoid the stack
+		// manipulation.
+		first := true
+	CheckAndLoop:
+		for {
+			if !first && !b.shouldVisit(pc, pos) {
+				continue jobs
+			}
+			first = false
+
+		inst := &re.prog.inst[pc]
+
+		switch inst.op {
+		default:
+			panic("bad inst")
+		case syntax.instFail:
+			panic("unexpected InstFail")
+		case syntax.instAlt:
+			// Cannot just
+			//   b.push(inst.Out, pos, false)
+			//   b.push(inst.Arg, pos, false)
+			// If during the processing of inst.Out, we encounter
+			// inst.Arg via another path, we want to process it then.
+			// Pushing it here will inhibit that. Instead, re-push
+			// inst with arg==true as a reminder to push inst.Arg out
+			// later.
+			if arg {
+				// Finished inst.Out; try inst.Arg.
+				arg = false
+				pc = inst.arg
+				continue CheckAndLoop
+			} else {
+				b.push(re, pc, pos, true)
+				pc = inst.out
+				continue CheckAndLoop
+			}
+
+		case syntax.instAltMatch:
+			// One opcode consumes runes; the other leads to match.
+			switch re.prog.inst[inst.out].op {
+			case syntax.instRune, syntax.instRune1, syntax.instRuneAny, syntax.instRuneAnyNotNL:
+				// inst.Arg is the match.
+				b.push(re, inst.arg, pos, false)
+				pc = inst.arg
+				pos = b.end
+				continue CheckAndLoop
+			}
+			// inst.Out is the match - non-greedy
+			b.push(re, inst.out, b.end, false)
+			pc = inst.out
+			continue CheckAndLoop
+
+		case syntax.instRune:
+			r, width := i.step(pos)
+			if !inst.matchRune(r) {
+				continue jobs
+			}
+			pos += width
+			pc = inst.out
+			continue CheckAndLoop
+
+		case syntax.instRune1:
+			r, width := i.step(pos)
+			if r != inst.rune[0] {
+				continue jobs
+			}
+			pos += width
+			pc = inst.out
+			continue CheckAndLoop
+
+		case syntax.instRuneAnyNotNL:
+			r, width := i.step(pos)
+			if r == '\n' || r == endOfText {
+				continue jobs
+			}
+			pos += width
+			pc = inst.out
+			continue CheckAndLoop
+
+		case syntax.instRuneAny:
+			r, width := i.step(pos)
+			if r == endOfText {
+				continue jobs
+			}
+			pos += width
+			pc = inst.out
+			continue CheckAndLoop
+
+		case syntax.instCapture:
+			if arg {
+				// Finished inst.Out; restore the old value.
+				b.cap[inst.arg] = pos
+				continue jobs
+			} else {
+				if inst.arg < uint32(len(b.cap)) {
+					// Capture pos to register, but save old value.
+					b.push(re, pc, b.cap[inst.arg], true) // come back when we're done.
+					b.cap[inst.arg] = pos
+				}
+				pc = inst.out
+				continue CheckAndLoop
+			}
+
+		case syntax.instEmptyWidth:
+			flag := i.context(pos)
+			if !flag.match(syntax.EmptyOp(inst.arg)) {
+				continue jobs
+			}
+			pc = inst.out
+			continue CheckAndLoop
+
+		case syntax.instNop:
+			pc = inst.out
+			continue CheckAndLoop
+
+		case syntax.instMatch:
+			// We found a match. If the caller doesn't care
+			// where the match is, no point going further.
+			if len(b.cap) == 0 {
+				return true
+			}
+
+			// Record best match so far.
+			// Only need to check end point, because this entire
+			// call is only considering one start position.
+			if len(b.cap) > 1 {
+				b.cap[1] = pos
+			}
+			if old := b.matchcap[1]; old == -1 || (longest && pos > 0 && pos > old) {
+				copy(b.matchcap, b.cap)
+			}
+
+			// If going for first match, we're done.
+			if !longest {
+				return true
+			}
+
+			// If we used the entire text, no longer match is possible.
+			if pos == b.end {
+				return true
+			}
+
+			// Otherwise, continue on in hope of a longer match.
+			continue jobs
+		}
+			continue jobs
+		}
+	}
+
+	return longest && len(b.matchcap) > 1 && b.matchcap[1] >= 0
+}
+
+// backtrack runs a backtracking search of prog on the input starting at pos.
+fn (re Ref[Regexp]) backtrack(ib []byte, is string, pos int, ncap int, dstCap []int) []int {
+	pos_ := pos
+	dstCap_ := dstCap
+	startCond := re.cond
+	if startCond == ^syntax.EmptyOp(0) { // impossible
+		return nil
+	}
+	if startCond&syntax.emptyBeginText != 0 && pos_ != 0 {
+		// Anchored match, past beginning of text.
+		return nil
+	}
+
+	b := newBitState()
+	match := fn() []int {
+		dstCap_ = append(dstCap_, b.matchcap...)
+		freeBitState(b)
+		return dstCap_
+	}
+	i, end := b.inputs.init(nil, ib, is)
+	b.reset(re.prog, end, ncap)
+
+	// Anchored search must start at the beginning of the input
+	if startCond&syntax.emptyBeginText != 0 {
+		if len(b.cap) > 0 {
+			b.cap[0] = pos_
+		}
+		if !re.tryBacktrack(b, i, uint32(re.prog.start), pos_) {
+			freeBitState(b)
+			return nil
+		}
+	} else {
+
+		// Unanchored search, starting from each possible text position.
+		// Notice that we have to try the empty string at the end of
+		// the text, so the loop condition is pos <= end, not pos < end.
+		// This looks like it's quadratic in the size of the text,
+		// but we are not clearing visited between calls to TrySearch,
+		// so no work is duplicated and it ends up still being linear.
+		width := -1
+		for ; pos_ <= end && width != 0; pos_ += width {
+			if len(re.prefix) > 0 {
+				// Match requires literal prefix; fast search for it.
+				advance := i.index(re, pos_)
+				if advance < 0 {
+					freeBitState(b)
+					return nil
+				}
+				pos_ += advance
+			}
+
+			if len(b.cap) > 0 {
+				b.cap[0] = pos_
+			}
+			if re.tryBacktrack(b, i, uint32(re.prog.start), pos_) {
+				// Match must be leftmost; done.
+				return match()
+			}
+			_, width = i.step(pos_)
+		}
+		freeBitState(b)
+		return nil
+	}
+
+	return match()
+}

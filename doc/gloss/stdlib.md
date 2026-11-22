@@ -163,6 +163,7 @@ Ports go bottom up, each wave using only the ones before it.
 | `fmt` | done: as Go's; prints Go's complex and `uintptr` values (through reflection and `gloss/sys`) but doesn't scan complex numbers; identical to Go's `sprintf` across verbs, flags and kinds of values; uses Go's `reflect` and `internal/fmtsort` for now |
 | `html`, `encoding/pem`, `encoding/ascii85`, `mime/quotedprintable` | done: as Go's (`pem.Block.Type` keeps its Go name: `type` is a keyword); identical to Go on differential tests |
 | `net/url` | done: as Go's; identical to Go on differential tests |
+| `regexp` | done: as Go's; `goto`s rewritten in Go first (an inner loop, closures for epilogues), checked by Go's own regexp tests; identical to Go on differential tests; 1.04x Go |
 | `regexp/syntax` | done: as Go's; identical parse, simplify and compile results |
 | `encoding/csv`, `text/tabwriter` | done: as Go's; identical to Go on differential tests |
 | `bufio` | done: as Go's; `ReadWriter` has named `reader` and `writer` fields and forwards their methods; identical to Go on differential tests |
