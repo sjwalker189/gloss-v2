@@ -182,6 +182,9 @@ Ports go bottom up, each wave using only the ones before it.
 | `io/fs`, `mime` | done: as Go's (`FileMode.Type` keeps its Go name: `type` is a keyword); `fs.PathError` is Go's (through `gloss/sys`) so that errors from Go's `os` match it; identical to Go on differential tests |
 | `flag` | done: as Go's (`flag.Func` keeps its Go name); parses and reports errors as Go's |
 | `log`, `log/internal` | done: as Go's (`log.Default` keeps its Go name); program counters are `sys.PC`, whose file and line `sys.pcFileLine` finds |
+| `image/draw`, `image/png`, `image/gif`, `image/jpeg`, `image/internal/imageutil` | done: as Go's; the same pixels decoded and byte-identical encodings on Go's test images |
+| `math/rand` | done: as Go's (the deprecated global `seed` and `read` still to drop); the same sequences as Go's for every source and distribution |
+| `net/mail` | done: as Go's; identical to Go on differential tests |
 
 `glosstool port` picks Go's portable files, as for `mips64le` (a
 little-endian architecture without assembly in the standard library). What it can't

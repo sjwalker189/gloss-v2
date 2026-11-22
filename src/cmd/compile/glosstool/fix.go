@@ -340,10 +340,8 @@ func matchBrackets(src []byte) map[int]int {
 				}
 			}
 		case '`':
+			// (A raw string has no escapes.)
 			for i++; i < len(src) && src[i] != '`'; i++ {
-				if src[i] == '\\' {
-					i++
-				}
 			}
 		case '(', '[', '{':
 			stack = append(stack, i)
@@ -562,6 +560,12 @@ func (x *fixer) compositeLit(lit *syntax.CompositeLit, parent syntax.Node) {
 				}
 			}
 			inferred = isDefaultElem(t.Key, keys) && isDefaultElem(t.Value, vals)
+			for _, k := range keys {
+				if _, ok := k.(*syntax.Name); ok {
+					// {name: v} would be a struct value: keep the type.
+					inferred = false
+				}
+			}
 		}
 		body := ""
 		if isMap && len(lit.ElemList) == 0 {

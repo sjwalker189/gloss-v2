@@ -295,8 +295,17 @@ func (check *Checker) refReceivers(files []*syntax.File) {
 func (check *Checker) lowerRefs() {
 	for c, T := range check.refs {
 		l := &lowerer{check, c.Pos()}
-		n := l.builtinCall("new", makeSig(NewPointer(T), T), NewPointer(T), false, c.ArgList[0])
+		arg := c.ArgList[0]
+		if t := arg.GetTypeInfo().Type; t != nil && !Identical(t, T) && isTyped(t) {
+			// Ref[T](v) of a v of another type assignable to T: new(T(v))
+			conv := &syntax.CallExpr{Fun: l.typeExpr(T), ArgList: []syntax.Expr{arg}}
+			conv.SetPos(arg.Pos())
+			check.recordTypeAndValue(conv, value, T, nil)
+			arg = conv
+		}
+		n := l.builtinCall("new", makeSig(NewPointer(T), T), NewPointer(T), false, arg)
 		c.Fun = n.Fun
+		c.ArgList[0] = arg
 	}
 	for c, T := range check.refCalls {
 		l := &lowerer{check, c.Pos()}

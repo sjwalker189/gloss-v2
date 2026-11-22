@@ -121,22 +121,24 @@ type porter struct {
 	files []*portFile
 	notes []string
 
-	renamed  map[types2.Object]string // objects whose names change
-	pub      map[string]bool          // new names of pub package-level objects
-	pubMeths map[string]bool          // "T.m" of pub methods, by new names
-	keepRefs map[types2.Object]bool   // objects whose uses keep the Go name
-	copies   map[types2.Object]string // changed parameters -> their local copies
-	late     []edit                   // closing insertions, after the others at the same offset
-	needSys  bool                     // the file being ported needs gloss/sys
+	renamed    map[types2.Object]string // objects whose names change
+	pub        map[string]bool          // new names of pub package-level objects
+	pubMeths   map[string]bool          // "T.m" of pub methods, by new names
+	ifaceMeths map[string]bool          // unexported methods of exported interfaces
+	reffed     map[*types2.Var]bool     // locals refLocals made Refs
+	keepRefs   map[types2.Object]bool   // objects whose uses keep the Go name
+	copies     map[types2.Object]string // changed parameters -> their local copies
+	late       []edit                   // closing insertions, after the others at the same offset
+	needSys    bool                     // the file being ported needs gloss/sys
 
 	exportedIfaces map[*syntax.InterfaceType]bool // the interface types of exported type declarations
-	handled  map[syntax.Node]bool     // pointer operations already rewritten
-	compat   map[string]compatEntry   // Go APIs used whose Gloss versions differ
-	pkgUses  map[string]int           // uses of the imports in the file being ported, by path
+	handled        map[syntax.Node]bool           // pointer operations already rewritten
+	compat         map[string]compatEntry         // Go APIs used whose Gloss versions differ
+	pkgUses        map[string]int                 // uses of the imports in the file being ported, by path
 }
 
 func newPorter(dir string, names []string) (*porter, error) {
-	p := &porter{renamed: map[types2.Object]string{}, pub: map[string]bool{}, pubMeths: map[string]bool{}, keepRefs: map[types2.Object]bool{}, copies: map[types2.Object]string{}, handled: map[syntax.Node]bool{}}
+	p := &porter{renamed: map[types2.Object]string{}, pub: map[string]bool{}, pubMeths: map[string]bool{}, ifaceMeths: map[string]bool{}, reffed: map[*types2.Var]bool{}, keepRefs: map[types2.Object]bool{}, copies: map[types2.Object]string{}, handled: map[syntax.Node]bool{}}
 	var files []*syntax.File
 	for _, name := range names {
 		src, err := os.ReadFile(filepath.Join(dir, name))
@@ -398,6 +400,11 @@ func (p *porter) planRenames() {
 			if it, ok := obj.Type().Underlying().(*types2.Interface); ok {
 				// The methods of the package's interfaces are lowerCamel too.
 				for i := range it.NumExplicitMethods() {
+					if m := it.ExplicitMethod(i); !m.Exported() && obj.Exported() {
+						// A pub interface's methods are all exported, so
+						// the methods that implement them must be pub.
+						p.ifaceMeths[m.Name()] = true
+					}
 					if m := it.ExplicitMethod(i); m.Exported() && !glossKeywords[lowerCamel(m.Name())] {
 						p.renamed[m] = lowerCamel(m.Name())
 					}
@@ -617,7 +624,7 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 			if n.Body != nil {
 				p.copyChangedParams(x, n.Recv, n.Type, n.Body)
 				p.refLocals(x, n.Body)
-				p.refVars(x, n.Body)
+				p.refVars(x, n)
 			}
 		case *syntax.FuncLit:
 			p.copyChangedParams(x, nil, n.Type, n.Body)
@@ -783,6 +790,15 @@ func (p *porter) copyChangedParams(x *fixer, recv *syntax.Field, ftype *syntax.F
 		case *syntax.RangeClause:
 			if !n.Def && n.Lhs != nil {
 				lhs(n.Lhs)
+			}
+		}
+		return true
+	})
+	// Parameters whose address is taken are refVars's.
+	syntax.Inspect(body, func(n syntax.Node) bool {
+		if a, ok := n.(*syntax.Operation); ok && a.Op == syntax.And && a.Y == nil {
+			if name, ok := syntax.Unparen(a.X).(*syntax.Name); ok {
+				delete(changed, p.info.Uses[name])
 			}
 		}
 		return true
@@ -1357,6 +1373,9 @@ func (p *porter) refLocals(x *fixer, body *syntax.BlockStmt) {
 		}
 		end := x.end(l.decl.Type)
 		x.replace(start, end, name.Value+" := Ref("+x.text(l.decl.Type)+"())")
+		if v, ok := p.info.Defs[name].(*types2.Var); ok {
+			p.reffed[v] = true
+		}
 		for _, a := range l.addrs {
 			p.handled[a] = true
 			o := x.off(a.Pos())
@@ -1774,7 +1793,7 @@ func (p *porter) isPubMethod(d *syntax.FuncDecl) bool {
 		break
 	}
 	n, ok := t.(*syntax.Name)
-	return ok && p.pubMeths[n.Value+"."+d.Name.Value]
+	return ok && p.pubMeths[n.Value+"."+d.Name.Value] || p.ifaceMeths[d.Name.Value]
 }
 
 func declGroup(d syntax.Decl) *syntax.Group {

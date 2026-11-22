@@ -5,6 +5,8 @@
 package main
 
 import (
+	"strings"
+
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
 )
@@ -20,27 +22,83 @@ import (
 //
 // It leaves a variable alone (for port to report) if it can't rewrite
 // one of its uses or its declaration.
-func (p *porter) refVars(x *fixer, body *syntax.BlockStmt) {
+func (p *porter) refVars(x *fixer, fd *syntax.FuncDecl) {
+	body := fd.Body
+	// The parameters of fd and of its function literals, and their bodies.
+	params := map[*types2.Var]*syntax.BlockStmt{}
+	addParams := func(fields []*syntax.Field, b *syntax.BlockStmt) {
+		for _, f := range fields {
+			if f != nil && f.Name != nil {
+				if v, ok := p.info.Defs[f.Name].(*types2.Var); ok {
+					params[v] = b
+				}
+			}
+		}
+	}
+	addParams(append([]*syntax.Field{fd.Recv}, fd.Type.ParamList...), body)
+	syntax.Inspect(body, func(n syntax.Node) bool {
+		if fl, ok := n.(*syntax.FuncLit); ok {
+			addParams(fl.Type.ParamList, fl.Body)
+		}
+		return true
+	})
 	type use struct {
 		name   *syntax.Name
 		parent syntax.Node
 	}
 	type local struct {
-		addrs []*syntax.Operation
-		uses  []use
-		decl  syntax.Node // *syntax.VarDecl or *syntax.AssignStmt
+		places []*syntax.Operation // &x[i], &x.f: places in x, shared once x is a Ref
+		addrs  []*syntax.Operation
+		uses   []use
+		decl   syntax.Node // *syntax.VarDecl or *syntax.AssignStmt
 	}
 	locals := map[*types2.Var]*local{}
+	localVar := func(name *syntax.Name) (*types2.Var, *local) {
+		v, ok := p.info.Uses[name].(*types2.Var)
+		if !ok || v.IsField() || v.Parent() == nil || v.Parent() == p.pkg.Scope() || p.reffed[v] {
+			return nil, nil
+		}
+		l := locals[v]
+		if l == nil {
+			l = &local{}
+			locals[v] = l
+		}
+		return v, l
+	}
 	syntax.Inspect(body, func(n syntax.Node) bool {
 		if a, ok := n.(*syntax.Operation); ok && a.Op == syntax.And && a.Y == nil && !p.handled[a] {
 			if name, ok := syntax.Unparen(a.X).(*syntax.Name); ok {
-				if v, ok := p.info.Uses[name].(*types2.Var); ok && !v.IsField() && v.Parent() != nil && v.Parent() != p.pkg.Scope() {
-					l := locals[v]
-					if l == nil {
-						l = &local{}
-						locals[v] = l
-					}
+				if _, l := localVar(name); l != nil {
 					l.addrs = append(l.addrs, a)
+				}
+				return true
+			}
+			// &x[i] and &x.f of a local array or struct x: a place in x,
+			// which is shared once x is a Ref.
+			e := syntax.Unparen(a.X)
+			for {
+				var inner syntax.Expr
+				switch y := e.(type) {
+				case *syntax.IndexExpr:
+					if _, ok := p.info.Types[y.X].Type.Underlying().(*types2.Array); ok {
+						inner = y.X
+					}
+				case *syntax.SelectorExpr:
+					if tv, ok := p.info.Types[y.X]; ok && !tv.IsType() {
+						if _, ok := tv.Type.Underlying().(*types2.Struct); ok {
+							inner = y.X
+						}
+					}
+				}
+				if inner == nil {
+					break
+				}
+				e = syntax.Unparen(inner)
+				if name, ok := e.(*syntax.Name); ok {
+					if _, l := localVar(name); l != nil {
+						l.places = append(l.places, a)
+					}
+					break
 				}
 			}
 		}
@@ -61,8 +119,8 @@ func (p *porter) refVars(x *fixer, body *syntax.BlockStmt) {
 		case *syntax.VarDecl:
 			for _, nm := range n.NameList {
 				if v, ok := p.info.Defs[nm].(*types2.Var); ok && locals[v] != nil {
-					if len(n.NameList) != 1 || len(stack) < 2 || declGroup(n) != nil {
-						bad[v] = true
+					if n.Values != nil && len(n.NameList) != 1 {
+						bad[v] = true // var a, b = f()
 					}
 					locals[v].decl = n
 				}
@@ -96,9 +154,11 @@ func (p *porter) refVars(x *fixer, body *syntax.BlockStmt) {
 		return true
 	})
 	for v, l := range locals {
-		if l.decl == nil {
-			// A parameter, result or range variable. If &x is its only
-			// use, Ref(x) is the same.
+		// A parameter used otherwise too: a Ref copy of it,
+		// x_ := Ref[T](x), stands for it (as copyChangedParams's copies do).
+		if l.decl == nil && !(params[v] != nil && len(l.uses) > 1) {
+			// A result or range variable, or a parameter whose only use is
+			// &x, which is Ref(x).
 			if len(l.addrs) == 1 && len(l.uses) == 1 {
 				a := l.addrs[0]
 				p.handled[a] = true
@@ -129,12 +189,22 @@ func (p *porter) refVars(x *fixer, body *syntax.BlockStmt) {
 			}
 		}
 	}
+	declsDone := map[*syntax.VarDecl]bool{}
 	for v, l := range locals {
-		if bad[v] {
+		if bad[v] || len(l.addrs) == 0 && len(l.places) == 0 {
 			continue
+		}
+		for _, a := range l.places {
+			p.handled[a] = true
 		}
 		T := p.typeText(v.Type())
 		// The declaration.
+		if l.decl == nil {
+			c := v.Name() + "_"
+			p.copies[v] = c
+			o := x.off(params[v].Pos()) + 1 // after {
+			x.replace(o, o, "\n\t"+c+" := Ref["+T+"]("+v.Name()+")")
+		}
 		switch d := l.decl.(type) {
 		case *syntax.VarDecl:
 			name := d.NameList[0]
@@ -144,8 +214,36 @@ func (p *porter) refVars(x *fixer, body *syntax.BlockStmt) {
 			for ls < start && (x.src[ls] == ' ' || x.src[ls] == '\t') {
 				ls++
 			}
-			if d.Values == nil {
-				x.replace(ls, x.end(d), name.Value+" := Ref["+T+"]("+p.zeroText(v.Type())+")")
+			if d.Values == nil && (len(d.NameList) > 1 || declGroup(d) != nil) {
+				// var a, b T or a spec of var ( ... ): each name its own
+				// spec, a Ref one n = Ref[T](zero), in a group.
+				if !declsDone[d] {
+					declsDone[d] = true
+					var specs []string
+					for _, n := range d.NameList {
+						if nv, ok := p.info.Defs[n].(*types2.Var); ok && locals[nv] != nil && !bad[nv] {
+							zero := p.zeroText(nv.Type())
+							if _, isArray := nv.Type().Underlying().(*types2.Array); isArray {
+								zero = "[]"
+							}
+							specs = append(specs, n.Value+" = Ref["+T+"]("+zero+")")
+						} else {
+							specs = append(specs, n.Value+" "+x.text(d.Type))
+						}
+					}
+					text := strings.Join(specs, "\n\t")
+					if declGroup(d) != nil {
+						x.replace(start, x.end(d), text)
+					} else {
+						x.replace(ls, x.end(d), "var (\n\t"+text+"\n)")
+					}
+				}
+			} else if d.Values == nil {
+				zero := p.zeroText(v.Type())
+				if _, isArray := v.Type().Underlying().(*types2.Array); isArray {
+					zero = "[]"
+				}
+				x.replace(ls, x.end(d), name.Value+" := Ref["+T+"]("+zero+")")
 			} else {
 				x.replace(ls, x.off(syntax.StartPos(d.Values)), name.Value+" := Ref["+T+"](")
 				e := x.end(d.Values)
@@ -163,6 +261,7 @@ func (p *porter) refVars(x *fixer, body *syntax.BlockStmt) {
 			x.replace(o, o+1, "")
 		}
 		_, isStruct := v.Type().Underlying().(*types2.Struct)
+		_, isArray := v.Type().Underlying().(*types2.Array)
 		for _, u := range l.uses {
 			e := x.off(u.name.Pos()) + len(u.name.Value)
 			switch parent := u.parent.(type) {
@@ -174,6 +273,14 @@ func (p *porter) refVars(x *fixer, body *syntax.BlockStmt) {
 				if isStruct && parent.X == syntax.Expr(u.name) {
 					continue // x.f goes through the Ref
 				}
+			case *syntax.IndexExpr:
+				if isArray && parent.X == syntax.Expr(u.name) {
+					continue // x[i] goes through the Ref
+				}
+			case *syntax.SliceExpr:
+				if isArray && parent.X == syntax.Expr(u.name) {
+					continue // x[i:j] goes through the Ref
+				}
 			case *syntax.AssignStmt:
 				if parent.Lhs == syntax.Expr(u.name) && parent.Op != syntax.Def {
 					switch {
@@ -182,13 +289,13 @@ func (p *porter) refVars(x *fixer, body *syntax.BlockStmt) {
 						if parent.Op == syntax.Sub {
 							op = "-"
 						}
-						x.replace(e, x.end(parent), ".set("+u.name.Value+".get() "+op+" 1)")
+						x.replace(e, x.end(parent), ".set("+p.exprText(x, u.name)+".get() "+op+" 1)")
 					case parent.Op == 0:
 						x.replace(e, x.off(syntax.StartPos(parent.Rhs)), ".set(")
 						re := x.end(parent.Rhs)
 						p.late = append(p.late, edit{re, re, ")"})
 					default:
-						x.replace(e, x.off(syntax.StartPos(parent.Rhs)), ".set("+u.name.Value+".get() "+parent.Op.String()+" (")
+						x.replace(e, x.off(syntax.StartPos(parent.Rhs)), ".set("+p.exprText(x, u.name)+".get() "+parent.Op.String()+" (")
 						re := x.end(parent.Rhs)
 						p.late = append(p.late, edit{re, re, "))"})
 					}
