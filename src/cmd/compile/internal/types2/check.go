@@ -278,6 +278,11 @@ func NewChecker(conf *Config, pkg *Package, info *Info) *Checker {
 	if info == nil {
 		info = new(Info)
 	}
+	if conf.Gloss && info.Types == nil && !info.StoreTypesInSyntax {
+		// Gloss: lowering and the & of shared places need the types of
+		// expressions.
+		info.Types = make(map[syntax.Expr]TypeAndValue)
+	}
 
 	// Note: clients may call NewChecker with the Unsafe package, which is
 	// globally shared and must not be mutated. Therefore NewChecker must not
