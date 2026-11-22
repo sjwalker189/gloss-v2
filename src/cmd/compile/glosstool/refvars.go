@@ -158,8 +158,8 @@ func (p *porter) refVars(x *fixer, fd *syntax.FuncDecl) {
 		// x_ := Ref[T](x), stands for it (as copyChangedParams's copies do).
 		if l.decl == nil && !(params[v] != nil && len(l.uses) > 1) {
 			// A result or range variable, or a parameter whose only use is
-			// &x, which is Ref(x).
-			if len(l.addrs) == 1 && len(l.uses) == 1 {
+			// &x, which is Ref(x). (A result's value is used by return.)
+			if params[v] != nil && len(l.addrs) == 1 && len(l.uses) == 1 {
 				a := l.addrs[0]
 				p.handled[a] = true
 				o := x.off(a.Pos())

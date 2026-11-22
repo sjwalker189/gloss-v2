@@ -79,6 +79,7 @@ func init() {
 		compatTable["strconv."+name] = compatEntry{helper: "strconv" + name, text: "fn %s(" + sig[0] + ") (" + sig[2] + ", error) {\n\tv, err := strconv." + lowerCamel(name) + "(" + sig[1] + ").get()\n\tif err != nil {\n\t\treturn v, err\n\t}\n\treturn v, nil\n}"}
 	}
 	compatTable["strconv.Unquote"] = compatEntry{helper: "strconvUnquote", text: "fn %s(s string) (string, error) {\n\tif Some(u) := strconv.unquote(s) {\n\t\treturn u, nil\n\t}\n\treturn \"\", errors.new(\"invalid syntax\")\n}"}
+	compatTable["strconv.UnquoteChar"] = compatEntry{helper: "strconvUnquoteChar", text: "fn %s(s string, quote byte) (rune, bool, string, error) {\n\tif Some(r) := strconv.unquoteChar(s, quote) {\n\t\tvalue, multibyte, tail := r\n\t\treturn value, multibyte, tail, nil\n\t}\n\treturn 0, false, \"\", errors.new(\"invalid syntax\")\n}"}
 	compatTable["strconv.QuotedPrefix"] = compatEntry{helper: "strconvQuotedPrefix", text: "fn %s(s string) (string, error) {\n\tif Some(q) := strconv.quotedPrefix(s) {\n\t\treturn q, nil\n\t}\n\treturn \"\", errors.new(\"invalid syntax\")\n}"}
 	compatTable["container/heap.Init"] = compatEntry{rename: "heapify"}
 }
