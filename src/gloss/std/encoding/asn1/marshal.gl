@@ -1,0 +1,759 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package asn1
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"math/big"
+	"reflect"
+	"slices"
+	"time"
+	"unicode/utf8"
+)
+
+var (
+	byte00Encoder Encoder = ByteEncoder(0x00)
+	byteFFEncoder Encoder = ByteEncoder(0xff)
+)
+
+// encoder represents an ASN.1 element that is waiting to be marshaled.
+type Encoder interface {
+	// Len returns the number of bytes needed to marshal this element.
+	pub len() int
+	// Encode encodes this element by writing Len() bytes to dst.
+	pub encode(dst []byte)
+}
+
+type ByteEncoder byte
+
+pub fn (c ByteEncoder) len() int {
+	return 1
+}
+
+pub fn (c ByteEncoder) encode(dst []byte) {
+	dst[0] = byte(c)
+}
+
+type BytesEncoder []byte
+
+pub fn (b BytesEncoder) len() int {
+	return len(b)
+}
+
+pub fn (b BytesEncoder) encode(dst []byte) {
+	if copy(dst, b) != len(b) {
+		panic("internal error")
+	}
+}
+
+type StringEncoder string
+
+pub fn (s StringEncoder) len() int {
+	return len(s)
+}
+
+pub fn (s StringEncoder) encode(dst []byte) {
+	if copy(dst, s) != len(s) {
+		panic("internal error")
+	}
+}
+
+type MultiEncoder []Encoder
+
+pub fn (m MultiEncoder) len() int {
+	var size int
+	for _, e := range m {
+		size += e.len()
+	}
+	return size
+}
+
+pub fn (m MultiEncoder) encode(dst []byte) {
+	var off int
+	for _, e := range m {
+		e.encode(dst[off:])
+		off += e.len()
+	}
+}
+
+type SetEncoder []Encoder
+
+pub fn (s SetEncoder) len() int {
+	var size int
+	for _, e := range s {
+		size += e.len()
+	}
+	return size
+}
+
+pub fn (s SetEncoder) encode(dst []byte) {
+	// Per X690 Section 11.6: The encodings of the component values of a
+	// set-of value shall appear in ascending order, the encodings being
+	// compared as octet strings with the shorter components being padded
+	// at their trailing end with 0-octets.
+	//
+	// First we encode each element to its TLV encoding and then use
+	// octetSort to get the ordering expected by X690 DER rules before
+	// writing the sorted encodings out to dst.
+	l := make([][]byte, len(s))
+	for i, e := range s {
+		l[i] = make([]byte, e.len())
+		e.encode(l[i])
+	}
+
+	// Since we are using bytes.Compare to compare TLV encodings we
+	// don't need to right pad s[i] and s[j] to the same length as
+	// suggested in X690. If len(s[i]) < len(s[j]) the length octet of
+	// s[i], which is the first determining byte, will inherently be
+	// smaller than the length octet of s[j]. This lets us skip the
+	// padding step.
+	slices.sortFunc(l, bytes.compare)
+
+	var off int
+	for _, b := range l {
+		copy(dst[off:], b)
+		off += len(b)
+	}
+}
+
+type TaggedEncoder struct {
+	// scratch contains temporary space for encoding the tag and length of
+	// an element in order to avoid extra allocations.
+	scratch [8]byte
+	tag     Encoder
+	body    Encoder
+}
+
+pub fn (t Ref[TaggedEncoder]) len() int {
+	return t.tag.len() + t.body.len()
+}
+
+pub fn (t Ref[TaggedEncoder]) encode(dst []byte) {
+	t.tag.encode(dst)
+	t.body.encode(dst[t.tag.len():])
+}
+
+type Int64Encoder int64
+
+pub fn (i Int64Encoder) len() int {
+	i_ := i
+	n := 1
+
+	for i_ > 127 {
+		n++
+		i_ >>= 8
+	}
+
+	for i_ < -128 {
+		n++
+		i_ >>= 8
+	}
+
+	return n
+}
+
+pub fn (i Int64Encoder) encode(dst []byte) {
+	n := i.len()
+
+	for j := 0; j < n; j++ {
+		dst[j] = byte(i >> uint((n-1-j)*8))
+	}
+}
+
+fn base128IntLength(n int64) int {
+	if n == 0 {
+		return 1
+	}
+
+	l := 0
+	for i := n; i > 0; i >>= 7 {
+		l++
+	}
+
+	return l
+}
+
+fn appendBase128Int(dst []byte, n int64) []byte {
+	dst_ := dst
+	l := base128IntLength(n)
+
+	for i := l - 1; i >= 0; i-- {
+		o := byte(n >> uint(i*7))
+		o &= 0x7f
+		if i != 0 {
+			o |= 0x80
+		}
+
+		dst_ = append(dst_, o)
+	}
+
+	return dst_
+}
+
+fn makeBigInt(n Ref[big.Int]) (Encoder, error) {
+	if n == nil {
+		return nil, StructuralError("empty integer")
+	}
+
+	if n.sign() < 0 {
+		// A negative number has to be converted to two's-complement
+		// form. So we'll invert and subtract 1. If the
+		// most-significant-bit isn't set then we'll need to pad the
+		// beginning with 0xff in order to keep the number negative.
+		nMinus1 := Ref(big.Int()).neg(n)
+		nMinus1.sub(nMinus1, bigOne)
+		bytes := nMinus1.bytes()
+		for i := range bytes {
+			bytes[i] ^= 0xff
+		}
+		if len(bytes) == 0 || bytes[0]&0x80 == 0 {
+			return MultiEncoder([byteFFEncoder, BytesEncoder(bytes)]), nil
+		}
+		return BytesEncoder(bytes), nil
+	} else if n.sign() == 0 {
+		// Zero is written as a single 0 zero rather than no bytes.
+		return byte00Encoder, nil
+	} else {
+		bytes := n.bytes()
+		if len(bytes) > 0 && bytes[0]&0x80 != 0 {
+			// We'll have to pad this with 0x00 in order to stop it
+			// looking like a negative number.
+			return MultiEncoder([byte00Encoder, BytesEncoder(bytes)]), nil
+		}
+		return BytesEncoder(bytes), nil
+	}
+}
+
+fn appendLength(dst []byte, i int) []byte {
+	dst_ := dst
+	n := lengthLength(i)
+
+	for ; n > 0; n-- {
+		dst_ = append(dst_, byte(i>>uint((n-1)*8)))
+	}
+
+	return dst_
+}
+
+fn lengthLength(i int) (numBytes int) {
+	i_ := i
+	numBytes = 1
+	for i_ > 255 {
+		numBytes++
+		i_ >>= 8
+	}
+	return
+}
+
+fn appendTagAndLength(dst []byte, t TagAndLength) []byte {
+	dst_ := dst
+	b := uint8(t.class) << 6
+	if t.isCompound {
+		b |= 0x20
+	}
+	if t.tag >= 31 {
+		b |= 0x1f
+		dst_ = append(dst_, b)
+		dst_ = appendBase128Int(dst_, int64(t.tag))
+	} else {
+		b |= uint8(t.tag)
+		dst_ = append(dst_, b)
+	}
+
+	if t.length >= 128 {
+		l := lengthLength(t.length)
+		dst_ = append(dst_, 0x80|byte(l))
+		dst_ = appendLength(dst_, t.length)
+	} else {
+		dst_ = append(dst_, byte(t.length))
+	}
+
+	return dst_
+}
+
+type BitStringEncoder BitString
+
+pub fn (b BitStringEncoder) len() int {
+	return len(b.bytes) + 1
+}
+
+pub fn (b BitStringEncoder) encode(dst []byte) {
+	dst[0] = byte((8 - b.bitLength%8) % 8)
+	if copy(dst[1:], b.bytes) != len(b.bytes) {
+		panic("internal error")
+	}
+}
+
+type OidEncoder []int
+
+pub fn (oid OidEncoder) len() int {
+	l := base128IntLength(int64(oid[0]*40 + oid[1]))
+	for i := 2; i < len(oid); i++ {
+		l += base128IntLength(int64(oid[i]))
+	}
+	return l
+}
+
+pub fn (oid OidEncoder) encode(dst []byte) {
+	dst_ := dst
+	dst_ = appendBase128Int(dst_[:0], int64(oid[0]*40+oid[1]))
+	for i := 2; i < len(oid); i++ {
+		dst_ = appendBase128Int(dst_, int64(oid[i]))
+	}
+}
+
+fn makeObjectIdentifier(oid []int) (e Encoder, err error) {
+	if len(oid) < 2 || oid[0] > 2 || (oid[0] < 2 && oid[1] >= 40) {
+		return nil, StructuralError("invalid object identifier")
+	}
+
+	return OidEncoder(oid), nil
+}
+
+fn makePrintableString(s string) (e Encoder, err error) {
+	for i := 0; i < len(s); i++ {
+		// The asterisk is often used in PrintableString, even though
+		// it is invalid. If a PrintableString was specifically
+		// requested then the asterisk is permitted by this code.
+		// Ampersand is allowed in parsing due a handful of CA
+		// certificates, however when making new certificates
+		// it is rejected.
+		if !isPrintable(s[i], allowAsterisk, rejectAmpersand) {
+			return nil, StructuralError("PrintableString contains invalid character")
+		}
+	}
+
+	return StringEncoder(s), nil
+}
+
+fn makeIA5String(s string) (e Encoder, err error) {
+	for i := 0; i < len(s); i++ {
+		if s[i] > 127 {
+			return nil, StructuralError("IA5String contains invalid character")
+		}
+	}
+
+	return StringEncoder(s), nil
+}
+
+fn makeNumericString(s string) (e Encoder, err error) {
+	for i := 0; i < len(s); i++ {
+		if !isNumeric(s[i]) {
+			return nil, StructuralError("NumericString contains invalid character")
+		}
+	}
+
+	return StringEncoder(s), nil
+}
+
+fn makeUTF8String(s string) Encoder {
+	return StringEncoder(s)
+}
+
+fn appendTwoDigits(dst []byte, v int) []byte {
+	return append(dst, byte('0'+(v/10)%10), byte('0'+v%10))
+}
+
+fn appendFourDigits(dst []byte, v int) []byte {
+	return append(dst,
+		byte('0'+(v/1000)%10),
+		byte('0'+(v/100)%10),
+		byte('0'+(v/10)%10),
+		byte('0'+v%10))
+}
+
+fn outsideUTCRange(t time.Time) bool {
+	year := t.year()
+	return year < 1950 || year >= 2050
+}
+
+fn makeUTCTime(t time.Time) (e Encoder, err error) {
+	dst := make([]byte, 0, 18)
+
+	dst, err = appendUTCTime(dst, t)
+	if err != nil {
+		return nil, err
+	}
+
+	return BytesEncoder(dst), nil
+}
+
+fn makeGeneralizedTime(t time.Time) (e Encoder, err error) {
+	dst := make([]byte, 0, 20)
+
+	dst, err = appendGeneralizedTime(dst, t)
+	if err != nil {
+		return nil, err
+	}
+
+	return BytesEncoder(dst), nil
+}
+
+fn appendUTCTime(dst []byte, t time.Time) (ret []byte, err error) {
+	dst_ := dst
+	year := t.year()
+
+	switch {
+	case 1950 <= year && year < 2000:
+		dst_ = appendTwoDigits(dst_, year-1900)
+	case 2000 <= year && year < 2050:
+		dst_ = appendTwoDigits(dst_, year-2000)
+	default:
+		return nil, StructuralError("cannot represent time as UTCTime")
+	}
+
+	return appendTimeCommon(dst_, t), nil
+}
+
+fn appendGeneralizedTime(dst []byte, t time.Time) (ret []byte, err error) {
+	dst_ := dst
+	year := t.year()
+	if year < 0 || year > 9999 {
+		return nil, StructuralError("cannot represent time as GeneralizedTime")
+	}
+
+	dst_ = appendFourDigits(dst_, year)
+
+	return appendTimeCommon(dst_, t), nil
+}
+
+fn appendTimeCommon(dst []byte, t time.Time) []byte {
+	dst_ := dst
+	_, month, day := t.date()
+
+	dst_ = appendTwoDigits(dst_, int(month))
+	dst_ = appendTwoDigits(dst_, day)
+
+	hour, min, sec := t.clock()
+
+	dst_ = appendTwoDigits(dst_, hour)
+	dst_ = appendTwoDigits(dst_, min)
+	dst_ = appendTwoDigits(dst_, sec)
+
+	_, offset := t.zone()
+
+	switch {
+	case offset/60 == 0:
+		return append(dst_, 'Z')
+	case offset > 0:
+		dst_ = append(dst_, '+')
+	case offset < 0:
+		dst_ = append(dst_, '-')
+	}
+
+	offsetMinutes := offset / 60
+	if offsetMinutes < 0 {
+		offsetMinutes = -offsetMinutes
+	}
+
+	dst_ = appendTwoDigits(dst_, offsetMinutes/60)
+	dst_ = appendTwoDigits(dst_, offsetMinutes%60)
+
+	return dst_
+}
+
+fn stripTagAndLength(in []byte) []byte {
+	_, offset, err := parseTagAndLength(in, 0)
+	if err != nil {
+		return in
+	}
+	return in[offset:]
+}
+
+fn makeBody(value reflect.Value, params FieldParameters) (e Encoder, err error) {
+	switch value.Type() {
+	case flagType:
+		return BytesEncoder(nil), nil
+	case timeType:
+		t, _ := reflect.typeAssert[time.Time](value)
+		if params.timeType == tagGeneralizedTime || outsideUTCRange(t) {
+			return makeGeneralizedTime(t)
+		}
+		return makeUTCTime(t)
+	case bitStringType:
+		v, _ := reflect.typeAssert[BitString](value)
+		return cast(BitStringEncoder)(v), nil
+	case objectIdentifierType:
+		v, _ := reflect.typeAssert[ObjectIdentifier](value)
+		return makeObjectIdentifier(v)
+	case bigIntType:
+		v, _ := reflect.typeAssert[Ref[big.Int]](value)
+		return makeBigInt(v)
+	}
+
+	switch v := value; v.kind() {
+	case reflect.bool:
+		if v.bool() {
+			return byteFFEncoder, nil
+		}
+		return byte00Encoder, nil
+	case reflect.int, reflect.int8, reflect.int16, reflect.int32, reflect.int64:
+		return Int64Encoder(v.int()), nil
+	case reflect.Struct:
+		t := v.Type()
+
+		for i := 0; i < t.numField(); i++ {
+			if !t.field(i).isExported() {
+				return nil, StructuralError("struct contains unexported fields")
+			}
+		}
+
+		startingField := 0
+
+		n := t.numField()
+		if n == 0 {
+			return BytesEncoder(nil), nil
+		}
+
+		// If the first element of the structure is a non-empty
+		// RawContents, then we don't bother serializing the rest.
+		if t.field(0).Type == rawContentsType {
+			s := v.field(0)
+			if s.len() > 0 {
+				bytes := s.bytes()
+				/* The RawContents will contain the tag and
+				 * length fields but we'll also be writing
+				 * those ourselves, so we strip them out of
+				 * bytes */
+				return BytesEncoder(stripTagAndLength(bytes)), nil
+			}
+
+			startingField = 1
+		}
+
+		switch n1 := n - startingField; n1 {
+		case 0:
+			return BytesEncoder(nil), nil
+		case 1:
+			return makeField(v.field(startingField), parseFieldParameters(t.field(startingField).tag.get("asn1")))
+		default:
+			m := make([]Encoder, n1)
+			for i := 0; i < n1; i++ {
+				m[i], err = makeField(v.field(i+startingField), parseFieldParameters(t.field(i+startingField).tag.get("asn1")))
+				if err != nil {
+					return nil, err
+				}
+			}
+
+			return MultiEncoder(m), nil
+		}
+	case reflect.slice:
+		sliceType := v.Type()
+		if sliceType.elem().kind() == reflect.uint8 {
+			return BytesEncoder(v.bytes()), nil
+		}
+
+		var fp FieldParameters
+
+		switch l := v.len(); l {
+		case 0:
+			return BytesEncoder(nil), nil
+		case 1:
+			return makeField(v.index(0), fp)
+		default:
+			m := make([]Encoder, l)
+
+			for i := 0; i < l; i++ {
+				m[i], err = makeField(v.index(i), fp)
+				if err != nil {
+					return nil, err
+				}
+			}
+
+			if params.set {
+				return SetEncoder(m), nil
+			}
+			return MultiEncoder(m), nil
+		}
+	case reflect.string:
+		switch params.stringType {
+		case tagIA5String:
+			return makeIA5String(v.string())
+		case tagPrintableString:
+			return makePrintableString(v.string())
+		case tagNumericString:
+			return makeNumericString(v.string())
+		default:
+			return makeUTF8String(v.string()), nil
+		}
+	}
+
+	return nil, StructuralError("unknown Go type")
+}
+
+fn makeField(v reflect.Value, params FieldParameters) (e Encoder, err error) {
+	params_ := params
+	if !v.isValid() {
+		return nil, fmt.errorf("asn1: cannot marshal nil value")
+	}
+	// If the field is an interface{} then recurse into it.
+	if v.kind() == reflect.Interface && v.Type().numMethod() == 0 {
+		return makeField(v.elem(), params_)
+	}
+
+	if v.kind() == reflect.slice && v.len() == 0 && params_.omitEmpty {
+		return BytesEncoder(nil), nil
+	}
+
+	if params_.optional && params_.defaultValue != nil && canHaveDefaultValue(v.kind()) {
+		defaultValue := reflect.new(v.Type()).elem()
+		defaultValue.setInt(params_.defaultValue.get())
+
+		if reflect.deepEqual(v.Interface(), defaultValue.Interface()) {
+			return BytesEncoder(nil), nil
+		}
+	}
+
+	// If no default value is given then the zero value for the type is
+	// assumed to be the default value. This isn't obviously the correct
+	// behavior, but it's what Go has traditionally done.
+	if params_.optional && params_.defaultValue == nil {
+		if reflect.deepEqual(v.Interface(), reflect.zero(v.Type()).Interface()) {
+			return BytesEncoder(nil), nil
+		}
+	}
+
+	if v.Type() == rawValueType {
+		rv, _ := reflect.typeAssert[RawValue](v)
+		if len(rv.fullBytes) != 0 {
+			return BytesEncoder(rv.fullBytes), nil
+		}
+
+		t := Ref(TaggedEncoder())
+
+		t.tag = BytesEncoder(appendTagAndLength(t.scratch[:0], TagAndLength(rv.class, rv.tag, len(rv.bytes), rv.isCompound)))
+		t.body = BytesEncoder(rv.bytes)
+
+		return t, nil
+	}
+
+	matchAny, tag, isCompound, ok := getUniversalType(v.Type())
+	if !ok || matchAny {
+		return nil, StructuralError(fmt.sprintf("unknown Go type: %v", v.Type()))
+	}
+
+	if params_.timeType != 0 && tag != tagUTCTime {
+		return nil, StructuralError("explicit time type given to non-time member")
+	}
+
+	if params_.stringType != 0 && tag != tagPrintableString {
+		return nil, StructuralError("explicit string type given to non-string member")
+	}
+
+	switch tag {
+	case tagPrintableString:
+		if params_.stringType == 0 {
+			// This is a string without an explicit string type. We'll use
+			// a PrintableString if the character set in the string is
+			// sufficiently limited, otherwise we'll use a UTF8String.
+			for _, r := range v.string() {
+				if r >= utf8.runeSelf || !isPrintable(byte(r), rejectAsterisk, rejectAmpersand) {
+					if !utf8.validString(v.string()) {
+						return nil, errors.new("asn1: string not valid UTF-8")
+					}
+					tag = tagUTF8String
+					break
+				}
+			}
+		} else {
+			tag = params_.stringType
+		}
+	case tagUTCTime:
+		t, _ := reflect.typeAssert[time.Time](v)
+		if params_.timeType == tagGeneralizedTime || outsideUTCRange(t) {
+			tag = tagGeneralizedTime
+		}
+	}
+
+	if params_.set {
+		if tag != tagSequence {
+			return nil, StructuralError("non sequence tagged as set")
+		}
+		tag = tagSet
+	}
+
+	// makeField can be called for a slice that should be treated as a SET
+	// but doesn't have params.set set, for instance when using a slice
+	// with the SET type name suffix. In this case getUniversalType returns
+	// TagSet, but makeBody doesn't know about that so will treat the slice
+	// as a sequence. To work around this we set params.set.
+	if tag == tagSet && !params_.set {
+		params_.set = true
+	}
+
+	t := Ref(TaggedEncoder())
+
+	t.body, err = makeBody(v, params_)
+	if err != nil {
+		return nil, err
+	}
+
+	bodyLen := t.body.len()
+
+	class := classUniversal
+	if params_.tag != nil {
+		if params_.application {
+			class = classApplication
+		} else if params_.private {
+			class = classPrivate
+		} else {
+			class = classContextSpecific
+		}
+
+		if params_.explicit {
+			t.tag = BytesEncoder(appendTagAndLength(t.scratch[:0], TagAndLength(classUniversal, tag, bodyLen, isCompound)))
+
+			tt := Ref(TaggedEncoder())
+
+			tt.body = t
+
+			tt.tag = BytesEncoder(appendTagAndLength(tt.scratch[:0], TagAndLength(
+				class:      class,
+				tag:        params_.tag.get(),
+				length:     bodyLen + t.tag.len(),
+				isCompound: true,
+			)))
+
+			return tt, nil
+		}
+
+		// implicit tag.
+		tag = params_.tag.get()
+	}
+
+	t.tag = BytesEncoder(appendTagAndLength(t.scratch[:0], TagAndLength(class, tag, bodyLen, isCompound)))
+
+	return t, nil
+}
+
+// Marshal returns the ASN.1 encoding of val.
+//
+// In addition to the struct tags recognized by Unmarshal, the following can be
+// used:
+//
+//	ia5:         causes strings to be marshaled as ASN.1, IA5String values
+//	omitempty:   causes empty slices to be skipped
+//	printable:   causes strings to be marshaled as ASN.1, PrintableString values
+//	utf8:        causes strings to be marshaled as ASN.1, UTF8String values
+//	numeric:     causes strings to be marshaled as ASN.1, NumericString values
+//	utc:         causes time.Time to be marshaled as ASN.1, UTCTime values
+//	generalized: causes time.Time to be marshaled as ASN.1, GeneralizedTime values
+pub fn marshal(val any) ([]byte, error) {
+	return marshalWithParams(val, "")
+}
+
+// MarshalWithParams allows field parameters to be specified for the
+// top-level element. The form of the params is the same as the field tags.
+pub fn marshalWithParams(val any, params string) ([]byte, error) {
+	e, err := makeField(reflect.valueOf(val), parseFieldParameters(params))
+	if err != nil {
+		return nil, err
+	}
+	b := make([]byte, e.len())
+	e.encode(b)
+	return b, nil
+}
