@@ -94,6 +94,14 @@ func runPort(args []string) int {
 			status = 1
 		}
 	}
+	if c := compatFile(p.pkg.Name(), p.compat); c != "" {
+		if *outDir == "" {
+			fmt.Printf("// ---- compat.gl ----\n%s", c)
+		} else if err := os.WriteFile(filepath.Join(*outDir, "compat.gl"), []byte(c), 0o666); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			status = 1
+		}
+	}
 	sort.Strings(p.notes)
 	for _, n := range p.notes {
 		fmt.Fprintln(os.Stderr, n)
@@ -118,6 +126,8 @@ type porter struct {
 	keepRefs map[types2.Object]bool   // objects whose uses keep the Go name
 	copies   map[types2.Object]string // changed parameters -> their local copies
 	handled  map[syntax.Node]bool     // pointer operations already rewritten
+	compat   map[string]compatEntry   // Go APIs used whose Gloss versions differ
+	pkgUses  map[string]int           // uses of the imports in the file being ported, by path
 }
 
 func newPorter(dir string, names []string) (*porter, error) {
@@ -447,6 +457,15 @@ func dropBuildConstraints(src []byte) []byte {
 // values.
 func (p *porter) renamePass(f *portFile) ([]byte, error) {
 	x := newFixer(f.src)
+	p.pkgUses = map[string]int{}
+	syntax.Inspect(f.ast, func(n syntax.Node) bool {
+		if id, ok := n.(*syntax.Name); ok {
+			if pn, ok := p.info.Uses[id].(*types2.PkgName); ok {
+				p.pkgUses[pn.Imported().Path()]++
+			}
+		}
+		return true
+	})
 	syntax.Inspect(f.ast, func(n syntax.Node) bool {
 		switch n := n.(type) {
 		case *syntax.Name:
@@ -486,6 +505,10 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 			p.returnAddr(x, n)
 		case *syntax.CompositeLit:
 			p.listLit(x, n)
+		case *syntax.SelectorExpr:
+			if p.compatCall(x, n) {
+				return false
+			}
 		case *syntax.StructType:
 			p.pubFields(x, n)
 		case *syntax.BranchStmt:
@@ -495,6 +518,7 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 		case *syntax.ConstDecl:
 			p.constValues(x, n)
 		case *syntax.CallExpr:
+			p.fieldCall(x, n)
 			if id, ok := n.Fun.(*syntax.Name); ok && id.Value == "new" && p.info.Uses[id] == types2.Universe.Lookup("new") && len(n.ArgList) == 1 {
 				// new(T) of a named type is Ref(T()), T's zero value.
 				if tv := p.info.Types[n.ArgList[0]]; tv.IsType() {
@@ -518,6 +542,7 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 			}
 		}
 	}
+	p.dropUnusedImports(x, f)
 	return x.apply()
 }
 
@@ -625,6 +650,84 @@ func (p *porter) pubFields(x *fixer, st *syntax.StructType) {
 			x.replace(o, o, "pub ")
 		}
 	}
+}
+
+// dropUnusedImports removes the imports that compat helpers made unused.
+func (p *porter) dropUnusedImports(x *fixer, f *portFile) {
+	for _, d := range f.ast.DeclList {
+		id, ok := d.(*syntax.ImportDecl)
+		if !ok || id.Path == nil || id.LocalPkgName != nil && (id.LocalPkgName.Value == "_" || id.LocalPkgName.Value == ".") {
+			continue
+		}
+		path, err := unquote(id.Path.Value)
+		if err != nil {
+			continue
+		}
+		if n, ok := p.pkgUses[path]; ok && n <= 0 {
+			start := x.lineStart(x.off(id.Path.Pos()))
+			x.replace(start, x.lineEnd(x.off(id.Path.Pos()))+1, "")
+		}
+	}
+}
+
+// fieldCall parenthesizes the call of a function held by a field whose
+// lower-camel name is also a method's: in Gloss, x.split(a) calls the
+// method Split, and (x.split)(a) the function in the field split.
+func (p *porter) fieldCall(x *fixer, call *syntax.CallExpr) {
+	sel, ok := syntax.Unparen(call.Fun).(*syntax.SelectorExpr)
+	if !ok || sel != call.Fun {
+		return
+	}
+	s := p.info.Selections[sel]
+	if s == nil || s.Kind() != types2.FieldVal {
+		return
+	}
+	name := s.Obj().Name()
+	exported := strings.ToUpper(name[:1]) + name[1:]
+	if exported == name {
+		return
+	}
+	if m, _, _ := types2.LookupFieldOrMethod(s.Recv(), true, p.pkg, exported); m != nil {
+		if _, isMethod := m.(*types2.Func); isMethod {
+			start := x.off(syntax.StartPos(sel))
+			x.replace(start, start, "(")
+			e := x.end(sel)
+			x.replace(e, e, ")")
+		}
+	}
+}
+
+// compatCall rewrites a use of a Go API whose Gloss version differs
+// (compatTable): its Gloss name, or a helper with Go's signature.
+func (p *porter) compatCall(x *fixer, sel *syntax.SelectorExpr) bool {
+	id, ok := sel.X.(*syntax.Name)
+	if !ok {
+		return false
+	}
+	if _, isPkg := p.info.Uses[id].(*types2.PkgName); !isPkg {
+		return false
+	}
+	obj := p.info.Uses[sel.Sel]
+	if obj == nil || obj.Pkg() == nil {
+		return false
+	}
+	key := obj.Pkg().Path() + "." + obj.Name()
+	e, ok := compatTable[key]
+	if !ok {
+		return false
+	}
+	if e.rename != "" {
+		o := x.off(sel.Sel.Pos())
+		x.replace(o, o+len(sel.Sel.Value), e.rename)
+		return true
+	}
+	if p.compat == nil {
+		p.compat = map[string]compatEntry{}
+	}
+	p.compat[key] = e
+	x.replace(x.off(syntax.StartPos(sel)), x.end(sel), e.helper)
+	p.pkgUses[p.info.Uses[id].(*types2.PkgName).Imported().Path()]--
+	return true
 }
 
 // listLit rewrites a composite literal of a named array or slice type,

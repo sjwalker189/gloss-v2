@@ -112,6 +112,15 @@ directly. The compiler charges enum and tuple literals by their values
 registers (`ssa.CanSSA`), so `Option[(string, string)]` costs what Go's
 `(string, string, bool)` does.
 
+## Calls of APIs that changed
+
+Go code being ported calls Go's APIs, and some of them differ in Gloss
+(`strings.Index` returns an Option). `glosstool port` translates such a
+call into a call of a helper with Go's signature built on the Gloss API,
+which it writes into the package's `compat.gl` (or into the new name, as
+for `Clone`); the table is `cmd/compile/glosstool/compat.go`. Making the
+code idiomatic removes the helpers.
+
 ## Waves
 
 Ports go bottom up, each wave using only the ones before it.
@@ -151,6 +160,8 @@ Ports go bottom up, each wave using only the ones before it.
 | `sync/atomic` | done: the types are Go's (aliases through `gloss/sys`); the functions take `Ref`s and compile to the same instructions as Go's |
 | `sync` | done: the types are Go's (aliases through `gloss/sys`): they rest on the runtime; `onceFunc`, `onceValue`, `onceValues` |
 | `io` | done: as Go's; the errors (`eof`, ...) are Go's values through `gloss/sys`, so Go's readers and Gloss code agree; unexported types that share an exported constructor's name are `...Impl`; embedded fields are named |
+| `bufio` | done: as Go's; `ReadWriter` has named `reader` and `writer` fields and forwards their methods; identical to Go on differential tests |
+| `path` | done: as Go's |
 | `encoding`, `encoding/hex`, `encoding/base64`, `encoding/base32`, `encoding/binary` | done: as Go's; identical on differential tests; `binary.nativeEndian` forwards to the machine's order (a constant from `gloss/sys`); no complex numbers; `binary.read`/`write` use Go's `reflect` for now |
 | `hash/maphash` | done: runtime-backed (the runtime's hash function): types and functions through `gloss/sys` |
 | `hash`, `hash/fnv`, `hash/adler32`, `hash/crc32`, `hash/crc64` | done: as Go's; identical sums; `crc32` uses the machine's CRC instructions through `gloss/sys` where Go does (1.0x Go) |

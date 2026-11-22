@@ -988,19 +988,17 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 		check.errorf(e.Sel, MissingFieldOrMethod, "cannot select %s of enum %s: use a switch to examine its variant", sel, x.typ())
 		goto Error
 	}
-	if check.gloss() && check.calling != nil && syntax.Unparen(check.calling.Fun) == e {
+	if check.gloss() && check.calling != nil && check.calling.Fun == e {
 		// Gloss: in x.next(), next is the pub method Next even if x has a
-		// private field next (which Go would spell differently), unless
-		// the field holds a function.
+		// private field next (which Go would spell differently).
+		// (x.next)() calls a function held by the field.
 		if obj, _, _ := lookupFieldOrMethod(x.typ(), x.mode() == variable, check.pkg, sel, false); obj != nil {
 			if v, isVar := obj.(*Var); isVar && v.IsField() {
-				if _, isFunc := v.typ.Underlying().(*Signature); !isFunc {
-					for _, n := range glossGoNames(sel) {
-						if m, _, _ := lookupFieldOrMethod(x.typ(), x.mode() == variable, check.pkg, n, false); m != nil {
-							if _, isMethod := m.(*Func); isMethod {
-								sel, e.Sel.Value = n, n
-								break
-							}
+				for _, n := range glossGoNames(sel) {
+					if m, _, _ := lookupFieldOrMethod(x.typ(), x.mode() == variable, check.pkg, n, false); m != nil {
+						if _, isMethod := m.(*Func); isMethod {
+							sel, e.Sel.Value = n, n
+							break
 						}
 					}
 				}
