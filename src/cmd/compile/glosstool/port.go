@@ -45,7 +45,7 @@ func runPort(args []string) int {
 	fs := flag.NewFlagSet("port", flag.ExitOnError)
 	outDir := fs.String("o", "", "write the .gl files to this directory (default: standard output)")
 	tests := fs.Bool("tests", false, "also translate the package's internal _test.go files")
-	goarch := fs.String("goarch", "", "choose the files as for this GOARCH (one without assembly gives the portable versions)")
+	goarch := fs.String("goarch", "mips64le", "choose the files as for this GOARCH (one without assembly gives the portable versions)")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
 		fmt.Fprintln(os.Stderr, "usage: glosstool port [-tests] [-o dir] godir")
@@ -117,10 +117,11 @@ type porter struct {
 	pub      map[string]bool          // new names of pub package-level objects
 	keepRefs map[types2.Object]bool   // objects whose uses keep the Go name
 	copies   map[types2.Object]string // changed parameters -> their local copies
+	handled  map[syntax.Node]bool     // pointer operations already rewritten
 }
 
 func newPorter(dir string, names []string) (*porter, error) {
-	p := &porter{renamed: map[types2.Object]string{}, pub: map[string]bool{}, keepRefs: map[types2.Object]bool{}, copies: map[types2.Object]string{}}
+	p := &porter{renamed: map[types2.Object]string{}, pub: map[string]bool{}, keepRefs: map[types2.Object]bool{}, copies: map[types2.Object]string{}, handled: map[syntax.Node]bool{}}
 	var files []*syntax.File
 	for _, name := range names {
 		src, err := os.ReadFile(filepath.Join(dir, name))
@@ -406,11 +407,18 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 		case *syntax.FuncDecl:
 			if n.Body != nil {
 				p.copyChangedParams(x, n.Recv, n.Type, n.Body)
+				p.refLocals(x, n.Body)
 			}
 		case *syntax.FuncLit:
 			p.copyChangedParams(x, nil, n.Type, n.Body)
 		case *syntax.Operation:
-			p.operation(x, n)
+			if !p.handled[n] {
+				p.operation(x, n)
+			}
+		case *syntax.AssignStmt:
+			p.derefAssign(x, n)
+		case *syntax.ReturnStmt:
+			p.returnAddr(x, n)
 		case *syntax.CompositeLit:
 			p.listLit(x, n)
 		case *syntax.StructType:
@@ -473,6 +481,35 @@ func (p *porter) copyChangedParams(x *fixer, recv *syntax.Field, ftype *syntax.F
 		case *syntax.Name:
 			if obj := p.info.Uses[e]; params[obj] {
 				changed[obj] = true
+			}
+		case *syntax.SelectorExpr, *syntax.IndexExpr:
+			// p.f = v and p[i] = v change a parameter p that holds a
+			// struct or array (not one that refers to it).
+			root := e
+			for {
+				switch r := syntax.Unparen(root).(type) {
+				case *syntax.SelectorExpr:
+					if t := p.info.Types[r.X].Type; t != nil {
+						if _, isStruct := t.Underlying().(*types2.Struct); !isStruct {
+							return
+						}
+					}
+					root = r.X
+					continue
+				case *syntax.IndexExpr:
+					if t := p.info.Types[r.X].Type; t != nil {
+						if _, isArray := t.Underlying().(*types2.Array); !isArray {
+							return
+						}
+					}
+					root = r.X
+					continue
+				case *syntax.Name:
+					if obj := p.info.Uses[r]; params[obj] {
+						changed[obj] = true
+					}
+				}
+				return
 			}
 		}
 	}
@@ -573,6 +610,173 @@ func (p *porter) listLit(x *fixer, lit *syntax.CompositeLit) {
 	}
 }
 
+// refLocals makes a local struct variable whose address is taken, and
+// which is otherwise only used through its fields and methods, a Ref:
+//
+//	var b strings.Builder      b := Ref(strings.Builder())
+//	f(&b)                      f(b)
+//	b.writeString("x")         b.writeString("x")
+func (p *porter) refLocals(x *fixer, body *syntax.BlockStmt) {
+	type local struct {
+		decl  *syntax.VarDecl
+		addrs []*syntax.Operation
+		ok    bool
+	}
+	locals := map[types2.Object]*local{}
+	syntax.Inspect(body, func(n syntax.Node) bool {
+		if ds, ok := n.(*syntax.DeclStmt); ok {
+			for _, d := range ds.DeclList {
+				if vd, ok := d.(*syntax.VarDecl); ok && len(vd.NameList) == 1 && vd.Values == nil && vd.Type != nil {
+					if obj := p.info.Defs[vd.NameList[0]]; obj != nil {
+						if _, isStruct := obj.Type().Underlying().(*types2.Struct); isStruct {
+							if _, named := obj.Type().(*types2.Named); named {
+								locals[obj] = &local{decl: vd, ok: true}
+							}
+						}
+					}
+				}
+			}
+		}
+		return true
+	})
+	if len(locals) == 0 {
+		return
+	}
+	// Classify the uses: &x, x.f / x.m(), or other (which disqualifies x).
+	var stack []syntax.Node
+	syntax.Inspect(body, func(n syntax.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return false
+		}
+		if name, ok := n.(*syntax.Name); ok {
+			if l := locals[p.info.Uses[name]]; l != nil && len(stack) > 0 {
+				switch parent := stack[len(stack)-1].(type) {
+				case *syntax.Operation:
+					if parent.Op == syntax.And && parent.Y == nil {
+						l.addrs = append(l.addrs, parent)
+					} else {
+						l.ok = false
+					}
+				case *syntax.SelectorExpr:
+					if parent.X != name {
+						l.ok = false
+					}
+				default:
+					l.ok = false
+				}
+			}
+		}
+		stack = append(stack, n)
+		return true
+	})
+	for _, l := range locals {
+		if !l.ok || len(l.addrs) == 0 {
+			continue
+		}
+		name := l.decl.NameList[0]
+		start := x.lineStart(x.off(name.Pos()))
+		for start < len(x.src) && (x.src[start] == ' ' || x.src[start] == '\t') {
+			start++
+		}
+		end := x.end(l.decl.Type)
+		x.replace(start, end, name.Value+" := Ref("+x.text(l.decl.Type)+"())")
+		for _, a := range l.addrs {
+			p.handled[a] = true
+			o := x.off(a.Pos())
+			x.replace(o, o+1, "")
+		}
+	}
+}
+
+// isDeref reports whether e is a pointer dereference *p (not a type *T).
+func (p *porter) isDeref(e syntax.Expr) (*syntax.Operation, bool) {
+	d, ok := syntax.Unparen(e).(*syntax.Operation)
+	if !ok || d.Op != syntax.Mul || d.Y != nil {
+		return nil, false
+	}
+	if tv, ok := p.info.Types[d]; ok && tv.IsType() {
+		return nil, false
+	}
+	return d, true
+}
+
+// exprText returns the source of e, with the name of a parameter's copy.
+func (p *porter) exprText(x *fixer, e syntax.Expr) string {
+	if n, ok := syntax.Unparen(e).(*syntax.Name); ok {
+		if c, ok := p.copies[p.info.Uses[n]]; ok {
+			return c
+		}
+	}
+	return x.text(e)
+}
+
+// derefAssign rewrites *p = v as p.set(v), and *p op= v and *p++ as
+// p.set(p.get() op v).
+func (p *porter) derefAssign(x *fixer, n *syntax.AssignStmt) {
+	d, ok := p.isDeref(n.Lhs)
+	if !ok || n.Op == syntax.Def {
+		return
+	}
+	p.handled[d] = true
+	ptr := p.exprText(x, d.X)
+	start := x.off(n.Pos())
+	if lhsStart := x.off(syntax.StartPos(n.Lhs)); lhsStart < start {
+		start = lhsStart
+	}
+	star := x.off(d.Pos())
+	x.replace(star, star+1, "")
+	lhsEnd := x.end(n.Lhs)
+	if n.Rhs == nil {
+		// *p++, *p--
+		op := "+"
+		if n.Op == syntax.Sub {
+			op = "-"
+		}
+		x.replace(lhsEnd, x.lineEnd(lhsEnd), ".set("+ptr+".get() "+op+" 1)")
+		return
+	}
+	rhsStart := x.off(syntax.StartPos(n.Rhs))
+	if n.Op == 0 {
+		x.replace(lhsEnd, rhsStart, ".set(")
+		e := x.end(n.Rhs)
+		x.replace(e, e, ")")
+		return
+	}
+	x.replace(lhsEnd, rhsStart, ".set("+ptr+".get() "+n.Op.String()+" (")
+	e := x.end(n.Rhs)
+	x.replace(e, e, "))")
+}
+
+// returnAddr rewrites return &x, of a local variable x, as return Ref(x):
+// nothing can observe x after the return, so a copy is the same.
+func (p *porter) returnAddr(x *fixer, n *syntax.ReturnStmt) {
+	if n.Results == nil {
+		return
+	}
+	var results []syntax.Expr
+	if l, ok := n.Results.(*syntax.ListExpr); ok {
+		results = l.ElemList
+	} else {
+		results = []syntax.Expr{n.Results}
+	}
+	for _, r := range results {
+		a, ok := syntax.Unparen(r).(*syntax.Operation)
+		if !ok || a.Op != syntax.And || a.Y != nil {
+			continue
+		}
+		if name, ok := syntax.Unparen(a.X).(*syntax.Name); ok {
+			if v, ok := p.info.Uses[name].(*types2.Var); ok && !v.IsField() && v.Parent() != p.pkg.Scope() {
+				p.handled[a] = true
+				o := x.off(a.Pos())
+				x.replace(o, o+1, "Ref(")
+				e := x.end(a.X)
+				x.replace(e, e, ")")
+			}
+		}
+	}
+}
+
 // operation rewrites *T to Ref[T] and &T{...} to Ref(T{...}), and reports
 // the other pointer operations.
 func (p *porter) operation(x *fixer, n *syntax.Operation) {
@@ -584,7 +788,11 @@ func (p *porter) operation(x *fixer, n *syntax.Operation) {
 			e := x.end(n.X)
 			x.replace(e, e, "]")
 		} else {
-			p.note(n.Pos(), "*%s: dereference; use .get() / .set(v) on the Ref", syntax.String(n.X))
+			// *p reads the Ref: p.get()
+			start := x.off(n.Pos())
+			x.replace(start, start+1, "")
+			e := x.end(n.X)
+			x.replace(e, e, ".get()")
 		}
 	case n.Op == syntax.And && n.Y == nil:
 		if _, ok := syntax.Unparen(n.X).(*syntax.CompositeLit); ok {

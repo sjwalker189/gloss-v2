@@ -8,6 +8,7 @@ package types2
 
 import (
 	"cmd/compile/internal/syntax"
+	"go/constant"
 	. "internal/types/errors"
 	"strings"
 )
@@ -264,6 +265,27 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 		}
 		switch n := len(call.ArgList); n {
 		case 0:
+			if b, ok := T.Underlying().(*Basic); ok && check.gloss() && !call.Cast && b.info&IsConstType != 0 {
+				// Gloss: T() is the zero value of T, a constant for a
+				// basic type.
+				var zero constant.Value
+				switch {
+				case b.info&IsBoolean != 0:
+					zero = constant.MakeBool(false)
+				case b.info&IsString != 0:
+					zero = constant.MakeString("")
+				case b.info&IsInteger != 0:
+					zero = constant.MakeInt64(0)
+				default:
+					zero = constant.MakeFloat64(0)
+				}
+				x.mode_ = constant_
+				x.val = zero
+				x.typ_ = T
+				x.expr = call
+				check.recordTypeAndValue(call, constant_, T, zero)
+				return conversion
+			}
 			check.errorf(call, WrongArgCount, "missing argument in conversion to %s", T)
 		case 1:
 			if lit, ok := syntax.Unparen(call.ArgList[0]).(*syntax.CompositeLit); ok && check.gloss() && lit.Type == nil {
