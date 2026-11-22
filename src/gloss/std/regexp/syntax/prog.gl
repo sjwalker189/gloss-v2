@@ -1,0 +1,349 @@
+// Copyright 2011 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package syntax
+
+import (
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// Compiled program.
+// May not belong in this package, but convenient for now.
+
+// A Prog is a compiled regular expression program.
+pub type Prog struct {
+	pub inst   []Inst
+	pub start  int // index of start instruction
+	pub numCap int // number of InstCapture insts in re
+}
+
+// An InstOp is an instruction opcode.
+pub type InstOp uint8
+
+pub const (
+	instAlt InstOp = 0
+	instAltMatch InstOp = 1
+	instCapture InstOp = 2
+	instEmptyWidth InstOp = 3
+	instMatch InstOp = 4
+	instFail InstOp = 5
+	instNop InstOp = 6
+	instRune InstOp = 7
+	instRune1 InstOp = 8
+	instRuneAny InstOp = 9
+	instRuneAnyNotNL InstOp = 10
+)
+
+var instOpNames = [
+	"InstAlt",
+	"InstAltMatch",
+	"InstCapture",
+	"InstEmptyWidth",
+	"InstMatch",
+	"InstFail",
+	"InstNop",
+	"InstRune",
+	"InstRune1",
+	"InstRuneAny",
+	"InstRuneAnyNotNL",
+]
+
+pub fn (i InstOp) string() string {
+	if uint(i) >= uint(len(instOpNames)) {
+		return ""
+	}
+	return instOpNames[i]
+}
+
+// An EmptyOp specifies a kind or mixture of zero-width assertions.
+pub type EmptyOp uint8
+
+pub const (
+	emptyBeginLine EmptyOp = 1
+	emptyEndLine EmptyOp = 2
+	emptyBeginText EmptyOp = 4
+	emptyEndText EmptyOp = 8
+	emptyWordBoundary EmptyOp = 16
+	emptyNoWordBoundary EmptyOp = 32
+)
+
+// EmptyOpContext returns the zero-width assertions
+// satisfied at the position between the runes r1 and r2.
+// Passing r1 == -1 indicates that the position is
+// at the beginning of the text.
+// Passing r2 == -1 indicates that the position is
+// at the end of the text.
+pub fn emptyOpContext(r1, r2 rune) EmptyOp {
+	var op EmptyOp = emptyNoWordBoundary
+	var boundary byte
+	switch {
+	case isWordChar(r1):
+		boundary = 1
+	case r1 == '\n':
+		op |= emptyBeginLine
+	case r1 < 0:
+		op |= emptyBeginText | emptyBeginLine
+	}
+	switch {
+	case isWordChar(r2):
+		boundary ^= 1
+	case r2 == '\n':
+		op |= emptyEndLine
+	case r2 < 0:
+		op |= emptyEndText | emptyEndLine
+	}
+	if boundary != 0 { // IsWordChar(r1) != IsWordChar(r2)
+		op ^= (emptyWordBoundary | emptyNoWordBoundary)
+	}
+	return op
+}
+
+// IsWordChar reports whether r is considered a “word character”
+// during the evaluation of the \b and \B zero-width assertions.
+// These assertions are ASCII-only: the word characters are [A-Za-z0-9_].
+pub fn isWordChar(r rune) bool {
+	// Test for lowercase letters first, as these occur more
+	// frequently than uppercase letters in common cases.
+	return 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_'
+}
+
+// An Inst is a single instruction in a regular expression program.
+pub type Inst struct {
+	pub op   InstOp
+	pub out  uint32 // all but InstMatch, InstFail
+	pub arg  uint32 // InstAlt, InstAltMatch, InstCapture, InstEmptyWidth
+	pub rune []rune
+}
+
+pub fn (p Ref[Prog]) string() string {
+	b := Ref(strings.Builder())
+	dumpProg(b, p)
+	return b.string()
+}
+
+// skipNop follows any no-op or capturing instructions.
+fn (p Ref[Prog]) skipNop(pc uint32) Ref[Inst] {
+	i := &p.inst[pc]
+	for i.op == instNop || i.op == instCapture {
+		i = &p.inst[i.out]
+	}
+	return i
+}
+
+// op returns i.Op but merges all the Rune special cases into InstRune
+fn (i Ref[Inst]) opMerged() InstOp {
+	op := i.op
+	switch op {
+	case instRune1, instRuneAny, instRuneAnyNotNL:
+		op = instRune
+	}
+	return op
+}
+
+// Prefix returns a literal string that all matches for the
+// regexp must start with. Complete is true if the prefix
+// is the entire match.
+pub fn (p Ref[Prog]) prefix() (prefix string, complete bool) {
+	i := p.skipNop(uint32(p.start))
+
+	// Avoid allocation of buffer if prefix is empty.
+	if i.opMerged() != instRune || len(i.rune) != 1 {
+		return "", i.op == instMatch
+	}
+
+	// Have prefix; gather characters.
+	var buf strings.Builder
+	for i.opMerged() == instRune && len(i.rune) == 1 && Flags(i.arg)&foldCase == 0 && i.rune[0] != utf8.runeError {
+		buf.writeRune(i.rune[0])
+		i = p.skipNop(i.out)
+	}
+	return buf.string(), i.op == instMatch
+}
+
+// StartCond returns the leading empty-width conditions that must
+// be true in any match. It returns ^EmptyOp(0) if no matches are possible.
+pub fn (p Ref[Prog]) startCond() EmptyOp {
+	var flag EmptyOp
+	pc := uint32(p.start)
+	i := &p.inst[pc]
+Loop:
+	for {
+		switch i.op {
+		case instEmptyWidth:
+			flag |= EmptyOp(i.arg)
+		case instFail:
+			return ^EmptyOp(0)
+		case instCapture, instNop:
+			// skip
+		default:
+			break Loop
+		}
+		pc = i.out
+		i = &p.inst[pc]
+	}
+	return flag
+}
+
+const noMatch = -1
+
+// MatchRune reports whether the instruction matches (and consumes) r.
+// It should only be called when i.Op == [InstRune].
+pub fn (i Ref[Inst]) matchRune(r rune) bool {
+	return i.matchRunePos(r) != noMatch
+}
+
+// MatchRunePos checks whether the instruction matches (and consumes) r.
+// If so, MatchRunePos returns the index of the matching rune pair
+// (or, when len(i.Rune) == 1, rune singleton).
+// If not, MatchRunePos returns -1.
+// MatchRunePos should only be called when i.Op == [InstRune].
+pub fn (i Ref[Inst]) matchRunePos(r rune) int {
+	rune := i.rune
+
+	switch len(rune) {
+	case 0:
+		return noMatch
+
+	case 1:
+		// Special case: single-rune slice is from literal string, not char class.
+		r0 := rune[0]
+		if r == r0 {
+			return 0
+		}
+		if Flags(i.arg)&foldCase != 0 {
+			for r1 := unicode.simpleFold(r0); r1 != r0; r1 = unicode.simpleFold(r1) {
+				if r == r1 {
+					return 0
+				}
+			}
+		}
+		return noMatch
+
+	case 2:
+		if r >= rune[0] && r <= rune[1] {
+			return 0
+		}
+		return noMatch
+
+	case 4, 6, 8:
+		// Linear search for a few pairs.
+		// Should handle ASCII well.
+		for j := 0; j < len(rune); j += 2 {
+			if r < rune[j] {
+				return noMatch
+			}
+			if r <= rune[j+1] {
+				return j / 2
+			}
+		}
+		return noMatch
+	}
+
+	// Otherwise binary search.
+	lo := 0
+	hi := len(rune) / 2
+	for lo < hi {
+		m := int(uint(lo+hi) >> 1)
+		if c := rune[2*m]; c <= r {
+			if r <= rune[2*m+1] {
+				return m
+			}
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	return noMatch
+}
+
+// MatchEmptyWidth reports whether the instruction matches
+// an empty string between the runes before and after.
+// It should only be called when i.Op == [InstEmptyWidth].
+pub fn (i Ref[Inst]) matchEmptyWidth(before rune, after rune) bool {
+	switch EmptyOp(i.arg) {
+	case emptyBeginLine:
+		return before == '\n' || before == -1
+	case emptyEndLine:
+		return after == '\n' || after == -1
+	case emptyBeginText:
+		return before == -1
+	case emptyEndText:
+		return after == -1
+	case emptyWordBoundary:
+		return isWordChar(before) != isWordChar(after)
+	case emptyNoWordBoundary:
+		return isWordChar(before) == isWordChar(after)
+	}
+	panic("unknown empty width arg")
+}
+
+pub fn (i Ref[Inst]) string() string {
+	b := Ref(strings.Builder())
+	dumpInst(b, i)
+	return b.string()
+}
+
+fn bw(b Ref[strings.Builder], args ...string) {
+	for _, s := range args {
+		b.writeString(s)
+	}
+}
+
+fn dumpProg(b Ref[strings.Builder], p Ref[Prog]) {
+	for j := range p.inst {
+		i := &p.inst[j]
+		pc := strconv.itoa(j)
+		if len(pc) < 3 {
+			b.writeString("   "[len(pc):])
+		}
+		if j == p.start {
+			pc += "*"
+		}
+		bw(b, pc, "\t")
+		dumpInst(b, i)
+		bw(b, "\n")
+	}
+}
+
+fn u32(i uint32) string {
+	return strconv.formatUint(uint64(i), 10)
+}
+
+fn dumpInst(b Ref[strings.Builder], i Ref[Inst]) {
+	switch i.op {
+	case instAlt:
+		bw(b, "alt -> ", u32(i.out), ", ", u32(i.arg))
+	case instAltMatch:
+		bw(b, "altmatch -> ", u32(i.out), ", ", u32(i.arg))
+	case instCapture:
+		bw(b, "cap ", u32(i.arg), " -> ", u32(i.out))
+	case instEmptyWidth:
+		bw(b, "empty ", u32(i.arg), " -> ", u32(i.out))
+	case instMatch:
+		bw(b, "match")
+	case instFail:
+		bw(b, "fail")
+	case instNop:
+		bw(b, "nop -> ", u32(i.out))
+	case instRune:
+		if i.rune == nil {
+			// shouldn't happen
+			bw(b, "rune <nil>")
+		}
+		bw(b, "rune ", strconv.quoteToASCII(string(i.rune)))
+		if Flags(i.arg)&foldCase != 0 {
+			bw(b, "/i")
+		}
+		bw(b, " -> ", u32(i.out))
+	case instRune1:
+		bw(b, "rune1 ", strconv.quoteToASCII(string(i.rune)), " -> ", u32(i.out))
+	case instRuneAny:
+		bw(b, "any -> ", u32(i.out))
+	case instRuneAnyNotNL:
+		bw(b, "anynotnl -> ", u32(i.out))
+	}
+}

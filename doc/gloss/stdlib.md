@@ -208,6 +208,11 @@ Ports go bottom up, each wave using only the ones before it.
 | `net/http`, `net/http/httptrace`, `net/http/internal/...` (with HTTP/2) | done: as Go's, on Gloss's `net/url`, `net/textproto` and `mime/multipart`; serves and fetches like Go's, and Go's client talks to it. Its vendored `golang.org/x/net` dependencies are Go's (`httpproxy`'s URLs are converted) |
 | `net/http/httptest`, `httputil`, `cookiejar`, `cgi`, `fcgi`, `pprof`, `net/rpc`, `net/rpc/jsonrpc`, `net/smtp` | done: as Go's; identical to Go on differential tests (`httputil.dumpRequest`) and working end to end (test servers, reverse proxy, cookie jar, RPC over gob and JSON) |
 | `syscall` | not ported: its API differs per GOOS and GOARCH, and Go has frozen it (use `golang.org/x/sys`); Gloss code that imports it gets Go's |
+| `uuid` | done: as Go's; parses and formats like Go's |
+| `runtime/coverage`, `testing/cryptotest`, `crypto/mlkem/mlkemtest` | done: runtime-backed, from the facade generator |
+| `io/ioutil` | not ported: every function in it is deprecated (use `io` and `os`) |
+| `math/cmplx` | not ported: Gloss has no complex numbers |
+| `unsafe`, `runtime/cgo`, `runtime/race` | not ported: `unsafe` is the compiler's (Gloss code reaches memory through `gloss/sys`), and `runtime/cgo` and `runtime/race` have no API for Gloss code |
 | `net/mail` | done: as Go's; identical to Go on differential tests |
 | `archive/tar`, `archive/zip`, `mime/multipart` | done: as Go's (embedded headers are named fields: `f.fileHeader.name`); read Go's test archives identically and write byte-identical archives |
 | `text/template/parse` | done: as Go's, but a complex constant's `NumberNode` holds `real` and `imag` parts (Gloss has no complex numbers); the same trees and errors as Go's |
