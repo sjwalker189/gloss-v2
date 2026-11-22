@@ -45,7 +45,10 @@ fi
 postOK=1
 if [ -f ../misc/gloss/stdport/post/$B.py ]; then python3 ../misc/gloss/stdport/post/$B.py gloss/std/$P || postOK=0; fi
 # Calls of APIs that the Gloss std changed take Go shapes: bridge them.
-[ $postOK = 1 ] && $(go env GOTOOLDIR)/glosstool idiom -bridge gloss/std/$P > /dev/null 2>&1
+# (Each pass can type more of the code: a few passes.)
+for pass in 1 2 3; do
+  [ $postOK = 1 ] && $(go env GOTOOLDIR)/glosstool idiom -bridge gloss/std/$P 2>&1 | grep -q "bridged 0 calls" && break
+done
 if [ $postOK = 0 ] || ! go build -gcflags=-e gloss/std/$P; then
   # A broken package would shadow Go's for every Gloss program: move it out.
   rm -rf $S/drafts/$B-failed

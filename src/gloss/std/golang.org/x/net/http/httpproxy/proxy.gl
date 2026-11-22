@@ -1,0 +1,376 @@
+// Copyright 2017 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package httpproxy provides support for HTTP proxy determination
+// based on environment variables, as provided by
+// [net/http.ProxyFromEnvironment] function.
+//
+// The API is not subject to the Go 1 compatibility promise and may change at
+// any time.
+package httpproxy
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"net/url"
+	"os"
+	"strings"
+	"unicode/utf8"
+
+	"golang.org/x/net/idna"
+)
+
+// Config holds configuration for HTTP proxy settings. See
+// FromEnvironment for details.
+pub type Config struct {
+	// HTTPProxy represents the value of the HTTP_PROXY or
+	// http_proxy environment variable. It will be used as the proxy
+	// URL for HTTP requests unless overridden by NoProxy.
+	pub HTTPProxy string
+
+	// HTTPSProxy represents the HTTPS_PROXY or https_proxy
+	// environment variable. It will be used as the proxy URL for
+	// HTTPS requests unless overridden by NoProxy.
+	pub HTTPSProxy string
+
+	// NoProxy represents the NO_PROXY or no_proxy environment
+	// variable. It specifies a string that contains comma-separated values
+	// specifying hosts that should be excluded from proxying. Each value is
+	// represented by an IP address prefix (1.2.3.4), an IP address prefix in
+	// CIDR notation (1.2.3.4/8), a domain name, or a special DNS label (*).
+	// An IP address prefix and domain name can also include a literal port
+	// number (1.2.3.4:80).
+	// A domain name matches that name and all subdomains. A domain name with
+	// a leading "." matches subdomains only. For example "foo.com" matches
+	// "foo.com" and "bar.foo.com"; ".y.com" matches "x.y.com" but not "y.com".
+	// A single asterisk (*) indicates that no proxying should be done.
+	// A best effort is made to parse the string and errors are
+	// ignored.
+	pub noProxy string
+
+	// CGI holds whether the current process is running
+	// as a CGI handler (FromEnvironment infers this from the
+	// presence of a REQUEST_METHOD environment variable).
+	// When this is set, ProxyForURL will return an error
+	// when HTTPProxy applies, because a client could be
+	// setting HTTP_PROXY maliciously. See https://go.dev/s/cgihttpproxy.
+	pub CGI bool
+}
+
+// config holds the parsed configuration for HTTP proxy settings.
+type ConfigImpl struct {
+	// Config represents the original configuration as defined above.
+	pub config Config
+
+	// httpsProxy is the parsed URL of the HTTPSProxy if defined.
+	httpsProxy Ref[url.URL]
+
+	// httpProxy is the parsed URL of the HTTPProxy if defined.
+	httpProxy Ref[url.URL]
+
+	// ipMatchers represent all values in the NoProxy that are IP address
+	// prefixes or an IP address in CIDR notation.
+	ipMatchers []Matcher
+
+	// domainMatchers represent all values in the NoProxy that are a domain
+	// name or hostname & domain name
+	domainMatchers []Matcher
+}
+
+pub fn (r Ref[ConfigImpl]) proxyFunc() fn(reqURL Ref[url.URL]) (Ref[url.URL], error) { return r.config.proxyFunc() }
+
+// FromEnvironment returns a Config instance populated from the
+// environment variables HTTP_PROXY, HTTPS_PROXY and NO_PROXY (or the
+// lowercase versions thereof).
+//
+// The environment values may be either a complete URL or a
+// "host[:port]", in which case the "http" scheme is assumed. An error
+// is returned if the value is a different form.
+pub fn fromEnvironment() Ref[Config] {
+	return Ref(Config(
+		HTTPProxy:  getEnvAny("HTTP_PROXY", "http_proxy"),
+		HTTPSProxy: getEnvAny("HTTPS_PROXY", "https_proxy"),
+		noProxy:    getEnvAny("NO_PROXY", "no_proxy"),
+		CGI:        os.getenv("REQUEST_METHOD") != "",
+	))
+}
+
+fn getEnvAny(names ...string) string {
+	for _, n := range names {
+		if val := os.getenv(n); val != "" {
+			return val
+		}
+	}
+	return ""
+}
+
+// ProxyFunc returns a function that determines the proxy URL to use for
+// a given request URL. Changing the contents of cfg will not affect
+// proxy functions created earlier.
+//
+// A nil URL and nil error are returned if no proxy is defined in the
+// environment, or a proxy should not be used for the given request, as
+// defined by NO_PROXY.
+//
+// As a special case, if reqURL.Host is "localhost" or a loopback address
+// (with or without a port number), then a nil URL and nil error will be returned.
+pub fn (cfg Ref[Config]) proxyFunc() fn(reqURL Ref[url.URL]) (Ref[url.URL], error) {
+	// Preprocess the Config settings for more efficient evaluation.
+	cfg1 := Ref(ConfigImpl(
+		config: cfg.get(),
+	))
+	cfg1.init()
+	return cfg1.proxyForURL
+}
+
+fn (cfg Ref[ConfigImpl]) proxyForURL(reqURL Ref[url.URL]) (Ref[url.URL], error) {
+	var proxy Ref[url.URL]
+	if reqURL.scheme == "https" {
+		proxy = cfg.httpsProxy
+	} else if reqURL.scheme == "http" {
+		proxy = cfg.httpProxy
+		if proxy != nil && cfg.config.CGI {
+			return nil, errors.new("refusing to use HTTP_PROXY value in CGI environment; see golang.org/s/cgihttpproxy")
+		}
+	}
+	if proxy == nil {
+		return nil, nil
+	}
+	if !cfg.useProxy(canonicalAddr(reqURL)) {
+		return nil, nil
+	}
+
+	return proxy, nil
+}
+
+fn parseProxy(proxy string) (Ref[url.URL], error) {
+	if proxy == "" {
+		return nil, nil
+	}
+
+	proxyURL, err := url.parse(proxy).get()
+	if err != nil || proxyURL.scheme == "" || proxyURL.host == "" {
+		// proxy was bogus. Try prepending "http://" to it and
+		// see if that parses correctly. If not, we fall
+		// through and complain about the original one.
+		if proxyURL, err := url.parse("http://" + proxy).get(); err == nil {
+			return proxyURL, nil
+		}
+	}
+	if err != nil {
+		return nil, fmt.errorf("invalid proxy address %q: %v", proxy, err)
+	}
+	return proxyURL, nil
+}
+
+// useProxy reports whether requests to addr should use a proxy,
+// according to the NO_PROXY or no_proxy environment variable.
+// addr is always a canonicalAddr with a host and port.
+fn (cfg Ref[ConfigImpl]) useProxy(addr string) bool {
+	addr_ := addr
+	if len(addr_) == 0 {
+		return true
+	}
+	host, port, err := net.splitHostPort(addr_)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return false
+	}
+	nip, err := netip.parseAddr(host).get()
+	var ip net.IP
+	if err == nil {
+		ip = net.IP(nip.asSlice())
+		if ip.isLoopback() {
+			return false
+		}
+	}
+
+	addr_ = strings.toLower(strings.trimSpace(host))
+
+	if ip != nil {
+		for _, m := range cfg.ipMatchers {
+			if m.match(addr_, port, ip) {
+				return false
+			}
+		}
+	}
+	for _, m := range cfg.domainMatchers {
+		if m.match(addr_, port, ip) {
+			return false
+		}
+	}
+	return true
+}
+
+fn (c Ref[ConfigImpl]) init() {
+	if parsed, err := parseProxy(c.config.HTTPProxy); err == nil {
+		c.httpProxy = parsed
+	}
+	if parsed, err := parseProxy(c.config.HTTPSProxy); err == nil {
+		c.httpsProxy = parsed
+	}
+
+	for _, p := range strings.split(c.config.noProxy, ",") {
+		p = strings.toLower(strings.trimSpace(p))
+		if len(p) == 0 {
+			continue
+		}
+
+		if p == "*" {
+			c.ipMatchers = [AllMatch()]
+			c.domainMatchers = [AllMatch()]
+			return
+		}
+
+		// IPv4/CIDR, IPv6/CIDR
+		if _, pnet, err := net.parseCIDR(p); err == nil {
+			c.ipMatchers = append(c.ipMatchers, CidrMatch(cidr: pnet))
+			continue
+		}
+
+		// IPv4:port, [IPv6]:port
+		phost, pport, err := net.splitHostPort(p)
+		if err == nil {
+			if len(phost) == 0 {
+				// There is no host part, likely the entry is malformed; ignore.
+				continue
+			}
+			if phost[0] == '[' && phost[len(phost)-1] == ']' {
+				phost = phost[1 : len(phost)-1]
+			}
+		} else {
+			phost = p
+		}
+		// IPv4, IPv6
+		if pip := net.parseIP(phost); pip != nil {
+			c.ipMatchers = append(c.ipMatchers, IpMatch(ip: pip, port: pport))
+			continue
+		}
+
+		if len(phost) == 0 {
+			// There is no host part, likely the entry is malformed; ignore.
+			continue
+		}
+
+		// domain.com or domain.com:80
+		// foo.com matches bar.foo.com
+		// .domain.com or .domain.com:port
+		// *.domain.com or *.domain.com:port
+		if strings.hasPrefix(phost, "*.") {
+			phost = phost[1:]
+		}
+		matchHost := false
+		if phost[0] != '.' {
+			matchHost = true
+			phost = "." + phost
+		}
+		if v, err := idnaASCII(phost); err == nil {
+			phost = v
+		}
+		c.domainMatchers = append(c.domainMatchers, DomainMatch(host: phost, port: pport, matchHost: matchHost))
+	}
+}
+
+var portMap = {
+	"http":   "80",
+	"https":  "443",
+	"socks5": "1080",
+}
+
+// canonicalAddr returns url.Host but always with a ":port" suffix
+fn canonicalAddr(url Ref[url.URL]) string {
+	addr := url.hostname()
+	if v, err := idnaASCII(addr); err == nil {
+		addr = v
+	}
+	port := url.port()
+	if port == "" {
+		port = portMap[url.scheme]
+	}
+	return net.joinHostPort(addr, port)
+}
+
+// Given a string of the form "host", "host:port", or "[ipv6::address]:port",
+// return true if the string includes a port.
+fn hasPort(s string) bool { return stringsLastIndex(s, ":") > stringsLastIndex(s, "]") }
+
+fn idnaASCII(v string) (string, error) {
+	// TODO: Consider removing this check after verifying performance is okay.
+	// Right now punycode verification, length checks, context checks, and the
+	// permissible character tests are all omitted. It also prevents the ToASCII
+	// call from salvaging an invalid IDN, when possible. As a result it may be
+	// possible to have two IDNs that appear identical to the user where the
+	// ASCII-only version causes an error downstream whereas the non-ASCII
+	// version does not.
+	// Note that for correct ASCII IDNs ToASCII will only do considerably more
+	// work, but it will not cause an allocation.
+	if isASCII(v) {
+		return v, nil
+	}
+	return idna.lookup.toASCII(v)
+}
+
+fn isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.runeSelf {
+			return false
+		}
+	}
+	return true
+}
+
+// matcher represents the matching rule for a given value in the NO_PROXY list
+type Matcher interface {
+	// match returns true if the host and optional port or ip and optional port
+	// are allowed
+	match(host, port string, ip net.IP) bool
+}
+
+// allMatch matches on all possible inputs
+type AllMatch struct{}
+
+fn (a AllMatch) match(host, port string, ip net.IP) bool {
+	return true
+}
+
+type CidrMatch struct {
+	cidr Ref[net.IPNet]
+}
+
+fn (m CidrMatch) match(host, port string, ip net.IP) bool {
+	return m.cidr.contains(ip)
+}
+
+type IpMatch struct {
+	ip   net.IP
+	port string
+}
+
+fn (m IpMatch) match(host, port string, ip net.IP) bool {
+	if m.ip.equal(ip) {
+		return m.port == "" || m.port == port
+	}
+	return false
+}
+
+type DomainMatch struct {
+	host string
+	port string
+
+	matchHost bool
+}
+
+fn (m DomainMatch) match(host, port string, ip net.IP) bool {
+	if ip != nil {
+		return false
+	}
+	if strings.hasSuffix(host, m.host) || (m.matchHost && host == m.host[1:]) {
+		return m.port == "" || m.port == port
+	}
+	return false
+}

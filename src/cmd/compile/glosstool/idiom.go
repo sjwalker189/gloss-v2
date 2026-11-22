@@ -729,10 +729,19 @@ func idiomBridge(pkgs []*idiomPkg) int {
 					stack = stack[:len(stack)-1]
 					return false
 				}
-				if c, ok := nd.(*syntax.CallExpr); ok && len(stack) > 0 && idiomPreludeEnum(p.info.Types[c].Type) && idiomMultiUse(p.info, stack, c) {
-					e := f.x.end(c)
-					f.x.replace(e, e, ".get()")
-					n++
+				if c, ok := nd.(*syntax.CallExpr); ok && len(stack) > 0 && idiomPreludeEnum(p.info.Types[c].Type) && !idiomBridged(stack, c) {
+					switch {
+					case idiomListNav(p.info, c):
+						// Go's l.Front(), e.Next() return nil at the end;
+						// the Gloss list returns None.
+						e := f.x.end(c)
+						f.x.replace(e, e, ".unwrap(nil)")
+						n++
+					case idiomMultiUse(p.info, stack, c):
+						e := f.x.end(c)
+						f.x.replace(e, e, ".get()")
+						n++
+					}
 				}
 				stack = append(stack, nd)
 				return true
@@ -763,4 +772,35 @@ func idiomPreludeEnum(t types2.Type) bool {
 		return false
 	}
 	return n.Obj().Name() == "Result" || n.Obj().Name() == "Option"
+}
+
+// idiomListNav reports whether c calls one of container/list's
+// navigation methods (front, back, next, prev), which return an Option of
+// an element where Go's return a possibly nil one.
+func idiomListNav(info *types2.Info, c *syntax.CallExpr) bool {
+	sel, ok := c.Fun.(*syntax.SelectorExpr)
+	if !ok {
+		return false
+	}
+	sl := info.Selections[sel]
+	if sl == nil || sl.Obj().Pkg() == nil || sl.Obj().Pkg().Path() != "gloss/std/container/list" {
+		return false
+	}
+	switch sl.Obj().Name() {
+	case "Front", "Back", "Next", "Prev":
+		return true
+	}
+	return false
+}
+
+// idiomBridged reports whether the call c, whose enclosing nodes are
+// stack, is already bridged: c.get(), c.unwrap(x).
+func idiomBridged(stack []syntax.Node, c *syntax.CallExpr) bool {
+	if sel, ok := stack[len(stack)-1].(*syntax.SelectorExpr); ok && sel.X == syntax.Expr(c) {
+		switch sel.Sel.Value {
+		case "get", "unwrap", "Get", "Unwrap":
+			return true
+		}
+	}
+	return false
 }
