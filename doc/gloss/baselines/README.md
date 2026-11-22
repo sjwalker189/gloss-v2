@@ -42,7 +42,83 @@ to close this gap.
 
 ## Garbage collector
 
-Not recorded yet: the GC benchmark set (binary-trees, a JSON-heavy service,
-a large live heap) still has to be written. Record p99 pause, GC CPU share,
-peak heap against live heap and allocation throughput for Go 1.27 before
-the GC parity phase.
+`misc/gloss/perf/gcbench`: three workloads, in Go (`go/`, built with
+stock Go 1.27.0) and in Gloss (`gl/`, built with this compiler, so on
+Go's runtime). Each prints numbers from `runtime/metrics`; `run.py` runs
+Go and Gloss alternately and reports medians. 2026-11-23, GOMAXPROCS 15,
+GOGC default:
+
+```sh
+cd misc/gloss/perf/gcbench
+(cd go && go build -o /tmp/gcbench-go .) && (cd gl && gloss build -o /tmp/gcbench-gl .)
+python3 run.py /tmp/gcbench-go /tmp/gcbench-gl 5
+```
+
+- `binarytrees`: the Benchmarks Game program at depth 21. Many small,
+  short-lived objects.
+- `jsonservice`: 2M requests that build a record, encode and decode it
+  with `encoding/json`, and keep the latest 100k in a shared cache.
+- `liveheap`: an 8M-record pointer-linked heap of about 1 GB, then 40M
+  short-lived allocations while part of the heap is rewired.
+
+Pauses come from the runtime's histogram, so each is the upper bound of
+its bucket. Peak heap and live heap are sampled every millisecond.
+
+#### binarytrees (median of 5)
+
+| | Go 1.27 | Gloss (reference compiler) |
+|---|---|---|
+| wall | 1.78 s | 2.74 s |
+| allocated | 9823 MB | 19644 MB |
+| gc cycles | 88  | 88  |
+| gc cpu | 17.4 % | 14.2 % |
+| pause p50 | 0.049 ms | 0.049 ms |
+| pause p99 | 0.164 ms | 0.164 ms |
+| pause max | 0.164 ms | 0.197 ms |
+| peak heap | 296 MB | 595 MB |
+| peak live | 153 MB | 309 MB |
+| peak/live | 1.93  | 1.92  |
+| peak memory | 338 MB | 658 MB |
+
+#### jsonservice (median of 5)
+
+| | Go 1.27 | Gloss (reference compiler) |
+|---|---|---|
+| wall | 2.51 s | 2.67 s |
+| allocated | 13177 MB | 14331 MB |
+| gc cycles | 64  | 66  |
+| gc cpu | 11.1 % | 11.2 % |
+| pause p50 | 0.131 ms | 0.131 ms |
+| pause p99 | 0.328 ms | 0.328 ms |
+| pause max | 0.393 ms | 0.393 ms |
+| peak heap | 613 MB | 616 MB |
+| peak live | 333 MB | 335 MB |
+| peak/live | 1.85  | 1.88  |
+| peak memory | 681 MB | 686 MB |
+
+#### liveheap (median of 5)
+
+| | Go 1.27 | Gloss (reference compiler) |
+|---|---|---|
+| wall | 2.21 s | 2.22 s |
+| allocated | 7547 MB | 7676 MB |
+| gc cycles | 13  | 13  |
+| gc cpu | 7.5 % | 9.7 % |
+| pause p50 | 0.025 ms | 0.016 ms |
+| pause p99 | 0.057 ms | 0.057 ms |
+| pause max | 0.057 ms | 0.057 ms |
+| peak heap | 1703 MB | 1961 MB |
+| peak live | 914 MB | 1067 MB |
+| peak/live | 1.86  | 1.84  |
+| peak memory | 1827 MB | 2113 MB |
+
+**The gate for the Odin compiler is the Go 1.27 column**, run as the Gloss
+program: p99 pause, GC CPU share, peak heap over live heap and wall time
+must match or beat it (port plan, GC parity).
+
+The Gloss column is higher where the reference compiler's layout is:
+binarytrees allocates twice as much because `Option[Ref[Node]]` is a tag
+plus a pointer, where the Odin compiler represents `None` as a null
+pointer (spec §4.5); liveheap's records carry two such Options. With the
+same runtime, the collector's own numbers (pauses, peak/live) are the
+same.
