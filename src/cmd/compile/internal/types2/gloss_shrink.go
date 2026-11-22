@@ -95,10 +95,15 @@ func (check *Checker) lowerIfLet(il ifLetStmt) {
 
 // shrunk reports whether the Go features that Gloss removes are errors in
 // the package being checked: they are in Gloss packages, except in the
-// standard Gloss packages (gloss/...), which are the layer between Gloss
-// and Go.
+// prelude (gloss/core) and gloss/sys, which are the layer between Gloss
+// and Go. The Gloss standard library (gloss/std/...) is written without
+// them.
 func (check *Checker) shrunk() bool {
-	return check.gloss() && !strings.HasPrefix(check.pkg.path, "gloss/")
+	if !check.gloss() {
+		return false
+	}
+	p := check.pkg.path
+	return p != "gloss/core" && p != "gloss/sys" && !strings.HasPrefix(p, "gloss/sys/")
 }
 
 // removedUniverse returns why the predeclared name is not available in

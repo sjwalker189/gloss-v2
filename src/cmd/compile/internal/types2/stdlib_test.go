@@ -107,6 +107,7 @@ func (c *stdlibChecker) ImportFrom(path, dir string, _ ImportMode) (*Package, er
 		return Unsafe, nil
 	}
 
+	path = glossImportPath(path, dir)
 	p, err := build.Default.Import(path, dir, build.FindOnly)
 	if err != nil {
 		return nil, err
@@ -119,6 +120,32 @@ func (c *stdlibChecker) ImportFrom(path, dir string, _ ImportMode) (*Package, er
 		return pkg, nil
 	}
 	return nil, err
+}
+
+// glossImportPath returns the import path that path, imported by the
+// package in dir, refers to, as the go command resolves it: in a Gloss
+// package other than gloss/core and gloss/sys, a standard package P is
+// gloss/std/P when that exists, and golang/P is Go's P.
+func glossImportPath(path, dir string) string {
+	if dir == "" {
+		return path
+	}
+	gl, _ := filepath.Glob(filepath.Join(dir, "*.gl"))
+	if len(gl) == 0 {
+		return path
+	}
+	src := filepath.Join(testenv.GOROOT(nil), "src")
+	switch rel, _ := filepath.Rel(src, dir); filepath.ToSlash(rel) {
+	case "gloss/core", "gloss/sys":
+		return path
+	}
+	if after, ok := strings.CutPrefix(path, "golang/"); ok {
+		return after
+	}
+	if fi, err := os.Stat(filepath.Join(src, "gloss", "std", path)); err == nil && fi.IsDir() {
+		return "gloss/std/" + path
+	}
+	return path
 }
 
 // getDirPackage gets the package defined in dir from the future cache.
@@ -413,10 +440,11 @@ func typecheckFiles(path string, filenames []string, importer Importer) (*Packag
 	}
 	if conf.Gloss {
 		// Gloss: the standard Gloss packages (gloss/...) are known by
-		// their import paths.
+		// their import paths, and import the prelude.
 		if i := strings.LastIndex(path, "/src/"); i >= 0 {
 			path = path[i+len("/src/"):]
 		}
+		conf.GlossPrelude = "gloss/core"
 	}
 	info := Info{Uses: make(map[*syntax.Name]Object)}
 	pkg, _ := conf.Check(path, files, &info)

@@ -24,10 +24,11 @@ func (check *Checker) ident(x *operand, e *syntax.Name, wantType bool) {
 	scope, obj := check.lookupScope(e.Value)
 	if obj == nil && check.gloss() {
 		// Gloss: names are lowerCamelCase; inspect is the prelude's Inspect.
-		if c := glossExported(e.Value); c != e.Value {
+		for _, c := range glossGoNames(e.Value) {
 			if s, o := check.lookupScope(c); o != nil {
 				e.Value = c
 				scope, obj = s, o
+				break
 			}
 		}
 		if obj == nil && (e.Value == "clone" || e.Value == "cmp") && check.prelude != nil {

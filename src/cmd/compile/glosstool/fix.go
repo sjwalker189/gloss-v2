@@ -147,15 +147,24 @@ type fixer struct {
 
 	kvOwner     map[*syntax.KeyValueExpr]*syntax.CompositeLit
 	elidedTypes map[*syntax.CompositeLit]syntax.Expr
+
+	literalsOnly bool // rewrite composite literals only (for glosstool port)
 }
 
 func fixSource(name string, src []byte, info *packageInfo) ([]byte, error) {
+	return fixSourceMode(name, src, info, false)
+}
+
+// fixSourceMode is fixSource, rewriting only composite literals if
+// literalsOnly is set.
+func fixSourceMode(name string, src []byte, info *packageInfo, literalsOnly bool) ([]byte, error) {
 	f, err := parseGloss(name, src)
 	if err != nil {
 		return nil, err
 	}
 	x := &fixer{src: src, done: map[syntax.Node]bool{}, info: info, pattern: map[syntax.Node]bool{},
-		kvOwner: map[*syntax.KeyValueExpr]*syntax.CompositeLit{}, groups: map[*syntax.Group]bool{}, elidedTypes: map[*syntax.CompositeLit]syntax.Expr{}}
+		kvOwner: map[*syntax.KeyValueExpr]*syntax.CompositeLit{}, groups: map[*syntax.Group]bool{}, elidedTypes: map[*syntax.CompositeLit]syntax.Expr{},
+		literalsOnly: literalsOnly}
 	x.lines = []int{0}
 	for i, c := range src {
 		if c == '\n' {
@@ -337,6 +346,9 @@ func (x *fixer) nextTok(o int) int {
 }
 
 func (x *fixer) visit(n syntax.Node, parent syntax.Node) {
+	if _, lit := n.(*syntax.CompositeLit); x.literalsOnly && !lit {
+		return
+	}
 	switch n := n.(type) {
 	case *syntax.SliceType:
 		if x.done[n] {

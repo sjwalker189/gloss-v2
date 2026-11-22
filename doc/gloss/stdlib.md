@@ -1,0 +1,106 @@
+# The Gloss standard library
+
+Gloss's standard library is a rewrite of Go's in idiomatic Gloss. Two
+things set its direction: the compiler itself will later be rewritten in
+Odin, and Gloss is to make a clean break from Go with better interop with
+native code. So the library must not depend on Go's packages, and it must
+perform as well as Go's.
+
+## Layout
+
+| Path | What | Written in |
+|---|---|---|
+| `src/gloss/std/P` | the Gloss version of Go's package `P` (`gloss/std/strings`, `gloss/std/unicode/utf8`, ...) | restricted Gloss (no pointers, `uintptr`, embedding, ...) |
+| `src/gloss/sys` | the only layer that touches Go: memory and byte primitives, system calls, the runtime's clocks, semaphores and timers | unrestricted Gloss, and Go where it must be |
+| `src/gloss/core` | the prelude | unrestricted Gloss (still uses Go's `fmt`, `reflect`, `strings`: to be moved onto `gloss/std` and `gloss/sys`) |
+
+**Dependency rule.** A `gloss/std` package imports only other `gloss/std`
+packages, `gloss/sys` and (implicitly) `gloss/core`. Swapping out
+`gloss/sys`, and the compiler intrinsics listed below, is all that a new
+compiler or runtime needs to carry the library over.
+
+## Importing
+
+In a Gloss package, `import "P"` of a standard package `P` imports
+`gloss/std/P` when that exists (the Gloss version shadows Go's), and
+Go's `P` otherwise. `import "golang/P"` always imports Go's `P`.
+`gloss/core` and `gloss/sys` are not shadowed: they import Go's packages.
+Go packages never see the Gloss versions.
+
+The go command does this when it loads imports (`cmd/go/internal/load`),
+and the compiler receives it as an `importmap` line of its import
+configuration, like vendored packages. The compiled package's path is
+`gloss/std/P`, and its name is `P`.
+
+## Compiler intrinsics
+
+The Go compiler replaces calls of some functions by instructions, by
+package path and name (`math.Sqrt`, `math/bits.TrailingZeros64`,
+`sync/atomic.AddInt64`, ...). The Gloss versions of those packages are
+registered under their `gloss/std` paths too
+(`ssagen/intrinsics.go`), so they compile the same. The vectorized byte
+routines (`IndexByte`, `Count`, `Equal`, `Compare`, `Index`) are in
+`gloss/sys` and call Go's `internal/bytealg` assembly.
+
+## API conventions
+
+The port keeps each package's purpose and algorithms, and changes its
+API where Gloss has a better way to say it:
+
+1. **Absence is an `Option`.** No `-1`, `nil` or `ok bool` results:
+   `strings.index(s, sub) Option[int]`, `strings.cut(s, sep)
+   Option[(string, string)]`, `utf8.decodeRune` still returns
+   `(rune, int)` because `RuneError` is a value, not an absence.
+2. **Failure is a `Result`**, and its error type says what can go wrong:
+   a closed set of failures is an enum implementing `error`
+   (`strconv.NumError`), an open one is `error`.
+3. **Collections returned are `List`s** (`strings.split` returns
+   `List[string]`) so that they chain; parameters take slices (`[]T`),
+   which a `List` is assignable to.
+4. **Names** are lowerCamel, from Go's: `strings.ToUpper` is
+   `strings.toUpper`, a leading initialism is lower case (`io.eof`,
+   `utf8.utfMax`). A Go function whose job changes gets a new name. A name
+   that is also a predeclared one (`bits.len`, `math.max`) is used with
+   its Go spelling inside its package (`Len(x)`), where the lowerCamel
+   name is the builtin.
+5. **Parameters are named for labeled calls**:
+   `strings.replace(s, old: "a", new: "b", n: 1)`.
+6. **Enums replace constant sets and flag ints** where the set is closed.
+7. **Refs only where state is shared** (`strings.Builder` is used through
+   a `Ref`).
+
+## Testing
+
+Each ported package has Gloss tests (`*_test.gl`), and a differential
+test against Go's package (`misc/gloss/stdport`): the same inputs, from
+Go's test tables and fuzzing, through both versions must give the same
+answers (after the API mapping). Benchmarks compare each package with
+Go's; a port is done when it is within noise of Go's or faster.
+
+## Waves
+
+Ports go bottom up, each wave using only the ones before it.
+
+1. `unicode/utf8`, `unicode/utf16`, `unicode`, `math/bits`, `math`,
+   `cmp`, `errors`, `strconv`, `strings`, `bytes`
+2. `slices`, `maps`, `sort`, `iter`, `container/...`, `hash/...`,
+   `encoding/binary`, `encoding/hex`, `encoding/base64`
+3. `io`, `sync`, `sync/atomic`, `time`, `os`, `io/fs`, `path`,
+   `path/filepath`, `bufio`
+4. `fmt`, `log`, `flag`, `regexp`, `encoding/json`, `testing`
+5. `net`, `net/http`, `crypto/...`, the rest
+
+## Status
+
+| Package | State |
+|---|---|
+| import shadowing, `golang/`, `gloss/sys`, intrinsics, `glosstool port`, `misc/gloss/stdport/compare.py` | done |
+| `unicode/utf8` | done: `runeLen` returns `Option[int]`; matches Go on differential tests; 0.98x Go |
+| `math/bits` | done: API as Go's (`bits.len`); intrinsics as Go's; matches Go |
+| `math` | done: API as Go's; Go's assembly through `gloss/sys` where Go has it; bit-identical results; 1.00x Go |
+| `strconv` | next: algorithms from Go's `internal/strconv`; `parseInt` etc. return `Result[T, NumError]` with a `NumErrorKind` enum; `unquote` returns `Option`; no complex numbers |
+| `strings`, `bytes`, `unicode`, `errors`, `cmp` | to do (wave 1) |
+
+`glosstool port -goarch mips64` picks Go's portable files. What it can't
+translate it lists: `goto` and `fallthrough`, `&x` other than of a
+composite literal, pointer dereferences, `new`, embedding, `uintptr`.

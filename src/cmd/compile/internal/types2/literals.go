@@ -246,9 +246,10 @@ func (check *Checker) compositeLitBody(x *operand, e *syntax.CompositeLit, typ, 
 				if check.gloss() && key != nil {
 					// Gloss: the fields of a pub type are declared capitalized.
 					if obj, _, _ := lookupFieldOrMethod(utyp, false, check.pkg, key.Value, false); obj == nil {
-						if c := glossExported(key.Value); c != key.Value {
+						for _, c := range glossGoNames(key.Value) {
 							if obj, _, _ := lookupFieldOrMethod(utyp, false, check.pkg, c, false); obj != nil {
 								key.Value = c
+								break
 							}
 						}
 					}

@@ -1377,6 +1377,9 @@ func TestIntrinsics(t *testing.T) {
 
 	gotIntrinsics := make(map[testIntrinsicKey]struct{})
 	for ik, _ := range intrinsics {
+		if strings.HasPrefix(ik.pkg, "gloss/std/") {
+			continue // copies of Go's (glossStdIntrinsics)
+		}
 		gotIntrinsics[testIntrinsicKey{ik.arch.Name, ik.pkg, ik.fn}] = struct{}{}
 	}
 	for ik, _ := range gotIntrinsics {

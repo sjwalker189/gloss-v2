@@ -1,0 +1,705 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+// glosstool port translates a Go package to a first draft in Gloss: the
+// mechanical part of porting the standard library (doc/gloss/stdlib.md).
+//
+//	glosstool port [-tests] [-goarch arch] [-o dir] godir
+//
+// It type-checks the package and rewrites it:
+//
+//	- names: exported functions, methods, variables, constants and fields
+//	  become pub and lowerCamelCase (Index is index, EOF is eof, UTFMax is
+//	  utfMax), also where they are used from other packages; unexported
+//	  type names are capitalized
+//	- *T is Ref[T], &T{...} is Ref(T(...))
+//	- constants defined with iota get their values
+//	- composite literals, func and the other syntax as glosstool fix and
+//	  fix -tour do
+//
+// What it can't translate (pointer operations, embedding, goto, uintptr,
+// changed parameters, names that collide or are keywords) it reports with
+// positions, for porting by hand. The result type-checks as Gloss only
+// after that, and its API is Go's: making it idiomatic is the port's work.
+
+import (
+	"bytes"
+	"cmd/compile/internal/syntax"
+	"cmd/compile/internal/types2"
+	"flag"
+	"fmt"
+	"go/build"
+	"go/constant"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strings"
+)
+
+func runPort(args []string) int {
+	fs := flag.NewFlagSet("port", flag.ExitOnError)
+	outDir := fs.String("o", "", "write the .gl files to this directory (default: standard output)")
+	tests := fs.Bool("tests", false, "also translate the package's internal _test.go files")
+	goarch := fs.String("goarch", "", "choose the files as for this GOARCH (one without assembly gives the portable versions)")
+	fs.Parse(args)
+	if fs.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "usage: glosstool port [-tests] [-o dir] godir")
+		return 2
+	}
+	dir, err := filepath.Abs(fs.Arg(0))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	ctxt := build.Default
+	ctxt.CgoEnabled = false
+	if *goarch != "" {
+		ctxt.GOARCH = *goarch
+	}
+	bp, err := ctxt.ImportDir(dir, 0)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	names := bp.GoFiles
+	if *tests {
+		names = append(names, bp.TestGoFiles...)
+	}
+	p, err := newPorter(dir, names)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	status := 0
+	for _, f := range p.files {
+		out, err := p.port(f)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%s: %v\n", f.name, err)
+			status = 1
+			continue
+		}
+		if *outDir == "" {
+			fmt.Printf("// ---- %s ----\n", strings.TrimSuffix(f.name, ".go")+".gl")
+			os.Stdout.Write(out)
+			continue
+		}
+		dst := filepath.Join(*outDir, strings.TrimSuffix(f.name, ".go")+".gl")
+		if err := os.WriteFile(dst, out, 0o666); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			status = 1
+		}
+	}
+	sort.Strings(p.notes)
+	for _, n := range p.notes {
+		fmt.Fprintln(os.Stderr, n)
+	}
+	return status
+}
+
+type portFile struct {
+	name string
+	src  []byte
+	ast  *syntax.File
+}
+
+type porter struct {
+	pkg   *types2.Package
+	info  *types2.Info
+	files []*portFile
+	notes []string
+
+	renamed  map[types2.Object]string // objects whose names change
+	pub      map[string]bool          // new names of pub package-level objects
+	keepRefs map[types2.Object]bool   // objects whose uses keep the Go name
+	copies   map[types2.Object]string // changed parameters -> their local copies
+}
+
+func newPorter(dir string, names []string) (*porter, error) {
+	p := &porter{renamed: map[types2.Object]string{}, pub: map[string]bool{}, keepRefs: map[types2.Object]bool{}, copies: map[types2.Object]string{}}
+	var files []*syntax.File
+	for _, name := range names {
+		src, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			return nil, err
+		}
+		f, err := syntax.Parse(syntax.NewFileBase(name), bytes.NewReader(src), nil, nil, syntax.CheckBranches)
+		if err != nil {
+			return nil, err
+		}
+		p.files = append(p.files, &portFile{name, src, f})
+		files = append(files, f)
+	}
+	var imports []string
+	for _, f := range files {
+		for _, d := range f.DeclList {
+			if id, ok := d.(*syntax.ImportDecl); ok && id.Path != nil {
+				if s, err := unquote(id.Path.Value); err == nil {
+					imports = append(imports, s)
+				}
+			}
+		}
+	}
+	resolveExports(dir, imports)
+	conf := types2.Config{
+		Importer: &exportImporter{dir: dir, packages: map[string]*types2.Package{}},
+		Sizes:    types2.SizesFor("gc", runtime.GOARCH),
+		Error:    func(error) {},
+	}
+	p.info = &types2.Info{
+		Types:      map[syntax.Expr]types2.TypeAndValue{},
+		Defs:       map[*syntax.Name]types2.Object{},
+		Uses:       map[*syntax.Name]types2.Object{},
+		Selections: map[*syntax.SelectorExpr]*types2.Selection{},
+	}
+	pkg, err := conf.Check(packagePath(dir), files, p.info)
+	if err != nil {
+		return nil, fmt.Errorf("type-checking: %v", err)
+	}
+	p.pkg = pkg
+	p.planRenames()
+	return p, nil
+}
+
+// lowerCamel returns the Gloss name of the exported Go name: its leading
+// upper case letters lower case, except the last of several followed by a
+// lower case letter (HTTPServer is httpServer, EOF is eof, Index is
+// index). The type checker maps it back (glossGoNames).
+func lowerCamel(name string) string {
+	n := 0
+	for n < len(name) && 'A' <= name[n] && name[n] <= 'Z' {
+		n++
+	}
+	if n > 1 && n < len(name) && 'a' <= name[n] && name[n] <= 'z' {
+		n--
+	}
+	return strings.ToLower(name[:n]) + name[n:]
+}
+
+// glossKeywords are the names Gloss reserves beyond Go's keywords.
+var glossKeywords = map[string]bool{
+	"fn": true, "pub": true, "enum": true, "move": true, "cast": true, "transmute": true,
+	"auto_cast": true, "is": true, "yield": true, "clone": true, "echo": true, "todo": true,
+	// Go keywords that a lowerCamel name can become
+	"map": true, "type": true, "func": true, "range": true, "select": true, "chan": true,
+	"case": true, "default": true, "go": true, "defer": true, "return": true, "import": true,
+	"package": true, "var": true, "const": true, "struct": true, "interface": true,
+	"switch": true, "if": true, "else": true, "for": true, "break": true, "continue": true,
+	"goto": true, "fallthrough": true,
+}
+
+func (p *porter) note(pos syntax.Pos, format string, args ...any) {
+	p.notes = append(p.notes, fmt.Sprintf("%s:%d:%d: %s", pos.Base().Filename(), pos.Line(), pos.Col(), fmt.Sprintf(format, args...)))
+}
+
+// planRenames decides the new names of the package's objects.
+func (p *porter) planRenames() {
+	scope := p.pkg.Scope()
+	// Package-level objects and their methods and fields.
+	taken := map[string]types2.Object{}
+	for _, name := range scope.Names() {
+		taken[name] = scope.Lookup(name)
+	}
+	for _, name := range scope.Names() {
+		obj := scope.Lookup(name)
+		switch obj := obj.(type) {
+		case *types2.TypeName:
+			if !obj.Exported() {
+				c := strings.ToUpper(name[:1]) + name[1:]
+				if other := taken[c]; other != nil && other != obj {
+					p.note(obj.Pos(), "type %s: %s is taken; rename by hand", name, c)
+					continue
+				}
+				p.renamed[obj] = c
+			} else {
+				p.pub[name] = true
+			}
+			if named, ok := obj.Type().(*types2.Named); ok {
+				p.planMethods(named)
+				if st, ok := named.Underlying().(*types2.Struct); ok {
+					p.planFields(st)
+				}
+			}
+		case *types2.Func, *types2.Var, *types2.Const:
+			if !obj.Exported() {
+				continue
+			}
+			c := lowerCamel(name)
+			if other := taken[c]; other != nil && other != obj {
+				// The unexported object gives way: math's Sqrt and sqrt are
+				// sqrt and sqrt_.
+				p.renamed[other] = c + "_"
+				p.note(other.Pos(), "%s renamed %s_: %s is %s's Gloss name", c, c, c, name)
+			}
+			if glossKeywords[c] {
+				p.note(obj.Pos(), "%s is a keyword in Gloss; rename by hand", c)
+			} else if types2.Universe.Lookup(c) != nil {
+				// pub fn len declares Len, which the package's own code
+				// must call Len: len is the predeclared len.
+				p.keepRefs[obj] = true
+			}
+			p.renamed[obj] = c
+			p.pub[c] = true
+		}
+	}
+}
+
+func (p *porter) planMethods(named *types2.Named) {
+	names := map[string]bool{}
+	for i := range named.NumMethods() {
+		names[named.Method(i).Name()] = true
+	}
+	for i := range named.NumMethods() {
+		m := named.Method(i)
+		if !m.Exported() {
+			continue
+		}
+		c := lowerCamel(m.Name())
+		if names[c] {
+			p.note(m.Pos(), "method %s: %s is another method; rename by hand", m.Name(), c)
+			continue
+		}
+		p.renamed[m] = c
+	}
+}
+
+func (p *porter) planFields(st *types2.Struct) {
+	for i := range st.NumFields() {
+		f := st.Field(i)
+		if f.Embedded() {
+			p.note(f.Pos(), "embedded field %s: Gloss has no embedding; name the field", f.Name())
+			continue
+		}
+		if f.Exported() {
+			if c := lowerCamel(f.Name()); glossKeywords[c] {
+				p.note(f.Pos(), "field %s: %s is a keyword in Gloss; it keeps its Go name", f.Name(), c)
+			} else {
+				p.renamed[f] = c
+			}
+		}
+		if s, ok := f.Type().Underlying().(*types2.Struct); ok {
+			p.planFields(s) // an anonymous struct's fields
+		}
+	}
+}
+
+// newName returns the Gloss spelling of the name n referring to obj.
+func (p *porter) newName(n *syntax.Name, obj types2.Object) (string, bool) {
+	if c, ok := p.renamed[obj]; ok {
+		return c, true
+	}
+	if obj.Pkg() == nil || obj.Pkg() == p.pkg || !obj.Exported() {
+		return "", false
+	}
+	switch obj := obj.(type) {
+	case *types2.Func, *types2.Const:
+		return lowerCamel(obj.Name()), true
+	case *types2.Var:
+		return lowerCamel(obj.Name()), true // a variable or field of another package
+	}
+	return "", false
+}
+
+// port translates one file.
+func (p *porter) port(f *portFile) ([]byte, error) {
+	src, err := p.renamePass(f)
+	if err != nil {
+		return nil, err
+	}
+	src, err = p.pubPass(f.name, src)
+	if err != nil {
+		return nil, err
+	}
+	src = replaceWords(src, map[string]string{"func": "fn"})
+	src, err = fixSourceMode(f.name, src, &packageInfo{variants: map[string][]string{}, types: map[string]syntax.Expr{}}, true)
+	if err != nil {
+		return nil, fmt.Errorf("fix: %v", err)
+	}
+	src, err = fixTourSource(f.name, src)
+	if err != nil {
+		return nil, err
+	}
+	return dropLinknames(dropBuildConstraints(src)), nil
+}
+
+// shameNote matches Go's notes on functions that other modules reach with
+// //go:linkname, which don't apply to Gloss.
+var shameNote = regexp.MustCompile(`// \w+ should be an internal detail,\n(?://.*\n)*?//go:linkname \w+\n\n?`)
+
+// pushLinkname matches a //go:linkname directive that only exports a name.
+var pushLinkname = regexp.MustCompile(`(?m)^//go:linkname \w+\n`)
+
+// dropLinknames removes the //go:linkname directives that make a function
+// reachable from other modules, and their notes.
+func dropLinknames(src []byte) []byte {
+	return pushLinkname.ReplaceAll(shameNote.ReplaceAll(src, nil), nil)
+}
+
+// dropBuildConstraints removes the //go:build lines: port chose the files
+// for one configuration, which the Gloss package is.
+func dropBuildConstraints(src []byte) []byte {
+	var out [][]byte
+	lines := bytes.Split(src, []byte("\n"))
+	for i := 0; i < len(lines); i++ {
+		if bytes.HasPrefix(lines[i], []byte("//go:build ")) {
+			if i+1 < len(lines) && len(bytes.TrimSpace(lines[i+1])) == 0 {
+				i++ // and the blank line after it
+			}
+			continue
+		}
+		out = append(out, lines[i])
+	}
+	return bytes.Join(out, []byte("\n"))
+}
+
+// renamePass renames, rewrites pointers and gives iota constants their
+// values.
+func (p *porter) renamePass(f *portFile) ([]byte, error) {
+	x := newFixer(f.src)
+	syntax.Inspect(f.ast, func(n syntax.Node) bool {
+		switch n := n.(type) {
+		case *syntax.Name:
+			obj := p.info.Defs[n]
+			if obj == nil {
+				obj = p.info.Uses[n]
+			}
+			if obj == nil {
+				return true
+			}
+			if c, ok := p.copies[obj]; ok && p.info.Uses[n] == obj {
+				o := x.off(n.Pos())
+				x.replace(o, o+len(n.Value), c)
+				return true
+			}
+			if p.keepRefs[obj] && p.info.Uses[n] == obj {
+				return true
+			}
+			if c, ok := p.newName(n, obj); ok {
+				o := x.off(n.Pos())
+				x.replace(o, o+len(n.Value), c)
+			}
+		case *syntax.FuncDecl:
+			if n.Body != nil {
+				p.copyChangedParams(x, n.Recv, n.Type, n.Body)
+			}
+		case *syntax.FuncLit:
+			p.copyChangedParams(x, nil, n.Type, n.Body)
+		case *syntax.Operation:
+			p.operation(x, n)
+		case *syntax.BranchStmt:
+			if n.Tok == syntax.Goto || n.Tok == syntax.Fallthrough {
+				p.note(n.Pos(), "%s: rewrite with labeled break/continue or a list of cases", n.Tok)
+			}
+		case *syntax.ConstDecl:
+			p.constValues(x, n)
+		case *syntax.CallExpr:
+			if id, ok := n.Fun.(*syntax.Name); ok && id.Value == "new" && p.info.Uses[id] == types2.Universe.Lookup("new") {
+				p.note(n.Pos(), "new: use Ref(T()) or a Ref of a value")
+			}
+		}
+		return true
+	})
+	for name, tv := range p.info.Types {
+		if b := tv.Type; b != nil && name.Pos().Base().Filename() == f.name {
+			if basic, ok := b.(*types2.Basic); ok && basic.Kind() == types2.Uintptr && tv.IsType() {
+				p.note(name.Pos(), "uintptr: Gloss has none (use uint, or move the code to gloss/sys)")
+			}
+		}
+	}
+	return x.apply()
+}
+
+// copyChangedParams gives the parameters (and receiver) of a function that
+// its body assigns to a local copy, since Gloss parameters are immutable.
+// The copy is named after the parameter with a trailing underscore, and
+// the body uses it in place of the parameter.
+func (p *porter) copyChangedParams(x *fixer, recv *syntax.Field, ftype *syntax.FuncType, body *syntax.BlockStmt) {
+	params := map[types2.Object]bool{}
+	fields := append([]*syntax.Field{recv}, ftype.ParamList...)
+	for _, f := range fields {
+		if f != nil && f.Name != nil {
+			if obj := p.info.Defs[f.Name]; obj != nil {
+				params[obj] = true
+			}
+		}
+	}
+	changed := map[types2.Object]bool{}
+	var lhs func(e syntax.Expr)
+	lhs = func(e syntax.Expr) {
+		switch e := syntax.Unparen(e).(type) {
+		case *syntax.ListExpr:
+			for _, l := range e.ElemList {
+				lhs(l)
+			}
+		case *syntax.Name:
+			if obj := p.info.Uses[e]; params[obj] {
+				changed[obj] = true
+			}
+		}
+	}
+	syntax.Inspect(body, func(n syntax.Node) bool {
+		switch n := n.(type) {
+		case *syntax.FuncLit:
+			return false // a function of its own
+		case *syntax.AssignStmt:
+			if n.Op != syntax.Def {
+				lhs(n.Lhs)
+			}
+		case *syntax.RangeClause:
+			if !n.Def && n.Lhs != nil {
+				lhs(n.Lhs)
+			}
+		}
+		return true
+	})
+	if len(changed) == 0 {
+		return
+	}
+	var decls strings.Builder
+	for _, f := range fields {
+		if f == nil || f.Name == nil {
+			continue
+		}
+		obj := p.info.Defs[f.Name]
+		if !changed[obj] {
+			continue
+		}
+		c := f.Name.Value + "_"
+		p.copies[obj] = c
+		fmt.Fprintf(&decls, "\n\t%s := %s", c, f.Name.Value)
+	}
+	o := x.off(body.Pos()) + 1 // after {
+	x.replace(o, o, decls.String())
+}
+
+// operation rewrites *T to Ref[T] and &T{...} to Ref(T{...}), and reports
+// the other pointer operations.
+func (p *porter) operation(x *fixer, n *syntax.Operation) {
+	switch {
+	case n.Op == syntax.Mul && n.Y == nil:
+		if tv, ok := p.info.Types[n]; ok && tv.IsType() {
+			start := x.off(n.Pos())
+			x.replace(start, start+1, "Ref[")
+			e := x.end(n.X)
+			x.replace(e, e, "]")
+		} else {
+			p.note(n.Pos(), "*%s: dereference; use .get() / .set(v) on the Ref", syntax.String(n.X))
+		}
+	case n.Op == syntax.And && n.Y == nil:
+		if _, ok := syntax.Unparen(n.X).(*syntax.CompositeLit); ok {
+			start := x.off(n.Pos())
+			x.replace(start, start+1, "Ref(")
+			e := x.end(n.X)
+			x.replace(e, e, ")")
+		} else {
+			p.note(n.Pos(), "&%s: Gloss has no address-of; use a Ref", syntax.String(n.X))
+		}
+	}
+}
+
+// constValues gives the constants of a group that uses iota (or repeats
+// an earlier specification implicitly) their values.
+func (p *porter) constValues(x *fixer, d *syntax.ConstDecl) {
+	usesIota := d.Values == nil
+	if d.Values != nil {
+		syntax.Inspect(d.Values, func(n syntax.Node) bool {
+			if id, ok := n.(*syntax.Name); ok && id.Value == "iota" {
+				usesIota = true
+			}
+			return true
+		})
+	}
+	if !usesIota {
+		return
+	}
+	var vals []string
+	var typ string
+	for _, n := range d.NameList {
+		c, ok := p.info.Defs[n].(*types2.Const)
+		if !ok {
+			return
+		}
+		v := c.Val().ExactString()
+		if c.Val().Kind() == constant.Int {
+			v = c.Val().String()
+		}
+		vals = append(vals, v)
+		if b, ok := c.Type().(*types2.Basic); !ok || b.Info()&types2.IsUntyped == 0 {
+			typ = types2.TypeString(c.Type(), func(pkg *types2.Package) string {
+				if pkg == p.pkg {
+					return ""
+				}
+				return pkg.Name()
+			})
+			if name, ok := c.Type().(*types2.Named); ok && name.Obj().Pkg() == p.pkg {
+				if r, ok := p.renamed[name.Obj()]; ok {
+					typ = r
+				}
+			}
+		}
+	}
+	last := d.NameList[len(d.NameList)-1]
+	start := x.end(last)
+	end := start
+	if d.Type != nil {
+		end = x.end(d.Type)
+	}
+	if d.Values != nil {
+		end = x.end(d.Values)
+	}
+	text := " = " + strings.Join(vals, ", ")
+	if typ != "" {
+		text = " " + typ + text
+	}
+	x.replace(start, end, text)
+}
+
+// pubPass marks the declarations of pub names pub, splitting groups that
+// mix pub and other names.
+func (p *porter) pubPass(name string, src []byte) ([]byte, error) {
+	f, err := syntax.Parse(syntax.NewFileBase(name), bytes.NewReader(src), nil, nil, syntax.CheckBranches)
+	if err != nil {
+		return nil, fmt.Errorf("after renaming: %v", err)
+	}
+	x := newFixer(src)
+	isPub := func(d syntax.Decl) bool {
+		switch d := d.(type) {
+		case *syntax.FuncDecl:
+			if d.Recv != nil {
+				return d.Name.Value != "" && p.isPubMethod(d)
+			}
+			return p.pub[d.Name.Value]
+		case *syntax.TypeDecl:
+			return p.pub[d.Name.Value]
+		case *syntax.ConstDecl:
+			return p.pub[d.NameList[0].Value]
+		case *syntax.VarDecl:
+			return p.pub[d.NameList[0].Value]
+		}
+		return false
+	}
+	keyword := func(d syntax.Decl) string {
+		switch d.(type) {
+		case *syntax.ConstDecl:
+			return "const"
+		case *syntax.VarDecl:
+			return "var"
+		case *syntax.TypeDecl:
+			return "type"
+		}
+		return "func"
+	}
+	// kwOffset returns the offset of the keyword before the declaration
+	// (or group) starting at off.
+	kwOffset := func(off int, kw string) int {
+		return bytes.LastIndex(src[:off], []byte(kw))
+	}
+	for i := 0; i < len(f.DeclList); i++ {
+		d := f.DeclList[i]
+		group := declGroup(d)
+		if group == nil {
+			if isPub(d) {
+				o := kwOffset(x.off(d.Pos()), keyword(d))
+				x.replace(o, o, "pub ")
+			}
+			continue
+		}
+		// The declarations of the group.
+		j := i
+		for j < len(f.DeclList) && declGroup(f.DeclList[j]) == group {
+			j++
+		}
+		decls := f.DeclList[i:j]
+		i = j - 1
+		npub := 0
+		for _, d := range decls {
+			if isPub(d) {
+				npub++
+			}
+		}
+		open := kwOffset(x.off(decls[0].Pos()), "(")
+		kw := kwOffset(open, keyword(decls[0]))
+		switch npub {
+		case 0:
+		case len(decls):
+			x.replace(kw, kw, "pub ")
+		default:
+			// Split into a pub group and the rest.
+			closeParen := x.match[open]
+			var pubText, other strings.Builder
+			for _, d := range decls {
+				t := string(src[x.lineStart(x.off(d.Pos())):x.lineEnd(x.end(d))])
+				if isPub(d) {
+					pubText.WriteString(t + "\n")
+				} else {
+					other.WriteString(t + "\n")
+				}
+			}
+			k := keyword(decls[0])
+			x.replace(kw, closeParen+1, "pub "+k+" (\n"+pubText.String()+")\n\n"+k+" (\n"+other.String()+")")
+		}
+	}
+	return x.apply()
+}
+
+func (p *porter) isPubMethod(d *syntax.FuncDecl) bool {
+	// The method's new name is lowerCamel if it was exported.
+	for obj, c := range p.renamed {
+		if c == d.Name.Value {
+			if fn, ok := obj.(*types2.Func); ok && fn.Signature().Recv() != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func declGroup(d syntax.Decl) *syntax.Group {
+	switch d := d.(type) {
+	case *syntax.ConstDecl:
+		return d.Group
+	case *syntax.VarDecl:
+		return d.Group
+	case *syntax.TypeDecl:
+		return d.Group
+	}
+	return nil
+}
+
+func newFixer(src []byte) *fixer {
+	x := &fixer{src: src, done: map[syntax.Node]bool{}}
+	x.lines = []int{0}
+	for i, c := range src {
+		if c == '\n' {
+			x.lines = append(x.lines, i+1)
+		}
+	}
+	x.match = matchBrackets(src)
+	return x
+}
+
+// lineStart returns the offset of the start of the line holding o,
+// including the comment lines just before it.
+func (x *fixer) lineStart(o int) int {
+	s := bytes.LastIndexByte(x.src[:o], '\n') + 1
+	for s > 0 {
+		prev := bytes.LastIndexByte(x.src[:s-1], '\n') + 1
+		if !bytes.HasPrefix(bytes.TrimSpace(x.src[prev:s]), []byte("//")) {
+			break
+		}
+		s = prev
+	}
+	return s
+}
+
+// lineEnd returns the offset of the end of the line holding o-1.
+func (x *fixer) lineEnd(o int) int {
+	if e := bytes.IndexByte(x.src[o:], '\n'); e >= 0 {
+		return o + e
+	}
+	return len(x.src)
+}

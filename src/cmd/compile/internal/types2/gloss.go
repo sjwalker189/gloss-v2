@@ -527,9 +527,12 @@ func structFieldIndex(s *Struct, pkg *Package, name string) int {
 			return i
 		}
 	}
-	if c := glossExported(name); c != name {
-		// the field name of a pub type, declared capitalized
-		return structFieldIndex(s, pkg, c)
+	for _, c := range glossGoNames(name) {
+		// the field name of a pub type, declared capitalized, or of a Go
+		// type
+		if i := structFieldIndex(s, pkg, c); i >= 0 {
+			return i
+		}
 	}
 	return -1
 }
@@ -992,14 +995,26 @@ func (check *Checker) extensionReceiver(x *operand, e *syntax.SelectorExpr) bool
 	return true
 }
 
-// glossExported returns name with its first letter upper case: the Go
-// name that the lowerCamelCase Gloss name refers to. It returns name
-// itself if that doesn't start with a lower case letter.
-func glossExported(name string) string {
-	if name == "" || name[0] < 'a' || name[0] > 'z' {
-		return name
+// glossGoNames returns the Go names that the lowerCamelCase name can stand
+// for, most likely first: the name capitalized (println is Println), then
+// with more of its leading lowercase letters capitalized, for Go names
+// beginning with an initialism (eof is EOF, utfMax is UTFMax). It returns
+// nil if name doesn't begin with a lowercase letter.
+func glossGoNames(name string) []string {
+	n := 0
+	for n < len(name) && 'a' <= name[n] && name[n] <= 'z' {
+		n++
 	}
-	return string(name[0]-'a'+'A') + name[1:]
+	if n == 0 {
+		return nil
+	}
+	names := make([]string, 0, n)
+	b := []byte(name)
+	for i := range n {
+		b[i] -= 'a' - 'A'
+		names = append(names, string(b))
+	}
+	return names
 }
 
 // mapShaped reports whether the Gloss object literal e looks like a map

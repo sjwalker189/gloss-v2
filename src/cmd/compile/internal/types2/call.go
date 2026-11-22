@@ -851,10 +851,11 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 				if (exp == nil || !exp.Exported()) && check.gloss() {
 					// Gloss: fmt.println is Go's fmt.Println (even though
 					// fmt has an unexported println of its own).
-					if c := glossExported(sel); c != sel {
+					for _, c := range glossGoNames(sel) {
 						if alt := pkg.scope.Lookup(c); alt != nil {
 							exp = alt
 							sel, e.Sel.Value = c, c
+							break
 						}
 					}
 				}
@@ -967,10 +968,17 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 	if check.gloss() {
 		// Gloss: method names are lowerCamelCase; x.string() is the
 		// method String, and Go's methods are called the same way.
-		if c := glossExported(sel); c != sel {
+		if names := glossGoNames(sel); names != nil {
 			if obj, _, _ := lookupFieldOrMethod(x.typ(), x.mode() == variable, check.pkg, sel, false); obj == nil {
-				// Use the capitalized name if it names something: a field or
+				// Use a capitalized name if it names something: a field or
 				// method, or a prelude method of a slice, map or Ref.
+				c := names[0]
+				for _, n := range names {
+					if obj, _, _ := lookupFieldOrMethod(x.typ(), x.mode() == variable, check.pkg, n, false); obj != nil {
+						c = n
+						break
+					}
+				}
 				switch x.typ().Underlying().(type) {
 				case *Slice, *Map, *Pointer:
 					sel, e.Sel.Value = c, c

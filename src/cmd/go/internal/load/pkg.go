@@ -27,6 +27,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -725,6 +726,10 @@ func loadImport(ld *modload.Loader, ctx context.Context, opts PackageOpts, pre *
 
 	if path == "" {
 		panic("LoadImport called with empty package path")
+	}
+
+	if parent != nil {
+		path = glossImportPath(parent, path)
 	}
 
 	var parentPath, parentRoot string
@@ -3665,6 +3670,46 @@ func SelectCoverPackages(s *modload.Loader, roots []*Package, match []func(*modl
 // GlossPrelude is the import path of the Gloss prelude, which Gloss
 // packages import implicitly.
 const GlossPrelude = "gloss/core"
+
+// GlossStd is the directory, under GOROOT/src, of the Gloss versions of
+// the standard packages.
+const GlossStd = "gloss/std"
+
+// glossGoPrefix is the import path prefix that names Go's version of a
+// standard package from a Gloss package.
+const glossGoPrefix = "golang/"
+
+// glossStdDirs caches whether GOROOT/src/gloss/std/P is a directory.
+var glossStdDirs sync.Map // import path -> bool
+
+// glossImportPath returns the import path that path, imported by parent,
+// refers to. In a Gloss package other than gloss/core and gloss/sys, a
+// standard package P is gloss/std/P when that exists (the Gloss version
+// shadows Go's), and golang/P is Go's P.
+func glossImportPath(parent *Package, path string) string {
+	if !hasGlossFiles(parent.GoFiles, parent.TestGoFiles, parent.XTestGoFiles) {
+		return path
+	}
+	if p := parent.ImportPath; p == GlossPrelude || p == "gloss/sys" || strings.HasPrefix(p, "gloss/sys/") {
+		return path
+	}
+	if after, ok := strings.CutPrefix(path, glossGoPrefix); ok && search.IsStandardImportPath(after) {
+		return after
+	}
+	if !search.IsStandardImportPath(path) || path == "C" || path == "unsafe" || strings.HasPrefix(path, "gloss/") {
+		return path
+	}
+	is, ok := glossStdDirs.Load(path)
+	if !ok {
+		fi, err := fsys.Stat(filepath.Join(cfg.GOROOTsrc, GlossStd, filepath.FromSlash(path)))
+		is = err == nil && fi.IsDir()
+		glossStdDirs.Store(path, is)
+	}
+	if is.(bool) {
+		return GlossStd + "/" + path
+	}
+	return path
+}
 
 // hasGlossFiles reports whether any of the file lists contains a Gloss
 // (.gl) source file.

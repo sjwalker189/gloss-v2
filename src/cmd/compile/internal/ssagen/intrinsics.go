@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"internal/abi"
 	"internal/buildcfg"
+	"slices"
+	"strings"
 
 	"cmd/compile/internal/base"
 	"cmd/compile/internal/ir"
@@ -1671,6 +1673,8 @@ func initIntrinsics(cfg *intrinsicBuildConfig) {
 		},
 		all...)
 
+	glossStdIntrinsics()
+
 	if buildcfg.Experiment.SIMD {
 		// Only enable intrinsics, if SIMD experiment.
 		simdAMD64Intrinsics(addF)
@@ -1767,6 +1771,38 @@ func initIntrinsics(cfg *intrinsicBuildConfig) {
 }
 
 const simdPackage = "simd/archsimd"
+
+// glossStdPkgs are the packages whose intrinsics their Gloss versions
+// (gloss/std/P) get too.
+var glossStdPkgs = []string{"math", "math/bits", "sync/atomic"}
+
+// glossStdIntrinsics makes the functions of the Gloss versions of
+// glossStdPkgs intrinsics like Go's. A Gloss function's Go name is
+// capitalized (pub fn sqrt is Sqrt), so Go's unexported intrinsics, like
+// math.sqrt, are matched by their capitalized names, and by the name of
+// the ported unexported function (sqrt_).
+func glossStdIntrinsics() {
+	var keys []intrinsicKey
+	for k := range intrinsics {
+		if slices.Contains(glossStdPkgs, k.pkg) {
+			keys = append(keys, k)
+		}
+	}
+	for _, k := range keys {
+		fn := strings.ToUpper(k.fn[:1]) + k.fn[1:]
+		if fn != k.fn {
+			if _, found := intrinsics[intrinsicKey{k.arch, k.pkg, fn}]; found {
+				continue // Go's exported function wins
+			}
+		}
+		intrinsics[intrinsicKey{k.arch, "gloss/std/" + k.pkg, fn}] = intrinsics[k]
+		if fn != k.fn {
+			// glosstool port renames Go's unexported sqrt, which gives way
+			// to Sqrt's Gloss name, sqrt_.
+			intrinsics[intrinsicKey{k.arch, "gloss/std/" + k.pkg, k.fn + "_"}] = intrinsics[k]
+		}
+	}
+}
 
 func cscimm4(a, b, c, d uint8) int64 {
 	return se(a + b<<2 + c<<4 + d<<6)
