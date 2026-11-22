@@ -575,7 +575,7 @@ func (p *printer) printRawNode(n Node) {
 	case *TodoExpr:
 		p.print(_Name, "todo")
 		if n.Message != nil {
-			p.print(blank, _Name, "as", blank, n.Message)
+			p.print(_Lparen, n.Message, _Rparen)
 		}
 
 	case *EchoExpr:

@@ -300,10 +300,10 @@ module.exports = grammar(Go, {
       field('operand', $._expression),
     )),
 
-    // todo, todo as "message"
+    // todo, todo("message")
     todo_expression: $ => prec.right(seq(
       'todo',
-      optional(seq('as', field('message', $._expression))),
+      optional(seq('(', field('message', $._expression), ')')),
     )),
 
     // x => x * 2, (a, b int) => { ... }

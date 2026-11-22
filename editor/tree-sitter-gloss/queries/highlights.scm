@@ -274,9 +274,6 @@
   "todo"
 ] @keyword.debug
 
-(todo_expression
-  "as" @keyword)
-
 (template_substitution
   [
     "${"

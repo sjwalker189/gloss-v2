@@ -3628,8 +3628,22 @@ func (p *parser) arrowBody(pos Pos, params []*Field) *FuncLit {
 func (p *parser) glossName() Expr {
 	n := p.name()
 	switch {
+	case n.Value == "todo" && p.tok == _Lparen:
+		// todo("message")
+		p.next()
+		t := new(TodoExpr)
+		t.pos = n.pos
+		p.xnest++
+		if p.tok != _Rparen {
+			t.Message = p.expr()
+		}
+		p.xnest--
+		p.want(_Rparen)
+		return t
+
 	case n.Value == "todo" && p.tok == _Name && p.lit == "as":
-		// todo as message
+		// todo as message: the old form
+		p.syntaxError(`todo as "message" is now written todo("message")`)
 		p.next()
 		t := new(TodoExpr)
 		t.pos = n.pos

@@ -6,7 +6,7 @@
 // and of todo and echo, which work as in Gleam:
 //
 //	todo                   // unfinished code: any type, panics if evaluated
-//	todo as "parse dates"  // with a message
+//	todo("parse dates")    // with a message
 //	echo x                 // prints x with its position to stderr; evaluates to x
 //
 // Both make the compiler warn, so they aren't forgotten. todo and echo

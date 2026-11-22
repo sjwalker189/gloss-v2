@@ -301,7 +301,7 @@ func TestGlossTemplatesTodoEcho(t *testing.T) {
 		{"`outer ${`inner ${x}`} end`", "`outer ${`inner ${x}`} end`"},
 		{"`raw \\${x} \\n`", "`raw \\${x} \\n`"},
 		{"todo", "todo"},
-		{"todo as \"later\"", "todo as \"later\""},
+		{"todo(\"later\")", "todo(\"later\")"},
 		{"echo x + 1", "echo x + 1"},
 		{"echo -x", "echo -x"},
 		{"echo (1, 2)", "echo (1, 2)"},

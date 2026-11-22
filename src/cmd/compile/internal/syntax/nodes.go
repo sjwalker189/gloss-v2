@@ -324,7 +324,7 @@ type (
 		expr
 	}
 
-	// Gloss: todo or todo as Message
+	// Gloss: todo or todo(Message)
 	// Not yet implemented code: it has any type and panics.
 	TodoExpr struct {
 		Message Expr // or nil
