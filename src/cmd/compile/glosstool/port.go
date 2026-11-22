@@ -219,12 +219,24 @@ func (p *porter) planRenames() {
 			if !obj.Exported() {
 				c := strings.ToUpper(name[:1]) + name[1:]
 				if other := taken[c]; other != nil && other != obj {
-					p.note(obj.Pos(), "type %s: %s is taken; rename by hand", name, c)
-					continue
+					// io's teeReader, built by TeeReader, is TeeReaderImpl.
+					c += "Impl"
+					if taken[c] != nil {
+						p.note(obj.Pos(), "type %s: %s is taken; rename by hand", name, c)
+						continue
+					}
 				}
 				p.renamed[obj] = c
 			} else {
 				p.pub[name] = true
+			}
+			if it, ok := obj.Type().Underlying().(*types2.Interface); ok {
+				// The methods of the package's interfaces are lowerCamel too.
+				for i := range it.NumExplicitMethods() {
+					if m := it.ExplicitMethod(i); m.Exported() {
+						p.renamed[m] = lowerCamel(m.Name())
+					}
+				}
 			}
 			if named, ok := obj.Type().(*types2.Named); ok {
 				p.planMethods(named)
