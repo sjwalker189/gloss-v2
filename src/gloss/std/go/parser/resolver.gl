@@ -1,0 +1,612 @@
+// Copyright 2021 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package parser
+
+import (
+	"fmt"
+	"go/ast"
+	"go/token"
+	"strings"
+)
+
+const debugResolve = false
+
+// resolveFile walks the given file to resolve identifiers within the file
+// scope, updating ast.Ident.Obj fields with declaration information.
+//
+// If declErr is non-nil, it is used to report declaration errors during
+// resolution. tok is used to format position in error messages.
+fn resolveFile(file Ref[ast.File], handle Ref[token.File], declErr fn(token.Pos, string)) {
+	pkgScope := ast.newScope(nil)
+	r := Ref(Resolver(
+		handle:   handle,
+		declErr:  declErr,
+		topScope: pkgScope,
+		pkgScope: pkgScope,
+		depth:    1,
+	))
+
+	for _, decl := range file.decls {
+		ast.walk(r, decl)
+	}
+
+	r.closeScope()
+	assert(r.topScope == nil, "unbalanced scopes")
+	assert(r.labelScope == nil, "unbalanced label scopes")
+
+	// resolve global identifiers within the same file
+	i := 0
+	for _, ident := range r.unresolved {
+		// i <= index for current ident
+		assert(ident.obj == unresolved, "object already resolved")
+		ident.obj = r.pkgScope.lookup(ident.name) // also removes unresolved sentinel
+		if ident.obj == nil {
+			r.unresolved[i] = ident
+			i++
+		} else if debugResolve {
+			pos := ident.obj.decl.(interface{ pub Pos() token.Pos }).Pos()
+			r.trace("resolved %s@%v to package object %v", ident.name, ident.pos(), pos)
+		}
+	}
+	file.scope = r.pkgScope
+	file.unresolved = r.unresolved[0:i]
+}
+
+const maxScopeDepth int = 1e3
+
+type Resolver struct {
+	handle  Ref[token.File]
+	declErr fn(token.Pos, string)
+
+	// Ordinary identifier scopes
+	pkgScope   Ref[ast.Scope]   // pkgScope.Outer == nil
+	topScope   Ref[ast.Scope]   // top-most scope; may be pkgScope
+	unresolved []Ref[ast.Ident] // unresolved identifiers
+	depth      int          // scope depth
+
+	// Label scopes
+	// (maintained by open/close LabelScope)
+	labelScope  Ref[ast.Scope]     // label scope for current function
+	targetStack [][]Ref[ast.Ident] // stack of unresolved labels
+}
+
+fn (r Ref[Resolver]) trace(format string, args ...any) {
+	fmt.println(strings.repeat(". ", r.depth) + r.sprintf(format, args...))
+}
+
+fn (r Ref[Resolver]) sprintf(format string, args ...any) string {
+	for i, arg := range args {
+		switch arg := arg.(type) {
+		case token.Pos:
+			args[i] = r.handle.position(arg)
+		}
+	}
+	return fmt.sprintf(format, args...)
+}
+
+fn (r Ref[Resolver]) openScope(pos token.Pos) {
+	r.depth++
+	if r.depth > maxScopeDepth {
+		panic(Bailout(pos: pos, msg: "exceeded max scope depth during object resolution"))
+	}
+	if debugResolve {
+		r.trace("opening scope @%v", pos)
+	}
+	r.topScope = ast.newScope(r.topScope)
+}
+
+fn (r Ref[Resolver]) closeScope() {
+	r.depth--
+	if debugResolve {
+		r.trace("closing scope")
+	}
+	r.topScope = r.topScope.outer
+}
+
+fn (r Ref[Resolver]) openLabelScope() {
+	r.labelScope = ast.newScope(r.labelScope)
+	r.targetStack = append(r.targetStack, nil)
+}
+
+fn (r Ref[Resolver]) closeLabelScope() {
+	// resolve labels
+	n := len(r.targetStack) - 1
+	scope := r.labelScope
+	for _, ident := range r.targetStack[n] {
+		ident.obj = scope.lookup(ident.name)
+		if ident.obj == nil && r.declErr != nil {
+			r.declErr(ident.pos(), fmt.sprintf("label %s undefined", ident.name))
+		}
+	}
+	// pop label scope
+	r.targetStack = r.targetStack[0:n]
+	r.labelScope = r.labelScope.outer
+}
+
+fn (r Ref[Resolver]) declare(decl, data any, scope Ref[ast.Scope], kind ast.ObjKind, idents ...Ref[ast.Ident]) {
+	for _, ident := range idents {
+		if ident.obj != nil {
+			panic(fmt.sprintf("%v: identifier %s already declared or resolved", ident.pos(), ident.name))
+		}
+		obj := ast.newObj(kind, ident.name)
+		// remember the corresponding declaration for redeclaration
+		// errors and global variable resolution/typechecking phase
+		obj.decl = decl
+		obj.data = data
+		// Identifiers (for receiver type parameters) are written to the scope, but
+		// never set as the resolved object. See go.dev/issue/50956.
+		if _, ok := decl.(Ref[ast.Ident]); !ok {
+			ident.obj = obj
+		}
+		if ident.name != "_" {
+			if debugResolve {
+				r.trace("declaring %s@%v", ident.name, ident.pos())
+			}
+			if alt := scope.insert(obj); alt != nil && r.declErr != nil {
+				prevDecl := ""
+				if pos := alt.pos(); pos.isValid() {
+					prevDecl = r.sprintf("\n\tprevious declaration at %v", pos)
+				}
+				r.declErr(ident.pos(), fmt.sprintf("%s redeclared in this block%s", ident.name, prevDecl))
+			}
+		}
+	}
+}
+
+fn (r Ref[Resolver]) shortVarDecl(decl Ref[ast.AssignStmt]) {
+	// Go spec: A short variable declaration may redeclare variables
+	// provided they were originally declared in the same block with
+	// the same type, and at least one of the non-blank variables is new.
+	n := 0 // number of new variables
+	for _, x := range decl.lhs {
+		if ident, isIdent := x.(Ref[ast.Ident]); isIdent {
+			assert(ident.obj == nil, "identifier already declared or resolved")
+			obj := ast.newObj(ast.Var, ident.name)
+			// remember corresponding assignment for other tools
+			obj.decl = decl
+			ident.obj = obj
+			if ident.name != "_" {
+				if debugResolve {
+					r.trace("declaring %s@%v", ident.name, ident.pos())
+				}
+				if alt := r.topScope.insert(obj); alt != nil {
+					ident.obj = alt // redeclaration
+				} else {
+					n++ // new declaration
+				}
+			}
+		}
+	}
+	if n == 0 && r.declErr != nil {
+		r.declErr(decl.lhs[0].pos(), "no new variables on left side of :=")
+	}
+}
+
+// The unresolved object is a sentinel to mark identifiers that have been added
+// to the list of unresolved identifiers. The sentinel is only used for verifying
+// internal consistency.
+var unresolved = Ref(ast.Object())
+
+// If x is an identifier, resolve attempts to resolve x by looking up
+// the object it denotes. If no object is found and collectUnresolved is
+// set, x is marked as unresolved and collected in the list of unresolved
+// identifiers.
+fn (r Ref[Resolver]) resolve(ident Ref[ast.Ident], collectUnresolved bool) {
+	if ident.obj != nil {
+		panic(r.sprintf("%v: identifier %s already declared or resolved", ident.pos(), ident.name))
+	}
+	// '_' should never refer to existing declarations, because it has special
+	// handling in the spec.
+	if ident.name == "_" {
+		return
+	}
+	for s := r.topScope; s != nil; s = s.outer {
+		if obj := s.lookup(ident.name); obj != nil {
+			if debugResolve {
+				r.trace("resolved %v:%s to %v", ident.pos(), ident.name, obj)
+			}
+			assert(obj.name != "", "obj with no name")
+			// Identifiers (for receiver type parameters) are written to the scope,
+			// but never set as the resolved object. See go.dev/issue/50956.
+			if _, ok := obj.decl.(Ref[ast.Ident]); !ok {
+				ident.obj = obj
+			}
+			return
+		}
+	}
+	// all local scopes are known, so any unresolved identifier
+	// must be found either in the file scope, package scope
+	// (perhaps in another file), or universe scope --- collect
+	// them so that they can be resolved later
+	if collectUnresolved {
+		ident.obj = unresolved
+		r.unresolved = append(r.unresolved, ident)
+	}
+}
+
+fn (r Ref[Resolver]) walkExprs(list []ast.Expr) {
+	for _, node := range list {
+		ast.walk(r, node)
+	}
+}
+
+fn (r Ref[Resolver]) walkLHS(list []ast.Expr) {
+	for _, expr := range list {
+		expr := ast.unparen(expr)
+		if _, ok := expr.(Ref[ast.Ident]); !ok && expr != nil {
+			ast.walk(r, expr)
+		}
+	}
+}
+
+fn (r Ref[Resolver]) walkStmts(list []ast.Stmt) {
+	for _, stmt := range list {
+		ast.walk(r, stmt)
+	}
+}
+
+pub fn (r Ref[Resolver]) visit(node ast.Node) ast.Visitor {
+	if debugResolve && node != nil {
+		r.trace("node %T@%v", node, node.pos())
+	}
+
+	switch n := node.(type) {
+
+	// Expressions.
+	case Ref[ast.Ident]:
+		r.resolve(n, true)
+
+	case Ref[ast.FuncLit]:
+		r.openScope(n.pos())
+		defer r.closeScope()
+		r.walkFuncType(n.Type)
+		r.walkBody(n.body)
+
+	case Ref[ast.SelectorExpr]:
+		ast.walk(r, n.x)
+		// Note: don't try to resolve n.Sel, as we don't support qualified
+		// resolution.
+
+	case Ref[ast.StructType]:
+		r.openScope(n.pos())
+		defer r.closeScope()
+		r.walkFieldList(n.fields, ast.Var)
+
+	case Ref[ast.FuncType]:
+		r.openScope(n.pos())
+		defer r.closeScope()
+		r.walkFuncType(n)
+
+	case Ref[ast.CompositeLit]:
+		if n.Type != nil {
+			ast.walk(r, n.Type)
+		}
+		for _, e := range n.elts {
+			if kv, _ := e.(Ref[ast.KeyValueExpr]); kv != nil {
+				// See go.dev/issue/45160: try to resolve composite lit keys, but don't
+				// collect them as unresolved if resolution failed. This replicates
+				// existing behavior when resolving during parsing.
+				if ident, _ := kv.key.(Ref[ast.Ident]); ident != nil {
+					r.resolve(ident, false)
+				} else {
+					ast.walk(r, kv.key)
+				}
+				ast.walk(r, kv.value)
+			} else {
+				ast.walk(r, e)
+			}
+		}
+
+	case Ref[ast.InterfaceType]:
+		r.openScope(n.pos())
+		defer r.closeScope()
+		r.walkFieldList(n.methods, ast.fun)
+
+	// Statements
+	case Ref[ast.LabeledStmt]:
+		r.declare(n, nil, r.labelScope, ast.lbl, n.label)
+		ast.walk(r, n.stmt)
+
+	case Ref[ast.AssignStmt]:
+		r.walkExprs(n.rhs)
+		if n.tok == token.define {
+			r.shortVarDecl(n)
+		} else {
+			r.walkExprs(n.lhs)
+		}
+
+	case Ref[ast.BranchStmt]:
+		// add to list of unresolved targets
+		if n.tok != token.FALLTHROUGH && n.label != nil {
+			depth := len(r.targetStack) - 1
+			r.targetStack[depth] = append(r.targetStack[depth], n.label)
+		}
+
+	case Ref[ast.BlockStmt]:
+		r.openScope(n.pos())
+		defer r.closeScope()
+		r.walkStmts(n.list)
+
+	case Ref[ast.IfStmt]:
+		r.openScope(n.pos())
+		defer r.closeScope()
+		if n.init != nil {
+			ast.walk(r, n.init)
+		}
+		ast.walk(r, n.cond)
+		ast.walk(r, n.body)
+		if n.Else != nil {
+			ast.walk(r, n.Else)
+		}
+
+	case Ref[ast.CaseClause]:
+		r.walkExprs(n.list)
+		r.openScope(n.pos())
+		defer r.closeScope()
+		r.walkStmts(n.body)
+
+	case Ref[ast.SwitchStmt]:
+		r.openScope(n.pos())
+		defer r.closeScope()
+		if n.init != nil {
+			ast.walk(r, n.init)
+		}
+		if n.tag != nil {
+			// The scope below reproduces some unnecessary behavior of the parser,
+			// opening an extra scope in case this is a type switch. It's not needed
+			// for expression switches.
+			// TODO: remove this once we've matched the parser resolution exactly.
+			if n.init != nil {
+				r.openScope(n.tag.pos())
+				defer r.closeScope()
+			}
+			ast.walk(r, n.tag)
+		}
+		if n.body != nil {
+			r.walkStmts(n.body.list)
+		}
+
+	case Ref[ast.TypeSwitchStmt]:
+		if n.init != nil {
+			r.openScope(n.pos())
+			defer r.closeScope()
+			ast.walk(r, n.init)
+		}
+		r.openScope(n.assign.pos())
+		defer r.closeScope()
+		ast.walk(r, n.assign)
+		// s.Body consists only of case clauses, so does not get its own
+		// scope.
+		if n.body != nil {
+			r.walkStmts(n.body.list)
+		}
+
+	case Ref[ast.CommClause]:
+		r.openScope(n.pos())
+		defer r.closeScope()
+		if n.comm != nil {
+			ast.walk(r, n.comm)
+		}
+		r.walkStmts(n.body)
+
+	case Ref[ast.SelectStmt]:
+		// as for switch statements, select statement bodies don't get their own
+		// scope.
+		if n.body != nil {
+			r.walkStmts(n.body.list)
+		}
+
+	case Ref[ast.ForStmt]:
+		r.openScope(n.pos())
+		defer r.closeScope()
+		if n.init != nil {
+			ast.walk(r, n.init)
+		}
+		if n.cond != nil {
+			ast.walk(r, n.cond)
+		}
+		if n.post != nil {
+			ast.walk(r, n.post)
+		}
+		ast.walk(r, n.body)
+
+	case Ref[ast.RangeStmt]:
+		r.openScope(n.pos())
+		defer r.closeScope()
+		ast.walk(r, n.x)
+		var lhs []ast.Expr
+		if n.key != nil {
+			lhs = append(lhs, n.key)
+		}
+		if n.value != nil {
+			lhs = append(lhs, n.value)
+		}
+		if len(lhs) > 0 {
+			if n.tok == token.define {
+				// Note: we can't exactly match the behavior of object resolution
+				// during the parsing pass here, as it uses the position of the RANGE
+				// token for the RHS OpPos. That information is not contained within
+				// the AST.
+				as := Ref(ast.AssignStmt(
+					lhs:    lhs,
+					tok:    token.define,
+					tokPos: n.tokPos,
+					rhs:    [Ref(ast.UnaryExpr(op: token.RANGE, x: n.x))],
+				))
+				// TODO(rFindley): this walkLHS reproduced the parser resolution, but
+				// is it necessary? By comparison, for a normal AssignStmt we don't
+				// walk the LHS in case there is an invalid identifier list.
+				r.walkLHS(lhs)
+				r.shortVarDecl(as)
+			} else {
+				r.walkExprs(lhs)
+			}
+		}
+		ast.walk(r, n.body)
+
+	// Declarations
+	case Ref[ast.GenDecl]:
+		switch n.tok {
+		case token.CONST, token.VAR:
+			for i, spec := range n.specs {
+				spec := spec.(Ref[ast.ValueSpec])
+				kind := ast.con
+				if n.tok == token.VAR {
+					kind = ast.Var
+				}
+				r.walkExprs(spec.values)
+				if spec.Type != nil {
+					ast.walk(r, spec.Type)
+				}
+				r.declare(spec, i, r.topScope, kind, spec.names...)
+			}
+		case token.TYPE:
+			for _, spec := range n.specs {
+				spec := spec.(Ref[ast.TypeSpec])
+				// Go spec: The scope of a type identifier declared inside a function begins
+				// at the identifier in the TypeSpec and ends at the end of the innermost
+				// containing block.
+				r.declare(spec, nil, r.topScope, ast.typ, spec.name)
+				if spec.typeParams != nil {
+					r.openScope(spec.pos())
+					defer r.closeScope()
+					r.walkTParams(spec.typeParams)
+				}
+				ast.walk(r, spec.Type)
+			}
+		}
+
+	case Ref[ast.FuncDecl]:
+		// Open the function scope.
+		r.openScope(n.pos())
+		defer r.closeScope()
+
+		r.walkRecv(n.recv)
+
+		// Type parameters are walked normally: they can reference each other, and
+		// can be referenced by normal parameters.
+		if n.Type.typeParams != nil {
+			r.walkTParams(n.Type.typeParams)
+			// TODO(rFindley): need to address receiver type parameters.
+		}
+
+		// Resolve and declare parameters in a specific order to get duplicate
+		// declaration errors in the correct location.
+		r.resolveList(n.Type.params)
+		r.resolveList(n.Type.results)
+		r.declareList(n.recv, ast.Var)
+		r.declareList(n.Type.params, ast.Var)
+		r.declareList(n.Type.results, ast.Var)
+
+		r.walkBody(n.body)
+		if n.recv == nil && n.name.name != "init" {
+			r.declare(n, nil, r.pkgScope, ast.fun, n.name)
+		}
+
+	default:
+		return r
+	}
+
+	return nil
+}
+
+fn (r Ref[Resolver]) walkFuncType(typ Ref[ast.FuncType]) {
+	// typ.TypeParams must be walked separately for FuncDecls.
+	r.resolveList(typ.params)
+	r.resolveList(typ.results)
+	r.declareList(typ.params, ast.Var)
+	r.declareList(typ.results, ast.Var)
+}
+
+fn (r Ref[Resolver]) resolveList(list Ref[ast.FieldList]) {
+	if list == nil {
+		return
+	}
+	for _, f := range list.list {
+		if f.Type != nil {
+			ast.walk(r, f.Type)
+		}
+	}
+}
+
+fn (r Ref[Resolver]) declareList(list Ref[ast.FieldList], kind ast.ObjKind) {
+	if list == nil {
+		return
+	}
+	for _, f := range list.list {
+		r.declare(f, nil, r.topScope, kind, f.names...)
+	}
+}
+
+fn (r Ref[Resolver]) walkRecv(recv Ref[ast.FieldList]) {
+	// If our receiver has receiver type parameters, we must declare them before
+	// trying to resolve the rest of the receiver, and avoid re-resolving the
+	// type parameter identifiers.
+	if recv == nil || len(recv.list) == 0 {
+		return // nothing to do
+	}
+	typ := recv.list[0].Type
+	if ptr, ok := typ.(Ref[ast.StarExpr]); ok {
+		typ = ptr.x
+	}
+
+	var declareExprs []ast.Expr // exprs to declare
+	var resolveExprs []ast.Expr // exprs to resolve
+	switch typ := typ.(type) {
+	case Ref[ast.IndexExpr]:
+		declareExprs = [typ.index]
+		resolveExprs = append(resolveExprs, typ.x)
+	case Ref[ast.IndexListExpr]:
+		declareExprs = typ.indices
+		resolveExprs = append(resolveExprs, typ.x)
+	default:
+		resolveExprs = append(resolveExprs, typ)
+	}
+	for _, expr := range declareExprs {
+		if id, _ := expr.(Ref[ast.Ident]); id != nil {
+			r.declare(expr, nil, r.topScope, ast.typ, id)
+		} else {
+			// The receiver type parameter expression is invalid, but try to resolve
+			// it anyway for consistency.
+			resolveExprs = append(resolveExprs, expr)
+		}
+	}
+	for _, expr := range resolveExprs {
+		if expr != nil {
+			ast.walk(r, expr)
+		}
+	}
+	// The receiver is invalid, but try to resolve it anyway for consistency.
+	for _, f := range recv.list[1:] {
+		if f.Type != nil {
+			ast.walk(r, f.Type)
+		}
+	}
+}
+
+fn (r Ref[Resolver]) walkFieldList(list Ref[ast.FieldList], kind ast.ObjKind) {
+	if list == nil {
+		return
+	}
+	r.resolveList(list)
+	r.declareList(list, kind)
+}
+
+// walkTParams is like walkFieldList, but declares type parameters eagerly so
+// that they may be resolved in the constraint expressions held in the field
+// Type.
+fn (r Ref[Resolver]) walkTParams(list Ref[ast.FieldList]) {
+	r.declareList(list, ast.typ)
+	r.resolveList(list)
+}
+
+fn (r Ref[Resolver]) walkBody(body Ref[ast.BlockStmt]) {
+	if body == nil {
+		return
+	}
+	r.openLabelScope()
+	defer r.closeLabelScope()
+	r.walkStmts(body.list)
+}

@@ -1,0 +1,1441 @@
+// Copyright 2013 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package constant implements Values representing untyped
+// Go constants and their corresponding operations.
+//
+// A special Unknown value may be used when a value
+// is unknown due to an error. Operations on unknown
+// values produce unknown values unless specified
+// otherwise.
+package constant
+
+import (
+	"fmt"
+	"go/token"
+	"math"
+	"math/big"
+	"math/bits"
+	"strconv"
+	"strings"
+	"sync"
+	"unicode/utf8"
+)
+
+//go:generate stringer -type Kind
+
+// Kind specifies the kind of value represented by a [Value].
+pub type Kind int
+
+pub const (
+	// unknown values
+	unknown Kind = 0
+
+	// non-numeric values
+	bool Kind = 1
+	string Kind = 2
+
+	// numeric values
+	int Kind = 3
+	float Kind = 4
+	complex Kind = 5
+)
+
+// A Value represents the value of a Go constant.
+pub type Value interface {
+	// Kind returns the value kind.
+	kind() Kind
+
+	// String returns a short, quoted (human-readable) form of the value.
+	// For numeric values, the result may be an approximation;
+	// for String values the result may be a shortened string.
+	// Use ExactString for a string representing a value exactly.
+	string() string
+
+	// ExactString returns an exact, quoted (human-readable) form of the value.
+	// If the Value is of Kind String, use StringVal to obtain the unquoted string.
+	exactString() string
+
+	// Prevent external implementations.
+	implementsValue()
+}
+
+// ----------------------------------------------------------------------------
+// Implementations
+
+// Maximum supported mantissa precision.
+// The spec requires at least 256 bits; typical implementations use 512 bits.
+const prec = 512
+
+// TODO(gri) Consider storing "error" information in an unknownVal so clients
+// can provide better error messages. For instance, if a number is
+// too large (incl. infinity), that could be recorded in unknownVal.
+// See also #20583 and #42695 for use cases.
+
+// Representation of values:
+//
+// Values of Int and Float Kind have two different representations each: int64Val
+// and intVal, and ratVal and floatVal. When possible, the "smaller", respectively
+// more precise (for Floats) representation is chosen. However, once a Float value
+// is represented as a floatVal, any subsequent results remain floatVals (unless
+// explicitly converted); i.e., no attempt is made to convert a floatVal back into
+// a ratVal. The reasoning is that all representations but floatVal are mathematically
+// exact, but once that precision is lost (by moving to floatVal), moving back to
+// a different representation implies a precision that's not actually there.
+
+type (
+	UnknownVal struct{}
+	BoolValImpl    bool
+	StringValImpl  struct {
+		// Lazy value: either a string (l,r==nil) or an addition (l,r!=nil).
+		mu   sync.Mutex
+		s    string
+		l, r Ref[StringValImpl]
+	}
+	Int64ValImpl   int64                    // Int values representable as an int64
+	IntVal     struct{ val Ref[big.Int] }   // Int values not representable as an int64
+	RatVal     struct{ val Ref[big.Rat] }   // Float values representable as a fraction
+	FloatVal   struct{ val Ref[big.Float] } // Float values not representable as a fraction
+	ComplexVal struct{ re, im Value }
+)
+
+pub fn (UnknownVal) kind() Kind { return unknown }
+pub fn (BoolValImpl) kind() Kind    { return Bool }
+pub fn (Ref[StringValImpl]) kind() Kind { return String }
+pub fn (Int64ValImpl) kind() Kind   { return Int }
+pub fn (IntVal) kind() Kind     { return Int }
+pub fn (RatVal) kind() Kind     { return Float }
+pub fn (FloatVal) kind() Kind   { return Float }
+pub fn (ComplexVal) kind() Kind { return Complex }
+
+pub fn (UnknownVal) string() string { return "unknown" }
+pub fn (x BoolValImpl) string() string  { return strconv.formatBool(bool(x)) }
+
+// String returns a possibly shortened quoted form of the String value.
+pub fn (x Ref[StringValImpl]) string() string {
+	const maxLen = 72 // a reasonable length
+	s := strconv.quote(x.stringImpl())
+	if utf8.runeCountInString(s) > maxLen {
+		// The string without the enclosing quotes is greater than maxLen-2 runes
+		// long. Remove the last 3 runes (including the closing '"') by keeping
+		// only the first maxLen-3 runes; then add "...".
+		i := 0
+		for n := 0; n < maxLen-3; n++ {
+			_, size := utf8.decodeRuneInString(s[i:])
+			i += size
+		}
+		s = s[:i] + "..."
+	}
+	return s
+}
+
+// string constructs and returns the actual string literal value.
+// If x represents an addition, then it rewrites x to be a single
+// string, to speed future calls. This lazy construction avoids
+// building different string values for all subpieces of a large
+// concatenation. See golang.org/issue/23348.
+fn (x Ref[StringValImpl]) stringImpl() string {
+	x.mu.lock()
+	defer x.mu.unlock()
+	if x.l != nil {
+		x.s = strings.join(reverse(x.appendReverse(nil)), "")
+		x.l = nil
+		x.r = nil
+	}
+	return x.s
+}
+
+// reverse reverses x in place and returns it.
+fn reverse(x []string) []string {
+	n := len(x)
+	for i := 0; i+i < n; i++ {
+		x[i], x[n-1-i] = x[n-1-i], x[i]
+	}
+	return x
+}
+
+// appendReverse appends to list all of x's subpieces, but in reverse,
+// and returns the result. Appending the reversal allows processing
+// the right side in a recursive call and the left side in a loop.
+// Because a chain like a + b + c + d + e is actually represented
+// as ((((a + b) + c) + d) + e), the left-side loop avoids deep recursion.
+// x must be locked.
+fn (x Ref[StringValImpl]) appendReverse(list []string) []string {
+	list_ := list
+	y := x
+	for y.r != nil {
+		y.r.mu.lock()
+		list_ = y.r.appendReverse(list_)
+		y.r.mu.unlock()
+
+		l := y.l
+		if y != x {
+			y.mu.unlock()
+		}
+		l.mu.lock()
+		y = l
+	}
+	s := y.s
+	if y != x {
+		y.mu.unlock()
+	}
+	return append(list_, s)
+}
+
+pub fn (x Int64ValImpl) string() string { return strconv.formatInt(int64(x), 10) }
+pub fn (x IntVal) string() string   { return x.val.string() }
+pub fn (x RatVal) string() string   { return rtof(x).string() }
+
+// String returns a decimal approximation of the Float value.
+pub fn (x FloatVal) string() string {
+	f := x.val
+
+	// Don't try to convert infinities (will not terminate).
+	if f.isInf() {
+		return f.string()
+	}
+
+	// Use exact fmt formatting if in float64 range (common case):
+	// proceed if f doesn't underflow to 0 or overflow to inf.
+	if x, _ := f.float64(); f.sign() == 0 == (x == 0) && !math.isInf(x, 0) {
+		s := fmt.sprintf("%.6g", x)
+		if !f.isInt() && stringsIndexByte(s, '.') < 0 {
+			// f is not an integer, but its string representation
+			// doesn't reflect that. Use more digits. See issue 56220.
+			s = fmt.sprintf("%g", x)
+		}
+		return s
+	}
+
+	mant := Ref(big.Float())
+	exp := f.mantExp(mant) // 0.5 <= |mant| < 1.0
+
+	// approximate float64 mantissa m and decimal exponent d
+	// f ~ m * 10**d
+	m, _ := mant.float64()                     // 0.5 <= |m| < 1.0
+	d := float64(exp) * (math.ln2 / math.ln10) // log_10(2)
+
+	// adjust m for truncated (integer) decimal exponent e
+	e := int64(d)
+	m *= math.pow(10, d-float64(e))
+
+	// ensure 1 <= |m| < 10
+	switch am := math.abs(m); {
+	case am < 1-0.5e-6:
+		// The %.6g format below rounds m to 5 digits after the
+		// decimal point. Make sure that m*10 < 10 even after
+		// rounding up: m*10 + 0.5e-5 < 10 => m < 1 - 0.5e6.
+		m *= 10
+		e--
+	case am >= 10:
+		m /= 10
+		e++
+	}
+
+	return fmt.sprintf("%.6ge%+d", m, e)
+}
+
+pub fn (x ComplexVal) string() string { return fmt.sprintf("(%s + %si)", x.re, x.im) }
+
+pub fn (x UnknownVal) exactString() string { return x.string() }
+pub fn (x BoolValImpl) exactString() string    { return x.string() }
+pub fn (x Ref[StringValImpl]) exactString() string { return strconv.quote(x.stringImpl()) }
+pub fn (x Int64ValImpl) exactString() string   { return x.string() }
+pub fn (x IntVal) exactString() string     { return x.string() }
+
+pub fn (x RatVal) exactString() string {
+	r := x.val
+	if r.isInt() {
+		return r.num().string()
+	}
+	return r.string()
+}
+
+pub fn (x FloatVal) exactString() string { return x.val.text('p', 0) }
+
+pub fn (x ComplexVal) exactString() string {
+	return fmt.sprintf("(%s + %si)", x.re.exactString(), x.im.exactString())
+}
+
+pub fn (UnknownVal) implementsValue() {}
+pub fn (BoolValImpl) implementsValue()    {}
+pub fn (Ref[StringValImpl]) implementsValue() {}
+pub fn (Int64ValImpl) implementsValue()   {}
+pub fn (RatVal) implementsValue()     {}
+pub fn (IntVal) implementsValue()     {}
+pub fn (FloatVal) implementsValue()   {}
+pub fn (ComplexVal) implementsValue() {}
+
+fn newInt() Ref[big.Int]     { return Ref(big.Int()) }
+fn newRat() Ref[big.Rat]     { return Ref(big.Rat()) }
+fn newFloat() Ref[big.Float] { return Ref(big.Float()).setPrec(prec) }
+
+fn i64toi(x Int64ValImpl) IntVal   { return IntVal(newInt().setInt64(int64(x))) }
+fn i64tor(x Int64ValImpl) RatVal   { return RatVal(newRat().setInt64(int64(x))) }
+fn i64tof(x Int64ValImpl) FloatVal { return FloatVal(newFloat().setInt64(int64(x))) }
+fn itor(x IntVal) RatVal       { return RatVal(newRat().setInt(x.val)) }
+fn itof(x IntVal) FloatVal     { return FloatVal(newFloat().setInt(x.val)) }
+fn rtof(x RatVal) FloatVal     { return FloatVal(newFloat().setRat(x.val)) }
+fn vtoc(x Value) ComplexVal    { return ComplexVal(x, Int64ValImpl(0)) }
+
+fn makeInt(x Ref[big.Int]) Value {
+	if x.isInt64() {
+		return Int64ValImpl(x.int64())
+	}
+	return IntVal(x)
+}
+
+fn makeRat(x Ref[big.Rat]) Value {
+	a := x.num()
+	b := x.denom()
+	if smallInt(a) && smallInt(b) {
+		// ok to remain fraction
+		return RatVal(x)
+	}
+	// components too large => switch to float
+	return FloatVal(newFloat().setRat(x))
+}
+
+var floatVal0 = FloatVal(newFloat())
+
+fn makeFloat(x Ref[big.Float]) Value {
+	// convert -0
+	if x.sign() == 0 {
+		return floatVal0
+	}
+	if x.isInf() {
+		return UnknownVal()
+	}
+	// No attempt is made to "go back" to ratVal, even if possible,
+	// to avoid providing the illusion of a mathematically exact
+	// representation.
+	return FloatVal(x)
+}
+
+fn makeComplex(re, im Value) Value {
+	if re.kind() == unknown || im.kind() == unknown {
+		return UnknownVal()
+	}
+	return ComplexVal(re, im)
+}
+
+fn makeFloatFromLiteral(lit string) Value {
+	lit_ := lit
+	if f, ok := newFloat().setString(lit_); ok {
+		if smallFloat(f) {
+			// ok to use rationals
+			if f.sign() == 0 {
+				// Issue 20228: If the float underflowed to zero, parse just "0".
+				// Otherwise, lit might contain a value with a large negative exponent,
+				// such as -6e-1886451601. As a float, that will underflow to 0,
+				// but it'll take forever to parse as a Rat.
+				lit_ = "0"
+			}
+			if r, ok := newRat().setString(lit_); ok {
+				return RatVal(r)
+			}
+		}
+		// otherwise use floats
+		return makeFloat(f)
+	}
+	return nil
+}
+
+// Permit fractions with component sizes up to maxExp
+// before switching to using floating-point numbers.
+const maxExp = 4 << 10
+
+// smallInt reports whether x would lead to "reasonably"-sized fraction
+// if converted to a *big.Rat.
+fn smallInt(x Ref[big.Int]) bool {
+	return x.bitLen() < maxExp
+}
+
+// smallFloat64 reports whether x would lead to "reasonably"-sized fraction
+// if converted to a *big.Rat.
+fn smallFloat64(x float64) bool {
+	if math.isInf(x, 0) {
+		return false
+	}
+	_, e := math.frexp(x)
+	return -maxExp < e && e < maxExp
+}
+
+// smallFloat reports whether x would lead to "reasonably"-sized fraction
+// if converted to a *big.Rat.
+fn smallFloat(x Ref[big.Float]) bool {
+	if x.isInf() {
+		return false
+	}
+	e := x.mantExp(nil)
+	return -maxExp < e && e < maxExp
+}
+
+// ----------------------------------------------------------------------------
+// Factories
+
+// MakeUnknown returns the [Unknown] value.
+pub fn makeUnknown() Value { return UnknownVal() }
+
+// MakeBool returns the [Bool] value for b.
+pub fn makeBool(b bool) Value { return BoolValImpl(b) }
+
+// MakeString returns the [String] value for s.
+pub fn makeString(s string) Value {
+	if s == "" {
+		return &emptyString // common case
+	}
+	return Ref(StringValImpl(s: s))
+}
+
+var emptyString StringValImpl
+
+// MakeInt64 returns the [Int] value for x.
+pub fn makeInt64(x int64) Value { return Int64ValImpl(x) }
+
+// MakeUint64 returns the [Int] value for x.
+pub fn makeUint64(x uint64) Value {
+	if x < 1<<63 {
+		return Int64ValImpl(int64(x))
+	}
+	return IntVal(newInt().setUint64(x))
+}
+
+// MakeFloat64 returns the [Float] value for x.
+// If x is -0.0, the result is 0.0.
+// If x is not finite, the result is an [Unknown].
+pub fn makeFloat64(x float64) Value {
+	if math.isInf(x, 0) || math.isNaN(x) {
+		return UnknownVal()
+	}
+	if smallFloat64(x) {
+		return RatVal(newRat().setFloat64(x + 0)) // convert -0 to 0
+	}
+	return FloatVal(newFloat().setFloat64(x + 0))
+}
+
+// MakeFromLiteral returns the corresponding integer, floating-point,
+// imaginary, character, or string value for a Go literal string. The
+// tok value must be one of [token.INT], [token.FLOAT], [token.IMAG],
+// [token.CHAR], or [token.STRING]. The final argument must be zero.
+// If the literal string syntax is invalid, the result is an [Unknown].
+pub fn makeFromLiteral(lit string, tok token.Token, zero uint) Value {
+	if zero != 0 {
+		panic("MakeFromLiteral called with non-zero last argument")
+	}
+
+	switch tok {
+	case token.int:
+		if x, err := strconvParseInt(lit, 0, 64); err == nil {
+			return Int64ValImpl(x)
+		}
+		if x, ok := newInt().setString(lit, 0); ok {
+			return IntVal(x)
+		}
+
+	case token.float:
+		if x := makeFloatFromLiteral(lit); x != nil {
+			return x
+		}
+
+	case token.imag:
+		if n := len(lit); n > 0 && lit[n-1] == 'i' {
+			if im := makeFloatFromLiteral(lit[:n-1]); im != nil {
+				return makeComplex(Int64ValImpl(0), im)
+			}
+		}
+
+	case token.char:
+		if n := len(lit); n >= 2 {
+			if code, _, _, err := strconvUnquoteChar(lit[1:n-1], '\''); err == nil {
+				return makeInt64(int64(code))
+			}
+		}
+
+	case token.string:
+		if s, err := strconvUnquote(lit); err == nil {
+			return makeString(s)
+		}
+
+	default:
+		panic(fmt.sprintf("%v is not a valid token", tok))
+	}
+
+	return UnknownVal()
+}
+
+// ----------------------------------------------------------------------------
+// Accessors
+//
+// For unknown arguments the result is the zero value for the respective
+// accessor type, except for Sign, where the result is 1.
+
+// BoolVal returns the Go boolean value of x, which must be a [Bool] or an [Unknown].
+// If x is [Unknown], the result is false.
+pub fn boolVal(x Value) bool {
+	switch x := x.(type) {
+	case BoolValImpl:
+		return bool(x)
+	case UnknownVal:
+		return false
+	default:
+		panic(fmt.sprintf("%v not a Bool", x))
+	}
+}
+
+// StringVal returns the Go string value of x, which must be a [String] or an [Unknown].
+// If x is [Unknown], the result is "".
+pub fn stringVal(x Value) string {
+	switch x := x.(type) {
+	case Ref[StringValImpl]:
+		return x.stringImpl()
+	case UnknownVal:
+		return ""
+	default:
+		panic(fmt.sprintf("%v not a String", x))
+	}
+}
+
+// Int64Val returns the Go int64 value of x and whether the result is exact;
+// x must be an [Int] or an [Unknown]. If the result is not exact, its value is undefined.
+// If x is [Unknown], the result is (0, false).
+pub fn int64Val(x Value) (int64, bool) {
+	switch x := x.(type) {
+	case Int64ValImpl:
+		return int64(x), true
+	case IntVal:
+		return x.val.int64(), false // not an int64Val and thus not exact
+	case UnknownVal:
+		return 0, false
+	default:
+		panic(fmt.sprintf("%v not an Int", x))
+	}
+}
+
+// Uint64Val returns the Go uint64 value of x and whether the result is exact;
+// x must be an [Int] or an [Unknown]. If the result is not exact, its value is undefined.
+// If x is [Unknown], the result is (0, false).
+pub fn uint64Val(x Value) (uint64, bool) {
+	switch x := x.(type) {
+	case Int64ValImpl:
+		return uint64(x), x >= 0
+	case IntVal:
+		return x.val.uint64(), x.val.isUint64()
+	case UnknownVal:
+		return 0, false
+	default:
+		panic(fmt.sprintf("%v not an Int", x))
+	}
+}
+
+// Float32Val is like [Float64Val] but for float32 instead of float64.
+pub fn float32Val(x Value) (float32, bool) {
+	switch x := x.(type) {
+	case Int64ValImpl:
+		f := float32(x)
+		return f, Int64ValImpl(f) == x
+	case IntVal:
+		f, acc := newFloat().setInt(x.val).float32()
+		return f, acc == big.exact
+	case RatVal:
+		return x.val.float32()
+	case FloatVal:
+		f, acc := x.val.float32()
+		return f, acc == big.exact
+	case UnknownVal:
+		return 0, false
+	default:
+		panic(fmt.sprintf("%v not a Float", x))
+	}
+}
+
+// Float64Val returns the nearest Go float64 value of x and whether the result is exact;
+// x must be numeric or an [Unknown], but not [Complex]. For values too small (too close to 0)
+// to represent as float64, [Float64Val] silently underflows to 0. The result sign always
+// matches the sign of x, even for 0.
+// If x is [Unknown], the result is (0, false).
+pub fn float64Val(x Value) (float64, bool) {
+	switch x := x.(type) {
+	case Int64ValImpl:
+		f := float64(int64(x))
+		return f, Int64ValImpl(f) == x
+	case IntVal:
+		f, acc := newFloat().setInt(x.val).float64()
+		return f, acc == big.exact
+	case RatVal:
+		return x.val.float64()
+	case FloatVal:
+		f, acc := x.val.float64()
+		return f, acc == big.exact
+	case UnknownVal:
+		return 0, false
+	default:
+		panic(fmt.sprintf("%v not a Float", x))
+	}
+}
+
+// Val returns the underlying value for a given constant. Since it returns an
+// interface, it is up to the caller to type assert the result to the expected
+// type. The possible dynamic return types are:
+//
+//	x Kind             type of result
+//	-----------------------------------------
+//	Bool               bool
+//	String             string
+//	Int                int64 or *big.Int
+//	Float              *big.Float or *big.Rat
+//	everything else    nil
+pub fn val(x Value) any {
+	switch x := x.(type) {
+	case BoolValImpl:
+		return bool(x)
+	case Ref[StringValImpl]:
+		return x.stringImpl()
+	case Int64ValImpl:
+		return int64(x)
+	case IntVal:
+		return x.val
+	case RatVal:
+		return x.val
+	case FloatVal:
+		return x.val
+	default:
+		return nil
+	}
+}
+
+// StringLen returns the length of x if x is a [String].
+// If x is [Unknown], the result is 0.
+// In all other cases, the function panics.
+pub fn stringLen(x Value) int64 {
+	switch x := x.(type) {
+	case Ref[StringValImpl]:
+		return x.len()
+	case UnknownVal:
+		return 0
+	default:
+		panic(fmt.sprintf("%v not a String", x))
+	}
+}
+
+// len computes and returns the length of x without constructing the entire string.
+fn (x Ref[StringValImpl]) len() int64 {
+	x.mu.lock()
+	defer x.mu.unlock()
+	if x.l != nil {
+		return x.l.len() + x.r.len()
+	}
+	return int64(len(x.s))
+}
+
+// Make returns the [Value] for x.
+//
+//	type of x        result Kind
+//	----------------------------
+//	bool             Bool
+//	string           String
+//	int64            Int
+//	*big.Int         Int
+//	*big.Float       Float
+//	*big.Rat         Float
+//	anything else    Unknown
+pub fn make(x any) Value {
+	switch x := x.(type) {
+	case bool:
+		return BoolValImpl(x)
+	case string:
+		return Ref(StringValImpl(s: x))
+	case int64:
+		return Int64ValImpl(x)
+	case Ref[big.Int]:
+		return makeInt(x)
+	case Ref[big.Rat]:
+		return makeRat(x)
+	case Ref[big.Float]:
+		return makeFloat(x)
+	default:
+		return UnknownVal()
+	}
+}
+
+// BitLen returns the number of bits required to represent
+// the absolute value x in binary representation; x must be an [Int] or an [Unknown].
+// If x is [Unknown], the result is 0.
+pub fn bitLen(x Value) int {
+	switch x := x.(type) {
+	case Int64ValImpl:
+		u := uint64(x)
+		if x < 0 {
+			u = uint64(-x)
+		}
+		return 64 - bits.leadingZeros64(u)
+	case IntVal:
+		return x.val.bitLen()
+	case UnknownVal:
+		return 0
+	default:
+		panic(fmt.sprintf("%v not an Int", x))
+	}
+}
+
+// Sign returns -1, 0, or 1 depending on whether x < 0, x == 0, or x > 0;
+// x must be numeric or [Unknown]. For complex values x, the sign is 0 if x == 0,
+// otherwise it is != 0. If x is [Unknown], the result is 1.
+pub fn sign(x Value) int {
+	switch x := x.(type) {
+	case Int64ValImpl:
+		switch {
+		case x < 0:
+			return -1
+		case x > 0:
+			return 1
+		}
+		return 0
+	case IntVal:
+		return x.val.sign()
+	case RatVal:
+		return x.val.sign()
+	case FloatVal:
+		return x.val.sign()
+	case ComplexVal:
+		return sign(x.re) | sign(x.im)
+	case UnknownVal:
+		return 1 // avoid spurious division by zero errors
+	default:
+		panic(fmt.sprintf("%v not numeric", x))
+	}
+}
+
+// ----------------------------------------------------------------------------
+// Support for assembling/disassembling numeric values
+
+const (
+	// Compute the size of a Word in bytes.
+	_m       = ^big.Word(0)
+	_log     = _m>>8&1 + _m>>16&1 + _m>>32&1
+	wordSize = 1 << _log
+)
+
+// Bytes returns the bytes for the absolute value of x in little-
+// endian binary representation; x must be an [Int].
+pub fn bytes(x Value) []byte {
+	var t IntVal
+	switch x := x.(type) {
+	case Int64ValImpl:
+		t = i64toi(x)
+	case IntVal:
+		t = x
+	default:
+		panic(fmt.sprintf("%v not an Int", x))
+	}
+
+	words := t.val.bits()
+	bytes := make([]byte, len(words)*wordSize)
+
+	i := 0
+	for _, w := range words {
+		for j := 0; j < wordSize; j++ {
+			bytes[i] = byte(w)
+			w >>= 8
+			i++
+		}
+	}
+	// remove leading 0's
+	for i > 0 && bytes[i-1] == 0 {
+		i--
+	}
+
+	return bytes[:i]
+}
+
+// MakeFromBytes returns the [Int] value given the bytes of its little-endian
+// binary representation. An empty byte slice argument represents 0.
+pub fn makeFromBytes(bytes []byte) Value {
+	words := make([]big.Word, (len(bytes)+(wordSize-1))/wordSize)
+
+	i := 0
+	var w big.Word
+	var s uint
+	for _, b := range bytes {
+		w |= big.Word(b) << s
+		if s += 8; s == wordSize*8 {
+			words[i] = w
+			i++
+			w = 0
+			s = 0
+		}
+	}
+	// store last word
+	if i < len(words) {
+		words[i] = w
+		i++
+	}
+	// remove leading 0's
+	for i > 0 && words[i-1] == 0 {
+		i--
+	}
+
+	return makeInt(newInt().setBits(words[:i]))
+}
+
+// Num returns the numerator of x; x must be [Int], [Float], or [Unknown].
+// If x is [Unknown], or if it is too large or small to represent as a
+// fraction, the result is [Unknown]. Otherwise the result is an [Int]
+// with the same sign as x.
+pub fn num(x Value) Value {
+	switch x := x.(type) {
+	case Int64ValImpl, IntVal:
+		return x
+	case RatVal:
+		return makeInt(x.val.num())
+	case FloatVal:
+		if smallFloat(x.val) {
+			r, _ := x.val.rat(nil)
+			return makeInt(r.num())
+		}
+	case UnknownVal:
+		break
+	default:
+		panic(fmt.sprintf("%v not Int or Float", x))
+	}
+	return UnknownVal()
+}
+
+// Denom returns the denominator of x; x must be [Int], [Float], or [Unknown].
+// If x is [Unknown], or if it is too large or small to represent as a
+// fraction, the result is [Unknown]. Otherwise the result is an [Int] >= 1.
+pub fn denom(x Value) Value {
+	switch x := x.(type) {
+	case Int64ValImpl, IntVal:
+		return Int64ValImpl(1)
+	case RatVal:
+		return makeInt(x.val.denom())
+	case FloatVal:
+		if smallFloat(x.val) {
+			r, _ := x.val.rat(nil)
+			return makeInt(r.denom())
+		}
+	case UnknownVal:
+		break
+	default:
+		panic(fmt.sprintf("%v not Int or Float", x))
+	}
+	return UnknownVal()
+}
+
+// MakeImag returns the [Complex] value x*i;
+// x must be [Int], [Float], or [Unknown].
+// If x is [Unknown], the result is [Unknown].
+pub fn makeImag(x Value) Value {
+	switch x.(type) {
+	case UnknownVal:
+		return x
+	case Int64ValImpl, IntVal, RatVal, FloatVal:
+		return makeComplex(Int64ValImpl(0), x)
+	default:
+		panic(fmt.sprintf("%v not Int or Float", x))
+	}
+}
+
+// Real returns the real part of x, which must be a numeric or unknown value.
+// If x is [Unknown], the result is [Unknown].
+pub fn real(x Value) Value {
+	switch x := x.(type) {
+	case UnknownVal, Int64ValImpl, IntVal, RatVal, FloatVal:
+		return x
+	case ComplexVal:
+		return x.re
+	default:
+		panic(fmt.sprintf("%v not numeric", x))
+	}
+}
+
+// Imag returns the imaginary part of x, which must be a numeric or unknown value.
+// If x is [Unknown], the result is [Unknown].
+pub fn imag(x Value) Value {
+	switch x := x.(type) {
+	case UnknownVal:
+		return x
+	case Int64ValImpl, IntVal, RatVal, FloatVal:
+		return Int64ValImpl(0)
+	case ComplexVal:
+		return x.im
+	default:
+		panic(fmt.sprintf("%v not numeric", x))
+	}
+}
+
+// ----------------------------------------------------------------------------
+// Numeric conversions
+
+// ToInt converts x to an [Int] value if x is representable as an [Int].
+// Otherwise it returns an [Unknown].
+pub fn toInt(x Value) Value {
+	switch x := x.(type) {
+	case Int64ValImpl, IntVal:
+		return x
+
+	case RatVal:
+		if x.val.isInt() {
+			return makeInt(x.val.num())
+		}
+
+	case FloatVal:
+		// avoid creation of huge integers
+		// (Existing tests require permitting exponents of at least 1024;
+		// allow any value that would also be permissible as a fraction.)
+		if smallFloat(x.val) {
+			i := newInt()
+			if _, acc := x.val.int(i); acc == big.exact {
+				return makeInt(i)
+			}
+
+			// If we can get an integer by rounding up or down,
+			// assume x is not an integer because of rounding
+			// errors in prior computations.
+
+			const delta = 4 // a small number of bits > 0
+			var t big.Float
+			t.setPrec(prec - delta)
+
+			// try rounding down a little
+			t.setMode(big.toZero)
+			t.set(x.val)
+			if _, acc := t.int(i); acc == big.exact {
+				return makeInt(i)
+			}
+
+			// try rounding up a little
+			t.setMode(big.awayFromZero)
+			t.set(x.val)
+			if _, acc := t.int(i); acc == big.exact {
+				return makeInt(i)
+			}
+		}
+
+	case ComplexVal:
+		if re := toFloat(x); re.kind() == Float {
+			return toInt(re)
+		}
+	}
+
+	return UnknownVal()
+}
+
+// ToFloat converts x to a [Float] value if x is representable as a [Float].
+// Otherwise it returns an [Unknown].
+pub fn toFloat(x Value) Value {
+	switch x := x.(type) {
+	case Int64ValImpl:
+		return i64tor(x) // x is always a small int
+	case IntVal:
+		if smallInt(x.val) {
+			return itor(x)
+		}
+		return itof(x)
+	case RatVal, FloatVal:
+		return x
+	case ComplexVal:
+		if sign(x.im) == 0 {
+			return toFloat(x.re)
+		}
+	}
+	return UnknownVal()
+}
+
+// ToComplex converts x to a [Complex] value if x is representable as a [Complex].
+// Otherwise it returns an [Unknown].
+pub fn toComplex(x Value) Value {
+	switch x := x.(type) {
+	case Int64ValImpl, IntVal, RatVal, FloatVal:
+		return vtoc(x)
+	case ComplexVal:
+		return x
+	}
+	return UnknownVal()
+}
+
+// ----------------------------------------------------------------------------
+// Operations
+
+// is32bit reports whether x can be represented using 32 bits.
+fn is32bit(x int64) bool {
+	const s = 32
+	return -1<<(s-1) <= x && x <= 1<<(s-1)-1
+}
+
+// is63bit reports whether x can be represented using 63 bits.
+fn is63bit(x int64) bool {
+	const s = 63
+	return -1<<(s-1) <= x && x <= 1<<(s-1)-1
+}
+
+// UnaryOp returns the result of the unary expression op y.
+// The operation must be defined for the operand.
+// If prec > 0 it specifies the ^ (xor) result size in bits.
+// If y is [Unknown], the result is [Unknown].
+pub fn unaryOp(op token.Token, y Value, prec uint) Value {
+Error:
+	switch {
+	default:
+		switch op {
+		case token.add:
+			switch y.(type) {
+			case UnknownVal, Int64ValImpl, IntVal, RatVal, FloatVal, ComplexVal:
+				return y
+			}
+
+		case token.sub:
+			switch y := y.(type) {
+			case UnknownVal:
+				return y
+			case Int64ValImpl:
+				if z := -y; z != y {
+					return z // no overflow
+				}
+				return makeInt(newInt().neg(big.newInt(int64(y))))
+			case IntVal:
+				return makeInt(newInt().neg(y.val))
+			case RatVal:
+				return makeRat(newRat().neg(y.val))
+			case FloatVal:
+				return makeFloat(newFloat().neg(y.val))
+			case ComplexVal:
+				re := unaryOp(token.sub, y.re, 0)
+				im := unaryOp(token.sub, y.im, 0)
+				return makeComplex(re, im)
+			}
+
+		case token.xor:
+			z := newInt()
+			switch y := y.(type) {
+			case UnknownVal:
+				return y
+			case Int64ValImpl:
+				z.not(big.newInt(int64(y)))
+			case IntVal:
+				z.not(y.val)
+			default:
+				break Error
+			}
+			// For unsigned types, the result will be negative and
+			// thus "too large": We must limit the result precision
+			// to the type's precision.
+			if prec > 0 {
+				z.andNot(z, newInt().lsh(big.newInt(-1), prec)) // z &^= (-1)<<prec
+			}
+			return makeInt(z)
+
+		case token.not:
+			switch y := y.(type) {
+			case UnknownVal:
+				return y
+			case BoolValImpl:
+				return !y
+			}
+		}
+	}
+
+	panic(fmt.sprintf("invalid unary operation %s%v", op, y))
+}
+
+fn ord(x Value) int {
+	switch x.(type) {
+	default:
+		// force invalid value into "x position" in match
+		// (don't panic here so that callers can provide a better error message)
+		return -1
+	case UnknownVal:
+		return 0
+	case BoolValImpl, Ref[StringValImpl]:
+		return 1
+	case Int64ValImpl:
+		return 2
+	case IntVal:
+		return 3
+	case RatVal:
+		return 4
+	case FloatVal:
+		return 5
+	case ComplexVal:
+		return 6
+	}
+}
+
+// match returns the matching representation (same type) with the
+// smallest complexity for two values x and y. If one of them is
+// numeric, both of them must be numeric. If one of them is Unknown
+// or invalid (say, nil) both results are that value.
+fn match(x, y Value) (_, _ Value) {
+	x_ := x
+	y_ := y
+	switch ox, oy := ord(x_), ord(y_); {
+	case ox < oy:
+		x_, y_ = match0(x_, y_)
+	case ox > oy:
+		y_, x_ = match0(y_, x_)
+	}
+	return x_, y_
+}
+
+// match0 must only be called by match.
+// Invariant: ord(x) < ord(y)
+fn match0(x, y Value) (_, _ Value) {
+	// Prefer to return the original x and y arguments when possible,
+	// to avoid unnecessary heap allocations.
+
+	switch y.(type) {
+	case IntVal:
+		switch x1 := x.(type) {
+		case Int64ValImpl:
+			return i64toi(x1), y
+		}
+	case RatVal:
+		switch x1 := x.(type) {
+		case Int64ValImpl:
+			return i64tor(x1), y
+		case IntVal:
+			return itor(x1), y
+		}
+	case FloatVal:
+		switch x1 := x.(type) {
+		case Int64ValImpl:
+			return i64tof(x1), y
+		case IntVal:
+			return itof(x1), y
+		case RatVal:
+			return rtof(x1), y
+		}
+	case ComplexVal:
+		switch x1 := x.(type) {
+		case Int64ValImpl, IntVal, RatVal, FloatVal:
+			return vtoc(x1), y
+		}
+	}
+
+	// force unknown and invalid values into "x position" in callers of match
+	// (don't panic here so that callers can provide a better error message)
+	return x, x
+}
+
+// BinaryOp returns the result of the binary expression x op y.
+// The operation must be defined for the operands. If one of the
+// operands is [Unknown], the result is [Unknown].
+// BinaryOp doesn't handle comparisons or shifts; use [Compare]
+// or [Shift] instead.
+//
+// To force integer division of [Int] operands, use op == [token.QUO_ASSIGN]
+// instead of [token.QUO]; the result is guaranteed to be [Int] in this case.
+// Division by zero leads to a run-time panic.
+pub fn binaryOp(x_ Value, op token.Token, y_ Value) Value {
+	x, y := match(x_, y_)
+
+Error:
+	switch {
+	default:
+		switch x := x.(type) {
+		case UnknownVal:
+			return x
+
+		case BoolValImpl:
+			y := y.(BoolValImpl)
+			switch op {
+			case token.land:
+				return x && y
+			case token.lor:
+				return x || y
+			}
+
+		case Int64ValImpl:
+			a := int64(x)
+			b := int64(y.(Int64ValImpl))
+			var c int64
+			switch op {
+			case token.add:
+				if !is63bit(a) || !is63bit(b) {
+					return makeInt(newInt().add(big.newInt(a), big.newInt(b)))
+				}
+				c = a + b
+			case token.sub:
+				if !is63bit(a) || !is63bit(b) {
+					return makeInt(newInt().sub(big.newInt(a), big.newInt(b)))
+				}
+				c = a - b
+			case token.mul:
+				if !is32bit(a) || !is32bit(b) {
+					return makeInt(newInt().mul(big.newInt(a), big.newInt(b)))
+				}
+				c = a * b
+			case token.quo:
+				return makeRat(big.newRat(a, b))
+			case token.quo_ASSIGN: // force integer division
+				c = a / b
+			case token.rem:
+				c = a % b
+			case token.and:
+				c = a & b
+			case token.or:
+				c = a | b
+			case token.xor:
+				c = a ^ b
+			case token.and_NOT:
+				c = a &^ b
+			default:
+				break Error
+			}
+			return Int64ValImpl(c)
+
+		case IntVal:
+			a := x.val
+			b := y.(IntVal).val
+			c := newInt()
+			switch op {
+			case token.add:
+				c.add(a, b)
+			case token.sub:
+				c.sub(a, b)
+			case token.mul:
+				c.mul(a, b)
+			case token.quo:
+				return makeRat(newRat().setFrac(a, b))
+			case token.quo_ASSIGN: // force integer division
+				c.quo(a, b)
+			case token.rem:
+				c.rem(a, b)
+			case token.and:
+				c.and(a, b)
+			case token.or:
+				c.or(a, b)
+			case token.xor:
+				c.xor(a, b)
+			case token.and_NOT:
+				c.andNot(a, b)
+			default:
+				break Error
+			}
+			return makeInt(c)
+
+		case RatVal:
+			a := x.val
+			b := y.(RatVal).val
+			c := newRat()
+			switch op {
+			case token.add:
+				c.add(a, b)
+			case token.sub:
+				c.sub(a, b)
+			case token.mul:
+				c.mul(a, b)
+			case token.quo:
+				c.quo(a, b)
+			default:
+				break Error
+			}
+			return makeRat(c)
+
+		case FloatVal:
+			a := x.val
+			b := y.(FloatVal).val
+			c := newFloat()
+			switch op {
+			case token.add:
+				c.add(a, b)
+			case token.sub:
+				c.sub(a, b)
+			case token.mul:
+				c.mul(a, b)
+			case token.quo:
+				c.quo(a, b)
+			default:
+				break Error
+			}
+			return makeFloat(c)
+
+		case ComplexVal:
+			y := y.(ComplexVal)
+			a, b := x.re, x.im
+			c, d := y.re, y.im
+			var re, im Value
+			switch op {
+			case token.add:
+				// (a+c) + i(b+d)
+				re = add(a, c)
+				im = add(b, d)
+			case token.sub:
+				// (a-c) + i(b-d)
+				re = sub(a, c)
+				im = sub(b, d)
+			case token.mul:
+				// (ac-bd) + i(bc+ad)
+				ac := mul(a, c)
+				bd := mul(b, d)
+				bc := mul(b, c)
+				ad := mul(a, d)
+				re = sub(ac, bd)
+				im = add(bc, ad)
+			case token.quo:
+				// (ac+bd)/s + i(bc-ad)/s, with s = cc + dd
+				ac := mul(a, c)
+				bd := mul(b, d)
+				bc := mul(b, c)
+				ad := mul(a, d)
+				cc := mul(c, c)
+				dd := mul(d, d)
+				s := add(cc, dd)
+				re = add(ac, bd)
+				re = quo(re, s)
+				im = sub(bc, ad)
+				im = quo(im, s)
+			default:
+				break Error
+			}
+			return makeComplex(re, im)
+
+		case Ref[StringValImpl]:
+			if op == token.add {
+				return Ref(StringValImpl(l: x, r: y.(Ref[StringValImpl])))
+			}
+		}
+	}
+
+	panic(fmt.sprintf("invalid binary operation %v %s %v", x_, op, y_))
+}
+
+fn add(x, y Value) Value { return binaryOp(x, token.add, y) }
+fn sub(x, y Value) Value { return binaryOp(x, token.sub, y) }
+fn mul(x, y Value) Value { return binaryOp(x, token.mul, y) }
+fn quo(x, y Value) Value { return binaryOp(x, token.quo, y) }
+
+// Shift returns the result of the shift expression x op s
+// with op == [token.SHL] or [token.SHR] (<< or >>). x must be
+// an [Int] or an [Unknown]. If x is [Unknown], the result is x.
+pub fn shift(x Value, op token.Token, s uint) Value {
+	switch x := x.(type) {
+	case UnknownVal:
+		return x
+
+	case Int64ValImpl:
+		if s == 0 {
+			return x
+		}
+		switch op {
+		case token.shl:
+			z := i64toi(x).val
+			return makeInt(z.lsh(z, s))
+		case token.shr:
+			return x >> s
+		}
+
+	case IntVal:
+		if s == 0 {
+			return x
+		}
+		z := newInt()
+		switch op {
+		case token.shl:
+			return makeInt(z.lsh(x.val, s))
+		case token.shr:
+			return makeInt(z.rsh(x.val, s))
+		}
+	}
+
+	panic(fmt.sprintf("invalid shift %v %s %d", x, op, s))
+}
+
+fn cmpZero(x int, op token.Token) bool {
+	switch op {
+	case token.eql:
+		return x == 0
+	case token.neq:
+		return x != 0
+	case token.lss:
+		return x < 0
+	case token.leq:
+		return x <= 0
+	case token.gtr:
+		return x > 0
+	case token.geq:
+		return x >= 0
+	}
+	panic(fmt.sprintf("invalid comparison %v %s 0", x, op))
+}
+
+// Compare returns the result of the comparison x op y.
+// The comparison must be defined for the operands.
+// If one of the operands is [Unknown], the result is
+// false.
+pub fn compare(x_ Value, op token.Token, y_ Value) bool {
+	x, y := match(x_, y_)
+
+	switch x := x.(type) {
+	case UnknownVal:
+		return false
+
+	case BoolValImpl:
+		y := y.(BoolValImpl)
+		switch op {
+		case token.eql:
+			return x == y
+		case token.neq:
+			return x != y
+		}
+
+	case Int64ValImpl:
+		y := y.(Int64ValImpl)
+		switch op {
+		case token.eql:
+			return x == y
+		case token.neq:
+			return x != y
+		case token.lss:
+			return x < y
+		case token.leq:
+			return x <= y
+		case token.gtr:
+			return x > y
+		case token.geq:
+			return x >= y
+		}
+
+	case IntVal:
+		return cmpZero(x.val.cmp(y.(IntVal).val), op)
+
+	case RatVal:
+		return cmpZero(x.val.cmp(y.(RatVal).val), op)
+
+	case FloatVal:
+		return cmpZero(x.val.cmp(y.(FloatVal).val), op)
+
+	case ComplexVal:
+		y := y.(ComplexVal)
+		re := compare(x.re, token.eql, y.re)
+		im := compare(x.im, token.eql, y.im)
+		switch op {
+		case token.eql:
+			return re && im
+		case token.neq:
+			return !re || !im
+		}
+
+	case Ref[StringValImpl]:
+		xs := x.stringImpl()
+		ys := y.(Ref[StringValImpl]).stringImpl()
+		switch op {
+		case token.eql:
+			return xs == ys
+		case token.neq:
+			return xs != ys
+		case token.lss:
+			return xs < ys
+		case token.leq:
+			return xs <= ys
+		case token.gtr:
+			return xs > ys
+		case token.geq:
+			return xs >= ys
+		}
+	}
+
+	panic(fmt.sprintf("invalid comparison %v %s %v", x_, op, y_))
+}

@@ -253,6 +253,13 @@ func (x *fixer) end(n syntax.Node) int {
 		}
 		return true
 	})
+	// A statement that is only a keyword (return, break) ends where it
+	// starts (syntax.EndPos): include the keyword.
+	if e == start {
+		for e < len(x.src) && (x.src[e] == '_' || 'a' <= x.src[e] && x.src[e] <= 'z' || 'A' <= x.src[e] && x.src[e] <= 'Z') {
+			e++
+		}
+	}
 	// An empty struct{} or interface{} ends at its keyword (syntax.EndPos):
 	// include its braces.
 	for _, kw := range []string{"struct", "interface"} {

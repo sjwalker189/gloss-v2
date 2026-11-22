@@ -1,0 +1,1010 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package doc
+
+import (
+	"cmp"
+	"fmt"
+	"go/ast"
+	"go/token"
+	"internal/lazyregexp"
+	"path"
+	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// ----------------------------------------------------------------------------
+// function/method sets
+//
+// Internally, we treat functions like methods and collect them in method sets.
+
+// A methodSet describes a set of methods. Entries where Decl == nil are conflict
+// entries (more than one method with the same name at the same embedding level).
+type MethodSet map[string]Ref[Func]
+
+// recvString returns a string representation of recv of the form "T", "*T",
+// "T[A, ...]", "*T[A, ...]" or "BADRECV" (if not a proper receiver type).
+fn recvString(recv ast.Expr) string {
+	switch t := recv.(type) {
+	case Ref[ast.Ident]:
+		return t.name
+	case Ref[ast.StarExpr]:
+		return "*" + recvString(t.x)
+	case Ref[ast.IndexExpr]:
+		// Generic type with one parameter.
+		return fmt.sprintf("%s[%s]", recvString(t.x), recvParam(t.index))
+	case Ref[ast.IndexListExpr]:
+		// Generic type with multiple parameters.
+		if len(t.indices) > 0 {
+			var b strings.Builder
+			b.writeString(recvString(t.x))
+			b.writeByte('[')
+			b.writeString(recvParam(t.indices[0]))
+			for _, e := range t.indices[1:] {
+				b.writeString(", ")
+				b.writeString(recvParam(e))
+			}
+			b.writeByte(']')
+			return b.string()
+		}
+	}
+	return "BADRECV"
+}
+
+fn recvParam(p ast.Expr) string {
+	if id, ok := p.(Ref[ast.Ident]); ok {
+		return id.name
+	}
+	return "BADPARAM"
+}
+
+// set creates the corresponding Func for f and adds it to mset.
+// If there are multiple f's with the same name, set keeps the first
+// one with documentation; conflicts are ignored. The boolean
+// specifies whether to leave the AST untouched.
+fn (mset MethodSet) set(f Ref[ast.FuncDecl], preserveAST bool) {
+	name := f.name.name
+	if g := mset[name]; g != nil && g.doc != "" {
+		// A function with the same name has already been registered;
+		// since it has documentation, assume f is simply another
+		// implementation and ignore it. This does not happen if the
+		// caller is using go/build.ScanDir to determine the list of
+		// files implementing a package.
+		return
+	}
+	// function doesn't exist or has no documentation; use f
+	recv := ""
+	if f.recv != nil {
+		var typ ast.Expr
+		// be careful in case of incorrect ASTs
+		if list := f.recv.list; len(list) == 1 {
+			typ = list[0].Type
+		}
+		recv = recvString(typ)
+	}
+	mset[name] = Ref(Func(
+		doc:  f.doc.text(),
+		name: name,
+		decl: f,
+		recv: recv,
+		orig: recv,
+	))
+	if !preserveAST {
+		f.doc = nil // doc consumed - remove from AST
+	}
+}
+
+// add adds method m to the method set; m is ignored if the method set
+// already contains a method with the same name at the same or a higher
+// level than m.
+fn (mset MethodSet) add(m Ref[Func]) {
+	old := mset[m.name]
+	if old == nil || m.level < old.level {
+		mset[m.name] = m
+		return
+	}
+	if m.level == old.level {
+		// conflict - mark it using a method with nil Decl
+		mset[m.name] = Ref(Func(
+			name:  m.name,
+			level: m.level,
+		))
+	}
+}
+
+// ----------------------------------------------------------------------------
+// Named types
+
+// baseTypeName returns the name of the base type of x (or "")
+// and whether the type is imported or not.
+fn baseTypeName(x ast.Expr) (name string, imported bool) {
+	switch t := x.(type) {
+	case Ref[ast.Ident]:
+		return t.name, false
+	case Ref[ast.IndexExpr]:
+		return baseTypeName(t.x)
+	case Ref[ast.IndexListExpr]:
+		return baseTypeName(t.x)
+	case Ref[ast.SelectorExpr]:
+		if _, ok := t.x.(Ref[ast.Ident]); ok {
+			// only possible for qualified type names;
+			// assume type is imported
+			return t.sel.name, true
+		}
+	case Ref[ast.ParenExpr]:
+		return baseTypeName(t.x)
+	case Ref[ast.StarExpr]:
+		return baseTypeName(t.x)
+	}
+	return "", false
+}
+
+// An embeddedSet describes a set of embedded types.
+type EmbeddedSet map[Ref[NamedType]]bool
+
+// A namedType represents a named unqualified (package local, or possibly
+// predeclared) type. The namedType for a type name is always found via
+// reader.lookupType.
+type NamedType struct {
+	doc  string       // doc comment for type
+	name string       // type name
+	decl Ref[ast.GenDecl] // nil if declaration hasn't been seen yet
+
+	isEmbedded bool        // true if this type is embedded
+	isStruct   bool        // true if this type is a struct
+	embedded   EmbeddedSet // true if the embedded type is a pointer
+
+	// associated declarations
+	values  []Ref[Value] // consts and vars
+	funcs   MethodSet
+	methods MethodSet
+}
+
+// ----------------------------------------------------------------------------
+// AST reader
+
+// reader accumulates documentation for a single package.
+// It modifies the AST: Comments (declaration documentation)
+// that have been collected by the reader are set to nil
+// in the respective AST nodes so that they are not printed
+// twice (once when printing the documentation and once when
+// printing the corresponding AST node).
+type Reader struct {
+	mode Mode
+
+	// package properties
+	doc       string // package documentation, if any
+	filenames []string
+	notes     map[string][]Ref[Note]
+
+	// imports
+	imports      map[string]int
+	hasDotImp    bool // if set, package contains a dot import
+	importByName map[string]string
+
+	// declarations
+	values []Ref[Value] // consts and vars
+	order  int      // sort order of const and var declarations (when we can't use a name)
+	types  map[string]Ref[NamedType]
+	funcs  MethodSet
+
+	// support for package-local shadowing of predeclared types
+	shadowedPredecl map[string]bool
+	fixmap          map[string][]Ref[ast.InterfaceType]
+}
+
+fn (r Ref[Reader]) isVisible(name string) bool {
+	return r.mode&allDecls != 0 || token.isExported(name)
+}
+
+// lookupType returns the base type with the given name.
+// If the base type has not been encountered yet, a new
+// type with the given name but no associated declaration
+// is added to the type map.
+fn (r Ref[Reader]) lookupType(name string) Ref[NamedType] {
+	if name == "" || name == "_" {
+		return nil // no type docs for anonymous types
+	}
+	if typ, found := r.types[name]; found {
+		return typ
+	}
+	// type not found - add one without declaration
+	typ := Ref(NamedType(
+		name:     name,
+		embedded: make(EmbeddedSet),
+		funcs:    make(MethodSet),
+		methods:  make(MethodSet),
+	))
+	r.types[name] = typ
+	return typ
+}
+
+// recordAnonymousField registers fieldType as the type of an
+// anonymous field in the parent type. If the field is imported
+// (qualified name) or the parent is nil, the field is ignored.
+// The function returns the field name.
+fn (r Ref[Reader]) recordAnonymousField(parent Ref[NamedType], fieldType ast.Expr) (fname string) {
+	fname, imp := baseTypeName(fieldType)
+	if parent == nil || imp {
+		return
+	}
+	if ftype := r.lookupType(fname); ftype != nil {
+		ftype.isEmbedded = true
+		_, ptr := fieldType.(Ref[ast.StarExpr])
+		parent.embedded[ftype] = ptr
+	}
+	return
+}
+
+fn (r Ref[Reader]) readDoc(comment Ref[ast.CommentGroup]) {
+	// By convention there should be only one package comment
+	// but collect all of them if there are more than one.
+	text := comment.text()
+	if r.doc == "" {
+		r.doc = text
+		return
+	}
+	r.doc += "\n" + text
+}
+
+fn (r Ref[Reader]) remember(predecl string, typ Ref[ast.InterfaceType]) {
+	if r.fixmap == nil {
+		r.fixmap = make(map[string][]Ref[ast.InterfaceType])
+	}
+	r.fixmap[predecl] = append(r.fixmap[predecl], typ)
+}
+
+fn specNames(specs []ast.Spec) []string {
+	names := make([]string, 0, len(specs)) // reasonable estimate
+	for _, s := range specs {
+		// s guaranteed to be an *ast.ValueSpec by readValue
+		for _, ident := range s.(Ref[ast.ValueSpec]).names {
+			names = append(names, ident.name)
+		}
+	}
+	return names
+}
+
+// readValue processes a const or var declaration.
+fn (r Ref[Reader]) readValue(decl Ref[ast.GenDecl]) {
+	// determine if decl should be associated with a type
+	// Heuristic: For each typed entry, determine the type name, if any.
+	//            If there is exactly one type name that is sufficiently
+	//            frequent, associate the decl with the respective type.
+	domName := ""
+	domFreq := 0
+	prev := ""
+	n := 0
+	for _, spec := range decl.specs {
+		s, ok := spec.(Ref[ast.ValueSpec])
+		if !ok {
+			continue // should not happen, but be conservative
+		}
+		name := ""
+		switch {
+		case s.Type != nil:
+			// a type is present; determine its name
+			if n, imp := baseTypeName(s.Type); !imp {
+				name = n
+			}
+		case decl.tok == token.CONST && len(s.values) == 0:
+			// no type or value is present but we have a constant declaration;
+			// use the previous type name (possibly the empty string)
+			name = prev
+		}
+		if name != "" {
+			// entry has a named type
+			if domName != "" && domName != name {
+				// more than one type name - do not associate
+				// with any type
+				domName = ""
+				break
+			}
+			domName = name
+			domFreq++
+		}
+		prev = name
+		n++
+	}
+
+	// nothing to do w/o a legal declaration
+	if n == 0 {
+		return
+	}
+
+	// determine values list with which to associate the Value for this decl
+	values := &r.values
+	const threshold = 0.75
+	if domName != "" && r.isVisible(domName) && domFreq >= int(float64(len(decl.specs))*threshold) {
+		// typed entries are sufficiently frequent
+		if typ := r.lookupType(domName); typ != nil {
+			values = &typ.values // associate with that type
+		}
+	}
+
+	values.set(append(values.get(), Ref(Value(
+		doc:   decl.doc.text(),
+		names: specNames(decl.specs),
+		decl:  decl,
+		order: r.order,
+	))))
+	if r.mode&preserveAST == 0 {
+		decl.doc = nil // doc consumed - remove from AST
+	}
+	// Note: It's important that the order used here is global because the cleanupTypes
+	// methods may move values associated with types back into the global list. If the
+	// order is list-specific, sorting is not deterministic because the same order value
+	// may appear multiple times (was bug, found when fixing #16153).
+	r.order++
+}
+
+// fields returns a struct's fields or an interface's methods.
+fn fields(typ ast.Expr) (list []Ref[ast.Field], isStruct bool) {
+	var fields Ref[ast.FieldList]
+	switch t := typ.(type) {
+	case Ref[ast.StructType]:
+		fields = t.fields
+		isStruct = true
+	case Ref[ast.InterfaceType]:
+		fields = t.methods
+	}
+	if fields != nil {
+		list = fields.list
+	}
+	return
+}
+
+// readType processes a type declaration.
+fn (r Ref[Reader]) readType(decl Ref[ast.GenDecl], spec Ref[ast.TypeSpec]) {
+	typ := r.lookupType(spec.name.name)
+	if typ == nil {
+		return // no name or blank name - ignore the type
+	}
+
+	// A type should be added at most once, so typ.decl
+	// should be nil - if it is not, simply overwrite it.
+	typ.decl = decl
+
+	// compute documentation
+	doc := spec.doc
+	if doc == nil {
+		// no doc associated with the spec, use the declaration doc, if any
+		doc = decl.doc
+	}
+	if r.mode&preserveAST == 0 {
+		spec.doc = nil // doc consumed - remove from AST
+		decl.doc = nil // doc consumed - remove from AST
+	}
+	typ.doc = doc.text()
+
+	// record anonymous fields (they may contribute methods)
+	// (some fields may have been recorded already when filtering
+	// exports, but that's ok)
+	var list []Ref[ast.Field]
+	list, typ.isStruct = fields(spec.Type)
+	for _, field := range list {
+		if len(field.names) == 0 {
+			r.recordAnonymousField(typ, field.Type)
+		}
+	}
+}
+
+// isPredeclared reports whether n denotes a predeclared type.
+fn (r Ref[Reader]) isPredeclared(n string) bool {
+	return predeclaredTypes[n] && r.types[n] == nil
+}
+
+// readFunc processes a func or method declaration.
+fn (r Ref[Reader]) readFunc(fun Ref[ast.FuncDecl]) {
+	// strip function body if requested.
+	if r.mode&preserveAST == 0 {
+		fun.body = nil
+	}
+
+	// associate methods with the receiver type, if any
+	if fun.recv != nil {
+		// method
+		if len(fun.recv.list) == 0 {
+			// should not happen (incorrect AST); (See issue 17788)
+			// don't show this method
+			return
+		}
+		recvTypeName, imp := baseTypeName(fun.recv.list[0].Type)
+		if imp {
+			// should not happen (incorrect AST);
+			// don't show this method
+			return
+		}
+		if typ := r.lookupType(recvTypeName); typ != nil {
+			typ.methods.set(fun, r.mode&preserveAST != 0)
+		}
+		// otherwise ignore the method
+		// TODO(gri): There may be exported methods of non-exported types
+		// that can be called because of exported values (consts, vars, or
+		// function results) of that type. Could determine if that is the
+		// case and then show those methods in an appropriate section.
+		return
+	}
+
+	// Associate factory functions with the first visible result type, as long as
+	// others are predeclared types.
+	if fun.Type.results.numFields() >= 1 {
+		var typ Ref[NamedType] // type to associate the function with
+		numResultTypes := 0
+		for _, res := range fun.Type.results.list {
+			factoryType := res.Type
+			if t, ok := factoryType.(Ref[ast.ArrayType]); ok {
+				// We consider functions that return slices or arrays of type
+				// T (or pointers to T) as factory functions of T.
+				factoryType = t.elt
+			}
+			if n, imp := baseTypeName(factoryType); !imp && r.isVisible(n) && !r.isPredeclared(n) {
+				if lookupTypeParam(n, fun.Type.typeParams) != nil {
+					// Issue #49477: don't associate fun with its type parameter result.
+					// A type parameter is not a defined type.
+					continue
+				}
+				if t := r.lookupType(n); t != nil {
+					typ = t
+					numResultTypes++
+					if numResultTypes > 1 {
+						break
+					}
+				}
+			}
+		}
+		// If there is exactly one result type,
+		// associate the function with that type.
+		if numResultTypes == 1 {
+			typ.funcs.set(fun, r.mode&preserveAST != 0)
+			return
+		}
+	}
+
+	// just an ordinary function
+	r.funcs.set(fun, r.mode&preserveAST != 0)
+}
+
+// lookupTypeParam searches for type parameters named name within the tparams
+// field list, returning the relevant identifier if found, or nil if not.
+fn lookupTypeParam(name string, tparams Ref[ast.FieldList]) Ref[ast.Ident] {
+	if tparams == nil {
+		return nil
+	}
+	for _, field := range tparams.list {
+		for _, id := range field.names {
+			if id.name == name {
+				return id
+			}
+		}
+	}
+	return nil
+}
+
+var (
+	noteMarker    = `([A-Z][A-Z]+)\(([^)]+)\):?`                // MARKER(uid), MARKER at least 2 chars, uid at least 1 char
+	noteMarkerRx  = lazyregexp.new(`^[ \t]*` + noteMarker)      // MARKER(uid) at text start
+	noteCommentRx = lazyregexp.new(`^/[/*][ \t]*` + noteMarker) // MARKER(uid) at comment start
+)
+
+// clean replaces each sequence of space, \r, or \t characters
+// with a single space and removes any trailing and leading spaces.
+fn clean(s string) string {
+	var b []byte
+	p := byte(' ')
+	for i := 0; i < len(s); i++ {
+		q := s[i]
+		if q == '\r' || q == '\t' {
+			q = ' '
+		}
+		if q != ' ' || p != ' ' {
+			b = append(b, q)
+			p = q
+		}
+	}
+	// remove trailing blank, if any
+	if n := len(b); n > 0 && p == ' ' {
+		b = b[0 : n-1]
+	}
+	return string(b)
+}
+
+// readNote collects a single note from a sequence of comments.
+fn (r Ref[Reader]) readNote(list []Ref[ast.Comment]) {
+	text := (Ref(ast.CommentGroup(list: list))).text()
+	if m := noteMarkerRx.findStringSubmatchIndex(text); m != nil {
+		// The note body starts after the marker.
+		// We remove any formatting so that we don't
+		// get spurious line breaks/indentation when
+		// showing the TODO body.
+		body := clean(text[m[1]:])
+		if body != "" {
+			marker := text[m[2]:m[3]]
+			r.notes[marker] = append(r.notes[marker], Ref(Note(
+				pos:  list[0].pos(),
+				end:  list[len(list)-1].end(),
+				UID:  text[m[4]:m[5]],
+				body: body,
+			)))
+		}
+	}
+}
+
+// readNotes extracts notes from comments.
+// A note must start at the beginning of a comment with "MARKER(uid):"
+// and is followed by the note body (e.g., "// BUG(gri): fix this").
+// The note ends at the end of the comment group or at the start of
+// another note in the same comment group, whichever comes first.
+fn (r Ref[Reader]) readNotes(comments []Ref[ast.CommentGroup]) {
+	for _, group := range comments {
+		i := -1 // comment index of most recent note start, valid if >= 0
+		list := group.list
+		for j, c := range list {
+			if noteCommentRx.matchString(c.text) {
+				if i >= 0 {
+					r.readNote(list[i:j])
+				}
+				i = j
+			}
+		}
+		if i >= 0 {
+			r.readNote(list[i:])
+		}
+	}
+}
+
+// readFile adds the AST for a source file to the reader.
+fn (r Ref[Reader]) readFile(src Ref[ast.File]) {
+	// add package documentation
+	if src.doc != nil {
+		r.readDoc(src.doc)
+		if r.mode&preserveAST == 0 {
+			src.doc = nil // doc consumed - remove from AST
+		}
+	}
+
+	// add all declarations but for functions which are processed in a separate pass
+	for _, decl := range src.decls {
+		switch d := decl.(type) {
+		case Ref[ast.GenDecl]:
+			switch d.tok {
+			case token.IMPORT:
+				// imports are handled individually
+				for _, spec := range d.specs {
+					if s, ok := spec.(Ref[ast.ImportSpec]); ok {
+						if import_, err := strconvUnquote(s.path.value); err == nil {
+							r.imports[import_] = 1
+							var name string
+							if s.name != nil {
+								name = s.name.name
+								if name == "." {
+									r.hasDotImp = true
+								}
+							}
+							if name != "." {
+								if name == "" {
+									name = assumedPackageName(import_)
+								}
+								old, ok := r.importByName[name]
+								if !ok {
+									r.importByName[name] = import_
+								} else if old != import_ && old != "" {
+									r.importByName[name] = "" // ambiguous
+								}
+							}
+						}
+					}
+				}
+			case token.CONST, token.VAR:
+				// constants and variables are always handled as a group
+				r.readValue(d)
+			case token.TYPE:
+				// types are handled individually
+				if len(d.specs) == 1 && !d.lparen.isValid() {
+					// common case: single declaration w/o parentheses
+					// (if a single declaration is parenthesized,
+					// create a new fake declaration below, so that
+					// go/doc type declarations always appear w/o
+					// parentheses)
+					if s, ok := d.specs[0].(Ref[ast.TypeSpec]); ok {
+						r.readType(d, s)
+					}
+					break
+				}
+				for _, spec := range d.specs {
+					if s, ok := spec.(Ref[ast.TypeSpec]); ok {
+						// use an individual (possibly fake) declaration
+						// for each type; this also ensures that each type
+						// gets to (re-)use the declaration documentation
+						// if there's none associated with the spec itself
+						fake := Ref(ast.GenDecl(
+							doc: d.doc,
+							// don't use the existing TokPos because it
+							// will lead to the wrong selection range for
+							// the fake declaration if there are more
+							// than one type in the group (this affects
+							// src/cmd/godoc/godoc.go's posLink_urlFunc)
+							tokPos: s.pos(),
+							tok:    token.TYPE,
+							specs:  [s],
+						))
+						r.readType(fake, s)
+					}
+				}
+			}
+		}
+	}
+
+	// collect MARKER(...): annotations
+	r.readNotes(src.comments)
+	if r.mode&preserveAST == 0 {
+		src.comments = nil // consumed unassociated comments - remove from AST
+	}
+}
+
+fn (r Ref[Reader]) readPackage(pkg Ref[ast.Package], mode Mode) {
+	// initialize reader
+	r.filenames = make([]string, len(pkg.files))
+	r.imports = make(map[string]int)
+	r.mode = mode
+	r.types = make(map[string]Ref[NamedType])
+	r.funcs = make(MethodSet)
+	r.notes = make(map[string][]Ref[Note])
+	r.importByName = make(map[string]string)
+
+	// sort package files before reading them so that the
+	// result does not depend on map iteration order
+	i := 0
+	for filename := range pkg.files {
+		r.filenames[i] = filename
+		i++
+	}
+	slices.sort(r.filenames)
+
+	// process files in sorted order
+	for _, filename := range r.filenames {
+		f := pkg.files[filename]
+		if mode&allDecls == 0 {
+			r.fileExports(f)
+		}
+		r.readFile(f)
+	}
+
+	for name, path := range r.importByName {
+		if path == "" {
+			delete(r.importByName, name)
+		}
+	}
+
+	// process functions now that we have better type information
+	for _, f := range pkg.files {
+		for _, decl := range f.decls {
+			if d, ok := decl.(Ref[ast.FuncDecl]); ok {
+				r.readFunc(d)
+			}
+		}
+	}
+}
+
+// ----------------------------------------------------------------------------
+// Types
+
+fn customizeRecv(f Ref[Func], recvTypeName string, embeddedIsPtr bool, level int) Ref[Func] {
+	if f == nil || f.decl == nil || f.decl.recv == nil || len(f.decl.recv.list) != 1 {
+		return f // shouldn't happen, but be safe
+	}
+
+	// copy existing receiver field and set new type
+	newField := Ref[ast.Field](f.decl.recv.list[0].get())
+	origPos := newField.Type.pos()
+	_, origRecvIsPtr := newField.Type.(Ref[ast.StarExpr])
+	newIdent := Ref(ast.Ident(namePos: origPos, name: recvTypeName))
+	var typ ast.Expr = newIdent
+	if !embeddedIsPtr && origRecvIsPtr {
+		newIdent.namePos++ // '*' is one character
+		typ = Ref(ast.StarExpr(star: origPos, x: newIdent))
+	}
+	newField.Type = typ
+
+	// copy existing receiver field list and set new receiver field
+	newFieldList := Ref[ast.FieldList](f.decl.recv.get())
+	newFieldList.list = [newField]
+
+	// copy existing function declaration and set new receiver field list
+	newFuncDecl := Ref[ast.FuncDecl](f.decl.get())
+	newFuncDecl.recv = newFieldList
+
+	// copy existing function documentation and set new declaration
+	newF := Ref[Func](f.get())
+	newF.decl = newFuncDecl
+	newF.recv = recvString(typ)
+	// the Orig field never changes
+	newF.level = level
+
+	return newF
+}
+
+// collectEmbeddedMethods collects the embedded methods of typ in mset.
+fn (r Ref[Reader]) collectEmbeddedMethods(mset MethodSet, typ Ref[NamedType], recvTypeName string, embeddedIsPtr bool, level int, visited EmbeddedSet) {
+	visited[typ] = true
+	for embedded, isPtr := range typ.embedded {
+		// Once an embedded type is embedded as a pointer type
+		// all embedded types in those types are treated like
+		// pointer types for the purpose of the receiver type
+		// computation; i.e., embeddedIsPtr is sticky for this
+		// embedding hierarchy.
+		thisEmbeddedIsPtr := embeddedIsPtr || isPtr
+		for _, m := range embedded.methods {
+			// only top-level methods are embedded
+			if m.level == 0 {
+				mset.add(customizeRecv(m, recvTypeName, thisEmbeddedIsPtr, level))
+			}
+		}
+		if !visited[embedded] {
+			r.collectEmbeddedMethods(mset, embedded, recvTypeName, thisEmbeddedIsPtr, level+1, visited)
+		}
+	}
+	delete(visited, typ)
+}
+
+// computeMethodSets determines the actual method sets for each type encountered.
+fn (r Ref[Reader]) computeMethodSets() {
+	for _, t := range r.types {
+		// collect embedded methods for t
+		if t.isStruct {
+			// struct
+			r.collectEmbeddedMethods(t.methods, t, t.name, false, 1, make(EmbeddedSet))
+		} else {
+			// interface
+			// TODO(gri) fix this
+		}
+	}
+
+	// For any predeclared names that are declared locally, don't treat them as
+	// exported fields anymore.
+	for predecl := range r.shadowedPredecl {
+		for _, ityp := range r.fixmap[predecl] {
+			removeAnonymousField(predecl, ityp)
+		}
+	}
+}
+
+// cleanupTypes removes the association of functions and methods with
+// types that have no declaration. Instead, these functions and methods
+// are shown at the package level. It also removes types with missing
+// declarations or which are not visible.
+fn (r Ref[Reader]) cleanupTypes() {
+	for _, t := range r.types {
+		visible := r.isVisible(t.name)
+		predeclared := predeclaredTypes[t.name]
+
+		if t.decl == nil && (predeclared || visible && (t.isEmbedded || r.hasDotImp)) {
+			// t.name is a predeclared type (and was not redeclared in this package),
+			// or it was embedded somewhere but its declaration is missing (because
+			// the AST is incomplete), or we have a dot-import (and all bets are off):
+			// move any associated values, funcs, and methods back to the top-level so
+			// that they are not lost.
+			// 1) move values
+			r.values = append(r.values, t.values...)
+			// 2) move factory functions
+			for name, f := range t.funcs {
+				// in a correct AST, package-level function names
+				// are all different - no need to check for conflicts
+				r.funcs[name] = f
+			}
+			// 3) move methods
+			if !predeclared {
+				for name, m := range t.methods {
+					// don't overwrite functions with the same name - drop them
+					if _, found := r.funcs[name]; !found {
+						r.funcs[name] = m
+					}
+				}
+			}
+		}
+		// remove types w/o declaration or which are not visible
+		if t.decl == nil || !visible {
+			delete(r.types, t.name)
+		}
+	}
+}
+
+// ----------------------------------------------------------------------------
+// Sorting
+
+fn sortedKeys(m map[string]int) []string {
+	list := make([]string, len(m))
+	i := 0
+	for key := range m {
+		list[i] = key
+		i++
+	}
+	slices.sort(list)
+	return list
+}
+
+// sortingName returns the name to use when sorting d into place.
+fn sortingName(d Ref[ast.GenDecl]) string {
+	if len(d.specs) == 1 {
+		if s, ok := d.specs[0].(Ref[ast.ValueSpec]); ok {
+			return s.names[0].name
+		}
+	}
+	return ""
+}
+
+fn sortedValues(m []Ref[Value], tok token.Token) []Ref[Value] {
+	list := make([]Ref[Value], len(m)) // big enough in any case
+	i := 0
+	for _, val := range m {
+		if val.decl.tok == tok {
+			list[i] = val
+			i++
+		}
+	}
+	list = list[0:i]
+
+	slices.sortFunc(list, fn(a, b Ref[Value]) int {
+		r := strings.compare(sortingName(a.decl), sortingName(b.decl))
+		if r != 0 {
+			return r
+		}
+		return cmp.compare(a.order, b.order)
+	})
+
+	return list
+}
+
+fn sortedTypes(m map[string]Ref[NamedType], allMethods bool) []Ref[Type] {
+	list := make([]Ref[Type], len(m))
+	i := 0
+	for _, t := range m {
+		list[i] = Ref(Type(
+			doc:     t.doc,
+			name:    t.name,
+			decl:    t.decl,
+			consts:  sortedValues(t.values, token.CONST),
+			vars:    sortedValues(t.values, token.VAR),
+			funcs:   sortedFuncs(t.funcs, true),
+			methods: sortedFuncs(t.methods, allMethods),
+		))
+		i++
+	}
+
+	slices.sortFunc(list, fn(a, b Ref[Type]) int {
+		return strings.compare(a.name, b.name)
+	})
+
+	return list
+}
+
+fn removeStar(s string) string {
+	if len(s) > 0 && s[0] == '*' {
+		return s[1:]
+	}
+	return s
+}
+
+fn sortedFuncs(m MethodSet, allMethods bool) []Ref[Func] {
+	list := make([]Ref[Func], len(m))
+	i := 0
+	for _, m := range m {
+		// determine which methods to include
+		switch {
+		case m.decl == nil:
+			// exclude conflict entry
+		case allMethods, m.level == 0, !token.isExported(removeStar(m.orig)):
+			// forced inclusion, method not embedded, or method
+			// embedded but original receiver type not exported
+			list[i] = m
+			i++
+		}
+	}
+	list = list[0:i]
+	slices.sortFunc(list, fn(a, b Ref[Func]) int {
+		return strings.compare(a.name, b.name)
+	})
+	return list
+}
+
+// noteBodies returns a list of note body strings given a list of notes.
+// This is only used to populate the deprecated Package.Bugs field.
+fn noteBodies(notes []Ref[Note]) []string {
+	var list []string
+	for _, n := range notes {
+		list = append(list, n.body)
+	}
+	return list
+}
+
+// ----------------------------------------------------------------------------
+// Predeclared identifiers
+
+// IsPredeclared reports whether s is a predeclared identifier.
+pub fn isPredeclared(s string) bool {
+	return predeclaredTypes[s] || predeclaredFuncs[s] || predeclaredConstants[s]
+}
+
+var predeclaredTypes = {
+	"any":        true,
+	"bool":       true,
+	"byte":       true,
+	"comparable": true,
+	"complex64":  true,
+	"complex128": true,
+	"error":      true,
+	"float32":    true,
+	"float64":    true,
+	"int":        true,
+	"int8":       true,
+	"int16":      true,
+	"int32":      true,
+	"int64":      true,
+	"rune":       true,
+	"string":     true,
+	"uint":       true,
+	"uint8":      true,
+	"uint16":     true,
+	"uint32":     true,
+	"uint64":     true,
+	"uintptr":    true,
+}
+
+var predeclaredFuncs = {
+	"append":  true,
+	"cap":     true,
+	"clear":   true,
+	"close":   true,
+	"complex": true,
+	"copy":    true,
+	"delete":  true,
+	"imag":    true,
+	"len":     true,
+	"make":    true,
+	"max":     true,
+	"min":     true,
+	"new":     true,
+	"panic":   true,
+	"print":   true,
+	"println": true,
+	"real":    true,
+	"recover": true,
+}
+
+var predeclaredConstants = {
+	"false": true,
+	"iota":  true,
+	"nil":   true,
+	"true":  true,
+}
+
+// assumedPackageName returns the assumed package name
+// for a given import path. This is a copy of
+// golang.org/x/tools/internal/imports.ImportPathToAssumedName.
+fn assumedPackageName(importPath string) string {
+	notIdentifier := fn(ch rune) bool {
+		return !('a' <= ch && ch <= 'z' || 'A' <= ch && ch <= 'Z' ||
+			'0' <= ch && ch <= '9' ||
+			ch == '_' ||
+			ch >= utf8.runeSelf && (unicode.isLetter(ch) || unicode.isDigit(ch)))
+	}
+
+	base := path.base(importPath)
+	if strings.hasPrefix(base, "v") {
+		if _, err := strconvAtoi(base[1:]); err == nil {
+			dir := path.dir(importPath)
+			if dir != "." {
+				base = path.base(dir)
+			}
+		}
+	}
+	base = strings.trimPrefix(base, "go-")
+	if i := stringsIndexFunc(base, notIdentifier); i >= 0 {
+		base = base[:i]
+	}
+	return base
+}

@@ -132,10 +132,11 @@ type portFile struct {
 }
 
 type porter struct {
-	pkg   *types2.Package
-	info  *types2.Info
-	files []*portFile
-	notes []string
+	closers map[int]int // ] insertions of pointer types, by offset
+	pkg     *types2.Package
+	info    *types2.Info
+	files   []*portFile
+	notes   []string
 
 	renamed    map[types2.Object]string   // objects whose names change
 	pub        map[string]bool            // new names of pub package-level objects
@@ -476,10 +477,44 @@ func (p *porter) planRenames() {
 	}
 }
 
+// planIfaceMethods renames the unexported methods of exported interfaces
+// (which Gloss exports) whose exported name a field or another method of
+// the package already has: go/doc/comment's Text.text is text_, as
+// Link has a field Text.
+func (p *porter) planIfaceMethods() {
+	exported := map[string]bool{} // exported fields and methods, by Go name
+	for _, obj := range p.info.Defs {
+		switch obj := obj.(type) {
+		case *types2.Var:
+			if obj.IsField() && obj.Exported() {
+				exported[obj.Name()] = true
+			}
+		case *types2.Func:
+			if obj.Exported() && obj.Signature().Recv() != nil {
+				exported[obj.Name()] = true
+			}
+		}
+	}
+	for name := range p.ifaceMeths {
+		if !exported[syntax.ExportedName(name)] {
+			continue
+		}
+		c := name + "_"
+		for _, obj := range p.info.Defs {
+			if fn, ok := obj.(*types2.Func); ok && fn.Name() == name && fn.Signature().Recv() != nil {
+				p.renamed[fn] = c
+			}
+		}
+		delete(p.ifaceMeths, name)
+		p.ifaceMeths[c] = true
+	}
+}
+
 // planTypeParams renames the type parameters named like a package-level
 // type's new name (coder is Coder): in a receiver, a type's name would
 // declare methods of that instantiation only.
 func (p *porter) planTypeParams() {
+	p.planIfaceMethods()
 	types := map[string]bool{}
 	scope := p.pkg.Scope()
 	for _, name := range scope.Names() {
@@ -644,6 +679,7 @@ func dropBuildConstraints(src []byte) []byte {
 // values.
 func (p *porter) renamePass(f *portFile) ([]byte, error) {
 	p.needSys = false
+	p.closers = map[int]int{}
 	x := newFixer(f.src)
 	p.exportedIfaces = map[*syntax.InterfaceType]bool{}
 	for _, d := range f.ast.DeclList {
@@ -835,6 +871,10 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 		x.replace(e.start, e.end, e.text)
 	}
 	p.late = nil
+	for o, n := range p.closers {
+		x.replace(o, o, strings.Repeat("]", n))
+	}
+	p.closers = map[int]int{}
 	p.forwardMethods(x, f)
 	if p.needSys && !importsPath(f.ast, "gloss/sys") {
 		o := x.lineEnd(x.off(f.ast.PkgName.Pos())) + 1
@@ -1994,22 +2034,16 @@ func (p *porter) operation(x *fixer, n *syntax.Operation) {
 	switch {
 	case n.Op == syntax.Mul && n.Y == nil:
 		if tv, ok := p.info.Types[n]; ok && tv.IsType() {
-			// **T is Ref[Ref[T]]: the closing brackets go in one
-			// insertion (equal insertions at one offset are one).
-			depth := 0
-			for m := n; ; {
-				start := x.off(m.Pos())
-				x.replace(start, start+1, "Ref[")
-				depth++
-				inner, ok := syntax.Unparen(m.X).(*syntax.Operation)
-				if !ok || inner.Op != syntax.Mul || inner.Y != nil {
-					break
-				}
-				p.handled[inner] = true
-				m = inner
+			// *T is Ref[T]. The closing brackets are counted per offset
+			// (**T, *[]*T end at one offset; equal insertions there
+			// would be one), and inserted at the end.
+			if p.handled[n] {
+				return // a type shared by several fields
 			}
-			e := x.end(n.X)
-			x.replace(e, e, strings.Repeat("]", depth))
+			p.handled[n] = true
+			start := x.off(n.Pos())
+			x.replace(start, start+1, "Ref[")
+			p.closers[x.end(n.X)]++
 		} else if p.derefIndex[n] {
 			// (*p)[i] of a pointer to an array is p[i].
 			start := x.off(n.Pos())

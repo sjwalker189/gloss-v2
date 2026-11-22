@@ -210,6 +210,7 @@ Ports go bottom up, each wave using only the ones before it.
 | `text/template/parse` | done: as Go's, but a complex constant's `NumberNode` holds `real` and `imag` parts (Gloss has no complex numbers); the same trees and errors as Go's |
 | `text/template` | done: as Go's; complex constants become Go values through `gloss/sys`; executes like Go's on differential tests |
 | `html/template` | done: as Go's; escapes like Go's in every context on differential tests |
+| `go/token`, `go/scanner`, `go/ast`, `go/parser`, `go/printer`, `go/format`, `go/constant`, `go/doc`, `go/doc/comment`, `go/version`, `go/build/constraint` | done: as Go's; `format.source` formats Go's own sources exactly as Go's does; the rest identical on differential tests |
 | `path/filepath`, `expvar` | done: as Go's; identical to Go on differential tests |
 | `log/slog`, `log/slog/internal`, `log/slog/internal/buffer` | done: as Go's; the text and JSON handlers write what Go's do |
 | `encoding/xml` | done: as Go's; marshals, unmarshals and tokenizes like Go's |

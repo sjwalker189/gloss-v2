@@ -1,0 +1,177 @@
+// Copyright 2011 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// This file implements NewPackage.
+
+package ast
+
+import (
+	"fmt"
+	"go/scanner"
+	"go/token"
+)
+
+type PkgBuilder struct {
+	fset   Ref[token.FileSet]
+	errors scanner.ErrorList
+}
+
+fn (p Ref[PkgBuilder]) error(pos token.Pos, msg string) {
+	p.errors.add(p.fset.position(pos), msg)
+}
+
+fn (p Ref[PkgBuilder]) errorf(pos token.Pos, format string, args ...any) {
+	p.error(pos, fmt.sprintf(format, args...))
+}
+
+fn (p Ref[PkgBuilder]) declare(scope, altScope Ref[Scope], obj Ref[Object]) {
+	alt := scope.insert(obj)
+	if alt == nil && altScope != nil {
+		// see if there is a conflicting declaration in altScope
+		alt = altScope.lookup(obj.name)
+	}
+	if alt != nil {
+		prevDecl := ""
+		if pos := alt.pos(); pos.isValid() {
+			prevDecl = fmt.sprintf("\n\tprevious declaration at %s", p.fset.position(pos))
+		}
+		p.error(obj.pos(), fmt.sprintf("%s redeclared in this block%s", obj.name, prevDecl))
+	}
+}
+
+fn resolve(scope Ref[Scope], ident Ref[Ident]) bool {
+	scope_ := scope
+	for ; scope_ != nil; scope_ = scope_.outer {
+		if obj := scope_.lookup(ident.name); obj != nil {
+			ident.obj = obj
+			return true
+		}
+	}
+	return false
+}
+
+// An Importer resolves import paths to package Objects.
+// The imports map records the packages already imported,
+// indexed by package id (canonical import path).
+// An Importer must determine the canonical import path and
+// check the map to see if it is already present in the imports map.
+// If so, the Importer can return the map entry. Otherwise, the
+// Importer should load the package data for the given path into
+// a new *[Object] (pkg), record pkg in the imports map, and then
+// return pkg.
+//
+// Deprecated: use the type checker [go/types] instead; see [Object].
+pub type Importer fn(imports map[string]Ref[Object], path string) (pkg Ref[Object], err error)
+
+// NewPackage creates a new [Package] node from a set of [File] nodes. It resolves
+// unresolved identifiers across files and updates each file's Unresolved list
+// accordingly. If a non-nil importer and universe scope are provided, they are
+// used to resolve identifiers not declared in any of the package files. Any
+// remaining unresolved identifiers are reported as undeclared. If the files
+// belong to different packages, one package name is selected and files with
+// different package names are reported and then ignored.
+// The result is a package node and a [scanner.ErrorList] if there were errors.
+//
+// Deprecated: use the type checker [go/types] instead; see [Object].
+pub fn newPackage(fset Ref[token.FileSet], files map[string]Ref[File], importer Importer, universe Ref[Scope]) (Ref[Package], error) {
+	var p PkgBuilder
+	p.fset = fset
+
+	// complete package scope
+	pkgName := ""
+	pkgScope := newScope(universe)
+	for _, file := range files {
+		// package names must match
+		switch name := file.name.name; {
+		case pkgName == "":
+			pkgName = name
+		case name != pkgName:
+			p.errorf(file.Package, "package %s; expected %s", name, pkgName)
+			continue // ignore this file
+		}
+
+		// collect top-level file objects in package scope
+		for _, obj := range file.scope.objects {
+			p.declare(pkgScope, nil, obj)
+		}
+	}
+
+	// package global mapping of imported package ids to package objects
+	imports := make(map[string]Ref[Object])
+
+	// complete file scopes with imports and resolve identifiers
+	for _, file := range files {
+		// ignore file if it belongs to a different package
+		// (error has already been reported)
+		if file.name.name != pkgName {
+			continue
+		}
+
+		// build file scope by processing all imports
+		importErrors := false
+		fileScope := newScope(pkgScope)
+		for _, spec := range file.imports {
+			if importer == nil {
+				importErrors = true
+				continue
+			}
+			path, _ := strconvUnquote(spec.path.value)
+			pkg, err := importer(imports, path)
+			if err != nil {
+				p.errorf(spec.path.pos(), "could not import %s (%s)", path, err)
+				importErrors = true
+				continue
+			}
+			// TODO(gri) If a local package name != "." is provided,
+			// global identifier resolution could proceed even if the
+			// import failed. Consider adjusting the logic here a bit.
+
+			// local name overrides imported package name
+			name := pkg.name
+			if spec.name != nil {
+				name = spec.name.name
+			}
+
+			// add import to file scope
+			if name == "." {
+				// merge imported scope with file scope
+				for _, obj := range pkg.data.(Ref[Scope]).objects {
+					p.declare(fileScope, pkgScope, obj)
+				}
+			} else if name != "_" {
+				// declare imported package object in file scope
+				// (do not re-use pkg in the file scope but create
+				// a new object instead; the Decl field is different
+				// for different files)
+				obj := newObj(Pkg, name)
+				obj.decl = spec
+				obj.data = pkg.data
+				p.declare(fileScope, pkgScope, obj)
+			}
+		}
+
+		// resolve identifiers
+		if importErrors {
+			// don't use the universe scope without correct imports
+			// (objects in the universe may be shadowed by imports;
+			// with missing imports, identifiers might get resolved
+			// incorrectly to universe objects)
+			pkgScope.outer = nil
+		}
+		i := 0
+		for _, ident := range file.unresolved {
+			if !resolve(fileScope, ident) {
+				p.errorf(ident.pos(), "undeclared name: %s", ident.name)
+				file.unresolved[i] = ident
+				i++
+			}
+
+		}
+		file.unresolved = file.unresolved[0:i]
+		pkgScope.outer = universe // reset universe scope
+	}
+
+	p.errors.sort()
+	return Ref(Package(pkgName, pkgScope, imports, files)), p.errors.err()
+}

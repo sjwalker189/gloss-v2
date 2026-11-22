@@ -1,0 +1,734 @@
+// Copyright 2011 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Extract example functions from file ASTs.
+
+package doc
+
+import (
+	"cmp"
+	"go/ast"
+	"go/token"
+	"internal/lazyregexp"
+	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// An Example represents an example function found in a test source file.
+pub type Example struct {
+	pub name        string // name of the item being exemplified (including optional suffix)
+	pub suffix      string // example suffix, without leading '_' (only populated by NewFromFiles)
+	pub doc         string // example function doc string
+	pub code        ast.Node
+	pub play        Ref[ast.File] // a whole program version of the example
+	pub comments    []Ref[ast.CommentGroup]
+	pub output      string // expected output
+	pub unordered   bool
+	pub emptyOutput bool // expect empty output
+	pub order       int  // original source code order
+}
+
+// Examples returns the examples found in testFiles, sorted by Name field.
+// The Order fields record the order in which the examples were encountered.
+// The Suffix field is not populated when Examples is called directly, it is
+// only populated by [NewFromFiles] for examples it finds in _test.go files.
+//
+// Playable Examples must be in a package whose name ends in "_test".
+// An Example is "playable" (the Play field is non-nil) in either of these
+// circumstances:
+//   - The example function is self-contained: the function references only
+//     identifiers from other packages (or predeclared identifiers, such as
+//     "int") and the test file does not include a dot import.
+//   - The entire test file is the example: the file contains exactly one
+//     example function, zero test, fuzz test, or benchmark function, and at
+//     least one top-level function, type, variable, or constant declaration
+//     other than the example function.
+pub fn examples(testFiles ...Ref[ast.File]) []Ref[Example] {
+	var list []Ref[Example]
+	for _, file := range testFiles {
+		hasTests := false // file contains tests, fuzz test, or benchmarks
+		numDecl := 0      // number of non-import declarations in the file
+		var flist []Ref[Example]
+		for _, decl := range file.decls {
+			if g, ok := decl.(Ref[ast.GenDecl]); ok && g.tok != token.IMPORT {
+				numDecl++
+				continue
+			}
+			f, ok := decl.(Ref[ast.FuncDecl])
+			if !ok || f.recv != nil {
+				continue
+			}
+			numDecl++
+			name := f.name.name
+			if isTest(name, "Test") || isTest(name, "Benchmark") || isTest(name, "Fuzz") {
+				hasTests = true
+				continue
+			}
+			if !isTest(name, "Example") {
+				continue
+			}
+			if params := f.Type.params; len(params.list) != 0 {
+				continue // function has params; not a valid example
+			}
+			if results := f.Type.results; results != nil && len(results.list) != 0 {
+				continue // function has results; not a valid example
+			}
+			if f.body == nil { // ast.File.Body nil dereference (see issue 28044)
+				continue
+			}
+			var doc string
+			if f.doc != nil {
+				doc = f.doc.text()
+			}
+			output, unordered, hasOutput := exampleOutput(f.body, file.comments)
+			flist = append(flist, Ref(Example(
+				name:        name[len("Example"):],
+				doc:         doc,
+				code:        f.body,
+				play:        playExample(file, f),
+				comments:    file.comments,
+				output:      output,
+				unordered:   unordered,
+				emptyOutput: output == "" && hasOutput,
+				order:       len(flist),
+			)))
+		}
+		if !hasTests && numDecl > 1 && len(flist) == 1 {
+			// If this file only has one example function, some
+			// other top-level declarations, and no tests or
+			// benchmarks, use the whole file as the example.
+			flist[0].code = file
+			flist[0].play = playExampleFile(file)
+		}
+		list = append(list, flist...)
+	}
+	// sort by name
+	slices.sortFunc(list, fn(a, b Ref[Example]) int {
+		return cmp.compare(a.name, b.name)
+	})
+	return list
+}
+
+var outputPrefix = lazyregexp.new(`(?i)^[[:space:]]*(unordered )?output:`)
+
+// Extracts the expected output and whether there was a valid output comment.
+fn exampleOutput(b Ref[ast.BlockStmt], comments []Ref[ast.CommentGroup]) (output string, unordered, ok bool) {
+	if _, last := lastComment(b, comments); last != nil {
+		// test that it begins with the correct prefix
+		text := last.text()
+		if loc := outputPrefix.findStringSubmatchIndex(text); loc != nil {
+			if loc[2] != -1 {
+				unordered = true
+			}
+			text = text[loc[1]:]
+			// Strip zero or more spaces followed by \n or a single space.
+			text = strings.trimLeft(text, " ")
+			if len(text) > 0 && text[0] == '\n' {
+				text = text[1:]
+			}
+			return text, unordered, true
+		}
+	}
+	return "", false, false // no suitable comment found
+}
+
+// isTest tells whether name looks like a test, example, fuzz test, or
+// benchmark. It is a Test (say) if there is a character after Test that is not
+// a lower-case letter. (We don't want Testiness.)
+fn isTest(name, prefix string) bool {
+	if !strings.hasPrefix(name, prefix) {
+		return false
+	}
+	if len(name) == len(prefix) { // "Test" is ok
+		return true
+	}
+	rune, _ := utf8.decodeRuneInString(name[len(prefix):])
+	return !unicode.isLower(rune)
+}
+
+// playExample synthesizes a new *ast.File based on the provided
+// file with the provided function body as the body of main.
+fn playExample(file Ref[ast.File], f Ref[ast.FuncDecl]) Ref[ast.File] {
+	body := f.body
+
+	if !strings.hasSuffix(file.name.name, "_test") {
+		// We don't support examples that are part of the
+		// greater package (yet).
+		return nil
+	}
+
+	// Collect top-level declarations in the file.
+	topDecls := make(map[Ref[ast.Object]]ast.Decl)
+	typMethods := make(map[string][]ast.Decl)
+
+	for _, decl := range file.decls {
+		switch d := decl.(type) {
+		case Ref[ast.FuncDecl]:
+			if d.recv == nil {
+				topDecls[d.name.obj] = d
+			} else {
+				if len(d.recv.list) == 1 {
+					t := d.recv.list[0].Type
+					tname, _ := baseTypeName(t)
+					typMethods[tname] = append(typMethods[tname], d)
+				}
+			}
+		case Ref[ast.GenDecl]:
+			for _, spec := range d.specs {
+				switch s := spec.(type) {
+				case Ref[ast.TypeSpec]:
+					topDecls[s.name.obj] = d
+				case Ref[ast.ValueSpec]:
+					for _, name := range s.names {
+						topDecls[name.obj] = d
+					}
+				}
+			}
+		}
+	}
+
+	// Find unresolved identifiers and uses of top-level declarations.
+	depDecls, unresolved := findDeclsAndUnresolved(body, topDecls, typMethods)
+
+	// Use unresolved identifiers to determine the imports used by this
+	// example. The heuristic assumes package names match base import
+	// paths for imports w/o renames (should be good enough most of the time).
+	var namedImports []ast.Spec
+	var blankImports []ast.Spec // _ imports
+
+	// To preserve the blank lines between groups of imports, find the
+	// start position of each group, and assign that position to all
+	// imports from that group.
+	groupStarts := findImportGroupStarts(file.imports)
+	groupStart := fn(s Ref[ast.ImportSpec]) token.Pos {
+		for i, start := range groupStarts {
+			if s.path.valuePos < start {
+				return groupStarts[i-1]
+			}
+		}
+		return groupStarts[len(groupStarts)-1]
+	}
+
+	for _, s := range file.imports {
+		p, err := strconvUnquote(s.path.value)
+		if err != nil {
+			continue
+		}
+		if p == "syscall/js" {
+			// We don't support examples that import syscall/js,
+			// because the package syscall/js is not available in the playground.
+			return nil
+		}
+		n := assumedPackageName(p)
+		if s.name != nil {
+			n = s.name.name
+			switch n {
+			case "_":
+				blankImports = append(blankImports, s)
+				continue
+			case ".":
+				// We can't resolve dot imports (yet).
+				return nil
+			}
+		}
+		if unresolved[n] {
+			// Copy the spec and its path to avoid modifying the original.
+			spec := Ref[ast.ImportSpec](s.get())
+			path := Ref[ast.BasicLit](s.path.get())
+			spec.path = path
+			updateBasicLitPos(spec.path, groupStart(spec))
+			namedImports = append(namedImports, spec)
+			delete(unresolved, n)
+		}
+	}
+
+	// Remove predeclared identifiers from unresolved list.
+	for n := range unresolved {
+		if predeclaredTypes[n] || predeclaredConstants[n] || predeclaredFuncs[n] {
+			delete(unresolved, n)
+		}
+	}
+
+	// If there are other unresolved identifiers, give up because this
+	// synthesized file is not going to build.
+	if len(unresolved) > 0 {
+		return nil
+	}
+
+	// Include documentation belonging to blank imports.
+	var comments []Ref[ast.CommentGroup]
+	for _, s := range blankImports {
+		if c := s.(Ref[ast.ImportSpec]).doc; c != nil {
+			comments = append(comments, c)
+		}
+	}
+
+	// Include comments that are inside the function body.
+	for _, c := range file.comments {
+		if body.pos() <= c.pos() && c.end() <= body.end() {
+			comments = append(comments, c)
+		}
+	}
+
+	// Strip the "Output:" or "Unordered output:" comment and adjust body
+	// end position.
+	body, comments = stripOutputComment(body, comments)
+
+	// Include documentation belonging to dependent declarations.
+	for _, d := range depDecls {
+		switch d := d.(type) {
+		case Ref[ast.GenDecl]:
+			if d.doc != nil {
+				comments = append(comments, d.doc)
+			}
+		case Ref[ast.FuncDecl]:
+			if d.doc != nil {
+				comments = append(comments, d.doc)
+			}
+		}
+	}
+
+	// Synthesize import declaration.
+	importDecl := Ref(ast.GenDecl(
+		tok:    token.IMPORT,
+		lparen: 1, // Need non-zero Lparen and Rparen so that printer
+		rparen: 1, // treats this as a factored import.
+	))
+	importDecl.specs = append(namedImports, blankImports...)
+
+	// Synthesize main function.
+	funcDecl := Ref(ast.FuncDecl(
+		name: ast.newIdent("main"),
+		Type: f.Type,
+		body: body,
+	))
+
+	decls := make([]ast.Decl, 0, 2+len(depDecls))
+	decls = append(decls, importDecl)
+	decls = append(decls, depDecls...)
+	decls = append(decls, funcDecl)
+
+	slices.sortFunc(decls, fn(a, b ast.Decl) int {
+		return cmp.compare(a.pos(), b.pos())
+	})
+	slices.sortFunc(comments, fn(a, b Ref[ast.CommentGroup]) int {
+		return cmp.compare(a.pos(), b.pos())
+	})
+
+	// Synthesize file.
+	return Ref(ast.File(
+		name:     ast.newIdent("main"),
+		decls:    decls,
+		comments: comments,
+	))
+}
+
+// findDeclsAndUnresolved returns all the top-level declarations mentioned in
+// the body, and a set of unresolved symbols (those that appear in the body but
+// have no declaration in the program).
+//
+// topDecls maps objects to the top-level declaration declaring them (not
+// necessarily obj.Decl, as obj.Decl will be a Spec for GenDecls, but
+// topDecls[obj] will be the GenDecl itself).
+fn findDeclsAndUnresolved(body ast.Node, topDecls map[Ref[ast.Object]]ast.Decl, typMethods map[string][]ast.Decl) ([]ast.Decl, map[string]bool) {
+	// This function recursively finds every top-level declaration used
+	// transitively by the body, populating usedDecls and usedObjs. Then it
+	// trims down the declarations to include only the symbols actually
+	// referenced by the body.
+
+	unresolved := make(map[string]bool)
+	var depDecls []ast.Decl
+	usedDecls := make(map[ast.Decl]bool)   // set of top-level decls reachable from the body
+	usedObjs := make(map[Ref[ast.Object]]bool) // set of objects reachable from the body (each declared by a usedDecl)
+
+	var inspectFunc fn(ast.Node) bool
+	inspectFunc = fn(n ast.Node) bool {
+		switch e := n.(type) {
+		case Ref[ast.Ident]:
+			if e.obj == nil && e.name != "_" {
+				unresolved[e.name] = true
+			} else if d := topDecls[e.obj]; d != nil {
+
+				usedObjs[e.obj] = true
+				if !usedDecls[d] {
+					usedDecls[d] = true
+					depDecls = append(depDecls, d)
+				}
+			}
+			return true
+		case Ref[ast.SelectorExpr]:
+			// For selector expressions, only inspect the left hand side.
+			// (For an expression like fmt.Println, only add "fmt" to the
+			// set of unresolved names, not "Println".)
+			ast.inspect(e.x, inspectFunc)
+			return false
+		case Ref[ast.KeyValueExpr]:
+			// For key value expressions, only inspect the value
+			// as the key should be resolved by the type of the
+			// composite literal.
+			ast.inspect(e.value, inspectFunc)
+			return false
+		}
+		return true
+	}
+
+	inspectFieldList := fn(fl Ref[ast.FieldList]) {
+		if fl != nil {
+			for _, f := range fl.list {
+				ast.inspect(f.Type, inspectFunc)
+			}
+		}
+	}
+
+	// Find the decls immediately referenced by body.
+	ast.inspect(body, inspectFunc)
+	// Now loop over them, adding to the list when we find a new decl that the
+	// body depends on. Keep going until we don't find anything new.
+	for i := 0; i < len(depDecls); i++ {
+		switch d := depDecls[i].(type) {
+		case Ref[ast.FuncDecl]:
+			// Inspect type parameters.
+			inspectFieldList(d.Type.typeParams)
+			// Inspect types of parameters and results. See #28492.
+			inspectFieldList(d.Type.params)
+			inspectFieldList(d.Type.results)
+
+			// Functions might not have a body. See #42706.
+			if d.body != nil {
+				ast.inspect(d.body, inspectFunc)
+			}
+		case Ref[ast.GenDecl]:
+			for _, spec := range d.specs {
+				switch s := spec.(type) {
+				case Ref[ast.TypeSpec]:
+					inspectFieldList(s.typeParams)
+					ast.inspect(s.Type, inspectFunc)
+					depDecls = append(depDecls, typMethods[s.name.name]...)
+				case Ref[ast.ValueSpec]:
+					if s.Type != nil {
+						ast.inspect(s.Type, inspectFunc)
+					}
+					for _, val := range s.values {
+						ast.inspect(val, inspectFunc)
+					}
+				}
+			}
+		}
+	}
+
+	// Some decls include multiple specs, such as a variable declaration with
+	// multiple variables on the same line, or a parenthesized declaration. Trim
+	// the declarations to include only the specs that are actually mentioned.
+	// However, if there is a constant group with iota, leave it all: later
+	// constant declarations in the group may have no value and so cannot stand
+	// on their own, and removing any constant from the group could change the
+	// values of subsequent ones.
+	// See testdata/examples/iota.go for a minimal example.
+	var ds []ast.Decl
+	for _, d := range depDecls {
+		switch d := d.(type) {
+		case Ref[ast.FuncDecl]:
+			ds = append(ds, d)
+		case Ref[ast.GenDecl]:
+			containsIota := false // does any spec have iota?
+			// Collect all Specs that were mentioned in the example.
+			var specs []ast.Spec
+			for _, s := range d.specs {
+				switch s := s.(type) {
+				case Ref[ast.TypeSpec]:
+					if usedObjs[s.name.obj] {
+						specs = append(specs, s)
+					}
+				case Ref[ast.ValueSpec]:
+					if !containsIota {
+						containsIota = hasIota(s)
+					}
+					// A ValueSpec may have multiple names (e.g. "var a, b int").
+					// Keep only the names that were mentioned in the example.
+					// Exception: the multiple names have a single initializer (which
+					// would be a function call with multiple return values). In that
+					// case, keep everything.
+					if len(s.names) > 1 && len(s.values) == 1 {
+						specs = append(specs, s)
+						continue
+					}
+					ns := Ref[ast.ValueSpec](s.get())
+					ns.names = nil
+					ns.values = nil
+					for i, n := range s.names {
+						if usedObjs[n.obj] {
+							ns.names = append(ns.names, n)
+							if s.values != nil {
+								ns.values = append(ns.values, s.values[i])
+							}
+						}
+					}
+					if len(ns.names) > 0 {
+						specs = append(specs, ns)
+					}
+				}
+			}
+			if len(specs) > 0 {
+				// Constant with iota? Keep it all.
+				if d.tok == token.CONST && containsIota {
+					ds = append(ds, d)
+				} else {
+					// Synthesize a GenDecl with just the Specs we need.
+					nd := Ref[ast.GenDecl](d.get()) // copy the GenDecl
+					nd.specs = specs
+					if len(specs) == 1 {
+						// Remove grouping parens if there is only one spec.
+						nd.lparen = 0
+					}
+					ds = append(ds, nd)
+				}
+			}
+		}
+	}
+	return ds, unresolved
+}
+
+fn hasIota(s ast.Spec) bool {
+	for n := range ast.preorder(s) {
+		// Check that this is the special built-in "iota" identifier, not
+		// a user-defined shadow.
+		if id, ok := n.(Ref[ast.Ident]); ok && id.name == "iota" && id.obj == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// findImportGroupStarts finds the start positions of each sequence of import
+// specs that are not separated by a blank line.
+fn findImportGroupStarts(imps []Ref[ast.ImportSpec]) []token.Pos {
+	startImps := findImportGroupStarts1(imps)
+	groupStarts := make([]token.Pos, len(startImps))
+	for i, imp := range startImps {
+		groupStarts[i] = imp.pos()
+	}
+	return groupStarts
+}
+
+// Helper for findImportGroupStarts to ease testing.
+fn findImportGroupStarts1(origImps []Ref[ast.ImportSpec]) []Ref[ast.ImportSpec] {
+	// Copy to avoid mutation.
+	imps := make([]Ref[ast.ImportSpec], len(origImps))
+	copy(imps, origImps)
+	// Assume the imports are sorted by position.
+	slices.sortFunc(imps, fn(a, b Ref[ast.ImportSpec]) int {
+		return cmp.compare(a.pos(), b.pos())
+	})
+	// Assume gofmt has been applied, so there is a blank line between adjacent imps
+	// if and only if they are more than 2 positions apart (newline, tab).
+	var groupStarts []Ref[ast.ImportSpec]
+	prevEnd := token.Pos(-2)
+	for _, imp := range imps {
+		if imp.pos()-prevEnd > 2 {
+			groupStarts = append(groupStarts, imp)
+		}
+		prevEnd = imp.end()
+		// Account for end-of-line comments.
+		if imp.comment != nil {
+			prevEnd = imp.comment.end()
+		}
+	}
+	return groupStarts
+}
+
+// playExampleFile takes a whole file example and synthesizes a new *ast.File
+// such that the example is function main in package main.
+fn playExampleFile(file Ref[ast.File]) Ref[ast.File] {
+	// Strip copyright comment if present.
+	comments := file.comments
+	if len(comments) > 0 && strings.hasPrefix(comments[0].text(), "Copyright") {
+		comments = comments[1:]
+	}
+
+	// Copy declaration slice, rewriting the ExampleX function to main.
+	var decls []ast.Decl
+	for _, d := range file.decls {
+		if f, ok := d.(Ref[ast.FuncDecl]); ok && isTest(f.name.name, "Example") {
+			// Copy the FuncDecl, as it may be used elsewhere.
+			newF := Ref[ast.FuncDecl](f.get())
+			newF.name = ast.newIdent("main")
+			newF.body, comments = stripOutputComment(f.body, comments)
+			d = newF
+		}
+		decls = append(decls, d)
+	}
+
+	// Copy the File, as it may be used elsewhere.
+	f := Ref[ast.File](file.get())
+	f.name = ast.newIdent("main")
+	f.decls = decls
+	f.comments = comments
+	return f
+}
+
+// stripOutputComment finds and removes the "Output:" or "Unordered output:"
+// comment from body and comments, and adjusts the body block's end position.
+fn stripOutputComment(body Ref[ast.BlockStmt], comments []Ref[ast.CommentGroup]) (Ref[ast.BlockStmt], []Ref[ast.CommentGroup]) {
+	// Do nothing if there is no "Output:" or "Unordered output:" comment.
+	i, last := lastComment(body, comments)
+	if last == nil || !outputPrefix.matchString(last.text()) {
+		return body, comments
+	}
+
+	// Copy body and comments, as the originals may be used elsewhere.
+	newBody := Ref(ast.BlockStmt(
+		lbrace: body.lbrace,
+		list:   body.list,
+		rbrace: last.pos(),
+	))
+	newComments := make([]Ref[ast.CommentGroup], len(comments)-1)
+	copy(newComments, comments[:i])
+	copy(newComments[i:], comments[i+1:])
+	return newBody, newComments
+}
+
+// lastComment returns the last comment inside the provided block.
+fn lastComment(b Ref[ast.BlockStmt], c []Ref[ast.CommentGroup]) (i int, last Ref[ast.CommentGroup]) {
+	if b == nil {
+		return
+	}
+	pos, end := b.pos(), b.end()
+	for j, cg := range c {
+		if cg.pos() < pos {
+			continue
+		}
+		if cg.end() > end {
+			break
+		}
+		i, last = j, cg
+	}
+	return
+}
+
+// classifyExamples classifies examples and assigns them to the Examples field
+// of the relevant Func, Type, or Package that the example is associated with.
+//
+// The classification process is ambiguous in some cases:
+//
+//   - ExampleFoo_Bar matches a type named Foo_Bar
+//     or a method named Foo.Bar.
+//   - ExampleFoo_bar matches a type named Foo_bar
+//     or Foo (with a "bar" suffix).
+//
+// Examples with malformed names are not associated with anything.
+fn classifyExamples(p Ref[Package], examples []Ref[Example]) {
+	if len(examples) == 0 {
+		return
+	}
+	// Mapping of names for funcs, types, and methods to the example listing.
+	ids := make(map[string]Ref[[]Ref[Example]])
+	ids[""] = &p.examples // package-level examples have an empty name
+	for _, f := range p.funcs {
+		if !token.isExported(f.name) {
+			continue
+		}
+		ids[f.name] = &f.examples
+	}
+	for _, t := range p.types {
+		if !token.isExported(t.name) {
+			continue
+		}
+		ids[t.name] = &t.examples
+		for _, f := range t.funcs {
+			if !token.isExported(f.name) {
+				continue
+			}
+			ids[f.name] = &f.examples
+		}
+		for _, m := range t.methods {
+			if !token.isExported(m.name) {
+				continue
+			}
+			ids[strings.trimPrefix(nameWithoutInst(m.recv), "*")+"_"+m.name] = &m.examples
+		}
+	}
+
+	// Group each example with the associated func, type, or method.
+	for _, ex := range examples {
+		// Consider all possible split points for the suffix
+		// by starting at the end of string (no suffix case),
+		// then trying all positions that contain a '_' character.
+		//
+		// An association is made on the first successful match.
+		// Examples with malformed names that match nothing are skipped.
+		for i := len(ex.name); i >= 0; i = stringsLastIndexByte(ex.name[:i], '_') {
+			prefix, suffix, ok := splitExampleName(ex.name, i)
+			if !ok {
+				continue
+			}
+			exs, ok := ids[prefix]
+			if !ok {
+				continue
+			}
+			ex.suffix = suffix
+			exs.set(append(exs.get(), ex))
+			break
+		}
+	}
+
+	// Sort list of example according to the user-specified suffix name.
+	for _, exs := range ids {
+		slices.sortFunc(exs.get(), fn(a, b Ref[Example]) int {
+			return cmp.compare(a.suffix, b.suffix)
+		})
+	}
+}
+
+// nameWithoutInst returns name if name has no brackets. If name contains
+// brackets, then it returns name with all the contents between (and including)
+// the outermost left and right bracket removed.
+//
+// Adapted from debug/gosym/symtab.go:Sym.nameWithoutInst.
+fn nameWithoutInst(name string) string {
+	start := stringsIndex(name, "[")
+	if start < 0 {
+		return name
+	}
+	end := stringsLastIndex(name, "]")
+	if end < 0 {
+		// Malformed name, should contain closing bracket too.
+		return name
+	}
+	return name[0:start] + name[end+1:]
+}
+
+// splitExampleName attempts to split example name s at index i,
+// and reports if that produces a valid split. The suffix may be
+// absent. Otherwise, it must start with a lower-case letter and
+// be preceded by '_'.
+//
+// One of i == len(s) or s[i] == '_' must be true.
+fn splitExampleName(s string, i int) (prefix, suffix string, ok bool) {
+	if i == len(s) {
+		return s, "", true
+	}
+	if i == len(s)-1 {
+		return "", "", false
+	}
+	prefix, suffix = s[:i], s[i+1:]
+	return prefix, suffix, isExampleSuffix(suffix)
+}
+
+fn isExampleSuffix(s string) bool {
+	r, size := utf8.decodeRuneInString(s)
+	return size > 0 && unicode.isLower(r)
+}
+
+// updateBasicLitPos updates lit.Pos,
+// ensuring that lit.End is displaced by the same amount.
+// (See https://go.dev/issue/76395.)
+fn updateBasicLitPos(lit Ref[ast.BasicLit], pos token.Pos) {
+	len := lit.end() - lit.pos()
+	lit.valuePos = pos
+	if lit.valueEnd.isValid() {
+		lit.valueEnd = pos + len
+	}
+}
