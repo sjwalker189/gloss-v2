@@ -132,6 +132,8 @@ Ports go bottom up, each wave using only the ones before it.
 | `bytes` | done: as `strings` (Options, `List[[]byte]`, `mapRunes`, `duplicate`, no `title`); `Buffer` and `Reader` as Go's; identical to Go on differential tests; 1.01x Go |
 | `iter` | done: `Seq` and `Seq2` are aliases of Go's (through `gloss/sys`), so Gloss and Go code share iterators; `pull`'s next returns `Option[V]`, `pull2`'s `Option[(K, V)]` |
 | `slices` | done: `index`, `indexFunc` return `Option[int]`; `min`, `max`, `minFunc`, `maxFunc` return `Option[E]` instead of panicking; `Clone` is `duplicate`; identical to Go (sorts compared on random data); 1.01x Go |
+| `maps` | done: as Go's; `Clone` is `duplicate` (the runtime's map copy through `gloss/sys`) |
+| `sort` | done: as Go's; `reverse` returns a `ReverseOrder` with a named field instead of an embedded `Interface`; `slice` reflects through `gloss/sys` |
 
 `glosstool port -goarch mips64` picks Go's portable files. What it can't
 translate it lists: `goto` and `fallthrough`, `&x` other than of a
