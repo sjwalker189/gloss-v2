@@ -184,6 +184,7 @@ Ports go bottom up, each wave using only the ones before it.
 | `log`, `log/internal` | done: as Go's (`log.Default` keeps its Go name); program counters are `sys.PC`, whose file and line `sys.pcFileLine` finds |
 | `image/draw`, `image/png`, `image/gif`, `image/jpeg`, `image/internal/imageutil` | done: as Go's; the same pixels decoded and byte-identical encodings on Go's test images |
 | `math/rand` | done: as Go's (the deprecated global `seed` and `read` still to drop); the same sequences as Go's for every source and distribution |
+| `math/rand/v2` | done: as Go's (`rand.n` is `N`; no `uintptr` in its constraint); PCG and ChaCha8 give Go's sequences |
 | `net/mail` | done: as Go's; identical to Go on differential tests |
 | `archive/tar`, `archive/zip`, `mime/multipart` | done: as Go's (embedded headers are named fields: `f.fileHeader.name`); read Go's test archives identically and write byte-identical archives |
 | `text/template/parse` | done: as Go's, but a complex constant's `NumberNode` holds `real` and `imag` parts (Gloss has no complex numbers); the same trees and errors as Go's |
