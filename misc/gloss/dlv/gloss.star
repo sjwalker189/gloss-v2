@@ -19,6 +19,10 @@
 # `print` works too; `gp` just decodes the layout:
 #
 #	enum   struct{ _ [0]struct{ <variants with slot lists in tags> }; _0 T0; ...; _tag uint8 }
+#
+# An enum's pointer and 8-byte integer payloads may share unsafe.Pointer
+# and uint64 slots, which print as such, and a string payload may be split
+# into a data and a length slot, which prints as string(N bytes).
 #	union  struct{ _tag uint8; [Nil struct{}]; V1 T1; V2 T2 ... }
 #	tuple  struct{ F0 T0 `gloss:"tuple"`; F1 T1 ... }
 
@@ -91,7 +95,9 @@ def _variants(v):
         payload = f[len(f.split(" ")[0]) + 1:q] if q > 0 else f[len(f.split(" ")[0]) + 1:]
         tag = f[q:] if q > 0 else ""
         nums = tag.replace("\\", "").replace('"', "").split("variant")[-1]
-        slots = [int(n) for n in nums.split(",") if n.strip().isdigit()]
+        # Each payload field is in one slot, or in two ("3+4": the data
+        # pointer and length of a split string).
+        slots = [[int(a) for a in n.split("+") if a.strip().isdigit()] for n in nums.split(",") if n.strip() != ""]
         kind = "unit"
         fields = []
         if "tuple" in payload:
@@ -136,7 +142,13 @@ def _fmt(v):
         typ = _short(v.Type)
         if typ not in ("Option", "Result"):
             name = typ + "." + name
-        vals = [_fmt(v.Children[s]) for s in slots if s < len(v.Children)]
+        vals = []
+        for s in slots:
+            if len(s) == 2 and s[1] < len(v.Children):
+                # A split string: its bytes aren't decoded here.
+                vals.append("string(" + v.Children[s[1]].Value + " bytes)")
+            elif len(s) == 1 and s[0] < len(v.Children):
+                vals.append(_fmt(v.Children[s[0]]))
         if kind == "unit":
             return name
         if kind == "tuple":

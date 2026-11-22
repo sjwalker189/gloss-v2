@@ -77,3 +77,42 @@ func IsGlossStaticMethod(f *Func) bool {
 	}
 	return false
 }
+
+// preludeConstructor records the call of the prelude function Some, Ok or
+// Err, whose result has type typ, as the construction of the variant it
+// returns, so that the call compiles to a composite literal instead of an
+// instantiation of the function.
+func (check *Checker) preludeConstructor(call *syntax.CallExpr, typ Type) {
+	fun := syntax.Unparen(call.Fun)
+	if ix, ok := fun.(*syntax.IndexExpr); ok {
+		fun = syntax.Unparen(ix.X)
+	}
+	var n *syntax.Name
+	switch fun := fun.(type) {
+	case *syntax.Name:
+		n = fun
+	case *syntax.SelectorExpr:
+		n = fun.Sel
+	default:
+		return
+	}
+	switch n.Value {
+	case "Some", "Ok", "Err":
+	default:
+		return
+	}
+	if check.Uses == nil || check.Variants == nil {
+		return // an optimization of the compiler only
+	}
+	f, _ := check.Uses[n].(*Func)
+	if f == nil || f.pkg == nil || f.pkg.path != "gloss/core" || len(call.ArgList) != 1 || call.HasDots {
+		return
+	}
+	enum := AsEnumType(typ)
+	if enum == nil {
+		return
+	}
+	if index := enumVariantIndex(enum, n.Value); index >= 0 {
+		check.recordVariant(call, index)
+	}
+}

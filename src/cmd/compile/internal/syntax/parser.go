@@ -1343,25 +1343,6 @@ func (p *parser) operand(keep_parens bool) Expr {
 	case _Chan, _Map, _Struct, _Interface:
 		return p.type_() // othertype
 
-	case _Go:
-		if p.gloss {
-			// Gloss: t := go f(x) starts a goroutine and returns its
-			// handle.
-			g := new(GoExpr)
-			g.pos = p.pos()
-			p.next()
-			if p.tok == _Lbrace {
-				g.Call = p.blockCall()
-			} else {
-				g.Call = p.pexpr(nil, false)
-			}
-			return g
-		}
-		x := p.badExpr()
-		p.syntaxError("expected expression")
-		p.advance(_Rparen, _Rbrack, _Rbrace)
-		return x
-
 	default:
 		x := p.badExpr()
 		p.syntaxError("expected expression")

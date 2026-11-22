@@ -554,14 +554,12 @@ func (f *flattener) try(e *syntax.TryExpr) syntax.Expr {
 
 	var errVal syntax.Expr
 	if !info.option {
-		slot := EnumPayloadSlots(enum, info.failIdx)[0]
-		errVal = l.expr(t.sel(info.typ, enum.fields[slot], slot))
+		errVal = l.expr(payloadField(t, info.typ, info.failIdx, 0))
 	}
 	ret := f.tryReturn(info, errVal, e.Pos())
 	f.out = append(f.out, l.ifStmt(cond, []syntax.Stmt{ret}))
 
-	slot := EnumPayloadSlots(enum, info.okIndex)[0]
-	return l.expr(t.sel(info.typ, enum.fields[slot], slot))
+	return l.expr(payloadField(t, info.typ, info.okIndex, 0))
 }
 
 // tryGoResult flattens f()?, where f is a Go function returning

@@ -1130,11 +1130,6 @@ func (check *Checker) exprInternal(T *target, x *operand, e syntax.Expr, hint Ty
 			goto Error
 		}
 
-	case *syntax.GoExpr:
-		check.error(e, InvalidCall, "a go expression's handle must be assigned: t := go f()")
-		check.use(e.Call)
-		goto Error
-
 	case *syntax.TupleExpr:
 		check.tupleExpr(x, e, hint)
 		if !x.isValid() {

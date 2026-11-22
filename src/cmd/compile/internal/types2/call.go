@@ -409,6 +409,9 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 	}
 	x.expr = call
 	check.hasCallOrRecv = true
+	if check.gloss() && x.mode() == value {
+		check.preludeConstructor(call, x.typ())
+	}
 
 	// if type inference failed, a parameterized result must be invalidated
 	// (operands cannot have a parameterized type)

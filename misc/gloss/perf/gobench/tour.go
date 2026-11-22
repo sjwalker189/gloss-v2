@@ -184,7 +184,7 @@ func EqualTeams(a, b Team) bool {
 	return true
 }
 
-// ---- 15. Goroutine handles ----
+// ---- 15. Goroutines ----
 
 // SpawnSum starts n goroutines that each sum a range, and waits for them.
 func SpawnSum(n int) int {

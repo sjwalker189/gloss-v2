@@ -70,6 +70,9 @@ const (
 	exprGlossPack      // the results of a multi-valued call packed into a tuple
 	exprGlossTemp      // a value stored in temporary k, which later expressions refer to
 	exprGlossTempRef   // a reference to temporary k
+	exprGlossStrData   // the data pointer of a string, as an unsafe.Pointer (an enum slot)
+	exprGlossStrLen    // the length of a string, as a uint64 (an enum slot)
+	exprGlossStrHeader // the string with a data pointer and a length (an enum's slots)
 )
 
 type codeAssign int

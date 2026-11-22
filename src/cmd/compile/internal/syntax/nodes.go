@@ -443,14 +443,15 @@ type (
 
 	// Fun(ArgList[0], ArgList[1], ...)
 	CallExpr struct {
-		Fun      Expr
-		ArgList  []Expr // nil means no arguments
-		HasDots  bool   // last argument is followed by ...
-		Pipe     int    // Gloss: if > 0, ArgList[Pipe-1] |> Fun(other args)
-		Bare     bool   // Gloss: x |> Fun, written without an argument list
-		PipeRecv bool   // Gloss: x |> _.m(args); Fun is the selector x.m
-		Prefix   bool   // Gloss: clone x, written without parentheses
-		Cast     bool   // Gloss: cast(Fun) x
+		Fun       Expr
+		ArgList   []Expr // nil means no arguments
+		HasDots   bool   // last argument is followed by ...
+		Pipe      int    // Gloss: if > 0, ArgList[Pipe-1] |> Fun(other args)
+		Bare      bool   // Gloss: x |> Fun, written without an argument list
+		PipeRecv  bool   // Gloss: x |> _.m(args); Fun is the selector x.m
+		Prefix    bool   // Gloss: clone x, written without parentheses
+		StrHeader bool   // Gloss: unsafe.String(data, len) of an enum's split string, made without checks
+		Cast      bool   // Gloss: cast(Fun) x
 		expr
 	}
 
@@ -611,14 +612,6 @@ type (
 	ReturnStmt struct {
 		Results Expr // nil means no explicit return values
 		stmt
-	}
-
-	// Gloss: go Call, an expression whose value is the goroutine's
-	// handle (a Task): t := go f(x). Call is a call or the call of a
-	// block, as in go { ... }.
-	GoExpr struct {
-		Call Expr
-		expr
 	}
 
 	// Gloss: yield Results, in a generator

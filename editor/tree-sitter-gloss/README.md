@@ -21,7 +21,7 @@ syntax:
   and list literals (`[1, 2]`);
 - channel directions `send chan T` / `recv chan T` and channel
   constructors `chan T(n)`;
-- `go { ... }` / `defer { ... }` blocks, `t := go f(x)` handles, `yield v`;
+- `go { ... }` / `defer { ... }` blocks, `yield v`;
 - pipelines (`x |> f(a)`, `x |> _.m()`), template literals
   (`` `a ${x}` ``), `echo` and `todo`;
 - keywords as names after `.` and as method names (`xs.map(f)`,

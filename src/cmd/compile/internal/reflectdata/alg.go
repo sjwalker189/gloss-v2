@@ -175,6 +175,12 @@ func hashFunc(sig string) *ir.Func {
 			hash("nilinterhash", 2*int64(types.PtrSize))
 		case sigIface:
 			hash("interhash", 2*int64(types.PtrSize))
+		case sigGlossEnum:
+			et := glossEnumSigs[sig[:glossEnumKeyLen]]
+			sig = sig[glossEnumKeyLen:]
+			call := typecheck.Call(pos, glossEnumHashFunc(et).Nname, []ir.Node{ptr(), nh}, false)
+			fn.Body.Append(ir.NewAssignStmt(pos, nh, call))
+			off += et.Size()
 		case sigSkip:
 			var n int64
 			n, sig = parseNum(sig)
@@ -488,6 +494,16 @@ func eqFunc(sig string) *ir.Func {
 			var n int64
 			n, sig = parseNum(sig)
 			off += n
+		case sigGlossEnum:
+			et := glossEnumSigs[sig[:glossEnumKeyLen]]
+			sig = sig[glossEnumKeyLen:]
+			flushStrings()
+			c := ir.NewBasicLit(pos, types.Types[types.TUINTPTR], constant.MakeInt64(off))
+			p := ir.NewBinaryExpr(pos, ir.OUNSAFEADD, np, c)
+			q := ir.NewBinaryExpr(pos, ir.OUNSAFEADD, nq, c)
+			test(typecheck.Call(pos, glossEnumEqFunc(et).Nname, []ir.Node{p, q}, false))
+			hasCall = true
+			off += et.Size()
 		case sigArrayStart:
 			// Flush any pending test.
 			flushStrings()
@@ -743,6 +759,12 @@ func (e *eqSigBuilder) build(t *types.Type) {
 			e.iface()
 		}
 	case types.TSTRUCT:
+		if isGlossSplitEnum(t) {
+			e.flush(false)
+			e.r.WriteByte(sigGlossEnum)
+			e.r.WriteString(glossEnumKey(t))
+			break
+		}
 		var off int64
 		for _, f := range t.Fields() {
 			if f.Sym.IsBlank() {
@@ -873,6 +895,9 @@ func sigSize(sig string) int64 {
 			size += 8
 		case sigString, sigIface, sigEface:
 			size += 2 * int64(types.PtrSize)
+		case sigGlossEnum:
+			size += glossEnumSigs[sig[:glossEnumKeyLen]].Size()
+			sig = sig[glossEnumKeyLen:]
 		case sigArrayStart:
 			var n int64
 			var elemSig string

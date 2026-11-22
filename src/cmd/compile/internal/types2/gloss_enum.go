@@ -27,15 +27,18 @@
 // the struct fields (slots) that hold its payload's fields. The last
 // field holds the index of the value's variant.
 //
-// The payloads share storage: each payload field is stored in a slot of
-// exactly its type, and variants reuse the slots of other variants when
-// their field types are identical (Circle's r and Rect's first element
-// share _0). Because each slot keeps its Go type, the garbage collector's
-// pointer map stays static and floats compare as floats. Only the slots of
-// the value's variant are set; the others are zero, so that enum values
-// compare equal exactly when they have the same variant and equal
-// payloads. The tag is last so that it fits in the slots' trailing
-// padding.
+// The payloads share storage (see enumLayout): a value holds only one
+// variant's payload, so each payload field is stored in slots that other
+// variants use too. Pointer (and Ref) fields share unsafe.Pointer slots,
+// 8-byte integer fields share uint64 slots, a string field may be split
+// into a data pointer slot and a length slot, and other fields share
+// slots of their own type. Because every slot keeps a Go type, the
+// garbage collector's pointer maps stay static and floats compare as
+// floats. Only the slots of the value's variant are set; the others are
+// zero, so that enum values compare equal exactly when they have the
+// same variant and equal payloads (an enum with a split string has
+// compiler-generated equality and hash functions). The tag is last so
+// that it fits in the slots' trailing padding.
 //
 // Values of enum types are constructed with T.V (unit variants),
 // T.V(args) (tuple variants), and T.V{elems} (struct variants), where T
@@ -99,16 +102,12 @@ func EnumVariant(s *Struct, i int) (name string, payload Type) {
 func NumEnumVariants(s *Struct) int { return len(enumVariants(s).fields) }
 
 // EnumPayloadSlots returns, for each field of the payload of variant i of
-// the enum struct s, the index of the field of s (the slot) holding it.
+// the enum struct s, the index of the first slot holding it (see
+// EnumPayloadAtoms).
 func EnumPayloadSlots(s *Struct, i int) []int {
-	tag := enumVariants(s).tags[i]
-	tag = strings.TrimSuffix(strings.TrimPrefix(tag, variantTag), `"`)
 	var slots []int
-	for _, f := range strings.Split(tag, ",") {
-		if f != "" {
-			n, _ := strconv.Atoi(f)
-			slots = append(slots, n)
-		}
+	for _, a := range EnumPayloadAtoms(s, i) {
+		slots = append(slots, a[0])
 	}
 	return slots
 }
@@ -160,8 +159,7 @@ func (check *Checker) enumType(e *syntax.EnumType) Type {
 	if len(e.VariantList) > 255 {
 		check.error(e, DuplicateDecl, "enum type has more than 255 variants")
 	}
-	var variants, slots []*Var
-	var vtags []string
+	var variants []*Var
 	seen := make(map[string]bool)
 	for _, v := range e.VariantList {
 		name := v.Name.Value
@@ -197,29 +195,8 @@ func (check *Checker) enumType(e *syntax.EnumType) Type {
 		fld := NewField(v.Name.Pos(), check.pkg, name, payload, false)
 		check.recordDef(v.Name, fld)
 		variants = append(variants, fld)
-
-		// Store each payload field in a slot of its type, reusing the
-		// slots of earlier variants (but each slot at most once per
-		// variant).
-		tag := variantTag
-		used := make(map[int]bool)
-		for _, pf := range payloadFields(payload) {
-			k := -1
-			for i, sl := range slots {
-				if !used[i] && Identical(sl.typ, pf.typ) {
-					k = i
-					break
-				}
-			}
-			if k < 0 {
-				k = len(slots)
-				slots = append(slots, NewField(v.Name.Pos(), check.pkg, "_"+strconv.Itoa(k), pf.typ, false))
-			}
-			used[k] = true
-			tag += "," + strconv.Itoa(1+k)
-		}
-		vtags = append(vtags, tag+`"`)
 	}
+	slots, vtags := enumLayout(check.pkg, e.Pos(), variants)
 	fields := []*Var{NewField(e.Pos(), check.pkg, "_", NewArray(NewStruct(variants, vtags), 0), false)}
 	tags := []string{variantsTag}
 	for _, sl := range slots {
@@ -229,6 +206,146 @@ func (check *Checker) enumType(e *syntax.EnumType) Type {
 	fields = append(fields, NewField(e.Pos(), check.pkg, enumTagFld, Typ[Uint8], false))
 	tags = append(tags, enumTag)
 	return NewStruct(fields, tags)
+}
+
+// The slot classes of enum payload atoms (see enumLayout).
+var (
+	ptrSlotType  = Typ[UnsafePointer] // a pointer or Ref, or a string's data
+	wordSlotType = Typ[Uint64]        // an 8-byte integer, or a string's length
+)
+
+// payloadAtoms returns the slot types the payload field type t is stored
+// in: one slot of a shared class for pointers (and Refs) and 8-byte
+// integers, two (data and length) for a split string, and otherwise one
+// slot of t itself.
+func payloadAtoms(t Type, split bool) []Type {
+	switch u := t.Underlying().(type) {
+	case *Pointer:
+		return []Type{ptrSlotType}
+	case *Basic:
+		switch {
+		case u.kind == UnsafePointer:
+			return []Type{ptrSlotType}
+		case u.info&IsInteger != 0 && u.kind != UntypedInt && u.kind != UntypedRune && (u.kind == Int || u.kind == Uint || u.kind == Int64 || u.kind == Uint64 || u.kind == Uintptr):
+			return []Type{wordSlotType}
+		case u.info&IsString != 0 && u.kind != UntypedString && split:
+			return []Type{ptrSlotType, wordSlotType}
+		}
+	}
+	return []Type{t}
+}
+
+// enumLayout assigns the payload fields of the variants to the enum's
+// slots and returns the slots and the variants' tags. Payload fields share
+// storage with the fields of other variants (a value only holds one
+// variant's payload): a field is stored in slots of its class (see
+// payloadAtoms), reusing slots of the same type that other variants use,
+// but each at most once per variant. Every slot keeps a Go type, so the
+// garbage collector's pointer maps stay static.
+//
+// A string field is split into a data pointer and a length when the
+// other variants' pointer and integer slots have room for them, as in
+//
+//	enum { Num(int); Var(string); Add(Ref[Expr], Ref[Expr]) }
+//
+// whose payloads fit in two pointer slots and one integer slot. An enum
+// with a split string can't be compared as the struct it is made of, so
+// the compiler generates its equality and hash functions (see
+// EnumSplitsStrings).
+func enumLayout(pkg *Package, pos syntax.Pos, variants []*Var) (slots []*Var, vtags []string) {
+	// The most pointer and integer slots any variant needs without
+	// splitting strings: room for split strings that costs nothing.
+	maxPtr, maxWord := 0, 0
+	for _, v := range variants {
+		np, nw := 0, 0
+		for _, pf := range payloadFields(v.typ) {
+			for _, a := range payloadAtoms(pf.typ, false) {
+				switch a {
+				case ptrSlotType:
+					np++
+				case wordSlotType:
+					nw++
+				}
+			}
+		}
+		maxPtr, maxWord = max(maxPtr, np), max(maxWord, nw)
+	}
+	for _, v := range variants {
+		np, nw := 0, 0
+		for _, pf := range payloadFields(v.typ) {
+			for _, a := range payloadAtoms(pf.typ, false) {
+				switch a {
+				case ptrSlotType:
+					np++
+				case wordSlotType:
+					nw++
+				}
+			}
+		}
+		tag := variantTag
+		used := make(map[int]bool)
+		for _, pf := range payloadFields(v.typ) {
+			atoms := payloadAtoms(pf.typ, false)
+			if split := payloadAtoms(pf.typ, true); len(split) == 2 && np < maxPtr && nw < maxWord {
+				atoms = split
+				np++
+				nw++
+			}
+			tag += ","
+			for j, a := range atoms {
+				k := -1
+				for i, sl := range slots {
+					if !used[i] && Identical(sl.typ, a) {
+						k = i
+						break
+					}
+				}
+				if k < 0 {
+					k = len(slots)
+					slots = append(slots, NewField(pos, pkg, "_"+strconv.Itoa(k), a, false))
+				}
+				used[k] = true
+				if j > 0 {
+					tag += "+"
+				}
+				tag += strconv.Itoa(1 + k)
+			}
+		}
+		vtags = append(vtags, tag+`"`)
+	}
+	return slots, vtags
+}
+
+// EnumPayloadAtoms returns, for each field of the payload of variant i of
+// the enum struct s, the indices of the fields of s (the slots) holding
+// it: one slot, or two (data and length) for a split string.
+func EnumPayloadAtoms(s *Struct, i int) [][]int {
+	tag := enumVariants(s).tags[i]
+	tag = strings.TrimSuffix(strings.TrimPrefix(tag, variantTag), `"`)
+	var fields [][]int
+	for _, f := range strings.Split(tag, ",") {
+		if f == "" {
+			continue
+		}
+		var slots []int
+		for _, a := range strings.Split(f, "+") {
+			n, _ := strconv.Atoi(a)
+			slots = append(slots, n)
+		}
+		fields = append(fields, slots)
+	}
+	return fields
+}
+
+// EnumSplitsStrings reports whether the enum struct s stores a string
+// payload split into a data pointer and a length.
+func EnumSplitsStrings(s *Struct) bool {
+	for _, t := range enumVariants(s).tags {
+		if strings.Contains(t, "+") {
+			return true
+		}
+	}
+	return false
 }
 
 // ----------------------------------------------------------------------------

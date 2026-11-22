@@ -145,6 +145,13 @@ func (e *escape) exprSkipInit(k hole, n ir.Node) {
 		ir.OUNSAFEADD, ir.OUNSAFESLICE, ir.OUNSAFESTRING, ir.OUNSAFESTRINGDATA, ir.OUNSAFESLICEDATA:
 		e.call([]hole{k}, n)
 
+	case ir.OSTRINGHEADER:
+		// Gloss: the string of an enum's split string payload (see
+		// noder's exprGlossStrHeader). The string refers to the data.
+		n := n.(*ir.StringHeaderExpr)
+		e.expr(k, n.Ptr)
+		e.discard(n.Len)
+
 	case ir.ONEW:
 		n := n.(*ir.UnaryExpr)
 		e.spill(k, n)

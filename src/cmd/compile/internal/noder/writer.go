@@ -2154,6 +2154,14 @@ func (w *writer) expr(expr syntax.Expr) {
 		w.implicitConvExpr(commonType, expr.Y)
 
 	case *syntax.CallExpr:
+		if expr.StrHeader {
+			// Gloss: the string of an enum's split string payload
+			w.Code(exprGlossStrHeader)
+			w.pos(expr)
+			w.expr(expr.ArgList[0])
+			w.expr(expr.ArgList[1])
+			break
+		}
 		tv := w.p.typeAndValue(expr.Fun)
 		if tv.IsType() {
 			assert(len(expr.ArgList) == 1)
@@ -3675,7 +3683,7 @@ func (w *writer) variantLit(expr syntax.Expr, index int) {
 	enum := types2.AsEnumType(typ)
 	_, payload := types2.EnumVariant(enum, index)
 	pstr := types2.CoreType(payload).(*types2.Struct)
-	slots := types2.EnumPayloadSlots(enum, index)
+	atoms := types2.EnumPayloadAtoms(enum, index)
 
 	// The payload's elements, as (payload field index, value) pairs.
 	type elem struct {
@@ -3705,10 +3713,14 @@ func (w *writer) variantLit(expr syntax.Expr, index int) {
 		w.p.fatalf(expr, "unexpected variant expression %v", syntax.String(expr))
 	}
 
+	n := 0
+	for _, el := range elems {
+		n += len(atoms[el.field])
+	}
 	w.Sync(pkgbits.SyncCompLit)
 	w.pos(expr)
 	w.typ(typ)
-	w.Int(-(1 + len(elems))) // keyed elements
+	w.Int(-(1 + n)) // keyed elements
 
 	// tag
 	tag := types2.EnumTagIndex(enum)
@@ -3719,11 +3731,44 @@ func (w *writer) variantLit(expr syntax.Expr, index int) {
 	w.typ(enum.Field(tag).Type())
 	w.Value(constant.MakeInt64(int64(index)))
 
-	// payload fields, in their slots
+	// payload fields, in their slots: a field of a slot's own type; a
+	// pointer or integer converted to the slot's type; or a string split
+	// into its data and length (see types2.EnumPayloadAtoms).
 	for _, el := range elems {
+		ft := pstr.Field(el.field).Type()
+		a := atoms[el.field]
+		if len(a) == 2 {
+			k := w.p.glossTemps
+			w.p.glossTemps++
+			w.pos(el.value)
+			w.Int(a[0])
+			w.Code(exprGlossStrData)
+			w.pos(el.value)
+			w.Code(exprGlossTemp)
+			w.Len(k)
+			w.pos(el.value)
+			w.implicitConvExpr(ft, el.value)
+			w.pos(el.value)
+			w.Int(a[1])
+			w.Code(exprGlossStrLen)
+			w.pos(el.value)
+			w.Code(exprGlossTempRef)
+			w.Len(k)
+			continue
+		}
 		w.pos(el.value)
-		w.Int(slots[el.field])
-		w.implicitConvExpr(pstr.Field(el.field).Type(), el.value)
+		w.Int(a[0])
+		if st := enum.Field(a[0]).Type(); !types2.Identical(st, ft) {
+			// an explicit conversion to the slot's type
+			w.Code(exprConvert)
+			w.Bool(false)
+			w.typ(st)
+			w.pos(el.value)
+			w.convRTTI(ft, st)
+			w.Bool(false)
+			w.Bool(false)
+		}
+		w.implicitConvExpr(ft, el.value)
 	}
 }
 

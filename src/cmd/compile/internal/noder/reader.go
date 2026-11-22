@@ -2628,6 +2628,24 @@ func (r *reader) expr() (res ir.Node) {
 		x := r.expr()
 		return transmute(r, pos, typ, x)
 
+	case exprGlossStrData:
+		pos := r.pos()
+		x := r.expr()
+		data := typecheck.Expr(ir.NewUnaryExpr(pos, ir.OUNSAFESTRINGDATA, x))
+		return typecheck.Conv(data, types.Types[types.TUNSAFEPTR])
+
+	case exprGlossStrHeader:
+		pos := r.pos()
+		data := typecheck.Conv(r.expr(), types.Types[types.TUNSAFEPTR])
+		n := r.expr()
+		return typecheck.Expr(ir.NewStringHeaderExpr(pos, data, n))
+
+	case exprGlossStrLen:
+		pos := r.pos()
+		x := r.expr()
+		n := typecheck.Expr(ir.NewUnaryExpr(pos, ir.OLEN, x))
+		return typecheck.Conv(n, types.Types[types.TUINT64])
+
 	case exprConvert:
 		implicit := r.Bool()
 		typ := r.typ()

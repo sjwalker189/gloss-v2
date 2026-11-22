@@ -38,9 +38,6 @@ func (check *Checker) funcBody(decl *declInfo, name string, sig *Signature, body
 	}
 	check.indent = 0
 
-	if check.gloss() {
-		check.lowerGoExprs(body)
-	}
 	check.stmtList(0, body.List)
 
 	if check.hasLabel && !check.conf.IgnoreBranchErrors {

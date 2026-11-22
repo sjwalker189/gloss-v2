@@ -733,15 +733,6 @@ func (p *printer) printRawNode(n Node) {
 	case *YieldStmt:
 		p.print(_Name, "yield", blank, n.Results)
 
-	case *GoExpr:
-		if c, ok := n.Call.(*CallExpr); ok {
-			if fl, ok := c.Fun.(*FuncLit); ok && fl.Block {
-				p.print(_Go, blank, fl.Body)
-				break
-			}
-		}
-		p.print(_Go, blank, n.Call)
-
 	case *ReturnStmt:
 		p.print(_Return)
 		if n.Results != nil {

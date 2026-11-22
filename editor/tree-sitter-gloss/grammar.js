@@ -193,7 +193,6 @@ module.exports = grammar(Go, {
       $.pipe_expression,
       $.list_literal,
       $.clone_expression,
-      $.go_expression,
     ),
 
     // fn(int) string
@@ -234,11 +233,6 @@ module.exports = grammar(Go, {
       field('operand', $._expression),
     )),
 
-    // t := go f(x), t = go { ... }
-    go_expression: $ => prec.right(-1, choice(
-      prec.dynamic(10, seq('go', field('body', $.block))),
-      seq('go', field('body', $._expression)),
-    )),
 
     // go f(x), go { ... }
     go_statement: $ => prec(1, choice(

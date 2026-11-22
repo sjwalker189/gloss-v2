@@ -472,11 +472,9 @@ func (l *lowerer) restTest(p *pattern, x path) syntax.Expr {
 	if p.kind != patVariant {
 		return nil
 	}
-	enum := AsEnumType(p.typ)
-	slots := EnumPayloadSlots(enum, p.index)
 	var cond syntax.Expr
 	for _, el := range p.elems {
-		cond = l.and(cond, l.patternTest(el.pat, x.sel(p.typ, enum.fields[slots[el.field]], slots[el.field])))
+		cond = l.and(cond, l.patternTest(el.pat, payloadField(x, p.typ, p.index, el.field)))
 	}
 	return cond
 }
@@ -491,24 +489,49 @@ type path struct {
 
 type pathStep struct {
 	recv  Type
-	f     *Var // nil: the step dereferences a Ref of type recv
+	f     *Var // nil: the step dereferences a Ref of type recv (or, with atoms, reads a payload field)
 	index int
+
+	// For the payload field of an enum variant (see payloadField): the
+	// slots holding it and its type.
+	atoms []int
+	ftype Type
 }
 
 // derefStep returns the path *p, for a p of the Ref type recv.
 func (p path) derefStep(recv Type) path {
-	steps := append(append([]pathStep(nil), p.steps...), pathStep{recv, nil, 0})
+	steps := append(append([]pathStep(nil), p.steps...), pathStep{recv: recv, index: 0})
 	return path{p.v, p.deref, steps}
 }
 
 // sel returns the path p.f.
 func (p path) sel(recv Type, f *Var, index int) path {
-	steps := append(append([]pathStep(nil), p.steps...), pathStep{recv, f, index})
+	steps := append(append([]pathStep(nil), p.steps...), pathStep{recv: recv, f: f, index: index})
 	return path{p.v, p.deref, steps}
+}
+
+// payload returns the path p.f for the field f, of type ftype, of the
+// payload of a variant of the enum type recv, stored in the slots atoms.
+func (p path) payload(recv Type, atoms []int, ftype Type) path {
+	steps := append(append([]pathStep(nil), p.steps...), pathStep{recv: recv, atoms: atoms, ftype: ftype})
+	return path{p.v, p.deref, steps}
+}
+
+// payloadField returns the path to the field i of the payload of variant
+// v of the enum type typ, at p.
+func payloadField(p path, typ Type, v, i int) path {
+	enum := AsEnumType(typ)
+	_, payload := EnumVariant(enum, v)
+	return p.payload(typ, EnumPayloadAtoms(enum, v)[i], payloadFields(payload)[i].typ)
 }
 
 // expr returns a new expression for the path p.
 func (l *lowerer) expr(p path) syntax.Expr {
+	return l.exprSteps(p, len(p.steps))
+}
+
+// exprSteps returns a new expression for the path p up to step n.
+func (l *lowerer) exprSteps(p path, n int) syntax.Expr {
 	var x syntax.Expr = l.use(p.v)
 	if p.deref {
 		op := new(syntax.Operation)
@@ -518,7 +541,11 @@ func (l *lowerer) expr(p path) syntax.Expr {
 		l.check.recordTypeAndValue(op, variable, p.v.typ.Underlying().(*Pointer).base, nil)
 		x = op
 	}
-	for _, st := range p.steps {
+	for k, st := range p.steps[:n] {
+		if st.atoms != nil {
+			x = l.decodePayload(x, st, func() syntax.Expr { return l.exprSteps(p, k) })
+			continue
+		}
 		if st.f == nil {
 			op := new(syntax.Operation)
 			op.SetPos(l.pos)
@@ -531,6 +558,44 @@ func (l *lowerer) expr(p path) syntax.Expr {
 		x = l.field(x, st.recv, st.f, st.index)
 	}
 	return x
+}
+
+// decodePayload returns the value of the payload field read by the step
+// st from the enum value x: the slot itself, a conversion of a pointer or
+// integer slot, or the string made of a data and a length slot. again
+// returns a new copy of x, for the second slot of a string.
+func (l *lowerer) decodePayload(x syntax.Expr, st pathStep, again func() syntax.Expr) syntax.Expr {
+	enum := AsEnumType(st.recv)
+	slot := func(x syntax.Expr, k int) syntax.Expr { return l.field(x, st.recv, enum.fields[k], k) }
+	if len(st.atoms) == 2 {
+		data := l.convertTo(NewPointer(Typ[Byte]), ptrSlotType, slot(x, st.atoms[0]))
+		n := l.convertTo(Typ[Int], wordSlotType, slot(again(), st.atoms[1]))
+		fun := syntax.NewName(l.pos, "String")
+		l.check.recordUse(fun, Unsafe.scope.Lookup("String"))
+		l.check.recordBuiltinType(fun, makeSig(Typ[String], NewPointer(Typ[Byte]), Typ[Int]))
+		c := new(syntax.CallExpr)
+		c.SetPos(l.pos)
+		c.Fun = fun
+		c.ArgList = []syntax.Expr{data, n}
+		c.StrHeader = true // the slots hold a valid string: no checks
+		l.check.recordTypeAndValue(c, value, Typ[String], nil)
+		return l.convertTo(st.ftype, Typ[String], c)
+	}
+	return l.convertTo(st.ftype, enum.fields[st.atoms[0]].typ, slot(x, st.atoms[0]))
+}
+
+// convertTo returns the conversion to(x), for x of type from, or x if
+// from is to.
+func (l *lowerer) convertTo(to, from Type, x syntax.Expr) syntax.Expr {
+	if Identical(from, to) {
+		return x
+	}
+	c := new(syntax.CallExpr)
+	c.SetPos(l.pos)
+	c.Fun = l.typeExpr(to)
+	c.ArgList = []syntax.Expr{x}
+	l.check.recordTypeAndValue(c, value, to, nil)
+	return c
 }
 
 // patternTest returns the condition under which the value at x matches
@@ -565,10 +630,8 @@ func (l *lowerer) patternTest(p *pattern, x path) syntax.Expr {
 		enum := AsEnumType(p.typ)
 		tag := enumTagField(enum)
 		cond := syntax.Expr(l.binary(syntax.Eql, l.expr(x.sel(p.typ, tag, EnumTagIndex(enum))), l.intConst(tag.typ, int64(p.index)), Typ[Bool]))
-		slots := EnumPayloadSlots(enum, p.index)
 		for _, el := range p.elems {
-			px := x.sel(p.typ, enum.fields[slots[el.field]], slots[el.field])
-			cond = l.and(cond, l.patternTest(el.pat, px))
+			cond = l.and(cond, l.patternTest(el.pat, payloadField(x, p.typ, p.index, el.field)))
 		}
 		return cond
 	}
@@ -605,12 +668,9 @@ func (l *lowerer) patternBinds(p *pattern, x path) []syntax.Stmt {
 		return l.patternBinds(p.elems[0].pat, x.derefStep(p.typ))
 
 	case patVariant:
-		enum := AsEnumType(p.typ)
-		slots := EnumPayloadSlots(enum, p.index)
 		var list []syntax.Stmt
 		for _, el := range p.elems {
-			px := x.sel(p.typ, enum.fields[slots[el.field]], slots[el.field])
-			list = append(list, l.patternBinds(el.pat, px)...)
+			list = append(list, l.patternBinds(el.pat, payloadField(x, p.typ, p.index, el.field))...)
 		}
 		return list
 	}

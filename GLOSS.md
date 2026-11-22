@@ -90,8 +90,6 @@ fn naturals() iter.Seq[int] {
 
 // Goroutines and channels
 ch := chan string(2)              // make(chan string, 2)
-h := go fetch(url)                // a Task
-h.wait()
 go { ch <- "ping" }
 fn worker(done send chan bool) { done <- true }
 
@@ -155,7 +153,7 @@ c.inc()
 | `unwrap` | `o.unwrap(fallback)` on `Option` and `Result` always takes the value to use instead; nothing in the prelude panics |
 | `clone`, `cmp` | `clone x` is a deep copy (slices, maps, Refs, structs, enums, tuples; strings are shared, channels and functions copied as references); `cmp(a, b)` is deep equality (nil and empty slices or maps are equal). For types known at compile time the compiler generates a copy or comparison function per type (`reflectdata/gloss_deep.go`); generic code uses the prelude's reflective versions |
 | Generators | a function returning `iter.Seq[T]` (or `iter.Seq2`, `Seq[T]`) with `yield v` statements is an iterator; stopping the loop early stops it |
-| Goroutines and channels | `chan T()` and `chan T(n)` make channels; `send chan T`, `recv chan T` are Go's `chan<- T`, `<-chan T`; `go { ... }` and `defer { ... }` run blocks; `t := go f(x)` returns a `Task` (`t.wait()`, `t.done()`), evaluating `f` and `x` first as `go` does |
+| Goroutines and channels | `chan T()` and `chan T(n)` make channels; `send chan T`, `recv chan T` are Go's `chan<- T`, `<-chan T`; `go { ... }` and `defer { ... }` run blocks |
 | Go interop | import any Go package; calls of functions returning `(..., error)` used as a single value are `Result`s, while `v, err := f()` still works |
 
 ### Removed from Go
@@ -183,7 +181,7 @@ bridge until it has its own standard library. The `gleam-syntax` branch
 added Gleam-style construction and pipelines; the `tour-syntax` branch
 implements the syntax of Gloss by Example (`fn`, `pub`, object literals,
 slices and maps with `List` and `Map`, labeled arguments, generators,
-`clone`/`cmp`, goroutine handles).
+`clone`/`cmp`).
 
 ### Tools
 
@@ -218,11 +216,14 @@ slices and maps with `List` and `Map`, labeled arguments, generators,
 
 ### Not yet supported
 
-- Fully overlapping enum payloads. Payload fields share storage only with
-  fields of identical types in other variants (each slot keeps its Go type,
-  so the garbage collector's pointer maps stay static), so an enum whose
-  variants hold different types is still as large as those types together,
-  plus its tag (stored last, in their padding when possible).
+- Fully overlapping enum payloads. Payload fields share storage by slot
+  class (pointers and Refs share `unsafe.Pointer` slots, 8-byte integers
+  share `uint64` slots, a string can be split into a data and a length
+  slot, other fields share slots of their own type), and each slot keeps a
+  Go type so the garbage collector's pointer maps stay static; fields of
+  other types (a float and a struct, say) still don't overlap. An enum
+  with a split string has generated equality and hash functions, and the
+  Delve `gp` command prints its strings as `string(N bytes)`.
 - Stack allocation of changed contexts.
 - `?` and switch expressions in `for` post statements, `case` expressions
   and `select` cases; `?` in arrow functions whose result type is

@@ -6,7 +6,7 @@ pipelines, optional lookups, dynamic values, context, string formatting and
 multiple results. `tour.go`/`tour.gl` add the features of the tour syntax:
 chained List methods and pipelines, Map methods, generators, Option-linked
 lists walked with `for Some(e) := cur`, `clone` and `cmp` (against
-hand-written deep copies and comparisons), goroutine handles, channels, and
+hand-written deep copies and comparisons), goroutines, channels, and
 object literals with labeled arguments. Both versions compute identical
 checksums (`go test -run 'Checksums' -v ./...`).
 

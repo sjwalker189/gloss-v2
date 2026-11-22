@@ -5,6 +5,9 @@
 package reflectdata
 
 import (
+	"fmt"
+	"hash/fnv"
+	"strconv"
 	"strings"
 
 	"cmd/compile/internal/base"
@@ -132,6 +135,16 @@ func glossDeepCall(call *ir.CallExpr) ir.Node {
 // needsDeepClone reports whether copying a value of type t shares
 // mutable state that clone must copy.
 func needsDeepClone(t *types.Type) bool {
+	if e, _ := glossEnumOf(t); e != nil {
+		for _, v := range e.variants {
+			for _, f := range v.fields {
+				if needsDeepClone(f.typ) {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	switch t.Kind() {
 	case types.TPTR, types.TSLICE, types.TMAP, types.TINTER:
 		return true
@@ -150,6 +163,19 @@ func needsDeepClone(t *types.Type) bool {
 // needsDeepEq reports whether == is not the deep comparison of values of
 // type t.
 func needsDeepEq(t *types.Type) bool {
+	if e, split := glossEnumOf(t); e != nil {
+		if split {
+			return true
+		}
+		for _, v := range e.variants {
+			for _, f := range v.fields {
+				if needsDeepEq(f.typ) {
+					return true
+				}
+			}
+		}
+		return !types.IsComparable(t)
+	}
 	switch t.Kind() {
 	case types.TPTR, types.TSLICE, types.TMAP, types.TINTER, types.TFUNC:
 		return true
@@ -251,6 +277,33 @@ func cloneFunc(t *types.Type) *ir.Func {
 			ir.NewRangeStmt(pos, i, nil, x, []ir.Node{set}, false),
 			ret(out))
 	case types.TSTRUCT:
+		if e, _ := glossEnumOf(t); e != nil {
+			// out := x; then, for the variant x holds, clone the payload
+			// fields that need it, read from and written back to their
+			// slots.
+			out := typecheck.TempAt(pos, fn, t)
+			body = append(body, ir.NewAssignStmt(pos, out, x))
+			for i, v := range e.variants {
+				var list []ir.Node
+				for _, f := range v.fields {
+					if !needsDeepClone(f.typ) || len(f.slots) != 1 {
+						continue // strings are immutable
+					}
+					c := clone(f.decode(pos, x), f.typ)
+					slot := ir.NewSelectorExpr(pos, ir.OXDOT, out, f.slots[0].Sym)
+					if !types.Identical(f.slots[0].Type, f.typ) {
+						c = typecheck.Conv(typecheck.Expr(c), f.slots[0].Type)
+					}
+					list = append(list, ir.NewAssignStmt(pos, slot, c))
+				}
+				if len(list) > 0 {
+					isV := ir.NewBinaryExpr(pos, ir.OEQ, ir.NewSelectorExpr(pos, ir.OXDOT, x, e.tag.Sym), ir.NewInt(pos, int64(i)))
+					body = append(body, ir.NewIfStmt(pos, isV, list, nil))
+				}
+			}
+			body = append(body, ret(out))
+			break
+		}
 		// out := x; out.f = clone(x.f) for each field f that needs it; return out
 		out := typecheck.TempAt(pos, fn, t)
 		body = append(body, ir.NewAssignStmt(pos, out, x))
@@ -360,6 +413,24 @@ func deepEqFunc(t *types.Type) *ir.Func {
 			ir.NewRangeStmt(pos, k, va, a, []ir.Node{get, test}, false),
 			retBool(true))
 	case types.TSTRUCT:
+		if e, _ := glossEnumOf(t); e != nil {
+			// The tags, then the payload fields of the variant.
+			tagA := ir.NewSelectorExpr(pos, ir.OXDOT, a, e.tag.Sym)
+			tagB := ir.NewSelectorExpr(pos, ir.OXDOT, b, e.tag.Sym)
+			body = append(body, ifNot(ir.NewBinaryExpr(pos, ir.OEQ, tagA, tagB)))
+			for i, v := range e.variants {
+				var list []ir.Node
+				for _, f := range v.fields {
+					list = append(list, ifNot(eq(f.decode(pos, a), f.decode(pos, b), f.typ)))
+				}
+				if len(list) > 0 {
+					isV := ir.NewBinaryExpr(pos, ir.OEQ, ir.NewSelectorExpr(pos, ir.OXDOT, a, e.tag.Sym), ir.NewInt(pos, int64(i)))
+					body = append(body, ir.NewIfStmt(pos, isV, list, nil))
+				}
+			}
+			body = append(body, retBool(true))
+			break
+		}
 		for _, f := range t.Fields() {
 			if f.Sym.IsBlank() {
 				continue
@@ -388,5 +459,221 @@ func deepEqFunc(t *types.Type) *ir.Func {
 	ir.WithFunc(fn, func() {
 		typecheck.Stmts(fn.Body)
 	})
+	return fn
+}
+
+// ----------------------------------------------------------------------------
+// Equality and hashing of enums with split strings
+
+// A Gloss enum (see types2's gloss_enum.go) can store a string payload
+// split into a data pointer slot and a length slot shared with other
+// variants' payloads. Comparing such an enum as the struct it is made of
+// would compare string pointers, so its equality and hash functions are
+// generated: they compare (or hash) the tags, then the fields of the
+// variant, read from their slots with their own types. Equality
+// signatures (see eqSignature) refer to such an enum as sigGlossEnum
+// followed by a fixed-length key; eqFunc and hashFunc call the enum's
+// functions for it.
+
+const (
+	sigGlossEnum    = 'X' // followed by glossEnumKeyLen bytes identifying the enum type
+	glossEnumKeyLen = 16
+)
+
+// glossEnumSigs maps the keys of enum types in signatures to the types.
+var glossEnumSigs = map[string]*types.Type{}
+
+// glossEnumKey returns the signature key of the enum type t.
+func glossEnumKey(t *types.Type) string {
+	h := fnv.New64a()
+	h.Write([]byte(types.TypeSymName(t)))
+	key := fmt.Sprintf("%016x", h.Sum64())
+	glossEnumSigs[key] = t
+	return key
+}
+
+// glossEnum describes the layout of a Gloss enum struct type.
+type glossEnum struct {
+	tag      *types.Field // the tag field
+	variants []glossVariant
+}
+
+type glossVariant struct {
+	fields []glossPayloadField
+}
+
+type glossPayloadField struct {
+	typ   *types.Type
+	slots []*types.Field // one, or two (data, length) for a split string
+}
+
+// glossEnumOf returns the layout of t if it is a Gloss enum struct, and
+// whether any of its strings are split.
+func glossEnumOf(t *types.Type) (*glossEnum, bool) {
+	if !t.IsStruct() || t.NumFields() < 2 {
+		return nil, false
+	}
+	fs := t.Fields()
+	if fs[0].Note != `gloss:"variants"` || fs[len(fs)-1].Note != `gloss:"enum"` || !fs[0].Type.IsArray() {
+		return nil, false
+	}
+	e := &glossEnum{tag: fs[len(fs)-1]}
+	split := false
+	for _, v := range fs[0].Type.Elem().Fields() {
+		atoms := strings.TrimSuffix(strings.TrimPrefix(v.Note, `gloss:"variant`), `"`)
+		var gv glossVariant
+		var payload []*types.Field
+		if v.Type.IsStruct() {
+			payload = v.Type.Fields()
+		}
+		i := 0
+		for _, f := range strings.Split(atoms, ",") {
+			if f == "" {
+				continue
+			}
+			pf := glossPayloadField{typ: payload[i].Type}
+			for _, a := range strings.Split(f, "+") {
+				n, _ := strconv.Atoi(a)
+				pf.slots = append(pf.slots, fs[n])
+			}
+			if len(pf.slots) == 2 {
+				split = true
+			}
+			gv.fields = append(gv.fields, pf)
+			i++
+		}
+		e.variants = append(e.variants, gv)
+	}
+	return e, split
+}
+
+// isGlossSplitEnum reports whether t is a Gloss enum with split strings.
+func isGlossSplitEnum(t *types.Type) bool {
+	_, split := glossEnumOf(t)
+	return split
+}
+
+// IsGlossSplitEnum reports whether t is a Gloss enum with split strings,
+// which == can't compare field by field.
+func IsGlossSplitEnum(t *types.Type) bool { return isGlossSplitEnum(t) }
+
+// decode returns the value of the payload field f of the enum value x.
+func (f glossPayloadField) decode(pos src.XPos, x ir.Node) ir.Node {
+	slot := func(s *types.Field) ir.Node { return ir.NewSelectorExpr(pos, ir.OXDOT, x, s.Sym) }
+	if len(f.slots) == 2 {
+		data := typecheck.Expr(slot(f.slots[0]))
+		n := typecheck.Conv(typecheck.Expr(slot(f.slots[1])), types.Types[types.TINT])
+		s := typecheck.Expr(ir.NewStringHeaderExpr(pos, data, n))
+		if !types.Identical(s.Type(), f.typ) {
+			s = typecheck.Conv(s, f.typ)
+		}
+		return s
+	}
+	v := typecheck.Expr(slot(f.slots[0]))
+	if !types.Identical(v.Type(), f.typ) {
+		v = typecheck.Conv(v, f.typ)
+	}
+	return v
+}
+
+// glossEnumEqFunc returns the generated func(p, q unsafe.Pointer) bool
+// reporting whether the enums of type t at p and q are equal.
+func glossEnumEqFunc(t *types.Type) *ir.Func {
+	sym := types.TypeSymLookup(".glosseq." + types.TypeSymName(t))
+	if sym.Def != nil {
+		return sym.Def.(*ir.Name).Func
+	}
+	e, _ := glossEnumOf(t)
+	pos := base.AutogeneratedPos
+	base.Pos = pos
+	fn := ir.NewFunc(pos, pos, sym, types.NewSignature(nil,
+		[]*types.Field{
+			types.NewField(pos, typecheck.Lookup("p"), types.Types[types.TUNSAFEPTR]),
+			types.NewField(pos, typecheck.Lookup("q"), types.Types[types.TUNSAFEPTR]),
+		},
+		[]*types.Field{types.NewField(pos, nil, types.Types[types.TBOOL])}))
+	sym.Def = fn.Nname
+	fn.SetDupok(true)
+	fn.Pragma |= ir.Noinline
+	typecheck.DeclFunc(fn)
+	a := ir.NewStarExpr(pos, typecheck.Conv(fn.Dcl[0], t.PtrTo()))
+	b := ir.NewStarExpr(pos, typecheck.Conv(fn.Dcl[1], t.PtrTo()))
+	ret := func(v bool) ir.Node { return ir.NewReturnStmt(pos, []ir.Node{ir.NewBool(pos, v)}) }
+	tagA := ir.NewSelectorExpr(pos, ir.OXDOT, a, e.tag.Sym)
+	tagB := ir.NewSelectorExpr(pos, ir.OXDOT, b, e.tag.Sym)
+	body := []ir.Node{ir.NewIfStmt(pos, ir.NewBinaryExpr(pos, ir.ONE, tagA, tagB), []ir.Node{ret(false)}, nil)}
+	for i, v := range e.variants {
+		if len(v.fields) == 0 {
+			continue
+		}
+		var tests []ir.Node
+		for _, f := range v.fields {
+			ne := ir.NewBinaryExpr(pos, ir.ONE, f.decode(pos, a), f.decode(pos, b))
+			tests = append(tests, ir.NewIfStmt(pos, ne, []ir.Node{ret(false)}, nil))
+		}
+		isV := ir.NewBinaryExpr(pos, ir.OEQ, ir.NewSelectorExpr(pos, ir.OXDOT, a, e.tag.Sym), ir.NewInt(pos, int64(i)))
+		body = append(body, ir.NewIfStmt(pos, isV, tests, nil))
+	}
+	body = append(body, ret(true))
+	fn.Body = body
+	typecheck.FinishFuncBody()
+	ir.WithFunc(fn, func() { typecheck.Stmts(fn.Body) })
+	return fn
+}
+
+// glossEnumHashFunc returns the generated func(p unsafe.Pointer, h
+// uintptr) uintptr hashing the enum of type t at p.
+func glossEnumHashFunc(t *types.Type) *ir.Func {
+	sym := types.TypeSymLookup(".glosshash." + types.TypeSymName(t))
+	if sym.Def != nil {
+		return sym.Def.(*ir.Name).Func
+	}
+	e, _ := glossEnumOf(t)
+	pos := base.AutogeneratedPos
+	base.Pos = pos
+	fn := ir.NewFunc(pos, pos, sym, types.NewSignature(nil,
+		[]*types.Field{
+			types.NewField(pos, typecheck.Lookup("p"), types.Types[types.TUNSAFEPTR]),
+			types.NewField(pos, typecheck.Lookup("h"), types.Types[types.TUINTPTR]),
+		},
+		[]*types.Field{types.NewField(pos, nil, types.Types[types.TUINTPTR])}))
+	sym.Def = fn.Nname
+	fn.SetDupok(true)
+	fn.Pragma |= ir.Noinline
+	typecheck.DeclFunc(fn)
+	np, nh := fn.Dcl[0], fn.Dcl[1]
+	a := ir.NewStarExpr(pos, typecheck.Conv(np, t.PtrTo()))
+	// hash hashes the value at the address p of type ft into h.
+	hash := func(p ir.Node, ft *types.Type) ir.Node {
+		var call ir.Node
+		switch {
+		case isGlossSplitEnum(ft):
+			call = typecheck.Call(pos, glossEnumHashFunc(ft).Nname, []ir.Node{p, nh}, false)
+		case types.AlgType(ft) == types.AMEM:
+			call = typecheck.Call(pos, typecheck.LookupRuntime("memhash"), []ir.Node{p, nh, ir.NewInt(pos, ft.Size())}, false)
+		default:
+			call = typecheck.Call(pos, hashFunc(eqSignature(ft)).Nname, []ir.Node{p, nh}, false)
+		}
+		return ir.NewAssignStmt(pos, nh, call)
+	}
+	tag := ir.NewSelectorExpr(pos, ir.OXDOT, a, e.tag.Sym)
+	body := []ir.Node{hash(typecheck.Conv(typecheck.NodAddr(tag), types.Types[types.TUNSAFEPTR]), e.tag.Type)}
+	for i, v := range e.variants {
+		if len(v.fields) == 0 {
+			continue
+		}
+		var list []ir.Node
+		for _, f := range v.fields {
+			tmp := typecheck.TempAt(pos, fn, f.typ)
+			list = append(list, ir.NewAssignStmt(pos, tmp, f.decode(pos, a)))
+			list = append(list, hash(typecheck.Conv(typecheck.NodAddr(tmp), types.Types[types.TUNSAFEPTR]), f.typ))
+		}
+		isV := ir.NewBinaryExpr(pos, ir.OEQ, ir.NewSelectorExpr(pos, ir.OXDOT, a, e.tag.Sym), ir.NewInt(pos, int64(i)))
+		body = append(body, ir.NewIfStmt(pos, isV, list, nil))
+	}
+	body = append(body, ir.NewReturnStmt(pos, []ir.Node{nh}))
+	fn.Body = body
+	typecheck.FinishFuncBody()
+	ir.WithFunc(fn, func() { typecheck.Stmts(fn.Body) })
 	return fn
 }
