@@ -52,8 +52,12 @@ API where Gloss has a better way to say it:
    Option[(string, string)]`, `utf8.decodeRune` still returns
    `(rune, int)` because `RuneError` is a value, not an absence.
 2. **Failure is a `Result`**, and its error type says what can go wrong:
-   a closed set of failures is an enum implementing `error`
-   (`strconv.NumError`), an open one is `error`.
+   a closed set of failures is an enum (`strconv.NumErrorKind`), an open
+   one is `error`. An error value larger than a word or two is returned as
+   a `Ref` (`Result[int, Ref[strconv.NumError]]`), so that the Result fits
+   in registers; build it in a `//go:noinline` function so the success path
+   stays small. A failure with a single cause is an `Option`
+   (`strconv.unquote`).
 3. **Collections returned are `List`s** (`strings.split` returns
    `List[string]`) so that they chain; parameters take slices (`[]T`),
    which a `List` is assignable to.
@@ -98,7 +102,7 @@ Ports go bottom up, each wave using only the ones before it.
 | `unicode/utf8` | done: `runeLen` returns `Option[int]`; matches Go on differential tests; 0.98x Go |
 | `math/bits` | done: API as Go's (`bits.len`); intrinsics as Go's; matches Go |
 | `math` | done: API as Go's; Go's assembly through `gloss/sys` where Go has it; bit-identical results; 1.00x Go |
-| `strconv` | next: algorithms from Go's `internal/strconv`; `parseInt` etc. return `Result[T, NumError]` with a `NumErrorKind` enum; `unquote` returns `Option`; no complex numbers |
+| `strconv` | done: algorithms from Go's `internal/strconv`; `parseInt`, `parseUint`, `parseFloat`, `parseBool`, `atoi` return `Result[T, Ref[NumError]]` (`NumError.kind` is a `NumErrorKind` enum: `Range`, `Syntax`, `Base(n)`, `BitSize(n)`); `unquote`, `unquoteChar`, `quotedPrefix` return `Option`; no complex numbers; identical to Go on differential tests; 1.04x Go |
 | `strings`, `bytes`, `unicode`, `errors`, `cmp` | to do (wave 1) |
 
 `glosstool port -goarch mips64` picks Go's portable files. What it can't

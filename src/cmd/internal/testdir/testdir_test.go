@@ -185,7 +185,7 @@ func goFiles(t *testing.T, dir string) []string {
 type runCmd func(...string) ([]byte, error)
 
 func compileFile(runcmd runCmd, longname string, flags []string) (out []byte, err error) {
-	cmd := []string{goTool, "tool", "compile", "-e", "-p=p", "-importcfg=" + stdlibImportcfgFile()}
+	cmd := []string{goTool, "tool", "compile", "-e", "-p=p", "-importcfg=" + importcfgFor(longname)}
 	cmd = append(cmd, flags...)
 	if *linkshared {
 		cmd = append(cmd, "-dynlink", "-installsuffix=dynlink")
@@ -196,7 +196,7 @@ func compileFile(runcmd runCmd, longname string, flags []string) (out []byte, er
 
 func compileInDir(runcmd runCmd, dir string, flags []string, importcfg string, pkgname string, names ...string) (out []byte, err error) {
 	if importcfg == "" {
-		importcfg = stdlibImportcfgFile()
+		importcfg = importcfgFor(names[0])
 	}
 	cmd := []string{goTool, "tool", "compile", "-e", "-D", "test", "-importcfg=" + importcfg}
 	if pkgname == "main" {
@@ -236,6 +236,49 @@ var stdlibImportcfgFile = sync.OnceValue(func() string {
 	}
 	return filename
 })
+
+// glossImportcfg is stdlibImportcfg with the import map of Gloss files: as
+// the go command resolves them, a Gloss file's import of a standard
+// package P is gloss/std/P when that exists, and golang/P is Go's P.
+var glossImportcfg = sync.OnceValue(func() string {
+	cmd := exec.Command(goTool, "list", "-e", "-f", "{{.ImportPath}}", "gloss/std/...")
+	cmd.Env = append(os.Environ(), "GOENV=off", "GOFLAGS=")
+	output, err := cmd.Output()
+	if err != nil {
+		log.Fatalf("'go list gloss/std/...' failed: %v", err)
+	}
+	var b strings.Builder
+	b.WriteString(stdlibImportcfg())
+	for _, line := range strings.Split(stdlibImportcfg(), "\n") {
+		if p, _, ok := strings.Cut(strings.TrimPrefix(line, "packagefile "), "="); ok && strings.HasPrefix(line, "packagefile ") && !strings.HasPrefix(p, "gloss/") {
+			fmt.Fprintf(&b, "\nimportmap golang/%s=%s", p, p)
+		}
+	}
+	for _, p := range strings.Fields(string(output)) {
+		if strings.HasPrefix(p, "gloss/std/") {
+			fmt.Fprintf(&b, "\nimportmap %s=%s", strings.TrimPrefix(p, "gloss/std/"), p)
+		}
+	}
+	return b.String()
+})
+
+var glossImportcfgFile = sync.OnceValue(func() string {
+	filename := filepath.Join(tmpDir, "importcfg.gloss")
+	err := os.WriteFile(filename, []byte(glossImportcfg()), 0644)
+	if err != nil {
+		log.Fatal(err)
+	}
+	return filename
+})
+
+// importcfgFor returns the import configuration file for compiling the
+// source file name: Gloss files see the Gloss standard packages.
+func importcfgFor(name string) string {
+	if strings.HasSuffix(name, ".gl") {
+		return glossImportcfgFile()
+	}
+	return stdlibImportcfgFile()
+}
 
 // linkFile links infile with the given importcfg and ldflags, writes to outfile.
 // infile can be the name of an object file or a go source file.
@@ -702,6 +745,9 @@ func (t test) run() error {
 
 	importcfg := func(pkgs []*goDirPkg) string {
 		cfg := stdlibImportcfg()
+		if len(pkgs) > 0 && strings.HasSuffix(pkgs[0].files[0], ".gl") {
+			cfg = glossImportcfg()
+		}
 		for _, pkg := range pkgs {
 			pkgpath := path.Join("test", trimSrcExt(pkg.files[0]))
 			cfg += "\npackagefile " + pkgpath + "=" + filepath.Join(tempDir, pkgpath+".a")
@@ -784,7 +830,7 @@ func (t test) run() error {
 		// Fail if wantError is true and compilation was successful and vice versa.
 		// Match errors produced by gc against errors in comments.
 		// TODO(gri) remove need for -C (disable printing of columns in error messages)
-		cmdline := []string{goTool, "tool", "compile", "-p=p", "-d=panic", "-C", "-e", "-importcfg=" + stdlibImportcfgFile(), "-o", "a.o"}
+		cmdline := []string{goTool, "tool", "compile", "-p=p", "-d=panic", "-C", "-e", "-importcfg=" + importcfgFor(long), "-o", "a.o"}
 		// No need to add -dynlink even if linkshared if we're just checking for errors...
 		cmdline = append(cmdline, flags...)
 		cmdline = append(cmdline, long)
@@ -1067,7 +1113,7 @@ func (t test) run() error {
 			// Because we run lots of trivial test programs,
 			// the time adds up.
 			pkg := filepath.Join(tempDir, "pkg.a")
-			if _, err := runcmd(goTool, "tool", "compile", "-p=main", "-importcfg="+stdlibImportcfgFile(), "-o", pkg, t.goFileName()); err != nil {
+			if _, err := runcmd(goTool, "tool", "compile", "-p=main", "-importcfg="+importcfgFor(t.goFileName()), "-o", pkg, t.goFileName()); err != nil {
 				return err
 			}
 			exe := filepath.Join(tempDir, "test.exe")

@@ -2164,8 +2164,9 @@ func (w *writer) expr(expr syntax.Expr) {
 		}
 		tv := w.p.typeAndValue(expr.Fun)
 		if tv.IsType() {
-			assert(len(expr.ArgList) == 1)
-			assert(!expr.HasDots)
+			if len(expr.ArgList) != 1 || expr.HasDots {
+				w.p.fatalf(expr, "unexpected conversion %v", syntax.String(expr))
+			}
 			w.convertExpr(tv.Type, expr.ArgList[0], false)
 			break
 		}

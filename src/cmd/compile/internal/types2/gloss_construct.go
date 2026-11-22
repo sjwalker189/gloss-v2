@@ -130,6 +130,12 @@ func (check *Checker) lowerConstructs(files []*syntax.File) {
 	}, func(e syntax.Expr) syntax.Expr {
 		return lits[e]
 	})
+	// A package-level initializer that is a construction is its literal.
+	for _, init := range check.Info.InitOrder {
+		if lit, ok := lits[init.Rhs]; ok {
+			init.Rhs = lit
+		}
+	}
 	// echo x refers to its operand x.
 	for e, arg := range check.echos {
 		if lit, ok := lits[syntax.Unparen(arg)]; ok {

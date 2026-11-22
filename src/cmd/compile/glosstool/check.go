@@ -124,11 +124,31 @@ func packagePath(dir string) string {
 type exportImporter struct {
 	dir      string
 	packages map[string]*types2.Package
+	gloss    bool // importing for a Gloss package: the Gloss standard packages shadow Go's
+}
+
+// glossStdPath returns the import path that a Gloss package's import of
+// path refers to, as the go command resolves it: gloss/std/P for a standard
+// package P that has a Gloss version, and P for golang/P.
+func glossStdPath(path string) string {
+	if after, ok := strings.CutPrefix(path, "golang/"); ok {
+		return after
+	}
+	if strings.HasPrefix(path, "gloss/") || strings.Contains(strings.SplitN(path, "/", 2)[0], ".") {
+		return path
+	}
+	if fi, err := os.Stat(filepath.Join(goroot(), "src", "gloss", "std", filepath.FromSlash(path))); err == nil && fi.IsDir() {
+		return "gloss/std/" + path
+	}
+	return path
 }
 
 func (im *exportImporter) Import(path string) (*types2.Package, error) {
 	if path == "unsafe" {
 		return types2.Unsafe, nil
+	}
+	if im.gloss {
+		path = glossStdPath(path)
 	}
 	resolveExports(im.dir, []string{path})
 	exportMu.Lock()
@@ -216,13 +236,16 @@ func (s *server) checkPackage(dir string) *pkgState {
 			}
 		}
 	}
+	for i, p := range imports {
+		imports[i] = glossStdPath(p)
+	}
 	resolveExports(dir, imports)
 
 	path := packagePath(dir)
 	conf := types2.Config{
 		Gloss:        true,
 		GlossNoLower: true,
-		Importer:     &exportImporter{dir: dir, packages: make(map[string]*types2.Package)},
+		Importer:     &exportImporter{dir: dir, packages: make(map[string]*types2.Package), gloss: true},
 		Sizes:        types2.SizesFor("gc", runtime.GOARCH),
 		Error: func(err error) {
 			if e, ok := err.(types2.Error); ok {
