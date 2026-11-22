@@ -163,6 +163,8 @@ Ports go bottom up, each wave using only the ones before it.
 | `fmt` | done: as Go's; prints Go's complex and `uintptr` values (through reflection and `gloss/sys`) but doesn't scan complex numbers; identical to Go's `sprintf` across verbs, flags and kinds of values; uses Go's `reflect` and `internal/fmtsort` for now |
 | `html`, `encoding/pem`, `encoding/ascii85`, `mime/quotedprintable` | done: as Go's (`pem.Block.Type` keeps its Go name: `type` is a keyword); identical to Go on differential tests |
 | `net/url` | done: as Go's; identical to Go on differential tests |
+| `regexp/syntax` | done: as Go's; identical parse, simplify and compile results |
+| `encoding/csv`, `text/tabwriter` | done: as Go's; identical to Go on differential tests |
 | `bufio` | done: as Go's; `ReadWriter` has named `reader` and `writer` fields and forwards their methods; identical to Go on differential tests |
 | `path` | done: as Go's |
 | `encoding`, `encoding/hex`, `encoding/base64`, `encoding/base32`, `encoding/binary` | done: as Go's; identical on differential tests; `binary.nativeEndian` forwards to the machine's order (a constant from `gloss/sys`); no complex numbers; `binary.read`/`write` use Go's `reflect` for now |
@@ -174,4 +176,6 @@ little-endian architecture without assembly in the standard library). What it ca
 translate it lists: `goto` and `fallthrough`, `&x` other than of a
 composite literal, `new` of unnamed types, embedding, `uintptr`. It rewrites
 `fallthrough` (copying the next case), `*p` (`p.get()`, `p.set(v)`),
-`return &x`, and locals used through their address (`Ref(T())`).
+`return &x`, locals used through their address (`Ref(T())`), embedded
+fields (named, with promoted selections rewritten), and pointers to slice
+elements (an index, or `sys.elemRef(s, i)`).
