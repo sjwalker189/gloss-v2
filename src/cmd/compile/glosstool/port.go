@@ -249,7 +249,7 @@ func expandFallthrough(name string, src []byte) ([]byte, error) {
 				next := sw.Body[i+1]
 				text := ""
 				if len(next.Body) > 0 {
-					start := x.off(syntax.StartPos(next.Body[0]))
+					start := x.off(stmtStart(next.Body[0]))
 					end := x.end(next.Body[len(next.Body)-1])
 					text = string(src[start:end])
 				}
@@ -270,6 +270,19 @@ func expandFallthrough(name string, src []byte) ([]byte, error) {
 		src = out
 	}
 	return nil, fmt.Errorf("%s: too many fallthrough statements", name)
+}
+
+// stmtStart returns the position of the first token of the statement s.
+func stmtStart(s syntax.Stmt) syntax.Pos {
+	switch s := s.(type) {
+	case *syntax.ExprStmt:
+		return syntax.StartPos(s.X)
+	case *syntax.AssignStmt:
+		return syntax.StartPos(s.Lhs)
+	case *syntax.SendStmt:
+		return syntax.StartPos(s.Chan)
+	}
+	return syntax.StartPos(s)
 }
 
 // planRenames decides the new names of the package's objects.
@@ -367,8 +380,7 @@ func (p *porter) planFields(st *types2.Struct) {
 	for i := range st.NumFields() {
 		f := st.Field(i)
 		if f.Embedded() {
-			p.note(f.Pos(), "embedded field %s: Gloss has no embedding; name the field", f.Name())
-			continue
+			continue // named by embeddedFields
 		}
 		if f.Exported() {
 			if c := lowerCamel(f.Name()); glossKeywords[c] {
@@ -509,8 +521,10 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 			if p.compatCall(x, n) {
 				return false
 			}
+			p.promoted(x, n)
 		case *syntax.StructType:
 			p.pubFields(x, n)
+			p.embeddedFields(x, n)
 		case *syntax.BranchStmt:
 			if n.Tok == syntax.Goto || n.Tok == syntax.Fallthrough {
 				p.note(n.Pos(), "%s: rewrite with labeled break/continue or a list of cases", n.Tok)
@@ -634,6 +648,90 @@ func (p *porter) copyChangedParams(x *fixer, recv *syntax.Field, ftype *syntax.F
 	}
 	o := x.off(body.Pos()) + 1 // after {
 	x.replace(o, o, decls.String())
+}
+
+// embeddedName returns the name of the field that the embedded field f
+// becomes: its type's name, lower camel (fmtFlags, reader).
+func embeddedName(f *types2.Var) string {
+	return lowerCamel(f.Name())
+}
+
+// embeddedFields names the embedded fields of the struct: Gloss has no
+// embedding. Selections promoted through them name them (promoted).
+func (p *porter) embeddedFields(x *fixer, st *syntax.StructType) {
+	for _, f := range st.FieldList {
+		if f.Name != nil {
+			continue
+		}
+		tv, ok := p.info.Types[f.Type]
+		if !ok {
+			continue
+		}
+		_ = tv
+		// The field object is recorded for the embedded type's name, whose
+		// type is renamed like a use of it.
+		var obj *types2.Var
+		syntax.Inspect(f.Type, func(n syntax.Node) bool {
+			if id, ok := n.(*syntax.Name); ok && obj == nil {
+				if v, ok := p.info.Defs[id].(*types2.Var); ok {
+					obj = v
+					t := v.Type()
+					if ptr, ok := t.(*types2.Pointer); ok {
+						t = ptr.Elem()
+					}
+					if named, ok := t.(*types2.Named); ok {
+						if c, ok := p.renamed[named.Obj()]; ok {
+							o := x.off(id.Pos())
+							x.replace(o, o+len(id.Value), c)
+						}
+					}
+				}
+			}
+			return obj == nil
+		})
+		name := lowerCamel(strings.TrimPrefix(syntax.String(f.Type), "*"))
+		if i := strings.LastIndex(name, "."); i >= 0 {
+			name = lowerCamel(name[i+1:])
+		}
+		if obj != nil {
+			name = embeddedName(obj)
+		}
+		prefix := name + " "
+		if obj != nil && obj.Exported() {
+			prefix = "pub " + prefix
+		}
+		o := x.off(syntax.StartPos(f.Type))
+		x.replace(o, o, prefix)
+	}
+}
+
+// promoted rewrites a selection promoted through embedded fields to name
+// them: x.plus is x.fmtFlags.plus when plus is a field of the embedded
+// fmtFlags.
+func (p *porter) promoted(x *fixer, sel *syntax.SelectorExpr) {
+	s := p.info.Selections[sel]
+	if s == nil || len(s.Index()) < 2 {
+		return
+	}
+	var path []string
+	t := s.Recv()
+	for _, i := range s.Index()[:len(s.Index())-1] {
+		if ptr, ok := t.Underlying().(*types2.Pointer); ok {
+			t = ptr.Elem()
+		}
+		st, ok := t.Underlying().(*types2.Struct)
+		if !ok {
+			return
+		}
+		f := st.Field(i)
+		if !f.Embedded() {
+			return
+		}
+		path = append(path, embeddedName(f))
+		t = f.Type()
+	}
+	e := x.end(sel.X)
+	x.replace(e, e, "."+strings.Join(path, "."))
 }
 
 // pubFields marks the struct's exported fields pub: Gloss exports a
