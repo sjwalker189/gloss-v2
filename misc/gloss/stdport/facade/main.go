@@ -49,6 +49,13 @@ func main() {
 	}
 	docs := packageDocs(fset, filepath.Join(*goroot, "src", path))
 	prefix := strings.ReplaceAll(path, "/", "")
+	pkgNames[pkg.Name()] = true
+	for _, imp := range pkg.Imports() {
+		pkgNames[imp.Name()] = true
+	}
+	for _, n := range []string{"sys", "io", "fs", "time", "context", "unsafe", "big", "hash", "crypto", "net", "url", "x509", "pkix", "tls", "os", "syscall"} {
+		pkgNames[n] = true
+	}
 	w := &writer{pkg: pkg, prefix: prefix, sysImports: map[string]bool{path: true}, stdImports: map[string]bool{"gloss/sys": true}}
 
 	scope := pkg.Scope()
@@ -121,7 +128,11 @@ func header(pkg string, imports map[string]bool, pkgDoc string) string {
 	if len(paths) > 0 {
 		b.WriteString("import (\n")
 		for _, p := range paths {
-			fmt.Fprintf(&b, "\t%q\n", p)
+			if name, path, ok := strings.Cut(p, " "); ok {
+				fmt.Fprintf(&b, "\t%s %q\n", name, path)
+			} else {
+				fmt.Fprintf(&b, "\t%q\n", p)
+			}
 		}
 		b.WriteString(")\n\n")
 	}
@@ -296,7 +307,9 @@ func (w *writer) typeText(t types.Type, inSys bool) string {
 		if inSys {
 			w.sysImports[obj.Pkg().Path()] = true
 		} else {
-			w.stdImports[obj.Pkg().Path()] = true
+			// Go's type: the facade wraps Go's API, and a ported Gloss
+			// package's type of the same name (big.Int) is another type.
+			w.stdImports[obj.Pkg().Name()+" golang/"+obj.Pkg().Path()] = true
 		}
 		return obj.Pkg().Name() + "." + obj.Name() + args
 	case *types.Basic:
@@ -362,10 +375,17 @@ func plainArgs(sig *types.Signature) string {
 	return strings.Join(a, ", ")
 }
 
+// pkgNames are the names that a parameter mustn't hide: the package's
+// and those of the packages the wrappers use.
+var pkgNames = map[string]bool{}
+
 func paramName(v *types.Var, i int) string {
 	n := v.Name()
 	if n == "" || n == "_" || keywords[n] {
 		return fmt.Sprintf("a%d", i)
+	}
+	if pkgNames[n] {
+		return n + "_" // cipher.NewGCM(cipher Block)
 	}
 	return n
 }

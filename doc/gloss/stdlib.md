@@ -185,7 +185,7 @@ Ports go bottom up, each wave using only the ones before it.
 | `path` | done: as Go's |
 | `encoding`, `encoding/hex`, `encoding/base64`, `encoding/base32`, `encoding/binary` | done: as Go's; identical on differential tests; `binary.nativeEndian` forwards to the machine's order (a constant from `gloss/sys`); no complex numbers; `binary.read`/`write` use Go's `reflect` for now |
 | `hash/maphash` | done: runtime-backed (the runtime's hash function): types and functions through `gloss/sys` |
-| `hash`, `hash/fnv`, `hash/adler32`, `hash/crc32`, `hash/crc64` | done: as Go's; identical sums; `crc32` uses the machine's CRC instructions through `gloss/sys` where Go does (1.0x Go) |
+| `hash`, `hash/fnv`, `hash/adler32`, `hash/crc32`, `hash/crc64` | done: as Go's (`hash`'s interfaces are Go's, through `gloss/sys`, so Gloss and Go hashes are interchangeable); identical sums; `crc32` uses the machine's CRC instructions through `gloss/sys` where Go does (1.0x Go) |
 | `compress/lzw` | done: as Go's; identical to Go on differential tests |
 | `net/netip` | done: as Go's; identical to Go on differential tests |
 | `net/textproto` | done: as Go's; reads the same headers as Go's |
@@ -204,6 +204,7 @@ Ports go bottom up, each wave using only the ones before it.
 | `os` | done: runtime-backed (system calls): made by `misc/gloss/stdport/facade`; `File`, `FileInfo`, `Process`, ... are Go's; the functions wrap Go's (no deprecated ones); `uintptr` file descriptors are `uint` |
 | `context`, `os/exec`, `os/signal`, `os/user`, `runtime`, `runtime/debug`, `reflect` | done: runtime-backed, made by the facade generator (Go's types, so `context.Context` and `reflect.Value` are shared with Go code; `runtime.caller` and `callers` skip the wrappers' frames); `uintptr` values are `sys.Uintptr` and `unsafe.Pointer` `sys.UnsafePointer` |
 | `testing`, `embed`, `unique`, `weak`, `plugin`, `runtime/pprof`, `runtime/trace`, `runtime/metrics` | done: runtime-backed, from the facade generator (generic types are generic aliases; functions naming unexported types, like `testing.MainStart`, are left out) |
+| `net`, `crypto` and `crypto/*` (`aes`, `cipher`, `ecdsa`, `rsa`, `sha256`, `tls`, `x509`, ...) | done: runtime-backed, from the facade generator: `net` rests on the runtime's network poller, and the crypto packages on assembly and the FIPS 140 module, constant-time code that a translation shouldn't re-derive. Their APIs speak Go's types (`*big.Int` is Go's `math/big`, `netip.Addr` Go's `net/netip`), which the facades import as `golang/...` |
 | `syscall` | not ported: its API differs per GOOS and GOARCH, and Go has frozen it (use `golang.org/x/sys`); Gloss code that imports it gets Go's |
 | `net/mail` | done: as Go's; identical to Go on differential tests |
 | `archive/tar`, `archive/zip`, `mime/multipart` | done: as Go's (embedded headers are named fields: `f.fileHeader.name`); read Go's test archives identically and write byte-identical archives |
