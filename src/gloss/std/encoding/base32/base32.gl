@@ -1,0 +1,622 @@
+// Copyright 2011 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package base32 implements base32 encoding as specified by RFC 4648.
+package base32
+
+import (
+	"io"
+	"slices"
+	"strconv"
+)
+
+/*
+ * Encodings
+ */
+
+// An Encoding is a radix 32 encoding/decoding scheme, defined by a
+// 32-character alphabet. The most common is the "base32" encoding
+// introduced for SASL GSSAPI and standardized in RFC 4648.
+// The alternate "base32hex" encoding is used in DNSSEC.
+pub type Encoding struct {
+	encode    [32]byte   // mapping of symbol index to symbol byte value
+	decodeMap [256]uint8 // mapping of symbol byte value to symbol index
+	padChar   rune
+}
+
+pub const (
+	stdPadding rune = '=' // Standard padding character
+	noPadding  rune = -1  // No padding
+)
+
+const (
+	decodeMapInitialize = "" +
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff" +
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff" +
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff" +
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff" +
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff" +
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff" +
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff" +
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff" +
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff" +
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff" +
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff" +
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff" +
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff" +
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff" +
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff" +
+		"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"
+	invalidIndex = '\xff'
+)
+
+// NewEncoding returns a new padded Encoding defined by the given alphabet,
+// which must be a 32-byte string that contains unique byte values and
+// does not contain the padding character or CR / LF ('\r', '\n').
+// The alphabet is treated as a sequence of byte values
+// without any special treatment for multi-byte UTF-8.
+// The resulting Encoding uses the default padding character ('='),
+// which may be changed or disabled via [Encoding.WithPadding].
+pub fn newEncoding(encoder string) Ref[Encoding] {
+	if len(encoder) != 32 {
+		panic("encoding alphabet is not 32-bytes long")
+	}
+
+	e := Ref(Encoding())
+	e.padChar = stdPadding
+	copy(e.encode[:], encoder)
+	copy(e.decodeMap[:], decodeMapInitialize)
+
+	for i := 0; i < len(encoder); i++ {
+		// Note: While we document that the alphabet cannot contain
+		// the padding character, we do not enforce it since we do not know
+		// if the caller intends to switch the padding from StdPadding later.
+		switch {
+		case encoder[i] == '\n' || encoder[i] == '\r':
+			panic("encoding alphabet contains newline character")
+		case e.decodeMap[encoder[i]] != invalidIndex:
+			panic("encoding alphabet includes duplicate symbols")
+		}
+		e.decodeMap[encoder[i]] = uint8(i)
+	}
+	return e
+}
+
+// StdEncoding is the standard base32 encoding, as defined in RFC 4648.
+pub var stdEncoding = newEncoding("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+
+// HexEncoding is the “Extended Hex Alphabet” defined in RFC 4648.
+// It is typically used in DNS.
+pub var hexEncoding = newEncoding("0123456789ABCDEFGHIJKLMNOPQRSTUV")
+
+// WithPadding creates a new encoding identical to enc except
+// with a specified padding character, or NoPadding to disable padding.
+// The padding character must not be '\r' or '\n',
+// must not be contained in the encoding's alphabet,
+// must not be negative, and must be a rune equal or below '\xff'.
+// Padding characters above '\x7f' are encoded as their exact byte value
+// rather than using the UTF-8 representation of the codepoint.
+pub fn (enc Encoding) withPadding(padding rune) Ref[Encoding] {
+	enc_ := enc
+	switch {
+	case padding < noPadding || padding == '\r' || padding == '\n' || padding > 0xff:
+		panic("invalid padding")
+	case padding != noPadding && enc_.decodeMap[byte(padding)] != invalidIndex:
+		panic("padding contained in alphabet")
+	}
+	enc_.padChar = padding
+	return Ref(enc_)
+}
+
+/*
+ * Encoder
+ */
+
+// Encode encodes src using the encoding enc,
+// writing [Encoding.EncodedLen](len(src)) bytes to dst.
+//
+// The encoding pads the output to a multiple of 8 bytes,
+// so Encode is not appropriate for use on individual blocks
+// of a large data stream. Use [NewEncoder] instead.
+pub fn (enc Ref[Encoding]) encode(dst, src []byte) {
+	dst_ := dst
+	src_ := src
+	if len(src_) == 0 {
+		return
+	}
+	// enc is a pointer receiver, so the use of enc.encode within the hot
+	// loop below means a nil check at every operation. Lift that nil check
+	// outside of the loop to speed up the encoder.
+	_ = enc.encode
+
+	for len(src_) >= 5 {
+		// Combining two 32 bit loads allows the same code to be used
+		// for 32 and 64 bit platforms.
+		hi := uint32(src_[0])<<24 | uint32(src_[1])<<16 | uint32(src_[2])<<8 | uint32(src_[3])
+		lo := hi<<8 | uint32(src_[4])
+
+		_ = dst_[7] // Eliminate bounds checks below.
+		dst_[0] = enc.encode[(hi>>27)&0x1F]
+		dst_[1] = enc.encode[(hi>>22)&0x1F]
+		dst_[2] = enc.encode[(hi>>17)&0x1F]
+		dst_[3] = enc.encode[(hi>>12)&0x1F]
+		dst_[4] = enc.encode[(hi>>7)&0x1F]
+		dst_[5] = enc.encode[(hi>>2)&0x1F]
+		dst_[6] = enc.encode[(lo>>5)&0x1F]
+		dst_[7] = enc.encode[(lo)&0x1F]
+
+		src_ = src_[5:]
+		dst_ = dst_[8:]
+	}
+
+	// Add the remaining small block
+	if len(src_) == 0 {
+		return
+	}
+
+	// Encode the remaining bytes in reverse order.
+	val := uint32(0)
+	switch len(src_) {
+	case 4:
+		val |= uint32(src_[3])
+		dst_[6] = enc.encode[val<<3&0x1F]
+		dst_[5] = enc.encode[val>>2&0x1F]
+		val |= uint32(src_[2]) << 8
+		dst_[4] = enc.encode[val>>7&0x1F]
+		val |= uint32(src_[1]) << 16
+		dst_[3] = enc.encode[val>>12&0x1F]
+		dst_[2] = enc.encode[val>>17&0x1F]
+		val |= uint32(src_[0]) << 24
+		dst_[1] = enc.encode[val>>22&0x1F]
+		dst_[0] = enc.encode[val>>27&0x1F]
+	case 3:
+		val |= uint32(src_[2]) << 8
+		dst_[4] = enc.encode[val>>7&0x1F]
+		val |= uint32(src_[1]) << 16
+		dst_[3] = enc.encode[val>>12&0x1F]
+		dst_[2] = enc.encode[val>>17&0x1F]
+		val |= uint32(src_[0]) << 24
+		dst_[1] = enc.encode[val>>22&0x1F]
+		dst_[0] = enc.encode[val>>27&0x1F]
+	case 2:
+		val |= uint32(src_[1]) << 16
+		dst_[3] = enc.encode[val>>12&0x1F]
+		dst_[2] = enc.encode[val>>17&0x1F]
+		val |= uint32(src_[0]) << 24
+		dst_[1] = enc.encode[val>>22&0x1F]
+		dst_[0] = enc.encode[val>>27&0x1F]
+	case 1:
+		val |= uint32(src_[0]) << 24
+		dst_[1] = enc.encode[val>>22&0x1F]
+		dst_[0] = enc.encode[val>>27&0x1F]
+	}
+
+	// Pad the final quantum
+	if enc.padChar != noPadding {
+		nPad := (len(src_) * 8 / 5) + 1
+		for i := nPad; i < 8; i++ {
+			dst_[i] = byte(enc.padChar)
+		}
+	}
+}
+
+// AppendEncode appends the base32 encoded src to dst
+// and returns the extended buffer.
+pub fn (enc Ref[Encoding]) appendEncode(dst, src []byte) []byte {
+	dst_ := dst
+	n := enc.encodedLen(len(src))
+	dst_ = slices.grow(dst_, n)
+	enc.encode(dst_[len(dst_):][:n], src)
+	return dst_[:len(dst_)+n]
+}
+
+// EncodeToString returns the base32 encoding of src.
+pub fn (enc Ref[Encoding]) encodeToString(src []byte) string {
+	buf := make([]byte, enc.encodedLen(len(src)))
+	enc.encode(buf, src)
+	return string(buf)
+}
+
+type Encoder struct {
+	err  error
+	enc  Ref[Encoding]
+	w    io.Writer
+	buf  [5]byte    // buffered data waiting to be encoded
+	nbuf int        // number of bytes in buf
+	out  [1024]byte // output buffer
+}
+
+pub fn (e Ref[Encoder]) write(p []byte) (n int, err error) {
+	p_ := p
+	if e.err != nil {
+		return 0, e.err
+	}
+
+	// Leading fringe.
+	if e.nbuf > 0 {
+		var i int
+		for i = 0; i < len(p_) && e.nbuf < 5; i++ {
+			e.buf[e.nbuf] = p_[i]
+			e.nbuf++
+		}
+		n += i
+		p_ = p_[i:]
+		if e.nbuf < 5 {
+			return
+		}
+		e.enc.encode(e.out[0:], e.buf[0:])
+		if _, e.err = e.w.write(e.out[0:8]); e.err != nil {
+			return n, e.err
+		}
+		e.nbuf = 0
+	}
+
+	// Large interior chunks.
+	for len(p_) >= 5 {
+		nn := len(e.out) / 8 * 5
+		if nn > len(p_) {
+			nn = len(p_)
+			nn -= nn % 5
+		}
+		e.enc.encode(e.out[0:], p_[0:nn])
+		if _, e.err = e.w.write(e.out[0 : nn/5*8]); e.err != nil {
+			return n, e.err
+		}
+		n += nn
+		p_ = p_[nn:]
+	}
+
+	// Trailing fringe.
+	copy(e.buf[:], p_)
+	e.nbuf = len(p_)
+	n += len(p_)
+	return
+}
+
+// Close flushes any pending output from the encoder.
+// It is an error to call Write after calling Close.
+pub fn (e Ref[Encoder]) close() error {
+	// If there's anything left in the buffer, flush it out
+	if e.err == nil && e.nbuf > 0 {
+		e.enc.encode(e.out[0:], e.buf[0:e.nbuf])
+		encodedLen := e.enc.encodedLen(e.nbuf)
+		e.nbuf = 0
+		_, e.err = e.w.write(e.out[0:encodedLen])
+	}
+	return e.err
+}
+
+// NewEncoder returns a new base32 stream encoder. Data written to
+// the returned writer will be encoded using enc and then written to w.
+// Base32 encodings operate in 5-byte blocks; when finished
+// writing, the caller must Close the returned encoder to flush any
+// partially written blocks.
+pub fn newEncoder(enc Ref[Encoding], w io.Writer) io.WriteCloser {
+	return Ref(Encoder(enc: enc, w: w))
+}
+
+// EncodedLen returns the length in bytes of the base32 encoding
+// of an input buffer of length n.
+pub fn (enc Ref[Encoding]) encodedLen(n int) int {
+	if enc.padChar == noPadding {
+		return n/5*8 + (n%5*8+4)/5
+	}
+	return (n + 4) / 5 * 8
+}
+
+/*
+ * Decoder
+ */
+
+pub type CorruptInputError int64
+
+pub fn (e CorruptInputError) error() string {
+	return "illegal base32 data at input byte " + strconv.formatInt(int64(e), 10)
+}
+
+// decode is like Decode but returns an additional 'end' value, which
+// indicates if end-of-message padding was encountered and thus any
+// additional data is an error. This method assumes that src has been
+// stripped of all supported whitespace ('\r' and '\n').
+fn (enc Ref[Encoding]) decodeQuanta(dst, src []byte) (n int, end bool, err error) {
+	src_ := src
+	// Lift the nil check outside of the loop.
+	_ = enc.decodeMap
+
+	dsti := 0
+	olen := len(src_)
+
+	for len(src_) > 0 && !end {
+		// Decode quantum using the base32 alphabet
+		var dbuf [8]byte
+		dlen := 8
+
+		for j := 0; j < 8; {
+
+			if len(src_) == 0 {
+				if enc.padChar != noPadding {
+					// We have reached the end and are missing padding
+					return n, false, CorruptInputError(olen - len(src_) - j)
+				}
+				// We have reached the end and are not expecting any padding
+				dlen, end = j, true
+				break
+			}
+			in := src_[0]
+			src_ = src_[1:]
+			if in == byte(enc.padChar) && j >= 2 && len(src_) < 8 {
+				// We've reached the end and there's padding
+				if len(src_)+j < 8-1 {
+					// not enough padding
+					return n, false, CorruptInputError(olen)
+				}
+				for k := 0; k < 8-1-j; k++ {
+					if len(src_) > k && src_[k] != byte(enc.padChar) {
+						// incorrect padding
+						return n, false, CorruptInputError(olen - len(src_) + k - 1)
+					}
+				}
+				dlen, end = j, true
+				// 7, 5 and 2 are not valid padding lengths, and so 1, 3 and 6 are not
+				// valid dlen values. See RFC 4648 Section 6 "Base 32 Encoding" listing
+				// the five valid padding lengths, and Section 9 "Illustrations and
+				// Examples" for an illustration for how the 1st, 3rd and 6th base32
+				// src bytes do not yield enough information to decode a dst byte.
+				if dlen == 1 || dlen == 3 || dlen == 6 {
+					return n, false, CorruptInputError(olen - len(src_) - 1)
+				}
+				break
+			}
+			dbuf[j] = enc.decodeMap[in]
+			if dbuf[j] == 0xFF {
+				return n, false, CorruptInputError(olen - len(src_) - 1)
+			}
+			j++
+		}
+
+		// Pack 8x 5-bit source blocks into 5 byte destination
+		// quantum
+		switch dlen {
+		case 8:
+			dst[dsti+4] = dbuf[6]<<5 | dbuf[7]
+			n++
+			dst[dsti+3] = dbuf[4]<<7 | dbuf[5]<<2 | dbuf[6]>>3
+			n++
+			dst[dsti+2] = dbuf[3]<<4 | dbuf[4]>>1
+			n++
+			dst[dsti+1] = dbuf[1]<<6 | dbuf[2]<<1 | dbuf[3]>>4
+			n++
+			dst[dsti+0] = dbuf[0]<<3 | dbuf[1]>>2
+			n++
+		case 7:
+			dst[dsti+3] = dbuf[4]<<7 | dbuf[5]<<2 | dbuf[6]>>3
+			n++
+			dst[dsti+2] = dbuf[3]<<4 | dbuf[4]>>1
+			n++
+			dst[dsti+1] = dbuf[1]<<6 | dbuf[2]<<1 | dbuf[3]>>4
+			n++
+			dst[dsti+0] = dbuf[0]<<3 | dbuf[1]>>2
+			n++
+		case 5:
+			dst[dsti+2] = dbuf[3]<<4 | dbuf[4]>>1
+			n++
+			dst[dsti+1] = dbuf[1]<<6 | dbuf[2]<<1 | dbuf[3]>>4
+			n++
+			dst[dsti+0] = dbuf[0]<<3 | dbuf[1]>>2
+			n++
+		case 4:
+			dst[dsti+1] = dbuf[1]<<6 | dbuf[2]<<1 | dbuf[3]>>4
+			n++
+			dst[dsti+0] = dbuf[0]<<3 | dbuf[1]>>2
+			n++
+		case 2:
+			dst[dsti+0] = dbuf[0]<<3 | dbuf[1]>>2
+			n++
+		}
+		dsti += 5
+	}
+	return n, end, nil
+}
+
+// Decode decodes src using the encoding enc. It writes at most
+// [Encoding.DecodedLen](len(src)) bytes to dst and returns the number of bytes
+// written. The caller must ensure that dst is large enough to hold all
+// the decoded data. If src contains invalid base32 data, it will return the
+// number of bytes successfully written and [CorruptInputError].
+// Newline characters (\r and \n) are ignored.
+pub fn (enc Ref[Encoding]) decode(dst, src []byte) (n int, err error) {
+	buf := make([]byte, len(src))
+	l := stripNewlines(buf, src)
+	n, _, err = enc.decodeQuanta(dst, buf[:l])
+	return
+}
+
+// AppendDecode appends the base32 decoded src to dst
+// and returns the extended buffer.
+// If the input is malformed, it returns the partially decoded src and an error.
+// New line characters (\r and \n) are ignored.
+pub fn (enc Ref[Encoding]) appendDecode(dst, src []byte) ([]byte, error) {
+	dst_ := dst
+	// Compute the output size without padding to avoid over allocating.
+	n := len(src)
+	for n > 0 && rune(src[n-1]) == enc.padChar {
+		n--
+	}
+	n = decodedLen(n, noPadding)
+
+	dst_ = slices.grow(dst_, n)
+	n, err := enc.decode(dst_[len(dst_):][:n], src)
+	return dst_[:len(dst_)+n], err
+}
+
+// DecodeString returns the bytes represented by the base32 string s.
+// If the input is malformed, it returns the partially decoded data and
+// [CorruptInputError]. New line characters (\r and \n) are ignored.
+pub fn (enc Ref[Encoding]) decodeString(s string) ([]byte, error) {
+	buf := []byte(s)
+	l := stripNewlines(buf, buf)
+	n, _, err := enc.decodeQuanta(buf, buf[:l])
+	return buf[:n], err
+}
+
+type Decoder struct {
+	err    error
+	enc    Ref[Encoding]
+	r      io.Reader
+	end    bool       // saw end of message
+	buf    [1024]byte // leftover input
+	nbuf   int
+	out    []byte // leftover decoded output
+	outbuf [1024 / 8 * 5]byte
+}
+
+fn readEncodedData(r io.Reader, buf []byte, min int, expectsPadding bool) (n int, err error) {
+	for n < min && err == nil {
+		var nn int
+		nn, err = r.read(buf[n:])
+		n += nn
+	}
+	// data was read, less than min bytes could be read
+	if n < min && n > 0 && err == io.eof {
+		err = io.errUnexpectedEOF
+	}
+	// no data was read, the buffer already contains some data
+	// when padding is disabled this is not an error, as the message can be of
+	// any length
+	if expectsPadding && min < 8 && n == 0 && err == io.eof {
+		err = io.errUnexpectedEOF
+	}
+	return
+}
+
+pub fn (d Ref[Decoder]) read(p []byte) (n int, err error) {
+	// Use leftover decoded output from last read.
+	if len(d.out) > 0 {
+		n = copy(p, d.out)
+		d.out = d.out[n:]
+		if len(d.out) == 0 {
+			return n, d.err
+		}
+		return n, nil
+	}
+
+	if d.err != nil {
+		return 0, d.err
+	}
+
+	// Read a chunk.
+	nn := (len(p) + 4) / 5 * 8
+	if nn < 8 {
+		nn = 8
+	}
+	if nn > len(d.buf) {
+		nn = len(d.buf)
+	}
+
+	// Minimum amount of bytes that needs to be read each cycle
+	var min int
+	var expectsPadding bool
+	if d.enc.padChar == noPadding {
+		min = 1
+		expectsPadding = false
+	} else {
+		min = 8 - d.nbuf
+		expectsPadding = true
+	}
+
+	nn, d.err = readEncodedData(d.r, d.buf[d.nbuf:nn], min, expectsPadding)
+	d.nbuf += nn
+	if d.nbuf < min {
+		return 0, d.err
+	}
+	if nn > 0 && d.end {
+		return 0, CorruptInputError(0)
+	}
+
+	// Decode chunk into p, or d.out and then p if p is too small.
+	var nr int
+	if d.enc.padChar == noPadding {
+		nr = d.nbuf
+	} else {
+		nr = d.nbuf / 8 * 8
+	}
+	nw := d.enc.decodedLen(d.nbuf)
+
+	if nw > len(p) {
+		nw, d.end, err = d.enc.decodeQuanta(d.outbuf[0:], d.buf[0:nr])
+		d.out = d.outbuf[0:nw]
+		n = copy(p, d.out)
+		d.out = d.out[n:]
+	} else {
+		n, d.end, err = d.enc.decodeQuanta(p, d.buf[0:nr])
+	}
+	d.nbuf -= nr
+	for i := 0; i < d.nbuf; i++ {
+		d.buf[i] = d.buf[i+nr]
+	}
+
+	if err != nil && (d.err == nil || d.err == io.eof) {
+		d.err = err
+	}
+
+	if len(d.out) > 0 {
+		// We cannot return all the decoded bytes to the caller in this
+		// invocation of Read, so we return a nil error to ensure that Read
+		// will be called again.  The error stored in d.err, if any, will be
+		// returned with the last set of decoded bytes.
+		return n, nil
+	}
+
+	return n, d.err
+}
+
+type NewlineFilteringReader struct {
+	wrapped io.Reader
+}
+
+// stripNewlines removes newline characters and returns the number
+// of non-newline characters copied to dst.
+fn stripNewlines(dst, src []byte) int {
+	offset := 0
+	for _, b := range src {
+		if b == '\r' || b == '\n' {
+			continue
+		}
+		dst[offset] = b
+		offset++
+	}
+	return offset
+}
+
+pub fn (r Ref[NewlineFilteringReader]) read(p []byte) (int, error) {
+	n, err := r.wrapped.read(p)
+	for n > 0 {
+		s := p[0:n]
+		offset := stripNewlines(s, s)
+		if err != nil || offset > 0 {
+			return offset, err
+		}
+		// Previous buffer entirely whitespace, read again
+		n, err = r.wrapped.read(p)
+	}
+	return n, err
+}
+
+// NewDecoder constructs a new base32 stream decoder.
+pub fn newDecoder(enc Ref[Encoding], r io.Reader) io.Reader {
+	return Ref(Decoder(enc: enc, r: Ref(NewlineFilteringReader(r))))
+}
+
+// DecodedLen returns the maximum length in bytes of the decoded data
+// corresponding to n bytes of base32-encoded data.
+pub fn (enc Ref[Encoding]) decodedLen(n int) int {
+	return decodedLen(n, enc.padChar)
+}
+
+fn decodedLen(n int, padChar rune) int {
+	if padChar == noPadding {
+		return n/8*5 + n%8*5/8
+	}
+	return n / 8 * 5
+}

@@ -151,10 +151,12 @@ Ports go bottom up, each wave using only the ones before it.
 | `sync/atomic` | done: the types are Go's (aliases through `gloss/sys`); the functions take `Ref`s and compile to the same instructions as Go's |
 | `sync` | done: the types are Go's (aliases through `gloss/sys`): they rest on the runtime; `onceFunc`, `onceValue`, `onceValues` |
 | `io` | done: as Go's; the errors (`eof`, ...) are Go's values through `gloss/sys`, so Go's readers and Gloss code agree; unexported types that share an exported constructor's name are `...Impl`; embedded fields are named |
-| `encoding`, `encoding/hex` | done: as Go's; `hex` identical on differential tests |
-| `hash`, `hash/fnv`, `hash/adler32` | done: as Go's; identical sums |
+| `encoding`, `encoding/hex`, `encoding/base64`, `encoding/base32` | done: as Go's; identical on differential tests |
+| `hash`, `hash/fnv`, `hash/adler32`, `hash/crc32`, `hash/crc64` | done: as Go's; identical sums; `crc32` uses the machine's CRC instructions through `gloss/sys` where Go does (1.0x Go) |
 
 `glosstool port` picks Go's portable files, as for `mips64le` (a
 little-endian architecture without assembly in the standard library). What it can't
 translate it lists: `goto` and `fallthrough`, `&x` other than of a
-composite literal, pointer dereferences, `new`, embedding, `uintptr`.
+composite literal, `new` of unnamed types, embedding, `uintptr`. It rewrites
+`fallthrough` (copying the next case), `*p` (`p.get()`, `p.set(v)`),
+`return &x`, and locals used through their address (`Ref(T())`).

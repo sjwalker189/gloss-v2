@@ -128,6 +128,10 @@ func newPorter(dir string, names []string) (*porter, error) {
 		if err != nil {
 			return nil, err
 		}
+		src, err = expandFallthrough(name, src)
+		if err != nil {
+			return nil, err
+		}
 		f, err := syntax.Parse(syntax.NewFileBase(name), bytes.NewReader(src), nil, nil, syntax.CheckBranches)
 		if err != nil {
 			return nil, err
@@ -195,6 +199,67 @@ var glossKeywords = map[string]bool{
 
 func (p *porter) note(pos syntax.Pos, format string, args ...any) {
 	p.notes = append(p.notes, fmt.Sprintf("%s:%d:%d: %s", pos.Base().Filename(), pos.Line(), pos.Col(), fmt.Sprintf(format, args...)))
+}
+
+// expandFallthrough replaces each fallthrough statement of the Go source
+// with the statements of the next case (Gloss has no fallthrough):
+//
+//	case 4:            case 4:
+//		a()                a()
+//		fallthrough        b()
+//	case 3:            case 3:
+//		b()                b()
+//
+// It works on the Go source, before type-checking, so that the copies are
+// translated like the rest.
+func expandFallthrough(name string, src []byte) ([]byte, error) {
+	for range 64 {
+		f, err := syntax.Parse(syntax.NewFileBase(name), bytes.NewReader(src), nil, nil, 0)
+		if err != nil {
+			return nil, err
+		}
+		x := newFixer(src)
+		done := false
+		syntax.Inspect(f, func(n syntax.Node) bool {
+			sw, ok := n.(*syntax.SwitchStmt)
+			if !ok || done {
+				return !done
+			}
+			// The last fallthrough first, so that the case it copies has
+			// no fallthrough left.
+			for i := len(sw.Body) - 2; i >= 0; i-- {
+				c := sw.Body[i]
+				if len(c.Body) == 0 {
+					continue
+				}
+				br, ok := c.Body[len(c.Body)-1].(*syntax.BranchStmt)
+				if !ok || br.Tok != syntax.Fallthrough {
+					continue
+				}
+				next := sw.Body[i+1]
+				text := ""
+				if len(next.Body) > 0 {
+					start := x.off(syntax.StartPos(next.Body[0]))
+					end := x.end(next.Body[len(next.Body)-1])
+					text = string(src[start:end])
+				}
+				o := x.off(br.Pos())
+				x.replace(o, o+len("fallthrough"), text)
+				done = true // one at a time
+				return false
+			}
+			return true
+		})
+		if !done {
+			return src, nil
+		}
+		out, err := x.apply()
+		if err != nil {
+			return nil, err
+		}
+		src = out
+	}
+	return nil, fmt.Errorf("%s: too many fallthrough statements", name)
 }
 
 // planRenames decides the new names of the package's objects.
