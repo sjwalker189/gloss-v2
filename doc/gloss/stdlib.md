@@ -177,6 +177,11 @@ Ports go bottom up, each wave using only the ones before it.
 | `image/color`, `image/color/palette` | done: as Go's; initialism-led names keep their Go spelling (`RGBA`, `RGBToYCbCr`), so Gloss colors are Go `color.Color`s; Gloss code still writes `c.rgba()` |
 | `compress/flate` | done: as Go's; byte-identical output at every level; `huffmanBlock`'s state machine is a loop (`misc/gloss/stdport/pre/compress_flate.py`); 1.01x Go |
 | `compress/bzip2`, `index/suffixarray`, `text/scanner` | done: as Go's; identical to Go on differential tests (`suffixarray`'s generated code keeps its gotos as labeled breaks) |
+| `compress/gzip`, `compress/zlib` | done: as Go's; byte-identical output |
+| `image` | done: as Go's; identical pixels and geometry on differential tests |
+| `io/fs`, `mime` | done: as Go's (`FileMode.Type` keeps its Go name: `type` is a keyword); `fs.PathError` is Go's (through `gloss/sys`) so that errors from Go's `os` match it; identical to Go on differential tests |
+| `flag` | done: as Go's (`flag.Func` keeps its Go name); parses and reports errors as Go's |
+| `log`, `log/internal` | done: as Go's (`log.Default` keeps its Go name); program counters are `sys.PC`, whose file and line `sys.pcFileLine` finds |
 
 `glosstool port` picks Go's portable files, as for `mips64le` (a
 little-endian architecture without assembly in the standard library). What it can't

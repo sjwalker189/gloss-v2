@@ -363,6 +363,12 @@ func (p *porter) planRenames() {
 	for _, name := range scope.Names() {
 		taken[name] = scope.Lookup(name)
 	}
+	// Names that are keywords in Gloss only (fn, is, ...) get a _.
+	for _, obj := range p.info.Defs {
+		if obj != nil && !obj.Exported() && glossKeywords[obj.Name()] {
+			p.renamed[obj] = obj.Name() + "_"
+		}
+	}
 	// Types declared in functions are capitalized too.
 	for _, obj := range p.info.Defs {
 		if tn, ok := obj.(*types2.TypeName); ok && tn.Parent() != scope && tn.Parent() != nil && !tn.Exported() && !tn.IsAlias() {
@@ -392,7 +398,7 @@ func (p *porter) planRenames() {
 			if it, ok := obj.Type().Underlying().(*types2.Interface); ok {
 				// The methods of the package's interfaces are lowerCamel too.
 				for i := range it.NumExplicitMethods() {
-					if m := it.ExplicitMethod(i); m.Exported() {
+					if m := it.ExplicitMethod(i); m.Exported() && !glossKeywords[lowerCamel(m.Name())] {
 						p.renamed[m] = lowerCamel(m.Name())
 					}
 				}
@@ -420,7 +426,8 @@ func (p *porter) planRenames() {
 				p.note(other.Pos(), "%s renamed %s_: %s is %s's Gloss name", c, c, c, name)
 			}
 			if glossKeywords[c] {
-				p.note(obj.Pos(), "%s is a keyword in Gloss; rename by hand", c)
+				// log.Default keeps its Go name: default is a keyword.
+				c = name
 			} else if types2.Universe.Lookup(c) != nil || glossPredeclared[c] {
 				// pub fn len declares Len, which the package's own code
 				// must call Len: len is the predeclared len.
@@ -443,6 +450,9 @@ func (p *porter) planMethods(named *types2.Named) {
 			continue
 		}
 		c := lowerCamel(m.Name())
+		if glossKeywords[c] {
+			c = m.Name() // FileMode.Type keeps its Go name: type is a keyword
+		}
 		if names[c] {
 			// The unexported method gives way: bufio's Reset and reset are
 			// reset and resetImpl.
@@ -653,11 +663,13 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 					}
 				}
 				if tv := p.info.Types[n.ArgList[0]]; tv.IsType() {
+					// new(T) of an unnamed type is Ref[T](zero).
+					zero := p.zeroText(tv.Type)
 					if _, array := tv.Type.(*types2.Array); array {
-						// new([N]T) is Ref[[N]T]([]).
-						x.replace(x.off(id.Pos()), x.end(n), "Ref["+p.typeText(tv.Type)+"]([])")
-						return false
+						zero = "[]"
 					}
+					x.replace(x.off(id.Pos()), x.end(n), "Ref["+p.typeText(tv.Type)+"]("+zero+")")
+					return false
 				}
 				if tv := p.info.Types[n.ArgList[0]]; !tv.IsType() {
 					// new(v) is Ref(v)
@@ -978,7 +990,9 @@ func (p *porter) forwardMethods(x *fixer, f *portFile) {
 				name := fn.Name()
 				pub := "" // the pub pass marks the methods of exported names pub
 				if fn.Exported() {
-					name = lowerCamel(name)
+					if !glossKeywords[lowerCamel(name)] {
+						name = lowerCamel(name)
+					}
 					p.pubMeths[p.baseName(named)+"."+name] = true
 				}
 				ret := ""
@@ -1390,6 +1404,26 @@ func (p *porter) sharedPlace(e syntax.Expr) bool {
 }
 
 // isDeref reports whether e is a pointer dereference *p (not a type *T).
+// refView returns the type to view the pointer of the deref d through, if
+// the pointee has a Get or Set method of its own that would hide the
+// Ref's get and set: a Ref of its underlying type ("" if there is none).
+func (p *porter) refView(d *syntax.Operation) string {
+	tv, ok := p.info.Types[d]
+	if !ok {
+		return ""
+	}
+	named, ok := tv.Type.(*types2.Named)
+	if !ok {
+		return ""
+	}
+	for _, m := range []string{"Get", "Set", "get", "set"} {
+		if obj, _, _ := types2.LookupFieldOrMethod(types2.NewPointer(named), true, p.pkg, m); obj != nil {
+			return p.typeText(named.Underlying())
+		}
+	}
+	return ""
+}
+
 func (p *porter) isDeref(e syntax.Expr) (*syntax.Operation, bool) {
 	d, ok := syntax.Unparen(e).(*syntax.Operation)
 	if !ok || d.Op != syntax.Mul || d.Y != nil {
@@ -1442,6 +1476,30 @@ func (p *porter) derefAssign(x *fixer, n *syntax.AssignStmt) {
 	}
 	p.handled[d] = true
 	ptr := p.exprText(x, d.X)
+	if u := p.refView(d); u != "" {
+		// T's own Set would hide set: Ref[U](p).set(U(v))
+		star := x.off(d.Pos())
+		x.replace(star, star+1, "(cast(Ref["+u+"])")
+		lhsEnd := x.end(n.Lhs)
+		ref := "(cast(Ref[" + u + "])" + ptr + ")"
+		switch {
+		case n.Rhs == nil:
+			op := "+"
+			if n.Op == syntax.Sub {
+				op = "-"
+			}
+			x.replace(lhsEnd, x.lineEnd(lhsEnd), ").set("+ref+".get() "+op+" 1)")
+		case n.Op == 0:
+			x.replace(lhsEnd, x.off(syntax.StartPos(n.Rhs)), ").set("+u+"(")
+			e := x.end(n.Rhs)
+			p.late = append(p.late, edit{e, e, "))"})
+		default:
+			x.replace(lhsEnd, x.off(syntax.StartPos(n.Rhs)), ").set("+ref+".get() "+n.Op.String()+" "+u+"(")
+			e := x.end(n.Rhs)
+			p.late = append(p.late, edit{e, e, "))"})
+		}
+		return
+	}
 	start := x.off(n.Pos())
 	if lhsStart := x.off(syntax.StartPos(n.Lhs)); lhsStart < start {
 		start = lhsStart
@@ -1512,8 +1570,14 @@ func (p *porter) operation(x *fixer, n *syntax.Operation) {
 		} else {
 			// *p reads the Ref: p.get()
 			start := x.off(n.Pos())
-			x.replace(start, start+1, "")
 			e := x.end(n.X)
+			if u := p.refView(n); u != "" {
+				// T's own Get would hide get: Ref[U](p).get()
+				x.replace(start, start+1, "(cast(Ref["+u+"])")
+				x.replace(e, e, ").get()")
+				return
+			}
+			x.replace(start, start+1, "")
 			x.replace(e, e, ".get()")
 		}
 	case n.Op == syntax.And && n.Y == nil:

@@ -97,7 +97,17 @@ func (p *porter) refVars(x *fixer, body *syntax.BlockStmt) {
 	})
 	for v, l := range locals {
 		if l.decl == nil {
-			bad[v] = true // a parameter, result or range variable
+			// A parameter, result or range variable. If &x is its only
+			// use, Ref(x) is the same.
+			if len(l.addrs) == 1 && len(l.uses) == 1 {
+				a := l.addrs[0]
+				p.handled[a] = true
+				o := x.off(a.Pos())
+				x.replace(o, o+1, "Ref(")
+				e := x.end(a.X)
+				x.replace(e, e, ")")
+			}
+			bad[v] = true
 			continue
 		}
 		for _, u := range l.uses {

@@ -200,7 +200,8 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 		if set := check.overloadSetOf(call.Fun); set != nil {
 			return check.overloadCall(x, call, set)
 		}
-		if ok, targ := check.refFun(call.Fun); ok {
+		if ok, targ := check.refFun(call.Fun); ok && (!call.Cast || targ == nil) {
+			// (cast(Ref[T]) r is a conversion of the Ref r.)
 			return check.refCall(x, call, targ, hint)
 		}
 	}
