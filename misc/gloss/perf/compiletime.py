@@ -8,8 +8,13 @@ files = sorted(os.path.join(pkgdir, f) for f in os.listdir(pkgdir)
 cfg = subprocess.run([gobin, "list", "-export", "-deps", "-f",
                       "{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}", "./" + os.path.relpath(pkgdir)],
                      env=env, capture_output=True, text=True, check=True).stdout
+# A Gloss package's imports of standard packages are the gloss/std
+# versions (shadowing): the go command passes them as importmap lines.
+imap = subprocess.run([gobin, "list", "-f",
+                       "{{range $k, $v := .ImportMap}}importmap {{$k}}={{$v}}\n{{end}}", "./" + os.path.relpath(pkgdir)],
+                      env=env, capture_output=True, text=True, check=True).stdout
 cfgfile = tempfile.NamedTemporaryFile("w", suffix=".cfg", delete=False)
-cfgfile.write(cfg); cfgfile.close()
+cfgfile.write(imap + cfg); cfgfile.close()
 out = tempfile.mktemp(suffix=".a")
 cmd = [gobin, "tool", "compile", "-p", pkgpath, "-importcfg", cfgfile.name, "-o", out, "-pack", "-c=1"] + files
 subprocess.run(cmd, env=env, check=True, capture_output=True)  # warm up
