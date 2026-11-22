@@ -263,6 +263,13 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 			}
 			return expression
 		}
+		if len(call.ArgList) == 0 && check.gloss() && !call.Cast {
+			switch T.Underlying().(type) {
+			case *Slice, *Map, *Pointer, *Chan, *Signature, *Interface:
+				// Gloss: T() is the zero value of T: T(nil).
+				call.ArgList = []syntax.Expr{syntax.NewName(call.Pos(), "nil")}
+			}
+		}
 		switch n := len(call.ArgList); n {
 		case 0:
 			if b, ok := T.Underlying().(*Basic); ok && check.gloss() && !call.Cast && b.info&IsConstType != 0 {

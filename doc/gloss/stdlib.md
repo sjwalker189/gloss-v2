@@ -160,6 +160,7 @@ Ports go bottom up, each wave using only the ones before it.
 | `sync/atomic` | done: the types are Go's (aliases through `gloss/sys`); the functions take `Ref`s and compile to the same instructions as Go's |
 | `sync` | done: the types are Go's (aliases through `gloss/sys`): they rest on the runtime; `onceFunc`, `onceValue`, `onceValues` |
 | `io` | done: as Go's; the errors (`eof`, ...) are Go's values through `gloss/sys`, so Go's readers and Gloss code agree; unexported types that share an exported constructor's name are `...Impl`; embedded fields are named |
+| `fmt` | done: as Go's; prints Go's complex and `uintptr` values (through reflection and `gloss/sys`) but doesn't scan complex numbers; identical to Go's `sprintf` across verbs, flags and kinds of values; uses Go's `reflect` and `internal/fmtsort` for now |
 | `bufio` | done: as Go's; `ReadWriter` has named `reader` and `writer` fields and forwards their methods; identical to Go on differential tests |
 | `path` | done: as Go's |
 | `encoding`, `encoding/hex`, `encoding/base64`, `encoding/base32`, `encoding/binary` | done: as Go's; identical on differential tests; `binary.nativeEndian` forwards to the machine's order (a constant from `gloss/sys`); no complex numbers; `binary.read`/`write` use Go's `reflect` for now |
