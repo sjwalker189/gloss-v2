@@ -77,10 +77,6 @@ func main() {
 				}
 			case *types.Func:
 				if kind == "func" {
-					if obj.Type().(*types.Signature).TypeParams() != nil {
-						fmt.Fprintf(os.Stderr, "skipping generic %s\n", name)
-						continue
-					}
 					w.function(&sys, &std, obj, docs[name])
 				}
 			}
@@ -293,17 +289,25 @@ func (w *writer) typeText(t types.Type, inSys bool) string {
 		return obj.Pkg().Name() + "." + obj.Name()
 	case *types.Basic:
 		if t.Kind() == types.Uintptr {
-			return "uint" // Gloss has no uintptr: the wrappers convert
+			// Gloss has no uintptr: gloss/sys names Go's.
+			if inSys {
+				return "Uintptr"
+			}
+			return "sys.Uintptr"
 		}
 		if t.Kind() == types.UnsafePointer {
-			w.sysImports["unsafe"] = true
-			return "unsafe.Pointer"
+			if inSys {
+				return "UnsafePointer"
+			}
+			return "sys.UnsafePointer"
 		}
 		return t.Name()
 	case *types.Interface:
 		if t.Empty() {
 			return "any"
 		}
+	case *types.TypeParam:
+		return t.Obj().Name()
 	}
 	return types.TypeString(t, func(p *types.Package) string { return p.Name() })
 }
@@ -359,13 +363,14 @@ func isUintptr(t types.Type) bool {
 	return ok && b.Kind() == types.Uintptr
 }
 
+// skipFrames are the functions whose skip parameter counts stack frames:
+// their wrappers skip the two of the facade and gloss/sys too.
+var skipFrames = map[string]bool{"runtime.Caller": true, "runtime.Callers": true}
+
 func args(sig *types.Signature) string {
 	var a []string
 	for i := range sig.Params().Len() {
 		n := paramName(sig.Params().At(i), i)
-		if isUintptr(sig.Params().At(i).Type()) {
-			n = "uintptr(" + n + ")"
-		}
 		if sig.Variadic() && i == sig.Params().Len()-1 {
 			n += "..."
 		}
@@ -404,11 +409,31 @@ func (w *writer) function(sys, std *bytes.Buffer, obj *types.Func, d string) {
 	if sig.Results().Len() == 0 {
 		ret = ""
 	}
-	call := fmt.Sprintf("%s.%s(%s)", w.pkg.Name(), obj.Name(), args(sig))
-	if sig.Results().Len() == 1 && isUintptr(sig.Results().At(0).Type()) {
-		call = "uint(" + call + ")"
+	tparams, targs := "", ""
+	if tps := sig.TypeParams(); tps != nil {
+		var ps, as []string
+		for i := range tps.Len() {
+			tp := tps.At(i)
+			ps = append(ps, tp.Obj().Name()+" "+w.typeText(tp.Constraint(), true))
+			as = append(as, tp.Obj().Name())
+		}
+		tparams, targs = "["+strings.Join(ps, ", ")+"]", "["+strings.Join(as, ", ")+"]"
 	}
-	fmt.Fprintf(sys, "pub fn %s%s { %s%s }\n", w.sysName(obj), w.signature(sig, true, nil), ret, call)
+	a := args(sig)
+	if skipFrames[w.pkg.Path()+"."+obj.Name()] {
+		a = strings.Replace(a, "skip", "skip+2", 1)
+	}
+	call := fmt.Sprintf("%s.%s%s(%s)", w.pkg.Name(), obj.Name(), targs, a)
+	fmt.Fprintf(sys, "pub fn %s%s%s { %s%s }\n", w.sysName(obj), tparams, w.signature(sig, true, nil), ret, call)
 	std.WriteString(comment(d, ""))
-	fmt.Fprintf(std, "pub fn %s%s { %ssys.%s(%s) }\n\n", glossName(obj.Name()), w.signature(sig, false, nil), ret, w.sysName(obj), plainArgs(sig))
+	stdTparams := tparams
+	if tps := sig.TypeParams(); tps != nil {
+		var ps []string
+		for i := range tps.Len() {
+			tp := tps.At(i)
+			ps = append(ps, tp.Obj().Name()+" "+w.typeText(tp.Constraint(), false))
+		}
+		stdTparams = "[" + strings.Join(ps, ", ") + "]"
+	}
+	fmt.Fprintf(std, "pub fn %s%s%s { %ssys.%s%s(%s) }\n\n", glossName(obj.Name()), stdTparams, w.signature(sig, false, nil), ret, w.sysName(obj), targs, plainArgs(sig))
 }

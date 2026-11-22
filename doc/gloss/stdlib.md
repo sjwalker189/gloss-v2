@@ -202,6 +202,7 @@ Ports go bottom up, each wave using only the ones before it.
 | `math/rand/v2` | done: as Go's (`rand.n` is `N`; no `uintptr` in its constraint); PCG and ChaCha8 give Go's sequences |
 | `time` | done: runtime-backed (the runtime's clocks and timers): `Time`, `Duration`, `Location`, `Timer`, ... are Go's (through `gloss/sys`), so Go packages that take and return times work with Gloss code; functions wrap Go's; layouts and units are Gloss constants (`time.RFC3339`, `time.second`) |
 | `os` | done: runtime-backed (system calls): made by `misc/gloss/stdport/facade`; `File`, `FileInfo`, `Process`, ... are Go's; the functions wrap Go's (no deprecated ones); `uintptr` file descriptors are `uint` |
+| `context`, `os/exec`, `os/signal`, `os/user`, `runtime`, `runtime/debug`, `reflect` | done: runtime-backed, made by the facade generator (Go's types, so `context.Context` and `reflect.Value` are shared with Go code; `runtime.caller` and `callers` skip the wrappers' frames); `uintptr` values are `sys.Uintptr` and `unsafe.Pointer` `sys.UnsafePointer` |
 | `net/mail` | done: as Go's; identical to Go on differential tests |
 | `archive/tar`, `archive/zip`, `mime/multipart` | done: as Go's (embedded headers are named fields: `f.fileHeader.name`); read Go's test archives identically and write byte-identical archives |
 | `text/template/parse` | done: as Go's, but a complex constant's `NumberNode` holds `real` and `imag` parts (Gloss has no complex numbers); the same trees and errors as Go's |
