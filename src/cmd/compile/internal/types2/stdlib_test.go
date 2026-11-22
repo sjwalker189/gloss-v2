@@ -142,7 +142,7 @@ func glossImportPath(path, dir string) string {
 	if after, ok := strings.CutPrefix(path, "golang/"); ok {
 		return after
 	}
-	if fi, err := os.Stat(filepath.Join(src, "gloss", "std", path)); err == nil && fi.IsDir() {
+	if gl, _ := filepath.Glob(filepath.Join(src, "gloss", "std", path, "*.gl")); len(gl) > 0 {
 		return "gloss/std/" + path
 	}
 	return path

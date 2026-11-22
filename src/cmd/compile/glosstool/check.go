@@ -137,7 +137,7 @@ func glossStdPath(path string) string {
 	if strings.HasPrefix(path, "gloss/") || strings.Contains(strings.SplitN(path, "/", 2)[0], ".") {
 		return path
 	}
-	if fi, err := os.Stat(filepath.Join(goroot(), "src", "gloss", "std", filepath.FromSlash(path))); err == nil && fi.IsDir() {
+	if gl, _ := filepath.Glob(filepath.Join(goroot(), "src", "gloss", "std", filepath.FromSlash(path), "*.gl")); len(gl) > 0 {
 		return "gloss/std/" + path
 	}
 	return path

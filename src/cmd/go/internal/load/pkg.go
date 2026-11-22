@@ -3679,7 +3679,7 @@ const GlossStd = "gloss/std"
 // standard package from a Gloss package.
 const glossGoPrefix = "golang/"
 
-// glossStdDirs caches whether GOROOT/src/gloss/std/P is a directory.
+// glossStdDirs caches whether GOROOT/src/gloss/std/P holds a Gloss package.
 var glossStdDirs sync.Map // import path -> bool
 
 // glossImportPath returns the import path that path, imported by parent,
@@ -3701,8 +3701,17 @@ func glossImportPath(parent *Package, path string) string {
 	}
 	is, ok := glossStdDirs.Load(path)
 	if !ok {
-		fi, err := fsys.Stat(filepath.Join(cfg.GOROOTsrc, GlossStd, filepath.FromSlash(path)))
-		is = err == nil && fi.IsDir()
+		// gloss/std/P shadows P if it holds Gloss source files (not if it
+		// only holds the directories of other packages).
+		is = false
+		if entries, err := fsys.ReadDir(filepath.Join(cfg.GOROOTsrc, GlossStd, filepath.FromSlash(path))); err == nil {
+			for _, e := range entries {
+				if !e.IsDir() && gloss.IsGlossFile(e.Name()) {
+					is = true
+					break
+				}
+			}
+		}
 		glossStdDirs.Store(path, is)
 	}
 	if is.(bool) {
