@@ -150,7 +150,7 @@ c.inc()
 | `echo` | `echo x` (or `echo(x)`) prints `file:line` and `x` in Gloss syntax (`inspect(x)`) to standard error and evaluates to `x`; the compiler warns about each one |
 | `todo` | `todo` and `todo as "message"`: an expression of any (expected) type, or a statement ending a function, that panics if evaluated; the compiler warns about each one |
 | `inspect` | `inspect(v)` returns `v` in Gloss syntax: `Point(X: 1)`, `[1, 2]`, `{"a": 1}`, `Shape.Rect(w: 2, h: 3)`, `Some(3)` |
-| `unwrap` | `o.unwrap(fallback)` on `Option` and `Result` always takes the value to use instead; nothing in the prelude panics |
+| `unwrap`, `okOr` | `o.unwrap(fallback)` on `Option` and `Result` always takes the value to use instead; nothing in the prelude panics. `o.okOr(err)` turns an `Option` into a `Result`, for `?`: `k, v := strings.cut(s, "=").okOr(errBad)?` |
 | `clone`, `cmp` | `clone x` is a deep copy (slices, maps, Refs, structs, enums, tuples; strings are shared, channels and functions copied as references); `cmp(a, b)` is deep equality (nil and empty slices or maps are equal). For types known at compile time the compiler generates a copy or comparison function per type (`reflectdata/gloss_deep.go`); generic code uses the prelude's reflective versions |
 | Generators | a function returning `iter.Seq[T]` (or `iter.Seq2`, `Seq[T]`) with `yield v` statements is an iterator; stopping the loop early stops it |
 | Goroutines and channels | `chan T()` and `chan T(n)` make channels; `send chan T`, `recv chan T` are Go's `chan<- T`, `<-chan T`; `go { ... }` and `defer { ... }` run blocks |

@@ -620,6 +620,12 @@ func CanSSA(t *types.Type) bool {
 		return true
 	}
 	sizeLimit := int64(MaxStruct * types.PtrSize)
+	if isGlossValue(t) {
+		// Gloss: Options, Results and tuples are returned in registers,
+		// like Go's multiple results: (string, string) is 4 words, and an
+		// Option of it 5.
+		sizeLimit = 2 * MaxStruct * int64(types.PtrSize)
+	}
 	if t.Size() > sizeLimit {
 		// 4*Widthptr is an arbitrary constant. We want it
 		// to be at least 3*Widthptr so slices can be registerized.
@@ -676,4 +682,14 @@ func (v *Value) AddrSinkArg(idx int) bool {
 		return opcodeTable[v.Op].addrSinkArg1
 	}
 	return false
+}
+
+// isGlossValue reports whether t is the struct of a Gloss enum (its last
+// field is the tag, tagged gloss:"enum") or tuple (its fields are tagged
+// gloss:"tuple").
+func isGlossValue(t *types.Type) bool {
+	if !t.IsStruct() || t.NumFields() == 0 {
+		return false
+	}
+	return t.Field(t.NumFields()-1).Note == `gloss:"enum"` || t.Field(0).Note == `gloss:"tuple"`
 }

@@ -752,6 +752,29 @@ opSwitch:
 		// and don't charge for the OBLOCK itself. The ++ undoes the -- below.
 		v.budget++
 
+	case ir.OSTRUCTLIT:
+		// Gloss: a value of an enum (Some(x), Ok(v)) is a tag and a few
+		// payload words, and a tuple its elements: charge 1, and for the
+		// values that aren't constants, so that functions returning
+		// Options, Results and tuples inline like Go's functions
+		// returning (v, ok).
+		n := n.(*ir.CompLitExpr)
+		if isGlossEnum(n.Type()) || isGlossTuple(n.Type()) {
+			v.budget--
+			for _, e := range n.List {
+				if kv, ok := e.(*ir.StructKeyExpr); ok {
+					e = kv.Value
+				}
+				if e.Op() == ir.OLITERAL {
+					continue
+				}
+				if v.do(e) {
+					return true
+				}
+			}
+			return false
+		}
+
 	case ir.OMETHVALUE, ir.OSLICELIT:
 		v.budget-- // Hack for toolstash -cmp.
 
@@ -1361,4 +1384,19 @@ func analyzeFuncProps(fn *ir.Func, p *pgoir.Profile) {
 		return inlineBudget(fn, p, true, false)
 	}
 	inlheur.AnalyzeFunc(fn, canInline, budgetForFunc, inlineMaxBudget)
+}
+
+// isGlossEnum reports whether t is the struct that represents a Gloss enum
+// (its last field is the tag, tagged gloss:"enum").
+func isGlossEnum(t *types.Type) bool {
+	if t == nil || !t.IsStruct() || t.NumFields() == 0 {
+		return false
+	}
+	return t.Field(t.NumFields()-1).Note == `gloss:"enum"`
+}
+
+// isGlossTuple reports whether t is the struct that represents a Gloss
+// tuple (its fields are tagged gloss:"tuple").
+func isGlossTuple(t *types.Type) bool {
+	return t != nil && t.IsStruct() && t.NumFields() > 0 && t.Field(0).Note == `gloss:"tuple"`
 }

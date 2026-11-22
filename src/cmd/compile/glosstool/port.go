@@ -204,6 +204,14 @@ func (p *porter) planRenames() {
 	for _, name := range scope.Names() {
 		taken[name] = scope.Lookup(name)
 	}
+	// Types declared in functions are capitalized too.
+	for _, obj := range p.info.Defs {
+		if tn, ok := obj.(*types2.TypeName); ok && tn.Parent() != scope && tn.Parent() != nil && !tn.Exported() && !tn.IsAlias() {
+			if _, isParam := tn.Type().(*types2.TypeParam); !isParam {
+				p.renamed[tn] = strings.ToUpper(tn.Name()[:1]) + tn.Name()[1:]
+			}
+		}
+	}
 	for _, name := range scope.Names() {
 		obj := scope.Lookup(name)
 		switch obj := obj.(type) {
@@ -400,7 +408,17 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 		case *syntax.ConstDecl:
 			p.constValues(x, n)
 		case *syntax.CallExpr:
-			if id, ok := n.Fun.(*syntax.Name); ok && id.Value == "new" && p.info.Uses[id] == types2.Universe.Lookup("new") {
+			if id, ok := n.Fun.(*syntax.Name); ok && id.Value == "new" && p.info.Uses[id] == types2.Universe.Lookup("new") && len(n.ArgList) == 1 {
+				// new(T) of a named type is Ref(T()), T's zero value.
+				if tv := p.info.Types[n.ArgList[0]]; tv.IsType() {
+					if _, named := tv.Type.(*types2.Named); named {
+						o := x.off(id.Pos())
+						x.replace(o, o+len("new"), "Ref")
+						e := x.end(n.ArgList[0])
+						x.replace(e, e, "()")
+						return true
+					}
+				}
 				p.note(n.Pos(), "new: use Ref(T()) or a Ref of a value")
 			}
 		}
@@ -446,8 +464,6 @@ func (p *porter) copyChangedParams(x *fixer, recv *syntax.Field, ftype *syntax.F
 	}
 	syntax.Inspect(body, func(n syntax.Node) bool {
 		switch n := n.(type) {
-		case *syntax.FuncLit:
-			return false // a function of its own
 		case *syntax.AssignStmt:
 			if n.Op != syntax.Def {
 				lhs(n.Lhs)

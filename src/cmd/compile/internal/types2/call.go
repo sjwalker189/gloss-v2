@@ -252,8 +252,9 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 			x.expr = call
 			return statement
 		}
-		if check.gloss() && !call.Cast && isConstructible(T) {
-			// Gloss: T(f: v, ...) constructs a struct value.
+		if _, isArray := T.Underlying().(*Array); check.gloss() && !call.Cast && (isConstructible(T) || isArray && len(call.ArgList) == 0 && !isTypeParam(T)) {
+			// Gloss: T(f: v, ...) constructs a struct value, and T() is
+			// the zero value of a struct or array type.
 			check.construction(x, call, T)
 			x.expr = call
 			if !x.isValid() {

@@ -83,6 +83,24 @@ Go's test tables and fuzzing, through both versions must give the same
 answers (after the API mapping). Benchmarks compare each package with
 Go's; a port is done when it is within noise of Go's or faster.
 
+## Porting a package
+
+1. `misc/gloss/stdport/pre/P.py` edits a copy of Go's package where Go
+   says what Gloss can't: it removes `goto`, renames what collides with
+   keywords, and gives the functions whose Gloss API differs `raw` names.
+2. `glosstool port -goarch mips64` translates it.
+3. `misc/gloss/stdport/post/P.py` edits the result: it routes Go internals
+   to `gloss/sys` and adds the API wrappers.
+4. Tests compare against `golang/P`, and benchmarks with Go twins go
+   through `compare.py`. A package's own tests import `golang/...`
+   versions of packages that import it, to avoid import cycles.
+
+Wrappers that return Options must stay inlinable: call the layer below
+directly. The compiler charges enum and tuple literals by their values
+(`inline/inl.go`), and keeps Gloss enums and tuples of up to 8 words in
+registers (`ssa.CanSSA`), so `Option[(string, string)]` costs what Go's
+`(string, string, bool)` does.
+
 ## Waves
 
 Ports go bottom up, each wave using only the ones before it.
@@ -109,7 +127,9 @@ Ports go bottom up, each wave using only the ones before it.
 | `cmp` | done: as Go's, without `uintptr` in `Ordered` |
 | `unicode/utf16` | done: `runeLen` returns `Option[int]`; identical to Go |
 | `errors` | done: `new`, `is`, `join` as Go's; `as[E](err) Option[E]` replaces `As` and `AsType`; `unwrap` returns `Option[error]`; comparability check through `gloss/sys` |
-| `strings`, `bytes` | to do (wave 1) |
+| `internal/stringslite` | done (shadows Go's for the Gloss packages) |
+| `strings` | done: index functions return `Option[int]`; `cut`, `cutLast` return `Option[(string, string)]`, `cutPrefix`, `cutSuffix` `Option[string]`; splitters return `List[string]`; `Map` is `mapRunes`, `Clone` is `duplicate`; no `title`; identical to Go on differential tests; 1.0x Go (`trim` 0.65x). Made with `misc/gloss/stdport/{pre,post}/strings.py` |
+| `bytes` | to do (wave 1) |
 
 `glosstool port -goarch mips64` picks Go's portable files. What it can't
 translate it lists: `goto` and `fallthrough`, `&x` other than of a
