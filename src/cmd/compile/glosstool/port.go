@@ -125,6 +125,7 @@ type porter struct {
 	pub      map[string]bool          // new names of pub package-level objects
 	keepRefs map[types2.Object]bool   // objects whose uses keep the Go name
 	copies   map[types2.Object]string // changed parameters -> their local copies
+	late     []edit                   // closing insertions, after the others at the same offset
 	handled  map[syntax.Node]bool     // pointer operations already rewritten
 	compat   map[string]compatEntry   // Go APIs used whose Gloss versions differ
 	pkgUses  map[string]int           // uses of the imports in the file being ported, by path
@@ -170,6 +171,7 @@ func newPorter(dir string, names []string) (*porter, error) {
 		Defs:       map[*syntax.Name]types2.Object{},
 		Uses:       map[*syntax.Name]types2.Object{},
 		Selections: map[*syntax.SelectorExpr]*types2.Selection{},
+		Scopes:     map[syntax.Node]*types2.Scope{},
 	}
 	pkg, err := conf.Check(packagePath(dir), files, p.info)
 	if err != nil {
@@ -205,6 +207,32 @@ var glossKeywords = map[string]bool{
 	"package": true, "var": true, "const": true, "struct": true, "interface": true,
 	"switch": true, "if": true, "else": true, "for": true, "break": true, "continue": true,
 	"goto": true, "fallthrough": true,
+}
+
+// shadowed reports whether, at the use n, the name c refers to an object
+// other than obj (a local variable that hides the package-level obj's new
+// name).
+func (p *porter) shadowed(n *syntax.Name, c string, obj types2.Object) bool {
+	if obj.Parent() != p.pkg.Scope() {
+		return false
+	}
+	scope := p.pkg.Scope().Innermost(n.Pos())
+	if scope == nil {
+		return false
+	}
+	for sc := scope; sc != nil && sc != p.pkg.Scope(); sc = sc.Parent() {
+		if other := sc.Lookup(c); other != nil && other != obj && !other.Pos().IsKnown() || other != nil && other != obj && other.Pos().Cmp(n.Pos()) < 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// glossPredeclared are the names that Gloss predeclares beyond Go's (and
+// the prelude's).
+var glossPredeclared = map[string]bool{
+	"float": true, "inspect": true, "echo": true, "todo": true, "clone": true, "cmp": true,
+	"some": true, "none": true, "ok": true, "err": true,
 }
 
 func (p *porter) note(pos syntax.Pos, format string, args ...any) {
@@ -330,7 +358,12 @@ func (p *porter) planRenames() {
 			if named, ok := obj.Type().(*types2.Named); ok {
 				p.planMethods(named)
 				if st, ok := named.Underlying().(*types2.Struct); ok {
-					p.planFields(st)
+					methods := map[string]bool{}
+					for i := range named.NumMethods() {
+						methods[named.Method(i).Name()] = true
+						methods[lowerCamel(named.Method(i).Name())] = true
+					}
+					p.planFields(st, methods)
 				}
 			}
 		case *types2.Func, *types2.Var, *types2.Const:
@@ -346,7 +379,7 @@ func (p *porter) planRenames() {
 			}
 			if glossKeywords[c] {
 				p.note(obj.Pos(), "%s is a keyword in Gloss; rename by hand", c)
-			} else if types2.Universe.Lookup(c) != nil {
+			} else if types2.Universe.Lookup(c) != nil || glossPredeclared[c] {
 				// pub fn len declares Len, which the package's own code
 				// must call Len: len is the predeclared len.
 				p.keepRefs[obj] = true
@@ -376,21 +409,23 @@ func (p *porter) planMethods(named *types2.Named) {
 	}
 }
 
-func (p *porter) planFields(st *types2.Struct) {
+func (p *porter) planFields(st *types2.Struct, methodNames map[string]bool) {
 	for i := range st.NumFields() {
 		f := st.Field(i)
 		if f.Embedded() {
 			continue // named by embeddedFields
 		}
 		if f.Exported() {
-			if c := lowerCamel(f.Name()); glossKeywords[c] {
+			if c := lowerCamel(f.Name()); methodNames[c] {
+				p.note(f.Pos(), "field %s: %s is a method; it keeps its Go name", f.Name(), c)
+			} else if glossKeywords[c] {
 				p.note(f.Pos(), "field %s: %s is a keyword in Gloss; it keeps its Go name", f.Name(), c)
 			} else {
 				p.renamed[f] = c
 			}
 		}
 		if s, ok := f.Type().Underlying().(*types2.Struct); ok {
-			p.planFields(s) // an anonymous struct's fields
+			p.planFields(s, nil) // an anonymous struct's fields
 		}
 	}
 }
@@ -497,6 +532,11 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 				return true
 			}
 			if c, ok := p.newName(n, obj); ok {
+				if p.info.Uses[n] == obj && p.shadowed(n, c, obj) {
+					// A local named c hides it here: keep the Go name,
+					// which Gloss also resolves.
+					return true
+				}
 				o := x.off(n.Pos())
 				x.replace(o, o+len(n.Value), c)
 			}
@@ -544,6 +584,12 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 						return true
 					}
 				}
+				if tv := p.info.Types[n.ArgList[0]]; !tv.IsType() {
+					// new(v) is Ref(v)
+					o := x.off(id.Pos())
+					x.replace(o, o+len("new"), "Ref")
+					return true
+				}
 				p.note(n.Pos(), "new: use Ref(T()) or a Ref of a value")
 			}
 		}
@@ -556,6 +602,10 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 			}
 		}
 	}
+	for _, e := range p.late {
+		x.replace(e.start, e.end, e.text)
+	}
+	p.late = nil
 	p.dropUnusedImports(x, f)
 	return x.apply()
 }
@@ -622,6 +672,20 @@ func (p *porter) copyChangedParams(x *fixer, recv *syntax.Field, ftype *syntax.F
 		case *syntax.AssignStmt:
 			if n.Op != syntax.Def {
 				lhs(n.Lhs)
+			}
+		case *syntax.CallExpr:
+			// x.m() of a method with a pointer receiver changes x (Gloss:
+			// a Ref receiver can't be called on a parameter).
+			if sel, ok := syntax.Unparen(n.Fun).(*syntax.SelectorExpr); ok {
+				if s := p.info.Selections[sel]; s != nil && s.Kind() == types2.MethodVal {
+					if sig, ok := s.Obj().Type().(*types2.Signature); ok && sig.Recv() != nil {
+						if _, ptrRecv := sig.Recv().Type().(*types2.Pointer); ptrRecv {
+							if _, xPtr := s.Recv().Underlying().(*types2.Pointer); !xPtr {
+								lhs(sel.X)
+							}
+						}
+					}
+				}
 			}
 		case *syntax.RangeClause:
 			if !n.Def && n.Lhs != nil {
@@ -828,6 +892,43 @@ func (p *porter) compatCall(x *fixer, sel *syntax.SelectorExpr) bool {
 	return true
 }
 
+// zeroText returns Gloss source for the zero value of t.
+func (p *porter) zeroText(t types2.Type) string {
+	switch u := t.Underlying().(type) {
+	case *types2.Basic:
+		if _, named := t.(*types2.Named); !named {
+			switch {
+			case u.Info()&types2.IsBoolean != 0:
+				return "false"
+			case u.Info()&types2.IsString != 0:
+				return `""`
+			case u.Info()&types2.IsNumeric != 0:
+				return "0"
+			}
+		}
+	case *types2.Pointer, *types2.Slice, *types2.Map, *types2.Chan, *types2.Signature, *types2.Interface:
+		if _, named := t.(*types2.Named); !named {
+			return "nil"
+		}
+	}
+	return p.typeText(t) + "()"
+}
+
+// typeText returns Gloss source for the type t.
+func (p *porter) typeText(t types2.Type) string {
+	if named, ok := t.(*types2.Named); ok && named.Obj().Pkg() == p.pkg {
+		if c, ok := p.renamed[named.Obj()]; ok {
+			return c
+		}
+	}
+	return types2.TypeString(t, func(pkg *types2.Package) string {
+		if pkg == p.pkg {
+			return ""
+		}
+		return pkg.Name()
+	})
+}
+
 // listLit rewrites a composite literal of a named array or slice type,
 // D{a, b}, as D([a, b]), and one whose type is elided, {a, b}, as [a, b]:
 // in Gloss, T(a, b) constructs a struct.
@@ -841,19 +942,39 @@ func (p *porter) listLit(x *fixer, lit *syntax.CompositeLit) {
 	default:
 		return
 	}
-	// Gloss list literals have no keys: drop keys that are the elements'
-	// positions anyway.
-	for i, e := range lit.ElemList {
+	// Gloss list literals have no keys: drop the keys, and fill the gaps
+	// they leave with zero values.
+	var elem types2.Type
+	switch t := tv.Type.Underlying().(type) {
+	case *types2.Array:
+		elem = t.Elem()
+	case *types2.Slice:
+		elem = t.Elem()
+	}
+	next := int64(0)
+	for _, e := range lit.ElemList {
 		kv, ok := e.(*syntax.KeyValueExpr)
 		if !ok {
+			next++
 			continue
 		}
 		ktv := p.info.Types[kv.Key]
-		if ktv.Value == nil || ktv.Value.String() != fmt.Sprint(i) {
-			p.note(kv.Pos(), "keyed list literal: write the elements in order (Gloss list literals have no keys)")
+		k, exact := int64(-1), false
+		if ktv.Value != nil {
+			k, exact = constant.Int64Val(constant.ToInt(ktv.Value))
+		}
+		if !exact || k < next {
+			p.note(kv.Pos(), "keyed list literal out of order: write the elements in order (Gloss list literals have no keys)")
 			break
 		}
-		x.replace(x.off(syntax.StartPos(kv.Key)), x.off(syntax.StartPos(kv.Value)), "")
+		start := x.off(syntax.StartPos(kv.Key))
+		fill := ""
+		if k > next {
+			z := p.zeroText(elem)
+			fill = strings.Repeat(z+", ", int(k-next))
+		}
+		x.replace(start, x.off(syntax.StartPos(kv.Value)), fill)
+		next = k + 1
 	}
 	switch lit.Type.(type) {
 	case *syntax.ArrayType, *syntax.SliceType:
@@ -1006,12 +1127,12 @@ func (p *porter) derefAssign(x *fixer, n *syntax.AssignStmt) {
 	if n.Op == 0 {
 		x.replace(lhsEnd, rhsStart, ".set(")
 		e := x.end(n.Rhs)
-		x.replace(e, e, ")")
+		p.late = append(p.late, edit{e, e, ")"})
 		return
 	}
 	x.replace(lhsEnd, rhsStart, ".set("+ptr+".get() "+n.Op.String()+" (")
 	e := x.end(n.Rhs)
-	x.replace(e, e, "))")
+	p.late = append(p.late, edit{e, e, "))"})
 }
 
 // returnAddr rewrites return &x, of a local variable x, as return Ref(x):

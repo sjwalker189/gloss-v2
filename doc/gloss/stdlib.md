@@ -162,6 +162,7 @@ Ports go bottom up, each wave using only the ones before it.
 | `io` | done: as Go's; the errors (`eof`, ...) are Go's values through `gloss/sys`, so Go's readers and Gloss code agree; unexported types that share an exported constructor's name are `...Impl`; embedded fields are named |
 | `fmt` | done: as Go's; prints Go's complex and `uintptr` values (through reflection and `gloss/sys`) but doesn't scan complex numbers; identical to Go's `sprintf` across verbs, flags and kinds of values; uses Go's `reflect` and `internal/fmtsort` for now |
 | `html`, `encoding/pem`, `encoding/ascii85`, `mime/quotedprintable` | done: as Go's (`pem.Block.Type` keeps its Go name: `type` is a keyword); identical to Go on differential tests |
+| `net/url` | done: as Go's; identical to Go on differential tests |
 | `bufio` | done: as Go's; `ReadWriter` has named `reader` and `writer` fields and forwards their methods; identical to Go on differential tests |
 | `path` | done: as Go's |
 | `encoding`, `encoding/hex`, `encoding/base64`, `encoding/base32`, `encoding/binary` | done: as Go's; identical on differential tests; `binary.nativeEndian` forwards to the machine's order (a constant from `gloss/sys`); no complex numbers; `binary.read`/`write` use Go's `reflect` for now |
