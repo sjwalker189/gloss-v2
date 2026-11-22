@@ -975,6 +975,9 @@ func (p *printer) printMethodList(methods []*Field) {
 			p.print(_Semi, newline)
 		}
 		if m.Name != nil {
+			if m.Pub {
+				p.print(_Name, "pub", blank)
+			}
 			p.printNode(m.Name)
 			p.printSignature(m.Type.(*FuncType))
 		} else {

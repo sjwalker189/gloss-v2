@@ -1922,6 +1922,21 @@ func (p *parser) interfaceType() *InterfaceType {
 	p.want(_Lbrace)
 	p.list("interface type", _Semi, _Rbrace, func() bool {
 		var f *Field
+		if p.gloss && p.tok == _Name && p.lit == "pub" {
+			// Gloss: pub m() exports the method of a non-pub interface.
+			p.next()
+			if p.tok != _Name {
+				p.syntaxError("expected method name after pub")
+				p.advance(_Semi, _Rbrace)
+				return false
+			}
+			f = p.methodDecl()
+			if f != nil && f.Name != nil {
+				f.Pub = true
+				typ.MethodList = append(typ.MethodList, f)
+				return false
+			}
+		}
 		if p.tok == _Name {
 			f = p.methodDecl()
 		}

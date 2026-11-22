@@ -127,6 +127,8 @@ type porter struct {
 	copies   map[types2.Object]string // changed parameters -> their local copies
 	late     []edit                   // closing insertions, after the others at the same offset
 	needSys  bool                     // the file being ported needs gloss/sys
+
+	exportedIfaces map[*syntax.InterfaceType]bool // the interface types of exported type declarations
 	handled  map[syntax.Node]bool     // pointer operations already rewritten
 	compat   map[string]compatEntry   // Go APIs used whose Gloss versions differ
 	pkgUses  map[string]int           // uses of the imports in the file being ported, by path
@@ -517,6 +519,14 @@ func dropBuildConstraints(src []byte) []byte {
 // values.
 func (p *porter) renamePass(f *portFile) ([]byte, error) {
 	x := newFixer(f.src)
+	p.exportedIfaces = map[*syntax.InterfaceType]bool{}
+	for _, d := range f.ast.DeclList {
+		if td, ok := d.(*syntax.TypeDecl); ok && isExportedName(td.Name.Value) {
+			if it, ok := td.Type.(*syntax.InterfaceType); ok {
+				p.exportedIfaces[it] = true
+			}
+		}
+	}
 	p.pkgUses = map[string]int{}
 	syntax.Inspect(f.ast, func(n syntax.Node) bool {
 		if id, ok := n.(*syntax.Name); ok {
@@ -578,6 +588,10 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 		case *syntax.StructType:
 			p.pubFields(x, n)
 			p.embeddedFields(x, n)
+		case *syntax.InterfaceType:
+			if !p.exportedIfaces[n] {
+				p.pubMethods(x, n)
+			}
 		case *syntax.BranchStmt:
 			if n.Tok == syntax.Goto || n.Tok == syntax.Fallthrough {
 				p.note(n.Pos(), "%s: rewrite with labeled break/continue or a list of cases", n.Tok)
@@ -814,6 +828,20 @@ func (p *porter) promoted(x *fixer, sel *syntax.SelectorExpr) {
 	}
 	e := x.end(sel.X)
 	x.replace(e, e, "."+strings.Join(path, "."))
+}
+
+// pubMethods marks the exported methods of an interface pub (all methods
+// of a pub interface are exported anyway).
+func (p *porter) pubMethods(x *fixer, it *syntax.InterfaceType) {
+	for _, m := range it.MethodList {
+		if m.Name == nil {
+			continue
+		}
+		if obj := p.info.Defs[m.Name]; obj != nil && obj.Exported() {
+			o := x.off(m.Name.Pos())
+			x.replace(o, o, "pub ")
+		}
+	}
 }
 
 // pubFields marks the struct's exported fields pub: Gloss exports a
@@ -1449,4 +1477,9 @@ func (x *fixer) lineEnd(o int) int {
 		return o + e
 	}
 	return len(x.src)
+}
+
+// isExportedName reports whether the Go name is exported.
+func isExportedName(name string) bool {
+	return name != "" && 'A' <= name[0] && name[0] <= 'Z'
 }

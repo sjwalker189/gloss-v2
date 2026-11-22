@@ -135,9 +135,10 @@ func (check *Checker) interfaceType(ityp *Interface, iface *syntax.InterfaceType
 
 		// We have a method with name f.Name.
 		name := f.Name.Value
-		if check.pubFields {
-			// Gloss: the methods of a pub interface are exported, so
-			// that pub methods (and Go's) implement it.
+		if check.pubFields || f.Pub {
+			// Gloss: the methods of a pub interface, and the methods
+			// marked pub, are exported, so that pub methods (and Go's)
+			// implement it.
 			name = syntax.ExportedName(name)
 		}
 		if name == "_" {
