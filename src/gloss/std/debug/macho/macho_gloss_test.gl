@@ -5,33 +5,122 @@
 package macho
 
 import (
-	"fmt"
-	gomacho "golang/debug/macho"
+	"bytes"
+	"encoding/base64"
+	"encoding/hex"
+	"internal/golden"
 	"os"
 	"runtime"
+	"strings"
 	"testing"
 )
 
+// fixtures are the base64-obscured Mach-O files in Go's testdata.
+fn fixtures() []string {
+	return [
+		"gcc-386-darwin-exec", "gcc-amd64-darwin-exec", "gcc-amd64-darwin-exec-debug",
+		"gcc-amd64-darwin-exec-with-bad-dysym", "clang-386-darwin-exec-with-rpath",
+		"clang-amd64-darwin-exec-with-rpath", "clang-386-darwin.obj", "clang-amd64-darwin.obj",
+		"clang-amd64-darwin-ld-r.obj", "fat-gcc-386-amd64-darwin-exec",
+	]
+}
+
+fn readFixture(t Ref[testing.T], name string) []byte {
+	in, err := os.ReadFile("testdata/" + name + ".base64").get()
+	if err != nil {
+		t.fatal(err)
+	}
+	b, err := base64.stdEncoding.decodeString(strings.trimSpace(string(in)))
+	if err != nil {
+		t.fatal(err)
+	}
+	return b
+}
+
+// describe returns the golden lines for the Mach-O file f.
+fn describe(name string, f Ref[File]) []string {
+	h := f.fileHeader
+	var lines []string
+	lines = append(lines, `${name}: magic ${h.magic} cpu ${uint32(h.cpu)} subcpu ${h.subCpu} type ${uint32(h.Type)} ncmd ${h.ncmd} cmdsz ${h.cmdsz} flags ${h.flags} loads ${len(f.loads)} sections ${len(f.sections)}`)
+	for _, s := range f.sections {
+		sh := s.sectionHeader
+		b, err := s.data()
+		lines = append(lines, `${name}: section ${sh.seg},${sh.name} addr ${sh.addr} size ${sh.size} offset ${sh.offset} align ${sh.align} relocs ${len(s.relocs)} data ${len(b)} ${err != nil} ${hex.encodeToString(b[:min(len(b), 16)])}`)
+		lines = append(lines, `${name}: sdata ${hex.encodeToString(b)}`)
+	}
+	syms, err := f.importedSymbols().get()
+	lines = append(lines, `${name}: importedSymbols ${inspect(syms)} ${err != nil}`)
+	libs, err := f.importedLibraries().get()
+	lines = append(lines, `${name}: importedLibraries ${inspect(libs)} ${err != nil}`)
+	if f.symtab != nil {
+		lines = append(lines, `${name}: symtab ${len(f.symtab.syms)} symbols`)
+		for _, s := range f.symtab.syms {
+			lines = append(lines, `${name}: symbol ${inspect(s.name)} ${s.Type} ${s.sect} ${s.desc} ${s.value}`)
+		}
+	}
+	return lines
+}
+
+// fixtureLines opens every fixture and returns its golden lines.
+fn fixtureLines(t Ref[testing.T]) []string {
+	var lines []string
+	for _, name := range fixtures() {
+		b := readFixture(t, name)
+		if strings.hasPrefix(name, "fat-") {
+			ff, err := newFatFile(bytes.newReader(b)).get()
+			if err != nil {
+				lines = append(lines, `${name}: ${err.error()}`)
+				continue
+			}
+			lines = append(lines, `${name}: fat magic ${ff.magic} ${len(ff.arches)} arches`)
+			for i, a := range ff.arches {
+				ah := a.fatArchHeader
+				lines = append(lines, `${name}: arch ${i} cpu ${uint32(ah.cpu)} subcpu ${ah.subCpu} offset ${ah.offset} size ${ah.size} align ${ah.align}`)
+				lines = append(lines, ...describe(`${name}[${i}]`, a.file))
+			}
+			continue
+		}
+		f, err := newFile(bytes.newReader(b)).get()
+		if err != nil {
+			lines = append(lines, `${name}: ${err.error()}`)
+			continue
+		}
+		lines = append(lines, ...describe(name, f))
+	}
+	return lines
+}
+
+// testGolden checks what Go's package read from the Mach-O files in Go's
+// testdata, recorded in testdata/macho.golden.
+pub fn testGolden(t Ref[testing.T]) {
+	g := golden.open(t, "macho")
+	for _, l := range fixtureLines(t) {
+		if strings.contains(l, ": symbol ") {
+			g.hash("symbols", l)
+		} else if strings.contains(l, ": sdata ") {
+			g.hash("section data", l)
+		} else {
+			g.add(l)
+		}
+	}
+	g.check()
+}
+
+// testSelf reads the test binary.
 pub fn testSelf(t Ref[testing.T]) {
 	if runtime.GOOS != "darwin" {
 		t.skip("not a Mach-O system")
 	}
 	exe, _ := os.executable().get()
 	f, err := open(exe).get()
-	gf, gerr := gomacho.Open(exe)
-	if err != nil || gerr != nil {
-		t.fatal(err, gerr)
+	if err != nil {
+		t.fatal(err)
 	}
-	syms, _ := f.importedSymbols().get()
-	gsyms, _ := gf.ImportedSymbols()
-	if len(f.sections) != len(gf.Sections) || len(f.loads) != len(gf.Loads) || len(syms) != len(gsyms) || f.symtab == nil || len(f.symtab.syms) != len(gf.Symtab.Syms) {
-		t.fatal("file differs")
+	syms, err := f.importedSymbols().get()
+	if err != nil || len(f.sections) == 0 || len(f.loads) == 0 || len(syms) == 0 || f.symtab == nil || len(f.symtab.syms) == 0 {
+		t.fatal("file", err)
 	}
 	d, err := f.DWARF().get()
-	_, gerr = gf.DWARF()
-	if fmt.sprint(err) != fmt.sprint(gerr) {
-		t.fatalf("DWARF: %v, Go %v", err, gerr)
-	}
 	if err != nil {
 		return // (go test may leave out DWARF)
 	}

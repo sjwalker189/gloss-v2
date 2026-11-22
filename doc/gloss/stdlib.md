@@ -104,11 +104,23 @@ API where Gloss has a better way to say it:
 
 ## Testing
 
-Each ported package has Gloss tests (`*_test.gl`), and a differential
-test against Go's package (`misc/gloss/stdport`): the same inputs, from
-Go's test tables and fuzzing, through both versions must give the same
-answers (after the API mapping). Benchmarks compare each package with
-Go's; a port is done when it is within noise of Go's or faster.
+Each ported package has Gloss tests (`*_test.gl`). They were first
+differential tests against Go's package (`golang/P`): the same inputs,
+from Go's test tables and fuzzing, through both versions had to give the
+same answers. Those answers are now frozen in golden files,
+`testdata/*.golden`, checked by `internal/golden`. Each file was
+recorded while the differential test was still present and passing in
+the same run, so it holds Go's answers. The tests run without Go:
+inputs come from the package's `testdata/` (Go's fixtures, copied) or
+from Gloss `math/rand`. `GLOSS_GOLDEN_UPDATE=1` rewrites a golden file;
+do that only for a deliberate change, and check it against Go first.
+
+Files named `*_gotwin_test.gl` are for the Go-based compiler only and
+may import `golang/...`: the Go twin benchmarks (`benchmarkGoX`, for
+`misc/gloss/stdport/compare.py`), and the few tests of Go interop itself
+(Go's HTTP client against a Gloss server, Gloss values as Go types, the
+test binary read by Go's `debug/*`). Benchmarks compare each package
+with Go's; a port is done when it is within noise of Go's or faster.
 
 ## Porting a package
 
@@ -118,9 +130,11 @@ Go's; a port is done when it is within noise of Go's or faster.
 2. `glosstool port -goarch mips64` translates it.
 3. `misc/gloss/stdport/post/P.py` edits the result: it routes Go internals
    to `gloss/sys` and adds the API wrappers.
-4. Tests compare against `golang/P`, and benchmarks with Go twins go
-   through `compare.py`. A package's own tests import `golang/...`
-   versions of packages that import it, to avoid import cycles.
+4. Tests compare against `golang/P` while the port is checked, then are
+   frozen into golden files as above; benchmarks with Go twins live in
+   `bench_gotwin_test.gl` and go through `compare.py`. A test that needs a
+   package importing the one under test is an external test package
+   (`package P_test`).
 
 Wrappers that return Options must stay inlinable: call the layer below
 directly. The compiler charges enum and tuple literals by their values
