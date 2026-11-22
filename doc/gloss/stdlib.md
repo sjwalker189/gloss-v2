@@ -42,6 +42,16 @@ registered under their `gloss/std` paths too
 routines (`IndexByte`, `Count`, `Equal`, `Compare`, `Index`) are in
 `gloss/sys` and call Go's `internal/bytealg` assembly.
 
+## Runtime-coupled packages
+
+Some packages are the runtime's interface more than libraries: their
+types are what the scheduler, the garbage collector and the memory model
+know (`sync`, `sync/atomic`), or what generators and range-over-func are
+built on (`iter`). Their Gloss versions alias Go's types through
+`gloss/sys`, so Gloss and Go code share them, and their functions
+wrap Go's. The Odin runtime will implement them natively. Library code,
+the rest, is rewritten in Gloss.
+
 ## API conventions
 
 The port keeps each package's purpose and algorithms, and changes its
@@ -138,6 +148,8 @@ Ports go bottom up, each wave using only the ones before it.
 | `container/list` | done: `front`, `back`, `next`, `prev` return `Option[Ref[Element]]`, `all()` iterates; the sentinel root is a `Ref` allocated by `init` (so the zero `List` works) |
 | `container/heap` | done: `Init` is `heapify` (`init` is special) |
 | `container/ring` | done: as Go's |
+| `sync/atomic` | done: the types are Go's (aliases through `gloss/sys`); the functions take `Ref`s and compile to the same instructions as Go's |
+| `sync` | done: the types are Go's (aliases through `gloss/sys`): they rest on the runtime; `onceFunc`, `onceValue`, `onceValues` |
 
 `glosstool port -goarch mips64` picks Go's portable files. What it can't
 translate it lists: `goto` and `fallthrough`, `&x` other than of a
