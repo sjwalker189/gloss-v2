@@ -23,7 +23,12 @@ import (
 // It leaves a variable alone (for port to report) if it can't rewrite
 // one of its uses or its declaration.
 func (p *porter) refVars(x *fixer, fd *syntax.FuncDecl) {
-	body := fd.Body
+	p.refVarsIn(x, fd.Recv, fd.Type, fd.Body)
+}
+
+// refVarsIn is refVars for the function with the receiver recv (or nil),
+// type ftype and body body.
+func (p *porter) refVarsIn(x *fixer, recv *syntax.Field, ftype *syntax.FuncType, body *syntax.BlockStmt) {
 	// The parameters of fd and of its function literals, and their bodies.
 	params := map[*types2.Var]*syntax.BlockStmt{}
 	addParams := func(fields []*syntax.Field, b *syntax.BlockStmt) {
@@ -35,7 +40,7 @@ func (p *porter) refVars(x *fixer, fd *syntax.FuncDecl) {
 			}
 		}
 	}
-	addParams(append([]*syntax.Field{fd.Recv}, fd.Type.ParamList...), body)
+	addParams(append([]*syntax.Field{recv}, ftype.ParamList...), body)
 	syntax.Inspect(body, func(n syntax.Node) bool {
 		if fl, ok := n.(*syntax.FuncLit); ok {
 			addParams(fl.Type.ParamList, fl.Body)

@@ -603,6 +603,18 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 		}
 		return true
 	})
+	// The function literals in function declarations.
+	inFuncDecl := map[*syntax.FuncLit]bool{}
+	for _, d := range f.ast.DeclList {
+		if fd, ok := d.(*syntax.FuncDecl); ok && fd.Body != nil {
+			syntax.Inspect(fd.Body, func(n syntax.Node) bool {
+				if fl, ok := n.(*syntax.FuncLit); ok {
+					inFuncDecl[fl] = true
+				}
+				return true
+			})
+		}
+	}
 	syntax.Inspect(f.ast, func(n syntax.Node) bool {
 		switch n := n.(type) {
 		case *syntax.Name:
@@ -638,6 +650,10 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 			}
 		case *syntax.FuncLit:
 			p.copyChangedParams(x, nil, n.Type, n.Body)
+			if !inFuncDecl[n] {
+				// (refVars of the enclosing function covers the others.)
+				p.refVarsIn(x, nil, n.Type, n.Body)
+			}
 		case *syntax.Operation:
 			if !p.handled[n] {
 				p.operation(x, n)
@@ -668,6 +684,22 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 			p.constValues(x, n)
 		case *syntax.CallExpr:
 			p.fieldCall(x, n)
+			if tv, ok := p.info.Types[n.Fun]; ok && tv.IsType() && len(n.ArgList) == 1 {
+				switch tv.Type.Underlying().(type) {
+				case *types2.Pointer, *types2.Struct:
+					// (*T)(p) and S(v) convert: cast(Ref[T])(p) and
+					// cast(S)(v) (Ref[T](v) would make a new Ref, and
+					// S(v) construct an S).
+					o := x.off(syntax.StartPos(n.Fun))
+					if _, paren := n.Fun.(*syntax.ParenExpr); paren {
+						x.replace(o, o, "cast")
+					} else {
+						x.replace(o, o, "cast(")
+						e := x.end(n.Fun)
+						p.late = append(p.late, edit{e, e, ")"})
+					}
+				}
+			}
 			if id, ok := n.Fun.(*syntax.Name); ok && id.Value == "new" && p.info.Uses[id] == types2.Universe.Lookup("new") && len(n.ArgList) == 1 {
 				// new(T) of a named type is Ref(T()), T's zero value.
 				if tv := p.info.Types[n.ArgList[0]]; tv.IsType() {
@@ -1028,6 +1060,9 @@ func (p *porter) forwardMethods(x *fixer, f *portFile) {
 					res = " (" + strings.Join(results, ", ") + ")"
 				}
 				name := fn.Name()
+				if r, ok := p.renamed[fn]; ok && !fn.Exported() {
+					name = r // clone is clone_
+				}
 				pub := "" // the pub pass marks the methods of exported names pub
 				if fn.Exported() {
 					if !glossKeywords[lowerCamel(name)] {

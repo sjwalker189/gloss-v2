@@ -208,6 +208,7 @@ Ports go bottom up, each wave using only the ones before it.
 | `text/template/parse` | done: as Go's, but a complex constant's `NumberNode` holds `real` and `imag` parts (Gloss has no complex numbers); the same trees and errors as Go's |
 | `text/template` | done: as Go's; complex constants become Go values through `gloss/sys`; executes like Go's on differential tests |
 | `path/filepath`, `expvar` | done: as Go's; identical to Go on differential tests |
+| `log/slog`, `log/slog/internal`, `log/slog/internal/buffer` | done: as Go's; the text and JSON handlers write what Go's do |
 
 `glosstool port` picks Go's portable files, as for `mips64le` (a
 little-endian architecture without assembly in the standard library). What it can't
