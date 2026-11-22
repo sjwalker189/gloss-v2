@@ -696,14 +696,17 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 					// (*T)(p) and S(v) convert: cast(Ref[T])(p) and
 					// cast(S)(v) (Ref[T](v) would make a new Ref, and
 					// S(v) construct an S).
+					// (In parentheses: cast(T) x.m() would cast x.m().)
 					o := x.off(syntax.StartPos(n.Fun))
 					if _, paren := n.Fun.(*syntax.ParenExpr); paren {
-						x.replace(o, o, "cast")
+						x.replace(o, o, "(cast")
 					} else {
-						x.replace(o, o, "cast(")
+						x.replace(o, o, "(cast(")
 						e := x.end(n.Fun)
 						p.late = append(p.late, edit{e, e, ")"})
 					}
+					ce := x.end(n)
+					p.late = append(p.late, edit{ce, ce, ")"})
 				}
 			}
 			if id, ok := n.Fun.(*syntax.Name); ok && id.Value == "new" && p.info.Uses[id] == types2.Universe.Lookup("new") && len(n.ArgList) == 1 {
@@ -1393,6 +1396,9 @@ func (p *porter) listLit(x *fixer, lit *syntax.CompositeLit) {
 			}
 		}
 	}
+	if p.unorderedListLit(x, lit, tv.Type) {
+		return
+	}
 	next := int64(0)
 	for _, e := range lit.ElemList {
 		kv, ok := e.(*syntax.KeyValueExpr)
@@ -1445,6 +1451,86 @@ func (p *porter) listLit(x *fixer, lit *syntax.CompositeLit) {
 //	var b strings.Builder      b := Ref(strings.Builder())
 //	f(&b)                      f(b)
 //	b.writeString("x")         b.writeString("x")
+// unorderedListLit rewrites the keyed list literal lit of type t whose
+// keys are constants out of order as a function literal that makes the
+// list and assigns its elements, reporting whether it did:
+//
+//	[...]T{b: y, a: x}    fn() [2]T { var a_ [2]T; a_[b] = y; a_[a] = x; return a_ }()
+//
+// (Gloss list literals have no keys; the elements' text stays in place.)
+func (p *porter) unorderedListLit(x *fixer, lit *syntax.CompositeLit, t types2.Type) bool {
+	next, max, ordered := int64(0), int64(-1), true
+	for _, e := range lit.ElemList {
+		kv, ok := e.(*syntax.KeyValueExpr)
+		k := next
+		if ok {
+			ktv := p.info.Types[kv.Key]
+			if ktv.Value == nil {
+				return false
+			}
+			var exact bool
+			k, exact = constant.Int64Val(constant.ToInt(ktv.Value))
+			if !exact {
+				return false
+			}
+			if k < next {
+				ordered = false
+			}
+		}
+		next = k + 1
+		max = maxInt64(max, k)
+	}
+	if ordered || lit.Type == nil {
+		return false
+	}
+	T := p.typeText(t)
+	header := "fn() " + T + " {\n\tvar a_ " + T + "\n\t"
+	if _, isSlice := t.Underlying().(*types2.Slice); isSlice {
+		header = fmt.Sprintf("fn() %s {\n\ta_ := make(%s, %d)\n\t", T, T, max+1)
+	}
+	open := x.end(lit.Type)
+	for open < len(x.src) && x.src[open] != '{' {
+		open++
+	}
+	x.replace(x.off(syntax.StartPos(lit.Type)), open+1, header)
+	next = 0
+	for _, e := range lit.ElemList {
+		v := e
+		if kv, ok := e.(*syntax.KeyValueExpr); ok {
+			ko := x.off(syntax.StartPos(kv.Key))
+			x.replace(ko, ko, "a_[")
+			colon := x.end(kv.Key)
+			for colon < len(x.src) && x.src[colon] != ':' {
+				colon++
+			}
+			x.replace(colon, colon+1, "] =")
+			v = kv.Value
+		} else {
+			vo := x.off(syntax.StartPos(e))
+			x.replace(vo, vo, fmt.Sprintf("a_[%d] = ", next))
+		}
+		next++
+		// The comma after the element ends its statement.
+		c := x.end(v)
+		for c < len(x.src) && (x.src[c] == ' ' || x.src[c] == '\t') {
+			c++
+		}
+		if c < len(x.src) && x.src[c] == ',' {
+			x.replace(c, c+1, ";")
+		}
+	}
+	rb := x.off(lit.Rbrace)
+	x.replace(rb, rb+1, "return a_\n}()")
+	return true
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
 func (p *porter) refLocals(x *fixer, body *syntax.BlockStmt) {
 	type local struct {
 		decl  *syntax.VarDecl
