@@ -206,6 +206,8 @@ Ports go bottom up, each wave using only the ones before it.
 | `net/mail` | done: as Go's; identical to Go on differential tests |
 | `archive/tar`, `archive/zip`, `mime/multipart` | done: as Go's (embedded headers are named fields: `f.fileHeader.name`); read Go's test archives identically and write byte-identical archives |
 | `text/template/parse` | done: as Go's, but a complex constant's `NumberNode` holds `real` and `imag` parts (Gloss has no complex numbers); the same trees and errors as Go's |
+| `text/template` | done: as Go's; complex constants become Go values through `gloss/sys`; executes like Go's on differential tests |
+| `path/filepath`, `expvar` | done: as Go's; identical to Go on differential tests |
 
 `glosstool port` picks Go's portable files, as for `mips64le` (a
 little-endian architecture without assembly in the standard library). What it can't
@@ -214,6 +216,8 @@ of variables it can't make `Ref`s, `new` of unnamed non-array types,
 `uintptr`. It rewrites `fallthrough` (copying the next case), `goto` (a
 labeled `switch` that a forward `goto` breaks out of, or a labeled `for`
 that a backward one continues), `*p` (`p.get()`, `p.set(v)`),
+recover handlers that set a named result through a pointer (`defer
+errRecover(&err)` becomes `defer fn() { err = errRecover(recover(), err) }()`),
 `return &x`, locals used through their address (`Ref[T](v)`, with reads
 `x.get()` and writes `x.set(v)`), embedded
 fields (named, with promoted selections rewritten), and pointers to slice

@@ -155,6 +155,10 @@ func newPorter(dir string, names []string) (*porter, error) {
 		if err != nil {
 			return nil, err
 		}
+		src, err = expandRecover(name, src)
+		if err != nil {
+			return nil, err
+		}
 		var first error
 		errh := func(err error) {
 			if first == nil {
@@ -508,7 +512,11 @@ func (p *porter) newName(n *syntax.Name, obj types2.Object) (string, bool) {
 		return "", false
 	}
 	// Another package's name is spelled lowerCamel even if initialism-led
-	// (io.eof): the checker finds EOF or Eof.
+	// (io.eof): the checker finds EOF or Eof. A name that would be a
+	// keyword (reflect's v.Type()) keeps its Go spelling.
+	if glossKeywords[plainLowerCamel(obj.Name())] {
+		return "", false
+	}
 	switch obj := obj.(type) {
 	case *types2.Func, *types2.Const:
 		return plainLowerCamel(obj.Name()), true
@@ -694,7 +702,14 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 	for name, tv := range p.info.Types {
 		if b := tv.Type; b != nil && name.Pos().Base().Filename() == f.name {
 			if basic, ok := b.(*types2.Basic); ok && basic.Kind() == types2.Uintptr && tv.IsType() {
-				p.note(name.Pos(), "uintptr: Gloss has none (use uint, or move the code to gloss/sys)")
+				// Gloss has no uintptr: gloss/sys names Go's.
+				if n, ok := name.(*syntax.Name); ok && n.Value == "uintptr" {
+					o := x.off(n.Pos())
+					x.replace(o, o+len("uintptr"), "sys.Uintptr")
+					p.needSys = true
+				} else {
+					p.note(name.Pos(), "uintptr: Gloss has none (use uint, or move the code to gloss/sys)")
+				}
 			}
 		}
 	}
@@ -817,9 +832,13 @@ func (p *porter) copyChangedParams(x *fixer, recv *syntax.Field, ftype *syntax.F
 		if !changed[obj] {
 			continue
 		}
-		c := f.Name.Value + "_"
+		pname := f.Name.Value
+		if r, ok := p.renamed[obj]; ok {
+			pname = r // fn is fn_
+		}
+		c := pname + "_"
 		p.copies[obj] = c
-		fmt.Fprintf(&decls, "\n\t%s := %s", c, f.Name.Value)
+		fmt.Fprintf(&decls, "\n\t%s := %s", c, pname)
 	}
 	o := x.off(body.Pos()) + 1 // after {
 	x.replace(o, o, decls.String())
@@ -1286,6 +1305,21 @@ func (p *porter) listLit(x *fixer, lit *syntax.CompositeLit) {
 	}
 	switch tv.Type.Underlying().(type) {
 	case *types2.Array, *types2.Slice:
+	case *types2.Map:
+		// A literal of a named map type is a conversion of a map
+		// literal: FuncMap({"a": a}).
+		if _, named := tv.Type.(*types2.Named); named && lit.Type != nil {
+			if _, isMap := lit.Type.(*syntax.MapType); !isMap {
+				open := x.end(lit.Type)
+				for open < len(x.src) && x.src[open] != '{' {
+					open++
+				}
+				end := x.off(lit.Rbrace)
+				x.replace(open, open+1, "({")
+				x.replace(end, end+1, "})")
+			}
+		}
+		return
 	default:
 		return
 	}
@@ -1461,6 +1495,9 @@ func (p *porter) sharedPlace(e syntax.Expr) bool {
 			return p.sharedPlace(e.X)
 		}
 	case *syntax.SelectorExpr:
+		if v, ok := p.info.Uses[e.Sel].(*types2.Var); ok && !v.IsField() && v.Pkg() != nil && v.Parent() == v.Pkg().Scope() {
+			return true // another package's variable
+		}
 		s := p.info.Selections[e]
 		if s == nil || s.Kind() != types2.FieldVal {
 			return false
