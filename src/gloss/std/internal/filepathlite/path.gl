@@ -1,0 +1,277 @@
+// Copyright 2024 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package filepathlite implements a subset of path/filepath,
+// only using packages which may be imported by "os".
+//
+// Tests for these functions are in path/filepath.
+package filepathlite
+
+import (
+	"errors"
+	"internal/stringslite"
+	"io/fs"
+	"slices"
+)
+
+var errInvalidPath = errors.new("invalid path")
+
+// A lazybuf is a lazily constructed path buffer.
+// It supports append, reading previously appended bytes,
+// and retrieving the final string. It does not allocate a buffer
+// to hold the output until that output diverges from s.
+type Lazybuf struct {
+	path       string
+	buf        []byte
+	w          int
+	volAndPath string
+	volLen     int
+}
+
+fn (b Ref[Lazybuf]) index(i int) byte {
+	if b.buf != nil {
+		return b.buf[i]
+	}
+	return b.path[i]
+}
+
+fn (b Ref[Lazybuf]) append(c byte) {
+	if b.buf == nil {
+		if b.w < len(b.path) && b.path[b.w] == c {
+			b.w++
+			return
+		}
+		b.buf = make([]byte, len(b.path))
+		copy(b.buf, b.path[:b.w])
+	}
+	b.buf[b.w] = c
+	b.w++
+}
+
+fn (b Ref[Lazybuf]) prepend(prefix ...byte) {
+	b.buf = slices.insert(b.buf, 0, prefix...)
+	b.w += len(prefix)
+}
+
+fn (b Ref[Lazybuf]) string() string {
+	if b.buf == nil {
+		return b.volAndPath[:b.volLen+b.w]
+	}
+	return b.volAndPath[:b.volLen] + string(b.buf[:b.w])
+}
+
+// Clean is filepath.Clean.
+pub fn clean(path string) string {
+	path_ := path
+	originalPath := path_
+	volLen := volumeNameLen_(path_)
+	path_ = path_[volLen:]
+	if path_ == "" {
+		if volLen > 1 && isPathSeparator(originalPath[0]) && isPathSeparator(originalPath[1]) {
+			// should be UNC
+			return fromSlash(originalPath)
+		}
+		return originalPath + "."
+	}
+	rooted := isPathSeparator(path_[0])
+
+	// Invariants:
+	//	reading from path; r is index of next byte to process.
+	//	writing to buf; w is index of next byte to write.
+	//	dotdot is index in buf where .. must stop, either because
+	//		it is the leading slash or it is a leading ../../.. prefix.
+	n := len(path_)
+	out := Ref[Lazybuf](Lazybuf(path: path_, volAndPath: originalPath, volLen: volLen))
+	r, dotdot := 0, 0
+	if rooted {
+		out.append(separator)
+		r, dotdot = 1, 1
+	}
+
+	for r < n {
+		switch {
+		case isPathSeparator(path_[r]):
+			// empty path element
+			r++
+		case path_[r] == '.' && (r+1 == n || isPathSeparator(path_[r+1])):
+			// . element
+			r++
+		case path_[r] == '.' && path_[r+1] == '.' && (r+2 == n || isPathSeparator(path_[r+2])):
+			// .. element: remove to last separator
+			r += 2
+			switch {
+			case out.w > dotdot:
+				// can backtrack
+				out.w--
+				for out.w > dotdot && !isPathSeparator(out.index(out.w)) {
+					out.w--
+				}
+			case !rooted:
+				// cannot backtrack, but not rooted, so append .. element.
+				if out.w > 0 {
+					out.append(separator)
+				}
+				out.append('.')
+				out.append('.')
+				dotdot = out.w
+			}
+		default:
+			// real path element.
+			// add slash if needed
+			if rooted && out.w != 1 || !rooted && out.w != 0 {
+				out.append(separator)
+			}
+			// copy element
+			for ; r < n && !isPathSeparator(path_[r]); r++ {
+				out.append(path_[r])
+			}
+		}
+	}
+
+	// Turn empty string into "."
+	if out.w == 0 {
+		out.append('.')
+	}
+
+	postClean(out) // avoid creating absolute paths on Windows
+	return fromSlash(out.string())
+}
+
+// IsLocal is filepath.IsLocal.
+pub fn isLocal(path string) bool {
+	return isLocal_(path)
+}
+
+fn unixIsLocal(path string) bool {
+	path_ := path
+	if isAbs(path_) || path_ == "" {
+		return false
+	}
+	hasDots := false
+	for p := path_; p != ""; {
+		var part string
+		part, p, _ = stringslite.cut(p, "/")
+		if part == "." || part == ".." {
+			hasDots = true
+			break
+		}
+	}
+	if hasDots {
+		path_ = clean(path_)
+	}
+	if path_ == ".." || stringslite.hasPrefix(path_, "../") {
+		return false
+	}
+	return true
+}
+
+// Localize is filepath.Localize.
+pub fn localize(path string) (string, error) {
+	if !fs.validPath(path) {
+		return "", errInvalidPath
+	}
+	return localize_(path)
+}
+
+// ToSlash is filepath.ToSlash.
+pub fn toSlash(path string) string {
+	if separator == '/' {
+		return path
+	}
+	return replaceStringByte(path, separator, '/')
+}
+
+// FromSlash is filepath.FromSlash.
+pub fn fromSlash(path string) string {
+	if separator == '/' {
+		return path
+	}
+	return replaceStringByte(path, '/', separator)
+}
+
+fn replaceStringByte(s string, old, new byte) string {
+	if stringslite.indexByte(s, old) == -1 {
+		return s
+	}
+	n := []byte(s)
+	for i := range n {
+		if n[i] == old {
+			n[i] = new
+		}
+	}
+	return string(n)
+}
+
+// Split is filepath.Split.
+pub fn split(path string) (dir, file string) {
+	vol := volumeName(path)
+	i := len(path) - 1
+	for i >= len(vol) && !isPathSeparator(path[i]) {
+		i--
+	}
+	return path[:i+1], path[i+1:]
+}
+
+// Ext is filepath.Ext.
+pub fn ext(path string) string {
+	for i := len(path) - 1; i >= 0 && !isPathSeparator(path[i]); i-- {
+		if path[i] == '.' {
+			return path[i:]
+		}
+	}
+	return ""
+}
+
+// Base is filepath.Base.
+pub fn base(path string) string {
+	path_ := path
+	if path_ == "" {
+		return "."
+	}
+	// Strip trailing slashes.
+	for len(path_) > 0 && isPathSeparator(path_[len(path_)-1]) {
+		path_ = path_[0 : len(path_)-1]
+	}
+	// Throw away volume name
+	path_ = path_[len(volumeName(path_)):]
+	// Find the last element
+	i := len(path_) - 1
+	for i >= 0 && !isPathSeparator(path_[i]) {
+		i--
+	}
+	if i >= 0 {
+		path_ = path_[i+1:]
+	}
+	// If empty now, it had only slashes.
+	if path_ == "" {
+		return string(separator)
+	}
+	return path_
+}
+
+// Dir is filepath.Dir.
+pub fn dir(path string) string {
+	vol := volumeName(path)
+	i := len(path) - 1
+	for i >= len(vol) && !isPathSeparator(path[i]) {
+		i--
+	}
+	dir := clean(path[len(vol) : i+1])
+	if dir == "." && len(vol) > 2 {
+		// must be UNC
+		return vol
+	}
+	return vol + dir
+}
+
+// VolumeName is filepath.VolumeName.
+pub fn volumeName(path string) string {
+	return fromSlash(path[:volumeNameLen_(path)])
+}
+
+// VolumeNameLen returns the length of the leading volume name on Windows.
+// It returns 0 elsewhere.
+pub fn volumeNameLen(path string) int {
+	return volumeNameLen_(path)
+}

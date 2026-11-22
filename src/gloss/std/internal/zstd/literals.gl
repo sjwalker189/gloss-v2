@@ -1,0 +1,348 @@
+// Copyright 2023 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package zstd
+
+import (
+	"encoding/binary"
+)
+
+// readLiterals reads and decompresses the literals from data at off.
+// The literals are appended to outbuf, which is returned.
+// Also returns the new input offset. RFC 3.1.1.3.1.
+fn (r Ref[Reader]) readLiterals(data Block, off int, outbuf []byte) (int, []byte, error) {
+	off_ := off
+	if off_ >= len(data) {
+		return 0, nil, r.makeEOFError(off_)
+	}
+
+	// Literals section header. RFC 3.1.1.3.1.1.
+	hdr := data[off_]
+	off_++
+
+	if (hdr&3) == 0 || (hdr&3) == 1 {
+		return r.readRawRLELiterals(data, off_, hdr, outbuf)
+	} else {
+		return r.readHuffLiterals(data, off_, hdr, outbuf)
+	}
+}
+
+// readRawRLELiterals reads and decompresses a Raw_Literals_Block or
+// a RLE_Literals_Block. RFC 3.1.1.3.1.1.
+fn (r Ref[Reader]) readRawRLELiterals(data Block, off int, hdr byte, outbuf []byte) (int, []byte, error) {
+	off_ := off
+	outbuf_ := outbuf
+	raw := (hdr & 3) == 0
+
+	var regeneratedSize int
+	switch (hdr >> 2) & 3 {
+	case 0, 2:
+		regeneratedSize = int(hdr >> 3)
+	case 1:
+		if off_ >= len(data) {
+			return 0, nil, r.makeEOFError(off_)
+		}
+		regeneratedSize = int(hdr>>4) + (int(data[off_]) << 4)
+		off_++
+	case 3:
+		if off_+1 >= len(data) {
+			return 0, nil, r.makeEOFError(off_)
+		}
+		regeneratedSize = int(hdr>>4) + (int(data[off_]) << 4) + (int(data[off_+1]) << 12)
+		off_ += 2
+	}
+
+	// We are going to use the entire literal block in the output.
+	// The maximum size of one decompressed block is 128K,
+	// so we can't have more literals than that.
+	if regeneratedSize > 128<<10 {
+		return 0, nil, r.makeError(off_, "literal size too large")
+	}
+
+	if raw {
+		// RFC 3.1.1.3.1.2.
+		if off_+regeneratedSize > len(data) {
+			return 0, nil, r.makeError(off_, "raw literal size too large")
+		}
+		outbuf_ = append(outbuf_, data[off_:off_+regeneratedSize]...)
+		off_ += regeneratedSize
+	} else {
+		// RFC 3.1.1.3.1.3.
+		if off_ >= len(data) {
+			return 0, nil, r.makeError(off_, "RLE literal missing")
+		}
+		rle := data[off_]
+		off_++
+		for i := 0; i < regeneratedSize; i++ {
+			outbuf_ = append(outbuf_, rle)
+		}
+	}
+
+	return off_, outbuf_, nil
+}
+
+// readHuffLiterals reads and decompresses a Compressed_Literals_Block or
+// a Treeless_Literals_Block. RFC 3.1.1.3.1.4.
+fn (r Ref[Reader]) readHuffLiterals(data Block, off int, hdr byte, outbuf []byte) (int, []byte, error) {
+	off_ := off
+	outbuf_ := outbuf
+	var (
+		regeneratedSize int
+		compressedSize  int
+		streams         int
+	)
+	switch (hdr >> 2) & 3 {
+	case 0, 1:
+		if off_+1 >= len(data) {
+			return 0, nil, r.makeEOFError(off_)
+		}
+		regeneratedSize = (int(hdr) >> 4) | ((int(data[off_]) & 0x3f) << 4)
+		compressedSize = (int(data[off_]) >> 6) | (int(data[off_+1]) << 2)
+		off_ += 2
+		if ((hdr >> 2) & 3) == 0 {
+			streams = 1
+		} else {
+			streams = 4
+		}
+	case 2:
+		if off_+2 >= len(data) {
+			return 0, nil, r.makeEOFError(off_)
+		}
+		regeneratedSize = (int(hdr) >> 4) | (int(data[off_]) << 4) | ((int(data[off_+1]) & 3) << 12)
+		compressedSize = (int(data[off_+1]) >> 2) | (int(data[off_+2]) << 6)
+		off_ += 3
+		streams = 4
+	case 3:
+		if off_+3 >= len(data) {
+			return 0, nil, r.makeEOFError(off_)
+		}
+		regeneratedSize = (int(hdr) >> 4) | (int(data[off_]) << 4) | ((int(data[off_+1]) & 0x3f) << 12)
+		compressedSize = (int(data[off_+1]) >> 6) | (int(data[off_+2]) << 2) | (int(data[off_+3]) << 10)
+		off_ += 4
+		streams = 4
+	}
+
+	// We are going to use the entire literal block in the output.
+	// The maximum size of one decompressed block is 128K,
+	// so we can't have more literals than that.
+	if regeneratedSize > 128<<10 {
+		return 0, nil, r.makeError(off_, "literal size too large")
+	}
+
+	roff := off_ + compressedSize
+	if roff > len(data) || roff < 0 {
+		return 0, nil, r.makeEOFError(off_)
+	}
+
+	totalStreamsSize := compressedSize
+	if (hdr & 3) == 2 {
+		// Compressed_Literals_Block.
+		// Read new huffman tree.
+
+		if len(r.huffmanTable) < 1<<maxHuffmanBits {
+			r.huffmanTable = make([]uint16, 1<<maxHuffmanBits)
+		}
+
+		huffmanTableBits, hoff, err := r.readHuff(data, off_, r.huffmanTable)
+		if err != nil {
+			return 0, nil, err
+		}
+		r.huffmanTableBits = huffmanTableBits
+
+		if totalStreamsSize < hoff-off_ {
+			return 0, nil, r.makeError(off_, "Huffman table too big")
+		}
+		totalStreamsSize -= hoff - off_
+		off_ = hoff
+	} else {
+		// Treeless_Literals_Block
+		// Reuse previous Huffman tree.
+		if r.huffmanTableBits == 0 {
+			return 0, nil, r.makeError(off_, "missing literals Huffman tree")
+		}
+	}
+
+	// Decompress compressedSize bytes of data at off using the
+	// Huffman tree.
+
+	var err error
+	if streams == 1 {
+		outbuf_, err = r.readLiteralsOneStream(data, off_, totalStreamsSize, regeneratedSize, outbuf_)
+	} else {
+		outbuf_, err = r.readLiteralsFourStreams(data, off_, totalStreamsSize, regeneratedSize, outbuf_)
+	}
+
+	if err != nil {
+		return 0, nil, err
+	}
+
+	return roff, outbuf_, nil
+}
+
+// readLiteralsOneStream reads a single stream of compressed literals.
+fn (r Ref[Reader]) readLiteralsOneStream(data Block, off, compressedSize, regeneratedSize int, outbuf []byte) ([]byte, error) {
+	outbuf_ := outbuf
+	// We let the reverse bit reader read earlier bytes,
+	// because the Huffman table ignores bits that it doesn't need.
+	rbr, err := r.makeReverseBitReader(data, off+compressedSize-1, off-2)
+	if err != nil {
+		return nil, err
+	}
+
+	huffTable := r.huffmanTable
+	huffBits := uint32(r.huffmanTableBits)
+	huffMask := (uint32(1) << huffBits) - 1
+
+	for i := 0; i < regeneratedSize; i++ {
+		if !rbr.fetch(uint8(huffBits)) {
+			return nil, rbr.makeError("literals Huffman stream out of bits")
+		}
+
+		var t uint16
+		idx := (rbr.bits >> (rbr.cnt - huffBits)) & huffMask
+		t = huffTable[idx]
+		outbuf_ = append(outbuf_, byte(t>>8))
+		rbr.cnt -= uint32(t & 0xff)
+	}
+
+	return outbuf_, nil
+}
+
+// readLiteralsFourStreams reads four interleaved streams of
+// compressed literals.
+fn (r Ref[Reader]) readLiteralsFourStreams(data Block, off, totalStreamsSize, regeneratedSize int, outbuf []byte) ([]byte, error) {
+	off_ := off
+	outbuf_ := outbuf
+	// Read the jump table to find out where the streams are.
+	// RFC 3.1.1.3.1.6.
+	if off_+5 >= len(data) {
+		return nil, r.makeEOFError(off_)
+	}
+	if totalStreamsSize < 6 {
+		return nil, r.makeError(off_, "total streams size too small for jump table")
+	}
+	// RFC 3.1.1.3.1.6.
+	// "The decompressed size of each stream is equal to (Regenerated_Size+3)/4,
+	// except for the last stream, which may be up to 3 bytes smaller,
+	// to reach a total decompressed size as specified in Regenerated_Size."
+	regeneratedStreamSize := (regeneratedSize + 3) / 4
+	if regeneratedSize < regeneratedStreamSize*3 {
+		return nil, r.makeError(off_, "regenerated size too small to decode streams")
+	}
+
+	streamSize1 := binary.littleEndian.uint16(data[off_:])
+	streamSize2 := binary.littleEndian.uint16(data[off_+2:])
+	streamSize3 := binary.littleEndian.uint16(data[off_+4:])
+	off_ += 6
+
+	tot := uint64(streamSize1) + uint64(streamSize2) + uint64(streamSize3)
+	if tot > uint64(totalStreamsSize)-6 {
+		return nil, r.makeEOFError(off_)
+	}
+	streamSize4 := uint32(totalStreamsSize) - 6 - uint32(tot)
+
+	off_--
+	off1 := off_ + int(streamSize1)
+	start1 := off_ + 1
+
+	off2 := off1 + int(streamSize2)
+	start2 := off1 + 1
+
+	off3 := off2 + int(streamSize3)
+	start3 := off2 + 1
+
+	off4 := off3 + int(streamSize4)
+	start4 := off3 + 1
+
+	// We let the reverse bit readers read earlier bytes,
+	// because the Huffman tables ignore bits that they don't need.
+
+	rbr1, err := r.makeReverseBitReader(data, off1, start1-2)
+	rbr1_ := Ref[ReverseBitReader](rbr1)
+	if err != nil {
+		return nil, err
+	}
+
+	rbr2, err := r.makeReverseBitReader(data, off2, start2-2)
+	rbr2_ := Ref[ReverseBitReader](rbr2)
+	if err != nil {
+		return nil, err
+	}
+
+	rbr3, err := r.makeReverseBitReader(data, off3, start3-2)
+	rbr3_ := Ref[ReverseBitReader](rbr3)
+	if err != nil {
+		return nil, err
+	}
+
+	rbr4, err := r.makeReverseBitReader(data, off4, start4-2)
+	rbr4_ := Ref[ReverseBitReader](rbr4)
+	if err != nil {
+		return nil, err
+	}
+
+	out1 := len(outbuf_)
+	out2 := out1 + regeneratedStreamSize
+	out3 := out2 + regeneratedStreamSize
+	out4 := out3 + regeneratedStreamSize
+
+	regeneratedStreamSize4 := regeneratedSize - regeneratedStreamSize*3
+
+	outbuf_ = append(outbuf_, make([]byte, regeneratedSize)...)
+
+	huffTable := r.huffmanTable
+	huffBits := uint32(r.huffmanTableBits)
+	huffMask := (uint32(1) << huffBits) - 1
+
+	for i := 0; i < regeneratedStreamSize; i++ {
+		use4 := i < regeneratedStreamSize4
+
+		fetchHuff := fn(rbr Ref[ReverseBitReader]) (uint16, error) {
+			if !rbr.fetch(uint8(huffBits)) {
+				return 0, rbr.makeError("literals Huffman stream out of bits")
+			}
+			idx := (rbr.bits >> (rbr.cnt - huffBits)) & huffMask
+			return huffTable[idx], nil
+		}
+
+		t1, err := fetchHuff(rbr1_)
+		if err != nil {
+			return nil, err
+		}
+
+		t2, err := fetchHuff(rbr2_)
+		if err != nil {
+			return nil, err
+		}
+
+		t3, err := fetchHuff(rbr3_)
+		if err != nil {
+			return nil, err
+		}
+
+		if use4 {
+			t4, err := fetchHuff(rbr4_)
+			if err != nil {
+				return nil, err
+			}
+			outbuf_[out4] = byte(t4 >> 8)
+			out4++
+			rbr4_.cnt -= uint32(t4 & 0xff)
+		}
+
+		outbuf_[out1] = byte(t1 >> 8)
+		out1++
+		rbr1_.cnt -= uint32(t1 & 0xff)
+
+		outbuf_[out2] = byte(t2 >> 8)
+		out2++
+		rbr2_.cnt -= uint32(t2 & 0xff)
+
+		outbuf_[out3] = byte(t3 >> 8)
+		out3++
+		rbr3_.cnt -= uint32(t3 & 0xff)
+	}
+
+	return outbuf_, nil
+}

@@ -544,7 +544,7 @@ func expectsType(lit syntax.Expr, parent syntax.Node) bool {
 	case *syntax.CallExpr:
 		if n, ok := p.Fun.(*syntax.Name); ok {
 			switch n.Value {
-			case "append", "len", "cap", "copy", "make", "delete", "print", "println", "echo", "Ref":
+			case "append", "len", "cap", "copy", "make", "delete", "print", "println", "echo", "Ref", "string":
 				return false
 			}
 		}

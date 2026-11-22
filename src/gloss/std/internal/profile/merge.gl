@@ -1,0 +1,461 @@
+// Copyright 2019 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package profile
+
+import (
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// Merge merges all the profiles in profs into a single Profile.
+// Returns a new profile independent of the input profiles. The merged
+// profile is compacted to eliminate unused samples, locations,
+// functions and mappings. Profiles must have identical profile sample
+// and period types or the merge will fail. profile.Period of the
+// resulting profile will be the maximum of all profiles, and
+// profile.TimeNanos will be the earliest nonzero one.
+pub fn merge(srcs []Ref[Profile]) (Ref[Profile], error) {
+	if len(srcs) == 0 {
+		return nil, fmt.errorf("no profiles to merge")
+	}
+	p, err := combineHeaders(srcs)
+	if err != nil {
+		return nil, err
+	}
+
+	pm := Ref(ProfileMerger(
+		p:         p,
+		samples:   make(map[SampleKey]Ref[Sample], len(srcs[0].sample)),
+		locations: make(map[LocationKey]Ref[Location], len(srcs[0].location)),
+		functions: make(map[FunctionKey]Ref[Function], len(srcs[0].function)),
+		mappings:  make(map[MappingKey]Ref[Mapping], len(srcs[0].mapping)),
+	))
+
+	for _, src := range srcs {
+		// Clear the profile-specific hash tables
+		pm.locationsByID = make(map[uint64]Ref[Location], len(src.location))
+		pm.functionsByID = make(map[uint64]Ref[Function], len(src.function))
+		pm.mappingsByID = make(map[uint64]MapInfo, len(src.mapping))
+
+		if len(pm.mappings) == 0 && len(src.mapping) > 0 {
+			// The Mapping list has the property that the first mapping
+			// represents the main binary. Take the first Mapping we see,
+			// otherwise the operations below will add mappings in an
+			// arbitrary order.
+			pm.mapMapping(src.mapping[0])
+		}
+
+		for _, s := range src.sample {
+			if !isZeroSample(s) {
+				pm.mapSample(s)
+			}
+		}
+	}
+
+	for _, s := range p.sample {
+		if isZeroSample(s) {
+			// If there are any zero samples, re-merge the profile to GC
+			// them.
+			return merge([p])
+		}
+	}
+
+	return p, nil
+}
+
+// Normalize normalizes the source profile by multiplying each value in profile by the
+// ratio of the sum of the base profile's values of that sample type to the sum of the
+// source profile's value of that sample type.
+pub fn (p Ref[Profile]) normalize(pb Ref[Profile]) error {
+
+	if err := p.compatibleImpl(pb); err != nil {
+		return err
+	}
+
+	baseVals := make([]int64, len(p.sampleType))
+	for _, s := range pb.sample {
+		for i, v := range s.value {
+			baseVals[i] += v
+		}
+	}
+
+	srcVals := make([]int64, len(p.sampleType))
+	for _, s := range p.sample {
+		for i, v := range s.value {
+			srcVals[i] += v
+		}
+	}
+
+	normScale := make([]float64, len(baseVals))
+	for i := range baseVals {
+		if srcVals[i] == 0 {
+			normScale[i] = 0.0
+		} else {
+			normScale[i] = float64(baseVals[i]) / float64(srcVals[i])
+		}
+	}
+	p.scaleN(normScale)
+	return nil
+}
+
+fn isZeroSample(s Ref[Sample]) bool {
+	for _, v := range s.value {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+type ProfileMerger struct {
+	p Ref[Profile]
+
+	// Memoization tables within a profile.
+	locationsByID map[uint64]Ref[Location]
+	functionsByID map[uint64]Ref[Function]
+	mappingsByID  map[uint64]MapInfo
+
+	// Memoization tables for profile entities.
+	samples   map[SampleKey]Ref[Sample]
+	locations map[LocationKey]Ref[Location]
+	functions map[FunctionKey]Ref[Function]
+	mappings  map[MappingKey]Ref[Mapping]
+}
+
+type MapInfo struct {
+	m      Ref[Mapping]
+	offset int64
+}
+
+fn (pm Ref[ProfileMerger]) mapSample(src Ref[Sample]) Ref[Sample] {
+	s := Ref(Sample(
+		location: make([]Ref[Location], len(src.location)),
+		value:    make([]int64, len(src.value)),
+		label:    make(map[string][]string, len(src.label)),
+		numLabel: make(map[string][]int64, len(src.numLabel)),
+		numUnit:  make(map[string][]string, len(src.numLabel)),
+	))
+	for i, l := range src.location {
+		s.location[i] = pm.mapLocation(l)
+	}
+	for k, v := range src.label {
+		vv := make([]string, len(v))
+		copy(vv, v)
+		s.label[k] = vv
+	}
+	for k, v := range src.numLabel {
+		u := src.numUnit[k]
+		vv := make([]int64, len(v))
+		uu := make([]string, len(u))
+		copy(vv, v)
+		copy(uu, u)
+		s.numLabel[k] = vv
+		s.numUnit[k] = uu
+	}
+	// Check memoization table. Must be done on the remapped location to
+	// account for the remapped mapping. Add current values to the
+	// existing sample.
+	k := s.key()
+	if ss, ok := pm.samples[k]; ok {
+		for i, v := range src.value {
+			ss.value[i] += v
+		}
+		return ss
+	}
+	copy(s.value, src.value)
+	pm.samples[k] = s
+	pm.p.sample = append(pm.p.sample, s)
+	return s
+}
+
+// key generates sampleKey to be used as a key for maps.
+fn (sample Ref[Sample]) key() SampleKey {
+	ids := make([]string, len(sample.location))
+	for i, l := range sample.location {
+		ids[i] = strconv.formatUint(l.ID, 16)
+	}
+
+	labels := make([]string, 0, len(sample.label))
+	for k, v := range sample.label {
+		labels = append(labels, fmt.sprintf("%q%q", k, v))
+	}
+	sort.strings(labels)
+
+	numlabels := make([]string, 0, len(sample.numLabel))
+	for k, v := range sample.numLabel {
+		numlabels = append(numlabels, fmt.sprintf("%q%x%x", k, v, sample.numUnit[k]))
+	}
+	sort.strings(numlabels)
+
+	return SampleKey(
+		strings.join(ids, "|"),
+		strings.join(labels, ""),
+		strings.join(numlabels, ""),
+	)
+}
+
+type SampleKey struct {
+	locations string
+	labels    string
+	numlabels string
+}
+
+fn (pm Ref[ProfileMerger]) mapLocation(src Ref[Location]) Ref[Location] {
+	if src == nil {
+		return nil
+	}
+
+	if l, ok := pm.locationsByID[src.ID]; ok {
+		pm.locationsByID[src.ID] = l
+		return l
+	}
+
+	mi := pm.mapMapping(src.mapping)
+	l := Ref(Location(
+		ID:       uint64(len(pm.p.location) + 1),
+		mapping:  mi.m,
+		address:  uint64(int64(src.address) + mi.offset),
+		line:     make([]Line, len(src.line)),
+		isFolded: src.isFolded,
+	))
+	for i, ln := range src.line {
+		l.line[i] = pm.mapLine(ln)
+	}
+	// Check memoization table. Must be done on the remapped location to
+	// account for the remapped mapping ID.
+	k := l.key()
+	if ll, ok := pm.locations[k]; ok {
+		pm.locationsByID[src.ID] = ll
+		return ll
+	}
+	pm.locationsByID[src.ID] = l
+	pm.locations[k] = l
+	pm.p.location = append(pm.p.location, l)
+	return l
+}
+
+// key generates locationKey to be used as a key for maps.
+fn (l Ref[Location]) key() LocationKey {
+	key := LocationKey(
+		addr:     l.address,
+		isFolded: l.isFolded,
+	)
+	if l.mapping != nil {
+		// Normalizes address to handle address space randomization.
+		key.addr -= l.mapping.start
+		key.mappingID = l.mapping.ID
+	}
+	lines := make([]string, len(l.line)*2)
+	for i, line := range l.line {
+		if line.function != nil {
+			lines[i*2] = strconv.formatUint(line.function.ID, 16)
+		}
+		lines[i*2+1] = strconv.formatInt(line.line, 16)
+	}
+	key.lines = strings.join(lines, "|")
+	return key
+}
+
+type LocationKey struct {
+	addr, mappingID uint64
+	lines           string
+	isFolded        bool
+}
+
+fn (pm Ref[ProfileMerger]) mapMapping(src Ref[Mapping]) MapInfo {
+	if src == nil {
+		return MapInfo()
+	}
+
+	if mi, ok := pm.mappingsByID[src.ID]; ok {
+		return mi
+	}
+
+	// Check memoization tables.
+	mk := src.key()
+	if m, ok := pm.mappings[mk]; ok {
+		mi := MapInfo(m, int64(m.start) - int64(src.start))
+		pm.mappingsByID[src.ID] = mi
+		return mi
+	}
+	m := Ref(Mapping(
+		ID:              uint64(len(pm.p.mapping) + 1),
+		start:           src.start,
+		limit:           src.limit,
+		offset:          src.offset,
+		file:            src.file,
+		buildID:         src.buildID,
+		hasFunctions:    src.hasFunctions,
+		hasFilenames:    src.hasFilenames,
+		hasLineNumbers:  src.hasLineNumbers,
+		hasInlineFrames: src.hasInlineFrames,
+	))
+	pm.p.mapping = append(pm.p.mapping, m)
+
+	// Update memoization tables.
+	pm.mappings[mk] = m
+	mi := MapInfo(m, 0)
+	pm.mappingsByID[src.ID] = mi
+	return mi
+}
+
+// key generates encoded strings of Mapping to be used as a key for
+// maps.
+fn (m Ref[Mapping]) key() MappingKey {
+	// Normalize addresses to handle address space randomization.
+	// Round up to next 4K boundary to avoid minor discrepancies.
+	const mapsizeRounding = 0x1000
+
+	size := m.limit - m.start
+	size = size + mapsizeRounding - 1
+	size = size - (size % mapsizeRounding)
+	key := MappingKey(
+		size:   size,
+		offset: m.offset,
+	)
+
+	switch {
+	case m.buildID != "":
+		key.buildIDOrFile = m.buildID
+	case m.file != "":
+		key.buildIDOrFile = m.file
+	default:
+		// A mapping containing neither build ID nor file name is a fake mapping. A
+		// key with empty buildIDOrFile is used for fake mappings so that they are
+		// treated as the same mapping during merging.
+	}
+	return key
+}
+
+type MappingKey struct {
+	size, offset  uint64
+	buildIDOrFile string
+}
+
+fn (pm Ref[ProfileMerger]) mapLine(src Line) Line {
+	ln := Line(
+		function: pm.mapFunction(src.function),
+		line:     src.line,
+	)
+	return ln
+}
+
+fn (pm Ref[ProfileMerger]) mapFunction(src Ref[Function]) Ref[Function] {
+	if src == nil {
+		return nil
+	}
+	if f, ok := pm.functionsByID[src.ID]; ok {
+		return f
+	}
+	k := src.key()
+	if f, ok := pm.functions[k]; ok {
+		pm.functionsByID[src.ID] = f
+		return f
+	}
+	f := Ref(Function(
+		ID:         uint64(len(pm.p.function) + 1),
+		name:       src.name,
+		systemName: src.systemName,
+		filename:   src.filename,
+		startLine:  src.startLine,
+	))
+	pm.functions[k] = f
+	pm.functionsByID[src.ID] = f
+	pm.p.function = append(pm.p.function, f)
+	return f
+}
+
+// key generates a struct to be used as a key for maps.
+fn (f Ref[Function]) key() FunctionKey {
+	return FunctionKey(
+		f.startLine,
+		f.name,
+		f.systemName,
+		f.filename,
+	)
+}
+
+type FunctionKey struct {
+	startLine                  int64
+	name, systemName, fileName string
+}
+
+// combineHeaders checks that all profiles can be merged and returns
+// their combined profile.
+fn combineHeaders(srcs []Ref[Profile]) (Ref[Profile], error) {
+	for _, s := range srcs[1:] {
+		if err := srcs[0].compatibleImpl(s); err != nil {
+			return nil, err
+		}
+	}
+
+	var timeNanos, durationNanos, period int64
+	var comments []string
+	seenComments := map[string]bool({})
+	var defaultSampleType string
+	for _, s := range srcs {
+		if timeNanos == 0 || s.timeNanos < timeNanos {
+			timeNanos = s.timeNanos
+		}
+		durationNanos += s.durationNanos
+		if period == 0 || period < s.period {
+			period = s.period
+		}
+		for _, c := range s.comments {
+			if seen := seenComments[c]; !seen {
+				comments = append(comments, c)
+				seenComments[c] = true
+			}
+		}
+		if defaultSampleType == "" {
+			defaultSampleType = s.defaultSampleType
+		}
+	}
+
+	p := Ref(Profile(
+		sampleType: make([]Ref[ValueType], len(srcs[0].sampleType)),
+
+		dropFrames: srcs[0].dropFrames,
+		keepFrames: srcs[0].keepFrames,
+
+		timeNanos:     timeNanos,
+		durationNanos: durationNanos,
+		periodType:    srcs[0].periodType,
+		period:        period,
+
+		comments:          comments,
+		defaultSampleType: defaultSampleType,
+	))
+	copy(p.sampleType, srcs[0].sampleType)
+	return p, nil
+}
+
+// compatible determines if two profiles can be compared/merged.
+// returns nil if the profiles are compatible; otherwise an error with
+// details on the incompatibility.
+fn (p Ref[Profile]) compatibleImpl(pb Ref[Profile]) error {
+	if !equalValueType(p.periodType, pb.periodType) {
+		return fmt.errorf("incompatible period types %v and %v", p.periodType, pb.periodType)
+	}
+
+	if len(p.sampleType) != len(pb.sampleType) {
+		return fmt.errorf("incompatible sample types %v and %v", p.sampleType, pb.sampleType)
+	}
+
+	for i := range p.sampleType {
+		if !equalValueType(p.sampleType[i], pb.sampleType[i]) {
+			return fmt.errorf("incompatible sample types %v and %v", p.sampleType, pb.sampleType)
+		}
+	}
+	return nil
+}
+
+// equalValueType returns true if the two value types are semantically
+// equal. It ignores the internal fields used during encode/decode.
+fn equalValueType(st1, st2 Ref[ValueType]) bool {
+	return st1.Type == st2.Type && st1.unit == st2.unit
+}

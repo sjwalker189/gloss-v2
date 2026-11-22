@@ -1,0 +1,696 @@
+// Copyright 2018 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package xcoff implements access to XCOFF (Extended Common Object File Format) files.
+package xcoff
+
+import (
+	"debug/dwarf"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"internal/saferio"
+	"io"
+	"os"
+	"strings"
+)
+
+// SectionHeader holds information about an XCOFF section header.
+pub type SectionHeader struct {
+	pub name           string
+	pub virtualAddress uint64
+	pub size           uint64
+	pub Type           uint32
+	pub relptr         uint64
+	pub nreloc         uint32
+}
+
+pub type Section struct {
+	pub sectionHeader SectionHeader
+	pub relocs []Reloc
+	pub readerAt io.ReaderAt
+	sr Ref[io.SectionReader]
+}
+
+pub fn (r Section) readAt(a0 []byte, a1 int64) (int, error) { return r.readerAt.readAt(a0, a1) }
+
+// AuxiliaryCSect holds information about an XCOFF symbol in an AUX_CSECT entry.
+pub type AuxiliaryCSect struct {
+	pub length              int64
+	pub storageMappingClass int
+	pub symbolType          int
+}
+
+// AuxiliaryFcn holds information about an XCOFF symbol in an AUX_FCN entry.
+pub type AuxiliaryFcn struct {
+	pub size int64
+}
+
+pub type Symbol struct {
+	pub name          string
+	pub value         uint64
+	pub sectionNumber int
+	pub storageClass  int
+	pub auxFcn        AuxiliaryFcn
+	pub auxCSect      AuxiliaryCSect
+}
+
+pub type Reloc struct {
+	pub virtualAddress   uint64
+	pub symbol           Ref[Symbol]
+	pub signed           bool
+	pub instructionFixed bool
+	pub length           uint8
+	pub Type             uint8
+}
+
+// ImportedSymbol holds information about an imported XCOFF symbol.
+pub type ImportedSymbol struct {
+	pub name    string
+	pub library string
+}
+
+// FileHeader holds information about an XCOFF file header.
+pub type FileHeader struct {
+	pub targetMachine uint16
+}
+
+// A File represents an open XCOFF file.
+pub type File struct {
+	pub fileHeader FileHeader
+	pub sections     []Ref[Section]
+	pub symbols      []Ref[Symbol]
+	pub stringTable  []byte
+	pub libraryPaths []string
+
+	closer io.Closer
+}
+
+// Open opens the named file using os.Open and prepares it for use as an XCOFF binary.
+pub fn open(name string) (Ref[File], error) {
+	f, err := os.open(name)
+	if err != nil {
+		return nil, err
+	}
+	ff, err := newFile(f)
+	if err != nil {
+		f.close()
+		return nil, err
+	}
+	ff.closer = f
+	return ff, nil
+}
+
+// Close closes the File.
+// If the File was created using NewFile directly instead of Open,
+// Close has no effect.
+pub fn (f Ref[File]) close() error {
+	var err error
+	if f.closer != nil {
+		err = f.closer.close()
+		f.closer = nil
+	}
+	return err
+}
+
+// Section returns the first section with the given name, or nil if no such
+// section exists.
+// Xcoff have section's name limited to 8 bytes. Some sections like .gosymtab
+// can be trunked but this method will still find them.
+pub fn (f Ref[File]) section(name string) Ref[Section] {
+	for _, s := range f.sections {
+		if s.sectionHeader.name == name || (len(name) > 8 && s.sectionHeader.name == name[:8]) {
+			return s
+		}
+	}
+	return nil
+}
+
+// SectionByType returns the first section in f with the
+// given type, or nil if there is no such section.
+pub fn (f Ref[File]) sectionByType(typ uint32) Ref[Section] {
+	for _, s := range f.sections {
+		if s.sectionHeader.Type == typ {
+			return s
+		}
+	}
+	return nil
+}
+
+// cstring converts ASCII byte sequence b to string.
+// It stops once it finds 0 or reaches end of b.
+fn cstring(b []byte) string {
+	var i int
+	for i = 0; i < len(b) && b[i] != 0; i++ {
+	}
+	return string(b[:i])
+}
+
+// getString extracts a string from an XCOFF string table.
+fn getString(st []byte, offset uint32) (string, bool) {
+	if offset < 4 || int(offset) >= len(st) {
+		return "", false
+	}
+	return cstring(st[offset:]), true
+}
+
+// NewFile creates a new File for accessing an XCOFF binary in an underlying reader.
+pub fn newFile(r io.ReaderAt) (Ref[File], error) {
+	sr := io.newSectionReader(r, 0, 1<<63-1)
+	magic := Ref[uint16](0)
+	if err := binary.read(sr, binary.bigEndian, magic); err != nil {
+		return nil, err
+	}
+	if magic.get() != u802TOCMAGIC && magic.get() != u64_TOCMAGIC {
+		return nil, fmt.errorf("unrecognised XCOFF magic: 0x%x", magic.get())
+	}
+
+	f := Ref(File())
+	f.fileHeader.targetMachine = magic.get()
+
+	// Read XCOFF file header
+	if _, err := sr.seek(0, io.seekStart); err != nil {
+		return nil, err
+	}
+	var nscns uint16
+	var symptr uint64
+	var nsyms uint32
+	var opthdr uint16
+	var hdrsz int
+	switch f.fileHeader.targetMachine {
+	case u802TOCMAGIC:
+		fhdr := Ref(FileHeader32())
+		if err := binary.read(sr, binary.bigEndian, fhdr); err != nil {
+			return nil, err
+		}
+		nscns = fhdr.fnscns
+		symptr = uint64(fhdr.fsymptr)
+		nsyms = fhdr.fnsyms
+		opthdr = fhdr.fopthdr
+		hdrsz = FILHSZ_32
+	case u64_TOCMAGIC:
+		fhdr := Ref(FileHeader64())
+		if err := binary.read(sr, binary.bigEndian, fhdr); err != nil {
+			return nil, err
+		}
+		nscns = fhdr.fnscns
+		symptr = fhdr.fsymptr
+		nsyms = fhdr.fnsyms
+		opthdr = fhdr.fopthdr
+		hdrsz = FILHSZ_64
+	}
+
+	if symptr == 0 || nsyms <= 0 {
+		return nil, fmt.errorf("no symbol table")
+	}
+
+	// Read string table (located right after symbol table).
+	offset := symptr + uint64(nsyms)*SYMESZ
+	if _, err := sr.seek(int64(offset), io.seekStart); err != nil {
+		return nil, err
+	}
+	l := Ref[uint32](0)
+	if err := binary.read(sr, binary.bigEndian, l); err != nil {
+		return nil, err
+	}
+	if l.get() > 4 {
+		st, err := saferio.readDataAt(sr, uint64(l.get()), int64(offset))
+		if err != nil {
+			return nil, err
+		}
+		f.stringTable = st
+	}
+
+	// Read section headers
+	if _, err := sr.seek(int64(hdrsz)+int64(opthdr), io.seekStart); err != nil {
+		return nil, err
+	}
+	c := saferio.sliceCap[Ref[Section]](uint64(nscns))
+	if c < 0 {
+		return nil, fmt.errorf("too many XCOFF sections (%d)", nscns)
+	}
+	f.sections = make([]Ref[Section], 0, c)
+	for i := 0; i < int(nscns); i++ {
+		var scnptr uint64
+		s := Ref(Section())
+		switch f.fileHeader.targetMachine {
+		case u802TOCMAGIC:
+			shdr := Ref(SectionHeader32())
+			if err := binary.read(sr, binary.bigEndian, shdr); err != nil {
+				return nil, err
+			}
+			s.sectionHeader.name = cstring(shdr.sname[:])
+			s.sectionHeader.virtualAddress = uint64(shdr.svaddr)
+			s.sectionHeader.size = uint64(shdr.ssize)
+			scnptr = uint64(shdr.sscnptr)
+			s.sectionHeader.Type = shdr.sflags
+			s.sectionHeader.relptr = uint64(shdr.srelptr)
+			s.sectionHeader.nreloc = uint32(shdr.snreloc)
+		case u64_TOCMAGIC:
+			shdr := Ref(SectionHeader64())
+			if err := binary.read(sr, binary.bigEndian, shdr); err != nil {
+				return nil, err
+			}
+			s.sectionHeader.name = cstring(shdr.sname[:])
+			s.sectionHeader.virtualAddress = shdr.svaddr
+			s.sectionHeader.size = shdr.ssize
+			scnptr = shdr.sscnptr
+			s.sectionHeader.Type = shdr.sflags
+			s.sectionHeader.relptr = shdr.srelptr
+			s.sectionHeader.nreloc = shdr.snreloc
+		}
+		r2 := r
+		if scnptr == 0 { // .bss must have all 0s
+			r2 = Ref(NobitsSectionReader())
+		}
+		s.sr = io.newSectionReader(r2, int64(scnptr), int64(s.sectionHeader.size))
+		s.readerAt = s.sr
+		f.sections = append(f.sections, s)
+	}
+
+	// Symbol map needed by relocation
+	var idxToSym = make(map[int]Ref[Symbol])
+
+	// Read symbol table
+	if _, err := sr.seek(int64(symptr), io.seekStart); err != nil {
+		return nil, err
+	}
+	f.symbols = make([]Ref[Symbol], 0)
+	for i := 0; i < int(nsyms); i++ {
+		var numaux int
+		var ok, needAuxFcn bool
+		sym := Ref(Symbol())
+	skip:
+		switch {
+		default:
+			switch f.fileHeader.targetMachine {
+			case u802TOCMAGIC:
+				se := Ref(SymEnt32())
+				if err := binary.read(sr, binary.bigEndian, se); err != nil {
+					return nil, err
+				}
+				numaux = int(se.nnumaux)
+				sym.sectionNumber = int(se.nscnum)
+				sym.storageClass = int(se.nsclass)
+				sym.value = uint64(se.nvalue)
+				needAuxFcn = se.ntype&SYM_TYPE_FUNC != 0 && numaux > 1
+				zeroes := binary.bigEndian.uint32(se.nname[:4])
+				if zeroes != 0 {
+					sym.name = cstring(se.nname[:])
+				} else {
+					offset := binary.bigEndian.uint32(se.nname[4:])
+					sym.name, ok = getString(f.stringTable, offset)
+					if !ok {
+						break skip
+					}
+				}
+			case u64_TOCMAGIC:
+				se := Ref(SymEnt64())
+				if err := binary.read(sr, binary.bigEndian, se); err != nil {
+					return nil, err
+				}
+				numaux = int(se.nnumaux)
+				sym.sectionNumber = int(se.nscnum)
+				sym.storageClass = int(se.nsclass)
+				sym.value = se.nvalue
+				needAuxFcn = se.ntype&SYM_TYPE_FUNC != 0 && numaux > 1
+				sym.name, ok = getString(f.stringTable, se.noffset)
+				if !ok {
+					break skip
+				}
+			}
+			if sym.storageClass != c_EXT && sym.storageClass != c_WEAKEXT && sym.storageClass != c_HIDEXT {
+				break skip
+			}
+			// Must have at least one csect auxiliary entry.
+			if numaux < 1 || i+numaux >= int(nsyms) {
+				break skip
+			}
+
+			if sym.sectionNumber > int(nscns) {
+				break skip
+			}
+			if sym.sectionNumber == 0 {
+				sym.value = 0
+			} else {
+				sym.value -= f.sections[sym.sectionNumber-1].sectionHeader.virtualAddress
+			}
+
+			idxToSym[i] = sym
+
+			// If this symbol is a function, it must retrieve its size from
+			// its AUX_FCN entry.
+			// It can happen that a function symbol doesn't have any AUX_FCN.
+			// In this case, needAuxFcn is false and their size will be set to 0.
+			if needAuxFcn {
+				switch f.fileHeader.targetMachine {
+				case u802TOCMAGIC:
+					aux := Ref(AuxFcn32())
+					if err := binary.read(sr, binary.bigEndian, aux); err != nil {
+						return nil, err
+					}
+					sym.auxFcn.size = int64(aux.xfsize)
+				case u64_TOCMAGIC:
+					aux := Ref(AuxFcn64())
+					if err := binary.read(sr, binary.bigEndian, aux); err != nil {
+						return nil, err
+					}
+					sym.auxFcn.size = int64(aux.xfsize)
+				}
+			}
+
+			// Read csect auxiliary entry (by convention, it is the last).
+			if !needAuxFcn {
+				if _, err := sr.seek(int64(numaux-1)*SYMESZ, io.seekCurrent); err != nil {
+					return nil, err
+				}
+			}
+			i += numaux
+			numaux = 0
+			switch f.fileHeader.targetMachine {
+			case u802TOCMAGIC:
+				aux := Ref(AuxCSect32())
+				if err := binary.read(sr, binary.bigEndian, aux); err != nil {
+					return nil, err
+				}
+				sym.auxCSect.symbolType = int(aux.xsmtyp & 0x7)
+				sym.auxCSect.storageMappingClass = int(aux.xsmclas)
+				sym.auxCSect.length = int64(aux.xscnlen)
+			case u64_TOCMAGIC:
+				aux := Ref(AuxCSect64())
+				if err := binary.read(sr, binary.bigEndian, aux); err != nil {
+					return nil, err
+				}
+				sym.auxCSect.symbolType = int(aux.xsmtyp & 0x7)
+				sym.auxCSect.storageMappingClass = int(aux.xsmclas)
+				sym.auxCSect.length = int64(aux.xscnlenhi)<<32 | int64(aux.xscnlenlo)
+			}
+			f.symbols = append(f.symbols, sym)
+		}
+		i += numaux // Skip auxiliary entries
+		if _, err := sr.seek(int64(numaux)*SYMESZ, io.seekCurrent); err != nil {
+			return nil, err
+		}
+	}
+
+	// Read relocations
+	// Only for .data or .text section
+	for sectNum, sect := range f.sections {
+		if sect.sectionHeader.Type != STYP_TEXT && sect.sectionHeader.Type != STYP_DATA {
+			continue
+		}
+		if sect.sectionHeader.relptr == 0 {
+			continue
+		}
+		c := saferio.sliceCap[Reloc](uint64(sect.sectionHeader.nreloc))
+		if c < 0 {
+			return nil, fmt.errorf("too many relocs (%d) for section %d", sect.sectionHeader.nreloc, sectNum)
+		}
+		sect.relocs = make([]Reloc, 0, c)
+		if _, err := sr.seek(int64(sect.sectionHeader.relptr), io.seekStart); err != nil {
+			return nil, err
+		}
+		for i := uint32(0); i < sect.sectionHeader.nreloc; i++ {
+			var reloc Reloc
+			switch f.fileHeader.targetMachine {
+			case u802TOCMAGIC:
+				rel := Ref(Reloc32())
+				if err := binary.read(sr, binary.bigEndian, rel); err != nil {
+					return nil, err
+				}
+				reloc.virtualAddress = uint64(rel.rvaddr)
+				reloc.symbol = idxToSym[int(rel.rsymndx)]
+				reloc.Type = rel.rtype
+				reloc.length = rel.rsize&0x3F + 1
+
+				if rel.rsize&0x80 != 0 {
+					reloc.signed = true
+				}
+				if rel.rsize&0x40 != 0 {
+					reloc.instructionFixed = true
+				}
+
+			case u64_TOCMAGIC:
+				rel := Ref(Reloc64())
+				if err := binary.read(sr, binary.bigEndian, rel); err != nil {
+					return nil, err
+				}
+				reloc.virtualAddress = rel.rvaddr
+				reloc.symbol = idxToSym[int(rel.rsymndx)]
+				reloc.Type = rel.rtype
+				reloc.length = rel.rsize&0x3F + 1
+				if rel.rsize&0x80 != 0 {
+					reloc.signed = true
+				}
+				if rel.rsize&0x40 != 0 {
+					reloc.instructionFixed = true
+				}
+			}
+
+			sect.relocs = append(sect.relocs, reloc)
+		}
+	}
+
+	return f, nil
+}
+
+type NobitsSectionReader struct{}
+
+pub fn (Ref[NobitsSectionReader]) readAt(p []byte, off int64) (n int, err error) {
+	return 0, errors.new("unexpected read from section with uninitialized data")
+}
+
+// Data reads and returns the contents of the XCOFF section s.
+pub fn (s Ref[Section]) data() ([]byte, error) {
+	dat := make([]byte, s.sr.size())
+	n, err := s.sr.readAt(dat, 0)
+	if n == len(dat) {
+		err = nil
+	}
+	return dat[:n], err
+}
+
+// CSect reads and returns the contents of a csect.
+pub fn (f Ref[File]) cSect(name string) []byte {
+	for _, sym := range f.symbols {
+		if sym.name == name && sym.auxCSect.symbolType == XTY_SD {
+			if i := sym.sectionNumber - 1; 0 <= i && i < len(f.sections) {
+				s := f.sections[i]
+				if sym.value+uint64(sym.auxCSect.length) <= s.sectionHeader.size {
+					dat := make([]byte, sym.auxCSect.length)
+					_, err := s.sr.readAt(dat, int64(sym.value))
+					if err != nil {
+						return nil
+					}
+					return dat
+				}
+			}
+			break
+		}
+	}
+	return nil
+}
+
+pub fn (f Ref[File]) DWARF() (Ref[dwarf.Data], error) {
+	// There are many other DWARF sections, but these
+	// are the ones the debug/dwarf package uses.
+	// Don't bother loading others.
+	var subtypes = [5]uint32([SSUBTYP_DWABREV, SSUBTYP_DWINFO, SSUBTYP_DWLINE, SSUBTYP_DWRNGES, SSUBTYP_DWSTR])
+	var dat [len(subtypes)][]byte
+	for i, subtype := range subtypes {
+		s := f.sectionByType(STYP_DWARF | subtype)
+		if s != nil {
+			b, err := s.data()
+			if err != nil && uint64(len(b)) < s.sectionHeader.size {
+				return nil, err
+			}
+			dat[i] = b
+		}
+	}
+
+	abbrev, info, line, ranges, str := dat[0], dat[1], dat[2], dat[3], dat[4]
+	return dwarf.new(abbrev, nil, nil, info, line, nil, ranges, str)
+}
+
+// readImportID returns the import file IDs stored inside the .loader section.
+// Library name pattern is either path/base/member or base/member
+fn (f Ref[File]) readImportIDs(s Ref[Section]) ([]string, error) {
+	// Read loader header
+	if _, err := s.sr.seek(0, io.seekStart); err != nil {
+		return nil, err
+	}
+	var istlen uint32
+	var nimpid uint32
+	var impoff uint64
+	switch f.fileHeader.targetMachine {
+	case u802TOCMAGIC:
+		lhdr := Ref(LoaderHeader32())
+		if err := binary.read(s.sr, binary.bigEndian, lhdr); err != nil {
+			return nil, err
+		}
+		istlen = lhdr.listlen
+		nimpid = lhdr.lnimpid
+		impoff = uint64(lhdr.limpoff)
+	case u64_TOCMAGIC:
+		lhdr := Ref(LoaderHeader64())
+		if err := binary.read(s.sr, binary.bigEndian, lhdr); err != nil {
+			return nil, err
+		}
+		istlen = lhdr.listlen
+		nimpid = lhdr.lnimpid
+		impoff = lhdr.limpoff
+	}
+
+	// Read loader import file ID table
+	if _, err := s.sr.seek(int64(impoff), io.seekStart); err != nil {
+		return nil, err
+	}
+	table := make([]byte, istlen)
+	if _, err := io.readFull(s.sr, table); err != nil {
+		return nil, err
+	}
+
+	offset := 0
+	// First import file ID is the default LIBPATH value
+	libpath := cstring(table[offset:])
+	f.libraryPaths = strings.split(libpath, ":")
+	offset += len(libpath) + 3 // 3 null bytes
+	all := make([]string, 0)
+	for i := 1; i < int(nimpid); i++ {
+		impidpath := cstring(table[offset:])
+		offset += len(impidpath) + 1
+		impidbase := cstring(table[offset:])
+		offset += len(impidbase) + 1
+		impidmem := cstring(table[offset:])
+		offset += len(impidmem) + 1
+		var path string
+		if len(impidpath) > 0 {
+			path = impidpath + "/" + impidbase + "/" + impidmem
+		} else {
+			path = impidbase + "/" + impidmem
+		}
+		all = append(all, path)
+	}
+
+	return all, nil
+}
+
+// ImportedSymbols returns the names of all symbols
+// referred to by the binary f that are expected to be
+// satisfied by other libraries at dynamic load time.
+// It does not return weak symbols.
+pub fn (f Ref[File]) importedSymbols() ([]ImportedSymbol, error) {
+	s := f.sectionByType(STYP_LOADER)
+	if s == nil {
+		return nil, nil
+	}
+	// Read loader header
+	if _, err := s.sr.seek(0, io.seekStart); err != nil {
+		return nil, err
+	}
+	var stlen uint32
+	var stoff uint64
+	var nsyms uint32
+	var symoff uint64
+	switch f.fileHeader.targetMachine {
+	case u802TOCMAGIC:
+		lhdr := Ref(LoaderHeader32())
+		if err := binary.read(s.sr, binary.bigEndian, lhdr); err != nil {
+			return nil, err
+		}
+		stlen = lhdr.lstlen
+		stoff = uint64(lhdr.lstoff)
+		nsyms = lhdr.lnsyms
+		symoff = LDHDRSZ_32
+	case u64_TOCMAGIC:
+		lhdr := Ref(LoaderHeader64())
+		if err := binary.read(s.sr, binary.bigEndian, lhdr); err != nil {
+			return nil, err
+		}
+		stlen = lhdr.lstlen
+		stoff = lhdr.lstoff
+		nsyms = lhdr.lnsyms
+		symoff = lhdr.lsymoff
+	}
+
+	// Read loader section string table
+	if _, err := s.sr.seek(int64(stoff), io.seekStart); err != nil {
+		return nil, err
+	}
+	st := make([]byte, stlen)
+	if _, err := io.readFull(s.sr, st); err != nil {
+		return nil, err
+	}
+
+	// Read imported libraries
+	libs, err := f.readImportIDs(s)
+	if err != nil {
+		return nil, err
+	}
+
+	// Read loader symbol table
+	if _, err := s.sr.seek(int64(symoff), io.seekStart); err != nil {
+		return nil, err
+	}
+	all := make([]ImportedSymbol, 0)
+	for i := 0; i < int(nsyms); i++ {
+		var name string
+		var ifile uint32
+		var ok bool
+		switch f.fileHeader.targetMachine {
+		case u802TOCMAGIC:
+			ldsym := Ref(LoaderSymbol32())
+			if err := binary.read(s.sr, binary.bigEndian, ldsym); err != nil {
+				return nil, err
+			}
+			if ldsym.lsmtype&0x40 == 0 {
+				continue // Imported symbols only
+			}
+			zeroes := binary.bigEndian.uint32(ldsym.lname[:4])
+			if zeroes != 0 {
+				name = cstring(ldsym.lname[:])
+			} else {
+				offset := binary.bigEndian.uint32(ldsym.lname[4:])
+				name, ok = getString(st, offset)
+				if !ok {
+					continue
+				}
+			}
+			ifile = ldsym.lifile
+		case u64_TOCMAGIC:
+			ldsym := Ref(LoaderSymbol64())
+			if err := binary.read(s.sr, binary.bigEndian, ldsym); err != nil {
+				return nil, err
+			}
+			if ldsym.lsmtype&0x40 == 0 {
+				continue // Imported symbols only
+			}
+			name, ok = getString(st, ldsym.loffset)
+			if !ok {
+				continue
+			}
+			ifile = ldsym.lifile
+		}
+		var sym ImportedSymbol
+		sym.name = name
+		if ifile >= 1 && int(ifile) <= len(libs) {
+			sym.library = libs[ifile-1]
+		}
+		all = append(all, sym)
+	}
+
+	return all, nil
+}
+
+// ImportedLibraries returns the names of all libraries
+// referred to by the binary f that are expected to be
+// linked with the binary at dynamic link time.
+pub fn (f Ref[File]) importedLibraries() ([]string, error) {
+	s := f.sectionByType(STYP_LOADER)
+	if s == nil {
+		return nil, nil
+	}
+	all, err := f.readImportIDs(s)
+	return all, err
+}
