@@ -1,0 +1,360 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Multiplication.
+
+package big
+
+// Operands that are shorter than karatsubaThreshold are multiplied using
+// "grade school" multiplication; for longer operands the Karatsuba algorithm
+// is used.
+var karatsubaThreshold = 40 // see calibrate_test.go
+
+// mul sets z = x*y, using stk for temporary storage.
+// The caller may pass stk == nil to request that mul obtain and release one itself.
+fn (z Nat) mul(stk Ref[Stack], x, y Nat) Nat {
+	z_ := z
+	stk_ := stk
+	m := len(x)
+	n := len(y)
+
+	switch {
+	case m < n:
+		return z_.mul(stk_, y, x)
+	case m == 0 || n == 0:
+		return z_[:0]
+	case n == 1:
+		return z_.mulAddWW(x, y[0], 0)
+	}
+	// m >= n > 1
+
+	// determine if z can be reused
+	if alias(z_, x) || alias(z_, y) {
+		z_ = nil // z is an alias for x or y - cannot reuse
+	}
+	z_ = z_.make(m + n)
+
+	// use basic multiplication if the numbers are small
+	if n < karatsubaThreshold {
+		basicMul(z_, x, y)
+		return z_.norm()
+	}
+
+	if stk_ == nil {
+		stk_ = getStack()
+		defer stk_.free()
+	}
+
+	// Let x = x1:x0 where x0 is the same length as y.
+	// Compute z = x0*y and then add in x1*y in sections
+	// if needed.
+	karatsuba(stk_, z_[:2*n], x[:n], y)
+
+	if n < m {
+		clear(z_[2*n:])
+		defer stk_.restore(stk_.save())
+		t := stk_.nat(2 * n)
+		for i := n; i < m; i += n {
+			t = t.mul(stk_, x[i:min(i+n, len(x))], y)
+			addTo(z_[i:], t)
+		}
+	}
+
+	return z_.norm()
+}
+
+// Operands that are shorter than basicSqrThreshold are squared using
+// "grade school" multiplication; for operands longer than karatsubaSqrThreshold
+// we use the Karatsuba algorithm optimized for x == y.
+var basicSqrThreshold = 12     // see calibrate_test.go
+var karatsubaSqrThreshold = 80 // see calibrate_test.go
+
+// sqr sets z = x*x, using stk for temporary storage.
+// The caller may pass stk == nil to request that sqr obtain and release one itself.
+fn (z Nat) sqr(stk Ref[Stack], x Nat) Nat {
+	z_ := z
+	stk_ := stk
+	n := len(x)
+	switch {
+	case n == 0:
+		return z_[:0]
+	case n == 1:
+		d := x[0]
+		z_ = z_.make(2)
+		z_[1], z_[0] = mulWW(d, d)
+		return z_.norm()
+	}
+
+	if alias(z_, x) {
+		z_ = nil // z is an alias for x - cannot reuse
+	}
+	z_ = z_.make(2 * n)
+
+	if n < basicSqrThreshold && n < karatsubaSqrThreshold {
+		basicMul(z_, x, x)
+		return z_.norm()
+	}
+
+	if stk_ == nil {
+		stk_ = getStack()
+		defer stk_.free()
+	}
+
+	if n < karatsubaSqrThreshold {
+		basicSqr(stk_, z_, x)
+		return z_.norm()
+	}
+
+	karatsubaSqr(stk_, z_, x)
+	return z_.norm()
+}
+
+// basicSqr sets z = x*x and is asymptotically faster than basicMul
+// by about a factor of 2, but slower for small arguments due to overhead.
+// Requirements: len(x) > 0, len(z) == 2*len(x)
+// The (non-normalized) result is placed in z.
+fn basicSqr(stk Ref[Stack], z, x Nat) {
+	n := len(x)
+	if n < basicSqrThreshold {
+		basicMul(z, x, x)
+		return
+	}
+
+	defer stk.restore(stk.save())
+	t := stk.nat(2 * n)
+	clear(t)
+	z[1], z[0] = mulWW(x[0], x[0]) // the initial square
+	for i := 1; i < n; i++ {
+		d := x[i]
+		// z collects the squares x[i] * x[i]
+		z[2*i+1], z[2*i] = mulWW(d, d)
+		// t collects the products x[i] * x[j] where j < i
+		t[2*i] = addMulVVWW(t[i:2*i], t[i:2*i], x[0:i], d, 0)
+	}
+	t[2*n-1] = lshVU(t[1:2*n-1], t[1:2*n-1], 1) // double the j < i products
+	addVV(z, z, t)                              // combine the result
+}
+
+// mulAddWW returns z = x*y + r.
+fn (z Nat) mulAddWW(x Nat, y, r Word) Nat {
+	z_ := z
+	m := len(x)
+	if m == 0 || y == 0 {
+		return z_.setWord(r) // result is r
+	}
+	// m > 0
+
+	z_ = z_.make(m + 1)
+	z_[m] = mulAddVWW(z_[0:m], x, y, r)
+
+	return z_.norm()
+}
+
+// basicMul multiplies x and y and leaves the result in z.
+// The (non-normalized) result is placed in z[0 : len(x) + len(y)].
+fn basicMul(z, x, y Nat) {
+	clear(z[0 : len(x)+len(y)]) // initialize z
+	for i, d := range y {
+		if d != 0 {
+			z[len(x)+i] = addMulVVWW(z[i:i+len(x)], z[i:i+len(x)], x, d, 0)
+		}
+	}
+}
+
+// karatsuba multiplies x and y,
+// writing the (non-normalized) result to z.
+// x and y must have the same length n,
+// and z must have length twice that.
+fn karatsuba(stk Ref[Stack], z, x, y Nat) {
+	n := len(y)
+	if len(x) != n || len(z) != 2*n {
+		panic("bad karatsuba length")
+	}
+
+	// Fall back to basic algorithm if small enough.
+	if n < karatsubaThreshold || n < 2 {
+		basicMul(z, x, y)
+		return
+	}
+
+	// Let the notation x1:x0 denote the nat (x1<<N)+x0 for some N,
+	// and similarly z2:z1:z0 = (z2<<2N)+(z1<<N)+z0.
+	//
+	// (Note that z0, z1, z2 might be ≥ 2**N, in which case the high
+	// bits of, say, z0 are being added to the low bits of z1 in this notation.)
+	//
+	// Karatsuba multiplication is based on the observation that
+	//
+	//	x1:x0 * y1:y0 = x1*y1:(x0*y1+y0*x1):x0*y0
+	//	              = x1*y1:((x0-x1)*(y1-y0)+x1*y1+x0*y0):x0*y0
+	//
+	// The second form uses only three half-width multiplications
+	// instead of the four that the straightforward first form does.
+	//
+	// We call the three pieces z0, z1, z2:
+	//
+	//	z0 = x0*y0
+	//	z2 = x1*y1
+	//	z1 = (x0-x1)*(y1-y0) + z0 + z2
+
+	n2 := (n + 1) / 2
+	x0, x1 := Ref(Int(abs: x[:n2].norm())), Ref(Int(abs: x[n2:].norm()))
+	y0, y1 := Ref(Int(abs: y[:n2].norm())), Ref(Int(abs: y[n2:].norm()))
+	z0 := Ref(Int(abs: z[0 : 2*n2]))
+	z2 := Ref(Int(abs: z[2*n2:]))
+
+	// Allocate temporary storage for z1; repurpose z0 to hold tx and ty.
+	defer stk.restore(stk.save())
+	z1 := Ref(Int(abs: stk.nat(2*n2 + 1)))
+	tx := Ref(Int(abs: z[0:n2]))
+	ty := Ref(Int(abs: z[n2 : 2*n2]))
+
+	tx.sub(x0, x1)
+	ty.sub(y1, y0)
+	z1.mulImpl(stk, tx, ty)
+
+	clear(z)
+	z0.mulImpl(stk, x0, y0)
+	z2.mulImpl(stk, x1, y1)
+	z1.add(z1, z0)
+	z1.add(z1, z2)
+	addTo(z[n2:], z1.abs)
+
+	// Debug mode: double-check answer and print trace on failure.
+	const debug = false
+	if debug {
+		zz := make(Nat, len(z))
+		basicMul(zz, x, y)
+		if z.cmp(zz) != 0 {
+			// All the temps were aliased to z and gone. Recompute.
+			z0 = Ref(Int())
+			z0.mulImpl(stk, x0, y0)
+			tx = Ref(Int()).sub(x1, x0)
+			ty = Ref(Int()).sub(y0, y1)
+			z2 = Ref(Int())
+			z2.mulImpl(stk, x1, y1)
+			print("karatsuba wrong\n")
+			trace("x ", Ref(Int(abs: x)))
+			trace("y ", Ref(Int(abs: y)))
+			trace("z ", Ref(Int(abs: z)))
+			trace("zz", Ref(Int(abs: zz)))
+			trace("x0", x0)
+			trace("x1", x1)
+			trace("y0", y0)
+			trace("y1", y1)
+			trace("tx", tx)
+			trace("ty", ty)
+			trace("z0", z0)
+			trace("z1", z1)
+			trace("z2", z2)
+			panic("karatsuba")
+		}
+	}
+
+}
+
+// karatsubaSqr squares x,
+// writing the (non-normalized) result to z.
+// z must have length 2*len(x).
+// It is analogous to [karatsuba] but can run faster
+// knowing both multiplicands are the same value.
+fn karatsubaSqr(stk Ref[Stack], z, x Nat) {
+	n := len(x)
+	if len(z) != 2*n {
+		panic("bad karatsubaSqr length")
+	}
+
+	if n < karatsubaSqrThreshold || n < 2 {
+		basicSqr(stk, z, x)
+		return
+	}
+
+	// Recall that for karatsuba we want to compute:
+	//
+	//	x1:x0 * y1:y0 = x1y1:(x0y1+y0x1):x0y0
+	//                = x1y1:((x0-x1)*(y1-y0)+x1y1+x0y0):x0y0
+	//	              = z2:z1:z0
+	// where:
+	//
+	//	z0 = x0y0
+	//	z2 = x1y1
+	//	z1 = (x0-x1)*(y1-y0) + z0 + z2
+	//
+	// When x = y, these simplify to:
+	//
+	//	z0 = x0²
+	//	z2 = x1²
+	//	z1 = z0 + z2 - (x0-x1)²
+
+	n2 := (n + 1) / 2
+	x0, x1 := Ref(Int(abs: x[:n2].norm())), Ref(Int(abs: x[n2:].norm()))
+	z0 := Ref(Int(abs: z[0 : 2*n2]))
+	z2 := Ref(Int(abs: z[2*n2:]))
+
+	// Allocate temporary storage for z1; repurpose z0 to hold tx.
+	defer stk.restore(stk.save())
+	z1 := Ref(Int(abs: stk.nat(2*n2 + 1)))
+	tx := Ref(Int(abs: z[0:n2]))
+
+	tx.sub(x0, x1)
+	z1.abs = z1.abs.sqr(stk, tx.abs)
+	z1.neg = true
+
+	clear(z)
+	z0.abs = z0.abs.sqr(stk, x0.abs)
+	z2.abs = z2.abs.sqr(stk, x1.abs)
+	z1.add(z1, z0)
+	z1.add(z1, z2)
+	addTo(z[n2:], z1.abs)
+
+	// Debug mode: double-check answer and print trace on failure.
+	const debug = false
+	if debug {
+		zz := make(Nat, len(z))
+		basicSqr(stk, zz, x)
+		if z.cmp(zz) != 0 {
+			// All the temps were aliased to z and gone. Recompute.
+			tx = Ref(Int()).sub(x0, x1)
+			z0 = Ref(Int()).mul(x0, x0)
+			z2 = Ref(Int()).mul(x1, x1)
+			z1 = Ref(Int()).mul(tx, tx)
+			z1.neg(z1)
+			z1.add(z1, z0)
+			z1.add(z1, z2)
+			print("karatsubaSqr wrong\n")
+			trace("x ", Ref(Int(abs: x)))
+			trace("z ", Ref(Int(abs: z)))
+			trace("zz", Ref(Int(abs: zz)))
+			trace("x0", x0)
+			trace("x1", x1)
+			trace("z0", z0)
+			trace("z1", z1)
+			trace("z2", z2)
+			panic("karatsubaSqr")
+		}
+	}
+}
+
+// ifmt returns the debug formatting of the Int x: 0xHEX.
+fn ifmt(x Ref[Int]) string {
+	neg, s, t := "", x.text(16), ""
+	if s == "" { // happens for denormalized zero
+		s = "0x0"
+	}
+	if s[0] == '-' {
+		neg, s = "-", s[1:]
+	}
+
+	// Add _ between words.
+	const D = _W / 4 // digits per chunk
+	for len(s) > D {
+		s, t = s[:len(s)-D], s[len(s)-D:]+"_"+t
+	}
+	return neg + s + t
+}
+
+// trace prints a single debug value.
+fn trace(name string, x Ref[Int]) {
+	print(name, "=", ifmt(x), "\n")
+}

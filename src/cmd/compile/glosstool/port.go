@@ -1567,7 +1567,9 @@ func (p *porter) refView(d *syntax.Operation) string {
 	}
 	for _, m := range []string{"Get", "Set", "get", "set"} {
 		if obj, _, _ := types2.LookupFieldOrMethod(types2.NewPointer(named), true, p.pkg, m); obj != nil {
-			return p.typeText(named.Underlying())
+			if _, isMethod := obj.(*types2.Func); isMethod {
+				return p.typeText(named.Underlying())
+			}
 		}
 	}
 	return ""
@@ -1639,11 +1641,11 @@ func (p *porter) derefAssign(x *fixer, n *syntax.AssignStmt) {
 			}
 			x.replace(lhsEnd, x.lineEnd(lhsEnd), ").set("+ref+".get() "+op+" 1)")
 		case n.Op == 0:
-			x.replace(lhsEnd, x.off(syntax.StartPos(n.Rhs)), ").set("+u+"(")
+			x.replace(lhsEnd, x.off(syntax.StartPos(n.Rhs)), ").set(cast("+u+")(")
 			e := x.end(n.Rhs)
 			p.late = append(p.late, edit{e, e, "))"})
 		default:
-			x.replace(lhsEnd, x.off(syntax.StartPos(n.Rhs)), ").set("+ref+".get() "+n.Op.String()+" "+u+"(")
+			x.replace(lhsEnd, x.off(syntax.StartPos(n.Rhs)), ").set("+ref+".get() "+n.Op.String()+" cast("+u+")(")
 			e := x.end(n.Rhs)
 			p.late = append(p.late, edit{e, e, "))"})
 		}
@@ -1712,10 +1714,22 @@ func (p *porter) operation(x *fixer, n *syntax.Operation) {
 	switch {
 	case n.Op == syntax.Mul && n.Y == nil:
 		if tv, ok := p.info.Types[n]; ok && tv.IsType() {
-			start := x.off(n.Pos())
-			x.replace(start, start+1, "Ref[")
+			// **T is Ref[Ref[T]]: the closing brackets go in one
+			// insertion (equal insertions at one offset are one).
+			depth := 0
+			for m := n; ; {
+				start := x.off(m.Pos())
+				x.replace(start, start+1, "Ref[")
+				depth++
+				inner, ok := syntax.Unparen(m.X).(*syntax.Operation)
+				if !ok || inner.Op != syntax.Mul || inner.Y != nil {
+					break
+				}
+				p.handled[inner] = true
+				m = inner
+			}
 			e := x.end(n.X)
-			x.replace(e, e, "]")
+			x.replace(e, e, strings.Repeat("]", depth))
 		} else {
 			// *p reads the Ref: p.get()
 			start := x.off(n.Pos())

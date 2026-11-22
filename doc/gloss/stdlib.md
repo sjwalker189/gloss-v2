@@ -210,6 +210,7 @@ Ports go bottom up, each wave using only the ones before it.
 | `path/filepath`, `expvar` | done: as Go's; identical to Go on differential tests |
 | `log/slog`, `log/slog/internal`, `log/slog/internal/buffer` | done: as Go's; the text and JSON handlers write what Go's do |
 | `encoding/xml` | done: as Go's; marshals, unmarshals and tokenizes like Go's |
+| `math/big` | done: as Go's; the same results as Go's on differential tests; the vector arithmetic Go makes reachable by linkname (`addVV`, `subVV`, `shlVU`, `mulAddVWW`, `addMulVVW`) is Go's assembly through `gloss/sys`, the rest (`rshVU`, general `addMulVVWW`) pure Gloss: 1.14x Go (`exp` 1.23x) |
 
 `glosstool port` picks Go's portable files, as for `mips64le` (a
 little-endian architecture without assembly in the standard library). What it can't
