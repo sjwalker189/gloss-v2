@@ -135,6 +135,9 @@ Ports go bottom up, each wave using only the ones before it.
 | `slices` | done: `index`, `indexFunc` return `Option[int]`; `min`, `max`, `minFunc`, `maxFunc` return `Option[E]` instead of panicking; `Clone` is `duplicate`; identical to Go (sorts compared on random data); 1.01x Go |
 | `maps` | done: as Go's; `Clone` is `duplicate` (the runtime's map copy through `gloss/sys`) |
 | `sort` | done: as Go's; `reverse` returns a `ReverseOrder` with a named field instead of an embedded `Interface`; `slice` reflects through `gloss/sys` |
+| `container/list` | done: `front`, `back`, `next`, `prev` return `Option[Ref[Element]]`, `all()` iterates; the sentinel root is a `Ref` allocated by `init` (so the zero `List` works) |
+| `container/heap` | done: `Init` is `heapify` (`init` is special) |
+| `container/ring` | done: as Go's |
 
 `glosstool port -goarch mips64` picks Go's portable files. What it can't
 translate it lists: `goto` and `fallthrough`, `&x` other than of a
