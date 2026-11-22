@@ -142,6 +142,7 @@ type porter struct {
 func newPorter(dir string, names []string) (*porter, error) {
 	p := &porter{renamed: map[types2.Object]string{}, pub: map[string]bool{}, pubMeths: map[string]bool{}, ifaceMeths: map[string]bool{}, reffed: map[*types2.Var]bool{}, keepRefs: map[types2.Object]bool{}, copies: map[types2.Object]string{}, handled: map[syntax.Node]bool{}}
 	var files []*syntax.File
+	var srcs [][]byte
 	for _, name := range names {
 		src, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
@@ -155,10 +156,14 @@ func newPorter(dir string, names []string) (*porter, error) {
 		if err != nil {
 			return nil, err
 		}
-		src, err = expandRecover(name, src)
-		if err != nil {
-			return nil, err
-		}
+		srcs = append(srcs, src)
+	}
+	srcs, err := expandRecover(names, srcs)
+	if err != nil {
+		return nil, err
+	}
+	for i, name := range names {
+		src := srcs[i]
 		var first error
 		errh := func(err error) {
 			if first == nil {
@@ -1311,6 +1316,11 @@ func (p *porter) typeText(t types2.Type) string {
 	}
 	// Spell the types that hold pointers the Gloss way.
 	switch t := t.(type) {
+	case *types2.Basic:
+		if t.Kind() == types2.Uintptr {
+			p.needSys = true
+			return "sys.Uintptr"
+		}
 	case *types2.Pointer:
 		return "Ref[" + p.typeText(t.Elem()) + "]"
 	case *types2.Slice:

@@ -1,0 +1,975 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package gob
+
+import "gloss/sys"
+
+import (
+	"encoding"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"reflect"
+	"sync"
+	"sync/atomic"
+	"unicode"
+	"unicode/utf8"
+)
+
+// userTypeInfo stores the information associated with a type the user has handed
+// to the package. It's computed once and stored in a map keyed by reflection
+// type.
+type UserTypeInfo struct {
+	user        reflect.Type // the type the user handed us
+	base        reflect.Type // the base type after all indirections
+	indir       int          // number of indirections to reach the base type
+	externalEnc int          // xGob, xBinary, or xText
+	externalDec int          // xGob, xBinary, or xText
+	encIndir    int8         // number of indirections to reach the receiver type; may be negative
+	decIndir    int8         // number of indirections to reach the receiver type; may be negative
+}
+
+// externalEncoding bits
+const (
+	xGob = 1 // GobEncoder or GobDecoder
+	xBinary = 2            // encoding.BinaryMarshaler or encoding.BinaryUnmarshaler
+	xText = 3              // encoding.TextMarshaler or encoding.TextUnmarshaler
+)
+
+var userTypeCache sync.Map // map[reflect.Type]*userTypeInfo
+
+// validUserType returns, and saves, the information associated with user-provided type rt.
+// If the user type is not valid, err will be non-nil. To be used when the error handler
+// is not set up.
+fn validUserType(rt reflect.Type) (Ref[UserTypeInfo], error) {
+	if ui, ok := userTypeCache.load(rt); ok {
+		return ui.(Ref[UserTypeInfo]), nil
+	}
+
+	// Construct a new userTypeInfo and atomically add it to the userTypeCache.
+	// If we lose the race, we'll waste a little CPU and create a little garbage
+	// but return the existing value anyway.
+
+	ut := Ref(UserTypeInfo())
+	ut.base = rt
+	ut.user = rt
+	// A type that is just a cycle of pointers (such as type T *T) cannot
+	// be represented in gobs, which need some concrete data. We use a
+	// cycle detection algorithm from Knuth, Vol 2, Section 3.1, Ex 6,
+	// pp 539-540.  As we step through indirections, run another type at
+	// half speed. If they meet up, there's a cycle.
+	slowpoke := ut.base // walks half as fast as ut.base
+	for {
+		pt := ut.base
+		if pt.kind() != reflect.pointer {
+			break
+		}
+		ut.base = pt.elem()
+		if ut.base == slowpoke { // ut.base lapped slowpoke
+			// recursive pointer type.
+			return nil, errors.new("can't represent recursive pointer type " + ut.base.string())
+		}
+		if ut.indir%2 == 0 {
+			slowpoke = slowpoke.elem()
+		}
+		ut.indir++
+	}
+
+	if ok, indir := implementsInterface(ut.user, gobEncoderInterfaceType); ok {
+		ut.externalEnc, ut.encIndir = xGob, indir
+	} else if ok, indir := implementsInterface(ut.user, binaryMarshalerInterfaceType); ok {
+		ut.externalEnc, ut.encIndir = xBinary, indir
+	}
+
+	// NOTE(rsc): Would like to allow MarshalText here, but results in incompatibility
+	// with older encodings for net.IP. See golang.org/issue/6760.
+	// } else if ok, indir := implementsInterface(ut.user, textMarshalerInterfaceType); ok {
+	// 	ut.externalEnc, ut.encIndir = xText, indir
+	// }
+
+	if ok, indir := implementsInterface(ut.user, gobDecoderInterfaceType); ok {
+		ut.externalDec, ut.decIndir = xGob, indir
+	} else if ok, indir := implementsInterface(ut.user, binaryUnmarshalerInterfaceType); ok {
+		ut.externalDec, ut.decIndir = xBinary, indir
+	}
+
+	// See note above.
+	// } else if ok, indir := implementsInterface(ut.user, textUnmarshalerInterfaceType); ok {
+	// 	ut.externalDec, ut.decIndir = xText, indir
+	// }
+
+	ui, _ := userTypeCache.loadOrStore(rt, ut)
+	return ui.(Ref[UserTypeInfo]), nil
+}
+
+var (
+	gobEncoderInterfaceType        = reflect.typeFor[GobEncoder]()
+	gobDecoderInterfaceType        = reflect.typeFor[GobDecoder]()
+	binaryMarshalerInterfaceType   = reflect.typeFor[encoding.BinaryMarshaler]()
+	binaryUnmarshalerInterfaceType = reflect.typeFor[encoding.BinaryUnmarshaler]()
+	textMarshalerInterfaceType     = reflect.typeFor[encoding.TextMarshaler]()
+	textUnmarshalerInterfaceType   = reflect.typeFor[encoding.TextUnmarshaler]()
+
+	wireTypeType = reflect.typeFor[WireType]()
+)
+
+// implementsInterface reports whether the type implements the
+// gobEncoder/gobDecoder interface.
+// It also returns the number of indirections required to get to the
+// implementation.
+fn implementsInterface(typ, gobEncDecType reflect.Type) (success bool, indir int8) {
+	if typ == nil {
+		return
+	}
+	rt := typ
+	// The type might be a pointer and we need to keep
+	// dereferencing to the base type until we find an implementation.
+	for {
+		if rt.implements(gobEncDecType) {
+			return true, indir
+		}
+		if p := rt; p.kind() == reflect.pointer {
+			indir++
+			if indir > 100 { // insane number of indirections
+				return false, 0
+			}
+			rt = p.elem()
+			continue
+		}
+		break
+	}
+	// No luck yet, but if this is a base type (non-pointer), the pointer might satisfy.
+	if typ.kind() != reflect.pointer {
+		// Not a pointer, but does the pointer work?
+		if reflect.pointerTo(typ).implements(gobEncDecType) {
+			return true, -1
+		}
+	}
+	return false, 0
+}
+
+// userType returns, and saves, the information associated with user-provided type rt.
+// If the user type is not valid, it calls error.
+fn userType(rt reflect.Type) Ref[UserTypeInfo] {
+	ut, err := validUserType(rt)
+	if err != nil {
+		error_(err)
+	}
+	return ut
+}
+
+// A typeId represents a gob Type as an integer that can be passed on the wire.
+// Internally, typeIds are used as keys to a map to recover the underlying type info.
+type TypeId int32
+
+var typeLock sync.Mutex // set while building a type
+const firstUserId = 64  // lowest id number granted to user
+
+type GobType interface {
+	id() TypeId
+	setId(id TypeId)
+	name() string
+	string() string // not public; only for debugging
+	safeString(seen map[TypeId]bool) string
+}
+
+var (
+	types                = make(map[reflect.Type]GobType, 32)
+	idToTypeSlice        = make([]GobType, 1, firstUserId)
+	builtinIdToTypeSlice [firstUserId]GobType // set in init() after builtins are established
+)
+
+fn idToType(id TypeId) GobType {
+	if id < 0 || int(id) >= len(idToTypeSlice) {
+		return nil
+	}
+	return idToTypeSlice[id]
+}
+
+fn builtinIdToType(id TypeId) GobType {
+	if id < 0 || int(id) >= len(builtinIdToTypeSlice) {
+		return nil
+	}
+	return builtinIdToTypeSlice[id]
+}
+
+fn setTypeId(typ GobType) {
+	// When building recursive types, someone may get there before us.
+	if typ.id() != 0 {
+		return
+	}
+	nextId := TypeId(len(idToTypeSlice))
+	typ.setId(nextId)
+	idToTypeSlice = append(idToTypeSlice, typ)
+}
+
+fn (t TypeId) gobType() GobType {
+	if t == 0 {
+		return nil
+	}
+	return idToType(t)
+}
+
+// string returns the string representation of the type associated with the typeId.
+fn (t TypeId) string() string {
+	if t.gobType() == nil {
+		return "<nil>"
+	}
+	return t.gobType().string()
+}
+
+// Name returns the name of the type associated with the typeId.
+fn (t TypeId) name() string {
+	if t.gobType() == nil {
+		return "<nil>"
+	}
+	return t.gobType().name()
+}
+
+// CommonType holds elements of all types.
+// It is a historical artifact, kept for binary compatibility and exported
+// only for the benefit of the package's encoding of type descriptors. It is
+// not intended for direct use by clients.
+pub type CommonType struct {
+	pub Name string
+	pub Id   TypeId
+}
+
+fn (t Ref[CommonType]) id() TypeId { return t.Id }
+
+fn (t Ref[CommonType]) setId(id TypeId) { t.Id = id }
+
+fn (t Ref[CommonType]) string() string { return t.Name }
+
+fn (t Ref[CommonType]) safeString(seen map[TypeId]bool) string {
+	return t.Name
+}
+
+fn (t Ref[CommonType]) name() string { return t.Name }
+
+// Create and check predefined types
+// The string for tBytes is "bytes" not "[]byte" to signify its specialness.
+
+var (
+	// Primordial types, needed during initialization.
+	// Always passed as pointers so the interface{} type
+	// goes through without losing its interfaceness.
+	tBool      = bootstrapType("bool", cast(Ref[bool])(nil))
+	tInt       = bootstrapType("int", cast(Ref[int])(nil))
+	tUint      = bootstrapType("uint", cast(Ref[uint])(nil))
+	tFloat     = bootstrapType("float", cast(Ref[float64])(nil))
+	tBytes     = bootstrapType("bytes", cast(Ref[[]byte])(nil))
+	tString    = bootstrapType("string", cast(Ref[string])(nil))
+	tComplex   = bootstrapType("complex", sys.complex128Ptr())
+	tInterface = bootstrapType("interface", cast(Ref[any])(nil))
+	// Reserve some Ids for compatible expansion
+	tReserved7 = bootstrapType("_reserved7", cast(Ref[struct{ r7 int }])(nil))
+	tReserved6 = bootstrapType("_reserved6", cast(Ref[struct{ r6 int }])(nil))
+	tReserved5 = bootstrapType("_reserved5", cast(Ref[struct{ r5 int }])(nil))
+	tReserved4 = bootstrapType("_reserved4", cast(Ref[struct{ r4 int }])(nil))
+	tReserved3 = bootstrapType("_reserved3", cast(Ref[struct{ r3 int }])(nil))
+	tReserved2 = bootstrapType("_reserved2", cast(Ref[struct{ r2 int }])(nil))
+	tReserved1 = bootstrapType("_reserved1", cast(Ref[struct{ r1 int }])(nil))
+)
+
+// Predefined because it's needed by the Decoder
+var tWireType = mustGetTypeInfo(wireTypeType).id
+var wireTypeUserInfo Ref[UserTypeInfo] // userTypeInfo of wireType
+
+fn init() {
+	// Some magic numbers to make sure there are no surprises.
+	checkId(16, tWireType)
+	checkId(17, mustGetTypeInfo(reflect.typeFor[ArrayType]()).id)
+	checkId(18, mustGetTypeInfo(reflect.typeFor[CommonType]()).id)
+	checkId(19, mustGetTypeInfo(reflect.typeFor[SliceType]()).id)
+	checkId(20, mustGetTypeInfo(reflect.typeFor[StructType]()).id)
+	checkId(21, mustGetTypeInfo(reflect.typeFor[FieldType]()).id)
+	checkId(23, mustGetTypeInfo(reflect.typeFor[MapType]()).id)
+
+	copy(builtinIdToTypeSlice[:], idToTypeSlice)
+
+	// Move the id space upwards to allow for growth in the predefined world
+	// without breaking existing files.
+	if nextId := len(idToTypeSlice); nextId > firstUserId {
+		panic(fmt.sprintln("nextId too large:", nextId))
+	}
+	idToTypeSlice = idToTypeSlice[:firstUserId]
+	registerBasics()
+	wireTypeUserInfo = userType(wireTypeType)
+}
+
+// Array type
+type ArrayType struct {
+	pub commonType CommonType
+	pub elem TypeId
+	pub len  int
+}
+
+fn (r Ref[ArrayType]) id() TypeId { return r.commonType.id() }
+
+fn (r Ref[ArrayType]) setId(a0 TypeId) { r.commonType.setId(a0) }
+
+fn (r Ref[ArrayType]) name() string { return r.commonType.name() }
+
+fn newArrayType(name string) Ref[ArrayType] {
+	a := Ref(ArrayType(CommonType(Name: name), 0, 0))
+	return a
+}
+
+fn (a Ref[ArrayType]) init(elem GobType, len int) {
+	// Set our type id before evaluating the element's, in case it's our own.
+	setTypeId(a)
+	a.elem = elem.id()
+	a.len = len
+}
+
+fn (a Ref[ArrayType]) safeString(seen map[TypeId]bool) string {
+	if seen[a.commonType.Id] {
+		return a.commonType.Name
+	}
+	seen[a.commonType.Id] = true
+	return fmt.sprintf("[%d]%s", a.len, a.elem.gobType().safeString(seen))
+}
+
+fn (a Ref[ArrayType]) string() string { return a.safeString(make(map[TypeId]bool)) }
+
+// GobEncoder type (something that implements the GobEncoder interface)
+type GobEncoderType struct {
+	pub commonType CommonType
+}
+
+fn (r Ref[GobEncoderType]) id() TypeId { return r.commonType.id() }
+
+fn (r Ref[GobEncoderType]) setId(a0 TypeId) { r.commonType.setId(a0) }
+
+fn (r Ref[GobEncoderType]) name() string { return r.commonType.name() }
+
+fn newGobEncoderType(name string) Ref[GobEncoderType] {
+	g := Ref(GobEncoderType(CommonType(Name: name)))
+	setTypeId(g)
+	return g
+}
+
+fn (g Ref[GobEncoderType]) safeString(seen map[TypeId]bool) string {
+	return g.commonType.Name
+}
+
+fn (g Ref[GobEncoderType]) string() string { return g.commonType.Name }
+
+// Map type
+type MapType struct {
+	pub commonType CommonType
+	pub key  TypeId
+	pub elem TypeId
+}
+
+fn (r Ref[MapType]) id() TypeId { return r.commonType.id() }
+
+fn (r Ref[MapType]) setId(a0 TypeId) { r.commonType.setId(a0) }
+
+fn (r Ref[MapType]) name() string { return r.commonType.name() }
+
+fn newMapType(name string) Ref[MapType] {
+	m := Ref(MapType(CommonType(Name: name), 0, 0))
+	return m
+}
+
+fn (m Ref[MapType]) init(key, elem GobType) {
+	// Set our type id before evaluating the element's, in case it's our own.
+	setTypeId(m)
+	m.key = key.id()
+	m.elem = elem.id()
+}
+
+fn (m Ref[MapType]) safeString(seen map[TypeId]bool) string {
+	if seen[m.commonType.Id] {
+		return m.commonType.Name
+	}
+	seen[m.commonType.Id] = true
+	key := m.key.gobType().safeString(seen)
+	elem := m.elem.gobType().safeString(seen)
+	return fmt.sprintf("map[%s]%s", key, elem)
+}
+
+fn (m Ref[MapType]) string() string { return m.safeString(make(map[TypeId]bool)) }
+
+// Slice type
+type SliceType struct {
+	pub commonType CommonType
+	pub elem TypeId
+}
+
+fn (r Ref[SliceType]) id() TypeId { return r.commonType.id() }
+
+fn (r Ref[SliceType]) setId(a0 TypeId) { r.commonType.setId(a0) }
+
+fn (r Ref[SliceType]) name() string { return r.commonType.name() }
+
+fn newSliceType(name string) Ref[SliceType] {
+	s := Ref(SliceType(CommonType(Name: name), 0))
+	return s
+}
+
+fn (s Ref[SliceType]) init(elem GobType) {
+	// Set our type id before evaluating the element's, in case it's our own.
+	setTypeId(s)
+	// See the comments about ids in newTypeObject. Only slices and
+	// structs have mutual recursion.
+	if elem.id() == 0 {
+		setTypeId(elem)
+	}
+	s.elem = elem.id()
+}
+
+fn (s Ref[SliceType]) safeString(seen map[TypeId]bool) string {
+	if seen[s.commonType.Id] {
+		return s.commonType.Name
+	}
+	seen[s.commonType.Id] = true
+	return fmt.sprintf("[]%s", s.elem.gobType().safeString(seen))
+}
+
+fn (s Ref[SliceType]) string() string { return s.safeString(make(map[TypeId]bool)) }
+
+// Struct type
+type FieldType struct {
+	pub name string
+	pub id   TypeId
+}
+
+type StructType struct {
+	pub commonType CommonType
+	pub field []FieldType
+}
+
+fn (r Ref[StructType]) id() TypeId { return r.commonType.id() }
+
+fn (r Ref[StructType]) setId(a0 TypeId) { r.commonType.setId(a0) }
+
+fn (r Ref[StructType]) name() string { return r.commonType.name() }
+
+fn (s Ref[StructType]) safeString(seen map[TypeId]bool) string {
+	if s == nil {
+		return "<nil>"
+	}
+	if _, ok := seen[s.commonType.Id]; ok {
+		return s.commonType.Name
+	}
+	seen[s.commonType.Id] = true
+	str := s.commonType.Name + " = struct { "
+	for _, f := range s.field {
+		str += fmt.sprintf("%s %s; ", f.name, f.id.gobType().safeString(seen))
+	}
+	str += "}"
+	return str
+}
+
+fn (s Ref[StructType]) string() string { return s.safeString(make(map[TypeId]bool)) }
+
+fn newStructType(name string) Ref[StructType] {
+	s := Ref(StructType(CommonType(Name: name), nil))
+	// For historical reasons we set the id here rather than init.
+	// See the comment in newTypeObject for details.
+	setTypeId(s)
+	return s
+}
+
+// newTypeObject allocates a gobType for the reflection type rt.
+// Unless ut represents a GobEncoder, rt should be the base type
+// of ut.
+// This is only called from the encoding side. The decoding side
+// works through typeIds and userTypeInfos alone.
+fn newTypeObject(name string, ut Ref[UserTypeInfo], rt reflect.Type) (GobType, error) {
+	// Does this type implement GobEncoder?
+	if ut.externalEnc != 0 {
+		return newGobEncoderType(name), nil
+	}
+	var err error
+	var type0, type1 GobType
+	defer fn() {
+		if err != nil {
+			delete(types, rt)
+		}
+	}()
+	// Install the top-level type before the subtypes (e.g. struct before
+	// fields) so recursive types can be constructed safely.
+	switch t := rt; t.kind() {
+	// All basic types are easy: they are predefined.
+	case reflect.bool:
+		return tBool.gobType(), nil
+
+	case reflect.int, reflect.int8, reflect.int16, reflect.int32, reflect.int64:
+		return tInt.gobType(), nil
+
+	case reflect.uint, reflect.uint8, reflect.uint16, reflect.uint32, reflect.uint64, reflect.uintptr:
+		return tUint.gobType(), nil
+
+	case reflect.float32, reflect.float64:
+		return tFloat.gobType(), nil
+
+	case reflect.complex64, reflect.complex128:
+		return tComplex.gobType(), nil
+
+	case reflect.string:
+		return tString.gobType(), nil
+
+	case reflect.Interface:
+		return tInterface.gobType(), nil
+
+	case reflect.array:
+		at := newArrayType(name)
+		types[rt] = at
+		type0, err = getBaseType("", t.elem())
+		if err != nil {
+			return nil, err
+		}
+		// Historical aside:
+		// For arrays, maps, and slices, we set the type id after the elements
+		// are constructed. This is to retain the order of type id allocation after
+		// a fix made to handle recursive types, which changed the order in
+		// which types are built. Delaying the setting in this way preserves
+		// type ids while allowing recursive types to be described. Structs,
+		// done below, were already handling recursion correctly so they
+		// assign the top-level id before those of the field.
+		at.init(type0, t.len())
+		return at, nil
+
+	case reflect.Map:
+		mt := newMapType(name)
+		types[rt] = mt
+		type0, err = getBaseType("", t.key())
+		if err != nil {
+			return nil, err
+		}
+		type1, err = getBaseType("", t.elem())
+		if err != nil {
+			return nil, err
+		}
+		mt.init(type0, type1)
+		return mt, nil
+
+	case reflect.slice:
+		// []byte == []uint8 is a special case
+		if t.elem().kind() == reflect.uint8 {
+			return tBytes.gobType(), nil
+		}
+		st := newSliceType(name)
+		types[rt] = st
+		type0, err = getBaseType(t.elem().name(), t.elem())
+		if err != nil {
+			return nil, err
+		}
+		st.init(type0)
+		return st, nil
+
+	case reflect.Struct:
+		st := newStructType(name)
+		types[rt] = st
+		idToTypeSlice[st.commonType.id()] = st
+		for i := 0; i < t.numField(); i++ {
+			f := Ref[reflect.StructField](t.field(i))
+			if !isSent(f) {
+				continue
+			}
+			typ := userType(f.Type).base
+			tname := typ.name()
+			if tname == "" {
+				t := userType(f.Type).base
+				tname = t.string()
+			}
+			gt, err := getBaseType(tname, f.Type)
+			if err != nil {
+				return nil, err
+			}
+			// Some mutually recursive types can cause us to be here while
+			// still defining the element. Fix the element type id here.
+			// We could do this more neatly by setting the id at the start of
+			// building every type, but that would break binary compatibility.
+			if gt.id() == 0 {
+				setTypeId(gt)
+			}
+			st.field = append(st.field, FieldType(f.name, gt.id()))
+		}
+		return st, nil
+
+	default:
+		return nil, errors.new("gob NewTypeObject can't handle type: " + rt.string())
+	}
+}
+
+// isExported reports whether this is an exported - upper case - name.
+fn isExported(name string) bool {
+	rune, _ := utf8.decodeRuneInString(name)
+	return unicode.isUpper(rune)
+}
+
+// isSent reports whether this struct field is to be transmitted.
+// It will be transmitted only if it is exported and not a chan or func field
+// or pointer to chan or func.
+fn isSent(field Ref[reflect.StructField]) bool {
+	if !isExported(field.name) {
+		return false
+	}
+	// If the field is a chan or func or pointer thereto, don't send it.
+	// That is, treat it like an unexported field.
+	typ := field.Type
+	for typ.kind() == reflect.pointer {
+		typ = typ.elem()
+	}
+	if typ.kind() == reflect.Chan || typ.kind() == reflect.Func {
+		return false
+	}
+
+	return true
+}
+
+// getBaseType returns the Gob type describing the given reflect.Type's base type.
+// typeLock must be held.
+fn getBaseType(name string, rt reflect.Type) (GobType, error) {
+	ut := userType(rt)
+	return getType(name, ut, ut.base)
+}
+
+// getType returns the Gob type describing the given reflect.Type.
+// Should be called only when handling GobEncoders/Decoders,
+// which may be pointers. All other types are handled through the
+// base type, never a pointer.
+// typeLock must be held.
+fn getType(name string, ut Ref[UserTypeInfo], rt reflect.Type) (GobType, error) {
+	typ, present := types[rt]
+	if present {
+		return typ, nil
+	}
+	typ, err := newTypeObject(name, ut, rt)
+	if err == nil {
+		types[rt] = typ
+	}
+	return typ, err
+}
+
+fn checkId(want, got TypeId) {
+	if want != got {
+		fmt.fprintf(os.stderr, "checkId: %d should be %d\n", int(got), int(want))
+		panic("bootstrap type wrong id: " + got.name() + " " + got.string() + " not " + want.string())
+	}
+}
+
+// used for building the basic types; called only from init().  the incoming
+// interface always refers to a pointer.
+fn bootstrapType(name string, e any) TypeId {
+	rt := reflect.typeOf(e).elem()
+	_, present := types[rt]
+	if present {
+		panic("bootstrap type already present: " + name + ", " + rt.string())
+	}
+	typ := Ref(CommonType(Name: name))
+	types[rt] = typ
+	setTypeId(typ)
+	return typ.id()
+}
+
+// Representation of the information we send and receive about this type.
+// Each value we send is preceded by its type definition: an encoded int.
+// However, the very first time we send the value, we first send the pair
+// (-id, wireType).
+// For bootstrapping purposes, we assume that the recipient knows how
+// to decode a wireType; it is exactly the wireType struct here, interpreted
+// using the gob rules for sending a structure, except that we assume the
+// ids for wireType and structType etc. are known. The relevant pieces
+// are built in encode.go's init() function.
+// To maintain binary compatibility, if you extend this type, always put
+// the new fields last.
+type WireType struct {
+	pub arrayT           Ref[ArrayType]
+	pub sliceT           Ref[SliceType]
+	pub structT          Ref[StructType]
+	pub mapT             Ref[MapType]
+	pub gobEncoderT      Ref[GobEncoderType]
+	pub binaryMarshalerT Ref[GobEncoderType]
+	pub textMarshalerT   Ref[GobEncoderType]
+}
+
+fn (w Ref[WireType]) string() string {
+	const unknown = "unknown type"
+	if w == nil {
+		return unknown
+	}
+	switch {
+	case w.arrayT != nil:
+		return w.arrayT.commonType.Name
+	case w.sliceT != nil:
+		return w.sliceT.commonType.Name
+	case w.structT != nil:
+		return w.structT.commonType.Name
+	case w.mapT != nil:
+		return w.mapT.commonType.Name
+	case w.gobEncoderT != nil:
+		return w.gobEncoderT.commonType.Name
+	case w.binaryMarshalerT != nil:
+		return w.binaryMarshalerT.commonType.Name
+	case w.textMarshalerT != nil:
+		return w.textMarshalerT.commonType.Name
+	}
+	return unknown
+}
+
+type TypeInfo struct {
+	id      TypeId
+	encInit sync.Mutex // protects creation of encoder
+	encoder atomic.Pointer[EncEngine]
+	wire    WireType
+}
+
+// typeInfoMap is an atomic pointer to map[reflect.Type]*typeInfo.
+// It's updated copy-on-write. Readers just do an atomic load
+// to get the current version of the map. Writers make a full copy of
+// the map and atomically update the pointer to point to the new map.
+// Under heavy read contention, this is significantly faster than a map
+// protected by a mutex.
+var typeInfoMap atomic.Value
+
+// typeInfoMapInit is used instead of typeInfoMap during init time,
+// as types are registered sequentially during init and we can save
+// the overhead of making map copies.
+// It is saved to typeInfoMap and set to nil before init finishes.
+var typeInfoMapInit = make(map[reflect.Type]Ref[TypeInfo], 16)
+
+fn lookupTypeInfo(rt reflect.Type) Ref[TypeInfo] {
+	if m := typeInfoMapInit; m != nil {
+		return m[rt]
+	}
+	m, _ := typeInfoMap.load().(map[reflect.Type]Ref[TypeInfo])
+	return m[rt]
+}
+
+fn getTypeInfo(ut Ref[UserTypeInfo]) (Ref[TypeInfo], error) {
+	rt := ut.base
+	if ut.externalEnc != 0 {
+		// We want the user type, not the base type.
+		rt = ut.user
+	}
+	if info := lookupTypeInfo(rt); info != nil {
+		return info, nil
+	}
+	return buildTypeInfo(ut, rt)
+}
+
+// buildTypeInfo constructs the type information for the type
+// and stores it in the type info map.
+fn buildTypeInfo(ut Ref[UserTypeInfo], rt reflect.Type) (Ref[TypeInfo], error) {
+	rt_ := rt
+	typeLock.lock()
+	defer typeLock.unlock()
+
+	if info := lookupTypeInfo(rt_); info != nil {
+		return info, nil
+	}
+
+	gt, err := getBaseType(rt_.name(), rt_)
+	if err != nil {
+		return nil, err
+	}
+	info := Ref(TypeInfo(id: gt.id()))
+
+	if ut.externalEnc != 0 {
+		userType, err := getType(rt_.name(), ut, rt_)
+		if err != nil {
+			return nil, err
+		}
+		gt := userType.id().gobType().(Ref[GobEncoderType])
+		switch ut.externalEnc {
+		case xGob:
+			info.wire.gobEncoderT = gt
+		case xBinary:
+			info.wire.binaryMarshalerT = gt
+		case xText:
+			info.wire.textMarshalerT = gt
+		}
+		rt_ = ut.user
+	} else {
+		t := info.id.gobType()
+		switch typ := rt_; typ.kind() {
+		case reflect.array:
+			info.wire.arrayT = t.(Ref[ArrayType])
+		case reflect.Map:
+			info.wire.mapT = t.(Ref[MapType])
+		case reflect.slice:
+			// []byte == []uint8 is a special case handled separately
+			if typ.elem().kind() != reflect.uint8 {
+				info.wire.sliceT = t.(Ref[SliceType])
+			}
+		case reflect.Struct:
+			info.wire.structT = t.(Ref[StructType])
+		}
+	}
+
+	if m := typeInfoMapInit; m != nil {
+		m[rt_] = info
+		return info, nil
+	}
+
+	// Create new map with old contents plus new entry.
+	m, _ := typeInfoMap.load().(map[reflect.Type]Ref[TypeInfo])
+	newm := maps.duplicate(m)
+	newm[rt_] = info
+	typeInfoMap.store(newm)
+	return info, nil
+}
+
+// Called only when a panic is acceptable and unexpected.
+fn mustGetTypeInfo(rt reflect.Type) Ref[TypeInfo] {
+	t, err := getTypeInfo(userType(rt))
+	if err != nil {
+		panic("getTypeInfo: " + err.Error())
+	}
+	return t
+}
+
+// GobEncoder is the interface describing data that provides its own
+// representation for encoding values for transmission to a GobDecoder.
+// A type that implements GobEncoder and GobDecoder has complete
+// control over the representation of its data and may therefore
+// contain things such as private fields, channels, and functions,
+// which are not usually transmissible in gob streams.
+//
+// Note: Since gobs can be stored permanently, it is good design
+// to guarantee the encoding used by a GobEncoder is stable as the
+// software evolves. For instance, it might make sense for GobEncode
+// to include a version number in the encoding.
+pub type GobEncoder interface {
+	// GobEncode returns a byte slice representing the encoding of the
+	// receiver for transmission to a GobDecoder, usually of the same
+	// concrete type.
+	gobEncode() ([]byte, error)
+}
+
+// GobDecoder is the interface describing data that provides its own
+// routine for decoding transmitted values sent by a GobEncoder.
+pub type GobDecoder interface {
+	// GobDecode overwrites the receiver, which must be a pointer,
+	// with the value represented by the byte slice, which was written
+	// by GobEncode, usually for the same concrete type.
+	gobDecode([]byte) error
+}
+
+var (
+	nameToConcreteType sync.Map // map[string]reflect.Type
+	concreteTypeToName sync.Map // map[reflect.Type]string
+)
+
+// RegisterName is like [Register] but uses the provided name rather than the
+// type's default.
+pub fn registerName(name string, value any) {
+	if name == "" {
+		// reserved for nil
+		panic("attempt to register empty name")
+	}
+
+	ut := userType(reflect.typeOf(value))
+
+	// Check for incompatible duplicates. The name must refer to the
+	// same user type, and vice versa.
+
+	// Store the name and type provided by the user....
+	if t, dup := nameToConcreteType.loadOrStore(name, reflect.typeOf(value)); dup && t != ut.user {
+		panic(fmt.sprintf("gob: registering duplicate types for %q: %s != %s", name, t, ut.user))
+	}
+
+	// but the flattened type in the type table, since that's what decode needs.
+	if n, dup := concreteTypeToName.loadOrStore(ut.base, name); dup && n != name {
+		nameToConcreteType.delete(name)
+		panic(fmt.sprintf("gob: registering duplicate names for %s: %q != %q", ut.user, n, name))
+	}
+}
+
+// Register records a type, identified by a value for that type, under its
+// internal type name. That name will identify the concrete type of a value
+// sent or received as an interface variable. Only types that will be
+// transferred as implementations of interface values need to be registered.
+// Expecting to be used only during initialization, it panics if the mapping
+// between types and names is not a bijection.
+pub fn register(value any) {
+	// Default to printed representation for unnamed types
+	rt := reflect.typeOf(value)
+	name := rt.string()
+
+	// But for named types (or pointers to them), qualify with import path (but see inner comment).
+	// Dereference one pointer looking for a named type.
+	star := ""
+	if rt.name() == "" {
+		if pt := rt; pt.kind() == reflect.pointer {
+			star = "*"
+			// NOTE: The following line should be rt = pt.Elem() to implement
+			// what the comment above claims, but fixing it would break compatibility
+			// with existing gobs.
+			//
+			// Given package p imported as "full/p" with these definitions:
+			//     package p
+			//     type T1 struct { ... }
+			// this table shows the intended and actual strings used by gob to
+			// name the types:
+			//
+			// Type      Correct string     Actual string
+			//
+			// T1        full/p.T1          full/p.T1
+			// *T1       *full/p.T1         *p.T1
+			//
+			// The missing full path cannot be fixed without breaking existing gob decoders.
+			rt = pt
+		}
+	}
+	if rt.name() != "" {
+		if rt.pkgPath() == "" {
+			name = star + rt.name()
+		} else {
+			name = star + rt.pkgPath() + "." + rt.name()
+		}
+	}
+
+	registerName(name, value)
+}
+
+fn registerBasics() {
+	register(int(0))
+	register(int8(0))
+	register(int16(0))
+	register(int32(0))
+	register(int64(0))
+	register(uint(0))
+	register(uint8(0))
+	register(uint16(0))
+	register(uint32(0))
+	register(uint64(0))
+	register(float32(0))
+	register(float64(0))
+	register(sys.Uintptr(0))
+	register(false)
+	register("")
+	register([]byte(nil))
+	register([]int(nil))
+	register([]int8(nil))
+	register([]int16(nil))
+	register([]int32(nil))
+	register([]int64(nil))
+	register([]uint(nil))
+	register([]uint8(nil))
+	register([]uint16(nil))
+	register([]uint32(nil))
+	register([]uint64(nil))
+	register([]float32(nil))
+	register([]float64(nil))
+	register([]sys.Uintptr(nil))
+	register([]bool(nil))
+	for _, v := range sys.complexSamples() {
+		register(v)
+	}
+	register([]string(nil))
+}
+
+fn init() {
+	typeInfoMap.store(typeInfoMapInit)
+	typeInfoMapInit = nil
+}

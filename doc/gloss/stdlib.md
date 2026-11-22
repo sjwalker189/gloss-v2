@@ -211,6 +211,7 @@ Ports go bottom up, each wave using only the ones before it.
 | `log/slog`, `log/slog/internal`, `log/slog/internal/buffer` | done: as Go's; the text and JSON handlers write what Go's do |
 | `encoding/xml` | done: as Go's; marshals, unmarshals and tokenizes like Go's |
 | `encoding/asn1` | done: as Go's; DER identical to Go's (for Gloss's `ObjectIdentifier`, `BitString` and `big.Int`) |
+| `encoding/gob` | done: as Go's; the same streams as Go's both ways; complex values go through `gloss/sys` (`misc/gloss/stdport/pre/encoding_gob.py`, checked by Go's gob tests) |
 | `math/big` | done: as Go's; the same results as Go's on differential tests; the vector arithmetic Go makes reachable by linkname (`addVV`, `subVV`, `shlVU`, `mulAddVWW`, `addMulVVW`) is Go's assembly through `gloss/sys`, the rest (`rshVU`, general `addMulVVWW`) pure Gloss: 1.14x Go (`exp` 1.23x) |
 
 `glosstool port` picks Go's portable files, as for `mips64le` (a

@@ -29,10 +29,14 @@ import (
 // (recover still runs in the deferred function, as it must.) A handler is
 // rewritten only if all its uses are such deferred calls. Like
 // expandFallthrough, it works on the Go source before type-checking.
-func expandRecover(name string, src []byte) ([]byte, error) {
-	f, err := syntax.Parse(syntax.NewFileBase(name), bytes.NewReader(src), nil, nil, 0)
-	if err != nil {
-		return nil, err
+func expandRecover(names []string, srcs [][]byte) ([][]byte, error) {
+	var files []*syntax.File
+	for i, name := range names {
+		f, err := syntax.Parse(syntax.NewFileBase(name), bytes.NewReader(srcs[i]), nil, nil, 0)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, f)
 	}
 	// The handlers: functions and methods with one pointer parameter
 	// whose body starts with v := recover().
@@ -40,38 +44,47 @@ func expandRecover(name string, src []byte) ([]byte, error) {
 		decl  *syntax.FuncDecl
 		param *syntax.Field
 		elem  syntax.Expr
+		recv  *syntax.AssignStmt // v := recover()
+		file  int
 	}
 	handlers := map[string]*handler{}
-	for _, d := range f.DeclList {
-		fd, ok := d.(*syntax.FuncDecl)
-		if !ok || fd.Body == nil || len(fd.Type.ParamList) != 1 || fd.Type.ResultList != nil || len(fd.Body.List) == 0 {
-			continue
+	for fi, f := range files {
+		for _, d := range f.DeclList {
+			fd, ok := d.(*syntax.FuncDecl)
+			if !ok || fd.Body == nil || len(fd.Type.ParamList) != 1 || fd.Type.ResultList != nil || len(fd.Body.List) == 0 {
+				continue
+			}
+			star, ok := fd.Type.ParamList[0].Type.(*syntax.Operation)
+			if !ok || star.Op != syntax.Mul || star.Y != nil || fd.Type.ParamList[0].Name == nil {
+				continue
+			}
+			first := fd.Body.List[0]
+			if is, ok := first.(*syntax.IfStmt); ok && is.Init != nil {
+				first = is.Init // if e := recover(); e != nil { ... }
+			}
+			as, ok := first.(*syntax.AssignStmt)
+			if !ok || as.Op != syntax.Def {
+				continue
+			}
+			call, ok := as.Rhs.(*syntax.CallExpr)
+			if fn, isName := call.Fun.(*syntax.Name); !ok || !isName || fn.Value != "recover" || len(call.ArgList) != 0 {
+				continue
+			}
+			if _, ok := as.Lhs.(*syntax.Name); !ok {
+				continue
+			}
+			handlers[fd.Name.Value] = &handler{fd, fd.Type.ParamList[0], star.X, as, fi}
 		}
-		star, ok := fd.Type.ParamList[0].Type.(*syntax.Operation)
-		if !ok || star.Op != syntax.Mul || star.Y != nil || fd.Type.ParamList[0].Name == nil {
-			continue
-		}
-		as, ok := fd.Body.List[0].(*syntax.AssignStmt)
-		if !ok || as.Op != syntax.Def {
-			continue
-		}
-		call, ok := as.Rhs.(*syntax.CallExpr)
-		if fn, isName := call.Fun.(*syntax.Name); !ok || !isName || fn.Value != "recover" || len(call.ArgList) != 0 {
-			continue
-		}
-		if _, ok := as.Lhs.(*syntax.Name); !ok {
-			continue
-		}
-		handlers[fd.Name.Value] = &handler{fd, fd.Type.ParamList[0], star.X}
 	}
 	if len(handlers) == 0 {
-		return src, nil
+		return srcs, nil
 	}
 	// The deferred calls, and the handlers used otherwise.
 	type site struct {
 		stmt *syntax.CallStmt
 		h    *handler
 		arg  syntax.Expr // the x of &x
+		file int
 	}
 	var sites []site
 	bad := map[string]bool{}
@@ -88,48 +101,55 @@ func expandRecover(name string, src []byte) ([]byte, error) {
 	for _, h := range handlers {
 		inDefer[h.decl.Name] = true
 	}
-	syntax.Inspect(f, func(n syntax.Node) bool {
-		if cs, ok := n.(*syntax.CallStmt); ok && cs.Tok == syntax.Defer {
-			call, _ := cs.Call.(*syntax.CallExpr)
-			if call == nil {
-				return true
-			}
-			if h := handlers[handlerName(call.Fun)]; h != nil && len(call.ArgList) == 1 {
-				if a, ok := call.ArgList[0].(*syntax.Operation); ok && a.Op == syntax.And && a.Y == nil {
-					if _, ok := a.X.(*syntax.Name); ok {
-						sites = append(sites, site{cs, h, a.X})
-						inDefer[call.Fun] = true
-						if sel, ok := call.Fun.(*syntax.SelectorExpr); ok {
-							inDefer[sel.Sel] = true
+	for fi, f := range files {
+		syntax.Inspect(f, func(n syntax.Node) bool {
+			if cs, ok := n.(*syntax.CallStmt); ok && cs.Tok == syntax.Defer {
+				call, _ := cs.Call.(*syntax.CallExpr)
+				if call == nil {
+					return true
+				}
+				if h := handlers[handlerName(call.Fun)]; h != nil && len(call.ArgList) == 1 {
+					if a, ok := call.ArgList[0].(*syntax.Operation); ok && a.Op == syntax.And && a.Y == nil {
+						switch a.X.(type) {
+						case *syntax.Name, *syntax.SelectorExpr: // &err, &dec.err
+							sites = append(sites, site{cs, h, a.X, fi})
+							inDefer[call.Fun] = true
+							if sel, ok := call.Fun.(*syntax.SelectorExpr); ok {
+								inDefer[sel.Sel] = true
+							}
+							return true
 						}
-						return true
 					}
 				}
 			}
-		}
-		switch n := n.(type) {
-		case *syntax.Name:
-			// (A method handler is used through a selector: a name
-			// recover is the builtin.)
-			if h := handlers[n.Value]; h != nil && h.decl.Recv == nil && !inDefer[n] {
-				bad[n.Value] = true
+			switch n := n.(type) {
+			case *syntax.Name:
+				// (A method handler is used through a selector: a name
+				// recover is the builtin.)
+				if h := handlers[n.Value]; h != nil && h.decl.Recv == nil && !inDefer[n] {
+					bad[n.Value] = true
+				}
+			case *syntax.SelectorExpr:
+				if h := handlers[n.Sel.Value]; h != nil && h.decl.Recv != nil && !inDefer[n] {
+					bad[n.Sel.Value] = true
+				}
+				if inDefer[n] {
+					return false
+				}
 			}
-		case *syntax.SelectorExpr:
-			if h := handlers[n.Sel.Value]; h != nil && h.decl.Recv != nil && !inDefer[n] {
-				bad[n.Sel.Value] = true
-			}
-			if inDefer[n] {
-				return false
-			}
-		}
-		return true
-	})
-	x := newFixer(src)
+			return true
+		})
+	}
+	xs := make([]*fixer, len(files))
+	for i := range files {
+		xs[i] = newFixer(srcs[i])
+	}
 	done := map[*handler]bool{}
 	for _, s := range sites {
 		if bad[s.h.decl.Name.Value] {
 			continue
 		}
+		x := xs[s.file]
 		v := x.text(s.arg)
 		o, e := x.off(syntax.StartPos(s.stmt.Call)), x.end(s.stmt.Call)
 		x.replace(o, e, fmt.Sprintf("func() { %s = %s(recover(), %s) }()", v, x.text(s.stmt.Call.(*syntax.CallExpr).Fun), v))
@@ -137,19 +157,25 @@ func expandRecover(name string, src []byte) ([]byte, error) {
 			continue
 		}
 		done[s.h] = true
+		x, src := xs[s.h.file], srcs[s.h.file]
 		fd, param := s.h.decl, s.h.param
 		pname := param.Name.Value
 		// The parameters and the result.
 		po, pe := x.off(syntax.StartPos(param.Name)), x.end(param.Type)
-		recv := fd.Body.List[0].(*syntax.AssignStmt)
+		recv := s.h.recv
 		ev := recv.Lhs.(*syntax.Name).Value
 		elem := x.text(s.h.elem)
 		x.replace(po, pe, ev+" any, "+pname+" "+elem)
 		rp := pe + bytes.IndexByte(src[pe:], ')')
 		x.replace(rp+1, rp+1, " "+elem)
-		// Drop v := recover().
+		// Drop v := recover() (and its ; in an if).
 		ro := x.off(syntax.StartPos(recv.Lhs))
-		x.replace(ro, x.lineEnd(ro), "")
+		if is, ok := fd.Body.List[0].(*syntax.IfStmt); ok && is.Init == syntax.SimpleStmt(recv) {
+			semi := ro + bytes.IndexByte(src[ro:], ';')
+			x.replace(ro, semi+1, "")
+		} else {
+			x.replace(ro, x.lineEnd(ro), "")
+		}
 		// *p is p; return is return p.
 		syntax.Inspect(fd.Body, func(n syntax.Node) bool {
 			switch n := n.(type) {
@@ -173,14 +199,20 @@ func expandRecover(name string, src []byte) ([]byte, error) {
 		rb := x.off(fd.Body.Rbrace)
 		x.replace(rb, rb, "\treturn "+pname+"\n")
 	}
-	out, err := x.apply()
-	if err != nil {
-		return nil, err
+	outs := make([][]byte, len(files))
+	for i, x := range xs {
+		out, err := x.apply()
+		if err != nil {
+			return nil, err
+		}
+		if len(x.edits) > 0 {
+			if formatted, err := format.Source(out); err == nil {
+				out = formatted
+			} else if os.Getenv("GLOSSPORTDEBUG") != "" {
+				fmt.Fprintf(os.Stderr, "---- %s after expandRecover (%v):\n%s", names[i], err, out)
+			}
+		}
+		outs[i] = out
 	}
-	if formatted, err := format.Source(out); err == nil {
-		out = formatted
-	} else if os.Getenv("GLOSSPORTDEBUG") != "" {
-		fmt.Fprintf(os.Stderr, "---- %s after expandRecover (%v):\n%s", name, err, out)
-	}
-	return out, nil
+	return outs, nil
 }
