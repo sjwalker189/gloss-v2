@@ -135,6 +135,11 @@ func (check *Checker) interfaceType(ityp *Interface, iface *syntax.InterfaceType
 
 		// We have a method with name f.Name.
 		name := f.Name.Value
+		if check.pubFields {
+			// Gloss: the methods of a pub interface are exported, so
+			// that pub methods (and Go's) implement it.
+			name = syntax.ExportedName(name)
+		}
 		if name == "_" {
 			check.error(f.Name, BlankIfaceMethod, "methods must have a unique non-blank name")
 			continue // ignore

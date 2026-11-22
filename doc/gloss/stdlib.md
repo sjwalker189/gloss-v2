@@ -108,7 +108,8 @@ Ports go bottom up, each wave using only the ones before it.
 | `unicode` | done: API as Go's (`unicode.is(t, r)`, plus `t.contains(r)`), without the deprecated `isOneOf`; `RangeTable`s are statically initialized `Ref`s; tables and every rune identical to Go; 1.00x Go; compiles in 49 ms (Go 41 ms) |
 | `cmp` | done: as Go's, without `uintptr` in `Ordered` |
 | `unicode/utf16` | done: `runeLen` returns `Option[int]`; identical to Go |
-| `strings`, `bytes`, `errors` | to do (wave 1) |
+| `errors` | done: `new`, `is`, `join` as Go's; `as[E](err) Option[E]` replaces `As` and `AsType`; `unwrap` returns `Option[error]`; comparability check through `gloss/sys` |
+| `strings`, `bytes` | to do (wave 1) |
 
 `glosstool port -goarch mips64` picks Go's portable files. What it can't
 translate it lists: `goto` and `fallthrough`, `&x` other than of a
