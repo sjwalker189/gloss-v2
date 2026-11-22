@@ -123,6 +123,7 @@ type porter struct {
 
 	renamed  map[types2.Object]string // objects whose names change
 	pub      map[string]bool          // new names of pub package-level objects
+	pubMeths map[string]bool          // "T.m" of pub methods, by new names
 	keepRefs map[types2.Object]bool   // objects whose uses keep the Go name
 	copies   map[types2.Object]string // changed parameters -> their local copies
 	late     []edit                   // closing insertions, after the others at the same offset
@@ -135,7 +136,7 @@ type porter struct {
 }
 
 func newPorter(dir string, names []string) (*porter, error) {
-	p := &porter{renamed: map[types2.Object]string{}, pub: map[string]bool{}, keepRefs: map[types2.Object]bool{}, copies: map[types2.Object]string{}, handled: map[syntax.Node]bool{}}
+	p := &porter{renamed: map[types2.Object]string{}, pub: map[string]bool{}, pubMeths: map[string]bool{}, keepRefs: map[types2.Object]bool{}, copies: map[types2.Object]string{}, handled: map[syntax.Node]bool{}}
 	var files []*syntax.File
 	for _, name := range names {
 		src, err := os.ReadFile(filepath.Join(dir, name))
@@ -146,9 +147,19 @@ func newPorter(dir string, names []string) (*porter, error) {
 		if err != nil {
 			return nil, err
 		}
-		f, err := syntax.Parse(syntax.NewFileBase(name), bytes.NewReader(src), nil, nil, syntax.CheckBranches)
+		src, err = expandGoto(name, src)
 		if err != nil {
 			return nil, err
+		}
+		var first error
+		errh := func(err error) {
+			if first == nil {
+				first = err
+			}
+		}
+		f, _ := syntax.Parse(syntax.NewFileBase(name), bytes.NewReader(src), errh, nil, syntax.CheckBranches)
+		if first != nil {
+			return nil, first
 		}
 		p.files = append(p.files, &portFile{name, src, f})
 		files = append(files, f)
@@ -191,15 +202,8 @@ func newPorter(dir string, names []string) (*porter, error) {
 // be httpServer, which exports as HttpServer, so it stays HTTPServer). The
 // type checker maps it back (glossGoNames).
 func lowerCamel(name string) string {
-	n := 0
-	for n < len(name) && 'A' <= name[n] && name[n] <= 'Z' {
-		n++
-	}
-	if n > 1 && n < len(name) && 'a' <= name[n] && name[n] <= 'z' {
-		n--
-	}
-	c := strings.ToLower(name[:n]) + name[n:]
-	if n > 1 && syntax.ExportedName(c) != name {
+	c := plainLowerCamel(name)
+	if c != name && syntax.ExportedName(c) != name {
 		// An initialism-led name (RGBA, EOF, URLValues) keeps its Go
 		// spelling, so that pub gives it its Go name: a type with a pub
 		// method RGBA still implements Go's color.Color. Gloss code
@@ -207,6 +211,18 @@ func lowerCamel(name string) string {
 		return name
 	}
 	return c
+}
+
+// plainLowerCamel is lowerCamel without the round-trip rule.
+func plainLowerCamel(name string) string {
+	n := 0
+	for n < len(name) && 'A' <= name[n] && name[n] <= 'Z' {
+		n++
+	}
+	if n > 1 && n < len(name) && 'a' <= name[n] && name[n] <= 'z' {
+		n--
+	}
+	return strings.ToLower(name[:n]) + name[n:]
 }
 
 // glossKeywords are the names Gloss reserves beyond Go's keywords.
@@ -333,6 +349,8 @@ func stmtStart(s syntax.Stmt) syntax.Pos {
 		return syntax.StartPos(s.Lhs)
 	case *syntax.SendStmt:
 		return syntax.StartPos(s.Chan)
+	case *syntax.LabeledStmt:
+		return s.Label.Pos()
 	}
 	return syntax.StartPos(s)
 }
@@ -437,6 +455,7 @@ func (p *porter) planMethods(named *types2.Named) {
 			}
 		}
 		p.renamed[m] = c
+		p.pubMeths[p.baseName(named)+"."+c] = true
 	}
 }
 
@@ -469,11 +488,13 @@ func (p *porter) newName(n *syntax.Name, obj types2.Object) (string, bool) {
 	if obj.Pkg() == nil || obj.Pkg() == p.pkg || !obj.Exported() {
 		return "", false
 	}
+	// Another package's name is spelled lowerCamel even if initialism-led
+	// (io.eof): the checker finds EOF or Eof.
 	switch obj := obj.(type) {
 	case *types2.Func, *types2.Const:
-		return lowerCamel(obj.Name()), true
+		return plainLowerCamel(obj.Name()), true
 	case *types2.Var:
-		return lowerCamel(obj.Name()), true // a variable or field of another package
+		return plainLowerCamel(obj.Name()), true // a variable or field of another package
 	}
 	return "", false
 }
@@ -586,6 +607,7 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 			if n.Body != nil {
 				p.copyChangedParams(x, n.Recv, n.Type, n.Body)
 				p.refLocals(x, n.Body)
+				p.refVars(x, n.Body)
 			}
 		case *syntax.FuncLit:
 			p.copyChangedParams(x, nil, n.Type, n.Body)
@@ -628,6 +650,13 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 						e := x.end(n.ArgList[0])
 						x.replace(e, e, "()")
 						return true
+					}
+				}
+				if tv := p.info.Types[n.ArgList[0]]; tv.IsType() {
+					if _, array := tv.Type.(*types2.Array); array {
+						// new([N]T) is Ref[[N]T]([]).
+						x.replace(x.off(id.Pos()), x.end(n), "Ref["+p.typeText(tv.Type)+"]([])")
+						return false
 					}
 				}
 				if tv := p.info.Types[n.ArgList[0]]; !tv.IsType() {
@@ -950,6 +979,7 @@ func (p *porter) forwardMethods(x *fixer, f *portFile) {
 				pub := "" // the pub pass marks the methods of exported names pub
 				if fn.Exported() {
 					name = lowerCamel(name)
+					p.pubMeths[p.baseName(named)+"."+name] = true
 				}
 				ret := ""
 				if len(results) > 0 {
@@ -1139,6 +1169,17 @@ func (p *porter) typeText(t types2.Type) string {
 		if c, ok := p.renamed[named.Obj()]; ok {
 			return c
 		}
+	}
+	// Spell the types that hold pointers the Gloss way.
+	switch t := t.(type) {
+	case *types2.Pointer:
+		return "Ref[" + p.typeText(t.Elem()) + "]"
+	case *types2.Slice:
+		return "[]" + p.typeText(t.Elem())
+	case *types2.Array:
+		return fmt.Sprintf("[%d]%s", t.Len(), p.typeText(t.Elem()))
+	case *types2.Map:
+		return "map[" + p.typeText(t.Key()) + "]" + p.typeText(t.Elem())
 	}
 	return types2.TypeString(t, func(pkg *types2.Package) string {
 		if pkg == p.pkg {
@@ -1443,8 +1484,8 @@ func (p *porter) returnAddr(x *fixer, n *syntax.ReturnStmt) {
 	}
 	for _, r := range results {
 		a, ok := syntax.Unparen(r).(*syntax.Operation)
-		if !ok || a.Op != syntax.And || a.Y != nil {
-			continue
+		if !ok || a.Op != syntax.And || a.Y != nil || p.handled[a] {
+			continue // (refLocals made a Ref of a local already)
 		}
 		if name, ok := syntax.Unparen(a.X).(*syntax.Name); ok {
 			if v, ok := p.info.Uses[name].(*types2.Var); ok && !v.IsField() && v.Parent() != p.pkg.Scope() {
@@ -1552,6 +1593,9 @@ func (p *porter) constValues(x *fixer, d *syntax.ConstDecl) {
 func (p *porter) pubPass(name string, src []byte) ([]byte, error) {
 	f, err := parseGloss(name, src)
 	if err != nil {
+		if os.Getenv("GLOSSPORTDEBUG") != "" {
+			fmt.Fprintf(os.Stderr, "---- %s after renaming (bad):\n%s", name, src)
+		}
 		return nil, fmt.Errorf("after renaming: %v", err)
 	}
 	x := newFixer(src)
@@ -1635,16 +1679,38 @@ func (p *porter) pubPass(name string, src []byte) ([]byte, error) {
 	return x.apply()
 }
 
-func (p *porter) isPubMethod(d *syntax.FuncDecl) bool {
-	// The method's new name is lowerCamel if it was exported.
-	for obj, c := range p.renamed {
-		if c == d.Name.Value {
-			if fn, ok := obj.(*types2.Func); ok && fn.Signature().Recv() != nil {
-				return true
-			}
-		}
+// baseName returns the new name of the named type, without type
+// arguments.
+func (p *porter) baseName(named *types2.Named) string {
+	if c, ok := p.renamed[named.Obj()]; ok {
+		return c
 	}
-	return false
+	return named.Obj().Name()
+}
+
+func (p *porter) isPubMethod(d *syntax.FuncDecl) bool {
+	// Methods exported in Go (by the receiver's base type's new name).
+	t := d.Recv.Type
+	for {
+		switch e := t.(type) {
+		case *syntax.Operation: // *T
+			t = e.X
+			continue
+		case *syntax.IndexExpr: // Ref[T], T[P]
+			if n, ok := e.X.(*syntax.Name); ok && n.Value == "Ref" {
+				t = e.Index
+			} else {
+				t = e.X
+			}
+			continue
+		case *syntax.ParenExpr:
+			t = e.X
+			continue
+		}
+		break
+	}
+	n, ok := t.(*syntax.Name)
+	return ok && p.pubMeths[n.Value+"."+d.Name.Value]
 }
 
 func declGroup(d syntax.Decl) *syntax.Group {

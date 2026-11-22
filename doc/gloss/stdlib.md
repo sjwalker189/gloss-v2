@@ -175,12 +175,17 @@ Ports go bottom up, each wave using only the ones before it.
 | `net/netip` | done: as Go's; identical to Go on differential tests |
 | `net/textproto` | done: as Go's; reads the same headers as Go's |
 | `image/color`, `image/color/palette` | done: as Go's; initialism-led names keep their Go spelling (`RGBA`, `RGBToYCbCr`), so Gloss colors are Go `color.Color`s; Gloss code still writes `c.rgba()` |
+| `compress/flate` | done: as Go's; byte-identical output at every level; `huffmanBlock`'s state machine is a loop (`misc/gloss/stdport/pre/compress_flate.py`); 1.01x Go |
+| `compress/bzip2`, `index/suffixarray`, `text/scanner` | done: as Go's; identical to Go on differential tests (`suffixarray`'s generated code keeps its gotos as labeled breaks) |
 
 `glosstool port` picks Go's portable files, as for `mips64le` (a
 little-endian architecture without assembly in the standard library). What it can't
-translate it lists: `goto` and `fallthrough`, `&x` other than of a
-composite literal, `new` of unnamed types, embedding, `uintptr`. It rewrites
-`fallthrough` (copying the next case), `*p` (`p.get()`, `p.set(v)`),
-`return &x`, locals used through their address (`Ref(T())`), embedded
+translate it lists: `goto` that jumps both ways, `&x` of parameters and
+of variables it can't make `Ref`s, `new` of unnamed non-array types,
+`uintptr`. It rewrites `fallthrough` (copying the next case), `goto` (a
+labeled `switch` that a forward `goto` breaks out of, or a labeled `for`
+that a backward one continues), `*p` (`p.get()`, `p.set(v)`),
+`return &x`, locals used through their address (`Ref[T](v)`, with reads
+`x.get()` and writes `x.set(v)`), embedded
 fields (named, with promoted selections rewritten), and pointers to slice
 elements (an index, or `sys.elemRef(s, i)`).
