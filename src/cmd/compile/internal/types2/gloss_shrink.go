@@ -413,3 +413,40 @@ func pubName(pub bool, name string) string {
 	}
 	return name
 }
+
+// sharedPlace reports whether e denotes a place in shared storage, of
+// which Gloss's & makes a Ref: an element of a slice, a field of a value
+// that a Ref refers to, or an element or field of such a place. Locals
+// and parameters are not shared places: Ref(v) copies them.
+func (check *Checker) sharedPlace(e syntax.Expr) bool {
+	switch e := syntax.Unparen(e).(type) {
+	case *syntax.IndexExpr:
+		t := check.exprType(e.X)
+		if t == nil {
+			return false
+		}
+		switch u := t.Underlying().(type) {
+		case *Slice:
+			return true
+		case *Pointer:
+			_, isArray := u.base.Underlying().(*Array)
+			return isArray
+		case *Array:
+			return check.sharedPlace(e.X)
+		}
+	case *syntax.SelectorExpr:
+		t := check.exprType(e.X)
+		if t == nil {
+			return false
+		}
+		if _, ok := t.Underlying().(*Pointer); ok {
+			return true
+		}
+		if _, ok := t.Underlying().(*Struct); ok {
+			return check.sharedPlace(e.X)
+		}
+	case *syntax.Operation:
+		return e.Op == syntax.Mul && e.Y == nil // *p
+	}
+	return false
+}

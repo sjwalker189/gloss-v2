@@ -136,8 +136,8 @@ func (check *Checker) unary(x *operand, e *syntax.Operation) {
 	op := e.Op
 	switch op {
 	case syntax.And:
-		if check.shrunk() {
-			check.error(e, UnsupportedFeature, "Gloss has no pointers: use Ref(v) for a shared, mutable copy of v")
+		if check.shrunk() && !check.sharedPlace(e.X) {
+			check.error(e, UnsupportedFeature, "Gloss has no pointers to variables: use Ref(v) for a shared, mutable copy of v (& makes a Ref to a field of a Ref or an element of a slice)")
 			x.mode_ = value // continue as Ref(v), to avoid follow-on errors
 			x.typ_ = &Pointer{base: x.typ()}
 			return

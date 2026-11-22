@@ -557,7 +557,6 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 			if n.Body != nil {
 				p.copyChangedParams(x, n.Recv, n.Type, n.Body)
 				p.refLocals(x, n.Body)
-				p.elemPointers(x, n.Body)
 			}
 		case *syntax.FuncLit:
 			p.copyChangedParams(x, nil, n.Type, n.Body)
@@ -1095,121 +1094,38 @@ func (p *porter) refLocals(x *fixer, body *syntax.BlockStmt) {
 	}
 }
 
-// renamedText returns the Gloss source of e: its source with the names in
-// it renamed.
-func (p *porter) renamedText(x *fixer, e syntax.Expr) string {
-	start, end := x.off(syntax.StartPos(e)), x.end(e)
-	type rep struct {
-		off, n int
-		text   string
-	}
-	var reps []rep
-	syntax.Inspect(e, func(n syntax.Node) bool {
-		id, ok := n.(*syntax.Name)
-		if !ok {
-			return true
-		}
-		obj := p.info.Uses[id]
-		if obj == nil {
-			return true
-		}
-		if c, ok := p.copies[obj]; ok {
-			reps = append(reps, rep{x.off(id.Pos()), len(id.Value), c})
-		} else if c, ok := p.newName(id, obj); ok && !p.keepRefs[obj] {
-			reps = append(reps, rep{x.off(id.Pos()), len(id.Value), c})
-		}
-		return true
-	})
-	sort.Slice(reps, func(i, j int) bool { return reps[i].off < reps[j].off })
-	var b strings.Builder
-	pos := start
-	for _, r := range reps {
-		b.Write(x.src[pos:r.off])
-		b.WriteString(r.text)
-		pos = r.off + r.n
-	}
-	b.Write(x.src[pos:end])
-	return b.String()
-}
-
-// elemPointers rewrites a local pointer to an element of a slice or array,
-// used only to select the element's fields and methods, as an index:
-//
-//	inst := &p.inst[i]       instIdx := i
-//	inst.op = x              p.inst[instIdx].op = x
-func (p *porter) elemPointers(x *fixer, body *syntax.BlockStmt) {
-	type alias struct {
-		stmt *syntax.AssignStmt
-		name *syntax.Name
-		ix   *syntax.IndexExpr
-		uses []*syntax.Name
-		ok   bool
-	}
-	aliases := map[types2.Object]*alias{}
-	syntax.Inspect(body, func(n syntax.Node) bool {
-		as, ok := n.(*syntax.AssignStmt)
-		if !ok || as.Op != syntax.Def {
-			return true
-		}
-		name, ok := as.Lhs.(*syntax.Name)
-		if !ok {
-			return true
-		}
-		addr, ok := syntax.Unparen(as.Rhs).(*syntax.Operation)
-		if !ok || addr.Op != syntax.And || addr.Y != nil {
-			return true
-		}
-		ix, ok := syntax.Unparen(addr.X).(*syntax.IndexExpr)
-		if !ok {
-			return true
-		}
-		if t := p.info.Types[ix.X].Type; t != nil {
-			switch t.Underlying().(type) {
-			case *types2.Slice, *types2.Array:
-			default:
-				return true
-			}
-		}
-		if obj := p.info.Defs[name]; obj != nil {
-			aliases[obj] = &alias{stmt: as, name: name, ix: ix, ok: true}
-		}
-		return true
-	})
-	if len(aliases) == 0 {
-		return
-	}
-	var stack []syntax.Node
-	syntax.Inspect(body, func(n syntax.Node) bool {
-		if n == nil {
-			stack = stack[:len(stack)-1]
+// sharedPlace reports whether e denotes a place that Gloss's & can make a
+// Ref to: an element of a slice, a field of a value a pointer refers to,
+// or an element or field of such a place (types2's sharedPlace).
+func (p *porter) sharedPlace(e syntax.Expr) bool {
+	switch e := syntax.Unparen(e).(type) {
+	case *syntax.IndexExpr:
+		t := p.info.Types[e.X].Type
+		if t == nil {
 			return false
 		}
-		if id, ok := n.(*syntax.Name); ok {
-			if a := aliases[p.info.Uses[id]]; a != nil {
-				if sel, ok := stack[len(stack)-1].(*syntax.SelectorExpr); ok && sel.X == id {
-					a.uses = append(a.uses, id)
-				} else {
-					a.ok = false
-				}
-			}
+		switch u := t.Underlying().(type) {
+		case *types2.Slice:
+			return true
+		case *types2.Pointer:
+			_, isArray := u.Elem().Underlying().(*types2.Array)
+			return isArray
+		case *types2.Array:
+			return p.sharedPlace(e.X)
 		}
-		stack = append(stack, n)
-		return true
-	})
-	for _, a := range aliases {
-		if !a.ok {
-			continue
+	case *syntax.SelectorExpr:
+		s := p.info.Selections[e]
+		if s == nil || s.Kind() != types2.FieldVal {
+			return false
 		}
-		idx := a.name.Value + "Idx"
-		base := p.renamedText(x, a.ix.X)
-		p.handled[a.stmt.Rhs.(*syntax.Operation)] = true
-		x.replace(x.off(a.name.Pos()), x.off(syntax.StartPos(a.ix.Index)), idx+" := ")
-		x.replace(x.end(a.ix.Index), x.end(a.stmt.Rhs), "")
-		for _, u := range a.uses {
-			o := x.off(u.Pos())
-			x.replace(o, o+len(u.Value), base+"["+idx+"]")
+		if s.Indirect() {
+			return true
 		}
+		return p.sharedPlace(e.X)
+	case *syntax.Operation:
+		return e.Op == syntax.Mul && e.Y == nil
 	}
+	return false
 }
 
 // isDeref reports whether e is a pointer dereference *p (not a type *T).
@@ -1318,24 +1234,8 @@ func (p *porter) operation(x *fixer, n *syntax.Operation) {
 			x.replace(e, e, ".get()")
 		}
 	case n.Op == syntax.And && n.Y == nil:
-		if ix, ok := syntax.Unparen(n.X).(*syntax.IndexExpr); ok {
-			if t := p.info.Types[ix.X].Type; t != nil {
-				_, isSlice := t.Underlying().(*types2.Slice)
-				_, isArray := t.Underlying().(*types2.Array)
-				if isSlice || isArray {
-					// &s[i] is sys.elemRef(s, i)
-					start := x.off(n.Pos())
-					x.replace(start, x.off(syntax.StartPos(ix.X)), "sys.elemRef(")
-					e := x.end(ix.X)
-					if isArray {
-						x.replace(e, e, "[:]")
-					}
-					x.replace(e, x.off(syntax.StartPos(ix.Index)), ", ")
-					x.replace(x.end(ix.Index), x.end(n), ")")
-					p.needSys = true
-					return
-				}
-			}
+		if p.sharedPlace(n.X) {
+			return // Gloss's & makes a Ref to a field of a Ref or an element of a slice
 		}
 		if _, ok := syntax.Unparen(n.X).(*syntax.CompositeLit); ok {
 			start := x.off(n.Pos())
