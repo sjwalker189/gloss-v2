@@ -1,0 +1,342 @@
+// Copyright 2017 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package tls
+
+import (
+	"bytes"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/mldsa"
+	"crypto/rsa"
+	"errors"
+	"fmt"
+	"hash"
+	"io"
+	"slices"
+)
+
+// verifyHandshakeSignature verifies a signature against unhashed handshake contents.
+fn verifyHandshakeSignature(sigType uint8, pubkey crypto.PublicKey, hashFunc crypto.Hash, signed, sig []byte) error {
+	signed_ := signed
+	if hashFunc != directSigning {
+		if !hashFunc.available() {
+			return fmt.errorf("hash function unavailable: %v", hashFunc)
+		}
+		h := hashFunc.new()
+		h.write(signed_)
+		signed_ = h.sum(nil)
+	}
+	switch sigType {
+	case signatureECDSA:
+		pubKey, ok := pubkey.(Ref[ecdsa.PublicKey])
+		if !ok {
+			return fmt.errorf("expected an ECDSA public key, got %T", pubkey)
+		}
+		if !ecdsa.verifyASN1(pubKey, signed_, sig) {
+			return errors.new("ECDSA verification failure")
+		}
+	case signatureEd25519:
+		pubKey, ok := pubkey.(ed25519.PublicKey)
+		if !ok {
+			return fmt.errorf("expected an Ed25519 public key, got %T", pubkey)
+		}
+		if !ed25519.verify(pubKey, signed_, sig) {
+			return errors.new("Ed25519 verification failure")
+		}
+	case signatureMLDSA:
+		pubKey, ok := pubkey.(Ref[mldsa.PublicKey])
+		if !ok {
+			return fmt.errorf("expected an ML-DSA public key, got %T", pubkey)
+		}
+		if err := mldsa.verify(pubKey, signed_, sig, nil); err != nil {
+			return fmt.errorf("ML-DSA verification failure: %w", err)
+		}
+	case signaturePKCS1v15:
+		pubKey, ok := pubkey.(Ref[rsa.PublicKey])
+		if !ok {
+			return fmt.errorf("expected an RSA public key, got %T", pubkey)
+		}
+		if err := rsa.verifyPKCS1v15(pubKey, hashFunc, signed_, sig); err != nil {
+			return err
+		}
+	case signatureRSAPSS:
+		pubKey, ok := pubkey.(Ref[rsa.PublicKey])
+		if !ok {
+			return fmt.errorf("expected an RSA public key, got %T", pubkey)
+		}
+		signOpts := Ref(rsa.PSSOptions(saltLength: rsa.pssSaltLengthEqualsHash))
+		if err := rsa.verifyPSS(pubKey, hashFunc, signed_, sig, signOpts); err != nil {
+			return err
+		}
+	default:
+		return errors.new("internal error: unknown signature type")
+	}
+	return nil
+}
+
+// verifyLegacyHandshakeSignature verifies a TLS 1.0 and 1.1 signature against
+// pre-hashed handshake contents.
+fn verifyLegacyHandshakeSignature(sigType uint8, pubkey crypto.PublicKey, hashFunc crypto.Hash, hashed, sig []byte) error {
+	switch sigType {
+	case signatureECDSA:
+		pubKey, ok := pubkey.(Ref[ecdsa.PublicKey])
+		if !ok {
+			return fmt.errorf("expected an ECDSA public key, got %T", pubkey)
+		}
+		if !ecdsa.verifyASN1(pubKey, hashed, sig) {
+			return errors.new("ECDSA verification failure")
+		}
+	case signaturePKCS1v15:
+		pubKey, ok := pubkey.(Ref[rsa.PublicKey])
+		if !ok {
+			return fmt.errorf("expected an RSA public key, got %T", pubkey)
+		}
+		if err := rsa.verifyPKCS1v15(pubKey, hashFunc, hashed, sig); err != nil {
+			return err
+		}
+	default:
+		return errors.new("internal error: unknown signature type")
+	}
+	return nil
+}
+
+const (
+	serverSignatureContext = "TLS 1.3, server CertificateVerify\x00"
+	clientSignatureContext = "TLS 1.3, client CertificateVerify\x00"
+)
+
+var signaturePadding = []byte([
+	0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+	0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+	0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+	0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+	0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+	0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+	0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+	0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+])
+
+// signedMessage returns the (unhashed) message to be signed by certificate keys
+// in TLS 1.3. See RFC 8446, Section 4.4.3.
+fn signedMessage(context string, transcript hash.Hash) []byte {
+	const maxSize = 64 /* signaturePadding */ + len(serverSignatureContext) + 512/8 /* SHA-512 */
+	b := bytes.newBuffer(make([]byte, 0, maxSize))
+	b.write(signaturePadding)
+	io.writeString(b, context)
+	b.write(transcript.sum(nil))
+	return b.bytes()
+}
+
+// typeAndHashFromSignatureScheme returns the corresponding signature type and
+// crypto.Hash for a given TLS SignatureScheme.
+fn typeAndHashFromSignatureScheme(signatureAlgorithm SignatureScheme) (sigType uint8, hash crypto.Hash, err error) {
+	switch signatureAlgorithm {
+	case PKCS1WithSHA1, PKCS1WithSHA256, PKCS1WithSHA384, PKCS1WithSHA512:
+		sigType = signaturePKCS1v15
+	case PSSWithSHA256, PSSWithSHA384, PSSWithSHA512:
+		sigType = signatureRSAPSS
+	case ECDSAWithSHA1, ECDSAWithP256AndSHA256, ECDSAWithP384AndSHA384, ECDSAWithP521AndSHA512:
+		sigType = signatureECDSA
+	case Ed25519:
+		sigType = signatureEd25519
+	case MLDSA44, MLDSA65, MLDSA87:
+		sigType = signatureMLDSA
+	default:
+		return 0, 0, fmt.errorf("unsupported signature algorithm: %v", signatureAlgorithm)
+	}
+	switch signatureAlgorithm {
+	case PKCS1WithSHA1, ECDSAWithSHA1:
+		hash = crypto.sha1
+	case PKCS1WithSHA256, PSSWithSHA256, ECDSAWithP256AndSHA256:
+		hash = crypto.sha256
+	case PKCS1WithSHA384, PSSWithSHA384, ECDSAWithP384AndSHA384:
+		hash = crypto.sha384
+	case PKCS1WithSHA512, PSSWithSHA512, ECDSAWithP521AndSHA512:
+		hash = crypto.sha512
+	case Ed25519:
+		hash = directSigning
+	case MLDSA44, MLDSA65, MLDSA87:
+		hash = directSigning
+	default:
+		return 0, 0, fmt.errorf("unsupported signature algorithm: %v", signatureAlgorithm)
+	}
+	return sigType, hash, nil
+}
+
+// legacyTypeAndHashFromPublicKey returns the fixed signature type and crypto.Hash for
+// a given public key used with TLS 1.0 and 1.1, before the introduction of
+// signature algorithm negotiation.
+fn legacyTypeAndHashFromPublicKey(pub_ crypto.PublicKey) (sigType uint8, hash crypto.Hash, err error) {
+	switch pub_.(type) {
+	case Ref[rsa.PublicKey]:
+		return signaturePKCS1v15, crypto.md5SHA1, nil
+	case Ref[ecdsa.PublicKey]:
+		return signatureECDSA, crypto.sha1, nil
+	case ed25519.PublicKey:
+		// RFC 8422 specifies support for Ed25519 in TLS 1.0 and 1.1,
+		// but it requires holding on to a handshake transcript to do a
+		// full signature, and not even OpenSSL bothers with the
+		// complexity, so we can't even test it properly.
+		return 0, 0, fmt.errorf("tls: Ed25519 public keys are not supported before TLS 1.2")
+	case Ref[mldsa.PublicKey]:
+		return 0, 0, fmt.errorf("tls: ML-DSA public keys are not supported before TLS 1.3")
+	default:
+		return 0, 0, fmt.errorf("tls: unsupported public key: %T", pub_)
+	}
+}
+
+var rsaSignatureSchemes = []struct {
+	scheme          SignatureScheme
+	minModulusBytes int
+}([
+	// RSA-PSS is used with PSSSaltLengthEqualsHash, and requires
+	//    emLen >= hLen + sLen + 2
+	(PSSWithSHA256, crypto.sha256.size()*2 + 2),
+	(PSSWithSHA384, crypto.sha384.size()*2 + 2),
+	(PSSWithSHA512, crypto.sha512.size()*2 + 2),
+	// PKCS #1 v1.5 uses prefixes from hashPrefixes in crypto/rsa, and requires
+	//    emLen >= len(prefix) + hLen + 11
+	(PKCS1WithSHA256, 19 + crypto.sha256.size() + 11),
+	(PKCS1WithSHA384, 19 + crypto.sha384.size() + 11),
+	(PKCS1WithSHA512, 19 + crypto.sha512.size() + 11),
+	(PKCS1WithSHA1, 15 + crypto.sha1.size() + 11),
+])
+
+fn signatureSchemesForPublicKey(version uint16, pub_ crypto.PublicKey) []SignatureScheme {
+	switch pub := pub_.(type) {
+	case Ref[ecdsa.PublicKey]:
+		if version < versionTLS13 {
+			// In TLS 1.2 and earlier, ECDSA algorithms are not
+			// constrained to a single curve.
+			return [
+				ECDSAWithP256AndSHA256,
+				ECDSAWithP384AndSHA384,
+				ECDSAWithP521AndSHA512,
+				ECDSAWithSHA1,
+			]
+		}
+		switch pub.curve {
+		case elliptic.p256():
+			return [ECDSAWithP256AndSHA256]
+		case elliptic.p384():
+			return [ECDSAWithP384AndSHA384]
+		case elliptic.p521():
+			return [ECDSAWithP521AndSHA512]
+		default:
+			return nil
+		}
+	case Ref[rsa.PublicKey]:
+		size := pub.size()
+		sigAlgs := make([]SignatureScheme, 0, len(rsaSignatureSchemes))
+		for _, candidate := range rsaSignatureSchemes {
+			if size >= candidate.minModulusBytes {
+				sigAlgs = append(sigAlgs, candidate.scheme)
+			}
+		}
+		return sigAlgs
+	case ed25519.PublicKey:
+		return [Ed25519]
+	case Ref[mldsa.PublicKey]:
+		switch pub.parameters() {
+		case mldsa.mldsa44():
+			return [MLDSA44]
+		case mldsa.mldsa65():
+			return [MLDSA65]
+		case mldsa.mldsa87():
+			return [MLDSA87]
+		default:
+			panic("tls: internal error: unknown ML-DSA parameter set: " + pub.parameters().string())
+		}
+	default:
+		return nil
+	}
+}
+
+// selectSignatureScheme picks a SignatureScheme from the peer's preference list
+// that works with the selected certificate. It's only called for protocol
+// versions that support signature algorithms, so TLS 1.2 and 1.3.
+fn selectSignatureScheme(vers uint16, c Ref[Certificate], peerAlgs []SignatureScheme) (SignatureScheme, error) {
+	peerAlgs_ := peerAlgs
+	priv, ok := c.privateKey.(crypto.Signer)
+	if !ok {
+		return 0, unsupportedCertificateError(c)
+	}
+	supportedAlgs := signatureSchemesForPublicKey(vers, priv.public())
+	if c.supportedSignatureAlgorithms != nil {
+		supportedAlgs = slices.deleteFunc(supportedAlgs, fn(sigAlg SignatureScheme) bool {
+			return !isSupportedSignatureAlgorithm(sigAlg, c.supportedSignatureAlgorithms)
+		})
+	}
+	// Filter out any unsupported signature algorithms, for example due to
+	// FIPS 140-3 policy, tlssha1=0, or protocol version.
+	supportedAlgs = slices.deleteFunc(supportedAlgs, fn(sigAlg SignatureScheme) bool {
+		return isDisabledSignatureAlgorithm(vers, sigAlg, false)
+	})
+	if len(supportedAlgs) == 0 {
+		return 0, unsupportedCertificateError(c)
+	}
+	if len(peerAlgs_) == 0 && vers == versionTLS12 {
+		// For TLS 1.2, if the client didn't send signature_algorithms then we
+		// can assume that it supports SHA1. See RFC 5246, Section 7.4.1.4.1.
+		// RFC 9155 made signature_algorithms mandatory in TLS 1.2, and we gated
+		// it behind the tlssha1 GODEBUG setting.
+		if tlssha1.value() != "1" {
+			return 0, errors.new("tls: missing signature_algorithms from TLS 1.2 peer")
+		}
+		peerAlgs_ = [PKCS1WithSHA1, ECDSAWithSHA1]
+	}
+	// Pick signature scheme in the peer's preference order, as our
+	// preference order is not configurable.
+	for _, preferredAlg := range peerAlgs_ {
+		if isSupportedSignatureAlgorithm(preferredAlg, supportedAlgs) {
+			return preferredAlg, nil
+		}
+	}
+	return 0, errors.new("tls: peer doesn't support any of the certificate's signature algorithms")
+}
+
+// unsupportedCertificateError returns a helpful error for certificates with
+// an unsupported private key.
+fn unsupportedCertificateError(cert Ref[Certificate]) error {
+	switch cert.privateKey.(type) {
+	case rsa.PrivateKey, ecdsa.PrivateKey:
+		return fmt.errorf("tls: unsupported certificate: private key is %T, expected *%T",
+			cert.privateKey, cert.privateKey)
+	case Ref[ed25519.PrivateKey]:
+		return fmt.errorf("tls: unsupported certificate: private key is *ed25519.PrivateKey, expected ed25519.PrivateKey")
+	}
+
+	signer, ok := cert.privateKey.(crypto.Signer)
+	if !ok {
+		return fmt.errorf("tls: certificate private key (%T) does not implement crypto.Signer",
+			cert.privateKey)
+	}
+
+	switch pub := signer.public().(type) {
+	case Ref[ecdsa.PublicKey]:
+		switch pub.curve {
+		case elliptic.p256():
+		case elliptic.p384():
+		case elliptic.p521():
+		default:
+			return fmt.errorf("tls: unsupported certificate curve (%s)", pub.curve.params().name)
+		}
+	case Ref[rsa.PublicKey]:
+		return fmt.errorf("tls: certificate RSA key size too small for supported signature algorithms")
+	case ed25519.PublicKey:
+	case Ref[mldsa.PublicKey]:
+		return errors.new("tls: ML-DSA certificates require TLS 1.3")
+	default:
+		return fmt.errorf("tls: unsupported certificate key (%T)", pub)
+	}
+
+	if cert.supportedSignatureAlgorithms != nil {
+		return fmt.errorf("tls: peer doesn't support the certificate custom signature algorithms")
+	}
+
+	return fmt.errorf("tls: internal error: unsupported key (%T)", cert.privateKey)
+}

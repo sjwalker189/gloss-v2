@@ -3696,7 +3696,10 @@ func glossImportPath(parent *Package, path string) string {
 	if after, ok := strings.CutPrefix(path, glossGoPrefix); ok && search.IsStandardImportPath(after) {
 		return after
 	}
-	if !search.IsStandardImportPath(path) || path == "C" || path == "unsafe" || strings.HasPrefix(path, "gloss/") {
+	// The standard library's vendored golang.org/x packages are shadowed
+	// the same way, for the Gloss standard packages that use them.
+	vendored := strings.HasPrefix(path, "golang.org/x/") && strings.HasPrefix(parent.ImportPath, GlossStd+"/")
+	if !vendored && (!search.IsStandardImportPath(path) || path == "C" || path == "unsafe" || strings.HasPrefix(path, "gloss/")) {
 		return path
 	}
 	is, ok := glossStdDirs.Load(path)

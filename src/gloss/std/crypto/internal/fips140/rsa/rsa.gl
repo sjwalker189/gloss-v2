@@ -1,0 +1,449 @@
+// Copyright 2024 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package rsa
+
+import (
+	"bytes"
+	"crypto/internal/fips140"
+	"crypto/internal/fips140/bigmod"
+	"errors"
+)
+
+pub type PublicKey struct {
+	pub n Ref[bigmod.Modulus]
+	pub e int
+}
+
+// Size returns the modulus size in bytes. Raw signatures and ciphertexts
+// for or by this public key will have the same size.
+pub fn (pub_ Ref[PublicKey]) size() int {
+	return (pub_.n.bitLen() + 7) / 8
+}
+
+pub type PrivateKey struct {
+	// pub has already been checked with checkPublicKey.
+	pub_ PublicKey
+	d   Ref[bigmod.Nat]
+	// The following values are not set for deprecated multi-prime keys.
+	//
+	// Since they are always set for keys in FIPS mode, for SP 800-56B Rev. 2
+	// purposes we always use the Chinese Remainder Theorem (CRT) format.
+	p, q Ref[bigmod.Modulus] // p × q = n
+	// dP and dQ are used as exponents, so we store them as big-endian byte
+	// slices to be passed to [bigmod.Nat.Exp].
+	dP   []byte      // d mod (p - 1)
+	dQ   []byte      // d mod (q - 1)
+	qInv Ref[bigmod.Nat] // qInv = q⁻¹ mod p
+	// fipsApproved is false if this key does not comply with FIPS 186-5 or
+	// SP 800-56B Rev. 2.
+	fipsApproved bool
+}
+
+pub fn (priv Ref[PrivateKey]) publicKey() Ref[PublicKey] {
+	return &priv.pub_
+}
+
+// NewPrivateKey creates a new RSA private key from the given parameters.
+//
+// All values are in big-endian byte slice format, and may have leading zeros
+// or be shorter if leading zeroes were trimmed.
+pub fn newPrivateKey(N []byte, e int, d, P, Q []byte) (Ref[PrivateKey], error) {
+	n, err := bigmod.newModulus(N)
+	if err != nil {
+		return nil, err
+	}
+	p, err := bigmod.newModulus(P)
+	if err != nil {
+		return nil, err
+	}
+	q, err := bigmod.newModulus(Q)
+	if err != nil {
+		return nil, err
+	}
+	dN, err := bigmod.newNat().setBytes(d, n)
+	if err != nil {
+		return nil, err
+	}
+	return newPrivateKey_(n, e, dN, p, q)
+}
+
+fn newPrivateKey_(n Ref[bigmod.Modulus], e int, d Ref[bigmod.Nat], p, q Ref[bigmod.Modulus]) (Ref[PrivateKey], error) {
+	pMinusOne := p.nat().subOne(p)
+	pMinusOneMod, err := bigmod.newModulus(pMinusOne.bytes(p))
+	if err != nil {
+		return nil, err
+	}
+	dP := bigmod.newNat().mod(d, pMinusOneMod).bytes(pMinusOneMod)
+
+	qMinusOne := q.nat().subOne(q)
+	qMinusOneMod, err := bigmod.newModulus(qMinusOne.bytes(q))
+	if err != nil {
+		return nil, err
+	}
+	dQ := bigmod.newNat().mod(d, qMinusOneMod).bytes(qMinusOneMod)
+
+	// Constant-time modular inversion with prime modulus by Fermat's Little
+	// Theorem: qInv = q⁻¹ mod p = q^(p-2) mod p.
+	if p.nat().isOdd() == 0 {
+		// [bigmod.Nat.Exp] requires an odd modulus.
+		return nil, errors.new("crypto/rsa: p is even")
+	}
+	pMinusTwo := p.nat().subOne(p).subOne(p).bytes(p)
+	qInv := bigmod.newNat().mod(q.nat(), p)
+	qInv.exp(qInv, pMinusTwo, p)
+
+	pk := Ref(PrivateKey(
+		pub_: PublicKey(
+			n: n, e: e,
+		),
+		d: d, p: p, q: q,
+		dP: dP, dQ: dQ, qInv: qInv,
+	))
+	if err := checkPrivateKey(pk); err != nil {
+		return nil, err
+	}
+	return pk, nil
+}
+
+// NewPrivateKeyWithPrecomputation creates a new RSA private key from the given
+// parameters, which include precomputed CRT values.
+pub fn newPrivateKeyWithPrecomputation(N []byte, e int, d, P, Q, dP, dQ, qInv []byte) (Ref[PrivateKey], error) {
+	n, err := bigmod.newModulus(N)
+	if err != nil {
+		return nil, err
+	}
+	p, err := bigmod.newModulus(P)
+	if err != nil {
+		return nil, err
+	}
+	q, err := bigmod.newModulus(Q)
+	if err != nil {
+		return nil, err
+	}
+	dN, err := bigmod.newNat().setBytes(d, n)
+	if err != nil {
+		return nil, err
+	}
+	qInvNat, err := bigmod.newNat().setBytes(qInv, p)
+	if err != nil {
+		return nil, err
+	}
+
+	pk := Ref(PrivateKey(
+		pub_: PublicKey(
+			n: n, e: e,
+		),
+		d: dN, p: p, q: q,
+		dP: dP, dQ: dQ, qInv: qInvNat,
+	))
+	if err := checkPrivateKey(pk); err != nil {
+		return nil, err
+	}
+	return pk, nil
+}
+
+// NewPrivateKeyWithoutCRT creates a new RSA private key from the given parameters.
+//
+// This is meant for deprecated multi-prime keys, and is not FIPS 140 compliant.
+pub fn newPrivateKeyWithoutCRT(N []byte, e int, d []byte) (Ref[PrivateKey], error) {
+	n, err := bigmod.newModulus(N)
+	if err != nil {
+		return nil, err
+	}
+	dN, err := bigmod.newNat().setBytes(d, n)
+	if err != nil {
+		return nil, err
+	}
+	pk := Ref(PrivateKey(
+		pub_: PublicKey(
+			n: n, e: e,
+		),
+		d: dN,
+	))
+	if err := checkPrivateKey(pk); err != nil {
+		return nil, err
+	}
+	return pk, nil
+}
+
+// Export returns the key parameters in big-endian byte slice format.
+//
+// P, Q, dP, dQ, and qInv may be nil if the key was created with
+// NewPrivateKeyWithoutCRT.
+pub fn (priv Ref[PrivateKey]) export() (N []byte, e int, d, P, Q, dP, dQ, qInv []byte) {
+	N = priv.pub_.n.nat().bytes(priv.pub_.n)
+	e = priv.pub_.e
+	d = priv.d.bytes(priv.pub_.n)
+	if priv.dP == nil {
+		return
+	}
+	P = priv.p.nat().bytes(priv.p)
+	Q = priv.q.nat().bytes(priv.q)
+	dP = bytes.duplicate(priv.dP)
+	dQ = bytes.duplicate(priv.dQ)
+	qInv = priv.qInv.bytes(priv.p)
+	return
+}
+
+// checkPrivateKey is called by the NewPrivateKey and GenerateKey functions, and
+// is allowed to modify priv.fipsApproved.
+fn checkPrivateKey(priv Ref[PrivateKey]) error {
+	priv.fipsApproved = true
+
+	if fipsApproved, err := checkPublicKey(&priv.pub_); err != nil {
+		return err
+	} else if !fipsApproved {
+		priv.fipsApproved = false
+	}
+
+	if priv.dP == nil {
+		// Legacy and deprecated multi-prime keys.
+		priv.fipsApproved = false
+		return nil
+	}
+
+	N := priv.pub_.n
+	p := priv.p
+	q := priv.q
+
+	// FIPS 186-5, Section 5.1 requires "that p and q be of the same bit length."
+	if p.bitLen() != q.bitLen() {
+		priv.fipsApproved = false
+	}
+
+	// Check that pq ≡ 1 mod N (and that p < N and q < N).
+	pN := bigmod.newNat().expandFor(N)
+	if _, err := pN.setBytes(p.nat().bytes(p), N); err != nil {
+		return errors.new("crypto/rsa: invalid prime")
+	}
+	qN := bigmod.newNat().expandFor(N)
+	if _, err := qN.setBytes(q.nat().bytes(q), N); err != nil {
+		return errors.new("crypto/rsa: invalid prime")
+	}
+	if pN.mul(qN, N).isZero() != 1 {
+		return errors.new("crypto/rsa: p * q != n")
+	}
+
+	// Check that de ≡ 1 mod p-1, and de ≡ 1 mod q-1.
+	//
+	// This implies that e is coprime to each p-1 as e has a multiplicative
+	// inverse. Therefore e is coprime to lcm(p-1,q-1) = λ(N).
+	// It also implies that a^de ≡ a mod p as a^(p-1) ≡ 1 mod p. Thus a^de ≡ a
+	// mod n for all a coprime to n, as required.
+	//
+	// This checks dP, dQ, and e.
+	pMinus1, err := bigmod.newModulus(p.nat().subOne(p).bytes(p))
+	if err != nil {
+		return errors.new("crypto/rsa: invalid prime")
+	}
+	dP, err := bigmod.newNat().setBytes(priv.dP, pMinus1)
+	if err != nil {
+		return errors.new("crypto/rsa: invalid CRT exponent")
+	}
+	de := bigmod.newNat()
+	de.setUint(uint(priv.pub_.e)).expandFor(pMinus1)
+	de.mul(dP, pMinus1)
+	if de.isOne() != 1 {
+		return errors.new("crypto/rsa: invalid CRT exponent")
+	}
+
+	qMinus1, err := bigmod.newModulus(q.nat().subOne(q).bytes(q))
+	if err != nil {
+		return errors.new("crypto/rsa: invalid prime")
+	}
+	dQ, err := bigmod.newNat().setBytes(priv.dQ, qMinus1)
+	if err != nil {
+		return errors.new("crypto/rsa: invalid CRT exponent")
+	}
+	de.setUint(uint(priv.pub_.e)).expandFor(qMinus1)
+	de.mul(dQ, qMinus1)
+	if de.isOne() != 1 {
+		return errors.new("crypto/rsa: invalid CRT exponent")
+	}
+
+	// Check that qInv * q ≡ 1 mod p.
+	qP, err := bigmod.newNat().setOverflowingBytes(q.nat().bytes(q), p)
+	if err != nil {
+		// q >= 2^⌈log2(p)⌉
+		qP = bigmod.newNat().mod(q.nat(), p)
+	}
+	if qP.mul(priv.qInv, p).isOne() != 1 {
+		return errors.new("crypto/rsa: invalid CRT coefficient")
+	}
+
+	// Check d against dP and dQ, even though we never actually use d,
+	// to make sure the key is consistent.
+	dP1 := bigmod.newNat().mod(priv.d, pMinus1)
+	if dP1.equal(dP) != 1 {
+		return errors.new("crypto/rsa: d does not match dP")
+	}
+	dQ1 := bigmod.newNat().mod(priv.d, qMinus1)
+	if dQ1.equal(dQ) != 1 {
+		return errors.new("crypto/rsa: d does not match dQ")
+	}
+
+	// Check that |p - q| > 2^(nlen/2 - 100).
+	//
+	// If p and q are very close to each other, then N=pq can be trivially
+	// factored using Fermat's factorization method. Broken RSA implementations
+	// do generate such keys. See Hanno Böck, Fermat Factorization in the Wild,
+	// https://eprint.iacr.org/2023/026.pdf.
+	diff := bigmod.newNat()
+	if qP, err := bigmod.newNat().setBytes(q.nat().bytes(q), p); err != nil {
+		// q > p
+		pQ, err := bigmod.newNat().setBytes(p.nat().bytes(p), q)
+		if err != nil {
+			return errors.new("crypto/rsa: p == q")
+		}
+		// diff = 0 - p mod q = q - p
+		diff.expandFor(q).sub(pQ, q)
+	} else {
+		// p > q
+		// diff = 0 - q mod p = p - q
+		diff.expandFor(p).sub(qP, p)
+	}
+	// A tiny bit of leakage is acceptable because it's not adaptive, an
+	// attacker only learns the magnitude of p - q.
+	if diff.bitLenVarTime() <= N.bitLen()/2-100 {
+		return errors.new("crypto/rsa: |p - q| too small")
+	}
+
+	// Check that d > 2^(nlen/2).
+	//
+	// See section 3 of https://crypto.stanford.edu/~dabo/papers/RSA-survey.pdf
+	// for more details about attacks on small d values.
+	//
+	// Likewise, the leakage of the magnitude of d is not adaptive.
+	if priv.d.bitLenVarTime() <= N.bitLen()/2 {
+		return errors.new("crypto/rsa: d too small")
+	}
+
+	return nil
+}
+
+fn checkPublicKey(pub_ Ref[PublicKey]) (fipsApproved bool, err error) {
+	fipsApproved = true
+	if pub_.n == nil {
+		return false, errors.new("crypto/rsa: missing public modulus")
+	}
+	if pub_.n.nat().isOdd() == 0 {
+		return false, errors.new("crypto/rsa: public modulus is even")
+	}
+	// FIPS 186-5, Section 5.1: "This standard specifies the use of a modulus
+	// whose bit length is an even integer and greater than or equal to 2048
+	// bits."
+	if pub_.n.bitLen() < 2048 {
+		fipsApproved = false
+	}
+	if pub_.n.bitLen()%2 == 1 {
+		fipsApproved = false
+	}
+	if pub_.e < 2 {
+		return false, errors.new("crypto/rsa: public exponent too small or negative")
+	}
+	// e needs to be coprime with p-1 and q-1, since it must be invertible
+	// modulo λ(pq). Since p and q are prime, this means e needs to be odd.
+	if pub_.e&1 == 0 {
+		return false, errors.new("crypto/rsa: public exponent is even")
+	}
+	// FIPS 186-5, Section 5.5(e): "The exponent e shall be an odd, positive
+	// integer such that 2¹⁶ < e < 2²⁵⁶."
+	if pub_.e <= 1<<16 {
+		fipsApproved = false
+	}
+	// We require pub.E to fit into a 32-bit integer so that we
+	// do not have different behavior depending on whether
+	// int is 32 or 64 bits. See also
+	// https://www.imperialviolet.org/2012/03/16/rsae.html.
+	if pub_.e > 1<<31-1 {
+		return false, errors.new("crypto/rsa: public exponent too large")
+	}
+	return fipsApproved, nil
+}
+
+// Encrypt performs the RSA public key operation.
+pub fn encrypt(pub_ Ref[PublicKey], plaintext []byte) ([]byte, error) {
+	fips140.recordNonApproved()
+	if _, err := checkPublicKey(pub_); err != nil {
+		return nil, err
+	}
+	return encrypt_(pub_, plaintext)
+}
+
+fn encrypt_(pub_ Ref[PublicKey], plaintext []byte) ([]byte, error) {
+	m, err := bigmod.newNat().setBytes(plaintext, pub_.n)
+	if err != nil {
+		return nil, err
+	}
+	return bigmod.newNat().expShortVarTime(m, uint(pub_.e), pub_.n).bytes(pub_.n), nil
+}
+
+pub var errMessageTooLong = errors.new("crypto/rsa: message too long for RSA key size")
+pub var errDecryption = errors.new("crypto/rsa: decryption error")
+pub var errVerification = errors.new("crypto/rsa: verification error")
+
+const withCheck = true
+const noCheck = false
+
+// DecryptWithoutCheck performs the RSA private key operation.
+pub fn decryptWithoutCheck(priv Ref[PrivateKey], ciphertext []byte) ([]byte, error) {
+	fips140.recordNonApproved()
+	return decrypt(priv, ciphertext, noCheck)
+}
+
+// DecryptWithCheck performs the RSA private key operation and checks the
+// result to defend against errors in the CRT computation.
+pub fn decryptWithCheck(priv Ref[PrivateKey], ciphertext []byte) ([]byte, error) {
+	fips140.recordNonApproved()
+	return decrypt(priv, ciphertext, withCheck)
+}
+
+// decrypt performs an RSA decryption of ciphertext into out. If check is true,
+// m^e is calculated and compared with ciphertext, in order to defend against
+// errors in the CRT computation.
+fn decrypt(priv Ref[PrivateKey], ciphertext []byte, check bool) ([]byte, error) {
+	if !priv.fipsApproved {
+		fips140.recordNonApproved()
+	}
+
+	var m Ref[bigmod.Nat]
+	N, E := priv.pub_.n, priv.pub_.e
+
+	c, err := bigmod.newNat().setBytes(ciphertext, N)
+	if err != nil {
+		return nil, errDecryption
+	}
+
+	if priv.dP == nil {
+		// Legacy codepath for deprecated multi-prime keys.
+		fips140.recordNonApproved()
+		m = bigmod.newNat().exp(c, priv.d.bytes(N), N)
+
+	} else {
+		P, Q := priv.p, priv.q
+		t0 := bigmod.newNat()
+		// m = c ^ Dp mod p
+		m = bigmod.newNat().exp(t0.mod(c, P), priv.dP, P)
+		// m2 = c ^ Dq mod q
+		m2 := bigmod.newNat().exp(t0.mod(c, Q), priv.dQ, Q)
+		// m = m - m2 mod p
+		m.sub(t0.mod(m2, P), P)
+		// m = m * Qinv mod p
+		m.mul(priv.qInv, P)
+		// m = m * q mod N
+		m.expandFor(N).mul(t0.mod(Q.nat(), N), N)
+		// m = m + m2 mod N
+		m.add(m2.expandFor(N), N)
+	}
+
+	if check {
+		c1 := bigmod.newNat().expShortVarTime(m, uint(E), N)
+		if c1.equal(c) != 1 {
+			return nil, errDecryption
+		}
+	}
+
+	return m.bytes(N), nil
+}

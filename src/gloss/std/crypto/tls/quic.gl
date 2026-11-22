@@ -1,0 +1,527 @@
+// Copyright 2023 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package tls
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+)
+
+// QUICEncryptionLevel represents a QUIC encryption level used to transmit
+// handshake messages.
+pub type QUICEncryptionLevel int
+
+pub const (
+	QUICEncryptionLevelInitial QUICEncryptionLevel = 0
+	QUICEncryptionLevelEarly QUICEncryptionLevel = 1
+	QUICEncryptionLevelHandshake QUICEncryptionLevel = 2
+	QUICEncryptionLevelApplication QUICEncryptionLevel = 3
+)
+
+pub fn (l QUICEncryptionLevel) string() string {
+	switch l {
+	case QUICEncryptionLevelInitial:
+		return "Initial"
+	case QUICEncryptionLevelEarly:
+		return "Early"
+	case QUICEncryptionLevelHandshake:
+		return "Handshake"
+	case QUICEncryptionLevelApplication:
+		return "Application"
+	default:
+		return fmt.sprintf("QUICEncryptionLevel(%v)", int(l))
+	}
+}
+
+// A QUICConn represents a connection which uses a QUIC implementation as the underlying
+// transport as described in RFC 9001.
+//
+// Methods of QUICConn are not safe for concurrent use.
+pub type QUICConn struct {
+	conn Ref[Conn]
+
+	sessionTicketSent bool
+}
+
+// A QUICConfig configures a [QUICConn].
+pub type QUICConfig struct {
+	pub TLSConfig Ref[Config]
+
+	// EnableSessionEvents may be set to true to enable the
+	// [QUICStoreSession] and [QUICResumeSession] events for client connections.
+	// When this event is enabled, sessions are not automatically
+	// stored in the client session cache.
+	// The application should use [QUICConn.StoreSession] to store sessions.
+	pub enableSessionEvents bool
+
+	// ClientHelloInfoConn is the net.Conn to use for the ClientHelloInfo.Conn field.
+	pub clientHelloInfoConn net.Conn
+}
+
+// A QUICEventKind is a type of operation on a QUIC connection.
+pub type QUICEventKind int
+
+pub const (
+	// QUICNoEvent indicates that there are no events available.
+	QUICNoEvent QUICEventKind = 0
+
+	// QUICSetReadSecret and QUICSetWriteSecret provide the read and write
+	// secrets for a given encryption level.
+	// QUICEvent.Level, QUICEvent.Data, and QUICEvent.Suite are set.
+	//
+	// Secrets for the Initial encryption level are derived from the initial
+	// destination connection ID, and are not provided by the QUICConn.
+	QUICSetReadSecret QUICEventKind = 1
+	QUICSetWriteSecret QUICEventKind = 2
+
+	// QUICWriteData provides data to send to the peer in CRYPTO frames.
+	// QUICEvent.Data is set.
+	QUICWriteData QUICEventKind = 3
+
+	// QUICTransportParameters provides the peer's QUIC transport parameters.
+	// QUICEvent.Data is set.
+	QUICTransportParameters QUICEventKind = 4
+
+	// QUICTransportParametersRequired indicates that the caller must provide
+	// QUIC transport parameters to send to the peer. The caller should set
+	// the transport parameters with QUICConn.SetTransportParameters and call
+	// QUICConn.NextEvent again.
+	//
+	// If transport parameters are set before calling QUICConn.Start, the
+	// connection will never generate a QUICTransportParametersRequired event.
+	QUICTransportParametersRequired QUICEventKind = 5
+
+	// QUICRejectedEarlyData indicates that the server rejected 0-RTT data even
+	// if we offered it. It's returned before QUICEncryptionLevelApplication
+	// keys are returned.
+	// This event only occurs on client connections.
+	QUICRejectedEarlyData QUICEventKind = 6
+
+	// QUICHandshakeDone indicates that the TLS handshake has completed.
+	QUICHandshakeDone QUICEventKind = 7
+
+	// QUICResumeSession indicates that a client is attempting to resume a previous session.
+	// [QUICEvent.SessionState] is set.
+	//
+	// For client connections, this event occurs when the session ticket is selected.
+	// For server connections, this event occurs when receiving the client's session ticket.
+	//
+	// The application may set [QUICEvent.SessionState.EarlyData] to false before the
+	// next call to [QUICConn.NextEvent] to decline 0-RTT even if the session supports it.
+	QUICResumeSession QUICEventKind = 8
+
+	// QUICStoreSession indicates that the server has provided state permitting
+	// the client to resume the session.
+	// [QUICEvent.SessionState] is set.
+	// The application should use [QUICConn.StoreSession] session to store the [SessionState].
+	// The application may modify the [SessionState] before storing it.
+	// This event only occurs on client connections.
+	QUICStoreSession QUICEventKind = 9
+
+	// QUICErrorEvent indicates that a fatal error has occurred.
+	// The handshake cannot proceed and the connection must be closed.
+	// QUICEvent.Err is set.
+	QUICErrorEvent QUICEventKind = 10
+)
+
+// A QUICEvent is an event occurring on a QUIC connection.
+//
+// The type of event is specified by the Kind field.
+// The contents of the other fields are kind-specific.
+pub type QUICEvent struct {
+	pub kind QUICEventKind
+
+	// Set for QUICSetReadSecret, QUICSetWriteSecret, and QUICWriteData.
+	pub level QUICEncryptionLevel
+
+	// Set for QUICTransportParameters, QUICSetReadSecret, QUICSetWriteSecret, and QUICWriteData.
+	// The contents are owned by crypto/tls, and are valid until the next NextEvent call.
+	pub data []byte
+
+	// Set for QUICSetReadSecret and QUICSetWriteSecret.
+	pub suite uint16
+
+	// Set for QUICResumeSession and QUICStoreSession.
+	pub sessionState Ref[SessionState]
+
+	// Set for QUICErrorEvent.
+	// The error will wrap AlertError.
+	pub err error
+}
+
+type QuicState struct {
+	events    []QUICEvent
+	nextEvent int
+
+	// eventArr is a statically allocated event array, large enough to handle
+	// the usual maximum number of events resulting from a single call: transport
+	// parameters, Initial data, Early read secret, Handshake write and read
+	// secrets, Handshake data, Application write secret, Application data.
+	eventArr [8]QUICEvent
+
+	started  bool
+	signalc  chan struct{}   // handshake data is available to be read
+	blockedc chan struct{}   // handshake is waiting for data, closed when done
+	ctx      context.Context // handshake context
+	cancel   context.CancelFunc
+
+	waitingForDrain bool
+	errorReturned   bool
+
+	// readbuf is shared between HandleData and the handshake goroutine.
+	// HandshakeCryptoData passes ownership to the handshake goroutine by
+	// reading from signalc, and reclaims ownership by reading from blockedc.
+	readbuf []byte
+
+	transportParams []byte // to send to the peer
+
+	enableSessionEvents bool
+	clientHelloInfoConn net.Conn
+}
+
+// QUICClient returns a new TLS client side connection using QUICTransport as the
+// underlying transport. The config cannot be nil.
+pub fn QUICClient(config Ref[QUICConfig]) Ref[QUICConn] {
+	return newQUICConn(client(nil, config.TLSConfig), config)
+}
+
+// QUICServer returns a new TLS server side connection using QUICTransport as the
+// underlying transport. The config cannot be nil.
+pub fn QUICServer(config Ref[QUICConfig]) Ref[QUICConn] {
+	return newQUICConn(server(nil, config.TLSConfig), config)
+}
+
+fn newQUICConn(conn Ref[Conn], config Ref[QUICConfig]) Ref[QUICConn] {
+	conn.quic = Ref(QuicState(
+		signalc:             make(chan struct{}),
+		blockedc:            make(chan struct{}),
+		enableSessionEvents: config.enableSessionEvents,
+		clientHelloInfoConn: config.clientHelloInfoConn,
+	))
+	conn.quic.events = conn.quic.eventArr[:0]
+	return Ref(QUICConn(
+		conn: conn,
+	))
+}
+
+// Start starts the client or server handshake protocol.
+// It may produce connection events, which may be read with [QUICConn.NextEvent].
+//
+// Start must be called at most once.
+pub fn (q Ref[QUICConn]) start(ctx context.Context) error {
+	if q.conn.quic.started {
+		return quicError(errors.new("tls: Start called more than once"))
+	}
+	q.conn.quic.started = true
+	go q.conn.handshakeContext(ctx)
+	if _, ok := <-q.conn.quic.blockedc; !ok {
+		return q.conn.handshakeErr
+	}
+	return nil
+}
+
+// NextEvent returns the next event occurring on the connection.
+// It returns an event with a Kind of [QUICNoEvent] when no events are available.
+pub fn (q Ref[QUICConn]) nextEvent() QUICEvent {
+	qs := q.conn.quic
+	if last := qs.nextEvent - 1; last >= 0 && len(qs.events[last].data) > 0 {
+		// Write over some of the previous event's data,
+		// to catch callers erroneously retaining it.
+		qs.events[last].data[0] = 0
+	}
+	if qs.nextEvent >= len(qs.events) && qs.waitingForDrain {
+		qs.waitingForDrain = false
+		<-qs.signalc
+		<-qs.blockedc
+	}
+	if err := q.conn.handshakeErr; err != nil {
+		if qs.errorReturned {
+			return QUICEvent(kind: QUICNoEvent)
+		}
+		qs.errorReturned = true
+		qs.events = nil
+		qs.nextEvent = 0
+		return QUICEvent(kind: QUICErrorEvent, err: q.conn.handshakeErr)
+	}
+	if qs.nextEvent >= len(qs.events) {
+		qs.events = qs.events[:0]
+		qs.nextEvent = 0
+		return QUICEvent(kind: QUICNoEvent)
+	}
+	e := qs.events[qs.nextEvent]
+	qs.events[qs.nextEvent] = QUICEvent() // zero out references to data
+	qs.nextEvent++
+	return e
+}
+
+// Close closes the connection and stops any in-progress handshake.
+pub fn (q Ref[QUICConn]) close() error {
+	if q.conn.quic.ctx == nil {
+		return nil // never started
+	}
+	q.conn.quic.cancel()
+	<-q.conn.quic.signalc
+	for range q.conn.quic.blockedc {
+		// Wait for the handshake goroutine to return.
+	}
+	return q.conn.handshakeErr
+}
+
+// HandleData handles handshake bytes received from the peer.
+// It may produce connection events, which may be read with [QUICConn.NextEvent].
+pub fn (q Ref[QUICConn]) handleData(level QUICEncryptionLevel, data []byte) error {
+	c := q.conn
+	if c.in.level != level {
+		return quicError(c.in.setErrorLocked(errors.new("tls: handshake data received at wrong level")))
+	}
+	c.quic.readbuf = data
+	<-c.quic.signalc
+	_, ok := <-c.quic.blockedc
+	if ok {
+		// The handshake goroutine is waiting for more data.
+		return nil
+	}
+	// The handshake goroutine has exited.
+	c.handshakeMutex.lock()
+	defer c.handshakeMutex.unlock()
+	c.hand.write(c.quic.readbuf)
+	c.quic.readbuf = nil
+	for q.conn.hand.len() >= 4 && q.conn.handshakeErr == nil {
+		b := q.conn.hand.bytes()
+		n := int(b[1])<<16 | int(b[2])<<8 | int(b[3])
+		if n > maxHandshake {
+			q.conn.handshakeErr = fmt.errorf("tls: handshake message of length %d bytes exceeds maximum of %d bytes", n, maxHandshake)
+			break
+		}
+		if len(b) < 4+n {
+			return nil
+		}
+		if err := q.conn.handlePostHandshakeMessage(); err != nil {
+			q.conn.handshakeErr = err
+		}
+	}
+	if q.conn.handshakeErr != nil {
+		return quicError(q.conn.handshakeErr)
+	}
+	return nil
+}
+
+pub type QUICSessionTicketOptions struct {
+	// EarlyData specifies whether the ticket may be used for 0-RTT.
+	pub earlyData bool
+	pub extra     [][]byte
+}
+
+// SendSessionTicket sends a session ticket to the client.
+// It produces connection events, which may be read with [QUICConn.NextEvent].
+// Currently, it can only be called once.
+pub fn (q Ref[QUICConn]) sendSessionTicket(opts QUICSessionTicketOptions) error {
+	c := q.conn
+	if c.config.sessionTicketsDisabled {
+		return nil
+	}
+	if !c.isHandshakeComplete.load() {
+		return quicError(errors.new("tls: SendSessionTicket called before handshake completed"))
+	}
+	if c.isClient {
+		return quicError(errors.new("tls: SendSessionTicket called on the client"))
+	}
+	if q.sessionTicketSent {
+		return quicError(errors.new("tls: SendSessionTicket called multiple times"))
+	}
+	q.sessionTicketSent = true
+	return quicError(c.sendSessionTicket(opts.earlyData, opts.extra))
+}
+
+// StoreSession stores a session previously received in a QUICStoreSession event
+// in the ClientSessionCache.
+// The application may process additional events or modify the SessionState
+// before storing the session.
+pub fn (q Ref[QUICConn]) storeSession(session Ref[SessionState]) error {
+	c := q.conn
+	if !c.isClient {
+		return quicError(errors.new("tls: StoreSessionTicket called on the server"))
+	}
+	cacheKey := c.clientSessionCacheKey()
+	if cacheKey == "" {
+		return nil
+	}
+	cs := Ref(ClientSessionState(session: session))
+	c.config.clientSessionCache.put(cacheKey, cs)
+	return nil
+}
+
+// ConnectionState returns basic TLS details about the connection.
+pub fn (q Ref[QUICConn]) connectionState() ConnectionState {
+	return q.conn.connectionState()
+}
+
+// SetTransportParameters sets the transport parameters to send to the peer.
+//
+// Server connections may delay setting the transport parameters until after
+// receiving the client's transport parameters. See [QUICTransportParametersRequired].
+pub fn (q Ref[QUICConn]) setTransportParameters(params []byte) {
+	params_ := params
+	if params_ == nil {
+		params_ = []
+	}
+	q.conn.quic.transportParams = params_
+	if q.conn.quic.started {
+		<-q.conn.quic.signalc
+		<-q.conn.quic.blockedc
+	}
+}
+
+// quicError ensures err is an AlertError.
+// If err is not already, quicError wraps it with alertInternalError.
+fn quicError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := errorsAsType[AlertError](err); ok {
+		return err
+	}
+	a, ok := errorsAsType[Alert](err)
+	if !ok {
+		a = alertInternalError
+	}
+	// Return an error wrapping the original error and an AlertError.
+	// Truncate the text of the alert to 0 characters.
+	return fmt.errorf("%w%.0w", err, AlertError(a))
+}
+
+fn (c Ref[Conn]) quicReadHandshakeBytes(n int) error {
+	for c.hand.len() < n {
+		if err := c.quicWaitForSignal(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+fn (c Ref[Conn]) quicSetReadSecret(level QUICEncryptionLevel, suite uint16, secret []byte) error {
+	// Ensure that there are no buffered handshake messages before changing the
+	// read keys, since that can cause messages to be parsed that were encrypted
+	// using old keys which are no longer appropriate.
+	// TODO(roland): we should merge this check with the similar one in setReadTrafficSecret.
+	if c.hand.len() != 0 {
+		c.sendAlert(alertUnexpectedMessage)
+		return errors.new("tls: handshake buffer not empty before setting read traffic secret")
+	}
+	c.quic.events = append(c.quic.events, QUICEvent(
+		kind:  QUICSetReadSecret,
+		level: level,
+		suite: suite,
+		data:  secret,
+	))
+	return nil
+}
+
+fn (c Ref[Conn]) quicSetWriteSecret(level QUICEncryptionLevel, suite uint16, secret []byte) {
+	c.quic.events = append(c.quic.events, QUICEvent(
+		kind:  QUICSetWriteSecret,
+		level: level,
+		suite: suite,
+		data:  secret,
+	))
+}
+
+fn (c Ref[Conn]) quicWriteCryptoData(level QUICEncryptionLevel, data []byte) {
+	var last Ref[QUICEvent]
+	if len(c.quic.events) > 0 {
+		last = &c.quic.events[len(c.quic.events)-1]
+	}
+	if last == nil || last.kind != QUICWriteData || last.level != level {
+		c.quic.events = append(c.quic.events, QUICEvent(
+			kind:  QUICWriteData,
+			level: level,
+		))
+		last = &c.quic.events[len(c.quic.events)-1]
+	}
+	last.data = append(last.data, data...)
+}
+
+fn (c Ref[Conn]) quicResumeSession(session Ref[SessionState]) error {
+	c.quic.events = append(c.quic.events, QUICEvent(
+		kind:         QUICResumeSession,
+		sessionState: session,
+	))
+	c.quic.waitingForDrain = true
+	for c.quic.waitingForDrain {
+		if err := c.quicWaitForSignal(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+fn (c Ref[Conn]) quicStoreSession(session Ref[SessionState]) {
+	c.quic.events = append(c.quic.events, QUICEvent(
+		kind:         QUICStoreSession,
+		sessionState: session,
+	))
+}
+
+fn (c Ref[Conn]) quicSetTransportParameters(params []byte) {
+	c.quic.events = append(c.quic.events, QUICEvent(
+		kind: QUICTransportParameters,
+		data: params,
+	))
+}
+
+fn (c Ref[Conn]) quicGetTransportParameters() ([]byte, error) {
+	if c.quic.transportParams == nil {
+		c.quic.events = append(c.quic.events, QUICEvent(
+			kind: QUICTransportParametersRequired,
+		))
+	}
+	for c.quic.transportParams == nil {
+		if err := c.quicWaitForSignal(); err != nil {
+			return nil, err
+		}
+	}
+	return c.quic.transportParams, nil
+}
+
+fn (c Ref[Conn]) quicHandshakeComplete() {
+	c.quic.events = append(c.quic.events, QUICEvent(
+		kind: QUICHandshakeDone,
+	))
+}
+
+fn (c Ref[Conn]) quicRejectedEarlyData() {
+	c.quic.events = append(c.quic.events, QUICEvent(
+		kind: QUICRejectedEarlyData,
+	))
+}
+
+// quicWaitForSignal notifies the QUICConn that handshake progress is blocked,
+// and waits for a signal that the handshake should proceed.
+//
+// The handshake may become blocked waiting for handshake bytes
+// or for the user to provide transport parameters.
+fn (c Ref[Conn]) quicWaitForSignal() error {
+	// Drop the handshake mutex while blocked to allow the user
+	// to call ConnectionState before the handshake completes.
+	c.handshakeMutex.unlock()
+	defer c.handshakeMutex.lock()
+	// Send on blockedc to notify the QUICConn that the handshake is blocked.
+	// Exported methods of QUICConn wait for the handshake to become blocked
+	// before returning to the user.
+	c.quic.blockedc <- struct{}()
+	// The QUICConn reads from signalc to notify us that the handshake may
+	// be able to proceed. (The QUICConn reads, because we close signalc to
+	// indicate that the handshake has completed.)
+	c.quic.signalc <- struct{}()
+	if c.quic.ctx.err() != nil {
+		// The connection has been canceled.
+		return c.sendAlertLocked(alertCloseNotify)
+	}
+	c.hand.write(c.quic.readbuf)
+	c.quic.readbuf = nil
+	return nil
+}

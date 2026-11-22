@@ -1,0 +1,667 @@
+// Copyright 2024 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package tls
+
+import (
+	"bytes"
+	"crypto/hpke"
+	"errors"
+	"fmt"
+	"strings"
+
+	"golang.org/x/crypto/cryptobyte"
+)
+
+type EchCipher struct {
+	pub KDFID  uint16
+	pub AEADID uint16
+}
+
+type EchExtension struct {
+	pub Type uint16
+	pub data []byte
+}
+
+type EchConfig struct {
+	raw []byte
+
+	pub version uint16
+	pub length  uint16
+
+	pub configID             uint8
+	pub kemID                uint16
+	pub publicKey            []byte
+	pub symmetricCipherSuite []EchCipher
+
+	pub maxNameLength uint8
+	pub publicName    []byte
+	pub extensions    []EchExtension
+}
+
+var errMalformedECHConfigList = errors.new("tls: malformed ECHConfigList")
+
+type EchConfigErr struct {
+	field string
+}
+
+pub fn (e Ref[EchConfigErr]) error() string {
+	if e.field == "" {
+		return "tls: malformed ECHConfig"
+	}
+	return fmt.sprintf("tls: malformed ECHConfig, invalid %s field", e.field)
+}
+
+fn parseECHConfig(enc []byte) (bool, EchConfig, error) {
+	ec_ := Ref(EchConfig())
+	s := Ref[cryptobyte.String](cryptobyte.String(enc))
+	ec_.raw = enc
+	if !s.readUint16(&ec_.version) {
+		return false, EchConfig(), Ref(EchConfigErr("version"))
+	}
+	if !s.readUint16(&ec_.length) {
+		return false, EchConfig(), Ref(EchConfigErr("length"))
+	}
+	if len(ec_.raw) < int(ec_.length)+4 {
+		return false, EchConfig(), Ref(EchConfigErr("length"))
+	}
+	ec_.raw = ec_.raw[:ec_.length+4]
+	if ec_.version != extensionEncryptedClientHello {
+		s.skip(int(ec_.length))
+		return true, EchConfig(), nil
+	}
+	if !s.readUint8(&ec_.configID) {
+		return false, EchConfig(), Ref(EchConfigErr("config_id"))
+	}
+	if !s.readUint16(&ec_.kemID) {
+		return false, EchConfig(), Ref(EchConfigErr("kem_id"))
+	}
+	if !readUint16LengthPrefixed(s, &ec_.publicKey) {
+		return false, EchConfig(), Ref(EchConfigErr("public_key"))
+	}
+	cipherSuites := Ref[cryptobyte.String](cryptobyte.String())
+	if !s.readUint16LengthPrefixed(cipherSuites) {
+		return false, EchConfig(), Ref(EchConfigErr("cipher_suites"))
+	}
+	for !cipherSuites.empty() {
+		c := Ref[EchCipher](EchCipher())
+		if !cipherSuites.readUint16(&c.KDFID) {
+			return false, EchConfig(), Ref(EchConfigErr("cipher_suites kdf_id"))
+		}
+		if !cipherSuites.readUint16(&c.AEADID) {
+			return false, EchConfig(), Ref(EchConfigErr("cipher_suites aead_id"))
+		}
+		ec_.symmetricCipherSuite = append(ec_.symmetricCipherSuite, c.get())
+	}
+	if !s.readUint8(&ec_.maxNameLength) {
+		return false, EchConfig(), Ref(EchConfigErr("maximum_name_length"))
+	}
+	publicName := Ref[cryptobyte.String](cryptobyte.String())
+	if !s.readUint8LengthPrefixed(publicName) {
+		return false, EchConfig(), Ref(EchConfigErr("public_name"))
+	}
+	ec_.publicName = publicName.get()
+	extensions := Ref[cryptobyte.String](cryptobyte.String())
+	if !s.readUint16LengthPrefixed(extensions) {
+		return false, EchConfig(), Ref(EchConfigErr("extensions"))
+	}
+	for !extensions.empty() {
+		e := Ref[EchExtension](EchExtension())
+		if !extensions.readUint16(&e.Type) {
+			return false, EchConfig(), Ref(EchConfigErr("extensions type"))
+		}
+		if !extensions.readUint16LengthPrefixed((cast(Ref[cryptobyte.String])(&e.data))) {
+			return false, EchConfig(), Ref(EchConfigErr("extensions data"))
+		}
+		ec_.extensions = append(ec_.extensions, e.get())
+	}
+
+	return false, ec_.get(), nil
+}
+
+// parseECHConfigList parses a RFC 9849 ECHConfigList, returning a
+// slice of parsed ECHConfigs, in the same order they were parsed, or an error
+// if the list is malformed.
+fn parseECHConfigList(data []byte) ([]EchConfig, error) {
+	s := cryptobyte.String(data)
+	length := Ref[uint16](0)
+	if !s.readUint16(length) {
+		return nil, errMalformedECHConfigList
+	}
+	if length.get() != uint16(len(data)-2) {
+		return nil, errMalformedECHConfigList
+	}
+	var configs []EchConfig
+	for len(s) > 0 {
+		if len(s) < 4 {
+			return nil, errors.new("tls: malformed ECHConfig")
+		}
+		configLen := uint16(s[2])<<8 | uint16(s[3])
+		skip, ec, err := parseECHConfig(s)
+		if err != nil {
+			return nil, err
+		}
+		s = s[configLen+4:]
+		if !skip {
+			configs = append(configs, ec)
+		}
+	}
+	return configs, nil
+}
+
+fn pickECHConfig(list []EchConfig) (Ref[EchConfig], hpke.PublicKey, hpke.KDF, hpke.AEAD) {
+	for _, ec := range list {
+	ec_ := Ref[EchConfig](ec)
+		if !validDNSName(string(ec_.publicName)) {
+			continue
+		}
+		var unsupportedExt bool
+		for _, ext := range ec_.extensions {
+			// If high order bit is set to 1 the extension is mandatory.
+			// Since we don't support any extensions, if we see a mandatory
+			// bit, we skip the config.
+			if ext.Type&uint16(1<<15) != 0 {
+				unsupportedExt = true
+			}
+		}
+		if unsupportedExt {
+			continue
+		}
+		kem, err := hpke.newKEM(ec_.kemID)
+		if err != nil {
+			continue
+		}
+		pub_, err := kem.newPublicKey(ec_.publicKey)
+		if err != nil {
+			// This is an error in the config, but killing the connection feels
+			// excessive.
+			continue
+		}
+		for _, cs := range ec_.symmetricCipherSuite {
+			// All of the supported AEADs and KDFs are fine, rather than
+			// imposing some sort of preference here, we just pick the first
+			// valid suite.
+			kdf, err := hpke.newKDF(cs.KDFID)
+			if err != nil {
+				continue
+			}
+			// 0xFFFF is an export-only AEAD that cannot seal/open, making
+			// it an invalid choice for encrypting ClientHelloInner.
+			if cs.AEADID == 0xFFFF {
+				continue
+			}
+			aead, err := hpke.newAEAD(cs.AEADID)
+			if err != nil {
+				continue
+			}
+			return ec_, pub_, kdf, aead
+		}
+	}
+	return nil, nil, nil, nil
+}
+
+fn encodeInnerClientHello(inner Ref[ClientHelloMsg], maxNameLength int) ([]byte, error) {
+	h, err := inner.marshalMsg(true)
+	if err != nil {
+		return nil, err
+	}
+	h = h[4:] // strip four byte prefix
+
+	var paddingLen int
+	if inner.serverName != "" {
+		paddingLen = max(0, maxNameLength-len(inner.serverName))
+	} else {
+		paddingLen = maxNameLength + 9
+	}
+	paddingLen += 31 - ((len(h) + paddingLen - 1) % 32)
+
+	return append(h, make([]byte, paddingLen)...), nil
+}
+
+fn skipUint8LengthPrefixed(s Ref[cryptobyte.String]) bool {
+	skip := Ref[uint8](0)
+	if !s.readUint8(skip) {
+		return false
+	}
+	return s.skip(int(skip.get()))
+}
+
+fn skipUint16LengthPrefixed(s Ref[cryptobyte.String]) bool {
+	skip := Ref[uint16](0)
+	if !s.readUint16(skip) {
+		return false
+	}
+	return s.skip(int(skip.get()))
+}
+
+type RawExtension struct {
+	extType uint16
+	data    []byte
+}
+
+fn extractRawExtensions(hello Ref[ClientHelloMsg]) ([]RawExtension, error) {
+	s := Ref[cryptobyte.String](cryptobyte.String(hello.original))
+	if !s.skip(4+2+32) || // header, version, random
+		!skipUint8LengthPrefixed(s) || // session ID
+		!skipUint16LengthPrefixed(s) || // cipher suites
+		!skipUint8LengthPrefixed(s) { // compression methods
+		return nil, errors.new("tls: malformed outer client hello")
+	}
+	var rawExtensions []RawExtension
+	extensions := Ref[cryptobyte.String](cryptobyte.String())
+	if !s.readUint16LengthPrefixed(extensions) {
+		return nil, errors.new("tls: malformed outer client hello")
+	}
+
+	for !extensions.empty() {
+		extension := Ref[uint16](0)
+		extData := Ref[cryptobyte.String](cryptobyte.String())
+		if !extensions.readUint16(extension) ||
+			!extensions.readUint16LengthPrefixed(extData) {
+			return nil, errors.new("tls: invalid inner client hello")
+		}
+		rawExtensions = append(rawExtensions, RawExtension(extension.get(), extData.get()))
+	}
+	return rawExtensions, nil
+}
+
+fn decodeInnerClientHello(outer Ref[ClientHelloMsg], encoded []byte) (Ref[ClientHelloMsg], error) {
+	// Reconstructing the inner client hello from its encoded form is somewhat
+	// complicated. It is missing its header (message type and length), session
+	// ID, and the extensions may be compressed. Since we need to put the
+	// extensions back in the same order as they were in the raw outer hello,
+	// and since we don't store the raw extensions, or the order we parsed them
+	// in, we need to reparse the raw extensions from the outer hello in order
+	// to properly insert them into the inner hello. This _should_ result in raw
+	// bytes which match the hello as it was generated by the client.
+	innerReader := Ref[cryptobyte.String](cryptobyte.String(encoded))
+	var (
+	versionAndRandom = Ref[[]byte](nil)
+	sessionID = Ref[[]byte](nil)
+	cipherSuites = Ref[[]byte](nil)
+	compressionMethods = Ref[[]byte](nil)
+)
+	extensions := Ref[cryptobyte.String](cryptobyte.String())
+	if !innerReader.readBytes(versionAndRandom, 2+32) ||
+		!readUint8LengthPrefixed(innerReader, sessionID) ||
+		len(sessionID.get()) != 0 ||
+		!readUint16LengthPrefixed(innerReader, cipherSuites) ||
+		!readUint8LengthPrefixed(innerReader, compressionMethods) ||
+		!innerReader.readUint16LengthPrefixed(extensions) {
+		return nil, errors.new("tls: invalid inner client hello")
+	}
+
+	// The specification says we must verify that the trailing padding is all
+	// zeros. This is kind of weird for TLS messages, where we generally just
+	// throw away any trailing garbage.
+	for _, p := range innerReader.get() {
+		if p != 0 {
+			return nil, errors.new("tls: invalid inner client hello")
+		}
+	}
+
+	rawOuterExts, err := extractRawExtensions(outer)
+	if err != nil {
+		return nil, err
+	}
+
+	recon := cryptobyte.newBuilder(nil)
+	recon.addUint8(typeClientHello)
+	recon.addUint24LengthPrefixed(fn(recon Ref[cryptobyte.Builder]) {
+		recon.addBytes(versionAndRandom.get())
+		recon.addUint8LengthPrefixed(fn(recon Ref[cryptobyte.Builder]) {
+			recon.addBytes(outer.sessionId)
+		})
+		recon.addUint16LengthPrefixed(fn(recon Ref[cryptobyte.Builder]) {
+			recon.addBytes(cipherSuites.get())
+		})
+		recon.addUint8LengthPrefixed(fn(recon Ref[cryptobyte.Builder]) {
+			recon.addBytes(compressionMethods.get())
+		})
+		recon.addUint16LengthPrefixed(fn(recon Ref[cryptobyte.Builder]) {
+			for !extensions.empty() {
+				extension := Ref[uint16](0)
+				extData := Ref[cryptobyte.String](cryptobyte.String())
+				if !extensions.readUint16(extension) ||
+					!extensions.readUint16LengthPrefixed(extData) {
+					recon.setError(errors.new("tls: invalid inner client hello"))
+					return
+				}
+				if extension.get() == extensionECHOuterExtensions {
+					if !extData.readUint8LengthPrefixed(extData) {
+						recon.setError(errors.new("tls: invalid inner client hello"))
+						return
+					}
+					var i int
+					for !extData.empty() {
+						extType := Ref[uint16](0)
+						if !extData.readUint16(extType) {
+							recon.setError(errors.new("tls: invalid inner client hello"))
+							return
+						}
+						if extType.get() == extensionEncryptedClientHello {
+							recon.setError(errors.new("tls: invalid outer extensions"))
+							return
+						}
+						for ; i <= len(rawOuterExts); i++ {
+							if i == len(rawOuterExts) {
+								recon.setError(errors.new("tls: invalid outer extensions"))
+								return
+							}
+							if rawOuterExts[i].extType == extType.get() {
+								break
+							}
+						}
+						recon.addUint16(rawOuterExts[i].extType)
+						recon.addUint16LengthPrefixed(fn(recon Ref[cryptobyte.Builder]) {
+							recon.addBytes(rawOuterExts[i].data)
+						})
+					}
+				} else {
+					recon.addUint16(extension.get())
+					recon.addUint16LengthPrefixed(fn(recon Ref[cryptobyte.Builder]) {
+						recon.addBytes(extData.get())
+					})
+				}
+			}
+		})
+	})
+
+	reconBytes, err := recon.bytes()
+	if err != nil {
+		return nil, err
+	}
+	inner := Ref(ClientHelloMsg())
+	if !inner.unmarshal(reconBytes) {
+		return nil, errors.new("tls: invalid reconstructed inner client hello")
+	}
+
+	if !bytes.equal(inner.encryptedClientHello, [uint8(innerECHExt)]) {
+		return nil, errInvalidECHExt
+	}
+
+	hasTLS13 := false
+	for _, v := range inner.supportedVersions {
+		// Skip GREASE values (values of the form 0x?A0A).
+		// GREASE (Generate Random Extensions And Sustain Extensibility) is a mechanism used by
+		// browsers like Chrome to ensure TLS implementations correctly ignore unknown values.
+		// GREASE values follow a specific pattern: 0x?A0A, where ? can be any hex digit.
+		// These values should be ignored when processing supported TLS versions.
+		if v&0x0F0F == 0x0A0A && v&0xff == v>>8 {
+			continue
+		}
+
+		// Ensure at least TLS 1.3 is offered.
+		if v == versionTLS13 {
+			hasTLS13 = true
+		} else if v < versionTLS13 {
+			// Reject if any non-GREASE value is below TLS 1.3, as ECH requires TLS 1.3+.
+			return nil, errors.new("tls: client sent encrypted_client_hello extension with unsupported versions")
+		}
+	}
+
+	if !hasTLS13 {
+		return nil, errors.new("tls: client sent encrypted_client_hello extension but did not offer TLS 1.3")
+	}
+
+	return inner, nil
+}
+
+fn decryptECHPayload(context Ref[hpke.Recipient], hello, payload []byte) ([]byte, error) {
+	outerAAD := bytes.replace(hello[4:], payload, make([]byte, len(payload)), 1)
+	return context.open(outerAAD, payload)
+}
+
+fn generateOuterECHExt(id uint8, kdfID, aeadID uint16, encodedKey []byte, payload []byte) ([]byte, error) {
+	var b cryptobyte.Builder
+	b.addUint8(0) // outer
+	b.addUint16(kdfID)
+	b.addUint16(aeadID)
+	b.addUint8(id)
+	b.addUint16LengthPrefixed(fn(b Ref[cryptobyte.Builder]) { b.addBytes(encodedKey) })
+	b.addUint16LengthPrefixed(fn(b Ref[cryptobyte.Builder]) { b.addBytes(payload) })
+	return b.bytes()
+}
+
+fn computeAndUpdateOuterECHExtension(outer, inner Ref[ClientHelloMsg], ech Ref[EchClientContext], useKey bool) error {
+	var encapKey []byte
+	if useKey {
+		encapKey = ech.encapsulatedKey
+	}
+	encodedInner, err := encodeInnerClientHello(inner, int(ech.config.maxNameLength))
+	if err != nil {
+		return err
+	}
+	// NOTE: the tag lengths for all of the supported AEADs are the same (16
+	// bytes), so we have hardcoded it here. If we add support for another AEAD
+	// with a different tag length, we will need to change this.
+	encryptedLen := len(encodedInner) + 16 // AEAD tag length
+	outer.encryptedClientHello, err = generateOuterECHExt(ech.config.configID, ech.kdfID, ech.aeadID, encapKey, make([]byte, encryptedLen))
+	if err != nil {
+		return err
+	}
+	serializedOuter, err := outer.marshal()
+	if err != nil {
+		return err
+	}
+	serializedOuter = serializedOuter[4:] // strip the four byte prefix
+	encryptedInner, err := ech.hpkeContext.seal(serializedOuter, encodedInner)
+	if err != nil {
+		return err
+	}
+	outer.encryptedClientHello, err = generateOuterECHExt(ech.config.configID, ech.kdfID, ech.aeadID, encapKey, encryptedInner)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+// validDNSName is a rather rudimentary check for the validity of a DNS name.
+// This is used to check if the public_name in a ECHConfig is valid when we are
+// picking a config. This can be somewhat lax because even if we pick a
+// valid-looking name, the DNS layer will later reject it anyway.
+fn validDNSName(name string) bool {
+	if len(name) > 253 {
+		return false
+	}
+	labels := strings.split(name, ".")
+	if len(labels) <= 1 {
+		return false
+	}
+	for _, l := range labels {
+		labelLen := len(l)
+		if labelLen == 0 {
+			return false
+		}
+		for i, r := range l {
+			if r == '-' && (i == 0 || i == labelLen-1) {
+				return false
+			}
+			if (r < '0' || r > '9') && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && r != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// ECHRejectionError is the error type returned when ECH is rejected by a remote
+// server. If the server offered a ECHConfigList to use for retries, the
+// RetryConfigList field will contain this list.
+//
+// The client may treat an ECHRejectionError with an empty set of RetryConfigs
+// as a secure signal from the server.
+pub type ECHRejectionError struct {
+	pub retryConfigList []byte
+}
+
+pub fn (e Ref[ECHRejectionError]) error() string {
+	return "tls: server rejected ECH"
+}
+
+var errMalformedECHExt = errors.new("tls: malformed encrypted_client_hello extension")
+var errInvalidECHExt = errors.new("tls: client sent invalid encrypted_client_hello extension")
+
+type EchExtType uint8
+
+const (
+	innerECHExt EchExtType = 1
+	outerECHExt EchExtType = 0
+)
+
+fn parseECHExt(ext []byte) (echType EchExtType, cs EchCipher, configID uint8, encap []byte, payload []byte, err error) {
+	csR := Ref(EchCipher())
+	var configID0 uint8
+	configIDR := Ref(configID0)
+	var encap0, payload0 []byte
+	encapR, payloadR := Ref(encap0), Ref(payload0)
+	data := make([]byte, len(ext))
+	copy(data, ext)
+	s := Ref[cryptobyte.String](cryptobyte.String(data))
+	echInt := Ref[uint8](0)
+	if !s.readUint8(echInt) {
+		err = errMalformedECHExt
+		return
+	}
+	echType = EchExtType(echInt.get())
+	if echType == innerECHExt {
+		if !s.empty() {
+			err = errMalformedECHExt
+			return
+		}
+		return echType, cs, 0, nil, nil, nil
+	}
+	if echType != outerECHExt {
+		err = errInvalidECHExt
+		return
+	}
+	if !s.readUint16(&csR.KDFID) {
+		err = errMalformedECHExt
+		return
+	}
+	if !s.readUint16(&csR.AEADID) {
+		err = errMalformedECHExt
+		return
+	}
+	if !s.readUint8(configIDR) {
+		err = errMalformedECHExt
+		return
+	}
+	if !readUint16LengthPrefixed(s, encapR) {
+		err = errMalformedECHExt
+		return
+	}
+	if !readUint16LengthPrefixed(s, payloadR) {
+		err = errMalformedECHExt
+		return
+	}
+
+	// NOTE: clone encap and payload so that mutating them does not mutate the
+	// raw extension bytes.
+	return echType, csR.get(), configIDR.get(), bytes.duplicate(encapR.get()), bytes.duplicate(payloadR.get()), nil
+}
+
+fn (c Ref[Conn]) processECHClientHello(outer Ref[ClientHelloMsg], echKeys []EncryptedClientHelloKey) (Ref[ClientHelloMsg], Ref[EchServerContext], error) {
+	echType, echCiphersuite, configID, encap, payload, err := parseECHExt(outer.encryptedClientHello)
+	if err != nil {
+		if errors.Is(err, errInvalidECHExt) {
+			c.sendAlert(alertIllegalParameter)
+		} else {
+			c.sendAlert(alertDecodeError)
+		}
+
+		return nil, nil, errInvalidECHExt
+	}
+
+	if echType == innerECHExt {
+		return outer, Ref(EchServerContext(inner: true)), nil
+	}
+
+	if len(echKeys) == 0 {
+		return outer, nil, nil
+	}
+
+	for _, echKey := range echKeys {
+		skip, config, err := parseECHConfig(echKey.config)
+		if err != nil {
+			c.sendAlert(alertInternalError)
+			return nil, nil, fmt.errorf("tls: invalid EncryptedClientHelloKey Config: %s", err)
+		}
+		if skip {
+			continue
+		}
+		kem, err := hpke.newKEM(config.kemID)
+		if err != nil {
+			c.sendAlert(alertInternalError)
+			return nil, nil, fmt.errorf("tls: invalid EncryptedClientHelloKey Config KEM: %s", err)
+		}
+		echPriv, err := kem.newPrivateKey(echKey.privateKey)
+		if err != nil {
+			c.sendAlert(alertInternalError)
+			return nil, nil, fmt.errorf("tls: invalid EncryptedClientHelloKey PrivateKey: %s", err)
+		}
+		kdf, err := hpke.newKDF(echCiphersuite.KDFID)
+		if err != nil {
+			c.sendAlert(alertInternalError)
+			return nil, nil, fmt.errorf("tls: invalid EncryptedClientHelloKey Config KDF: %s", err)
+		}
+		aead, err := hpke.newAEAD(echCiphersuite.AEADID)
+		if err != nil {
+			c.sendAlert(alertInternalError)
+			return nil, nil, fmt.errorf("tls: invalid EncryptedClientHelloKey Config AEAD: %s", err)
+		}
+		info := append([]byte("tls ech\x00"), echKey.config...)
+		hpkeContext, err := hpke.newRecipient(encap, echPriv, kdf, aead, info)
+		if err != nil {
+			// attempt next trial decryption
+			continue
+		}
+
+		encodedInner, err := decryptECHPayload(hpkeContext, outer.original, payload)
+		if err != nil {
+			// attempt next trial decryption
+			continue
+		}
+
+		// NOTE: we do not enforce that the sent server_name matches the ECH
+		// configs PublicName, since this is not particularly important, and
+		// the client already had to know what it was in order to properly
+		// encrypt the payload. This is only a MAY in the spec, so we're not
+		// doing anything revolutionary.
+
+		echInner, err := decodeInnerClientHello(outer, encodedInner)
+		if err != nil {
+			c.sendAlert(alertIllegalParameter)
+			return nil, nil, errInvalidECHExt
+		}
+
+		c.echAccepted = true
+
+		return echInner, Ref(EchServerContext(
+			hpkeContext: hpkeContext,
+			configID:    configID,
+			ciphersuite: echCiphersuite,
+		)), nil
+	}
+
+	return outer, nil, nil
+}
+
+fn buildRetryConfigList(keys []EncryptedClientHelloKey) ([]byte, error) {
+	var atLeastOneRetryConfig bool
+	var retryBuilder cryptobyte.Builder
+	retryBuilder.addUint16LengthPrefixed(fn(b Ref[cryptobyte.Builder]) {
+		for _, c := range keys {
+			if !c.sendAsRetry {
+				continue
+			}
+			atLeastOneRetryConfig = true
+			b.addBytes(c.config)
+		}
+	})
+	if !atLeastOneRetryConfig {
+		return nil, nil
+	}
+	return retryBuilder.bytes()
+}

@@ -24,6 +24,8 @@ compiler or runtime needs to carry the library over.
 In a Gloss package, `import "P"` of a standard package `P` imports
 `gloss/std/P` when that exists (the Gloss version shadows Go's), and
 Go's `P` otherwise. `import "golang/P"` always imports Go's `P`.
+The standard library's vendored `golang.org/x/...` packages are shadowed
+the same way for the Gloss standard packages (`gloss/std/golang.org/x/crypto/cryptobyte`).
 `gloss/core` and `gloss/sys` are not shadowed: they import Go's packages.
 Go packages never see the Gloss versions.
 
@@ -242,7 +244,8 @@ Ports go bottom up, each wave using only the ones before it.
 | `os` | done: runtime-backed (system calls): made by `misc/gloss/stdport/facade`; `File`, `FileInfo`, `Process`, ... are Go's; the functions wrap Go's (no deprecated ones); `uintptr` file descriptors are `uint` |
 | `context`, `os/exec`, `os/signal`, `os/user`, `runtime`, `runtime/debug`, `reflect` | done: runtime-backed, made by the facade generator (Go's types, so `context.Context` and `reflect.Value` are shared with Go code; `runtime.caller` and `callers` skip the wrappers' frames); `uintptr` values are `sys.Uintptr` and `unsafe.Pointer` `sys.UnsafePointer` |
 | `testing`, `embed`, `unique`, `weak`, `plugin`, `runtime/pprof`, `runtime/trace`, `runtime/metrics` | done: runtime-backed, from the facade generator (generic types are generic aliases; functions naming unexported types, like `testing.MainStart`, are left out) |
-| `net`, `crypto` and `crypto/*` (`aes`, `cipher`, `ecdsa`, `rsa`, `sha256`, `tls`, `x509`, ...) | done: runtime-backed, from the facade generator: `net` rests on the runtime's network poller, and the crypto packages on assembly and the FIPS 140 module, constant-time code that a translation shouldn't re-derive. Their APIs speak Go's types (`*big.Int` is Go's `math/big`, `netip.Addr` Go's `net/netip`), which the facades import as `golang/...` |
+| `net` | done: runtime-backed, from the facade generator: it rests on the runtime's network poller. Its API speaks Go's types (`netip.Addr` is Go's `net/netip`), which the facade imports as `golang/...` |
+| `crypto` and `crypto/*` (`aes`, `cipher`, `ecdsa`, `rsa`, `sha256`, `tls`, `x509`, ...), with Go's `crypto/internal/...` and the vendored `golang.org/x/crypto` packages they use | done: ported from Go's portable (`purego`) code, FIPS 140 module included, so constant-time code keeps Go's structure. No assembly: hashing, AES and the curves run slower than Go's on the CPUs Go has assembly for, until the compiler has SIMD and crypto intrinsics. What they need from the machine comes from `gloss/sys` (`native.gl`): the OS random source, a monotonic clock, the platform certificate verifier of macOS and Windows (`x509PlatformVerify`), and the FIPS service indicator (one per process: Go's runtime keeps it per goroutine). Data-independent timing (`subtle.withDataIndependentTiming`) and bypassing FIPS enforcement are no-ops for now |
 | `net/http`, `net/http/httptrace`, `net/http/internal/...` (with HTTP/2) | done: as Go's, on Gloss's `net/url`, `net/textproto` and `mime/multipart`; serves and fetches like Go's, and Go's client talks to it. Its vendored `golang.org/x/net` dependencies are Go's (`httpproxy`'s URLs are converted) |
 | `net/http/httptest`, `httputil`, `cookiejar`, `cgi`, `fcgi`, `pprof`, `net/rpc`, `net/rpc/jsonrpc`, `net/smtp` | done: as Go's; identical to Go on differential tests (`httputil.dumpRequest`) and working end to end (test servers, reverse proxy, cookie jar, RPC over gob and JSON) |
 | `syscall` | not ported: its API differs per GOOS and GOARCH, and Go has frozen it (use `golang.org/x/sys`); Gloss code that imports it gets Go's |

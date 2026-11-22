@@ -1,0 +1,328 @@
+// Copyright 2024 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ed25519
+
+import (
+	"bytes"
+	"crypto/internal/fips140"
+	"crypto/internal/fips140/drbg"
+	"crypto/internal/fips140/edwards25519"
+	"crypto/internal/fips140/sha512"
+	"errors"
+	"strconv"
+)
+
+// See https://blog.mozilla.org/warner/2011/11/29/ed25519-keys/ for the
+// components of the keys and the moving parts of the algorithm.
+
+const (
+	seedSize       = 32
+	publicKeySize  = 32
+	privateKeySize = seedSize + publicKeySize
+	signatureSize  = 64
+	sha512Size     = 64
+)
+
+pub type PrivateKey struct {
+	seed_   [seedSize]byte
+	pub_    [publicKeySize]byte
+	s      edwards25519.Scalar
+	prefix [sha512Size / 2]byte
+}
+
+pub fn (priv Ref[PrivateKey]) bytes() []byte {
+	k := make([]byte, 0, privateKeySize)
+	k = append(k, priv.seed_[:]...)
+	k = append(k, priv.pub_[:]...)
+	return k
+}
+
+pub fn (priv Ref[PrivateKey]) seed() []byte {
+	seed := priv.seed_
+	return seed[:]
+}
+
+pub fn (priv Ref[PrivateKey]) publicKey() []byte {
+	pub_ := priv.pub_
+	return pub_[:]
+}
+
+pub type PublicKey struct {
+	a      edwards25519.Point
+	aBytes [32]byte
+}
+
+pub fn (pub_ Ref[PublicKey]) bytes() []byte {
+	a := pub_.aBytes
+	return a[:]
+}
+
+// GenerateKey generates a new Ed25519 private key pair.
+pub fn generateKey() (Ref[PrivateKey], error) {
+	priv := Ref(PrivateKey())
+	return generateKey_(priv)
+}
+
+fn generateKey_(priv Ref[PrivateKey]) (Ref[PrivateKey], error) {
+	fips140.recordApproved()
+	drbg.read(priv.seed_[:])
+	precomputePrivateKey(priv)
+	fipsPCT(priv)
+	return priv, nil
+}
+
+pub fn newPrivateKeyFromSeed(seed []byte) (Ref[PrivateKey], error) {
+	priv := Ref(PrivateKey())
+	return newPrivateKeyFromSeed_(priv, seed)
+}
+
+fn newPrivateKeyFromSeed_(priv Ref[PrivateKey], seed []byte) (Ref[PrivateKey], error) {
+	fips140.recordApproved()
+	if l := len(seed); l != seedSize {
+		return nil, errors.new("ed25519: bad seed length: " + strconv.itoa(l))
+	}
+	copy(priv.seed_[:], seed)
+	precomputePrivateKey(priv)
+	return priv, nil
+}
+
+fn precomputePrivateKey(priv Ref[PrivateKey]) {
+	hs := sha512.new()
+	hs.write(priv.seed_[:])
+	h := hs.sum(make([]byte, 0, sha512Size))
+
+	s, err := priv.s.setBytesWithClamping(h[:32])
+	if err != nil {
+		panic("ed25519: internal error: setting scalar failed")
+	}
+	A := (Ref(edwards25519.Point())).scalarBaseMult(s)
+	copy(priv.pub_[:], A.bytes())
+
+	copy(priv.prefix[:], h[32:])
+}
+
+pub fn newPrivateKey(priv []byte) (Ref[PrivateKey], error) {
+	p := Ref(PrivateKey())
+	return newPrivateKey_(p, priv)
+}
+
+fn newPrivateKey_(priv Ref[PrivateKey], privBytes []byte) (Ref[PrivateKey], error) {
+	fips140.recordApproved()
+	if l := len(privBytes); l != privateKeySize {
+		return nil, errors.new("ed25519: bad private key length: " + strconv.itoa(l))
+	}
+
+	copy(priv.seed_[:], privBytes[:32])
+
+	hs := sha512.new()
+	hs.write(priv.seed_[:])
+	h := hs.sum(make([]byte, 0, sha512Size))
+
+	if _, err := priv.s.setBytesWithClamping(h[:32]); err != nil {
+		panic("ed25519: internal error: setting scalar failed")
+	}
+	// Note that we are not decompressing the public key point here,
+	// because it takes > 20% of the time of a signature generation.
+	// Signing doesn't use it as a point anyway.
+	copy(priv.pub_[:], privBytes[32:])
+
+	copy(priv.prefix[:], h[32:])
+
+	return priv, nil
+}
+
+pub fn newPublicKey(pub_ []byte) (Ref[PublicKey], error) {
+	p := Ref(PublicKey())
+	return newPublicKey_(p, pub_)
+}
+
+fn newPublicKey_(pub_ Ref[PublicKey], pubBytes []byte) (Ref[PublicKey], error) {
+	if l := len(pubBytes); l != publicKeySize {
+		return nil, errors.new("ed25519: bad public key length: " + strconv.itoa(l))
+	}
+	// SetBytes checks that the point is on the curve.
+	if _, err := pub_.a.setBytes(pubBytes); err != nil {
+		return nil, errors.new("ed25519: bad public key")
+	}
+	copy(pub_.aBytes[:], pubBytes)
+	return pub_, nil
+}
+
+// Domain separation prefixes used to disambiguate Ed25519/Ed25519ph/Ed25519ctx.
+// See RFC 8032, Section 2 and Section 5.1.
+const (
+	// domPrefixPure is empty for pure Ed25519.
+	domPrefixPure = ""
+	// domPrefixPh is dom2(phflag=1) for Ed25519ph. It must be followed by the
+	// uint8-length prefixed context.
+	domPrefixPh = "SigEd25519 no Ed25519 collisions\x01"
+	// domPrefixCtx is dom2(phflag=0) for Ed25519ctx. It must be followed by the
+	// uint8-length prefixed context.
+	domPrefixCtx = "SigEd25519 no Ed25519 collisions\x00"
+)
+
+pub fn sign(priv Ref[PrivateKey], message []byte) []byte {
+	// Outline the function body so that the returned signature can be
+	// stack-allocated.
+	signature := make([]byte, signatureSize)
+	return sign_(signature, priv, message)
+}
+
+fn sign_(signature []byte, priv Ref[PrivateKey], message []byte) []byte {
+	fipsSelfTest()
+	fips140.recordApproved()
+	return signWithDom(signature, priv, message, domPrefixPure, "")
+}
+
+pub fn signPH(priv Ref[PrivateKey], message []byte, context string) ([]byte, error) {
+	// Outline the function body so that the returned signature can be
+	// stack-allocated.
+	signature := make([]byte, signatureSize)
+	return signPH_(signature, priv, message, context)
+}
+
+fn signPH_(signature []byte, priv Ref[PrivateKey], message []byte, context string) ([]byte, error) {
+	fipsSelfTest()
+	fips140.recordApproved()
+	if l := len(message); l != sha512Size {
+		return nil, errors.new("ed25519: bad Ed25519ph message hash length: " + strconv.itoa(l))
+	}
+	if l := len(context); l > 255 {
+		return nil, errors.new("ed25519: bad Ed25519ph context length: " + strconv.itoa(l))
+	}
+	return signWithDom(signature, priv, message, domPrefixPh, context), nil
+}
+
+pub fn signCtx(priv Ref[PrivateKey], message []byte, context string) ([]byte, error) {
+	// Outline the function body so that the returned signature can be
+	// stack-allocated.
+	signature := make([]byte, signatureSize)
+	return signCtx_(signature, priv, message, context)
+}
+
+fn signCtx_(signature []byte, priv Ref[PrivateKey], message []byte, context string) ([]byte, error) {
+	fipsSelfTest()
+	// FIPS 186-5 specifies Ed25519 and Ed25519ph (with context), but not Ed25519ctx.
+	fips140.recordNonApproved()
+	// Note that per RFC 8032, Section 5.1, the context SHOULD NOT be empty.
+	if l := len(context); l > 255 {
+		return nil, errors.new("ed25519: bad Ed25519ctx context length: " + strconv.itoa(l))
+	}
+	return signWithDom(signature, priv, message, domPrefixCtx, context), nil
+}
+
+fn signWithDom(signature []byte, priv Ref[PrivateKey], message []byte, domPrefix, context string) []byte {
+	mh := sha512.new()
+	if domPrefix != domPrefixPure {
+		mh.write([]byte(domPrefix))
+		mh.write([byte(len(context))])
+		mh.write([]byte(context))
+	}
+	mh.write(priv.prefix[:])
+	mh.write(message)
+	messageDigest := make([]byte, 0, sha512Size)
+	messageDigest = mh.sum(messageDigest)
+	r, err := edwards25519.newScalar().setUniformBytes(messageDigest)
+	if err != nil {
+		panic("ed25519: internal error: setting scalar failed")
+	}
+
+	R := (Ref(edwards25519.Point())).scalarBaseMult(r)
+
+	kh := sha512.new()
+	if domPrefix != domPrefixPure {
+		kh.write([]byte(domPrefix))
+		kh.write([byte(len(context))])
+		kh.write([]byte(context))
+	}
+	kh.write(R.bytes())
+	kh.write(priv.pub_[:])
+	kh.write(message)
+	hramDigest := make([]byte, 0, sha512Size)
+	hramDigest = kh.sum(hramDigest)
+	k, err := edwards25519.newScalar().setUniformBytes(hramDigest)
+	if err != nil {
+		panic("ed25519: internal error: setting scalar failed")
+	}
+
+	S := edwards25519.newScalar().multiplyAdd(k, &priv.s, r)
+
+	copy(signature[:32], R.bytes())
+	copy(signature[32:], S.bytes())
+
+	return signature
+}
+
+pub fn verify(pub_ Ref[PublicKey], message, sig []byte) error {
+	return verify_(pub_, message, sig)
+}
+
+fn verify_(pub_ Ref[PublicKey], message, sig []byte) error {
+	fipsSelfTest()
+	fips140.recordApproved()
+	return verifyWithDom(pub_, message, sig, domPrefixPure, "")
+}
+
+pub fn verifyPH(pub_ Ref[PublicKey], message []byte, sig []byte, context string) error {
+	fipsSelfTest()
+	fips140.recordApproved()
+	if l := len(message); l != sha512Size {
+		return errors.new("ed25519: bad Ed25519ph message hash length: " + strconv.itoa(l))
+	}
+	if l := len(context); l > 255 {
+		return errors.new("ed25519: bad Ed25519ph context length: " + strconv.itoa(l))
+	}
+	return verifyWithDom(pub_, message, sig, domPrefixPh, context)
+}
+
+pub fn verifyCtx(pub_ Ref[PublicKey], message []byte, sig []byte, context string) error {
+	fipsSelfTest()
+	// FIPS 186-5 specifies Ed25519 and Ed25519ph (with context), but not Ed25519ctx.
+	fips140.recordNonApproved()
+	if l := len(context); l > 255 {
+		return errors.new("ed25519: bad Ed25519ctx context length: " + strconv.itoa(l))
+	}
+	return verifyWithDom(pub_, message, sig, domPrefixCtx, context)
+}
+
+fn verifyWithDom(pub_ Ref[PublicKey], message, sig []byte, domPrefix, context string) error {
+	if l := len(sig); l != signatureSize {
+		return errors.new("ed25519: bad signature length: " + strconv.itoa(l))
+	}
+
+	if sig[63]&224 != 0 {
+		return errors.new("ed25519: invalid signature")
+	}
+
+	kh := sha512.new()
+	if domPrefix != domPrefixPure {
+		kh.write([]byte(domPrefix))
+		kh.write([byte(len(context))])
+		kh.write([]byte(context))
+	}
+	kh.write(sig[:32])
+	kh.write(pub_.aBytes[:])
+	kh.write(message)
+	hramDigest := make([]byte, 0, sha512Size)
+	hramDigest = kh.sum(hramDigest)
+	k, err := edwards25519.newScalar().setUniformBytes(hramDigest)
+	if err != nil {
+		panic("ed25519: internal error: setting scalar failed")
+	}
+
+	S, err := edwards25519.newScalar().setCanonicalBytes(sig[32:])
+	if err != nil {
+		return errors.new("ed25519: invalid signature")
+	}
+
+	// [S]B = R + [k]A --> [k](-A) + [S]B = R
+	minusA := (Ref(edwards25519.Point())).negate(&pub_.a)
+	R := (Ref(edwards25519.Point())).varTimeDoubleScalarBaseMult(k, minusA, S)
+
+	if !bytes.equal(sig[:32], R.bytes()) {
+		return errors.new("ed25519: invalid signature")
+	}
+	return nil
+}

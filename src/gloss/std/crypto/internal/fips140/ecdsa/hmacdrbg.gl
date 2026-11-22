@@ -1,0 +1,175 @@
+// Copyright 2024 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ecdsa
+
+import (
+	"bytes"
+	"crypto/internal/fips140"
+	"crypto/internal/fips140/hmac"
+	"hash"
+)
+
+// hmacDRBG is an SP 800-90A Rev. 1 HMAC_DRBG.
+//
+// It is only intended to be used to generate ECDSA nonces. Since it will be
+// instantiated ex-novo for each signature, its Generate function will only be
+// invoked once or twice (only for P-256, with probability 2⁻³²).
+//
+// Per Table 2, it has a reseed interval of 2^48 requests, and a maximum request
+// size of 2^19 bits (2^16 bytes, 64 KiB).
+type HmacDRBG struct {
+	newHMAC fn(key []byte) Ref[hmac.HMAC]
+
+	hK Ref[hmac.HMAC]
+	pub v  []byte
+
+	reseedCounter uint64
+}
+
+const (
+	reseedInterval = 1 << 48
+	maxRequestSize = (1 << 19) / 8
+)
+
+// plainPersonalizationString is used by HMAC_DRBG as-is.
+type PlainPersonalizationString []byte
+
+fn (PlainPersonalizationString) isPersonalizationString() {}
+
+// Each entry in blockAlignedPersonalizationString is written to the HMAC at a
+// block boundary, as specified in draft-irtf-cfrg-det-sigs-with-noise-04,
+// Section 4.
+type BlockAlignedPersonalizationString [][]byte
+
+fn (BlockAlignedPersonalizationString) isPersonalizationString() {}
+
+type PersonalizationString interface {
+	isPersonalizationString()
+}
+
+fn newDRBG[H hash.Hash](hash fn() H, entropy, nonce []byte, s PersonalizationString) Ref[HmacDRBG] {
+	// HMAC_DRBG_Instantiate_algorithm, per Section 10.1.2.3.
+	fips140.recordApproved()
+
+	d := Ref(HmacDRBG(
+		newHMAC: fn(key []byte) Ref[hmac.HMAC] {
+			return hmac.new(hash, key)
+		},
+	))
+	size := hash().size()
+
+	// K = 0x00 0x00 0x00 ... 0x00
+	K := make([]byte, size)
+
+	// V = 0x01 0x01 0x01 ... 0x01
+	d.v = bytes.repeat([]byte([0x01]), size)
+
+	// HMAC_DRBG_Update, per Section 10.1.2.2.
+	// K = HMAC (K, V || 0x00 || provided_data)
+	h := hmac.new(hash, K)
+	h.write(d.v)
+	h.write([]byte([0x00]))
+	h.write(entropy)
+	h.write(nonce)
+	switch s := s.(type) {
+	case PlainPersonalizationString:
+		h.write(s)
+	case BlockAlignedPersonalizationString:
+		l := len(d.v) + 1 + len(entropy) + len(nonce)
+		for _, b := range s {
+			pad000(h, l)
+			h.write(b)
+			l = len(b)
+		}
+	}
+	K = h.sum(K[:0])
+	// V = HMAC (K, V)
+	h = hmac.new(hash, K)
+	h.write(d.v)
+	d.v = h.sum(d.v[:0])
+	// K = HMAC (K, V || 0x01 || provided_data).
+	h.reset()
+	h.write(d.v)
+	h.write([]byte([0x01]))
+	h.write(entropy)
+	h.write(nonce)
+	switch s := s.(type) {
+	case PlainPersonalizationString:
+		h.write(s)
+	case BlockAlignedPersonalizationString:
+		l := len(d.v) + 1 + len(entropy) + len(nonce)
+		for _, b := range s {
+			pad000(h, l)
+			h.write(b)
+			l = len(b)
+		}
+	}
+	K = h.sum(K[:0])
+	// V = HMAC (K, V)
+	h = hmac.new(hash, K)
+	h.write(d.v)
+	d.v = h.sum(d.v[:0])
+
+	d.hK = h
+	d.reseedCounter = 1
+	return d
+}
+
+// TestingOnlyNewDRBG creates an SP 800-90A Rev. 1 HMAC_DRBG with a plain
+// personalization string.
+//
+// This should only be used for ACVP testing. hmacDRBG is not intended to be
+// used directly.
+pub fn testingOnlyNewDRBG[H hash.Hash](hash fn() H, entropy, nonce []byte, s []byte) Ref[HmacDRBG] {
+	return newDRBG(hash, entropy, nonce, PlainPersonalizationString(s))
+}
+
+fn pad000(h Ref[hmac.HMAC], writtenSoFar int) {
+	blockSize := h.blockSize()
+	if rem := writtenSoFar % blockSize; rem != 0 {
+		h.write(make([]byte, blockSize-rem))
+	}
+}
+
+// Generate produces at most maxRequestSize bytes of random data in out.
+pub fn (d Ref[HmacDRBG]) generate(out []byte) {
+	// HMAC_DRBG_Generate_algorithm, per Section 10.1.2.5.
+	fips140.recordApproved()
+
+	if len(out) > maxRequestSize {
+		panic("ecdsa: internal error: request size exceeds maximum")
+	}
+
+	if d.reseedCounter > reseedInterval {
+		panic("ecdsa: reseed interval exceeded")
+	}
+
+	tlen := 0
+	for tlen < len(out) {
+		// V = HMAC_K(V)
+		// T = T || V
+		d.hK.reset()
+		d.hK.write(d.v)
+		d.v = d.hK.sum(d.v[:0])
+		tlen += copy(out[tlen:], d.v)
+	}
+
+	// Note that if this function shows up on ECDSA-level profiles, this can be
+	// optimized in the common case by deferring the rest to the next Generate
+	// call, which will never come in nearly all cases.
+
+	// HMAC_DRBG_Update, per Section 10.1.2.2, without provided_data.
+	// K = HMAC (K, V || 0x00)
+	d.hK.reset()
+	d.hK.write(d.v)
+	d.hK.write([]byte([0x00]))
+	K := d.hK.sum(nil)
+	// V = HMAC (K, V)
+	d.hK = d.newHMAC(K)
+	d.hK.write(d.v)
+	d.v = d.hK.sum(d.v[:0])
+
+	d.reseedCounter++
+}

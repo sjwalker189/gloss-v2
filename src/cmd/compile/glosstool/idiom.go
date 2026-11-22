@@ -78,6 +78,7 @@ func runIdiom(args []string) int {
 	fs := flag.NewFlagSet("idiom", flag.ExitOnError)
 	dryRun := fs.Bool("n", false, "list the conversions without writing")
 	only := fs.String("only", "", "convert only these packages (import paths), but bridge callers everywhere")
+	bridgeOnly := fs.Bool("bridge", false, "convert nothing: only bridge the calls that take a Result or Option as two values (code just ported from Go)")
 	fs.Parse(args)
 	var pkgs []*idiomPkg
 	for _, root := range fs.Args() {
@@ -102,6 +103,9 @@ func runIdiom(args []string) int {
 		if o != "" {
 			onlySet["gloss/std/"+o] = true
 		}
+	}
+	if *bridgeOnly {
+		return idiomBridge(pkgs)
 	}
 	// The interfaces of every package loaded or imported keep the methods
 	// they ask for as they are.
@@ -710,4 +714,53 @@ func idiomPartial(src []byte, off int) bool {
 		}
 	}
 	return false
+}
+
+// idiomBridge appends .get() to the calls whose Result or Option is taken
+// as two values (v, err := f()), the shape Go code expects, and writes the
+// files it changed.
+func idiomBridge(pkgs []*idiomPkg) int {
+	n, files := 0, 0
+	for _, p := range pkgs {
+		for _, f := range p.files {
+			var stack []syntax.Node
+			syntax.Inspect(f.ast, func(nd syntax.Node) bool {
+				if nd == nil {
+					stack = stack[:len(stack)-1]
+					return false
+				}
+				if c, ok := nd.(*syntax.CallExpr); ok && len(stack) > 0 && idiomPreludeEnum(p.info.Types[c].Type) && idiomMultiUse(p.info, stack, c) {
+					e := f.x.end(c)
+					f.x.replace(e, e, ".get()")
+					n++
+				}
+				stack = append(stack, nd)
+				return true
+			})
+			if len(f.x.edits) == 0 {
+				continue
+			}
+			out, err := f.x.apply()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "%s: %v\n", f.name, err)
+				return 1
+			}
+			if err := os.WriteFile(f.name, out, 0o666); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				return 1
+			}
+			files++
+		}
+	}
+	fmt.Fprintf(os.Stderr, "bridged %d calls in %d files\n", n, files)
+	return 0
+}
+
+// idiomPreludeEnum reports whether t is the prelude's Result or Option.
+func idiomPreludeEnum(t types2.Type) bool {
+	n, ok := t.(*types2.Named)
+	if !ok || n.Obj().Pkg() == nil || n.Obj().Pkg().Path() != preludePath {
+		return false
+	}
+	return n.Obj().Name() == "Result" || n.Obj().Name() == "Option"
 }

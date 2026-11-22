@@ -1,0 +1,203 @@
+// Copyright 2011 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package x509
+
+import "gloss/sys"
+
+import (
+	"crypto/rsa"
+	"encoding/asn1"
+	"errors"
+	"math/big"
+)
+
+// pkcs1PrivateKey is a structure which mirrors the PKCS #1 ASN.1 for an RSA private key.
+type Pkcs1PrivateKey struct {
+	pub version int
+	pub n       Ref[big.Int]
+	pub e       int
+	pub d       Ref[big.Int]
+	pub p       Ref[big.Int]
+	pub q       Ref[big.Int]
+	pub dp      Ref[big.Int] `asn1:"optional"`
+	pub dq      Ref[big.Int] `asn1:"optional"`
+	pub qinv    Ref[big.Int] `asn1:"optional"`
+
+	pub additionalPrimes []Pkcs1AdditionalRSAPrime `asn1:"optional,omitempty"`
+}
+
+type Pkcs1AdditionalRSAPrime struct {
+	pub prime Ref[big.Int]
+
+	// We ignore these values because rsa will calculate them.
+	pub exp   Ref[big.Int]
+	pub coeff Ref[big.Int]
+}
+
+// pkcs1PublicKey reflects the ASN.1 structure of a PKCS #1 public key.
+type Pkcs1PublicKey struct {
+	pub n Ref[big.Int]
+	pub e int
+}
+
+// x509rsacrt, if zero, makes ParsePKCS1PrivateKey ignore and recompute invalid
+// CRT values in the RSA private key.
+var x509rsacrt = sys.godebugNew("x509rsacrt")
+
+// ParsePKCS1PrivateKey parses an [RSA] private key in PKCS #1, ASN.1 DER form.
+//
+// This kind of key is commonly encoded in PEM blocks of type "RSA PRIVATE KEY".
+//
+// Before Go 1.24, the CRT parameters were ignored and recomputed. To restore
+// the old behavior, use the GODEBUG=x509rsacrt=0 environment variable.
+pub fn parsePKCS1PrivateKey(der []byte) (Ref[rsa.PrivateKey], error) {
+	priv := Ref(Pkcs1PrivateKey())
+	rest, err := asn1.unmarshal(der, priv).get()
+	if len(rest) > 0 {
+		return nil, asn1.SyntaxError(msg: "trailing data")
+	}
+	if err != nil {
+		if _, err := asn1.unmarshal(der, Ref(EcPrivateKey())).get(); err == nil {
+			return nil, errors.new("x509: failed to parse private key (use ParseECPrivateKey instead for this key format)")
+		}
+		if _, err := asn1.unmarshal(der, Ref(Pkcs8())).get(); err == nil {
+			return nil, errors.new("x509: failed to parse private key (use ParsePKCS8PrivateKey instead for this key format)")
+		}
+		return nil, err
+	}
+
+	if priv.version > 1 {
+		return nil, errors.new("x509: unsupported private key version")
+	}
+
+	if priv.n.sign() <= 0 || priv.d.sign() <= 0 || priv.p.sign() <= 0 || priv.q.sign() <= 0 ||
+		priv.dp != nil && priv.dp.sign() <= 0 ||
+		priv.dq != nil && priv.dq.sign() <= 0 ||
+		priv.qinv != nil && priv.qinv.sign() <= 0 {
+		return nil, errors.new("x509: private key contains zero or negative value")
+	}
+
+	key := Ref(rsa.PrivateKey())
+	key.publicKey = rsa.PublicKey(
+		e: priv.e,
+		n: priv.n,
+	)
+
+	key.d = priv.d
+	key.primes = make([]Ref[big.Int], 2+len(priv.additionalPrimes))
+	key.primes[0] = priv.p
+	key.primes[1] = priv.q
+	key.precomputed.dp = priv.dp
+	key.precomputed.dq = priv.dq
+	key.precomputed.qinv = priv.qinv
+	for i, a := range priv.additionalPrimes {
+		if a.prime.sign() <= 0 {
+			return nil, errors.new("x509: private key contains zero or negative prime")
+		}
+		key.primes[i+2] = a.prime
+		// We ignore the other two values because rsa will calculate
+		// them as needed.
+	}
+
+	key.precompute()
+	if err := key.validate(); err != nil {
+		// If x509rsacrt=0 is set, try dropping the CRT values and
+		// rerunning precomputation and key validation.
+		if x509rsacrt.value() == "0" {
+			key.precomputed.dp = nil
+			key.precomputed.dq = nil
+			key.precomputed.qinv = nil
+			key.precompute()
+			if err := key.validate(); err == nil {
+				x509rsacrt.incNonDefault()
+				return key, nil
+			}
+		}
+
+		return nil, err
+	}
+
+	return key, nil
+}
+
+// MarshalPKCS1PrivateKey converts an [RSA] private key to PKCS #1, ASN.1 DER form.
+//
+// This kind of key is commonly encoded in PEM blocks of type "RSA PRIVATE KEY".
+// For a more flexible key format which is not [RSA] specific, use
+// [MarshalPKCS8PrivateKey].
+//
+// The key must have passed validation by calling [rsa.PrivateKey.Validate]
+// first. MarshalPKCS1PrivateKey calls [rsa.PrivateKey.Precompute], which may
+// modify the key if not already precomputed.
+pub fn marshalPKCS1PrivateKey(key Ref[rsa.PrivateKey]) []byte {
+	key.precompute()
+
+	version := 0
+	if len(key.primes) > 2 {
+		version = 1
+	}
+
+	priv := Pkcs1PrivateKey(
+		version: version,
+		n:       key.publicKey.n,
+		e:       key.publicKey.e,
+		d:       key.d,
+		p:       key.primes[0],
+		q:       key.primes[1],
+		dp:      key.precomputed.dp,
+		dq:      key.precomputed.dq,
+		qinv:    key.precomputed.qinv,
+	)
+
+	priv.additionalPrimes = make([]Pkcs1AdditionalRSAPrime, len(key.precomputed.crtValues))
+	for i, values := range key.precomputed.crtValues {
+		priv.additionalPrimes[i].prime = key.primes[2+i]
+		priv.additionalPrimes[i].exp = values.exp
+		priv.additionalPrimes[i].coeff = values.coeff
+	}
+
+	b, _ := asn1.marshal(priv).get()
+	return b
+}
+
+// ParsePKCS1PublicKey parses an [RSA] public key in PKCS #1, ASN.1 DER form.
+//
+// This kind of key is commonly encoded in PEM blocks of type "RSA PUBLIC KEY".
+pub fn parsePKCS1PublicKey(der []byte) (Ref[rsa.PublicKey], error) {
+	pub_ := Ref(Pkcs1PublicKey())
+	rest, err := asn1.unmarshal(der, pub_).get()
+	if err != nil {
+		if _, err := asn1.unmarshal(der, Ref(PublicKeyInfo())).get(); err == nil {
+			return nil, errors.new("x509: failed to parse public key (use ParsePKIXPublicKey instead for this key format)")
+		}
+		return nil, err
+	}
+	if len(rest) > 0 {
+		return nil, asn1.SyntaxError(msg: "trailing data")
+	}
+
+	if pub_.n.sign() <= 0 || pub_.e <= 0 {
+		return nil, errors.new("x509: public key contains zero or negative value")
+	}
+	if pub_.e > 1<<31-1 {
+		return nil, errors.new("x509: public key contains large public exponent")
+	}
+
+	return Ref(rsa.PublicKey(
+		e: pub_.e,
+		n: pub_.n,
+	)), nil
+}
+
+// MarshalPKCS1PublicKey converts an [RSA] public key to PKCS #1, ASN.1 DER form.
+//
+// This kind of key is commonly encoded in PEM blocks of type "RSA PUBLIC KEY".
+pub fn marshalPKCS1PublicKey(key Ref[rsa.PublicKey]) []byte {
+	derBytes, _ := asn1.marshal(Pkcs1PublicKey(
+		n: key.n,
+		e: key.e,
+	)).get()
+	return derBytes
+}

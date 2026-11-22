@@ -275,7 +275,7 @@ func (p *porter) refVarsIn(x *fixer, recv *syntax.Field, ftype *syntax.FuncType,
 							if _, isArray := nv.Type().Underlying().(*types2.Array); isArray {
 								zero = "[]"
 							}
-							specs = append(specs, n.Value+" = Ref["+T+"]("+zero+")")
+							specs = append(specs, p.localName(nv, n.Value)+" = Ref["+T+"]("+zero+")")
 						} else {
 							specs = append(specs, n.Value+" "+x.text(d.Type))
 						}
@@ -292,9 +292,9 @@ func (p *porter) refVarsIn(x *fixer, recv *syntax.Field, ftype *syntax.FuncType,
 				if _, isArray := v.Type().Underlying().(*types2.Array); isArray {
 					zero = "[]"
 				}
-				x.replace(ls, x.end(d), name.Value+" := Ref["+T+"]("+zero+")")
+				x.replace(ls, x.end(d), p.localName(v, name.Value)+" := Ref["+T+"]("+zero+")")
 			} else {
-				x.replace(ls, x.off(syntax.StartPos(d.Values)), name.Value+" := Ref["+T+"](")
+				x.replace(ls, x.off(syntax.StartPos(d.Values)), p.localName(v, name.Value)+" := Ref["+T+"](")
 				e := x.end(d.Values)
 				p.late = append(p.late, edit{e, e, ")"})
 			}
@@ -319,8 +319,12 @@ func (p *porter) refVarsIn(x *fixer, recv *syntax.Field, ftype *syntax.FuncType,
 					continue // &x is x
 				}
 			case *syntax.SelectorExpr:
-				if isStruct && parent.X == syntax.Expr(u.name) {
-					continue // x.f goes through the Ref
+				if parent.X == syntax.Expr(u.name) {
+					// x.f and x.m() go through the Ref (a method with a Ref
+					// receiver must: x.get().m() would change a copy).
+					if isStruct || p.isMethodSel(parent) {
+						continue
+					}
 				}
 			case *syntax.IndexExpr:
 				if isArray && parent.X == syntax.Expr(u.name) {
@@ -354,4 +358,24 @@ func (p *porter) refVarsIn(x *fixer, recv *syntax.Field, ftype *syntax.FuncType,
 			x.replace(e, e, ".get()")
 		}
 	}
+}
+
+// isMethodSel reports whether sel selects a method.
+func (p *porter) isMethodSel(sel *syntax.SelectorExpr) bool {
+	if p.info.Selections == nil {
+		return false
+	}
+	if sl := p.info.Selections[sel]; sl != nil {
+		return sl.Kind() == types2.MethodVal
+	}
+	return false
+}
+
+// localName returns the name of the local variable v in the Gloss source:
+// a keyword (pub) is renamed (pub_).
+func (p *porter) localName(v *types2.Var, name string) string {
+	if c, ok := p.renamed[v]; ok {
+		return c
+	}
+	return name
 }

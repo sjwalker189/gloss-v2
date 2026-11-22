@@ -48,6 +48,7 @@ func runPort(args []string) int {
 	tests := fs.Bool("tests", false, "also translate the package's internal _test.go files")
 	goarch := fs.String("goarch", "mips64le", "choose the files as for this GOARCH (one without assembly gives the portable versions)")
 	goos := fs.String("goos", "", "choose the files as for this GOOS (default: the host's); files that depend on the GOOS keep their build constraints")
+	tags := fs.String("tags", "", "comma-separated build tags to choose the files with (purego: the portable versions of crypto)")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
 		fmt.Fprintln(os.Stderr, "usage: glosstool port [-tests] [-o dir] godir")
@@ -65,6 +66,9 @@ func runPort(args []string) int {
 	}
 	if *goos != "" {
 		ctxt.GOOS = *goos
+	}
+	if *tags != "" {
+		ctxt.BuildTags = strings.Split(*tags, ",")
 	}
 	bp, err := ctxt.ImportDir(dir, 0)
 	if err != nil {
@@ -132,6 +136,7 @@ type portFile struct {
 }
 
 type porter struct {
+	pkgNames    map[string]string         // the current file's names of its imports (aliases), by path
 	dropAliases map[*types2.TypeName]bool // aliases whose targets take their names
 	closers     map[int]int               // ] insertions of pointer types, by offset
 	pkg         *types2.Package
@@ -641,6 +646,15 @@ func (p *porter) newName(n *syntax.Name, obj types2.Object) (string, bool) {
 
 // port translates one file.
 func (p *porter) port(f *portFile) ([]byte, error) {
+	// The names this file gives its imports, for spelling types.
+	p.pkgNames = map[string]string{}
+	for _, d := range f.ast.DeclList {
+		if id, ok := d.(*syntax.ImportDecl); ok && id.LocalPkgName != nil && id.Path != nil {
+			if path, err := strconv.Unquote(id.Path.Value); err == nil {
+				p.pkgNames[path] = id.LocalPkgName.Value
+			}
+		}
+	}
 	src, err := p.renamePass(f)
 	if err != nil {
 		return nil, err
@@ -700,7 +714,7 @@ func dropLinknames(src []byte) []byte {
 
 // namedPush matches a //go:linkname directive naming another symbol, on
 // a function with a body.
-var namedPush = regexp.MustCompile(`(?m)^//go:linkname \w+ \S+\n(?://.*\n)*fn [^\n]*\{`)
+var namedPush = regexp.MustCompile(`(?m)^//go:linkname \w+ \S+\n(?://.*\n)*(?:pub )?fn [^\n]*\{`)
 
 // dropBuildConstraints removes the //go:build lines: port chose the files
 // for one configuration, which the Gloss package is.
@@ -1644,7 +1658,7 @@ func (p *porter) typeText(t types2.Type) string {
 				if p.typePkgs != nil {
 					p.typePkgs[pkg.Path()] = true
 				}
-				name = pkg.Name() + "." + name
+				name = p.pkgName(pkg) + "." + name
 			}
 			var args []string
 			for i := range t.TypeArgs().Len() {
@@ -1668,8 +1682,19 @@ func (p *porter) typeText(t types2.Type) string {
 		if p.typePkgs != nil {
 			p.typePkgs[pkg.Path()] = true
 		}
-		return pkg.Name()
+		return p.pkgName(pkg)
 	})
+}
+
+// pkgName returns the name the current file knows pkg by: its import's
+// alias (cryptobyte_asn1), or its name.
+func (p *porter) pkgName(pkg *types2.Package) string {
+	for _, path := range []string{pkg.Path(), strings.TrimPrefix(pkg.Path(), "vendor/")} {
+		if n, ok := p.pkgNames[path]; ok && n != "_" && n != "." {
+			return n
+		}
+	}
+	return pkg.Name()
 }
 
 // listLit rewrites a composite literal of a named array or slice type,
@@ -1941,7 +1966,11 @@ func (p *porter) refLocals(x *fixer, body *syntax.BlockStmt) {
 		if v, ok := p.info.Defs[name].(*types2.Var); ok {
 			typ = p.typeText(v.Type()) // renamed, type parameters too
 		}
-		x.replace(start, end, name.Value+" := Ref("+typ+"())")
+		nameText := name.Value
+		if v, ok := p.info.Defs[name].(*types2.Var); ok {
+			nameText = p.localName(v, name.Value) // pub is pub_
+		}
+		x.replace(start, end, nameText+" := Ref("+typ+"())")
 		if v, ok := p.info.Defs[name].(*types2.Var); ok {
 			p.reffed[v] = true
 		}
