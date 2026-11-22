@@ -427,6 +427,24 @@ func (s *scanner) ident() {
 
 	// possibly a keyword
 	lit := s.segment()
+	if s.mode&glossTokens != 0 {
+		if s.tok == _Dot {
+			// Gloss: after a '.', every word is a name, so keywords
+			// can name methods and fields: xs.map, errors.is, wg.go.
+			s.nlsemi = true
+			s.lit = string(lit)
+			s.tok = _Name
+			return
+		}
+		if string(lit) == "fn" {
+			// Gloss declares functions with fn.
+			s.tok = _Func
+			return
+		}
+		if string(lit) == "func" {
+			s.errorAtf(0, "Gloss declares functions with fn, not func")
+		}
+	}
 	if len(lit) >= 2 {
 		if tok := keywordMap[hash(lit)]; tok != 0 && tokStrFast(tok) == string(lit) {
 			s.nlsemi = contains(1<<_Break|1<<_Continue|1<<_Fallthrough|1<<_Return, tok)

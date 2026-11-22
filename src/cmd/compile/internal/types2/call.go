@@ -180,6 +180,13 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 		return expression
 	}
 	if check.gloss() {
+		if ct, ok := call.Fun.(*syntax.ChanType); ok && !hasDots(call) {
+			// Gloss: chan T() and chan T(n) make a channel, like
+			// make(chan T) and make(chan T, n).
+			mk := syntax.NewName(call.Fun.Pos(), "make")
+			call.ArgList = append([]syntax.Expr{ct}, call.ArgList...)
+			call.Fun = mk
+		}
 		if ref, handled, ok := check.variantOf(call.Fun, hint); handled {
 			if !ok {
 				check.use(call.ArgList...)
@@ -224,6 +231,10 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 
 	case typexpr:
 		// conversion
+		if check.gloss() && len(call.ArgList) == 1 && !hasDots(call) && isGeneric(x.typ()) {
+			// Gloss: List(xs) infers the type arguments of List from xs.
+			return check.inferredConversion(x, call)
+		}
 		check.nonGeneric(nil, x)
 		if !x.isValid() {
 			return conversion
@@ -354,6 +365,13 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 			targs = nil
 			xlist = nil
 		}
+	}
+
+	if check.gloss() && hasLabels(call.ArgList) && !check.labeledArgs(call, sig) {
+		check.useElems(call.ArgList, false)
+		x.invalidate()
+		x.expr = call
+		return statement
 	}
 
 	// evaluate arguments
@@ -827,6 +845,16 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 				check.objDecl(exp)
 			} else {
 				exp = pkg.scope.Lookup(sel)
+				if (exp == nil || !exp.Exported()) && check.gloss() {
+					// Gloss: fmt.println is Go's fmt.Println (even though
+					// fmt has an unexported println of its own).
+					if c := glossExported(sel); c != sel {
+						if alt := pkg.scope.Lookup(c); alt != nil {
+							exp = alt
+							sel, e.Sel.Value = c, c
+						}
+					}
+				}
 				if exp == nil {
 					if !pkg.fake && isValidName(sel) {
 						// Try to give a better error message when selector matches an object name ignoring case.
@@ -932,6 +960,24 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 	if es := AsEnumType(x.typ()); es != nil && check.gloss() && x.mode() != typexpr && enumVariantIndex(es, sel) >= 0 {
 		check.errorf(e.Sel, MissingFieldOrMethod, "cannot select %s of enum %s: use a switch to examine its variant", sel, x.typ())
 		goto Error
+	}
+	if check.gloss() {
+		// Gloss: method names are lowerCamelCase; x.string() is the
+		// method String, and Go's methods are called the same way.
+		if c := glossExported(sel); c != sel {
+			if obj, _, _ := lookupFieldOrMethod(x.typ(), x.mode() == variable, check.pkg, sel, false); obj == nil {
+				// Use the capitalized name if it names something: a field or
+				// method, or a prelude method of a slice, map or Ref.
+				switch x.typ().Underlying().(type) {
+				case *Slice, *Map, *Pointer:
+					sel, e.Sel.Value = c, c
+				default:
+					if obj, _, _ := lookupFieldOrMethod(x.typ(), x.mode() == variable, check.pkg, c, false); obj != nil || x.mode() == typexpr {
+						sel, e.Sel.Value = c, c
+					}
+				}
+			}
+		}
 	}
 	obj, index, indirect = lookupFieldOrMethod(x.typ(), x.mode() == variable, check.pkg, sel, false)
 	if obj == nil && check.gloss() && x.mode() != typexpr && check.extensionReceiver(x, e) {

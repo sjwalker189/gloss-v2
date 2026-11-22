@@ -29,6 +29,9 @@ func Fprint(w io.Writer, x Node, form Form) (n int, err error) {
 		form:       form,
 		linebreaks: form == 0,
 	}
+	if f, ok := x.(*File); ok && f.Gloss {
+		p.gloss = true
+	}
 
 	defer func() {
 		n = p.written
@@ -84,6 +87,8 @@ type printer struct {
 
 	pending []whitespace // pending whitespace
 	lastTok token        // last token (after any pending semi) processed by print
+
+	gloss bool // printing a Gloss file: func is spelled fn
 }
 
 // write is a thin wrapper around p.output.Write
@@ -268,6 +273,9 @@ func (p *printer) print(args ...any) {
 				s = args[i].(string)
 			} else {
 				s = x.String()
+				if x == _Func && p.gloss {
+					s = "fn"
+				}
 			}
 
 			// TODO(gri) This check seems at the wrong place since it doesn't
@@ -440,6 +448,18 @@ func (p *printer) printRawNode(n Node) {
 		p.print(n.X, _Dot, _Lparen, _Type, _Rparen)
 
 	case *CallExpr:
+		if n.Prefix && len(n.ArgList) == 1 {
+			// Gloss: clone x
+			p.print(n.Fun, blank, n.ArgList[0])
+			break
+		}
+		if sel, ok := n.Fun.(*SelectorExpr); ok && n.PipeRecv {
+			// Gloss: x |> _.m(args)
+			p.print(sel.X, blank, Pipe, blank, NewName(n.Pos(), "_"), _Dot, sel.Sel, _Lparen)
+			p.printExprList(n.ArgList)
+			p.print(_Rparen)
+			break
+		}
 		if n.Pipe > 0 {
 			// Gloss: x |> f(args)
 			p.print(n.ArgList[n.Pipe-1], blank, Pipe, blank, n.Fun)
@@ -481,6 +501,10 @@ func (p *printer) printRawNode(n Node) {
 		}
 
 	case *KeyValueExpr:
+		if n.Short {
+			p.print(_Colon, n.Key)
+			break
+		}
 		p.print(n.Key, _Colon, blank, n.Value)
 
 	case *SpreadExpr:
@@ -644,6 +668,15 @@ func (p *printer) printRawNode(n Node) {
 		p.print(_Map, _Lbrack, n.Key, _Rbrack, n.Value)
 
 	case *ChanType:
+		if p.gloss && n.Dir != 0 {
+			// Gloss: send chan T, recv chan T
+			dir := "send"
+			if n.Dir == RecvOnly {
+				dir = "recv"
+			}
+			p.print(_Name, dir, blank, _Chan, blank, n.Elem)
+			break
+		}
 		if n.Dir == RecvOnly {
 			p.print(_Arrow)
 		}
@@ -689,7 +722,25 @@ func (p *printer) printRawNode(n Node) {
 		}
 
 	case *CallStmt:
+		if c, ok := n.Call.(*CallExpr); ok {
+			if fl, ok := c.Fun.(*FuncLit); ok && fl.Block {
+				p.print(n.Tok, blank, fl.Body)
+				break
+			}
+		}
 		p.print(n.Tok, blank, n.Call)
+
+	case *YieldStmt:
+		p.print(_Name, "yield", blank, n.Results)
+
+	case *GoExpr:
+		if c, ok := n.Call.(*CallExpr); ok {
+			if fl, ok := c.Fun.(*FuncLit); ok && fl.Block {
+				p.print(_Go, blank, fl.Body)
+				break
+			}
+		}
+		p.print(_Go, blank, n.Call)
 
 	case *ReturnStmt:
 		p.print(_Return)
@@ -718,7 +769,7 @@ func (p *printer) printRawNode(n Node) {
 			p.print(n.Init, _Semi, blank)
 		}
 		if n.Let != nil {
-			p.print(_Name, "let", blank, n.Let, blank, _Assign, blank)
+			p.print(n.Let, blank, _Define, blank)
 		}
 		p.print(n.Cond, blank, n.Then)
 		if n.Else != nil {
@@ -796,9 +847,10 @@ func (p *printer) printRawNode(n Node) {
 			break
 		}
 		if n.Group == nil {
+			p.printPub(n.Pub)
 			p.print(_Const, blank)
 		}
-		p.printNameList(n.NameList)
+		p.printDeclNames(n.NameList, n.Pub)
 		if n.Type != nil {
 			p.print(blank, n.Type)
 		}
@@ -808,6 +860,7 @@ func (p *printer) printRawNode(n Node) {
 
 	case *TypeDecl:
 		if n.Group == nil {
+			p.printPub(n.Pub)
 			p.print(_Type, blank)
 		}
 		p.print(n.Name)
@@ -822,9 +875,10 @@ func (p *printer) printRawNode(n Node) {
 
 	case *VarDecl:
 		if n.Group == nil {
+			p.printPub(n.Pub)
 			p.print(_Var, blank)
 		}
-		p.printNameList(n.NameList)
+		p.printDeclNames(n.NameList, n.Pub)
 		if n.Type != nil {
 			p.print(blank, n.Type)
 		}
@@ -838,6 +892,7 @@ func (p *printer) printRawNode(n Node) {
 		p.print(_Rbrace)
 
 	case *FuncDecl:
+		p.printPub(n.Pub)
 		p.print(_Func, blank)
 		if r := n.Recv; r != nil {
 			p.print(_Lparen)
@@ -847,7 +902,7 @@ func (p *printer) printRawNode(n Node) {
 			p.printNode(r.Type)
 			p.print(_Rparen, blank)
 		}
-		p.print(n.Name)
+		p.printDeclNames([]*Name{n.Name}, n.Pub)
 		if n.TParamList != nil {
 			p.printParameterList(n.TParamList, _Func)
 		}
@@ -857,6 +912,9 @@ func (p *printer) printRawNode(n Node) {
 		}
 
 	case *printGroup:
+		if len(n.Decls) > 0 {
+			p.printPub(IsPub(n.Decls[0]))
+		}
 		p.print(n.Tok, blank, _Lparen)
 		if len(n.Decls) > 0 {
 			p.print(newline, indent)
@@ -957,6 +1015,18 @@ func (p *printer) printExprLines(list []Expr) {
 		}
 		p.print(outdent)
 	}
+}
+
+// printPub prints the Gloss modifier pub of a declaration, if pub.
+func (p *printer) printPub(pub bool) {
+	if pub && p.gloss {
+		p.print(_Name, "pub", blank)
+	}
+}
+
+// printDeclNames prints the names a declaration declares.
+func (p *printer) printDeclNames(list []*Name, pub bool) {
+	p.printNameList(list)
 }
 
 func groupFor(d Decl) (token, *Group) {

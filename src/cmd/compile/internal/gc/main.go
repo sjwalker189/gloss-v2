@@ -264,6 +264,11 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 		}
 	}
 
+	// Gloss: replace clone and cmp of known types by generated functions.
+	// This must happen after inlining, which copies function bodies from
+	// the export data rather than from the IR.
+	reflectdata.GlossDeepCalls(typecheck.Target)
+
 	noder.MakeWrappers(typecheck.Target) // must happen after inlining
 
 	// Get variable capture right in for loops.

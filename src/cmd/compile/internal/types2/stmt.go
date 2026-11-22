@@ -38,6 +38,9 @@ func (check *Checker) funcBody(decl *declInfo, name string, sig *Signature, body
 	}
 	check.indent = 0
 
+	if check.gloss() {
+		check.lowerGoExprs(body)
+	}
 	check.stmtList(0, body.List)
 
 	if check.hasLabel && !check.conf.IgnoreBranchErrors {
@@ -532,6 +535,10 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 		}
 		check.suspendedCall(kind, s.Call)
 
+	case *syntax.YieldStmt:
+		check.error(s, UnsupportedFeature, "yield outside a generator")
+		check.use(syntax.UnpackListExpr(s.Results)...)
+
 	case *syntax.ReturnStmt:
 		if check.gloss() {
 			if _, ok := check.inferring[check.sig]; ok {
@@ -759,6 +766,9 @@ func (check *Checker) switchStmt(inner stmtContext, s *syntax.SwitchStmt) {
 		check.assignment(&x, nil, "switch expression")
 		if check.gloss() && x.isValid() && isPatternSubject(x.typ()) {
 			// Gloss: a pattern switch
+			if r := check.refGetSubject(s.Tag, &x, s.Body); r != nil {
+				s.Tag = r
+			}
 			saved := check.narrowVar
 			check.narrowVar = nil
 			if AsUnionType(x.typ()) != nil {

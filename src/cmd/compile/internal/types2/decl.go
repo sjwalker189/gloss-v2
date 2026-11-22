@@ -10,6 +10,8 @@ import (
 	"go/constant"
 	. "internal/types/errors"
 	"slices"
+	"unicode"
+	"unicode/utf8"
 )
 
 func (check *Checker) declare(scope *Scope, id *syntax.Name, obj Object, pos syntax.Pos) {
@@ -425,6 +427,15 @@ func (check *Checker) isImportedConstraint(typ Type) bool {
 func (check *Checker) typeDecl(obj *TypeName, tdecl *syntax.TypeDecl) {
 	assert(obj.typ == nil)
 
+	// Gloss: the fields of a pub type are exported.
+	defer func(pub bool) { check.pubFields = pub }(check.pubFields)
+	check.pubFields = check.gloss() && tdecl.Pub
+	if check.gloss() && glossStrict {
+		if r, _ := utf8.DecodeRuneInString(obj.name); obj.name != "_" && !unicode.IsUpper(r) {
+			check.errorf(tdecl.Name, UnsupportedFeature, "Gloss type names start with a capital letter: %s", obj.name)
+		}
+	}
+
 	// Only report a version error if we have not reported one already.
 	versionErr := false
 
@@ -710,6 +721,9 @@ func (check *Checker) funcDecl(obj *Func, decl *declInfo) {
 	// function body must be type-checked after global declarations
 	// (functions implemented elsewhere have no body)
 	if !check.conf.IgnoreFuncBodies && fdecl.Body != nil {
+		if check.gloss() {
+			check.lowerGenerator(fdecl.Type, fdecl.Body)
+		}
 		check.later(func() {
 			check.funcBody(decl, obj.name, sig, fdecl.Body, nil)
 		}).describef(obj, "func %s", obj.name)

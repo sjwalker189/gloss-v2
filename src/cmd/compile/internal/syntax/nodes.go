@@ -145,6 +145,7 @@ const (
 	ParenLit                // (k: v, ...v): a struct value whose type is inferred
 	ListLit                 // [a, b, ...]
 	MapLit                  // [k: v, ...] or [:]
+	ObjLit                  // {k: v, ...} or {a, b}: a struct value or map whose type is inferred
 )
 
 // Gloss: func Name = { List }
@@ -170,9 +171,31 @@ func (d *VarDecl) String() string {
 	return fmt.Sprintf("FuncDecl{NameList:%v}", d.NameList)
 }
 
-type decl struct{ node }
+type decl struct {
+	// Gloss: Pub reports that the declaration was marked pub. The type
+	// checker declares the names of a pub declaration capitalized (see
+	// ExportedName), so that Go exports them: pub fn words declares
+	// Words, which Gloss code refers to as words.
+	Pub bool
+	node
+}
 
 func (*decl) aDecl() {}
+
+// IsPub reports whether the declaration d was marked pub.
+func IsPub(d Decl) bool {
+	switch d := d.(type) {
+	case *ConstDecl:
+		return d.Pub
+	case *TypeDecl:
+		return d.Pub
+	case *VarDecl:
+		return d.Pub
+	case *FuncDecl:
+		return d.Pub
+	}
+	return false
+}
 
 // All declarations belonging to the same group point to the same Group node.
 type Group struct {
@@ -229,6 +252,7 @@ type (
 	// Key: Value
 	KeyValueExpr struct {
 		Key, Value Expr
+		Short      bool // Gloss: written :Key, short for Key: Key
 		expr
 	}
 
@@ -247,6 +271,9 @@ type (
 		// checker turns it into the expression statement "expr" if the
 		// function has no results.
 		ArrowExpr bool
+		// Gloss: Block reports that the literal is the block of go { ... },
+		// defer { ... } or a generator body.
+		Block bool
 		expr
 	}
 
@@ -416,12 +443,14 @@ type (
 
 	// Fun(ArgList[0], ArgList[1], ...)
 	CallExpr struct {
-		Fun     Expr
-		ArgList []Expr // nil means no arguments
-		HasDots bool   // last argument is followed by ...
-		Pipe    int    // Gloss: if > 0, ArgList[Pipe-1] |> Fun(other args)
-		Bare    bool   // Gloss: x |> Fun, written without an argument list
-		Cast    bool   // Gloss: cast(Fun) x
+		Fun      Expr
+		ArgList  []Expr // nil means no arguments
+		HasDots  bool   // last argument is followed by ...
+		Pipe     int    // Gloss: if > 0, ArgList[Pipe-1] |> Fun(other args)
+		Bare     bool   // Gloss: x |> Fun, written without an argument list
+		PipeRecv bool   // Gloss: x |> _.m(args); Fun is the selector x.m
+		Prefix   bool   // Gloss: clone x, written without parentheses
+		Cast     bool   // Gloss: cast(Fun) x
 		expr
 	}
 
@@ -581,6 +610,20 @@ type (
 
 	ReturnStmt struct {
 		Results Expr // nil means no explicit return values
+		stmt
+	}
+
+	// Gloss: go Call, an expression whose value is the goroutine's
+	// handle (a Task): t := go f(x). Call is a call or the call of a
+	// block, as in go { ... }.
+	GoExpr struct {
+		Call Expr
+		expr
+	}
+
+	// Gloss: yield Results, in a generator
+	YieldStmt struct {
+		Results Expr
 		stmt
 	}
 

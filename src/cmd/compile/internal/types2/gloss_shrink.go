@@ -33,7 +33,7 @@ func (check *Checker) ifLet(inner stmtContext, s *syntax.IfStmt) {
 	var x operand
 	check.expr(nil, &x, s.Cond)
 	if x.isValid() && !isPatternSubject(x.typ()) {
-		check.errorf(s.Cond, InvalidCond, "if let needs a value of an enum, tuple or union type, not %s", &x)
+		check.errorf(s.Cond, InvalidCond, "if pattern := value needs a value of an enum, tuple or union type, not %s", &x)
 		x.invalidate()
 	}
 	check.openScope(s.Then, "block")
@@ -386,16 +386,25 @@ func (check *Checker) checkMutable(x syntax.Expr, what string) bool {
 	return true
 }
 
-// odinConstCheck reports a Go const declaration in Gloss code, which
-// declares constants Odin-style: N :: v or N : T : v.
+// odinConstCheck reports an Odin-style constant declaration, N :: v, in
+// Gloss code: Gloss declares constants with const.
 func (check *Checker) odinConstCheck(d *syntax.ConstDecl) {
-	if !check.shrunk() || d.Odin {
+	if !check.shrunk() || !d.Odin || !glossStrict {
 		return
 	}
-	n := d.NameList[0].Value
-	if d.Type != nil {
-		check.errorf(d, UnsupportedFeature, "Gloss declares constants as %s : %s : value, not with const", n, syntax.String(d.Type))
-	} else {
-		check.errorf(d, UnsupportedFeature, "Gloss declares constants as %s :: value, not with const", n)
+	check.error(d, UnsupportedFeature, "Gloss declares constants with const, not ::")
+}
+
+// glossStrict enables the errors for the syntax that tour-syntax replaces
+// (func, ::, if let, (f: v) values, [k: v] maps, ...). It is off while
+// the tests and examples are migrated.
+const glossStrict = true
+
+// pubName returns the name of the object a Gloss declaration declares for
+// name: capitalized if the declaration is pub, so that Go exports it.
+func pubName(pub bool, name string) string {
+	if pub {
+		return syntax.ExportedName(name)
 	}
+	return name
 }

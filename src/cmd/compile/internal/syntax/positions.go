@@ -252,6 +252,8 @@ func EndPos(n Node) Pos {
 				continue
 			}
 			m = n.X
+		case *GoExpr:
+			m = n.Call
 		case *CallExpr:
 			if l := lastExpr(n.ArgList); l != nil {
 				m = l
@@ -343,6 +345,8 @@ func EndPos(n Node) Pos {
 				continue
 			}
 			return n.Pos()
+		case *YieldStmt:
+			m = n.Results
 		case *IfStmt:
 			if n.Else != nil {
 				m = n.Else

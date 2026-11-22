@@ -73,6 +73,9 @@ func (check *Checker) switchExpr(x *operand, e *syntax.SwitchExpr, hint Type) {
 		return
 
 	case e.Tag != nil && isPatternSubject(tag.typ()):
+		if r := check.refGetSubject(e.Tag, &tag, e.Body); r != nil {
+			e.Tag = r
+		}
 		saved := check.narrowVar
 		check.narrowVar = nil
 		if AsUnionType(tag.typ()) != nil {

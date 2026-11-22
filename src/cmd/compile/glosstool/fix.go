@@ -34,6 +34,7 @@ import (
 func runFix(args []string) int {
 	fs := flag.NewFlagSet("fix", flag.ExitOnError)
 	write := fs.Bool("w", false, "write the result to the files")
+	tour := fs.Bool("tour", false, "rewrite to the syntax of the tour: fn, const, if P := v, {f: v} and {k: v}")
 	fs.Parse(args)
 	status := 0
 	for _, file := range fs.Args() {
@@ -43,7 +44,12 @@ func runFix(args []string) int {
 			status = 1
 			continue
 		}
-		out, err := fixSource(file, src, packageVariants(file))
+		var out []byte
+		if *tour {
+			out, err = fixTourSource(file, src)
+		} else {
+			out, err = fixSource(file, src, packageVariants(file))
+		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%s: %v\n", file, err)
 			status = 1

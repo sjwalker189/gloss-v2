@@ -58,9 +58,9 @@ func TestGlossExprs(t *testing.T) {
 		{`(a, b)`, `(a, b)`}, // a tuple
 
 		// composite literals without type
-		{`{a: 1, b: "x"}`, `{ a: 1, b: "x", }`},
+		{`{a: 1, b: "x"}`, `{a: 1, b: "x"}`},
 		{`{}`, `{}`},
-		{`f({x: 1})`, `f({ x: 1, })`},
+		{`f({x: 1})`, `f({x: 1})`},
 		{`T{...a, b: 1}`, `T{...a, b: 1}`},
 		{`{...a, ...b}`, `{...a, ...b}`},
 
@@ -75,7 +75,7 @@ func TestGlossExprs(t *testing.T) {
 		{`f(...t)`, `f(...t)`},
 		{`f(a, ...t, b)`, `f(a, ...t, b)`},
 		{`[](string, int){("a", 1)}`, `[](string, int){("a", 1)}`},
-		{`func(p (int, int)) ((int, int), error) { return }`, `func(p (int, int)) ((int, int), error) { return }`},
+		{`fn(p (int, int)) ((int, int), error) { return }`, `func(p (int, int)) ((int, int), error) { return }`}, // expressions print Go's func
 		{`map[(int, int)]bool{}`, `map[(int, int)]bool{}`},
 
 		// casts
@@ -89,17 +89,21 @@ func TestGlossExprs(t *testing.T) {
 		// constructors, lists, maps and pipelines
 		{`User(name: "a", age: 3)`, `User(name: "a", age: 3)`},
 		{`User(...u, age: 4)`, `User(...u, age: 4)`},
-		{`(name: "a", ...u)`, `(name: "a", ...u)`},
-		{`(...u, age: 4)`, `(...u, age: 4)`},
+		{`{name: "a", ...u}`, `{name: "a", ...u}`},
+		{`{1, 2}`, `{1, 2}`},
+		{`{"a": 1}`, `{"a": 1}`},
+		{`{}`, `{}`},
+		{`clone x`, `clone x`},
+		{`f(a: 1, :b)`, `f(a: 1, :b)`},
+		{`xs |> _.map(f)`, `xs |> _.map(f)`},
+		{`{...u, age: 4}`, `{...u, age: 4}`},
 		{`.Circle(r: 1)`, `.Circle(r: 1)`},
 		{`[1, 2, 3]`, `[1, 2, 3]`},
 		{`[]`, `[]`},
 		{`[x]`, `[x]`},
 		{`[a[0], b]`, `[a[0], b]`},
 		{`[[1], [2, 3]]`, `[[1], [2, 3]]`},
-		{`["a": 1, "b": 2]`, `["a": 1, "b": 2]`},
-		{`[:]`, `[:]`},
-		{`[]int{1}`, `[]int{1}`},
+						{`[]int{1}`, `[]int{1}`},
 		{`[3]int{}`, `[3]int{}`},
 		{`[...]int{1}`, `[...]int{1}`},
 		{`[n][]T{}`, `[n][]T{}`},
@@ -127,7 +131,7 @@ func TestGlossExprs(t *testing.T) {
 }
 
 func TestGlossOverloadDecl(t *testing.T) {
-	f, err := parseGloss(t, "package p\nfunc area = { areaCircle, shapes.AreaRect }\nfunc f() {}\n")
+	f, err := parseGloss(t, "package p\nfn area = { areaCircle, shapes.AreaRect }\nfn f() {}\n")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +149,7 @@ func TestGlossOverloadDecl(t *testing.T) {
 
 func TestGlossErrors(t *testing.T) {
 	for _, test := range []struct{ src, err string }{
-		{`package p; func f() { if x := {a: 1}; x.a > 0 {} }`, "expected"},
+		{`package p; fn f() { if x := {a: 1}; x.a > 0 {} }`, "expected"},
 		{`package p; var _ = (f(), 1) => 2`, "unexpected =>"},
 		{`package p; var _ = (x.y) => 2`, "arrow function parameters must be named"},
 	} {
@@ -161,7 +165,7 @@ func TestGlossNotInGo(t *testing.T) {
 	for _, src := range []string{
 		`package p; var _ = x => x`,
 		`package p; var _ = {a: 1}`,
-		`package p; func area = {f}`,
+		`package p; fn area = {f}`,
 	} {
 		_, err := Parse(NewFileBase("x.go"), strings.NewReader(src), nil, nil, 0)
 		if err == nil {
@@ -219,7 +223,7 @@ func TestGlossPatternsAndTry(t *testing.T) {
 		}
 	}
 
-	f, err := parseGloss(t, "package p\nfunc f() {\n\tswitch s {\n\tcase .Some(v) if v > 0:\n\t\tg(v)\n\tcase .None, .Some(_):\n\t}\n\tx := f()?\n\t_ = x\n}\n")
+	f, err := parseGloss(t, "package p\nfn f() {\n\tswitch s {\n\tcase .Some(v) if v > 0:\n\t\tg(v)\n\tcase .None, .Some(_):\n\t}\n\tx := f()?\n\t_ = x\n}\n")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -234,7 +238,7 @@ func TestGlossUnions(t *testing.T) {
 type ID = int | string
 type N = []int | map[string]int | nil
 type G = [](int | string)
-func f(x int | string | nil) int | string { return x }
+fn f(x int | string | nil) int | string { return x }
 var _ = x is string && y is int
 `)
 	if err != nil {
@@ -265,8 +269,8 @@ var _ = x is string && y is int
 }
 
 func TestFormatGloss(t *testing.T) {
-	src := "package p\n\n\n\nfunc f(s Shape) int {\n  x := switch s {\n        case .A: 1\n  default: 2\n }   \n\tif x > 0 {\n// comment\n\t\t\treturn foo(\n1,\n2)\n\t}\n  raw := `a\n   b`\n  _ = raw\n\treturn x\n}\n\n\n"
-	want := "package p\n\nfunc f(s Shape) int {\n\tx := switch s {\n\tcase .A: 1\n\tdefault: 2\n\t}\n\tif x > 0 {\n\t\t// comment\n\t\treturn foo(\n\t\t\t1,\n\t\t\t2)\n\t}\n\traw := `a\n   b`\n\t_ = raw\n\treturn x\n}\n"
+	src := "package p\n\n\n\nfn f(s Shape) int {\n  x := switch s {\n        case .A: 1\n  default: 2\n }   \n\tif x > 0 {\n// comment\n\t\t\treturn foo(\n1,\n2)\n\t}\n  raw := `a\n   b`\n  _ = raw\n\treturn x\n}\n\n\n"
+	want := "package p\n\nfn f(s Shape) int {\n\tx := switch s {\n\tcase .A: 1\n\tdefault: 2\n\t}\n\tif x > 0 {\n\t\t// comment\n\t\treturn foo(\n\t\t\t1,\n\t\t\t2)\n\t}\n\traw := `a\n   b`\n\t_ = raw\n\treturn x\n}\n"
 	got, err := FormatGloss([]byte(src))
 	if err != nil {
 		t.Fatal(err)
@@ -278,11 +282,11 @@ func TestFormatGloss(t *testing.T) {
 	if string(again) != string(got) {
 		t.Errorf("not idempotent:\n%s", again)
 	}
-	nested := "package p\n\nfunc f() {\n\treturn g(switch s {\n\tcase .A: 1\n\tdefault: 2\n\t})\n}\n"
+	nested := "package p\n\nfn f() {\n\treturn g(switch s {\n\tcase .A: 1\n\tdefault: 2\n\t})\n}\n"
 	if got, _ := FormatGloss([]byte(nested)); string(got) != nested {
 		t.Errorf("nested closers: got:\n%s", got)
 	}
-	if _, err := FormatGloss([]byte("package p\nfunc {")); err == nil {
+	if _, err := FormatGloss([]byte("package p\nfn {")); err == nil {
 		t.Error("formatted invalid source")
 	}
 }
@@ -342,7 +346,7 @@ func TestGlossTemplatesTodoEcho(t *testing.T) {
 	}
 
 	// The formatter keeps template literals as written.
-	src := "package p\n\nfunc f() {\n\ts := `a ${x}\n   b ${y}\n  `\n}\n"
+	src := "package p\n\nfn f() {\n\ts := `a ${x}\n   b ${y}\n  `\n}\n"
 	if got, err := FormatGloss([]byte(src)); err != nil || string(got) != src {
 		t.Errorf("FormatGloss: got %q, %v", got, err)
 	}
@@ -354,7 +358,7 @@ Pi :: 3.14
 Max : int : 10
 A, B :: 1, "b"
 T : List[int] : nil
-func f() {
+fn f() {
 	N :: 2
 	K : float : 0.5
 outer:
@@ -374,7 +378,7 @@ a: b: for {}
 Pi :: 3.14
 Max : int : 10
 A, B :: 1, "b"
-func f() {
+fn f() {
 	N :: 2
 	K : float : 0.5
 outer:

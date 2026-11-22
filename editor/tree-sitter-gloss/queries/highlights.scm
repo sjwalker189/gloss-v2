@@ -108,6 +108,11 @@
   "select"
   "var"
   "fallthrough"
+  "pub"
+  "yield"
+  "clone"
+  "send"
+  "recv"
 ] @keyword
 
 [
@@ -116,7 +121,7 @@
   "interface"
 ] @keyword.type
 
-"func" @keyword.function
+"fn" @keyword.function
 
 "return" @keyword.return
 
@@ -264,9 +269,6 @@
 
 "is" @keyword.operator
 
-(if_statement
-  "let" @keyword.conditional)
-
 [
   "echo"
   "todo"
@@ -346,5 +348,3 @@
 (keyed_argument
   label: (field_identifier) @variable.member)
 
-(constant_declaration
-  name: (identifier) @constant)

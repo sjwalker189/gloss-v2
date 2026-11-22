@@ -92,6 +92,9 @@ func (check *Checker) funcLit(x *operand, e *syntax.FuncLit) {
 			// be part of a type definition to which the function
 			// body refers. Instead, type-check as soon as possible,
 			// but before the enclosing scope contents changes (go.dev/issue/22992).
+			if check.gloss() && !e.Arrow {
+				check.lowerGenerator(e.Type, e.Body)
+			}
 			check.later(func() {
 				check.funcBody(decl, "<function literal>", sig, e.Body, iota)
 			}).describef(e, "func literal")
@@ -107,10 +110,14 @@ func (check *Checker) funcLit(x *operand, e *syntax.FuncLit) {
 func (check *Checker) compositeLit(x *operand, e *syntax.CompositeLit, hint Type) {
 	if check.shrunk() && e.Form == syntax.BraceLit {
 		if e.Type != nil {
-			check.errorf(e, UnsupportedFeature, "Gloss has no composite literals: construct the value with %s(...), or write a list [...] or map [k: v]", syntax.String(e.Type))
+			check.errorf(e, UnsupportedFeature, "Gloss has no composite literals: construct the value with %s(...), or write a list [...] or map {k: v}", syntax.String(e.Type))
 		} else {
-			check.error(e, UnsupportedFeature, "Gloss has no composite literals: write (k: v, ...) for a struct value, [...] for a list or [k: v] for a map")
+			check.error(e, UnsupportedFeature, "Gloss has no composite literals: write {f: v, ...} for a struct value, [...] for a list or {k: v} for a map")
 		}
+	}
+	if check.gloss() && e.Type == nil && e.Form == syntax.ObjLit {
+		// Gloss: {...} is a struct value or a map, whichever is expected.
+		e.Form = objLitForm(e, hint)
 	}
 	if check.gloss() && e.Type == nil {
 		switch e.Form {
@@ -237,6 +244,14 @@ func (check *Checker) compositeLitBody(x *operand, e *syntax.CompositeLit, typ, 
 				// so we don't drop information on the floor
 				var vhint Type // Gloss: the field type is the expected type of the value
 				if check.gloss() && key != nil {
+					// Gloss: the fields of a pub type are declared capitalized.
+					if obj, _, _ := lookupFieldOrMethod(utyp, false, check.pkg, key.Value, false); obj == nil {
+						if c := glossExported(key.Value); c != key.Value {
+							if obj, _, _ := lookupFieldOrMethod(utyp, false, check.pkg, c, false); obj != nil {
+								key.Value = c
+							}
+						}
+					}
 					if obj, _, _ := lookupFieldOrMethod(utyp, false, check.pkg, key.Value, false); obj != nil {
 						if fld, _ := obj.(*Var); fld != nil {
 							vhint = fld.typ

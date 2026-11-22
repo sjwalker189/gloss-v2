@@ -328,3 +328,113 @@ func (check *Checker) useElems(elems []syntax.Expr, keys bool) {
 		}
 	}
 }
+
+// inferredConversion type-checks the conversion call of a Gloss generic
+// type without type arguments, such as List(xs) or Map(m): the type
+// arguments are inferred by unifying the type's underlying type with the
+// type of the argument. x is the generic type.
+func (check *Checker) inferredConversion(x *operand, call *syntax.CallExpr) exprKind {
+	G := x.typ()
+	var tparams []*TypeParam
+	var under Type
+	switch g := Unalias(G).(type) {
+	case *Named:
+		tparams, under = g.TypeParams().list(), g.Underlying()
+	}
+	if a, ok := G.(*Alias); ok && a.TypeParams().Len() > 0 {
+		tparams, under = a.TypeParams().list(), a.fromRHS
+	}
+	var y operand
+	check.expr(nil, &y, call.ArgList[0])
+	x.expr = call
+	if !y.isValid() {
+		x.invalidate()
+		return conversion
+	}
+	if tparams == nil || under == nil {
+		check.errorf(call.Fun, WrongTypeArgCount, "cannot use generic type %s without instantiation", call.Fun)
+		x.invalidate()
+		return conversion
+	}
+	u := newUnifier(check, tparams, nil, false)
+	var targs []Type
+	if u.unify(under, y.typ().Underlying(), 0) {
+		targs = u.inferred(tparams)
+	}
+	for _, t := range targs {
+		if t == nil {
+			targs = nil
+			break
+		}
+	}
+	if targs == nil {
+		check.errorf(call, CannotInferTypeArgs, "cannot infer type arguments of %s from %s", call.Fun, y.typ())
+		x.invalidate()
+		return conversion
+	}
+	T := check.instance(call.Fun.Pos(), G.(genericType), targs, nil, check.context())
+	check.recordTypeAndValue(call.Fun, typexpr, T, nil)
+	check.conversion(&y, T)
+	*x = y
+	x.expr = call
+	return conversion
+}
+
+// labeledArgs puts the labeled arguments of the Gloss call f(a: 1, b: 2)
+// in the order of the parameters of sig, replacing call.ArgList by their
+// values. A call's arguments are all labeled or all positional, and a
+// labeled call names every parameter except a final variadic one. It
+// reports whether the arguments were valid.
+func (check *Checker) labeledArgs(call *syntax.CallExpr, sig *Signature) bool {
+	params := sig.params.vars
+	n := len(params)
+	if sig.variadic {
+		n--
+	}
+	vals := make([]syntax.Expr, len(params))
+	ok := true
+	for _, a := range call.ArgList {
+		kv, isKV := a.(*syntax.KeyValueExpr)
+		if !isKV {
+			check.error(a, InvalidCall, "cannot mix positional and labeled arguments")
+			return false
+		}
+		name, isName := kv.Key.(*syntax.Name)
+		if !isName {
+			check.errorf(kv.Key, InvalidCall, "argument label %s is not a name", kv.Key)
+			ok = false
+			continue
+		}
+		i := -1
+		for j, p := range params {
+			if p.name == name.Value {
+				i = j
+				break
+			}
+		}
+		switch {
+		case i < 0:
+			check.errorf(name, InvalidCall, "%s has no parameter named %s", call.Fun, name.Value)
+			ok = false
+		case i >= n:
+			check.errorf(name, InvalidCall, "cannot label the variadic argument %s", name.Value)
+			ok = false
+		case vals[i] != nil:
+			check.errorf(name, DuplicateLitField, "duplicate argument %s", name.Value)
+			ok = false
+		default:
+			vals[i] = kv.Value
+		}
+	}
+	if !ok {
+		return false
+	}
+	for i := range n {
+		if vals[i] == nil {
+			check.errorf(call, WrongArgCount, "missing argument %s in call to %s", params[i].name, call.Fun)
+			return false
+		}
+	}
+	call.ArgList = vals[:n]
+	return true
+}

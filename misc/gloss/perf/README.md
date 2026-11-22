@@ -3,8 +3,12 @@
 The same nine workloads written idiomatically in Go (`gobench`) and in
 Gloss (`glbench`): error handling, sum types, expression trees, collection
 pipelines, optional lookups, dynamic values, context, string formatting and
-multiple results. Both versions compute identical checksums
-(`go test -run TestChecksums -v ./...`).
+multiple results. `tour.go`/`tour.gl` add the features of the tour syntax:
+chained List methods and pipelines, Map methods, generators, Option-linked
+lists walked with `for Some(e) := cur`, `clone` and `cmp` (against
+hand-written deep copies and comparisons), goroutine handles, channels, and
+object literals with labeled arguments. Both versions compute identical
+checksums (`go test -run 'Checksums' -v ./...`).
 
 With the fork's toolchain on `PATH` and `GOROOT` set to the fork:
 

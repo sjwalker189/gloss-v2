@@ -6,11 +6,30 @@ files), the Go-based language in this repository (see `../../GLOSS.md`).
 `grammar.js` extends the Go grammar of
 [tree-sitter-go](https://github.com/tree-sitter/tree-sitter-go)
 (vendored as `go.js`, MIT, see `LICENSE-tree-sitter-go`) with the Gloss
-constructs: enums, tuples, unions, `move struct` types, arrow functions,
-switch expressions and patterns with guards, `x?`, `x is T`, `.Variant`,
-`...spread`, `if let`, constructors (`User(name: "a")`, `(k: v)`), list and
-map literals (`[1, 2]`, `["a": 1]`, `[:]`), pipelines (`x |> f`), casts, overload sets, template literals (`` `a ${x}` ``), `echo` and `todo`. The queries in `queries/` are based
-on nvim-treesitter's Go queries (Apache-2.0).
+syntax:
+
+- `fn` in place of Go's `func` (declarations, methods, literals, types),
+  and `pub` before a top-level `fn`, `type`, `var` or `const`;
+- Go's `const` declarations;
+- enums, tuples, unions, `move struct` types and overload sets
+  (`fn area = { areaCircle, areaRect }`);
+- arrow functions, switch expressions and patterns with guards, `x?`,
+  `x is T`, `.Variant`, `...spread`, casts, `clone x`;
+- pattern tests `if Some(x) := v { ... }` and loops `for Some(e) := cur { ... }`;
+- constructors with labeled arguments (`User(name: "a")`, `f(:a, :b)`),
+  object literals (`{f: v}`, `{...s, f: v}`, `{1, 2}`, `{"a": 1}`, `{}`)
+  and list literals (`[1, 2]`);
+- channel directions `send chan T` / `recv chan T` and channel
+  constructors `chan T(n)`;
+- `go { ... }` / `defer { ... }` blocks, `t := go f(x)` handles, `yield v`;
+- pipelines (`x |> f(a)`, `x |> _.m()`), template literals
+  (`` `a ${x}` ``), `echo` and `todo`;
+- keywords as names after `.` and as method names (`xs.map(f)`,
+  `fn (l List[T]) map[U any](...)`).
+
+A file holds declarations only: unlike tree-sitter-go, statements are not
+accepted at the top level. The queries in `queries/` are based on
+nvim-treesitter's Go queries (Apache-2.0).
 
 ```sh
 tree-sitter generate   # regenerate src/ after editing grammar.js

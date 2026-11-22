@@ -75,6 +75,24 @@ func (check *Checker) needsExpected(e syntax.Expr) bool {
 		_, obj := check.lookupScope(n.Value)
 		return obj == nil
 	}
+	if c, ok := syntax.Unparen(e).(*syntax.CallExpr); ok {
+		// A variant written without a dot, such as Rect(w: 2, h: 3).
+		if n, ok := c.Fun.(*syntax.Name); ok && n.Value != "" && 'A' <= n.Value[0] && n.Value[0] <= 'Z' {
+			_, obj := check.lookupScope(n.Value)
+			if obj == nil {
+				return true
+			}
+			// The call of a generic function such as Some, whose type
+			// arguments may come from the expected type: Some(None).
+			if f, ok := obj.(*Func); ok && f.Signature().TypeParams().Len() > 0 {
+				for _, a := range c.ArgList {
+					if check.needsExpected(a) {
+						return true
+					}
+				}
+			}
+		}
+	}
 	return false
 }
 
@@ -170,6 +188,9 @@ func (check *Checker) checkDeferredArgs(pos syntax.Pos, sig *Signature, n int, p
 // inferred from its elements.
 func selfTypedLit(check *Checker, e syntax.Expr) bool {
 	lit, ok := syntax.Unparen(e).(*syntax.CompositeLit)
+	if ok && lit.Type == nil && lit.Form == syntax.ObjLit && mapShaped(lit) {
+		return !check.needsExpected(lit.ElemList[0].(*syntax.KeyValueExpr).Key)
+	}
 	if !ok || lit.Type != nil || lit.Form != syntax.ListLit && lit.Form != syntax.MapLit {
 		return false
 	}
@@ -505,6 +526,10 @@ func structFieldIndex(s *Struct, pkg *Package, name string) int {
 		if f.sameId(pkg, name, false) {
 			return i
 		}
+	}
+	if c := glossExported(name); c != name {
+		// the field name of a pub type, declared capitalized
+		return structFieldIndex(s, pkg, c)
 	}
 	return -1
 }
@@ -925,8 +950,8 @@ func (check *Checker) asGoResult(x *operand, t *Tuple) bool {
 
 // extensionReceiver reports whether x, the operand of the selector e, is
 // a slice or map that has the methods of the corresponding prelude type
-// (ListMethods or MapMethods). If so, it converts x, and e.X, to that type: xs.Map(f)
-// becomes ListMethods[T](xs).Map(f).
+// (List or Map). If so, it converts x, and e.X, to that type: xs.Map(f)
+// becomes List[T](xs).Map(f).
 func (check *Checker) extensionReceiver(x *operand, e *syntax.SelectorExpr) bool {
 	if check.prelude == nil || !isValid(x.typ()) {
 		return false
@@ -935,9 +960,9 @@ func (check *Checker) extensionReceiver(x *operand, e *syntax.SelectorExpr) bool
 	var targs []Type
 	switch u := x.typ().Underlying().(type) {
 	case *Slice:
-		name, targs = "ListMethods", []Type{u.elem}
+		name, targs = "List", []Type{u.elem}
 	case *Map:
-		name, targs = "MapMethods", []Type{u.key, u.elem}
+		name, targs = "Map", []Type{u.key, u.elem}
 	default:
 		return false
 	}
@@ -965,4 +990,67 @@ func (check *Checker) extensionReceiver(x *operand, e *syntax.SelectorExpr) bool
 	x.typ_ = T
 	x.expr = conv
 	return true
+}
+
+// glossExported returns name with its first letter upper case: the Go
+// name that the lowerCamelCase Gloss name refers to. It returns name
+// itself if that doesn't start with a lower case letter.
+func glossExported(name string) string {
+	if name == "" || name[0] < 'a' || name[0] > 'z' {
+		return name
+	}
+	return string(name[0]-'a'+'A') + name[1:]
+}
+
+// mapShaped reports whether the Gloss object literal e looks like a map
+// literal: it has entries, all of them key: value, and no key is a bare
+// name (a bare name is a struct field: {name: v}).
+func mapShaped(e *syntax.CompositeLit) bool {
+	if len(e.ElemList) == 0 {
+		return false
+	}
+	for _, el := range e.ElemList {
+		kv, ok := el.(*syntax.KeyValueExpr)
+		if !ok {
+			return false
+		}
+		if _, ok := kv.Key.(*syntax.Name); ok {
+			return false
+		}
+	}
+	return true
+}
+
+// objLitForm returns the form of the Gloss object literal {...} e with
+// the expected type hint: a map literal if a map is expected, or if
+// nothing is and e looks like a map; otherwise a struct value.
+func objLitForm(e *syntax.CompositeLit, hint Type) syntax.LitForm {
+	if hint != nil {
+		if u := AsUnionType(hint); u != nil {
+			for i := range len(u.fields) - 1 {
+				if m := unionMember(u, i); m != nil {
+					if _, ok := m.Underlying().(*Map); ok && (mapShaped(e) || len(e.ElemList) == 0) {
+						return syntax.MapLit
+					}
+				}
+			}
+			return syntax.ParenLit
+		}
+		if u, _ := commonUnder(hint, nil); u != nil {
+			switch u.(type) {
+			case *Map:
+				return syntax.MapLit
+			case *Struct:
+				return syntax.ParenLit
+			}
+			if mapShaped(e) {
+				return syntax.MapLit
+			}
+			return syntax.ParenLit
+		}
+	}
+	if mapShaped(e) || len(e.ElemList) == 0 {
+		return syntax.MapLit
+	}
+	return syntax.ParenLit
 }

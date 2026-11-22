@@ -90,6 +90,10 @@ func (check *Checker) structType(styp *Struct, e *syntax.StructType) {
 
 		pos := ident.Pos()
 		name := ident.Value
+		if check.pubFields && !embedded {
+			// Gloss: the fields of a pub type are exported.
+			name = syntax.ExportedName(name)
+		}
 		fld := NewField(pos, check.pkg, name, typ, embedded)
 		// spec: "Within a struct, non-blank field names must be unique."
 		if name == "_" || check.declareInSet(&fset, pos, fld) {

@@ -22,6 +22,23 @@ func (check *Checker) ident(x *operand, e *syntax.Name, wantType bool) {
 	x.expr = e
 
 	scope, obj := check.lookupScope(e.Value)
+	if obj == nil && check.gloss() {
+		// Gloss: names are lowerCamelCase; inspect is the prelude's Inspect.
+		if c := glossExported(e.Value); c != e.Value {
+			if s, o := check.lookupScope(c); o != nil {
+				e.Value = c
+				scope, obj = s, o
+			}
+		}
+		if obj == nil && (e.Value == "clone" || e.Value == "cmp") && check.prelude != nil {
+			// Gloss: clone x and cmp(a, b) call the prelude's
+			// Gloss_clone and Gloss_cmp.
+			if fn := check.preludeFunc("Gloss_" + e.Value); fn != nil {
+				e.Value = fn.name
+				scope, obj = check.prelude.scope, fn
+			}
+		}
+	}
 	switch obj {
 	case nil:
 		if e.Value == "_" {
@@ -335,9 +352,6 @@ func (check *Checker) typInternal(e0 syntax.Expr, def *TypeName) (T Type) {
 		// report error if we encountered [...]
 
 	case *syntax.SliceType:
-		if check.shrunk() {
-			check.errorf(e0, UnsupportedFeature, "Gloss has no slice types: use List[%s]", syntax.String(e.Elem))
-		}
 		typ := new(Slice)
 		typ.elem = check.varType(e.Elem)
 		return typ
@@ -387,9 +401,6 @@ func (check *Checker) typInternal(e0 syntax.Expr, def *TypeName) (T Type) {
 		return typ
 
 	case *syntax.MapType:
-		if check.shrunk() {
-			check.errorf(e0, UnsupportedFeature, "Gloss has no map types: use Map[%s, %s]", syntax.String(e.Key), syntax.String(e.Value))
-		}
 		typ := new(Map)
 		typ.key = check.varType(e.Key)
 		typ.elem = check.varType(e.Value)

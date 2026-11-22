@@ -13,6 +13,8 @@
 
 const Go = require('./go');
 
+const terminator = choice(/\n/, ';', '\0');
+
 const PREC = {
   primary: 7,
   unary: 6,
@@ -22,6 +24,19 @@ const PREC = {
 
 module.exports = grammar(Go, {
   name: 'gloss',
+
+  reserved: {
+    // Go's keywords, with `fn` for `func`.
+    global: $ => [
+      'break', 'default', 'fn', 'interface', 'select',
+      'case', 'defer', 'go', 'map', 'struct',
+      'chan', 'else', 'goto', 'package', 'switch',
+      'const', 'fallthrough', 'if', 'range', 'type',
+      'continue', 'for', 'import', 'return', 'var',
+    ],
+    // After `.` (and as a method name) any keyword is a name: xs.map(f)
+    properties: $ => [],
+  },
 
   conflicts: ($, original) => original.concat([
     [$.parameter_declaration, $._expression],
@@ -53,28 +68,29 @@ module.exports = grammar(Go, {
     [$.expression_statement, $.literal_element],
     [$.for_clause],
     [$.type_parameter_declaration, $._simple_type],
-    [$._simple_type,$.labeled_statement,$.constant_declaration],
-    [$.labeled_statement,$.empty_labeled_statement,$._expression,$.constant_declaration],
-    [$._expression,$.constant_declaration],
+    [$.expression_list, $.if_statement],
+    [$.expression_list, $.for_statement],
   ]),
 
   rules: {
+    // A Gloss file holds declarations only (Go's grammar also accepts
+    // statements, which would make `fn (r T) map[...]` ambiguous).
+    source_file: $ => seq(
+      repeat(seq(choice($._top_level_declaration, $._declaration), terminator)),
+      optional(choice($._top_level_declaration, $._declaration)),
+    ),
+
     _top_level_declaration: ($, original) => choice(original, $.overload_declaration),
 
-    _declaration: ($, original) => choice(original, $.constant_declaration),
+    // pub const (...), pub type T ..., pub var x = 1
+    const_declaration: ($, original) => seq(optional('pub'), original),
+    type_declaration: ($, original) => seq(optional('pub'), original),
+    var_declaration: ($, original) => seq(optional('pub'), original),
 
-    // Pi :: 3.14, Max : int : 10 (Odin-style constants)
-    constant_declaration: $ => prec.dynamic(10, seq(
-      field('name', commaSep1($.identifier)),
-      ':',
-      optional(field('type', $._type)),
-      ':',
-      field('value', $.expression_list),
-    )),
-
-    // func area = { areaCircle, areaRect }
+    // fn area = { areaCircle, areaRect }
     overload_declaration: $ => seq(
-      'func',
+      optional('pub'),
+      'fn',
       field('name', $.identifier),
       '=',
       '{',
@@ -128,22 +144,24 @@ module.exports = grammar(Go, {
       )),
     ),
 
-    // func (s Slice[T]) Map[U any](f func(T) U) Slice[U] (Go 1.27)
+    // pub fn (s Slice[T]) map[U any](f fn(T) U) Slice[U]
     method_declaration: $ => prec.right(1, seq(
-      'func',
+      optional('pub'),
+      'fn',
       field('receiver', $.parameter_list),
-      field('name', alias($.identifier, $.field_identifier)),
+      field('name', alias(reserved('properties', $.identifier), $.field_identifier)),
       field('type_parameters', optional($.type_parameter_list)),
       field('parameters', $.parameter_list),
       field('result', optional($._result)),
       field('body', optional($.block)),
     )),
 
-    // A result type may be a union: func f() int | nil
+    // A result type may be a union: fn f() int | nil
     _result: $ => choice($.parameter_list, $._simple_type, $.union_type),
 
     function_declaration: $ => prec.right(1, seq(
-      'func',
+      optional('pub'),
+      'fn',
       field('name', $.identifier),
       field('type_parameters', optional($.type_parameter_list)),
       field('parameters', $.parameter_list),
@@ -152,7 +170,7 @@ module.exports = grammar(Go, {
     )),
 
     func_literal: $ => seq(
-      'func',
+      'fn',
       field('parameters', $.parameter_list),
       field('result', optional($._result)),
       field('body', $.block),
@@ -161,7 +179,7 @@ module.exports = grammar(Go, {
     _expression: ($, original) => choice(
       original,
       $.arrow_function,
-      $.inferred_composite_literal,
+      $.object_literal,
       $.tuple_expression,
       $.tuple_index_expression,
       $.implicit_selector,
@@ -173,10 +191,71 @@ module.exports = grammar(Go, {
       $.echo_expression,
       $.todo_expression,
       $.pipe_expression,
-      $.struct_value,
       $.list_literal,
-      $.map_literal,
+      $.clone_expression,
+      $.go_expression,
     ),
+
+    // fn(int) string
+    function_type: $ => prec.right(seq(
+      'fn',
+      field('parameters', $.parameter_list),
+      field('result', optional(choice($.parameter_list, $._simple_type))),
+    )),
+
+    // chan T, send chan T, recv chan T (and Go's chan<- T, <-chan T)
+    channel_type: $ => prec.left(choice(
+      seq('chan', field('value', $._type)),
+      seq('chan', '<-', field('value', $._type)),
+      prec(PREC.unary, seq('<-', 'chan', field('value', $._type))),
+      seq(field('direction', choice('send', 'recv')), 'chan', field('value', $._type)),
+    )),
+
+    // chan T(n), chan T(), struct{ ... }(a, b): a type is its own
+    // constructor
+    call_expression: ($, original) => choice(
+      original,
+      prec(PREC.primary, seq(
+        field('function', choice($.channel_type, $.struct_type)),
+        field('arguments', $.argument_list),
+      )),
+    ),
+
+    // xs.map(f), wg.go(f): any keyword can follow `.`
+    selector_expression: $ => prec(PREC.primary, seq(
+      field('operand', $._expression),
+      '.',
+      field('field', alias(reserved('properties', $.identifier), $.field_identifier)),
+    )),
+
+    // clone x
+    clone_expression: $ => prec.right(PREC.unary, seq(
+      'clone',
+      field('operand', $._expression),
+    )),
+
+    // t := go f(x), t = go { ... }
+    go_expression: $ => prec.right(-1, choice(
+      prec.dynamic(10, seq('go', field('body', $.block))),
+      seq('go', field('body', $._expression)),
+    )),
+
+    // go f(x), go { ... }
+    go_statement: $ => prec(1, choice(
+      prec.dynamic(10, seq('go', field('body', $.block))),
+      seq('go', field('body', $._expression)),
+    )),
+
+    // defer f(x), defer { ... }
+    defer_statement: $ => choice(
+      prec.dynamic(10, seq('defer', field('body', $.block))),
+      seq('defer', field('body', $._expression)),
+    ),
+
+    _statement: ($, original) => choice(original, $.yield_statement),
+
+    // yield v, yield k, v
+    yield_statement: $ => seq('yield', field('value', $.expression_list)),
 
     // xs |> map(f) |> strings.Join(_, ", ")
     pipe_expression: $ => prec.left(PREC.comparative, seq(
@@ -185,20 +264,14 @@ module.exports = grammar(Go, {
       field('right', $._expression),
     )),
 
-    // name: "ada", in a constructor call User(name: "ada")
-    keyed_argument: $ => seq(
-      field('label', alias($.identifier, $.field_identifier)),
-      ':',
-      field('value', $._expression),
-    ),
-
-    // (name: "ada", ...u): a struct value whose type is inferred
-    struct_value: $ => seq(
-      '(',
-      choice($.keyed_argument, $.spread_element),
-      repeat(seq(',', choice($.keyed_argument, $.spread_element, $._expression))),
-      optional(','),
-      ')',
+    // User(name: "ada"), and the shorthand f(:a) for f(a: a)
+    keyed_argument: $ => choice(
+      seq(
+        field('label', alias($.identifier, $.field_identifier)),
+        ':',
+        field('value', $._expression),
+      ),
+      seq(':', field('label', alias($.identifier, $.field_identifier))),
     ),
 
     // [1, 2, 3], []
@@ -207,19 +280,6 @@ module.exports = grammar(Go, {
       optional(seq(commaSep1($._expression), optional(','))),
       ']',
     )),
-
-    // ["a": 1, "b": 2], [:]
-    map_literal: $ => seq(
-      '[',
-      choice(':', seq(commaSep1($.map_entry), optional(','))),
-      ']',
-    ),
-
-    map_entry: $ => seq(
-      field('key', $._expression),
-      ':',
-      field('value', $._expression),
-    ),
 
     // `text ${expr} text`: a raw string with substitutions
     raw_string_literal: $ => seq(
@@ -254,7 +314,7 @@ module.exports = grammar(Go, {
     arrow_function: $ => prec.right(PREC.arrow, seq(
       field('parameters', choice(alias($.identifier, $.arrow_parameter), $.arrow_parameters)),
       '=>',
-      field('body', choice($.block, $._expression)),
+      field('body', choice(prec.dynamic(10, $.block), $._expression)),
     )),
 
     arrow_parameters: $ => seq(
@@ -322,8 +382,9 @@ module.exports = grammar(Go, {
       '}',
     )),
 
-    // {x: 1}: a composite literal whose type is inferred
-    inferred_composite_literal: $ => prec(-2, field('body', $.literal_value)),
+    // {x: 1}, {...s, x: 1}, {1, 2}, {"a": 1}, {}: an object literal,
+    // whose type comes from its context
+    object_literal: $ => prec(-2, field('body', $.literal_value)),
 
     // A case of a switch on a union may be a type.
     pattern_list: $ => commaSep1(choice($._expression, $._type)),
@@ -364,7 +425,7 @@ module.exports = grammar(Go, {
 
     literal_element: ($, original) => choice(original, $.spread_element),
 
-    // if let Some(x) = opt { ... } else { ... }
+    // if Some(x) := opt { ... } else { ... }
     if_statement: $ => seq(
       'if',
       choice(
@@ -376,9 +437,8 @@ module.exports = grammar(Go, {
           field('condition', $._expression),
         ),
         seq(
-          'let',
           field('pattern', $._expression),
-          '=',
+          ':=',
           field('value', $._expression),
         ),
       ),
@@ -387,6 +447,22 @@ module.exports = grammar(Go, {
         'else',
         field('alternative', choice($.block, $.if_statement)),
       )),
+    ),
+
+    // for Some(e) := cur { ... }: loops while the pattern matches
+    for_statement: $ => seq(
+      'for',
+      optional(choice(
+        $._expression,
+        $.for_clause,
+        $.range_clause,
+        seq(
+          field('pattern', $._expression),
+          ':=',
+          field('value', $._expression),
+        ),
+      )),
+      field('body', $.block),
     ),
 
     // ...src

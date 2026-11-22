@@ -132,6 +132,7 @@ type Checker struct {
 	calling         *syntax.CallExpr           // Gloss: the call whose function is being checked
 	refStars        map[*syntax.Operation]bool // Gloss: *T receiver types written as Ref[T]
 	constructs      []construct                // Gloss: constructions written as calls or tuples, for lowering
+	pubFields       bool                       // Gloss: declaring the type of a pub type declaration
 	reported        bool                       // an error was reported (see variantPattern)
 	switchExprs     map[*syntax.SwitchExpr]*switchExprInfo
 	tries           map[*syntax.TryExpr]*tryInfo

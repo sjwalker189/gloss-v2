@@ -318,6 +318,12 @@ func (w walker) node(n Node) {
 			w.node(n.Results)
 		}
 
+	case *YieldStmt:
+		w.node(n.Results)
+
+	case *GoExpr:
+		w.node(n.Call)
+
 	case *IfStmt:
 		if n.Init != nil {
 			w.node(n.Init)

@@ -94,9 +94,14 @@ func isDerefPattern(e syntax.Expr, typ Type) bool {
 	if base == nil || AsEnumType(base) == nil && AsTupleType(base) == nil && AsUnionType(base) == nil {
 		return false
 	}
-	switch syntax.Unparen(e).(type) {
+	switch e := syntax.Unparen(e).(type) {
 	case *syntax.ImplicitSelector, *syntax.SelectorExpr, *syntax.CallExpr, *syntax.CompositeLit, *syntax.TupleExpr:
 		return true
+	case *syntax.Name:
+		// A variant of the enum written without a dot, such as Leaf.
+		if es := AsEnumType(base); es != nil {
+			return enumVariantIndex(es, e.Value) >= 0
+		}
 	}
 	return false
 }
@@ -621,9 +626,9 @@ func (check *Checker) showCtor(t Type, c ctor, sub []string) string {
 		f := enumVariantField(e, c.variant)
 		switch kindOfVariant(f.typ) {
 		case unitVariant:
-			return "." + f.name
+			return f.name
 		case tupleVariant:
-			return "." + f.name + "(" + strings.Join(sub, ", ") + ")"
+			return f.name + "(" + strings.Join(sub, ", ") + ")"
 		}
 		payload := f.typ.Underlying().(*Struct)
 		var elems []string
@@ -633,9 +638,9 @@ func (check *Checker) showCtor(t Type, c ctor, sub []string) string {
 			}
 		}
 		if len(elems) == 0 {
-			return "." + f.name + "{...}"
+			return f.name
 		}
-		return "." + f.name + "{" + strings.Join(elems, ", ") + "}"
+		return f.name + "(" + strings.Join(elems, ", ") + ")"
 	}
 	return "(" + strings.Join(sub, ", ") + ")"
 }
@@ -644,4 +649,41 @@ func (check *Checker) showCtor(t Type, c ctor, sub []string) string {
 type patternSwitchStmt struct {
 	stmt *syntax.SwitchStmt
 	*patternSwitch
+}
+
+// refGetSubject returns r if the subject e of a pattern switch is r.get(),
+// for a Ref r, and every clause can match through the Ref instead of a
+// copy of its value: its patterns are variant, tuple or literal patterns
+// (or _), and it has no guard. The switch then matches *r in place, which
+// saves copying the value. x, the subject's operand, becomes r's.
+func (check *Checker) refGetSubject(e syntax.Expr, x *operand, clauses []*syntax.CaseClause) syntax.Expr {
+	call, ok := syntax.Unparen(e).(*syntax.CallExpr)
+	if !ok || len(call.ArgList) != 0 || check.refCalls[call] == nil {
+		return nil
+	}
+	sel, ok := call.Fun.(*syntax.SelectorExpr)
+	if !ok || sel.Sel.Value != "Get" {
+		return nil
+	}
+	rt := check.exprType(sel.X)
+	if refBase(rt) == nil {
+		return nil
+	}
+	for _, c := range clauses {
+		if c.Guard != nil {
+			return nil
+		}
+		for _, p := range syntax.UnpackListExpr(c.Cases) {
+			if n, ok := syntax.Unparen(p).(*syntax.Name); ok && n.Value == "_" {
+				continue
+			}
+			if !isDerefPattern(p, rt) {
+				return nil
+			}
+		}
+	}
+	x.mode_ = variable
+	x.typ_ = rt
+	x.expr = sel.X
+	return sel.X
 }

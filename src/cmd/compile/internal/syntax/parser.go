@@ -41,6 +41,8 @@ type parser struct {
 	top    bool   // in top of file (before package clause)
 	fnest  int    // function nesting level (for error handling)
 	xnest  int    // expression nesting level (for complit ambiguity resolution)
+	patLhs Expr   // Gloss: pattern of if or for pattern := value, set by header
+	patRhs Expr   // and its value
 	indent []byte // tracing support
 }
 
@@ -452,6 +454,17 @@ func (p *parser) fileOrNil() *File {
 		}
 		prev = p.tok
 
+		pub := false
+		if p.gloss && p.tok == _Name && p.lit == "pub" {
+			switch p.peek(0) {
+			case _Func, _Type, _Var, _Const:
+				// Gloss: pub marks a declaration other packages can use.
+				p.next()
+				pub = true
+			}
+		}
+		ndecl := len(f.DeclList)
+
 		switch p.tok {
 		case _Import:
 			p.next()
@@ -493,6 +506,11 @@ func (p *parser) fileOrNil() *File {
 			}
 			p.advance(_Import, _Const, _Type, _Var, _Func)
 			continue
+		}
+		if pub {
+			for _, d := range f.DeclList[ndecl:] {
+				markPub(d)
+			}
 		}
 
 		// Reset p.pragma BEFORE advancing to the next token (consuming ';')
@@ -915,7 +933,12 @@ func (p *parser) funcDeclOrNil() *FuncDecl {
 		}
 	}
 
-	if p.tok == _Name {
+	if p.gloss && hasRecv && p.tok != _Name && p.tok >= _Break && p.tok <= _Var {
+		// Gloss: a keyword can name a method, as in xs.map(f).
+		f.Name = NewName(p.pos(), p.tok.String())
+		p.next()
+		f.TParamList, f.Type = p.funcType("")
+	} else if p.tok == _Name {
 		f.Name = p.name()
 		f.TParamList, f.Type = p.funcType("")
 	} else {
@@ -1005,6 +1028,7 @@ func (p *parser) binaryExpr(x Expr, prec int) Expr {
 //	x |> f          f(x)
 //	x |> f(a, b)    f(x, a, b)
 //	x |> f(a, _)    f(a, x)
+//	x |> _.m(a)     x.m(a)
 func (p *parser) pipe(x Expr) Expr {
 	pos := p.pos()
 	if !p.gloss {
@@ -1012,6 +1036,16 @@ func (p *parser) pipe(x Expr) Expr {
 	}
 	p.next()
 	f := p.binaryExpr(nil, precPipe)
+	if c, ok := f.(*CallExpr); ok && c.Pipe == 0 {
+		// x |> _.m(a) is x.m(a), Scala-style.
+		if sel, ok := c.Fun.(*SelectorExpr); ok {
+			if n, ok := sel.X.(*Name); ok && n.Value == "_" {
+				sel.X = x
+				c.PipeRecv = true
+				return c
+			}
+		}
+	}
 	if c, ok := f.(*CallExpr); ok && c.Pipe == 0 && !c.HasDots {
 		for i, arg := range c.ArgList {
 			if n, ok := arg.(*Name); ok && n.Value == "_" {
@@ -1136,6 +1170,13 @@ func (p *parser) callStmt() *CallStmt {
 	s.Tok = p.tok // _Defer or _Go
 	p.next()
 
+	if p.gloss && p.tok == _Lbrace {
+		// Gloss: go { ... } and defer { ... } run a block, like
+		// go func() { ... }().
+		s.Call = p.blockCall()
+		return s
+	}
+
 	x := p.pexpr(nil, p.tok == _Lparen) // keep_parens so we can report error below
 	if t := Unparen(x); t != x {
 		p.errorAt(x.Pos(), fmt.Sprintf("expression in %s must not be parenthesized", s.Tok))
@@ -1145,6 +1186,22 @@ func (p *parser) callStmt() *CallStmt {
 
 	s.Call = x
 	return s
+}
+
+// blockCall parses a Gloss block { ... } as a call of a function literal
+// with no parameters and that block as its body.
+func (p *parser) blockCall() *CallExpr {
+	pos := p.pos()
+	f := new(FuncLit)
+	f.pos = pos
+	f.Type = new(FuncType)
+	f.Type.pos = pos
+	f.Body = p.funcBody()
+	f.Block = true
+	c := new(CallExpr)
+	c.pos = pos
+	c.Fun = f
+	return c
 }
 
 // Operand     = Literal | OperandName | MethodExpr | "(" Expression ")" .
@@ -1193,11 +1250,12 @@ func (p *parser) operand(keep_parens bool) Expr {
 		return x
 
 	case _Lbrace:
-		// Gloss: a composite literal whose type is inferred from the
-		// context, {k: v, ...}. As with other composite literals, it
-		// must be parenthesized in the header of an if, for, or switch.
+		// Gloss: an object literal whose type is inferred from the
+		// context, {k: v, ...}: a struct value or a map. As with other
+		// composite literals, it must be parenthesized in the header of
+		// an if, for, or switch.
 		if p.gloss && p.xnest >= 0 {
-			return p.complitexpr()
+			return p.objLit()
 		}
 		x := p.badExpr()
 		p.syntaxError("expected expression")
@@ -1284,6 +1342,25 @@ func (p *parser) operand(keep_parens bool) Expr {
 
 	case _Chan, _Map, _Struct, _Interface:
 		return p.type_() // othertype
+
+	case _Go:
+		if p.gloss {
+			// Gloss: t := go f(x) starts a goroutine and returns its
+			// handle.
+			g := new(GoExpr)
+			g.pos = p.pos()
+			p.next()
+			if p.tok == _Lbrace {
+				g.Call = p.blockCall()
+			} else {
+				g.Call = p.pexpr(nil, false)
+			}
+			return g
+		}
+		x := p.badExpr()
+		p.syntaxError("expected expression")
+		p.advance(_Rparen, _Rbrack, _Rbrace)
+		return x
 
 	default:
 		x := p.badExpr()
@@ -1685,6 +1762,20 @@ func (p *parser) typeOrNil1() Expr {
 		return p.interfaceType()
 
 	case _Name:
+		if p.gloss && (p.lit == "send" || p.lit == "recv") && p.peek(0) == _Chan {
+			// Gloss: send chan T and recv chan T are Go's chan<- T and
+			// <-chan T.
+			t := new(ChanType)
+			t.pos = pos
+			t.Dir = SendOnly
+			if p.lit == "recv" {
+				t.Dir = RecvOnly
+			}
+			p.next()
+			p.next()
+			t.Elem = p.chanElem()
+			return t
+		}
 		if p.gloss && p.lit == "enum" && p.peek(0) == _Lbrace {
 			return p.enumType()
 		}
@@ -2630,6 +2721,31 @@ func (p *parser) forStmt() Stmt {
 	s.pos = p.pos()
 
 	s.Init, s.Cond, s.Post = p.header(_For)
+	if p.patLhs != nil {
+		// Gloss: for pattern := value { body } loops while the pattern
+		// matches: for { if pattern := value { body } else { break } }.
+		pat, val := p.patLhs, p.patRhs
+		p.patLhs, p.patRhs = nil, nil
+		body := p.blockStmt("for clause")
+		// The positions keep scopes in source order: the if starts at
+		// the body's brace, and its else after the body.
+		brk := new(BranchStmt)
+		brk.pos = body.Rbrace
+		brk.Tok = _Break
+		els := new(BlockStmt)
+		els.pos = body.Rbrace
+		els.List = []Stmt{brk}
+		els.Rbrace = body.Rbrace
+		test := new(IfStmt)
+		test.pos = body.pos
+		test.Let, test.Cond, test.Then, test.Else = pat, val, body, els
+		s.Init, s.Cond, s.Post = nil, nil, nil
+		s.Body = new(BlockStmt)
+		s.Body.pos = body.pos
+		s.Body.List = []Stmt{test}
+		s.Body.Rbrace = body.Rbrace
+		return s
+	}
 	s.Body = p.blockStmt("for clause")
 
 	return s
@@ -2719,7 +2835,78 @@ done:
 		}
 	case *ExprStmt:
 		cond = s.X
+	case *AssignStmt:
+		if p.gloss && s.Op == Def && (keyword == _If || keyword == _For) && isPatternLhs(s.Lhs) {
+			// Gloss: if pattern := value { ... } and the loop form.
+			p.patLhs, p.patRhs = s.Lhs, s.Rhs
+			cond = s.Rhs
+			break
+		}
+		p.badCondStmt(s)
 	default:
+		p.badCondStmt(s)
+	}
+
+	p.xnest = outer
+	return
+}
+
+// yieldAhead reports whether the current name yield starts a Gloss yield
+// statement: whether it is followed by the start of an expression other
+// than (, which is a call of a function named yield.
+func (p *parser) yieldAhead() bool {
+	switch p.peek(0) {
+	case _Name, _Literal, _Lbrack, _Lbrace, _Func, _Arrow:
+		return true
+	}
+	return false
+}
+
+// markPub marks the Gloss declaration d pub.
+func markPub(d Decl) {
+	switch d := d.(type) {
+	case *ConstDecl:
+		d.Pub = true
+	case *TypeDecl:
+		d.Pub = true
+	case *VarDecl:
+		d.Pub = true
+	case *FuncDecl:
+		d.Pub = true
+	}
+}
+
+// ExportedName returns the Go name of a name declared by a Gloss pub
+// declaration: the name with its first letter upper case, which Go
+// exports. Gloss code refers to it by the name as written.
+func ExportedName(name string) string {
+	if name == "" || name[0] < 'a' || name[0] > 'z' || name == "main" || name == "init" {
+		return name
+	}
+	return string(name[0]-'a'+'A') + name[1:]
+}
+
+// isPatternLhs reports whether the left side of := is a Gloss pattern
+// rather than a list of names.
+func isPatternLhs(x Expr) bool {
+	switch x := x.(type) {
+	case *Name:
+		// A capitalized name is a variant: if Empty := s { ... }.
+		return x.Value != "" && 'A' <= x.Value[0] && x.Value[0] <= 'Z'
+	case *ListExpr:
+		for _, e := range x.ElemList {
+			if _, ok := e.(*Name); !ok {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// badCondStmt reports a statement used as a condition.
+func (p *parser) badCondStmt(s SimpleStmt) {
+	{
 		// A common syntax error is to write '=' instead of '==',
 		// which turns an expression into an assignment. Provide
 		// a more explicit error message in that case to prevent
@@ -2733,9 +2920,6 @@ done:
 		}
 		p.syntaxErrorAt(s.Pos(), fmt.Sprintf("cannot use %s as value", str))
 	}
-
-	p.xnest = outer
-	return
 }
 
 // emphasize returns a string representation of x, with (top-level)
@@ -2758,8 +2942,10 @@ func (p *parser) ifStmt() *IfStmt {
 	s.pos = p.pos()
 
 	if p.gloss && p.peek(0) == _Name && p.peekLit(0) == "let" {
-		// Gloss: if let pattern = x { ... }
+		// Gloss: if let pattern = x { ... }, the old spelling of
+		// if pattern := x { ... }
 		p.want(_If)
+		p.syntaxError("Gloss writes if pattern := value, without let")
 		p.next()
 		s.Let = p.expr()
 		if p.tok != _Assign {
@@ -2773,6 +2959,10 @@ func (p *parser) ifStmt() *IfStmt {
 		p.xnest = outer
 	} else {
 		s.Init, s.Cond, _ = p.header(_If)
+		if p.patLhs != nil {
+			s.Let, s.Cond = p.patLhs, p.patRhs
+			p.patLhs, p.patRhs = nil, nil
+		}
 	}
 	s.Then = p.blockStmt("if clause")
 
@@ -2921,6 +3111,14 @@ func (p *parser) stmtOrNil() Stmt {
 	// Most statements (assignments) start with an identifier;
 	// look for it first before doing anything more expensive.
 	if p.tok == _Name {
+		if p.gloss && p.lit == "yield" && p.yieldAhead() {
+			// Gloss: yield v, in a generator
+			s := new(YieldStmt)
+			s.pos = p.pos()
+			p.next()
+			s.Results = p.exprList()
+			return s
+		}
 		if p.gloss && p.odinConstAhead() {
 			// Gloss: N :: v
 			s := new(DeclStmt)
@@ -3066,9 +3264,22 @@ func (p *parser) argList() (list []Expr, hasDots bool) {
 			list = append(list, s)
 			return false
 		}
+		if p.gloss && p.tok == _Colon && p.peek(0) == _Name {
+			// Gloss: :name is short for name: name.
+			l := new(KeyValueExpr)
+			l.pos = p.pos()
+			p.next()
+			n := p.name()
+			l.Key = n
+			l.Value = NewName(n.Pos(), n.Value)
+			l.Short = true
+			list = append(list, l)
+			hasDots = p.got(_DotDotDot)
+			return hasDots
+		}
 		e := p.expr()
 		if p.gloss && p.tok == _Colon {
-			// Gloss: name: value labels the argument of a constructor.
+			// Gloss: name: value labels an argument.
 			l := new(KeyValueExpr)
 			l.pos = p.pos()
 			p.next()
@@ -3403,6 +3614,15 @@ func (p *parser) glossName() Expr {
 		t.Message = p.expr()
 		return t
 
+	case n.Value == "clone" && p.cloneOperand():
+		// clone x
+		c := new(CallExpr)
+		c.pos = n.pos
+		c.Fun = n
+		c.ArgList = []Expr{p.unaryExpr()}
+		c.Prefix = true
+		return c
+
 	case n.Value == "echo" && p.echoOperand(n.pos):
 		// echo x
 		e := new(EchoExpr)
@@ -3499,6 +3719,7 @@ func (p *parser) overloadDecl() *OverloadDecl {
 // consumed. If first is not nil, it is the first key and the current
 // token is the colon after it.
 func (p *parser) parenLit(pos Pos, first Expr) *CompositeLit {
+	p.errorAt(pos, "Gloss writes a struct value as {f: v}, not (f: v)")
 	x := new(CompositeLit)
 	x.pos = pos
 	x.Form = ParenLit
@@ -3531,6 +3752,43 @@ func (p *parser) parenLit(pos Pos, first Expr) *CompositeLit {
 			return false
 		}
 		elem(p.expr())
+		return false
+	})
+	p.xnest--
+	return x
+}
+
+// objLit parses a Gloss object literal: a struct value or a map whose
+// type comes from the context. The current token is {.
+//
+//	ObjLit  = "{" [ ObjElem { "," ObjElem } [ "," ] ] "}" .
+//	ObjElem = Expression [ ":" Expression ] | "..." Expression .
+func (p *parser) objLit() *CompositeLit {
+	x := new(CompositeLit)
+	x.pos = p.pos()
+	x.Form = ObjLit
+	p.next()
+	p.xnest++
+	x.Rbrace = p.list("object literal", _Comma, _Rbrace, func() bool {
+		if p.tok == _DotDotDot {
+			s := new(SpreadExpr)
+			s.pos = p.pos()
+			p.next()
+			s.X = p.expr()
+			x.ElemList = append(x.ElemList, s)
+			return false
+		}
+		e := p.expr()
+		if p.tok == _Colon {
+			l := new(KeyValueExpr)
+			l.pos = p.pos()
+			p.next()
+			l.Key = e
+			l.Value = p.expr()
+			e = l
+			x.NKeys++
+		}
+		x.ElemList = append(x.ElemList, e)
 		return false
 	})
 	p.xnest--
@@ -3584,7 +3842,8 @@ func (p *parser) listLit() *CompositeLit {
 	p.next()
 	p.xnest++
 	if p.tok == _Colon && p.peek(0) == _Rbrack {
-		// [:] is the empty map.
+		// [:] was the empty map.
+		p.errorAt(x.pos, "Gloss writes the empty map as {}, not [:]")
 		p.next()
 		x.Form = MapLit
 	}
@@ -3597,6 +3856,9 @@ func (p *parser) listLit() *CompositeLit {
 			l.Key = e
 			l.Value = p.expr()
 			e = l
+			if x.NKeys == 0 {
+				p.errorAt(x.pos, "Gloss writes a map as {k: v}, not [k: v]")
+			}
 			x.NKeys++
 			x.Form = MapLit
 		}
@@ -3844,10 +4106,22 @@ func (p *parser) typeDeclType() Expr {
 // is separated from echo by a space and, for an operator, attached to
 // its operand: echo -x and echo (a, b) are echo x, while echo - x,
 // echo(x) and echo[i] keep their Go meaning (with a shadowed echo).
+// cloneOperand reports whether the name clone is followed by its operand,
+// as in clone x, rather than used as a name or called, as in clone(x).
+func (p *parser) cloneOperand() bool {
+	switch p.tok {
+	case _Name, _Literal, _Lbrack, _Lbrace, _Func:
+		return true
+	}
+	return false
+}
+
 func (p *parser) echoOperand(pos Pos) bool {
 	switch p.tok {
 	case _Name, _Literal, _Func, _Switch, _Map, _Chan, _Struct, _Interface:
 		return true
+	case _Lbrace:
+		return p.xnest >= 0 // echo {k: v}
 	}
 	spaced := p.line != pos.Line() || p.col > pos.Col()+4
 	if !spaced {
