@@ -1,0 +1,300 @@
+// Copyright 2011 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package fcgi implements the FastCGI protocol.
+//
+// See https://fast-cgi.github.io/ for an unofficial mirror of the
+// original documentation.
+//
+// Currently only the responder role is supported.
+package fcgi
+
+// This file defines the raw protocol and some utilities used by the child and
+// the host.
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"io"
+	"sync"
+)
+
+// recType is a record type, as defined by
+// https://web.archive.org/web/20150420080736/http://www.fastcgi.com/drupal/node/6?q=node/22#S8
+type RecType uint8
+
+const (
+	typeBeginRequest    RecType = 1
+	typeAbortRequest    RecType = 2
+	typeEndRequest      RecType = 3
+	typeParams          RecType = 4
+	typeStdin           RecType = 5
+	typeStdout          RecType = 6
+	typeStderr          RecType = 7
+	typeData            RecType = 8
+	typeGetValues       RecType = 9
+	typeGetValuesResult RecType = 10
+	typeUnknownType     RecType = 11
+)
+
+// keep the connection between web-server and responder open after request
+const flagKeepConn = 1
+
+const (
+	maxWrite = 65535 // maximum record body
+	maxPad   = 255
+)
+
+const (
+	roleResponder = 1 // only Responders are implemented.
+	roleAuthorizer = 2
+	roleFilter = 3
+)
+
+const (
+	statusRequestComplete = 0
+	statusCantMultiplex = 1
+	statusOverloaded = 2
+	statusUnknownRole = 3
+)
+
+type Header struct {
+	pub version       uint8
+	pub Type          RecType
+	pub id            uint16
+	pub contentLength uint16
+	pub paddingLength uint8
+	pub reserved      uint8
+}
+
+type BeginRequest struct {
+	role     uint16
+	flags    uint8
+	reserved [5]uint8
+}
+
+fn (br Ref[BeginRequest]) read(content []byte) error {
+	if len(content) != 8 {
+		return errors.new("fcgi: invalid begin request record")
+	}
+	br.role = binary.bigEndian.uint16(content)
+	br.flags = content[2]
+	return nil
+}
+
+// for padding so we don't have to allocate all the time
+// not synchronized because we don't care what the contents are
+var pad [maxPad]byte
+
+fn (h Ref[Header]) init(recType RecType, reqId uint16, contentLength int) {
+	h.version = 1
+	h.Type = recType
+	h.id = reqId
+	h.contentLength = uint16(contentLength)
+	h.paddingLength = uint8(-contentLength & 7)
+}
+
+// conn sends records over rwc
+type Conn struct {
+	mutex    sync.Mutex
+	rwc      io.ReadWriteCloser
+	closeErr error
+	closed   bool
+
+	// to avoid allocations
+	buf bytes.Buffer
+	h   Header
+}
+
+fn newConn(rwc io.ReadWriteCloser) Ref[Conn] {
+	return Ref(Conn(rwc: rwc))
+}
+
+// Close closes the conn if it is not already closed.
+pub fn (c Ref[Conn]) close() error {
+	c.mutex.lock()
+	defer c.mutex.unlock()
+	if !c.closed {
+		c.closeErr = c.rwc.close()
+		c.closed = true
+	}
+	return c.closeErr
+}
+
+type Record struct {
+	h   Header
+	buf [maxWrite + maxPad]byte
+}
+
+fn (rec Ref[Record]) read(r io.Reader) (err error) {
+	if err = binary.read(r, binary.bigEndian, &rec.h); err != nil {
+		return err
+	}
+	if rec.h.version != 1 {
+		return errors.new("fcgi: invalid header version")
+	}
+	n := int(rec.h.contentLength) + int(rec.h.paddingLength)
+	if _, err = io.readFull(r, rec.buf[:n]); err != nil {
+		return err
+	}
+	return nil
+}
+
+fn (r Ref[Record]) content() []byte {
+	return r.buf[:r.h.contentLength]
+}
+
+// writeRecord writes and sends a single record.
+fn (c Ref[Conn]) writeRecord(recType RecType, reqId uint16, b []byte) error {
+	c.mutex.lock()
+	defer c.mutex.unlock()
+	c.buf.reset()
+	c.h.init(recType, reqId, len(b))
+	if err := binary.write(&c.buf, binary.bigEndian, c.h); err != nil {
+		return err
+	}
+	if _, err := c.buf.write(b); err != nil {
+		return err
+	}
+	if _, err := c.buf.write(pad[:c.h.paddingLength]); err != nil {
+		return err
+	}
+	_, err := c.rwc.write(c.buf.bytes())
+	return err
+}
+
+fn (c Ref[Conn]) writeEndRequest(reqId uint16, appStatus int, protocolStatus uint8) error {
+	b := make([]byte, 8)
+	binary.bigEndian.putUint32(b, uint32(appStatus))
+	b[4] = protocolStatus
+	return c.writeRecord(typeEndRequest, reqId, b)
+}
+
+fn (c Ref[Conn]) writePairs(recType RecType, reqId uint16, pairs map[string]string) error {
+	w := newWriter(c, recType, reqId)
+	b := make([]byte, 8)
+	for k, v := range pairs {
+		n := encodeSize(b, uint32(len(k)))
+		n += encodeSize(b[n:], uint32(len(v)))
+		if _, err := w.writer.write(b[:n]); err != nil {
+			return err
+		}
+		if _, err := w.writer.writeString(k); err != nil {
+			return err
+		}
+		if _, err := w.writer.writeString(v); err != nil {
+			return err
+		}
+	}
+	return w.close()
+}
+
+fn readSize(s []byte) (uint32, int) {
+	if len(s) == 0 {
+		return 0, 0
+	}
+	size, n := uint32(s[0]), 1
+	if size&(1<<7) != 0 {
+		if len(s) < 4 {
+			return 0, 0
+		}
+		n = 4
+		size = binary.bigEndian.uint32(s)
+		size &^= 1 << 31
+	}
+	return size, n
+}
+
+fn readString(s []byte, size uint32) string {
+	if size > uint32(len(s)) {
+		return ""
+	}
+	return string(s[:size])
+}
+
+fn encodeSize(b []byte, size uint32) int {
+	size_ := size
+	if size_ > 127 {
+		size_ |= 1 << 31
+		binary.bigEndian.putUint32(b, size_)
+		return 4
+	}
+	b[0] = byte(size_)
+	return 1
+}
+
+// bufWriter encapsulates bufio.Writer but also closes the underlying stream when
+// Closed.
+type BufWriter struct {
+	closer io.Closer
+	pub writer Ref[bufio.Writer]
+}
+
+pub fn (r BufWriter) size() int { return r.writer.size() }
+
+pub fn (r BufWriter) reset(a0 io.Writer) { r.writer.reset(a0) }
+
+pub fn (r BufWriter) flush() error { return r.writer.flush() }
+
+pub fn (r BufWriter) available() int { return r.writer.available() }
+
+pub fn (r BufWriter) availableBuffer() []byte { return r.writer.availableBuffer() }
+
+pub fn (r BufWriter) buffered() int { return r.writer.buffered() }
+
+pub fn (r BufWriter) write(a0 []byte) (int, error) { return r.writer.write(a0) }
+
+pub fn (r BufWriter) writeByte(a0 byte) error { return r.writer.writeByte(a0) }
+
+pub fn (r BufWriter) writeRune(a0 rune) (int, error) { return r.writer.writeRune(a0) }
+
+pub fn (r BufWriter) writeString(a0 string) (int, error) { return r.writer.writeString(a0) }
+
+pub fn (r BufWriter) readFrom(a0 io.Reader) (int64, error) { return r.writer.readFrom(a0) }
+
+pub fn (w Ref[BufWriter]) close() error {
+	if err := w.writer.flush(); err != nil {
+		w.closer.close()
+		return err
+	}
+	return w.closer.close()
+}
+
+fn newWriter(c Ref[Conn], recType RecType, reqId uint16) Ref[BufWriter] {
+	s := Ref(StreamWriter(c: c, recType: recType, reqId: reqId))
+	w := bufio.newWriterSize(s, maxWrite)
+	return Ref(BufWriter(s, w))
+}
+
+// streamWriter abstracts out the separation of a stream into discrete records.
+// It only writes maxWrite bytes at a time.
+type StreamWriter struct {
+	c       Ref[Conn]
+	recType RecType
+	reqId   uint16
+}
+
+pub fn (w Ref[StreamWriter]) write(p []byte) (int, error) {
+	p_ := p
+	nn := 0
+	for len(p_) > 0 {
+		n := len(p_)
+		if n > maxWrite {
+			n = maxWrite
+		}
+		if err := w.c.writeRecord(w.recType, w.reqId, p_[:n]); err != nil {
+			return nn, err
+		}
+		nn += n
+		p_ = p_[n:]
+	}
+	return nn, nil
+}
+
+pub fn (w Ref[StreamWriter]) close() error {
+	// send empty record to close the stream
+	return w.c.writeRecord(w.recType, w.reqId, nil)
+}
