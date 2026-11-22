@@ -2528,6 +2528,11 @@ func (r *reader) expr() (res ir.Node) {
 			// new(expr) -> tmp := expr; &tmp
 			x := r.expr()
 			x = typecheck.DefaultLit(x, nil) // See TODO in exprConvert case.
+			if x.Op() == ir.OCOMPLIT || x.Op() == ir.OSTRUCTLIT || x.Op() == ir.OARRAYLIT || x.Op() == ir.OSLICELIT || x.Op() == ir.OMAPLIT {
+				// new(T{...}) is &T{...}, which can be statically
+				// initialized (Gloss's Ref(T(...)) is new(T{...})).
+				return typecheck.Expr(typecheck.NodAddrAt(pos, x))
+			}
 			var init ir.Nodes
 			addr := ir.NewAddrExpr(pos, r.tempCopy(pos, x, &init))
 			addr.SetInit(init)

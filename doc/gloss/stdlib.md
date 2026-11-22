@@ -70,7 +70,9 @@ API where Gloss has a better way to say it:
 5. **Parameters are named for labeled calls**:
    `strings.replace(s, old: "a", new: "b", n: 1)`.
 6. **Enums replace constant sets and flag ints** where the set is closed.
-7. **Refs only where state is shared** (`strings.Builder` is used through
+7. **No deprecated API**: what Go keeps only for compatibility is left
+   out.
+8. **Refs only where state is shared** (`strings.Builder` is used through
    a `Ref`).
 
 ## Testing
@@ -103,7 +105,8 @@ Ports go bottom up, each wave using only the ones before it.
 | `math/bits` | done: API as Go's (`bits.len`); intrinsics as Go's; matches Go |
 | `math` | done: API as Go's; Go's assembly through `gloss/sys` where Go has it; bit-identical results; 1.00x Go |
 | `strconv` | done: algorithms from Go's `internal/strconv`; `parseInt`, `parseUint`, `parseFloat`, `parseBool`, `atoi` return `Result[T, Ref[NumError]]` (`NumError.kind` is a `NumErrorKind` enum: `Range`, `Syntax`, `Base(n)`, `BitSize(n)`); `unquote`, `unquoteChar`, `quotedPrefix` return `Option`; no complex numbers; identical to Go on differential tests; 1.04x Go |
-| `strings`, `bytes`, `unicode`, `errors`, `cmp` | to do (wave 1) |
+| `unicode` | done: API as Go's (`unicode.is(t, r)`, plus `t.contains(r)`), without the deprecated `isOneOf`; `RangeTable`s are statically initialized `Ref`s; tables and every rune identical to Go; 1.00x Go; compiles in 49 ms (Go 41 ms) |
+| `strings`, `bytes`, `errors`, `cmp` | to do (wave 1) |
 
 `glosstool port -goarch mips64` picks Go's portable files. What it can't
 translate it lists: `goto` and `fallthrough`, `&x` other than of a

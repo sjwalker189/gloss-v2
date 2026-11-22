@@ -531,6 +531,14 @@ func (check *Checker) arrayLength(e syntax.Expr) int64 {
 	// length.
 	if name, _ := e.(*syntax.Name); name != nil {
 		obj := check.lookup(name.Value)
+		if obj == nil && check.gloss() {
+			// Gloss: a pub constant is declared capitalized.
+			for _, c := range glossGoNames(name.Value) {
+				if obj = check.lookup(c); obj != nil {
+					break
+				}
+			}
+		}
 		if obj == nil {
 			check.errorf(name, InvalidArrayLen, "undefined array length %s or missing type constraint", name.Value)
 			return -1

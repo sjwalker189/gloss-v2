@@ -29,6 +29,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 )
 
 func runFix(args []string) int {
@@ -72,11 +73,22 @@ func runFix(args []string) int {
 func parseGloss(name string, src []byte) (*syntax.File, error) {
 	var first error
 	f, _ := syntax.Parse(syntax.NewFileBase(name), bytes.NewReader(src), func(err error) {
-		if first == nil {
+		if first == nil && !oldSyntaxError(err) {
 			first = err
 		}
 	}, nil, syntax.GlossMode)
+	if f == nil && first == nil {
+		first = fmt.Errorf("%s: cannot parse", name)
+	}
 	return f, first
+}
+
+// oldSyntaxError reports whether err is the parser's complaint about
+// syntax that Gloss replaced ([k: v] maps, func, ...), which the fixers
+// rewrite.
+func oldSyntaxError(err error) bool {
+	e, ok := err.(syntax.Error)
+	return ok && (strings.HasPrefix(e.Msg, "Gloss writes ") || strings.HasPrefix(e.Msg, "Gloss declares functions with fn"))
 }
 
 // packageInfo is what fix knows about the declarations of a package.

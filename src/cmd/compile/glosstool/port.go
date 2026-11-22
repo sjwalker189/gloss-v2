@@ -310,6 +310,7 @@ func (p *porter) port(f *portFile) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	src = replaceWords(src, map[string]string{"func": "fn"})
 	src, err = p.pubPass(f.name, src)
 	if err != nil {
 		return nil, err
@@ -390,6 +391,8 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 			p.copyChangedParams(x, nil, n.Type, n.Body)
 		case *syntax.Operation:
 			p.operation(x, n)
+		case *syntax.CompositeLit:
+			p.listLit(x, n)
 		case *syntax.BranchStmt:
 			if n.Tok == syntax.Goto || n.Tok == syntax.Fallthrough {
 				p.note(n.Pos(), "%s: rewrite with labeled break/continue or a list of cases", n.Tok)
@@ -474,6 +477,54 @@ func (p *porter) copyChangedParams(x *fixer, recv *syntax.Field, ftype *syntax.F
 	}
 	o := x.off(body.Pos()) + 1 // after {
 	x.replace(o, o, decls.String())
+}
+
+// listLit rewrites a composite literal of a named array or slice type,
+// D{a, b}, as D([a, b]), and one whose type is elided, {a, b}, as [a, b]:
+// in Gloss, T(a, b) constructs a struct.
+func (p *porter) listLit(x *fixer, lit *syntax.CompositeLit) {
+	tv, ok := p.info.Types[lit]
+	if !ok {
+		return
+	}
+	switch tv.Type.Underlying().(type) {
+	case *types2.Array, *types2.Slice:
+	default:
+		return
+	}
+	// Gloss list literals have no keys: drop keys that are the elements'
+	// positions anyway.
+	for i, e := range lit.ElemList {
+		kv, ok := e.(*syntax.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		ktv := p.info.Types[kv.Key]
+		if ktv.Value == nil || ktv.Value.String() != fmt.Sprint(i) {
+			p.note(kv.Pos(), "keyed list literal: write the elements in order (Gloss list literals have no keys)")
+			break
+		}
+		x.replace(x.off(syntax.StartPos(kv.Key)), x.off(syntax.StartPos(kv.Value)), "")
+	}
+	switch lit.Type.(type) {
+	case *syntax.ArrayType, *syntax.SliceType:
+		return // the literal fixer writes []T([a, b])
+	}
+	open := x.off(lit.Pos())
+	if lit.Type != nil {
+		open = x.end(lit.Type)
+	}
+	for open < len(x.src) && x.src[open] != '{' {
+		open++
+	}
+	end := x.off(lit.Rbrace)
+	if lit.Type != nil {
+		x.replace(open, open+1, "([")
+		x.replace(end, end+1, "])")
+	} else {
+		x.replace(open, open+1, "[")
+		x.replace(end, end+1, "]")
+	}
 }
 
 // operation rewrites *T to Ref[T] and &T{...} to Ref(T{...}), and reports
@@ -561,7 +612,7 @@ func (p *porter) constValues(x *fixer, d *syntax.ConstDecl) {
 // pubPass marks the declarations of pub names pub, splitting groups that
 // mix pub and other names.
 func (p *porter) pubPass(name string, src []byte) ([]byte, error) {
-	f, err := syntax.Parse(syntax.NewFileBase(name), bytes.NewReader(src), nil, nil, syntax.CheckBranches)
+	f, err := parseGloss(name, src)
 	if err != nil {
 		return nil, fmt.Errorf("after renaming: %v", err)
 	}
@@ -591,7 +642,7 @@ func (p *porter) pubPass(name string, src []byte) ([]byte, error) {
 		case *syntax.TypeDecl:
 			return "type"
 		}
-		return "func"
+		return "fn"
 	}
 	// kwOffset returns the offset of the keyword before the declaration
 	// (or group) starting at off.
