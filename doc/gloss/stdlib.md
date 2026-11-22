@@ -52,6 +52,14 @@ built on (`iter`). Their Gloss versions alias Go's types through
 wrap Go's. The Odin runtime will implement them natively. Library code,
 the rest, is rewritten in Gloss.
 
+Go's internal packages that the library code uses reach it the same way:
+`glosstool port` rewrites `bytealg.IndexByteString` to
+`sys.indexByteString`, `godebug.New` to `sys.godebugNew` (GODEBUG
+settings), `oserror.ErrNotExist` to `sys.oserrorErrNotExist` and
+`chacha8rand.State` to `sys.Chacha8randState` (`sysPackages` in
+`cmd/compile/glosstool/port.go`). Pure ones, like `internal/byteorder` and
+`internal/stringslite`, are ported.
+
 ## API conventions
 
 The port keeps each package's purpose and algorithms, and changes its
@@ -148,6 +156,7 @@ Ports go bottom up, each wave using only the ones before it.
 | `unicode/utf16` | done: `runeLen` returns `Option[int]`; identical to Go |
 | `errors` | done: `new`, `is`, `join` as Go's; `as[E](err) Option[E]` replaces `As` and `AsType`; `unwrap` returns `Option[error]`; comparability check through `gloss/sys` |
 | `internal/stringslite` | done (shadows Go's for the Gloss packages) |
+| `internal/byteorder` | done (shadows Go's for the Gloss packages) |
 | `strings` | done: index functions return `Option[int]`; `cut`, `cutLast` return `Option[(string, string)]`, `cutPrefix`, `cutSuffix` `Option[string]`; splitters return `List[string]`; `Map` is `mapRunes`, `Clone` is `duplicate`; no `title`; identical to Go on differential tests; 1.0x Go (`trim` 0.65x). Made with `misc/gloss/stdport/{pre,post}/strings.py` |
 | `bytes` | done: as `strings` (Options, `List[[]byte]`, `mapRunes`, `duplicate`, no `title`); `Buffer` and `Reader` as Go's; identical to Go on differential tests; 1.01x Go |
 | `iter` | done: `Seq` and `Seq2` are aliases of Go's (through `gloss/sys`), so Gloss and Go code share iterators; `pull`'s next returns `Option[V]`, `pull2`'s `Option[(K, V)]` |

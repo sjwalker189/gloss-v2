@@ -641,7 +641,7 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 		case *syntax.CompositeLit:
 			p.listLit(x, n)
 		case *syntax.SelectorExpr:
-			if p.compatCall(x, n) {
+			if p.sysName(x, n) || p.compatCall(x, n) {
 				return false
 			}
 			p.promoted(x, n)
@@ -1153,6 +1153,47 @@ func (p *porter) fieldCall(x *fixer, call *syntax.CallExpr) {
 
 // compatCall rewrites a use of a Go API whose Gloss version differs
 // (compatTable): its Gloss name, or a helper with Go's signature.
+// sysPackages are Go's internal packages that Gloss reaches through
+// gloss/sys, and the prefixes of their names there: bytealg.IndexByteString
+// is sys.indexByteString, godebug.New sys.godebugNew, godebug.Setting
+// sys.GodebugSetting.
+var sysPackages = map[string]string{
+	"internal/bytealg":     "",
+	"internal/godebug":     "godebug",
+	"internal/oserror":     "oserror",
+	"internal/chacha8rand": "chacha8rand",
+}
+
+// sysName rewrites the selector pkg.Name of a package that Gloss reaches
+// through gloss/sys, reporting whether it did.
+func (p *porter) sysName(x *fixer, sel *syntax.SelectorExpr) bool {
+	id, ok := sel.X.(*syntax.Name)
+	if !ok {
+		return false
+	}
+	pn, isPkg := p.info.Uses[id].(*types2.PkgName)
+	if !isPkg {
+		return false
+	}
+	prefix, ok := sysPackages[pn.Imported().Path()]
+	if !ok {
+		return false
+	}
+	name := sel.Sel.Value
+	switch {
+	case func() bool { _, ok := p.info.Uses[sel.Sel].(*types2.TypeName); return ok }():
+		name = strings.ToUpper(prefix[:min(1, len(prefix))]) + prefix[min(1, len(prefix)):] + name
+	case prefix == "":
+		name = lowerCamel(name)
+	default:
+		name = prefix + name
+	}
+	x.replace(x.off(syntax.StartPos(sel)), x.end(sel), "sys."+name)
+	p.pkgUses[pn.Imported().Path()]--
+	p.needSys = true
+	return true
+}
+
 func (p *porter) compatCall(x *fixer, sel *syntax.SelectorExpr) bool {
 	id, ok := sel.X.(*syntax.Name)
 	if !ok {
