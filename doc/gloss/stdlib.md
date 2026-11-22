@@ -130,6 +130,8 @@ Ports go bottom up, each wave using only the ones before it.
 | `internal/stringslite` | done (shadows Go's for the Gloss packages) |
 | `strings` | done: index functions return `Option[int]`; `cut`, `cutLast` return `Option[(string, string)]`, `cutPrefix`, `cutSuffix` `Option[string]`; splitters return `List[string]`; `Map` is `mapRunes`, `Clone` is `duplicate`; no `title`; identical to Go on differential tests; 1.0x Go (`trim` 0.65x). Made with `misc/gloss/stdport/{pre,post}/strings.py` |
 | `bytes` | done: as `strings` (Options, `List[[]byte]`, `mapRunes`, `duplicate`, no `title`); `Buffer` and `Reader` as Go's; identical to Go on differential tests; 1.01x Go |
+| `iter` | done: `Seq` and `Seq2` are aliases of Go's (through `gloss/sys`), so Gloss and Go code share iterators; `pull`'s next returns `Option[V]`, `pull2`'s `Option[(K, V)]` |
+| `slices` | done: `index`, `indexFunc` return `Option[int]`; `min`, `max`, `minFunc`, `maxFunc` return `Option[E]` instead of panicking; `Clone` is `duplicate`; identical to Go (sorts compared on random data); 1.01x Go |
 
 `glosstool port -goarch mips64` picks Go's portable files. What it can't
 translate it lists: `goto` and `fallthrough`, `&x` other than of a
