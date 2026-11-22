@@ -47,6 +47,7 @@ func runPort(args []string) int {
 	outDir := fs.String("o", "", "write the .gl files to this directory (default: standard output)")
 	tests := fs.Bool("tests", false, "also translate the package's internal _test.go files")
 	goarch := fs.String("goarch", "mips64le", "choose the files as for this GOARCH (one without assembly gives the portable versions)")
+	goos := fs.String("goos", "", "choose the files as for this GOOS (default: the host's); files that depend on the GOOS keep their build constraints")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
 		fmt.Fprintln(os.Stderr, "usage: glosstool port [-tests] [-o dir] godir")
@@ -62,6 +63,9 @@ func runPort(args []string) int {
 	if *goarch != "" {
 		ctxt.GOARCH = *goarch
 	}
+	if *goos != "" {
+		ctxt.GOOS = *goos
+	}
 	bp, err := ctxt.ImportDir(dir, 0)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -75,6 +79,17 @@ func runPort(args []string) int {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
+	}
+	// The files that some GOOS leaves out keep their build constraints.
+	p.osFiles = map[string]bool{}
+	for _, name := range names {
+		for _, os := range []string{"darwin", "linux", "windows", "freebsd", "plan9", "js", "wasip1", "aix", "solaris"} {
+			c := ctxt
+			c.GOOS = os
+			if ok, err := c.MatchFile(dir, name); err == nil && !ok {
+				p.osFiles[name] = true
+			}
+		}
 	}
 	status := 0
 	for _, f := range p.files {
@@ -128,6 +143,7 @@ type porter struct {
 	ifaceMeths map[string]bool            // unexported methods of exported interfaces
 	reffed     map[*types2.Var]bool       // locals refLocals made Refs
 	typePkgs   map[string]bool            // packages typeText named, when recording
+	osFiles    map[string]bool            // files that depend on the GOOS
 	derefIndex map[*syntax.Operation]bool // *p of (*p)[i], p a pointer to an array
 	keepRefs   map[types2.Object]bool     // objects whose uses keep the Go name
 	copies     map[types2.Object]string   // changed parameters -> their local copies
@@ -587,6 +603,9 @@ func (p *porter) port(f *portFile) ([]byte, error) {
 	src, err = fixTourSource(f.name, src)
 	if err != nil {
 		return nil, err
+	}
+	if p.osFiles[f.name] {
+		return dropLinknames(src), nil // its constraint stays
 	}
 	return dropLinknames(dropBuildConstraints(src)), nil
 }

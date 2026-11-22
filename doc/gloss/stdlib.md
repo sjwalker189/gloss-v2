@@ -203,6 +203,8 @@ Ports go bottom up, each wave using only the ones before it.
 | `time` | done: runtime-backed (the runtime's clocks and timers): `Time`, `Duration`, `Location`, `Timer`, ... are Go's (through `gloss/sys`), so Go packages that take and return times work with Gloss code; functions wrap Go's; layouts and units are Gloss constants (`time.RFC3339`, `time.second`) |
 | `os` | done: runtime-backed (system calls): made by `misc/gloss/stdport/facade`; `File`, `FileInfo`, `Process`, ... are Go's; the functions wrap Go's (no deprecated ones); `uintptr` file descriptors are `uint` |
 | `context`, `os/exec`, `os/signal`, `os/user`, `runtime`, `runtime/debug`, `reflect` | done: runtime-backed, made by the facade generator (Go's types, so `context.Context` and `reflect.Value` are shared with Go code; `runtime.caller` and `callers` skip the wrappers' frames); `uintptr` values are `sys.Uintptr` and `unsafe.Pointer` `sys.UnsafePointer` |
+| `testing`, `embed`, `unique`, `weak`, `plugin`, `runtime/pprof`, `runtime/trace`, `runtime/metrics` | done: runtime-backed, from the facade generator (generic types are generic aliases; functions naming unexported types, like `testing.MainStart`, are left out) |
+| `syscall` | not ported: its API differs per GOOS and GOARCH, and Go has frozen it (use `golang.org/x/sys`); Gloss code that imports it gets Go's |
 | `net/mail` | done: as Go's; identical to Go on differential tests |
 | `archive/tar`, `archive/zip`, `mime/multipart` | done: as Go's (embedded headers are named fields: `f.fileHeader.name`); read Go's test archives identically and write byte-identical archives |
 | `text/template/parse` | done: as Go's, but a complex constant's `NumberNode` holds `real` and `imag` parts (Gloss has no complex numbers); the same trees and errors as Go's |
@@ -217,7 +219,11 @@ Ports go bottom up, each wave using only the ones before it.
 | `math/big` | done: as Go's; the same results as Go's on differential tests; the vector arithmetic Go makes reachable by linkname (`addVV`, `subVV`, `shlVU`, `mulAddVWW`, `addMulVVW`) is Go's assembly through `gloss/sys`, the rest (`rshVU`, general `addMulVVWW`) pure Gloss: 1.14x Go (`exp` 1.23x) |
 
 `glosstool port` picks Go's portable files, as for `mips64le` (a
-little-endian architecture without assembly in the standard library). What it can't
+little-endian architecture without assembly in the standard library),
+for each GOOS (`-goos`); the files that depend on the GOOS keep their
+build constraints, and the port driver merges the ports for darwin,
+linux, windows, plan9, js and wasip1 (`archive/tar`, `mime` and
+`path/filepath` have such files). What it can't
 translate it lists: `goto` that jumps both ways, `&x` of parameters and
 of variables it can't make `Ref`s, `new` of unnamed non-array types,
 `uintptr`. It rewrites `fallthrough` (copying the next case), `goto` (a

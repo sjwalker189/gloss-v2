@@ -205,6 +205,7 @@ func comment(d, indent string) string {
 }
 
 type writer struct {
+	unexported bool // a type text named an unexported type of the package
 	pkg        *types.Package
 	prefix     string
 	sysImports map[string]bool
@@ -272,21 +273,32 @@ func (w *writer) typeText(t types.Type, inSys bool) string {
 		return "fn" + w.signature(t, inSys, nil)
 	case *types.Named, *types.Alias:
 		obj := t.(interface{ Obj() *types.TypeName }).Obj()
+		args := ""
+		if n, ok := t.(*types.Named); ok && n.TypeArgs().Len() > 0 {
+			var as []string
+			for i := range n.TypeArgs().Len() {
+				as = append(as, w.typeText(n.TypeArgs().At(i), inSys))
+			}
+			args = "[" + strings.Join(as, ", ") + "]"
+		}
 		if obj.Pkg() == nil {
 			return obj.Name() // error
 		}
 		if obj.Pkg() == w.pkg {
-			if inSys {
-				return w.pkg.Name() + "." + obj.Name()
+			if !obj.Exported() {
+				w.unexported = true
 			}
-			return obj.Name()
+			if inSys {
+				return w.pkg.Name() + "." + obj.Name() + args
+			}
+			return obj.Name() + args
 		}
 		if inSys {
 			w.sysImports[obj.Pkg().Path()] = true
 		} else {
 			w.stdImports[obj.Pkg().Path()] = true
 		}
-		return obj.Pkg().Name() + "." + obj.Name()
+		return obj.Pkg().Name() + "." + obj.Name() + args
 	case *types.Basic:
 		if t.Kind() == types.Uintptr {
 			// Gloss has no uintptr: gloss/sys names Go's.
@@ -380,9 +392,20 @@ func args(sig *types.Signature) string {
 }
 
 func (w *writer) typ(sys, std *bytes.Buffer, obj *types.TypeName, d string) {
-	fmt.Fprintf(sys, "pub type %s = %s.%s\n", w.sysName(obj), w.pkg.Name(), obj.Name())
+	tparams, targs, stdTparams := "", "", ""
+	if n, ok := obj.Type().(*types.Named); ok && n.TypeParams().Len() > 0 {
+		var ps, as, sps []string
+		for i := range n.TypeParams().Len() {
+			tp := n.TypeParams().At(i)
+			ps = append(ps, tp.Obj().Name()+" "+w.typeText(tp.Constraint(), true))
+			sps = append(sps, tp.Obj().Name()+" "+w.typeText(tp.Constraint(), false))
+			as = append(as, tp.Obj().Name())
+		}
+		tparams, targs, stdTparams = "["+strings.Join(ps, ", ")+"]", "["+strings.Join(as, ", ")+"]", "["+strings.Join(sps, ", ")+"]"
+	}
+	fmt.Fprintf(sys, "pub type %s%s = %s.%s%s\n", w.sysName(obj), tparams, w.pkg.Name(), obj.Name(), targs)
 	std.WriteString(comment(d, ""))
-	fmt.Fprintf(std, "pub type %s = sys.%s\n\n", obj.Name(), w.sysName(obj))
+	fmt.Fprintf(std, "pub type %s%s = sys.%s%s\n\n", obj.Name(), stdTparams, w.sysName(obj), targs)
 }
 
 func (w *writer) constant(sys, std *bytes.Buffer, obj *types.Const, d string) {
@@ -405,6 +428,14 @@ func (w *writer) variable(sys, std *bytes.Buffer, obj *types.Var, d string) {
 
 func (w *writer) function(sys, std *bytes.Buffer, obj *types.Func, d string) {
 	sig := obj.Type().(*types.Signature)
+	// Leave out the functions whose signatures name unexported types
+	// (testing.MainStart's testDeps): Gloss code can't call them.
+	w.unexported = false
+	w.signature(sig, true, nil)
+	if w.unexported {
+		fmt.Fprintf(os.Stderr, "skipping %s: it names unexported types\n", obj.Name())
+		return
+	}
 	ret := "return "
 	if sig.Results().Len() == 0 {
 		ret = ""
