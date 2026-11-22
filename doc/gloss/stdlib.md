@@ -171,6 +171,10 @@ Ports go bottom up, each wave using only the ones before it.
 | `encoding`, `encoding/hex`, `encoding/base64`, `encoding/base32`, `encoding/binary` | done: as Go's; identical on differential tests; `binary.nativeEndian` forwards to the machine's order (a constant from `gloss/sys`); no complex numbers; `binary.read`/`write` use Go's `reflect` for now |
 | `hash/maphash` | done: runtime-backed (the runtime's hash function): types and functions through `gloss/sys` |
 | `hash`, `hash/fnv`, `hash/adler32`, `hash/crc32`, `hash/crc64` | done: as Go's; identical sums; `crc32` uses the machine's CRC instructions through `gloss/sys` where Go does (1.0x Go) |
+| `compress/lzw` | done: as Go's; identical to Go on differential tests |
+| `net/netip` | done: as Go's; identical to Go on differential tests |
+| `net/textproto` | done: as Go's; reads the same headers as Go's |
+| `image/color`, `image/color/palette` | done: as Go's; initialism-led names keep their Go spelling (`RGBA`, `RGBToYCbCr`), so Gloss colors are Go `color.Color`s; Gloss code still writes `c.rgba()` |
 
 `glosstool port` picks Go's portable files, as for `mips64le` (a
 little-endian architecture without assembly in the standard library). What it can't

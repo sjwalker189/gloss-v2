@@ -415,9 +415,10 @@ func pubName(pub bool, name string) string {
 }
 
 // sharedPlace reports whether e denotes a place in shared storage, of
-// which Gloss's & makes a Ref: an element of a slice, a field of a value
-// that a Ref refers to, or an element or field of such a place. Locals
-// and parameters are not shared places: Ref(v) copies them.
+// which Gloss's & makes a Ref: a package-level variable, an element of a
+// slice, a field of a value that a Ref refers to, or an element or field
+// of such a place. Locals and parameters are not shared places: Ref(v)
+// copies them.
 func (check *Checker) sharedPlace(e syntax.Expr) bool {
 	switch e := syntax.Unparen(e).(type) {
 	case *syntax.IndexExpr:
@@ -447,6 +448,13 @@ func (check *Checker) sharedPlace(e syntax.Expr) bool {
 		}
 	case *syntax.Operation:
 		return e.Op == syntax.Mul && e.Y == nil // *p
+	case *syntax.Name:
+		// A package-level variable is shared storage too.
+		if _, obj := check.lookupScope(e.Value); obj != nil {
+			if v, ok := obj.(*Var); ok && v.Parent() == check.pkg.scope {
+				return true
+			}
+		}
 	}
 	return false
 }

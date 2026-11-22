@@ -187,8 +187,9 @@ func newPorter(dir string, names []string) (*porter, error) {
 
 // lowerCamel returns the Gloss name of the exported Go name: its leading
 // upper case letters lower case, except the last of several followed by a
-// lower case letter (HTTPServer is httpServer, EOF is eof, Index is
-// index). The type checker maps it back (glossGoNames).
+// lower case letter (Index is index, ReadAll is readAll; HTTPServer would
+// be httpServer, which exports as HttpServer, so it stays HTTPServer). The
+// type checker maps it back (glossGoNames).
 func lowerCamel(name string) string {
 	n := 0
 	for n < len(name) && 'A' <= name[n] && name[n] <= 'Z' {
@@ -197,7 +198,15 @@ func lowerCamel(name string) string {
 	if n > 1 && n < len(name) && 'a' <= name[n] && name[n] <= 'z' {
 		n--
 	}
-	return strings.ToLower(name[:n]) + name[n:]
+	c := strings.ToLower(name[:n]) + name[n:]
+	if n > 1 && syntax.ExportedName(c) != name {
+		// An initialism-led name (RGBA, EOF, URLValues) keeps its Go
+		// spelling, so that pub gives it its Go name: a type with a pub
+		// method RGBA still implements Go's color.Color. Gloss code
+		// spells it lowerCamel all the same (glossGoNames).
+		return name
+	}
+	return c
 }
 
 // glossKeywords are the names Gloss reserves beyond Go's keywords.
@@ -417,8 +426,15 @@ func (p *porter) planMethods(named *types2.Named) {
 		}
 		c := lowerCamel(m.Name())
 		if names[c] {
-			p.note(m.Pos(), "method %s: %s is another method; rename by hand", m.Name(), c)
-			continue
+			// The unexported method gives way: bufio's Reset and reset are
+			// reset and resetImpl.
+			for i := range named.NumMethods() {
+				if other := named.Method(i); other.Name() == c {
+					if _, done := p.renamed[other]; !done && !names[c+"Impl"] {
+						p.renamed[other] = c + "Impl"
+					}
+				}
+			}
 		}
 		p.renamed[m] = c
 	}
@@ -472,6 +488,9 @@ func (p *porter) port(f *portFile) ([]byte, error) {
 	src, err = p.pubPass(f.name, src)
 	if err != nil {
 		return nil, err
+	}
+	if os.Getenv("GLOSSPORTDEBUG") != "" {
+		fmt.Fprintf(os.Stderr, "---- %s after renaming:\n%s", f.name, src)
 	}
 	src = replaceWords(src, map[string]string{"func": "fn"})
 	src, err = fixSourceMode(f.name, src, &packageInfo{variants: map[string][]string{}, types: map[string]syntax.Expr{}}, true)
@@ -638,6 +657,7 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 		x.replace(e.start, e.end, e.text)
 	}
 	p.late = nil
+	p.forwardMethods(x, f)
 	p.dropUnusedImports(x, f)
 	return x.apply()
 }
@@ -830,6 +850,159 @@ func (p *porter) promoted(x *fixer, sel *syntax.SelectorExpr) {
 	x.replace(e, e, "."+strings.Join(path, "."))
 }
 
+// forwardMethods writes, after each struct type with embedded fields, the
+// methods that the embedding promoted, forwarding to the (now named)
+// fields: Gloss has no embedding, and the methods may implement
+// interfaces.
+func (p *porter) forwardMethods(x *fixer, f *portFile) {
+	for _, d := range f.ast.DeclList {
+		td, ok := d.(*syntax.TypeDecl)
+		if !ok {
+			continue
+		}
+		tn, ok := p.info.Defs[td.Name].(*types2.TypeName)
+		if !ok {
+			continue
+		}
+		named, ok := tn.Type().(*types2.Named)
+		if !ok {
+			continue
+		}
+		if _, ok := named.Underlying().(*types2.Struct); !ok {
+			continue
+		}
+		recvName := p.typeText(named)
+		var b strings.Builder
+		seen := map[string]bool{}
+		// The Gloss names the type's own methods and fields take.
+		for i := range named.NumMethods() {
+			m := named.Method(i)
+			seen[m.Name()], seen[lowerCamel(m.Name())] = true, true
+		}
+		st := named.Underlying().(*types2.Struct)
+		for i := range st.NumFields() {
+			fl := st.Field(i)
+			seen[fl.Name()], seen[lowerCamel(fl.Name())] = true, true
+		}
+		for _, cand := range promotedCandidates(st, 0) {
+			if seen[cand] || seen[lowerCamel(cand)] {
+				continue
+			}
+			seen[cand], seen[lowerCamel(cand)] = true, true
+			obj, index, indirect := types2.LookupFieldOrMethod(named, true, p.pkg, cand)
+			fn, ok := obj.(*types2.Func)
+			if !ok || len(index) < 2 {
+				continue
+			}
+			{
+				recv := recvName
+				// A method of a pointer receiver reached without going
+				// through a pointer needs a Ref receiver.
+				if fsig := fn.Type().(*types2.Signature); fsig.Recv() != nil {
+					if _, ptrRecv := fsig.Recv().Type().(*types2.Pointer); ptrRecv && !indirect {
+						recv = "Ref[" + recvName + "]"
+					}
+				}
+				// The path of named fields to the method.
+				var path []string
+				t := types2.Type(named)
+				for _, idx := range index[:len(index)-1] {
+					if ptr, ok := t.Underlying().(*types2.Pointer); ok {
+						t = ptr.Elem()
+					}
+					st, ok := t.Underlying().(*types2.Struct)
+					if !ok {
+						break
+					}
+					fld := st.Field(idx)
+					path = append(path, embeddedName(fld))
+					t = fld.Type()
+				}
+				sig := fn.Type().(*types2.Signature)
+				var params, args []string
+				for j := range sig.Params().Len() {
+					v := sig.Params().At(j)
+					pname := fmt.Sprintf("a%d", j)
+					ptype := p.typeText(v.Type())
+					if sig.Variadic() && j == sig.Params().Len()-1 {
+						ptype = "..." + p.typeText(v.Type().(*types2.Slice).Elem())
+						pname += "..."
+						params = append(params, fmt.Sprintf("a%d %s", j, ptype))
+						args = append(args, pname)
+						continue
+					}
+					params = append(params, pname+" "+ptype)
+					args = append(args, pname)
+				}
+				var results []string
+				for j := range sig.Results().Len() {
+					results = append(results, p.typeText(sig.Results().At(j).Type()))
+				}
+				res := ""
+				switch len(results) {
+				case 0:
+				case 1:
+					res = " " + results[0]
+				default:
+					res = " (" + strings.Join(results, ", ") + ")"
+				}
+				name := fn.Name()
+				pub := "" // the pub pass marks the methods of exported names pub
+				if fn.Exported() {
+					name = lowerCamel(name)
+				}
+				ret := ""
+				if len(results) > 0 {
+					ret = "return "
+				}
+				fmt.Fprintf(&b, "\n%sfn (r %s) %s(%s)%s { %sr.%s.%s(%s) }\n", pub, recv, name, strings.Join(params, ", "), res, ret, strings.Join(path, "."), name, strings.Join(args, ", "))
+			}
+		}
+		if b.Len() > 0 {
+			// After the line of the struct's closing brace.
+			o := x.off(td.Type.Pos())
+			for o < len(x.src) && x.src[o] != '{' {
+				o++
+			}
+			e := x.lineEnd(x.match[o]) + 1
+			x.replace(e, e, b.String())
+		}
+	}
+}
+
+// promotedCandidates returns the names of the methods of the embedded
+// fields of st, to depth 4: the methods the embedding may promote.
+func promotedCandidates(st *types2.Struct, depth int) []string {
+	if depth > 4 {
+		return nil
+	}
+	var names []string
+	for i := range st.NumFields() {
+		f := st.Field(i)
+		if !f.Embedded() {
+			continue
+		}
+		t := f.Type()
+		if ptr, ok := t.(*types2.Pointer); ok {
+			t = ptr.Elem()
+		}
+		if named, ok := t.(*types2.Named); ok {
+			for j := range named.NumMethods() {
+				names = append(names, named.Method(j).Name())
+			}
+		}
+		switch u := t.Underlying().(type) {
+		case *types2.Interface:
+			for j := range u.NumMethods() {
+				names = append(names, u.Method(j).Name())
+			}
+		case *types2.Struct:
+			names = append(names, promotedCandidates(u, depth+1)...)
+		}
+	}
+	return names
+}
+
 // pubMethods marks the exported methods of an interface pub (all methods
 // of a pub interface are exported anyway).
 func (p *porter) pubMethods(x *fixer, it *syntax.InterfaceType) {
@@ -997,6 +1170,21 @@ func (p *porter) listLit(x *fixer, lit *syntax.CompositeLit) {
 	case *types2.Slice:
 		elem = t.Elem()
 	}
+	if ptr, ok := elem.Underlying().(*types2.Pointer); ok {
+		// []*T{{...}} elides &T: Ref(T{...}).
+		for _, e := range lit.ElemList {
+			v := e
+			if kv, ok := e.(*syntax.KeyValueExpr); ok {
+				v = kv.Value
+			}
+			if el, ok := v.(*syntax.CompositeLit); ok && el.Type == nil {
+				o := x.off(el.Pos())
+				x.replace(o, o, "Ref("+p.typeText(ptr.Elem()))
+				end := x.off(el.Rbrace) + 1
+				p.late = append(p.late, edit{end, end, ")"})
+			}
+		}
+	}
 	next := int64(0)
 	for _, e := range lit.ElemList {
 		kv, ok := e.(*syntax.KeyValueExpr)
@@ -1152,6 +1340,10 @@ func (p *porter) sharedPlace(e syntax.Expr) bool {
 		return p.sharedPlace(e.X)
 	case *syntax.Operation:
 		return e.Op == syntax.Mul && e.Y == nil
+	case *syntax.Name:
+		if v, ok := p.info.Uses[e].(*types2.Var); ok && v.Parent() == p.pkg.Scope() {
+			return true // a package-level variable
+		}
 	}
 	return false
 }
@@ -1181,6 +1373,28 @@ func (p *porter) exprText(x *fixer, e syntax.Expr) string {
 // derefAssign rewrites *p = v as p.set(v), and *p op= v and *p++ as
 // p.set(p.get() op v).
 func (p *porter) derefAssign(x *fixer, n *syntax.AssignStmt) {
+	if l, ok := n.Lhs.(*syntax.ListExpr); ok && n.Op == 0 {
+		// *p, err = f() is var tmp T; tmp, err = f(); p.set(tmp)
+		var decls, sets strings.Builder
+		for i, e := range l.ElemList {
+			d, ok := p.isDeref(e)
+			if !ok {
+				continue
+			}
+			p.handled[d] = true
+			tmp := fmt.Sprintf("deref%d_", i)
+			fmt.Fprintf(&decls, "var %s %s\n\t", tmp, p.typeText(p.info.Types[d].Type))
+			fmt.Fprintf(&sets, "\n\t%s.set(%s)", p.exprText(x, d.X), tmp)
+			x.replace(x.off(d.Pos()), x.end(d), tmp)
+		}
+		if decls.Len() > 0 {
+			start := x.off(stmtStart(n))
+			x.replace(start, start, decls.String())
+			e := x.end(n)
+			p.late = append(p.late, edit{e, e, sets.String()})
+		}
+		return
+	}
 	d, ok := p.isDeref(n.Lhs)
 	if !ok || n.Op == syntax.Def {
 		return
