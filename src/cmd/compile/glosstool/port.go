@@ -194,6 +194,7 @@ func newPorter(dir string, names []string) (*porter, error) {
 		Uses:       map[*syntax.Name]types2.Object{},
 		Selections: map[*syntax.SelectorExpr]*types2.Selection{},
 		Scopes:     map[syntax.Node]*types2.Scope{},
+		Implicits:  map[syntax.Node]types2.Object{},
 	}
 	pkg, err := conf.Check(packagePath(dir), files, p.info)
 	if err != nil {

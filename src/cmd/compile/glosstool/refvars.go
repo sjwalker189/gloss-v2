@@ -29,21 +29,42 @@ func (p *porter) refVars(x *fixer, fd *syntax.FuncDecl) {
 // refVarsIn is refVars for the function with the receiver recv (or nil),
 // type ftype and body body.
 func (p *porter) refVarsIn(x *fixer, recv *syntax.Field, ftype *syntax.FuncType, body *syntax.BlockStmt) {
-	// The parameters of fd and of its function literals, and their bodies.
-	params := map[*types2.Var]*syntax.BlockStmt{}
+	// The variables declared without a statement of their own: the
+	// parameters of the function and of its function literals, range
+	// variables and type switch variables, and where their bodies start.
+	params := map[*types2.Var]int{}
 	addParams := func(fields []*syntax.Field, b *syntax.BlockStmt) {
 		for _, f := range fields {
 			if f != nil && f.Name != nil {
 				if v, ok := p.info.Defs[f.Name].(*types2.Var); ok {
-					params[v] = b
+					params[v] = x.off(b.Pos()) + 1 // after {
 				}
 			}
 		}
 	}
 	addParams(append([]*syntax.Field{recv}, ftype.ParamList...), body)
 	syntax.Inspect(body, func(n syntax.Node) bool {
-		if fl, ok := n.(*syntax.FuncLit); ok {
-			addParams(fl.Type.ParamList, fl.Body)
+		switch n := n.(type) {
+		case *syntax.FuncLit:
+			addParams(n.Type.ParamList, n.Body)
+		case *syntax.ForStmt:
+			if r, ok := n.Init.(*syntax.RangeClause); ok && r.Def && r.Lhs != nil {
+				for _, e := range syntax.UnpackListExpr(r.Lhs) {
+					if nm, ok := e.(*syntax.Name); ok {
+						if v, ok := p.info.Defs[nm].(*types2.Var); ok {
+							params[v] = x.off(n.Body.Pos()) + 1
+						}
+					}
+				}
+			}
+		case *syntax.SwitchStmt:
+			if g, ok := n.Tag.(*syntax.TypeSwitchGuard); ok && g.Lhs != nil {
+				for _, c := range n.Body {
+					if v, ok := p.info.Implicits[c].(*types2.Var); ok {
+						params[v] = x.off(c.Colon) + 1 // after case ...:
+					}
+				}
+			}
 		}
 		return true
 	})
@@ -135,17 +156,40 @@ func (p *porter) refVarsIn(x *fixer, recv *syntax.Field, ftype *syntax.FuncType,
 				for _, e := range syntax.UnpackListExpr(n.Lhs) {
 					if nm, ok := e.(*syntax.Name); ok {
 						if v, ok := p.info.Defs[nm].(*types2.Var); ok && locals[v] != nil {
-							if _, list := n.Lhs.(*syntax.ListExpr); list {
-								bad[v] = true
-							}
+							_, list := n.Lhs.(*syntax.ListExpr)
+							var parent syntax.Node
 							if len(stack) > 0 {
-								if _, ok := stack[len(stack)-1].(*syntax.BlockStmt); !ok {
-									if _, ok := stack[len(stack)-1].(*syntax.CaseClause); !ok {
-										bad[v] = true // if x := ...; or for x := ...
-									}
-								}
+								parent = stack[len(stack)-1]
 							}
-							locals[v].decl = n
+							switch parent := parent.(type) {
+							case *syntax.BlockStmt, *syntax.CaseClause:
+								if !list {
+									locals[v].decl = n
+								} else {
+									// a, b := f(): a Ref copy after it
+									// stands for a.
+									params[v] = x.end(n)
+								}
+							case *syntax.IfStmt:
+								// if a, ok := f(); ok { ... &a ... }: a
+								// Ref copy in the then block (not the
+								// else, where a would be the original).
+								if parent.Init == syntax.SimpleStmt(n) {
+									params[v] = x.off(parent.Then.Pos()) + 1
+									if parent.Else != nil {
+										syntax.Inspect(parent.Else, func(m syntax.Node) bool {
+											if mn, ok := m.(*syntax.Name); ok && p.info.Uses[mn] == v {
+												bad[v] = true
+											}
+											return true
+										})
+									}
+								} else {
+									bad[v] = true
+								}
+							default:
+								bad[v] = true // for x := ...; or switch x := ...
+							}
 						}
 					}
 				}
@@ -161,10 +205,10 @@ func (p *porter) refVarsIn(x *fixer, recv *syntax.Field, ftype *syntax.FuncType,
 	for v, l := range locals {
 		// A parameter used otherwise too: a Ref copy of it,
 		// x_ := Ref[T](x), stands for it (as copyChangedParams's copies do).
-		if l.decl == nil && !(params[v] != nil && len(l.uses) > 1) {
+		if l.decl == nil && !(params[v] != 0 && len(l.uses) > 1) {
 			// A result or range variable, or a parameter whose only use is
 			// &x, which is Ref(x). (A result's value is used by return.)
-			if params[v] != nil && len(l.addrs) == 1 && len(l.uses) == 1 {
+			if params[v] != 0 && len(l.addrs) == 1 && len(l.uses) == 1 {
 				a := l.addrs[0]
 				p.handled[a] = true
 				o := x.off(a.Pos())
@@ -207,7 +251,7 @@ func (p *porter) refVarsIn(x *fixer, recv *syntax.Field, ftype *syntax.FuncType,
 		if l.decl == nil {
 			c := v.Name() + "_"
 			p.copies[v] = c
-			o := x.off(params[v].Pos()) + 1 // after {
+			o := params[v]
 			x.replace(o, o, "\n\t"+c+" := Ref["+T+"]("+v.Name()+")")
 		}
 		switch d := l.decl.(type) {
