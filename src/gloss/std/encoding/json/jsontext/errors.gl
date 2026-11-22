@@ -1,0 +1,213 @@
+// Copyright 2020 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package jsontext
+
+import (
+	"io"
+	"strconv"
+
+	"encoding/json/internal/jsonflags"
+	"encoding/json/internal/jsonopts"
+	"encoding/json/internal/jsonwire"
+)
+
+const errorPrefix = "jsontext: "
+
+type IoError struct {
+	action string // either "read" or "write"
+	err    error
+}
+
+pub fn (e Ref[IoError]) error() string {
+	return errorPrefix + e.action + " error: " + e.err.Error()
+}
+pub fn (e Ref[IoError]) unwrap() error {
+	return e.err
+}
+
+type NumError struct {
+	accessor string // either "Int", "Uint", or "Float"
+	value    string // e.g., "1e1000"
+	err      error  // either [strconv.ErrSyntax] or [strconv.ErrRange]
+}
+
+pub fn (e Ref[NumError]) error() string {
+	return "jsontext.Token(" + e.value + ")." + e.accessor + " error: " + e.err.Error()
+}
+pub fn (e Ref[NumError]) unwrap() error {
+	return e.err
+}
+
+// SyntacticError is a description of an error that occurred when
+// encoding or decoding JSON according to the grammar.
+//
+// The contents of this error as produced by this package may change over time.
+pub type SyntacticError struct {
+	requireKeyedLiterals RequireKeyedLiterals
+	nonComparable NonComparable
+
+	// ByteOffset indicates that an error occurred at or after this byte offset.
+	pub byteOffset int64
+	// JSONPointer indicates that an error occurred within this JSON value
+	// as indicated using the JSON Pointer notation (see RFC 6901).
+	pub JSONPointer Pointer
+
+	// Err is the underlying error.
+	pub err error
+}
+
+// wrapSyntacticError wraps an error and annotates it with a precise location
+// using the provided [encoderState] or [decoderState].
+// If err is an [ioError] or [io.EOF], then it is not wrapped.
+//
+// It takes a relative offset pos that can be resolved into
+// an absolute offset using state.offsetAt.
+//
+// It takes a where that specifies how the JSON pointer is derived.
+// If the underlying error is a [pointerSuffixError],
+// then the suffix is appended to the derived pointer.
+fn wrapSyntacticError(state interface {
+	options() Ref[jsonopts.Struct]
+	offsetAt(pos int) int64
+	pub AppendStackPointer(b []byte, where int) []byte
+}, err error, pos, where int) error {
+	err_ := err
+	if _, ok := err_.(Ref[IoError]); err_ == io.eof || ok {
+		return err_
+	}
+	offset := state.offsetAt(pos)
+	ptr := state.AppendStackPointer(nil, where)
+	if serr, ok := err_.(Ref[PointerSuffixError]); ok {
+		ptr = serr.appendPointer(ptr)
+		err_ = serr.error_
+	}
+	if d, ok := state.(Ref[DecoderState]); ok && err_ == errMismatchDelim {
+		where := "at start of value"
+		if len(d.state.tokens.stack) > 0 && d.state.tokens.last.length() > 0 {
+			switch {
+			case d.state.tokens.last.isArray():
+				where = "after array element (expecting ',' or ']')"
+				ptr = []byte(Pointer(ptr).parent()) // problem is with parent array
+			case d.state.tokens.last.isObject():
+				where = "after object value (expecting ',' or '}')"
+				ptr = []byte(Pointer(ptr).parent()) // problem is with parent object
+			}
+		}
+		err_ = jsonwire.newInvalidCharacterError(d.decodeBuffer.buf[pos:], where)
+	}
+	if state.options().flags.get(jsonflags.reportErrorsWithLegacySemantics) && err_ != io.errUnexpectedEOF {
+		// The v1 error offset more consistently reported
+		// the number of bytes read that lead to the error.
+		// This implies that the offset is after the invalid text.
+		if werr, ok := err_.(Ref[jsonwire.InvalidTextError]); ok && werr != nil {
+			offset += int64(len(werr.what))
+		} else {
+			// This implies a structural error (e.g., parsing a JSON number
+			// when the grammar is expecting a JSON string for the object name).
+			// In such a case, simply increment by one, since the first byte
+			// is usually sufficient to indicate that the incoming token
+			// cannot possibly be correct.
+			offset++
+		}
+	}
+	return Ref(SyntacticError(byteOffset: offset, JSONPointer: Pointer(ptr), err: err_))
+}
+
+pub fn (e Ref[SyntacticError]) error() string {
+	pointer := e.JSONPointer
+	offset := e.byteOffset
+	b := []byte(errorPrefix)
+	if e.err != nil {
+		b = append(b, e.err.Error()...)
+		if e.err == errDuplicateName {
+			b = strconv.appendQuote(append(b, ' '), pointer.lastToken())
+			pointer = pointer.parent()
+			offset = 0 // not useful to print offset for duplicate names
+		}
+	} else {
+		b = append(b, "syntactic error"...)
+	}
+	if pointer != "" {
+		b = strconv.appendQuote(append(b, " within "...), jsonwire.truncatePointer(string(pointer), 100))
+	}
+	if offset > 0 {
+		b = strconv.appendInt(append(b, " after offset "...), offset, 10)
+	}
+	return string(b)
+}
+
+pub fn (e Ref[SyntacticError]) unwrap() error {
+	return e.err
+}
+
+// pointerSuffixError represents a JSON pointer suffix to be appended
+// to [SyntacticError.JSONPointer]. It is an internal error type
+// used within this package and does not appear in the public API.
+//
+// This type is primarily used to annotate errors in Encoder.WriteValue
+// and Decoder.ReadValue with precise positions.
+// At the time WriteValue or ReadValue is called, a JSON pointer to the
+// upcoming value can be constructed using the Encoder/Decoder state.
+// However, tracking pointers within values during normal operation
+// would incur a performance penalty in the error-free case.
+//
+// To provide precise error locations without this overhead,
+// the error is wrapped with object names or array indices
+// as the call stack is popped when an error occurs.
+// Since this happens in reverse order, pointerSuffixError holds
+// the pointer in reverse and is only later reversed when appending to
+// the pointer prefix.
+//
+// For example, if the encoder is at "/alpha/bravo/charlie"
+// and an error occurs in WriteValue at "/xray/yankee/zulu", then
+// the final pointer should be "/alpha/bravo/charlie/xray/yankee/zulu".
+//
+// As pointerSuffixError is populated during the error return path,
+// it first contains "/zulu", then "/zulu/yankee",
+// and finally "/zulu/yankee/xray".
+// These tokens are reversed and concatenated to "/alpha/bravo/charlie"
+// to form the full pointer.
+type PointerSuffixError struct {
+	pub error_ error
+
+	// reversePointer is a JSON pointer, but with each token in reverse order.
+	reversePointer []byte
+}
+
+pub fn (r PointerSuffixError) error() string { return r.error_.error() }
+
+// wrapWithObjectName wraps err with a JSON object name access,
+// which must be a valid quoted JSON string.
+fn wrapWithObjectName(err error, quotedName []byte) error {
+	serr, _ := err.(Ref[PointerSuffixError])
+	if serr == nil {
+		serr = Ref(PointerSuffixError(error_: err))
+	}
+	name := jsonwire.unquoteMayCopy(quotedName, false)
+	serr.reversePointer = appendEscapePointerName(append(serr.reversePointer, '/'), name)
+	return serr
+}
+
+// wrapWithArrayIndex wraps err with a JSON array index access.
+fn wrapWithArrayIndex(err error, index int64) error {
+	serr, _ := err.(Ref[PointerSuffixError])
+	if serr == nil {
+		serr = Ref(PointerSuffixError(error_: err))
+	}
+	serr.reversePointer = strconv.appendUint(append(serr.reversePointer, '/'), uint64(index), 10)
+	return serr
+}
+
+// appendPointer appends the path encoded in e to the end of pointer.
+fn (e Ref[PointerSuffixError]) appendPointer(pointer []byte) []byte {
+	// Copy each token in reversePointer to the end of pointer in reverse order.
+	// Double reversal means that the appended suffix is now in forward order.
+	bi, bo := e.reversePointer, pointer
+	for len(bi) > 0 {
+		i := bytesLastIndexByte(bi, '/')
+		bi, bo = bi[:i], append(bo, bi[i:]...)
+	}
+	return bo
+}

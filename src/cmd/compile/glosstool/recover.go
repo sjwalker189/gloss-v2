@@ -67,7 +67,10 @@ func expandRecover(names []string, srcs [][]byte) ([][]byte, error) {
 				continue
 			}
 			call, ok := as.Rhs.(*syntax.CallExpr)
-			if fn, isName := call.Fun.(*syntax.Name); !ok || !isName || fn.Value != "recover" || len(call.ArgList) != 0 {
+			if !ok {
+				continue
+			}
+			if fn, isName := call.Fun.(*syntax.Name); !isName || fn.Value != "recover" || len(call.ArgList) != 0 {
 				continue
 			}
 			if _, ok := as.Lhs.(*syntax.Name); !ok {

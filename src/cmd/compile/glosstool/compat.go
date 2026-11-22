@@ -15,6 +15,7 @@ import (
 )
 
 type compatEntry struct {
+	sys    string // the gloss/sys name of Go's value, if Gloss has none
 	rename string // the Gloss name, if only the name changed
 	helper string // the helper's name, if the signature changed
 	text   string // the helper's declaration (%s is the helper's name)
@@ -79,6 +80,9 @@ func init() {
 		compatTable["strconv."+name] = compatEntry{helper: "strconv" + name, text: "fn %s(" + sig[0] + ") (" + sig[2] + ", error) {\n\tv, err := strconv." + lowerCamel(name) + "(" + sig[1] + ").get()\n\tif err != nil {\n\t\treturn v, err\n\t}\n\treturn v, nil\n}"}
 	}
 	compatTable["strconv.Unquote"] = compatEntry{helper: "strconvUnquote", text: "fn %s(s string) (string, error) {\n\tif Some(u) := strconv.unquote(s) {\n\t\treturn u, nil\n\t}\n\treturn \"\", errors.new(\"invalid syntax\")\n}"}
+	compatTable["strconv.ErrRange"] = compatEntry{sys: "strconvErrRange"}
+	compatTable["strconv.ErrSyntax"] = compatEntry{sys: "strconvErrSyntax"}
+	compatTable["errors.Unwrap"] = compatEntry{helper: "errorsUnwrap", text: "fn %s(err error) error {\n\tif Some(e) := errors.unwrap(err) {\n\t\treturn e\n\t}\n\treturn nil\n}"}
 	compatTable["strconv.UnquoteChar"] = compatEntry{helper: "strconvUnquoteChar", text: "fn %s(s string, quote byte) (rune, bool, string, error) {\n\tif Some(r) := strconv.unquoteChar(s, quote) {\n\t\tvalue, multibyte, tail := r\n\t\treturn value, multibyte, tail, nil\n\t}\n\treturn 0, false, \"\", errors.new(\"invalid syntax\")\n}"}
 	compatTable["strconv.QuotedPrefix"] = compatEntry{helper: "strconvQuotedPrefix", text: "fn %s(s string) (string, error) {\n\tif Some(q) := strconv.quotedPrefix(s) {\n\t\treturn q, nil\n\t}\n\treturn \"\", errors.new(\"invalid syntax\")\n}"}
 	compatTable["container/heap.Init"] = compatEntry{rename: "heapify"}

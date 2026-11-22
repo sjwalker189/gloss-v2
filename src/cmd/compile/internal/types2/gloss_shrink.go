@@ -445,6 +445,20 @@ func (check *Checker) sharedPlace(e syntax.Expr) bool {
 			return check.sharedPlace(e.X)
 		}
 	case *syntax.SelectorExpr:
+		if n, ok := e.X.(*syntax.Name); ok {
+			if _, obj := check.lookupScope(n.Value); obj != nil {
+				if pn, isPkg := obj.(*PkgName); isPkg {
+					// Another package's variable is shared storage.
+					names := append([]string{e.Sel.Value}, glossGoNames(e.Sel.Value)...)
+					for _, name := range names {
+						if v, ok := pn.imported.scope.Lookup(name).(*Var); ok && v.Exported() {
+							return true
+						}
+					}
+					return false
+				}
+			}
+		}
 		t := check.exprType(e.X)
 		if t == nil {
 			return false

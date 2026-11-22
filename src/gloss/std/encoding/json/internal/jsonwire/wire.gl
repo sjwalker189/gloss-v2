@@ -1,0 +1,210 @@
+// Copyright 2023 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package jsonwire implements stateless functionality for handling JSON text.
+package jsonwire
+
+import (
+	"cmp"
+	"errors"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
+)
+
+// TrimSuffixWhitespace trims JSON whitespace from the end of b.
+pub fn trimSuffixWhitespace(b []byte) []byte {
+	// NOTE: The arguments and logic are kept simple to keep this inlinable.
+	n := len(b) - 1
+	for n >= 0 && (b[n] == ' ' || b[n] == '\t' || b[n] == '\r' || b[n] == '\n') {
+		n--
+	}
+	return b[:n+1]
+}
+
+// TrimSuffixString trims a valid JSON string at the end of b.
+// The behavior is undefined if there is not a valid JSON string present.
+pub fn trimSuffixString(b []byte) []byte {
+	b_ := b
+	// NOTE: The arguments and logic are kept simple to keep this inlinable.
+	if len(b_) > 0 && b_[len(b_)-1] == '"' {
+		b_ = b_[:len(b_)-1]
+	}
+	for len(b_) >= 2 && !(b_[len(b_)-1] == '"' && b_[len(b_)-2] != '\\') {
+		b_ = b_[:len(b_)-1] // trim all characters except an unescaped quote
+	}
+	if len(b_) > 0 && b_[len(b_)-1] == '"' {
+		b_ = b_[:len(b_)-1]
+	}
+	return b_
+}
+
+// HasSuffixByte reports whether b ends with c.
+pub fn hasSuffixByte(b []byte, c byte) bool {
+	// NOTE: The arguments and logic are kept simple to keep this inlinable.
+	return len(b) > 0 && b[len(b)-1] == c
+}
+
+// TrimSuffixByte removes c from the end of b if it is present.
+pub fn trimSuffixByte(b []byte, c byte) []byte {
+	// NOTE: The arguments and logic are kept simple to keep this inlinable.
+	if len(b) > 0 && b[len(b)-1] == c {
+		return b[:len(b)-1]
+	}
+	return b
+}
+
+// QuoteRune quotes the first rune in the input.
+pub fn quoteRune(b []byte) string {
+	r, n := utf8.decodeRune(b)
+	if r == utf8.runeError && n == 1 {
+		return `'\x` + strconv.formatUint(uint64(b[0]), 16) + `'`
+	}
+	return strconv.quoteRune(r)
+}
+
+// CompareUTF16 lexicographically compares x to y according
+// to the UTF-16 codepoints of the UTF-8 encoded input strings.
+// This implements the ordering specified in RFC 8785, section 3.2.3.
+pub fn compareUTF16(x, y []byte) int {
+	x_ := x
+	y_ := y
+	// NOTE: This is an optimized, mostly allocation-free implementation
+	// of CompareUTF16Simple in wire_test.go. FuzzCompareUTF16 verifies that the
+	// two implementations agree on the result of comparing any two strings.
+	isUTF16Self := fn(r rune) bool {
+		return ('\u0000' <= r && r <= '\uD7FF') || ('\uE000' <= r && r <= '\uFFFF')
+	}
+
+	for {
+		if len(x_) == 0 || len(y_) == 0 {
+			return cmp.compare(len(x_), len(y_))
+		}
+
+		// ASCII fast-path.
+		if x_[0] < utf8.runeSelf || y_[0] < utf8.runeSelf {
+			if x_[0] != y_[0] {
+				return cmp.compare(x_[0], y_[0])
+			}
+			x_, y_ = x_[1:], y_[1:]
+			continue
+		}
+
+		// Decode next pair of runes as UTF-8.
+		rx, nx := utf8.decodeRune(x_)
+		ry, ny := utf8.decodeRune(y_)
+
+		selfx := isUTF16Self(rx)
+		selfy := isUTF16Self(ry)
+		switch {
+		// The x rune is a single UTF-16 codepoint, while
+		// the y rune is a surrogate pair of UTF-16 codepoints.
+		case selfx && !selfy:
+			ry, _ = utf16.encodeRune(ry)
+		// The y rune is a single UTF-16 codepoint, while
+		// the x rune is a surrogate pair of UTF-16 codepoints.
+		case selfy && !selfx:
+			rx, _ = utf16.encodeRune(rx)
+		}
+		if rx != ry {
+			return cmp.compare(rx, ry)
+		}
+
+		// Check for invalid UTF-8, in which case,
+		// we just perform a byte-for-byte comparison.
+		if isInvalidUTF8(rx, nx) || isInvalidUTF8(ry, ny) {
+			if x_[0] != y_[0] {
+				return cmp.compare(x_[0], y_[0])
+			}
+		}
+		x_, y_ = x_[nx:], y_[ny:]
+	}
+}
+
+// TODO(https://go.dev/issue/70547): Use utf8.ErrInvalid instead.
+pub var errInvalidUTF8 = errors.new("invalid UTF-8")
+
+pub fn newInvalidCharacterError[Bytes ~[]byte | ~string](prefix Bytes, where string) error {
+	_, n := utf8.decodeRune([]byte(prefix))
+	return Ref(InvalidTextError("character", string(prefix[:n]), where))
+}
+
+pub fn newInvalidEscapeSequenceError[Bytes ~[]byte | ~string](what Bytes) error {
+	if len(what) > 6 {
+		return Ref(InvalidTextError("surrogate pair", string(what), "in string"))
+	}
+	return Ref(InvalidTextError("escape sequence", string(what), "in string"))
+}
+
+pub type InvalidTextError struct {
+	pub label string // e.g., "character" | "escape sequence" | "surrogate pair"
+	pub what  string // raw invalid text
+	pub where string // e.g., "in string" | "at start of value"
+}
+
+pub fn (e Ref[InvalidTextError]) error() string {
+	var what string
+	needEscape := strings.containsFunc(e.what, fn(r rune) bool {
+		return r == '`' || r == utf8.runeError || unicode.isSpace(r) || !unicode.isPrint(r)
+	})
+	switch {
+	case utf8.runeCount([]byte(e.what)) == 1:
+		what = quoteRune([]byte(e.what))
+	case needEscape:
+		what = strconv.quote(e.what)
+	default:
+		what = "`" + e.what + "`"
+	}
+	return strings.trimSuffix("invalid "+e.label+" "+what+" "+e.where, " ")
+}
+
+// TruncatePointer optionally truncates the JSON pointer,
+// enforcing that the length roughly does not exceed n.
+pub fn truncatePointer(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	i := n / 2
+	j := len(s) - n/2
+
+	// Avoid truncating a name if there are multiple names present.
+	if k := stringsLastIndexByte(s[:i], '/'); k > 0 {
+		i = k
+	}
+	if k := stringsIndexByte(s[j:], '/'); k >= 0 {
+		j += k + len("/")
+	}
+
+	// Avoid truncation in the middle of a UTF-8 rune.
+	for i > 0 && isInvalidUTF8(utf8.decodeLastRuneInString(s[:i])) {
+		i--
+	}
+	for j < len(s) && isInvalidUTF8(utf8.decodeRuneInString(s[j:])) {
+		j++
+	}
+
+	// Determine the right middle fragment to use.
+	var middle string
+	switch strings.count(s[i:j], "/") {
+	case 0:
+		middle = "…"
+	case 1:
+		middle = "…/…"
+	default:
+		middle = "…/…/…"
+	}
+	if strings.hasPrefix(s[i:j], "/") && middle != "…" {
+		middle = strings.trimPrefix(middle, "…")
+	}
+	if strings.hasSuffix(s[i:j], "/") && middle != "…" {
+		middle = strings.trimSuffix(middle, "…")
+	}
+	return s[:i] + middle + s[j:]
+}
+
+fn isInvalidUTF8(r rune, rn int) bool {
+	return r == utf8.runeError && rn == 1
+}

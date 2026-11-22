@@ -253,6 +253,21 @@ func (x *fixer) end(n syntax.Node) int {
 		}
 		return true
 	})
+	// An empty struct{} or interface{} ends at its keyword (syntax.EndPos):
+	// include its braces.
+	for _, kw := range []string{"struct", "interface"} {
+		if bytes.HasPrefix(x.src[e:], []byte(kw)) {
+			b := e + len(kw)
+			for b < len(x.src) && (x.src[b] == ' ' || x.src[b] == '\t') {
+				b++
+			}
+			if b < len(x.src) && x.src[b] == '{' {
+				if m, ok := x.match[b]; ok {
+					e = m + 1
+				}
+			}
+		}
+	}
 	// Include the closing brackets of brackets opened inside n.
 	for changed := true; changed; {
 		changed = false

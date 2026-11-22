@@ -122,16 +122,17 @@ type porter struct {
 	files []*portFile
 	notes []string
 
-	renamed    map[types2.Object]string // objects whose names change
-	pub        map[string]bool          // new names of pub package-level objects
-	pubMeths   map[string]bool          // "T.m" of pub methods, by new names
-	ifaceMeths map[string]bool          // unexported methods of exported interfaces
-	reffed     map[*types2.Var]bool     // locals refLocals made Refs
-	typePkgs   map[string]bool          // packages typeText named, when recording
-	keepRefs   map[types2.Object]bool   // objects whose uses keep the Go name
-	copies     map[types2.Object]string // changed parameters -> their local copies
-	late       []edit                   // closing insertions, after the others at the same offset
-	needSys    bool                     // the file being ported needs gloss/sys
+	renamed    map[types2.Object]string   // objects whose names change
+	pub        map[string]bool            // new names of pub package-level objects
+	pubMeths   map[string]bool            // "T.m" of pub methods, by new names
+	ifaceMeths map[string]bool            // unexported methods of exported interfaces
+	reffed     map[*types2.Var]bool       // locals refLocals made Refs
+	typePkgs   map[string]bool            // packages typeText named, when recording
+	derefIndex map[*syntax.Operation]bool // *p of (*p)[i], p a pointer to an array
+	keepRefs   map[types2.Object]bool     // objects whose uses keep the Go name
+	copies     map[types2.Object]string   // changed parameters -> their local copies
+	late       []edit                     // closing insertions, after the others at the same offset
+	needSys    bool                       // the file being ported needs gloss/sys
 
 	exportedIfaces map[*syntax.InterfaceType]bool // the interface types of exported type declarations
 	handled        map[syntax.Node]bool           // pointer operations already rewritten
@@ -207,6 +208,7 @@ func newPorter(dir string, names []string) (*porter, error) {
 	}
 	p.pkg = pkg
 	p.planRenames()
+	p.planTypeParams()
 	return p, nil
 }
 
@@ -458,6 +460,30 @@ func (p *porter) planRenames() {
 	}
 }
 
+// planTypeParams renames the type parameters named like a package-level
+// type's new name (coder is Coder): in a receiver, a type's name would
+// declare methods of that instantiation only.
+func (p *porter) planTypeParams() {
+	types := map[string]bool{}
+	scope := p.pkg.Scope()
+	for _, name := range scope.Names() {
+		if tn, ok := scope.Lookup(name).(*types2.TypeName); ok {
+			if c, ok := p.renamed[tn]; ok {
+				types[c] = true
+			} else {
+				types[name] = true
+			}
+		}
+	}
+	for _, obj := range p.info.Defs {
+		if tn, ok := obj.(*types2.TypeName); ok {
+			if _, isParam := tn.Type().(*types2.TypeParam); isParam && types[tn.Name()] {
+				p.renamed[tn] = tn.Name() + "_"
+			}
+		}
+	}
+}
+
 func (p *porter) planMethods(named *types2.Named) {
 	names := map[string]bool{}
 	for i := range named.NumMethods() {
@@ -492,7 +518,11 @@ func (p *porter) planFields(st *types2.Struct, methodNames map[string]bool) {
 	for i := range st.NumFields() {
 		f := st.Field(i)
 		if f.Embedded() {
-			continue // named by embeddedFields
+			// Named by embeddedFields; its uses (keys, selections) follow.
+			if n := embeddedName(f); n != f.Name() {
+				p.renamed[f] = n
+			}
+			continue
 		}
 		if f.Exported() {
 			if c := lowerCamel(f.Name()); methodNames[c] {
@@ -516,6 +546,9 @@ func (p *porter) newName(n *syntax.Name, obj types2.Object) (string, bool) {
 	}
 	if obj.Pkg() == nil || obj.Pkg() == p.pkg || !obj.Exported() {
 		return "", false
+	}
+	if v, ok := obj.(*types2.Var); ok && v.Embedded() {
+		return embeddedName(v), true // as embeddedFields names it
 	}
 	// Another package's name is spelled lowerCamel even if initialism-led
 	// (io.eof): the checker finds EOF or Eof. A name that would be a
@@ -591,6 +624,7 @@ func dropBuildConstraints(src []byte) []byte {
 // renamePass renames, rewrites pointers and gives iota constants their
 // values.
 func (p *porter) renamePass(f *portFile) ([]byte, error) {
+	p.needSys = false
 	x := newFixer(f.src)
 	p.exportedIfaces = map[*syntax.InterfaceType]bool{}
 	for _, d := range f.ast.DeclList {
@@ -605,6 +639,25 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 		if id, ok := n.(*syntax.Name); ok {
 			if pn, ok := p.info.Uses[id].(*types2.PkgName); ok {
 				p.pkgUses[pn.Imported().Path()]++
+			}
+		}
+		return true
+	})
+	// (*p)[i] and (*p)[i:j] of pointers to arrays.
+	p.derefIndex = map[*syntax.Operation]bool{}
+	syntax.Inspect(f.ast, func(n syntax.Node) bool {
+		var e syntax.Expr
+		switch n := n.(type) {
+		case *syntax.IndexExpr:
+			e = n.X
+		case *syntax.SliceExpr:
+			e = n.X
+		}
+		if d, ok := syntax.Unparen(e).(*syntax.Operation); ok && d.Op == syntax.Mul && d.Y == nil {
+			if tv, ok := p.info.Types[d]; ok && !tv.IsType() {
+				if _, isArray := tv.Type.Underlying().(*types2.Array); isArray {
+					p.derefIndex[d] = true
+				}
 			}
 		}
 		return true
@@ -625,6 +678,11 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 		switch n := n.(type) {
 		case *syntax.Name:
 			obj := p.info.Defs[n]
+			if v, ok := obj.(*types2.Var); ok && v.Embedded() {
+				// The type of an embedded field (which embeddedFields
+				// names) is its own name's use.
+				obj = p.info.Uses[n]
+			}
 			if obj == nil {
 				obj = p.info.Uses[n]
 			}
@@ -754,16 +812,16 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 			}
 		}
 	}
-	if p.needSys && !importsPath(f.ast, "gloss/sys") {
-		o := x.lineEnd(x.off(f.ast.PkgName.Pos())) + 1
-		x.replace(o, o, "\nimport \"gloss/sys\"\n")
-	}
-	p.needSys = false
 	for _, e := range p.late {
 		x.replace(e.start, e.end, e.text)
 	}
 	p.late = nil
 	p.forwardMethods(x, f)
+	if p.needSys && !importsPath(f.ast, "gloss/sys") {
+		o := x.lineEnd(x.off(f.ast.PkgName.Pos())) + 1
+		x.replace(o, o, "\nimport \"gloss/sys\"\n")
+	}
+	p.needSys = false
 	p.dropUnusedImports(x, f)
 	return x.apply()
 }
@@ -888,7 +946,74 @@ func (p *porter) copyChangedParams(x *fixer, recv *syntax.Field, ftype *syntax.F
 // embeddedName returns the name of the field that the embedded field f
 // becomes: its type's name, lower camel (fmtFlags, reader).
 func embeddedName(f *types2.Var) string {
-	return lowerCamel(f.Name())
+	name := safeFieldName(lowerCamel(f.Name()))
+	// A field named like a method it promotes (an embedded error's
+	// Error) is name_, so that the method can be forwarded.
+	t := f.Type()
+	if ptr, ok := t.(*types2.Pointer); ok {
+		t = ptr.Elem()
+	}
+	var methods []*types2.Func
+	if named, ok := t.(*types2.Named); ok {
+		for i := range named.NumMethods() {
+			methods = append(methods, named.Method(i))
+		}
+	}
+	if it, ok := t.Underlying().(*types2.Interface); ok {
+		for i := range it.NumMethods() {
+			methods = append(methods, it.Method(i))
+		}
+	}
+	for _, m := range methods {
+		if m.Exported() && lowerCamel(m.Name()) == name {
+			return name + "_"
+		}
+	}
+	return name
+}
+
+// hasComplex reports whether the signature t mentions a complex type.
+func hasComplex(t types2.Type) bool {
+	return strings.Contains(types2.TypeString(t, nil), "complex")
+}
+
+// hasExportedMembers reports whether the type t (or what it points to)
+// has exported fields or methods.
+func hasExportedMembers(t types2.Type) bool {
+	if ptr, ok := t.(*types2.Pointer); ok {
+		t = ptr.Elem()
+	}
+	if named, ok := t.(*types2.Named); ok {
+		for i := range named.NumMethods() {
+			if named.Method(i).Exported() {
+				return true
+			}
+		}
+	}
+	switch u := t.Underlying().(type) {
+	case *types2.Struct:
+		for i := range u.NumFields() {
+			if u.Field(i).Exported() || u.Field(i).Embedded() && hasExportedMembers(u.Field(i).Type()) {
+				return true
+			}
+		}
+	case *types2.Interface:
+		for i := range u.NumMethods() {
+			if u.Method(i).Exported() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// safeFieldName returns name, or name_ if it is a keyword (an embedded
+// jsonopts.Struct is the field struct_).
+func safeFieldName(name string) string {
+	if glossKeywords[name] {
+		return name + "_"
+	}
+	return name
 }
 
 // embeddedFields names the embedded fields of the struct: Gloss has no
@@ -928,11 +1053,14 @@ func (p *porter) embeddedFields(x *fixer, st *syntax.StructType) {
 		if i := strings.LastIndex(name, "."); i >= 0 {
 			name = lowerCamel(name[i+1:])
 		}
+		name = safeFieldName(name)
 		if obj != nil {
 			name = embeddedName(obj)
 		}
 		prefix := name + " "
-		if obj != nil && obj.Exported() {
+		if obj != nil && (obj.Exported() || hasExportedMembers(obj.Type())) {
+			// (Go promotes an unexported type's exported members, which
+			// other packages reach through the field.)
 			prefix = "pub " + prefix
 		}
 		o := x.off(syntax.StartPos(f.Type))
@@ -1004,6 +1132,10 @@ func (p *porter) forwardMethods(x *fixer, f *portFile) {
 		st := named.Underlying().(*types2.Struct)
 		for i := range st.NumFields() {
 			fl := st.Field(i)
+			if fl.Embedded() {
+				seen[embeddedName(fl)] = true
+				continue
+			}
 			seen[fl.Name()], seen[lowerCamel(fl.Name())] = true, true
 		}
 		for _, cand := range promotedCandidates(st, 0) {
@@ -1013,8 +1145,8 @@ func (p *porter) forwardMethods(x *fixer, f *portFile) {
 			seen[cand], seen[lowerCamel(cand)] = true, true
 			obj, index, indirect := types2.LookupFieldOrMethod(named, true, p.pkg, cand)
 			fn, ok := obj.(*types2.Func)
-			if !ok || len(index) < 2 {
-				continue
+			if !ok || len(index) < 2 || hasComplex(fn.Type()) {
+				continue // (Gloss has no complex numbers to forward)
 			}
 			{
 				recv := recvName
@@ -1279,6 +1411,12 @@ func (p *porter) compatCall(x *fixer, sel *syntax.SelectorExpr) bool {
 		x.replace(o, o+len(sel.Sel.Value), e.rename)
 		return true
 	}
+	if e.sys != "" {
+		x.replace(x.off(syntax.StartPos(sel)), x.end(sel), "sys."+e.sys)
+		p.pkgUses[p.info.Uses[id].(*types2.PkgName).Imported().Path()]--
+		p.needSys = true
+		return true
+	}
 	if p.compat == nil {
 		p.compat = map[string]compatEntry{}
 	}
@@ -1312,7 +1450,7 @@ func (p *porter) zeroText(t types2.Type) string {
 
 // typeText returns Gloss source for the type t.
 func (p *porter) typeText(t types2.Type) string {
-	if named, ok := t.(*types2.Named); ok && named.Obj().Pkg() == p.pkg {
+	if named, ok := t.(*types2.Named); ok && named.Obj().Pkg() == p.pkg && named.TypeArgs().Len() == 0 {
 		if c, ok := p.renamed[named.Obj()]; ok {
 			return c
 		}
@@ -1323,6 +1461,28 @@ func (p *porter) typeText(t types2.Type) string {
 		if t.Kind() == types2.Uintptr {
 			p.needSys = true
 			return "sys.Uintptr"
+		}
+	case *types2.TypeParam:
+		if c, ok := p.renamed[t.Obj()]; ok {
+			return c
+		}
+	case *types2.Named:
+		if t.TypeArgs().Len() > 0 {
+			// T[A, B], its arguments spelled the Gloss way.
+			name := t.Obj().Name()
+			if c, ok := p.renamed[t.Obj()]; ok {
+				name = c
+			} else if pkg := t.Obj().Pkg(); pkg != nil && pkg != p.pkg {
+				if p.typePkgs != nil {
+					p.typePkgs[pkg.Path()] = true
+				}
+				name = pkg.Name() + "." + name
+			}
+			var args []string
+			for i := range t.TypeArgs().Len() {
+				args = append(args, p.typeText(t.TypeArgs().At(i)))
+			}
+			return name + "[" + strings.Join(args, ", ") + "]"
 		}
 	case *types2.Pointer:
 		return "Ref[" + p.typeText(t.Elem()) + "]"
@@ -1451,6 +1611,7 @@ func (p *porter) listLit(x *fixer, lit *syntax.CompositeLit) {
 //	var b strings.Builder      b := Ref(strings.Builder())
 //	f(&b)                      f(b)
 //	b.writeString("x")         b.writeString("x")
+//
 // unorderedListLit rewrites the keyed list literal lit of type t whose
 // keys are constants out of order as a function literal that makes the
 // list and assigns its elements, reporting whether it did:
@@ -1595,7 +1756,11 @@ func (p *porter) refLocals(x *fixer, body *syntax.BlockStmt) {
 			start++
 		}
 		end := x.end(l.decl.Type)
-		x.replace(start, end, name.Value+" := Ref("+x.text(l.decl.Type)+"())")
+		typ := x.text(l.decl.Type)
+		if v, ok := p.info.Defs[name].(*types2.Var); ok {
+			typ = p.typeText(v.Type()) // renamed, type parameters too
+		}
+		x.replace(start, end, name.Value+" := Ref("+typ+"())")
 		if v, ok := p.info.Defs[name].(*types2.Var); ok {
 			p.reffed[v] = true
 		}
@@ -1826,6 +1991,10 @@ func (p *porter) operation(x *fixer, n *syntax.Operation) {
 			}
 			e := x.end(n.X)
 			x.replace(e, e, strings.Repeat("]", depth))
+		} else if p.derefIndex[n] {
+			// (*p)[i] of a pointer to an array is p[i].
+			start := x.off(n.Pos())
+			x.replace(start, start+1, "")
 		} else {
 			// *p reads the Ref: p.get()
 			start := x.off(n.Pos())

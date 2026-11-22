@@ -1,0 +1,2095 @@
+// Copyright 2020 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package json
+
+import "gloss/sys"
+
+import (
+	"cmp"
+	"encoding"
+	"encoding/base32"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"math"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+
+	"encoding/json/internal"
+	"encoding/json/internal/jsonflags"
+	"encoding/json/internal/jsonopts"
+	"encoding/json/internal/jsonwire"
+	"encoding/json/jsontext"
+)
+
+// optimizeCommon specifies whether to use optimizations targeted for certain
+// common patterns, rather than using the slower, but more general logic.
+// All tests should pass regardless of whether this is true or not.
+const optimizeCommon = true
+
+var (
+	// Most natural Go types that correspond with each JSON type.
+	anyType          = reflect.typeFor[any]()            // JSON value
+	boolType         = reflect.typeFor[bool]()           // JSON bool
+	stringType       = reflect.typeFor[string]()         // JSON string
+	float64Type      = reflect.typeFor[float64]()        // JSON number
+	mapStringAnyType = reflect.typeFor[map[string]any]() // JSON object
+	sliceAnyType     = reflect.typeFor[[]any]()          // JSON array
+
+	bytesType       = reflect.typeFor[[]byte]()
+	emptyStructType = reflect.typeFor[struct{}]()
+)
+
+const startDetectingCyclesAfter = 1000
+
+type SeenPointers = map[any]struct{}
+
+type TypedPointer struct {
+	typ reflect.Type
+	ptr any // always stores unsafe.Pointer, but avoids depending on unsafe
+	len int // remember slice length to avoid false positives
+}
+
+// visitPointer visits pointer p of type t, reporting an error if seen before.
+// If successfully visited, then the caller must eventually call leave.
+fn visitPointer(m Ref[SeenPointers], v reflect.Value) error {
+	p := TypedPointer(v.Type(), v.unsafePointer(), sliceLen(v))
+	if _, ok := (m.get())[p]; ok {
+		return internal.errCycle
+	}
+	if m.get() == nil {
+		m.set(make(SeenPointers))
+	}
+	(m.get())[p] = struct{}()
+	return nil
+}
+fn leavePointer(m Ref[SeenPointers], v reflect.Value) {
+	p := TypedPointer(v.Type(), v.unsafePointer(), sliceLen(v))
+	delete(m.get(), p)
+}
+
+fn sliceLen(v reflect.Value) int {
+	if v.kind() == reflect.slice {
+		return v.len()
+	}
+	return 0
+}
+
+fn len64[Bytes ~[]byte | ~string](in Bytes) int64 {
+	return int64(len(in))
+}
+
+fn makeDefaultArshaler(t reflect.Type) Ref[Arshaler] {
+	switch t.kind() {
+	case reflect.bool:
+		return makeBoolArshaler(t)
+	case reflect.string:
+		return makeStringArshaler(t)
+	case reflect.int, reflect.int8, reflect.int16, reflect.int32, reflect.int64:
+		return makeIntArshaler(t)
+	case reflect.uint, reflect.uint8, reflect.uint16, reflect.uint32, reflect.uint64, reflect.uintptr:
+		return makeUintArshaler(t)
+	case reflect.float32, reflect.float64:
+		return makeFloatArshaler(t)
+	case reflect.Map:
+		return makeMapArshaler(t)
+	case reflect.Struct:
+		return makeStructArshaler(t)
+	case reflect.slice:
+		fncs := makeSliceArshaler(t)
+		if t.elem().kind() == reflect.uint8 {
+			return makeBytesArshaler(t, fncs)
+		}
+		return fncs
+	case reflect.array:
+		fncs := makeArrayArshaler(t)
+		if t.elem().kind() == reflect.uint8 {
+			return makeBytesArshaler(t, fncs)
+		}
+		return fncs
+	case reflect.pointer:
+		return makePointerArshaler(t)
+	case reflect.Interface:
+		return makeInterfaceArshaler(t)
+	default:
+		return makeInvalidArshaler(t)
+	}
+}
+
+fn makeBoolArshaler(t reflect.Type) Ref[Arshaler] {
+	fncs := Ref(Arshaler())
+	fncs.marshal = fn(enc Ref[jsontext.Encoder], va AddressableValue, mo Ref[jsonopts.Struct]) error {
+		xe := export.encoder(enc)
+		var stringify bool // always false except `string` tag with StringifyWithLegacySemantics
+		if mo.flags.has(jsonflags.tagFlags) {
+			stringify = mo.flags.get(jsonflags.stringTag) && mo.flags.get(jsonflags.stringifyWithLegacySemantics)
+			if mo.flags.get(jsonflags.stringTag) && !mo.flags.get(jsonflags.stringifyWithLegacySemantics|jsonflags.reportErrorsWithLegacySemantics) {
+				return newMarshalErrorBefore(enc, t, errInvalidStringTag)
+			}
+			if mo.flags.has(jsonflags.formatTag) {
+				return newInvalidFormatError(enc, t)
+			}
+		}
+
+		// Optimize for marshaling without preceding whitespace.
+		if optimizeCommon && !mo.flags.get(jsonflags.anyWhitespace) && !stringify && !xe.state.tokens.last.needObjectName() {
+			xe.encodeBuffer.buf = strconv.appendBool(xe.state.tokens.mayAppendDelim(xe.encodeBuffer.buf, 't'), va.value.bool())
+			xe.state.tokens.last.increment()
+			if xe.needFlush() {
+				return xe.flush()
+			}
+			return nil
+		}
+
+		if stringify {
+			if va.value.bool() {
+				return enc.writeToken(jsontext.string("true"))
+			} else {
+				return enc.writeToken(jsontext.string("false"))
+			}
+		}
+		return enc.writeToken(jsontext.bool(va.value.bool()))
+	}
+	fncs.unmarshal = fn(dec Ref[jsontext.Decoder], va AddressableValue, uo Ref[jsonopts.Struct]) error {
+		var stringify bool // always false except `string` tag with StringifyWithLegacySemantics
+		if uo.flags.has(jsonflags.tagFlags) {
+			stringify = uo.flags.get(jsonflags.stringTag) && uo.flags.get(jsonflags.stringifyWithLegacySemantics)
+			if uo.flags.get(jsonflags.stringTag) && !uo.flags.get(jsonflags.stringifyWithLegacySemantics|jsonflags.reportErrorsWithLegacySemantics) {
+				return newUnmarshalErrorBeforeWithSkipping(dec, t, errInvalidStringTag)
+			}
+			if uo.flags.has(jsonflags.formatTag) {
+				return newInvalidFormatError(dec, t)
+			}
+		}
+		tok, err := dec.readToken()
+		if err != nil {
+			return err
+		}
+		k := tok.kind()
+		switch k {
+		case 'n':
+			if !uo.flags.get(jsonflags.mergeWithLegacySemantics) {
+				va.value.setBool(false)
+			}
+			return nil
+		case 't', 'f':
+			if !stringify {
+				va.value.setBool(tok.bool())
+				return nil
+			}
+		case '"':
+			if stringify {
+				switch tok.string() {
+				case "true":
+					va.value.setBool(true)
+				case "false":
+					va.value.setBool(false)
+				default:
+					if uo.flags.get(jsonflags.stringifyWithLegacySemantics) && tok.string() == "null" {
+						if !uo.flags.get(jsonflags.mergeWithLegacySemantics) {
+							va.value.setBool(false)
+						}
+						return nil
+					}
+					return newUnmarshalErrorAfterWithValue(dec, t, sys.strconvErrSyntax)
+				}
+				return nil
+			}
+		}
+		return newUnmarshalErrorAfterWithSkipping(dec, t, nil)
+	}
+	return fncs
+}
+
+fn makeStringArshaler(t reflect.Type) Ref[Arshaler] {
+	fncs := Ref(Arshaler())
+	fncs.marshal = fn(enc Ref[jsontext.Encoder], va AddressableValue, mo Ref[jsonopts.Struct]) error {
+		xe := export.encoder(enc)
+		var stringify bool // always false except `string` tag with StringifyWithLegacySemantics
+		if mo.flags.has(jsonflags.tagFlags) {
+			stringify = mo.flags.get(jsonflags.stringTag) && mo.flags.get(jsonflags.stringifyWithLegacySemantics)
+			if mo.flags.get(jsonflags.stringTag) && !mo.flags.get(jsonflags.stringifyWithLegacySemantics|jsonflags.reportErrorsWithLegacySemantics) {
+				return newMarshalErrorBefore(enc, t, errInvalidStringTag)
+			}
+			if mo.flags.has(jsonflags.formatTag) {
+				return newInvalidFormatError(enc, t)
+			}
+		}
+
+		// Optimize for marshaling without preceding whitespace.
+		s := va.value.string()
+		if optimizeCommon && !mo.flags.get(jsonflags.anyWhitespace) && !stringify && !xe.state.tokens.last.needObjectName() {
+			b := xe.encodeBuffer.buf
+			b = xe.state.tokens.mayAppendDelim(b, '"')
+			b, err := jsonwire.appendQuote(b, []byte(s), &mo.flags)
+			if err == nil {
+				xe.encodeBuffer.buf = b
+				xe.state.tokens.last.increment()
+				if xe.needFlush() {
+					return xe.flush()
+				}
+				return nil
+			}
+			// Otherwise, the string contains invalid UTF-8,
+			// so let the logic below construct the proper error.
+		}
+
+		if stringify {
+			b, err := jsonwire.appendQuote(nil, []byte(s), &mo.flags)
+			if err != nil {
+				return newMarshalErrorBefore(enc, t, Ref(jsontext.SyntacticError(err: err)))
+			}
+			q, err := jsontext.appendQuote(nil, b)
+			if err != nil {
+				panic("BUG: second AppendQuote should never fail: " + err.Error())
+			}
+			return enc.writeValue(q)
+		}
+		return enc.writeToken(jsontext.string(s))
+	}
+	fncs.unmarshal = fn(dec Ref[jsontext.Decoder], va AddressableValue, uo Ref[jsonopts.Struct]) error {
+		xd := export.decoder(dec)
+		var stringify bool // always false except `string` tag with StringifyWithLegacySemantics
+		if uo.flags.has(jsonflags.tagFlags) {
+			stringify = uo.flags.get(jsonflags.stringTag) && uo.flags.get(jsonflags.stringifyWithLegacySemantics)
+			if uo.flags.get(jsonflags.stringTag) && !uo.flags.get(jsonflags.stringifyWithLegacySemantics|jsonflags.reportErrorsWithLegacySemantics) {
+				return newUnmarshalErrorBeforeWithSkipping(dec, t, errInvalidStringTag)
+			}
+			if uo.flags.has(jsonflags.formatTag) {
+				return newInvalidFormatError(dec, t)
+			}
+		}
+		flags := Ref[jsonwire.ValueFlags](jsonwire.ValueFlags())
+		val, err := xd.readValue(flags)
+		if err != nil {
+			return err
+		}
+		k := val.kind()
+		switch k {
+		case 'n':
+			if !uo.flags.get(jsonflags.mergeWithLegacySemantics) {
+				va.value.setString("")
+			}
+			return nil
+		case '"':
+			val = jsonwire.unquoteMayCopy(val, flags.get().isVerbatim())
+			if stringify {
+				val, err = jsontext.appendUnquote(nil, val)
+				if err != nil {
+					return newUnmarshalErrorAfter(dec, t, err)
+				}
+				if uo.flags.get(jsonflags.stringifyWithLegacySemantics) && string(val) == "null" {
+					if !uo.flags.get(jsonflags.mergeWithLegacySemantics) {
+						va.value.setString("")
+					}
+					return nil
+				}
+			}
+			if xd.stringCache == nil {
+				xd.stringCache = Ref[stringCache](stringCache())
+			}
+			str := makeString(xd.stringCache, val)
+			va.value.setString(str)
+			return nil
+		}
+		return newUnmarshalErrorAfter(dec, t, nil)
+	}
+	return fncs
+}
+
+var (
+	appendEncodeBase16    = hex.appendEncode
+	appendEncodeBase32    = base32.stdEncoding.appendEncode
+	appendEncodeBase32Hex = base32.hexEncoding.appendEncode
+	appendEncodeBase64    = base64.stdEncoding.appendEncode
+	appendEncodeBase64URL = base64.urlEncoding.appendEncode
+	encodedLenBase16      = hex.encodedLen
+	encodedLenBase32      = base32.stdEncoding.encodedLen
+	encodedLenBase32Hex   = base32.hexEncoding.encodedLen
+	encodedLenBase64      = base64.stdEncoding.encodedLen
+	encodedLenBase64URL   = base64.urlEncoding.encodedLen
+	appendDecodeBase16    = hex.appendDecode
+	appendDecodeBase32    = base32.stdEncoding.appendDecode
+	appendDecodeBase32Hex = base32.hexEncoding.appendDecode
+	appendDecodeBase64    = base64.stdEncoding.appendDecode
+	appendDecodeBase64URL = base64.urlEncoding.appendDecode
+)
+
+fn makeBytesArshaler(t reflect.Type, fncs Ref[Arshaler]) Ref[Arshaler] {
+	// NOTE: This handles both []~byte and [N]~byte.
+	// The v2 default is to treat a []namedByte as equivalent to []T
+	// since being able to convert []namedByte to []byte relies on
+	// dubious Go reflection behavior (see https://go.dev/issue/24746).
+	// For v1 emulation, we use jsonflags.FormatBytesWithLegacySemantics
+	// to forcibly treat []namedByte as a []byte.
+	marshalArray := fncs.marshal
+	isNamedByte := t.elem().pkgPath() != ""
+	hasMarshaler := implementsAny(t.elem(), allMarshalerTypes...)
+	fncs.marshal = fn(enc Ref[jsontext.Encoder], va AddressableValue, mo Ref[jsonopts.Struct]) error {
+		if !mo.flags.get(jsonflags.formatBytesWithLegacySemantics) && isNamedByte {
+			return marshalArray(enc, va, mo) // treat as []T or [N]T
+		}
+		xe := export.encoder(enc)
+		appendEncode := appendEncodeBase64
+		if mo.flags.has(jsonflags.tagFlags | jsonflags.formatByteArrayAsArray | jsonflags.formatBytesWithLegacySemantics | jsonflags.formatNilSliceAsNull) {
+			switch {
+			case mo.flags.get(jsonflags.stringTag) && !mo.flags.get(jsonflags.reportErrorsWithLegacySemantics):
+				return newMarshalErrorBefore(enc, t, errInvalidStringTag)
+			case mo.flags.has(jsonflags.formatTag):
+				switch mo.arshalValues.format {
+				case "base64":
+					appendEncode = appendEncodeBase64
+				case "base64url":
+					appendEncode = appendEncodeBase64URL
+				case "base32":
+					appendEncode = appendEncodeBase32
+				case "base32hex":
+					appendEncode = appendEncodeBase32Hex
+				case "base16", "hex":
+					appendEncode = appendEncodeBase16
+				case "array":
+					mo.flags.clear(jsonflags.formatTag)
+					return marshalArray(enc, va, mo)
+				default:
+					return newInvalidFormatError(enc, t)
+				}
+			case mo.flags.get(jsonflags.formatByteArrayAsArray) && va.value.kind() == reflect.array:
+				return marshalArray(enc, va, mo)
+			case mo.flags.get(jsonflags.formatBytesWithLegacySemantics) && hasMarshaler:
+				return marshalArray(enc, va, mo)
+			}
+			if mo.flags.get(jsonflags.formatNilSliceAsNull) && va.value.kind() == reflect.slice && va.value.isNil() {
+				// TODO: Provide an "emitempty" format override?
+				return enc.writeToken(jsontext.null)
+			}
+		}
+		return xe.appendRaw('"', true, fn(b []byte) ([]byte, error) {
+			return appendEncode(b, va.value.bytes()), nil
+		})
+	}
+	unmarshalArray := fncs.unmarshal
+	fncs.unmarshal = fn(dec Ref[jsontext.Decoder], va AddressableValue, uo Ref[jsonopts.Struct]) error {
+		if !uo.flags.get(jsonflags.formatBytesWithLegacySemantics) && isNamedByte {
+			return unmarshalArray(dec, va, uo) // treat as []T or [N]T
+		}
+		xd := export.decoder(dec)
+		appendDecode, encodedLen := appendDecodeBase64, encodedLenBase64
+		if uo.flags.has(jsonflags.tagFlags | jsonflags.formatByteArrayAsArray | jsonflags.formatBytesWithLegacySemantics) {
+			switch {
+			case uo.flags.get(jsonflags.stringTag) && !uo.flags.get(jsonflags.reportErrorsWithLegacySemantics):
+				return newUnmarshalErrorBeforeWithSkipping(dec, t, errInvalidStringTag)
+			case uo.flags.has(jsonflags.formatTag):
+				switch uo.arshalValues.format {
+				case "base64":
+					appendDecode, encodedLen = appendDecodeBase64, encodedLenBase64
+				case "base64url":
+					appendDecode, encodedLen = appendDecodeBase64URL, encodedLenBase64URL
+				case "base32":
+					appendDecode, encodedLen = appendDecodeBase32, encodedLenBase32
+				case "base32hex":
+					appendDecode, encodedLen = appendDecodeBase32Hex, encodedLenBase32Hex
+				case "base16", "hex":
+					appendDecode, encodedLen = appendDecodeBase16, encodedLenBase16
+				case "array":
+					uo.flags.clear(jsonflags.formatTag)
+					return unmarshalArray(dec, va, uo)
+				default:
+					return newInvalidFormatError(dec, t)
+				}
+			case uo.flags.get(jsonflags.formatByteArrayAsArray) && va.value.kind() == reflect.array:
+				return unmarshalArray(dec, va, uo)
+			case uo.flags.get(jsonflags.formatBytesWithLegacySemantics) && dec.peekKind() == '[':
+				return unmarshalArray(dec, va, uo)
+			}
+		}
+		flags := Ref[jsonwire.ValueFlags](jsonwire.ValueFlags())
+		val, err := xd.readValue(flags)
+		if err != nil {
+			return err
+		}
+		k := val.kind()
+		switch k {
+		case 'n':
+			if !uo.flags.get(jsonflags.mergeWithLegacySemantics) || va.value.kind() != reflect.array {
+				va.value.setZero()
+			}
+			return nil
+		case '"':
+			// NOTE: The v2 default is to strictly comply with RFC 4648.
+			// Section 3.2 specifies that padding is required.
+			// Section 3.3 specifies that non-alphabet characters
+			// (e.g., '\r' or '\n') must be rejected.
+			// Section 3.5 specifies that unnecessary non-zero bits in
+			// the last quantum may be rejected. Since this is optional,
+			// we do not reject such inputs.
+			val = jsonwire.unquoteMayCopy(val, flags.get().isVerbatim())
+			b, err := appendDecode(va.value.bytes()[:0], val)
+			if err != nil {
+				return newUnmarshalErrorAfter(dec, t, err)
+			}
+			if len(val) != encodedLen(len(b)) && !uo.flags.get(jsonflags.parseBytesWithLooseRFC4648) {
+				// TODO(https://go.dev/issue/53845): RFC 4648, section 3.3,
+				// specifies that non-alphabet characters must be rejected.
+				// Unfortunately, the "base32" and "base64" packages allow
+				// '\r' and '\n' characters by default.
+				i := bytesIndexAny(val, "\r\n")
+				err := fmt.errorf("illegal character %s at offset %d", jsonwire.quoteRune(val[i:]), i)
+				return newUnmarshalErrorAfter(dec, t, err)
+			}
+
+			if va.value.kind() == reflect.array {
+				dst := va.value.bytes()
+				clear(dst[copy(dst, b):]) // noop if len(b) >= len(dst)
+				if len(b) != len(dst) && !uo.flags.get(jsonflags.unmarshalArrayFromAnyLength) {
+					err := fmt.errorf("decoded length of %d mismatches array length of %d", len(b), len(dst))
+					return newUnmarshalErrorAfter(dec, t, err)
+				}
+			} else {
+				if b == nil {
+					b = []
+				}
+				va.value.setBytes(b)
+			}
+			return nil
+		}
+		return newUnmarshalErrorAfter(dec, t, nil)
+	}
+	return fncs
+}
+
+fn makeIntArshaler(t reflect.Type) Ref[Arshaler] {
+	fncs := Ref(Arshaler())
+	bits := t.bits()
+	fncs.marshal = fn(enc Ref[jsontext.Encoder], va AddressableValue, mo Ref[jsonopts.Struct]) error {
+		xe := export.encoder(enc)
+		stringify := xe.state.tokens.last.needObjectName() || mo.flags.get(jsonflags.stringifyNumbers|jsonflags.stringTag)
+		if mo.flags.has(jsonflags.formatTag) {
+			return newInvalidFormatError(enc, t)
+		}
+
+		// Optimize for marshaling without preceding whitespace or string escaping.
+		if optimizeCommon && !mo.flags.get(jsonflags.anyWhitespace) && !stringify {
+			xe.encodeBuffer.buf = strconv.appendInt(xe.state.tokens.mayAppendDelim(xe.encodeBuffer.buf, '0'), va.value.int(), 10)
+			xe.state.tokens.last.increment()
+			if xe.needFlush() {
+				return xe.flush()
+			}
+			return nil
+		}
+
+		k := stringOrNumberKind(stringify)
+		return xe.appendRaw(k, true, fn(b []byte) ([]byte, error) {
+			return strconv.appendInt(b, va.value.int(), 10), nil
+		})
+	}
+	fncs.unmarshal = fn(dec Ref[jsontext.Decoder], va AddressableValue, uo Ref[jsonopts.Struct]) error {
+		xd := export.decoder(dec)
+		stringify := xd.state.tokens.last.needObjectName() || uo.flags.get(jsonflags.stringifyNumbers|jsonflags.stringTag)
+		if uo.flags.has(jsonflags.formatTag) {
+			return newInvalidFormatError(dec, t)
+		}
+		flags := Ref[jsonwire.ValueFlags](jsonwire.ValueFlags())
+		val, err := xd.readValue(flags)
+		if err != nil {
+			return err
+		}
+		k := val.kind()
+		switch k {
+		case 'n':
+			if !uo.flags.get(jsonflags.mergeWithLegacySemantics) {
+				va.value.setInt(0)
+			}
+			return nil
+		case '"':
+			if !stringify {
+				break
+			}
+			val = jsonwire.unquoteMayCopy(val, flags.get().isVerbatim())
+			if uo.flags.get(jsonflags.stringifyWithLegacySemantics) {
+				// For historical reasons, v1 parsed a quoted number
+				// according to the Go syntax and permitted a quoted null.
+				// See https://go.dev/issue/75619
+				n, err := strconvParseInt(string(val), 10, bits)
+				if err != nil {
+					if string(val) == "null" {
+						if !uo.flags.get(jsonflags.mergeWithLegacySemantics) {
+							va.value.setInt(0)
+						}
+						return nil
+					}
+					return newUnmarshalErrorAfterWithValue(dec, t, errorsUnwrap(err))
+				}
+				va.value.setInt(n)
+				return nil
+			}
+			if stringify && k == '0' {
+				break
+			}
+			var negOffset int
+			neg := len(val) > 0 && val[0] == '-'
+			if neg {
+				negOffset = 1
+			}
+			n, ok := jsonwire.parseUint(val[negOffset:])
+			maxInt := uint64(1) << (bits - 1)
+			overflow := (neg && n > maxInt) || (!neg && n > maxInt-1)
+			if !ok {
+				if n != math.maxUint64 {
+					return newUnmarshalErrorAfterWithValue(dec, t, sys.strconvErrSyntax)
+				}
+				overflow = true
+			}
+			if overflow {
+				return newUnmarshalErrorAfterWithValue(dec, t, sys.strconvErrRange)
+			}
+			if neg {
+				va.value.setInt(int64(-n))
+			} else {
+				va.value.setInt(int64(+n))
+			}
+			return nil
+		case '0':
+			if stringify && k == '0' {
+				break
+			}
+			var negOffset int
+			neg := len(val) > 0 && val[0] == '-'
+			if neg {
+				negOffset = 1
+			}
+			n, ok := jsonwire.parseUint(val[negOffset:])
+			maxInt := uint64(1) << (bits - 1)
+			overflow := (neg && n > maxInt) || (!neg && n > maxInt-1)
+			if !ok {
+				if n != math.maxUint64 {
+					return newUnmarshalErrorAfterWithValue(dec, t, sys.strconvErrSyntax)
+				}
+				overflow = true
+			}
+			if overflow {
+				return newUnmarshalErrorAfterWithValue(dec, t, sys.strconvErrRange)
+			}
+			if neg {
+				va.value.setInt(int64(-n))
+			} else {
+				va.value.setInt(int64(+n))
+			}
+			return nil
+		}
+		return newUnmarshalErrorAfter(dec, t, nil)
+	}
+	return fncs
+}
+
+fn makeUintArshaler(t reflect.Type) Ref[Arshaler] {
+	fncs := Ref(Arshaler())
+	bits := t.bits()
+	fncs.marshal = fn(enc Ref[jsontext.Encoder], va AddressableValue, mo Ref[jsonopts.Struct]) error {
+		xe := export.encoder(enc)
+		stringify := xe.state.tokens.last.needObjectName() || mo.flags.get(jsonflags.stringifyNumbers|jsonflags.stringTag)
+		if mo.flags.has(jsonflags.formatTag) {
+			return newInvalidFormatError(enc, t)
+		}
+
+		// Optimize for marshaling without preceding whitespace or string escaping.
+		if optimizeCommon && !mo.flags.get(jsonflags.anyWhitespace) && !stringify {
+			xe.encodeBuffer.buf = strconv.appendUint(xe.state.tokens.mayAppendDelim(xe.encodeBuffer.buf, '0'), va.value.uint(), 10)
+			xe.state.tokens.last.increment()
+			if xe.needFlush() {
+				return xe.flush()
+			}
+			return nil
+		}
+
+		k := stringOrNumberKind(stringify)
+		return xe.appendRaw(k, true, fn(b []byte) ([]byte, error) {
+			return strconv.appendUint(b, va.value.uint(), 10), nil
+		})
+	}
+	fncs.unmarshal = fn(dec Ref[jsontext.Decoder], va AddressableValue, uo Ref[jsonopts.Struct]) error {
+		xd := export.decoder(dec)
+		stringify := xd.state.tokens.last.needObjectName() || uo.flags.get(jsonflags.stringifyNumbers|jsonflags.stringTag)
+		if uo.flags.has(jsonflags.formatTag) {
+			return newInvalidFormatError(dec, t)
+		}
+		flags := Ref[jsonwire.ValueFlags](jsonwire.ValueFlags())
+		val, err := xd.readValue(flags)
+		if err != nil {
+			return err
+		}
+		k := val.kind()
+		switch k {
+		case 'n':
+			if !uo.flags.get(jsonflags.mergeWithLegacySemantics) {
+				va.value.setUint(0)
+			}
+			return nil
+		case '"':
+			if !stringify {
+				break
+			}
+			val = jsonwire.unquoteMayCopy(val, flags.get().isVerbatim())
+			if uo.flags.get(jsonflags.stringifyWithLegacySemantics) {
+				// For historical reasons, v1 parsed a quoted number
+				// according to the Go syntax and permitted a quoted null.
+				// See https://go.dev/issue/75619
+				n, err := strconvParseUint(string(val), 10, bits)
+				if err != nil {
+					if string(val) == "null" {
+						if !uo.flags.get(jsonflags.mergeWithLegacySemantics) {
+							va.value.setUint(0)
+						}
+						return nil
+					}
+					return newUnmarshalErrorAfterWithValue(dec, t, errorsUnwrap(err))
+				}
+				va.value.setUint(n)
+				return nil
+			}
+			if stringify && k == '0' {
+				break
+			}
+			n, ok := jsonwire.parseUint(val)
+			maxUint := uint64(1) << bits
+			overflow := n > maxUint-1
+			if !ok {
+				if n != math.maxUint64 {
+					return newUnmarshalErrorAfterWithValue(dec, t, sys.strconvErrSyntax)
+				}
+				overflow = true
+			}
+			if overflow {
+				return newUnmarshalErrorAfterWithValue(dec, t, sys.strconvErrRange)
+			}
+			va.value.setUint(n)
+			return nil
+		case '0':
+			if stringify && k == '0' {
+				break
+			}
+			n, ok := jsonwire.parseUint(val)
+			maxUint := uint64(1) << bits
+			overflow := n > maxUint-1
+			if !ok {
+				if n != math.maxUint64 {
+					return newUnmarshalErrorAfterWithValue(dec, t, sys.strconvErrSyntax)
+				}
+				overflow = true
+			}
+			if overflow {
+				return newUnmarshalErrorAfterWithValue(dec, t, sys.strconvErrRange)
+			}
+			va.value.setUint(n)
+			return nil
+		}
+		return newUnmarshalErrorAfter(dec, t, nil)
+	}
+	return fncs
+}
+
+fn makeFloatArshaler(t reflect.Type) Ref[Arshaler] {
+	fncs := Ref(Arshaler())
+	bits := t.bits()
+	fncs.marshal = fn(enc Ref[jsontext.Encoder], va AddressableValue, mo Ref[jsonopts.Struct]) error {
+		xe := export.encoder(enc)
+		stringify := xe.state.tokens.last.needObjectName() || mo.flags.get(jsonflags.stringifyNumbers|jsonflags.stringTag)
+		var allowNonFinite bool
+		if mo.flags.has(jsonflags.formatTag) {
+			if mo.arshalValues.format == "nonfinite" {
+				allowNonFinite = true
+			} else {
+				return newInvalidFormatError(enc, t)
+			}
+		}
+
+		fv := va.value.float()
+		if math.isNaN(fv) || math.isInf(fv, 0) {
+			if !allowNonFinite {
+				err := fmt.errorf("unsupported value: %v", fv)
+				return newMarshalErrorBefore(enc, t, err)
+			}
+			return enc.writeToken(jsontext.float(fv))
+		}
+
+		// Optimize for marshaling without preceding whitespace or string escaping.
+		if optimizeCommon && !mo.flags.get(jsonflags.anyWhitespace) && !stringify {
+			xe.encodeBuffer.buf = jsonwire.appendFloat(xe.state.tokens.mayAppendDelim(xe.encodeBuffer.buf, '0'), fv, bits)
+			xe.state.tokens.last.increment()
+			if xe.needFlush() {
+				return xe.flush()
+			}
+			return nil
+		}
+
+		k := stringOrNumberKind(stringify)
+		return xe.appendRaw(k, true, fn(b []byte) ([]byte, error) {
+			return jsonwire.appendFloat(b, va.value.float(), bits), nil
+		})
+	}
+	fncs.unmarshal = fn(dec Ref[jsontext.Decoder], va AddressableValue, uo Ref[jsonopts.Struct]) error {
+		xd := export.decoder(dec)
+		stringify := xd.state.tokens.last.needObjectName() || uo.flags.get(jsonflags.stringifyNumbers|jsonflags.stringTag)
+		var allowNonFinite bool
+		if uo.flags.has(jsonflags.formatTag) {
+			if uo.arshalValues.format == "nonfinite" {
+				allowNonFinite = true
+			} else {
+				return newInvalidFormatError(dec, t)
+			}
+		}
+
+		flags := Ref[jsonwire.ValueFlags](jsonwire.ValueFlags())
+		val, err := xd.readValue(flags)
+		if err != nil {
+			return err
+		}
+		k := val.kind()
+		switch k {
+		case 'n':
+			if !uo.flags.get(jsonflags.mergeWithLegacySemantics) {
+				va.value.setFloat(0)
+			}
+			return nil
+		case '"':
+			val = jsonwire.unquoteMayCopy(val, flags.get().isVerbatim())
+			if allowNonFinite {
+				switch string(val) {
+				case "NaN":
+					va.value.setFloat(math.naN())
+					return nil
+				case "Infinity":
+					va.value.setFloat(math.inf(+1))
+					return nil
+				case "-Infinity":
+					va.value.setFloat(math.inf(-1))
+					return nil
+				}
+			}
+			if !stringify {
+				break
+			}
+			if uo.flags.get(jsonflags.stringifyWithLegacySemantics) {
+				// For historical reasons, v1 parsed a quoted number
+				// according to the Go syntax and permitted a quoted null.
+				// See https://go.dev/issue/75619
+				n, err := strconvParseFloat(string(val), bits)
+				if err != nil {
+					if string(val) == "null" {
+						if !uo.flags.get(jsonflags.mergeWithLegacySemantics) {
+							va.value.setFloat(0)
+						}
+						return nil
+					}
+					return newUnmarshalErrorAfterWithValue(dec, t, errorsUnwrap(err))
+				}
+				va.value.setFloat(n)
+				return nil
+			}
+			if n, err := jsonwire.consumeNumber(val); n != len(val) || err != nil {
+				return newUnmarshalErrorAfterWithValue(dec, t, sys.strconvErrSyntax)
+			}
+			if stringify && k == '0' {
+				break
+			}
+			fv, err := strconvParseFloat(string(val), bits)
+			va.value.setFloat(fv)
+			if err != nil {
+				return newUnmarshalErrorAfterWithValue(dec, t, errorsUnwrap(err))
+			}
+			return nil
+		case '0':
+			if stringify && k == '0' {
+				break
+			}
+			fv, err := strconvParseFloat(string(val), bits)
+			va.value.setFloat(fv)
+			if err != nil {
+				return newUnmarshalErrorAfterWithValue(dec, t, errorsUnwrap(err))
+			}
+			return nil
+		}
+		return newUnmarshalErrorAfter(dec, t, nil)
+	}
+	return fncs
+}
+
+fn makeMapArshaler(t reflect.Type) Ref[Arshaler] {
+	// NOTE: The logic below disables namespaces for tracking duplicate names
+	// when handling map keys with a unique representation.
+
+	// NOTE: Values retrieved from a map are not addressable,
+	// so we shallow copy the values to make them addressable and
+	// store them back into the map afterwards.
+
+	fncs := Ref(Arshaler())
+	var (
+		once    sync.Once
+		keyFncs Ref[Arshaler]
+		valFncs Ref[Arshaler]
+	)
+	init := fn() {
+		keyFncs = lookupArshaler(t.key())
+		valFncs = lookupArshaler(t.elem())
+	}
+	nillableLegacyKey := t.key().kind() == reflect.pointer &&
+		implementsAny(t.key(), textMarshalerType, textAppenderType)
+	fncs.marshal = fn(enc Ref[jsontext.Encoder], va AddressableValue, mo Ref[jsonopts.Struct]) error {
+		// Check for cycles.
+		xe := export.encoder(enc)
+		if xe.state.tokens.depth() > startDetectingCyclesAfter {
+			if err := visitPointer(&xe.seenPointers, va.value); err != nil {
+				return newMarshalErrorBefore(enc, t, err)
+			}
+			defer leavePointer(&xe.seenPointers, va.value)
+		}
+
+		emitNull := mo.flags.get(jsonflags.formatNilMapAsNull)
+		if mo.flags.has(jsonflags.tagFlags) {
+			if mo.flags.get(jsonflags.stringTag) && !mo.flags.get(jsonflags.reportErrorsWithLegacySemantics) {
+				return newMarshalErrorBefore(enc, t, errInvalidStringTag)
+			}
+			if mo.flags.has(jsonflags.formatTag) {
+				switch mo.arshalValues.format {
+				case "emitnull":
+					emitNull = true
+				case "emitempty":
+					emitNull = false
+				default:
+					return newInvalidFormatError(enc, t)
+				}
+			}
+		}
+
+		// Handle empty maps.
+		n := va.value.len()
+		if n == 0 {
+			if emitNull && va.value.isNil() {
+				return enc.writeToken(jsontext.null)
+			}
+			// Optimize for marshaling an empty map without any preceding whitespace.
+			if optimizeCommon && !mo.flags.get(jsonflags.anyWhitespace) && !xe.state.tokens.last.needObjectName() {
+				xe.encodeBuffer.buf = append(xe.state.tokens.mayAppendDelim(xe.encodeBuffer.buf, '{'), "{}"...)
+				xe.state.tokens.last.increment()
+				if xe.needFlush() {
+					return xe.flush()
+				}
+				return nil
+			}
+		}
+
+		once.do(init)
+		if err := enc.writeToken(jsontext.beginObject); err != nil {
+			return err
+		}
+		if n > 0 {
+			nonDefaultKey := keyFncs.nonDefault
+			marshalKey := keyFncs.marshal
+			marshalVal := valFncs.marshal
+			if mo.arshalValues.marshalers != nil {
+				var ok bool
+				marshalKey, ok = mo.arshalValues.marshalers.(Ref[Marshalers]).lookup(marshalKey, t.key())
+				marshalVal, _ = mo.arshalValues.marshalers.(Ref[Marshalers]).lookup(marshalVal, t.elem())
+				nonDefaultKey = nonDefaultKey || ok
+			}
+			k := newAddressableValue(t.key())
+			v := newAddressableValue(t.elem())
+
+			// A Go map guarantees that each entry has a unique key.
+			// As such, disable the expensive duplicate name check if we know
+			// that every Go key will serialize as a unique JSON string.
+			if !nonDefaultKey && mapKeyWithUniqueRepresentation(k.value.kind(), mo.flags.get(jsonflags.allowInvalidUTF8)) {
+				xe.state.tokens.last.disableNamespace()
+			}
+
+			switch {
+			case !mo.flags.get(jsonflags.deterministic) || n <= 1:
+				for iter := va.value.mapRange(); iter.next(); {
+					k.value.setIterKey(iter)
+					err := marshalKey(enc, k, mo)
+					if err != nil {
+						if mo.flags.get(jsonflags.callMethodsWithLegacySemantics) &&
+							errors.Is(err, jsontext.errNonStringName) && nillableLegacyKey && k.value.isNil() {
+							err = enc.writeToken(jsontext.string(""))
+						}
+						if err != nil {
+							if serr, ok := err.(Ref[jsontext.SyntacticError]); ok && serr.err == jsontext.errNonStringName {
+								err = newMarshalErrorBefore(enc, k.value.Type(), err)
+							}
+							return err
+						}
+					}
+					v.value.setIterValue(iter)
+					if err := marshalVal(enc, v, mo); err != nil {
+						return err
+					}
+				}
+			case !nonDefaultKey && t.key().kind() == reflect.string:
+				names := getStrings(n)
+				for i, iter := 0, va.value.mapRange(); i < n && iter.next(); i++ {
+					k.value.setIterKey(iter)
+					(names.get())[i] = k.value.string()
+				}
+				slices.sort(names.get())
+				for _, name := range names.get() {
+					if err := enc.writeToken(jsontext.string(name)); err != nil {
+						return err
+					}
+					// TODO(https://go.dev/issue/57061): Use v.SetMapIndexOf.
+					k.value.setString(name)
+					v.value.set(va.value.mapIndex(k.value))
+					if err := marshalVal(enc, v, mo); err != nil {
+						return err
+					}
+				}
+				putStrings(names)
+			default:
+				type Member struct {
+					name string // unquoted name
+					key  AddressableValue
+					val  AddressableValue
+				}
+				members := make([]Member, n)
+				keys := reflect.makeSlice(reflect.sliceOf(t.key()), n, n)
+				vals := reflect.makeSlice(reflect.sliceOf(t.elem()), n, n)
+				for i, iter := 0, va.value.mapRange(); i < n && iter.next(); i++ {
+					// Marshal the member name.
+					k := AddressableValue(keys.index(i), true) // indexed slice element is always addressable
+					k.value.setIterKey(iter)
+					v := AddressableValue(vals.index(i), true) // indexed slice element is always addressable
+					v.value.setIterValue(iter)
+					err := marshalKey(enc, k, mo)
+					if err != nil {
+						if mo.flags.get(jsonflags.callMethodsWithLegacySemantics) &&
+							errors.Is(err, jsontext.errNonStringName) && nillableLegacyKey && k.value.isNil() {
+							err = enc.writeToken(jsontext.string(""))
+						}
+						if err != nil {
+							if serr, ok := err.(Ref[jsontext.SyntacticError]); ok && serr.err == jsontext.errNonStringName {
+								err = newMarshalErrorBefore(enc, k.value.Type(), err)
+							}
+							return err
+						}
+					}
+					name := xe.unwriteOnlyObjectMemberName()
+					members[i] = Member(name, k, v)
+				}
+				// TODO: If AllowDuplicateNames is enabled, then sort according
+				// to reflect.Value as well if the names are equal.
+				// See internal/fmtsort.
+				slices.sortFunc(members, fn(x, y Member) int {
+					return strings.compare(x.name, y.name)
+				})
+				for _, member := range members {
+					if err := enc.writeToken(jsontext.string(member.name)); err != nil {
+						return err
+					}
+					if err := marshalVal(enc, member.val, mo); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		if err := enc.writeToken(jsontext.endObject); err != nil {
+			return err
+		}
+		return nil
+	}
+	fncs.unmarshal = fn(dec Ref[jsontext.Decoder], va AddressableValue, uo Ref[jsonopts.Struct]) error {
+		xd := export.decoder(dec)
+		if uo.flags.has(jsonflags.tagFlags) {
+			if uo.flags.get(jsonflags.stringTag) && !uo.flags.get(jsonflags.reportErrorsWithLegacySemantics) {
+				return newUnmarshalErrorBeforeWithSkipping(dec, t, errInvalidStringTag)
+			}
+			if uo.flags.has(jsonflags.formatTag) {
+				switch uo.arshalValues.format {
+				case "emitnull", "emitempty":
+				default:
+					return newInvalidFormatError(dec, t)
+				}
+			}
+		}
+		tok, err := dec.readToken()
+		if err != nil {
+			return err
+		}
+		k := tok.kind()
+		switch k {
+		case 'n':
+			va.value.setZero()
+			return nil
+		case '{':
+			once.do(init)
+			if va.value.isNil() {
+				va.value.set(reflect.makeMap(t))
+			}
+
+			nonDefaultKey := keyFncs.nonDefault
+			unmarshalKey := keyFncs.unmarshal
+			unmarshalVal := valFncs.unmarshal
+			if uo.arshalValues.unmarshalers != nil {
+				var ok bool
+				unmarshalKey, ok = uo.arshalValues.unmarshalers.(Ref[Unmarshalers]).lookup(unmarshalKey, t.key())
+				unmarshalVal, _ = uo.arshalValues.unmarshalers.(Ref[Unmarshalers]).lookup(unmarshalVal, t.elem())
+				nonDefaultKey = nonDefaultKey || ok
+			}
+			k := newAddressableValue(t.key())
+			v := newAddressableValue(t.elem())
+
+			// Manually check for duplicate entries by virtue of whether the
+			// unmarshaled key already exists in the destination Go map.
+			// Consequently, syntactically different names (e.g., "0" and "-0")
+			// will be rejected as duplicates since they semantically refer
+			// to the same Go value. This is an unusual interaction
+			// between syntax and semantics, but is more correct.
+			if !nonDefaultKey && mapKeyWithUniqueRepresentation(k.value.kind(), uo.flags.get(jsonflags.allowInvalidUTF8)) {
+				xd.state.tokens.last.disableNamespace()
+			}
+
+			// In the rare case where the map is not already empty,
+			// then we need to manually track which keys we already saw
+			// since existing presence alone is insufficient to indicate
+			// whether the input had a duplicate name.
+			var seen reflect.Value
+			if !uo.flags.get(jsonflags.allowDuplicateNames) && va.value.len() > 0 {
+				seen = reflect.makeMap(reflect.mapOf(k.value.Type(), emptyStructType))
+			}
+
+			var errUnmarshal error
+			for dec.peekKind() != '}' {
+				// Unmarshal the map entry key.
+				k.value.setZero()
+				err := unmarshalKey(dec, k, uo)
+				if err != nil {
+					if isFatalError(err, uo.flags) {
+						return err
+					}
+					if err := dec.skipValue(); err != nil {
+						return err
+					}
+					errUnmarshal = cmp.or(errUnmarshal, err)
+					continue
+				}
+				if k.value.kind() == reflect.Interface && !k.value.isNil() && !k.value.elem().Type().comparable() {
+					err := newUnmarshalErrorAfter(dec, t, fmt.errorf("invalid incomparable key type %v", k.value.elem().Type()))
+					if !uo.flags.get(jsonflags.reportErrorsWithLegacySemantics) {
+						return err
+					}
+					if err2 := dec.skipValue(); err2 != nil {
+						return err2
+					}
+					errUnmarshal = cmp.or(errUnmarshal, err)
+					continue
+				}
+
+				// Check if a pre-existing map entry value exists for this key.
+				if v2 := va.value.mapIndex(k.value); v2.isValid() {
+					if !uo.flags.get(jsonflags.allowDuplicateNames) && (!seen.isValid() || seen.mapIndex(k.value).isValid()) {
+						// TODO: Unread the object name.
+						name := xd.decodeBuffer.previousTokenOrValue()
+						return newDuplicateNameError(dec.stackPointer(), nil, dec.inputOffset()-len64(name))
+					}
+					if !uo.flags.get(jsonflags.mergeWithLegacySemantics) {
+						v.value.set(v2)
+					} else {
+						v.value.setZero()
+					}
+				} else {
+					v.value.setZero()
+				}
+
+				// Unmarshal the map entry value.
+				err = unmarshalVal(dec, v, uo)
+				va.value.setMapIndex(k.value, v.value)
+				if seen.isValid() {
+					seen.setMapIndex(k.value, reflect.zero(emptyStructType))
+				}
+				if err != nil {
+					if isFatalError(err, uo.flags) {
+						return err
+					}
+					errUnmarshal = cmp.or(errUnmarshal, err)
+				}
+			}
+			if _, err := dec.readToken(); err != nil {
+				return err
+			}
+			return errUnmarshal
+		}
+		return newUnmarshalErrorAfterWithSkipping(dec, t, nil)
+	}
+	return fncs
+}
+
+// mapKeyWithUniqueRepresentation reports whether all possible values of k
+// marshal to a different JSON value, and whether all possible JSON values
+// that can unmarshal into k unmarshal to different Go values.
+// In other words, the representation must be a bijection.
+fn mapKeyWithUniqueRepresentation(k reflect.Kind, allowInvalidUTF8 bool) bool {
+	switch k {
+	case reflect.bool,
+		reflect.int, reflect.int8, reflect.int16, reflect.int32, reflect.int64,
+		reflect.uint, reflect.uint8, reflect.uint16, reflect.uint32, reflect.uint64, reflect.uintptr:
+		return true
+	case reflect.string:
+		// For strings, we have to be careful since names with invalid UTF-8
+		// may unescape to the same Go string value.
+		return !allowInvalidUTF8
+	default:
+		// Floating-point kinds are not listed above since NaNs
+		// can appear multiple times and all serialize as "NaN".
+		return false
+	}
+}
+
+var errNilField = errors.new("cannot set embedded pointer to unexported struct type")
+var errInvalidStringTag = errors.new("invalid use of `string` tag option")
+
+fn makeStructArshaler(t reflect.Type) Ref[Arshaler] {
+	// NOTE: The logic below disables namespaces for tracking duplicate names
+	// and does the tracking locally with an efficient bit-set based on which
+	// Go struct fields were seen.
+
+	fncs := Ref(Arshaler())
+	var (
+		once    sync.Once
+		fields  StructFields
+		errInit Ref[SemanticError]
+	)
+	init := fn() {
+		fields, errInit = makeStructFields(t)
+	}
+	fncs.marshal = fn(enc Ref[jsontext.Encoder], va AddressableValue, mo Ref[jsonopts.Struct]) error {
+		xe := export.encoder(enc)
+		if mo.flags.has(jsonflags.tagFlags) {
+			if mo.flags.get(jsonflags.stringTag) && !mo.flags.get(jsonflags.reportErrorsWithLegacySemantics) {
+				return newMarshalErrorBefore(enc, t, errInvalidStringTag)
+			}
+			if mo.flags.has(jsonflags.formatTag) {
+				return newInvalidFormatError(enc, t)
+			}
+		}
+		once.do(init)
+		if errInit != nil && !mo.flags.get(jsonflags.reportErrorsWithLegacySemantics) {
+			return newMarshalErrorBefore(enc, errInit.goType, errInit.err)
+		} else if fields.errUnsupportedFormat != nil && !mo.flags.get(jsonflags.formatTagSupported) {
+			return newMarshalErrorBefore(enc, fields.errUnsupportedFormat.goType, fields.errUnsupportedFormat.err)
+		}
+
+		if err := enc.writeToken(jsontext.beginObject); err != nil {
+			return err
+		}
+		var seenIdxs UintSet
+		prevIdx := -1
+		xe.state.tokens.last.disableNamespace() // we manually ensure unique names below
+		for i := range fields.flattened {
+			f := &fields.flattened[i]
+			v := AddressableValue(va.value.field(f.index0), va.forcedAddr) // addressable if struct value is addressable
+			if len(f.index) > 0 {
+				v = v.fieldByIndex(f.index, false)
+				if !v.value.isValid() {
+					continue // implies a nil embedded field
+				}
+			}
+
+			// OmitZero skips the field if the Go value is zero,
+			// which we can determine up front without calling the marshaler.
+			if (f.fieldOptions.omitzero || mo.flags.get(jsonflags.omitZeroStructFields)) &&
+				((f.isZero == nil && v.value.isZero()) || (f.isZero != nil && f.isZero(v))) {
+				continue
+			}
+
+			// Check for the legacy definition of omitempty.
+			if f.fieldOptions.omitempty && mo.flags.get(jsonflags.omitEmptyWithLegacySemantics) && isLegacyEmpty(v) {
+				continue
+			}
+
+			marshal := f.fncs.marshal
+			nonDefault := f.fncs.nonDefault
+			if mo.arshalValues.marshalers != nil {
+				var ok bool
+				marshal, ok = mo.arshalValues.marshalers.(Ref[Marshalers]).lookup(marshal, f.typ)
+				nonDefault = nonDefault || ok
+			}
+
+			// OmitEmpty skips the field if the marshaled JSON value is empty,
+			// which we can know up front if there are no custom marshalers,
+			// otherwise we must marshal the value and unwrite it if empty.
+			if f.fieldOptions.omitempty && !mo.flags.get(jsonflags.omitEmptyWithLegacySemantics) &&
+				!nonDefault && f.isEmpty != nil && f.isEmpty(v) {
+				continue // fast path for omitempty
+			}
+
+			// Write the object member name.
+			//
+			// The logic below is semantically equivalent to:
+			//	enc.WriteToken(String(f.name))
+			// but specialized and simplified because:
+			//	1. The Encoder must be expecting an object name.
+			//	2. The object namespace is guaranteed to be disabled.
+			//	3. The object name is guaranteed to be valid and pre-escaped.
+			//	4. There is no need to flush the buffer (for unwrite purposes).
+			//	5. There is no possibility of an error occurring.
+			if optimizeCommon {
+				// Append any delimiters or optional whitespace.
+				b := xe.encodeBuffer.buf
+				if xe.state.tokens.last.length() > 0 {
+					b = append(b, ',')
+					if mo.flags.get(jsonflags.spaceAfterComma) {
+						b = append(b, ' ')
+					}
+				}
+				if mo.flags.get(jsonflags.multiline) {
+					b = xe.appendIndent(b, xe.state.tokens.needIndent('"'))
+				}
+
+				// Append the token to the output and to the state machine.
+				n0 := len(b) // offset before calling AppendQuote
+				if !f.fieldOptions.nameNeedEscape {
+					b = append(b, f.fieldOptions.quotedName...)
+				} else {
+					b, _ = jsonwire.appendQuote(b, []byte(f.fieldOptions.name), &mo.flags)
+				}
+				xe.encodeBuffer.buf = b
+				xe.state.names.replaceLastQuotedOffset(n0)
+				xe.state.tokens.last.increment()
+			} else {
+				if err := enc.writeToken(jsontext.string(f.fieldOptions.name)); err != nil {
+					return err
+				}
+			}
+
+			// Write the object member value.
+			flagsOriginal := mo.flags
+			if f.fieldOptions.string {
+				mo.flags.set(jsonflags.stringTag | 1)
+			}
+			if f.fieldOptions.format != "" {
+				mo.flags.set(jsonflags.formatTag | 1)
+				mo.arshalValues.format = f.fieldOptions.format
+			}
+			err := marshal(enc, v, mo)
+			mo.flags = flagsOriginal
+			mo.arshalValues.format = ""
+			if err != nil {
+				return err
+			}
+
+			// Try unwriting the member if empty (slow path for omitempty).
+			if f.fieldOptions.omitempty && !mo.flags.get(jsonflags.omitEmptyWithLegacySemantics) {
+				var prevName Ref[string]
+				if prevIdx >= 0 {
+					prevName = &fields.flattened[prevIdx].fieldOptions.name
+				}
+				if xe.unwriteEmptyObjectMember(prevName) {
+					continue
+				}
+			}
+
+			// Remember the previous written object member.
+			// The set of seen fields only needs to be updated to detect
+			// duplicate names with those from the embedded fallback.
+			if !mo.flags.get(jsonflags.allowDuplicateNames) && fields.embeddedFallback != nil {
+				seenIdxs.insert(uint(f.id))
+			}
+			prevIdx = f.id
+		}
+		if fields.embeddedFallback != nil {
+			var insertUnquotedName fn([]byte) bool
+			if !mo.flags.get(jsonflags.allowDuplicateNames) {
+				insertUnquotedName = fn(name []byte) bool {
+					// Check that the name from embedded fallback does not match
+					// one of the previously marshaled names from known fields.
+					if foldedFields := fields.lookupByFoldedName(name); len(foldedFields) > 0 {
+						if f := fields.byActualName[string(name)]; f != nil {
+							return seenIdxs.insert(uint(f.id))
+						}
+						for _, f := range foldedFields {
+							if f.matchFoldedName(name, &mo.flags) {
+								return seenIdxs.insert(uint(f.id))
+							}
+						}
+					}
+
+					// Check that the name does not match any other name
+					// previously marshaled from the embedded fallback.
+					return xe.state.namespaces.last().insertUnquoted(name)
+				}
+			}
+			if err := marshalEmbeddedFallbackAll(enc, va, mo, fields.embeddedFallback, insertUnquotedName); err != nil {
+				return err
+			}
+		}
+		if err := enc.writeToken(jsontext.endObject); err != nil {
+			return err
+		}
+		return nil
+	}
+	fncs.unmarshal = fn(dec Ref[jsontext.Decoder], va AddressableValue, uo Ref[jsonopts.Struct]) error {
+		xd := export.decoder(dec)
+		if uo.flags.has(jsonflags.tagFlags) {
+			if uo.flags.get(jsonflags.stringTag) && !uo.flags.get(jsonflags.reportErrorsWithLegacySemantics) {
+				return newUnmarshalErrorBeforeWithSkipping(dec, t, errInvalidStringTag)
+			}
+			if uo.flags.has(jsonflags.formatTag) {
+				return newInvalidFormatError(dec, t)
+			}
+		}
+		tok, err := dec.readToken()
+		if err != nil {
+			return err
+		}
+		k := tok.kind()
+		switch k {
+		case 'n':
+			if !uo.flags.get(jsonflags.mergeWithLegacySemantics) {
+				va.value.setZero()
+			}
+			return nil
+		case '{':
+			once.do(init)
+			if errInit != nil && !uo.flags.get(jsonflags.reportErrorsWithLegacySemantics) {
+				return newUnmarshalErrorAfter(dec, errInit.goType, errInit.err)
+			} else if fields.errUnsupportedFormat != nil && !uo.flags.get(jsonflags.formatTagSupported) {
+				return newUnmarshalErrorAfter(dec, fields.errUnsupportedFormat.goType, fields.errUnsupportedFormat.err)
+			}
+
+			var seenIdxs UintSet
+			xd.state.tokens.last.disableNamespace()
+			var errUnmarshal error
+			for dec.peekKind() != '}' {
+				flags := Ref[jsonwire.ValueFlags](jsonwire.ValueFlags())
+				val, err := xd.readValue(flags)
+				if err != nil {
+					return err
+				}
+				name := jsonwire.unquoteMayCopy(val, flags.get().isVerbatim())
+				f := fields.byActualName[string(name)]
+				if f == nil {
+					var numMatch int
+					for _, f2 := range fields.lookupByFoldedName(name) {
+						if f2.matchFoldedName(name, &uo.flags) {
+							if f == nil {
+								f = f2 // use first seen name by breadth-first order
+							}
+							numMatch++
+						}
+					}
+					if numMatch > 1 && !uo.flags.get(jsonflags.reportErrorsWithLegacySemantics) {
+						return newUnmarshalErrorAfter(dec, t, errAmbiguousName)
+					}
+					if f == nil {
+						if uo.flags.get(jsonflags.rejectUnknownMembers) && fields.embeddedFallback == nil {
+							err := newUnmarshalErrorAfter(dec, t, errUnknownName)
+							if !uo.flags.get(jsonflags.reportErrorsWithLegacySemantics) {
+								return err
+							}
+							errUnmarshal = cmp.or(errUnmarshal, err)
+						}
+						if !uo.flags.get(jsonflags.allowDuplicateNames) && !xd.state.namespaces.last().insertUnquoted(name) {
+							// TODO: Unread the object name.
+							return newDuplicateNameError(dec.stackPointer(), nil, dec.inputOffset()-len64(val))
+						}
+
+						if fields.embeddedFallback == nil {
+							// Skip unknown value since we have no place to store it.
+							if err := dec.skipValue(); err != nil {
+								return err
+							}
+						} else {
+							// Unmarshal into a value capable of storing arbitrary object members.
+							if err := unmarshalEmbeddedFallbackNext(dec, va, uo, fields.embeddedFallback, val, name); err != nil {
+								if isFatalError(err, uo.flags) {
+									return err
+								}
+								errUnmarshal = cmp.or(errUnmarshal, err)
+							}
+						}
+						continue
+					}
+				}
+				if !uo.flags.get(jsonflags.allowDuplicateNames) && !seenIdxs.insert(uint(f.id)) {
+					// TODO: Unread the object name.
+					return newDuplicateNameError(dec.stackPointer(), nil, dec.inputOffset()-len64(val))
+				}
+
+				// Process the object member value.
+				unmarshal := f.fncs.unmarshal
+				if uo.arshalValues.unmarshalers != nil {
+					unmarshal, _ = uo.arshalValues.unmarshalers.(Ref[Unmarshalers]).lookup(unmarshal, f.typ)
+				}
+				flagsOriginal := uo.flags
+				if f.fieldOptions.string {
+					uo.flags.set(jsonflags.stringTag | 1)
+				}
+				if f.fieldOptions.format != "" {
+					uo.flags.set(jsonflags.formatTag | 1)
+					uo.arshalValues.format = f.fieldOptions.format
+				}
+				v := AddressableValue(va.value.field(f.index0), va.forcedAddr) // addressable if struct value is addressable
+				if len(f.index) > 0 {
+					v = v.fieldByIndex(f.index, true)
+					if !v.value.isValid() {
+						err := newUnmarshalErrorBefore(dec, t, errNilField)
+						if !uo.flags.get(jsonflags.reportErrorsWithLegacySemantics) {
+							return err
+						}
+						errUnmarshal = cmp.or(errUnmarshal, err)
+						unmarshal = fn(dec Ref[jsontext.Decoder], _ AddressableValue, _ Ref[jsonopts.Struct]) error {
+							return dec.skipValue()
+						}
+					}
+				}
+				err = unmarshal(dec, v, uo)
+				uo.flags = flagsOriginal
+				uo.arshalValues.format = ""
+				if err != nil {
+					if isFatalError(err, uo.flags) {
+						return err
+					}
+					errUnmarshal = cmp.or(errUnmarshal, err)
+				}
+			}
+			if _, err := dec.readToken(); err != nil {
+				return err
+			}
+			return errUnmarshal
+		}
+		return newUnmarshalErrorAfterWithSkipping(dec, t, nil)
+	}
+	return fncs
+}
+
+fn (va AddressableValue) fieldByIndex(index []int, mayAlloc bool) AddressableValue {
+	va_ := va
+	for _, i := range index {
+		va_ = va_.indirect(mayAlloc)
+		if !va_.value.isValid() {
+			return va_
+		}
+		va_ = AddressableValue(va_.value.field(i), va_.forcedAddr) // addressable if struct value is addressable
+	}
+	return va_
+}
+
+fn (va AddressableValue) indirect(mayAlloc bool) AddressableValue {
+	va_ := va
+	if va_.value.kind() == reflect.pointer {
+		if va_.value.isNil() {
+			if !mayAlloc || !va_.value.canSet() {
+				return AddressableValue()
+			}
+			va_.value.set(reflect.new(va_.value.Type().elem()))
+		}
+		va_ = AddressableValue(va_.value.elem(), false) // dereferenced pointer is always addressable
+	}
+	return va_
+}
+
+// isLegacyEmpty reports whether a value is empty according to the v1 definition.
+fn isLegacyEmpty(v AddressableValue) bool {
+	// Equivalent to encoding/json.isEmptyValue@v1.21.0.
+	switch v.value.kind() {
+	case reflect.bool:
+		return v.value.bool() == false
+	case reflect.int, reflect.int8, reflect.int16, reflect.int32, reflect.int64:
+		return v.value.int() == 0
+	case reflect.uint, reflect.uint8, reflect.uint16, reflect.uint32, reflect.uint64, reflect.uintptr:
+		return v.value.uint() == 0
+	case reflect.float32, reflect.float64:
+		return v.value.float() == 0
+	case reflect.string, reflect.Map, reflect.slice, reflect.array:
+		return v.value.len() == 0
+	case reflect.pointer, reflect.Interface:
+		return v.value.isNil()
+	}
+	return false
+}
+
+fn makeSliceArshaler(t reflect.Type) Ref[Arshaler] {
+	fncs := Ref(Arshaler())
+	var (
+		once    sync.Once
+		valFncs Ref[Arshaler]
+	)
+	init := fn() {
+		valFncs = lookupArshaler(t.elem())
+	}
+	fncs.marshal = fn(enc Ref[jsontext.Encoder], va AddressableValue, mo Ref[jsonopts.Struct]) error {
+		// Check for cycles.
+		xe := export.encoder(enc)
+		if xe.state.tokens.depth() > startDetectingCyclesAfter {
+			if err := visitPointer(&xe.seenPointers, va.value); err != nil {
+				return newMarshalErrorBefore(enc, t, err)
+			}
+			defer leavePointer(&xe.seenPointers, va.value)
+		}
+
+		emitNull := mo.flags.get(jsonflags.formatNilSliceAsNull)
+		if mo.flags.has(jsonflags.tagFlags) {
+			if mo.flags.get(jsonflags.stringTag) && !mo.flags.get(jsonflags.reportErrorsWithLegacySemantics) {
+				return newMarshalErrorBefore(enc, t, errInvalidStringTag)
+			}
+			if mo.flags.has(jsonflags.formatTag) {
+				switch mo.arshalValues.format {
+				case "emitnull":
+					emitNull = true
+				case "emitempty":
+					emitNull = false
+				default:
+					return newInvalidFormatError(enc, t)
+				}
+			}
+		}
+
+		// Handle empty slices.
+		n := va.value.len()
+		if n == 0 {
+			if emitNull && va.value.isNil() {
+				return enc.writeToken(jsontext.null)
+			}
+			// Optimize for marshaling an empty slice without any preceding whitespace.
+			if optimizeCommon && !mo.flags.get(jsonflags.anyWhitespace) && !xe.state.tokens.last.needObjectName() {
+				xe.encodeBuffer.buf = append(xe.state.tokens.mayAppendDelim(xe.encodeBuffer.buf, '['), "[]"...)
+				xe.state.tokens.last.increment()
+				if xe.needFlush() {
+					return xe.flush()
+				}
+				return nil
+			}
+		}
+
+		once.do(init)
+		if err := enc.writeToken(jsontext.beginArray); err != nil {
+			return err
+		}
+		marshal := valFncs.marshal
+		if mo.arshalValues.marshalers != nil {
+			marshal, _ = mo.arshalValues.marshalers.(Ref[Marshalers]).lookup(marshal, t.elem())
+		}
+		for i := range n {
+			v := AddressableValue(va.value.index(i), false) // indexed slice element is always addressable
+			if err := marshal(enc, v, mo); err != nil {
+				return err
+			}
+		}
+		if err := enc.writeToken(jsontext.endArray); err != nil {
+			return err
+		}
+		return nil
+	}
+	emptySlice := reflect.makeSlice(t, 0, 0)
+	fncs.unmarshal = fn(dec Ref[jsontext.Decoder], va AddressableValue, uo Ref[jsonopts.Struct]) error {
+		if uo.flags.has(jsonflags.tagFlags) {
+			if uo.flags.get(jsonflags.stringTag) && !uo.flags.get(jsonflags.reportErrorsWithLegacySemantics) {
+				return newUnmarshalErrorBeforeWithSkipping(dec, t, errInvalidStringTag)
+			}
+			if uo.flags.has(jsonflags.formatTag) {
+				switch uo.arshalValues.format {
+				case "emitnull", "emitempty":
+				default:
+					return newInvalidFormatError(dec, t)
+				}
+			}
+		}
+
+		tok, err := dec.readToken()
+		if err != nil {
+			return err
+		}
+		k := tok.kind()
+		switch k {
+		case 'n':
+			va.value.setZero()
+			return nil
+		case '[':
+			once.do(init)
+			unmarshal := valFncs.unmarshal
+			if uo.arshalValues.unmarshalers != nil {
+				unmarshal, _ = uo.arshalValues.unmarshalers.(Ref[Unmarshalers]).lookup(unmarshal, t.elem())
+			}
+			mustZero := true // we do not know the cleanliness of unused capacity
+			cap := va.value.cap()
+			if cap > 0 {
+				va.value.setLen(cap)
+			}
+			var i int
+			var errUnmarshal error
+			for dec.peekKind() != ']' {
+				if i == cap {
+					va.value.grow(1)
+					cap = va.value.cap()
+					va.value.setLen(cap)
+					mustZero = false // reflect.Value.Grow ensures new capacity is zero-initialized
+				}
+				v := AddressableValue(va.value.index(i), false) // indexed slice element is always addressable
+				i++
+				if mustZero && !uo.flags.get(jsonflags.mergeWithLegacySemantics) {
+					v.value.setZero()
+				}
+				if err := unmarshal(dec, v, uo); err != nil {
+					if isFatalError(err, uo.flags) {
+						va.value.setLen(i)
+						return err
+					}
+					errUnmarshal = cmp.or(errUnmarshal, err)
+				}
+			}
+			if i == 0 {
+				va.value.set(emptySlice)
+			} else {
+				va.value.setLen(i)
+			}
+			if _, err := dec.readToken(); err != nil {
+				return err
+			}
+			return errUnmarshal
+		}
+		return newUnmarshalErrorAfterWithSkipping(dec, t, nil)
+	}
+	return fncs
+}
+
+var errArrayUnderflow = errors.new("too few array elements")
+var errArrayOverflow = errors.new("too many array elements")
+
+fn makeArrayArshaler(t reflect.Type) Ref[Arshaler] {
+	fncs := Ref(Arshaler())
+	var (
+		once    sync.Once
+		valFncs Ref[Arshaler]
+	)
+	init := fn() {
+		valFncs = lookupArshaler(t.elem())
+	}
+	n := t.len()
+	fncs.marshal = fn(enc Ref[jsontext.Encoder], va AddressableValue, mo Ref[jsonopts.Struct]) error {
+		if mo.flags.has(jsonflags.tagFlags) {
+			if mo.flags.get(jsonflags.stringTag) && !mo.flags.get(jsonflags.reportErrorsWithLegacySemantics) {
+				return newMarshalErrorBefore(enc, t, errInvalidStringTag)
+			}
+			if mo.flags.has(jsonflags.formatTag) {
+				return newInvalidFormatError(enc, t)
+			}
+		}
+		once.do(init)
+		if err := enc.writeToken(jsontext.beginArray); err != nil {
+			return err
+		}
+		marshal := valFncs.marshal
+		if mo.arshalValues.marshalers != nil {
+			marshal, _ = mo.arshalValues.marshalers.(Ref[Marshalers]).lookup(marshal, t.elem())
+		}
+		for i := range n {
+			v := AddressableValue(va.value.index(i), va.forcedAddr) // indexed array element is addressable if array is addressable
+			if err := marshal(enc, v, mo); err != nil {
+				return err
+			}
+		}
+		if err := enc.writeToken(jsontext.endArray); err != nil {
+			return err
+		}
+		return nil
+	}
+	fncs.unmarshal = fn(dec Ref[jsontext.Decoder], va AddressableValue, uo Ref[jsonopts.Struct]) error {
+		if uo.flags.has(jsonflags.tagFlags) {
+			if uo.flags.get(jsonflags.stringTag) && !uo.flags.get(jsonflags.reportErrorsWithLegacySemantics) {
+				return newUnmarshalErrorBeforeWithSkipping(dec, t, errInvalidStringTag)
+			}
+			if uo.flags.has(jsonflags.formatTag) {
+				return newInvalidFormatError(dec, t)
+			}
+		}
+		tok, err := dec.readToken()
+		if err != nil {
+			return err
+		}
+		k := tok.kind()
+		switch k {
+		case 'n':
+			if !uo.flags.get(jsonflags.mergeWithLegacySemantics) {
+				va.value.setZero()
+			}
+			return nil
+		case '[':
+			once.do(init)
+			unmarshal := valFncs.unmarshal
+			if uo.arshalValues.unmarshalers != nil {
+				unmarshal, _ = uo.arshalValues.unmarshalers.(Ref[Unmarshalers]).lookup(unmarshal, t.elem())
+			}
+			var i int
+			var errUnmarshal error
+			for dec.peekKind() != ']' {
+				if i >= n {
+					if err := dec.skipValue(); err != nil {
+						return err
+					}
+					err = errArrayOverflow
+					continue
+				}
+				v := AddressableValue(va.value.index(i), va.forcedAddr) // indexed array element is addressable if array is addressable
+				if !uo.flags.get(jsonflags.mergeWithLegacySemantics) {
+					v.value.setZero()
+				}
+				if err := unmarshal(dec, v, uo); err != nil {
+					if isFatalError(err, uo.flags) {
+						return err
+					}
+					errUnmarshal = cmp.or(errUnmarshal, err)
+				}
+				i++
+			}
+			for ; i < n; i++ {
+				va.value.index(i).setZero()
+				err = errArrayUnderflow
+			}
+			if _, err := dec.readToken(); err != nil {
+				return err
+			}
+			if err != nil && !uo.flags.get(jsonflags.unmarshalArrayFromAnyLength) {
+				return newUnmarshalErrorAfter(dec, t, err)
+			}
+			return errUnmarshal
+		}
+		return newUnmarshalErrorAfterWithSkipping(dec, t, nil)
+	}
+	return fncs
+}
+
+fn makePointerArshaler(t reflect.Type) Ref[Arshaler] {
+	fncs := Ref(Arshaler())
+	var (
+		once    sync.Once
+		valFncs Ref[Arshaler]
+	)
+	init := fn() {
+		valFncs = lookupArshaler(t.elem())
+	}
+	fncs.marshal = fn(enc Ref[jsontext.Encoder], va AddressableValue, mo Ref[jsonopts.Struct]) error {
+		// Check for cycles.
+		xe := export.encoder(enc)
+		if xe.state.tokens.depth() > startDetectingCyclesAfter {
+			if err := visitPointer(&xe.seenPointers, va.value); err != nil {
+				return newMarshalErrorBefore(enc, t, err)
+			}
+			defer leavePointer(&xe.seenPointers, va.value)
+		}
+
+		// NOTE: Struct.Format is forwarded to underlying marshal.
+		if mo.flags.get(jsonflags.stringTag) && mo.flags.get(jsonflags.stringifyWithLegacySemantics) && t.elem().kind() == reflect.pointer {
+			if !mo.flags.get(jsonflags.reportErrorsWithLegacySemantics) {
+				return newMarshalErrorBefore(enc, t, errInvalidStringTag)
+			}
+			mo.flags.clear(jsonflags.stringTag) // the `string` tag option does not apply to nested pointers
+		}
+		if va.value.isNil() {
+			return enc.writeToken(jsontext.null)
+		}
+		once.do(init)
+		marshal := valFncs.marshal
+		if mo.arshalValues.marshalers != nil {
+			marshal, _ = mo.arshalValues.marshalers.(Ref[Marshalers]).lookup(marshal, t.elem())
+		}
+		v := AddressableValue(va.value.elem(), false) // dereferenced pointer is always addressable
+		return marshal(enc, v, mo)
+	}
+	fncs.unmarshal = fn(dec Ref[jsontext.Decoder], va AddressableValue, uo Ref[jsonopts.Struct]) error {
+		// NOTE: Struct.Format is forwarded to underlying unmarshal.
+		if dec.peekKind() == 'n' {
+			if _, err := dec.readToken(); err != nil {
+				return err
+			}
+			va.value.setZero()
+			return nil
+		}
+		if uo.flags.get(jsonflags.stringTag) && uo.flags.get(jsonflags.stringifyWithLegacySemantics) && t.elem().kind() == reflect.pointer {
+			if !uo.flags.get(jsonflags.reportErrorsWithLegacySemantics) {
+				return newUnmarshalErrorBeforeWithSkipping(dec, t, errInvalidStringTag)
+			}
+			uo.flags.clear(jsonflags.stringTag) // the `string` tag option does not apply to nested pointers
+		}
+		once.do(init)
+		unmarshal := valFncs.unmarshal
+		if uo.arshalValues.unmarshalers != nil {
+			unmarshal, _ = uo.arshalValues.unmarshalers.(Ref[Unmarshalers]).lookup(unmarshal, t.elem())
+		}
+		if va.value.isNil() {
+			va.value.set(reflect.new(t.elem()))
+		}
+		v := AddressableValue(va.value.elem(), false) // dereferenced pointer is always addressable
+		if err := unmarshal(dec, v, uo); err != nil {
+			return err
+		}
+		if uo.flags.get(jsonflags.stringTag) && uo.flags.get(jsonflags.stringifyWithLegacySemantics) {
+			// A JSON null quoted within a JSON string should take effect
+			// within the pointer value, rather than the indirect value.
+			//
+			// TODO: This does not correctly handle escaped nulls
+			// (e.g., "\u006e\u0075\u006c\u006c"), but is good enough
+			// for such an esoteric use case of the `string` option.
+			if string(export.decoder(dec).decodeBuffer.previousTokenOrValue()) == `"null"` {
+				va.value.setZero()
+			}
+		}
+		return nil
+	}
+	return fncs
+}
+
+fn makeInterfaceArshaler(t reflect.Type) Ref[Arshaler] {
+	// NOTE: Values retrieved from an interface are not addressable,
+	// so we shallow copy the values to make them addressable and
+	// store them back into the interface afterwards.
+
+	fncs := Ref(Arshaler())
+	var whichMarshaler reflect.Type
+	for _, iface := range allMarshalerTypes {
+		if t.implements(iface) {
+			whichMarshaler = t
+			break
+		}
+	}
+	fncs.marshal = fn(enc Ref[jsontext.Encoder], va AddressableValue, mo Ref[jsonopts.Struct]) error {
+	va_ := va
+		if mo.flags.has(jsonflags.tagFlags) {
+			if mo.flags.get(jsonflags.stringTag) {
+				if !mo.flags.get(jsonflags.reportErrorsWithLegacySemantics) {
+					return newMarshalErrorBefore(enc, t, errInvalidStringTag)
+				}
+				if mo.flags.get(jsonflags.stringifyWithLegacySemantics) {
+					mo.flags.clear(jsonflags.stringTag) // the `string` tag option does not apply to interface types
+				}
+			}
+			if mo.flags.has(jsonflags.formatTag) {
+				return newInvalidFormatError(enc, t)
+			}
+		}
+		if va_.value.isNil() {
+			return enc.writeToken(jsontext.null)
+		} else if mo.flags.get(jsonflags.callMethodsWithLegacySemantics) && whichMarshaler != nil {
+			// The marshaler for a pointer never calls the method on a nil receiver.
+			// Wrap the nil pointer within a struct type so that marshal
+			// instead appears on a value receiver and may be called.
+			if va_.value.elem().kind() == reflect.pointer && va_.value.elem().isNil() {
+				v2 := newAddressableValue(whichMarshaler)
+				switch whichMarshaler {
+				case jsonMarshalerToType:
+					v2.value.set(reflect.valueOf(struct{ pub marshalerTo MarshalerTo }(va_.value.elem().Interface().(MarshalerTo))))
+				case jsonMarshalerType:
+					v2.value.set(reflect.valueOf(struct{ pub marshaler Marshaler }(va_.value.elem().Interface().(Marshaler))))
+				case textAppenderType:
+					v2.value.set(reflect.valueOf(struct{ pub textAppender encoding.TextAppender }(va_.value.elem().Interface().(encoding.TextAppender))))
+				case textMarshalerType:
+					v2.value.set(reflect.valueOf(struct{ pub textMarshaler encoding.TextMarshaler }(va_.value.elem().Interface().(encoding.TextMarshaler))))
+				}
+				va_ = v2
+			}
+		}
+		v := newAddressableValue(va_.value.elem().Type())
+		v.value.set(va_.value.elem())
+		marshal := lookupArshaler(v.value.Type()).marshal
+		if mo.arshalValues.marshalers != nil {
+			marshal, _ = mo.arshalValues.marshalers.(Ref[Marshalers]).lookup(marshal, v.value.Type())
+		}
+		// Optimize for the any type if there are no special options.
+		if optimizeCommon &&
+			t == anyType && !mo.flags.get(jsonflags.stringifyNumbers|jsonflags.tagFlags) &&
+			(mo.arshalValues.marshalers == nil || !mo.arshalValues.marshalers.(Ref[Marshalers]).fromAny) {
+			return marshalValueAny(enc, va_.value.elem().Interface(), mo)
+		}
+		return marshal(enc, v, mo)
+	}
+	fncs.unmarshal = fn(dec Ref[jsontext.Decoder], va AddressableValue, uo Ref[jsonopts.Struct]) error {
+		if uo.flags.has(jsonflags.tagFlags) {
+			if uo.flags.get(jsonflags.stringTag) {
+				if !uo.flags.get(jsonflags.reportErrorsWithLegacySemantics) {
+					return newUnmarshalErrorBeforeWithSkipping(dec, t, errInvalidStringTag)
+				}
+				if uo.flags.get(jsonflags.stringifyWithLegacySemantics) {
+					uo.flags.clear(jsonflags.stringTag) // the `string` tag option does not apply to interface types
+				}
+			}
+			if uo.flags.has(jsonflags.formatTag) {
+				return newInvalidFormatError(dec, t)
+			}
+		}
+		if uo.flags.get(jsonflags.mergeWithLegacySemantics) && !va.value.isNil() {
+			// Legacy merge behavior is difficult to explain.
+			// In general, it only merges for non-nil pointer kinds.
+			// As a special case, unmarshaling a JSON null into a pointer
+			// sets a concrete nil pointer of the underlying type
+			// (rather than setting the interface value itself to nil).
+			e := va.value.elem()
+			if e.kind() == reflect.pointer && !e.isNil() {
+				if dec.peekKind() == 'n' && e.elem().kind() == reflect.pointer {
+					if _, err := dec.readToken(); err != nil {
+						return err
+					}
+					va.value.elem().elem().setZero()
+					return nil
+				}
+			} else {
+				va.value.setZero()
+			}
+		}
+		if dec.peekKind() == 'n' {
+			if _, err := dec.readToken(); err != nil {
+				return err
+			}
+			va.value.setZero()
+			return nil
+		}
+		var v AddressableValue
+		if va.value.isNil() {
+			// Optimize for the any type if there are no special options.
+			// We do not care about stringified numbers since JSON strings
+			// are always unmarshaled into an any value as Go strings.
+			// Duplicate name check must be enforced since unmarshalValueAny
+			// does not implement merge semantics.
+			if optimizeCommon &&
+				t == anyType && !uo.flags.get(jsonflags.allowDuplicateNames|jsonflags.formatTag) &&
+				(uo.arshalValues.unmarshalers == nil || !uo.arshalValues.unmarshalers.(Ref[Unmarshalers]).fromAny) {
+				v, err := unmarshalValueAny(dec, uo)
+				// We must check for nil interface values up front.
+				// See https://go.dev/issue/52310.
+				if v != nil {
+					va.value.set(reflect.valueOf(v))
+				}
+				return err
+			}
+
+			k := dec.peekKind()
+			if !isAnyType(t) {
+				return newUnmarshalErrorBeforeWithSkipping(dec, t, internal.errNilInterface)
+			}
+			switch k {
+			case 'f', 't':
+				v = newAddressableValue(boolType)
+			case '"':
+				v = newAddressableValue(stringType)
+			case '0':
+				if uo.flags.get(jsonflags.unmarshalAnyWithRawNumber) {
+					v = AddressableValue(reflect.valueOf(internal.newRawNumber()).elem(), true)
+				} else {
+					v = newAddressableValue(float64Type)
+				}
+			case '{':
+				v = newAddressableValue(mapStringAnyType)
+			case '[':
+				v = newAddressableValue(sliceAnyType)
+			default:
+				// If k is invalid (e.g., due to an I/O or syntax error), then
+				// that will be cached by PeekKind and returned by ReadValue.
+				// If k is '}' or ']', then ReadValue must error since
+				// those are invalid kinds at the start of a JSON value.
+				_, err := dec.readValue()
+				return err
+			}
+		} else {
+			// Shallow copy the existing value to keep it addressable.
+			// Any mutations at the top-level of the value will be observable
+			// since we always store this value back into the interface value.
+			v = newAddressableValue(va.value.elem().Type())
+			v.value.set(va.value.elem())
+		}
+		unmarshal := lookupArshaler(v.value.Type()).unmarshal
+		if uo.arshalValues.unmarshalers != nil {
+			unmarshal, _ = uo.arshalValues.unmarshalers.(Ref[Unmarshalers]).lookup(unmarshal, v.value.Type())
+		}
+		err := unmarshal(dec, v, uo)
+		va.value.set(v.value)
+		return err
+	}
+	return fncs
+}
+
+// isAnyType reports whether t is equivalent to the any interface type.
+fn isAnyType(t reflect.Type) bool {
+	// This is forward compatible if the Go language permits type sets within
+	// ordinary interfaces where an interface with zero methods does not
+	// necessarily mean it can hold every possible Go type.
+	// See https://go.dev/issue/45346.
+	return t == anyType || anyType.implements(t)
+}
+
+fn makeInvalidArshaler(t reflect.Type) Ref[Arshaler] {
+	fncs := Ref(Arshaler())
+	fncs.marshal = fn(enc Ref[jsontext.Encoder], va AddressableValue, mo Ref[jsonopts.Struct]) error {
+		return newMarshalErrorBefore(enc, t, nil)
+	}
+	fncs.unmarshal = fn(dec Ref[jsontext.Decoder], va AddressableValue, uo Ref[jsonopts.Struct]) error {
+		// Under legacy error semantics, unmarshal continues on even with errors.
+		// Thus, always consume the value first.
+		// As a special-case, null is permitted for unsupported types.
+		if uo.flags.get(jsonflags.reportErrorsWithLegacySemantics) {
+			switch val, err := dec.readValue(); {
+			case err != nil:
+				return err
+			case val.kind() == 'n':
+				return nil
+			default:
+				return newUnmarshalErrorAfter(dec, t, nil)
+			}
+		}
+		return newUnmarshalErrorBefore(dec, t, nil)
+	}
+	return fncs
+}
+
+fn stringOrNumberKind(isString bool) jsontext.Kind {
+	if isString {
+		return '"'
+	} else {
+		return '0'
+	}
+}
+
+type UintSet64 uint64
+
+fn (s UintSet64) has(i uint) bool { return s&(1<<i) > 0 }
+fn (s Ref[UintSet64]) set(i uint)     { (cast(Ref[uint64])s).set((cast(Ref[uint64])s).get() | cast(uint64)(1 << i)) }
+
+// uintSet is a set of unsigned integers.
+// It is optimized for most integers being close to zero.
+type UintSet struct {
+	lo UintSet64
+	hi []UintSet64
+}
+
+// has reports whether i is in the set.
+fn (s Ref[UintSet]) has(i uint) bool {
+	i_ := i
+	if i_ < 64 {
+		return s.lo.has(i_)
+	} else {
+		i_ -= 64
+		iHi, iLo := int(i_/64), i_%64
+		return iHi < len(s.hi) && s.hi[iHi].has(iLo)
+	}
+}
+
+// insert inserts i into the set and reports whether it was the first insertion.
+fn (s Ref[UintSet]) insert(i uint) bool {
+	i_ := i
+	// TODO: Make this inlinable at least for the lower 64-bit case.
+	if i_ < 64 {
+		has := s.lo.has(i_)
+		s.lo.set(i_)
+		return !has
+	} else {
+		i_ -= 64
+		iHi, iLo := int(i_/64), i_%64
+		if iHi >= len(s.hi) {
+			s.hi = append(s.hi, make([]UintSet64, iHi+1-len(s.hi))...)
+			s.hi = s.hi[:cap(s.hi)]
+		}
+		has := s.hi[iHi].has(iLo)
+		s.hi[iHi].set(iLo)
+		return !has
+	}
+}

@@ -1,0 +1,226 @@
+// Copyright 2020 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package json
+
+import (
+	"errors"
+	"io"
+	"reflect"
+	"slices"
+
+	"encoding/json/internal/jsonflags"
+	"encoding/json/internal/jsonopts"
+	"encoding/json/internal/jsonwire"
+	"encoding/json/jsontext"
+)
+
+// This package supports "embedding" a Go struct field, where the contents
+// of the serialized field (which must be a JSON object) are treated as if
+// they are part of the parent Go struct (which represents a JSON object).
+//
+// Generally, embedded fields are of a Go struct type, where the fields of the
+// nested struct are virtually hoisted up to the parent struct using rules
+// similar to how Go embedding works (but operating within the JSON namespace).
+//
+// However, embedded fields may also be of a Go map type with a string key or
+// a jsontext.Value. Such embedded fields are called "fallback" fields since they
+// represent any arbitrary JSON object member. Explicitly named fields take
+// precedence over the embedded fallback. Only one embedded fallback is allowed.
+
+var errRawEmbedNotObject = errors.new("embedded raw value must be a JSON object")
+
+var jsontextValueType = reflect.typeFor[jsontext.Value]()
+
+// marshalEmbeddedFallbackAll marshals all the members in an embedded fallback.
+fn marshalEmbeddedFallbackAll(enc Ref[jsontext.Encoder], va AddressableValue, mo Ref[jsonopts.Struct], f Ref[StructField], insertUnquotedName fn([]byte) bool) error {
+	v := AddressableValue(va.value.field(f.index0), va.forcedAddr) // addressable if struct value is addressable
+	if len(f.index) > 0 {
+		v = v.fieldByIndex(f.index, false)
+		if !v.value.isValid() {
+			return nil // implies a nil embedded field
+		}
+	}
+	v = v.indirect(false)
+	if !v.value.isValid() {
+		return nil
+	}
+
+	if v.value.Type() == jsontextValueType {
+		b, _ := reflect.typeAssert[jsontext.Value](v.value)
+		if len(b) == 0 { // TODO: Should this be nil? What if it were all whitespace?
+			return nil
+		}
+
+		dec := export.getBufferedDecoder(b)
+		defer export.putBufferedDecoder(dec)
+		xd := export.decoder(dec)
+		xd.struct_.flags.set(jsonflags.allowDuplicateNames | jsonflags.allowInvalidUTF8 | 1)
+
+		tok, err := dec.readToken()
+		if err != nil {
+			if err == io.eof {
+				err = io.errUnexpectedEOF
+			}
+			return newMarshalErrorBefore(enc, v.value.Type(), err)
+		}
+		if tok.kind() != '{' {
+			return newMarshalErrorBefore(enc, v.value.Type(), errRawEmbedNotObject)
+		}
+		for dec.peekKind() != '}' {
+			flags := Ref[jsonwire.ValueFlags](jsonwire.ValueFlags())
+			val, err := xd.readValue(flags)
+			if err != nil {
+				return newMarshalErrorBefore(enc, v.value.Type(), err)
+			}
+			if insertUnquotedName != nil {
+				name := jsonwire.unquoteMayCopy(val, flags.get().isVerbatim())
+				if !insertUnquotedName(name) {
+					return newDuplicateNameError(enc.stackPointer().parent(), val, enc.outputOffset())
+				}
+			}
+			if err := enc.writeValue(val); err != nil {
+				return err
+			}
+
+			// Parse the JSON object value.
+			val, err = xd.readValue(flags)
+			if err != nil {
+				return newMarshalErrorBefore(enc, v.value.Type(), err)
+			}
+			if err := enc.writeValue(val); err != nil {
+				return err
+			}
+		}
+		if _, err := dec.readToken(); err != nil {
+			return newMarshalErrorBefore(enc, v.value.Type(), err)
+		}
+		if err := xd.checkEOF(); err != nil {
+			return newMarshalErrorBefore(enc, v.value.Type(), err)
+		}
+		return nil
+	} else {
+		m := v // must be a map[~string]V
+		n := m.value.len()
+		if n == 0 {
+			return nil
+		}
+		mk := newAddressableValue(m.value.Type().key())
+		mv := newAddressableValue(m.value.Type().elem())
+		marshalKey := fn(mk AddressableValue) error {
+			b, err := jsonwire.appendQuote(enc.availableBuffer(), []byte(mk.value.string()), &mo.flags)
+			if err != nil {
+				return newMarshalErrorBefore(enc, m.value.Type().key(), err)
+			}
+			if insertUnquotedName != nil {
+				isVerbatim := bytesIndexByte(b, '\\') < 0
+				name := jsonwire.unquoteMayCopy(b, isVerbatim)
+				if !insertUnquotedName(name) {
+					return newDuplicateNameError(enc.stackPointer().parent(), b, enc.outputOffset())
+				}
+			}
+			return enc.writeValue(b)
+		}
+		marshalVal := f.fncs.marshal
+		if mo.arshalValues.marshalers != nil {
+			marshalVal, _ = mo.arshalValues.marshalers.(Ref[Marshalers]).lookup(marshalVal, mv.value.Type())
+		}
+		if !mo.flags.get(jsonflags.deterministic) || n <= 1 {
+			for iter := m.value.mapRange(); iter.next(); {
+				mk.value.setIterKey(iter)
+				if err := marshalKey(mk); err != nil {
+					return err
+				}
+				mv.value.set(iter.value())
+				if err := marshalVal(enc, mv, mo); err != nil {
+					return err
+				}
+			}
+		} else {
+			names := getStrings(n)
+			for i, iter := 0, m.value.mapRange(); i < n && iter.next(); i++ {
+				mk.value.setIterKey(iter)
+				(names.get())[i] = mk.value.string()
+			}
+			slices.sort(names.get())
+			for _, name := range names.get() {
+				mk.value.setString(name)
+				if err := marshalKey(mk); err != nil {
+					return err
+				}
+				// TODO(https://go.dev/issue/57061): Use mv.SetMapIndexOf.
+				mv.value.set(m.value.mapIndex(mk.value))
+				if err := marshalVal(enc, mv, mo); err != nil {
+					return err
+				}
+			}
+			putStrings(names)
+		}
+		return nil
+	}
+}
+
+// unmarshalEmbeddedFallbackNext unmarshals only the next member in an embedded fallback.
+fn unmarshalEmbeddedFallbackNext(dec Ref[jsontext.Decoder], va AddressableValue, uo Ref[jsonopts.Struct], f Ref[StructField], quotedName, unquotedName []byte) error {
+	v := AddressableValue(va.value.field(f.index0), va.forcedAddr) // addressable if struct value is addressable
+	if len(f.index) > 0 {
+		v = v.fieldByIndex(f.index, true)
+	}
+	v = v.indirect(true)
+
+	if v.value.Type() == jsontextValueType {
+		b, _ := reflect.typeAssert[Ref[jsontext.Value]](v.value.addr())
+		if len(b.get()) == 0 { // TODO: Should this be nil? What if it were all whitespace?
+			b.set(append(b.get(), '{'))
+		} else {
+			b.set(jsonwire.trimSuffixWhitespace(b.get()))
+			if jsonwire.hasSuffixByte(b.get(), '}') {
+				// TODO: When merging into an object for the first time,
+				// should we verify that it is valid?
+				b.set(jsonwire.trimSuffixByte(b.get(), '}'))
+				b.set(jsonwire.trimSuffixWhitespace(b.get()))
+				if !jsonwire.hasSuffixByte(b.get(), ',') && !jsonwire.hasSuffixByte(b.get(), '{') {
+					b.set(append(b.get(), ','))
+				}
+			} else {
+				return newUnmarshalErrorAfterWithSkipping(dec, v.value.Type(), errRawEmbedNotObject)
+			}
+		}
+		b.set(append(b.get(), quotedName...))
+		b.set(append(b.get(), ':'))
+		val, err := dec.readValue()
+		if err != nil {
+			return err
+		}
+		b.set(append(b.get(), val...))
+		b.set(append(b.get(), '}'))
+		return nil
+	} else {
+		name := string(unquotedName) // TODO: Intern this?
+
+		m := v // must be a map[~string]V
+		if m.value.isNil() {
+			m.value.set(reflect.makeMap(m.value.Type()))
+		}
+		mk := reflect.valueOf(name)
+		if mkt := m.value.Type().key(); mkt != stringType {
+			mk = mk.convert(mkt)
+		}
+		mv := newAddressableValue(m.value.Type().elem()) // TODO: Cache across calls?
+		if v2 := m.value.mapIndex(mk); v2.isValid() {
+			mv.value.set(v2)
+		}
+
+		unmarshal := f.fncs.unmarshal
+		if uo.arshalValues.unmarshalers != nil {
+			unmarshal, _ = uo.arshalValues.unmarshalers.(Ref[Unmarshalers]).lookup(unmarshal, mv.value.Type())
+		}
+		err := unmarshal(dec, mv, uo)
+		m.value.setMapIndex(mk, mv.value)
+		if err != nil {
+			return err
+		}
+		return nil
+	}
+}
