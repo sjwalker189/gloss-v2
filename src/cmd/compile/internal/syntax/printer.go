@@ -935,6 +935,9 @@ func (p *printer) printFields(fields []*Field, tags []*BasicLit, i, j int) {
 		// anonymous field
 		p.printNode(fields[i].Type)
 	} else {
+		if fields[i].Pub {
+			p.print(_Name, "pub", blank)
+		}
 		for k, f := range fields[i:j] {
 			if k > 0 {
 				p.print(_Comma, blank)
@@ -954,7 +957,7 @@ func (p *printer) printFieldList(fields []*Field, tags []*BasicLit, sep token) {
 	i0 := 0
 	var typ Expr
 	for i, f := range fields {
-		if f.Name == nil || f.Type != typ {
+		if f.Name == nil || f.Type != typ || f.Pub != fields[i0].Pub {
 			if i0 < i {
 				p.printFields(fields, tags, i0, i)
 				p.print(sep, newline)

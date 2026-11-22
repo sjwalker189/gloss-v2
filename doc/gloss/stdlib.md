@@ -72,7 +72,8 @@ API where Gloss has a better way to say it:
 6. **Enums replace constant sets and flag ints** where the set is closed.
 7. **No deprecated API**: what Go keeps only for compatibility is left
    out.
-8. **Refs only where state is shared** (`strings.Builder` is used through
+8. **Private by default**: only the fields Go exports are `pub`.
+9. **Refs only where state is shared** (`strings.Builder` is used through
    a `Ref`).
 
 ## Testing

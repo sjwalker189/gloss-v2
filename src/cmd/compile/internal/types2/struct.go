@@ -80,7 +80,7 @@ func (check *Checker) structType(styp *Struct, e *syntax.StructType) {
 	// current field typ and tag
 	var typ Type
 	var tag string
-	add := func(ident *syntax.Name, embedded bool) {
+	add := func(ident *syntax.Name, embedded, pub bool) {
 		if tag != "" && tags == nil {
 			tags = make([]string, len(fields))
 		}
@@ -90,8 +90,9 @@ func (check *Checker) structType(styp *Struct, e *syntax.StructType) {
 
 		pos := ident.Pos()
 		name := ident.Value
-		if check.pubFields && !embedded {
-			// Gloss: the fields of a pub type are exported.
+		if !embedded && (pub || check.pubFields && check.variantFields) {
+			// Gloss: a field marked pub is exported, and so are the
+			// fields of the variants of a pub enum.
 			name = syntax.ExportedName(name)
 		}
 		fld := NewField(pos, check.pkg, name, typ, embedded)
@@ -109,7 +110,7 @@ func (check *Checker) structType(styp *Struct, e *syntax.StructType) {
 	addInvalid := func(ident *syntax.Name) {
 		typ = Typ[Invalid]
 		tag = ""
-		add(ident, true)
+		add(ident, true, false)
 	}
 
 	var prev syntax.Expr
@@ -126,7 +127,7 @@ func (check *Checker) structType(styp *Struct, e *syntax.StructType) {
 		}
 		if f.Name != nil {
 			// named field
-			add(f.Name, false)
+			add(f.Name, false, f.Pub)
 		} else {
 			// embedded field
 			if check.shrunk() {
@@ -143,7 +144,7 @@ func (check *Checker) structType(styp *Struct, e *syntax.StructType) {
 				addInvalid(name)
 				continue
 			}
-			add(name, true) // struct{p.T} field has position of T
+			add(name, true, false) // struct{p.T} field has position of T
 
 			// Because we have a name, typ must be of the form T or *T, where T is the name
 			// of a (named or alias) type, and t (= deref(typ)) must be the type of T.

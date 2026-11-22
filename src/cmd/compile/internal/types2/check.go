@@ -133,6 +133,7 @@ type Checker struct {
 	refStars        map[*syntax.Operation]bool // Gloss: *T receiver types written as Ref[T]
 	constructs      []construct                // Gloss: constructions written as calls or tuples, for lowering
 	pubFields       bool                       // Gloss: declaring the type of a pub type declaration
+	variantFields   bool                       // Gloss: declaring the payload struct of an enum variant
 	reported        bool                       // an error was reported (see variantPattern)
 	switchExprs     map[*syntax.SwitchExpr]*switchExprInfo
 	tries           map[*syntax.TryExpr]*tryInfo

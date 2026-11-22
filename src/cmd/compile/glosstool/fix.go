@@ -161,6 +161,8 @@ type fixer struct {
 	elidedTypes map[*syntax.CompositeLit]syntax.Expr
 
 	literalsOnly bool // rewrite composite literals only (for glosstool port)
+
+	seen map[edit]bool // edits made, to drop repeats
 }
 
 func fixSource(name string, src []byte, info *packageInfo) ([]byte, error) {
@@ -271,7 +273,15 @@ func (x *fixer) text(n syntax.Node) string {
 }
 
 func (x *fixer) replace(start, end int, text string) {
-	x.edits = append(x.edits, edit{start, end, text})
+	e := edit{start, end, text}
+	if x.seen == nil {
+		x.seen = map[edit]bool{}
+	}
+	if x.seen[e] {
+		return // a node shared by several fields, visited once per field
+	}
+	x.seen[e] = true
+	x.edits = append(x.edits, e)
 }
 
 func (x *fixer) apply() ([]byte, error) {

@@ -493,6 +493,7 @@ type (
 	Field struct {
 		Name *Name // nil means anonymous field/parameter (structs/parameters), or embedded element (interfaces)
 		Type Expr  // field names declared in a list share the same Type (identical pointers)
+		Pub  bool  // Gloss: a struct field marked pub (pub name T)
 		node
 	}
 

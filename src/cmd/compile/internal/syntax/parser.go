@@ -1985,6 +1985,32 @@ func (p *parser) fieldDecl(styp *StructType) {
 	defer p.resetTypeDepth()()
 
 	pos := p.pos()
+	if p.gloss && p.tok == _Name && p.lit == "pub" {
+		// Gloss: pub name T exports the field. pub T, pub []T, ... declare
+		// a field named pub.
+		pub := p.name()
+		if p.tok != _Name {
+			names := p.nameList(pub)
+			typ := p.type_()
+			tag := p.oliteral()
+			for _, name := range names {
+				p.addField(styp, name.Pos(), name, typ, tag)
+			}
+			return
+		}
+		n := len(styp.FieldList)
+		p.fieldDecl(styp)
+		added := styp.FieldList[n:]
+		if len(added) == 1 && added[0].Name == nil {
+			// pub T: the field pub of type T
+			added[0].Name = pub
+			return
+		}
+		for _, f := range added {
+			f.Pub = true
+		}
+		return
+	}
 	switch p.tok {
 	case _Name:
 		name := p.name()

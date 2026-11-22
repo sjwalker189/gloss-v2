@@ -187,7 +187,10 @@ func (check *Checker) enumType(e *syntax.EnumType) Type {
 			st.FieldList = v.FieldList
 			st.TagList = v.TagList
 			s := new(Struct)
+			saved := check.variantFields
+			check.variantFields = true
 			check.structType(s, st)
+			check.variantFields = saved
 			payload = s
 		default:
 			payload = NewStruct(nil, nil)

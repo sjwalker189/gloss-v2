@@ -86,6 +86,8 @@ module.exports = grammar(Go, {
     const_declaration: ($, original) => seq(optional('pub'), original),
     type_declaration: ($, original) => seq(optional('pub'), original),
     var_declaration: ($, original) => seq(optional('pub'), original),
+    // pub name T: a struct field visible to other packages
+    field_declaration: ($, original) => seq(optional('pub'), original),
 
     // fn area = { areaCircle, areaRect }
     overload_declaration: $ => seq(

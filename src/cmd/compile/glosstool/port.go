@@ -401,6 +401,8 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 			p.operation(x, n)
 		case *syntax.CompositeLit:
 			p.listLit(x, n)
+		case *syntax.StructType:
+			p.pubFields(x, n)
 		case *syntax.BranchStmt:
 			if n.Tok == syntax.Goto || n.Tok == syntax.Fallthrough {
 				p.note(n.Pos(), "%s: rewrite with labeled break/continue or a list of cases", n.Tok)
@@ -493,6 +495,22 @@ func (p *porter) copyChangedParams(x *fixer, recv *syntax.Field, ftype *syntax.F
 	}
 	o := x.off(body.Pos()) + 1 // after {
 	x.replace(o, o, decls.String())
+}
+
+// pubFields marks the struct's exported fields pub: Gloss exports a
+// field only if it says so.
+func (p *porter) pubFields(x *fixer, st *syntax.StructType) {
+	var typ syntax.Expr
+	for _, f := range st.FieldList {
+		if f.Name == nil || f.Type == typ {
+			continue // embedded, or a later name of a group (a, b T)
+		}
+		typ = f.Type
+		if obj := p.info.Defs[f.Name]; obj != nil && obj.Exported() {
+			o := x.off(f.Name.Pos())
+			x.replace(o, o, "pub ")
+		}
+	}
 }
 
 // listLit rewrites a composite literal of a named array or slice type,
