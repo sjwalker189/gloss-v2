@@ -1,0 +1,272 @@
+// Copyright 2013 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package types
+
+import (
+	"go/ast"
+	"go/token"
+	. "internal/types/errors"
+	"slices"
+)
+
+// labels checks correct label use in body.
+fn (check Ref[Checker]) labels(body Ref[ast.BlockStmt]) {
+	// set of all labels in this body
+	all := newScope(nil, body.pos(), body.end(), "label")
+
+	fwdJumps := check.blockBranches(all, nil, nil, body.list)
+
+	// If there are any forward jumps left, no label was found for
+	// the corresponding goto statements. Either those labels were
+	// never defined, or they are inside blocks and not reachable
+	// for the respective gotos.
+	for _, jmp := range fwdJumps {
+		var msg string
+		var code Code
+		name := jmp.label.name
+		if alt := all.lookup(name); alt != nil {
+			msg = "goto %s jumps into block"
+			code = jumpIntoBlock
+			alt.(Ref[Label]).used = true // avoid another error
+		} else {
+			msg = "label %s not declared"
+			code = undeclaredLabel
+		}
+		check.errorf(jmp.label, code, msg, name)
+	}
+
+	// spec: "It is illegal to define a label that is never used."
+	for name, obj := range all.elems {
+		obj = resolve(name, obj)
+		if lbl := obj.(Ref[Label]); !lbl.used {
+			check.softErrorf(lbl, unusedLabel, "label %s declared and not used", lbl.object.name_)
+		}
+	}
+}
+
+// A block tracks label declarations in a block and its enclosing blocks.
+type Block struct {
+	parent Ref[Block]                      // enclosing block
+	lstmt  Ref[ast.LabeledStmt]            // labeled statement to which this block belongs, or nil
+	labels map[string]Ref[ast.LabeledStmt] // allocated lazily
+}
+
+// insert records a new label declaration for the current block.
+// The label must not have been declared before in any block.
+fn (b Ref[Block]) insert(s Ref[ast.LabeledStmt]) {
+	name := s.label.name
+	if debug {
+		assert(b.gotoTarget(name) == nil)
+	}
+	labels := b.labels
+	if labels == nil {
+		labels = make(map[string]Ref[ast.LabeledStmt])
+		b.labels = labels
+	}
+	labels[name] = s
+}
+
+// gotoTarget returns the labeled statement in the current
+// or an enclosing block with the given label name, or nil.
+fn (b Ref[Block]) gotoTarget(name string) Ref[ast.LabeledStmt] {
+	for s := b; s != nil; s = s.parent {
+		if t := s.labels[name]; t != nil {
+			return t
+		}
+	}
+	return nil
+}
+
+// enclosingTarget returns the innermost enclosing labeled
+// statement with the given label name, or nil.
+fn (b Ref[Block]) enclosingTarget(name string) Ref[ast.LabeledStmt] {
+	for s := b; s != nil; s = s.parent {
+		if t := s.lstmt; t != nil && t.label.name == name {
+			return t
+		}
+	}
+	return nil
+}
+
+// blockBranches processes a block's statement list and returns the set of outgoing forward jumps.
+// all is the scope of all declared labels, parent the set of labels declared in the immediately
+// enclosing block, and lstmt is the labeled statement this block is associated with (or nil).
+fn (check Ref[Checker]) blockBranches(all Ref[Scope], parent Ref[Block], lstmt Ref[ast.LabeledStmt], list []ast.Stmt) []Ref[ast.BranchStmt] {
+	b := Ref(Block(parent: parent, lstmt: lstmt))
+
+	var (
+		varDeclPos         token.Pos
+		fwdJumps, badJumps []Ref[ast.BranchStmt]
+	)
+
+	// All forward jumps jumping over a variable declaration are possibly
+	// invalid (they may still jump out of the block and be ok).
+	// recordVarDecl records them for the given position.
+	recordVarDecl := fn(pos token.Pos) {
+		varDeclPos = pos
+		badJumps = append(badJumps[:0], fwdJumps...) // copy fwdJumps to badJumps
+	}
+
+	jumpsOverVarDecl := fn(jmp Ref[ast.BranchStmt]) bool {
+		return varDeclPos.isValid() && slices.contains(badJumps, jmp)
+	}
+
+	blockBranches := fn(lstmt Ref[ast.LabeledStmt], list []ast.Stmt) {
+		// Unresolved forward jumps inside the nested block
+		// become forward jumps in the current block.
+		fwdJumps = append(fwdJumps, check.blockBranches(all, b, lstmt, list)...)
+	}
+
+	var stmtBranches fn(Ref[ast.LabeledStmt], ast.Stmt)
+	stmtBranches = fn(lstmt Ref[ast.LabeledStmt], s ast.Stmt) {
+	lstmt_ := lstmt
+		switch s := s.(type) {
+		case Ref[ast.DeclStmt]:
+			if d, _ := s.decl.(Ref[ast.GenDecl]); d != nil && d.tok == token.VAR {
+				recordVarDecl(d.pos())
+			}
+
+		case Ref[ast.LabeledStmt]:
+			// declare non-blank label
+			if name := s.label.name; name != "_" {
+				lbl := newLabel(s.label.pos(), check.pkg, name)
+				if alt := all.insert(lbl); alt != nil {
+					err := check.newError(duplicateLabel)
+					err.soft = true
+					err.addf(lbl, "label %s already declared", name)
+					err.addAltDecl(alt)
+					err.report()
+					// ok to continue
+				} else {
+					b.insert(s)
+					check.recordDef(s.label, lbl)
+				}
+				// resolve matching forward jumps and remove them from fwdJumps
+				i := 0
+				for _, jmp := range fwdJumps {
+					if jmp.label.name == name {
+						// match
+						lbl.used = true
+						check.recordUse(jmp.label, lbl)
+						if jumpsOverVarDecl(jmp) {
+							check.softErrorf(
+								jmp.label,
+								jumpOverDecl,
+								"goto %s jumps over variable declaration at line %d",
+								name,
+								check.fset.position(varDeclPos).line,
+							)
+							// ok to continue
+						}
+					} else {
+						// no match - record new forward jump
+						fwdJumps[i] = jmp
+						i++
+					}
+				}
+				fwdJumps = fwdJumps[:i]
+				lstmt_ = s
+			}
+			stmtBranches(lstmt_, s.stmt)
+
+		case Ref[ast.BranchStmt]:
+			if s.label == nil {
+				return // checked in 1st pass (check.stmt)
+			}
+
+			// determine and validate target
+			name := s.label.name
+			switch s.tok {
+			case token.BREAK:
+				// spec: "If there is a label, it must be that of an enclosing
+				// "for", "switch", or "select" statement, and that is the one
+				// whose execution terminates."
+				valid := false
+				if t := b.enclosingTarget(name); t != nil {
+					switch t.stmt.(type) {
+					case Ref[ast.SwitchStmt], Ref[ast.TypeSwitchStmt], Ref[ast.SelectStmt], Ref[ast.ForStmt], Ref[ast.RangeStmt]:
+						valid = true
+					}
+				}
+				if !valid {
+					check.errorf(s.label, misplacedLabel, "invalid break label %s", name)
+					return
+				}
+
+			case token.CONTINUE:
+				// spec: "If there is a label, it must be that of an enclosing
+				// "for" statement, and that is the one whose execution advances."
+				valid := false
+				if t := b.enclosingTarget(name); t != nil {
+					switch t.stmt.(type) {
+					case Ref[ast.ForStmt], Ref[ast.RangeStmt]:
+						valid = true
+					}
+				}
+				if !valid {
+					check.errorf(s.label, misplacedLabel, "invalid continue label %s", name)
+					return
+				}
+
+			case token.GOTO:
+				if b.gotoTarget(name) == nil {
+					// label may be declared later - add branch to forward jumps
+					fwdJumps = append(fwdJumps, s)
+					return
+				}
+
+			default:
+				check.errorf(s, invalidSyntaxTree, "branch statement: %s %s", s.tok, name)
+				return
+			}
+
+			// record label use
+			obj := all.lookup(name)
+			obj.(Ref[Label]).used = true
+			check.recordUse(s.label, obj)
+
+		case Ref[ast.AssignStmt]:
+			if s.tok == token.define {
+				recordVarDecl(s.pos())
+			}
+
+		case Ref[ast.BlockStmt]:
+			blockBranches(lstmt_, s.list)
+
+		case Ref[ast.IfStmt]:
+			stmtBranches(lstmt_, s.body)
+			if s.Else != nil {
+				stmtBranches(lstmt_, s.Else)
+			}
+
+		case Ref[ast.CaseClause]:
+			blockBranches(nil, s.body)
+
+		case Ref[ast.SwitchStmt]:
+			stmtBranches(lstmt_, s.body)
+
+		case Ref[ast.TypeSwitchStmt]:
+			stmtBranches(lstmt_, s.body)
+
+		case Ref[ast.CommClause]:
+			blockBranches(nil, s.body)
+
+		case Ref[ast.SelectStmt]:
+			stmtBranches(lstmt_, s.body)
+
+		case Ref[ast.ForStmt]:
+			stmtBranches(lstmt_, s.body)
+
+		case Ref[ast.RangeStmt]:
+			stmtBranches(lstmt_, s.body)
+		}
+	}
+
+	for _, s := range list {
+		stmtBranches(nil, s)
+	}
+
+	return fwdJumps
+}

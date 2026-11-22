@@ -44,7 +44,7 @@ func expandRecover(names []string, srcs [][]byte) ([][]byte, error) {
 		decl  *syntax.FuncDecl
 		param *syntax.Field
 		elem  syntax.Expr
-		recv  *syntax.AssignStmt // v := recover()
+		recv  *syntax.CallExpr // the recover() call
 		file  int
 	}
 	handlers := map[string]*handler{}
@@ -58,25 +58,23 @@ func expandRecover(names []string, srcs [][]byte) ([][]byte, error) {
 			if !ok || star.Op != syntax.Mul || star.Y != nil || fd.Type.ParamList[0].Name == nil {
 				continue
 			}
-			first := fd.Body.List[0]
-			if is, ok := first.(*syntax.IfStmt); ok && is.Init != nil {
-				first = is.Init // if e := recover(); e != nil { ... }
-			}
-			as, ok := first.(*syntax.AssignStmt)
-			if !ok || as.Op != syntax.Def {
+			// The first statement calls recover(): e := recover(),
+			// if e := recover(); ..., switch p := recover().(type).
+			var rc *syntax.CallExpr
+			syntax.Inspect(fd.Body.List[0], func(n syntax.Node) bool {
+				if c, ok := n.(*syntax.CallExpr); ok && rc == nil {
+					if fn, ok := c.Fun.(*syntax.Name); ok && fn.Value == "recover" && len(c.ArgList) == 0 {
+						rc = c
+					}
+				}
+				_, lit := n.(*syntax.FuncLit)
+				_, block := n.(*syntax.BlockStmt)
+				return rc == nil && !lit && !block
+			})
+			if rc == nil {
 				continue
 			}
-			call, ok := as.Rhs.(*syntax.CallExpr)
-			if !ok {
-				continue
-			}
-			if fn, isName := call.Fun.(*syntax.Name); !isName || fn.Value != "recover" || len(call.ArgList) != 0 {
-				continue
-			}
-			if _, ok := as.Lhs.(*syntax.Name); !ok {
-				continue
-			}
-			handlers[fd.Name.Value] = &handler{fd, fd.Type.ParamList[0], star.X, as, fi}
+			handlers[fd.Name.Value] = &handler{fd, fd.Type.ParamList[0], star.X, rc, fi}
 		}
 	}
 	if len(handlers) == 0 {
@@ -166,19 +164,13 @@ func expandRecover(names []string, srcs [][]byte) ([][]byte, error) {
 		// The parameters and the result.
 		po, pe := x.off(syntax.StartPos(param.Name)), x.end(param.Type)
 		recv := s.h.recv
-		ev := recv.Lhs.(*syntax.Name).Value
+		const ev = "recovered_"
 		elem := x.text(s.h.elem)
 		x.replace(po, pe, ev+" any, "+pname+" "+elem)
 		rp := pe + bytes.IndexByte(src[pe:], ')')
 		x.replace(rp+1, rp+1, " "+elem)
-		// Drop v := recover() (and its ; in an if).
-		ro := x.off(syntax.StartPos(recv.Lhs))
-		if is, ok := fd.Body.List[0].(*syntax.IfStmt); ok && is.Init == syntax.SimpleStmt(recv) {
-			semi := ro + bytes.IndexByte(src[ro:], ';')
-			x.replace(ro, semi+1, "")
-		} else {
-			x.replace(ro, x.lineEnd(ro), "")
-		}
+		// recover() is the recovered value.
+		x.replace(x.off(syntax.StartPos(recv)), x.end(recv), ev)
 		// *p is p; return is return p.
 		syntax.Inspect(fd.Body, func(n syntax.Node) bool {
 			switch n := n.(type) {

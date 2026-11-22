@@ -1,0 +1,521 @@
+// Copyright 2021 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package pkgbits
+
+import "gloss/sys"
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"go/constant"
+	"go/token"
+	"io"
+	"math/big"
+	"os"
+	"runtime"
+	"strings"
+)
+
+// A PkgDecoder provides methods for decoding a package's Unified IR
+// export data.
+pub type PkgDecoder struct {
+	// version is the file format version.
+	version Version
+
+	// sync indicates whether the file uses sync markers.
+	sync bool
+
+	// pkgPath is the package path for the package to be decoded.
+	//
+	// TODO(mdempsky): Remove; unneeded since CL 391014.
+	pkgPath_ string
+
+	// elemData is the full data payload of the encoded package.
+	// Elements are densely and contiguously packed together.
+	//
+	// The last 8 bytes of elemData are the package fingerprint.
+	elemData string
+
+	// elemEnds stores the byte-offset end positions of element
+	// bitstreams within elemData.
+	//
+	// For example, element I's bitstream data starts at elemEnds[I-1]
+	// (or 0, if I==0) and ends at elemEnds[I].
+	//
+	// Note: elemEnds is indexed by absolute indices, not
+	// section-relative indices.
+	elemEnds []uint32
+
+	// elemEndsEnds stores the index-offset end positions of relocation
+	// sections within elemEnds.
+	//
+	// For example, section K's end positions start at elemEndsEnds[K-1]
+	// (or 0, if K==0) and end at elemEndsEnds[K].
+	elemEndsEnds [numRelocs]uint32
+
+	scratchRelocEnt []RefTableEntry
+}
+
+// PkgPath returns the package path for the package
+//
+// TODO(mdempsky): Remove; unneeded since CL 391014.
+pub fn (pr Ref[PkgDecoder]) pkgPath() string { return pr.pkgPath_ }
+
+// SyncMarkers reports whether pr uses sync markers.
+pub fn (pr Ref[PkgDecoder]) syncMarkers() bool { return pr.sync }
+
+// NewPkgDecoder returns a PkgDecoder initialized to read the Unified
+// IR export data from input. pkgPath is the package path for the
+// compilation unit that produced the export data.
+pub fn newPkgDecoder(pkgPath, input string) PkgDecoder {
+	pr := PkgDecoder(
+		pkgPath_: pkgPath,
+	)
+
+	// TODO(mdempsky): Implement direct indexing of input string to
+	// avoid copying the position information.
+
+	r := strings.newReader(input)
+
+	ver := Ref[uint32](0)
+	assert(binary.read(r, binary.littleEndian, ver) == nil)
+	pr.version = Version(ver.get())
+
+	if pr.version >= numVersions {
+		panic(fmt.errorf("cannot decode %q, export data version %d is greater than maximum supported version %d", pkgPath, pr.version, numVersions-1))
+	}
+
+	if pr.version.has(flags) {
+		flags := Ref[uint32](0)
+		assert(binary.read(r, binary.littleEndian, flags) == nil)
+		pr.sync = flags.get()&flagSyncMarkers != 0
+	}
+
+	assert(binary.read(r, binary.littleEndian, pr.elemEndsEnds[:]) == nil)
+
+	pr.elemEnds = make([]uint32, pr.elemEndsEnds[len(pr.elemEndsEnds)-1])
+	assert(binary.read(r, binary.littleEndian, pr.elemEnds[:]) == nil)
+
+	pos, err := r.seek(0, io.seekCurrent)
+	assert(err == nil)
+
+	pr.elemData = input[pos:]
+
+	const fingerprintSize = 8
+	assert(len(pr.elemData)-fingerprintSize == int(pr.elemEnds[len(pr.elemEnds)-1]))
+
+	return pr
+}
+
+// NumElems returns the number of elements in section k.
+pub fn (pr Ref[PkgDecoder]) numElems(k SectionKind) int {
+	count := int(pr.elemEndsEnds[k])
+	if k > 0 {
+		count -= int(pr.elemEndsEnds[k-1])
+	}
+	return count
+}
+
+// TotalElems returns the total number of elements across all sections.
+pub fn (pr Ref[PkgDecoder]) totalElems() int {
+	return len(pr.elemEnds)
+}
+
+// Fingerprint returns the package fingerprint.
+pub fn (pr Ref[PkgDecoder]) fingerprint() [8]byte {
+	var fp [8]byte
+	copy(fp[:], pr.elemData[len(pr.elemData)-8:])
+	return fp
+}
+
+// AbsIdx returns the absolute index for the given (section, index)
+// pair.
+pub fn (pr Ref[PkgDecoder]) absIdx(k SectionKind, idx RelElemIdx) int {
+	absIdx := int(idx)
+	if k > 0 {
+		absIdx += int(pr.elemEndsEnds[k-1])
+	}
+	if absIdx >= int(pr.elemEndsEnds[k]) {
+		panicf("%v:%v is out of bounds; %v", k, idx, pr.elemEndsEnds)
+	}
+	return absIdx
+}
+
+// DataIdx returns the raw element bitstream for the given (section,
+// index) pair.
+pub fn (pr Ref[PkgDecoder]) dataIdx(k SectionKind, idx RelElemIdx) string {
+	absIdx := pr.absIdx(k, idx)
+
+	var start uint32
+	if absIdx > 0 {
+		start = pr.elemEnds[absIdx-1]
+	}
+	end := pr.elemEnds[absIdx]
+
+	return pr.elemData[start:end]
+}
+
+// StringIdx returns the string value for the given string index.
+pub fn (pr Ref[PkgDecoder]) stringIdx(idx RelElemIdx) string {
+	return pr.dataIdx(sectionString, idx)
+}
+
+// NewDecoder returns a Decoder for the given (section, index) pair,
+// and decodes the given SyncMarker from the element bitstream.
+pub fn (pr Ref[PkgDecoder]) newDecoder(k SectionKind, idx RelElemIdx, marker SyncMarker) Decoder {
+	r := pr.newDecoderRaw(k, idx)
+	r.sync(marker)
+	return r
+}
+
+// TempDecoder returns a Decoder for the given (section, index) pair,
+// and decodes the given SyncMarker from the element bitstream.
+// If possible the Decoder should be RetireDecoder'd when it is no longer
+// needed, this will avoid heap allocations.
+pub fn (pr Ref[PkgDecoder]) tempDecoder(k SectionKind, idx RelElemIdx, marker SyncMarker) Decoder {
+	r := pr.tempDecoderRaw(k, idx)
+	r.sync(marker)
+	return r
+}
+
+pub fn (pr Ref[PkgDecoder]) retireDecoder(d Ref[Decoder]) {
+	pr.scratchRelocEnt = d.relocs
+	d.relocs = nil
+}
+
+// NewDecoderRaw returns a Decoder for the given (section, index) pair.
+//
+// Most callers should use NewDecoder instead.
+pub fn (pr Ref[PkgDecoder]) newDecoderRaw(k SectionKind, idx RelElemIdx) Decoder {
+	r := Decoder(
+		common: pr,
+		k:      k,
+		idx:    idx,
+	)
+
+	r.data.reset(pr.dataIdx(k, idx))
+	r.sync(syncRelocs)
+	r.relocs = make([]RefTableEntry, r.len())
+	for i := range r.relocs {
+		r.sync(syncReloc)
+		r.relocs[i] = RefTableEntry(SectionKind(r.len()), RelElemIdx(r.len()))
+	}
+
+	return r
+}
+
+pub fn (pr Ref[PkgDecoder]) tempDecoderRaw(k SectionKind, idx RelElemIdx) Decoder {
+	r := Decoder(
+		common: pr,
+		k:      k,
+		idx:    idx,
+	)
+
+	r.data.reset(pr.dataIdx(k, idx))
+	r.sync(syncRelocs)
+	l := r.len()
+	if cap(pr.scratchRelocEnt) >= l {
+		r.relocs = pr.scratchRelocEnt[:l]
+		pr.scratchRelocEnt = nil
+	} else {
+		r.relocs = make([]RefTableEntry, l)
+	}
+	for i := range r.relocs {
+		r.sync(syncReloc)
+		r.relocs[i] = RefTableEntry(SectionKind(r.len()), RelElemIdx(r.len()))
+	}
+
+	return r
+}
+
+// A Decoder provides methods for decoding an individual element's
+// bitstream data.
+pub type Decoder struct {
+	common Ref[PkgDecoder]
+
+	pub relocs []RefTableEntry
+	pub data   strings.Reader
+
+	k   SectionKind
+	pub idx RelElemIdx
+}
+
+fn (r Ref[Decoder]) checkErr(err error) {
+	if err != nil {
+		panicf("unexpected decoding error: %w", err)
+	}
+}
+
+fn (r Ref[Decoder]) rawUvarint() uint64 {
+	x, err := readUvarint(&r.data)
+	r.checkErr(err)
+	return x
+}
+
+// readUvarint is a type-specialized copy of encoding/binary.ReadUvarint.
+// This avoids the interface conversion and thus has better escape properties,
+// which flows up the stack.
+fn readUvarint(r Ref[strings.Reader]) (uint64, error) {
+	var x uint64
+	var s uint
+	for i := 0; i < binary.maxVarintLen64; i++ {
+		b, err := r.readByte()
+		if err != nil {
+			if i > 0 && err == io.eof {
+				err = io.errUnexpectedEOF
+			}
+			return x, err
+		}
+		if b < 0x80 {
+			if i == binary.maxVarintLen64-1 && b > 1 {
+				return x, overflow
+			}
+			return x | uint64(b)<<s, nil
+		}
+		x |= uint64(b&0x7f) << s
+		s += 7
+	}
+	return x, overflow
+}
+
+var overflow = errors.new("pkgbits: readUvarint overflows a 64-bit integer")
+
+fn (r Ref[Decoder]) rawVarint() int64 {
+	ux := r.rawUvarint()
+
+	// Zig-zag decode.
+	x := int64(ux >> 1)
+	if ux&1 != 0 {
+		x = ^x
+	}
+	return x
+}
+
+fn (r Ref[Decoder]) rawReloc(k SectionKind, idx int) RelElemIdx {
+	e := r.relocs[idx]
+	assert(e.kind == k)
+	return e.idx
+}
+
+// Sync decodes a sync marker from the element bitstream and asserts
+// that it matches the expected marker.
+//
+// If EnableSync is false, then Sync is a no-op.
+pub fn (r Ref[Decoder]) sync(mWant SyncMarker) {
+	if !r.common.sync {
+		return
+	}
+
+	pos, _ := r.data.seek(0, io.seekCurrent)
+	mHave := SyncMarker(r.rawUvarint())
+	writerPCs := make([]int, r.rawUvarint())
+	for i := range writerPCs {
+		writerPCs[i] = int(r.rawUvarint())
+	}
+
+	if mHave == mWant {
+		return
+	}
+
+	// There's some tension here between printing:
+	//
+	// (1) full file paths that tools can recognize (e.g., so emacs
+	//     hyperlinks the "file:line" text for easy navigation), or
+	//
+	// (2) short file paths that are easier for humans to read (e.g., by
+	//     omitting redundant or irrelevant details, so it's easier to
+	//     focus on the useful bits that remain).
+	//
+	// The current formatting favors the former, as it seems more
+	// helpful in practice. But perhaps the formatting could be improved
+	// to better address both concerns. For example, use relative file
+	// paths if they would be shorter, or rewrite file paths to contain
+	// "$GOROOT" (like objabi.AbsFile does) if tools can be taught how
+	// to reliably expand that again.
+
+	fmt.printf("export data desync: package %q, section %v, index %v, offset %v\n", r.common.pkgPath_, r.k, r.idx, pos)
+
+	fmt.printf("\nfound %v, written at:\n", mHave)
+	if len(writerPCs) == 0 {
+		fmt.printf("\t[stack trace unavailable; recompile package %q with -d=syncframes]\n", r.common.pkgPath_)
+	}
+	for _, pc := range writerPCs {
+		fmt.printf("\t%s\n", r.common.stringIdx(r.rawReloc(sectionString, pc)))
+	}
+
+	fmt.printf("\nexpected %v, reading at:\n", mWant)
+	var readerPCs [32]sys.Uintptr // TODO(mdempsky): Dynamically size?
+	n := runtime.callers(2, readerPCs[:])
+	for _, pc := range fmtFrames(readerPCs[:n]...) {
+		fmt.printf("\t%s\n", pc)
+	}
+
+	// We already printed a stack trace for the reader, so now we can
+	// simply exit. Printing a second one with panic or base.Fatalf
+	// would just be noise.
+	os.exit(1)
+}
+
+// Bool decodes and returns a bool value from the element bitstream.
+pub fn (r Ref[Decoder]) bool() bool {
+	r.sync(syncBool)
+	x, err := r.data.readByte()
+	r.checkErr(err)
+	assert(x < 2)
+	return x != 0
+}
+
+// Int64 decodes and returns an int64 value from the element bitstream.
+pub fn (r Ref[Decoder]) int64() int64 {
+	r.sync(syncInt64)
+	return r.rawVarint()
+}
+
+// Uint64 decodes and returns a uint64 value from the element bitstream.
+pub fn (r Ref[Decoder]) uint64() uint64 {
+	r.sync(syncUint64)
+	return r.rawUvarint()
+}
+
+// Len decodes and returns a non-negative int value from the element bitstream.
+pub fn (r Ref[Decoder]) len() int { x := r.uint64(); v := int(x); assert(uint64(v) == x); return v }
+
+// Int decodes and returns an int value from the element bitstream.
+pub fn (r Ref[Decoder]) int() int { x := r.int64(); v := int(x); assert(int64(v) == x); return v }
+
+// Uint decodes and returns a uint value from the element bitstream.
+pub fn (r Ref[Decoder]) uint() uint { x := r.uint64(); v := uint(x); assert(uint64(v) == x); return v }
+
+// Code decodes a Code value from the element bitstream and returns
+// its ordinal value. It's the caller's responsibility to convert the
+// result to an appropriate Code type.
+//
+// TODO(mdempsky): Ideally this method would have signature "Code[T
+// Code] T" instead, but we don't allow generic methods and the
+// compiler can't depend on generics yet anyway.
+pub fn (r Ref[Decoder]) code(mark SyncMarker) int {
+	r.sync(mark)
+	return r.len()
+}
+
+// Reloc decodes a relocation of expected section k from the element
+// bitstream and returns an index to the referenced element.
+pub fn (r Ref[Decoder]) reloc(k SectionKind) RelElemIdx {
+	r.sync(syncUseReloc)
+	return r.rawReloc(k, r.len())
+}
+
+// String decodes and returns a string value from the element
+// bitstream.
+pub fn (r Ref[Decoder]) string() string {
+	r.sync(syncString)
+	return r.common.stringIdx(r.reloc(sectionString))
+}
+
+// Strings decodes and returns a variable-length slice of strings from
+// the element bitstream.
+pub fn (r Ref[Decoder]) strings() []string {
+	res := make([]string, r.len())
+	for i := range res {
+		res[i] = r.string()
+	}
+	return res
+}
+
+// Value decodes and returns a constant.Value from the element
+// bitstream.
+pub fn (r Ref[Decoder]) value() constant.Value {
+	r.sync(syncValue)
+	isComplex := r.bool()
+	val := r.scalar()
+	if isComplex {
+		val = constant.binaryOp(val, token.add, constant.makeImag(r.scalar()))
+	}
+	return val
+}
+
+fn (r Ref[Decoder]) scalar() constant.Value {
+	switch tag := CodeVal(r.code(syncVal)); tag {
+	default:
+		panic(fmt.errorf("unexpected scalar tag: %v", tag))
+
+	case valBool:
+		return constant.makeBool(r.bool())
+	case valString:
+		return constant.makeString(r.string())
+	case valInt64:
+		return constant.makeInt64(r.int64())
+	case valBigInt:
+		return constant.make(r.bigInt())
+	case valBigRat:
+		num := r.bigInt()
+		denom := r.bigInt()
+		return constant.make(Ref(big.Rat()).setFrac(num, denom))
+	case valBigFloat:
+		return constant.make(r.bigFloat())
+	}
+}
+
+fn (r Ref[Decoder]) bigInt() Ref[big.Int] {
+	v := Ref(big.Int()).setBytes([]byte(r.string()))
+	if r.bool() {
+		v.neg(v)
+	}
+	return v
+}
+
+fn (r Ref[Decoder]) bigFloat() Ref[big.Float] {
+	v := Ref(big.Float()).setPrec(512)
+	assert(v.unmarshalText([]byte(r.string())) == nil)
+	return v
+}
+
+// @@@ Helpers
+
+// TODO(mdempsky): These should probably be removed. I think they're a
+// smell that the export data format is not yet quite right.
+
+// PeekPkgPath returns the package path for the specified package
+// index.
+pub fn (pr Ref[PkgDecoder]) peekPkgPath(idx RelElemIdx) string {
+	var path string
+	{
+		r := Ref[Decoder](pr.tempDecoder(sectionPkg, idx, syncPkgDef))
+		path = r.string()
+		pr.retireDecoder(r)
+	}
+	if path == "" {
+		path = pr.pkgPath_
+	}
+	return path
+}
+
+// PeekObj returns the package path, object name, and CodeObj for the
+// specified object index.
+pub fn (pr Ref[PkgDecoder]) peekObj(idx RelElemIdx) (string, string, CodeObj) {
+	var ridx RelElemIdx
+	var name string
+	var rcode int
+	{
+		r := Ref[Decoder](pr.tempDecoder(sectionName, idx, syncObject1))
+		r.sync(syncSym)
+		r.sync(syncPkg)
+		ridx = r.reloc(sectionPkg)
+		name = r.string()
+		rcode = r.code(syncCodeObj)
+		pr.retireDecoder(r)
+	}
+
+	path := pr.peekPkgPath(ridx)
+	assert(name != "")
+
+	tag := CodeObj(rcode)
+
+	return path, name, tag
+}
+
+// Version reports the version of the bitstream.
+pub fn (w Ref[Decoder]) version() Version { return w.common.version }

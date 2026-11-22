@@ -1,0 +1,234 @@
+// Copyright 2021 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package types
+
+import (
+	"go/ast"
+	"go/token"
+	. "internal/types/errors"
+)
+
+// ----------------------------------------------------------------------------
+// API
+
+// An Interface represents an interface type.
+pub type Interface struct {
+	check     Ref[Checker]     // for error reporting; nil once type set is computed
+	methods_   []Ref[Func]      // ordered list of explicitly declared methods
+	embeddeds []Type       // ordered list of explicitly embedded elements
+	embedPos  Ref[[]token.Pos] // positions of embedded elements; or nil (for error messages) - use pointer to save space
+	implicit  bool         // interface is wrapper for type set literal (non-interface T, ~T, or A|B)
+	complete_  bool         // indicates that obj, methods, and embeddeds are set and type set can be computed
+
+	tset Ref[TypeSet] // type set described by this interface, computed lazily
+}
+
+// typeSet returns the type set for interface t.
+fn (t Ref[Interface]) typeSet() Ref[TypeSet] { return computeInterfaceTypeSet(t.check, nopos, t) }
+
+// emptyInterface represents the empty (completed) interface
+var emptyInterface = Interface(complete_: true, tset: &topTypeSet)
+
+// NewInterface returns a new interface for the given methods and embedded types.
+// NewInterface takes ownership of the provided methods and may modify their types
+// by setting missing receivers.
+//
+// Deprecated: Use NewInterfaceType instead which allows arbitrary embedded types.
+pub fn newInterface(methods []Ref[Func], embeddeds []Ref[Named]) Ref[Interface] {
+	tnames := make([]Type, len(embeddeds))
+	for i, t := range embeddeds {
+		tnames[i] = t
+	}
+	return newInterfaceType(methods, tnames)
+}
+
+// NewInterfaceType returns a new interface for the given methods and embedded
+// types. NewInterfaceType takes ownership of the provided methods and may
+// modify their types by setting missing receivers.
+//
+// To avoid race conditions, the interface's type set should be computed before
+// concurrent use of the interface, by explicitly calling Complete.
+pub fn newInterfaceType(methods []Ref[Func], embeddeds []Type) Ref[Interface] {
+	if len(methods) == 0 && len(embeddeds) == 0 {
+		return &emptyInterface
+	}
+
+	// set method receivers if necessary
+	typ := (cast(Ref[Checker])(nil)).newInterface()
+	for _, m := range methods {
+		if sig := m.object.typ.(Ref[Signature]); sig.recv_ == nil {
+			sig.recv_ = newVar_(recvVar, m.object.pos_, m.object.pkg_, "", typ)
+		}
+	}
+
+	// sort for API stability
+	sortMethods(methods)
+
+	typ.methods_ = methods
+	typ.embeddeds = embeddeds
+	typ.complete_ = true
+
+	return typ
+}
+
+// check may be nil
+fn (check Ref[Checker]) newInterface() Ref[Interface] {
+	typ := Ref(Interface(check: check))
+	if check != nil {
+		check.needsCleanup(typ)
+	}
+	return typ
+}
+
+// MarkImplicit marks the interface t as implicit, meaning this interface
+// corresponds to a constraint literal such as ~T or A|B without explicit
+// interface embedding. MarkImplicit should be called before any concurrent use
+// of implicit interfaces.
+pub fn (t Ref[Interface]) markImplicit() {
+	t.implicit = true
+}
+
+// NumExplicitMethods returns the number of explicitly declared methods of interface t.
+pub fn (t Ref[Interface]) numExplicitMethods() int { return len(t.methods_) }
+
+// ExplicitMethod returns the i'th explicitly declared method of interface t for 0 <= i < t.NumExplicitMethods().
+// The methods are ordered by their unique [Id].
+pub fn (t Ref[Interface]) explicitMethod(i int) Ref[Func] { return t.methods_[i] }
+
+// NumEmbeddeds returns the number of embedded types in interface t.
+pub fn (t Ref[Interface]) numEmbeddeds() int { return len(t.embeddeds) }
+
+// Embedded returns the i'th embedded defined (*[Named]) type of interface t for 0 <= i < t.NumEmbeddeds().
+// The result is nil if the i'th embedded type is not a defined type.
+//
+// Deprecated: Use [Interface.EmbeddedType] which is not restricted to defined (*[Named]) types.
+pub fn (t Ref[Interface]) embedded(i int) Ref[Named] { return asNamed(t.embeddeds[i]) }
+
+// EmbeddedType returns the i'th embedded type of interface t for 0 <= i < t.NumEmbeddeds().
+pub fn (t Ref[Interface]) embeddedType(i int) Type { return t.embeddeds[i] }
+
+// NumMethods returns the total number of methods of interface t.
+pub fn (t Ref[Interface]) numMethods() int { return t.typeSet().numMethods() }
+
+// Method returns the i'th method of interface t for 0 <= i < t.NumMethods().
+// The methods are ordered by their unique Id.
+pub fn (t Ref[Interface]) method(i int) Ref[Func] { return t.typeSet().method(i) }
+
+// Empty reports whether t is the empty interface.
+pub fn (t Ref[Interface]) empty() bool { return t.typeSet().isAll() }
+
+// IsComparable reports whether each type in interface t's type set is comparable.
+pub fn (t Ref[Interface]) isComparable() bool { return t.typeSet().isComparable(nil) }
+
+// IsMethodSet reports whether the interface t is fully described by its method
+// set.
+pub fn (t Ref[Interface]) isMethodSet() bool { return t.typeSet().isMethodSet() }
+
+// IsImplicit reports whether the interface t is a wrapper for a type set literal.
+pub fn (t Ref[Interface]) isImplicit() bool { return t.implicit }
+
+// Complete computes the interface's type set. It must be called by users of
+// [NewInterfaceType] and [NewInterface] after the interface's embedded types are
+// fully defined and before using the interface type in any way other than to
+// form other types. The interface must not contain duplicate methods or a
+// panic occurs. Complete returns the receiver.
+//
+// Interface types that have been completed are safe for concurrent use.
+pub fn (t Ref[Interface]) complete() Ref[Interface] {
+	if !t.complete_ {
+		t.complete_ = true
+	}
+	t.typeSet() // checks if t.tset is already set
+	return t
+}
+
+pub fn (t Ref[Interface]) underlying() Type { return t }
+pub fn (t Ref[Interface]) string() string   { return typeString(t, nil) }
+
+// ----------------------------------------------------------------------------
+// Implementation
+
+fn (t Ref[Interface]) cleanup() {
+	t.typeSet() // any interface that escapes type checking must be safe for concurrent use
+	t.check = nil
+	t.embedPos = nil
+}
+
+fn (check Ref[Checker]) interfaceType(ityp Ref[Interface], iface Ref[ast.InterfaceType], def Ref[TypeName]) {
+	addEmbedded := fn(pos token.Pos, typ Type) {
+		ityp.embeddeds = append(ityp.embeddeds, typ)
+		if ityp.embedPos == nil {
+			ityp.embedPos = Ref[[]token.Pos](nil)
+		}
+		ityp.embedPos.set(append(ityp.embedPos.get(), pos))
+	}
+
+	for _, f := range iface.methods.list {
+		if len(f.names) == 0 {
+			addEmbedded(f.Type.pos(), parseUnion(check, f.Type))
+			continue
+		}
+		// f.Name != nil
+
+		// We have a method with name f.Names[0].
+		name := f.names[0]
+		if name.name == "_" {
+			check.error(name, blankIfaceMethod, "methods must have a unique non-blank name")
+			continue // ignore
+		}
+
+		typ := check.typ(f.Type)
+		sig, _ := typ.(Ref[Signature])
+		if sig == nil {
+			if isValid(typ) {
+				check.errorf(f.Type, invalidSyntaxTree, "%s is not a method signature", typ)
+			}
+			continue // ignore
+		}
+
+		// The go/parser doesn't accept interface method type parameters but an ast.FuncType may have them.
+		if sig.tparams != nil {
+			var at Positioner = f.Type
+			if ftyp, _ := f.Type.(Ref[ast.FuncType]); ftyp != nil && ftyp.typeParams != nil {
+				at = ftyp.typeParams
+			}
+			check.error(at, invalidSyntaxTree, "interface methods cannot have type parameters")
+		}
+
+		// use named receiver type if available (for better error messages)
+		var recvTyp Type = ityp
+		if def != nil {
+			if named := asNamed(def.object.typ); named != nil {
+				recvTyp = named
+			}
+		}
+		sig.recv_ = newVar_(recvVar, name.pos(), check.pkg, "", recvTyp)
+
+		m := newFunc(name.pos(), check.pkg, name.name, sig)
+		check.recordDef(name, m)
+		ityp.methods_ = append(ityp.methods_, m)
+	}
+
+	// All methods and embedded elements for this interface are collected;
+	// i.e., this interface may be used in a type set computation.
+	ityp.complete_ = true
+
+	if len(ityp.methods_) == 0 && len(ityp.embeddeds) == 0 {
+		// empty interface
+		ityp.tset = &topTypeSet
+		return
+	}
+
+	// sort for API stability
+	sortMethods(ityp.methods_)
+	// (don't sort embeddeds: they must correspond to *embedPos entries)
+
+	// Compute type set as soon as possible to report any errors.
+	// Subsequent uses of type sets will use this computed type
+	// set and won't need to pass in a *Checker.
+	check.later(fn() {
+		computeInterfaceTypeSet(check, iface.pos(), ityp)
+	}).describef(iface, "compute type set for %s", ityp)
+}

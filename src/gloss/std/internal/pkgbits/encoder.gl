@@ -1,0 +1,396 @@
+// Copyright 2021 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package pkgbits
+
+import "gloss/sys"
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"go/constant"
+	"io"
+	"math/big"
+	"runtime"
+	"strings"
+)
+
+// A PkgEncoder provides methods for encoding a package's Unified IR
+// export data.
+pub type PkgEncoder struct {
+	// version of the bitstream.
+	version Version
+
+	// elems holds the bitstream for previously encoded elements.
+	elems [numRelocs][]string
+
+	// stringsIdx maps previously encoded strings to their index within
+	// the RelocString section, to allow deduplication. That is,
+	// elems[RelocString][stringsIdx[s]] == s (if present).
+	stringsIdx map[string]RelElemIdx
+
+	// syncFrames is the number of frames to write at each sync
+	// marker. A negative value means sync markers are omitted.
+	syncFrames int
+}
+
+// SyncMarkers reports whether pw uses sync markers.
+pub fn (pw Ref[PkgEncoder]) syncMarkers() bool { return pw.syncFrames >= 0 }
+
+// NewPkgEncoder returns an initialized PkgEncoder.
+//
+// syncFrames is the number of caller frames that should be serialized
+// at Sync points. Serializing additional frames results in larger
+// export data files, but can help diagnosing desync errors in
+// higher-level Unified IR reader/writer code. If syncFrames is
+// negative, then sync markers are omitted entirely.
+pub fn newPkgEncoder(version Version, syncFrames int) PkgEncoder {
+	return PkgEncoder(
+		version:    version,
+		stringsIdx: make(map[string]RelElemIdx),
+		syncFrames: syncFrames,
+	)
+}
+
+// DumpTo writes the package's encoded data to out0 and returns the
+// package fingerprint.
+pub fn (pw Ref[PkgEncoder]) dumpTo(out0 io.Writer) (fingerprint [8]byte) {
+	h := sha256.new()
+	out := io.multiWriter(out0, h)
+
+	writeUint32 := fn(x uint32) {
+		assert(binary.write(out, binary.littleEndian, x) == nil)
+	}
+
+	writeUint32(uint32(pw.version))
+
+	if pw.version.has(flags) {
+		var flags uint32
+		if pw.syncMarkers() {
+			flags |= flagSyncMarkers
+		}
+		writeUint32(flags)
+	}
+
+	// TODO(markfreeman): Also can use delta encoding to write section ends,
+	// but not as impactful.
+	var sum uint32
+	for _, elems := range &pw.elems {
+		sum += uint32(len(elems))
+		writeUint32(sum)
+	}
+
+	// TODO(markfreeman): Use delta encoding to store element ends and inflate
+	// back to this representation during decoding; the numbers will be much
+	// smaller.
+	sum = 0
+	for _, elems := range &pw.elems {
+		for _, elem := range elems {
+			sum += uint32(len(elem))
+			writeUint32(sum)
+		}
+	}
+
+	// Write elemData.
+	for _, elems := range &pw.elems {
+		for _, elem := range elems {
+			_, err := io.writeString(out, elem)
+			assert(err == nil)
+		}
+	}
+
+	// Write fingerprint.
+	copy(fingerprint[:], h.sum(nil))
+	_, err := out0.write(fingerprint[:])
+	assert(err == nil)
+
+	return
+}
+
+// StringIdx adds a string value to the strings section, if not
+// already present, and returns its index.
+pub fn (pw Ref[PkgEncoder]) stringIdx(s string) RelElemIdx {
+	if idx, ok := pw.stringsIdx[s]; ok {
+		assert(pw.elems[sectionString][idx] == s)
+		return idx
+	}
+
+	idx := RelElemIdx(len(pw.elems[sectionString]))
+	pw.elems[sectionString] = append(pw.elems[sectionString], s)
+	pw.stringsIdx[s] = idx
+	return idx
+}
+
+// NewEncoder returns an Encoder for a new element within the given
+// section, and encodes the given SyncMarker as the start of the
+// element bitstream.
+pub fn (pw Ref[PkgEncoder]) newEncoder(k SectionKind, marker SyncMarker) Ref[Encoder] {
+	e := pw.newEncoderRaw(k)
+	e.sync(marker)
+	return e
+}
+
+// NewEncoderRaw returns an Encoder for a new element within the given
+// section.
+//
+// Most callers should use NewEncoder instead.
+pub fn (pw Ref[PkgEncoder]) newEncoderRaw(k SectionKind) Ref[Encoder] {
+	idx := RelElemIdx(len(pw.elems[k]))
+	pw.elems[k] = append(pw.elems[k], "") // placeholder
+
+	return Ref(Encoder(
+		p:   pw,
+		k:   k,
+		idx: idx,
+	))
+}
+
+// An Encoder provides methods for encoding an individual element's
+// bitstream data.
+pub type Encoder struct {
+	p Ref[PkgEncoder]
+
+	pub relocs   []RefTableEntry
+	pub relocMap map[RefTableEntry]uint32
+	pub data     bytes.Buffer // accumulated element bitstream data
+
+	encodingRelocHeader bool
+
+	k   SectionKind
+	pub idx RelElemIdx // index within relocation section
+}
+
+// Flush finalizes the element's bitstream and returns its [RelElemIdx].
+pub fn (w Ref[Encoder]) flush() RelElemIdx {
+	sb := Ref(strings.Builder())
+
+	tmp := Ref(bytes.Buffer())
+	io.copy(tmp, &w.data)
+
+	// TODO(mdempsky): Consider writing these out separately so they're
+	// easier to strip, along with function bodies, so that we can prune
+	// down to just the data that's relevant to go/types.
+	if w.encodingRelocHeader {
+		panic("encodingRelocHeader already true; recursive flush?")
+	}
+	w.encodingRelocHeader = true
+	w.sync(syncRelocs)
+	w.len(len(w.relocs))
+	for _, rEnt := range w.relocs {
+		w.sync(syncReloc)
+		w.len(int(rEnt.kind))
+		w.len(int(rEnt.idx))
+	}
+
+	io.copy(sb, &w.data)
+	io.copy(sb, tmp)
+	w.p.elems[w.k][w.idx] = sb.string()
+
+	return w.idx
+}
+
+fn (w Ref[Encoder]) checkErr(err error) {
+	if err != nil {
+		panicf("unexpected encoding error: %v", err)
+	}
+}
+
+fn (w Ref[Encoder]) rawUvarint(x uint64) {
+	var buf [binary.maxVarintLen64]byte
+	n := binary.putUvarint(buf[:], x)
+	_, err := w.data.write(buf[:n])
+	w.checkErr(err)
+}
+
+fn (w Ref[Encoder]) rawVarint(x int64) {
+	// Zig-zag encode.
+	ux := uint64(x) << 1
+	if x < 0 {
+		ux = ^ux
+	}
+
+	w.rawUvarint(ux)
+}
+
+fn (w Ref[Encoder]) rawReloc(k SectionKind, idx RelElemIdx) int {
+	e := RefTableEntry(k, idx)
+	if w.relocMap != nil {
+		if i, ok := w.relocMap[e]; ok {
+			return int(i)
+		}
+	} else {
+		w.relocMap = make(map[RefTableEntry]uint32)
+	}
+
+	i := len(w.relocs)
+	w.relocMap[e] = uint32(i)
+	w.relocs = append(w.relocs, e)
+	return i
+}
+
+pub fn (w Ref[Encoder]) sync(m SyncMarker) {
+	if !w.p.syncMarkers() {
+		return
+	}
+
+	// Writing out stack frame string references requires working
+	// relocations, but writing out the relocations themselves involves
+	// sync markers. To prevent infinite recursion, we simply trim the
+	// stack frame for sync markers within the relocation header.
+	var frames []string
+	if !w.encodingRelocHeader && w.p.syncFrames > 0 {
+		pcs := make([]sys.Uintptr, w.p.syncFrames)
+		n := runtime.callers(2, pcs)
+		frames = fmtFrames(pcs[:n]...)
+	}
+
+	// TODO(mdempsky): Save space by writing out stack frames as a
+	// linked list so we can share common stack frames.
+	w.rawUvarint(uint64(m))
+	w.rawUvarint(uint64(len(frames)))
+	for _, frame := range frames {
+		w.rawUvarint(uint64(w.rawReloc(sectionString, w.p.stringIdx(frame))))
+	}
+}
+
+// Bool encodes and writes a bool value into the element bitstream,
+// and then returns the bool value.
+//
+// For simple, 2-alternative encodings, the idiomatic way to call Bool
+// is something like:
+//
+//	if w.Bool(x != 0) {
+//		// alternative #1
+//	} else {
+//		// alternative #2
+//	}
+//
+// For multi-alternative encodings, use Code instead.
+pub fn (w Ref[Encoder]) bool(b bool) bool {
+	w.sync(syncBool)
+	var x byte
+	if b {
+		x = 1
+	}
+	err := w.data.writeByte(x)
+	w.checkErr(err)
+	return b
+}
+
+// Int64 encodes and writes an int64 value into the element bitstream.
+pub fn (w Ref[Encoder]) int64(x int64) {
+	w.sync(syncInt64)
+	w.rawVarint(x)
+}
+
+// Uint64 encodes and writes a uint64 value into the element bitstream.
+pub fn (w Ref[Encoder]) uint64(x uint64) {
+	w.sync(syncUint64)
+	w.rawUvarint(x)
+}
+
+// Len encodes and writes a non-negative int value into the element bitstream.
+pub fn (w Ref[Encoder]) len(x int) { assert(x >= 0); w.uint64(uint64(x)) }
+
+// Int encodes and writes an int value into the element bitstream.
+pub fn (w Ref[Encoder]) int(x int) { w.int64(int64(x)) }
+
+// Uint encodes and writes a uint value into the element bitstream.
+pub fn (w Ref[Encoder]) uint(x uint) { w.uint64(uint64(x)) }
+
+// Reloc encodes and writes a relocation for the given (section,
+// index) pair into the element bitstream.
+//
+// Note: Only the index is formally written into the element
+// bitstream, so bitstream decoders must know from context which
+// section an encoded relocation refers to.
+pub fn (w Ref[Encoder]) reloc(k SectionKind, idx RelElemIdx) {
+	w.sync(syncUseReloc)
+	w.len(w.rawReloc(k, idx))
+}
+
+// Code encodes and writes a Code value into the element bitstream.
+pub fn (w Ref[Encoder]) code(c Code) {
+	w.sync(c.marker())
+	w.len(c.value())
+}
+
+// String encodes and writes a string value into the element
+// bitstream.
+//
+// Internally, strings are deduplicated by adding them to the strings
+// section (if not already present), and then writing a relocation
+// into the element bitstream.
+pub fn (w Ref[Encoder]) string(s string) {
+	w.stringRef(w.p.stringIdx(s))
+}
+
+// StringRef writes a reference to the given index, which must be a
+// previously encoded string value.
+pub fn (w Ref[Encoder]) stringRef(idx RelElemIdx) {
+	w.sync(syncString)
+	w.reloc(sectionString, idx)
+}
+
+// Strings encodes and writes a variable-length slice of strings into
+// the element bitstream.
+pub fn (w Ref[Encoder]) strings(ss []string) {
+	w.len(len(ss))
+	for _, s := range ss {
+		w.string(s)
+	}
+}
+
+// Value encodes and writes a constant.Value into the element
+// bitstream.
+pub fn (w Ref[Encoder]) value(val constant.Value) {
+	w.sync(syncValue)
+	if w.bool(val.kind() == constant.complex) {
+		w.scalar(constant.real(val))
+		w.scalar(constant.imag(val))
+	} else {
+		w.scalar(val)
+	}
+}
+
+fn (w Ref[Encoder]) scalar(val constant.Value) {
+	switch v := constant.val(val).(type) {
+	default:
+		panicf("unhandled %v (%v)", val, val.kind())
+	case bool:
+		w.code(valBool)
+		w.bool(v)
+	case string:
+		w.code(valString)
+		w.string(v)
+	case int64:
+		w.code(valInt64)
+		w.int64(v)
+	case Ref[big.Int]:
+		w.code(valBigInt)
+		w.bigInt(v)
+	case Ref[big.Rat]:
+		w.code(valBigRat)
+		w.bigInt(v.num())
+		w.bigInt(v.denom())
+	case Ref[big.Float]:
+		w.code(valBigFloat)
+		w.bigFloat(v)
+	}
+}
+
+fn (w Ref[Encoder]) bigInt(v Ref[big.Int]) {
+	b := v.bytes()
+	w.string(string(b)) // TODO: More efficient encoding.
+	w.bool(v.sign() < 0)
+}
+
+fn (w Ref[Encoder]) bigFloat(v Ref[big.Float]) {
+	b := v.append(nil, 'p', -1)
+	w.string(string(b)) // TODO: More efficient encoding.
+}
+
+// Version reports the version of the bitstream.
+pub fn (w Ref[Encoder]) version() Version { return w.p.version }
