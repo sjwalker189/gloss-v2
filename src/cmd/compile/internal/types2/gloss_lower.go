@@ -18,6 +18,7 @@ import (
 
 // lowerGloss lowers the Gloss constructs of the checked package files.
 func (check *Checker) lowerGloss(files []*syntax.File) {
+	check.refCopyWarnings()
 	check.lowerConstructs(files)
 	check.lowerSpecializedCalls(files)
 	check.lowerRefs()

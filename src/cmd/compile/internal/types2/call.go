@@ -170,6 +170,19 @@ func (check *Checker) instantiateSignature(pos syntax.Pos, expr syntax.Expr, typ
 }
 
 func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
+	if check.gloss() {
+		// Note the arguments that are Ref(...) calls (refCopyWarnings).
+		for _, a := range call.ArgList {
+			if ac, ok := syntax.Unparen(a).(*syntax.CallExpr); ok && len(ac.ArgList) == 1 {
+				if n, ok := ac.Fun.(*syntax.Name); ok && n.Value == "Ref" {
+					if check.refArg == nil {
+						check.refArg = make(map[*syntax.CallExpr]bool)
+					}
+					check.refArg[ac] = true
+				}
+			}
+		}
+	}
 	hint := check.callHint
 	check.callHint = nil
 	if check.isEchoCall(call) {

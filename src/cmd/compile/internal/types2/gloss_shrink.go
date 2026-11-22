@@ -202,6 +202,15 @@ func (check *Checker) refCall(x *operand, call *syntax.CallExpr, targ syntax.Exp
 	if T == nil {
 		T = x.typ()
 	}
+	if n, ok := syntax.Unparen(call.ArgList[0]).(*syntax.Name); ok && check.refArg[call] {
+		// f(Ref(x)) of a local x passes a copy: remember it, to warn if
+		// x is used afterwards (refCopyWarnings).
+		if _, obj := check.lookupScope(n.Value); obj != nil {
+			if v, ok := obj.(*Var); ok && v.parent != nil && v.parent != check.pkg.scope && v.parent != Universe {
+				check.refCopies = append(check.refCopies, refCopy{call, v})
+			}
+		}
+	}
 	if check.refs == nil {
 		check.refs = make(map[*syntax.CallExpr]Type)
 	}
@@ -492,4 +501,43 @@ func (check *Checker) sharedPlace(e syntax.Expr) bool {
 		}
 	}
 	return false
+}
+
+// A refCopy is a Ref(x) of a local variable x.
+type refCopy struct {
+	call *syntax.CallExpr
+	v    *Var
+}
+
+// refCopyWarnings warns about each f(Ref(x)) of a local x that is used
+// later in its function: the Ref holds a copy, so what f writes through
+// it doesn't change x (as Go's f(&x) would). Make the Ref first (r :=
+// Ref(T())), pass it, and use r instead of x.
+func (check *Checker) refCopyWarnings() {
+	if len(check.refCopies) == 0 || check.Uses == nil || check.conf.GlossWarn == nil {
+		check.refCopies = nil
+		return
+	}
+	vars := make(map[*Var][]syntax.Pos)
+	for _, c := range check.refCopies {
+		vars[c.v] = nil
+	}
+	for n, obj := range check.Uses {
+		if v, ok := obj.(*Var); ok {
+			if _, want := vars[v]; want {
+				vars[v] = append(vars[v], n.Pos())
+			}
+		}
+	}
+	for _, c := range check.refCopies {
+		end := syntax.EndPos(c.call)
+		for _, pos := range vars[c.v] {
+			if pos.Base() == end.Base() && (pos.Line() > end.Line() || pos.Line() == end.Line() && pos.Col() > end.Col()) {
+				check.glossWarn(c.call, "Ref(%s) passes a copy of %s, which is used afterwards: what the call writes through the Ref won't change %s (make the Ref first, r := Ref(...), pass r, and use r instead of %s)", c.v.name, c.v.name, c.v.name, c.v.name)
+				break
+			}
+		}
+	}
+	check.refCopies = nil
+	check.refArg = nil
 }

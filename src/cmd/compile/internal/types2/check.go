@@ -129,6 +129,8 @@ type Checker struct {
 	ifLets          []ifLetStmt                // Gloss: checked if let statements, for lowering
 	refs            map[*syntax.CallExpr]Type  // Gloss: Ref(v) calls and the type of v
 	zeros           map[*syntax.CallExpr]Type  // Gloss: T() of type parameters T
+	refCopies       []refCopy                  // Gloss: f(Ref(x)) of local variables x
+	refArg          map[*syntax.CallExpr]bool  // Gloss: Ref(...) calls that are call arguments
 	refCalls        map[*syntax.CallExpr]Type  // Gloss: r.Get() and r.Set(v) calls and the type of *r
 	calling         *syntax.CallExpr           // Gloss: the call whose function is being checked
 	refStars        map[*syntax.Operation]bool // Gloss: *T receiver types written as Ref[T]
