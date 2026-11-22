@@ -152,6 +152,7 @@ Ports go bottom up, each wave using only the ones before it.
 | `sync` | done: the types are Go's (aliases through `gloss/sys`): they rest on the runtime; `onceFunc`, `onceValue`, `onceValues` |
 | `io` | done: as Go's; the errors (`eof`, ...) are Go's values through `gloss/sys`, so Go's readers and Gloss code agree; unexported types that share an exported constructor's name are `...Impl`; embedded fields are named |
 | `encoding`, `encoding/hex`, `encoding/base64`, `encoding/base32`, `encoding/binary` | done: as Go's; identical on differential tests; `binary.nativeEndian` forwards to the machine's order (a constant from `gloss/sys`); no complex numbers; `binary.read`/`write` use Go's `reflect` for now |
+| `hash/maphash` | done: runtime-backed (the runtime's hash function): types and functions through `gloss/sys` |
 | `hash`, `hash/fnv`, `hash/adler32`, `hash/crc32`, `hash/crc64` | done: as Go's; identical sums; `crc32` uses the machine's CRC instructions through `gloss/sys` where Go does (1.0x Go) |
 
 `glosstool port` picks Go's portable files, as for `mips64le` (a
