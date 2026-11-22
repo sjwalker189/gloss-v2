@@ -1,0 +1,586 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"io"
+	"log"
+	"net"
+	"net/http/internal/http2"
+	"time"
+
+	_ "unsafe" // for go:linkname
+)
+
+// net/http supports HTTP/2 by default, but this support is removed when
+// the nethttpomithttp2 build tag is set.
+//
+// HTTP/2 support is provided by the net/http/internal/http2 package.
+//
+// This file (http2.go) connects net/http to the http2 package.
+// Since http imports http2, to avoid an import cycle we need to
+// translate http package types (e.g., Request) into the equivalent
+// http2 package types (e.g., http2.ClientRequest).
+//
+// The golang.org/x/net/http2 package is the original source of truth for
+// the HTTP/2 implementation. At this time, users may still import that
+// package and register its implementation on a net/http Transport or Server.
+// However, the x/net package is no longer synchronized with std.
+
+fn init() {
+	// NoBody and LocalAddrContextKey need to have the same value
+	// in the http and http2 packages.
+	//
+	// We can't define these values in net/http/internal,
+	// because their concrete types are part of the net/http API and
+	// moving them causes API checker failures.
+	// Override the http2 package versions at init time instead.
+	http2.localAddrContextKey = localAddrContextKey
+	http2.noBody = noBody
+}
+
+type Http2Server = http2.Server
+type Http2Transport = http2.Transport
+
+fn (s Ref[Server]) configureHTTP2() {
+	h2srv := Ref(http2.Server())
+
+	// Historically, we've configured the HTTP/2 idle timeout in this fashion:
+	// Set once at configuration time.
+	if s.IdleTimeout != 0 {
+		s.h2IdleTimeout = s.IdleTimeout
+	} else {
+		s.h2IdleTimeout = s.readTimeout
+	}
+
+	if s.TLSConfig == nil {
+		s.TLSConfig = Ref(tls.Config())
+	}
+	s.nextProtoErr = h2srv.configure(Http2ServerConfig(s), s.TLSConfig)
+	if s.nextProtoErr != nil {
+		return
+	}
+
+	s.registerOnShutdown(h2srv.gracefulShutdown)
+
+	if s.TLSNextProto == nil {
+		s.TLSNextProto = make(map[string]fn(Ref[Server], Ref[tls.Conn], Handler))
+	}
+	// Historically, the presence of a TLSNextProto["h2"] key has been the signal to
+	// enable/disable HTTP/2 support. Set a value in the map, but we'll never use it.
+	s.TLSNextProto["h2"] = fn(hs Ref[Server], c Ref[tls.Conn], h Handler) {
+		c.close()
+	}
+
+	s.h2 = h2srv
+}
+
+fn (s Ref[Server]) setHTTP2Config(conf Http2ExternalServerConfig) {
+	if s.h2Config != nil {
+		panic("http: HTTP/2 Server already registered")
+	}
+	s.h2Config = conf
+	s.h2Config.serveConnFunc(s.serveHTTP2Conn)
+	s.configureHTTP2()
+}
+
+fn (s Ref[Server]) serveHTTP2Conn(ctx context.Context, nc net.Conn, h Handler, sawClientPreface bool, upgradeReq Ref[Request], settings []byte) {
+	s.setupHTTP2_ServeTLS()
+	var serverUpgradeReq Ref[http2.ServerRequest]
+	if upgradeReq != nil {
+		serverUpgradeReq = http2ServerRequestFromRequest(upgradeReq)
+	}
+	nc.setReadDeadline(time.Time())
+	nc.setWriteDeadline(time.Time())
+	s.h2.serveConn(nc, Ref(http2.ServeConnOpts(
+		context:          ctx,
+		handler:          Http2Handler(h),
+		baseConfig:       Http2ServerConfig(s),
+		sawClientPreface: sawClientPreface,
+		upgradeRequest:   serverUpgradeReq,
+		settings:         settings,
+	)))
+}
+
+fn http2ServerRequestFromRequest(req Ref[Request]) Ref[http2.ServerRequest] {
+	return Ref(http2.ServerRequest(
+		context:       req.context(),
+		proto:         req.proto,
+		protoMajor:    req.protoMajor,
+		protoMinor:    req.protoMinor,
+		method:        req.method,
+		url:           req.URL,
+		header:        http2.Header(req.header),
+		trailer:       http2.Header(req.trailer),
+		body:          req.body,
+		host:          req.host,
+		contentLength: req.contentLength,
+		remoteAddr:    req.remoteAddr,
+		requestURI:    req.requestURI,
+		tls:           req.TLS,
+		multipartForm: req.multipartForm,
+	))
+}
+
+type Http2Handler struct {
+	h Handler
+}
+
+pub fn (h Http2Handler) serveHTTP(w Ref[http2.ResponseWriter], req Ref[http2.ServerRequest]) {
+	h.h.serveHTTP(Http2ResponseWriter(w), Ref(Request(
+		ctx:           req.context,
+		proto:         "HTTP/2.0",
+		protoMajor:    2,
+		protoMinor:    0,
+		method:        req.method,
+		URL:           req.url,
+		header:        Header(req.header),
+		requestURI:    req.requestURI,
+		trailer:       Header(req.trailer),
+		body:          req.body,
+		host:          req.host,
+		contentLength: req.contentLength,
+		remoteAddr:    req.remoteAddr,
+		TLS:           req.tls,
+		multipartForm: req.multipartForm,
+	)))
+}
+
+type Http2ResponseWriter struct {
+	pub responseWriter Ref[http2.ResponseWriter]
+}
+
+pub fn (r Http2ResponseWriter) setReadDeadline(a0 time.Time) error { return r.responseWriter.setReadDeadline(a0) }
+
+pub fn (r Http2ResponseWriter) setWriteDeadline(a0 time.Time) error { return r.responseWriter.setWriteDeadline(a0) }
+
+pub fn (r Http2ResponseWriter) enableFullDuplex() error { return r.responseWriter.enableFullDuplex() }
+
+pub fn (r Http2ResponseWriter) closeNotify() <-chan bool { return r.responseWriter.closeNotify() }
+
+pub fn (r Http2ResponseWriter) writeHeader(a0 int) { r.responseWriter.writeHeader(a0) }
+
+pub fn (r Http2ResponseWriter) write(a0 []byte) (int, error) { return r.responseWriter.write(a0) }
+
+pub fn (r Http2ResponseWriter) writeString(a0 string) (int, error) { return r.responseWriter.writeString(a0) }
+
+// Optional http.ResponseWriter interfaces implemented.
+var (
+	_ CloseNotifier   = Http2ResponseWriter()
+	_ Flusher         = Http2ResponseWriter()
+	_ io.StringWriter = Http2ResponseWriter()
+)
+
+pub fn (w Http2ResponseWriter) flush()            { w.responseWriter.flushError() }
+pub fn (w Http2ResponseWriter) flushError() error { return w.responseWriter.flushError() }
+
+pub fn (w Http2ResponseWriter) header() Header { return Header(w.responseWriter.header()) }
+
+pub fn (w Http2ResponseWriter) push(target string, opts Ref[PushOptions]) error {
+	var (
+		method string
+		header http2.Header
+	)
+	if opts != nil {
+		method = opts.method
+		header = http2.Header(opts.header)
+	}
+	err := w.responseWriter.push(target, method, header)
+	if err == http2.errNotSupported {
+		err = errNotSupported
+	}
+	return err
+}
+
+type Http2ServerConfig struct {
+	s Ref[Server]
+}
+
+pub fn (s Http2ServerConfig) maxHeaderBytes() int      { return s.s.MaxHeaderBytes }
+pub fn (s Http2ServerConfig) maxHeaderValueCount() int { return s.s.maxHeaderValueCount() }
+pub fn (s Http2ServerConfig) connState(c net.Conn, st http2.ConnState) {
+	if s.s.connState != nil {
+		s.s.connState(c, ConnState(st))
+	}
+}
+pub fn (s Http2ServerConfig) doKeepAlives() bool             { return s.s.doKeepAlives() }
+pub fn (s Http2ServerConfig) writeTimeout() time.Duration    { return s.s.writeTimeout }
+pub fn (s Http2ServerConfig) sendPingTimeout() time.Duration { return s.s.readTimeout }
+pub fn (s Http2ServerConfig) errorLog() Ref[log.Logger]          { return s.s.errorLog }
+pub fn (s Http2ServerConfig) readTimeout() time.Duration     { return s.s.readTimeout }
+pub fn (s Http2ServerConfig) disableClientPriority() bool    { return s.s.disableClientPriority }
+
+pub fn (s Http2ServerConfig) idleTimeout() time.Duration {
+	if s.s.h2Config != nil {
+		return s.s.h2Config.idleTimeout()
+	}
+	return s.s.h2IdleTimeout
+}
+
+pub fn (s Http2ServerConfig) HTTP2Config() http2.Config {
+	return mergeHTTP2Config(s.s.HTTP2, s.s.h2Config)
+}
+
+// http2ExternalServerConfig is an HTTP/2 configuration provided by x/net/http2.
+//
+// When a x/net/http2.Server wraps a net/http.Server, we need to support the user
+// setting configuration settings on the x/net Server:
+//
+//	s1 := &http.Server{}
+//	s2 := &http2.Server{}
+//	http2.ConfigureServer(s1, s2)
+//
+//	// This setting needs to affect s1:
+//	s2.MaxReadFrameSize = 10000
+//
+// We handle this by having http2.ConfigureServer pass us an http2ExternalServerConfig
+// (see http.Server.Serve) which we can use to query the current state of the http2.Server.
+type Http2ExternalServerConfig interface {
+	// Various configuration settings:
+	pub HTTP2Config() HTTP2Config
+	pub idleTimeout() time.Duration
+
+	// ServeConnFunc provides a function to the x/net/http2.Server which it
+	// can use to serve a new connection.
+	pub serveConnFunc(fn(ctx context.Context, nc net.Conn, h Handler, sawClientPreface bool, upgradeReq Ref[Request], settings []byte))
+}
+
+// http2ExternalTransportConfig is an HTTP/2 configuration provided by x/net/http2.
+//
+// When a x/net/http2.Transport wraps a net/http.Transport, we need to support the user
+// setting configuration settings on the x/net Transport:
+//
+//	tr1 := &http.Transport{}
+//	tr2 := http2.ConfigureTransports(t1)
+//
+//	// This setting needs to affect tr1:
+//	tr2.MaxHeaderListSize = 10000
+//
+// We handle this by having http2.ConfigureTransports pass us an http2ExternalTransportConfig,
+// which we can use to query the current state of the http2.Transport.
+type Http2ExternalTransportConfig interface {
+	// Various configuration settings:
+	pub HTTP2Config() HTTP2Config
+	pub disableCompression() bool
+	pub maxHeaderListSize() int64
+	pub idleConnTimeout() time.Duration
+
+	// ConnFromContext is used to pass a net.Conn to Transport.NewClientConn
+	// via a context value. See Transport.http2NewClientConnFromContext.
+	pub connFromContext(context.Context) net.Conn
+
+	// DialFromContext is used to dial new connections, overriding Transport.DialContext etc.
+	// This is used when the user calls x/net/http2.Transport.RoundTrip directly,
+	// in which case the historical behavior is to use the http2.Transport's dial functions.
+	pub dialFromContext(ctx context.Context, network, addr string) (net.Conn, error)
+
+	// ExternalRoundTrip reports whether Transport.RoundTrip should call the
+	// external transport's RoundTrip. This is used when x/net/http2.Transport.ConnPool
+	// is set, in which case the user-provided ClientConnPool has taken responsibility
+	// for picking a connection to use.
+	pub externalRoundTrip() bool
+
+	// RoundTrip performs a round trip.
+	// It should only be used when ExternalRoundTrip requests it.
+	pub roundTrip(Ref[Request]) (Ref[Response], error)
+
+	// Registered is called to report successful registration of the config.
+	pub registered(Ref[Transport])
+}
+
+fn (t Ref[Transport]) configureHTTP2(protocols Protocols) {
+	if t.TLSClientConfig == nil {
+		t.TLSClientConfig = Ref(tls.Config())
+	}
+	if t.HTTP2 == nil {
+		t.HTTP2 = Ref(HTTP2Config())
+	}
+	t2 := http2.newTransport(TransportConfig(t))
+	t.h2Transport = t2
+
+	t.registerProtocolImpl("https", Http2RoundTripper(t2, true))
+	if t.TLSNextProto == nil {
+		t.TLSNextProto = make(map[string]fn(authority string, c Ref[tls.Conn]) RoundTripper)
+	}
+	// Historically, the presence of a TLSNextProto["h2"] key has been the signal to
+	// enable/disable HTTP/2 support. Set a value in the map, but we'll never use it.
+	t.TLSNextProto["h2"] = fn(authority string, c Ref[tls.Conn]) RoundTripper {
+		return Http2ErringRoundTripper(
+			errors.new("unexpected use of stub RoundTripper"),
+		)
+	}
+
+	// Server.ServeTLS clones the tls.Config before modifying it.
+	// Transport doesn't. We may want to make the two consistent some day.
+	//
+	// http2configureTransport will have already set NextProtos, but adjust it again
+	// here to remove HTTP/1.1 if the user has disabled it.
+	t.TLSClientConfig.nextProtos = adjustNextProtos(t.TLSClientConfig.nextProtos, protocols)
+}
+
+type Http2ErringRoundTripper struct{ err error }
+
+pub fn (rt Http2ErringRoundTripper) roundTripErr() error                   { return rt.err }
+pub fn (rt Http2ErringRoundTripper) roundTrip(Ref[Request]) (Ref[Response], error) { return nil, rt.err }
+
+fn http2RoundTrip(req Ref[Request], rt fn(Ref[http2.ClientRequest]) (Ref[http2.ClientResponse], error)) (Ref[Response], error) {
+	resp := Ref(Response())
+	cresp, err := rt(Ref(http2.ClientRequest(
+		context:       req.context(),
+		method:        req.method,
+		url:           req.URL,
+		header:        http2.Header(req.header),
+		trailer:       http2.Header(req.trailer),
+		body:          req.body,
+		host:          req.host,
+		getBody:       req.getBody,
+		contentLength: req.contentLength,
+		cancel:        req.cancel,
+		close:         req.close,
+		resTrailer:    (cast(Ref[http2.Header])(&resp.trailer)),
+	)))
+	if err != nil {
+		return nil, err
+	}
+	resp.status = cresp.status + " " + statusText(cresp.statusCode)
+	resp.statusCode = cresp.statusCode
+	resp.proto = "HTTP/2.0"
+	resp.protoMajor = 2
+	resp.protoMinor = 0
+	resp.contentLength = cresp.contentLength
+	resp.uncompressed = cresp.uncompressed
+	resp.header = Header(cresp.header)
+	resp.trailer = Header(cresp.trailer)
+	resp.body = cresp.body
+	resp.TLS = cresp.tls
+	resp.request = req
+	return resp, nil
+}
+
+// http2AddConn adds nc to the HTTP/2 connection pool.
+fn (t Ref[Transport]) http2AddConn(scheme, authority string, nc net.Conn) (RoundTripper, error) {
+	if t.h2Transport == nil {
+		return nil, errors.errUnsupported
+	}
+	err := t.h2Transport.addConn(scheme, authority, nc)
+	if err != nil {
+		return nil, err
+	}
+	return Http2RoundTripper(t.h2Transport, false), nil
+}
+
+// http2NewClientConn creates an HTTP/2 genericClientConn (used to implement ClientConn) from nc.
+// The connection is not added to the HTTP/2 connection pool.
+fn (t Ref[Transport]) http2NewClientConn(nc net.Conn, internalStateHook fn()) (GenericClientConn, error) {
+	if t.h2Transport == nil {
+		return nil, errors.errUnsupported
+	}
+	cc, err := t.h2Transport.newClientConn(nc, internalStateHook)
+	if err != nil {
+		return nil, err
+	}
+	return Http2ClientConn(cc), nil
+}
+
+// http2NewClientConnFromContext creates a *ClientConn from a net.Conn.
+//
+// Transport.NewClientConn takes an address and dials a new net.Conn.
+// We don't currently provide a simple way for the user to provide a net.Conn and get a
+// *ClientConn out of it (although we do let the user provide their own Transport.DialContext,
+// which can be used to effectively do this).
+//
+// x/net/http2.Transport.NewClientConn, in contrast, requires the user to provide a net.Conn.
+// To support implementing the x/net/http2 NewClientConn in terms of a net/http.Transport,
+// we permit x/net/http2 to pass us a net.Conn via a context key.
+//
+// http2NewClientConnFromContext handles extracting the net.Conn from the Context
+// (when present) and creating a *ClientConn from it.
+fn (t Ref[Transport]) http2NewClientConnFromContext(ctx context.Context) (Ref[ClientConn], error) {
+	if t.h2Config == nil {
+		return nil, errors.errUnsupported
+	}
+	nc := t.h2Config.connFromContext(ctx)
+	if nc == nil {
+		return nil, errors.errUnsupported
+	}
+	if t.h2Transport == nil {
+		return nil, errors.new("http: Transport does not support HTTP/2")
+	}
+	cc := Ref(ClientConn())
+	gc, err := t.http2NewClientConn(nc, cc.maybeRunStateHook)
+	if err != nil {
+		return nil, err
+	}
+	cc.stateHookMu.lock()
+	defer cc.stateHookMu.unlock()
+	cc.cc = gc
+	cc.lastAvailable = gc.available()
+	return cc, nil
+}
+
+// http2ExternalDial creates a new HTTP/2 connection,
+// using the x/net/http2.Transport's dial functions.
+//
+// This is used when the user has called x/net/http2.Transport.RoundTrip.
+// If the RoundTrip needs to create a new connection,
+// the historical behavior is for it to use the http2.Transport's DialTLS or DialTLSContext
+// functions, and not any dial functions on the http.Transport.
+fn (t Ref[Transport]) http2ExternalDial(ctx context.Context, cm ConnectMethod) (RoundTripper, error) {
+	if t.h2Config == nil {
+		return nil, errors.errUnsupported
+	}
+	nc, err := t.h2Config.dialFromContext(ctx, "tcp", cm.targetAddr)
+	if err != nil {
+		return nil, err
+	}
+	return t.http2AddConn(cm.targetScheme, cm.targetAddr, nc)
+}
+
+type Http2RoundTripper struct {
+	t                Ref[http2.Transport]
+	mapCachedConnErr bool
+}
+
+pub fn (rt Http2RoundTripper) roundTrip(req Ref[Request]) (Ref[Response], error) {
+	resp, err := http2RoundTrip(req, rt.t.roundTrip)
+	if err != nil {
+		if rt.mapCachedConnErr && http2isNoCachedConnError(err) {
+			err = errSkipAltProtocol
+		}
+		return nil, err
+	}
+	return resp, nil
+}
+
+type Http2ClientConn struct {
+	pub netHTTPClientConn http2.NetHTTPClientConn
+}
+
+pub fn (r Http2ClientConn) close() error { return r.netHTTPClientConn.close() }
+
+pub fn (r Http2ClientConn) err() error { return r.netHTTPClientConn.err() }
+
+pub fn (r Http2ClientConn) reserve() error { return r.netHTTPClientConn.reserve() }
+
+pub fn (r Http2ClientConn) release() { r.netHTTPClientConn.release() }
+
+pub fn (r Http2ClientConn) available() int { return r.netHTTPClientConn.available() }
+
+pub fn (r Http2ClientConn) inFlight() int { return r.netHTTPClientConn.inFlight() }
+
+pub fn (r Http2ClientConn) ping(a0 context.Context) error { return r.netHTTPClientConn.ping(a0) }
+
+pub fn (cc Http2ClientConn) roundTrip(req Ref[Request]) (Ref[Response], error) {
+	return http2RoundTrip(req, cc.netHTTPClientConn.roundTrip)
+}
+
+// transportConfig implements the http2.TransportConfig interface,
+// providing the net/http Transport's configuration to the HTTP/2 implementation.
+//
+// When an x/net/http2 Transport has provided a configuration (see http2ExternalTransportConfig),
+// the transportConfig merges the x/net/http2 and net/http Transport configurations.
+type TransportConfig struct {
+	t Ref[Transport]
+}
+
+pub fn (t TransportConfig) maxResponseHeaderBytes() int64        { return t.t.maxResponseHeaderBytes }
+pub fn (t TransportConfig) disableKeepAlives() bool              { return t.t.disableKeepAlives }
+pub fn (t TransportConfig) expectContinueTimeout() time.Duration { return t.t.expectContinueTimeout }
+pub fn (t TransportConfig) responseHeaderTimeout() time.Duration { return t.t.responseHeaderTimeout }
+
+pub fn (t TransportConfig) maxHeaderListSize() int64 {
+	if t.t.h2Config != nil {
+		return t.t.h2Config.maxHeaderListSize()
+	}
+	return 0
+}
+
+pub fn (t TransportConfig) disableCompression() bool {
+	if t.t.h2Config != nil && t.t.h2Config.disableCompression() {
+		return true
+	}
+	return t.t.disableCompression
+}
+
+pub fn (t TransportConfig) idleConnTimeout() time.Duration {
+	// Unlike most config settings, historically IdleConnTimeout prefers the
+	// http2.Transport's setting over the http.Transport.
+	if t.t.h2Config != nil {
+		if timeout := t.t.h2Config.idleConnTimeout(); timeout != 0 {
+			return timeout
+		}
+	}
+	return t.t.idleConnTimeout
+}
+
+type Http2Configer interface {
+	pub HTTP2Config() HTTP2Config
+}
+
+fn mergeHTTP2Config(c1 Ref[HTTP2Config], confer Http2Configer) http2.Config {
+	if c1 == nil && confer == nil {
+		return http2.Config()
+	}
+	var c http2.Config
+	if c1 != nil {
+		c = (cast(http2.Config)(c1.get()))
+	}
+	var c2 HTTP2Config
+	if confer != nil {
+		c2 = confer.HTTP2Config()
+	}
+	if c.maxConcurrentStreams == 0 {
+		c.maxConcurrentStreams = c2.maxConcurrentStreams
+	}
+	if c2.strictMaxConcurrentRequests {
+		c.strictMaxConcurrentRequests = true
+	}
+	if c.maxDecoderHeaderTableSize == 0 {
+		c.maxDecoderHeaderTableSize = c2.maxDecoderHeaderTableSize
+	}
+	if c.maxEncoderHeaderTableSize == 0 {
+		c.maxEncoderHeaderTableSize = c2.maxEncoderHeaderTableSize
+	}
+	if c.maxReadFrameSize == 0 {
+		c.maxReadFrameSize = c2.maxReadFrameSize
+	}
+	if c.maxReceiveBufferPerConnection == 0 {
+		c.maxReceiveBufferPerConnection = c2.maxReceiveBufferPerConnection
+	}
+	if c.maxReceiveBufferPerStream == 0 {
+		c.maxReceiveBufferPerStream = c2.maxReceiveBufferPerStream
+	}
+	if c.sendPingTimeout == 0 {
+		c.sendPingTimeout = c2.sendPingTimeout
+	}
+	if c.pingTimeout == 0 {
+		c.pingTimeout = c2.pingTimeout
+	}
+	if c.writeByteTimeout == 0 {
+		c.writeByteTimeout = c2.writeByteTimeout
+	}
+	if c2.permitProhibitedCipherSuites {
+		c.permitProhibitedCipherSuites = true
+	}
+	if c.countError == nil {
+		c.countError = c2.countError
+	}
+	return c
+}
+
+pub fn (t TransportConfig) HTTP2Config() http2.Config {
+	return mergeHTTP2Config(t.t.HTTP2, t.t.h2Config)
+}
+
+// transportFromH1Transport provides a way for HTTP/2 tests to extract
+// the http2.Transport from an http.Transport.
+//
+fn transportFromH1Transport(t Ref[Transport]) any {
+	t.nextProtoOnce.do(t.onceSetNextProtoDefaults)
+	return t.h2Transport
+}

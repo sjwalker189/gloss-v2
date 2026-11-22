@@ -1,0 +1,1160 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import "gloss/sys"
+
+import (
+	"bufio"
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"math"
+	"net/http/httptrace"
+	"net/http/internal"
+	"net/http/internal/ascii"
+	"net/textproto"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/net/http/httpguts"
+)
+
+// ErrLineTooLong is returned when reading request or response bodies
+// with malformed chunked encoding.
+pub var errLineTooLong = internal.errLineTooLong
+
+type ErrorReader struct {
+	err error
+}
+
+pub fn (r ErrorReader) read(p []byte) (n int, err error) {
+	return 0, r.err
+}
+
+type ByteReader struct {
+	b    byte
+	done bool
+}
+
+pub fn (br Ref[ByteReader]) read(p []byte) (n int, err error) {
+	if br.done {
+		return 0, io.eof
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	br.done = true
+	p[0] = br.b
+	return 1, io.eof
+}
+
+// transferWriter inspects the fields of a user-supplied Request or Response,
+// sanitizes them without changing the user object and provides methods for
+// writing the respective header, body and trailer in wire format.
+type TransferWriter struct {
+	pub method           string
+	pub body             io.Reader
+	pub bodyCloser       io.Closer
+	pub responseToHEAD   bool
+	pub contentLength    int64 // -1 means unknown, 0 means exactly none
+	pub close            bool
+	pub transferEncoding []string
+	pub header           Header
+	pub trailer          Header
+	pub isResponse       bool
+	bodyReadError    error // any non-EOF error from reading Body
+
+	pub flushHeaders bool            // flush headers to network before body
+	pub byteReadCh   chan ReadResult // non-nil if probeRequestBody called
+}
+
+fn newTransferWriter(r any) (t Ref[TransferWriter], err error) {
+	t = Ref(TransferWriter())
+
+	// Extract relevant fields
+	atLeastHTTP11 := false
+	switch rr := r.(type) {
+	case Ref[Request]:
+		if rr.contentLength != 0 && rr.body == nil {
+			return nil, fmt.errorf("http: Request.ContentLength=%d with nil Body", rr.contentLength)
+		}
+		t.method = valueOrDefault(rr.method, "GET")
+		t.close = rr.close
+		t.transferEncoding = rr.transferEncoding
+		t.header = rr.header
+		t.trailer = rr.trailer
+		t.body = rr.body
+		t.bodyCloser = rr.body
+		t.contentLength = rr.outgoingLength()
+		if t.contentLength < 0 && len(t.transferEncoding) == 0 && t.shouldSendChunkedRequestBody() {
+			t.transferEncoding = ["chunked"]
+		}
+		// If there's a body, conservatively flush the headers
+		// to any bufio.Writer we're writing to, just in case
+		// the server needs the headers early, before we copy
+		// the body and possibly block. We make an exception
+		// for the common standard library in-memory types,
+		// though, to avoid unnecessary TCP packets on the
+		// wire. (Issue 22088.)
+		if t.contentLength != 0 && !isKnownInMemoryReader(t.body) {
+			t.flushHeaders = true
+		}
+
+		atLeastHTTP11 = true // Transport requests are always 1.1 or 2.0
+	case Ref[Response]:
+		t.isResponse = true
+		if rr.request != nil {
+			t.method = rr.request.method
+		}
+		t.body = rr.body
+		t.bodyCloser = rr.body
+		t.contentLength = rr.contentLength
+		t.close = rr.close
+		t.transferEncoding = rr.transferEncoding
+		t.header = rr.header
+		t.trailer = rr.trailer
+		atLeastHTTP11 = rr.protoAtLeast(1, 1)
+		t.responseToHEAD = noResponseBodyExpected(t.method)
+	}
+
+	// Sanitize Body,ContentLength,TransferEncoding
+	if t.responseToHEAD {
+		t.body = nil
+		if chunked(t.transferEncoding) {
+			t.contentLength = -1
+		}
+	} else {
+		if !atLeastHTTP11 || t.body == nil {
+			t.transferEncoding = nil
+		}
+		if chunked(t.transferEncoding) {
+			t.contentLength = -1
+		} else if t.body == nil { // no chunking, no body
+			t.contentLength = 0
+		}
+	}
+
+	// Sanitize Trailer
+	if !chunked(t.transferEncoding) {
+		t.trailer = nil
+	}
+
+	// Validate Trailer names and values. The names are later written
+	// unmodified on the "Trailer:" line of the header, so invalid bytes
+	// (in particular CR and LF) would permit header injection. (Issue 78775.)
+	if err := validateHeaders(t.trailer); err != "" {
+		return nil, fmt.errorf("net/http: invalid trailer %s", err)
+	}
+
+	return t, nil
+}
+
+// shouldSendChunkedRequestBody reports whether we should try to send a
+// chunked request body to the server. In particular, the case we really
+// want to prevent is sending a GET or other typically-bodyless request to a
+// server with a chunked body when the body has zero bytes, since GETs with
+// bodies (while acceptable according to specs), even zero-byte chunked
+// bodies, are approximately never seen in the wild and confuse most
+// servers. See Issue 18257, as one example.
+//
+// The only reason we'd send such a request is if the user set the Body to a
+// non-nil value (say, io.NopCloser(bytes.NewReader(nil))) and didn't
+// set ContentLength, or NewRequest set it to -1 (unknown), so then we assume
+// there's bytes to send.
+//
+// This code tries to read a byte from the Request.Body in such cases to see
+// whether the body actually has content (super rare) or is actually just
+// a non-nil content-less ReadCloser (the more common case). In that more
+// common case, we act as if their Body were nil instead, and don't send
+// a body.
+fn (t Ref[TransferWriter]) shouldSendChunkedRequestBody() bool {
+	// Note that t.ContentLength is the corrected content length
+	// from rr.outgoingLength, so 0 actually means zero, not unknown.
+	if t.contentLength >= 0 || t.body == nil { // redundant checks; caller did them
+		return false
+	}
+	if t.method == "CONNECT" {
+		return false
+	}
+	if requestMethodUsuallyLacksBody(t.method) {
+		// Only probe the Request.Body for GET/HEAD/DELETE/etc
+		// requests, because it's only those types of requests
+		// that confuse servers.
+		t.probeRequestBody() // adjusts t.Body, t.ContentLength
+		return t.body != nil
+	}
+	// For all other request types (PUT, POST, PATCH, or anything
+	// made-up we've never heard of), assume it's normal and the server
+	// can deal with a chunked request body. Maybe we'll adjust this
+	// later.
+	return true
+}
+
+// probeRequestBody reads a byte from t.Body to see whether it's empty
+// (returns io.EOF right away).
+//
+// But because we've had problems with this blocking users in the past
+// (issue 17480) when the body is a pipe (perhaps waiting on the response
+// headers before the pipe is fed data), we need to be careful and bound how
+// long we wait for it. This delay will only affect users if all the following
+// are true:
+//   - the request body blocks
+//   - the content length is not set (or set to -1)
+//   - the method doesn't usually have a body (GET, HEAD, DELETE, ...)
+//   - there is no transfer-encoding=chunked already set.
+//
+// In other words, this delay will not normally affect anybody, and there
+// are workarounds if it does.
+fn (t Ref[TransferWriter]) probeRequestBody() {
+	t.byteReadCh = make(chan ReadResult, 1)
+	go fn(body io.Reader) {
+		var buf [1]byte
+		var rres ReadResult
+		rres.n, rres.err = body.read(buf[:])
+		if rres.n == 1 {
+			rres.b = buf[0]
+		}
+		t.byteReadCh <- rres
+		close(t.byteReadCh)
+	}(t.body)
+	timer := time.newTimer(200 * time.millisecond)
+	select {
+	case rres := <-t.byteReadCh:
+		timer.stop()
+		if rres.n == 0 && rres.err == io.eof {
+			// It was empty.
+			t.body = nil
+			t.contentLength = 0
+		} else if rres.n == 1 {
+			if rres.err != nil {
+				t.body = io.multiReader(Ref(ByteReader(b: rres.b)), ErrorReader(rres.err))
+			} else {
+				t.body = io.multiReader(Ref(ByteReader(b: rres.b)), t.body)
+			}
+		} else if rres.err != nil {
+			t.body = ErrorReader(rres.err)
+		}
+	case <-timer.c:
+		// Too slow. Don't wait. Read it later, and keep
+		// assuming that this is ContentLength == -1
+		// (unknown), which means we'll send a
+		// "Transfer-Encoding: chunked" header.
+		t.body = io.multiReader(FinishAsyncByteRead(t), t.body)
+		// Request that Request.Write flush the headers to the
+		// network before writing the body, since our body may not
+		// become readable until it's seen the response headers.
+		t.flushHeaders = true
+	}
+}
+
+fn noResponseBodyExpected(requestMethod string) bool {
+	return requestMethod == "HEAD"
+}
+
+fn (t Ref[TransferWriter]) shouldSendContentLength() bool {
+	if chunked(t.transferEncoding) {
+		return false
+	}
+	if t.contentLength > 0 {
+		return true
+	}
+	if t.contentLength < 0 {
+		return false
+	}
+	// Many servers expect a Content-Length for these methods
+	if t.method == "POST" || t.method == "PUT" || t.method == "PATCH" {
+		return true
+	}
+	if t.contentLength == 0 && isIdentity(t.transferEncoding) {
+		if t.method == "GET" || t.method == "HEAD" {
+			return false
+		}
+		return true
+	}
+
+	return false
+}
+
+fn (t Ref[TransferWriter]) writeHeader(w io.Writer, trace Ref[httptrace.ClientTrace]) error {
+	if t.close && !hasToken(t.header.getImpl("Connection"), "close") {
+		if _, err := io.writeString(w, "Connection: close\r\n"); err != nil {
+			return err
+		}
+		if trace != nil && trace.wroteHeaderField != nil {
+			trace.wroteHeaderField("Connection", ["close"])
+		}
+	}
+
+	// Write Content-Length and/or Transfer-Encoding whose values are a
+	// function of the sanitized field triple (Body, ContentLength,
+	// TransferEncoding)
+	if t.shouldSendContentLength() {
+		if _, err := io.writeString(w, "Content-Length: "); err != nil {
+			return err
+		}
+		if _, err := io.writeString(w, strconv.formatInt(t.contentLength, 10)+"\r\n"); err != nil {
+			return err
+		}
+		if trace != nil && trace.wroteHeaderField != nil {
+			trace.wroteHeaderField("Content-Length", [strconv.formatInt(t.contentLength, 10)])
+		}
+	} else if chunked(t.transferEncoding) {
+		if _, err := io.writeString(w, "Transfer-Encoding: chunked\r\n"); err != nil {
+			return err
+		}
+		if trace != nil && trace.wroteHeaderField != nil {
+			trace.wroteHeaderField("Transfer-Encoding", ["chunked"])
+		}
+	}
+
+	// Write Trailer header
+	if t.trailer != nil {
+		keys := make([]string, 0, len(t.trailer))
+		for k := range t.trailer {
+			k = canonicalHeaderKey(k)
+			switch k {
+			case "Transfer-Encoding", "Trailer", "Content-Length":
+				return badStringError("invalid Trailer key", k)
+			}
+			keys = append(keys, k)
+		}
+		if len(keys) > 0 {
+			slices.sort(keys)
+			// TODO: could do better allocation-wise here, but trailers are rare,
+			// so being lazy for now.
+			if _, err := io.writeString(w, "Trailer: "+strings.join(keys, ",")+"\r\n"); err != nil {
+				return err
+			}
+			if trace != nil && trace.wroteHeaderField != nil {
+				trace.wroteHeaderField("Trailer", keys)
+			}
+		}
+	}
+
+	return nil
+}
+
+// always closes t.BodyCloser
+fn (t Ref[TransferWriter]) writeBody(w io.Writer) (err error) {
+	w_ := w
+	var ncopy int64
+	closed := false
+	defer fn() {
+		if closed || t.bodyCloser == nil {
+			return
+		}
+		if closeErr := t.bodyCloser.close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+
+	// Write body. We "unwrap" the body first if it was wrapped in a
+	// nopCloser or readTrackingBody. This is to ensure that we can take advantage of
+	// OS-level optimizations in the event that the body is an
+	// *os.File.
+	if !t.responseToHEAD && t.body != nil {
+		var body = t.unwrapBody()
+		if chunked(t.transferEncoding) {
+			if bw, ok := w_.(Ref[bufio.Writer]); ok && !t.isResponse {
+				w_ = Ref(internal.FlushAfterChunkWriter(writer: bw))
+			}
+			cw := internal.newChunkedWriter(w_)
+			_, err = t.doBodyCopy(cw, body)
+			if err == nil {
+				err = cw.close()
+			}
+		} else if t.contentLength == -1 {
+			dst := w_
+			if t.method == "CONNECT" {
+				dst = BufioFlushWriter(dst)
+			}
+			ncopy, err = t.doBodyCopy(dst, body)
+		} else {
+			ncopy, err = t.doBodyCopy(w_, io.limitReader(body, t.contentLength))
+			if err != nil {
+				return err
+			}
+			var nextra int64
+			nextra, err = t.doBodyCopy(io.discard, body)
+			ncopy += nextra
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if t.bodyCloser != nil {
+		closed = true
+		if err := t.bodyCloser.close(); err != nil {
+			return err
+		}
+	}
+
+	if !t.responseToHEAD && t.contentLength != -1 && t.contentLength != ncopy {
+		return fmt.errorf("http: ContentLength=%d with Body length %d",
+			t.contentLength, ncopy)
+	}
+
+	if !t.responseToHEAD && chunked(t.transferEncoding) {
+		// Write Trailer header
+		if t.trailer != nil {
+			if err := t.trailer.write(w_); err != nil {
+				return err
+			}
+		}
+		// Last chunk, empty trailer
+		_, err = io.writeString(w_, "\r\n")
+	}
+	return err
+}
+
+// doBodyCopy wraps a copy operation, with any resulting error also
+// being saved in bodyReadError.
+//
+// This function is only intended for use in writeBody.
+fn (t Ref[TransferWriter]) doBodyCopy(dst io.Writer, src io.Reader) (n int64, err error) {
+	buf := getCopyBuf()
+	defer putCopyBuf(buf)
+
+	n, err = io.copyBuffer(dst, src, buf)
+	if err != nil && err != io.eof {
+		t.bodyReadError = err
+	}
+	return
+}
+
+// unwrapBody unwraps the body's inner reader if it's a
+// nopCloser. This is to ensure that body writes sourced from local
+// files (*os.File types) are properly optimized.
+//
+// This function is only intended for use in writeBody.
+fn (t Ref[TransferWriter]) unwrapBody() io.Reader {
+	if r, ok := unwrapNopCloser(t.body); ok {
+		return r
+	}
+	if r, ok := t.body.(Ref[ReadTrackingBody]); ok {
+		r.didRead = true
+		return r.readCloser
+	}
+	return t.body
+}
+
+type TransferReader struct {
+	// Input
+	pub header        Header
+	pub statusCode    int
+	pub requestMethod string
+	pub protoMajor    int
+	pub protoMinor    int
+	// Output
+	pub body          io.ReadCloser
+	pub contentLength int64
+	pub chunked       bool
+	pub close         bool
+	pub trailer       Header
+}
+
+fn (t Ref[TransferReader]) protoAtLeast(m, n int) bool {
+	return t.protoMajor > m || (t.protoMajor == m && t.protoMinor >= n)
+}
+
+// bodyAllowedForStatus reports whether a given response status code
+// permits a body. See RFC 7230, section 3.3.
+fn bodyAllowedForStatus(status int) bool {
+	switch {
+	case status >= 100 && status <= 199:
+		return false
+	case status == 204:
+		return false
+	case status == 304:
+		return false
+	}
+	return true
+}
+
+var (
+	suppressedHeaders304    = ["Content-Type", "Content-Length", "Transfer-Encoding"]
+	suppressedHeadersNoBody = ["Content-Length", "Transfer-Encoding"]
+	excludedHeadersNoBody   = {"Content-Length": true, "Transfer-Encoding": true}
+)
+
+fn suppressedHeaders(status int) []string {
+	switch {
+	case status == 304:
+		// RFC 7232 section 4.1
+		return suppressedHeaders304
+	case !bodyAllowedForStatus(status):
+		return suppressedHeadersNoBody
+	}
+	return nil
+}
+
+// msg is *Request or *Response.
+fn readTransfer(msg any, r Ref[bufio.Reader], maxTrailerHeaders int64) (err error) {
+	t := Ref(TransferReader(requestMethod: "GET"))
+
+	// Unify input
+	isResponse := false
+	switch rr := msg.(type) {
+	case Ref[Response]:
+		t.header = rr.header
+		t.statusCode = rr.statusCode
+		t.protoMajor = rr.protoMajor
+		t.protoMinor = rr.protoMinor
+		t.close = shouldClose(t.protoMajor, t.protoMinor, t.header, true)
+		isResponse = true
+		if rr.request != nil {
+			t.requestMethod = rr.request.method
+		}
+	case Ref[Request]:
+		t.header = rr.header
+		t.requestMethod = rr.method
+		t.protoMajor = rr.protoMajor
+		t.protoMinor = rr.protoMinor
+		// Transfer semantics for Requests are exactly like those for
+		// Responses with status code 200, responding to a GET method
+		t.statusCode = 200
+		t.close = rr.close
+	default:
+		panic("unexpected type")
+	}
+
+	// Default to HTTP/1.1
+	if t.protoMajor == 0 && t.protoMinor == 0 {
+		t.protoMajor, t.protoMinor = 1, 1
+	}
+
+	// Transfer-Encoding: chunked, and overriding Content-Length.
+	if err := t.parseTransferEncoding(); err != nil {
+		return err
+	}
+
+	realLength, err := fixLength(isResponse, t.statusCode, t.requestMethod, t.header, t.chunked)
+	if err != nil {
+		return err
+	}
+	if isResponse && t.requestMethod == "HEAD" {
+		if n, err := parseContentLength(t.header["Content-Length"]); err != nil {
+			return err
+		} else {
+			t.contentLength = n
+		}
+	} else {
+		t.contentLength = realLength
+	}
+
+	// Trailer
+	t.trailer, err = fixTrailer(t.header, t.chunked)
+	if err != nil {
+		return err
+	}
+
+	// If there is no Content-Length or chunked Transfer-Encoding on a *Response
+	// and the status is not 1xx, 204 or 304, then the body is unbounded.
+	// See RFC 7230, section 3.3.
+	switch msg.(type) {
+	case Ref[Response]:
+		if realLength == -1 && !t.chunked && bodyAllowedForStatus(t.statusCode) {
+			// Unbounded body.
+			t.close = true
+		}
+	}
+
+	// Prepare body reader. ContentLength < 0 means chunked encoding
+	// or close connection when finished, since multipart is not supported yet
+	switch {
+	case t.chunked:
+		if isResponse && (noResponseBodyExpected(t.requestMethod) || !bodyAllowedForStatus(t.statusCode)) {
+			t.body = noBody
+		} else {
+			t.body = Ref(Body(src: internal.newChunkedReader(r), hdr: msg, r: r, closing: t.close, maxTrailerHeaders: maxTrailerHeaders))
+		}
+	case realLength == 0:
+		t.body = noBody
+	case realLength > 0:
+		t.body = Ref(Body(src: io.limitReader(r, realLength), closing: t.close))
+	default:
+		// realLength < 0, i.e. "Content-Length" not mentioned in header
+		if t.close {
+			// Close semantics (i.e. HTTP/1.0)
+			t.body = Ref(Body(src: r, closing: t.close))
+		} else {
+			// Persistent connection (i.e. HTTP/1.1)
+			t.body = noBody
+		}
+	}
+
+	// Unify output
+	switch rr := msg.(type) {
+	case Ref[Request]:
+		rr.body = t.body
+		rr.contentLength = t.contentLength
+		if t.chunked {
+			rr.transferEncoding = ["chunked"]
+		}
+		rr.close = t.close
+		rr.trailer = t.trailer
+	case Ref[Response]:
+		rr.body = t.body
+		rr.contentLength = t.contentLength
+		if t.chunked {
+			rr.transferEncoding = ["chunked"]
+		}
+		rr.close = t.close
+		rr.trailer = t.trailer
+	}
+
+	return nil
+}
+
+// Checks whether chunked is part of the encodings stack.
+fn chunked(te []string) bool { return len(te) > 0 && te[0] == "chunked" }
+
+// Checks whether the encoding is explicitly "identity".
+fn isIdentity(te []string) bool { return len(te) == 1 && te[0] == "identity" }
+
+// unsupportedTEError reports unsupported transfer-encodings.
+type UnsupportedTEError struct {
+	err string
+}
+
+pub fn (uste Ref[UnsupportedTEError]) error() string {
+	return uste.err
+}
+
+// isUnsupportedTEError checks if the error is of type
+// unsupportedTEError. It is usually invoked with a non-nil err.
+fn isUnsupportedTEError(err error) bool {
+	_, ok := err.(Ref[UnsupportedTEError])
+	return ok
+}
+
+// parseTransferEncoding sets t.Chunked based on the Transfer-Encoding header.
+fn (t Ref[TransferReader]) parseTransferEncoding() error {
+	raw, present := t.header["Transfer-Encoding"]
+	if !present {
+		return nil
+	}
+	delete(t.header, "Transfer-Encoding")
+
+	// Issue 12785; ignore Transfer-Encoding on HTTP/1.0 requests.
+	if !t.protoAtLeast(1, 1) {
+		return nil
+	}
+
+	// Like nginx, we only support a single Transfer-Encoding header field, and
+	// only if set to "chunked". This is one of the most security sensitive
+	// surfaces in HTTP/1.1 due to the risk of request smuggling, so we keep it
+	// strict and simple.
+	if len(raw) != 1 {
+		return Ref(UnsupportedTEError(fmt.sprintf("too many transfer encodings: %q", raw)))
+	}
+	if !ascii.equalFold(raw[0], "chunked") {
+		return Ref(UnsupportedTEError(fmt.sprintf("unsupported transfer encoding: %q", raw[0])))
+	}
+
+	t.chunked = true
+	return nil
+}
+
+// Determine the expected body length, using RFC 7230 Section 3.3. This
+// function is not a method, because ultimately it should be shared by
+// ReadResponse and ReadRequest.
+fn fixLength(isResponse bool, status int, requestMethod string, header Header, chunked bool) (n int64, err error) {
+	isRequest := !isResponse
+	contentLens := header["Content-Length"]
+
+	// Hardening against HTTP request smuggling
+	if len(contentLens) > 1 {
+		// Per RFC 7230 Section 3.3.2, prevent multiple
+		// Content-Length headers if they differ in value.
+		// If there are dups of the value, remove the dups.
+		// See Issue 16490.
+		first := textproto.trimString(contentLens[0])
+		for _, ct := range contentLens[1:] {
+			if first != textproto.trimString(ct) {
+				return 0, fmt.errorf("http: message cannot contain multiple Content-Length headers; got %q", contentLens)
+			}
+		}
+
+		// deduplicate Content-Length
+		header.del("Content-Length")
+		header.add("Content-Length", first)
+
+		contentLens = header["Content-Length"]
+	}
+
+	// Reject requests with invalid Content-Length headers.
+	if len(contentLens) > 0 {
+		n, err = parseContentLength(contentLens)
+		if err != nil {
+			return -1, err
+		}
+	}
+
+	// Logic based on response type or status
+	if isResponse && noResponseBodyExpected(requestMethod) {
+		return 0, nil
+	}
+	if status/100 == 1 {
+		return 0, nil
+	}
+	switch status {
+	case 204, 304:
+		return 0, nil
+	}
+
+	// According to RFC 9112, "If a message is received with both a
+	// Transfer-Encoding and a Content-Length header field, the Transfer-Encoding
+	// overrides the Content-Length. Such a message might indicate an attempt to
+	// perform request smuggling (Section 11.2) or response splitting (Section 11.1)
+	// and ought to be handled as an error. An intermediary that chooses to forward
+	// the message MUST first remove the received Content-Length field and process
+	// the Transfer-Encoding (as described below) prior to forwarding the message downstream."
+	//
+	// Chunked-encoding requests with either valid Content-Length
+	// headers or no Content-Length headers are accepted after removing
+	// the Content-Length field from header.
+	//
+	// Logic based on Transfer-Encoding
+	if chunked {
+		header.del("Content-Length")
+		return -1, nil
+	}
+
+	// Logic based on Content-Length
+	if len(contentLens) > 0 {
+		return n, nil
+	}
+
+	header.del("Content-Length")
+
+	if isRequest {
+		// RFC 7230 neither explicitly permits nor forbids an
+		// entity-body on a GET request so we permit one if
+		// declared, but we default to 0 here (not -1 below)
+		// if there's no mention of a body.
+		// Likewise, all other request methods are assumed to have
+		// no body if neither Transfer-Encoding chunked nor a
+		// Content-Length are set.
+		return 0, nil
+	}
+
+	// Body-EOF logic based on other methods (like closing, or chunked coding)
+	return -1, nil
+}
+
+// Determine whether to hang up after sending a request and body, or
+// receiving a response and body
+// 'header' is the request headers.
+fn shouldClose(major, minor int, header Header, removeCloseHeader bool) bool {
+	if major < 1 {
+		return true
+	}
+
+	conv := header["Connection"]
+	hasClose := httpguts.headerValuesContainsToken(conv, "close")
+	if major == 1 && minor == 0 {
+		return hasClose || !httpguts.headerValuesContainsToken(conv, "keep-alive")
+	}
+
+	if hasClose && removeCloseHeader {
+		header.del("Connection")
+	}
+
+	return hasClose
+}
+
+// Parse the trailer header.
+fn fixTrailer(header Header, chunked bool) (Header, error) {
+	vv, ok := header["Trailer"]
+	if !ok {
+		return nil, nil
+	}
+	if !chunked {
+		// Trailer and no chunking:
+		// this is an invalid use case for trailer header.
+		// Nevertheless, no error will be returned and we
+		// let users decide if this is a valid HTTP message.
+		// The Trailer header will be kept in Response.Header
+		// but not populate Response.Trailer.
+		// See issue #27197.
+		return nil, nil
+	}
+	header.del("Trailer")
+
+	trailer := make(Header)
+	var err error
+	for _, v := range vv {
+		foreachHeaderElement(v, fn(key string) {
+	key_ := key
+			key_ = canonicalHeaderKey(key_)
+			switch key_ {
+			case "Transfer-Encoding", "Trailer", "Content-Length":
+				if err == nil {
+					err = badStringError("bad trailer key", key_)
+					return
+				}
+			}
+			trailer[key_] = nil
+		})
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(trailer) == 0 {
+		return nil, nil
+	}
+	return trailer, nil
+}
+
+// body turns a Reader into a ReadCloser.
+// Close ensures that the body has been fully read
+// and then reads the trailer if necessary.
+type Body struct {
+	src               io.Reader
+	hdr               any           // non-nil (Response or Request) value means read trailer
+	r                 Ref[bufio.Reader] // underlying wire-format reader for the trailer
+	closing           bool          // is the connection to be closed after reading body?
+	doEarlyClose      bool          // whether Close should stop early
+	maxTrailerHeaders int64         // how many trailer header values are allowed
+
+	mu         sync.Mutex // guards following, and calls to Read and Close
+	sawEOF     bool
+	closed     bool
+	earlyClose bool   // Close called and we didn't read to the end of src
+	onHitEOF   fn() // if non-nil, func to call when EOF is Read
+}
+
+// ErrBodyReadAfterClose is returned when reading a [Request] or [Response]
+// Body after the body has been closed. This typically happens when the body is
+// read after an HTTP [Handler] calls WriteHeader or Write on its
+// [ResponseWriter].
+pub var errBodyReadAfterClose = errors.new("http: invalid Read on closed Body")
+
+pub fn (b Ref[Body]) read(p []byte) (n int, err error) {
+	if b == nil {
+		return 0, io.eof
+	}
+	b.mu.lock()
+	defer b.mu.unlock()
+	if b.closed {
+		return 0, errBodyReadAfterClose
+	}
+	return b.readLocked(p)
+}
+
+// Must hold b.mu.
+fn (b Ref[Body]) readLocked(p []byte) (n int, err error) {
+	if b.sawEOF {
+		return 0, io.eof
+	}
+	n, err = b.src.read(p)
+
+	if err == io.eof {
+		b.sawEOF = true
+		// Chunked case. Read the trailer.
+		if b.hdr != nil {
+			if e := b.readTrailer(); e != nil {
+				err = e
+				// Something went wrong in the trailer, we must not allow any
+				// further reads of any kind to succeed from body, nor any
+				// subsequent requests on the server connection. See
+				// golang.org/issue/12027
+				b.sawEOF = false
+				b.closed = true
+			}
+			b.hdr = nil
+		} else {
+			// If the server declared the Content-Length, our body is a LimitedReader
+			// and we need to check whether this EOF arrived early.
+			if lr, ok := b.src.(Ref[io.LimitedReader]); ok && lr.n > 0 {
+				err = io.errUnexpectedEOF
+			}
+		}
+	}
+
+	// If we can return an EOF here along with the read data, do
+	// so. This is optional per the io.Reader contract, but doing
+	// so helps the HTTP transport code recycle its connection
+	// earlier (since it will see this EOF itself), even if the
+	// client doesn't do future reads or Close.
+	if err == nil && n > 0 {
+		if lr, ok := b.src.(Ref[io.LimitedReader]); ok && lr.n == 0 {
+			err = io.eof
+			b.sawEOF = true
+		}
+	}
+
+	if b.sawEOF && b.onHitEOF != nil {
+		b.onHitEOF()
+	}
+
+	return n, err
+}
+
+var (
+	singleCRLF = []byte("\r\n")
+	doubleCRLF = []byte("\r\n\r\n")
+)
+
+fn seeUpcomingDoubleCRLF(r Ref[bufio.Reader]) bool {
+	for peekSize := 4; ; peekSize++ {
+		// This loop stops when Peek returns an error,
+		// which it does when r's buffer has been filled.
+		buf, err := r.peek(peekSize)
+		if bytes.hasSuffix(buf, doubleCRLF) {
+			return true
+		}
+		if err != nil {
+			break
+		}
+	}
+	return false
+}
+
+var errTrailerEOF = errors.new("http: unexpected EOF reading trailer")
+
+fn (b Ref[Body]) readTrailer() error {
+	// The common case, since nobody uses trailers.
+	buf, err := b.r.peek(2)
+	if bytes.equal(buf, singleCRLF) {
+		b.r.discard(2)
+		return nil
+	}
+	if len(buf) < 2 {
+		return errTrailerEOF
+	}
+	if err != nil {
+		return err
+	}
+
+	// Make sure there's a header terminator coming up, to prevent
+	// a DoS with an unbounded size Trailer. It's not easy to
+	// slip in a LimitReader here, as textproto.NewReader requires
+	// a concrete *bufio.Reader. Also, we can't get all the way
+	// back up to our conn's LimitedReader that *might* be backing
+	// this bufio.Reader. Instead, a hack: we iteratively Peek up
+	// to the bufio.Reader's max size, looking for a double CRLF.
+	// This limits the trailer to the underlying buffer size, typically 4kB.
+	if !seeUpcomingDoubleCRLF(b.r) {
+		return errors.new("http: suspiciously long trailer after chunked body")
+	}
+
+	hdr, err := readMIMEHeader(textproto.newReader(b.r), math.maxInt64, b.maxTrailerHeaders)
+	if err != nil {
+		if err == io.eof {
+			return errTrailerEOF
+		}
+		return err
+	}
+	switch rr := b.hdr.(type) {
+	case Ref[Request]:
+		mergeSetHeader(&rr.trailer, Header(hdr))
+	case Ref[Response]:
+		mergeSetHeader(&rr.trailer, Header(hdr))
+	}
+	return nil
+}
+
+fn mergeSetHeader(dst Ref[Header], src Header) {
+	if sys.deref(dst) == nil {
+		sys.store(dst, src)
+		return
+	}
+	maps.copy(sys.deref(dst), src)
+}
+
+// unreadDataSizeLocked returns the number of bytes of unread input.
+// It returns -1 if unknown.
+// b.mu must be held.
+fn (b Ref[Body]) unreadDataSizeLocked() int64 {
+	if lr, ok := b.src.(Ref[io.LimitedReader]); ok {
+		return lr.n
+	}
+	return -1
+}
+
+pub fn (b Ref[Body]) close() error {
+	if b == nil {
+		return nil
+	}
+	b.mu.lock()
+	defer b.mu.unlock()
+	if b.closed {
+		return nil
+	}
+	var err error
+	switch {
+	case b.sawEOF:
+		// Already saw EOF, so no need going to look for it.
+	case b.hdr == nil && b.closing:
+		// no trailer and closing the connection next.
+		// no point in reading to EOF.
+	case b.doEarlyClose:
+		// Read up to maxPostHandlerReadBytes bytes of the body, looking
+		// for EOF (and trailers), so we can re-use this connection.
+		if lr, ok := b.src.(Ref[io.LimitedReader]); ok && lr.n > maxPostHandlerReadBytes {
+			// There was a declared Content-Length, and we have more bytes remaining
+			// than our maxPostHandlerReadBytes tolerance. So, give up.
+			b.earlyClose = true
+		} else {
+			var n int64
+			// Consume the body, or, which will also lead to us reading
+			// the trailer headers after the body, if present.
+			n, err = io.copyN(io.discard, BodyLocked(b), maxPostHandlerReadBytes+1)
+			b.earlyClose = true
+			if err == io.eof && n <= maxPostHandlerReadBytes {
+				b.earlyClose = false
+				b.sawEOF = true
+			}
+		}
+	default:
+		// Fully consume the body, which will also lead to us reading
+		// the trailer headers after the body, if present.
+		_, err = io.copy(io.discard, BodyLocked(b))
+	}
+	b.closed = true
+	return err
+}
+
+fn (b Ref[Body]) didEarlyClose() bool {
+	b.mu.lock()
+	defer b.mu.unlock()
+	return b.earlyClose
+}
+
+// bodyRemains reports whether future Read calls might
+// yield data.
+fn (b Ref[Body]) bodyRemains() bool {
+	if b == nil {
+		return false
+	}
+	b.mu.lock()
+	defer b.mu.unlock()
+	return !b.sawEOF
+}
+
+fn (b Ref[Body]) registerOnHitEOF(fn_ fn()) {
+	if b == nil {
+		return
+	}
+	b.mu.lock()
+	defer b.mu.unlock()
+	b.onHitEOF = fn_
+}
+
+// bodyLocked is an io.Reader reading from a *body when its mutex is
+// already held.
+type BodyLocked struct {
+	b Ref[Body]
+}
+
+pub fn (bl BodyLocked) read(p []byte) (n int, err error) {
+	if bl.b.closed {
+		return 0, errBodyReadAfterClose
+	}
+	return bl.b.readLocked(p)
+}
+
+var httplaxcontentlength = sys.godebugNew("httplaxcontentlength")
+
+// parseContentLength checks that the header is valid and then trims
+// whitespace. It returns -1 if no value is set otherwise the value
+// if it's >= 0.
+fn parseContentLength(clHeaders []string) (int64, error) {
+	if len(clHeaders) == 0 {
+		return -1, nil
+	}
+	cl := textproto.trimString(clHeaders[0])
+
+	// The Content-Length must be a valid numeric value.
+	// See: https://datatracker.ietf.org/doc/html/rfc2616/#section-14.13
+	if cl == "" {
+		if httplaxcontentlength.value() == "1" {
+			httplaxcontentlength.incNonDefault()
+			return -1, nil
+		}
+		return 0, badStringError("invalid empty Content-Length", cl)
+	}
+	n, err := strconvParseUint(cl, 10, 63)
+	if err != nil {
+		return 0, badStringError("bad Content-Length", cl)
+	}
+	return int64(n), nil
+}
+
+// finishAsyncByteRead finishes reading the 1-byte sniff
+// from the ContentLength==0, Body!=nil case.
+type FinishAsyncByteRead struct {
+	tw Ref[TransferWriter]
+}
+
+pub fn (fr FinishAsyncByteRead) read(p []byte) (n int, err error) {
+	if len(p) == 0 {
+		return
+	}
+	rres := <-fr.tw.byteReadCh
+	n, err = rres.n, rres.err
+	if n == 1 {
+		p[0] = rres.b
+	}
+	if err == nil {
+		err = io.eof
+	}
+	return
+}
+
+var nopCloserType = reflect.typeOf(io.nopCloser(nil))
+var nopCloserWriterToType = reflect.typeOf(io.nopCloser(ReaderWriterTo()))
+
+// unwrapNopCloser return the underlying reader and true if r is a NopCloser
+// else it return false.
+fn unwrapNopCloser(r io.Reader) (underlyingReader io.Reader, isNopCloser bool) {
+	switch reflect.typeOf(r) {
+	case nopCloserType, nopCloserWriterToType:
+		return reflect.valueOf(r).field(0).Interface().(io.Reader), true
+	default:
+		return nil, false
+	}
+}
+
+// isKnownInMemoryReader reports whether r is a type known to not
+// block on Read. Its caller uses this as an optional optimization to
+// send fewer TCP packets.
+fn isKnownInMemoryReader(r io.Reader) bool {
+	switch r.(type) {
+	case Ref[bytes.Reader], Ref[bytes.Buffer], Ref[strings.Reader]:
+		return true
+	}
+	if r, ok := unwrapNopCloser(r); ok {
+		return isKnownInMemoryReader(r)
+	}
+	if r, ok := r.(Ref[ReadTrackingBody]); ok {
+		return isKnownInMemoryReader(r.readCloser)
+	}
+	return false
+}
+
+// bufioFlushWriter is an io.Writer wrapper that flushes all writes
+// on its wrapped writer if it's a *bufio.Writer.
+type BufioFlushWriter struct{ w io.Writer }
+
+pub fn (fw BufioFlushWriter) write(p []byte) (n int, err error) {
+	n, err = fw.w.write(p)
+	if bw, ok := fw.w.(Ref[bufio.Writer]); n > 0 && ok {
+		ferr := bw.flush()
+		if ferr != nil && err == nil {
+			err = ferr
+		}
+	}
+	return
+}

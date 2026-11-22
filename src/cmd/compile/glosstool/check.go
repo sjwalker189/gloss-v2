@@ -154,6 +154,19 @@ func (im *exportImporter) Import(path string) (*types2.Package, error) {
 	exportMu.Lock()
 	file := exports[path]
 	exportMu.Unlock()
+	if file == "" && strings.HasPrefix(path, "golang.org/x/") {
+		// A standard package's vendored dependency.
+		vpath := "vendor/" + path
+		resolveExports(im.dir, []string{vpath})
+		exportMu.Lock()
+		file = exports[vpath]
+		exportMu.Unlock()
+		if file != "" {
+			return importer.Import(im.packages, vpath, im.dir, func(string) (io.ReadCloser, error) {
+				return os.Open(file)
+			})
+		}
+	}
 	if file == "" {
 		return nil, fmt.Errorf("could not find export data for %q", path)
 	}

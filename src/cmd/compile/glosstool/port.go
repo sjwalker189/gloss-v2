@@ -83,9 +83,9 @@ func runPort(args []string) int {
 	// The files that some GOOS leaves out keep their build constraints.
 	p.osFiles = map[string]bool{}
 	for _, name := range names {
-		for _, os := range []string{"darwin", "linux", "windows", "freebsd", "plan9", "js", "wasip1", "aix", "solaris"} {
+		for _, target := range []string{"darwin/mips64le", "linux/mips64le", "windows/mips64le", "freebsd/mips64le", "plan9/mips64le", "aix/mips64le", "solaris/mips64le", "js/wasm", "wasip1/wasm"} {
 			c := ctxt
-			c.GOOS = os
+			c.GOOS, c.GOARCH, _ = strings.Cut(target, "/")
 			if ok, err := c.MatchFile(dir, name); err == nil && !ok {
 				p.osFiles[name] = true
 			}
@@ -132,11 +132,12 @@ type portFile struct {
 }
 
 type porter struct {
-	closers map[int]int // ] insertions of pointer types, by offset
-	pkg     *types2.Package
-	info    *types2.Info
-	files   []*portFile
-	notes   []string
+	dropAliases map[*types2.TypeName]bool // aliases whose targets take their names
+	closers     map[int]int               // ] insertions of pointer types, by offset
+	pkg         *types2.Package
+	info        *types2.Info
+	files       []*portFile
+	notes       []string
 
 	renamed    map[types2.Object]string   // objects whose names change
 	pub        map[string]bool            // new names of pub package-level objects
@@ -158,7 +159,7 @@ type porter struct {
 }
 
 func newPorter(dir string, names []string) (*porter, error) {
-	p := &porter{renamed: map[types2.Object]string{}, pub: map[string]bool{}, pubMeths: map[string]bool{}, ifaceMeths: map[string]bool{}, reffed: map[*types2.Var]bool{}, keepRefs: map[types2.Object]bool{}, copies: map[types2.Object]string{}, handled: map[syntax.Node]bool{}}
+	p := &porter{dropAliases: map[*types2.TypeName]bool{}, renamed: map[types2.Object]string{}, pub: map[string]bool{}, pubMeths: map[string]bool{}, ifaceMeths: map[string]bool{}, reffed: map[*types2.Var]bool{}, keepRefs: map[types2.Object]bool{}, copies: map[types2.Object]string{}, handled: map[syntax.Node]bool{}}
 	var files []*syntax.File
 	var srcs [][]byte
 	for _, name := range names {
@@ -417,6 +418,13 @@ func (p *porter) planRenames() {
 		case *types2.TypeName:
 			if !obj.Exported() {
 				c := strings.ToUpper(name[:1]) + name[1:]
+				if other, ok := taken[c].(*types2.TypeName); ok && other != obj && other.IsAlias() && types2.Unalias(other.Type()) == obj.Type() {
+					// type ResponseWriter = responseWriter: responseWriter
+					// is ResponseWriter, and the alias goes.
+					p.renamed[obj] = c
+					p.dropAliases[other] = true
+					continue
+				}
 				if other := taken[c]; other != nil && other != obj {
 					// io's teeReader, built by TeeReader, is TeeReaderImpl.
 					c += "Impl"
@@ -659,8 +667,26 @@ var pushLinkname = regexp.MustCompile(`(?m)^//go:linkname \w+\n`)
 // dropLinknames removes the //go:linkname directives that make a function
 // reachable from other modules, and their notes.
 func dropLinknames(src []byte) []byte {
-	return pushLinkname.ReplaceAll(shameNote.ReplaceAll(src, nil), nil)
+	src = pushLinkname.ReplaceAll(shameNote.ReplaceAll(src, nil), nil)
+	// //go:linkname f pkg.f on a function with a body defines pkg.f: a
+	// Gloss package mustn't (Go's pkg defines it too).
+	var stubs []string
+	src = namedPush.ReplaceAllFunc(src, func(m []byte) []byte {
+		stubs = append(stubs, strings.Fields(string(m))[1])
+		return m[bytes.IndexByte(m, '\n')+1:]
+	})
+	// The bodyless stubs the directives named (badSetPath for
+	// net/url.(*URL).setPath) go too.
+	for _, name := range stubs {
+		stub := regexp.MustCompile(`(?m)^(?://.*\n)*fn ` + regexp.QuoteMeta(name) + `\(.*\)[^{\n]*\n`)
+		src = stub.ReplaceAll(src, nil)
+	}
+	return src
 }
+
+// namedPush matches a //go:linkname directive naming another symbol, on
+// a function with a body.
+var namedPush = regexp.MustCompile(`(?m)^//go:linkname \w+ \S+\n(?://.*\n)*fn [^\n]*\{`)
 
 // dropBuildConstraints removes the //go:build lines: port chose the files
 // for one configuration, which the Gloss package is.
@@ -702,6 +728,21 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 		}
 		return true
 	})
+	// The aliases whose targets take their names.
+	for _, d := range f.ast.DeclList {
+		if td, ok := d.(*syntax.TypeDecl); ok && td.Alias {
+			if tn, ok := p.info.Defs[td.Name].(*types2.TypeName); ok && p.dropAliases[tn] {
+				start := x.lineStart(x.off(td.Name.Pos()))
+				end := x.lineEnd(x.end(td.Type)) + 1
+				if td.Group == nil {
+					// type X = y: the whole declaration
+					start = x.lineStart(x.off(td.Pos()))
+				}
+				x.replace(start, end, "")
+				p.handled[td] = true
+			}
+		}
+	}
 	// (*p)[i] and (*p)[i:j] of pointers to arrays.
 	p.derefIndex = map[*syntax.Operation]bool{}
 	syntax.Inspect(f.ast, func(n syntax.Node) bool {
@@ -871,8 +912,10 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 			}
 		}
 	}
+	// (Closers are not deduplicated: two constructs may end at one
+	// offset, each with its own ")".)
 	for _, e := range p.late {
-		x.replace(e.start, e.end, e.text)
+		x.edits = append(x.edits, e)
 	}
 	p.late = nil
 	for o, n := range p.closers {
@@ -1313,9 +1356,9 @@ func promotedCandidates(st *types2.Struct, depth int) []string {
 		if !f.Embedded() {
 			continue
 		}
-		t := f.Type()
+		t := types2.Unalias(f.Type())
 		if ptr, ok := t.(*types2.Pointer); ok {
-			t = ptr.Elem()
+			t = types2.Unalias(ptr.Elem())
 		}
 		if named, ok := t.(*types2.Named); ok {
 			for j := range named.NumMethods() {
@@ -1888,7 +1931,7 @@ func (p *porter) refView(d *syntax.Operation) string {
 	if !ok {
 		return ""
 	}
-	named, ok := tv.Type.(*types2.Named)
+	named, ok := types2.Unalias(tv.Type).(*types2.Named)
 	if !ok {
 		return ""
 	}
@@ -1955,24 +1998,26 @@ func (p *porter) derefAssign(x *fixer, n *syntax.AssignStmt) {
 	p.handled[d] = true
 	ptr := p.exprText(x, d.X)
 	if u := p.refView(d); u != "" {
-		// T's own Set would hide set: Ref[U](p).set(U(v))
+		// T's own Set would hide set: sys.store(p, v)
+		p.needSys = true
 		star := x.off(d.Pos())
-		x.replace(star, star+1, "(cast(Ref["+u+"])")
 		lhsEnd := x.end(n.Lhs)
-		ref := "(cast(Ref[" + u + "])" + ptr + ")"
 		switch {
 		case n.Rhs == nil:
 			op := "+"
 			if n.Op == syntax.Sub {
 				op = "-"
 			}
-			x.replace(lhsEnd, x.lineEnd(lhsEnd), ").set("+ref+".get() "+op+" 1)")
+			x.replace(star, star+1, "sys.store(")
+			x.replace(lhsEnd, x.lineEnd(lhsEnd), ", sys.deref("+ptr+") "+op+" 1)")
 		case n.Op == 0:
-			x.replace(lhsEnd, x.off(syntax.StartPos(n.Rhs)), ").set(cast("+u+")(")
+			x.replace(star, star+1, "sys.store(")
+			x.replace(lhsEnd, x.off(syntax.StartPos(n.Rhs)), ", ")
 			e := x.end(n.Rhs)
-			p.late = append(p.late, edit{e, e, "))"})
+			p.late = append(p.late, edit{e, e, ")"})
 		default:
-			x.replace(lhsEnd, x.off(syntax.StartPos(n.Rhs)), ").set("+ref+".get() "+n.Op.String()+" cast("+u+")(")
+			x.replace(star, star+1, "sys.store(")
+			x.replace(lhsEnd, x.off(syntax.StartPos(n.Rhs)), ", sys.deref("+ptr+") "+n.Op.String()+" (")
 			e := x.end(n.Rhs)
 			p.late = append(p.late, edit{e, e, "))"})
 		}
@@ -2060,9 +2105,10 @@ func (p *porter) operation(x *fixer, n *syntax.Operation) {
 			start := x.off(n.Pos())
 			e := x.end(n.X)
 			if u := p.refView(n); u != "" {
-				// T's own Get would hide get: Ref[U](p).get()
-				x.replace(start, start+1, "(cast(Ref["+u+"])")
-				x.replace(e, e, ").get()")
+				// T's own Get would hide get: sys.deref(p)
+				x.replace(start, start+1, "sys.deref(")
+				x.replace(e, e, ")")
+				p.needSys = true
 				return
 			}
 			x.replace(start, start+1, "")

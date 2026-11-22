@@ -1,0 +1,382 @@
+// Copyright 2014 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http2
+
+import (
+	"bytes"
+	"fmt"
+	"log"
+	"net/http/internal/httpcommon"
+	"net/url"
+
+	"golang.org/x/net/http/httpguts"
+	"golang.org/x/net/http2/hpack"
+)
+
+// writeFramer is implemented by any type that is used to write frames.
+type WriteFramer interface {
+	writeFrame(WriteContext) error
+
+	// staysWithinBuffer reports whether this writer promises that
+	// it will only write less than or equal to size bytes, and it
+	// won't Flush the write context.
+	staysWithinBuffer(size int) bool
+}
+
+// writeContext is the interface needed by the various frame writer
+// types below. All the writeFrame methods below are scheduled via the
+// frame writing scheduler (see writeScheduler in writesched.go).
+//
+// This interface is implemented by *serverConn.
+//
+// TODO: decide whether to a) use this in the client code (which didn't
+// end up using this yet, because it has a simpler design, not
+// currently implementing priorities), or b) delete this and
+// make the server code a bit more concrete.
+type WriteContext interface {
+	pub framer() Ref[Framer]
+	pub flush() error
+	pub closeConn() error
+	// HeaderEncoder returns an HPACK encoder that writes to the
+	// returned buffer.
+	pub headerEncoder() (Ref[hpack.Encoder], Ref[bytes.Buffer])
+}
+
+// writeEndsStream reports whether w writes a frame that will transition
+// the stream to a half-closed local state. This returns false for RST_STREAM,
+// which closes the entire stream (not just the local half).
+fn writeEndsStream(w WriteFramer) bool {
+	switch v := w.(type) {
+	case Ref[WriteData]:
+		return v.endStream
+	case Ref[WriteResHeaders]:
+		return v.endStream
+	case nil:
+		// This can only happen if the caller reuses w after it's
+		// been intentionally nil'ed out to prevent use. Keep this
+		// here to catch future refactoring breaking it.
+		panic("writeEndsStream called on nil writeFramer")
+	}
+	return false
+}
+
+type FlushFrameWriter struct{}
+
+fn (FlushFrameWriter) writeFrame(ctx WriteContext) error {
+	return ctx.flush()
+}
+
+fn (FlushFrameWriter) staysWithinBuffer(max int) bool { return false }
+
+type WriteSettings []Setting
+
+fn (s WriteSettings) staysWithinBuffer(max int) bool {
+	const settingSize = 6 // uint16 + uint32
+	return frameHeaderLen+settingSize*len(s) <= max
+
+}
+
+fn (s WriteSettings) writeFrame(ctx WriteContext) error {
+	return ctx.framer().writeSettings([]Setting(s)...)
+}
+
+type WriteGoAway struct {
+	maxStreamID uint32
+	code        ErrCode
+}
+
+fn (p Ref[WriteGoAway]) writeFrame(ctx WriteContext) error {
+	err := ctx.framer().writeGoAway(p.maxStreamID, p.code, nil)
+	ctx.flush() // ignore error: we're hanging up on them anyway
+	return err
+}
+
+fn (Ref[WriteGoAway]) staysWithinBuffer(max int) bool { return false } // flushes
+
+type WriteData struct {
+	streamID  uint32
+	p         []byte
+	endStream bool
+}
+
+pub fn (w Ref[WriteData]) string() string {
+	return fmt.sprintf("writeData(stream=%d, p=%d, endStream=%v)", w.streamID, len(w.p), w.endStream)
+}
+
+fn (w Ref[WriteData]) writeFrame(ctx WriteContext) error {
+	return ctx.framer().writeData(w.streamID, w.endStream, w.p)
+}
+
+fn (w Ref[WriteData]) staysWithinBuffer(max int) bool {
+	return frameHeaderLen+len(w.p) <= max
+}
+
+// handlerPanicRST is the message sent from handler goroutines when
+// the handler panics.
+type HandlerPanicRST struct {
+	pub streamID uint32
+}
+
+fn (hp HandlerPanicRST) writeFrame(ctx WriteContext) error {
+	return ctx.framer().writeRSTStream(hp.streamID, errCodeInternal)
+}
+
+fn (hp HandlerPanicRST) staysWithinBuffer(max int) bool { return frameHeaderLen+4 <= max }
+
+fn (se StreamError) writeFrame(ctx WriteContext) error {
+	return ctx.framer().writeRSTStream(se.streamID, se.code)
+}
+
+fn (se StreamError) staysWithinBuffer(max int) bool { return frameHeaderLen+4 <= max }
+
+type WritePing struct {
+	data [8]byte
+}
+
+fn (w WritePing) writeFrame(ctx WriteContext) error {
+	return ctx.framer().writePing(false, w.data)
+}
+
+fn (w WritePing) staysWithinBuffer(max int) bool { return frameHeaderLen+len(w.data) <= max }
+
+type WritePingAck struct{ pf Ref[PingFrame] }
+
+fn (w WritePingAck) writeFrame(ctx WriteContext) error {
+	return ctx.framer().writePing(true, w.pf.data)
+}
+
+fn (w WritePingAck) staysWithinBuffer(max int) bool { return frameHeaderLen+len(w.pf.data) <= max }
+
+type WriteSettingsAck struct{}
+
+fn (WriteSettingsAck) writeFrame(ctx WriteContext) error {
+	return ctx.framer().writeSettingsAck()
+}
+
+fn (WriteSettingsAck) staysWithinBuffer(max int) bool { return frameHeaderLen <= max }
+
+// splitHeaderBlock splits headerBlock into fragments so that each fragment fits
+// in a single frame, then calls fn for each fragment. firstFrag/lastFrag are true
+// for the first/last fragment, respectively.
+fn splitHeaderBlock(ctx WriteContext, headerBlock []byte, fn_ fn(ctx WriteContext, frag []byte, firstFrag, lastFrag bool) error) error {
+	headerBlock_ := headerBlock
+	// For now we're lazy and just pick the minimum MAX_FRAME_SIZE
+	// that all peers must support (16KB). Later we could care
+	// more and send larger frames if the peer advertised it, but
+	// there's little point. Most headers are small anyway (so we
+	// generally won't have CONTINUATION frames), and extra frames
+	// only waste 9 bytes anyway.
+	const maxFrameSize = 16384
+
+	first := true
+	for len(headerBlock_) > 0 {
+		frag := headerBlock_
+		if len(frag) > maxFrameSize {
+			frag = frag[:maxFrameSize]
+		}
+		headerBlock_ = headerBlock_[len(frag):]
+		if err := fn_(ctx, frag, first, len(headerBlock_) == 0); err != nil {
+			return err
+		}
+		first = false
+	}
+	return nil
+}
+
+// writeResHeaders is a request to write a HEADERS and 0+ CONTINUATION frames
+// for HTTP response headers or trailers from a server handler.
+type WriteResHeaders struct {
+	streamID    uint32
+	httpResCode int      // 0 means no ":status" line
+	h           Header   // may be nil
+	trailers    []string // if non-nil, which keys of h to write. nil means all.
+	endStream   bool
+
+	date          string
+	contentType   string
+	contentLength string
+}
+
+fn encKV(enc Ref[hpack.Encoder], k, v string) {
+	if verboseLogs {
+		log.printf("http2: server encoding header %q = %q", k, v)
+	}
+	enc.writeField(hpack.HeaderField(name: k, value: v))
+}
+
+fn (w Ref[WriteResHeaders]) staysWithinBuffer(max int) bool {
+	// TODO: this is a common one. It'd be nice to return true
+	// here and get into the fast path if we could be clever and
+	// calculate the size fast enough, or at least a conservative
+	// upper bound that usually fires. (Maybe if w.h and
+	// w.trailers are nil, so we don't need to enumerate it.)
+	// Otherwise I'm afraid that just calculating the length to
+	// answer this question would be slower than the ~2µs benefit.
+	return false
+}
+
+fn (w Ref[WriteResHeaders]) writeFrame(ctx WriteContext) error {
+	enc, buf := ctx.headerEncoder()
+	buf.reset()
+
+	if w.httpResCode != 0 {
+		encKV(enc, ":status", httpCodeString(w.httpResCode))
+	}
+
+	encodeHeaders(enc, w.h, w.trailers)
+
+	if w.contentType != "" {
+		encKV(enc, "content-type", w.contentType)
+	}
+	if w.contentLength != "" {
+		encKV(enc, "content-length", w.contentLength)
+	}
+	if w.date != "" {
+		encKV(enc, "date", w.date)
+	}
+
+	headerBlock := buf.bytes()
+	if len(headerBlock) == 0 && w.trailers == nil {
+		panic("unexpected empty hpack")
+	}
+
+	return splitHeaderBlock(ctx, headerBlock, w.writeHeaderBlock)
+}
+
+fn (w Ref[WriteResHeaders]) writeHeaderBlock(ctx WriteContext, frag []byte, firstFrag, lastFrag bool) error {
+	if firstFrag {
+		return ctx.framer().writeHeaders(HeadersFrameParam(
+			streamID:      w.streamID,
+			blockFragment: frag,
+			endStream:     w.endStream,
+			endHeaders:    lastFrag,
+		))
+	} else {
+		return ctx.framer().writeContinuation(w.streamID, lastFrag, frag)
+	}
+}
+
+// writePushPromise is a request to write a PUSH_PROMISE and 0+ CONTINUATION frames.
+type WritePushPromise struct {
+	streamID uint32   // pusher stream
+	method   string   // for :method
+	url      Ref[url.URL] // for :scheme, :authority, :path
+	h        Header
+
+	// Creates an ID for a pushed stream. This runs on serveG just before
+	// the frame is written. The returned ID is copied to promisedID.
+	allocatePromisedID fn() (uint32, error)
+	promisedID         uint32
+}
+
+fn (w Ref[WritePushPromise]) staysWithinBuffer(max int) bool {
+	// TODO: see writeResHeaders.staysWithinBuffer
+	return false
+}
+
+fn (w Ref[WritePushPromise]) writeFrame(ctx WriteContext) error {
+	enc, buf := ctx.headerEncoder()
+	buf.reset()
+
+	encKV(enc, ":method", w.method)
+	encKV(enc, ":scheme", w.url.scheme)
+	encKV(enc, ":authority", w.url.host)
+	encKV(enc, ":path", w.url.requestURI())
+	encodeHeaders(enc, w.h, nil)
+
+	headerBlock := buf.bytes()
+	if len(headerBlock) == 0 {
+		panic("unexpected empty hpack")
+	}
+
+	return splitHeaderBlock(ctx, headerBlock, w.writeHeaderBlock)
+}
+
+fn (w Ref[WritePushPromise]) writeHeaderBlock(ctx WriteContext, frag []byte, firstFrag, lastFrag bool) error {
+	if firstFrag {
+		return ctx.framer().writePushPromise(PushPromiseParam(
+			streamID:      w.streamID,
+			promiseID:     w.promisedID,
+			blockFragment: frag,
+			endHeaders:    lastFrag,
+		))
+	} else {
+		return ctx.framer().writeContinuation(w.streamID, lastFrag, frag)
+	}
+}
+
+type Write100ContinueHeadersFrame struct {
+	streamID uint32
+}
+
+fn (w Write100ContinueHeadersFrame) writeFrame(ctx WriteContext) error {
+	enc, buf := ctx.headerEncoder()
+	buf.reset()
+	encKV(enc, ":status", "100")
+	return ctx.framer().writeHeaders(HeadersFrameParam(
+		streamID:      w.streamID,
+		blockFragment: buf.bytes(),
+		endStream:     false,
+		endHeaders:    true,
+	))
+}
+
+fn (w Write100ContinueHeadersFrame) staysWithinBuffer(max int) bool {
+	// Sloppy but conservative:
+	return 9+2*(len(":status")+len("100")) <= max
+}
+
+type WriteWindowUpdate struct {
+	streamID uint32 // or 0 for conn-level
+	n        uint32
+}
+
+fn (wu WriteWindowUpdate) staysWithinBuffer(max int) bool { return frameHeaderLen+4 <= max }
+
+fn (wu WriteWindowUpdate) writeFrame(ctx WriteContext) error {
+	return ctx.framer().writeWindowUpdate(wu.streamID, wu.n)
+}
+
+// encodeHeaders encodes an http.Header. If keys is not nil, then (k, h[k])
+// is encoded only if k is in keys.
+fn encodeHeaders(enc Ref[hpack.Encoder], h Header, keys []string) {
+	keys_ := keys
+	if keys_ == nil {
+		sorter := sorterPool.get().(Ref[Sorter])
+		// Using defer here, since the returned keys from the
+		// sorter.Keys method is only valid until the sorter
+		// is returned:
+		defer sorterPool.put(sorter)
+		keys_ = sorter.keys(h)
+	}
+	for _, k := range keys_ {
+		vv := h[k]
+		k, ascii := httpcommon.lowerHeader(k)
+		if !ascii {
+			// Skip writing invalid headers. Per RFC 7540, Section 8.1.2, header
+			// field names have to be ASCII characters (just as in HTTP/1.x).
+			continue
+		}
+		if !validWireHeaderFieldName(k) {
+			// Skip it as backup paranoia. Per
+			// golang.org/issue/14048, these should
+			// already be rejected at a higher level.
+			continue
+		}
+		isTE := k == "transfer-encoding"
+		for _, v := range vv {
+			if !httpguts.validHeaderFieldValue(v) {
+				// TODO: return an error? golang.org/issue/14048
+				// For now just omit it.
+				continue
+			}
+			// TODO: more of "8.1.2.2 Connection-Specific Header Fields"
+			if isTE && v != "trailers" {
+				continue
+			}
+			encKV(enc, k, v)
+		}
+	}
+}

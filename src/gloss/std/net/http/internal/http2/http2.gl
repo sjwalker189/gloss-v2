@@ -1,0 +1,402 @@
+// Copyright 2014 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package http2 implements the HTTP/2 protocol.
+//
+// This package is low-level and intended to be used directly by very
+// few people. Most users will use it indirectly through the automatic
+// use by the net/http package (from Go 1.6 and later).
+// For use in earlier Go versions see ConfigureServer. (Transport support
+// requires Go 1.6 or later)
+//
+// See https://http2.github.io/ for more information on HTTP/2.
+package http2
+
+import (
+	"bufio"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/net/http/httpguts"
+)
+
+pub var (
+	verboseLogs    bool
+)
+
+var (
+	logFrameWrites bool
+	logFrameReads  bool
+	// Enabling extended CONNECT by causes browsers to attempt to use
+	// WebSockets-over-HTTP/2. This results in problems when the server's websocket
+	// package doesn't support extended CONNECT.
+	//
+	// Disable extended CONNECT by default for now.
+	//
+	// Issue #71128.
+	disableExtendedConnectProtocol = true
+	inTests = false
+)
+
+fn init() {
+	e := os.getenv("GODEBUG")
+	if strings.contains(e, "http2debug=1") {
+		verboseLogs = true
+	}
+	if strings.contains(e, "http2debug=2") {
+		verboseLogs = true
+		logFrameWrites = true
+		logFrameReads = true
+	}
+	if strings.contains(e, "http2xconnect=1") {
+		disableExtendedConnectProtocol = false
+	}
+}
+
+pub const (
+	// ClientPreface is the string that must be sent by new
+	// connections from clients.
+	clientPreface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+	// NextProtoTLS is the NPN/ALPN protocol negotiated during
+	// HTTP/2's TLS setup.
+	nextProtoTLS = "h2"
+)
+
+const (
+	// SETTINGS_MAX_FRAME_SIZE default
+	// https://httpwg.org/specs/rfc7540.html#rfc.section.6.5.2
+	initialMaxFrameSize = 16384
+	// https://httpwg.org/specs/rfc7540.html#SettingValues
+	initialHeaderTableSize = 4096
+	initialWindowSize = 65535 // 6.9.2 Initial Flow Control Window Size
+	defaultMaxReadFrameSize = 1 << 20
+)
+
+var (
+	clientPreface_ = []byte(clientPreface)
+)
+
+type StreamState int
+
+// HTTP/2 stream states.
+//
+// See http://tools.ietf.org/html/rfc7540#section-5.1.
+//
+// For simplicity, the server code merges "reserved (local)" into
+// "half-closed (remote)". This is one less state transition to track.
+// The only downside is that we send PUSH_PROMISEs slightly less
+// liberally than allowable. More discussion here:
+// https://lists.w3.org/Archives/Public/ietf-http-wg/2016JulSep/0599.html
+//
+// "reserved (remote)" is omitted since the client code does not
+// support server push.
+const (
+	stateIdle StreamState = 0
+	stateOpen StreamState = 1
+	stateHalfClosedLocal StreamState = 2
+	stateHalfClosedRemote StreamState = 3
+	stateClosed StreamState = 4
+)
+
+var stateName = [5]string([
+	"Idle",
+	"Open",
+	"HalfClosedLocal",
+	"HalfClosedRemote",
+	"Closed",
+])
+
+pub fn (st StreamState) string() string {
+	return stateName[st]
+}
+
+// Setting is a setting parameter: which setting it is, and its value.
+pub type Setting struct {
+	// ID is which setting is being set.
+	// See https://httpwg.org/specs/rfc7540.html#SettingFormat
+	pub ID SettingID
+
+	// Val is the value.
+	pub val uint32
+}
+
+pub fn (s Setting) string() string {
+	return fmt.sprintf("[%v = %d]", s.ID, s.val)
+}
+
+// Valid reports whether the setting is valid.
+pub fn (s Setting) valid() error {
+	// Limits and error codes from 6.5.2 Defined SETTINGS Parameters
+	switch s.ID {
+	case settingEnablePush:
+		if s.val != 1 && s.val != 0 {
+			return ConnectionError(errCodeProtocol)
+		}
+	case settingInitialWindowSize:
+		if s.val > 1<<31-1 {
+			return ConnectionError(errCodeFlowControl)
+		}
+	case settingMaxFrameSize:
+		if s.val < 16384 || s.val > 1<<24-1 {
+			return ConnectionError(errCodeProtocol)
+		}
+	case settingEnableConnectProtocol:
+		if s.val != 1 && s.val != 0 {
+			return ConnectionError(errCodeProtocol)
+		}
+	}
+	return nil
+}
+
+// A SettingID is an HTTP/2 setting as defined in
+// https://httpwg.org/specs/rfc7540.html#iana-settings
+pub type SettingID uint16
+
+pub const (
+	settingHeaderTableSize       SettingID = 0x1
+	settingEnablePush            SettingID = 0x2
+	settingMaxConcurrentStreams  SettingID = 0x3
+	settingInitialWindowSize     SettingID = 0x4
+	settingMaxFrameSize          SettingID = 0x5
+	settingMaxHeaderListSize     SettingID = 0x6
+	settingEnableConnectProtocol SettingID = 0x8
+	settingNoRFC7540Priorities   SettingID = 0x9
+)
+
+var settingName = map[SettingID]string({
+	settingHeaderTableSize:       "HEADER_TABLE_SIZE",
+	settingEnablePush:            "ENABLE_PUSH",
+	settingMaxConcurrentStreams:  "MAX_CONCURRENT_STREAMS",
+	settingInitialWindowSize:     "INITIAL_WINDOW_SIZE",
+	settingMaxFrameSize:          "MAX_FRAME_SIZE",
+	settingMaxHeaderListSize:     "MAX_HEADER_LIST_SIZE",
+	settingEnableConnectProtocol: "ENABLE_CONNECT_PROTOCOL",
+	settingNoRFC7540Priorities:   "NO_RFC7540_PRIORITIES",
+})
+
+pub fn (s SettingID) string() string {
+	if v, ok := settingName[s]; ok {
+		return v
+	}
+	return fmt.sprintf("UNKNOWN_SETTING_%d", uint16(s))
+}
+
+// validWireHeaderFieldName reports whether v is a valid header field
+// name (key). See httpguts.ValidHeaderName for the base rules.
+//
+// Further, http2 says:
+//
+//	"Just as in HTTP/1.x, header field names are strings of ASCII
+//	characters that are compared in a case-insensitive
+//	fashion. However, header field names MUST be converted to
+//	lowercase prior to their encoding in HTTP/2. "
+fn validWireHeaderFieldName(v string) bool {
+	if len(v) == 0 {
+		return false
+	}
+	for _, r := range v {
+		if !httpguts.isTokenRune(r) {
+			return false
+		}
+		if 'A' <= r && r <= 'Z' {
+			return false
+		}
+	}
+	return true
+}
+
+// TODO: avoid alloc when code is neither 200 nor 404.
+fn httpCodeString(code int) string {
+	switch code {
+	case 200:
+		return "200"
+	case 404:
+		return "404"
+	}
+	return strconv.itoa(code)
+}
+
+// A closeWaiter is like a sync.WaitGroup but only goes 1 to 0 (open to closed).
+type CloseWaiter chan struct{}
+
+// Init makes a closeWaiter usable.
+// It exists because so a closeWaiter value can be placed inside a
+// larger struct and have the Mutex and Cond's memory in the same
+// allocation.
+pub fn (cw Ref[CloseWaiter]) Init() {
+	cw.set(make(chan struct{}))
+}
+
+// Close marks the closeWaiter as closed and unblocks any waiters.
+pub fn (cw CloseWaiter) close() {
+	close(cw)
+}
+
+// Wait waits for the closeWaiter to become closed.
+pub fn (cw CloseWaiter) wait() {
+	<-cw
+}
+
+// bufferedWriter is a buffered writer that writes to w.
+// Its buffered writer is lazily allocated as needed, to minimize
+// idle memory usage with many connections.
+type BufferedWriter struct {
+	_           Incomparable
+	conn        net.Conn      // immutable
+	bw          Ref[bufio.Writer] // non-nil when data is buffered
+	byteTimeout time.Duration // immutable, WriteByteTimeout
+	werr        error
+}
+
+fn newBufferedWriter(conn net.Conn, timeout time.Duration) Ref[BufferedWriter] {
+	return Ref(BufferedWriter(
+		conn:        conn,
+		byteTimeout: timeout,
+	))
+}
+
+// bufWriterPoolBufferSize is the size of bufio.Writer's
+// buffers created using bufWriterPool.
+//
+// TODO: pick a less arbitrary value? this is a bit under
+// (3 x typical 1500 byte MTU) at least. Other than that,
+// not much thought went into it.
+const bufWriterPoolBufferSize = 4 << 10
+
+var bufWriterPool = sync.Pool(
+	new: fn() any {
+		return bufio.newWriterSize(nil, bufWriterPoolBufferSize)
+	},
+)
+
+pub fn (w Ref[BufferedWriter]) available() int {
+	if w.bw == nil {
+		return bufWriterPoolBufferSize
+	}
+	return w.bw.available()
+}
+
+pub fn (w Ref[BufferedWriter]) write(p []byte) (n int, err error) {
+	if w.werr != nil {
+		return 0, w.werr
+	}
+	if w.bw == nil {
+		bw := bufWriterPool.get().(Ref[bufio.Writer])
+		bw.reset((cast(Ref[BufferedWriterTimeoutWriter])(w)))
+		w.bw = bw
+	}
+	n, w.werr = w.bw.write(p)
+	return n, w.werr
+}
+
+pub fn (w Ref[BufferedWriter]) flush() error {
+	bw := w.bw
+	if bw == nil {
+		return nil
+	}
+	if w.werr != nil {
+		return w.werr
+	}
+	w.werr = bw.flush()
+	bw.reset(nil)
+	bufWriterPool.put(bw)
+	w.bw = nil
+	return w.werr
+}
+
+type BufferedWriterTimeoutWriter BufferedWriter
+
+pub fn (w Ref[BufferedWriterTimeoutWriter]) write(p []byte) (n int, err error) {
+	return writeWithByteTimeout(w.conn, w.byteTimeout, p)
+}
+
+// writeWithByteTimeout writes to conn.
+// If more than timeout passes without any bytes being written to the connection,
+// the write fails.
+fn writeWithByteTimeout(conn net.Conn, timeout time.Duration, p []byte) (n int, err error) {
+	if timeout <= 0 {
+		return conn.write(p)
+	}
+	for {
+		conn.setWriteDeadline(time.now().add(timeout))
+		nn, err := conn.write(p[n:])
+		n += nn
+		if n == len(p) || nn == 0 || !errors.Is(err, os.errDeadlineExceeded) {
+			// Either we finished the write, made no progress, or hit the deadline.
+			// Whichever it is, we're done now.
+			conn.setWriteDeadline(time.Time())
+			return n, err
+		}
+	}
+}
+
+fn mustUint31(v int32) uint32 {
+	if v < 0 || v > 2147483647 {
+		panic("out of range")
+	}
+	return uint32(v)
+}
+
+// bodyAllowedForStatus reports whether a given response status code
+// permits a body. See RFC 7230, section 3.3.
+fn bodyAllowedForStatus(status int) bool {
+	switch {
+	case status >= 100 && status <= 199:
+		return false
+	case status == 204:
+		return false
+	case status == 304:
+		return false
+	}
+	return true
+}
+
+type HttpError struct {
+	_       Incomparable
+	msg     string
+	timeout bool
+}
+
+pub fn (e Ref[HttpError]) error() string   { return e.msg }
+pub fn (e Ref[HttpError]) timeout() bool   { return e.timeout }
+pub fn (e Ref[HttpError]) temporary() bool { return true }
+
+var errTimeout error = Ref(HttpError(msg: "http2: timeout awaiting response headers", timeout: true))
+
+type ConnectionStater interface {
+	pub connectionState() tls.ConnectionState
+}
+
+var sorterPool = sync.Pool(new: fn() any { return Ref(Sorter()) })
+
+type Sorter struct {
+	v []string // owned by sorter
+}
+
+// Keys returns the sorted keys of h.
+//
+// The returned slice is only valid until s used again or returned to
+// its pool.
+pub fn (s Ref[Sorter]) keys(h Header) []string {
+	keys := s.v[:0]
+	for k := range h {
+		keys = append(keys, k)
+	}
+	s.v = keys
+	slices.sort(s.v)
+	return keys
+}
+
+// incomparable is a zero-width, non-comparable type. Adding it to a struct
+// makes that struct also non-comparable, and generally doesn't add
+// any size (as long as it's first).
+type Incomparable [0]fn()

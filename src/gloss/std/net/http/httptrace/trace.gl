@@ -1,0 +1,307 @@
+// Copyright 2016 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package httptrace provides mechanisms to trace the events within
+// HTTP client requests.
+package httptrace
+
+import (
+	"context"
+	"crypto/tls"
+	"internal/nettrace"
+	"net"
+	"net/textproto"
+	"time"
+)
+
+// unique type to prevent assignment.
+type ClientEventContextKey struct{}
+
+// ContextClientTrace returns the [ClientTrace] associated with the
+// provided context. If none, it returns nil.
+pub fn contextClientTrace(ctx context.Context) Ref[ClientTrace] {
+	trace, _ := ctx.value(ClientEventContextKey()).(Ref[ClientTrace])
+	return trace
+}
+
+// WithClientTrace returns a new context based on the provided parent
+// ctx. HTTP client requests made with the returned context will use
+// the provided trace hooks, in addition to any previous hooks
+// registered with ctx. Any hooks defined in the provided trace will
+// be called first.
+pub fn withClientTrace(ctx context.Context, trace Ref[ClientTrace]) context.Context {
+	ctx_ := ctx
+	if trace == nil {
+		panic("nil trace")
+	}
+	old := contextClientTrace(ctx_)
+	trace.compose(old)
+
+	ctx_ = context.withValue(ctx_, ClientEventContextKey(), trace)
+	if trace.hasNetHooks() {
+		nt := Ref(nettrace.Trace(
+			connectStart: trace.connectStart,
+			connectDone:  trace.connectDone,
+		))
+		if trace.DNSStart != nil {
+			nt.dnsStart = fn(name string) {
+				trace.DNSStart(DNSStartInfo(host: name))
+			}
+		}
+		if trace.DNSDone != nil {
+			nt.dnsDone = fn(netIPs []any, coalesced bool, err error) {
+				addrs := make([]net.IPAddr, len(netIPs))
+				for i, ip := range netIPs {
+					addrs[i] = ip.(net.IPAddr)
+				}
+				trace.DNSDone(DNSDoneInfo(
+					addrs:     addrs,
+					coalesced: coalesced,
+					err:       err,
+				))
+			}
+		}
+		ctx_ = context.withValue(ctx_, nettrace.TraceKey(), nt)
+	}
+	return ctx_
+}
+
+// ClientTrace is a set of hooks to run at various stages of an outgoing
+// HTTP request. Any particular hook may be nil. Functions may be
+// called concurrently from different goroutines and some may be called
+// after the request has completed or failed.
+//
+// ClientTrace currently traces a single HTTP request & response
+// during a single round trip and has no hooks that span a series
+// of redirected requests.
+//
+// See https://go.dev/blog/http-tracing for more.
+pub type ClientTrace struct {
+	// GetConn is called before a connection is created or
+	// retrieved from an idle pool. The hostPort is the
+	// "host:port" of the target or proxy. GetConn is called even
+	// if there's already an idle cached connection available.
+	pub getConn fn(hostPort string)
+
+	// GotConn is called after a successful connection is
+	// obtained. There is no hook for failure to obtain a
+	// connection; instead, use the error from
+	// Transport.RoundTrip.
+	pub gotConn fn(GotConnInfo)
+
+	// PutIdleConn is called when the connection is returned to
+	// the idle pool. If err is nil, the connection was
+	// successfully returned to the idle pool. If err is non-nil,
+	// it describes why not. PutIdleConn is not called if
+	// connection reuse is disabled via Transport.DisableKeepAlives.
+	// PutIdleConn is called before the caller's Response.Body.Close
+	// call returns.
+	// For HTTP/2, this hook is not currently used.
+	pub putIdleConn fn(err error)
+
+	// GotFirstResponseByte is called when the first byte of the response
+	// headers is available.
+	pub gotFirstResponseByte fn()
+
+	// Got100Continue is called if the server replies with a "100
+	// Continue" response.
+	pub got100Continue fn()
+
+	// Got1xxResponse is called for each 1xx informational response header
+	// returned before the final non-1xx response. Got1xxResponse is called
+	// for "100 Continue" responses, even if Got100Continue is also defined.
+	// If it returns an error, the client request is aborted with that error value.
+	pub got1xxResponse fn(code int, header textproto.MIMEHeader) error
+
+	// DNSStart is called when a DNS lookup begins.
+	pub DNSStart fn(DNSStartInfo)
+
+	// DNSDone is called when a DNS lookup ends.
+	pub DNSDone fn(DNSDoneInfo)
+
+	// ConnectStart is called when a new connection's Dial begins.
+	// If net.Dialer.DualStack (IPv6 "Happy Eyeballs") support is
+	// enabled, this may be called multiple times.
+	pub connectStart fn(network, addr string)
+
+	// ConnectDone is called when a new connection's Dial
+	// completes. The provided err indicates whether the
+	// connection completed successfully.
+	// If net.Dialer.DualStack ("Happy Eyeballs") support is
+	// enabled, this may be called multiple times.
+	pub connectDone fn(network, addr string, err error)
+
+	// TLSHandshakeStart is called when the TLS handshake is started. When
+	// connecting to an HTTPS site via an HTTP proxy, the handshake happens
+	// after the CONNECT request is processed by the proxy.
+	pub TLSHandshakeStart fn()
+
+	// TLSHandshakeDone is called after the TLS handshake with either the
+	// successful handshake's connection state, or a non-nil error on handshake
+	// failure.
+	pub TLSHandshakeDone fn(tls.ConnectionState, error)
+
+	// WroteHeaderField is called after the Transport has written
+	// each request header. At the time of this call the values
+	// might be buffered and not yet written to the network.
+	pub wroteHeaderField fn(key string, value []string)
+
+	// WroteHeaders is called after the Transport has written
+	// all request headers.
+	pub wroteHeaders fn()
+
+	// Wait100Continue is called if the Request specified
+	// "Expect: 100-continue" and the Transport has written the
+	// request headers but is waiting for "100 Continue" from the
+	// server before writing the request body.
+	pub wait100Continue fn()
+
+	// WroteRequest is called with the result of writing the
+	// request and any body. It may be called multiple times
+	// in the case of retried requests.
+	pub wroteRequest fn(WroteRequestInfo)
+}
+
+// WroteRequestInfo contains information provided to the WroteRequest
+// hook.
+pub type WroteRequestInfo struct {
+	// Err is any error encountered while writing the Request.
+	pub err error
+}
+
+// compose modifies t such that it respects the previously-registered hooks in old,
+// subject to the composition policy requested in t.Compose.
+fn (t Ref[ClientTrace]) compose(old Ref[ClientTrace]) {
+	if old == nil {
+		return
+	}
+	t.getConn = compose1to0(t.getConn, old.getConn)
+	t.gotConn = compose1to0(t.gotConn, old.gotConn)
+	t.putIdleConn = compose1to0(t.putIdleConn, old.putIdleConn)
+	t.gotFirstResponseByte = compose0to0(t.gotFirstResponseByte, old.gotFirstResponseByte)
+	t.got100Continue = compose0to0(t.got100Continue, old.got100Continue)
+	t.got1xxResponse = compose2to1(t.got1xxResponse, old.got1xxResponse)
+	t.DNSStart = compose1to0(t.DNSStart, old.DNSStart)
+	t.DNSDone = compose1to0(t.DNSDone, old.DNSDone)
+	t.connectStart = compose2to0(t.connectStart, old.connectStart)
+	t.connectDone = compose3to0(t.connectDone, old.connectDone)
+	t.TLSHandshakeStart = compose0to0(t.TLSHandshakeStart, old.TLSHandshakeStart)
+	t.TLSHandshakeDone = compose2to0(t.TLSHandshakeDone, old.TLSHandshakeDone)
+	t.wroteHeaderField = compose2to0(t.wroteHeaderField, old.wroteHeaderField)
+	t.wroteHeaders = compose0to0(t.wroteHeaders, old.wroteHeaders)
+	t.wait100Continue = compose0to0(t.wait100Continue, old.wait100Continue)
+	t.wroteRequest = compose1to0(t.wroteRequest, old.wroteRequest)
+}
+
+fn compose0to0[F fn()](f1, f2 F) F {
+	if f1 == nil {
+		return f2
+	}
+	if f2 == nil {
+		return f1
+	}
+	return fn() {
+		f1()
+		f2()
+	}
+}
+
+fn compose1to0[F fn(A), A any](f1, f2 F) F {
+	if f1 == nil {
+		return f2
+	}
+	if f2 == nil {
+		return f1
+	}
+	return fn(a A) {
+		f1(a)
+		f2(a)
+	}
+}
+
+fn compose2to0[F fn(A, B), A, B any](f1, f2 F) F {
+	if f1 == nil {
+		return f2
+	}
+	if f2 == nil {
+		return f1
+	}
+	return fn(a A, b B) {
+		f1(a, b)
+		f2(a, b)
+	}
+}
+
+fn compose2to1[F fn(A, B) R, A, B, R any](f1, f2 F) F {
+	if f1 == nil {
+		return f2
+	}
+	if f2 == nil {
+		return f1
+	}
+	return fn(a A, b B) R {
+		f1(a, b)
+		return f2(a, b)
+	}
+}
+
+fn compose3to0[F fn(A, B, C), A, B, C any](f1, f2 F) F {
+	if f1 == nil {
+		return f2
+	}
+	if f2 == nil {
+		return f1
+	}
+	return fn(a A, b B, c C) {
+		f1(a, b, c)
+		f2(a, b, c)
+	}
+}
+
+// DNSStartInfo contains information about a DNS request.
+pub type DNSStartInfo struct {
+	pub host string
+}
+
+// DNSDoneInfo contains information about the results of a DNS lookup.
+pub type DNSDoneInfo struct {
+	// Addrs are the IPv4 and/or IPv6 addresses found in the DNS
+	// lookup. The contents of the slice should not be mutated.
+	pub addrs []net.IPAddr
+
+	// Err is any error that occurred during the DNS lookup.
+	pub err error
+
+	// Coalesced is whether the Addrs were shared with another
+	// caller who was doing the same DNS lookup concurrently.
+	pub coalesced bool
+}
+
+fn (t Ref[ClientTrace]) hasNetHooks() bool {
+	if t == nil {
+		return false
+	}
+	return t.DNSStart != nil || t.DNSDone != nil || t.connectStart != nil || t.connectDone != nil
+}
+
+// GotConnInfo is the argument to the [ClientTrace.GotConn] function and
+// contains information about the obtained connection.
+pub type GotConnInfo struct {
+	// Conn is the connection that was obtained. It is owned by
+	// the http.Transport and should not be read, written or
+	// closed by users of ClientTrace.
+	pub conn net.Conn
+
+	// Reused is whether this connection has been previously
+	// used for another HTTP request.
+	pub reused bool
+
+	// WasIdle is whether this connection was obtained from an
+	// idle pool.
+	pub wasIdle bool
+
+	// IdleTime reports how long the connection was previously
+	// idle, if WasIdle is true.
+	pub idleTime time.Duration
+}

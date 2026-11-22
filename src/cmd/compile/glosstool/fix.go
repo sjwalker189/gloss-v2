@@ -605,8 +605,19 @@ func (x *fixer) compositeLit(lit *syntax.CompositeLit, parent syntax.Node) {
 		if isMap && len(lit.ElemList) == 0 {
 			body = ":"
 		}
+		// A call argument of constants of a type other than theirs
+		// ([]byte{'a'} to a generic slices.Contains) keeps its type: the
+		// parameter may give none.
+		constArg := false
+		if _, isCall := parent.(*syntax.CallExpr); isCall && !inferred {
+			for _, e := range lit.ElemList {
+				if _, ok := syntax.Unparen(e).(*syntax.BasicLit); ok {
+					constArg = true
+				}
+			}
+		}
 		short := lit.Type == nil ||
-			typ == under && (expectsType(lit, parent) || len(lit.ElemList) > 0 && inferred)
+			typ == under && !constArg && (expectsType(lit, parent) || len(lit.ElemList) > 0 && inferred)
 		if short {
 			if lit.Type != nil {
 				x.replace(x.off(syntax.StartPos(lit.Type)), lb+1, "["+body)
