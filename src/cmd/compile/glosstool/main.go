@@ -37,6 +37,8 @@ func main() {
 		os.Exit(runFix(os.Args[2:]))
 	case "port":
 		os.Exit(runPort(os.Args[2:]))
+	case "idiom":
+		os.Exit(runIdiom(os.Args[2:]))
 	case "lsp":
 		if err := runLSP(os.Stdin, os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, "glosstool lsp:", err)
