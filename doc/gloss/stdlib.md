@@ -52,6 +52,12 @@ built on (`iter`), or the runtime's clocks and timers (`time`). Their Gloss vers
 wrap Go's. The Odin runtime will implement them natively. Library code,
 the rest, is rewritten in Gloss.
 
+`misc/gloss/stdport/facade` writes such a package from Go's: the
+`gloss/sys` wrappers of its functions, variables and constants
+(`src/gloss/sys/P.gl`) and the Gloss package that aliases its types and
+calls the wrappers, with Go's doc comments (`go run
+misc/gloss/stdport/facade/main.go [-skip Names] os`).
+
 Go's internal packages that the library code uses reach it the same way:
 `glosstool port` rewrites `bytealg.IndexByteString` to
 `sys.indexByteString`, `godebug.New` to `sys.godebugNew` (GODEBUG
@@ -195,6 +201,7 @@ Ports go bottom up, each wave using only the ones before it.
 | `math/rand` | done: as Go's (the deprecated global `seed` and `read` still to drop); the same sequences as Go's for every source and distribution |
 | `math/rand/v2` | done: as Go's (`rand.n` is `N`; no `uintptr` in its constraint); PCG and ChaCha8 give Go's sequences |
 | `time` | done: runtime-backed (the runtime's clocks and timers): `Time`, `Duration`, `Location`, `Timer`, ... are Go's (through `gloss/sys`), so Go packages that take and return times work with Gloss code; functions wrap Go's; layouts and units are Gloss constants (`time.RFC3339`, `time.second`) |
+| `os` | done: runtime-backed (system calls): made by `misc/gloss/stdport/facade`; `File`, `FileInfo`, `Process`, ... are Go's; the functions wrap Go's (no deprecated ones); `uintptr` file descriptors are `uint` |
 | `net/mail` | done: as Go's; identical to Go on differential tests |
 | `archive/tar`, `archive/zip`, `mime/multipart` | done: as Go's (embedded headers are named fields: `f.fileHeader.name`); read Go's test archives identically and write byte-identical archives |
 | `text/template/parse` | done: as Go's, but a complex constant's `NumberNode` holds `real` and `imag` parts (Gloss has no complex numbers); the same trees and errors as Go's |
