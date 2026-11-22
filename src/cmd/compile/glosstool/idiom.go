@@ -17,8 +17,10 @@ package main
 // code calls, and a pub f wraps it. The callers in other packages (and the
 // package's tests, test/gloss and the examples) are bridged to the old
 // shape (f(x).get(), f(x).unwrap(-1)), which a later pass can make
-// idiomatic. A function used as a value outside its package, or a method,
-// keeps its signature.
+// idiomatic. A function used as a value outside its package keeps its
+// signature. Pub methods of pub types convert the same way (x.mRaw), except
+// those an interface asks for (Read, Scan, ...): changing them would break
+// the types that implement it.
 //
 //	glosstool idiom [-n] [-only pkg,...] root...
 
@@ -101,6 +103,9 @@ func runIdiom(args []string) int {
 			onlySet["gloss/std/"+o] = true
 		}
 	}
+	// The interfaces of every package loaded or imported keep the methods
+	// they ask for as they are.
+	iface := newIdiomIfaces(pkgs)
 	// Plan: the convertible functions of the standard packages.
 	funcs := map[string]*idiomFunc{}
 	for _, p := range pkgs {
@@ -116,14 +121,25 @@ func runIdiom(args []string) int {
 			}
 			for _, d := range f.ast.DeclList {
 				fd, ok := d.(*syntax.FuncDecl)
-				if !ok || fd.Recv != nil || !fd.Pub || fd.Body == nil {
+				if !ok || !fd.Pub || fd.Body == nil {
 					continue
 				}
 				obj, ok := p.info.Defs[fd.Name].(*types2.Func)
-				if !ok || strings.HasPrefix(obj.Name(), "Gloss__") || obj.Signature().Recv() != nil {
-					continue // (a method, lowered)
+				if !ok || strings.HasPrefix(obj.Name(), "Gloss__") {
+					continue // (lowered)
+				}
+				recvName := ""
+				if fd.Recv != nil {
+					tn := idiomRecvType(obj)
+					if tn == nil || !tn.Exported() || len(fd.TParamList) > 0 || iface.wants(obj) {
+						continue
+					}
+					recvName = tn.Name() + "."
 				}
 				k := idiomKindOf(obj, fd)
+				if k == kindResult && idiomPartial(f.src, f.x.off(fd.Pos())) {
+					k = 0 // (its value comes with its error: the pair stays)
+				}
 				// A package that declares Result, Option or List (sql's
 				// Result) hides the prelude's.
 				for name, kinds := range map[string][]idiomKind{"Result": {kindResult}, "Option": {kindOption, kindIndex}, "List": {kindList}, "Ok": {kindResult}, "Err": {kindResult}, "Some": {kindOption, kindIndex}, "None": {kindOption, kindIndex}} {
@@ -136,7 +152,7 @@ func runIdiom(args []string) int {
 					}
 				}
 				if k != 0 {
-					key := p.path + "." + obj.Name()
+					key := p.path + "." + recvName + obj.Name()
 					raw := strings.ToLower(fd.Name.Value[:1]) + fd.Name.Value[1:] + "Raw"
 					funcs[key] = &idiomFunc{key: key, kind: k, decl: fd, file: f, obj: obj, raw: raw}
 				}
@@ -162,8 +178,18 @@ func runIdiom(args []string) int {
 					return false
 				}
 				if nm, ok := n.(*syntax.Name); ok {
-					if obj, ok := p.info.Uses[nm].(*types2.Func); ok && obj.Pkg() != nil && obj.Signature().Recv() == nil {
-						if fn := funcs[obj.Pkg().Path()+"."+obj.Name()]; fn != nil {
+					o := p.info.Uses[nm]
+					if o == nil && len(stack) > 0 {
+						// A method named in lowerCamel (x.float() for
+						// Float) is recorded as a selection only.
+						if sel, ok := stack[len(stack)-1].(*syntax.SelectorExpr); ok && sel.Sel == nm {
+							if sl := p.info.Selections[sel]; sl != nil {
+								o = sl.Obj()
+							}
+						}
+					}
+					if obj, ok := o.(*types2.Func); ok && obj.Pkg() != nil {
+						if fn := funcs[idiomKey(obj)]; fn != nil {
 							u := use{p: p, f: f, n: nm, fn: fn}
 							// nm, or pkg.nm, as the Fun of a call
 							var fun syntax.Node = nm
@@ -184,8 +210,8 @@ func runIdiom(args []string) int {
 									u.multi = i > 0 && idiomMultiUse(p.info, stack[:i], c)
 								}
 							}
-							if u.call == nil && p.path != fn.obj.Pkg().Path() {
-								fn.bad = true
+							if u.call == nil && (p.path != fn.obj.Pkg().Path() || fn.decl.Recv != nil) {
+								fn.bad = true // (a method value would change type)
 							}
 							uses = append(uses, u)
 						}
@@ -252,11 +278,21 @@ func runIdiom(args []string) int {
 		// The declaration starts at its pub: pub fn name.
 		nameAt := x.off(fd.Name.Pos())
 		start := bytes.LastIndex(fn.file.src[:nameAt], []byte("pub"))
-		if start < 0 || strings.Join(strings.Fields(string(fn.file.src[start:nameAt])), " ") != "pub fn" {
+		head := ""
+		if start >= 0 {
+			head = strings.Join(strings.Fields(string(fn.file.src[start:nameAt])), " ")
+		}
+		if fd.Recv == nil && head != "pub fn" || fd.Recv != nil && !strings.HasPrefix(head, "pub fn (") {
 			fmt.Fprintf(os.Stderr, "%s: no pub fn before %s\n", fn.file.name, fd.Name.Value)
 			continue
 		}
-		x.replace(start, x.off(fd.Name.Pos())+len(fd.Name.Value), "fn "+fn.raw)
+		if fd.Recv != nil {
+			// pub fn (r T) name → fn (r T) nameRaw
+			x.replace(start, start+len("pub "), "")
+			x.replace(nameAt, nameAt+len(fd.Name.Value), fn.raw)
+		} else {
+			x.replace(start, x.off(fd.Name.Pos())+len(fd.Name.Value), "fn "+fn.raw)
+		}
 		x.replace(start, start, idiomWrapper(fn, x)+"\n\n// "+fn.raw+" is "+fd.Name.Value+" with Go's results.\n")
 	}
 	// Write.
@@ -290,7 +326,7 @@ func isFacadeSrc(src []byte) bool {
 
 // idiomKindOf returns how the function's Go shape converts, or 0.
 func idiomKindOf(obj *types2.Func, fd *syntax.FuncDecl) idiomKind {
-	if idiomKeep[obj.Pkg().Path()+"."+obj.Name()] || obj.Pkg().Path() == "gloss/std/net" && strings.HasPrefix(obj.Name(), "Lookup") {
+	if idiomKeep[idiomKey(obj)] || obj.Pkg().Path() == "gloss/std/net" && strings.HasPrefix(obj.Name(), "Lookup") {
 		return 0
 	}
 	sig := obj.Signature()
@@ -343,6 +379,12 @@ var idiomKeep = map[string]bool{
 	"gloss/std/go/build.ArchChar":                    true,
 	"gloss/std/io.ReadAll":                           true,
 	"gloss/std/net/url.ParseQuery":                   true,
+	"gloss/std/bufio.ReadWriter.ReadBytes":           true,
+	"gloss/std/bufio.ReadWriter.ReadSlice":           true,
+	"gloss/std/bufio.ReadWriter.ReadString":          true,
+	"gloss/std/bufio.ReadWriter.Peek":                true,
+	"gloss/std/go/types.Config.Check":                true,
+	"gloss/std/encoding/json.Number.Float64":         true,
 }
 
 // returnsMinusOne reports whether the function returns -1 somewhere.
@@ -391,6 +433,23 @@ func idiomWrapper(fn *idiomFunc, x *fixer) string {
 	}
 	call := fn.raw + targs + "(" + strings.Join(args, ", ") + ")"
 	head := "pub fn " + fd.Name.Value + tparams + "(" + strings.Join(params, ", ") + ") "
+	if r := fd.Recv; r != nil {
+		// The receiver clause, from the source: (b Ref[Buffer]).
+		src := fn.file.src[:x.off(fd.Name.Pos())]
+		open := bytes.LastIndex(src, []byte("fn ("))
+		close := bytes.LastIndexByte(src, ')')
+		recv := strings.TrimSpace(string(src[open+len("fn (") : close]))
+		rn := "r__"
+		if r.Name != nil && r.Name.Value != "_" {
+			rn = r.Name.Value
+		} else if r.Name == nil {
+			recv = rn + " " + recv
+		} else {
+			recv = rn + strings.TrimPrefix(recv, "_")
+		}
+		call = rn + "." + call
+		head = "pub fn (" + recv + ") " + fd.Name.Value + "(" + strings.Join(params, ", ") + ") "
+	}
 	switch fn.kind {
 	case kindResult:
 		t := x.text(ft.ResultList[0].Type)
@@ -457,16 +516,35 @@ func checkIdiomPkg(dir, path string, files []*idiomFile) *idiomPkg {
 		asts = append(asts, f.ast)
 	}
 	p.info = &types2.Info{
-		Types: map[syntax.Expr]types2.TypeAndValue{},
-		Defs:  map[*syntax.Name]types2.Object{},
-		Uses:  map[*syntax.Name]types2.Object{},
+		Types:      map[syntax.Expr]types2.TypeAndValue{},
+		Defs:       map[*syntax.Name]types2.Object{},
+		Uses:       map[*syntax.Name]types2.Object{},
+		Selections: map[*syntax.SelectorExpr]*types2.Selection{},
 	}
+	imports := []string{preludePath}
+	for _, f := range asts {
+		for _, d := range f.DeclList {
+			if id, ok := d.(*syntax.ImportDecl); ok && id.Path != nil {
+				if ip, err := unquote(id.Path.Value); err == nil {
+					imports = append(imports, glossStdPath(ip))
+				}
+			}
+		}
+	}
+	resolveExports(dir, imports)
 	conf := types2.Config{
 		Gloss:        true,
 		GlossNoLower: true,
 		Importer:     &exportImporter{dir: dir, packages: make(map[string]*types2.Package), gloss: true},
 		Sizes:        types2.SizesFor("gc", runtime.GOARCH),
-		Error:        func(error) {},
+		Error: func(err error) {
+			if os.Getenv("IDIOMDEBUG") != "" {
+				fmt.Fprintln(os.Stderr, "typecheck:", err)
+			}
+		},
+	}
+	if path != preludePath {
+		conf.GlossPrelude = preludePath
 	}
 	p.pkg, _ = conf.Check(path, asts, p.info)
 	return p
@@ -517,6 +595,119 @@ func idiomMultiUse(info *types2.Info, stack []syntax.Node, c *syntax.CallExpr) b
 		}
 	case *syntax.CallExpr:
 		return len(p.ArgList) == 1 && p.ArgList[0] == syntax.Expr(c)
+	}
+	return false
+}
+
+// idiomRecvType returns the named type of the method's receiver, or nil.
+func idiomRecvType(obj *types2.Func) *types2.TypeName {
+	r := obj.Signature().Recv()
+	if r == nil {
+		return nil
+	}
+	t := r.Type()
+	if p, ok := t.(*types2.Pointer); ok {
+		t = p.Elem()
+	}
+	if n, ok := t.(*types2.Named); ok {
+		return n.Origin().Obj()
+	}
+	return nil
+}
+
+// idiomKey returns the plan key of a function or concrete method.
+func idiomKey(obj *types2.Func) string {
+	if obj.Signature().Recv() == nil {
+		return obj.Pkg().Path() + "." + obj.Name()
+	}
+	tn := idiomRecvType(obj)
+	if tn == nil {
+		return ""
+	}
+	if _, ok := tn.Type().Underlying().(*types2.Interface); ok {
+		return "" // (a call through an interface)
+	}
+	return obj.Pkg().Path() + "." + tn.Name() + "." + obj.Name()
+}
+
+// idiomIfaces are the interfaces of a set of packages, by method name.
+type idiomIfaces map[string][]*types2.Interface
+
+func newIdiomIfaces(pkgs []*idiomPkg) idiomIfaces {
+	m := idiomIfaces{}
+	seen := map[*types2.Package]bool{}
+	var visit func(p *types2.Package, imported bool)
+	visit = func(p *types2.Package, imported bool) {
+		if p == nil || seen[p] {
+			return
+		}
+		seen[p] = true
+		for _, name := range p.Scope().Names() {
+			if imported && !token_IsExported(name) {
+				continue // (only what other packages can implement)
+			}
+			if tn, ok := p.Scope().Lookup(name).(*types2.TypeName); ok {
+				if it, ok := tn.Type().Underlying().(*types2.Interface); ok {
+					for i := 0; i < it.NumMethods(); i++ {
+						m[it.Method(i).Name()] = append(m[it.Method(i).Name()], it)
+					}
+				}
+			}
+		}
+		for _, q := range p.Imports() {
+			visit(q, true)
+		}
+	}
+	for _, p := range pkgs {
+		visit(p.pkg, false)
+	}
+	return m
+}
+
+// wants reports whether an interface may ask for the method obj: some
+// interface has a method of that name with as many parameters and
+// results. (Matching by shape rather than by types2.Implements is
+// deliberately conservative: each package is checked with its own
+// importer, so the same interface can come from several of them.)
+func (m idiomIfaces) wants(obj *types2.Func) bool {
+	sig := obj.Signature()
+	for _, it := range m[obj.Name()] {
+		for i := 0; i < it.NumMethods(); i++ {
+			im := it.Method(i)
+			if im.Name() != obj.Name() {
+				continue
+			}
+			isig := im.Signature()
+			if isig.Params().Len() == sig.Params().Len() && isig.Results().Len() == sig.Results().Len() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func token_IsExported(name string) bool {
+	return name != "" && name[0] >= 'A' && name[0] <= 'Z'
+}
+
+// idiomPartial reports whether the doc comment before the declaration at
+// off says that the function returns data along with its error (the data
+// read before the error, a partial result): a Result would lose it.
+func idiomPartial(src []byte, off int) bool {
+	lines := strings.Split(string(src[:off]), "\n")
+	var doc []string
+	for i := len(lines) - 2; i >= 0; i-- {
+		l := strings.TrimSpace(lines[i])
+		if !strings.HasPrefix(l, "//") {
+			break
+		}
+		doc = append(doc, l)
+	}
+	d := strings.ToLower(strings.Join(doc, " "))
+	for _, phrase := range []string{"before the error", "partial", "along with", "the error itself", "returned data", "data read", "even if", "as well as an error", "and an error"} {
+		if strings.Contains(d, phrase) {
+			return true
+		}
 	}
 	return false
 }

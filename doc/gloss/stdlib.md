@@ -129,8 +129,9 @@ registers (`ssa.CanSSA`), so `Option[(string, string)]` costs what Go's
 ## The idiom pass
 
 `glosstool idiom root...` gives the ported and runtime-backed packages
-(not `internal/` ones, which are plumbing) their Gloss API, for the pub package-level functions whose Go shape it
-recognizes:
+(not `internal/` ones, which are plumbing) their Gloss API, for the pub
+package-level functions, and the pub methods of pub types, whose Go shape
+it recognizes:
 
 | Go | Gloss |
 |---|---|
@@ -143,17 +144,24 @@ The original becomes the private `fRaw`, which the package's own code
 calls, and the pub `f` is a small wrapper the compiler inlines. Callers in
 other packages are bridged to the old shape (`f(x).get()`,
 `f(x).unwrap(-1)`); a call whose results are unused needs no bridge.
-Methods keep Go's shapes (many implement Go interfaces: `Read`, `Write`,
-`MarshalJSON`), and so do functions used as values outside their package
-and those whose value comes with an error, which their docs state:
+A method keeps Go's shape when an interface may ask for it: when some
+interface of a package loaded or imported has a method of that name with
+as many parameters and results (`Read`, `Write`, `MarshalJSON`,
+`ReadString`). So do methods used as values, functions used as values
+outside their package, and functions and methods whose value comes with an
+error, which their docs state (the pass reads "before the error",
+"partial", "along with" and similar in the doc comment):
 counts (`io.readFull`'s bytes read, `fmt.fprintf`'s), partial results
 (`go/parser`'s ASTs, `io.readAll`'s data, `net.lookupX`'s records,
-`url.parseQuery`'s values) and `sort.find`'s insertion point
+`url.parseQuery`'s values, `bytes.Buffer.readString`'s line,
+`base64.Encoding.decodeString`'s bytes, `go/types.Config.check`'s package)
+and `sort.find`'s insertion point
 (`idiomKeep` in `cmd/compile/glosstool/idiom.go`). A package that declares
 its own `Result` (`database/sql`) keeps Go's shape for that kind.
 
 After regenerating a package (`glosstool port`, the facade generator),
-run the pass again over `src/gloss/std test/gloss doc/byexample`.
+run the pass again over `src/gloss/std test/gloss doc/byexample`, and
+bridge `doc/byexample/gen` by hand if it calls a converted API.
 
 ## Calls of APIs that changed
 
