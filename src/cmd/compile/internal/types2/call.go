@@ -170,6 +170,12 @@ func (check *Checker) instantiateSignature(pos syntax.Pos, expr syntax.Expr, typ
 }
 
 func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
+	if call.Spawn && !check.spawnFunc(call) {
+		check.use(call.ArgList...)
+		x.invalidate()
+		x.expr = call
+		return statement
+	}
 	if call.Cast && check.nonNil() {
 		check.errorf(call.Pos(), InvalidConversion, "Gloss has no cast: write the conversion %s(x)", syntax.String(call.Fun))
 	}
@@ -1081,6 +1087,10 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 	}
 	if obj == nil && check.gloss() && check.refMethod(x, e) {
 		// Gloss: r.Get or r.Set of a Ref
+		return
+	}
+	if obj == nil && check.gloss() && check.chanMethod(x, e) {
+		// Gloss: ch.send, ch.receive or ch.close of a channel
 		return
 	}
 	if obj == nil {

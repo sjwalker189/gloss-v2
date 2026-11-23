@@ -88,18 +88,22 @@ fn naturals() iter.Seq[int] {
 	}
 }
 
-// Goroutines and channels
-ch := chan string(2)              // make(chan string, 2)
-go { ch <- "ping" }
-fn worker(done send chan bool) { done <- true }
+// Tasks and channels
+t := spawn fetch(url)               // a Task[Page]; fetch runs in a new goroutine
+page := t.wait()
+ch := chan[string](2)               // make(chan string, 2)
+spawn { ch.send("ping") }
+msg := ch.receive()                 // an Option: None once ch is closed
+fn worker(done send chan[bool]) { done.send(true) }
 
 // Deep copies and comparisons, generated per type
 c := clone team
-same := cmp(team, c)
+same := matches(team, c)
 
-// Explicit overloading, Odin-style casts
+// Explicit overloading; conversions are T(x)
 fn area = { areaCircle, areaRect }
-f := cast(float32) n
+f := float32(n)
+bits := transmute(uint32) f
 
 // Implicit context: scoped to the function and its callees
 fn handle(r Request) {
@@ -127,17 +131,17 @@ c.inc()
 | Functions | declared with `fn`; `pub` marks what other packages can use (`pub fn`, `pub type`, `pub var`, `pub const`, methods), and capitalization doesn't decide visibility: functions, methods and local variables are lowerCamelCase, and a `pub` function's Go name is capitalized (`pub fn words` is Go's `Words`, so `pub fn (s Shape) string()` satisfies `fmt.Stringer`). Go's functions and methods are called in lowerCamelCase too: `fmt.println` is `fmt.Println`, and a leading initialism is lower case (`utf8.validString`, `http.newRequest`; `URLPath` is `urlPath`). Types, constants and package variables start with a capital letter: `time.Saturday`, `math.Pi`, `io.EOF`. A struct field marked `pub` (`pub name string`) is visible to other packages (and to Go's reflection, as in `encoding/json`); other fields are private to the package. The methods of a `pub` interface are pub (so `pub` methods and Go's implement it), and a method of another interface can be marked `pub` (`pub flush() error`). A private field and a `pub` method may share a name (`next`): `x.next()` calls the method, and `(x.next)()` a function the field holds. Keywords can follow `.` (`xs.map`, `errors.is`) |
 | Labeled arguments | `f(a: 1, b: 2)` in any order, `f(:a)` for `f(a: a)`; a call is all positional or all labeled |
 | Default values | `fn dial(host string, port int = 80, tls bool = false)`: trailing parameters of a declared function or method can have constant default values; a call leaves them out from the end, or labels the others (`dial(host: "x", tls: true)`). A function value's type has no defaults. Each default is a hidden package constant (`GlossDefault_dial_port`), so callers in other packages see it |
-| Constructors | `T(f: v, ...)` or positionally `T(a, b)` constructs a struct value (all fields, in order); `T()` is the zero value; an object literal `{f: v, ...}` or `{a, b}` takes its type from the context (assignment, argument, `append` element, return, field, element, comparison operand). Converting between struct types is `cast(T) x` |
+| Constructors | `T(f: v, ...)` or positionally `T(a, b)` constructs a struct value (all fields, in order); `T()` is the zero value; an object literal `{f: v, ...}` or `{a, b}` takes its type from the context (assignment, argument, `append` element, return, field, element, comparison operand). Converting between struct types is `T(x)` |
 | Spread | `T(...src, f: v)` copies same-named fields; later elements win. A field whose source has the wrong type is an error only if its value is used: not when a later element sets it, nor when its type has size zero (a typestate marker: `Server[Connected](...s)`) |
 | Slices and maps | Go's `[]T` and `map[K, V]`, without methods: `[a, b, c]` and `{k: v, ...}` (`{}` is empty); with no expected type, a literal is a slice or map whose element type is the first typed element's (`[Shape.Circle(r: 1), Empty]`) or the default type of the constants (`[1, 2.5]` is `[]float`); `[]` and `{}` need an expected type. `[N]T` arrays take list literals too |
 | `List[T]`, `Map[K, V]` | prelude types made of a slice and a map, with chainable methods (`map`, `filter`, `reduce`, `find`, `groupBy`, ..., `keys`, `values`, `entries`, `get`): a literal is a List or Map where one is expected, `List(xs)` and `Map(m)` convert (inferring the type arguments), `xs.slice()` hands back the slice; indexing, `len`, `append` and `range` work as for slices and maps |
 | Pipelines | `x \|> f` is `f(x)`, `x \|> f(a)` is `f(x, a)`, `x \|> f(a, _)` is `f(a, x)`, `x \|> _.m(a)` is `x.m(a)` (Scala-style); binds tighter than comparisons and looser than `+` (as in Gleam) |
 | Overload sets | `fn name = { f, g }`; resolved by argument types at compile time |
-| Casts | `cast(T) x`, `transmute(T) x` (same size, no pointers), `auto_cast x` |
+| Conversions | `T(x)`; `transmute(T) x` reinterprets bits (same size, no pointers). Odin's `cast(T) x` and `auto_cast x` are errors (the ported std still uses them) |
 | Tuples | `(a, b)`, `t.0`, destructuring, `f(...t)`; multi-valued calls are tuples where a value is expected; `f(...xs)` and `append(xs, ...ys)` also spread slices, like Go's `xs...` |
 | Enums | unit `V`, tuple `V(T, U)` and struct `V(f T, g U)` variants, constructed `V(a, b)` or `V(f: a, g: b)`; generic enums; `T.V`, or `V` alone where the type is expected (including arguments and `==` operands; `.V` also works); recursive enums hold `Ref[T]`s (`Add(Ref(l), Ref(r))`); the zero value is the first variant (`None` for `Option`) |
 | Pointers | Go's `*T`, `&x` (of any variable, field or element), `*p` and pointer receivers; `&T(...)` makes a new value (there is no `new`). A pointer is never nil in Gloss code: `nil` is not a pointer, an absent one is `Option[*T]`, and a type holding a pointer has no zero value, so `var x T` needs a value, a constructor must give pointer fields, `make([]*T, n)` must be empty (`make([]*T, 0, n)`), and a map of pointers is read with `Map(m).get(k)`. The standard library (`gloss/...`) is exempt: ported from Go, it still uses nil pointers, so a pointer it returns may be nil, and its types keep Go's zero values. `Ref[T]` is another name for `*T`, with `Ref(v)` (a new pointer to a copy of `v`), `r.get()` and `r.set(v)`, kept for code written before pointers came back |
-| Immutable parameters | parameters and receivers can't be assigned or changed in place (`p.x = 1`, `n++`), as in OCaml; local variables can. What a parameter refers to can change: the value of a Ref, and the elements of slices and maps. A method with a `Ref[T]` receiver can be called on a local variable of type `T` (it borrows it) but not on a parameter |
+| Immutable parameters | parameters and receivers can't be assigned or changed in place (`p.x = 1`, `n++`); local variables can. What a parameter points to can change: the value of a `*T`, and the elements of slices and maps. A method with a pointer receiver can be called on a local variable (it takes its address) |
 | Shadowing `:=` | when no name on the left of `:=` is new, it declares new variables that shadow the old ones for the rest of the block, possibly of other types: `srv := srv.connect()` steps a typestate value to its next state; when some name is new, the others are assigned, as in Go |
 | Patterns in `if` and `for` | `if pattern := x { ... } else ...`: the block runs if the enum, tuple or union value `x` matches the pattern (a pattern rather than plain names on the left of `:=`), with its bindings in scope; need not be exhaustive. `for pattern := x { ... }` loops while `x` matches |
 | Constants | `const`, as in Go, without `iota` |
@@ -156,9 +160,10 @@ c.inc()
 | `todo` | `todo` and `todo("message")`: an expression of any (expected) type, or a statement ending a function, that panics if evaluated; the compiler warns about each one |
 | `inspect` | `inspect(v)` returns `v` in Gloss syntax: `Point(X: 1)`, `[1, 2]`, `{"a": 1}`, `Shape.Rect(w: 2, h: 3)`, `Some(3)` |
 | `unwrap`, `okOr` | `o.unwrap(fallback)` on `Option` and `Result` always takes the value to use instead; nothing in the prelude panics. `o.okOr(err)` turns an `Option` into a `Result`, for `?`: `k, v := strings.cut(s, "=").okOr(errBad)?` |
-| `clone`, `cmp` | `clone x` is a deep copy (slices, maps, Refs, structs, enums, tuples; strings are shared, channels and functions copied as references); `cmp(a, b)` is deep equality (nil and empty slices or maps are equal). For types known at compile time the compiler generates a copy or comparison function per type (`reflectdata/gloss_deep.go`); generic code uses the prelude's reflective versions |
+| `clone`, `matches` | `clone x` is a deep copy (slices, maps, pointers, structs, enums, tuples; strings are shared, channels and functions copied as references); `matches(a, b)` is deep equality (nil and empty slices or maps are equal). For types known at compile time the compiler generates a copy or comparison function per type (`reflectdata/gloss_deep.go`); generic code uses the prelude's reflective versions |
 | Generators | a function returning `iter.Seq[T]` (or `iter.Seq2`, `Seq[T]`) with `yield v` statements is an iterator; stopping the loop early stops it |
-| Goroutines and channels | `chan T()` and `chan T(n)` make channels; `send chan T`, `recv chan T` are Go's `chan<- T`, `<-chan T`; `go { ... }` and `defer { ... }` run blocks |
+| Tasks | `spawn f(x)` calls f in a new goroutine (f and x are evaluated first) and is a `Task[T]` of its result (`Task[()]` without one); `t.wait()` waits and returns it, `t.done()` reports whether it has. `spawn { ... }` runs a block; as a statement spawn drops the Task. Go's `go` is an error in Gloss code (the std still uses it) |
+| Channels | `chan[T]` (like `map[K, V]`; Go's `chan T` is also accepted); `chan[T]()` and `chan[T](n)` make channels; `send chan[T]`, `recv chan[T]` are Go's `chan<- T`, `<-chan T`. Methods instead of arrows: `ch.send(v)`, `ch.receive()` (an `Option[T]`, None once closed and empty), `ch.close()`; `<-ch` and `ch <- v` are errors in Gloss code. `select` cases are the same calls: `case x := ch.receive():`, `case ch.send(v):`, `case time.after(d).receive():`. `for v := range ch` as in Go |
 | Go interop | import any Go package; calls of functions returning `(..., error)` used as a single value are `Result`s, while `v, err := f()` still works |
 
 ### Removed from Go

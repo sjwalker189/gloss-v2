@@ -437,8 +437,9 @@ type (
 	}
 
 	Operation struct {
-		Op   Operator
-		X, Y Expr // Y == nil means unary expression
+		Op     Operator
+		X, Y   Expr // Y == nil means unary expression
+		Method bool // Gloss: <-X made from the channel method X.receive()
 		expr
 	}
 
@@ -453,6 +454,7 @@ type (
 		Prefix    bool   // Gloss: clone x, written without parentheses
 		StrHeader bool   // Gloss: unsafe.String(data, len) of an enum's split string, made without checks
 		Cast      bool   // Gloss: cast(Fun) x
+		Spawn     bool   // Gloss: spawn f(args), as Fun(f, args): the checker picks Fun (a Gloss_spawn function)
 		expr
 	}
 
@@ -579,6 +581,7 @@ type (
 
 	SendStmt struct {
 		Chan, Value Expr // Chan <- Value
+		Method      bool // Gloss: made from the channel method Chan.send(Value)
 		simpleStmt
 	}
 
@@ -609,6 +612,7 @@ type (
 		Tok     token // Go or Defer
 		Call    Expr
 		DeferAt Expr // argument to runtime.deferprocat
+		Spawn   bool // Gloss: spawn f(x), a go statement
 		stmt
 	}
 

@@ -1181,6 +1181,10 @@ func (p *parser) callStmt() *CallStmt {
 	s := new(CallStmt)
 	s.pos = p.pos()
 	s.Tok = p.tok // _Defer or _Go
+	if p.gloss && p.tok == _Name && p.lit == "spawn" {
+		s.Tok = _Go
+		s.Spawn = true
+	}
 	p.next()
 
 	if p.gloss && p.tok == _Lbrace {
@@ -1738,7 +1742,7 @@ func (p *parser) typeOrNil1() Expr {
 		if p.got(_Arrow) {
 			t.Dir = SendOnly
 		}
-		t.Elem = p.chanElem()
+		t.Elem = p.glossChanElem(pos)
 		return t
 
 	case _Map:
@@ -1776,8 +1780,9 @@ func (p *parser) typeOrNil1() Expr {
 				t.Dir = RecvOnly
 			}
 			p.next()
+			chanPos := p.pos()
 			p.next()
-			t.Elem = p.chanElem()
+			t.Elem = p.glossChanElem(chanPos)
 			return t
 		}
 		if p.gloss && p.lit == "enum" && p.peek(0) == _Lbrace {
@@ -1899,6 +1904,20 @@ func (p *parser) sliceType(pos Pos) Expr {
 	t.pos = pos
 	t.Elem = p.type_()
 	return t
+}
+
+// glossChanElem parses the element type of the channel type whose chan
+// keyword is at pos: Gloss's chan[T] (the [ right after chan), or chan T.
+func (p *parser) glossChanElem(pos Pos) Expr {
+	if p.gloss && p.tok == _Lbrack && p.line == pos.Line() && p.col == pos.Col()+4 {
+		p.next()
+		p.xnest++
+		t := p.type_()
+		p.xnest--
+		p.want(_Rbrack)
+		return t
+	}
+	return p.chanElem()
 }
 
 func (p *parser) chanElem() Expr {
@@ -3211,8 +3230,83 @@ func (p *parser) commClause() *CommClause {
 	c.Colon = p.pos()
 	p.want(_Colon)
 	c.Body = p.stmtList()
+	if p.gloss && c.Comm != nil {
+		p.glossComm(c)
+	}
 
 	return c
+}
+
+// glossComm rewrites the Gloss channel calls of the select case c to
+// Go's channel operations:
+//
+//	case ch.send(v):          case ch <- v:
+//	case ch.receive():        case <-ch:
+//	case x := ch.receive():   case v, ok := <-ch: x := Gloss_received(v, ok)
+//
+// (and likewise x = ch.receive()). As outside a select, x is an Option:
+// None once ch is closed.
+func (p *parser) glossComm(c *CommClause) {
+	chanCall := func(x Expr, method string, nargs int) (Expr, *CallExpr) {
+		call, _ := x.(*CallExpr)
+		if call == nil || len(call.ArgList) != nargs {
+			return nil, nil
+		}
+		sel, _ := call.Fun.(*SelectorExpr)
+		if sel == nil || sel.Sel.Value != method {
+			return nil, nil
+		}
+		return sel.X, call
+	}
+	recv := func(pos Pos, ch Expr) *Operation {
+		op := new(Operation)
+		op.pos = pos
+		op.Op = Recv
+		op.X = ch
+		op.Method = true
+		return op
+	}
+	switch s := c.Comm.(type) {
+	case *ExprStmt:
+		if ch, call := chanCall(s.X, "send", 1); ch != nil {
+			send := new(SendStmt)
+			send.pos = s.pos
+			send.Chan = ch
+			send.Value = call.ArgList[0]
+			send.Method = true
+			c.Comm = send
+		} else if ch, call := chanCall(s.X, "receive", 0); ch != nil {
+			s.X = recv(call.pos, ch)
+		}
+	case *AssignStmt:
+		ch, call := chanCall(s.Rhs, "receive", 0)
+		if ch == nil || s.Op != 0 && s.Op != Def {
+			return
+		}
+		// v, ok := <-ch; then lhs := Gloss_received(v, ok)
+		v := NewName(call.pos, "gloss_received_v")
+		ok := NewName(call.pos, "gloss_received_ok")
+		list := new(ListExpr)
+		list.pos = s.pos
+		list.ElemList = []Expr{v, ok}
+		comm := new(AssignStmt)
+		comm.pos = s.pos
+		comm.Op = Def
+		comm.Lhs = list
+		comm.Rhs = recv(call.pos, ch)
+		c.Comm = comm
+
+		conv := new(CallExpr)
+		conv.pos = call.pos
+		conv.Fun = NewName(call.pos, "Gloss_received")
+		conv.ArgList = []Expr{NewName(call.pos, v.Value), NewName(call.pos, ok.Value)}
+		bind := new(AssignStmt)
+		bind.pos = s.pos
+		bind.Op = s.Op
+		bind.Lhs = s.Lhs
+		bind.Rhs = conv
+		c.Body = append([]Stmt{bind}, c.Body...)
+	}
 }
 
 // stmtOrNil parses a statement if one is present, or else returns nil.
@@ -3237,6 +3331,10 @@ func (p *parser) stmtOrNil() Stmt {
 			p.next()
 			s.Results = p.exprList()
 			return s
+		}
+		if p.gloss && p.lit == "spawn" && p.spawnAhead() {
+			// Gloss: spawn f(x) and spawn { ... } start a goroutine
+			return p.callStmt()
 		}
 		if p.gloss && p.lit == "match" && p.matchStmtAhead() {
 			// Gloss: a match statement (match x { ... })
@@ -3769,6 +3867,10 @@ func (p *parser) glossName() Expr {
 		e.X = p.expr()
 		return e
 
+	case n.Value == "spawn" && (p.tok == _Name || p.tok == _Lbrace && p.xnest >= 0):
+		// spawn f(x) or spawn { ... }: a Task
+		return p.spawnExpr(n.pos)
+
 	case n.Value == "match" && p.matchAhead(n.pos):
 		// match x { pattern => value, ... }
 		return p.match(n.pos, true).(Expr)
@@ -4197,6 +4299,41 @@ func (p *parser) switchExpr() *SwitchExpr {
 	s.Rbrace = p.pos()
 	p.want(_Rbrace)
 	return s
+}
+
+// spawnAhead reports whether the current token, the name spawn, starts a
+// spawn statement: it is followed by a name or a block.
+func (p *parser) spawnAhead() bool {
+	t := p.peek(0)
+	return t == _Name || t == _Lbrace
+}
+
+// spawnExpr parses the operand of the spawn expression at pos: a call
+// f(args) or a block. spawn f(args) is the call Fun(f, args) marked
+// Spawn, for which the checker picks one of the prelude's Gloss_spawn
+// functions; spawn { ... } calls Gloss_spawnVoid0 with a function
+// literal.
+func (p *parser) spawnExpr(pos Pos) Expr {
+	c := new(CallExpr)
+	c.pos = pos
+	c.Spawn = true
+	c.Fun = NewName(pos, "Gloss_spawn")
+	if p.tok == _Lbrace {
+		block := p.blockCall()
+		c.ArgList = []Expr{block.Fun}
+		return c
+	}
+	x := p.pexpr(nil, false)
+	call, ok := x.(*CallExpr)
+	if !ok {
+		p.errorAt(x.Pos(), "spawn needs a function call or a block")
+		return x
+	}
+	if call.HasDots {
+		p.errorAt(call.Pos(), "spawn of a call with ... is not supported: spawn a block")
+	}
+	c.ArgList = append([]Expr{call.Fun}, call.ArgList...)
+	return c
 }
 
 // matchAhead reports whether the current token, after the name match at

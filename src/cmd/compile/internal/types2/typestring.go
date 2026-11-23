@@ -314,6 +314,19 @@ func (w *typeWriter) typ(typ Type) {
 		w.typ(t.elem)
 
 	case *Chan:
+		if GlossSyntax && w.ctxt == nil {
+			// Gloss: chan[T], send chan[T], recv chan[T]
+			switch t.dir {
+			case SendOnly:
+				w.string("send ")
+			case RecvOnly:
+				w.string("recv ")
+			}
+			w.string("chan[")
+			w.typ(t.elem)
+			w.byte(']')
+			break
+		}
 		var s string
 		var parens bool
 		switch t.dir {

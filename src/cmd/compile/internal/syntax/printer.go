@@ -677,13 +677,15 @@ func (p *printer) printRawNode(n Node) {
 		p.print(_Map, _Lbrack, n.Key, _Rbrack, n.Value)
 
 	case *ChanType:
-		if p.gloss && n.Dir != 0 {
-			// Gloss: send chan T, recv chan T
-			dir := "send"
-			if n.Dir == RecvOnly {
-				dir = "recv"
+		if p.gloss {
+			// Gloss: chan[T], send chan[T], recv chan[T]
+			switch n.Dir {
+			case SendOnly:
+				p.print(_Name, "send", blank)
+			case RecvOnly:
+				p.print(_Name, "recv", blank)
 			}
-			p.print(_Name, dir, blank, _Chan, blank, n.Elem)
+			p.print(_Chan, _Lbrack, n.Elem, _Rbrack)
 			break
 		}
 		if n.Dir == RecvOnly {

@@ -484,6 +484,9 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 		check.errorf(&x, code, "%s %s", &x, msg)
 
 	case *syntax.SendStmt:
+		if !s.Method && check.nonNil() {
+			check.error(s, InvalidSend, "Gloss sends with a method: write ch.send(v), not ch <- v")
+		}
 		var ch, val operand
 		check.expr(nil, &ch, s.Chan)
 		check.genericExpr(&val, s.Value, nil)
@@ -536,6 +539,10 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 		kind := "go"
 		if s.Tok == syntax.Defer {
 			kind = "defer"
+		} else if s.Spawn {
+			kind = "spawn"
+		} else if check.nonNil() {
+			check.error(s, InvalidCall, "Gloss starts a goroutine with spawn: spawn f(x), or spawn { ... }")
 		}
 		check.suspendedCall(kind, s.Call)
 

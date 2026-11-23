@@ -22,6 +22,7 @@ func (check *Checker) lowerGloss(files []*syntax.File) {
 	check.lowerConstructs(files)
 	check.lowerSpecializedCalls(files)
 	check.lowerRefs()
+	check.lowerChanCalls()
 	for _, ps := range check.patternSwitches {
 		check.lowerPatternSwitch(ps)
 	}

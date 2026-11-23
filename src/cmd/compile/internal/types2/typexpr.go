@@ -34,6 +34,13 @@ func (check *Checker) ident(x *operand, e *syntax.Name, wantType bool) {
 				break
 			}
 		}
+		if obj == nil && strings.HasPrefix(e.Value, "Gloss_") && check.prelude != nil {
+			// Gloss: the parser's lowerings call the prelude's Gloss_
+			// functions (Gloss_received in a select).
+			if fn := check.preludeFunc(e.Value); fn != nil {
+				scope, obj = check.prelude.scope, fn
+			}
+		}
 		if obj == nil && (e.Value == "clone" || e.Value == "matches") && check.prelude != nil {
 			// Gloss: clone x and matches(a, b) call the prelude's
 			// Gloss_clone and Gloss_cmp.
