@@ -139,7 +139,7 @@ func (a *actions) addMissingCases(d diag) (codeAction, bool) {
 	var tag syntax.Expr
 	var body []*syntax.CaseClause
 	var rbrace syntax.Pos
-	var isExpr bool
+	var isExpr, isMatch bool
 	syntax.Inspect(f, func(n syntax.Node) bool {
 		if n == nil || tag != nil {
 			return tag == nil
@@ -150,9 +150,9 @@ func (a *actions) addMissingCases(d diag) (codeAction, bool) {
 		}
 		switch s := n.(type) {
 		case *syntax.SwitchStmt:
-			tag, body, rbrace = s.Tag, s.Body, s.Rbrace
+			tag, body, rbrace, isMatch = s.Tag, s.Body, s.Rbrace, s.Match
 		case *syntax.SwitchExpr:
-			tag, body, rbrace, isExpr = s.Tag, s.Body, s.Rbrace, true
+			tag, body, rbrace, isExpr, isMatch = s.Tag, s.Body, s.Rbrace, true, s.Match
 		}
 		return true
 	})
@@ -178,6 +178,10 @@ func (a *actions) addMissingCases(d diag) (codeAction, bool) {
 	indent := a.lines[line][:int(rbrace.Col())-1]
 	var b strings.Builder
 	for _, c := range missing {
+		if isMatch {
+			b.WriteString(indent + "\t" + c + " => todo,\n")
+			continue
+		}
 		if isExpr {
 			b.WriteString(indent + "case " + c + ": todo\n")
 		} else {

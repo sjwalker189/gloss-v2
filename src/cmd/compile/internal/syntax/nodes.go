@@ -345,6 +345,7 @@ type (
 		Tag    Expr // incl. *TypeSwitchGuard
 		Body   []*CaseClause
 		Rbrace Pos
+		Match  bool // Gloss: written match Tag { pattern => value, ... }
 		expr
 	}
 
@@ -643,6 +644,7 @@ type (
 		Tag    Expr // incl. *TypeSwitchGuard
 		Body   []*CaseClause
 		Rbrace Pos
+		Match  bool // Gloss: written match Tag { pattern => body, ... }
 		stmt
 	}
 

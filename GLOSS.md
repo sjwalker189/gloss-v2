@@ -28,11 +28,11 @@ pub type Shape enum {
 }
 
 pub fn area(s Shape) float {
-	return switch s {             // switch expression; must be exhaustive
-	case Circle(r):           math.Pi * r * r
-	case Rect(w, h) if w == h: w * w
-	case Rect(w: w, h: h):    w * h
-	case Empty:               0
+	return match s {             // a match expression; must be exhaustive
+		Circle(r) => math.Pi * r * r,
+		Rect(w, h) if w == h => w * w,
+		Rect(w: w, h: h) => w * h,
+		Empty => 0,
 	}
 }
 
@@ -141,15 +141,15 @@ c.inc()
 | Patterns in `if` and `for` | `if pattern := x { ... } else ...`: the block runs if the enum, tuple or union value `x` matches the pattern (a pattern rather than plain names on the left of `:=`), with its bindings in scope; need not be exhaustive. `for pattern := x { ... }` loops while `x` matches |
 | Constants | `const`, as in Go, without `iota` |
 | `float` | the predeclared `float` is `float64` |
-| Type match | `switch typeof(x) { case T: ... }` matches the type of an interface value (replacing Go's `x.(type)`, which Gloss rejects; `glosstool typeof` rewrites it), a union, or a type parameter's value; in each case `x` (a variable or a field path like `s.state`) has the case's type. On a type parameter limited to a list of types the cases must cover it, statically: no interface or dispatch is involved in the Odin compiler. Works as a switch expression |
+| Type match | `switch typeof(x) { case T: ... }` or `match typeof(x) { T => ... }` matches the type of an interface value (replacing Go's `x.(type)`, which Gloss rejects; `glosstool typeof` rewrites it), a union, or a type parameter's value; in each case `x` (a variable or a field path like `s.state`) has the case's type. On a type parameter limited to a list of types the cases must cover it, statically: no interface or dispatch is involved in the Odin compiler. Works as a switch expression |
 | Union constraints | a union type used as a constraint is the set of its members: `type State = Pending \| Connected`; `type Server[T State] struct { state T }` |
-| Pattern switches | on enums, tuples and unions; `V(a, b)` binds payloads in order, `V(f: p)` by field name, bare `V` matches any payload; nested patterns, guards, exhaustiveness checking; a switch without `default` must be exhaustive, so one whose cases all return (or panic) ends a function like a `return` |
-| Switch expressions | `switch x { case p: v ... }` as an expression |
+| Match | `match x { p => v, p if guard => v, a \| b => v, _ => v }` takes enums, tuples and unions apart by patterns; `V(a, b)` binds payloads in order, `V(f: p)` by field name, bare `V` matches any payload; nested patterns, guards, exhaustiveness checking. An expression; as a statement an arm is a statement or a block (`Quit => return`, `Move(x, y) => { ... }`), and a statement arm ends at the newline. `match (a, b)` matches a tuple (`match(a, b)` is a call), and `match` is still an ordinary name elsewhere. A match without `_` must be exhaustive, so one whose arms all return ends a function like a `return`. A `switch` with patterns works the same way |
+| Switch expressions | `switch x { case v: e ... }` as an expression, for values and conditions |
 | `?` | on `Result`/`Option` (any enum with `Ok`/`Err` or `Some`/`None`) and on `error` values; works in functions returning `Result`, `Option` or `(..., error)` |
 | Unions | `A \| B \| nil`; implicit membership and widening; `x is T`; `u == nil`; narrowing in switches, `if` and `&&` chains; `[T A \| B]` is still a Go type-set constraint |
 | Collection methods | `map`, `filter`, `reduce`, `find`, `any`, `all`, `groupBy`, ... on Lists and Maps; `xs.iter()` gives a lazy `Seq` whose `filter`/`map`/`take`/`reduce`/`collect` chains run as one loop without allocating. Calls with arrow-function literals are expanded by the compiler into loops (and lazy chains into a single loop), so they compile like hand-written loops |
 | Implicit context | `context`: deadline, done channel, logger, values; stored in the goroutine; inherited by new goroutines |
-| Typestate | states as types: methods of instantiations (`fn (f File[Open]) ...`), states carrying data, `switch typeof`. There are no move types (`move struct` is an error), so nothing stops a program using an old state after a transition |
+| Typestate | states as types: methods of instantiations (`fn (f File[Open]) ...`), states carrying data, `match typeof`. There are no move types (`move struct` is an error), so nothing stops a program using an old state after a transition |
 | Template literals | `` `hello ${name}, ${n + 1}` ``: backtick strings interpolate `${expr}` (strings as they are, other values as `fmt.Sprint` formats them); `\${` is a literal `${`; without `${` they are Go raw strings |
 | `echo` | `echo x` (or `echo(x)`) prints `file:line` and `x` in Gloss syntax (`inspect(x)`) to standard error and evaluates to `x`; the compiler warns about each one |
 | `todo` | `todo` and `todo("message")`: an expression of any (expected) type, or a statement ending a function, that panics if evaluated; the compiler warns about each one |

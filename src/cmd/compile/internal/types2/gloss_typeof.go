@@ -217,7 +217,7 @@ func (check *Checker) typeofCases(info *typeofInfo, seen map[Type]syntax.Expr, h
 	}
 	if !finite {
 		if !hasDefault {
-			check.errorf(pos, InvalidTypeSwitch, "switch typeof(%s) needs a default case: %s is not limited to a list of types", info.arg, info.tparam)
+			check.errorf(pos, InvalidTypeSwitch, "%s typeof(%s) needs a default case: %s is not limited to a list of types", switchWord(pos), info.arg, info.tparam)
 		}
 		return false
 	}
@@ -230,7 +230,7 @@ func (check *Checker) typeofCases(info *typeofInfo, seen map[Type]syntax.Expr, h
 		}
 		if !covered {
 			if !hasDefault {
-				check.errorf(pos, InvalidTypeSwitch, "switch typeof(%s) is not exhaustive: missing case %s", info.arg, t.typ)
+				check.errorf(pos, InvalidTypeSwitch, "%s typeof(%s) is not exhaustive: missing case %s", switchWord(pos), info.arg, t.typ)
 			}
 			return false
 		}

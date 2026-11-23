@@ -174,7 +174,7 @@ func (check *Checker) patternClauses(pos poser, subject Type, clauses []*syntax.
 	}
 	if !hasDefault {
 		if w := check.uncovered(rows, []Type{subject}); w != nil {
-			check.errorf(pos, InvalidExprSwitch, "switch on %s is not exhaustive: missing case %s", subject, w[0])
+			check.errorf(pos, InvalidExprSwitch, "%s on %s is not exhaustive: missing case %s", switchWord(pos), subject, w[0])
 		}
 	}
 	return ps
@@ -690,4 +690,20 @@ func (check *Checker) refGetSubject(e syntax.Expr, x *operand, clauses []*syntax
 	x.typ_ = rt
 	x.expr = sel.X
 	return sel.X
+}
+
+// switchWord is the keyword of the switch statement or expression n:
+// switch, or match.
+func switchWord(n any) string {
+	switch n := n.(type) {
+	case *syntax.SwitchStmt:
+		if n.Match {
+			return "match"
+		}
+	case *syntax.SwitchExpr:
+		if n.Match {
+			return "match"
+		}
+	}
+	return "switch"
 }

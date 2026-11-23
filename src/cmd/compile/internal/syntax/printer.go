@@ -582,6 +582,11 @@ func (p *printer) printRawNode(n Node) {
 		p.print(_Name, "echo", blank, n.X)
 
 	case *SwitchExpr:
+		if n.Match {
+			p.print(_Name, "match", blank, n.Tag, blank)
+			p.printMatchBody(n.Body)
+			break
+		}
 		p.print(_Switch, blank)
 		if n.Init != nil {
 			p.print(n.Init, _Semi, blank)
@@ -772,6 +777,11 @@ func (p *printer) printRawNode(n Node) {
 		}
 
 	case *SwitchStmt:
+		if n.Match {
+			p.print(_Name, "match", blank, n.Tag, blank)
+			p.printMatchBody(n.Body)
+			break
+		}
 		p.print(_Switch, blank)
 		if n.Init != nil {
 			p.print(n.Init, _Semi, blank)
@@ -1201,6 +1211,65 @@ func (p *printer) printSwitchBody(list []*CaseClause) {
 			p.printCaseClause(c, i+1 == len(list))
 			p.print(newline)
 		}
+	}
+	p.print(_Rbrace)
+}
+
+// isBlockish reports whether s is a statement that a match arm writes in
+// a block: a compound statement.
+func isBlockish(s Stmt) bool {
+	switch s.(type) {
+	case *BlockStmt, *IfStmt, *ForStmt, *SwitchStmt, *SelectStmt, *DeclStmt:
+		return true
+	}
+	return false
+}
+
+// printMatchBody prints the arms of a match expression or statement.
+func (p *printer) printMatchBody(list []*CaseClause) {
+	p.print(_Lbrace)
+	if len(list) > 0 {
+		p.print(newline, indent)
+		for i, c := range list {
+			if i > 0 {
+				p.print(newline)
+			}
+			switch cases := c.Cases.(type) {
+			case nil:
+				p.print(_Name, "_")
+			case *ListExpr:
+				for j, x := range cases.ElemList {
+					if j > 0 {
+						p.print(blank, Or, blank)
+					}
+					p.print(x)
+				}
+			default:
+				p.print(cases)
+			}
+			if c.Guard != nil {
+				p.print(blank, _If, blank, c.Guard)
+			}
+			p.print(blank, _FatArrow, blank)
+			switch {
+			case c.Value != nil:
+				p.print(c.Value)
+			case len(c.Body) == 1 && !isBlockish(c.Body[0]):
+				p.print(c.Body[0])
+			default:
+				p.print(_Lbrace)
+				if len(c.Body) > 0 {
+					p.print(newline, indent)
+					p.printStmtList(c.Body, true)
+					p.print(outdent, newline)
+				}
+				p.print(_Rbrace)
+			}
+			if c.Value != nil {
+				p.print(_Comma)
+			}
+		}
+		p.print(outdent, newline)
 	}
 	p.print(_Rbrace)
 }

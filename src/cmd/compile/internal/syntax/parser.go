@@ -41,6 +41,7 @@ type parser struct {
 	top    bool   // in top of file (before package clause)
 	fnest  int    // function nesting level (for error handling)
 	xnest  int    // expression nesting level (for complit ambiguity resolution)
+	noArrow bool  // Gloss: in a match pattern or guard, => ends it (no arrow functions)
 	patLhs Expr   // Gloss: pattern of if or for pattern := value, set by header
 	patRhs Expr   // and its value
 	indent []byte // tracing support
@@ -1263,7 +1264,7 @@ func (p *parser) operand(keep_parens bool) Expr {
 		return x
 
 	case _Lparen:
-		if p.gloss && p.arrowAhead() {
+		if p.gloss && !p.noArrow && p.arrowAhead() {
 			return p.arrowFunc()
 		}
 		pos := p.pos()
@@ -3151,6 +3152,12 @@ func (p *parser) stmtOrNil() Stmt {
 			s.Results = p.exprList()
 			return s
 		}
+		if p.gloss && p.lit == "match" && p.matchStmtAhead() {
+			// Gloss: a match statement (match x { ... })
+			pos := p.pos()
+			p.next()
+			return p.match(pos, false).(*SwitchStmt)
+		}
 		if p.gloss && p.odinConstAhead() {
 			// Gloss: N :: v
 			s := new(DeclStmt)
@@ -3676,7 +3683,11 @@ func (p *parser) glossName() Expr {
 		e.X = p.expr()
 		return e
 
-	case p.tok == _FatArrow:
+	case n.Value == "match" && p.matchAhead(n.pos):
+		// match x { pattern => value, ... }
+		return p.match(n.pos, true).(Expr)
+
+	case p.tok == _FatArrow && !p.noArrow:
 		// x => body
 		par := new(Field)
 		par.pos = n.pos
@@ -4100,6 +4111,161 @@ func (p *parser) switchExpr() *SwitchExpr {
 	s.Rbrace = p.pos()
 	p.want(_Rbrace)
 	return s
+}
+
+// matchAhead reports whether the current token, after the name match at
+// pos, starts the matched value of a match expression. A name or literal
+// always does. A token that can follow a name in Go (an operator, ( or [)
+// does only if a space separates it from match and, for an operator, none
+// from its operand: match (a, b) and match *p, but match(x) is a call.
+func (p *parser) matchAhead(pos Pos) bool {
+	return p.operandAfter(pos, 5, p.tok, p.op, p.line, p.col, func() (uint, uint) {
+		p.peek(0)
+		return p.ahead[0].line, p.ahead[0].col
+	})
+}
+
+// matchStmtAhead is matchAhead for a statement: the current token is the
+// name match.
+func (p *parser) matchStmtAhead() bool {
+	p.peek(0)
+	next := p.ahead[0]
+	pos := MakePos(p.base, p.line, p.col)
+	return p.operandAfter(pos, 5, next.tok, next.op, next.line, next.col, func() (uint, uint) {
+		p.peek(1)
+		return p.ahead[1].line, p.ahead[1].col
+	})
+}
+
+// operandAfter reports whether the token tok (operator op) at line:col,
+// after a name of length n at pos, starts an operand of that name, as for
+// match and echo. after returns the position of the token after tok.
+func (p *parser) operandAfter(pos Pos, n uint, tok token, op Operator, line, col uint, after func() (uint, uint)) bool {
+	switch tok {
+	case _Name, _Literal:
+		return true
+	}
+	if line != pos.Line() || col <= pos.Col()+n {
+		return false // not separated by a space
+	}
+	width := uint(0)
+	switch tok {
+	case _Lparen, _Lbrack:
+		return true
+	case _Star:
+		width = 1
+	case _Arrow:
+		width = 2
+	case _Operator:
+		switch op {
+		case Not, Sub, Add, Xor, And, Tilde:
+			width = 1
+		}
+	}
+	if width == 0 {
+		return false
+	}
+	l, c := after()
+	return l == line && c == col+width
+}
+
+// match parses a match expression (expr) or statement after the name
+// match at pos. Both are a pattern switch: a match expression is a
+// switch expression and a match statement a switch statement, with
+// Match set.
+//
+//	Match    = "match" Expression "{" { MatchArm ( "," | ";" ) } "}" .
+//	MatchArm = ( Pattern { "|" Pattern } [ "if" Expression ] | "_" ) "=>" Body .
+//
+// In a match expression, Body is an expression; in a statement, it is a
+// block or a simple statement (including return, break and continue),
+// and only a block may be followed by a comma: return x, y is one
+// statement.
+func (p *parser) match(pos Pos, expr bool) Node {
+	outer := p.xnest
+	p.xnest = -1
+	tag := p.expr()
+	p.xnest = outer
+	if !p.got(_Lbrace) {
+		p.syntaxError("missing { after match value")
+		p.advance(_Rbrace)
+	}
+	p.xnest++
+	var body []*CaseClause
+	for p.tok != _EOF && p.tok != _Rbrace {
+		c := new(CaseClause)
+		c.pos = p.pos()
+		p.noArrow = true
+		if p.tok == _Name && p.lit == "_" && p.peek(0) == _FatArrow {
+			p.next() // _ => matches the rest: a default clause
+		} else {
+			c.Cases = matchAlternatives(p.expr())
+			if p.got(_If) {
+				c.Guard = p.expr()
+			}
+		}
+		p.noArrow = false
+		c.Colon = p.pos()
+		p.want(_FatArrow)
+		block := false
+		if expr {
+			c.Value = p.expr()
+		} else if p.tok == _Lbrace {
+			b := p.blockStmt("")
+			c.Body = b.List
+			block = true
+		} else if st := p.stmtOrNil(); st != nil {
+			c.Body = []Stmt{st}
+		}
+		body = append(body, c)
+		// An arm ends with a comma or a newline. A statement arm that
+		// isn't a block ends with a newline: its statement may itself
+		// hold a list (return x, err).
+		if (expr || block) && p.got(_Comma) {
+			p.got(_Semi)
+		} else if !p.got(_Semi) && p.tok != _Rbrace {
+			p.syntaxError("in match; expected , or newline after arm")
+			p.advance(_Comma, _Semi, _Rbrace)
+			p.got(_Comma)
+			p.got(_Semi)
+		}
+	}
+	p.xnest--
+	rbrace := p.pos()
+	p.want(_Rbrace)
+	if expr {
+		x := new(SwitchExpr)
+		x.pos = pos
+		x.Tag, x.Body, x.Rbrace, x.Match = tag, body, rbrace, true
+		return x
+	}
+	st := new(SwitchStmt)
+	st.pos = pos
+	st.Tag, st.Body, st.Rbrace, st.Match = tag, body, rbrace, true
+	return st
+}
+
+// matchAlternatives splits the pattern a | b | c of a match arm into its
+// alternatives.
+func matchAlternatives(x Expr) Expr {
+	var list []Expr
+	var walk func(x Expr)
+	walk = func(x Expr) {
+		if o, ok := x.(*Operation); ok && o.Op == Or && o.Y != nil {
+			walk(o.X)
+			walk(o.Y)
+			return
+		}
+		list = append(list, x)
+	}
+	walk(x)
+	if len(list) == 1 {
+		return list[0]
+	}
+	l := new(ListExpr)
+	l.pos = list[0].Pos()
+	l.ElemList = list
+	return l
 }
 
 // resetTypeDepth sets the type nesting depth to 0, so that a union type
