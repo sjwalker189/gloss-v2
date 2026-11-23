@@ -588,7 +588,11 @@ func (check *Checker) bound(x syntax.Expr) Type {
 		}
 		return t
 	}
-	return check.typ(x)
+	t := check.typ(x)
+	if c := check.unionConstraint(t); c != nil {
+		return c // Gloss: [T State], State a union: one of State's members
+	}
+	return t
 }
 
 func (check *Checker) declareTypeParam(name *syntax.Name, scopePos syntax.Pos) *TypeParam {

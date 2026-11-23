@@ -53,63 +53,74 @@ func (check *Checker) switchExpr(x *operand, e *syntax.SwitchExpr, hint Type) {
 		values = append(values, y)
 	}
 
-	var tag operand
-	if e.Tag != nil {
-		check.expr(nil, &tag, e.Tag)
-		check.assignment(&tag, nil, "switch expression")
-	} else {
-		tag.mode_ = constant_
-		tag.typ_ = Typ[Bool]
-		tag.val = constant.MakeBool(true)
-		tag.expr = syntax.NewName(e.Pos(), "true")
+	// Gloss: switch typeof(x), rewritten to a type switch (or a union
+	// switch, checked below).
+	typeSwitched := false
+	if check.rewriteTypeof(e.Pos(), &e.Init, &e.Tag, e.Body) {
+		if g, ok := e.Tag.(*syntax.TypeSwitchGuard); ok {
+			check.typeSwitchExpr(e, g, armValue)
+			typeSwitched = true
+		}
 	}
+	if !typeSwitched {
+		var tag operand
+		if e.Tag != nil {
+			check.expr(nil, &tag, e.Tag)
+			check.assignment(&tag, nil, "switch expression")
+		} else {
+			tag.mode_ = constant_
+			tag.typ_ = Typ[Bool]
+			tag.val = constant.MakeBool(true)
+			tag.expr = syntax.NewName(e.Pos(), "true")
+		}
 
-	switch {
-	case !tag.isValid():
-		for _, c := range e.Body {
-			check.use(c.Cases, c.Guard, c.Value)
-		}
-		x.invalidate()
-		return
+		switch {
+		case !tag.isValid():
+			for _, c := range e.Body {
+				check.use(c.Cases, c.Guard, c.Value)
+			}
+			x.invalidate()
+			return
 
-	case e.Tag != nil && isPatternSubject(tag.typ()):
-		if r := check.refGetSubject(e.Tag, &tag, e.Body); r != nil {
-			e.Tag = r
-		}
-		saved := check.narrowVar
-		check.narrowVar = nil
-		if AsUnionType(tag.typ()) != nil {
-			check.narrowVar = check.narrowedVar(e.Tag)
-		}
-		info.ps = check.patternClauses(e, tag.typ(), e.Body, func(c *syntax.CaseClause) {
-			nv := check.narrowVar
+		case e.Tag != nil && isPatternSubject(tag.typ()):
+			if r := check.refGetSubject(e.Tag, &tag, e.Body); r != nil {
+				e.Tag = r
+			}
+			saved := check.narrowVar
+			check.narrowVar = nil
+			if AsUnionType(tag.typ()) != nil {
+				check.narrowVar = check.narrowedVar(e.Tag)
+			}
+			info.ps = check.patternClauses(e, tag.typ(), e.Body, func(c *syntax.CaseClause) {
+				nv := check.narrowVar
+				check.narrowVar = saved
+				armValue(c)
+				check.narrowVar = nv
+			})
 			check.narrowVar = saved
-			armValue(c)
-			check.narrowVar = nv
-		})
-		check.narrowVar = saved
 
-	default:
-		if !Comparable(tag.typ()) {
-			check.errorf(&tag, InvalidExprSwitch, "cannot switch on %s (%s is not comparable)", &tag, tag.typ())
-		}
-		check.multipleSwitchDefaults(e.Body)
-		hasDefault := false
-		seen := make(valueMap)
-		for _, c := range e.Body {
-			if c.Cases == nil {
-				hasDefault = true
+		default:
+			if !Comparable(tag.typ()) {
+				check.errorf(&tag, InvalidExprSwitch, "cannot switch on %s (%s is not comparable)", &tag, tag.typ())
 			}
-			check.caseValues(&tag, syntax.UnpackListExpr(c.Cases), seen)
-			if c.Guard != nil {
-				check.error(c.Guard, InvalidCall, "case guards are only allowed when switching on an enum or tuple")
+			check.multipleSwitchDefaults(e.Body)
+			hasDefault := false
+			seen := make(valueMap)
+			for _, c := range e.Body {
+				if c.Cases == nil {
+					hasDefault = true
+				}
+				check.caseValues(&tag, syntax.UnpackListExpr(c.Cases), seen)
+				if c.Guard != nil {
+					check.error(c.Guard, InvalidCall, "case guards are only allowed when switching on an enum or tuple")
+				}
+				check.openScope(c, "case")
+				armValue(c)
+				check.closeScope()
 			}
-			check.openScope(c, "case")
-			armValue(c)
-			check.closeScope()
-		}
-		if !hasDefault {
-			check.error(e, InvalidExprSwitch, "switch expression must have a default clause (or switch exhaustively on an enum or tuple)")
+			if !hasDefault {
+				check.error(e, InvalidExprSwitch, "switch expression must have a default clause (or switch exhaustively on an enum or tuple)")
+			}
 		}
 	}
 

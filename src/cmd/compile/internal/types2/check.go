@@ -129,7 +129,10 @@ type Checker struct {
 	// exhaustive holds the pattern switch statements without a default
 	// clause. The checker requires them to be exhaustive, so one whose
 	// clauses all terminate is a terminating statement.
-	exhaustive     map[*syntax.SwitchStmt]bool
+	exhaustive map[*syntax.SwitchStmt]bool
+	// typeofs holds the type switch guards that switches on typeof(x)
+	// were rewritten to (see gloss_typeof.go).
+	typeofs        map[*syntax.TypeSwitchGuard]*typeofInfo
 	ifLets         []ifLetStmt                // Gloss: checked if let statements, for lowering
 	refs           map[*syntax.CallExpr]Type  // Gloss: Ref(v) calls and the type of v
 	zeros          map[*syntax.CallExpr]Type  // Gloss: T() of type parameters T

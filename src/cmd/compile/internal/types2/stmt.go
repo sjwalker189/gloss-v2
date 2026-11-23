@@ -658,6 +658,7 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 		defer check.closeScope()
 
 		check.simpleStmt(s.Init)
+		check.rewriteTypeof(s.Pos(), &s.Init, &s.Tag, s.Body) // Gloss: switch typeof(x)
 
 		if g, _ := s.Tag.(*syntax.TypeSwitchGuard); g != nil {
 			check.typeSwitchStmt(inner|inTypeSwitch, s, g)
@@ -874,7 +875,11 @@ func (check *Checker) typeSwitchStmt(inner stmtContext, s *syntax.SwitchStmt, gu
 
 	var lhsVars []*Var                 // list of implicitly declared lhs variables
 	seen := make(map[Type]syntax.Expr) // map of seen types to positions
+	hasDefault := false
 	for _, clause := range s.Body {
+		if clause != nil && clause.Cases == nil {
+			hasDefault = true
+		}
 		if clause == nil {
 			check.error(s, InvalidSyntaxTree, "incorrect type switch case")
 			continue
@@ -895,6 +900,20 @@ func (check *Checker) typeSwitchStmt(inner stmtContext, s *syntax.SwitchStmt, gu
 		}
 		check.stmtList(inner, clause.Body)
 		check.closeScope()
+	}
+
+	// Gloss: a switch on typeof(x): its cases on a type parameter, and the
+	// trap that ends an exhaustive one.
+	if info := check.typeofs[guard]; info != nil {
+		if info.tparam != nil && check.typeofCases(info, seen, hasDefault, s) && !hasDefault && sx != nil {
+			check.typeofTrap(s, guard, sx.typ())
+		}
+		if lhs != nil {
+			for _, v := range lhsVars {
+				check.usedVars[v] = true // typeof(x) need not use x
+			}
+			lhs = nil
+		}
 	}
 
 	// If lhs exists, we must have at least one lhs variable that was used.

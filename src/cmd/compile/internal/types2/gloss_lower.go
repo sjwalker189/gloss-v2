@@ -708,6 +708,10 @@ func (l *lowerer) unreachable(pos syntax.Pos) syntax.Stmt {
 	call.Fun = fun
 	call.ArgList = []syntax.Expr{l.stringConst(Typ[String], "unreachable: exhaustive switch matched no case")}
 	l.check.recordTypeAndValue(call, novalue, &Tuple{}, nil)
+	if l.check.isPanic == nil {
+		l.check.isPanic = make(map[*syntax.CallExpr]bool)
+	}
+	l.check.isPanic[call] = true // a terminating statement
 	l.pos = saved
 	stmt := new(syntax.ExprStmt)
 	stmt.SetPos(pos)
