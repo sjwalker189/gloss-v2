@@ -89,6 +89,8 @@ func parseGloss(name string, src []byte) (*syntax.File, error) {
 func oldSyntaxError(err error) bool {
 	e, ok := err.(syntax.Error)
 	return ok && (strings.HasPrefix(e.Msg, "Gloss writes ") || strings.HasPrefix(e.Msg, "Gloss declares functions with fn"))
+	// "Gloss writes a type switch as switch typeof(x)" is old syntax that
+	// glosstool typeof rewrites.
 }
 
 // packageInfo is what fix knows about the declarations of a package.

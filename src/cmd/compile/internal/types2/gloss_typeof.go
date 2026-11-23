@@ -78,13 +78,13 @@ func (check *Checker) rewriteTypeof(pos syntax.Pos, init *syntax.SimpleStmt, tag
 	name := ""
 	switch a := syntax.Unparen(arg).(type) {
 	case *syntax.Name:
-		name = a.Value
+		name = a.Value // a new variable in each case, as with Go's x := x.(type)
 	case *syntax.SelectorExpr:
 		if isPath(a) {
 			name = ".typeof"
 			key := syntax.String(a)
 			for _, c := range body {
-				if lhs := assignsPath(c, key); lhs != nil {
+				if lhs := assignsPath(c, key, false); lhs != nil {
 					check.errorf(lhs, UnassignableOperand, "cannot assign to %s in a case of switch typeof(%s): in the case, %s is a copy of the matched type", lhs, key, key)
 				}
 				cases := c.Cases
@@ -157,28 +157,27 @@ func isPath(e syntax.Expr) bool {
 }
 
 // assignsPath returns an assignment target in the clause c that is the
-// path key or inside it (key.f = v, key = v), if any.
-func assignsPath(c *syntax.CaseClause, key string) syntax.Expr {
+// path key, or with !exact a field of it (key.f = v), if any. Elements of
+// slices and maps are shared with the narrowed copy, so they may be
+// assigned.
+func assignsPath(c *syntax.CaseClause, key string, exact bool) syntax.Expr {
 	var found syntax.Expr
 	syntax.Inspect(c, func(n syntax.Node) bool {
 		if found != nil {
 			return false
 		}
-		if as, ok := n.(*syntax.AssignStmt); ok {
+		if as, ok := n.(*syntax.AssignStmt); ok && as.Op != syntax.Def {
 			for _, lhs := range syntax.UnpackListExpr(as.Lhs) {
 				for e := lhs; e != nil; {
 					if syntax.String(e) == key {
 						found = lhs
 						break
 					}
-					switch s := e.(type) {
-					case *syntax.SelectorExpr:
-						e = s.X
-					case *syntax.IndexExpr:
-						e = s.X
-					default:
-						e = nil
+					s, ok := e.(*syntax.SelectorExpr)
+					if exact || !ok {
+						break
 					}
+					e = s.X
 				}
 			}
 		}

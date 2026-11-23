@@ -409,7 +409,7 @@ func objectKind(obj types2.Object) int {
 	return kindVariable
 }
 
-var keywords = []string{"break", "case", "chan", "const", "continue", "default", "defer", "else", "enum", "fallthrough", "for", "func", "go", "goto", "if", "import", "interface", "map", "move", "package", "range", "return", "select", "struct", "switch", "type", "var"}
+var keywords = []string{"break", "case", "chan", "const", "continue", "default", "defer", "else", "enum", "fallthrough", "for", "func", "go", "goto", "if", "import", "interface", "map", "move", "package", "range", "return", "select", "struct", "switch", "type", "typeof", "var"}
 
 func (s *server) completion(path string, p position) any {
 	text, _ := s.text(path)

@@ -22,7 +22,7 @@ import (
 )
 
 func usage() {
-	fmt.Fprintf(os.Stderr, "usage: glosstool fmt [-l] [-w] [files...]\n       glosstool fix [-tour] [-w] [files...]\n       glosstool port [-tests] [-o dir] godir\n       glosstool lsp\n")
+	fmt.Fprintf(os.Stderr, "usage: glosstool fmt [-l] [-w] [files...]\n       glosstool fix [-tour] [-w] [files...]\n       glosstool port [-tests] [-o dir] godir\n       glosstool typeof [-w] [files...]\n       glosstool lsp\n")
 	os.Exit(2)
 }
 
@@ -39,6 +39,8 @@ func main() {
 		os.Exit(runPort(os.Args[2:]))
 	case "idiom":
 		os.Exit(runIdiom(os.Args[2:]))
+	case "typeof":
+		os.Exit(runTypeof(os.Args[2:]))
 	case "lsp":
 		if err := runLSP(os.Stdin, os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, "glosstool lsp:", err)

@@ -1421,6 +1421,9 @@ loop:
 			case _Lparen:
 				p.next()
 				if p.got(_Type) {
+					if p.gloss {
+						p.errorAt(pos, "Gloss writes a type switch as switch typeof(x), not x.(type)")
+					}
 					t := new(TypeSwitchGuard)
 					// t.Lhs is filled in by parser.simpleStmt
 					t.pos = pos
