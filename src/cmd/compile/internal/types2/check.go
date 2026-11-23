@@ -135,7 +135,10 @@ type Checker struct {
 	typeofs map[*syntax.TypeSwitchGuard]*typeofInfo
 	// narrowedFrom maps the variables union switch cases narrow to the
 	// variables switched on (for the move check).
-	narrowedFrom   map[*Var]*Var
+	narrowedFrom map[*Var]*Var
+	// mapReads holds the reads of maps whose values have no zero value
+	// (gloss_nonil.go).
+	mapReads       map[*syntax.IndexExpr]Type
 	ifLets         []ifLetStmt                // Gloss: checked if let statements, for lowering
 	refs           map[*syntax.CallExpr]Type  // Gloss: Ref(v) calls and the type of v
 	zeros          map[*syntax.CallExpr]Type  // Gloss: T() of type parameters T
@@ -508,6 +511,7 @@ func (check *Checker) checkFiles(files []*syntax.File) {
 
 	print("== processDelayed ==")
 	check.processDelayed(0) // incl. all functions
+	check.reportMapReads()  // Gloss: reads of maps of pointers
 
 	print("== cleanup ==")
 	check.cleanup()

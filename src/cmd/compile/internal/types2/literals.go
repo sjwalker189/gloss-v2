@@ -219,6 +219,7 @@ func (check *Checker) compositeLitBody(x *operand, e *syntax.CompositeLit, typ, 
 
 	switch u, _ := commonUnder(base, nil); utyp := u.(type) {
 	case *Struct:
+		defer check.missingPointerFields(e, base, utyp) // Gloss: a pointer is never nil
 		if len(e.ElemList) == 0 {
 			break
 		}

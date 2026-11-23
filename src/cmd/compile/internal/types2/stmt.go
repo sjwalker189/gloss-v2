@@ -19,6 +19,8 @@ func (check *Checker) funcBody(decl *declInfo, name string, sig *Signature, body
 		panic("function body not ignored")
 	}
 
+	check.noZeroResults(sig) // Gloss: a pointer is never nil
+
 	if check.conf.Trace {
 		check.trace(body.Pos(), "-- %s: %s", name, sig)
 	}

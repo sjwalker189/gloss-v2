@@ -431,6 +431,9 @@ func (check *Checker) implicitTypeAndValue(x *operand, target Type) (Type, const
 
 	if x.isNil() {
 		assert(isUntyped(x.typ()))
+		if check.nilPointer(x, target) {
+			return target, nil, 0 // Gloss: reported; continue as if allowed
+		}
 		if hasNil(target) {
 			return target, nil, 0
 		}

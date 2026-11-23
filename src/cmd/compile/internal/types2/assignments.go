@@ -216,6 +216,7 @@ func (check *Checker) lhsVar(lhs syntax.Expr) Type {
 
 	var x operand
 	check.expr(nil, &x, lhs)
+	check.forgetMapRead(lhs) // Gloss: m[k] = v writes, not reads
 
 	if v != nil {
 		check.usedVars[v] = v_used // restore v.used

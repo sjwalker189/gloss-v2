@@ -565,12 +565,19 @@ func (check *Checker) builtin(x *operand, call *syntax.CallExpr, id builtinId) (
 
 		types := []Type{T}
 		var sizes []int64 // constant integer arguments, if any
-		for _, arg := range argList[1:] {
+		length := int64(-1)
+		for i, arg := range argList[1:] {
 			typ, size := check.index(arg, -1) // ok to continue with typ == Typ[Invalid]
 			types = append(types, typ)
 			if size >= 0 {
 				sizes = append(sizes, size)
 			}
+			if i == 0 {
+				length = size
+			}
+		}
+		if _, ok := u.(*Slice); ok {
+			check.makeNoZero(call, T, length) // Gloss: a pointer is never nil
 		}
 		if len(sizes) == 2 && sizes[0] > sizes[1] {
 			check.error(argList[1], SwappedMakeArgs, invalidArg+"length and capacity swapped")

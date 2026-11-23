@@ -120,6 +120,7 @@ func (check *Checker) indexExpr(x *operand, e *syntax.IndexExpr) (isFuncInst boo
 		x.mode_ = mapindex
 		x.typ_ = typ.elem
 		x.expr = e
+		check.mapRead(e, typ.elem) // Gloss: a pointer is never nil
 		return false
 
 	case *Interface:
