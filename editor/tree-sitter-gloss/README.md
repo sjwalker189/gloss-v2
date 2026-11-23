@@ -11,7 +11,7 @@ syntax:
 - `fn` in place of Go's `func` (declarations, methods, literals, types),
   and `pub` before a top-level `fn`, `type`, `var` or `const`;
 - Go's `const` declarations;
-- enums, tuples, unions, `move struct` types and overload sets
+- enums, tuples, unions and overload sets; keyword-first type declarations with methods in their braces
   (`fn area = { areaCircle, areaRect }`);
 - arrow functions, switch expressions and patterns with guards, `x?`,
   `x is T`, `.Variant`, `...spread`, casts, `clone x`;

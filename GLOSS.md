@@ -1,10 +1,14 @@
 # Gloss
 
 Gloss is a fork of the Go toolchain (based on go1.27.0) that adds sum
-types, unions, tuples, arrow functions, exhaustive pattern matching,
-typestate and an implicit context, while keeping Go's compile times,
-runtime performance and access to every Go package. The design is in
+types, unions, tuples, arrow functions, exhaustive pattern matching and
+an implicit context, while keeping Go's compile times, runtime
+performance and access to every Go package. The design is in
 [doc/gloss/plan.md](doc/gloss/plan.md).
+
+**Direction (v1).** This fork is the v1 compiler. Once the language and
+its small standard library are settled, the compiler will be rewritten
+in Gloss itself. (An earlier plan to rewrite it in Odin is canceled.)
 
 Gloss source files use the `.gl` extension. `.go` files keep exact Go
 semantics (the runtime and standard library are still Go): the Gloss
@@ -20,21 +24,34 @@ generation, so the optimizer, the garbage collector and the debugger work
 unchanged.
 
 ```gloss
+import "strings" as { toUpper }  // import names; "fmt" as format renames
+
+// Types are declared keyword first; methods go in the braces, with self
+pub struct Counter {
+	n int
+	pub name string
+
+	pub fn get() int { return self.n }      // self is a copy
+	pub mut fn inc() { self.n++ }           // mut fn: self is a *Counter
+}
+
 // Enums (sum types) and pattern matching
-pub type Shape enum {
+pub enum Shape {
 	Circle(r float)
 	Rect(w, h float)
 	Empty
-}
 
-pub fn area(s Shape) float {
-	return match s {             // a match expression; must be exhaustive
-		Circle(r) => math.Pi * r * r,
-		Rect(w, h) if w == h => w * w,
-		Rect(w: w, h: h) => w * h,
-		Empty => 0,
+	pub fn area() float {
+		return match self {               // a match expression; must be exhaustive
+			Circle(r) => math.Pi * r * r,
+			Rect(w, h) if w == h => w * w,
+			Rect(w: w, h: h) => w * h,
+			Empty => 0,
+		}
 	}
 }
+
+interface Areaer { area() float }
 
 // Constructors, object literals, lists, maps and pipelines
 u := User(name: "ada", home: Point(1, 2))
@@ -42,9 +59,11 @@ v := User(...u, age: 37)          // spread: copy u's fields
 fn mk() User { return {name: "ada", home: {x: 1}} }  // type from the context
 xs := [1, 2, 3]                   // []int; a List[int] where one is expected
 ages := {"ada": 36}               // map[string, int]
-evens := List(xs).filter(x => x%2 == 0).map(x => x * x)
-"hello" |> strings.toUpper |> fmt.println
+"hello" |> toUpper |> fmt.println
 xs |> List |> _.map(double) |> _.reduce(add, 0)
+
+// Iteration is lazy: steps run as the result is consumed, in one loop
+evens := List(xs).filter(x => x%2 == 0).map(x => x * x).collect()
 
 // Labeled arguments
 plus(a: 1, b: 2)
@@ -88,13 +107,9 @@ fn naturals() iter.Seq[int] {
 	}
 }
 
-// Tasks and channels
+// Tasks and channels (being replaced by library types)
 t := spawn fetch(url)               // a Task[Page]; fetch runs in a new goroutine
 page := t.wait()
-ch := chan[string](2)               // make(chan string, 2)
-spawn { ch.send("ping") }
-msg := ch.receive()                 // an Option: None once ch is closed
-fn worker(done send chan[bool]) { done.send(true) }
 
 // Deep copies and comparisons, generated per type
 c := clone team
@@ -111,38 +126,36 @@ fn handle(r Request) {
 	fetch(r)                      // sees the deadline
 }
 
-// Typestate: states as types, methods per state
-pub type File[S Open | Closed] struct{ fd int }
-pub fn (f File[Closed]) open() Result[File[Open], error]
-pub fn (f *File[Open]) read(b []byte) Result[int, error]
-pub fn (f File[Open]) close() File[Closed]   // a closed File has no read
-
 // Pointers are Go's, but never nil; parameters are immutable
-type Counter struct{ n int }
-fn (c *Counter) inc() { c.n++ }          // a pointer receiver can change c
 var next Option[*Counter]                // an absent pointer is explicit
-c := Ref(Counter())
+c := &Counter()
 c.inc()
+
+// Unfinished code
+fn validate(o Order) Result[Order, error] { todo "check stock levels" }
 ```
 
 | Feature | Notes |
 |---|---|
 | Arrow functions | `x => e`, `(a, b int) => { ... }`; parameter types from the expected function type; result types from the body |
-| Functions | declared with `fn`; `pub` marks what other packages can use (`pub fn`, `pub type`, `pub var`, `pub const`, methods), and capitalization doesn't decide visibility: functions, methods and local variables are lowerCamelCase, and a `pub` function's Go name is capitalized (`pub fn words` is Go's `Words`, so `pub fn (s Shape) string()` satisfies `fmt.Stringer`). Go's functions and methods are called in lowerCamelCase too: `fmt.println` is `fmt.Println`, and a leading initialism is lower case (`utf8.validString`, `http.newRequest`; `URLPath` is `urlPath`). Types, constants and package variables start with a capital letter: `time.Saturday`, `math.Pi`, `io.EOF`. A struct field marked `pub` (`pub name string`) is visible to other packages (and to Go's reflection, as in `encoding/json`); other fields are private to the package. The methods of a `pub` interface are pub (so `pub` methods and Go's implement it), and a method of another interface can be marked `pub` (`pub flush() error`). A private field and a `pub` method may share a name (`next`): `x.next()` calls the method, and `(x.next)()` a function the field holds. Keywords can follow `.` (`xs.map`, `errors.is`) |
+| Type declarations | keyword first: `struct T { ... }`, `enum T { ... }`, `interface T { ... }`, generic as `struct Box[T any] { ... }`; other defined types and aliases keep `type` (`type Celsius float`, `type ID = int \| string`). Local types too (`struct Seg { ... }` in a function), without methods. `type T struct {...}` is an error |
+| Methods | declared in their type's braces, mixed with its fields or variants: `fn m()` has the receiver `self`, a copy of the value (immutable, like a parameter); `mut fn m()` has `self` as a pointer (`*T`), so it can change the value. `pub fn`, `pub mut fn`. A type that isn't a struct, enum or interface takes a block of methods after its type: `type Celsius float { fn f() float { ... } }`. Methods with Go's receiver syntax, `fn (r T) m()`, are an error (`glosstool v1` rewrites them) |
+| Imports | `import "fmt" as format` renames a package; `import "strings" as { toUpper, repeat }` declares the named members in the file (written lowerCamel, as they are called) without declaring the package. Go's `import f "fmt"` and dot imports are errors |
+| Functions | declared with `fn`; `pub` marks what other packages can use (`pub fn`, `pub struct`, `pub enum`, `pub interface`, `pub type`, `pub var`, `pub const`, methods), and capitalization doesn't decide visibility: functions, methods and local variables are lowerCamelCase, and a `pub` function's Go name is capitalized (`pub fn words` is Go's `Words`, so a `pub fn string()` method satisfies `fmt.Stringer`). Go's functions and methods are called in lowerCamelCase too: `fmt.println` is `fmt.Println`, and a leading initialism is lower case (`utf8.validString`, `http.newRequest`; `URLPath` is `urlPath`). Types, constants and package variables start with a capital letter: `time.Saturday`, `math.Pi`, `io.EOF`. A struct field marked `pub` (`pub name string`) is visible to other packages (and to Go's reflection, as in `encoding/json`); other fields are private to the package. The methods of a `pub` interface are pub (so `pub` methods and Go's implement it), and a method of another interface can be marked `pub` (`pub flush() error`). A private field and a `pub` method may share a name (`next`): `x.next()` calls the method, and `(x.next)()` a function the field holds. Keywords can follow `.` (`xs.map`, `errors.is`) |
 | Labeled arguments | `f(a: 1, b: 2)` in any order, `f(:a)` for `f(a: a)`; a call is all positional or all labeled |
 | Default values | `fn dial(host string, port int = 80, tls bool = false)`: trailing parameters of a declared function or method can have constant default values; a call leaves them out from the end, or labels the others (`dial(host: "x", tls: true)`). A function value's type has no defaults. Each default is a hidden package constant (`GlossDefault_dial_port`), so callers in other packages see it |
 | Constructors | `T(f: v, ...)` or positionally `T(a, b)` constructs a struct value (all fields, in order); `T()` is the zero value; an object literal `{f: v, ...}` or `{a, b}` takes its type from the context (assignment, argument, `append` element, return, field, element, comparison operand). Converting between struct types is `T(x)` |
-| Spread | `T(...src, f: v)` copies same-named fields; later elements win. A field whose source has the wrong type is an error only if its value is used: not when a later element sets it, nor when its type has size zero (a typestate marker: `Server[Connected](...s)`) |
+| Spread | `T(...src, f: v)` copies same-named fields; later elements win. A field whose source has the wrong type is an error only if its value is used: not when a later element sets it, nor when its type has size zero (a marker type: `Server[Connected](...s)`) |
 | Slices and maps | Go's `[]T` and `map[K, V]`, without methods: `[a, b, c]` and `{k: v, ...}` (`{}` is empty); with no expected type, a literal is a slice or map whose element type is the first typed element's (`[Shape.Circle(r: 1), Empty]`) or the default type of the constants (`[1, 2.5]` is `[]float`); `[]` and `{}` need an expected type. `[N]T` arrays take list literals too |
 | `List[T]`, `Map[K, V]` | prelude types made of a slice and a map, with chainable methods (`map`, `filter`, `reduce`, `find`, `groupBy`, ..., `keys`, `values`, `entries`, `get`): a literal is a List or Map where one is expected, `List(xs)` and `Map(m)` convert (inferring the type arguments), `xs.slice()` hands back the slice; indexing, `len`, `append` and `range` work as for slices and maps |
 | Pipelines | `x \|> f` is `f(x)`, `x \|> f(a)` is `f(x, a)`, `x \|> f(a, _)` is `f(a, x)`, `x \|> _.m(a)` is `x.m(a)` (Scala-style); binds tighter than comparisons and looser than `+` (as in Gleam) |
 | Overload sets | `fn name = { f, g }`; resolved by argument types at compile time |
 | Conversions | `T(x)`; `transmute(T) x` reinterprets bits (same size, no pointers). Odin's `cast(T) x` and `auto_cast x` are errors (the ported std still uses them) |
 | Tuples | `(a, b)`, `t.0`, destructuring, `f(...t)`; multi-valued calls are tuples where a value is expected; `f(...xs)` and `append(xs, ...ys)` also spread slices, like Go's `xs...` |
-| Enums | unit `V`, tuple `V(T, U)` and struct `V(f T, g U)` variants, constructed `V(a, b)` or `V(f: a, g: b)`; generic enums; `T.V`, or `V` alone where the type is expected (including arguments and `==` operands; `.V` also works); recursive enums hold `Ref[T]`s (`Add(Ref(l), Ref(r))`); the zero value is the first variant (`None` for `Option`) |
-| Pointers | Go's `*T`, `&x` (of any variable, field or element), `*p` and pointer receivers; `&T(...)` makes a new value (there is no `new`). A pointer is never nil in Gloss code: `nil` is not a pointer, an absent one is `Option[*T]`, and a type holding a pointer has no zero value, so `var x T` needs a value, a constructor must give pointer fields, `make([]*T, n)` must be empty (`make([]*T, 0, n)`), and a map of pointers is read with `Map(m).get(k)`. The standard library (`gloss/...`) is exempt: ported from Go, it still uses nil pointers, so a pointer it returns may be nil, and its types keep Go's zero values. `Ref[T]` is another name for `*T`, with `Ref(v)` (a new pointer to a copy of `v`), `r.get()` and `r.set(v)`, kept for code written before pointers came back |
-| Immutable parameters | parameters and receivers can't be assigned or changed in place (`p.x = 1`, `n++`); local variables can. What a parameter points to can change: the value of a `*T`, and the elements of slices and maps. A method with a pointer receiver can be called on a local variable (it takes its address) |
-| Shadowing `:=` | when no name on the left of `:=` is new, it declares new variables that shadow the old ones for the rest of the block, possibly of other types: `srv := srv.connect()` steps a typestate value to its next state; when some name is new, the others are assigned, as in Go |
+| Enums | `enum T { ... }`: unit `V`, tuple `V(T, U)` and struct `V(f T, g U)` variants, constructed `V(a, b)` or `V(f: a, g: b)`; generic enums; methods in the braces; `T.V`, or `V` alone where the type is expected (including arguments and `==` operands; `.V` also works); recursive enums hold pointers (`Add(&l, &r)`); the zero value is the first variant (`None` for `Option`) |
+| Pointers | Go's `*T`, `&x` (of any variable, field or element), `*p` and `mut fn` methods; `&T(...)` makes a new value (there is no `new`). A pointer is never nil in Gloss code: `nil` is not a pointer, an absent one is `Option[*T]`, and a type holding a pointer has no zero value, so `var x T` needs a value, a constructor must give pointer fields, `make([]*T, n)` must be empty (`make([]*T, 0, n)`), and a map of pointers is read with `Map(m).get(k)`. The standard library (`gloss/...`) is exempt: ported from Go, it still uses nil pointers, so a pointer it returns may be nil, and its types keep Go's zero values. `&` of a value that isn't a variable boxes a copy (`&f(x)`, `&0`, `&int(0)`). There is no `Ref` |
+| Immutable parameters | parameters and `self` can't be assigned or changed in place (`p.x = 1`, `n++`); local variables can. What a parameter points to can change: the value of a `*T`, and the elements of slices and maps, so a `mut fn` changes the value through `self`. A `mut fn` can be called on a local variable (it takes its address) |
+| Shadowing `:=` | when no name on the left of `:=` is new, it declares new variables that shadow the old ones for the rest of the block, possibly of other types: `srv := connect(srv)`; when some name is new, the others are assigned, as in Go |
 | Patterns in `if` and `for` | `if pattern := x { ... } else ...`: the block runs if the enum, tuple or union value `x` matches the pattern (a pattern rather than plain names on the left of `:=`), with its bindings in scope; need not be exhaustive. `for pattern := x { ... }` loops while `x` matches |
 | Constants | `const`, as in Go, without `iota` |
 | `float` | the predeclared `float` is `float64` |
@@ -152,18 +165,17 @@ c.inc()
 | Switch expressions | `switch x { case v: e ... }` as an expression, for values and conditions |
 | `?` | on `Result`/`Option` (any enum with `Ok`/`Err` or `Some`/`None`) and on `error` values; works in functions returning `Result`, `Option` or `(..., error)` |
 | Unions | `A \| B \| nil`; implicit membership and widening; `x is T`; `u == nil`; narrowing in switches, `if` and `&&` chains; `[T A \| B]` is still a Go type-set constraint |
-| Collection methods | `map`, `filter`, `reduce`, `find`, `any`, `all`, `groupBy`, ... on Lists and Maps; `xs.iter()` gives a lazy `Seq` whose `filter`/`map`/`take`/`reduce`/`collect` chains run as one loop without allocating. Calls with arrow-function literals are expanded by the compiler into loops (and lazy chains into a single loop), so they compile like hand-written loops |
+| Collection methods | iteration is lazy: a List's `map`, `filter`, `flatMap` and `reverse`, and a Map's `keys`, `values` and `entries`, return a `Seq`, whose `map`, `filter`, `flatMap`, `take` and `skip` add steps; nothing runs until it is consumed by `collect()` (a List), `reduce`, `forEach`, `find`, `any`, `all`, `count`, `first` or a `for` loop. Lists also have `reduce`, `forEach` (with the index), `find`, `findIndex`, `any`, `all`, `count`, `first`, `last`, `groupBy` (a plain `map[K, []T]`) and `iter()`, and Maps `get`. Chains with arrow-function literals are expanded by the compiler into a single loop, so they compile like hand-written loops |
 | Implicit context | `context`: deadline, done channel, logger, values; stored in the goroutine; inherited by new goroutines |
-| Typestate | states as types: methods of instantiations (`fn (f File[Open]) ...`), states carrying data, `match typeof`. There are no move types (`move struct` is an error), so nothing stops a program using an old state after a transition |
 | Template literals | `` `hello ${name}, ${n + 1}` ``: backtick strings interpolate `${expr}` (strings as they are, other values as `fmt.Sprint` formats them); `\${` is a literal `${`; without `${` they are Go raw strings |
 | `echo` | `echo x` (or `echo(x)`) prints `file:line` and `x` in Gloss syntax (`inspect(x)`) to standard error and evaluates to `x`; the compiler warns about each one |
-| `todo` | `todo` and `todo("message")`: an expression of any (expected) type, or a statement ending a function, that panics if evaluated; the compiler warns about each one |
+| `todo` | `todo` and `todo "message"` (the message is the rest of the expression: `todo "area of " + name`): an expression of any (expected) type, or a statement ending a function, that panics if evaluated; the compiler warns about each one. `todo("message")` is an error |
 | `inspect` | `inspect(v)` returns `v` in Gloss syntax: `Point(X: 1)`, `[1, 2]`, `{"a": 1}`, `Shape.Rect(w: 2, h: 3)`, `Some(3)` |
 | `unwrap`, `okOr` | `o.unwrap(fallback)` on `Option` and `Result` always takes the value to use instead; nothing in the prelude panics. `o.okOr(err)` turns an `Option` into a `Result`, for `?`: `k, v := strings.cut(s, "=").okOr(errBad)?` |
 | `clone`, `matches` | `clone x` is a deep copy (slices, maps, pointers, structs, enums, tuples; strings are shared, channels and functions copied as references); `matches(a, b)` is deep equality (nil and empty slices or maps are equal). For types known at compile time the compiler generates a copy or comparison function per type (`reflectdata/gloss_deep.go`); generic code uses the prelude's reflective versions |
 | Generators | a function returning `iter.Seq[T]` (or `iter.Seq2`, `Seq[T]`) with `yield v` statements is an iterator; stopping the loop early stops it |
-| Tasks | `spawn f(x)` calls f in a new goroutine (f and x are evaluated first) and is a `Task[T]` of its result (`Task[()]` without one); `t.wait()` waits and returns it, `t.done()` reports whether it has. `spawn { ... }` runs a block; as a statement spawn drops the Task. Go's `go` is an error in Gloss code (the std still uses it) |
-| Channels | `chan[T]` (like `map[K, V]`; Go's `chan T` is also accepted); `chan[T]()` and `chan[T](n)` make channels; `send chan[T]`, `recv chan[T]` are Go's `chan<- T`, `<-chan T`. Methods instead of arrows: `ch.send(v)`, `ch.receive()` (an `Option[T]`, None once closed and empty), `ch.close()`; `<-ch` and `ch <- v` are errors in Gloss code. `select` cases are the same calls: `case x := ch.receive():`, `case ch.send(v):`, `case time.after(d).receive():`. `for v := range ch` as in Go |
+| Tasks | (being replaced by library types: Gloss v1 has no concurrency syntax) `spawn f(x)` calls f in a new goroutine (f and x are evaluated first) and is a `Task[T]` of its result (`Task[()]` without one); `t.wait()` waits and returns it, `t.done()` reports whether it has. `spawn { ... }` runs a block; as a statement spawn drops the Task. Go's `go` is an error in Gloss code (the std still uses it) |
+| Channels | (being replaced by library types) `chan[T]` (like `map[K, V]`; Go's `chan T` is also accepted); `chan[T]()` and `chan[T](n)` make channels; `send chan[T]`, `recv chan[T]` are Go's `chan<- T`, `<-chan T`. Methods instead of arrows: `ch.send(v)`, `ch.receive()` (an `Option[T]`, None once closed and empty), `ch.close()`; `<-ch` and `ch <- v` are errors in Gloss code. `select` cases are the same calls: `case x := ch.receive():`, `case ch.send(v):`, `case time.after(d).receive():`. `for v := range ch` as in Go |
 | Go interop | import any Go package; calls of functions returning `(..., error)` used as a single value are `Result`s, while `v, err := f()` still works |
 
 ### Removed from Go
@@ -176,7 +188,10 @@ layer between Gloss and Go):
 |---|---|
 | `new` | `&T(...)` |
 | `nil` as a pointer | `Option[*T]`; pointers are never nil |
-| Changing parameters and receivers | a local copy, a new value returned, or a `Ref` |
+| Changing parameters and receivers | a local copy, a new value returned, a pointer, or a `mut fn` |
+| `type T struct {...}`, methods `fn (r T) m()` | `struct T { ... fn m() ... }` with `self` |
+| Renamed and dot imports, `import f "fmt"` | `import "fmt" as f`, `import "fmt" as { names }` |
+| Typestate (methods of instantiations), `move struct`, `Ref[T]` | methods of the generic type, `match typeof`, pointers |
 | `iota` | enums |
 | `goto`, `fallthrough` | labeled `break`/`continue`, several values in one `case` |
 | `complex64`, `complex128`, `complex`, `real`, `imag`, `uintptr` | (none) |
@@ -186,22 +201,20 @@ layer between Gloss and Go):
 | Capitalized names for exporting | `pub` |
 
 Test functions are `pub fn testName(t *testing.T)` (or
-`*testing.B`, ...). This is the first step of the smaller Gloss
-explored on the `shrink` branch: Gloss still imports Go packages, as a
-bridge until it has its own standard library. The `gleam-syntax` branch
-added Gleam-style construction and pipelines; the `tour-syntax` branch
-implements the syntax of Gloss by Example (`fn`, `pub`, object literals,
-slices and maps with `List` and `Map`, labeled arguments, generators,
-`clone`/`cmp`).
+`*testing.B`, ...). Gloss still imports Go packages, as a bridge while
+its own standard library is small.
 
 ### The standard library
 
-Gloss's standard library is being rewritten in Gloss, package by package
-(`src/gloss/std`, plan and conventions in
-[doc/gloss/stdlib.md](doc/gloss/stdlib.md)). In a Gloss package,
-`import "P"` imports the Gloss version of the standard package `P` once
-it exists, and Go's otherwise; `import "golang/P"` always imports Go's.
-`glosstool port` translates a Go package to a first draft.
+Gloss's standard library is written in Gloss (`src/gloss/std`, plan and
+conventions in [doc/gloss/stdlib.md](doc/gloss/stdlib.md)). For v1 it is
+the smallest core: `fmt`, `strings`, `strconv`, `math`, `errors`, `io`,
+`os` and `testing`, with the packages they are built on; a package is
+added when something needs it. In a Gloss package, `import "P"` imports
+the Gloss version of the standard package `P` if there is one, and Go's
+otherwise; `import "golang/P"` always imports Go's. `glosstool port`
+translates a Go package to a first draft (in the earlier syntax:
+`glosstool v1` then brings it up to date).
 
 ### Tools
 
@@ -226,6 +239,12 @@ it exists, and Go's otherwise; `import "golang/P"` always imports Go's.
   prints them in Gloss syntax (`Shape.Rect(w: 2, h: 3)`, `Some(5)`,
   `(1, "a")`, `string("x")`). On macOS, Delve needs developer mode
   (`sudo DevToolsSecurity -enable`).
+- `go tool glosstool v1 [-ref] [-decls] [-lazy] dirs...` migrates code to
+  the v1 language using its types: `Ref` to pointers, `type T struct`
+  and receiver methods to `struct T { ... }` with methods in the braces
+  (moving methods across files and renaming receivers to `self`), and
+  `.collect()` where an eager collection method's result was used as a
+  list.
 - `go tool glosstool fix -tour [-w] files...` rewrites the `gleam-syntax`
   forms to the current syntax (`func`, `N :: v`, `if let`, `(f: v)`,
   `[k: v]`, `UnwrapOr`); they are compile errors now.
@@ -259,7 +278,7 @@ it exists, and Go's otherwise; `import "golang/P"` always imports Go's.
   `echo - x` and `echo[i]` keep their Go meaning. The tree-sitter grammar
   treats them as keywords (so `echo.New()` from a package named echo
   highlights oddly).
-- Variant constructors and methods of instantiations as function values.
+- Variant constructors as function values.
 - The prelude's methods of `List`, `Map` and `Seq`, and of `Option` and
   `Result` except `String`, are called statically only: they don't
   satisfy interfaces. This lets the compiler instantiate each one only
@@ -269,15 +288,11 @@ it exists, and Go's otherwise; `import "golang/P"` always imports Go's.
   (`Option` and `Result` have `String` methods; give other enums one).
 - `gloss fmt` fixes indentation and blank lines but not spacing within a
   line.
-- A `Ref` can't be `nil` in Gloss code, but pointers returned by Go
-  packages can be, and they are Refs: check them (`r != nil`) until Gloss
-  has its own standard library.
-- Recursive enums box their recursive payloads by hand with `Ref`; the
+- A pointer can't be `nil` in Gloss code, but pointers returned by Go
+  packages can be: check them until Gloss has its own standard library.
+- Recursive enums box their recursive payloads by hand with pointers; the
   compiler doesn't box them automatically yet. `.Leaf` inside a conversion
   (`Tree(.Leaf)`) still has no expected type; use `Tree.Leaf`.
-- Error messages print a `Ref[T]` as `*T` where the type didn't come from
-  a `Ref[T]` written in the source.
-- `r.Get` and `r.Set` can only be called, not used as function values.
 - Error messages print `List[T]` and `Map[K, V]` as `[]T` and `map[K, V]`
   where the type didn't come from source that names them, and print
   constructions as composite literals in some messages.
@@ -287,13 +302,16 @@ it exists, and Go's otherwise; `import "golang/P"` always imports Go's.
   its own elements before inference, so `slices.Contains([1, 2], x)` with
   `x float` fails where Go's `[]float64{1, 2}` would not.
 - Spread in list literals (`[...xs, 4]`).
-- `Map`'s `keys`, `values` and `entries` return slices, not Lists (a Map
-  of Lists returning Lists would be an instantiation cycle); wrap them in
-  `List(...)` to chain.
+- `groupBy` returns a plain `map[K, []T]`, not a `Map` of `List`s (that
+  would make the collection methods' types an infinite family); wrap it
+  in `Map(...)` for its methods.
+- The methods of a type must be in the same file as the type (they are
+  in its braces), and a test file can't add methods to a type of the
+  package.
 - A non-`pub` type is still visible to other packages (only its fields
   and the other declarations are hidden), and error messages show the Go
   names of `pub` declarations (`Words` for `words`).
-- `clone` and `cmp` don't detect cycles (a `Ref` cycle recurses forever),
+- `clone` and `cmp` don't detect cycles (a pointer cycle recurses forever),
   and copy or compare values held in interfaces by reflection.
 
 ## Building
@@ -344,7 +362,9 @@ STOCK_GOROOT=/path/to/go1.27 misc/gloss/goequiv.bash  # Go code compiles exactly
 | Tree-sitter grammar | `editor/tree-sitter-gloss` |
 | Parser (`GlossMode`, new nodes) | `src/cmd/compile/internal/syntax` (`gloss_test.go`) |
 | Type checking | `src/cmd/compile/internal/types2/gloss*.go`, hooks marked `Gloss` |
-| Lowering to Go syntax (patterns, `?`, switch expressions, context, typestate) | `types2/gloss_lower.go`, `gloss_flatten.go`, `gloss_context.go`, `gloss_typestate.go` |
+| Keyword type declarations, methods in braces | `syntax/gloss_decls.go` |
+| Lowering to Go syntax (patterns, `?`, switch expressions, context) | `types2/gloss_lower.go`, `gloss_flatten.go`, `gloss_context.go` |
+| Migration to v1 | `glosstool v1` (`src/cmd/compile/glosstool/v1*.go`) |
 | Lowering to IR (spread, tuples, enums, unions, casts) | `src/cmd/compile/internal/noder` (`exprGloss*` codes) |
 | Implicit context storage | `src/runtime/gloss.go`, `g.glossctx` |
 | Tests | `test/gloss`, `types2/testdata/gloss`, `src/cmd/go/testdata/script/gloss_*.txt` |

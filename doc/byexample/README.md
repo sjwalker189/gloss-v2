@@ -14,12 +14,12 @@ The generated static site is in `site/` (open `site/index.html`).
   is shown: `$ cmd` must succeed, `! cmd` must fail. Without it, the
   example is run with `gloss run`.
 - `gen/` is the generator, written in Gloss.
-- A prose paragraph starting with `Odin:` says how the Odin compiler
-  will differ, following the language spec, and is shown as a note.
-- An example with a `future.txt` file shows a feature only the Odin
-  compiler will have. It is not run: `future.txt` holds its expected
-  output, and its `.gl` files start with `//go:build ignore` so today's
-  toolchain skips them. The index tags these pages "Odin".
+- A prose paragraph starting with `Planned:` describes a designed change
+  that isn't built yet, and is shown as a note.
+- An example with a `future.txt` file shows a planned feature. It is not
+  run: `future.txt` holds its expected output, and its `.gl` files start
+  with `//go:build ignore` so today's toolchain skips them. The index
+  tags these pages "Planned".
 
 With the Gloss toolchain on your `PATH`:
 

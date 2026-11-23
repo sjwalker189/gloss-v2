@@ -1,4 +1,36 @@
-# Gloss — a fork of Go with sum types, tuples, typestate and implicit context
+# Gloss — a fork of Go with sum types, tuples and implicit context
+
+## v1 (decided 2026-11-24)
+
+This section supersedes the rest of the document where they differ; the
+sections below are the original design.
+
+- **Compilers.** v1 is this fork of Go's toolchain. Once v1 is settled,
+  the compiler is rewritten in Gloss itself (self-hosting). The Odin
+  rewrite is canceled.
+- **Standard library.** The smallest core: `fmt`, `strings`, `strconv`,
+  `math`, `errors`, `io`, `os`, `testing` and what they are built on
+  (doc/gloss/stdlib.md). Packages are added when the self-hosted
+  compiler needs them; until then `import "P"` falls back to Go's.
+- **Declarations.** Keyword first: `struct T {}`, `enum T {}`,
+  `interface T {}`; `type` stays for aliases and other defined types.
+- **Methods** are declared in their type's braces, with the receiver
+  `self`: `fn m()` takes a copy, `mut fn m()` a pointer.
+  `pub struct T { pub fn get() string { return "" } }`.
+- **Imports.** `import "fmt" as format` (alias) and
+  `import "fmt" as { printf }` (destructure).
+- **`todo "message"`.**
+- **Pointers.** No `Ref[T]`: Go's pointer and reference semantics, with
+  Gloss's non-nil guarantee (an absent pointer is `Option[*T]`).
+- **Iterators are lazy by default.** The eager List/Map methods are gone:
+  transformations return `Seq`s; `collect()` makes a List.
+- **No concurrency syntax.** Goroutines and channels become library
+  types (`spawn`, `chan[T]` and `select` syntax go away; the API is being
+  chosen).
+- **Typestate is removed** (methods of instantiations, move types).
+
+`glosstool v1` migrates code written for the earlier syntax.
+
 
 ## Context
 
