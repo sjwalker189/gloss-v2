@@ -334,7 +334,9 @@ func (s *server) hover(path string, p position) any {
 		return nil
 	}
 	var text string
-	if obj := ps.objectOf(n); obj != nil {
+	if m, ok := ps.specMethodAt(path, n); ok {
+		text = m.String(types2.RelativeTo(ps.pkg))
+	} else if obj := ps.objectOf(n); obj != nil {
 		text = types2.ObjectString(obj, types2.RelativeTo(ps.pkg))
 	} else if tv, ok := ps.info.Types[n]; ok && tv.Type != nil {
 		text = n.Value + " " + types2.TypeString(tv.Type, types2.RelativeTo(ps.pkg))
@@ -354,6 +356,9 @@ func (s *server) definition(path string, p position) any {
 		return nil
 	}
 	obj := ps.objectOf(n)
+	if m, ok := ps.specMethodAt(path, n); ok {
+		obj = m.fn // its position is the method name's
+	}
 	if obj == nil || !obj.Pos().IsKnown() {
 		return nil
 	}
@@ -472,6 +477,9 @@ func (s *server) completion(path string, p position) any {
 		}
 		for _, o := range members(typ) {
 			add(o.Name(), objectKind(o), types2.ObjectString(o, qual))
+		}
+		for _, m := range specMethods(typ, ps.pkg) {
+			add(m.name, kindMethod, m.String(qual))
 		}
 		return items
 	}

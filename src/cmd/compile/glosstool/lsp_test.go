@@ -1,0 +1,179 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// lspClient drives runLSP over pipes.
+type lspClient struct {
+	t   *testing.T
+	in  *io.PipeWriter
+	out *bufio.Reader
+	id  int
+}
+
+func startLSP(t *testing.T) *lspClient {
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	go func() {
+		runLSP(inR, outW)
+		outW.Close()
+	}()
+	c := &lspClient{t: t, in: inW, out: bufio.NewReader(outR)}
+	t.Cleanup(func() { c.notify("exit", nil); inW.Close() })
+	c.call("initialize", map[string]any{"capabilities": map[string]any{}})
+	return c
+}
+
+func (c *lspClient) send(m map[string]any) {
+	m["jsonrpc"] = "2.0"
+	b, _ := json.Marshal(m)
+	io.WriteString(c.in, "Content-Length: "+itoa(len(b))+"\r\n\r\n")
+	c.in.Write(b)
+}
+
+func itoa(n int) string { b, _ := json.Marshal(n); return string(b) }
+
+func (c *lspClient) notify(method string, params any) {
+	c.send(map[string]any{"method": method, "params": params})
+}
+
+// call sends a request and returns its result, skipping notifications.
+func (c *lspClient) call(method string, params any) json.RawMessage {
+	c.id++
+	c.send(map[string]any{"id": c.id, "method": method, "params": params})
+	for {
+		msg, err := readMessage(c.out)
+		if err != nil {
+			c.t.Fatalf("%s: %v", method, err)
+		}
+		if msg.ID != nil && string(*msg.ID) == itoa(c.id) {
+			if msg.Error != nil {
+				c.t.Fatalf("%s: %s", method, msg.Error.Message)
+			}
+			b, _ := json.Marshal(msg.Result)
+			return b
+		}
+	}
+}
+
+const typestateSrc = `package main
+
+import (
+	"fmt"
+	"os"
+)
+
+type Pending struct{}
+type Connected struct{}
+type Closed struct{}
+
+type Server[T any] move struct {
+	state T
+}
+
+fn (s Server[Pending]) connect() Server[Connected] { return Server[Connected](...s) }
+
+fn (s Server[Connected]) stop() Server[Closed] { return Server[Closed](...s) }
+
+type Op enum {
+	Add
+	Sub
+}
+
+fn apply(o Op) int {
+	return switch o {
+	case Add: 1
+	}
+}
+
+fn main() {
+	srv := Server[Pending]()
+	srv := srv.connect()
+	srv.stop()
+	fmt.println(apply(Add), strings.repeat("x", 2))
+}
+`
+
+func TestLSP(t *testing.T) {
+	if _, err := os.Stat(filepath.Join(goroot(), "bin", "gloss")); err != nil {
+		t.Skip("needs the built gloss toolchain")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "gloss.mod"), []byte("module example.com/lsptest\n\ngo 1.27\n"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "main.gl")
+	if err := os.WriteFile(path, []byte(typestateSrc), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	uri := pathToURI(path)
+	c := startLSP(t)
+	c.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{"uri": uri, "languageId": "gloss", "version": 1, "text": typestateSrc}})
+
+	lines := strings.Split(typestateSrc, "\n")
+	at := func(needle string) map[string]any {
+		for i, l := range lines {
+			if j := strings.Index(l, needle); j >= 0 {
+				return map[string]any{"line": i, "character": j + len(needle)}
+			}
+		}
+		t.Fatalf("no %q in source", needle)
+		return nil
+	}
+	doc := map[string]any{"uri": uri}
+
+	t.Run("completion", func(t *testing.T) {
+		for needle, want := range map[string]string{"srv := srv.": "connect", "\tsrv.": "stop"} {
+			res := c.call("textDocument/completion", map[string]any{"textDocument": doc, "position": at(needle)})
+			var items []struct{ Label, Detail string }
+			json.Unmarshal(res, &items)
+			var labels []string
+			for _, it := range items {
+				labels = append(labels, it.Label)
+			}
+			if !strings.Contains(strings.Join(labels, " "), want) {
+				t.Errorf("completion after %q = %v, want %s", needle, labels, want)
+			}
+		}
+	})
+
+	t.Run("hover", func(t *testing.T) {
+		res := c.call("textDocument/hover", map[string]any{"textDocument": doc, "position": at("srv.conn")})
+		if want := "fn (s Server[Pending]) connect() Server[Connected]"; !strings.Contains(string(res), want) {
+			t.Errorf("hover = %s, want %s", res, want)
+		}
+	})
+
+	t.Run("definition", func(t *testing.T) {
+		res := c.call("textDocument/definition", map[string]any{"textDocument": doc, "position": at("srv.sto")})
+		var loc location
+		json.Unmarshal(res, &loc)
+		if loc.Range.Start.Line != 17 {
+			t.Errorf("definition = %s, want 0-based line 17 (stop)", res)
+		}
+	})
+
+	t.Run("codeAction", func(t *testing.T) {
+		res := c.call("textDocument/codeAction", map[string]any{
+			"textDocument": doc,
+			"range":        map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": len(lines), "character": 0}},
+			"context":      map[string]any{"diagnostics": []any{}},
+		})
+		for _, want := range []string{"Add missing case Sub", `Add import \"strings\"`, `Remove unused import \"os\"`, "Organize imports"} {
+			if !strings.Contains(string(res), want) {
+				t.Errorf("code actions = %s, missing %s", res, want)
+			}
+		}
+	})
+}
