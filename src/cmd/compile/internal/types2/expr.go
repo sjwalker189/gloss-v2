@@ -180,7 +180,7 @@ func (check *Checker) unary(x *operand, e *syntax.Operation, hint Type) {
 
 	case syntax.Recv:
 		if !e.Method && check.nonNil() {
-			check.error(e, InvalidReceive, "Gloss receives with a method: write ch.receive(), an Option, not <-ch")
+			check.error(e, InvalidReceive, "Gloss receives with a method: write ch.receive() (ch a sync.Channel), an Option, not <-ch")
 		}
 		// We cannot receive a value with an incomplete type; make sure it's complete.
 		if elem := check.chanElem(x, x, true); elem != nil && check.isComplete(elem) {

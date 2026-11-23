@@ -170,7 +170,8 @@ func (check *Checker) instantiateSignature(pos syntax.Pos, expr syntax.Expr, typ
 }
 
 func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
-	if call.Spawn && !check.spawnFunc(call) {
+	if call.Spawn {
+		check.error(call, InvalidCall, "Gloss has no spawn expression: call sync.spawn(() => f(x)), a Task")
 		check.use(call.ArgList...)
 		x.invalidate()
 		x.expr = call
@@ -190,6 +191,7 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 		return expression
 	}
 	if check.gloss() {
+		check.spawnVoidCall(call)
 		if ct, ok := call.Fun.(*syntax.ChanType); ok && !hasDots(call) {
 			// Gloss: chan T() and chan T(n) make a channel, like
 			// make(chan T) and make(chan T, n).
@@ -268,6 +270,21 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 				return statement
 			}
 			return expression
+		}
+		if _, isChan := T.Underlying().(*Chan); isChan && asNamed(T) != nil && check.gloss() && !call.Cast && !hasDots(call) && len(call.ArgList) <= 1 {
+			// Gloss: Channel[T]() and Channel[T](n) (or (buffer: n)) make a
+			// channel of a named channel type, like make(Channel[T], n).
+			args := call.ArgList
+			if len(args) == 1 {
+				if kv, ok := args[0].(*syntax.KeyValueExpr); ok {
+					if n, ok := kv.Key.(*syntax.Name); ok && n.Value == "buffer" {
+						args = []syntax.Expr{kv.Value}
+					}
+				}
+			}
+			call.ArgList = append([]syntax.Expr{call.Fun}, args...)
+			call.Fun = syntax.NewName(call.Fun.Pos(), "make")
+			return check.callExpr(x, call)
 		}
 		if len(call.ArgList) == 0 && check.gloss() && !call.Cast && isTypeParam(T) {
 			// Gloss: T() is the zero value of the type parameter T,

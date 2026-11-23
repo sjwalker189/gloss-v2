@@ -224,7 +224,7 @@ code idiomatic removes the helpers.
 | `iter` | done: `Seq` and `Seq2` are aliases of Go's (through `gloss/sys`), so Gloss and Go code share iterators; `pull`'s next returns `Option[V]`, `pull2`'s `Option[(K, V)]` |
 | `slices` | done: `index`, `indexFunc` return `Option[int]`; `min`, `max`, `minFunc`, `maxFunc` return `Option[E]` instead of panicking; `Clone` is `duplicate`; identical to Go (sorts compared on random data); 1.01x Go |
 | `sync/atomic` | done: the types are Go's (aliases through `gloss/sys`); the functions take `Ref`s and compile to the same instructions as Go's |
-| `sync` | done: the types are Go's (aliases through `gloss/sys`): they rest on the runtime; `onceFunc`, `onceValue`, `onceValues` |
+| `sync` | done: the types are Go's (aliases through `gloss/sys`): they rest on the runtime; `onceFunc`, `onceValue`, `onceValues`. Gloss's concurrency API is here too (`tasks.gl`): `spawn`/`Task`, `Channel`, `select` with `onReceive`/`onSend`/`otherwise`, `after`; it imports Go's `reflect` (select's fallback) and `time` |
 | `io` | done: as Go's; the errors (`eof`, ...) are Go's values through `gloss/sys`, so Go's readers and Gloss code agree; unexported types that share an exported constructor's name are `...Impl`; embedded fields are named |
 | `fmt` | done: as Go's; prints Go's complex and `uintptr` values (through reflection and `gloss/sys`) but doesn't scan complex numbers; identical to Go's `sprintf` across verbs, flags and kinds of values; uses Go's `reflect` and `internal/fmtsort` for now |
 | `os` | done: runtime-backed (system calls): made by `misc/gloss/stdport/facade`; `File`, `FileInfo`, `Process`, ... are Go's; the functions wrap Go's (no deprecated ones); `uintptr` file descriptors are `uint` |

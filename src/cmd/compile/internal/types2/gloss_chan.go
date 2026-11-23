@@ -81,40 +81,6 @@ func (check *Checker) chanMethod(x *operand, e *syntax.SelectorExpr) bool {
 	return true
 }
 
-// spawnFunc picks the prelude function that the spawn expression call,
-// Gloss_spawn(f, args...), calls: Gloss_spawnN for a function f of N
-// parameters with a result, Gloss_spawnVoidN for one without. It reports
-// whether it found one.
-func (check *Checker) spawnFunc(call *syntax.CallExpr) bool {
-	if len(call.ArgList) == 0 || check.prelude == nil {
-		return false
-	}
-	var f operand
-	check.genericExpr(&f, call.ArgList[0], nil)
-	if !f.isValid() {
-		return false
-	}
-	sig, _ := f.typ().Underlying().(*Signature)
-	switch n := len(call.ArgList) - 1; {
-	case sig == nil:
-		check.errorf(call.ArgList[0], InvalidCall, "cannot spawn %s: not a function", &f)
-	case n > 4:
-		check.error(call, InvalidCall, "spawn takes a call of at most 4 arguments: spawn a block for more")
-	case sig.variadic:
-		check.error(call, InvalidCall, "cannot spawn a variadic function's call: spawn a block")
-	case sig.results.Len() > 1:
-		check.error(call, InvalidCall, "cannot spawn a call with several results: spawn a block, or return a tuple")
-	default:
-		name := "Gloss_spawn"
-		if sig.results.Len() == 0 {
-			name = "Gloss_spawnVoid"
-		}
-		call.Fun.(*syntax.Name).Value = name + string(rune('0'+n))
-		return true
-	}
-	return false
-}
-
 // preludeOption returns the instantiated prelude type Option[T], or nil
 // if there is no prelude.
 func (check *Checker) preludeOption(pos syntax.Pos, T Type) Type {
@@ -154,4 +120,110 @@ func (check *Checker) lowerChanCalls() {
 		c.ArgList = args
 	}
 	check.chanCalls = nil
+}
+
+// syncPath is the import path of the package with Gloss's tasks and
+// channels.
+const syncPath = "gloss/std/sync"
+
+// syncFunc returns the function of package sync that fun, the function of
+// a call, denotes (sync.spawn, or spawn imported by name), or nil.
+func (check *Checker) syncFunc(fun syntax.Expr) *Func {
+	var obj Object
+	switch f := syntax.Unparen(fun).(type) {
+	case *syntax.Name:
+		_, obj = check.lookupScope(f.Value)
+		if obj == nil {
+			for _, c := range glossGoNames(f.Value) {
+				if _, obj = check.lookupScope(c); obj != nil {
+					break
+				}
+			}
+		}
+	case *syntax.SelectorExpr:
+		n, ok := f.X.(*syntax.Name)
+		if !ok {
+			return nil
+		}
+		_, pn := check.lookupScope(n.Value)
+		pkgName, ok := pn.(*PkgName)
+		if !ok || pkgName.imported.path != syncPath {
+			return nil
+		}
+		for _, c := range append([]string{f.Sel.Value}, glossGoNames(f.Sel.Value)...) {
+			if obj = pkgName.imported.scope.Lookup(c); obj != nil {
+				break
+			}
+		}
+	}
+	fn, _ := obj.(*Func)
+	if fn == nil || fn.pkg == nil || fn.pkg.path != syncPath {
+		return nil
+	}
+	return fn
+}
+
+// spawnVoidCall rewrites call, sync.spawn(() => { ... }) of an arrow
+// function whose block returns no value, to call sync.spawnVoid: spawn's
+// generic version needs a result.
+func (check *Checker) spawnVoidCall(call *syntax.CallExpr) {
+	if len(call.ArgList) != 1 || hasDots(call) {
+		return
+	}
+	lit, ok := syntax.Unparen(call.ArgList[0]).(*syntax.FuncLit)
+	if !ok || !lit.Arrow || lit.ArrowExpr || lit.Type.ResultList != nil || returnsValue(lit.Body) {
+		return
+	}
+	if fn := check.syncFunc(call.Fun); fn == nil || fn.name != "Spawn" {
+		return
+	}
+	switch f := syntax.Unparen(call.Fun).(type) {
+	case *syntax.Name:
+		f.Value = "spawnVoid"
+	case *syntax.SelectorExpr:
+		f.Sel.Value = "spawnVoid"
+	}
+}
+
+// returnsValue reports whether the function body b has a return
+// statement with values (not counting nested function literals).
+func returnsValue(b *syntax.BlockStmt) bool {
+	found := false
+	syntax.Inspect(b, func(n syntax.Node) bool {
+		switch n := n.(type) {
+		case *syntax.FuncLit:
+			return false
+		case *syntax.ReturnStmt:
+			if n.Results != nil {
+				found = true
+			}
+		}
+		return !found
+	})
+	return found
+}
+
+// useSyncFunc marks the import that provides fun, the function of a call
+// of sync's select that the parser lowered to a select statement, as
+// used.
+func (check *Checker) useSyncFunc(fun syntax.Expr) {
+	switch f := fun.(type) {
+	case *syntax.SelectorExpr:
+		if n, ok := f.X.(*syntax.Name); ok {
+			if _, obj := check.lookupScope(n.Value); obj != nil {
+				if pn, ok := obj.(*PkgName); ok {
+					check.usedPkgNames[pn] = true
+				}
+			}
+		}
+	case *syntax.Name:
+		for _, c := range glossGoNames(f.Value) {
+			if scope, obj := check.lookupScope(c); obj != nil {
+				if pn := check.dotImportMap[dotImportKey{scope, c}]; pn != nil {
+					check.usedPkgNames[pn] = true
+				}
+				break
+			}
+		}
+	}
 }

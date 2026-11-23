@@ -107,9 +107,15 @@ fn naturals() iter.Seq[int] {
 	}
 }
 
-// Tasks and channels (being replaced by library types)
-t := spawn fetch(url)               // a Task[Page]; fetch runs in a new goroutine
+// Tasks and channels: library types, no syntax
+import "sync" as { spawn, Channel, select, after }
+t := spawn(() => fetch(url))        // a Task[Page]; fetch runs in a new goroutine
 page := t.wait()
+ch := Channel[Page](buffer: 8)
+ev := select(                       // the first ready case; compiles to Go's select
+	ch.onReceive(p => Event.Got(p)),          // p: Option[Page], None once closed
+	after(time.Second).onReceive(_ => Event.Timeout),
+)
 
 // Deep copies and comparisons, generated per type
 c := clone team
@@ -174,8 +180,9 @@ fn validate(o Order) Result[Order, error] { todo "check stock levels" }
 | `unwrap`, `okOr` | `o.unwrap(fallback)` on `Option` and `Result` always takes the value to use instead; nothing in the prelude panics. `o.okOr(err)` turns an `Option` into a `Result`, for `?`: `k, v := strings.cut(s, "=").okOr(errBad)?` |
 | `clone`, `matches` | `clone x` is a deep copy (slices, maps, pointers, structs, enums, tuples; strings are shared, channels and functions copied as references); `matches(a, b)` is deep equality (nil and empty slices or maps are equal). For types known at compile time the compiler generates a copy or comparison function per type (`reflectdata/gloss_deep.go`); generic code uses the prelude's reflective versions |
 | Generators | a function returning `iter.Seq[T]` (or `iter.Seq2`, `Seq[T]`) with `yield v` statements is an iterator; stopping the loop early stops it |
-| Tasks | (being replaced by library types: Gloss v1 has no concurrency syntax) `spawn f(x)` calls f in a new goroutine (f and x are evaluated first) and is a `Task[T]` of its result (`Task[()]` without one); `t.wait()` waits and returns it, `t.done()` reports whether it has. `spawn { ... }` runs a block; as a statement spawn drops the Task. Go's `go` is an error in Gloss code (the std still uses it) |
-| Channels | (being replaced by library types) `chan[T]` (like `map[K, V]`; Go's `chan T` is also accepted); `chan[T]()` and `chan[T](n)` make channels; `send chan[T]`, `recv chan[T]` are Go's `chan<- T`, `<-chan T`. Methods instead of arrows: `ch.send(v)`, `ch.receive()` (an `Option[T]`, None once closed and empty), `ch.close()`; `<-ch` and `ch <- v` are errors in Gloss code. `select` cases are the same calls: `case x := ch.receive():`, `case ch.send(v):`, `case time.after(d).receive():`. `for v := range ch` as in Go |
+| Tasks | no syntax: `sync.spawn(() => f(x))` runs a function in a new goroutine and returns a `sync.Task[T]` of its result; `t.wait()` waits and returns it, `t.done()` reports whether it has. An arrow function whose block returns no value, `spawn(() => { work() })`, gives a `Task[()]` (it calls `sync.spawnVoid`). `go`, `spawn f(x)` and `spawn { ... }` are errors in Gloss code |
+| Channels | no syntax: `sync.Channel[T]` (a named `chan T` with methods) is made with `Channel[T]()`, `Channel[T](n)` or `Channel[T](buffer: n)`; `ch.send(v)`, `ch.receive()` (an `Option[T]`, None once closed and empty), `ch.close()`; `for v := range ch` until closed. `sync.after(d)` is a Channel that receives the time once, after d. Channel types (`chan T`), `<-ch` and `ch <- v` are errors in Gloss code |
+| Select | `sync.select(cases...)` waits for the first ready case and returns its function's result: `ch.onReceive(v => ...)` (v an Option), `ch.onSend(x, () => ...)`, `sync.otherwise(() => ...)` (when nothing is ready). A call whose cases are written in it compiles to Go's `select` statement (the parser lowers it, inlining the cases' arrow functions); cases built elsewhere (`select(...cases)`) run through reflection. The `select` statement is an error in Gloss code |
 | Go interop | import any Go package; calls of functions returning `(..., error)` used as a single value are `Result`s, while `v, err := f()` still works |
 
 ### Removed from Go
@@ -192,6 +199,7 @@ layer between Gloss and Go):
 | `type T struct {...}`, methods `fn (r T) m()` | `struct T { ... fn m() ... }` with `self` |
 | Renamed and dot imports, `import f "fmt"` | `import "fmt" as f`, `import "fmt" as { names }` |
 | Typestate (methods of instantiations), `move struct`, `Ref[T]` | methods of the generic type, `match typeof`, pointers |
+| `go`, `chan T`, `<-`, `select`, and Gloss's `spawn`/`chan[T]` | `sync.spawn`, `sync.Channel[T]`, `sync.select` |
 | `iota` | enums |
 | `goto`, `fallthrough` | labeled `break`/`continue`, several values in one `case` |
 | `complex64`, `complex128`, `complex`, `real`, `imag`, `uintptr` | (none) |

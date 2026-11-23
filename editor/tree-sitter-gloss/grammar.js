@@ -115,7 +115,7 @@ module.exports = grammar(Go, {
 
     import_names: $ => seq(
       '{',
-      commaSep1($.identifier),
+      commaSep1(choice($.identifier, alias('select', $.identifier))),
       optional(','),
       '}',
     ),
@@ -272,7 +272,7 @@ module.exports = grammar(Go, {
     function_declaration: $ => prec.right(1, seq(
       optional('pub'),
       'fn',
-      field('name', $.identifier),
+      field('name', choice($.identifier, alias('select', $.identifier))),
       field('type_parameters', optional($.type_parameter_list)),
       field('parameters', $.parameter_list),
       field('result', optional($._result)),
@@ -290,6 +290,8 @@ module.exports = grammar(Go, {
       original,
       // `send` and `recv` are keywords only before `chan`: send = n
       alias(choice('send', 'recv'), $.identifier),
+      // select(ch.onReceive(f), ...): sync's select, imported by name
+      prec(1, alias('select', $.identifier)),
       $.arrow_function,
       $.object_literal,
       $.tuple_expression,

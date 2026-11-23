@@ -485,7 +485,7 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 
 	case *syntax.SendStmt:
 		if !s.Method && check.nonNil() {
-			check.error(s, InvalidSend, "Gloss sends with a method: write ch.send(v), not ch <- v")
+			check.error(s, InvalidSend, "Gloss sends with a method: write ch.send(v) (ch a sync.Channel), not ch <- v")
 		}
 		var ch, val operand
 		check.expr(nil, &ch, s.Chan)
@@ -541,8 +541,11 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 			kind = "defer"
 		} else if s.Spawn {
 			kind = "spawn"
+			if check.nonNil() {
+				check.error(s, InvalidCall, "Gloss has no spawn statement: call sync.spawn(() => f(x))")
+			}
 		} else if check.nonNil() {
-			check.error(s, InvalidCall, "Gloss starts a goroutine with spawn: spawn f(x), or spawn { ... }")
+			check.error(s, InvalidCall, "Gloss has no go statement: start a goroutine with sync.spawn(() => f(x))")
 		}
 		check.suspendedCall(kind, s.Call)
 
@@ -678,6 +681,11 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 	case *syntax.SelectStmt:
 		inner |= breakOk
 
+		if s.Gloss {
+			check.useSyncFunc(s.Fun)
+		} else if check.nonNil() {
+			check.error(s, UnsupportedFeature, "Gloss has no select statement: call sync.select(ch.onReceive(...), ...)")
+		}
 		check.multipleSelectDefaults(s.Body)
 
 		for _, clause := range s.Body {

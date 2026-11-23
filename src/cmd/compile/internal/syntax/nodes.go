@@ -661,6 +661,8 @@ type (
 	SelectStmt struct {
 		Body   []*CommClause
 		Rbrace Pos
+		Gloss  bool // Gloss: made from a call of sync's select
+		Fun    Expr // Gloss: the function of that call (select or sync.select)
 		stmt
 	}
 )

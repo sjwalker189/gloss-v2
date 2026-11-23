@@ -336,5 +336,12 @@ func (check *Checker) glossImportNames(s *syntax.ImportDecl, imp *Package, pkgNa
 		fileScope.insert(obj.Name(), obj)
 		check.dotImportMap[dotImportKey{fileScope, obj.Name()}] = pkgName
 		check.recordUse(n, obj)
+		if imp.path == syncPath && obj.Name() == "Spawn" {
+			// spawn(() => { ... }) calls spawnVoid (see spawnVoidCall).
+			if v := imp.scope.Lookup("SpawnVoid"); v != nil && fileScope.Lookup("SpawnVoid") == nil {
+				fileScope.insert("SpawnVoid", v)
+				check.dotImportMap[dotImportKey{fileScope, "SpawnVoid"}] = pkgName
+			}
+		}
 	}
 }

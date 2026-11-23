@@ -24,9 +24,14 @@ sections below are the original design.
   Gloss's non-nil guarantee (an absent pointer is `Option[*T]`).
 - **Iterators are lazy by default.** The eager List/Map methods are gone:
   transformations return `Seq`s; `collect()` makes a List.
-- **No concurrency syntax.** Goroutines and channels become library
-  types (`spawn`, `chan[T]` and `select` syntax go away; the API is being
-  chosen).
+- **No concurrency syntax.** Goroutines and channels are library types
+  in `sync`: `spawn(() => f(x))` returns a `Task[T]` (`wait`, `done`),
+  `Channel[T](n)` has `send`, `receive` (an Option), `close`, and
+  `select(ch.onReceive(v => ...), ch.onSend(x, () => ...),
+  otherwise(() => ...))` returns the chosen case's value. The parser
+  lowers a select whose cases are written in the call to Go's select
+  statement; other calls select by reflection. `go`, `spawn`, `chan`,
+  `<-` and the `select` statement are errors in Gloss code.
 - **Typestate is removed** (methods of instantiations, move types).
 
 `glosstool v1` migrates code written for the earlier syntax.

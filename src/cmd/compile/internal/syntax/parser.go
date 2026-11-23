@@ -42,6 +42,8 @@ type parser struct {
 	fnest      int    // function nesting level (for error handling)
 	xnest      int    // expression nesting level (for complit ambiguity resolution)
 	noArrow    bool   // Gloss: in a match pattern or guard, => ends it (no arrow functions)
+	syncPkgs   map[string]bool // Gloss: the names of imports of "sync" (for select calls)
+	syncNames  map[string]bool // Gloss: select and otherwise imported from "sync" by name
 	defaults   bool   // Gloss: the parameter list being parsed may have default values
 	declParams bool   // Gloss: funcType is parsing a function declaration's type
 	patLhs     Expr   // Gloss: pattern of if or for pattern := value, set by header
@@ -667,6 +669,7 @@ func (p *parser) importDecl(group *Group) Decl {
 	}
 	// d.Path.Bad || d.Path.Kind == StringLit
 
+	defer p.noteSyncImport(d)
 	if p.gloss && p.tok == _Name && p.lit == "as" {
 		// Gloss: import "fmt" as format, import "fmt" as { printf, println }
 		p.next()
@@ -676,7 +679,13 @@ func (p *parser) importDecl(group *Group) Decl {
 		case _Lbrace:
 			p.next()
 			for p.tok != _EOF && p.tok != _Rbrace {
-				d.Names = append(d.Names, p.name())
+				if p.tok == _Select {
+					// import "sync" as { select }
+					d.Names = append(d.Names, NewName(p.pos(), "select"))
+					p.next()
+				} else {
+					d.Names = append(d.Names, p.name())
+				}
 				if !p.got(_Comma) {
 					break
 				}
@@ -1029,6 +1038,12 @@ func (p *parser) funcDeclOrNil() *FuncDecl {
 		f.Name = NewName(p.pos(), p.tok.String())
 		p.next()
 		f.TParamList, f.Type = p.funcType("")
+	} else if p.gloss && p.tok == _Select {
+		// Gloss: fn select (sync's select function)
+		f.Name = NewName(p.pos(), "select")
+		p.next()
+		p.declParams = true
+		f.TParamList, f.Type = p.funcType("")
 	} else if p.tok == _Name {
 		f.Name = p.name()
 		p.declParams = p.gloss
@@ -1307,6 +1322,13 @@ func (p *parser) blockCall() *CallExpr {
 func (p *parser) operand(keep_parens bool) Expr {
 	if trace {
 		defer p.trace("operand " + p.tok.String())()
+	}
+
+	if p.gloss && p.tok == _Select && p.peek(0) == _Lparen {
+		// Gloss: select(...) calls sync's select (imported as { select })
+		n := NewName(p.pos(), "select")
+		p.next()
+		return n
 	}
 
 	switch p.tok {
@@ -1606,6 +1628,9 @@ loop:
 			t.Fun = x
 			t.ArgList, t.HasDots = p.argList()
 			x = t
+			if p.gloss {
+				x = p.glossSelect(t)
+			}
 
 		case _Lbrace:
 			// operand may have returned a parenthesized complit
