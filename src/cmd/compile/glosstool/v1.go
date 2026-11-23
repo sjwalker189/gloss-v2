@@ -9,10 +9,14 @@ package main
 //
 //	-ref    Ref[T] is *T, Ref(v) is &v (&T(...) where v takes its type
 //	        from the context), r.get() is *r and r.set(v) is *r = v
+//	-decls  type T struct {...} is struct T {...} (likewise enum and
+//	        interface), and methods move into their type's braces:
+//	        fn (r *T) m() is mut fn m(), fn (r T) m() is fn m(), and
+//	        the receiver r is renamed self
 //
 // Passes are selected by flags; with none, all of them run.
 //
-//	glosstool v1 [-n] [-ref] root...
+//	glosstool v1 [-n] [-ref] [-decls] root...
 
 import (
 	"flag"
@@ -31,13 +35,20 @@ func runV1(args []string) int {
 	fs := flag.NewFlagSet("v1", flag.ExitOnError)
 	dryRun := fs.Bool("n", false, "report what would change without writing")
 	ref := fs.Bool("ref", false, "replace Ref with pointers")
+	decls := fs.Bool("decls", false, "keyword type declarations, methods in braces")
 	fs.Parse(args)
-	all := !*ref
+	syntax.GlossOldDecls = true
+	all := !*ref && !*decls
 	var pkgs []*idiomPkg
 	for _, root := range fs.Args() {
 		pkgs = append(pkgs, loadV1Pkgs(root)...)
 	}
 	status := 0
+	if *decls || all {
+		for _, p := range pkgs {
+			v1Decls(p)
+		}
+	}
 	for _, p := range pkgs {
 		for _, f := range p.files {
 			if *ref || all {
@@ -110,7 +121,7 @@ func loadV1Pkgs(root string) []*idiomPkg {
 		// program of its own.
 		for _, files := range groups {
 			for _, file := range files {
-				if hasRunDirective(file.src) || strings.Contains(string(file.src), "// errorcheck") || strings.Contains(string(file.src), "// skip") {
+				if v1TestDirective(file.src) {
 					for _, fs := range groups {
 						programs = append(programs, fs...)
 					}
@@ -405,4 +416,16 @@ func v1CallEnd(x *fixer, c *syntax.CallExpr) int {
 		return m + 1
 	}
 	return x.end(c)
+}
+
+// v1TestDirective reports whether src begins with a test/ directive
+// (// run, // errorcheck, // skip, // compile).
+func v1TestDirective(src []byte) bool {
+	line := strings.TrimSpace(strings.SplitN(strings.TrimLeft(string(src), "\n"), "\n", 2)[0])
+	for _, d := range []string{"// run", "// errorcheck", "// skip", "// compile", "// build"} {
+		if strings.HasPrefix(line, d) {
+			return true
+		}
+	}
+	return false
 }

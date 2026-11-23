@@ -278,7 +278,7 @@ func readGoInfo(f io.Reader, info *fileInfo) error {
 
 	r.readKeyword("package")
 	r.readIdent()
-	for r.peekByte(true) == 'i' {
+	for r.peekByte(true) == 'i' && r.importAhead() {
 		r.readKeyword("import")
 		if r.peekByte(true) == '(' {
 			r.nextByte(false)
@@ -435,4 +435,15 @@ func parseGoEmbed(fset *token.FileSet, pos token.Pos, comment string) ([]fileEmb
 		list = append(list, fileEmbed{arg.Arg, fset.Position(arg.Pos)})
 	}
 	return list, nil
+}
+
+// importAhead reports whether the input, at the byte r.peek ('i'), is the
+// keyword import, rather than another word starting with i (a Gloss
+// declaration interface T {...}).
+func (r *importReader) importAhead() bool {
+	b, err := r.b.Peek(len("mport") + 1)
+	if len(b) < len("mport") || string(b[:len("mport")]) != "mport" {
+		return false
+	}
+	return err != nil || len(b) == len("mport") || !isIdent(b[len("mport")])
 }

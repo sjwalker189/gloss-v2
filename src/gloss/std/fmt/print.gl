@@ -37,7 +37,7 @@ const (
 // State represents the printer state passed to custom formatters.
 // It provides access to the [io.Writer] interface plus information about
 // the flags and options for the operand's format specifier.
-pub type State interface {
+pub interface State {
 	// Write is the function to call to emit formatted output to be printed.
 	write(b []byte) (n int, err error)
 	// Width returns the value of the width option and whether it has been set.
@@ -52,7 +52,7 @@ pub type State interface {
 // Formatter is implemented by any value that has a Format method.
 // The implementation controls how [State] and rune are interpreted,
 // and may call [Sprint] or [Fprint](f) etc. to generate its output.
-pub type Formatter interface {
+pub interface Formatter {
 	format(f State, verb rune)
 }
 
@@ -61,7 +61,7 @@ pub type Formatter interface {
 // The String method is used to print values passed as an operand
 // to any format that accepts a string or to an unformatted printer
 // such as [Print].
-pub type Stringer interface {
+pub interface Stringer {
 	string() string
 }
 
@@ -69,7 +69,7 @@ pub type Stringer interface {
 // which defines the Go syntax for that value.
 // The GoString method is used to print values passed as an operand
 // to a %#v format.
-pub type GoStringer interface {
+pub interface GoStringer {
 	goString() string
 }
 
@@ -99,26 +99,26 @@ pub fn formatString(state State, verb rune) string {
 }
 
 // Use simple []byte instead of bytes.Buffer to avoid large dependency.
-type Buffer []byte
+type Buffer []byte {
+	pub mut fn write(p []byte) {
+		*self = append(*self, p...)
+	}
 
-pub fn (b *Buffer) write(p []byte) {
-	*b = append(*b, p...)
-}
+	pub mut fn writeString(s string) {
+		*self = append(*self, s...)
+	}
 
-pub fn (b *Buffer) writeString(s string) {
-	*b = append(*b, s...)
-}
+	mut fn writeByte(c byte) {
+		*self = append(*self, c)
+	}
 
-fn (b *Buffer) writeByte(c byte) {
-	*b = append(*b, c)
-}
-
-fn (b *Buffer) writeRune(r rune) {
-	*b = utf8.appendRune(*b, r)
+	mut fn writeRune(r rune) {
+		*self = utf8.appendRune(*self, r)
+	}
 }
 
 // pp is used to store a printer's state and is reused with sync.Pool to avoid allocations.
-type Pp struct {
+struct Pp {
 	buf *Buffer
 
 	// fmt is used to format basic items such as integers or strings.
@@ -136,6 +136,859 @@ type Pp struct {
 	wrapErrs bool
 	// wrappedErrs records the targets of the %w verb.
 	wrappedErrs []int
+
+	// free saves used pp structs in ppFree; avoids an allocation per invocation.
+	mut fn free() {
+		// Proper usage of a sync.Pool requires each entry to have approximately
+		// the same memory cost. To obtain this property when the stored type
+		// contains a variably-sized buffer, we add a hard limit on the maximum
+		// buffer to place back in the pool. If the buffer is larger than the
+		// limit, we drop the buffer and recycle just the printer.
+		//
+		// See https://golang.org/issue/23199.
+		if cap((*self.buf)) > 64*1024 {
+			*(self.buf) = nil
+		} else {
+			*(self.buf) = (*self.buf)[:0]
+		}
+		if cap(self.wrappedErrs) > 8 {
+			self.wrappedErrs = nil
+		}
+
+		self.wrappedErrs = self.wrappedErrs[:0]
+		ppFree.put(self)
+	}
+
+	pub mut fn width() (wid int, ok bool) { return self.fmt.wid, self.fmt.fmtFlags.widPresent }
+
+	pub mut fn precision() (prec int, ok bool) { return self.fmt.prec, self.fmt.fmtFlags.precPresent }
+
+	pub mut fn flag(b int) bool {
+		switch b {
+		case '-':
+			return self.fmt.fmtFlags.minus
+		case '+':
+			return self.fmt.fmtFlags.plus || self.fmt.fmtFlags.plusV
+		case '#':
+			return self.fmt.fmtFlags.sharp || self.fmt.fmtFlags.sharpV
+		case ' ':
+			return self.fmt.fmtFlags.space
+		case '0':
+			return self.fmt.fmtFlags.zero
+		}
+		return false
+	}
+
+	// Write implements [io.Writer] so we can call [Fprintf] on a pp (through [State]), for
+	// recursive use in custom verbs.
+	pub mut fn write(b []byte) (ret int, err error) {
+		self.buf.write(b)
+		return len(b), nil
+	}
+
+	// WriteString implements [io.StringWriter] so that we can call [io.WriteString]
+	// on a pp (through state), for efficiency.
+	pub mut fn writeString(s string) (ret int, err error) {
+		self.buf.writeString(s)
+		return len(s), nil
+	}
+
+	mut fn unknownType(v reflect.Value) {
+		if !v.isValid() {
+			self.buf.writeString(nilAngleString)
+			return
+		}
+		self.buf.writeByte('?')
+		self.buf.writeString(v.type().string())
+		self.buf.writeByte('?')
+	}
+
+	mut fn badVerb(arg any, value reflect.Value, verb rune) {
+		self.erroring = true
+		self.buf.writeString(percentBangString)
+		self.buf.writeRune(verb)
+		self.buf.writeByte('(')
+		switch {
+		case arg != nil:
+			self.buf.writeString(reflect.typeOf(arg).string())
+			self.buf.writeByte('=')
+			self.printArg(arg, 'v')
+		case value.isValid():
+			self.buf.writeString(value.type().string())
+			self.buf.writeByte('=')
+			self.printValue(value, 'v', 0)
+		default:
+			self.buf.writeString(nilAngleString)
+		}
+		self.buf.writeByte(')')
+		self.erroring = false
+	}
+
+	mut fn fmtBool(arg any, value reflect.Value, v bool, verb rune) {
+		switch verb {
+		case 't', 'v':
+			self.fmt.fmtBoolean(v)
+		default:
+			self.badVerb(arg, value, verb)
+		}
+	}
+
+	// fmt0x64 formats a uint64 in hexadecimal and prefixes it with 0x or
+	// not, as requested, by temporarily setting the sharp flag.
+	mut fn fmt0x64(v uint64, leading0x bool) {
+		sharp := self.fmt.fmtFlags.sharp
+		self.fmt.fmtFlags.sharp = leading0x
+		self.fmt.fmtInteger(v, 16, unsigned, 'v', ldigits)
+		self.fmt.fmtFlags.sharp = sharp
+	}
+
+	// fmtInteger formats a signed or unsigned integer.
+	mut fn fmtInteger(arg any, value reflect.Value, v uint64, isSigned bool, verb rune) {
+		switch verb {
+		case 'v':
+			if self.fmt.fmtFlags.sharpV && !isSigned {
+				self.fmt0x64(v, true)
+			} else {
+				self.fmt.fmtInteger(v, 10, isSigned, verb, ldigits)
+			}
+		case 'd':
+			self.fmt.fmtInteger(v, 10, isSigned, verb, ldigits)
+		case 'b':
+			self.fmt.fmtInteger(v, 2, isSigned, verb, ldigits)
+		case 'o', 'O':
+			self.fmt.fmtInteger(v, 8, isSigned, verb, ldigits)
+		case 'x':
+			self.fmt.fmtInteger(v, 16, isSigned, verb, ldigits)
+		case 'X':
+			self.fmt.fmtInteger(v, 16, isSigned, verb, udigits)
+		case 'c':
+			self.fmt.fmtC(v)
+		case 'q':
+			self.fmt.fmtQc(v)
+		case 'U':
+			self.fmt.fmtUnicode(v)
+		default:
+			self.badVerb(arg, value, verb)
+		}
+	}
+
+	// fmtFloat formats a float. The default precision for each verb
+	// is specified as last argument in the call to fmt_float.
+	mut fn fmtFloat(arg any, value reflect.Value, v float64, size int, verb rune) {
+		switch verb {
+		case 'v':
+			self.fmt.fmtFloat(v, size, 'g', -1)
+		case 'b', 'g', 'G', 'x', 'X':
+			self.fmt.fmtFloat(v, size, verb, -1)
+		case 'f', 'e', 'E':
+			self.fmt.fmtFloat(v, size, verb, 6)
+		case 'F':
+			self.fmt.fmtFloat(v, size, 'f', 6)
+		default:
+			self.badVerb(arg, value, verb)
+		}
+	}
+
+	// fmtComplex formats a complex number v with
+	// r = real(v) and j = imag(v) as (r+ji) using
+	// fmtFloat for r and j formatting.
+	mut fn fmtComplex(arg any, value reflect.Value, re, im float64, size int, verb rune) {
+		// Make sure any unsupported verbs are found before the
+		// calls to fmtFloat to not generate an incorrect error string.
+		switch verb {
+		case 'v', 'b', 'g', 'G', 'x', 'X', 'f', 'F', 'e', 'E':
+			oldPlus := self.fmt.fmtFlags.plus
+			self.buf.writeByte('(')
+			self.fmtFloat(arg, value, re, size/2, verb)
+			// Imaginary part always has a sign.
+			self.fmt.fmtFlags.plus = true
+			self.fmtFloat(arg, value, im, size/2, verb)
+			self.buf.writeString("i)")
+			self.fmt.fmtFlags.plus = oldPlus
+		default:
+			self.badVerb(arg, value, verb)
+		}
+	}
+
+	mut fn fmtString(arg any, value reflect.Value, v string, verb rune) {
+		switch verb {
+		case 'v':
+			if self.fmt.fmtFlags.sharpV {
+				self.fmt.fmtQ(v)
+			} else {
+				self.fmt.fmtS(v)
+			}
+		case 's':
+			self.fmt.fmtS(v)
+		case 'x':
+			self.fmt.fmtSx(v, ldigits)
+		case 'X':
+			self.fmt.fmtSx(v, udigits)
+		case 'q':
+			self.fmt.fmtQ(v)
+		default:
+			self.badVerb(arg, value, verb)
+		}
+	}
+
+	mut fn fmtBytes(v []byte, verb rune, typeString string) {
+		switch verb {
+		case 'v', 'd':
+			if self.fmt.fmtFlags.sharpV {
+				self.buf.writeString(typeString)
+				if v == nil {
+					self.buf.writeString(nilParenString)
+					return
+				}
+				self.buf.writeByte('{')
+				for i, c := range v {
+					if i > 0 {
+						self.buf.writeString(commaSpaceString)
+					}
+					self.fmt0x64(uint64(c), true)
+				}
+				self.buf.writeByte('}')
+			} else {
+				self.buf.writeByte('[')
+				for i, c := range v {
+					if i > 0 {
+						self.buf.writeByte(' ')
+					}
+					self.fmt.fmtInteger(uint64(c), 10, unsigned, verb, ldigits)
+				}
+				self.buf.writeByte(']')
+			}
+		case 's':
+			self.fmt.fmtBs(v)
+		case 'x':
+			self.fmt.fmtBx(v, ldigits)
+		case 'X':
+			self.fmt.fmtBx(v, udigits)
+		case 'q':
+			self.fmt.fmtQ(string(v))
+		default:
+			self.printValue(reflect.valueOf(v), verb, 0)
+		}
+	}
+
+	mut fn fmtPointer(arg any, value reflect.Value, verb rune) {
+		var u uint64
+		switch value.kind() {
+		case reflect.chan, reflect.func, reflect.map, reflect.pointer, reflect.slice, reflect.unsafePointer:
+			u = uint64(value.pointer())
+		default:
+			self.badVerb(arg, value, verb)
+			return
+		}
+
+		switch verb {
+		case 'v':
+			if self.fmt.fmtFlags.sharpV {
+				self.buf.writeByte('(')
+				self.buf.writeString(value.type().string())
+				self.buf.writeString(")(")
+				if u == 0 {
+					self.buf.writeString(nilString)
+				} else {
+					self.fmt0x64(uint64(u), true)
+				}
+				self.buf.writeByte(')')
+			} else {
+				if u == 0 {
+					self.fmt.padString(nilAngleString)
+				} else {
+					self.fmt0x64(uint64(u), !self.fmt.fmtFlags.sharp)
+				}
+			}
+		case 'p':
+			self.fmt0x64(uint64(u), !self.fmt.fmtFlags.sharp)
+		case 'b', 'o', 'd', 'x', 'X':
+			self.fmtInteger(arg, value, uint64(u), unsigned, verb)
+		default:
+			self.badVerb(arg, value, verb)
+		}
+	}
+
+	mut fn catchPanic(arg any, verb rune, method string) {
+		if err := recover(); err != nil {
+			// If it's a nil pointer, just say "<nil>". The likeliest causes are a
+			// Stringer that fails to guard against nil or a nil pointer for a
+			// value receiver, and in either case, "<nil>" is a nice result.
+			if v := reflect.valueOf(arg); v.kind() == reflect.pointer && v.isNil() {
+				self.buf.writeString(nilAngleString)
+				return
+			}
+			// Otherwise print a concise panic message. Most of the time the panic
+			// value will print itself nicely.
+			if self.panicking {
+				// Nested panics; the recursion in printArg cannot succeed.
+				panic(err)
+			}
+
+			oldFlags := self.fmt.fmtFlags
+			// For this output we want default behavior.
+			self.fmt.clearflags()
+
+			self.buf.writeString(percentBangString)
+			self.buf.writeRune(verb)
+			self.buf.writeString(panicString)
+			self.buf.writeString(method)
+			self.buf.writeString(" method: ")
+			self.panicking = true
+			self.printArg(err, 'v')
+			self.panicking = false
+			self.buf.writeByte(')')
+
+			self.fmt.fmtFlags = oldFlags
+		}
+	}
+
+	mut fn handleMethods(arg any, value reflect.Value, verb rune) (handled bool) {
+		verb_ := verb
+		if self.erroring {
+			return
+		}
+		if verb_ == 'w' {
+			// It is invalid to use %w other than with Errorf or with a non-error arg.
+			_, ok := arg.(error)
+			if !ok || !self.wrapErrs {
+				self.badVerb(arg, value, verb_)
+				return true
+			}
+			// If the arg is a Formatter, pass 'v' as the verb to it.
+			verb_ = 'v'
+		}
+
+		// Is it a Formatter?
+		if formatter, ok := arg.(Formatter); ok {
+			handled = true
+			defer self.catchPanic(arg, verb_, "Format")
+			formatter.format(self, verb_)
+			return
+		}
+
+		// If we're doing Go syntax and the argument knows how to supply it, take care of it now.
+		if self.fmt.fmtFlags.sharpV {
+			if stringer, ok := arg.(GoStringer); ok {
+				handled = true
+				defer self.catchPanic(arg, verb_, "GoString")
+				// Print the result of GoString unadorned.
+				self.fmt.fmtS(stringer.goString())
+				return
+			}
+		} else {
+			// If a string is acceptable according to the format, see if
+			// the value satisfies one of the string-valued interfaces.
+			// Println etc. set verb to %v, which is "stringable".
+			switch verb_ {
+			case 'v', 's', 'x', 'X', 'q':
+				// Is it an error or Stringer?
+				// The duplication in the bodies is necessary:
+				// setting handled and deferring catchPanic
+				// must happen before calling the method.
+				switch v := arg; typeof(v) {
+				case error:
+					handled = true
+					defer self.catchPanic(arg, verb_, "Error")
+					self.fmtString(arg, value, v.Error(), verb_)
+					return
+
+				case Stringer:
+					handled = true
+					defer self.catchPanic(arg, verb_, "String")
+					self.fmtString(arg, value, v.string(), verb_)
+					return
+				}
+			}
+		}
+		return false
+	}
+
+	mut fn printArg(arg any, verb rune) {
+		arg_ := arg
+		if arg_ == nil {
+			switch verb {
+			case 'T', 'v':
+				self.fmt.padString(nilAngleString)
+			default:
+				self.badVerb(arg_, reflect.Value(), verb)
+			}
+			return
+		}
+
+		// Special processing considerations.
+		// %T (the value's type) and %p (its address) are special; we always do them first.
+		switch verb {
+		case 'T':
+			self.fmt.fmtS(reflect.typeOf(arg_).string())
+			return
+		case 'p':
+			self.fmtPointer(arg_, reflect.valueOf(arg_), 'p')
+			return
+		}
+
+		// Some types can be done without reflection.
+		switch f := arg_; typeof(f) {
+		case bool:
+			self.fmtBool(arg_, reflect.Value(), f, verb)
+		case float32:
+			self.fmtFloat(arg_, reflect.Value(), float64(f), 32, verb)
+		case float64:
+			self.fmtFloat(arg_, reflect.Value(), f, 64, verb)
+		case int:
+			self.fmtInteger(arg_, reflect.Value(), uint64(f), signed, verb)
+		case int8:
+			self.fmtInteger(arg_, reflect.Value(), uint64(f), signed, verb)
+		case int16:
+			self.fmtInteger(arg_, reflect.Value(), uint64(f), signed, verb)
+		case int32:
+			self.fmtInteger(arg_, reflect.Value(), uint64(f), signed, verb)
+		case int64:
+			self.fmtInteger(arg_, reflect.Value(), uint64(f), signed, verb)
+		case uint:
+			self.fmtInteger(arg_, reflect.Value(), uint64(f), unsigned, verb)
+		case uint8:
+			self.fmtInteger(arg_, reflect.Value(), uint64(f), unsigned, verb)
+		case uint16:
+			self.fmtInteger(arg_, reflect.Value(), uint64(f), unsigned, verb)
+		case uint32:
+			self.fmtInteger(arg_, reflect.Value(), uint64(f), unsigned, verb)
+		case uint64:
+			self.fmtInteger(arg_, reflect.Value(), f, unsigned, verb)
+		case string:
+			self.fmtString(arg_, reflect.Value(), f, verb)
+		case []byte:
+			self.fmtBytes(f, verb, "[]byte")
+		case reflect.Value:
+			// Handle extractable values with special methods
+			// since printValue does not handle them at depth 0.
+			if f.isValid() && f.canInterface() {
+				arg_ = f.interface() // TODO(thepudds): Currently causes f to escape.
+				if self.handleMethods(arg_, reflect.Value(), verb) {
+					return
+				}
+			}
+			self.printValue(f, verb, 0)
+		default:
+			// If the type is not simple, it might have methods.
+			if !self.handleMethods(arg_, reflect.Value(), verb) {
+				// Need to use reflection, since the type had no
+				// interface methods that could be used for formatting.
+				self.printValue(reflect.valueOf(f), verb, 0)
+			}
+		}
+	}
+
+	// printValue is similar to printArg but starts with a reflect value, not an interface{} value.
+	// It does not handle 'p' and 'T' verbs because these should have been already handled by printArg.
+	mut fn printValue(value reflect.Value, verb rune, depth int) {
+		// Handle values with special methods if not already handled by printArg (depth == 0).
+		if depth > 0 && value.isValid() && value.canInterface() {
+			arg := value.interface() // TODO(thepudds): Currently causes value to escape.
+			if self.handleMethods(arg, value, verb) {
+				return
+			}
+		}
+
+		switch f := value; value.kind() {
+		case reflect.invalid:
+			if depth == 0 {
+				self.buf.writeString(invReflectString)
+			} else {
+				switch verb {
+				case 'v':
+					self.buf.writeString(nilAngleString)
+				default:
+					self.badVerb(nil, value, verb)
+				}
+			}
+		case reflect.bool:
+			self.fmtBool(nil, value, f.bool(), verb)
+		case reflect.int, reflect.int8, reflect.int16, reflect.int32, reflect.int64:
+			self.fmtInteger(nil, value, uint64(f.int()), signed, verb)
+		case reflect.uint, reflect.uint8, reflect.uint16, reflect.uint32, reflect.uint64, reflect.uintptr:
+			self.fmtInteger(nil, value, f.uint(), unsigned, verb)
+		case reflect.float32:
+			self.fmtFloat(nil, value, f.float(), 32, verb)
+		case reflect.float64:
+			self.fmtFloat(nil, value, f.float(), 64, verb)
+		case reflect.complex64:
+			re, im := complexParts(f)
+			self.fmtComplex(nil, value, re, im, 64, verb)
+		case reflect.complex128:
+			re, im := complexParts(f)
+			self.fmtComplex(nil, value, re, im, 128, verb)
+		case reflect.string:
+			self.fmtString(nil, value, f.string(), verb)
+		case reflect.map:
+			if self.fmt.fmtFlags.sharpV {
+				self.buf.writeString(f.type().string())
+				if f.isNil() {
+					self.buf.writeString(nilParenString)
+					return
+				}
+				self.buf.writeByte('{')
+			} else {
+				self.buf.writeString(mapString)
+			}
+			sorted := fmtsort.sort(f)
+			for i, m := range sorted {
+				if i > 0 {
+					if self.fmt.fmtFlags.sharpV {
+						self.buf.writeString(commaSpaceString)
+					} else {
+						self.buf.writeByte(' ')
+					}
+				}
+				self.printValue(m.key, verb, depth+1)
+				self.buf.writeByte(':')
+				self.printValue(m.value, verb, depth+1)
+			}
+			if self.fmt.fmtFlags.sharpV {
+				self.buf.writeByte('}')
+			} else {
+				self.buf.writeByte(']')
+			}
+		case reflect.struct:
+			if self.fmt.fmtFlags.sharpV {
+				self.buf.writeString(f.type().string())
+			}
+			self.buf.writeByte('{')
+			for i := 0; i < f.numField(); i++ {
+				if i > 0 {
+					if self.fmt.fmtFlags.sharpV {
+						self.buf.writeString(commaSpaceString)
+					} else {
+						self.buf.writeByte(' ')
+					}
+				}
+				if self.fmt.fmtFlags.plusV || self.fmt.fmtFlags.sharpV {
+					if name := f.type().field(i).name; name != "" {
+						self.buf.writeString(name)
+						self.buf.writeByte(':')
+					}
+				}
+				self.printValue(getField(f, i), verb, depth+1)
+			}
+			self.buf.writeByte('}')
+		case reflect.interface:
+			value := f.elem()
+			if !value.isValid() {
+				if self.fmt.fmtFlags.sharpV {
+					self.buf.writeString(f.type().string())
+					self.buf.writeString(nilParenString)
+				} else {
+					self.buf.writeString(nilAngleString)
+				}
+			} else {
+				self.printValue(value, verb, depth+1)
+			}
+		case reflect.array, reflect.slice:
+			switch verb {
+			case 's', 'q', 'x', 'X':
+				// Handle byte and uint8 slices and arrays special for the above verbs.
+				t := f.type()
+				if t.elem().kind() == reflect.uint8 {
+					var bytes []byte
+					if f.kind() == reflect.slice || f.canAddr() {
+						bytes = f.bytes()
+					} else {
+						// We have an array, but we cannot Bytes() a non-addressable array,
+						// so we build a slice by hand. This is a rare case but it would be nice
+						// if reflection could help a little more.
+						bytes = make([]byte, f.len())
+						for i := range bytes {
+							bytes[i] = byte(f.index(i).uint())
+						}
+					}
+					self.fmtBytes(bytes, verb, t.string())
+					return
+				}
+			}
+			if self.fmt.fmtFlags.sharpV {
+				self.buf.writeString(f.type().string())
+				if f.kind() == reflect.slice && f.isNil() {
+					self.buf.writeString(nilParenString)
+					return
+				}
+				self.buf.writeByte('{')
+				for i := 0; i < f.len(); i++ {
+					if i > 0 {
+						self.buf.writeString(commaSpaceString)
+					}
+					self.printValue(f.index(i), verb, depth+1)
+				}
+				self.buf.writeByte('}')
+			} else {
+				self.buf.writeByte('[')
+				for i := 0; i < f.len(); i++ {
+					if i > 0 {
+						self.buf.writeByte(' ')
+					}
+					self.printValue(f.index(i), verb, depth+1)
+				}
+				self.buf.writeByte(']')
+			}
+		case reflect.pointer:
+			// pointer to array or slice or struct? ok at top level
+			// but not embedded (avoid loops)
+			if depth == 0 && f.unsafePointer() != nil {
+				switch a := f.elem(); a.kind() {
+				case reflect.array, reflect.slice, reflect.struct, reflect.map:
+					self.buf.writeByte('&')
+					self.printValue(a, verb, depth+1)
+					return
+				}
+			}
+			self.fmtPointer(nil, f, verb)
+		case reflect.chan, reflect.func, reflect.unsafePointer:
+			self.fmtPointer(nil, f, verb)
+		default:
+			self.unknownType(f)
+		}
+	}
+
+	// argNumber returns the next argument to evaluate, which is either the value of the passed-in
+	// argNum or the value of the bracketed integer that begins format[i:]. It also returns
+	// the new value of i, that is, the index of the next byte of the format to process.
+	mut fn argNumber(argNum int, format string, i int, numArgs int) (newArgNum, newi int, found bool) {
+		if len(format) <= i || format[i] != '[' {
+			return argNum, i, false
+		}
+		self.reordered = true
+		index, wid, ok := parseArgNumber(format[i:])
+		if ok && 0 <= index && index < numArgs {
+			return index, i + wid, true
+		}
+		self.goodArgNum = false
+		return argNum, i + wid, ok
+	}
+
+	mut fn badArgNum(verb rune) {
+		self.buf.writeString(percentBangString)
+		self.buf.writeRune(verb)
+		self.buf.writeString(badIndexString)
+	}
+
+	mut fn missingArg(verb rune) {
+		self.buf.writeString(percentBangString)
+		self.buf.writeRune(verb)
+		self.buf.writeString(missingString)
+	}
+
+	mut fn doPrintf(format string, a []any) {
+		end := len(format)
+		argNum := 0         // we process one argument per non-trivial format
+		afterIndex := false // previous item in format was an index like [3].
+		self.reordered = false
+	formatLoop:
+		for i := 0; i < end; {
+			self.goodArgNum = true
+			lasti := i
+			for i < end && format[i] != '%' {
+				i++
+			}
+			if i > lasti {
+				self.buf.writeString(format[lasti:i])
+			}
+			if i >= end {
+				// done processing format string
+				break
+			}
+
+			// Process one verb
+			i++
+
+			// Do we have flags?
+			self.fmt.clearflags()
+		simpleFormat:
+			for ; i < end; i++ {
+				c := format[i]
+				switch c {
+				case '#':
+					self.fmt.fmtFlags.sharp = true
+				case '0':
+					self.fmt.fmtFlags.zero = true
+				case '+':
+					self.fmt.fmtFlags.plus = true
+				case '-':
+					self.fmt.fmtFlags.minus = true
+				case ' ':
+					self.fmt.fmtFlags.space = true
+				default:
+					// Fast path for common case of ascii lower case simple verbs
+					// without precision or width or argument indices.
+					if 'a' <= c && c <= 'z' && argNum < len(a) {
+						switch c {
+						case 'w':
+							self.wrappedErrs = append(self.wrappedErrs, argNum)
+							self.fmt.fmtFlags.sharpV = self.fmt.fmtFlags.sharp
+							self.fmt.fmtFlags.sharp = false
+							// Struct-field syntax
+							self.fmt.fmtFlags.plusV = self.fmt.fmtFlags.plus
+							self.fmt.fmtFlags.plus = false
+						case 'v':
+							// Go syntax
+							self.fmt.fmtFlags.sharpV = self.fmt.fmtFlags.sharp
+							self.fmt.fmtFlags.sharp = false
+							// Struct-field syntax
+							self.fmt.fmtFlags.plusV = self.fmt.fmtFlags.plus
+							self.fmt.fmtFlags.plus = false
+						}
+						self.printArg(a[argNum], rune(c))
+						argNum++
+						i++
+						continue formatLoop
+					}
+					// Format is more complex than simple flags and a verb or is malformed.
+					break simpleFormat
+				}
+			}
+
+			// Do we have an explicit argument index?
+			argNum, i, afterIndex = self.argNumber(argNum, format, i, len(a))
+
+			// Do we have width?
+			if i < end && format[i] == '*' {
+				i++
+				self.fmt.wid, self.fmt.fmtFlags.widPresent, argNum = intFromArg(a, argNum)
+
+				if !self.fmt.fmtFlags.widPresent {
+					self.buf.writeString(badWidthString)
+				}
+
+				// We have a negative width, so take its value and ensure
+				// that the minus flag is set
+				if self.fmt.wid < 0 {
+					self.fmt.wid = -self.fmt.wid
+					self.fmt.fmtFlags.minus = true
+					self.fmt.fmtFlags.zero = false // Do not pad with zeros to the right.
+				}
+				afterIndex = false
+			} else {
+				self.fmt.wid, self.fmt.fmtFlags.widPresent, i = parsenum(format, i, end)
+				if afterIndex && self.fmt.fmtFlags.widPresent { // "%[3]2d"
+					self.goodArgNum = false
+				}
+			}
+
+			// Do we have precision?
+			if i+1 < end && format[i] == '.' {
+				i++
+				if afterIndex { // "%[3].2d"
+					self.goodArgNum = false
+				}
+				argNum, i, afterIndex = self.argNumber(argNum, format, i, len(a))
+				if i < end && format[i] == '*' {
+					i++
+					self.fmt.prec, self.fmt.fmtFlags.precPresent, argNum = intFromArg(a, argNum)
+					// Negative precision arguments don't make sense
+					if self.fmt.prec < 0 {
+						self.fmt.prec = 0
+						self.fmt.fmtFlags.precPresent = false
+					}
+					if !self.fmt.fmtFlags.precPresent {
+						self.buf.writeString(badPrecString)
+					}
+					afterIndex = false
+				} else {
+					self.fmt.prec, self.fmt.fmtFlags.precPresent, i = parsenum(format, i, end)
+					if !self.fmt.fmtFlags.precPresent {
+						self.fmt.prec = 0
+						self.fmt.fmtFlags.precPresent = true
+					}
+				}
+			}
+
+			if !afterIndex {
+				argNum, i, afterIndex = self.argNumber(argNum, format, i, len(a))
+			}
+
+			if i >= end {
+				self.buf.writeString(noVerbString)
+				break
+			}
+
+			verb, size := utf8.decodeRuneInString(format[i:])
+			i += size
+
+			switch {
+			case verb == '%': // Percent does not absorb operands and ignores f.wid and f.prec.
+				self.buf.writeByte('%')
+			case !self.goodArgNum:
+				self.badArgNum(verb)
+			case argNum >= len(a): // No argument left over to print for the current verb.
+				self.missingArg(verb)
+			case verb == 'w':
+				self.wrappedErrs = append(self.wrappedErrs, argNum)
+				self.fmt.fmtFlags.sharpV = self.fmt.fmtFlags.sharp
+				self.fmt.fmtFlags.sharp = false
+				// Struct-field syntax
+				self.fmt.fmtFlags.plusV = self.fmt.fmtFlags.plus
+				self.fmt.fmtFlags.plus = false
+				self.printArg(a[argNum], verb)
+				argNum++
+			case verb == 'v':
+				// Go syntax
+				self.fmt.fmtFlags.sharpV = self.fmt.fmtFlags.sharp
+				self.fmt.fmtFlags.sharp = false
+				// Struct-field syntax
+				self.fmt.fmtFlags.plusV = self.fmt.fmtFlags.plus
+				self.fmt.fmtFlags.plus = false
+				self.printArg(a[argNum], verb)
+				argNum++
+			default:
+				self.printArg(a[argNum], verb)
+				argNum++
+			}
+		}
+
+		// Check for extra arguments unless the call accessed the arguments
+		// out of order, in which case it's too expensive to detect if they've all
+		// been used and arguably OK if they're not.
+		if !self.reordered && argNum < len(a) {
+			self.fmt.clearflags()
+			self.buf.writeString(extraString)
+			for i, arg := range a[argNum:] {
+				if i > 0 {
+					self.buf.writeString(commaSpaceString)
+				}
+				if arg == nil {
+					self.buf.writeString(nilAngleString)
+				} else {
+					self.buf.writeString(reflect.typeOf(arg).string())
+					self.buf.writeByte('=')
+					self.printArg(arg, 'v')
+				}
+			}
+			self.buf.writeByte(')')
+		}
+	}
+
+	mut fn doPrint(a []any) {
+		prevString := false
+		for argNum, arg := range a {
+			isString := arg != nil && reflect.typeOf(arg).kind() == reflect.string
+			// Add a space between two non-string arguments.
+			if argNum > 0 && !isString && !prevString {
+				self.buf.writeByte(' ')
+			}
+			self.printArg(arg, 'v')
+			prevString = isString
+		}
+	}
+
+	// doPrintln is like doPrint but always adds a space between arguments
+	// and a newline after the last argument.
+	mut fn doPrintln(a []any) {
+		for argNum, arg := range a {
+			if argNum > 0 {
+				self.buf.writeByte(' ')
+			}
+			self.printArg(arg, 'v')
+		}
+		self.buf.writeByte('\n')
+	}
 }
 
 var ppFree = sync.Pool(
@@ -150,62 +1003,6 @@ fn newPrinter() *Pp {
 	p.wrapErrs = false
 	p.fmt.init(p.buf)
 	return p
-}
-
-// free saves used pp structs in ppFree; avoids an allocation per invocation.
-fn (p *Pp) free() {
-	// Proper usage of a sync.Pool requires each entry to have approximately
-	// the same memory cost. To obtain this property when the stored type
-	// contains a variably-sized buffer, we add a hard limit on the maximum
-	// buffer to place back in the pool. If the buffer is larger than the
-	// limit, we drop the buffer and recycle just the printer.
-	//
-	// See https://golang.org/issue/23199.
-	if cap((*p.buf)) > 64*1024 {
-		*(p.buf) = nil
-	} else {
-		*(p.buf) = (*p.buf)[:0]
-	}
-	if cap(p.wrappedErrs) > 8 {
-		p.wrappedErrs = nil
-	}
-
-	p.wrappedErrs = p.wrappedErrs[:0]
-	ppFree.put(p)
-}
-
-pub fn (p *Pp) width() (wid int, ok bool) { return p.fmt.wid, p.fmt.fmtFlags.widPresent }
-
-pub fn (p *Pp) precision() (prec int, ok bool) { return p.fmt.prec, p.fmt.fmtFlags.precPresent }
-
-pub fn (p *Pp) flag(b int) bool {
-	switch b {
-	case '-':
-		return p.fmt.fmtFlags.minus
-	case '+':
-		return p.fmt.fmtFlags.plus || p.fmt.fmtFlags.plusV
-	case '#':
-		return p.fmt.fmtFlags.sharp || p.fmt.fmtFlags.sharpV
-	case ' ':
-		return p.fmt.fmtFlags.space
-	case '0':
-		return p.fmt.fmtFlags.zero
-	}
-	return false
-}
-
-// Write implements [io.Writer] so we can call [Fprintf] on a pp (through [State]), for
-// recursive use in custom verbs.
-pub fn (p *Pp) write(b []byte) (ret int, err error) {
-	p.buf.write(b)
-	return len(b), nil
-}
-
-// WriteString implements [io.StringWriter] so that we can call [io.WriteString]
-// on a pp (through state), for efficiency.
-pub fn (p *Pp) writeString(s string) (ret int, err error) {
-	p.buf.writeString(s)
-	return len(s), nil
 }
 
 // These routines end in 'f' and take a format string.
@@ -365,561 +1162,6 @@ fn parsenum(s string, start, end int) (num int, isnum bool, newi int) {
 	return
 }
 
-fn (p *Pp) unknownType(v reflect.Value) {
-	if !v.isValid() {
-		p.buf.writeString(nilAngleString)
-		return
-	}
-	p.buf.writeByte('?')
-	p.buf.writeString(v.type().string())
-	p.buf.writeByte('?')
-}
-
-fn (p *Pp) badVerb(arg any, value reflect.Value, verb rune) {
-	p.erroring = true
-	p.buf.writeString(percentBangString)
-	p.buf.writeRune(verb)
-	p.buf.writeByte('(')
-	switch {
-	case arg != nil:
-		p.buf.writeString(reflect.typeOf(arg).string())
-		p.buf.writeByte('=')
-		p.printArg(arg, 'v')
-	case value.isValid():
-		p.buf.writeString(value.type().string())
-		p.buf.writeByte('=')
-		p.printValue(value, 'v', 0)
-	default:
-		p.buf.writeString(nilAngleString)
-	}
-	p.buf.writeByte(')')
-	p.erroring = false
-}
-
-fn (p *Pp) fmtBool(arg any, value reflect.Value, v bool, verb rune) {
-	switch verb {
-	case 't', 'v':
-		p.fmt.fmtBoolean(v)
-	default:
-		p.badVerb(arg, value, verb)
-	}
-}
-
-// fmt0x64 formats a uint64 in hexadecimal and prefixes it with 0x or
-// not, as requested, by temporarily setting the sharp flag.
-fn (p *Pp) fmt0x64(v uint64, leading0x bool) {
-	sharp := p.fmt.fmtFlags.sharp
-	p.fmt.fmtFlags.sharp = leading0x
-	p.fmt.fmtInteger(v, 16, unsigned, 'v', ldigits)
-	p.fmt.fmtFlags.sharp = sharp
-}
-
-// fmtInteger formats a signed or unsigned integer.
-fn (p *Pp) fmtInteger(arg any, value reflect.Value, v uint64, isSigned bool, verb rune) {
-	switch verb {
-	case 'v':
-		if p.fmt.fmtFlags.sharpV && !isSigned {
-			p.fmt0x64(v, true)
-		} else {
-			p.fmt.fmtInteger(v, 10, isSigned, verb, ldigits)
-		}
-	case 'd':
-		p.fmt.fmtInteger(v, 10, isSigned, verb, ldigits)
-	case 'b':
-		p.fmt.fmtInteger(v, 2, isSigned, verb, ldigits)
-	case 'o', 'O':
-		p.fmt.fmtInteger(v, 8, isSigned, verb, ldigits)
-	case 'x':
-		p.fmt.fmtInteger(v, 16, isSigned, verb, ldigits)
-	case 'X':
-		p.fmt.fmtInteger(v, 16, isSigned, verb, udigits)
-	case 'c':
-		p.fmt.fmtC(v)
-	case 'q':
-		p.fmt.fmtQc(v)
-	case 'U':
-		p.fmt.fmtUnicode(v)
-	default:
-		p.badVerb(arg, value, verb)
-	}
-}
-
-// fmtFloat formats a float. The default precision for each verb
-// is specified as last argument in the call to fmt_float.
-fn (p *Pp) fmtFloat(arg any, value reflect.Value, v float64, size int, verb rune) {
-	switch verb {
-	case 'v':
-		p.fmt.fmtFloat(v, size, 'g', -1)
-	case 'b', 'g', 'G', 'x', 'X':
-		p.fmt.fmtFloat(v, size, verb, -1)
-	case 'f', 'e', 'E':
-		p.fmt.fmtFloat(v, size, verb, 6)
-	case 'F':
-		p.fmt.fmtFloat(v, size, 'f', 6)
-	default:
-		p.badVerb(arg, value, verb)
-	}
-}
-
-// fmtComplex formats a complex number v with
-// r = real(v) and j = imag(v) as (r+ji) using
-// fmtFloat for r and j formatting.
-fn (p *Pp) fmtComplex(arg any, value reflect.Value, re, im float64, size int, verb rune) {
-	// Make sure any unsupported verbs are found before the
-	// calls to fmtFloat to not generate an incorrect error string.
-	switch verb {
-	case 'v', 'b', 'g', 'G', 'x', 'X', 'f', 'F', 'e', 'E':
-		oldPlus := p.fmt.fmtFlags.plus
-		p.buf.writeByte('(')
-		p.fmtFloat(arg, value, re, size/2, verb)
-		// Imaginary part always has a sign.
-		p.fmt.fmtFlags.plus = true
-		p.fmtFloat(arg, value, im, size/2, verb)
-		p.buf.writeString("i)")
-		p.fmt.fmtFlags.plus = oldPlus
-	default:
-		p.badVerb(arg, value, verb)
-	}
-}
-
-fn (p *Pp) fmtString(arg any, value reflect.Value, v string, verb rune) {
-	switch verb {
-	case 'v':
-		if p.fmt.fmtFlags.sharpV {
-			p.fmt.fmtQ(v)
-		} else {
-			p.fmt.fmtS(v)
-		}
-	case 's':
-		p.fmt.fmtS(v)
-	case 'x':
-		p.fmt.fmtSx(v, ldigits)
-	case 'X':
-		p.fmt.fmtSx(v, udigits)
-	case 'q':
-		p.fmt.fmtQ(v)
-	default:
-		p.badVerb(arg, value, verb)
-	}
-}
-
-fn (p *Pp) fmtBytes(v []byte, verb rune, typeString string) {
-	switch verb {
-	case 'v', 'd':
-		if p.fmt.fmtFlags.sharpV {
-			p.buf.writeString(typeString)
-			if v == nil {
-				p.buf.writeString(nilParenString)
-				return
-			}
-			p.buf.writeByte('{')
-			for i, c := range v {
-				if i > 0 {
-					p.buf.writeString(commaSpaceString)
-				}
-				p.fmt0x64(uint64(c), true)
-			}
-			p.buf.writeByte('}')
-		} else {
-			p.buf.writeByte('[')
-			for i, c := range v {
-				if i > 0 {
-					p.buf.writeByte(' ')
-				}
-				p.fmt.fmtInteger(uint64(c), 10, unsigned, verb, ldigits)
-			}
-			p.buf.writeByte(']')
-		}
-	case 's':
-		p.fmt.fmtBs(v)
-	case 'x':
-		p.fmt.fmtBx(v, ldigits)
-	case 'X':
-		p.fmt.fmtBx(v, udigits)
-	case 'q':
-		p.fmt.fmtQ(string(v))
-	default:
-		p.printValue(reflect.valueOf(v), verb, 0)
-	}
-}
-
-fn (p *Pp) fmtPointer(arg any, value reflect.Value, verb rune) {
-	var u uint64
-	switch value.kind() {
-	case reflect.chan, reflect.func, reflect.map, reflect.pointer, reflect.slice, reflect.unsafePointer:
-		u = uint64(value.pointer())
-	default:
-		p.badVerb(arg, value, verb)
-		return
-	}
-
-	switch verb {
-	case 'v':
-		if p.fmt.fmtFlags.sharpV {
-			p.buf.writeByte('(')
-			p.buf.writeString(value.type().string())
-			p.buf.writeString(")(")
-			if u == 0 {
-				p.buf.writeString(nilString)
-			} else {
-				p.fmt0x64(uint64(u), true)
-			}
-			p.buf.writeByte(')')
-		} else {
-			if u == 0 {
-				p.fmt.padString(nilAngleString)
-			} else {
-				p.fmt0x64(uint64(u), !p.fmt.fmtFlags.sharp)
-			}
-		}
-	case 'p':
-		p.fmt0x64(uint64(u), !p.fmt.fmtFlags.sharp)
-	case 'b', 'o', 'd', 'x', 'X':
-		p.fmtInteger(arg, value, uint64(u), unsigned, verb)
-	default:
-		p.badVerb(arg, value, verb)
-	}
-}
-
-fn (p *Pp) catchPanic(arg any, verb rune, method string) {
-	if err := recover(); err != nil {
-		// If it's a nil pointer, just say "<nil>". The likeliest causes are a
-		// Stringer that fails to guard against nil or a nil pointer for a
-		// value receiver, and in either case, "<nil>" is a nice result.
-		if v := reflect.valueOf(arg); v.kind() == reflect.pointer && v.isNil() {
-			p.buf.writeString(nilAngleString)
-			return
-		}
-		// Otherwise print a concise panic message. Most of the time the panic
-		// value will print itself nicely.
-		if p.panicking {
-			// Nested panics; the recursion in printArg cannot succeed.
-			panic(err)
-		}
-
-		oldFlags := p.fmt.fmtFlags
-		// For this output we want default behavior.
-		p.fmt.clearflags()
-
-		p.buf.writeString(percentBangString)
-		p.buf.writeRune(verb)
-		p.buf.writeString(panicString)
-		p.buf.writeString(method)
-		p.buf.writeString(" method: ")
-		p.panicking = true
-		p.printArg(err, 'v')
-		p.panicking = false
-		p.buf.writeByte(')')
-
-		p.fmt.fmtFlags = oldFlags
-	}
-}
-
-fn (p *Pp) handleMethods(arg any, value reflect.Value, verb rune) (handled bool) {
-	verb_ := verb
-	if p.erroring {
-		return
-	}
-	if verb_ == 'w' {
-		// It is invalid to use %w other than with Errorf or with a non-error arg.
-		_, ok := arg.(error)
-		if !ok || !p.wrapErrs {
-			p.badVerb(arg, value, verb_)
-			return true
-		}
-		// If the arg is a Formatter, pass 'v' as the verb to it.
-		verb_ = 'v'
-	}
-
-	// Is it a Formatter?
-	if formatter, ok := arg.(Formatter); ok {
-		handled = true
-		defer p.catchPanic(arg, verb_, "Format")
-		formatter.format(p, verb_)
-		return
-	}
-
-	// If we're doing Go syntax and the argument knows how to supply it, take care of it now.
-	if p.fmt.fmtFlags.sharpV {
-		if stringer, ok := arg.(GoStringer); ok {
-			handled = true
-			defer p.catchPanic(arg, verb_, "GoString")
-			// Print the result of GoString unadorned.
-			p.fmt.fmtS(stringer.goString())
-			return
-		}
-	} else {
-		// If a string is acceptable according to the format, see if
-		// the value satisfies one of the string-valued interfaces.
-		// Println etc. set verb to %v, which is "stringable".
-		switch verb_ {
-		case 'v', 's', 'x', 'X', 'q':
-			// Is it an error or Stringer?
-			// The duplication in the bodies is necessary:
-			// setting handled and deferring catchPanic
-			// must happen before calling the method.
-			switch v := arg; typeof(v) {
-			case error:
-				handled = true
-				defer p.catchPanic(arg, verb_, "Error")
-				p.fmtString(arg, value, v.Error(), verb_)
-				return
-
-			case Stringer:
-				handled = true
-				defer p.catchPanic(arg, verb_, "String")
-				p.fmtString(arg, value, v.string(), verb_)
-				return
-			}
-		}
-	}
-	return false
-}
-
-fn (p *Pp) printArg(arg any, verb rune) {
-	arg_ := arg
-	if arg_ == nil {
-		switch verb {
-		case 'T', 'v':
-			p.fmt.padString(nilAngleString)
-		default:
-			p.badVerb(arg_, reflect.Value(), verb)
-		}
-		return
-	}
-
-	// Special processing considerations.
-	// %T (the value's type) and %p (its address) are special; we always do them first.
-	switch verb {
-	case 'T':
-		p.fmt.fmtS(reflect.typeOf(arg_).string())
-		return
-	case 'p':
-		p.fmtPointer(arg_, reflect.valueOf(arg_), 'p')
-		return
-	}
-
-	// Some types can be done without reflection.
-	switch f := arg_; typeof(f) {
-	case bool:
-		p.fmtBool(arg_, reflect.Value(), f, verb)
-	case float32:
-		p.fmtFloat(arg_, reflect.Value(), float64(f), 32, verb)
-	case float64:
-		p.fmtFloat(arg_, reflect.Value(), f, 64, verb)
-	case int:
-		p.fmtInteger(arg_, reflect.Value(), uint64(f), signed, verb)
-	case int8:
-		p.fmtInteger(arg_, reflect.Value(), uint64(f), signed, verb)
-	case int16:
-		p.fmtInteger(arg_, reflect.Value(), uint64(f), signed, verb)
-	case int32:
-		p.fmtInteger(arg_, reflect.Value(), uint64(f), signed, verb)
-	case int64:
-		p.fmtInteger(arg_, reflect.Value(), uint64(f), signed, verb)
-	case uint:
-		p.fmtInteger(arg_, reflect.Value(), uint64(f), unsigned, verb)
-	case uint8:
-		p.fmtInteger(arg_, reflect.Value(), uint64(f), unsigned, verb)
-	case uint16:
-		p.fmtInteger(arg_, reflect.Value(), uint64(f), unsigned, verb)
-	case uint32:
-		p.fmtInteger(arg_, reflect.Value(), uint64(f), unsigned, verb)
-	case uint64:
-		p.fmtInteger(arg_, reflect.Value(), f, unsigned, verb)
-	case string:
-		p.fmtString(arg_, reflect.Value(), f, verb)
-	case []byte:
-		p.fmtBytes(f, verb, "[]byte")
-	case reflect.Value:
-		// Handle extractable values with special methods
-		// since printValue does not handle them at depth 0.
-		if f.isValid() && f.canInterface() {
-			arg_ = f.interface() // TODO(thepudds): Currently causes f to escape.
-			if p.handleMethods(arg_, reflect.Value(), verb) {
-				return
-			}
-		}
-		p.printValue(f, verb, 0)
-	default:
-		// If the type is not simple, it might have methods.
-		if !p.handleMethods(arg_, reflect.Value(), verb) {
-			// Need to use reflection, since the type had no
-			// interface methods that could be used for formatting.
-			p.printValue(reflect.valueOf(f), verb, 0)
-		}
-	}
-}
-
-// printValue is similar to printArg but starts with a reflect value, not an interface{} value.
-// It does not handle 'p' and 'T' verbs because these should have been already handled by printArg.
-fn (p *Pp) printValue(value reflect.Value, verb rune, depth int) {
-	// Handle values with special methods if not already handled by printArg (depth == 0).
-	if depth > 0 && value.isValid() && value.canInterface() {
-		arg := value.interface() // TODO(thepudds): Currently causes value to escape.
-		if p.handleMethods(arg, value, verb) {
-			return
-		}
-	}
-
-	switch f := value; value.kind() {
-	case reflect.invalid:
-		if depth == 0 {
-			p.buf.writeString(invReflectString)
-		} else {
-			switch verb {
-			case 'v':
-				p.buf.writeString(nilAngleString)
-			default:
-				p.badVerb(nil, value, verb)
-			}
-		}
-	case reflect.bool:
-		p.fmtBool(nil, value, f.bool(), verb)
-	case reflect.int, reflect.int8, reflect.int16, reflect.int32, reflect.int64:
-		p.fmtInteger(nil, value, uint64(f.int()), signed, verb)
-	case reflect.uint, reflect.uint8, reflect.uint16, reflect.uint32, reflect.uint64, reflect.uintptr:
-		p.fmtInteger(nil, value, f.uint(), unsigned, verb)
-	case reflect.float32:
-		p.fmtFloat(nil, value, f.float(), 32, verb)
-	case reflect.float64:
-		p.fmtFloat(nil, value, f.float(), 64, verb)
-	case reflect.complex64:
-		re, im := complexParts(f)
-		p.fmtComplex(nil, value, re, im, 64, verb)
-	case reflect.complex128:
-		re, im := complexParts(f)
-		p.fmtComplex(nil, value, re, im, 128, verb)
-	case reflect.string:
-		p.fmtString(nil, value, f.string(), verb)
-	case reflect.map:
-		if p.fmt.fmtFlags.sharpV {
-			p.buf.writeString(f.type().string())
-			if f.isNil() {
-				p.buf.writeString(nilParenString)
-				return
-			}
-			p.buf.writeByte('{')
-		} else {
-			p.buf.writeString(mapString)
-		}
-		sorted := fmtsort.sort(f)
-		for i, m := range sorted {
-			if i > 0 {
-				if p.fmt.fmtFlags.sharpV {
-					p.buf.writeString(commaSpaceString)
-				} else {
-					p.buf.writeByte(' ')
-				}
-			}
-			p.printValue(m.key, verb, depth+1)
-			p.buf.writeByte(':')
-			p.printValue(m.value, verb, depth+1)
-		}
-		if p.fmt.fmtFlags.sharpV {
-			p.buf.writeByte('}')
-		} else {
-			p.buf.writeByte(']')
-		}
-	case reflect.struct:
-		if p.fmt.fmtFlags.sharpV {
-			p.buf.writeString(f.type().string())
-		}
-		p.buf.writeByte('{')
-		for i := 0; i < f.numField(); i++ {
-			if i > 0 {
-				if p.fmt.fmtFlags.sharpV {
-					p.buf.writeString(commaSpaceString)
-				} else {
-					p.buf.writeByte(' ')
-				}
-			}
-			if p.fmt.fmtFlags.plusV || p.fmt.fmtFlags.sharpV {
-				if name := f.type().field(i).name; name != "" {
-					p.buf.writeString(name)
-					p.buf.writeByte(':')
-				}
-			}
-			p.printValue(getField(f, i), verb, depth+1)
-		}
-		p.buf.writeByte('}')
-	case reflect.interface:
-		value := f.elem()
-		if !value.isValid() {
-			if p.fmt.fmtFlags.sharpV {
-				p.buf.writeString(f.type().string())
-				p.buf.writeString(nilParenString)
-			} else {
-				p.buf.writeString(nilAngleString)
-			}
-		} else {
-			p.printValue(value, verb, depth+1)
-		}
-	case reflect.array, reflect.slice:
-		switch verb {
-		case 's', 'q', 'x', 'X':
-			// Handle byte and uint8 slices and arrays special for the above verbs.
-			t := f.type()
-			if t.elem().kind() == reflect.uint8 {
-				var bytes []byte
-				if f.kind() == reflect.slice || f.canAddr() {
-					bytes = f.bytes()
-				} else {
-					// We have an array, but we cannot Bytes() a non-addressable array,
-					// so we build a slice by hand. This is a rare case but it would be nice
-					// if reflection could help a little more.
-					bytes = make([]byte, f.len())
-					for i := range bytes {
-						bytes[i] = byte(f.index(i).uint())
-					}
-				}
-				p.fmtBytes(bytes, verb, t.string())
-				return
-			}
-		}
-		if p.fmt.fmtFlags.sharpV {
-			p.buf.writeString(f.type().string())
-			if f.kind() == reflect.slice && f.isNil() {
-				p.buf.writeString(nilParenString)
-				return
-			}
-			p.buf.writeByte('{')
-			for i := 0; i < f.len(); i++ {
-				if i > 0 {
-					p.buf.writeString(commaSpaceString)
-				}
-				p.printValue(f.index(i), verb, depth+1)
-			}
-			p.buf.writeByte('}')
-		} else {
-			p.buf.writeByte('[')
-			for i := 0; i < f.len(); i++ {
-				if i > 0 {
-					p.buf.writeByte(' ')
-				}
-				p.printValue(f.index(i), verb, depth+1)
-			}
-			p.buf.writeByte(']')
-		}
-	case reflect.pointer:
-		// pointer to array or slice or struct? ok at top level
-		// but not embedded (avoid loops)
-		if depth == 0 && f.unsafePointer() != nil {
-			switch a := f.elem(); a.kind() {
-			case reflect.array, reflect.slice, reflect.struct, reflect.map:
-				p.buf.writeByte('&')
-				p.printValue(a, verb, depth+1)
-				return
-			}
-		}
-		p.fmtPointer(nil, f, verb)
-	case reflect.chan, reflect.func, reflect.unsafePointer:
-		p.fmtPointer(nil, f, verb)
-	default:
-		p.unknownType(f)
-	}
-}
-
 // intFromArg gets the argNumth element of a. On return, isInt reports whether the argument has integer type.
 fn intFromArg(a []any, argNum int) (num int, isInt bool, newArgNum int) {
 	newArgNum = argNum
@@ -976,248 +1218,6 @@ fn parseArgNumber(format string) (index int, wid int, ok bool) {
 		}
 	}
 	return 0, 1, false
-}
-
-// argNumber returns the next argument to evaluate, which is either the value of the passed-in
-// argNum or the value of the bracketed integer that begins format[i:]. It also returns
-// the new value of i, that is, the index of the next byte of the format to process.
-fn (p *Pp) argNumber(argNum int, format string, i int, numArgs int) (newArgNum, newi int, found bool) {
-	if len(format) <= i || format[i] != '[' {
-		return argNum, i, false
-	}
-	p.reordered = true
-	index, wid, ok := parseArgNumber(format[i:])
-	if ok && 0 <= index && index < numArgs {
-		return index, i + wid, true
-	}
-	p.goodArgNum = false
-	return argNum, i + wid, ok
-}
-
-fn (p *Pp) badArgNum(verb rune) {
-	p.buf.writeString(percentBangString)
-	p.buf.writeRune(verb)
-	p.buf.writeString(badIndexString)
-}
-
-fn (p *Pp) missingArg(verb rune) {
-	p.buf.writeString(percentBangString)
-	p.buf.writeRune(verb)
-	p.buf.writeString(missingString)
-}
-
-fn (p *Pp) doPrintf(format string, a []any) {
-	end := len(format)
-	argNum := 0         // we process one argument per non-trivial format
-	afterIndex := false // previous item in format was an index like [3].
-	p.reordered = false
-formatLoop:
-	for i := 0; i < end; {
-		p.goodArgNum = true
-		lasti := i
-		for i < end && format[i] != '%' {
-			i++
-		}
-		if i > lasti {
-			p.buf.writeString(format[lasti:i])
-		}
-		if i >= end {
-			// done processing format string
-			break
-		}
-
-		// Process one verb
-		i++
-
-		// Do we have flags?
-		p.fmt.clearflags()
-	simpleFormat:
-		for ; i < end; i++ {
-			c := format[i]
-			switch c {
-			case '#':
-				p.fmt.fmtFlags.sharp = true
-			case '0':
-				p.fmt.fmtFlags.zero = true
-			case '+':
-				p.fmt.fmtFlags.plus = true
-			case '-':
-				p.fmt.fmtFlags.minus = true
-			case ' ':
-				p.fmt.fmtFlags.space = true
-			default:
-				// Fast path for common case of ascii lower case simple verbs
-				// without precision or width or argument indices.
-				if 'a' <= c && c <= 'z' && argNum < len(a) {
-					switch c {
-					case 'w':
-						p.wrappedErrs = append(p.wrappedErrs, argNum)
-						p.fmt.fmtFlags.sharpV = p.fmt.fmtFlags.sharp
-						p.fmt.fmtFlags.sharp = false
-						// Struct-field syntax
-						p.fmt.fmtFlags.plusV = p.fmt.fmtFlags.plus
-						p.fmt.fmtFlags.plus = false
-					case 'v':
-						// Go syntax
-						p.fmt.fmtFlags.sharpV = p.fmt.fmtFlags.sharp
-						p.fmt.fmtFlags.sharp = false
-						// Struct-field syntax
-						p.fmt.fmtFlags.plusV = p.fmt.fmtFlags.plus
-						p.fmt.fmtFlags.plus = false
-					}
-					p.printArg(a[argNum], rune(c))
-					argNum++
-					i++
-					continue formatLoop
-				}
-				// Format is more complex than simple flags and a verb or is malformed.
-				break simpleFormat
-			}
-		}
-
-		// Do we have an explicit argument index?
-		argNum, i, afterIndex = p.argNumber(argNum, format, i, len(a))
-
-		// Do we have width?
-		if i < end && format[i] == '*' {
-			i++
-			p.fmt.wid, p.fmt.fmtFlags.widPresent, argNum = intFromArg(a, argNum)
-
-			if !p.fmt.fmtFlags.widPresent {
-				p.buf.writeString(badWidthString)
-			}
-
-			// We have a negative width, so take its value and ensure
-			// that the minus flag is set
-			if p.fmt.wid < 0 {
-				p.fmt.wid = -p.fmt.wid
-				p.fmt.fmtFlags.minus = true
-				p.fmt.fmtFlags.zero = false // Do not pad with zeros to the right.
-			}
-			afterIndex = false
-		} else {
-			p.fmt.wid, p.fmt.fmtFlags.widPresent, i = parsenum(format, i, end)
-			if afterIndex && p.fmt.fmtFlags.widPresent { // "%[3]2d"
-				p.goodArgNum = false
-			}
-		}
-
-		// Do we have precision?
-		if i+1 < end && format[i] == '.' {
-			i++
-			if afterIndex { // "%[3].2d"
-				p.goodArgNum = false
-			}
-			argNum, i, afterIndex = p.argNumber(argNum, format, i, len(a))
-			if i < end && format[i] == '*' {
-				i++
-				p.fmt.prec, p.fmt.fmtFlags.precPresent, argNum = intFromArg(a, argNum)
-				// Negative precision arguments don't make sense
-				if p.fmt.prec < 0 {
-					p.fmt.prec = 0
-					p.fmt.fmtFlags.precPresent = false
-				}
-				if !p.fmt.fmtFlags.precPresent {
-					p.buf.writeString(badPrecString)
-				}
-				afterIndex = false
-			} else {
-				p.fmt.prec, p.fmt.fmtFlags.precPresent, i = parsenum(format, i, end)
-				if !p.fmt.fmtFlags.precPresent {
-					p.fmt.prec = 0
-					p.fmt.fmtFlags.precPresent = true
-				}
-			}
-		}
-
-		if !afterIndex {
-			argNum, i, afterIndex = p.argNumber(argNum, format, i, len(a))
-		}
-
-		if i >= end {
-			p.buf.writeString(noVerbString)
-			break
-		}
-
-		verb, size := utf8.decodeRuneInString(format[i:])
-		i += size
-
-		switch {
-		case verb == '%': // Percent does not absorb operands and ignores f.wid and f.prec.
-			p.buf.writeByte('%')
-		case !p.goodArgNum:
-			p.badArgNum(verb)
-		case argNum >= len(a): // No argument left over to print for the current verb.
-			p.missingArg(verb)
-		case verb == 'w':
-			p.wrappedErrs = append(p.wrappedErrs, argNum)
-			p.fmt.fmtFlags.sharpV = p.fmt.fmtFlags.sharp
-			p.fmt.fmtFlags.sharp = false
-			// Struct-field syntax
-			p.fmt.fmtFlags.plusV = p.fmt.fmtFlags.plus
-			p.fmt.fmtFlags.plus = false
-			p.printArg(a[argNum], verb)
-			argNum++
-		case verb == 'v':
-			// Go syntax
-			p.fmt.fmtFlags.sharpV = p.fmt.fmtFlags.sharp
-			p.fmt.fmtFlags.sharp = false
-			// Struct-field syntax
-			p.fmt.fmtFlags.plusV = p.fmt.fmtFlags.plus
-			p.fmt.fmtFlags.plus = false
-			p.printArg(a[argNum], verb)
-			argNum++
-		default:
-			p.printArg(a[argNum], verb)
-			argNum++
-		}
-	}
-
-	// Check for extra arguments unless the call accessed the arguments
-	// out of order, in which case it's too expensive to detect if they've all
-	// been used and arguably OK if they're not.
-	if !p.reordered && argNum < len(a) {
-		p.fmt.clearflags()
-		p.buf.writeString(extraString)
-		for i, arg := range a[argNum:] {
-			if i > 0 {
-				p.buf.writeString(commaSpaceString)
-			}
-			if arg == nil {
-				p.buf.writeString(nilAngleString)
-			} else {
-				p.buf.writeString(reflect.typeOf(arg).string())
-				p.buf.writeByte('=')
-				p.printArg(arg, 'v')
-			}
-		}
-		p.buf.writeByte(')')
-	}
-}
-
-fn (p *Pp) doPrint(a []any) {
-	prevString := false
-	for argNum, arg := range a {
-		isString := arg != nil && reflect.typeOf(arg).kind() == reflect.string
-		// Add a space between two non-string arguments.
-		if argNum > 0 && !isString && !prevString {
-			p.buf.writeByte(' ')
-		}
-		p.printArg(arg, 'v')
-		prevString = isString
-	}
-}
-
-// doPrintln is like doPrint but always adds a space between arguments
-// and a newline after the last argument.
-fn (p *Pp) doPrintln(a []any) {
-	for argNum, arg := range a {
-		if argNum > 0 {
-			p.buf.writeByte(' ')
-		}
-		p.printArg(arg, 'v')
-	}
-	p.buf.writeByte('\n')
 }
 
 // complexParts returns the real and imaginary parts of the complex number

@@ -67,26 +67,25 @@ func (c *lspClient) call(method string, params any) json.RawMessage {
 	}
 }
 
-const typestateSrc = `package main
+const lspSrc = `package main
 
 import (
 	"fmt"
 	"os"
 )
 
-type Pending struct{}
-type Connected struct{}
-type Closed struct{}
+struct Pending {}
+struct Connected {}
+struct Closed {}
 
-type Server[T any] struct {
+struct Server[T any] {
 	state T
+
+	fn connect() Server[Connected] { return Server[Connected](...self) }
+
+	fn stop() Server[Closed] { return Server[Closed](...self) }
 }
-
-fn (s Server[T]) connect() Server[Connected] { return Server[Connected](...s) }
-
-fn (s Server[T]) stop() Server[Closed] { return Server[Closed](...s) }
-
-type Op enum {
+enum Op {
 	Add
 	Sub
 }
@@ -97,17 +96,19 @@ fn apply(o Op) int {
 	}
 }
 
-type Idle struct{}
-type Ready struct{ n int }
+struct Idle {}
+struct Ready { n int }
 
 type Phase = Idle | Ready
 
-type Job[T Phase] struct{ state T }
+struct Job[T Phase] {
+	state T
 
-fn (s *Job[T]) describe() string {
-	return switch typeof(s.state) {
-	case Idle: "idle"
-	case Ready: ` + "`" + `ready ${s.state.n}` + "`" + `
+	mut fn describe() string {
+		return switch typeof(self.state) {
+		case Idle: "idle"
+		case Ready: ` + "`" + `ready ${self.state.n}` + "`" + `
+		}
 	}
 }
 
@@ -130,14 +131,14 @@ func TestLSP(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "main.gl")
-	if err := os.WriteFile(path, []byte(typestateSrc), 0o666); err != nil {
+	if err := os.WriteFile(path, []byte(lspSrc), 0o666); err != nil {
 		t.Fatal(err)
 	}
 	uri := pathToURI(path)
 	c := startLSP(t)
-	c.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{"uri": uri, "languageId": "gloss", "version": 1, "text": typestateSrc}})
+	c.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{"uri": uri, "languageId": "gloss", "version": 1, "text": lspSrc}})
 
-	lines := strings.Split(typestateSrc, "\n")
+	lines := strings.Split(lspSrc, "\n")
 	at := func(needle string) map[string]any {
 		for i, l := range lines {
 			if j := strings.Index(l, needle); j >= 0 {
@@ -172,15 +173,15 @@ func TestLSP(t *testing.T) {
 	})
 
 	t.Run("typeof", func(t *testing.T) {
-		kw := at("switch typeof(s.st")
+		kw := at("switch typeof(self.st")
 		kw["character"] = kw["character"].(int) - 10 // on typeof
 		for _, tc := range []struct {
 			pos  map[string]any
 			want string
 		}{
 			{kw, "switch typeof(x)"},
-			{at("typeof(s.st"), "field state T"},
-			{at("${s.st"), "var s.state Ready"},
+			{at("typeof(self.st"), "field state T"},
+			{at("${self.st"), "var self.state Ready"},
 		} {
 			res := c.call("textDocument/hover", map[string]any{"textDocument": doc, "position": tc.pos})
 			if !strings.Contains(string(res), tc.want) {
@@ -200,8 +201,8 @@ func TestLSP(t *testing.T) {
 		res := c.call("textDocument/definition", map[string]any{"textDocument": doc, "position": at("srv.sto")})
 		var loc location
 		json.Unmarshal(res, &loc)
-		if loc.Range.Start.Line != 17 {
-			t.Errorf("definition = %s, want 0-based line 17 (stop)", res)
+		if loc.Range.Start.Line != 16 {
+			t.Errorf("definition = %s, want 0-based line 16 (stop)", res)
 		}
 	})
 

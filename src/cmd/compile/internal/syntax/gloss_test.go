@@ -5,6 +5,7 @@
 package syntax
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -103,7 +104,7 @@ func TestGlossExprs(t *testing.T) {
 		{`[x]`, `[x]`},
 		{`[a[0], b]`, `[a[0], b]`},
 		{`[[1], [2, 3]]`, `[[1], [2, 3]]`},
-						{`[]int{1}`, `[]int{1}`},
+		{`[]int{1}`, `[]int{1}`},
 		{`[3]int{}`, `[3]int{}`},
 		{`[...]int{1}`, `[...]int{1}`},
 		{`[n][]T{}`, `[n][]T{}`},
@@ -176,17 +177,17 @@ func TestGlossNotInGo(t *testing.T) {
 
 func TestGlossEnumDecl(t *testing.T) {
 	f, err := parseGloss(t, `package p
-type Shape enum {
+enum Shape {
 	Circle{ r float64 }
 	Rect{ w, h float64 }
 	Empty
 }
-type Option[T any] enum { Some(T); None }
-type Pair enum { P(int, string,) }
-type Shape2 enum {
+enum Option[T any] { Some(T); None }
+enum Pair { P(int, string,) }
+enum Shape2 {
 	Circle(r float)
 	Rect(w, h float,)
-	Neg(Ref[Expr])
+	Neg(*Expr)
 }
 `)
 	if err != nil {
@@ -200,9 +201,63 @@ type Shape2 enum {
 	want := "enum {Circle{r float64}; Rect{w, h float64}; Empty}\n" +
 		"enum {Some(T); None}\n" +
 		"enum {P(int, string)}\n" +
-		"enum {Circle(r float); Rect(w float, h float); Neg(Ref[Expr])}\n"
+		"enum {Circle(r float); Rect(w float, h float); Neg(*Expr)}\n"
 	if got := b.String(); got != want {
 		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+}
+
+func TestGlossTypeMethods(t *testing.T) {
+	f, err := parseGloss(t, `package p
+pub struct Counter[T any] {
+	n int
+	pub name string
+	mut fn(int)
+
+	pub fn get() int { return self.n }
+	pub mut fn inc() { self.n++ }
+	fn map() {}
+}
+enum Shape { Empty; fn area() float { return 0 } }
+interface Areaer { area() float }
+type Celsius float { mut fn set(c float) { *self = Celsius(c) } }
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	for _, d := range f.DeclList {
+		switch d := d.(type) {
+		case *TypeDecl:
+			fmt.Fprintf(&b, "type %s pub=%v keyword=%v: ", d.Name.Value, d.Pub, d.Keyword)
+			Fprint(&b, d.Type, LineForm)
+		case *FuncDecl:
+			fmt.Fprintf(&b, "method %s pub=%v mut=%v recv=", d.Name.Value, d.Pub, d.Mut)
+			Fprint(&b, d.Recv.Type, LineForm)
+			b.WriteString(" " + d.Recv.Name.Value)
+		}
+		b.WriteString("\n")
+	}
+	want := "type Counter pub=true keyword=true: struct{n int; pub name string; mut func(int)}\n" +
+		"method get pub=true mut=false recv=Counter[T] self\n" +
+		"method inc pub=true mut=true recv=*Counter[T] self\n" +
+		"method map pub=false mut=false recv=Counter[T] self\n" +
+		"type Shape pub=false keyword=true: enum {Empty}\n" +
+		"method area pub=false mut=false recv=Shape self\n" +
+		"type Areaer pub=false keyword=true: interface{area() float}\n" +
+		"type Celsius pub=false keyword=false: float\n" +
+		"method set pub=false mut=true recv=*Celsius self\n"
+	if got := b.String(); got != want {
+		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+
+	for _, src := range []string{
+		"package p\ntype T struct{}\n",
+		"package p\nfn (t T) m() {}\n",
+	} {
+		if _, err := Parse(NewFileBase("x.gl"), strings.NewReader(src), nil, nil, GlossMode); err == nil {
+			t.Errorf("%q: parsed without error", src)
+		}
 	}
 }
 

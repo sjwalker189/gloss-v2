@@ -92,6 +92,8 @@ type (
 		TParamList []*Field // nil means no type parameters
 		Alias      bool
 		Type       Expr
+		Methods    []*FuncDecl // Gloss: the methods declared in the type's braces
+		Keyword    bool        // Gloss: declared struct T {...}, enum T {...} or interface T {...}
 		decl
 	}
 
@@ -118,6 +120,8 @@ type (
 		TParamList []*Field // nil means no type parameters
 		Type       *FuncType
 		Body       *BlockStmt // nil means no body (forward declaration)
+		Method     bool       // Gloss: declared in the braces of its receiver's type (self)
+		Mut        bool       // Gloss: declared mut fn (a pointer receiver)
 		decl
 	}
 )

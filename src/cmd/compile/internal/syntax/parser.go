@@ -460,13 +460,25 @@ func (p *parser) fileOrNil() *File {
 		pub := false
 		if p.gloss && p.tok == _Name && p.lit == "pub" {
 			switch p.peek(0) {
-			case _Func, _Type, _Var, _Const:
+			case _Func, _Type, _Var, _Const, _Struct, _Interface:
 				// Gloss: pub marks a declaration other packages can use.
 				p.next()
 				pub = true
+			case _Name:
+				if p.ahead[0].lit == "enum" {
+					p.next()
+					pub = true
+				}
 			}
 		}
 		ndecl := len(f.DeclList)
+
+		switch {
+		case p.gloss && p.typeKeywordAhead():
+			// Gloss: struct T {...}, enum T {...}, interface T {...}
+			f.DeclList = append(f.DeclList, p.keywordTypeDecl())
+			goto declared
+		}
 
 		switch p.tok {
 		case _Import:
@@ -510,8 +522,23 @@ func (p *parser) fileOrNil() *File {
 			p.advance(_Import, _Const, _Type, _Var, _Func)
 			continue
 		}
+	declared:
+		if p.gloss {
+			// Gloss: the methods declared in a type's braces are
+			// declarations of the file.
+			for _, d := range f.DeclList[ndecl:] {
+				if td, ok := d.(*TypeDecl); ok {
+					for _, m := range td.Methods {
+						f.DeclList = append(f.DeclList, m)
+					}
+				}
+			}
+		}
 		if pub {
 			for _, d := range f.DeclList[ndecl:] {
+				if fd, ok := d.(*FuncDecl); ok && fd.Recv != nil && fd.Method {
+					continue // (a method in the braces of a pub type)
+				}
 				markPub(d)
 			}
 		}
@@ -840,6 +867,25 @@ func (p *parser) typeDecl(group *Group) Decl {
 		p.advance(_Semi, _Rparen)
 	}
 
+	if p.gloss && !d.Alias {
+		kw := ""
+		switch d.Type.(type) {
+		case *StructType:
+			kw = "struct"
+		case *EnumType:
+			kw = "enum"
+		case *InterfaceType:
+			kw = "interface"
+		}
+		if kw != "" && !GlossOldDecls {
+			p.errorAt(d.Pos(), fmt.Sprintf("write %s %s { ... }, not type %s %s { ... } (glosstool v1 rewrites it)", kw, d.Name.Value, d.Name.Value, kw))
+		}
+	}
+	if p.gloss && p.tok == _Lbrace && !d.Alias {
+		// Gloss: type Celsius float { fn f() float { ... } }
+		p.typeMethods(d)
+	}
+
 	return d
 }
 
@@ -975,6 +1021,9 @@ func (p *parser) funcDeclOrNil() *FuncDecl {
 		}
 	}
 
+	if p.gloss && hasRecv && !GlossOldDecls {
+		p.errorAt(f.pos, "Gloss declares methods in their type's braces: struct T { fn m() { ... } }, with self as the receiver (glosstool v1 rewrites it)")
+	}
 	if p.gloss && hasRecv && p.tok != _Name && p.tok >= _Break && p.tok <= _Var {
 		// Gloss: a keyword can name a method, as in xs.map(f).
 		f.Name = NewName(p.pos(), p.tok.String())
@@ -1994,6 +2043,12 @@ func (p *parser) interfaceType() *InterfaceType {
 	typ.pos = p.pos()
 
 	p.want(_Interface)
+	p.interfaceBody(typ)
+	return typ
+}
+
+// interfaceBody parses the braces of an interface type into typ.
+func (p *parser) interfaceBody(typ *InterfaceType) {
 	p.want(_Lbrace)
 	p.list("interface type", _Semi, _Rbrace, func() bool {
 		var f *Field
@@ -2022,7 +2077,6 @@ func (p *parser) interfaceType() *InterfaceType {
 		return false
 	})
 
-	return typ
 }
 
 // Result = Parameters | Type .
@@ -3351,6 +3405,19 @@ func (p *parser) stmtOrNil() Stmt {
 		defer p.trace("stmt " + p.tok.String())()
 	}
 
+	if p.gloss && p.typeKeywordAhead() {
+		// Gloss: a local struct T {...}, enum T {...} or interface T {...}
+		s := new(DeclStmt)
+		s.pos = p.pos()
+		d := p.keywordTypeDecl()
+		if len(d.Methods) > 0 {
+			p.errorAt(d.Methods[0].Pos(), "a type declared in a function can't have methods")
+			d.Methods = nil
+		}
+		s.DeclList = []Decl{d}
+		return s
+	}
+
 	// Most statements (assignments) start with an identifier;
 	// look for it first before doing anything more expensive.
 	if p.tok == _Name {
@@ -4242,8 +4309,24 @@ func (p *parser) enumType() *EnumType {
 	t := new(EnumType)
 	t.pos = p.pos()
 	p.next() // enum
+	p.enumBody(t, nil)
+	return t
+}
+
+// enumBody parses the braces of an enum type into t. If d is not nil,
+// they may declare methods of d's type too.
+func (p *parser) enumBody(t *EnumType, d *TypeDecl) {
 	p.want(_Lbrace)
 	for p.tok != _EOF && p.tok != _Rbrace {
+		if d != nil && p.methodAhead() {
+			d.Methods = append(d.Methods, p.typeMethod(d))
+			if !p.got(_Semi) && p.tok != _Rbrace {
+				p.syntaxError("in enum; expected ; or } after method")
+				p.advance(_Semi, _Rbrace)
+				p.got(_Semi)
+			}
+			continue
+		}
 		v := new(Variant)
 		v.pos = p.pos()
 		v.Name = p.name()
@@ -4287,7 +4370,6 @@ func (p *parser) enumType() *EnumType {
 	}
 	t.Rbrace = p.pos()
 	p.want(_Rbrace)
-	return t
 }
 
 // switchExpr parses a switch expression. The current token is switch.

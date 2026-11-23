@@ -11,51 +11,361 @@
 
 package strconv
 
-type Decimal struct {
+struct Decimal {
 	d     [800]byte // digits, big-endian representation
 	nd    int       // number of digits used
 	dp    int       // decimal point
 	neg   bool      // negative flag
 	trunc bool      // discarded nonzero digits beyond d[:nd]
-}
 
-fn (a *Decimal) string() string {
-	n := 10 + a.nd
-	if a.dp > 0 {
-		n += a.dp
+	mut fn set(s string) (ok bool) {
+		i := 0
+		self.neg = false
+		self.trunc = false
+
+		// optional sign
+		if i >= len(s) {
+			return
+		}
+		switch s[i] {
+		case '+':
+			i++
+		case '-':
+			i++
+			self.neg = true
+		}
+
+		// digits
+		sawdot := false
+		sawdigits := false
+		for ; i < len(s); i++ {
+			switch {
+			case s[i] == '_':
+				// readFloat already checked underscores
+				continue
+			case s[i] == '.':
+				if sawdot {
+					return
+				}
+				sawdot = true
+				self.dp = self.nd
+				continue
+
+			case '0' <= s[i] && s[i] <= '9':
+				sawdigits = true
+				if s[i] == '0' && self.nd == 0 { // ignore leading zeros
+					self.dp--
+					continue
+				}
+				if self.nd < len(self.d) {
+					self.d[self.nd] = s[i]
+					self.nd++
+				} else if s[i] != '0' {
+					self.trunc = true
+				}
+				continue
+			}
+			break
+		}
+		if !sawdigits {
+			return
+		}
+		if !sawdot {
+			self.dp = self.nd
+		}
+
+		// optional exponent moves decimal point.
+		// if we read a very large, very long number,
+		// just be sure to move the decimal point by
+		// a lot (say, 100000).  it doesn't matter if it's
+		// not the exact number.
+		if i < len(s) && lower(s[i]) == 'e' {
+			i++
+			if i >= len(s) {
+				return
+			}
+			esign := 1
+			switch s[i] {
+			case '+':
+				i++
+			case '-':
+				i++
+				esign = -1
+			}
+			if i >= len(s) || s[i] < '0' || s[i] > '9' {
+				return
+			}
+			e := 0
+			for ; i < len(s) && ('0' <= s[i] && s[i] <= '9' || s[i] == '_'); i++ {
+				if s[i] == '_' {
+					// readFloat already checked underscores
+					continue
+				}
+				if e < 10000 {
+					e = e*10 + int(s[i]) - '0'
+				}
+			}
+			self.dp += e * esign
+		}
+
+		if i != len(s) {
+			return
+		}
+
+		ok = true
+		return
 	}
-	if a.dp < 0 {
-		n += -a.dp
+
+	mut fn floatBits(flt FloatInfo) (uint64, bool) {
+		mant, exp, overflow := self.floatParts(flt)
+		if overflow {
+			// ±Inf
+			mant = 0
+			exp = 1<<flt.expbits - 1 + flt.bias
+		}
+
+		// Assemble bits.
+		bits := mant & (uint64(1)<<flt.mantbits - 1)
+		bits |= uint64((exp-flt.bias)&(1<<flt.expbits-1)) << flt.mantbits
+		if self.neg {
+			bits |= 1 << flt.mantbits << flt.expbits
+		}
+		return bits, overflow
 	}
 
-	buf := make([]byte, n)
-	w := 0
-	switch {
-	case a.nd == 0:
-		return "0"
+	// floatParts returns the mantissa and biased exponent of d in the format
+	// flt, or overflow.
+	mut fn floatParts(flt FloatInfo) (uint64, int, bool) {
+		var exp int
+		var mant uint64
 
-	case a.dp <= 0:
-		// zeros fill space between decimal point and digits
-		buf[w] = '0'
-		w++
-		buf[w] = '.'
-		w++
-		w += digitZero(buf[w : w+-a.dp])
-		w += copy(buf[w:], a.d[0:a.nd])
+		// Zero is always a special case.
+		if self.nd == 0 {
+			return 0, flt.bias, false
+		}
 
-	case a.dp < a.nd:
-		// decimal point in middle of digits
-		w += copy(buf[w:], a.d[0:a.dp])
-		buf[w] = '.'
-		w++
-		w += copy(buf[w:], a.d[a.dp:a.nd])
+		// Obvious overflow/underflow.
+		// These bounds are for 64-bit floats.
+		// Will have to change if we want to support 80-bit floats in the future.
+		if self.dp > 310 {
+			return 0, 0, true
+		}
+		if self.dp < -330 {
+			// zero
+			return 0, flt.bias, false
+		}
 
-	default:
-		// zeros fill space between digits and decimal point
-		w += copy(buf[w:], a.d[0:a.nd])
-		w += digitZero(buf[w : w+a.dp-a.nd])
+		// Scale by powers of two until in range [0.5, 1.0)
+		exp = 0
+		for self.dp > 0 {
+			var n int
+			if self.dp >= len(powtab) {
+				n = 27
+			} else {
+				n = powtab[self.dp]
+			}
+			self.shift(-n)
+			exp += n
+		}
+		for self.dp < 0 || self.dp == 0 && self.d[0] < '5' {
+			var n int
+			if -self.dp >= len(powtab) {
+				n = 27
+			} else {
+				n = powtab[-self.dp]
+			}
+			self.shift(n)
+			exp -= n
+		}
+
+		// Our range is [0.5,1) but floating point range is [1,2).
+		exp--
+
+		// Minimum representable exponent is flt.bias+1.
+		// If the exponent is smaller, move it up and
+		// adjust d accordingly.
+		if exp < flt.bias+1 {
+			n := flt.bias + 1 - exp
+			self.shift(-n)
+			exp += n
+		}
+
+		if exp-flt.bias >= 1<<flt.expbits-1 {
+			return 0, 0, true
+		}
+
+		// Extract 1+flt.mantbits bits.
+		self.shift(int(1 + flt.mantbits))
+		mant = self.roundedInteger()
+
+		// Rounding might have added a bit; shift down.
+		if mant == 2<<flt.mantbits {
+			mant >>= 1
+			exp++
+			if exp-flt.bias >= 1<<flt.expbits-1 {
+				return 0, 0, true
+			}
+		}
+
+		// Denormalized?
+		if mant&(1<<flt.mantbits) == 0 {
+			exp = flt.bias
+		}
+		return mant, exp, false
+
 	}
-	return string(buf[0:w])
+
+	mut fn string() string {
+		n := 10 + self.nd
+		if self.dp > 0 {
+			n += self.dp
+		}
+		if self.dp < 0 {
+			n += -self.dp
+		}
+
+		buf := make([]byte, n)
+		w := 0
+		switch {
+		case self.nd == 0:
+			return "0"
+
+		case self.dp <= 0:
+			// zeros fill space between decimal point and digits
+			buf[w] = '0'
+			w++
+			buf[w] = '.'
+			w++
+			w += digitZero(buf[w : w+-self.dp])
+			w += copy(buf[w:], self.d[0:self.nd])
+
+		case self.dp < self.nd:
+			// decimal point in middle of digits
+			w += copy(buf[w:], self.d[0:self.dp])
+			buf[w] = '.'
+			w++
+			w += copy(buf[w:], self.d[self.dp:self.nd])
+
+		default:
+			// zeros fill space between digits and decimal point
+			w += copy(buf[w:], self.d[0:self.nd])
+			w += digitZero(buf[w : w+self.dp-self.nd])
+		}
+		return string(buf[0:w])
+	}
+
+	// Assign v to a.
+	mut fn assign(v uint64) {
+		v_ := v
+		var buf [24]byte
+
+		// Write reversed decimal in buf.
+		n := 0
+		for v_ > 0 {
+			v1 := v_ / 10
+			v_ -= 10 * v1
+			buf[n] = byte(v_ + '0')
+			n++
+			v_ = v1
+		}
+
+		// Reverse again to produce forward decimal in a.d.
+		self.nd = 0
+		for n--; n >= 0; n-- {
+			self.d[self.nd] = buf[n]
+			self.nd++
+		}
+		self.dp = self.nd
+		trim(self)
+	}
+
+	// Binary shift left (k > 0) or right (k < 0).
+	mut fn shift(k int) {
+		k_ := k
+		switch {
+		case self.nd == 0:
+			// nothing to do: a == 0
+		case k_ > 0:
+			for k_ > maxShift {
+				leftShift(self, maxShift)
+				k_ -= maxShift
+			}
+			leftShift(self, uint(k_))
+		case k_ < 0:
+			for k_ < -maxShift {
+				rightShift(self, maxShift)
+				k_ += maxShift
+			}
+			rightShift(self, uint(-k_))
+		}
+	}
+
+	// Round a to nd digits (or fewer).
+	// If nd is zero, it means we're rounding
+	// just to the left of the digits, as in
+	// 0.09 -> 0.1.
+	mut fn round(nd int) {
+		if nd < 0 || nd >= self.nd {
+			return
+		}
+		if shouldRoundUp(self, nd) {
+			self.roundUp(nd)
+		} else {
+			self.roundDown(nd)
+		}
+	}
+
+	// Round a down to nd digits (or fewer).
+	mut fn roundDown(nd int) {
+		if nd < 0 || nd >= self.nd {
+			return
+		}
+		self.nd = nd
+		trim(self)
+	}
+
+	// Round a up to nd digits (or fewer).
+	mut fn roundUp(nd int) {
+		if nd < 0 || nd >= self.nd {
+			return
+		}
+
+		// round up
+		for i := nd - 1; i >= 0; i-- {
+			c := self.d[i]
+			if c < '9' { // can stop after this digit
+				self.d[i]++
+				self.nd = i + 1
+				return
+			}
+		}
+
+		// Number is all 9s.
+		// Change to single 1 with adjusted decimal point.
+		self.d[0] = '1'
+		self.nd = 1
+		self.dp++
+	}
+
+	// Extract integer part, rounded appropriately.
+	// No guarantees about overflow.
+	mut fn roundedInteger() uint64 {
+		if self.dp > 20 {
+			return 0xFFFFFFFFFFFFFFFF
+		}
+		var i int
+		n := uint64(0)
+		for i = 0; i < self.dp && i < self.nd; i++ {
+			n = n*10 + uint64(self.d[i]-'0')
+		}
+		for ; i < self.dp; i++ {
+			n *= 10
+		}
+		if shouldRoundUp(self, self.dp) {
+			n++
+		}
+		return n
+	}
 }
 
 fn digitZero(dst []byte) int {
@@ -75,31 +385,6 @@ fn trim(a *Decimal) {
 	if a.nd == 0 {
 		a.dp = 0
 	}
-}
-
-// Assign v to a.
-fn (a *Decimal) assign(v uint64) {
-	v_ := v
-	var buf [24]byte
-
-	// Write reversed decimal in buf.
-	n := 0
-	for v_ > 0 {
-		v1 := v_ / 10
-		v_ -= 10 * v1
-		buf[n] = byte(v_ + '0')
-		n++
-		v_ = v1
-	}
-
-	// Reverse again to produce forward decimal in a.d.
-	a.nd = 0
-	for n--; n >= 0; n-- {
-		a.d[a.nd] = buf[n]
-		a.nd++
-	}
-	a.dp = a.nd
-	trim(a)
 }
 
 // Maximum shift that we can do in one pass without overflow.
@@ -171,7 +456,7 @@ fn rightShift(a *Decimal, k uint) {
 //
 // Credit for this trick goes to Ken.
 
-type LeftCheat struct {
+struct LeftCheat {
 	delta  int    // number of new digits
 	cutoff string // minus one digit if original < a.
 }
@@ -312,27 +597,6 @@ fn leftShift(a *Decimal, k uint) {
 	trim(a)
 }
 
-// Binary shift left (k > 0) or right (k < 0).
-fn (a *Decimal) shift(k int) {
-	k_ := k
-	switch {
-	case a.nd == 0:
-		// nothing to do: a == 0
-	case k_ > 0:
-		for k_ > maxShift {
-			leftShift(a, maxShift)
-			k_ -= maxShift
-		}
-		leftShift(a, uint(k_))
-	case k_ < 0:
-		for k_ < -maxShift {
-			rightShift(a, maxShift)
-			k_ += maxShift
-		}
-		rightShift(a, uint(-k_))
-	}
-}
-
 // If we chop a at nd digits, should we round up?
 fn shouldRoundUp(a *Decimal, nd int) bool {
 	if nd < 0 || nd >= a.nd {
@@ -349,69 +613,3 @@ fn shouldRoundUp(a *Decimal, nd int) bool {
 	return a.d[nd] >= '5'
 }
 
-// Round a to nd digits (or fewer).
-// If nd is zero, it means we're rounding
-// just to the left of the digits, as in
-// 0.09 -> 0.1.
-fn (a *Decimal) round(nd int) {
-	if nd < 0 || nd >= a.nd {
-		return
-	}
-	if shouldRoundUp(a, nd) {
-		a.roundUp(nd)
-	} else {
-		a.roundDown(nd)
-	}
-}
-
-// Round a down to nd digits (or fewer).
-fn (a *Decimal) roundDown(nd int) {
-	if nd < 0 || nd >= a.nd {
-		return
-	}
-	a.nd = nd
-	trim(a)
-}
-
-// Round a up to nd digits (or fewer).
-fn (a *Decimal) roundUp(nd int) {
-	if nd < 0 || nd >= a.nd {
-		return
-	}
-
-	// round up
-	for i := nd - 1; i >= 0; i-- {
-		c := a.d[i]
-		if c < '9' { // can stop after this digit
-			a.d[i]++
-			a.nd = i + 1
-			return
-		}
-	}
-
-	// Number is all 9s.
-	// Change to single 1 with adjusted decimal point.
-	a.d[0] = '1'
-	a.nd = 1
-	a.dp++
-}
-
-// Extract integer part, rounded appropriately.
-// No guarantees about overflow.
-fn (a *Decimal) roundedInteger() uint64 {
-	if a.dp > 20 {
-		return 0xFFFFFFFFFFFFFFFF
-	}
-	var i int
-	n := uint64(0)
-	for i = 0; i < a.dp && i < a.nd; i++ {
-		n = n*10 + uint64(a.d[i]-'0')
-	}
-	for ; i < a.dp; i++ {
-		n *= 10
-	}
-	if shouldRoundUp(a, a.dp) {
-		n++
-	}
-	return n
-}

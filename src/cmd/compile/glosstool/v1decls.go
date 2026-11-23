@@ -1,0 +1,404 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+
+	"cmd/compile/internal/syntax"
+	"cmd/compile/internal/types2"
+)
+
+// A v1Type is a type declaration being rewritten by v1Decls.
+type v1Type struct {
+	file    *idiomFile
+	decl    *syntax.TypeDecl
+	methods []string // the methods moving into its braces, as text
+	local   bool     // declared in a function
+}
+
+// v1Decls rewrites the type declarations of p to keyword declarations
+// and moves the methods into their types' braces.
+func v1Decls(p *idiomPkg) {
+	types := map[string]*v1Type{}
+	var order []*v1Type
+	for _, f := range p.files {
+		for _, d := range f.ast.DeclList {
+			if td, ok := d.(*syntax.TypeDecl); ok && !td.Keyword {
+				t := &v1Type{file: f, decl: td}
+				types[td.Name.Value] = t
+				order = append(order, t)
+			}
+		}
+		syntax.Inspect(f.ast, func(n syntax.Node) bool {
+			if ds, ok := n.(*syntax.DeclStmt); ok {
+				for _, d := range ds.DeclList {
+					if td, ok := d.(*syntax.TypeDecl); ok && !td.Keyword {
+						order = append(order, &v1Type{file: f, decl: td, local: true})
+					}
+				}
+			}
+			return true
+		})
+	}
+	// The methods, in file order.
+	for _, f := range p.files {
+		for _, d := range f.ast.DeclList {
+			fd, ok := d.(*syntax.FuncDecl)
+			if !ok || fd.Recv == nil || fd.Method {
+				continue
+			}
+			base, tparams, ptr := v1RecvBase(fd.Recv.Type)
+			t := types[base]
+			if t == nil {
+				fmt.Fprintf(os.Stderr, "%s:%d: method %s: no declaration of %s in the package\n", f.name, fd.Pos().Line(), fd.Name.Value, base)
+				continue
+			}
+			if t.file.test != f.test {
+				fmt.Fprintf(os.Stderr, "%s:%d: method %s of %s is in a test file but %s isn't: move it by hand\n", f.name, fd.Pos().Line(), fd.Name.Value, base, base)
+				continue
+			}
+			if t.decl.Alias {
+				fmt.Fprintf(os.Stderr, "%s:%d: method %s of alias %s: move it by hand\n", f.name, fd.Pos().Line(), fd.Name.Value, base)
+				continue
+			}
+			text, ok := v1MethodText(p, f, fd, t, tparams, ptr)
+			if !ok {
+				continue
+			}
+			t.methods = append(t.methods, text)
+			// Remove the method and its doc comment.
+			x := f.x
+			start := v1DocStart(x, x.lineStartOf(x.off(fd.Pos())))
+			end := v1FuncEnd(x, fd)
+			for end < len(x.src) && x.src[end] != '\n' {
+				end++
+			}
+			if end < len(x.src) {
+				end++
+			}
+			// and a blank line after it, if one is before it too
+			if end < len(x.src) && x.src[end] == '\n' && (start == 0 || start >= 2 && x.src[start-1] == '\n' && x.src[start-2] == '\n') {
+				end++
+			}
+			x.replace(start, end, "")
+		}
+	}
+	for _, t := range order {
+		v1RewriteType(p, t)
+	}
+}
+
+// v1RecvBase returns the name of the base type of the receiver type e,
+// its type parameter names, and whether it is a pointer.
+func v1RecvBase(e syntax.Expr) (base string, tparams []*syntax.Name, ptr bool) {
+	e = syntax.Unparen(e)
+	if op, ok := e.(*syntax.Operation); ok && op.Op == syntax.Mul && op.Y == nil {
+		ptr = true
+		e = syntax.Unparen(op.X)
+	}
+	if ix, ok := e.(*syntax.IndexExpr); ok {
+		for _, a := range syntax.UnpackListExpr(ix.Index) {
+			if n, ok := a.(*syntax.Name); ok {
+				tparams = append(tparams, n)
+			}
+		}
+		e = ix.X
+	}
+	if n, ok := e.(*syntax.Name); ok {
+		base = n.Value
+	}
+	return
+}
+
+// lineStartOf returns the offset of the start of the line holding o.
+func (x *fixer) lineStartOf(o int) int {
+	for o > 0 && x.src[o-1] != '\n' {
+		o--
+	}
+	return o
+}
+
+// v1DocStart returns the start of the comment lines just above the line
+// starting at o (or o).
+func v1DocStart(x *fixer, o int) int {
+	for o > 0 {
+		prev := x.lineStartOf(o - 1)
+		line := strings.TrimSpace(string(x.src[prev : o-1]))
+		if !strings.HasPrefix(line, "//") {
+			break
+		}
+		o = prev
+	}
+	return o
+}
+
+// v1MethodText returns the text of the method fd as it is written in its
+// type's braces (unindented).
+func v1MethodText(p *idiomPkg, f *idiomFile, fd *syntax.FuncDecl, t *v1Type, tparams []*syntax.Name, ptr bool) (string, bool) {
+	x := f.x
+	declStart := x.lineStartOf(x.off(fd.Pos()))
+	docStart := v1DocStart(x, declStart)
+	end := v1FuncEnd(x, fd)
+	src := x.src[declStart:end]
+	// Renames inside the method: the receiver to self, and the receiver's
+	// type parameters to the type's.
+	renames := map[types2.Object]string{}
+	recvName := ""
+	if fd.Recv.Name != nil && fd.Recv.Name.Value != "_" && fd.Recv.Name.Value != "self" {
+		recvName = fd.Recv.Name.Value
+		if obj := p.info.Defs[fd.Recv.Name]; obj != nil {
+			renames[obj] = "self"
+		}
+	}
+	var declParams []string
+	for _, tp := range t.decl.TParamList {
+		if tp.Name != nil {
+			declParams = append(declParams, tp.Name.Value)
+		}
+	}
+	for i, n := range tparams {
+		if i < len(declParams) && n.Value != declParams[i] && n.Value != "_" {
+			if obj := p.info.Defs[n]; obj != nil {
+				renames[obj] = declParams[i]
+			}
+		}
+	}
+	type rename struct {
+		start, end int
+		text       string
+	}
+	var edits []rename
+	ok := true
+	if fd.Body != nil {
+		syntax.Inspect(fd, func(n syntax.Node) bool {
+			nm, isName := n.(*syntax.Name)
+			if !isName {
+				return true
+			}
+			if obj := p.info.Defs[nm]; obj != nil && nm.Value == "self" && fd.Recv.Name != nil && nm != fd.Recv.Name {
+				fmt.Fprintf(os.Stderr, "%s:%d: method %s declares its own self: rename it by hand\n", f.name, nm.Pos().Line(), fd.Name.Value)
+				ok = false
+			}
+			if obj := p.info.Defs[nm]; obj != nil && recvName != "" && nm.Value == recvName && nm != fd.Recv.Name {
+				fmt.Fprintf(os.Stderr, "%s:%d: method %s declares another %s: check the renames by hand\n", f.name, nm.Pos().Line(), fd.Name.Value, recvName)
+			}
+			obj := p.info.Uses[nm]
+			to, doRename := renames[obj]
+			if !doRename && recvName != "" && nm != fd.Recv.Name && p.info.Defs[nm] == nil {
+				// The receiver by name: narrowing (typeof, is) makes
+				// new variables of it and its field paths.
+				o := x.off(nm.Pos())
+				if o+len(recvName) <= len(x.src) && string(x.src[o:o+len(recvName)]) == recvName && (o+len(recvName) == len(x.src) || !isIdentByte(x.src[o+len(recvName)])) && (o == 0 || x.src[o-1] != '.') {
+					if v, isVar := obj.(*types2.Var); obj == nil || isVar && !v.IsField() {
+						to, doRename = "self", true
+					}
+				}
+			}
+			if obj != nil || doRename {
+				if doRename {
+					o := x.off(nm.Pos())
+					// (the checker may have changed nm.Value: use the source)
+					e := o
+					for e < len(x.src) && isIdentByte(x.src[e]) {
+						e++
+					}
+					if o >= declStart && e <= end {
+						edits = append(edits, rename{o - declStart, e - declStart, to})
+					}
+				}
+			}
+			return true
+		})
+	}
+	if !ok {
+		return "", false
+	}
+	sort.Slice(edits, func(i, j int) bool { return edits[i].start < edits[j].start })
+	var b strings.Builder
+	// The doc comment, as it is.
+	b.Write(x.src[docStart:declStart])
+	// [pub ][mut ]fn name...: drop "fn (r T) " and the "pub " stays.
+	head := string(src)
+	nameOff := x.off(fd.Name.Pos()) - declStart
+	fnOff := strings.Index(head, "fn")
+	if fnOff < 0 || fnOff > nameOff {
+		fmt.Fprintf(os.Stderr, "%s:%d: method %s: can't find fn\n", f.name, fd.Pos().Line(), fd.Name.Value)
+		return "", false
+	}
+	b.WriteString(head[:fnOff])
+	if ptr {
+		b.WriteString("mut ")
+	}
+	b.WriteString("fn ")
+	pos := nameOff
+	for _, e := range edits {
+		if e.start < pos {
+			continue // (in the receiver)
+		}
+		b.WriteString(head[pos:e.start])
+		b.WriteString(e.text)
+		pos = e.end
+	}
+	b.WriteString(head[pos:])
+	return b.String(), true
+}
+
+func isIdentByte(c byte) bool {
+	return c == '_' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c >= 0x80
+}
+
+// v1RewriteType rewrites the declaration of t, with the methods moving
+// into it.
+func v1RewriteType(p *idiomPkg, t *v1Type) {
+	x := t.file.x
+	d := t.decl
+	if d.Group != nil {
+		fmt.Fprintf(os.Stderr, "%s:%d: type %s is in a group: rewrite by hand\n", t.file.name, d.Pos().Line(), d.Name.Value)
+		return
+	}
+	nameOff := x.off(d.Name.Pos())
+	// the type keyword before the name
+	kwOff := nameOff - 1
+	for kwOff > 0 && (x.src[kwOff] == ' ' || x.src[kwOff] == '\t') {
+		kwOff--
+	}
+	kwOff -= len("type") - 1
+	if kwOff < 0 || string(x.src[kwOff:kwOff+4]) != "type" {
+		fmt.Fprintf(os.Stderr, "%s:%d: type %s: can't find the type keyword\n", t.file.name, d.Pos().Line(), d.Name.Value)
+		return
+	}
+	var kw string
+	switch d.Type.(type) {
+	case *syntax.StructType:
+		kw = "struct"
+	case *syntax.EnumType:
+		kw = "enum"
+	case *syntax.InterfaceType:
+		kw = "interface"
+	}
+	indent := ""
+	if t.local {
+		ls := x.lineStartOf(kwOff)
+		indent = string(x.src[ls:kwOff])
+	}
+	methods := v1Indent(t.methods, indent+"\t")
+	if kw == "" || d.Alias {
+		// type T U { methods }
+		if len(t.methods) == 0 {
+			return
+		}
+		end := x.end(d.Type)
+		x.replace(end, end, " {\n"+methods+indent+"}")
+		return
+	}
+	typOff := x.off(d.Type.Pos())
+	if string(x.src[typOff:typOff+len(kw)]) != kw {
+		fmt.Fprintf(os.Stderr, "%s:%d: type %s: can't find %s\n", t.file.name, d.Pos().Line(), d.Name.Value, kw)
+		return
+	}
+	lb := typOff + len(kw)
+	for lb < len(x.src) && (x.src[lb] == ' ' || x.src[lb] == '\t') {
+		lb++
+	}
+	if lb >= len(x.src) || x.src[lb] != '{' {
+		fmt.Fprintf(os.Stderr, "%s:%d: type %s: can't find {\n", t.file.name, d.Pos().Line(), d.Name.Value)
+		return
+	}
+	rb, ok := x.match[lb]
+	if !ok {
+		return
+	}
+	// type Name[P] kw { -> kw Name[P] {
+	x.replace(kwOff, lb, kw+" "+strings.TrimSpace(string(x.src[nameOff:typOff]))+" ")
+	if len(t.methods) == 0 {
+		return
+	}
+	body := string(x.src[lb+1 : rb])
+	if !strings.Contains(body, "\n") {
+		// a one-line body: one member per line
+		var members []string
+		for _, m := range strings.Split(body, ";") {
+			if m = strings.TrimSpace(m); m != "" {
+				members = append(members, indent+"\t"+m+"\n")
+			}
+		}
+		text := "{\n" + strings.Join(members, "")
+		if len(members) > 0 {
+			text += "\n"
+		}
+		x.replace(lb, rb+1, text+methods+indent+"}")
+		return
+	}
+	// before the closing brace's line
+	ls := x.lineStartOf(rb)
+	if strings.TrimSpace(string(x.src[ls:rb])) != "" {
+		x.replace(rb, rb, "\n"+methods+indent)
+		return
+	}
+	sep := "\n"
+	if strings.TrimSpace(body) == "" {
+		sep = ""
+	}
+	x.replace(ls, ls, sep+methods)
+}
+
+// v1Indent joins the methods, separated by blank lines, with each line
+// indented by indent (except the lines of multi-line raw strings).
+func v1Indent(methods []string, indent string) string {
+	var b strings.Builder
+	for i, m := range methods {
+		if i > 0 {
+			b.WriteString("\n")
+		}
+		inRaw := false
+		for _, line := range strings.SplitAfter(strings.TrimRight(m, "\n")+"\n", "\n") {
+			if line == "" {
+				continue
+			}
+			if !inRaw && strings.TrimSpace(line) != "" {
+				b.WriteString(indent)
+			}
+			b.WriteString(line)
+			if strings.Count(v1StripStrings(line), "`")%2 == 1 {
+				inRaw = !inRaw
+			}
+		}
+	}
+	return b.String()
+}
+
+// v1StripStrings removes the "..." and '...' literals and the // comment
+// of line, leaving its backquotes.
+func v1StripStrings(line string) string {
+	var b strings.Builder
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case c == '/' && i+1 < len(line) && line[i+1] == '/':
+			return b.String()
+		case c == '"' || c == '\'':
+			for i++; i < len(line) && line[i] != c; i++ {
+				if line[i] == '\\' {
+					i++
+				}
+			}
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// v1FuncEnd returns the offset just past the function declaration fd.
+func v1FuncEnd(x *fixer, fd *syntax.FuncDecl) int {
+	if fd.Body != nil {
+		return x.off(fd.Body.Rbrace) + 1
+	}
+	return x.end(fd)
+}
