@@ -1730,11 +1730,18 @@ func (p *parser) typeOrNil1() Expr {
 
 	case _Map:
 		// _Map '[' ntype ']' ntype
+		// Gloss: _Map '[' ntype ',' ntype ']'
 		p.next()
 		p.want(_Lbrack)
 		t := new(MapType)
 		t.pos = pos
 		t.Key = p.type_()
+		if p.gloss && p.got(_Comma) {
+			// Gloss: map[K, V]
+			t.Value = p.type_()
+			p.want(_Rbrack)
+			return t
+		}
 		p.want(_Rbrack)
 		t.Value = p.type_()
 		return t

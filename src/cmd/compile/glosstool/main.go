@@ -14,6 +14,7 @@ package main
 
 import (
 	"bytes"
+	"cmd/compile/internal/types2"
 	"flag"
 	"fmt"
 	"os"
@@ -27,6 +28,7 @@ func usage() {
 }
 
 func main() {
+	types2.GlossSyntax = true // hover, completion and errors write map[K, V]
 	if len(os.Args) < 2 {
 		usage()
 	}

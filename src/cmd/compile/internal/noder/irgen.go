@@ -27,6 +27,11 @@ var versionErrorRx = regexp.MustCompile(`requires go[0-9]+\.[0-9]+ or later`)
 // parsed source files and then returns the result.
 // The map result value indicates which closures are generated from the bodies of range function loops.
 func checkFiles(m posMap, noders []*noder) (*types2.Package, *types2.Info, map[*syntax.FuncLit]bool) {
+	gloss := isGlossPackage(noders)
+	if gloss {
+		// Errors and the like write types the Gloss way: map[K, V].
+		types2.GlossSyntax = true
+	}
 	if base.SyntaxErrors() != 0 {
 		base.ErrorExit()
 	}
@@ -58,7 +63,7 @@ recheck:
 	}
 	conf := types2.Config{
 		Context:            ctxt,
-		Gloss:              isGlossPackage(noders),
+		Gloss:              gloss,
 		GlossPrelude:       glossPrelude,
 		GoVersion:          base.Flag.Lang,
 		IgnoreBranchErrors: true, // parser already checked via syntax.CheckBranches mode

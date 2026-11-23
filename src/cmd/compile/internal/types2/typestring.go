@@ -64,6 +64,11 @@ func WriteSignature(buf *bytes.Buffer, sig *Signature, qf Qualifier) {
 	newTypeWriter(buf, qf).signature(sig)
 }
 
+// GlossSyntax makes TypeString and the other functions that write types
+// use Gloss's syntax (map[K, V]) instead of Go's. It is set once a Gloss
+// package is checked: a compiler or a tool checks either Gloss or Go.
+var GlossSyntax bool
+
 type typeWriter struct {
 	buf          *bytes.Buffer
 	seen         map[Type]bool
@@ -299,6 +304,12 @@ func (w *typeWriter) typ(typ Type) {
 	case *Map:
 		w.string("map[")
 		w.typ(t.key)
+		if GlossSyntax && w.ctxt == nil {
+			w.string(", ")
+			w.typ(t.elem)
+			w.byte(']')
+			break
+		}
 		w.byte(']')
 		w.typ(t.elem)
 

@@ -41,7 +41,7 @@ u := User(name: "ada", home: Point(1, 2))
 v := User(...u, age: 37)          // spread: copy u's fields
 fn mk() User { return {name: "ada", home: {x: 1}} }  // type from the context
 xs := [1, 2, 3]                   // []int; a List[int] where one is expected
-ages := {"ada": 36}               // map[string]int
+ages := {"ada": 36}               // map[string, int]
 evens := List(xs).filter(x => x%2 == 0).map(x => x * x)
 "hello" |> strings.toUpper |> fmt.println
 xs |> List |> _.map(double) |> _.reduce(add, 0)
@@ -128,7 +128,7 @@ c.inc()
 | Labeled arguments | `f(a: 1, b: 2)` in any order, `f(:a)` for `f(a: a)`; a call is all positional or all labeled |
 | Constructors | `T(f: v, ...)` or positionally `T(a, b)` constructs a struct value (all fields, in order); `T()` is the zero value; an object literal `{f: v, ...}` or `{a, b}` takes its type from the context (assignment, argument, `append` element, return, field, element, comparison operand). Converting between struct types is `cast(T) x` |
 | Spread | `T(...src, f: v)` copies same-named fields; later elements win. A field whose source has the wrong type is an error only if its value is used: not when a later element sets it, nor when its type has size zero (a typestate marker: `Server[Connected](...s)`) |
-| Slices and maps | Go's `[]T` and `map[K]V`, without methods: `[a, b, c]` and `{k: v, ...}` (`{}` is empty); with no expected type, a literal is a slice or map whose element type is the first typed element's (`[Shape.Circle(r: 1), Empty]`) or the default type of the constants (`[1, 2.5]` is `[]float`); `[]` and `{}` need an expected type. `[N]T` arrays take list literals too |
+| Slices and maps | Go's `[]T` and `map[K, V]`, without methods: `[a, b, c]` and `{k: v, ...}` (`{}` is empty); with no expected type, a literal is a slice or map whose element type is the first typed element's (`[Shape.Circle(r: 1), Empty]`) or the default type of the constants (`[1, 2.5]` is `[]float`); `[]` and `{}` need an expected type. `[N]T` arrays take list literals too |
 | `List[T]`, `Map[K, V]` | prelude types made of a slice and a map, with chainable methods (`map`, `filter`, `reduce`, `find`, `groupBy`, ..., `keys`, `values`, `entries`, `get`): a literal is a List or Map where one is expected, `List(xs)` and `Map(m)` convert (inferring the type arguments), `xs.slice()` hands back the slice; indexing, `len`, `append` and `range` work as for slices and maps |
 | Pipelines | `x \|> f` is `f(x)`, `x \|> f(a)` is `f(x, a)`, `x \|> f(a, _)` is `f(a, x)`, `x \|> _.m(a)` is `x.m(a)` (Scala-style); binds tighter than comparisons and looser than `+` (as in Gleam) |
 | Overload sets | `fn name = { f, g }`; resolved by argument types at compile time |
@@ -272,7 +272,7 @@ it exists, and Go's otherwise; `import "golang/P"` always imports Go's.
 - Error messages print a `Ref[T]` as `*T` where the type didn't come from
   a `Ref[T]` written in the source.
 - `r.Get` and `r.Set` can only be called, not used as function values.
-- Error messages print `List[T]` and `Map[K, V]` as `[]T` and `map[K]V`
+- Error messages print `List[T]` and `Map[K, V]` as `[]T` and `map[K, V]`
   where the type didn't come from source that names them, and print
   constructions as composite literals in some messages.
 - Generic struct types can't infer their type arguments from a

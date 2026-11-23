@@ -665,6 +665,10 @@ func (p *printer) printRawNode(n Node) {
 		p.print(_Rbrace)
 
 	case *MapType:
+		if p.gloss {
+			p.print(_Map, _Lbrack, n.Key, _Comma, blank, n.Value, _Rbrack)
+			break
+		}
 		p.print(_Map, _Lbrack, n.Key, _Rbrack, n.Value)
 
 	case *ChanType:
