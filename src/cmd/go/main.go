@@ -101,6 +101,7 @@ func main() {
 	log.SetFlags(0)
 	if cfg.Gloss {
 		glossNames()
+		defer glossFlush() // for the paths that return from main
 	}
 	telemetry.MaybeChild() // Run in child mode if this is the telemetry sidecar child process.
 	cmdIsGoTelemetryOff := cmdIsGoTelemetryOff()
@@ -132,11 +133,13 @@ func main() {
 
 	if cfg.GOROOT == "" {
 		fmt.Fprintf(os.Stderr, "go: cannot find GOROOT directory: 'go' binary is trimmed and GOROOT is not set\n")
-		os.Exit(2)
+		base.SetExitStatus(2)
+		base.Exit()
 	}
 	if fi, err := os.Stat(cfg.GOROOT); err != nil || !fi.IsDir() {
 		fmt.Fprintf(os.Stderr, "go: cannot find GOROOT directory: %v\n", cfg.GOROOT)
-		os.Exit(2)
+		base.SetExitStatus(2)
+		base.Exit()
 	}
 	switch strings.ToLower(cfg.GOROOT) {
 	case "/usr/local/go": // Location recommended for installation on Linux and Darwin and used by Mac installer.
@@ -170,7 +173,8 @@ func main() {
 			// or C:\PROGRA~1. Only ~ as a path prefix has meaning to the shell.
 			if strings.HasPrefix(p, "~") {
 				fmt.Fprintf(os.Stderr, "go: GOPATH entry cannot start with shell metacharacter '~': %q\n", p)
-				os.Exit(2)
+				base.SetExitStatus(2)
+				base.Exit()
 			}
 			if !filepath.IsAbs(p) {
 				if cfg.Getenv("GOPATH") == "" {
@@ -180,7 +184,8 @@ func main() {
 				} else {
 					counterErrorsGOPATHEntryRelative.Inc()
 					fmt.Fprintf(os.Stderr, "go: GOPATH entry is relative; must be absolute path: %q.\nFor more details see: 'go help gopath'\n", p)
-					os.Exit(2)
+					base.SetExitStatus(2)
+					base.Exit()
 				}
 			}
 		}
@@ -352,7 +357,8 @@ func init() {
 
 func mainUsage() {
 	help.PrintUsage(os.Stderr, base.Go)
-	os.Exit(2)
+	base.SetExitStatus(2)
+	base.Exit()
 }
 
 func maybeStartTrace(pctx context.Context) context.Context {

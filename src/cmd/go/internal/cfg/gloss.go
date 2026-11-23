@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	"cmd/go/internal/fsys"
 )
@@ -45,6 +46,16 @@ func ModFileNames() []string {
 // exists there (through the overlay), or else the preferred name, for a
 // module file still to be created.
 func ModFileIn(dir string) string {
+	path := modFileIn(dir)
+	if Gloss && filepath.Base(path) == "go.mod" {
+		if fi, err := fsys.Stat(path); err == nil && !fi.IsDir() {
+			usingGoMod.Store(true) // an existing go.mod module
+		}
+	}
+	return path
+}
+
+func modFileIn(dir string) string {
 	for _, name := range ModFileNames() {
 		path := filepath.Join(dir, name)
 		if fi, err := fsys.Stat(path); err == nil && !fi.IsDir() {
@@ -53,6 +64,13 @@ func ModFileIn(dir string) string {
 	}
 	return filepath.Join(dir, ModFileNames()[0])
 }
+
+var usingGoMod atomic.Bool
+
+// UsingGlossMod reports whether, running as gloss, the command's messages
+// should say gloss.mod and gloss.sum for go.mod and go.sum: unless it is
+// working in a module that has a go.mod.
+func UsingGlossMod() bool { return Gloss && !usingGoMod.Load() }
 
 // HasModFile reports whether dir is a module root: it has a module file.
 func HasModFile(dir string) bool {

@@ -187,7 +187,8 @@ func usage(flagSet *flag.FlagSet) {
 	fmt.Fprintf(os.Stderr, "\tgo doc <pkg> <sym>[.<methodOrField>]\n")
 	fmt.Fprintf(os.Stderr, "For more information run\n")
 	fmt.Fprintf(os.Stderr, "\tgo help doc\n\n")
-	os.Exit(2)
+	base.SetExitStatus(2)
+	base.Exit()
 }
 
 // do is the workhorse, broken out of runDoc to make testing easier.

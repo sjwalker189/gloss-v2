@@ -126,6 +126,11 @@ func (c *Command) Runnable() bool {
 
 var atExitFuncs []func()
 
+// OrigStderr is the process's standard error. As gloss, os.Stderr is a
+// filter that rewrites the command's messages (see cmd/go/gloss.go);
+// programs the command runs for the user write to OrigStderr instead.
+var OrigStderr = os.Stderr
+
 func AtExit(f func()) {
 	atExitFuncs = append(atExitFuncs, f)
 }
@@ -229,7 +234,7 @@ func RunStdin(cmdline []string) {
 		cmd := exec.Command(cmdline[0], cmdline[1:]...)
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
+		cmd.Stderr = OrigStderr
 		cmd.Env = env
 		StartSigHandlers()
 		err := cmd.Run()

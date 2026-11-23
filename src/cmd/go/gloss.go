@@ -5,17 +5,20 @@
 package main
 
 import (
-	"bytes"
+	"bufio"
 	"io"
 	"log"
 	"os"
+	"regexp"
 	"strings"
+	"sync"
 
 	"cmd/go/internal/base"
+	"cmd/go/internal/cfg"
 )
 
 // glossNames makes the command speak as gloss when it runs as gloss: its
-// usage lines, its description, and the "go: " that starts its messages.
+// usage lines and description, and, through glossStderr, its messages.
 func glossNames() {
 	base.Go.UsageLine = "gloss"
 	base.Go.Long = `Gloss is a tool for managing Gloss source code.`
@@ -31,18 +34,67 @@ func glossNames() {
 	for _, c := range base.Go.Commands {
 		rename(c)
 	}
-	log.SetOutput(glossWriter{os.Stderr})
+	glossStderr()
 }
 
-// glossWriter rewrites the "go: " that starts a message to "gloss: ".
-type glossWriter struct{ w io.Writer }
+var (
+	glossDone  chan struct{}
+	glossPipe  *os.File
+	glossFlush = func() {}
+)
 
-func (g glossWriter) Write(p []byte) (int, error) {
-	if rest, ok := bytes.CutPrefix(p, []byte("go: ")); ok {
-		if _, err := g.w.Write(append([]byte("gloss: "), rest...)); err != nil {
-			return 0, err
-		}
-		return len(p), nil
+// glossStderr makes os.Stderr a filter that rewrites the command's
+// messages with glossText. The command's own output goes through it; the
+// programs it runs for the user (gloss run, gloss tool) write to the real
+// standard error (base.OrigStderr). base.Exit and a return from main flush
+// it.
+func glossStderr() {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return
 	}
-	return g.w.Write(p)
+	orig := os.Stderr
+	base.OrigStderr = orig
+	os.Stderr = w
+	log.SetOutput(w)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		br := bufio.NewReader(r)
+		for {
+			line, err := br.ReadString('\n')
+			if line != "" {
+				io.WriteString(orig, glossText(line))
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	var once sync.Once
+	glossFlush = func() {
+		once.Do(func() {
+			w.Close()
+			<-done
+			os.Stderr = orig
+		})
+	}
+	base.AtExit(glossFlush)
+}
+
+// goCommand matches a go command suggested in a message: go mod tidy,
+// 'go help gopath', ...
+var goCommand = regexp.MustCompile(`(^|[\s'"(])go (bug|build|clean|doc|env|fix|fmt|generate|get|help|install|list|mod|run|telemetry|test|tool|version|vet|work)\b`)
+
+// glossText rewrites one line of the command's output for gloss.
+func glossText(line string) string {
+	if rest, ok := strings.CutPrefix(line, "go: "); ok {
+		line = "gloss: " + rest
+	}
+	line = goCommand.ReplaceAllString(line, "${1}gloss $2")
+	if cfg.UsingGlossMod() {
+		line = strings.ReplaceAll(line, "go.mod", "gloss.mod")
+		line = strings.ReplaceAll(line, "go.sum", "gloss.sum")
+	}
+	return line
 }
