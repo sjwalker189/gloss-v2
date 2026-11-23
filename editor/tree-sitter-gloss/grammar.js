@@ -399,7 +399,7 @@ module.exports = grammar(Go, {
       field('result', optional(choice($.parameter_list, $._simple_type))),
     ),
 
-    // xs.map(f), wg.go(f): any keyword can follow `.`
+    // xs.map(f), x.select(f): any keyword can follow `.`
     selector_expression: $ => prec(PREC.primary, seq(
       field('operand', $._expression),
       '.',
