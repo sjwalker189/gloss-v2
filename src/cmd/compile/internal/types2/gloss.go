@@ -439,10 +439,17 @@ func hasSpread(e *syntax.CompositeLit) bool {
 // replacing the values set by earlier elements. A spread element ...s
 // sets each field of the literal's type that s has a field of the same
 // name for.
+//
+// A spread field whose type isn't assignable to the literal's field is an
+// error only if its value is used: not if a later element sets the field,
+// and not if the field's type has size zero, such as a typestate marker
+// (Server[Connected](...s) for an s of type Server[Pending] with a field
+// of type S), whose only value is its zero value.
 func (check *Checker) spreadStructLit(e *syntax.CompositeLit, base Type, utyp *Struct) {
 	var x operand
 	byIndex := make(map[int]SpreadField)
 	explicit := make(map[int]bool)
+	mismatch := make(map[int]func()) // fields set by a spread of the wrong type
 
 	for i, el := range e.ElemList {
 		switch el := el.(type) {
@@ -467,6 +474,7 @@ func (check *Checker) spreadStructLit(e *syntax.CompositeLit, base Type, utyp *S
 				check.errorf(el, DuplicateLitField, "duplicate field name %s in struct literal", fld.name)
 			}
 			explicit[index] = true
+			delete(mismatch, index)
 			byIndex[index] = SpreadField{Index: index, Elem: i}
 
 		case *syntax.SpreadExpr:
@@ -493,9 +501,14 @@ func (check *Checker) spreadStructLit(e *syntax.CompositeLit, base Type, utyp *S
 				n++
 				y := operand{mode_: variable, expr: el.X, typ_: sfld.typ}
 				if ok, _ := y.assignableTo(check, fld.typ, nil); !ok {
-					check.errorf(el.X, IncompatibleAssign, "cannot spread %s into struct literal of type %s: field %s has type %s, want %s", el.X, base, fld.name, sfld.typ, fld.typ)
+					src, fld, sfld := el.X, fld, sfld
+					mismatch[index] = func() {
+						check.errorf(src, IncompatibleAssign, "cannot spread %s into struct literal of type %s: field %s has type %s, want %s (set it after the spread: %s: ...)", src, base, fld.name, sfld.typ, fld.typ, fld.name)
+					}
+					delete(byIndex, index) // its old value is replaced
 					continue
 				}
+				delete(mismatch, index)
 				byIndex[index] = SpreadField{Index: index, Elem: i, Source: sfld}
 			}
 			if n == 0 {
@@ -508,6 +521,12 @@ func (check *Checker) spreadStructLit(e *syntax.CompositeLit, base Type, utyp *S
 		}
 	}
 
+	for index := range utyp.fields {
+		if report := mismatch[index]; report != nil && !isZeroSize(check, utyp.fields[index].typ) {
+			report()
+		}
+	}
+
 	fields := make([]SpreadField, 0, len(byIndex))
 	for index := range utyp.fields {
 		if f, ok := byIndex[index]; ok {
@@ -517,6 +536,47 @@ func (check *Checker) spreadStructLit(e *syntax.CompositeLit, base Type, utyp *S
 	if m := check.Spreads; m != nil {
 		m[e] = fields
 	}
+}
+
+// isZeroSize reports whether values of type t have size zero, so that
+// the zero value is the only one. A type that mentions a type parameter
+// has no known size.
+func isZeroSize(check *Checker, t Type) bool {
+	return !mentionsTypeParam(t, 0) && check.conf.sizeof(t) == 0
+}
+
+func mentionsTypeParam(t Type, depth int) bool {
+	if depth > 16 {
+		return true // be conservative with deep or recursive types
+	}
+	switch t := Unalias(t).(type) {
+	case *TypeParam:
+		return true
+	case *Named:
+		for i := range t.TypeArgs().Len() {
+			if mentionsTypeParam(t.TypeArgs().At(i), depth+1) {
+				return true
+			}
+		}
+		return mentionsTypeParam(t.Underlying(), depth+1)
+	case *Pointer:
+		return mentionsTypeParam(t.base, depth+1)
+	case *Slice:
+		return mentionsTypeParam(t.elem, depth+1)
+	case *Array:
+		return mentionsTypeParam(t.elem, depth+1)
+	case *Map:
+		return mentionsTypeParam(t.key, depth+1) || mentionsTypeParam(t.elem, depth+1)
+	case *Chan:
+		return mentionsTypeParam(t.elem, depth+1)
+	case *Struct:
+		for _, f := range t.fields {
+			if mentionsTypeParam(f.typ, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // structFieldIndex returns the index of the field of s with the given
