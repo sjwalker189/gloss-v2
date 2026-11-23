@@ -617,8 +617,14 @@ func (p *parser) importDecl(group *Group) Decl {
 
 	switch p.tok {
 	case _Name:
+		if p.gloss {
+			p.syntaxError(`a renamed import is written import "path" as name`)
+		}
 		d.LocalPkgName = p.name()
 	case _Dot:
+		if p.gloss {
+			p.syntaxError(`Gloss has no dot imports: import "path" as { name, ... } imports names`)
+		}
 		d.LocalPkgName = NewName(p.pos(), ".")
 		p.next()
 	}
@@ -633,6 +639,30 @@ func (p *parser) importDecl(group *Group) Decl {
 		d.Path.Bad = true
 	}
 	// d.Path.Bad || d.Path.Kind == StringLit
+
+	if p.gloss && p.tok == _Name && p.lit == "as" {
+		// Gloss: import "fmt" as format, import "fmt" as { printf, println }
+		p.next()
+		switch p.tok {
+		case _Name:
+			d.LocalPkgName = p.name()
+		case _Lbrace:
+			p.next()
+			for p.tok != _EOF && p.tok != _Rbrace {
+				d.Names = append(d.Names, p.name())
+				if !p.got(_Comma) {
+					break
+				}
+			}
+			p.want(_Rbrace)
+			if len(d.Names) == 0 {
+				p.syntaxError("import \"path\" as { ... } needs at least one name")
+			}
+		default:
+			p.syntaxError("expected a name or { names } after as")
+			p.advance(_Semi, _Rparen)
+		}
+	}
 
 	return d
 }
@@ -3829,8 +3859,17 @@ func (p *parser) arrowBody(pos Pos, params []*Field) *FuncLit {
 func (p *parser) glossName() Expr {
 	n := p.name()
 	switch {
+	case n.Value == "todo" && p.tok == _Literal && (p.kind == StringLit || p.kind == TemplateHeadLit):
+		// todo "message": the message is the rest of the expression
+		// (todo "area of " + name)
+		t := new(TodoExpr)
+		t.pos = n.pos
+		t.Message = p.expr()
+		return t
+
 	case n.Value == "todo" && p.tok == _Lparen:
-		// todo("message")
+		// todo("message"): the old form
+		p.syntaxError(`todo("message") is now written todo "message"`)
 		p.next()
 		t := new(TodoExpr)
 		t.pos = n.pos
@@ -3843,8 +3882,8 @@ func (p *parser) glossName() Expr {
 		return t
 
 	case n.Value == "todo" && p.tok == _Name && p.lit == "as":
-		// todo as message: the old form
-		p.syntaxError(`todo as "message" is now written todo("message")`)
+		// todo as message: an older form
+		p.syntaxError(`todo as "message" is now written todo "message"`)
 		p.next()
 		t := new(TodoExpr)
 		t.pos = n.pos

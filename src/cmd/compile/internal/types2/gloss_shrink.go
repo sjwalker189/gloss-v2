@@ -532,3 +532,38 @@ func (check *Checker) refCopyWarnings() {
 	check.refCopies = nil
 	check.refArg = nil
 }
+
+// glossImportNames declares the names of the destructured import s
+// (import "fmt" as { printf, println }) in the file scope, as a dot import
+// would declare all of the package's names. A name is looked up as
+// written and then as Go spells it (printf is fmt's Printf); it is
+// declared under the name it has in the package, and an identifier
+// finds it the same way (printf in the file is Printf).
+func (check *Checker) glossImportNames(s *syntax.ImportDecl, imp *Package, pkgName *PkgName, fileScope *Scope) {
+	if check.dotImportMap == nil {
+		check.dotImportMap = make(map[dotImportKey]*PkgName)
+	}
+	for _, n := range s.Names {
+		var obj Object
+		for _, c := range append([]string{n.Value}, glossGoNames(n.Value)...) {
+			if o := imp.scope.Lookup(c); o != nil && isExported(c) {
+				obj = o
+				break
+			}
+		}
+		if obj == nil {
+			check.errorf(n, UndeclaredImportedName, "undefined: %s.%s", imp.name, n.Value)
+			continue
+		}
+		if alt := fileScope.Lookup(obj.Name()); alt != nil {
+			err := check.newError(DuplicateDecl)
+			err.addf(n, "%s redeclared in this block", n.Value)
+			err.addAltDecl(alt)
+			err.report()
+			continue
+		}
+		fileScope.insert(obj.Name(), obj)
+		check.dotImportMap[dotImportKey{fileScope, obj.Name()}] = pkgName
+		check.recordUse(n, obj)
+	}
+}

@@ -44,3 +44,18 @@ func TestIsSourceExt(t *testing.T) {
 		}
 	}
 }
+
+func TestGoImportHeader(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{`package p; import "fmt"`, `package p; import "fmt"`},
+		{`import "fmt" as format`, `import format "fmt"   `},
+		{"import (\n\t\"strings\" as { toUpper,\n\trepeat }\n\t\"os\" // c\n)", "import (\n\t_ \"strings\"            \n         \n\t\"os\" // c\n)"},
+		{`import "a" // "b" as c`, `import "a" // "b" as c`},
+		{"import \"a\" as _", "import _ \"a\"   "},
+	}
+	for _, tt := range tests {
+		if got := string(GoImportHeader([]byte(tt.in))); got != tt.want {
+			t.Errorf("GoImportHeader(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}

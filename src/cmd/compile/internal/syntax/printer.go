@@ -575,7 +575,7 @@ func (p *printer) printRawNode(n Node) {
 	case *TodoExpr:
 		p.print(_Name, "todo")
 		if n.Message != nil {
-			p.print(_Lparen, n.Message, _Rparen)
+			p.print(blank, n.Message)
 		}
 
 	case *EchoExpr:
@@ -841,6 +841,16 @@ func (p *printer) printRawNode(n Node) {
 			p.print(n.LocalPkgName, blank)
 		}
 		p.print(n.Path)
+		if n.Names != nil {
+			p.print(blank, _Name, "as", blank, _Lbrace, blank)
+			for i, name := range n.Names {
+				if i > 0 {
+					p.print(_Comma, blank)
+				}
+				p.print(name)
+			}
+			p.print(blank, _Rbrace)
+		}
 
 	case *ConstDecl:
 		if n.Odin {

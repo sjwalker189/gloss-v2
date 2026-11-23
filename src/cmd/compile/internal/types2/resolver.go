@@ -304,7 +304,10 @@ func (check *Checker) collectObjects() {
 
 				// add import to file scope
 				check.imports = append(check.imports, pkgName)
-				if name == "." {
+				if s.Names != nil {
+					// Gloss: import "fmt" as { printf }
+					check.glossImportNames(s, imp, pkgName, fileScope)
+				} else if name == "." {
 					// dot-import
 					if check.dotImportMap == nil {
 						check.dotImportMap = make(map[dotImportKey]*PkgName)

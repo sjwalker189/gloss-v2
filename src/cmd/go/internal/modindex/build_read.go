@@ -17,6 +17,7 @@ import (
 	"go/parser"
 	"go/scanner"
 	"go/token"
+	"internal/gloss"
 	"io"
 	"strconv"
 	"strings"
@@ -241,6 +242,16 @@ func (r *importReader) readImport() {
 		r.readIdent()
 	}
 	r.readString()
+	if gloss.IsGlossFile(r.pos.Filename) && r.peekByte(true) == 'a' {
+		// Gloss: "path" as name, "path" as { names }
+		r.readIdent()
+		if r.peekByte(true) == '{' {
+			for r.err == nil && !r.eof && r.nextByte(true) != '}' {
+			}
+		} else {
+			r.readIdent()
+		}
+	}
 }
 
 // readComments is like io.ReadAll, except that it only reads the leading
@@ -304,7 +315,11 @@ func readGoInfo(f io.Reader, info *fileInfo) error {
 	}
 
 	// Parse file header & record imports.
-	info.parsed, info.parseErr = parser.ParseFile(info.fset, info.name, info.header, parser.ImportsOnly|parser.ParseComments|parser.SkipObjectResolution)
+	header := info.header
+	if gloss.IsGlossFile(info.name) {
+		header = gloss.GoImportHeader(header)
+	}
+	info.parsed, info.parseErr = parser.ParseFile(info.fset, info.name, header, parser.ImportsOnly|parser.ParseComments|parser.SkipObjectResolution)
 	if info.parseErr != nil {
 		return nil
 	}

@@ -52,3 +52,96 @@ func TrimSourceExt(name string) string {
 func hasSuffix(s, suffix string) bool {
 	return len(s) >= len(suffix) && s[len(s)-len(suffix):] == suffix
 }
+
+// GoImportHeader rewrites the Gloss import forms in b, the package clause
+// and imports of a Gloss file, into Go's, so that go/parser can read the
+// imports: "p" as name becomes name "p", and "p" as { a, b } becomes _ "p"
+// (go/build only needs the paths). Every byte keeps its offset, and
+// newlines stay where they are, so positions in errors don't change. The
+// result shares no memory with b.
+func GoImportHeader(b []byte) []byte {
+	out := make([]byte, len(b))
+	copy(out, b)
+	for i := 0; i < len(b); {
+		c := b[i]
+		switch {
+		case c == '/' && i+1 < len(b) && b[i+1] == '/':
+			for i < len(b) && b[i] != '\n' {
+				i++
+			}
+		case c == '/' && i+1 < len(b) && b[i+1] == '*':
+			i += 2
+			for i+1 < len(b) && !(b[i] == '*' && b[i+1] == '/') {
+				i++
+			}
+			i += 2
+		case c == '"' || c == '`':
+			start := i
+			i++
+			for i < len(b) && b[i] != c {
+				if c == '"' && b[i] == '\\' {
+					i++
+				}
+				i++
+			}
+			i++ // closing quote
+			if i > len(b) {
+				return out
+			}
+			end := i
+			k := skipBlanks(b, end)
+			if k == end || k+2 >= len(b) || b[k] != 'a' || b[k+1] != 's' || !(isBlank(b[k+2]) || b[k+2] == '{') {
+				continue
+			}
+			m := skipBlanks(b, k+2)
+			var name []byte
+			stop := m
+			if m < len(b) && b[m] == '{' {
+				for stop < len(b) && b[stop] != '}' {
+					stop++
+				}
+				if stop < len(b) {
+					stop++
+				}
+				name = []byte{'_'}
+			} else {
+				for stop < len(b) && isIdentByte(b[stop]) {
+					stop++
+				}
+				name = b[m:stop]
+			}
+			if len(name) == 0 {
+				continue
+			}
+			w := start
+			w += copy(out[w:], name)
+			out[w] = ' '
+			w++
+			w += copy(out[w:], b[start:end])
+			for ; w < stop; w++ {
+				if b[w] == '\n' {
+					out[w] = '\n'
+				} else {
+					out[w] = ' '
+				}
+			}
+			i = stop
+		default:
+			i++
+		}
+	}
+	return out
+}
+
+func isBlank(c byte) bool { return c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+func skipBlanks(b []byte, i int) int {
+	for i < len(b) && isBlank(b[i]) {
+		i++
+	}
+	return i
+}
+
+func isIdentByte(c byte) bool {
+	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '_' || c >= 0x80
+}
