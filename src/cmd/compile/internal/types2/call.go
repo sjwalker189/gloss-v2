@@ -427,7 +427,7 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 		}
 	}
 
-	if check.gloss() && hasLabels(call.ArgList) && !check.labeledArgs(call, sig) {
+	if check.gloss() && hasLabels(call.ArgList) && !check.labeledArgs(call, sig, check.callee(call.Fun)) {
 		check.useElems(call.ArgList, false)
 		x.invalidate()
 		x.expr = call
@@ -436,6 +436,9 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 
 	// evaluate arguments
 	args, atargs := check.genericExprList(call.ArgList)
+	if check.gloss() && !hasLabels(call.ArgList) {
+		args = check.fillDefaults(call, sig, args)
+	}
 	check.applySliceSpread(call, args)
 	check.resultHint = hint
 	sig = check.arguments(call, sig, targs, xlist, args, atargs)

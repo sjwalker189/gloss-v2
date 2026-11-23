@@ -38,13 +38,15 @@ type parser struct {
 	pragma    Pragma   // pragmas
 	goVersion string   // Go version from //go:build line
 
-	top    bool   // in top of file (before package clause)
-	fnest  int    // function nesting level (for error handling)
-	xnest  int    // expression nesting level (for complit ambiguity resolution)
-	noArrow bool  // Gloss: in a match pattern or guard, => ends it (no arrow functions)
-	patLhs Expr   // Gloss: pattern of if or for pattern := value, set by header
-	patRhs Expr   // and its value
-	indent []byte // tracing support
+	top        bool   // in top of file (before package clause)
+	fnest      int    // function nesting level (for error handling)
+	xnest      int    // expression nesting level (for complit ambiguity resolution)
+	noArrow    bool   // Gloss: in a match pattern or guard, => ends it (no arrow functions)
+	defaults   bool   // Gloss: the parameter list being parsed may have default values
+	declParams bool   // Gloss: funcType is parsing a function declaration's type
+	patLhs     Expr   // Gloss: pattern of if or for pattern := value, set by header
+	patRhs     Expr   // and its value
+	indent     []byte // tracing support
 }
 
 func (p *parser) init(file *PosBase, r io.Reader, errh ErrorHandler, pragh PragmaHandler, mode Mode) {
@@ -513,6 +515,15 @@ func (p *parser) fileOrNil() *File {
 				markPub(d)
 			}
 		}
+		if p.gloss {
+			// Gloss: the default values of a function's parameters
+			// are constants that its callers, in any package, read.
+			for _, d := range f.DeclList[ndecl:] {
+				if fd, ok := d.(*FuncDecl); ok {
+					f.DeclList = append(f.DeclList, defaultConsts(fd)...)
+				}
+			}
+		}
 
 		// Reset p.pragma BEFORE advancing to the next token (consuming ';')
 		// since comments before may set pragmas for the next function decl.
@@ -941,6 +952,7 @@ func (p *parser) funcDeclOrNil() *FuncDecl {
 		f.TParamList, f.Type = p.funcType("")
 	} else if p.tok == _Name {
 		f.Name = p.name()
+		p.declParams = p.gloss
 		f.TParamList, f.Type = p.funcType("")
 	} else {
 		f.Name = NewName(p.pos(), "_")
@@ -1829,6 +1841,8 @@ func (p *parser) funcType(context string) ([]*Field, *FuncType) {
 
 	typ := new(FuncType)
 	typ.pos = p.pos()
+	decl := p.declParams
+	p.declParams = false
 
 	var tparamList []*Field
 	if p.got(_Lbrack) {
@@ -1845,6 +1859,7 @@ func (p *parser) funcType(context string) ([]*Field, *FuncType) {
 	}
 
 	p.want(_Lparen)
+	p.defaults = decl // the parameters of a declared function may have defaults
 	typ.ParamList = p.paramList(nil, nil, _Rparen, false, true)
 	typ.ResultList = p.funcResult()
 
@@ -2419,6 +2434,9 @@ func (p *parser) paramList(name *Name, typ Expr, close token, requireNames, dddo
 		defer p.trace("paramList")()
 	}
 
+	allowDefaults := p.defaults
+	p.defaults = false // not in nested parameter lists
+
 	// p.list won't invoke its function argument if we're at the end of the
 	// parameter list. If we have a complete field, handle this case here.
 	if name != nil && typ != nil && p.tok == close {
@@ -2447,6 +2465,15 @@ func (p *parser) paramList(name *Name, typ Expr, close token, requireNames, dddo
 		}
 		name = nil // 1st name was consumed if present
 		typ = nil  // 1st type was consumed if present
+		if p.gloss && par != nil && close == _Rparen && p.tok == _Assign {
+			// Gloss: name T = default
+			pos := p.pos()
+			p.next()
+			par.Default = p.expr()
+			if !allowDefaults {
+				p.errorAt(pos, "only the parameters of a declared function (fn f(...)) can have default values")
+			}
+		}
 		if par != nil {
 			if debug && par.Name == nil && par.Type == nil {
 				panic("parameter without name or type")
@@ -2893,6 +2920,65 @@ func (p *parser) yieldAhead() bool {
 		return true
 	}
 	return false
+}
+
+// DefaultConstName returns the name of the constant holding the default
+// value of the parameter param of the function or method fn (as Go names
+// it: Words for pub fn words) of the receiver type recv ("" for a
+// function).
+func DefaultConstName(recv, fn, param string) string {
+	if recv != "" {
+		return "GlossDefault_" + recv + "_" + fn + "_" + param
+	}
+	return "GlossDefault_" + fn + "_" + param
+}
+
+// defaultConsts returns the constant declarations for the default values
+// of the parameters of the function declaration d (see DefaultConstName):
+// const GlossDefault_f_p = v.
+func defaultConsts(d *FuncDecl) []Decl {
+	var list []Decl
+	if d.Name == nil || d.Type == nil {
+		return nil
+	}
+	name := d.Name.Value
+	if d.Pub {
+		name = ExportedName(name)
+	}
+	recv := ""
+	if d.Recv != nil {
+		recv = recvBaseName(d.Recv.Type)
+	}
+	for _, par := range d.Type.ParamList {
+		if par.Default == nil || par.Name == nil {
+			continue
+		}
+		c := new(ConstDecl)
+		c.pos = par.Default.Pos()
+		c.NameList = []*Name{NewName(par.Name.Pos(), DefaultConstName(recv, name, par.Name.Value))}
+		c.Values = par.Default
+		list = append(list, c)
+	}
+	return list
+}
+
+// recvBaseName returns the name of the base type of the receiver type t:
+// Server for *Server[T].
+func recvBaseName(t Expr) string {
+	for {
+		switch x := t.(type) {
+		case *Operation:
+			t = x.X // *T
+		case *IndexExpr:
+			t = x.X // T[P]
+		case *ParenExpr:
+			t = x.X
+		case *Name:
+			return x.Value
+		default:
+			return ""
+		}
+	}
 }
 
 // markPub marks the Gloss declaration d pub.

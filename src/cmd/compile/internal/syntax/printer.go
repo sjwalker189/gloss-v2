@@ -1143,13 +1143,17 @@ func (p *printer) printParameterList(list []*Field, tok token) {
 			p.printNode(f.Name)
 			if i+1 < len(list) {
 				f1 := list[i+1]
-				if f1.Name != nil && f1.Type == f.Type {
+				if f1.Name != nil && f1.Type == f.Type && f.Default == nil {
 					continue // no need to print type
 				}
 			}
 			p.print(blank)
 		}
 		p.printNode(f.Type)
+		if f.Default != nil {
+			p.print(blank, _Assign, blank)
+			p.printNode(f.Default)
+		}
 	}
 	// A type parameter list [P T] where the name P and the type expression T syntactically
 	// combine to another valid (value) expression requires a trailing comma, as in [P *T,]

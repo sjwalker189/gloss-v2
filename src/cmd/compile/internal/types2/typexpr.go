@@ -21,6 +21,9 @@ func (check *Checker) ident(x *operand, e *syntax.Name, wantType bool) {
 	x.invalidate()
 	x.expr = e
 
+	if check.defaultArgs != nil && check.defaultIdent(x, e) {
+		return
+	}
 	scope, obj := check.lookupScope(e.Value)
 	if obj == nil && check.gloss() {
 		// Gloss: names are lowerCamelCase; inspect is the prelude's Inspect.

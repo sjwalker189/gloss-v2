@@ -403,9 +403,9 @@ func (check *Checker) checkMutable(x syntax.Expr, what string) bool {
 	}
 	if v := check.immutableParam(x); v != nil {
 		if v.kind == RecvVar {
-			check.errorf(x, UnassignableOperand, "cannot %s %s: receiver %s is immutable (declare the method with a Ref[%s] receiver to change it)", what, ExprString(x), v.name, TypeString(v.typ, check.qualifier))
+			check.errorf(x, UnassignableOperand, "cannot %s %s: receiver %s is immutable (declare the method with a *%s receiver to change it)", what, ExprString(x), v.name, TypeString(v.typ, check.qualifier))
 		} else {
-			check.errorf(x, UnassignableOperand, "cannot %s %s: parameter %s is immutable (copy it to a local variable, or pass a Ref)", what, ExprString(x), v.name)
+			check.errorf(x, UnassignableOperand, "cannot %s %s: parameter %s is immutable (copy it to a local variable, or pass a pointer)", what, ExprString(x), v.name)
 		}
 		return false
 	}

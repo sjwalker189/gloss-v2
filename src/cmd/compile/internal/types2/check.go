@@ -139,6 +139,10 @@ type Checker struct {
 	// mapReads holds the reads of maps whose values have no zero value
 	// (gloss_nonil.go).
 	mapReads       map[*syntax.IndexExpr]Type
+
+	// Gloss: the arguments a call leaves out, made from parameters'
+	// default values (see defaultArg)
+	defaultArgs map[*syntax.Name]*Const
 	ifLets         []ifLetStmt                // Gloss: checked if let statements, for lowering
 	refs           map[*syntax.CallExpr]Type  // Gloss: Ref(v) calls and the type of v
 	zeros          map[*syntax.CallExpr]Type  // Gloss: T() of type parameters T
@@ -298,6 +302,16 @@ func NewChecker(conf *Config, pkg *Package, info *Info) *Checker {
 		// Gloss: lowering and the & of shared places need the types of
 		// expressions.
 		info.Types = make(map[syntax.Expr]TypeAndValue)
+	}
+	if conf.Gloss {
+		// Gloss: default values of parameters need the function a
+		// call names.
+		if info.Uses == nil {
+			info.Uses = make(map[*syntax.Name]Object)
+		}
+		if info.Selections == nil {
+			info.Selections = make(map[*syntax.SelectorExpr]*Selection)
+		}
 	}
 
 	// Note: clients may call NewChecker with the Unsafe package, which is

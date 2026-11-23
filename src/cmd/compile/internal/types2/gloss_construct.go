@@ -389,9 +389,10 @@ func (check *Checker) inferredConversion(x *operand, call *syntax.CallExpr) expr
 // labeledArgs puts the labeled arguments of the Gloss call f(a: 1, b: 2)
 // in the order of the parameters of sig, replacing call.ArgList by their
 // values. A call's arguments are all labeled or all positional, and a
-// labeled call names every parameter except a final variadic one. It
+// labeled call names every parameter except a final variadic one and
+// those with default values (of the function fn, if known). It
 // reports whether the arguments were valid.
-func (check *Checker) labeledArgs(call *syntax.CallExpr, sig *Signature) bool {
+func (check *Checker) labeledArgs(call *syntax.CallExpr, sig *Signature, fn *Func) bool {
 	params := sig.params.vars
 	n := len(params)
 	if sig.variadic {
@@ -437,6 +438,10 @@ func (check *Checker) labeledArgs(call *syntax.CallExpr, sig *Signature) bool {
 	}
 	for i := range n {
 		if vals[i] == nil {
+			if c := check.defaultConst(fn, i); c != nil {
+				vals[i] = check.defaultArg(syntax.EndPos(call), c) // a default value
+				continue
+			}
 			check.errorf(call, WrongArgCount, "missing argument %s in call to %s", params[i].name, call.Fun)
 			return false
 		}
