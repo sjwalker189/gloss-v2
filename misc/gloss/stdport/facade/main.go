@@ -3,14 +3,17 @@
 // license that can be found in the LICENSE file.
 
 // Facade writes the Gloss version of a runtime-backed Go package: the
-// gloss/sys wrappers of its functions, variables and constants, and the
-// gloss/std package that aliases its types and calls the wrappers.
+// wrappers of its functions, variables and constants, and the gloss/std
+// package that aliases its types and calls the wrappers.
 //
-//	go run ./misc/gloss/stdport/facade [-skip Name,...] os
+//	go run ./misc/gloss/stdport/facade [-skip Name,...] os/exec
 //
-// writes src/gloss/sys/os.gl and src/gloss/std/os/os.gl. The types are
-// Go's, so Gloss and Go code share their values; their methods are Go's,
-// called the Gloss way (f.close()).
+// writes src/gloss/sys/os/exec/exec.gl (package osexecsys) and
+// src/gloss/std/os/exec/exec.gl. The wrappers are a package of their own
+// under gloss/sys, not part of gloss/sys, so that a program links Go's
+// package only if it uses the Gloss one. The types are Go's, so Gloss and
+// Go code share their values; their methods are Go's, called the Gloss way
+// (f.close()).
 package main
 
 import (
@@ -53,10 +56,12 @@ func main() {
 	for _, imp := range pkg.Imports() {
 		pkgNames[imp.Name()] = true
 	}
+	sysPkg := prefix + "sys"
+	pkgNames[sysPkg] = true
 	for _, n := range []string{"sys", "io", "fs", "time", "context", "unsafe", "big", "hash", "crypto", "net", "url", "x509", "pkix", "tls", "os", "syscall"} {
 		pkgNames[n] = true
 	}
-	w := &writer{pkg: pkg, prefix: prefix, sysImports: map[string]bool{path: true}, stdImports: map[string]bool{"gloss/sys": true}}
+	w := &writer{pkg: pkg, prefix: prefix, sysPkg: sysPkg, sysImports: map[string]bool{path: true}, stdImports: map[string]bool{sysPkg + " gloss/sys/" + path: true}}
 
 	scope := pkg.Scope()
 	names := scope.Names()
@@ -91,10 +96,11 @@ func main() {
 	}
 
 	base := filepath.Base(path)
-	sysFile := filepath.Join(*goroot, "src/gloss/sys", prefix+".gl")
+	sysDir := filepath.Join(*goroot, "src/gloss/sys", path)
 	stdDir := filepath.Join(*goroot, "src/gloss/std", path)
+	os.MkdirAll(sysDir, 0o777)
 	os.MkdirAll(stdDir, 0o777)
-	write(sysFile, header("sys", w.sysImports, "")+fmt.Sprintf("// ---- %s: Go's, for gloss/std/%s ----\n\n", path, path)+sys.String())
+	write(filepath.Join(sysDir, base+".gl"), header(sysPkg, w.sysImports, "")+fmt.Sprintf("// ---- %s: Go's, for gloss/std/%s ----\n\n", path, path)+sys.String())
 	pkgDoc := docs[""]
 	write(filepath.Join(stdDir, base+".gl"), header(pkg.Name(), w.stdImports, pkgDoc)+std.String())
 }
@@ -219,6 +225,7 @@ type writer struct {
 	unexported bool // a type text named an unexported type of the package
 	pkg        *types.Package
 	prefix     string
+	sysPkg     string // the wrappers' package: prefix + "sys"
 	sysImports map[string]bool
 	stdImports map[string]bool
 }
@@ -251,7 +258,8 @@ var keywords = map[string]bool{
 	"goto": true, "fallthrough": true,
 }
 
-// sysName is the name in gloss/sys of the package's exported name.
+// sysName is the name in the wrappers' package (gloss/sys/P) of the
+// package's exported name.
 func (w *writer) sysName(obj types.Object) string {
 	if _, ok := obj.(*types.TypeName); ok {
 		return strings.ToUpper(w.prefix[:1]) + w.prefix[1:] + obj.Name()
@@ -259,7 +267,7 @@ func (w *writer) sysName(obj types.Object) string {
 	return w.prefix + obj.Name()
 }
 
-// typeText spells t in Gloss: in gloss/sys (qualified with the Go
+// typeText spells t in Gloss: in the wrappers (qualified with the Go
 // packages) or in the facade (the package's own types unqualified).
 func (w *writer) typeText(t types.Type, inSys bool) string {
 	switch t := t.(type) {
@@ -315,15 +323,11 @@ func (w *writer) typeText(t types.Type, inSys bool) string {
 	case *types.Basic:
 		if t.Kind() == types.Uintptr {
 			// Gloss has no uintptr: gloss/sys names Go's.
-			if inSys {
-				return "Uintptr"
-			}
+			w.importSys(inSys)
 			return "sys.Uintptr"
 		}
 		if t.Kind() == types.UnsafePointer {
-			if inSys {
-				return "UnsafePointer"
-			}
+			w.importSys(inSys)
 			return "sys.UnsafePointer"
 		}
 		return t.Name()
@@ -335,6 +339,15 @@ func (w *writer) typeText(t types.Type, inSys bool) string {
 		return t.Obj().Name()
 	}
 	return types.TypeString(t, func(p *types.Package) string { return p.Name() })
+}
+
+// importSys imports gloss/sys into the wrappers (inSys) or the facade.
+func (w *writer) importSys(inSys bool) {
+	if inSys {
+		w.sysImports["gloss/sys"] = true
+	} else {
+		w.stdImports["gloss/sys"] = true
+	}
 }
 
 func (w *writer) signature(sig *types.Signature, inSys bool, names []string) string {
@@ -396,7 +409,7 @@ func isUintptr(t types.Type) bool {
 }
 
 // skipFrames are the functions whose skip parameter counts stack frames:
-// their wrappers skip the two of the facade and gloss/sys too.
+// their wrappers skip the two of the facade and the wrappers too.
 var skipFrames = map[string]bool{"runtime.Caller": true, "runtime.Callers": true}
 
 func args(sig *types.Signature) string {
@@ -425,7 +438,7 @@ func (w *writer) typ(sys, std *bytes.Buffer, obj *types.TypeName, d string) {
 	}
 	fmt.Fprintf(sys, "pub type %s%s = %s.%s%s\n", w.sysName(obj), tparams, w.pkg.Name(), obj.Name(), targs)
 	std.WriteString(comment(d, ""))
-	fmt.Fprintf(std, "pub type %s%s = sys.%s%s\n\n", obj.Name(), stdTparams, w.sysName(obj), targs)
+	fmt.Fprintf(std, "pub type %s%s = %s.%s%s\n\n", obj.Name(), stdTparams, w.sysPkg, w.sysName(obj), targs)
 }
 
 func (w *writer) constant(sys, std *bytes.Buffer, obj *types.Const, d string) {
@@ -435,7 +448,7 @@ func (w *writer) constant(sys, std *bytes.Buffer, obj *types.Const, d string) {
 	if named, ok := obj.Type().(*types.Named); ok {
 		t = " " + w.typeText(named, false)
 	}
-	fmt.Fprintf(std, "pub const %s%s = sys.%s\n\n", glossName(obj.Name()), t, w.sysName(obj))
+	fmt.Fprintf(std, "pub const %s%s = %s.%s\n\n", glossName(obj.Name()), t, w.sysPkg, w.sysName(obj))
 }
 
 func (w *writer) variable(sys, std *bytes.Buffer, obj *types.Var, d string) {
@@ -443,7 +456,7 @@ func (w *writer) variable(sys, std *bytes.Buffer, obj *types.Var, d string) {
 	// main): the facade reads it through a function.
 	fmt.Fprintf(sys, "pub fn %s() %s { return %s.%s }\n", w.sysName(obj), w.typeText(obj.Type(), true), w.pkg.Name(), obj.Name())
 	std.WriteString(comment(d, ""))
-	fmt.Fprintf(std, "pub var %s %s = sys.%s()\n\n", glossName(obj.Name()), w.typeText(obj.Type(), false), w.sysName(obj))
+	fmt.Fprintf(std, "pub var %s %s = %s.%s()\n\n", glossName(obj.Name()), w.typeText(obj.Type(), false), w.sysPkg, w.sysName(obj))
 }
 
 func (w *writer) function(sys, std *bytes.Buffer, obj *types.Func, d string) {
@@ -486,5 +499,5 @@ func (w *writer) function(sys, std *bytes.Buffer, obj *types.Func, d string) {
 		}
 		stdTparams = "[" + strings.Join(ps, ", ") + "]"
 	}
-	fmt.Fprintf(std, "pub fn %s%s%s { %ssys.%s%s(%s) }\n\n", glossName(obj.Name()), stdTparams, w.signature(sig, false, nil), ret, w.sysName(obj), targs, plainArgs(sig))
+	fmt.Fprintf(std, "pub fn %s%s%s { %s%s.%s%s(%s) }\n\n", glossName(obj.Name()), stdTparams, w.signature(sig, false, nil), ret, w.sysPkg, w.sysName(obj), targs, plainArgs(sig))
 }

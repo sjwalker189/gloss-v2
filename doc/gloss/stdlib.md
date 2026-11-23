@@ -12,12 +12,23 @@ perform as well as Go's.
 |---|---|---|
 | `src/gloss/std/P` | the Gloss version of Go's package `P` (`gloss/std/strings`, `gloss/std/unicode/utf8`, ...) | restricted Gloss (no pointers, `uintptr`, embedding, ...) |
 | `src/gloss/sys` | the only layer that touches Go: memory and byte primitives, system calls, the runtime's clocks, semaphores and timers | unrestricted Gloss, and Go where it must be |
+| `src/gloss/sys/P` | the wrappers of Go's package `P` for `gloss/std/P` (package `Psys`, `P` without slashes: `gloss/sys/os/exec` is `osexecsys`) | as `gloss/sys` |
 | `src/gloss/core` | the prelude | unrestricted Gloss (still uses Go's `fmt`, `reflect`, `strings`: to be moved onto `gloss/std` and `gloss/sys`) |
 
 **Dependency rule.** A `gloss/std` package imports only other `gloss/std`
-packages, `gloss/sys` and (implicitly) `gloss/core`. Swapping out
-`gloss/sys`, and the compiler intrinsics listed below, is all that a new
-compiler or runtime needs to carry the library over.
+packages, `gloss/sys`, `gloss/sys/...` and (implicitly) `gloss/core`.
+Swapping out `gloss/sys` and its subpackages, and the compiler intrinsics
+listed below, is all that a new compiler or runtime needs to carry the
+library over.
+
+**Pay for what you import.** `gloss/sys` itself imports only what the
+runtime-level packages need (no `net`, `crypto`, `testing`, `plugin`,
+`runtime/pprof`, ...). The wrappers of a Go package `P` are the package
+`gloss/sys/P`, imported only by `gloss/std/P`, so a program links Go's
+`P` only if it uses `P`. Putting them in `gloss/sys` made every program
+link most of Go's standard library: importing `plugin` alone turns off
+the linker's dead code elimination of methods, and a hello world was
+7.5 MB and took 0.5 s to link.
 
 ## Importing
 
@@ -26,7 +37,7 @@ In a Gloss package, `import "P"` of a standard package `P` imports
 Go's `P` otherwise. `import "golang/P"` always imports Go's `P`.
 The standard library's vendored `golang.org/x/...` packages are shadowed
 the same way for the Gloss standard packages (`gloss/std/golang.org/x/crypto/cryptobyte`).
-`gloss/core` and `gloss/sys` are not shadowed: they import Go's packages.
+`gloss/core`, `gloss/sys` and `gloss/sys/...` are not shadowed: they import Go's packages.
 Go packages never see the Gloss versions.
 
 The go command does this when it loads imports (`cmd/go/internal/load`),
@@ -55,9 +66,9 @@ wrap Go's. The Odin runtime will implement them natively. Library code,
 the rest, is rewritten in Gloss.
 
 `misc/gloss/stdport/facade` writes such a package from Go's: the
-`gloss/sys` wrappers of its functions, variables and constants
-(`src/gloss/sys/P.gl`) and the Gloss package that aliases its types and
-calls the wrappers, with Go's doc comments (`go run
+wrappers of its functions, variables and constants
+(`src/gloss/sys/P`, package `Psys`) and the Gloss package that
+aliases its types and calls the wrappers, with Go's doc comments (`go run
 misc/gloss/stdport/facade/main.go [-skip Names] os`).
 
 Go's internal packages that the library code uses reach it the same way:
@@ -129,7 +140,7 @@ with Go's; a port is done when it is within noise of Go's or faster.
    keywords, and gives the functions whose Gloss API differs `raw` names.
 2. `glosstool port -goarch mips64` translates it.
 3. `misc/gloss/stdport/post/P.py` edits the result: it routes Go internals
-   to `gloss/sys` and adds the API wrappers.
+   to `gloss/sys` (or `gloss/sys/P`) and adds the API wrappers.
 4. Tests compare against `golang/P` while the port is checked, then are
    frozen into golden files as above; benchmarks with Go twins live in
    `bench_gotwin_test.gl` and go through `compare.py`. A test that needs a

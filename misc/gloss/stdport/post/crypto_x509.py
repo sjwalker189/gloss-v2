@@ -1,5 +1,5 @@
 # Post-port edits of the Gloss crypto/x509: the platform verifier of macOS
-# and Windows, through gloss/sys.
+# and Windows, through gloss/sys/crypto/x509.
 import pathlib, sys
 
 d = pathlib.Path(sys.argv[1])
@@ -13,7 +13,7 @@ package x509
 
 import (
 	"errors"
-	"gloss/sys"
+	cryptox509sys "gloss/sys/crypto/x509"
 )
 
 // On macOS and Windows the certificates come from the platform's store,
@@ -37,7 +37,7 @@ fn (c Ref[Certificate]) systemVerify(opts Ref[VerifyOptions]) (chains [][]Ref[Ce
 	for _, u := range opts.KeyUsages {
 		usages = append(usages, int(u))
 	}
-	ders, kind, msg := sys.x509PlatformVerify(c.Raw, inters, opts.DNSName, opts.CurrentTime, usages)
+	ders, kind, msg := cryptox509sys.x509PlatformVerify(c.Raw, inters, opts.DNSName, opts.CurrentTime, usages)
 	switch kind {
 	case 0:
 	case 1:
