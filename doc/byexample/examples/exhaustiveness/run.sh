@@ -1,2 +1,2 @@
-$ gloss run .
+$ gloss run
 ! gloss run ./bad

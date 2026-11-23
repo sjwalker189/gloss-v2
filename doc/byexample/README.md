@@ -12,7 +12,7 @@ The generated static site is in `site/` (open `site/index.html`).
   `testdata/`) are shown too.
 - `examples/<slug>/run.sh`, if present, lists the commands whose output
   is shown: `$ cmd` must succeed, `! cmd` must fail. Without it, the
-  example is run with `gloss run .`.
+  example is run with `gloss run`.
 - `gen/` is the generator, written in Gloss.
 - A prose paragraph starting with `Odin:` says how the Odin compiler
   will differ, following the language spec, and is shown as a note.
