@@ -676,20 +676,16 @@ func (s *server) symbols(path string) any {
 func formatSource(src []byte) ([]byte, error) { return syntax.FormatGloss(src) }
 
 // glossName returns the name Gloss code writes for o. The Go naming bridge
-// stores a pub function, method, variable or constant capitalized
-// (pub fn println is Println) and finds it from the written name by
-// capitalizing its leading lowercase letters (types2.glossGoNames), so the
-// written name lowers the leading capitals: Println is println, EOF eof,
-// URLPath urlPath. Types and fields keep their names.
+// stores a pub function or method capitalized (pub fn println is Println)
+// and finds it from the written name by capitalizing its leading lowercase
+// letters (types2.glossGoNames), so the written name lowers the leading
+// capitals: Println is println, URLPath urlPath. Types, constants,
+// package variables and fields keep their capitals: time.Saturday,
+// io.EOF.
 func glossName(o types2.Object) string {
 	name := o.Name()
-	switch o := o.(type) {
-	case *types2.TypeName, *types2.PkgName:
+	if _, ok := o.(*types2.Func); !ok {
 		return name
-	case *types2.Var:
-		if o.IsField() {
-			return name
-		}
 	}
 	r := 0
 	for r < len(name) && 'A' <= name[r] && name[r] <= 'Z' {

@@ -98,6 +98,11 @@ func runRun(ctx context.Context, cmd *base.Command, args []string) {
 		}
 	}()
 
+	if len(args) == 0 && cfg.Gloss {
+		// gloss run with nothing named runs the package in the
+		// current directory.
+		args = []string{"."}
+	}
 	i := 0
 	for i < len(args) && gloss.IsSourceFile(args[i]) {
 		i++

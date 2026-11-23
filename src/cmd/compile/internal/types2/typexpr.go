@@ -31,10 +31,14 @@ func (check *Checker) ident(x *operand, e *syntax.Name, wantType bool) {
 				break
 			}
 		}
-		if obj == nil && (e.Value == "clone" || e.Value == "cmp") && check.prelude != nil {
-			// Gloss: clone x and cmp(a, b) call the prelude's
+		if obj == nil && (e.Value == "clone" || e.Value == "matches") && check.prelude != nil {
+			// Gloss: clone x and matches(a, b) call the prelude's
 			// Gloss_clone and Gloss_cmp.
-			if fn := check.preludeFunc("Gloss_" + e.Value); fn != nil {
+			name := "Gloss_clone"
+			if e.Value == "matches" {
+				name = "Gloss_cmp"
+			}
+			if fn := check.preludeFunc(name); fn != nil {
 				e.Value = fn.name
 				scope, obj = check.prelude.scope, fn
 			}

@@ -17,7 +17,7 @@ import (
 	"cmd/internal/src"
 )
 
-// Gloss's clone x and cmp(a, b) call the prelude's generic functions
+// Gloss's clone x and matches(a, b) call the prelude's generic functions
 // Gloss_clone[T] and Gloss_cmp[T], which use reflection. For each call
 // whose T is known (not a shape, as in generic code), GlossDeepCalls
 // substitutes a function generated for T, as the compiler does for ==:

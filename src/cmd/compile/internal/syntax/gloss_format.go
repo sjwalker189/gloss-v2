@@ -6,6 +6,7 @@ package syntax
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 )
 
@@ -17,12 +18,13 @@ import (
 // nesting (one level per line that leaves brackets open, like gofmt;
 // case and default clauses at the level of their switch), trailing white
 // space is removed, runs of blank lines are collapsed to one, and the file
-// ends with a single newline. Lines inside multi-line raw strings and
+// ends with a single newline. A binary operator has one space on each
+// side (x * 2, xs[i + 1]), wherever it is. Lines inside multi-line raw strings and
 // comments are kept as they are.
 func FormatGloss(src []byte) ([]byte, error) {
 	// Refuse to format what does not parse.
 	var first error
-	Parse(NewFileBase(""), bytes.NewReader(src), func(err error) {
+	file, _ := Parse(NewFileBase(""), bytes.NewReader(src), func(err error) {
 		if first == nil {
 			first = err
 		}
@@ -33,6 +35,7 @@ func FormatGloss(src []byte) ([]byte, error) {
 
 	lines := strings.Split(string(src), "\n")
 	n := len(lines)
+	spaceOperators(file, lines)
 	verbatim := make([]bool, n+2) // lines inside multi-line tokens (1-based)
 	indent := make([]int, n+2)    // indentation of each line (1-based)
 	firstTok := make([]token, n+2)
@@ -130,6 +133,7 @@ func FormatGloss(src []byte) ([]byte, error) {
 
 	var out bytes.Buffer
 	blank := 0
+	prev := "" // the last line written
 	for i, l := range lines {
 		line := i + 1
 		if verbatim[line] {
@@ -163,6 +167,10 @@ func FormatGloss(src []byte) ([]byte, error) {
 				}
 			}
 		}
+		if seen[line] && continues(prev) {
+			level++ // the line continues an expression the last one broke
+		}
+		prev = text
 		out.WriteString(strings.Repeat("\t", max(level, 0)))
 		out.WriteString(text)
 		out.WriteByte('\n')
@@ -189,6 +197,63 @@ func isLabelLine(text string) bool {
 		strings.HasPrefix(rest, "switch "), strings.HasPrefix(rest, "switch{"),
 		strings.HasPrefix(rest, "select "), strings.HasPrefix(rest, "select{"):
 		return true
+	}
+	return false
+}
+
+// spaceOperators puts one space on each side of the binary operators of
+// file in lines, its source (a binary operator that ends a line gets no
+// space after it).
+func spaceOperators(file *File, lines []string) {
+	type op struct{ col, len int }
+	ops := make(map[int][]op) // by 0-based line
+	Inspect(file, func(n Node) bool {
+		if o, ok := n.(*Operation); ok && o.Y != nil {
+			pos := o.Pos()
+			l := int(pos.Line()) - 1
+			if l >= 0 && l < len(lines) {
+				ops[l] = append(ops[l], op{int(pos.Col()) - 1, len(o.Op.String())})
+			}
+		}
+		return true
+	})
+	for l, list := range ops {
+		// Right to left, so that the columns before an edit stay put.
+		slices.SortFunc(list, func(a, b op) int { return b.col - a.col })
+		line := lines[l]
+		for _, o := range list {
+			end := o.col + o.len
+			if o.col < 1 || end > len(line) {
+				continue
+			}
+			before := strings.TrimRight(line[:o.col], " \t")
+			after := strings.TrimLeft(line[end:], " \t")
+			if strings.TrimSpace(before) == "" {
+				continue // an operator that starts a line keeps its indentation
+			}
+			sep := " "
+			if after == "" {
+				sep = ""
+			}
+			line = before + " " + line[o.col:end] + sep + after
+		}
+		lines[l] = line
+	}
+}
+
+// continues reports whether the line text ends with a binary operator,
+// so that the next line continues its expression.
+func continues(text string) bool {
+	if i := strings.Index(text, "//"); i >= 0 {
+		text = strings.TrimSpace(text[:i]) // (a // in a string is rare)
+	}
+	if strings.HasSuffix(text, "++") || strings.HasSuffix(text, "--") {
+		return false
+	}
+	for _, op := range []string{"||", "&&", "|>", "==", "!=", "<=", ">=", "<", ">", "+", "-", "*", "/", "%", "|", "&", "^", "<<", ">>", "&^"} {
+		if strings.HasSuffix(text, " "+op) {
+			return true
+		}
 	}
 	return false
 }

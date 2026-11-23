@@ -170,6 +170,9 @@ func (check *Checker) instantiateSignature(pos syntax.Pos, expr syntax.Expr, typ
 }
 
 func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
+	if call.Cast && check.nonNil() {
+		check.errorf(call, InvalidConversion, "Gloss has no cast: write the conversion %s(x)", syntax.String(call.Fun))
+	}
 	if check.gloss() {
 		// Note the arguments that are Ref(...) calls (refCopyWarnings).
 		for _, a := range call.ArgList {

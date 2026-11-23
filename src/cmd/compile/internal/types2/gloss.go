@@ -841,6 +841,10 @@ func (check *Checker) overloadScore(sig *Signature, args []*operand, ddd bool) (
 // autoCast type-checks auto_cast e.X: the conversion of e.X to the
 // expected type hint.
 func (check *Checker) autoCast(x *operand, e *syntax.AutoCastExpr, hint Type) {
+	if check.nonNil() {
+		// The standard library, ported from Go, still uses it.
+		check.error(e, InvalidConversion, "Gloss has no auto_cast: convert with T(x)")
+	}
 	check.expr(nil, x, e.X)
 	if !x.isValid() {
 		return
