@@ -320,6 +320,7 @@ type mover struct {
 	report  bool
 	targets []*moveTarget
 	tracked map[*Var]bool
+	aliases map[*Var]*Var // a union switch's variable narrowed in a case -> the variable switched on
 }
 
 // moveCheck reports uses of moved values in the function bodies of files.
@@ -337,7 +338,7 @@ func (check *Checker) moveCheck(files []*syntax.File) {
 				body = n.Body
 			}
 			if body != nil {
-				m := &mover{check: check, report: true, tracked: make(map[*Var]bool)}
+				m := &mover{check: check, report: true, tracked: make(map[*Var]bool), aliases: check.narrowedAliases()}
 				hasGoto := false
 				syntax.Inspect(body, func(n syntax.Node) bool {
 					switch n := n.(type) {
@@ -463,7 +464,7 @@ func (m *mover) stmt(st syntax.Stmt, s moveState) moveState {
 		if g, ok := st.Tag.(*syntax.TypeSwitchGuard); ok {
 			m.expr(g.X, s, false)
 		} else if st.Tag != nil {
-			m.expr(st.Tag, s, true)
+			m.expr(st.Tag, s, !m.narrowsTag(st.Tag))
 		}
 		t := &moveTarget{stmt: st}
 		m.targets = append(m.targets, t)
@@ -578,6 +579,9 @@ func (m *mover) expr(e syntax.Expr, s moveState, move bool) {
 		}
 		if move {
 			s[v] = e.Pos()
+			if orig := m.aliases[v]; orig != nil {
+				s[orig] = e.Pos() // moving a narrowed variable moves what it narrows
+			}
 		}
 	case *syntax.ParenExpr:
 		m.expr(e.X, s, move)
@@ -626,7 +630,7 @@ func (m *mover) expr(e syntax.Expr, s moveState, move bool) {
 		m.expr(e.X, s, true)
 	case *syntax.SwitchExpr:
 		if e.Tag != nil {
-			m.expr(e.Tag, s, true)
+			m.expr(e.Tag, s, !m.narrowsTag(e.Tag))
 		}
 		var out moveState
 		for _, c := range e.Body {
@@ -664,4 +668,26 @@ func (m *mover) expr(e syntax.Expr, s moveState, move bool) {
 	case *syntax.IsExpr:
 		m.expr(e.X, s, false)
 	}
+}
+
+// narrowsTag reports whether the switch tag e is a variable of union type,
+// which the switch narrows in its cases rather than moves: a case moves
+// the variable only if it moves the narrowed one (see aliases), as in
+// Rust's match on a reference.
+func (m *mover) narrowsTag(e syntax.Expr) bool {
+	v := m.varOf(e)
+	return v != nil && AsUnionType(v.typ) != nil
+}
+
+// narrowedAliases maps the variables that union switches and is tests
+// narrow to the variables they narrow.
+func (check *Checker) narrowedAliases() map[*Var]*Var {
+	m := make(map[*Var]*Var, len(check.narrowings)+len(check.narrowedFrom))
+	for _, n := range check.narrowings {
+		m[n.v] = n.orig
+	}
+	for v, orig := range check.narrowedFrom {
+		m[v] = orig
+	}
+	return m
 }

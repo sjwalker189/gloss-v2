@@ -97,6 +97,20 @@ fn apply(o Op) int {
 	}
 }
 
+type Idle struct{}
+type Ready struct{ n int }
+
+type Phase = Idle | Ready
+
+type Job[T Phase] struct{ state T }
+
+fn (s Ref[Job[T]]) describe() string {
+	return switch typeof(s.state) {
+	case Idle: "idle"
+	case Ready: ` + "`" + `ready ${s.state.n}` + "`" + `
+	}
+}
+
 fn main() {
 	srv := Server[Pending]()
 	srv := srv.connect()
@@ -152,6 +166,31 @@ func TestLSP(t *testing.T) {
 		res := c.call("textDocument/hover", map[string]any{"textDocument": doc, "position": at("srv.conn")})
 		if want := "fn (s Server[Pending]) connect() Server[Connected]"; !strings.Contains(string(res), want) {
 			t.Errorf("hover = %s, want %s", res, want)
+		}
+	})
+
+	t.Run("typeof", func(t *testing.T) {
+		kw := at("switch typeof(s.st")
+		kw["character"] = kw["character"].(int) - 10 // on typeof
+		for _, tc := range []struct {
+			pos  map[string]any
+			want string
+		}{
+			{kw, "switch typeof(x)"},
+			{at("typeof(s.st"), "field state T"},
+			{at("${s.st"), "var s.state Ready"},
+		} {
+			res := c.call("textDocument/hover", map[string]any{"textDocument": doc, "position": tc.pos})
+			if !strings.Contains(string(res), tc.want) {
+				t.Errorf("hover at %v = %s, want %s", tc.pos, res, tc.want)
+			}
+		}
+	})
+
+	t.Run("gloss names", func(t *testing.T) {
+		res := c.call("textDocument/completion", map[string]any{"textDocument": doc, "position": at("fmt.")})
+		if s := string(res); !strings.Contains(s, `"println"`) || strings.Contains(s, `"Println"`) {
+			t.Errorf("completion after fmt. = %.300s, want println, not Println", s)
 		}
 	})
 

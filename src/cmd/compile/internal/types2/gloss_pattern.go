@@ -207,6 +207,10 @@ func (check *Checker) pattern(e syntax.Expr, typ Type, top bool, binds *[]*Var) 
 		if v := check.narrowVar; v != nil && unionMember(u, index) != nil {
 			p.v = newVar(LocalVar, v.pos, check.pkg, v.name, unionMember(u, index))
 			*binds = append(*binds, p.v)
+			if check.narrowedFrom == nil {
+				check.narrowedFrom = make(map[*Var]*Var)
+			}
+			check.narrowedFrom[p.v] = v // for the move check
 		}
 		return p
 	}

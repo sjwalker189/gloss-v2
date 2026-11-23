@@ -76,13 +76,16 @@ func (check *Checker) rewriteTypeof(pos syntax.Pos, init *syntax.SimpleStmt, tag
 
 	// The name the cases see x by, narrowed to their types.
 	name := ""
+	field := false // x is a field path, narrowed through a variable named after it
 	switch a := syntax.Unparen(arg).(type) {
 	case *syntax.Name:
 		name = a.Value // a new variable in each case, as with Go's x := x.(type)
 	case *syntax.SelectorExpr:
 		if isPath(a) {
-			name = ".typeof"
+			// The variable is named after the path: no identifier can
+			// clash with it, and tools show it as what it stands for.
 			key := syntax.String(a)
+			name, field = key, true
 			for _, c := range body {
 				if lhs := assignsPath(c, key, false); lhs != nil {
 					check.errorf(lhs, UnassignableOperand, "cannot assign to %s in a case of switch typeof(%s): in the case, %s is a copy of the matched type", lhs, key, key)
@@ -91,7 +94,7 @@ func (check *Checker) rewriteTypeof(pos syntax.Pos, init *syntax.SimpleStmt, tag
 				c.Cases = nil // the case types are not x
 				replaceExprs(reflect.ValueOf(c), func(e syntax.Expr) syntax.Expr {
 					if s, ok := e.(*syntax.SelectorExpr); ok && syntax.String(s) == key {
-						return syntax.NewName(s.Pos(), name)
+						return syntax.NewName(syntax.StartPos(s), name)
 					}
 					return nil
 				}, make(map[any]bool))
@@ -103,7 +106,7 @@ func (check *Checker) rewriteTypeof(pos syntax.Pos, init *syntax.SimpleStmt, tag
 	if union {
 		// Gloss's union switch narrows a variable.
 		switch {
-		case name == "" || name != ".typeof":
+		case !field:
 			*tag = arg
 		case *init != nil:
 			check.errorf(arg, InvalidTypeSwitch, "switch typeof(%s) with an init statement: switch on a variable instead", arg)
@@ -112,11 +115,11 @@ func (check *Checker) rewriteTypeof(pos syntax.Pos, init *syntax.SimpleStmt, tag
 			as := new(syntax.AssignStmt)
 			as.SetPos(pos)
 			as.Op = syntax.Def
-			as.Lhs = syntax.NewName(arg.Pos(), name)
+			as.Lhs = syntax.NewName(syntax.StartPos(arg), name)
 			as.Rhs = arg
 			*init = as
 			check.simpleStmt(as)
-			*tag = syntax.NewName(arg.Pos(), name)
+			*tag = syntax.NewName(syntax.StartPos(arg), name)
 		}
 		return true
 	}
@@ -132,7 +135,7 @@ func (check *Checker) rewriteTypeof(pos syntax.Pos, init *syntax.SimpleStmt, tag
 		guard.X = conv
 	}
 	if name != "" {
-		guard.Lhs = syntax.NewName(arg.Pos(), name)
+		guard.Lhs = syntax.NewName(syntax.StartPos(arg), name)
 	}
 	*tag = guard
 	if check.typeofs == nil {

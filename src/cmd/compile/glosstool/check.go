@@ -37,6 +37,7 @@ type pkgState struct {
 	dir   string
 	files map[string]string // path -> path, for the package's files
 	asts  map[string]*syntax.File
+	lines map[string][]string // path -> source lines, as checked
 	pkg   *types2.Package
 	info  *types2.Info
 	diags []diag
@@ -227,6 +228,10 @@ func (s *server) checkPackage(dir string) *pkgState {
 			continue
 		}
 		all = append(all, parsedFile{path, f})
+		if ps.lines == nil {
+			ps.lines = make(map[string][]string)
+		}
+		ps.lines[path] = strings.Split(text, "\n")
 		if !strings.HasSuffix(path, "_test.gl") && pkgName == "" {
 			pkgName = f.PkgName.Value
 		}
@@ -301,20 +306,49 @@ func (ps *pkgState) nameAt(path string, p position) *syntax.Name {
 	if f == nil {
 		return nil
 	}
-	var found *syntax.Name
+	// The checker adds names of its own at the positions of source text
+	// (the any(x) and the narrowed variable of switch typeof(x)): prefer a
+	// name that is the source text there and that has an object or type.
+	var found, fallback *syntax.Name
 	syntax.Inspect(f, func(n syntax.Node) bool {
 		if found != nil {
 			return false
 		}
-		if name, ok := n.(*syntax.Name); ok {
-			pos := name.Pos()
-			if int(pos.Line())-1 == p.Line && int(pos.Col())-1 <= p.Character && p.Character <= int(pos.Col())-1+len(name.Value) {
-				found = name
-			}
+		name, ok := n.(*syntax.Name)
+		if !ok {
+			return true
+		}
+		pos := name.Pos()
+		line, col := int(pos.Line())-1, int(pos.Col())-1
+		if line != p.Line || p.Character < col || p.Character > col+len(name.Value) {
+			return true
+		}
+		if !ps.isSourceText(path, line, col, name.Value) {
+			return true
+		}
+		if ps.objectOf(name) != nil {
+			found = name
+		} else if _, ok := ps.info.Types[name]; ok && fallback == nil {
+			fallback = name
+		} else if fallback == nil {
+			fallback = name
 		}
 		return true
 	})
+	if found == nil {
+		found = fallback
+	}
 	return found
+}
+
+// isSourceText reports whether text is at line, col of the file's source.
+func (ps *pkgState) isSourceText(path string, line, col int, text string) bool {
+	lines := ps.lines[path]
+	if line >= len(lines) {
+		return true // no source: trust the name
+	}
+	l := lines[line]
+	return col+len(text) <= len(l) && l[col:col+len(text)] == text
 }
 
 func (ps *pkgState) objectOf(n *syntax.Name) types2.Object {
@@ -329,6 +363,9 @@ func (ps *pkgState) objectOf(n *syntax.Name) types2.Object {
 
 func (s *server) hover(path string, p position) any {
 	ps := s.state(path)
+	if word := wordAt(ps.lines[path], p); word == "typeof" {
+		return markdown("```gloss\nswitch typeof(x) { case T: ... }\n```\n" + typeofDoc)
+	}
 	n := ps.nameAt(path, p)
 	if n == nil {
 		return nil
@@ -344,9 +381,32 @@ func (s *server) hover(path string, p position) any {
 	if text == "" {
 		return nil
 	}
-	return map[string]any{
-		"contents": map[string]any{"kind": "markdown", "value": "```gloss\n" + text + "\n```"},
+	return markdown("```gloss\n" + text + "\n```")
+}
+
+func markdown(value string) any {
+	return map[string]any{"contents": map[string]any{"kind": "markdown", "value": value}}
+}
+
+const typeofDoc = `Matches the type of x: a type parameter's value, a union, or an interface value. In each case, x (a variable or a field path such as s.state) has the case's type. On a type parameter limited to a list of types, the cases must cover the list (or have a default), and each instantiation keeps only its own case. Works as a statement and as a switch expression.`
+
+// wordAt returns the identifier at position p of lines.
+func wordAt(lines []string, p position) string {
+	if p.Line >= len(lines) {
+		return ""
 	}
+	l := lines[p.Line]
+	start, end := p.Character, p.Character
+	for start > 0 && start <= len(l) && isIdentRune(rune(l[start-1])) {
+		start--
+	}
+	for end < len(l) && isIdentRune(rune(l[end])) {
+		end++
+	}
+	if start > end || end > len(l) {
+		return ""
+	}
+	return l[start:end]
 }
 
 func (s *server) definition(path string, p position) any {
@@ -454,7 +514,7 @@ func (s *server) completion(path string, p position) any {
 			scope := obj.Imported().Scope()
 			for _, name := range scope.Names() {
 				if o := scope.Lookup(name); o != nil && o.Exported() {
-					add(name, objectKind(o), types2.ObjectString(o, qual))
+					add(glossName(o), objectKind(o), glossDetail(o, qual))
 				}
 			}
 			return items
@@ -476,7 +536,7 @@ func (s *server) completion(path string, p position) any {
 			return items
 		}
 		for _, o := range members(typ) {
-			add(o.Name(), objectKind(o), types2.ObjectString(o, qual))
+			add(glossName(o), objectKind(o), glossDetail(o, qual))
 		}
 		for _, m := range specMethods(typ, ps.pkg) {
 			add(m.name, kindMethod, m.String(qual))
@@ -614,3 +674,42 @@ func (s *server) symbols(path string) any {
 }
 
 func formatSource(src []byte) ([]byte, error) { return syntax.FormatGloss(src) }
+
+// glossName returns the name Gloss code writes for o. The Go naming bridge
+// stores a pub function, method, variable or constant capitalized
+// (pub fn println is Println) and finds it from the written name by
+// capitalizing its leading lowercase letters (types2.glossGoNames), so the
+// written name lowers the leading capitals: Println is println, EOF eof,
+// URLPath urlPath. Types and fields keep their names.
+func glossName(o types2.Object) string {
+	name := o.Name()
+	switch o := o.(type) {
+	case *types2.TypeName, *types2.PkgName:
+		return name
+	case *types2.Var:
+		if o.IsField() {
+			return name
+		}
+	}
+	r := 0
+	for r < len(name) && 'A' <= name[r] && name[r] <= 'Z' {
+		r++
+	}
+	switch {
+	case r == 0:
+		return name
+	case r > 1 && r < len(name) && 'a' <= name[r] && name[r] <= 'z':
+		r-- // URLPath: the last capital starts the next word
+	}
+	return strings.ToLower(name[:r]) + name[r:]
+}
+
+// glossDetail is the completion detail for o: its declaration, with the
+// name as Gloss writes it.
+func glossDetail(o types2.Object, qual types2.Qualifier) string {
+	d := types2.ObjectString(o, qual)
+	if g := glossName(o); g != o.Name() {
+		d = strings.Replace(d, o.Name(), g, 1)
+	}
+	return d
+}

@@ -132,7 +132,10 @@ type Checker struct {
 	exhaustive map[*syntax.SwitchStmt]bool
 	// typeofs holds the type switch guards that switches on typeof(x)
 	// were rewritten to (see gloss_typeof.go).
-	typeofs        map[*syntax.TypeSwitchGuard]*typeofInfo
+	typeofs map[*syntax.TypeSwitchGuard]*typeofInfo
+	// narrowedFrom maps the variables union switch cases narrow to the
+	// variables switched on (for the move check).
+	narrowedFrom   map[*Var]*Var
 	ifLets         []ifLetStmt                // Gloss: checked if let statements, for lowering
 	refs           map[*syntax.CallExpr]Type  // Gloss: Ref(v) calls and the type of v
 	zeros          map[*syntax.CallExpr]Type  // Gloss: T() of type parameters T
