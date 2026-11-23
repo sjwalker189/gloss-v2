@@ -160,8 +160,11 @@ func FormatGloss(src []byte) ([]byte, error) {
 			for j := line + 1; j < len(seen); j++ {
 				if seen[j] {
 					level = indent[j]
-					if firstTok[j] == _Case || firstTok[j] == _Default {
+					switch firstTok[j] {
+					case _Case, _Default:
 						level--
+					case _Rbrace, _Rparen, _Rbrack:
+						level++ // the last lines of a block
 					}
 					break
 				}

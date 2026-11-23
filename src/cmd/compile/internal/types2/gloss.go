@@ -71,6 +71,10 @@ func (check *Checker) needsExpected(e syntax.Expr) bool {
 			return check.needsExpected(c.ArgList[0])
 		}
 	}
+	if o, ok := syntax.Unparen(e).(*syntax.Operation); ok && o.Op == syntax.And && o.Y == nil {
+		// &v passes the expected type's base on to v.
+		return check.needsExpected(o.X)
+	}
 	if n, ok := syntax.Unparen(e).(*syntax.Name); ok && n.Value != "_" {
 		_, obj := check.lookupScope(n.Value)
 		return obj == nil

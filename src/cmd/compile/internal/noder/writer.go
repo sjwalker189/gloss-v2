@@ -2122,6 +2122,17 @@ func (w *writer) expr(expr syntax.Expr) {
 		w.rtype(iface)
 
 	case *syntax.Operation:
+		if expr.Y == nil && expr.Op == syntax.And {
+			if _, ok := syntax.Unparen(expr.X).(*syntax.CompositeLit); !ok && !w.p.typeAndValue(expr.X).Addressable() {
+				// Gloss: &e of a value that isn't addressable
+				// (&f(x), &T(...)) is new(e).
+				w.Code(exprNew)
+				w.pos(expr)
+				w.Bool(true)
+				w.expr(expr.X)
+				break
+			}
+		}
 		if expr.Y == nil {
 			w.Code(exprUnaryOp)
 			w.op(unOps[expr.Op])

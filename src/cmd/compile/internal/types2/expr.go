@@ -127,8 +127,18 @@ var op2str2 = [...]string{
 	syntax.Shl: "shift",
 }
 
-func (check *Checker) unary(x *operand, e *syntax.Operation) {
-	check.expr(nil, x, e.X)
+func (check *Checker) unary(x *operand, e *syntax.Operation, hint Type) {
+	var xhint Type
+	if e.Op == syntax.And && check.gloss() && hint != nil {
+		// Gloss: &{...} and &Variant take their type from the
+		// expected pointer type.
+		if p, ok := hint.Underlying().(*Pointer); ok {
+			xhint = p.base
+		}
+	}
+	check.rawExpr(nil, x, e.X, xhint, false)
+	check.exclude(x, 1<<novalue|1<<builtin|1<<typexpr)
+	check.singleValue(x)
 	if !x.isValid() {
 		return
 	}
@@ -139,7 +149,11 @@ func (check *Checker) unary(x *operand, e *syntax.Operation) {
 		// spec: "As an exception to the addressability
 		// requirement x may also be a composite literal."
 		// Gloss: so may a construction, such as &T(f: v) or &E.V(x).
-		if _, ok := syntax.Unparen(e.X).(*syntax.CompositeLit); !ok && x.mode() != variable && !check.variantExprs[syntax.Unparen(e.X)] && !check.isConstruct(syntax.Unparen(e.X)) {
+		// Gloss: and so may any other value (&f(x)), which &
+		// copies to a new variable, except an element of a map
+		// or string, which would look like it points into them.
+		_, isIndex := syntax.Unparen(e.X).(*syntax.IndexExpr)
+		if _, ok := syntax.Unparen(e.X).(*syntax.CompositeLit); !ok && x.mode() != variable && !check.variantExprs[syntax.Unparen(e.X)] && !check.isConstruct(syntax.Unparen(e.X)) && !(check.gloss() && x.mode() == value && !isIndex) {
 			check.errorf(x, UnaddressableOperand, invalidOp+"cannot take address of %s", x)
 			x.invalidate()
 			return
@@ -1353,7 +1367,7 @@ func (check *Checker) exprInternal(T *target, x *operand, e syntax.Expr, hint Ty
 				break
 			}
 
-			check.unary(x, e)
+			check.unary(x, e, hint)
 			if !x.isValid() {
 				goto Error
 			}
