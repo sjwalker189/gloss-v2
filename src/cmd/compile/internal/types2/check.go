@@ -144,14 +144,9 @@ type Checker struct {
 	// default values (see defaultArg)
 	defaultArgs    map[*syntax.Name]*Const
 	ifLets         []ifLetStmt                   // Gloss: checked if let statements, for lowering
-	refs           map[*syntax.CallExpr]Type     // Gloss: Ref(v) calls and the type of v
 	zeros          map[*syntax.CallExpr]Type     // Gloss: T() of type parameters T
-	refCopies      []refCopy                     // Gloss: f(Ref(x)) of local variables x
-	refArg         map[*syntax.CallExpr]bool     // Gloss: Ref(...) calls that are call arguments
-	refCalls       map[*syntax.CallExpr]Type     // Gloss: r.Get() and r.Set(v) calls and the type of *r
 	chanCalls      map[*syntax.CallExpr]chanCall // Gloss: ch.send(v), ch.receive() and ch.close() calls
 	calling        *syntax.CallExpr              // Gloss: the call whose function is being checked
-	refStars       map[*syntax.Operation]bool    // Gloss: *T receiver types written as Ref[T]
 	constructs     []construct                   // Gloss: constructions written as calls or tuples, for lowering
 	pubFields      bool                          // Gloss: declaring the type of a pub type declaration
 	variantFields  bool                          // Gloss: declaring the payload struct of an enum variant
@@ -173,7 +168,6 @@ type Checker struct {
 	exprNarrowings map[*Var]*exprNarrowing                // Gloss: variables narrowed in the right operand of x is T && ...
 	narrowVar      *Var                                   // variable switched on, narrowed in union cases
 	contextRefs    map[*syntax.Name]bool                  // names denoting the implicit context
-	specSelectors  map[*syntax.SelectorExpr]*specSelector // methods of instantiations
 	resultHint     Type                                   // expected result type of the call whose arguments are being checked
 	// inferring holds the signatures of the arrow functions whose results
 	// are being inferred from their first return statement. The value is
@@ -508,7 +502,6 @@ func (check *Checker) checkFiles(files []*syntax.File) {
 	check.initFiles(files)
 
 	if check.conf.Gloss {
-		check.refReceivers(files)
 		check.specializeMethods(files)
 	}
 
@@ -541,11 +534,6 @@ func (check *Checker) checkFiles(files []*syntax.File) {
 
 	print("== recordUntyped ==")
 	check.recordUntyped()
-
-	if check.conf.Gloss {
-		print("== moveCheck ==")
-		check.moveCheck(files)
-	}
 
 	if check.firstErr == nil {
 		// TODO(mdempsky): Ensure monomorph is safe when errors exist.

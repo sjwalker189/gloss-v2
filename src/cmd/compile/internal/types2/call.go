@@ -179,19 +179,6 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 	if call.Cast && check.nonNil() {
 		check.errorf(call.Pos(), InvalidConversion, "Gloss has no cast: write the conversion %s(x)", syntax.String(call.Fun))
 	}
-	if check.gloss() {
-		// Note the arguments that are Ref(...) calls (refCopyWarnings).
-		for _, a := range call.ArgList {
-			if ac, ok := syntax.Unparen(a).(*syntax.CallExpr); ok && len(ac.ArgList) == 1 {
-				if n, ok := ac.Fun.(*syntax.Name); ok && n.Value == "Ref" {
-					if check.refArg == nil {
-						check.refArg = make(map[*syntax.CallExpr]bool)
-					}
-					check.refArg[ac] = true
-				}
-			}
-		}
-	}
 	hint := check.callHint
 	check.callHint = nil
 	if check.isEchoCall(call) {
@@ -221,10 +208,6 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 		}
 		if set := check.overloadSetOf(call.Fun); set != nil {
 			return check.overloadCall(x, call, set)
-		}
-		if ok, targ := check.refFun(call.Fun); ok && (!call.Cast || targ == nil) {
-			// (cast(Ref[T]) r is a conversion of the Ref r.)
-			return check.refCall(x, call, targ, hint)
 		}
 	}
 
@@ -1080,14 +1063,6 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 	if obj == nil && check.gloss() && x.mode() != typexpr && check.extensionReceiver(x, e) {
 		// Gloss: a method of the prelude type for slices or maps
 		obj, index, indirect = lookupFieldOrMethod(x.typ(), false, check.pkg, sel, false)
-	}
-	if obj == nil && check.gloss() && x.mode() != typexpr && check.specializedSelector(x, e, sel) {
-		// Gloss: a method of an instantiation
-		return
-	}
-	if obj == nil && check.gloss() && check.refMethod(x, e) {
-		// Gloss: r.Get or r.Set of a Ref
-		return
 	}
 	if obj == nil && check.gloss() && check.chanMethod(x, e) {
 		// Gloss: ch.send, ch.receive or ch.close of a channel

@@ -153,6 +153,22 @@ func (check *Checker) unary(x *operand, e *syntax.Operation, hint Type) {
 		// copies to a new variable, except an element of a map
 		// or string, which would look like it points into them.
 		_, isIndex := syntax.Unparen(e.X).(*syntax.IndexExpr)
+		if check.gloss() && x.mode() == constant_ {
+			// Gloss: &0 and &int(0) box a constant too, of the
+			// expected pointer's base type or the constant's default
+			// type.
+			if isUntyped(x.typ()) {
+				target := xhint
+				if target == nil {
+					target = Default(x.typ())
+				}
+				check.assignment(x, target, "operand of &")
+				if !x.isValid() {
+					return
+				}
+			}
+			x.mode_ = value
+		}
 		if _, ok := syntax.Unparen(e.X).(*syntax.CompositeLit); !ok && x.mode() != variable && !check.variantExprs[syntax.Unparen(e.X)] && !check.isConstruct(syntax.Unparen(e.X)) && !(check.gloss() && x.mode() == value && !isIndex) {
 			check.errorf(x, UnaddressableOperand, invalidOp+"cannot take address of %s", x)
 			x.invalidate()

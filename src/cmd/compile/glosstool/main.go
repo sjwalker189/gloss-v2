@@ -43,6 +43,8 @@ func main() {
 		os.Exit(runIdiom(os.Args[2:]))
 	case "typeof":
 		os.Exit(runTypeof(os.Args[2:]))
+	case "v1":
+		os.Exit(runV1(os.Args[2:]))
 	case "lsp":
 		if err := runLSP(os.Stdin, os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, "glosstool lsp:", err)

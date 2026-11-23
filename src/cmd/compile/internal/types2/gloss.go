@@ -65,12 +65,6 @@ func (check *Checker) needsExpected(e syntax.Expr) bool {
 	if needsExpectedType(e) {
 		return true
 	}
-	if c, ok := syntax.Unparen(e).(*syntax.CallExpr); ok && len(c.ArgList) == 1 {
-		// Ref(v) passes the expected type on to v.
-		if ok, targ := check.refFun(c.Fun); ok && targ == nil {
-			return check.needsExpected(c.ArgList[0])
-		}
-	}
 	if o, ok := syntax.Unparen(e).(*syntax.Operation); ok && o.Op == syntax.And && o.Y == nil {
 		// &v passes the expected type's base on to v.
 		return check.needsExpected(o.X)

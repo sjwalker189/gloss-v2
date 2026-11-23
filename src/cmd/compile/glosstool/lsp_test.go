@@ -78,13 +78,13 @@ type Pending struct{}
 type Connected struct{}
 type Closed struct{}
 
-type Server[T any] move struct {
+type Server[T any] struct {
 	state T
 }
 
-fn (s Server[Pending]) connect() Server[Connected] { return Server[Connected](...s) }
+fn (s Server[T]) connect() Server[Connected] { return Server[Connected](...s) }
 
-fn (s Server[Connected]) stop() Server[Closed] { return Server[Closed](...s) }
+fn (s Server[T]) stop() Server[Closed] { return Server[Closed](...s) }
 
 type Op enum {
 	Add
@@ -104,7 +104,7 @@ type Phase = Idle | Ready
 
 type Job[T Phase] struct{ state T }
 
-fn (s Ref[Job[T]]) describe() string {
+fn (s *Job[T]) describe() string {
 	return switch typeof(s.state) {
 	case Idle: "idle"
 	case Ready: ` + "`" + `ready ${s.state.n}` + "`" + `
@@ -166,7 +166,7 @@ func TestLSP(t *testing.T) {
 
 	t.Run("hover", func(t *testing.T) {
 		res := c.call("textDocument/hover", map[string]any{"textDocument": doc, "position": at("srv.conn")})
-		if want := "fn (s Server[Pending]) connect() Server[Connected]"; !strings.Contains(string(res), want) {
+		if want := "connect() Server[Connected]"; !strings.Contains(string(res), want) {
 			t.Errorf("hover = %s, want %s", res, want)
 		}
 	})

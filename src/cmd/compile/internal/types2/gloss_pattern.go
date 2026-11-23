@@ -655,21 +655,17 @@ type patternSwitchStmt struct {
 	*patternSwitch
 }
 
-// refGetSubject returns r if the subject e of a pattern switch is r.get(),
-// for a Ref r, and every clause can match through the Ref instead of a
+// refGetSubject returns r if the subject e of a pattern switch is *r, for
+// a pointer r, and every clause can match through the Ref instead of a
 // copy of its value: its patterns are variant, tuple or literal patterns
 // (or _), and it has no guard. The switch then matches *r in place, which
 // saves copying the value. x, the subject's operand, becomes r's.
 func (check *Checker) refGetSubject(e syntax.Expr, x *operand, clauses []*syntax.CaseClause) syntax.Expr {
-	call, ok := syntax.Unparen(e).(*syntax.CallExpr)
-	if !ok || len(call.ArgList) != 0 || check.refCalls[call] == nil {
+	deref, ok := syntax.Unparen(e).(*syntax.Operation)
+	if !ok || deref.Op != syntax.Mul || deref.Y != nil {
 		return nil
 	}
-	sel, ok := call.Fun.(*syntax.SelectorExpr)
-	if !ok || sel.Sel.Value != "Get" {
-		return nil
-	}
-	rt := check.exprType(sel.X)
+	rt := check.exprType(deref.X)
 	if refBase(rt) == nil {
 		return nil
 	}
@@ -688,8 +684,8 @@ func (check *Checker) refGetSubject(e syntax.Expr, x *operand, clauses []*syntax
 	}
 	x.mode_ = variable
 	x.typ_ = rt
-	x.expr = sel.X
-	return sel.X
+	x.expr = deref.X
+	return deref.X
 }
 
 // switchWord is the keyword of the switch statement or expression n:

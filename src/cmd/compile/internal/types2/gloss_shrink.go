@@ -136,199 +136,11 @@ func (check *Checker) checkUniverse(e *syntax.Name, obj Object) bool {
 }
 
 // ----------------------------------------------------------------------------
-// Ref
-//
-// Gloss has no pointers. Shared, mutable state is a Ref[T], declared in
-// the prelude as an alias for *T, so a Ref costs what a pointer costs:
-//
-//	c := Ref(Counter{})  // new(Counter{}): a new shared Counter
-//	c.n += 1             // fields are selected through the Ref
-//	n := c.Get()         // *c: a copy of the Counter
-//	c.Set(Counter{})     // *c = Counter{}
-//	func (c Ref[Counter]) Inc() { c.n++ }  // a method of Ref[Counter]
+// Zero values of type parameters
 
-// refTypeName returns the prelude's type name Ref, or nil.
-func (check *Checker) refTypeName() *TypeName {
-	if check.prelude == nil {
-		return nil
-	}
-	tn, _ := check.prelude.scope.Lookup("Ref").(*TypeName)
-	return tn
-}
-
-// refFun reports whether fun, the function of a call, is Ref or Ref[T]
-// (the prelude's Ref). It returns the type argument T, if any.
-func (check *Checker) refFun(fun syntax.Expr) (ok bool, targ syntax.Expr) {
-	tn := check.refTypeName()
-	if tn == nil {
-		return false, nil
-	}
-	if ix, _ := fun.(*syntax.IndexExpr); ix != nil {
-		fun, targ = ix.X, ix.Index
-	}
-	n, _ := fun.(*syntax.Name)
-	if n == nil || n.Value != "Ref" {
-		return false, nil
-	}
-	return check.lookup(n.Value) == tn, targ
-}
-
-// refCall checks the call Ref(v) or Ref[T](v), which makes a new Ref
-// holding a copy of v. hint is the type expected by the context.
-func (check *Checker) refCall(x *operand, call *syntax.CallExpr, targ syntax.Expr, hint Type) exprKind {
-	if len(call.ArgList) != 1 || call.HasDots {
-		check.error(call, WrongArgCount, "Ref expects one argument")
-		check.use(call.ArgList...)
-		x.invalidate()
-		x.expr = call
-		return statement
-	}
-	var T Type
-	if targ != nil {
-		T = check.varType(targ)
-	} else if hint != nil {
-		if p, _ := Unalias(hint).(*Pointer); p != nil {
-			T = p.base
-		}
-	}
-	check.exprExpected(nil, x, call.ArgList[0], T)
-	if x.isValid() {
-		check.assignment(x, T, "argument to Ref")
-	}
-	if !x.isValid() {
-		x.expr = call
-		return statement
-	}
-	if T == nil {
-		T = x.typ()
-	}
-	if n, ok := syntax.Unparen(call.ArgList[0]).(*syntax.Name); ok && check.refArg[call] {
-		// f(Ref(x)) of a local x passes a copy: remember it, to warn if
-		// x is used afterwards (refCopyWarnings).
-		if _, obj := check.lookupScope(n.Value); obj != nil {
-			if v, ok := obj.(*Var); ok && v.parent != nil && v.parent != check.pkg.scope && v.parent != Universe {
-				check.refCopies = append(check.refCopies, refCopy{call, v})
-			}
-		}
-	}
-	if check.refs == nil {
-		check.refs = make(map[*syntax.CallExpr]Type)
-	}
-	check.refs[call] = T
-	x.mode_ = value
-	x.typ_ = NewPointer(T)
-	x.expr = call
-	return expression
-}
-
-// refMethod checks the selector r.Get or r.Set of a Ref r (or of a pointer
-// returned by Go code), and reports whether e is one.
-func (check *Checker) refMethod(x *operand, e *syntax.SelectorExpr) bool {
-	if x.mode() == typexpr {
-		return false
-	}
-	p, _ := Unalias(x.typ()).(*Pointer)
-	if p == nil {
-		return false
-	}
-	var sig *Signature
-	switch e.Sel.Value {
-	case "Get":
-		sig = NewSignatureType(nil, nil, nil, nil, NewTuple(NewParam(nopos, nil, "", p.base)), false)
-	case "Set":
-		sig = NewSignatureType(nil, nil, nil, NewTuple(NewParam(nopos, nil, "v", p.base)), nil, false)
-	default:
-		return false
-	}
-	call := check.calling
-	if call == nil || call.Fun != e {
-		check.errorf(e, InvalidCall, "%s must be called", ExprString(e))
-		x.invalidate()
-		return true
-	}
-	if check.refCalls == nil {
-		check.refCalls = make(map[*syntax.CallExpr]Type)
-	}
-	check.refCalls[call] = p.base
-	x.mode_ = value
-	x.typ_ = sig
-	x.expr = e
-	return true
-}
-
-// refReceivers rewrites the receiver types Ref[T] of the methods in files
-// to *T, before the methods are collected, so that they are methods of
-// *T (and Ref[T]) like methods with pointer receivers in Go.
-func (check *Checker) refReceivers(files []*syntax.File) {
-	for _, file := range files {
-		for _, d := range file.DeclList {
-			f, _ := d.(*syntax.FuncDecl)
-			if f == nil || f.Recv == nil {
-				continue
-			}
-			if op, _ := syntax.Unparen(f.Recv.Type).(*syntax.Operation); op != nil && op.Op == syntax.Mul && op.Y == nil {
-				continue // a pointer receiver, as in Go
-			}
-			ix, _ := syntax.Unparen(f.Recv.Type).(*syntax.IndexExpr)
-			if ix == nil {
-				continue
-			}
-			if n, _ := ix.X.(*syntax.Name); n == nil || n.Value != "Ref" || check.conf.GlossPrelude == "" || check.pkg.path == check.conf.GlossPrelude {
-				continue
-			}
-			star := new(syntax.Operation)
-			star.SetPos(f.Recv.Type.Pos())
-			star.Op = syntax.Mul
-			star.X = ix.Index
-			if check.refStars == nil {
-				check.refStars = make(map[*syntax.Operation]bool)
-			}
-			check.refStars[star] = true
-			f.Recv.Type = star
-		}
-	}
-}
-
-// lowerRefs lowers, in place (other lowerings may hold the calls),
-// Ref(v) to new(v), r.Get() to T(*r) (a conversion that changes nothing)
-// and r.Set(v) to Gloss_refSet(r, v).
-func (check *Checker) lowerRefs() {
-	for c, T := range check.refs {
-		l := &lowerer{check, c.Pos()}
-		arg := c.ArgList[0]
-		if t := arg.GetTypeInfo().Type; t != nil && !Identical(t, T) && isTyped(t) {
-			// Ref[T](v) of a v of another type assignable to T: new(T(v))
-			conv := &syntax.CallExpr{Fun: l.typeExpr(T), ArgList: []syntax.Expr{arg}}
-			conv.SetPos(arg.Pos())
-			check.recordTypeAndValue(conv, value, T, nil)
-			arg = conv
-		}
-		n := l.builtinCall("new", makeSig(NewPointer(T), T), NewPointer(T), false, arg)
-		c.Fun = n.Fun
-		c.ArgList[0] = arg
-	}
-	for c, T := range check.refCalls {
-		l := &lowerer{check, c.Pos()}
-		sel := c.Fun.(*syntax.SelectorExpr)
-		if sel.Sel.Value == "Get" {
-			deref := new(syntax.Operation)
-			deref.SetPos(c.Pos())
-			deref.Op = syntax.Mul
-			deref.X = sel.X
-			check.recordTypeAndValue(deref, variable, T, nil)
-			c.Fun = l.typeExpr(T)
-			c.ArgList = []syntax.Expr{deref}
-			continue
-		}
-		fn := check.preludeFunc("Gloss_refSet")
-		name := syntax.NewName(c.Pos(), fn.name)
-		check.recordUse(name, fn)
-		inst := check.instance(c.Pos(), fn.typ.(*Signature), []Type{T}, nil, check.context()).(*Signature)
-		check.recordInstance(name, []Type{T}, inst)
-		check.recordTypeAndValue(name, value, inst, nil)
-		c.Fun = name
-		c.ArgList = []syntax.Expr{sel.X, c.ArgList[0]}
-	}
+// lowerZeros lowers, in place, the zero values T() of type parameters T
+// to T(*new(T)).
+func (check *Checker) lowerZeros() {
 	for c, T := range check.zeros {
 		l := &lowerer{check, c.Pos()}
 		nw := l.builtinCall("new", makeSig(NewPointer(T), T), NewPointer(T), false, l.typeExpr(T))
@@ -340,8 +152,6 @@ func (check *Checker) lowerRefs() {
 		c.Fun = l.typeExpr(T)
 		c.ArgList = []syntax.Expr{deref}
 	}
-	check.refs = nil
-	check.refCalls = nil
 	check.zeros = nil
 }
 
@@ -492,45 +302,6 @@ func (check *Checker) sharedPlace(e syntax.Expr) bool {
 		}
 	}
 	return false
-}
-
-// A refCopy is a Ref(x) of a local variable x.
-type refCopy struct {
-	call *syntax.CallExpr
-	v    *Var
-}
-
-// refCopyWarnings warns about each f(Ref(x)) of a local x that is used
-// later in its function: the Ref holds a copy, so what f writes through
-// it doesn't change x (as Go's f(&x) would). Make the Ref first (r :=
-// Ref(T())), pass it, and use r instead of x.
-func (check *Checker) refCopyWarnings() {
-	if len(check.refCopies) == 0 || check.Uses == nil || check.conf.GlossWarn == nil {
-		check.refCopies = nil
-		return
-	}
-	vars := make(map[*Var][]syntax.Pos)
-	for _, c := range check.refCopies {
-		vars[c.v] = nil
-	}
-	for n, obj := range check.Uses {
-		if v, ok := obj.(*Var); ok {
-			if _, want := vars[v]; want {
-				vars[v] = append(vars[v], n.Pos())
-			}
-		}
-	}
-	for _, c := range check.refCopies {
-		end := syntax.EndPos(c.call)
-		for _, pos := range vars[c.v] {
-			if pos.Base() == end.Base() && (pos.Line() > end.Line() || pos.Line() == end.Line() && pos.Col() > end.Col()) {
-				check.glossWarn(c.call, "Ref(%s) passes a copy of %s, which is used afterwards: what the call writes through the Ref won't change %s (make the Ref first, r := Ref(...), pass r, and use r instead of %s)", c.v.name, c.v.name, c.v.name, c.v.name)
-				break
-			}
-		}
-	}
-	check.refCopies = nil
-	check.refArg = nil
 }
 
 // glossImportNames declares the names of the destructured import s
