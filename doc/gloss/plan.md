@@ -7,7 +7,10 @@ sections below are the original design.
 
 - **Compilers.** v1 is this fork of Go's toolchain. Once v1 is settled,
   the compiler is rewritten in Gloss itself (self-hosting). The Odin
-  rewrite is canceled.
+  rewrite is canceled. The Odin design's language changes (`void`,
+  64-bit `int`, no Go interop, const generics, foreign functions, unsafe
+  code, attributes, modules) carry over as the self-hosted compiler's
+  plan: the "Planned" notes in Gloss by Example.
 - **Standard library.** The smallest core: `fmt`, `strings`, `strconv`,
   `math`, `errors`, `io`, `os`, `testing` and what they are built on
   (doc/gloss/stdlib.md). Packages are added when the self-hosted
