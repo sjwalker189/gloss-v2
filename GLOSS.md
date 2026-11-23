@@ -107,15 +107,16 @@ fn handle(r Request) {
 	fetch(r)                      // sees the deadline
 }
 
-// Typestate: methods of instantiations and move types
-pub type File[S any] move struct{ fd int }
+// Typestate: states as types, methods per state
+pub type File[S Open | Closed] struct{ fd int }
 pub fn (f File[Closed]) open() Result[File[Open], error]
-pub fn (f Ref[File[Open]]) read(b []byte) Result[int, error]  // borrows f
-pub fn (f File[Open]) close() File[Closed]   // f is moved: using it again is an error
+pub fn (f *File[Open]) read(b []byte) Result[int, error]
+pub fn (f File[Open]) close() File[Closed]   // a closed File has no read
 
-// No pointers: shared, mutable state is a Ref; parameters are immutable
+// Pointers are Go's, but never nil; parameters are immutable
 type Counter struct{ n int }
-fn (c Ref[Counter]) inc() { c.n++ }      // a Ref receiver can change c
+fn (c *Counter) inc() { c.n++ }          // a pointer receiver can change c
+var next Option[*Counter]                // an absent pointer is explicit
 c := Ref(Counter())
 c.inc()
 ```
@@ -134,21 +135,21 @@ c.inc()
 | Casts | `cast(T) x`, `transmute(T) x` (same size, no pointers), `auto_cast x` |
 | Tuples | `(a, b)`, `t.0`, destructuring, `f(...t)`; multi-valued calls are tuples where a value is expected; `f(...xs)` and `append(xs, ...ys)` also spread slices, like Go's `xs...` |
 | Enums | unit `V`, tuple `V(T, U)` and struct `V(f T, g U)` variants, constructed `V(a, b)` or `V(f: a, g: b)`; generic enums; `T.V`, or `V` alone where the type is expected (including arguments and `==` operands; `.V` also works); recursive enums hold `Ref[T]`s (`Add(Ref(l), Ref(r))`); the zero value is the first variant (`None` for `Option`) |
-| `Ref[T]` | the only way to share mutable state: `Ref(v)` makes one holding a copy of `v` (its type from `v` or the context: `Ref({x: 1})`), `r.get()` copies the value out, `r.set(v)` replaces it, `r.f` selects (and assigns) a field, methods declared with a `Ref[T]` receiver can change it; refs are compared by identity. `&` makes a Ref to a place in shared storage, a package-level variable, a field of what a Ref refers to or an element of a slice (`&r.count`, `&xs[i]`), never to a local variable or parameter. `cast(Ref[U]) r` views the Ref `r` as a Ref of a type with the same underlying type (Go's `(*U)(p)`), which reaches its value when `T`'s own `get` or `set` method hides the Ref's: `(cast(Ref[string]) r).get()`. `Ref(x)` of a local copies it, so the compiler warns about `f(Ref(x))` when `x` is used afterwards (what `f` writes through the Ref doesn't reach `x`): make the Ref first, `r := Ref(T())`, and use `r`. `Ref[T]` is a prelude alias for Go's `*T`, so a Ref costs what a pointer costs, and pointers returned by Go packages are Refs. In the Odin compiler, `Ref[T]` and move types give way to Go's pointers, `*T` and `&x`, which are never nil; types holding a pointer have no zero value, and an absent one is `Option[*T]` (spec D24, D25; Gloss by Example's Pointers page) |
+| Pointers | Go's `*T`, `&x` (of any variable, field or element), `*p` and pointer receivers; `&T(...)` makes a new value (there is no `new`). A pointer is never nil in Gloss code: `nil` is not a pointer, an absent one is `Option[*T]`, and a type holding a pointer has no zero value, so `var x T` needs a value, a constructor must give pointer fields, `make([]*T, n)` must be empty (`make([]*T, 0, n)`), and a map of pointers is read with `Map(m).get(k)`. The standard library (`gloss/...`) is exempt: ported from Go, it still uses nil pointers, so a pointer it returns may be nil, and its types keep Go's zero values. `Ref[T]` is another name for `*T`, with `Ref(v)` (a new pointer to a copy of `v`), `r.get()` and `r.set(v)`, kept for code written before pointers came back |
 | Immutable parameters | parameters and receivers can't be assigned or changed in place (`p.x = 1`, `n++`), as in OCaml; local variables can. What a parameter refers to can change: the value of a Ref, and the elements of slices and maps. A method with a `Ref[T]` receiver can be called on a local variable of type `T` (it borrows it) but not on a parameter |
-| Shadowing `:=` | when no name on the left of `:=` is new, it declares new variables that shadow the old ones for the rest of the block, possibly of other types: `srv := srv.connect()` moves a typestate value to its next state; when some name is new, the others are assigned, as in Go |
+| Shadowing `:=` | when no name on the left of `:=` is new, it declares new variables that shadow the old ones for the rest of the block, possibly of other types: `srv := srv.connect()` steps a typestate value to its next state; when some name is new, the others are assigned, as in Go |
 | Patterns in `if` and `for` | `if pattern := x { ... } else ...`: the block runs if the enum, tuple or union value `x` matches the pattern (a pattern rather than plain names on the left of `:=`), with its bindings in scope; need not be exhaustive. `for pattern := x { ... }` loops while `x` matches |
 | Constants | `const`, as in Go, without `iota` |
 | `float` | the predeclared `float` is `float64` |
 | Type match | `switch typeof(x) { case T: ... }` matches the type of an interface value (replacing Go's `x.(type)`, which Gloss rejects; `glosstool typeof` rewrites it), a union, or a type parameter's value; in each case `x` (a variable or a field path like `s.state`) has the case's type. On a type parameter limited to a list of types the cases must cover it, statically: no interface or dispatch is involved in the Odin compiler. Works as a switch expression |
-| Union constraints | a union type used as a constraint is the set of its members: `type State = Pending \| Connected`; `type Server[T State] move struct { state T }` |
+| Union constraints | a union type used as a constraint is the set of its members: `type State = Pending \| Connected`; `type Server[T State] struct { state T }` |
 | Pattern switches | on enums, tuples and unions; `V(a, b)` binds payloads in order, `V(f: p)` by field name, bare `V` matches any payload; nested patterns, guards, exhaustiveness checking; a switch without `default` must be exhaustive, so one whose cases all return (or panic) ends a function like a `return` |
 | Switch expressions | `switch x { case p: v ... }` as an expression |
 | `?` | on `Result`/`Option` (any enum with `Ok`/`Err` or `Some`/`None`) and on `error` values; works in functions returning `Result`, `Option` or `(..., error)` |
 | Unions | `A \| B \| nil`; implicit membership and widening; `x is T`; `u == nil`; narrowing in switches, `if` and `&&` chains; `[T A \| B]` is still a Go type-set constraint |
 | Collection methods | `map`, `filter`, `reduce`, `find`, `any`, `all`, `groupBy`, ... on Lists and Maps; `xs.iter()` gives a lazy `Seq` whose `filter`/`map`/`take`/`reduce`/`collect` chains run as one loop without allocating. Calls with arrow-function literals are expanded by the compiler into loops (and lazy chains into a single loop), so they compile like hand-written loops |
 | Implicit context | `context`: deadline, done channel, logger, values; stored in the goroutine; inherited by new goroutines |
-| Typestate | methods of instantiations (`fn (f File[Open]) ...`), `move struct` types with use-after-move checking |
+| Typestate | states as types: methods of instantiations (`fn (f File[Open]) ...`), states carrying data, `switch typeof`. There are no move types (`move struct` is an error), so nothing stops a program using an old state after a transition |
 | Template literals | `` `hello ${name}, ${n + 1}` ``: backtick strings interpolate `${expr}` (strings as they are, other values as `fmt.Sprint` formats them); `\${` is a literal `${`; without `${` they are Go raw strings |
 | `echo` | `echo x` (or `echo(x)`) prints `file:line` and `x` in Gloss syntax (`inspect(x)`) to standard error and evaluates to `x`; the compiler warns about each one |
 | `todo` | `todo` and `todo("message")`: an expression of any (expected) type, or a statement ending a function, that panics if evaluated; the compiler warns about each one |
@@ -167,7 +168,8 @@ layer between Gloss and Go):
 
 | Removed | Instead |
 |---|---|
-| Pointer types `*T`, `&x` of a variable, `*p`, `new` | `Ref[T]`, `Ref(v)`, `r.get()`, `r.set(v)`; `&r.f` and `&xs[i]` make Refs into shared storage |
+| `new` | `&T(...)` |
+| `nil` as a pointer | `Option[*T]`; pointers are never nil |
 | Changing parameters and receivers | a local copy, a new value returned, or a `Ref` |
 | `iota` | enums |
 | `goto`, `fallthrough` | labeled `break`/`continue`, several values in one `case` |
@@ -177,8 +179,8 @@ layer between Gloss and Go):
 | `func` | `fn` |
 | Capitalized names for exporting | `pub` |
 
-Test functions are `pub fn testName(t Ref[testing.T])` (or
-`Ref[testing.B]`, ...). This is the first step of the smaller Gloss
+Test functions are `pub fn testName(t *testing.T)` (or
+`*testing.B`, ...). This is the first step of the smaller Gloss
 explored on the `shrink` branch: Gloss still imports Go packages, as a
 bridge until it has its own standard library. The `gleam-syntax` branch
 added Gleam-style construction and pipelines; the `tour-syntax` branch
@@ -203,7 +205,7 @@ it exists, and Go's otherwise; `import "golang/P"` always imports Go's.
 - `gloss fmt` formats Gloss files (`go tool glosstool fmt` reads standard
   input): it normalizes indentation and white space, keeping all tokens,
   comments and line breaks.
-- `gloss lsp` is a language server: diagnostics (parse, type and move
+- `gloss lsp` is a language server: diagnostics (parse and type
   errors), hover, go to definition (also into Go and the standard
   library), completion (scope, fields, methods, package members, enum
   variants), document symbols, formatting, and code actions: add the
