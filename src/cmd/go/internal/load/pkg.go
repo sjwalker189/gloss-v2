@@ -270,6 +270,9 @@ func (e *NoGoError) Error() string {
 		// to appear at the end of error message.
 		return "no non-test Go files in " + e.Package.Dir
 	}
+	if cfg.Gloss {
+		return "no Gloss files in " + e.Package.Dir
+	}
 	return "no Go files in " + e.Package.Dir
 }
 
@@ -1295,7 +1298,7 @@ var (
 // goModPath returns the module path in the go.mod in dir, if any.
 func goModPath(dir string) (path string) {
 	return goModPathCache.Do(dir, func() string {
-		data, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+		data, err := os.ReadFile(cfg.ModFileIn(dir))
 		if err != nil {
 			return ""
 		}
@@ -2230,7 +2233,7 @@ func resolveEmbed(pkgdir string, patterns []string) (files []string, pmap map[st
 			// Check that directories along path do not begin a new module
 			// (do not contain a go.mod).
 			for dir := file; len(dir) > len(pkgdir)+1 && !dirOK[dir]; dir = filepath.Dir(dir) {
-				if _, err := fsys.Stat(filepath.Join(dir, "go.mod")); err == nil {
+				if cfg.HasModFile(dir) {
 					return nil, nil, fmt.Errorf("cannot embed %s %s: in different module", what, rel)
 				}
 				if dir != file {
@@ -2304,7 +2307,7 @@ func resolveEmbed(pkgdir string, patterns []string) (files []string, pmap map[st
 						return nil
 					}
 					if d.IsDir() {
-						if _, err := fsys.Stat(filepath.Join(path, "go.mod")); err == nil {
+						if cfg.HasModFile(path) {
 							return filepath.SkipDir
 						}
 						return nil

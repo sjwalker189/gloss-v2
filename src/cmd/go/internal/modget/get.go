@@ -2132,7 +2132,7 @@ func loadWorkspace(workFilePath string) *workspace {
 
 	w := &workspace{modules: make(map[string]string)}
 	for _, modRoot := range modRoots {
-		modFile := filepath.Join(modRoot, "go.mod")
+		modFile := cfg.ModFileIn(modRoot)
 		_, f, err := modload.ReadModFile(modFile, nil)
 		if err != nil {
 			continue // Error will be reported in the final load of the workspace.

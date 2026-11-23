@@ -14,11 +14,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"golang.org/x/mod/module"
 
+	"cmd/go/internal/cfg"
 	"golang.org/x/mod/modfile"
 )
 
@@ -250,7 +250,7 @@ func flagEditworkDropGodebug(arg string) {
 // flagEditworkUse implements the -use flag.
 func flagEditworkUse(arg string) {
 	workedits = append(workedits, func(f *modfile.WorkFile) {
-		_, mf, err := modload.ReadModFile(filepath.Join(arg, "go.mod"), nil)
+		_, mf, err := modload.ReadModFile(cfg.ModFileIn(arg), nil)
 		modulePath := ""
 		if err == nil {
 			modulePath = mf.Module.Mod.Path

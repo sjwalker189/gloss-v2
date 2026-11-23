@@ -60,7 +60,12 @@ func goroot() string {
 
 // goList runs the gloss command's list subcommand in dir.
 func goList(dir string, args ...string) (string, error) {
-	cmd := exec.Command(filepath.Join(goroot(), "bin", "go"), append([]string{"list"}, args...)...)
+	// Run as gloss, so that modules are found by their gloss.mod.
+	bin := filepath.Join(goroot(), "bin", "gloss")
+	if _, err := os.Stat(bin); err != nil {
+		bin = filepath.Join(goroot(), "bin", "go")
+	}
+	cmd := exec.Command(bin, append([]string{"list"}, args...)...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GOROOT="+goroot())
 	var out, errb bytes.Buffer

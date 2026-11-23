@@ -194,6 +194,9 @@ it exists, and Go's otherwise; `import "golang/P"` always imports Go's.
 
 ### Tools
 
+- Modules: `gloss mod init` writes `gloss.mod` (in `go.mod`'s format), and
+  the command finds a module by its `gloss.mod`, or by a `go.mod` where there
+  is none; the checksum file is `gloss.sum`.
 - `gloss fmt` formats Gloss files (`go tool glosstool fmt` reads standard
   input): it normalizes indentation and white space, keeping all tokens,
   comments and line breaks.
@@ -288,7 +291,12 @@ unset GOROOT                                   # see below
 GOROOT_BOOTSTRAP=/path/to/go1.27 ./make.bash   # builds bin/go and bin/gloss
 ```
 
-`bin/gloss` is the same binary as `bin/go`.
+`bin/gloss` is the same binary as `bin/go`. Run as `gloss`, it speaks of
+Gloss (`gloss:` messages, "no Gloss files") and uses `gloss.mod`; run as
+`go`, it is Go's command, which `make.bash` and Go's own tests need.
+
+`misc/gloss/gloss-wrapper.sh` runs the toolchain from anywhere: symlink it
+onto your `PATH` as `gloss`. It pins `GOROOT` to this tree (see below).
 
 **Always point `GOROOT` at this tree** when using the built toolchain.
 Version managers such as mise export `GOROOT` for the system Go, and the

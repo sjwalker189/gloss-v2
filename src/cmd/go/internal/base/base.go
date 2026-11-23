@@ -93,8 +93,11 @@ func (c *Command) LongName() string {
 	if i := strings.Index(name, " ["); i >= 0 {
 		name = name[:i]
 	}
-	if name == "go" {
+	if name == "go" || name == "gloss" {
 		return ""
+	}
+	if rest, ok := strings.CutPrefix(name, "gloss "); ok {
+		return rest // Gloss: the command runs as gloss
 	}
 	return strings.TrimPrefix(name, "go ")
 }

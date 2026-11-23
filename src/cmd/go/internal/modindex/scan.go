@@ -6,6 +6,7 @@ package modindex
 
 import (
 	"cmd/go/internal/base"
+	"cmd/go/internal/cfg"
 	"cmd/go/internal/fsys"
 	"cmd/go/internal/str"
 	"encoding/json"
@@ -30,7 +31,7 @@ func moduleWalkErr(root string, path string, d fs.DirEntry, err error) error {
 	}
 	// stop at module boundaries
 	if d.IsDir() && path != root {
-		if info, err := fsys.Stat(filepath.Join(path, "go.mod")); err == nil && !info.IsDir() {
+		if cfg.HasModFile(path) {
 			return filepath.SkipDir
 		}
 	}

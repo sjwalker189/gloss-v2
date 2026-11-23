@@ -99,6 +99,9 @@ var counterErrorsGOPATHEntryRelative = counter.New("go/errors:gopath-entry-relat
 
 func main() {
 	log.SetFlags(0)
+	if cfg.Gloss {
+		glossNames()
+	}
 	telemetry.MaybeChild() // Run in child mode if this is the telemetry sidecar child process.
 	cmdIsGoTelemetryOff := cmdIsGoTelemetryOff()
 	if !cmdIsGoTelemetryOff {
@@ -206,7 +209,7 @@ func main() {
 			cmdName = args[0]
 		}
 		counter.Inc("go/subcommand:unknown")
-		fmt.Fprintf(os.Stderr, "go %s: unknown command\nRun 'go help%s' for usage.\n", cmdName, helpArg)
+		fmt.Fprintf(os.Stderr, "%s %s: unknown command\nRun '%s help%s' for usage.\n", cfg.ToolName(), cmdName, cfg.ToolName(), helpArg)
 		base.SetExitStatus(2)
 		base.Exit()
 	}

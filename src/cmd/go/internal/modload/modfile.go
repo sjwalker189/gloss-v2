@@ -792,7 +792,7 @@ func rawGoModData(ld *Loader, m module.Version) (name string, data []byte, err e
 				dir = filepath.Join(replaceRelativeTo(ld), dir)
 			}
 		}
-		name = filepath.Join(dir, "go.mod")
+		name = cfg.ModFileIn(dir)
 		if fsys.Replaced(name) {
 			// Don't lock go.mod if it's part of the overlay.
 			// On Plan 9, locking requires chmod, and we don't want to modify any file

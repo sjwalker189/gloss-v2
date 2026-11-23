@@ -580,8 +580,8 @@ func Init(ld *Loader) {
 	list := filepath.SplitList(cfg.BuildContext.GOPATH)
 	if len(list) > 0 && list[0] != "" {
 		gopath = list[0]
-		if _, err := fsys.Stat(filepath.Join(gopath, "go.mod")); err == nil {
-			fmt.Fprintf(os.Stderr, "go: warning: ignoring go.mod in $GOPATH %v\n", gopath)
+		if cfg.HasModFile(gopath) {
+			fmt.Fprintf(os.Stderr, "go: warning: ignoring %s in $GOPATH %v\n", filepath.Base(cfg.ModFileIn(gopath)), gopath)
 			if ld.RootMode == NeedRoot {
 				base.Fatal(NewNoMainModulesError(ld))
 			}
@@ -646,7 +646,7 @@ func FindGoMod(wd string) string {
 		// when it happens. See golang.org/issue/26708.
 		return ""
 	}
-	return filepath.Join(modRoot, "go.mod")
+	return cfg.ModFileIn(modRoot)
 }
 
 // Enabled reports whether modules are (or must be) enabled.
@@ -734,7 +734,7 @@ func modFilePath(modRoot string) string {
 	if cfg.ModFile != "" {
 		return cfg.ModFile
 	}
-	return filepath.Join(modRoot, "go.mod")
+	return cfg.ModFileIn(modRoot)
 }
 
 func die(ld *Loader) {
@@ -905,7 +905,7 @@ func UpdateWorkFile(wf *modfile.WorkFile) {
 	// Clean up and annotate directories.
 	// TODO(matloob): update x/mod to actually add module paths.
 	for moddir, absmodroot := range missingModulePaths {
-		_, f, err := ReadModFile(filepath.Join(absmodroot, "go.mod"), nil)
+		_, f, err := ReadModFile(cfg.ModFileIn(absmodroot), nil)
 		if err != nil {
 			continue // Error will be reported if modules are loaded.
 		}
@@ -1205,9 +1205,9 @@ func CreateModFile(ld *Loader, ctx context.Context, modPath string) {
 	checkModulePath(modPath)
 
 	if cfg.ModFile != "" {
-		fmt.Fprintf(os.Stderr, "go: creating new go.mod (using -modfile path %s): module %s\n", base.ShortPath(modFilePath), modPath)
+		fmt.Fprintf(os.Stderr, "%s: creating new %s (using -modfile path %s): module %s\n", cfg.ToolName(), filepath.Base(cfg.ModFileIn(modRoot)), base.ShortPath(modFilePath), modPath)
 	} else {
-		fmt.Fprintf(os.Stderr, "go: creating new go.mod: module %s\n", modPath)
+		fmt.Fprintf(os.Stderr, "%s: creating new %s: module %s\n", cfg.ToolName(), filepath.Base(modFilePath), modPath)
 	}
 	modFile := new(modfile.File)
 	modFile.AddModuleStmt(modPath)
@@ -1720,7 +1720,7 @@ func findModuleRoot(dir string) (roots string) {
 
 	// Look for enclosing go.mod.
 	for {
-		if fi, err := fsys.Stat(filepath.Join(dir, "go.mod")); err == nil && !fi.IsDir() {
+		if cfg.HasModFile(dir) {
 			return dir
 		}
 		d := filepath.Dir(dir)

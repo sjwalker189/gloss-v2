@@ -436,7 +436,7 @@ func matchPotentialSourceFile(dir string, info fs.DirEntry, goVersion string) bo
 	if gloss.IsTestFile(info.Name()) {
 		return false
 	}
-	if info.Name() == "go.mod" || info.Name() == "go.sum" {
+	if cfg.IsModFileName(info.Name()) {
 		if gover.Compare(goVersion, "1.17") >= 0 {
 			// As of Go 1.17, we strip go.mod and go.sum files from dependency modules.
 			// Otherwise, 'go' commands invoked within the vendor subtree may misidentify

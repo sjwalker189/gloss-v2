@@ -387,7 +387,7 @@ func (m *Match) MatchDirs(modRoots []string) {
 
 		if !top && cfg.ModulesEnabled {
 			// Ignore other modules found in subdirectories.
-			if info, err := fsys.Stat(filepath.Join(path, "go.mod")); err == nil && !info.IsDir() {
+			if cfg.HasModFile(path) {
 				return filepath.SkipDir
 			}
 		}
@@ -596,7 +596,7 @@ func parseIgnorePatterns(modRoot string) *IgnorePatterns {
 	if modRoot == "" {
 		return nil
 	}
-	data, err := os.ReadFile(filepath.Join(modRoot, "go.mod"))
+	data, err := os.ReadFile(cfg.ModFileIn(modRoot))
 	if err != nil {
 		return nil
 	}

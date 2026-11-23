@@ -20,6 +20,7 @@ import (
 	"cmd/go/internal/str"
 	"cmd/go/internal/toolchain"
 
+	"cmd/go/internal/cfg"
 	"golang.org/x/mod/modfile"
 )
 
@@ -106,7 +107,7 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 	lookDir := func(dir string) {
 		absDir, dir := pathRel(workDir, dir)
 
-		file := filepath.Join(absDir, "go.mod")
+		file := cfg.ModFileIn(absDir)
 		fi, err := fsys.Stat(file)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -216,7 +217,7 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 		} else {
 			abs = filepath.Join(workDir, use.Path)
 		}
-		_, mf, err := modload.ReadModFile(filepath.Join(abs, "go.mod"), nil)
+		_, mf, err := modload.ReadModFile(cfg.ModFileIn(abs), nil)
 		if err != nil {
 			sw.Error(err)
 			continue

@@ -131,7 +131,7 @@ func matchPackages(ld *Loader, ctx context.Context, m *search.Match, tags map[st
 			}
 			// Stop at module boundaries.
 			if (prune&pruneGoMod != 0) && pkgDir != root {
-				if info, err := os.Stat(filepath.Join(pkgDir, "go.mod")); err == nil && !info.IsDir() {
+				if cfg.HasModFile(pkgDir) {
 					return filepath.SkipDir
 				}
 			}
