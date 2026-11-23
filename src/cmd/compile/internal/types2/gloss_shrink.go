@@ -175,17 +175,17 @@ func (check *Checker) immutableParam(x syntax.Expr) *Var {
 			}
 			return nil
 		case *syntax.SelectorExpr:
-			if !isStructValue(e.X) {
-				return nil // a field selected through a Ref, or a qualified name
+			if !check.isStructValue(e.X) {
+				return nil // a field selected through a pointer, or a qualified name
 			}
 			x = e.X
 		case *syntax.IndexExpr:
-			t := e.X.GetTypeInfo().Type
+			t := check.recordedType(e.X)
 			if t == nil {
 				return nil
 			}
 			if _, ok := t.Underlying().(*Array); !ok {
-				return nil // an element of a slice, map or array through a Ref
+				return nil // an element of a slice or map, or of an array through a pointer
 			}
 			x = e.X
 		default:
@@ -195,14 +195,29 @@ func (check *Checker) immutableParam(x syntax.Expr) *Var {
 }
 
 // isStructValue reports whether x, the operand of a field selector, is a
-// struct value (rather than a Ref to a struct, or a package).
-func isStructValue(x syntax.Expr) bool {
-	t := x.GetTypeInfo().Type
+// struct value (rather than a pointer to a struct, or a package).
+func (check *Checker) isStructValue(x syntax.Expr) bool {
+	t := check.recordedType(x)
 	if t == nil {
 		return false
 	}
 	_, ok := t.Underlying().(*Struct)
 	return ok
+}
+
+// recordedType returns the type recorded for the checked expression e, or
+// nil. The compiler stores types in the syntax (StoreTypesInSyntax); other
+// clients, such as glosstool's language server, get them in Info.Types.
+func (check *Checker) recordedType(e syntax.Expr) Type {
+	if check.Types != nil {
+		if tv, ok := check.Types[e]; ok && tv.Type != nil {
+			return tv.Type
+		}
+	}
+	if t, ok := e.GetTypeInfo().Type.(Type); ok {
+		return t
+	}
+	return nil
 }
 
 // checkMutable reports an error if changing x would change a parameter,
