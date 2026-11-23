@@ -203,7 +203,9 @@ it exists, and Go's otherwise; `import "golang/P"` always imports Go's.
 - `gloss lsp` is a language server: diagnostics (parse, type and move
   errors), hover, go to definition (also into Go and the standard
   library), completion (scope, fields, methods, package members, enum
-  variants), document symbols and formatting.
+  variants), document symbols, formatting, and code actions: add the
+  missing cases of a switch, remove an unused import, import a standard
+  package for an undefined name, and organize imports.
 - `editor/tree-sitter-gloss` is a tree-sitter grammar (Go's, extended)
   with highlight, local, indent and fold queries.
 - Debugging: Delve works on Gloss binaries (they are Go binaries; build

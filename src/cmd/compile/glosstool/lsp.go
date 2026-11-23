@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -156,6 +157,16 @@ func (s *server) notify(method string, params any) {
 }
 
 func (s *server) handle(msg *message) {
+	// A bug in one request must not stop the server: answer it with an
+	// error and carry on.
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(os.Stderr, "gloss lsp: %s: panic: %v\n%s", msg.Method, r, debug.Stack())
+			if msg.ID != nil {
+				s.send(&message{ID: msg.ID, Error: &rpcError{Code: -32603, Message: fmt.Sprintf("internal error: %v", r)}})
+			}
+		}
+	}()
 	switch msg.Method {
 	case "initialize":
 		s.reply(msg.ID, map[string]any{
@@ -165,6 +176,9 @@ func (s *server) handle(msg *message) {
 				"definitionProvider":         true,
 				"documentFormattingProvider": true,
 				"documentSymbolProvider":     true,
+				"codeActionProvider": map[string]any{
+					"codeActionKinds": []string{"quickfix", "source.organizeImports"},
+				},
 				"completionProvider": map[string]any{
 					"triggerCharacters": []string{"."},
 				},
@@ -235,6 +249,8 @@ func (s *server) handle(msg *message) {
 		}
 		json.Unmarshal(msg.Params, &p)
 		s.reply(msg.ID, s.format(uriToPath(p.TextDocument.URI)))
+	case "textDocument/codeAction":
+		s.reply(msg.ID, s.codeAction(msg.Params))
 	case "textDocument/documentSymbol":
 		var p struct {
 			TextDocument struct {
