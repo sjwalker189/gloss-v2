@@ -35,6 +35,15 @@
   (type_spec
     name: (type_identifier) @local.definition.type))
 
+(struct_declaration
+  name: (type_identifier) @local.definition.type)
+
+(enum_declaration
+  name: (type_identifier) @local.definition.type)
+
+(interface_declaration
+  name: (type_identifier) @local.definition.type)
+
 ; reference
 (identifier) @local.reference
 

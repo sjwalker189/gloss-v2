@@ -3,7 +3,7 @@
  * @license MIT
  *
  * Gloss is Go with sum types, tuples, unions, arrow functions, pattern
- * matching, typestate and an implicit context (see GLOSS.md in the
+ * matching and an implicit context (see GLOSS.md in the
  * repository). This grammar extends the Go grammar of tree-sitter-go
  * (go.js, MIT, see LICENSE-tree-sitter-go) with the Gloss constructs.
  */
@@ -92,7 +92,103 @@ module.exports = grammar(Go, {
       optional(choice($._top_level_declaration, $._declaration)),
     ),
 
-    _top_level_declaration: ($, original) => choice(original, $.overload_declaration),
+    // Types are declared keyword first, with their methods in their
+    // braces: struct T { ... }; fn (r T) m() is gone.
+    _top_level_declaration: $ => choice(
+      $.package_clause,
+      $.function_declaration,
+      $.import_declaration,
+      $.overload_declaration,
+      $.struct_declaration,
+      $.enum_declaration,
+      $.interface_declaration,
+    ),
+
+    // import "fmt" as format, import "fmt" as { printf, println }
+    import_spec: $ => seq(
+      field('path', $._string_literal),
+      optional(seq(
+        'as',
+        field('name', choice($.blank_identifier, $._package_identifier, $.import_names)),
+      )),
+    ),
+
+    import_names: $ => seq(
+      '{',
+      commaSep1($.identifier),
+      optional(','),
+      '}',
+    ),
+
+    // pub struct Counter[T any] { n int; pub mut fn inc() { self.n++ } }
+    struct_declaration: $ => seq(
+      optional('pub'),
+      'struct',
+      field('name', alias($.identifier, $.type_identifier)),
+      field('type_parameters', optional($.type_parameter_list)),
+      field('body', $.struct_body),
+    ),
+
+    struct_body: $ => seq(
+      '{',
+      optional(seq(
+        $._struct_member,
+        repeat(seq(terminator, $._struct_member)),
+        optional(terminator),
+      )),
+      '}',
+    ),
+
+    _struct_member: $ => choice($.field_declaration, $.method_declaration),
+
+    // enum Shape { Circle(r float); Empty; fn area() float { ... } }
+    enum_declaration: $ => seq(
+      optional('pub'),
+      'enum',
+      field('name', alias($.identifier, $.type_identifier)),
+      field('type_parameters', optional($.type_parameter_list)),
+      field('body', $.enum_body),
+    ),
+
+    enum_body: $ => seq(
+      '{',
+      optional(seq(
+        choice($.variant, $.method_declaration),
+        repeat(seq(terminator, choice($.variant, $.method_declaration))),
+        optional(terminator),
+      )),
+      '}',
+    ),
+
+    // interface Reader { read(p []byte) Result[int, error] }
+    interface_declaration: $ => seq(
+      optional('pub'),
+      'interface',
+      field('name', alias($.identifier, $.type_identifier)),
+      field('type_parameters', optional($.type_parameter_list)),
+      field('body', $.interface_body),
+    ),
+
+    interface_body: $ => seq(
+      '{',
+      optional(seq(
+        $._interface_elem,
+        repeat(seq(terminator, $._interface_elem)),
+        optional(terminator),
+      )),
+      '}',
+    ),
+
+    // type Celsius float { fn fahrenheit() float { ... } }
+    method_block: $ => seq(
+      '{',
+      optional(seq(
+        $.method_declaration,
+        repeat(seq(terminator, $.method_declaration)),
+        optional(terminator),
+      )),
+      '}',
+    ),
 
     // pub const (...), pub type T ..., pub var x = 1
     const_declaration: ($, original) => seq(optional('pub'), original),
@@ -112,13 +208,13 @@ module.exports = grammar(Go, {
       '}',
     ),
 
-    // type File[S any] move struct { ... }
-    type_spec: $ => seq(
+    // type Celsius float { methods }
+    type_spec: $ => prec.right(seq(
       field('name', alias($.identifier, $.type_identifier)),
       field('type_parameters', optional($.type_parameter_list)),
-      optional(field('move', 'move')),
       field('type', $._type),
-    ),
+      optional(field('methods', $.method_block)),
+    )),
 
     _type: ($, original) => choice(original, $.union_type),
 
@@ -158,11 +254,11 @@ module.exports = grammar(Go, {
       )),
     ),
 
-    // pub fn (s Slice[T]) map[U any](f fn(T) U) Slice[U]
+    // In a type's braces: pub mut fn push(x T), fn map[U any](f fn(T) U) Seq[U]
     method_declaration: $ => prec.right(1, seq(
       optional('pub'),
+      optional('mut'),
       'fn',
-      field('receiver', $.parameter_list),
       field('name', alias(reserved('properties', $.identifier), $.field_identifier)),
       field('type_parameters', optional($.type_parameter_list)),
       field('parameters', $.parameter_list),
@@ -327,7 +423,14 @@ module.exports = grammar(Go, {
       seq('defer', field('body', $._expression)),
     ),
 
-    _statement: ($, original) => choice(original, $.yield_statement),
+    // yield v; struct T {...} in a function
+    _statement: ($, original) => choice(
+      original,
+      $.yield_statement,
+      $.struct_declaration,
+      $.enum_declaration,
+      $.interface_declaration,
+    ),
 
     // yield v, yield k, v
     yield_statement: $ => seq('yield', field('value', $.expression_list)),
@@ -382,10 +485,10 @@ module.exports = grammar(Go, {
       field('operand', $._expression),
     )),
 
-    // todo, todo("message")
+    // todo, todo "message"
     todo_expression: $ => prec.right(seq(
       'todo',
-      optional(seq('(', field('message', $._expression), ')')),
+      optional(field('message', $._string_literal)),
     )),
 
     // x => x * 2, (a, b int) => { ... }

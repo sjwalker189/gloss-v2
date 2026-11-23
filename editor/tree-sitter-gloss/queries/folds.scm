@@ -24,6 +24,10 @@
 ; Gloss
 [
   (enum_type)
+  (struct_declaration)
+  (enum_declaration)
+  (interface_declaration)
+  (method_block)
   (switch_expression)
   (overload_declaration)
 ] @fold

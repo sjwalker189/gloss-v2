@@ -53,6 +53,10 @@
 ; Gloss
 [
   (enum_type)
+  (struct_body)
+  (enum_body)
+  (interface_body)
+  (method_block)
   (switch_expression)
   (expression_arm)
   (default_arm)
@@ -62,6 +66,18 @@
 ] @indent.begin
 
 (enum_type
+  "}" @indent.branch)
+
+(struct_body
+  "}" @indent.branch)
+
+(enum_body
+  "}" @indent.branch)
+
+(interface_body
+  "}" @indent.branch)
+
+(method_block
   "}" @indent.branch)
 
 (switch_expression

@@ -266,10 +266,27 @@
 ; ---------------------------------------------------------------------------
 ; Gloss
 
+"enum" @keyword.type
+
 [
-  "enum"
-  "move"
-] @keyword.type
+  "mut"
+  "as"
+] @keyword
+
+((identifier) @variable.builtin
+  (#eq? @variable.builtin "self"))
+
+(struct_declaration
+  name: (type_identifier) @type.definition)
+
+(enum_declaration
+  name: (type_identifier) @type.definition)
+
+(interface_declaration
+  name: (type_identifier) @type.definition)
+
+(import_names
+  (identifier) @function)
 
 "is" @keyword.operator
 
