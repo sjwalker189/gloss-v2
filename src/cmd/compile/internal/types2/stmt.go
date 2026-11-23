@@ -116,12 +116,17 @@ func (check *Checker) stmtList(ctxt stmtContext, list []syntax.Stmt) {
 	ok := ctxt&fallthroughOk != 0
 	inner := ctxt &^ fallthroughOk
 	list = trimTrailingEmptyStmts(list) // trailing empty statements are "invisible" to fallthrough analysis
+	saved := check.scope
 	for i, s := range list {
 		inner := inner
 		if ok && i+1 == len(list) {
 			inner |= fallthroughOk
 		}
 		check.stmt(inner, s)
+	}
+	// Gloss: close the scopes that shadowing := opened in this list.
+	for check.scope != saved && check.scope != nil {
+		check.scope = check.scope.Parent()
 	}
 }
 

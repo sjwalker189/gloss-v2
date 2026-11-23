@@ -595,6 +595,28 @@ func (check *Checker) shortVarDecl(pos poser, lhs, rhs []syntax.Expr) {
 		check.recordDef(ident, obj)
 	}
 
+	// Gloss: when no name on the left is new, := declares new variables
+	// that shadow the old ones for the rest of the block (srv :=
+	// srv.connect() moves a typestate value to its next state). When some
+	// name is new, the others are assigned, as in Go.
+	shadow := false
+	if check.gloss() && len(newVars) == 0 && !hasErr {
+		for i, lhs := range lhs {
+			ident, _ := lhs.(*syntax.Name)
+			if ident == nil || ident.Value == "_" {
+				continue
+			}
+			if m := check.Uses; m != nil {
+				delete(m, ident)
+			}
+			obj := newVar(LocalVar, ident.Pos(), check.pkg, ident.Value, nil)
+			lhsVars[i] = obj
+			newVars = append(newVars, obj)
+			check.recordDef(ident, obj)
+			shadow = true
+		}
+	}
+
 	// create dummy variables where the lhs is invalid
 	for i, obj := range lhsVars {
 		if obj == nil {
@@ -618,6 +640,12 @@ func (check *Checker) shortVarDecl(pos poser, lhs, rhs []syntax.Expr) {
 	// for short variable declarations) and ends at the end of the innermost
 	// containing block."
 	scopePos := endPos(rhs[len(rhs)-1])
+	if shadow {
+		// The new variables live in a scope from here to the end of the
+		// block; stmtList closes it.
+		check.scope = NewScope(scope, scopePos, scope.end, "shadow")
+		scope = check.scope
+	}
 	for _, obj := range newVars {
 		check.declare(scope, nil, obj, scopePos) // id = nil: recordDef already called
 	}
