@@ -4105,38 +4105,16 @@ func (p *parser) resetTypeDepth() func() {
 	return func() { p.typeDepth = depth }
 }
 
-// typeDeclType parses the type of a type declaration. In Gloss, the type
-// may be a move struct type: a struct type whose values are moved, not
-// copied, by assignments (affine values). A move struct type is marked
-// by a first, blank field of type struct{} with the tag `gloss:"move"`.
+// typeDeclType parses the type of a type declaration. Gloss had move
+// struct types (affine values); they are removed (spec D25), and move
+// struct is reported and parsed as an ordinary struct.
 func (p *parser) typeDeclType() Expr {
 	if !p.gloss || p.tok != _Name || p.lit != "move" || p.peek(0) != _Struct {
 		return p.typeOrNil()
 	}
-	pos := p.pos()
+	p.errorAt(p.pos(), "move types are removed: use struct (Gloss has pointers, and states as types, but no moves)")
 	p.next() // move
-	st, _ := p.typeOrNil().(*StructType)
-	if st == nil {
-		p.errorAt(pos, "move must be followed by a struct type")
-		return p.badExpr()
-	}
-	marker := new(Field)
-	marker.pos = pos
-	marker.Name = NewName(pos, "_")
-	marker.Type = new(StructType)
-	marker.Type.(*StructType).pos = pos
-	tag := new(BasicLit)
-	tag.pos = pos
-	tag.Value = "`gloss:\"move\"`"
-	tag.Kind = StringLit
-	st.FieldList = append([]*Field{marker}, st.FieldList...)
-	tags := make([]*BasicLit, len(st.FieldList))
-	tags[0] = tag
-	for i, t := range st.TagList {
-		tags[i+1] = t
-	}
-	st.TagList = tags
-	return st
+	return p.typeOrNil()
 }
 
 // echoOperand reports whether the current token, after the name echo
