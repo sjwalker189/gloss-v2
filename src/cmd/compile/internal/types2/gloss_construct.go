@@ -444,3 +444,14 @@ func (check *Checker) labeledArgs(call *syntax.CallExpr, sig *Signature) bool {
 	call.ArgList = vals[:n]
 	return true
 }
+
+// isConstruct reports whether e is a construction written as a call,
+// T(f: v), which & may take the address of like a composite literal.
+func (check *Checker) isConstruct(e syntax.Expr) bool {
+	for i := len(check.constructs) - 1; i >= 0 && i >= len(check.constructs)-8; i-- {
+		if check.constructs[i].e == e {
+			return true
+		}
+	}
+	return false
+}

@@ -136,16 +136,10 @@ func (check *Checker) unary(x *operand, e *syntax.Operation) {
 	op := e.Op
 	switch op {
 	case syntax.And:
-		if check.shrunk() && !check.sharedPlace(e.X) {
-			check.error(e, UnsupportedFeature, "Gloss has no pointers to variables: use Ref(v) for a shared, mutable copy of v (& makes a Ref to a field of a Ref or an element of a slice)")
-			x.mode_ = value // continue as Ref(v), to avoid follow-on errors
-			x.typ_ = &Pointer{base: x.typ()}
-			return
-		}
 		// spec: "As an exception to the addressability
 		// requirement x may also be a composite literal."
-		// Gloss: so may a variant construction, such as &E.V(x).
-		if _, ok := syntax.Unparen(e.X).(*syntax.CompositeLit); !ok && x.mode() != variable && !check.variantExprs[syntax.Unparen(e.X)] {
+		// Gloss: so may a construction, such as &T(f: v) or &E.V(x).
+		if _, ok := syntax.Unparen(e.X).(*syntax.CompositeLit); !ok && x.mode() != variable && !check.variantExprs[syntax.Unparen(e.X)] && !check.isConstruct(syntax.Unparen(e.X)) {
 			check.errorf(x, UnaddressableOperand, invalidOp+"cannot take address of %s", x)
 			x.invalidate()
 			return
@@ -1323,16 +1317,6 @@ func (check *Checker) exprInternal(T *target, x *operand, e syntax.Expr, hint Ty
 			if e.Op == syntax.Mul {
 				// pointer indirection
 				check.exprOrType(x, e.X, false)
-				if check.shrunk() && x.mode() != invalid {
-					if x.mode() == typexpr {
-						check.error(e, UnsupportedFeature, "Gloss has no pointer types: use Ref[T] for a shared, mutable value")
-					} else {
-						check.errorf(e, UnsupportedFeature, "Gloss has no pointers: use %s.Get() to read a Ref", ExprString(e.X))
-					}
-					if x.mode() == typexpr {
-						goto Error
-					}
-				}
 				switch x.mode() {
 				case invalid:
 					goto Error

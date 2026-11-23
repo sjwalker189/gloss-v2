@@ -117,7 +117,7 @@ func removedUniverse(name string) string {
 	case "uintptr":
 		return "Gloss has no uintptr"
 	case "new":
-		return "Gloss has no pointers: use Ref(v) to make a shared, mutable value"
+		return "Gloss has no new: use &T(...) for a pointer to a new value"
 	}
 	return ""
 }
@@ -267,16 +267,7 @@ func (check *Checker) refReceivers(files []*syntax.File) {
 				continue
 			}
 			if op, _ := syntax.Unparen(f.Recv.Type).(*syntax.Operation); op != nil && op.Op == syntax.Mul && op.Y == nil {
-				if check.shrunk() {
-					// Reported here, because the receiver of a generic
-					// method is unpacked without checking *T as a type.
-					check.error(op, UnsupportedFeature, "Gloss has no pointer receivers: use a Ref[T] receiver")
-					if check.refStars == nil {
-						check.refStars = make(map[*syntax.Operation]bool)
-					}
-					check.refStars[op] = true
-				}
-				continue
+				continue // a pointer receiver, as in Go
 			}
 			ix, _ := syntax.Unparen(f.Recv.Type).(*syntax.IndexExpr)
 			if ix == nil {
