@@ -1220,6 +1220,10 @@ func clean() {
 			// ignore
 		case d.IsDir() && (d.Name() == "vendor" || d.Name() == "testdata"):
 			return filepath.SkipDir
+		case d.IsDir() && path == pathf("%s/src/gloss", goroot):
+			// Gloss: the ports of generated files under src/gloss keep
+			// their "Code generated" header, but dist didn't write them.
+			return filepath.SkipDir
 		case d.IsDir() && d.Name() != "dist":
 			// Remove generated binary named for directory, but not dist out from under us.
 			exe := filepath.Join(path, d.Name())
