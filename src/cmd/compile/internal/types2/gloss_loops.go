@@ -66,11 +66,7 @@ type seqStage struct {
 // loopMethods lists the expandable methods of the prelude's Slice type and
 // the number of parameters of their function argument.
 var loopMethods = map[string]int{
-	"Map":       1,
-	"MapIndex":  2,
-	"Filter":    1,
 	"Reduce":    2,
-	"FlatMap":   1,
 	"ForEach":   2,
 	"Find":      1,
 	"FindIndex": 1,
@@ -135,9 +131,6 @@ func (check *Checker) loopCallOf(call *syntax.CallExpr) *loopCall {
 	}
 	if named.Origin().obj.name != "List" {
 		return nil
-	}
-	if lc := check.fusedListCall(call, sel, f); lc != nil {
-		return lc
 	}
 	nparams, ok := loopMethods[f.name]
 	if !ok {
@@ -295,7 +288,21 @@ func (check *Checker) seqCallOf(call *syntax.CallExpr, sel *syntax.SelectorExpr,
 			recv = syntax.Unparen(s.X)
 			continue
 		}
-		if s, m := check.preludeMethod(c, "List"); m != nil && m.name == "Iter" && len(c.ArgList) == 0 {
+		if s, m := check.preludeMethod(c, "List"); m != nil {
+			// The source: xs.iter(), or the first stage of a chain
+			// on a List, xs.filter(f) or xs.map(f).
+			switch {
+			case m.name == "Iter" && len(c.ArgList) == 0:
+			case (m.name == "Filter" || m.name == "Map") && len(c.ArgList) == 1:
+				st := seqStage{kind: m.name, call: c}
+				if st.fn = expandableArrow(c.ArgList[0], 1, false); st.fn == nil {
+					return nil
+				}
+				lc.seq.stages = append([]seqStage{st}, lc.seq.stages...)
+				lc.fns = append(lc.fns, st.fn)
+			default:
+				return nil
+			}
 			lc.seq.base, lc.seq.fromSlice = s.X, true
 			return lc
 		}
@@ -309,7 +316,7 @@ func (check *Checker) seqCallOf(call *syntax.CallExpr, sel *syntax.SelectorExpr,
 // (func(yield func(T) bool)).
 func seqElem(t Type) Type {
 	if s, ok := t.Underlying().(*Slice); ok {
-		return s.elem // a List, in a fused chain (see fusedListCall)
+		return s.elem // a List, the source of a chain (xs.filter(f)...)
 	}
 	sig := t.Underlying().(*Signature)
 	return sig.params.vars[0].typ.Underlying().(*Signature).params.vars[0].typ
@@ -640,52 +647,6 @@ func (f *flattener) loop(e *syntax.CallExpr, lc *loopCall) syntax.Expr {
 	var stmts []syntax.Stmt
 	var result syntax.Expr
 	switch lc.method {
-	case "Map", "MapIndex":
-		out, outName := l.newVar(".map", res)
-		stmts = append(stmts, l.define(outName, l.makeSlice(res, l.lenOf(l.cloneRecv(recv)))))
-		iv, iname := l.newVar(".i", Typ[Int])
-		elem := res.Underlying().(*Slice).elem
-		loopBody := []syntax.Stmt{l.assign(l.index(l.use(out), l.use(iv), elem), 0, body)}
-		var idx *syntax.Name = iname
-		if lc.method == "MapIndex" {
-			if n := l.param(fn, 1); n != nil {
-				// The arrow function's index parameter is the index.
-				iv = check.Defs[fn.Type.ParamList[1].Name].(*Var)
-				idx = n
-				loopBody[0] = l.assign(l.index(l.use(out), l.use(iv), elem), 0, body)
-			}
-		}
-		stmts = append(stmts, l.rangeLoop(idx, l.param(fn, 0), recv, loopBody))
-		result = l.use(out)
-
-	case "Filter":
-		out, outName := l.newVar(".filter", res)
-		stmts = append(stmts, l.define(outName, l.makeSlice(res, l.intConst(Typ[Int], 0), l.lenOf(l.cloneRecv(recv)))))
-		ev, ename := l.newVar(".x", sliceType.Underlying().(*Slice).elem)
-		var x syntax.Expr = l.use(ev)
-		elemName := l.param(fn, 0)
-		if elemName != nil {
-			x = l.use(check.Defs[fn.Type.ParamList[0].Name].(*Var))
-		} else {
-			elemName = ename
-		}
-		then := []syntax.Stmt{l.assign(l.use(out), 0, l.appendTo(l.use(out), res, x, false))}
-		stmts = append(stmts, l.rangeLoop(nil, elemName, recv, []syntax.Stmt{l.ifStmt(body, then)}))
-		result = l.use(out)
-
-	case "FlatMap":
-		out, outName := l.newVar(".flat", res)
-		decl := new(syntax.VarDecl)
-		decl.SetPos(l.pos)
-		decl.NameList = []*syntax.Name{outName}
-		ds := new(syntax.DeclStmt)
-		ds.SetPos(l.pos)
-		ds.DeclList = []syntax.Decl{decl}
-		stmts = append(stmts, ds)
-		then := l.assign(l.use(out), 0, l.appendTo(l.use(out), res, body, true))
-		stmts = append(stmts, l.rangeLoop(nil, l.param(fn, 0), recv, []syntax.Stmt{then}))
-		result = l.use(out)
-
 	case "Reduce":
 		stmts = append(stmts, l.rangeLoop(nil, l.param(fn, 1), recv, []syntax.Stmt{l.assign(l.use(acc), 0, body)}))
 		result = l.use(acc)
@@ -748,112 +709,4 @@ func (f *flattener) loop(e *syntax.CallExpr, lc *loopCall) syntax.Expr {
 		f.out = append(f.out, l.check.flattenStmt(s)...)
 	}
 	return result
-}
-
-// cloneRecv returns a new expression for the receiver temporary recv.
-func (l *lowerer) cloneRecv(recv syntax.Expr) syntax.Expr {
-	n := recv.(*syntax.Name)
-	v := l.check.Uses[n].(*Var)
-	return l.use(v)
-}
-
-// fusedListCall returns the loopCall for call if it ends a chain of List
-// method calls that can run as a single loop, like a lazy sequence:
-//
-//	xs.filter(x => x%3 != 0).map(x => x * x).reduce((a, x) => a + x, 0)
-//
-// becomes one loop over xs with no intermediate lists. A chain is fused
-// only if every arrow function in it is a side-effect-free expression
-// (see pureExpr), so that running the functions element by element,
-// rather than each over the whole list in turn, can't be observed. call
-// must be a call of Reduce, Map or Filter whose receiver is a call of
-// Filter or Map.
-func (check *Checker) fusedListCall(call *syntax.CallExpr, sel *syntax.SelectorExpr, f *Func) *loopCall {
-	lc := &loopCall{seq: &seqChain{fromSlice: true}}
-	switch f.name {
-	case "Reduce":
-		if len(call.ArgList) != 2 {
-			return nil
-		}
-		fn := expandableArrow(call.ArgList[0], 2, false)
-		if fn == nil || !check.pureExpr(arrowBody(fn)) {
-			return nil
-		}
-		lc.method, lc.fns, lc.init = "Reduce", []*syntax.FuncLit{fn}, call.ArgList[1]
-	case "Map", "Filter":
-		if len(call.ArgList) != 1 {
-			return nil
-		}
-		fn := expandableArrow(call.ArgList[0], 1, false)
-		if fn == nil || !check.pureExpr(arrowBody(fn)) {
-			return nil
-		}
-		lc.method = "Collect"
-		lc.seq.stages = []seqStage{{kind: f.name, call: call, fn: fn}}
-		lc.fns = []*syntax.FuncLit{fn}
-	default:
-		return nil
-	}
-	recv := syntax.Unparen(sel.X)
-	n := 0
-	for {
-		c, ok := recv.(*syntax.CallExpr)
-		if !ok {
-			break
-		}
-		s, m := check.preludeMethod(c, "List")
-		if m == nil || m.name != "Filter" && m.name != "Map" || len(c.ArgList) != 1 {
-			break
-		}
-		fn := expandableArrow(c.ArgList[0], 1, false)
-		if fn == nil || !check.pureExpr(arrowBody(fn)) {
-			break
-		}
-		lc.seq.stages = append([]seqStage{{kind: m.name, call: c, fn: fn}}, lc.seq.stages...)
-		lc.fns = append(lc.fns, fn)
-		recv = syntax.Unparen(s.X)
-		n++
-	}
-	if n == 0 {
-		return nil // a single call: the eager expansion is as good
-	}
-	lc.seq.base = recv
-	return lc
-}
-
-// pureExpr reports whether evaluating e has no side effects and can't
-// panic: it is made of names, literals, field selections and operators
-// (division and remainder only by non-zero constants).
-func (check *Checker) pureExpr(e syntax.Expr) bool {
-	switch e := syntax.Unparen(e).(type) {
-	case *syntax.Name, *syntax.BasicLit:
-		return true
-	case *syntax.SelectorExpr:
-		if s := check.Selections[e]; s != nil {
-			return s.Kind() == FieldVal && !s.Indirect() && check.pureExpr(e.X)
-		}
-		// a qualified identifier, such as math.Pi
-		_, isPkg := check.Uses[e.Sel].(*Const)
-		return isPkg
-	case *syntax.Operation:
-		if e.Y == nil {
-			return e.Op != syntax.Recv && e.Op != syntax.Mul && e.Op != syntax.And && check.pureExpr(e.X)
-		}
-		if e.Op == syntax.Div || e.Op == syntax.Rem {
-			var v constant.Value
-			if check.Types != nil {
-				v = check.Types[e.Y].Value
-			} else if c, ok := e.Y.GetTypeInfo().Value.(constant.Value); ok {
-				v = c
-			}
-			if lit, ok := syntax.Unparen(e.Y).(*syntax.BasicLit); ok && v == nil {
-				v = constant.MakeFromLiteral(lit.Value, kind2tok[lit.Kind], 0)
-			}
-			if v == nil || v.Kind() == constant.Unknown || constant.Sign(v) == 0 {
-				return false
-			}
-		}
-		return check.pureExpr(e.X) && check.pureExpr(e.Y)
-	}
-	return false
 }

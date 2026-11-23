@@ -16,7 +16,11 @@ package main
 //
 // Passes are selected by flags; with none, all of them run.
 //
-//	glosstool v1 [-n] [-ref] [-decls] root...
+//	-lazy   the transformations of List and Map (map, filter, flatMap,
+//	        reverse, keys, values, entries) are lazy Seqs: a call whose
+//	        result was used as a list gets .collect()
+//
+//	glosstool v1 [-n] [-ref] [-decls] [-lazy] root...
 
 import (
 	"flag"
@@ -36,9 +40,10 @@ func runV1(args []string) int {
 	dryRun := fs.Bool("n", false, "report what would change without writing")
 	ref := fs.Bool("ref", false, "replace Ref with pointers")
 	decls := fs.Bool("decls", false, "keyword type declarations, methods in braces")
+	lazy := fs.Bool("lazy", false, "collect the results of List and Map transformations")
 	fs.Parse(args)
 	syntax.GlossOldDecls = true
-	all := !*ref && !*decls
+	all := !*ref && !*decls && !*lazy
 	var pkgs []*idiomPkg
 	for _, root := range fs.Args() {
 		pkgs = append(pkgs, loadV1Pkgs(root)...)
@@ -53,6 +58,9 @@ func runV1(args []string) int {
 		for _, f := range p.files {
 			if *ref || all {
 				v1Refs(p, f)
+			}
+			if *lazy || all {
+				v1Lazy(p, f)
 			}
 			if len(f.x.edits) == 0 {
 				continue
@@ -428,4 +436,84 @@ func v1TestDirective(src []byte) bool {
 		}
 	}
 	return false
+}
+
+// v1LazyMethods are the methods of List and Map that were eager.
+var v1LazyMethods = map[string]map[string]bool{
+	"List": {"Map": true, "Filter": true, "FlatMap": true, "Reverse": true},
+	"Map":  {"Keys": true, "Values": true, "Entries": true},
+}
+
+// v1SeqMethods are the methods of Seq that a lazy result can go on to.
+var v1SeqMethods = map[string]bool{"Map": true, "Filter": true, "FlatMap": true, "Reduce": true, "Find": true, "Any": true, "All": true, "Count": true, "First": true, "Collect": true, "Take": true}
+
+// v1Lazy adds .collect() to the calls of f of the formerly eager methods
+// of List and Map whose results are used as lists.
+func v1Lazy(p *idiomPkg, f *idiomFile) {
+	x := f.x
+	var stack []syntax.Node
+	syntax.Inspect(f.ast, func(n syntax.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return false
+		}
+		stack = append(stack, n)
+		call, ok := n.(*syntax.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*syntax.SelectorExpr)
+		if !ok {
+			return true
+		}
+		s := p.info.Selections[sel]
+		if s == nil {
+			return true
+		}
+		fn, ok := s.Obj().(*types2.Func)
+		if !ok || fn.Pkg() == nil || fn.Pkg().Path() != preludePath {
+			return true
+		}
+		rt := fn.Type().(*types2.Signature).Recv().Type()
+		if pt, ok := rt.(*types2.Pointer); ok {
+			rt = pt.Elem()
+		}
+		named, ok := types2.Unalias(rt).(*types2.Named)
+		if !ok || !v1LazyMethods[named.Origin().Obj().Name()][fn.Name()] {
+			return true
+		}
+		// The parent: a method call on the result that Seq has too
+		// keeps the chain lazy.
+		if len(stack) >= 3 {
+			if ps, ok := stack[len(stack)-2].(*syntax.SelectorExpr); ok && ps.X == n {
+				if pc, ok := stack[len(stack)-3].(*syntax.CallExpr); ok && pc.Fun == ps {
+					if v1SeqMethods[v1MethodName(p, ps)] {
+						return true
+					}
+				}
+			}
+		}
+		// for x := range xs.map(f) (one variable) works on a Seq.
+		if len(stack) >= 2 {
+			if rc, ok := stack[len(stack)-2].(*syntax.RangeClause); ok && rc.X == n {
+				if l, ok := rc.Lhs.(*syntax.Name); ok && rc.Def || ok && l != nil {
+					if _, isList := rc.Lhs.(*syntax.ListExpr); !isList {
+						return true
+					}
+				}
+			}
+		}
+		end := v1CallEnd(x, call)
+		x.replace(end, end, ".collect()")
+		return true
+	})
+}
+
+// v1MethodName returns the name of the method selected by sel, as
+// declared.
+func v1MethodName(p *idiomPkg, sel *syntax.SelectorExpr) string {
+	if s := p.info.Selections[sel]; s != nil {
+		return s.Obj().Name()
+	}
+	return ""
 }
