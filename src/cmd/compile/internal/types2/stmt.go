@@ -779,6 +779,12 @@ func (check *Checker) switchStmt(inner stmtContext, s *syntax.SwitchStmt) {
 			})
 			check.narrowVar = saved
 			check.patternSwitches = append(check.patternSwitches, patternSwitchStmt{s, ps})
+			if !hasDefaultClause(s.Body) {
+				if check.exhaustive == nil {
+					check.exhaustive = make(map[*syntax.SwitchStmt]bool)
+				}
+				check.exhaustive[s] = true
+			}
 			return
 		}
 		if x.isValid() && !Comparable(x.typ()) && !hasNil(x.typ()) {

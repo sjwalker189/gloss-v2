@@ -53,6 +53,10 @@ func (check *Checker) isTerminating(s syntax.Stmt, label string) bool {
 		}
 
 	case *syntax.SwitchStmt:
+		if check.exhaustive[s] {
+			// Gloss: an exhaustive pattern switch needs no default.
+			return check.isTerminatingClauses(s.Body, label)
+		}
 		return check.isTerminatingSwitch(s.Body, label)
 
 	case *syntax.SelectStmt:
@@ -86,6 +90,27 @@ func (check *Checker) isTerminatingList(list []syntax.Stmt, label string) bool {
 		}
 	}
 	return false // all statements are empty
+}
+
+// isTerminatingClauses reports whether every clause of a switch ends in a
+// terminating statement and none breaks out of it.
+func (check *Checker) isTerminatingClauses(body []*syntax.CaseClause, label string) bool {
+	for _, cc := range body {
+		if !check.isTerminatingList(cc.Body, "") || hasBreakList(cc.Body, label, true) {
+			return false
+		}
+	}
+	return true
+}
+
+// hasDefaultClause reports whether a switch has a default clause.
+func hasDefaultClause(body []*syntax.CaseClause) bool {
+	for _, cc := range body {
+		if cc.Cases == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (check *Checker) isTerminatingSwitch(body []*syntax.CaseClause, label string) bool {

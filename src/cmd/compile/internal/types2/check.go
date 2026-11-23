@@ -126,37 +126,41 @@ type Checker struct {
 	// patternSwitches holds the checked pattern switch statements, in
 	// order, for lowering (see gloss_lower.go).
 	patternSwitches []patternSwitchStmt
-	ifLets          []ifLetStmt                // Gloss: checked if let statements, for lowering
-	refs            map[*syntax.CallExpr]Type  // Gloss: Ref(v) calls and the type of v
-	zeros           map[*syntax.CallExpr]Type  // Gloss: T() of type parameters T
-	refCopies       []refCopy                  // Gloss: f(Ref(x)) of local variables x
-	refArg          map[*syntax.CallExpr]bool  // Gloss: Ref(...) calls that are call arguments
-	refCalls        map[*syntax.CallExpr]Type  // Gloss: r.Get() and r.Set(v) calls and the type of *r
-	calling         *syntax.CallExpr           // Gloss: the call whose function is being checked
-	refStars        map[*syntax.Operation]bool // Gloss: *T receiver types written as Ref[T]
-	constructs      []construct                // Gloss: constructions written as calls or tuples, for lowering
-	pubFields       bool                       // Gloss: declaring the type of a pub type declaration
-	variantFields   bool                       // Gloss: declaring the payload struct of an enum variant
-	reported        bool                       // an error was reported (see variantPattern)
-	switchExprs     map[*syntax.SwitchExpr]*switchExprInfo
-	tries           map[*syntax.TryExpr]*tryInfo
-	goResults       map[*syntax.CallExpr]Type              // calls whose (..., error) results are a Result
-	variantExprs    map[syntax.Expr]bool                   // Gloss: expressions constructing enum values
-	sliceSpread     *syntax.SpreadExpr                     // Gloss: last argument ...s spreading a slice (see glossArgList)
-	prelude         *Package                               // the Gloss prelude, if any
-	isExprs         map[*syntax.IsExpr]int                 // checked x is T expressions: index of member T
-	narrowings      []narrowing                            // narrowed variables, for lowering
-	loopCalls       map[*syntax.CallExpr]*loopCall         // Gloss: prelude method calls expanded into loops
-	expandedFns     map[*syntax.FuncLit]bool               // Gloss: arrow functions whose bodies moved into loops
-	todos           map[syntax.Expr]todoInfo               // Gloss: todo expressions
-	echos           map[syntax.Expr]syntax.Expr            // Gloss: echo expressions and their operands
-	hasTemplates    bool                                   // Gloss: the package has template literals
-	nilCompares     []nilCompare                           // Gloss: comparisons of unions with nil
-	exprNarrowings  map[*Var]*exprNarrowing                // Gloss: variables narrowed in the right operand of x is T && ...
-	narrowVar       *Var                                   // variable switched on, narrowed in union cases
-	contextRefs     map[*syntax.Name]bool                  // names denoting the implicit context
-	specSelectors   map[*syntax.SelectorExpr]*specSelector // methods of instantiations
-	resultHint      Type                                   // expected result type of the call whose arguments are being checked
+	// exhaustive holds the pattern switch statements without a default
+	// clause. The checker requires them to be exhaustive, so one whose
+	// clauses all terminate is a terminating statement.
+	exhaustive     map[*syntax.SwitchStmt]bool
+	ifLets         []ifLetStmt                // Gloss: checked if let statements, for lowering
+	refs           map[*syntax.CallExpr]Type  // Gloss: Ref(v) calls and the type of v
+	zeros          map[*syntax.CallExpr]Type  // Gloss: T() of type parameters T
+	refCopies      []refCopy                  // Gloss: f(Ref(x)) of local variables x
+	refArg         map[*syntax.CallExpr]bool  // Gloss: Ref(...) calls that are call arguments
+	refCalls       map[*syntax.CallExpr]Type  // Gloss: r.Get() and r.Set(v) calls and the type of *r
+	calling        *syntax.CallExpr           // Gloss: the call whose function is being checked
+	refStars       map[*syntax.Operation]bool // Gloss: *T receiver types written as Ref[T]
+	constructs     []construct                // Gloss: constructions written as calls or tuples, for lowering
+	pubFields      bool                       // Gloss: declaring the type of a pub type declaration
+	variantFields  bool                       // Gloss: declaring the payload struct of an enum variant
+	reported       bool                       // an error was reported (see variantPattern)
+	switchExprs    map[*syntax.SwitchExpr]*switchExprInfo
+	tries          map[*syntax.TryExpr]*tryInfo
+	goResults      map[*syntax.CallExpr]Type              // calls whose (..., error) results are a Result
+	variantExprs   map[syntax.Expr]bool                   // Gloss: expressions constructing enum values
+	sliceSpread    *syntax.SpreadExpr                     // Gloss: last argument ...s spreading a slice (see glossArgList)
+	prelude        *Package                               // the Gloss prelude, if any
+	isExprs        map[*syntax.IsExpr]int                 // checked x is T expressions: index of member T
+	narrowings     []narrowing                            // narrowed variables, for lowering
+	loopCalls      map[*syntax.CallExpr]*loopCall         // Gloss: prelude method calls expanded into loops
+	expandedFns    map[*syntax.FuncLit]bool               // Gloss: arrow functions whose bodies moved into loops
+	todos          map[syntax.Expr]todoInfo               // Gloss: todo expressions
+	echos          map[syntax.Expr]syntax.Expr            // Gloss: echo expressions and their operands
+	hasTemplates   bool                                   // Gloss: the package has template literals
+	nilCompares    []nilCompare                           // Gloss: comparisons of unions with nil
+	exprNarrowings map[*Var]*exprNarrowing                // Gloss: variables narrowed in the right operand of x is T && ...
+	narrowVar      *Var                                   // variable switched on, narrowed in union cases
+	contextRefs    map[*syntax.Name]bool                  // names denoting the implicit context
+	specSelectors  map[*syntax.SelectorExpr]*specSelector // methods of instantiations
+	resultHint     Type                                   // expected result type of the call whose arguments are being checked
 	// inferring holds the signatures of the arrow functions whose results
 	// are being inferred from their first return statement. The value is
 	// the return statement of an expression-bodied arrow function.

@@ -277,6 +277,9 @@ func (check *Checker) lowerPatternSwitch(ps patternSwitchStmt) {
 		}
 	}
 	list = append(list, defaultBody...)
+	if check.exhaustive[s] {
+		list = append(list, l.unreachable(s.Rbrace))
+	}
 
 	l.pos = s.Pos()
 	dflt := new(syntax.CaseClause)
@@ -422,6 +425,18 @@ func (check *Checker) lowerTagSwitch(ps patternSwitchStmt) bool {
 			}
 			cc.Body = append(cc.Body, endBlock(l.ifStmt(l.restTest(p, subject), then), end))
 		}
+		if check.exhaustive[s] {
+			cc.Body = append(cc.Body, l.unreachable(ends[g.items[len(g.items)-1].clause]))
+		}
+		clauses = append(clauses, cc)
+	}
+	if check.exhaustive[s] {
+		// No default: the checker proved that the cases cover every
+		// value, and the trap tells the backend control can't leave.
+		cc := new(syntax.CaseClause)
+		cc.SetPos(s.Rbrace)
+		cc.Colon = s.Rbrace
+		cc.Body = []syntax.Stmt{l.unreachable(s.Rbrace)}
 		clauses = append(clauses, cc)
 	}
 
@@ -676,4 +691,26 @@ func (l *lowerer) patternBinds(p *pattern, x path) []syntax.Stmt {
 		return list
 	}
 	return nil
+}
+
+// unreachable returns the statement panic("unreachable"), at pos. It ends
+// the lowered form of an exhaustive pattern switch without a default, so
+// that a switch whose cases all return is a terminating statement for
+// the backend too.
+func (l *lowerer) unreachable(pos syntax.Pos) syntax.Stmt {
+	saved := l.pos
+	l.pos = pos
+	fun := syntax.NewName(pos, "panic")
+	l.check.recordUse(fun, Universe.Lookup("panic"))
+	l.check.recordBuiltinType(fun, makeSig(nil, &emptyInterface))
+	call := new(syntax.CallExpr)
+	call.SetPos(pos)
+	call.Fun = fun
+	call.ArgList = []syntax.Expr{l.stringConst(Typ[String], "unreachable: exhaustive switch matched no case")}
+	l.check.recordTypeAndValue(call, novalue, &Tuple{}, nil)
+	l.pos = saved
+	stmt := new(syntax.ExprStmt)
+	stmt.SetPos(pos)
+	stmt.X = call
+	return stmt
 }
