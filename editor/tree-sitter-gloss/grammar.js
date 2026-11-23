@@ -180,6 +180,8 @@ module.exports = grammar(Go, {
 
     _expression: ($, original) => choice(
       original,
+      // `send` and `recv` are keywords only before `chan`: send = n
+      alias(choice('send', 'recv'), $.identifier),
       $.arrow_function,
       $.object_literal,
       $.tuple_expression,
@@ -209,7 +211,8 @@ module.exports = grammar(Go, {
       seq('chan', field('value', $._type)),
       seq('chan', '<-', field('value', $._type)),
       prec(PREC.unary, seq('<-', 'chan', field('value', $._type))),
-      seq(field('direction', choice('send', 'recv')), 'chan', field('value', $._type)),
+      // send chan T is always a direction, never a parameter named send
+      prec(1, seq(field('direction', choice('send', 'recv')), 'chan', field('value', $._type))),
     )),
 
     // chan T(n), chan T(), struct{ ... }(a, b): a type is its own
@@ -217,9 +220,23 @@ module.exports = grammar(Go, {
     call_expression: ($, original) => choice(
       original,
       prec(PREC.primary, seq(
-        field('function', choice($.channel_type, $.struct_type)),
+        field('function', choice($.channel_type, $.struct_type, $.map_type)),
         field('arguments', $.argument_list),
       )),
+    ),
+
+    // fn f(recv Ref[T]): `send` and `recv` are names except before `chan`
+    parameter_declaration: $ => seq(
+      optional(commaSep1(field('name', choice($.identifier, alias(choice('send', 'recv'), $.identifier))))),
+      field('type', $._type),
+    ),
+
+    // interface { pub read(p []byte) Result[int, error] }
+    method_elem: $ => seq(
+      optional('pub'),
+      field('name', $._field_identifier),
+      field('parameters', $.parameter_list),
+      field('result', optional(choice($.parameter_list, $._simple_type))),
     ),
 
     // xs.map(f), wg.go(f): any keyword can follow `.`
@@ -263,7 +280,8 @@ module.exports = grammar(Go, {
     // User(name: "ada"), and the shorthand f(:a) for f(a: a)
     keyed_argument: $ => choice(
       seq(
-        field('label', alias($.identifier, $.field_identifier)),
+        // Predeclared words are names here: sync.Pool(new: f), Node(true: x)
+        field('label', alias(choice($.identifier, 'new', 'make', 'true', 'false', 'iota', 'nil', 'send', 'recv'), $.field_identifier)),
         ':',
         field('value', $._expression),
       ),
@@ -277,11 +295,13 @@ module.exports = grammar(Go, {
       ']',
     )),
 
-    // `text ${expr} text`: a raw string with substitutions
+    // `text ${expr} text`: a raw string with substitutions. As in the
+    // compiler, \ escapes only $ (\${ is a literal ${); elsewhere a
+    // backslash is itself, also just before the closing `.
     raw_string_literal: $ => seq(
       '`',
       repeat(choice(
-        alias(token.immediate(prec(1, /([^`$\\]|\\(.|\n)|\$[^{`])+/)), $.raw_string_literal_content),
+        alias(token.immediate(prec(1, /([^`$\\]|\\\$|\\|\$[^{`])+/)), $.raw_string_literal_content),
         alias(token.immediate('$'), $.raw_string_literal_content),
         $.template_substitution,
       )),
