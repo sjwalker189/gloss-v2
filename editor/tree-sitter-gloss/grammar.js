@@ -70,6 +70,18 @@ module.exports = grammar(Go, {
     [$.type_parameter_declaration, $._simple_type],
     [$.expression_list, $.if_statement],
     [$.expression_list, $.for_statement],
+    [$.expression_list],
+    [$._expression, $.union_type],
+    [$.type_instantiation_expression, $.union_type],
+    [$.type_conversion_expression, $.union_type],
+    [$.expression_statement, $.send_statement],
+    [$.expression_list, $.expression_statement],
+    [$.return_statement],
+    [$.continue_statement],
+    [$.break_statement],
+    [$.union_type, $.match_arm],
+    [$.arrow_parameters, $.tuple_expression],
+    [$.tuple_type, $.arrow_parameters, $.tuple_expression],
   ]),
 
   rules: {
@@ -197,7 +209,52 @@ module.exports = grammar(Go, {
       $.pipe_expression,
       $.list_literal,
       $.clone_expression,
+      $.match_expression,
+      $.spawn_expression,
     ),
+
+    // map[K, V] (and Go's map[K]V)
+    map_type: ($, original) => choice(
+      original,
+      prec.dynamic(1, seq(
+        'map',
+        '[',
+        field('key', $._type),
+        ',',
+        field('value', $._type),
+        ']',
+      )),
+    ),
+
+    // match x { Circle(r) => r * r, Rect(w, h) if w == h => w * w, _ => 0 }
+    // As a statement, an arm is a statement or a block.
+    match_expression: $ => prec(PREC.primary, seq(
+      'match',
+      field('value', $._expression),
+      '{',
+      repeat($.match_arm),
+      '}',
+    )),
+
+    match_arm: $ => seq(
+      field('pattern', sep1(choice($._expression, $._type), '|')),
+      optional(seq('if', field('guard', $._expression))),
+      '=>',
+      field('body', choice(
+        $.block,
+        $._simple_statement,
+        $.return_statement,
+        $.break_statement,
+        $.continue_statement,
+      )),
+      optional(choice(',', /\n/, ';')),
+    ),
+
+    // spawn f(x), spawn { ... }: a Task
+    spawn_expression: $ => prec.right(PREC.unary, seq(
+      'spawn',
+      field('body', choice(prec.dynamic(10, $.block), $._expression)),
+    )),
 
     // fn(int) string
     function_type: $ => prec.right(seq(
@@ -206,8 +263,11 @@ module.exports = grammar(Go, {
       field('result', optional(choice($.parameter_list, $._simple_type))),
     )),
 
-    // chan T, send chan T, recv chan T (and Go's chan<- T, <-chan T)
+    // chan[T], send chan[T], recv chan[T] (and Go's chan T, chan<- T,
+    // <-chan T)
     channel_type: $ => prec.left(choice(
+      prec.dynamic(1, seq('chan', '[', field('value', $._type), ']')),
+      prec(1, seq(field('direction', choice('send', 'recv')), 'chan', '[', field('value', $._type), ']')),
       seq('chan', field('value', $._type)),
       seq('chan', '<-', field('value', $._type)),
       prec(PREC.unary, seq('<-', 'chan', field('value', $._type))),
@@ -229,6 +289,8 @@ module.exports = grammar(Go, {
     parameter_declaration: $ => seq(
       optional(commaSep1(field('name', choice($.identifier, alias(choice('send', 'recv'), $.identifier))))),
       field('type', $._type),
+      // fn dial(host string, port int = 80)
+      optional(seq('=', field('default', $._expression))),
     ),
 
     // interface { pub read(p []byte) Result[int, error] }
@@ -502,4 +564,13 @@ module.exports = grammar(Go, {
  */
 function commaSep1(rule) {
   return seq(rule, repeat(seq(',', rule)));
+}
+
+/**
+ * @param {Rule} rule
+ * @param {string} separator
+ * @returns {SeqRule}
+ */
+function sep1(rule, separator) {
+  return seq(rule, repeat(seq(separator, rule)));
 }

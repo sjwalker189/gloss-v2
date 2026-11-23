@@ -125,7 +125,10 @@
 
 "return" @keyword.return
 
-"go" @keyword.coroutine
+[
+  "go"
+  "spawn"
+] @keyword.coroutine
 
 "for" @keyword.repeat
 
@@ -138,6 +141,7 @@
   "else"
   "case"
   "switch"
+  "match"
   "if"
 ] @keyword.conditional
 
@@ -345,3 +349,8 @@
 (keyed_argument
   label: (field_identifier) @variable.member)
 
+
+; match arms: _ => ...
+(match_arm
+  pattern: (identifier) @variable.builtin
+  (#eq? @variable.builtin "_"))

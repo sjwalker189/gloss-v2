@@ -491,7 +491,7 @@ func (s *server) completion(path string, p position) any {
 	prefix := before[len(strings.TrimRightFunc(before, isIdentRune)):]
 	items := []map[string]any{}
 	add := func(label string, kind int, detail string) {
-		if strings.HasPrefix(label, prefix) && !strings.HasPrefix(label, "Gloss_") && !strings.Contains(label, ".") {
+		if strings.HasPrefix(label, prefix) && !strings.HasPrefix(label, "Gloss_") && !strings.HasPrefix(label, "GlossDefault_") && !strings.Contains(label, ".") {
 			items = append(items, map[string]any{"label": label, "kind": kind, "detail": detail})
 		}
 	}
@@ -540,6 +540,17 @@ func (s *server) completion(path string, p position) any {
 		}
 		for _, m := range specMethods(typ, ps.pkg) {
 			add(m.name, kindMethod, m.String(qual))
+		}
+		if ch, ok := typ.Underlying().(*types2.Chan); ok {
+			// The methods of channels (types2/gloss_chan.go).
+			elem := types2.TypeString(ch.Elem(), qual)
+			if ch.Dir() != types2.RecvOnly {
+				add("send", kindMethod, "fn send(v "+elem+")")
+				add("close", kindMethod, "fn close()")
+			}
+			if ch.Dir() != types2.SendOnly {
+				add("receive", kindMethod, "fn receive() Option["+elem+"]")
+			}
 		}
 		return items
 	}

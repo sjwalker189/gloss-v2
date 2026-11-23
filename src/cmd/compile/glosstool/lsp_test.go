@@ -112,6 +112,8 @@ fn (s Ref[Job[T]]) describe() string {
 }
 
 fn main() {
+	ch := chan[int](1)
+	ch.send(1)
 	srv := Server[Pending]()
 	srv := srv.connect()
 	srv.stop()
@@ -148,7 +150,7 @@ func TestLSP(t *testing.T) {
 	doc := map[string]any{"uri": uri}
 
 	t.Run("completion", func(t *testing.T) {
-		for needle, want := range map[string]string{"srv := srv.": "connect", "\tsrv.": "stop"} {
+		for needle, want := range map[string]string{"srv := srv.": "connect", "\tsrv.": "stop", "\tch.": "receive"} {
 			res := c.call("textDocument/completion", map[string]any{"textDocument": doc, "position": at(needle)})
 			var items []struct{ Label, Detail string }
 			json.Unmarshal(res, &items)
