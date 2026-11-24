@@ -373,3 +373,40 @@
   (#eq? @variable.builtin "_"))
 
 (import_all) @character.special
+
+; Type parameters and arguments: <> are brackets, not comparisons.
+(type_parameter_list [ "<" ">" ] @punctuation.bracket)
+(type_arguments [ "<" ">" ] @punctuation.bracket)
+(type_instantiation_expression [ "<" ">" ] @punctuation.bracket)
+(map_type [ "<" ">" ] @punctuation.bracket)
+
+((type_identifier) @type.builtin
+  (#any-of? @type.builtin "Option" "Result" "List" "Map" "void"))
+
+; Types and constants start with a capital letter, functions and
+; variables with a small one: Error.NotFound is a type and a variant,
+; User(name: "ada") a constructor, Pi a constant.
+((identifier) @constant
+  (#lua-match? @constant "^[A-Z]"))
+
+((call_expression
+  function: (identifier) @constructor)
+  (#lua-match? @constructor "^[A-Z]"))
+
+((selector_expression
+  field: (field_identifier) @constant)
+  (#lua-match? @constant "^[A-Z]"))
+
+((selector_expression
+  operand: (identifier) @type
+  field: (field_identifier) @constructor)
+  (#lua-match? @type "^[A-Z]"))
+
+((identifier) @type.builtin
+  (#any-of? @type.builtin "Option" "Result" "List" "Map" "void"))
+
+((identifier) @function.builtin
+  (#any-of? @function.builtin "Some" "Ok" "Err"))
+
+((identifier) @constant.builtin
+  (#eq? @constant.builtin "None"))
