@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -131,6 +132,22 @@ func main() {
 	for _, k := range keys {
 		fmt.Println(k, groups[k])
 	}
+
+	var stack []string
+	stack = append(stack, "a", "b", "c")
+	top := stack[len(stack)-1]
+	stack = stack[:len(stack)-1]
+	fmt.Println(some(top, true), stack)
+	stack = slices.Insert(stack, 0, "z")
+	slices.SortStableFunc(stack, strings.Compare)
+	bi := slices.Index(stack, "b")
+	fmt.Println(stack, slices.Contains(stack, "z"), some(bi, bi >= 0), some("", 9 < len(stack)))
+
+	nums := []int{5, 3, 8, 1}
+	sorted := slices.Clone(nums)
+	slices.SortStableFunc(sorted, func(a, b int) int { return a - b })
+	fmt.Println(sorted, nums, len(nums) == 0)
+	fmt.Println(nums[:2], nums[3:], append(slices.Clone(nums), 9))
 
 	ages := map[string]int{"ada": 36}
 	var entries []string

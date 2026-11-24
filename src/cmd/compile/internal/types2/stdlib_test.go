@@ -459,8 +459,9 @@ func typecheckFiles(path string, filenames []string, importer Importer) (*Packag
 	// All Objects have a package, except predeclared ones.
 	errorError := Universe.Lookup("error").Type().Underlying().(*Interface).ExplicitMethod(0) // (error).Error
 	for id, obj := range info.Uses {
-		// Gloss: void is predeclared in Gloss code only (not in Universe).
-		predeclared := obj == Universe.Lookup(obj.Name()) || obj == errorError || obj.Name() == "void" && obj.Pkg() == nil
+		// Gloss: void and the short numeric type names (i32, f64, ...)
+		// are predeclared in Gloss code only (not in Universe).
+		predeclared := obj == Universe.Lookup(obj.Name()) || obj == errorError || obj.Pkg() == nil && slices.Contains(GlossPredeclared(), obj.Name())
 		if predeclared == (obj.Pkg() != nil) {
 			posn := id.Pos()
 			if predeclared {

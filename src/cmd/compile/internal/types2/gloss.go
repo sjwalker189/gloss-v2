@@ -1045,9 +1045,26 @@ func (check *Checker) extensionReceiver(x *operand, e *syntax.SelectorExpr) bool
 	}
 	T := check.instance(e.Pos(), tname.typ.(*Named), targs, nil, check.context())
 
-	// Only convert if T has the method.
-	if obj, _, _ := lookupFieldOrMethod(T, false, check.pkg, e.Sel.Value, false); obj == nil {
-		return false
+	// Only convert if T has the method. A mut fn, xs.push(v), changes
+	// the variable itself, through a pointer: (*T)(&xs).
+	obj, _, indirect := lookupFieldOrMethod(T, false, check.pkg, e.Sel.Value, false)
+	if obj == nil {
+		if !indirect || x.mode() != variable {
+			return false
+		}
+		if obj, _, _ = lookupFieldOrMethod(T, true, check.pkg, e.Sel.Value, false); obj == nil {
+			return false
+		}
+		if check.shrunk() {
+			check.checkMutable(e.X, "call mut fn "+strings.ToLower(e.Sel.Value[:1])+e.Sel.Value[1:]+" on")
+		}
+		addr := new(syntax.Operation)
+		addr.SetPos(e.X.Pos())
+		addr.Op = syntax.And
+		addr.X = e.X
+		check.recordTypeAndValue(addr, value, NewPointer(x.typ()), nil)
+		T = NewPointer(T)
+		e.X = addr
 	}
 
 	// Replace e.X by the conversion T(e.X).
@@ -1063,6 +1080,38 @@ func (check *Checker) extensionReceiver(x *operand, e *syntax.SelectorExpr) bool
 	x.typ_ = T
 	x.expr = conv
 	return true
+}
+
+// extensionMutFn reports whether name is a mut fn of the prelude type
+// (List or Map) that gives a value of type typ its methods.
+func (check *Checker) extensionMutFn(typ Type, name string) bool {
+	if check.prelude == nil || !isValid(typ) {
+		return false
+	}
+	var tname string
+	switch typ.Underlying().(type) {
+	case *Slice:
+		tname = "List"
+	case *Map:
+		tname = "Map"
+	default:
+		return false
+	}
+	obj, _ := check.prelude.scope.Lookup(tname).(*TypeName)
+	if obj == nil {
+		return false
+	}
+	named, _ := obj.typ.(*Named)
+	if named == nil {
+		return false
+	}
+	for i := range named.NumMethods() {
+		if m := named.Method(i); m.name == name {
+			_, ptr := m.Signature().Recv().Type().(*Pointer)
+			return ptr
+		}
+	}
+	return false
 }
 
 // glossGoNames returns the Go names that the lowerCamelCase name can stand

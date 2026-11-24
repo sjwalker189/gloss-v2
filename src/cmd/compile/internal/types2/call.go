@@ -1111,6 +1111,11 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 		}
 		// Gloss: report the name as written, not as capitalized to
 		// look for Go's or the prelude's methods.
+		if check.gloss() && x.mode() != typexpr && check.extensionMutFn(x.typ(), sel) {
+			check.errorf(e.Sel, InvalidMethodExpr, "cannot call mut fn %s on %s: it isn't a variable, so the change would be lost (assign it to a variable first)", written, ExprString(x.expr))
+			e.Sel.Value = written
+			goto Error
+		}
 		sel, e.Sel.Value = written, written
 
 		if index != nil {
