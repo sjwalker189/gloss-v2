@@ -1043,6 +1043,13 @@ func newTarget(typ Type, desc string) *target {
 // If allowGeneric is set, the operand type may be an uninstantiated
 // parameterized type or function value.
 func (check *Checker) rawExpr(T *target, x *operand, e syntax.Expr, hint Type, allowGeneric bool) exprKind {
+	if e == nil {
+		// Gloss: missing in the tree of a file with syntax errors, which
+		// the language server checks.
+		x.invalidate()
+		x.typ_ = Typ[Invalid]
+		return statement
+	}
 	if check.conf.Trace {
 		check.trace(e.Pos(), "-- expr %s", e)
 		check.indent++

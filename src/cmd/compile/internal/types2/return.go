@@ -140,7 +140,7 @@ func hasBreak(s syntax.Stmt, label string, implicit bool) bool {
 
 	case *syntax.DeclStmt, *syntax.EmptyStmt, *syntax.ExprStmt,
 		*syntax.SendStmt, *syntax.AssignStmt, *syntax.CallStmt,
-		*syntax.ReturnStmt:
+		*syntax.ReturnStmt, *syntax.YieldStmt:
 		// no chance
 
 	case *syntax.LabeledStmt:
