@@ -733,6 +733,16 @@ func loadImport(ld *modload.Loader, ctx context.Context, opts PackageOpts, pre *
 
 	if parent != nil {
 		path = glossImportPath(parent, path)
+		if build.IsLocalImport(path) && !parent.Internal.Local && hasGlossFiles(parent.GoFiles, parent.TestGoFiles, parent.XTestGoFiles) {
+			// Gloss: import "./syntax" in module app is import "app/syntax".
+			p := &Package{PackagePublic: PackagePublic{ImportPath: path, Incomplete: true}}
+			stk.Push(ImportInfo{Pkg: path, Pos: extractFirstImport(importPos)})
+			defer stk.Pop()
+			err := ImportErrorf(path, "relative import %q: Gloss imports a package by its path in the module: import %q", path, pathpkg.Join(parent.ImportPath, path))
+			p.setLoadPackageDataError(err, path, stk, importPos)
+			setToolFlags(ld, p)
+			return p, nil
+		}
 	}
 
 	var parentPath, parentRoot string
