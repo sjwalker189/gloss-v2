@@ -354,11 +354,6 @@
 ((identifier) @type.builtin
   (#any-of? @type.builtin "Option" "Result"))
 
-((identifier) @function.builtin
-  (#any-of? @function.builtin "Some" "Ok" "Err"))
-
-((identifier) @constant.builtin
-  (#eq? @constant.builtin "None"))
 
 (pipe_expression
   "|>" @operator)
@@ -404,8 +399,8 @@
 ; Types and constants start with a capital letter, functions and
 ; variables with a small one: Error.NotFound is a type and a variant,
 ; User(name: "ada") a constructor, Pi a constant.
-((identifier) @constant
-  (#lua-match? @constant "^[A-Z]"))
+((identifier) @constructor
+  (#lua-match? @constructor "^[A-Z]"))
 
 ((call_expression
   function: (identifier) @constructor)
@@ -423,8 +418,7 @@
 ((identifier) @type.builtin
   (#any-of? @type.builtin "Option" "Result" "List" "Map" "void"))
 
-((identifier) @function.builtin
-  (#any-of? @function.builtin "Some" "Ok" "Err"))
-
-((identifier) @constant.builtin
-  (#eq? @constant.builtin "None"))
+; The prelude's variants, Some(x), None, Ok(x) and Err(e), are colored
+; like other variants.
+((identifier) @constructor
+  (#any-of? @constructor "Some" "None" "Ok" "Err"))
