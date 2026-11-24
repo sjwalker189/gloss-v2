@@ -24,6 +24,13 @@ func isGloss(arg0 string) bool {
 	return strings.HasPrefix(name, "gloss")
 }
 
+// isGlossRoot reports whether dir is a Gloss tree, with the prelude's
+// source in src/gloss/core.
+func isGlossRoot(dir string) bool {
+	fi, err := os.Stat(filepath.Join(dir, "src", "gloss", "core"))
+	return err == nil && fi.IsDir()
+}
+
 // ToolName is the command's own name: "gloss" or "go".
 func ToolName() string {
 	if Gloss {

@@ -435,6 +435,9 @@ func Getenv(key string) string {
 		}
 	}
 	val := os.Getenv(key)
+	if key == "GOROOT" && Gloss && val != "" && !isGlossRoot(val) {
+		val = "" // Gloss: Go's own GOROOT is ignored (see findGOROOT)
+	}
 	if val != "" {
 		return val
 	}
@@ -558,9 +561,12 @@ func findGOROOT(env string) string {
 		// has passed in the setting from the user go/env file.
 		env = os.Getenv("GOROOT")
 	}
-	if env != "" {
+	if env != "" && (!Gloss || isGlossRoot(env)) {
 		return filepath.Clean(env)
 	}
+	// Gloss: a GOROOT that is not a Gloss tree (Go's own, as version
+	// managers export it) is ignored, and gloss uses the tree it is
+	// installed in.
 	def := ""
 	if r := runtime.GOROOT(); r != "" {
 		def = filepath.Clean(r)
