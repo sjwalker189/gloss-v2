@@ -1584,7 +1584,15 @@ loop:
 
 			default:
 				p.syntaxError("expected name or (")
-				p.advance(_Semi, _Rparen)
+				// Keep x as a selector of _ and skip nothing, as
+				// go/parser does: x. being typed must not swallow
+				// the closing brace and the declarations after it,
+				// which the editor still completes against.
+				t := new(SelectorExpr)
+				t.pos = pos
+				t.X = x
+				t.Sel = NewName(p.pos(), "_")
+				x = t
 			}
 
 		case _Operator:
@@ -2939,6 +2947,13 @@ func (p *parser) blockStmt(context string) *BlockStmt {
 	// people coming from C may forget that braces are mandatory in Go
 	if !p.got(_Lbrace) {
 		p.syntaxError("expected { after " + context)
+		if p.tok == _Rbrace {
+			// A header being typed, if x. or for range x., right
+			// before the enclosing block's }: leave the } to that
+			// block, not to swallow the declarations after it.
+			s.Rbrace = p.pos()
+			return s
+		}
 		p.advance(_Name, _Rbrace)
 		s.Rbrace = p.pos() // in case we found "}"
 		if p.got(_Rbrace) {
@@ -3038,6 +3053,13 @@ func (p *parser) header(keyword token) (init SimpleStmt, cond Expr, post SimpleS
 	var semi struct {
 		pos Pos
 		lit string // valid if pos.IsKnown()
+	}
+	if _, ok := init.(*ExprStmt); ok && p.tok == _Rbrace {
+		// if x. being typed before the enclosing block's }: take x
+		// as the condition and leave the } (see blockStmt).
+		p.syntaxError("expected {")
+		condStmt, init = init, nil
+		goto done
 	}
 	if p.tok != _Lbrace {
 		if p.tok == _Semi {

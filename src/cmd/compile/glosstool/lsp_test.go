@@ -663,3 +663,34 @@ func TestLSPRenameAcrossPackages(t *testing.T) {
 		t.Errorf("rename edits in main.gl = %d (%s), want 2", n, res)
 	}
 }
+
+// TestLSPMemberCompletionMidEdit checks that completing self. in a method
+// offers the methods declared after it: the line being typed must not
+// make the parser swallow the closing brace and the declarations after it.
+func TestLSPMemberCompletionMidEdit(t *testing.T) {
+	if _, err := os.Stat(filepath.Join(goroot(), "bin", "gloss")); err != nil {
+		t.Skip("needs the built gloss toolchain")
+	}
+	for _, line := range []string{"\t\tself.", "\t\tself.pu", "\t\tfoo(self.", "\t\tif self.", "\t\tfor _, t := range self."} {
+		src := "package main\n\nstruct Lexer {\n\tpos int\n\n\tmut fn first() {\n" + line + "\n\t}\n\n\tmut fn push(n int) {\n\t\tself.pos += n\n\t}\n\n\tfn later() int { return 1 }\n}\n"
+		dir := t.TempDir()
+		os.WriteFile(filepath.Join(dir, "gloss.mod"), []byte("module example.com/m\n\ngo 1.27\n"), 0o666)
+		path := filepath.Join(dir, "main.gl")
+		os.WriteFile(path, []byte(src), 0o666)
+		uri := pathToURI(path)
+		c := startLSP(t)
+		c.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{"uri": uri, "languageId": "gloss", "version": 1, "text": src}})
+		res := c.call("textDocument/completion", map[string]any{"textDocument": map[string]any{"uri": uri}, "position": map[string]any{"line": 6, "character": strings.LastIndex(line, ".") + 1}})
+		var items []struct{ Label string }
+		json.Unmarshal(res, &items)
+		got := map[string]bool{}
+		for _, it := range items {
+			got[it.Label] = true
+		}
+		for _, want := range []string{"first", "push", "later", "pos"} {
+			if !got[want] {
+				t.Errorf("completion after %q: no %s in %v", line, want, items)
+			}
+		}
+	}
+}
