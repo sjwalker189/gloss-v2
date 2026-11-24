@@ -363,3 +363,60 @@ enum Kind {
 		}
 	}
 }
+
+// TestLSPHoverDocs checks that hover shows the documentation of builtins
+// and the doc comments of declarations.
+func TestLSPHoverDocs(t *testing.T) {
+	if _, err := os.Stat(filepath.Join(goroot(), "bin", "gloss")); err != nil {
+		t.Skip("needs the built gloss toolchain")
+	}
+	const src = `package main
+
+// double returns twice x.
+fn double(x int) int { return x * 2 }
+
+fn main() {
+	m := make(map<string, int>)
+	s := inspect(m)
+	c := clone m
+	var v void = void()
+	_, _, _ = s, c, v
+	_ = double(len(s))
+	_ = Some(1)
+}
+`
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "gloss.mod"), []byte("module example.com/m\n\ngo 1.27\n"), 0o666)
+	path := filepath.Join(dir, "main.gl")
+	os.WriteFile(path, []byte(src), 0o666)
+	uri := pathToURI(path)
+	c := startLSP(t)
+	c.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{"uri": uri, "languageId": "gloss", "version": 1, "text": src}})
+	lines := strings.Split(src, "\n")
+	for _, tc := range []struct{ needle, want string }{
+		{"make(", "Makes a slice, map or channel"},
+		{"inspect(", "in Gloss syntax"},
+		{"clone m", "deep copy"},
+		{"var v void", "unit type"},
+		{"len(", "The length of v"},
+		{"double(len", "double returns twice x."},
+		{"Some(", "Some returns the Option holding v."},
+	} {
+		var pos map[string]any
+		for i, l := range lines {
+			if j := strings.Index(l, tc.needle); j >= 0 {
+				pos = map[string]any{"line": i, "character": j + 1}
+				if tc.needle == "var v void" {
+					pos["character"] = j + len("var v v")
+				}
+				break
+			}
+		}
+		res := c.call("textDocument/hover", map[string]any{"textDocument": map[string]any{"uri": uri}, "position": pos})
+		var h struct{ Contents struct{ Value string } }
+		json.Unmarshal(res, &h)
+		if !strings.Contains(h.Contents.Value, tc.want) {
+			t.Errorf("hover on %q = %q, want %q", tc.needle, h.Contents.Value, tc.want)
+		}
+	}
+}

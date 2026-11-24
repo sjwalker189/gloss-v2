@@ -363,25 +363,47 @@ func (ps *pkgState) objectOf(n *syntax.Name) types2.Object {
 
 func (s *server) hover(path string, p position) any {
 	ps := s.state(path)
-	if word := wordAt(ps.lines[path], p); word == "typeof" {
+	word := wordAt(ps.lines[path], p)
+	if word == "typeof" {
 		return markdown("```gloss\nswitch typeof(x) { case T: ... }\n```\n" + typeofDoc)
 	}
 	n := ps.nameAt(path, p)
 	if n == nil {
+		// inspect and clone x, whose names the checker rewrote
+		if d, ok := builtinDocs[word]; ok {
+			return markdown("```gloss\n" + d.sig + "\n```\n" + d.doc)
+		}
 		return nil
 	}
-	var text string
+	var text, doc string
 	if m, ok := ps.specMethodAt(path, n); ok {
 		text = m.String(types2.RelativeTo(ps.pkg))
 	} else if obj := ps.objectOf(n); obj != nil {
+		if d := predeclaredDoc(obj); d != "" {
+			return markdown(d)
+		}
+		if f, ok := obj.(*types2.Func); ok && f.Pkg() != nil && f.Pkg().Path() == preludePath && f.Signature().Recv() == nil && f.Name() != word {
+			// inspect, clone and matches call the prelude's Inspect,
+			// Gloss_clone and Gloss_cmp.
+			if d, ok := builtinDocs[word]; ok {
+				return markdown("```gloss\n" + d.sig + "\n```\n" + d.doc)
+			}
+		}
 		text = types2.ObjectString(obj, types2.RelativeTo(ps.pkg))
+		doc = docComment(obj)
+	} else if d, ok := builtinDocs[word]; ok {
+		// clone, matches, echo and todo, which the compiler rewrites
+		return markdown("```gloss\n" + d.sig + "\n```\n" + d.doc)
 	} else if tv, ok := ps.info.Types[n]; ok && tv.Type != nil {
 		text = n.Value + " " + types2.TypeString(tv.Type, types2.RelativeTo(ps.pkg))
 	}
 	if text == "" {
 		return nil
 	}
-	return markdown("```gloss\n" + text + "\n```")
+	if doc != "" {
+		doc = "\n" + doc
+	}
+	return markdown("```gloss\n" + text + "\n```" + doc)
 }
 
 func markdown(value string) any {
