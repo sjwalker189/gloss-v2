@@ -240,9 +240,11 @@ func (r *importReader) readImport() {
 	}
 	r.readString()
 	if gloss.IsGlossFile(r.pos.Filename) && r.peekByte(true) == 'a' {
-		// Gloss: "path" as name, "path" as { names }
+		// Gloss: "path" as name, "path" as { names }, "path" as *
 		r.readIdent()
-		if r.peekByte(true) == '{' {
+		if c := r.peekByte(true); c == '*' {
+			r.peek = 0
+		} else if c == '{' {
 			for r.err == nil && !r.eof && r.nextByte(true) != '}' {
 			}
 		} else {

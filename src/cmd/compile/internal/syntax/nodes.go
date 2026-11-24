@@ -68,6 +68,7 @@ type (
 		LocalPkgName *Name     // including "."; nil means no rename present
 		Path         *BasicLit // Path.Bad || Path.Kind == StringLit; nil means no path
 		Names        []*Name   // Gloss: import "fmt" as { printf, println }; nil means none
+		All          bool      // Gloss: import "fmt" as * (LocalPkgName is ".")
 		decl
 	}
 

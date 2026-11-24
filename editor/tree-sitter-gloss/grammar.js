@@ -104,14 +104,17 @@ module.exports = grammar(Go, {
       $.interface_declaration,
     ),
 
-    // import "fmt" as format, import "fmt" as { printf, println }
+    // import "fmt" as format, import "fmt" as { printf, println },
+    // import "fmt" as *
     import_spec: $ => seq(
       field('path', $._string_literal),
       optional(seq(
         'as',
-        field('name', choice($.blank_identifier, $._package_identifier, $.import_names)),
+        field('name', choice($.blank_identifier, $._package_identifier, $.import_names, $.import_all)),
       )),
     ),
+
+    import_all: _ => '*',
 
     import_names: $ => seq(
       '{',

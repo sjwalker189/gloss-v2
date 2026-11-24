@@ -21,7 +21,7 @@ sections below are the original design.
   `self`: `fn m()` takes a copy, `mut fn m()` a pointer.
   `pub struct T { pub fn get() string { return "" } }`.
 - **Imports.** `import "fmt" as format` (alias) and
-  `import "fmt" as { printf }` (destructure).
+  `import "fmt" as { printf }` (destructure), `import "fmt" as *` (all).
 - **`todo "message"`.**
 - **Pointers.** No `Ref[T]`: Go's pointer and reference semantics, with
   Gloss's non-nil guarantee (an absent pointer is `Option[*T]`).

@@ -652,7 +652,7 @@ func (p *parser) importDecl(group *Group) Decl {
 		d.LocalPkgName = p.name()
 	case _Dot:
 		if p.gloss {
-			p.syntaxError(`Gloss has no dot imports: import "path" as { name, ... } imports names`)
+			p.syntaxError(`a dot import is written import "path" as *`)
 		}
 		d.LocalPkgName = NewName(p.pos(), ".")
 		p.next()
@@ -671,11 +671,18 @@ func (p *parser) importDecl(group *Group) Decl {
 
 	defer p.noteSyncImport(d)
 	if p.gloss && p.tok == _Name && p.lit == "as" {
-		// Gloss: import "fmt" as format, import "fmt" as { printf, println }
+		// Gloss: import "fmt" as format, import "fmt" as { printf, println },
+		// import "fmt" as * (every name the package exports)
 		p.next()
 		switch p.tok {
 		case _Name:
 			d.LocalPkgName = p.name()
+		case _Star:
+			d.LocalPkgName = NewName(p.pos(), ".")
+			d.All = true
+			line := p.line
+			p.next()
+			p.newlineSemi(line)
 		case _Lbrace:
 			p.next()
 			for p.tok != _EOF && p.tok != _Rbrace {
@@ -695,7 +702,7 @@ func (p *parser) importDecl(group *Group) Decl {
 				p.syntaxError("import \"path\" as { ... } needs at least one name")
 			}
 		default:
-			p.syntaxError("expected a name or { names } after as")
+			p.syntaxError("expected a name, { names } or * after as")
 			p.advance(_Semi, _Rparen)
 		}
 	}
@@ -3829,6 +3836,19 @@ func (p *parser) next() {
 		return
 	}
 	p.scanner.next()
+}
+
+// newlineSemi is called after a token that ends a line as a name does but
+// after which the scanner inserts no semicolon, such as the * of import
+// "p" as * or the > of List<int>: if the current token is on a later line
+// than line, it inserts the semicolon the scanner would have.
+func (p *parser) newlineSemi(line uint) {
+	if p.tok == _Semi || p.tok == _EOF || p.line == line {
+		return
+	}
+	cur := p.tokenState()
+	p.ahead = append([]tokenState{cur}, p.ahead...)
+	p.tok, p.lit = _Semi, "newline"
 }
 
 // peek returns the i'th token after the current token (peek(0) is the

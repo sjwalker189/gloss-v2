@@ -55,7 +55,8 @@ func hasSuffix(s, suffix string) bool {
 
 // GoImportHeader rewrites the Gloss import forms in b, the package clause
 // and imports of a Gloss file, into Go's, so that go/parser can read the
-// imports: "p" as name becomes name "p", and "p" as { a, b } becomes _ "p"
+// imports: "p" as name becomes name "p", "p" as * becomes . "p", and
+// "p" as { a, b } becomes _ "p"
 // (go/build only needs the paths). Every byte keeps its offset, and
 // newlines stay where they are, so positions in errors don't change. The
 // result shares no memory with b.
@@ -90,13 +91,16 @@ func GoImportHeader(b []byte) []byte {
 			}
 			end := i
 			k := skipBlanks(b, end)
-			if k == end || k+2 >= len(b) || b[k] != 'a' || b[k+1] != 's' || !(isBlank(b[k+2]) || b[k+2] == '{') {
+			if k == end || k+2 >= len(b) || b[k] != 'a' || b[k+1] != 's' || !(isBlank(b[k+2]) || b[k+2] == '{' || b[k+2] == '*') {
 				continue
 			}
 			m := skipBlanks(b, k+2)
 			var name []byte
 			stop := m
-			if m < len(b) && b[m] == '{' {
+			if m < len(b) && b[m] == '*' {
+				stop = m + 1
+				name = []byte{'.'}
+			} else if m < len(b) && b[m] == '{' {
 				for stop < len(b) && b[stop] != '}' {
 					stop++
 				}

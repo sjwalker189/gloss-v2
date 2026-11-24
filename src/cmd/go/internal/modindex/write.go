@@ -11,7 +11,7 @@ import (
 	"sort"
 )
 
-const indexVersion = "gl index v4" // 11 bytes; Gloss: indexes .gl files too. (plus \n), to align uint32s in index
+const indexVersion = "gl index v5" // 11 bytes; Gloss: indexes .gl files too. (plus \n), to align uint32s in index
 
 // encodeModuleBytes produces the encoded representation of the module index.
 // encodeModuleBytes may modify the packages slice.

@@ -24,7 +24,7 @@ generation, so the optimizer, the garbage collector and the debugger work
 unchanged.
 
 ```gloss
-import "strings" as { toUpper }  // import names; "fmt" as format renames
+import "strings" as { toUpper }  // import names; "fmt" as format renames; "math" as * imports all
 
 // Types are declared keyword first; methods go in the braces, with self
 pub struct Counter {
@@ -146,7 +146,7 @@ fn validate(o Order) Result[Order, error] { todo "check stock levels" }
 | Arrow functions | `x => e`, `(a, b int) => { ... }`; parameter types from the expected function type; result types from the body |
 | Type declarations | keyword first: `struct T { ... }`, `enum T { ... }`, `interface T { ... }`, generic as `struct Box[T any] { ... }`; other defined types and aliases keep `type` (`type Celsius float`, `type ID = int \| string`). Local types too (`struct Seg { ... }` in a function), without methods. `type T struct {...}` is an error |
 | Methods | declared in their type's braces, mixed with its fields or variants: `fn m()` has the receiver `self`, a copy of the value (immutable, like a parameter); `mut fn m()` has `self` as a pointer (`*T`), so it can change the value. `pub fn`, `pub mut fn`. A type that isn't a struct, enum or interface takes a block of methods after its type: `type Celsius float { fn f() float { ... } }`. Methods with Go's receiver syntax, `fn (r T) m()`, are an error (`glosstool v1` rewrites them) |
-| Imports | `import "fmt" as format` renames a package; `import "strings" as { toUpper, repeat }` declares the named members in the file (written lowerCamel, as they are called) without declaring the package. Go's `import f "fmt"` and dot imports are errors |
+| Imports | `import "fmt" as format` renames a package; `import "strings" as { toUpper, repeat }` declares the named members in the file (written lowerCamel, as they are called) without declaring the package; `import "math" as *` declares everything the package exports. Go's `import f "fmt"` and `import . "fmt"` are errors |
 | Functions | declared with `fn`; `pub` marks what other packages can use (`pub fn`, `pub struct`, `pub enum`, `pub interface`, `pub type`, `pub var`, `pub const`, methods), and capitalization doesn't decide visibility: functions, methods and local variables are lowerCamelCase, and a `pub` function's Go name is capitalized (`pub fn words` is Go's `Words`, so a `pub fn string()` method satisfies `fmt.Stringer`). Go's functions and methods are called in lowerCamelCase too: `fmt.println` is `fmt.Println`, and a leading initialism is lower case (`utf8.validString`, `http.newRequest`; `URLPath` is `urlPath`). Types, constants and package variables start with a capital letter: `time.Saturday`, `math.Pi`, `io.EOF`. A struct field marked `pub` (`pub name string`) is visible to other packages (and to Go's reflection, as in `encoding/json`); other fields are private to the package. The methods of a `pub` interface are pub (so `pub` methods and Go's implement it), and a method of another interface can be marked `pub` (`pub flush() error`). A private field and a `pub` method may share a name (`next`): `x.next()` calls the method, and `(x.next)()` a function the field holds. Keywords can follow `.` (`xs.map`, `errors.is`) |
 | Labeled arguments | `f(a: 1, b: 2)` in any order, `f(:a)` for `f(a: a)`; a call is all positional or all labeled |
 | Default values | `fn dial(host string, port int = 80, tls bool = false)`: trailing parameters of a declared function or method can have constant default values; a call leaves them out from the end, or labels the others (`dial(host: "x", tls: true)`). A function value's type has no defaults. Each default is a hidden package constant (`GlossDefault_dial_port`), so callers in other packages see it |
@@ -197,7 +197,7 @@ layer between Gloss and Go):
 | `nil` as a pointer | `Option[*T]`; pointers are never nil |
 | Changing parameters and receivers | a local copy, a new value returned, a pointer, or a `mut fn` |
 | `type T struct {...}`, methods `fn (r T) m()` | `struct T { ... fn m() ... }` with `self` |
-| Renamed and dot imports, `import f "fmt"` | `import "fmt" as f`, `import "fmt" as { names }` |
+| Renamed and dot imports, `import f "fmt"` | `import "fmt" as f`, `import "fmt" as { names }`, `import "fmt" as *` |
 | Typestate (methods of instantiations), `move struct`, `Ref[T]` | methods of the generic type, `match typeof`, pointers |
 | `go`, `chan T`, `<-`, `select`, and Gloss's `spawn`/`chan[T]` | `sync.spawn`, `sync.Channel[T]`, `sync.select` |
 | `iota` | enums |

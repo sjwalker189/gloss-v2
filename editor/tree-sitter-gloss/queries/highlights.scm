@@ -371,3 +371,5 @@
 (match_arm
   pattern: (identifier) @variable.builtin
   (#eq? @variable.builtin "_"))
+
+(import_all) @character.special

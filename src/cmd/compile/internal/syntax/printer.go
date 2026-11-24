@@ -837,10 +837,13 @@ func (p *printer) printRawNode(n Node) {
 		if n.Group == nil {
 			p.print(_Import, blank)
 		}
-		if n.LocalPkgName != nil {
+		if n.LocalPkgName != nil && !n.All {
 			p.print(n.LocalPkgName, blank)
 		}
 		p.print(n.Path)
+		if n.All {
+			p.print(blank, _Name, "as", blank, _Star)
+		}
 		if n.Names != nil {
 			p.print(blank, _Name, "as", blank, _Lbrace, blank)
 			for i, name := range n.Names {

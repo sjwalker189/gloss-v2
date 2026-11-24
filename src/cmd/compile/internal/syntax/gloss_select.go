@@ -41,6 +41,11 @@ func (p *parser) noteSyncImport(d *ImportDecl) {
 	if !p.gloss || d.Path == nil || d.Path.Bad || d.Path.Value != `"sync"` {
 		return
 	}
+	if d.All {
+		// import "sync" as *
+		p.syncNames = map[string]bool{"select": true, "otherwise": true}
+		return
+	}
 	if d.Names != nil {
 		for _, n := range d.Names {
 			if n.Value == "select" || n.Value == "otherwise" {

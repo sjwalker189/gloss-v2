@@ -52,6 +52,7 @@ func TestGoImportHeader(t *testing.T) {
 		{"import (\n\t\"strings\" as { toUpper,\n\trepeat }\n\t\"os\" // c\n)", "import (\n\t_ \"strings\"            \n         \n\t\"os\" // c\n)"},
 		{`import "a" // "b" as c`, `import "a" // "b" as c`},
 		{"import \"a\" as _", "import _ \"a\"   "},
+		{`import "strings" as *`, `import . "strings"   `},
 	}
 	for _, tt := range tests {
 		if got := string(GoImportHeader([]byte(tt.in))); got != tt.want {
