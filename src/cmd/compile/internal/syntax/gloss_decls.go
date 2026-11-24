@@ -164,40 +164,11 @@ func (p *parser) typeMethod(d *TypeDecl) *FuncDecl {
 	fnPos := p.pos()
 	p.want(_Func)
 
-	// The receiver: self T, self T[P, ...], or self *T... for mut fn.
+	// The receiver: self T, self T<P, ...>, or self *T... for mut fn.
 	recv := new(Field)
 	recv.pos = fnPos
 	recv.Name = NewName(fnPos, "self")
-	var rt Expr = NewName(fnPos, d.Name.Value)
-	if len(d.TParamList) > 0 {
-		ix := new(IndexExpr)
-		ix.pos = fnPos
-		ix.Angle = true
-		ix.X = rt
-		var args []Expr
-		for _, tp := range d.TParamList {
-			if tp.Name != nil {
-				args = append(args, NewName(fnPos, tp.Name.Value))
-			}
-		}
-		if len(args) == 1 {
-			ix.Index = args[0]
-		} else {
-			l := new(ListExpr)
-			l.pos = fnPos
-			l.ElemList = args
-			ix.Index = l
-		}
-		rt = ix
-	}
-	if f.Mut {
-		star := new(Operation)
-		star.pos = fnPos
-		star.Op = Mul
-		star.X = rt
-		rt = star
-	}
-	recv.Type = rt
+	recv.Type = p.recvType(d, fnPos, f.Mut)
 	f.Recv = recv
 
 	if p.tok != _Name && p.tok >= _Break && p.tok <= _Var {
@@ -209,6 +180,13 @@ func (p *parser) typeMethod(d *TypeDecl) *FuncDecl {
 	}
 	p.declParams = true
 	f.TParamList, f.Type = p.funcType("") // (the prelude's methods can have type parameters)
+	for _, r := range f.Type.ResultList {
+		// A result of type self has the receiver's type, *T in a mut
+		// fn: mut fn set(v int) self { ...; return self } chains.
+		if n, ok := r.Type.(*Name); ok && n.Value == "self" {
+			r.Type = p.recvType(d, n.Pos(), f.Mut)
+		}
+	}
 	if p.tok == _Lbrace {
 		f.Body = p.funcBody()
 	} else {
@@ -400,4 +378,39 @@ func typeArgsFollow(tok token, op Operator) bool {
 		return op == Pipe
 	}
 	return false
+}
+
+// recvType returns the type of self in a method of the type declaration
+// d at pos: T, T<P, ...> if d is generic, and a pointer to it in a mut fn.
+func (p *parser) recvType(d *TypeDecl, pos Pos, mut bool) Expr {
+	var rt Expr = NewName(pos, d.Name.Value)
+	if len(d.TParamList) > 0 {
+		ix := new(IndexExpr)
+		ix.pos = pos
+		ix.Angle = true
+		ix.X = rt
+		var args []Expr
+		for _, tp := range d.TParamList {
+			if tp.Name != nil {
+				args = append(args, NewName(pos, tp.Name.Value))
+			}
+		}
+		if len(args) == 1 {
+			ix.Index = args[0]
+		} else {
+			l := new(ListExpr)
+			l.pos = pos
+			l.ElemList = args
+			ix.Index = l
+		}
+		rt = ix
+	}
+	if mut {
+		star := new(Operation)
+		star.pos = pos
+		star.Op = Mul
+		star.X = rt
+		rt = star
+	}
+	return rt
 }
