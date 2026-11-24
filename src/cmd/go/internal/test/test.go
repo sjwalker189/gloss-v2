@@ -1044,7 +1044,7 @@ func runTest(ctx context.Context, cmd *base.Command, args []string) {
 				}
 				stdout = json
 			}
-			fmt.Fprintf(stdout, "FAIL\t%s [setup failed]\n", p.ImportPath)
+			fmt.Fprintf(stdout, "FAIL\t%s [setup failed]\n", base.GlossPath(p.ImportPath))
 			base.SetExitStatus(1)
 		}
 
@@ -1521,7 +1521,7 @@ func (r *runTestActor) Act(b *work.Builder, ctx context.Context, a *work.Action)
 			}
 		}
 		a.Failed = nil
-		fmt.Fprintf(stdout, "FAIL\t%s [build failed]\n", a.Package.ImportPath)
+		fmt.Fprintf(stdout, "FAIL\t%s [build failed]\n", base.GlossPath(a.Package.ImportPath))
 		// Tell the JSON converter that this was a failure, not a passing run.
 		err = errors.New("build failed")
 		base.SetExitStatus(1)
@@ -1559,7 +1559,7 @@ func (r *runTestActor) Act(b *work.Builder, ctx context.Context, a *work.Action)
 			}
 		}
 		if reportNoTestFiles {
-			fmt.Fprintf(stdout, "?   \t%s\t[no test files]\n", p.ImportPath)
+			fmt.Fprintf(stdout, "?   \t%s\t[no test files]\n", base.GlossPath(p.ImportPath))
 		}
 		if stdout == &buf {
 			a.TestOutput = &buf
@@ -1738,7 +1738,7 @@ func (r *runTestActor) Act(b *work.Builder, ctx context.Context, a *work.Action)
 			// line we're about to print (https://golang.org/issue/49317).
 			cmd.Stdout.Write([]byte("\n"))
 		}
-		fmt.Fprintf(cmd.Stdout, "ok  \t%s\t%s%s%s\n", a.Package.ImportPath, t, coveragePercentage(out), norun)
+		fmt.Fprintf(cmd.Stdout, "ok  \t%s\t%s%s%s\n", base.GlossPath(a.Package.ImportPath), t, coveragePercentage(out), norun)
 		r.c.saveOutput(a)
 	} else {
 		if testFailFast {
@@ -1775,7 +1775,7 @@ func (r *runTestActor) Act(b *work.Builder, ctx context.Context, a *work.Action)
 		if testJSON || testV.json {
 			prefix = "\x16"
 		}
-		fmt.Fprintf(cmd.Stdout, "%sFAIL\t%s\t%s\n", prefix, a.Package.ImportPath, t)
+		fmt.Fprintf(cmd.Stdout, "%sFAIL\t%s\t%s\n", prefix, base.GlossPath(a.Package.ImportPath), t)
 	}
 
 	if cmd.Stdout != &buf {
@@ -1802,8 +1802,10 @@ func (c *runCache) tryCacheWithID(b *work.Builder, a *work.Action, id string) bo
 		return false
 	}
 
-	if a.Package.Root == "" {
+	if a.Package.Root == "" && !(cfg.Gloss && a.Package.Internal.Local) {
 		// Caching does not apply to tests outside of any module, GOPATH, or GOROOT.
+		// (Gloss: a program's packages are local directories, and their
+		// tests are cached.)
 		if cache.DebugTest {
 			fmt.Fprintf(os.Stderr, "testcache: caching disabled for package outside of module root, GOPATH, or GOROOT: %s\n", a.Package.ImportPath)
 		}

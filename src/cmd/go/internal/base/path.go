@@ -13,6 +13,8 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+
+	"cmd/go/internal/cfg"
 )
 
 // UncachedCwd returns the current working directory.
@@ -91,4 +93,21 @@ func IsNull(path string) bool {
 		}
 	}
 	return false
+}
+
+// GlossPath returns how the gloss command shows the import path of a
+// package: a local directory's, _/abs/dir, relative to the current
+// directory (./syntax) when that is shorter.
+func GlossPath(importPath string) string {
+	if !cfg.Gloss || !strings.HasPrefix(importPath, "_/") {
+		return importPath
+	}
+	dir := importPath[1:]
+	if rel, err := filepath.Rel(Cwd(), dir); err == nil && len(rel) < len(dir) {
+		if rel == "." || strings.HasPrefix(rel, "..") {
+			return rel
+		}
+		return "./" + filepath.ToSlash(rel)
+	}
+	return dir
 }

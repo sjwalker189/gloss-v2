@@ -733,7 +733,7 @@ func loadImport(ld *modload.Loader, ctx context.Context, opts PackageOpts, pre *
 
 	if parent != nil {
 		path = glossImportPath(parent, path)
-		if build.IsLocalImport(path) && !parent.Internal.Local && hasGlossFiles(parent.GoFiles, parent.TestGoFiles, parent.XTestGoFiles) {
+		if !cfg.Gloss && build.IsLocalImport(path) && !parent.Internal.Local && hasGlossFiles(parent.GoFiles, parent.TestGoFiles, parent.XTestGoFiles) {
 			// Gloss: import "./syntax" in module app is import "app/syntax".
 			p := &Package{PackagePublic: PackagePublic{ImportPath: path, Incomplete: true}}
 			stk.Push(ImportInfo{Pkg: path, Pos: extractFirstImport(importPos)})
@@ -753,6 +753,15 @@ func loadImport(ld *modload.Loader, ctx context.Context, opts PackageOpts, pre *
 		parentIsStd = parent.Standard
 	}
 	bp, loaded, err := loadPackageData(ld, ctx, path, parentPath, srcDir, parentRoot, parentIsStd, mode)
+	if err != nil && cfg.Gloss && parent != nil && hasGlossFiles(parent.GoFiles, parent.TestGoFiles, parent.XTestGoFiles) && !build.IsLocalImport(path) {
+		if _, ok := err.(*build.NoGoError); !ok && strings.HasPrefix(err.Error(), "cannot find package") {
+			if rel, ok := glossRelativeImport(parent.Dir, path); ok {
+				err = ImportErrorf(path, "cannot find package %q: Gloss imports a program's own packages by relative path: import %q", path, rel)
+			} else {
+				err = ImportErrorf(path, "cannot find package %q: there is no such standard package, and a program's own packages are imported by relative path, as in import \"./syntax\"", path)
+			}
+		}
+	}
 	if loaded && pre != nil && !opts.IgnoreImports {
 		pre.preloadImports(ld, ctx, opts, bp.Imports, bp)
 	}
@@ -3748,4 +3757,35 @@ func hasGlossFiles(lists ...[]string) bool {
 		}
 	}
 	return false
+}
+
+// glossRelativeImport returns the relative import that likely means path,
+// imported from dir, when a gloss.mod or go.mod above dir names path's
+// module (as programs had them before Gloss dropped modules): the
+// directory path names under it.
+func glossRelativeImport(dir, path string) (string, bool) {
+	for d := dir; ; {
+		for _, name := range []string{"gloss.mod", "go.mod"} {
+			data, err := os.ReadFile(filepath.Join(d, name))
+			if err != nil {
+				continue
+			}
+			mod := modfile.ModulePath(data)
+			if rest, ok := strings.CutPrefix(path, mod+"/"); ok && mod != "" {
+				if rel, err := filepath.Rel(dir, filepath.Join(d, filepath.FromSlash(rest))); err == nil {
+					rel = filepath.ToSlash(rel)
+					if !strings.HasPrefix(rel, "..") {
+						rel = "./" + rel
+					}
+					return rel, true
+				}
+			}
+		}
+		parent := filepath.Dir(d)
+		if parent == d {
+			break
+		}
+		d = parent
+	}
+	return "", false
 }

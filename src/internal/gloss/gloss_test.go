@@ -60,3 +60,41 @@ func TestGoImportHeader(t *testing.T) {
 		}
 	}
 }
+
+func TestPackageName(t *testing.T) {
+	for _, tc := range []struct {
+		path    string
+		hasMain bool
+		want    string
+	}{
+		{"_/home/ada/app/syntax", false, "syntax"},
+		{"_/home/ada/app", true, "main"},
+		{"/home/ada/my-lexer", false, "my_lexer"},
+		{"gloss/std/time", false, "time"},
+		{"2d", false, "_2d"},
+	} {
+		if got := PackageName(tc.path, tc.hasMain); got != tc.want {
+			t.Errorf("PackageName(%q, %v) = %q, want %q", tc.path, tc.hasMain, got, tc.want)
+		}
+	}
+}
+
+func TestPackageClause(t *testing.T) {
+	for _, tc := range []struct {
+		src             string
+		clause, hasMain bool
+	}{
+		{"package main\n\nfn main() {}\n", true, true},
+		{"// A comment.\n/* another */\npackage syntax\n", true, false},
+		{"import \"fmt\"\n\nfn main() {\n}\n", false, true},
+		{"pub fn lexer() {}\n\nfn mainly() {}\n", false, false},
+		{"packages := 1\n", false, false},
+	} {
+		if got := HasPackageClause([]byte(tc.src)); got != tc.clause {
+			t.Errorf("HasPackageClause(%q) = %v, want %v", tc.src, got, tc.clause)
+		}
+		if got := DeclaresMain([]byte(tc.src)); got != tc.hasMain {
+			t.Errorf("DeclaresMain(%q) = %v, want %v", tc.src, got, tc.hasMain)
+		}
+	}
+}

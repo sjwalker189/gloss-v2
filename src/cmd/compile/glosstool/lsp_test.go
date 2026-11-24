@@ -639,16 +639,17 @@ fn main() {
 }
 
 // TestLSPRenameAcrossPackages checks that references and rename of a pub
-// function include its uses in another package of the module.
+// function include its uses in another package of the program, which
+// imports it relatively, and that files need no package clause.
 func TestLSPRenameAcrossPackages(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(goroot(), "bin", "gloss")); err != nil {
 		t.Skip("needs the built gloss toolchain")
 	}
 	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, "gloss.mod"), []byte("module example.com/app\n\ngo 1.27\n"), 0o666)
+	os.MkdirAll(filepath.Join(dir, ".git"), 0o777) // the program's root
 	os.MkdirAll(filepath.Join(dir, "util"), 0o777)
-	const lib = "package util\n\n// greet greets.\npub fn greet(name string) string { return \"hi \" + name }\n"
-	const app = "package main\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/app/util\"\n)\n\nfn main() {\n\tfmt.println(util.greet(\"a\"), util.greet(\"b\"))\n}\n"
+	const lib = "// A comment.\n\n// greet greets.\npub fn greet(name string) string { return \"hi \" + name }\n"
+	const app = "import (\n\t\"fmt\"\n\n\t\"./util\"\n)\n\nfn main() {\n\tfmt.println(util.greet(\"a\"), util.greet(\"b\"))\n}\n"
 	libPath := filepath.Join(dir, "util", "util.gl")
 	os.WriteFile(libPath, []byte(lib), 0o666)
 	os.WriteFile(filepath.Join(dir, "main.gl"), []byte(app), 0o666)

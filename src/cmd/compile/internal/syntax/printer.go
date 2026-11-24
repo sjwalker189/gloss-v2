@@ -953,6 +953,11 @@ func (p *printer) printRawNode(n Node) {
 
 	// files
 	case *File:
+		if n.PkgImplicit {
+			// Gloss: a file without a package clause.
+			p.printDeclList(n.DeclList)
+			break
+		}
 		p.print(_Package, blank, n.PkgName)
 		if len(n.DeclList) > 0 {
 			p.print(_Semi, newline, newline)

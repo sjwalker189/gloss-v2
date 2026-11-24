@@ -149,3 +149,80 @@ func skipBlanks(b []byte, i int) int {
 func isIdentByte(c byte) bool {
 	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '_' || c >= 0x80
 }
+
+// PackageName returns the name of a Gloss package whose files have no
+// package clause: main if it declares fn main, and otherwise the last
+// element of its import path or directory, made an identifier
+// (my-lexer is my_lexer).
+func PackageName(path string, hasMain bool) string {
+	if hasMain {
+		return "main"
+	}
+	for i := len(path) - 1; i >= 0; i-- {
+		if path[i] == '/' || path[i] == '\\' {
+			path = path[i+1:]
+			break
+		}
+	}
+	b := []byte(path)
+	for i, c := range b {
+		if !isIdentByte(c) {
+			b[i] = '_'
+		}
+	}
+	if len(b) == 0 || '0' <= b[0] && b[0] <= '9' {
+		b = append([]byte{'_'}, b...)
+	}
+	return string(b)
+}
+
+// HasPackageClause reports whether the Gloss source src starts, after
+// comments and blank space, with a package clause.
+func HasPackageClause(src []byte) bool {
+	i := skipComments(src, 0)
+	const kw = "package"
+	return len(src)-i > len(kw) && string(src[i:i+len(kw)]) == kw && isBlank(src[i+len(kw)])
+}
+
+// DeclaresMain reports whether the Gloss source src declares a top-level
+// function main: a line starting fn main(.
+func DeclaresMain(src []byte) bool {
+	for i := 0; i < len(src); {
+		if hasPrefixAt(src, i, "fn main(") || hasPrefixAt(src, i, "fn main (") {
+			return true
+		}
+		for i < len(src) && src[i] != '\n' {
+			i++
+		}
+		i++
+	}
+	return false
+}
+
+func hasPrefixAt(b []byte, i int, s string) bool {
+	return len(b)-i >= len(s) && string(b[i:i+len(s)]) == s
+}
+
+// skipComments returns the index of the first byte at or after i that
+// isn't blank or in a comment.
+func skipComments(b []byte, i int) int {
+	for i < len(b) {
+		switch {
+		case isBlank(b[i]):
+			i++
+		case hasPrefixAt(b, i, "//"):
+			for i < len(b) && b[i] != '\n' {
+				i++
+			}
+		case hasPrefixAt(b, i, "/*"):
+			i += 2
+			for i < len(b) && !hasPrefixAt(b, i, "*/") {
+				i++
+			}
+			i += 2
+		default:
+			return i
+		}
+	}
+	return i
+}

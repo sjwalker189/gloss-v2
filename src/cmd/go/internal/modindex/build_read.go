@@ -276,6 +276,18 @@ func readComments(f io.Reader) ([]byte, error) {
 // It only returns an error if there are problems reading the file,
 // not for syntax errors in the file itself.
 func readGoInfo(f io.Reader, info *fileInfo) error {
+	if gloss.IsGlossFile(info.name) {
+		// Gloss: a file may leave out its package clause (as in go/build).
+		src, err := io.ReadAll(f)
+		if err != nil {
+			return err
+		}
+		if !gloss.HasPackageClause(src) {
+			info.glossImplicit = true
+			src = append([]byte("package _;"), src...)
+		}
+		f = bytes.NewReader(src)
+	}
 	r := newImportReader(info.name, f)
 
 	r.readKeyword("package")

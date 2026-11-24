@@ -434,6 +434,11 @@ func Getenv(key string) string {
 			panic("internal error: invalid Getenv " + key)
 		}
 	}
+	if key == "GO111MODULE" && Gloss {
+		// Gloss has no modules: a directory is a package, and a program
+		// imports its own packages by relative path (import "./syntax").
+		return "off"
+	}
 	val := os.Getenv(key)
 	if key == "GOROOT" && Gloss && val != "" && !isGlossRoot(val) {
 		val = "" // Gloss: Go's own GOROOT is ignored (see findGOROOT)

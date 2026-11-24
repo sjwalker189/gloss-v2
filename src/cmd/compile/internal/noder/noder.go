@@ -78,6 +78,12 @@ func LoadPackage(filenames []string) {
 	}
 	base.Timer.AddEvent(int64(lines), "lines")
 
+	files := make([]*syntax.File, len(noders))
+	for i, p := range noders {
+		files[i] = p.file
+	}
+	syntax.GlossPackageName(files, base.Ctxt.Pkgpath)
+
 	if !checkGlossFiles(&m, noders) {
 		base.ErrorExit()
 	}

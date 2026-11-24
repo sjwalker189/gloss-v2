@@ -121,7 +121,13 @@ func (s *server) importerRefs(ps *pkgState, obj types2.Object) []ref {
 	pkgPath := obj.Pkg().Path()
 	quoted := []byte(strconv.Quote(pkgPath))
 	var out []ref
-	filepath.WalkDir(moduleRoot(ps.dir), func(path string, d fs.DirEntry, err error) error {
+	root := moduleRoot(ps.dir)
+	s.mu.Lock()
+	if r := uriToPath(s.root); s.root != "" && (ps.dir == r || strings.HasPrefix(ps.dir, r+string(filepath.Separator))) {
+		root = r
+	}
+	s.mu.Unlock()
+	filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
@@ -133,6 +139,24 @@ func (s *server) importerRefs(ps *pkgState, obj types2.Object) []ref {
 				return nil
 			}
 			files, _ := filepath.Glob(filepath.Join(path, "*.gl"))
+			quoted := quoted
+			if dir, ok := strings.CutPrefix(pkgPath, "_"); ok {
+				// A package in a local directory, imported relatively:
+				// import "./syntax", or "../syntax".
+				from := path
+				if real, err := filepath.EvalSymlinks(from); err == nil {
+					from = real // as the gloss command names dir
+				}
+				rel, err := filepath.Rel(from, filepath.FromSlash(dir))
+				if err != nil {
+					return nil
+				}
+				rel = filepath.ToSlash(rel)
+				if !strings.HasPrefix(rel, "..") {
+					rel = "./" + rel
+				}
+				quoted = []byte(strconv.Quote(rel))
+			}
 			imports := false
 			for _, f := range files {
 				if b, err := os.ReadFile(f); err == nil && bytes.Contains(b, quoted) {
@@ -526,11 +550,11 @@ func (s *server) workspaceSymbols(query string) any {
 	return out
 }
 
-// moduleRoot returns the directory of the gloss.mod or go.mod above dir,
-// or dir.
+// moduleRoot returns the directory of the program dir is in: the
+// directory above it with a .git, gloss.mod or go.mod, or else dir.
 func moduleRoot(dir string) string {
 	for d := dir; ; d = filepath.Dir(d) {
-		for _, f := range []string{"gloss.mod", "go.mod"} {
+		for _, f := range []string{".git", "gloss.mod", "go.mod"} {
 			if _, err := os.Stat(filepath.Join(d, f)); err == nil {
 				return d
 			}

@@ -439,13 +439,19 @@ func (p *parser) fileOrNil() *File {
 	// PackageClause
 	f.GoVersion = p.goVersion
 	p.top = false
-	if !p.got(_Package) {
-		p.syntaxError("package statement must be first")
-		return nil
+	if p.gloss && p.tok != _Package {
+		// Gloss: the package clause may be left out.
+		f.PkgName = NewName(p.pos(), "")
+		f.PkgImplicit = true
+	} else {
+		if !p.got(_Package) {
+			p.syntaxError("package statement must be first")
+			return nil
+		}
+		f.Pragma = p.takePragma()
+		f.PkgName = p.name()
+		p.want(_Semi)
 	}
-	f.Pragma = p.takePragma()
-	f.PkgName = p.name()
-	p.want(_Semi)
 
 	// don't bother continuing if package clause has errors
 	if p.first != nil {

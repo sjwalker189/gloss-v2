@@ -87,11 +87,18 @@ func glossStderr() {
 var goCommand = regexp.MustCompile(`(^|[\s'"(])go (bug|build|clean|doc|env|fix|fmt|generate|get|help|install|list|mod|run|telemetry|test|tool|version|vet|work)\b`)
 
 // glossText rewrites one line of the command's output for gloss.
+// localPkg matches the import path of a local directory's package.
+var localPkg = regexp.MustCompile(`_/[^\s:"']+`)
+
 func glossText(line string) string {
 	if rest, ok := strings.CutPrefix(line, "go: "); ok {
 		line = "gloss: " + rest
 	}
 	line = goCommand.ReplaceAllString(line, "${1}gloss $2")
+	if strings.Contains(line, "_/") {
+		// A local directory's package, _/abs/dir: as ./dir.
+		line = localPkg.ReplaceAllStringFunc(line, base.GlossPath)
+	}
 	if cfg.UsingGlossMod() {
 		line = strings.ReplaceAll(line, "go.mod", "gloss.mod")
 		line = strings.ReplaceAll(line, "go.sum", "gloss.sum")

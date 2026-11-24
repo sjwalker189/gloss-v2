@@ -229,8 +229,10 @@ func ReadComments(f io.Reader) ([]byte, error) {
 func ReadImports(f io.Reader, reportSyntaxError bool, imports *[]string) ([]byte, error) {
 	r := newImportReader(bufio.NewReader(f))
 
-	r.readKeyword("package")
-	r.readIdent()
+	if r.peekByte(true) == 'p' && r.packageAhead() {
+		r.readKeyword("package")
+		r.readIdent()
+	} // else Gloss: a file without a package clause
 	for r.peekByte(true) == 'i' && r.importAhead() {
 		r.readKeyword("import")
 		if r.peekByte(true) == '(' {
@@ -271,4 +273,15 @@ func (r *importReader) importAhead() bool {
 		return false
 	}
 	return err != nil || len(b) == len("mport") || !isIdent(b[len("mport")])
+}
+
+// packageAhead reports whether the input, at the byte r.peek ('p'), is
+// the keyword package, rather than a Gloss declaration (pub fn f() ...)
+// in a file without a package clause.
+func (r *importReader) packageAhead() bool {
+	b, err := r.b.Peek(len("ackage") + 1)
+	if len(b) < len("ackage") || string(b[:len("ackage")]) != "ackage" {
+		return false
+	}
+	return err != nil || len(b) == len("ackage") || !isIdent(b[len("ackage")])
 }

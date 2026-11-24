@@ -938,7 +938,16 @@ Found:
 		}
 
 		var pkg string
-		if info.parsed != nil {
+		if info.glossImplicit {
+			// Gloss: a file without a package clause is in the package
+			// its directory's other files name, or else main if one of
+			// them declares fn main, or else the one its directory names.
+			if p.Name != "" && !strings.HasSuffix(p.Name, "_test") {
+				pkg = p.Name
+			} else {
+				pkg = glossDirPackageName(ctxt, p.Dir, dirs)
+			}
+		} else if info.parsed != nil {
 			pkg = info.parsed.Name.Name
 			if pkg == "documentation" {
 				p.IgnoredGoFiles = append(p.IgnoredGoFiles, name)
@@ -1415,14 +1424,18 @@ var dummyPkg Package
 
 // fileInfo records information learned about a file included in a build.
 type fileInfo struct {
-	name       string // full name including dir
-	header     []byte
-	fset       *token.FileSet
-	parsed     *ast.File
-	parseErr   error
-	imports    []fileImport
-	embeds     []fileEmbed
-	directives []Directive
+	name   string // full name including dir
+	header []byte
+
+	// Gloss: a file without a package clause, and whether it declares
+	// fn main.
+	glossImplicit, glossMain bool
+	fset                     *token.FileSet
+	parsed                   *ast.File
+	parseErr                 error
+	imports                  []fileImport
+	embeds                   []fileEmbed
+	directives               []Directive
 }
 
 type fileImport struct {
@@ -2044,4 +2057,26 @@ func IsLocalImport(path string) bool {
 // no longer vary by architecture; they are compile, link, .o, and a.out, respectively.
 func ArchChar(goarch string) (string, error) {
 	return "?", errors.New("architecture letter no longer used")
+}
+
+// glossDirPackageName returns the name of the Gloss package in dir whose
+// files have no package clause: main if one of them declares fn main, and
+// otherwise the name of dir.
+func glossDirPackageName(ctxt *Context, dir string, dirs []fs.DirEntry) string {
+	for _, d := range dirs {
+		name := d.Name()
+		if d.IsDir() || !gloss.IsGlossFile(name) || gloss.IsTestFile(name) {
+			continue
+		}
+		f, err := ctxt.openFile(ctxt.joinPath(dir, name))
+		if err != nil {
+			continue
+		}
+		src, _ := io.ReadAll(f)
+		f.Close()
+		if gloss.DeclaresMain(src) {
+			return "main"
+		}
+	}
+	return gloss.PackageName(dir, false)
 }

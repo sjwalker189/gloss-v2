@@ -10,6 +10,7 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"go/build"
 	"io"
 	"os"
 	"os/exec"
@@ -65,7 +66,7 @@ type exportEntry struct {
 // packages is looked up again after a few seconds, as they are edited,
 // and so is an import that didn't resolve, as it is being written.
 func (e exportEntry) fresh(path string) bool {
-	if e.file != "" && (!strings.Contains(strings.SplitN(path, "/", 2)[0], ".") || strings.HasPrefix(e.file, goroot())) {
+	if e.file != "" && !strings.HasPrefix(path, "_/") && (!strings.Contains(strings.SplitN(path, "/", 2)[0], ".") || strings.HasPrefix(e.file, goroot())) {
 		return true // a standard package
 	}
 	return time.Since(e.when) < 3*time.Second
@@ -182,6 +183,15 @@ func (im *exportImporter) Import(path string) (*types2.Package, error) {
 		path = glossStdPath(path)
 	}
 	resolveExports(im.dir, []string{path})
+	if build.IsLocalImport(path) {
+		// import "./syntax": the gloss command names the package by
+		// its directory, _/abs/dir/syntax.
+		dir := im.dir
+		if real, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = real // as the gloss command sees it
+		}
+		path = "_" + filepath.ToSlash(filepath.Join(dir, path))
+	}
 	exportMu.Lock()
 	file := exports[path].file
 	exportMu.Unlock()
@@ -239,6 +249,7 @@ func (s *server) checkPackage(dir string) *pkgState {
 		f    *syntax.File
 	}
 	var all []parsedFile
+	implicit := false
 	for _, path := range sorted {
 		text, ok := s.text(path)
 		if !ok {
@@ -257,8 +268,22 @@ func (s *server) checkPackage(dir string) *pkgState {
 			ps.lines = make(map[string][]string)
 		}
 		ps.lines[path] = strings.Split(text, "\n")
-		if !strings.HasSuffix(path, "_test.gl") && pkgName == "" {
+		if !strings.HasSuffix(path, "_test.gl") && pkgName == "" && !f.PkgImplicit {
 			pkgName = f.PkgName.Value
+		}
+		implicit = implicit || f.PkgImplicit
+	}
+	if implicit {
+		// Gloss: files without a package clause (see syntax.GlossPackageName).
+		var files []*syntax.File
+		for _, pf := range all {
+			files = append(files, pf.f)
+		}
+		syntax.GlossPackageName(files, packagePath(dir))
+		for _, pf := range all {
+			if !strings.HasSuffix(pf.path, "_test.gl") && pkgName == "" {
+				pkgName = pf.f.PkgName.Value
+			}
 		}
 	}
 	for _, pf := range all {

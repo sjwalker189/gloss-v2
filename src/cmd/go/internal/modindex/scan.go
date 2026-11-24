@@ -237,7 +237,12 @@ func importRaw(modroot, reldir string) *rawPackage {
 			binaryOnly:           info.binaryOnly,
 			directives:           info.directives,
 		}
-		if info.parsed != nil {
+		if info.glossImplicit {
+			// Gloss: a file without a package clause is in main if a
+			// file of its directory declares fn main, and otherwise in
+			// the package its directory names.
+			rf.pkgName = glossDirPackageName(absdir, entries)
+		} else if info.parsed != nil {
 			rf.pkgName = info.parsed.Name.Name
 		}
 
@@ -289,4 +294,19 @@ func extractCgoDirectives(doc string) []string {
 		out = append(out, line)
 	}
 	return out
+}
+
+// glossDirPackageName returns the name of the Gloss package in dir whose
+// files have no package clause (see go/build).
+func glossDirPackageName(dir string, entries []fs.DirEntry) string {
+	for _, d := range entries {
+		name := d.Name()
+		if d.IsDir() || !gloss.IsGlossFile(name) || gloss.IsTestFile(name) {
+			continue
+		}
+		if src, err := fsys.ReadFile(filepath.Join(dir, name)); err == nil && gloss.DeclaresMain(src) {
+			return "main"
+		}
+	}
+	return gloss.PackageName(dir, false)
 }

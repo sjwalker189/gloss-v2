@@ -4,7 +4,11 @@
 
 package syntax
 
-import "fmt"
+import (
+	"fmt"
+	"internal/gloss"
+	"strings"
+)
 
 // ----------------------------------------------------------------------------
 // Nodes
@@ -44,6 +48,10 @@ type File struct {
 	EOF       Pos
 	GoVersion string
 	Gloss     bool // file was parsed in GlossMode
+
+	// Gloss: the file has no package clause; PkgName is filled in
+	// with the package's name (see GlossPackageName).
+	PkgImplicit bool
 	node
 }
 
@@ -722,4 +730,34 @@ type Comment struct {
 	Kind CommentKind
 	Text string
 	Next *Comment
+}
+
+// GlossPackageName fills in the package name of the Gloss files that
+// have no package clause (see File.PkgImplicit): the name the other files
+// give, or else main if one of them declares fn main, or else the last
+// element of path, the package's import path, as an identifier.
+func GlossPackageName(files []*File, path string) {
+	name := ""
+	hasMain := false
+	for _, f := range files {
+		if f == nil {
+			continue
+		}
+		if !f.PkgImplicit && name == "" && !strings.HasSuffix(f.PkgName.Value, "_test") {
+			name = f.PkgName.Value
+		}
+		for _, d := range f.DeclList {
+			if fd, ok := d.(*FuncDecl); ok && fd.Recv == nil && fd.Name != nil && fd.Name.Value == "main" {
+				hasMain = true
+			}
+		}
+	}
+	if name == "" {
+		name = gloss.PackageName(path, hasMain)
+	}
+	for _, f := range files {
+		if f != nil && f.PkgImplicit {
+			f.PkgName.Value = name
+		}
+	}
 }
