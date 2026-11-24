@@ -563,6 +563,14 @@ func (s *server) completion(path string, p position) any {
 		return items
 	}
 
+	// A value of an expected enum type: its variants first, then the
+	// names in scope.
+	for _, v := range ps.valueVariants(path, p, before, qual) {
+		if strings.HasPrefix(v.name, prefix) {
+			items = append(items, map[string]any{"label": v.name, "kind": kindEnumMember, "detail": v.detail, "sortText": "0" + v.name, "preselect": true})
+		}
+	}
+
 	// A name: the names in scope.
 	pos := syntax.MakePos(fileBase(ps, path), uint(p.Line+1), uint(p.Character+1))
 	if ps.pkg != nil {

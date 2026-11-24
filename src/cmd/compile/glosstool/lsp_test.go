@@ -250,6 +250,7 @@ fn main() {
 	case Er
 	}
 }
+
 `
 
 // TestLSPPatternCompletion checks that completion in the pattern of a
@@ -287,6 +288,78 @@ func TestLSPPatternCompletion(t *testing.T) {
 		got := " " + strings.Join(labels, " ") + " "
 		if !strings.Contains(got, " "+tc.want+" ") || strings.Contains(got, " "+tc.not+" ") {
 			t.Errorf("completion after %q = %v, want %s and not %s", tc.needle, labels, tc.want, tc.not)
+		}
+	}
+}
+
+// TestLSPValueCompletion checks that completion where an enum value is
+// expected, as in return Some(| in a function returning Option<Kind>,
+// offers the variants of the type expected first. Each source has the one
+// incomplete line being written.
+func TestLSPValueCompletion(t *testing.T) {
+	if _, err := os.Stat(filepath.Join(goroot(), "bin", "gloss")); err != nil {
+		t.Skip("needs the built gloss toolchain")
+	}
+	const head = `package main
+
+enum Kind {
+	Package
+	Import
+	Pub
+}
+
+`
+	for _, tc := range []struct{ src, needle, want, not string }{
+		{`fn keyword(text string) Option<Kind> {
+	return match text {
+		"package" => Some(Package)
+		"import" => Some(
+		_ => None
+	}
+}
+`, `"import" => Some(`, "Import", "Ok"},
+		{`fn keyword(text string) Option<Kind> {
+	return match text {
+		"pub" => Some(Pu
+		_ => None
+	}
+}
+`, `"pub" => Some(Pu`, "Pub", "Package"},
+		{`fn first() Option<Kind> {
+	return Some(Im
+}
+`, "return Some(Im", "Import", "Pub"},
+		{`fn first() Option<Kind> {
+	return N
+}
+`, "return N", "None", "Some"},
+	} {
+		dir := t.TempDir()
+		os.WriteFile(filepath.Join(dir, "gloss.mod"), []byte("module example.com/m\n\ngo 1.27\n"), 0o666)
+		src := head + tc.src
+		path := filepath.Join(dir, "main.gl")
+		os.WriteFile(path, []byte(src), 0o666)
+		uri := pathToURI(path)
+		c := startLSP(t)
+		c.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{"uri": uri, "languageId": "gloss", "version": 1, "text": src}})
+		var pos map[string]any
+		for i, l := range strings.Split(src, "\n") {
+			if strings.HasSuffix(l, tc.needle) {
+				pos = map[string]any{"line": i, "character": len(l)}
+			}
+		}
+		res := c.call("textDocument/completion", map[string]any{"textDocument": map[string]any{"uri": uri}, "position": pos})
+		var items []struct{ Label, SortText string }
+		json.Unmarshal(res, &items)
+		var variants []string
+		for _, it := range items {
+			if it.SortText != "" {
+				variants = append(variants, it.Label)
+			}
+		}
+		got := " " + strings.Join(variants, " ") + " "
+		if !strings.Contains(got, " "+tc.want+" ") || strings.Contains(got, " "+tc.not+" ") {
+			t.Errorf("completion after %q: variants %v, want %s and not %s", tc.needle, variants, tc.want, tc.not)
 		}
 	}
 }
