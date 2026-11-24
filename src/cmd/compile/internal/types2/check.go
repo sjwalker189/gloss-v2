@@ -153,23 +153,23 @@ type Checker struct {
 	reported       bool                          // an error was reported (see variantPattern)
 	switchExprs    map[*syntax.SwitchExpr]*switchExprInfo
 	tries          map[*syntax.TryExpr]*tryInfo
-	goResults      map[*syntax.CallExpr]Type              // calls whose (..., error) results are a Result
-	variantExprs   map[syntax.Expr]bool                   // Gloss: expressions constructing enum values
-	sliceSpread    *syntax.SpreadExpr                     // Gloss: last argument ...s spreading a slice (see glossArgList)
-	prelude        *Package                               // the Gloss prelude, if any
-	written        map[*syntax.Name]string                // Gloss: the written values of renamed names (see rename)
-	isExprs        map[*syntax.IsExpr]int                 // checked x is T expressions: index of member T
-	narrowings     []narrowing                            // narrowed variables, for lowering
-	loopCalls      map[*syntax.CallExpr]*loopCall         // Gloss: prelude method calls expanded into loops
-	expandedFns    map[*syntax.FuncLit]bool               // Gloss: arrow functions whose bodies moved into loops
-	todos          map[syntax.Expr]todoInfo               // Gloss: todo expressions
-	echos          map[syntax.Expr]syntax.Expr            // Gloss: echo expressions and their operands
-	hasTemplates   bool                                   // Gloss: the package has template literals
-	nilCompares    []nilCompare                           // Gloss: comparisons of unions with nil
-	exprNarrowings map[*Var]*exprNarrowing                // Gloss: variables narrowed in the right operand of x is T && ...
-	narrowVar      *Var                                   // variable switched on, narrowed in union cases
-	contextRefs    map[*syntax.Name]bool                  // names denoting the implicit context
-	resultHint     Type                                   // expected result type of the call whose arguments are being checked
+	goResults      map[*syntax.CallExpr]Type      // calls whose (..., error) results are a Result
+	variantExprs   map[syntax.Expr]bool           // Gloss: expressions constructing enum values
+	sliceSpread    *syntax.SpreadExpr             // Gloss: last argument ...s spreading a slice (see glossArgList)
+	prelude        *Package                       // the Gloss prelude, if any
+	written        map[*syntax.Name]string        // Gloss: the written values of renamed names (see rename)
+	isExprs        map[*syntax.IsExpr]int         // checked x is T expressions: index of member T
+	narrowings     []narrowing                    // narrowed variables, for lowering
+	loopCalls      map[*syntax.CallExpr]*loopCall // Gloss: prelude method calls expanded into loops
+	expandedFns    map[*syntax.FuncLit]bool       // Gloss: arrow functions whose bodies moved into loops
+	todos          map[syntax.Expr]todoInfo       // Gloss: todo expressions
+	echos          map[syntax.Expr]syntax.Expr    // Gloss: echo expressions and their operands
+	hasTemplates   bool                           // Gloss: the package has template literals
+	nilCompares    []nilCompare                   // Gloss: comparisons of unions with nil
+	exprNarrowings map[*Var]*exprNarrowing        // Gloss: variables narrowed in the right operand of x is T && ...
+	narrowVar      *Var                           // variable switched on, narrowed in union cases
+	contextRefs    map[*syntax.Name]bool          // names denoting the implicit context
+	resultHint     Type                           // expected result type of the call whose arguments are being checked
 	// inferring holds the signatures of the arrow functions whose results
 	// are being inferred from their first return statement. The value is
 	// the return statement of an expression-bodied arrow function.
