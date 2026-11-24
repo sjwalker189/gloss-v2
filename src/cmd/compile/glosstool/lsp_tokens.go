@@ -82,6 +82,9 @@ func (s *server) semanticTokens(path string) any {
 		if !ok || !semanticOnly[tokenTypes[typ]] {
 			return true
 		}
+		if v, isVar := obj.(*types2.Var); isVar && v.Kind() == types2.RecvVar && v.Name() == "self" {
+			return true // self keeps the editor's builtin color
+		}
 		if ps.info.Defs[name] != nil {
 			mods |= modDeclaration
 		}

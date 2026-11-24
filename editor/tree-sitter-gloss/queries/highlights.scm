@@ -427,3 +427,7 @@
 (selector_expression
   operand: (type_instantiation_expression)
   field: (field_identifier) @constructor)
+
+; self as a method's result type, mut fn set() self
+((type_identifier) @type.builtin
+  (#eq? @type.builtin "self"))

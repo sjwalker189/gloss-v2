@@ -547,6 +547,12 @@ enum Kind {
 
 fn shout(s string) string { return strings.toUpper(s) }
 
+struct Box {
+	n int
+
+	fn get() int { return self.n }
+}
+
 fn main() {
 	k := Kind.Fn
 	words := ["a", "b"]
@@ -582,7 +588,7 @@ fn main() {
 		got[word] = tokenTypes[st.Data[i+3]]
 	}
 	// Only what syntax highlighting can't tell is sent.
-	for word, want := range map[string]string{"strings": "namespace", "s": "parameter", "Kind": "", "shout": "", "words": ""} {
+	for word, want := range map[string]string{"strings": "namespace", "s": "parameter", "Kind": "", "shout": "", "words": "", "self": ""} {
 		if got[word] != want {
 			t.Errorf("token %s = %q, want %q (all: %v)", word, got[word], want, got)
 		}
