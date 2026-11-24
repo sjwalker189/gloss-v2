@@ -323,6 +323,7 @@ func writePkgStub(m posMap, noders []*noder) string {
 
 	pw := newPkgWriter(m, pkg, info, otherInfo)
 	pw.gloss = isGlossPackage(noders)
+	glossUnit = pw.gloss
 
 	pw.collectDecls(noders)
 

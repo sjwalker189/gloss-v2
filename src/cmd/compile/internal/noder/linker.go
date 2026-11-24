@@ -36,6 +36,10 @@ import (
 // A linker combines a package's stub export data with any referenced
 // elements from imported packages into a single, self-contained
 // export data file.
+// glossUnit reports whether the package being compiled is written in
+// Gloss.
+var glossUnit bool
+
 type linker struct {
 	pw pkgbits.PkgEncoder
 
@@ -199,8 +203,12 @@ func (l *linker) relocObj(pr *pkgReader, idx index) index {
 			l.exportBody(obj, local)
 		}
 
-		if obj.Op() == ir.OTYPE && !obj.Alias() {
-			if typ := obj.Type(); !typ.IsInterface() {
+		// Gloss: an alias declared here re-exports the method bodies of
+		// the type it names, as Gloss's library aliases Go's types
+		// (type Mutex = sync.Mutex): its importers can then inline
+		// m.lock() without importing Go's sync themselves.
+		if obj.Op() == ir.OTYPE && (!obj.Alias() || glossUnit && local) {
+			if typ := obj.Type(); typ != nil && !typ.IsInterface() {
 				for _, method := range typ.Methods() {
 					l.exportBody(method.Nname.(*ir.Name), local)
 				}
