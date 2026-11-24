@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // parseGloss parses src as a Gloss file.
@@ -620,5 +621,28 @@ func TestFormatGlossFields(t *testing.T) {
 	}
 	if again, _ := FormatGloss(got); string(again) != string(got) {
 		t.Errorf("not idempotent:\n%s", again)
+	}
+}
+
+// TestGlossParseTerminates checks that malformed sources whose look-ahead
+// runs to the end of the file are parsed in bounded time: an unclosed <
+// in a parameter list made tupleTypeAhead peek at EOF forever. Found by
+// fuzzing.
+func TestGlossParseTerminates(t *testing.T) {
+	for _, src := range []string{
+		"package main\n\nfn connec\nfn stop(s A<B C<D> {}\n",
+		"package main\n\nfn f(x (A<B, C\n",
+		"package main\n\nvar x (List<int\n",
+	} {
+		done := make(chan bool)
+		go func() {
+			Parse(NewFileBase("x.gl"), strings.NewReader(src), func(error) {}, nil, GlossMode)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("parsing %q doesn't end", src)
+		}
 	}
 }

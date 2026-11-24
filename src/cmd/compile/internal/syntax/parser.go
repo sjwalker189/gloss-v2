@@ -4385,7 +4385,11 @@ func (p *parser) tupleTypeAhead() bool {
 			if depth == 0 {
 				return true
 			}
-		case _EOF, _Semi:
+		case _EOF:
+			// An unclosed bracket (or <) runs to the end of the file:
+			// stop there, rather than peek at EOF forever.
+			return false
+		case _Semi:
 			if depth == 0 {
 				return false
 			}
