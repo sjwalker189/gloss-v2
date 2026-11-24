@@ -89,6 +89,14 @@ func TestFuzzLSP(t *testing.T) {
 
 	for i := 0; i < n; i++ {
 		src := mutate(rng, srcs[rng.Intn(len(srcs))])
+		if out != "" {
+			// The mutant being run, for a run killed by a hang.
+			os.WriteFile(filepath.Join(out, "current.gl"), []byte(src), 0o666)
+		}
+		// A mutant that takes this long hangs: fail with its source.
+		watchdog := time.AfterFunc(30*time.Second, func() {
+			panic(fmt.Sprintf("a mutant hangs the checker or a request (in GLOSS_FUZZ_OUT/current.gl):\n%s", src))
+		})
 
 		try("format", src, func() {
 			got, err := syntax.FormatGloss([]byte(src))
@@ -120,11 +128,17 @@ func TestFuzzLSP(t *testing.T) {
 			p := position{l, rng.Intn(len(lines[l]) + 1)}
 			try("hover", src, func() { s.hover(path, p) })
 			try("definition", src, func() { s.definition(path, p) })
+			try("highlights", src, func() { s.highlights(path, p) })
+			try("signatureHelp", src, func() { s.signatureHelp(path, p) })
 			if k < 2 {
 				try("completion", src, func() { s.completion(path, p) })
+				try("references", src, func() { s.references(path, p, true) })
+				try("rename", src, func() { s.rename(path, p, "renamed") })
 			}
 		}
 		try("symbols", src, func() { s.symbols(path) })
+		try("semanticTokens", src, func() { s.semanticTokens(path) })
+		try("inlayHints", src, func() { s.inlayHints(path, 0, len(lines)) })
 		try("codeAction", src, func() {
 			params, _ := json.Marshal(map[string]any{
 				"textDocument": map[string]any{"uri": uri},
@@ -133,6 +147,7 @@ func TestFuzzLSP(t *testing.T) {
 			})
 			s.codeAction(params)
 		})
+		watchdog.Stop()
 	}
 	for k, c := range bugs {
 		t.Logf("%d× %s", c, k)
