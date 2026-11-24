@@ -6,6 +6,7 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -75,5 +76,49 @@ func TestCheckGenerator(t *testing.T) {
 	ps := s.checkPackage(dir)
 	for _, d := range ps.diags {
 		t.Errorf("unexpected diagnostic: %s", d.msg)
+	}
+}
+
+// TestPortV1 checks that glosstool port writes Gloss v1, which builds:
+// keyword declarations, methods in braces, generics in <>.
+func TestPortV1(t *testing.T) {
+	bin := filepath.Join(goroot(), "bin", "gloss")
+	if _, err := os.Stat(bin); err != nil {
+		t.Skip("needs the built gloss toolchain")
+	}
+	src := t.TempDir()
+	os.WriteFile(filepath.Join(src, "go.mod"), []byte("module p\n\ngo 1.27\n"), 0o666)
+	os.WriteFile(filepath.Join(src, "lib.go"), []byte(`package lib
+
+type Stack[T any] struct {
+	items []T
+}
+
+func (s *Stack[T]) Push(v T) { s.items = append(s.items, v) }
+
+func Keys[K comparable, V any](m map[K]V) []K {
+	var ks []K
+	for k := range m {
+		ks = append(ks, k)
+	}
+	return ks
+}
+`), 0o666)
+	out := t.TempDir()
+	if s := runPort([]string{"-o", out, src}); s != 0 {
+		t.Fatalf("port failed: %d", s)
+	}
+	b, _ := os.ReadFile(filepath.Join(out, "lib.gl"))
+	for _, want := range []string{"pub struct Stack<T any> {", "pub mut fn push(v T)", "keys<K comparable, V any>(m map<K, V>)"} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("ported source lacks %q:\n%s", want, b)
+		}
+	}
+	os.WriteFile(filepath.Join(out, "gloss.mod"), []byte("module p\n\ngo 1.27\n"), 0o666)
+	cmd := exec.Command(bin, "build", ".")
+	cmd.Dir = out
+	cmd.Env = append(os.Environ(), "GOROOT="+goroot())
+	if msg, err := cmd.CombinedOutput(); err != nil {
+		t.Errorf("ported package doesn't build: %v\n%s\n%s", err, msg, b)
 	}
 }

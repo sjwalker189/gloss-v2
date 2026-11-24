@@ -37,7 +37,10 @@ func runFix(args []string) int {
 	write := fs.Bool("w", false, "write the result to the files")
 	tour := fs.Bool("tour", false, "rewrite to the syntax of the tour: fn, const, if P := v, {f: v} and {k: v}")
 	fs.Parse(args)
+	syntax.GlossOldDecls = true
+	syntax.GlossOldGenerics = true
 	status := 0
+	dirs := make(map[string]bool)
 	for _, file := range fs.Args() {
 		src, err := os.ReadFile(file)
 		if err != nil {
@@ -62,9 +65,22 @@ func runFix(args []string) int {
 					fmt.Fprintln(os.Stderr, err)
 					status = 1
 				}
+				dirs[filepath.Dir(file)] = true
 			}
 		} else {
 			os.Stdout.Write(out)
+		}
+	}
+	// The rewrite produces the syntax of Gloss before v1 (generics in
+	// [], type T struct): bring what it wrote up to date, as port does.
+	var sorted []string
+	for d := range dirs {
+		sorted = append(sorted, d)
+	}
+	sort.Strings(sorted)
+	for _, d := range sorted {
+		if s := portV1(d); s != 0 {
+			status = s
 		}
 	}
 	return status

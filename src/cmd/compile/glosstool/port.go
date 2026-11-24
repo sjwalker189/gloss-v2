@@ -50,6 +50,11 @@ func runPort(args []string) int {
 	goos := fs.String("goos", "", "choose the files as for this GOOS (default: the host's); files that depend on the GOOS keep their build constraints")
 	tags := fs.String("tags", "", "comma-separated build tags to choose the files with (purego: the portable versions of crypto)")
 	fs.Parse(args)
+	// The translation writes the syntax of Gloss before v1 (type T struct,
+	// methods with receivers, generics in []), which glosstool v1 then
+	// rewrites (see portV1).
+	syntax.GlossOldDecls = true
+	syntax.GlossOldGenerics = true
 	if fs.NArg() != 1 {
 		fmt.Fprintln(os.Stderr, "usage: glosstool port [-tests] [-o dir] godir")
 		return 2
@@ -95,17 +100,24 @@ func runPort(args []string) int {
 			}
 		}
 	}
+	// The files are written to a directory, the standard output's to a
+	// temporary one, for glosstool v1 to rewrite (see portV1).
+	toStdout := *outDir == ""
+	if toStdout {
+		tmp, err := os.MkdirTemp("", "glossport")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		defer os.RemoveAll(tmp)
+		*outDir = tmp
+	}
 	status := 0
 	for _, f := range p.files {
 		out, err := p.port(f)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%s: %v\n", f.name, err)
 			status = 1
-			continue
-		}
-		if *outDir == "" {
-			fmt.Printf("// ---- %s ----\n", strings.TrimSuffix(f.name, ".go")+".gl")
-			os.Stdout.Write(out)
 			continue
 		}
 		dst := filepath.Join(*outDir, strings.TrimSuffix(f.name, ".go")+".gl")
@@ -115,11 +127,21 @@ func runPort(args []string) int {
 		}
 	}
 	if c := compatFile(p.pkg.Name(), p.compat); c != "" {
-		if *outDir == "" {
-			fmt.Printf("// ---- compat.gl ----\n%s", c)
-		} else if err := os.WriteFile(filepath.Join(*outDir, "compat.gl"), []byte(c), 0o666); err != nil {
+		if err := os.WriteFile(filepath.Join(*outDir, "compat.gl"), []byte(c), 0o666); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			status = 1
+		}
+	}
+	if s := portV1(*outDir); s != 0 {
+		status = s
+	}
+	if toStdout {
+		names, _ := filepath.Glob(filepath.Join(*outDir, "*.gl"))
+		sort.Strings(names)
+		for _, n := range names {
+			b, _ := os.ReadFile(n)
+			fmt.Printf("// ---- %s ----\n", filepath.Base(n))
+			os.Stdout.Write(b)
 		}
 	}
 	sort.Strings(p.notes)
@@ -2461,4 +2483,29 @@ func (x *fixer) lineEnd(o int) int {
 // isExportedName reports whether the Go name is exported.
 func isExportedName(name string) bool {
 	return name != "" && 'A' <= name[0] && name[0] <= 'Z'
+}
+
+// portV1 rewrites the files the translation wrote to dir, in the syntax
+// of Gloss before v1, as glosstool v1 does: Ref first, as the other
+// passes need the package to type-check; then the declarations and the
+// rest; then the type parameters of the declarations that pass wrote.
+// The package is checked in its module, or in a temporary one.
+func portV1(dir string) int {
+	if moduleRoot(dir) == dir {
+		if _, err := os.Stat(filepath.Join(dir, "gloss.mod")); err != nil {
+			if _, err := os.Stat(filepath.Join(dir, "go.mod")); err != nil {
+				mod := filepath.Join(dir, "gloss.mod")
+				os.WriteFile(mod, []byte("module ported\n\ngo 1.27\n"), 0o666)
+				defer os.Remove(mod)
+			}
+		}
+	}
+	status := 0
+	for i, stage := range []v1Passes{{ref: true}, {ref: true, decls: true, lazy: true, generics: true}, {generics: true}} {
+		v1Quiet = i == 0
+		if s := migrateV1([]string{dir}, stage, false); s != 0 {
+			status = s
+		}
+	}
+	return status
 }

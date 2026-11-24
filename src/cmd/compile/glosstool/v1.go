@@ -46,28 +46,46 @@ func runV1(args []string) int {
 	lazy := fs.Bool("lazy", false, "collect the results of List and Map transformations")
 	generics := fs.Bool("generics", false, "type parameters and arguments in <>")
 	fs.Parse(args)
+	passes := v1Passes{*ref, *decls, *lazy, *generics}
+	if passes == (v1Passes{}) {
+		passes = v1Passes{true, true, true, true}
+	}
+	return migrateV1(fs.Args(), passes, *dryRun)
+}
+
+// v1Quiet suppresses the report of type errors, which a package still
+// using Ref has until the first pass.
+var v1Quiet bool
+
+// v1Passes selects the rewrites of glosstool v1.
+type v1Passes struct {
+	ref, decls, lazy, generics bool
+}
+
+// migrateV1 rewrites the Gloss packages under roots to the syntax of v1
+// with the passes chosen, or with dryRun reports what would change.
+func migrateV1(roots []string, passes v1Passes, dryRun bool) int {
 	syntax.GlossOldDecls = true
 	syntax.GlossOldGenerics = true
-	all := !*ref && !*decls && !*lazy && !*generics
 	var pkgs []*idiomPkg
-	for _, root := range fs.Args() {
+	for _, root := range roots {
 		pkgs = append(pkgs, loadV1Pkgs(root)...)
 	}
 	status := 0
-	if *decls || all {
+	if passes.decls {
 		for _, p := range pkgs {
 			v1Decls(p)
 		}
 	}
 	for _, p := range pkgs {
 		for _, f := range p.files {
-			if *ref || all {
+			if passes.ref {
 				v1Refs(p, f)
 			}
-			if *lazy || all {
+			if passes.lazy {
 				v1Lazy(p, f)
 			}
-			if *generics || all {
+			if passes.generics {
 				v1Generics(p, f)
 			}
 			if len(f.x.edits) == 0 {
@@ -79,7 +97,7 @@ func runV1(args []string) int {
 				status = 1
 				continue
 			}
-			if *dryRun {
+			if dryRun {
 				fmt.Printf("%s: %d edits\n", f.name, len(f.x.edits))
 				continue
 			}
@@ -201,7 +219,9 @@ func checkV1Pkg(dir, path string, files []*idiomFile) *idiomPkg {
 				return
 			}
 			if nerr++; nerr <= 3 {
-				fmt.Fprintln(os.Stderr, "typecheck:", err)
+				if !v1Quiet {
+					fmt.Fprintln(os.Stderr, "typecheck:", err)
+				}
 			}
 		},
 	}
