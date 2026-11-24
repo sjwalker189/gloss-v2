@@ -176,7 +176,7 @@ fn validate(o Order) Result<Order, error> { todo "check stock levels" }
 | Unions | `A \| B \| nil`; implicit membership and widening; `x is T`; `u == nil`; narrowing in switches, `if` and `&&` chains; `[T A \| B]` is still a Go type-set constraint |
 | Collection methods | iteration is lazy: a List's `map`, `filter`, `flatMap` and `reverse`, and a Map's `keys`, `values` and `entries`, return a `Seq`, whose `map`, `filter`, `flatMap`, `take` and `skip` add steps; nothing runs until it is consumed by `collect()` (a List), `reduce`, `forEach`, `find`, `any`, `all`, `count`, `first` or a `for` loop. Lists also have `reduce`, `forEach` (with the index), `find`, `findIndex`, `any`, `all`, `count`, `first`, `last`, `get(i)` (an Option), `isEmpty`, `contains(x)` and `indexOf(x)` (an Option; elements compare as `matches` does), `take` and `skip` (a Seq), `concat`, `sorted(cmp)` (a sorted copy), `groupBy` (a plain `map[K, []T]`) and `iter()`, and Maps `get`. `mut fn` methods change a List in place: `push(xs...)`, `pop()` (an Option), `insert(i, xs...)`, `removeAt(i)` (an Option), `remove(x)`, `retain(f)`, `clear()` and `sort(cmp)` (stable). A slice has all of a List's methods: on a slice variable a `mut fn` changes the variable, `xs.push(3)`; on a parameter, a map element or a call's result it is an error. Chains with arrow-function literals are expanded by the compiler into a single loop, so they compile like hand-written loops |
 | Implicit context | `context`: deadline, done channel, logger, values; stored in the goroutine; inherited by new goroutines |
-| Template literals | `` `hello ${name}, ${n + 1}` ``: backtick strings interpolate `${expr}` (strings as they are, other values as `fmt.Sprint` formats them); `\${` is a literal `${`; without `${` they are Go raw strings |
+| Template literals | `` `hello ${name}, ${n + 1}` ``: backtick strings interpolate `${expr}` (strings as they are, other values as `fmt.sprint` formats them, enums and tuples included); `\${` is a literal `${`; without `${` they are Go raw strings |
 | `echo` | `echo x` (or `echo(x)`) prints `file:line` and `x` in Gloss syntax (`inspect(x)`) to standard error and evaluates to `x`; the compiler warns about each one |
 | `todo` | `todo` and `todo "message"` (the message is the rest of the expression: `todo "area of " + name`): an expression of any (expected) type, or a statement ending a function, that panics if evaluated; the compiler warns about each one. `todo("message")` is an error |
 | `inspect` | `inspect(v)` returns `v` in Gloss syntax: `Point(X: 1)`, `[1, 2]`, `{"a": 1}`, `Shape.Rect(w: 2, h: 3)`, `Some(3)` |
@@ -305,13 +305,14 @@ translates a Go package to a first draft (in the earlier syntax:
   treats them as keywords (so `echo.New()` from a package named echo
   highlights oddly).
 - Variant constructors as function values.
-- The prelude's methods of `List`, `Map` and `Seq`, and of `Option` and
-  `Result` except `String`, are called statically only: they don't
-  satisfy interfaces. This lets the compiler instantiate each one only
-  where it is called, instead of every prelude method for every element
-  type a program uses.
-- `fmt` prints enums, unions and tuples as the structs they are made of
-  (`Option` and `Result` have `String` methods; give other enums one).
+- The prelude's methods of `List`, `Map`, `Seq`, `Option` and `Result`,
+  and those of `sync`'s `Channel` and `Task`, are called statically only:
+  they don't satisfy interfaces (an `Option` is no `fmt.Stringer`). This
+  lets the compiler instantiate each one only where it is called, instead
+  of every method for every element type a program uses.
+- Go's `fmt`, which Go packages use, prints enums, unions and tuples as
+  the structs they are made of; Gloss's `fmt` and template literals print
+  them as Gloss writes them (`Some(2)`, `Shape.Circle(r: 1)`, `(a, 1)`).
 - `gloss fmt` fixes indentation and blank lines but not spacing within a
   line.
 - A pointer can't be `nil` in Gloss code, but pointers returned by Go

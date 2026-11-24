@@ -957,8 +957,11 @@ func (check *Checker) declarePrelude() {
 	}
 	check.prelude = imp
 	scope := NewScope(Universe, nopos, nopos, "prelude")
+	// Gloss's library may use the prelude's hooks for the compiler (fmt
+	// sets Gloss_sprint); other packages don't see them.
+	library := strings.HasPrefix(check.pkg.path, "gloss/")
 	for _, name := range imp.scope.Names() {
-		if !isExported(name) || strings.Contains(name, ".") || strings.HasPrefix(name, "Gloss_") {
+		if !isExported(name) || strings.Contains(name, ".") || strings.HasPrefix(name, "Gloss_") && !library {
 			continue // not an exported identifier (e.g., a generic method T.m), or for the compiler
 		}
 		if obj := imp.scope.Lookup(name); obj != nil {

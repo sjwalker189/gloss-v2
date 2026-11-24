@@ -53,8 +53,9 @@ func IsGlossEnum(t Type) (variants []string, ok bool) {
 
 // IsGlossStaticMethod reports whether f is a method of the Gloss prelude
 // or library that is called statically only: every method of the
-// collection types List, Map and Seq, every method but String of Option
-// and Result, and every method of sync's Channel and Task. Like generic
+// collection types List, Map and Seq, every method of Option and Result
+// (fmt prints them without String, as it prints every enum), and every
+// method of sync's Channel and Task. Like generic
 // methods, these methods are not in their types' run-time method sets
 // and do not satisfy interfaces; the compiler instantiates each one only
 // where it is called, so that a program using Option[T] or a Channel[T]
@@ -83,7 +84,7 @@ func IsGlossStaticMethod(f *Func) bool {
 	case "List", "Map", "Seq":
 		return true
 	case "Option", "Result":
-		return f.name != "String"
+		return true
 	}
 	return false
 }
