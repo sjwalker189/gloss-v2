@@ -159,6 +159,7 @@ fn validate(o Order) Result<Order, error> { todo "check stock levels" }
 | Overload sets | `fn name = { f, g }`; resolved by argument types at compile time |
 | Conversions | `T(x)`; `transmute(T) x` reinterprets bits (same size, no pointers). Odin's `cast(T) x` and `auto_cast x` are errors (the ported std still uses them) |
 | Tuples | `(a, b)`, `t.0`, destructuring, `f(...t)`; multi-valued calls are tuples where a value is expected; `f(...xs)` and `append(xs, ...ys)` also spread slices, like Go's `xs...`; there is no empty tuple `()` |
+| Sized numbers | written as in Odin: `i8` `i16` `i32` `i64`, `u8` `u16` `u32` `u64`, `f32` `f64` (Go's `int32`, `uint8`, `float64`, ...); `int`, `uint`, `uintptr`, `byte` (`u8`), `rune` (`i32`) and `complex64`/`complex128` keep their names. There is no `char`: a string's bytes are `u8`, its code points `rune`. Messages and `%T` use the short names; `reflect`'s kinds are `reflect.i32` and so on. Predeclared in Gloss code only |
 | `void` | the unit type, Go's `struct{}` (and printed `void`); its value is `void()`, and a variant whose payload is `void` is constructed and matched without arguments: `Result<void, error>`, `Ok()` and the pattern `Ok()`. A predeclared name in Gloss code only |
 | Enums | `enum T { ... }`: unit `V`, tuple `V(T, U)` and struct `V(f T, g U)` variants, constructed `V(a, b)` or `V(f: a, g: b)`; generic enums; methods in the braces; `T.V`, or `V` alone where the type is expected (including arguments and `==` operands; `.V` also works); recursive enums hold pointers (`Add(&l, &r)`); the zero value is the first variant (`None` for `Option`) |
 | Pointers | Go's `*T`, `&x` (of any variable, field or element), `*p` and `mut fn` methods; `&T(...)` makes a new value (there is no `new`). A pointer is never nil in Gloss code: `nil` is not a pointer, an absent one is `Option<*T>`, and a type holding a pointer has no zero value, so `var x T` needs a value, a constructor must give pointer fields, `make([]*T, n)` must be empty (`make([]*T, 0, n)`), and a map of pointers is read with `Map(m).get(k)`. The standard library (`gloss/...`) is exempt: ported from Go, it still uses nil pointers, so a pointer it returns may be nil, and its types keep Go's zero values. `&` of a value that isn't a variable boxes a copy (`&f(x)`, `&0`, `&int(0)`). There is no `Ref` |
@@ -203,6 +204,7 @@ layer between Gloss and Go):
 | Typestate (methods of instantiations), `move struct`, `Ref[T]` | methods of the generic type, `match typeof`, pointers |
 | `go`, `chan T`, `<-`, `select`, and Gloss's `spawn`/`chan[T]` | `sync.spawn`, `sync.Channel<T>`, `sync.select` |
 | Type parameters and arguments in `[]`: `fn f[T any]`, `List[int]`, `map[K, V]`, Go's `map[K]V` | `fn f<T any>`, `List<int>`, `map<K, V>` |
+| Go's names of the sized numeric types: `int32`, `uint8`, `float64` | `i32`, `u8`, `f64` (`glosstool v1 -types` rewrites them) |
 | `iota` | enums |
 | `goto`, `fallthrough` | labeled `break`/`continue`, several values in one `case` |
 | `complex64`, `complex128`, `complex`, `real`, `imag`, `uintptr` | (none) |

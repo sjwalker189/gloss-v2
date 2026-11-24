@@ -659,9 +659,16 @@ func (s *server) completion(path string, p position) any {
 					continue
 				}
 				seen[name] = true
+				if sc == types2.Universe && types2.GlossLongType(name) != "" {
+					continue // int32: Gloss writes i32
+				}
 				o := sc.Lookup(name)
 				add(name, objectKind(o), types2.ObjectString(o, qual))
 			}
+		}
+		// Gloss's predeclared names that aren't in the universe scope.
+		for _, name := range types2.GlossPredeclared() {
+			add(name, kindStruct, "type "+name)
 		}
 	}
 	for _, k := range keywords {

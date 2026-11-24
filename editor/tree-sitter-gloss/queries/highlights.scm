@@ -153,9 +153,9 @@
 
 ((type_identifier) @type.builtin
   (#any-of? @type.builtin
-    "any" "bool" "byte" "comparable" "complex128" "complex64" "error" "float32" "float64" "int"
-    "int16" "int32" "int64" "int8" "rune" "string" "uint" "uint16" "uint32" "uint64" "uint8"
-    "uintptr"))
+    "any" "bool" "byte" "comparable" "complex128" "complex64" "error" "f32" "f64" "int"
+    "i16" "i32" "i64" "i8" "rune" "string" "uint" "u16" "u32" "u64" "u8"
+    "uintptr" "void"))
 
 ; Builtin functions
 ((identifier) @function.builtin

@@ -45,10 +45,11 @@ func runV1(args []string) int {
 	decls := fs.Bool("decls", false, "keyword type declarations, methods in braces")
 	lazy := fs.Bool("lazy", false, "collect the results of List and Map transformations")
 	generics := fs.Bool("generics", false, "type parameters and arguments in <>")
+	types := fs.Bool("types", false, "the sized numeric types as i32, u8, f64")
 	fs.Parse(args)
-	passes := v1Passes{*ref, *decls, *lazy, *generics}
+	passes := v1Passes{*ref, *decls, *lazy, *generics, *types}
 	if passes == (v1Passes{}) {
-		passes = v1Passes{true, true, true, true}
+		passes = v1Passes{true, true, true, true, true}
 	}
 	return migrateV1(fs.Args(), passes, *dryRun)
 }
@@ -59,7 +60,7 @@ var v1Quiet bool
 
 // v1Passes selects the rewrites of glosstool v1.
 type v1Passes struct {
-	ref, decls, lazy, generics bool
+	ref, decls, lazy, generics, types bool
 }
 
 // migrateV1 rewrites the Gloss packages under roots to the syntax of v1
@@ -87,6 +88,9 @@ func migrateV1(roots []string, passes v1Passes, dryRun bool) int {
 			}
 			if passes.generics {
 				v1Generics(p, f)
+			}
+			if passes.types {
+				v1Types(p, f)
 			}
 			if len(f.x.edits) == 0 {
 				continue

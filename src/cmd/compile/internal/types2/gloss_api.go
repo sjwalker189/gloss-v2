@@ -6,7 +6,10 @@
 
 package types2
 
-import "cmd/compile/internal/syntax"
+import (
+	"cmd/compile/internal/syntax"
+	"sort"
+)
 
 // Contains reports whether pos is within the scope's extent.
 func (s *Scope) Contains(pos syntax.Pos) bool {
@@ -115,4 +118,19 @@ func (check *Checker) preludeConstructor(call *syntax.CallExpr, typ Type) {
 	if index := enumVariantIndex(enum, n.Value); index >= 0 {
 		check.recordVariant(call, index)
 	}
+}
+
+// GlossLongType returns Gloss's name of the sized numeric type Go names
+// name (i32 for int32), or "" if name isn't one.
+func GlossLongType(name string) string { return glossLongTypes[name] }
+
+// GlossPredeclared returns the names predeclared in Gloss code that are
+// not in the universe scope: void and the sized numeric types (i32).
+func GlossPredeclared() []string {
+	names := []string{"void"}
+	for name := range glossShortTypes {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }

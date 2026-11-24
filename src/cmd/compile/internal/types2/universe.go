@@ -75,6 +75,25 @@ var basicAliases = [...]*Basic{
 // not in the universe scope.
 var universeVoid *TypeName
 
+// glossShortTypes holds Gloss's names of the sized numeric types, as in
+// Odin (i32 is int32), predeclared in Gloss code only; glossLongTypes
+// maps Go's names, which are errors in Gloss code, to them.
+var (
+	glossShortTypes = make(map[string]*TypeName)
+	glossLongTypes  = map[string]string{
+		"int8": "i8", "int16": "i16", "int32": "i32", "int64": "i64",
+		"uint8": "u8", "uint16": "u16", "uint32": "u32", "uint64": "u64",
+		"float32": "f32", "float64": "f64",
+	}
+)
+
+func defGlossShortTypes() {
+	for long, short := range glossLongTypes {
+		obj := Universe.Lookup(long).(*TypeName)
+		glossShortTypes[short] = NewTypeName(nopos, nil, short, obj.typ)
+	}
+}
+
 func defPredeclaredTypes() {
 	for _, t := range Typ {
 		def(NewTypeName(nopos, nil, t.name, t))
@@ -251,6 +270,7 @@ func init() {
 	Unsafe.complete = true
 
 	defPredeclaredTypes()
+	defGlossShortTypes()
 	defPredeclaredConsts()
 	defPredeclaredNil()
 	defPredeclaredFuncs()

@@ -135,6 +135,12 @@ func (w *typeWriter) typ(typ Type) {
 				break
 			}
 		}
+		if GlossSyntax && w.ctxt == nil {
+			if short, ok := glossLongTypes[t.name]; ok {
+				w.string(short) // Gloss: i32
+				break
+			}
+		}
 		w.string(t.name)
 
 	case *Array:

@@ -2501,7 +2501,7 @@ func portV1(dir string) int {
 		}
 	}
 	status := 0
-	for i, stage := range []v1Passes{{ref: true}, {ref: true, decls: true, lazy: true, generics: true}, {generics: true}} {
+	for i, stage := range []v1Passes{{ref: true}, {ref: true, decls: true, lazy: true, generics: true, types: true}, {generics: true}} {
 		v1Quiet = i == 0
 		if s := migrateV1([]string{dir}, stage, false); s != 0 {
 			status = s

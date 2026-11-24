@@ -25,6 +25,22 @@ func (check *Checker) ident(x *operand, e *syntax.Name, wantType bool) {
 		return
 	}
 	scope, obj := check.lookupScope(e.Value)
+	if check.gloss() && scope == Universe {
+		if short, ok := glossLongTypes[e.Value]; ok {
+			// Gloss: int32 is written i32, as in Odin.
+			check.errorf(e, UndeclaredName, "Gloss writes %s as %s", e.Value, short)
+		}
+	}
+	if obj == nil && check.gloss() {
+		if tn, ok := glossShortTypes[e.Value]; ok {
+			scope, obj = Universe, tn // i32 is int32
+		} else if e.Value == "char" {
+			check.error(e, UndeclaredName, "Gloss has no char: a byte is u8 (what indexing a string gives), a code point rune")
+			x.mode_ = typexpr
+			x.typ_ = Typ[Invalid]
+			return
+		}
+	}
 	if obj == nil && check.gloss() {
 		// Gloss: names are lowerCamelCase; inspect is the prelude's Inspect.
 		for _, c := range glossGoNames(e.Value) {

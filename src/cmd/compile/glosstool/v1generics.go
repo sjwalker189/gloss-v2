@@ -108,3 +108,33 @@ func v1Instance(p *idiomPkg, e *syntax.IndexExpr) bool {
 	}
 	return false
 }
+
+// v1Types rewrites Go's names of the sized numeric types to Gloss's, as
+// in Odin: int32 is i32, uint8 u8, float64 f64. Only names that denote
+// the predeclared types are rewritten.
+func v1Types(p *idiomPkg, f *idiomFile) {
+	short := map[string]string{
+		"int8": "i8", "int16": "i16", "int32": "i32", "int64": "i64",
+		"uint8": "u8", "uint16": "u16", "uint32": "u32", "uint64": "u64",
+		"float32": "f32", "float64": "f64",
+	}
+	if p.info == nil || f.ast == nil {
+		return
+	}
+	syntax.Inspect(f.ast, func(n syntax.Node) bool {
+		name, ok := n.(*syntax.Name)
+		if !ok {
+			return true
+		}
+		s, ok := short[name.Value]
+		if !ok {
+			return true
+		}
+		if tn, ok := p.info.Uses[name].(*types2.TypeName); !ok || tn.Pkg() != nil {
+			return true
+		}
+		start := f.x.off(name.Pos())
+		f.x.replace(start, start+len(name.Value), s)
+		return true
+	})
+}
