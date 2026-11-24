@@ -257,8 +257,16 @@ func (check *Checker) arrowFunc(x *operand, e *syntax.FuncLit, hint Type) {
 		case mismatch:
 			typ = Typ[Invalid]
 		default:
-			check.errorf(f, CannotInferTypeArgs, "cannot infer type of arrow function parameter %s", f.Name.Value)
+			if f.Name != nil {
+				check.errorf(f, CannotInferTypeArgs, "cannot infer type of arrow function parameter %s", f.Name.Value)
+			}
 			typ = Typ[Invalid]
+		}
+		if f.Name == nil {
+			// (k . int) => ...: the parser reported the unnamed parameter;
+			// the language server checks on.
+			vars = append(vars, newVar(ParamVar, f.Pos(), check.pkg, "_", typ))
+			continue
 		}
 		par := newVar(ParamVar, f.Name.Pos(), check.pkg, f.Name.Value, typ)
 		check.declare(check.scope, f.Name, par, scopePos)
