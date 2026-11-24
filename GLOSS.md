@@ -234,13 +234,21 @@ translates a Go package to a first draft (in the earlier syntax:
   is none; the checksum file is `gloss.sum`.
 - `gloss fmt` formats Gloss files (`go tool glosstool fmt` reads standard
   input): it normalizes indentation and white space, keeping all tokens,
-  comments and line breaks.
+  comments and line breaks, and aligns struct fields like gofmt.
 - `gloss lsp` is a language server: diagnostics (parse and type
-  errors), hover, go to definition (also into Go and the standard
-  library), completion (scope, fields, methods, package members, enum
-  variants), document symbols, formatting, and code actions: add the
-  missing cases of a switch, remove an unused import, import a standard
-  package for an undefined name, and organize imports.
+  errors), hover (with doc comments and the builtins' documentation), go
+  to definition (also into Go and the standard library), references,
+  document highlights, rename (within the package), signature help,
+  completion (scope, fields, methods, package members, and the variants
+  of the enum a pattern or returned value expects), document symbols,
+  formatting, and code actions: add the missing cases of a switch, remove
+  an unused import, import a standard package for an undefined name, and
+  organize imports. Columns are UTF-16, as the protocol has them. A panic
+  in the checker is reported as a diagnostic, not a crash.
+  `GLOSS_FUZZ=N go test -run TestFuzzLSP cmd/compile/glosstool` fuzzes it.
+- `fmt` prints Gloss values as Gloss writes them: `Shape.Rect(w: 2, h: 3)`,
+  `(1, "a")` as `(1, a)`, a union as the value it holds, `void()`, and
+  `Ok()` for `Ok(void())`; `%#v` keeps Go's form.
 - `editor/tree-sitter-gloss` is a tree-sitter grammar (Go's, extended)
   with highlight, local, indent and fold queries.
 - Debugging: Delve works on Gloss binaries (they are Go binaries; build
