@@ -14,6 +14,7 @@ package main
 
 import (
 	"bytes"
+	"cmd/compile/internal/base"
 	"cmd/compile/internal/types2"
 	"flag"
 	"fmt"
@@ -46,7 +47,13 @@ func main() {
 	case "v1":
 		os.Exit(runV1(os.Args[2:]))
 	case "lsp":
-		if err := runLSP(os.Stdin, os.Stdout); err != nil {
+		// Standard output carries the protocol: whatever the compiler's
+		// packages print goes to standard error instead, and their fatal
+		// errors panic, which a request survives, rather than exit.
+		protocol := os.Stdout
+		os.Stdout = os.Stderr
+		base.Flag.LowerH = 1
+		if err := runLSP(os.Stdin, protocol); err != nil {
 			fmt.Fprintln(os.Stderr, "glosstool lsp:", err)
 			os.Exit(1)
 		}

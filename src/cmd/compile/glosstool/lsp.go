@@ -180,7 +180,14 @@ func (s *server) handle(msg *message) {
 					"codeActionKinds": []string{"quickfix", "source.organizeImports"},
 				},
 				"completionProvider": map[string]any{
-					"triggerCharacters": []string{"."},
+					"triggerCharacters": []string{".", "("},
+				},
+				"referencesProvider":        true,
+				"documentHighlightProvider": true,
+				"renameProvider":            true,
+				"signatureHelpProvider": map[string]any{
+					"triggerCharacters":   []string{"(", ","},
+					"retriggerCharacters": []string{","},
 				},
 			},
 			"serverInfo": map[string]any{"name": "gloss", "version": "0.1"},
@@ -229,18 +236,40 @@ func (s *server) handle(msg *message) {
 		s.mu.Lock()
 		delete(s.docs, uriToPath(p.TextDocument.URI))
 		s.mu.Unlock()
-	case "textDocument/hover":
-		var p textDocumentPosition
+	case "textDocument/hover", "textDocument/definition", "textDocument/completion",
+		"textDocument/references", "textDocument/documentHighlight", "textDocument/rename",
+		"textDocument/signatureHelp":
+		var p struct {
+			textDocumentPosition
+			NewName string `json:"newName"`
+			Context struct {
+				IncludeDeclaration bool `json:"includeDeclaration"`
+			} `json:"context"`
+		}
 		json.Unmarshal(msg.Params, &p)
-		s.reply(msg.ID, s.hover(uriToPath(p.TextDocument.URI), p.Position))
-	case "textDocument/definition":
-		var p textDocumentPosition
-		json.Unmarshal(msg.Params, &p)
-		s.reply(msg.ID, s.definition(uriToPath(p.TextDocument.URI), p.Position))
-	case "textDocument/completion":
-		var p textDocumentPosition
-		json.Unmarshal(msg.Params, &p)
-		s.reply(msg.ID, s.completion(uriToPath(p.TextDocument.URI), p.Position))
+		path := uriToPath(p.TextDocument.URI)
+		pos := s.fromProtocol(path, p.Position)
+		switch msg.Method {
+		case "textDocument/hover":
+			s.reply(msg.ID, s.hover(path, pos))
+		case "textDocument/definition":
+			s.reply(msg.ID, s.definition(path, pos))
+		case "textDocument/completion":
+			s.reply(msg.ID, s.completion(path, pos))
+		case "textDocument/references":
+			s.reply(msg.ID, s.references(path, pos, p.Context.IncludeDeclaration))
+		case "textDocument/documentHighlight":
+			s.reply(msg.ID, s.highlights(path, pos))
+		case "textDocument/signatureHelp":
+			s.reply(msg.ID, s.signatureHelp(path, pos))
+		case "textDocument/rename":
+			edit, err := s.rename(path, pos, p.NewName)
+			if err != nil {
+				s.send(&message{ID: msg.ID, Error: &rpcError{Code: -32803, Message: err.Error()}})
+			} else {
+				s.reply(msg.ID, edit)
+			}
+		}
 	case "textDocument/formatting":
 		var p struct {
 			TextDocument struct {
@@ -317,7 +346,7 @@ func (s *server) check(dir string) {
 			severity = 2
 		}
 		byFile[d.file] = append(byFile[d.file], map[string]any{
-			"range":    lspRange{position{d.line, d.col}, position{d.line, d.col + 1}},
+			"range":    ps.toProtocol(d.file, position{d.line, d.col}, 1),
 			"severity": severity,
 			"source":   "gloss",
 			"message":  d.msg,

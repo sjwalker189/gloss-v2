@@ -420,3 +420,87 @@ fn main() {
 		}
 	}
 }
+
+// TestLSPNavigation checks references, document highlights, rename,
+// signature help, hover on a Go function called by its Gloss name, and
+// UTF-16 columns.
+func TestLSPNavigation(t *testing.T) {
+	if _, err := os.Stat(filepath.Join(goroot(), "bin", "gloss")); err != nil {
+		t.Skip("needs the built gloss toolchain")
+	}
+	const src = `package main
+
+import "fmt"
+
+// total adds a and b.
+fn total(a int, b int) int { return a + b }
+
+fn main() {
+	n := total(1, 2)
+	s := "héllo→" + fmt.sprint(total(n, n))
+	fmt.println(s, n)
+}
+`
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "gloss.mod"), []byte("module example.com/m\n\ngo 1.27\n"), 0o666)
+	path := filepath.Join(dir, "main.gl")
+	os.WriteFile(path, []byte(src), 0o666)
+	uri := pathToURI(path)
+	c := startLSP(t)
+	c.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{"uri": uri, "languageId": "gloss", "version": 1, "text": src}})
+	doc := map[string]any{"uri": uri}
+	pos := func(line, char int) map[string]any { return map[string]any{"line": line, "character": char} }
+
+	// references of total, from its use on line 8
+	res := c.call("textDocument/references", map[string]any{"textDocument": doc, "position": pos(8, 7), "context": map[string]any{"includeDeclaration": true}})
+	var locs []location
+	json.Unmarshal(res, &locs)
+	if len(locs) != 3 {
+		t.Errorf("references of total = %s, want 3", res)
+	}
+	// The use after "héllo→" is at UTF-16 column 28: é and → are one
+	// code unit each, but 2 and 3 bytes.
+	found := false
+	for _, l := range locs {
+		if l.Range.Start.Line == 9 && l.Range.Start.Character == 28 && l.Range.End.Character == 33 {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("references of total = %s, want one at 9:28-33 (UTF-16)", res)
+	}
+
+	res = c.call("textDocument/documentHighlight", map[string]any{"textDocument": doc, "position": pos(8, 1)})
+	var hs []struct{ Kind int }
+	json.Unmarshal(res, &hs)
+	if len(hs) != 4 {
+		t.Errorf("highlights of n = %s, want 4", res)
+	}
+
+	res = c.call("textDocument/rename", map[string]any{"textDocument": doc, "position": pos(5, 4), "newName": "sum"})
+	var edit struct{ Changes map[string][]struct{ NewText string } }
+	json.Unmarshal(res, &edit)
+	if len(edit.Changes[uri]) != 3 {
+		t.Errorf("rename total = %s, want 3 edits", res)
+	}
+
+	// signature help in total(n, |n) at UTF-16 column 35
+	res = c.call("textDocument/signatureHelp", map[string]any{"textDocument": doc, "position": pos(9, 36)})
+	var sh struct {
+		Signatures []struct {
+			Label         string
+			Documentation struct{ Value string }
+		}
+		ActiveParameter int
+	}
+	json.Unmarshal(res, &sh)
+	if len(sh.Signatures) != 1 || sh.Signatures[0].Label != "total(a int, b int) int" || sh.ActiveParameter != 1 || !strings.Contains(sh.Signatures[0].Documentation.Value, "total adds") {
+		t.Errorf("signature help = %s", res)
+	}
+
+	// hover on fmt.println, which is Go's Println
+	res = c.call("textDocument/hover", map[string]any{"textDocument": doc, "position": pos(10, 7)})
+	if !strings.Contains(string(res), "Println") {
+		t.Errorf("hover on println = %s", res)
+	}
+}

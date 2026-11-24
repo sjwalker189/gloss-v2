@@ -15,9 +15,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"cmd/compile/internal/importer"
 	"cmd/compile/internal/syntax"
@@ -47,14 +49,36 @@ const preludePath = "gloss/core"
 
 var (
 	exportMu sync.Mutex
-	exports  = make(map[string]string) // import path -> export data file
-	pkgPaths = make(map[string]string) // directory -> import path
+	exports  = make(map[string]exportEntry) // import path -> export data
+	pkgPaths = make(map[string]string)      // directory -> import path
 )
 
-// goroot returns the GOROOT of the Gloss toolchain.
+// An exportEntry is the export data file of a package, or "" if gloss
+// list found none, and when it was looked up.
+type exportEntry struct {
+	file string
+	when time.Time
+}
+
+// fresh reports whether the entry e for path can be used: the standard
+// packages' don't change, while the export data of the module's own
+// packages is looked up again after a few seconds, as they are edited,
+// and so is an import that didn't resolve, as it is being written.
+func (e exportEntry) fresh(path string) bool {
+	if e.file != "" && (!strings.Contains(strings.SplitN(path, "/", 2)[0], ".") || strings.HasPrefix(e.file, goroot())) {
+		return true // a standard package
+	}
+	return time.Since(e.when) < 3*time.Second
+}
+
+// goroot returns the GOROOT of the Gloss toolchain: the GOROOT variable
+// if it names a Gloss tree (not Go's own, as version managers export
+// it), and otherwise the tree the tool was built in.
 func goroot() string {
 	if r := os.Getenv("GOROOT"); r != "" {
-		return r
+		if fi, err := os.Stat(filepath.Join(r, "src", "gloss", "core")); err == nil && fi.IsDir() {
+			return r
+		}
 	}
 	return runtime.GOROOT()
 }
@@ -85,7 +109,7 @@ func resolveExports(dir string, paths []string) {
 	exportMu.Lock()
 	var missing []string
 	for _, p := range paths {
-		if _, ok := exports[p]; !ok && p != "C" && p != "unsafe" {
+		if e, ok := exports[p]; (!ok || !e.fresh(p)) && p != "C" && p != "unsafe" {
 			missing = append(missing, p)
 		}
 	}
@@ -93,16 +117,17 @@ func resolveExports(dir string, paths []string) {
 	if len(missing) == 0 {
 		return
 	}
-	out, err := goList(dir, append([]string{"-e", "-deps", "-export", "-f", "{{.ImportPath}}\t{{.Export}}"}, missing...)...)
-	if err != nil {
-		return
-	}
+	out, _ := goList(dir, append([]string{"-e", "-deps", "-export", "-f", "{{.ImportPath}}\t{{.Export}}"}, missing...)...)
 	exportMu.Lock()
 	defer exportMu.Unlock()
+	now := time.Now()
+	for _, p := range missing {
+		exports[p] = exportEntry{"", now} // until found below
+	}
 	for _, line := range strings.Split(out, "\n") {
 		path, file, ok := strings.Cut(line, "\t")
 		if ok && file != "" {
-			exports[path] = file
+			exports[path] = exportEntry{file, now}
 		}
 	}
 }
@@ -158,14 +183,14 @@ func (im *exportImporter) Import(path string) (*types2.Package, error) {
 	}
 	resolveExports(im.dir, []string{path})
 	exportMu.Lock()
-	file := exports[path]
+	file := exports[path].file
 	exportMu.Unlock()
 	if file == "" && strings.HasPrefix(path, "golang.org/x/") {
 		// A standard package's vendored dependency.
 		vpath := "vendor/" + path
 		resolveExports(im.dir, []string{vpath})
 		exportMu.Lock()
-		file = exports[vpath]
+		file = exports[vpath].file
 		exportMu.Unlock()
 		if file != "" {
 			return importer.Import(im.packages, vpath, im.dir, func(string) (io.ReadCloser, error) {
@@ -289,9 +314,34 @@ func (s *server) checkPackage(dir string) *pkgState {
 		Selections: make(map[*syntax.SelectorExpr]*types2.Selection),
 		Scopes:     make(map[syntax.Node]*types2.Scope),
 	}
-	ps.pkg, _ = conf.Check(path, parsed, ps.info)
+	func() {
+		// A bug in the type checker must not stop the server, which
+		// checks on a timer, outside any request: report it at the top
+		// of the first file and keep what was checked.
+		defer func() {
+			if r := recover(); r != nil {
+				stack := debug.Stack()
+				if checkPanicHook != nil {
+					checkPanicHook(r, stack)
+				}
+				fmt.Fprintf(os.Stderr, "gloss lsp: checking %s: panic: %v\n%s", dir, r, stack)
+				first := ""
+				for p := range ps.asts {
+					if first == "" || p < first {
+						first = p
+					}
+				}
+				ps.diags = append(ps.diags, diag{first, 0, 0, fmt.Sprintf("internal error in the type checker: %v (please report it)", r), false})
+			}
+		}()
+		ps.pkg, _ = conf.Check(path, parsed, ps.info)
+	}()
 	return ps
 }
+
+// checkPanicHook, if set, is called with a panic of the type checker
+// that checkPackage recovered from, and its stack (for tests).
+var checkPanicHook func(r any, stack []byte)
 
 func unquote(s string) (string, error) {
 	if len(s) >= 2 && (s[0] == '"' || s[0] == '`') {
@@ -348,7 +398,9 @@ func (ps *pkgState) isSourceText(path string, line, col int, text string) bool {
 		return true // no source: trust the name
 	}
 	l := lines[line]
-	return col+len(text) <= len(l) && l[col:col+len(text)] == text
+	// The checker capitalizes Gloss's lowerCamelCase names of Go's
+	// functions and methods: fmt.println is fmt.Println.
+	return col+len(text) <= len(l) && strings.EqualFold(l[col:col+len(text)], text)
 }
 
 func (ps *pkgState) objectOf(n *syntax.Name) types2.Object {
@@ -453,7 +505,7 @@ func (s *server) definition(path string, p position) any {
 		return nil
 	}
 	l := position{int(pos.Line()) - 1, int(pos.Col()) - 1}
-	return location{URI: pathToURI(file), Range: lspRange{l, l}}
+	return location{URI: pathToURI(file), Range: ps.toProtocol(file, l, 0)}
 }
 
 // completion items kinds (LSP CompletionItemKind)

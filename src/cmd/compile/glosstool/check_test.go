@@ -60,3 +60,20 @@ fn main() {
 		}
 	}
 }
+
+// TestCheckGenerator checks that the language server, which checks
+// without lowering, handles a generator ending in an infinite loop.
+func TestCheckGenerator(t *testing.T) {
+	if _, err := os.Stat(filepath.Join(goroot(), "bin", "gloss")); err != nil {
+		t.Skip("needs the built gloss toolchain")
+	}
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "gloss.mod"), []byte("module example.com/x\n\ngo 1.27\n"), 0o666)
+	src := "package main\n\nfn naturals() Seq<int> {\n\tn := 0\n\tfor {\n\t\tyield n\n\t\tn++\n\t}\n}\n\nfn main() { _ = naturals() }\n"
+	os.WriteFile(filepath.Join(dir, "main.gl"), []byte(src), 0o666)
+	s := &server{docs: map[string]string{}}
+	ps := s.checkPackage(dir)
+	for _, d := range ps.diags {
+		t.Errorf("unexpected diagnostic: %s", d.msg)
+	}
+}
