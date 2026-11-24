@@ -53,7 +53,7 @@ func NewTupleType(pkg *Package, elems ...Type) *Struct {
 // AsTupleType returns the tuple type underlying t, or nil if t is not a
 // tuple type.
 func AsTupleType(t Type) *Struct {
-	if t == nil {
+	if t == nil || declaring(t) {
 		return nil
 	}
 	s, _ := t.Underlying().(*Struct)

@@ -1103,7 +1103,9 @@ func (check *Checker) exprInternal(T *target, x *operand, e syntax.Expr, hint Ty
 
 	switch e := e.(type) {
 	case nil:
-		panic("unreachable")
+		// Gloss: missing in the tree of a file with syntax errors, which
+		// the language server checks.
+		goto Error
 
 	case *syntax.BadExpr:
 		goto Error // error was reported before
@@ -1409,7 +1411,7 @@ func (check *Checker) exprInternal(T *target, x *operand, e syntax.Expr, hint Ty
 		goto Error
 
 	case *syntax.ArrayType, *syntax.SliceType, *syntax.StructType, *syntax.FuncType,
-		*syntax.InterfaceType, *syntax.MapType, *syntax.ChanType:
+		*syntax.InterfaceType, *syntax.MapType, *syntax.ChanType, *syntax.TupleType:
 		x.mode_ = typexpr
 		x.typ_ = check.typ(e)
 		// Note: rawExpr (caller of exprInternal) will call check.recordTypeAndValue

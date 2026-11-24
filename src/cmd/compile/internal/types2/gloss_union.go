@@ -40,7 +40,7 @@ const unionTag = `gloss:"union"`
 // AsUnionType returns the struct type representing the union type t, or
 // nil if t is not a union type.
 func AsUnionType(t Type) *Struct {
-	if t == nil {
+	if t == nil || declaring(t) {
 		return nil
 	}
 	s, _ := t.Underlying().(*Struct)
@@ -530,4 +530,16 @@ func (check *Checker) lowerNilCompares(files []*syntax.File) {
 		check.recordTypeAndValue(not, value, typ, nil)
 		return not
 	})
+}
+
+// declaring reports whether t is a named type whose declaration is being
+// checked, so that it has no underlying type yet: a union or enum that
+// holds itself, which validType reports as an invalid recursive type.
+func declaring(t Type) bool {
+	n, ok := Unalias(t).(*Named)
+	if !ok {
+		return false
+	}
+	n.unpack() // load an imported type, expand an instance
+	return n.rhs() == nil && !n.allowNilRHS
 }

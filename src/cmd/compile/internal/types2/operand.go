@@ -294,7 +294,11 @@ func (x *operand) setConst(k syntax.LitKind, lit string) {
 	case syntax.StringLit:
 		kind = UntypedString
 	default:
-		panic("unreachable")
+		// Gloss: a piece of a template literal, alone in the tree of a
+		// file with syntax errors.
+		x.invalidate()
+		x.typ_ = Typ[Invalid]
+		return
 	}
 
 	val := makeFromLiteral(lit, k)

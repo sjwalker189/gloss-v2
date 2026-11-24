@@ -66,7 +66,7 @@ const (
 // AsEnumType returns the struct type representing the enum type t, or
 // nil if t is not an enum type.
 func AsEnumType(t Type) *Struct {
-	if t == nil {
+	if t == nil || declaring(t) {
 		return nil
 	}
 	s, _ := t.Underlying().(*Struct)
@@ -222,7 +222,7 @@ var (
 // integers, two (data and length) for a split string, and otherwise one
 // slot of t itself.
 func payloadAtoms(t Type, split bool) []Type {
-	if n, ok := Unalias(t).(*Named); ok && n.rhs() == nil {
+	if declaring(t) {
 		// A type still being declared: the enum itself, held by value,
 		// which validType reports as an invalid recursive type.
 		return []Type{t}
