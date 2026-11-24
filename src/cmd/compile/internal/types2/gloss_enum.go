@@ -222,6 +222,11 @@ var (
 // integers, two (data and length) for a split string, and otherwise one
 // slot of t itself.
 func payloadAtoms(t Type, split bool) []Type {
+	if n, ok := Unalias(t).(*Named); ok && n.rhs() == nil {
+		// A type still being declared: the enum itself, held by value,
+		// which validType reports as an invalid recursive type.
+		return []Type{t}
+	}
 	switch u := t.Underlying().(type) {
 	case *Pointer:
 		return []Type{ptrSlotType}
