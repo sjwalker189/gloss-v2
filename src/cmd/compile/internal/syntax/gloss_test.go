@@ -575,3 +575,32 @@ func TestGlossNoEmptyTuple(t *testing.T) {
 		t.Errorf("void: %v", err)
 	}
 }
+
+// TestGlossMatchArmCommas checks that a statement arm of a match may end
+// with a comma at the end of its line, and that default => is an error.
+func TestGlossMatchArmCommas(t *testing.T) {
+	src := `package p
+fn f() {
+	match r {
+		Ok() => fmt.println("ok"),
+		Err(NotFound) => fmt.println("not found"),
+		Err(e) => return e,
+		_ => a, b = 1, 2
+	}
+}`
+	f, err := parseGloss(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sw := f.DeclList[0].(*FuncDecl).Body.List[0].(*SwitchStmt)
+	if len(sw.Body) != 4 {
+		t.Fatalf("got %d arms, want 4", len(sw.Body))
+	}
+	if _, ok := sw.Body[3].Body[0].(*AssignStmt).Lhs.(*ListExpr); !ok {
+		t.Errorf("a, b = 1, 2: lhs is not a list")
+	}
+	_, err = parseGloss(t, "package p; fn f() {\n\tmatch r {\n\t\tOk(x) => g(x)\n\t\tdefault => h()\n\t}\n}")
+	if err == nil || !strings.Contains(err.Error(), "_ =>") {
+		t.Errorf("default =>: got %v, want an error about _ =>", err)
+	}
+}

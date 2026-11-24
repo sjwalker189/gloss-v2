@@ -289,6 +289,9 @@ func (check *Checker) pattern(e syntax.Expr, typ Type, top bool, binds *[]*Var) 
 				}
 				return p
 			}
+			if len(e.ArgList) == 0 && len(tup.fields) == 1 && isVoid(tup.fields[0].typ) {
+				return p // Gloss: Ok() matches Ok(void())
+			}
 			if len(e.ArgList) != len(tup.fields) {
 				check.errorf(variantPos(e.Fun), WrongArgCount, "wrong number of elements in pattern for %s: have %d, want %d", ref.name(), len(e.ArgList), len(tup.fields))
 				return nil

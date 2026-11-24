@@ -42,6 +42,7 @@ type parser struct {
 	fnest      int             // function nesting level (for error handling)
 	xnest      int             // expression nesting level (for complit ambiguity resolution)
 	noArrow    bool            // Gloss: in a match pattern or guard, => ends it (no arrow functions)
+	armStmt    bool            // Gloss: parsing a match arm's statement, whose list a comma at the end of a line ends
 	syncPkgs   map[string]bool // Gloss: the names of imports of "sync" (for select calls)
 	syncNames  map[string]bool // Gloss: select and otherwise imported from "sync" by name
 	defaults   bool            // Gloss: the parameter list being parsed may have default values
@@ -3784,7 +3785,13 @@ func (p *parser) exprList() Expr {
 		defer p.trace("exprList")()
 	}
 
+	arm := p.armStmt
+	p.armStmt = false
 	x := p.expr()
+	if arm && p.tok == _Comma && p.commaEndsLine() {
+		// Gloss: the comma ending a match arm, Ok(v) => f(v),
+		return x
+	}
 	if p.got(_Comma) {
 		list := []Expr{x, p.expr()}
 		for p.got(_Comma) {
@@ -4663,6 +4670,9 @@ func (p *parser) match(pos Pos, expr bool) Node {
 		p.noArrow = true
 		if p.tok == _Name && p.lit == "_" && p.peek(0) == _FatArrow {
 			p.next() // _ => matches the rest: a default clause
+		} else if p.tok == _Default {
+			p.errorAt(p.pos(), "a match writes _ => for the remaining values, not default =>")
+			p.next()
 		} else {
 			c.Cases = matchAlternatives(p.expr())
 			if p.got(_If) {
@@ -4679,14 +4689,18 @@ func (p *parser) match(pos Pos, expr bool) Node {
 			b := p.blockStmt("")
 			c.Body = b.List
 			block = true
-		} else if st := p.stmtOrNil(); st != nil {
-			c.Body = []Stmt{st}
+		} else {
+			p.armStmt = true
+			if st := p.stmtOrNil(); st != nil {
+				c.Body = []Stmt{st}
+			}
+			p.armStmt = false
 		}
 		body = append(body, c)
 		// An arm ends with a comma or a newline. A statement arm that
-		// isn't a block ends with a newline: its statement may itself
-		// hold a list (return x, err).
-		if (expr || block) && p.got(_Comma) {
+		// isn't a block ends with a newline or a comma at the end of the
+		// line: its statement may itself hold a list (return x, err).
+		if (expr || block || p.tok == _Comma && p.commaEndsLine()) && p.got(_Comma) {
 			p.got(_Semi)
 		} else if !p.got(_Semi) && p.tok != _Rbrace {
 			p.syntaxError("in match; expected , or newline after arm")
@@ -4708,6 +4722,12 @@ func (p *parser) match(pos Pos, expr bool) Node {
 	st.pos = pos
 	st.Tag, st.Body, st.Rbrace, st.Match = tag, body, rbrace, true
 	return st
+}
+
+// commaEndsLine reports whether the current token, a comma, is the last
+// token on its line or is followed by }.
+func (p *parser) commaEndsLine() bool {
+	return p.peek(0) == _Rbrace || p.ahead[0].line > p.line
 }
 
 // matchAlternatives splits the pattern a | b | c of a match arm into its
