@@ -581,11 +581,33 @@ fn main() {
 		word := lines[line][col : col+st.Data[i+2]]
 		got[word] = tokenTypes[st.Data[i+3]]
 	}
-	for word, want := range map[string]string{"strings": "namespace", "s": "parameter", "Kind": "enum", "shout": "function", "toUpper": "function", "words": "variable"} {
+	// Only what syntax highlighting can't tell is sent.
+	for word, want := range map[string]string{"strings": "namespace", "s": "parameter", "Kind": "", "shout": "", "words": ""} {
 		if got[word] != want {
-			t.Errorf("token %s = %q, want %s (all: %v)", word, got[word], want, got)
+			t.Errorf("token %s = %q, want %q (all: %v)", word, got[word], want, got)
 		}
 	}
+
+	// Tokens asked for right after an edit are those of the new text:
+	// with a line added above, strings is a line further down.
+	edited := "// a new first line\n" + src
+	c.notify("textDocument/didChange", map[string]any{"textDocument": map[string]any{"uri": uri, "version": 2}, "contentChanges": []any{map[string]any{"text": edited}}})
+	res = c.call("textDocument/semanticTokens/full", map[string]any{"textDocument": doc})
+	json.Unmarshal(res, &st)
+	elines := strings.Split(edited, "\n")
+	line, col = 0, 0
+	for i := 0; i+5 <= len(st.Data); i += 5 {
+		if st.Data[i] > 0 {
+			col = 0
+		}
+		line += st.Data[i]
+		col += st.Data[i+1]
+		word := elines[line][col : col+st.Data[i+2]]
+		if word != "strings" && word != "s" {
+			t.Errorf("after an edit, a token at %d:%d covers %q", line, col, word)
+		}
+	}
+	c.notify("textDocument/didChange", map[string]any{"textDocument": map[string]any{"uri": uri, "version": 3}, "contentChanges": []any{map[string]any{"text": src}}})
 
 	// inlay hints: k Kind, words []string, i int, w string
 	res = c.call("textDocument/inlayHint", map[string]any{"textDocument": doc, "range": map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 30, "character": 0}}})

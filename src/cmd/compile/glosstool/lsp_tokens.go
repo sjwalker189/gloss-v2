@@ -5,7 +5,9 @@
 package main
 
 import (
+	"path/filepath"
 	"sort"
+	"strings"
 
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
@@ -19,6 +21,13 @@ import (
 var tokenTypes = []string{"namespace", "type", "typeParameter", "parameter", "variable", "property", "enumMember", "function", "method", "enum", "struct", "interface"}
 
 var tokenModifiers = []string{"declaration", "readonly", "defaultLibrary"}
+
+// semanticOnly holds the token types sent: those syntax highlighting
+// can't tell, a package (strings in strings.toUpper), a parameter where
+// it is used, a type parameter. Sending the rest, which tree-sitter
+// colors already, recolored them with the editor's semantic groups as
+// the tokens arrived (a variant as a constant, not a constructor).
+var semanticOnly = map[string]bool{"namespace": true, "parameter": true, "typeParameter": true}
 
 func tokenType(name string) int {
 	for i, t := range tokenTypes {
@@ -39,6 +48,12 @@ const (
 // protocol has them.
 func (s *server) semanticTokens(path string) any {
 	ps := s.state(path)
+	if text, ok := s.text(path); ok && strings.Join(ps.lines[path], "\n") != text {
+		// Tokens of older text would land in the wrong places, as the
+		// editor asks for them while typing: check the text now.
+		s.check(filepath.Dir(path))
+		ps = s.state(path)
+	}
 	f := ps.asts[path]
 	data := []int{}
 	if f == nil || ps.info == nil {
@@ -64,7 +79,7 @@ func (s *server) semanticTokens(path string) any {
 			return true
 		}
 		typ, mods, ok := classify(obj, variants)
-		if !ok {
+		if !ok || !semanticOnly[tokenTypes[typ]] {
 			return true
 		}
 		if ps.info.Defs[name] != nil {
