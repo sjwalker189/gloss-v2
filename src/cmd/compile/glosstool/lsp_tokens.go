@@ -65,7 +65,13 @@ func (s *server) semanticTokens(path string) any {
 	}
 	var toks []tok
 	seen := make(map[[2]int]bool)
+	called := make(map[*syntax.Name]bool) // the f of f(x)
 	syntax.Inspect(f, func(n syntax.Node) bool {
+		if c, ok := n.(*syntax.CallExpr); ok {
+			if fn, ok := syntax.Unparen(c.Fun).(*syntax.Name); ok {
+				called[fn] = true
+			}
+		}
 		name, ok := n.(*syntax.Name)
 		if !ok || name.Value == "_" {
 			return true
@@ -81,6 +87,9 @@ func (s *server) semanticTokens(path string) any {
 		typ, mods, ok := classify(obj, variants)
 		if !ok || !semanticOnly[tokenTypes[typ]] {
 			return true
+		}
+		if called[name] && tokenTypes[typ] == "parameter" {
+			return true // cond(x) keeps the editor's color of a call
 		}
 		if v, isVar := obj.(*types2.Var); isVar && v.Kind() == types2.RecvVar && v.Name() == "self" {
 			return true // self keeps the editor's builtin color

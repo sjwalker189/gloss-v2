@@ -547,6 +547,8 @@ enum Kind {
 
 fn shout(s string) string { return strings.toUpper(s) }
 
+fn apply(cond fn(int) bool) bool { return cond(1) }
+
 struct Box {
 	n int
 
@@ -577,6 +579,7 @@ fn main() {
 	json.Unmarshal(res, &st)
 	lines := strings.Split(src, "\n")
 	got := map[string]string{}
+	count := map[string]int{}
 	line, col := 0, 0
 	for i := 0; i+5 <= len(st.Data); i += 5 {
 		if st.Data[i] > 0 {
@@ -586,6 +589,11 @@ fn main() {
 		col += st.Data[i+1]
 		word := lines[line][col : col+st.Data[i+2]]
 		got[word] = tokenTypes[st.Data[i+3]]
+		count[word]++
+	}
+	// A called parameter keeps the editor's color of a call.
+	if count["cond"] != 1 {
+		t.Errorf("cond has %d tokens, want 1, its declaration", count["cond"])
 	}
 	// Only what syntax highlighting can't tell is sent.
 	for word, want := range map[string]string{"strings": "namespace", "s": "parameter", "Kind": "", "shout": "", "words": "", "self": ""} {
@@ -609,7 +617,7 @@ fn main() {
 		line += st.Data[i]
 		col += st.Data[i+1]
 		word := elines[line][col : col+st.Data[i+2]]
-		if word != "strings" && word != "s" {
+		if word != "strings" && word != "s" && word != "cond" {
 			t.Errorf("after an edit, a token at %d:%d covers %q", line, col, word)
 		}
 	}
