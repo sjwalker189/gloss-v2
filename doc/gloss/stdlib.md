@@ -8,8 +8,9 @@ must perform as well as Go's.
 **v1 scope.** The library is the smallest core that Gloss programs (and
 later the self-hosted compiler) need: `fmt`, `strings`, `strconv`, `math`,
 `errors`, `io`, `os` and `testing`, plus the packages they are built on
-(`cmp`, `iter`, `math/bits`, `reflect`, `slices`, `sync`, `sync/atomic`,
-`unicode`, `unicode/utf8`, `internal/stringslite`, `internal/golden`).
+(`cmp`, `io/fs`, `iter`, `math/bits`, `reflect`, `slices`, `sync`,
+`sync/atomic`, `time`, `unicode`, `unicode/utf8`, `internal/stringslite`,
+`internal/golden`).
 A package is added only when something needs it. The earlier port of the
 rest of Go's library is in the git history (branch `stdlib`); in the
 meantime `import "P"` of any other standard package imports Go's.
@@ -21,7 +22,7 @@ meantime `import "P"` of any other standard package imports Go's.
 | `src/gloss/std/P` | the Gloss version of Go's package `P` (`gloss/std/strings`, `gloss/std/unicode/utf8`, ...) | restricted Gloss (no pointers, `uintptr`, embedding, ...) |
 | `src/gloss/sys` | the only layer that touches Go: memory and byte primitives, system calls, the runtime's clocks, semaphores and timers | unrestricted Gloss, and Go where it must be |
 | `src/gloss/sys/P` | the wrappers of Go's package `P` for `gloss/std/P` (package `Psys`, `P` without slashes: `gloss/sys/os/exec` is `osexecsys`) | as `gloss/sys` |
-| `src/gloss/core` | the prelude | unrestricted Gloss (still uses Go's `fmt`, `reflect`, `strings`: to be moved onto `gloss/std` and `gloss/sys`) |
+| `src/gloss/core` | the prelude: imports only `gloss/sys` and its subpackages, which don't import it | unrestricted Gloss |
 
 **Dependency rule.** A `gloss/std` package imports only other `gloss/std`
 packages, `gloss/sys`, `gloss/sys/...` and (implicitly) `gloss/core`.
@@ -45,7 +46,9 @@ In a Gloss package, `import "P"` of a standard package `P` imports
 Go's `P` otherwise. `import "golang/P"` always imports Go's `P`.
 The standard library's vendored `golang.org/x/...` packages are shadowed
 the same way for the Gloss standard packages (`gloss/std/golang.org/x/crypto/cryptobyte`).
-`gloss/core`, `gloss/sys` and `gloss/sys/...` are not shadowed: they import Go's packages.
+`gloss/sys` and `gloss/sys/...` are not shadowed: they import Go's packages, and they are the only
+Gloss packages that do (tests that compare with Go aside). They are also the only Gloss packages
+without the prelude, which imports them.
 Go packages never see the Gloss versions.
 
 The go command does this when it loads imports (`cmd/go/internal/load`),
