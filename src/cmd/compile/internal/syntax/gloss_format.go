@@ -417,3 +417,32 @@ func commentStart(s string) int {
 	}
 	return i
 }
+
+// GlossTokens returns the tokens of the Gloss source src, as text, with
+// its comments: for tools that compare sources token by token, as a
+// check of the formatter does. Semicolons inserted at line ends are
+// left out.
+func GlossTokens(src string) []string {
+	var list []string
+	var s scanner
+	s.init(strings.NewReader(src), func(line, col uint, msg string) {
+		if strings.HasPrefix(msg, "//") || strings.HasPrefix(msg, "/*") {
+			list = append(list, msg)
+		}
+	}, comments|glossTokens)
+	for {
+		s.next()
+		switch {
+		case s.tok == _EOF:
+			return list
+		case s.tok == _Semi && s.lit != "semicolon":
+			// an inserted semicolon
+		case s.tok == _Name || s.tok == _Literal:
+			list = append(list, s.lit)
+		case s.tok == _Operator || s.tok == _AssignOp || s.tok == _IncOp:
+			list = append(list, s.tok.String()+s.op.String())
+		default:
+			list = append(list, s.tok.String())
+		}
+	}
+}

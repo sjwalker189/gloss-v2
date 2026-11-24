@@ -54,7 +54,10 @@ type walker struct {
 
 func (w walker) node(n Node) {
 	if n == nil {
-		panic("nil node")
+		// Gloss: the language server walks the trees of files with
+		// syntax errors, in which a part can be missing (the condition
+		// of if {).
+		return
 	}
 
 	w.v = w.v.Visit(n)
@@ -73,7 +76,9 @@ func (w walker) node(n Node) {
 		if n.LocalPkgName != nil {
 			w.node(n.LocalPkgName)
 		}
-		w.node(n.Path)
+		if n.Path != nil { // Gloss: missing in a file with syntax errors
+			w.node(n.Path)
+		}
 
 	case *ConstDecl:
 		w.nameList(n.NameList)
