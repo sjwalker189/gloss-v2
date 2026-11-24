@@ -231,9 +231,14 @@ translates a Go package to a first draft (in the earlier syntax:
 
 ### Tools
 
-- Modules: `gloss mod init` writes `gloss.mod` (in `go.mod`'s format), and
-  the command finds a module by its `gloss.mod`, or by a `go.mod` where there
-  is none; the checksum file is `gloss.sum`.
+- Programs and packages: a directory is a package, and there is no module
+  file. A program imports its own packages by relative path
+  (`import "./syntax"`, `import "../util"`), and standard packages by name.
+  A file needs no package clause: a package that declares `fn main` is a
+  program, and any other is named after its directory (`my-lexer` is
+  `my_lexer`); an explicit `package` line still works. The `gloss` command
+  shows a program's packages relative to the current directory
+  (`./syntax`). (Run as `go`, the command keeps Go's modules.)
 - `gloss fmt` formats Gloss files (`go tool glosstool fmt` reads standard
   input): it normalizes indentation and white space, keeping all tokens,
   comments and line breaks, and aligns struct fields like gofmt.
@@ -354,7 +359,7 @@ GOROOT_BOOTSTRAP=/path/to/go1.27 ./make.bash   # builds bin/go and bin/gloss
 ```
 
 `bin/gloss` is the same binary as `bin/go`. Run as `gloss`, it speaks of
-Gloss (`gloss:` messages, "no Gloss files") and uses `gloss.mod`; run as
+Gloss (`gloss:` messages, "no Gloss files") and has no modules; run as
 `go`, it is Go's command, which `make.bash` and Go's own tests need.
 
 `misc/gloss/gloss-wrapper.sh` runs the toolchain from anywhere: symlink it
