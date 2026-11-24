@@ -43,6 +43,27 @@ func (check *Checker) isEchoCall(call *syntax.CallExpr) bool {
 	return ok && n.Value == "echo" && check.gloss() && len(call.ArgList) == 1 && !call.HasDots && check.lookup("echo") == nil
 }
 
+// isInspectCall reports whether e is a call of the prelude's inspect.
+func (check *Checker) isInspectCall(e syntax.Expr) bool {
+	call, ok := syntax.Unparen(e).(*syntax.CallExpr)
+	if !ok {
+		return false
+	}
+	n, ok := call.Fun.(*syntax.Name)
+	if !ok || n.Value != "inspect" && n.Value != "Inspect" || check.prelude == nil {
+		return false
+	}
+	obj := check.lookup(n.Value)
+	for _, c := range glossGoNames(n.Value) {
+		if obj != nil {
+			break
+		}
+		obj = check.lookup(c)
+	}
+	f, _ := obj.(*Func)
+	return f != nil && f.pkg == check.prelude && f.name == "Inspect"
+}
+
 // isTodo reports whether e is a todo expression (possibly parenthesized).
 func (check *Checker) isTodo(e syntax.Expr) bool {
 	_, ok := check.todos[syntax.Unparen(e)]

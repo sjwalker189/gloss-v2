@@ -648,6 +648,10 @@ Error:
 		}
 	}
 	if switchCase {
+		if check.gloss() && isBoolean(x.typ()) && !isBoolean(y.typ()) {
+			// switch ch { case isSpace(ch): ... }
+			cause += "; to switch on conditions, write switch { case cond: ... } without a value"
+		}
 		check.errorf(x, code, "invalid case %s in switch on %s (%s)", x.expr, y.expr, cause) // error position always at 1st operand
 	} else {
 		check.errorf(errOp, code, invalidOp+"%s %s %s (%s)", x.expr, op, y.expr, cause)

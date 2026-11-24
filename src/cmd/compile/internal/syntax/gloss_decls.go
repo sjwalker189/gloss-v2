@@ -188,7 +188,10 @@ func (p *parser) typeMethod(d *TypeDecl) *FuncDecl {
 		}
 	}
 	if p.tok == _Lbrace {
+		outer := p.curFunc
+		p.curFunc = f.Name
 		f.Body = p.funcBody()
+		p.curFunc = outer
 	} else {
 		p.syntaxError("expected method body")
 		p.advance(_Semi, _Rbrace)

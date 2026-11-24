@@ -40,6 +40,7 @@ type parser struct {
 
 	top        bool            // in top of file (before package clause)
 	fnest      int             // function nesting level (for error handling)
+	curFunc    *Name           // Gloss: the function whose body is being parsed, if any
 	xnest      int             // expression nesting level (for complit ambiguity resolution)
 	noArrow    bool            // Gloss: in a match pattern or guard, => ends it (no arrow functions)
 	armStmt    bool            // Gloss: parsing a match arm's statement, whose list a comma at the end of a line ends
@@ -1086,7 +1087,10 @@ func (p *parser) funcDeclOrNil() *FuncDecl {
 	}
 
 	if p.tok == _Lbrace {
+		outer := p.curFunc
+		p.curFunc = f.Name
 		f.Body = p.funcBody()
+		p.curFunc = outer
 	}
 
 	return f
@@ -2044,6 +2048,12 @@ func (p *parser) funcType(context string) ([]*Field, *FuncType) {
 	p.want(_Lparen)
 	p.defaults = decl // the parameters of a declared function may have defaults
 	typ.ParamList = p.paramList(nil, nil, _Rparen, false, true)
+	if p.gloss && p.tok == _Operator && p.op == Sub && p.gtrAhead() {
+		// fn f(x int) -> int, as in Odin and Rust
+		p.syntaxError("Gloss writes the result type right after the parameters, without ->: fn f(x int) int")
+		p.next()
+		p.next()
+	}
 	typ.ResultList = p.funcResult()
 
 	return tparamList, typ
@@ -2589,6 +2599,15 @@ func (p *parser) paramDeclOrNil(name *Name, follow token) *Field {
 		}
 
 		f.Name = name
+		if p.gloss && p.tok == _Colon {
+			// fn f(x: int), as in Odin and TypeScript
+			typ := "T"
+			if p.peek(0) == _Name {
+				typ = p.peekLit(0)
+			}
+			p.syntaxError("Gloss writes a parameter as its name and type, without a colon: " + name.Value + " " + typ)
+			p.next()
+		}
 	}
 
 	if p.tok == _DotDotDot {
@@ -3373,6 +3392,11 @@ func (p *parser) caseClause() *CaseClause {
 	switch p.tok {
 	case _Case:
 		p.next()
+		if p.gloss && p.tok == _Colon {
+			// case: in Odin
+			p.syntaxError("a case for everything else is written default:")
+			break
+		}
 		c.Cases = p.exprList()
 		if p.gloss && p.got(_If) {
 			// Gloss: case pattern if guard:
@@ -3517,6 +3541,17 @@ func (p *parser) glossComm(c *CommClause) {
 func (p *parser) stmtOrNil() Stmt {
 	if trace {
 		defer p.trace("stmt " + p.tok.String())()
+	}
+
+	if p.gloss && p.curFunc != nil && (p.tok == _Func || p.tok == _Name && p.lit == "mut" && p.peek(0) == _Func) && p.funcDeclAhead() {
+		// fn g() inside f's body: f's body is most likely missing a }.
+		name := p.peekLit(0)
+		if p.tok == _Name {
+			name = p.peekLit(1)
+		}
+		p.syntaxError(fmt.Sprintf("fn %s declared inside the body of %s (line %d): is a } missing above?", name, p.curFunc.Value, p.curFunc.Pos().Line()))
+		p.advance(_Rbrace)
+		return nil
 	}
 
 	if p.gloss && p.typeKeywordAhead() {
@@ -3949,6 +3984,37 @@ func (p *parser) peek(i int) token {
 		p.setTokenState(cur)
 	}
 	return p.ahead[i].tok
+}
+
+// gtrAhead reports whether the next token is >.
+func (p *parser) gtrAhead() bool {
+	switch p.peek(0) {
+	case _Rangle:
+		return true
+	case _Operator:
+		return p.ahead[0].op == Gtr
+	}
+	return false
+}
+
+// funcDeclAhead reports whether the current fn (or mut fn) starts the
+// declaration of a named function, fn g( or fn g<, rather than a function
+// literal or type.
+func (p *parser) funcDeclAhead() bool {
+	i := 0
+	if p.tok == _Name { // mut
+		i = 1
+	}
+	if p.peek(i) != _Name {
+		return false
+	}
+	switch p.peek(i + 1) {
+	case _Lparen:
+		return true
+	case _Operator:
+		return p.ahead[i+1].op == Lss
+	}
+	return false
 }
 
 // peekLit returns the literal of the i'th token after the current token.

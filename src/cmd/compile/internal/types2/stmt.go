@@ -465,6 +465,10 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 		if _, ok := check.echos[syntax.Unparen(s.X)]; ok && x.isValid() {
 			return
 		}
+		if check.gloss() && x.isValid() && check.isInspectCall(s.X) {
+			check.error(s, UnusedResults, "inspect(x) returns x formatted as a string and prints nothing: print it, as in fmt.println(inspect(x)), or write echo x")
+			return
+		}
 		var msg string
 		var code Code
 		switch x.mode() {

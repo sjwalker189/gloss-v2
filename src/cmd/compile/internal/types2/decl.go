@@ -22,7 +22,13 @@ func (check *Checker) declare(scope *Scope, id *syntax.Name, obj Object, pos syn
 	if obj.Name() != "_" {
 		if alt := scope.Insert(obj); alt != nil {
 			err := check.newError(DuplicateDecl)
-			err.addf(obj, "%s redeclared in this block", obj.Name())
+			if id != nil && id.Value != obj.Name() {
+				// Gloss: pub fn lexer is Lexer, which a struct Lexer
+				// also names.
+				err.addf(obj, "pub %s is named %s in Go, as a pub name starts with a capital letter, and %s is already declared: rename one of them", id.Value, obj.Name(), obj.Name())
+			} else {
+				err.addf(obj, "%s redeclared in this block", obj.Name())
+			}
 			err.addAltDecl(alt)
 			err.report()
 			return
