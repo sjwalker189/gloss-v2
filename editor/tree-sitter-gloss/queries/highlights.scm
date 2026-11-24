@@ -374,6 +374,24 @@
 
 (import_all) @character.special
 
+; Pipelines: x |> f and x |> pkg.f call f, x |> f(a) calls f(x, a), and
+; x |> _.m(a) calls x.m(a).
+(pipe_expression
+  right: (identifier) @function.call)
+
+(pipe_expression
+  right: (selector_expression
+    field: (field_identifier) @function.call))
+
+((pipe_expression
+  right: (call_expression
+    function: (selector_expression
+      operand: (identifier) @variable.builtin)))
+  (#eq? @variable.builtin "_"))
+
+(pipe_expression
+  "|>" @operator)
+
 ; Type parameters and arguments: <> are brackets, not comparisons.
 (type_parameter_list [ "<" ">" ] @punctuation.bracket)
 (type_arguments [ "<" ">" ] @punctuation.bracket)
