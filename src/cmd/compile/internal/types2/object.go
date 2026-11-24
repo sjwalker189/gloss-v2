@@ -544,7 +544,11 @@ func writeObject(buf *bytes.Buffer, obj Object, qf Qualifier) {
 		}
 
 	case *Func:
-		buf.WriteString("func ")
+		if GlossSyntax {
+			buf.WriteString("fn ")
+		} else {
+			buf.WriteString("func ")
+		}
 		writeFuncName(buf, obj, qf)
 		if typ != nil {
 			WriteSignature(buf, typ.(*Signature), qf)
@@ -673,6 +677,10 @@ func writeFuncName(buf *bytes.Buffer, f *Func, qf Qualifier) {
 		} else if f.pkg != nil {
 			buf.WriteString(packagePrefix(f.pkg, qf))
 		}
+	}
+	if GlossSyntax {
+		buf.WriteString(glossFuncName(f.name)) // fmt.println
+		return
 	}
 	buf.WriteString(f.name)
 }

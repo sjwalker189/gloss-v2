@@ -880,6 +880,7 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 	)
 
 	sel := e.Sel.Value
+	var written string // Gloss: the name as written (see below)
 	// If the identifier refers to a package, handle everything here
 	// so we don't need a "package" mode for operands: package names
 	// can only appear in qualified identifiers which are mapped to
@@ -926,7 +927,8 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 					for _, c := range glossGoNames(sel) {
 						if alt := pkg.scope.Lookup(c); alt != nil {
 							exp = alt
-							sel, e.Sel.Value = c, c
+							sel = c
+							check.rename(e.Sel, c)
 							break
 						}
 					}
@@ -1046,7 +1048,8 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 				for _, n := range glossGoNames(sel) {
 					if m, _, _ := lookupFieldOrMethod(x.typ(), x.mode() == variable, check.pkg, n, false); m != nil {
 						if _, isMethod := m.(*Func); isMethod {
-							sel, e.Sel.Value = n, n
+							sel = n
+							check.rename(e.Sel, n)
 							break
 						}
 					}
@@ -1054,6 +1057,7 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 			}
 		}
 	}
+	written = sel // the name as written, for errors
 	if check.gloss() {
 		// Gloss: method names are lowerCamelCase; x.string() is the
 		// method String, and Go's methods are called the same way.
@@ -1070,10 +1074,12 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 				}
 				switch x.typ().Underlying().(type) {
 				case *Slice, *Map, *Pointer:
-					sel, e.Sel.Value = c, c
+					sel = c
+					check.rename(e.Sel, c)
 				default:
 					if obj, _, _ := lookupFieldOrMethod(x.typ(), x.mode() == variable, check.pkg, c, false); obj != nil || x.mode() == typexpr {
-						sel, e.Sel.Value = c, c
+						sel = c
+						check.rename(e.Sel, c)
 					}
 				}
 			}
@@ -1103,6 +1109,9 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 		if !isValid(x.typ().Underlying()) {
 			goto Error
 		}
+		// Gloss: report the name as written, not as capitalized to
+		// look for Go's or the prelude's methods.
+		sel, e.Sel.Value = written, written
 
 		if index != nil {
 			// TODO(gri) should provide actual type where the conflict happens

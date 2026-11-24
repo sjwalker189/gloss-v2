@@ -493,13 +493,13 @@ func (check *Checker) missingMethod(V, T Type, static bool, equivalent func(x, y
 			case isInterfacePtr(T):
 				*cause = "(" + check.interfacePtrError(T) + ")"
 			default:
-				*cause = check.sprintf("(missing method %s)", m.Name())
+				*cause = check.sprintf("(missing method %s)", check.methodName(m))
 			}
 		case wrongName:
 			fs, ms := check.funcString(f, false), check.funcString(m, false)
-			*cause = check.sprintf("(missing method %s)\n\t\thave %s\n\t\twant %s", m.Name(), fs, ms)
+			*cause = check.sprintf("(missing method %s)\n\t\thave %s\n\t\twant %s", check.methodName(m), fs, ms)
 		case unexported:
-			*cause = check.sprintf("(unexported method %s)", m.Name())
+			*cause = check.sprintf("(unexported method %s)", check.methodName(m))
 		case wrongSig:
 			fs, ms := check.funcString(f, false), check.funcString(m, false)
 			if fs == ms {

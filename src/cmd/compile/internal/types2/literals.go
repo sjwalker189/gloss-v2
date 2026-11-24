@@ -249,7 +249,7 @@ func (check *Checker) compositeLitBody(x *operand, e *syntax.CompositeLit, typ, 
 					if obj, _, _ := lookupFieldOrMethod(utyp, false, check.pkg, key.Value, false); obj == nil {
 						for _, c := range glossGoNames(key.Value) {
 							if obj, _, _ := lookupFieldOrMethod(utyp, false, check.pkg, c, false); obj != nil {
-								key.Value = c
+								check.rename(key, c)
 								break
 							}
 						}

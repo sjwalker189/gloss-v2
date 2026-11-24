@@ -157,6 +157,7 @@ type Checker struct {
 	variantExprs   map[syntax.Expr]bool                   // Gloss: expressions constructing enum values
 	sliceSpread    *syntax.SpreadExpr                     // Gloss: last argument ...s spreading a slice (see glossArgList)
 	prelude        *Package                               // the Gloss prelude, if any
+	written        map[*syntax.Name]string                // Gloss: the written values of renamed names (see rename)
 	isExprs        map[*syntax.IsExpr]int                 // checked x is T expressions: index of member T
 	narrowings     []narrowing                            // narrowed variables, for lowering
 	loopCalls      map[*syntax.CallExpr]*loopCall         // Gloss: prelude method calls expanded into loops

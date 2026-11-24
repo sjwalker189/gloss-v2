@@ -525,7 +525,7 @@ fn main() {
 
 	// hover on fmt.println, which is Go's Println
 	res = c.call("textDocument/hover", map[string]any{"textDocument": doc, "position": pos(10, 7)})
-	if !strings.Contains(string(res), "Println") {
+	if !strings.Contains(string(res), "fn fmt.println") {
 		t.Errorf("hover on println = %s", res)
 	}
 }

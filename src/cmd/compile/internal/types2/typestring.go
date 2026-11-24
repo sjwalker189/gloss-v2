@@ -246,7 +246,11 @@ func (w *typeWriter) typ(typ Type) {
 		w.tuple(t, false)
 
 	case *Signature:
-		w.string("func")
+		if GlossSyntax && w.ctxt == nil {
+			w.string("fn")
+		} else {
+			w.string("func")
+		}
 		w.signature(t)
 
 	case *Union:

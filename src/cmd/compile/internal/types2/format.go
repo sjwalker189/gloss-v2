@@ -94,8 +94,77 @@ func (check *Checker) sprintf(format string, args ...any) string {
 	var qf Qualifier
 	if check != nil {
 		qf = check.qualifier
+		if len(check.written) > 0 {
+			defer check.showWritten(args)()
+		}
 	}
 	return sprintf(qf, false, format, args...)
+}
+
+// showWritten gives the names in the expressions among args that the
+// checker capitalized to find Go's functions and methods (fmt.println is
+// fmt.Println) their written values, for a message, and returns a
+// function restoring them.
+func (check *Checker) showWritten(args []any) func() {
+	type swap struct {
+		n    *syntax.Name
+		orig string
+	}
+	var swaps []swap
+	visit := func(e syntax.Expr) {
+		if e == nil {
+			return
+		}
+		syntax.Inspect(e, func(n syntax.Node) bool {
+			if name, ok := n.(*syntax.Name); ok {
+				if w, ok := check.written[name]; ok && w != name.Value {
+					swaps = append(swaps, swap{name, name.Value})
+					name.Value = w
+				}
+			}
+			return true
+		})
+	}
+	for _, a := range args {
+		switch a := a.(type) {
+		case syntax.Expr:
+			visit(a)
+		case []syntax.Expr:
+			for _, e := range a {
+				visit(e)
+			}
+		case *operand:
+			if a != nil {
+				visit(a.expr)
+			}
+		case []*operand:
+			for _, x := range a {
+				if x != nil {
+					visit(x.expr)
+				}
+			}
+		}
+	}
+	return func() {
+		for _, s := range swaps {
+			s.n.Value = s.orig
+		}
+	}
+}
+
+// rename gives the Gloss name n, as written, the name value (fmt.println
+// is fmt.Println), remembering the written one for messages.
+func (check *Checker) rename(n *syntax.Name, value string) {
+	if n.Value == value {
+		return
+	}
+	if check.written == nil {
+		check.written = make(map[*syntax.Name]string)
+	}
+	if _, ok := check.written[n]; !ok {
+		check.written[n] = n.Value
+	}
+	n.Value = value
 }
 
 func (check *Checker) trace(pos syntax.Pos, format string, args ...any) {
@@ -141,6 +210,16 @@ func (check *Checker) qualifier(pkg *Package) string {
 		}
 		// If the same package name was used by multiple packages, display the full path.
 		if len(check.pkgPathMap[pkg.name]) > 1 {
+			if check.gloss() {
+				// Gloss: a standard package P is gloss/std/P, which
+				// shadows Go's P, imported as golang/P.
+				if strings.HasPrefix(pkg.path, "gloss/std/") {
+					return pkg.name
+				}
+				if check.pkgPathMap[pkg.name]["gloss/std/"+pkg.path] {
+					return "golang/" + pkg.path
+				}
+			}
 			return strconv.Quote(pkg.path)
 		}
 		return pkg.name

@@ -29,7 +29,7 @@ func (check *Checker) ident(x *operand, e *syntax.Name, wantType bool) {
 		// Gloss: names are lowerCamelCase; inspect is the prelude's Inspect.
 		for _, c := range glossGoNames(e.Value) {
 			if s, o := check.lookupScope(c); o != nil {
-				e.Value = c
+				check.rename(e, c)
 				scope, obj = s, o
 				break
 			}
@@ -53,7 +53,7 @@ func (check *Checker) ident(x *operand, e *syntax.Name, wantType bool) {
 				name = "Gloss_cmp"
 			}
 			if fn := check.preludeFunc(name); fn != nil {
-				e.Value = fn.name
+				check.rename(e, fn.name)
 				scope, obj = check.prelude.scope, fn
 			}
 		}

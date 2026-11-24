@@ -338,7 +338,7 @@ func (ps *pkgState) signatureAt(path string, p position) (label string, params [
 	if sig == nil {
 		return "", nil, ""
 	}
-	qual := types2.RelativeTo(ps.pkg)
+	qual := glossQualifier(ps.pkg)
 	for i := range sig.Params().Len() {
 		v := sig.Params().At(i)
 		t := types2.TypeString(v.Type(), qual)
@@ -551,7 +551,7 @@ func (s *server) inlayHints(path string, from, to int) any {
 	if f == nil || ps.info == nil {
 		return out
 	}
-	qual := types2.RelativeTo(ps.pkg)
+	qual := glossQualifier(ps.pkg)
 	hint := func(lhs syntax.Expr) {
 		var names []syntax.Expr
 		if l, ok := lhs.(*syntax.ListExpr); ok {

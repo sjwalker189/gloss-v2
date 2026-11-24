@@ -429,7 +429,7 @@ func (s *server) hover(path string, p position) any {
 	}
 	var text, doc string
 	if m, ok := ps.specMethodAt(path, n); ok {
-		text = m.String(types2.RelativeTo(ps.pkg))
+		text = m.String(glossQualifier(ps.pkg))
 	} else if obj := ps.objectOf(n); obj != nil {
 		if d := predeclaredDoc(obj); d != "" {
 			return markdown(d)
@@ -441,13 +441,13 @@ func (s *server) hover(path string, p position) any {
 				return markdown("```gloss\n" + d.sig + "\n```\n" + d.doc)
 			}
 		}
-		text = types2.ObjectString(obj, types2.RelativeTo(ps.pkg))
+		text = types2.ObjectString(obj, glossQualifier(ps.pkg))
 		doc = docComment(obj)
 	} else if d, ok := builtinDocs[word]; ok {
 		// clone, matches, echo and todo, which the compiler rewrites
 		return markdown("```gloss\n" + d.sig + "\n```\n" + d.doc)
 	} else if tv, ok := ps.info.Types[n]; ok && tv.Type != nil {
-		text = n.Value + " " + types2.TypeString(tv.Type, types2.RelativeTo(ps.pkg))
+		text = n.Value + " " + types2.TypeString(tv.Type, glossQualifier(ps.pkg))
 	}
 	if text == "" {
 		return nil
@@ -569,7 +569,7 @@ func (s *server) completion(path string, p position) any {
 			items = append(items, map[string]any{"label": label, "kind": kind, "detail": detail})
 		}
 	}
-	qual := types2.RelativeTo(ps.pkg)
+	qual := glossQualifier(ps.pkg)
 	if ps.info == nil {
 		return items
 	}
@@ -809,4 +809,17 @@ func glossDetail(o types2.Object, qual types2.Qualifier) string {
 		d = strings.Replace(d, o.Name(), g, 1)
 	}
 	return d
+}
+
+// glossQualifier qualifies the names of other packages' objects as Gloss
+// code does, by the package's name (fmt.println, not
+// gloss/std/fmt.println); the package's own and the prelude's names are
+// not qualified.
+func glossQualifier(pkg *types2.Package) types2.Qualifier {
+	return func(p *types2.Package) string {
+		if p == pkg || p.Path() == preludePath {
+			return ""
+		}
+		return p.Name()
+	}
 }

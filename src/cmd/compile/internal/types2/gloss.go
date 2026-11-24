@@ -1139,3 +1139,30 @@ func objLitForm(e *syntax.CompositeLit, hint Type) syntax.LitForm {
 	}
 	return syntax.ParenLit
 }
+
+// methodName returns the name of the method m as the code being checked
+// writes it: in Gloss, Go's methods are lowerCamelCase (Write is write,
+// Error error).
+func (check *Checker) methodName(m *Func) string {
+	if check == nil || !check.gloss() {
+		return m.name
+	}
+	return glossFuncName(m.name)
+}
+
+// glossFuncName returns the Go name of a function or method as Gloss
+// writes it, lowering its leading capitals: Println is println, URLPath
+// urlPath. (It inverts glossGoNames.)
+func glossFuncName(name string) string {
+	r := 0
+	for r < len(name) && 'A' <= name[r] && name[r] <= 'Z' {
+		r++
+	}
+	switch {
+	case r == 0:
+		return name
+	case r > 1 && r < len(name) && 'a' <= name[r] && name[r] <= 'z':
+		r-- // URLPath: the last capital starts the next word
+	}
+	return strings.ToLower(name[:r]) + name[r:]
+}

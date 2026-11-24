@@ -802,7 +802,8 @@ func (check *Checker) builtin(x *operand, call *syntax.CallExpr, id builtinId) (
 			// Gloss: the field of a pub type is declared capitalized.
 			for _, c := range glossGoNames(sel) {
 				if obj, index, indirect = lookupFieldOrMethod(base, false, check.pkg, c, false); obj != nil {
-					sel, selx.Sel.Value = c, c
+					sel = c
+					check.rename(selx.Sel, c)
 					break
 				}
 			}
