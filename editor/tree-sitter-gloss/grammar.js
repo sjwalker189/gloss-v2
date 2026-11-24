@@ -337,7 +337,9 @@ module.exports = grammar(Go, {
       '>',
     )),
 
-    type_instantiation_expression: $ => prec.dynamic(-1, seq(
+    // As in the compiler, a < that can start type arguments does:
+    // Option<int>.None, f(a < b, c > (d)).
+    type_instantiation_expression: $ => prec.dynamic(3, seq(
       field('type', $._type),
       '<',
       commaSep1($._type),

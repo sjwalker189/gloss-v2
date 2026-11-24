@@ -237,10 +237,12 @@ translates a Go package to a first draft (in the earlier syntax:
   comments and line breaks, and aligns struct fields like gofmt.
 - `gloss lsp` is a language server: diagnostics (parse and type
   errors), hover (with doc comments and the builtins' documentation), go
-  to definition (also into Go and the standard library), references,
-  document highlights, rename (within the package), signature help,
+  to definition (also into Go and the standard library), references and
+  rename (across the module's packages), document highlights, signature
+  help, semantic tokens, inlay hints (the types of := variables),
   completion (scope, fields, methods, package members, and the variants
-  of the enum a pattern or returned value expects), document symbols,
+  of the enum a pattern, argument, assignment or returned value expects),
+  document and workspace symbols,
   formatting, and code actions: add the missing cases of a switch, remove
   an unused import, import a standard package for an undefined name, and
   organize imports. Columns are UTF-16, as the protocol has them. A panic
@@ -248,7 +250,10 @@ translates a Go package to a first draft (in the earlier syntax:
   `GLOSS_FUZZ=N go test -run TestFuzzLSP cmd/compile/glosstool` fuzzes it.
 - `fmt` prints Gloss values as Gloss writes them: `Shape.Rect(w: 2, h: 3)`,
   `(1, "a")` as `(1, a)`, a union as the value it holds, `void()`, and
-  `Ok()` for `Ok(void())`; `%#v` keeps Go's form.
+  `Ok()` for `Ok(void())`; `%#v` keeps Go's form. `%T` writes type names
+  in Gloss syntax: `main.Stack<int>`, `map<string, int>`, `fn(int) bool`.
+- `glosstool port` translates a Go package to Gloss v1, and `glosstool v1`
+  migrates Gloss written before v1.
 - `editor/tree-sitter-gloss` is a tree-sitter grammar (Go's, extended)
   with highlight, local, indent and fold queries.
 - Debugging: Delve works on Gloss binaries (they are Go binaries; build
@@ -316,10 +321,9 @@ translates a Go package to a first draft (in the earlier syntax:
   where the type didn't come from source that names them, and print
   constructions as composite literals in some messages; expressions
   quoted in messages print map types Go's way (`map[K]V`).
-- Type names at run time (`%T`, `reflect`) are Go's, with square
-  brackets: `main.Stack[int]`. (`inspect` leaves type arguments out.)
-- The tree-sitter grammar reads `Option<int>.None` as comparisons
-  (the compiler doesn't); `.None` with an expected type is the usual form.
+- `reflect` and `%#v` name types Go's way, with square brackets:
+  `main.Stack[int]`. (`%T` writes `main.Stack<int>`, and `inspect` leaves
+  type arguments out.)
 - Generic struct types can't infer their type arguments from a
   constructor's fields: `Pair<int, string>(a: 1, b: "x")`.
 - A list or map literal passed to a generic function takes its type from

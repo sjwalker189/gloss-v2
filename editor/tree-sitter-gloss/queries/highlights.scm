@@ -422,3 +422,8 @@
 ; like other variants.
 ((identifier) @constructor
   (#any-of? @constructor "Some" "None" "Ok" "Err"))
+
+; Option<int>.None: a variant of an instantiated generic enum.
+(selector_expression
+  operand: (type_instantiation_expression)
+  field: (field_identifier) @constructor)
