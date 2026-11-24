@@ -11,6 +11,7 @@ import (
 	"cmd/compile/internal/types2"
 	"cmd/internal/src"
 	"internal/pkgbits"
+	"strings"
 )
 
 type pkgReader struct {
@@ -410,6 +411,13 @@ func (pr *pkgReader) objIdx(idx pkgbits.Index) (*types2.Package, string) {
 
 	if tag == pkgbits.ObjStub {
 		base.Assertf(objPkg == nil || objPkg == types2.Unsafe, "unexpected stub package: %v", objPkg)
+		return objPkg, objName
+	}
+
+	if strings.Contains(objName, ".") {
+		// Gloss: a generic method of the prelude (List.Map), listed with
+		// the package's objects for the compiler. The importer reads it
+		// with its type; it isn't a name of the package's scope.
 		return objPkg, objName
 	}
 
