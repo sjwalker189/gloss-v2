@@ -8,13 +8,14 @@ import (
 	"bytes"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // FormatGloss formats the Gloss source src. It reports an error if src
 // cannot be parsed.
 //
 // The formatter keeps all tokens, comments and line breaks; it only
-// normalizes white space: each line is indented with tabs by its bracket
+// normalizes white space and aligns struct fields like gofmt: each line is indented with tabs by its bracket
 // nesting (one level per line that leaves brackets open, like gofmt;
 // case and default clauses at the level of their switch), trailing white
 // space is removed, runs of blank lines are collapsed to one, and the file
@@ -36,6 +37,13 @@ func FormatGloss(src []byte) ([]byte, error) {
 	lines := strings.Split(string(src), "\n")
 	n := len(lines)
 	spaceOperators(file, lines)
+	if spaced := strings.Join(lines, "\n"); spaced != string(src) {
+		// Positions for aligning fields, in the spaced text.
+		file, _ = Parse(NewFileBase(""), strings.NewReader(spaced), func(error) {}, nil, GlossMode)
+	}
+	if file != nil {
+		alignFields(file, lines)
+	}
 	verbatim := make([]bool, n+2) // lines inside multi-line tokens (1-based)
 	indent := make([]int, n+2)    // indentation of each line (1-based)
 	firstTok := make([]token, n+2)
@@ -259,4 +267,153 @@ func continues(text string) bool {
 		}
 	}
 	return false
+}
+
+// alignFields aligns the fields of the struct types of file in lines,
+// its source, like gofmt: in a run of consecutive lines that each declare
+// fields on their own, the names, types, tags and trailing comments
+// start in the same columns. A blank line, a comment line or anything
+// else ends a run.
+func alignFields(file *File, lines []string) {
+	type fieldLine struct {
+		prefix string   // the text before the names
+		cells  []string // names, type, then a tag and a comment if present
+	}
+	rows := make(map[int]*fieldLine) // by 0-based line
+	broken := make(map[int]bool)     // lines that hold fields but can't align
+	Inspect(file, func(n Node) bool {
+		st, ok := n.(*StructType)
+		if !ok {
+			return true
+		}
+		for i := 0; i < len(st.FieldList); {
+			f := st.FieldList[i]
+			// The fields sharing f's type: a, b int.
+			j := i + 1
+			for j < len(st.FieldList) && st.FieldList[j].Type == f.Type {
+				j++
+			}
+			group := st.FieldList[i:j]
+			var tag *BasicLit
+			if j-1 < len(st.TagList) {
+				tag = st.TagList[j-1]
+			}
+			i = j
+			l := int(f.Pos().Line()) - 1
+			if f.Name == nil || l < 0 || l >= len(lines) {
+				continue
+			}
+			if rows[l] != nil || broken[l] {
+				// more than one declaration on the line
+				delete(rows, l)
+				broken[l] = true
+				continue
+			}
+			tpos := StartPos(f.Type)
+			if int(tpos.Line())-1 != l || int(EndPos(f.Type).Line())-1 != l || tag != nil && int(tag.Pos().Line())-1 != l {
+				broken[l] = true
+				continue
+			}
+			for _, g := range group {
+				if g.Name == nil || int(g.Name.Pos().Line())-1 != l {
+					broken[l] = true
+				}
+			}
+			if broken[l] {
+				continue
+			}
+			line := lines[l]
+			nameCol, typeCol := int(f.Name.Pos().Col())-1, int(tpos.Col())-1
+			if nameCol < 0 || typeCol > len(line) || nameCol > typeCol {
+				broken[l] = true
+				continue
+			}
+			row := &fieldLine{prefix: line[:nameCol]}
+			row.cells = append(row.cells, strings.TrimRight(line[nameCol:typeCol], " \t"))
+			rest := line[typeCol:]
+			if tag != nil {
+				tagCol := int(tag.Pos().Col()) - 1
+				if tagCol < typeCol || tagCol+len(tag.Value) > len(line) {
+					broken[l] = true
+					continue
+				}
+				row.cells = append(row.cells, strings.TrimRight(line[typeCol:tagCol], " \t"), tag.Value)
+				rest = line[tagCol+len(tag.Value):]
+			} else if k := commentStart(rest); k >= 0 {
+				row.cells = append(row.cells, strings.TrimRight(rest[:k], " \t"))
+				rest = rest[k:]
+			} else {
+				row.cells = append(row.cells, strings.TrimRight(rest, " \t"))
+				rest = ""
+			}
+			rest = strings.TrimSpace(rest)
+			if rest != "" {
+				if !strings.HasPrefix(rest, "//") && !strings.HasPrefix(rest, "/*") {
+					broken[l] = true
+					continue
+				}
+				row.cells = append(row.cells, rest)
+			}
+			rows[l] = row
+		}
+		return true
+	})
+
+	// Align each column over the runs of consecutive lines in which a
+	// cell follows it, as gofmt's tabwriter does.
+	for l := range rows {
+		if rows[l-1] != nil {
+			continue // not the first line of a run
+		}
+		var run []*fieldLine
+		for k := l; rows[k] != nil; k++ {
+			run = append(run, rows[k])
+		}
+		widths := make([][]int, len(run)) // padded width of each cell
+		for i, r := range run {
+			widths[i] = make([]int, len(r.cells))
+		}
+		for c := 0; ; c++ {
+			any := false
+			for i := 0; i < len(run); {
+				if len(run[i].cells) <= c+1 {
+					i++
+					continue
+				}
+				any = true
+				j, w := i, 0
+				for ; j < len(run) && len(run[j].cells) > c+1; j++ {
+					w = max(w, utf8.RuneCountInString(run[j].cells[c]))
+				}
+				for k := i; k < j; k++ {
+					widths[k][c] = w
+				}
+				i = j
+			}
+			if !any {
+				break
+			}
+		}
+		for i, r := range run {
+			var b strings.Builder
+			b.WriteString(r.prefix)
+			for c, cell := range r.cells {
+				b.WriteString(cell)
+				if c < len(r.cells)-1 {
+					b.WriteString(strings.Repeat(" ", widths[i][c]-utf8.RuneCountInString(cell)+1))
+				}
+			}
+			lines[l+i] = b.String()
+		}
+	}
+}
+
+// commentStart returns the index of the comment ending the text of a
+// field's type, or -1. (A type holds no strings: tags are separate.)
+func commentStart(s string) int {
+	i := strings.Index(s, "//")
+	if j := strings.Index(s, "/*"); j >= 0 && (i < 0 || j < i) {
+		i = j
+	}
+	return i
 }

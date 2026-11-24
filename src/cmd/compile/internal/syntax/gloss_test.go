@@ -604,3 +604,21 @@ fn f() {
 		t.Errorf("default =>: got %v, want an error about _ =>", err)
 	}
 }
+
+// TestFormatGlossFields checks that the formatter aligns struct fields
+// like gofmt: names, types, tags and comments in columns, over runs of
+// consecutive field lines.
+func TestFormatGlossFields(t *testing.T) {
+	src := "package p\n\nstruct User {\n\tname string\n\tage int // years\n\temailAddress string `json:\"email\"` // where\n\ttags, labels []string\n\n\tcreatedAt   time.Time\n\tid int\n\n\tfn greet() string { return name }\n\tnested struct {\n\t\ta int\n\t\tbbb string\n\t}\n}\n"
+	want := "package p\n\nstruct User {\n\tname         string\n\tage          int    // years\n\temailAddress string `json:\"email\"` // where\n\ttags, labels []string\n\n\tcreatedAt time.Time\n\tid        int\n\n\tfn greet() string { return name }\n\tnested struct {\n\t\ta   int\n\t\tbbb string\n\t}\n}\n"
+	got, err := FormatGloss([]byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+	if again, _ := FormatGloss(got); string(again) != string(got) {
+		t.Errorf("not idempotent:\n%s", again)
+	}
+}
