@@ -333,6 +333,29 @@ enum Kind {
 	return N
 }
 `, "return N", "None", "Some"},
+		{`fn paint(k Kind, n int) {}
+
+fn main() {
+	paint(Pu
+}
+`, "paint(Pu", "Pub", "Import"},
+		{`fn want(n int, o Option<Kind>) {}
+
+fn main() {
+	want(1, Some(
+}
+`, "want(1, Some(", "Import", "Ok"},
+		{`fn main() {
+	var k Kind = I
+	_ = k
+}
+`, "var k Kind = I", "Import", "Pub"},
+		{`fn main() {
+	k := Kind.Pub
+	k = Pa
+	_ = k
+}
+`, "k = Pa", "Package", "Pub"},
 	} {
 		dir := t.TempDir()
 		os.WriteFile(filepath.Join(dir, "gloss.mod"), []byte("module example.com/m\n\ngo 1.27\n"), 0o666)
@@ -478,7 +501,9 @@ fn main() {
 	}
 
 	res = c.call("textDocument/rename", map[string]any{"textDocument": doc, "position": pos(5, 4), "newName": "sum"})
-	var edit struct{ Changes map[string][]struct{ NewText string } }
+	var edit struct {
+		Changes map[string][]struct{ NewText string }
+	}
 	json.Unmarshal(res, &edit)
 	if len(edit.Changes[uri]) != 3 {
 		t.Errorf("rename total = %s, want 3 edits", res)
@@ -502,5 +527,111 @@ fn main() {
 	res = c.call("textDocument/hover", map[string]any{"textDocument": doc, "position": pos(10, 7)})
 	if !strings.Contains(string(res), "Println") {
 		t.Errorf("hover on println = %s", res)
+	}
+}
+
+// TestLSPTokensHintsSymbols checks semantic tokens, inlay hints,
+// workspace symbols and the range of a diagnostic.
+func TestLSPTokensHintsSymbols(t *testing.T) {
+	if _, err := os.Stat(filepath.Join(goroot(), "bin", "gloss")); err != nil {
+		t.Skip("needs the built gloss toolchain")
+	}
+	const src = `package main
+
+import "strings"
+
+enum Kind {
+	Pkg
+	Fn
+}
+
+fn shout(s string) string { return strings.toUpper(s) }
+
+fn main() {
+	k := Kind.Fn
+	words := ["a", "b"]
+	for i, w := range words {
+		_, _, _ = i, w, k
+	}
+	_ = shout(undefinedName)
+}
+`
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "gloss.mod"), []byte("module example.com/m\n\ngo 1.27\n"), 0o666)
+	path := filepath.Join(dir, "main.gl")
+	os.WriteFile(path, []byte(src), 0o666)
+	uri := pathToURI(path)
+	c := startLSP(t)
+	c.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{"uri": uri, "languageId": "gloss", "version": 1, "text": src}})
+	doc := map[string]any{"uri": uri}
+
+	// semantic tokens: strings is a namespace, s a parameter, Fn a variant
+	res := c.call("textDocument/semanticTokens/full", map[string]any{"textDocument": doc})
+	var st struct{ Data []int }
+	json.Unmarshal(res, &st)
+	lines := strings.Split(src, "\n")
+	got := map[string]string{}
+	line, col := 0, 0
+	for i := 0; i+5 <= len(st.Data); i += 5 {
+		if st.Data[i] > 0 {
+			col = 0
+		}
+		line += st.Data[i]
+		col += st.Data[i+1]
+		word := lines[line][col : col+st.Data[i+2]]
+		got[word] = tokenTypes[st.Data[i+3]]
+	}
+	for word, want := range map[string]string{"strings": "namespace", "s": "parameter", "Kind": "enum", "shout": "function", "toUpper": "function", "words": "variable"} {
+		if got[word] != want {
+			t.Errorf("token %s = %q, want %s (all: %v)", word, got[word], want, got)
+		}
+	}
+
+	// inlay hints: k Kind, words []string, i int, w string
+	res = c.call("textDocument/inlayHint", map[string]any{"textDocument": doc, "range": map[string]any{"start": map[string]any{"line": 0, "character": 0}, "end": map[string]any{"line": 30, "character": 0}}})
+	for _, want := range []string{`" Kind"`, `" []string"`, `" int"`, `" string"`} {
+		if !strings.Contains(string(res), want) {
+			t.Errorf("inlay hints = %s, missing %s", res, want)
+		}
+	}
+
+	// workspace symbols, from the documents' module
+	res = c.call("workspace/symbol", map[string]any{"query": "sho"})
+	if !strings.Contains(string(res), `"shout"`) || strings.Contains(string(res), `"main"`) {
+		t.Errorf("workspace symbols for sho = %s", res)
+	}
+}
+
+// TestLSPRenameAcrossPackages checks that references and rename of a pub
+// function include its uses in another package of the module.
+func TestLSPRenameAcrossPackages(t *testing.T) {
+	if _, err := os.Stat(filepath.Join(goroot(), "bin", "gloss")); err != nil {
+		t.Skip("needs the built gloss toolchain")
+	}
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "gloss.mod"), []byte("module example.com/app\n\ngo 1.27\n"), 0o666)
+	os.MkdirAll(filepath.Join(dir, "util"), 0o777)
+	const lib = "package util\n\n// greet greets.\npub fn greet(name string) string { return \"hi \" + name }\n"
+	const app = "package main\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/app/util\"\n)\n\nfn main() {\n\tfmt.println(util.greet(\"a\"), util.greet(\"b\"))\n}\n"
+	libPath := filepath.Join(dir, "util", "util.gl")
+	os.WriteFile(libPath, []byte(lib), 0o666)
+	os.WriteFile(filepath.Join(dir, "main.gl"), []byte(app), 0o666)
+	uri := pathToURI(libPath)
+	c := startLSP(t)
+	c.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{"uri": uri, "languageId": "gloss", "version": 1, "text": lib}})
+	pos := map[string]any{"line": 3, "character": 8}
+	res := c.call("textDocument/references", map[string]any{"textDocument": map[string]any{"uri": uri}, "position": pos, "context": map[string]any{"includeDeclaration": true}})
+	var locs []location
+	json.Unmarshal(res, &locs)
+	if len(locs) != 3 {
+		t.Errorf("references of greet = %s, want 3 (the declaration and two uses in main.gl)", res)
+	}
+	res = c.call("textDocument/rename", map[string]any{"textDocument": map[string]any{"uri": uri}, "position": pos, "newName": "welcome"})
+	var edit struct {
+		Changes map[string][]struct{ NewText string }
+	}
+	json.Unmarshal(res, &edit)
+	if n := len(edit.Changes[pathToURI(filepath.Join(dir, "main.gl"))]); n != 2 {
+		t.Errorf("rename edits in main.gl = %d (%s), want 2", n, res)
 	}
 }

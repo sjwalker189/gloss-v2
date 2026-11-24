@@ -5,9 +5,13 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -91,9 +95,83 @@ func origin(obj types2.Object) types2.Object {
 	return obj
 }
 
+// importerRefs returns the uses of obj, declared in the package ps, in
+// the packages of the module that import it. Their objects come from
+// export data, so they are matched by the position of the declaration.
+func (s *server) importerRefs(ps *pkgState, obj types2.Object) []ref {
+	if obj == nil || obj.Pkg() == nil || obj.Pkg() != ps.pkg || !obj.Pos().IsKnown() {
+		return nil
+	}
+	if v, ok := obj.(*types2.Var); ok && !v.IsField() && obj.Parent() != ps.pkg.Scope() {
+		return nil // a local variable or parameter
+	}
+	if _, ok := obj.(*types2.Func); !ok && obj.Parent() != nil && obj.Parent() != ps.pkg.Scope() {
+		if _, isVar := obj.(*types2.Var); !isVar {
+			return nil // a local type or constant
+		}
+	}
+	decl := obj.Pos()
+	same := func(o types2.Object) bool {
+		if o == nil || !o.Pos().IsKnown() {
+			return false
+		}
+		p := o.Pos()
+		return p.Line() == decl.Line() && p.Col() == decl.Col() && filepath.Base(p.Base().Filename()) == filepath.Base(decl.Base().Filename()) && o.Name() == obj.Name()
+	}
+	pkgPath := obj.Pkg().Path()
+	quoted := []byte(strconv.Quote(pkgPath))
+	var out []ref
+	filepath.WalkDir(moduleRoot(ps.dir), func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if name := d.Name(); strings.HasPrefix(name, ".") || name == "testdata" || name == "vendor" {
+				return filepath.SkipDir
+			}
+			if path == ps.dir {
+				return nil
+			}
+			files, _ := filepath.Glob(filepath.Join(path, "*.gl"))
+			imports := false
+			for _, f := range files {
+				if b, err := os.ReadFile(f); err == nil && bytes.Contains(b, quoted) {
+					imports = true
+					break
+				}
+			}
+			if !imports {
+				return nil
+			}
+			other := s.checkPackage(path)
+			if other.info == nil {
+				return nil
+			}
+			for name, o := range other.info.Uses {
+				if !same(origin(o)) {
+					continue
+				}
+				file := name.Pos().Base().Filename()
+				line, col := int(name.Pos().Line())-1, int(name.Pos().Col())-1
+				if _, ok := other.files[file]; ok && other.isSourceText(file, line, col, name.Value) {
+					out = append(out, ref{file, position{line, col}, len(name.Value), false})
+				}
+			}
+			for f, ls := range other.lines {
+				if ps.lines[f] == nil {
+					ps.lines[f] = ls // for converting their positions
+				}
+			}
+		}
+		return nil
+	})
+	return out
+}
+
 func (s *server) references(path string, p position, includeDecl bool) any {
 	ps := s.state(path)
-	refs, _ := ps.refs(path, p)
+	refs, obj := ps.refs(path, p)
+	refs = append(refs, s.importerRefs(ps, obj)...)
 	locs := []location{}
 	for _, r := range refs {
 		if r.def && !includeDecl {
@@ -132,8 +210,9 @@ func (s *server) rename(path string, p position, newName string) (any, error) {
 		return nil, fmt.Errorf("no name to rename here")
 	}
 	if obj.Pkg() == nil || obj.Pkg() != ps.pkg {
-		return nil, fmt.Errorf("%s is declared in another package, which can't be renamed from here", obj.Name())
+		return nil, fmt.Errorf("%s is declared in another package: rename it there", obj.Name())
 	}
+	refs = append(refs, s.importerRefs(ps, obj)...)
 	if !isIdent(newName) {
 		return nil, fmt.Errorf("%q is not a name", newName)
 	}
@@ -374,4 +453,145 @@ func utf16Len(s string) int {
 		}
 	}
 	return n
+}
+
+// tokenLen returns the length in bytes of the name or number at line, col
+// of path, which a diagnostic there underlines, or 1.
+func (ps *pkgState) tokenLen(path string, line, col int) int {
+	lines := ps.lines[path]
+	if line >= len(lines) || col >= len(lines[line]) {
+		return 1
+	}
+	l := lines[line]
+	end := col
+	for end < len(l) {
+		r, size := utf8.DecodeRuneInString(l[end:])
+		if !isIdentRune(r) {
+			break
+		}
+		end += size
+	}
+	return max(end-col, 1)
+}
+
+// workspaceSymbols returns the declarations in the workspace's Gloss
+// files whose names contain query, ignoring case: the workspace root
+// from initialize, or else the modules of the open documents.
+func (s *server) workspaceSymbols(query string) any {
+	s.mu.Lock()
+	roots := []string{}
+	if s.root != "" {
+		roots = append(roots, uriToPath(s.root))
+	} else {
+		for path := range s.docs {
+			roots = append(roots, moduleRoot(filepath.Dir(path)))
+		}
+	}
+	s.mu.Unlock()
+	sort.Strings(roots)
+	q := strings.ToLower(query)
+	out := []map[string]any{}
+	seen := make(map[string]bool)
+	for _, root := range roots {
+		filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || len(out) >= 500 {
+				return filepath.SkipDir
+			}
+			if d.IsDir() {
+				if name := d.Name(); path != root && (strings.HasPrefix(name, ".") || name == "testdata" || name == "vendor" || name == "node_modules") {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !strings.HasSuffix(path, ".gl") || seen[path] {
+				return nil
+			}
+			seen[path] = true
+			syms, _ := s.symbols(path).([]map[string]any)
+			for _, sym := range syms {
+				name, _ := sym["name"].(string)
+				if q != "" && !strings.Contains(strings.ToLower(name), q) {
+					continue
+				}
+				out = append(out, map[string]any{
+					"name":          name,
+					"kind":          sym["kind"],
+					"location":      location{URI: pathToURI(path), Range: sym["selectionRange"].(lspRange)},
+					"containerName": filepath.Base(filepath.Dir(path)),
+				})
+			}
+			return nil
+		})
+	}
+	return out
+}
+
+// moduleRoot returns the directory of the gloss.mod or go.mod above dir,
+// or dir.
+func moduleRoot(dir string) string {
+	for d := dir; ; d = filepath.Dir(d) {
+		for _, f := range []string{"gloss.mod", "go.mod"} {
+			if _, err := os.Stat(filepath.Join(d, f)); err == nil {
+				return d
+			}
+		}
+		if filepath.Dir(d) == d {
+			return dir
+		}
+	}
+}
+
+// inlayHints returns the types of the variables declared with := or in a
+// range clause in path, between lines from and to, shown after their
+// names.
+func (s *server) inlayHints(path string, from, to int) any {
+	ps := s.state(path)
+	f := ps.asts[path]
+	out := []map[string]any{}
+	if f == nil || ps.info == nil {
+		return out
+	}
+	qual := types2.RelativeTo(ps.pkg)
+	hint := func(lhs syntax.Expr) {
+		var names []syntax.Expr
+		if l, ok := lhs.(*syntax.ListExpr); ok {
+			names = l.ElemList
+		} else {
+			names = []syntax.Expr{lhs}
+		}
+		for _, e := range names {
+			n, ok := e.(*syntax.Name)
+			if !ok || n.Value == "_" {
+				continue
+			}
+			v, ok := ps.info.Defs[n].(*types2.Var)
+			if !ok || v.Type() == nil || !v.Pos().IsKnown() {
+				continue
+			}
+			line, col := int(n.Pos().Line())-1, int(n.Pos().Col())-1
+			if line < from || line > to || !ps.isSourceText(path, line, col, n.Value) {
+				continue
+			}
+			typ := types2.TypeString(v.Type(), qual)
+			if typ == "invalid type" {
+				continue
+			}
+			r := ps.toProtocol(path, position{line, col}, len(n.Value))
+			out = append(out, map[string]any{"position": r.End, "label": " " + typ, "kind": 1})
+		}
+	}
+	syntax.Inspect(f, func(n syntax.Node) bool {
+		switch n := n.(type) {
+		case *syntax.AssignStmt:
+			if n.Op == syntax.Def {
+				hint(n.Lhs)
+			}
+		case *syntax.RangeClause:
+			if n.Def && n.Lhs != nil {
+				hint(n.Lhs)
+			}
+		}
+		return true
+	})
+	return out
 }

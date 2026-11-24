@@ -146,6 +146,12 @@ func (ps *pkgState) valueVariants(path string, p position, before string, qual t
 	if ps.info == nil || p.Line >= len(lines) {
 		return nil
 	}
+	if items := ps.argVariants(path, p, before, qual); items != nil {
+		return items
+	}
+	if items := ps.assignVariants(path, p, before, qual); items != nil {
+		return items
+	}
 	trimmed := strings.TrimSpace(before)
 	var expr string
 	if i := strings.LastIndex(before, "=>"); i >= 0 {
@@ -245,4 +251,128 @@ func openVariants(pat string) []openVariant {
 func before0(a syntax.Pos, p position) bool {
 	l, c := int(a.Line())-1, int(a.Col())-1
 	return l < p.Line || l == p.Line && c <= p.Character
+}
+
+// argVariants returns the variants that can complete an argument of a
+// call being written at p, if the parameter's type is an enum (or holds
+// one through the variants open in the argument): in f(|, f(Some(| or
+// f(x, Wrap(| . The innermost call whose function is known decides.
+func (ps *pkgState) argVariants(path string, p position, before string, qual types2.Qualifier) []variantItem {
+	// The unclosed ( before p on its line, innermost last.
+	var opens []int
+	for i := 0; i < len(before); i++ {
+		switch before[i] {
+		case '(', '[', '{':
+			opens = append(opens, i)
+		case ')', ']', '}':
+			if len(opens) > 0 {
+				opens = opens[:len(opens)-1]
+			}
+		case '"', '\'', '`':
+			// skip a literal
+			q := before[i]
+			for i++; i < len(before) && before[i] != q; i++ {
+				if before[i] == '\\' {
+					i++
+				}
+			}
+		}
+	}
+	for k := len(opens) - 1; k >= 0; k-- {
+		o := opens[k]
+		if before[o] != '(' || o == 0 {
+			if before[o] != '(' {
+				return nil // in a literal or block
+			}
+			continue
+		}
+		// The argument being written, and its index.
+		arg, idx, depth := o+1, 0, 0
+		for i := o + 1; i < len(before); i++ {
+			switch before[i] {
+			case '(', '[', '{':
+				depth++
+			case ')', ']', '}':
+				depth--
+			case ',':
+				if depth == 0 {
+					idx++
+					arg = i + 1
+				}
+			}
+		}
+		pt := ps.paramType(path, position{p.Line, o - 1}, idx)
+		if pt == nil {
+			continue // Some(, a variant or an unknown function: try outside
+		}
+		return variantsIn(pt, before[arg:], qual)
+	}
+	return nil
+}
+
+// paramType returns the type of parameter idx of the function named at
+// p, if it is known and mentions no type parameter.
+func (ps *pkgState) paramType(path string, p position, idx int) types2.Type {
+	n := ps.nameAt(path, p)
+	if n == nil {
+		return nil
+	}
+	var sig *types2.Signature
+	switch o := ps.objectOf(n).(type) {
+	case *types2.Func:
+		sig = o.Signature()
+	case *types2.Var:
+		sig, _ = o.Type().Underlying().(*types2.Signature)
+	}
+	if sig == nil || sig.TypeParams().Len() > 0 || sig.Params().Len() == 0 {
+		return nil
+	}
+	if idx >= sig.Params().Len() {
+		if !sig.Variadic() {
+			return nil
+		}
+		idx = sig.Params().Len() - 1
+	}
+	t := sig.Params().At(idx).Type()
+	if sig.Variadic() && idx == sig.Params().Len()-1 {
+		if sl, ok := t.(*types2.Slice); ok {
+			t = sl.Elem()
+		}
+	}
+	return t
+}
+
+// assignVariants returns the variants that can complete the value of an
+// assignment or declaration of a variable of an enum type being written
+// at p: var x T = |, x = |, x := T.| is left to the . completion.
+func (ps *pkgState) assignVariants(path string, p position, before string, qual types2.Qualifier) []variantItem {
+	t := strings.TrimSpace(before)
+	i := strings.Index(t, "=")
+	if i <= 0 || strings.ContainsAny(t[i-1:i], "!<>:=+-*/%&|^") || i+1 < len(t) && t[i+1] == '=' {
+		return nil // not = (a comparison, :=, op=)
+	}
+	lhs := strings.TrimSpace(t[:i])
+	rest := t[i+1:]
+	var typ types2.Type
+	if decl, ok := strings.CutPrefix(lhs, "var "); ok {
+		// var x T = : the type of x, declared on this line
+		name, _, _ := strings.Cut(strings.TrimSpace(decl), " ")
+		col := strings.Index(before, name)
+		if n := ps.nameAt(path, position{p.Line, col}); n != nil {
+			if o := ps.objectOf(n); o != nil {
+				typ = o.Type()
+			}
+		}
+	} else if isIdent(lhs) {
+		col := strings.Index(before, lhs)
+		if n := ps.nameAt(path, position{p.Line, col}); n != nil {
+			if o := ps.objectOf(n); o != nil {
+				typ = o.Type()
+			}
+		}
+	}
+	if typ == nil {
+		return nil
+	}
+	return variantsIn(typ, rest, qual)
 }

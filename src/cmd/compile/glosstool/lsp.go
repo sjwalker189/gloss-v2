@@ -69,6 +69,7 @@ type server struct {
 	checked  map[string]*pkgState // package directory -> last check
 	timers   map[string]*time.Timer
 	diagFor  map[string][]string // package directory -> files with diagnostics
+	root     string              // the workspace's URI, from initialize
 	shutdown bool
 }
 
@@ -169,6 +170,18 @@ func (s *server) handle(msg *message) {
 	}()
 	switch msg.Method {
 	case "initialize":
+		var p struct {
+			RootURI          string `json:"rootUri"`
+			WorkspaceFolders []struct {
+				URI string `json:"uri"`
+			} `json:"workspaceFolders"`
+		}
+		json.Unmarshal(msg.Params, &p)
+		s.mu.Lock()
+		if s.root = p.RootURI; s.root == "" && len(p.WorkspaceFolders) > 0 {
+			s.root = p.WorkspaceFolders[0].URI
+		}
+		s.mu.Unlock()
 		s.reply(msg.ID, map[string]any{
 			"capabilities": map[string]any{
 				"textDocumentSync":           1, // full
@@ -182,7 +195,13 @@ func (s *server) handle(msg *message) {
 				"completionProvider": map[string]any{
 					"triggerCharacters": []string{".", "("},
 				},
-				"referencesProvider":        true,
+				"referencesProvider":      true,
+				"workspaceSymbolProvider": true,
+				"inlayHintProvider":       true,
+				"semanticTokensProvider": map[string]any{
+					"legend": map[string]any{"tokenTypes": tokenTypes, "tokenModifiers": tokenModifiers},
+					"full":   true,
+				},
 				"documentHighlightProvider": true,
 				"renameProvider":            true,
 				"signatureHelpProvider": map[string]any{
@@ -280,6 +299,29 @@ func (s *server) handle(msg *message) {
 		s.reply(msg.ID, s.format(uriToPath(p.TextDocument.URI)))
 	case "textDocument/codeAction":
 		s.reply(msg.ID, s.codeAction(msg.Params))
+	case "textDocument/semanticTokens/full":
+		var p struct {
+			TextDocument struct {
+				URI string `json:"uri"`
+			} `json:"textDocument"`
+		}
+		json.Unmarshal(msg.Params, &p)
+		s.reply(msg.ID, s.semanticTokens(uriToPath(p.TextDocument.URI)))
+	case "textDocument/inlayHint":
+		var p struct {
+			TextDocument struct {
+				URI string `json:"uri"`
+			} `json:"textDocument"`
+			Range lspRange `json:"range"`
+		}
+		json.Unmarshal(msg.Params, &p)
+		s.reply(msg.ID, s.inlayHints(uriToPath(p.TextDocument.URI), p.Range.Start.Line, p.Range.End.Line))
+	case "workspace/symbol":
+		var p struct {
+			Query string `json:"query"`
+		}
+		json.Unmarshal(msg.Params, &p)
+		s.reply(msg.ID, s.workspaceSymbols(p.Query))
 	case "textDocument/documentSymbol":
 		var p struct {
 			TextDocument struct {
@@ -346,7 +388,7 @@ func (s *server) check(dir string) {
 			severity = 2
 		}
 		byFile[d.file] = append(byFile[d.file], map[string]any{
-			"range":    ps.toProtocol(d.file, position{d.line, d.col}, 1),
+			"range":    ps.toProtocol(d.file, position{d.line, d.col}, ps.tokenLen(d.file, d.line, d.col)),
 			"severity": severity,
 			"source":   "gloss",
 			"message":  d.msg,
