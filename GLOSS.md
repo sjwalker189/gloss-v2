@@ -57,8 +57,8 @@ interface Areaer { area() float }
 u := User(name: "ada", home: Point(1, 2))
 v := User(...u, age: 37)          // spread: copy u's fields
 fn mk() User { return {name: "ada", home: {x: 1}} }  // type from the context
-xs := [1, 2, 3]                   // []int; a List[int] where one is expected
-ages := {"ada": 36}               // map[string, int]
+xs := [1, 2, 3]                   // []int; a List<int> where one is expected
+ages := {"ada": 36}               // map<string, int>
 "hello" |> toUpper |> fmt.println
 xs |> List |> _.map(double) |> _.reduce(add, 0)
 
@@ -70,7 +70,7 @@ plus(a: 1, b: 2)
 plus(:a, :b)                      // a: a, b: b
 
 // Option, Result and ? (from the prelude, gloss/core)
-fn parsePort(s string) Result[int, error] {
+fn parsePort(s string) Result<int, error> {
 	p := strconv.atoi(s)?         // a (v, err) call used as a value is a Result
 	if p <= 0 {
 		return Err(errors.new("port must be positive"))
@@ -101,7 +101,7 @@ t := divmod(7, 2)                 // t: (int, int)
 q, r := t
 
 // Generators
-fn naturals() iter.Seq[int] {
+fn naturals() iter.Seq<int> {
 	for i := 0; ; i++ {
 		yield i
 	}
@@ -109,11 +109,11 @@ fn naturals() iter.Seq[int] {
 
 // Tasks and channels: library types, no syntax
 import "sync"
-t := sync.spawn(() => fetch(url))   // a Task[Page]; fetch runs in a new goroutine
+t := sync.spawn(() => fetch(url))   // a Task<Page>; fetch runs in a new goroutine
 page := t.wait()
-ch := sync.Channel[Page](buffer: 8)
+ch := sync.Channel<Page>(buffer: 8)
 ev := sync.select(                  // the first ready case; compiles to Go's select
-	ch.onReceive(p => Event.Got(p)),          // p: Option[Page], None once closed
+	ch.onReceive(p => Event.Got(p)),          // p: Option<Page>, None once closed
 	sync.after(time.Second).onReceive(_ => Event.Timeout),
 )
 
@@ -133,40 +133,41 @@ fn handle(r Request) {
 }
 
 // Pointers are Go's, but never nil; parameters are immutable
-var next Option[*Counter]                // an absent pointer is explicit
+var next Option<*Counter>                // an absent pointer is explicit
 c := &Counter()
 c.inc()
 
 // Unfinished code
-fn validate(o Order) Result[Order, error] { todo "check stock levels" }
+fn validate(o Order) Result<Order, error> { todo "check stock levels" }
 ```
 
 | Feature | Notes |
 |---|---|
 | Arrow functions | `x => e`, `(a, b int) => { ... }`; parameter types from the expected function type; result types from the body |
-| Type declarations | keyword first: `struct T { ... }`, `enum T { ... }`, `interface T { ... }`, generic as `struct Box[T any] { ... }`; other defined types and aliases keep `type` (`type Celsius float`, `type ID = int \| string`). Local types too (`struct Seg { ... }` in a function), without methods. `type T struct {...}` is an error |
+| Type declarations | keyword first: `struct T { ... }`, `enum T { ... }`, `interface T { ... }`, generic as `struct Box<T any> { ... }`; other defined types and aliases keep `type` (`type Celsius float`, `type ID = int \| string`). Local types too (`struct Seg { ... }` in a function), without methods. `type T struct {...}` is an error |
 | Methods | declared in their type's braces, mixed with its fields or variants: `fn m()` has the receiver `self`, a copy of the value (immutable, like a parameter); `mut fn m()` has `self` as a pointer (`*T`), so it can change the value. `pub fn`, `pub mut fn`. A type that isn't a struct, enum or interface takes a block of methods after its type: `type Celsius float { fn f() float { ... } }`. Methods with Go's receiver syntax, `fn (r T) m()`, are an error (`glosstool v1` rewrites them) |
+| Generics | type parameters and arguments are written in angle brackets: `fn keys<K comparable, V any>(m map<K, V>) List<K>`, `struct Pair<K, V any> { ... }`, `List<List<int>>`. In an expression, `name<` starts type arguments when what follows up to the matching `>` is a list of types and the `>` is followed by a token that can follow an operand (`(`, `.`, `)`, `,`, `{`, `=>`, `|>`, ...), so `List<int>()`, `sync.spawn<int>(f)` and `xs \|> List<string>` are instantiations and `a < b && c > d` is a comparison (like C#'s rule; `f(a < b, c > (d))` reads as a call with type arguments). Square brackets are for indexing, slices and arrays only |
 | Imports | `import "fmt" as format` renames a package; `import "strings" as { toUpper, repeat }` declares the named members in the file (written lowerCamel, as they are called) without declaring the package; `import "math" as *` declares everything the package exports. Go's `import f "fmt"` and `import . "fmt"` are errors |
 | Functions | declared with `fn`; `pub` marks what other packages can use (`pub fn`, `pub struct`, `pub enum`, `pub interface`, `pub type`, `pub var`, `pub const`, methods), and capitalization doesn't decide visibility: functions, methods and local variables are lowerCamelCase, and a `pub` function's Go name is capitalized (`pub fn words` is Go's `Words`, so a `pub fn string()` method satisfies `fmt.Stringer`). Go's functions and methods are called in lowerCamelCase too: `fmt.println` is `fmt.Println`, and a leading initialism is lower case (`utf8.validString`, `http.newRequest`; `URLPath` is `urlPath`). Types, constants and package variables start with a capital letter: `time.Saturday`, `math.Pi`, `io.EOF`. A struct field marked `pub` (`pub name string`) is visible to other packages (and to Go's reflection, as in `encoding/json`); other fields are private to the package. The methods of a `pub` interface are pub (so `pub` methods and Go's implement it), and a method of another interface can be marked `pub` (`pub flush() error`). A private field and a `pub` method may share a name (`next`): `x.next()` calls the method, and `(x.next)()` a function the field holds. Keywords can follow `.` (`xs.map`, `errors.is`) |
 | Labeled arguments | `f(a: 1, b: 2)` in any order, `f(:a)` for `f(a: a)`; a call is all positional or all labeled |
 | Default values | `fn dial(host string, port int = 80, tls bool = false)`: trailing parameters of a declared function or method can have constant default values; a call leaves them out from the end, or labels the others (`dial(host: "x", tls: true)`). A function value's type has no defaults. Each default is a hidden package constant (`GlossDefault_dial_port`), so callers in other packages see it |
 | Constructors | `T(f: v, ...)` or positionally `T(a, b)` constructs a struct value (all fields, in order); `T()` is the zero value; an object literal `{f: v, ...}` or `{a, b}` takes its type from the context (assignment, argument, `append` element, return, field, element, comparison operand). Converting between struct types is `T(x)` |
-| Spread | `T(...src, f: v)` copies same-named fields; later elements win. A field whose source has the wrong type is an error only if its value is used: not when a later element sets it, nor when its type has size zero (a marker type: `Server[Connected](...s)`) |
-| Slices and maps | Go's `[]T` and `map[K, V]`, without methods: `[a, b, c]` and `{k: v, ...}` (`{}` is empty); with no expected type, a literal is a slice or map whose element type is the first typed element's (`[Shape.Circle(r: 1), Empty]`) or the default type of the constants (`[1, 2.5]` is `[]float`); `[]` and `{}` need an expected type. `[N]T` arrays take list literals too |
-| `List[T]`, `Map[K, V]` | prelude types made of a slice and a map, with chainable methods (`map`, `filter`, `reduce`, `find`, `groupBy`, ..., `keys`, `values`, `entries`, `get`): a literal is a List or Map where one is expected, `List(xs)` and `Map(m)` convert (inferring the type arguments), `xs.slice()` hands back the slice; indexing, `len`, `append` and `range` work as for slices and maps |
+| Spread | `T(...src, f: v)` copies same-named fields; later elements win. A field whose source has the wrong type is an error only if its value is used: not when a later element sets it, nor when its type has size zero (a marker type: `Server<Connected>(...s)`) |
+| Slices and maps | Go's slices and maps, written `[]T` and `map<K, V>`, without methods: `[a, b, c]` and `{k: v, ...}` (`{}` is empty); with no expected type, a literal is a slice or map whose element type is the first typed element's (`[Shape.Circle(r: 1), Empty]`) or the default type of the constants (`[1, 2.5]` is `[]float`); `[]` and `{}` need an expected type. `[N]T` arrays take list literals too |
+| `List<T>`, `Map<K, V>` | prelude types made of a slice and a map, with chainable methods (`map`, `filter`, `reduce`, `find`, `groupBy`, ..., `keys`, `values`, `entries`, `get`): a literal is a List or Map where one is expected, `List(xs)` and `Map(m)` convert (inferring the type arguments), `xs.slice()` hands back the slice; indexing, `len`, `append` and `range` work as for slices and maps |
 | Pipelines | `x \|> f` is `f(x)`, `x \|> f(a)` is `f(x, a)`, `x \|> f(a, _)` is `f(a, x)`, `x \|> _.m(a)` is `x.m(a)` (Scala-style); binds tighter than comparisons and looser than `+` (as in Gleam) |
 | Overload sets | `fn name = { f, g }`; resolved by argument types at compile time |
 | Conversions | `T(x)`; `transmute(T) x` reinterprets bits (same size, no pointers). Odin's `cast(T) x` and `auto_cast x` are errors (the ported std still uses them) |
 | Tuples | `(a, b)`, `t.0`, destructuring, `f(...t)`; multi-valued calls are tuples where a value is expected; `f(...xs)` and `append(xs, ...ys)` also spread slices, like Go's `xs...` |
 | Enums | `enum T { ... }`: unit `V`, tuple `V(T, U)` and struct `V(f T, g U)` variants, constructed `V(a, b)` or `V(f: a, g: b)`; generic enums; methods in the braces; `T.V`, or `V` alone where the type is expected (including arguments and `==` operands; `.V` also works); recursive enums hold pointers (`Add(&l, &r)`); the zero value is the first variant (`None` for `Option`) |
-| Pointers | Go's `*T`, `&x` (of any variable, field or element), `*p` and `mut fn` methods; `&T(...)` makes a new value (there is no `new`). A pointer is never nil in Gloss code: `nil` is not a pointer, an absent one is `Option[*T]`, and a type holding a pointer has no zero value, so `var x T` needs a value, a constructor must give pointer fields, `make([]*T, n)` must be empty (`make([]*T, 0, n)`), and a map of pointers is read with `Map(m).get(k)`. The standard library (`gloss/...`) is exempt: ported from Go, it still uses nil pointers, so a pointer it returns may be nil, and its types keep Go's zero values. `&` of a value that isn't a variable boxes a copy (`&f(x)`, `&0`, `&int(0)`). There is no `Ref` |
+| Pointers | Go's `*T`, `&x` (of any variable, field or element), `*p` and `mut fn` methods; `&T(...)` makes a new value (there is no `new`). A pointer is never nil in Gloss code: `nil` is not a pointer, an absent one is `Option<*T>`, and a type holding a pointer has no zero value, so `var x T` needs a value, a constructor must give pointer fields, `make([]*T, n)` must be empty (`make([]*T, 0, n)`), and a map of pointers is read with `Map(m).get(k)`. The standard library (`gloss/...`) is exempt: ported from Go, it still uses nil pointers, so a pointer it returns may be nil, and its types keep Go's zero values. `&` of a value that isn't a variable boxes a copy (`&f(x)`, `&0`, `&int(0)`). There is no `Ref` |
 | Immutable parameters | parameters and `self` can't be assigned or changed in place (`p.x = 1`, `n++`); local variables can. What a parameter points to can change: the value of a `*T`, and the elements of slices and maps, so a `mut fn` changes the value through `self`. A `mut fn` can be called on a local variable (it takes its address) |
 | Shadowing `:=` | when no name on the left of `:=` is new, it declares new variables that shadow the old ones for the rest of the block, possibly of other types: `srv := connect(srv)`; when some name is new, the others are assigned, as in Go |
 | Patterns in `if` and `for` | `if pattern := x { ... } else ...`: the block runs if the enum, tuple or union value `x` matches the pattern (a pattern rather than plain names on the left of `:=`), with its bindings in scope; need not be exhaustive. `for pattern := x { ... }` loops while `x` matches |
 | Constants | `const`, as in Go, without `iota` |
 | `float` | the predeclared `float` is `float64` |
 | Type match | `switch typeof(x) { case T: ... }` or `match typeof(x) { T => ... }` matches the type of an interface value (replacing Go's `x.(type)`, which Gloss rejects; `glosstool typeof` rewrites it), a union, or a type parameter's value; in each case `x` (a variable or a field path like `s.state`) has the case's type. On a type parameter limited to a list of types the cases must cover it, statically: no interface or dispatch is involved in the Odin compiler. Works as a switch expression |
-| Union constraints | a union type used as a constraint is the set of its members: `type State = Pending \| Connected`; `type Server[T State] struct { state T }` |
+| Union constraints | a union type used as a constraint is the set of its members: `type State = Pending \| Connected`; `type Server<T State> struct { state T }` |
 | Match | `match x { p => v, p if guard => v, a \| b => v, _ => v }` takes enums, tuples and unions apart by patterns; `V(a, b)` binds payloads in order, `V(f: p)` by field name, bare `V` matches any payload; nested patterns, guards, exhaustiveness checking. An expression; as a statement an arm is a statement or a block (`Quit => return`, `Move(x, y) => { ... }`), and a statement arm ends at the newline. `match (a, b)` matches a tuple (`match(a, b)` is a call), and `match` is still an ordinary name elsewhere. A match without `_` must be exhaustive, so one whose arms all return ends a function like a `return`. A `switch` with patterns works the same way |
 | Switch expressions | `switch x { case v: e ... }` as an expression, for values and conditions |
 | `?` | on `Result`/`Option` (any enum with `Ok`/`Err` or `Some`/`None`) and on `error` values; works in functions returning `Result`, `Option` or `(..., error)` |
@@ -179,9 +180,9 @@ fn validate(o Order) Result[Order, error] { todo "check stock levels" }
 | `inspect` | `inspect(v)` returns `v` in Gloss syntax: `Point(X: 1)`, `[1, 2]`, `{"a": 1}`, `Shape.Rect(w: 2, h: 3)`, `Some(3)` |
 | `unwrap`, `okOr` | `o.unwrap(fallback)` on `Option` and `Result` always takes the value to use instead; nothing in the prelude panics. `o.okOr(err)` turns an `Option` into a `Result`, for `?`: `k, v := strings.cut(s, "=").okOr(errBad)?` |
 | `clone`, `matches` | `clone x` is a deep copy (slices, maps, pointers, structs, enums, tuples; strings are shared, channels and functions copied as references); `matches(a, b)` is deep equality (nil and empty slices or maps are equal). For types known at compile time the compiler generates a copy or comparison function per type (`reflectdata/gloss_deep.go`); generic code uses the prelude's reflective versions |
-| Generators | a function returning `iter.Seq[T]` (or `iter.Seq2`, `Seq[T]`) with `yield v` statements is an iterator; stopping the loop early stops it |
-| Tasks | no syntax: `sync.spawn(() => f(x))` runs a function in a new goroutine and returns a `sync.Task[T]` of its result; `t.wait()` waits and returns it, `t.done()` reports whether it has. An arrow function whose block returns no value, `spawn(() => { work() })`, gives a `Task[()]` (it calls `sync.spawnVoid`). `go`, `spawn f(x)` and `spawn { ... }` are errors in Gloss code |
-| Channels | no syntax: `sync.Channel[T]` (a named `chan T` with methods) is made with `Channel[T]()`, `Channel[T](n)` or `Channel[T](buffer: n)`; `ch.send(v)`, `ch.receive()` (an `Option[T]`, None once closed and empty), `ch.close()`; `for v := range ch` until closed. `sync.after(d)` is a Channel that receives the time once, after d. Channel types (`chan T`), `<-ch` and `ch <- v` are errors in Gloss code |
+| Generators | a function returning `iter.Seq<T>` (or `iter.Seq2`, `Seq<T>`) with `yield v` statements is an iterator; stopping the loop early stops it |
+| Tasks | no syntax: `sync.spawn(() => f(x))` runs a function in a new goroutine and returns a `sync.Task<T>` of its result; `t.wait()` waits and returns it, `t.done()` reports whether it has. An arrow function whose block returns no value, `spawn(() => { work() })`, gives a `Task<()>` (it calls `sync.spawnVoid`). `go`, `spawn f(x)` and `spawn { ... }` are errors in Gloss code |
+| Channels | no syntax: `sync.Channel<T>` (a named `chan T` with methods) is made with `Channel<T>()`, `Channel<T>(n)` or `Channel<T>(buffer: n)`; `ch.send(v)`, `ch.receive()` (an `Option<T>`, None once closed and empty), `ch.close()`; `for v := range ch` until closed. `sync.after(d)` is a Channel that receives the time once, after d. Channel types (`chan T`), `<-ch` and `ch <- v` are errors in Gloss code |
 | Select | `sync.select(cases...)` waits for the first ready case and returns its function's result: `ch.onReceive(v => ...)` (v an Option), `ch.onSend(x, () => ...)`, `sync.otherwise(() => ...)` (when nothing is ready). A call whose cases are written in it compiles to Go's `select` statement (the parser lowers it, inlining the cases' arrow functions); cases built elsewhere (`select(...cases)`) run through reflection. The `select` statement is an error in Gloss code |
 | Go interop | import any Go package; calls of functions returning `(..., error)` used as a single value are `Result`s, while `v, err := f()` still works |
 
@@ -194,12 +195,13 @@ layer between Gloss and Go):
 | Removed | Instead |
 |---|---|
 | `new` | `&T(...)` |
-| `nil` as a pointer | `Option[*T]`; pointers are never nil |
+| `nil` as a pointer | `Option<*T>`; pointers are never nil |
 | Changing parameters and receivers | a local copy, a new value returned, a pointer, or a `mut fn` |
 | `type T struct {...}`, methods `fn (r T) m()` | `struct T { ... fn m() ... }` with `self` |
 | Renamed and dot imports, `import f "fmt"` | `import "fmt" as f`, `import "fmt" as { names }`, `import "fmt" as *` |
 | Typestate (methods of instantiations), `move struct`, `Ref[T]` | methods of the generic type, `match typeof`, pointers |
-| `go`, `chan T`, `<-`, `select`, and Gloss's `spawn`/`chan[T]` | `sync.spawn`, `sync.Channel[T]`, `sync.select` |
+| `go`, `chan T`, `<-`, `select`, and Gloss's `spawn`/`chan[T]` | `sync.spawn`, `sync.Channel<T>`, `sync.select` |
+| Type parameters and arguments in `[]`: `fn f[T any]`, `List[int]`, `map[K, V]`, Go's `map[K]V` | `fn f<T any>`, `List<int>`, `map<K, V>` |
 | `iota` | enums |
 | `goto`, `fallthrough` | labeled `break`/`continue`, several values in one `case` |
 | `complex64`, `complex128`, `complex`, `real`, `imag`, `uintptr` | (none) |
@@ -247,12 +249,12 @@ translates a Go package to a first draft (in the earlier syntax:
   prints them in Gloss syntax (`Shape.Rect(w: 2, h: 3)`, `Some(5)`,
   `(1, "a")`, `string("x")`). On macOS, Delve needs developer mode
   (`sudo DevToolsSecurity -enable`).
-- `go tool glosstool v1 [-ref] [-decls] [-lazy] dirs...` migrates code to
+- `go tool glosstool v1 [-ref] [-decls] [-lazy] [-generics] dirs...` migrates code to
   the v1 language using its types: `Ref` to pointers, `type T struct`
   and receiver methods to `struct T { ... }` with methods in the braces
   (moving methods across files and renaming receivers to `self`), and
   `.collect()` where an eager collection method's result was used as a
-  list.
+  list, and type parameters and arguments from `[]` to `<>`.
 - `go tool glosstool fix -tour [-w] files...` rewrites the `gleam-syntax`
   forms to the current syntax (`func`, `N :: v`, `if let`, `(f: v)`,
   `[k: v]`, `UnwrapOr`); they are compile errors now.
@@ -260,7 +262,7 @@ translates a Go package to a first draft (in the earlier syntax:
   (`T{...}`, `{...}`, `[]T{...}`, `map[K]V{...}`, `[]T`, `map[K]V`,
   `V{ f T }` variants, `.V{a, b}` patterns, `const` declarations) to constructors, lists, maps
   and paren variants. Where a literal has no expected type it writes
-  `List[T]([...])`; comments between a literal's type and its `{` are
+  `List<T>([...])`; comments between a literal's type and its `{` are
   lost; an elided `{...}` inside an inferred literal becomes a tuple or
   struct value even if it was a list.
 - `doc/byexample` is Gloss by Example, a static site of runnable examples
@@ -301,11 +303,16 @@ translates a Go package to a first draft (in the earlier syntax:
 - Recursive enums box their recursive payloads by hand with pointers; the
   compiler doesn't box them automatically yet. `.Leaf` inside a conversion
   (`Tree(.Leaf)`) still has no expected type; use `Tree.Leaf`.
-- Error messages print `List[T]` and `Map[K, V]` as `[]T` and `map[K, V]`
+- Error messages print `List<T>` and `Map<K, V>` as `[]T` and `map<K, V>`
   where the type didn't come from source that names them, and print
-  constructions as composite literals in some messages.
+  constructions as composite literals in some messages; expressions
+  quoted in messages print map types Go's way (`map[K]V`).
+- Type names at run time (`%T`, `reflect`) are Go's, with square
+  brackets: `main.Stack[int]`. (`inspect` leaves type arguments out.)
+- The tree-sitter grammar reads `Option<int>.None` as comparisons
+  (the compiler doesn't); `.None` with an expected type is the usual form.
 - Generic struct types can't infer their type arguments from a
-  constructor's fields: `Pair[int, string](a: 1, b: "x")`.
+  constructor's fields: `Pair<int, string>(a: 1, b: "x")`.
 - A list or map literal passed to a generic function takes its type from
   its own elements before inference, so `slices.Contains([1, 2], x)` with
   `x float` fails where Go's `[]float64{1, 2}` would not.

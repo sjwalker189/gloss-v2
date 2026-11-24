@@ -100,7 +100,7 @@ func (check *Checker) nilPointer(x *operand, target Type) bool {
 	if !check.nonNil() || !isPointerType(target) {
 		return false
 	}
-	check.errorf(x, InvalidUntypedConversion, "nil is not a pointer: a pointer that may be absent is Option[%s]", check.sprintf("%s", target))
+	check.errorf(x, InvalidUntypedConversion, "nil is not a pointer: a pointer that may be absent is Option<%s>", check.sprintf("%s", target))
 	return true
 }
 

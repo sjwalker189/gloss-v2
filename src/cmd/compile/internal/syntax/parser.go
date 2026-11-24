@@ -38,17 +38,17 @@ type parser struct {
 	pragma    Pragma   // pragmas
 	goVersion string   // Go version from //go:build line
 
-	top        bool   // in top of file (before package clause)
-	fnest      int    // function nesting level (for error handling)
-	xnest      int    // expression nesting level (for complit ambiguity resolution)
-	noArrow    bool   // Gloss: in a match pattern or guard, => ends it (no arrow functions)
+	top        bool            // in top of file (before package clause)
+	fnest      int             // function nesting level (for error handling)
+	xnest      int             // expression nesting level (for complit ambiguity resolution)
+	noArrow    bool            // Gloss: in a match pattern or guard, => ends it (no arrow functions)
 	syncPkgs   map[string]bool // Gloss: the names of imports of "sync" (for select calls)
 	syncNames  map[string]bool // Gloss: select and otherwise imported from "sync" by name
-	defaults   bool   // Gloss: the parameter list being parsed may have default values
-	declParams bool   // Gloss: funcType is parsing a function declaration's type
-	patLhs     Expr   // Gloss: pattern of if or for pattern := value, set by header
-	patRhs     Expr   // and its value
-	indent     []byte // tracing support
+	defaults   bool            // Gloss: the parameter list being parsed may have default values
+	declParams bool            // Gloss: funcType is parsing a function declaration's type
+	patLhs     Expr            // Gloss: pattern of if or for pattern := value, set by header
+	patRhs     Expr            // and its value
+	indent     []byte          // tracing support
 }
 
 func (p *parser) init(file *PosBase, r io.Reader, errh ErrorHandler, pragh PragmaHandler, mode Mode) {
@@ -589,13 +589,14 @@ func isEmptyFuncDecl(dcl Decl) bool {
 //
 // list = [ f { sep f } [sep] ] close .
 func (p *parser) list(context string, sep, close token, f func() bool) Pos {
-	if debug && (sep != _Comma && sep != _Semi || close != _Rparen && close != _Rbrace && close != _Rbrack) {
+	if debug && (sep != _Comma && sep != _Semi || close != _Rparen && close != _Rbrace && close != _Rbrack && close != _Rangle) {
 		panic("invalid sep or close argument for list")
 	}
 
 	done := false
-	for p.tok != _EOF && p.tok != close && !done {
+	for p.rangleIf(close) && p.tok != _EOF && p.tok != close && !done {
 		done = f()
+		p.rangleIf(close)
 		// sep is optional before close
 		if !p.got(sep) && p.tok != close {
 			p.syntaxError(fmt.Sprintf("in %s; possibly missing %s or %s", context, tokstring(sep), tokstring(close)))
@@ -608,6 +609,10 @@ func (p *parser) list(context string, sep, close token, f func() bool) Pos {
 	}
 
 	pos := p.pos()
+	if close == _Rangle {
+		p.wantRangle()
+		return pos
+	}
 	p.want(close)
 	return pos
 }
@@ -814,7 +819,16 @@ func (p *parser) typeDecl(group *Group) Decl {
 	d.Pragma = p.takePragma()
 
 	d.Name = p.name()
-	if p.tok == _Lbrack {
+	if p.gloss && p.lss() {
+		// Gloss: type T<P any> U
+		p.next()
+		d.TParamList = p.paramList(nil, nil, _Rangle, true, false)
+		if len(d.TParamList) == 0 {
+			p.syntaxError("empty type parameter list")
+		}
+		d.Alias = p.gotAssign()
+		d.Type = p.typeDeclType()
+	} else if p.tok == _Lbrack {
 		// d.Name "[" ...
 		// array/slice type or type parameter list
 		pos := p.pos()
@@ -857,6 +871,9 @@ func (p *parser) typeDecl(group *Group) Decl {
 				// d.Name "[" pname ptype ...
 				// d.Name "[" pname ptype "," ...
 				d.TParamList = p.paramList(pname, ptype, _Rbrack, true, false) // ptype may be nil
+				if p.gloss {
+					p.bracketGenerics(pos)
+				}
 				d.Alias = p.gotAssign()
 				d.Type = p.typeDeclType()
 			} else {
@@ -1568,6 +1585,13 @@ loop:
 				p.advance(_Semi, _Rparen)
 			}
 
+		case _Operator:
+			// Gloss: f<int>(x), List<string>(), sync.Channel<int>(8)
+			if !p.gloss || p.op != Lss || !typeArgsTarget(x) || !p.typeArgsAhead() {
+				break loop
+			}
+			x = p.typeArgs(x)
+
 		case _Lbrack:
 			p.next()
 
@@ -1858,11 +1882,22 @@ func (p *parser) typeOrNil1() Expr {
 
 	case _Map:
 		// _Map '[' ntype ']' ntype
-		// Gloss: _Map '[' ntype ',' ntype ']'
+		// Gloss: _Map '<' ntype ',' ntype '>'
 		p.next()
-		p.want(_Lbrack)
 		t := new(MapType)
 		t.pos = pos
+		if p.gloss && p.lss() {
+			p.next()
+			t.Key = p.type_()
+			p.want(_Comma)
+			t.Value = p.type_()
+			p.wantRangle()
+			return t
+		}
+		if p.gloss {
+			p.bracketGenerics(pos)
+		}
+		p.want(_Lbrack)
 		t.Key = p.type_()
 		if p.gloss && p.got(_Comma) {
 			// Gloss: map[K, V]
@@ -1935,6 +1970,12 @@ func (p *parser) typeInstance(typ Expr) Expr {
 	}
 
 	pos := p.pos()
+	if p.gloss && p.lss() {
+		return p.typeArgs(typ)
+	}
+	if p.gloss {
+		p.bracketGenerics(pos)
+	}
 	p.want(_Lbrack)
 	x := new(IndexExpr)
 	x.pos = pos
@@ -1961,7 +2002,20 @@ func (p *parser) funcType(context string) ([]*Field, *FuncType) {
 	p.declParams = false
 
 	var tparamList []*Field
-	if p.got(_Lbrack) {
+	if p.gloss && p.lss() {
+		// Gloss: fn f<T any>(...)
+		p.next()
+		if context != "" {
+			p.syntaxErrorAt(typ.pos, context+" must have no type parameters")
+		}
+		tparamList = p.paramList(nil, nil, _Rangle, true, false)
+		if len(tparamList) == 0 {
+			p.syntaxError("empty type parameter list")
+		}
+	} else if p.got(_Lbrack) {
+		if p.gloss {
+			p.bracketGenerics(typ.pos)
+		}
 		if context != "" {
 			// accept but complain
 			p.syntaxErrorAt(typ.pos, context+" must have no type parameters")
@@ -2190,7 +2244,7 @@ func (p *parser) fieldDecl(styp *StructType) {
 	switch p.tok {
 	case _Name:
 		name := p.name()
-		if p.tok == _Dot || p.tok == _Literal || p.tok == _Semi || p.tok == _Rbrace {
+		if p.tok == _Dot || p.tok == _Literal || p.tok == _Semi || p.tok == _Rbrace || p.gloss && p.lss() {
 			// embedded type
 			typ := p.qualifiedName(name)
 			tag := p.oliteral()
@@ -2467,7 +2521,7 @@ func (p *parser) paramDeclOrNil(name *Name, follow token) *Field {
 	defer p.resetTypeDepth()()
 
 	// type set notation is ok in type parameter lists
-	typeSetsOk := follow == _Rbrack
+	typeSetsOk := follow == _Rbrack || follow == _Rangle
 
 	pos := p.pos()
 	if name != nil {
@@ -2504,8 +2558,9 @@ func (p *parser) paramDeclOrNil(name *Name, follow token) *Field {
 			return f
 		}
 
-		if p.tok == _Dot {
+		if p.tok == _Dot || p.gloss && p.lss() {
 			// name "." ...
+			// Gloss: name "<" ...
 			f.Type = p.qualifiedName(name)
 			if typeSetsOk && p.tok == _Operator && p.op == Or {
 				// name "." name "|" ...
@@ -3712,7 +3767,7 @@ func (p *parser) qualifiedName(name *Name) Expr {
 		x = s
 	}
 
-	if p.tok == _Lbrack {
+	if p.tok == _Lbrack || p.gloss && p.lss() {
 		x = p.typeInstance(x)
 	}
 
@@ -3889,7 +3944,12 @@ func (p *parser) arrowAhead() bool {
 			depth--
 		case _EOF:
 			return false
-		case _Literal, _Operator, _AssignOp, _IncOp, _Assign, _Define, _Semi, _Colon, _FatArrow:
+		case _Operator:
+			// Gloss: the < and > of type arguments, (m Map<K, V>) => ...
+			if op := p.ahead[i].op; depth == 0 && op != Lss && op != Gtr && op != Shr {
+				return false
+			}
+		case _Literal, _AssignOp, _IncOp, _Assign, _Define, _Semi, _Colon, _FatArrow:
 			// None of these can appear in a parameter list outside
 			// brackets: this is a parenthesized expression.
 			if depth == 0 {
@@ -4285,12 +4345,24 @@ func (p *parser) tupleTypeAhead() bool {
 	depth := 0
 	for i := -1; ; i++ {
 		var tok token
+		var op Operator
 		if i < 0 {
-			tok = p.tok
+			tok, op = p.tok, p.op
 		} else {
 			tok = p.peek(i)
+			op = p.ahead[i].op
 		}
 		switch tok {
+		case _Operator:
+			// the < and > of type arguments, (Map<K, V>, int)
+			switch op {
+			case Lss:
+				depth++
+			case Gtr:
+				depth--
+			case Shr:
+				depth -= 2
+			}
 		case _Lparen, _Lbrack, _Lbrace:
 			depth++
 		case _Rparen, _Rbrack, _Rbrace:

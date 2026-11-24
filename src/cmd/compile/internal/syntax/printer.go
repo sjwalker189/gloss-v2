@@ -422,6 +422,11 @@ func (p *printer) printRawNode(n Node) {
 		p.print(n.X, _Dot, n.Sel)
 
 	case *IndexExpr:
+		if n.Angle {
+			// Gloss: type arguments, List<int>
+			p.print(n.X, Lss, n.Index, Gtr)
+			break
+		}
 		p.print(n.X, _Lbrack, n.Index, _Rbrack)
 
 	case *SliceExpr:
@@ -671,7 +676,7 @@ func (p *printer) printRawNode(n Node) {
 
 	case *MapType:
 		if p.gloss {
-			p.print(_Map, _Lbrack, n.Key, _Comma, blank, n.Value, _Rbrack)
+			p.print(_Map, Lss, n.Key, _Comma, blank, n.Value, Gtr)
 			break
 		}
 		p.print(_Map, _Lbrack, n.Key, _Rbrack, n.Value)
@@ -1145,8 +1150,10 @@ func (p *printer) printSignature(sig *FuncType) {
 // a type parameter list for a type, tok == _Func means a type
 // parameter list for a func.
 func (p *printer) printParameterList(list []*Field, tok token) {
-	open, close := _Lparen, _Rparen
-	if tok != 0 {
+	var open, close any = _Lparen, _Rparen
+	if tok != 0 && p.gloss {
+		open, close = Lss, Gtr // Gloss: fn f<T any>
+	} else if tok != 0 {
 		open, close = _Lbrack, _Rbrack
 	}
 	p.print(open)

@@ -71,6 +71,7 @@ const (
 	// Gloss tokens (only produced when scanning Gloss source)
 	_FatArrow // =>
 	_Question // ?
+	_Rangle   // > (closing a type parameter or argument list; see parser.rangle)
 
 	// empty line comment to exclude it from .String
 	tokenCount //

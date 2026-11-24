@@ -19,11 +19,19 @@ package syntax
 //
 // A method's receiver is self: a copy of the value for fn, and a pointer
 // to it for mut fn. The parser turns each method into an ordinary
-// FuncDecl with the receiver self of type T or *T (T[P, ...] for a
+// FuncDecl with the receiver self of type T or *T (T<P, ...> for a
 // generic type, with the type's parameter names), so the type checker
 // and the back end see Go's methods.
 //
+// Type parameters and arguments are written in angle brackets:
+// struct Pair<K, V> {...}, fn map<U any>(f fn(T) U) Seq<U>,
+// map<string, int>. In an expression, Name< starts type arguments only if
+// what follows is a type list closed by > and followed by a token that
+// can follow an operand, such as ( or . (see typeArgsAhead); otherwise <
+// is less than.
+//
 //	TypeKeywordDecl = ( "struct" | "enum" | "interface" ) identifier [ TypeParams ] "{" { Member ";" } "}" .
+//	TypeParams      = "<" TypeParamList [ "," ] ">" .
 //	Member          = FieldDecl | Variant | MethodSpec | Method .
 //	Method          = [ "pub" ] [ "mut" ] "fn" MethodName Signature FunctionBody .
 
@@ -58,7 +66,14 @@ func (p *parser) keywordTypeDecl() *TypeDecl {
 	kw, kwPos := p.tok, p.pos()
 	p.next()
 	d.Name = p.name()
-	if p.tok == _Lbrack {
+	if p.lss() {
+		p.next()
+		d.TParamList = p.paramList(nil, nil, _Rangle, true, false)
+		if len(d.TParamList) == 0 {
+			p.syntaxError("empty type parameter list")
+		}
+	} else if p.tok == _Lbrack {
+		p.bracketGenerics(p.pos())
 		p.next()
 		d.TParamList = p.paramList(nil, nil, _Rbrack, true, false)
 		if len(d.TParamList) == 0 {
@@ -157,6 +172,7 @@ func (p *parser) typeMethod(d *TypeDecl) *FuncDecl {
 	if len(d.TParamList) > 0 {
 		ix := new(IndexExpr)
 		ix.pos = fnPos
+		ix.Angle = true
 		ix.X = rt
 		var args []Expr
 		for _, tp := range d.TParamList {
@@ -200,4 +216,188 @@ func (p *parser) typeMethod(d *TypeDecl) *FuncDecl {
 		p.advance(_Semi, _Rbrace)
 	}
 	return f
+}
+
+// GlossOldGenerics makes the parser accept type parameters and arguments
+// in square brackets, fn f[T any], List[int], map[K, V], as earlier
+// versions of Gloss wrote them, so that glosstool v1 -generics can
+// rewrite them.
+var GlossOldGenerics bool
+
+// bracketGenerics reports type parameters or arguments written in square
+// brackets at pos, unless GlossOldGenerics is set.
+func (p *parser) bracketGenerics(pos Pos) {
+	if !GlossOldGenerics {
+		p.errorAt(pos, "Gloss writes type parameters and arguments in <>, as in List<int> and map<K, V> (glosstool v1 -generics rewrites them)")
+	}
+}
+
+// lss reports whether the current token is <.
+func (p *parser) lss() bool {
+	return p.tok == _Operator && p.op == Lss
+}
+
+// rangle turns a current token that starts with >, the end of a type
+// parameter or argument list, into _Rangle, splitting >> into > >, >= into
+// > =, and >>= into > >=. It reports whether the current token is _Rangle.
+func (p *parser) rangle() bool {
+	var rest tokenState
+	switch {
+	case p.tok == _Rangle:
+		return true
+	case p.tok == _Operator && p.op == Gtr:
+		p.tok = _Rangle
+		return true
+	case p.tok == _Operator && p.op == Shr:
+		rest = tokenState{tok: _Operator, op: Gtr, prec: precCmp, lit: ""}
+	case p.tok == _Operator && p.op == Geq:
+		rest = tokenState{tok: _Assign}
+	case p.tok == _AssignOp && p.op == Shr:
+		rest = tokenState{tok: _Operator, op: Geq, prec: precCmp}
+	default:
+		return false
+	}
+	rest.line, rest.col = p.line, p.col+1
+	p.ahead = append([]tokenState{rest}, p.ahead...)
+	p.tok, p.op, p.prec = _Rangle, 0, 0
+	return true
+}
+
+// rangleIf calls rangle if close is _Rangle. It returns true, for use in
+// conditions.
+func (p *parser) rangleIf(close token) bool {
+	if close == _Rangle {
+		p.rangle()
+	}
+	return true
+}
+
+// wantRangle consumes the > that ends a type parameter or argument list.
+// Like ], it ends a line: a newline after it is a semicolon.
+func (p *parser) wantRangle() {
+	if !p.rangle() {
+		p.syntaxError("expected >")
+		p.advance(_Comma, _Rparen, _Rbrack, _Rbrace, _Semi)
+		return
+	}
+	line := p.line
+	p.next()
+	p.newlineSemi(line)
+}
+
+// typeArgs parses the type arguments of x: the current token is <.
+func (p *parser) typeArgs(x Expr) Expr {
+	if trace {
+		defer p.trace("typeArgs")()
+	}
+
+	t := new(IndexExpr)
+	t.pos = p.pos()
+	t.X = x
+	t.Angle = true
+	p.next()
+	p.xnest++
+	var list []Expr
+	for !p.rangle() && p.tok != _EOF {
+		list = append(list, p.type_())
+		p.rangle()
+		if !p.got(_Comma) {
+			break
+		}
+	}
+	p.xnest--
+	switch len(list) {
+	case 0:
+		p.syntaxError("expected type argument list")
+		t.Index = p.badExpr()
+	case 1:
+		t.Index = list[0]
+	default:
+		l := new(ListExpr)
+		l.pos = list[0].Pos()
+		l.ElemList = list
+		t.Index = l
+	}
+	p.wantRangle()
+	return t
+}
+
+// typeArgsTarget reports whether x, an operand followed by <, can take
+// type arguments: a name or a selector, such as List or sync.Channel.
+func typeArgsTarget(x Expr) bool {
+	switch x := x.(type) {
+	case *Name:
+		return true
+	case *SelectorExpr:
+		return typeArgsTarget(x.X)
+	}
+	return false
+}
+
+// typeArgsAhead reports whether the current < starts type arguments
+// rather than a comparison, by looking ahead: the tokens up to the
+// matching > must be ones a list of types can have, and the token after
+// it one that can follow an operand. So List<int>() and f<T>(x) are type
+// arguments, and a < b && c > d is not.
+func (p *parser) typeArgsAhead() bool {
+	depth := 1  // < >
+	nested := 0 // ( ) [ ] { }
+	for i := 0; ; i++ {
+		tok := p.peek(i)
+		switch tok {
+		case _Name, _Dot, _Comma, _Star, _Func, _Map, _Struct, _Interface, _Literal, _DotDotDot, _Chan:
+			// can be in a type
+		case _Lparen, _Lbrack, _Lbrace:
+			nested++
+		case _Rparen, _Rbrack, _Rbrace:
+			if nested == 0 {
+				return false
+			}
+			nested--
+		case _Semi:
+			// struct { a int; b int }
+			if nested == 0 {
+				return false
+			}
+		case _Operator:
+			switch p.ahead[i].op {
+			case Lss:
+				depth++
+			case Gtr:
+				depth--
+			case Shr:
+				depth -= 2
+			case Or:
+				// a union, Option<int | string>
+				continue
+			default:
+				return false
+			}
+			if depth < 0 {
+				return false
+			}
+			if depth == 0 {
+				if nested != 0 {
+					return false
+				}
+				return typeArgsFollow(p.peek(i+1), p.ahead[i+1].op)
+			}
+		default:
+			return false
+		}
+	}
+}
+
+// typeArgsFollow reports whether tok (with operator op) can follow the
+// type arguments of an operand in an expression: List<int>(),
+// sync.spawn<int>(f), Option<int>.None, f(g<T>, x), [List<int>],
+// case T<int>:, List<int> => (a match arm), xs |> List<int> |> f.
+func typeArgsFollow(tok token, op Operator) bool {
+	switch tok {
+	case _Lparen, _Dot, _Rparen, _Rbrack, _Rbrace, _Comma, _Semi, _Colon, _Lbrace, _FatArrow, _EOF:
+		return true
+	case _Operator:
+		return op == Pipe
+	}
+	return false
 }

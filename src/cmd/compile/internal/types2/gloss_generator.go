@@ -53,7 +53,7 @@ func (check *Checker) lowerGenerator(ftype *syntax.FuncType, body *syntax.BlockS
 		}
 	}
 	if elems == nil {
-		check.error(first, UnsupportedFeature, "yield in a function that does not return an iterator such as iter.Seq[T]")
+		check.error(first, UnsupportedFeature, "yield in a function that does not return an iterator such as iter.Seq<T>")
 		return
 	}
 	pos := body.Pos()

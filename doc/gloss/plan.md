@@ -23,6 +23,10 @@ sections below are the original design.
 - **Imports.** `import "fmt" as format` (alias) and
   `import "fmt" as { printf }` (destructure), `import "fmt" as *` (all).
 - **`todo "message"`.**
+- **Generics in angle brackets**: `fn f<T any>`, `List<int>`,
+  `map<K, V>`. In an expression `name<` is type arguments when a type
+  list closed by `>` follows and the `>` is followed by `(`, `.`, `,`,
+  `)` and the like (C#'s rule); otherwise `<` is less than.
 - **Pointers.** No `Ref[T]`: Go's pointer and reference semantics, with
   Gloss's non-nil guarantee (an absent pointer is `Option[*T]`).
 - **Iterators are lazy by default.** The eager List/Map methods are gone:

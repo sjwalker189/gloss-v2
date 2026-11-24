@@ -6,6 +6,7 @@ package main
 
 import (
 	"bufio"
+	"cmd/compile/internal/types2"
 	"encoding/json"
 	"io"
 	"os"
@@ -23,6 +24,7 @@ type lspClient struct {
 }
 
 func startLSP(t *testing.T) *lspClient {
+	types2.GlossSyntax = true // as main sets it
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	go func() {
@@ -78,12 +80,12 @@ struct Pending {}
 struct Connected {}
 struct Closed {}
 
-struct Server[T any] {
+struct Server<T any> {
 	state T
 
-	fn connect() Server[Connected] { return Server[Connected](...self) }
+	fn connect() Server<Connected> { return Server<Connected>(...self) }
 
-	fn stop() Server[Closed] { return Server[Closed](...self) }
+	fn stop() Server<Closed> { return Server<Closed>(...self) }
 }
 enum Op {
 	Add
@@ -101,7 +103,7 @@ struct Ready { n int }
 
 type Phase = Idle | Ready
 
-struct Job[T Phase] {
+struct Job<T Phase> {
 	state T
 
 	mut fn describe() string {
@@ -115,7 +117,7 @@ struct Job[T Phase] {
 fn main() {
 	ch := chan[int](1)
 	ch.send(1)
-	srv := Server[Pending]()
+	srv := Server<Pending>()
 	srv := srv.connect()
 	srv.stop()
 	fmt.println(apply(Add), strings.repeat("x", 2))
@@ -167,8 +169,10 @@ func TestLSP(t *testing.T) {
 
 	t.Run("hover", func(t *testing.T) {
 		res := c.call("textDocument/hover", map[string]any{"textDocument": doc, "position": at("srv.conn")})
-		if want := "connect() Server[Connected]"; !strings.Contains(string(res), want) {
-			t.Errorf("hover = %s, want %s", res, want)
+		var h struct{ Contents struct{ Value string } }
+		json.Unmarshal(res, &h)
+		if want := "connect() Server<Connected>"; !strings.Contains(h.Contents.Value, want) {
+			t.Errorf("hover = %s, want %s", h.Contents.Value, want)
 		}
 	})
 

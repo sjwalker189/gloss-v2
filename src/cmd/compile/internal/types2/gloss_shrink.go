@@ -360,3 +360,13 @@ func (check *Checker) glossImportNames(s *syntax.ImportDecl, imp *Package, pkgNa
 		}
 	}
 }
+
+// glossBrackets reports type arguments written in square brackets in an
+// expression of a Gloss file, List[int](), which the parser cannot tell
+// from an index expression.
+func (check *Checker) glossBrackets(e *syntax.IndexExpr) {
+	if !check.gloss() || e.Angle || syntax.GlossOldGenerics || !strings.HasSuffix(e.Pos().Base().Filename(), ".gl") {
+		return
+	}
+	check.errorf(e, UnsupportedFeature, "Gloss writes type arguments in <>: %s<%s> (glosstool v1 -generics rewrites them)", syntax.String(e.X), syntax.String(e.Index))
+}

@@ -1,0 +1,110 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"cmd/compile/internal/syntax"
+	"cmd/compile/internal/types2"
+)
+
+// v1Generics writes the type parameters and arguments of f in angle
+// brackets: fn f[T any] is fn f<T any>, List[int] is List<int>, and
+// map[K, V] (or Go's map[K]V) is map<K, V>. In an expression, x[i] is an
+// instantiation if the type checker says so.
+func v1Generics(p *idiomPkg, f *idiomFile) {
+	x := f.x
+	angle := func(open int) {
+		if open < 0 || open >= len(x.src) || x.src[open] != '[' {
+			return
+		}
+		close, ok := x.match[open]
+		if !ok {
+			return
+		}
+		x.replace(open, open+1, "<")
+		x.replace(close, close+1, ">")
+	}
+	// before returns the offset of the [ before the type parameter at
+	// pos.
+	before := func(pos syntax.Pos) int {
+		o := x.off(pos) - 1
+		for o >= 0 && (x.src[o] == ' ' || x.src[o] == '\t' || x.src[o] == '\n') {
+			o--
+		}
+		return o
+	}
+	syntax.Inspect(f.ast, func(n syntax.Node) bool {
+		switch n := n.(type) {
+		case *syntax.FuncDecl:
+			if len(n.TParamList) > 0 {
+				angle(before(n.TParamList[0].Pos()))
+			}
+		case *syntax.TypeDecl:
+			if len(n.TParamList) > 0 {
+				angle(before(n.TParamList[0].Pos()))
+			}
+		case *syntax.MapType:
+			open := x.nextTok(x.off(n.Pos()) + len("map"))
+			if open >= len(x.src) || x.src[open] != '[' {
+				break
+			}
+			close, ok := x.match[open]
+			if !ok {
+				break
+			}
+			x.replace(open, open+1, "<")
+			if x.nextTok(close+1) == x.off(syntax.StartPos(n.Value)) {
+				// Go's map[K]V
+				x.replace(close, close+1, ", ")
+				end := x.end(n.Value)
+				x.replace(end, end, ">")
+			} else {
+				x.replace(close, close+1, ">")
+			}
+		case *syntax.IndexExpr:
+			if !n.Angle && v1Instance(p, n) {
+				angle(x.off(n.Pos()))
+			}
+		}
+		return true
+	})
+}
+
+// v1Instance reports whether e, written x[...], instantiates a generic
+// type or function.
+func v1Instance(p *idiomPkg, e *syntax.IndexExpr) bool {
+	if tv, ok := p.info.Types[e]; ok && tv.IsType() {
+		return true
+	}
+	if tv, ok := p.info.Types[e.X]; ok {
+		if tv.IsType() {
+			return true
+		}
+		if sig, ok := tv.Type.(*types2.Signature); ok && sig.TypeParams().Len() > 0 {
+			return true
+		}
+	}
+	var name *syntax.Name
+	switch x := e.X.(type) {
+	case *syntax.Name:
+		name = x
+	case *syntax.SelectorExpr:
+		name = x.Sel
+	}
+	if name != nil {
+		if _, ok := p.info.Instances[name]; ok {
+			return true
+		}
+		switch obj := p.info.Uses[name].(type) {
+		case *types2.TypeName:
+			return true
+		case *types2.Func:
+			if sig, ok := obj.Type().(*types2.Signature); ok && sig.TypeParams().Len() > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}

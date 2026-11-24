@@ -45,7 +45,7 @@ func TestGlossExprs(t *testing.T) {
 		{`(x int, s string) => s`, `(x int, s string) => s`},
 		{`(p *T) => p.x`, `(p *T) => p.x`},
 		{`(xs []int) => len(xs)`, `(xs []int) => len(xs)`},
-		{`(m map[string]int) => m`, `(m map[string]int) => m`},
+		{`(m map<string, int>) => m`, `(m map[string]int) => m`},
 		{`() => 1`, `() => 1`},
 		{`x => { return x }`, `(x) => { return x }`},
 		{`f(x => x + 1, 2)`, `f((x) => x + 1, 2)`},
@@ -77,7 +77,7 @@ func TestGlossExprs(t *testing.T) {
 		{`f(a, ...t, b)`, `f(a, ...t, b)`},
 		{`[](string, int){("a", 1)}`, `[](string, int){("a", 1)}`},
 		{`fn(p (int, int)) ((int, int), error) { return }`, `func(p (int, int)) ((int, int), error) { return }`}, // expressions print Go's func
-		{`map[(int, int)]bool{}`, `map[(int, int)]bool{}`},
+		{`map<(int, int), bool>{}`, `map[(int, int)]bool{}`},
 
 		// casts
 		{`cast(float32) x`, `float32(x)`},
@@ -182,7 +182,7 @@ enum Shape {
 	Rect{ w, h float64 }
 	Empty
 }
-enum Option[T any] { Some(T); None }
+enum Option<T any> { Some(T); None }
 enum Pair { P(int, string,) }
 enum Shape2 {
 	Circle(r float)
@@ -209,7 +209,7 @@ enum Shape2 {
 
 func TestGlossTypeMethods(t *testing.T) {
 	f, err := parseGloss(t, `package p
-pub struct Counter[T any] {
+pub struct Counter<T any> {
 	n int
 	pub name string
 	mut fn(int)
@@ -239,9 +239,9 @@ type Celsius float { mut fn set(c float) { *self = Celsius(c) } }
 		b.WriteString("\n")
 	}
 	want := "type Counter pub=true keyword=true: struct{n int; pub name string; mut func(int)}\n" +
-		"method get pub=true mut=false recv=Counter[T] self\n" +
-		"method inc pub=true mut=true recv=*Counter[T] self\n" +
-		"method map pub=false mut=false recv=Counter[T] self\n" +
+		"method get pub=true mut=false recv=Counter<T> self\n" +
+		"method inc pub=true mut=true recv=*Counter<T> self\n" +
+		"method map pub=false mut=false recv=Counter<T> self\n" +
 		"type Shape pub=false keyword=true: enum {Empty}\n" +
 		"method area pub=false mut=false recv=Shape self\n" +
 		"type Areaer pub=false keyword=true: interface{area() float}\n" +
@@ -291,7 +291,7 @@ func TestGlossPatternsAndTry(t *testing.T) {
 func TestGlossUnions(t *testing.T) {
 	f, err := parseGloss(t, `package p
 type ID = int | string
-type N = []int | map[string]int | nil
+type N = []int | map<string, int> | nil
 type G = [](int | string)
 fn f(x int | string | nil) int | string { return x }
 var _ = x is string && y is int
@@ -351,7 +351,7 @@ func TestGlossTemplatesTodoEcho(t *testing.T) {
 		{"`plain`", "`plain`"},
 		{"`a ${x} b`", "`a ${x} b`"},
 		{"`${x}${y}`", "`${x}${y}`"},
-		{"`${f(map[string]int{\"k\": 1}[\"k\"])}!`", "`${f(map[string]int{ \"k\": 1, }[\"k\"])}!`"},
+		{"`${f(map<string, int>{\"k\": 1}[\"k\"])}!`", "`${f(map[string]int{ \"k\": 1, }[\"k\"])}!`"},
 		{"`${\"}\"}`", "`${\"}\"}`"},
 		{"`outer ${`inner ${x}`} end`", "`outer ${`inner ${x}`} end`"},
 		{"`raw \\${x} \\n`", "`raw \\${x} \\n`"},
@@ -472,5 +472,88 @@ a: b: for {
 	want := "Pi :: 3.14\nMax : int : 10\nA, B :: 1, \"b\"\nN :: 2\nK : float : 0.5\n"
 	if got := b.String(); got != want {
 		t.Errorf("got\n%s\nwant\n%s", got, want)
+	}
+}
+
+// TestGlossAngleGenerics checks type parameters and arguments in angle
+// brackets, and that < in an expression is a comparison unless type
+// arguments follow.
+func TestGlossAngleGenerics(t *testing.T) {
+	for _, test := range []struct{ src, want string }{
+		// type arguments in expressions
+		{`List<int>()`, `List<int>()`},
+		{`sync.Channel<int>(8)`, `sync.Channel<int>(8)`},
+		{`spawn<int>(f)`, `spawn<int>(f)`},
+		{`List<List<int>>()`, `List<List<int>>()`},
+		{`Map<string, List<int>>()`, `Map<string, List<int>>()`},
+		{`Option<int>.None`, `Option<int>.None`},
+		{`f(g<T>, x)`, `f(g<T>, x)`},
+		{`xs |> List<string> |> f`, `xs |> List<string> |> f`},
+		{`Pair<int, []string>{}`, `Pair<int, []string>{}`},
+		{`f<*T>(x)`, `f<*T>(x)`},
+		{`f<(int, string)>(x)`, `f<(int, string)>(x)`},
+		{`(m map<string, int>, xs List<int>) => m`, `(m map[string]int, xs List<int>) => m`},
+
+		// comparisons
+		{`a < b`, `a < b`},
+		{`a < b && c > d`, `a < b && c > d`},
+		{`f(a < b, c > d)`, `f(a < b, c > d)`},
+		{`a < b > c`, `a < b > c`},
+		{`x < y || z >= 2`, `x < y || z >= 2`},
+		{`a << b >> c`, `a << b >> c`},
+	} {
+		if got := glossExpr(t, test.src); got != test.want {
+			t.Errorf("%s: got %s, want %s", test.src, got, test.want)
+		}
+	}
+
+	// Declarations; a > at the end of a line ends it.
+	f, err := parseGloss(t, `package p
+struct Pair<K comparable, V any> {
+	key K
+	vals List<V>
+	pub fn first<U any>(f fn(V) U) Option<U> { return None }
+}
+enum Tree<T any> { Leaf; Node(T, List<Tree<T>>) }
+interface Getter<T any> { get() Option<T> }
+type Celsius<T any> = List<T>
+type Grid [4]int
+fn keys<K comparable, V any>(m map<K, V>) List<K> {
+	var out List<K>
+	var nested map<string, List<int>>
+	x >>= 1
+	return out
+}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	for _, d := range f.DeclList {
+		switch d := d.(type) {
+		case *TypeDecl:
+			fmt.Fprintf(&b, "type %s %d\n", d.Name.Value, len(d.TParamList))
+		case *FuncDecl:
+			fmt.Fprintf(&b, "fn %s %d\n", d.Name.Value, len(d.TParamList))
+		}
+	}
+	want := "type Pair 2\nfn first 1\ntype Tree 1\ntype Getter 1\ntype Celsius 1\ntype Grid 0\nfn keys 2\n"
+	if got := b.String(); got != want {
+		t.Errorf("got\n%swant\n%s", got, want)
+	}
+
+	// Square brackets for type parameters and arguments are errors.
+	for _, src := range []string{
+		"package p; fn f[T any]() {}",
+		"package p; struct S[T any] {}",
+		"package p; var x List[int]",
+		"package p; var m map[string, int]",
+		"package p; var m map[string]int",
+		"package p; type T[P any] []P",
+	} {
+		_, err := parseGloss(t, src)
+		if err == nil || !strings.Contains(err.Error(), "in <>") {
+			t.Errorf("%s: got %v, want an error about <>", src, err)
+		}
 	}
 }

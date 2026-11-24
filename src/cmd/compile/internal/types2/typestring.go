@@ -302,14 +302,17 @@ func (w *typeWriter) typ(typ Type) {
 		w.byte('}')
 
 	case *Map:
-		w.string("map[")
-		w.typ(t.key)
 		if GlossSyntax && w.ctxt == nil {
+			// Gloss: map<K, V>
+			w.string("map<")
+			w.typ(t.key)
 			w.string(", ")
 			w.typ(t.elem)
-			w.byte(']')
+			w.byte('>')
 			break
 		}
+		w.string("map[")
+		w.typ(t.key)
 		w.byte(']')
 		w.typ(t.elem)
 
@@ -459,18 +462,29 @@ func (w *typeWriter) typeSet(s *_TypeSet) {
 }
 
 func (w *typeWriter) typeList(list []Type) {
-	w.byte('[')
+	open, close := w.brackets()
+	w.byte(open)
 	for i, typ := range list {
 		if i > 0 {
 			w.byte(',')
 		}
 		w.typ(typ)
 	}
-	w.byte(']')
+	w.byte(close)
+}
+
+// brackets returns the brackets of type parameter and argument lists:
+// Gloss's < > or Go's [ ].
+func (w *typeWriter) brackets() (open, close byte) {
+	if GlossSyntax && w.ctxt == nil {
+		return '<', '>'
+	}
+	return '[', ']'
 }
 
 func (w *typeWriter) tParamList(list []*TypeParam) {
-	w.byte('[')
+	open, close := w.brackets()
+	w.byte(open)
 	var prev Type
 	for i, tpar := range list {
 		// Determine the type parameter and its constraint.
@@ -495,7 +509,7 @@ func (w *typeWriter) tParamList(list []*TypeParam) {
 		w.byte(' ')
 		w.typ(prev)
 	}
-	w.byte(']')
+	w.byte(close)
 }
 
 func (w *typeWriter) typeName(obj *TypeName) {

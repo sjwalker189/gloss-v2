@@ -70,7 +70,7 @@ func (check *Checker) specializeMethods(files []*syntax.File) {
 			if !specialized {
 				continue
 			}
-			check.errorf(fd.Recv, InvalidRecv, "Gloss has no typestate: a method of %s belongs to every instantiation (declare it on %s[T])", base.Value, base.Value)
+			check.errorf(fd.Recv, InvalidRecv, "Gloss has no typestate: a method of %s belongs to every instantiation (declare it on %s<T>)", base.Value, base.Value)
 			key := base.Value + "__" + fd.Name.Value
 			count[key]++
 			name := "Gloss__" + key + "__" + strconv.Itoa(count[key])

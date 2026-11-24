@@ -373,7 +373,7 @@ func (c *DeepCopier) CopyExpr(e syntax.Expr) syntax.Expr {
 		}
 		newE = newSel
 	case *syntax.IndexExpr:
-		newE = &syntax.IndexExpr{X: c.CopyExpr(e.X), Index: c.CopyExpr(e.Index)}
+		newE = &syntax.IndexExpr{X: c.CopyExpr(e.X), Index: c.CopyExpr(e.Index), Angle: e.Angle}
 	case *syntax.SliceExpr:
 		newE = &syntax.SliceExpr{
 			X:     c.CopyExpr(e.X),

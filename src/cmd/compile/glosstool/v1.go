@@ -20,7 +20,10 @@ package main
 //	        reverse, keys, values, entries) are lazy Seqs: a call whose
 //	        result was used as a list gets .collect()
 //
-//	glosstool v1 [-n] [-ref] [-decls] [-lazy] root...
+//	-generics  type parameters and arguments are written in angle
+//	        brackets: fn f<T any>, List<int>, map<K, V>
+//
+//	glosstool v1 [-n] [-ref] [-decls] [-lazy] [-generics] root...
 
 import (
 	"flag"
@@ -41,9 +44,11 @@ func runV1(args []string) int {
 	ref := fs.Bool("ref", false, "replace Ref with pointers")
 	decls := fs.Bool("decls", false, "keyword type declarations, methods in braces")
 	lazy := fs.Bool("lazy", false, "collect the results of List and Map transformations")
+	generics := fs.Bool("generics", false, "type parameters and arguments in <>")
 	fs.Parse(args)
 	syntax.GlossOldDecls = true
-	all := !*ref && !*decls && !*lazy
+	syntax.GlossOldGenerics = true
+	all := !*ref && !*decls && !*lazy && !*generics
 	var pkgs []*idiomPkg
 	for _, root := range fs.Args() {
 		pkgs = append(pkgs, loadV1Pkgs(root)...)
@@ -61,6 +66,9 @@ func runV1(args []string) int {
 			}
 			if *lazy || all {
 				v1Lazy(p, f)
+			}
+			if *generics || all {
+				v1Generics(p, f)
 			}
 			if len(f.x.edits) == 0 {
 				continue
@@ -169,6 +177,7 @@ func checkV1Pkg(dir, path string, files []*idiomFile) *idiomPkg {
 		Uses:       map[*syntax.Name]types2.Object{},
 		Selections: map[*syntax.SelectorExpr]*types2.Selection{},
 		Scopes:     map[syntax.Node]*types2.Scope{},
+		Instances:  map[*syntax.Name]types2.Instance{},
 	}
 	imports := []string{preludePath}
 	for _, f := range asts {

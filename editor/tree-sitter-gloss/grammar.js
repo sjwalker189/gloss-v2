@@ -39,6 +39,13 @@ module.exports = grammar(Go, {
   },
 
   conflicts: ($, original) => original.concat([
+    [$.call_expression, $.binary_expression, $.cast_expression],
+    [$.call_expression, $.binary_expression],
+    [$.call_expression, $.binary_expression, $.auto_cast_expression],
+    [$.call_expression, $.binary_expression, $.echo_expression],
+    [$.call_expression, $.binary_expression, $.clone_expression],
+    [$.call_expression, $.binary_expression, $.spawn_expression],
+    [$.call_expression, $.unary_expression, $.binary_expression],
     [$.parameter_declaration, $._expression],
     [$.parameter_declaration, $._simple_type, $._expression],
     [$._expression, $.arrow_parameters],
@@ -314,18 +321,38 @@ module.exports = grammar(Go, {
       $.spawn_expression,
     ),
 
-    // map[K, V] (and Go's map[K]V)
-    map_type: ($, original) => choice(
-      original,
-      prec.dynamic(1, seq(
-        'map',
-        '[',
-        field('key', $._type),
-        ',',
-        field('value', $._type),
-        ']',
-      )),
+    // Type parameters and arguments are written in angle brackets:
+    // fn f<T any>, List<int>, map<K, V>.
+    type_parameter_list: $ => seq(
+      '<',
+      commaSep1($.type_parameter_declaration),
+      optional(','),
+      '>',
     ),
+
+    type_arguments: $ => prec.dynamic(2, seq(
+      '<',
+      commaSep1($.type_elem),
+      optional(','),
+      '>',
+    )),
+
+    type_instantiation_expression: $ => prec.dynamic(-1, seq(
+      field('type', $._type),
+      '<',
+      commaSep1($._type),
+      optional(','),
+      '>',
+    )),
+
+    map_type: $ => prec.dynamic(1, seq(
+      'map',
+      '<',
+      field('key', $._type),
+      ',',
+      field('value', $._type),
+      '>',
+    )),
 
     // match x { Circle(r) => r * r, Rect(w, h) if w == h => w * w, _ => 0 }
     // As a statement, an arm is a statement or a block.

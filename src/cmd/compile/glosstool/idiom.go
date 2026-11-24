@@ -462,7 +462,7 @@ func idiomWrapper(fn *idiomFunc, x *fixer) string {
 		t := x.text(ft.ResultList[0].Type)
 		return head + "Option[" + t + "] {\n\tif v__, ok__ := " + call + "; ok__ {\n\t\treturn Some(v__)\n\t}\n\treturn None\n}"
 	case kindIndex:
-		return head + "Option[int] {\n\tif i__ := " + call + "; i__ >= 0 {\n\t\treturn Some(i__)\n\t}\n\treturn None\n}"
+		return head + "Option<int> {\n\tif i__ := " + call + "; i__ >= 0 {\n\t\treturn Some(i__)\n\t}\n\treturn None\n}"
 	case kindList:
 		t := ft.ResultList[0].Type.(*syntax.SliceType)
 		return head + "List[" + x.text(t.Elem) + "] { return List(" + call + ") }"

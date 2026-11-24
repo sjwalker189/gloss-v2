@@ -437,7 +437,7 @@ func (check *Checker) typInternal(e0 syntax.Expr, def *TypeName) (T Type) {
 
 	case *syntax.ChanType:
 		if check.nonNil() {
-			check.error(e, UnsupportedFeature, "Gloss has no channel types: use sync.Channel[T]")
+			check.error(e, UnsupportedFeature, "Gloss has no channel types: use sync.Channel<T>")
 		}
 		typ := new(Chan)
 

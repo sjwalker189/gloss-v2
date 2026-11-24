@@ -412,6 +412,7 @@ type (
 	IndexExpr struct {
 		X     Expr
 		Index Expr
+		Angle bool // Gloss: X<Index>, type arguments (or made by the parser or checker)
 		expr
 	}
 

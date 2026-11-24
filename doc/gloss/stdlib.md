@@ -93,18 +93,18 @@ The port keeps each package's purpose and algorithms, and changes its
 API where Gloss has a better way to say it:
 
 1. **Absence is an `Option`.** No `-1`, `nil` or `ok bool` results:
-   `strings.index(s, sub) Option[int]`, `strings.cut(s, sep)
-   Option[(string, string)]`, `utf8.decodeRune` still returns
+   `strings.index(s, sub) Option<int>`, `strings.cut(s, sep)
+   Option<(string, string)>`, `utf8.decodeRune` still returns
    `(rune, int)` because `RuneError` is a value, not an absence.
 2. **Failure is a `Result`**, and its error type says what can go wrong:
    a closed set of failures is an enum (`strconv.NumErrorKind`), an open
    one is `error`. An error value larger than a word or two is returned as
-   a `Ref` (`Result[int, Ref[strconv.NumError]]`), so that the Result fits
+   a `Ref` (`Result<int, Ref<strconv.NumError>>`), so that the Result fits
    in registers; build it in a `//go:noinline` function so the success path
    stays small. A failure with a single cause is an `Option`
    (`strconv.unquote`).
 3. **Collections returned are `List`s** (`strings.split` returns
-   `List[string]`) so that they chain; parameters take slices (`[]T`),
+   `List<string>`) so that they chain; parameters take slices (`[]T`),
    which a `List` is assignable to.
 4. **Names** are lowerCamel, from Go's: `strings.ToUpper` is
    `strings.toUpper`, a leading initialism is lower case (`io.eof`,
@@ -158,7 +158,7 @@ with Go's; a port is done when it is within noise of Go's or faster.
 Wrappers that return Options must stay inlinable: call the layer below
 directly. The compiler charges enum and tuple literals by their values
 (`inline/inl.go`), and keeps Gloss enums and tuples of up to 8 words in
-registers (`ssa.CanSSA`), so `Option[(string, string)]` costs what Go's
+registers (`ssa.CanSSA`), so `Option<(string, string)>` costs what Go's
 `(string, string, bool)` does.
 
 ## The idiom pass
@@ -170,10 +170,10 @@ it recognizes:
 
 | Go | Gloss |
 |---|---|
-| `func F(...) (T, error)` | `fn f(...) Result[T, error]` |
-| `func F(...) (v T, ok bool)` | `fn f(...) Option[T]` |
-| `func IndexX(...) int` returning -1 | `fn indexX(...) Option[int]` |
-| `func F(...) []T` (`T` not `byte`) | `fn f(...) List[T]` |
+| `func F(...) (T, error)` | `fn f(...) Result<T, error>` |
+| `func F(...) (v T, ok bool)` | `fn f(...) Option<T>` |
+| `func IndexX(...) int` returning -1 | `fn indexX(...) Option<int>` |
+| `func F(...) []T` (`T` not `byte`) | `fn f(...) List<T>` |
 
 The original becomes the private `fRaw`, which the package's own code
 calls, and the pub `f` is a small wrapper the compiler inlines. Callers in
@@ -212,17 +212,17 @@ code idiomatic removes the helpers.
 | Package | State |
 |---|---|
 | import shadowing, `golang/`, `gloss/sys`, intrinsics, `glosstool port`, `misc/gloss/stdport/compare.py` | done |
-| `unicode/utf8` | done: `runeLen` returns `Option[int]`; matches Go on differential tests; 0.98x Go |
+| `unicode/utf8` | done: `runeLen` returns `Option<int>`; matches Go on differential tests; 0.98x Go |
 | `math/bits` | done: API as Go's (`bits.len`); intrinsics as Go's; matches Go |
 | `math` | done: API as Go's; Go's assembly through `gloss/sys` where Go has it; bit-identical results; 1.00x Go |
-| `strconv` | done: algorithms from Go's `internal/strconv`; `parseInt`, `parseUint`, `parseFloat`, `parseBool`, `atoi` return `Result[T, Ref[NumError]]` (`NumError.kind` is a `NumErrorKind` enum: `Range`, `Syntax`, `Base(n)`, `BitSize(n)`); `unquote`, `unquoteChar`, `quotedPrefix` return `Option`; no complex numbers; identical to Go on differential tests; 1.04x Go |
+| `strconv` | done: algorithms from Go's `internal/strconv`; `parseInt`, `parseUint`, `parseFloat`, `parseBool`, `atoi` return `Result<T, Ref<NumError>>` (`NumError.kind` is a `NumErrorKind` enum: `Range`, `Syntax`, `Base(n)`, `BitSize(n)`); `unquote`, `unquoteChar`, `quotedPrefix` return `Option`; no complex numbers; identical to Go on differential tests; 1.04x Go |
 | `unicode` | done: API as Go's (`unicode.is(t, r)`, plus `t.contains(r)`), without the deprecated `isOneOf`; `RangeTable`s are statically initialized `Ref`s; tables and every rune identical to Go; 1.00x Go; compiles in 49 ms (Go 41 ms) |
 | `cmp` | done: as Go's, without `uintptr` in `Ordered` |
-| `errors` | done: `new`, `is`, `join` as Go's; `as[E](err) Option[E]` replaces `As` and `AsType`; `unwrap` returns `Option[error]`; comparability check through `gloss/sys` |
+| `errors` | done: `new`, `is`, `join` as Go's; `as<E>(err) Option<E>` replaces `As` and `AsType`; `unwrap` returns `Option<error>`; comparability check through `gloss/sys` |
 | `internal/stringslite` | done (shadows Go's for the Gloss packages) |
-| `strings` | done: index functions return `Option[int]`; `cut`, `cutLast` return `Option[(string, string)]`, `cutPrefix`, `cutSuffix` `Option[string]`; splitters return `List[string]`; `Map` is `mapRunes`, `Clone` is `duplicate`; no `title`; identical to Go on differential tests; 1.0x Go (`trim` 0.65x). Made with `misc/gloss/stdport/{pre,post}/strings.py` |
-| `iter` | done: `Seq` and `Seq2` are aliases of Go's (through `gloss/sys`), so Gloss and Go code share iterators; `pull`'s next returns `Option[V]`, `pull2`'s `Option[(K, V)]` |
-| `slices` | done: `index`, `indexFunc` return `Option[int]`; `min`, `max`, `minFunc`, `maxFunc` return `Option[E]` instead of panicking; `Clone` is `duplicate`; identical to Go (sorts compared on random data); 1.01x Go |
+| `strings` | done: index functions return `Option<int>`; `cut`, `cutLast` return `Option<(string, string)>`, `cutPrefix`, `cutSuffix` `Option<string>`; splitters return `List<string>`; `Map` is `mapRunes`, `Clone` is `duplicate`; no `title`; identical to Go on differential tests; 1.0x Go (`trim` 0.65x). Made with `misc/gloss/stdport/{pre,post}/strings.py` |
+| `iter` | done: `Seq` and `Seq2` are aliases of Go's (through `gloss/sys`), so Gloss and Go code share iterators; `pull`'s next returns `Option<V>`, `pull2`'s `Option<(K, V)>` |
+| `slices` | done: `index`, `indexFunc` return `Option<int>`; `min`, `max`, `minFunc`, `maxFunc` return `Option<E>` instead of panicking; `Clone` is `duplicate`; identical to Go (sorts compared on random data); 1.01x Go |
 | `sync/atomic` | done: the types are Go's (aliases through `gloss/sys`); the functions take `Ref`s and compile to the same instructions as Go's |
 | `sync` | done: the types are Go's (aliases through `gloss/sys`): they rest on the runtime; `onceFunc`, `onceValue`, `onceValues`. Gloss's concurrency API is here too (`tasks.gl`): `spawn`/`Task`, `Channel`, `select` with `onReceive`/`onSend`/`otherwise`, `after`; it imports Go's `reflect` (select's fallback) and `time` |
 | `io` | done: as Go's; the errors (`eof`, ...) are Go's values through `gloss/sys`, so Go's readers and Gloss code agree; unexported types that share an exported constructor's name are `...Impl`; embedded fields are named |
@@ -243,7 +243,7 @@ labeled `switch` that a forward `goto` breaks out of, or a labeled `for`
 that a backward one continues), `*p` (`p.get()`, `p.set(v)`),
 recover handlers that set a named result through a pointer (`defer
 errRecover(&err)` becomes `defer fn() { err = errRecover(recover(), err) }()`),
-`return &x`, locals used through their address (`Ref[T](v)`, with reads
+`return &x`, locals used through their address (`Ref<T>(v)`, with reads
 `x.get()` and writes `x.set(v)`), embedded
 fields (named, with promoted selections rewritten), and pointers to slice
 elements (an index, or `sys.elemRef(s, i)`).
