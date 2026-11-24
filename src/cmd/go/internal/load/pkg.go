@@ -1954,8 +1954,9 @@ func (p *Package) load(ld *modload.Loader, ctx context.Context, opts PackageOpts
 		}
 	}
 
-	// Gloss packages implicitly import the Gloss prelude.
-	if !opts.IgnoreImports && p.ImportPath != GlossPrelude {
+	// Gloss packages implicitly import the Gloss prelude, except the
+	// prelude and gloss/sys, which the prelude imports.
+	if !opts.IgnoreImports && p.ImportPath != GlossPrelude && p.ImportPath != "gloss/sys" && !strings.HasPrefix(p.ImportPath, "gloss/sys/") {
 		if hasGlossFiles(p.GoFiles, p.TestGoFiles) {
 			addImport(GlossPrelude, true)
 		}

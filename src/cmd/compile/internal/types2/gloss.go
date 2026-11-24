@@ -941,7 +941,7 @@ func collectionAliases() []*Alias {
 // they are visible in all files but shadowed by package declarations.
 func (check *Checker) declarePrelude() {
 	var imp *Package
-	if check.conf.GlossPrelude != "" {
+	if check.conf.GlossPrelude != "" && !GlossBelowPrelude(check.pkg.path) {
 		imp = check.importPackage(nopos, check.conf.GlossPrelude, "")
 	}
 	if imp == nil || imp.fake {
@@ -1217,4 +1217,11 @@ func glossFuncName(name string) string {
 		r-- // URLPath: the last capital starts the next word
 	}
 	return strings.ToLower(name[:r]) + name[r:]
+}
+
+// GlossBelowPrelude reports whether the package path is gloss/sys or one
+// of its subpackages, the layer between Go and Gloss that the prelude
+// itself imports: they are Gloss packages without the prelude.
+func GlossBelowPrelude(path string) bool {
+	return path == "gloss/sys" || strings.HasPrefix(path, "gloss/sys/")
 }
