@@ -54,7 +54,7 @@ func (check *Checker) isInspectCall(e syntax.Expr) bool {
 		return false
 	}
 	obj := check.lookup(n.Value)
-	for _, c := range glossGoNames(n.Value) {
+	for _, c := range glossValueNames(n.Value) {
 		if obj != nil {
 			break
 		}

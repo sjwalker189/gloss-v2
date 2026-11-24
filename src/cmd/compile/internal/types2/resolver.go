@@ -90,7 +90,7 @@ func validatedImportPath(path string) (string, error) {
 // declarePkgObj declares obj in the package scope, records its ident -> obj mapping,
 // and updates check.objMap. The object must not be a function or method.
 func (check *Checker) declarePkgObj(ident *syntax.Name, obj Object, d *declInfo) {
-	assert(ident.Value == obj.Name() || syntax.ExportedName(ident.Value) == obj.Name()) // Gloss: pub
+	assert(ident.Value == obj.Name() || syntax.ExportedName(ident.Value) == strings.TrimSuffix(obj.Name(), "_")) // Gloss: pub (see pubValueName)
 
 	// spec: "A package-scope or file-scope identifier with name init
 	// may only be declared to be a function with this (func()) signature."
@@ -365,7 +365,7 @@ func (check *Checker) collectObjects() {
 				// declare all constants
 				values := syntax.UnpackListExpr(last.Values)
 				for i, name := range s.NameList {
-					obj := NewConst(name.Pos(), pkg, pubName(s.Pub, name.Value), nil, iota)
+					obj := NewConst(name.Pos(), pkg, check.pubValueName(s.Pub, name.Value), nil, iota)
 
 					var init syntax.Expr
 					if i < len(values) {
@@ -396,7 +396,7 @@ func (check *Checker) collectObjects() {
 				// declare all variables
 				values := syntax.UnpackListExpr(s.Values)
 				for i, name := range s.NameList {
-					obj := newVar(PackageVar, name.Pos(), pkg, pubName(s.Pub, name.Value), nil)
+					obj := newVar(PackageVar, name.Pos(), pkg, check.pubValueName(s.Pub, name.Value), nil)
 					lhs[i] = obj
 
 					d := d1
@@ -423,6 +423,9 @@ func (check *Checker) collectObjects() {
 
 			case *syntax.FuncDecl:
 				name := pubName(s.Pub, s.Name.Value)
+				if s.Recv == nil {
+					name = check.pubValueName(s.Pub, s.Name.Value)
+				}
 				obj := NewFunc(s.Name.Pos(), pkg, name, nil) // signature set later
 				var tparam0 *syntax.Field
 				if len(s.TParamList) > 0 {

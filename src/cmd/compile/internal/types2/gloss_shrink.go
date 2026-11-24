@@ -260,6 +260,32 @@ func pubName(pub bool, name string) string {
 	return name
 }
 
+// pubValueName returns the name of the object a package-level Gloss
+// function, variable or constant declares: as pubName, but if that is
+// the name of a type of the package (pub fn lexer beside struct Lexer),
+// with _ after it, as Gloss tells them apart by their case and Go can't.
+// glossGoNames tries that name first.
+func (check *Checker) pubValueName(pub bool, name string) string {
+	n := pubName(pub, name)
+	if n == name {
+		return n
+	}
+	if check.glossTypeNames == nil {
+		check.glossTypeNames = make(map[string]bool)
+		for _, f := range check.files {
+			for _, d := range f.DeclList {
+				if t, ok := d.(*syntax.TypeDecl); ok {
+					check.glossTypeNames[t.Name.Value] = true
+				}
+			}
+		}
+	}
+	if check.glossTypeNames[n] {
+		n += "_"
+	}
+	return n
+}
+
 // sharedPlace reports whether e denotes a place in shared storage, of
 // which Gloss's & makes a Ref: a package-level variable, an element of a
 // slice, a field of a value that a Ref refers to, or an element or field
@@ -286,7 +312,7 @@ func (check *Checker) sharedPlace(e syntax.Expr) bool {
 			if _, obj := check.lookupScope(n.Value); obj != nil {
 				if pn, isPkg := obj.(*PkgName); isPkg {
 					// Another package's variable is shared storage.
-					names := append([]string{e.Sel.Value}, glossGoNames(e.Sel.Value)...)
+					names := append([]string{e.Sel.Value}, glossValueNames(e.Sel.Value)...)
 					for _, name := range names {
 						if v, ok := pn.imported.scope.Lookup(name).(*Var); ok && v.Exported() {
 							return true
@@ -331,7 +357,7 @@ func (check *Checker) glossImportNames(s *syntax.ImportDecl, imp *Package, pkgNa
 	}
 	for _, n := range s.Names {
 		var obj Object
-		for _, c := range append([]string{n.Value}, glossGoNames(n.Value)...) {
+		for _, c := range append([]string{n.Value}, glossValueNames(n.Value)...) {
 			if o := imp.scope.Lookup(c); o != nil && isExported(c) {
 				obj = o
 				break

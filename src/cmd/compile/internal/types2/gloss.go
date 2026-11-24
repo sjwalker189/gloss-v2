@@ -1139,6 +1139,17 @@ func glossGoNames(name string) []string {
 	return names
 }
 
+// glossValueNames is glossGoNames for a name looked up in a package's
+// scope: first the name of a pub value named like a type of its package
+// (pub fn lexer beside struct Lexer is Lexer_, see pubValueName).
+func glossValueNames(name string) []string {
+	names := glossGoNames(name)
+	if names == nil {
+		return nil
+	}
+	return append([]string{names[0] + "_"}, names...)
+}
+
 // mapShaped reports whether the Gloss object literal e looks like a map
 // literal: it has entries, all of them key: value, and no key is a bare
 // name (a bare name is a struct field: {name: v}).

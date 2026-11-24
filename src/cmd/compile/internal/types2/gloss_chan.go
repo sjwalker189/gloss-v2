@@ -134,7 +134,7 @@ func (check *Checker) syncFunc(fun syntax.Expr) *Func {
 	case *syntax.Name:
 		_, obj = check.lookupScope(f.Value)
 		if obj == nil {
-			for _, c := range glossGoNames(f.Value) {
+			for _, c := range glossValueNames(f.Value) {
 				if _, obj = check.lookupScope(c); obj != nil {
 					break
 				}
@@ -150,7 +150,7 @@ func (check *Checker) syncFunc(fun syntax.Expr) *Func {
 		if !ok || pkgName.imported.path != syncPath {
 			return nil
 		}
-		for _, c := range append([]string{f.Sel.Value}, glossGoNames(f.Sel.Value)...) {
+		for _, c := range append([]string{f.Sel.Value}, glossValueNames(f.Sel.Value)...) {
 			if obj = pkgName.imported.scope.Lookup(c); obj != nil {
 				break
 			}
@@ -217,7 +217,7 @@ func (check *Checker) useSyncFunc(fun syntax.Expr) {
 			}
 		}
 	case *syntax.Name:
-		for _, c := range glossGoNames(f.Value) {
+		for _, c := range glossValueNames(f.Value) {
 			if scope, obj := check.lookupScope(c); obj != nil {
 				if pn := check.dotImportMap[dotImportKey{scope, c}]; pn != nil {
 					check.usedPkgNames[pn] = true

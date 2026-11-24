@@ -43,7 +43,7 @@ func (check *Checker) ident(x *operand, e *syntax.Name, wantType bool) {
 	}
 	if obj == nil && check.gloss() {
 		// Gloss: names are lowerCamelCase; inspect is the prelude's Inspect.
-		for _, c := range glossGoNames(e.Value) {
+		for _, c := range glossValueNames(e.Value) {
 			if s, o := check.lookupScope(c); o != nil {
 				check.rename(e, c)
 				scope, obj = s, o
@@ -567,7 +567,7 @@ func (check *Checker) arrayLength(e syntax.Expr) int64 {
 		obj := check.lookup(name.Value)
 		if obj == nil && check.gloss() {
 			// Gloss: a pub constant is declared capitalized.
-			for _, c := range glossGoNames(name.Value) {
+			for _, c := range glossValueNames(name.Value) {
 				if obj = check.lookup(c); obj != nil {
 					break
 				}

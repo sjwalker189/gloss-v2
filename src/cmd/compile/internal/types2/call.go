@@ -924,7 +924,7 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 				if (exp == nil || !exp.Exported()) && check.gloss() {
 					// Gloss: fmt.println is Go's fmt.Println (even though
 					// fmt has an unexported println of its own).
-					for _, c := range glossGoNames(sel) {
+					for _, c := range glossValueNames(sel) {
 						if alt := pkg.scope.Lookup(c); alt != nil {
 							exp = alt
 							sel = c

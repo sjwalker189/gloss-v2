@@ -792,6 +792,12 @@ func formatSource(src []byte) ([]byte, error) { return syntax.FormatGloss(src) }
 // io.EOF.
 func glossName(o types2.Object) string {
 	name := o.Name()
+	if len(name) > 1 && strings.HasSuffix(name, "_") && 'A' <= name[0] && name[0] <= 'Z' && o.Pkg() != nil && o.Parent() == o.Pkg().Scope() {
+		// A pub value named like a type of its package: pub fn lexer
+		// beside struct Lexer is Lexer_ (types2.pubValueName).
+		name = strings.TrimSuffix(name, "_")
+		return strings.ToLower(name[:1]) + name[1:]
+	}
 	if _, ok := o.(*types2.Func); !ok {
 		return name
 	}
