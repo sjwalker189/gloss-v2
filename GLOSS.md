@@ -108,13 +108,13 @@ fn naturals() iter.Seq[int] {
 }
 
 // Tasks and channels: library types, no syntax
-import "sync" as { spawn, Channel, select, after }
-t := spawn(() => fetch(url))        // a Task[Page]; fetch runs in a new goroutine
+import "sync"
+t := sync.spawn(() => fetch(url))   // a Task[Page]; fetch runs in a new goroutine
 page := t.wait()
-ch := Channel[Page](buffer: 8)
-ev := select(                       // the first ready case; compiles to Go's select
+ch := sync.Channel[Page](buffer: 8)
+ev := sync.select(                  // the first ready case; compiles to Go's select
 	ch.onReceive(p => Event.Got(p)),          // p: Option[Page], None once closed
-	after(time.Second).onReceive(_ => Event.Timeout),
+	sync.after(time.Second).onReceive(_ => Event.Timeout),
 )
 
 // Deep copies and comparisons, generated per type
