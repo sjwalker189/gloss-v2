@@ -555,6 +555,14 @@ func (s *server) completion(path string, p position) any {
 		return items
 	}
 
+	// A pattern of a match or switch: the variants of the type expected.
+	if vs := ps.patternVariants(path, p, before, qual); vs != nil {
+		for _, v := range vs {
+			add(v.name, kindEnumMember, v.detail)
+		}
+		return items
+	}
+
 	// A name: the names in scope.
 	pos := syntax.MakePos(fileBase(ps, path), uint(p.Line+1), uint(p.Character+1))
 	if ps.pkg != nil {

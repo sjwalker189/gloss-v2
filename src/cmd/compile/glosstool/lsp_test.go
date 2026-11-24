@@ -223,3 +223,70 @@ func TestLSP(t *testing.T) {
 		}
 	})
 }
+
+const lspMatchSrc = `package main
+
+import "fmt"
+
+enum Cause {
+	NotFound
+	Gone
+}
+
+enum Error {
+	Missing
+	Wrapped(Cause, string)
+}
+
+fn request() Result<void, Error> { return Err(Missing) }
+
+fn main() {
+	match request() {
+		Ok() => fmt.println("ok"),
+		Err(Wrapped(N
+		E
+	}
+	switch request() {
+	case Er
+	}
+}
+`
+
+// TestLSPPatternCompletion checks that completion in the pattern of a
+// match or switch arm offers the variants of the type expected there.
+func TestLSPPatternCompletion(t *testing.T) {
+	if _, err := os.Stat(filepath.Join(goroot(), "bin", "gloss")); err != nil {
+		t.Skip("needs the built gloss toolchain")
+	}
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "gloss.mod"), []byte("module example.com/m\n\ngo 1.27\n"), 0o666)
+	path := filepath.Join(dir, "main.gl")
+	os.WriteFile(path, []byte(lspMatchSrc), 0o666)
+	uri := pathToURI(path)
+	c := startLSP(t)
+	c.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{"uri": uri, "languageId": "gloss", "version": 1, "text": lspMatchSrc}})
+	lines := strings.Split(lspMatchSrc, "\n")
+	for _, tc := range []struct{ needle, want, not string }{
+		{"Err(Wrapped(N", "NotFound", "Missing"}, // the first element of Wrapped, a Cause
+		{"\t\tE", "Err", "Missing"},              // an arm of the Result
+		{"case Er", "Err", "Error"},
+	} {
+		var pos map[string]any
+		for i, l := range lines {
+			if strings.HasSuffix(l, tc.needle) {
+				pos = map[string]any{"line": i, "character": len(l)}
+			}
+		}
+		res := c.call("textDocument/completion", map[string]any{"textDocument": map[string]any{"uri": uri}, "position": pos})
+		var items []struct{ Label string }
+		json.Unmarshal(res, &items)
+		var labels []string
+		for _, it := range items {
+			labels = append(labels, it.Label)
+		}
+		got := " " + strings.Join(labels, " ") + " "
+		if !strings.Contains(got, " "+tc.want+" ") || strings.Contains(got, " "+tc.not+" ") {
+			t.Errorf("completion after %q = %v, want %s and not %s", tc.needle, labels, tc.want, tc.not)
+		}
+	}
+}
