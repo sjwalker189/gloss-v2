@@ -2441,6 +2441,13 @@ func (r *reader) expr() (res ir.Node) {
 		if r.Bool() { // needs deref
 			x = Implicit(Deref(pos, x.Type().Elem(), x))
 		} else if r.Bool() { // needs addr
+			if !ir.IsAddressable(x) && x.Op() != ir.OCOMPLIT && x.Op() != ir.OSTRUCTLIT {
+				// Gloss: a mut fn called on a value that isn't a
+				// variable gets the address of a copy.
+				var init ir.Nodes
+				tmp := r.tempCopy(pos, x, &init)
+				return ir.InitExpr(init, Implicit(Addr(pos, tmp)))
+			}
 			x = Implicit(Addr(pos, x))
 		}
 		return x

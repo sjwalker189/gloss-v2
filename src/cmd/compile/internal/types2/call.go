@@ -1088,6 +1088,16 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 		// Gloss: ch.send, ch.receive or ch.close of a channel
 		return
 	}
+	if obj == nil && indirect && check.gloss() && x.mode() == value && check.calling != nil && check.calling.Fun == e {
+		// Gloss: a mut fn with a result can be called on a value that
+		// isn't a variable, a copy of it: new().set("a").set("b").
+		// One without a result would change only the copy.
+		if m, i, ind := lookupFieldOrMethod(x.typ(), true, check.pkg, sel, false); m != nil {
+			if f, ok := m.(*Func); ok && f.Signature().Results().Len() > 0 {
+				obj, index, indirect = m, i, ind
+			}
+		}
+	}
 	if obj == nil {
 		// Don't report another error if the underlying type was invalid (go.dev/issue/49541).
 		if !isValid(x.typ().Underlying()) {
@@ -1104,7 +1114,13 @@ func (check *Checker) selector(x *operand, e *syntax.SelectorExpr, wantType bool
 			if x.mode() == typexpr {
 				check.errorf(e.Sel, InvalidMethodExpr, "invalid method expression %s.%s (needs pointer receiver (*%s).%s)", x.typ(), sel, x.typ(), sel)
 			} else {
-				check.errorf(e.Sel, InvalidMethodExpr, "cannot call pointer method %s on %s", sel, x.typ())
+				if check.gloss() && check.calling != nil && check.calling.Fun == e {
+					check.errorf(e.Sel, InvalidMethodExpr, "cannot call mut fn %s on a temporary %s: it has no result, so its change would be lost (assign the value to a variable first)", sel, x.typ())
+				} else if check.gloss() {
+					check.errorf(e.Sel, InvalidMethodExpr, "cannot use mut fn %s of a temporary %s without calling it (assign the value to a variable first)", sel, x.typ())
+				} else {
+					check.errorf(e.Sel, InvalidMethodExpr, "cannot call pointer method %s on %s", sel, x.typ())
+				}
 			}
 			goto Error
 		}
