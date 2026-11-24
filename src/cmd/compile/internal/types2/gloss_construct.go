@@ -393,7 +393,10 @@ func (check *Checker) inferredConversion(x *operand, call *syntax.CallExpr) expr
 // those with default values (of the function fn, if known). It
 // reports whether the arguments were valid.
 func (check *Checker) labeledArgs(call *syntax.CallExpr, sig *Signature, fn *Func) bool {
-	params := sig.params.vars
+	var params []*Var
+	if sig.params != nil { // nil for a function without parameters
+		params = sig.params.vars
+	}
 	n := len(params)
 	if sig.variadic {
 		n--
