@@ -1412,7 +1412,8 @@ func (p *parser) operand(keep_parens bool) Expr {
 		p.next()
 		p.xnest++
 		if p.gloss && p.tok == _Rparen {
-			// Gloss: () is the empty tuple.
+			// Gloss: there is no empty tuple; the unit value is void().
+			p.syntaxErrorAt(pos, "there is no empty tuple (): the unit value is void()")
 			t := new(TupleExpr)
 			t.pos = pos
 			t.Rparen = p.pos()
@@ -1941,6 +1942,9 @@ func (p *parser) typeOrNil1() Expr {
 		depth := p.typeDepth
 		p.typeDepth = 0 // unions are allowed in parentheses
 		if p.gloss && (p.tok == _Rparen || p.tok != _Rparen && p.tupleTypeAhead()) {
+			if p.tok == _Rparen {
+				p.syntaxErrorAt(pos, "there is no empty tuple type (): the unit type is void")
+			}
 			t := p.tupleType(pos)
 			p.typeDepth = depth
 			return t

@@ -71,6 +71,10 @@ var basicAliases = [...]*Basic{
 	{Rune, IsInteger, "rune"},
 }
 
+// universeVoid is the Gloss unit type void, an alias of struct{}. It is
+// not in the universe scope.
+var universeVoid *TypeName
+
 func defPredeclaredTypes() {
 	for _, t := range Typ {
 		def(NewTypeName(nopos, nil, t.name, t))
@@ -105,6 +109,13 @@ func defPredeclaredTypes() {
 		obj := NewTypeName(nopos, nil, "any", nil)
 		NewAlias(obj, &emptyInterface)
 		def(obj)
+	}
+
+	// Gloss: type void = struct{}, which Gloss code sees as a predeclared
+	// type (see Checker.ident) and Go code does not.
+	{
+		universeVoid = NewTypeName(nopos, nil, "void", nil)
+		NewAlias(universeVoid, NewStruct(nil, nil))
 	}
 
 	// type comparable interface{} // marked as comparable

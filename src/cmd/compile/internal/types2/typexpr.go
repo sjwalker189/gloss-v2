@@ -41,6 +41,10 @@ func (check *Checker) ident(x *operand, e *syntax.Name, wantType bool) {
 				scope, obj = check.prelude.scope, fn
 			}
 		}
+		if obj == nil && e.Value == "void" {
+			// Gloss: void is the unit type, struct{}.
+			scope, obj = Universe, universeVoid
+		}
 		if obj == nil && (e.Value == "clone" || e.Value == "matches") && check.prelude != nil {
 			// Gloss: clone x and matches(a, b) call the prelude's
 			// Gloss_clone and Gloss_cmp.

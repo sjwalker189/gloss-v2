@@ -68,7 +68,7 @@ func TestGlossExprs(t *testing.T) {
 		// tuples
 		{`(1, "a")`, `(1, "a")`},
 		{`(x,)`, `(x,)`},
-		{`()`, `()`},
+		{`void()`, `void()`},
 		{`(a, (b, c))`, `(a, (b, c))`},
 		{`t.0`, `t.0`},
 		{`t.1.0`, `t.1.0`},
@@ -555,5 +555,23 @@ fn keys<K comparable, V any>(m map<K, V>) List<K> {
 		if err == nil || !strings.Contains(err.Error(), "in <>") {
 			t.Errorf("%s: got %v, want an error about <>", src, err)
 		}
+	}
+}
+
+// TestGlossNoEmptyTuple checks that () is an error, as a value and as a
+// type: the unit type is void.
+func TestGlossNoEmptyTuple(t *testing.T) {
+	for _, src := range []string{
+		"package p; var x = ()",
+		"package p; fn f() Result<(), error> {}",
+		"package p; var t Task<()>",
+	} {
+		_, err := parseGloss(t, src)
+		if err == nil || !strings.Contains(err.Error(), "void") {
+			t.Errorf("%s: got %v, want an error about void", src, err)
+		}
+	}
+	if _, err := parseGloss(t, "package p; fn f() Result<void, error> { return Ok() }; var u = void()"); err != nil {
+		t.Errorf("void: %v", err)
 	}
 }

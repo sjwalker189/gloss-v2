@@ -441,6 +441,9 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 	}
 
 	// evaluate arguments
+	if check.gloss() && len(call.ArgList) == 0 {
+		check.voidArg(call, sig, hint)
+	}
 	args, atargs := check.genericExprList(call.ArgList)
 	if check.gloss() && !hasLabels(call.ArgList) {
 		args = check.fillDefaults(call, sig, args)

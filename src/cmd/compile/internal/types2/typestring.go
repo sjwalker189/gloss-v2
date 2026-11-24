@@ -162,6 +162,10 @@ func (w *typeWriter) typ(typ Type) {
 			}
 			break
 		}
+		if len(t.fields) == 0 && GlossSyntax && w.ctxt == nil {
+			w.string("void") // Gloss: the unit type
+			break
+		}
 		if isEnumStruct(t) {
 			// Gloss enum type
 			w.string("enum{")

@@ -580,6 +580,10 @@ func (check *Checker) variantCall(x *operand, call *syntax.CallExpr, ref variant
 		x.expr = call
 		return statement
 	}
+	if len(call.ArgList) == 0 && len(params) == 1 && isVoid(params[0].typ) {
+		// Gloss: Ok() is Ok(void()) when the payload is void.
+		call.ArgList = []syntax.Expr{voidValue(call.Pos())}
+	}
 	args, atargs := check.genericExprList(call.ArgList)
 	sig = check.arguments(call, sig, nil, nil, args, atargs)
 	x.expr = call
@@ -682,3 +686,46 @@ func enumTagField(s *Struct) *Var { return s.fields[len(s.fields)-1] }
 
 // EnumTagIndex returns the index of the tag field of the enum struct s.
 func EnumTagIndex(s *Struct) int { return len(s.fields) - 1 }
+
+// isVoid reports whether t is the unit type void, struct{}.
+func isVoid(t Type) bool {
+	s, _ := Unalias(t).(*Struct)
+	return s != nil && len(s.fields) == 0
+}
+
+// voidValue returns the expression void() at pos.
+func voidValue(pos syntax.Pos) syntax.Expr {
+	fun := syntax.NewName(pos, "void")
+	call := new(syntax.CallExpr)
+	call.SetPos(pos)
+	call.Fun = fun
+	return call
+}
+
+// voidArg supplies the argument void() to the call f(), without
+// arguments, of a function whose one parameter is void, so that Ok() is
+// Ok(void()). If the parameter's type is a type parameter that only the
+// result's expected type hint determines, as for the prelude's
+// Ok<T, E>(v T) Result<T, E> in a function returning Result<void, E>,
+// the hint decides.
+func (check *Checker) voidArg(call *syntax.CallExpr, sig *Signature, hint Type) {
+	if sig.params.Len() != 1 || sig.variadic {
+		return
+	}
+	pt := sig.params.At(0).typ
+	if tp, _ := pt.(*TypeParam); tp != nil && sig.results.Len() == 1 && hint != nil {
+		res, _ := Unalias(sig.results.At(0).typ).(*Named)
+		h, _ := Unalias(hint).(*Named)
+		if res == nil || h == nil || res.Origin() != h.Origin() || res.TypeArgs().Len() != h.TypeArgs().Len() {
+			return
+		}
+		for i, a := range res.TypeArgs().list() {
+			if a == tp {
+				pt = h.TypeArgs().At(i)
+			}
+		}
+	}
+	if isVoid(pt) {
+		call.ArgList = []syntax.Expr{voidValue(call.Pos())}
+	}
+}
