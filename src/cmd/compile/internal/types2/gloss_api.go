@@ -52,15 +52,15 @@ func IsGlossEnum(t Type) (variants []string, ok bool) {
 }
 
 // IsGlossStaticMethod reports whether f is a method of the Gloss prelude
-// that is called statically only: every method of the collection types
-// Slice, Map and Seq, and every method but String of Option and Result.
-// Like generic methods, these methods are not in their types' run-time
-// method sets and do not satisfy interfaces; the compiler instantiates
-// each one only where it is called, so that a program using Option[T]
-// or calling a slice method doesn't compile every prelude method for
-// every element type.
+// or library that is called statically only: every method of the
+// collection types List, Map and Seq, every method but String of Option
+// and Result, and every method of sync's Channel and Task. Like generic
+// methods, these methods are not in their types' run-time method sets
+// and do not satisfy interfaces; the compiler instantiates each one only
+// where it is called, so that a program using Option[T] or a Channel[T]
+// doesn't compile every method of the type for every element type.
 func IsGlossStaticMethod(f *Func) bool {
-	if f == nil || f.pkg == nil || f.pkg.path != "gloss/core" {
+	if f == nil || f.pkg == nil || f.pkg.path != "gloss/core" && f.pkg.path != "gloss/std/sync" {
 		return false
 	}
 	sig, _ := f.typ.(*Signature)
@@ -70,6 +70,13 @@ func IsGlossStaticMethod(f *Func) bool {
 	rt, _ := deref(sig.recv.typ)
 	named, _ := Unalias(rt).(*Named)
 	if named == nil {
+		return false
+	}
+	if f.pkg.path == "gloss/std/sync" {
+		switch named.Origin().obj.name {
+		case "Channel", "Task":
+			return true
+		}
 		return false
 	}
 	switch named.Origin().obj.name {
