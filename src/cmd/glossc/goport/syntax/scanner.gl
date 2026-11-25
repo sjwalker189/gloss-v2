@@ -1,0 +1,1024 @@
+// Copyright 2016 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// This file implements scanner, a lexical tokenizer for
+// Go source. After initialization, consecutive calls of
+// next advance the scanner one token at a time.
+//
+// This file, source.go, tokens.go, and token_string.go are self-contained
+// (`go tool compile scanner.go source.go tokens.go token_string.go` compiles)
+// and thus could be made into their own package.
+
+package syntax
+
+import (
+	"fmt"
+	"io"
+	"unicode"
+	"unicode/utf8"
+)
+
+// The mode flags below control which comments are reported
+// by calling the error handler. If no flag is set, comments
+// are ignored.
+const (
+	comments uint = 1 // call handler for all comments
+	directives uint = 2                   // call handler for directives only
+	glossTokens_ uint = 4                  // scan Gloss-only tokens such as =>
+)
+
+struct Scanner {
+	source Source
+	mode   uint
+	nlsemi bool // if set '\n' and EOF translate to ';'
+
+	// current token, valid after calling next()
+	line, col uint
+	blank     bool // line is blank up to col
+	tok       TokenImpl
+	lit       string   // valid if tok is _Name, _Literal, or _Semi ("semicolon", "newline", or "EOF"); may be malformed if bad is true
+	bad       bool     // valid if tok is _Literal, true if a syntax error occurred, lit may be malformed
+	kind      LitKind  // valid if tok is _Literal
+	op        Operator // valid if tok is _Operator, _Star, _AssignOp, or _IncOp
+	prec      int      // valid if tok is _Operator, _Star, _AssignOp, or _IncOp
+
+	// Gloss: for each template literal whose ${ expression is being
+	// scanned, the number of unclosed { in that expression.
+	tmpl []int
+
+	mut fn pos() (uint, uint) { return self.source.pos() }
+
+	mut fn error(a0 string) { self.source.error(a0) }
+
+	mut fn start() { self.source.start() }
+
+	mut fn stop() { self.source.stop() }
+
+	mut fn segment() []byte { return self.source.segment() }
+
+	mut fn rewind() { self.source.rewind() }
+
+	mut fn nextch() { self.source.nextch() }
+
+	mut fn fill() { self.source.fill() }
+
+	mut fn init(src io.Reader, errh fn(line, col uint, msg string), mode uint) {
+		self.source.init(src, errh)
+		self.mode = mode
+		self.nlsemi = false
+	}
+
+	// errorf reports an error at the most recently read character position.
+	mut fn errorf(format string, args ...any) {
+		self.source.error(fmt.sprintf(format, args...))
+	}
+
+	// errorAtf reports an error at a byte column offset relative to the current token start.
+	mut fn errorAtf(offset int, format string, args ...any) {
+		self.source.errh(self.line, self.col+uint(offset), fmt.sprintf(format, args...))
+	}
+
+	// setLit sets the scanner state for a recognized _Literal token.
+	mut fn setLit(kind LitKind, ok bool) {
+		self.nlsemi = true
+		self.tok = _Literal
+		self.lit = string(self.source.segment())
+		self.bad = !ok
+		self.kind = kind
+	}
+
+	// next advances the scanner by reading the next token.
+	//
+	// If a read, source encoding, or lexical error occurs, next calls
+	// the installed error handler with the respective error position
+	// and message. The error message is guaranteed to be non-empty and
+	// never starts with a '/'. The error handler must exist.
+	//
+	// If the scanner mode includes the comments flag and a comment
+	// (including comments containing directives) is encountered, the
+	// error handler is also called with each comment position and text
+	// (including opening /* or // and closing */, but without a newline
+	// at the end of line comments). Comment text always starts with a /
+	// which can be used to distinguish these handler calls from errors.
+	//
+	// If the scanner mode includes the directives (but not the comments)
+	// flag, only comments containing a //line, /*line, or //go: directive
+	// are reported, in the same way as regular comments.
+	mut fn next() {
+		nlsemi := self.nlsemi
+		self.nlsemi = false
+
+	assignop:
+		switch {
+		default:
+		redo:
+			for {
+				// skip white space
+				self.source.stop()
+				startLine, startCol := self.source.pos()
+				for self.source.ch == ' ' || self.source.ch == '\t' || self.source.ch == '\n' && !nlsemi || self.source.ch == '\r' {
+					self.source.nextch()
+				}
+
+				// token start
+				self.line, self.col = self.source.pos()
+				self.blank = self.line > startLine || startCol == colbase
+				self.source.start()
+				if isLetter(self.source.ch) || self.source.ch >= utf8.runeSelf && self.atIdentChar(true) {
+					self.source.nextch()
+					self.ident()
+					return
+				}
+
+				switch self.source.ch {
+				case -1:
+					if nlsemi {
+						self.lit = "EOF"
+						self.tok = _Semi
+						break
+					}
+					self.tok = _EOF
+
+				case '\n':
+					self.source.nextch()
+					self.lit = "newline"
+					self.tok = _Semi
+
+				case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+					self.number(false)
+
+				case '"':
+					self.stdString()
+
+				case '`':
+					self.rawString()
+					if self.mode&glossTokens_ != 0 && self.kind == templateHeadLit {
+						self.tmpl = append(self.tmpl, 0)
+						self.nlsemi = false
+					}
+
+				case '\'':
+					self.rune()
+
+				case '(':
+					self.source.nextch()
+					self.tok = _Lparen
+
+				case '[':
+					self.source.nextch()
+					self.tok = _Lbrack
+
+				case '{':
+					self.source.nextch()
+					self.tok = _Lbrace
+					if n := len(self.tmpl); n > 0 {
+						self.tmpl[n-1]++
+					}
+
+				case ',':
+					self.source.nextch()
+					self.tok = _Comma
+
+				case ';':
+					self.source.nextch()
+					self.lit = "semicolon"
+					self.tok = _Semi
+
+				case ')':
+					self.source.nextch()
+					self.nlsemi = true
+					self.tok = _Rparen
+
+				case ']':
+					self.source.nextch()
+					self.nlsemi = true
+					self.tok = _Rbrack
+
+				case '}':
+					if n := len(self.tmpl); n > 0 && self.tmpl[n-1] == 0 {
+						// Gloss: the end of a ${ expression of a template literal.
+						self.tmpl = self.tmpl[:n-1]
+						self.templateText(templateMiddleLit, templateTailLit)
+						if self.kind == templateMiddleLit {
+							self.tmpl = append(self.tmpl, 0)
+							self.nlsemi = false
+						}
+						break
+					}
+					if n := len(self.tmpl); n > 0 {
+						self.tmpl[n-1]--
+					}
+					self.source.nextch()
+					self.nlsemi = true
+					self.tok = _Rbrace
+
+				case '?':
+					if self.mode&glossTokens_ == 0 {
+						self.errorf("invalid character %#U", self.source.ch)
+						self.source.nextch()
+						continue redo
+					}
+					self.source.nextch()
+					switch self.source.ch {
+					case '?':
+						// x ?? y
+						self.source.nextch()
+						self.op, self.prec = coalesce, precOrOr
+						self.tok = _Operator
+						return
+					case '.':
+						// x?.f: the . isn't the start of a number (x?.0 is the
+						// chained tuple index, scanned as ?. and 0).
+						self.source.nextch()
+						self.tok = _QDot
+						return
+					}
+					self.nlsemi = true
+					self.tok = _Question
+
+				case ':':
+					self.source.nextch()
+					if self.source.ch == '=' {
+						self.source.nextch()
+						self.tok = _Define
+						break
+					}
+					self.tok = _Colon
+
+				case '.':
+					self.source.nextch()
+					if isDecimal(self.source.ch) {
+						self.number(true)
+						break
+					}
+					if self.source.ch == '.' {
+						self.source.nextch()
+						if self.source.ch == '.' {
+							self.source.nextch()
+							self.tok = _DotDotDot
+							break
+						}
+						self.source.rewind() // now s.ch holds 1st '.'
+						self.source.nextch() // consume 1st '.' again
+					}
+					self.tok = _Dot
+
+				case '+':
+					self.source.nextch()
+					self.op, self.prec = add, precAdd
+					if self.source.ch != '+' {
+						break assignop
+					}
+					self.source.nextch()
+					self.nlsemi = true
+					self.tok = _IncOp
+
+				case '-':
+					self.source.nextch()
+					self.op, self.prec = sub, precAdd
+					if self.source.ch != '-' {
+						break assignop
+					}
+					self.source.nextch()
+					self.nlsemi = true
+					self.tok = _IncOp
+
+				case '*':
+					self.source.nextch()
+					self.op, self.prec = mul, precMul
+					// don't goto assignop - want _Star token
+					if self.source.ch == '=' {
+						self.source.nextch()
+						self.tok = _AssignOp
+						break
+					}
+					self.tok = _Star
+
+				case '/':
+					self.source.nextch()
+					if self.source.ch == '/' {
+						self.source.nextch()
+						self.lineComment()
+						continue redo
+					}
+					if self.source.ch == '*' {
+						self.source.nextch()
+						self.fullComment()
+						if line, _ := self.source.pos(); line > self.line && nlsemi {
+							// A multi-line comment acts like a newline;
+							// it translates to a ';' if nlsemi is set.
+							self.lit = "newline"
+							self.tok = _Semi
+							break
+						}
+						continue redo
+					}
+					self.op, self.prec = div, precMul
+					break assignop
+
+				case '%':
+					self.source.nextch()
+					self.op, self.prec = rem, precMul
+					break assignop
+
+				case '&':
+					self.source.nextch()
+					if self.source.ch == '&' {
+						self.source.nextch()
+						self.op, self.prec = andAnd, precAndAnd
+						self.tok = _Operator
+						break
+					}
+					self.op, self.prec = and, precMul
+					if self.source.ch == '^' {
+						self.source.nextch()
+						self.op = andNot
+					}
+					break assignop
+
+				case '|':
+					self.source.nextch()
+					if self.source.ch == '|' {
+						self.source.nextch()
+						self.op, self.prec = orOr, precOrOr
+						self.tok = _Operator
+						break
+					}
+					if self.source.ch == '>' {
+						// Gloss: x |> f
+						self.source.nextch()
+						self.op, self.prec = pipe, precPipe
+						self.tok = _Operator
+						break
+					}
+					self.op, self.prec = or, precAdd
+					break assignop
+
+				case '^':
+					self.source.nextch()
+					self.op, self.prec = xor, precAdd
+					break assignop
+
+				case '<':
+					self.source.nextch()
+					if self.source.ch == '=' {
+						self.source.nextch()
+						self.op, self.prec = leq, precCmp
+						self.tok = _Operator
+						break
+					}
+					if self.source.ch == '<' {
+						self.source.nextch()
+						self.op, self.prec = shl, precMul
+						break assignop
+					}
+					if self.source.ch == '-' {
+						self.source.nextch()
+						self.tok = _Arrow
+						break
+					}
+					self.op, self.prec = lss, precCmp
+					self.tok = _Operator
+
+				case '>':
+					self.source.nextch()
+					if self.source.ch == '=' {
+						self.source.nextch()
+						self.op, self.prec = geq, precCmp
+						self.tok = _Operator
+						break
+					}
+					if self.source.ch == '>' {
+						self.source.nextch()
+						self.op, self.prec = shr, precMul
+						break assignop
+					}
+					self.op, self.prec = gtr, precCmp
+					self.tok = _Operator
+
+				case '=':
+					self.source.nextch()
+					if self.source.ch == '=' {
+						self.source.nextch()
+						self.op, self.prec = eql, precCmp
+						self.tok = _Operator
+						break
+					}
+					if self.source.ch == '>' && self.mode&glossTokens_ != 0 {
+						self.source.nextch()
+						self.tok = _FatArrow
+						break
+					}
+					self.tok = _Assign
+
+				case '!':
+					self.source.nextch()
+					if self.source.ch == '=' {
+						self.source.nextch()
+						self.op, self.prec = neq, precCmp
+						self.tok = _Operator
+						break
+					}
+					self.op, self.prec = not, 0
+					self.tok = _Operator
+
+				case '~':
+					self.source.nextch()
+					self.op, self.prec = tilde, 0
+					self.tok = _Operator
+
+				default:
+					self.errorf("invalid character %#U", self.source.ch)
+					self.source.nextch()
+					continue redo
+				}
+				break
+			}
+
+			return
+		}
+
+		if self.source.ch == '=' {
+			self.source.nextch()
+			self.tok = _AssignOp
+			return
+		}
+		self.tok = _Operator
+	}
+
+	mut fn ident() {
+		// accelerate common case (7bit ASCII)
+		for isLetter(self.source.ch) || isDecimal(self.source.ch) {
+			self.source.nextch()
+		}
+
+		// general case
+		if self.source.ch >= utf8.runeSelf {
+			for self.atIdentChar(false) {
+				self.source.nextch()
+			}
+		}
+
+		// possibly a keyword
+		lit := self.source.segment()
+		if self.mode&glossTokens_ != 0 {
+			if self.tok == _Dot || self.tok == _QDot {
+				// Gloss: after a '.' (or '?.'), every word is a name, so keywords
+				// can name methods and fields: xs.map, errors.is, wg.go.
+				self.nlsemi = true
+				self.lit = string(lit)
+				self.tok = _Name
+				return
+			}
+			if string(lit) == "fn" {
+				// Gloss declares functions with fn.
+				self.tok = _Func
+				return
+			}
+			if string(lit) == "func" {
+				self.errorAtf(0, "Gloss declares functions with fn, not func")
+			}
+		}
+		if len(lit) >= 2 {
+			if tok := keywordMap[hash(lit)]; tok != 0 && tokStrFast(tok) == string(lit) {
+				self.nlsemi = contains(1<<_Break|1<<_Continue|1<<_Fallthrough|1<<_Return, tok)
+				self.tok = tok
+				return
+			}
+		}
+
+		self.nlsemi = true
+		self.lit = string(lit)
+		self.tok = _Name
+	}
+
+	mut fn atIdentChar(first bool) bool {
+		switch {
+		case unicode.isLetter(self.source.ch) || self.source.ch == '_':
+			// ok
+		case unicode.isDigit(self.source.ch):
+			if first {
+				self.errorf("identifier cannot begin with digit %#U", self.source.ch)
+			}
+		case self.source.ch >= utf8.runeSelf:
+			self.errorf("invalid character %#U in identifier", self.source.ch)
+		default:
+			return false
+		}
+		return true
+	}
+
+	// digits accepts the sequence { digit | '_' }.
+	// If base <= 10, digits accepts any decimal digit but records
+	// the index (relative to the literal start) of a digit >= base
+	// in *invalid, if *invalid < 0.
+	// digits returns a bitset describing whether the sequence contained
+	// digits (bit 0 is set), or separators '_' (bit 1 is set).
+	mut fn digits(base int, invalid *int) (digsep int) {
+		if base <= 10 {
+			max := rune('0' + base)
+			for isDecimal(self.source.ch) || self.source.ch == '_' {
+				ds := 1
+				if self.source.ch == '_' {
+					ds = 2
+				} else if self.source.ch >= max && *invalid < 0 {
+					_, col := self.source.pos()
+					*invalid = int(col - self.col) // record invalid rune index
+				}
+				digsep |= ds
+				self.source.nextch()
+			}
+		} else {
+			for isHex(self.source.ch) || self.source.ch == '_' {
+				ds := 1
+				if self.source.ch == '_' {
+					ds = 2
+				}
+				digsep |= ds
+				self.source.nextch()
+			}
+		}
+		return
+	}
+
+	mut fn number(seenPoint bool) {
+		seenPoint_ := seenPoint
+		ok := true
+		kind := intLit
+		base := 10        // number base
+		prefix := rune(0) // one of 0 (decimal), '0' (0-octal), 'x', 'o', or 'b'
+		digsep := 0       // bit 0: digit present, bit 1: '_' present
+		invalid := &int(-1)     // index of invalid digit in literal, or < 0
+
+		// integer part
+		if !seenPoint_ {
+			if self.source.ch == '0' {
+				self.source.nextch()
+				switch lower(self.source.ch) {
+				case 'x':
+					self.source.nextch()
+					base, prefix = 16, 'x'
+				case 'o':
+					self.source.nextch()
+					base, prefix = 8, 'o'
+				case 'b':
+					self.source.nextch()
+					base, prefix = 2, 'b'
+				default:
+					base, prefix = 8, '0'
+					digsep = 1 // leading 0
+				}
+			}
+			digsep |= self.digits(base, invalid)
+			if self.source.ch == '.' {
+				if prefix == 'o' || prefix == 'b' {
+					self.errorf("invalid radix point in %s literal", baseName(base))
+					ok = false
+				}
+				self.source.nextch()
+				seenPoint_ = true
+			}
+		}
+
+		// fractional part
+		if seenPoint_ {
+			kind = floatLit
+			digsep |= self.digits(base, invalid)
+		}
+
+		if digsep&1 == 0 && ok {
+			self.errorf("%s literal has no digits", baseName(base))
+			ok = false
+		}
+
+		// exponent
+		if e := lower(self.source.ch); e == 'e' || e == 'p' {
+			if ok {
+				switch {
+				case e == 'e' && prefix != 0 && prefix != '0':
+					self.errorf("%q exponent requires decimal mantissa", self.source.ch)
+					ok = false
+				case e == 'p' && prefix != 'x':
+					self.errorf("%q exponent requires hexadecimal mantissa", self.source.ch)
+					ok = false
+				}
+			}
+			self.source.nextch()
+			kind = floatLit
+			if self.source.ch == '+' || self.source.ch == '-' {
+				self.source.nextch()
+			}
+			digsep = self.digits(10, nil) | digsep&2 // don't lose sep bit
+			if digsep&1 == 0 && ok {
+				self.errorf("exponent has no digits")
+				ok = false
+			}
+		} else if prefix == 'x' && kind == floatLit && ok {
+			self.errorf("hexadecimal mantissa requires a 'p' exponent")
+			ok = false
+		}
+
+		// suffix 'i'
+		if self.source.ch == 'i' {
+			kind = imagLit
+			self.source.nextch()
+		}
+
+		self.setLit(kind, ok) // do this now so we can use s.lit below
+
+		if kind == intLit && *invalid >= 0 && ok {
+			self.errorAtf(*invalid, "invalid digit %q in %s literal", self.lit[(*invalid)], baseName(base))
+			ok = false
+		}
+
+		if digsep&2 != 0 && ok {
+			if i := invalidSep(self.lit); i >= 0 {
+				self.errorAtf(i, "'_' must separate successive digits")
+				ok = false
+			}
+		}
+
+		self.bad = !ok // correct s.bad
+	}
+
+	mut fn rune() {
+		ok := true
+		self.source.nextch()
+
+		n := 0
+		for ; ; n++ {
+			if self.source.ch == '\'' {
+				if ok {
+					if n == 0 {
+						self.errorf("empty rune literal or unescaped '")
+						ok = false
+					} else if n != 1 {
+						self.errorAtf(0, "more than one character in rune literal")
+						ok = false
+					}
+				}
+				self.source.nextch()
+				break
+			}
+			if self.source.ch == '\\' {
+				self.source.nextch()
+				if !self.escape('\'') {
+					ok = false
+				}
+				continue
+			}
+			if self.source.ch == '\n' {
+				if ok {
+					self.errorf("newline in rune literal")
+					ok = false
+				}
+				break
+			}
+			if self.source.ch < 0 {
+				if ok {
+					self.errorAtf(0, "rune literal not terminated")
+					ok = false
+				}
+				break
+			}
+			self.source.nextch()
+		}
+
+		self.setLit(runeLit, ok)
+	}
+
+	mut fn stdString() {
+		ok := true
+		self.source.nextch()
+
+		for {
+			if self.source.ch == '"' {
+				self.source.nextch()
+				break
+			}
+			if self.source.ch == '\\' {
+				self.source.nextch()
+				if !self.escape('"') {
+					ok = false
+				}
+				continue
+			}
+			if self.source.ch == '\n' {
+				self.errorf("newline in string")
+				ok = false
+				break
+			}
+			if self.source.ch < 0 {
+				self.errorAtf(0, "string not terminated")
+				ok = false
+				break
+			}
+			self.source.nextch()
+		}
+
+		self.setLit(stringLit, ok)
+	}
+
+	mut fn rawString() {
+		if self.mode&glossTokens_ != 0 {
+			// Gloss: a raw string with ${ is a template literal.
+			self.templateText(templateHeadLit, stringLit)
+			return
+		}
+		ok := true
+		self.source.nextch()
+
+		for {
+			if self.source.ch == '`' {
+				self.source.nextch()
+				break
+			}
+			if self.source.ch < 0 {
+				self.errorAtf(0, "string not terminated")
+				ok = false
+				break
+			}
+			self.source.nextch()
+		}
+		// We leave CRs in the string since they are part of the
+		// literal (even though they are not part of the literal
+		// value).
+
+		self.setLit(stringLit, ok)
+	}
+
+	// templateText scans the text of a template literal from the current
+	// ` or } up to and including the next ${ (a literal of kind open) or the
+	// closing ` (kind closed). \${ stands for ${.
+	mut fn templateText(open, closed LitKind) {
+		ok := true
+		self.source.nextch()
+		for {
+			switch self.source.ch {
+			case '`':
+				self.source.nextch()
+				self.setLit(closed, ok)
+				return
+			case '\\':
+				self.source.nextch()
+				if self.source.ch == '$' {
+					self.source.nextch()
+				}
+				continue
+			case '$':
+				self.source.nextch()
+				if self.source.ch == '{' {
+					self.source.nextch()
+					self.setLit(open, ok)
+					return
+				}
+				continue
+			case -1:
+				self.errorAtf(0, "string not terminated")
+				self.setLit(closed, false)
+				return
+			}
+			self.source.nextch()
+		}
+	}
+
+	mut fn comment(text string) {
+		self.errorAtf(0, "%s", text)
+	}
+
+	mut fn skipLine() {
+		// don't consume '\n' - needed for nlsemi logic
+		for self.source.ch >= 0 && self.source.ch != '\n' {
+			self.source.nextch()
+		}
+	}
+
+	mut fn lineComment() {
+		// opening has already been consumed
+
+		if self.mode&comments != 0 {
+			self.skipLine()
+			self.comment(string(self.source.segment()))
+			return
+		}
+
+		// are we saving directives? or is this definitely not a directive?
+		if self.mode&directives == 0 || (self.source.ch != 'g' && self.source.ch != 'l') {
+			self.source.stop()
+			self.skipLine()
+			return
+		}
+
+		// recognize go: or line directives
+		prefix := "go:"
+		if self.source.ch == 'l' {
+			prefix = "line "
+		}
+		for _, m := range prefix {
+			if self.source.ch != m {
+				self.source.stop()
+				self.skipLine()
+				return
+			}
+			self.source.nextch()
+		}
+
+		// directive text
+		self.skipLine()
+		self.comment(string(self.source.segment()))
+	}
+
+	mut fn skipComment() bool {
+		for self.source.ch >= 0 {
+			for self.source.ch == '*' {
+				self.source.nextch()
+				if self.source.ch == '/' {
+					self.source.nextch()
+					return true
+				}
+			}
+			self.source.nextch()
+		}
+		self.errorAtf(0, "comment not terminated")
+		return false
+	}
+
+	mut fn fullComment() {
+		/* opening has already been consumed */
+
+		if self.mode&comments != 0 {
+			if self.skipComment() {
+				self.comment(string(self.source.segment()))
+			}
+			return
+		}
+
+		if self.mode&directives == 0 || self.source.ch != 'l' {
+			self.source.stop()
+			self.skipComment()
+			return
+		}
+
+		// recognize line directive
+		const prefix = "line "
+		for _, m := range prefix {
+			if self.source.ch != m {
+				self.source.stop()
+				self.skipComment()
+				return
+			}
+			self.source.nextch()
+		}
+
+		// directive text
+		if self.skipComment() {
+			self.comment(string(self.source.segment()))
+		}
+	}
+
+	mut fn escape(quote rune) bool {
+		var n int
+		var base, max u32
+
+		switch self.source.ch {
+		case quote, 'a', 'b', 'f', 'n', 'r', 't', 'v', '\\':
+			self.source.nextch()
+			return true
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			n, base, max = 3, 8, 255
+		case 'x':
+			self.source.nextch()
+			n, base, max = 2, 16, 255
+		case 'u':
+			self.source.nextch()
+			n, base, max = 4, 16, unicode.maxRune
+		case 'U':
+			self.source.nextch()
+			n, base, max = 8, 16, unicode.maxRune
+		default:
+			if self.source.ch < 0 {
+				return true // complain in caller about EOF
+			}
+			self.errorf("unknown escape")
+			return false
+		}
+
+		var x u32
+		for i := n; i > 0; i-- {
+			if self.source.ch < 0 {
+				return true // complain in caller about EOF
+			}
+			d := base
+			if isDecimal(self.source.ch) {
+				d = u32(self.source.ch) - '0'
+			} else if 'a' <= lower(self.source.ch) && lower(self.source.ch) <= 'f' {
+				d = u32(lower(self.source.ch)) - 'a' + 10
+			}
+			if d >= base {
+				self.errorf("invalid character %q in %s escape", self.source.ch, baseName(int(base)))
+				return false
+			}
+			// d < base
+			x = x*base + d
+			self.source.nextch()
+		}
+
+		if x > max && base == 8 {
+			self.errorf("octal escape value %d > 255", x)
+			return false
+		}
+
+		if x > max || 0xD800 <= x && x < 0xE000 /* surrogate range */ {
+			self.errorf("escape is invalid Unicode code point %#U", x)
+			return false
+		}
+
+		return true
+	}
+}
+
+// tokStrFast is a faster version of token.String, which assumes that tok
+// is one of the valid tokens - and can thus skip bounds checks.
+fn tokStrFast(tok TokenImpl) string {
+	return _token_name[_token_index[tok-1]:_token_index[tok]]
+}
+
+// hash is a perfect hash function for keywords.
+// It assumes that s has at least length 2.
+fn hash(s []byte) uint {
+	return (uint(s[0])<<4 ^ uint(s[1]) + uint(len(s))) & uint(len(keywordMap)-1)
+}
+
+var keywordMap [1 << 6]TokenImpl // size must be power of two
+
+fn init() {
+	// populate keywordMap
+	for tok := _Break; tok <= _Var; tok++ {
+		h := hash([]byte(tok.string()))
+		if keywordMap[h] != 0 {
+			panic("imperfect hash")
+		}
+		keywordMap[h] = tok
+	}
+}
+
+fn lower(ch rune) rune     { return ('a' - 'A') | ch } // returns lower-case ch iff ch is ASCII letter
+fn isLetter(ch rune) bool  { return 'a' <= lower(ch) && lower(ch) <= 'z' || ch == '_' }
+fn isDecimal(ch rune) bool { return '0' <= ch && ch <= '9' }
+fn isHex(ch rune) bool     { return '0' <= ch && ch <= '9' || 'a' <= lower(ch) && lower(ch) <= 'f' }
+
+fn baseName(base int) string {
+	switch base {
+	case 2:
+		return "binary"
+	case 8:
+		return "octal"
+	case 10:
+		return "decimal"
+	case 16:
+		return "hexadecimal"
+	}
+	panic("invalid base")
+}
+
+// invalidSep returns the index of the first invalid separator in x, or -1.
+fn invalidSep(x string) int {
+	x1 := ' ' // prefix char, we only care if it's 'x'
+	d := '.'  // digit, one of '_', '0' (a digit), or '.' (anything else)
+	i := 0
+
+	// a prefix counts as a digit
+	if len(x) >= 2 && x[0] == '0' {
+		x1 = lower(rune(x[1]))
+		if x1 == 'x' || x1 == 'o' || x1 == 'b' {
+			d = '0'
+			i = 2
+		}
+	}
+
+	// mantissa and exponent
+	for ; i < len(x); i++ {
+		p := d // previous digit
+		d = rune(x[i])
+		switch {
+		case d == '_':
+			if p != '0' {
+				return i
+			}
+		case isDecimal(d) || x1 == 'x' && isHex(d):
+			d = '0'
+		default:
+			if p == '_' {
+				return i - 1
+			}
+			d = '.'
+		}
+	}
+	if d == '_' {
+		return len(x) - 1
+	}
+
+	return -1
+}
+

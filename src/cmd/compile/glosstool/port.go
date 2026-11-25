@@ -89,6 +89,7 @@ func runPort(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	markEmbeddedClashes(p.info)
 	// The files that some GOOS leaves out keep their build constraints.
 	p.osFiles = map[string]bool{}
 	for _, name := range names {
@@ -132,9 +133,17 @@ func runPort(args []string) int {
 			status = 1
 		}
 	}
+	ungroupTypeDecls(*outDir)
 	if s := portV1(*outDir); s != 0 {
 		status = s
 	}
+	if s := portTypeSwitches(*outDir); s != 0 {
+		status = s
+	}
+	portFixImports(*outDir)
+	// Calls of the Gloss standard library's Result-returning functions
+	// as two values, as Go wrote them: f, err := os.open(name).get().
+	runIdiom([]string{"-bridge", *outDir})
 	if toStdout {
 		names, _ := filepath.Glob(filepath.Join(*outDir, "*.gl"))
 		sort.Strings(names)
@@ -1120,6 +1129,11 @@ func (p *porter) copyChangedParams(x *fixer, recv *syntax.Field, ftype *syntax.F
 // becomes: its type's name, lower camel (fmtFlags, reader).
 func embeddedName(f *types2.Var) string {
 	name := safeFieldName(lowerCamel(f.Name()))
+	if embeddedClash[f] {
+		// A field of the struct has the name (LabeledStmt's Stmt and
+		// embedded stmt).
+		return name + "Embed"
+	}
 	// A field named like a method it promotes (an embedded error's
 	// Error) is name_, so that the method can be forwarded.
 	t := f.Type()
@@ -1428,12 +1442,27 @@ func (p *porter) forwardMethods(x *fixer, f *portFile) {
 					x.replace(e, e, "\n\nimport "+strconv.Quote(path))
 				}
 			}
-			// After the line of the struct's closing brace.
+			// After the line of the struct's closing brace, or of the
+			// closing parenthesis of its type ( ... ) group.
 			o := x.off(td.Type.Pos())
 			for o < len(x.src) && x.src[o] != '{' {
 				o++
 			}
 			e := x.lineEnd(x.match[o]) + 1
+			if td.Group != nil {
+				for _, d2 := range f.ast.DeclList {
+					if td2, ok := d2.(*syntax.TypeDecl); ok && td2.Group == td.Group {
+						g := x.off(td2.Pos())
+						for g > 0 && x.src[g] != '(' {
+							g--
+						}
+						if c, ok := x.match[g]; ok {
+							e = x.lineEnd(c) + 1
+						}
+						break
+					}
+				}
+			}
 			x.replace(e, e, b.String())
 		}
 	}
@@ -2489,23 +2518,257 @@ func isExportedName(name string) bool {
 // of Gloss before v1, as glosstool v1 does: Ref first, as the other
 // passes need the package to type-check; then the declarations and the
 // rest; then the type parameters of the declarations that pass wrote.
-// The package is checked in its module, or in a temporary one.
+// The package is checked where it is (Gloss has no modules): in the
+// Gloss tree, under its import path.
 func portV1(dir string) int {
-	if moduleRoot(dir) == dir {
-		if _, err := os.Stat(filepath.Join(dir, "gloss.mod")); err != nil {
-			if _, err := os.Stat(filepath.Join(dir, "go.mod")); err != nil {
-				mod := filepath.Join(dir, "gloss.mod")
-				os.WriteFile(mod, []byte("module ported\n\ngo 1.27\n"), 0o666)
-				defer os.Remove(mod)
-			}
-		}
-	}
 	status := 0
-	for i, stage := range []v1Passes{{ref: true}, {ref: true, decls: true, lazy: true, generics: true, types: true}, {generics: true}} {
+	// (Ref and the sized types again last: the declarations pass moves
+	// methods into braces as their original text.)
+	for i, stage := range []v1Passes{{ref: true}, {ref: true, decls: true, lazy: true, generics: true, types: true}, {generics: true}, {ref: true, types: true}} {
 		v1Quiet = i == 0
 		if s := migrateV1([]string{dir}, stage, false); s != 0 {
 			status = s
 		}
 	}
 	return status
+}
+
+// portTypeSwitches rewrites the type switches of the files in dir to
+// switch typeof, as glosstool typeof does.
+func portTypeSwitches(dir string) int {
+	status := 0
+	names, _ := filepath.Glob(filepath.Join(dir, "*.gl"))
+	for _, name := range names {
+		src, err := os.ReadFile(name)
+		if err != nil {
+			continue
+		}
+		out, todo, err := rewriteTypeSwitches(name, src)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			status = 1
+			continue
+		}
+		for _, t := range todo {
+			fmt.Fprintf(os.Stderr, "%s: type switch with an init statement: rewrite by hand\n", t)
+		}
+		if !bytes.Equal(out, src) {
+			os.WriteFile(name, out, 0o666)
+		}
+	}
+	return status
+}
+
+// ungroupTypeDecls splits the type ( ... ) groups of the files in dir into
+// separate type declarations, which glosstool v1 can rewrite to struct T
+// { ... } with their methods.
+func ungroupTypeDecls(dir string) {
+	names, _ := filepath.Glob(filepath.Join(dir, "*.gl"))
+	for _, name := range names {
+		src, err := os.ReadFile(name)
+		if err != nil {
+			continue
+		}
+		f, err := parseGloss(name, src)
+		if err != nil || f == nil {
+			continue
+		}
+		x := newFixer(src)
+		done := map[*syntax.Group]bool{}
+		pubOf := map[*syntax.Group]bool{}
+		for _, d := range f.DeclList {
+			td, ok := d.(*syntax.TypeDecl)
+			if !ok || td.Group == nil {
+				continue
+			}
+			if !done[td.Group] {
+				done[td.Group] = true
+				// "type (" ... ")": drop both.
+				open := x.off(td.Pos())
+				for open > 0 && x.src[open] != '(' {
+					open--
+				}
+				kw := open
+				for kw > 0 && !bytes.HasPrefix(x.src[kw:], []byte("type")) {
+					kw--
+				}
+				closeOff, ok := x.match[open]
+				if !ok {
+					continue
+				}
+				// pub type ( ... ): each declaration is pub.
+				pub := kw >= 4 && string(x.src[kw-4:kw]) == "pub "
+				if pub {
+					kw -= 4
+				}
+				pubOf[td.Group] = pub
+				x.replace(kw, open+1, "")
+				x.replace(closeOff, closeOff+1, "")
+			}
+			o := x.off(td.Pos())
+			if pubOf[td.Group] {
+				x.replace(o, o, "pub type ")
+			} else {
+				x.replace(o, o, "type ")
+			}
+		}
+		if len(done) == 0 {
+			continue
+		}
+		if out, err := x.apply(); err == nil {
+			os.WriteFile(name, out, 0o666)
+		}
+	}
+}
+
+// embeddedClash holds the embedded fields whose name, lower camel, is
+// also the name of another field of their struct.
+var embeddedClash = map[*types2.Var]bool{}
+
+// markEmbeddedClashes fills embeddedClash for the struct types of info.
+func markEmbeddedClashes(info *types2.Info) {
+	mark := func(st *types2.Struct) {
+		for i := range st.NumFields() {
+			f := st.Field(i)
+			if !f.Embedded() {
+				continue
+			}
+			name := safeFieldName(lowerCamel(f.Name()))
+			for j := range st.NumFields() {
+				g := st.Field(j)
+				if j != i && !g.Embedded() && lowerCamel(g.Name()) == name {
+					embeddedClash[f] = true
+				}
+			}
+		}
+	}
+	for _, obj := range info.Defs {
+		if tn, ok := obj.(*types2.TypeName); ok {
+			if st, ok := tn.Type().Underlying().(*types2.Struct); ok {
+				mark(st)
+			}
+		}
+	}
+	for _, tv := range info.Types {
+		if st, ok := tv.Type.(*types2.Struct); ok {
+			mark(st)
+		}
+	}
+}
+
+// portFixImports gives each file of dir the imports it uses: glosstool v1
+// moves methods into their types' braces, which may be in another file
+// than the imports the methods use. A file gets the imports of the other
+// files that it names (strconv.itoa) and loses the ones it doesn't.
+func portFixImports(dir string) {
+	names, _ := filepath.Glob(filepath.Join(dir, "*.gl"))
+	type fileImports struct {
+		name  string
+		src   []byte
+		f     *syntax.File
+		names map[string]*syntax.ImportDecl // by local name
+		used  map[string]bool               // X of the selections X.f
+	}
+	var files []*fileImports
+	all := map[string]string{} // local name -> import path
+	declared := map[string]bool{}
+	for _, name := range names {
+		src, err := os.ReadFile(name)
+		if err != nil {
+			continue
+		}
+		f, err := parseGloss(name, src)
+		if err != nil || f == nil {
+			continue
+		}
+		fi := &fileImports{name: name, src: src, f: f, names: map[string]*syntax.ImportDecl{}, used: map[string]bool{}}
+		for _, d := range f.DeclList {
+			switch d := d.(type) {
+			case *syntax.ImportDecl:
+				if d.Path == nil || d.LocalPkgName != nil || len(d.Names) > 0 || d.All {
+					continue
+				}
+				path, err := strconv.Unquote(d.Path.Value)
+				if err != nil {
+					continue
+				}
+				local := path[strings.LastIndex(path, "/")+1:]
+				fi.names[local] = d
+				all[local] = path
+			case *syntax.TypeDecl:
+				declared[d.Name.Value] = true
+			case *syntax.FuncDecl:
+				declared[d.Name.Value] = true
+			case *syntax.VarDecl:
+				for _, n := range d.NameList {
+					declared[n.Value] = true
+				}
+			case *syntax.ConstDecl:
+				for _, n := range d.NameList {
+					declared[n.Value] = true
+				}
+			}
+		}
+		syntax.Inspect(f, func(n syntax.Node) bool {
+			if sel, ok := n.(*syntax.SelectorExpr); ok {
+				if x, ok := sel.X.(*syntax.Name); ok {
+					fi.used[x.Value] = true
+				}
+			}
+			return true
+		})
+		files = append(files, fi)
+	}
+	for _, fi := range files {
+		x := newFixer(fi.src)
+		changed := false
+		for local, d := range fi.names {
+			if !fi.used[local] {
+				// import "p": the whole line.
+				start := x.off(d.Pos())
+				for start > 0 && x.src[start-1] != '\n' {
+					start--
+				}
+				end := x.lineEnd(x.end(d.Path)) + 1
+				if end > len(x.src) {
+					end = len(x.src)
+				}
+				if bytes.HasPrefix(bytes.TrimSpace(x.src[start:end]), []byte("import")) {
+					x.replace(start, end, "")
+					changed = true
+				}
+			}
+		}
+		var add []string
+		for local := range fi.used {
+			if _, ok := fi.names[local]; ok || declared[local] {
+				continue
+			}
+			if path, ok := all[local]; ok {
+				add = append(add, path)
+			}
+		}
+		sort.Strings(add)
+		if len(add) > 0 {
+			e := x.end(fi.f.PkgName)
+			if fi.f.PkgName == nil || e == 0 {
+				e = 0
+			}
+			var b strings.Builder
+			for _, path := range add {
+				b.WriteString("\nimport " + strconv.Quote(path))
+			}
+			if e == 0 {
+				x.replace(0, 0, strings.TrimPrefix(b.String(), "\n")+"\n")
+			} else {
+				x.replace(e, e, "\n"+b.String())
+			}
+			changed = true
+		}
+		if changed {
+			if out, err := x.apply(); err == nil {
+				os.WriteFile(fi.name, out, 0o666)
+			}
+		}
+	}
 }

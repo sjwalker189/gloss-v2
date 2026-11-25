@@ -130,7 +130,18 @@ func v1Types(p *idiomPkg, f *idiomFile) {
 		if !ok {
 			return true
 		}
-		if tn, ok := p.info.Uses[name].(*types2.TypeName); !ok || tn.Pkg() != nil {
+		switch obj := p.info.Uses[name].(type) {
+		case *types2.TypeName:
+			if obj.Pkg() != nil {
+				return true
+			}
+		case nil:
+			// Unresolved, in code that didn't type-check: the
+			// predeclared type, unless the name is declared here.
+			if p.info.Defs[name] != nil {
+				return true
+			}
+		default:
 			return true
 		}
 		start := f.x.off(name.Pos())

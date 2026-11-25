@@ -1,0 +1,1409 @@
+// Copyright 2016 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// This file implements printing of syntax trees in source format.
+
+package syntax
+
+import (
+	"fmt"
+	"io"
+	"strings"
+)
+
+// Form controls print formatting.
+pub type Form uint
+
+pub const (
+	lineForm Form = 1              // use spaces instead of linebreaks where possible
+	shortForm Form = 2             // like LineForm but print "…" for non-empty function or composite literal bodies
+)
+
+const (
+	_ Form = 0 // default
+)
+
+// Fprint prints node x to w in the specified form.
+// It returns the number of bytes written, and whether there was an error.
+pub fn fprint(w io.Writer, x Node, form Form) (n int, err error) {
+	p := Printer(
+		output:     w,
+		form:       form,
+		linebreaks: form == 0,
+	)
+	if f, ok := x.(*File); ok && f.gloss {
+		p.gloss = true
+	}
+
+	defer fn() {
+		n = p.written
+		if e := recover(); e != nil {
+			err = e.(WriteError).err // re-panics if it's not a writeError
+		}
+	}()
+
+	p.print(x)
+	p.flush(_EOF)
+
+	return
+}
+
+// String is a convenience function that prints n in ShortForm
+// and returns the printed string.
+pub fn string(n Node) string {
+	buf := &strings.Builder()
+	_, err := fprint(buf, n, shortForm)
+	if err != nil {
+		fmt.fprintf(buf, "<<< ERROR: %s", err)
+	}
+	return buf.string()
+}
+
+type CtrlSymbol int
+
+const (
+	none CtrlSymbol = 0
+	semi CtrlSymbol = 1
+	blank CtrlSymbol = 2
+	newline CtrlSymbol = 3
+	indent CtrlSymbol = 4
+	outdent CtrlSymbol = 5
+	// comment
+	// eolComment
+)
+
+struct Whitespace {
+	last TokenImpl
+	kind CtrlSymbol
+	//text string // comment text (possibly ""); valid if kind == comment
+}
+
+struct Printer {
+	output     io.Writer
+	written    int // number of bytes written
+	form       Form
+	linebreaks bool // print linebreaks instead of semis
+
+	indent  int // current indentation level
+	nlcount int // number of consecutive newlines
+
+	pending []Whitespace // pending whitespace
+	lastTok TokenImpl        // last token (after any pending semi) processed by print
+
+	gloss bool // printing a Gloss file: func is spelled fn
+
+	// write is a thin wrapper around p.output.Write
+	// that takes care of accounting and error handling.
+	mut fn write(data []byte) {
+		n, err := self.output.write(data)
+		self.written += n
+		if err != nil {
+			panic(WriteError(err))
+		}
+	}
+
+	mut fn writeBytes(data []byte) {
+		if len(data) == 0 {
+			panic("expected non-empty []byte")
+		}
+		if self.nlcount > 0 && self.indent > 0 {
+			// write indentation
+			n := self.indent
+			for n > len(tabBytes) {
+				self.write(tabBytes)
+				n -= len(tabBytes)
+			}
+			self.write(tabBytes[:n])
+		}
+		self.write(data)
+		self.nlcount = 0
+	}
+
+	mut fn writeString(s string) {
+		self.writeBytes([]byte(s))
+	}
+
+	mut fn addWhitespace(kind CtrlSymbol, text string) {
+		self.pending = append(self.pending, Whitespace(self.lastTok, kind /*text*/))
+		switch kind {
+		case semi:
+			self.lastTok = _Semi
+		case newline:
+			self.lastTok = 0
+			// TODO(gri) do we need to handle /*-style comments containing newlines here?
+		}
+	}
+
+	mut fn flush(next TokenImpl) {
+		// eliminate semis and redundant whitespace
+		sawNewline := next == _EOF
+		sawParen := next == _Rparen || next == _Rbrace
+		for i := len(self.pending) - 1; i >= 0; i-- {
+			switch self.pending[i].kind {
+			case semi:
+				k := semi
+				if sawParen {
+					sawParen = false
+					k = none // eliminate semi
+				} else if sawNewline && impliesSemi(self.pending[i].last) {
+					sawNewline = false
+					k = none // eliminate semi
+				}
+				self.pending[i].kind = k
+			case newline:
+				sawNewline = true
+			case blank, indent, outdent:
+				// nothing to do
+			// case comment:
+			// 	// A multi-line comment acts like a newline; and a ""
+			// 	// comment implies by definition at least one newline.
+			// 	if text := p.pending[i].text; strings.HasPrefix(text, "/*") && strings.ContainsRune(text, '\n') {
+			// 		sawNewline = true
+			// 	}
+			// case eolComment:
+			// 	// TODO(gri) act depending on sawNewline
+			default:
+				panic("unreachable")
+			}
+		}
+
+		// print pending
+		prev := none
+		for i := range self.pending {
+			switch self.pending[i].kind {
+			case none:
+				// nothing to do
+			case semi:
+				self.writeString(";")
+				self.nlcount = 0
+				prev = semi
+			case blank:
+				if prev != blank {
+					// at most one blank
+					self.writeBytes(blankByte)
+					self.nlcount = 0
+					prev = blank
+				}
+			case newline:
+				const maxEmptyLines = 1
+				if self.nlcount <= maxEmptyLines {
+					self.write(newlineByte)
+					self.nlcount++
+					prev = newline
+				}
+			case indent:
+				self.indent++
+			case outdent:
+				self.indent--
+				if self.indent < 0 {
+					panic("negative indentation")
+				}
+			// case comment:
+			// 	if text := p.pending[i].text; text != "" {
+			// 		p.writeString(text)
+			// 		p.nlcount = 0
+			// 		prev = comment
+			// 	}
+			// 	// TODO(gri) should check that line comments are always followed by newline
+			default:
+				panic("unreachable")
+			}
+		}
+
+		self.pending = self.pending[:0] // re-use underlying array
+	}
+
+	mut fn print(args ...any) {
+		for i := 0; i < len(args); i++ {
+			switch x := args[i]; typeof(x) {
+			case nil:
+				// we should not reach here but don't crash
+
+			case Node:
+				self.printNode(x)
+
+			case TokenImpl:
+				// _Name implies an immediately following string
+				// argument which is the actual value to print.
+				var s string
+				if x == _Name {
+					i++
+					if i >= len(args) {
+						panic("missing string argument after _Name")
+					}
+					s = args[i].(string)
+				} else {
+					s = x.string()
+					if x == _Func && self.gloss {
+						s = "fn"
+					}
+				}
+
+				// TODO(gri) This check seems at the wrong place since it doesn't
+				//           take into account pending white space.
+				if mayCombine(self.lastTok, s[0]) {
+					panic("adjacent tokens combine without whitespace")
+				}
+
+				if x == _Semi {
+					// delay printing of semi
+					self.addWhitespace(semi, "")
+				} else {
+					self.flush(x)
+					self.writeString(s)
+					self.nlcount = 0
+					self.lastTok = x
+				}
+
+			case Operator:
+				if x != 0 {
+					self.flush(_Operator)
+					self.writeString(x.string())
+				}
+
+			case CtrlSymbol:
+				switch x {
+				case none, semi /*, comment*/ :
+					panic("unreachable")
+				case newline:
+					// TODO(gri) need to handle mandatory newlines after a //-style comment
+					if !self.linebreaks {
+						x = blank
+					}
+				}
+				self.addWhitespace(x, "")
+
+			// case *Comment: // comments are not Nodes
+			// 	p.addWhitespace(comment, x.Text)
+
+			default:
+				panic(fmt.sprintf("unexpected argument %v (%T)", x, x))
+			}
+		}
+	}
+
+	mut fn printNode(n Node) {
+		// ncom := *n.Comments()
+		// if ncom != nil {
+		// 	// TODO(gri) in general we cannot make assumptions about whether
+		// 	// a comment is a /*- or a //-style comment since the syntax
+		// 	// tree may have been manipulated. Need to make sure the correct
+		// 	// whitespace is emitted.
+		// 	for _, c := range ncom.Alone {
+		// 		p.print(c, newline)
+		// 	}
+		// 	for _, c := range ncom.Before {
+		// 		if c.Text == "" || lineComment(c.Text) {
+		// 			panic("unexpected empty line or //-style 'before' comment")
+		// 		}
+		// 		p.print(c, blank)
+		// 	}
+		// }
+
+		self.printRawNode(n)
+
+		// if ncom != nil && len(ncom.After) > 0 {
+		// 	for i, c := range ncom.After {
+		// 		if i+1 < len(ncom.After) {
+		// 			if c.Text == "" || lineComment(c.Text) {
+		// 				panic("unexpected empty line or //-style non-final 'after' comment")
+		// 			}
+		// 		}
+		// 		p.print(blank, c)
+		// 	}
+		// 	//p.print(newline)
+		// }
+	}
+
+	mut fn printRawNode(n Node) {
+		switch typeof(n) {
+		case nil:
+			// we should not reach here but don't crash
+
+		// expressions and types
+		case *BadExpr:
+			self.print(_Name, "<bad expr>")
+
+		case *Name:
+			self.print(_Name, n.value) // _Name requires actual value following immediately
+
+		case *BasicLit:
+			self.print(_Name, n.value) // _Name requires actual value following immediately
+
+		case *FuncLit:
+			if n.arrow {
+				self.printArrowFunc(n)
+				break
+			}
+			self.print(n.Type, blank)
+			if n.body != nil {
+				if self.form == shortForm {
+					self.print(_Lbrace)
+					if len(n.body.list) > 0 {
+						self.print(_Name, "…")
+					}
+					self.print(_Rbrace)
+				} else {
+					self.print(n.body)
+				}
+			}
+
+		case *CompositeLit:
+			if n.Type != nil {
+				self.print(n.Type)
+			}
+			open, close := _Lbrace, _Rbrace
+			switch n.form {
+			case parenLit:
+				open, close = _Lparen, _Rparen
+			case listLit, mapLit:
+				open, close = _Lbrack, _Rbrack
+			}
+			self.print(open)
+			if n.form == mapLit && len(n.elemList) == 0 {
+				self.print(_Colon)
+			}
+			if self.form == shortForm {
+				if len(n.elemList) > 0 {
+					self.print(_Name, "…")
+				}
+			} else {
+				if n.form == braceLit && n.nKeys > 0 && n.nKeys == len(n.elemList) {
+					self.printExprLines(n.elemList)
+				} else {
+					self.printExprList(n.elemList)
+				}
+			}
+			self.print(close)
+
+		case *ParenExpr:
+			self.print(_Lparen, n.x, _Rparen)
+
+		case *SelectorExpr:
+			if x, ok := n.x.(*Name); ok && x.value == "?" {
+				// Gloss: the start of the body of x?.f (see ChainExpr)
+				self.print(_QDot, n.sel)
+				break
+			}
+			if _, ok := n.x.(*TryExpr); ok {
+				// Gloss: (x?).f, not the optional chain x?.f
+				self.print(_Lparen, n.x, _Rparen, _Dot, n.sel)
+				break
+			}
+			self.print(n.x, _Dot, n.sel)
+
+		case *IndexExpr:
+			if n.angle {
+				// Gloss: type arguments, List<int>
+				self.print(n.x, lss, n.index, gtr)
+				break
+			}
+			self.print(n.x, _Lbrack, n.index, _Rbrack)
+
+		case *SliceExpr:
+			self.print(n.x, _Lbrack)
+			if i := n.index[0]; i != nil {
+				self.printNode(i)
+			}
+			self.print(_Colon)
+			if j := n.index[1]; j != nil {
+				self.printNode(j)
+			}
+			if k := n.index[2]; k != nil {
+				self.print(_Colon, k)
+			}
+			self.print(_Rbrack)
+
+		case *AssertExpr:
+			self.print(n.x, _Dot, _Lparen, n.Type, _Rparen)
+
+		case *TypeSwitchGuard:
+			if n.lhs != nil {
+				self.print(n.lhs, blank, _Define, blank)
+			}
+			self.print(n.x, _Dot, _Lparen, _Type, _Rparen)
+
+		case *CallExpr:
+			if n.prefix && len(n.argList) == 1 {
+				// Gloss: clone x
+				self.print(n.fun, blank, n.argList[0])
+				break
+			}
+			if sel, ok := n.fun.(*SelectorExpr); ok && n.pipeRecv {
+				// Gloss: x |> _.m(args)
+				self.print(sel.x, blank, pipe, blank, newName(n.expr.node.pos(), "_"), _Dot, sel.sel, _Lparen)
+				self.printExprList(n.argList)
+				self.print(_Rparen)
+				break
+			}
+			if n.pipe > 0 {
+				// Gloss: x |> f(args)
+				self.print(n.argList[n.pipe-1], blank, pipe, blank, n.fun)
+				if n.bare {
+					break
+				}
+				args := make([]Expr, len(n.argList))
+				copy(args, n.argList)
+				if n.pipe == 1 {
+					args = args[1:]
+				} else {
+					args[n.pipe-1] = newName(n.expr.node.pos(), "_")
+				}
+				self.print(_Lparen)
+				self.printExprList(args)
+				self.print(_Rparen)
+				break
+			}
+			self.print(n.fun, _Lparen)
+			self.printExprList(n.argList)
+			if n.hasDots {
+				self.print(_DotDotDot)
+			}
+			self.print(_Rparen)
+
+		case *Operation:
+			if n.y == nil {
+				// unary expr
+				self.print(n.op)
+				// if n.Op == lexical.Range {
+				// 	p.print(blank)
+				// }
+				self.print(n.x)
+			} else {
+				// binary expr
+				// TODO(gri) eventually take precedence into account
+				// to control possibly missing parentheses
+				self.print(n.x, blank, n.op, blank, n.y)
+			}
+
+		case *KeyValueExpr:
+			if n.short {
+				self.print(_Colon, n.key)
+				break
+			}
+			self.print(n.key, _Colon, blank, n.value)
+
+		case *SpreadExpr:
+			self.print(_DotDotDot, n.x)
+
+		case *EnumType:
+			self.print(_Name, "enum", blank, _Lbrace)
+			for i, v := range n.variantList {
+				if i > 0 {
+					self.print(_Semi, blank)
+				}
+				self.print(v.name)
+				switch {
+				case v.tuple:
+					self.print(_Lparen)
+					self.printExprList(v.elemList)
+					self.print(_Rparen)
+				case v.Struct && v.paren:
+					self.print(_Lparen)
+					for i, f := range v.fieldList {
+						if i > 0 {
+							self.print(_Comma, blank)
+						}
+						self.print(f.name, blank, f.Type)
+					}
+					self.print(_Rparen)
+				case v.Struct:
+					self.print(_Lbrace)
+					self.printFieldList(v.fieldList, v.tagList, _Semi)
+					self.print(_Rbrace)
+				}
+			}
+			self.print(_Rbrace)
+
+		case *ImplicitSelector:
+			self.print(_Dot, n.sel)
+
+		case *UnionType:
+			for i, e := range n.elemList {
+				if i > 0 {
+					self.print(blank, or, blank)
+				}
+				self.print(e)
+			}
+
+		case *IsExpr:
+			self.print(n.x, blank, _Name, "is", blank, n.Type)
+
+		case *TryExpr:
+			self.print(n.x, _Question)
+
+		case *ChainExpr:
+			// Body starts with a selector of Var, printed as ?.Sel.
+			self.print(n.x, n.body)
+
+		case *OptionType:
+			self.print(_Question, n.elem)
+
+		case *TemplateLit:
+			for i, part := range n.parts {
+				text := strings.replaceAll(part, "${", "\\${")
+				switch {
+				case i == 0:
+					text = "`" + text
+				default:
+					text = "}" + text
+				}
+				if i < len(n.exprs) {
+					self.print(_Name, text+"${", n.exprs[i])
+				} else {
+					self.print(_Name, text+"`")
+				}
+			}
+
+		case *TodoExpr:
+			self.print(_Name, "todo")
+			if n.message != nil {
+				self.print(blank, n.message)
+			}
+
+		case *EchoExpr:
+			self.print(_Name, "echo", blank, n.x)
+
+		case *SwitchExpr:
+			if n.match {
+				self.print(_Name, "match", blank, n.tag, blank)
+				self.printMatchBody(n.body)
+				break
+			}
+			self.print(_Switch, blank)
+			if n.Init != nil {
+				self.print(n.Init, _Semi, blank)
+			}
+			if n.tag != nil {
+				self.print(n.tag, blank)
+			}
+			self.printSwitchBody(n.body)
+
+		case *TupleExpr:
+			self.print(_Lparen)
+			self.printExprList(n.elemList)
+			if len(n.elemList) == 1 {
+				self.print(_Comma)
+			}
+			self.print(_Rparen)
+
+		case *TupleType:
+			self.print(_Lparen)
+			self.printExprList(n.elemList)
+			if len(n.elemList) == 1 {
+				self.print(_Comma)
+			}
+			self.print(_Rparen)
+
+		case *AutoCastExpr:
+			self.print(_Name, "auto_cast", blank, n.x)
+
+		case *TransmuteExpr:
+			self.print(_Name, "transmute", _Lparen, n.Type, _Rparen, n.x)
+
+		case *ListExpr:
+			self.printExprList(n.elemList)
+
+		case *ArrayType:
+			var len any = _DotDotDot
+			if n.len != nil {
+				len = n.len
+			}
+			self.print(_Lbrack, len, _Rbrack, n.elem)
+
+		case *SliceType:
+			self.print(_Lbrack, _Rbrack, n.elem)
+
+		case *DotsType:
+			self.print(_DotDotDot, n.elem)
+
+		case *StructType:
+			self.print(_Struct)
+			if len(n.fieldList) > 0 && self.linebreaks {
+				self.print(blank)
+			}
+			self.print(_Lbrace)
+			if len(n.fieldList) > 0 {
+				if self.linebreaks {
+					self.print(newline, indent)
+					self.printFieldList(n.fieldList, n.tagList, _Semi)
+					self.print(outdent, newline)
+				} else {
+					self.printFieldList(n.fieldList, n.tagList, _Semi)
+				}
+			}
+			self.print(_Rbrace)
+
+		case *FuncType:
+			self.print(_Func)
+			self.printSignature(n)
+
+		case *InterfaceType:
+			self.print(_Interface)
+			if self.linebreaks && len(n.methodList) > 1 {
+				self.print(blank)
+				self.print(_Lbrace)
+				self.print(newline, indent)
+				self.printMethodList(n.methodList)
+				self.print(outdent, newline)
+			} else {
+				self.print(_Lbrace)
+				self.printMethodList(n.methodList)
+			}
+			self.print(_Rbrace)
+
+		case *MapType:
+			if self.gloss {
+				self.print(_Map, lss, n.key, _Comma, blank, n.value, gtr)
+				break
+			}
+			self.print(_Map, _Lbrack, n.key, _Rbrack, n.value)
+
+		case *ChanType:
+			if self.gloss {
+				// Gloss: chan[T], send chan[T], recv chan[T]
+				switch n.dir {
+				case sendOnly:
+					self.print(_Name, "send", blank)
+				case recvOnly:
+					self.print(_Name, "recv", blank)
+				}
+				self.print(_Chan, _Lbrack, n.elem, _Rbrack)
+				break
+			}
+			if n.dir == recvOnly {
+				self.print(_Arrow)
+			}
+			self.print(_Chan)
+			if n.dir == sendOnly {
+				self.print(_Arrow)
+			}
+			self.print(blank)
+			if e, _ := n.elem.(*ChanType); n.dir == 0 && e != nil && e.dir == recvOnly {
+				// don't print chan (<-chan T) as chan <-chan T
+				self.print(_Lparen)
+				self.print(n.elem)
+				self.print(_Rparen)
+			} else {
+				self.print(n.elem)
+			}
+
+		// statements
+		case *DeclStmt:
+			self.printDecl(n.declList)
+
+		case *EmptyStmt:
+			// nothing to print
+
+		case *LabeledStmt:
+			self.print(outdent, n.label, _Colon, indent, newline, n.stmt)
+
+		case *ExprStmt:
+			self.print(n.x)
+
+		case *SendStmt:
+			self.print(n.Chan, blank, _Arrow, blank, n.value)
+
+		case *AssignStmt:
+			self.print(n.lhs)
+			if n.rhs == nil {
+				// TODO(gri) This is going to break the mayCombine
+				//           check once we enable that again.
+				self.print(n.op, n.op) // ++ or --
+			} else {
+				self.print(blank, n.op, _Assign, blank)
+				self.print(n.rhs)
+			}
+
+		case *CallStmt:
+			if c, ok := n.call.(*CallExpr); ok {
+				if fl, ok := c.fun.(*FuncLit); ok && fl.block {
+					self.print(n.tok, blank, fl.body)
+					break
+				}
+			}
+			self.print(n.tok, blank, n.call)
+
+		case *YieldStmt:
+			self.print(_Name, "yield", blank, n.results)
+
+		case *ReturnStmt:
+			self.print(_Return)
+			if n.results != nil {
+				self.print(blank, n.results)
+			}
+
+		case *BranchStmt:
+			self.print(n.tok)
+			if n.label != nil {
+				self.print(blank, n.label)
+			}
+
+		case *BlockStmt:
+			self.print(_Lbrace)
+			if len(n.list) > 0 {
+				self.print(newline, indent)
+				self.printStmtList(n.list, true)
+				self.print(outdent, newline)
+			}
+			self.print(_Rbrace)
+
+		case *IfStmt:
+			self.print(_If, blank)
+			if n.Init != nil {
+				self.print(n.Init, _Semi, blank)
+			}
+			if n.let != nil {
+				self.print(n.let, blank, _Define, blank)
+			}
+			self.print(n.cond, blank, n.then)
+			if n.Else != nil {
+				self.print(blank, _Else, blank, n.Else)
+			}
+
+		case *SwitchStmt:
+			if n.match {
+				self.print(_Name, "match", blank, n.tag, blank)
+				self.printMatchBody(n.body)
+				break
+			}
+			self.print(_Switch, blank)
+			if n.Init != nil {
+				self.print(n.Init, _Semi, blank)
+			}
+			if n.tag != nil {
+				self.print(n.tag, blank)
+			}
+			self.printSwitchBody(n.body)
+
+		case *SelectStmt:
+			self.print(_Select, blank) // for now
+			self.printSelectBody(n.body)
+
+		case *RangeClause:
+			if n.lhs != nil {
+				tok := _Assign
+				if n.def {
+					tok = _Define
+				}
+				self.print(n.lhs, blank, tok, blank)
+			}
+			self.print(_Range, blank, n.x)
+
+		case *ForStmt:
+			self.print(_For, blank)
+			if n.Init == nil && n.post == nil {
+				if n.cond != nil {
+					self.print(n.cond, blank)
+				}
+			} else {
+				if n.Init != nil {
+					self.print(n.Init)
+					// TODO(gri) clean this up
+					if _, ok := n.Init.(*RangeClause); ok {
+						self.print(blank, n.body)
+						break
+					}
+				}
+				self.print(_Semi, blank)
+				if n.cond != nil {
+					self.print(n.cond)
+				}
+				self.print(_Semi, blank)
+				if n.post != nil {
+					self.print(n.post, blank)
+				}
+			}
+			self.print(n.body)
+
+		case *ImportDecl:
+			if n.group == nil {
+				self.print(_Import, blank)
+			}
+			if n.localPkgName != nil && !n.all {
+				self.print(n.localPkgName, blank)
+			}
+			self.print(n.path)
+			if n.all {
+				self.print(blank, _Name, "as", blank, _Star)
+			}
+			if n.names != nil {
+				self.print(blank, _Name, "as", blank, _Lbrace, blank)
+				for i, name := range n.names {
+					if i > 0 {
+						self.print(_Comma, blank)
+					}
+					self.print(name)
+				}
+				self.print(blank, _Rbrace)
+			}
+
+		case *ConstDecl:
+			if n.odin {
+				// Gloss: N :: v, N : T : v
+				self.printNameList(n.nameList)
+				if n.Type != nil {
+					self.print(blank, _Colon, blank, n.Type, blank, _Colon, blank, n.values)
+				} else {
+					self.print(blank, _Colon, _Colon, blank, n.values)
+				}
+				break
+			}
+			if n.group == nil {
+				self.printPub(n.decl.Pub)
+				self.print(_Const, blank)
+			}
+			self.printDeclNames(n.nameList, n.decl.Pub)
+			if n.Type != nil {
+				self.print(blank, n.Type)
+			}
+			if n.values != nil {
+				self.print(blank, _Assign, blank, n.values)
+			}
+
+		case *TypeDecl:
+			if n.group == nil {
+				self.printPub(n.decl.Pub)
+				self.print(_Type, blank)
+			}
+			self.print(n.name)
+			if n.tParamList != nil {
+				self.printParameterList(n.tParamList, _Type)
+			}
+			self.print(blank)
+			if n.alias {
+				self.print(_Assign, blank)
+			}
+			self.print(n.Type)
+
+		case *VarDecl:
+			if n.group == nil {
+				self.printPub(n.decl.Pub)
+				self.print(_Var, blank)
+			}
+			self.printDeclNames(n.nameList, n.decl.Pub)
+			if n.Type != nil {
+				self.print(blank, n.Type)
+			}
+			if n.values != nil {
+				self.print(blank, _Assign, blank, n.values)
+			}
+
+		case *OverloadDecl:
+			self.print(_Func, blank, n.name, blank, _Assign, blank, _Lbrace)
+			self.printExprList(n.list)
+			self.print(_Rbrace)
+
+		case *FuncDecl:
+			self.printPub(n.decl.Pub)
+			self.print(_Func, blank)
+			if r := n.recv; r != nil {
+				self.print(_Lparen)
+				if r.name != nil {
+					self.print(r.name, blank)
+				}
+				self.printNode(r.Type)
+				self.print(_Rparen, blank)
+			}
+			self.printDeclNames([n.name], n.decl.Pub)
+			if n.tParamList != nil {
+				self.printParameterList(n.tParamList, _Func)
+			}
+			self.printSignature(n.Type)
+			if n.body != nil {
+				self.print(blank, n.body)
+			}
+
+		case *PrintGroup:
+			if len(n.decls) > 0 {
+				self.printPub(isPub(n.decls[0]))
+			}
+			self.print(n.tok, blank, _Lparen)
+			if len(n.decls) > 0 {
+				self.print(newline, indent)
+				for _, d := range n.decls {
+					self.printNode(d)
+					self.print(_Semi, newline)
+				}
+				self.print(outdent)
+			}
+			self.print(_Rparen)
+
+		// files
+		case *File:
+			if n.pkgImplicit {
+				// Gloss: a file without a package clause.
+				self.printDeclList(n.declList)
+				break
+			}
+			self.print(_Package, blank, n.pkgName)
+			if len(n.declList) > 0 {
+				self.print(_Semi, newline, newline)
+				self.printDeclList(n.declList)
+			}
+
+		default:
+			panic(fmt.sprintf("syntax.Iterate: unexpected node type %T", n))
+		}
+	}
+
+	mut fn printFields(fields []*Field, tags []*BasicLit, i, j int) {
+		if i+1 == j && fields[i].name == nil {
+			// anonymous field
+			self.printNode(fields[i].Type)
+		} else {
+			if fields[i].Pub {
+				self.print(_Name, "pub", blank)
+			}
+			for k, f := range fields[i:j] {
+				if k > 0 {
+					self.print(_Comma, blank)
+				}
+				self.printNode(f.name)
+			}
+			self.print(blank)
+			self.printNode(fields[i].Type)
+		}
+		if i < len(tags) && tags[i] != nil {
+			self.print(blank)
+			self.printNode(tags[i])
+		}
+	}
+
+	mut fn printFieldList(fields []*Field, tags []*BasicLit, sep TokenImpl) {
+		i0 := 0
+		var typ Expr
+		for i, f := range fields {
+			if f.name == nil || f.Type != typ || f.Pub != fields[i0].Pub {
+				if i0 < i {
+					self.printFields(fields, tags, i0, i)
+					self.print(sep, newline)
+					i0 = i
+				}
+				typ = f.Type
+			}
+		}
+		self.printFields(fields, tags, i0, len(fields))
+	}
+
+	mut fn printMethodList(methods []*Field) {
+		for i, m := range methods {
+			if i > 0 {
+				self.print(_Semi, newline)
+			}
+			if m.name != nil {
+				if m.Pub {
+					self.print(_Name, "pub", blank)
+				}
+				self.printNode(m.name)
+				self.printSignature(m.Type.(*FuncType))
+			} else {
+				self.printNode(m.Type)
+			}
+		}
+	}
+
+	mut fn printNameList(list []*Name) {
+		for i, x := range list {
+			if i > 0 {
+				self.print(_Comma, blank)
+			}
+			self.printNode(x)
+		}
+	}
+
+	mut fn printExprList(list []Expr) {
+		for i, x := range list {
+			if i > 0 {
+				self.print(_Comma, blank)
+			}
+			self.printNode(x)
+		}
+	}
+
+	mut fn printExprLines(list []Expr) {
+		if len(list) > 0 {
+			self.print(newline, indent)
+			for _, x := range list {
+				self.print(x, _Comma, newline)
+			}
+			self.print(outdent)
+		}
+	}
+
+	// printPub prints the Gloss modifier pub of a declaration, if pub.
+	mut fn printPub(pub_ bool) {
+		if pub_ && self.gloss {
+			self.print(_Name, "pub", blank)
+		}
+	}
+
+	// printDeclNames prints the names a declaration declares.
+	mut fn printDeclNames(list []*Name, pub_ bool) {
+		self.printNameList(list)
+	}
+
+	mut fn printDecl(list []Decl) {
+		tok, group := groupFor(list[0])
+
+		if group == nil {
+			if len(list) != 1 {
+				panic("unreachable")
+			}
+			self.printNode(list[0])
+			return
+		}
+
+		// if _, ok := list[0].(*EmptyDecl); ok {
+		// 	if len(list) != 1 {
+		// 		panic("unreachable")
+		// 	}
+		// 	// TODO(gri) if there are comments inside the empty
+		// 	// group, we may need to keep the list non-nil
+		// 	list = nil
+		// }
+
+		pg := &PrintGroup()
+		// *pg.Comments() = *group.Comments()
+		pg.tok = tok
+		pg.decls = list
+		self.printNode(pg)
+	}
+
+	mut fn printDeclList(list []Decl) {
+		i0 := 0
+		var tok TokenImpl
+		var group *Group
+		for i, x := range list {
+			if s, g := groupFor(x); g == nil || g != group {
+				if i0 < i {
+					self.printDecl(list[i0:i])
+					self.print(_Semi, newline)
+					// print empty line between different declaration groups,
+					// different kinds of declarations, or between functions
+					if g != group || s != tok || s == _Func {
+						self.print(newline)
+					}
+					i0 = i
+				}
+				tok, group = s, g
+			}
+		}
+		self.printDecl(list[i0:])
+	}
+
+	mut fn printSignature(sig *FuncType) {
+		self.printParameterList(sig.paramList, 0)
+		if list := sig.resultList; list != nil {
+			self.print(blank)
+			if len(list) == 1 && list[0].name == nil {
+				self.printNode(list[0].Type)
+			} else {
+				self.printParameterList(list, 0)
+			}
+		}
+	}
+
+	// If tok != 0 print a type parameter list: tok == _Type means
+	// a type parameter list for a type, tok == _Func means a type
+	// parameter list for a func.
+	mut fn printParameterList(list []*Field, tok TokenImpl) {
+		var open, close any = _Lparen, _Rparen
+		if tok != 0 && self.gloss {
+			open, close = lss, gtr // Gloss: fn f<T any>
+		} else if tok != 0 {
+			open, close = _Lbrack, _Rbrack
+		}
+		self.print(open)
+		for i, f := range list {
+			if i > 0 {
+				self.print(_Comma, blank)
+			}
+			if f.name != nil {
+				self.printNode(f.name)
+				if i+1 < len(list) {
+					f1 := list[i+1]
+					if f1.name != nil && f1.Type == f.Type && f.Default == nil {
+						continue // no need to print type
+					}
+				}
+				self.print(blank)
+			}
+			self.printNode(f.Type)
+			if f.Default != nil {
+				self.print(blank, _Assign, blank)
+				self.printNode(f.Default)
+			}
+		}
+		// A type parameter list [P T] where the name P and the type expression T syntactically
+		// combine to another valid (value) expression requires a trailing comma, as in [P *T,]
+		// (or an enclosing interface as in [P interface(*T)]), so that the type parameter list
+		// is not parsed as an array length [P*T].
+		if tok == _Type && len(list) == 1 && combinesWithName(list[0].Type) {
+			self.print(_Comma)
+		}
+		self.print(close)
+	}
+
+	mut fn printStmtList(list []Stmt, braces bool) {
+		for i, x := range list {
+			self.print(x, _Semi)
+			if i+1 < len(list) {
+				self.print(newline)
+			} else if braces {
+				// Print an extra semicolon if the last statement is
+				// an empty statement and we are in a braced block
+				// because one semicolon is automatically removed.
+				if _, ok := x.(*EmptyStmt); ok {
+					self.print(x, _Semi)
+				}
+			}
+		}
+	}
+
+	mut fn printSwitchBody(list []*CaseClause) {
+		self.print(_Lbrace)
+		if len(list) > 0 {
+			self.print(newline)
+			for i, c := range list {
+				self.printCaseClause(c, i+1 == len(list))
+				self.print(newline)
+			}
+		}
+		self.print(_Rbrace)
+	}
+
+	// printMatchBody prints the arms of a match expression or statement.
+	mut fn printMatchBody(list []*CaseClause) {
+		self.print(_Lbrace)
+		if len(list) > 0 {
+			self.print(newline, indent)
+			for i, c := range list {
+				if i > 0 {
+					self.print(newline)
+				}
+				switch cases := c.cases; typeof(cases) {
+				case nil:
+					self.print(_Name, "_")
+				case *ListExpr:
+					for j, x := range cases.elemList {
+						if j > 0 {
+							self.print(blank, or, blank)
+						}
+						self.print(x)
+					}
+				default:
+					self.print(cases)
+				}
+				if c.guard != nil {
+					self.print(blank, _If, blank, c.guard)
+				}
+				self.print(blank, _FatArrow, blank)
+				switch {
+				case c.value != nil:
+					self.print(c.value)
+				case len(c.body) == 1 && !isBlockish(c.body[0]):
+					self.print(c.body[0])
+				default:
+					self.print(_Lbrace)
+					if len(c.body) > 0 {
+						self.print(newline, indent)
+						self.printStmtList(c.body, true)
+						self.print(outdent, newline)
+					}
+					self.print(_Rbrace)
+				}
+				if c.value != nil {
+					self.print(_Comma)
+				}
+			}
+			self.print(outdent, newline)
+		}
+		self.print(_Rbrace)
+	}
+
+	mut fn printSelectBody(list []*CommClause) {
+		self.print(_Lbrace)
+		if len(list) > 0 {
+			self.print(newline)
+			for i, c := range list {
+				self.printCommClause(c, i+1 == len(list))
+				self.print(newline)
+			}
+		}
+		self.print(_Rbrace)
+	}
+
+	mut fn printCaseClause(c *CaseClause, braces bool) {
+		if c.cases != nil {
+			self.print(_Case, blank, c.cases)
+			if c.guard != nil {
+				self.print(blank, _If, blank, c.guard)
+			}
+		} else {
+			self.print(_Default)
+		}
+		self.print(_Colon)
+		if c.value != nil {
+			self.print(blank, c.value)
+		}
+		if len(c.body) > 0 {
+			self.print(newline, indent)
+			self.printStmtList(c.body, braces)
+			self.print(outdent)
+		}
+	}
+
+	mut fn printCommClause(c *CommClause, braces bool) {
+		if c.comm != nil {
+			self.print(_Case, blank)
+			self.print(c.comm)
+		} else {
+			self.print(_Default)
+		}
+		self.print(_Colon)
+		if len(c.body) > 0 {
+			self.print(newline, indent)
+			self.printStmtList(c.body, braces)
+			self.print(outdent)
+		}
+	}
+
+	// printArrowFunc prints the Gloss arrow function f.
+	mut fn printArrowFunc(f *FuncLit) {
+		self.print(_Lparen)
+		for i, par := range f.Type.paramList {
+			if i > 0 {
+				self.print(_Comma, blank)
+			}
+			if par.name != nil {
+				self.print(par.name)
+				if par.Type != nil {
+					self.print(blank)
+				}
+			}
+			if par.Type != nil {
+				self.print(par.Type)
+			}
+		}
+		self.print(_Rparen, blank, _FatArrow, blank)
+		if f.arrowExpr && len(f.body.list) == 1 {
+			switch s := f.body.list[0]; typeof(s) {
+			case *ReturnStmt:
+				self.print(s.results)
+				return
+			case *ExprStmt:
+				self.print(s.x)
+				return
+			}
+		}
+		self.print(f.body)
+	}
+}
+
+var (
+	tabBytes    = []byte("\t\t\t\t\t\t\t\t")
+	newlineByte = []byte("\n")
+	blankByte   = []byte(" ")
+)
+
+// If impliesSemi returns true for a non-blank line's final token tok,
+// a semicolon is automatically inserted. Vice versa, a semicolon may
+// be omitted in those cases.
+fn impliesSemi(tok TokenImpl) bool {
+	switch tok {
+	case _Name,
+		_Break, _Continue, _Fallthrough, _Return,
+		/*_Inc, _Dec,*/ _Rparen, _Rbrack, _Rbrace: // TODO(gri) fix this
+		return true
+	}
+	return false
+}
+
+// TODO(gri) provide table of []byte values for all tokens to avoid repeated string conversion
+
+fn mayCombine(prev TokenImpl, next byte) (b bool) {
+	return // for now
+	// switch prev {
+	// case lexical.Int:
+	// 	b = next == '.' // 1.
+	// case lexical.Add:
+	// 	b = next == '+' // ++
+	// case lexical.Sub:
+	// 	b = next == '-' // --
+	// case lexical.Quo:
+	// 	b = next == '*' // /*
+	// case lexical.Lss:
+	// 	b = next == '-' || next == '<' // <- or <<
+	// case lexical.And:
+	// 	b = next == '&' || next == '^' // && or &^
+	// }
+	// return
+}
+
+fn groupFor(d Decl) (TokenImpl, *Group) {
+	switch typeof(d) {
+	case *ImportDecl:
+		return _Import, d.group
+	case *ConstDecl:
+		return _Const, d.group
+	case *TypeDecl:
+		return _Type, d.group
+	case *VarDecl:
+		return _Var, d.group
+	case *FuncDecl, *OverloadDecl:
+		return _Func, nil
+	default:
+		panic("unreachable")
+	}
+}
+
+struct PrintGroup {
+	pub node NodeImpl
+	pub tok   TokenImpl
+	pub decls []Decl
+
+	pub mut fn pos() Pos { return self.node.pos() }
+
+	pub mut fn setPos(a0 Pos) { self.node.setPos(a0) }
+
+	pub mut fn aNode() { self.node.aNode() }
+}
+
+// combinesWithName reports whether a name followed by the expression x
+// syntactically combines to another valid (value) expression. For instance
+// using *T for x, "name *T" syntactically appears as the expression x*T.
+// On the other hand, using  P|Q or *P|~Q for x, "name P|Q" or "name *P|~Q"
+// cannot be combined into a valid (value) expression.
+fn combinesWithName(x Expr) bool {
+	switch typeof(x) {
+	case *Operation:
+		if x.y == nil {
+			// name *x.X combines to name*x.X if x.X is not a type element
+			return x.op == mul && !isTypeElem(x.x)
+		}
+		// binary expressions
+		return combinesWithName(x.x) && !isTypeElem(x.y)
+	case *ParenExpr:
+		// Note that the parser strips parentheses in these cases
+		// (see extractName, parser.typeOrNil) unless keep_parens
+		// is set, so we should never reach here.
+		// Do the right thing (rather than panic) for testing and
+		// in case we change parser behavior.
+		// See also go.dev/issues/69206.
+		return !isTypeElem(x.x)
+	}
+	return false
+}
+
+// isBlockish reports whether s is a statement that a match arm writes in
+// a block: a compound statement.
+fn isBlockish(s Stmt) bool {
+	switch typeof(s) {
+	case *BlockStmt, *IfStmt, *ForStmt, *SwitchStmt, *SelectStmt, *DeclStmt:
+		return true
+	}
+	return false
+}
+

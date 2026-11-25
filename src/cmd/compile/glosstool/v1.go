@@ -331,8 +331,19 @@ func v1Refs(p *idiomPkg, f *idiomFile) {
 				cend := v1CallEnd(x, n)
 				aend := cend - 1 // (the checker rewrites some arguments, T() say)
 				if targ != nil {
-					// Ref[T](v) -> &T(v)
-					x.replace(start, astart, "&"+x.text(targ)+"(")
+					// Ref[T](v) -> &T(v), or &T(...v), a copy, if v is a
+					// value of the struct type T.
+					spread := ""
+					if tv, ok := p.info.Types[arg]; ok && !tv.IsType() {
+						if _, isStruct := tv.Type.Underlying().(*types2.Struct); isStruct {
+							if _, lit := syntax.Unparen(arg).(*syntax.CompositeLit); !lit {
+								spread = "..."
+							}
+						}
+					} else if strings.HasSuffix(x.text(arg), ".get()") {
+						spread = "..." // Ref[T](r.get()): a copy of what r holds
+					}
+					x.replace(start, astart, "&"+x.text(targ)+"("+spread)
 					break
 				}
 				var T types2.Type
@@ -383,7 +394,11 @@ func v1Refs(p *idiomPkg, f *idiomFile) {
 			}
 			// r.get() -> *r, r.set(v) -> *r = v
 			sel, ok := n.Fun.(*syntax.SelectorExpr)
-			if !ok || (sel.Sel.Value != "Get" && sel.Sel.Value != "Set") || p.info.Selections[sel] != nil {
+			// (get and set stay lower case when the checker found no such
+			// method, on a *T that isn't a Ref.)
+			isGet := sel != nil && (sel.Sel.Value == "Get" || sel.Sel.Value == "get")
+			isSet := sel != nil && (sel.Sel.Value == "Set" || sel.Sel.Value == "set")
+			if !ok || !isGet && !isSet || p.info.Selections[sel] != nil {
 				break
 			}
 			tv, ok := p.info.Types[sel.X]
@@ -403,7 +418,7 @@ func v1Refs(p *idiomPkg, f *idiomFile) {
 			case *syntax.CallExpr:
 				_ = op
 			}
-			if sel.Sel.Value == "Get" {
+			if isGet {
 				if len(n.ArgList) != 0 {
 					break
 				}

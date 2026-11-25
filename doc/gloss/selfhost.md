@@ -249,7 +249,27 @@ generated rules excluded):
   equivalent Go does. Any gap shows up directly as slower compiles, so
   the M3 spike measures it.
 
-## Order of work
+## Status and order (revised 2026-11-25)
+
+The port tool turned out to translate compiler code well: v1's `syntax`
+package (11k lines) translates with a handful of scripted fix-ups
+(`src/cmd/glossc/goport/port.sh`), passes its own tests, and parses as
+fast as the Go original (2.9M lines of the standard library in ~0.9s
+either way). So the order changes, not the end state:
+
+1. **Self-host by translation first.** Translate all of v1's compiler
+   (`types2`, which holds Gloss's rules, `noder`, the middle and back
+   ends) into `cmd/glossc/goport/...` and build glossc from it, until
+   glossc compiles itself (M4).
+2. **Then the native front end** (M1, M2): glossc's own lexer, parser
+   and type checker replace the translated `syntax` and `types2`
+   package by package, checked against the translated ones.
+
+Translated packages live under `cmd/glossc/goport/` and are exempt from
+the no-nil rules, as the ported standard library is, until they are
+rewritten with `?*T`.
+
+## Original order of work
 
 M1 and the two M3 prerequisites (the Option niche and the port tool)
 are independent. Work on them in parallel: the niche helps every Gloss

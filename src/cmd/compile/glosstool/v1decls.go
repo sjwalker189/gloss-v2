@@ -64,6 +64,13 @@ func v1Decls(p *idiomPkg) {
 				continue
 			}
 			if t.decl.Alias {
+				// A method of an alias of a type of the package
+				// (type token = Token) is the type's.
+				if n, ok := t.decl.Type.(*syntax.Name); ok && types[n.Value] != nil && !types[n.Value].decl.Alias {
+					t = types[n.Value]
+				}
+			}
+			if t.decl.Alias {
 				fmt.Fprintf(os.Stderr, "%s:%d: method %s of alias %s: move it by hand\n", f.name, fd.Pos().Line(), fd.Name.Value, base)
 				continue
 			}
