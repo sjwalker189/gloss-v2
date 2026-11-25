@@ -1,38 +1,70 @@
 #!/bin/sh
-# install.sh brings the toolchain linked as `gloss` (misc/gloss/gloss-wrapper.sh)
-# up to date with this checkout: the gloss command, the compiler and linker,
-# and glosstool (gloss lsp, gloss fmt). With -parser it also rebuilds the
+# Copyright 2026 The Gloss Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style
+# license that can be found in the LICENSE file.
+
+# install.sh builds and installs the Gloss toolchain of this checkout: the
+# gloss command (bin/gloss), and the compiler, assembler, linker and
+# glosstool (gloss fmt, gloss lsp) in pkg/tool/<os>_<arch>: glossc,
+# glossasm, glosslink and glosstool. With -parser it also rebuilds the
 # Neovim tree-sitter parser from editor/tree-sitter-gloss.
 #
-# It is incremental, so after a small change it takes a few seconds. For a
-# change to the runtime or the bootstrap, run src/make.bash instead.
+# Gloss is written in Gloss, so a Gloss toolchain builds it: the one in
+# $GLOSS_BOOTSTRAP (a Gloss tree, or a directory misc/gloss/bootstrap.sh
+# made, holding bin/gloss and pkg/tool/<os>_<arch>), or else the one this
+# checkout has installed, which builds its successor. It builds the
+# toolchain twice: with the bootstrap (stage 1), then with stage 1
+# (stage 2, which is installed).
 set -e
 GOROOT=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
 export GOROOT
-PATH=$GOROOT/bin:$PATH
-export PATH
-
-cd "$GOROOT/src"
-# The toolchain is built by the bootstrap compiler, cmd/compile.
-GLOSSBOOTSTRAP=1 go install cmd/go cmd/compile cmd/link cmd/asm cmd/compile/glosstool
-# The toolchain written in Gloss (doc/gloss/selfhost.md): glossc, glossasm
-# and glosslink, which the go command uses in place of compile, asm and
-# link when they are installed (GLOSSBOOTSTRAP=1 uses Go's), and gloss,
-# the go command in Gloss, which bin/gloss is, and glosstool (gloss fmt,
-# gloss lsp), over the Go one. They are installed only if
-# their translation (cmd/glossc/goport) is of the current Go sources;
-# otherwise bin/gloss is bin/go under the name the toolchain looks for.
-goport=$GOROOT/src/cmd/glossc/goport
-tools=$GOROOT/pkg/tool/$(go env GOHOSTOS)_$(go env GOHOSTARCH)
-if [ "$(cat "$goport/SOURCES" 2>/dev/null)" = "$("$goport/stamp.sh")" ]; then
-	GLOSSBOOTSTRAP=1 go install cmd/glossc cmd/glossc/glossasm cmd/glossc/glosslink cmd/glossc/gloss cmd/glossc/glosstool
-	rm -f "$GOROOT/bin/gloss"
-	cp "$tools/gloss" "$GOROOT/bin/gloss"
-else
-	rm -f "$tools/glossc" "$tools/glossasm" "$tools/glosslink" "$tools/gloss" "$GOROOT/bin/gloss"
-	ln -sf go "$GOROOT/bin/gloss"
-	echo "gloss: the Gloss toolchain is out of date with Go's: run src/cmd/glossc/goport/port.sh (using Go's tools until then)"
+unset GOOS GOARCH GOFLAGS
+boot=${GLOSS_BOOTSTRAP:-$GOROOT}
+if [ ! -x "$boot/bin/gloss" ]; then
+	echo "install.sh: no Gloss toolchain to build with: set GLOSS_BOOTSTRAP to one (see misc/gloss/bootstrap.sh)" >&2
+	exit 2
 fi
+host=$("$boot/bin/gloss" env GOHOSTOS)_$("$boot/bin/gloss" env GOHOSTARCH)
+if [ ! -x "$boot/pkg/tool/$host/glossc" ]; then
+	echo "install.sh: $boot has no Gloss toolchain for $host (pkg/tool/$host/glossc)" >&2
+	exit 2
+fi
+tooldir=$GOROOT/pkg/tool/$host
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# The headers the runtime's assembly includes.
+mkdir -p "$GOROOT/pkg/include"
+for h in textflag.h funcdata.h asm_amd64.h; do
+	cp "$GOROOT/src/runtime/$h" "$GOROOT/pkg/include/$h"
+done
+
+# Stage 0 is the bootstrap's (copied: the stages replace the tools of
+# this checkout, which may be the bootstrap).
+mkdir "$work/s0"
+cp "$boot/bin/gloss" "$work/s0/gloss"
+for t in glossc glossasm glosslink glosstool; do
+	cp "$boot/pkg/tool/$host/$t" "$work/s0/$t"
+done
+
+# stage builds the toolchain into $work/$2 with the one in $work/$1.
+stage() {
+	mkdir -p "$tooldir" "$work/$2"
+	for t in glossc glossasm glosslink; do
+		cp "$work/$1/$t" "$tooldir/$t"
+	done
+	for t in glossc glossc/glossasm glossc/glosslink glossc/glosstool glossc/gloss; do
+		(cd "$GOROOT/src/cmd" && "$work/$1/gloss" build -o "$work/$2/$(basename "$t")" "./$t")
+	done
+}
+stage s0 s1
+stage s1 s2
+for t in glossc glossasm glosslink glosstool; do
+	cp "$work/s2/$t" "$tooldir/$t"
+done
+mkdir -p "$GOROOT/bin"
+rm -f "$GOROOT/bin/gloss"
+cp "$work/s2/gloss" "$GOROOT/bin/gloss"
 echo "gloss: $("$GOROOT/bin/gloss" version)"
 
 if [ "$1" = "-parser" ] && command -v nvim >/dev/null 2>&1; then

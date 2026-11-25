@@ -1,0 +1,238 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Testgloss runs the test programs of test/gloss. Each file's first line
+// says what to do with it:
+//
+//	// run              build and run it; its output must be the .out file
+//	                    beside it (or nothing)
+//	// errorcheck [-m]  compile it: the errors must be the ones its
+//	                    // ERROR "regexp" comments want, on their lines
+//	// skip             nothing
+//
+// Usage, from the Gloss tree:
+//
+//	gloss run ./misc/gloss/testgloss [-run regexp] [-v] [dir]
+package main
+
+import (
+	"bytes"
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+var (
+	runFilter = flag.String("run", "", "run only the tests whose file names match this regular expression")
+	verbose   = flag.Bool("v", false, "list each test as it runs")
+)
+
+fn main() {
+	flag.Parse()
+	dir := "test/gloss"
+	if flag.NArg() > 0 {
+		dir = flag.Arg(0)
+	}
+	var filter ?*regexp.Regexp
+	if *runFilter != "" {
+		filter = Some(regexp.MustCompile(*runFilter))
+	}
+	names, err := filepath.Glob(filepath.Join(dir, "*.gl"))
+	if err != nil {
+		fail(err.Error())
+	}
+	sort.Strings(names)
+	failed, ran := 0, 0
+	for _, name := range names {
+		if Some(rx) := filter {
+			if !rx.MatchString(filepath.Base(name)) {
+				continue
+			}
+		}
+		var src string
+		switch os.readFile(name) {
+		case Ok(data):
+			src = string(data)
+		case Err(e):
+			fail(e.Error())
+		}
+		first := strings.Split(src, "\n")[0]
+		words := strings.Fields(strings.TrimPrefix(strings.TrimSpace(first), "//"))
+		if len(words) == 0 {
+			continue
+		}
+		var problem string
+		switch words[0] {
+		case "run":
+			problem = runTest(name)
+		case "errorcheck":
+			problem = errorCheck(name, src, words[1:])
+		default:
+			continue // skip, or not a test
+		}
+		ran++
+		if problem != "" {
+			failed++
+			fmt.Printf("FAIL %s\n%s\n", name, indent(problem))
+		} else if *verbose {
+			fmt.Printf("ok   %s\n", name)
+		}
+	}
+	if failed > 0 {
+		fmt.Printf("%d of %d tests failed\n", failed, ran)
+		os.Exit(1)
+	}
+	fmt.Printf("ok: %d tests\n", ran)
+}
+
+// runTest builds and runs the program name, and reports how its output
+// differs from its .out file.
+fn runTest(name string) string {
+	// Built first, so that the compiler's warnings aren't the output.
+	var tmp string
+	switch os.mkdirTemp("", "testgloss") {
+	case Ok(d):
+		tmp = d
+	case Err(e):
+		return e.Error()
+	}
+	defer { os.RemoveAll(tmp) }
+	bin := filepath.Join(tmp, "prog")
+	build := exec.Command("gloss", "build", "-o", bin, filepath.Base(name))
+	build.Dir = filepath.Dir(name)
+	if out, err := build.CombinedOutput(); err != nil {
+		return fmt.Sprintf("build: %v\n%s", err, out)
+	}
+	cmd := exec.Command(bin)
+	cmd.Dir = filepath.Dir(name)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Sprintf("%v\n%s", err, out)
+	}
+	// (No .out file: no output.)
+	want := os.readFile(strings.TrimSuffix(name, ".gl") + ".out").unwrap([])
+	if !bytes.Equal(out, want) {
+		return fmt.Sprintf("output differs:\n--- got\n%s--- want\n%s", out, want)
+	}
+	return ""
+}
+
+// diag matches a diagnostic of the compiler: file:line:col: message.
+var diag = regexp.MustCompile(`^(?:\./)?([^:\s]+\.gl):(\d+)(?::\d+)?: (.*)$`)
+
+// errorCheck compiles the file name, whose source is src, and reports how
+// its diagnostics differ from what its // ERROR comments want.
+fn errorCheck(name, src string, flags []string) string {
+	gcflags := "-e"
+	for _, f := range flags {
+		if f != "-0" { // (-0: optimizations on, as they are)
+			gcflags += " " + f
+		}
+	}
+	cmd := exec.Command("gloss", "build", "-gcflags="+gcflags, "-o", os.DevNull, filepath.Base(name))
+	cmd.Dir = filepath.Dir(name)
+	out, _ := cmd.CombinedOutput()
+	// The messages by line (a message's continuation lines are its own).
+	got := make(map<int, []string>)
+	last := -1
+	for _, line := range strings.Split(string(out), "\n") {
+		if m := diag.FindStringSubmatch(line); m != nil && m[1] == filepath.Base(name) {
+			n := strconv.atoi(m[2]).unwrap(0)
+			// (The tests name their package p, as Go's test runner
+			// compiles them.)
+			got[n] = append(got[n], strings.ReplaceAll(m[3], "command-line-arguments.", "p."))
+			last = n
+		} else if strings.HasPrefix(line, "\t") && last >= 0 {
+			msgs := got[last]
+			msgs[len(msgs)-1] += "\n" + line
+		} else {
+			last = -1
+		}
+	}
+	var problems []string
+	for i, line := range strings.Split(src, "\n") {
+		n := i + 1
+		var comment string
+		if Some(at) := strings.Index(line, "// ERROR ") {
+			comment = line[at+len("// ERROR "):]
+		} else {
+			continue
+		}
+		var res []string
+		switch quoted(comment) {
+		case Ok(r):
+			res = r
+		case Err(e):
+			problems = append(problems, fmt.Sprintf("%d: bad ERROR comment: %s", n, e))
+			continue
+		}
+		msgs := got[n]
+		delete(got, n)
+		matched := make([]bool, len(msgs))
+		for _, re := range res {
+			rx, err := regexp.Compile(re)
+			if err != nil {
+				problems = append(problems, fmt.Sprintf("%d: bad regexp %q: %v", n, re, err))
+				continue
+			}
+			any := false
+			for j, m := range msgs {
+				if rx.MatchString(m) {
+					matched[j] = true
+					any = true
+				}
+			}
+			if !any {
+				problems = append(problems, fmt.Sprintf("%d: no error matches %q (got %q)", n, re, msgs))
+			}
+		}
+		for j, m := range msgs {
+			if !matched[j] {
+				problems = append(problems, fmt.Sprintf("%d: unexpected error: %s", n, m))
+			}
+		}
+	}
+	var lines []int
+	for n := range got {
+		lines = append(lines, n)
+	}
+	sort.Ints(lines)
+	for _, n := range lines {
+		for _, m := range got[n] {
+			problems = append(problems, fmt.Sprintf("%d: unexpected error: %s", n, m))
+		}
+	}
+	return strings.Join(problems, "\n")
+}
+
+// errQuotes matches the regexps of an ERROR comment, which are quoted
+// but not escaped: "a \(b\)" is the regexp a \(b\).
+var errQuotes = regexp.MustCompile(`"([^"]*)"|` + "`([^`]*)`")
+
+// quoted returns the regexps of the ERROR comment text s.
+fn quoted(s string) Result<[]string, string> {
+	var out []string
+	for _, m := range errQuotes.FindAllStringSubmatch(s, -1) {
+		out = append(out, m[1] + m[2])
+	}
+	if len(out) == 0 {
+		return Err("no regexp")
+	}
+	return Ok(out)
+}
+
+fn indent(s string) string {
+	return "\t" + strings.ReplaceAll(strings.TrimRight(s, "\n"), "\n", "\n\t")
+}
+
+fn fail(msg string) {
+	fmt.Fprintln(os.Stderr, "testgloss:", msg)
+	os.Exit(2)
+}
