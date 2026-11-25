@@ -11,10 +11,12 @@ runtime and libraries.
 - [doc/gloss](doc/gloss): the design, and how Gloss came to build itself
   (`selfhost.md`).
 
-Building needs a Gloss toolchain (see GLOSS.md, "Building"):
+Building needs a Gloss toolchain; on a fresh checkout `install.sh`
+downloads one from the repository's releases (needs `gh`, signed in; see
+GLOSS.md, "Building"):
 
 ```sh
-GLOSS_BOOTSTRAP=/path/to/toolchain misc/gloss/install.sh
+misc/gloss/install.sh
 ```
 
 Gloss began as a fork of the Go toolchain, and much of it is Go's code,

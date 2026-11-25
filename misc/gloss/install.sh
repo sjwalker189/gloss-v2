@@ -12,7 +12,8 @@
 # Gloss is written in Gloss, so a Gloss toolchain builds it: the one in
 # $GLOSS_BOOTSTRAP (a Gloss tree, or a directory misc/gloss/bootstrap.sh
 # made, holding bin/gloss and pkg/tool/<os>_<arch>), or else the one this
-# checkout has installed, which builds its successor. It builds the
+# checkout has installed, which builds its successor. A checkout with
+# neither fetches a published one (misc/gloss/fetch-bootstrap.sh). It builds the
 # toolchain twice: with the bootstrap (stage 1), then with stage 1
 # (stage 2, which is installed).
 set -e
@@ -20,8 +21,15 @@ GOROOT=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
 export GOROOT
 unset GOOS GOARCH GOFLAGS
 boot=${GLOSS_BOOTSTRAP:-$GOROOT}
+if [ -z "$GLOSS_BOOTSTRAP" ] && [ ! -x "$boot/bin/gloss" ]; then
+	# A fresh checkout: fetch a published bootstrap toolchain.
+	boot=$("$GOROOT/misc/gloss/fetch-bootstrap.sh") || {
+		echo "install.sh: no Gloss toolchain to build with: set GLOSS_BOOTSTRAP to one (see misc/gloss/bootstrap.sh)" >&2
+		exit 2
+	}
+fi
 if [ ! -x "$boot/bin/gloss" ]; then
-	echo "install.sh: no Gloss toolchain to build with: set GLOSS_BOOTSTRAP to one (see misc/gloss/bootstrap.sh)" >&2
+	echo "install.sh: no Gloss toolchain in $boot (bin/gloss)" >&2
 	exit 2
 fi
 host=$("$boot/bin/gloss" env GOHOSTOS)_$("$boot/bin/gloss" env GOHOSTARCH)

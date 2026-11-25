@@ -356,12 +356,19 @@ tree, in two stages, and installs it (`bin/gloss`, and `glossc`,
 
 ```sh
 misc/gloss/install.sh                                   # with the toolchain installed here
-GLOSS_BOOTSTRAP=/path/to/toolchain misc/gloss/install.sh  # on a fresh checkout
+GLOSS_BOOTSTRAP=/path/to/toolchain misc/gloss/install.sh  # with a toolchain from elsewhere
 ```
 
-`misc/gloss/bootstrap.sh dir [goos/goarch]` makes such a bootstrap
-toolchain from an installed tree, for darwin/arm64, linux/arm64 or
-linux/amd64. `misc/gloss/gloss-wrapper.sh` runs the toolchain from
+On a fresh checkout, with no toolchain installed and no `GLOSS_BOOTSTRAP`,
+`install.sh` downloads a bootstrap toolchain for this machine from the
+repository's newest `bootstrap-*` GitHub release
+(`misc/gloss/fetch-bootstrap.sh`; it needs `gh`, signed in, and caches the
+toolchain in `~/.cache/gloss`). `misc/gloss/release-bootstrap.sh`
+publishes a new one from HEAD; do so when the compiler's source starts
+using something an older toolchain cannot compile.
+
+`misc/gloss/bootstrap.sh dir [goos/goarch]` makes a bootstrap toolchain
+from an installed tree, for darwin/arm64, linux/arm64 or linux/amd64. `misc/gloss/gloss-wrapper.sh` runs the toolchain from
 anywhere: symlink it onto your `PATH` as `gloss`. It pins `GOROOT` to this
 tree.
 
