@@ -1,0 +1,222 @@
+// Copyright 2023 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package inlheur
+
+import (
+	"cmd/glossc/backend/base"
+	"cmd/glossc/backend/ir"
+	"cmd/glossc/backend/typecheck"
+	"cmd/glossc/backend/types"
+	"cmd/glossc/internal/obj"
+	"cmd/glossc/internal/src"
+	"cmd/glossc/internal/sys"
+	"go/constant"
+	"testing"
+)
+
+var pos src.XPos
+var local *types.Pkg
+var f *ir.Func
+
+fn init() {
+	types.ptrSize = 8
+	types.regSize = 8
+	types.maxWidth = 1 << 50
+	base.ctxt = &obj.Link(arch: &obj.LinkArch(Arch: &sys.Arch(alignment: 1, canMergeLoads: true)))
+
+	typecheck.initUniverse()
+	local = types.newPkg("", "")
+	val fsym = &types.Sym(
+		pkg:  types.newPkg("my/import/path", "path"),
+		name: "function",
+	)
+	f = ir.newFunc(src.noXPos, src.noXPos, fsym, nil)
+}
+
+struct State {
+	ntab map<string, *ir.Name>
+
+	mut fn nm(name string, t *types.Type) *ir.Name {
+		if val n, ok = self.ntab[name]; ok {
+			if n.Type() != t {
+				panic("bad")
+			}
+			return n
+		}
+		val sym = local.lookup(name)
+		val nn = ir.newNameAt(pos, sym, t)
+		self.ntab[name] = nn
+		return nn
+	}
+
+	mut fn nmi64(name string) *ir.Name {
+		return self.nm(name, types.types[types.tint64])
+	}
+
+	mut fn nms(name string) *ir.Name {
+		return self.nm(name, types.types[types.tstring])
+	}
+}
+
+fn mkstate() *State {
+	return &State(
+		ntab: make(map<string, *ir.Name>),
+	)
+}
+
+fn bin(x ir.Node, op ir.Op, y ir.Node) ir.Node {
+	return ir.newBinaryExpr(pos, op, x, y)
+}
+
+fn conv(x ir.Node, t *types.Type) ir.Node {
+	return ir.newConvExpr(pos, ir.oconv, t, x)
+}
+
+fn logical(x ir.Node, op ir.Op, y ir.Node) ir.Node {
+	return ir.newLogicalExpr(pos, op, x, y)
+}
+
+fn un(op ir.Op, x ir.Node) ir.Node {
+	return ir.newUnaryExpr(pos, op, x)
+}
+
+fn liti(i i64) ir.Node {
+	return ir.newBasicLit(pos, types.types[types.tint64], constant.makeInt64(i))
+}
+
+fn lits(s string) ir.Node {
+	return ir.newBasicLit(pos, types.types[types.tstring], constant.makeString(s))
+}
+
+pub fn testClassifyIntegerCompare(t *testing.T) {
+
+	// (n < 10 || n > 100) && (n >= 12 || n <= 99 || n != 101)
+	val s = mkstate()
+	val nn = s.nmi64("n")
+	val nlt10 = bin(nn, ir.olt, liti(10))         // n < 10
+	val ngt100 = bin(nn, ir.ogt, liti(100))       // n > 100
+	val nge12 = bin(nn, ir.oge, liti(12))         // n >= 12
+	val nle99 = bin(nn, ir.ole, liti(99))         // n < 10
+	val nne101 = bin(nn, ir.one, liti(101))       // n != 101
+	val noror1 = logical(nlt10, ir.ooror, ngt100) // n < 10 || n > 100
+	val noror2 = logical(nge12, ir.ooror, nle99)  // n >= 12 || n <= 99
+	val noror3 = logical(noror2, ir.ooror, nne101)
+	val nandand = typecheck.expr(logical(noror1, ir.oandand, noror3))
+
+	val wantv = true
+	val v = shouldFoldIfNameConstant(nandand, []*ir.Name([nn]))
+	if v != wantv {
+		t.errorf("wanted shouldfold(%v) %v, got %v", nandand, wantv, v)
+	}
+}
+
+pub fn testClassifyStringCompare(t *testing.T) {
+
+	// s != "foo" && s < "ooblek" && s > "plarkish"
+	val s = mkstate()
+	val nn = s.nms("s")
+	val snefoo = bin(nn, ir.one, lits("foo"))     // s != "foo"
+	val sltoob = bin(nn, ir.olt, lits("ooblek"))  // s < "ooblek"
+	val sgtpk = bin(nn, ir.ogt, lits("plarkish")) // s > "plarkish"
+	val nandand = logical(snefoo, ir.oandand, sltoob)
+	val top = typecheck.expr(logical(nandand, ir.oandand, sgtpk))
+
+	val wantv = true
+	val v = shouldFoldIfNameConstant(top, []*ir.Name([nn]))
+	if v != wantv {
+		t.errorf("wanted shouldfold(%v) %v, got %v", top, wantv, v)
+	}
+}
+
+pub fn testClassifyIntegerArith(t *testing.T) {
+	// n+1 ^ n-3 * n/2 + n<<9 + n>>2 - n&^7
+
+	val s = mkstate()
+	val nn = s.nmi64("n")
+	val np1 = bin(nn, ir.oadd, liti(1))     // n+1
+	val nm3 = bin(nn, ir.osub, liti(3))     // n-3
+	val nd2 = bin(nn, ir.odiv, liti(2))     // n/2
+	val nls9 = bin(nn, ir.olsh, liti(9))    // n<<9
+	val nrs2 = bin(nn, ir.orsh, liti(2))    // n>>2
+	val nan7 = bin(nn, ir.oandnot, liti(7)) // n&^7
+	val c1xor = bin(np1, ir.oxor, nm3)
+	val c2mul = bin(c1xor, ir.omul, nd2)
+	val c3add = bin(c2mul, ir.oadd, nls9)
+	val c4add = bin(c3add, ir.oadd, nrs2)
+	val c5sub = bin(c4add, ir.osub, nan7)
+	val top = typecheck.expr(c5sub)
+
+	val wantv = true
+	val v = shouldFoldIfNameConstant(top, []*ir.Name([nn]))
+	if v != wantv {
+		t.errorf("wanted shouldfold(%v) %v, got %v", top, wantv, v)
+	}
+}
+
+pub fn testClassifyAssortedShifts(t *testing.T) {
+
+	val s = mkstate()
+	val nn = s.nmi64("n")
+	val badcases = []ir.Node([
+		bin(liti(3), ir.olsh, nn), // 3<<n
+		bin(liti(7), ir.orsh, nn), // 7>>n
+	])
+	for bc in badcases {
+		val wantv = false
+		val v = shouldFoldIfNameConstant(typecheck.expr(bc), []*ir.Name([nn]))
+		if v != wantv {
+			t.errorf("wanted shouldfold(%v) %v, got %v", bc, wantv, v)
+		}
+	}
+}
+
+pub fn testClassifyFloat(t *testing.T) {
+	// float32(n) + float32(10)
+	val s = mkstate()
+	val nn = s.nm("n", types.types[types.tuint32])
+	val f1 = conv(nn, types.types[types.tfloat32])
+	val f2 = conv(liti(10), types.types[types.tfloat32])
+	val add = bin(f1, ir.oadd, f2)
+
+	val wantv = false
+	val v = shouldFoldIfNameConstant(typecheck.expr(add), []*ir.Name([nn]))
+	if v != wantv {
+		t.errorf("wanted shouldfold(%v) %v, got %v", add, wantv, v)
+	}
+}
+
+pub fn testMultipleNamesAllUsed(t *testing.T) {
+	// n != 101 && m < 2
+	val s = mkstate()
+	val nn = s.nmi64("n")
+	val nm = s.nmi64("m")
+	val nne101 = bin(nn, ir.one, liti(101)) // n != 101
+	val mlt2 = bin(nm, ir.olt, liti(2))     // m < 2
+	val nandand = typecheck.expr(logical(nne101, ir.oandand, mlt2))
+
+	// all names used
+	var wantv = true
+	var v = shouldFoldIfNameConstant(nandand, []*ir.Name([nn, nm]))
+	if v != wantv {
+		t.errorf("wanted shouldfold(%v) %v, got %v", nandand, wantv, v)
+	}
+
+	// not all names used
+	wantv = false
+	v = shouldFoldIfNameConstant(nne101, []*ir.Name([nn, nm]))
+	if v != wantv {
+		t.errorf("wanted shouldfold(%v) %v, got %v", nne101, wantv, v)
+	}
+
+	// other names used.
+	val np = s.nmi64("p")
+	val pne0 = bin(np, ir.one, liti(101)) // p != 0
+	val noror = logical(nandand, ir.ooror, pne0)
+	wantv = false
+	v = shouldFoldIfNameConstant(noror, []*ir.Name([nn, nm]))
+	if v != wantv {
+		t.errorf("wanted shouldfold(%v) %v, got %v", noror, wantv, v)
+	}
+}

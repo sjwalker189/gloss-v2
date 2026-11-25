@@ -1,0 +1,201 @@
+// Copyright 2021 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package types2
+
+import (
+	"cmd/glossc/backend/syntax"
+	"fmt"
+	"path/filepath"
+	"strings"
+)
+
+// ----------------------------------------------------------------------------
+// API
+
+// A Signature represents a (non-builtin) function or method type.
+// The receiver is ignored when comparing signatures for identity.
+pub struct Signature {
+	// We need to keep the scope in Signature (rather than passing it around
+	// and store it in the Func Object) because when type-checking a function
+	// literal we call the general type checker which returns a general Type.
+	// We then unpack the *Signature and use the scope for the literal body.
+	rparams  *TypeParamList // receiver type parameters from left to right, or nil
+	tparams  *TypeParamList // type parameters from left to right, or nil
+	scope    *Scope         // function scope for package-local and non-instantiated signatures; nil otherwise
+	recv_     *Var           // nil if not a method
+	recvold  *Var           // receiver dropped via method selection; or nil
+	params_   *Tuple         // (incoming) parameters from left to right; or nil
+	results_  *Tuple         // (outgoing) results from left to right; or nil
+	variadic_ bool           // true if the last parameter's type is of the form ...T
+
+	// If recvold is the sentinel value [methExpr], then recvold should
+	// instead be sourced from params[0]. Otherwise, recvold points to
+	// the receiver of the original method signature from which this
+	// function signature was cloned via a selector expression.
+
+	// If variadic, the last element of params ordinarily has an
+	// unnamed Slice type. As a special case, in a call to append,
+	// it may be string, or a TypeParam T whose typeset ⊇ {string, []byte}.
+	// It may even be a named []byte type if a client instantiates
+	// T at such a type.
+
+	// RenameResult takes an array of (result) fields and an index, and if the indexed field
+	// does not have a name and if the result in the signature also does not have a name,
+	// then the signature and field are renamed to
+	//
+	//	fmt.Sprintf("#rv%d", i+1)
+	//
+	// the newly named object is inserted into the signature's scope,
+	// and the object and new field name are returned.
+	//
+	// The intended use for RenameResult is to allow rangefunc to assign results within a closure.
+	// This is a hack, as narrowly targeted as possible to discourage abuse.
+	pub mut fn renameResult(results []*syntax.Field, i int) (*Var, *syntax.Name) {
+		val a = results[i]
+		val obj = self.results().at(i)
+
+		if !(obj.name_ == "" || obj.name_ == "_" && a.name == nil || a.name.value == "_") {
+			panic("Cannot change an existing name")
+		}
+
+		val pos = a.pos()
+		val typ = a.Type.getTypeInfo().Type
+
+		val name = fmt.sprintf("#rv%d", i+1)
+		obj.name_ = name
+		self.scope.insert(obj)
+		obj.setScopePos(pos)
+
+		val tv = syntax.TypeAndValue(Type: typ)
+		tv.setIsValue()
+
+		val n = syntax.newName(pos, obj.name())
+		n.setTypeInfo(tv)
+
+		a.name = n
+
+		return obj, n
+	}
+
+	// Recv returns the receiver of signature s (if a method), or nil if a
+	// function. It is ignored when comparing signatures for identity.
+	//
+	// For an abstract method, Recv returns the enclosing interface either
+	// as a *[Named] or an *[Interface]. Due to embedding, an interface may
+	// contain methods whose receiver type is a different interface.
+	pub mut fn recv() *Var { return self.recv_ }
+
+	// TypeParams returns the type parameters of signature s, or nil.
+	pub mut fn typeParams() *TypeParamList { return self.tparams }
+
+	// RecvTypeParams returns the receiver type parameters of signature s, or nil.
+	pub mut fn recvTypeParams() *TypeParamList { return self.rparams }
+
+	// Params returns the parameters of signature s, or nil.
+	// See [NewSignatureType] for details of variadic functions.
+	pub mut fn params() *Tuple { return self.params_ }
+
+	// Results returns the results of signature s, or nil.
+	pub mut fn results() *Tuple { return self.results_ }
+
+	// Variadic reports whether the signature s is variadic.
+	pub mut fn variadic() bool { return self.variadic_ }
+
+	pub mut fn underlying() Type { return self }
+
+	pub mut fn string() string   { return typeString(self, nil) }
+}
+
+// sentinel value for detecting method expressions
+var methodExprSentinel = &Var()
+
+// NewSignatureType creates a new function type for the given receiver,
+// receiver type parameters, type parameters, parameters, and results.
+//
+// If variadic is set, params must hold at least one parameter and the
+// last parameter must be an unnamed slice or a type parameter whose
+// type set has an unnamed slice as common underlying type.
+//
+// As a special case, to support append([]byte, str...), for variadic
+// signatures the last parameter may also be a string type, or a type
+// parameter containing a mix of byte slices and string types in its
+// type set. It may even be a named []byte slice type resulting from
+// substitution of such a type parameter.
+//
+// If recvTypeParams is non-empty, recv must be non-nil.
+pub fn newSignatureType(recv *Var, recvTypeParams, typeParams []*TypeParam, params, results *Tuple, variadic bool) *Signature {
+	if variadic {
+		val n = params.len()
+		if n == 0 {
+			panic("variadic function must have at least one parameter")
+		}
+		val last = params.at(n - 1).typ
+		var S *Slice
+		for t in typeset(last) {
+			if t == nil {
+				break
+			}
+			var s *Slice
+			if isString_(t) {
+				s = newSlice(universeByte)
+			} else {
+				// Variadic Go functions have a last parameter of type []T,
+				// suggesting we should reject a named slice type B here.
+				//
+				// However, a call to built-in append(slice, x...)
+				// where x has a TypeParam type [T ~string | ~[]byte],
+				// has the type func([]byte, T). Since a client may
+				// instantiate this type at T=B, we must permit
+				// named slice types, even when this results in a
+				// signature func([]byte, B) where type B []byte.
+				//
+				// (The caller of NewSignatureType may have no way to
+				// know that it is dealing with the append special case.)
+				s, _ = t.underlying().(*Slice)
+			}
+			if S == nil {
+				S = s
+			} else if s == nil || !identical(S, s) {
+				S = nil
+				break
+			}
+		}
+		if S == nil {
+			panic(fmt.sprintf("got %s, want variadic parameter of slice or string type", last))
+		}
+	}
+	val sig = &Signature(recv_: recv, params_: params, results_: results, variadic_: variadic)
+	if len(recvTypeParams) != 0 {
+		if recv == nil {
+			panic("function with receiver type parameters must have a receiver")
+		}
+		sig.rparams = bindTParams(recvTypeParams)
+	}
+	if len(typeParams) != 0 {
+		sig.tparams = bindTParams(typeParams)
+	}
+	return sig
+}
+
+
+// ----------------------------------------------------------------------------
+// Implementation
+
+fn unpointer(t Type) Type {
+	var t_ = t
+	for {
+		val p, _ = t_.(*Pointer)
+		if p == nil {
+			return t_
+		}
+		t_ = p.base
+	}
+}
+
+// isCGoTypeObj reports whether the given type name was created by cgo.
+fn isCGoTypeObj(obj *TypeName) bool {
+	return strings.hasPrefix(obj.name_, "_Ctype_") ||
+		strings.hasPrefix(filepath.base(obj.pos_.fileBase().filename()), "_cgo_")
+}

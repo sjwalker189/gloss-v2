@@ -1,0 +1,96 @@
+// Copyright 2023 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ld
+
+import (
+	"cmd/glossc/internal/sys"
+	"cmd/glossc/backend/link/loader"
+	"cmd/glossc/backend/link/sym"
+	"cmp"
+	"slices"
+)
+
+var sehp struct {
+	pdata []sym.LoaderSym
+	xdata []sym.LoaderSym
+}
+
+// collectSEH collects the SEH unwind information for all functions and organizes
+// it into .pdata and .xdata sections.
+fn collectSEH(ctxt *Link) {
+	switch ctxt.arch.family {
+	case sys.amd64:
+		collectSEHAMD64(ctxt)
+	}
+}
+
+fn collectSEHAMD64(ctxt *Link) {
+	val ldr = ctxt.loader
+	val mkSecSym = fn(name string, kind sym.SymKind) *loader.SymbolBuilder {
+		val s = ldr.createSymForUpdate(name, 0)
+		s.setType(kind)
+		s.setAlign(4)
+		return s
+	}
+	val pdata = mkSecSym(".pdata", sym.ssehsect)
+	val xdata = mkSecSym(".xdata", sym.ssehsect)
+	// The .xdata entries have very low cardinality
+	// as it only contains frame pointer operations,
+	// which are very similar across functions.
+	// These are referenced by .pdata entries using
+	// an RVA, so it is possible, and binary-size wise,
+	// to deduplicate .xdata entries.
+	val uwcache = make(map<string, i64>) // aux symbol name --> .xdata offset
+	struct PdataEntry {
+		start    sym.LoaderSym
+		xdataOff i64
+	}
+	var entries []PdataEntry
+	for s in ctxt.textp {
+		if val fi = ldr.funcInfo(s); !fi.valid() {
+			continue
+		}
+		val uw = ldr.sehUnwindSym(s)
+		if uw == 0 {
+			continue
+		}
+		val name = ctxt.symName(uw)
+		var off, cached = uwcache[name]
+		if !cached {
+			off = xdata.size()
+			uwcache[name] = off
+			xdata.addBytes(ldr.data(uw))
+			// The SEH unwind data can contain relocations,
+			// make sure those are copied over.
+			val rels = ldr.relocs(uw)
+			for var i = 0; i < rels.count(); i++ {
+				val r = rels.at(i)
+				val rel, _ = xdata.addRel(r.Type())
+				rel.setOff(i32(off) + r.off())
+				rel.setSiz(r.siz())
+				rel.setSym(r.sym())
+				rel.setAdd(r.add())
+			}
+		}
+
+		entries = append(entries, PdataEntry(start: s, xdataOff: off))
+	}
+	slices.sortFunc(entries, fn(a, b PdataEntry) int {
+		return cmp.compare(ldr.symAddr(a.start), ldr.symAddr(b.start))
+	})
+	for ent in entries {
+		// Reference:
+		// https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64#struct-runtime_function
+		pdata.addPEImageRelativeAddrPlus(ctxt.arch, ent.start, 0)                      // function start address
+		pdata.addPEImageRelativeAddrPlus(ctxt.arch, ent.start, ldr.symSize(ent.start)) // function end address
+		pdata.addPEImageRelativeAddrPlus(ctxt.arch, xdata.sym(), ent.xdataOff)         // xdata symbol offset
+	}
+	if pdata.size() > 0 {
+		sehp.pdata = append(sehp.pdata, pdata.sym())
+	}
+	if xdata.size() > 0 {
+		sehp.xdata = append(sehp.xdata, xdata.sym())
+	}
+}

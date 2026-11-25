@@ -1,0 +1,970 @@
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssa
+
+import "cmd/glossc/internal/hash"
+import "io"
+import "os"
+import "path/filepath"
+
+import (
+	"cmd/glossc/backend/abi"
+	"cmd/glossc/backend/base"
+	"cmd/glossc/backend/ir"
+	"cmd/glossc/backend/typecheck"
+	"cmd/glossc/backend/types"
+	"cmd/glossc/internal/obj"
+	"cmd/glossc/internal/src"
+	"fmt"
+	"math"
+	"strings"
+)
+
+// A Func represents a Go func declaration (or function literal) and its body.
+// This package compiles each Func independently.
+// Funcs are single-use; a new Func must be created for every compiled function.
+pub struct Func {
+	pub config *Config     // architecture information
+	pub cache  *Cache      // re-usable cache
+	fe     Frontend    // frontend state associated with this Func, callbacks into compiler frontend
+	pass   *Pass       // current pass information (name, options, etc.)
+	pub name   string      // e.g. NewFunc or (*Func).NumBlocks (no package prefix)
+	pub Type   *types.Type // type signature of the function.
+	pub blocks []*Block    // unordered set of all basic blocks (note: not indexable by ID)
+	pub entry  *Block      // the entry basic block
+
+	bid IdAlloc // block ID allocator
+	vid IdAlloc // value ID allocator
+
+	pub HTMLWriter     *HTMLWriter    // html writer, for debugging
+	pub printOrHtmlSSA bool           // true if GOSSAFUNC matches, true even if fe.Log() (spew phase results to stdout) is false.  There's an odd dependence on this in debug.go for method logf.
+	ruleMatches    map<string, int> // number of times countRule was called during compilation for any given string
+	pub ABI0           *abi.ABIConfig // ABI configuration for ABI0
+	pub ABI1           *abi.ABIConfig // ABI configuration for ABIInternal
+	pub ABISelf        *abi.ABIConfig // ABI for function being compiled
+	pub ABIDefault     *abi.ABIConfig // ABI for rtcall and other no-parsed-signature/pragma functions.
+
+	maxCPUFeatures CPUfeatures // union of all the CPU features in all the blocks.
+
+	scheduled   bool  // Values in Blocks are in final order
+	laidout     bool  // Blocks are ordered
+	pub noSplit     bool  // true if function is marked as nosplit.  Used by schedule check pass.
+	dumpFileSeq u8 // the sequence numbers of dump file. (%s_%02d__%s.dump", funcname, dumpFileSeq, phaseName)
+	pub isPgoHot    bool
+	pub deferReturn *Block // avoid creating more than one deferreturn if there's multiple calls to deferproc-etc.
+
+	// when register allocation is done, maps value ids to locations
+	pub regAlloc []Location
+
+	// temporary registers allocated to rare instructions
+	tempRegs map<ID, *Register>
+
+	// map from LocalSlot to set of Values that we want to store in that slot.
+	pub namedValues map<LocalSlot, []*Value>
+	// Names is a copy of NamedValues.Keys. We keep a separate list
+	// of keys to make iteration order deterministic.
+	pub names []*LocalSlot
+	// Canonicalize root/top-level local slots, and canonicalize their pieces.
+	// Because LocalSlot pieces refer to their parents with a pointer, this ensures that equivalent slots really are equal.
+	pub canonicalLocalSlots  map<LocalSlot, *LocalSlot>
+	pub canonicalLocalSplits map<LocalSlotSplitKey, *LocalSlot>
+
+	// RegArgs is a slice of register-memory pairs that must be spilled and unspilled in the uncommon path of function entry.
+	pub regArgs []Spill
+	// OwnAux describes parameters and results for this function.
+	pub ownAux *AuxCall
+	// CloSlot holds the compiler-synthesized name (".closureptr")
+	// where we spill the closure pointer for range func bodies.
+	pub cloSlot *ir.Name
+
+	freeValues *Value // free Values linked by argstorage[0].  All other fields except ID are 0/nil.
+	freeBlocks *Block // free Blocks linked by succstorage[0].b.  All other fields except ID are 0/nil.
+
+	cachedPostorder  []*Block   // cached postorder traversal
+	cachedIdom       []*Block   // cached immediate dominators
+	cachedSdom       SparseTree // cached dominator tree
+	cachedLoopnest   *Loopnest  // cached loop nest information
+	cachedLineStarts *Xposmap   // cached map/set of xpos to integers
+
+	auxmap    Auxmap             // map from aux values to opaque ids used by CSE
+	constants map<i64, []*Value> // constants cache, keyed by constant value; users must check value's Op and Type
+
+	// DumpFileForPhase creates a file from the function name and phase name,
+	// warning and returning nil if this is not possible.
+	pub mut fn dumpFileForPhase(phaseName string) io.WriteCloser {
+		self.dumpFileSeq++
+		var fname = fmt.sprintf("%s_%02d__%s.dump", self.name, int(self.dumpFileSeq), phaseName)
+		fname = strings.replaceAll(fname, " ", "_")
+		fname = strings.replaceAll(fname, "/", "_")
+		fname = strings.replaceAll(fname, ":", "_")
+
+		if val ssaDir = os.getenv("GOSSADIR"); ssaDir != "" {
+			fname = filepath.join(ssaDir, fname)
+		}
+
+		val fi, err = os.create(fname).get()
+		if err != nil {
+			self.warnl(src.noXPos, "Unable to create after-phase dump file %s", fname)
+			return nil
+		}
+		return fi
+	}
+
+	// dumpFile creates a file from the phase name and function name
+	// Dumping is done to files to avoid buffering huge strings before
+	// output.
+	mut fn dumpFile(phaseName string) {
+		val fi = self.dumpFileForPhase(phaseName)
+		if fi != nil {
+			val p = StringFuncPrinter(w: fi)
+			fprintFunc(p, self)
+			fi.close()
+		}
+	}
+
+	// dominatorsLTOrig runs Lengauer-Tarjan to compute a dominator tree starting at entry.
+	mut fn dominatorsLTOrig(entry *Block) []*Block {
+		// Adapted directly from the original TOPLAS article's "simple" algorithm
+
+		val maxBlockID = entry.Func.numBlocks()
+		val scratch = self.cache.allocIDSlice(7 * maxBlockID)
+		defer self.cache.freeIDSlice(scratch)
+		val semi = scratch[0*maxBlockID : 1*maxBlockID]
+		val vertex = scratch[1*maxBlockID : 2*maxBlockID]
+		val label = scratch[2*maxBlockID : 3*maxBlockID]
+		val parent = scratch[3*maxBlockID : 4*maxBlockID]
+		val ancestor = scratch[4*maxBlockID : 5*maxBlockID]
+		val bucketHead = scratch[5*maxBlockID : 6*maxBlockID]
+		val bucketLink = scratch[6*maxBlockID : 7*maxBlockID]
+
+		// This version uses integers for most of the computation,
+		// to make the work arrays smaller and pointer-free.
+		// fromID translates from ID to *Block where that is needed.
+		val fromID = self.cache.allocBlockSlice(maxBlockID)
+		defer self.cache.freeBlockSlice(fromID)
+		for v in self.blocks {
+			fromID[v.ID] = v
+		}
+		val idom = make([]*Block, maxBlockID)
+
+		// Step 1. Carry out a depth first search of the problem graph. Number
+		// the vertices from 1 to n as they are reached during the search.
+		val n = self.dfsOrig(entry, semi, vertex, label, parent)
+
+		for var i = n; i >= 2; i-- {
+			val w = vertex[i]
+
+			// step2 in TOPLAS paper
+			for e in fromID[w].preds {
+				val v = e.b
+				if semi[v.ID] == 0 {
+					// skip unreachable predecessor
+					// not in original, but we're using existing pred instead of building one.
+					continue
+				}
+				val u = evalOrig(v.ID, ancestor, semi, label)
+				if semi[u] < semi[w] {
+					semi[w] = semi[u]
+				}
+			}
+
+			// add w to bucket[vertex[semi[w]]]
+			// implement bucket as a linked list implemented
+			// in a pair of arrays.
+			val vsw = vertex[semi[w]]
+			bucketLink[w] = bucketHead[vsw]
+			bucketHead[vsw] = w
+
+			linkOrig(parent[w], w, ancestor)
+
+			// step3 in TOPLAS paper
+			for var v = bucketHead[parent[w]]; v != 0; v = bucketLink[v] {
+				val u = evalOrig(v, ancestor, semi, label)
+				if semi[u] < semi[v] {
+					idom[v] = fromID[u]
+				} else {
+					idom[v] = fromID[parent[w]]
+				}
+			}
+		}
+		// step 4 in toplas paper
+		for var i = ID(2); i <= n; i++ {
+			val w = vertex[i]
+			if idom[w].ID != vertex[semi[w]] {
+				idom[w] = idom[idom[w].ID]
+			}
+		}
+
+		return idom
+	}
+
+	// dfsOrig performs a depth first search over the blocks starting at entry block
+	// (in arbitrary order).  This is a de-recursed version of dfs from the
+	// original Tarjan-Lengauer TOPLAS article.  It's important to return the
+	// same values for parent as the original algorithm.
+	mut fn dfsOrig(entry *Block, semi, vertex, label, parent []ID) ID {
+		var n = ID(0)
+		var s = make([]*Block, 0, 256)
+		s = append(s, entry)
+
+		for len(s) > 0 {
+			val v = s[len(s)-1]
+			s = s[:len(s)-1]
+			// recursing on v
+
+			if semi[v.ID] != 0 {
+				continue // already visited
+			}
+			n++
+			semi[v.ID] = n
+			vertex[n] = v.ID
+			label[v.ID] = v.ID
+			// ancestor[v] already zero
+			for e in v.succs {
+				val w = e.b
+				// if it has a dfnum, we've already visited it
+				if semi[w.ID] == 0 {
+					// yes, w can be pushed multiple times.
+					s = append(s, w)
+					parent[w.ID] = v.ID // keep overwriting this till it is visited.
+				}
+			}
+		}
+		return n
+	}
+
+	// NumBlocks returns an integer larger than the id of any Block in the Func.
+	pub mut fn numBlocks() int {
+		return self.bid.num()
+	}
+
+	// NumValues returns an integer larger than the id of any Value in the Func.
+	pub mut fn numValues() int {
+		return self.vid.num()
+	}
+
+	// NameABI returns the function name followed by comma and the ABI number.
+	// This is intended for use with GOSSAFUNC and HTML dumps, and differs from
+	// the linker's "<1>" convention because "<" and ">" require shell quoting
+	// and are not legal file names (for use with GOSSADIR) on Windows.
+	pub mut fn nameABI() string {
+		return funcNameABI(self.name, self.ABISelf.which())
+	}
+
+	// newSparseSet returns a sparse set that can store at least up to n integers.
+	mut fn newSparseSet(n int) *SparseSet {
+		return self.cache.allocSparseSet(n)
+	}
+
+	// retSparseSet returns a sparse set to the config's cache of sparse
+	// sets to be reused by f.newSparseSet.
+	mut fn retSparseSet(ss *SparseSet) {
+		self.cache.freeSparseSet(ss)
+	}
+
+	// newSparseMap returns a sparse map that can store at least up to n integers.
+	mut fn newSparseMap(n int) *SparseMap {
+		return self.cache.allocSparseMap(n)
+	}
+
+	// retSparseMap returns a sparse map to the config's cache of sparse
+	// sets to be reused by f.newSparseMap.
+	mut fn retSparseMap(ss *SparseMap) {
+		self.cache.freeSparseMap(ss)
+	}
+
+	// newSparseMapPos returns a sparse map that can store at least up to n integers.
+	mut fn newSparseMapPos(n int) *SparseMapPos {
+		return self.cache.allocSparseMapPos(n)
+	}
+
+	// retSparseMapPos returns a sparse map to the config's cache of sparse
+	// sets to be reused by f.newSparseMapPos.
+	mut fn retSparseMapPos(ss *SparseMapPos) {
+		self.cache.freeSparseMapPos(ss)
+	}
+
+	// newPoset returns a new poset from the internal cache
+	mut fn newPoset() *Poset {
+		if len(self.cache.scrPoset) > 0 {
+			val po = self.cache.scrPoset[len(self.cache.scrPoset)-1]
+			self.cache.scrPoset = self.cache.scrPoset[:len(self.cache.scrPoset)-1]
+			return po
+		}
+		return newPoset()
+	}
+
+	// retPoset returns a poset to the internal cache
+	mut fn retPoset(po *Poset) {
+		self.cache.scrPoset = append(self.cache.scrPoset, po)
+	}
+
+	mut fn localSlotAddr(slot LocalSlot) *LocalSlot {
+		var a, ok = self.canonicalLocalSlots[slot]
+		if !ok {
+			a = &LocalSlot()
+			*a = slot // don't escape slot
+			self.canonicalLocalSlots[slot] = a
+		}
+		return a
+	}
+
+	pub mut fn splitString(name *LocalSlot) (*LocalSlot, *LocalSlot) {
+		val ptrType = types.newPtr(types.types[types.tuint8])
+		val lenType = types.types[types.tint]
+		// Split this string up into two separate variables.
+		val p = self.splitSlot(name, ".ptr", 0, ptrType)
+		val l = self.splitSlot(name, ".len", ptrType.size(), lenType)
+		return p, l
+	}
+
+	pub mut fn splitInterface(name *LocalSlot) (*LocalSlot, *LocalSlot) {
+		val n = name.n
+		val u = types.types[types.tuintptr]
+		val t = types.newPtr(types.types[types.tuint8])
+		// Split this interface up into two separate variables.
+		var sfx = ".itab"
+		if n.Type().isEmptyInterface() {
+			sfx = ".type"
+		}
+		val c = self.splitSlot(name, sfx, 0, u) // see comment in typebits.Set
+		val d = self.splitSlot(name, ".data", u.size(), t)
+		return c, d
+	}
+
+	pub mut fn splitSlice(name *LocalSlot) (*LocalSlot, *LocalSlot, *LocalSlot) {
+		val ptrType = types.newPtr(name.Type.elem())
+		val lenType = types.types[types.tint]
+		val p = self.splitSlot(name, ".ptr", 0, ptrType)
+		val l = self.splitSlot(name, ".len", ptrType.size(), lenType)
+		val c = self.splitSlot(name, ".cap", ptrType.size()+lenType.size(), lenType)
+		return p, l, c
+	}
+
+	pub mut fn splitComplex(name *LocalSlot) (*LocalSlot, *LocalSlot) {
+		val s = name.Type.size() / 2
+		var t *types.Type
+		if s == 8 {
+			t = types.types[types.tfloat64]
+		} else {
+			t = types.types[types.tfloat32]
+		}
+		val r = self.splitSlot(name, ".real", 0, t)
+		val i = self.splitSlot(name, ".imag", t.size(), t)
+		return r, i
+	}
+
+	pub mut fn splitInt64(name *LocalSlot) (*LocalSlot, *LocalSlot) {
+		var t *types.Type
+		if name.Type.isSigned() {
+			t = types.types[types.tint32]
+		} else {
+			t = types.types[types.tuint32]
+		}
+		if self.config.bigEndian {
+			return self.splitSlot(name, ".hi", 0, t), self.splitSlot(name, ".lo", t.size(), types.types[types.tuint32])
+		}
+		return self.splitSlot(name, ".hi", t.size(), t), self.splitSlot(name, ".lo", 0, types.types[types.tuint32])
+	}
+
+	pub mut fn splitStruct(name *LocalSlot, i int) *LocalSlot {
+		val st = name.Type
+		return self.splitSlot(name, st.fieldName(i), st.fieldOff(i), st.fieldType(i))
+	}
+
+	pub mut fn splitArray(name *LocalSlot) *LocalSlot {
+		val n = name.n
+		val at = name.Type
+		if at.numElem() != 1 {
+			base.fatalfAt(n.pos(), "bad array size")
+		}
+		val et = at.elem()
+		return self.splitSlot(name, "[0]", 0, et)
+	}
+
+	pub mut fn splitSlot(name *LocalSlot, sfx string, offset i64, t *types.Type) *LocalSlot {
+		val lssk = LocalSlotSplitKey(name, offset, t)
+		if val als, ok = self.canonicalLocalSplits[lssk]; ok {
+			return als
+		}
+		// Note: the _ field may appear several times.  But
+		// have no fear, identically-named but distinct Autos are
+		// ok, albeit maybe confusing for a debugger.
+		val ls = self.fe.splitSlot(name, sfx, offset, t)
+		self.canonicalLocalSplits[lssk] = &ls
+		return &ls
+	}
+
+	// newValue allocates a new Value with the given fields and places it at the end of b.Values.
+	mut fn newValue(op Op, t *types.Type, b *Block, pos src.XPos) *Value {
+		var pos_ = pos
+		var v *Value
+		if self.freeValues != nil {
+			v = self.freeValues
+			self.freeValues = v.argstorage[0]
+			v.argstorage[0] = nil
+		} else {
+			val ID = self.vid.get()
+			if int(ID) < len(self.cache.values) {
+				v = &self.cache.values[ID]
+				v.ID = ID
+			} else {
+				v = &Value(ID: ID)
+			}
+		}
+		v.op = op
+		v.Type = t
+		v.block = b
+		if notStmtBoundary(op) {
+			pos_ = pos_.withNotStmt()
+		}
+		v.pos = pos_
+		b.values = append(b.values, v)
+		return v
+	}
+
+	// newValueNoBlock allocates a new Value with the given fields.
+	// The returned value is not placed in any block.  Once the caller
+	// decides on a block b, it must set b.Block and append
+	// the returned value to b.Values.
+	mut fn newValueNoBlock(op Op, t *types.Type, pos src.XPos) *Value {
+		var pos_ = pos
+		var v *Value
+		if self.freeValues != nil {
+			v = self.freeValues
+			self.freeValues = v.argstorage[0]
+			v.argstorage[0] = nil
+		} else {
+			val ID = self.vid.get()
+			if int(ID) < len(self.cache.values) {
+				v = &self.cache.values[ID]
+				v.ID = ID
+			} else {
+				v = &Value(ID: ID)
+			}
+		}
+		v.op = op
+		v.Type = t
+		v.block = nil // caller must fix this.
+		if notStmtBoundary(op) {
+			pos_ = pos_.withNotStmt()
+		}
+		v.pos = pos_
+		return v
+	}
+
+	// LogStat writes a string key and int value as a warning in a
+	// tab-separated format easily handled by spreadsheets or awk.
+	// file names, lines, and function names are included to provide enough (?)
+	// context to allow item-by-item comparisons across runs.
+	// For example:
+	// awk 'BEGIN {FS="\t"} $3~/TIME/{sum+=$4} END{print "t(ns)=",sum}' t.log
+	pub mut fn logStat(key string, args ...any) {
+		var value = ""
+		for a in args {
+			value += fmt.sprintf("\t%v", a)
+		}
+		var n = "missing_pass"
+		if self.pass != nil {
+			n = strings.replaceAll(self.pass.name, " ", "_")
+		}
+		self.warnl(self.entry.pos, "\t%s\t%s%s\t%s", n, key, value, self.name)
+	}
+
+	// unCacheLine removes v from f's constant cache "line" for aux,
+	// resets v.InCache when it is found (and removed),
+	// and returns whether v was found in that line.
+	mut fn unCacheLine(v *Value, aux i64) bool {
+		val vv = self.constants[aux]
+		for i, cv in vv {
+			if v == cv {
+				vv[i] = vv[len(vv)-1]
+				vv[len(vv)-1] = nil
+				self.constants[aux] = vv[0 : len(vv)-1]
+				v.inCache = false
+				return true
+			}
+		}
+		return false
+	}
+
+	// unCache removes v from f's constant cache.
+	mut fn unCache(v *Value) {
+		if v.inCache {
+			var aux = v.auxInt
+			if self.unCacheLine(v, aux) {
+				return
+			}
+			if aux == 0 {
+				switch v.op {
+				case opConstNil:
+					aux = constNilMagic
+				case opConstSlice:
+					aux = constSliceMagic
+				case opConstString:
+					aux = constEmptyStringMagic
+				case opConstInterface:
+					aux = constInterfaceMagic
+				}
+				if aux != 0 && self.unCacheLine(v, aux) {
+					return
+				}
+			}
+			self.fatalf("unCached value %s not found in cache, auxInt=0x%x, adjusted aux=0x%x", v.longString(), v.auxInt, aux)
+		}
+	}
+
+	// freeValue frees a value. It must no longer be referenced or have any args.
+	mut fn freeValue(v *Value) {
+		if v.block == nil {
+			self.fatalf("trying to free an already freed value")
+		}
+		if v.uses != 0 {
+			self.fatalf("value %s still has %d uses", v, v.uses)
+		}
+		if len(v.args) != 0 {
+			self.fatalf("value %s still has %d args", v, len(v.args))
+		}
+		// Clear everything but ID (which we reuse).
+		val id = v.ID
+		if v.inCache {
+			self.unCache(v)
+		}
+		*v = Value()
+		v.ID = id
+		v.argstorage[0] = self.freeValues
+		self.freeValues = v
+	}
+
+	// NewBlock allocates a new Block of the given kind and places it at the end of f.Blocks.
+	pub mut fn newBlock(kind BlockKind) *Block {
+		var b *Block
+		if self.freeBlocks != nil {
+			b = self.freeBlocks
+			self.freeBlocks = b.succstorage[0].b
+			b.succstorage[0].b = nil
+		} else {
+			val ID = self.bid.get()
+			if int(ID) < len(self.cache.blocks) {
+				b = &self.cache.blocks[ID]
+				b.ID = ID
+			} else {
+				b = &Block(ID: ID)
+			}
+		}
+		b.kind = kind
+		b.Func = self
+		b.preds = b.predstorage[:0]
+		b.succs = b.succstorage[:0]
+		b.values = b.valstorage[:0]
+		self.blocks = append(self.blocks, b)
+		self.invalidateCFG()
+		return b
+	}
+
+	mut fn freeBlock(b *Block) {
+		if b.Func == nil {
+			self.fatalf("trying to free an already freed block")
+		}
+		// Clear everything but ID (which we reuse).
+		val id = b.ID
+		*b = Block()
+		b.ID = id
+		b.succstorage[0].b = self.freeBlocks
+		self.freeBlocks = b
+	}
+
+	// constVal returns a constant value for c.
+	mut fn constVal(op Op, t *types.Type, c i64, setAuxInt bool) *Value {
+		if self.constants == nil {
+			self.constants = make(map<i64, []*Value>)
+		}
+		val vv = self.constants[c]
+		for v in vv {
+			if v.op == op && v.Type.compare(t) == types.cmPeq {
+				if setAuxInt && v.auxInt != c {
+					panic(fmt.sprintf("cached const %s should have AuxInt of %d", v.longString(), c))
+				}
+				return v
+			}
+		}
+		var v *Value
+		if setAuxInt {
+			v = self.entry.newValue0I(src.noXPos, op, t, c)
+		} else {
+			v = self.entry.newValue0(src.noXPos, op, t)
+		}
+		self.constants[c] = append(vv, v)
+		v.inCache = true
+		return v
+	}
+
+	// ConstBool returns an int constant representing its argument.
+	pub mut fn constBool(t *types.Type, c bool) *Value {
+		var i = i64(0)
+		if c {
+			i = 1
+		}
+		return self.constVal(opConstBool, t, i, true)
+	}
+
+	pub mut fn constInt8(t *types.Type, c i8) *Value {
+		return self.constVal(opConst8, t, i64(c), true)
+	}
+
+	pub mut fn constInt16(t *types.Type, c i16) *Value {
+		return self.constVal(opConst16, t, i64(c), true)
+	}
+
+	pub mut fn constInt32(t *types.Type, c i32) *Value {
+		return self.constVal(opConst32, t, i64(c), true)
+	}
+
+	pub mut fn constInt64(t *types.Type, c i64) *Value {
+		return self.constVal(opConst64, t, c, true)
+	}
+
+	pub mut fn constFloat32(t *types.Type, c f64) *Value {
+		return self.constVal(opConst32F, t, i64(math.float64bits(f64(f32(c)))), true)
+	}
+
+	pub mut fn constFloat64(t *types.Type, c f64) *Value {
+		return self.constVal(opConst64F, t, i64(math.float64bits(c)), true)
+	}
+
+	pub mut fn constSlice(t *types.Type) *Value {
+		return self.constVal(opConstSlice, t, constSliceMagic, false)
+	}
+
+	pub mut fn constInterface(t *types.Type) *Value {
+		return self.constVal(opConstInterface, t, constInterfaceMagic, false)
+	}
+
+	pub mut fn constNil(t *types.Type) *Value {
+		return self.constVal(opConstNil, t, constNilMagic, false)
+	}
+
+	pub mut fn constEmptyString(t *types.Type) *Value {
+		val v = self.constVal(opConstString, t, constEmptyStringMagic, false)
+		v.aux = stringToAux("")
+		return v
+	}
+
+	pub mut fn constOffPtrSP(t *types.Type, c i64, sp *Value) *Value {
+		val v = self.constVal(opOffPtr, t, c, true)
+		if len(v.args) == 0 {
+			v.addArg(sp)
+		}
+		return v
+	}
+
+	pub mut fn frontend() Frontend                          { return self.fe }
+
+	pub mut fn warnl(pos src.XPos, msg string, args ...any) { self.fe.warnl(pos, msg, args...) }
+
+	pub mut fn logf(msg string, args ...any)                { self.fe.logf(msg, args...) }
+
+	pub mut fn log() bool                                   { return self.fe.log() }
+
+	pub mut fn fatalf(msg string, args ...any) {
+		val stats = "crashed"
+		if self.log() {
+			self.logf("  pass %s end %s\n", self.pass.name, stats)
+			printFunc(self)
+		}
+		if self.HTMLWriter != nil {
+			self.HTMLWriter.writePhase(self.pass.name, fmt.sprintf("%s <span class=\"stats\">%s</span>", self.pass.name, stats))
+			self.HTMLWriter.flushPhases()
+		}
+		self.fe.fatalf(self.entry.pos, msg, args...)
+	}
+
+	// postorder returns the reachable blocks in f in a postorder traversal.
+	mut fn postorderImpl() []*Block {
+		if self.cachedPostorder == nil {
+			self.cachedPostorder = postorder(self)
+		}
+		return self.cachedPostorder
+	}
+
+	pub mut fn postorder() []*Block {
+		return self.postorderImpl()
+	}
+
+	// Idom returns a map from block ID to the immediate dominator of that block.
+	// f.Entry.ID maps to nil. Unreachable blocks map to nil as well.
+	pub mut fn idom() []*Block {
+		if self.cachedIdom == nil {
+			self.cachedIdom = dominators(self)
+		}
+		return self.cachedIdom
+	}
+
+	// Sdom returns a sparse tree representing the dominator relationships
+	// among the blocks of f.
+	pub mut fn sdom() SparseTree {
+		if self.cachedSdom == nil {
+			self.cachedSdom = newSparseTree(self, self.idom())
+		}
+		return self.cachedSdom
+	}
+
+	// loopnest returns the loop nest information for f.
+	mut fn loopnest() *Loopnest {
+		if self.cachedLoopnest == nil {
+			self.cachedLoopnest = loopnestfor(self)
+		}
+		return self.cachedLoopnest
+	}
+
+	// invalidateCFG tells f that its CFG has changed.
+	mut fn invalidateCFG() {
+		self.cachedPostorder = nil
+		self.cachedIdom = nil
+		self.cachedSdom = nil
+		self.cachedLoopnest = nil
+	}
+
+	// DebugHashMatch returns
+	//
+	//	base.DebugHashMatch(this function's package.name)
+	//
+	// for use in bug isolation.  The return value is true unless
+	// environment variable GOCOMPILEDEBUG=gossahash=X is set, in which case "it depends on X".
+	// See [base.DebugHashMatch] for more information.
+	pub mut fn debugHashMatch() bool {
+		if !base.hasDebugHash() {
+			return true
+		}
+		val sym = self.fe.Func().sym()
+		return base.debugHashMatchPkgFunc(sym.pkg.path, sym.name)
+	}
+
+	mut fn spSb() (sp, sb *Value) {
+		val initpos = src.noXPos // These are originally created with no position in ssa.go; if they are optimized out then recreated, should be the same.
+		for v in self.entry.values {
+			if v.op == opSB {
+				sb = v
+			}
+			if v.op == opSP {
+				sp = v
+			}
+			if sb != nil && sp != nil {
+				return
+			}
+		}
+		if sb == nil {
+			sb = self.entry.newValue0(initpos.withNotStmt(), opSB, self.config.types.uintptr)
+		}
+		if sp == nil {
+			sp = self.entry.newValue0(initpos.withNotStmt(), opSP, self.config.types.uintptr)
+		}
+		return
+	}
+
+	// useFMA allows targeted debugging w/ GOFMAHASH
+	// If you have an architecture-dependent FP glitch, this will help you find it.
+	mut fn useFMA(v *Value) bool {
+		if base.fmaHash == nil {
+			return true
+		}
+		return base.fmaHash.matchPos(v.pos, nil)
+	}
+
+	// NewLocal returns a new anonymous local variable of the given type.
+	pub mut fn newLocal(pos src.XPos, typ *types.Type) *ir.Name {
+		val nn = typecheck.tempAt(pos, self.fe.Func(), typ) // Note: adds new auto to fn.Dcl list
+		nn.setNonMergeable(true)
+		return nn
+	}
+
+	pub mut fn HTML(phase string, dot *DotWriter) string {
+		val buf = &strings.Builder()
+		if dot != nil {
+			dot.writeFuncSVG(buf, phase, self)
+		}
+		fmt.fprint(buf, "<code>")
+		val p = HtmlFuncPrinter(w: buf)
+		fprintFunc(p, self)
+
+		// fprintFunc(&buf, f) // TODO: HTML, not text, <br> for line breaks, etc.
+		fmt.fprint(buf, "</code>")
+		return buf.string()
+	}
+
+	pub mut fn string() string {
+		var buf strings.Builder
+		val p = StringFuncPrinter(w: &buf, printDead: true)
+		fprintFunc(p, self)
+		return buf.string()
+	}
+
+	// rewriteHash returns a hash of f suitable for detecting rewrite cycles.
+	mut fn rewriteHash() string {
+		val h = hash.new32()
+		val p = StringFuncPrinter(w: h, printDead: false)
+		fprintFunc(p, self)
+		return fmt.sprintf("%x", h.sum(nil))
+	}
+
+	mut fn getHome(vid ID) Location {
+		if int(vid) >= len(self.regAlloc) {
+			return nil
+		}
+		return self.regAlloc[vid]
+	}
+
+	mut fn setHome(v *Value, loc Location) {
+		for v.ID >= ID(len(self.regAlloc)) {
+			self.regAlloc = append(self.regAlloc, nil)
+		}
+		self.regAlloc[v.ID] = loc
+	}
+
+	// computeZeroMap returns a map from an ID of a memory value to
+	// a set of locations that are known to be zeroed at that memory value.
+	mut fn computeZeroMap(select1 []*Value) map<ID, ZeroRegion> {
+
+		val ptrSize = self.config.ptrSize
+		// Keep track of which parts of memory are known to be zero.
+		// This helps with removing write barriers for various initialization patterns.
+		// This analysis is conservative. We only keep track, for each memory state, of
+		// which of the first 64 words of a single object are known to be zero.
+		val zeroes = map<ID, ZeroRegion>({})
+		// Find new objects.
+		for b in self.blocks {
+			for v in b.values {
+				if val mem, ok = isNewObject(v, select1); ok {
+					// While compiling package runtime itself, we might see user
+					// calls to newobject, which will have result type
+					// unsafe.Pointer instead. We can't easily infer how large the
+					// allocated memory is, so just skip it.
+					if types.localPkg.path == "runtime" && v.Type.isUnsafePtr() {
+						continue
+					}
+
+					val nptr = min(64, v.Type.elem().size()/ptrSize)
+					zeroes[mem.ID] = ZeroRegion(base: v, mask: 1<<uint(nptr) - 1)
+				}
+			}
+		}
+		// Find stores to those new objects.
+		for {
+			var changed = false
+			for b in self.blocks {
+				// Note: iterating forwards helps convergence, as values are
+				// typically (but not always!) in store order.
+				for v in b.values {
+					if v.op != opStore {
+						continue
+					}
+					val z, ok = zeroes[v.memoryArg().ID]
+					if !ok {
+						continue
+					}
+					var ptr = v.args[0]
+					var off i64
+					var size = v.aux.(*types.Type).size()
+					for ptr.op == opOffPtr {
+						off += ptr.auxInt
+						ptr = ptr.args[0]
+					}
+					if ptr != z.base {
+						// Different base object - we don't know anything.
+						// We could even be writing to the base object we know
+						// about, but through an aliased but offset pointer.
+						// So we have to throw all the zero information we have away.
+						continue
+					}
+					// Round to cover any partially written pointer slots.
+					// Pointer writes should never be unaligned like this, but non-pointer
+					// writes to pointer-containing types will do this.
+					if val d = off % ptrSize; d != 0 {
+						off -= d
+						size += d
+					}
+					if val d = size % ptrSize; d != 0 {
+						size += ptrSize - d
+					}
+					// Clip to the 64 words that we track.
+					val minimum = max(off, 0)
+					val maximum = min(off+size, 64*ptrSize)
+
+					// Clear bits for parts that we are writing (and hence
+					// will no longer necessarily be zero).
+					for var i = minimum; i < maximum; i += ptrSize {
+						val bit = i / ptrSize
+						z.mask &^= 1 << uint(bit)
+					}
+					if z.mask == 0 {
+						// No more known zeros - don't bother keeping.
+						continue
+					}
+					// Save updated known zero contents for new store.
+					if zeroes[v.ID] != z {
+						zeroes[v.ID] = z
+						changed = true
+					}
+				}
+			}
+			if !changed {
+				break
+			}
+		}
+		if self.pass.debug > 0 {
+			fmt.printf("func %s\n", self.name)
+			for mem, z in zeroes {
+				fmt.printf("  memory=v%d ptr=%v zeromask=%b\n", mem, z.base, z.mask)
+			}
+		}
+		return zeroes
+	}
+}
+
+pub struct LocalSlotSplitKey {
+	parent *LocalSlot
+	pub off    i64       // offset of slot in N
+	pub Type   *types.Type // type of slot
+}
+
+// FuncNameABI returns n followed by a comma and the value of a.
+// This is a separate function to allow a single point encoding
+// of the format, which is used in places where there's not a Func yet.
+pub fn funcNameABI(n string, a obj.ABI) string {
+	return fmt.sprintf("%s,%d", n, a)
+}
+
+
+// These magic auxint values let us easily cache non-numeric constants
+// using the same constants map while making collisions unlikely.
+// These values are unlikely to occur in regular code and
+// are easy to grep for in case of bugs.
+const (
+	constSliceMagic       = 1122334455
+	constInterfaceMagic   = 2233445566
+	constNilMagic         = 3344556677
+	constEmptyStringMagic = 4455667788
+)
+
+
+
+
+// IsMergeCandidate returns true if variable n could participate in
+// stack slot merging. For now we're restricting the set to things to
+// items larger than what CanSSA would allow (approximateky, we disallow things
+// marked as open defer slots so as to avoid complicating liveness
+// analysis.
+pub fn isMergeCandidate(n *ir.Name) bool {
+	if base.debug.mergeLocals == 0 ||
+		base.flag.n != 0 ||
+		n.class != ir.pauto ||
+		n.Type().size() <= i64(3*types.ptrSize) ||
+		n.addrtaken() ||
+		n.nonMergeable() ||
+		n.openDeferSlot() {
+		return false
+	}
+	return true
+}

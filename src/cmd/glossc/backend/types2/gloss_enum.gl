@@ -1,0 +1,395 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// This file implements type checking of Gloss enums.
+//
+// An enum type
+//
+//	enum { Circle{r float64}; Rect(float64, float64); Empty }
+//
+// is represented as the struct type
+//
+//	struct {
+//		_    [0]struct {                       `gloss:"variants"`
+//			Circle struct{ r float64 }        `gloss:"variant,1"`
+//			Rect   (float64, float64)         `gloss:"variant,1,2"`
+//			Empty  struct{}                   `gloss:"variant"`
+//		}
+//		_0   float64
+//		_1   float64
+//		_tag uint8                            `gloss:"enum"`
+//	}
+//
+// The zero-size first field describes the variants: their names, their
+// payloads (a struct for a struct variant, a tuple for a tuple variant,
+// struct{} for a unit variant), and in each variant's tag the indices of
+// the struct fields (slots) that hold its payload's fields. The last
+// field holds the index of the value's variant.
+//
+// The payloads share storage (see enumLayout): a value holds only one
+// variant's payload, so each payload field is stored in slots that other
+// variants use too. Pointer (and Ref) fields share unsafe.Pointer slots,
+// 8-byte integer fields share uint64 slots, a string field may be split
+// into a data pointer slot and a length slot, and other fields share
+// slots of their own type. Because every slot keeps a Go type, the
+// garbage collector's pointer maps stay static and floats compare as
+// floats. Only the slots of the value's variant are set; the others are
+// zero, so that enum values compare equal exactly when they have the
+// same variant and equal payloads (an enum with a split string has
+// compiler-generated equality and hash functions). The tag is last so
+// that it fits in the slots' trailing padding.
+//
+// Values of enum types are constructed with T.V (unit variants),
+// T.V(args) (tuple variants), and T.V{elems} (struct variants), where T
+// may be omitted (.V) if the context expects an enum type. They are
+// examined with switch statements and expressions (see gloss_pattern.go).
+// The variant fields cannot be accessed directly.
+
+package types2
+
+import (
+	"cmd/glossc/backend/syntax"
+	"strconv"
+	"strings"
+
+)
+
+const (
+	enumTag     = `gloss:"enum"`
+	variantsTag = `gloss:"variants"`
+	variantTag  = `gloss:"variant` // followed by ,slot... and "
+	enumTagFld  = "_tag"
+)
+
+// AsEnumType returns the struct type representing the enum type t, or
+// nil if t is not an enum type.
+pub fn asEnumType(t Type) *Struct {
+	if t == nil || declaring(t) {
+		return nil
+	}
+	val s, _ = t.underlying().(*Struct)
+	if s == nil || !isEnumStruct(s) {
+		return nil
+	}
+	return s
+}
+
+// isEnumStruct reports whether s represents an enum type.
+fn isEnumStruct(s *Struct) bool {
+	return len(s.fields) >= 2 && len(s.tags) == len(s.fields) && s.tags[len(s.tags)-1] == enumTag && s.tags[0] == variantsTag
+}
+
+// IsNicheEnum reports whether the enum struct s is stored as a bare
+// pointer: it has two variants, the first with no payload and the second
+// with a single pointer, as Option<*T> has. Its tag is then not stored:
+// the nil pointer is the first variant. The compiler's back end gives
+// such a struct a zero-size tag field (see types.IsGlossNicheEnum).
+pub fn isNicheEnum(s *Struct) bool {
+	if !isEnumStruct(s) || len(s.fields) != 3 {
+		return false
+	}
+	val vs = enumVariants(s)
+	if len(vs.fields) != 2 || len(vs.tags) != 2 || vs.tags[0] != variantTag+`"` || vs.tags[1] != variantTag+`,1"` {
+		return false
+	}
+	switch val t = s.fields[1].typ.underlying(); typeof(t) {
+	case *Pointer:
+		return true
+	case *Basic:
+		return t.kind_ == unsafePointer
+	}
+	return false
+}
+
+// enumVariants returns the struct describing the variants of the enum
+// struct s: the element type of its zero-size first field.
+fn enumVariants(s *Struct) *Struct {
+	return s.fields[0].typ.(*Array).elem_.(*Struct)
+}
+
+// enumVariantField returns the field describing variant i of the enum
+// struct s: its name is the variant's name and its type the payload's.
+fn enumVariantField(s *Struct, i int) *Var { return enumVariants(s).fields[i] }
+
+// EnumVariant returns the name and payload type of variant i of the enum
+// struct s.
+pub fn enumVariant(s *Struct, i int) (name string, payload Type) {
+	val f = enumVariantField(s, i)
+	return f.name_, f.typ
+}
+
+// NumEnumVariants returns the number of variants of the enum struct s.
+pub fn numEnumVariants(s *Struct) int { return len(enumVariants(s).fields) }
+
+// EnumPayloadSlots returns, for each field of the payload of variant i of
+// the enum struct s, the index of the first slot holding it (see
+// EnumPayloadAtoms).
+pub fn enumPayloadSlots(s *Struct, i int) []int {
+	var slots []int
+	for a in enumPayloadAtoms(s, i) {
+		slots = append(slots, a[0])
+	}
+	return slots
+}
+
+// enumVariantIndex returns the index of the variant named name, or -1.
+fn enumVariantIndex(s *Struct, name string) int {
+	for i, f in enumVariants(s).fields {
+		if f.name_ == name {
+			return i
+		}
+	}
+	return -1
+}
+
+// payloadFields returns the fields of a variant's payload (a struct or
+// tuple type), or nil for a unit variant.
+fn payloadFields(payload Type) []*Var {
+	if val s, _ = payload.underlying().(*Struct); s != nil {
+		return s.fields
+	}
+	return nil
+}
+
+// A variantKind describes the payload of a variant.
+type VariantKind int
+
+const (
+	unitVariant VariantKind = 0 // V
+	tupleVariant VariantKind = 1                     // V(T, ...)
+	structVariant VariantKind = 2                    // V{f T; ...}
+)
+
+fn kindOfVariant(payload Type) VariantKind {
+	val s, _ = payload.underlying().(*Struct)
+	switch {
+	case s == nil || len(s.fields) == 0:
+		return unitVariant
+	case isTupleStruct(s):
+		return tupleVariant
+	}
+	return structVariant
+}
+
+// The slot classes of enum payload atoms (see enumLayout).
+var (
+	ptrSlotType  = typ[unsafePointer] // a pointer or Ref, or a string's data
+	wordSlotType = typ[Uint64]        // an 8-byte integer, or a string's length
+)
+
+// payloadAtoms returns the slot types the payload field type t is stored
+// in: one slot of a shared class for pointers (and Refs) and 8-byte
+// integers, two (data and length) for a split string, and otherwise one
+// slot of t itself.
+fn payloadAtoms(t Type, split bool) []Type {
+	if declaring(t) {
+		// A type still being declared: the enum itself, held by value,
+		// which validType reports as an invalid recursive type.
+		return []Type([t])
+	}
+	switch val u = t.underlying(); typeof(u) {
+	case *Pointer:
+		return []Type([ptrSlotType])
+	case *Basic:
+		switch {
+		case u.kind_ == unsafePointer:
+			return []Type([ptrSlotType])
+		case u.info_&isInteger != 0 && u.kind_ != untypedInt && u.kind_ != untypedRune && (u.kind_ == Int || u.kind_ == Uint || u.kind_ == Int64 || u.kind_ == Uint64 || u.kind_ == Uintptr):
+			return []Type([wordSlotType])
+		case u.info_&isString != 0 && u.kind_ != untypedString && split:
+			return []Type([ptrSlotType, wordSlotType])
+		}
+	}
+	return []Type([t])
+}
+
+// enumLayout assigns the payload fields of the variants to the enum's
+// slots and returns the slots and the variants' tags. Payload fields share
+// storage with the fields of other variants (a value only holds one
+// variant's payload): a field is stored in slots of its class (see
+// payloadAtoms), reusing slots of the same type that other variants use,
+// but each at most once per variant. Every slot keeps a Go type, so the
+// garbage collector's pointer maps stay static.
+//
+// A string field is split into a data pointer and a length when the
+// other variants' pointer and integer slots have room for them, as in
+//
+//	enum { Num(int); Var(string); Add(Ref[Expr], Ref[Expr]) }
+//
+// whose payloads fit in two pointer slots and one integer slot. An enum
+// with a split string can't be compared as the struct it is made of, so
+// the compiler generates its equality and hash functions (see
+// EnumSplitsStrings).
+fn enumLayout(pkg *Package, pos syntax.Pos, variants []*Var) (slots []*Var, vtags []string) {
+	// The most pointer and integer slots any variant needs without
+	// splitting strings: room for split strings that costs nothing.
+	var maxPtr, maxWord = 0, 0
+	for v in variants {
+		var np, nw = 0, 0
+		for pf in payloadFields(v.typ) {
+			for a in payloadAtoms(pf.typ, false) {
+				switch a {
+				case ptrSlotType:
+					np++
+				case wordSlotType:
+					nw++
+				}
+			}
+		}
+		maxPtr, maxWord = max(maxPtr, np), max(maxWord, nw)
+	}
+	for v in variants {
+		var np, nw = 0, 0
+		for pf in payloadFields(v.typ) {
+			for a in payloadAtoms(pf.typ, false) {
+				switch a {
+				case ptrSlotType:
+					np++
+				case wordSlotType:
+					nw++
+				}
+			}
+		}
+		var tag = variantTag
+		val used = make(map<int, bool>)
+		for pf in payloadFields(v.typ) {
+			var atoms = payloadAtoms(pf.typ, false)
+			if val split = payloadAtoms(pf.typ, true); len(split) == 2 && np < maxPtr && nw < maxWord {
+				atoms = split
+				np++
+				nw++
+			}
+			tag += ","
+			for j, a in atoms {
+				var k = -1
+				for i, sl in slots {
+					if !used[i] && identical(sl.typ, a) {
+						k = i
+						break
+					}
+				}
+				if k < 0 {
+					k = len(slots)
+					slots = append(slots, newField(pos, pkg, "_"+strconv.itoa(k), a, false))
+				}
+				used[k] = true
+				if j > 0 {
+					tag += "+"
+				}
+				tag += strconv.itoa(1 + k)
+			}
+		}
+		vtags = append(vtags, tag+`"`)
+	}
+	return slots, vtags
+}
+
+// EnumPayloadAtoms returns, for each field of the payload of variant i of
+// the enum struct s, the indices of the fields of s (the slots) holding
+// it: one slot, or two (data and length) for a split string.
+pub fn enumPayloadAtoms(s *Struct, i int) [][]int {
+	var tag = enumVariants(s).tags[i]
+	tag = strings.trimSuffix(strings.trimPrefix(tag, variantTag), `"`)
+	var fields [][]int
+	for f in strings.split(tag, ",") {
+		if f == "" {
+			continue
+		}
+		var slots []int
+		for a in strings.split(f, "+") {
+			val n, _ = strconvAtoi(a)
+			slots = append(slots, n)
+		}
+		fields = append(fields, slots)
+	}
+	return fields
+}
+
+// EnumSplitsStrings reports whether the enum struct s stores a string
+// payload split into a data pointer and a length.
+pub fn enumSplitsStrings(s *Struct) bool {
+	for t in enumVariants(s).tags {
+		if strings.contains(t, "+") {
+			return true
+		}
+	}
+	return false
+}
+
+// ----------------------------------------------------------------------------
+// Variants
+
+// A variantRef identifies a variant of an enum type.
+struct VariantRef {
+	enum_  Type    // enum type; a generic *Named if not instantiated
+	s     *Struct // struct representing the enum type
+	index int     // index of the variant
+
+	fn name() string      { return enumVariantField(self.s, self.index).name_ }
+
+	fn payload() Type     { return enumVariantField(self.s, self.index).typ }
+
+	fn kind() VariantKind { return kindOfVariant(self.payload()) }
+
+	// generic reports whether the enum type is generic and not instantiated.
+	fn generic() *Named {
+		if val n, _ = unalias(self.enum_).(*Named); n != nil && n.typeParams().len() > 0 && n.typeArgs().len() == 0 {
+			return n
+		}
+		return nil
+	}
+
+	// enumName returns the name of the enum type of r for error messages.
+	fn enumName() string {
+		if val g = self.generic(); g != nil {
+			return g.obj_.name_
+		}
+		return typeString(self.enum_, nil)
+	}
+}
+
+
+// isEnumValue reports whether x is a value of an enum type (or of a
+// pointer to one).
+fn isEnumValue(t Type) bool {
+	var t_ = t
+	if val p, _ = t_.underlying().(*Pointer); p != nil {
+		t_ = p.base
+	}
+	return asEnumType(t_) != nil
+}
+
+// variantPos returns the position to report errors about the variant e at.
+fn variantPos(e syntax.Expr) Poser {
+	switch val e = syntax.unparen(e); typeof(e) {
+	case *syntax.SelectorExpr:
+		return e.sel
+	case *syntax.ImplicitSelector:
+		return e.sel
+	}
+	return e
+}
+
+// enumTagField returns the field of the enum struct s holding the tag (the
+// index of the value's variant): its last field.
+fn enumTagField(s *Struct) *Var { return s.fields[len(s.fields)-1] }
+
+// EnumTagIndex returns the index of the tag field of the enum struct s.
+pub fn enumTagIndex(s *Struct) int { return len(s.fields) - 1 }
+
+// isVoid reports whether t is the unit type void, struct{}.
+fn isVoid(t Type) bool {
+	val s, _ = unalias(t).(*Struct)
+	return s != nil && len(s.fields) == 0
+}
+
+// voidValue returns the expression void() at pos.
+fn voidValue(pos syntax.Pos) syntax.Expr {
+	val fun = syntax.newName(pos, "void")
+	val call = &syntax.CallExpr()
+	call.setPos(pos)
+	call.fun = fun
+	return call
+}
+

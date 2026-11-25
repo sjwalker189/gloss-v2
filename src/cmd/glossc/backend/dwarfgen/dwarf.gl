@@ -1,0 +1,696 @@
+// Copyright 2011 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package dwarfgen
+
+import (
+	"bytes"
+	"flag"
+	"fmt"
+	"internal/buildcfg"
+	"slices"
+	"sort"
+	"strings"
+
+	"cmd/glossc/backend/base"
+	"cmd/glossc/backend/ir"
+	"cmd/glossc/backend/reflectdata"
+	"cmd/glossc/backend/ssa"
+	"cmd/glossc/backend/ssagen"
+	"cmd/glossc/backend/typecheck"
+	"cmd/glossc/backend/types"
+	"cmd/glossc/internal/dwarf"
+	"cmd/glossc/internal/obj"
+	"cmd/glossc/internal/objabi"
+	"cmd/glossc/internal/src"
+)
+
+pub fn info(ctxt *obj.Link, fnsym *obj.LSym, infosym *obj.LSym, curfn obj.Func) (scopes []dwarf.Scope, inlcalls dwarf.InlCalls) {
+	val fn_ = curfn.(*ir.Func)
+
+	if fn_.nname != nil {
+		var expect = fn_.linksym()
+		if fnsym.abi() == obj.abi0 {
+			expect = fn_.linksymABI(obj.abi0)
+		}
+		if fnsym != expect {
+			base.fatalf("unexpected fnsym: %v != %v", fnsym, expect)
+		}
+	}
+
+	// Back when there were two different *Funcs for a function, this code
+	// was not consistent about whether a particular *Node being processed
+	// was an ODCLFUNC or ONAME node. Partly this is because inlined function
+	// bodies have no ODCLFUNC node, which was it's own inconsistency.
+	// In any event, the handling of the two different nodes for DWARF purposes
+	// was subtly different, likely in unintended ways. CL 272253 merged the
+	// two nodes' Func fields, so that code sees the same *Func whether it is
+	// holding the ODCLFUNC or the ONAME. This resulted in changes in the
+	// DWARF output. To preserve the existing DWARF output and leave an
+	// intentional change for a future CL, this code does the following when
+	// fn.Op == ONAME:
+	//
+	// 1. Disallow use of createComplexVars in createDwarfVars.
+	//    It was not possible to reach that code for an ONAME before,
+	//    because the DebugInfo was set only on the ODCLFUNC Func.
+	//    Calling into it in the ONAME case causes an index out of bounds panic.
+	//
+	// 2. Do not populate apdecls. fn.Func.Dcl was in the ODCLFUNC Func,
+	//    not the ONAME Func. Populating apdecls for the ONAME case results
+	//    in selected being populated after createSimpleVars is called in
+	//    createDwarfVars, and then that causes the loop to skip all the entries
+	//    in dcl, meaning that the RecordAutoType calls don't happen.
+	//
+	// These two adjustments keep toolstash -cmp working for now.
+	// Deciding the right answer is, as they say, future work.
+	//
+	// We can tell the difference between the old ODCLFUNC and ONAME
+	// cases by looking at the infosym.Name. If it's empty, DebugInfo is
+	// being called from (*obj.Link).populateDWARF, which used to use
+	// the ODCLFUNC. If it's non-empty (the name will end in $abstract),
+	// DebugInfo is being called from (*obj.Link).DwarfAbstractFunc,
+	// which used to use the ONAME form.
+	val isODCLFUNC = infosym.name == ""
+
+	var apdecls []*ir.Name
+	// Populate decls for fn.
+	if isODCLFUNC {
+		for n in fn_.dcl {
+			if n.op() != ir.oname { // might be OTYPE or OLITERAL
+				continue
+			}
+			switch n.class {
+			case ir.pauto:
+				if !n.used() {
+					// Text == nil -> generating abstract function
+					if fnsym.Func().text != nil {
+						base.fatalf("debuginfo unused node (AllocFrame should truncate fn.Func.Dcl)")
+					}
+					continue
+				}
+			case ir.pparam, ir.pparamout:
+			default:
+				continue
+			}
+			if !shouldEmitDwarfVar(n) {
+				continue
+			}
+			apdecls = append(apdecls, n)
+			if n.Type().kind() == types.tssa {
+				// Can happen for TypeInt128 types. This only happens for
+				// spill locations, so not a huge deal.
+				continue
+			}
+			fnsym.Func().recordAutoType(reflectdata.typeLinksym(n.Type()))
+		}
+	}
+
+	var closureVars map<*ir.Name, i64>
+	if fn_.needctxt() {
+		closureVars = make(map<*ir.Name, i64>)
+		val csiter = typecheck.newClosureStructIter(fn_.closureVars)
+		for {
+			val n, _, offset = csiter.next()
+			if n == nil {
+				break
+			}
+			closureVars[n] = offset
+			if n.heapaddr != nil {
+				closureVars[n.heapaddr] = offset
+			}
+		}
+	}
+
+	val decls, dwarfVars = createDwarfVars(fnsym, isODCLFUNC, fn_, apdecls, closureVars)
+
+	// For each type referenced by the functions auto vars but not
+	// already referenced by a dwarf var, attach an R_USETYPE relocation to
+	// the function symbol to insure that the type included in DWARF
+	// processing during linking.
+	// Do the same with R_USEIFACE relocations from the function symbol for the
+	// same reason.
+	// All these R_USETYPE relocations are only looked at if the function
+	// survives deadcode elimination in the linker.
+	var typesyms = []*obj.LSym([])
+	for t in fnsym.Func().autot {
+		typesyms = append(typesyms, t)
+	}
+	for i, _ in fnsym.r {
+		if fnsym.r[i].Type == objabi.r_USEIFACE && !strings.hasPrefix(fnsym.r[i].sym.name, "go:itab.") {
+			// Types referenced through itab will be referenced from somewhere else
+			typesyms = append(typesyms, fnsym.r[i].sym)
+		}
+	}
+	slices.sortFunc(typesyms, fn(a, b *obj.LSym) int {
+		return strings.compare(a.name, b.name)
+	})
+	var lastsym *obj.LSym
+	for sym in typesyms {
+		if sym == lastsym {
+			continue
+		}
+		lastsym = sym
+		infosym.addRel(ctxt, obj.Reloc(Type: objabi.r_USETYPE, sym: sym))
+	}
+	fnsym.Func().autot = nil
+
+	var varScopes []ir.ScopeID
+	for decl in decls {
+		val pos = declPos(decl)
+		varScopes = append(varScopes, findScope(fn_.marks, pos))
+	}
+
+	scopes = assembleScopes(fnsym, fn_, dwarfVars, varScopes)
+	if base.flag.genDwarfInl > 0 {
+		inlcalls = assembleInlines(fnsym, dwarfVars)
+	}
+	return scopes, inlcalls
+}
+
+fn declPos(decl *ir.Name) src.XPos {
+	return decl.canonical().pos()
+}
+
+// createDwarfVars process fn, returning a list of DWARF variables and the
+// Nodes they represent.
+fn createDwarfVars(fnsym *obj.LSym, complexOK bool, fn_ *ir.Func, apDecls []*ir.Name, closureVars map<*ir.Name, i64>) ([]*ir.Name, []*dwarf.Var) {
+	// Collect a raw list of DWARF vars.
+	var vars []*dwarf.Var
+	var decls []*ir.Name
+
+	// Build a VarID lookup map for SSA debug info if available.
+	var debug *ssa.FuncDebug
+	var varIDMap map<*ir.Name, ssa.VarID>
+	if fn_.debugInfo != nil {
+		debug = fn_.debugInfo.(*ssa.FuncDebug)
+		varIDMap = make(map<*ir.Name, ssa.VarID>, len(debug.vars))
+		for i, n in debug.vars {
+			varIDMap[n] = ssa.VarID(i)
+		}
+	}
+	val canUseComplex = complexOK && debug != nil
+
+	// markVarSeen marks a variable and all its associated slot names as seen.
+	// This is needed because decomposed variables may have slots whose ir.Name
+	// differs from the variable itself (e.g., PAUTO vs PPARAMOUT for the same
+	// logical variable). Without this, the dcl loop could create duplicate
+	// conservative entries for names that are already covered by a complex var.
+	val seen = make(map<*ir.Name, bool>)
+	val markVarSeen = fn(n *ir.Name, varID ssa.VarID) {
+		seen[n] = true
+		if debug != nil && int(varID) < len(debug.varSlots) {
+			for slot in debug.varSlots[varID] {
+				seen[debug.slots[slot].n] = true
+			}
+		}
+	}
+
+	// Unified loop: for each variable in apDecls, try createComplexVar
+	// (SSA debug info) first, then fall back to createSimpleVar.
+	for n in apDecls {
+		if !shouldEmitDwarfVar(n) {
+			continue
+		}
+		if canUseComplex {
+			if val vid, ok = varIDMap[n]; ok {
+				if val dvar = createComplexVar(fnsym, fn_, vid, closureVars); dvar != nil {
+					decls = append(decls, n)
+					vars = append(vars, dvar)
+					markVarSeen(n, vid)
+					continue
+				}
+			}
+		}
+		seen[n] = true
+		decls = append(decls, n)
+		vars = append(vars, createSimpleVar(fnsym, n, closureVars))
+	}
+
+	// Add SSA-tracked vars not in apDecls.
+	if canUseComplex {
+		for i, n in debug.vars {
+			if seen[n] {
+				continue
+			}
+			if !shouldEmitDwarfVar(n) {
+				continue
+			}
+			if val dvar = createComplexVar(fnsym, fn_, ssa.VarID(i), closureVars); dvar != nil {
+				decls = append(decls, n)
+				vars = append(vars, dvar)
+				markVarSeen(n, ssa.VarID(i))
+			}
+		}
+	}
+
+	// Recover zero-sized variables eliminated by the stackframe pass.
+	if debug != nil {
+		for n in debug.optDcl {
+			if seen[n] {
+				continue
+			}
+			if n.class != ir.pauto {
+				continue
+			}
+			types.calcSize(n.Type())
+			if n.Type().size() == 0 {
+				decls = append(decls, n)
+				vars = append(vars, createSimpleVar(fnsym, n, closureVars))
+				vars[len(vars)-1].stackOffset = 0
+				fnsym.Func().recordAutoType(reflectdata.typeLinksym(n.Type()))
+				seen[n] = true
+			}
+		}
+	}
+
+	// For inlined functions or functions with register output params,
+	// collect additional declarations that may not be in apDecls.
+	var dcl = apDecls
+	if fnsym.wasInlined() {
+		dcl = preInliningDcls(fnsym)
+	} else if debug != nil {
+		// The backend's stackframe pass prunes away entries from the
+		// fn's Dcl list, including PARAMOUT nodes that correspond to
+		// output params passed in registers. Add back in these
+		// entries here so that we can process them properly during
+		// DWARF-gen. See issue 48573 for more details.
+		for n in debug.regOutputParams {
+			if !ssa.isVarWantedForDebug(n) {
+				continue
+			}
+			if n.class != ir.pparamout || !n.isOutputParamInRegisters() {
+				base.fatalf("invalid ir.Name on debugInfo.RegOutputParams list")
+			}
+			dcl = append(dcl, n)
+		}
+	}
+
+	// Process remaining variables not yet handled. For each variable,
+	// try createComplexVar first, then fall back to createSimpleVar
+	// for non-SSA-able params, or createConservativeVar for the rest.
+	for n in dcl {
+		if seen[n] {
+			continue
+		}
+		if !shouldEmitDwarfVar(n) {
+			continue
+		}
+		seen[n] = true
+		if canUseComplex {
+			if val vid, ok = varIDMap[n]; ok {
+				if val dvar = createComplexVar(fnsym, fn_, vid, closureVars); dvar != nil {
+					decls = append(decls, n)
+					vars = append(vars, dvar)
+					continue
+				}
+			}
+		}
+		if n.class == ir.pparam && !ssa.canSSA(n.Type()) {
+			decls = append(decls, n)
+			vars = append(vars, createSimpleVar(fnsym, n, closureVars))
+			continue
+		}
+		decls = append(decls, n)
+		vars = append(vars, createConservativeVar(fnsym, fn_, n, closureVars))
+	}
+
+	// Sort decls and vars.
+	sortDeclsAndVars(fn_, decls, vars)
+
+	return decls, vars
+}
+
+// createConservativeVar creates a DWARF variable with a conservative location
+// description. This is used for variables that were optimized away or otherwise
+// don't have precise location info. The intent is to communicate that "yes,
+// there is a variable named X in this function, but no, I don't have enough
+// information to reliably report its contents."
+// For heap-escaped variables, a location list is created that describes
+// dereferencing the pointer at the stack offset.
+fn createConservativeVar(fnsym *obj.LSym, fn_ *ir.Func, n *ir.Name, closureVars map<*ir.Name, i64>) *dwarf.Var {
+	val typename = dwarf.infoPrefix + types.typeSymName(n.Type())
+	var tag = dwarf.dw_TAG_variable
+	val isReturnValue = (n.class == ir.pparamout)
+	if n.class == ir.pparam || n.class == ir.pparamout {
+		tag = dwarf.dw_TAG_formal_parameter
+	}
+	var inlIndex = 0
+	if base.flag.genDwarfInl > 1 {
+		if n.inlFormal() || n.inlLocal() {
+			inlIndex = posInlIndex(n.pos()) + 1
+			if n.inlFormal() {
+				tag = dwarf.dw_TAG_formal_parameter
+			}
+		}
+	}
+	val declpos = base.ctxt.innermostPos(n.pos())
+	val dvar = &dwarf.Var(
+		name:          n.sym().name,
+		isReturnValue: isReturnValue,
+		tag:           tag,
+		withLoclist:   true,
+		stackOffset:   i32(n.frameOffset()),
+		Type:          base.ctxt.lookup(typename),
+		declFile:      declpos.relFilename(),
+		declLine:      declpos.relLine(),
+		declCol:       declpos.relCol(),
+		inlIndex:      i32(inlIndex),
+		childIndex:    -1,
+		dictIndex:     n.dictIndex,
+		closureOffset: closureOffset(n, closureVars),
+	)
+	if n.esc() == ir.escHeap && n.heapaddr != nil {
+		// The variable was promoted to the heap and has a known heap
+		// address, so describe its location by dereferencing the pointer
+		// stored at its stack offset. A heap-escaped variable may have no
+		// Heapaddr if it was declared in unreachable code: escape analysis
+		// marks it as heap-allocated, but SSA generation skips the dead
+		// declaration and never allocates the address. In that case fall
+		// through and emit a conservative variable with no location list.
+		val debug = fn_.debugInfo.(*ssa.FuncDebug)
+		val list = createHeapDerefLocationList(n, debug.entryID)
+		dvar.putLocationList = fn(listSym, startPC dwarf.Sym) {
+			debug.putLocationList(list, base.ctxt, listSym.(*obj.LSym), startPC.(*obj.LSym))
+		}
+	}
+	// Record go type to ensure that it gets emitted by the linker.
+	fnsym.Func().recordAutoType(reflectdata.typeLinksym(n.Type()))
+	return dvar
+}
+
+// sortDeclsAndVars sorts the decl and dwarf var lists according to
+// parameter declaration order, so as to insure that when a subprogram
+// DIE is emitted, its parameter children appear in declaration order.
+// Prior to the advent of the register ABI, sorting by frame offset
+// would achieve this; with the register we now need to go back to the
+// original function signature.
+fn sortDeclsAndVars(fn_ *ir.Func, decls []*ir.Name, vars []*dwarf.Var) {
+	val paramOrder = make(map<*ir.Name, int>)
+	var idx = 1
+	for f in fn_.Type().recvParamsResults() {
+		if val n, ok = f.nname.(*ir.Name); ok {
+			paramOrder[n] = idx
+			idx++
+		}
+	}
+	sort.stable(VarsAndDecls(decls, vars, paramOrder))
+}
+
+struct VarsAndDecls {
+	decls      []*ir.Name
+	vars       []*dwarf.Var
+	paramOrder map<*ir.Name, int>
+
+	pub fn len() int {
+		return len(self.decls)
+	}
+
+	pub fn less(i, j int) bool {
+		val nameLT = fn(ni, nj *ir.Name) bool {
+			val oi, foundi = self.paramOrder[ni]
+			val oj, foundj = self.paramOrder[nj]
+			if foundi {
+				if foundj {
+					return oi < oj
+				} else {
+					return true
+				}
+			}
+			return false
+		}
+		return nameLT(self.decls[i], self.decls[j])
+	}
+
+	pub fn swap(i, j int) {
+		self.vars[i], self.vars[j] = self.vars[j], self.vars[i]
+		self.decls[i], self.decls[j] = self.decls[j], self.decls[i]
+	}
+}
+
+// Given a function that was inlined at some point during the
+// compilation, return a sorted list of nodes corresponding to the
+// autos/locals in that function prior to inlining. If this is a
+// function that is not local to the package being compiled, then the
+// names of the variables may have been "versioned" to avoid conflicts
+// with local vars; disregard this versioning when sorting.
+fn preInliningDcls(fnsym *obj.LSym) []*ir.Name {
+	val fn_ = base.ctxt.dwFixups.getPrecursorFunc(fnsym).(*ir.Func)
+	var rdcl []*ir.Name
+	for n in fn_.inl.dcl {
+		if n.sym().name[0] == '.' || !shouldEmitDwarfVarSafe(n) {
+			continue
+		}
+		rdcl = append(rdcl, n)
+	}
+	return rdcl
+}
+
+fn createSimpleVar(fnsym *obj.LSym, n *ir.Name, closureVars map<*ir.Name, i64>) *dwarf.Var {
+	var tag int
+	var offs i64
+
+	val localAutoOffset = fn() i64 {
+		offs = n.frameOffset()
+		if base.ctxt.arch.fixedFrameSize == 0 {
+			offs -= i64(types.ptrSize)
+		}
+		if buildcfg.framePointerEnabled {
+			offs -= i64(types.ptrSize)
+		}
+		return offs
+	}
+
+	switch n.class {
+	case ir.pauto:
+		offs = localAutoOffset()
+		tag = dwarf.dw_TAG_variable
+	case ir.pparam, ir.pparamout:
+		tag = dwarf.dw_TAG_formal_parameter
+		if n.isOutputParamInRegisters() {
+			offs = localAutoOffset()
+		} else {
+			offs = n.frameOffset() + base.ctxt.arch.fixedFrameSize
+		}
+
+	default:
+		base.fatalf("createSimpleVar unexpected class %v for node %v", n.class, n)
+	}
+
+	val typename = dwarf.infoPrefix + types.typeSymName(n.Type())
+	delete(fnsym.Func().autot, reflectdata.typeLinksym(n.Type()))
+	var inlIndex = 0
+	if base.flag.genDwarfInl > 1 {
+		if n.inlFormal() || n.inlLocal() {
+			inlIndex = posInlIndex(n.pos()) + 1
+			if n.inlFormal() {
+				tag = dwarf.dw_TAG_formal_parameter
+			}
+		}
+	}
+	val declpos = base.ctxt.innermostPos(declPos(n))
+	return &dwarf.Var(
+		name:          n.sym().name,
+		isReturnValue: n.class == ir.pparamout,
+		isInlFormal:   n.inlFormal(),
+		tag:           tag,
+		stackOffset:   i32(offs),
+		Type:          base.ctxt.lookup(typename),
+		declFile:      declpos.relFilename(),
+		declLine:      declpos.relLine(),
+		declCol:       declpos.relCol(),
+		inlIndex:      i32(inlIndex),
+		childIndex:    -1,
+		dictIndex:     n.dictIndex,
+		closureOffset: closureOffset(n, closureVars),
+	)
+}
+
+// createComplexVar builds a single DWARF variable entry and location list.
+fn createComplexVar(fnsym *obj.LSym, fn_ *ir.Func, varID ssa.VarID, closureVars map<*ir.Name, i64>) *dwarf.Var {
+	val debug = fn_.debugInfo.(*ssa.FuncDebug)
+	val n = debug.vars[varID]
+
+	var tag int
+	switch n.class {
+	case ir.pauto:
+		tag = dwarf.dw_TAG_variable
+	case ir.pparam, ir.pparamout:
+		tag = dwarf.dw_TAG_formal_parameter
+	default:
+		return nil
+	}
+
+	val gotype = reflectdata.typeLinksym(n.Type())
+	delete(fnsym.Func().autot, gotype)
+	val typename = dwarf.infoPrefix + gotype.name[len("type:"):]
+	var inlIndex = 0
+	if base.flag.genDwarfInl > 1 {
+		if n.inlFormal() || n.inlLocal() {
+			inlIndex = posInlIndex(n.pos()) + 1
+			if n.inlFormal() {
+				tag = dwarf.dw_TAG_formal_parameter
+			}
+		}
+	}
+	val declpos = base.ctxt.innermostPos(n.pos())
+	val dvar = &dwarf.Var(
+		name:          n.sym().name,
+		isReturnValue: n.class == ir.pparamout,
+		isInlFormal:   n.inlFormal(),
+		tag:           tag,
+		withLoclist:   true,
+		Type:          base.ctxt.lookup(typename),
+		// The stack offset is used as a sorting key, so for decomposed
+		// variables just give it the first one. It's not used otherwise.
+		// This won't work well if the first slot hasn't been assigned a stack
+		// location, but it's not obvious how to do better.
+		stackOffset:   ssagen.stackOffset(debug.slots[debug.varSlots[varID][0]]),
+		declFile:      declpos.relFilename(),
+		declLine:      declpos.relLine(),
+		declCol:       declpos.relCol(),
+		inlIndex:      i32(inlIndex),
+		childIndex:    -1,
+		dictIndex:     n.dictIndex,
+		closureOffset: closureOffset(n, closureVars),
+	)
+	val list = debug.locationLists[varID]
+	if len(list) != 0 {
+		dvar.putLocationList = fn(listSym, startPC dwarf.Sym) {
+			debug.putLocationList(list, base.ctxt, listSym.(*obj.LSym), startPC.(*obj.LSym))
+		}
+	}
+	return dvar
+}
+
+// createHeapDerefLocationList creates a location list for a heap-escaped variable
+// that describes "dereference pointer at stack offset"
+fn createHeapDerefLocationList(n *ir.Name, entryID ssa.ID) []ssa.LocListEntry {
+	// Get the stack offset where the heap pointer is stored
+	var heapPtrOffset = n.heapaddr.frameOffset()
+	if base.ctxt.arch.fixedFrameSize == 0 {
+		heapPtrOffset -= i64(types.ptrSize)
+	}
+	if buildcfg.framePointerEnabled {
+		heapPtrOffset -= i64(types.ptrSize)
+	}
+
+	// Create a location expression: DW_OP_fbreg <offset> DW_OP_deref
+	var expr []byte
+	expr = append(expr, dwarf.dw_OP_fbreg)
+	expr = dwarf.appendSleb128(expr, heapPtrOffset)
+	expr = append(expr, dwarf.dw_OP_deref)
+
+	return []ssa.LocListEntry([{
+		startBlock: entryID,
+		startValue: ssa.blockStart.id,
+		endBlock:   entryID,
+		endValue:   ssa.funcEnd.id,
+		expr:       expr,
+	}])
+}
+
+// RecordFlags records the specified command-line flags to be placed
+// in the DWARF info.
+pub fn recordFlags(flags ...string) {
+	if base.ctxt.pkgpath == "" {
+		base.fatalf("missing pkgpath")
+	}
+
+	interface BoolFlag {
+		pub IsBoolFlag() bool
+	}
+	interface CountFlag {
+		pub IsCountFlag() bool
+	}
+	var cmd bytes.Buffer
+	for name in flags {
+		val f = flag.lookup(name)
+		if f == nil {
+			continue
+		}
+		val getter = f.value.(flag.Getter)
+		if getter.string() == f.defValue {
+			// Flag has default value, so omit it.
+			continue
+		}
+		if val bf, ok = f.value.(BoolFlag); ok && bf.IsBoolFlag() {
+			val val, ok = getter.get().(bool)
+			if ok && val {
+				fmt.fprintf(&cmd, " -%s", f.name)
+				continue
+			}
+		}
+		if val cf, ok = f.value.(CountFlag); ok && cf.IsCountFlag() {
+			val val, ok = getter.get().(int)
+			if ok && val == 1 {
+				fmt.fprintf(&cmd, " -%s", f.name)
+				continue
+			}
+		}
+		fmt.fprintf(&cmd, " -%s=%v", f.name, getter.get())
+	}
+
+	// Adds flag to producer string signaling whether regabi is turned on or
+	// off.
+	// Once regabi is turned on across the board and the relative GOEXPERIMENT
+	// knobs no longer exist this code should be removed.
+	if buildcfg.experiment.regabiArgs {
+		cmd.write([]byte(" regabi"))
+	}
+
+	if cmd.len() == 0 {
+		return
+	}
+	val s = base.ctxt.lookup(dwarf.cuInfoPrefix + "producer." + base.ctxt.pkgpath)
+	s.Type = objabi.sdwarfcuinfo
+	// Sometimes (for example when building tests) we can link
+	// together two package main archives. So allow dups.
+	s.set(obj.attrDuplicateOK, true)
+	base.ctxt.data = append(base.ctxt.data, s)
+	s.p = cmd.bytes()[1:]
+}
+
+// RecordPackageName records the name of the package being
+// compiled, so that the linker can save it in the compile unit's DIE.
+pub fn recordPackageName() {
+	val s = base.ctxt.lookup(dwarf.cuInfoPrefix + "packagename." + base.ctxt.pkgpath)
+	s.Type = objabi.sdwarfcuinfo
+	// Sometimes (for example when building tests) we can link
+	// together two package main archives. So allow dups.
+	s.set(obj.attrDuplicateOK, true)
+	base.ctxt.data = append(base.ctxt.data, s)
+	s.p = []byte(types.localPkg.name)
+}
+
+// shouldEmitDwarfVar reports whether n should have a DWARF variable entry.
+// This consolidates filtering that was previously spread across IR (AutoTemp),
+// SSA (IsVarWantedForDebug), and dwarfgen (symbol name checks).
+fn shouldEmitDwarfVar(n *ir.Name) bool {
+	if ir.isAutoTmp(n) {
+		return false
+	}
+	return shouldEmitDwarfVarSafe(n)
+}
+
+// shouldEmitDwarfVarSafe is like shouldEmitDwarfVar but omits the ir.IsAutoTmp
+// check, making it safe to call during parallel compilation on shared ir.Name
+// nodes (e.g., in preInliningDcls). ir.IsAutoTmp reads the mutable flags bitset,
+// which can race with other goroutines writing different flags during compilation.
+// Auto temps have names starting with "." so callers must filter those separately.
+fn shouldEmitDwarfVarSafe(n *ir.Name) bool {
+	if !ssa.isVarWantedForDebug(n) {
+		return false
+	}
+	if n.sym().name == "_" {
+		return false
+	}
+	if n.Type().isUntyped() {
+		return false
+	}
+	return true
+}
+
+fn closureOffset(n *ir.Name, closureVars map<*ir.Name, i64>) i64 {
+	return closureVars[n]
+}

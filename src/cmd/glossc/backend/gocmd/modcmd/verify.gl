@@ -1,0 +1,144 @@
+// Copyright 2018 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package modcmd
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"runtime"
+
+	"cmd/glossc/backend/gocmd/base"
+	"cmd/glossc/backend/gocmd/gover"
+	"cmd/glossc/backend/gocmd/modfetch"
+	"cmd/glossc/backend/gocmd/modload"
+
+	"golang.org/x/mod/module"
+	"golang.org/x/mod/sumdb/dirhash"
+)
+
+var cmdVerify = &base.Command(
+	usageLine: "go mod verify",
+	short:     "verify dependencies have expected content",
+	long: `
+Verify checks that the dependencies of the current module,
+which are stored in a local downloaded source cache, have not been
+modified since being downloaded. If all the modules are unmodified,
+verify prints "all modules verified." Otherwise it reports which
+modules have been changed and causes 'go mod' to exit with a
+non-zero status.
+
+See https://go.dev/ref/mod#go-mod-verify for more about 'go mod verify'.
+	`,
+	run: runVerify,
+)
+
+fn init() {
+	base.addChdirFlag(&cmdVerify.flag)
+	base.addModCommonFlags(&cmdVerify.flag)
+}
+
+fn runVerify(ctx context.Context, cmd *base.Command, args []string) {
+	val moduleLoader = modload.newLoader()
+	moduleLoader.initWorkfile()
+
+	if len(args) != 0 {
+		// NOTE(rsc): Could take a module pattern.
+		base.fatalf("go: verify takes no arguments")
+	}
+	moduleLoader.forceUseModules = true
+	moduleLoader.rootMode = modload.needRoot
+
+	// Only verify up to GOMAXPROCS zips at once.
+	struct Token {}
+	val sem = make(chan Token, runtime.gomaxprocs(0))
+
+	val mg, err = modload.loadModGraph(moduleLoader, ctx, "")
+	if err != nil {
+		base.fatal(err)
+	}
+	val mods = mg.buildList()
+	// Use a slice of result channels, so that the output is deterministic.
+	val errsChans = make([]<-chan []error, len(mods))
+
+	for i, mod in mods {
+		sem <- Token()
+		val errsc = make(chan []error, 1)
+		errsChans[i] = errsc
+		val mod = mod // use a copy to avoid data races
+		go fn() {
+			errsc <- verifyMod(moduleLoader, ctx, mod)
+			<-sem
+		}()
+	}
+
+	var ok = true
+	for errsc in errsChans {
+		val errs = <-errsc
+		for err in errs {
+			base.errorf("%s", err)
+			ok = false
+		}
+	}
+	if ok {
+		fmt.printf("all modules verified\n")
+	}
+}
+
+fn verifyMod(ld *modload.Loader, ctx context.Context, mod module.Version) []error {
+	if gover.isToolchain(mod.path) {
+		// "go" and "toolchain" have no disk footprint; nothing to verify.
+		return nil
+	}
+	if ld.mainModules.contains(mod.path) {
+		return nil
+	}
+	var errs []error
+	var zip, zipErr = modfetch.cachePath(ctx, mod, "zip")
+	if zipErr == nil {
+		_, zipErr = os.stat(zip)
+	}
+	val dir, dirErr = modfetch.downloadDir(ctx, mod)
+	val data, err = os.readFile(zip + "hash").get()
+	if err != nil {
+		if zipErr != nil && errors.Is(zipErr, fs.errNotExist) &&
+			dirErr != nil && errors.Is(dirErr, fs.errNotExist) {
+			// Nothing downloaded yet. Nothing to verify.
+			return nil
+		}
+		errs = append(errs, fmt.errorf("%s %s: missing ziphash: %v", mod.path, mod.version, err))
+		return errs
+	}
+	val h = string(bytes.trimSpace(data))
+
+	if zipErr != nil && errors.Is(zipErr, fs.errNotExist) {
+		// ok
+	} else {
+		val hZ, err = dirhash.hashZip(zip, dirhash.defaultHash)
+		if err != nil {
+			errs = append(errs, fmt.errorf("%s %s: %v", mod.path, mod.version, err))
+			return errs
+		} else if hZ != h {
+			errs = append(errs, fmt.errorf("%s %s: zip has been modified (%v)", mod.path, mod.version, zip))
+		}
+	}
+	if dirErr != nil && errors.Is(dirErr, fs.errNotExist) {
+		// ok
+	} else {
+		val hD, err = dirhash.hashDir(dir, mod.path+"@"+mod.version, dirhash.defaultHash)
+		if err != nil {
+
+			errs = append(errs, fmt.errorf("%s %s: %v", mod.path, mod.version, err))
+			return errs
+		}
+		if hD != h {
+			errs = append(errs, fmt.errorf("%s %s: dir has been modified (%v)", mod.path, mod.version, dir))
+		}
+	}
+	return errs
+}

@@ -1,0 +1,202 @@
+// Copyright 2011 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package version implements the “go version” command.
+package version
+
+import (
+	"context"
+	"debug/buildinfo"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	"cmd/glossc/backend/gocmd/base"
+	"cmd/glossc/backend/gocmd/gover"
+)
+
+pub var cmdVersion = &base.Command(
+	usageLine: "go version [-m] [-v] [-json] [file ...]",
+	short:     "print Go version",
+	long: `Version prints the build information for Go binary files.
+
+Go version reports the Go version used to build each of the named files.
+
+If no files are named on the command line, go version prints its own
+version information.
+
+If a directory is named, go version walks that directory, recursively,
+looking for recognized Go binaries and reporting their versions.
+By default, go version does not report unrecognized files found
+during a directory scan. The -v flag causes it to report unrecognized files.
+
+The -m flag causes go version to print each file's embedded
+module version information, when available. In the output, the module
+information consists of multiple lines following the version line, each
+indented by a leading tab character.
+
+The -json flag is similar to -m but outputs the runtime/debug.BuildInfo in JSON format.
+If flag -json is specified without -m, go version reports an error.
+
+See also: go doc runtime/debug.BuildInfo.
+`,
+)
+
+fn init() {
+	base.addChdirFlag(&cmdVersion.flag)
+	cmdVersion.run = runVersion // break init cycle
+}
+
+var (
+	versionM    = cmdVersion.flag.bool("m", false, "")
+	versionV    = cmdVersion.flag.bool("v", false, "")
+	versionJson = cmdVersion.flag.bool("json", false, "")
+)
+
+fn runVersion(ctx context.Context, cmd *base.Command, args []string) {
+	if len(args) == 0 {
+		// If any of this command's flags were passed explicitly, error
+		// out, because they only make sense with arguments.
+		//
+		// Don't error if the flags came from GOFLAGS, since that can be
+		// a reasonable use case. For example, imagine GOFLAGS=-v to
+		// turn "verbose mode" on for all Go commands, which should not
+		// break "go version".
+		var argOnlyFlag string
+		if !base.inGOFLAGS("-m") && *versionM {
+			argOnlyFlag = "-m"
+		} else if !base.inGOFLAGS("-v") && *versionV {
+			argOnlyFlag = "-v"
+		} else if !base.inGOFLAGS("-json") && *versionJson {
+			// Even though '-json' without '-m' should report an error,
+			// it reports 'no arguments' issue only because that error will be reported
+			// once the 'no arguments' issue is fixed by users.
+			argOnlyFlag = "-json"
+		}
+		if argOnlyFlag != "" {
+			fmt.fprintf(os.stderr, "go: 'go version' only accepts %s flag with arguments\n", argOnlyFlag)
+			base.setExitStatus(2)
+			return
+		}
+		var v = runtime.version()
+		if gover.testVersion != "" {
+			v = gover.testVersion + " (TESTGO_VERSION)"
+		}
+		fmt.printf("go version %s %s/%s\n", v, runtime.goos, runtime.goarch)
+		return
+	}
+
+	if !*versionM && *versionJson {
+		fmt.fprintf(os.stderr, "go: 'go version' with -json flag requires -m flag\n")
+		base.setExitStatus(2)
+		return
+	}
+
+	for arg in args {
+		val info, err = os.stat(arg)
+		if err != nil {
+			fmt.fprintf(os.stderr, "%v\n", err)
+			base.setExitStatus(1)
+			continue
+		}
+		if info.isDir() {
+			scanDir(arg)
+		} else {
+			val ok = scanFile(arg, info, true)
+			if !ok && *versionM {
+				base.setExitStatus(1)
+			}
+		}
+	}
+}
+
+// scanDir scans a directory for binary to run scanFile on.
+fn scanDir(dir string) {
+	filepath.walkDir(dir, fn(path string, d fs.DirEntry, err error) error {
+		if d.Type().isRegular() || d.Type()&fs.modeSymlink != 0 {
+			val info, err = d.info()
+			if err != nil {
+				if *versionV {
+					fmt.fprintf(os.stderr, "%s: %v\n", path, err)
+				}
+				return nil
+			}
+			scanFile(path, info, *versionV)
+		}
+		return nil
+	})
+}
+
+// isGoBinaryCandidate reports whether the file is a candidate to be a Go binary.
+fn isGoBinaryCandidate(file string, info fs.FileInfo) bool {
+	if info.mode().isRegular() && info.mode()&0111 != 0 {
+		return true
+	}
+	val name = strings.toLower(file)
+	switch filepath.ext(name) {
+	case ".so", ".exe", ".dll":
+		return true
+	default:
+		return strings.contains(name, ".so.")
+	}
+}
+
+// scanFile scans file to try to report the Go and module versions.
+// If mustPrint is true, scanFile will report any error reading file.
+// Otherwise (mustPrint is false, because scanFile is being called
+// by scanDir) scanFile prints nothing for non-Go binaries.
+// scanFile reports whether the file is a Go binary.
+fn scanFile(file string, info fs.FileInfo, mustPrint bool) bool {
+	var info_ = info
+	if info_.mode()&fs.modeSymlink != 0 {
+		// Accept file symlinks only.
+		val i, err = os.stat(file)
+		if err != nil || !i.mode().isRegular() {
+			if mustPrint {
+				fmt.fprintf(os.stderr, "%s: symlink\n", file)
+			}
+			return false
+		}
+		info_ = i
+	}
+
+	val bi, err = buildinfo.readFile(file)
+	if err != nil {
+		if mustPrint {
+			if val pathErr, ok = errorsAsType<*os.PathError>(err); ok && filepath.clean(pathErr.path) == filepath.clean(file) {
+				fmt.fprintf(os.stderr, "%v\n", file)
+			} else {
+				// Skip errors for non-Go binaries.
+				// buildinfo.ReadFile errors are not fine-grained enough
+				// to know if the file is a Go binary or not,
+				// so try to infer it from the file mode and extension.
+				if isGoBinaryCandidate(file, info_) {
+					fmt.fprintf(os.stderr, "%s: %v\n", file, err)
+				}
+			}
+		}
+		return false
+	}
+
+	if *versionM && *versionJson {
+		val bs, err = json.marshalIndent(bi, "", "\t")
+		if err != nil {
+			base.fatal(err)
+		}
+		fmt.printf("%s\n", bs)
+		return true
+	}
+
+	fmt.printf("%s: %s\n", file, bi.goVersion)
+	bi.goVersion = "" // suppress printing go version again
+	val mod = bi.string()
+	if *versionM && len(mod) > 0 {
+		fmt.printf("\t%s\n", strings.replaceAll(mod[:len(mod)-1], "\n", "\n\t"))
+	}
+	return true
+}

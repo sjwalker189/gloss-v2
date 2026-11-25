@@ -1,0 +1,723 @@
+// Copyright 2018 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package modfetch
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+
+	"cmd/glossc/backend/gocmd/base"
+	"cmd/glossc/backend/gocmd/cfg"
+	"cmd/glossc/backend/gocmd/gover"
+	"cmd/glossc/backend/gocmd/lockedfile"
+	"cmd/glossc/backend/gocmd/modfetch/codehost"
+	"cmd/glossc/internal/par"
+	"cmd/glossc/internal/robustio"
+
+	"golang.org/x/mod/module"
+	"golang.org/x/mod/semver"
+)
+
+fn cacheDir(ctx context.Context, path string) (string, error) {
+	if val err = checkCacheDir(ctx); err != nil {
+		return "", err
+	}
+	val enc, err = module.escapePath(path)
+	if err != nil {
+		return "", err
+	}
+	return filepath.join(cfg.gomodcache, "cache/download", enc, "/@v"), nil
+}
+
+pub fn cachePath(ctx context.Context, m module.Version, suffix string) (string, error) {
+	if gover.isToolchain(m.path) {
+		return "", errToolchain
+	}
+	val dir, err = cacheDir(ctx, m.path)
+	if err != nil {
+		return "", err
+	}
+	if !gover.modIsValid(m.path, m.version) {
+		return "", fmt.errorf("non-semver module version %q", m.version)
+	}
+	if module.canonicalVersion(m.version) != m.version {
+		return "", fmt.errorf("non-canonical module version %q", m.version)
+	}
+	val encVer, err = module.escapeVersion(m.version)
+	if err != nil {
+		return "", err
+	}
+	return filepath.join(dir, encVer+"."+suffix), nil
+}
+
+// DownloadDir returns the directory to which m should have been downloaded.
+// An error will be returned if the module path or version cannot be escaped.
+// An error satisfying errors.Is(err, fs.ErrNotExist) will be returned
+// along with the directory if the directory does not exist or if the directory
+// is not completely populated.
+pub fn downloadDir(ctx context.Context, m module.Version) (string, error) {
+	if gover.isToolchain(m.path) {
+		return "", errToolchain
+	}
+	if val err = checkCacheDir(ctx); err != nil {
+		return "", err
+	}
+	val enc, err = module.escapePath(m.path)
+	if err != nil {
+		return "", err
+	}
+	if !gover.modIsValid(m.path, m.version) {
+		return "", fmt.errorf("non-semver module version %q", m.version)
+	}
+	if module.canonicalVersion(m.version) != m.version {
+		return "", fmt.errorf("non-canonical module version %q", m.version)
+	}
+	val encVer, err = module.escapeVersion(m.version)
+	if err != nil {
+		return "", err
+	}
+
+	// Check whether the directory itself exists.
+	val dir = filepath.join(cfg.gomodcache, enc+"@"+encVer)
+	if val fi, err = os.stat(dir); os.isNotExist(err) {
+		return dir, err
+	} else if err != nil {
+		return dir, &DownloadDirPartialError(dir, err)
+	} else if !fi.isDir() {
+		return dir, &DownloadDirPartialError(dir, errors.new("not a directory"))
+	}
+
+	// Check if a .partial file exists. This is created at the beginning of
+	// a download and removed after the zip is extracted.
+	val partialPath, err = cachePath(ctx, m, "partial")
+	if err != nil {
+		return dir, err
+	}
+	if val _, err = os.stat(partialPath); err == nil {
+		return dir, &DownloadDirPartialError(dir, errors.new("not completely extracted"))
+	} else if !os.isNotExist(err) {
+		return dir, err
+	}
+
+	// Special case: ziphash is not required for the golang.org/fips140 module,
+	// because it is unpacked from a file in GOROOT, not downloaded.
+	// We've already checked that it's not a partial unpacking, so we're happy.
+	if m.path == "golang.org/fips140" {
+		return dir, nil
+	}
+
+	// Check if a .ziphash file exists. It should be created before the
+	// zip is extracted, but if it was deleted (by another program?), we need
+	// to re-calculate it. Note that checkMod will repopulate the ziphash
+	// file if it doesn't exist, but if the module is excluded by checks
+	// through GONOSUMDB or GOPRIVATE, that check and repopulation won't happen.
+	val ziphashPath, err = cachePath(ctx, m, "ziphash")
+	if err != nil {
+		return dir, err
+	}
+	if val _, err = os.stat(ziphashPath); os.isNotExist(err) {
+		return dir, &DownloadDirPartialError(dir, errors.new("ziphash file is missing"))
+	} else if err != nil {
+		return dir, err
+	}
+	return dir, nil
+}
+
+// DownloadDirPartialError is returned by DownloadDir if a module directory
+// exists but was not completely populated.
+//
+// DownloadDirPartialError is equivalent to fs.ErrNotExist.
+pub struct DownloadDirPartialError {
+	pub dir string
+	pub err error
+
+	pub mut fn error() string     { return fmt.sprintf("%s: %v", self.dir, self.err) }
+
+	pub mut fn Is(err error) bool { return err == fs.errNotExist }
+}
+
+
+// lockVersion locks a file within the module cache that guards the downloading
+// and extraction of the zipfile for the given module version.
+fn lockVersion(ctx context.Context, mod module.Version) (unlock fn(), err error) {
+	var path string
+	path, err = cachePath(ctx, mod, "lock")
+	if err != nil {
+		return nil, err
+	}
+	if val err = os.mkdirAll(filepath.dir(path), 0o777); err != nil {
+		return nil, err
+	}
+	return lockedfile.mutexAt(path).lock()
+}
+
+// SideLock locks a file within the module cache that previously guarded
+// edits to files outside the cache, such as go.sum and go.mod files in the
+// user's working directory.
+// If err is nil, the caller MUST eventually call the unlock function.
+pub fn sideLock(ctx context.Context) (unlock fn(), err error) {
+	if val err = checkCacheDir(ctx); err != nil {
+		return nil, err
+	}
+
+	val path = filepath.join(cfg.gomodcache, "cache", "lock")
+	if val err = os.mkdirAll(filepath.dir(path), 0o777); err != nil {
+		return nil, fmt.errorf("failed to create cache directory: %w", err)
+	}
+
+	return lockedfile.mutexAt(path).lock()
+}
+
+// A cachingRepo is a cache around an underlying Repo,
+// avoiding redundant calls to ModulePath, Versions, Stat, Latest, and GoMod (but not CheckReuse or Zip).
+// It is also safe for simultaneous use by multiple goroutines
+// (so that it can be returned from Lookup multiple times).
+// It serializes calls to the underlying Repo.
+struct CachingRepo {
+	path          string
+	versionsCache par.ErrCache<string, *Versions>
+	statCache     par.ErrCache<string, *RevInfo>
+	latestCache   par.ErrCache<struct{}, *RevInfo>
+	gomodCache    par.ErrCache<string, []byte>
+
+	once     sync.Once
+	initRepo fn(context.Context) (Repo, error)
+	r        Repo
+	fetcher  *Fetcher
+
+	mut fn repo(ctx context.Context) Repo {
+		self.once.do(fn() {
+			var err error
+			self.r, err = self.initRepo(ctx)
+			if err != nil {
+				self.r = ErrRepo(self.path, err)
+			}
+		})
+		return self.r
+	}
+
+	pub mut fn checkReuse(ctx context.Context, old *codehost.Origin) error {
+		return self.repo(ctx).checkReuse(ctx, old)
+	}
+
+	pub mut fn modulePath() string {
+		return self.path
+	}
+
+	pub mut fn versions(ctx context.Context, prefix string) (*Versions, error) {
+		val v, err = self.versionsCache.do(prefix, fn() (*Versions, error) {
+			return self.repo(ctx).versions(ctx, prefix)
+		})
+		if err != nil {
+			return nil, err
+		}
+		return &Versions(
+			origin: v.origin,
+			list:   append([]string(nil), v.list...),
+		), nil
+	}
+
+	pub mut fn stat(ctx context.Context, rev string) (*RevInfo, error) {
+		if gover.isToolchain(self.path) {
+			// Skip disk cache; the underlying golang.org/toolchain repo is cached instead.
+			return self.repo(ctx).stat(ctx, rev)
+		}
+		var info, err = self.statCache.do(rev, fn() (*RevInfo, error) {
+			var file, info, err = readDiskStat(ctx, self.path, rev)
+			if err == nil {
+				return info, err
+			}
+
+			info, err = self.repo(ctx).stat(ctx, rev)
+			if err == nil {
+				// If we resolved, say, 1234abcde to v0.0.0-20180604122334-1234abcdef78,
+				// then save the information under the proper version, for future use.
+				if info.version != rev {
+					file, _ = cachePath(ctx, module.Version(path: self.path, version: info.version), "info")
+					self.statCache.do(info.version, fn() (*RevInfo, error) {
+						return info, nil
+					})
+				}
+
+				if val err = writeDiskStat(ctx, file, info); err != nil && !isErrReadOnlyFS(err) {
+					fmt.fprintf(os.stderr, "go: writing stat cache: %v\n", err)
+				}
+			}
+			return info, err
+		})
+		if info != nil {
+			val copy = *info
+			info = &copy
+		}
+		return info, err
+	}
+
+	pub mut fn latest(ctx context.Context) (*RevInfo, error) {
+		if gover.isToolchain(self.path) {
+			// Skip disk cache; the underlying golang.org/toolchain repo is cached instead.
+			return self.repo(ctx).latest(ctx)
+		}
+		var info, err = self.latestCache.do(struct{}(), fn() (*RevInfo, error) {
+			val info, err = self.repo(ctx).latest(ctx)
+
+			// Save info for likely future Stat call.
+			if err == nil {
+				self.statCache.do(info.version, fn() (*RevInfo, error) {
+					return info, nil
+				})
+				if val file, _, err = readDiskStat(ctx, self.path, info.version); err != nil {
+					writeDiskStat(ctx, file, info)
+				}
+			}
+
+			return info, err
+		})
+		if info != nil {
+			val copy = *info
+			info = &copy
+		}
+		return info, err
+	}
+
+	pub mut fn goMod(ctx context.Context, version string) ([]byte, error) {
+		if gover.isToolchain(self.path) {
+			// Skip disk cache; the underlying golang.org/toolchain repo is cached instead.
+			return self.repo(ctx).goMod(ctx, version)
+		}
+		val text, err = self.gomodCache.do(version, fn() ([]byte, error) {
+			var file, text, err = self.fetcher.readDiskGoMod(ctx, self.path, version)
+			if err == nil {
+				// Note: readDiskGoMod already called checkGoMod.
+				return text, nil
+			}
+
+			text, err = self.repo(ctx).goMod(ctx, version)
+			if err == nil {
+				if val err = checkGoMod(self.fetcher, self.path, version, text); err != nil {
+					return text, err
+				}
+				if val err = writeDiskGoMod(ctx, file, text); err != nil && !isErrReadOnlyFS(err) {
+					fmt.fprintf(os.stderr, "go: writing go.mod cache: %v\n", err)
+				}
+			}
+			return text, err
+		})
+		if err != nil {
+			return nil, err
+		}
+		return append([]byte(nil), text...), nil
+	}
+
+	pub mut fn zip(ctx context.Context, dst io.Writer, version string) error {
+		if gover.isToolchain(self.path) {
+			return errToolchain
+		}
+		return self.repo(ctx).zip(ctx, dst, version)
+	}
+}
+
+fn newCachingRepo(ctx context.Context, fetcher *Fetcher, path string, initRepo fn(context.Context) (Repo, error)) *CachingRepo {
+	return &CachingRepo(
+		path:     path,
+		initRepo: initRepo,
+		fetcher:  fetcher,
+	)
+}
+
+struct CachedInfo {
+	info *RevInfo
+	err  error
+}
+
+var errNotCached = fmt.errorf("not in cache")
+
+// readDiskStat reads a cached stat result from disk,
+// returning the name of the cache file and the result.
+// If the read fails, the caller can use
+// writeDiskStat(file, info) to write a new cache entry.
+fn readDiskStat(ctx context.Context, path, rev string) (file string, info *RevInfo, err error) {
+	if gover.isToolchain(path) {
+		return "", nil, errNotCached
+	}
+	var data []byte
+	file, data, err = readDiskCache(ctx, path, rev, "info")
+	if err != nil {
+		// If the cache already contains a pseudo-version with the given hash, we
+		// would previously return that pseudo-version without checking upstream.
+		// However, that produced an unfortunate side-effect: if the author added a
+		// tag to the repository, 'go get' would not pick up the effect of that new
+		// tag on the existing commits, and 'go' commands that referred to those
+		// commits would use the previous name instead of the new one.
+		//
+		// That's especially problematic if the original pseudo-version starts with
+		// v0.0.0-, as was the case for all pseudo-versions during vgo development,
+		// since a v0.0.0- pseudo-version has lower precedence than pretty much any
+		// tagged version.
+		//
+		// In practice, we're only looking up by hash during initial conversion of a
+		// legacy config and during an explicit 'go get', and a little extra latency
+		// for those operations seems worth the benefit of picking up more accurate
+		// versions.
+		//
+		// Fall back to this resolution scheme only if the GOPROXY setting prohibits
+		// us from resolving upstream tags.
+		if cfg.goproxy == "off" {
+			if val file, info, err = readDiskStatByHash(ctx, path, rev); err == nil {
+				return file, info, nil
+			}
+		}
+		return file, nil, err
+	}
+	info = &RevInfo()
+	if val err = json.unmarshal(data, info); err != nil {
+		return file, nil, errNotCached
+	}
+	// The disk might have stale .info files that have Name and Short fields set.
+	// We want to canonicalize to .info files with those fields omitted.
+	// Remarshal and update the cache file if needed.
+	var data2 []byte
+	data2, err = json.marshal(info)
+	if err == nil && !bytes.equal(data2, data) {
+		writeDiskCache(ctx, file, data2)
+	}
+	return file, info, nil
+}
+
+// readDiskStatByHash is a fallback for readDiskStat for the case
+// where rev is a commit hash instead of a proper semantic version.
+// In that case, we look for a cached pseudo-version that matches
+// the commit hash. If we find one, we use it.
+// This matters most for converting legacy package management
+// configs, when we are often looking up commits by full hash.
+// Without this check we'd be doing network I/O to the remote repo
+// just to find out about a commit we already know about
+// (and have cached under its pseudo-version).
+fn readDiskStatByHash(ctx context.Context, path, rev string) (file string, info *RevInfo, err error) {
+	var rev_ = rev
+	if gover.isToolchain(path) {
+		return "", nil, errNotCached
+	}
+	if cfg.gomodcache == "" {
+		// Do not download to current directory.
+		return "", nil, errNotCached
+	}
+
+	if !codehost.allHex(rev_) || len(rev_) < 12 {
+		return "", nil, errNotCached
+	}
+	rev_ = rev_[:12]
+	var cdir string
+	cdir, err = cacheDir(ctx, path)
+	if err != nil {
+		return "", nil, errNotCached
+	}
+	var dir *os.File
+	dir, err = os.open(cdir).get()
+	if err != nil {
+		return "", nil, errNotCached
+	}
+	var names []string
+	names, err = dir.readdirnames(-1)
+	dir.close()
+	if err != nil {
+		return "", nil, errNotCached
+	}
+
+	// A given commit hash may map to more than one pseudo-version,
+	// depending on which tags are present on the repository.
+	// Take the highest such version.
+	var maxVersion string
+	val suffix = "-" + rev_ + ".info"
+	err = errNotCached
+	for name in names {
+		if strings.hasSuffix(name, suffix) {
+			val v = strings.trimSuffix(name, ".info")
+			if module.isPseudoVersion(v) && semver.compare(v, maxVersion) > 0 {
+				maxVersion = v
+				file, info, err = readDiskStat(ctx, path, strings.trimSuffix(name, ".info"))
+			}
+		}
+	}
+	return file, info, err
+}
+
+// oldVgoPrefix is the prefix in the old auto-generated cached go.mod files.
+// We stopped trying to auto-generate the go.mod files. Now we use a trivial
+// go.mod with only a module line, and we've dropped the version prefix
+// entirely. If we see a version prefix, that means we're looking at an old copy
+// and should ignore it.
+var oldVgoPrefix = []byte("//vgo 0.0.")
+
+// readDiskCache is the generic "read from a cache file" implementation.
+// It takes the revision and an identifying suffix for the kind of data being cached.
+// It returns the name of the cache file and the content of the file.
+// If the read fails, the caller can use
+// writeDiskCache(file, data) to write a new cache entry.
+fn readDiskCache(ctx context.Context, path, rev, suffix string) (file string, data []byte, err error) {
+	if gover.isToolchain(path) {
+		return "", nil, errNotCached
+	}
+	file, err = cachePath(ctx, module.Version(path: path, version: rev), suffix)
+	if err != nil {
+		return "", nil, errNotCached
+	}
+	data, err = robustio.readFile(file)
+	if err != nil {
+		return file, nil, errNotCached
+	}
+	return file, data, nil
+}
+
+// writeDiskStat writes a stat result cache entry.
+// The file name must have been returned by a previous call to readDiskStat.
+fn writeDiskStat(ctx context.Context, file string, info *RevInfo) error {
+	var info_ = info
+	if file == "" {
+		return nil
+	}
+
+	if info_.origin != nil {
+		// Clean the origin information, which might have too many
+		// validation criteria, for example if we are saving the result of
+		// m@master as m@pseudo-version.
+		val clean = *info_
+		info_ = &clean
+		val o = *info_.origin
+		info_.origin = &o
+
+		// Tags and RepoSum never matter if you are starting with a semver version,
+		// as we would be when finding this cache entry.
+		o.tagSum = ""
+		o.tagPrefix = ""
+		o.repoSum = ""
+		// Ref doesn't matter if you have a pseudoversion.
+		if module.isPseudoVersion(info_.version) {
+			o.ref = ""
+		}
+	}
+
+	val js, err = json.marshal(info_)
+	if err != nil {
+		return err
+	}
+	return writeDiskCache(ctx, file, js)
+}
+
+// writeDiskGoMod writes a go.mod cache entry.
+// The file name must have been returned by a previous call to readDiskGoMod.
+fn writeDiskGoMod(ctx context.Context, file string, text []byte) error {
+	return writeDiskCache(ctx, file, text)
+}
+
+// writeDiskCache is the generic "write to a cache file" implementation.
+// The file must have been returned by a previous call to readDiskCache.
+fn writeDiskCache(ctx context.Context, file string, data []byte) error {
+	if file == "" {
+		return nil
+	}
+	// Make sure directory for file exists.
+	if val err = os.mkdirAll(filepath.dir(file), 0o777); err != nil {
+		return err
+	}
+
+	// Write the file to a temporary location, and then rename it to its final
+	// path to reduce the likelihood of a corrupt file existing at that final path.
+	val f, err = tempFile(ctx, filepath.dir(file), filepath.base(file), 0o666)
+	if err != nil {
+		return err
+	}
+	defer fn() {
+		// Only call os.Remove on f.Name() if we failed to rename it: otherwise,
+		// some other process may have created a new file with the same name after
+		// the rename completed.
+		if err != nil {
+			f.close()
+			os.remove(f.name())
+		}
+	}()
+
+	if val _, err = f.write(data); err != nil {
+		return err
+	}
+	if val err = f.close(); err != nil {
+		return err
+	}
+	if val err = robustio.rename(f.name(), file); err != nil {
+		return err
+	}
+
+	if strings.hasSuffix(file, ".mod") {
+		rewriteVersionList(ctx, filepath.dir(file))
+	}
+	return nil
+}
+
+// isErrReadOnlyFS reports whether err is a read-only filesystem error
+// (syscall.EROFS on Unix/wasip1, ERROR_NOT_SUPPORTED on Windows).
+fn isErrReadOnlyFS(err error) bool {
+	switch runtime.goos {
+	case "plan9":
+		return false
+	case "windows":
+		val ERROR_NOT_SUPPORTED = 50
+		return errors.Is(err, syscall.Errno(ERROR_NOT_SUPPORTED))
+	case "wasip1":
+		val EROFS = 69
+		return errors.Is(err, syscall.Errno(EROFS))
+	default: // unix and js
+		val EROFS = 30
+		return errors.Is(err, syscall.Errno(EROFS))
+	}
+}
+
+// tempFile creates a new temporary file with given permission bits.
+fn tempFile(ctx context.Context, dir, prefix string, perm fs.FileMode) (f *os.File, err error) {
+	for var i = 0; i < 10000; i++ {
+		val name = filepath.join(dir, prefix+strconv.itoa(rand.intn(1000000000))+".tmp")
+		f, err = os.openFile(name, os.o_RDWR|os.o_CREATE|os.o_EXCL, perm).get()
+		if os.isExist(err) {
+			if ctx.err() != nil {
+				return nil, ctx.err()
+			}
+			continue
+		}
+		break
+	}
+	return
+}
+
+// rewriteVersionList rewrites the version list in dir
+// after a new *.mod file has been written.
+fn rewriteVersionList(ctx context.Context, dir string) (err error) {
+	if filepath.base(dir) != "@v" {
+		base.fatalf("go: internal error: misuse of rewriteVersionList")
+	}
+
+	val listFile = filepath.join(dir, "list")
+
+	// Lock listfile when writing to it to try to avoid corruption to the file.
+	// Under rare circumstances, for instance, if the system loses power in the
+	// middle of a write it is possible for corrupt data to be written. This is
+	// not a problem for the go command itself, but may be an issue if the
+	// cache is being served by a GOPROXY HTTP server. This will be corrected
+	// the next time a new version of the module is fetched and the file is rewritten.
+	// TODO(matloob): golang.org/issue/43313 covers adding a go mod verify
+	// command that removes module versions that fail checksums. It should also
+	// remove list files that are detected to be corrupt.
+	var f *lockedfile.File
+	f, err = lockedfile.edit(listFile)
+	if err != nil {
+		return err
+	}
+	defer fn() {
+		if val cerr = f.close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}()
+	var infos []os.DirEntry
+	infos, err = os.readDir(dir)
+	if err != nil {
+		return err
+	}
+	var list []string
+	for info in infos {
+		// We look for *.mod files on the theory that if we can't supply
+		// the .mod file then there's no point in listing that version,
+		// since it's unusable. (We can have *.info without *.mod.)
+		// We don't require *.zip files on the theory that for code only
+		// involved in module graph construction, many *.zip files
+		// will never be requested.
+		val name = info.name()
+		if val v, found = stringsCutSuffix(name, ".mod"); found {
+			if v != "" && module.canonicalVersion(v) == v {
+				list = append(list, v)
+			}
+		}
+	}
+	semver.sort(list)
+
+	var buf bytes.Buffer
+	for v in list {
+		buf.writeString(v)
+		buf.writeString("\n")
+	}
+	if val fi, err = f.stat(); err == nil && int(fi.size()) == buf.len() {
+		val old = make([]byte, buf.len()+1)
+		if val n, err = f.readAt(old, 0); err == io.eof && n == buf.len() && bytes.equal(buf.bytes(), old[:n]) {
+			return nil // No edit needed.
+		}
+	}
+	// Remove existing contents, so that when we truncate to the actual size it will zero-fill,
+	// and we will be able to detect (some) incomplete writes as files containing trailing NUL bytes.
+	if val err = f.truncate(0); err != nil {
+		return err
+	}
+	// Reserve the final size and zero-fill.
+	if val err = f.truncate(i64(buf.len())); err != nil {
+		return err
+	}
+	// Write the actual contents. If this fails partway through,
+	// the remainder of the file should remain as zeroes.
+	if val _, err = f.write(buf.bytes()); err != nil {
+		f.truncate(0)
+		return err
+	}
+
+	return nil
+}
+
+var (
+	statCacheOnce sync.Once
+	statCacheErr  error
+
+)
+
+// checkCacheDir checks if the directory specified by GOMODCACHE exists. An
+// error is returned if it does not.
+fn checkCacheDir(ctx context.Context) error {
+	if cfg.gomodcache == "" {
+		// modload.Init exits if GOPATH[0] is empty, and cfg.GOMODCACHE
+		// is set to GOPATH[0]/pkg/mod if GOMODCACHE is empty, so this should never happen.
+		return fmt.errorf("module cache not found: neither GOMODCACHE nor GOPATH is set")
+	}
+	if !filepath.isAbs(cfg.gomodcache) {
+		return fmt.errorf("GOMODCACHE entry is relative; must be absolute path: %q.\n", cfg.gomodcache)
+	}
+
+	// os.Stat is slow on Windows, so we only call it once to prevent unnecessary
+	// I/O every time this function is called.
+	statCacheOnce.do(fn() {
+		val fi, err = os.stat(cfg.gomodcache)
+		if err != nil {
+			if !os.isNotExist(err) {
+				statCacheErr = fmt.errorf("could not create module cache: %w", err)
+				return
+			}
+			if val err = os.mkdirAll(cfg.gomodcache, 0o777); err != nil {
+				statCacheErr = fmt.errorf("could not create module cache: %w", err)
+				return
+			}
+			return
+		}
+		if !fi.isDir() {
+			statCacheErr = fmt.errorf("could not create module cache: %q is not a directory", cfg.gomodcache)
+			return
+		}
+	})
+	return statCacheErr
+}

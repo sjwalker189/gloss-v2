@@ -1,0 +1,628 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package midway
+
+import (
+	"fmt"
+	"strings"
+
+	"cmd/glossc/backend/base"
+	"cmd/glossc/backend/syntax"
+	"cmd/glossc/backend/types2"
+)
+
+// DeepCopier clones syntax nodes and maintains types2.Info mappings.
+pub struct DeepCopier {
+	pub vecLen   int
+	info     *types2.Info
+	pkg      *types2.Package
+	analyzer *Analyzer
+	suffix   string
+
+	vars map<*types2.Var, *types2.Var>
+
+	mut fn registerDef(newName *syntax.Name, oldName *syntax.Name) {
+		if oldName == nil || newName == nil {
+			return
+		}
+		if val oldObj = self.info.defs[oldName]; oldObj != nil {
+			if val val, isVar = oldObj.(*types2.Var); isVar {
+				val newObj = types2.newVar(newName.pos(), self.pkg, newName.value, val.Type())
+				self.vars[val] = newObj
+				self.info.defs[newName] = newObj
+			} else {
+				self.info.defs[newName] = oldObj
+			}
+		}
+	}
+
+	mut fn mapUse(newName *syntax.Name, oldName *syntax.Name) {
+		if oldName == nil || newName == nil {
+			return
+		}
+		if val oldObj = self.info.uses[oldName]; oldObj != nil {
+			if val val, isVar = oldObj.(*types2.Var); isVar && self.vars[val] != nil {
+				self.info.uses[newName] = self.vars[val]
+			} else {
+				self.info.uses[newName] = oldObj
+			}
+		}
+	}
+
+	// OnName rewrites "dependent" and SIMD names to their architecture-specific version.
+	pub mut fn onName(id *syntax.Name) *syntax.Name {
+		var obj = self.info.uses[id]
+		if obj == nil {
+			obj = self.info.defs[id]
+		}
+		if obj == nil {
+			return nil
+		}
+		// Don't rename methods of dependent types
+		if self.analyzer.isDependentMethod[obj] {
+			return nil
+		}
+
+		if self.analyzer.isDependentObj[obj] || isBaseSimdTypeObj(obj) {
+			val newId = syntax.newName(id.pos(), id.value+self.suffix)
+			// Object link will be handled manually in deepcopier Use/Def mapper
+			if base.debug.simd > 0 {
+				base.warn("%s: rewriting name %s to %s", id.pos().string(), id.value, newId.value)
+			}
+			return newId
+		}
+		return nil
+	}
+
+	// OnNameExpr rewrites references to simd.<simd type> into
+	// <bridge package>.<size-dependent-type>.
+	pub mut fn onNameExpr(id *syntax.Name) syntax.Expr {
+		var obj = self.info.uses[id]
+		if obj == nil {
+			obj = self.info.defs[id]
+		}
+		if obj == nil {
+			return nil
+		}
+
+		if isBaseSimdTypeObj(obj) {
+			// if it is a name, that means that this is in the simd package,
+			// and the name must be replaced with a selector referencing
+			// the architecture-dependent packages.
+			val name = id.value
+			val width = nameToElemBitWidth(name)
+			if width > 0 {
+				val archsimdId = syntax.newName(id.pos(), archPkg)
+				if self.vecLen == 0 {
+					// special case for emulation
+					val newSel = &syntax.SelectorExpr(
+						x:   archsimdId,
+						sel: id, // name is unchanged for emulation
+					)
+					newSel.setPos(id.pos())
+					return newSel
+				}
+
+				val count = self.vecLen / width
+				val base = name[:len(name)-1]
+				val newName = fmt.sprintf("%sx%d", base, count)
+				val newSelId = syntax.newName(id.pos(), newName)
+				val newSel = &syntax.SelectorExpr(
+					x:   archsimdId,
+					sel: newSelId,
+				)
+				newSel.setPos(id.pos())
+				return newSel
+			}
+		}
+
+		if self.analyzer.isDependentObj[obj] {
+			val newId = syntax.newName(id.pos(), id.value+self.suffix)
+			// Object link will be handled manually in deepcopier Use/Def mapper
+			if base.debug.simd > 0 {
+				base.warn("%s: rewriting name %s to %s", id.pos().string(), id.value, newId.value)
+			}
+			return newId
+		}
+		return nil
+	}
+
+	// OnSelector is looking for simd.Something, to be rewritten into
+	// appropriately.  Note that this will not work properly within the simd
+	// package because there is no "simd." selection there.
+	pub mut fn onSelector(se *syntax.SelectorExpr) syntax.Expr {
+		if val x, ok = se.x.(*syntax.Name); ok {
+			val obj = self.info.uses[x]
+			if val pkgName, isPkg = obj.(*types2.PkgName); isPkg && pkgName.imported().path() == simdPkg {
+				// This first little bit detects name = Load-Type-Width-s-{,Part}
+				// and converts the name to Type-Width-s (for nameToWidth), sets isLoad,
+				// and initializes the suffix appropriately.
+				var prefix = ""
+				var nameSuffix = ""
+				var name = se.sel.value
+				var end = len(name)
+				if strings.hasPrefix(name, "Load") {
+					prefix = "Load"
+					if strings.hasSuffix(name, "Part") {
+						end = stringsIndex(name, "Part")
+						nameSuffix = "Part"
+					}
+					name = name[len("Load"):end]
+				}
+				if strings.hasPrefix(name, "Broadcast") {
+					prefix = "Broadcast"
+					name = name[len("Broadcast"):end]
+				}
+
+				val width = nameToElemBitWidth(name)
+				if width > 0 {
+					val archsimdId = syntax.newName(se.pos(), archPkg)
+					if self.vecLen == 0 {
+						// emulated instead, name is unchanged
+						val newSel = &syntax.SelectorExpr(
+							x:   archsimdId,
+							sel: se.sel,
+						)
+						newSel.setPos(se.pos())
+						return newSel
+					}
+
+					val count = self.vecLen / width
+					val base = name[:len(name)-1]
+					var newName = fmt.sprintf("%sx%d", base, count)
+					newName = prefix + newName + nameSuffix
+
+					val newSelId = syntax.newName(se.sel.pos(), newName)
+
+					val newSel = &syntax.SelectorExpr(
+						x:   archsimdId,
+						sel: newSelId,
+					)
+					newSel.setPos(se.pos())
+					return newSel
+				}
+			}
+		}
+		return nil
+	}
+
+	pub mut fn copyDecl(d syntax.Decl) syntax.Decl {
+		if d == nil {
+			return nil
+		}
+		switch typeof(d) {
+		case *syntax.FuncDecl:
+			return self.copyFuncDecl(d)
+		case *syntax.VarDecl:
+			return self.copyVarDecl(d)
+		case *syntax.TypeDecl:
+			return self.copyTypeDecl(d)
+		case *syntax.ConstDecl:
+			return self.copyConstDecl(d)
+		case *syntax.ImportDecl:
+			val newD = &syntax.ImportDecl(
+				group:        d.group,
+				pragma:       d.pragma,
+				localPkgName: self.copyName(d.localPkgName, false),
+				path:         self.copyExpr(d.path).(*syntax.BasicLit),
+			)
+			newD.setPos(d.pos())
+			return newD
+		default:
+			return d
+		}
+	}
+
+	pub mut fn copyVarDecl(d *syntax.VarDecl) *syntax.VarDecl {
+		val newD = &syntax.VarDecl(
+			group:  d.group,
+			pragma: d.pragma,
+			Type:   self.copyExpr(d.Type),
+			values: self.copyExpr(d.values),
+		)
+		newD.setPos(d.pos())
+		for n in d.nameList {
+			val newN = self.copyName(n, true)
+			newD.nameList = append(newD.nameList, newN)
+		}
+		return newD
+	}
+
+	pub mut fn copyTypeDecl(d *syntax.TypeDecl) *syntax.TypeDecl {
+		val newD = &syntax.TypeDecl(
+			group:      d.group,
+			pragma:     d.pragma,
+			name:       self.copyName(d.name, true),
+			tParamList: self.copyFieldList(d.tParamList),
+			alias:      d.alias,
+			Type:       self.copyExpr(d.Type),
+		)
+		newD.setPos(d.pos())
+		return newD
+	}
+
+	pub mut fn copyConstDecl(d *syntax.ConstDecl) *syntax.ConstDecl {
+		val newD = &syntax.ConstDecl(
+			group:  d.group,
+			pragma: d.pragma,
+			Type:   self.copyExpr(d.Type),
+			values: self.copyExpr(d.values),
+		)
+		newD.setPos(d.pos())
+		for n in d.nameList {
+			newD.nameList = append(newD.nameList, self.copyName(n, true))
+		}
+		return newD
+	}
+
+	pub mut fn copyFuncDecl(d *syntax.FuncDecl) *syntax.FuncDecl {
+		val newD = &syntax.FuncDecl(
+			pragma:     d.pragma,
+			recv:       self.copyField(d.recv),
+			name:       self.copyName(d.name, true),
+			tParamList: self.copyFieldList(d.tParamList),
+			Type:       self.copyExpr(d.Type).(*syntax.FuncType),
+		)
+		newD.setPos(d.pos())
+
+		// Create and register new types2.Func
+		if val oldFuncObj, ok = self.info.defs[d.name].(*types2.Func); ok {
+			val newFuncObj = types2.newFunc(newD.name.pos(), self.pkg, newD.name.value, oldFuncObj.Type().(*types2.Signature))
+			self.info.defs[newD.name] = newFuncObj
+		}
+
+		newD.body = self.copyBlockStmt(d.body)
+		return newD
+	}
+
+	pub mut fn copyName(id *syntax.Name, isDef bool) *syntax.Name {
+		if id == nil {
+			return nil
+		}
+		if val match = self.onName(id); match != nil {
+			match.setPos(id.pos())
+			if isDef {
+				self.registerDef(match, id)
+			} else {
+				self.mapUse(match, id)
+			}
+			return match
+		}
+		val newId = syntax.newName(id.pos(), id.value)
+		if isDef {
+			self.registerDef(newId, id)
+		} else {
+			self.mapUse(newId, id)
+		}
+		return newId
+	}
+
+	pub mut fn copyNameExpr(id *syntax.Name) syntax.Expr {
+		if !self.analyzer.inSimd {
+			return self.copyName(id, false)
+		}
+		if id == nil {
+			return nil
+		}
+
+		if val match = self.onNameExpr(id); match != nil {
+			match.setPos(id.pos())
+			if val n, ok = match.(*syntax.Name); ok {
+				self.mapUse(n, id)
+			}
+			return match
+		}
+
+		val newId = syntax.newName(id.pos(), id.value)
+		self.mapUse(newId, id)
+		return newId
+	}
+
+	pub mut fn copyExpr(e syntax.Expr) syntax.Expr {
+		if e == nil {
+			return nil
+		}
+		var newE syntax.Expr
+		switch typeof(e) {
+		case *syntax.Name:
+			return self.copyNameExpr(e)
+		case *syntax.BasicLit:
+			val newLit = &syntax.BasicLit(value: e.value, kind: e.kind, bad: e.bad)
+			newE = newLit
+		case *syntax.CompositeLit:
+			val newLit = &syntax.CompositeLit(
+				Type:   self.copyExpr(e.Type),
+				nKeys:  e.nKeys,
+				rbrace: e.rbrace,
+			)
+			for el in e.elemList {
+				newLit.elemList = append(newLit.elemList, self.copyExpr(el))
+			}
+			newE = newLit
+		case *syntax.KeyValueExpr:
+			newE = &syntax.KeyValueExpr(key: self.copyExpr(e.key), value: self.copyExpr(e.value))
+		case *syntax.FuncLit:
+			newE = &syntax.FuncLit(Type: self.copyExpr(e.Type).(*syntax.FuncType), body: self.copyBlockStmt(e.body))
+		case *syntax.ParenExpr:
+			newE = &syntax.ParenExpr(x: self.copyExpr(e.x))
+		case *syntax.SelectorExpr:
+			if val sub = self.onSelector(e); sub != nil {
+				sub.setPos(e.pos())
+				if val sel = self.info.selections[e]; sel != nil {
+					self.info.selections[sub.(*syntax.SelectorExpr)] = sel
+				}
+				return sub
+			}
+			val newSel = &syntax.SelectorExpr(x: self.copyExpr(e.x), sel: self.copyName(e.sel, false))
+			if val sel = self.info.selections[e]; sel != nil {
+				self.info.selections[newSel] = sel
+			}
+			newE = newSel
+		case *syntax.IndexExpr:
+			newE = &syntax.IndexExpr(x: self.copyExpr(e.x), index: self.copyExpr(e.index), angle: e.angle)
+		case *syntax.SliceExpr:
+			newE = &syntax.SliceExpr(
+				x:     self.copyExpr(e.x),
+				index: [3]syntax.Expr([self.copyExpr(e.index[0]), self.copyExpr(e.index[1]), self.copyExpr(e.index[2])]),
+				full:  e.full,
+			)
+		case *syntax.AssertExpr:
+			newE = &syntax.AssertExpr(x: self.copyExpr(e.x), Type: self.copyExpr(e.Type))
+		case *syntax.TypeSwitchGuard:
+			newE = &syntax.TypeSwitchGuard(lhs: self.copyName(e.lhs, true), x: self.copyExpr(e.x))
+		case *syntax.Operation:
+			newE = &syntax.Operation(op: e.op, x: self.copyExpr(e.x), y: self.copyExpr(e.y))
+		case *syntax.CallExpr:
+			val newCall = &syntax.CallExpr(
+				fun:     self.copyExpr(e.fun),
+				hasDots: e.hasDots,
+			)
+			for a in e.argList {
+				newCall.argList = append(newCall.argList, self.copyExpr(a))
+			}
+			newE = newCall
+		case *syntax.ListExpr:
+			val newList = &syntax.ListExpr()
+			for el in e.elemList {
+				newList.elemList = append(newList.elemList, self.copyExpr(el))
+			}
+			newE = newList
+		case *syntax.ArrayType:
+			newE = &syntax.ArrayType(len: self.copyExpr(e.len), elem: self.copyExpr(e.elem))
+		case *syntax.SliceType:
+			newE = &syntax.SliceType(elem: self.copyExpr(e.elem))
+		case *syntax.DotsType:
+			newE = &syntax.DotsType(elem: self.copyExpr(e.elem))
+		case *syntax.StructType:
+			newE = &syntax.StructType(
+				fieldList: self.copyFieldList(e.fieldList),
+				tagList:   e.tagList, // Shallow copy for tags is fine usually
+			)
+		case *syntax.InterfaceType:
+			newE = &syntax.InterfaceType(methodList: self.copyFieldList(e.methodList))
+		case *syntax.FuncType:
+			newE = &syntax.FuncType(
+				paramList:  self.copyFieldList(e.paramList),
+				resultList: self.copyFieldList(e.resultList),
+			)
+		case *syntax.MapType:
+			newE = &syntax.MapType(key: self.copyExpr(e.key), value: self.copyExpr(e.value))
+		case *syntax.ChanType:
+			newE = &syntax.ChanType(dir: e.dir, elem: self.copyExpr(e.elem))
+		case *syntax.BadExpr:
+			newE = &syntax.BadExpr()
+		default:
+			newE = e
+		}
+		newE.setPos(e.pos())
+		return newE
+	}
+
+	pub mut fn copyStmt(s syntax.Stmt) syntax.Stmt {
+		if s == nil {
+			return nil
+		}
+		var newS syntax.Stmt
+		switch typeof(s) {
+		case *syntax.DeclStmt:
+			val newDeclList = make([]syntax.Decl, len(s.declList))
+			for i, v in s.declList {
+				newDeclList[i] = self.copyDecl(v)
+			}
+			newS = &syntax.DeclStmt(declList: newDeclList)
+		case *syntax.ExprStmt:
+			newS = &syntax.ExprStmt(x: self.copyExpr(s.x))
+		case *syntax.SendStmt:
+			newS = &syntax.SendStmt(Chan: self.copyExpr(s.Chan), value: self.copyExpr(s.value))
+		case *syntax.AssignStmt:
+			newS = &syntax.AssignStmt(op: s.op, lhs: self.copyExpr(s.lhs), rhs: self.copyExpr(s.rhs))
+		case *syntax.ReturnStmt:
+			newS = &syntax.ReturnStmt(results: self.copyExpr(s.results))
+		case *syntax.BranchStmt:
+			// TODO this is broken
+			newS = &syntax.BranchStmt(tok: s.tok, label: self.copyName(s.label, false), target: nil) // Targets need fix-up
+		case *syntax.CallStmt:
+			newS = &syntax.CallStmt(tok: s.tok, call: self.copyExpr(s.call), deferAt: self.copyExpr(s.deferAt))
+		case *syntax.IfStmt:
+			newS = &syntax.IfStmt(
+				init: self.copySimpleStmt(s.init),
+				cond: self.copyExpr(s.cond),
+				then: self.copyBlockStmt(s.then),
+				Else: self.copyStmt(s.Else),
+			)
+		case *syntax.ForStmt:
+			newS = &syntax.ForStmt(
+				init: self.copySimpleStmt(s.init),
+				cond: self.copyExpr(s.cond),
+				post: self.copySimpleStmt(s.post),
+				body: self.copyBlockStmt(s.body),
+			)
+		case *syntax.SwitchStmt:
+			newS = &syntax.SwitchStmt(
+				init:   self.copySimpleStmt(s.init),
+				tag:    self.copyExpr(s.tag),
+				body:   self.copyCaseClauses(s.body),
+				rbrace: s.rbrace,
+			)
+		case *syntax.SelectStmt:
+			newS = &syntax.SelectStmt(
+				body:   self.copyCommClauses(s.body),
+				rbrace: s.rbrace,
+			)
+		case *syntax.EmptyStmt:
+			newS = &syntax.EmptyStmt()
+		case *syntax.LabeledStmt:
+			newS = &syntax.LabeledStmt(label: self.copyName(s.label, true), stmt: self.copyStmt(s.stmt)) // Labels are defs
+		case *syntax.BlockStmt:
+			return self.copyBlockStmt(s)
+		default:
+			newS = s
+		}
+		newS.setPos(s.pos())
+		return newS
+	}
+
+	pub mut fn copySimpleStmt(s syntax.SimpleStmt) syntax.SimpleStmt {
+		if s == nil {
+			return nil
+		}
+		switch typeof(s) {
+		case *syntax.RangeClause:
+			val newS = &syntax.RangeClause(
+				def: s.def,
+				x:   self.copyExpr(s.x),
+			)
+			// In a range clause, Lhs may contain definitions if Def is true.
+			if val list, ok = s.lhs.(*syntax.ListExpr); ok && s.def {
+				val newList = &syntax.ListExpr()
+				for el in list.elemList {
+					if val id, ok = el.(*syntax.Name); ok {
+						newList.elemList = append(newList.elemList, self.copyName(id, true))
+					} else {
+						newList.elemList = append(newList.elemList, self.copyExpr(el))
+					}
+				}
+				newS.lhs = newList
+			} else if val id, ok = s.lhs.(*syntax.Name); ok && s.def {
+				newS.lhs = self.copyName(id, true)
+			} else {
+				newS.lhs = self.copyExpr(s.lhs)
+			}
+			newS.lhs.setPos(s.lhs.pos())
+			newS.setPos(s.pos())
+			return newS
+		case *syntax.AssignStmt:
+			// Check for :=
+			var isDef = false
+			if val list, ok = s.lhs.(*syntax.ListExpr); ok {
+				for el in list.elemList {
+					if val id, ok = el.(*syntax.Name); ok && self.info.defs[id] != nil {
+						isDef = true
+						break
+					}
+				}
+			} else if val id, ok = s.lhs.(*syntax.Name); ok && self.info.defs[id] != nil {
+				isDef = true
+			}
+
+			val newS = &syntax.AssignStmt(op: s.op, rhs: self.copyExpr(s.rhs))
+			if isDef {
+				if val list, ok = s.lhs.(*syntax.ListExpr); ok {
+					val newList = &syntax.ListExpr()
+					for el in list.elemList {
+						if val id, ok = el.(*syntax.Name); ok && self.info.defs[id] != nil {
+							newList.elemList = append(newList.elemList, self.copyName(id, true))
+						} else {
+							newList.elemList = append(newList.elemList, self.copyExpr(el))
+						}
+					}
+					newS.lhs = newList
+				} else if val id, ok = s.lhs.(*syntax.Name); ok {
+					newS.lhs = self.copyName(id, true)
+				}
+			} else {
+				newS.lhs = self.copyExpr(s.lhs)
+			}
+			newS.lhs.setPos(s.lhs.pos())
+			newS.setPos(s.pos())
+			return newS
+		default:
+			return self.copyStmt(s).(syntax.SimpleStmt)
+		}
+	}
+
+	pub mut fn copyCaseClauses(list []*syntax.CaseClause) []*syntax.CaseClause {
+		var newList []*syntax.CaseClause
+		for cc in list {
+			val newC = &syntax.CaseClause(cases: self.copyExpr(cc.cases), colon: cc.colon)
+			for b in cc.body {
+				newC.body = append(newC.body, self.copyStmt(b))
+			}
+			newC.setPos(cc.pos())
+			newList = append(newList, newC)
+		}
+		return newList
+	}
+
+	pub mut fn copyCommClauses(list []*syntax.CommClause) []*syntax.CommClause {
+		var newList []*syntax.CommClause
+		for cc in list {
+			val newC = &syntax.CommClause(comm: self.copySimpleStmt(cc.comm), colon: cc.colon)
+			for b in cc.body {
+				newC.body = append(newC.body, self.copyStmt(b))
+			}
+			newC.setPos(cc.pos())
+			newList = append(newList, newC)
+		}
+		return newList
+	}
+
+	pub mut fn copyBlockStmt(b *syntax.BlockStmt) *syntax.BlockStmt {
+		if b == nil {
+			return nil
+		}
+		val newB = &syntax.BlockStmt(rbrace: b.rbrace)
+		for s in b.list {
+			newB.list = append(newB.list, self.copyStmt(s))
+		}
+		newB.setPos(b.pos())
+		return newB
+	}
+
+	pub mut fn copyFieldList(f []*syntax.Field) []*syntax.Field {
+		if f == nil {
+			return nil
+		}
+		var newF []*syntax.Field
+		for field in f {
+			newF = append(newF, self.copyField(field))
+		}
+		return newF
+	}
+
+	pub mut fn copyField(f *syntax.Field) *syntax.Field {
+		if f == nil {
+			return nil
+		}
+		val newF = &syntax.Field(
+			name: self.copyName(f.name, true),
+			Type: self.copyExpr(f.Type),
+		)
+		newF.setPos(f.pos())
+		return newF
+	}
+}
+
+pub fn newDeepCopier(pkg *types2.Package, info *types2.Info, vecLen int, analyzer *Analyzer, suffix string) *DeepCopier {
+	return &DeepCopier(
+		vecLen:   vecLen,
+		info:     info,
+		pkg:      pkg,
+		analyzer: analyzer,
+		suffix:   suffix,
+		vars:     make(map<*types2.Var, *types2.Var>),
+	)
+}
+

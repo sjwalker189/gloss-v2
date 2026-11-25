@@ -1,0 +1,204 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssagen
+
+import (
+	"fmt"
+	"strings"
+
+	"cmd/glossc/backend/base"
+	"cmd/glossc/backend/ir"
+	"cmd/glossc/backend/typecheck"
+	"cmd/glossc/backend/types"
+	"cmd/glossc/internal/obj"
+	"cmd/glossc/internal/src"
+)
+
+pub fn enableNoWriteBarrierRecCheck() {
+	nowritebarrierrecCheck = newNowritebarrierrecChecker()
+}
+
+pub fn noWriteBarrierRecCheck() {
+	// Write barriers are now known. Check the
+	// call graph.
+	nowritebarrierrecCheck.check()
+	nowritebarrierrecCheck = nil
+}
+
+var nowritebarrierrecCheck *NowritebarrierrecChecker
+
+struct NowritebarrierrecChecker {
+	// extraCalls contains extra function calls that may not be
+	// visible during later analysis. It maps from the ODCLFUNC of
+	// the caller to a list of callees.
+	extraCalls map<*ir.Func, []NowritebarrierrecCall>
+
+	// curfn is the current function during AST walks.
+	curfn *ir.Func
+
+	mut fn findExtraCalls(nn ir.Node) {
+		if nn.op() != ir.ocallfunc {
+			return
+		}
+		val n = nn.(*ir.CallExpr)
+		if n.fun == nil || n.fun.op() != ir.oname {
+			return
+		}
+		val fn_ = n.fun.(*ir.Name)
+		if fn_.class != ir.pfunc || fn_.defn == nil {
+			return
+		}
+		if types.runtimeSymName(fn_.sym()) != "systemstack" {
+			return
+		}
+
+		var callee *ir.Func
+		val arg = n.args[0]
+		switch arg.op() {
+		case ir.oname:
+			val arg = arg.(*ir.Name)
+			callee = arg.defn.(*ir.Func)
+		case ir.oclosure:
+			val arg = arg.(*ir.ClosureExpr)
+			callee = arg.Func
+		default:
+			base.fatalf("expected ONAME or OCLOSURE node, got %+v", arg)
+		}
+		self.extraCalls[self.curfn] = append(self.extraCalls[self.curfn], NowritebarrierrecCall(callee, n.pos()))
+	}
+
+	// recordCall records a call from ODCLFUNC node "from", to function
+	// symbol "to" at position pos.
+	//
+	// This should be done as late as possible during compilation to
+	// capture precise call graphs. The target of the call is an LSym
+	// because that's all we know after we start SSA.
+	//
+	// This can be called concurrently for different from Nodes.
+	mut fn recordCall(fn_ *ir.Func, to *obj.LSym, pos src.XPos) {
+		// We record this information on the *Func so this is concurrent-safe.
+		if fn_.nwbrCalls == nil {
+			fn_.nwbrCalls = &[]ir.SymAndPos(nil)
+		}
+		*fn_.nwbrCalls = append(*fn_.nwbrCalls, ir.SymAndPos(sym: to, pos: pos))
+	}
+
+	mut fn check() {
+		// We walk the call graph as late as possible so we can
+		// capture all calls created by lowering, but this means we
+		// only get to see the obj.LSyms of calls. symToFunc lets us
+		// get back to the ODCLFUNCs.
+		val symToFunc = make(map<*obj.LSym, *ir.Func>)
+		// funcs records the back-edges of the BFS call graph walk. It
+		// maps from the ODCLFUNC of each function that must not have
+		// write barriers to the call that inhibits them. Functions
+		// that are directly marked go:nowritebarrierrec are in this
+		// map with a zero-valued nowritebarrierrecCall. This also
+		// acts as the set of marks for the BFS of the call graph.
+		val funcs = make(map<*ir.Func, NowritebarrierrecCall>)
+		// q is the queue of ODCLFUNC Nodes to visit in BFS order.
+		var q ir.NameQueue
+
+		for fn_ in typecheck.target.funcs {
+			symToFunc[fn_.lSym] = fn_
+
+			// Make nowritebarrierrec functions BFS roots.
+			if fn_.pragma&ir.nowritebarrierrec != 0 {
+				funcs[fn_] = NowritebarrierrecCall()
+				q.pushRight(fn_.nname)
+			}
+			// Check go:nowritebarrier functions.
+			if fn_.pragma&ir.nowritebarrier != 0 && fn_.wbPos.isKnown() {
+				base.errorfAt(fn_.wbPos, 0, "write barrier prohibited")
+			}
+		}
+
+		// Perform a BFS of the call graph from all
+		// go:nowritebarrierrec functions.
+		val enqueue = fn(src, target *ir.Func, pos src.XPos) {
+			if target.pragma&ir.yeswritebarrierrec != 0 {
+				// Don't flow into this function.
+				return
+			}
+			if val _, ok = funcs[target]; ok {
+				// Already found a path to target.
+				return
+			}
+
+			// Record the path.
+			funcs[target] = NowritebarrierrecCall(target: src, lineno: pos)
+			q.pushRight(target.nname)
+		}
+		for !q.empty() {
+			val fn_ = q.popLeft().Func
+
+			// Check fn.
+			if fn_.wbPos.isKnown() {
+				var err strings.Builder
+				var call = funcs[fn_]
+				for call.target != nil {
+					fmt.fprintf(&err, "\n\t%v: called by %v", base.fmtPos(call.lineno), call.target.nname)
+					call = funcs[call.target]
+				}
+				// Seeing this error in a failed CI run? It indicates that
+				// a function in the runtime package marked nowritebarrierrec
+				// (the outermost stack element) was found, by a static
+				// reachability analysis over the fully lowered optimized code,
+				// to call a function (fn) that involves a write barrier.
+				//
+				// Even if the call path is infeasable,
+				// you will need to reorganize the code to avoid it.
+				base.errorfAt(fn_.wbPos, 0, "write barrier prohibited by caller; %v%s", fn_.nname, err.string())
+				continue
+			}
+
+			// Enqueue fn's calls.
+			for callee in self.extraCalls[fn_] {
+				enqueue(fn_, callee.target, callee.lineno)
+			}
+			if fn_.nwbrCalls == nil {
+				continue
+			}
+			for callee in *fn_.nwbrCalls {
+				val target = symToFunc[callee.sym]
+				if target != nil {
+					enqueue(fn_, target, callee.pos)
+				}
+			}
+		}
+	}
+}
+
+struct NowritebarrierrecCall {
+	target *ir.Func // caller or callee
+	lineno src.XPos // line of call
+}
+
+// newNowritebarrierrecChecker creates a nowritebarrierrecChecker. It
+// must be called before walk.
+fn newNowritebarrierrecChecker() *NowritebarrierrecChecker {
+	val c = &NowritebarrierrecChecker(
+		extraCalls: make(map<*ir.Func, []NowritebarrierrecCall>),
+	)
+
+	// Find all systemstack calls and record their targets. In
+	// general, flow analysis can't see into systemstack, but it's
+	// important to handle it for this check, so we model it
+	// directly. This has to happen before transforming closures in walk since
+	// it's a lot harder to work out the argument after.
+	for n in typecheck.target.funcs {
+		c.curfn = n
+		if c.curfn.abiWrapper() {
+			// We only want "real" calls to these
+			// functions, not the generated ones within
+			// their own ABI wrappers.
+			continue
+		}
+		ir.visit(n, c.findExtraCalls)
+	}
+	c.curfn = nil
+	return c
+}
+

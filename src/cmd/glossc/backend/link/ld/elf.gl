@@ -1,0 +1,2217 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ld
+
+import (
+	"cmd/glossc/internal/hash"
+	"cmd/glossc/internal/objabi"
+	"cmd/glossc/internal/sys"
+	"cmd/glossc/backend/link/loader"
+	"cmd/glossc/backend/link/sym"
+	"cmp"
+	"debug/elf"
+	"encoding/binary"
+	"encoding/hex"
+	"fmt"
+	"internal/buildcfg"
+	"os"
+	"runtime"
+	"slices"
+	"strings"
+)
+
+/*
+ * Derived from:
+ * $FreeBSD: src/sys/sys/elf32.h,v 1.8.14.1 2005/12/30 22:13:58 marcel Exp $
+ * $FreeBSD: src/sys/sys/elf64.h,v 1.10.14.1 2005/12/30 22:13:58 marcel Exp $
+ * $FreeBSD: src/sys/sys/elf_common.h,v 1.15.8.1 2005/12/30 22:13:58 marcel Exp $
+ * $FreeBSD: src/sys/alpha/include/elf.h,v 1.14 2003/09/25 01:10:22 peter Exp $
+ * $FreeBSD: src/sys/amd64/include/elf.h,v 1.18 2004/08/03 08:21:48 dfr Exp $
+ * $FreeBSD: src/sys/arm/include/elf.h,v 1.5.2.1 2006/06/30 21:42:52 cognet Exp $
+ * $FreeBSD: src/sys/i386/include/elf.h,v 1.16 2004/08/02 19:12:17 dfr Exp $
+ * $FreeBSD: src/sys/powerpc/include/elf.h,v 1.7 2004/11/02 09:47:01 ssouhlal Exp $
+ * $FreeBSD: src/sys/sparc64/include/elf.h,v 1.12 2003/09/25 01:10:26 peter Exp $
+ *
+ * Copyright (c) 1996-1998 John D. Polstra.  All rights reserved.
+ * Copyright (c) 2001 David E. O'Brien
+ * Portions Copyright 2009 The Go Authors. All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ * SUCH DAMAGE.
+ *
+ */
+
+// ELF definitions that are independent of architecture or word size.
+
+// We use the 64-bit data structures on both 32- and 64-bit machines
+// in order to write the code just once. The 64-bit data structure is
+// written in the 32-bit format on the 32-bit machines.
+
+// ElfEhdr is the ELF file header.
+pub type ElfEhdr elf.Header64
+
+// ElfShdr is an ELF section table entry.
+pub struct ElfShdr {
+	elf.Section64
+
+	// nameString is the section name as a string.
+	// This is not to be confused with Name,
+	// inherited from elf.Section64, which is an offset.
+	nameString string
+
+	// The section index, set by elfSortShdrs.
+	// Don't read this directly, use elfShdrShnum.
+	shnum elf.SectionIndex
+
+	// Because we don't compute the final section number
+	// until late in the link, when the link and info fields
+	// hold section indexes, we store pointers, and fetch
+	// the final section index when we write them out.
+	link *ElfShdr
+	info *ElfShdr
+
+	// We compute the section offsets of reloc sections
+	// after we create the ELF section header.
+	// This field lets us fetch the section offset and size.
+	relocSect *sym.Section
+}
+
+// ElfPhdr is the ELF program, or segment, header.
+pub type ElfPhdr elf.ProgHeader
+
+pub const (
+	ELF64HDRSIZE  = 64
+	ELF64PHDRSIZE = 56
+	ELF64SHDRSIZE = 64
+	ELF64RELSIZE  = 16
+	ELF64RELASIZE = 24
+	ELF64SYMSIZE  = 24
+	ELF32HDRSIZE  = 52
+	ELF32PHDRSIZE = 32
+	ELF32SHDRSIZE = 40
+	ELF32SYMSIZE  = 16
+	ELF32RELSIZE  = 8
+)
+
+var elfstrdat []byte
+
+// ELFRESERVE is the total amount of space to reserve at the
+// start of the file for Header, PHeaders, SHeaders, and interp.
+// May waste some space.
+// On FreeBSD, cannot be larger than a page.
+pub const ELFRESERVE = 4096
+
+pub var (
+	nelfsym = 1
+)
+
+var (
+	elf64 bool
+	// Either ".rel" or ".rela" depending on which type of relocation the
+	// target platform uses.
+	elfRelType string
+	ehdr       ElfEhdr
+	phdr       = make([]*ElfPhdr, 0, 8)
+	shdr       = make([]*ElfShdr, 0, 64)
+	shdrSorted bool
+	interp string
+)
+
+// ELFArch includes target-specific hooks for ELF targets.
+// This is initialized by the target-specific Init function
+// called by the linker's main function in cmd/link/main.go.
+pub struct ELFArch {
+	// TODO: Document these fields.
+
+	pub androiddynld   string
+	pub linuxdynld     string
+	pub linuxdynldMusl string
+	pub freebsddynld   string
+	pub netbsddynld    string
+	pub openbsddynld   string
+	pub dragonflydynld string
+	pub solarisdynld   string
+
+	pub reloc1    fn(*Link, *OutBuf, *loader.Loader, loader.Sym, loader.ExtReloc, int, i64) bool
+	pub relocSize u32 // size of an ELF relocation record, must match Reloc1.
+	pub setupPLT  fn(ctxt *Link, ldr *loader.Loader, plt, gotplt *loader.SymbolBuilder, dynamic loader.Sym)
+
+	// DynamicReadOnly can be set to true to make the .dynamic
+	// section read-only. By default it is writable.
+	// This is used by MIPS targets.
+	pub dynamicReadOnly bool
+}
+
+var buildinfo []byte
+
+// Elfinit initializes the global ehdr variable that holds the ELF header.
+// It will be updated as write section and program headers.
+pub fn elfinit(ctxt *Link) {
+	ctxt.isELF = true
+
+	if ctxt.arch.inFamily(sys.amd64, sys.arm64, sys.loong64, sys.mips64, sys.ppc64, sys.riscv64, sys.s390X) {
+		elfRelType = ".rela"
+	} else {
+		elfRelType = ".rel"
+	}
+
+	switch ctxt.arch.family {
+	// 64-bit architectures
+	case sys.amd64, sys.arm64, sys.loong64, sys.mips64, sys.ppc64, sys.riscv64, sys.s390X:
+		if ctxt.arch.family == sys.mips64 {
+			ehdr.flags = 0x20000004 // MIPS 3 CPIC
+		}
+		if ctxt.arch.family == sys.loong64 {
+			ehdr.flags = 0x43 // DOUBLE_FLOAT, OBJABI_V1
+		}
+		if ctxt.arch.family == sys.riscv64 {
+			ehdr.flags = 0x4 // RISCV Float ABI Double
+		}
+		if ctxt.arch.family == sys.s390X {
+			ehdr.flags = 1 // Version 1 ABI
+		}
+		if ctxt.arch.family == sys.ppc64 {
+			ehdr.flags = 2 // Version 2 ABI
+		}
+		elf64 = true
+
+		ehdr.phoff = ELF64HDRSIZE      // Must be ELF64HDRSIZE: first PHdr must follow ELF header
+		ehdr.shoff = ELF64HDRSIZE      // Will move as we add PHeaders
+		ehdr.ehsize = ELF64HDRSIZE     // Must be ELF64HDRSIZE
+		ehdr.phentsize = ELF64PHDRSIZE // Must be ELF64PHDRSIZE
+		ehdr.shentsize = ELF64SHDRSIZE // Must be ELF64SHDRSIZE
+
+	// 32-bit architectures
+	case sys.arm, sys.mips:
+		if ctxt.arch.family == sys.arm {
+			// we use EABI on linux/arm, freebsd/arm, netbsd/arm.
+			if ctxt.headType == objabi.hlinux || ctxt.headType == objabi.hfreebsd || ctxt.headType == objabi.hnetbsd {
+				// We set a value here that makes no indication of which
+				// float ABI the object uses, because this is information
+				// used by the dynamic linker to compare executables and
+				// shared libraries -- so it only matters for cgo calls, and
+				// the information properly comes from the object files
+				// produced by the host C compiler. parseArmAttributes in
+				// ldelf.go reads that information and updates this field as
+				// appropriate.
+				ehdr.flags = 0x5000002 // has entry point, Version5 EABI
+			}
+		} else if ctxt.arch.family == sys.mips {
+			ehdr.flags = 0x50001004 // MIPS 32 CPIC O32
+		}
+		{
+			ehdr.phoff = ELF32HDRSIZE
+			// Must be ELF32HDRSIZE: first PHdr must follow ELF header
+			ehdr.shoff = ELF32HDRSIZE      // Will move as we add PHeaders
+			ehdr.ehsize = ELF32HDRSIZE     // Must be ELF32HDRSIZE
+			ehdr.phentsize = ELF32PHDRSIZE // Must be ELF32PHDRSIZE
+			ehdr.shentsize = ELF32SHDRSIZE
+		}
+	default:
+		ehdr.phoff = ELF32HDRSIZE
+		// Must be ELF32HDRSIZE: first PHdr must follow ELF header
+		ehdr.shoff = ELF32HDRSIZE      // Will move as we add PHeaders
+		ehdr.ehsize = ELF32HDRSIZE     // Must be ELF32HDRSIZE
+		ehdr.phentsize = ELF32PHDRSIZE // Must be ELF32PHDRSIZE
+		ehdr.shentsize = ELF32SHDRSIZE // Must be ELF32SHDRSIZE
+	}
+}
+
+// fixElfPhdr makes sure PT_LOAD is aligned properly and that there is no gap.
+// Correct ELF loaders will do this implicitly,
+// but buggy ELF loaders like the one in some
+// versions of QEMU and UPX won't.
+fn fixElfPhdr(e *ElfPhdr) {
+	val frag = int(e.vaddr & (e.align - 1))
+
+	e.off -= u64(frag)
+	e.vaddr -= u64(frag)
+	e.paddr -= u64(frag)
+	e.filesz += u64(frag)
+	e.memsz += u64(frag)
+}
+
+fn elf64phdr(out *OutBuf, e *ElfPhdr) {
+	if e.Type == elf.pt_LOAD {
+		fixElfPhdr(e)
+	}
+
+	out.write32(u32(e.Type))
+	out.write32(u32(e.flags))
+	out.write64(e.off)
+	out.write64(e.vaddr)
+	out.write64(e.paddr)
+	out.write64(e.filesz)
+	out.write64(e.memsz)
+	out.write64(e.align)
+}
+
+fn elf32phdr(out *OutBuf, e *ElfPhdr) {
+	if e.Type == elf.pt_LOAD {
+		fixElfPhdr(e)
+	}
+
+	out.write32(u32(e.Type))
+	out.write32(u32(e.off))
+	out.write32(u32(e.vaddr))
+	out.write32(u32(e.paddr))
+	out.write32(u32(e.filesz))
+	out.write32(u32(e.memsz))
+	out.write32(u32(e.flags))
+	out.write32(u32(e.align))
+}
+
+// elfShdrShnum returns the section index of an ElfShdr.
+fn elfShdrShnum(e *ElfShdr) elf.SectionIndex {
+	if e.shnum == -1 {
+		errorf("internal error: retrieved section index before it is set")
+		errorexit()
+	}
+	return e.shnum
+}
+
+// elfShdrOff returns the section offset for an ElfShdr.
+fn elfShdrOff(e *ElfShdr) u64 {
+	if e.relocSect != nil {
+		if e.off != 0 {
+			errorf("internal error: ElfShdr relocSect == %p Off == %d", e.relocSect, e.off)
+			errorexit()
+		}
+		return e.relocSect.reloff
+	}
+	return e.off
+}
+
+// elfShdrSize returns the section size for an ElfShdr.
+fn elfShdrSize(e *ElfShdr) u64 {
+	if e.relocSect != nil {
+		if e.size != 0 {
+			errorf("internal error: ElfShdr relocSect == %p Size == %d", e.relocSect, e.size)
+			errorexit()
+		}
+		return e.relocSect.rellen
+	}
+	return e.size
+}
+
+// elfShdrLink returns the link value for an ElfShdr.
+fn elfShdrLink(e *ElfShdr) u32 {
+	if e.link != nil {
+		if e.Link != 0 {
+			errorf("internal error: ElfShdr link == %p Link == %d", e.link, e.Link)
+			errorexit()
+		}
+		return u32(elfShdrShnum(e.link))
+	}
+	return e.Link
+}
+
+// elfShdrInfo returns the info value for an ElfShdr.
+fn elfShdrInfo(e *ElfShdr) u32 {
+	if e.info != nil {
+		if e.Info != 0 {
+			errorf("internal error: ElfShdr info == %p Info == %d", e.info, e.Info)
+			errorexit()
+		}
+		return u32(elfShdrShnum(e.info))
+	}
+	return e.Info
+}
+
+fn elf64shdr(out *OutBuf, e *ElfShdr) {
+	out.write32(e.name)
+	out.write32(e.Type)
+	out.write64(e.flags)
+	out.write64(e.addr)
+	out.write64(elfShdrOff(e))
+	out.write64(elfShdrSize(e))
+	out.write32(elfShdrLink(e))
+	out.write32(elfShdrInfo(e))
+	out.write64(e.addralign)
+	out.write64(e.entsize)
+}
+
+fn elf32shdr(out *OutBuf, e *ElfShdr) {
+	out.write32(e.name)
+	out.write32(e.Type)
+	out.write32(u32(e.flags))
+	out.write32(u32(e.addr))
+	out.write32(u32(elfShdrOff(e)))
+	out.write32(u32(elfShdrSize(e)))
+	out.write32(elfShdrLink(e))
+	out.write32(elfShdrInfo(e))
+	out.write32(u32(e.addralign))
+	out.write32(u32(e.entsize))
+}
+
+fn elfwriteshdrs(out *OutBuf) u32 {
+	if elf64 {
+		for sh in shdr {
+			elf64shdr(out, sh)
+		}
+		return u32(len(shdr)) * ELF64SHDRSIZE
+	}
+
+	for sh in shdr {
+		elf32shdr(out, sh)
+	}
+	return u32(len(shdr)) * ELF32SHDRSIZE
+}
+
+// elfSortShdrs sorts the section headers so that allocated sections
+// are first, in address order. This isn't required for correctness,
+// but it makes the ELF file easier for humans to read.
+// We only do this for an executable, not an object file.
+fn elfSortShdrs(ctxt *Link) {
+	if ctxt.linkMode != linkExternal {
+		// Use [1:] to leave the empty section header zero in place.
+		slices.sortStableFunc(shdr[1:], fn(a, b *ElfShdr) int {
+			val isAllocated = fn(h *ElfShdr) bool {
+				return elf.SectionFlag(h.flags)&elf.shf_ALLOC != 0
+			}
+			if isAllocated(a) {
+				if isAllocated(b) {
+					if val r = cmp.compare(a.addr, b.addr); r != 0 {
+						return r
+					}
+					// With same address, sort smallest
+					// section first.
+					return cmp.compare(a.size, b.size)
+				}
+				// Allocated before unallocated.
+				return -1
+			}
+			if isAllocated(b) {
+				// Allocated before unallocated.
+				return 1
+			}
+			return 0
+		})
+	}
+	for i, h in shdr {
+		h.shnum = elf.SectionIndex(i)
+	}
+	shdrSorted = true
+}
+
+// elfWriteShstrtab writes out the ELF section string table.
+// It also sets the Name field of the section headers.
+// It returns the length of the string table.
+fn elfWriteShstrtab(ctxt *Link) u32 {
+	// Map from section name to shstrtab offset.
+	val m = make(map<string, u32>, len(shdr))
+
+	m[""] = 0
+	ctxt.out.writeByte(0)
+	var off = u32(1)
+
+	val writeString = fn(s string) {
+		m[s] = off
+		ctxt.out.writeString(s)
+		ctxt.out.writeByte(0)
+		off += u32(len(s)) + 1
+	}
+
+	// As a minor optimization, do the relocation sections first,
+	// as they may let us reuse the suffix.
+	// That is, the offset for ".text" can point into ".rel.text".
+	// We don't do a full suffix search as the relocation sections
+	// are likely to be the only match.
+	for sh in shdr {
+		if val suffix, ok = stringsCutPrefix(sh.nameString, elfRelType); ok {
+			if val _, found = m[suffix]; !found {
+				m[suffix] = off + u32(len(elfRelType))
+			}
+			writeString(sh.nameString)
+		}
+	}
+
+	for sh in shdr {
+		if val shOff, ok = m[sh.nameString]; ok {
+			sh.name = shOff
+		} else {
+			sh.name = off
+			writeString(sh.nameString)
+		}
+	}
+
+	return off
+}
+
+fn elfwritephdrs(out *OutBuf) u32 {
+	if elf64 {
+		for var i = 0; i < int(ehdr.phnum); i++ {
+			elf64phdr(out, phdr[i])
+		}
+		return u32(ehdr.phnum) * ELF64PHDRSIZE
+	}
+
+	for var i = 0; i < int(ehdr.phnum); i++ {
+		elf32phdr(out, phdr[i])
+	}
+	return u32(ehdr.phnum) * ELF32PHDRSIZE
+}
+
+fn newElfPhdr() *ElfPhdr {
+	val e = &ElfPhdr()
+	phdr = append(phdr, e)
+	ehdr.phnum++
+	if elf64 {
+		ehdr.shoff += ELF64PHDRSIZE
+	} else {
+		ehdr.shoff += ELF32PHDRSIZE
+	}
+	return e
+}
+
+fn newElfShdr(name string) *ElfShdr {
+	if shdrSorted {
+		errorf("internal error: creating a section header after they were sorted")
+		errorexit()
+	}
+
+	val e = &ElfShdr(
+		nameString: name,
+		shnum:      -1, // make invalid for now, set by elfSortShdrs
+	)
+	shdr = append(shdr, e)
+	return e
+}
+
+fn getElfEhdr() *ElfEhdr {
+	return &ehdr
+}
+
+fn elf64writehdr(out *OutBuf) u32 {
+	out.write(ehdr.ident[:])
+	out.write16(ehdr.Type)
+	out.write16(ehdr.machine)
+	out.write32(ehdr.version)
+	out.write64(ehdr.entry)
+	out.write64(ehdr.phoff)
+	out.write64(ehdr.shoff)
+	out.write32(ehdr.flags)
+	out.write16(ehdr.ehsize)
+	out.write16(ehdr.phentsize)
+	out.write16(ehdr.phnum)
+	out.write16(ehdr.shentsize)
+	out.write16(ehdr.shnum)
+	out.write16(ehdr.shstrndx)
+	return ELF64HDRSIZE
+}
+
+fn elf32writehdr(out *OutBuf) u32 {
+	out.write(ehdr.ident[:])
+	out.write16(ehdr.Type)
+	out.write16(ehdr.machine)
+	out.write32(ehdr.version)
+	out.write32(u32(ehdr.entry))
+	out.write32(u32(ehdr.phoff))
+	out.write32(u32(ehdr.shoff))
+	out.write32(ehdr.flags)
+	out.write16(ehdr.ehsize)
+	out.write16(ehdr.phentsize)
+	out.write16(ehdr.phnum)
+	out.write16(ehdr.shentsize)
+	out.write16(ehdr.shnum)
+	out.write16(ehdr.shstrndx)
+	return ELF32HDRSIZE
+}
+
+fn elfwritehdr(out *OutBuf) u32 {
+	if elf64 {
+		return elf64writehdr(out)
+	}
+	return elf32writehdr(out)
+}
+
+// elfhash is the dynamic symbol hash function .
+// This is taken directly from the definition document for ELF,
+// except that instead of finishing with "h &^= g" we just write
+// "h &= 0xfffffff", which results in the same value.
+fn elfhash(name string) u32 {
+	var h u32
+	for var i = 0; i < len(name); i++ {
+		h = (h << 4) + u32(name[i])
+		if val g = h & 0xf0000000; g != 0 {
+			h ^= g >> 24
+		}
+		h &= 0x0fffffff
+	}
+	return h
+}
+
+fn elfWriteDynEntSym(ctxt *Link, s *loader.SymbolBuilder, tag elf.DynTag, t loader.Sym) {
+	elfwritedynentsymplus(ctxt, s, tag, t, 0)
+}
+
+pub fn elfwritedynent(arch *sys.Arch, s *loader.SymbolBuilder, tag elf.DynTag, val u64) {
+	if elf64 {
+		s.addUint64(arch, u64(tag))
+		s.addUint64(arch, val)
+	} else {
+		s.addUint32(arch, u32(tag))
+		s.addUint32(arch, u32(val))
+	}
+}
+
+pub fn elfwritedynentsymplus(ctxt *Link, s *loader.SymbolBuilder, tag elf.DynTag, t loader.Sym, add i64) {
+	if elf64 {
+		s.addUint64(ctxt.arch, u64(tag))
+	} else {
+		s.addUint32(ctxt.arch, u32(tag))
+	}
+	s.addAddrPlus(ctxt.arch, t, add)
+}
+
+fn elfwritedynentsymsize(ctxt *Link, s *loader.SymbolBuilder, tag elf.DynTag, t loader.Sym) {
+	if elf64 {
+		s.addUint64(ctxt.arch, u64(tag))
+	} else {
+		s.addUint32(ctxt.arch, u32(tag))
+	}
+	s.addSize(ctxt.arch, t)
+}
+
+fn elfinterp(sh *ElfShdr, startva u64, resoff u64, p string) int {
+	interp = p
+	val n = len(interp) + 1
+	sh.addr = startva + resoff - u64(n)
+	sh.off = resoff - u64(n)
+	sh.size = u64(n)
+
+	return n
+}
+
+fn elfwriteinterp(out *OutBuf) int {
+	val sh = elfshname(".interp")
+	out.seekSet(i64(sh.off))
+	out.writeString(interp)
+	out.write8(0)
+	return int(sh.size)
+}
+
+// member of .gnu.attributes of MIPS for fpAbi
+pub const (
+	// No floating point is present in the module (default)
+	MIPS_FPABI_NONE = 0
+	// FP code in the module uses the FP32 ABI for a 32-bit ABI
+	MIPS_FPABI_ANY = 1
+	// FP code in the module only uses single precision ABI
+	MIPS_FPABI_SINGLE = 2
+	// FP code in the module uses soft-float ABI
+	MIPS_FPABI_SOFT = 3
+	// FP code in the module assumes an FPU with FR=1 and has 12
+	// callee-saved doubles. Historic, no longer supported.
+	MIPS_FPABI_HIST = 4
+	// FP code in the module uses the FPXX  ABI
+	MIPS_FPABI_FPXX = 5
+	// FP code in the module uses the FP64  ABI
+	MIPS_FPABI_FP64 = 6
+	// FP code in the module uses the FP64A ABI
+	MIPS_FPABI_FP64A = 7
+)
+
+fn elfMipsAbiFlags(sh *ElfShdr, startva u64, resoff u64) int {
+	var n = 24
+	sh.addr = startva + resoff - u64(n)
+	sh.off = resoff - u64(n)
+	sh.size = u64(n)
+	sh.Type = u32(elf.sht_MIPS_ABIFLAGS)
+	sh.flags = u64(elf.shf_ALLOC)
+
+	return n
+}
+
+// elfWriteMipsAbiFlags writes the .MIPS.abiflags section.
+//
+// Layout is given by this C definition:
+//
+//	typedef struct
+//	{
+//	  /* Version of flags structure.  */
+//	  uint16_t version;
+//	  /* The level of the ISA: 1-5, 32, 64.  */
+//	  uint8_t isa_level;
+//	  /* The revision of ISA: 0 for MIPS V and below, 1-n otherwise.  */
+//	  uint8_t isa_rev;
+//	  /* The size of general purpose registers.  */
+//	  uint8_t gpr_size;
+//	  /* The size of co-processor 1 registers.  */
+//	  uint8_t cpr1_size;
+//	  /* The size of co-processor 2 registers.  */
+//	  uint8_t cpr2_size;
+//	  /* The floating-point ABI.  */
+//	  uint8_t fp_abi;
+//	  /* Processor-specific extension.  */
+//	  uint32_t isa_ext;
+//	  /* Mask of ASEs used.  */
+//	  uint32_t ases;
+//	  /* Mask of general flags.  */
+//	  uint32_t flags1;
+//	  uint32_t flags2;
+//	} Elf_Internal_ABIFlags_v0;
+fn elfWriteMipsAbiFlags(ctxt *Link) int {
+	val sh = elfshname(".MIPS.abiflags")
+	ctxt.out.seekSet(i64(sh.off))
+	ctxt.out.write16(0) // version
+	ctxt.out.write8(32) // isaLevel
+	ctxt.out.write8(1)  // isaRev
+	ctxt.out.write8(1)  // gprSize
+	ctxt.out.write8(1)  // cpr1Size
+	ctxt.out.write8(0)  // cpr2Size
+	if buildcfg.gomips == "softfloat" {
+		ctxt.out.write8(MIPS_FPABI_SOFT) // fpAbi
+	} else {
+		// Go cannot make sure non odd-number-fpr is used (ie, in load a double from memory).
+		// So, we mark the object is MIPS I style paired float/double register scheme,
+		// aka MIPS_FPABI_ANY. If we mark the object as FPXX, the kernel may use FR=1 mode,
+		// then we meet some problem.
+		// Note: MIPS_FPABI_ANY is bad naming: in fact it is MIPS I style FPR usage.
+		//       It is not for 'ANY'.
+		// TODO: switch to FPXX after be sure that no odd-number-fpr is used.
+		ctxt.out.write8(MIPS_FPABI_ANY) // fpAbi
+	}
+	ctxt.out.write32(0) // isaExt
+	ctxt.out.write32(0) // ases
+	ctxt.out.write32(0) // flags1
+	ctxt.out.write32(0) // flags2
+	return int(sh.size)
+}
+
+fn elfnote(sh *ElfShdr, startva u64, resoff u64, sizes ...int) int {
+	var n = resoff % 4
+	// if section contains multiple notes (as is the case with FreeBSD signature),
+	// multiple note sizes can be specified
+	for sz in sizes {
+		n += 3*4 + u64(sz)
+	}
+
+	sh.Type = u32(elf.sht_NOTE)
+	sh.flags = u64(elf.shf_ALLOC)
+	sh.addralign = 4
+	sh.addr = startva + resoff - n
+	sh.off = resoff - n
+	sh.size = n - resoff%4
+
+	return int(n)
+}
+
+fn elfwritenotehdr(out *OutBuf, str string, namesz u32, descsz u32, tag u32) *ElfShdr {
+	val sh = elfshname(str)
+
+	// Write Elf_Note header.
+	out.seekSet(i64(sh.off))
+
+	out.write32(namesz)
+	out.write32(descsz)
+	out.write32(tag)
+
+	return sh
+}
+
+// NetBSD Signature (as per sys/exec_elf.h)
+pub const (
+	ELF_NOTE_NETBSD_NAMESZ  = 7
+	ELF_NOTE_NETBSD_DESCSZ  = 4
+	ELF_NOTE_NETBSD_TAG     = 1
+	ELF_NOTE_NETBSD_VERSION = 700000000 // NetBSD 7.0
+)
+
+pub var ELF_NOTE_NETBSD_NAME = []byte("NetBSD\x00")
+
+fn elfnetbsdsig(sh *ElfShdr, startva u64, resoff u64) int {
+	val n = int(rnd(ELF_NOTE_NETBSD_NAMESZ, 4) + rnd(ELF_NOTE_NETBSD_DESCSZ, 4))
+	return elfnote(sh, startva, resoff, n)
+}
+
+fn elfwritenetbsdsig(out *OutBuf) int {
+	// Write Elf_Note header.
+	val sh = elfwritenotehdr(out, ".note.netbsd.ident", ELF_NOTE_NETBSD_NAMESZ, ELF_NOTE_NETBSD_DESCSZ, ELF_NOTE_NETBSD_TAG)
+
+	if sh == nil {
+		return 0
+	}
+
+	// Followed by NetBSD string and version.
+	out.write(ELF_NOTE_NETBSD_NAME)
+	out.write8(0)
+	out.write32(ELF_NOTE_NETBSD_VERSION)
+
+	return int(sh.size)
+}
+
+// The race detector can't handle ASLR (address space layout randomization).
+// ASLR is on by default for NetBSD, so we turn the ASLR off explicitly
+// using a magic elf Note when building race binaries.
+
+fn elfnetbsdpax(sh *ElfShdr, startva u64, resoff u64) int {
+	val n = int(rnd(4, 4) + rnd(4, 4))
+	return elfnote(sh, startva, resoff, n)
+}
+
+fn elfwritenetbsdpax(out *OutBuf) int {
+	val sh = elfwritenotehdr(out, ".note.netbsd.pax", 4 /* length of PaX\x00 */, 4 /* length of flags */, 0x03 /* PaX type */)
+	if sh == nil {
+		return 0
+	}
+	out.write([]byte("PaX\x00"))
+	out.write32(0x20) // 0x20 = Force disable ASLR
+	return int(sh.size)
+}
+
+// OpenBSD Signature
+pub const (
+	ELF_NOTE_OPENBSD_NAMESZ  = 8
+	ELF_NOTE_OPENBSD_DESCSZ  = 4
+	ELF_NOTE_OPENBSD_TAG     = 1
+	ELF_NOTE_OPENBSD_VERSION = 0
+)
+
+pub var ELF_NOTE_OPENBSD_NAME = []byte("OpenBSD\x00")
+
+fn elfopenbsdsig(sh *ElfShdr, startva u64, resoff u64) int {
+	val n = ELF_NOTE_OPENBSD_NAMESZ + ELF_NOTE_OPENBSD_DESCSZ
+	return elfnote(sh, startva, resoff, n)
+}
+
+fn elfwriteopenbsdsig(out *OutBuf) int {
+	// Write Elf_Note header.
+	val sh = elfwritenotehdr(out, ".note.openbsd.ident", ELF_NOTE_OPENBSD_NAMESZ, ELF_NOTE_OPENBSD_DESCSZ, ELF_NOTE_OPENBSD_TAG)
+
+	if sh == nil {
+		return 0
+	}
+
+	// Followed by OpenBSD string and version.
+	out.write(ELF_NOTE_OPENBSD_NAME)
+
+	out.write32(ELF_NOTE_OPENBSD_VERSION)
+
+	return int(sh.size)
+}
+
+// FreeBSD Signature (as per sys/elf_common.h)
+pub const (
+	ELF_NOTE_FREEBSD_NAMESZ            = 8
+	ELF_NOTE_FREEBSD_DESCSZ            = 4
+	ELF_NOTE_FREEBSD_ABI_TAG           = 1
+	ELF_NOTE_FREEBSD_NOINIT_TAG        = 2
+	ELF_NOTE_FREEBSD_FEATURE_CTL_TAG   = 4
+	ELF_NOTE_FREEBSD_VERSION           = 1203000 // 12.3-RELEASE
+	ELF_NOTE_FREEBSD_FCTL_ASLR_DISABLE = 0x1
+)
+
+pub const ELF_NOTE_FREEBSD_NAME = "FreeBSD\x00"
+
+fn elffreebsdsig(sh *ElfShdr, startva u64, resoff u64) int {
+	val n = ELF_NOTE_FREEBSD_NAMESZ + ELF_NOTE_FREEBSD_DESCSZ
+	// FreeBSD signature section contains 3 equally sized notes
+	return elfnote(sh, startva, resoff, n, n, n)
+}
+
+// elfwritefreebsdsig writes FreeBSD .note section.
+//
+// See https://www.netbsd.org/docs/kernel/elf-notes.html for the description of
+// a Note element format and
+// https://github.com/freebsd/freebsd-src/blob/main/sys/sys/elf_common.h#L790
+// for the FreeBSD-specific values.
+fn elfwritefreebsdsig(out *OutBuf) int {
+	val sh = elfshname(".note.tag")
+	if sh == nil {
+		return 0
+	}
+	out.seekSet(i64(sh.off))
+
+	// NT_FREEBSD_ABI_TAG
+	out.write32(ELF_NOTE_FREEBSD_NAMESZ)
+	out.write32(ELF_NOTE_FREEBSD_DESCSZ)
+	out.write32(ELF_NOTE_FREEBSD_ABI_TAG)
+	out.writeString(ELF_NOTE_FREEBSD_NAME)
+	out.write32(ELF_NOTE_FREEBSD_VERSION)
+
+	// NT_FREEBSD_NOINIT_TAG
+	out.write32(ELF_NOTE_FREEBSD_NAMESZ)
+	out.write32(ELF_NOTE_FREEBSD_DESCSZ)
+	out.write32(ELF_NOTE_FREEBSD_NOINIT_TAG)
+	out.writeString(ELF_NOTE_FREEBSD_NAME)
+	out.write32(0)
+
+	// NT_FREEBSD_FEATURE_CTL
+	out.write32(ELF_NOTE_FREEBSD_NAMESZ)
+	out.write32(ELF_NOTE_FREEBSD_DESCSZ)
+	out.write32(ELF_NOTE_FREEBSD_FEATURE_CTL_TAG)
+	out.writeString(ELF_NOTE_FREEBSD_NAME)
+	if *flagRace {
+		// The race detector can't handle ASLR, turn the ASLR off when compiling with -race.
+		out.write32(ELF_NOTE_FREEBSD_FCTL_ASLR_DISABLE)
+	} else {
+		out.write32(0)
+	}
+
+	return int(sh.size)
+}
+
+fn addbuildinfo(ctxt *Link) {
+	var val = *flagHostBuildid
+	if val == "" || val == "none" {
+		return
+	}
+	if val == "gobuildid" {
+		val buildID = *flagBuildid
+		if buildID == "" {
+			exitf("-B gobuildid requires a Go build ID supplied via -buildid")
+		}
+
+		if ctxt.isDarwin() {
+			buildinfo = uuidFromHash(hash.sum32([]byte(buildID)))
+			return
+		}
+
+		val hashedBuildID = hash.sum32([]byte(buildID))
+		buildinfo = hashedBuildID[:20]
+
+		return
+	}
+
+	if !strings.hasPrefix(val, "0x") {
+		exitf("-B argument must start with 0x: %s", val)
+	}
+	val ov = val
+	val = val[2:]
+
+	var maxLen = 32
+	if ctxt.isDarwin() {
+		maxLen = 16
+	}
+	if hex.decodedLen(len(val)) > maxLen {
+		exitf("-B option too long (max %d digits): %s", maxLen, ov)
+	}
+
+	val b, err = hex.decodeString(val)
+	if err != nil {
+		if err == hex.errLength {
+			exitf("-B argument must have even number of digits: %s", ov)
+		}
+		if val inv, ok = err.(hex.InvalidByteError); ok {
+			exitf("-B argument contains invalid hex digit %c: %s", byte(inv), ov)
+		}
+		exitf("-B argument contains invalid hex: %s", ov)
+	}
+
+	buildinfo = b
+}
+
+// Build info note
+pub const (
+	ELF_NOTE_BUILDINFO_NAMESZ = 4
+	ELF_NOTE_BUILDINFO_TAG    = 3
+)
+
+pub var ELF_NOTE_BUILDINFO_NAME = []byte("GNU\x00")
+
+fn elfbuildinfo(sh *ElfShdr, startva u64, resoff u64) int {
+	val n = int(ELF_NOTE_BUILDINFO_NAMESZ + rnd(i64(len(buildinfo)), 4))
+	return elfnote(sh, startva, resoff, n)
+}
+
+fn elfgobuildid(sh *ElfShdr, startva u64, resoff u64) int {
+	val n = len(ELF_NOTE_GO_NAME) + int(rnd(i64(len(*flagBuildid)), 4))
+	return elfnote(sh, startva, resoff, n)
+}
+
+fn elfwritebuildinfo(out *OutBuf) int {
+	val sh = elfwritenotehdr(out, ".note.gnu.build-id", ELF_NOTE_BUILDINFO_NAMESZ, u32(len(buildinfo)), ELF_NOTE_BUILDINFO_TAG)
+	if sh == nil {
+		return 0
+	}
+
+	out.write(ELF_NOTE_BUILDINFO_NAME)
+	out.write(buildinfo)
+	var zero = make([]byte, 4)
+	out.write(zero[:int(rnd(i64(len(buildinfo)), 4)-i64(len(buildinfo)))])
+
+	return int(sh.size)
+}
+
+fn elfwritegobuildid(out *OutBuf) int {
+	val sh = elfwritenotehdr(out, ".note.go.buildid", u32(len(ELF_NOTE_GO_NAME)), u32(len(*flagBuildid)), ELF_NOTE_GOBUILDID_TAG)
+	if sh == nil {
+		return 0
+	}
+
+	out.write(ELF_NOTE_GO_NAME)
+	out.write([]byte(*flagBuildid))
+	var zero = make([]byte, 4)
+	out.write(zero[:int(rnd(i64(len(*flagBuildid)), 4)-i64(len(*flagBuildid)))])
+
+	return int(sh.size)
+}
+
+// Go specific notes
+pub const (
+	ELF_NOTE_GOPKGLIST_TAG = 1
+	ELF_NOTE_GOABIHASH_TAG = 2
+	ELF_NOTE_GODEPS_TAG    = 3
+	ELF_NOTE_GOBUILDID_TAG = 4
+)
+
+pub var ELF_NOTE_GO_NAME = []byte("Go\x00\x00")
+
+var elfverneed int
+
+pub struct Elfaux {
+	next *Elfaux
+	num  int
+	vers string
+}
+
+pub struct Elflib {
+	next *Elflib
+	aux  *Elfaux
+	file string
+}
+
+fn addelflib(list **Elflib, file string, vers string) *Elfaux {
+	var lib *Elflib
+
+havelib:
+	switch {
+	default:
+		for lib = *list; lib != nil; lib = lib.next {
+			if lib.file == file {
+				break havelib
+			}
+		}
+		lib = &Elflib()
+		lib.next = *list
+		lib.file = file
+		*list = lib
+	}
+
+	for var aux = lib.aux; aux != nil; aux = aux.next {
+		if aux.vers == vers {
+			return aux
+		}
+	}
+	val aux = &Elfaux()
+	aux.next = lib.aux
+	aux.vers = vers
+	lib.aux = aux
+
+	return aux
+}
+
+fn elfdynhash(ctxt *Link) {
+	if !ctxt.isELF {
+		return
+	}
+
+	val nsym = nelfsym
+	val ldr = ctxt.loader
+	var s = ldr.createSymForUpdate(".hash", 0)
+	s.setType(sym.selfrosect)
+
+	var i = nsym
+	var nbucket = 1
+	for i > 0 {
+		nbucket++
+		i >>= 1
+	}
+
+	var needlib *Elflib
+	val need = make([]*Elfaux, nsym)
+	val chain = make([]u32, nsym)
+	val buckets = make([]u32, nbucket)
+
+	for sy in ldr.dynidSyms() {
+
+		val dynid = ldr.symDynid(sy)
+		if ldr.symDynimpvers(sy) != "" {
+			need[dynid] = addelflib(&needlib, ldr.symDynimplib(sy), ldr.symDynimpvers(sy))
+		}
+
+		val name = ldr.symExtname(sy)
+		val hc = elfhash(name)
+
+		val b = hc % u32(nbucket)
+		chain[dynid] = buckets[b]
+		buckets[b] = u32(dynid)
+	}
+
+	// s390x (ELF64) hash table entries are 8 bytes
+	if ctxt.arch.family == sys.s390X {
+		s.addUint64(ctxt.arch, u64(nbucket))
+		s.addUint64(ctxt.arch, u64(nsym))
+		for var i = 0; i < nbucket; i++ {
+			s.addUint64(ctxt.arch, u64(buckets[i]))
+		}
+		for var i = 0; i < nsym; i++ {
+			s.addUint64(ctxt.arch, u64(chain[i]))
+		}
+	} else {
+		s.addUint32(ctxt.arch, u32(nbucket))
+		s.addUint32(ctxt.arch, u32(nsym))
+		for var i = 0; i < nbucket; i++ {
+			s.addUint32(ctxt.arch, buckets[i])
+		}
+		for var i = 0; i < nsym; i++ {
+			s.addUint32(ctxt.arch, chain[i])
+		}
+	}
+
+	val dynstr = ldr.createSymForUpdate(".dynstr", 0)
+
+	// version symbols
+	val gnuVersionR = ldr.createSymForUpdate(".gnu.version_r", 0)
+	s = gnuVersionR
+	i = 2
+	var nfile = 0
+	for var l = needlib; l != nil; l = l.next {
+		nfile++
+
+		// header
+		s.addUint16(ctxt.arch, 1) // table version
+		var j = 0
+		for var x = l.aux; x != nil; x = x.next {
+			j++
+		}
+		s.addUint16(ctxt.arch, u16(j))                        // aux count
+		s.addUint32(ctxt.arch, u32(dynstr.addstring(l.file))) // file string offset
+		s.addUint32(ctxt.arch, 16)                               // offset from header to first aux
+		if l.next != nil {
+			s.addUint32(ctxt.arch, 16+u32(j)*16) // offset from this header to next
+		} else {
+			s.addUint32(ctxt.arch, 0)
+		}
+
+		for var x = l.aux; x != nil; x = x.next {
+			x.num = i
+			i++
+
+			// aux struct
+			s.addUint32(ctxt.arch, elfhash(x.vers))                  // hash
+			s.addUint16(ctxt.arch, 0)                                // flags
+			s.addUint16(ctxt.arch, u16(x.num))                    // other - index we refer to this by
+			s.addUint32(ctxt.arch, u32(dynstr.addstring(x.vers))) // version string offset
+			if x.next != nil {
+				s.addUint32(ctxt.arch, 16) // offset from this aux to next
+			} else {
+				s.addUint32(ctxt.arch, 0)
+			}
+		}
+	}
+
+	// version references
+	val gnuVersion = ldr.createSymForUpdate(".gnu.version", 0)
+	s = gnuVersion
+
+	for var i = 0; i < nsym; i++ {
+		if i == 0 {
+			s.addUint16(ctxt.arch, 0) // first entry - no symbol
+		} else if need[i] == nil {
+			s.addUint16(ctxt.arch, 1) // global
+		} else {
+			s.addUint16(ctxt.arch, u16(need[i].num))
+		}
+	}
+
+	s = ldr.createSymForUpdate(".dynamic", 0)
+
+	var dtFlags1 elf.DynFlag1
+	if *flagBindNow {
+		dtFlags1 |= elf.df_1_NOW
+		elfwritedynent(ctxt.arch, s, elf.dt_FLAGS, u64(elf.df_BIND_NOW))
+	}
+	if ctxt.buildMode == buildModePIE {
+		dtFlags1 |= elf.df_1_PIE
+	}
+	elfwritedynent(ctxt.arch, s, elf.dt_FLAGS_1, u64(dtFlags1))
+
+	elfverneed = nfile
+	if elfverneed != 0 {
+		elfWriteDynEntSym(ctxt, s, elf.dt_VERNEED, gnuVersionR.sym())
+		elfwritedynent(ctxt.arch, s, elf.dt_VERNEEDNUM, u64(nfile))
+		elfWriteDynEntSym(ctxt, s, elf.dt_VERSYM, gnuVersion.sym())
+	}
+
+	val sy = ldr.createSymForUpdate(elfRelType+".plt", 0)
+	if sy.size() > 0 {
+		if elfRelType == ".rela" {
+			elfwritedynent(ctxt.arch, s, elf.dt_PLTREL, u64(elf.dt_RELA))
+		} else {
+			elfwritedynent(ctxt.arch, s, elf.dt_PLTREL, u64(elf.dt_REL))
+		}
+		elfwritedynentsymsize(ctxt, s, elf.dt_PLTRELSZ, sy.sym())
+		elfWriteDynEntSym(ctxt, s, elf.dt_JMPREL, sy.sym())
+	}
+
+	elfwritedynent(ctxt.arch, s, elf.dt_NULL, 0)
+}
+
+fn elfphload(seg *sym.Segment) *ElfPhdr {
+	val ph = newElfPhdr()
+	ph.Type = elf.pt_LOAD
+	if seg.rwx&4 != 0 {
+		ph.flags |= elf.pf_R
+	}
+	if seg.rwx&2 != 0 {
+		ph.flags |= elf.pf_W
+	}
+	if seg.rwx&1 != 0 {
+		ph.flags |= elf.pf_X
+	}
+	ph.vaddr = seg.vaddr
+	ph.paddr = seg.vaddr
+	ph.memsz = seg.length
+	ph.off = seg.fileoff
+	ph.filesz = seg.filelen
+	ph.align = u64(*flagRound)
+
+	return ph
+}
+
+fn elfphrelro(seg *sym.Segment) {
+	val ph = newElfPhdr()
+	ph.Type = elf.pt_GNU_RELRO
+	ph.flags = elf.pf_R
+	ph.vaddr = seg.vaddr
+	ph.paddr = seg.vaddr
+	ph.memsz = seg.length
+	ph.off = seg.fileoff
+	ph.filesz = seg.filelen
+	ph.align = u64(*flagRound)
+}
+
+// elfshname finds or creates a section given its name.
+fn elfshname(name string) *ElfShdr {
+	for sh in shdr {
+		if sh.nameString == name {
+			return sh
+		}
+	}
+	return newElfShdr(name)
+}
+
+// elfshnamedup creates a new section with a given name.
+// If there is an existing section with this name, it creates a duplicate.
+fn elfshnamedup(name string) *ElfShdr {
+	return newElfShdr(name)
+}
+
+fn elfshalloc(sect *sym.Section) *ElfShdr {
+	val sh = elfshname(sect.name)
+	sect.elfsect = sh
+	return sh
+}
+
+fn elfshbits(linkmode LinkMode, sect *sym.Section) *ElfShdr {
+	var sh *ElfShdr
+
+	if sect.name == ".text" {
+		if sect.elfsect == nil {
+			sect.elfsect = elfshnamedup(sect.name)
+		}
+		sh = sect.elfsect.(*ElfShdr)
+	} else {
+		sh = elfshalloc(sect)
+	}
+
+	// If this section has already been set up as a note, we assume type_ and
+	// flags are already correct, but the other fields still need filling in.
+	if sh.Type == u32(elf.sht_NOTE) {
+		if linkmode != linkExternal {
+			// TODO(mwhudson): the approach here will work OK when
+			// linking internally for notes that we want to be included
+			// in a loadable segment (e.g. the abihash note) but not for
+			// notes that we do not want to be mapped (e.g. the package
+			// list note). The real fix is probably to define new values
+			// for Symbol.Type corresponding to mapped and unmapped notes
+			// and handle them in dodata().
+			errorf("sh.Type == SHT_NOTE in elfshbits when linking internally")
+		}
+		sh.addralign = u64(sect.align)
+		sh.size = sect.length
+		sh.off = sect.seg.fileoff + sect.vaddr - sect.seg.vaddr
+		return sh
+	}
+	if sh.Type > 0 {
+		return sh
+	}
+
+	if sect.vaddr < sect.seg.vaddr+sect.seg.filelen {
+		switch sect.name {
+		case ".init_array":
+			sh.Type = u32(elf.sht_INIT_ARRAY)
+		default:
+			sh.Type = u32(elf.sht_PROGBITS)
+		}
+	} else {
+		sh.Type = u32(elf.sht_NOBITS)
+	}
+	sh.flags = u64(elf.shf_ALLOC)
+	if sect.rwx&1 != 0 {
+		sh.flags |= u64(elf.shf_EXECINSTR)
+	}
+	if sect.rwx&2 != 0 {
+		sh.flags |= u64(elf.shf_WRITE)
+	}
+	if sect.name == ".tbss" {
+		sh.flags |= u64(elf.shf_TLS)
+		sh.Type = u32(elf.sht_NOBITS)
+	}
+	if linkmode != linkExternal {
+		sh.addr = sect.vaddr
+	}
+
+	if strings.hasPrefix(sect.name, ".debug") || strings.hasPrefix(sect.name, ".zdebug") {
+		sh.flags = 0
+		sh.addr = 0
+		if sect.compressed {
+			sh.flags |= u64(elf.shf_COMPRESSED)
+		}
+	}
+
+	sh.addralign = u64(sect.align)
+	sh.size = sect.length
+	if sect.name != ".tbss" {
+		sh.off = sect.seg.fileoff + sect.vaddr - sect.seg.vaddr
+	}
+
+	return sh
+}
+
+fn elfshreloc(arch *sys.Arch, sect *sym.Section) *ElfShdr {
+	// If main section is SHT_NOBITS, nothing to relocate.
+	// Also nothing to relocate in .shstrtab or notes or .gopclntab.
+	if sect.vaddr >= sect.seg.vaddr+sect.seg.filelen {
+		return nil
+	}
+	switch sect.name {
+	case ".shstrtab", ".tbss", ".gopclntab":
+		return nil
+	}
+	if sect.elfsect.(*ElfShdr).Type == u32(elf.sht_NOTE) {
+		return nil
+	}
+
+	var typ = elf.sht_REL
+	if elfRelType == ".rela" {
+		typ = elf.sht_RELA
+	}
+
+	var sh = elfshname(elfRelType + sect.name)
+	// There could be multiple text sections but each needs
+	// its own .rela.text.
+
+	if sect.name == ".text" {
+		if sh.info != nil && sh.info != sect.elfsect.(*ElfShdr) {
+			sh = elfshnamedup(elfRelType + sect.name)
+		}
+	}
+
+	sh.Type = u32(typ)
+	sh.entsize = u64(arch.regSize) * 2
+	if typ == elf.sht_RELA {
+		sh.entsize += u64(arch.regSize)
+	}
+	sh.link = elfshname(".symtab")
+	sh.info = sect.elfsect.(*ElfShdr)
+	sh.relocSect = sect
+	sh.addralign = u64(arch.regSize)
+	return sh
+}
+
+fn elfrelocsect(ctxt *Link, out *OutBuf, sect *sym.Section, syms []loader.Sym) {
+	var syms_ = syms
+	// If main section is SHT_NOBITS, nothing to relocate.
+	// Also nothing to relocate in .shstrtab.
+	if sect.vaddr >= sect.seg.vaddr+sect.seg.filelen {
+		return
+	}
+	if sect.name == ".shstrtab" {
+		return
+	}
+
+	val ldr = ctxt.loader
+	for i, s in syms_ {
+		if !ldr.attrReachable(s) {
+			panic("should never happen")
+		}
+		if u64(ldr.symValue(s)) >= sect.vaddr {
+			syms_ = syms_[i:]
+			break
+		}
+	}
+
+	val eaddr = sect.vaddr + sect.length
+	for s in syms_ {
+		if !ldr.attrReachable(s) {
+			continue
+		}
+		if ldr.symValue(s) >= i64(eaddr) {
+			break
+		}
+
+		// Compute external relocations on the go, and pass to
+		// ELF.Reloc1 to stream out.
+		val relocs = ldr.relocs(s)
+		for var ri = 0; ri < relocs.count(); ri++ {
+			val r = relocs.at(ri)
+			val rr, ok = extreloc(ctxt, ldr, s, r)
+			if !ok {
+				continue
+			}
+			if rr.xsym == 0 {
+				ldr.errorf(s, "missing xsym in relocation")
+				continue
+			}
+			val esr = elfSymForReloc(ctxt, rr.xsym)
+			if esr == 0 {
+				ldr.errorf(s, "reloc %d (%s) to non-elf symbol %s (outer=%s) %d (%s)", r.Type(), sym.relocName(ctxt.arch, r.Type()), ldr.symName(r.sym()), ldr.symName(rr.xsym), ldr.symType(r.sym()), ldr.symType(r.sym()).string())
+			}
+			if !ldr.attrReachable(rr.xsym) {
+				ldr.errorf(s, "unreachable reloc %d (%s) target %v", r.Type(), sym.relocName(ctxt.arch, r.Type()), ldr.symName(rr.xsym))
+			}
+			if !thearch.ELF.reloc1(ctxt, out, ldr, s, rr, ri, i64(u64(ldr.symValue(s)+i64(r.off()))-sect.vaddr)) {
+				ldr.errorf(s, "unsupported obj reloc %d (%s)/%d to %s", r.Type(), sym.relocName(ctxt.arch, r.Type()), r.siz(), ldr.symName(r.sym()))
+			}
+		}
+	}
+
+	// sanity check
+	if u64(out.offset()) != sect.reloff+sect.rellen {
+		panic(fmt.sprintf("elfrelocsect: size mismatch %d != %d + %d", out.offset(), sect.reloff, sect.rellen))
+	}
+}
+
+fn elfEmitReloc(ctxt *Link) {
+	for ctxt.out.offset()&7 != 0 {
+		ctxt.out.write8(0)
+	}
+
+	sizeExtRelocs(ctxt, thearch.ELF.relocSize)
+	val relocSect, wg = relocSectFn(ctxt, elfrelocsect)
+
+	for sect in segtext.sections {
+		if sect.name == ".text" {
+			relocSect(ctxt, sect, ctxt.textp)
+		} else {
+			relocSect(ctxt, sect, ctxt.datap)
+		}
+	}
+
+	for sect in segrodata.sections {
+		relocSect(ctxt, sect, ctxt.datap)
+	}
+	for sect in segrelrodata.sections {
+		relocSect(ctxt, sect, ctxt.datap)
+	}
+	for sect in segdata.sections {
+		relocSect(ctxt, sect, ctxt.datap)
+	}
+	for var i = 0; i < len(segdwarf.sections); i++ {
+		val sect = segdwarf.sections[i]
+		val si = dwarfp[i]
+		if si.secSym() != sect.sym ||
+			ctxt.loader.symSect(si.secSym()) != sect {
+			panic("inconsistency between dwarfp and Segdwarf")
+		}
+		relocSect(ctxt, sect, si.syms)
+	}
+	wg.wait()
+}
+
+fn addgonote(ctxt *Link, sectionName string, tag u32, desc []byte) {
+	val ldr = ctxt.loader
+	val s = ldr.createSymForUpdate(sectionName, 0)
+	s.setType(sym.selfrosect)
+	// namesz
+	s.addUint32(ctxt.arch, u32(len(ELF_NOTE_GO_NAME)))
+	// descsz
+	s.addUint32(ctxt.arch, u32(len(desc)))
+	// tag
+	s.addUint32(ctxt.arch, tag)
+	// name + padding
+	s.addBytes(ELF_NOTE_GO_NAME)
+	for len(s.data())%4 != 0 {
+		s.addUint8(0)
+	}
+	// desc + padding
+	s.addBytes(desc)
+	for len(s.data())%4 != 0 {
+		s.addUint8(0)
+	}
+	s.setSize(i64(len(s.data())))
+	s.setAlign(4)
+}
+
+// shsym fills in fields of sh where s contains the contents of the section.
+fn shsym(sh *ElfShdr, ldr *loader.Loader, s loader.Sym) {
+	if s == 0 {
+		panic("bad symbol in shsym2")
+	}
+	val addr = ldr.symValue(s)
+	if sh.flags&u64(elf.shf_ALLOC) != 0 {
+		sh.addr = u64(addr)
+	}
+	sh.off = u64(datoff(ldr, s, addr))
+	sh.size = u64(ldr.symSize(s))
+}
+
+fn phsh(ph *ElfPhdr, sh *ElfShdr) {
+	ph.vaddr = sh.addr
+	ph.paddr = ph.vaddr
+	ph.off = sh.off
+	ph.filesz = sh.size
+	ph.memsz = sh.size
+	ph.align = sh.addralign
+}
+
+pub fn asmbelfsetup() {
+	// This null SHdr must appear before all others.
+	elfshname("")
+
+	for sect in segtext.sections {
+		// There could be multiple .text sections. Instead check the Elfsect
+		// field to determine if already has an ElfShdr and if not, create one.
+		if sect.name == ".text" {
+			if sect.elfsect == nil {
+				sect.elfsect = elfshnamedup(sect.name)
+			}
+		} else {
+			elfshalloc(sect)
+		}
+	}
+	for sect in segrodata.sections {
+		elfshalloc(sect)
+	}
+	for sect in segrelrodata.sections {
+		elfshalloc(sect)
+	}
+	for sect in segdata.sections {
+		elfshalloc(sect)
+	}
+	for sect in segdwarf.sections {
+		elfshalloc(sect)
+	}
+}
+
+fn asmbElf(ctxt *Link) {
+	var symo i64
+	symo = i64(segdwarf.fileoff + segdwarf.filelen)
+	symo = rnd(symo, i64(ctxt.arch.ptrSize))
+
+	val ldr = ctxt.loader
+	val eh = getElfEhdr()
+	switch ctxt.arch.family {
+	default:
+		exitf("unknown architecture in asmbelf: %v", ctxt.arch.family)
+	case sys.mips, sys.mips64:
+		eh.machine = u16(elf.em_MIPS)
+	case sys.loong64:
+		eh.machine = u16(elf.em_LOONGARCH)
+	case sys.arm:
+		eh.machine = u16(elf.em_ARM)
+	case sys.amd64:
+		eh.machine = u16(elf.em_X86_64)
+	case sys.arm64:
+		eh.machine = u16(elf.em_AARCH64)
+	case sys.i386:
+		eh.machine = u16(elf.em_386)
+	case sys.ppc64:
+		eh.machine = u16(elf.em_PPC64)
+	case sys.riscv64:
+		eh.machine = u16(elf.em_RISCV)
+	case sys.s390X:
+		eh.machine = u16(elf.em_S390)
+	}
+
+	var elfreserve = i64(ELFRESERVE)
+
+	var numtext = i64(0)
+	for sect in segtext.sections {
+		if sect.name == ".text" {
+			numtext++
+		}
+	}
+
+	// If there are multiple text sections, extra space is needed
+	// in the elfreserve for the additional .text and .rela.text
+	// section headers.  It can handle 4 extra now. Headers are
+	// 64 bytes.
+
+	if numtext > 4 {
+		elfreserve += elfreserve + numtext*64*2
+	}
+
+	val startva = *flagTextAddr - i64(HEADR)
+	var resoff = elfreserve
+
+	var pph *ElfPhdr
+	var pnote *ElfPhdr
+	val getpnote = fn() *ElfPhdr {
+		if pnote == nil {
+			pnote = newElfPhdr()
+			pnote.Type = elf.pt_NOTE
+			pnote.flags = elf.pf_R
+		}
+		return pnote
+	}
+	if *flagRace && ctxt.isNetbsd() {
+		val sh = elfshname(".note.netbsd.pax")
+		resoff -= i64(elfnetbsdpax(sh, u64(startva), u64(resoff)))
+		phsh(getpnote(), sh)
+	}
+elfobj:
+	switch {
+	default:
+		if ctxt.linkMode == linkExternal {
+			// skip program headers
+			eh.phoff = 0
+
+			eh.phentsize = 0
+
+			if ctxt.buildMode == buildModeShared {
+				var sh = elfshname(".note.go.pkg-list")
+				sh.Type = u32(elf.sht_NOTE)
+				sh = elfshname(".note.go.abihash")
+				sh.Type = u32(elf.sht_NOTE)
+				sh.flags = u64(elf.shf_ALLOC)
+				sh = elfshname(".note.go.deps")
+				sh.Type = u32(elf.sht_NOTE)
+			}
+
+			if *flagBuildid != "" {
+				val sh = elfshname(".note.go.buildid")
+				sh.Type = u32(elf.sht_NOTE)
+				sh.flags = u64(elf.shf_ALLOC)
+			}
+
+			break elfobj
+		}
+
+		// program header info
+		pph = newElfPhdr()
+
+		pph.Type = elf.pt_PHDR
+		pph.flags = elf.pf_R
+		pph.off = u64(eh.ehsize)
+		pph.vaddr = u64(*flagTextAddr) - u64(HEADR) + pph.off
+		pph.paddr = u64(*flagTextAddr) - u64(HEADR) + pph.off
+		pph.align = u64(*flagRound)
+
+		// PHDR must be in a loaded segment. Adjust the text
+		// segment boundaries downwards to include it.
+		{
+			var o = i64(segtext.vaddr - pph.vaddr)
+			segtext.vaddr -= u64(o)
+			segtext.length += u64(o)
+			o = i64(segtext.fileoff - pph.off)
+			segtext.fileoff -= u64(o)
+			segtext.filelen += u64(o)
+		}
+
+		if !*flagD { // -d suppresses dynamic loader format
+			// interpreter
+			val sh = elfshname(".interp")
+
+			sh.Type = u32(elf.sht_PROGBITS)
+			sh.flags = u64(elf.shf_ALLOC)
+			sh.addralign = 1
+
+			if interpreter == "" && buildcfg.goos == runtime.goos && buildcfg.goarch == runtime.goarch && buildcfg.go_LDSO != "" {
+				interpreter = buildcfg.go_LDSO
+			}
+
+			if interpreter == "" {
+				switch ctxt.headType {
+				case objabi.hlinux:
+					if buildcfg.goos == "android" {
+						interpreter = thearch.ELF.androiddynld
+						if interpreter == "" {
+							exitf("ELF interpreter not set")
+						}
+					} else {
+						interpreter = thearch.ELF.linuxdynld
+						// If interpreter does not exist, try musl instead.
+						// This lets the same cmd/link binary work on
+						// both glibc-based and musl-based systems.
+						if val _, err = os.stat(interpreter); err != nil {
+							if val musl = thearch.ELF.linuxdynldMusl; musl != "" {
+								if val _, err = os.stat(musl); err == nil {
+									interpreter = musl
+								}
+							}
+						}
+					}
+
+				case objabi.hfreebsd:
+					interpreter = thearch.ELF.freebsddynld
+
+				case objabi.hnetbsd:
+					interpreter = thearch.ELF.netbsddynld
+
+				case objabi.hopenbsd:
+					interpreter = thearch.ELF.openbsddynld
+
+				case objabi.hdragonfly:
+					interpreter = thearch.ELF.dragonflydynld
+
+				case objabi.hsolaris:
+					interpreter = thearch.ELF.solarisdynld
+				}
+			}
+
+			resoff -= i64(elfinterp(sh, u64(startva), u64(resoff), interpreter))
+
+			val ph = newElfPhdr()
+			ph.Type = elf.pt_INTERP
+			ph.flags = elf.pf_R
+			phsh(ph, sh)
+		}
+
+		if ctxt.headType == objabi.hnetbsd || ctxt.headType == objabi.hopenbsd || ctxt.headType == objabi.hfreebsd {
+			var sh *ElfShdr
+			switch ctxt.headType {
+			case objabi.hnetbsd:
+				sh = elfshname(".note.netbsd.ident")
+				resoff -= i64(elfnetbsdsig(sh, u64(startva), u64(resoff)))
+
+			case objabi.hopenbsd:
+				sh = elfshname(".note.openbsd.ident")
+				resoff -= i64(elfopenbsdsig(sh, u64(startva), u64(resoff)))
+
+			case objabi.hfreebsd:
+				sh = elfshname(".note.tag")
+				resoff -= i64(elffreebsdsig(sh, u64(startva), u64(resoff)))
+			}
+			// NetBSD, OpenBSD and FreeBSD require ident in an independent segment.
+			val pnotei = newElfPhdr()
+			pnotei.Type = elf.pt_NOTE
+			pnotei.flags = elf.pf_R
+			phsh(pnotei, sh)
+		}
+
+		if len(buildinfo) > 0 {
+			val sh = elfshname(".note.gnu.build-id")
+			resoff -= i64(elfbuildinfo(sh, u64(startva), u64(resoff)))
+			phsh(getpnote(), sh)
+		}
+
+		if *flagBuildid != "" {
+			val sh = elfshname(".note.go.buildid")
+			resoff -= i64(elfgobuildid(sh, u64(startva), u64(resoff)))
+			phsh(getpnote(), sh)
+		}
+
+		// Additions to the reserved area must be above this line.
+
+		elfphload(&segtext)
+		if len(segrodata.sections) > 0 {
+			elfphload(&segrodata)
+		}
+		if len(segrelrodata.sections) > 0 {
+			elfphload(&segrelrodata)
+			elfphrelro(&segrelrodata)
+		}
+		elfphload(&segdata)
+
+		// Dynamic linking sections
+		if !*flagD {
+			var sh = elfshname(".dynsym")
+			sh.Type = u32(elf.sht_DYNSYM)
+			sh.flags = u64(elf.shf_ALLOC)
+			if elf64 {
+				sh.entsize = ELF64SYMSIZE
+			} else {
+				sh.entsize = ELF32SYMSIZE
+			}
+			sh.addralign = u64(ctxt.arch.regSize)
+			sh.link = elfshname(".dynstr")
+
+			// sh.Info is the index of first non-local symbol (number of local symbols)
+			val s = ldr.lookup(".dynsym", 0)
+			var i = u32(0)
+			for var sub = s; sub != 0; sub = ldr.subSym(sub) {
+				i++
+				if !ldr.attrLocal(sub) {
+					break
+				}
+			}
+			sh.Info = i
+			shsym(sh, ldr, s)
+
+			sh = elfshname(".dynstr")
+			sh.Type = u32(elf.sht_STRTAB)
+			sh.flags = u64(elf.shf_ALLOC)
+			sh.addralign = 1
+			shsym(sh, ldr, ldr.lookup(".dynstr", 0))
+
+			if elfverneed != 0 {
+				var sh = elfshname(".gnu.version")
+				sh.Type = u32(elf.sht_GNU_VERSYM)
+				sh.flags = u64(elf.shf_ALLOC)
+				sh.addralign = 2
+				sh.link = elfshname(".dynsym")
+				sh.entsize = 2
+				shsym(sh, ldr, ldr.lookup(".gnu.version", 0))
+
+				sh = elfshname(".gnu.version_r")
+				sh.Type = u32(elf.sht_GNU_VERNEED)
+				sh.flags = u64(elf.shf_ALLOC)
+				sh.addralign = u64(ctxt.arch.regSize)
+				sh.Info = u32(elfverneed)
+				sh.link = elfshname(".dynstr")
+				shsym(sh, ldr, ldr.lookup(".gnu.version_r", 0))
+			}
+
+			if elfRelType == ".rela" {
+				var sh = elfshname(".rela.plt")
+				sh.Type = u32(elf.sht_RELA)
+				sh.flags = u64(elf.shf_ALLOC)
+				sh.entsize = ELF64RELASIZE
+				sh.addralign = u64(ctxt.arch.regSize)
+				sh.link = elfshname(".dynsym")
+				sh.info = elfshname(".plt")
+				shsym(sh, ldr, ldr.lookup(".rela.plt", 0))
+
+				sh = elfshname(".rela")
+				sh.Type = u32(elf.sht_RELA)
+				sh.flags = u64(elf.shf_ALLOC)
+				sh.entsize = ELF64RELASIZE
+				sh.addralign = 8
+				sh.link = elfshname(".dynsym")
+				shsym(sh, ldr, ldr.lookup(".rela", 0))
+			} else {
+				var sh = elfshname(".rel.plt")
+				sh.Type = u32(elf.sht_REL)
+				sh.flags = u64(elf.shf_ALLOC)
+				sh.entsize = ELF32RELSIZE
+				sh.addralign = 4
+				sh.link = elfshname(".dynsym")
+				shsym(sh, ldr, ldr.lookup(".rel.plt", 0))
+
+				sh = elfshname(".rel")
+				sh.Type = u32(elf.sht_REL)
+				sh.flags = u64(elf.shf_ALLOC)
+				sh.entsize = ELF32RELSIZE
+				sh.addralign = 4
+				sh.link = elfshname(".dynsym")
+				shsym(sh, ldr, ldr.lookup(".rel", 0))
+			}
+
+			if elf.Machine(eh.machine) == elf.em_PPC64 {
+				val sh = elfshname(".glink")
+				sh.Type = u32(elf.sht_PROGBITS)
+				sh.flags = u64(elf.shf_ALLOC + elf.shf_EXECINSTR)
+				sh.addralign = 4
+				shsym(sh, ldr, ldr.lookup(".glink", 0))
+			}
+
+			sh = elfshname(".plt")
+			sh.Type = u32(elf.sht_PROGBITS)
+			sh.flags = u64(elf.shf_ALLOC + elf.shf_EXECINSTR)
+			if elf.Machine(eh.machine) == elf.em_X86_64 {
+				sh.entsize = 16
+			} else if elf.Machine(eh.machine) == elf.em_S390 {
+				sh.entsize = 32
+			} else if elf.Machine(eh.machine) == elf.em_PPC64 {
+				// On ppc64, this is just a table of addresses
+				// filled by the dynamic linker
+				sh.Type = u32(elf.sht_NOBITS)
+
+				sh.flags = u64(elf.shf_ALLOC + elf.shf_WRITE)
+				sh.entsize = 8
+			} else {
+				sh.entsize = 4
+			}
+			sh.addralign = sh.entsize
+			shsym(sh, ldr, ldr.lookup(".plt", 0))
+
+			// On ppc64, .got comes from the input files, so don't
+			// create it here, and .got.plt is not used.
+			if elf.Machine(eh.machine) != elf.em_PPC64 {
+				var sh = elfshname(".got")
+				sh.Type = u32(elf.sht_PROGBITS)
+				sh.flags = u64(elf.shf_ALLOC + elf.shf_WRITE)
+				sh.entsize = u64(ctxt.arch.regSize)
+				sh.addralign = u64(ctxt.arch.regSize)
+				shsym(sh, ldr, ldr.lookup(".got", 0))
+
+				sh = elfshname(".got.plt")
+				sh.Type = u32(elf.sht_PROGBITS)
+				sh.flags = u64(elf.shf_ALLOC + elf.shf_WRITE)
+				sh.entsize = u64(ctxt.arch.regSize)
+				sh.addralign = u64(ctxt.arch.regSize)
+				shsym(sh, ldr, ldr.lookup(".got.plt", 0))
+			}
+
+			sh = elfshname(".hash")
+			sh.Type = u32(elf.sht_HASH)
+			sh.flags = u64(elf.shf_ALLOC)
+			sh.entsize = 4
+			sh.addralign = u64(ctxt.arch.regSize)
+			sh.link = elfshname(".dynsym")
+			shsym(sh, ldr, ldr.lookup(".hash", 0))
+
+			// sh and elf.PT_DYNAMIC for .dynamic section
+			sh = elfshname(".dynamic")
+
+			sh.Type = u32(elf.sht_DYNAMIC)
+			sh.flags = u64(elf.shf_ALLOC + elf.shf_WRITE)
+			sh.entsize = 2 * u64(ctxt.arch.regSize)
+			sh.addralign = u64(ctxt.arch.regSize)
+			sh.link = elfshname(".dynstr")
+			shsym(sh, ldr, ldr.lookup(".dynamic", 0))
+			val ph = newElfPhdr()
+			ph.Type = elf.pt_DYNAMIC
+			ph.flags = elf.pf_R + elf.pf_W
+			phsh(ph, sh)
+
+			// Thread-local storage segment (really just size).
+			var tlssize = u64(0)
+			for sect in segdata.sections {
+				if sect.name == ".tbss" {
+					tlssize = sect.length
+				}
+			}
+			if tlssize != 0 {
+				val ph = newElfPhdr()
+				ph.Type = elf.pt_TLS
+				ph.flags = elf.pf_R
+				ph.memsz = tlssize
+				ph.align = u64(ctxt.arch.regSize)
+			}
+		}
+
+		if ctxt.headType == objabi.hlinux || ctxt.headType == objabi.hfreebsd {
+			val ph = newElfPhdr()
+			ph.Type = elf.pt_GNU_STACK
+			ph.flags = elf.pf_W + elf.pf_R
+			ph.align = u64(ctxt.arch.regSize)
+		} else if ctxt.headType == objabi.hopenbsd {
+			val ph = newElfPhdr()
+			ph.Type = elf.pt_OPENBSD_NOBTCFI
+			ph.flags = elf.pf_X
+		} else if ctxt.headType == objabi.hsolaris {
+			val ph = newElfPhdr()
+			ph.Type = elf.pt_SUNWSTACK
+			ph.flags = elf.pf_W + elf.pf_R
+		}
+	}
+
+	if ctxt.isMIPS() {
+		var sh = elfshname(".MIPS.abiflags")
+		sh.Type = u32(elf.sht_MIPS_ABIFLAGS)
+		sh.flags = u64(elf.shf_ALLOC)
+		sh.addralign = 8
+		resoff -= i64(elfMipsAbiFlags(sh, u64(startva), u64(resoff)))
+
+		val ph = newElfPhdr()
+		ph.Type = elf.pt_MIPS_ABIFLAGS
+		ph.flags = elf.pf_R
+		phsh(ph, sh)
+
+		sh = elfshname(".gnu.attributes")
+		sh.Type = u32(elf.sht_GNU_ATTRIBUTES)
+		sh.addralign = 1
+		val ldr = ctxt.loader
+		shsym(sh, ldr, ldr.lookup(".gnu.attributes", 0))
+	}
+
+	// put these sections early in the list
+	if !*flagS {
+		elfshname(".symtab")
+		elfshname(".strtab")
+	}
+	elfshname(".shstrtab")
+
+	for sect in segtext.sections {
+		elfshbits(ctxt.linkMode, sect)
+	}
+	for sect in segrodata.sections {
+		elfshbits(ctxt.linkMode, sect)
+	}
+	for sect in segrelrodata.sections {
+		elfshbits(ctxt.linkMode, sect)
+	}
+	for sect in segdata.sections {
+		elfshbits(ctxt.linkMode, sect)
+	}
+	for sect in segdwarf.sections {
+		elfshbits(ctxt.linkMode, sect)
+	}
+
+	if ctxt.linkMode == linkExternal {
+		for sect in segtext.sections {
+			elfshreloc(ctxt.arch, sect)
+		}
+		for sect in segrodata.sections {
+			elfshreloc(ctxt.arch, sect)
+		}
+		for sect in segrelrodata.sections {
+			elfshreloc(ctxt.arch, sect)
+		}
+		for sect in segdata.sections {
+			elfshreloc(ctxt.arch, sect)
+		}
+		for si in dwarfp {
+			val sect = ldr.symSect(si.secSym())
+			elfshreloc(ctxt.arch, sect)
+		}
+		// add a .note.GNU-stack section to mark the stack as non-executable
+		val sh = elfshname(".note.GNU-stack")
+
+		sh.Type = u32(elf.sht_PROGBITS)
+		sh.addralign = 1
+		sh.flags = 0
+	}
+
+	elfSortShdrs(ctxt)
+
+	var sh = elfshname(".shstrtab")
+	eh.shstrndx = u16(elfShdrShnum(sh))
+
+	var shstrtabLen u32
+	ctxt.out.seekSet(symo)
+	if *flagS {
+		shstrtabLen = elfWriteShstrtab(ctxt)
+	} else {
+		asmElfSym(ctxt)
+		ctxt.out.write(elfstrdat)
+		shstrtabLen = elfWriteShstrtab(ctxt)
+		if ctxt.isExternal() {
+			elfEmitReloc(ctxt)
+		}
+	}
+	ctxt.out.seekSet(0)
+
+	var shstroff u64
+	if !*flagS {
+		var sh = elfshname(".symtab")
+		sh.Type = u32(elf.sht_SYMTAB)
+		sh.off = u64(symo)
+		sh.size = u64(symSize)
+		sh.addralign = u64(ctxt.arch.regSize)
+		sh.entsize = 8 + 2*u64(ctxt.arch.regSize)
+		sh.link = elfshname(".strtab")
+		sh.Info = u32(elfglobalsymndx)
+
+		sh = elfshname(".strtab")
+		sh.Type = u32(elf.sht_STRTAB)
+		sh.off = u64(symo) + u64(symSize)
+		sh.size = u64(len(elfstrdat))
+		sh.addralign = 1
+		shstroff = sh.off + sh.size
+	} else {
+		shstroff = u64(symo)
+	}
+
+	sh = elfshname(".shstrtab")
+	sh.Type = u32(elf.sht_STRTAB)
+	sh.off = shstroff
+	sh.size = u64(shstrtabLen)
+	sh.addralign = 1
+
+	// Main header
+	copy(eh.ident[:], elf.elfmag)
+
+	var osabi elf.OSABI
+	switch ctxt.headType {
+	case objabi.hfreebsd:
+		osabi = elf.elfosabi_FREEBSD
+	case objabi.hnetbsd:
+		osabi = elf.elfosabi_NETBSD
+	case objabi.hopenbsd:
+		osabi = elf.elfosabi_OPENBSD
+	case objabi.hdragonfly:
+		osabi = elf.elfosabi_NONE
+	}
+	eh.ident[elf.ei_OSABI] = byte(osabi)
+
+	if elf64 {
+		eh.ident[elf.ei_CLASS] = byte(elf.elfclass64)
+	} else {
+		eh.ident[elf.ei_CLASS] = byte(elf.elfclass32)
+	}
+	if ctxt.arch.byteOrder == binary.bigEndian {
+		eh.ident[elf.ei_DATA] = byte(elf.elfdata2MSB)
+	} else {
+		eh.ident[elf.ei_DATA] = byte(elf.elfdata2LSB)
+	}
+	eh.ident[elf.ei_VERSION] = byte(elf.ev_CURRENT)
+
+	if ctxt.linkMode == linkExternal {
+		eh.Type = u16(elf.et_REL)
+	} else if ctxt.buildMode == buildModePIE {
+		eh.Type = u16(elf.et_DYN)
+	} else {
+		eh.Type = u16(elf.et_EXEC)
+	}
+
+	if ctxt.linkMode != linkExternal {
+		eh.entry = u64(entryvalue(ctxt))
+	}
+
+	eh.version = u32(elf.ev_CURRENT)
+
+	if pph != nil {
+		pph.filesz = u64(eh.phnum) * u64(eh.phentsize)
+		pph.memsz = pph.filesz
+	}
+
+	if len(shdr) >= 0xffff {
+		errorf("too many ELF sections")
+	}
+	eh.shnum = u16(len(shdr))
+
+	ctxt.out.seekSet(0)
+	var a = i64(0)
+	a += i64(elfwritehdr(ctxt.out))
+	a += i64(elfwritephdrs(ctxt.out))
+	a += i64(elfwriteshdrs(ctxt.out))
+	if !*flagD {
+		a += i64(elfwriteinterp(ctxt.out))
+	}
+	if ctxt.isMIPS() {
+		a += i64(elfWriteMipsAbiFlags(ctxt))
+	}
+
+	if ctxt.linkMode != linkExternal {
+		if ctxt.headType == objabi.hnetbsd {
+			a += i64(elfwritenetbsdsig(ctxt.out))
+		}
+		if ctxt.headType == objabi.hopenbsd {
+			a += i64(elfwriteopenbsdsig(ctxt.out))
+		}
+		if ctxt.headType == objabi.hfreebsd {
+			a += i64(elfwritefreebsdsig(ctxt.out))
+		}
+		if len(buildinfo) > 0 {
+			a += i64(elfwritebuildinfo(ctxt.out))
+		}
+		if *flagBuildid != "" {
+			a += i64(elfwritegobuildid(ctxt.out))
+		}
+	}
+	if *flagRace && ctxt.isNetbsd() {
+		a += i64(elfwritenetbsdpax(ctxt.out))
+	}
+
+	if a > elfreserve {
+		errorf("ELFRESERVE too small: %d > %d with %d text sections", a, elfreserve, numtext)
+	}
+
+	// Verify the amount of space allocated for the elf header is sufficient.  The file offsets are
+	// already computed in layout, so we could spill into another section.
+	if a > i64(HEADR) {
+		errorf("HEADR too small: %d > %d with %d text sections", a, HEADR, numtext)
+	}
+}
+
+fn elfadddynsym(ldr *loader.Loader, target *Target, syms *ArchSyms, s loader.Sym) {
+	ldr.setSymDynid(s, i32(nelfsym))
+	nelfsym++
+	val d = ldr.makeSymbolUpdater(syms.dynSym)
+	val name = ldr.symExtname(s)
+	val dstru = ldr.makeSymbolUpdater(syms.dynStr)
+	val st = ldr.symType(s)
+	val cgoeStatic = ldr.attrCgoExportStatic(s)
+	val cgoeDynamic = ldr.attrCgoExportDynamic(s)
+	val cgoexp = (cgoeStatic || cgoeDynamic)
+
+	d.addUint32(target.arch, u32(dstru.addstring(name)))
+
+	if elf64 {
+		// type
+		var t u8
+
+		if cgoexp && st.isText() {
+			t = elf.st_INFO(elf.stb_GLOBAL, elf.stt_FUNC)
+		} else {
+			t = elf.st_INFO(elf.stb_GLOBAL, elf.stt_OBJECT)
+		}
+		d.addUint8(t)
+
+		// reserved
+		d.addUint8(0)
+
+		// section where symbol is defined
+		if st == sym.sdynimport {
+			d.addUint16(target.arch, u16(elf.shn_UNDEF))
+		} else {
+			d.addUint16(target.arch, 1)
+		}
+
+		// value
+		if st == sym.sdynimport {
+			d.addUint64(target.arch, 0)
+		} else {
+			d.addAddrPlus(target.arch, s, 0)
+		}
+
+		// size of object
+		d.addUint64(target.arch, u64(len(ldr.data(s))))
+
+		val dil = ldr.symDynimplib(s)
+
+		if !cgoeDynamic && dil != "" && !seenlib[dil] {
+			val du = ldr.makeSymbolUpdater(syms.dynamic)
+			elfwritedynent(target.arch, du, elf.dt_NEEDED, u64(dstru.addstring(dil)))
+			seenlib[dil] = true
+		}
+	} else {
+
+		// value
+		if st == sym.sdynimport {
+			d.addUint32(target.arch, 0)
+		} else {
+			d.addAddrPlus(target.arch, s, 0)
+		}
+
+		// size of object
+		d.addUint32(target.arch, u32(len(ldr.data(s))))
+
+		// type
+		var t u8
+
+		// TODO(mwhudson): presumably the behavior should actually be the same on both arm and 386.
+		if target.arch.family == sys.i386 && cgoexp && st.isText() {
+			t = elf.st_INFO(elf.stb_GLOBAL, elf.stt_FUNC)
+		} else if target.arch.family == sys.arm && cgoeDynamic && st.isText() {
+			t = elf.st_INFO(elf.stb_GLOBAL, elf.stt_FUNC)
+		} else {
+			t = elf.st_INFO(elf.stb_GLOBAL, elf.stt_OBJECT)
+		}
+		d.addUint8(t)
+		d.addUint8(0)
+
+		// shndx
+		if st == sym.sdynimport {
+			d.addUint16(target.arch, u16(elf.shn_UNDEF))
+		} else {
+			d.addUint16(target.arch, 1)
+		}
+	}
+}

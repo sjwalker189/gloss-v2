@@ -1,0 +1,592 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package types
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"strconv"
+	"sync"
+
+	"cmd/glossc/backend/base"
+	"cmd/glossc/internal/hash"
+)
+
+// BuiltinPkg is a fake package that declares the universe block.
+pub var builtinPkg *Pkg
+
+// LocalPkg is the package being compiled.
+pub var localPkg *Pkg
+
+// UnsafePkg is package unsafe.
+pub var unsafePkg *Pkg
+
+// BlankSym is the blank (_) symbol.
+pub var blankSym *Sym
+
+// numImport tracks how often a package with a given name is imported.
+// It is used to provide a better error message (by using the package
+// path to disambiguate) if a package that appears multiple times with
+// the same name appears in an error message.
+pub var numImport = make(map<string, int>)
+
+// fmtMode represents the kind of printing being done.
+// The default is regular Go syntax (fmtGo).
+// fmtDebug is like fmtGo but for debugging dumps and prints the type kind too.
+// fmtTypeID and fmtTypeIDName are for generating various unique representations
+// of types used in hashes, the linker, and function/method instantiations.
+type FmtMode int
+
+const (
+	fmtGo FmtMode = 0
+	fmtDebug FmtMode = 1
+	fmtTypeID FmtMode = 2
+	fmtTypeIDName FmtMode = 3
+)
+
+// Sym
+
+// See #16897 for details about performance implications
+// before changing the implementation of sconv.
+fn sconv(s *Sym, verb rune, mode FmtMode) string {
+	if verb == 'L' {
+		panic("linksymfmt")
+	}
+
+	if s == nil {
+		return "<S>"
+	}
+
+	val q = pkgqual(s.pkg, verb, mode)
+	if q == "" {
+		return s.name
+	}
+
+	val buf = fmtBufferPool.get().(*bytes.Buffer)
+	buf.reset()
+	defer fmtBufferPool.put(buf)
+
+	buf.writeString(q)
+	buf.writeByte('.')
+	buf.writeString(s.name)
+	return internString(buf.bytes())
+}
+
+fn sconv2(b *bytes.Buffer, s *Sym, verb rune, mode FmtMode) {
+	if verb == 'L' {
+		panic("linksymfmt")
+	}
+	if s == nil {
+		b.writeString("<S>")
+		return
+	}
+
+	symfmt(b, s, verb, mode)
+}
+
+fn symfmt(b *bytes.Buffer, s *Sym, verb rune, mode FmtMode) {
+	val name = s.name
+	if val q = pkgqual(s.pkg, verb, mode); q != "" {
+		b.writeString(q)
+		b.writeByte('.')
+	}
+	b.writeString(name)
+}
+
+// pkgqual returns the qualifier that should be used for printing
+// symbols from the given package in the given mode.
+// If it returns the empty string, no qualification is needed.
+fn pkgqual(pkg *Pkg, verb rune, mode FmtMode) string {
+	if pkg == nil {
+		return ""
+	}
+	if verb != 'S' {
+		switch mode {
+		case fmtGo: // This is for the user
+			if pkg == builtinPkg || pkg == localPkg {
+				return ""
+			}
+
+			// If the name was used by multiple packages, display the full path,
+			if pkg.name != "" && numImport[pkg.name] > 1 {
+				return strconv.quote(pkg.path)
+			}
+			return pkg.name
+
+		case fmtDebug:
+			return pkg.name
+
+		case fmtTypeIDName:
+			// dcommontype, typehash
+			return pkg.name
+
+		case fmtTypeID:
+			// (methodsym), typesym, weaksym
+			return pkg.prefix
+		}
+	}
+
+	return ""
+}
+
+// Type
+
+pub var basicTypeNames = fn() []string {
+	val a_ = make([]string, 32)
+	
+	a_[TINT] =        "int";
+	a_[TUINT] =       "uint";
+	a_[TINT8] =       "int8";
+	a_[TUINT8] =      "uint8";
+	a_[TINT16] =      "int16";
+	a_[TUINT16] =     "uint16";
+	a_[TINT32] =      "int32";
+	a_[TUINT32] =     "uint32";
+	a_[TINT64] =      "int64";
+	a_[TUINT64] =     "uint64";
+	a_[TUINTPTR] =    "uintptr";
+	a_[TFLOAT32] =    "float32";
+	a_[TFLOAT64] =    "float64";
+	a_[TCOMPLEX64] =  "complex64";
+	a_[TCOMPLEX128] = "complex128";
+	a_[TBOOL] =       "bool";
+	a_[TANY] =        "any";
+	a_[TSTRING] =     "string";
+	a_[TNIL] =        "nil";
+	a_[TIDEAL] =      "untyped number";
+	a_[TBLANK] =      "blank";
+
+	return a_
+}()
+
+var fmtBufferPool = sync.Pool(
+	new: fn() any {
+		return &bytes.Buffer()
+	},
+)
+
+fn tconv(t *Type, verb rune, mode FmtMode) string {
+	val buf = fmtBufferPool.get().(*bytes.Buffer)
+	buf.reset()
+	defer fmtBufferPool.put(buf)
+
+	tconv2(buf, t, verb, mode, nil)
+	return internString(buf.bytes())
+}
+
+// tconv2 writes a string representation of t to b.
+// flag and mode control exactly what is printed.
+// Any types x that are already in the visited map get printed as @%d where %d=visited[x].
+// See #16897 before changing the implementation of tconv.
+fn tconv2(b *bytes.Buffer, t *Type, verb rune, mode FmtMode, visited map<*Type, int>) {
+	var t_ = t
+	var verb_ = verb
+	var visited_ = visited
+	if val off, ok = visited_[t_]; ok {
+		// We've seen this type before, so we're trying to print it recursively.
+		// Print a reference to it instead.
+		fmt.fprintf(b, "@%d", off)
+		return
+	}
+	if t_ == nil {
+		b.writeString("<T>")
+		return
+	}
+	if t_.kind() == TSSA {
+		b.writeString(t_.extra.(string))
+		return
+	}
+	if t_.kind() == TTUPLE {
+		b.writeString(t_.fieldType(0).string())
+		b.writeByte(',')
+		b.writeString(t_.fieldType(1).string())
+		return
+	}
+
+	if t_.kind() == TRESULTS {
+		val tys = t_.extra.(*Results).types
+		for i, et in tys {
+			if i > 0 {
+				b.writeByte(',')
+			}
+			b.writeString(et.string())
+		}
+		return
+	}
+
+	if t_ == anyType || t_ == byteType || t_ == runeType {
+		// in %-T mode collapse predeclared aliases with their originals.
+		switch mode {
+		case fmtTypeIDName, fmtTypeID:
+			t_ = types[t_.kind()]
+		default:
+			sconv2(b, t_.sym(), 'S', mode)
+			return
+		}
+	}
+	if t_ == errorType {
+		b.writeString("error")
+		return
+	}
+
+	// Unless the 'L' flag was specified, if the type has a name, just print that name.
+	if verb_ != 'L' && t_.sym() != nil && t_ != types[t_.kind()] {
+		// Default to 'v' if verb is invalid.
+		if verb_ != 'S' {
+			verb_ = 'v'
+		}
+
+		// In unified IR, function-scope defined types will have a ·N
+		// suffix embedded directly in their Name. Trim this off for
+		// non-fmtTypeID modes.
+		var sym = t_.sym()
+		if mode != fmtTypeID {
+			val base, _ = splitVargenSuffix(sym.name)
+			if len(base) < len(sym.name) {
+				sym = &Sym(pkg: sym.pkg, name: base)
+			}
+		}
+		sconv2(b, sym, verb_, mode)
+		return
+	}
+
+	if int(t_.kind()) < len(basicTypeNames) && basicTypeNames[t_.kind()] != "" {
+		var name string
+		switch t_ {
+		case untypedBool:
+			name = "untyped bool"
+		case untypedString:
+			name = "untyped string"
+		case untypedInt:
+			name = "untyped int"
+		case untypedRune:
+			name = "untyped rune"
+		case untypedFloat:
+			name = "untyped float"
+		case untypedComplex:
+			name = "untyped complex"
+		default:
+			name = basicTypeNames[t_.kind()]
+		}
+		b.writeString(name)
+		return
+	}
+
+	if mode == fmtDebug {
+		b.writeString(t_.kind().string())
+		b.writeByte('-')
+		tconv2(b, t_, 'v', fmtGo, visited_)
+		return
+	}
+
+	// At this point, we might call tconv2 recursively. Add the current type to the visited list so we don't
+	// try to print it recursively.
+	// We record the offset in the result buffer where the type's text starts. This offset serves as a reference
+	// point for any later references to the same type.
+	// Note that we remove the type from the visited map as soon as the recursive call is done.
+	// This prevents encoding types like map[*int]*int as map[*int]@4. (That encoding would work,
+	// but I'd like to use the @ notation only when strictly necessary.)
+	if visited_ == nil {
+		visited_ = map<*Type, int>({})
+	}
+	visited_[t_] = b.len()
+	defer delete(visited_, t_)
+
+	switch t_.kind() {
+	case TPTR:
+		b.writeByte('*')
+		switch mode {
+		case fmtTypeID, fmtTypeIDName:
+			if verb_ == 'S' {
+				tconv2(b, t_.elem(), 'S', mode, visited_)
+				return
+			}
+		}
+		tconv2(b, t_.elem(), 'v', mode, visited_)
+
+	case TARRAY:
+		b.writeByte('[')
+		b.writeString(strconv.formatInt(t_.numElem(), 10))
+		b.writeByte(']')
+		tconv2(b, t_.elem(), 0, mode, visited_)
+
+	case TSLICE:
+		b.writeString("[]")
+		tconv2(b, t_.elem(), 0, mode, visited_)
+
+	case TCHAN:
+		switch t_.chanDir() {
+		case crecv:
+			b.writeString("<-chan ")
+			tconv2(b, t_.elem(), 0, mode, visited_)
+		case csend:
+			b.writeString("chan<- ")
+			tconv2(b, t_.elem(), 0, mode, visited_)
+		default:
+			b.writeString("chan ")
+			if t_.elem() != nil && t_.elem().isChan() && t_.elem().sym() == nil && t_.elem().chanDir() == crecv {
+				b.writeByte('(')
+				tconv2(b, t_.elem(), 0, mode, visited_)
+				b.writeByte(')')
+			} else {
+				tconv2(b, t_.elem(), 0, mode, visited_)
+			}
+		}
+
+	case TMAP:
+		b.writeString("map[")
+		tconv2(b, t_.key(), 0, mode, visited_)
+		b.writeByte(']')
+		tconv2(b, t_.elem(), 0, mode, visited_)
+
+	case TINTER:
+		if t_.isEmptyInterface() {
+			b.writeString("interface {}")
+			break
+		}
+		b.writeString("interface {")
+		for i, f in t_.allMethods() {
+			if i != 0 {
+				b.writeByte(';')
+			}
+			b.writeByte(' ')
+			switch {
+			case f.sym == nil:
+				// Check first that a symbol is defined for this type.
+				// Wrong interface definitions may have types lacking a symbol.
+				break
+			case isExported(f.sym.name):
+				sconv2(b, f.sym, 'S', mode)
+			default:
+				var smode = mode
+				if mode != fmtTypeIDName {
+					smode = fmtTypeID
+				}
+				sconv2(b, f.sym, 'v', smode)
+			}
+			tconv2(b, f.Type, 'S', mode, visited_)
+		}
+		if len(t_.allMethods()) != 0 {
+			b.writeByte(' ')
+		}
+		b.writeByte('}')
+
+	case TFUNC:
+		if verb_ == 'S' {
+			// no leading func
+		} else {
+			if t_.recv() != nil {
+				b.writeString("method")
+				formatParams(b, t_.recvs(), mode, visited_)
+				b.writeByte(' ')
+			}
+			b.writeString("func")
+		}
+		formatParams(b, t_.params(), mode, visited_)
+
+		switch t_.numResults() {
+		case 0:
+			// nothing to do
+
+		case 1:
+			b.writeByte(' ')
+			tconv2(b, t_.result(0).Type, 0, mode, visited_) // struct->field->field's type
+
+		default:
+			b.writeByte(' ')
+			formatParams(b, t_.results(), mode, visited_)
+		}
+
+	case TSTRUCT:
+		if val m = t_.structType().Map; m != nil {
+			val mt = m.mapType()
+			// Format the bucket struct for map[x]y as map.group[x]y.
+			// This avoids a recursive print that generates very long names.
+			switch t_ {
+			case mt.group:
+				b.writeString("map.group[")
+			default:
+				base.fatalf("unknown internal map type")
+			}
+			tconv2(b, m.key(), 0, mode, visited_)
+			b.writeByte(']')
+			tconv2(b, m.elem(), 0, mode, visited_)
+			break
+		}
+
+		b.writeString("struct {")
+		for i, f in t_.fields() {
+			if i != 0 {
+				b.writeByte(';')
+			}
+			b.writeByte(' ')
+			fldconv(b, f, 'L', mode, visited_, false)
+		}
+		if t_.numFields() != 0 {
+			b.writeByte(' ')
+		}
+		b.writeByte('}')
+
+	case TFORW:
+		b.writeString("undefined")
+		if t_.sym() != nil {
+			b.writeByte(' ')
+			sconv2(b, t_.sym(), 'v', mode)
+		}
+
+	case TUNSAFEPTR:
+		b.writeString("unsafe.Pointer")
+
+	case txxx:
+		b.writeString("Txxx")
+
+	default:
+		// Don't know how to handle - fall back to detailed prints
+		b.writeString(t_.kind().string())
+		b.writeString(" <")
+		sconv2(b, t_.sym(), 'v', mode)
+		b.writeString(">")
+
+	}
+}
+
+fn formatParams(b *bytes.Buffer, params []*Field, mode FmtMode, visited map<*Type, int>) {
+	b.writeByte('(')
+	var fieldVerb = 'v'
+	switch mode {
+	case fmtTypeID, fmtTypeIDName, fmtGo:
+		// no argument names on function signature, and no "noescape"/"nosplit" tags
+		fieldVerb = 'S'
+	}
+	for i, param in params {
+		if i != 0 {
+			b.writeString(", ")
+		}
+		fldconv(b, param, fieldVerb, mode, visited, true)
+	}
+	b.writeByte(')')
+}
+
+fn fldconv(b *bytes.Buffer, f *Field, verb rune, mode FmtMode, visited map<*Type, int>, isParam bool) {
+	if f == nil {
+		b.writeString("<T>")
+		return
+	}
+
+	var name string
+	var nameSep = " "
+	if verb != 'S' {
+		var s = f.sym
+
+		// Using type aliases and embedded fields, it's possible to
+		// construct types that can't be directly represented as a
+		// type literal. For example, given "type Int = int" (#50190),
+		// it would be incorrect to format "struct{ Int }" as either
+		// "struct{ int }" or "struct{ Int int }", because those each
+		// represent other, distinct types.
+		//
+		// So for the purpose of LinkString (i.e., fmtTypeID), we use
+		// the non-standard syntax "struct{ Int = int }" to represent
+		// embedded fields that have been renamed through the use of
+		// type aliases.
+		if f.embedded != 0 {
+			if mode == fmtTypeID {
+				nameSep = " = "
+
+				// Compute tsym, the symbol that would normally be used as
+				// the field name when embedding f.Type.
+				// TODO(mdempsky): Check for other occurrences of this logic
+				// and deduplicate.
+				var typ = f.Type
+				if typ.isPtr() {
+					base.assertf(typ.sym() == nil, "embedded pointer type has name: %L", typ)
+					typ = typ.elem()
+				}
+				val tsym = typ.sym()
+
+				// If the field name matches the embedded type's name, then
+				// suppress printing of the field name. For example, format
+				// "struct{ T }" as simply that instead of "struct{ T = T }".
+				if tsym != nil && (s == tsym || isExported(tsym.name) && s.name == tsym.name) {
+					s = nil
+				}
+			} else {
+				// Suppress the field name for embedded fields for
+				// non-LinkString formats, to match historical behavior.
+				// TODO(mdempsky): Re-evaluate this.
+				s = nil
+			}
+		}
+
+		if s != nil {
+			if isParam {
+				name = fmt.sprint(f.nname)
+			} else if verb == 'L' {
+				name = s.name
+				if !isExported(name) && mode != fmtTypeIDName {
+					name = sconv(s, 0, mode) // qualify non-exported names (used on structs, not on funarg)
+				}
+			} else {
+				name = sconv(s, 0, mode)
+			}
+		}
+	}
+
+	if name != "" {
+		b.writeString(name)
+		b.writeString(nameSep)
+	}
+
+	if f.isDDD() {
+		var et *Type
+		if f.Type != nil {
+			et = f.Type.elem()
+		}
+		b.writeString("...")
+		tconv2(b, et, 0, mode, visited)
+	} else {
+		tconv2(b, f.Type, 0, mode, visited)
+	}
+
+	if verb != 'S' && !isParam && f.note != "" {
+		b.writeString(" ")
+		b.writeString(strconv.quote(f.note))
+	}
+}
+
+// SplitVargenSuffix returns name split into a base string and a ·N
+// suffix, if any.
+pub fn splitVargenSuffix(name string) (base, suffix string) {
+	var i = len(name)
+	for i > 0 && name[i-1] >= '0' && name[i-1] <= '9' {
+		i--
+	}
+	val dot = "·"
+	if i >= len(dot) && name[i-len(dot):i] == dot {
+		i -= len(dot)
+		return name[:i], name[i:]
+	}
+	return name, ""
+}
+
+// SplitMethSuffix returns name split into a defining type name and a .m
+// suffix, if any.
+pub fn splitMethSuffix(name string) (tname, suffix string) {
+	val i = stringsLastIndex(name, ".")
+	if i >= 0 {
+		return name[:i], name[i:]
+	}
+	return name, ""
+}
+
+// TypeHash computes a hash value for type t to use in type switch statements.
+pub fn typeHash(t *Type) u32 {
+	val p = t.linkString()
+
+	// Using a cryptographic hash is overkill but minimizes accidental collisions.
+	val h = hash.sum32([]byte(p))
+	return binary.littleEndian.uint32(h[:4])
+}

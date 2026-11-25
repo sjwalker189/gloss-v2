@@ -1,0 +1,1233 @@
+// Copyright 2019 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package loadelf implements an ELF file reader.
+package loadelf
+
+import (
+	"bytes"
+	"cmd/glossc/internal/bio"
+	"cmd/glossc/internal/objabi"
+	"cmd/glossc/internal/sys"
+	"cmd/glossc/backend/link/loader"
+	"cmd/glossc/backend/link/sym"
+	"debug/elf"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"log"
+	"strings"
+)
+
+/*
+Derived from Plan 9 from User Space's src/libmach/elf.h, elf.c
+https://github.com/9fans/plan9port/tree/master/src/libmach/
+
+	Copyright © 2004 Russ Cox.
+	Portions Copyright © 2008-2010 Google Inc.
+	Portions Copyright © 2010 The Go Authors.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+*/
+
+pub const (
+	SHT_ARM_ATTRIBUTES = 0x70000003
+)
+
+pub struct ElfSect {
+	name        string
+	nameoff     u32
+	type_       elf.SectionType
+	flags       elf.SectionFlag
+	addr        u64
+	off         u64
+	size        u64
+	link        u32
+	info        u32
+	align       u64
+	entsize     u64
+	base        []byte
+	readOnlyMem bool // Is this section in readonly memory?
+	sym         loader.Sym
+}
+
+pub struct ElfObj {
+	f         *bio.Reader
+	base      i64 // offset in f where ELF begins
+	length    i64 // length of ELF
+	is64      int
+	name      string
+	e         binary.ByteOrder
+	sect      []ElfSect
+	nsect     uint
+	nsymtab   int
+	symtab    *ElfSect
+	symstr    *ElfSect
+	type_     u32
+	machine   u32
+	version   u32
+	entry     u64
+	phoff     u64
+	shoff     u64
+	flags     u32
+	ehsize    u32
+	phentsize u32
+	phnum     u32
+	shentsize u32
+	shnum     u32
+	shstrndx  u32
+}
+
+pub struct ElfSym {
+	name  string
+	value u64
+	size  u64
+	bind  elf.SymBind
+	type_ elf.SymType
+	other u8
+	shndx elf.SectionIndex
+	sym   loader.Sym
+}
+
+pub const (
+	tagFile               = 1
+	tagCPUName            = 4
+	tagCPURawName         = 5
+	tagCompatibility      = 32
+	tagNoDefaults         = 64
+	tagAlsoCompatibleWith = 65
+	tagABIVFPArgs         = 28
+)
+
+struct ElfAttribute {
+	tag  u64
+	sval string
+	ival u64
+}
+
+struct ElfAttributeList {
+	data []byte
+	err  error
+
+	mut fn string() string {
+		if self.err != nil {
+			return ""
+		}
+		val nul = bytes.indexByte(self.data, 0)
+		if nul < 0 {
+			self.err = io.eof
+			return ""
+		}
+		val s = string(self.data[:nul])
+		self.data = self.data[nul+1:]
+		return s
+	}
+
+	mut fn uleb128() u64 {
+		if self.err != nil {
+			return 0
+		}
+		val v, size = binary.uvarint(self.data)
+		self.data = self.data[size:]
+		return v
+	}
+
+	// Read an elfAttribute from the list following the rules used on ARM systems.
+	mut fn armAttr() ElfAttribute {
+		val attr = ElfAttribute(tag: self.uleb128())
+		switch {
+		case attr.tag == tagCompatibility:
+			attr.ival = self.uleb128()
+			attr.sval = self.string()
+
+		case attr.tag == tagNoDefaults: // Tag_nodefaults has no argument
+
+		case attr.tag == tagAlsoCompatibleWith:
+			// Not really, but we don't actually care about this tag.
+			attr.sval = self.string()
+
+		// Tag with string argument
+		case attr.tag == tagCPUName || attr.tag == tagCPURawName || (attr.tag >= 32 && attr.tag&1 != 0):
+			attr.sval = self.string()
+
+		default: // Tag with integer argument
+			attr.ival = self.uleb128()
+		}
+		return attr
+	}
+
+	mut fn done() bool {
+		if self.err != nil || len(self.data) == 0 {
+			return true
+		}
+		return false
+	}
+}
+
+// Look for the attribute that indicates the object uses the hard-float ABI (a
+// file-level attribute with tag Tag_VFP_arch and value 1). Unfortunately the
+// format used means that we have to parse all of the file-level attributes to
+// find the one we are looking for. This format is slightly documented in "ELF
+// for the ARM Architecture" but mostly this is derived from reading the source
+// to gold and readelf.
+fn parseArmAttributes(e binary.ByteOrder, data []byte) (found bool, ehdrFlags u32, err error) {
+	var data_ = data
+	found = false
+	if data_[0] != 'A' {
+		return false, 0, fmt.errorf(".ARM.attributes has unexpected format %c\n", data_[0])
+	}
+	data_ = data_[1:]
+	for len(data_) != 0 {
+		val sectionlength = e.uint32(data_)
+		var sectiondata = data_[4:sectionlength]
+		data_ = data_[sectionlength:]
+
+		val nulIndex = bytes.indexByte(sectiondata, 0)
+		if nulIndex < 0 {
+			return false, 0, fmt.errorf("corrupt .ARM.attributes (section name not NUL-terminated)\n")
+		}
+		val name = string(sectiondata[:nulIndex])
+		sectiondata = sectiondata[nulIndex+1:]
+
+		if name != "aeabi" {
+			continue
+		}
+		for len(sectiondata) != 0 {
+			val subsectiontag, sz = binary.uvarint(sectiondata)
+			val subsectionsize = e.uint32(sectiondata[sz:])
+			val subsectiondata = sectiondata[sz+4 : subsectionsize]
+			sectiondata = sectiondata[subsectionsize:]
+
+			if subsectiontag != tagFile {
+				continue
+			}
+			val attrList = ElfAttributeList(data: subsectiondata)
+			for !attrList.done() {
+				val attr = attrList.armAttr()
+				if attr.tag == tagABIVFPArgs && attr.ival == 1 {
+					found = true
+					ehdrFlags = 0x5000402 // has entry point, Version5 EABI, hard-float ABI
+				}
+			}
+			if attrList.err != nil {
+				return false, 0, fmt.errorf("could not parse .ARM.attributes\n")
+			}
+		}
+	}
+	return found, ehdrFlags, nil
+}
+
+// Load loads the ELF file pn from f.
+// Symbols are installed into the loader, and a slice of the text symbols is returned.
+//
+// On ARM systems, Load will attempt to determine what ELF header flags to
+// emit by scanning the attributes in the ELF file being loaded. The
+// parameter initEhdrFlags contains the current header flags for the output
+// object, and the returned ehdrFlags contains what this Load function computes.
+// TODO: find a better place for this logic.
+pub fn load(l *loader.Loader, arch *sys.Arch, localSymVersion int, f *bio.Reader, pkg string, length i64, pn string, initEhdrFlags u32) (textp []loader.Sym, ehdrFlags u32, err error) {
+	val errorf = fn(str string, args ...any) ([]loader.Sym, u32, error) {
+		return nil, 0, fmt.errorf("loadelf: %s: %v", pn, fmt.sprintf(str, args...))
+	}
+
+	ehdrFlags = initEhdrFlags
+
+	val base = f.offset()
+
+	var hdrbuf [64]byte
+	if val _, err = io.readFull(f, hdrbuf[:]); err != nil {
+		return errorf("malformed elf file: %v", err)
+	}
+
+	var e binary.ByteOrder
+	switch elf.Data(hdrbuf[elf.ei_DATA]) {
+	case elf.elfdata2LSB:
+		e = binary.littleEndian
+
+	case elf.elfdata2MSB:
+		e = binary.bigEndian
+
+	default:
+		return errorf("malformed elf file, unknown header")
+	}
+
+	val hdr = &elf.Header32()
+	binary.read(bytes.newReader(hdrbuf[:]), e, hdr)
+
+	if string(hdr.ident[:elf.ei_CLASS]) != elf.elfmag {
+		return errorf("malformed elf file, bad header")
+	}
+
+	// read header
+	val elfobj = &ElfObj()
+
+	elfobj.e = e
+	elfobj.f = f
+	elfobj.base = base
+	elfobj.length = length
+	elfobj.name = pn
+
+	var is64 = 0
+	val class = elf.Class(hdrbuf[elf.ei_CLASS])
+	if class == elf.elfclass64 {
+		is64 = 1
+		val hdr = &elf.Header64()
+		binary.read(bytes.newReader(hdrbuf[:]), e, hdr)
+		elfobj.type_ = u32(hdr.Type)
+		elfobj.machine = u32(hdr.machine)
+		elfobj.version = hdr.version
+		elfobj.entry = hdr.entry
+		elfobj.phoff = hdr.phoff
+		elfobj.shoff = hdr.shoff
+		elfobj.flags = hdr.flags
+		elfobj.ehsize = u32(hdr.ehsize)
+		elfobj.phentsize = u32(hdr.phentsize)
+		elfobj.phnum = u32(hdr.phnum)
+		elfobj.shentsize = u32(hdr.shentsize)
+		elfobj.shnum = u32(hdr.shnum)
+		elfobj.shstrndx = u32(hdr.shstrndx)
+	} else {
+		elfobj.type_ = u32(hdr.Type)
+		elfobj.machine = u32(hdr.machine)
+		elfobj.version = hdr.version
+		elfobj.entry = u64(hdr.entry)
+		elfobj.phoff = u64(hdr.phoff)
+		elfobj.shoff = u64(hdr.shoff)
+		elfobj.flags = hdr.flags
+		elfobj.ehsize = u32(hdr.ehsize)
+		elfobj.phentsize = u32(hdr.phentsize)
+		elfobj.phnum = u32(hdr.phnum)
+		elfobj.shentsize = u32(hdr.shentsize)
+		elfobj.shnum = u32(hdr.shnum)
+		elfobj.shstrndx = u32(hdr.shstrndx)
+	}
+
+	elfobj.is64 = is64
+
+	if val v = u32(hdrbuf[elf.ei_VERSION]); v != elfobj.version {
+		return errorf("malformed elf version: got %d, want %d", v, elfobj.version)
+	}
+
+	if elf.Type(elfobj.type_) != elf.et_REL {
+		return errorf("elf but not elf relocatable object")
+	}
+
+	val mach = elf.Machine(elfobj.machine)
+	switch arch.family {
+	default:
+		return errorf("elf %s unimplemented", arch.name)
+
+	case sys.mips:
+		if mach != elf.em_MIPS || class != elf.elfclass32 {
+			return errorf("elf object but not mips")
+		}
+
+	case sys.mips64:
+		if mach != elf.em_MIPS || class != elf.elfclass64 {
+			return errorf("elf object but not mips64")
+		}
+	case sys.loong64:
+		if mach != elf.em_LOONGARCH || class != elf.elfclass64 {
+			return errorf("elf object but not loong64")
+		}
+
+	case sys.arm:
+		if e != binary.littleEndian || mach != elf.em_ARM || class != elf.elfclass32 {
+			return errorf("elf object but not arm")
+		}
+
+	case sys.amd64:
+		if e != binary.littleEndian || mach != elf.em_X86_64 || class != elf.elfclass64 {
+			return errorf("elf object but not amd64")
+		}
+
+	case sys.arm64:
+		if e != binary.littleEndian || mach != elf.em_AARCH64 || class != elf.elfclass64 {
+			return errorf("elf object but not arm64")
+		}
+
+	case sys.i386:
+		if e != binary.littleEndian || mach != elf.em_386 || class != elf.elfclass32 {
+			return errorf("elf object but not 386")
+		}
+
+	case sys.ppc64:
+		if mach != elf.em_PPC64 || class != elf.elfclass64 {
+			return errorf("elf object but not ppc64")
+		}
+
+	case sys.riscv64:
+		if mach != elf.em_RISCV || class != elf.elfclass64 {
+			return errorf("elf object but not riscv64")
+		}
+
+	case sys.s390X:
+		if mach != elf.em_S390 || class != elf.elfclass64 {
+			return errorf("elf object but not s390x")
+		}
+	}
+
+	// load section list into memory.
+	elfobj.sect = make([]ElfSect, elfobj.shnum)
+
+	elfobj.nsect = uint(elfobj.shnum)
+	for var i = 0; uint(i) < elfobj.nsect; i++ {
+		f.mustSeek(i64(u64(base)+elfobj.shoff+u64(i64(i)*i64(elfobj.shentsize))), 0)
+		val sect = &elfobj.sect[i]
+		if is64 != 0 {
+			var b elf.Section64
+			if val err = binary.read(f, e, &b); err != nil {
+				return errorf("malformed elf file: %v", err)
+			}
+
+			sect.nameoff = b.name
+			sect.type_ = elf.SectionType(b.Type)
+			sect.flags = elf.SectionFlag(b.flags)
+			sect.addr = b.addr
+			sect.off = b.off
+			sect.size = b.size
+			sect.link = b.link
+			sect.info = b.info
+			sect.align = b.addralign
+			sect.entsize = b.entsize
+		} else {
+			var b elf.Section32
+
+			if val err = binary.read(f, e, &b); err != nil {
+				return errorf("malformed elf file: %v", err)
+			}
+			sect.nameoff = b.name
+			sect.type_ = elf.SectionType(b.Type)
+			sect.flags = elf.SectionFlag(b.flags)
+			sect.addr = u64(b.addr)
+			sect.off = u64(b.off)
+			sect.size = u64(b.size)
+			sect.link = b.link
+			sect.info = b.info
+			sect.align = u64(b.addralign)
+			sect.entsize = u64(b.entsize)
+		}
+	}
+
+	// read section string table and translate names
+	if elfobj.shstrndx >= u32(elfobj.nsect) {
+		return errorf("malformed elf file: shstrndx out of range %d >= %d", elfobj.shstrndx, elfobj.nsect)
+	}
+
+	var sect = &elfobj.sect[elfobj.shstrndx]
+	if val err = elfmap(elfobj, sect); err != nil {
+		return errorf("malformed elf file: %v", err)
+	}
+	for var i = 0; uint(i) < elfobj.nsect; i++ {
+		if elfobj.sect[i].nameoff != 0 {
+			elfobj.sect[i].name = cstring(sect.base[elfobj.sect[i].nameoff:])
+		}
+	}
+
+	// load string table for symbols into memory.
+	elfobj.symtab = section(elfobj, ".symtab")
+
+	if elfobj.symtab == nil {
+		// our work is done here - no symbols means nothing can refer to this file
+		return
+	}
+
+	if elfobj.symtab.link <= 0 || elfobj.symtab.link >= u32(elfobj.nsect) {
+		return errorf("elf object has symbol table with invalid string table link")
+	}
+
+	elfobj.symstr = &elfobj.sect[elfobj.symtab.link]
+	if is64 != 0 {
+		elfobj.nsymtab = int(elfobj.symtab.size / elf.sym64Size)
+	} else {
+		elfobj.nsymtab = int(elfobj.symtab.size / elf.sym32Size)
+	}
+
+	if val err = elfmap(elfobj, elfobj.symtab); err != nil {
+		return errorf("malformed elf file: %v", err)
+	}
+	if val err = elfmap(elfobj, elfobj.symstr); err != nil {
+		return errorf("malformed elf file: %v", err)
+	}
+
+	// load text and data segments into memory.
+	// they are not as small as the section lists, but we'll need
+	// the memory anyway for the symbol images, so we might
+	// as well use one large chunk.
+
+	// create symbols for elfmapped sections
+	val sectsymNames = make(map<string, bool>)
+	var counter = 0
+	for var i = 0; uint(i) < elfobj.nsect; i++ {
+		sect = &elfobj.sect[i]
+		if sect.type_ == SHT_ARM_ATTRIBUTES && sect.name == ".ARM.attributes" {
+			if val err = elfmap(elfobj, sect); err != nil {
+				return errorf("%s: malformed elf file: %v", pn, err)
+			}
+			// We assume the soft-float ABI unless we see a tag indicating otherwise.
+			if initEhdrFlags == 0x5000002 {
+				ehdrFlags = 0x5000202
+			} else {
+				ehdrFlags = initEhdrFlags
+			}
+			val found, newEhdrFlags, err = parseArmAttributes(e, sect.base[:sect.size])
+			if err != nil {
+				// TODO(dfc) should this return an error?
+				log.printf("%s: %v", pn, err)
+			}
+			if found {
+				ehdrFlags = newEhdrFlags
+			}
+		}
+		if (sect.type_ != elf.sht_PROGBITS && sect.type_ != elf.sht_NOBITS) || sect.flags&elf.shf_ALLOC == 0 {
+			continue
+		}
+		if sect.type_ != elf.sht_NOBITS {
+			if val err = elfmap(elfobj, sect); err != nil {
+				return errorf("%s: malformed elf file: %v", pn, err)
+			}
+		}
+
+		var name = fmt.sprintf("%s(%s)", pkg, sect.name)
+		for sectsymNames[name] {
+			counter++
+			name = fmt.sprintf("%s(%s%d)", pkg, sect.name, counter)
+		}
+		sectsymNames[name] = true
+
+		val sb = l.makeSymbolUpdater(l.lookupOrCreateCgoExport(name, localSymVersion))
+
+		switch sect.flags & (elf.shf_ALLOC | elf.shf_WRITE | elf.shf_EXECINSTR) {
+		default:
+			return errorf("%s: unexpected flags for ELF section %s", pn, sect.name)
+
+		case elf.shf_ALLOC:
+			sb.setType(sym.srodata)
+
+		case elf.shf_ALLOC + elf.shf_WRITE:
+			if sect.type_ == elf.sht_NOBITS {
+				sb.setType(sym.snoptrbss)
+			} else {
+				sb.setType(sym.snoptrdata)
+			}
+
+		case elf.shf_ALLOC + elf.shf_EXECINSTR:
+			sb.setType(sym.stext)
+		}
+
+		if sect.name == ".got" || sect.name == ".toc" {
+			sb.setType(sym.selfgot)
+		}
+		if sect.type_ == elf.sht_PROGBITS {
+			sb.setData(sect.base[:sect.size])
+			sb.setExternal(true)
+		}
+
+		sb.setSize(i64(sect.size))
+		sb.setAlign(i32(sect.align))
+		sb.setReadOnly(sect.readOnlyMem)
+
+		sect.sym = sb.sym()
+	}
+
+	// enter sub-symbols into symbol table.
+	// symbol 0 is the null symbol.
+	val symbols = make([]loader.Sym, elfobj.nsymtab)
+
+	for var i = 1; i < elfobj.nsymtab; i++ {
+		var elfsym ElfSym
+		if val err = readelfsym(l, arch, elfobj, i, &elfsym, 1, localSymVersion); err != nil {
+			return errorf("%s: malformed elf file: %v", pn, err)
+		}
+		symbols[i] = elfsym.sym
+		if elfsym.type_ != elf.stt_FUNC && elfsym.type_ != elf.stt_OBJECT && elfsym.type_ != elf.stt_NOTYPE && elfsym.type_ != elf.stt_COMMON {
+			continue
+		}
+		if elfsym.shndx == elf.shn_COMMON || elfsym.type_ == elf.stt_COMMON {
+			val sb = l.makeSymbolUpdater(elfsym.sym)
+			if u64(sb.size()) < elfsym.size {
+				sb.setSize(i64(elfsym.size))
+			}
+			if sb.Type() == 0 || sb.Type() == sym.sxref {
+				sb.setType(sym.snoptrbss)
+			}
+			continue
+		}
+
+		if uint(elfsym.shndx) >= elfobj.nsect || elfsym.shndx == 0 {
+			continue
+		}
+
+		// even when we pass needSym == 1 to readelfsym, it might still return nil to skip some unwanted symbols
+		if elfsym.sym == 0 {
+			continue
+		}
+		sect = &elfobj.sect[elfsym.shndx]
+		if sect.sym == 0 {
+			if elfsym.type_ == 0 {
+				if strings.hasPrefix(sect.name, ".debug_") && elfsym.name == "" {
+					// clang on arm and riscv64.
+					// This reportedly happens with clang 3.7 on ARM.
+					// See issue 13139.
+					continue
+				}
+				if strings.hasPrefix(elfsym.name, ".Ldebug_") || elfsym.name == ".L0 " {
+					// gcc on riscv64.
+					continue
+				}
+				if elfsym.name == ".Lline_table_start0" {
+					// clang on riscv64.
+					continue
+				}
+
+				if strings.hasPrefix(elfsym.name, "$d") && sect.name == ".debug_frame" {
+					// "$d" is a marker, not a real symbol.
+					// This happens with gcc on ARM64.
+					// See https://sourceware.org/bugzilla/show_bug.cgi?id=21809
+					continue
+				}
+
+				if arch.family == sys.riscv64 &&
+					(strings.hasPrefix(elfsym.name, "$d") || strings.hasPrefix(elfsym.name, "$x")) {
+					// Ignore RISC-V mapping symbols, which
+					// are similar to ARM64's case.
+					// See issue 73591.
+					continue
+				}
+
+				if arch.family == sys.loong64 && (strings.hasPrefix(elfsym.name, ".L") || elfsym.name == "L0\001") {
+					// Symbols generated by the relax feature of gcc and binutils on loong64.
+					continue
+				}
+
+				if strings.hasPrefix(elfsym.name, "wm4.") || strings.hasPrefix(elfsym.name, "wm8.") {
+					// Symbols generated by GCC as
+					// group symbols to eliminate
+					// duplicate debug info for
+					// preprocessor symbols.
+					continue
+				}
+			}
+
+			if strings.hasPrefix(elfsym.name, ".Linfo_string") {
+				// clang does this
+				continue
+			}
+
+			if strings.hasPrefix(elfsym.name, ".LASF") || strings.hasPrefix(elfsym.name, ".LLRL") || strings.hasPrefix(elfsym.name, ".LLST") || strings.hasPrefix(elfsym.name, ".LVUS") {
+				// gcc on s390x and riscv64 does this.
+				continue
+			}
+
+			return errorf("%v: sym#%d (%q): unrecognized symbol in section %d (%q) (type %d)", elfsym.sym, i, elfsym.name, elfsym.shndx, sect.name, elfsym.type_)
+		}
+
+		val s = elfsym.sym
+		if l.outerSym(s) != 0 {
+			if l.attrDuplicateOK(s) {
+				continue
+			}
+			return errorf("duplicate symbol reference: %s in both %s and %s",
+				l.symName(s), l.symName(l.outerSym(s)), l.symName(sect.sym))
+		}
+
+		val sectsb = l.makeSymbolUpdater(sect.sym)
+		val sb = l.makeSymbolUpdater(s)
+
+		sb.setType(sectsb.Type())
+		sectsb.addInteriorSym(s)
+		if !l.attrCgoExportDynamic(s) {
+			sb.setDynimplib("") // satisfy dynimport
+		}
+		sb.setValue(i64(elfsym.value))
+		sb.setSize(i64(elfsym.size))
+		if sectsb.Type().isText() {
+			if l.attrExternal(s) && !l.attrDuplicateOK(s) {
+				return errorf("%s: duplicate symbol definition", sb.name())
+			}
+			l.setAttrExternal(s, true)
+		}
+
+		if elf.Machine(elfobj.machine) == elf.em_PPC64 {
+			val flag = int(elfsym.other) >> 5
+			switch flag {
+			case 0:
+				// No local entry. R2 is preserved.
+			case 1:
+				// This is kind of a hack, but pass the hint about this symbol's
+				// usage of R2 (R2 is a caller-save register not a TOC pointer, and
+				// this function does not have a distinct local entry) by setting
+				// its SymLocalentry to 1.
+				l.setSymLocalentry(s, 1)
+			case 7:
+				return errorf("%s: invalid sym.other 0x%x", sb.name(), elfsym.other)
+			default:
+				// Convert the word sized offset into bytes.
+				l.setSymLocalentry(s, 4<<uint(flag-2))
+			}
+		}
+	}
+
+	// Sort outer lists by address, adding to textp.
+	// This keeps textp in increasing address order.
+	for var i = uint(0); i < elfobj.nsect; i++ {
+		val s = elfobj.sect[i].sym
+		if s == 0 {
+			continue
+		}
+		val sb = l.makeSymbolUpdater(s)
+		if l.subSym(s) != 0 {
+			sb.sortSub()
+		}
+		if sb.Type().isText() {
+			if l.attrOnList(s) {
+				return errorf("symbol %s listed multiple times",
+					l.symName(s))
+			}
+			l.setAttrOnList(s, true)
+			textp = append(textp, s)
+			for var ss = l.subSym(s); ss != 0; ss = l.subSym(ss) {
+				if arch.family == sys.loong64 && (strings.hasPrefix(l.symName(ss), ".L") || l.symName(ss) == "L0\001") {
+					// Symbols generated by the relax feature of gcc and binutils on loong64.
+					// We ignore them here because there are too many symbols of this type,
+					// resulting in insufficient space in findfunctable.
+					continue
+				}
+				if l.attrOnList(ss) {
+					return errorf("symbol %s listed multiple times",
+						l.symName(ss))
+				}
+				l.setAttrOnList(ss, true)
+				textp = append(textp, ss)
+			}
+		}
+	}
+
+	// load relocations
+	for var i = uint(0); i < elfobj.nsect; i++ {
+		val rsect = &elfobj.sect[i]
+		if rsect.type_ != elf.sht_RELA && rsect.type_ != elf.sht_REL {
+			continue
+		}
+		if rsect.info >= u32(elfobj.nsect) || elfobj.sect[rsect.info].base == nil {
+			continue
+		}
+		sect = &elfobj.sect[rsect.info]
+		if val err = elfmap(elfobj, rsect); err != nil {
+			return errorf("malformed elf file: %v", err)
+		}
+		var rela = 0
+		if rsect.type_ == elf.sht_RELA {
+			rela = 1
+		}
+		var n = int(rsect.size / u64(4+4*is64) / u64(2+rela))
+		var p = rsect.base
+		val sb = l.makeSymbolUpdater(sect.sym)
+		for var j = 0; j < n; j++ {
+			var add u64
+			var symIdx int
+			var relocType u64
+			var rOff i32
+			var rAdd i64
+			var rSym loader.Sym
+
+			if is64 != 0 {
+				// 64-bit rel/rela
+				rOff = i32(e.uint64(p))
+
+				p = p[8:]
+				switch arch.family {
+				case sys.mips64:
+					// https://www.linux-mips.org/pub/linux/mips/doc/ABI/elf64-2.4.pdf
+					// The doc shows it's different with general Linux ELF
+					symIdx = int(e.uint32(p))
+					relocType = u64(p[7])
+				default:
+					val info = e.uint64(p)
+					relocType = info & 0xffffffff
+					symIdx = int(info >> 32)
+				}
+				p = p[8:]
+				if rela != 0 {
+					add = e.uint64(p)
+					p = p[8:]
+				}
+			} else {
+				// 32-bit rel/rela
+				rOff = i32(e.uint32(p))
+
+				p = p[4:]
+				val info = e.uint32(p)
+				relocType = u64(info & 0xff)
+				symIdx = int(info >> 8)
+				p = p[4:]
+				if rela != 0 {
+					add = u64(e.uint32(p))
+					p = p[4:]
+				}
+			}
+
+			if relocType == 0 { // skip R_*_NONE relocation
+				j--
+				n--
+				continue
+			}
+
+			if symIdx == 0 { // absolute relocation, don't bother reading the null symbol
+				rSym = 0
+			} else {
+				var elfsym ElfSym
+				if val err = readelfsym(l, arch, elfobj, symIdx, &elfsym, 0, 0); err != nil {
+					return errorf("malformed elf file: %v", err)
+				}
+				elfsym.sym = symbols[symIdx]
+				if elfsym.sym == 0 {
+					return errorf("malformed elf file: %s#%d: reloc of invalid sym #%d %s shndx=%d type=%d", l.symName(sect.sym), j, symIdx, elfsym.name, elfsym.shndx, elfsym.type_)
+				}
+
+				rSym = elfsym.sym
+			}
+
+			val rType = objabi.elfRelocOffset + objabi.RelocType(relocType)
+			val rSize, addendSize, err = relSize(arch, pn, u32(relocType))
+			if err != nil {
+				return nil, 0, err
+			}
+			if rela != 0 {
+				rAdd = i64(add)
+			} else {
+				// load addend from image
+				if rSize == 4 {
+					rAdd = i64(e.uint32(sect.base[rOff:]))
+				} else if rSize == 8 {
+					rAdd = i64(e.uint64(sect.base[rOff:]))
+				} else {
+					return errorf("invalid rela size %d", rSize)
+				}
+			}
+
+			if addendSize == 2 {
+				rAdd = i64(i16(rAdd))
+			}
+			if addendSize == 4 {
+				rAdd = i64(i32(rAdd))
+			}
+
+			val r, _ = sb.addRel(rType)
+			r.setOff(rOff)
+			r.setSiz(rSize)
+			r.setSym(rSym)
+			r.setAdd(rAdd)
+		}
+
+		sb.sortRelocs() // just in case
+	}
+
+	return textp, ehdrFlags, nil
+}
+
+fn section(elfobj *ElfObj, name string) *ElfSect {
+	for var i = 0; uint(i) < elfobj.nsect; i++ {
+		if elfobj.sect[i].name != "" && name != "" && elfobj.sect[i].name == name {
+			return &elfobj.sect[i]
+		}
+	}
+	return nil
+}
+
+fn elfmap(elfobj *ElfObj, sect *ElfSect) (err error) {
+	if sect.base != nil {
+		return nil
+	}
+
+	if sect.off+sect.size > u64(elfobj.length) {
+		err = fmt.errorf("elf section past end of file")
+		return err
+	}
+
+	elfobj.f.mustSeek(i64(u64(elfobj.base)+sect.off), 0)
+	sect.base, sect.readOnlyMem, err = elfobj.f.slice(sect.size)
+	if err != nil {
+		return fmt.errorf("short read: %v", err)
+	}
+
+	return nil
+}
+
+fn readelfsym(l *loader.Loader, arch *sys.Arch, elfobj *ElfObj, i int, elfsym *ElfSym, needSym int, localSymVersion int) (err error) {
+	if i >= elfobj.nsymtab || i < 0 {
+		err = fmt.errorf("invalid elf symbol index")
+		return err
+	}
+
+	if i == 0 {
+		return fmt.errorf("readym: read null symbol!")
+	}
+
+	if elfobj.is64 != 0 {
+		val b = &elf.Sym64()
+		binary.read(bytes.newReader(elfobj.symtab.base[i*elf.sym64Size:(i+1)*elf.sym64Size]), elfobj.e, b)
+		elfsym.name = cstring(elfobj.symstr.base[b.name:])
+		elfsym.value = b.value
+		elfsym.size = b.size
+		elfsym.shndx = elf.SectionIndex(b.shndx)
+		elfsym.bind = elf.st_BIND(b.info)
+		elfsym.type_ = elf.st_TYPE(b.info)
+		elfsym.other = b.other
+	} else {
+		val b = &elf.Sym32()
+		binary.read(bytes.newReader(elfobj.symtab.base[i*elf.sym32Size:(i+1)*elf.sym32Size]), elfobj.e, b)
+		elfsym.name = cstring(elfobj.symstr.base[b.name:])
+		elfsym.value = u64(b.value)
+		elfsym.size = u64(b.size)
+		elfsym.shndx = elf.SectionIndex(b.shndx)
+		elfsym.bind = elf.st_BIND(b.info)
+		elfsym.type_ = elf.st_TYPE(b.info)
+		elfsym.other = b.other
+	}
+
+	var s loader.Sym
+
+	if elfsym.name == "_GLOBAL_OFFSET_TABLE_" {
+		elfsym.name = ".got"
+	}
+	if elfsym.name == ".TOC." {
+		// Magic symbol on ppc64.  Will be set to this object
+		// file's .got+0x8000.
+		elfsym.bind = elf.stb_LOCAL
+	}
+
+	switch elfsym.type_ {
+	case elf.stt_SECTION:
+		s = elfobj.sect[elfsym.shndx].sym
+
+	case elf.stt_OBJECT, elf.stt_FUNC, elf.stt_NOTYPE, elf.stt_COMMON:
+		switch elfsym.bind {
+		case elf.stb_GLOBAL:
+			if needSym != 0 {
+				s = l.lookupOrCreateCgoExport(elfsym.name, 0)
+
+				// for global scoped hidden symbols we should insert it into
+				// symbol hash table, but mark them as hidden.
+				// __i686.get_pc_thunk.bx is allowed to be duplicated, to
+				// workaround that we set dupok.
+				// TODO(minux): correctly handle __i686.get_pc_thunk.bx without
+				// set dupok generally. See https://golang.org/cl/5823055
+				// comment #5 for details.
+				if s != 0 && elfsym.other == 2 {
+					if !l.isExternal(s) {
+						l.makeSymbolUpdater(s)
+					}
+					l.setAttrDuplicateOK(s, true)
+					l.setAttrVisibilityHidden(s, true)
+				}
+			}
+
+		case elf.stb_LOCAL:
+			if (arch.family == sys.arm || arch.family == sys.arm64) && (strings.hasPrefix(elfsym.name, "$a") || strings.hasPrefix(elfsym.name, "$d") || strings.hasPrefix(elfsym.name, "$x")) {
+				// binutils for arm and arm64 generate these mapping
+				// symbols, ignore these
+				break
+			}
+
+			if elfsym.name == ".TOC." {
+				// We need to be able to look this up,
+				// so put it in the hash table.
+				if needSym != 0 {
+					s = l.lookupOrCreateCgoExport(elfsym.name, localSymVersion)
+					l.setAttrVisibilityHidden(s, true)
+				}
+				break
+			}
+
+			if needSym != 0 {
+				// local names and hidden global names are unique
+				// and should only be referenced by their index, not name, so we
+				// don't bother to add them into the hash table
+				// FIXME: pass empty string here for name? This would
+				// reduce mem use, but also (possibly) make it harder
+				// to debug problems.
+				s = l.createStaticSym(elfsym.name)
+				l.setAttrVisibilityHidden(s, true)
+			}
+
+		case elf.stb_WEAK:
+			if needSym != 0 {
+				s = l.lookupOrCreateCgoExport(elfsym.name, 0)
+				if elfsym.other == 2 {
+					l.setAttrVisibilityHidden(s, true)
+				}
+
+				// Allow weak symbols to be duplicated when already defined.
+				if l.outerSym(s) != 0 {
+					l.setAttrDuplicateOK(s, true)
+				}
+			}
+
+		default:
+			err = fmt.errorf("%s: invalid symbol binding %d", elfsym.name, elfsym.bind)
+			return err
+		}
+	}
+
+	if s != 0 && l.symType(s) == 0 && elfsym.type_ != elf.stt_SECTION {
+		val sb = l.makeSymbolUpdater(s)
+		sb.setType(sym.sxref)
+	}
+	elfsym.sym = s
+
+	return nil
+}
+
+// Return the size of the relocated field, and the size of the addend as the first
+// and second values. Note, the addend may be larger than the relocation field in
+// some cases when a relocated value is split across multiple relocations.
+fn relSize(arch *sys.Arch, pn string, elftype u32) (u8, u8, error) {
+	// TODO(mdempsky): Replace this with a struct-valued switch statement
+	// once golang.org/issue/15164 is fixed or found to not impair cmd/link
+	// performance.
+
+	val AMD64 = u32(sys.amd64)
+	val ARM = u32(sys.arm)
+	val ARM64 = u32(sys.arm64)
+	val I386 = u32(sys.i386)
+	val LOONG64 = u32(sys.loong64)
+	val MIPS = u32(sys.mips)
+	val MIPS64 = u32(sys.mips64)
+	val PPC64 = u32(sys.ppc64)
+	val RISCV64 = u32(sys.riscv64)
+	val S390X = u32(sys.s390X)
+
+	switch u32(arch.family) | elftype<<16 {
+	default:
+		return 0, 0, fmt.errorf("%s: unknown relocation type %d; compiled without -fpic?", pn, elftype)
+
+	case MIPS | u32(elf.r_MIPS_HI16)<<16,
+		MIPS | u32(elf.r_MIPS_LO16)<<16,
+		MIPS | u32(elf.r_MIPS_GOT16)<<16,
+		MIPS | u32(elf.r_MIPS_GOT_HI16)<<16,
+		MIPS | u32(elf.r_MIPS_GOT_LO16)<<16,
+		MIPS | u32(elf.r_MIPS_GPREL16)<<16,
+		MIPS | u32(elf.r_MIPS_GOT_PAGE)<<16,
+		MIPS | u32(elf.r_MIPS_JALR)<<16,
+		MIPS | u32(elf.r_MIPS_GOT_OFST)<<16,
+		MIPS64 | u32(elf.r_MIPS_HI16)<<16,
+		MIPS64 | u32(elf.r_MIPS_LO16)<<16,
+		MIPS64 | u32(elf.r_MIPS_GOT16)<<16,
+		MIPS64 | u32(elf.r_MIPS_GOT_HI16)<<16,
+		MIPS64 | u32(elf.r_MIPS_GOT_LO16)<<16,
+		MIPS64 | u32(elf.r_MIPS_GPREL16)<<16,
+		MIPS64 | u32(elf.r_MIPS_GOT_PAGE)<<16,
+		MIPS64 | u32(elf.r_MIPS_JALR)<<16,
+		MIPS64 | u32(elf.r_MIPS_GOT_OFST)<<16,
+		MIPS64 | u32(elf.r_MIPS_CALL16)<<16,
+		MIPS64 | u32(elf.r_MIPS_GPREL32)<<16,
+		MIPS64 | u32(elf.r_MIPS_64)<<16,
+		MIPS64 | u32(elf.r_MIPS_GOT_DISP)<<16,
+		MIPS64 | u32(elf.r_MIPS_PC32)<<16:
+		return 4, 4, nil
+
+	// These are informational annotations to assist linker optimizations.
+	case LOONG64 | u32(elf.r_LARCH_ALIGN)<<16,
+		LOONG64 | u32(elf.r_LARCH_RELAX)<<16:
+		return 0, 0, nil
+
+	case LOONG64 | u32(elf.r_LARCH_ADD8)<<16,
+		LOONG64 | u32(elf.r_LARCH_ADD6)<<16,
+		LOONG64 | u32(elf.r_LARCH_SUB6)<<16,
+		LOONG64 | u32(elf.r_LARCH_SUB8)<<16:
+		return 1, 1, nil
+
+	case LOONG64 | u32(elf.r_LARCH_ADD16)<<16,
+		LOONG64 | u32(elf.r_LARCH_SUB16)<<16:
+		return 2, 2, nil
+
+	case LOONG64 | u32(elf.r_LARCH_MARK_LA)<<16,
+		LOONG64 | u32(elf.r_LARCH_MARK_PCREL)<<16,
+		LOONG64 | u32(elf.r_LARCH_ADD24)<<16,
+		LOONG64 | u32(elf.r_LARCH_ADD32)<<16,
+		LOONG64 | u32(elf.r_LARCH_SUB24)<<16,
+		LOONG64 | u32(elf.r_LARCH_SUB32)<<16,
+		LOONG64 | u32(elf.r_LARCH_B16)<<16,
+		LOONG64 | u32(elf.r_LARCH_B21)<<16,
+		LOONG64 | u32(elf.r_LARCH_B26)<<16,
+		LOONG64 | u32(elf.r_LARCH_PCALA_HI20)<<16,
+		LOONG64 | u32(elf.r_LARCH_PCALA_LO12)<<16,
+		LOONG64 | u32(elf.r_LARCH_PCALA64_HI12)<<16,
+		LOONG64 | u32(elf.r_LARCH_PCALA64_LO20)<<16,
+		LOONG64 | u32(elf.r_LARCH_GOT_PC_HI20)<<16,
+		LOONG64 | u32(elf.r_LARCH_GOT_PC_LO12)<<16,
+		LOONG64 | u32(elf.r_LARCH_GOT64_PC_LO20)<<16,
+		LOONG64 | u32(elf.r_LARCH_GOT64_PC_HI12)<<16,
+		LOONG64 | u32(elf.r_LARCH_32_PCREL)<<16,
+		LOONG64 | u32(elf.r_LARCH_PCREL20_S2)<<16:
+		return 4, 4, nil
+
+	case LOONG64 | u32(elf.r_LARCH_64)<<16,
+		LOONG64 | u32(elf.r_LARCH_ADD64)<<16,
+		LOONG64 | u32(elf.r_LARCH_SUB64)<<16,
+		LOONG64 | u32(elf.r_LARCH_64_PCREL)<<16,
+		LOONG64 | u32(elf.r_LARCH_CALL36)<<16:
+		return 8, 8, nil
+
+	case S390X | u32(elf.r_390_8)<<16:
+		return 1, 1, nil
+
+	case PPC64 | u32(elf.r_PPC64_TOC16)<<16,
+		S390X | u32(elf.r_390_16)<<16,
+		S390X | u32(elf.r_390_GOT16)<<16,
+		S390X | u32(elf.r_390_PC16)<<16,
+		S390X | u32(elf.r_390_PC16DBL)<<16,
+		S390X | u32(elf.r_390_PLT16DBL)<<16:
+		return 2, 2, nil
+
+	case ARM | u32(elf.r_ARM_ABS32)<<16,
+		ARM | u32(elf.r_ARM_GOT32)<<16,
+		ARM | u32(elf.r_ARM_PLT32)<<16,
+		ARM | u32(elf.r_ARM_GOTOFF)<<16,
+		ARM | u32(elf.r_ARM_GOTPC)<<16,
+		ARM | u32(elf.r_ARM_THM_PC22)<<16,
+		ARM | u32(elf.r_ARM_REL32)<<16,
+		ARM | u32(elf.r_ARM_CALL)<<16,
+		ARM | u32(elf.r_ARM_V4BX)<<16,
+		ARM | u32(elf.r_ARM_GOT_PREL)<<16,
+		ARM | u32(elf.r_ARM_PC24)<<16,
+		ARM | u32(elf.r_ARM_JUMP24)<<16,
+		ARM64 | u32(elf.r_AARCH64_CALL26)<<16,
+		ARM64 | u32(elf.r_AARCH64_ADR_GOT_PAGE)<<16,
+		ARM64 | u32(elf.r_AARCH64_LD64_GOT_LO12_NC)<<16,
+		ARM64 | u32(elf.r_AARCH64_ADR_PREL_PG_HI21)<<16,
+		ARM64 | u32(elf.r_AARCH64_ADD_ABS_LO12_NC)<<16,
+		ARM64 | u32(elf.r_AARCH64_LDST8_ABS_LO12_NC)<<16,
+		ARM64 | u32(elf.r_AARCH64_LDST16_ABS_LO12_NC)<<16,
+		ARM64 | u32(elf.r_AARCH64_LDST32_ABS_LO12_NC)<<16,
+		ARM64 | u32(elf.r_AARCH64_LDST64_ABS_LO12_NC)<<16,
+		ARM64 | u32(elf.r_AARCH64_LDST128_ABS_LO12_NC)<<16,
+		ARM64 | u32(elf.r_AARCH64_PREL32)<<16,
+		ARM64 | u32(elf.r_AARCH64_JUMP26)<<16,
+		AMD64 | u32(elf.r_X86_64_PC32)<<16,
+		AMD64 | u32(elf.r_X86_64_PLT32)<<16,
+		AMD64 | u32(elf.r_X86_64_GOTPCREL)<<16,
+		AMD64 | u32(elf.r_X86_64_GOTPCRELX)<<16,
+		AMD64 | u32(elf.r_X86_64_REX_GOTPCRELX)<<16,
+		I386 | u32(elf.r_386_32)<<16,
+		I386 | u32(elf.r_386_PC32)<<16,
+		I386 | u32(elf.r_386_GOT32)<<16,
+		I386 | u32(elf.r_386_PLT32)<<16,
+		I386 | u32(elf.r_386_GOTOFF)<<16,
+		I386 | u32(elf.r_386_GOTPC)<<16,
+		I386 | u32(elf.r_386_GOT32X)<<16,
+		PPC64 | u32(elf.r_PPC64_REL24)<<16,
+		PPC64 | u32(elf.r_PPC64_REL24_NOTOC)<<16,
+		PPC64 | u32(elf.r_PPC64_REL24_P9NOTOC)<<16,
+		PPC64 | u32(elf.r_PPC_REL32)<<16,
+		S390X | u32(elf.r_390_32)<<16,
+		S390X | u32(elf.r_390_PC32)<<16,
+		S390X | u32(elf.r_390_GOT32)<<16,
+		S390X | u32(elf.r_390_PLT32)<<16,
+		S390X | u32(elf.r_390_PC32DBL)<<16,
+		S390X | u32(elf.r_390_PLT32DBL)<<16,
+		S390X | u32(elf.r_390_GOTPCDBL)<<16,
+		S390X | u32(elf.r_390_GOTENT)<<16:
+		return 4, 4, nil
+
+	case AMD64 | u32(elf.r_X86_64_64)<<16,
+		AMD64 | u32(elf.r_X86_64_PC64)<<16,
+		ARM64 | u32(elf.r_AARCH64_ABS64)<<16,
+		ARM64 | u32(elf.r_AARCH64_PREL64)<<16,
+		PPC64 | u32(elf.r_PPC64_ADDR64)<<16,
+		PPC64 | u32(elf.r_PPC64_PCREL34)<<16,
+		PPC64 | u32(elf.r_PPC64_GOT_PCREL34)<<16,
+		PPC64 | u32(elf.r_PPC64_PLT_PCREL34_NOTOC)<<16,
+		S390X | u32(elf.r_390_GLOB_DAT)<<16,
+		S390X | u32(elf.r_390_RELATIVE)<<16,
+		S390X | u32(elf.r_390_GOTOFF)<<16,
+		S390X | u32(elf.r_390_GOTPC)<<16,
+		S390X | u32(elf.r_390_64)<<16,
+		S390X | u32(elf.r_390_PC64)<<16,
+		S390X | u32(elf.r_390_GOT64)<<16,
+		S390X | u32(elf.r_390_PLT64)<<16:
+		return 8, 8, nil
+
+	case RISCV64 | u32(elf.r_RISCV_SET6)<<16,
+		RISCV64 | u32(elf.r_RISCV_SUB6)<<16,
+		RISCV64 | u32(elf.r_RISCV_SET8)<<16,
+		RISCV64 | u32(elf.r_RISCV_SUB8)<<16:
+		return 1, 1, nil
+
+	case RISCV64 | u32(elf.r_RISCV_RVC_BRANCH)<<16,
+		RISCV64 | u32(elf.r_RISCV_RVC_JUMP)<<16,
+		RISCV64 | u32(elf.r_RISCV_SET16)<<16,
+		RISCV64 | u32(elf.r_RISCV_SUB16)<<16:
+		return 2, 2, nil
+
+	case RISCV64 | u32(elf.r_RISCV_32)<<16,
+		RISCV64 | u32(elf.r_RISCV_BRANCH)<<16,
+		RISCV64 | u32(elf.r_RISCV_HI20)<<16,
+		RISCV64 | u32(elf.r_RISCV_LO12_I)<<16,
+		RISCV64 | u32(elf.r_RISCV_LO12_S)<<16,
+		RISCV64 | u32(elf.r_RISCV_GOT_HI20)<<16,
+		RISCV64 | u32(elf.r_RISCV_PCREL_HI20)<<16,
+		RISCV64 | u32(elf.r_RISCV_PCREL_LO12_I)<<16,
+		RISCV64 | u32(elf.r_RISCV_PCREL_LO12_S)<<16,
+		RISCV64 | u32(elf.r_RISCV_ADD32)<<16,
+		RISCV64 | u32(elf.r_RISCV_SET32)<<16,
+		RISCV64 | u32(elf.r_RISCV_SUB32)<<16,
+		RISCV64 | u32(elf.r_RISCV_32_PCREL)<<16,
+		RISCV64 | u32(elf.r_RISCV_JAL)<<16,
+		RISCV64 | u32(elf.r_RISCV_RELAX)<<16:
+		return 4, 4, nil
+
+	case RISCV64 | u32(elf.r_RISCV_64)<<16,
+		RISCV64 | u32(elf.r_RISCV_CALL)<<16,
+		RISCV64 | u32(elf.r_RISCV_CALL_PLT)<<16:
+		return 8, 8, nil
+
+	case PPC64 | u32(elf.r_PPC64_TOC16_LO)<<16,
+		PPC64 | u32(elf.r_PPC64_TOC16_HI)<<16,
+		PPC64 | u32(elf.r_PPC64_TOC16_HA)<<16,
+		PPC64 | u32(elf.r_PPC64_TOC16_DS)<<16,
+		PPC64 | u32(elf.r_PPC64_TOC16_LO_DS)<<16,
+		PPC64 | u32(elf.r_PPC64_REL16_LO)<<16,
+		PPC64 | u32(elf.r_PPC64_REL16_HI)<<16,
+		PPC64 | u32(elf.r_PPC64_REL16_HA)<<16,
+		PPC64 | u32(elf.r_PPC64_PLT16_HA)<<16,
+		PPC64 | u32(elf.r_PPC64_PLT16_LO_DS)<<16:
+		return 2, 4, nil
+
+	// PPC64 inline PLT sequence hint relocations (-fno-plt)
+	// These are informational annotations to assist linker optimizations.
+	case PPC64 | u32(elf.r_PPC64_PLTSEQ)<<16,
+		PPC64 | u32(elf.r_PPC64_PLTCALL)<<16,
+		PPC64 | u32(elf.r_PPC64_PLTCALL_NOTOC)<<16,
+		PPC64 | u32(elf.r_PPC64_PLTSEQ_NOTOC)<<16:
+		return 0, 0, nil
+
+	}
+}
+
+fn cstring(x []byte) string {
+	var x_ = x
+	val i = bytes.indexByte(x_, '\x00')
+	if i >= 0 {
+		x_ = x_[:i]
+	}
+	return string(x_)
+}

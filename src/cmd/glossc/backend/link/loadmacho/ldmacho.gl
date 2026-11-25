@@ -1,0 +1,816 @@
+// Copyright 2017 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package loadmacho implements a Mach-O file reader.
+package loadmacho
+
+import (
+	"bytes"
+	"cmd/glossc/internal/bio"
+	"cmd/glossc/internal/objabi"
+	"cmd/glossc/internal/sys"
+	"cmd/glossc/backend/link/loader"
+	"cmd/glossc/backend/link/sym"
+	"encoding/binary"
+	"fmt"
+)
+
+/*
+Derived from Plan 9 from User Space's src/libmach/elf.h, elf.c
+https://github.com/9fans/plan9port/tree/master/src/libmach/
+
+	Copyright © 2004 Russ Cox.
+	Portions Copyright © 2008-2010 Google Inc.
+	Portions Copyright © 2010 The Go Authors.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+*/
+
+// TODO(crawshaw): de-duplicate these symbols with cmd/link/internal/ld
+pub const (
+	MACHO_X86_64_RELOC_UNSIGNED = 0
+	MACHO_X86_64_RELOC_SIGNED   = 1
+	MACHO_ARM64_RELOC_ADDEND    = 10
+)
+
+struct LdMachoObj {
+	f          *bio.Reader
+	base       i64 // off in f where Mach-O begins
+	length     i64 // length of Mach-O
+	is64       bool
+	name       string
+	e          binary.ByteOrder
+	cputype    uint
+	subcputype uint
+	filetype   u32
+	flags      u32
+	cmd        []LdMachoCmd
+	ncmd       uint
+}
+
+struct LdMachoCmd {
+	type_ int
+	off   u32
+	size  u32
+	seg   LdMachoSeg
+	sym   LdMachoSymtab
+	dsym  LdMachoDysymtab
+}
+
+struct LdMachoSeg {
+	name     string
+	vmaddr   u64
+	vmsize   u64
+	fileoff  u32
+	filesz   u32
+	maxprot  u32
+	initprot u32
+	nsect    u32
+	flags    u32
+	sect     []LdMachoSect
+}
+
+struct LdMachoSect {
+	name    string
+	segname string
+	addr    u64
+	size    u64
+	off     u32
+	align   u32
+	reloff  u32
+	nreloc  u32
+	flags   u32
+	res1    u32
+	res2    u32
+	sym     loader.Sym
+	rel     []LdMachoRel
+}
+
+struct LdMachoRel {
+	addr      u32
+	symnum    u32
+	pcrel     u8
+	length    u8
+	extrn     u8
+	type_     u8
+	scattered u8
+	value     u32
+}
+
+struct LdMachoSymtab {
+	symoff  u32
+	nsym    u32
+	stroff  u32
+	strsize u32
+	str     []byte
+	sym     []LdMachoSym
+}
+
+struct LdMachoSym {
+	name    string
+	type_   u8
+	sectnum u8
+	desc    u16
+	kind    i8
+	value   u64
+	sym     loader.Sym
+}
+
+struct LdMachoDysymtab {
+	ilocalsym      u32
+	nlocalsym      u32
+	iextdefsym     u32
+	nextdefsym     u32
+	iundefsym      u32
+	nundefsym      u32
+	tocoff         u32
+	ntoc           u32
+	modtaboff      u32
+	nmodtab        u32
+	extrefsymoff   u32
+	nextrefsyms    u32
+	indirectsymoff u32
+	nindirectsyms  u32
+	extreloff      u32
+	nextrel        u32
+	locreloff      u32
+	nlocrel        u32
+	indir          []u32
+}
+
+// ldMachoSym.type_
+pub const (
+	n_EXT  = 0x01
+	n_TYPE = 0x1e
+	n_STAB = 0xe0
+)
+
+// ldMachoSym.desc
+pub const (
+	n_WEAK_REF = 0x40
+	n_WEAK_DEF = 0x80
+)
+
+pub const (
+	ldMachoCpuVax         = 1
+	ldMachoCpu68000       = 6
+	ldMachoCpu386         = 7
+	ldMachoCpuAmd64       = 1<<24 | 7
+	ldMachoCpuMips        = 8
+	ldMachoCpu98000       = 10
+	ldMachoCpuHppa        = 11
+	ldMachoCpuArm         = 12
+	ldMachoCpuArm64       = 1<<24 | 12
+	ldMachoCpu88000       = 13
+	ldMachoCpuSparc       = 14
+	ldMachoCpu860         = 15
+	ldMachoCpuAlpha       = 16
+	ldMachoCpuPower       = 18
+	ldMachoCmdSegment     = 1
+	ldMachoCmdSymtab      = 2
+	ldMachoCmdSymseg      = 3
+	ldMachoCmdThread      = 4
+	ldMachoCmdDysymtab    = 11
+	ldMachoCmdSegment64   = 25
+	ldMachoFileObject     = 1
+	ldMachoFileExecutable = 2
+	ldMachoFileFvmlib     = 3
+	ldMachoFileCore       = 4
+	ldMachoFilePreload    = 5
+)
+
+fn unpackcmd(p []byte, m *LdMachoObj, c *LdMachoCmd, type_ uint, sz uint) int {
+	var p_ = p
+	val e4 = m.e.uint32
+	val e8 = m.e.uint64
+
+	c.type_ = int(type_)
+	c.size = u32(sz)
+	switch type_ {
+	default:
+		return -1
+
+	case ldMachoCmdSegment:
+		if sz < 56 {
+			return -1
+		}
+		c.seg.name = cstring(p_[8:24])
+		c.seg.vmaddr = u64(e4(p_[24:]))
+		c.seg.vmsize = u64(e4(p_[28:]))
+		c.seg.fileoff = e4(p_[32:])
+		c.seg.filesz = e4(p_[36:])
+		c.seg.maxprot = e4(p_[40:])
+		c.seg.initprot = e4(p_[44:])
+		c.seg.nsect = e4(p_[48:])
+		c.seg.flags = e4(p_[52:])
+		c.seg.sect = make([]LdMachoSect, c.seg.nsect)
+		if u32(sz) < 56+c.seg.nsect*68 {
+			return -1
+		}
+		p_ = p_[56:]
+		var s *LdMachoSect
+		for var i = 0; u32(i) < c.seg.nsect; i++ {
+			s = &c.seg.sect[i]
+			s.name = cstring(p_[0:16])
+			s.segname = cstring(p_[16:32])
+			s.addr = u64(e4(p_[32:]))
+			s.size = u64(e4(p_[36:]))
+			s.off = e4(p_[40:])
+			s.align = e4(p_[44:])
+			s.reloff = e4(p_[48:])
+			s.nreloc = e4(p_[52:])
+			s.flags = e4(p_[56:])
+			s.res1 = e4(p_[60:])
+			s.res2 = e4(p_[64:])
+			p_ = p_[68:]
+		}
+
+	case ldMachoCmdSegment64:
+		if sz < 72 {
+			return -1
+		}
+		c.seg.name = cstring(p_[8:24])
+		c.seg.vmaddr = e8(p_[24:])
+		c.seg.vmsize = e8(p_[32:])
+		c.seg.fileoff = u32(e8(p_[40:]))
+		c.seg.filesz = u32(e8(p_[48:]))
+		c.seg.maxprot = e4(p_[56:])
+		c.seg.initprot = e4(p_[60:])
+		c.seg.nsect = e4(p_[64:])
+		c.seg.flags = e4(p_[68:])
+		c.seg.sect = make([]LdMachoSect, c.seg.nsect)
+		if u32(sz) < 72+c.seg.nsect*80 {
+			return -1
+		}
+		p_ = p_[72:]
+		var s *LdMachoSect
+		for var i = 0; u32(i) < c.seg.nsect; i++ {
+			s = &c.seg.sect[i]
+			s.name = cstring(p_[0:16])
+			s.segname = cstring(p_[16:32])
+			s.addr = e8(p_[32:])
+			s.size = e8(p_[40:])
+			s.off = e4(p_[48:])
+			s.align = e4(p_[52:])
+			s.reloff = e4(p_[56:])
+			s.nreloc = e4(p_[60:])
+			s.flags = e4(p_[64:])
+			s.res1 = e4(p_[68:])
+			s.res2 = e4(p_[72:])
+
+			// p+76 is reserved
+			p_ = p_[80:]
+		}
+
+	case ldMachoCmdSymtab:
+		if sz < 24 {
+			return -1
+		}
+		c.sym.symoff = e4(p_[8:])
+		c.sym.nsym = e4(p_[12:])
+		c.sym.stroff = e4(p_[16:])
+		c.sym.strsize = e4(p_[20:])
+
+	case ldMachoCmdDysymtab:
+		if sz < 80 {
+			return -1
+		}
+		c.dsym.ilocalsym = e4(p_[8:])
+		c.dsym.nlocalsym = e4(p_[12:])
+		c.dsym.iextdefsym = e4(p_[16:])
+		c.dsym.nextdefsym = e4(p_[20:])
+		c.dsym.iundefsym = e4(p_[24:])
+		c.dsym.nundefsym = e4(p_[28:])
+		c.dsym.tocoff = e4(p_[32:])
+		c.dsym.ntoc = e4(p_[36:])
+		c.dsym.modtaboff = e4(p_[40:])
+		c.dsym.nmodtab = e4(p_[44:])
+		c.dsym.extrefsymoff = e4(p_[48:])
+		c.dsym.nextrefsyms = e4(p_[52:])
+		c.dsym.indirectsymoff = e4(p_[56:])
+		c.dsym.nindirectsyms = e4(p_[60:])
+		c.dsym.extreloff = e4(p_[64:])
+		c.dsym.nextrel = e4(p_[68:])
+		c.dsym.locreloff = e4(p_[72:])
+		c.dsym.nlocrel = e4(p_[76:])
+	}
+
+	return 0
+}
+
+fn macholoadrel(m *LdMachoObj, sect *LdMachoSect) int {
+	if sect.rel != nil || sect.nreloc == 0 {
+		return 0
+	}
+	val rel = make([]LdMachoRel, sect.nreloc)
+	m.f.mustSeek(m.base+i64(sect.reloff), 0)
+	val buf, _, err = m.f.slice(u64(sect.nreloc * 8))
+	if err != nil {
+		return -1
+	}
+	for var i = u32(0); i < sect.nreloc; i++ {
+		val r = &rel[i]
+		val p = buf[i*8:]
+		r.addr = m.e.uint32(p)
+
+		// TODO(rsc): Wrong interpretation for big-endian bitfields?
+		if r.addr&0x80000000 != 0 {
+			// scatterbrained relocation
+			r.scattered = 1
+
+			var v = r.addr >> 24
+			r.addr &= 0xFFFFFF
+			r.type_ = u8(v & 0xF)
+			v >>= 4
+			r.length = 1 << (v & 3)
+			v >>= 2
+			r.pcrel = u8(v & 1)
+			r.value = m.e.uint32(p[4:])
+		} else {
+			var v = m.e.uint32(p[4:])
+			r.symnum = v & 0xFFFFFF
+			v >>= 24
+			r.pcrel = u8(v & 1)
+			v >>= 1
+			r.length = 1 << (v & 3)
+			v >>= 2
+			r.extrn = u8(v & 1)
+			v >>= 1
+			r.type_ = u8(v)
+		}
+	}
+
+	sect.rel = rel
+	return 0
+}
+
+fn macholoaddsym(m *LdMachoObj, d *LdMachoDysymtab) int {
+	val n = int(d.nindirectsyms)
+	m.f.mustSeek(m.base+i64(d.indirectsymoff), 0)
+	val p, _, err = m.f.slice(u64(n * 4))
+	if err != nil {
+		return -1
+	}
+
+	d.indir = make([]u32, n)
+	for var i = 0; i < n; i++ {
+		d.indir[i] = m.e.uint32(p[4*i:])
+	}
+	return 0
+}
+
+fn macholoadsym(m *LdMachoObj, symtab *LdMachoSymtab) int {
+	if symtab.sym != nil {
+		return 0
+	}
+
+	m.f.mustSeek(m.base+i64(symtab.stroff), 0)
+	val strbuf, _, err = m.f.slice(u64(symtab.strsize))
+	if err != nil {
+		return -1
+	}
+
+	var symsize = 12
+	if m.is64 {
+		symsize = 16
+	}
+	val n = int(symtab.nsym * u32(symsize))
+	m.f.mustSeek(m.base+i64(symtab.symoff), 0)
+	val symbuf, _, err = m.f.slice(u64(n))
+	if err != nil {
+		return -1
+	}
+	val sym = make([]LdMachoSym, symtab.nsym)
+	var p = symbuf
+	for var i = u32(0); i < symtab.nsym; i++ {
+		val s = &sym[i]
+		val v = m.e.uint32(p)
+		if v >= symtab.strsize {
+			return -1
+		}
+		s.name = cstring(strbuf[v:])
+		s.type_ = p[4]
+		s.sectnum = p[5]
+		s.desc = m.e.uint16(p[6:])
+		if m.is64 {
+			s.value = m.e.uint64(p[8:])
+		} else {
+			s.value = u64(m.e.uint32(p[8:]))
+		}
+		p = p[symsize:]
+	}
+
+	symtab.str = strbuf
+	symtab.sym = sym
+	return 0
+}
+
+// Load the Mach-O file pn from f.
+// Symbols are written into syms, and a slice of the text symbols is returned.
+pub fn load(l *loader.Loader, arch *sys.Arch, localSymVersion int, f *bio.Reader, pkg string, length i64, pn string) (textp []loader.Sym, err error) {
+	val errorf = fn(str string, args ...any) ([]loader.Sym, error) {
+		return nil, fmt.errorf("loadmacho: %v: %v", pn, fmt.sprintf(str, args...))
+	}
+
+	val base = f.offset()
+
+	var hdr []byte
+	hdr, _, err = f.slice(7 * 4)
+	if err != nil {
+		return errorf("reading hdr: %v", err)
+	}
+
+	var e binary.ByteOrder
+	if binary.bigEndian.uint32(hdr[:])&^1 == 0xFEEDFACE {
+		e = binary.bigEndian
+	} else if binary.littleEndian.uint32(hdr[:])&^1 == 0xFEEDFACE {
+		e = binary.littleEndian
+	} else {
+		return errorf("bad magic - not mach-o file")
+	}
+
+	val is64 = e.uint32(hdr[:]) == 0xFEEDFACF
+	val ncmd = e.uint32(hdr[4*4:])
+	val cmdsz = e.uint32(hdr[5*4:])
+	if ncmd > 0x10000 || cmdsz >= 0x01000000 {
+		return errorf("implausible mach-o header ncmd=%d cmdsz=%d", ncmd, cmdsz)
+	}
+
+	if is64 {
+		f.mustSeek(4, 1) // skip reserved word in header
+	}
+
+	val m = &LdMachoObj(
+		f:          f,
+		e:          e,
+		cputype:    uint(e.uint32(hdr[1*4:])),
+		subcputype: uint(e.uint32(hdr[2*4:])),
+		filetype:   e.uint32(hdr[3*4:]),
+		ncmd:       uint(ncmd),
+		flags:      e.uint32(hdr[6*4:]),
+		is64:       is64,
+		base:       base,
+		length:     length,
+		name:       pn,
+	)
+
+	switch arch.family {
+	default:
+		return errorf("mach-o %s unimplemented", arch.name)
+	case sys.amd64:
+		if e != binary.littleEndian || m.cputype != ldMachoCpuAmd64 {
+			return errorf("mach-o object but not amd64")
+		}
+	case sys.arm64:
+		if e != binary.littleEndian || m.cputype != ldMachoCpuArm64 {
+			return errorf("mach-o object but not arm64")
+		}
+	}
+
+	m.cmd = make([]LdMachoCmd, ncmd)
+	var cmdp []byte
+	cmdp, _, err = f.slice(u64(cmdsz))
+	if err != nil {
+		return errorf("reading cmds: %v", err)
+	}
+
+	// read and parse load commands
+	var c *LdMachoCmd
+
+	var symtab *LdMachoSymtab
+	var dsymtab *LdMachoDysymtab
+
+	var off = u32(len(hdr))
+	for var i = u32(0); i < ncmd; i++ {
+		val ty = e.uint32(cmdp)
+		val sz = e.uint32(cmdp[4:])
+		m.cmd[i].off = off
+		unpackcmd(cmdp, m, &m.cmd[i], uint(ty), uint(sz))
+		cmdp = cmdp[sz:]
+		off += sz
+		if ty == ldMachoCmdSymtab {
+			if symtab != nil {
+				return errorf("multiple symbol tables")
+			}
+
+			symtab = &m.cmd[i].sym
+			macholoadsym(m, symtab)
+		}
+
+		if ty == ldMachoCmdDysymtab {
+			dsymtab = &m.cmd[i].dsym
+			macholoaddsym(m, dsymtab)
+		}
+
+		if (is64 && ty == ldMachoCmdSegment64) || (!is64 && ty == ldMachoCmdSegment) {
+			if c != nil {
+				return errorf("multiple load commands")
+			}
+
+			c = &m.cmd[i]
+		}
+	}
+
+	// load text and data segments into memory.
+	// they are not as small as the load commands, but we'll need
+	// the memory anyway for the symbol images, so we might
+	// as well use one large chunk.
+	if c == nil {
+		return errorf("no load command")
+	}
+
+	if symtab == nil {
+		// our work is done here - no symbols means nothing can refer to this file
+		return
+	}
+
+	if i64(c.seg.fileoff+c.seg.filesz) >= length {
+		return errorf("load segment out of range")
+	}
+
+	f.mustSeek(m.base+i64(c.seg.fileoff), 0)
+	var dat []byte
+	var readOnly bool
+	dat, readOnly, err = f.slice(u64(c.seg.filesz))
+	if err != nil {
+		return errorf("cannot load object data: %v", err)
+	}
+
+	for var i = u32(0); i < c.seg.nsect; i++ {
+		val sect = &c.seg.sect[i]
+		if sect.segname != "__TEXT" && sect.segname != "__DATA" {
+			continue
+		}
+		if sect.name == "__eh_frame" {
+			continue
+		}
+		val name = fmt.sprintf("%s(%s/%s)", pkg, sect.segname, sect.name)
+		val s = l.lookupOrCreateSym(name, localSymVersion)
+		val bld = l.makeSymbolUpdater(s)
+		if bld.Type() != 0 {
+			return errorf("duplicate %s/%s", sect.segname, sect.name)
+		}
+
+		if sect.flags&0xff == 1 { // S_ZEROFILL
+			bld.setData(make([]byte, sect.size))
+		} else {
+			bld.setReadOnly(readOnly)
+			bld.setData(dat[sect.addr-c.seg.vmaddr:][:sect.size])
+		}
+		bld.setSize(i64(len(bld.data())))
+		if sect.align != 0 {
+			bld.setAlign(1 << sect.align)
+		}
+
+		if sect.segname == "__TEXT" {
+			if sect.name == "__text" {
+				bld.setType(sym.stext)
+			} else {
+				bld.setType(sym.srodata)
+			}
+		} else {
+			if sect.name == "__bss" {
+				bld.setType(sym.snoptrbss)
+				bld.setData(nil)
+			} else {
+				bld.setType(sym.snoptrdata)
+			}
+		}
+
+		sect.sym = s
+	}
+
+	// enter sub-symbols into symbol table.
+	// have to guess sizes from next symbol.
+	for var i = u32(0); i < symtab.nsym; i++ {
+		val machsym = &symtab.sym[i]
+		if machsym.type_&n_STAB != 0 {
+			continue
+		}
+
+		// TODO: check sym->type against outer->type.
+		var name = machsym.name
+
+		if name[0] == '_' && name[1] != '\x00' {
+			name = name[1:]
+		}
+		var v = 0
+		if machsym.type_&n_EXT == 0 {
+			v = localSymVersion
+		}
+		val s = l.lookupOrCreateCgoExport(name, v)
+		if machsym.type_&n_EXT == 0 {
+			l.setAttrDuplicateOK(s, true)
+		}
+		if machsym.desc&(n_WEAK_REF|n_WEAK_DEF) != 0 {
+			l.setAttrDuplicateOK(s, true)
+			if machsym.desc&n_WEAK_REF != 0 {
+				l.setSymWeakBinding(s, true)
+			}
+		}
+		machsym.sym = s
+		if machsym.sectnum == 0 { // undefined
+			continue
+		}
+		if u32(machsym.sectnum) > c.seg.nsect {
+			return errorf("reference to invalid section %d", machsym.sectnum)
+		}
+
+		val sect = &c.seg.sect[machsym.sectnum-1]
+		val bld = l.makeSymbolUpdater(s)
+		val outer = sect.sym
+		if outer == 0 {
+			continue // ignore reference to invalid section
+		}
+
+		if val osym = l.outerSym(s); osym != 0 {
+			if l.attrDuplicateOK(s) {
+				continue
+			}
+			return errorf("duplicate symbol reference: %s in both %s and %s", l.symName(s), l.symName(osym), l.symName(sect.sym))
+		}
+
+		bld.setType(l.symType(outer))
+		if l.symSize(outer) != 0 { // skip empty section (0-sized symbol)
+			l.addInteriorSym(outer, s)
+		}
+
+		bld.setValue(i64(machsym.value - sect.addr))
+		if !l.attrCgoExportDynamic(s) {
+			bld.setDynimplib("") // satisfy dynimport
+		}
+		if l.symType(outer).isText() {
+			if bld.external() && !bld.duplicateOK() {
+				return errorf("%v: duplicate symbol definition", s)
+			}
+			bld.setExternal(true)
+		}
+	}
+
+	// Sort outer lists by address, adding to textp.
+	// This keeps textp in increasing address order.
+	for var i = 0; u32(i) < c.seg.nsect; i++ {
+		val sect = &c.seg.sect[i]
+		val s = sect.sym
+		if s == 0 {
+			continue
+		}
+		val bld = l.makeSymbolUpdater(s)
+		if bld.subSym() != 0 {
+
+			bld.sortSub()
+
+			// assign sizes, now that we know symbols in sorted order.
+			for var s1 = bld.sub(); s1 != 0; s1 = l.subSym(s1) {
+				val s1Bld = l.makeSymbolUpdater(s1)
+				if val sub = l.subSym(s1); sub != 0 {
+					s1Bld.setSize(l.symValue(sub) - l.symValue(s1))
+				} else {
+					val dlen = i64(len(l.data(s)))
+					s1Bld.setSize(l.symValue(s) + dlen - l.symValue(s1))
+				}
+			}
+		}
+
+		if bld.Type().isText() {
+			if bld.onList() {
+				return errorf("symbol %s listed multiple times", bld.name())
+			}
+			bld.setOnList(true)
+			textp = append(textp, s)
+			for var s1 = bld.sub(); s1 != 0; s1 = l.subSym(s1) {
+				if l.attrOnList(s1) {
+					return errorf("symbol %s listed multiple times", l.symName(s1))
+				}
+				l.setAttrOnList(s1, true)
+				textp = append(textp, s1)
+			}
+		}
+	}
+
+	// load relocations
+	for var i = 0; u32(i) < c.seg.nsect; i++ {
+		val sect = &c.seg.sect[i]
+		val s = sect.sym
+		if s == 0 {
+			continue
+		}
+		macholoadrel(m, sect)
+		if sect.rel == nil {
+			continue
+		}
+
+		val sb = l.makeSymbolUpdater(sect.sym)
+		var rAdd i64
+		for var j = u32(0); j < sect.nreloc; j++ {
+			var (
+				rOff  i32
+				rSize u8
+				rType objabi.RelocType
+				rSym  loader.Sym
+			)
+			val rel = &sect.rel[j]
+			if rel.scattered != 0 {
+				// mach-o only uses scattered relocation on 32-bit platforms,
+				// which are no longer supported.
+				return errorf("%v: unexpected scattered relocation", s)
+			}
+
+			if arch.family == sys.arm64 && rel.type_ == MACHO_ARM64_RELOC_ADDEND {
+				// Two relocations. This addend will be applied to the next one.
+				rAdd = i64(rel.symnum) << 40 >> 40 // convert unsigned 24-bit to signed 24-bit
+				continue
+			}
+
+			rSize = rel.length
+			rType = objabi.machoRelocOffset + (objabi.RelocType(rel.type_) << 1) + objabi.RelocType(rel.pcrel)
+			rOff = i32(rel.addr)
+
+			// Handle X86_64_RELOC_SIGNED referencing a section (rel.extrn == 0).
+			val p = l.data(s)
+			if arch.family == sys.amd64 {
+				if rel.extrn == 0 && rel.type_ == MACHO_X86_64_RELOC_SIGNED {
+					// Calculate the addend as the offset into the section.
+					//
+					// The rip-relative offset stored in the object file is encoded
+					// as follows:
+					//
+					//    movsd	0x00000360(%rip),%xmm0
+					//
+					// To get the absolute address of the value this rip-relative address is pointing
+					// to, we must add the address of the next instruction to it. This is done by
+					// taking the address of the relocation and adding 4 to it (since the rip-relative
+					// offset can at most be 32 bits long).  To calculate the offset into the section the
+					// relocation is referencing, we subtract the vaddr of the start of the referenced
+					// section found in the original object file.
+					//
+					// [For future reference, see Darwin's /usr/include/mach-o/x86_64/reloc.h]
+					val secaddr = c.seg.sect[rel.symnum-1].addr
+					rAdd = i64(u64(i64(i32(e.uint32(p[rOff:])))+i64(rOff)+4) - secaddr)
+				} else {
+					rAdd = i64(i32(e.uint32(p[rOff:])))
+				}
+			}
+
+			// An unsigned internal relocation has a value offset
+			// by the section address.
+			if arch.family == sys.amd64 && rel.extrn == 0 && rel.type_ == MACHO_X86_64_RELOC_UNSIGNED {
+				val secaddr = c.seg.sect[rel.symnum-1].addr
+				rAdd -= i64(secaddr)
+			}
+
+			if rel.extrn == 0 {
+				if rel.symnum < 1 || rel.symnum > c.seg.nsect {
+					return errorf("invalid relocation: section reference out of range %d vs %d", rel.symnum, c.seg.nsect)
+				}
+
+				rSym = c.seg.sect[rel.symnum-1].sym
+				if rSym == 0 {
+					return errorf("invalid relocation: %s", c.seg.sect[rel.symnum-1].name)
+				}
+			} else {
+				if rel.symnum >= symtab.nsym {
+					return errorf("invalid relocation: symbol reference out of range")
+				}
+
+				rSym = symtab.sym[rel.symnum].sym
+			}
+
+			val r, _ = sb.addRel(rType)
+			r.setOff(rOff)
+			r.setSiz(rSize)
+			r.setSym(rSym)
+			r.setAdd(rAdd)
+
+			rAdd = 0 // clear rAdd for next iteration
+		}
+	}
+
+	return textp, nil
+}
+
+fn cstring(x []byte) string {
+	var x_ = x
+	val i = bytes.indexByte(x_, '\x00')
+	if i >= 0 {
+		x_ = x_[:i]
+	}
+	return string(x_)
+}

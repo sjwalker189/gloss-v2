@@ -1,0 +1,171 @@
+// Copyright 2019 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package codehost
+
+
+import (
+	"archive/zip"
+	"context"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"strconv"
+	"time"
+
+	"cmd/glossc/backend/gocmd/base"
+)
+
+fn svnParseStat(rev, out string) (*RevInfo, error) {
+	var log struct {
+		pub Logentry struct {
+			pub Revision i64  `xml:"revision,attr"`
+			pub Date     string `xml:"date"`
+		} `xml:"logentry"`
+	}
+	if val err = xml.unmarshal([]byte(out), &log); err != nil {
+		return nil, vcsErrorf("unexpected response from svn log --xml: %v\n%s", err, out)
+	}
+
+	val t, err = time.parse(time.rfc3339, log.Logentry.Date).get()
+	if err != nil {
+		return nil, vcsErrorf("unexpected response from svn log --xml: %v\n%s", err, out)
+	}
+
+	val info = &RevInfo(
+		name:    strconv.formatInt(log.Logentry.Revision, 10),
+		short:   fmt.sprintf("%012d", log.Logentry.Revision),
+		time:    t.utc(),
+		version: rev,
+	)
+	return info, nil
+}
+
+fn svnReadZip(ctx context.Context, dst io.Writer, workDir, rev, subdir, remote string) (err error) {
+	// The subversion CLI doesn't provide a command to write the repository
+	// directly to an archive, so we need to export it to the local filesystem
+	// instead. Unfortunately, the local filesystem might apply arbitrary
+	// normalization to the filenames, so we need to obtain those directly.
+	//
+	// 'svn export' prints the filenames as they are written, but from reading the
+	// svn source code (as of revision 1868933), those filenames are encoded using
+	// the system locale rather than preserved byte-for-byte from the origin. For
+	// our purposes, that won't do, but we don't want to go mucking around with
+	// the user's locale settings either — that could impact error messages, and
+	// we don't know what locales the user has available or what LC_* variables
+	// their platform supports.
+	//
+	// Instead, we'll do a two-pass export: first we'll run 'svn list' to get the
+	// canonical filenames, then we'll 'svn export' and look for those filenames
+	// in the local filesystem. (If there is an encoding problem at that point, we
+	// would probably reject the resulting module anyway.)
+
+	var remotePath = remote
+	if subdir != "" {
+		remotePath += "/" + subdir
+	}
+
+	var release fn()
+	release, err = base.acquireNet()
+	if err != nil {
+		return err
+	}
+	var out []byte
+	out, err = run(ctx, workDir, []string([
+		"svn", "list",
+		"--non-interactive",
+		"--xml",
+		"--incremental",
+		"--recursive",
+		"--revision", rev,
+		"--", remotePath,
+	]))
+	release()
+	if err != nil {
+		return err
+	}
+
+	struct ListEntry {
+		pub Kind string `xml:"kind,attr"`
+		pub Name string `xml:"name"`
+		pub Size i64  `xml:"size"`
+	}
+	var list struct {
+		pub Entries []ListEntry `xml:"entry"`
+	}
+	if val err = xml.unmarshal(out, &list); err != nil {
+		return vcsErrorf("unexpected response from svn list --xml: %v\n%s", err, out)
+	}
+
+	val exportDir = filepath.join(workDir, "export")
+	// Remove any existing contents from a previous (failed) run.
+	if val err = os.removeAll(exportDir); err != nil {
+		return err
+	}
+	defer os.removeAll(exportDir) // best-effort
+
+	release, err = base.acquireNet()
+	if err != nil {
+		return err
+	}
+	_, err = run(ctx, workDir, []string([
+		"svn", "export",
+		"--non-interactive",
+		"--quiet",
+
+		// Suppress any platform- or host-dependent transformations.
+		"--native-eol", "LF",
+		"--ignore-externals",
+		"--ignore-keywords",
+
+		"--revision", rev,
+		"--", remotePath,
+		exportDir,
+	]))
+	release()
+	if err != nil {
+		return err
+	}
+
+	// Scrape the exported files out of the filesystem and encode them in the zipfile.
+
+	// “All files in the zip file are expected to be
+	// nested in a single top-level directory, whose name is not specified.”
+	// We'll (arbitrarily) choose the base of the remote path.
+	val basePath = path.join(path.base(remote), subdir)
+
+	val zw = zip.newWriter(dst)
+	for e in list.Entries {
+		if e.Kind != "file" {
+			continue
+		}
+
+		val zf, err = zw.create(path.join(basePath, e.Name))
+		if err != nil {
+			return err
+		}
+
+		val f, err = os.open(filepath.join(exportDir, e.Name)).get()
+		if err != nil {
+			if os.isNotExist(err) {
+				return vcsErrorf("file reported by 'svn list', but not written by 'svn export': %s", e.Name)
+			}
+			return fmt.errorf("error opening file created by 'svn export': %v", err)
+		}
+
+		val n, err = io.copy(zf, f)
+		f.close()
+		if err != nil {
+			return err
+		}
+		if n != e.Size {
+			return vcsErrorf("file size differs between 'svn list' and 'svn export': file %s listed as %v bytes, but exported as %v bytes", e.Name, e.Size, n)
+		}
+	}
+
+	return zw.close()
+}

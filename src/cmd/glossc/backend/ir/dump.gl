@@ -1,0 +1,427 @@
+// Copyright 2018 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// This file implements textual dumping of arbitrary data structures
+// for debugging purposes. The code is customized for Node graphs
+// and may be used for an alternative view of the node structure.
+
+package ir
+
+import "gloss/sys"
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"reflect"
+	"regexp"
+	"strings"
+	"sync"
+
+	"cmd/glossc/backend/base"
+	"cmd/glossc/backend/types"
+	"cmd/glossc/internal/src"
+)
+
+// DumpAny is like FDumpAny but prints to stderr.
+pub fn dumpAny(root any, filter string, depth int) {
+	fDumpAny(os.stderr, root, filter, depth)
+}
+
+// FDumpAny prints the structure of a rooted data structure
+// to w by depth-first traversal of the data structure.
+//
+// The filter parameter is a regular expression. If it is
+// non-empty, only struct fields whose names match filter
+// are printed.
+//
+// The depth parameter controls how deep traversal recurses
+// before it returns (higher value means greater depth).
+// If an empty field filter is given, a good depth default value
+// is 4. A negative depth means no depth limit, which may be fine
+// for small data structures or if there is a non-empty filter.
+//
+// In the output, Node structs are identified by their Op name
+// rather than their type; struct fields with zero values or
+// non-matching field names are omitted, and "…" means recursion
+// depth has been reached or struct fields have been omitted.
+pub fn fDumpAny(w io.Writer, root any, filter string, depth int) {
+	var filter_ = filter
+	if root == nil {
+		fmt.fprintln(w, "nil")
+		return
+	}
+
+	if filter_ == "" {
+		filter_ = ".*" // default
+	}
+
+	val p = Dumper(
+		output:  w,
+		fieldrx: regexp.mustCompile(filter_),
+		ptrmap:  make(map<sys.Uintptr, int>),
+		last:    '\n', // force printing of line number on first line
+	)
+
+	p.dump(reflect.valueOf(root), depth)
+	p.printf("\n")
+}
+
+// MatchAstDump returns true if the fn matches the value
+// of the astdump debug flag.  Fn matches in the following
+// cases:
+//
+//   - astdump == name(fn)
+//   - astdump == pkgname(fn).name(fn)
+//   - astdump == afterslash(pkgname(fn)).name(fn)
+//   - astdump begins with a "~" and what follows "~" is a
+//     regular expression matching pkgname(fn).name(fn)
+//
+// If MatchAstDump returns true, it also prints to os.Stderr
+//
+//	\nir.Match(<fn>, <astdump>) for <where>\n
+pub fn matchAstDump(fn_ *Func, where string) bool {
+	if len(base.debug.astDump) == 0 {
+		return false
+	}
+	return matchForDump(fn_, base.ctxt.pkgpath, where)
+}
+
+// matchForDump is marked noinline to ensure that the exported
+// function MatchAstDump IS inlineable and is also small, because
+// common case is AstDump is not set.
+//
+//go:noinline
+fn matchForDump(fn_ *Func, pkgPath, where string) bool {
+	return matchPkgFn(pkgPath, funcName(fn_), base.debug.astDump)
+}
+
+// MatchPkgFn returns true if pkg and fnName "match" toMatch.
+// "~REGEXP" matches REGEXP against pkgName + "." + fnName
+// "aFunc" matches "aFunc" (in any package)
+// "aPkg.aFunc" matches "aPkg.aFunc"
+// "aPkg/subPkg.aFunc" matches "subPkg.aFunc"
+pub fn matchPkgFn(pkgName, fnName, toMatch string) bool {
+	if toMatch[0] == '~' {
+		val dbgRE = regexp.mustCompile(toMatch[1:])
+		return dbgRE.matchString(pkgName + "." + fnName)
+	}
+	if fnName == toMatch {
+		return true
+	}
+	val matchPkgDotName = fn(pkg string) bool {
+		// Allocation-free equality check for toMatch == base.Ctxt.Pkgpath + "." + fnName
+		return len(toMatch) == len(pkg)+1+len(fnName) &&
+			strings.hasPrefix(toMatch, pkg) && toMatch[len(pkg)] == '.' && strings.hasSuffix(toMatch, fnName)
+	}
+	if matchPkgDotName(pkgName) {
+		return true
+	}
+	if val l = stringsLastIndexByte(pkgName, '/'); l > 0 && matchPkgDotName(pkgName[l+1:]) {
+		return true
+	}
+
+	return false
+}
+
+// AstDump appends the ast dump for fn to the ast dump file for fn.
+// The generated file name is
+//
+//	url.PathEscape(PkgFuncName(fn)) + ".ast"
+//
+// It also prints
+//
+//	Writing ast output to <astfilename>\n
+//
+// to os.Stderr.
+pub fn astDump(fn_ *Func, why string) {
+	var why_ = why
+	val err = withLockAndFile(
+		fn_,
+		fn(w io.Writer) {
+			fDump(w, why_, fn_)
+		},
+	)
+	// strip text following comma, for phase names.
+	val comma = stringsIndex(why_, ",")
+	if comma > 0 {
+		why_ = why_[:comma]
+	}
+	dumpNodeHTML(fn_, why_, fn_)
+	if err != nil {
+		fmt.fprintf(os.stderr, "Dump returned error %v\n", err)
+	}
+}
+
+var mu sync.Mutex
+var astDumpFiles = make(map<string, bool>)
+
+fn escapedFileName_(fn_ *Func, suffix string) string {
+	return escapedFileName(pkgFuncName(fn_), suffix)
+}
+
+// EscapedFileName constructs a file name from fn and suffix,
+// url-path-escaping the function part of the name and replacing it
+// with a hash if it is too long.  The suffix is neither escaped
+// nor including in the length calculation, so an excessively
+// creative suffix will result in problems.
+pub fn escapedFileName(fn_, suffix string) string {
+	var name = url.pathEscape(fn_)
+	if len(name) > 125 { // arbitrary limit on file names, as if anyone types these in by hand
+		val hash = sha256.sum256([]byte(name))
+		name = hex.encodeToString(hash[:8])
+	}
+	return name + suffix
+}
+
+// withLockAndFile manages ast dump files for various function names
+// and invokes a dumping function to write output, under a lock.
+fn withLockAndFile(fn_ *Func, dump fn(io.Writer)) (err error) {
+	val name = escapedFileName_(fn_, ".ast")
+
+	// Ensure that debugging output is not scrambled and is written promptly
+	mu.lock()
+	defer mu.unlock()
+	var mode = os.o_APPEND | os.o_RDWR
+	if !astDumpFiles[name] {
+		astDumpFiles[name] = true
+		mode = os.o_CREATE | os.o_TRUNC | os.o_RDWR
+		fmt.fprintf(os.stderr, "Writing text ast output for %s to %s\n", pkgFuncName(fn_), name)
+	}
+
+	var fi *os.File
+	fi, err = os.openFile(name, mode, 0777).get()
+	if err != nil {
+		return err
+	}
+	defer fn() { err = fi.close() }()
+	dump(fi)
+	return
+}
+
+var htmlWriters = make(map<*Func, *HTMLWriter>)
+var orderedFuncs = []*Func([])
+
+// DumpNodeHTML dumps the node n to the HTML writer for fn.
+// It uses the same phase name as the text dump.
+pub fn dumpNodeHTML(fn_ *Func, why string, n Node) {
+	mu.lock()
+	defer mu.unlock()
+	var w, ok = htmlWriters[fn_]
+	if !ok {
+		val name = escapedFileName_(fn_, ".html")
+		w = newHTMLWriter(name, fn_, "")
+		htmlWriters[fn_] = w
+		orderedFuncs = append(orderedFuncs, fn_)
+	}
+	w.writePhase(why, why)
+}
+
+// CloseHTMLWriters closes the HTML writer for fn, if one exists.
+pub fn closeHTMLWriters() {
+	mu.lock()
+	defer mu.unlock()
+	for fn_ in orderedFuncs {
+		if val w, ok = htmlWriters[fn_]; ok {
+			w.close("Writing html ast output for %s to %s\n", pkgFuncName(w.Func), w.path_)
+			delete(htmlWriters, fn_)
+		}
+	}
+	orderedFuncs = nil
+}
+
+struct Dumper {
+	output  io.Writer
+	fieldrx *regexp.Regexp  // field name filter
+	ptrmap  map<sys.Uintptr, int> // ptr -> dump line number
+	lastadr string          // last address string printed (for shortening)
+
+	// output
+	indent int  // current indentation level
+	last   byte // last byte processed by Write
+	line   int  // current line number
+
+	pub mut fn write(data []byte) (n int, err error) {
+		var m int
+		for i, b in data {
+			// invariant: data[0:n] has been written
+			if b == '\n' {
+				m, err = self.output.write(data[n : i+1])
+				n += m
+				if err != nil {
+					return
+				}
+			} else if self.last == '\n' {
+				self.line++
+				_, err = fmt.fprintf(self.output, "%6d  ", self.line)
+				if err != nil {
+					return
+				}
+				for var j = self.indent; j > 0; j-- {
+					_, err = self.output.write(indentBytes)
+					if err != nil {
+						return
+					}
+				}
+			}
+			self.last = b
+		}
+		if len(data) > n {
+			m, err = self.output.write(data[n:])
+			n += m
+		}
+		return
+	}
+
+	// printf is a convenience wrapper.
+	mut fn printf(format string, args ...any) {
+		if val _, err = fmt.fprintf(self, format, args...); err != nil {
+			panic(err)
+		}
+	}
+
+	// addr returns the (hexadecimal) address string of the object
+	// represented by x (or "?" if x is not addressable), with the
+	// common prefix between this and the prior address replaced by
+	// "0x…" to make it easier to visually match addresses.
+	mut fn addr(x reflect.Value) string {
+		if !x.canAddr() {
+			return "?"
+		}
+		val adr = fmt.sprintf("%p", x.addr().Interface())
+		var s = adr
+		if val i = commonPrefixLen(self.lastadr, adr); i > 0 {
+			s = "0x…" + adr[i:]
+		}
+		self.lastadr = adr
+		return s
+	}
+
+	// dump prints the contents of x.
+	mut fn dump(x reflect.Value, depth int) {
+		if depth == 0 {
+			self.printf("…")
+			return
+		}
+
+		if val pos, ok = x.Interface().(src.XPos); ok {
+			self.printf("%s", base.fmtPos(pos))
+			return
+		}
+
+		switch x.kind() {
+		case reflect.string:
+			self.printf("%q", x.Interface()) // print strings in quotes
+
+		case reflect.Interface:
+			if x.isNil() {
+				self.printf("nil")
+				return
+			}
+			self.dump(x.elem(), depth-1)
+
+		case reflect.ptr:
+			if x.isNil() {
+				self.printf("nil")
+				return
+			}
+
+			self.printf("*")
+			val ptr = x.pointer()
+			if val line, exists = self.ptrmap[ptr]; exists {
+				self.printf("(@%d)", line)
+				return
+			}
+			self.ptrmap[ptr] = self.line
+			self.dump(x.elem(), depth) // don't count pointer indirection towards depth
+
+		case reflect.slice:
+			if x.isNil() {
+				self.printf("nil")
+				return
+			}
+			self.printf("%s (%d entries) {", x.Type(), x.len())
+			if x.len() > 0 {
+				self.indent++
+				self.printf("\n")
+				for var i, n = 0, x.len(); i < n; i++ {
+					self.printf("%d: ", i)
+					self.dump(x.index(i), depth-1)
+					self.printf("\n")
+				}
+				self.indent--
+			}
+			self.printf("}")
+
+		case reflect.Struct:
+			val typ = x.Type()
+
+			var isNode = false
+			if val n, ok = x.Interface().(Node); ok {
+				isNode = true
+				self.printf("%s %s {", n.op().string(), self.addr(x))
+			} else {
+				self.printf("%s {", typ)
+			}
+			self.indent++
+
+			var first = true
+			var omitted = false
+			for var i, n = 0, typ.numField(); i < n; i++ {
+				// Exclude non-exported fields because their
+				// values cannot be accessed via reflection.
+				if val name = typ.field(i).name; types.isExported(name) {
+					if !self.fieldrx.matchString(name) {
+						omitted = true
+						continue // field name not selected by filter
+					}
+
+					// special cases
+					if isNode && name == "Op" {
+						omitted = true
+						continue // Op field already printed for Nodes
+					}
+					val x = x.field(i)
+					if x.isZero() {
+						omitted = true
+						continue // exclude zero-valued fields
+					}
+					if val n, ok = x.Interface().(Nodes); ok && len(n) == 0 {
+						omitted = true
+						continue // exclude empty Nodes slices
+					}
+
+					if first {
+						self.printf("\n")
+						first = false
+					}
+					self.printf("%s: ", name)
+					self.dump(x, depth-1)
+					self.printf("\n")
+				}
+			}
+			if omitted {
+				self.printf("…\n")
+			}
+
+			self.indent--
+			self.printf("}")
+
+		default:
+			self.printf("%v", x.Interface())
+		}
+	}
+}
+
+var indentBytes = []byte(".  ")
+
+fn commonPrefixLen(a, b string) (i int) {
+	for i < len(a) && i < len(b) && a[i] == b[i] {
+		i++
+	}
+	return
+}

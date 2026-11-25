@@ -1,0 +1,1954 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// PE (Portable Executable) file writing
+// https://docs.microsoft.com/en-us/windows/win32/debug/pe-format
+
+package ld
+
+import (
+	"bytes"
+	"cmd/glossc/internal/objabi"
+	"cmd/glossc/internal/sys"
+	"cmd/glossc/backend/link/loader"
+	"cmd/glossc/backend/link/sym"
+	"debug/pe"
+	"encoding/binary"
+	"fmt"
+	"internal/buildcfg"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+)
+
+pub struct IMAGE_IMPORT_DESCRIPTOR {
+	pub originalFirstThunk u32
+	pub timeDateStamp      u32
+	pub forwarderChain     u32
+	pub name               u32
+	pub firstThunk         u32
+}
+
+pub struct IMAGE_EXPORT_DIRECTORY {
+	pub characteristics       u32
+	pub timeDateStamp         u32
+	pub majorVersion          u16
+	pub minorVersion          u16
+	pub name                  u32
+	pub base                  u32
+	pub numberOfFunctions     u32
+	pub numberOfNames         u32
+	pub addressOfFunctions    u32
+	pub addressOfNames        u32
+	pub addressOfNameOrdinals u32
+}
+
+pub var (
+	// PEBASE is the base address for the executable.
+	// It is small for 32-bit and large for 64-bit.
+	PEBASE i64
+
+	// SectionAlignment must be greater than or equal to FileAlignment.
+	// The default is the page size for the architecture.
+	PESECTALIGN i64 = 0x1000
+
+	// FileAlignment should be a power of 2 between 512 and 64 K, inclusive.
+	// The default is 512. If the SectionAlignment is less than
+	// the architecture's page size, then FileAlignment must match SectionAlignment.
+	PEFILEALIGN i64 = 2 << 8
+)
+
+pub const (
+	IMAGE_SCN_CNT_CODE               = 0x00000020
+	IMAGE_SCN_CNT_INITIALIZED_DATA   = 0x00000040
+	IMAGE_SCN_CNT_UNINITIALIZED_DATA = 0x00000080
+	IMAGE_SCN_LNK_OTHER              = 0x00000100
+	IMAGE_SCN_LNK_INFO               = 0x00000200
+	IMAGE_SCN_LNK_REMOVE             = 0x00000800
+	IMAGE_SCN_LNK_COMDAT             = 0x00001000
+	IMAGE_SCN_GPREL                  = 0x00008000
+	IMAGE_SCN_MEM_PURGEABLE          = 0x00020000
+	IMAGE_SCN_MEM_16BIT              = 0x00020000
+	IMAGE_SCN_MEM_LOCKED             = 0x00040000
+	IMAGE_SCN_MEM_PRELOAD            = 0x00080000
+	IMAGE_SCN_ALIGN_1BYTES           = 0x00100000
+	IMAGE_SCN_ALIGN_2BYTES           = 0x00200000
+	IMAGE_SCN_ALIGN_4BYTES           = 0x00300000
+	IMAGE_SCN_ALIGN_8BYTES           = 0x00400000
+	IMAGE_SCN_ALIGN_16BYTES          = 0x00500000
+	IMAGE_SCN_ALIGN_32BYTES          = 0x00600000
+	IMAGE_SCN_ALIGN_64BYTES          = 0x00700000
+	IMAGE_SCN_ALIGN_128BYTES         = 0x00800000
+	IMAGE_SCN_ALIGN_256BYTES         = 0x00900000
+	IMAGE_SCN_ALIGN_512BYTES         = 0x00A00000
+	IMAGE_SCN_ALIGN_1024BYTES        = 0x00B00000
+	IMAGE_SCN_ALIGN_2048BYTES        = 0x00C00000
+	IMAGE_SCN_ALIGN_4096BYTES        = 0x00D00000
+	IMAGE_SCN_ALIGN_8192BYTES        = 0x00E00000
+	IMAGE_SCN_LNK_NRELOC_OVFL        = 0x01000000
+	IMAGE_SCN_MEM_DISCARDABLE        = 0x02000000
+	IMAGE_SCN_MEM_NOT_CACHED         = 0x04000000
+	IMAGE_SCN_MEM_NOT_PAGED          = 0x08000000
+	IMAGE_SCN_MEM_SHARED             = 0x10000000
+	IMAGE_SCN_MEM_EXECUTE            = 0x20000000
+	IMAGE_SCN_MEM_READ               = 0x40000000
+	IMAGE_SCN_MEM_WRITE              = 0x80000000
+)
+
+// See https://docs.microsoft.com/en-us/windows/win32/debug/pe-format.
+// TODO(crawshaw): add these constants to debug/pe.
+pub const (
+	IMAGE_SYM_TYPE_NULL      = 0
+	IMAGE_SYM_TYPE_STRUCT    = 8
+	IMAGE_SYM_DTYPE_FUNCTION = 2
+	IMAGE_SYM_DTYPE_ARRAY    = 3
+	IMAGE_SYM_CLASS_EXTERNAL = 2
+	IMAGE_SYM_CLASS_STATIC   = 3
+
+	IMAGE_REL_I386_DIR32   = 0x0006
+	IMAGE_REL_I386_DIR32NB = 0x0007
+	IMAGE_REL_I386_SECREL  = 0x000B
+	IMAGE_REL_I386_REL32   = 0x0014
+
+	IMAGE_REL_AMD64_ADDR64   = 0x0001
+	IMAGE_REL_AMD64_ADDR32   = 0x0002
+	IMAGE_REL_AMD64_ADDR32NB = 0x0003
+	IMAGE_REL_AMD64_REL32    = 0x0004
+	IMAGE_REL_AMD64_SECREL   = 0x000B
+
+	IMAGE_REL_ARM_ABSOLUTE = 0x0000
+	IMAGE_REL_ARM_ADDR32   = 0x0001
+	IMAGE_REL_ARM_ADDR32NB = 0x0002
+	IMAGE_REL_ARM_BRANCH24 = 0x0003
+	IMAGE_REL_ARM_BRANCH11 = 0x0004
+	IMAGE_REL_ARM_SECREL   = 0x000F
+
+	IMAGE_REL_ARM64_ABSOLUTE       = 0x0000
+	IMAGE_REL_ARM64_ADDR32         = 0x0001
+	IMAGE_REL_ARM64_ADDR32NB       = 0x0002
+	IMAGE_REL_ARM64_BRANCH26       = 0x0003
+	IMAGE_REL_ARM64_PAGEBASE_REL21 = 0x0004
+	IMAGE_REL_ARM64_REL21          = 0x0005
+	IMAGE_REL_ARM64_PAGEOFFSET_12A = 0x0006
+	IMAGE_REL_ARM64_PAGEOFFSET_12L = 0x0007
+	IMAGE_REL_ARM64_SECREL         = 0x0008
+	IMAGE_REL_ARM64_SECREL_LOW12A  = 0x0009
+	IMAGE_REL_ARM64_SECREL_HIGH12A = 0x000A
+	IMAGE_REL_ARM64_SECREL_LOW12L  = 0x000B
+	IMAGE_REL_ARM64_TOKEN          = 0x000C
+	IMAGE_REL_ARM64_SECTION        = 0x000D
+	IMAGE_REL_ARM64_ADDR64         = 0x000E
+	IMAGE_REL_ARM64_BRANCH19       = 0x000F
+	IMAGE_REL_ARM64_BRANCH14       = 0x0010
+	IMAGE_REL_ARM64_REL32          = 0x0011
+
+	IMAGE_REL_BASED_HIGHLOW = 3
+	IMAGE_REL_BASED_DIR64   = 10
+)
+
+// IMAGE_LOAD_CONFIG_DIRECTORY64.GuardFlags and IMAGE_LOAD_CONFIG_DIRECTORY32.GuardFlags
+// values. These can be combined together.
+pub const (
+	IMAGE_GUARD_CF_INSTRUMENTED                    = 0x00000100 // Module performs control flow integrity checks using system-supplied support
+	IMAGE_GUARD_CFW_INSTRUMENTED                   = 0x00000200 // Module performs control flow and write integrity checks
+	IMAGE_GUARD_CF_FUNCTION_TABLE_PRESENT          = 0x00000400 // Module contains valid control flow target metadata
+	IMAGE_GUARD_SECURITY_COOKIE_UNUSED             = 0x00000800 // Module does not make use of the /GS security cookie
+	IMAGE_GUARD_PROTECT_DELAYLOAD_IAT              = 0x00001000 // Module supports read only delay load IAT
+	IMAGE_GUARD_DELAYLOAD_IAT_IN_ITS_OWN_SECTION   = 0x00002000 // Delayload import table in its own .didat section (with nothing else in it) that can be freely reprotected
+	IMAGE_GUARD_CF_EXPORT_SUPPRESSION_INFO_PRESENT = 0x00004000 // Module contains suppressed export information
+	IMAGE_GUARD_CF_ENABLE_EXPORT_SUPPRESSION       = 0x00008000 // Module enables suppression of exports
+	IMAGE_GUARD_CF_LONGJUMP_TABLE_PRESENT          = 0x00010000 // Module contains longjmp target information
+	IMAGE_GUARD_RF_INSTRUMENTED                    = 0x00020000 // Module contains return flow instrumentation and metadata
+	IMAGE_GUARD_RF_ENABLE                          = 0x00040000 // Module requests that the OS enable return flow protection
+	IMAGE_GUARD_RF_STRICT                          = 0x00080000 // Module requests that the OS enable return flow protection in strict mode
+	IMAGE_GUARD_CF_FUNCTION_TABLE_SIZE_MASK        = 0xF0000000 // Stride of Guard CF function table encoded in these bits (additional count of bytes per element)
+	IMAGE_GUARD_CF_FUNCTION_TABLE_SIZE_SHIFT       = 28         // Shift to right-justify Guard CF function table stride
+)
+
+pub struct IMAGE_LOAD_CONFIG_CODE_INTEGRITY {
+	pub flags         u16
+	pub catalog       u16
+	pub catalogOffset u32
+	pub reserved      u32
+}
+
+pub struct IMAGE_LOAD_CONFIG_DIRECTORY32 {
+	pub size                                     u32
+	pub timeDateStamp                            u32
+	pub majorVersion                             u16
+	pub minorVersion                             u16
+	pub globalFlagsClear                         u32
+	pub globalFlagsSet                           u32
+	pub criticalSectionDefaultTimeout            u32
+	pub deCommitFreeBlockThreshold               u32
+	pub deCommitTotalFreeThreshold               u32
+	pub lockPrefixTable                          u32
+	pub maximumAllocationSize                    u32
+	pub virtualMemoryThreshold                   u32
+	pub processHeapFlags                         u32
+	pub processAffinityMask                      u32
+	pub CSDVersion                               u16
+	pub dependentLoadFlags                       u16
+	pub editList                                 u32
+	pub securityCookie                           u32
+	pub SEHandlerTable                           u32
+	pub SEHandlerCount                           u32
+	pub guardCFCheckFunctionPointer              u32
+	pub guardCFDispatchFunctionPointer           u32
+	pub guardCFFunctionTable                     u32
+	pub guardCFFunctionCount                     u32
+	pub guardFlags                               u32
+	pub codeIntegrity                            IMAGE_LOAD_CONFIG_CODE_INTEGRITY
+	pub guardAddressTakenIatEntryTable           u32
+	pub guardAddressTakenIatEntryCount           u32
+	pub guardLongJumpTargetTable                 u32
+	pub guardLongJumpTargetCount                 u32
+	pub dynamicValueRelocTable                   u32
+	pub CHPEMetadataPointer                      u32
+	pub guardRFFailureRoutine                    u32
+	pub guardRFFailureRoutineFunctionPointer     u32
+	pub dynamicValueRelocTableOffset             u32
+	pub dynamicValueRelocTableSection            u16
+	pub reserved2                                u16
+	pub guardRFVerifyStackPointerFunctionPointer u32
+	pub hotPatchTableOffset                      u32
+	pub reserved3                                u32
+	pub enclaveConfigurationPointer              u32
+	pub volatileMetadataPointer                  u32
+	pub guardEHContinuationTable                 u32
+	pub guardEHContinuationCount                 u32
+	pub guardXFGCheckFunctionPointer             u32
+	pub guardXFGDispatchFunctionPointer          u32
+	pub guardXFGTableDispatchFunctionPointer     u32
+	pub castGuardOsDeterminedFailureMode         u32
+	pub guardMemcpyFunctionPointer               u32
+}
+
+pub struct IMAGE_LOAD_CONFIG_DIRECTORY64 {
+	pub size                                     u32
+	pub timeDateStamp                            u32
+	pub majorVersion                             u16
+	pub minorVersion                             u16
+	pub globalFlagsClear                         u32
+	pub globalFlagsSet                           u32
+	pub criticalSectionDefaultTimeout            u32
+	pub deCommitFreeBlockThreshold               u64
+	pub deCommitTotalFreeThreshold               u64
+	pub lockPrefixTable                          u64
+	pub maximumAllocationSize                    u64
+	pub virtualMemoryThreshold                   u64
+	pub processAffinityMask                      u64
+	pub processHeapFlags                         u32
+	pub CSDVersion                               u16
+	pub dependentLoadFlags                       u16
+	pub editList                                 u64
+	pub securityCookie                           u64
+	pub SEHandlerTable                           u64
+	pub SEHandlerCount                           u64
+	pub guardCFCheckFunctionPointer              u64
+	pub guardCFDispatchFunctionPointer           u64
+	pub guardCFFunctionTable                     u64
+	pub guardCFFunctionCount                     u64
+	pub guardFlags                               u32
+	pub codeIntegrity                            IMAGE_LOAD_CONFIG_CODE_INTEGRITY
+	pub guardAddressTakenIatEntryTable           u64
+	pub guardAddressTakenIatEntryCount           u64
+	pub guardLongJumpTargetTable                 u64
+	pub guardLongJumpTargetCount                 u64
+	pub dynamicValueRelocTable                   u64
+	pub CHPEMetadataPointer                      u64
+	pub guardRFFailureRoutine                    u64
+	pub guardRFFailureRoutineFunctionPointer     u64
+	pub dynamicValueRelocTableOffset             u32
+	pub dynamicValueRelocTableSection            u16
+	pub reserved2                                u16
+	pub guardRFVerifyStackPointerFunctionPointer u64
+	pub hotPatchTableOffset                      u32
+	pub reserved3                                u32
+	pub enclaveConfigurationPointer              u64
+	pub volatileMetadataPointer                  u64
+	pub guardEHContinuationTable                 u64
+	pub guardEHContinuationCount                 u64
+	pub guardXFGCheckFunctionPointer             u64
+	pub guardXFGDispatchFunctionPointer          u64
+	pub guardXFGTableDispatchFunctionPointer     u64
+	pub castGuardOsDeterminedFailureMode         u64
+	pub guardMemcpyFunctionPointer               u64
+}
+
+pub const (
+	peMinimumTargetMajorVersion = 10
+	peMinimumTargetMinorVersion = 0
+)
+
+// DOS stub that prints out
+// "This program cannot be run in DOS mode."
+// See IMAGE_DOS_HEADER in the Windows SDK for the format of the header used here.
+var dosstub = []u8([
+	0x4d,
+	0x5a,
+	0x90,
+	0x00,
+	0x03,
+	0x00,
+	0x00,
+	0x00,
+	0x04,
+	0x00,
+	0x00,
+	0x00,
+	0xff,
+	0xff,
+	0x00,
+	0x00,
+	0x8b,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x40,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x80,
+	0x00,
+	0x00,
+	0x00,
+	0x0e,
+	0x1f,
+	0xba,
+	0x0e,
+	0x00,
+	0xb4,
+	0x09,
+	0xcd,
+	0x21,
+	0xb8,
+	0x01,
+	0x4c,
+	0xcd,
+	0x21,
+	0x54,
+	0x68,
+	0x69,
+	0x73,
+	0x20,
+	0x70,
+	0x72,
+	0x6f,
+	0x67,
+	0x72,
+	0x61,
+	0x6d,
+	0x20,
+	0x63,
+	0x61,
+	0x6e,
+	0x6e,
+	0x6f,
+	0x74,
+	0x20,
+	0x62,
+	0x65,
+	0x20,
+	0x72,
+	0x75,
+	0x6e,
+	0x20,
+	0x69,
+	0x6e,
+	0x20,
+	0x44,
+	0x4f,
+	0x53,
+	0x20,
+	0x6d,
+	0x6f,
+	0x64,
+	0x65,
+	0x2e,
+	0x0d,
+	0x0d,
+	0x0a,
+	0x24,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+	0x00,
+])
+
+pub struct Imp {
+	s       loader.Sym
+	off     u64
+	next    *Imp
+	argsize int
+}
+
+pub struct Dll {
+	name     string
+	nameoff  u64
+	thunkoff u64
+	ms       *Imp
+	next     *Dll
+}
+
+pub var (
+	PESECTHEADR i32
+	PEFILEHEADR i32
+)
+
+var (
+	rsrcsyms    []loader.Sym
+	pe64        bool
+	dr          *Dll
+	dexport []loader.Sym
+)
+
+// peStringTable is a COFF string table.
+struct PeStringTable {
+	strings    []string
+	stringsLen int
+
+	// size returns size of string table t.
+	mut fn size() int {
+		// string table starts with 4-byte length at the beginning
+		return self.stringsLen + 4
+	}
+
+	// add adds string str to string table t.
+	mut fn add(str string) int {
+		val off = self.size()
+		self.strings = append(self.strings, str)
+		self.stringsLen += len(str) + 1 // each string will have 0 appended to it
+		return off
+	}
+
+	// write writes string table t into the output file.
+	mut fn write(out *OutBuf) {
+		out.write32(u32(self.size()))
+		for s in self.strings {
+			out.writeString(s)
+			out.write8(0)
+		}
+	}
+}
+
+// peSection represents section from COFF section table.
+struct PeSection {
+	name                 string
+	shortName            string
+	index                int // one-based index into the Section Table
+	virtualSize          u32
+	virtualAddress       u32
+	sizeOfRawData        u32
+	pointerToRawData     u32
+	pointerToRelocations u32
+	numberOfRelocations  u16
+	characteristics      u32
+
+	// checkOffset verifies COFF section sect offset in the file.
+	mut fn checkOffset(off i64) {
+		if off != i64(self.pointerToRawData) {
+			errorf("%s.PointerToRawData = %#x, want %#x", self.name, u64(i64(self.pointerToRawData)), u64(off))
+			errorexit()
+		}
+	}
+
+	// checkSegment verifies COFF section sect matches address
+	// and file offset provided in segment seg.
+	mut fn checkSegment(seg *sym.Segment) {
+		if seg.vaddr-u64(PEBASE) != u64(self.virtualAddress) {
+			errorf("%s.VirtualAddress = %#x, want %#x", self.name, u64(i64(self.virtualAddress)), u64(i64(seg.vaddr-u64(PEBASE))))
+			errorexit()
+		}
+		if seg.fileoff != u64(self.pointerToRawData) {
+			errorf("%s.PointerToRawData = %#x, want %#x", self.name, u64(i64(self.pointerToRawData)), u64(i64(seg.fileoff)))
+			errorexit()
+		}
+	}
+
+	// pad adds zeros to the section sect. It writes as many bytes
+	// as necessary to make section sect.SizeOfRawData bytes long.
+	// It assumes that n bytes are already written to the file.
+	mut fn pad(out *OutBuf, n u32) {
+		out.writeStringN("", int(self.sizeOfRawData-n))
+	}
+
+	// write writes COFF section sect into the output file.
+	mut fn write(out *OutBuf, linkmode LinkMode) error {
+		val h = pe.SectionHeader32(
+			virtualSize:          self.virtualSize,
+			sizeOfRawData:        self.sizeOfRawData,
+			pointerToRawData:     self.pointerToRawData,
+			pointerToRelocations: self.pointerToRelocations,
+			numberOfRelocations:  self.numberOfRelocations,
+			characteristics:      self.characteristics,
+		)
+		if linkmode != linkExternal {
+			h.virtualAddress = self.virtualAddress
+		}
+		copy(h.name[:], self.shortName)
+		return binary.write(out, binary.littleEndian, h)
+	}
+
+	// emitRelocations emits the relocation entries for the sect.
+	// The actual relocations are emitted by relocfn.
+	// This updates the corresponding PE section table entry
+	// with the relocation offset and count.
+	mut fn emitRelocations(out *OutBuf, relocfn fn() int) {
+		self.pointerToRelocations = u32(out.offset())
+		// first entry: extended relocs
+		out.write32(0) // placeholder for number of relocation + 1
+		out.write32(0)
+		out.write16(0)
+
+		var n = relocfn() + 1
+
+		val cpos = out.offset()
+		out.seekSet(i64(self.pointerToRelocations))
+		out.write32(u32(n))
+		out.seekSet(cpos)
+		if n > 0x10000 {
+			n = 0x10000
+			self.characteristics |= IMAGE_SCN_LNK_NRELOC_OVFL
+		} else {
+			self.pointerToRelocations += 10 // skip the extend reloc entry
+		}
+		self.numberOfRelocations = u16(n - 1)
+	}
+}
+
+// peFile is used to build COFF file.
+struct PeFile {
+	sections       []*PeSection
+	stringTable    PeStringTable
+	textSect       *PeSection
+	rdataSect      *PeSection
+	dataSect       *PeSection
+	bssSect        *PeSection
+	ctorsSect      *PeSection
+	pdataSect      *PeSection
+	xdataSect      *PeSection
+	nextSectOffset u32
+	nextFileOffset u32
+	symtabOffset   i64 // offset to the start of symbol table
+	symbolCount    int   // number of symbol table records written
+	dataDirectory  [16]pe.DataDirectory
+
+	// addSection adds section to the COFF file f.
+	mut fn addSection(name string, sectsize int, filesize int) *PeSection {
+		val sect = &PeSection(
+			name:             name,
+			shortName:        name,
+			index:            len(self.sections) + 1,
+			virtualAddress:   self.nextSectOffset,
+			pointerToRawData: self.nextFileOffset,
+		)
+		self.nextSectOffset = u32(rnd(i64(self.nextSectOffset)+i64(sectsize), PESECTALIGN))
+		if filesize > 0 {
+			sect.virtualSize = u32(sectsize)
+			sect.sizeOfRawData = u32(rnd(i64(filesize), PEFILEALIGN))
+			self.nextFileOffset += sect.sizeOfRawData
+		} else {
+			sect.sizeOfRawData = u32(sectsize)
+		}
+		self.sections = append(self.sections, sect)
+		return sect
+	}
+
+	// addDWARFSection adds DWARF section to the COFF file f.
+	// This function is similar to addSection, but DWARF section names are
+	// longer than 8 characters, so they need to be stored in the string table.
+	mut fn addDWARFSection(name string, size int) *PeSection {
+		if size == 0 {
+			exitf("DWARF section %q is empty", name)
+		}
+		// DWARF section names are longer than 8 characters.
+		// PE format requires such names to be stored in string table,
+		// and section names replaced with slash (/) followed by
+		// correspondent string table index.
+		// see http://www.microsoft.com/whdc/system/platform/firmware/PECOFFdwn.mspx
+		// for details
+		val off = self.stringTable.add(name)
+		val h = self.addSection(name, size, size)
+		h.shortName = fmt.sprintf("/%d", off)
+		h.characteristics = IMAGE_SCN_ALIGN_1BYTES | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_DISCARDABLE | IMAGE_SCN_CNT_INITIALIZED_DATA
+		return h
+	}
+
+	// addDWARF adds DWARF information to the COFF file f.
+	mut fn addDWARF() {
+		if *flagW { // disable dwarf
+			return
+		}
+		for sect in segdwarf.sections {
+			val h = self.addDWARFSection(sect.name, int(sect.length))
+			val fileoff = sect.vaddr - segdwarf.vaddr + segdwarf.fileoff
+			if u64(h.pointerToRawData) != fileoff {
+				exitf("%s.PointerToRawData = %#x, want %#x", sect.name, h.pointerToRawData, fileoff)
+			}
+		}
+	}
+
+	// addSEH adds SEH information to the COFF file f.
+	mut fn addSEH(ctxt *Link) {
+		// .pdata section can exist without the .xdata section.
+		// .xdata section depends on the .pdata section.
+		if segpdata.length == 0 {
+			return
+		}
+		var d = pefile.addSection(".pdata", int(segpdata.length), int(segpdata.length))
+		d.characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ
+		if ctxt.linkMode == linkExternal {
+			// Some gcc versions don't honor the default alignment for the .pdata section.
+			d.characteristics |= IMAGE_SCN_ALIGN_4BYTES
+		}
+		pefile.pdataSect = d
+		d.checkSegment(&segpdata)
+		pefile.dataDirectory[pe.image_DIRECTORY_ENTRY_EXCEPTION].virtualAddress = d.virtualAddress
+		pefile.dataDirectory[pe.image_DIRECTORY_ENTRY_EXCEPTION].size = d.virtualSize
+
+		if segxdata.length > 0 {
+			d = pefile.addSection(".xdata", int(segxdata.length), int(segxdata.length))
+			d.characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ
+			if ctxt.linkMode == linkExternal {
+				// Some gcc versions don't honor the default alignment for the .xdata section.
+				d.characteristics |= IMAGE_SCN_ALIGN_4BYTES
+			}
+			pefile.xdataSect = d
+			d.checkSegment(&segxdata)
+		}
+	}
+
+	// addInitArray adds .ctors COFF section to the file f.
+	mut fn addInitArray(ctxt *Link) *PeSection {
+		// The size below was determined by the specification for array relocations,
+		// and by observing what GCC writes here. If the initarray section grows to
+		// contain more than one constructor entry, the size will need to be 8 * constructor_count.
+		// However, the entire Go runtime is initialized from just one function, so it is unlikely
+		// that this will need to grow in the future.
+		var size int
+		var alignment u32
+		if pe64 {
+			size = 8
+			alignment = IMAGE_SCN_ALIGN_8BYTES
+		} else {
+			size = 4
+			alignment = IMAGE_SCN_ALIGN_4BYTES
+		}
+		val sect = self.addSection(".ctors", size, size)
+		sect.characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | alignment
+		sect.sizeOfRawData = u32(size)
+		ctxt.out.seekSet(i64(sect.pointerToRawData))
+		sect.checkOffset(ctxt.out.offset())
+
+		val init_entry = ctxt.loader.lookup(*flagEntrySymbol, 0)
+		val addr = u64(ctxt.loader.symValue(init_entry)) - ctxt.loader.symSect(init_entry).vaddr
+		if pe64 {
+			ctxt.out.write64(addr)
+		} else {
+			ctxt.out.write32(u32(addr))
+		}
+		return sect
+	}
+
+	// emitRelocations emits relocation entries for go.o in external linking.
+	mut fn emitRelocations(ctxt *Link) {
+		for ctxt.out.offset()&7 != 0 {
+			ctxt.out.write8(0)
+		}
+
+		val ldr = ctxt.loader
+
+		// relocsect relocates symbols from first in section sect, and returns
+		// the total number of relocations emitted.
+		val relocsect = fn(sect *sym.Section, syms []loader.Sym, base u64) int {
+		var syms_ = syms
+			// If main section has no bits, nothing to relocate.
+			if sect.vaddr >= sect.seg.vaddr+sect.seg.filelen {
+				return 0
+			}
+			sect.reloff = u64(ctxt.out.offset())
+			for i, s in syms_ {
+				if !ldr.attrReachable(s) {
+					continue
+				}
+				if u64(ldr.symValue(s)) >= sect.vaddr {
+					syms_ = syms_[i:]
+					break
+				}
+			}
+			val eaddr = i64(sect.vaddr + sect.length)
+			for s in syms_ {
+				if !ldr.attrReachable(s) {
+					continue
+				}
+				if ldr.symValue(s) >= eaddr {
+					break
+				}
+				// Compute external relocations on the go, and pass to PEreloc1
+				// to stream out.
+				val relocs = ldr.relocs(s)
+				for var ri = 0; ri < relocs.count(); ri++ {
+					val r = relocs.at(ri)
+					val rr, ok = extreloc(ctxt, ldr, s, r)
+					if !ok {
+						continue
+					}
+					if rr.xsym == 0 {
+						ctxt.errorf(s, "missing xsym in relocation")
+						continue
+					}
+					if ldr.symDynid(rr.xsym) < 0 {
+						ctxt.errorf(s, "reloc %d to non-coff symbol %s (outer=%s) %d", r.Type(), ldr.symName(r.sym()), ldr.symName(rr.xsym), ldr.symType(r.sym()))
+					}
+					if !thearch.pEreloc1(ctxt.arch, ctxt.out, ldr, s, rr, i64(u64(ldr.symValue(s)+i64(r.off()))-base)) {
+						ctxt.errorf(s, "unsupported obj reloc %v/%d to %s", r.Type(), r.siz(), ldr.symName(r.sym()))
+					}
+				}
+			}
+			sect.rellen = u64(ctxt.out.offset()) - sect.reloff
+			val relocLen = 4 + 4 + 2
+			return int(sect.rellen / relocLen)
+		}
+
+		struct Relsect {
+			peSect *PeSection
+			seg    *sym.Segment
+			syms   []loader.Sym
+		}
+		var sects = []Relsect([
+			(self.textSect, &segtext, ctxt.textp),
+			(self.rdataSect, &segrodata, ctxt.datap),
+			(self.dataSect, &segdata, ctxt.datap),
+		])
+		if len(sehp.pdata) != 0 {
+			sects = append(sects, Relsect(self.pdataSect, &segpdata, sehp.pdata))
+		}
+		if len(sehp.xdata) != 0 {
+			sects = append(sects, Relsect(self.xdataSect, &segxdata, sehp.xdata))
+		}
+		for s in sects {
+			s.peSect.emitRelocations(ctxt.out, fn() int {
+				var n int
+				for sect in s.seg.sections {
+					n += relocsect(sect, s.syms, s.seg.vaddr)
+				}
+				return n
+			})
+		}
+
+	dwarfLoop:
+		for var i = 0; i < len(segdwarf.sections); i++ {
+			val sect = segdwarf.sections[i]
+			val si = dwarfp[i]
+			if si.secSym() != sect.sym ||
+				ldr.symSect(si.secSym()) != sect {
+				panic("inconsistency between dwarfp and Segdwarf")
+			}
+			for pesect in self.sections {
+				if sect.name == pesect.name {
+					pesect.emitRelocations(ctxt.out, fn() int {
+						return relocsect(sect, si.syms, sect.vaddr)
+					})
+					continue dwarfLoop
+				}
+			}
+			errorf("emitRelocations: could not find %q section", sect.name)
+		}
+
+		if self.ctorsSect == nil {
+			return
+		}
+
+		self.ctorsSect.emitRelocations(ctxt.out, fn() int {
+			val dottext = ldr.lookup(".text", 0)
+			ctxt.out.write32(0)
+			ctxt.out.write32(u32(ldr.symDynid(dottext)))
+			switch buildcfg.goarch {
+			default:
+				ctxt.errorf(dottext, "unknown architecture for PE: %q\n", buildcfg.goarch)
+			case "386":
+				ctxt.out.write16(IMAGE_REL_I386_DIR32)
+			case "amd64":
+				ctxt.out.write16(IMAGE_REL_AMD64_ADDR64)
+			case "arm":
+				ctxt.out.write16(IMAGE_REL_ARM_ADDR32)
+			case "arm64":
+				ctxt.out.write16(IMAGE_REL_ARM64_ADDR64)
+			}
+			return 1
+		})
+	}
+
+	// writeSymbol appends symbol s to file f symbol table.
+	// It also sets s.Dynid to written symbol number.
+	mut fn writeSymbol(out *OutBuf, ldr *loader.Loader, s loader.Sym, name string, value i64, sectidx int, typ u16, class u8) {
+		if len(name) > 8 {
+			out.write32(0)
+			out.write32(u32(self.stringTable.add(name)))
+		} else {
+			out.writeStringN(name, 8)
+		}
+		out.write32(u32(value))
+		out.write16(u16(sectidx))
+		out.write16(typ)
+		out.write8(class)
+		out.write8(0) // no aux entries
+
+		ldr.setSymDynid(s, i32(self.symbolCount))
+
+		self.symbolCount++
+	}
+
+	// mapToPESection searches peFile f for s symbol's location.
+	// It returns PE section index, and offset within that section.
+	mut fn mapToPESection(ldr *loader.Loader, s loader.Sym, linkmode LinkMode) (pesectidx int, offset i64, err error) {
+		val sect = ldr.symSect(s)
+		if sect == nil {
+			return 0, 0, fmt.errorf("could not map %s symbol with no section", ldr.symName(s))
+		}
+		if sect.seg == &segtext {
+			return self.textSect.index, i64(u64(ldr.symValue(s)) - segtext.vaddr), nil
+		}
+		if sect.seg == &segrodata {
+			return self.rdataSect.index, i64(u64(ldr.symValue(s)) - segrodata.vaddr), nil
+		}
+		if sect.seg != &segdata {
+			return 0, 0, fmt.errorf("could not map %s symbol with non .text or .rdata or .data section", ldr.symName(s))
+		}
+		val v = u64(ldr.symValue(s)) - segdata.vaddr
+		if linkmode != linkExternal {
+			return self.dataSect.index, i64(v), nil
+		}
+		if ldr.symType(s).isDATA() {
+			return self.dataSect.index, i64(v), nil
+		}
+		// Note: although address of runtime.edata (type sym.SDATA) is at the start of .bss section
+		// it still belongs to the .data section, not the .bss section.
+		if v < segdata.filelen {
+			return self.dataSect.index, i64(v), nil
+		}
+		return self.bssSect.index, i64(v - segdata.filelen), nil
+	}
+
+	// writeSymbols writes all COFF symbol table records.
+	mut fn writeSymbols(ctxt *Link) {
+		val ldr = ctxt.loader
+		val addsym = fn(s loader.Sym) {
+			val t = ldr.symType(s)
+			if ldr.symSect(s) == nil && t != sym.sdynimport && t != sym.shostobj && t != sym.sundefext {
+				return
+			}
+
+			var name = ldr.symName(s)
+
+			// Only windows/386 requires underscore prefix on external symbols.
+			if ctxt.is386() && ctxt.isExternal() &&
+				(t == sym.shostobj || t == sym.sundefext || ldr.attrCgoExport(s) ||
+					// TODO(cuonglm): remove this hack
+					//
+					// Previously, windows/386 requires underscore prefix on external symbols,
+					// but that's only applied for SHOSTOBJ/SUNDEFEXT or cgo export symbols.
+					// "go.buildid" is STEXT, "type.*" is STYPE, thus they are not prefixed
+					// with underscore.
+					//
+					// In external linking mode, the external linker can't resolve them as
+					// external symbols. But we are lucky that they have "." in their name,
+					// so the external linker see them as Forwarder RVA exports. See:
+					//
+					//  - https://docs.microsoft.com/en-us/windows/win32/debug/pe-format#export-address-table
+					//  - https://sourceware.org/git/?p=binutils-gdb.git;a=blob;f=ld/pe-dll.c;h=e7b82ba6ffadf74dc1b9ee71dc13d48336941e51;hb=HEAD#l972
+					//
+					// CL 317917 changes "." to ":" in symbols name, so these symbols can not be
+					// found by external linker anymore. So a hacky way is adding the
+					// underscore prefix for these 2 symbols. I don't have enough knowledge to
+					// verify whether adding the underscore for all STEXT/STYPE symbols are
+					// fine, even if it could be, that would be done in future CL.
+					name == "go:buildid" || name == "type:*") {
+				name = "_" + name
+			}
+
+			name = mangleABIName(ctxt, ldr, s, name)
+
+			var peSymType u16 = IMAGE_SYM_TYPE_NULL
+			switch {
+			case t.isText(), t == sym.sdynimport, t == sym.shostobj, t == sym.sundefext:
+				// Microsoft's PE documentation is contradictory. It says that the symbol's complex type
+				// is stored in the pesym.Type most significant byte, but MSVC, LLVM, and mingw store it
+				// in the 4 high bits of the less significant byte. Also, the PE documentation says that
+				// the basic type for a function should be IMAGE_SYM_TYPE_VOID,
+				// but the reality is that it uses IMAGE_SYM_TYPE_NULL instead.
+				peSymType = IMAGE_SYM_DTYPE_FUNCTION<<4 + IMAGE_SYM_TYPE_NULL
+			}
+			val sect, value, err = self.mapToPESection(ldr, s, ctxt.linkMode)
+			if err != nil {
+				switch t {
+				case sym.sdynimport, sym.shostobj, sym.sundefext:
+				default:
+					ctxt.errorf(s, "addpesym: %v", err)
+				}
+			}
+			var class = IMAGE_SYM_CLASS_EXTERNAL
+			if ldr.isFileLocal(s) || ldr.attrVisibilityHidden(s) || ldr.attrLocal(s) ||
+				(ldr.isContentHashed(s) && ldr.symType(s).isText()) {
+				class = IMAGE_SYM_CLASS_STATIC
+			}
+			self.writeSymbol(ctxt.out, ldr, s, name, value, sect, peSymType, u8(class))
+		}
+
+		if ctxt.linkMode == linkExternal {
+			// Include section symbols as external, because
+			// .ctors and .debug_* section relocations refer to it.
+			for pesect in self.sections {
+				val s = ldr.lookupOrCreateSym(pesect.name, 0)
+				self.writeSymbol(ctxt.out, ldr, s, pesect.name, 0, pesect.index, IMAGE_SYM_TYPE_NULL, IMAGE_SYM_CLASS_STATIC)
+			}
+		}
+
+		// Add special runtime.text and runtime.etext symbols.
+		var s = ldr.lookup("runtime.text", 0)
+		if ldr.symType(s).isText() {
+			addsym(s)
+		}
+		s = ldr.lookup("runtime.etext", 0)
+		if ldr.symType(s).isText() {
+			addsym(s)
+		}
+
+		// Add text symbols.
+		for s in ctxt.textp {
+			addsym(s)
+		}
+
+		val shouldBeInSymbolTable = fn(s loader.Sym) bool {
+			if ldr.attrNotInSymbolTable(s) {
+				return false
+			}
+			val name = ldr.symName(s) // TODO: try not to read the name
+			if name == "" || name[0] == '.' {
+				return false
+			}
+			return true
+		}
+
+		// Add data symbols and external references.
+		for var s = loader.Sym(1); s < loader.Sym(ldr.nSym()); s++ {
+			if !ldr.attrReachable(s) {
+				continue
+			}
+			val t = ldr.symType(s)
+			if t >= sym.selfrxsect && t < sym.sFirstUnallocated { // data sections handled in dodata
+				if t == sym.stlsbss {
+					continue
+				}
+				if !shouldBeInSymbolTable(s) {
+					continue
+				}
+				addsym(s)
+			}
+
+			switch t {
+			case sym.sdynimport, sym.shostobj, sym.sundefext:
+				addsym(s)
+			default:
+				if len(isLabel) > 0 && isLabel[s] {
+					addsym(s)
+				}
+			}
+		}
+	}
+
+	// writeSymbolTableAndStringTable writes out symbol and string tables for peFile f.
+	mut fn writeSymbolTableAndStringTable(ctxt *Link) {
+		self.symtabOffset = ctxt.out.offset()
+
+		// write COFF symbol table
+		if !*flagS || ctxt.linkMode == linkExternal {
+			self.writeSymbols(ctxt)
+		}
+
+		// update COFF file header and section table
+		val size = self.stringTable.size() + 18*self.symbolCount
+		var h *PeSection
+		if ctxt.linkMode != linkExternal {
+			// We do not really need .symtab for go.o, and if we have one, ld
+			// will also include it in the exe, and that will confuse windows.
+			h = self.addSection(".symtab", size, size)
+			h.characteristics = IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_DISCARDABLE
+			h.checkOffset(self.symtabOffset)
+		}
+
+		// write COFF string table
+		self.stringTable.write(ctxt.out)
+		if ctxt.linkMode != linkExternal {
+			h.pad(ctxt.out, u32(size))
+		}
+	}
+
+	// writeFileHeader writes COFF file header for peFile f.
+	mut fn writeFileHeader(ctxt *Link) {
+		var fh pe.FileHeader
+
+		switch ctxt.arch.family {
+		default:
+			exitf("unknown PE architecture: %v", ctxt.arch.family)
+		case sys.amd64:
+			fh.machine = pe.image_FILE_MACHINE_AMD64
+		case sys.i386:
+			fh.machine = pe.image_FILE_MACHINE_I386
+		case sys.arm64:
+			fh.machine = pe.image_FILE_MACHINE_ARM64
+		}
+
+		fh.numberOfSections = u16(len(self.sections))
+
+		// Being able to produce identical output for identical input is
+		// much more beneficial than having build timestamp in the header.
+		fh.timeDateStamp = 0
+
+		if ctxt.linkMode != linkExternal {
+			fh.characteristics = pe.image_FILE_EXECUTABLE_IMAGE
+			switch ctxt.arch.family {
+			case sys.amd64, sys.i386:
+				if ctxt.buildMode != buildModePIE {
+					fh.characteristics |= pe.image_FILE_RELOCS_STRIPPED
+				}
+			}
+		}
+		if pe64 {
+			var oh64 pe.OptionalHeader64
+			fh.sizeOfOptionalHeader = u16(binary.size(&oh64))
+			fh.characteristics |= pe.image_FILE_LARGE_ADDRESS_AWARE
+		} else {
+			var oh pe.OptionalHeader32
+			fh.sizeOfOptionalHeader = u16(binary.size(&oh))
+			fh.characteristics |= pe.image_FILE_32BIT_MACHINE
+		}
+
+		fh.pointerToSymbolTable = u32(self.symtabOffset)
+		fh.numberOfSymbols = u32(self.symbolCount)
+
+		binary.write(ctxt.out, binary.littleEndian, &fh)
+	}
+
+	// writeOptionalHeader writes COFF optional header for peFile f.
+	mut fn writeOptionalHeader(ctxt *Link) {
+		var oh pe.OptionalHeader32
+		var oh64 pe.OptionalHeader64
+
+		if pe64 {
+			oh64.magic = 0x20b // PE32+
+		} else {
+			oh.magic = 0x10b // PE32
+			oh.baseOfData = self.dataSect.virtualAddress
+		}
+
+		// Fill out both oh64 and oh. We only use one. Oh well.
+		oh64.majorLinkerVersion = 3
+		oh.majorLinkerVersion = 3
+		oh64.minorLinkerVersion = 0
+		oh.minorLinkerVersion = 0
+		oh64.sizeOfCode = self.textSect.sizeOfRawData
+		oh.sizeOfCode = self.textSect.sizeOfRawData
+		oh64.sizeOfInitializedData = self.dataSect.sizeOfRawData
+		oh.sizeOfInitializedData = self.dataSect.sizeOfRawData
+		oh64.sizeOfUninitializedData = 0
+		oh.sizeOfUninitializedData = 0
+		if ctxt.linkMode != linkExternal {
+			oh64.addressOfEntryPoint = u32(entryvalue(ctxt) - PEBASE)
+			oh.addressOfEntryPoint = u32(entryvalue(ctxt) - PEBASE)
+		}
+		oh64.baseOfCode = self.textSect.virtualAddress
+		oh.baseOfCode = self.textSect.virtualAddress
+		oh64.imageBase = u64(PEBASE)
+		oh.imageBase = u32(PEBASE)
+		oh64.sectionAlignment = u32(PESECTALIGN)
+		oh.sectionAlignment = u32(PESECTALIGN)
+		oh64.fileAlignment = u32(PEFILEALIGN)
+		oh.fileAlignment = u32(PEFILEALIGN)
+		oh64.majorOperatingSystemVersion = peMinimumTargetMajorVersion
+		oh.majorOperatingSystemVersion = peMinimumTargetMajorVersion
+		oh64.minorOperatingSystemVersion = peMinimumTargetMinorVersion
+		oh.minorOperatingSystemVersion = peMinimumTargetMinorVersion
+		oh64.majorImageVersion = 1
+		oh.majorImageVersion = 1
+		oh64.minorImageVersion = 0
+		oh.minorImageVersion = 0
+		oh64.majorSubsystemVersion = peMinimumTargetMajorVersion
+		oh.majorSubsystemVersion = peMinimumTargetMajorVersion
+		oh64.minorSubsystemVersion = peMinimumTargetMinorVersion
+		oh.minorSubsystemVersion = peMinimumTargetMinorVersion
+		oh64.sizeOfImage = self.nextSectOffset
+		oh.sizeOfImage = self.nextSectOffset
+		oh64.sizeOfHeaders = u32(PEFILEHEADR)
+		oh.sizeOfHeaders = u32(PEFILEHEADR)
+		if windowsgui {
+			oh64.subsystem = pe.image_SUBSYSTEM_WINDOWS_GUI
+			oh.subsystem = pe.image_SUBSYSTEM_WINDOWS_GUI
+		} else {
+			oh64.subsystem = pe.image_SUBSYSTEM_WINDOWS_CUI
+			oh.subsystem = pe.image_SUBSYSTEM_WINDOWS_CUI
+		}
+
+		// Mark as having awareness of terminal services, to avoid ancient compatibility hacks.
+		oh64.dllCharacteristics |= pe.image_DLLCHARACTERISTICS_TERMINAL_SERVER_AWARE
+		oh.dllCharacteristics |= pe.image_DLLCHARACTERISTICS_TERMINAL_SERVER_AWARE
+
+		// Enable DEP
+		oh64.dllCharacteristics |= pe.image_DLLCHARACTERISTICS_NX_COMPAT
+		oh.dllCharacteristics |= pe.image_DLLCHARACTERISTICS_NX_COMPAT
+
+		// The DLL can be relocated at load time.
+		if needPEBaseReloc(ctxt) {
+			oh64.dllCharacteristics |= pe.image_DLLCHARACTERISTICS_DYNAMIC_BASE
+			oh.dllCharacteristics |= pe.image_DLLCHARACTERISTICS_DYNAMIC_BASE
+		}
+
+		// Image can handle a high entropy 64-bit virtual address space.
+		if ctxt.buildMode == buildModePIE {
+			oh64.dllCharacteristics |= pe.image_DLLCHARACTERISTICS_HIGH_ENTROPY_VA
+		}
+
+		// Disable stack growth as we don't want Windows to
+		// fiddle with the thread stack limits, which we set
+		// ourselves to circumvent the stack checks in the
+		// Windows exception dispatcher.
+		// Commit size must be strictly less than reserve
+		// size otherwise reserve will be rounded up to a
+		// larger size, as verified with VMMap.
+
+		// On 64-bit, we always reserve 2MB stacks. "Pure" Go code is
+		// okay with much smaller stacks, but the syscall package
+		// makes it easy to call into arbitrary C code without cgo,
+		// and system calls even in "pure" Go code are actually C
+		// calls that may need more stack than we think.
+		//
+		// The default stack reserve size directly affects only the main
+		// thread.
+		//
+		// For other threads, the runtime explicitly asks the kernel
+		// to use the default stack size so that all stacks are
+		// consistent.
+		//
+		// At thread start, in minit, the runtime queries the OS for
+		// the actual stack bounds so that the stack size doesn't need
+		// to be hard-coded into the runtime.
+		oh64.sizeOfStackReserve = 0x00200000
+		if !iscgo {
+			oh64.sizeOfStackCommit = 0x00001000
+		} else {
+			// TODO(brainman): Maybe remove optional header writing altogether for cgo.
+			// For cgo it is the external linker that is building final executable.
+			// And it probably does not use any information stored in optional header.
+			oh64.sizeOfStackCommit = 0x00200000 - 0x2000 // account for 2 guard pages
+		}
+
+		oh.sizeOfStackReserve = 0x00100000
+		if !iscgo {
+			oh.sizeOfStackCommit = 0x00001000
+		} else {
+			oh.sizeOfStackCommit = 0x00100000 - 0x2000 // account for 2 guard pages
+		}
+
+		oh64.sizeOfHeapReserve = 0x00100000
+		oh.sizeOfHeapReserve = 0x00100000
+		oh64.sizeOfHeapCommit = 0x00001000
+		oh.sizeOfHeapCommit = 0x00001000
+		oh64.numberOfRvaAndSizes = 16
+		oh.numberOfRvaAndSizes = 16
+
+		if pe64 {
+			oh64.dataDirectory = self.dataDirectory
+		} else {
+			oh.dataDirectory = self.dataDirectory
+		}
+
+		if pe64 {
+			binary.write(ctxt.out, binary.littleEndian, &oh64)
+		} else {
+			binary.write(ctxt.out, binary.littleEndian, &oh)
+		}
+	}
+}
+
+var isLabel = make(map<loader.Sym, bool>)
+
+pub fn addPELabelSym(ldr *loader.Loader, s loader.Sym) {
+	isLabel[s] = true
+}
+
+var pefile PeFile
+
+pub fn peinit(ctxt *Link) {
+	var l int
+
+	if ctxt.arch.ptrSize == 8 {
+		// 64-bit architectures
+		pe64 = true
+		var oh64 pe.OptionalHeader64
+		l = binary.size(&oh64)
+	} else {
+		// 32-bit architectures
+		var oh pe.OptionalHeader32
+		l = binary.size(&oh)
+	}
+
+	if ctxt.linkMode == linkExternal {
+		// .rdata section will contain "masks" and "shifts" symbols, and they
+		// need to be aligned to 16-bytes. So make all sections aligned
+		// to 32-byte and mark them all IMAGE_SCN_ALIGN_32BYTES so external
+		// linker will honour that requirement.
+		PESECTALIGN = 32
+		PEFILEALIGN = 0
+		// We are creating an object file. The absolute address is irrelevant.
+		PEBASE = 0
+	} else {
+		// Use the same base image address as MSVC and LLVM.
+		if pe64 {
+			PEBASE = 0x140000000
+		} else {
+			PEBASE = 0x400000
+		}
+	}
+
+	var sh [16]pe.SectionHeader32
+	var fh pe.FileHeader
+	PEFILEHEADR = i32(rnd(i64(len(dosstub)+binary.size(&fh)+l+binary.size(&sh)), PEFILEALIGN))
+	if ctxt.linkMode != linkExternal {
+		PESECTHEADR = i32(rnd(i64(PEFILEHEADR), PESECTALIGN))
+	} else {
+		PESECTHEADR = 0
+	}
+	pefile.nextSectOffset = u32(PESECTHEADR)
+	pefile.nextFileOffset = u32(PEFILEHEADR)
+
+	if ctxt.linkMode == linkInternal {
+		// some mingw libs depend on this symbol, for example, FindPESectionByName
+		for name in [2]string(["__image_base__", "_image_base__"]) {
+			val sb = ctxt.loader.createSymForUpdate(name, 0)
+			sb.setType(sym.sdata)
+			sb.setValue(PEBASE)
+			ctxt.loader.setAttrSpecial(sb.sym(), true)
+			ctxt.loader.setAttrLocal(sb.sym(), true)
+		}
+
+		// The _load_config_used symbol is required to be present on modern
+		// Windows. We later wire this up to the PE data directory.
+		val sb = ctxt.loader.createSymForUpdate("_load_config_used", 0)
+		sb.setType(sym.srodata)
+		sb.setAlign(i32(ctxt.arch.ptrSize))
+		var buf bytes.Buffer
+		if pe64 {
+			val lc = IMAGE_LOAD_CONFIG_DIRECTORY64(
+				size:       u32(binary.size(&IMAGE_LOAD_CONFIG_DIRECTORY64())),
+				guardFlags: IMAGE_GUARD_SECURITY_COOKIE_UNUSED,
+			)
+			binary.write(&buf, binary.littleEndian, &lc)
+		} else {
+			val lc = IMAGE_LOAD_CONFIG_DIRECTORY32(
+				size:       u32(binary.size(&IMAGE_LOAD_CONFIG_DIRECTORY32())),
+				guardFlags: IMAGE_GUARD_SECURITY_COOKIE_UNUSED,
+			)
+			binary.write(&buf, binary.littleEndian, &lc)
+		}
+		sb.setData(buf.bytes())
+		sb.setSize(i64(buf.len()))
+		ctxt.loader.setAttrReachable(sb.sym(), true)
+	}
+
+	HEADR = PEFILEHEADR
+	if *flagRound == -1 {
+		*flagRound = PESECTALIGN
+	}
+	if *flagTextAddr == -1 {
+		*flagTextAddr = rnd(PEBASE, *flagRound) + i64(PESECTHEADR)
+	}
+}
+
+fn pewrite(ctxt *Link) {
+	ctxt.out.seekSet(0)
+	if ctxt.linkMode != linkExternal {
+		ctxt.out.write(dosstub)
+		ctxt.out.writeStringN("PE", 4)
+	}
+
+	pefile.writeFileHeader(ctxt)
+
+	pefile.writeOptionalHeader(ctxt)
+
+	for sect in pefile.sections {
+		sect.write(ctxt.out, ctxt.linkMode)
+	}
+}
+
+fn strput(out *OutBuf, s string) {
+	out.writeString(s)
+	out.write8(0)
+	// string must be padded to even size
+	if (len(s)+1)%2 != 0 {
+		out.write8(0)
+	}
+}
+
+fn initdynimport(ctxt *Link) *Dll {
+	val ldr = ctxt.loader
+	var d *Dll
+
+	dr = nil
+	var m *Imp
+	for var s = loader.Sym(1); s < loader.Sym(ldr.nSym()); s++ {
+		if !ldr.attrReachable(s) || ldr.symType(s) != sym.sdynimport {
+			continue
+		}
+		val dynlib = ldr.symDynimplib(s)
+		for d = dr; d != nil; d = d.next {
+			if d.name == dynlib {
+				m = &Imp()
+				break
+			}
+		}
+
+		if d == nil {
+			d = &Dll()
+			d.name = dynlib
+			d.next = dr
+			dr = d
+			m = &Imp()
+		}
+
+		// Because external link requires properly stdcall decorated name,
+		// all external symbols in runtime use %n to denote that the number
+		// of uinptrs this function consumes. Store the argsize and discard
+		// the %n suffix if any.
+		m.argsize = -1
+		val extName = ldr.symExtname(s)
+		if val i = stringsIndexByte(extName, '%'); i >= 0 {
+			var err error
+			m.argsize, err = strconvAtoi(extName[i+1:])
+			if err != nil {
+				ctxt.errorf(s, "failed to parse stdcall decoration: %v", err)
+			}
+			m.argsize *= ctxt.arch.ptrSize
+			ldr.setSymExtname(s, extName[:i])
+		}
+
+		m.s = s
+		m.next = d.ms
+		d.ms = m
+	}
+
+	if ctxt.isExternal() {
+		// Add real symbol name
+		for var d = dr; d != nil; d = d.next {
+			for m = d.ms; m != nil; m = m.next {
+				val sb = ldr.makeSymbolUpdater(m.s)
+				sb.setType(sym.sdata)
+				sb.grow(i64(ctxt.arch.ptrSize))
+				var dynName = sb.extname()
+				// only windows/386 requires stdcall decoration
+				if ctxt.is386() && m.argsize >= 0 {
+					dynName += fmt.sprintf("@%d", m.argsize)
+				}
+				val dynSym = ldr.createSymForUpdate(dynName, 0)
+				dynSym.setType(sym.shostobj)
+				val r, _ = sb.addRel(objabi.r_ADDR)
+				r.setSym(dynSym.sym())
+				r.setSiz(u8(ctxt.arch.ptrSize))
+			}
+		}
+	} else {
+		val dynamic = ldr.createSymForUpdate(".windynamic", 0)
+		dynamic.setType(sym.swindows)
+		for var d = dr; d != nil; d = d.next {
+			for m = d.ms; m != nil; m = m.next {
+				val sb = ldr.makeSymbolUpdater(m.s)
+				sb.setType(sym.swindows)
+				sb.setValue(dynamic.size())
+				dynamic.setSize(dynamic.size() + i64(ctxt.arch.ptrSize))
+				dynamic.addInteriorSym(m.s)
+			}
+
+			dynamic.setSize(dynamic.size() + i64(ctxt.arch.ptrSize))
+		}
+	}
+
+	return dr
+}
+
+// peimporteddlls returns the gcc command line argument to link all imported
+// DLLs.
+fn peimporteddlls() []string {
+	var dlls []string
+
+	for var d = dr; d != nil; d = d.next {
+		dlls = append(dlls, "-l"+strings.trimSuffix(d.name, ".dll"))
+	}
+
+	return dlls
+}
+
+fn addimports(ctxt *Link, datsect *PeSection) {
+	val ldr = ctxt.loader
+	val startoff = ctxt.out.offset()
+	val dynamic = ldr.lookupOrCreateSym(".windynamic", 0)
+
+	// skip import descriptor table (will write it later)
+	var n = u64(0)
+
+	for var d = dr; d != nil; d = d.next {
+		n++
+	}
+	ctxt.out.seekSet(startoff + i64(binary.size(&IMAGE_IMPORT_DESCRIPTOR()))*i64(n+1))
+
+	// write dll names
+	for var d = dr; d != nil; d = d.next {
+		d.nameoff = u64(ctxt.out.offset()) - u64(startoff)
+		strput(ctxt.out, d.name)
+	}
+
+	// write function names
+	for var d = dr; d != nil; d = d.next {
+		for var m = d.ms; m != nil; m = m.next {
+			m.off = u64(pefile.nextSectOffset) + u64(ctxt.out.offset()) - u64(startoff)
+			ctxt.out.write16(0) // hint
+			strput(ctxt.out, ldr.symExtname(m.s))
+		}
+	}
+
+	// write OriginalFirstThunks
+	val oftbase = u64(ctxt.out.offset()) - u64(startoff)
+
+	n = u64(ctxt.out.offset())
+	for var d = dr; d != nil; d = d.next {
+		d.thunkoff = u64(ctxt.out.offset()) - n
+		for var m = d.ms; m != nil; m = m.next {
+			if pe64 {
+				ctxt.out.write64(m.off)
+			} else {
+				ctxt.out.write32(u32(m.off))
+			}
+		}
+
+		if pe64 {
+			ctxt.out.write64(0)
+		} else {
+			ctxt.out.write32(0)
+		}
+	}
+
+	// add pe section and pad it at the end
+	n = u64(ctxt.out.offset()) - u64(startoff)
+
+	val isect = pefile.addSection(".idata", int(n), int(n))
+	isect.characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE
+	isect.checkOffset(startoff)
+	isect.pad(ctxt.out, u32(n))
+	val endoff = ctxt.out.offset()
+
+	// write FirstThunks (allocated in .data section)
+	val ftbase = u64(ldr.symValue(dynamic)) - u64(datsect.virtualAddress) - u64(PEBASE)
+
+	ctxt.out.seekSet(i64(u64(datsect.pointerToRawData) + ftbase))
+	for var d = dr; d != nil; d = d.next {
+		for var m = d.ms; m != nil; m = m.next {
+			if pe64 {
+				ctxt.out.write64(m.off)
+			} else {
+				ctxt.out.write32(u32(m.off))
+			}
+		}
+
+		if pe64 {
+			ctxt.out.write64(0)
+		} else {
+			ctxt.out.write32(0)
+		}
+	}
+
+	// finally write import descriptor table
+	val out = ctxt.out
+	out.seekSet(startoff)
+
+	for var d = dr; d != nil; d = d.next {
+		out.write32(u32(u64(isect.virtualAddress) + oftbase + d.thunkoff))
+		out.write32(0)
+		out.write32(0)
+		out.write32(u32(u64(isect.virtualAddress) + d.nameoff))
+		out.write32(u32(u64(datsect.virtualAddress) + ftbase + d.thunkoff))
+	}
+
+	out.write32(0) //end
+	out.write32(0)
+	out.write32(0)
+	out.write32(0)
+	out.write32(0)
+
+	// update data directory
+	pefile.dataDirectory[pe.image_DIRECTORY_ENTRY_IMPORT].virtualAddress = isect.virtualAddress
+	pefile.dataDirectory[pe.image_DIRECTORY_ENTRY_IMPORT].size = isect.virtualSize
+	pefile.dataDirectory[pe.image_DIRECTORY_ENTRY_IAT].virtualAddress = u32(ldr.symValue(dynamic) - PEBASE)
+	pefile.dataDirectory[pe.image_DIRECTORY_ENTRY_IAT].size = u32(ldr.symSize(dynamic))
+
+	out.seekSet(endoff)
+}
+
+fn initdynexport(ctxt *Link) {
+	val ldr = ctxt.loader
+	for var s = loader.Sym(1); s < loader.Sym(ldr.nSym()); s++ {
+		if !ldr.attrReachable(s) || !ldr.attrCgoExportDynamic(s) {
+			continue
+		}
+		if len(dexport) >= math.maxUint16 {
+			ctxt.errorf(s, "pe dynexport table is full")
+			errorexit()
+		}
+
+		dexport = append(dexport, s)
+	}
+
+	sort.slice(dexport, fn(i, j int) bool { return ldr.symExtname(dexport[i]) < ldr.symExtname(dexport[j]) })
+}
+
+fn addexports(ctxt *Link) {
+	val ldr = ctxt.loader
+	var e IMAGE_EXPORT_DIRECTORY
+
+	val nexport = len(dexport)
+	var size = binary.size(&e) + 10*nexport + len(*flagOutfile) + 1
+	for s in dexport {
+		size += len(ldr.symExtname(s)) + 1
+	}
+
+	if nexport == 0 {
+		return
+	}
+
+	val sect = pefile.addSection(".edata", size, size)
+	sect.characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ
+	sect.checkOffset(ctxt.out.offset())
+	val va = int(sect.virtualAddress)
+	pefile.dataDirectory[pe.image_DIRECTORY_ENTRY_EXPORT].virtualAddress = u32(va)
+	pefile.dataDirectory[pe.image_DIRECTORY_ENTRY_EXPORT].size = sect.virtualSize
+
+	val vaName = va + binary.size(&e) + nexport*4
+	val vaAddr = va + binary.size(&e)
+	val vaNa = va + binary.size(&e) + nexport*8
+
+	e.characteristics = 0
+	e.majorVersion = 0
+	e.minorVersion = 0
+	e.numberOfFunctions = u32(nexport)
+	e.numberOfNames = u32(nexport)
+	e.name = u32(va+binary.size(&e)) + u32(nexport)*10 // Program names.
+	e.base = 1
+	e.addressOfFunctions = u32(vaAddr)
+	e.addressOfNames = u32(vaName)
+	e.addressOfNameOrdinals = u32(vaNa)
+
+	val out = ctxt.out
+
+	// put IMAGE_EXPORT_DIRECTORY
+	binary.write(out, binary.littleEndian, &e)
+
+	// put EXPORT Address Table
+	for s in dexport {
+		out.write32(u32(ldr.symValue(s) - PEBASE))
+	}
+
+	// put EXPORT Name Pointer Table
+	var v = int(e.name + u32(len(*flagOutfile)) + 1)
+
+	for s in dexport {
+		out.write32(u32(v))
+		v += len(ldr.symExtname(s)) + 1
+	}
+
+	// put EXPORT Ordinal Table
+	for var i = 0; i < nexport; i++ {
+		out.write16(u16(i))
+	}
+
+	// put Names
+	out.writeStringN(*flagOutfile, len(*flagOutfile)+1)
+
+	for s in dexport {
+		val name = ldr.symExtname(s)
+		out.writeStringN(name, len(name)+1)
+	}
+	sect.pad(out, u32(size))
+}
+
+// peBaseRelocEntry represents a single relocation entry.
+struct PeBaseRelocEntry {
+	typeOff u16
+}
+
+// peBaseRelocBlock represents a Base Relocation Block. A block
+// is a collection of relocation entries in a page, where each
+// entry describes a single relocation.
+// The block page RVA (Relative Virtual Address) is the index
+// into peBaseRelocTable.blocks.
+struct PeBaseRelocBlock {
+	entries []PeBaseRelocEntry
+}
+
+// pePages is a type used to store the list of pages for which there
+// are base relocation blocks. This is defined as a type so that
+// it can be sorted.
+type PePages []u32
+
+// A PE base relocation table is a list of blocks, where each block
+// contains relocation information for a single page. The blocks
+// must be emitted in order of page virtual address.
+// See https://docs.microsoft.com/en-us/windows/desktop/debug/pe-format#the-reloc-section-image-only
+struct PeBaseRelocTable {
+	blocks map<u32, PeBaseRelocBlock>
+
+	// pePages is a list of keys into blocks map.
+	// It is stored separately for ease of sorting.
+	pages PePages
+
+	mut fn init(ctxt *Link) {
+		self.blocks = make(map<u32, PeBaseRelocBlock>)
+	}
+
+	mut fn addentry(ldr *loader.Loader, s loader.Sym, r *loader.Reloc) {
+		// pageSize is the size in bytes of a page
+		// described by a base relocation block.
+		val pageSize = 0x1000
+		val pageMask = pageSize - 1
+
+		val addr = ldr.symValue(s) + i64(r.off()) - PEBASE
+		val page = u32(addr &^ pageMask)
+		val off = u32(addr & pageMask)
+
+		val b, ok = self.blocks[page]
+		if !ok {
+			self.pages = append(self.pages, page)
+		}
+
+		val e = PeBaseRelocEntry(
+			typeOff: u16(off & 0xFFF),
+		)
+
+		// Set entry type
+		switch r.siz() {
+		default:
+			exitf("unsupported relocation size %d\n", r.siz)
+		case 4:
+			e.typeOff |= u16(IMAGE_REL_BASED_HIGHLOW << 12)
+		case 8:
+			e.typeOff |= u16(IMAGE_REL_BASED_DIR64 << 12)
+		}
+
+		b.entries = append(b.entries, e)
+		self.blocks[page] = b
+	}
+
+	mut fn write(ctxt *Link) {
+		val out = ctxt.out
+
+		// sort the pages array
+		slices.sort(self.pages)
+
+		// .reloc section must be 32-bit aligned
+		if out.offset()&3 != 0 {
+			errorf("internal error, start of .reloc not 32-bit aligned")
+		}
+
+		for p in self.pages {
+			val b = self.blocks[p]
+
+			// Add a dummy entry at the end of the list if we have an
+			// odd number of entries, so as to ensure that the next
+			// block starts on a 32-bit boundary (see issue 68260).
+			if len(b.entries)&1 != 0 {
+				b.entries = append(b.entries, PeBaseRelocEntry())
+			}
+
+			val sizeOfPEbaseRelocBlock = 8 // 2 * sizeof(uint32)
+			val blockSize = u32(sizeOfPEbaseRelocBlock + len(b.entries)*2)
+			out.write32(p)
+			out.write32(blockSize)
+
+			for e in b.entries {
+				out.write16(e.typeOff)
+			}
+		}
+	}
+}
+
+fn addPEBaseRelocSym(ldr *loader.Loader, s loader.Sym, rt *PeBaseRelocTable) {
+	val relocs = ldr.relocs(s)
+	for var ri = 0; ri < relocs.count(); ri++ {
+		val r = relocs.at(ri)
+		if r.Type() >= objabi.elfRelocOffset {
+			continue
+		}
+		if r.siz() == 0 { // informational relocation
+			continue
+		}
+		val rs = r.sym()
+		if rs == 0 {
+			continue
+		}
+		if !ldr.attrReachable(s) {
+			continue
+		}
+
+		switch r.Type() {
+		default:
+		case objabi.r_ADDR:
+			rt.addentry(ldr, s, &r)
+		}
+	}
+}
+
+fn needPEBaseReloc(ctxt *Link) bool {
+	// Non-PIE x86 binaries don't need the base relocation table.
+	// Everyone else does.
+	if (ctxt.arch.family == sys.i386 || ctxt.arch.family == sys.amd64) && ctxt.buildMode != buildModePIE {
+		return false
+	}
+	return true
+}
+
+fn addPEBaseReloc(ctxt *Link) {
+	if !needPEBaseReloc(ctxt) {
+		return
+	}
+
+	var rt PeBaseRelocTable
+	rt.init(ctxt)
+
+	// Get relocation information
+	val ldr = ctxt.loader
+	for s in ctxt.textp {
+		addPEBaseRelocSym(ldr, s, &rt)
+	}
+	for s in ctxt.datap {
+		addPEBaseRelocSym(ldr, s, &rt)
+	}
+
+	// Write relocation information
+	val startoff = ctxt.out.offset()
+	rt.write(ctxt)
+	val size = ctxt.out.offset() - startoff
+
+	// Add a PE section and pad it at the end
+	val rsect = pefile.addSection(".reloc", int(size), int(size))
+	rsect.characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_DISCARDABLE
+	rsect.checkOffset(startoff)
+	rsect.pad(ctxt.out, u32(size))
+
+	pefile.dataDirectory[pe.image_DIRECTORY_ENTRY_BASERELOC].virtualAddress = rsect.virtualAddress
+	pefile.dataDirectory[pe.image_DIRECTORY_ENTRY_BASERELOC].size = rsect.virtualSize
+}
+
+fn setpersrc(ctxt *Link, syms []loader.Sym) {
+	if len(rsrcsyms) != 0 {
+		errorf("too many .rsrc sections")
+	}
+	rsrcsyms = syms
+}
+
+fn addpersrc(ctxt *Link) {
+	if len(rsrcsyms) == 0 {
+		return
+	}
+
+	var size i64
+	for rsrcsym in rsrcsyms {
+		size += ctxt.loader.symSize(rsrcsym)
+	}
+	val h = pefile.addSection(".rsrc", int(size), int(size))
+	h.characteristics = IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_INITIALIZED_DATA
+	h.checkOffset(ctxt.out.offset())
+
+	for rsrcsym in rsrcsyms {
+		// A split resource happens when the actual resource data and its relocations are
+		// split across multiple sections, denoted by a $01 or $02 at the end of the .rsrc
+		// section name.
+		val splitResources = strings.contains(ctxt.loader.symName(rsrcsym), ".rsrc$")
+		val relocs = ctxt.loader.relocs(rsrcsym)
+		val data = ctxt.loader.data(rsrcsym)
+		for var ri = 0; ri < relocs.count(); ri++ {
+			val r = relocs.at(ri)
+			val p = data[r.off():]
+			var val = u32(i64(h.virtualAddress) + r.add())
+			if splitResources {
+				// If we're a split resource section, and that section has relocation
+				// symbols, then the data that it points to doesn't actually begin at
+				// the virtual address listed in this current section, but rather
+				// begins at the section immediately after this one. So, in order to
+				// calculate the proper virtual address of the data it's pointing to,
+				// we have to add the length of this section to the virtual address.
+				// This works because .rsrc sections are divided into two (but not more)
+				// of these sections.
+				val += u32(len(data))
+			}
+			binary.littleEndian.putUint32(p, val)
+		}
+		ctxt.out.write(data)
+	}
+	h.pad(ctxt.out, u32(size))
+
+	// update data directory
+	pefile.dataDirectory[pe.image_DIRECTORY_ENTRY_RESOURCE].virtualAddress = h.virtualAddress
+	pefile.dataDirectory[pe.image_DIRECTORY_ENTRY_RESOURCE].size = h.virtualSize
+}
+
+fn asmbPe(ctxt *Link) {
+	val t = pefile.addSection(".text", int(segtext.length), int(segtext.length))
+	t.characteristics = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ
+	if ctxt.linkMode == linkExternal {
+		// some data symbols (e.g. masks) end up in the .text section, and they normally
+		// expect larger alignment requirement than the default text section alignment.
+		t.characteristics |= IMAGE_SCN_ALIGN_32BYTES
+	}
+	t.checkSegment(&segtext)
+	pefile.textSect = t
+
+	val ro = pefile.addSection(".rdata", int(segrodata.length), int(segrodata.length))
+	ro.characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ
+	if ctxt.linkMode == linkExternal {
+		// some data symbols (e.g. masks) end up in the .rdata section, and they normally
+		// expect larger alignment requirement than the default text section alignment.
+		ro.characteristics |= IMAGE_SCN_ALIGN_32BYTES
+	}
+	ro.checkSegment(&segrodata)
+	pefile.rdataSect = ro
+
+	// This should have been added in Peinit and by now is part of the
+	// just-written .rdata section.
+	val s = ctxt.loader.lookup("_load_config_used", 0)
+	if s != 0 {
+		pefile.dataDirectory[pe.image_DIRECTORY_ENTRY_LOAD_CONFIG].virtualAddress = u32(ctxt.loader.symValue(s) - PEBASE)
+		pefile.dataDirectory[pe.image_DIRECTORY_ENTRY_LOAD_CONFIG].size = u32(ctxt.loader.symSize(s))
+	}
+
+	var d *PeSection
+	if ctxt.linkMode != linkExternal {
+		d = pefile.addSection(".data", int(segdata.length), int(segdata.filelen))
+		d.characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE
+		d.checkSegment(&segdata)
+		pefile.dataSect = d
+	} else {
+		d = pefile.addSection(".data", int(segdata.filelen), int(segdata.filelen))
+		d.characteristics = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_ALIGN_32BYTES
+		d.checkSegment(&segdata)
+		pefile.dataSect = d
+
+		val b = pefile.addSection(".bss", int(segdata.length-segdata.filelen), 0)
+		b.characteristics = IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_ALIGN_32BYTES
+		b.pointerToRawData = 0
+		pefile.bssSect = b
+	}
+
+	pefile.addSEH(ctxt)
+	pefile.addDWARF()
+
+	if ctxt.linkMode == linkExternal {
+		pefile.ctorsSect = pefile.addInitArray(ctxt)
+	}
+
+	ctxt.out.seekSet(i64(pefile.nextFileOffset))
+	if ctxt.linkMode != linkExternal {
+		addimports(ctxt, d)
+		addexports(ctxt)
+		addPEBaseReloc(ctxt)
+	}
+	pefile.writeSymbolTableAndStringTable(ctxt)
+	addpersrc(ctxt)
+	if ctxt.linkMode == linkExternal {
+		pefile.emitRelocations(ctxt)
+	}
+
+	pewrite(ctxt)
+}
+
+// peCreateExportFile creates a file with exported symbols for Windows .def files.
+// ld will export all symbols, even those not marked for export, unless a .def file is provided.
+fn peCreateExportFile(ctxt *Link, libName string) (fname string) {
+	fname = filepath.join(*flagTmpdir, "export_file.def")
+	var buf bytes.Buffer
+
+	if ctxt.buildMode == buildModeCShared {
+		fmt.fprintf(&buf, "LIBRARY %q\n", libName)
+	}
+	buf.writeString("EXPORTS\n")
+
+	val ldr = ctxt.loader
+	var exports []string
+	for s in ldr.forAllCgoExportStatic() {
+		val extname = ldr.symExtname(s)
+		if !strings.hasPrefix(extname, "_cgoexp_") {
+			continue
+		}
+		if ldr.isFileLocal(s) {
+			continue // Only export non-static symbols
+		}
+		// Retrieve the name of the initial symbol
+		// exported by cgo.
+		// The corresponding Go symbol is:
+		// _cgoexp_hashcode_symname.
+		val name = strings.splitN(extname, "_", 4)[3]
+		exports = append(exports, name)
+	}
+	if len(exports) == 0 {
+		// See runtime/cgo/windows.go for details.
+		exports = append(exports, "_cgo_stub_export")
+	}
+	sort.strings(exports)
+	buf.writeString(strings.join(exports, "\n"))
+
+	val err = os.writeFile(fname, buf.bytes(), 0666)
+	if err != nil {
+		errorf("WriteFile %s failed: %v", fname, err)
+	}
+
+	return fname
+}

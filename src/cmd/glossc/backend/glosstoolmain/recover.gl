@@ -1,0 +1,214 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package glosstoolmain
+
+import (
+	"bytes"
+	"fmt"
+	"go/format"
+	"os"
+
+	"cmd/glossc/backend/syntax"
+)
+
+// expandRecover rewrites Go's recover handlers that set a named result
+// through a pointer, which Gloss can't make, into handlers that return
+// the result's new value:
+//
+//	func errRecover(errp *error) {        func errRecover(e any, errp error) error {
+//		e := recover()                         if e != nil {
+//		if e != nil {                              errp = e.(error)
+//			*errp = e.(error)                  }
+//		}                                      return errp
+//	}                                      }
+//
+//	defer errRecover(&err)                 defer func() { err = errRecover(recover(), err) }()
+//
+// (recover still runs in the deferred function, as it must.) A handler is
+// rewritten only if all its uses are such deferred calls. Like
+// expandFallthrough, it works on the Go source before type-checking.
+fn expandRecover(names []string, srcs [][]byte) ([][]byte, error) {
+	var files []*syntax.File
+	for i, name in names {
+		val f, err = syntax.parse(syntax.newFileBase(name), bytes.newReader(srcs[i]), nil, nil, 0)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, f)
+	}
+	// The handlers: functions and methods with one pointer parameter
+	// whose body starts with v := recover().
+	struct Handler {
+		decl  *syntax.FuncDecl
+		param *syntax.Field
+		elem  syntax.Expr
+		recv  *syntax.CallExpr // the recover() call
+		file  int
+	}
+	val handlers = map<string, *Handler>({})
+	for fi, f in files {
+		for d in f.declList {
+			val fd, ok = d.(*syntax.FuncDecl)
+			if !ok || fd.body == nil || len(fd.Type.paramList) != 1 || fd.Type.resultList != nil || len(fd.body.list) == 0 {
+				continue
+			}
+			val star, ok = fd.Type.paramList[0].Type.(*syntax.Operation)
+			if !ok || star.op != syntax.mul || star.y != nil || fd.Type.paramList[0].name == nil {
+				continue
+			}
+			// The first statement calls recover(): e := recover(),
+			// if e := recover(); ..., switch p := recover().(type).
+			var rc *syntax.CallExpr
+			syntax.inspect(fd.body.list[0], fn(n syntax.Node) bool {
+				if val c, ok = n.(*syntax.CallExpr); ok && rc == nil {
+					if val fn_, ok = c.fun.(*syntax.Name); ok && fn_.value == "recover" && len(c.argList) == 0 {
+						rc = c
+					}
+				}
+				val _, lit = n.(*syntax.FuncLit)
+				val _, block = n.(*syntax.BlockStmt)
+				return rc == nil && !lit && !block
+			})
+			if rc == nil {
+				continue
+			}
+			handlers[fd.name.value] = &Handler(fd, fd.Type.paramList[0], star.x, rc, fi)
+		}
+	}
+	if len(handlers) == 0 {
+		return srcs, nil
+	}
+	// The deferred calls, and the handlers used otherwise.
+	struct Site {
+		stmt *syntax.CallStmt
+		h    *Handler
+		arg  syntax.Expr // the x of &x
+		file int
+	}
+	var sites []Site
+	val bad = map<string, bool>({})
+	val handlerName = fn(fun syntax.Expr) string {
+		switch typeof(fun) {
+		case *syntax.Name:
+			return fun.value
+		case *syntax.SelectorExpr:
+			return fun.sel.value
+		}
+		return ""
+	}
+	val inDefer = map<syntax.Node, bool>({}) // the handler names that are fine
+	for _, h in handlers {
+		inDefer[h.decl.name] = true
+	}
+	for fi, f in files {
+		syntax.inspect(f, fn(n syntax.Node) bool {
+			if val cs, ok = n.(*syntax.CallStmt); ok && cs.tok == syntax.Defer {
+				val call, _ = cs.call.(*syntax.CallExpr)
+				if call == nil {
+					return true
+				}
+				if val h = handlers[handlerName(call.fun)]; h != nil && len(call.argList) == 1 {
+					if val a, ok = call.argList[0].(*syntax.Operation); ok && a.op == syntax.and && a.y == nil {
+						switch typeof(a.x) {
+						case *syntax.Name, *syntax.SelectorExpr: // &err, &dec.err
+							sites = append(sites, Site(cs, h, a.x, fi))
+							inDefer[call.fun] = true
+							if val sel, ok = call.fun.(*syntax.SelectorExpr); ok {
+								inDefer[sel.sel] = true
+							}
+							return true
+						}
+					}
+				}
+			}
+			switch typeof(n) {
+			case *syntax.Name:
+				// (A method handler is used through a selector: a name
+				// recover is the builtin.)
+				if val h = handlers[n.value]; h != nil && h.decl.recv == nil && !inDefer[n] {
+					bad[n.value] = true
+				}
+			case *syntax.SelectorExpr:
+				if val h = handlers[n.sel.value]; h != nil && h.decl.recv != nil && !inDefer[n] {
+					bad[n.sel.value] = true
+				}
+				if inDefer[n] {
+					return false
+				}
+			}
+			return true
+		})
+	}
+	val xs = make([]*Fixer, len(files))
+	for i, _ in files {
+		xs[i] = newFixer(srcs[i])
+	}
+	val done = map<*Handler, bool>({})
+	for s in sites {
+		if bad[s.h.decl.name.value] {
+			continue
+		}
+		var x = xs[s.file]
+		val v = x.text(s.arg)
+		val o, e = x.off(syntax.startPos(s.stmt.call)), x.end(s.stmt.call)
+		x.replace(o, e, fmt.sprintf("func() { %s = %s(recover(), %s) }()", v, x.text(s.stmt.call.(*syntax.CallExpr).fun), v))
+		if done[s.h] {
+			continue
+		}
+		done[s.h] = true
+		var src []byte
+		x, src = xs[s.h.file], srcs[s.h.file]
+		val fd, param = s.h.decl, s.h.param
+		val pname = param.name.value
+		// The parameters and the result.
+		val po, pe = x.off(syntax.startPos(param.name)), x.end(param.Type)
+		val recv = s.h.recv
+		val ev = "recovered_"
+		val elem = x.text(s.h.elem)
+		x.replace(po, pe, ev+" any, "+pname+" "+elem)
+		val rp = pe + bytes.indexByte(src[pe:], ')')
+		x.replace(rp+1, rp+1, " "+elem)
+		// recover() is the recovered value.
+		x.replace(x.off(syntax.startPos(recv)), x.end(recv), ev)
+		// *p is p; return is return p.
+		syntax.inspect(fd.body, fn(n syntax.Node) bool {
+			switch typeof(n) {
+			case *syntax.FuncLit:
+				return false
+			case *syntax.Operation:
+				if n.op == syntax.mul && n.y == nil {
+					if val nm, ok = n.x.(*syntax.Name); ok && nm.value == pname {
+						val o = x.off(n.pos())
+						x.replace(o, o+1, "")
+					}
+				}
+			case *syntax.ReturnStmt:
+				if n.results == nil {
+					val o = x.off(n.pos())
+					x.replace(o, o+len("return"), "return "+pname)
+				}
+			}
+			return true
+		})
+		val rb = x.off(fd.body.rbrace)
+		x.replace(rb, rb, "\treturn "+pname+"\n")
+	}
+	val outs = make([][]byte, len(files))
+	for i, x in xs {
+		var out, err = x.apply()
+		if err != nil {
+			return nil, err
+		}
+		if len(x.edits) > 0 {
+			if val formatted, err = format.source(out); err == nil {
+				out = formatted
+			} else if os.getenv("GLOSSPORTDEBUG") != "" {
+				fmt.fprintf(os.stderr, "---- %s after expandRecover (%v):\n%s", names[i], err, out)
+			}
+		}
+		outs[i] = out
+	}
+	return outs, nil
+}

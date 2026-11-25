@@ -1,0 +1,601 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssagen
+
+import (
+	"fmt"
+	"internal/buildcfg"
+	"log"
+	"os"
+	"strings"
+
+	"cmd/glossc/backend/abi"
+	"cmd/glossc/backend/base"
+	"cmd/glossc/backend/ir"
+	"cmd/glossc/backend/objw"
+	"cmd/glossc/backend/typecheck"
+	"cmd/glossc/backend/types"
+	"cmd/glossc/internal/obj"
+	"cmd/glossc/internal/obj/wasm"
+
+	"internal/abi" as rtabi
+)
+
+// SymABIs records information provided by the assembler about symbol
+// definition ABIs and reference ABIs.
+pub struct SymABIs {
+	defs map<string, obj.ABI>
+	refs map<string, obj.ABISet>
+
+	// canonicalize returns the canonical name used for a linker symbol in
+	// s's maps. Symbols in this package may be written either as "".X or
+	// with the package's import path already in the symbol. This rewrites
+	// both to use the full path, which matches compiler-generated linker
+	// symbol names.
+	mut fn canonicalize(linksym string) string {
+		if strings.hasPrefix(linksym, `"".`) {
+			panic("non-canonical symbol name: " + linksym)
+		}
+		return linksym
+	}
+
+	// ReadSymABIs reads a symabis file that specifies definitions and
+	// references of text symbols by ABI.
+	//
+	// The symabis format is a set of lines, where each line is a sequence
+	// of whitespace-separated fields. The first field is a verb and is
+	// either "def" for defining a symbol ABI or "ref" for referencing a
+	// symbol using an ABI. For both "def" and "ref", the second field is
+	// the symbol name and the third field is the ABI name, as one of the
+	// named cmd/internal/obj.ABI constants.
+	pub mut fn readSymABIs(file string) {
+		val data, err = os.readFile(file).get()
+		if err != nil {
+			log.fatalf("-symabis: %v", err)
+		}
+
+		for lineNum, line in strings.split(string(data), "\n") {
+			lineNum++ // 1-based
+			line = strings.trimSpace(line)
+			if line == "" || strings.hasPrefix(line, "#") {
+				continue
+			}
+
+			val parts = strings.fields(line)
+			switch parts[0] {
+			case "def", "ref":
+				// Parse line.
+				if len(parts) != 3 {
+					log.fatalf(`%s:%d: invalid symabi: syntax is "%s sym abi"`, file, lineNum, parts[0])
+				}
+				var sym, abistr = parts[1], parts[2]
+				val abi, valid = obj.parseABI(abistr)
+				if !valid {
+					log.fatalf(`%s:%d: invalid symabi: unknown abi "%s"`, file, lineNum, abistr)
+				}
+
+				sym = self.canonicalize(sym)
+
+				// Record for later.
+				if parts[0] == "def" {
+					self.defs[sym] = abi
+					base.ctxt.dwTextCount++
+				} else {
+					self.refs[sym] |= obj.abiSetOf(abi)
+				}
+			default:
+				log.fatalf(`%s:%d: invalid symabi type "%s"`, file, lineNum, parts[0])
+			}
+		}
+	}
+
+	// HasDef returns whether the given symbol has an assembly definition.
+	pub mut fn hasDef(sym *types.Sym) bool {
+		var symName = sym.linkname
+		if symName == "" {
+			symName = sym.pkg.prefix + "." + sym.name
+		}
+		symName = self.canonicalize(symName)
+
+		val _, hasDefABI = self.defs[symName]
+		return hasDefABI
+	}
+
+	// GenABIWrappers applies ABI information to Funcs and generates ABI
+	// wrapper functions where necessary.
+	pub mut fn genABIWrappers() {
+		// For cgo exported symbols, we tell the linker to export the
+		// definition ABI to C. That also means that we don't want to
+		// create ABI wrappers even if there's a linkname.
+		//
+		// TODO(austin): Maybe we want to create the ABI wrappers, but
+		// ensure the linker exports the right ABI definition under
+		// the unmangled name?
+		val cgoExports = make(map<string, []*[]string>)
+		for i, prag in typecheck.target.cgoPragmas {
+			switch prag[0] {
+			case "cgo_export_static", "cgo_export_dynamic":
+				val symName = self.canonicalize(prag[1])
+				val pprag = &typecheck.target.cgoPragmas[i]
+				cgoExports[symName] = append(cgoExports[symName], pprag)
+			}
+		}
+
+		// Apply ABI defs and refs to Funcs and generate wrappers.
+		//
+		// This may generate new decls for the wrappers, but we
+		// specifically *don't* want to visit those, lest we create
+		// wrappers for wrappers.
+		for fn_ in typecheck.target.funcs {
+			val nam = fn_.nname
+			if ir.isBlank(nam) {
+				continue
+			}
+			val sym = nam.sym()
+
+			var symName = sym.linkname
+			if symName == "" {
+				symName = sym.pkg.prefix + "." + sym.name
+			}
+			symName = self.canonicalize(symName)
+
+			// Apply definitions.
+			val defABI, hasDefABI = self.defs[symName]
+			if hasDefABI {
+				if len(fn_.body) != 0 {
+					base.errorfAt(fn_.pos(), 0, "%v defined in both Go and assembly", fn_)
+				}
+				fn_.abi = defABI
+			}
+
+			if fn_.pragma&ir.cgoUnsafeArgs != 0 {
+				// CgoUnsafeArgs indicates the function (or its callee) uses
+				// offsets to dispatch arguments, which currently using ABI0
+				// frame layout. Pin it to ABI0.
+				fn_.abi = obj.abi0
+				// Propagate linkname attribute, which was set on the ABIInternal
+				// symbol.
+				if sym.linksym().isLinkname() {
+					sym.linksymABI(fn_.abi).set(obj.attrLinkname, true)
+				}
+				if sym.linksym().isLinknameStd() {
+					sym.linksymABI(fn_.abi).set(obj.attrLinknameStd, true)
+				}
+			}
+
+			// If cgo-exported, add the definition ABI to the cgo
+			// pragmas.
+			val cgoExport = cgoExports[symName]
+			for pprag in cgoExport {
+				// The export pragmas have the form:
+				//
+				//   cgo_export_* <local> [<remote>]
+				//
+				// If <remote> is omitted, it's the same as
+				// <local>.
+				//
+				// Expand to
+				//
+				//   cgo_export_* <local> <remote> <ABI>
+				if len(*pprag) == 2 {
+					*pprag = append(*pprag, (*pprag)[1])
+				}
+				// Add the ABI argument.
+				*pprag = append(*pprag, fn_.abi.string())
+			}
+
+			// Apply references.
+			if val abis, ok = self.refs[symName]; ok {
+				fn_.abiRefs |= abis
+			}
+			// Assume all functions are referenced at least as
+			// ABIInternal, since they may be referenced from
+			// other packages.
+			fn_.abiRefs.set(obj.abiInternal, true)
+
+			// If a symbol is defined in this package (either in
+			// Go or assembly) and given a linkname, it may be
+			// referenced from another package, so make it
+			// callable via any ABI. It's important that we know
+			// it's defined in this package since other packages
+			// may "pull" symbols using linkname and we don't want
+			// to create duplicate ABI wrappers.
+			//
+			// However, if it's given a linkname for exporting to
+			// C, then we don't make ABI wrappers because the cgo
+			// tool wants the original definition.
+			val hasBody = len(fn_.body) != 0
+			if sym.linkname != "" && (hasBody || hasDefABI) && len(cgoExport) == 0 {
+				fn_.abiRefs |= obj.abiSetCallable
+			}
+
+			// Double check that cgo-exported symbols don't get
+			// any wrappers.
+			if len(cgoExport) > 0 && fn_.abiRefs&^obj.abiSetOf(fn_.abi) != 0 {
+				base.fatalf("cgo exported function %v cannot have ABI wrappers", fn_)
+			}
+
+			if !buildcfg.experiment.regabiWrappers {
+				continue
+			}
+
+			forEachWrapperABI(fn_, makeABIWrapper)
+		}
+	}
+}
+
+pub fn newSymABIs() *SymABIs {
+	return &SymABIs(
+		defs: make(map<string, obj.ABI>),
+		refs: make(map<string, obj.ABISet>),
+	)
+}
+
+fn forEachWrapperABI(fn_ *ir.Func, cb fn(fn_ *ir.Func, wrapperABI obj.ABI)) {
+	val need = fn_.abiRefs &^ obj.abiSetOf(fn_.abi)
+	if need == 0 {
+		return
+	}
+
+	for var wrapperABI = obj.ABI(0); wrapperABI < obj.abiCount; wrapperABI++ {
+		if !need.get(wrapperABI) {
+			continue
+		}
+		cb(fn_, wrapperABI)
+	}
+}
+
+// makeABIWrapper creates a new function that will be called with
+// wrapperABI and calls "f" using f.ABI.
+fn makeABIWrapper(f *ir.Func, wrapperABI obj.ABI) {
+	if base.debug.abiWrap != 0 {
+		fmt.fprintf(os.stderr, "=-= %v to %v wrapper for %v\n", wrapperABI, f.abi, f)
+	}
+
+	// Q: is this needed?
+	val savepos = base.pos
+	val savedcurfn = ir.curFunc
+
+	val pos = base.autogeneratedPos
+	base.pos = pos
+
+	// At the moment we don't support wrapping a method, we'd need machinery
+	// below to handle the receiver. Panic if we see this scenario.
+	val ft = f.nname.Type()
+	if ft.numRecvs() != 0 {
+		base.errorfAt(f.pos(), 0, "makeABIWrapper support for wrapping methods not implemented")
+		return
+	}
+
+	// Reuse f's types.Sym to create a new ODCLFUNC/function.
+	// TODO(mdempsky): Means we can't set sym.Def in Declfunc, ugh.
+	val fn_ = ir.newFunc(pos, pos, f.sym(), types.newSignature(nil,
+		typecheck.newFuncParams(ft.params()),
+		typecheck.newFuncParams(ft.results())))
+	fn_.abi = wrapperABI
+	typecheck.declFunc(fn_)
+
+	fn_.setABIWrapper(true)
+	fn_.setDupok(true)
+
+	// Propagate linkname attribute.
+	fn_.linksymABI(fn_.abi).set(obj.attrLinkname, f.linksym().isLinkname())
+	fn_.linksymABI(fn_.abi).set(obj.attrLinknameStd, f.linksym().isLinknameStd())
+
+	// ABI0-to-ABIInternal wrappers will be mainly loading params from
+	// stack into registers (and/or storing stack locations back to
+	// registers after the wrapped call); in most cases they won't
+	// need to allocate stack space, so it should be OK to mark them
+	// as NOSPLIT in these cases. In addition, my assumption is that
+	// functions written in assembly are NOSPLIT in most (but not all)
+	// cases. In the case of an ABIInternal target that has too many
+	// parameters to fit into registers, the wrapper would need to
+	// allocate stack space, but this seems like an unlikely scenario.
+	// Hence: mark these wrappers NOSPLIT.
+	//
+	// ABIInternal-to-ABI0 wrappers on the other hand will be taking
+	// things in registers and pushing them onto the stack prior to
+	// the ABI0 call, meaning that they will always need to allocate
+	// stack space. If the compiler marks them as NOSPLIT this seems
+	// as though it could lead to situations where the linker's
+	// nosplit-overflow analysis would trigger a link failure. On the
+	// other hand if they not tagged NOSPLIT then this could cause
+	// problems when building the runtime (since there may be calls to
+	// asm routine in cases where it's not safe to grow the stack). In
+	// most cases the wrapper would be (in effect) inlined, but are
+	// there (perhaps) indirect calls from the runtime that could run
+	// into trouble here.
+	// FIXME: at the moment all.bash does not pass when I leave out
+	// NOSPLIT for these wrappers, so all are currently tagged with NOSPLIT.
+	fn_.pragma |= ir.nosplit
+
+	// Generate call. Use tail call if no params and no returns,
+	// but a regular call otherwise.
+	//
+	// Note: ideally we would be using a tail call in cases where
+	// there are params but no returns for ABI0->ABIInternal wrappers,
+	// provided that all params fit into registers (e.g. we don't have
+	// to allocate any stack space). Doing this will require some
+	// extra work in typecheck/walk/ssa, might want to add a new node
+	// OTAILCALL or something to this effect.
+	var tailcall = fn_.Type().numResults() == 0 && fn_.Type().numParams() == 0 && fn_.Type().numRecvs() == 0
+	if (base.ctxt.arch.name == "ppc64le" || base.ctxt.arch.name == "ppc64") && base.ctxt.flag_dynlink {
+		// cannot tailcall on PPC64 with dynamic linking, as we need
+		// to restore R2 after call.
+		tailcall = false
+	}
+	if base.ctxt.arch.name == "amd64" && wrapperABI == obj.abiInternal {
+		// cannot tailcall from ABIInternal to ABI0 on AMD64, as we need
+		// to special registers (X15) when returning to ABIInternal.
+		tailcall = false
+	}
+
+	var tail ir.Node
+	val call = ir.newCallExpr(base.pos, ir.ocall, f.nname, nil)
+	call.args = ir.paramNames(fn_.Type())
+	call.isDDD = fn_.Type().isVariadic()
+	tail = call
+	if tailcall {
+		tail = ir.newTailCallStmt(base.pos, call)
+	} else if fn_.Type().numResults() > 0 {
+		val n = ir.newReturnStmt(base.pos, nil)
+		n.results = []ir.Node([call])
+		tail = n
+	}
+	fn_.body.append(tail)
+
+	typecheck.finishFuncBody()
+
+	ir.curFunc = fn_
+	typecheck.stmts(fn_.body)
+
+	// Restore previous context.
+	base.pos = savepos
+	ir.curFunc = savedcurfn
+}
+
+// CreateWasmImportWrapper creates a wrapper for imported WASM functions to
+// adapt them to the Go calling convention. The body for this function is
+// generated in cmd/internal/obj/wasm/wasmobj.go
+pub fn createWasmImportWrapper(fn_ *ir.Func) bool {
+	if fn_.wasmImport == nil {
+		return false
+	}
+	if buildcfg.goarch != "wasm" {
+		base.fatalfAt(fn_.pos(), "CreateWasmImportWrapper call not supported on %s: func was %v", buildcfg.goarch, fn_)
+	}
+
+	ir.initLSym(fn_, true)
+
+	setupWasmImport(fn_)
+
+	val pp = objw.newProgs(fn_, 0)
+	defer pp.free()
+	pp.text.to.Type = obj.type_TEXTSIZE
+	pp.text.to.val = i32(types.roundUp(fn_.Type().argWidth(), i64(types.regSize)))
+	// Wrapper functions never need their own stack frame
+	pp.text.to.offset = 0
+	pp.flush()
+
+	return true
+}
+
+pub fn genWasmExportWrapper(wrapped *ir.Func) {
+	if wrapped.wasmExport == nil {
+		return
+	}
+	if buildcfg.goarch != "wasm" {
+		base.fatalfAt(wrapped.pos(), "GenWasmExportWrapper call not supported on %s: func was %v", buildcfg.goarch, wrapped)
+	}
+
+	val pos = base.autogeneratedPos
+	val sym = &types.Sym(
+		name:     wrapped.wasmExport.name,
+		linkname: wrapped.wasmExport.name,
+	)
+	val ft = wrapped.nname.Type()
+	val fn_ = ir.newFunc(pos, pos, sym, types.newSignature(nil,
+		typecheck.newFuncParams(ft.params()),
+		typecheck.newFuncParams(ft.results())))
+	fn_.abi = obj.abi0 // actually wasm ABI
+	// The wrapper function has a special calling convention that
+	// morestack currently doesn't handle. For now we require that
+	// the argument size fits in StackSmall, which we know we have
+	// on stack, so we don't need to split stack.
+	// cmd/internal/obj/wasm supports only 16 argument "registers"
+	// anyway.
+	if ft.argWidth() > rtabi.stackSmall {
+		base.errorfAt(wrapped.pos(), 0, "wasmexport function argument too large")
+	}
+	fn_.pragma |= ir.nosplit
+
+	ir.initLSym(fn_, true)
+
+	setupWasmExport(fn_, wrapped)
+
+	val pp = objw.newProgs(fn_, 0)
+	defer pp.free()
+	// TEXT. Has a frame to pass args on stack to the Go function.
+	pp.text.to.Type = obj.type_TEXTSIZE
+	pp.text.to.val = i32(0)
+	pp.text.to.offset = types.roundUp(ft.argWidth(), i64(types.regSize))
+	// No locals. (Callee's args are covered in the callee's stackmap.)
+	val p = pp.prog(obj.afuncdata)
+	p.from.setConst(rtabi.funcdata_LocalsPointerMaps)
+	p.to.Type = obj.type_MEM
+	p.to.name = obj.name_EXTERN
+	p.to.sym = base.ctxt.lookup("no_pointers_stackmap")
+	pp.flush()
+	// Actual code geneneration is in cmd/internal/obj/wasm.
+}
+
+fn paramsToWasmFields(f *ir.Func, pragma string, result *abi.ABIParamResultInfo, abiParams []abi.ABIParamAssignment) []obj.WasmField {
+	var wfs = make([]obj.WasmField, 0, len(abiParams))
+	for p in abiParams {
+		val t = p.Type
+		var wt obj.WasmFieldType
+		if t.isSIMD() {
+			wt = obj.wasmV128
+		} else {
+			switch t.kind() {
+			case types.tint32, types.tuint32:
+				wt = obj.wasmI32
+			case types.tint64, types.tuint64:
+				wt = obj.wasmI64
+			case types.tfloat32:
+				wt = obj.wasmF32
+			case types.tfloat64:
+				wt = obj.wasmF64
+			case types.tunsafeptr, types.tuintptr:
+				wt = obj.wasmPtr
+			case types.tbool:
+				wt = obj.wasmBool
+			case types.tstring:
+				// Two parts, (ptr, len)
+				wt = obj.wasmPtr
+				wfs = append(wfs, obj.WasmField(Type: wt, offset: p.frameOffset(result)))
+				wfs = append(wfs, obj.WasmField(Type: wt, offset: p.frameOffset(result) + i64(types.ptrSize)))
+				continue
+			case types.tptr:
+				if wasmElemTypeAllowed(t.elem()) {
+					wt = obj.wasmPtr
+					break
+				}
+				{
+base.errorfAt(f.pos(), 0, "%s: unsupported parameter type %s", pragma, t.string())
+}
+			default:
+				base.errorfAt(f.pos(), 0, "%s: unsupported parameter type %s", pragma, t.string())
+			}
+		}
+		wfs = append(wfs, obj.WasmField(Type: wt, offset: p.frameOffset(result)))
+	}
+	return wfs
+}
+
+fn resultsToWasmFields(f *ir.Func, pragma string, result *abi.ABIParamResultInfo, abiParams []abi.ABIParamAssignment) []obj.WasmField {
+	if len(abiParams) > 1 {
+		base.errorfAt(f.pos(), 0, "%s: too many return values", pragma)
+		return nil
+	}
+	val wfs = make([]obj.WasmField, len(abiParams))
+	for i, p in abiParams {
+		val t = p.Type
+		if t.isSIMD() {
+			wfs[i].Type = obj.wasmV128
+		} else {
+			switch t.kind() {
+			case types.tint32, types.tuint32:
+				wfs[i].Type = obj.wasmI32
+			case types.tint64, types.tuint64:
+				wfs[i].Type = obj.wasmI64
+			case types.tfloat32:
+				wfs[i].Type = obj.wasmF32
+			case types.tfloat64:
+				wfs[i].Type = obj.wasmF64
+			case types.tunsafeptr, types.tuintptr:
+				wfs[i].Type = obj.wasmPtr
+			case types.tbool:
+				wfs[i].Type = obj.wasmBool
+			case types.tptr:
+				if wasmElemTypeAllowed(t.elem()) {
+					wfs[i].Type = obj.wasmPtr
+					break
+				}
+				{
+base.errorfAt(f.pos(), 0, "%s: unsupported result type %s", pragma, t.string())
+}
+			default:
+				base.errorfAt(f.pos(), 0, "%s: unsupported result type %s", pragma, t.string())
+			}
+		}
+		wfs[i].offset = p.frameOffset(result)
+	}
+	return wfs
+}
+
+// wasmElemTypeAllowed reports whether t is allowed to be passed in memory
+// (as a pointer's element type, a field of it, etc.) between the Go wasm
+// module and the host.
+fn wasmElemTypeAllowed(t *types.Type) bool {
+	switch t.kind() {
+	case types.tint8, types.tuint8, types.tint16, types.tuint16,
+		types.tint32, types.tuint32, types.tint64, types.tuint64,
+		types.tfloat32, types.tfloat64, types.tbool:
+		return true
+	case types.tarray:
+		return wasmElemTypeAllowed(t.elem())
+	case types.tstruct:
+		if len(t.fields()) == 0 {
+			return true
+		}
+		var seenHostLayout = false
+		for f in t.fields() {
+			val sym = f.Type.sym()
+			if sym != nil && sym.name == "HostLayout" && sym.pkg.path == "structs" {
+				seenHostLayout = true
+				continue
+			}
+			if !wasmElemTypeAllowed(f.Type) {
+				return false
+			}
+		}
+		return seenHostLayout
+	}
+	// Pointer, and all pointerful types are not allowed, as pointers have
+	// different width on the Go side and the host side. (It will be allowed
+	// on GOARCH=wasm32.)
+	return false
+}
+
+// setupWasmImport calculates the params and results in terms of WebAssembly values for the given function,
+// and sets up the wasmimport metadata.
+fn setupWasmImport(f *ir.Func) {
+	val wi = obj.WasmImport(
+		module: f.wasmImport.module,
+		name:   f.wasmImport.name,
+	)
+	if wi.module == wasm.gojsModule {
+		// Functions that are imported from the "gojs" module use a special
+		// ABI that just accepts the stack pointer.
+		// Example:
+		//
+		// 	//go:wasmimport gojs add
+		// 	func importedAdd(a, b uint) uint
+		//
+		// will roughly become
+		//
+		// 	(import "gojs" "add" (func (param i32)))
+		wi.params = []obj.WasmField([{Type: obj.wasmI32}])
+	} else {
+		// All other imported functions use the normal WASM ABI.
+		// Example:
+		//
+		// 	//go:wasmimport a_module add
+		// 	func importedAdd(a, b uint) uint
+		//
+		// will roughly become
+		//
+		// 	(import "a_module" "add" (func (param i32 i32) (result i32)))
+		val abiConfig = abiForBodylessFuncStackMap(f)
+		val abiInfo = abiConfig.abiAnalyzeFuncType(f.Type())
+		wi.params = paramsToWasmFields(f, "go:wasmimport", abiInfo, abiInfo.inParams())
+		wi.results = resultsToWasmFields(f, "go:wasmimport", abiInfo, abiInfo.outParams())
+	}
+	f.lSym.Func().wasmImport = &wi
+}
+
+// setupWasmExport calculates the params and results in terms of WebAssembly values for the given function,
+// and sets up the wasmexport metadata.
+fn setupWasmExport(f, wrapped *ir.Func) {
+	val we = obj.WasmExport(
+		wrappedSym: wrapped.lSym,
+	)
+	val abiConfig = abiForBodylessFuncStackMap(wrapped)
+	val abiInfo = abiConfig.abiAnalyzeFuncType(wrapped.Type())
+	we.params = paramsToWasmFields(wrapped, "go:wasmexport", abiInfo, abiInfo.inParams())
+	we.results = resultsToWasmFields(wrapped, "go:wasmexport", abiInfo, abiInfo.outParams())
+	f.lSym.Func().wasmExport = &we
+}

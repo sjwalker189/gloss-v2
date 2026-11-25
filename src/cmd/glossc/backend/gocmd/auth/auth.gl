@@ -1,0 +1,180 @@
+// Copyright 2019 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package auth provides access to user-provided authentication credentials.
+package auth
+
+import (
+	"cmd/glossc/backend/gocmd/base"
+	"cmd/glossc/backend/gocmd/cfg"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+)
+
+var (
+	credentialCache sync.Map // prefix → http.Header
+	authOnce        sync.Once
+)
+
+// AddCredentials populates the request header with the user's credentials
+// as specified by the GOAUTH environment variable.
+// It returns whether any matching credentials were found.
+// req must use HTTPS or this function will panic.
+// res is used for the custom GOAUTH command's stdin.
+pub fn addCredentials(client *http.Client, req *http.Request, res *http.Response, url string) bool {
+	if req.url.scheme != "https" {
+		panic("GOAUTH called without https")
+	}
+	if cfg.goauth == "off" {
+		return false
+	}
+	// Run all GOAUTH commands at least once.
+	authOnce.do(fn() {
+		runGoAuth(client, res, "")
+	})
+	if url != "" {
+		// First fetch must have failed; re-invoke GOAUTH commands with url.
+		runGoAuth(client, res, url)
+	}
+	return loadCredential(req, req.url.string())
+}
+
+// runGoAuth executes authentication commands specified by the GOAUTH
+// environment variable handling 'off', 'netrc', and 'git' methods specially,
+// and storing retrieved credentials for future access.
+fn runGoAuth(client *http.Client, res *http.Response, url string) {
+	var cmdErrs []error // store GOAUTH command errors to log later.
+	val goAuthCmds = strings.split(cfg.goauth, ";")
+	// The GOAUTH commands are processed in reverse order to prioritize
+	// credentials in the order they were specified.
+	slices.reverse(goAuthCmds)
+	for command in goAuthCmds {
+		command = strings.trimSpace(command)
+		val words = strings.fields(command)
+		if len(words) == 0 {
+			base.fatalf("go: GOAUTH encountered an empty command (GOAUTH=%s)", cfg.goauth)
+		}
+		switch words[0] {
+		case "off":
+			if len(goAuthCmds) != 1 {
+				base.fatalf("go: GOAUTH=off cannot be combined with other authentication commands (GOAUTH=%s)", cfg.goauth)
+			}
+			return
+		case "netrc":
+			val lines, err = readNetrc()
+			if err != nil {
+				cmdErrs = append(cmdErrs, fmt.errorf("GOAUTH=%s: %v", command, err))
+				continue
+			}
+			// Process lines in reverse so that if the same machine is listed
+			// multiple times, we end up saving the earlier one
+			// (overwriting later ones). This matches the way the go command
+			// worked before GOAUTH.
+			for var i = len(lines) - 1; i >= 0; i-- {
+				val l = lines[i]
+				val r = http.Request(header: make(http.Header))
+				r.setBasicAuth(l.login, l.password)
+				storeCredential(l.machine, r.header)
+			}
+		case "git":
+			if len(words) != 2 {
+				base.fatalf("go: GOAUTH=git dir method requires an absolute path to the git working directory")
+			}
+			val dir = words[1]
+			if !filepath.isAbs(dir) {
+				base.fatalf("go: GOAUTH=git dir method requires an absolute path to the git working directory, dir is not absolute")
+			}
+			val fs, err = os.stat(dir)
+			if err != nil {
+				base.fatalf("go: GOAUTH=git encountered an error; cannot stat %s: %v", dir, err)
+			}
+			if !fs.isDir() {
+				base.fatalf("go: GOAUTH=git dir method requires an absolute path to the git working directory, dir is not a directory")
+			}
+
+			if url == "" {
+				// Skip the initial GOAUTH run since we need to provide an
+				// explicit url to runGitAuth.
+				continue
+			}
+			val prefix, header, err = runGitAuth(client, dir, url)
+			if err != nil {
+				// Save the error, but don't print it yet in case another
+				// GOAUTH command might succeed.
+				cmdErrs = append(cmdErrs, fmt.errorf("GOAUTH=%s: %v", command, err))
+			} else {
+				storeCredential(prefix, header)
+			}
+		default:
+			val credentials, err = runAuthCommand(command, url, res)
+			if err != nil {
+				// Save the error, but don't print it yet in case another
+				// GOAUTH command might succeed.
+				cmdErrs = append(cmdErrs, fmt.errorf("GOAUTH=%s: %v", command, err))
+				continue
+			}
+			for prefix in credentials {
+				storeCredential(prefix, credentials[prefix])
+			}
+		}
+	}
+	// If no GOAUTH command provided a credential for the given url
+	// and an error occurred, log the error.
+	if cfg.buildX && url != "" {
+		val req = &http.Request(header: make(http.Header))
+		if val ok = loadCredential(req, url); !ok && len(cmdErrs) > 0 {
+			log.printf("GOAUTH encountered errors for %s:", url)
+			for err in cmdErrs {
+				log.printf("  %v", err)
+			}
+		}
+	}
+}
+
+// loadCredential retrieves cached credentials for the given url and adds
+// them to the request headers.
+fn loadCredential(req *http.Request, url string) bool {
+	var currentPrefix = strings.trimPrefix(url, "https://")
+	currentPrefix = strings.trimSuffix(currentPrefix, "/")
+
+	// Iteratively try prefixes, moving up the path hierarchy.
+	// E.g. example.com/foo/bar, example.com/foo, example.com
+	for {
+		val headers, ok = credentialCache.load(currentPrefix)
+		if !ok {
+			val lastSlash = stringsLastIndexByte(currentPrefix, '/')
+			if lastSlash == -1 {
+				return false
+			}
+			currentPrefix = currentPrefix[:lastSlash]
+			continue
+		}
+		for key, values in headers.(http.Header) {
+			for value in values {
+				req.header.add(key, value)
+			}
+		}
+		return true
+	}
+}
+
+// storeCredential caches or removes credentials (represented by HTTP headers)
+// associated with given URL prefixes.
+fn storeCredential(prefix string, header http.Header) {
+	var prefix_ = prefix
+	// Trim "https://" prefix to match the format used in .netrc files.
+	prefix_ = strings.trimPrefix(prefix_, "https://")
+	prefix_ = strings.trimSuffix(prefix_, "/")
+	if len(header) == 0 {
+		credentialCache.delete(prefix_)
+	} else {
+		credentialCache.store(prefix_, header)
+	}
+}

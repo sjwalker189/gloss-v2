@@ -1,0 +1,1624 @@
+// Copyright 2013 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Garbage collector liveness bitmap generation.
+
+// The command line flag -live causes this code to print debug information.
+// The levels are:
+//
+//	-live (aka -live=1): print liveness lists as code warnings at safe points
+//	-live=2: print an assembly listing with liveness annotations
+//
+// Each level includes the earlier output as well.
+
+package liveness
+
+import (
+	"cmp"
+	"fmt"
+	"math"
+	"os"
+	"slices"
+	"sort"
+	"strings"
+
+	"cmd/glossc/backend/abi"
+	"cmd/glossc/backend/base"
+	"cmd/glossc/backend/bitvec"
+	"cmd/glossc/backend/ir"
+	"cmd/glossc/backend/objw"
+	"cmd/glossc/backend/reflectdata"
+	"cmd/glossc/backend/ssa"
+	"cmd/glossc/backend/typebits"
+	"cmd/glossc/backend/types"
+	"cmd/glossc/internal/hash"
+	"cmd/glossc/internal/obj"
+	"cmd/glossc/internal/src"
+
+	"internal/abi" as rtabi
+)
+
+// OpVarDef is an annotation for the liveness analysis, marking a place
+// where a complete initialization (definition) of a variable begins.
+// Since the liveness analysis can see initialization of single-word
+// variables quite easy, OpVarDef is only needed for multi-word
+// variables satisfying isfat(n.Type). For simplicity though, buildssa
+// emits OpVarDef regardless of variable width.
+//
+// An 'OpVarDef x' annotation in the instruction stream tells the liveness
+// analysis to behave as though the variable x is being initialized at that
+// point in the instruction stream. The OpVarDef must appear before the
+// actual (multi-instruction) initialization, and it must also appear after
+// any uses of the previous value, if any. For example, if compiling:
+//
+//	x = x[1:]
+//
+// it is important to generate code like:
+//
+//	base, len, cap = pieces of x[1:]
+//	OpVarDef x
+//	x = {base, len, cap}
+//
+// If instead the generated code looked like:
+//
+//	OpVarDef x
+//	base, len, cap = pieces of x[1:]
+//	x = {base, len, cap}
+//
+// then the liveness analysis would decide the previous value of x was
+// unnecessary even though it is about to be used by the x[1:] computation.
+// Similarly, if the generated code looked like:
+//
+//	base, len, cap = pieces of x[1:]
+//	x = {base, len, cap}
+//	OpVarDef x
+//
+// then the liveness analysis will not preserve the new value of x, because
+// the OpVarDef appears to have "overwritten" it.
+//
+// OpVarDef is a bit of a kludge to work around the fact that the instruction
+// stream is working on single-word values but the liveness analysis
+// wants to work on individual variables, which might be multi-word
+// aggregates. It might make sense at some point to look into letting
+// the liveness analysis work on single-word values as well, although
+// there are complications around interface values, slices, and strings,
+// all of which cannot be treated as individual words.
+
+// blockEffects summarizes the liveness effects on an SSA block.
+struct BlockEffects {
+	// Computed during Liveness.prologue using only the content of
+	// individual blocks:
+	//
+	//	uevar: upward exposed variables (used before set in block)
+	//	varkill: killed variables (set in block)
+	uevar   bitvec.BitVec
+	varkill bitvec.BitVec
+
+	// Computed during Liveness.solve using control flow information:
+	//
+	//	livein: variables live at block entry
+	//	liveout: variables live at block exit
+	livein  bitvec.BitVec
+	liveout bitvec.BitVec
+}
+
+// A collection of global state used by Liveness analysis.
+pub struct Liveness {
+	fn_         *ir.Func
+	f          *ssa.Func
+	vars       []*ir.Name
+	idx        map<*ir.Name, i32>
+	stkptrsize i64
+
+	be []BlockEffects
+
+	// allUnsafe indicates that all points in this function are
+	// unsafe-points.
+	allUnsafe bool
+	// unsafePoints bit i is set if Value ID i is an unsafe-point
+	// (preemption is not allowed). Only valid if !allUnsafe.
+	unsafePoints bitvec.BitVec
+	// unsafeBlocks bit i is set if Block ID i is an unsafe-point
+	// (preemption is not allowed on any end-of-block
+	// instructions). Only valid if !allUnsafe.
+	unsafeBlocks bitvec.BitVec
+
+	// An array with a bit vector for each safe point in the
+	// current Block during liveness.epilogue. Indexed in Value
+	// order for that block. Additionally, for the entry block
+	// livevars[0] is the entry bitmap. liveness.compact moves
+	// these to stackMaps.
+	livevars []bitvec.BitVec
+
+	// livenessMap maps from safe points (i.e., CALLs) to their
+	// liveness map indexes.
+	livenessMap Map
+	stackMapSet BvecSet
+	stackMaps   []bitvec.BitVec
+
+	cache Progeffectscache
+
+	// partLiveArgs includes input arguments (PPARAM) that may
+	// be partially live. That is, it is considered live because
+	// a part of it is used, but we may not initialize all parts.
+	partLiveArgs map<*ir.Name, bool>
+
+	doClobber     bool // Whether to clobber dead stack slots in this function.
+	noClobberArgs bool // Do not clobber function arguments
+
+	// treat "dead" writes as equivalent to reads during the analysis;
+	// used only during liveness analysis for stack slot merging (doesn't
+	// make sense for stackmap analysis).
+	conservativeWrites bool
+
+	mut fn initcache() {
+		if self.cache.initialized {
+			base.fatalf("liveness cache initialized twice")
+			return
+		}
+		self.cache.initialized = true
+
+		for i, node in self.vars {
+			switch node.class {
+			case ir.pparam:
+				// A return instruction with a p.to is a tail return, which brings
+				// the stack pointer back up (if it ever went down) and then jumps
+				// to a new function entirely. That form of instruction must read
+				// all the parameters for correctness, and similarly it must not
+				// read the out arguments - they won't be set until the new
+				// function runs.
+				self.cache.tailuevar = append(self.cache.tailuevar, i32(i))
+
+			case ir.pparamout:
+				// All results are live at every return point.
+				// Note that this point is after escaping return values
+				// are copied back to the stack using their PAUTOHEAP references.
+				self.cache.retuevar = append(self.cache.retuevar, i32(i))
+			}
+		}
+	}
+
+	// valueEffects returns the index of a variable in lv.vars and the
+	// liveness effects v has on that variable.
+	// If v does not affect any tracked variables, it returns -1, 0.
+	mut fn valueEffects(v *ssa.Value) (i32, LiveEffect) {
+		val n, e = affectedVar(v)
+		if e == 0 || n == nil { // cheapest checks first
+			return -1, 0
+		}
+		// AllocFrame has dropped unused variables from
+		// lv.fn.Func.Dcl, but they might still be referenced by
+		// OpVarFoo pseudo-ops. Ignore them to prevent "lost track of
+		// variable" ICEs (issue 19632).
+		switch v.op {
+		case ssa.opVarDef, ssa.opVarLive, ssa.opKeepAlive:
+			if !n.used() {
+				return -1, 0
+			}
+		}
+
+		if n.class == ir.pparam && !n.addrtaken() && n.Type().size() > i64(types.ptrSize) {
+			// Only aggregate-typed arguments that are not address-taken can be
+			// partially live.
+			self.partLiveArgs[n] = true
+		}
+
+		var effect LiveEffect
+		// Read is a read, obviously.
+		//
+		// Addr is a read also, as any subsequent holder of the pointer must be able
+		// to see all the values (including initialization) written so far.
+		// This also prevents a variable from "coming back from the dead" and presenting
+		// stale pointers to the garbage collector. See issue 28445.
+		if e&(ssa.symRead|ssa.symAddr) != 0 {
+			effect |= uevar
+		}
+		if e&ssa.symWrite != 0 {
+			if !isfat(n.Type()) || v.op == ssa.opVarDef {
+				effect |= varkill
+			} else if self.conservativeWrites {
+				effect |= uevar
+			}
+		}
+
+		if effect == 0 {
+			return -1, 0
+		}
+
+		if val pos, ok = self.idx[n]; ok {
+			return pos, effect
+		}
+		return -1, 0
+	}
+
+	mut fn blockEffects(b *ssa.Block) *BlockEffects {
+		return &self.be[b.id]
+	}
+
+	// Generates live pointer value maps for arguments and local variables. The
+	// this argument and the in arguments are always assumed live. The vars
+	// argument is a slice of *Nodes.
+	mut fn pointerMap(liveout bitvec.BitVec, vars []*ir.Name, args, locals bitvec.BitVec) {
+		var slotsSeen map<i64, *ir.Name>
+		val checkForDuplicateSlots = base.debug.mergeLocals != 0
+		if checkForDuplicateSlots {
+			slotsSeen = make(map<i64, *ir.Name>)
+		}
+		for var i = i32(0); ; i++ {
+			i = liveout.next(i)
+			if i < 0 {
+				break
+			}
+			val node = vars[i]
+			switch node.class {
+			case ir.pparam, ir.pparamout:
+				if !node.isOutputParamInRegisters() {
+					if node.frameOffset() < 0 {
+						self.f.fatalf("Node %v has frameoffset %d\n", node.sym().name, node.frameOffset())
+					}
+					typebits.setNoCheck(node.Type(), node.frameOffset(), args)
+					break
+				}
+				{
+	if checkForDuplicateSlots {
+					if val prev, ok = slotsSeen[node.frameOffset()]; ok {
+						base.fatalfAt(node.pos(), "two vars live at pointerMap generation: %q and %q", prev.sym().name, node.sym().name)
+					}
+					slotsSeen[node.frameOffset()] = node
+				}
+				typebits.set(node.Type(), node.frameOffset()+self.stkptrsize, locals)
+	} // PPARAMOUT in registers acts memory-allocates like an AUTO
+			case ir.pauto:
+				if checkForDuplicateSlots {
+					if val prev, ok = slotsSeen[node.frameOffset()]; ok {
+						base.fatalfAt(node.pos(), "two vars live at pointerMap generation: %q and %q", prev.sym().name, node.sym().name)
+					}
+					slotsSeen[node.frameOffset()] = node
+				}
+				typebits.set(node.Type(), node.frameOffset()+self.stkptrsize, locals)
+			}
+		}
+	}
+
+	// markUnsafePoints finds unsafe points and computes lv.unsafePoints.
+	mut fn markUnsafePoints() {
+		if isUnsafe(self.f) {
+			// No complex analysis necessary.
+			self.allUnsafe = true
+			return
+		}
+
+		self.unsafePoints = bitvec.new(i32(self.f.numValues()))
+		self.unsafeBlocks = bitvec.new(i32(self.f.numBlocks()))
+
+		// Mark architecture-specific unsafe points.
+		for b in self.f.blocks {
+			for v in b.values {
+				if v.op.unsafePoint() {
+					self.unsafePoints.set(i32(v.id))
+				}
+			}
+		}
+
+		for b in self.f.blocks {
+			for v in b.values {
+				if v.op != ssa.opWBend {
+					continue
+				}
+				// WBend appears at the start of a block, like this:
+				//    ...
+				//    if wbEnabled: goto C else D
+				// C:
+				//    ... some write barrier enabled code ...
+				//    goto B
+				// D:
+				//    ... some write barrier disabled code ...
+				//    goto B
+				// B:
+				//    m1 = Phi mem_C mem_D
+				//    m2 = store operation ... m1
+				//    m3 = store operation ... m2
+				//    m4 = WBend m3
+
+				// Find first memory op in the block, which should be a Phi.
+				var m = v
+				for {
+					m = m.memoryArg()
+					if m.block != b {
+						self.f.fatalf("can't find Phi before write barrier end mark %v", v)
+					}
+					if m.op == ssa.opPhi {
+						break
+					}
+				}
+				// Find the two predecessor blocks (write barrier on and write barrier off)
+				if len(m.args) != 2 {
+					self.f.fatalf("phi before write barrier end mark has %d args, want 2", len(m.args))
+				}
+				val c = b.preds[0].block()
+				val d = b.preds[1].block()
+
+				// Find their common predecessor block (the one that branches based on wb on/off).
+				// It might be a diamond pattern, or one of the blocks in the diamond pattern might
+				// be missing.
+				var decisionBlock *ssa.Block
+				if len(c.preds) == 1 && c.preds[0].block() == d {
+					decisionBlock = d
+				} else if len(d.preds) == 1 && d.preds[0].block() == c {
+					decisionBlock = c
+				} else if len(c.preds) == 1 && len(d.preds) == 1 && c.preds[0].block() == d.preds[0].block() {
+					decisionBlock = c.preds[0].block()
+				} else {
+					self.f.fatalf("can't find write barrier pattern %v", v)
+				}
+				if len(decisionBlock.succs) != 2 {
+					self.f.fatalf("common predecessor block the wrong type %s", decisionBlock.kind)
+				}
+
+				// Flow backwards from the control value to find the
+				// flag load. We don't know what lowered ops we're
+				// looking for, but all current arches produce a
+				// single op that does the memory load from the flag
+				// address, so we look for that.
+				var load *ssa.Value
+				var v = decisionBlock.controls[0]
+				for {
+					if v.memoryArg() != nil {
+						// Single instruction to load (and maybe compare) the write barrier flag.
+						if val sym, ok = v.aux.(*obj.LSym); ok && sym == ir.syms.writeBarrier {
+							load = v
+							break
+						}
+						// Some architectures have to materialize the address separate from
+						// the load.
+						if val sym, ok = v.args[0].aux.(*obj.LSym); ok && sym == ir.syms.writeBarrier {
+							load = v
+							break
+						}
+						v.fatalf("load of write barrier flag not from correct global: %s", v.longString())
+					}
+					// Common case: just flow backwards.
+					if len(v.args) == 1 || len(v.args) == 2 && v.args[0] == v.args[1] {
+						// Note: 386 lowers Neq32 to (TESTL cond cond),
+						v = v.args[0]
+						continue
+					}
+					v.fatalf("write barrier control value has more than one argument: %s", v.longString())
+				}
+
+				// Mark everything after the load unsafe.
+				var found = false
+				for v in decisionBlock.values {
+					if found {
+						self.unsafePoints.set(i32(v.id))
+					}
+					found = found || v == load
+				}
+				self.unsafeBlocks.set(i32(decisionBlock.id))
+
+				// Mark the write barrier on/off blocks as unsafe.
+				for e in decisionBlock.succs {
+					val x = e.block()
+					if x == b {
+						continue
+					}
+					for v in x.values {
+						self.unsafePoints.set(i32(v.id))
+					}
+					self.unsafeBlocks.set(i32(x.id))
+				}
+
+				// Mark from the join point up to the WBend as unsafe.
+				for v in b.values {
+					if v.op == ssa.opWBend {
+						break
+					}
+					self.unsafePoints.set(i32(v.id))
+				}
+			}
+		}
+	}
+
+	// Returns true for instructions that must have a stack map.
+	//
+	// This does not necessarily mean the instruction is a safe-point. In
+	// particular, call Values can have a stack map in case the callee
+	// grows the stack, but not themselves be a safe-point.
+	mut fn hasStackMap(v *ssa.Value) bool {
+		if !v.op.isCall() {
+			return false
+		}
+		// wbZero and wbCopy are write barriers and
+		// deeply non-preemptible. They are unsafe points and
+		// hence should not have liveness maps.
+		if val sym, ok = v.aux.(*ssa.AuxCall); ok && (sym.Fn == ir.syms.wbZero || sym.Fn == ir.syms.wbMove) {
+			return false
+		}
+		return true
+	}
+
+	// Initializes the sets for solving the live variables. Visits all the
+	// instructions in each basic block to summarizes the information at each basic
+	// block
+	mut fn prologue() {
+		self.initcache()
+
+		for b in self.f.blocks {
+			val be = self.blockEffects(b)
+
+			// Walk the block instructions backward and update the block
+			// effects with the each prog effects.
+			for var j = len(b.values) - 1; j >= 0; j-- {
+				val pos, e = self.valueEffects(b.values[j])
+				if e&varkill != 0 {
+					be.varkill.set(pos)
+					be.uevar.unset(pos)
+				}
+				if e&uevar != 0 {
+					be.uevar.set(pos)
+				}
+			}
+		}
+	}
+
+	// Solve the liveness dataflow equations.
+	mut fn solve() {
+		// These temporary bitvectors exist to avoid successive allocations and
+		// frees within the loop.
+		val nvars = i32(len(self.vars))
+		val newlivein = bitvec.new(nvars)
+		val newliveout = bitvec.new(nvars)
+
+		// Walk blocks in postorder ordering. This improves convergence.
+		val po = self.f.postorder()
+
+		// Iterate through the blocks in reverse round-robin fashion. A work
+		// queue might be slightly faster. As is, the number of iterations is
+		// so low that it hardly seems to be worth the complexity.
+
+		for var change = true; change; {
+			change = false
+			for b in po {
+				val be = self.blockEffects(b)
+
+				newliveout.clear()
+				switch b.kind {
+				case ssa.blockRet:
+					for pos in self.cache.retuevar {
+						newliveout.set(pos)
+					}
+				case ssa.blockRetJmp:
+					for pos in self.cache.tailuevar {
+						newliveout.set(pos)
+					}
+				case ssa.blockExit:
+					// panic exit - nothing to do
+				default:
+					// A variable is live on output from this block
+					// if it is live on input to some successor.
+					//
+					// out[b] = \bigcup_{s \in succ[b]} in[s]
+					newliveout.copy(self.blockEffects(b.succs[0].block()).livein)
+					for succ in b.succs[1:] {
+						newliveout.or(newliveout, self.blockEffects(succ.block()).livein)
+					}
+				}
+
+				if !be.liveout.eq(newliveout) {
+					change = true
+					be.liveout.copy(newliveout)
+				}
+
+				// A variable is live on input to this block
+				// if it is used by this block, or live on output from this block and
+				// not set by the code in this block.
+				//
+				// in[b] = uevar[b] \cup (out[b] \setminus varkill[b])
+				newlivein.andNot(be.liveout, be.varkill)
+				be.livein.or(newlivein, be.uevar)
+			}
+		}
+	}
+
+	// Visits all instructions in a basic block and computes a bit vector of live
+	// variables at each safe point locations.
+	mut fn epilogue() {
+		val nvars = i32(len(self.vars))
+		val liveout = bitvec.new(nvars)
+		val livedefer = bitvec.new(nvars) // always-live variables
+
+		// If there is a defer (that could recover), then all output
+		// parameters are live all the time.  In addition, any locals
+		// that are pointers to heap-allocated output parameters are
+		// also always live (post-deferreturn code needs these
+		// pointers to copy values back to the stack).
+		// TODO: if the output parameter is heap-allocated, then we
+		// don't need to keep the stack copy live?
+		if self.fn_.hasDefer() {
+			for i, n in self.vars {
+				if n.class == ir.pparamout {
+					if n.isOutputParamHeapAddr() {
+						// Just to be paranoid.  Heap addresses are PAUTOs.
+						base.fatalf("variable %v both output param and heap output param", n)
+					}
+					if n.heapaddr != nil {
+						// If this variable moved to the heap, then
+						// its stack copy is not live.
+						continue
+					}
+					// Note: zeroing is handled by zeroResults in ../ssagen/ssa.go.
+					livedefer.set(i32(i))
+				}
+				if n.isOutputParamHeapAddr() {
+					// This variable will be overwritten early in the function
+					// prologue (from the result of a mallocgc) but we need to
+					// zero it in case that malloc causes a stack scan.
+					n.setNeedzero(true)
+					livedefer.set(i32(i))
+				}
+				if n.openDeferSlot() {
+					// Open-coded defer args slots must be live
+					// everywhere in a function, since a panic can
+					// occur (almost) anywhere. Because it is live
+					// everywhere, it must be zeroed on entry.
+					livedefer.set(i32(i))
+					// It was already marked as Needzero when created.
+					if !n.needzero() {
+						base.fatalf("all pointer-containing defer arg slots should have Needzero set")
+					}
+				}
+			}
+		}
+
+		// We must analyze the entry block first. The runtime assumes
+		// the function entry map is index 0. Conveniently, layout
+		// already ensured that the entry block is first.
+		if self.f.entry != self.f.blocks[0] {
+			self.f.fatalf("entry block must be first")
+		}
+
+		{
+			// Reserve an entry for function entry.
+			val live = bitvec.new(nvars)
+			self.livevars = append(self.livevars, live)
+		}
+
+		for b in self.f.blocks {
+			val be = self.blockEffects(b)
+
+			// Walk forward through the basic block instructions and
+			// allocate liveness maps for those instructions that need them.
+			for v in b.values {
+				if !self.hasStackMap(v) {
+					continue
+				}
+
+				val live = bitvec.new(nvars)
+				self.livevars = append(self.livevars, live)
+			}
+
+			// walk backward, construct maps at each safe point
+			var index = i32(len(self.livevars) - 1)
+
+			liveout.copy(be.liveout)
+			for var i = len(b.values) - 1; i >= 0; i-- {
+				val v = b.values[i]
+
+				if self.hasStackMap(v) {
+					// Found an interesting instruction, record the
+					// corresponding liveness information.
+
+					val live = &self.livevars[index]
+					live.or(*live, liveout)
+					live.or(*live, livedefer) // only for non-entry safe points
+					index--
+				}
+
+				// Update liveness information.
+				val pos, e = self.valueEffects(v)
+				if e&varkill != 0 {
+					liveout.unset(pos)
+				}
+				if e&uevar != 0 {
+					liveout.set(pos)
+				}
+			}
+
+			if b == self.f.entry {
+				if index != 0 {
+					base.fatalf("bad index for entry point: %v", index)
+				}
+
+				// Check to make sure only input variables are live.
+				for i, n in self.vars {
+					if !liveout.get(i32(i)) {
+						continue
+					}
+					if n.class == ir.pparam {
+						continue // ok
+					}
+					base.fatalfAt(n.pos(), "bad live variable at entry of %v: %L", self.fn_.nname, n)
+				}
+
+				// Record live variables.
+				val live = &self.livevars[index]
+				live.or(*live, liveout)
+			}
+
+			if self.doClobber {
+				self.clobber(b)
+			}
+
+			// The liveness maps for this block are now complete. Compact them.
+			self.compact(b)
+		}
+
+		// If we have an open-coded deferreturn call, make a liveness map for it.
+		if self.fn_.openCodedDeferDisallowed() {
+			self.livenessMap.deferReturn = objw.stackMapDontCare
+		} else {
+			val idx, _ = self.stackMapSet.add(livedefer)
+			self.livenessMap.deferReturn = objw.StackMapIndex(idx)
+		}
+
+		// Done compacting. Throw out the stack map set.
+		self.stackMaps = self.stackMapSet.extractUnique()
+		self.stackMapSet = BvecSet()
+
+		// Useful sanity check: on entry to the function,
+		// the only things that can possibly be live are the
+		// input parameters.
+		for j, n in self.vars {
+			if n.class != ir.pparam && self.stackMaps[0].get(i32(j)) {
+				self.f.fatalf("%v %L recorded as live on entry", self.fn_.nname, n)
+			}
+		}
+	}
+
+	// Compact coalesces identical bitmaps from lv.livevars into the sets
+	// lv.stackMapSet.
+	//
+	// Compact clears lv.livevars.
+	//
+	// There are actually two lists of bitmaps, one list for the local variables and one
+	// list for the function arguments. Both lists are indexed by the same PCDATA
+	// index, so the corresponding pairs must be considered together when
+	// merging duplicates. The argument bitmaps change much less often during
+	// function execution than the local variable bitmaps, so it is possible that
+	// we could introduce a separate PCDATA index for arguments vs locals and
+	// then compact the set of argument bitmaps separately from the set of
+	// local variable bitmaps. As of 2014-04-02, doing this to the godoc binary
+	// is actually a net loss: we save about 50k of argument bitmaps but the new
+	// PCDATA tables cost about 100k. So for now we keep using a single index for
+	// both bitmap lists.
+	mut fn compact(b *ssa.Block) {
+		var pos = 0
+		if b == self.f.entry {
+			// Handle entry stack map.
+			self.stackMapSet.add(self.livevars[0])
+			pos++
+		}
+		for v in b.values {
+			if self.hasStackMap(v) {
+				val idx, _ = self.stackMapSet.add(self.livevars[pos])
+				pos++
+				self.livenessMap.set(v, objw.StackMapIndex(idx))
+			}
+			if self.allUnsafe || v.op != ssa.opClobber && self.unsafePoints.get(i32(v.id)) {
+				self.livenessMap.setUnsafeVal(v)
+			}
+		}
+		if self.allUnsafe || self.unsafeBlocks.get(i32(b.id)) {
+			self.livenessMap.setUnsafeBlock(b)
+		}
+
+		// Reset livevars.
+		self.livevars = self.livevars[:0]
+	}
+
+	mut fn enableClobber() {
+		// The clobberdead experiment inserts code to clobber pointer slots in all
+		// the dead variables (locals and args) at every synchronous safepoint.
+		if !base.flag.clobberDead {
+			return
+		}
+		if self.fn_.pragma&ir.cgoUnsafeArgs != 0 {
+			// C or assembly code uses the exact frame layout. Don't clobber.
+			return
+		}
+		if len(self.vars) > 10000 || len(self.f.blocks) > 10000 {
+			// Be careful to avoid doing too much work.
+			// Bail if >10000 variables or >10000 blocks.
+			// Otherwise, giant functions make this experiment generate too much code.
+			return
+		}
+		if self.f.name == "forkAndExecInChild" {
+			// forkAndExecInChild calls vfork on some platforms.
+			// The code we add here clobbers parts of the stack in the child.
+			// When the parent resumes, it is using the same stack frame. But the
+			// child has clobbered stack variables that the parent needs. Boom!
+			// In particular, the sys argument gets clobbered.
+			return
+		}
+		if self.f.name == "wbBufFlush" ||
+			((self.f.name == "callReflect" || self.f.name == "callMethod") && self.fn_.abiWrapper()) {
+			// runtime.wbBufFlush must not modify its arguments. See the comments
+			// in runtime/mwbbuf.go:wbBufFlush.
+			//
+			// reflect.callReflect and reflect.callMethod are called from special
+			// functions makeFuncStub and methodValueCall. The runtime expects
+			// that it can find the first argument (ctxt) at 0(SP) in makeFuncStub
+			// and methodValueCall's frame (see runtime/traceback.go:getArgInfo).
+			// Normally callReflect and callMethod already do not modify the
+			// argument, and keep it alive. But the compiler-generated ABI wrappers
+			// don't do that. Special case the wrappers to not clobber its arguments.
+			self.noClobberArgs = true
+		}
+		if val h = os.getenv("GOCLOBBERDEADHASH"); h != "" {
+			// Clobber only functions where the hash of the function name matches a pattern.
+			// Useful for binary searching for a miscompiled function.
+			var hstr = ""
+			for b in hash.sum32([]byte(self.f.name)) {
+				hstr += fmt.sprintf("%08b", b)
+			}
+			if !strings.hasSuffix(hstr, h) {
+				return
+			}
+			fmt.printf("\t\t\tCLOBBERDEAD %s\n", self.f.name)
+		}
+		self.doClobber = true
+	}
+
+	// Inserts code to clobber pointer slots in all the dead variables (locals and args)
+	// at every synchronous safepoint in b.
+	mut fn clobber(b *ssa.Block) {
+		// Copy block's values to a temporary.
+		var oldSched = append([]*ssa.Value([]), b.values...)
+		b.values = b.values[:0]
+		var idx = 0
+
+		// Clobber pointer slots in all dead variables at entry.
+		if b == self.f.entry {
+			for len(oldSched) > 0 && len(oldSched[0].args) == 0 {
+				// Skip argless ops. We need to skip at least
+				// the lowered ClosurePtr op, because it
+				// really wants to be first. This will also
+				// skip ops like InitMem and SP, which are ok.
+				b.values = append(b.values, oldSched[0])
+				oldSched = oldSched[1:]
+			}
+			clobber(self, b, self.livevars[0])
+			idx++
+		}
+
+		// Copy values into schedule, adding clobbering around safepoints.
+		for v in oldSched {
+			if !self.hasStackMap(v) {
+				b.values = append(b.values, v)
+				continue
+			}
+			clobber(self, b, self.livevars[idx])
+			b.values = append(b.values, v)
+			idx++
+		}
+	}
+
+	mut fn showlive(v *ssa.Value, live bitvec.BitVec) {
+		if base.flag.live == 0 || ir.funcName(self.fn_) == "init" || strings.hasPrefix(ir.funcName(self.fn_), ".") {
+			return
+		}
+		if self.fn_.wrapper() || self.fn_.dupok() {
+			// Skip reporting liveness information for compiler-generated wrappers.
+			return
+		}
+		if !(v == nil || v.op.isCall()) {
+			// Historically we only printed this information at
+			// calls. Keep doing so.
+			return
+		}
+		if live.isEmpty() {
+			return
+		}
+
+		val pos, s = self.formatImpl(v, live)
+
+		base.warnfAt(pos, "%s", s)
+	}
+
+	pub mut fn format(v *ssa.Value) string {
+		if v == nil {
+			val _, s = self.formatImpl(nil, self.stackMaps[0])
+			return s
+		}
+		if val idx = self.livenessMap.get(v); idx.stackMapValid() {
+			val _, s = self.formatImpl(v, self.stackMaps[idx])
+			return s
+		}
+		return ""
+	}
+
+	mut fn formatImpl(v *ssa.Value, live bitvec.BitVec) (src.XPos, string) {
+		var pos = self.fn_.nname.pos()
+		if v != nil {
+			pos = v.pos
+		}
+
+		var s = "live at "
+		if v == nil {
+			s += fmt.sprintf("entry to %s:", ir.funcName(self.fn_))
+		} else if val sym, ok = v.aux.(*ssa.AuxCall); ok && sym.Fn != nil {
+			var fn_ = sym.Fn.name
+			if val pos = stringsIndex(fn_, "."); pos >= 0 {
+				fn_ = fn_[pos+1:]
+			}
+			s += fmt.sprintf("call to %s:", fn_)
+		} else {
+			s += "indirect call:"
+		}
+
+		// Sort variable names for display. Variables aren't in any particular order, and
+		// the order can change by architecture, particularly with differences in regabi.
+		var names []string
+		for j, n in self.vars {
+			if live.get(i32(j)) {
+				names = append(names, n.sym().name)
+			}
+		}
+		sort.strings(names)
+		for v in names {
+			s += " " + v
+		}
+		return pos, s
+	}
+
+	mut fn printbvec(printed bool, name string, live bitvec.BitVec) bool {
+		if live.isEmpty() {
+			return printed
+		}
+
+		if !printed {
+			fmt.printf("\t")
+		} else {
+			fmt.printf(" ")
+		}
+		fmt.printf("%s=", name)
+
+		var comma = ""
+		for i, n in self.vars {
+			if !live.get(i32(i)) {
+				continue
+			}
+			fmt.printf("%s%s", comma, n.sym().name)
+			comma = ","
+		}
+		return true
+	}
+
+	// printeffect is like printbvec, but for valueEffects.
+	mut fn printeffect(printed bool, name string, pos i32, x bool) bool {
+		if !x {
+			return printed
+		}
+		if !printed {
+			fmt.printf("\t")
+		} else {
+			fmt.printf(" ")
+		}
+		fmt.printf("%s=", name)
+		if x {
+			fmt.printf("%s", self.vars[pos].sym().name)
+		}
+
+		return true
+	}
+
+	// Prints the computed liveness information and inputs, for debugging.
+	// This format synthesizes the information used during the multiple passes
+	// into a single presentation.
+	mut fn printDebug() {
+		fmt.printf("liveness: %s\n", ir.funcName(self.fn_))
+
+		for i, b in self.f.blocks {
+			if i > 0 {
+				fmt.printf("\n")
+			}
+
+			// bb#0 pred=1,2 succ=3,4
+			fmt.printf("bb#%d pred=", b.id)
+			for j, pred in b.preds {
+				if j > 0 {
+					fmt.printf(",")
+				}
+				fmt.printf("%d", pred.block().id)
+			}
+			fmt.printf(" succ=")
+			for j, succ in b.succs {
+				if j > 0 {
+					fmt.printf(",")
+				}
+				fmt.printf("%d", succ.block().id)
+			}
+			fmt.printf("\n")
+
+			val be = self.blockEffects(b)
+
+			// initial settings
+			var printed = false
+			printed = self.printbvec(printed, "uevar", be.uevar)
+			printed = self.printbvec(printed, "livein", be.livein)
+			if printed {
+				fmt.printf("\n")
+			}
+
+			// program listing, with individual effects listed
+
+			if b == self.f.entry {
+				val live = self.stackMaps[0]
+				fmt.printf("(%s) function entry\n", base.fmtPos(self.fn_.nname.pos()))
+				fmt.printf("\tlive=")
+				printed = false
+				for j, n in self.vars {
+					if !live.get(i32(j)) {
+						continue
+					}
+					if printed {
+						fmt.printf(",")
+					}
+					fmt.printf("%v", n)
+					printed = true
+				}
+				fmt.printf("\n")
+			}
+
+			for v in b.values {
+				fmt.printf("(%s) %v\n", base.fmtPos(v.pos), v.longString())
+
+				val pcdata = self.livenessMap.get(v)
+
+				val pos, effect = self.valueEffects(v)
+				printed = false
+				printed = self.printeffect(printed, "uevar", pos, effect&uevar != 0)
+				printed = self.printeffect(printed, "varkill", pos, effect&varkill != 0)
+				if printed {
+					fmt.printf("\n")
+				}
+
+				if pcdata.stackMapValid() {
+					fmt.printf("\tlive=")
+					printed = false
+					if pcdata.stackMapValid() {
+						val live = self.stackMaps[pcdata]
+						for j, n in self.vars {
+							if !live.get(i32(j)) {
+								continue
+							}
+							if printed {
+								fmt.printf(",")
+							}
+							fmt.printf("%v", n)
+							printed = true
+						}
+					}
+					fmt.printf("\n")
+				}
+
+				if self.livenessMap.getUnsafe(v) {
+					fmt.printf("\tunsafe-point\n")
+				}
+			}
+			if self.livenessMap.getUnsafeBlock(b) {
+				fmt.printf("\tunsafe-block\n")
+			}
+
+			// bb bitsets
+			fmt.printf("end\n")
+			printed = false
+			printed = self.printbvec(printed, "varkill", be.varkill)
+			printed = self.printbvec(printed, "liveout", be.liveout)
+			if printed {
+				fmt.printf("\n")
+			}
+		}
+
+		fmt.printf("\n")
+	}
+
+	// Dumps a slice of bitmaps to a symbol as a sequence of uint32 values. The
+	// first word dumped is the total number of bitmaps. The second word is the
+	// length of the bitmaps. All bitmaps are assumed to be of equal length. The
+	// remaining bytes are the raw bitmaps.
+	mut fn emit() (argsSym, liveSym *obj.LSym) {
+		// Size args bitmaps to be just large enough to hold the largest pointer.
+		// First, find the largest Xoffset node we care about.
+		// (Nodes without pointers aren't in lv.vars; see ShouldTrack.)
+		var maxArgNode *ir.Name
+		for n in self.vars {
+			switch n.class {
+			case ir.pparam, ir.pparamout:
+				if !n.isOutputParamInRegisters() {
+					if maxArgNode == nil || n.frameOffset() > maxArgNode.frameOffset() {
+						maxArgNode = n
+					}
+				}
+			}
+		}
+		// Next, find the offset of the largest pointer in the largest node.
+		var maxArgs i64
+		if maxArgNode != nil {
+			maxArgs = maxArgNode.frameOffset() + types.ptrDataSize(maxArgNode.Type())
+		}
+
+		// Size locals bitmaps to be stkptrsize sized.
+		// We cannot shrink them to only hold the largest pointer,
+		// because their size is used to calculate the beginning
+		// of the local variables frame.
+		// Further discussion in https://golang.org/cl/104175.
+		// TODO: consider trimming leading zeros.
+		// This would require shifting all bitmaps.
+		val maxLocals = self.stkptrsize
+
+		// Temporary symbols for encoding bitmaps.
+		var argsSymTmp, liveSymTmp obj.LSym
+
+		val args = bitvec.new(i32(maxArgs / i64(types.ptrSize)))
+		var aoff = objw.uint32(&argsSymTmp, 0, u32(len(self.stackMaps))) // number of bitmaps
+		aoff = objw.uint32(&argsSymTmp, aoff, u32(args.n))          // number of bits in each bitmap
+
+		val locals = bitvec.new(i32(maxLocals / i64(types.ptrSize)))
+		var loff = objw.uint32(&liveSymTmp, 0, u32(len(self.stackMaps))) // number of bitmaps
+		loff = objw.uint32(&liveSymTmp, loff, u32(locals.n))        // number of bits in each bitmap
+
+		// Check for overflow before serializing stackmaps
+		checkStackmapOverflow(args, len(self.stackMaps), self.fn_.pos())
+		checkStackmapOverflow(locals, len(self.stackMaps), self.fn_.pos())
+
+		for live in self.stackMaps {
+			args.clear()
+			locals.clear()
+
+			self.pointerMap(live, self.vars, args, locals)
+
+			aoff = objw.bitVec(&argsSymTmp, aoff, args)
+			loff = objw.bitVec(&liveSymTmp, loff, locals)
+		}
+
+		// These symbols will be added to Ctxt.Data by addGCLocals
+		// after parallel compilation is done.
+		return base.ctxt.gcLocalsSym(argsSymTmp.p), base.ctxt.gcLocalsSym(liveSymTmp.p)
+	}
+
+	mut fn emitStackObjects() *obj.LSym {
+		var vars []*ir.Name
+		for n in self.fn_.dcl {
+			if shouldTrack(n) && n.addrtaken() && n.esc() != ir.escHeap {
+				vars = append(vars, n)
+			}
+		}
+		if len(vars) == 0 {
+			return nil
+		}
+
+		// Sort variables from lowest to highest address.
+		slices.sortFunc(vars, fn(a, b *ir.Name) int { return cmp.compare(a.frameOffset(), b.frameOffset()) })
+
+		// Populate the stack object data.
+		// Format must match runtime/stack.go:stackObjectRecord.
+		val x = base.ctxt.lookup(self.fn_.lSym.name + ".stkobj")
+		x.set(obj.attrContentAddressable, true)
+		x.align = i16(types.ptrSize) // see https://go.dev/issue/80668
+		self.fn_.lSym.Func().stackObjects = x
+		var off = 0
+		off = objw.uintptr(x, off, u64(len(vars)))
+		for v in vars {
+			// Note: arguments and return values have non-negative Xoffset,
+			// in which case the offset is relative to argp.
+			// Locals have a negative Xoffset, in which case the offset is relative to varp.
+			// We already limit the frame size, so the offset and the object size
+			// should not be too big.
+			val frameOffset = v.frameOffset()
+			if frameOffset != i64(i32(frameOffset)) {
+				base.fatalf("frame offset too big: %v %d", v, frameOffset)
+			}
+			off = objw.uint32(x, off, u32(frameOffset))
+
+			val t = v.Type()
+			val sz = t.size()
+			if sz != i64(i32(sz)) {
+				base.fatalf("stack object too big: %v of type %v, size %d", v, t, sz)
+			}
+			val lsym, ptrBytes = reflectdata.gcSym(t, false)
+			off = objw.uint32(x, off, u32(sz))
+			off = objw.uint32(x, off, u32(ptrBytes))
+			off = objw.symPtrOff(x, off, lsym)
+		}
+
+		if base.flag.live != 0 {
+			for v in vars {
+				base.warnfAt(v.pos(), "stack object %v %v", v, v.Type())
+			}
+		}
+
+		return x
+	}
+}
+
+// Map maps from *ssa.Value to StackMapIndex.
+// Also keeps track of unsafe ssa.Values and ssa.Blocks.
+// (unsafe = can't be interrupted during GC.)
+pub struct Map {
+	pub vals         map<ssa.ID, objw.StackMapIndex>
+	pub unsafeVals   map<ssa.ID, bool>
+	pub unsafeBlocks map<ssa.ID, bool>
+	// The set of live, pointer-containing variables at the DeferReturn
+	// call (only set when open-coded defers are used).
+	pub deferReturn objw.StackMapIndex
+
+	mut fn reset() {
+		if self.vals == nil {
+			self.vals = make(map<ssa.ID, objw.StackMapIndex>)
+			self.unsafeVals = make(map<ssa.ID, bool>)
+			self.unsafeBlocks = make(map<ssa.ID, bool>)
+		} else {
+			clear(self.vals)
+			clear(self.unsafeVals)
+			clear(self.unsafeBlocks)
+		}
+		self.deferReturn = objw.stackMapDontCare
+	}
+
+	mut fn set(v *ssa.Value, i objw.StackMapIndex) {
+		self.vals[v.id] = i
+	}
+
+	mut fn setUnsafeVal(v *ssa.Value) {
+		self.unsafeVals[v.id] = true
+	}
+
+	mut fn setUnsafeBlock(b *ssa.Block) {
+		self.unsafeBlocks[b.id] = true
+	}
+
+	pub fn get(v *ssa.Value) objw.StackMapIndex {
+		// If v isn't in the map, then it's a "don't care".
+		if val idx, ok = self.vals[v.id]; ok {
+			return idx
+		}
+		return objw.stackMapDontCare
+	}
+
+	pub fn getUnsafe(v *ssa.Value) bool {
+		// default is safe
+		return self.unsafeVals[v.id]
+	}
+
+	pub fn getUnsafeBlock(b *ssa.Block) bool {
+		// default is safe
+		return self.unsafeBlocks[b.id]
+	}
+}
+
+
+
+struct Progeffectscache {
+	retuevar    []i32
+	tailuevar   []i32
+	initialized bool
+}
+
+// shouldTrack reports whether the liveness analysis
+// should track the variable n.
+// We don't care about variables that have no pointers,
+// nor do we care about non-local variables,
+// nor do we care about empty structs (handled by the pointer check),
+// nor do we care about the fake PAUTOHEAP variables.
+fn shouldTrack(n *ir.Name) bool {
+	return (n.class == ir.pauto && n.esc() != ir.escHeap || n.class == ir.pparam || n.class == ir.pparamout) && n.Type().hasPointers()
+}
+
+// getvariables returns the list of on-stack variables that we need to track
+// and a map for looking up indices by *Node.
+fn getvariables(fn_ *ir.Func) ([]*ir.Name, map<*ir.Name, i32>) {
+	var vars []*ir.Name
+	for n in fn_.dcl {
+		if shouldTrack(n) {
+			vars = append(vars, n)
+		}
+	}
+	val idx = make(map<*ir.Name, i32>, len(vars))
+	for i, n in vars {
+		idx[n] = i32(i)
+	}
+	return vars, idx
+}
+
+// A liveEffect is a set of flags that describe an instruction's
+// liveness effects on a variable.
+//
+// The possible flags are:
+//
+//	uevar - used by the instruction
+//	varkill - killed by the instruction (set)
+//
+// A kill happens after the use (for an instruction that updates a value, for example).
+type LiveEffect int
+
+const (
+	uevar LiveEffect = 1
+	varkill LiveEffect = 2
+)
+
+// affectedVar returns the *ir.Name node affected by v.
+fn affectedVar(v *ssa.Value) (*ir.Name, ssa.SymEffect) {
+	// Special cases.
+	switch v.op {
+	case ssa.opLoadReg:
+		val n, _ = ssa.autoVar(v.args[0])
+		return n, ssa.symRead
+	case ssa.opStoreReg:
+		val n, _ = ssa.autoVar(v)
+		return n, ssa.symWrite
+
+	case ssa.opArgIntReg:
+		// This forces the spill slot for the register to be live at function entry.
+		// one of the following holds for a function F with pointer-valued register arg X:
+		//  0. No GC (so an uninitialized spill slot is okay)
+		//  1. GC at entry of F.  GC is precise, but the spills around morestack initialize X's spill slot
+		//  2. Stack growth at entry of F.  Same as GC.
+		//  3. GC occurs within F itself.  This has to be from preemption, and thus GC is conservative.
+		//     a. X is in a register -- then X is seen, and the spill slot is also scanned conservatively.
+		//     b. X is spilled -- the spill slot is initialized, and scanned conservatively
+		//     c. X is not live -- the spill slot is scanned conservatively, and it may contain X from an earlier spill.
+		//  4. GC within G, transitively called from F
+		//    a. X is live at call site, therefore is spilled, to its spill slot (which is live because of subsequent LoadReg).
+		//    b. X is not live at call site -- but neither is its spill slot.
+		val n, _ = ssa.autoVar(v)
+		return n, ssa.symRead
+
+	case ssa.opVarLive:
+		return v.aux.(*ir.Name), ssa.symRead
+	case ssa.opVarDef:
+		return v.aux.(*ir.Name), ssa.symWrite
+	case ssa.opKeepAlive:
+		val n, _ = ssa.autoVar(v.args[0])
+		return n, ssa.symRead
+	}
+
+	val e = v.op.symEffect()
+	if e == 0 {
+		return nil, 0
+	}
+
+	switch val a = v.aux; typeof(a) {
+	case nil, *obj.LSym:
+		// ok, but no node
+		return nil, e
+	case *ir.Name:
+		return a, e
+	default:
+		base.fatalf("weird aux: %s", v.longString())
+		return nil, e
+	}
+}
+
+struct LivenessFuncCache {
+	be          []BlockEffects
+	livenessMap Map
+}
+
+// Constructs a new liveness structure used to hold the global state of the
+// liveness computation. The cfg argument is a slice of *BasicBlocks and the
+// vars argument is a slice of *Nodes.
+fn newliveness(fn_ *ir.Func, f *ssa.Func, vars []*ir.Name, idx map<*ir.Name, i32>, stkptrsize i64) *Liveness {
+	val lv = &Liveness(
+		fn_:         fn_,
+		f:          f,
+		vars:       vars,
+		idx:        idx,
+		stkptrsize: stkptrsize,
+	)
+
+	// Significant sources of allocation are kept in the ssa.Cache
+	// and reused. Surprisingly, the bit vectors themselves aren't
+	// a major source of allocation, but the liveness maps are.
+	if val lc, _ = f.cache.liveness.(*LivenessFuncCache); lc == nil {
+		// Prep the cache so liveness can fill it later.
+		f.cache.liveness = &LivenessFuncCache()
+	} else {
+		if cap(lc.be) >= f.numBlocks() {
+			lv.be = lc.be[:f.numBlocks()]
+		}
+		lv.livenessMap = Map(
+			vals:         lc.livenessMap.vals,
+			unsafeVals:   lc.livenessMap.unsafeVals,
+			unsafeBlocks: lc.livenessMap.unsafeBlocks,
+			deferReturn:  objw.stackMapDontCare,
+		)
+		lc.livenessMap.vals = nil
+		lc.livenessMap.unsafeVals = nil
+		lc.livenessMap.unsafeBlocks = nil
+	}
+	if lv.be == nil {
+		lv.be = make([]BlockEffects, f.numBlocks())
+	}
+
+	val nblocks = i32(len(f.blocks))
+	val nvars = i32(len(vars))
+	val bulk = bitvec.newBulk(nvars, nblocks*4)
+	for b in f.blocks {
+		val be = lv.blockEffects(b)
+
+		be.uevar = bulk.next()
+		be.varkill = bulk.next()
+		be.livein = bulk.next()
+		be.liveout = bulk.next()
+	}
+	lv.livenessMap.reset()
+
+	lv.markUnsafePoints()
+
+	lv.partLiveArgs = make(map<*ir.Name, bool>)
+
+	lv.enableClobber()
+
+	return lv
+}
+
+// IsUnsafe indicates that all points in this function are
+// unsafe-points.
+pub fn isUnsafe(f *ssa.Func) bool {
+	// The runtime assumes the only safe-points are function
+	// prologues (because that's how it used to be). We could and
+	// should improve that, but for now keep consider all points
+	// in the runtime unsafe. obj will add prologues and their
+	// safe-points.
+	//
+	// go:nosplit functions are similar. Since safe points used to
+	// be coupled with stack checks, go:nosplit often actually
+	// means "no safe points in this function".
+	return base.flag.compilingRuntime || f.noSplit
+}
+
+// clobber generates code to clobber pointer slots in all dead variables
+// (those not marked in live). Clobbering instructions are added to the end
+// of b.Values.
+fn clobber(lv *Liveness, b *ssa.Block, live bitvec.BitVec) {
+	for i, n in lv.vars {
+		if !live.get(i32(i)) && !n.addrtaken() && !n.openDeferSlot() && !n.isOutputParamHeapAddr() {
+			// Don't clobber stack objects (address-taken). They are
+			// tracked dynamically.
+			// Also don't clobber slots that are live for defers (see
+			// the code setting livedefer in epilogue).
+			if lv.noClobberArgs && n.class == ir.pparam {
+				continue
+			}
+			clobberVar(b, n)
+		}
+	}
+}
+
+// clobberVar generates code to trash the pointers in v.
+// Clobbering instructions are added to the end of b.Values.
+fn clobberVar(b *ssa.Block, v *ir.Name) {
+	clobberWalk(b, v, 0, v.Type())
+}
+
+// b = block to which we append instructions
+// v = variable
+// offset = offset of (sub-portion of) variable to clobber (in bytes)
+// t = type of sub-portion of v.
+fn clobberWalk(b *ssa.Block, v *ir.Name, offset i64, t *types.Type) {
+	if !t.hasPointers() {
+		return
+	}
+	switch t.kind() {
+	case types.tptr,
+		types.tunsafeptr,
+		types.tfunc,
+		types.tchan,
+		types.tmap:
+		clobberPtr(b, v, offset)
+
+	case types.tstring:
+		// struct { byte *str; int len; }
+		clobberPtr(b, v, offset)
+
+	case types.tinter:
+		// struct { Itab *tab; void *data; }
+		// or, when isnilinter(t)==true:
+		// struct { Type *type; void *data; }
+		clobberPtr(b, v, offset)
+		clobberPtr(b, v, offset+i64(types.ptrSize))
+
+	case types.tslice:
+		// struct { byte *array; int len; int cap; }
+		clobberPtr(b, v, offset)
+
+	case types.tarray:
+		for var i = i64(0); i < t.numElem(); i++ {
+			clobberWalk(b, v, offset+i*t.elem().size(), t.elem())
+		}
+
+	case types.tstruct:
+		for t1 in t.fields() {
+			clobberWalk(b, v, offset+t1.offset, t1.Type)
+		}
+
+	default:
+		base.fatalf("clobberWalk: unexpected type, %v", t)
+	}
+}
+
+// clobberPtr generates a clobber of the pointer at offset offset in v.
+// The clobber instruction is added at the end of b.
+fn clobberPtr(b *ssa.Block, v *ir.Name, offset i64) {
+	b.newValue0IA(src.noXPos, ssa.opClobber, types.typeVoid, offset, v)
+}
+
+// Entry pointer for Compute analysis. Solves for the Compute of
+// pointer variables in the function and emits a runtime data
+// structure read by the garbage collector.
+// Returns a map from GC safe points to their corresponding stack map index,
+// and a map that contains all input parameters that may be partially live.
+pub fn compute(curfn *ir.Func, f *ssa.Func, stkptrsize i64, pp *objw.Progs, retLiveness bool) (Map, map<*ir.Name, bool>, *Liveness) {
+	// Construct the global liveness state.
+	val vars, idx = getvariables(curfn)
+	val lv = newliveness(curfn, f, vars, idx, stkptrsize)
+
+	// Run the dataflow framework.
+	lv.prologue()
+	lv.solve()
+	lv.epilogue()
+	if base.flag.live > 0 {
+		lv.showlive(nil, lv.stackMaps[0])
+		for b in f.blocks {
+			for val in b.values {
+				if val idx = lv.livenessMap.get(val); idx.stackMapValid() {
+					lv.showlive(val, lv.stackMaps[idx])
+				}
+			}
+		}
+	}
+	if base.flag.live >= 2 {
+		lv.printDebug()
+	}
+
+	// Update the function cache.
+	{
+		val cache = f.cache.liveness.(*LivenessFuncCache)
+		if cap(lv.be) < 2000 { // Threshold from ssa.Cache slices.
+			clear(lv.be)
+			cache.be = lv.be
+		}
+		if len(lv.livenessMap.vals) < 2000 {
+			cache.livenessMap = lv.livenessMap
+		}
+	}
+
+	// Emit the live pointer map data structures
+	val ls = curfn.lSym
+	val fninfo = ls.Func()
+	fninfo.gcArgs, fninfo.gcLocals = lv.emit()
+
+	var p = pp.prog(obj.afuncdata)
+	p.from.setConst(rtabi.funcdata_ArgsPointerMaps)
+	p.to.Type = obj.type_MEM
+	p.to.name = obj.name_EXTERN
+	p.to.sym = fninfo.gcArgs
+
+	p = pp.prog(obj.afuncdata)
+	p.from.setConst(rtabi.funcdata_LocalsPointerMaps)
+	p.to.Type = obj.type_MEM
+	p.to.name = obj.name_EXTERN
+	p.to.sym = fninfo.gcLocals
+
+	if val x = lv.emitStackObjects(); x != nil {
+		val p = pp.prog(obj.afuncdata)
+		p.from.setConst(rtabi.funcdata_StackObjects)
+		p.to.Type = obj.type_MEM
+		p.to.name = obj.name_EXTERN
+		p.to.sym = x
+	}
+
+	var retLv = lv
+	if !retLiveness {
+		retLv = nil
+	}
+
+	return lv.livenessMap, lv.partLiveArgs, retLv
+}
+
+// isfat reports whether a variable of type t needs multiple assignments to initialize.
+// For example:
+//
+//	type T struct { x, y int }
+//	x := T{x: 0, y: 1}
+//
+// Then we need:
+//
+//	var t T
+//	t.x = 0
+//	t.y = 1
+//
+// to fully initialize t.
+fn isfat(t *types.Type) bool {
+	if t != nil {
+		switch t.kind() {
+		case types.tslice, types.tstring,
+			types.tinter: // maybe remove later
+			return true
+		case types.tarray:
+			// Array of 1 element, check if element is fat
+			if t.numElem() == 1 {
+				return isfat(t.elem())
+			}
+			return true
+		case types.tstruct:
+			if t.isSIMD() {
+				return false
+			}
+			// Struct with 1 field, check if field is fat
+			if t.numFields() == 1 {
+				return isfat(t.field(0).Type)
+			}
+			return true
+		}
+	}
+
+	return false
+}
+
+// WriteFuncMap writes the pointer bitmaps for bodyless function fn's
+// inputs and outputs as the value of symbol <fn>.args_stackmap.
+// If fn has outputs, two bitmaps are written, otherwise just one.
+pub fn writeFuncMap(fn_ *ir.Func, abiInfo *abi.ABIParamResultInfo) {
+	if ir.funcName(fn_) == "_" {
+		return
+	}
+	val nptr = int(abiInfo.argWidth() / i64(types.ptrSize))
+	val bv = bitvec.new(i32(nptr))
+
+	for p in abiInfo.inParams() {
+		typebits.setNoCheck(p.Type, p.frameOffset(abiInfo), bv)
+	}
+
+	var nbitmap = 1
+	if fn_.Type().numResults() > 0 {
+		nbitmap = 2
+	}
+
+	// defensive check: function arguments can't realistically be large enough for overflow here
+	checkStackmapOverflow(bv, nbitmap, fn_.pos())
+
+	val lsym = base.ctxt.lookup(fn_.lSym.name + ".args_stackmap")
+	lsym.set(obj.attrLinkname, true) // allow args_stackmap referenced from assembly
+	var off = objw.uint32(lsym, 0, u32(nbitmap))
+	off = objw.uint32(lsym, off, u32(bv.n))
+	off = objw.bitVec(lsym, off, bv)
+
+	if fn_.Type().numResults() > 0 {
+		for p in abiInfo.outParams() {
+			if len(p.registers) == 0 {
+				typebits.setNoCheck(p.Type, p.frameOffset(abiInfo), bv)
+			}
+		}
+		off = objw.bitVec(lsym, off, bv)
+	}
+
+	objw.global(lsym, i32(off), obj.rodata|obj.local)
+}
+
+// checkStackmapOverflow checks for potential overflow in runtime stackmap reading.
+// Runtime computes: n * ((nbit+7)/8) using int32 arithmetic.
+// See runtime.stackmapdata implementation.
+fn checkStackmapOverflow(bv bitvec.BitVec, count int, pos src.XPos) {
+	if bv.n <= 0 || count <= 0 {
+		return
+	}
+	val bytesPerBitVec = (i64(bv.n) + 7) >> 3
+	val totalBytes = bytesPerBitVec * i64(count)
+	if totalBytes > math.maxInt32 {
+		// runtime.stackmap has to support 64-bit values to avoid this restriction, see issue 77170
+		base.fatalfAt(pos, "liveness stackmaps are too large: nbit=%d count=%d totalBytes=%d exceeds MaxInt32", bv.n, count, totalBytes)
+	}
+}

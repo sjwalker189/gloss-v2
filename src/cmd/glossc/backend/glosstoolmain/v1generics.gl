@@ -1,0 +1,199 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package glosstoolmain
+
+import (
+	"strings"
+	"cmd/glossc/backend/syntax"
+	"cmd/glossc/backend/types2"
+)
+
+// v1Generics writes the type parameters and arguments of f in angle
+// brackets: fn f[T any] is fn f<T any>, List[int] is List<int>, and
+// map[K, V] (or Go's map[K]V) is map<K, V>. In an expression, x[i] is an
+// instantiation if the type checker says so.
+fn v1Generics(p *IdiomPkg, f *IdiomFile) {
+	val x = f.x
+	val angle = fn(open int) {
+		if open < 0 || open >= len(x.src) || x.src[open] != '[' {
+			return
+		}
+		val close, ok = x.match[open]
+		if !ok {
+			return
+		}
+		x.replace(open, open+1, "<")
+		x.replace(close, close+1, ">")
+	}
+	// before returns the offset of the [ before the type parameter at
+	// pos.
+	val before = fn(pos syntax.Pos) int {
+		var o = x.off(pos) - 1
+		for o >= 0 && (x.src[o] == ' ' || x.src[o] == '\t' || x.src[o] == '\n') {
+			o--
+		}
+		return o
+	}
+	// The > of the map types, by offset: map<K, []map<K2, V>> ends two
+	// maps at one offset, which take one edit (equal edits are one).
+	val closers = map<int, int>({})
+	val seenMaps = map<*syntax.MapType, bool>({}) // (a type shared by several fields is visited once per field)
+	syntax.inspect(f.ast, fn(n syntax.Node) bool {
+		switch typeof(n) {
+		case *syntax.FuncDecl:
+			if len(n.tParamList) > 0 {
+				angle(before(n.tParamList[0].pos()))
+			}
+		case *syntax.TypeDecl:
+			if len(n.tParamList) > 0 {
+				angle(before(n.tParamList[0].pos()))
+			}
+		case *syntax.MapType:
+			if seenMaps[n] {
+				break
+			}
+			seenMaps[n] = true
+			val open = x.nextTok(x.off(n.pos()) + len("map"))
+			if open >= len(x.src) || x.src[open] != '[' {
+				break
+			}
+			val close, ok = x.match[open]
+			if !ok {
+				break
+			}
+			x.replace(open, open+1, "<")
+			if x.nextTok(close+1) == typeStart(x, n.value) {
+				// Go's map[K]V
+				x.replace(close, close+1, ", ")
+				var end = x.end(n.value)
+				if val ft, ok = n.value.(*syntax.FuncType); ok {
+					// (A func type ends after its parameters' ) at least.)
+					val paren = x.nextTok(typeStart(x, ft) + 2)
+					if paren < len(x.src) && x.src[paren] == '(' {
+						if val c, ok = x.match[paren]; ok && c+1 > end {
+							end = c + 1
+						}
+					}
+				}
+				if val st, ok = n.value.(*syntax.StructType); ok {
+					// (The end of struct{ ... } is its closing brace,
+					// which a type's method block may follow.)
+					if val o = x.nextTok(x.off(st.pos()) + len("struct")); o < len(x.src) && x.src[o] == '{' {
+						if val c, ok = x.match[o]; ok {
+							end = c + 1
+						}
+					}
+				}
+				closers[end]++
+			} else {
+				x.replace(close, close+1, ">")
+			}
+		case *syntax.IndexExpr:
+			if !n.angle && v1Instance(p, n) {
+				angle(x.off(n.pos()))
+			}
+		}
+		return true
+	})
+	for end, n in closers {
+		x.replace(end, end, strings.repeat(">", n))
+	}
+}
+
+// v1Instance reports whether e, written x[...], instantiates a generic
+// type or function.
+fn v1Instance(p *IdiomPkg, e *syntax.IndexExpr) bool {
+	if val tv, ok = p.info.types[e]; ok && tv.isType() {
+		return true
+	}
+	if val tv, ok = p.info.types[e.x]; ok {
+		if tv.isType() {
+			return true
+		}
+		if val sig, ok = tv.Type.(*types2.Signature); ok && sig.typeParams().len() > 0 {
+			return true
+		}
+	}
+	var name *syntax.Name
+	switch val x = e.x; typeof(x) {
+	case *syntax.Name:
+		name = x
+	case *syntax.SelectorExpr:
+		name = x.sel
+	}
+	if name != nil {
+		if val _, ok = p.info.instances[name]; ok {
+			return true
+		}
+		switch val obj = p.info.uses[name]; typeof(obj) {
+		case *types2.TypeName:
+			return true
+		case *types2.Func:
+			if val sig, ok = obj.Type().(*types2.Signature); ok && sig.typeParams().len() > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// v1Types rewrites Go's names of the sized numeric types to Gloss's, as
+// in Odin: int32 is i32, uint8 u8, float64 f64. Only names that denote
+// the predeclared types are rewritten.
+fn v1Types(p *IdiomPkg, f *IdiomFile) {
+	val short = map<string, string>({
+		"int8": "i8", "int16": "i16", "int32": "i32", "int64": "i64",
+		"uint8": "u8", "uint16": "u16", "uint32": "u32", "uint64": "u64",
+		"float32": "f32", "float64": "f64",
+	})
+	if p.info == nil || f.ast == nil {
+		return
+	}
+	syntax.inspect(f.ast, fn(n syntax.Node) bool {
+		val name, ok = n.(*syntax.Name)
+		if !ok {
+			return true
+		}
+		val s, ok = short[name.value]
+		if !ok {
+			return true
+		}
+		switch val obj = p.info.uses[name]; typeof(obj) {
+		case *types2.TypeName:
+			if obj.pkg() != nil {
+				return true
+			}
+		case nil:
+			// Unresolved, in code that didn't type-check: the
+			// predeclared type, unless the name is declared here.
+			if p.info.defs[name] != nil {
+				return true
+			}
+		default:
+			return true
+		}
+		val start = f.x.off(name.pos())
+		f.x.replace(start, start+len(name.value), s)
+		return true
+	})
+}
+
+// typeStart returns the offset of the first token of the type t: a
+// function type's position is its (, after its fn (or func).
+fn typeStart(x *Fixer, t syntax.Expr) int {
+	val o = x.off(syntax.startPos(t))
+	if val _, isFunc = t.(*syntax.FuncType); isFunc {
+		var k = o
+		for k > 0 && (x.src[k-1] == ' ' || x.src[k-1] == '\t') {
+			k--
+		}
+		for kw in []string(["fn", "func"]) {
+			if k >= len(kw) && string(x.src[k-len(kw):k]) == kw {
+				return k - len(kw)
+			}
+		}
+	}
+	return o
+}

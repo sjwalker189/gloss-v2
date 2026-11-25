@@ -1,0 +1,267 @@
+// Copyright 2023 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ir
+
+import (
+	"cmd/glossc/backend/base"
+	"cmd/glossc/backend/types"
+)
+
+// A ReassignOracle efficiently answers queries about whether local
+// variables are reassigned. This helper works by looking for function
+// params and short variable declarations (e.g.
+// https://go.dev/ref/spec#Short_variable_declarations) that are
+// neither address taken nor subsequently re-assigned. It is intended
+// to operate much like "ir.StaticValue" and "ir.Reassigned", but in a
+// way that does just a single walk of the containing function (as
+// opposed to a new walk on every call).
+pub struct ReassignOracle {
+	fn_ *Func
+	// maps candidate name to its defining assignment (or
+	// for params, defining func).
+	singleDef map<*Name, Node>
+
+	// funcAssigns tracks all known simple assignments (OAS) to
+	// func-typed PAUTO variables. Only func-typed variables are
+	// tracked because this data is used exclusively for callee
+	// resolution in escape analysis. Deletion means the candidate was
+	// invalidated (e.g., addr-taken, non-simple assignment form, or too
+	// many assignments). Assignments inside nested closures are accepted
+	// because the only alternative value is nil, which panics on call.
+	funcAssigns map<*Name, []*AssignStmt>
+
+	// Init initializes the oracle based on the IR in function fn, laying
+	// the groundwork for future calls to the StaticValue and Reassigned
+	// methods. If the fn's IR is subsequently modified, Init must be
+	// called again.
+	pub mut fn Init(fn_ *Func) {
+		self.fn_ = fn_
+
+		// Collect candidate map. Start by adding function parameters
+		// explicitly.
+		self.singleDef = make(map<*Name, Node>)
+		self.funcAssigns = make(map<*Name, []*AssignStmt>)
+		val sig = fn_.Type()
+		val numParams = sig.numRecvs() + sig.numParams()
+		for param in fn_.dcl[:numParams] {
+			if isBlank(param) {
+				continue
+			}
+			// For params, use func itself as defining node.
+			self.singleDef[param] = fn_
+		}
+
+		// Walk the function body to discover any locals assigned
+		// via ":=" syntax (e.g. "a := <expr>").
+		var findLocals fn(n Node) bool
+		findLocals = fn(n Node) bool {
+			if val nn, ok = n.(*Name); ok {
+				if nn.class == PAUTO && !nn.addrtaken() {
+					val isFunc = nn.Type().kind() == types.tfunc
+					if nn.defn == nil {
+						// Bare declaration (e.g., "var f func()").
+						if isFunc {
+							self.funcAssigns[nn] = nil
+						}
+					} else if val _, ok = nn.defn.(*AssignStmt); ok {
+						self.singleDef[nn] = nn.defn
+						if isFunc {
+							self.funcAssigns[nn] = nil
+						}
+					} else {
+						self.singleDef[nn] = nn.defn
+					}
+				}
+			} else if val nn, ok = n.(*ClosureExpr); ok {
+				Any(nn.Func, findLocals)
+			}
+			return false
+		}
+		Any(fn_, findLocals)
+
+		val outerName = fn(x Node) *Name {
+			if x == nil {
+				return nil
+			}
+			val n, ok = outerValue(x).(*Name)
+			if ok {
+				return n.canonical()
+			}
+			return nil
+		}
+
+		// pruneIfNeeded examines node nn appearing on the left hand side
+		// of assignment statement asn to see if it contains a reassignment
+		// to any nodes in our candidate maps; if a reassignment is found,
+		// the corresponding name is deleted.
+		val pruneIfNeeded = fn(nn Node, asn Node) {
+			val oname = outerName(nn)
+			if oname == nil {
+				return
+			}
+			if val defn, ok = self.singleDef[oname]; ok {
+				// any assignment to a param invalidates the entry.
+				val paramAssigned = oname.class == PPARAM
+				// assignment to local ok iff assignment is its orig def.
+				val localAssigned = (oname.class == PAUTO && asn != defn)
+				if paramAssigned || localAssigned {
+					// We found an assignment to name N that doesn't
+					// correspond to its original definition; remove
+					// from candidates.
+					delete(self.singleDef, oname)
+				}
+			}
+			if val _, ok = self.funcAssigns[oname]; ok {
+				val as, isOAS = asn.(*AssignStmt)
+				if isOAS && isNilAssign(as) {
+					// Zero-value assignment (nil, bare decl), skip.
+				} else if !isOAS {
+					// Not a simple assignment: invalidate.
+					delete(self.funcAssigns, oname)
+				} else {
+					self.funcAssigns[oname] = append(self.funcAssigns[oname], as)
+				}
+			}
+		}
+
+		// Prune away anything that looks assigned. This code modeled after
+		// similar code in ir.Reassigned; any changes there should be made
+		// here as well.
+		var do fn(n Node) bool
+		do = fn(n Node) bool {
+			switch n.op() {
+			case OAS:
+				val asn = n.(*AssignStmt)
+				pruneIfNeeded(asn.x, n)
+			case OAS2, OAS2FUNC, OAS2MAPR, OAS2DOTTYPE, OAS2RECV, OSELRECV2:
+				val asn = n.(*AssignListStmt)
+				for p in asn.lhs {
+					pruneIfNeeded(p, n)
+				}
+			case OASOP:
+				val asn = n.(*AssignOpStmt)
+				pruneIfNeeded(asn.x, n)
+			case ORANGE:
+				val rs = n.(*RangeStmt)
+				pruneIfNeeded(rs.key, n)
+				pruneIfNeeded(rs.value, n)
+			case OCLOSURE:
+				val n = n.(*ClosureExpr)
+				Any(n.Func, do)
+			}
+			return false
+		}
+		Any(fn_, do)
+	}
+
+	// StaticValue method has the same semantics as the ir package function
+	// of the same name; see comments on [StaticValue].
+	pub mut fn staticValue(n Node) Node {
+		var n_ = n
+		val arg = n_
+		for {
+			if n_.op() == OCONVNOP {
+				n_ = n_.(*ConvExpr).x
+				continue
+			}
+
+			if n_.op() == OINLCALL {
+				n_ = n_.(*InlinedCallExpr).singleResult()
+				continue
+			}
+
+			if n_.op() == OPAREN {
+				n_ = n_.(*ParenExpr).x
+				continue
+			}
+
+			val n1 = self.staticValue1(n_)
+			if n1 == nil {
+				if consistencyCheckEnabled {
+					checkStaticValueResult(arg, n_)
+				}
+				return n_
+			}
+			n_ = n1
+		}
+	}
+
+	mut fn staticValue1(nn Node) Node {
+		if nn.op() != ONAME {
+			return nil
+		}
+		val n = nn.(*Name).canonical()
+		if n.class != PAUTO {
+			return nil
+		}
+
+		val defn = n.defn
+		if defn == nil {
+			return nil
+		}
+
+		var rhs Node
+	FindRHS:
+		switch defn.op() {
+		case OAS:
+			val defn = defn.(*AssignStmt)
+			rhs = defn.y
+		case OAS2:
+			val defn = defn.(*AssignListStmt)
+			for i, lhs in defn.lhs {
+				if lhs == n {
+					rhs = defn.rhs[i]
+					break FindRHS
+				}
+			}
+			base.fatalfAt(defn.pos(), "%v missing from LHS of %v", n, defn)
+		default:
+			return nil
+		}
+		if rhs == nil {
+			base.fatalfAt(defn.pos(), "RHS is nil: %v", defn)
+		}
+
+		if val _, ok = self.singleDef[n]; !ok {
+			return nil
+		}
+
+		return rhs
+	}
+
+	// Reassigned method has the same semantics as the ir package function
+	// of the same name; see comments on [Reassigned] for more info.
+	pub mut fn reassigned(n *Name) bool {
+		val _, ok = self.singleDef[n]
+		val result = !ok
+		if consistencyCheckEnabled {
+			checkReassignedResult(n, result)
+		}
+		return result
+	}
+
+	// FuncAssignments returns all known simple assignments to a func-typed
+	// variable. For variables defined with := and a non-zero value, the
+	// defining assignment is included. Returns nil if the variable is not
+	// func-typed, was invalidated (addr-taken, non-simple assignment,
+	// too many assignments), or has no tracked assignments. Assignments
+	// inside nested closures are accepted because the only alternative
+	// value is nil, which panics on call.
+	pub mut fn funcAssignments(name *Name) []*AssignStmt {
+		return self.funcAssigns[name.canonical()]
+	}
+}
+
+// isNilAssign reports whether as has a nil or absent RHS.
+fn isNilAssign(as *AssignStmt) bool {
+	if as.y == nil {
+		return true
+	}
+	var y = as.y
+	for y.op() == OCONVNOP {
+		y = y.(*ConvExpr).x
+	}
+	return isNil(y)
+}

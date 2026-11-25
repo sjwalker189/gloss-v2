@@ -1,0 +1,342 @@
+// Copyright 2023 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package inlheur
+
+import "bytes"
+import "os"
+import "strconv"
+
+import (
+	"cmd/glossc/backend/base"
+	"cmd/glossc/backend/ir"
+	"cmd/glossc/internal/src"
+	"fmt"
+	"io"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+// CallSite records useful information about a potentially inlinable
+// (direct) function call. "Callee" is the target of the call, "Call"
+// is the ir node corresponding to the call itself, "Assign" is
+// the top-level assignment statement containing the call (if the call
+// appears in the form of a top-level statement, e.g. "x := foo()"),
+// "Flags" contains properties of the call that might be useful for
+// making inlining decisions, "Score" is the final score assigned to
+// the site, and "ID" is a numeric ID for the site within its
+// containing function.
+pub struct CallSite {
+	pub callee *ir.Func
+	pub call   *ir.CallExpr
+	parent *CallSite
+	pub assign ir.Node
+	pub flags  CSPropBits
+
+	pub argProps  []ActualExprPropBits
+	pub score     int
+	pub scoreMask ScoreAdjustTyp
+	pub ID        uint
+	aux       u8
+
+	// computeCallSiteScore takes a given call site whose ir node is
+	// 'call' and callee function is 'callee' and with previously computed
+	// call site properties 'csflags', then computes a score for the
+	// callsite that combines the size cost of the callee with heuristics
+	// based on previously computed argument and function properties,
+	// then stores the score and the adjustment mask in the appropriate
+	// fields in 'cs'
+	mut fn computeCallSiteScore(csa *CallSiteAnalyzer, calleeProps *FuncProps) {
+		val callee = self.callee
+		val csflags = self.flags
+		val call = self.call
+
+		// Start with the size-based score for the callee.
+		var score = int(callee.inl.cost)
+		var tmask ScoreAdjustTyp
+
+		if debugTrace&debugTraceScoring != 0 {
+			fmt.fprintf(os.stderr, "=-= scoring call to %s at %s , initial=%d\n",
+				callee.sym().name, fmtFullPos(call.pos()), score)
+		}
+
+		// First some score adjustments to discourage inlining in selected cases.
+		if csflags&callSiteOnPanicPath != 0 {
+			score, tmask = adjustScore(panicPathAdj, score, tmask)
+		}
+		if csflags&callSiteInInitFunc != 0 {
+			score, tmask = adjustScore(initFuncAdj, score, tmask)
+		}
+
+		// Then adjustments to encourage inlining in selected cases.
+		if csflags&callSiteInLoop != 0 {
+			score, tmask = adjustScore(inLoopAdj, score, tmask)
+		}
+
+		// Stop here if no callee props.
+		if calleeProps == nil {
+			self.score, self.scoreMask = score, tmask
+			return
+		}
+
+		// Walk through the actual expressions being passed at the call.
+		val calleeRecvrParms = callee.Type().recvParams()
+		for idx, _ in call.args {
+			// ignore blanks
+			if calleeRecvrParms[idx].sym == nil ||
+				calleeRecvrParms[idx].sym.isBlank() {
+				continue
+			}
+			val arg = call.args[idx]
+			val pflag = calleeProps.paramFlags[idx]
+			if debugTrace&debugTraceScoring != 0 {
+				fmt.fprintf(os.stderr, "=-= arg %d of %d: val %v flags=%s\n",
+					idx, len(call.args), arg, pflag.string())
+			}
+
+			if len(self.argProps) == 0 {
+				continue
+			}
+			val argProps = self.argProps[idx]
+
+			if debugTrace&debugTraceScoring != 0 {
+				fmt.fprintf(os.stderr, "=-= arg %d props %s value %v\n",
+					idx, argProps.string(), arg)
+			}
+
+			if argProps&actualExprConstant != 0 {
+				if pflag&paramMayFeedIfOrSwitch != 0 {
+					score, tmask = adjustScore(passConstToNestedIfAdj, score, tmask)
+				}
+				if pflag&paramFeedsIfOrSwitch != 0 {
+					score, tmask = adjustScore(passConstToIfAdj, score, tmask)
+				}
+			}
+
+			if argProps&actualExprIsConcreteConvIface != 0 {
+				// FIXME: ideally here it would be nice to make a
+				// distinction between the inlinable case and the
+				// non-inlinable case, but this is hard to do. Example:
+				//
+				//    type I interface { Tiny() int; Giant() }
+				//    type Conc struct { x int }
+				//    func (c *Conc) Tiny() int { return 42 }
+				//    func (c *Conc) Giant() { <huge amounts of code> }
+				//
+				//    func passConcToItf(c *Conc) {
+				//        makesItfMethodCall(c)
+				//    }
+				//
+				// In the code above, function properties will only tell
+				// us that 'makesItfMethodCall' invokes a method on its
+				// interface parameter, but we don't know whether it calls
+				// "Tiny" or "Giant". If we knew if called "Tiny", then in
+				// theory in addition to converting the interface call to
+				// a direct call, we could also inline (in which case
+				// we'd want to decrease the score even more).
+				//
+				// One thing we could do (not yet implemented) is iterate
+				// through all of the methods of "*Conc" that allow it to
+				// satisfy I, and if all are inlinable, then exploit that.
+				if pflag&paramMayFeedInterfaceMethodCall != 0 {
+					score, tmask = adjustScore(passConcreteToNestedItfCallAdj, score, tmask)
+				}
+				if pflag&paramFeedsInterfaceMethodCall != 0 {
+					score, tmask = adjustScore(passConcreteToItfCallAdj, score, tmask)
+				}
+			}
+
+			if argProps&(actualExprIsFunc|actualExprIsInlinableFunc) != 0 {
+				var mayadj = passFuncToNestedIndCallAdj
+				var mustadj = passFuncToIndCallAdj
+				if argProps&actualExprIsInlinableFunc != 0 {
+					mayadj = passInlinableFuncToNestedIndCallAdj
+					mustadj = passInlinableFuncToIndCallAdj
+				}
+				if pflag&paramMayFeedIndirectCall != 0 {
+					score, tmask = adjustScore(mayadj, score, tmask)
+				}
+				if pflag&paramFeedsIndirectCall != 0 {
+					score, tmask = adjustScore(mustadj, score, tmask)
+				}
+			}
+		}
+
+		self.score, self.scoreMask = score, tmask
+	}
+}
+
+// CallSiteTab is a table of call sites, keyed by call expr.
+// Ideally it would be nice to key the table by src.XPos, but
+// this results in collisions for calls on very long lines (the
+// front end saturates column numbers at 255). We also wind up
+// with many calls that share the same auto-generated pos.
+pub type CallSiteTab map<*ir.CallExpr, *CallSite> {
+	fn merge(other CallSiteTab) error {
+		for k, v in other {
+			if val prev, ok = self[k]; ok {
+				return fmt.errorf("internal error: collision during call site table merge, fn=%s callsite=%s", prev.callee.sym().name, fmtFullPos(prev.call.pos()))
+			}
+			self[k] = v
+		}
+		return nil
+	}
+}
+
+// ActualExprPropBits describes a property of an actual expression (value
+// passed to some specific func argument at a call site).
+pub type ActualExprPropBits u8 {
+	pub fn string() string {
+		var b bytes.Buffer
+
+		var remain = u64(self)
+		var seen = false
+
+		for k, v in _ActualExprPropBits_value {
+			val x = _ActualExprPropBits_name[_ActualExprPropBits_index[k]:_ActualExprPropBits_index[k+1]]
+			if v == 0 {
+				if self == 0 {
+					b.writeString(x)
+					return b.string()
+				}
+				continue
+			}
+			if (v & remain) == v {
+				remain &^= v
+				val x = _ActualExprPropBits_name[_ActualExprPropBits_index[k]:_ActualExprPropBits_index[k+1]]
+				if seen {
+					b.writeString("|")
+				}
+				seen = true
+				b.writeString(x)
+			}
+		}
+		if remain == 0 {
+			return b.string()
+		}
+		return "ActualExprPropBits(0x" + strconv.formatInt(i64(self), 16) + ")"
+	}
+}
+
+pub const (
+	actualExprConstant ActualExprPropBits = 1
+	actualExprIsConcreteConvIface ActualExprPropBits = 2
+	actualExprIsFunc ActualExprPropBits = 4
+	actualExprIsInlinableFunc ActualExprPropBits = 8
+)
+
+pub type CSPropBits u32 {
+	pub fn string() string {
+		var b bytes.Buffer
+
+		var remain = u64(self)
+		var seen = false
+
+		for k, v in _CSPropBits_value {
+			val x = _CSPropBits_name[_CSPropBits_index[k]:_CSPropBits_index[k+1]]
+			if v == 0 {
+				if self == 0 {
+					b.writeString(x)
+					return b.string()
+				}
+				continue
+			}
+			if (v & remain) == v {
+				remain &^= v
+				val x = _CSPropBits_name[_CSPropBits_index[k]:_CSPropBits_index[k+1]]
+				if seen {
+					b.writeString("|")
+				}
+				seen = true
+				b.writeString(x)
+			}
+		}
+		if remain == 0 {
+			return b.string()
+		}
+		return "CSPropBits(0x" + strconv.formatInt(i64(self), 16) + ")"
+	}
+}
+
+pub const (
+	callSiteInLoop CSPropBits = 1
+	callSiteOnPanicPath CSPropBits = 2
+	callSiteInInitFunc CSPropBits = 4
+)
+
+type CsAuxBits u8
+
+const (
+	csAuxInlined = 1
+)
+
+// encodedCallSiteTab is a table keyed by "encoded" callsite
+// (stringified src.XPos plus call site ID) mapping to a value of call
+// property bits and score.
+type EncodedCallSiteTab map<string, PropsAndScore>
+
+struct PropsAndScore {
+	props CSPropBits
+	score int
+	mask  ScoreAdjustTyp
+
+	pub fn string() string {
+		return fmt.sprintf("P=%s|S=%d|M=%s", self.props.string(),
+			self.score, self.mask.string())
+	}
+}
+
+fn fmtFullPos(p src.XPos) string {
+	var sb strings.Builder
+	var sep = ""
+	base.ctxt.allPos(p, fn(pos src.Pos) {
+		sb.writeString(sep)
+		sep = "|"
+		val file = filepath.base(pos.filename())
+		fmt.fprintf(&sb, "%s:%d:%d", file, pos.line(), pos.col())
+	})
+	return sb.string()
+}
+
+pub fn encodeCallSiteKey(cs *CallSite) string {
+	var sb strings.Builder
+	// FIXME: maybe rewrite line offsets relative to function start?
+	sb.writeString(fmtFullPos(cs.call.pos()))
+	fmt.fprintf(&sb, "|%d", cs.ID)
+	return sb.string()
+}
+
+fn buildEncodedCallSiteTab(tab CallSiteTab) EncodedCallSiteTab {
+	val r = make(EncodedCallSiteTab)
+	for _, cs in tab {
+		val k = encodeCallSiteKey(cs)
+		r[k] = PropsAndScore(
+			props: cs.flags,
+			score: cs.score,
+			mask:  cs.scoreMask,
+		)
+	}
+	return r
+}
+
+// dumpCallSiteComments emits comments into the dump file for the
+// callsites in the function of interest. If "ecst" is non-nil, we use
+// that, otherwise generated a fresh encodedCallSiteTab from "tab".
+fn dumpCallSiteComments(w io.Writer, tab CallSiteTab, ecst EncodedCallSiteTab) {
+	var ecst_ = ecst
+	if ecst_ == nil {
+		ecst_ = buildEncodedCallSiteTab(tab)
+	}
+	var tags = make([]string, 0, len(ecst_))
+	for k in ecst_ {
+		tags = append(tags, k)
+	}
+	sort.strings(tags)
+	for s in tags {
+		val v = ecst_[s]
+		fmt.fprintf(w, "// callsite: %s flagstr %q flagval %d score %d mask %d maskstr %q\n", s, v.props.string(), v.props, v.score, v.mask, v.mask.string())
+	}
+	fmt.fprintf(w, "// %s\n", csDelimiter)
+}

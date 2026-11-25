@@ -1,0 +1,173 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// This file implements the Gloss implicit context: in a Gloss package, the
+// name context (unless declared otherwise) denotes the gloss/core.Context
+// of the current goroutine, a variable.
+//
+// Reading context reads the goroutine's context. Assigning to context (or
+// to one of its fields) changes the goroutine's context until the
+// function returns:
+//
+//	func f() {
+//		context.Deadline = d
+//		g()
+//	}
+//
+// is lowered to
+//
+//	func f() {
+//		saved := current()
+//		defer setContext(saved)
+//		{
+//			c := *current()
+//			c.Deadline = d
+//			setContext(&c)
+//		}
+//		g()
+//	}
+//
+// where current and setContext are (unexported) functions of the prelude.
+// Contexts are never modified once set, so they can be shared.
+
+package types2
+
+import (
+	"cmd/glossc/backend/syntax"
+	"reflect"
+
+)
+
+var (
+	exprType       = reflect.typeFor<syntax.Expr>()
+	stmtType       = reflect.typeFor<syntax.Stmt>()
+	simpleStmtType = reflect.typeFor<syntax.SimpleStmt>()
+	declType       = reflect.typeFor<syntax.Decl>()
+	nodeType       = reflect.typeFor<syntax.Node>()
+)
+
+// replaceNames replaces, in the syntax tree v, each expression that is a
+// name in names by the result of replace.
+fn replaceNames(v reflect.Value, names map<*syntax.Name, bool>, replace fn(*syntax.Name) syntax.Expr, seen map<any, bool>) {
+	replaceExprs(v, fn(e syntax.Expr) syntax.Expr {
+		if val n, ok = e.(*syntax.Name); ok && names[n] {
+			return replace(n)
+		}
+		return nil
+	}, seen)
+}
+
+// replaceExprs replaces, in the syntax tree v, each expression e for which
+// replace returns a non-nil expression by that expression (and then
+// continues inside the replacement).
+fn replaceExprs(v reflect.Value, replace fn(syntax.Expr) syntax.Expr, seen map<any, bool>) {
+	if v.kind() != reflect.pointer || v.isNil() || v.elem().kind() != reflect.Struct {
+		return
+	}
+	if seen[v.Interface()] {
+		return
+	}
+	seen[v.Interface()] = true
+	val s = v.elem()
+	for i in s.numField() {
+		val f = s.field(i)
+		if !f.canSet() || s.Type().field(i).name == "Target" {
+			continue
+		}
+		switch f.kind() {
+		case reflect.Interface:
+			replaceInIface(f, replace, seen)
+		case reflect.pointer:
+			if f.Type().implements(nodeType) {
+				replaceExprs(f, replace, seen)
+			}
+		case reflect.slice:
+			for j in f.len() {
+				val e = f.index(j)
+				switch e.kind() {
+				case reflect.Interface:
+					replaceInIface(e, replace, seen)
+				case reflect.pointer:
+					if e.Type().implements(nodeType) {
+						replaceExprs(e, replace, seen)
+					}
+				}
+			}
+		}
+	}
+}
+
+fn replaceInIface(f reflect.Value, replace fn(syntax.Expr) syntax.Expr, seen map<any, bool>) {
+	val t = f.Type()
+	if f.isNil() || t != exprType && t != stmtType && t != simpleStmtType && t != declType && t != nodeType {
+		return
+	}
+	if val e, ok = f.Interface().(syntax.Expr); ok && t == exprType {
+		if val r = replace(e); r != nil {
+			f.set(reflect.valueOf(r))
+		}
+	}
+	replaceExprs(f.elem(), replace, seen)
+}
+
+// replaceSome replaces, in files, each expression e for which match
+// returns true by replace(e). It finds the expressions with the syntax
+// package's walker and only updates their immediate parents with
+// reflection, which is much faster than replaceExprs on whole files.
+// Nested matches are replaced first, so replace sees the replacements of
+// the matches inside e.
+fn replaceSome(files []*syntax.File, match fn(syntax.Expr) bool, replace fn(syntax.Expr) syntax.Expr) {
+	struct Hit {
+		parent syntax.Node
+		e      syntax.Expr
+	}
+	var hits []Hit
+	for file in files {
+		var stack []syntax.Node
+		syntax.inspect(file, fn(n syntax.Node) bool {
+			if n == nil {
+				stack = stack[:len(stack)-1]
+				return false
+			}
+			if val e, ok = n.(syntax.Expr); ok && match(e) && len(stack) > 0 {
+				hits = append(hits, Hit(stack[len(stack)-1], e))
+			}
+			stack = append(stack, n)
+			return true
+		})
+	}
+	for var i = len(hits) - 1; i >= 0; i-- {
+		val h = hits[i]
+		replaceChild(reflect.valueOf(h.parent), h.e, replace(h.e))
+	}
+}
+
+// replaceChild replaces the child old of the node v (a pointer to a syntax
+// node struct) by new.
+fn replaceChild(v reflect.Value, old, new syntax.Expr) {
+	val s = v.elem()
+	for i in s.numField() {
+		val f = s.field(i)
+		if !f.canSet() {
+			continue
+		}
+		switch f.kind() {
+		case reflect.Interface:
+			if !f.isNil() && f.Type() == exprType && f.Interface() == old {
+				f.set(reflect.valueOf(new))
+				return
+			}
+		case reflect.slice:
+			if f.Type().elem() == exprType {
+				for j in f.len() {
+					if val e = f.index(j); !e.isNil() && e.Interface() == old {
+						e.set(reflect.valueOf(new))
+						return
+					}
+				}
+			}
+		}
+	}
+	panic("replaceChild: child not found")
+}

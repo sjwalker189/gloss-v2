@@ -1,0 +1,4475 @@
+// Copyright 2021 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package noder
+
+import (
+	"encoding/hex"
+	"fmt"
+	"go/constant"
+	"internal/buildcfg"
+	"internal/pkgbits"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"cmd/glossc/backend/base"
+	"cmd/glossc/backend/dwarfgen"
+	"cmd/glossc/backend/inline"
+	"cmd/glossc/backend/inline/interleaved"
+	"cmd/glossc/backend/ir"
+	"cmd/glossc/backend/objw"
+	"cmd/glossc/backend/pgoir"
+	"cmd/glossc/backend/reflectdata"
+	"cmd/glossc/backend/staticinit"
+	"cmd/glossc/backend/typecheck"
+	"cmd/glossc/backend/types"
+	"cmd/glossc/internal/hash"
+	"cmd/glossc/internal/obj"
+	"cmd/glossc/internal/objabi"
+	"cmd/glossc/internal/src"
+)
+
+// This file implements cmd/compile backend's reader for the Unified
+// IR export data.
+
+// A pkgReader reads Unified IR export data.
+struct PkgReader {
+	pkgbits.PkgDecoder
+
+	// Indices for encoded things; lazily populated as needed.
+	//
+	// Note: Objects (i.e., ir.Names) are lazily instantiated by
+	// populating their types.Sym.Def; see objReader below.
+
+	posBases []*src.PosBase
+	pkgs     []*types.Pkg
+	typs     []*types.Type
+
+	// offset for rewriting the given (absolute!) index into the output,
+	// but bitwise inverted so we can detect if we're missing the entry
+	// or not.
+	newindex []Index
+
+	mut fn newReader(k pkgbits.SectionKind, idx Index, marker pkgbits.SyncMarker) *Reader {
+		return &Reader(
+			Decoder: self.newDecoder(k, idx, marker),
+			p:       self,
+		)
+	}
+
+	// posBaseIdx returns the specified position base, reading it first if
+	// needed.
+	mut fn posBaseIdx(idx Index) *src.PosBase {
+		if val b = self.posBases[idx]; b != nil {
+			return b
+		}
+
+		val r = self.newReader(pkgbits.sectionPosBase, idx, pkgbits.syncPosBase)
+		var b *src.PosBase
+
+		val absFilename = r.string()
+		var filename = absFilename
+
+		// For build artifact stability, the export data format only
+		// contains the "absolute" filename as returned by objabi.AbsFile.
+		// However, some tests (e.g., test/run.go's asmcheck tests) expect
+		// to see the full, original filename printed out. Re-expanding
+		// "$GOROOT" to buildcfg.GOROOT is a close-enough approximation to
+		// satisfy this.
+		//
+		// The export data format only ever uses slash paths
+		// (for cross-operating-system reproducible builds),
+		// but error messages need to use native paths (backslash on Windows)
+		// as if they had been specified on the command line.
+		// (The go command always passes native paths to the compiler.)
+		val dollarGOROOT = "$GOROOT"
+		if buildcfg.goroot != "" && strings.hasPrefix(filename, dollarGOROOT) {
+			filename = filepath.fromSlash(buildcfg.goroot + filename[len(dollarGOROOT):])
+		}
+
+		if r.bool() {
+			b = src.newFileBase(filename, absFilename)
+		} else {
+			val pos = r.pos0()
+			val line = r.uint()
+			val col = r.uint()
+			b = src.newLinePragmaBase(pos, filename, absFilename, line, col)
+		}
+
+		self.posBases[idx] = b
+		return b
+	}
+
+	// pkgIdx returns the specified package from the export data, reading
+	// it first if needed.
+	mut fn pkgIdx(idx Index) *types.Pkg {
+		if val pkg = self.pkgs[idx]; pkg != nil {
+			return pkg
+		}
+
+		val pkg = self.newReader(pkgbits.sectionPkg, idx, pkgbits.syncPkgDef).doPkg()
+		self.pkgs[idx] = pkg
+		return pkg
+	}
+
+	// typListIdx returns a list of the specified types, resolving derived
+	// types within the given dictionary.
+	mut fn typListIdx(infos []TypeInfo, dict *ReaderDict) []*types.Type {
+		val typs = make([]*types.Type, len(infos))
+		for i, info in infos {
+			typs[i] = self.typIdx(info, dict, true)
+		}
+		return typs
+	}
+
+	// typIdx returns the specified type. If info specifies a derived
+	// type, it's resolved within the given dictionary. If wrapped is
+	// true, then method wrappers will be generated, if appropriate.
+	mut fn typIdx(info TypeInfo, dict *ReaderDict, wrapped bool) *types.Type {
+		var idx = info.idx
+		var where **types.Type
+		if info.derived {
+			where = &dict.derivedTypes[idx]
+			idx = dict.derived[idx].idx
+		} else {
+			where = &self.typs[idx]
+		}
+
+		if val typ = *where; typ != nil {
+			return typ
+		}
+
+		val r = self.newReader(pkgbits.sectionType, idx, pkgbits.syncTypeIdx)
+		r.dict = dict
+
+		val typ = r.doTyp()
+		if typ == nil {
+			base.fatalf("doTyp returned nil for info=%v", info)
+		}
+
+		// For recursive type declarations involving interfaces and aliases,
+		// above r.doTyp() call may have already set pr.typs[idx], so just
+		// double check and return the type.
+		//
+		// Example:
+		//
+		//     type F = func(I)
+		//
+		//     type I interface {
+		//         m(F)
+		//     }
+		//
+		// The writer writes data types in following index order:
+		//
+		//     0: func(I)
+		//     1: I
+		//     2: interface{m(func(I))}
+		//
+		// The reader resolves it in following index order:
+		//
+		//     0 -> 1 -> 2 -> 0 -> 1
+		//
+		// and can divide in logically 2 steps:
+		//
+		//  - 0 -> 1     : first time the reader reach type I,
+		//                 it creates new named type with symbol I.
+		//
+		//  - 2 -> 0 -> 1: the reader ends up reaching symbol I again,
+		//                 now the symbol I was setup in above step, so
+		//                 the reader just return the named type.
+		//
+		// Now, the functions called return, the pr.typs looks like below:
+		//
+		//  - 0 -> 1 -> 2 -> 0 : [<T> I <T>]
+		//  - 0 -> 1 -> 2      : [func(I) I <T>]
+		//  - 0 -> 1           : [func(I) I interface { "".m(func("".I)) }]
+		//
+		// The idx 1, corresponding with type I was resolved successfully
+		// after r.doTyp() call.
+
+		if val prev = *where; prev != nil {
+			return prev
+		}
+
+		if wrapped {
+			// Only cache if we're adding wrappers, so that other callers that
+			// find a cached type know it was wrapped.
+			*where = typ
+
+			r.needWrapper(typ)
+		}
+
+		if !typ.isUntyped() {
+			types.checkSize(typ)
+		}
+
+		return typ
+	}
+
+	// objInstIdx returns the encoded, instantiated object. If shaped is
+	// true, then the shaped variant of the object is returned instead.
+	mut fn objInstIdx(info ObjInfo, dict *ReaderDict, shaped bool) ir.Node {
+		val explicits = self.typListIdx(info.explicits, dict)
+
+		var implicits []*types.Type
+		if dict != nil {
+			implicits = dict.targs
+		}
+
+		return self.objIdx(info.idx, implicits, explicits, shaped)
+	}
+
+	// objIdx returns the specified object, instantiated with the given
+	// type arguments, if any.
+	// If shaped is true, then the shaped variant of the object is returned
+	// instead.
+	mut fn objIdx(idx Index, implicits, explicits []*types.Type, shaped bool) ir.Node {
+		val n, err = self.objIdxMayFail(idx, implicits, explicits, shaped)
+		if err != nil {
+			base.fatalf("%v", err)
+		}
+		return n
+	}
+
+	// objIdxMayFail is equivalent to objIdx, but returns an error rather than
+	// failing the build if this object requires type arguments and the incorrect
+	// number of type arguments were passed.
+	//
+	// Other sources of internal failure (such as duplicate definitions) still fail
+	// the build.
+	mut fn objIdxMayFail(idx Index, implicits, explicits []*types.Type, shaped bool) (ir.Node, error) {
+		val rname = self.newReader(pkgbits.sectionName, idx, pkgbits.syncObject1)
+		var _, sym = rname.qualifiedIdent()
+		val tag = pkgbits.CodeObj(rname.code(pkgbits.syncCodeObj))
+
+		if tag == pkgbits.objStub {
+			assert(!sym.isBlank())
+			switch sym.pkg {
+			case types.builtinPkg, types.unsafePkg:
+				return sym.def.(ir.Node), nil
+			}
+			if val pri, ok = objReader[sym]; ok {
+				return pri.pr.objIdxMayFail(pri.idx, nil, explicits, shaped)
+			}
+			if sym.pkg.path == "runtime" {
+				return typecheck.lookupRuntime(sym.name), nil
+			}
+			base.fatalf("unresolved stub: %v", sym)
+		}
+
+		val dict, err = self.objDictIdx(sym, idx, implicits, explicits, shaped)
+		if err != nil {
+			return nil, err
+		}
+
+		sym = dict.baseSym
+		if !sym.isBlank() && sym.def != nil {
+			return sym.def.(*ir.Name), nil
+		}
+
+		val r = self.newReader(pkgbits.sectionObj, idx, pkgbits.syncObject1)
+		val rext = self.newReader(pkgbits.sectionObjExt, idx, pkgbits.syncObject1)
+
+		r.dict = dict
+		rext.dict = dict
+
+		val do = fn(op ir.Op, hasTParams bool) *ir.Name {
+			val pos = r.pos()
+			setBasePos(pos)
+			if hasTParams {
+				r.typeParamNames()
+			}
+
+			val name = ir.newDeclNameAt(pos, op, sym)
+			name.class = ir.pextern // may be overridden later
+			if !sym.isBlank() {
+				if sym.def != nil {
+					base.fatalfAt(name.pos(), "already have a definition for %v", name)
+				}
+				assert(sym.def == nil)
+				sym.def = name
+			}
+			return name
+		}
+
+		switch tag {
+		default:
+			panic("unexpected object")
+
+		case pkgbits.objAlias:
+			var name = do(ir.otype, false)
+
+			if r.version().has(pkgbits.aliasTypeParamNames) {
+				r.typeParamNames()
+			}
+
+			// Clumsy dance: the r.typ() call here might recursively find this
+			// type alias name, before we've set its type (#66873). So we
+			// temporarily clear sym.Def and then restore it later, if still
+			// unset.
+			val hack = sym.def == name
+			if hack {
+				sym.def = nil
+			}
+			val typ = r.typ()
+			if hack {
+				if sym.def != nil {
+					name = sym.def.(*ir.Name)
+					assert(types.identicalStrict(name.Type(), typ))
+					return name, nil
+				}
+				sym.def = name
+			}
+
+			setType(name, typ)
+			name.setAlias(true)
+			return name, nil
+
+		case pkgbits.objOverload:
+			// Gloss overload sets have no IR: calls of them refer to the
+			// chosen function directly.
+			base.fatalfAt(src.noXPos, "unexpected reference to overload set %v", sym)
+			panic("unreachable")
+
+		case pkgbits.objConst:
+			val name = do(ir.oliteral, false)
+			val typ = r.typ()
+			val val = fixValue(typ, r.value())
+			setType(name, typ)
+			setValue(name, val)
+			return name, nil
+
+		case pkgbits.objFunc:
+			val npos = r.pos()
+			setBasePos(npos)
+
+			var sel *types.Sym
+			var recv *types.Field
+			if r.version().has(pkgbits.genericMethods) && r.bool() {
+				sel = r.selector()
+				r.recvTypeParamNames()
+				recv = r.param()
+			} else {
+				if sym.name == "init" {
+					sym = renameinit()
+				}
+			}
+			r.typeParamNames()
+			val typ = r.signature(recv)
+			val fpos = r.pos()
+
+			val fn_ = ir.newFunc(fpos, npos, sym, typ)
+			if r.hasTypeParams() && r.dict.shaped {
+				typ.setHasShape(true)
+			}
+
+			val name = fn_.nname
+			if !sym.isBlank() {
+				if sym.def != nil {
+					base.fatalfAt(name.pos(), "already have a definition for %v", name)
+				}
+				assert(sym.def == nil)
+				sym.def = name
+			}
+
+			if r.hasTypeParams() {
+				name.Func.setDupok(true)
+				if r.dict.shaped {
+					setType(name, shapeSig(name.Func, r.dict))
+				} else {
+					todoDicts = append(todoDicts, fn() {
+						r.dict.shapedObj = self.objIdx(idx, implicits, explicits, true).(*ir.Name)
+					})
+				}
+			}
+
+			rext.funcExt(name, sel)
+			return name, nil
+
+		case pkgbits.objType:
+			val name = do(ir.otype, true)
+			val typ = types.newNamed(name)
+			setType(name, typ)
+			if r.hasTypeParams() && r.dict.shaped {
+				typ.setHasShape(true)
+			}
+
+			// Important: We need to do this before SetUnderlying.
+			rext.typeExt(name)
+
+			// We need to defer CheckSize until we've called SetUnderlying to
+			// handle recursive types.
+			types.deferCheckSize()
+			typ.setUnderlying(r.typWrapped(false))
+			types.resumeCheckSize()
+
+			if r.hasTypeParams() && !r.dict.shaped {
+				todoDicts = append(todoDicts, fn() {
+					r.dict.shapedObj = self.objIdx(idx, implicits, explicits, true).(*ir.Name)
+				})
+			}
+
+			val methods = make([]*types.Field, r.len())
+			for i, _ in methods {
+				methods[i] = r.method(rext)
+			}
+			if len(methods) != 0 {
+				typ.setMethods(methods)
+			}
+
+			if !r.dict.shaped {
+				r.needWrapper(typ)
+			}
+
+			return name, nil
+
+		case pkgbits.objVar:
+			val name = do(ir.oname, false)
+			setType(name, r.typ())
+			rext.varExt(name)
+			return name, nil
+		}
+	}
+
+	// objDictIdx reads and returns the specified object dictionary.
+	mut fn objDictIdx(sym *types.Sym, idx Index, implicits, explicits []*types.Type, shaped bool) (*ReaderDict, error) {
+		val r = self.newReader(pkgbits.sectionObjDict, idx, pkgbits.syncObject1)
+
+		val dict = ReaderDict(
+			shaped: shaped,
+		)
+
+		val nimplicits = r.len()
+		var nreceivers = 0
+		if r.version().has(pkgbits.genericMethods) {
+			nreceivers = r.len()
+		}
+		val nexplicits = r.len() + nreceivers
+
+		if nimplicits > len(implicits) || nexplicits != len(explicits) {
+			return nil, fmt.errorf("%v has %v+%v params, but instantiated with %v+%v args", sym, nimplicits, nexplicits, len(implicits), len(explicits))
+		}
+
+		dict.targs = append(implicits[:nimplicits:nimplicits], explicits...)
+		dict.implicits = nimplicits
+		dict.receivers = nreceivers
+
+		// Within the compiler, we can just skip over the type parameters.
+		for _ in dict.targs[dict.implicits:] {
+			// Skip past bounds without actually evaluating them.
+			r.typInfo()
+		}
+
+		dict.derived = make([]DerivedInfo, r.len())
+		dict.derivedTypes = make([]*types.Type, len(dict.derived))
+		for i, _ in dict.derived {
+			dict.derived[i] = DerivedInfo(idx: r.reloc(pkgbits.sectionType))
+			if r.version().has(pkgbits.derivedInfoNeeded) {
+				assert(!r.bool())
+			}
+		}
+
+		// Runtime dictionary information; private to the compiler.
+
+		// If any type argument is already shaped, then we're constructing a
+		// shaped object, even if not explicitly requested (i.e., calling
+		// objIdx with shaped==true). This can happen with instantiating
+		// types that are referenced within a function body.
+		for targ in dict.targs {
+			if targ.hasShape() {
+				dict.shaped = true
+				break
+			}
+		}
+
+		// And if we're constructing a shaped object, then shapify all type
+		// arguments.
+		for i, targ in dict.targs {
+			val basic = r.bool()
+			if dict.shaped {
+				dict.targs[i] = shapify(targ, basic)
+			}
+		}
+
+		dict.baseSym = dict.mangle(sym)
+
+		dict.typeParamMethodExprs = make([]ReaderMethodExprInfo, r.len())
+		for i, _ in dict.typeParamMethodExprs {
+			val typeParamIdx = r.len()
+			val method = r.selector()
+
+			dict.typeParamMethodExprs[i] = ReaderMethodExprInfo(typeParamIdx, method)
+		}
+
+		dict.subdicts = make([]ObjInfo, r.len())
+		for i, _ in dict.subdicts {
+			dict.subdicts[i] = r.objInfo()
+		}
+
+		dict.rtypes = make([]TypeInfo, r.len())
+		for i, _ in dict.rtypes {
+			dict.rtypes[i] = r.typInfo()
+		}
+
+		dict.itabs = make([]ItabInfo, r.len())
+		for i, _ in dict.itabs {
+			dict.itabs[i] = ItabInfo(typ: r.typInfo(), iface: r.typInfo())
+		}
+
+		return &dict, nil
+	}
+
+	// dictNameOf returns the runtime dictionary corresponding to dict.
+	mut fn dictNameOf(dict *ReaderDict) *ir.Name {
+		val pos = base.autogeneratedPos
+
+		// Check that we only instantiate runtime dictionaries with real types.
+		base.assertfAt(!dict.shaped, pos, "runtime dictionary of shaped object %v", dict.baseSym)
+
+		val sym = dict.baseSym.pkg.lookup(objabi.globalDictPrefix + "." + dict.baseSym.name)
+		if sym.def != nil {
+			return sym.def.(*ir.Name)
+		}
+
+		val name = ir.newNameAt(pos, sym, dict.varType())
+		name.class = ir.pextern
+		sym.def = name // break cycles with mutual subdictionaries
+
+		val lsym = name.linksym()
+		var ot = 0
+
+		val assertOffset = fn(section string, offset int) {
+			base.assertfAt(ot == offset*types.ptrSize, pos, "writing section %v at offset %v, but it should be at %v*%v", section, ot, offset, types.ptrSize)
+		}
+
+		assertOffset("type param method exprs", dict.typeParamMethodExprsOffset())
+		for info in dict.typeParamMethodExprs {
+			val typeParam = dict.targs[info.typeParamIdx]
+			val method = typecheck.newMethodExpr(pos, typeParam, info.method)
+
+			val rsym = method.funcName().linksym()
+			assert(rsym.abi() == obj.abiInternal) // must be ABIInternal; see ir.OCFUNC in ssagen/ssa.go
+
+			ot = objw.symPtr(lsym, ot, rsym, 0)
+		}
+
+		assertOffset("subdictionaries", dict.subdictsOffset())
+		for info in dict.subdicts {
+			val explicits = self.typListIdx(info.explicits, dict)
+
+			// Careful: Due to subdictionary cycles, name may not be fully
+			// initialized yet.
+			val name = self.objDictName(info.idx, dict.targs, explicits)
+
+			ot = objw.symPtr(lsym, ot, name.linksym(), 0)
+		}
+
+		assertOffset("rtypes", dict.rtypesOffset())
+		for info in dict.rtypes {
+			val typ = self.typIdx(info, dict, true)
+			ot = objw.symPtr(lsym, ot, reflectdata.typeLinksym(typ), 0)
+
+			// TODO(mdempsky): Double check this.
+			reflectdata.markTypeUsedInInterface(typ, lsym)
+		}
+
+		// For each (typ, iface) pair, we write the *runtime.itab pointer
+		// for the pair. For pairs that don't actually require an itab
+		// (i.e., typ is an interface, or iface is an empty interface), we
+		// write a nil pointer instead. This is wasteful, but rare in
+		// practice (e.g., instantiating a type parameter with an interface
+		// type).
+		assertOffset("itabs", dict.itabsOffset())
+		for info in dict.itabs {
+			val typ = self.typIdx(info.typ, dict, true)
+			val iface = self.typIdx(info.iface, dict, true)
+
+			if !typ.isInterface() && iface.isInterface() && !iface.isEmptyInterface() {
+				ot = objw.symPtr(lsym, ot, reflectdata.iTabLsym(typ, iface), 0)
+			} else {
+				ot += types.ptrSize
+			}
+
+			// TODO(mdempsky): Double check this.
+			reflectdata.markTypeUsedInInterface(typ, lsym)
+			reflectdata.markTypeUsedInInterface(iface, lsym)
+		}
+
+		objw.global(lsym, i32(ot), obj.dupok|obj.rodata)
+
+		return name
+	}
+
+	mut fn objDictName(idx Index, implicits, explicits []*types.Type) *ir.Name {
+		val rname = self.newReader(pkgbits.sectionName, idx, pkgbits.syncObject1)
+		val _, sym = rname.qualifiedIdent()
+		val tag = pkgbits.CodeObj(rname.code(pkgbits.syncCodeObj))
+
+		if tag == pkgbits.objStub {
+			assert(!sym.isBlank())
+			if val pri, ok = objReader[sym]; ok {
+				return pri.pr.objDictName(pri.idx, nil, explicits)
+			}
+			base.fatalf("unresolved stub: %v", sym)
+		}
+
+		val dict, err = self.objDictIdx(sym, idx, implicits, explicits, false)
+		if err != nil {
+			base.fatalf("%v", err)
+		}
+
+		return self.dictNameOf(dict)
+	}
+}
+
+fn newPkgReader(pr pkgbits.PkgDecoder) *PkgReader {
+	val pr_ = pr
+	return &PkgReader(
+		PkgDecoder: pr_,
+
+		posBases: make([]*src.PosBase, pr_.numElems(pkgbits.sectionPosBase)),
+		pkgs:     make([]*types.Pkg, pr_.numElems(pkgbits.sectionPkg)),
+		typs:     make([]*types.Type, pr_.numElems(pkgbits.sectionType)),
+
+		newindex: make([]Index, pr_.totalElems()),
+	)
+}
+
+// A pkgReaderIndex compactly identifies an index (and its
+// corresponding dictionary) within a package's export data.
+struct PkgReaderIndex {
+	pr        *PkgReader
+	idx       Index
+	dict      *ReaderDict
+	methodSym *types.Sym
+
+	synthetic fn(pos src.XPos, r *Reader)
+
+	fn asReader(k pkgbits.SectionKind, marker pkgbits.SyncMarker) *Reader {
+		if self.synthetic != nil {
+			return &Reader(synthetic: self.synthetic)
+		}
+
+		val r = self.pr.newReader(k, self.idx, marker)
+		r.dict = self.dict
+		r.methodSym = self.methodSym
+		return r
+	}
+
+	fn funcBody(fn_ *ir.Func) {
+		val r = self.asReader(pkgbits.sectionBody, pkgbits.syncFuncBody)
+		var panicking = true
+		defer fn() {
+			if panicking {
+				// TODO not sure what the best way to print in this context is.
+				// If code panics in unified IR reading, you want *something* like this.
+				// Whoever ends up debugging the next unified IR failure, please
+				// improve this (base.Warnf?) if you can figure out how.
+				fmt.printf("****** panic traversed funcBody of %v\n", fn_)
+			}
+		}()
+		r.funcBody(fn_)
+		panicking = false
+
+	}
+}
+
+// A reader provides APIs for reading an individual element.
+struct Reader {
+	pkgbits.Decoder
+
+	p *PkgReader
+
+	dict *ReaderDict
+
+	// glossTemps holds the Gloss temporaries (see exprGlossTemp).
+	glossTemps map<int, *ir.Name>
+
+	// funcLitGen is a counter for closure names.
+	funcLitGen int
+	// rangeLitGen is a counter for range func closure names.
+	rangeLitGen int
+
+	// TODO(mdempsky): The state below is all specific to reading
+	// function bodies. It probably makes sense to split it out
+	// separately so that it doesn't take up space in every reader
+	// instance.
+
+	curfn       *ir.Func
+	locals      []*ir.Name
+	closureVars []*ir.Name
+
+	// funarghack is used during inlining to suppress setting
+	// Field.Nname to the inlined copies of the parameters. This is
+	// necessary because we reuse the same types.Type as the original
+	// function, and most of the compiler still relies on field.Nname to
+	// find parameters/results.
+	funarghack bool
+
+	// methodSym is the name of method's name, if reading a method.
+	// It's nil if reading a normal function or closure body.
+	methodSym *types.Sym
+
+	// dictParam is the .dict param, if any.
+	dictParam *ir.Name
+
+	// synthetic is a callback function to construct a synthetic
+	// function body. It's used for creating the bodies of function
+	// literals used to curry arguments to shaped functions.
+	synthetic fn(pos src.XPos, r *Reader)
+
+	// scopeVars is a stack tracking the number of variables declared in
+	// the current function at the moment each open scope was opened.
+	scopeVars         []int
+	marker            dwarfgen.ScopeMarker
+	lastCloseScopePos src.XPos
+
+	// === details for handling inline body expansion ===
+
+	// If we're reading in a function body because of inlining, this is
+	// the call that we're inlining for.
+	inlCaller    *ir.Func
+	inlCall      *ir.CallExpr
+	inlFunc      *ir.Func
+	inlTreeIndex int
+	inlPosBases  map<*src.PosBase, *src.PosBase>
+
+	// suppressInlPos tracks whether position base rewriting for
+	// inlining should be suppressed. See funcLit.
+	suppressInlPos int
+
+	delayResults bool
+
+	// Label to return to.
+	retlabel *types.Sym
+
+	// pos reads a position from the bitstream.
+	mut fn pos() src.XPos {
+		return base.ctxt.posTable.xPos(self.pos0())
+	}
+
+	// origPos reads a position from the bitstream, and returns both the
+	// original raw position and an inlining-adjusted position.
+	mut fn origPos() (origPos, inlPos src.XPos) {
+		self.suppressInlPos++
+		origPos = self.pos()
+		self.suppressInlPos--
+		inlPos = self.inlPos(origPos)
+		return
+	}
+
+	mut fn pos0() src.Pos {
+		self.sync(pkgbits.syncPos)
+		if !self.bool() {
+			return src.noPos
+		}
+
+		val posBase = self.posBase()
+		val line = self.uint()
+		val col = self.uint()
+		return src.makePos(posBase, line, col)
+	}
+
+	// posBase reads a position base from the bitstream.
+	mut fn posBase() *src.PosBase {
+		return self.inlPosBase(self.p.posBaseIdx(self.reloc(pkgbits.sectionPosBase)))
+	}
+
+	// inlPosBase returns the inlining-adjusted src.PosBase corresponding
+	// to oldBase, which must be a non-inlined position. When not
+	// inlining, this is just oldBase.
+	mut fn inlPosBase(oldBase *src.PosBase) *src.PosBase {
+		if val index = oldBase.inliningIndex(); index >= 0 {
+			base.fatalf("oldBase %v already has inlining index %v", oldBase, index)
+		}
+
+		if self.inlCall == nil || self.suppressInlPos != 0 {
+			return oldBase
+		}
+
+		if val newBase, ok = self.inlPosBases[oldBase]; ok {
+			return newBase
+		}
+
+		val newBase = src.newInliningBase(oldBase, self.inlTreeIndex)
+		self.inlPosBases[oldBase] = newBase
+		return newBase
+	}
+
+	// inlPos returns the inlining-adjusted src.XPos corresponding to
+	// xpos, which must be a non-inlined position. When not inlining, this
+	// is just xpos.
+	mut fn inlPos(xpos src.XPos) src.XPos {
+		val pos = base.ctxt.posTable.pos(xpos)
+		pos.setBase(self.inlPosBase(pos.base()))
+		return base.ctxt.posTable.xPos(pos)
+	}
+
+	// pkg reads a package reference from the bitstream.
+	mut fn pkg() *types.Pkg {
+		self.sync(pkgbits.syncPkg)
+		return self.p.pkgIdx(self.reloc(pkgbits.sectionPkg))
+	}
+
+	// doPkg reads a package definition from the bitstream.
+	mut fn doPkg() *types.Pkg {
+		var path = self.string()
+		switch path {
+		case "":
+			path = self.p.pkgPath()
+		case "builtin":
+			return types.builtinPkg
+		case "unsafe":
+			return types.unsafePkg
+		}
+
+		val name = self.string()
+
+		val pkg = types.newPkg(path, "")
+
+		if pkg.name == "" {
+			pkg.name = name
+		} else {
+			base.assertf(pkg.name == name, "package %q has name %q, but want %q", pkg.path, pkg.name, name)
+		}
+
+		return pkg
+	}
+
+	mut fn typ() *types.Type {
+		return self.typWrapped(true)
+	}
+
+	// typWrapped is like typ, but allows suppressing generation of
+	// unnecessary wrappers as a compile-time optimization.
+	mut fn typWrapped(wrapped bool) *types.Type {
+		return self.p.typIdx(self.typInfo(), self.dict, wrapped)
+	}
+
+	mut fn typInfo() TypeInfo {
+		self.sync(pkgbits.syncType)
+		if self.bool() {
+			return TypeInfo(idx: Index(self.len()), derived: true)
+		}
+		return TypeInfo(idx: self.reloc(pkgbits.sectionType), derived: false)
+	}
+
+	mut fn doTyp() *types.Type {
+		switch val tag = pkgbits.CodeType(self.code(pkgbits.syncType)); tag {
+		default:
+			panic(fmt.sprintf("unexpected type: %v", tag))
+
+		case pkgbits.typeBasic:
+			return *basics[self.len()]
+
+		case pkgbits.typeNamed:
+			val obj = self.obj()
+			assert(obj.op() == ir.otype)
+			return obj.Type()
+
+		case pkgbits.typeTypeParam:
+			return self.dict.targs[self.len()]
+
+		case pkgbits.typeArray:
+			val len = i64(self.uint64())
+			return types.newArray(self.typ(), len)
+		case pkgbits.typeChan:
+			val dir = dirs[self.len()]
+			return types.newChan(self.typ(), dir)
+		case pkgbits.typeMap:
+			return types.newMap(self.typ(), self.typ())
+		case pkgbits.typePointer:
+			return types.newPtr(self.typ())
+		case pkgbits.typeSignature:
+			return self.signature(nil)
+		case pkgbits.typeSlice:
+			return types.newSlice(self.typ())
+		case pkgbits.typeStruct:
+			return self.structType()
+		case pkgbits.typeInterface:
+			return self.interfaceType()
+		case pkgbits.typeUnion:
+			return self.unionType()
+		}
+	}
+
+	mut fn unionType() *types.Type {
+		// In the types1 universe, we only need to handle value types.
+		// Impure interfaces (i.e., interfaces with non-trivial type sets
+		// like "int | string") can only appear as type parameter bounds,
+		// and this is enforced by the types2 type checker.
+		//
+		// However, type unions can still appear in pure interfaces if the
+		// type union is equivalent to "any". E.g., typeparam/issue52124.go
+		// declares variables with the type "interface { any | int }".
+		//
+		// To avoid needing to represent type unions in types1 (since we
+		// don't have any uses for that today anyway), we simply fold them
+		// to "any".
+
+		// TODO(mdempsky): Restore consistency check to make sure folding to
+		// "any" is safe. This is unfortunately tricky, because a pure
+		// interface can reference impure interfaces too, including
+		// cyclically (#60117).
+		if false {
+			var pure = false
+			for var i, n = 0, self.len(); i < n; i++ {
+				_ = self.bool() // tilde
+				val term = self.typ()
+				if term.isEmptyInterface() {
+					pure = true
+				}
+			}
+			if !pure {
+				base.fatalf("impure type set used in value type")
+			}
+		}
+
+		return types.types[types.tinter]
+	}
+
+	mut fn interfaceType() *types.Type {
+		val nmethods, nembeddeds = self.len(), self.len()
+		val implicit = nmethods == 0 && nembeddeds == 1 && self.bool()
+		assert(!implicit) // implicit interfaces only appear in constraints
+
+		val fields = make([]*types.Field, nmethods+nembeddeds)
+		val methods, embeddeds = fields[:nmethods], fields[nmethods:]
+
+		for i, _ in methods {
+			methods[i] = types.newField(self.pos(), self.selector(), self.signature(types.fakeRecv()))
+		}
+		for i, _ in embeddeds {
+			embeddeds[i] = types.newField(src.noXPos, nil, self.typ())
+		}
+
+		if len(fields) == 0 {
+			return types.types[types.tinter] // empty interface
+		}
+		return types.newInterface(fields)
+	}
+
+	mut fn structType() *types.Type {
+		val fields = make([]*types.Field, self.len())
+		for i, _ in fields {
+			val field = types.newField(self.pos(), self.selector(), self.typ())
+			field.note = self.string()
+			if self.bool() {
+				field.embedded = 1
+			}
+			fields[i] = field
+		}
+		if types.glossNicheEligible(fields) {
+			// Gloss: an enum like Option<*T> is stored as the pointer.
+			fields[2].Type = types.newGlossNicheTag()
+		}
+		return types.newStruct(fields)
+	}
+
+	mut fn signature(recv *types.Field) *types.Type {
+		self.sync(pkgbits.syncSignature)
+
+		val params = self.params()
+		val results = self.params()
+		if self.bool() { // variadic
+			params[len(params)-1].setIsDDD(true)
+		}
+
+		return types.newSignature(recv, params, results)
+	}
+
+	mut fn params() []*types.Field {
+		self.sync(pkgbits.syncParams)
+		val params = make([]*types.Field, self.len())
+		for i, _ in params {
+			params[i] = self.param()
+		}
+		return params
+	}
+
+	mut fn param() *types.Field {
+		self.sync(pkgbits.syncParam)
+		return types.newField(self.pos(), self.localIdent(), self.typ())
+	}
+
+	// obj reads an instantiated object reference from the bitstream.
+	mut fn obj() ir.Node {
+		return self.p.objInstIdx(self.objInfo(), self.dict, false)
+	}
+
+	// objInfo reads an instantiated object reference from the bitstream
+	// and returns the encoded reference to it, without instantiating it.
+	mut fn objInfo() ObjInfo {
+		self.sync(pkgbits.syncObject)
+		if self.version().has(pkgbits.derivedFuncInstance) {
+			assert(!self.bool())
+		}
+		val idx = self.reloc(pkgbits.sectionObj)
+
+		val explicits = make([]TypeInfo, self.len())
+		for i, _ in explicits {
+			explicits[i] = self.typInfo()
+		}
+
+		return ObjInfo(idx, explicits)
+	}
+
+	mut fn recvTypeParamNames() {
+		self.sync(pkgbits.syncTypeParamNames)
+
+		for _ in self.dict.targs[self.dict.implicits : self.dict.implicits+self.dict.receivers] {
+			self.pos()
+			self.localIdent()
+		}
+	}
+
+	mut fn typeParamNames() {
+		self.sync(pkgbits.syncTypeParamNames)
+
+		for _ in self.dict.targs[self.dict.implicits+self.dict.receivers:] {
+			self.pos()
+			self.localIdent()
+		}
+	}
+
+	mut fn method(rext *Reader) *types.Field {
+		self.sync(pkgbits.syncMethod)
+		val npos = self.pos()
+		val sym = self.selector()
+		self.typeParamNames()
+		val recv = self.param()
+		var typ = self.signature(recv)
+
+		val fpos = self.pos()
+		val fn_ = ir.newFunc(fpos, npos, ir.methodSym(recv.Type, sym), typ)
+		val name = fn_.nname
+
+		if self.hasTypeParams() {
+			name.Func.setDupok(true)
+			if self.dict.shaped {
+				typ = shapeSig(name.Func, self.dict)
+				setType(name, typ)
+			}
+		}
+
+		rext.funcExt(name, sym)
+
+		val meth = types.newField(name.Func.pos(), sym, typ)
+		meth.nname = name
+		meth.setNointerface(name.Func.pragma&ir.nointerface != 0)
+
+		return meth
+	}
+
+	mut fn qualifiedIdent() (pkg *types.Pkg, sym *types.Sym) {
+		self.sync(pkgbits.syncSym)
+		pkg = self.pkg()
+		if val name = self.string(); name != "" {
+			sym = pkg.lookup(name)
+		}
+		return
+	}
+
+	mut fn localIdent() *types.Sym {
+		self.sync(pkgbits.syncLocalIdent)
+		val pkg = self.pkg()
+		if val name = self.string(); name != "" {
+			return pkg.lookup(name)
+		}
+		return nil
+	}
+
+	mut fn selector() *types.Sym {
+		self.sync(pkgbits.syncSelector)
+		var pkg = self.pkg()
+		val name = self.string()
+		if types.isExported(name) {
+			pkg = types.localPkg
+		}
+		return pkg.lookup(name)
+	}
+
+	mut fn hasTypeParams() bool {
+		return self.dict.hasTypeParams()
+	}
+
+	mut fn funcExt(name *ir.Name, method *types.Sym) {
+		self.sync(pkgbits.syncFuncExt)
+
+		val fn_ = name.Func
+
+		// XXX: Workaround because linker doesn't know how to copy Pos.
+		if !fn_.pos().isKnown() {
+			fn_.setPos(name.pos())
+		}
+
+		// Normally, we only compile local functions, which saves redundant compilation work.
+		// n.Defn is not nil for local functions, and is nil for imported function. But for
+		// generic functions, we might have an instantiation that no other package has seen before.
+		// So we need to be conservative and compile it again.
+		//
+		// That's why name.Defn is set here, so ir.VisitFuncsBottomUp can analyze function.
+		// TODO(mdempsky,cuonglm): find a cleaner way to handle this.
+		if name.sym().pkg == types.localPkg || self.hasTypeParams() {
+			name.defn = fn_
+		}
+
+		fn_.pragma = self.pragmaFlag()
+		self.linkname(name)
+
+		if buildcfg.goarch == "wasm" {
+			val importmod = self.string()
+			val importname = self.string()
+			val exportname = self.string()
+
+			if importmod != "" && importname != "" {
+				fn_.wasmImport = &ir.WasmImport(
+					module: importmod,
+					name:   importname,
+				)
+			}
+			if exportname != "" {
+				if method != nil {
+					base.errorfAt(fn_.pos(), 0, "cannot use //go:wasmexport on a method")
+				}
+				fn_.wasmExport = &ir.WasmExport(name: exportname)
+			}
+		}
+
+		if self.bool() {
+			assert(name.defn == nil)
+
+			fn_.abi = obj.ABI(self.uint64())
+
+			// Escape analysis.
+			for f in name.Type().recvParams() {
+				f.note = self.string()
+			}
+
+			if self.bool() {
+				fn_.inl = &ir.Inline(
+					cost:            i32(self.len()),
+					canDelayResults: self.bool(),
+				)
+				if buildcfg.experiment.newInliner {
+					fn_.inl.properties = self.string()
+				}
+			}
+		} else {
+			self.addBody(name.Func, method)
+		}
+		self.sync(pkgbits.syncEOF)
+	}
+
+	mut fn typeExt(name *ir.Name) {
+		self.sync(pkgbits.syncTypeExt)
+
+		val typ = name.Type()
+
+		if self.hasTypeParams() {
+			// Mark type as fully instantiated to ensure the type descriptor is written
+			// out as DUPOK and method wrappers are generated even for imported types.
+			typ.setIsFullyInstantiated(true)
+			// HasShape should be set if any type argument is or has a shape type.
+			for targ in self.dict.targs {
+				if targ.hasShape() {
+					typ.setHasShape(true)
+					break
+				}
+			}
+		}
+
+		name.setPragma(self.pragmaFlag())
+
+		typecheck.setBaseTypeIndex(typ, self.int64(), self.int64())
+	}
+
+	mut fn varExt(name *ir.Name) {
+		self.sync(pkgbits.syncVarExt)
+		self.linkname(name)
+	}
+
+	mut fn linkname(name *ir.Name) {
+		assert(name.op() == ir.oname)
+		self.sync(pkgbits.syncLinkname)
+
+		if val idx = self.int64(); idx >= 0 {
+			val lsym = name.linksym()
+			lsym.symIdx = i32(idx)
+			lsym.set(obj.attrIndexed, true)
+		} else {
+			val linkname = self.string()
+			val std = self.bool()
+			val sym = name.sym()
+			sym.linkname = linkname
+			if sym.pkg == types.localPkg && linkname != "" {
+				// Mark linkname in the current package. We don't mark the
+				// ones that are imported and propagated (e.g. through
+				// inlining or instantiation, which are marked in their
+				// corresponding packages). So we can tell in which package
+				// the linkname is used (pulled), and the linker can
+				// make a decision for allowing or disallowing it.
+				if std {
+					sym.linksym().set(obj.attrLinknameStd, true)
+				} else {
+					sym.linksym().set(obj.attrLinkname, true)
+				}
+			}
+		}
+	}
+
+	mut fn pragmaFlag() ir.PragmaFlag {
+		self.sync(pkgbits.syncPragma)
+		return ir.PragmaFlag(self.int())
+	}
+
+	// addBody reads a function body reference from the element bitstream,
+	// and associates it with fn.
+	mut fn addBody(fn_ *ir.Func, method *types.Sym) {
+		// addBody should only be called for local functions or imported
+		// generic functions; see comment in funcExt.
+		assert(fn_.nname.defn != nil)
+
+		val idx = self.reloc(pkgbits.sectionBody)
+
+		val pri = PkgReaderIndex(self.p, idx, self.dict, method, nil)
+		bodyReader[fn_] = pri
+
+		if self.curfn == nil {
+			todoBodies = append(todoBodies, fn_)
+			return
+		}
+
+		pri.funcBody(fn_)
+	}
+
+	// funcBody reads a function body definition from the element
+	// bitstream, and populates fn with it.
+	mut fn funcBody(fn_ *ir.Func) {
+		self.curfn = fn_
+		self.closureVars = fn_.closureVars
+		if len(self.closureVars) != 0 && self.hasTypeParams() {
+			self.dictParam = self.closureVars[len(self.closureVars)-1] // dictParam is last; see reader.funcLit
+		}
+
+		ir.withFunc(fn_, fn() {
+			self.declareParams()
+
+			if self.syntheticBody(fn_.pos()) {
+				return
+			}
+
+			if !self.bool() {
+				return
+			}
+
+			var body = self.stmts()
+			if body == nil {
+				body = []ir.Node([typecheck.stmt(ir.newBlockStmt(src.noXPos, nil))])
+			}
+			fn_.body = body
+			fn_.endlineno = self.pos()
+		})
+
+		self.marker.writeTo(fn_)
+	}
+
+	// syntheticBody adds a synthetic body to r.curfn if appropriate, and
+	// reports whether it did.
+	mut fn syntheticBody(pos src.XPos) bool {
+		if self.synthetic != nil {
+			self.synthetic(pos, self)
+			return true
+		}
+
+		// If this function has type parameters and isn't shaped, then we
+		// just tail call its corresponding shaped variant.
+		if self.hasTypeParams() && !self.dict.shaped {
+			self.callShaped(pos)
+			return true
+		}
+
+		return false
+	}
+
+	// callShaped emits a tail call to r.shapedFn, passing along the
+	// arguments to the current function.
+	mut fn callShaped(pos src.XPos) {
+		val shapedObj = self.dict.shapedObj
+		assert(shapedObj != nil)
+
+		var shapedFn ir.Node
+		if self.methodSym == nil {
+			// Instantiating a generic function; shapedObj is the shaped function itself.
+			assert(shapedObj.op() == ir.oname && shapedObj.class == ir.pfunc)
+			shapedFn = shapedObj
+		} else {
+			// Instantiating a generic type's method; shapedObj is the shaped method itself
+			// if the method is generic — else, it is the shaped type declaring the method.
+			shapedFn = shapedMethodExpr(pos, shapedObj, self.methodSym)
+		}
+
+		var params = self.syntheticArgs()
+
+		// Construct the arguments list: receiver (if any), then runtime
+		// dictionary, and finally normal parameters.
+		//
+		// Note: For simplicity, shaped methods are added as normal methods
+		// on their shaped types. So existing code (e.g., packages ir and
+		// typecheck) expects the shaped type to appear as the receiver
+		// parameter (or first parameter, as a method expression). Hence
+		// putting the dictionary parameter after that is the least invasive
+		// solution at the moment.
+		var args ir.Nodes
+		if self.methodSym != nil {
+			args.append(params[0])
+			params = params[1:]
+		}
+		args.append(typecheck.expr(ir.newAddrExpr(pos, self.p.dictNameOf(self.dict))))
+		args.append(params...)
+
+		self.syntheticTailCall(pos, shapedFn, args)
+	}
+
+	// syntheticArgs returns the recvs and params arguments passed to the
+	// current function.
+	mut fn syntheticArgs() ir.Nodes {
+		val sig = self.curfn.nname.Type()
+		return ir.toNodes(self.curfn.dcl[:sig.numRecvs()+sig.numParams()])
+	}
+
+	// syntheticTailCall emits a tail call to fn, passing the given
+	// arguments list.
+	mut fn syntheticTailCall(pos src.XPos, fn_ ir.Node, args ir.Nodes) {
+		// Mark the function as a wrapper so it doesn't show up in stack
+		// traces.
+		self.curfn.setWrapper(true)
+
+		val call = typecheck.call(pos, fn_, args, fn_.Type().isVariadic()).(*ir.CallExpr)
+
+		var stmt ir.Node
+		if fn_.Type().numResults() != 0 {
+			stmt = typecheck.stmt(ir.newReturnStmt(pos, []ir.Node([call])))
+		} else {
+			stmt = call
+		}
+		self.curfn.body.append(stmt)
+	}
+
+	mut fn declareParams() {
+		self.curfn.declareParams(!self.funarghack)
+
+		for name in self.curfn.dcl {
+			if name.sym().name == dictParamName {
+				self.dictParam = name
+				continue
+			}
+
+			self.addLocal(name)
+		}
+	}
+
+	mut fn addLocal(name *ir.Name) {
+		if self.synthetic == nil {
+			self.sync(pkgbits.syncAddLocal)
+			if self.p.syncMarkers() {
+				val want = self.int()
+				if val have = len(self.locals); have != want {
+					base.fatalfAt(name.pos(), "locals table has desynced")
+				}
+			}
+			self.varDictIndex(name)
+		}
+
+		self.locals = append(self.locals, name)
+	}
+
+	mut fn useLocal() *ir.Name {
+		self.sync(pkgbits.syncUseObjLocal)
+		if self.bool() {
+			return self.locals[self.len()]
+		}
+		return self.closureVars[self.len()]
+	}
+
+	mut fn openScope() {
+		self.sync(pkgbits.syncOpenScope)
+		val pos = self.pos()
+
+		if base.flag.dwarf {
+			self.scopeVars = append(self.scopeVars, len(self.curfn.dcl))
+			self.marker.push(pos)
+		}
+	}
+
+	mut fn closeScope() {
+		self.sync(pkgbits.syncCloseScope)
+		self.lastCloseScopePos = self.pos()
+
+		self.closeAnotherScope()
+	}
+
+	// closeAnotherScope is like closeScope, but it reuses the same mark
+	// position as the last closeScope call. This is useful for "for" and
+	// "if" statements, as their implicit blocks always end at the same
+	// position as an explicit block.
+	mut fn closeAnotherScope() {
+		self.sync(pkgbits.syncCloseAnotherScope)
+
+		if base.flag.dwarf {
+			val scopeVars = self.scopeVars[len(self.scopeVars)-1]
+			self.scopeVars = self.scopeVars[:len(self.scopeVars)-1]
+
+			// Quirkish: noder decides which scopes to keep before
+			// typechecking, whereas incremental typechecking during IR
+			// construction can result in new autotemps being allocated. To
+			// produce identical output, we ignore autotemps here for the
+			// purpose of deciding whether to retract the scope.
+			//
+			// This is important for net/http/fcgi, because it contains:
+			//
+			//	var body io.ReadCloser
+			//	if len(content) > 0 {
+			//		body, req.pw = io.Pipe()
+			//	} else { … }
+			//
+			// Notably, io.Pipe is inlinable, and inlining it introduces a ~R0
+			// variable at the call site.
+			//
+			// Noder does not preserve the scope where the io.Pipe() call
+			// resides, because it doesn't contain any declared variables in
+			// source. So the ~R0 variable ends up being assigned to the
+			// enclosing scope instead.
+			//
+			// However, typechecking this assignment also introduces
+			// autotemps, because io.Pipe's results need conversion before
+			// they can be assigned to their respective destination variables.
+			//
+			// TODO(mdempsky): We should probably just keep all scopes, and
+			// let dwarfgen take care of pruning them instead.
+			var retract = true
+			for n in self.curfn.dcl[scopeVars:] {
+				if !n.autoTemp() {
+					retract = false
+					break
+				}
+			}
+
+			if retract {
+				// no variables were declared in this scope, so we can retract it.
+				self.marker.unpush()
+			} else {
+				self.marker.pop(self.lastCloseScopePos)
+			}
+		}
+	}
+
+	mut fn stmt() ir.Node {
+		return block(self.stmts())
+	}
+
+	mut fn stmts() ir.Nodes {
+		assert(ir.curFunc == self.curfn)
+		var res ir.Nodes
+
+		self.sync(pkgbits.syncStmts)
+		for {
+			val tag = CodeStmt(self.code(pkgbits.syncStmt1))
+			if tag == stmtEnd {
+				self.sync(pkgbits.syncStmtsEnd)
+				return res
+			}
+
+			if val n = self.stmt1(tag, &res); n != nil {
+				res.append(typecheck.stmt(n))
+			}
+		}
+	}
+
+	mut fn stmt1(tag CodeStmt, out *ir.Nodes) ir.Node {
+		var label *types.Sym
+		if val n = len(*out); n > 0 {
+			if val ls, ok = (*out)[n-1].(*ir.LabelStmt); ok {
+				label = ls.label
+			}
+		}
+
+		switch tag {
+		default:
+			panic("unexpected statement")
+
+		case stmtAssign:
+			val pos = self.pos()
+			val names, lhs = self.assignList()
+			val rhs = self.multiExpr()
+
+			if len(rhs) == 0 {
+				for name in names {
+					val as = ir.newAssignStmt(pos, name, nil)
+					as.ptrInit().append(ir.newDecl(pos, ir.odcl, name))
+					out.append(typecheck.stmt(as))
+				}
+				return nil
+			}
+
+			if len(lhs) == 1 && len(rhs) == 1 {
+				val n = ir.newAssignStmt(pos, lhs[0], rhs[0])
+				n.def = self.initDefn(n, names)
+				return n
+			}
+
+			val n = ir.newAssignListStmt(pos, ir.oas2, lhs, rhs)
+			n.def = self.initDefn(n, names)
+			return n
+
+		case stmtAssignOp:
+			val op = self.op()
+			val lhs = self.expr()
+			val pos = self.pos()
+			val rhs = self.expr()
+			return ir.newAssignOpStmt(pos, op, lhs, rhs)
+
+		case stmtIncDec:
+			val op = self.op()
+			val lhs = self.expr()
+			val pos = self.pos()
+			val n = ir.newAssignOpStmt(pos, op, lhs, ir.newOne(pos, lhs.Type()))
+			n.incDec = true
+			return n
+
+		case stmtBlock:
+			out.append(self.blockStmt()...)
+			return nil
+
+		case stmtBranch:
+			val pos = self.pos()
+			val op = self.op()
+			val sym = self.optLabel()
+			return ir.newBranchStmt(pos, op, sym)
+
+		case stmtCall:
+			val pos = self.pos()
+			val op = self.op()
+			val call = self.expr()
+			val stmt = ir.newGoDeferStmt(pos, op, call)
+			if op == ir.odefer {
+				val x = self.optExpr()
+				if x != nil {
+					stmt.deferAt = x.(ir.Expr)
+				}
+			}
+			return stmt
+
+		case stmtExpr:
+			return self.expr()
+
+		case stmtFor:
+			return self.forStmt(label)
+
+		case stmtIf:
+			return self.ifStmt()
+
+		case stmtLabel:
+			val pos = self.pos()
+			val sym = self.label()
+			return ir.newLabelStmt(pos, sym)
+
+		case stmtReturn:
+			val pos = self.pos()
+			val results = self.multiExpr()
+			return ir.newReturnStmt(pos, results)
+
+		case stmtSelect:
+			return self.selectStmt(label)
+
+		case stmtSend:
+			val pos = self.pos()
+			val ch = self.expr()
+			val value = self.expr()
+			return ir.newSendStmt(pos, ch, value)
+
+		case stmtSwitch:
+			return self.switchStmt(label)
+		}
+	}
+
+	mut fn assignList() ([]*ir.Name, []ir.Node) {
+		val lhs = make([]ir.Node, self.len())
+		var names []*ir.Name
+
+		for i, _ in lhs {
+			val expr, def = self.assign()
+			lhs[i] = expr
+			if def {
+				names = append(names, expr.(*ir.Name))
+			}
+		}
+
+		return names, lhs
+	}
+
+	// assign returns an assignee expression. It also reports whether the
+	// returned expression is a newly declared variable.
+	mut fn assign() (ir.Node, bool) {
+		switch val tag = CodeAssign(self.code(pkgbits.syncAssign)); tag {
+		default:
+			panic("unhandled assignee expression")
+
+		case assignBlank:
+			return typecheck.assignExpr(ir.blankNode), false
+
+		case assignDef:
+			val pos = self.pos()
+			setBasePos(pos) // test/fixedbugs/issue49767.go depends on base.Pos being set for the r.typ() call here, ugh
+			val name = self.curfn.newLocal(pos, self.localIdent(), self.typ())
+			self.addLocal(name)
+			return name, true
+
+		case assignExpr:
+			return self.expr(), false
+		}
+	}
+
+	mut fn blockStmt() []ir.Node {
+		self.sync(pkgbits.syncBlockStmt)
+		self.openScope()
+		val stmts = self.stmts()
+		self.closeScope()
+		return stmts
+	}
+
+	mut fn forStmt(label *types.Sym) ir.Node {
+		self.sync(pkgbits.syncForStmt)
+
+		self.openScope()
+
+		if self.bool() {
+			val pos = self.pos()
+			val rang = ir.newRangeStmt(pos, nil, nil, nil, nil, false)
+			rang.label = label
+
+			val names, lhs = self.assignList()
+			if len(lhs) >= 1 {
+				rang.key = lhs[0]
+				if len(lhs) >= 2 {
+					rang.value = lhs[1]
+				}
+			}
+			rang.def = self.initDefn(rang, names)
+
+			rang.x = self.expr()
+			if rang.x.Type().isMap() {
+				rang.rType = self.rtype(pos)
+			}
+			if rang.key != nil && !ir.isBlank(rang.key) {
+				rang.keyTypeWord, rang.keySrcRType = self.convRTTI(pos)
+			}
+			if rang.value != nil && !ir.isBlank(rang.value) {
+				rang.valueTypeWord, rang.valueSrcRType = self.convRTTI(pos)
+			}
+
+			rang.body = self.blockStmt()
+			rang.distinctVars = self.bool()
+			self.closeAnotherScope()
+
+			return rang
+		}
+
+		val pos = self.pos()
+		val init = self.stmt()
+		val cond = self.optExpr()
+		val post = self.stmt()
+		val body = self.blockStmt()
+		val perLoopVars = self.bool()
+		self.closeAnotherScope()
+
+		if ir.isConst(cond, constant.bool) && !ir.boolVal(cond) {
+			return init // simplify "for init; false; post { ... }" into "init"
+		}
+
+		val stmt = ir.newForStmt(pos, init, cond, post, body, perLoopVars)
+		stmt.label = label
+		return stmt
+	}
+
+	mut fn ifStmt() ir.Node {
+		self.sync(pkgbits.syncIfStmt)
+		self.openScope()
+		val pos = self.pos()
+		val init = self.stmts()
+		val cond = self.expr()
+		val staticCond = self.int()
+		var then, els []ir.Node
+		if staticCond >= 0 {
+			then = self.blockStmt()
+		} else {
+			self.lastCloseScopePos = self.pos()
+		}
+		if staticCond <= 0 {
+			els = self.stmts()
+		}
+		self.closeAnotherScope()
+
+		if staticCond != 0 {
+			// We may have removed a dead return statement, which can trip up
+			// later passes (#62211). To avoid confusion, we instead flatten
+			// the if statement into a block.
+
+			if cond.op() != ir.oliteral {
+				init.append(typecheck.stmt(ir.newAssignStmt(pos, ir.blankNode, cond))) // for side effects
+			}
+			init.append(then...)
+			init.append(els...)
+			return block(init)
+		}
+
+		val n = ir.newIfStmt(pos, cond, then, els)
+		n.setInit(init)
+		return n
+	}
+
+	mut fn selectStmt(label *types.Sym) ir.Node {
+		self.sync(pkgbits.syncSelectStmt)
+
+		val pos = self.pos()
+		val clauses = make([]*ir.CommClause, self.len())
+		for i, _ in clauses {
+			if i > 0 {
+				self.closeScope()
+			}
+			self.openScope()
+
+			val pos = self.pos()
+			var comm = self.stmt()
+			var body = self.stmts()
+
+			// "case i = <-c: ..." may require an implicit conversion (e.g.,
+			// see fixedbugs/bug312.go). Currently, typecheck throws away the
+			// implicit conversion and relies on it being reinserted later,
+			// but that would lose any explicit RTTI operands too. To preserve
+			// RTTI, we rewrite this as "case tmp := <-c: i = tmp; ...".
+			if val as, ok = comm.(*ir.AssignStmt); ok && as.op() == ir.oas && !as.def {
+				if val conv, ok = as.y.(*ir.ConvExpr); ok && conv.op() == ir.oconviface {
+					base.assertfAt(conv.implicit(), conv.pos(), "expected implicit conversion: %v", conv)
+
+					val recv = conv.x
+					base.assertfAt(recv.op() == ir.orecv, recv.pos(), "expected receive expression: %v", recv)
+
+					val tmp = self.temp(pos, recv.Type())
+
+					// Replace comm with `tmp := <-c`.
+					val tmpAs = ir.newAssignStmt(pos, tmp, recv)
+					tmpAs.def = true
+					tmpAs.ptrInit().append(ir.newDecl(pos, ir.odcl, tmp))
+					comm = tmpAs
+
+					// Change original assignment to `i = tmp`, and prepend to body.
+					conv.x = tmp
+					body = append([]ir.Node([as]), body...)
+				}
+			}
+
+			// multiExpr will have desugared a comma-ok receive expression
+			// into a separate statement. However, the rest of the compiler
+			// expects comm to be the OAS2RECV statement itself, so we need to
+			// shuffle things around to fit that pattern.
+			if val as2, ok = comm.(*ir.AssignListStmt); ok && as2.op() == ir.oas2 {
+				val init = ir.takeInit(as2.rhs[0])
+				base.assertfAt(len(init) == 1 && init[0].op() == ir.oas2RECV, as2.pos(), "unexpected assignment: %+v", as2)
+
+				comm = init[0]
+				body = append([]ir.Node([as2]), body...)
+			}
+
+			clauses[i] = ir.newCommStmt(pos, comm, body)
+		}
+		if len(clauses) > 0 {
+			self.closeScope()
+		}
+		val n = ir.newSelectStmt(pos, clauses)
+		n.label = label
+		return n
+	}
+
+	mut fn switchStmt(label *types.Sym) ir.Node {
+		self.sync(pkgbits.syncSwitchStmt)
+
+		self.openScope()
+		val pos = self.pos()
+		val init = self.stmt()
+
+		var tag ir.Node
+		var ident *ir.Ident
+		var iface *types.Type
+		if self.bool() {
+			val pos = self.pos()
+			if self.bool() {
+				ident = ir.newIdent(self.pos(), self.localIdent())
+			}
+			val x = self.expr()
+			iface = x.Type()
+			tag = ir.newTypeSwitchGuard(pos, ident, x)
+		} else {
+			tag = self.optExpr()
+		}
+
+		val clauses = make([]*ir.CaseClause, self.len())
+		for i, _ in clauses {
+			if i > 0 {
+				self.closeScope()
+			}
+			self.openScope()
+
+			val pos = self.pos()
+			var cases, rtypes []ir.Node
+			if iface != nil {
+				cases = make([]ir.Node, self.len())
+				if len(cases) == 0 {
+					cases = nil // TODO(mdempsky): Unclear if this matters.
+				}
+				for i, _ in cases {
+					if self.bool() { // case nil
+						cases[i] = typecheck.expr(types.builtinPkg.lookup("nil").def.(*ir.NilExpr))
+					} else {
+						cases[i] = self.exprType()
+					}
+				}
+			} else {
+				cases = self.exprList()
+
+				// For `switch { case any(true): }` (e.g., issue 3980 in
+				// test/switch.go), the backend still creates a mixed bool/any
+				// comparison, and we need to explicitly supply the RTTI for the
+				// comparison.
+				//
+				// TODO(mdempsky): Change writer.go to desugar "switch {" into
+				// "switch true {", which we already handle correctly.
+				if tag == nil {
+					for i, cas in cases {
+						if cas.Type().isEmptyInterface() {
+							for len(rtypes) < i {
+								rtypes = append(rtypes, nil)
+							}
+							rtypes = append(rtypes, reflectdata.typePtrAt(cas.pos(), types.types[types.tbool]))
+						}
+					}
+				}
+			}
+
+			val clause = ir.newCaseStmt(pos, cases, nil)
+			clause.rTypes = rtypes
+
+			if ident != nil {
+				val name = self.curfn.newLocal(self.pos(), ident.sym(), self.typ())
+				self.addLocal(name)
+				clause.Var = name
+				name.defn = tag
+			}
+
+			clause.body = self.stmts()
+			clauses[i] = clause
+		}
+		if len(clauses) > 0 {
+			self.closeScope()
+		}
+		self.closeScope()
+
+		val n = ir.newSwitchStmt(pos, tag, clauses)
+		n.label = label
+		if init != nil {
+			n.setInit([]ir.Node([init]))
+		}
+		return n
+	}
+
+	mut fn label() *types.Sym {
+		self.sync(pkgbits.syncLabel)
+		var name = self.string()
+		if self.inlCall != nil && name != "_" {
+			name = fmt.sprintf("~%s·%d", name, inlgen)
+		}
+		return typecheck.lookup(name)
+	}
+
+	mut fn optLabel() *types.Sym {
+		self.sync(pkgbits.syncOptLabel)
+		if self.bool() {
+			return self.label()
+		}
+		return nil
+	}
+
+	// initDefn marks the given names as declared by defn and populates
+	// its Init field with ODCL nodes. It then reports whether any names
+	// were so declared, which can be used to initialize defn.Def.
+	mut fn initDefn(defn ir.InitNode, names []*ir.Name) bool {
+		if len(names) == 0 {
+			return false
+		}
+
+		val init = make([]ir.Node, len(names))
+		for i, name in names {
+			name.defn = defn
+			init[i] = ir.newDecl(name.pos(), ir.odcl, name)
+		}
+		defn.setInit(init)
+		return true
+	}
+
+	// expr reads and returns a typechecked expression.
+	mut fn expr() (res ir.Node) {
+		defer fn() {
+			if res != nil && res.typecheck() == 0 {
+				base.fatalfAt(res.pos(), "%v missed typecheck", res)
+			}
+		}()
+
+		switch val tag = CodeExpr(self.code(pkgbits.syncExpr)); tag {
+		default:
+			panic("unhandled expression")
+
+		case exprLocal:
+			return typecheck.expr(self.useLocal())
+
+		case exprGlobal:
+			// Callee instead of Expr allows builtins
+			// TODO(mdempsky): Handle builtins directly in exprCall, like method calls?
+			return typecheck.callee(self.obj())
+
+		case exprFuncInst:
+			val origPos, pos = self.origPos()
+			val wrapperFn, baseFn, dictPtr = self.funcInst(pos)
+			if wrapperFn != nil {
+				return wrapperFn
+			}
+			return self.curry(origPos, false, baseFn, dictPtr, nil)
+
+		case exprConst:
+			val pos = self.pos()
+			val typ = self.typ()
+			val val = fixValue(typ, self.value())
+			return ir.newBasicLit(pos, typ, val)
+
+		case exprZero:
+			val pos = self.pos()
+			val typ = self.typ()
+			return ir.newZero(pos, typ)
+
+		case exprCompLit:
+			return self.compLit()
+
+		case exprFuncLit:
+			return self.funcLit()
+
+		case exprFieldVal:
+			val x = self.expr()
+			val pos = self.pos()
+			val sym = self.selector()
+
+			if var t = x.Type(); t != nil {
+				if t.isPtr() {
+					t = t.elem()
+				}
+				if types.isGlossNicheEnum(t) && sym == t.field(2).sym {
+					// The tag of an enum stored as a pointer isn't stored.
+					return typecheck.glossNicheTag(pos, x, t)
+				}
+			}
+			return typecheck.xDotField(pos, x, sym)
+
+		case exprMethodVal:
+			var recv = self.expr()
+			val origPos, pos = self.origPos()
+			val wrapperFn, baseFn, dictPtr = self.methodExpr()
+
+			// For simple wrapperFn values, the existing machinery for creating
+			// and deduplicating wrapperFn value wrappers still works fine.
+			if val wrapperFn, ok = wrapperFn.(*ir.SelectorExpr); ok && wrapperFn.op() == ir.omethexpr {
+				// The receiver expression we constructed may have a shape type.
+				// For example, in fixedbugs/issue54343.go, `New[int]()` is
+				// constructed as `New[go.shape.int](&.dict.New[int])`, which
+				// has type `*T[go.shape.int]`, not `*T[int]`.
+				//
+				// However, the method we want to select here is `(*T[int]).M`,
+				// not `(*T[go.shape.int]).M`, so we need to manually convert
+				// the type back so that the OXDOT resolves correctly.
+				//
+				// TODO(mdempsky): Logically it might make more sense for
+				// exprCall to take responsibility for setting a non-shaped
+				// result type, but this is the only place where we care
+				// currently. And only because existing ir.OMETHVALUE backend
+				// code relies on n.X.Type() instead of n.Selection.Recv().Type
+				// (because the latter is types.FakeRecvType() in the case of
+				// interface method values).
+				//
+				if recv.Type().hasShape() {
+					val typ = wrapperFn.Type().param(0).Type
+					if !types.identical(typ, recv.Type()) {
+						base.fatalfAt(wrapperFn.pos(), "receiver %L does not match %L", recv, wrapperFn)
+					}
+					recv = typecheck.expr(ir.newConvExpr(recv.pos(), ir.oconvnop, typ, recv))
+				}
+
+				val n = typecheck.xDotMethod(pos, recv, wrapperFn.sel, false)
+
+				// As a consistency check here, we make sure "n" selected the
+				// same method (represented by a types.Field) that wrapperFn
+				// selected. However, for anonymous receiver types, there can be
+				// multiple such types.Field instances (#58563). So we may need
+				// to fallback to making sure Sym and Type (including the
+				// receiver parameter's type) match.
+				if n.selection != wrapperFn.selection {
+					assert(n.selection.sym == wrapperFn.selection.sym)
+					assert(types.identical(n.selection.Type, wrapperFn.selection.Type))
+					assert(types.identical(n.selection.Type.recv().Type, wrapperFn.selection.Type.recv().Type))
+				}
+
+				val wrapper = MethodValueWrapper(
+					rcvr:   n.x.Type(),
+					method: n.selection,
+				)
+
+				if self.importedDef() {
+					haveMethodValueWrappers = append(haveMethodValueWrappers, wrapper)
+				} else {
+					needMethodValueWrappers = append(needMethodValueWrappers, wrapper)
+				}
+				return n
+			}
+
+			// For more complicated method expressions, we construct a
+			// function literal wrapper.
+			return self.curry(origPos, true, baseFn, recv, dictPtr)
+
+		case exprMethodExpr:
+			val recv = self.typ()
+
+			val implicits = make([]int, self.len())
+			for i, _ in implicits {
+				implicits[i] = self.len()
+			}
+			var deref, addr bool
+			if self.bool() {
+				deref = true
+			} else if self.bool() {
+				addr = true
+			}
+
+			val origPos, pos = self.origPos()
+			val wrapperFn, baseFn, dictPtr = self.methodExpr()
+
+			// If we already have a wrapper and don't need to do anything with
+			// it, we can just return the wrapper directly.
+			//
+			// N.B., we use implicits/deref/addr here as the source of truth
+			// rather than types.Identical, because the latter can be confused
+			// by tricky promoted methods (e.g., typeparam/mdempsky/21.go).
+			if wrapperFn != nil && len(implicits) == 0 && !deref && !addr {
+				if !types.identical(recv, wrapperFn.Type().param(0).Type) {
+					base.fatalfAt(pos, "want receiver type %v, but have method %L", recv, wrapperFn)
+				}
+				return wrapperFn
+			}
+
+			// Otherwise, if the wrapper function is a static method
+			// expression (OMETHEXPR) and the receiver type is unshaped, then
+			// we can rely on a statically generated wrapper being available.
+			if val method, ok = wrapperFn.(*ir.SelectorExpr); ok && method.op() == ir.omethexpr && !recv.hasShape() {
+				return typecheck.newMethodExpr(pos, recv, method.sel)
+			}
+
+			return self.methodExprWrap(origPos, recv, implicits, deref, addr, baseFn, dictPtr)
+
+		case exprIndex:
+			val x = self.expr()
+			val pos = self.pos()
+			val index = self.expr()
+			val n = typecheck.expr(ir.newIndexExpr(pos, x, index))
+			switch n.op() {
+			case ir.oindexmap:
+				val n = n.(*ir.IndexExpr)
+				n.rType = self.rtype(pos)
+			}
+			return n
+
+		case exprSlice:
+			val x = self.expr()
+			val pos = self.pos()
+			var index [3]ir.Node
+			for i, _ in index {
+				index[i] = self.optExpr()
+			}
+			var op = ir.oslice
+			if index[2] != nil {
+				op = ir.oslice3
+			}
+			return typecheck.expr(ir.newSliceExpr(pos, op, x, index[0], index[1], index[2]))
+
+		case exprAssert:
+			val x = self.expr()
+			val pos = self.pos()
+			val typ = self.exprType()
+			val srcRType = self.rtype(pos)
+
+			// TODO(mdempsky): Always emit ODYNAMICDOTTYPE for uniformity?
+			if val typ, ok = typ.(*ir.DynamicType); ok && typ.op() == ir.odynamictype {
+				val assert = ir.newDynamicTypeAssertExpr(pos, ir.odynamicdottype, x, typ.rType)
+				assert.srcRType = srcRType
+				assert.iTab = typ.iTab
+				return typed(typ.Type(), assert)
+			}
+			return typecheck.expr(ir.newTypeAssertExpr(pos, x, typ.Type()))
+
+		case exprUnaryOp:
+			val op = self.op()
+			val pos = self.pos()
+			val x = self.expr()
+
+			switch op {
+			case ir.oaddr:
+				return typecheck.expr(typecheck.nodAddrAt(pos, x))
+			case ir.oderef:
+				return typecheck.expr(ir.newStarExpr(pos, x))
+			}
+			return typecheck.expr(ir.newUnaryExpr(pos, op, x))
+
+		case exprBinaryOp:
+			val op = self.op()
+			val x = self.expr()
+			val pos = self.pos()
+			val y = self.expr()
+
+			switch op {
+			case ir.oandand, ir.ooror:
+				return typecheck.expr(ir.newLogicalExpr(pos, op, x, y))
+			case ir.olsh, ir.orsh:
+				// Untyped rhs of non-constant shift, e.g. x << 1.0.
+				// If we have a constant value, it must be an int >= 0.
+				if ir.isConstNode(y) {
+					val val = constant.toInt(y.val())
+					assert(val.kind() == constant.int && constant.sign(val) >= 0)
+				}
+			}
+			return typecheck.expr(ir.newBinaryExpr(pos, op, x, y))
+
+		case exprRecv:
+			var x = self.expr()
+			val pos = self.pos()
+			for var i, n = 0, self.len(); i < n; i++ {
+				x = implicit(typecheck.dotField(pos, x, self.len()))
+			}
+			if self.bool() { // needs deref
+				x = implicit(deref(pos, x.Type().elem(), x))
+			} else if self.bool() { // needs addr
+				if !ir.isAddressable(x) && x.op() != ir.ocomplit && x.op() != ir.ostructlit {
+					// Gloss: a mut fn called on a value that isn't a
+					// variable gets the address of a copy.
+					var init ir.Nodes
+					val tmp = self.tempCopy(pos, x, &init)
+					return ir.initExpr(init, implicit(addr(pos, tmp)))
+				}
+				x = implicit(addr(pos, x))
+			}
+			return x
+
+		case exprCall:
+			var fun ir.Node
+			var args ir.Nodes
+			if self.bool() { // method call
+				val recv = self.expr()
+				val _, method, dictPtr = self.methodExpr()
+
+				if recv.Type().isInterface() && method.op() == ir.omethexpr {
+					val method = method.(*ir.SelectorExpr)
+
+					// The compiler backend (e.g., devirtualization) handle
+					// OCALLINTER/ODOTINTER better than OCALLFUNC/OMETHEXPR for
+					// interface calls, so we prefer to continue constructing
+					// calls that way where possible.
+					//
+					// There are also corner cases where semantically it's perhaps
+					// significant; e.g., fixedbugs/issue15975.go, #38634, #52025.
+
+					fun = typecheck.xDotMethod(method.pos(), recv, method.sel, true)
+				} else {
+					if recv.Type().isInterface() {
+						// N.B., this happens currently for typeparam/issue51521.go
+						// and typeparam/typeswitch3.go.
+						if base.flag.lowerM != 0 {
+							base.warnfAt(method.pos(), "imprecise interface call")
+						}
+					}
+
+					fun = method
+					args.append(recv)
+				}
+				if dictPtr != nil {
+					args.append(dictPtr)
+				}
+			} else if self.bool() { // call to instanced function
+				val pos = self.pos()
+				val _, shapedFn, dictPtr = self.funcInst(pos)
+				fun = shapedFn
+				args.append(dictPtr)
+			} else {
+				fun = self.expr()
+			}
+			val pos = self.pos()
+			args.append(self.multiExpr()...)
+			val dots = self.bool()
+			val n = typecheck.call(pos, fun, args, dots)
+			switch n.op() {
+			case ir.oappend:
+				val n = n.(*ir.CallExpr)
+				n.rType = self.rtype(pos)
+				// For append(a, b...), we don't need the implicit conversion. The typechecker already
+				// ensured that a and b are both slices with the same base type, or []byte and string.
+				if n.isDDD {
+					if val conv, ok = n.args[1].(*ir.ConvExpr); ok && conv.op() == ir.oconvnop && conv.implicit() {
+						n.args[1] = conv.x
+					}
+				}
+			case ir.ocopy:
+				val n = n.(*ir.BinaryExpr)
+				n.rType = self.rtype(pos)
+			case ir.odelete:
+				val n = n.(*ir.CallExpr)
+				n.rType = self.rtype(pos)
+			case ir.ounsafeslice:
+				val n = n.(*ir.BinaryExpr)
+				n.rType = self.rtype(pos)
+			}
+			return n
+
+		case exprMake:
+			val pos = self.pos()
+			val typ = self.exprType()
+			val extra = self.exprs()
+			val n = typecheck.expr(ir.newCallExpr(pos, ir.omake, nil, append([]ir.Node([typ]), extra...))).(*ir.MakeExpr)
+			n.rType = self.rtype(pos)
+			return n
+
+		case exprNew:
+			val pos = self.pos()
+			if self.bool() {
+				// new(expr) -> tmp := expr; &tmp
+				var x = self.expr()
+				x = typecheck.defaultLit(x, nil) // See TODO in exprConvert case.
+				if x.op() == ir.ocomplit || x.op() == ir.ostructlit || x.op() == ir.oarraylit || x.op() == ir.oslicelit || x.op() == ir.omaplit {
+					// new(T{...}) is &T{...}, which can be statically
+					// initialized (Gloss's Ref(T(...)) is new(T{...})).
+					return typecheck.expr(typecheck.nodAddrAt(pos, x))
+				}
+				var init ir.Nodes
+				val addr = ir.newAddrExpr(pos, self.tempCopy(pos, x, &init))
+				addr.setInit(init)
+				return typecheck.expr(addr)
+			}
+			// new(T)
+			return typecheck.expr(ir.newUnaryExpr(pos, ir.onew, self.exprType()))
+
+		case exprSizeof:
+			return ir.newUintptr(self.pos(), self.typ().size())
+
+		case exprAlignof:
+			return ir.newUintptr(self.pos(), self.typ().alignment())
+
+		case exprOffsetof:
+			val pos = self.pos()
+			var typ = self.typ()
+			types.calcSize(typ)
+
+			var offset i64
+			for var i = self.len(); i >= 0; i-- {
+				val field = typ.field(self.len())
+				offset += field.offset
+				typ = field.Type
+			}
+
+			return ir.newUintptr(pos, offset)
+
+		case exprReshape:
+			val typ = self.typ()
+			val x = self.expr()
+
+			if types.identicalStrict(x.Type(), typ) {
+				return x
+			}
+
+			// Comparison expressions are constructed as "untyped bool" still.
+			//
+			// TODO(mdempsky): It should be safe to reshape them here too, but
+			// maybe it's better to construct them with the proper type
+			// instead.
+			if x.Type() == types.untypedBool && typ.isBoolean() {
+				return x
+			}
+
+			base.assertfAt(x.Type().hasShape() || typ.hasShape(), x.pos(), "%L and %v are not shape types", x, typ)
+			base.assertfAt(types.identical(x.Type(), typ), x.pos(), "%L is not shape-identical to %v", x, typ)
+
+			// We use ir.HasUniquePos here as a check that x only appears once
+			// in the AST, so it's okay for us to call SetType without
+			// breaking any other uses of it.
+			//
+			// Notably, any ONAMEs should already have the exactly right shape
+			// type and been caught by types.IdenticalStrict above.
+			base.assertfAt(ir.hasUniquePos(x), x.pos(), "cannot call SetType(%v) on %L", typ, x)
+
+			if base.debug.reshape != 0 {
+				base.warnfAt(x.pos(), "reshaping %L to %v", x, typ)
+			}
+
+			x.setType(typ)
+
+			if val call, ok = x.(*ir.CallExpr); ok {
+				call.reshape = true
+			}
+
+			return x
+
+		case exprGlossSpreadLit:
+			return self.spreadLit()
+
+		case exprGlossPack:
+			val pos = self.pos()
+			val typ = self.typ()
+			return packTuple(self, pos, typ, self.expr())
+
+		case exprGlossTemp:
+			val k = self.len()
+			val pos = self.pos()
+			val x = self.expr()
+			var init ir.Nodes
+			val tmp = self.tempCopy(pos, x, &init)
+			if self.glossTemps == nil {
+				self.glossTemps = make(map<int, *ir.Name>)
+			}
+			self.glossTemps[k] = tmp
+			return ir.initExpr(init, tmp)
+
+		case exprGlossTempRef:
+			val k = self.len()
+			val tmp, ok = self.glossTemps[k]
+			assert(ok)
+			return tmp
+
+		case exprGlossTransmute:
+			val pos = self.pos()
+			val typ = self.typ()
+			val x = self.expr()
+			return transmute_(self, pos, typ, x)
+
+		case exprGlossStrData:
+			val pos = self.pos()
+			val x = self.expr()
+			val data = typecheck.expr(ir.newUnaryExpr(pos, ir.ounsafestringdata, x))
+			return typecheck.conv(data, types.types[types.tunsafeptr])
+
+		case exprGlossStrHeader:
+			val pos = self.pos()
+			val data = typecheck.conv(self.expr(), types.types[types.tunsafeptr])
+			val n = self.expr()
+			return typecheck.expr(ir.newStringHeaderExpr(pos, data, n))
+
+		case exprGlossStrLen:
+			val pos = self.pos()
+			val x = self.expr()
+			val n = typecheck.expr(ir.newUnaryExpr(pos, ir.olen, x))
+			return typecheck.conv(n, types.types[types.tuint64])
+
+		case exprConvert:
+			val implicit = self.bool()
+			val typ = self.typ()
+			val pos = self.pos()
+			val typeWord, srcRType = self.convRTTI(pos)
+			val dstTypeParam = self.bool()
+			val identical = self.bool()
+			var x = self.expr()
+
+			// spec: "If the type is a type parameter, the constant is converted
+			// into a non-constant value of the type parameter."
+			if dstTypeParam && ir.isConstNode(x) {
+				// ConvertVal only handles conversions to constant types.
+				if val v = typecheck.convertVal(x.val(), typ, false); v.kind() != constant.unknown {
+					x = ir.newBasicLit(x.pos(), typ, v)
+					// Wrap in an OCONVNOP node to ensure result is non-constant.
+					val n = Implicit(ir.newConvExpr(pos, ir.oconvnop, typ, x))
+					n.setTypecheck(1)
+					return n
+				}
+				// A Go language constant could be converted to a non-constant value,
+				// like converting string to []byte/[]rune. In this case, just construct
+				// the conversion expression as usual, see #79960.
+			}
+
+			// TODO(mdempsky): Stop constructing expressions of untyped type.
+			x = typecheck.defaultLit(x, typ)
+
+			val ce = ir.newConvExpr(pos, ir.oconv, typ, x)
+			ce.typeWord, ce.srcRType = typeWord, srcRType
+			if implicit {
+				ce.setImplicit(true)
+			}
+			val n = typecheck.expr(ce)
+
+			// Conversions between non-identical, non-empty interfaces always
+			// requires a runtime call, even if they have identical underlying
+			// interfaces. This is because we create separate itab instances
+			// for each unique interface type, not merely each unique
+			// interface shape.
+			//
+			// However, due to shape types, typecheck.Expr might mistakenly
+			// think a conversion between two non-empty interfaces are
+			// identical and set ir.OCONVNOP, instead of ir.OCONVIFACE. To
+			// ensure we update the itab field appropriately, we force it to
+			// ir.OCONVIFACE instead when shape types are involved.
+			//
+			// TODO(mdempsky): Are there other places we might get this wrong?
+			// Should this be moved down into typecheck.{Assign,Convert}op?
+			// This would be a non-issue if itabs were unique for each
+			// *underlying* interface type instead.
+			if !identical {
+				if val n, ok = n.(*ir.ConvExpr); ok && n.op() == ir.oconvnop && n.Type().isInterface() && !n.Type().isEmptyInterface() && (n.Type().hasShape() || n.x.Type().hasShape()) {
+					n.setOp(ir.oconviface)
+				}
+			}
+
+			return n
+
+		case exprRuntimeBuiltin:
+			val builtin = typecheck.lookupRuntime(self.string())
+			return builtin
+		}
+	}
+
+	// funcInst reads an instantiated function reference, and returns
+	// three (possibly nil) expressions related to it:
+	//
+	// baseFn is always non-nil: it's either a function of the appropriate
+	// type already, or it has an extra dictionary parameter as the first
+	// parameter.
+	//
+	// If dictPtr is non-nil, then it's a dictionary argument that must be
+	// passed as the first argument to baseFn.
+	//
+	// If wrapperFn is non-nil, then it's either the same as baseFn (if
+	// dictPtr is nil), or it's semantically equivalent to currying baseFn
+	// to pass dictPtr. (wrapperFn is nil when dictPtr is an expression
+	// that needs to be computed dynamically.)
+	//
+	// For callers that are creating a call to the returned function, it's
+	// best to emit a call to baseFn, and include dictPtr in the arguments
+	// list as appropriate.
+	//
+	// For callers that want to return the function without invoking it,
+	// they may return wrapperFn if it's non-nil; but otherwise, they need
+	// to create their own wrapper.
+	mut fn funcInst(pos src.XPos) (wrapperFn, baseFn, dictPtr ir.Node) {
+		// Like in methodExpr, I'm pretty sure this isn't needed.
+		var implicits []*types.Type
+		if self.dict != nil {
+			implicits = self.dict.targs
+		}
+
+		if self.bool() { // dynamic subdictionary
+			val idx = self.len()
+			val info = self.dict.subdicts[idx]
+			val explicits = self.p.typListIdx(info.explicits, self.dict)
+
+			baseFn = self.p.objIdx(info.idx, implicits, explicits, true).(*ir.Name)
+
+			// TODO(mdempsky): Is there a more robust way to get the
+			// dictionary pointer type here?
+			val dictPtrType = baseFn.Type().param(0).Type
+			dictPtr = typecheck.expr(ir.newConvExpr(pos, ir.oconvnop, dictPtrType, self.dictWord(pos, self.dict.subdictsOffset()+idx)))
+
+			return
+		}
+
+		val info = self.objInfo()
+		val explicits = self.p.typListIdx(info.explicits, self.dict)
+
+		wrapperFn = self.p.objIdx(info.idx, implicits, explicits, false).(*ir.Name)
+		baseFn = self.p.objIdx(info.idx, implicits, explicits, true).(*ir.Name)
+
+		val dictName = self.p.objDictName(info.idx, implicits, explicits)
+		dictPtr = typecheck.expr(ir.newAddrExpr(pos, dictName))
+
+		return
+	}
+
+	// curry returns a function literal that calls fun with arg0 and
+	// (optionally) arg1, accepting additional arguments to the function
+	// literal as necessary to satisfy fun's signature.
+	//
+	// If nilCheck is true and arg0 is an interface value, then it's
+	// checked to be non-nil as an initial step at the point of evaluating
+	// the function literal itself.
+	mut fn curry(origPos src.XPos, ifaceHack bool, fun ir.Node, arg0, arg1 ir.Node) ir.Node {
+		var captured ir.Nodes
+		captured.append(fun, arg0)
+		if arg1 != nil {
+			captured.append(arg1)
+		}
+
+		var params, results = syntheticSig(fun.Type())
+		params = params[len(captured)-1:] // skip curried parameters
+		val typ = types.newSignature(nil, params, results)
+
+		val addBody = fn(pos src.XPos, r *Reader, captured []ir.Node) {
+			val fun = captured[0]
+
+			var args ir.Nodes
+			args.append(captured[1:]...)
+			args.append(r.syntheticArgs()...)
+
+			r.syntheticTailCall(pos, fun, args)
+		}
+
+		return self.syntheticClosure(origPos, typ, ifaceHack, captured, addBody)
+	}
+
+	// methodExprWrap returns a function literal that changes method's
+	// first parameter's type to recv, and uses implicits/deref/addr to
+	// select the appropriate receiver parameter to pass to method.
+	mut fn methodExprWrap(origPos src.XPos, recv *types.Type, implicits []int, deref, addr bool, method, dictPtr ir.Node) ir.Node {
+		var captured ir.Nodes
+		captured.append(method)
+
+		var params, results = syntheticSig(method.Type())
+
+		// Change first parameter to recv.
+		params[0].Type = recv
+
+		// If we have a dictionary pointer argument to pass, then omit the
+		// underlying method expression's dictionary parameter from the
+		// returned signature too.
+		if dictPtr != nil {
+			captured.append(dictPtr)
+			params = append(params[:1], params[2:]...)
+		}
+
+		val typ = types.newSignature(nil, params, results)
+
+		val addBody = fn(pos src.XPos, r *Reader, captured []ir.Node) {
+			val fn_ = captured[0]
+			var args = r.syntheticArgs()
+
+			// Rewrite first argument based on implicits/deref/addr.
+			{
+				var arg = args[0]
+				for ix in implicits {
+					arg = implicit(typecheck.dotField(pos, arg, ix))
+				}
+				if deref {
+					arg = implicit(Deref(pos, arg.Type().elem(), arg))
+				} else if addr {
+					arg = implicit(Addr(pos, arg))
+				}
+				args[0] = arg
+			}
+
+			// Insert dictionary argument, if provided.
+			if dictPtr != nil {
+				val newArgs = make([]ir.Node, len(args)+1)
+				newArgs[0] = args[0]
+				newArgs[1] = captured[1]
+				copy(newArgs[2:], args[1:])
+				args = newArgs
+			}
+
+			r.syntheticTailCall(pos, fn_, args)
+		}
+
+		return self.syntheticClosure(origPos, typ, false, captured, addBody)
+	}
+
+	// syntheticClosure constructs a synthetic function literal for
+	// currying dictionary arguments. origPos is the position used for the
+	// closure, which must be a non-inlined position. typ is the function
+	// literal's signature type.
+	//
+	// captures is a list of expressions that need to be evaluated at the
+	// point of function literal evaluation and captured by the function
+	// literal. If ifaceHack is true and captures[1] is an interface type,
+	// it's checked to be non-nil after evaluation.
+	//
+	// addBody is a callback function to populate the function body. The
+	// list of captured values passed back has the captured variables for
+	// use within the function literal, corresponding to the expressions
+	// in captures.
+	mut fn syntheticClosure(origPos src.XPos, typ *types.Type, ifaceHack bool, captures ir.Nodes, addBody fn(pos src.XPos, r *Reader, captured []ir.Node)) ir.Node {
+		// isSafe reports whether n is an expression that we can safely
+		// defer to evaluating inside the closure instead, to avoid storing
+		// them into the closure.
+		//
+		// In practice this is always (and only) the wrappee function.
+		val isSafe = fn(n ir.Node) bool {
+			if n.op() == ir.oname && n.(*ir.Name).class == ir.pfunc {
+				return true
+			}
+			if n.op() == ir.omethexpr {
+				return true
+			}
+
+			return false
+		}
+
+		val fn_ = self.inlClosureFunc(origPos, typ, ir.oclosure)
+		fn_.setWrapper(true)
+
+		val clo = fn_.oClosure
+		val inlPos = clo.pos()
+
+		var init ir.Nodes
+		for i, n in captures {
+			if isSafe(n) {
+				continue // skip capture; can reference directly
+			}
+
+			val tmp = self.tempCopy(inlPos, n, &init)
+			ir.newClosureVar(origPos, fn_, tmp)
+
+			// We need to nil check interface receivers at the point of method
+			// value evaluation, ugh.
+			if ifaceHack && i == 1 && n.Type().isInterface() {
+				val check = ir.newUnaryExpr(inlPos, ir.ochecknil, ir.newUnaryExpr(inlPos, ir.oitab, tmp))
+				init.append(typecheck.stmt(check))
+			}
+		}
+
+		val pri = PkgReaderIndex(synthetic: fn(pos src.XPos, r *Reader) {
+			val captured = make([]ir.Node, len(captures))
+			var next = 0
+			for i, n in captures {
+				if isSafe(n) {
+					captured[i] = n
+				} else {
+					captured[i] = r.closureVars[next]
+					next++
+				}
+			}
+			assert(next == len(r.closureVars))
+
+			addBody(origPos, r, captured)
+		})
+		bodyReader[fn_] = pri
+		pri.funcBody(fn_)
+
+		return ir.initExpr(init, clo)
+	}
+
+	mut fn optExpr() ir.Node {
+		if self.bool() {
+			return self.expr()
+		}
+		return nil
+	}
+
+	// methodExpr reads a method expression reference, and returns three
+	// (possibly nil) expressions related to it:
+	//
+	// baseFn is always non-nil: it's either a function of the appropriate
+	// type already, or it has an extra dictionary parameter as the second
+	// parameter (i.e., immediately after the promoted receiver
+	// parameter).
+	//
+	// If dictPtr is non-nil, then it's a dictionary argument that must be
+	// passed as the second argument to baseFn.
+	//
+	// If wrapperFn is non-nil, then it's either the same as baseFn (if
+	// dictPtr is nil), or it's semantically equivalent to currying baseFn
+	// to pass dictPtr. (wrapperFn is nil when dictPtr is an expression
+	// that needs to be computed dynamically.)
+	//
+	// For callers that are creating a call to the returned method, it's
+	// best to emit a call to baseFn, and include dictPtr in the arguments
+	// list as appropriate.
+	//
+	// For callers that want to return a method expression without
+	// invoking it, they may return wrapperFn if it's non-nil; but
+	// otherwise, they need to create their own wrapper.
+	mut fn methodExpr() (wrapperFn, baseFn, dictPtr ir.Node) {
+		val recv = self.typ()
+
+		var sig *types.Type
+		val generic = self.version().has(pkgbits.genericMethods) && self.bool()
+		if !generic {
+			// Signature type to return (i.e., recv prepended to the method's
+			// normal parameters list).
+			sig = typecheck.newMethodType(self.typ(), recv)
+		}
+
+		val pos = self.pos()
+		val sym = self.selector()
+
+		if self.bool() { // type parameter method expression
+			val idx = self.len()
+			val word = self.dictWord(pos, self.dict.typeParamMethodExprsOffset()+idx)
+
+			// TODO(mdempsky): If the type parameter was instantiated with an
+			// interface type (i.e., embed.IsInterface()), then we could
+			// return the OMETHEXPR instead and save an indirection.
+
+			// We wrote the method expression's entry point PC into the
+			// dictionary, but for Go `func` values we need to return a
+			// closure (i.e., pointer to a structure with the PC as the first
+			// field). Because method expressions don't have any closure
+			// variables, we pun the dictionary entry as the closure struct.
+			val fn_ = typecheck.expr(ir.newConvExpr(pos, ir.oconvnop, sig, ir.newAddrExpr(pos, word)))
+			return fn_, fn_, nil
+		}
+
+		if self.bool() { // dynamic subdictionary
+			val idx = self.len()
+			val info = self.dict.subdicts[idx]
+			val explicits = self.p.typListIdx(info.explicits, self.dict)
+
+			val shapedObj = self.p.objIdx(info.idx, nil, explicits, true).(*ir.Name)
+			val shapedFn = shapedMethodExpr(pos, shapedObj, sym)
+
+			// TODO(mdempsky): Is there a more robust way to get the
+			// dictionary pointer type here?
+			val dictPtrType = shapedFn.Type().param(1).Type
+			val dictPtr = typecheck.expr(ir.newConvExpr(pos, ir.oconvnop, dictPtrType, self.dictWord(pos, self.dict.subdictsOffset()+idx)))
+
+			return nil, shapedFn, dictPtr
+		}
+
+		if self.bool() { // static dictionary
+			val info = self.objInfo()
+			val explicits = self.p.typListIdx(info.explicits, self.dict)
+
+			val shapedObj = self.p.objIdx(info.idx, nil, explicits, true).(*ir.Name)
+			val shapedFn = shapedMethodExpr(pos, shapedObj, sym)
+
+			val dict = self.p.objDictName(info.idx, nil, explicits)
+			val dictPtr = typecheck.expr(ir.newAddrExpr(pos, dict))
+
+			// Check that dictPtr matches shapedFn's dictionary parameter.
+			if !types.identical(dictPtr.Type(), shapedFn.Type().param(1).Type) {
+				base.fatalfAt(pos, "dict %L, but shaped method %L", dict, shapedFn)
+			}
+
+			if !generic {
+				// For statically known instantiations, we can take advantage of
+				// the stenciled wrapper.
+				base.assertfAt(!recv.hasShape(), pos, "shaped receiver %v", recv)
+				val wrapperFn = typecheck.newMethodExpr(pos, recv, sym)
+				base.assertfAt(types.identical(sig, wrapperFn.Type()), pos, "wrapper %L does not have type %v", wrapperFn, sig)
+				return wrapperFn, shapedFn, dictPtr
+			} else {
+				// Also statically known, but there is a good amount of existing
+				// machinery downstream which makes assumptions about method
+				// wrapper functions. It's safest not to emit them for now.
+				// TODO(mark): Emit wrapper functions for generic methods.
+				return nil, shapedFn, dictPtr
+			}
+		}
+
+		// Simple method expression; no dictionary needed.
+		base.assertfAt(!recv.hasShape() || recv.isInterface(), pos, "shaped receiver %v", recv)
+		val fn_ = typecheck.newMethodExpr(pos, recv, sym)
+		return fn_, fn_, nil
+	}
+
+	mut fn multiExpr() []ir.Node {
+		self.sync(pkgbits.syncMultiExpr)
+
+		if self.bool() { // N:1
+			val pos = self.pos()
+			val expr = self.expr()
+
+			val results = make([]ir.Node, self.len())
+			val as = ir.newAssignListStmt(pos, ir.oas2, nil, []ir.Node([expr]))
+			as.def = true
+			for i, _ in results {
+				val tmp = self.temp(pos, self.typ())
+				tmp.defn = as
+				as.ptrInit().append(ir.newDecl(pos, ir.odcl, tmp))
+				as.lhs.append(tmp)
+
+				var res = ir.Node(tmp)
+				if self.bool() {
+					val n = ir.newConvExpr(pos, ir.oconv, self.typ(), res)
+					n.typeWord, n.srcRType = self.convRTTI(pos)
+					n.setImplicit(true)
+					res = typecheck.expr(n)
+				}
+				results[i] = res
+			}
+
+			// TODO(mdempsky): Could use ir.InlinedCallExpr instead?
+			results[0] = ir.initExpr([]ir.Node([typecheck.stmt(as)]), results[0])
+			return results
+		}
+
+		// N:N
+		val exprs = make([]ir.Node, self.len())
+		if len(exprs) == 0 {
+			return nil
+		}
+		for i, _ in exprs {
+			exprs[i] = self.expr()
+		}
+		return exprs
+	}
+
+	// temp returns a new autotemp of the specified type.
+	mut fn temp(pos src.XPos, typ *types.Type) *ir.Name {
+		return typecheck.tempAt(pos, self.curfn, typ)
+	}
+
+	// tempCopy declares and returns a new autotemp initialized to the
+	// value of expr.
+	mut fn tempCopy(pos src.XPos, expr ir.Node, init *ir.Nodes) *ir.Name {
+		val tmp = self.temp(pos, expr.Type())
+
+		init.append(typecheck.stmt(ir.newDecl(pos, ir.odcl, tmp)))
+
+		val assign = ir.newAssignStmt(pos, tmp, expr)
+		assign.def = true
+		init.append(typecheck.stmt(assign))
+
+		tmp.defn = assign
+
+		return tmp
+	}
+
+	mut fn compLit() ir.Node {
+		self.sync(pkgbits.syncCompLit)
+		val pos = self.pos()
+		val typ0 = self.typ()
+
+		var typ = typ0
+		if typ.isPtr() {
+			typ = typ.elem()
+		}
+		if typ.kind() == types.tforw {
+			base.fatalfAt(pos, "unresolved composite literal type: %v", typ)
+		}
+		var rtype ir.Node
+		if typ.isMap() {
+			rtype = self.rtype(pos)
+		}
+
+		var elems []ir.Node
+		if self.version().has(pkgbits.compactCompLiterals) {
+			val n = self.int()
+			elems = make([]ir.Node, max(n, -n) /* abs(n) */)
+			switch typ.kind() {
+			default:
+				base.fatalfAt(pos, "unexpected composite literal type: %v", typ)
+			case types.tarray:
+				self.arrayElems(n >= 0, elems)
+			case types.tmap:
+				self.mapElems(elems)
+			case types.tslice:
+				self.arrayElems(n >= 0, elems)
+			case types.tstruct:
+				self.structElems(typ, n >= 0, elems)
+			}
+		} else {
+			elems = make([]ir.Node, self.len())
+			val isStruct = typ.kind() == types.tstruct
+			for i, _ in elems {
+				var elemp = &elems[i]
+				if isStruct {
+					val sk = ir.newStructKeyExpr(self.pos(), typ.field(self.len()), nil)
+					*elemp, elemp = sk, &sk.value
+				} else if self.bool() {
+					val kv = ir.newKeyExpr(self.pos(), self.expr(), nil)
+					*elemp, elemp = kv, &kv.value
+				}
+				*elemp = self.expr()
+			}
+		}
+
+		if types.isGlossNicheEnum(typ) {
+			elems = slices.deleteFunc(elems, fn(n ir.Node) bool { return n == nil })
+		}
+		var lit = typecheck.expr(ir.newCompLitExpr(pos, ir.ocomplit, typ, elems))
+		if rtype != nil {
+			val lit = lit.(*ir.CompLitExpr)
+			lit.rType = rtype
+		}
+		if typ0.isPtr() {
+			lit = typecheck.expr(typecheck.nodAddrAt(pos, lit))
+			lit.setType(typ0)
+		}
+		return lit
+	}
+
+	mut fn arrayElems(valuesOnly bool, elems []ir.Node) {
+		if valuesOnly {
+			for i, _ in elems {
+				elems[i] = self.expr()
+			}
+			return
+		}
+		// some elements may have a key
+		for i, _ in elems {
+			if self.bool() {
+				val kv = ir.newKeyExpr(self.pos(), self.expr(), nil)
+				kv.value = self.expr()
+				elems[i] = kv
+			} else {
+				elems[i] = self.expr()
+			}
+		}
+	}
+
+	mut fn mapElems(elems []ir.Node) {
+		// all elements have a key
+		for i, _ in elems {
+			val kv = ir.newKeyExpr(self.pos(), self.expr(), nil)
+			kv.value = self.expr()
+			elems[i] = kv
+		}
+	}
+
+	mut fn structElems(typ *types.Type, valuesOnly bool, elems []ir.Node) {
+		if valuesOnly {
+			for i, _ in elems {
+				val sk = ir.newStructKeyExpr(self.pos(), typ.field(i), nil)
+				sk.value = self.expr()
+				elems[i] = sk
+			}
+			return
+		}
+
+		// all elements have a key
+		for i, _ in elems {
+			val pos = self.pos()
+			var fld *types.Field
+			val n = self.int()
+			if n < 0 {
+				// embedded field
+				var typ = typ // don't modify the original typ
+				for _ in -n {
+					fld = typ.field(self.int())
+					typ = fld.Type
+				}
+			} else { // n >= 0
+				fld = typ.field(n)
+			}
+			if n == 2 && types.isGlossNicheEnum(typ) {
+				// The tag of an enum stored as a pointer isn't stored: the
+				// payload's pointer tells the variant. (The tag's value is a
+				// constant.)
+				self.expr()
+				continue
+			}
+			val sk = ir.newStructKeyExpr(pos, fld, nil)
+			sk.value = self.expr()
+			elems[i] = sk
+		}
+	}
+
+	mut fn funcLit() ir.Node {
+		self.sync(pkgbits.syncFuncLit)
+
+		// The underlying function declaration (including its parameters'
+		// positions, if any) need to remain the original, uninlined
+		// positions. This is because we track inlining-context on nodes so
+		// we can synthesize the extra implied stack frames dynamically when
+		// generating tracebacks, whereas those stack frames don't make
+		// sense *within* the function literal. (Any necessary inlining
+		// adjustments will have been applied to the call expression
+		// instead.)
+		//
+		// This is subtle, and getting it wrong leads to cycles in the
+		// inlining tree, which lead to infinite loops during stack
+		// unwinding (#46234, #54625).
+		//
+		// Note that we *do* want the inline-adjusted position for the
+		// OCLOSURE node, because that position represents where any heap
+		// allocation of the closure is credited (#49171).
+		self.suppressInlPos++
+		val origPos = self.pos()
+		val sig = self.signature(nil)
+		self.suppressInlPos--
+		var why = ir.oclosure
+		if self.bool() {
+			why = ir.orange
+		}
+
+		val fn_ = self.inlClosureFunc(origPos, sig, why)
+
+		fn_.closureVars = make([]*ir.Name, 0, self.len())
+		for len(fn_.closureVars) < cap(fn_.closureVars) {
+			// TODO(mdempsky): I think these should be original positions too
+			// (i.e., not inline-adjusted).
+			ir.newClosureVar(self.pos(), fn_, self.useLocal())
+		}
+		if val param = self.dictParam; param != nil {
+			// If we have a dictionary parameter, capture it too. For
+			// simplicity, we capture it last and unconditionally.
+			ir.newClosureVar(param.pos(), fn_, param)
+		}
+
+		self.addBody(fn_, nil)
+
+		return fn_.oClosure
+	}
+
+	// inlClosureFunc constructs a new closure function, but correctly
+	// handles inlining.
+	mut fn inlClosureFunc(origPos src.XPos, sig *types.Type, why ir.Op) *ir.Func {
+		var curfn = self.inlCaller
+		if curfn == nil {
+			curfn = self.curfn
+		}
+
+		var gen int
+		if why == ir.orange {
+			self.rangeLitGen++
+			gen = self.rangeLitGen
+		} else {
+			self.funcLitGen++
+			gen = self.funcLitGen
+		}
+
+		// TODO(mdempsky): Remove hard-coding of typecheck.Target.
+		return ir.newClosureFunc(origPos, self.inlPos(origPos), why, sig, curfn, typecheck.target, gen)
+	}
+
+	mut fn exprList() []ir.Node {
+		self.sync(pkgbits.syncExprList)
+		return self.exprs()
+	}
+
+	mut fn exprs() []ir.Node {
+		self.sync(pkgbits.syncExprs)
+		val nodes = make([]ir.Node, self.len())
+		if len(nodes) == 0 {
+			return nil // TODO(mdempsky): Unclear if this matters.
+		}
+		for i, _ in nodes {
+			nodes[i] = self.expr()
+		}
+		return nodes
+	}
+
+	// dictWord returns an expression to return the specified
+	// uintptr-typed word from the dictionary parameter.
+	mut fn dictWord(pos src.XPos, idx int) ir.Node {
+		base.assertfAt(self.dictParam != nil, pos, "expected dictParam in %v", self.curfn)
+		return typecheck.expr(ir.newIndexExpr(pos, self.dictParam, ir.newInt(pos, i64(idx))))
+	}
+
+	// rttiWord is like dictWord, but converts it to *byte (the type used
+	// internally to represent *runtime._type and *runtime.itab).
+	mut fn rttiWord(pos src.XPos, idx int) ir.Node {
+		return typecheck.expr(ir.newConvExpr(pos, ir.oconvnop, types.newPtr(types.types[types.tuint8]), self.dictWord(pos, idx)))
+	}
+
+	// rtype reads a type reference from the element bitstream, and
+	// returns an expression of type *runtime._type representing that
+	// type.
+	mut fn rtype(pos src.XPos) ir.Node {
+		val _, rtype = self.rtype0(pos)
+		return rtype
+	}
+
+	mut fn rtype0(pos src.XPos) (typ *types.Type, rtype ir.Node) {
+		self.sync(pkgbits.syncRType)
+		if self.bool() { // derived type
+			val idx = self.len()
+			val info = self.dict.rtypes[idx]
+			typ = self.p.typIdx(info, self.dict, true)
+			rtype = self.rttiWord(pos, self.dict.rtypesOffset()+idx)
+			return
+		}
+
+		typ = self.typ()
+		rtype = reflectdata.typePtrAt(pos, typ)
+		return
+	}
+
+	// varDictIndex populates name.DictIndex if name is a derived type.
+	mut fn varDictIndex(name *ir.Name) {
+		if self.bool() {
+			val idx = 1 + self.dict.rtypesOffset() + self.len()
+			if int(u16(idx)) != idx {
+				base.fatalfAt(name.pos(), "DictIndex overflow for %v: %v", name, idx)
+			}
+			name.dictIndex = u16(idx)
+		}
+	}
+
+	// itab returns a (typ, iface) pair of types.
+	//
+	// typRType and ifaceRType are expressions that evaluate to the
+	// *runtime._type for typ and iface, respectively.
+	//
+	// If typ is a concrete type and iface is a non-empty interface type,
+	// then itab is an expression that evaluates to the *runtime.itab for
+	// the pair. Otherwise, itab is nil.
+	mut fn itab(pos src.XPos) (typ *types.Type, typRType ir.Node, iface *types.Type, ifaceRType ir.Node, itab ir.Node) {
+		typ, typRType = self.rtype0(pos)
+		iface, ifaceRType = self.rtype0(pos)
+
+		var idx = -1
+		if self.bool() {
+			idx = self.len()
+		}
+
+		if !typ.isInterface() && iface.isInterface() && !iface.isEmptyInterface() {
+			if idx >= 0 {
+				itab = self.rttiWord(pos, self.dict.itabsOffset()+idx)
+			} else {
+				base.assertfAt(!typ.hasShape(), pos, "%v is a shape type", typ)
+				base.assertfAt(!iface.hasShape(), pos, "%v is a shape type", iface)
+
+				val lsym = reflectdata.iTabLsym(typ, iface)
+				itab = typecheck.linksymAddr(pos, lsym, types.types[types.tuint8])
+			}
+		}
+
+		return
+	}
+
+	// convRTTI returns expressions appropriate for populating an
+	// ir.ConvExpr's TypeWord and SrcRType fields, respectively.
+	mut fn convRTTI(pos src.XPos) (typeWord, srcRType ir.Node) {
+		self.sync(pkgbits.syncConvRTTI)
+		val src, srcRType0, dst, dstRType, itab = self.itab(pos)
+		if !dst.isInterface() {
+			return
+		}
+
+		// See reflectdata.ConvIfaceTypeWord.
+		switch {
+		case dst.isEmptyInterface():
+			if !src.isInterface() {
+				typeWord = srcRType0 // direct eface construction
+			}
+		case !src.isInterface():
+			typeWord = itab // direct iface construction
+		default:
+			typeWord = dstRType // convI2I
+		}
+
+		// See reflectdata.ConvIfaceSrcRType.
+		if !src.isInterface() {
+			srcRType = srcRType0
+		}
+
+		return
+	}
+
+	mut fn exprType() ir.Node {
+		self.sync(pkgbits.syncExprType)
+		val pos = self.pos()
+
+		var typ *types.Type
+		var rtype, itab ir.Node
+
+		if self.bool() {
+			// non-empty interface
+			typ, rtype, _, _, itab = self.itab(pos)
+			if !typ.isInterface() {
+				rtype = nil // TODO(mdempsky): Leave set?
+			}
+		} else {
+			typ, rtype = self.rtype0(pos)
+
+			if !self.bool() { // not derived
+				return ir.typeNode(typ)
+			}
+		}
+
+		var dt = ir.newDynamicType(pos, rtype)
+		dt.iTab = itab
+		dt = typed(typ, dt).(*ir.DynamicType)
+		if val st = dt.toStatic(); st != nil {
+			return st
+		}
+		return dt
+	}
+
+	mut fn op() ir.Op {
+		self.sync(pkgbits.syncOp)
+		return ir.Op(self.len())
+	}
+
+	mut fn pkgInit(self_ *types.Pkg, target *ir.Package) {
+		val cgoPragmas = make([][]string, self.len())
+		for i, _ in cgoPragmas {
+			cgoPragmas[i] = self.strings()
+		}
+		target.cgoPragmas = cgoPragmas
+
+		self.pkgInitOrder(target)
+
+		self.pkgDecls(target)
+
+		self.sync(pkgbits.syncEOF)
+	}
+
+	// pkgInitOrder creates a synthetic init function to handle any
+	// package-scope initialization statements.
+	mut fn pkgInitOrder(target *ir.Package) {
+		val initOrder = make([]ir.Node, self.len())
+		if len(initOrder) == 0 {
+			return
+		}
+
+		// Make a function that contains all the initialization statements.
+		val pos = base.autogeneratedPos
+		base.pos = pos
+
+		val fn_ = ir.newFunc(pos, pos, typecheck.lookup("init"), types.newSignature(nil, nil, nil))
+		fn_.setIsPackageInit(true)
+		fn_.setInlinabilityChecked(true) // suppress useless "can inline" diagnostics
+
+		typecheck.declFunc(fn_)
+		self.curfn = fn_
+
+		for i, _ in initOrder {
+			val lhs = make([]ir.Node, self.len())
+			for j, _ in lhs {
+				lhs[j] = self.obj()
+			}
+			val rhs = self.expr()
+			val pos = lhs[0].pos()
+
+			var as ir.Node
+			if len(lhs) == 1 {
+				as = typecheck.stmt(ir.newAssignStmt(pos, lhs[0], rhs))
+			} else {
+				as = typecheck.stmt(ir.newAssignListStmt(pos, ir.oas2, lhs, []ir.Node([rhs])))
+			}
+
+			for v in lhs {
+				v.(*ir.Name).defn = as
+			}
+
+			initOrder[i] = as
+		}
+
+		fn_.body = initOrder
+
+		typecheck.finishFuncBody()
+		self.curfn = nil
+		self.locals = nil
+
+		// Outline (if legal/profitable) global map inits.
+		staticinit.outlineMapInits(fn_)
+
+		target.inits = append(target.inits, fn_)
+	}
+
+	mut fn pkgDecls(target *ir.Package) {
+		self.sync(pkgbits.syncDecls)
+		for {
+			switch val code = CodeDecl(self.code(pkgbits.syncDecl)); code {
+			default:
+				panic(fmt.sprintf("unhandled decl: %v", code))
+
+			case declEnd:
+				return
+
+			case declFunc:
+				val names = self.pkgObjs(target)
+				assert(len(names) == 1)
+				target.funcs = append(target.funcs, names[0].Func)
+
+			case declMethod:
+				val typ = self.typ()
+				val sym = self.selector()
+
+				val method = typecheck.lookdot1(nil, sym, typ, typ.methods(), 0)
+				target.funcs = append(target.funcs, method.nname.(*ir.Name).Func)
+
+			case declVar:
+				val names = self.pkgObjs(target)
+
+				if val n = self.len(); n > 0 {
+					assert(len(names) == 1)
+					val embeds = make([]ir.Embed, n)
+					for i, _ in embeds {
+						embeds[i] = ir.Embed(pos: self.pos(), patterns: self.strings())
+					}
+					names[0].embed = &embeds
+					target.embeds = append(target.embeds, names[0])
+				}
+
+			case declOther:
+				self.pkgObjs(target)
+			}
+		}
+	}
+
+	mut fn pkgObjs(target *ir.Package) []*ir.Name {
+		self.sync(pkgbits.syncDeclNames)
+		val nodes = make([]*ir.Name, self.len())
+		for i, _ in nodes {
+			self.sync(pkgbits.syncDeclName)
+
+			val name = self.obj().(*ir.Name)
+			nodes[i] = name
+
+			val sym = name.sym()
+			if sym.isBlank() {
+				continue
+			}
+
+			switch name.class {
+			default:
+				base.fatalfAt(name.pos(), "unexpected class: %v", name.class)
+
+			case ir.pextern:
+				target.externs = append(target.externs, name)
+
+			case ir.pfunc:
+				assert(name.Type().recv() == nil)
+
+				// TODO(mdempsky): Cleaner way to recognize init?
+				if strings.hasPrefix(sym.name, "init.") {
+					target.inits = append(target.inits, name.Func)
+				}
+			}
+
+			if base.ctxt.flag_dynlink && types.localPkg.name == "main" && types.isExported(sym.name) && name.op() == ir.oname {
+				assert(!sym.onExportList())
+				target.pluginExports = append(target.pluginExports, name)
+				sym.setOnExportList(true)
+			}
+
+			if base.flag.asmHdr != "" && (name.op() == ir.oliteral || name.op() == ir.otype) {
+				assert(!sym.asm())
+				target.asmHdrDecls = append(target.asmHdrDecls, name)
+				sym.setAsm(true)
+			}
+		}
+
+		return nodes
+	}
+
+	// inlReturn returns a statement that can substitute for the given
+	// return statement when inlining.
+	mut fn inlReturn(ret *ir.ReturnStmt, retvars []*ir.Name) *ir.BlockStmt {
+		val pos = self.inlCall.pos()
+
+		val block = ir.takeInit(ret)
+
+		if val results = ret.results; len(results) != 0 {
+			assert(len(retvars) == len(results))
+
+			val as2 = ir.newAssignListStmt(pos, ir.oas2, ir.toNodes(retvars), ret.results)
+
+			if self.delayResults {
+				for name in retvars {
+					// TODO(mdempsky): Use inlined position of name.Pos() instead?
+					block.append(ir.newDecl(pos, ir.odcl, name))
+					name.defn = as2
+				}
+			}
+
+			block.append(as2)
+		}
+
+		block.append(ir.newBranchStmt(pos, ir.ogoto, self.retlabel))
+		return ir.newBlockStmt(pos, block)
+	}
+
+	// needWrapper records that wrapper methods may be needed at link
+	// time.
+	mut fn needWrapper(typ *types.Type) {
+		if typ.isPtr() || typ.isKind(types.tforw) {
+			return
+		}
+
+		// Special case: runtime must define error even if imported packages mention it (#29304).
+		val forceNeed = typ == types.errorType && base.ctxt.pkgpath == "runtime"
+
+		// If a type was found in an imported package, then we can assume
+		// that package (or one of its transitive dependencies) already
+		// generated method wrappers for it.
+		if self.importedDef() && !forceNeed {
+			haveWrapperTypes = append(haveWrapperTypes, typ)
+		} else {
+			needWrapperTypes = append(needWrapperTypes, typ)
+		}
+	}
+
+	// importedDef reports whether r is reading from an imported and
+	// non-generic element.
+	//
+	// If a type was found in an imported package, then we can assume that
+	// package (or one of its transitive dependencies) already generated
+	// method wrappers for it.
+	//
+	// Exception: If we're instantiating an imported generic type or
+	// function, we might be instantiating it with type arguments not
+	// previously seen before.
+	//
+	// TODO(mdempsky): Distinguish when a generic function or type was
+	// instantiated in an imported package so that we can add types to
+	// haveWrapperTypes instead.
+	mut fn importedDef() bool {
+		return self.p != localPkgReader && !self.hasTypeParams()
+	}
+
+	// spreadLit reads a Gloss struct literal with spread elements (see
+	// writer.spreadLit). Each element is evaluated into a temporary, in
+	// source order, before the struct is constructed from them.
+	mut fn spreadLit() ir.Node {
+		self.sync(pkgbits.syncCompLit)
+		val pos = self.pos()
+		val typ0 = self.typ()
+
+		var typ = typ0
+		if typ.isPtr() {
+			typ = typ.elem()
+		}
+
+		var init ir.Nodes
+		val temps = make([]*ir.Name, self.len())
+		for i, _ in temps {
+			val epos = self.pos()
+			temps[i] = self.tempCopy(epos, self.expr(), &init)
+		}
+
+		val elems = make([]ir.Node, self.len())
+		for i, _ in elems {
+			val field = typ.field(self.len())
+			var val ir.Node = temps[self.len()]
+			if self.bool() {
+				val = typecheck.xDotField(pos, val, self.selector())
+				val = typecheck.expr(val)
+				if self.bool() {
+					val dst = self.typ()
+					val n = ir.newConvExpr(pos, ir.oconv, dst, val)
+					n.typeWord, n.srcRType = self.convRTTI(pos)
+					n.setImplicit(true)
+					val = typecheck.expr(n)
+				}
+			}
+			elems[i] = ir.newStructKeyExpr(pos, field, val)
+		}
+
+		var lit = typecheck.expr(ir.newCompLitExpr(pos, ir.ocomplit, typ, elems))
+		if typ0.isPtr() {
+			lit = typecheck.expr(typecheck.nodAddrAt(pos, lit))
+			lit.setType(typ0)
+		}
+		return ir.initExpr(init, lit)
+	}
+}
+
+// A readerDict represents an instantiated "compile-time dictionary,"
+// used for resolving any derived types needed for instantiating a
+// generic object.
+//
+// A compile-time dictionary can either be "shaped" or "non-shaped."
+// Shaped compile-time dictionaries are only used for instantiating
+// shaped type definitions and function bodies, while non-shaped
+// compile-time dictionaries are used for instantiating runtime
+// dictionaries.
+struct ReaderDict {
+	shaped bool // whether this is a shaped dictionary
+
+	// baseSym is the symbol for the object this dictionary belongs to.
+	// If the object is an instantiated function or defined type, then
+	// baseSym is the mangled symbol, including any type arguments.
+	baseSym *types.Sym
+
+	// For non-shaped dictionaries, shapedObj is a reference to the
+	// corresponding shaped object (always a function or defined type).
+	shapedObj *ir.Name
+
+	// targs holds the implicit and explicit type arguments in use for
+	// reading the current object. For example:
+	//
+	//	func F[T any]() {
+	//		type X[U any] struct { t T; u U }
+	//		var _ X[string]
+	//	}
+	//
+	//	var _ = F[int]
+	//
+	// While instantiating F[int], we need to in turn instantiate
+	// X[string]. [int] and [string] are explicit type arguments for F
+	// and X, respectively; but [int] is also the implicit type
+	// arguments for X.
+	//
+	// (As an analogy to function literals, explicits are the function
+	// literal's formal parameters, while implicits are variables
+	// captured by the function literal.)
+	targs []*types.Type
+
+	// implicits counts how many of types within targs are implicit type
+	// arguments; the rest are explicit.
+	implicits int
+	// receivers counts how many of types within targs are receiver type
+	// arguments; they are explicit.
+	receivers int
+
+	derived      []DerivedInfo // reloc index of the derived type's descriptor
+	derivedTypes []*types.Type // slice of previously computed derived types
+
+	// These slices correspond to entries in the runtime dictionary.
+	typeParamMethodExprs []ReaderMethodExprInfo
+	subdicts             []ObjInfo
+	rtypes               []TypeInfo
+	itabs                []ItabInfo
+
+	// mangle shapes the non-shaped symbol sym under the current dictionary.
+	mut fn mangle(sym *types.Sym) *types.Sym {
+		if !self.hasTypeParams() {
+			return sym
+		}
+
+		var buf strings.Builder
+		// If sym is a locally defined generic type, we need the suffix to
+		// stay at the end after mangling so that types/fmt.go can strip it
+		// out again when writing the type's runtime descriptor (#54456).
+		val n0, vsuff = types.splitVargenSuffix(sym.name)
+		val n1, msuff = types.splitMethSuffix(sym.name)
+
+		// Methods are never locally defined.
+		var n string
+		assert(vsuff == "" || msuff == "")
+		if vsuff != "" {
+			n = n0
+		} else {
+			n = n1
+		}
+
+		var j int
+		assert(self.implicits == 0 || self.receivers == 0)
+		if msuff != "" {
+			j = self.receivers // consume receiver type arguments
+		} else {
+			j = len(self.targs) // consume all type arguments
+		}
+
+		// put type arguments inside parenthesis; (*T)[int] -> (*T[int])
+		val n, ok = stringsCutSuffix(n, ")")
+
+		// type arguments, if any
+		buf.writeString(n)
+		if j > 0 {
+			buf.writeByte('[')
+			for var i = 0; i < j; i++ {
+				if i > 0 {
+					if i == self.implicits {
+						buf.writeByte(';')
+					} else {
+						buf.writeByte(',')
+					}
+				}
+				buf.writeString(self.targs[i].linkString())
+			}
+			buf.writeByte(']')
+		}
+
+		if ok {
+			buf.writeString(")")
+		}
+
+		buf.writeString(vsuff)
+		buf.writeString(msuff)
+
+		// method arguments, if any
+		if msuff != "" {
+			buf.writeByte('[')
+			for var i = j; i < len(self.targs); i++ {
+				if i > j {
+					buf.writeByte(',')
+				}
+				buf.writeString(self.targs[i].linkString())
+			}
+			buf.writeByte(']')
+		}
+
+		return sym.pkg.lookup(buf.string())
+	}
+
+	mut fn hasTypeParams() bool {
+		return self != nil && len(self.targs) != 0
+	}
+
+	// typeParamMethodExprsOffset returns the offset of the runtime
+	// dictionary's type parameter method expressions section, in words.
+	mut fn typeParamMethodExprsOffset() int {
+		return 0
+	}
+
+	// subdictsOffset returns the offset of the runtime dictionary's
+	// subdictionary section, in words.
+	mut fn subdictsOffset() int {
+		return self.typeParamMethodExprsOffset() + len(self.typeParamMethodExprs)
+	}
+
+	// rtypesOffset returns the offset of the runtime dictionary's rtypes
+	// section, in words.
+	mut fn rtypesOffset() int {
+		return self.subdictsOffset() + len(self.subdicts)
+	}
+
+	// itabsOffset returns the offset of the runtime dictionary's itabs
+	// section, in words.
+	mut fn itabsOffset() int {
+		return self.rtypesOffset() + len(self.rtypes)
+	}
+
+	// numWords returns the total number of words that comprise dict's
+	// runtime dictionary variable.
+	mut fn numWords() i64 {
+		return i64(self.itabsOffset() + len(self.itabs))
+	}
+
+	// varType returns the type of dict's runtime dictionary variable.
+	mut fn varType() *types.Type {
+		return types.newArray(types.types[types.tuintptr], self.numWords())
+	}
+}
+
+struct ReaderMethodExprInfo {
+	typeParamIdx int
+	method       *types.Sym
+}
+
+fn setType(n ir.Node, typ *types.Type) {
+	n.setType(typ)
+	n.setTypecheck(1)
+}
+
+fn setValue(name *ir.Name, val constant.Value) {
+	name.setVal(val)
+	name.defn = nil
+}
+
+// @@@ Positions
+
+// @@@ Packages
+
+// @@@ Types
+
+// @@@ Objects
+
+// objReader maps qualified identifiers (represented as *types.Sym) to
+// a pkgReader and corresponding index that can be used for reading
+// that object's definition.
+var objReader = map<*types.Sym, PkgReaderIndex>({})
+
+// Shapify returns the shape type for targ.
+//
+// If basic is true, then the type argument is used to instantiate a
+// type parameter whose constraint is a basic interface.
+pub fn shapify(targ *types.Type, basic bool) *types.Type {
+	if targ.kind() == types.tforw {
+		if targ.isFullyInstantiated() {
+			// For recursive instantiated type argument, it may  still be a TFORW
+			// when shapifying happens. If we don't have targ's underlying type,
+			// shapify won't work. The worst case is we end up not reusing code
+			// optimally in some tricky cases.
+			if base.debug.shapify != 0 {
+				base.warn("skipping shaping of recursive type %v", targ)
+			}
+			if targ.hasShape() {
+				return targ
+			}
+		} else {
+			base.fatalf("%v is missing its underlying type", targ)
+		}
+	}
+	// For fully instantiated shape interface type, use it as-is. Otherwise, the instantiation
+	// involved recursive generic interface may cause mismatching in function signature, see issue #65362.
+	if targ.kind() == types.tinter && targ.isFullyInstantiated() && targ.hasShape() {
+		return targ
+	}
+
+	// When a pointer type is used to instantiate a type parameter
+	// constrained by a basic interface, we know the pointer's element
+	// type can't matter to the generated code. In this case, we can use
+	// an arbitrary pointer type as the shape type. (To match the
+	// non-unified frontend, we use `*byte`.)
+	//
+	// Otherwise, we simply use the type's underlying type as its shape.
+	//
+	// TODO(mdempsky): It should be possible to do much more aggressive
+	// shaping still; e.g., collapsing all pointer-shaped types into a
+	// common type, collapsing scalars of the same size/alignment into a
+	// common type, recursively shaping the element types of composite
+	// types, and discarding struct field names and tags. However, we'll
+	// need to start tracking how type parameters are actually used to
+	// implement some of these optimizations.
+	var under = targ.underlying()
+	if basic && targ.isPtr() && !targ.elem().notInHeap() {
+		under = types.newPtr(types.types[types.tuint8])
+	}
+
+	// Hash long type names to bound symbol name length seen by users,
+	// particularly for large protobuf structs (#65030).
+	var uls = under.linkString()
+	if base.debug.maxShapeLen != 0 &&
+		len(uls) > base.debug.maxShapeLen {
+		val h = hash.sum32([]byte(uls))
+		uls = hex.encodeToString(h[:])
+	}
+
+	val sym = types.shapePkg.lookup(uls)
+	if sym.def == nil {
+		val name = ir.newDeclNameAt(under.pos(), ir.otype, sym)
+		val typ = types.newNamed(name)
+		typ.setUnderlying(under)
+		sym.def = typed(typ, name)
+	}
+	val res = sym.def.Type()
+	assert(res.isShape())
+	assert(res.hasShape())
+	return res
+}
+
+// @@@ Compiler extensions
+
+// @@@ Function bodies
+
+// bodyReader tracks where the serialized IR for a local or imported,
+// generic function's body can be found.
+var bodyReader = map<*ir.Func, PkgReaderIndex>({})
+
+// importBodyReader tracks where the serialized IR for an imported,
+// static (i.e., non-generic) function body can be read.
+var importBodyReader = map<*types.Sym, PkgReaderIndex>({})
+
+// bodyReaderFor returns the pkgReaderIndex for reading fn's
+// serialized IR, and whether one was found.
+fn bodyReaderFor(fn_ *ir.Func) (pri PkgReaderIndex, ok bool) {
+	if fn_.nname.defn != nil {
+		pri, ok = bodyReader[fn_]
+		base.assertfAt(ok, base.pos, "must have bodyReader for %v", fn_) // must always be available
+	} else {
+		pri, ok = importBodyReader[fn_.sym()]
+	}
+	return
+}
+
+// todoDicts holds the list of dictionaries that still need their
+// runtime dictionary objects constructed.
+var todoDicts []fn()
+
+// todoBodies holds the list of function bodies that still need to be
+// constructed.
+var todoBodies []*ir.Func
+
+// @@@ Statements
+
+fn block(stmts []ir.Node) ir.Node {
+	switch len(stmts) {
+	case 0:
+		return nil
+	case 1:
+		return stmts[0]
+	default:
+		return ir.newBlockStmt(stmts[0].pos(), stmts)
+	}
+}
+
+// @@@ Expressions
+
+// syntheticSig duplicates and returns the params and results lists
+// for sig, but renaming anonymous parameters so they can be assigned
+// ir.Names.
+fn syntheticSig(sig *types.Type) (params, results []*types.Field) {
+	val clone_ = fn(params []*types.Field) []*types.Field {
+		val res = make([]*types.Field, len(params))
+		for i, param in params {
+			// TODO(mdempsky): It would be nice to preserve the original
+			// parameter positions here instead, but at least
+			// typecheck.NewMethodType replaces them with base.Pos, making
+			// them useless. Worse, the positions copied from base.Pos may
+			// have inlining contexts, which we definitely don't want here
+			// (e.g., #54625).
+			res[i] = types.newField(base.autogeneratedPos, param.sym, param.Type)
+			res[i].setIsDDD(param.isDDD())
+		}
+		return res
+	}
+
+	return clone_(sig.params()), clone_(sig.results())
+}
+
+// shapedMethodExpr creates an OMETHEXPR for obj using sym.
+//
+// If obj is an OTYPE, it must refer to a generic type. If obj is an ONAME,
+// it must refer to a generic method. In either case, sym.Name must be the
+// unqualified name of the method.
+//
+// For example, given:
+//
+//	package p
+//
+//	type T[P any] struct {}
+//
+//	func (T[P]) m() {}
+//	func (T[P]) n[Q any]() {}
+//
+// then, using S as go.shape.int:
+//   - in T[int].m,      obj is T[S]      and sym.Name is "m".
+//   - in T[int].n[int], obj is T[S].n[S] and sym.Name is "n".
+//
+// Note that we could have pushed dictionaries down to methods in every case,
+// but since non-generic methods will always share the same "type environment"
+// as their defining type, we can optimize by reusing the type's dictionary.
+fn shapedMethodExpr(pos src.XPos, obj *ir.Name, sym *types.Sym) ir.Node {
+	if obj.op() == ir.otype {
+		// non-generic method on generic type
+		val typ = obj.Type()
+		assert(typ.hasShape())
+
+		val method = fn() *types.Field {
+			for m in typ.methods() {
+				if m.sym == sym {
+					return m
+				}
+			}
+
+			base.fatalfAt(pos, "failed to find method %v in shaped type %v", sym, typ)
+			panic("unreachable")
+		}()
+
+		return typecheck.newMethodExpr(pos, method.Type.recv().Type, sym)
+	} else {
+		// generic method on possibly generic type
+		assert(obj.op() == ir.oname && obj.class == ir.pfunc)
+		val typ = obj.Type()
+		assert(typ.hasShape())
+
+		// OMETHEXPR assumes that the linker symbol to call looks like "<type sym>.<method sym>".
+		// This works because non-generic method symbols are relative to their type. But generic
+		// methods use fully-qualified names, so this won't work.
+		//
+		// To use OMETHEXPR for generic methods, we craft a dummy field on the type by removing
+		// the qualifier; OMETHEXPR will put it back later.
+		val lsym = obj.linksym().name
+		// Since the method is generic, we know the method name must be followed by a bracket.
+		// TODO(mark): It's not ideal to rely on string naming here. Find a more robust solution.
+		val msym = sym.pkg.lookup(lsym[stringsLastIndex(lsym, sym.name+"["):])
+
+		// Note that the field name here includes the type arguments; while also not ideal, the
+		// types package does not seem to complain.
+		val m = types.newField(obj.pos(), msym, typ)
+		m.nname = obj
+
+		val n = ir.newSelectorExpr(pos, ir.omethexpr, ir.typeNode(typ.recv().Type), msym)
+		n.selection = m
+		n.setType(typecheck.newMethodType(typ, typ.recv().Type))
+		n.setTypecheck(1)
+
+		return n
+	}
+}
+
+// @@@ Package initialization
+
+// @@@ Inlining
+
+// unifiedHaveInlineBody reports whether we have the function body for
+// fn, so we can inline it.
+fn unifiedHaveInlineBody(fn_ *ir.Func) bool {
+	if fn_.inl == nil {
+		return false
+	}
+
+	val _, ok = bodyReaderFor(fn_)
+	return ok
+}
+
+var inlgen = 0
+
+// unifiedInlineCall implements inline.NewInline by re-reading the function
+// body from its Unified IR export data.
+fn unifiedInlineCall(callerfn *ir.Func, call *ir.CallExpr, fn_ *ir.Func, inlIndex int, profile *pgoir.Profile) *ir.InlinedCallExpr {
+	val pri, ok = bodyReaderFor(fn_)
+	if !ok {
+		base.fatalfAt(call.pos(), "cannot inline call to %v: missing inline body", fn_)
+	}
+
+	if !fn_.inl.haveDcl {
+		expandInline(fn_, pri)
+	}
+
+	val r = pri.asReader(pkgbits.sectionBody, pkgbits.syncFuncBody)
+
+	val tmpfn = ir.newFunc(fn_.pos(), fn_.nname.pos(), callerfn.sym(), fn_.Type())
+
+	r.curfn = tmpfn
+
+	r.inlCaller = callerfn
+	r.inlCall = call
+	r.inlFunc = fn_
+	r.inlTreeIndex = inlIndex
+	r.inlPosBases = make(map<*src.PosBase, *src.PosBase>)
+	r.funarghack = true
+
+	r.closureVars = make([]*ir.Name, len(r.inlFunc.closureVars))
+	for i, cv in r.inlFunc.closureVars {
+		// TODO(mdempsky): It should be possible to support this case, but
+		// for now we rely on the inliner avoiding it.
+		if cv.outer.curfn != callerfn {
+			base.fatalfAt(call.pos(), "inlining closure call across frames")
+		}
+		r.closureVars[i] = cv.outer
+	}
+	if len(r.closureVars) != 0 && r.hasTypeParams() {
+		r.dictParam = r.closureVars[len(r.closureVars)-1] // dictParam is last; see reader.funcLit
+	}
+
+	r.declareParams()
+
+	var inlvars, retvars []*ir.Name
+	{
+		val sig = r.curfn.Type()
+		val endParams = sig.numRecvs() + sig.numParams()
+		val endResults = endParams + sig.numResults()
+
+		inlvars = r.curfn.dcl[:endParams]
+		retvars = r.curfn.dcl[endParams:endResults]
+	}
+
+	r.delayResults = fn_.inl.canDelayResults
+
+	r.retlabel = typecheck.autoLabel(".i")
+	inlgen++
+
+	val init = ir.takeInit(call)
+
+	// For normal function calls, the function callee expression
+	// may contain side effects. Make sure to preserve these,
+	// if necessary (#42703).
+	if call.op() == ir.ocallfunc {
+		inline.calleeEffects(&init, call.fun)
+	}
+
+	var args ir.Nodes
+	if call.op() == ir.ocallmeth {
+		base.fatalfAt(call.pos(), "OCALLMETH missed by typecheck")
+	}
+	args.append(call.args...)
+
+	// Create assignment to declare and initialize inlvars.
+	val as2 = ir.newAssignListStmt(call.pos(), ir.oas2, ir.toNodes(inlvars), args)
+	as2.def = true
+	var as2init ir.Nodes
+	for name in inlvars {
+		if ir.isBlank(name) {
+			continue
+		}
+		// TODO(mdempsky): Use inlined position of name.Pos() instead?
+		as2init.append(ir.newDecl(call.pos(), ir.odcl, name))
+		name.defn = as2
+	}
+	as2.setInit(as2init)
+	init.append(typecheck.stmt(as2))
+
+	if !r.delayResults {
+		// If not delaying retvars, declare and zero initialize the
+		// result variables now.
+		for name in retvars {
+			// TODO(mdempsky): Use inlined position of name.Pos() instead?
+			init.append(ir.newDecl(call.pos(), ir.odcl, name))
+			val ras = ir.newAssignStmt(call.pos(), name, nil)
+			init.append(typecheck.stmt(ras))
+		}
+	}
+
+	// Add an inline mark just before the inlined body.
+	// This mark is inline in the code so that it's a reasonable spot
+	// to put a breakpoint. Not sure if that's really necessary or not
+	// (in which case it could go at the end of the function instead).
+	// Note issue 28603.
+	init.append(ir.newInlineMarkStmt(call.pos().withIsStmt(), i64(r.inlTreeIndex)))
+
+	ir.withFunc(r.curfn, fn() {
+		if !r.syntheticBody(call.pos()) {
+			assert(r.bool()) // have body
+
+			r.curfn.body = r.stmts()
+			r.curfn.endlineno = r.pos()
+		}
+
+		// TODO(mdempsky): This shouldn't be necessary. Inlining might
+		// read in new function/method declarations, which could
+		// potentially be recursively inlined themselves; but we shouldn't
+		// need to read in the non-inlined bodies for the declarations
+		// themselves. But currently it's an easy fix to #50552.
+		readBodies(typecheck.target, true, profile)
+
+		// Replace any "return" statements within the function body.
+		var edit fn(ir.Node) ir.Node
+		edit = fn(n ir.Node) ir.Node {
+	var n_ = n
+			if val ret, ok = n_.(*ir.ReturnStmt); ok {
+				n_ = typecheck.stmt(r.inlReturn(ret, retvars))
+			}
+			ir.editChildren(n_, edit)
+			return n_
+		}
+		edit(r.curfn)
+	})
+
+	val body = r.curfn.body
+
+	// Reparent any declarations into the caller function.
+	for name in r.curfn.dcl {
+		name.curfn = callerfn
+
+		if name.class != ir.pauto {
+			name.setPos(r.inlPos(name.pos()))
+			name.setInlFormal(true)
+			name.class = ir.pauto
+		} else {
+			name.setInlLocal(true)
+		}
+	}
+	callerfn.dcl = append(callerfn.dcl, r.curfn.dcl...)
+
+	body.append(ir.newLabelStmt(call.pos(), r.retlabel))
+
+	val res = ir.newInlinedCallExpr(call.pos(), body, ir.toNodes(retvars))
+	res.setInit(init)
+	res.setType(call.Type())
+	res.setTypecheck(1)
+	res.reshape = call.reshape
+
+	// Inlining shouldn't add any functions to todoBodies.
+	assert(len(todoBodies) == 0)
+
+	return res
+}
+
+// expandInline reads in an extra copy of IR to populate
+// fn.Inl.Dcl.
+fn expandInline(fn_ *ir.Func, pri PkgReaderIndex) {
+	// TODO(mdempsky): Remove this function. It's currently needed by
+	// dwarfgen/dwarf.go:preInliningDcls, which requires fn.Inl.Dcl to
+	// create abstract function DIEs. But we should be able to provide it
+	// with the same information some other way.
+
+	val fndcls = len(fn_.dcl)
+	val topdcls = len(typecheck.target.funcs)
+
+	val tmpfn = ir.newFunc(fn_.pos(), fn_.nname.pos(), fn_.sym(), fn_.Type())
+	tmpfn.closureVars = fn_.closureVars
+
+	{
+		val r = pri.asReader(pkgbits.sectionBody, pkgbits.syncFuncBody)
+
+		// Don't change parameter's Sym/Nname fields.
+		r.funarghack = true
+
+		r.funcBody(tmpfn)
+	}
+
+	// Move tmpfn's params to fn.Inl.Dcl, and reparent under fn.
+	for name in tmpfn.dcl {
+		name.curfn = fn_
+	}
+	fn_.inl.dcl = tmpfn.dcl
+	fn_.inl.haveDcl = true
+
+	// Double check that we didn't change fn.Dcl by accident.
+	assert(fndcls == len(fn_.dcl))
+
+	// typecheck.Stmts may have added function literals to
+	// typecheck.Target.Decls. Remove them again so we don't risk trying
+	// to compile them multiple times.
+	typecheck.target.funcs = typecheck.target.funcs[:topdcls]
+}
+
+// @@@ Method wrappers
+//
+// Here we handle constructing "method wrappers," alternative entry
+// points that adapt methods to different calling conventions. Given a
+// user-declared method "func (T) M(i int) bool { ... }", there are a
+// few wrappers we may need to construct:
+//
+//	- Implicit dereferencing. Methods declared with a value receiver T
+//	  are also included in the method set of the pointer type *T, so
+//	  we need to construct a wrapper like "func (recv *T) M(i int)
+//	  bool { return (*recv).M(i) }".
+//
+//	- Promoted methods. If struct type U contains an embedded field of
+//	  type T or *T, we need to construct a wrapper like "func (recv U)
+//	  M(i int) bool { return recv.T.M(i) }".
+//
+//	- Method values. If x is an expression of type T, then "x.M" is
+//	  roughly "tmp := x; func(i int) bool { return tmp.M(i) }".
+//
+// At call sites, we always prefer to call the user-declared method
+// directly, if known, so wrappers are only needed for indirect calls
+// (for example, interface method calls that can't be devirtualized).
+// Consequently, we can save some compile time by skipping
+// construction of wrappers that are never needed.
+//
+// Alternatively, because the linker doesn't care which compilation
+// unit constructed a particular wrapper, we can instead construct
+// them as needed. However, if a wrapper is needed in multiple
+// downstream packages, we may end up needing to compile it multiple
+// times, costing us more compile time and object file size. (We mark
+// the wrappers as DUPOK, so the linker doesn't complain about the
+// duplicate symbols.)
+//
+// The current heuristics we use to balance these trade offs are:
+//
+//	- For a (non-parameterized) defined type T, we construct wrappers
+//	  for *T and any promoted methods on T (and *T) in the same
+//	  compilation unit as the type declaration.
+//
+//	- For a parameterized defined type, we construct wrappers in the
+//	  compilation units in which the type is instantiated. We
+//	  similarly handle wrappers for anonymous types with methods and
+//	  compilation units where their type literals appear in source.
+//
+//	- Method value expressions are relatively uncommon, so we
+//	  construct their wrappers in the compilation units that they
+//	  appear in.
+//
+// Finally, as an opportunistic compile-time optimization, if we know
+// a wrapper was constructed in any imported package's compilation
+// unit, then we skip constructing a duplicate one. However, currently
+// this is only done on a best-effort basis.
+
+// needWrapperTypes lists types for which we may need to generate
+// method wrappers.
+var needWrapperTypes []*types.Type
+
+// haveWrapperTypes lists types for which we know we already have
+// method wrappers, because we found the type in an imported package.
+var haveWrapperTypes []*types.Type
+
+// needMethodValueWrappers lists methods for which we may need to
+// generate method value wrappers.
+var needMethodValueWrappers []MethodValueWrapper
+
+// haveMethodValueWrappers lists methods for which we know we already
+// have method value wrappers, because we found it in an imported
+// package.
+var haveMethodValueWrappers []MethodValueWrapper
+
+struct MethodValueWrapper {
+	rcvr   *types.Type
+	method *types.Field
+}
+
+// MakeWrappers constructs all wrapper methods needed for the target
+// compilation unit.
+pub fn makeWrappers(target *ir.Package) {
+	// always generate a wrapper for error.Error (#29304)
+	needWrapperTypes = append(needWrapperTypes, types.errorType)
+
+	val seen = make(map<string, *types.Type>)
+
+	for typ in haveWrapperTypes {
+		wrapType(typ, target, seen, false)
+	}
+	haveWrapperTypes = nil
+
+	for typ in needWrapperTypes {
+		wrapType(typ, target, seen, true)
+	}
+	needWrapperTypes = nil
+
+	for wrapper in haveMethodValueWrappers {
+		wrapMethodValue(wrapper.rcvr, wrapper.method, target, false)
+	}
+	haveMethodValueWrappers = nil
+
+	for wrapper in needMethodValueWrappers {
+		wrapMethodValue(wrapper.rcvr, wrapper.method, target, true)
+	}
+	needMethodValueWrappers = nil
+}
+
+fn wrapType(typ *types.Type, target *ir.Package, seen map<string, *types.Type>, needed bool) {
+	val key = typ.linkString()
+	if val prev = seen[key]; prev != nil {
+		if !types.identical(typ, prev) {
+			base.fatalf("collision: types %v and %v have link string %q", typ, prev, key)
+		}
+		return
+	}
+	seen[key] = typ
+
+	if !needed {
+		// Only called to add to 'seen'.
+		return
+	}
+
+	if !typ.isInterface() {
+		typecheck.calcMethods(typ)
+	}
+	for meth in typ.allMethods() {
+		if meth.sym.isBlank() || !meth.isMethod() {
+			base.fatalfAt(meth.pos, "invalid method: %v", meth)
+		}
+
+		methodWrapper(0, typ, meth, target)
+
+		// For non-interface types, we also want *T wrappers.
+		if !typ.isInterface() {
+			methodWrapper(1, typ, meth, target)
+
+			// For not-in-heap types, *T is a scalar, not pointer shaped,
+			// so the interface wrappers use **T.
+			if typ.notInHeap() {
+				methodWrapper(2, typ, meth, target)
+			}
+		}
+	}
+}
+
+fn methodWrapper(derefs int, tbase *types.Type, method *types.Field, target *ir.Package) {
+	var wrapper = tbase
+	for var i = 0; i < derefs; i++ {
+		wrapper = types.newPtr(wrapper)
+	}
+
+	val sym = ir.methodSym(wrapper, method.sym)
+	base.assertf(!sym.siggen(), "already generated wrapper %v", sym)
+	sym.setSiggen(true)
+
+	val wrappee = method.Type.recv().Type
+	if types.identical(wrapper, wrappee) ||
+		!types.isMethodApplicable(wrapper, method) ||
+		!reflectdata.needEmit(tbase) {
+		return
+	}
+
+	// TODO(mdempsky): Use method.Pos instead?
+	val pos = base.autogeneratedPos
+
+	val fn_ = newWrapperFunc(pos, sym, wrapper, method)
+
+	var recv ir.Node = fn_.nname.Type().recv().nname.(*ir.Name)
+
+	// For simple *T wrappers around T methods, panicwrap produces a
+	// nicer panic message.
+	if wrapper.isPtr() && types.identical(wrapper.elem(), wrappee) {
+		val cond = ir.newBinaryExpr(pos, ir.oeq, recv, types.builtinPkg.lookup("nil").def.(ir.Node))
+		val then = []ir.Node([ir.newCallExpr(pos, ir.ocall, typecheck.lookupRuntime("panicwrap"), nil)])
+		fn_.body.append(ir.newIfStmt(pos, cond, then, nil))
+	}
+
+	// typecheck will add one implicit deref, if necessary,
+	// but not-in-heap types require more for their **T wrappers.
+	for var i = 1; i < derefs; i++ {
+		recv = implicit(ir.newStarExpr(pos, recv))
+	}
+
+	addTailCall(pos, fn_, recv, method)
+
+	finishWrapperFunc(fn_, target)
+}
+
+fn wrapMethodValue(recvType *types.Type, method *types.Field, target *ir.Package, needed bool) {
+	val sym = ir.methodSymSuffix(recvType, method.sym, "-fm")
+	if sym.uniq() {
+		return
+	}
+	sym.setUniq(true)
+
+	// TODO(mdempsky): Use method.Pos instead?
+	val pos = base.autogeneratedPos
+
+	val fn_ = newWrapperFunc(pos, sym, nil, method)
+	sym.def = fn_.nname
+
+	// Declare and initialize variable holding receiver.
+	val recv = ir.newHiddenParam(pos, fn_, typecheck.lookup(".this"), recvType)
+
+	if !needed {
+		return
+	}
+
+	addTailCall(pos, fn_, recv, method)
+
+	finishWrapperFunc(fn_, target)
+}
+
+fn newWrapperFunc(pos src.XPos, sym *types.Sym, wrapper *types.Type, method *types.Field) *ir.Func {
+	val sig = newWrapperType(wrapper, method)
+	val fn_ = ir.newFunc(pos, pos, sym, sig)
+	fn_.declareParams(true)
+	fn_.setDupok(true) // TODO(mdempsky): Leave unset for local, non-generic wrappers?
+
+	return fn_
+}
+
+fn finishWrapperFunc(fn_ *ir.Func, target *ir.Package) {
+	ir.withFunc(fn_, fn() {
+		typecheck.stmts(fn_.body)
+	})
+
+	// We generate wrappers after the global inlining pass,
+	// so we're responsible for applying inlining ourselves here.
+	// TODO(prattmic): plumb PGO.
+	interleaved.devirtualizeAndInlineFunc(fn_, nil)
+
+	// The body of wrapper function after inlining may reveal new ir.OMETHVALUE node,
+	// we don't know whether wrapper function has been generated for it or not, so
+	// generate one immediately here.
+	//
+	// Further, after CL 492017, function that construct closures is allowed to be inlined,
+	// even though the closure itself can't be inline. So we also need to visit body of any
+	// closure that we see when visiting body of the wrapper function.
+	ir.visitFuncAndClosures(fn_, fn(n ir.Node) {
+		if val n, ok = n.(*ir.SelectorExpr); ok && n.op() == ir.omethvalue {
+			wrapMethodValue(n.x.Type(), n.selection, target, true)
+		}
+	})
+
+	fn_.nname.defn = fn_
+	target.funcs = append(target.funcs, fn_)
+}
+
+// newWrapperType returns a copy of the given signature type, but with
+// the receiver parameter type substituted with recvType.
+// If recvType is nil, newWrapperType returns a signature
+// without a receiver parameter.
+fn newWrapperType(recvType *types.Type, method *types.Field) *types.Type {
+	val clone_ = fn(params []*types.Field) []*types.Field {
+		val res = make([]*types.Field, len(params))
+		for i, param in params {
+			res[i] = types.newField(param.pos, param.sym, param.Type)
+			res[i].setIsDDD(param.isDDD())
+		}
+		return res
+	}
+
+	val sig = method.Type
+
+	var recv *types.Field
+	if recvType != nil {
+		recv = types.newField(sig.recv().pos, sig.recv().sym, recvType)
+	}
+	val params = clone_(sig.params())
+	val results = clone_(sig.results())
+
+	return types.newSignature(recv, params, results)
+}
+
+fn addTailCall(pos src.XPos, fn_ *ir.Func, recv ir.Node, method *types.Field) {
+	val sig = fn_.nname.Type()
+	val args = make([]ir.Node, sig.numParams())
+	for i, param in sig.params() {
+		args[i] = param.nname.(*ir.Name)
+	}
+
+	val dot = typecheck.xDotMethod(pos, recv, method.sym, true)
+	val call = typecheck.call(pos, dot, args, method.Type.isVariadic()).(*ir.CallExpr)
+
+	if recv.Type() != nil && recv.Type().isPtr() && method.Type.recv().Type.isPtr() &&
+		method.embedded != 0 &&
+		(types.isInterfaceMethod(method.Type) && base.ctxt.arch.name != "wasm" ||
+			!types.isInterfaceMethod(method.Type) && !unifiedHaveInlineBody(ir.methodExprName(dot).Func)) &&
+		// TODO: implement wasm indirect tail calls
+		// TODO: do we need the ppc64le/dynlink restriction for interface tail calls?
+		!((base.ctxt.arch.name == "ppc64le" || base.ctxt.arch.name == "ppc64") && base.ctxt.flag_dynlink) {
+		if base.debug.tailCall != 0 {
+			base.warnfAt(fn_.nname.Type().recv().Type.elem().pos(), "tail call emitted for the method %v wrapper", method.nname)
+		}
+		// Prefer OTAILCALL to reduce code size (except the case when the called method can be inlined).
+		fn_.body.append(ir.newTailCallStmt(pos, call))
+		return
+	}
+
+	fn_.setWrapper(true)
+
+	if method.Type.numResults() == 0 {
+		fn_.body.append(call)
+		return
+	}
+
+	val ret = ir.newReturnStmt(pos, nil)
+	ret.results = []ir.Node([call])
+	fn_.body.append(ret)
+}
+
+fn setBasePos(pos src.XPos) {
+	// Set the position for any error messages we might print (e.g. too large types).
+	base.pos = pos
+}
+
+// dictParamName is the name of the synthetic dictionary parameter
+// added to shaped functions.
+//
+// N.B., this variable name is known to Delve:
+// https://github.com/go-delve/delve/blob/cb91509630529e6055be845688fd21eb89ae8714/pkg/proc/eval.go#L28
+const dictParamName = typecheck.localDictName
+
+// shapeSig returns a copy of fn's signature, except adding a
+// dictionary parameter and promoting the receiver parameter (if any)
+// to a normal parameter.
+//
+// The parameter types.Fields are all copied too, so their Nname
+// fields can be initialized for use by the shape function.
+//
+// All signatures returned by shapeSig are marked as shaped.
+fn shapeSig(fn_ *ir.Func, dict *ReaderDict) *types.Type {
+	val sig = fn_.nname.Type()
+	val oldRecv = sig.recv()
+
+	var recv *types.Field
+	if oldRecv != nil {
+		recv = types.newField(oldRecv.pos, oldRecv.sym, oldRecv.Type)
+	}
+
+	val params = make([]*types.Field, 1+sig.numParams())
+	params[0] = types.newField(fn_.pos(), fn_.sym().pkg.lookup(dictParamName), types.newPtr(dict.varType()))
+	for i, param in sig.params() {
+		val d = types.newField(param.pos, param.sym, param.Type)
+		d.setIsDDD(param.isDDD())
+		params[1+i] = d
+	}
+
+	val results = make([]*types.Field, sig.numResults())
+	for i, result in sig.results() {
+		results[i] = types.newField(result.pos, result.sym, result.Type)
+	}
+
+	val typ = types.newSignature(recv, params, results)
+	typ.setHasShape(true)
+	return typ
+}
+
+// transmute returns the Gloss expression transmute(typ) x: the bits of x
+// reinterpreted as a value of type typ, *(*typ)(unsafe.Pointer(&tmp))
+// where tmp holds x. The type checker ensured that typ and x's type have
+// the same size and contain no pointers.
+fn transmute_(r *Reader, pos src.XPos, typ *types.Type, x ir.Node) ir.Node {
+	var init ir.Nodes
+	val tmp = r.tempCopy(pos, x, &init)
+	val addr = typecheck.nodAddrAt(pos, tmp)
+	val up = typecheck.expr(ir.newConvExpr(pos, ir.oconv, types.types[types.tunsafeptr], addr))
+	val ptr = typecheck.expr(ir.newConvExpr(pos, ir.oconv, types.newPtr(typ), up))
+	return ir.initExpr(init, typecheck.expr(ir.newStarExpr(pos, ptr)))
+}
+
+// packTuple returns the results of the multi-valued call packed into a
+// value of the Gloss tuple type typ: tmp0, tmp1, ... := call, followed by
+// the struct literal typ{tmp0, tmp1, ...}.
+fn packTuple(r *Reader, pos src.XPos, typ *types.Type, call ir.Node) ir.Node {
+	val as = ir.newAssignListStmt(pos, ir.oas2, nil, []ir.Node([call]))
+	as.def = true
+	val elems = make([]ir.Node, typ.numFields())
+	for i, _ in elems {
+		val f = typ.field(i)
+		val tmp = r.temp(pos, f.Type)
+		tmp.defn = as
+		as.ptrInit().append(ir.newDecl(pos, ir.odcl, tmp))
+		as.lhs.append(tmp)
+		elems[i] = ir.newStructKeyExpr(pos, f, tmp)
+	}
+	val lit = typecheck.expr(ir.newCompLitExpr(pos, ir.ocomplit, typ, elems))
+	return ir.initExpr([]ir.Node([typecheck.stmt(as)]), lit)
+}

@@ -1,0 +1,347 @@
+// Copyright 2018 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package modload
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"runtime"
+	"strings"
+
+	"cmd/glossc/backend/gocmd/base"
+	"cmd/glossc/backend/gocmd/cfg"
+	"cmd/glossc/backend/gocmd/gover"
+	"cmd/glossc/backend/gocmd/modfetch/codehost"
+	"cmd/glossc/backend/gocmd/modinfo"
+	"cmd/glossc/backend/gocmd/search"
+	"cmd/glossc/internal/par"
+	"cmd/glossc/internal/pkgpattern"
+
+	"golang.org/x/mod/module"
+)
+
+pub type ListMode int
+
+pub const (
+	listU ListMode = 1
+	listRetracted ListMode = 2
+	listDeprecated ListMode = 4
+	listVersions ListMode = 8
+	listRetractedVersions ListMode = 16
+)
+
+// ListModules returns a description of the modules matching args, if known,
+// along with any error preventing additional matches from being identified.
+//
+// The returned slice can be nonempty even if the error is non-nil.
+pub fn listModules(ld *Loader, ctx context.Context, args []string, mode ListMode, reuseFile string) ([]*modinfo.ModulePublic, error) {
+	var reuse map<module.Version, *modinfo.ModulePublic>
+	if reuseFile != "" {
+		val data, err = os.readFile(reuseFile).get()
+		if err != nil {
+			return nil, err
+		}
+		val dec = json.newDecoder(bytes.newReader(data))
+		reuse = make(map<module.Version, *modinfo.ModulePublic>)
+		for {
+			var m modinfo.ModulePublic
+			if val err = dec.decode(&m); err != nil {
+				if err == io.eof {
+					break
+				}
+				return nil, fmt.errorf("parsing %s: %v", reuseFile, err)
+			}
+			if m.origin == nil {
+				continue
+			}
+			m.reuse = true
+			reuse[module.Version(path: m.path, version: m.version)] = &m
+			if m.query != "" {
+				reuse[module.Version(path: m.path, version: m.query)] = &m
+			}
+		}
+	}
+
+	var rs, mods, err = listModules_(ld, ctx, loadModFile(ld, ctx), args, mode, reuse)
+
+	struct Token {}
+	val sem = make(chan Token, runtime.gomaxprocs(0))
+	if mode != 0 {
+		for m in mods {
+			if m.reuse {
+				continue
+			}
+			val add = fn(m *modinfo.ModulePublic) {
+				sem <- Token()
+				go fn() {
+					if mode&listU != 0 {
+						addUpdate(ld, ctx, m)
+					}
+					if mode&listVersions != 0 {
+						addVersions(ld, ctx, m, mode&listRetractedVersions != 0)
+					}
+					if mode&listRetracted != 0 {
+						addRetraction(ld, ctx, m)
+					}
+					if mode&listDeprecated != 0 {
+						addDeprecation(ld, ctx, m)
+					}
+					<-sem
+				}()
+			}
+
+			add(m)
+			if m.replace != nil {
+				add(m.replace)
+			}
+		}
+	}
+	// Fill semaphore channel to wait for all tasks to finish.
+	for var n = cap(sem); n > 0; n-- {
+		sem <- Token()
+	}
+
+	if err == nil {
+		ld.requirements = rs
+		// TODO(#61605): The extra ListU clause fixes a problem with Go 1.21rc3
+		// where "go mod tidy" and "go list -m -u all" fight over whether the go.sum
+		// should be considered up-to-date. The fix for now is to always treat the
+		// go.sum as up-to-date during list -m -u. Probably the right fix is more targeted,
+		// but in general list -u is looking up other checksums in the checksum database
+		// that won't be necessary later, so it makes sense not to write the go.sum back out.
+		if !explicitWriteGoMod && mode&listU == 0 {
+			err = commitRequirements(ld, ctx, WriteOpts())
+		}
+	}
+	return mods, err
+}
+
+fn listModules_(ld *Loader, ctx context.Context, rs *Requirements, args []string, mode ListMode, reuse map<module.Version, *modinfo.ModulePublic>) (_ *Requirements, mods []*modinfo.ModulePublic, mgErr error) {
+	var rs_ = rs
+	if len(args) == 0 {
+		var ms []*modinfo.ModulePublic
+		for m in ld.mainModules.versions() {
+			if gover.isToolchain(m.path) {
+				continue
+			}
+			ms = append(ms, moduleInfo_(ld, ctx, rs_, m, mode, reuse))
+		}
+		return rs_, ms, nil
+	}
+
+	var needFullGraph = false
+	for arg in args {
+		if strings.contains(arg, `\`) {
+			base.fatalf("go: module paths never use backslash")
+		}
+		if search.isRelativePath(arg) {
+			base.fatalf("go: cannot use relative path %s to specify module", arg)
+		}
+		if arg == "all" || strings.contains(arg, "...") {
+			needFullGraph = true
+			if !ld.hasModRoot() {
+				base.fatalf("go: cannot match %q: %v", arg, newNoMainModulesError(ld))
+			}
+			continue
+		}
+		val path, vers, found, err = parsePathVersion(arg)
+		if err != nil {
+			base.fatalf("go: %v", err)
+		}
+		if found {
+			if vers == "upgrade" || vers == "patch" {
+				if val _, ok = rs_.rootSelected(ld, path); !ok || rs_.pruning == unpruned {
+					needFullGraph = true
+					if !ld.hasModRoot() {
+						base.fatalf("go: cannot match %q: %v", arg, newNoMainModulesError(ld))
+					}
+				}
+			}
+			continue
+		}
+		if val _, ok = rs_.rootSelected(ld, arg); !ok || rs_.pruning == unpruned {
+			needFullGraph = true
+			if mode&listVersions == 0 && !ld.hasModRoot() {
+				base.fatalf("go: cannot match %q without -versions or an explicit version: %v", arg, newNoMainModulesError(ld))
+			}
+		}
+	}
+
+	var mg *ModuleGraph
+	if needFullGraph {
+		rs_, mg, mgErr = expandGraph(ld, ctx, rs_)
+	}
+
+	val matchedModule = map<module.Version, bool>({})
+	for arg in args {
+		val path, vers, found, err = parsePathVersion(arg)
+		if err != nil {
+			base.fatalf("go: %v", err)
+		}
+		if found {
+			var current string
+			if mg == nil {
+				current, _ = rs_.rootSelected(ld, path)
+			} else {
+				current = mg.selected(path)
+			}
+			if current == "none" && mgErr != nil {
+				if vers == "upgrade" || vers == "patch" {
+					// The module graph is incomplete, so we don't know what version we're
+					// actually upgrading from.
+					// mgErr is already set, so just skip this module.
+					continue
+				}
+			}
+
+			var allowed = ld.checkAllowed
+			if isRevisionQuery(path, vers) || mode&listRetracted != 0 {
+				// Allow excluded and retracted versions if the user asked for a
+				// specific revision or used 'go list -retracted'.
+				allowed = nil
+			}
+			val info, err = queryReuse(ld, ctx, path, vers, current, allowed, reuse)
+			if err != nil {
+				var origin *codehost.Origin
+				if info != nil {
+					origin = info.origin
+				}
+				mods = append(mods, &modinfo.ModulePublic(
+					path:    path,
+					version: vers,
+					error:   modinfoError(path, vers, err),
+					origin:  origin,
+				))
+				continue
+			}
+
+			// Indicate that m was resolved from outside of rs by passing a nil
+			// *Requirements instead.
+			var noRS *Requirements
+
+			val mod = moduleInfo_(ld, ctx, noRS, module.Version(path: path, version: info.version), mode, reuse)
+			if vers != mod.version {
+				mod.query = vers
+			}
+			mod.origin = info.origin
+			mods = append(mods, mod)
+			continue
+		}
+
+		// Module path or pattern.
+		var match fn(string) bool
+		if arg == "all" {
+			match = fn(p string) bool { return !gover.isToolchain(p) }
+		} else if strings.contains(arg, "...") {
+			val mp = pkgpattern.matchPattern(arg)
+			match = fn(p string) bool { return mp(p) && !gover.isToolchain(p) }
+		} else {
+			var v string
+			if mg == nil {
+				var ok bool
+				v, ok = rs_.rootSelected(ld, arg)
+				if !ok {
+					// We checked rootSelected(arg) in the earlier args loop, so if there
+					// is no such root we should have loaded a non-nil mg.
+					panic(fmt.sprintf("internal error: root requirement expected but not found for %v", arg))
+				}
+			} else {
+				v = mg.selected(arg)
+			}
+			if v == "none" && mgErr != nil {
+				// mgErr is already set, so just skip this module.
+				continue
+			}
+			if v != "none" {
+				mods = append(mods, moduleInfo_(ld, ctx, rs_, module.Version(path: arg, version: v), mode, reuse))
+			} else if cfg.buildMod == "vendor" {
+				// In vendor mode, we can't determine whether a missing module is “a
+				// known dependency” because the module graph is incomplete.
+				// Give a more explicit error message.
+				mods = append(mods, &modinfo.ModulePublic(
+					path:  arg,
+					error: modinfoError(arg, "", errors.new("can't resolve module using the vendor directory\n\t(Use -mod=mod or -mod=readonly to bypass.)")),
+				))
+			} else if mode&listVersions != 0 {
+				// Don't make the user provide an explicit '@latest' when they're
+				// explicitly asking what the available versions are. Instead, return a
+				// module with version "none", to which we can add the requested list.
+				mods = append(mods, &modinfo.ModulePublic(path: arg))
+			} else {
+				mods = append(mods, &modinfo.ModulePublic(
+					path:  arg,
+					error: modinfoError(arg, "", errors.new("not a known dependency")),
+				))
+			}
+			continue
+		}
+
+		var matches []module.Version
+		for m in mg.buildList() {
+			if match(m.path) {
+				if !matchedModule[m] {
+					matchedModule[m] = true
+					matches = append(matches, m)
+				}
+			}
+		}
+
+		if len(matches) == 0 {
+			fmt.fprintf(os.stderr, "warning: pattern %q matched no module dependencies\n", arg)
+		}
+
+		val q = par.newQueue(runtime.gomaxprocs(0))
+		val fetchedMods = make([]*modinfo.ModulePublic, len(matches))
+		for i, m in matches {
+			q.add(fn() {
+				fetchedMods[i] = moduleInfo_(ld, ctx, rs_, m, mode, reuse)
+			})
+		}
+		<-q.idle()
+		mods = append(mods, fetchedMods...)
+	}
+
+	return rs_, mods, mgErr
+}
+
+// modinfoError wraps an error to create an error message in
+// modinfo.ModuleError with minimal redundancy.
+fn modinfoError(path, vers string, err error) *modinfo.ModuleError {
+	var err_ = err
+	if val _, ok = errorsAsType<*NoMatchingVersionError>(err_); ok {
+		// NoMatchingVersionError contains the query, so we don't mention the
+		// query again in ModuleError.
+		err_ = &module.ModuleError(path: path, err: err_)
+	} else if val _, ok = errorsAsType<*module.ModuleError>(err_); !ok {
+		// If the error does not contain path and version, wrap it in a
+		// module.ModuleError.
+		err_ = &module.ModuleError(path: path, version: vers, err: err_)
+	}
+
+	return &modinfo.ModuleError(err: err_.Error())
+}
+
+// ParsePathVersion parses arg expecting arg to be path@version. If there is no
+// '@' in arg, found is false, vers is "", and path is arg. This mirrors the
+// typical usage of strings.Cut. ParsePathVersion is meant to be a general
+// replacement for strings.Cut in module version parsing. If the version is
+// invalid, an error is returned. The version is considered invalid if it is
+// prefixed with '-' or '/', which can cause security problems when constructing
+// commands to execute that use the version.
+pub fn parsePathVersion(arg string) (path, vers string, found bool, err error) {
+	path, vers, found = stringsCut(arg, "@")
+	if !found {
+		return arg, "", false, nil
+	}
+	if len(vers) > 0 && (vers[0] == '-' || vers[0] == '/') {
+		return "", "", false, fmt.errorf("invalid module version %q", vers)
+	}
+	return path, vers, true, nil
+}

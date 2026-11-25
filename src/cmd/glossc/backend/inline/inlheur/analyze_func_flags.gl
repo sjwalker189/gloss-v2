@@ -1,0 +1,366 @@
+// Copyright 2023 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package inlheur
+
+import "strconv"
+
+import (
+	"cmd/glossc/backend/base"
+	"cmd/glossc/backend/ir"
+	"cmd/glossc/backend/types"
+	"fmt"
+	"os"
+)
+
+// funcFlagsAnalyzer computes the "Flags" value for the FuncProps
+// object we're computing. The main item of interest here is "nstate",
+// which stores the disposition of a given ir Node with respect to the
+// flags/properties we're trying to compute.
+struct FuncFlagsAnalyzer {
+	fn_     *ir.Func
+	nstate map<ir.Node, Pstate>
+	noInfo bool // set if we see something inscrutable/un-analyzable
+
+	// setResults transfers func flag results to 'funcProps'.
+	mut fn setResults(funcProps *FuncProps) {
+		var rv FuncPropBits
+		if !self.noInfo && self.stateForList(self.fn_.body) == psCallsPanic {
+			rv = funcPropNeverReturns
+		}
+		// This is slightly hacky and not at all required, but include a
+		// special case for main.main, which often ends in a call to
+		// os.Exit. People who write code like this (very common I
+		// imagine)
+		//
+		//   func main() {
+		//     rc = perform()
+		//     ...
+		//     foo()
+		//     os.Exit(rc)
+		//   }
+		//
+		// will be constantly surprised when foo() is inlined in many
+		// other spots in the program but not in main().
+		if isMainMain(self.fn_) {
+			rv &^= funcPropNeverReturns
+		}
+		funcProps.flags = rv
+	}
+
+	mut fn getState(n ir.Node) Pstate {
+		return self.nstate[n]
+	}
+
+	mut fn setState(n ir.Node, st Pstate) {
+		if st != psNoInfo {
+			self.nstate[n] = st
+		}
+	}
+
+	mut fn updateState(n ir.Node, st Pstate) {
+		if st == psNoInfo {
+			delete(self.nstate, n)
+		} else {
+			self.nstate[n] = st
+		}
+	}
+
+	mut fn panicPathTable() map<ir.Node, Pstate> {
+		return self.nstate
+	}
+
+	// stateForList walks through a list of statements and computes the
+	// state/disposition for the entire list as a whole, as well
+	// as updating disposition of intermediate nodes.
+	mut fn stateForList(list ir.Nodes) Pstate {
+		var st = psTop
+		// Walk the list backwards so that we can update the state for
+		// earlier list elements based on what we find out about their
+		// successors. Example:
+		//
+		//        if ... {
+		//  L10:    foo()
+		//  L11:    <stmt>
+		//  L12:    panic(...)
+		//        }
+		//
+		// After combining the dispositions for line 11 and 12, we want to
+		// update the state for the call at line 10 based on that combined
+		// disposition (if L11 has no path to "return", then the call at
+		// line 10 will be on a panic path).
+		for var i = len(list) - 1; i >= 0; i-- {
+			val n = list[i]
+			val psi = self.getState(n)
+			if debugTrace&debugTraceFuncFlags != 0 {
+				fmt.fprintf(os.stderr, "=-= %v: stateForList n=%s ps=%s\n",
+					ir.line(n), n.op().string(), psi.string())
+			}
+			st = blockCombine(psi, st)
+			self.updateState(n, st)
+		}
+		if st == psTop {
+			st = psNoInfo
+		}
+		return st
+	}
+
+	// pessimize is called to record the fact that we saw something in the
+	// function that renders it entirely impossible to analyze.
+	mut fn pessimize() {
+		self.noInfo = true
+	}
+
+	// nodeVisitPost helps implement the propAnalyzer interface; when
+	// called on a given node, it decides the disposition of that node
+	// based on the state(s) of the node's children.
+	mut fn nodeVisitPost(n ir.Node) {
+		if debugTrace&debugTraceFuncFlags != 0 {
+			fmt.fprintf(os.stderr, "=+= nodevis %v %s should=%v\n",
+				ir.line(n), n.op().string(), shouldVisit(n))
+		}
+		if !shouldVisit(n) {
+			return
+		}
+		var st Pstate
+		switch n.op() {
+		case ir.ocallfunc:
+			if isExitCall(n) {
+				st = psCallsPanic
+			}
+		case ir.opanic:
+			st = psCallsPanic
+		case ir.oreturn:
+			st = psMayReturn
+		case ir.obreak, ir.ocontinue:
+			// FIXME: this handling of break/continue is sub-optimal; we
+			// have them as "mayReturn" in order to help with this case:
+			//
+			//   for {
+			//     if q() { break }
+			//     panic(...)
+			//   }
+			//
+			// where the effect of the 'break' is to cause the subsequent
+			// panic to be skipped. One possible improvement would be to
+			// track whether the currently enclosing loop is a "for {" or
+			// a for/range with condition, then use mayReturn only for the
+			// former. Note also that "break X" or "continue X" is treated
+			// the same as "goto", since we don't have a good way to track
+			// the target of the branch.
+			st = psMayReturn
+			val n = n.(*ir.BranchStmt)
+			if n.label != nil {
+				self.pessimize()
+			}
+		case ir.oblock:
+			val n = n.(*ir.BlockStmt)
+			st = self.stateForList(n.list)
+		case ir.ocase:
+			if val ccst, ok = n.(*ir.CaseClause); ok {
+				st = self.stateForList(ccst.body)
+			} else if val ccst, ok = n.(*ir.CommClause); ok {
+				st = self.stateForList(ccst.body)
+			} else {
+				panic("unexpected")
+			}
+		case ir.oif:
+			val n = n.(*ir.IfStmt)
+			st = branchCombine(self.stateForList(n.body), self.stateForList(n.Else))
+		case ir.ofor:
+			// Treat for { XXX } like a block.
+			// Treat for <cond> { XXX } like an if statement with no else.
+			val n = n.(*ir.ForStmt)
+			val bst = self.stateForList(n.body)
+			if n.cond == nil {
+				st = bst
+			} else {
+				if bst == psMayReturn {
+					st = psMayReturn
+				}
+			}
+		case ir.orange:
+			// Treat for range { XXX } like an if statement with no else.
+			val n = n.(*ir.RangeStmt)
+			if self.stateForList(n.body) == psMayReturn {
+				st = psMayReturn
+			}
+		case ir.ogoto:
+			// punt if we see even one goto. if we built a control
+			// flow graph we could do more, but this is just a tree walk.
+			self.pessimize()
+		case ir.oselect:
+			// process selects for "may return" but not "always panics",
+			// the latter case seems very improbable.
+			val n = n.(*ir.SelectStmt)
+			if len(n.cases) != 0 {
+				st = psTop
+				for c in n.cases {
+					st = branchCombine(self.stateForList(c.body), st)
+				}
+			}
+		case ir.oswitch:
+			val n = n.(*ir.SwitchStmt)
+			if len(n.cases) != 0 {
+				st = psTop
+				for c in n.cases {
+					st = branchCombine(self.stateForList(c.body), st)
+				}
+			}
+
+			var st, fall = psTop, psNoInfo
+			for var i = len(n.cases) - 1; i >= 0; i-- {
+				val cas = n.cases[i]
+				var cst = self.stateForList(cas.body)
+				var endsInFallthrough = false
+				if len(cas.body) != 0 {
+					endsInFallthrough = cas.body[0].op() == ir.ofall
+				}
+				if endsInFallthrough {
+					cst = blockCombine(cst, fall)
+				}
+				st = branchCombine(st, cst)
+				fall = cst
+			}
+		case ir.ofall:
+			// Not important.
+		case ir.odclfunc, ir.orecover, ir.oas, ir.oas2, ir.oas2FUNC, ir.oasop,
+			ir.oprintln, ir.oprint, ir.olabel, ir.ocallinter, ir.odefer,
+			ir.osend, ir.orecv, ir.oselrecv2, ir.ogo, ir.oappend, ir.oas2DOTTYPE,
+			ir.oas2MAPR, ir.ogetg, ir.odelete, ir.oinlmark, ir.oas2RECV,
+			ir.omin, ir.omax, ir.omake, ir.ogetcallersp:
+			// these should all be benign/uninteresting
+		case ir.otailcall, ir.ojumptable, ir.otypesw:
+			// don't expect to see these at all.
+			base.fatalf("unexpected op %s in func %s",
+				n.op().string(), ir.funcName(self.fn_))
+		default:
+			base.fatalf("%v: unhandled op %s in func %v",
+				ir.line(n), n.op().string(), ir.funcName(self.fn_))
+		}
+		if debugTrace&debugTraceFuncFlags != 0 {
+			fmt.fprintf(os.stderr, "=-= %v: visit n=%s returns %s\n",
+				ir.line(n), n.op().string(), st.string())
+		}
+		self.setState(n, st)
+	}
+
+	mut fn nodeVisitPre(n ir.Node) {
+	}
+}
+
+// pstate keeps track of the disposition of a given node and its
+// children with respect to panic/exit calls.
+type Pstate int {
+	pub fn string() string {
+		if self < 0 || self >= Pstate(len(_pstate_index)-1) {
+			return "pstate(" + strconv.formatInt(i64(self), 10) + ")"
+		}
+		return _pstate_name[_pstate_index[self]:_pstate_index[self+1]]
+	}
+}
+
+const (
+	psNoInfo Pstate = 0 // nothing interesting about this node
+	psCallsPanic Pstate = 1               // node causes call to panic or os.Exit
+	psMayReturn Pstate = 2                // executing node may trigger a "return" stmt
+	psTop Pstate = 3                      // dataflow lattice "top" element
+)
+
+fn makeFuncFlagsAnalyzer(fn_ *ir.Func) *FuncFlagsAnalyzer {
+	return &FuncFlagsAnalyzer(
+		fn_:     fn_,
+		nstate: make(map<ir.Node, Pstate>),
+	)
+}
+
+// blockCombine merges together states as part of a linear sequence of
+// statements, where 'pred' and 'succ' are analysis results for a pair
+// of consecutive statements. Examples:
+//
+//	case 1:             case 2:
+//	    panic("foo")      if q { return x }        <-pred
+//	    return x          panic("boo")             <-succ
+//
+// In case 1, since the pred state is "always panic" it doesn't matter
+// what the succ state is, hence the state for the combination of the
+// two blocks is "always panics". In case 2, because there is a path
+// to return that avoids the panic in succ, the state for the
+// combination of the two statements is "may return".
+fn blockCombine(pred, succ Pstate) Pstate {
+	switch succ {
+	case psTop:
+		return pred
+	case psMayReturn:
+		if pred == psCallsPanic {
+			return psCallsPanic
+		}
+		return psMayReturn
+	case psNoInfo:
+		return pred
+	case psCallsPanic:
+		if pred == psMayReturn {
+			return psMayReturn
+		}
+		return psCallsPanic
+	}
+	panic("should never execute")
+}
+
+// branchCombine combines two states at a control flow branch point where
+// either p1 or p2 executes (as in an "if" statement).
+fn branchCombine(p1, p2 Pstate) Pstate {
+	if p1 == psCallsPanic && p2 == psCallsPanic {
+		return psCallsPanic
+	}
+	if p1 == psMayReturn || p2 == psMayReturn {
+		return psMayReturn
+	}
+	return psNoInfo
+}
+
+fn isMainMain(fn_ *ir.Func) bool {
+	val s = fn_.sym()
+	return (s.pkg.name == "main" && s.name == "main")
+}
+
+fn isWellKnownFunc(s *types.Sym, pkg, name string) bool {
+	return s.pkg.path == pkg && s.name == name
+}
+
+// isExitCall reports TRUE if the node itself is an unconditional
+// call to os.Exit(), a panic, or a function that does likewise.
+fn isExitCall(n ir.Node) bool {
+	if n.op() != ir.ocallfunc {
+		return false
+	}
+	val cx = n.(*ir.CallExpr)
+	val name = ir.staticCalleeName(cx.fun)
+	if name == nil {
+		return false
+	}
+	val s = name.sym()
+	if isWellKnownFunc(s, "os", "Exit") ||
+		isWellKnownFunc(s, "runtime", "throw") {
+		return true
+	}
+	if val funcProps = propsForFunc(name.Func); funcProps != nil {
+		if funcProps.flags&funcPropNeverReturns != 0 {
+			return true
+		}
+	}
+	return name.Func.neverReturns()
+}
+
+// shouldVisit reports TRUE if this is an interesting node from the
+// perspective of computing function flags. NB: due to the fact that
+// ir.CallExpr implements the Stmt interface, we wind up visiting
+// a lot of nodes that we don't really need to, but these can
+// simply be screened out as part of the visit.
+fn shouldVisit(n ir.Node) bool {
+	val _, isStmt = n.(ir.Stmt)
+	return n.op() != ir.odcl &&
+		(isStmt || n.op() == ir.ocallfunc || n.op() == ir.opanic)
+}
+

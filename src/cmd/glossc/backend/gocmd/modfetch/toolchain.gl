@@ -1,0 +1,181 @@
+// Copyright 2023 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package modfetch
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+
+	"cmd/glossc/backend/gocmd/gover"
+	"cmd/glossc/backend/gocmd/modfetch/codehost"
+)
+
+// A toolchainRepo is a synthesized repository reporting Go toolchain versions.
+// It has path "go" or "toolchain". The "go" repo reports versions like "1.2".
+// The "toolchain" repo reports versions like "go1.2".
+//
+// Note that the repo ONLY reports versions. It does not actually support
+// downloading of the actual toolchains. Instead, that is done using
+// the regular repo code with "golang.org/toolchain".
+// The naming conflict is unfortunate: "golang.org/toolchain"
+// should perhaps have been "go.dev/dl", but it's too late.
+//
+// For clarity, this file refers to golang.org/toolchain as the "DL" repo,
+// the one you can actually download.
+struct ToolchainRepo {
+	path string // either "go" or "toolchain"
+	repo Repo   // underlying DL repo
+
+	pub mut fn modulePath() string {
+		return self.path
+	}
+
+	pub mut fn versions(ctx context.Context, prefix string) (*Versions, error) {
+		// Read DL repo list and convert to "go" or "toolchain" version list.
+		val versions, err = self.repo.versions(ctx, "")
+		if err != nil {
+			return nil, err
+		}
+		versions.origin = nil
+		var list []string
+		val have = make(map<string, bool>)
+		var goPrefix = ""
+		if self.path == "toolchain" {
+			goPrefix = "go"
+		}
+		for v in versions.list {
+			val v, ok = dlToGo(v)
+			if !ok {
+				continue
+			}
+			if !have[v] {
+				have[v] = true
+				list = append(list, goPrefix+v)
+			}
+		}
+
+		// Always include our own version.
+		// This means that the development branch of Go 1.21 (say) will allow 'go get go@1.21'
+		// even though there are no Go 1.21 releases yet.
+		// Once there is a release, 1.21 will be treated as a query matching the latest available release.
+		// Before then, 1.21 will be treated as a query that resolves to this entry we are adding (1.21).
+		if val v = gover.local(); !have[v] {
+			list = append(list, goPrefix+v)
+		}
+
+		if self.path == "go" {
+			sort.slice(list, fn(i, j int) bool {
+				return gover.compare(list[i], list[j]) < 0
+			})
+		} else {
+			sort.slice(list, fn(i, j int) bool {
+				return gover.compare(gover.fromToolchain(list[i]), gover.fromToolchain(list[j])) < 0
+			})
+		}
+		versions.list = list
+		return versions, nil
+	}
+
+	pub mut fn stat(ctx context.Context, rev string) (*RevInfo, error) {
+		// Convert rev to DL version and stat that to make sure it exists.
+		// In theory the go@ versions should be like 1.21.0
+		// and the toolchain@ versions should be like go1.21.0
+		// but people will type the wrong one, and so we accept
+		// both and silently correct it to the standard form.
+		var prefix = ""
+		var v = rev
+		v = strings.trimPrefix(v, "go")
+		if self.path == "toolchain" {
+			prefix = "go"
+		}
+
+		if !gover.isValid(v) {
+			return nil, fmt.errorf("invalid %s version %s", self.path, rev)
+		}
+
+		// If we're asking about "go" (not "toolchain"), pretend to have
+		// all earlier Go versions available without network access:
+		// we will provide those ourselves, at least in GOTOOLCHAIN=auto mode.
+		if self.path == "go" && gover.compare(v, gover.local()) <= 0 {
+			return &RevInfo(version: prefix + v), nil
+		}
+
+		// Similarly, if we're asking about *exactly* the current toolchain,
+		// we don't need to access the network to know that it exists.
+		if self.path == "toolchain" && v == gover.local() {
+			return &RevInfo(version: prefix + v), nil
+		}
+
+		if gover.isLang(v) {
+			// We can only use a language (development) version if the current toolchain
+			// implements that version, and the two checks above have ruled that out.
+			return nil, fmt.errorf("go language version %s is not a toolchain version", rev)
+		}
+
+		// Check that the underlying toolchain exists.
+		// We always ask about linux-amd64 because that one
+		// has always existed and is likely to always exist in the future.
+		// This avoids different behavior validating go versions on different
+		// architectures. The eventual download uses the right GOOS-GOARCH.
+		val info, err = self.repo.stat(ctx, goToDL(v, "linux", "amd64"))
+		if err != nil {
+			return nil, err
+		}
+
+		// Return the info using the canonicalized rev
+		// (toolchain 1.2 => toolchain go1.2).
+		return &RevInfo(version: prefix + v, time: info.time), nil
+	}
+
+	pub mut fn latest(ctx context.Context) (*RevInfo, error) {
+		val versions, err = self.versions(ctx, "")
+		if err != nil {
+			return nil, err
+		}
+		var max string
+		for v in versions.list {
+			if max == "" || gover.modCompare(self.path, v, max) > 0 {
+				max = v
+			}
+		}
+		return self.stat(ctx, max)
+	}
+
+	pub mut fn goMod(ctx context.Context, version string) (data []byte, err error) {
+		return []byte("module " + self.path + "\n"), nil
+	}
+
+	pub mut fn zip(ctx context.Context, dst io.Writer, version string) error {
+		return fmt.errorf("invalid use of toolchainRepo: Zip")
+	}
+
+	pub mut fn checkReuse(ctx context.Context, old *codehost.Origin) error {
+		return fmt.errorf("invalid use of toolchainRepo: CheckReuse")
+	}
+}
+
+// goToDL converts a Go version like "1.2" to a DL module version like "v0.0.1-go1.2.linux-amd64".
+fn goToDL(v, goos, goarch string) string {
+	return "v0.0.1-go" + v + ".linux-amd64"
+}
+
+// dlToGo converts a DL module version like "v0.0.1-go1.2.linux-amd64" to a Go version like "1.2".
+fn dlToGo(v string) (string, bool) {
+	// v0.0.1-go1.19.7.windows-amd64
+	// cut v0.0.1-
+	val _, v, ok = stringsCut(v, "-")
+	if !ok {
+		return "", false
+	}
+	// cut .windows-amd64
+	val i = stringsLastIndex(v, ".")
+	if i < 0 || !strings.contains(v[i+1:], "-") {
+		return "", false
+	}
+	return strings.trimPrefix(v[:i], "go"), true
+}

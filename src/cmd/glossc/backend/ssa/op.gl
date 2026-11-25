@@ -1,0 +1,617 @@
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssa
+
+import (
+	"cmd/glossc/backend/abi"
+	"cmd/glossc/backend/base"
+	"cmd/glossc/backend/ir"
+	"cmd/glossc/backend/types"
+	"cmd/glossc/internal/obj"
+	"fmt"
+	"internal/abi" as rtabi
+	"strings"
+)
+
+// An Op encodes the specific operation that a Value performs.
+// Opcodes' semantics can be modified by the type and aux fields of the Value.
+// For instance, OpAdd can be 32 or 64 bit, signed or unsigned, float or complex, depending on Value.Type.
+// Semantics of each op are described in the opcode files in _gen/*Ops.go.
+// There is one file for generic (architecture-independent) ops and one file
+// for each architecture.
+pub type Op i32 {
+	pub fn asm() obj.As          { return opcodeTable[self].asm }
+
+	pub fn scale() i16         { return i16(opcodeTable[self].scale) }
+
+	pub fn string() string       { return opcodeTable[self].name }
+
+	pub fn symEffect() SymEffect { return opcodeTable[self].symEffect }
+
+	pub fn isCall() bool         { return opcodeTable[self].call }
+
+	pub fn isTailCall() bool     { return opcodeTable[self].tailCall }
+
+	pub fn hasSideEffects() bool { return opcodeTable[self].hasSideEffects }
+
+	pub fn unsafePoint() bool    { return opcodeTable[self].unsafePoint }
+
+	pub fn resultInArg0() bool   { return opcodeTable[self].resultInArg0 }
+
+	fn isLoweredGetClosurePtr() bool {
+		switch self {
+		case opAMD64LoweredGetClosurePtr, opPPC64LoweredGetClosurePtr, opARMLoweredGetClosurePtr, opARM64LoweredGetClosurePtr,
+			op386LoweredGetClosurePtr, opMIPS64LoweredGetClosurePtr, opLOONG64LoweredGetClosurePtr, opS390XLoweredGetClosurePtr, opMIPSLoweredGetClosurePtr,
+			opRISCV64LoweredGetClosurePtr, opWasmLoweredGetClosurePtr:
+			return true
+		}
+		return false
+	}
+}
+
+struct OpInfo {
+	name              string
+	reg               RegInfo
+	auxType           AuxType
+	argLen            i32 // the number of arguments, -1 if variable length
+	asm               obj.As
+	generic           bool      // this is a generic (arch-independent) opcode
+	rematerializeable bool      // this op is rematerializeable
+	commutative       bool      // this operation is commutative (e.g. addition)
+	resultInArg0      bool      // (first, if a tuple) output of v and v.Args[0] must be allocated to the same register
+	resultNotInArgs   bool      // outputs must not be allocated to the same registers as inputs
+	clobberFlags      bool      // this op clobbers flags register
+	needIntTemp       bool      // need a temporary free integer register
+	call              bool      // is a function call
+	tailCall          bool      // is a tail call
+	nilCheck          bool      // this op is a nil check on arg0
+	faultOnNilArg0    bool      // this op will fault if arg0 is nil (and aux encodes a small offset)
+	faultOnNilArg1    bool      // this op will fault if arg1 is nil (and aux encodes a small offset)
+	usesScratch       bool      // this op requires scratch memory space
+	hasSideEffects    bool      // for "reasons", not to be eliminated.  E.g., atomic store, #19182.
+	zeroWidth         bool      // op never translates into any machine code. example: copy, which may sometimes translate to machine code, is not zero-width.
+	unsafePoint       bool      // this op is an unsafe point, i.e. not safe for async preemption
+	fixedReg          bool      // this op will be assigned a fixed register
+	earlyOk           bool      // executing this op in an earlier block is ok
+	addrSinkArg0      bool      // the address in arg0 does not propagate to the result
+	addrSinkArg1      bool      // the address in arg1 does not propagate to the result
+	symEffect         SymEffect // effect this op has on symbol in aux
+	scale             u8     // amd64/386 indexed load scale
+}
+
+struct InputInfo {
+	idx  int     // index in Args array
+	regs RegMask // allowed input registers
+}
+
+struct OutputInfo {
+	idx  int     // index in output tuple
+	regs RegMask // allowed output registers
+}
+
+struct RegInfo {
+	// inputs encodes the register restrictions for an instruction's inputs.
+	// Each entry specifies an allowed register set for a particular input.
+	// They are listed in the order in which regalloc should pick a register
+	// from the register set (most constrained first).
+	// Inputs which do not need registers are not listed.
+	inputs []InputInfo
+	// clobbers encodes the set of registers that are overwritten by
+	// the instruction (other than the output registers).
+	clobbers RegMask
+	// Instruction clobbers the register containing input 0.
+	clobbersArg0 bool
+	// Instruction clobbers the register containing input 1.
+	clobbersArg1 bool
+	// outputs is the same as inputs, but for the outputs of the instruction.
+	outputs []OutputInfo
+
+	pub mut fn string() string {
+		var s = ""
+		s += "INS:\n"
+		for i in self.inputs {
+			var mask = fmt.sprintf("%64b", i.regs)
+			mask = strings.replaceAll(mask, "0", ".")
+			s += fmt.sprintf("%2d |%s|\n", i.idx, mask)
+		}
+		s += "OUTS:\n"
+		for i in self.outputs {
+			var mask = fmt.sprintf("%64b", i.regs)
+			mask = strings.replaceAll(mask, "0", ".")
+			s += fmt.sprintf("%2d |%s|\n", i.idx, mask)
+		}
+		s += "CLOBBERS:\n"
+		var mask = fmt.sprintf("%64b", self.clobbers)
+		mask = strings.replaceAll(mask, "0", ".")
+		s += fmt.sprintf("   |%s|\n", mask)
+		return s
+	}
+}
+
+type AuxType i8
+
+pub struct AuxNameOffset {
+	pub name   *ir.Name
+	pub offset i64
+
+	pub mut fn canBeAnSSAAux() {}
+
+	pub mut fn string() string {
+		return fmt.sprintf("%s+%d", self.name.sym().name, self.offset)
+	}
+
+	pub mut fn frameOffset() i64 {
+		return self.name.frameOffset() + self.offset
+	}
+}
+
+
+pub struct AuxCall {
+	pub Fn      *obj.LSym
+	reg_     *RegInfo // regInfo for this call
+	abiInfo *abi.ABIParamResultInfo
+
+	// Reg returns the regInfo for a given call, combining the derived in/out register masks
+	// with the machine-specific register information in the input i.  (The machine-specific
+	// regInfo is much handier at the call site than it is when the AuxCall is being constructed,
+	// therefore do this lazily).
+	//
+	// TODO: there is a Clever Hack that allows pre-generation of a small-ish number of the slices
+	// of inputInfo and outputInfo used here, provided that we are willing to reorder the inputs
+	// and outputs from calls, so that all integer registers come first, then all floating registers.
+	// At this point (active development of register ABI) that is very premature,
+	// but if this turns out to be a cost, we could do it.
+	pub mut fn reg(i *RegInfo, c *Config) *RegInfo {
+		if !self.reg_.clobbers.empty() {
+			// Already updated
+			return self.reg_
+		}
+		if self.abiInfo.inRegistersUsed()+self.abiInfo.outRegistersUsed() == 0 {
+			// Shortcut for zero case, also handles old ABI.
+			self.reg_ = i
+			return self.reg_
+		}
+
+		var k = len(i.inputs)
+		for p in self.abiInfo.inParams() {
+			for r in p.registers {
+				val m = archRegForAbiReg(r, c)
+				self.reg_.inputs = append(self.reg_.inputs, InputInfo(idx: k, regs: regMaskAt(RegisterImpl(m))))
+				k++
+			}
+		}
+		self.reg_.inputs = append(self.reg_.inputs, i.inputs...) // These are less constrained, thus should come last
+		k = len(i.outputs)
+		for p in self.abiInfo.outParams() {
+			for r in p.registers {
+				val m = archRegForAbiReg(r, c)
+				self.reg_.outputs = append(self.reg_.outputs, OutputInfo(idx: k, regs: regMaskAt(RegisterImpl(m))))
+				k++
+			}
+		}
+		self.reg_.outputs = append(self.reg_.outputs, i.outputs...)
+		self.reg_.clobbers = i.clobbers
+		return self.reg_
+	}
+
+	pub mut fn ABI() *abi.ABIConfig {
+		return self.abiInfo.config()
+	}
+
+	pub mut fn ABIInfo() *abi.ABIParamResultInfo {
+		return self.abiInfo
+	}
+
+	pub mut fn resultReg(c *Config) *RegInfo {
+		if self.abiInfo.outRegistersUsed() == 0 {
+			return self.reg_
+		}
+		if len(self.reg_.inputs) > 0 {
+			return self.reg_
+		}
+		var k = 0
+		for p in self.abiInfo.outParams() {
+			for r in p.registers {
+				val m = archRegForAbiReg(r, c)
+				self.reg_.inputs = append(self.reg_.inputs, InputInfo(idx: k, regs: regMaskAt(RegisterImpl(m))))
+				k++
+			}
+		}
+		return self.reg_
+	}
+
+	// ArgWidth returns the amount of stack needed for all the inputs
+	// and outputs of a function or method, including ABI-defined parameter
+	// slots and ABI-defined spill slots for register-resident parameters.
+	//
+	// The name is taken from the types package's ArgWidth(<function type>),
+	// which predated changes to the ABI; this version handles those changes.
+	pub mut fn argWidth() i64 {
+		return self.abiInfo.argWidth()
+	}
+
+	// ParamAssignmentForResult returns the ABI Parameter assignment for result which (indexed 0, 1, etc).
+	pub mut fn paramAssignmentForResult(which i64) *abi.ABIParamAssignment {
+		return self.abiInfo.outParam(int(which))
+	}
+
+	// OffsetOfResult returns the SP offset of result which (indexed 0, 1, etc).
+	pub mut fn offsetOfResult(which i64) i64 {
+		val n = i64(self.abiInfo.outParam(int(which)).offset())
+		return n
+	}
+
+	// OffsetOfArg returns the SP offset of argument which (indexed 0, 1, etc).
+	// If the call is to a method, the receiver is the first argument (i.e., index 0)
+	pub mut fn offsetOfArg(which i64) i64 {
+		val n = i64(self.abiInfo.inParam(int(which)).offset())
+		return n
+	}
+
+	// RegsOfResult returns the register(s) used for result which (indexed 0, 1, etc).
+	pub mut fn regsOfResult(which i64) []abi.RegIndex {
+		return self.abiInfo.outParam(int(which)).registers
+	}
+
+	// RegsOfArg returns the register(s) used for argument which (indexed 0, 1, etc).
+	// If the call is to a method, the receiver is the first argument (i.e., index 0)
+	pub mut fn regsOfArg(which i64) []abi.RegIndex {
+		return self.abiInfo.inParam(int(which)).registers
+	}
+
+	// NameOfResult returns the ir.Name of result which (indexed 0, 1, etc).
+	pub mut fn nameOfResult(which i64) *ir.Name {
+		return self.abiInfo.outParam(int(which)).name
+	}
+
+	// TypeOfResult returns the type of result which (indexed 0, 1, etc).
+	pub mut fn typeOfResult(which i64) *types.Type {
+		return self.abiInfo.outParam(int(which)).Type
+	}
+
+	// TypeOfArg returns the type of argument which (indexed 0, 1, etc).
+	// If the call is to a method, the receiver is the first argument (i.e., index 0)
+	pub mut fn typeOfArg(which i64) *types.Type {
+		return self.abiInfo.inParam(int(which)).Type
+	}
+
+	// SizeOfResult returns the size of result which (indexed 0, 1, etc).
+	pub mut fn sizeOfResult(which i64) i64 {
+		return self.typeOfResult(which).size()
+	}
+
+	// SizeOfArg returns the size of argument which (indexed 0, 1, etc).
+	// If the call is to a method, the receiver is the first argument (i.e., index 0)
+	pub mut fn sizeOfArg(which i64) i64 {
+		return self.typeOfArg(which).size()
+	}
+
+	// NResults returns the number of results.
+	pub mut fn nResults() i64 {
+		return i64(len(self.abiInfo.outParams()))
+	}
+
+	// LateExpansionResultType returns the result type (including trailing mem)
+	// for a call that will be expanded later in the SSA phase.
+	pub mut fn lateExpansionResultType() *types.Type {
+		var tys []*types.Type
+		for var i = i64(0); i < self.nResults(); i++ {
+			tys = append(tys, self.typeOfResult(i))
+		}
+		tys = append(tys, types.typeMem)
+		return types.newResults(tys)
+	}
+
+	// NArgs returns the number of arguments (including receiver, if there is one).
+	pub mut fn nArgs() i64 {
+		return i64(len(self.abiInfo.inParams()))
+	}
+
+	// String returns "AuxCall{<fn>}"
+	pub mut fn string() string {
+		var fn_ string
+		if self.Fn == nil {
+			fn_ = "AuxCall{nil" // could be interface/closure etc.
+		} else {
+			fn_ = fmt.sprintf("AuxCall{%v", self.Fn)
+		}
+		// TODO how much of the ABI should be printed?
+
+		return fn_ + "}"
+	}
+
+	pub mut fn canBeAnSSAAux() {}
+}
+
+
+// For ABI register index r, returns the (dense) register number used in
+// SSA backend.
+fn archRegForAbiReg(r abi.RegIndex, c *Config) u8 {
+	var m i8
+	if int(r) < len(c.intParamRegs) {
+		m = c.intParamRegs[r]
+	} else {
+		m = c.floatParamRegs[int(r)-len(c.intParamRegs)]
+	}
+	return u8(m)
+}
+
+// For ABI register index r, returns the register number used in the obj
+// package (assembler).
+pub fn objRegForAbiReg(r abi.RegIndex, c *Config) i16 {
+	val m = archRegForAbiReg(r, c)
+	return c.registers[m].objNum_
+}
+
+// StaticAuxCall returns an AuxCall for a static call.
+pub fn staticAuxCall(sym *obj.LSym, paramResultInfo *abi.ABIParamResultInfo) *AuxCall {
+	if paramResultInfo == nil {
+		panic(fmt.errorf("Nil paramResultInfo, sym=%v", sym))
+	}
+	var reg *RegInfo
+	if paramResultInfo.inRegistersUsed()+paramResultInfo.outRegistersUsed() > 0 {
+		reg = &RegInfo()
+	}
+	return &AuxCall(Fn: sym, abiInfo: paramResultInfo, reg_: reg)
+}
+
+// InterfaceAuxCall returns an AuxCall for an interface call.
+pub fn interfaceAuxCall(paramResultInfo *abi.ABIParamResultInfo) *AuxCall {
+	var reg *RegInfo
+	if paramResultInfo.inRegistersUsed()+paramResultInfo.outRegistersUsed() > 0 {
+		reg = &RegInfo()
+	}
+	return &AuxCall(Fn: nil, abiInfo: paramResultInfo, reg_: reg)
+}
+
+// ClosureAuxCall returns an AuxCall for a closure call.
+pub fn closureAuxCall(paramResultInfo *abi.ABIParamResultInfo) *AuxCall {
+	var reg *RegInfo
+	if paramResultInfo.inRegistersUsed()+paramResultInfo.outRegistersUsed() > 0 {
+		reg = &RegInfo()
+	}
+	return &AuxCall(Fn: nil, abiInfo: paramResultInfo, reg_: reg)
+}
+
+// OwnAuxCall returns a function's own AuxCall.
+pub fn ownAuxCall(fn_ *obj.LSym, paramResultInfo *abi.ABIParamResultInfo) *AuxCall {
+	// TODO if this remains identical to ClosureAuxCall above after new ABI is done, should deduplicate.
+	var reg *RegInfo
+	if paramResultInfo.inRegistersUsed()+paramResultInfo.outRegistersUsed() > 0 {
+		reg = &RegInfo()
+	}
+	return &AuxCall(Fn: fn_, abiInfo: paramResultInfo, reg_: reg)
+}
+
+const (
+	auxNone AuxType = 0
+	auxBool AuxType = 1                   // auxInt is 0/1 for false/true
+	auxInt8 AuxType = 2                   // auxInt is an 8-bit integer
+	auxInt16 AuxType = 3                  // auxInt is a 16-bit integer
+	auxInt32 AuxType = 4                  // auxInt is a 32-bit integer
+	auxInt64 AuxType = 5                  // auxInt is a 64-bit integer
+	auxInt128 AuxType = 6                 // auxInt represents a 128-bit integer.  Always 0.
+	auxUInt8 AuxType = 7                  // auxInt is an 8-bit unsigned integer
+	auxFloat32 AuxType = 8                // auxInt is a float32 (encoded with math.Float64bits)
+	auxFloat64 AuxType = 9                // auxInt is a float64 (encoded with math.Float64bits)
+	auxFlagConstant AuxType = 10           // auxInt is a flagConstant
+	auxCCop AuxType = 11                   // auxInt is a ssa.Op that represents a flags-to-bool conversion (e.g. LessThan)
+	auxNameOffsetInt8 AuxType = 12         // aux is a &struct{Name ir.Name, Offset int64}; auxInt is index in parameter registers array
+	auxString AuxType = 13                 // aux is a string
+	auxSym AuxType = 14                    // aux is a symbol (a *ir.Name for locals, an *obj.LSym for globals, or nil for none)
+	auxSymOff AuxType = 15                 // aux is a symbol, auxInt is an offset
+	auxSymValAndOff AuxType = 16           // aux is a symbol, auxInt is a ValAndOff
+	auxTyp AuxType = 17                    // aux is a type
+	auxTypSize AuxType = 18                // aux is a type, auxInt is a size, must have Aux.(Type).Size() == AuxInt
+	auxCall AuxType = 19                   // aux is a *ssa.AuxCall
+	auxCallOff AuxType = 20                // aux is a *ssa.AuxCall, AuxInt is int64 param (in+out) size
+
+	auxPanicBoundsC AuxType = 21  // constant for a bounds failure
+	auxPanicBoundsCC AuxType = 22 // two constants for a bounds failure
+
+	// architecture specific aux types
+	auxARM64BitField AuxType = 23          // aux is an arm64 bitfield lsb and width packed into auxInt
+	auxARM64ConditionalParams AuxType = 24 // aux is a structure, which contains condition, NZCV flags and constant with indicator of using it
+	auxS390XRotateParams AuxType = 25      // aux is a s390x rotate parameters object encoding start bit, end bit and rotate amount
+	auxS390XCCMask AuxType = 26            // aux is a s390x 4-bit condition code mask
+	auxS390XCCMaskInt8 AuxType = 27        // aux is a s390x 4-bit condition code mask, auxInt is an int8 immediate
+	auxS390XCCMaskUint8 AuxType = 28       // aux is a s390x 4-bit condition code mask, auxInt is a uint8 immediate
+)
+
+// A SymEffect describes the effect that an SSA Value has on the variable
+// identified by the symbol in its Aux field.
+pub type SymEffect i8
+
+pub const (
+	symRead SymEffect = 1
+	symWrite SymEffect = 2
+	symAddr SymEffect = 4
+
+	symRdWr = symRead | symWrite
+
+	symNone SymEffect = 0
+)
+
+// A Sym represents a symbolic offset from a base register.
+// Currently a Sym can be one of 3 things:
+//   - a *ir.Name, for an offset from SP (the stack pointer)
+//   - a *obj.LSym, for an offset from SB (the global pointer)
+//   - nil, for no offset
+pub interface Sym {
+	Aux
+	canBeAnSSASym()
+}
+
+// A ValAndOff is used by the several opcodes. It holds
+// both a value and a pointer offset.
+// A ValAndOff is intended to be encoded into an AuxInt field.
+// The zero ValAndOff encodes a value of 0 and an offset of 0.
+// The high 32 bits hold a value.
+// The low 32 bits hold a pointer offset.
+pub type ValAndOff i64 {
+	pub fn val() i32   { return i32(i64(self) >> 32) }
+
+	pub fn val64() i64 { return i64(self) >> 32 }
+
+	pub fn val16() i16 { return i16(i64(self) >> 32) }
+
+	pub fn val8() i8   { return i8(i64(self) >> 32) }
+
+	pub fn off64() i64 { return i64(i32(self)) }
+
+	pub fn off() i32   { return i32(self) }
+
+	pub fn string() string {
+		return fmt.sprintf("val=%d,off=%d", self.val(), self.off())
+	}
+
+	fn canAdd32(off i32) bool {
+		val newoff = self.off64() + i64(off)
+		return newoff == i64(i32(newoff))
+	}
+
+	fn canAdd64(off i64) bool {
+		val newoff = self.off64() + off
+		return newoff == i64(i32(newoff))
+	}
+
+	fn addOffset32(off i32) ValAndOff {
+		if !self.canAdd32(off) {
+			panic("invalid ValAndOff.addOffset32")
+		}
+		return makeValAndOff(self.val(), self.off()+off)
+	}
+
+	fn addOffset64(off i64) ValAndOff {
+		if !self.canAdd64(off) {
+			panic("invalid ValAndOff.addOffset64")
+		}
+		return makeValAndOff(self.val(), self.off()+i32(off))
+	}
+}
+
+
+
+// validVal reports whether the value can be used
+// as an argument to makeValAndOff.
+fn validVal(val i64) bool {
+	return val == i64(i32(val))
+}
+
+fn makeValAndOff(val, off i32) ValAndOff {
+	return ValAndOff(i64(val)<<32 + i64(u32(off)))
+}
+
+
+
+// int128 is a type that stores a 128-bit constant.
+// The only allowed constant right now is 0, so we can cheat quite a bit.
+type Int128 i64
+
+pub type BoundsKind u8 {
+	// Returns the bounds error code needed by the runtime, and
+	// whether the x field is signed.
+	pub fn code() (rtabi.BoundsErrorCode, bool) {
+		switch self {
+		case boundsIndex:
+			return rtabi.boundsIndex, true
+		case boundsIndexU:
+			return rtabi.boundsIndex, false
+		case boundsSliceAlen:
+			return rtabi.boundsSliceAlen, true
+		case boundsSliceAlenU:
+			return rtabi.boundsSliceAlen, false
+		case boundsSliceAcap:
+			return rtabi.boundsSliceAcap, true
+		case boundsSliceAcapU:
+			return rtabi.boundsSliceAcap, false
+		case boundsSliceB:
+			return rtabi.boundsSliceB, true
+		case boundsSliceBU:
+			return rtabi.boundsSliceB, false
+		case boundsSlice3Alen:
+			return rtabi.boundsSlice3Alen, true
+		case boundsSlice3AlenU:
+			return rtabi.boundsSlice3Alen, false
+		case boundsSlice3Acap:
+			return rtabi.boundsSlice3Acap, true
+		case boundsSlice3AcapU:
+			return rtabi.boundsSlice3Acap, false
+		case boundsSlice3B:
+			return rtabi.boundsSlice3B, true
+		case boundsSlice3BU:
+			return rtabi.boundsSlice3B, false
+		case boundsSlice3C:
+			return rtabi.boundsSlice3C, true
+		case boundsSlice3CU:
+			return rtabi.boundsSlice3C, false
+		case boundsConvert:
+			return rtabi.boundsConvert, false
+		default:
+			base.fatalf("bad bounds kind %d", self)
+			return 0, false
+		}
+	}
+}
+
+pub const (
+	boundsIndex BoundsKind = 0 // indexing operation, 0 <= idx < len failed
+	boundsIndexU BoundsKind = 1                        // ... with unsigned idx
+	boundsSliceAlen BoundsKind = 2                     // 2-arg slicing operation, 0 <= high <= len failed
+	boundsSliceAlenU BoundsKind = 3                    // ... with unsigned high
+	boundsSliceAcap BoundsKind = 4                     // 2-arg slicing operation, 0 <= high <= cap failed
+	boundsSliceAcapU BoundsKind = 5                    // ... with unsigned high
+	boundsSliceB BoundsKind = 6                        // 2-arg slicing operation, 0 <= low <= high failed
+	boundsSliceBU BoundsKind = 7                       // ... with unsigned low
+	boundsSlice3Alen BoundsKind = 8                    // 3-arg slicing operation, 0 <= max <= len failed
+	boundsSlice3AlenU BoundsKind = 9                   // ... with unsigned max
+	boundsSlice3Acap BoundsKind = 10                    // 3-arg slicing operation, 0 <= max <= cap failed
+	boundsSlice3AcapU BoundsKind = 11                   // ... with unsigned max
+	boundsSlice3B BoundsKind = 12                       // 3-arg slicing operation, 0 <= high <= max failed
+	boundsSlice3BU BoundsKind = 13                      // ... with unsigned high
+	boundsSlice3C BoundsKind = 14                       // 3-arg slicing operation, 0 <= low <= high failed
+	boundsSlice3CU BoundsKind = 15                      // ... with unsigned low
+	boundsConvert BoundsKind = 16                       // conversion to array pointer failed
+	boundsKindCount BoundsKind = 17
+)
+
+// arm64BitField is the GO type of ARM64BitField auxInt.
+// if x is an ARM64BitField, then width=x&0xff, lsb=(x>>8)&0xff, and
+// width+lsb<64 for 64-bit variant, width+lsb<32 for 32-bit variant.
+// the meaning of width and lsb are instruction-dependent.
+type Arm64BitField i16 {
+	// returns the lsb part of the auxInt field of arm64 bitfield ops.
+	fn lsb() i64 {
+		return i64(u64(self) >> 8)
+	}
+
+	// returns the width part of the auxInt field of arm64 bitfield ops.
+	fn width() i64 {
+		return i64(self) & 0xff
+	}
+}
+
+// arm64ConditionalParams is the GO type of ARM64ConditionalParams auxInt.
+struct Arm64ConditionalParams {
+	cond_       Op    // Condition code to evaluate
+	nzcv_       u8 // Fallback NZCV flags value when condition is false
+	constValue_ u8 // Immediate value for constant comparisons
+	ind        bool  // Constant comparison indicator
+
+	// extracts condition code from auxint.
+	pub fn cond() Op {
+		return self.cond_
+	}
+
+	// extracts NZCV flags from auxint.
+	pub fn nzcv() i64 {
+		return i64(self.nzcv_)
+	}
+
+	// extracts constant value from auxint if present.
+	pub fn constValue() (i64, bool) {
+		return i64(self.constValue_), self.ind
+	}
+}

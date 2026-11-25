@@ -1,0 +1,1301 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package staticinit
+
+import (
+	"fmt"
+	"go/constant"
+	"go/token"
+	"os"
+	"strings"
+
+	"cmd/glossc/backend/base"
+	"cmd/glossc/backend/ir"
+	"cmd/glossc/backend/reflectdata"
+	"cmd/glossc/backend/staticdata"
+	"cmd/glossc/backend/typecheck"
+	"cmd/glossc/backend/types"
+	"cmd/glossc/internal/obj"
+	"cmd/glossc/internal/objabi"
+	"cmd/glossc/internal/src"
+)
+
+pub struct Entry {
+	pub xoffset i64   // struct, array only
+	pub expr    ir.Node // bytes of run-time computed expressions
+}
+
+pub struct Plan {
+	pub e []Entry
+}
+
+// An Schedule is used to decompose assignment statements into
+// static and dynamic initialization parts. Static initializations are
+// handled by populating variables' linker symbol data, while dynamic
+// initializations are accumulated to be executed in order.
+pub struct Schedule {
+	// Out is the ordered list of dynamic initialization
+	// statements.
+	pub out []ir.Node
+
+	pub plans map<ir.Node, *Plan>
+	pub temps map<ir.Node, *ir.Name>
+
+	// seenMutation tracks whether we've seen an initialization
+	// expression that may have modified other package-scope variables
+	// within this package.
+	seenMutation bool
+
+	mut fn append(n ir.Node) {
+		self.out = append(self.out, n)
+	}
+
+	// StaticInit adds an initialization statement n to the schedule.
+	pub mut fn staticInit(n ir.Node) {
+		if !self.tryStaticInit(n) {
+			if base.flag.percent != 0 {
+				ir.dump("StaticInit failed", n)
+			}
+			self.append(n)
+		}
+	}
+
+	// tryStaticInit attempts to statically execute an initialization
+	// statement and reports whether it succeeded.
+	mut fn tryStaticInit(n ir.Node) bool {
+		var lhs []ir.Node
+		var rhs ir.Node
+
+		switch n.op() {
+		default:
+			base.fatalfAt(n.pos(), "unexpected initialization statement: %v", n)
+		case ir.oas:
+			val n = n.(*ir.AssignStmt)
+			lhs, rhs = []ir.Node([n.x]), n.y
+		case ir.oas2:
+			// Usually OAS2 has been rewritten to separate OASes by types2.
+			// What's left here is "var a, b = tmp1, tmp2" as a result from rewriting
+			// "var a, b = f()" that needs type conversion, which is not static.
+			val n = n.(*ir.AssignListStmt)
+			for rhs in n.rhs {
+				for rhs.op() == ir.oconvnop || rhs.op() == ir.oconviface {
+					rhs = rhs.(*ir.ConvExpr).x
+				}
+				if val name, ok = rhs.(*ir.Name); !ok || !name.autoTemp() {
+					base.fatalfAt(n.pos(), "unexpected rhs, not an autotmp: %+v", rhs)
+				}
+			}
+			return false
+		case ir.oas2DOTTYPE, ir.oas2FUNC, ir.oas2MAPR, ir.oas2RECV:
+			val n = n.(*ir.AssignListStmt)
+			if len(n.lhs) < 2 || len(n.rhs) != 1 {
+				base.fatalfAt(n.pos(), "unexpected shape for %v: %v", n.op(), n)
+			}
+			lhs, rhs = n.lhs, n.rhs[0]
+		case ir.ocallfunc:
+			return false // outlined map init call; no mutations
+		}
+
+		if !self.seenMutation {
+			self.seenMutation = mayModifyPkgVar(rhs)
+		}
+
+		if allBlank(lhs) && !anySideEffects(rhs) {
+			return true // discard
+		}
+
+		// Only worry about simple "l = r" assignments. The OAS2*
+		// assignments mostly necessitate dynamic execution anyway.
+		if len(lhs) > 1 {
+			return false
+		}
+
+		val lno = ir.setPos(n)
+		defer fn() { base.pos = lno }()
+
+		val nam = lhs[0].(*ir.Name)
+		return self.staticAssign(nam, 0, rhs, nam.Type())
+	}
+
+	// like staticassign but we are copying an already
+	// initialized value r.
+	mut fn staticcopy(l *ir.Name, loff i64, rn *ir.Name, typ *types.Type) bool {
+		if rn.class == ir.pfunc {
+			// TODO if roff != 0 { panic }
+			staticdata.initAddr(l, loff, staticdata.funcLinksym(rn))
+			return true
+		}
+		if rn.class != ir.pextern || rn.sym().pkg != types.localPkg {
+			return false
+		}
+		if rn.defn == nil {
+			// No explicit initialization value. Probably zeroed but perhaps
+			// supplied externally and of unknown value.
+			return false
+		}
+		if rn.defn.op() != ir.oas {
+			return false
+		}
+		if rn.Type().isString() { // perhaps overwritten by cmd/link -X (#34675)
+			return false
+		}
+		if rn.embed != nil {
+			return false
+		}
+		val orig = rn
+		var r = rn.defn.(*ir.AssignStmt).y
+		if r == nil {
+			// types2.InitOrder doesn't include default initializers.
+			base.fatalf("unexpected initializer: %v", rn.defn)
+		}
+
+		// Variable may have been reassigned by a user-written function call
+		// that was invoked to initialize another global variable (#51913).
+		if self.seenMutation {
+			if base.debug.staticCopy != 0 {
+				base.warnfAt(l.pos(), "skipping static copy of %v+%v with %v", l, loff, r)
+			}
+			return false
+		}
+
+		for r.op() == ir.oconvnop && !types.identical(r.Type(), typ) {
+			r = r.(*ir.ConvExpr).x
+		}
+
+		switch r.op() {
+		case ir.omethexpr:
+			r = r.(*ir.SelectorExpr).funcName()
+			{
+	val r = r.(*ir.Name)
+			if self.staticcopy(l, loff, r, typ) {
+				return true
+			}
+			// We may have skipped past one or more OCONVNOPs, so
+			// use conv to ensure r is assignable to l (#13263).
+			var dst = ir.Node(l)
+			if loff != 0 || !types.identical(typ, l.Type()) {
+				dst = ir.newNameOffsetExpr(base.pos, l, loff, typ)
+			}
+			self.append(ir.newAssignStmt(base.pos, dst, typecheck.conv(r, typ)))
+			return true
+	}
+		case ir.oname:
+			val r = r.(*ir.Name)
+			if self.staticcopy(l, loff, r, typ) {
+				return true
+			}
+			// We may have skipped past one or more OCONVNOPs, so
+			// use conv to ensure r is assignable to l (#13263).
+			var dst = ir.Node(l)
+			if loff != 0 || !types.identical(typ, l.Type()) {
+				dst = ir.newNameOffsetExpr(base.pos, l, loff, typ)
+			}
+			self.append(ir.newAssignStmt(base.pos, dst, typecheck.conv(r, typ)))
+			return true
+
+		case ir.onil:
+			return true
+
+		case ir.oliteral:
+			if ir.isZero(r) {
+				return true
+			}
+			staticdata.initConst(l, loff, r, int(typ.size()))
+			return true
+
+		case ir.oaddr:
+			val r = r.(*ir.AddrExpr)
+			if val a, ok = r.x.(*ir.Name); ok && a.op() == ir.oname {
+				if a.class != ir.pextern {
+					return false // e.g. local from new(expr)
+				}
+				staticdata.initAddr(l, loff, staticdata.globalLinksym(a))
+				return true
+			}
+
+		case ir.optrlit:
+			val r = r.(*ir.AddrExpr)
+			switch r.x.op() {
+			case ir.oarraylit, ir.oslicelit, ir.ostructlit, ir.omaplit:
+				// copy pointer
+				staticdata.initAddr(l, loff, staticdata.globalLinksym(self.temps[r]))
+				return true
+			}
+
+		case ir.oslicelit:
+			val r = r.(*ir.CompLitExpr)
+			// copy slice
+			staticdata.initSlice(l, loff, staticdata.globalLinksym(self.temps[r]), r.len)
+			return true
+
+		case ir.oarraylit, ir.ostructlit:
+			val r = r.(*ir.CompLitExpr)
+			val p = self.plans[r]
+			for i, _ in p.e {
+				val e = &p.e[i]
+				val typ = e.expr.Type()
+				if e.expr.op() == ir.oliteral || e.expr.op() == ir.onil {
+					staticdata.initConst(l, loff+e.xoffset, e.expr, int(typ.size()))
+					continue
+				}
+				var x = e.expr
+				if x.op() == ir.omethexpr {
+					x = x.(*ir.SelectorExpr).funcName()
+				}
+				if x.op() == ir.oname && self.staticcopy(l, loff+e.xoffset, x.(*ir.Name), typ) {
+					continue
+				}
+				// Requires computation, but we're
+				// copying someone else's computation.
+				val ll = ir.newNameOffsetExpr(base.pos, l, loff+e.xoffset, typ)
+				val rr = ir.newNameOffsetExpr(base.pos, orig, e.xoffset, typ)
+				ir.setPos(rr)
+				self.append(ir.newAssignStmt(base.pos, ll, rr))
+			}
+
+			return true
+		}
+
+		return false
+	}
+
+	pub mut fn staticAssign(l *ir.Name, loff i64, r ir.Node, typ *types.Type) bool {
+		var l_ = l
+		var loff_ = loff
+		var r_ = r
+		// If we're building for FIPS, avoid global data relocations
+		// by treating all address-of operations as non-static.
+		// See ../../../internal/obj/fips.go for more context.
+		// We do this even in non-PIE mode to avoid generating
+		// static temporaries that would go into SRODATAFIPS
+		// but need relocations. We can't handle that in the verification.
+		val disableGlobalAddrs = base.ctxt.isFIPS()
+
+		if r_ == nil {
+			// No explicit initialization value. Either zero or supplied
+			// externally.
+			return true
+		}
+		for r_.op() == ir.oconvnop {
+			r_ = r_.(*ir.ConvExpr).x
+		}
+
+		val assign = fn(pos src.XPos, a *ir.Name, aoff i64, v ir.Node) {
+			if self.staticAssign(a, aoff, v, v.Type()) {
+				return
+			}
+			var lhs ir.Node
+			if ir.isBlank(a) {
+				// Don't use NameOffsetExpr with blank (#43677).
+				lhs = ir.blankNode
+			} else {
+				lhs = ir.newNameOffsetExpr(pos, a, aoff, v.Type())
+			}
+			self.append(ir.newAssignStmt(pos, lhs, v))
+		}
+
+		switch r_.op() {
+		case ir.oname:
+			if disableGlobalAddrs {
+				return false
+			}
+			val r = r_.(*ir.Name)
+			return self.staticcopy(l_, loff_, r, typ)
+
+		case ir.omethexpr:
+			if disableGlobalAddrs {
+				return false
+			}
+			val r = r_.(*ir.SelectorExpr)
+			return self.staticcopy(l_, loff_, r.funcName(), typ)
+
+		case ir.onil:
+			return true
+
+		case ir.oliteral:
+			if ir.isZero(r_) {
+				return true
+			}
+			if disableGlobalAddrs && r_.Type().isString() {
+				return false
+			}
+			staticdata.initConst(l_, loff_, r_, int(typ.size()))
+			return true
+
+		case ir.oaddr:
+			if disableGlobalAddrs {
+				return false
+			}
+			val r_ft = r_.(*ir.AddrExpr)
+			if val name, offset, ok = staticLoc(r_ft.x); ok && name.class == ir.pextern {
+				staticdata.initAddrOffset(l_, loff_, name.linksym(), offset)
+				return true
+			}
+			{
+	if disableGlobalAddrs {
+				return false
+			}
+			val r = r_.(*ir.AddrExpr)
+			switch r.x.op() {
+			case ir.oarraylit, ir.oslicelit, ir.omaplit, ir.ostructlit:
+				// Init pointer.
+				val a = staticName(r.x.Type())
+
+				self.temps[r] = a
+				staticdata.initAddr(l_, loff_, a.linksym())
+
+				// Init underlying literal.
+				assign(base.pos, a, 0, r.x)
+				return true
+			}
+	}
+
+		case ir.optrlit:
+			if disableGlobalAddrs {
+				return false
+			}
+			val r = r_.(*ir.AddrExpr)
+			switch r.x.op() {
+			case ir.oarraylit, ir.oslicelit, ir.omaplit, ir.ostructlit:
+				// Init pointer.
+				val a = staticName(r.x.Type())
+
+				self.temps[r] = a
+				staticdata.initAddr(l_, loff_, a.linksym())
+
+				// Init underlying literal.
+				assign(base.pos, a, 0, r.x)
+				return true
+			}
+			//dump("not static ptrlit", r);
+
+		case ir.ostr2BYTES:
+			if disableGlobalAddrs {
+				return false
+			}
+			val r = r_.(*ir.ConvExpr)
+			if l_.class == ir.pextern && r.x.op() == ir.oliteral {
+				val sval = ir.stringVal(r.x)
+				staticdata.initSliceBytes(l_, loff_, sval)
+				return true
+			}
+
+		case ir.oslicelit:
+			if disableGlobalAddrs {
+				return false
+			}
+			val r_ft = r_.(*ir.CompLitExpr)
+			self.initplan(r_ft)
+			// Init slice.
+			val ta = types.newArray(r_ft.Type().elem(), r_ft.len)
+			ta.setNoalg(true)
+			val a = staticName(ta)
+			self.temps[r_ft] = a
+			staticdata.initSlice(l_, loff_, a.linksym(), r_ft.len)
+			// Fall through to init underlying array.
+			l_ = a
+			loff_ = 0
+			{
+	val r = r_.(*ir.CompLitExpr)
+			self.initplan(r)
+
+			val p = self.plans[r]
+			for i, _ in p.e {
+				val e = &p.e[i]
+				if e.expr.op() == ir.oliteral && !disableGlobalAddrs || e.expr.op() == ir.onil {
+					staticdata.initConst(l_, loff_+e.xoffset, e.expr, int(e.expr.Type().size()))
+					continue
+				}
+				ir.setPos(e.expr)
+				assign(base.pos, l_, loff_+e.xoffset, e.expr)
+			}
+
+			return true
+	}
+
+		case ir.oarraylit, ir.ostructlit:
+			val r = r_.(*ir.CompLitExpr)
+			self.initplan(r)
+
+			val p = self.plans[r]
+			for i, _ in p.e {
+				val e = &p.e[i]
+				if e.expr.op() == ir.oliteral && !disableGlobalAddrs || e.expr.op() == ir.onil {
+					staticdata.initConst(l_, loff_+e.xoffset, e.expr, int(e.expr.Type().size()))
+					continue
+				}
+				ir.setPos(e.expr)
+				assign(base.pos, l_, loff_+e.xoffset, e.expr)
+			}
+
+			return true
+
+		case ir.omaplit:
+			break
+
+		case ir.oclosure:
+			if disableGlobalAddrs {
+				return false
+			}
+			val r = r_.(*ir.ClosureExpr)
+			if !r.Func.isClosure() {
+				if base.debug.closure > 0 {
+					base.warnfAt(r.pos(), "closure converted to global")
+				}
+				// Closures with no captured variables are globals,
+				// so the assignment can be done at link time.
+				// TODO if roff != 0 { panic }
+				staticdata.initAddr(l_, loff_, staticdata.funcLinksym(r.Func.nname))
+				return true
+			}
+			ir.closureDebugRuntimeCheck(r)
+
+		case ir.oconviface:
+			// This logic is mirrored in isStaticCompositeLiteral.
+			// If you change something here, change it there, and vice versa.
+
+			if disableGlobalAddrs {
+				return false
+			}
+
+			// Determine the underlying concrete type and value we are converting from.
+			val r = r_.(*ir.ConvExpr)
+			var val = ir.Node(r)
+			for val.op() == ir.oconviface {
+				val = val.(*ir.ConvExpr).x
+			}
+
+			if val.Type().isInterface() {
+				// val is an interface type.
+				// If val is nil, we can statically initialize l;
+				// both words are zero and so there no work to do, so report success.
+				// If val is non-nil, we have no concrete type to record,
+				// and we won't be able to statically initialize its value, so report failure.
+				return val.op() == ir.onil
+			}
+
+			if val.Type().hasShape() {
+				// See comment in cmd/compile/internal/walk/convert.go:walkConvInterface
+				return false
+			}
+
+			reflectdata.markTypeUsedInInterface(val.Type(), l_.linksym())
+
+			var itab *ir.AddrExpr
+			if typ.isEmptyInterface() {
+				itab = reflectdata.typePtrAt(base.pos, val.Type())
+			} else {
+				itab = reflectdata.iTabAddrAt(base.pos, val.Type(), typ)
+			}
+
+			// Create a copy of l to modify while we emit data.
+
+			// Emit itab, advance offset.
+			staticdata.initAddr(l_, loff_, itab.x.(*ir.LinksymOffsetExpr).linksym)
+
+			// Emit data.
+			if types.isDirectIface(val.Type()) {
+				if val.op() == ir.onil {
+					// Nil is zero, nothing to do.
+					return true
+				}
+				// Copy val directly into n.
+				ir.setPos(val)
+				assign(base.pos, l_, loff_+i64(types.ptrSize), val)
+			} else {
+				// Construct temp to hold val, write pointer to temp into n.
+				val a = staticName(val.Type())
+				self.temps[val] = a
+				assign(base.pos, a, 0, val)
+				staticdata.initAddr(l_, loff_+i64(types.ptrSize), a.linksym())
+			}
+
+			return true
+
+		case ir.oinlcall:
+			if disableGlobalAddrs {
+				return false
+			}
+			val r = r_.(*ir.InlinedCallExpr)
+			return self.staticAssignInlinedCall(l_, loff_, r, typ)
+		}
+
+		if base.flag.percent != 0 {
+			ir.dump("not static", r_)
+		}
+		return false
+	}
+
+	mut fn initplan(n ir.Node) {
+		if self.plans[n] != nil {
+			return
+		}
+		val p = &Plan()
+		self.plans[n] = p
+		switch n.op() {
+		default:
+			base.fatalf("initplan")
+
+		case ir.oarraylit, ir.oslicelit:
+			val n = n.(*ir.CompLitExpr)
+			var k i64
+			for a in n.list {
+				if a.op() == ir.okey {
+					val kv = a.(*ir.KeyExpr)
+					k = typecheck.indexConst(kv.key)
+					a = kv.value
+				}
+				self.addvalue(p, k*n.Type().elem().size(), a)
+				k++
+			}
+
+		case ir.ostructlit:
+			val n = n.(*ir.CompLitExpr)
+			for a in n.list {
+				if a.op() != ir.ostructkey {
+					base.fatalf("initplan structlit")
+				}
+				val a = a.(*ir.StructKeyExpr)
+				if a.sym().isBlank() {
+					continue
+				}
+				self.addvalue(p, typecheck.fieldOffset(n.Type(), a.field), a.value)
+			}
+
+		case ir.omaplit:
+			val n = n.(*ir.CompLitExpr)
+			for a in n.list {
+				if a.op() != ir.okey {
+					base.fatalf("initplan maplit")
+				}
+				val a = a.(*ir.KeyExpr)
+				self.addvalue(p, -1, a.value)
+			}
+		}
+	}
+
+	mut fn addvalue(p *Plan, xoffset i64, n ir.Node) {
+		// special case: zero can be dropped entirely
+		if ir.isZero(n) {
+			return
+		}
+
+		// special case: inline struct and array (not slice) literals
+		if isvaluelit(n) {
+			self.initplan(n)
+			val q = self.plans[n]
+			for qe in q.e {
+				// qe is a copy; we are not modifying entries in q.E
+				qe.xoffset += xoffset
+				p.e = append(p.e, qe)
+			}
+			return
+		}
+
+		// add to plan
+		p.e = append(p.e, Entry(xoffset: xoffset, expr: n))
+	}
+
+	mut fn staticAssignInlinedCall(l *ir.Name, loff i64, call *ir.InlinedCallExpr, typ *types.Type) bool {
+		if base.debug.inlStaticInit == 0 {
+			return false
+		}
+
+		// Handle the special case of an inlined call of
+		// a function body with a single return statement,
+		// which turns into a single assignment plus a goto.
+		//
+		// For example code like this:
+		//
+		//	type T struct{ x int }
+		//	func F(x int) *T { return &T{x} }
+		//	var Global = F(400)
+		//
+		// turns into IR like this:
+		//
+		// 	INLCALL-init
+		// 	.   AS2-init
+		// 	.   .   DCL # x.go:18:13
+		// 	.   .   .   NAME-p.x Class:PAUTO Offset:0 InlFormal OnStack Used int tc(1) # x.go:14:9,x.go:18:13
+		// 	.   AS2 Def tc(1) # x.go:18:13
+		// 	.   AS2-Lhs
+		// 	.   .   NAME-p.x Class:PAUTO Offset:0 InlFormal OnStack Used int tc(1) # x.go:14:9,x.go:18:13
+		// 	.   AS2-Rhs
+		// 	.   .   LITERAL-400 int tc(1) # x.go:18:14
+		// 	.   INLMARK Index:1 # +x.go:18:13
+		// 	INLCALL PTR-*T tc(1) # x.go:18:13
+		// 	INLCALL-Body
+		// 	.   BLOCK tc(1) # x.go:18:13
+		// 	.   BLOCK-List
+		// 	.   .   DCL tc(1) # x.go:18:13
+		// 	.   .   .   NAME-p.~R0 Class:PAUTO Offset:0 OnStack Used PTR-*T tc(1) # x.go:18:13
+		// 	.   .   AS2 tc(1) # x.go:18:13
+		// 	.   .   AS2-Lhs
+		// 	.   .   .   NAME-p.~R0 Class:PAUTO Offset:0 OnStack Used PTR-*T tc(1) # x.go:18:13
+		// 	.   .   AS2-Rhs
+		// 	.   .   .   INLINED RETURN ARGUMENT HERE
+		// 	.   .   GOTO p..i1 tc(1) # x.go:18:13
+		// 	.   LABEL p..i1 # x.go:18:13
+		// 	INLCALL-ReturnVars
+		// 	.   NAME-p.~R0 Class:PAUTO Offset:0 OnStack Used PTR-*T tc(1) # x.go:18:13
+		//
+		// If the init values are side-effect-free and each either only
+		// appears once in the function body or is safely repeatable,
+		// then we inline the value expressions into the return argument
+		// and then call StaticAssign to handle that copy.
+		//
+		// This handles simple cases like
+		//
+		//	var myError = errors.New("mine")
+		//
+		// where errors.New is
+		//
+		//	func New(text string) error {
+		//		return &errorString{text}
+		//	}
+		//
+		// We could make things more sophisticated but this kind of initializer
+		// is the most important case for us to get right.
+
+		val init = call.init()
+		if len(init) != 2 || init[0].op() != ir.oas2 || init[1].op() != ir.oinlmark {
+			return false
+		}
+		val as2init = init[0].(*ir.AssignListStmt)
+
+		if len(call.body) != 2 || call.body[0].op() != ir.oblock || call.body[1].op() != ir.olabel {
+			return false
+		}
+		val label = call.body[1].(*ir.LabelStmt).label
+		val block = call.body[0].(*ir.BlockStmt)
+		val list = block.list
+		if len(list) != 3 ||
+			list[0].op() != ir.odcl ||
+			list[1].op() != ir.oas2 ||
+			list[2].op() != ir.ogoto ||
+			list[2].(*ir.BranchStmt).label != label {
+			return false
+		}
+		val dcl = list[0].(*ir.Decl)
+		val as2body = list[1].(*ir.AssignListStmt)
+		if len(as2body.lhs) != 1 || as2body.lhs[0] != dcl.x {
+			return false
+		}
+
+		// Can't remove the parameter variables if an address is taken.
+		for v in as2init.lhs {
+			if v.(*ir.Name).addrtaken() {
+				return false
+			}
+		}
+		// Can't move the computation of the args if they have side effects.
+		for r in as2init.rhs {
+			if anySideEffects(r) {
+				return false
+			}
+		}
+
+		// Can only substitute arg for param if param is used
+		// at most once or is repeatable.
+		val count = make(map<*ir.Name, int>)
+		for x in as2init.lhs {
+			count[x.(*ir.Name)] = 0
+		}
+
+		var hasClosure = false
+		ir.visit(as2body.rhs[0], fn(n ir.Node) {
+			if val name, ok = n.(*ir.Name); ok {
+				if val c, ok = count[name]; ok {
+					count[name] = c + 1
+				}
+			}
+			if val clo, ok = n.(*ir.ClosureExpr); ok {
+				hasClosure = hasClosure || clo.Func.isClosure()
+			}
+		})
+
+		// If there's a closure, it has captured the param,
+		// so we can't substitute arg for param.
+		if hasClosure {
+			return false
+		}
+
+		for name, c in count {
+			if c > 1 {
+				// Check whether corresponding initializer can be repeated.
+				// Something like 1 can be; make(chan int) or &T{} cannot,
+				// because they need to evaluate to the same result in each use.
+				for i, n in as2init.lhs {
+					if n == name && !canRepeat(as2init.rhs[i]) {
+						return false
+					}
+				}
+			}
+		}
+
+		// Possible static init.
+		// Build tree with args substituted for params and try it.
+		val args = make(map<*ir.Name, ir.Node>)
+		for i, v in as2init.lhs {
+			if ir.isBlank(v) {
+				continue
+			}
+			args[v.(*ir.Name)] = as2init.rhs[i]
+		}
+		var r, ok = subst(as2body.rhs[0], args)
+		if !ok {
+			return false
+		}
+		ok = self.staticAssign(l, loff, r, typ)
+
+		if ok && base.flag.percent != 0 {
+			ir.dump("static inlined-LEFT", l)
+			ir.dump("static inlined-ORIG", call)
+			ir.dump("static inlined-RIGHT", r)
+		}
+		return ok
+	}
+}
+
+// varToMapInit holds book-keeping state for global map initialization;
+// it records the init function created by the compiler to host the
+// initialization code for the map in question.
+var varToMapInit map<*ir.Name, *ir.Func>
+
+// MapInitToVar is the inverse of VarToMapInit; it maintains a mapping
+// from a compiler-generated init function to the map the function is
+// initializing.
+pub var mapInitToVar map<*ir.Func, *ir.Name>
+
+// recordFuncForVar establishes a mapping between global map var "v" and
+// outlined init function "fn" (and vice versa); so that we can use
+// the mappings later on to update relocations.
+fn recordFuncForVar(v *ir.Name, fn_ *ir.Func) {
+	if varToMapInit == nil {
+		varToMapInit = make(map<*ir.Name, *ir.Func>)
+		mapInitToVar = make(map<*ir.Func, *ir.Name>)
+	}
+	varToMapInit[v] = fn_
+	mapInitToVar[fn_] = v
+}
+
+// allBlank reports whether every node in exprs is blank.
+fn allBlank(exprs []ir.Node) bool {
+	for expr in exprs {
+		if !ir.isBlank(expr) {
+			return false
+		}
+	}
+	return true
+}
+
+// from here down is the walk analysis
+// of composite literals.
+// most of the work is to generate
+// data statements for the constant
+// part of the composite literal.
+
+var statuniqgen int // name generator for static temps
+
+// StaticName returns a name backed by a (writable) static data symbol.
+pub fn staticName(t *types.Type) *ir.Name {
+	// Don't use LookupNum; it interns the resulting string, but these are all unique.
+	val sym = typecheck.lookup(fmt.sprintf("%s%d", obj.staticNamePrefix, statuniqgen))
+	statuniqgen++
+
+	val n = ir.newNameAt(base.pos, sym, t)
+	sym.def = n
+
+	n.class = ir.pextern
+	typecheck.target.externs = append(typecheck.target.externs, n)
+
+	n.linksym().set(obj.attrStatic, true)
+	n.linksym().align = i16(t.alignment())
+
+	return n
+}
+
+// StaticLoc returns the static address of n, if n has one, or else nil.
+pub fn staticLoc(n ir.Node) (name *ir.Name, offset i64, ok bool) {
+	if n == nil {
+		return nil, 0, false
+	}
+
+	switch n.op() {
+	case ir.oname:
+		val n = n.(*ir.Name)
+		return n, 0, true
+
+	case ir.omethexpr:
+		val n = n.(*ir.SelectorExpr)
+		return staticLoc(n.funcName())
+
+	case ir.odot:
+		val n = n.(*ir.SelectorExpr)
+		if name, offset, ok = staticLoc(n.x); !ok {
+			break
+		}
+		offset += n.offset()
+		return name, offset, true
+
+	case ir.oindex:
+		val n = n.(*ir.IndexExpr)
+		if n.x.Type().isSlice() {
+			break
+		}
+		if name, offset, ok = staticLoc(n.x); !ok {
+			break
+		}
+		val l = getlit(n.index)
+		if l < 0 {
+			break
+		}
+
+		// Check for overflow.
+		if n.Type().size() != 0 && types.maxWidth/n.Type().size() <= i64(l) {
+			break
+		}
+		offset += i64(l) * n.Type().size()
+		return name, offset, true
+	}
+
+	return nil, 0, false
+}
+
+fn isSideEffect(n ir.Node) bool {
+	switch n.op() {
+	// Assume side effects unless we know otherwise.
+	default:
+		return true
+
+	// No side effects here (arguments are checked separately).
+	case ir.oname,
+		ir.ononame,
+		ir.otype,
+		ir.oliteral,
+		ir.onil,
+		ir.oadd,
+		ir.osub,
+		ir.oor,
+		ir.oxor,
+		ir.oaddstr,
+		ir.oaddr,
+		ir.oandand,
+		ir.obytes2STR,
+		ir.orunes2STR,
+		ir.ostr2BYTES,
+		ir.ostr2RUNES,
+		ir.ocap,
+		ir.ocomplit,
+		ir.omaplit,
+		ir.ostructlit,
+		ir.oarraylit,
+		ir.oslicelit,
+		ir.optrlit,
+		ir.oconv,
+		ir.oconviface,
+		ir.oconvnop,
+		ir.odot,
+		ir.oeq,
+		ir.one,
+		ir.olt,
+		ir.ole,
+		ir.ogt,
+		ir.oge,
+		ir.okey,
+		ir.ostructkey,
+		ir.olen,
+		ir.omul,
+		ir.olsh,
+		ir.orsh,
+		ir.oand,
+		ir.oandnot,
+		ir.onew,
+		ir.onot,
+		ir.obitnot,
+		ir.oplus,
+		ir.oneg,
+		ir.ooror,
+		ir.oparen,
+		ir.orunestr,
+		ir.oreal,
+		ir.oimag,
+		ir.ocomplex:
+		return false
+
+	// Only possible side effect is division by zero.
+	case ir.odiv, ir.omod:
+		val n = n.(*ir.BinaryExpr)
+		if n.y.op() != ir.oliteral || constant.sign(n.y.val()) == 0 {
+			return true
+		}
+
+	// Only possible side effect is panic on invalid size,
+	// but many makechan and makemap use size zero, which is definitely OK.
+	case ir.omakechan, ir.omakemap:
+		val n = n.(*ir.MakeExpr)
+		if !ir.isConst(n.len, constant.int) || constant.sign(n.len.val()) != 0 {
+			return true
+		}
+
+	// Only possible side effect is panic on invalid size.
+	// TODO(rsc): Merge with previous case (probably breaks toolstash -cmp).
+	case ir.omakeslice, ir.omakeslicecopy:
+		return true
+	}
+	return false
+}
+
+// AnySideEffects reports whether n contains any operations that could have observable side effects.
+pub fn anySideEffects(n ir.Node) bool {
+	return ir.any(n, isSideEffect)
+}
+
+// mayModifyPkgVar reports whether expression n may modify any
+// package-scope variables declared within the current package.
+fn mayModifyPkgVar(n ir.Node) bool {
+	// safeLHS reports whether the assigned-to variable lhs is either a
+	// local variable or a global from another package.
+	val safeLHS = fn(lhs ir.Node) bool {
+		var outer = ir.outerValue(lhs)
+		// "*p = ..." should be safe if p is a local variable.
+		// TODO: Should ir.OuterValue handle this?
+		for outer.op() == ir.oderef {
+			outer = outer.(*ir.StarExpr).x
+		}
+		val v, ok = outer.(*ir.Name)
+		return ok && v.op() == ir.oname && !(v.class == ir.pextern && v.sym().pkg == types.localPkg)
+	}
+
+	return ir.any(n, fn(n ir.Node) bool {
+		switch n.op() {
+		case ir.ocallfunc, ir.ocallinter:
+			return !ir.isFuncPCIntrinsic(n.(*ir.CallExpr))
+
+		case ir.oappend, ir.oclear, ir.ocopy:
+			return true // could mutate a global array
+
+		case ir.oasop:
+			val n = n.(*ir.AssignOpStmt)
+			if !safeLHS(n.x) {
+				return true
+			}
+
+		case ir.oas:
+			val n = n.(*ir.AssignStmt)
+			if !safeLHS(n.x) {
+				return true
+			}
+
+		case ir.oas2, ir.oas2DOTTYPE, ir.oas2FUNC, ir.oas2MAPR, ir.oas2RECV:
+			val n = n.(*ir.AssignListStmt)
+			for lhs in n.lhs {
+				if !safeLHS(lhs) {
+					return true
+				}
+			}
+		}
+
+		return false
+	})
+}
+
+// canRepeat reports whether executing n multiple times has the same effect as
+// assigning n to a single variable and using that variable multiple times.
+fn canRepeat(n ir.Node) bool {
+	val bad = fn(n ir.Node) bool {
+		if isSideEffect(n) {
+			return true
+		}
+		switch n.op() {
+		case ir.omakechan,
+			ir.omakemap,
+			ir.omakeslice,
+			ir.omakeslicecopy,
+			ir.omaplit,
+			ir.onew,
+			ir.optrlit,
+			ir.oslicelit,
+			ir.ostr2BYTES,
+			ir.ostr2RUNES:
+			return true
+		}
+		return false
+	}
+	return !ir.any(n, bad)
+}
+
+fn getlit(lit ir.Node) int {
+	if ir.isSmallIntConst(lit) {
+		return int(ir.int64Val(lit))
+	}
+	return -1
+}
+
+fn isvaluelit(n ir.Node) bool {
+	return n.op() == ir.oarraylit || n.op() == ir.ostructlit
+}
+
+fn subst(n ir.Node, m map<*ir.Name, ir.Node>) (ir.Node, bool) {
+	var n_ = n
+	var valid = true
+	var edit fn(ir.Node) ir.Node
+	edit = fn(x ir.Node) ir.Node {
+	var x_ = x
+		switch x_.op() {
+		case ir.oname:
+			val x = x_.(*ir.Name)
+			if val v, ok = m[x]; ok {
+				return ir.deepCopy(v.pos(), v)
+			}
+			return x
+		case ir.ononame, ir.oliteral, ir.onil, ir.otype:
+			return x_
+		}
+		x_ = ir.copy(x_)
+		ir.editChildrenWithHidden(x_, edit)
+
+		// TODO: handle more operations, see details discussion in go.dev/cl/466277.
+		switch x_.op() {
+		case ir.oconv:
+			val x = x_.(*ir.ConvExpr)
+			if x.x.op() == ir.oliteral {
+				if val x, ok = truncate(x.x, x.Type()); ok {
+					return x
+				}
+				valid = false
+				return x
+			}
+		case ir.oaddstr:
+			return addStr(x_.(*ir.AddStringExpr))
+		}
+		return x_
+	}
+	n_ = edit(n_)
+	return n_, valid
+}
+
+// truncate returns the result of force converting c to type t,
+// truncating its value as needed, like a conversion of a variable.
+// If the conversion is too difficult, truncate returns nil, false.
+fn truncate(c ir.Node, t *types.Type) (ir.Node, bool) {
+	var c_ = c
+	val ct = c_.Type()
+	var cv = c_.val()
+	if ct.kind() != t.kind() {
+		switch {
+		default:
+			// Note: float -> float/integer and complex -> complex are valid but subtle.
+			// For example a float32(float64 1e300) evaluates to +Inf at runtime
+			// and the compiler doesn't have any concept of +Inf, so that would
+			// have to be left for runtime code evaluation.
+			// For now
+			return nil, false
+
+		case ct.isInteger() && t.isInteger():
+			// truncate or sign extend
+			val bits = t.size() * 8
+			cv = constant.binaryOp(cv, token.and, constant.makeUint64(1<<bits-1))
+			if t.isSigned() && constant.compare(cv, token.geq, constant.makeUint64(1<<(bits-1))) {
+				cv = constant.binaryOp(cv, token.or, constant.makeInt64(-1<<(bits-1)))
+			}
+		}
+	}
+	c_ = ir.newConstExpr(cv, c_)
+	c_.setType(t)
+	return c_, true
+}
+
+fn addStr(n *ir.AddStringExpr) ir.Node {
+	// Merge adjacent constants in the argument list.
+	val s = n.list
+	var need = 0
+	for var i = 0; i < len(s); i++ {
+		if i == 0 || !ir.isConst(s[i-1], constant.string) || !ir.isConst(s[i], constant.string) {
+			// Can't merge s[i] into s[i-1]; need a slot in the list.
+			need++
+		}
+	}
+	if need == len(s) {
+		return n
+	}
+	if need == 1 {
+		var strs []string
+		for c in s {
+			strs = append(strs, ir.stringVal(c))
+		}
+		return ir.newConstExpr(constant.makeString(strings.join(strs, "")), n)
+	}
+	var newList = make([]ir.Node, 0, need)
+	for var i = 0; i < len(s); i++ {
+		if ir.isConst(s[i], constant.string) && i+1 < len(s) && ir.isConst(s[i+1], constant.string) {
+			// merge from i up to but not including i2
+			var strs []string
+			var i2 = i
+			for i2 < len(s) && ir.isConst(s[i2], constant.string) {
+				strs = append(strs, ir.stringVal(s[i2]))
+				i2++
+			}
+
+			newList = append(newList, ir.newConstExpr(constant.makeString(strings.join(strs, "")), s[i]))
+			i = i2 - 1
+		} else {
+			newList = append(newList, s[i])
+		}
+	}
+
+	val nn = ir.copy(n).(*ir.AddStringExpr)
+	nn.list = newList
+	return nn
+}
+
+const wrapGlobalMapInitSizeThreshold = 20
+
+// tryWrapGlobalInit returns a new outlined function to contain global
+// initializer statement n, if possible and worthwhile. Otherwise, it
+// returns nil.
+//
+// Currently, it outlines map assignment statements with large,
+// side-effect-free RHS expressions.
+fn tryWrapGlobalInit(n ir.Node) *ir.Func {
+	// Look for "X = ..." where X has map type.
+	// FIXME: might also be worth trying to look for cases where
+	// the LHS is of interface type but RHS is map type.
+	if n.op() != ir.oas {
+		return nil
+	}
+	val as = n.(*ir.AssignStmt)
+	if ir.isBlank(as.x) || as.x.op() != ir.oname {
+		return nil
+	}
+	val nm = as.x.(*ir.Name)
+	if !nm.Type().isMap() {
+		return nil
+	}
+
+	// Determine size of RHS.
+	var rsiz = 0
+	ir.any(as.y, fn(n ir.Node) bool {
+		rsiz++
+		return false
+	})
+	if base.debug.wrapGlobalMapDbg > 0 {
+		fmt.fprintf(os.stderr, "=-= mapassign %s %v rhs size %d\n",
+			base.ctxt.pkgpath, n, rsiz)
+	}
+
+	// Reject smaller candidates if not in stress mode.
+	if rsiz < wrapGlobalMapInitSizeThreshold && base.debug.wrapGlobalMapCtl != 2 {
+		if base.debug.wrapGlobalMapDbg > 1 {
+			fmt.fprintf(os.stderr, "=-= skipping %v size too small at %d\n",
+				nm, rsiz)
+		}
+		return nil
+	}
+
+	// Reject right hand sides with side effects.
+	if anySideEffects(as.y) {
+		if base.debug.wrapGlobalMapDbg > 0 {
+			fmt.fprintf(os.stderr, "=-= rejected %v due to side effects\n", nm)
+		}
+		return nil
+	}
+
+	if base.debug.wrapGlobalMapDbg > 1 {
+		fmt.fprintf(os.stderr, "=-= committed for: %+v\n", n)
+	}
+
+	// Create a new function that will (eventually) have this form:
+	//
+	//	func map.init.%d() {
+	//		globmapvar = <map initialization>
+	//	}
+	//
+	// Note: cmd/link expects the function name to contain "map.init".
+	val minitsym = typecheck.lookupNum("map.init.", mapinitgen)
+	mapinitgen++
+
+	val fn_ = ir.newFunc(n.pos(), n.pos(), minitsym, types.newSignature(nil, nil, nil))
+	fn_.setInlinabilityChecked(true) // suppress inlining (which would defeat the point)
+	typecheck.declFunc(fn_)
+	if base.debug.wrapGlobalMapDbg > 0 {
+		fmt.fprintf(os.stderr, "=-= generated func is %v\n", fn_)
+	}
+
+	// NB: we're relying on this phase being run before inlining;
+	// if for some reason we need to move it after inlining, we'll
+	// need code here that relocates or duplicates inline temps.
+
+	// Insert assignment into function body; mark body finished.
+	fn_.body = []ir.Node([as])
+	typecheck.finishFuncBody()
+
+	if base.debug.wrapGlobalMapDbg > 1 {
+		fmt.fprintf(os.stderr, "=-= mapvar is %v\n", nm)
+		fmt.fprintf(os.stderr, "=-= newfunc is %+v\n", fn_)
+	}
+
+	recordFuncForVar(nm, fn_)
+
+	return fn_
+}
+
+// mapinitgen is a counter used to uniquify compiler-generated
+// map init functions.
+var mapinitgen int
+
+// AddKeepRelocations adds a dummy "R_KEEP" relocation from each
+// global map variable V to its associated outlined init function.
+// These relocation ensure that if the map var itself is determined to
+// be reachable at link time, we also mark the init function as
+// reachable.
+pub fn addKeepRelocations() {
+	if varToMapInit == nil {
+		return
+	}
+	for k, v in varToMapInit {
+		// Add R_KEEP relocation from map to init function.
+		val fs = v.linksym()
+		if fs == nil {
+			base.fatalf("bad: func %v has no linksym", v)
+		}
+		val vs = k.linksym()
+		if vs == nil {
+			base.fatalf("bad: mapvar %v has no linksym", k)
+		}
+		vs.addRel(base.ctxt, obj.Reloc(Type: objabi.r_KEEP, sym: fs))
+		if base.debug.wrapGlobalMapDbg > 1 {
+			fmt.fprintf(os.stderr, "=-= add R_KEEP relo from %s to %s\n",
+				vs.name, fs.name)
+		}
+	}
+	varToMapInit = nil
+}
+
+// OutlineMapInits replaces global map initializers with outlined
+// calls to separate "map init" functions (where possible and
+// profitable), to facilitate better dead-code elimination by the
+// linker.
+pub fn outlineMapInits(fn_ *ir.Func) {
+	if base.debug.wrapGlobalMapCtl == 1 {
+		return
+	}
+
+	var outlined = 0
+	for i, stmt in fn_.body {
+		// Attempt to outline stmt. If successful, replace it with a call
+		// to the returned wrapper function.
+		if val wrapperFn = tryWrapGlobalInit(stmt); wrapperFn != nil {
+			ir.withFunc(fn_, fn() {
+				fn_.body[i] = typecheck.call(stmt.pos(), wrapperFn.nname, nil, false)
+			})
+			outlined++
+		}
+	}
+
+	if base.debug.wrapGlobalMapDbg > 1 {
+		fmt.fprintf(os.stderr, "=-= outlined %v map initializations\n", outlined)
+	}
+}

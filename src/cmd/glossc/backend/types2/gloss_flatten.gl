@@ -1,0 +1,880 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// This file lowers the Gloss expressions that need statements, switch
+// expressions and x?, by flattening the statements containing them: the
+// statements computing such an expression are emitted before the
+// statement, and the expression is replaced by a temporary holding its
+// value.
+//
+// Go evaluates function calls, method calls, and receive operations in
+// lexical left-to-right order. To preserve that order, the operands with
+// such operations that are evaluated before a flattened expression are
+// evaluated into temporaries first. The right operand of && and || is
+// evaluated only if needed.
+
+package types2
+
+import (
+	"cmd/glossc/backend/syntax"
+
+	"internal/types/errors" as *
+)
+
+// hasSideEffects reports whether evaluating e may call a function or
+// receive from a channel (not counting nested function literals).
+fn hasSideEffects(e syntax.Expr) bool {
+	var found = false
+	syntax.inspect(e, fn(n syntax.Node) bool {
+		switch typeof(n) {
+		case *syntax.CallExpr, *syntax.TryExpr, *syntax.SwitchExpr:
+			found = true
+		case *syntax.Operation:
+			if n.op == syntax.recv && n.y == nil {
+				found = true
+			}
+		case *syntax.FuncLit:
+			return false
+		}
+		return !found
+	})
+	return found
+}
+
+// clampScopes sets the positions at which the statements of list open and
+// close scopes to pos, so that scope positions remain monotonic (as
+// required for debug information) when the statements are moved.
+fn clampScopes(list []syntax.Stmt, pos syntax.Pos) {
+	for s in list {
+		syntax.inspect(s, fn(n syntax.Node) bool {
+			switch typeof(n) {
+			case *syntax.FuncLit:
+				return false
+			case *syntax.BlockStmt:
+				n.setPos(pos)
+				n.rbrace = pos
+			case *syntax.IfStmt, *syntax.ForStmt, *syntax.CaseClause, *syntax.CommClause:
+				n.setPos(pos)
+			case *syntax.SwitchStmt:
+				n.setPos(pos)
+				n.rbrace = pos
+			case *syntax.SelectStmt:
+				n.setPos(pos)
+				n.rbrace = pos
+			}
+			return true
+		})
+	}
+}
+
+// A flattener flattens the expressions of one statement.
+struct Flattener {
+	l   *Lowerer
+	out []syntax.Stmt // statements to execute before the statement
+
+	// declareVar emits var name T and returns the variable.
+	mut fn declareVar(name string, typ Type, pos syntax.Pos) *Var {
+		val v, n = self.l.newVar(name, typ)
+		val decl = &syntax.VarDecl()
+		decl.setPos(pos)
+		decl.nameList = []*syntax.Name([n])
+		val ds = &syntax.DeclStmt()
+		ds.setPos(pos)
+		ds.declList = []syntax.Decl([decl])
+		self.out = append(self.out, ds)
+		return v
+	}
+
+	// sub flattens e into a separate list of statements, which it returns
+	// with the expression replacing e.
+	mut fn sub(e syntax.Expr) ([]syntax.Stmt, syntax.Expr) {
+		val saved = self.out
+		self.out = nil
+		val x = self.expr(e)
+		val list = self.out
+		self.out = saved
+		return list, x
+	}
+
+	// chain flattens the optional chain e to
+	//
+	//	t := x
+	//	var r R
+	//	if t is Some {
+	//		? := t's Some value
+	//		r = Some(body)    (or r = body if the body is an Option)
+	//	}
+	//
+	// and returns r (nil if the body has no value).
+	mut fn chain(e *syntax.ChainExpr) syntax.Expr {
+		val l = self.l
+		val check = l.check
+		val info = check.chains[e]
+		val x = self.expr(e.x)
+		val tv, tn = l.newVar(".c", info.opt)
+		self.out = append(self.out, l.define(tn, x))
+		val t = Path(v: tv)
+
+		var rv *Var
+		if info.result != nil {
+			rv = self.declareVar(".ch", info.result, e.pos())
+		}
+
+		val vn = syntax.newName(l.pos, info.v.name_)
+		check.recordDef(vn, info.v)
+		val bind = l.define(vn, l.expr(payloadField(t, info.opt, info.some, 0)))
+		var list, body = self.sub(e.body)
+		var then = append([]syntax.Stmt([bind]), list...)
+		if rv == nil {
+			if body != nil {
+				val es = &syntax.ExprStmt()
+				es.setPos(e.pos())
+				es.x = body
+				then = append(then, es)
+			}
+		} else {
+			if info.wrap {
+				body = l.variantValue(info.result, "Some", body)
+			}
+			then = append(then, l.assign(l.use(rv), 0, body))
+		}
+		self.out = append(self.out, l.ifStmt(l.isSome(t, info.opt, info.some), then))
+		if rv == nil {
+			return nil
+		}
+		return l.use(rv)
+	}
+
+	// coalesce flattens x ?? y to
+	//
+	//	t := x
+	//	var r R
+	//	if t is Some {
+	//		r = t's Some value    (or r = t if R is x's type)
+	//	} else {
+	//		r = y
+	//	}
+	//
+	// and returns r.
+	mut fn coalesce(e *syntax.Operation) syntax.Expr {
+		val l = self.l
+		val info = l.check.coalesces[e]
+		val x = self.expr(e.x)
+		val tv, tn = l.newVar(".c", info.opt)
+		self.out = append(self.out, l.define(tn, x))
+		val t = Path(v: tv)
+		val rv = self.declareVar(".co", info.result, e.pos())
+
+		var val syntax.Expr
+		if identical(info.result, info.opt) {
+			val = l.use(tv)
+		} else {
+			val = l.expr(payloadField(t, info.opt, info.some, 0))
+		}
+		var list, y = self.sub(e.y)
+		list = append(list, l.assign(l.use(rv), 0, y))
+
+		val s = &syntax.IfStmt()
+		s.setPos(l.pos)
+		s.cond = l.isSome(t, info.opt, info.some)
+		s.then = l.block([]syntax.Stmt([l.assign(l.use(rv), 0, val)]))
+		s.Else = l.block(list)
+		self.out = append(self.out, s)
+		return l.use(rv)
+	}
+
+	// todo flattens the todo expression e: it emits a call of Gloss_todo,
+	// which panics, and returns the zero value of e's type (or nil for a
+	// todo statement).
+	mut fn todo_(e syntax.Expr) syntax.Expr {
+		val l = self.l
+		val check = l.check
+		val info = check.todos[e]
+		var msg syntax.Expr
+		if info.msg != nil {
+			msg = self.expr(info.msg)
+			if val typ = check.exprType(msg); typ != nil && !identical(typ, Typ[String]) {
+				// A named string type: pass it as a string.
+				msg = l.call(check.preludeFunc("Gloss_str"), msg)
+			}
+		} else {
+			msg = l.stringConst(typ[String], "")
+		}
+		l.pos = e.pos()
+		val call = l.call(check.preludeFunc("Gloss_todo"), msg)
+		val stmt = &syntax.ExprStmt()
+		stmt.setPos(e.pos())
+		stmt.x = call
+		self.out = append(self.out, stmt)
+		if info.typ == nil {
+			return nil
+		}
+		val zv, zn = l.newVar(".todo", info.typ)
+		val decl = &syntax.VarDecl()
+		decl.setPos(e.pos())
+		decl.nameList = []*syntax.Name([zn])
+		val ds = &syntax.DeclStmt()
+		ds.setPos(e.pos())
+		ds.declList = []syntax.Decl([decl])
+		self.out = append(self.out, ds)
+		return l.use(zv)
+	}
+
+	// echo flattens echo x: it evaluates x into a temporary, prints it with
+	// Gloss_echo and returns the temporary.
+	mut fn echo_(e, arg syntax.Expr) syntax.Expr {
+		val l = self.l
+		val check = l.check
+		val typ = check.exprType(e)
+		val x = self.expr(arg)
+		l.pos = e.pos()
+		val tv, tn = l.newVar(".echo", typ)
+		self.out = append(self.out, l.define(tn, x))
+		val call = l.call(check.preludeFunc("Gloss_echo"), l.stringConst(Typ[String], location(e.pos())), l.use(tv))
+		val stmt = &syntax.ExprStmt()
+		stmt.setPos(e.pos())
+		stmt.x = call
+		self.out = append(self.out, stmt)
+		return l.use(tv)
+	}
+
+	// temp evaluates x into a new temporary and returns a reference to it.
+	mut fn temp(x syntax.Expr) syntax.Expr {
+		val v, n = self.l.newVar(".t", self.l.check.exprType(x))
+		self.out = append(self.out, self.l.define(n, x))
+		return self.l.use(v)
+	}
+
+	// exprList flattens the expression list x.
+	mut fn exprList(x syntax.Expr) syntax.Expr {
+		if val l, ok = x.(*syntax.ListExpr); ok {
+			val ps = make([]*syntax.Expr, len(l.elemList))
+			for i, _ in l.elemList {
+				ps[i] = &l.elemList[i]
+			}
+			self.children(ps...)
+			return l
+		}
+		return self.expr(x)
+	}
+
+	// children flattens the expressions *ps in evaluation order. Expressions
+	// with side effects that are evaluated before the last expression to
+	// flatten are evaluated into temporaries.
+	mut fn children(ps ...*syntax.Expr) {
+		var last = -1
+		for i, p in ps {
+			if *p != nil && self.l.check.containsFlattened(*p) {
+				last = i
+			}
+		}
+		for i, p in ps {
+			if *p == nil || i > last {
+				continue
+			}
+			*p = self.expr(*p)
+			if i < last && hasSideEffects(*p) {
+				*p = self.temp(*p)
+			}
+		}
+	}
+
+	// call flattens the call c.
+	mut fn call(c *syntax.CallExpr) {
+		var ps = []*syntax.Expr([&c.fun])
+		for i, _ in c.argList {
+			ps = append(ps, &c.argList[i])
+		}
+		self.children(ps...)
+	}
+
+	// lhs flattens the operands of the assigned expression x.
+	mut fn lhs(x syntax.Expr) {
+		switch val x = syntax.unparen(x); typeof(x) {
+		case *syntax.IndexExpr:
+			self.children(&x.x, &x.index)
+		case *syntax.SelectorExpr:
+			self.lhs(x.x)
+		case *syntax.Operation:
+			if x.op == syntax.mul && x.y == nil { // *p
+				self.children(&x.x)
+			}
+		}
+	}
+
+	// keepUnpack records that the expression replacing old is destructured if
+	// old was (a, b := switch ... or a, b := f()?), and returns it.
+	mut fn keepUnpack(old, new syntax.Expr) syntax.Expr {
+		if val m = self.l.check.tupleUnpacks; m != nil && m[old] {
+			m[new] = true
+		}
+		return new
+	}
+
+	// expr flattens the expression e and returns the expression replacing it.
+	mut fn expr(e syntax.Expr) syntax.Expr {
+		if e == nil || !self.l.check.containsFlattened(e) {
+			return e
+		}
+		if val _, ok = self.l.check.todos[e]; ok {
+			return self.todo_(e)
+		}
+		if val arg, ok = self.l.check.echos[e]; ok {
+			return self.keepUnpack(e, self.echo_(e, arg))
+		}
+		if val c, ok = e.(*syntax.CallExpr); ok {
+			if val lc = self.l.check.loopCalls[c]; lc != nil {
+				return self.loop(c, lc)
+			}
+		}
+		switch typeof(e) {
+		case *syntax.TryExpr:
+			return self.keepUnpack(e, self.try(e))
+		case *syntax.SwitchExpr:
+			return self.keepUnpack(e, self.switchExpr(e))
+		case *syntax.ChainExpr:
+			return self.keepUnpack(e, self.chain(e))
+		case *syntax.ParenExpr:
+			e.x = self.expr(e.x)
+		case *syntax.Operation:
+			if isCoalesce(e) {
+				return self.keepUnpack(e, self.coalesce(e))
+			}
+			if e.y == nil {
+				e.x = self.expr(e.x)
+				break
+			}
+			if (e.op == syntax.andAnd || e.op == syntax.orOr) && self.l.check.containsFlattened(e.y) {
+				return self.shortCircuit(e)
+			}
+			self.children(&e.x, &e.y)
+		case *syntax.CallExpr:
+			self.call(e)
+			if val typ = self.l.check.goResults[e]; typ != nil {
+				return self.keepUnpack(e, self.goResult(e, typ))
+			}
+		case *syntax.SelectorExpr:
+			e.x = self.expr(e.x)
+		case *syntax.IndexExpr:
+			self.children(&e.x, &e.index)
+		case *syntax.SliceExpr:
+			self.children(&e.x, &e.index[0], &e.index[1], &e.index[2])
+		case *syntax.AssertExpr:
+			e.x = self.expr(e.x)
+		case *syntax.KeyValueExpr:
+			self.children(&e.key, &e.value)
+		case *syntax.CompositeLit:
+			val ps = make([]*syntax.Expr, len(e.elemList))
+			for i, _ in e.elemList {
+				ps[i] = &e.elemList[i]
+			}
+			self.children(ps...)
+		case *syntax.TupleExpr:
+			val ps = make([]*syntax.Expr, len(e.elemList))
+			for i, _ in e.elemList {
+				ps[i] = &e.elemList[i]
+			}
+			self.children(ps...)
+		case *syntax.ListExpr:
+			return self.exprList(e)
+		case *syntax.SpreadExpr:
+			e.x = self.expr(e.x)
+		case *syntax.AutoCastExpr:
+			e.x = self.expr(e.x)
+		case *syntax.TransmuteExpr:
+			e.x = self.expr(e.x)
+		default:
+			self.l.check.errorf(e, invalidCall, "switch expressions and ? are not supported in %s", syntax.string(e))
+		}
+		return e
+	}
+
+	// shortCircuit flattens x && y or x || y, where y contains expressions to
+	// flatten, to
+	//
+	//	t := x
+	//	if t {     // !t for ||
+	//		...
+	//		t = y
+	//	}
+	//
+	// and returns t.
+	mut fn shortCircuit(e *syntax.Operation) syntax.Expr {
+		val l = self.l
+		val x = self.expr(e.x)
+		val v, n = l.newVar(".t", typ[Bool])
+		self.out = append(self.out, l.define(n, x))
+
+		val yf = &Flattener(l: l)
+		val y = yf.expr(e.y)
+		val assign = &syntax.AssignStmt()
+		assign.setPos(e.pos())
+		assign.lhs = l.use(v)
+		assign.rhs = y
+		var cond syntax.Expr = l.use(v)
+		if e.op == syntax.orOr {
+			val not = &syntax.Operation()
+			not.setPos(e.pos())
+			not.op = syntax.not
+			not.x = cond
+			l.check.recordTypeAndValue(not, value, typ[Bool], nil)
+			cond = not
+		}
+		self.out = append(self.out, l.ifStmt(cond, append(yf.out, assign)))
+		return l.use(v)
+	}
+
+	// try flattens x? to
+	//
+	//	t := x
+	//	if t is the Err (or None) variant {
+	//		return the Err value (or None)
+	//	}
+	//
+	// and returns the value of t's Ok (or Some) variant.
+	mut fn try(e *syntax.TryExpr) syntax.Expr {
+		val l = self.l
+		val check = l.check
+		val info = check.tries[e]
+		if val c, ok = syntax.unparen(e.x).(*syntax.CallExpr); ok && check.goResults[c] != nil && !info.option {
+			return self.tryGoResult(e, c, info)
+		}
+		val x = self.expr(e.x)
+		val tv, tn = l.newVar(".t", info.typ)
+		self.out = append(self.out, l.define(tn, x))
+		val t = Path(v: tv)
+
+		if info.isError {
+			// if t != nil { return ... t }
+			val ret = self.tryReturn(info, l.use(tv), e.pos())
+			self.out = append(self.out, l.ifStmt(l.binary(syntax.neq, l.use(tv), l.nilOf(info.typ), typ[Bool]), []syntax.Stmt([ret])))
+			return nil
+		}
+
+		val enum_ = asEnumType(info.typ)
+		val tag = enumTagField(enum_)
+		val cond = l.binary(syntax.eql, l.expr(t.sel(info.typ, tag, enumTagIndex(enum_))), l.intConst(tag.typ, i64(info.failIdx)), typ[Bool])
+
+		var errVal syntax.Expr
+		if !info.option {
+			errVal = l.expr(payloadField(t, info.typ, info.failIdx, 0))
+		}
+		val ret = self.tryReturn(info, errVal, e.pos())
+		self.out = append(self.out, l.ifStmt(cond, []syntax.Stmt([ret])))
+
+		return l.expr(payloadField(t, info.typ, info.okIndex, 0))
+	}
+
+	// tryGoResult flattens f()?, where f is a Go function returning
+	// (..., error) used as a Result, without constructing the Result:
+	//
+	//	r1, ..., err := f()
+	//	if err != nil { return ... err }
+	//
+	// and returns r1 (or the tuple of r1, ...).
+	mut fn tryGoResult(e *syntax.TryExpr, c *syntax.CallExpr, info *TryInfo) syntax.Expr {
+		val l = self.l
+		self.call(c)
+		val results = l.check.exprType(c).(*Tuple)
+		val n = results.len()
+		val lhs = &syntax.ListExpr()
+		lhs.setPos(c.pos())
+		val vars = make([]*Var, n)
+		for i in n {
+			val v, name = l.newVar(".r", results.at(i).typ)
+			vars[i] = v
+			lhs.elemList = append(lhs.elemList, name)
+		}
+		self.out = append(self.out, l.define2(lhs, c))
+		val errv = vars[n-1]
+		val ret = self.tryReturn(info, l.use(errv), e.pos())
+		self.out = append(self.out, l.ifStmt(l.binary(syntax.neq, l.use(errv), l.nilOf(errv.typ), typ[Bool]), []syntax.Stmt([ret])))
+		if n == 2 {
+			return l.use(vars[0])
+		}
+		val tup = &syntax.TupleExpr()
+		tup.setPos(c.pos())
+		for v in vars[:n-1] {
+			tup.elemList = append(tup.elemList, l.use(v))
+		}
+		val typ = l.check.goResults[c]
+		l.check.recordTypeAndValue(tup, value, variantElem(typ, enumVariantIndex(asEnumType(typ), "Ok")), nil)
+		return tup
+	}
+
+	// switchExpr flattens the switch expression e to
+	//
+	//	var t T
+	//	switch init; tag {
+	//	case ...:
+	//		t = value
+	//	...
+	//	}
+	//
+	// (lowering the switch statement if it is a pattern switch) and returns t.
+	mut fn switchExpr(e *syntax.SwitchExpr) syntax.Expr {
+		val l = self.l
+		val check = l.check
+		val info = check.switchExprs[e]
+
+		val tv, tn = l.newVar(".sw", info.typ)
+		val decl = &syntax.VarDecl()
+		decl.setPos(e.pos())
+		decl.nameList = []*syntax.Name([tn])
+		val ds = &syntax.DeclStmt()
+		ds.setPos(e.pos())
+		ds.declList = []syntax.Decl([decl])
+		self.out = append(self.out, ds)
+
+		val s = &syntax.SwitchStmt()
+		s.setPos(e.pos())
+		s.init = e.init
+		s.tag = e.tag
+		s.body = e.body
+		s.rbrace = e.rbrace
+		for c in e.body {
+			val assign = &syntax.AssignStmt()
+			assign.setPos(c.value.pos())
+			assign.lhs = l.use(tv)
+			assign.rhs = c.value
+			c.body = []syntax.Stmt([assign])
+			c.value = nil
+		}
+		if info.ps != nil {
+			check.lowerPatternSwitch(PatternSwitchStmt(s, info.ps))
+		}
+		self.out = append(self.out, check.flattenStmt(s)...)
+		return l.use(tv)
+	}
+
+	// tryReturn returns the statement returning from the function after x?
+	// failed with the error errVal (nil for an Option). It emits the
+	// declarations of the zero values to return, if any.
+	mut fn tryReturn(info *TryInfo, errVal syntax.Expr, pos syntax.Pos) *syntax.ReturnStmt {
+		val l = self.l
+		val ret = &syntax.ReturnStmt()
+		ret.setPos(pos)
+		switch {
+		case info.goError:
+			// return zero, ..., err
+			val res = info.results
+			val list = &syntax.ListExpr()
+			list.setPos(pos)
+			for i in res.len() - 1 {
+				val zv, zn = l.newVar(".zero", res.at(i).typ)
+				val decl = &syntax.VarDecl()
+				decl.setPos(pos)
+				decl.nameList = []*syntax.Name([zn])
+				val ds = &syntax.DeclStmt()
+				ds.setPos(pos)
+				ds.declList = []syntax.Decl([decl])
+				self.out = append(self.out, ds)
+				list.elemList = append(list.elemList, l.use(zv))
+			}
+			list.elemList = append(list.elemList, errVal)
+			if len(list.elemList) == 1 {
+				ret.results = errVal
+			} else {
+				ret.results = list
+			}
+		case info.option:
+			ret.results = l.variantValue(info.result, "None", nil)
+		default:
+			ret.results = l.variantValue(info.result, "Err", errVal)
+		}
+		return ret
+	}
+
+	// goResult flattens the call c, whose results (..., error) are used as the
+	// Result typ, to
+	//
+	//	t0, ..., err := c
+	//	var r typ
+	//	if err != nil {
+	//		r = Err(err)
+	//	} else {
+	//		r = Ok(t0) // or Ok((t0, ...)) for several values
+	//	}
+	//
+	// and returns r.
+	mut fn goResult(c *syntax.CallExpr, typ Type) syntax.Expr {
+		val l = self.l
+		val results = l.check.exprType(c).(*Tuple)
+		val n = results.len()
+
+		val lhs = &syntax.ListExpr()
+		lhs.setPos(c.pos())
+		val vars = make([]*Var, n)
+		for i in n {
+			val v, name = l.newVar(".r", results.at(i).typ)
+			vars[i] = v
+			lhs.elemList = append(lhs.elemList, name)
+		}
+		self.out = append(self.out, l.define2(lhs, c))
+
+		val rv, rn = l.newVar(".res", typ)
+		val decl = &syntax.VarDecl()
+		decl.setPos(c.pos())
+		decl.nameList = []*syntax.Name([rn])
+		val ds = &syntax.DeclStmt()
+		ds.setPos(c.pos())
+		ds.declList = []syntax.Decl([decl])
+		self.out = append(self.out, ds)
+
+		val errv = vars[n-1]
+		var okVal syntax.Expr
+		if n == 2 {
+			okVal = l.use(vars[0])
+		} else {
+			val tup = &syntax.TupleExpr()
+			tup.setPos(c.pos())
+			for v in vars[:n-1] {
+				tup.elemList = append(tup.elemList, l.use(v))
+			}
+			l.check.recordTypeAndValue(tup, value, variantElem(typ, enumVariantIndex(asEnumType(typ), "Ok")), nil)
+			okVal = tup
+		}
+		val assign = fn(x syntax.Expr) *syntax.AssignStmt {
+			val s = &syntax.AssignStmt()
+			s.setPos(c.pos())
+			s.lhs = l.use(rv)
+			s.rhs = x
+			return s
+		}
+		val ifs = &syntax.IfStmt()
+		ifs.setPos(c.pos())
+		ifs.cond = l.binary(syntax.neq, l.use(errv), l.nilOf(errv.typ), Typ[Bool])
+		ifs.then = l.block([]syntax.Stmt([assign(l.variantValue(typ, "Err", l.use(errv)))]))
+		ifs.Else = l.block([]syntax.Stmt([assign(l.variantValue(typ, "Ok", okVal))]))
+		self.out = append(self.out, ifs)
+		return l.use(rv)
+	}
+
+	// seqLoop expands the call e of a terminal method of a lazy sequence
+	// chain (see loopCall) into a single loop, appended to f.out, and returns
+	// the expression for its result (nil for ForEach). The stages run for each
+	// element in turn, as the lazy sequence would run them.
+	mut fn seqLoop(e *syntax.CallExpr, lc *LoopCall) syntax.Expr {
+		val l = self.l
+		val check = l.check
+		val chain = lc.seq
+
+		// Evaluate the source, then the arguments of the stages and of the
+		// terminal call, in order.
+		val base = self.temp(self.expr(chain.base))
+		struct Take { n, i *Var }
+		val takes = make(map<int, Take>)
+		var takeOrder []Take
+		for k, st in chain.stages {
+			if st.kind == "Take" {
+				val n = self.temp(self.expr(st.n))
+				l.pos = st.call.pos()
+				val iv, iname = l.newVar(".taken", typ[Int])
+				self.out = append(self.out, l.define(iname, l.intConst(typ[Int], 0)))
+				val t = Take(check.uses[n.(*syntax.Name)].(*Var), iv)
+				takes[k] = t
+				takeOrder = append(takeOrder, t)
+			}
+		}
+		l.pos = e.pos()
+		val res = check.exprType(e)
+		var acc *Var
+		var out *Var
+		switch lc.method {
+		case "Reduce":
+			val init = self.expr(lc.init)
+			val fn_ = lc.fns[0]
+			var accName *syntax.Name
+			if val n = l.param(fn_, 0); n != nil {
+				acc, accName = check.defs[fn_.Type.paramList[0].name].(*Var), n
+			} else {
+				acc, accName = l.newVar(".acc", res)
+			}
+			self.out = append(self.out, l.define(accName, init))
+		case "Collect":
+			var outName *syntax.Name
+			out, outName = l.newVar(".collect", res)
+			val decl = &syntax.VarDecl()
+			decl.setPos(l.pos)
+			decl.nameList = []*syntax.Name([outName])
+			val ds = &syntax.DeclStmt()
+			ds.setPos(l.pos)
+			ds.declList = []syntax.Decl([decl])
+			self.out = append(self.out, ds)
+		}
+
+		// bind defines the first parameter of fn, if named, as cur.
+		val bind = fn(fn_ *syntax.FuncLit, i int, cur *Var) []syntax.Stmt {
+			if val n = l.param(fn_, i); n != nil {
+				return []syntax.Stmt([l.define(n, l.use(cur))])
+			}
+			return nil
+		}
+		var build fn(k int, cur *Var) []syntax.Stmt
+		build = fn(k int, cur *Var) []syntax.Stmt {
+			if k == len(chain.stages) {
+				switch lc.method {
+				case "Reduce":
+					val fn_ = lc.fns[0]
+					return append(bind(fn_, 1, cur), l.assign(l.use(acc), 0, arrowBody(fn_)))
+				case "ForEach":
+					val fn_ = lc.fns[0]
+					val st = &syntax.ExprStmt()
+					st.setPos(l.pos)
+					st.x = arrowBody(fn_)
+					return append(bind(fn_, 0, cur), st)
+				default: // Collect
+					return []syntax.Stmt([l.assign(l.use(out), 0, l.appendTo(l.use(out), res, l.use(cur), false))])
+				}
+			}
+			val st = chain.stages[k]
+			switch st.kind {
+			case "Filter":
+				val list = bind(st.fn_, 0, cur)
+				return append(list, l.ifStmt(arrowBody(st.fn_), build(k+1, cur)))
+			case "Map":
+				var list = bind(st.fn_, 0, cur)
+				val mv, mname = l.newVar(".m", seqElem(check.exprType(st.call)))
+				list = append(list, l.define(mname, arrowBody(st.fn_)))
+				return append(list, build(k+1, mv)...)
+			default: // Take
+				val t = takes[k]
+				return append([]syntax.Stmt([l.assign(l.use(t.i), syntax.add, l.intConst(typ[Int], 1))]), build(k+1, cur)...)
+			}
+		}
+
+		val xv, xname = l.newVar(".x", seqElem(check.exprType(chain.stages0Type(check, e))))
+		var loop *syntax.ForStmt
+		if chain.fromSlice {
+			loop = l.rangeLoop(nil, xname, base, nil)
+		} else {
+			loop = l.rangeLoop(xname, nil, base, nil)
+		}
+		var body = build(0, xv)
+		// A Take stage stops the loop once it has passed on n elements (after
+		// the last of them has been processed downstream).
+		for t in takeOrder {
+			body = append(body, l.ifStmt(l.binary(syntax.geq, l.use(t.i), l.use(t.n), typ[Bool]), []syntax.Stmt([l.breakTo(loop)])))
+		}
+		loop.body.list = body
+		var stmt syntax.Stmt = loop
+		// A Take stage with n <= 0 doesn't run the stages before it at all.
+		var cond syntax.Expr
+		for t in takeOrder {
+			cond = l.and(cond, l.binary(syntax.gtr, l.use(t.n), l.intConst(typ[Int], 0), typ[Bool]))
+		}
+		if cond != nil {
+			stmt = l.ifStmt(cond, []syntax.Stmt([loop]))
+		}
+		self.out = append(self.out, check.flattenStmt(stmt)...)
+
+		switch lc.method {
+		case "Reduce":
+			return l.use(acc)
+		case "Collect":
+			return l.use(out)
+		}
+		return nil
+	}
+
+	// loop expands the call e (see loopCall) into statements, appended to
+	// f.out, and returns the expression for its result (nil for ForEach).
+	mut fn loop(e *syntax.CallExpr, lc *LoopCall) syntax.Expr {
+		if lc.seq != nil {
+			return self.seqLoop(e, lc)
+		}
+		val l = self.l
+		val check = l.check
+		val sel = e.fun.(*syntax.SelectorExpr)
+
+		// Evaluate the receiver and then the other arguments, as the call
+		// would.
+		val recv = self.temp(self.expr(sel.x))
+		var acc *Var
+		var accName *syntax.Name
+		if lc.init != nil {
+			val init = self.expr(lc.init)
+			val fn_ = lc.fns[0]
+			if val n = l.param(fn_, 0); n != nil {
+				acc, accName = check.defs[fn_.Type.paramList[0].name].(*Var), n
+			} else {
+				acc, accName = l.newVar(".acc", check.exprType(e))
+			}
+			self.out = append(self.out, l.define(accName, init))
+		}
+
+		val fn_ = lc.fns[0]
+		l.pos = e.pos()
+		val body = arrowBody(fn_)
+		val res = check.exprType(e)
+		val sliceType = check.exprType(recv)
+
+		var stmts []syntax.Stmt
+		var result syntax.Expr
+		switch lc.method {
+		case "Reduce":
+			stmts = append(stmts, l.rangeLoop(nil, l.param(fn_, 1), recv, []syntax.Stmt([l.assign(l.use(acc), 0, body)])))
+			result = l.use(acc)
+
+		case "ForEach":
+			val st = &syntax.ExprStmt()
+			st.setPos(l.pos)
+			st.x = body
+			stmts = append(stmts, l.rangeLoop(l.param(fn_, 1), l.param(fn_, 0), recv, []syntax.Stmt([st])))
+
+		case "Any", "All":
+			val r, rName = l.newVar(".r", typ[Bool])
+			stmts = append(stmts, l.define(rName, l.boolConst(lc.method == "All")))
+			var cond = body
+			if lc.method == "All" {
+				cond = l.not(body)
+			}
+			val for_ = l.rangeLoop(nil, l.param(fn_, 0), recv, nil)
+			for_.body.list = []syntax.Stmt([l.ifStmt(cond, []syntax.Stmt([l.assign(l.use(r), 0, l.boolConst(lc.method == "Any")), l.breakTo(for_)]))])
+			stmts = append(stmts, for_)
+			result = l.use(r)
+
+		case "Count":
+			val n, nName = l.newVar(".n", typ[Int])
+			stmts = append(stmts, l.define(nName, l.intConst(typ[Int], 0)))
+			val then = []syntax.Stmt([l.assign(l.use(n), syntax.add, l.intConst(typ[Int], 1))])
+			stmts = append(stmts, l.rangeLoop(nil, l.param(fn_, 0), recv, []syntax.Stmt([l.ifStmt(body, then)])))
+			result = l.use(n)
+
+		case "Find", "FindIndex":
+			val r, rName = l.newVar(".r", res)
+			var init syntax.Expr
+			if lc.method == "Find" {
+				init = l.variantValue(res, "None", nil)
+			} else {
+				init = l.intConst(typ[Int], -1)
+			}
+			stmts = append(stmts, l.define(rName, init))
+			val iv, iname = l.newVar(".i", typ[Int])
+			val ev, ename = l.newVar(".x", sliceType.underlying().(*Slice).elem_)
+			var x syntax.Expr = l.use(ev)
+			var elemName = l.param(fn_, 0)
+			if elemName != nil {
+				x = l.use(check.defs[fn_.Type.paramList[0].name].(*Var))
+			} else {
+				elemName = ename
+			}
+			var found syntax.Expr = l.use(iv)
+			if lc.method == "Find" {
+				found = l.variantValue(res, "Some", x)
+			}
+			val for_ = l.rangeLoop(iname, elemName, recv, nil)
+			for_.body.list = []syntax.Stmt([l.ifStmt(body, []syntax.Stmt([l.assign(l.use(r), 0, found), l.breakTo(for_)]))])
+			stmts = append(stmts, for_)
+			result = l.use(r)
+		}
+
+		// The arrow function's body may itself need flattening.
+		for s in stmts {
+			self.out = append(self.out, l.check.flattenStmt(s)...)
+		}
+		return result
+	}
+}
+

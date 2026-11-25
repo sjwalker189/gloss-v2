@@ -1,0 +1,244 @@
+// Copyright 2018 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package escape
+
+
+import (
+	"cmd/glossc/backend/ir"
+	"cmd/glossc/backend/typecheck"
+	"cmd/glossc/backend/types"
+)
+
+fn isSliceSelfAssign(dst, src ir.Node) bool {
+	// Detect the following special case.
+	//
+	//	func (b *Buffer) Foo() {
+	//		n, m := ...
+	//		b.buf = b.buf[n:m]
+	//	}
+	//
+	// This assignment is a no-op for escape analysis,
+	// it does not store any new pointers into b that were not already there.
+	// However, without this special case b will escape, because we assign to OIND/ODOTPTR.
+	// Here we assume that the statement will not contain calls,
+	// that is, that order will move any calls to init.
+	// Otherwise base ONAME value could change between the moments
+	// when we evaluate it for dst and for src.
+
+	// dst is ONAME dereference.
+	var dstX ir.Node
+	switch dst.op() {
+	default:
+		return false
+	case ir.oderef:
+		val dst = dst.(*ir.StarExpr)
+		dstX = dst.x
+	case ir.odotptr:
+		val dst = dst.(*ir.SelectorExpr)
+		dstX = dst.x
+	}
+	if dstX.op() != ir.oname {
+		return false
+	}
+	// src is a slice operation.
+	switch src.op() {
+	case ir.oslice, ir.oslice3, ir.oslicestr:
+		// OK.
+	case ir.oslicearr, ir.oslice3ARR:
+		// Since arrays are embedded into containing object,
+		// slice of non-pointer array will introduce a new pointer into b that was not already there
+		// (pointer to b itself). After such assignment, if b contents escape,
+		// b escapes as well. If we ignore such OSLICEARR, we will conclude
+		// that b does not escape when b contents do.
+		//
+		// Pointer to an array is OK since it's not stored inside b directly.
+		// For slicing an array (not pointer to array), there is an implicit OADDR.
+		// We check that to determine non-pointer array slicing.
+		val src = src.(*ir.SliceExpr)
+		if src.x.op() == ir.oaddr {
+			return false
+		}
+	default:
+		return false
+	}
+	// slice is applied to ONAME dereference.
+	var baseX ir.Node
+	switch val base = src.(*ir.SliceExpr).x; base.op() {
+	default:
+		return false
+	case ir.oderef:
+		val base = base.(*ir.StarExpr)
+		baseX = base.x
+	case ir.odotptr:
+		val base = base.(*ir.SelectorExpr)
+		baseX = base.x
+	}
+	if baseX.op() != ir.oname {
+		return false
+	}
+	// dst and src reference the same base ONAME.
+	return dstX.(*ir.Name) == baseX.(*ir.Name)
+}
+
+// isSelfAssign reports whether assignment from src to dst can
+// be ignored by the escape analysis as it's effectively a self-assignment.
+fn isSelfAssign(dst, src ir.Node) bool {
+	if isSliceSelfAssign(dst, src) {
+		return true
+	}
+
+	// Detect trivial assignments that assign back to the same object.
+	//
+	// It covers these cases:
+	//	val.x = val.y
+	//	val.x[i] = val.y[j]
+	//	val.x1.x2 = val.x1.y2
+	//	... etc
+	//
+	// These assignments do not change assigned object lifetime.
+
+	if dst == nil || src == nil || dst.op() != src.op() {
+		return false
+	}
+
+	// The expression prefix must be both "safe" and identical.
+	switch dst.op() {
+	case ir.odot, ir.odotptr:
+		// Safe trailing accessors that are permitted to differ.
+		val dst = dst.(*ir.SelectorExpr)
+		val src = src.(*ir.SelectorExpr)
+		return ir.sameSafeExpr(dst.x, src.x)
+	case ir.oindex:
+		val dst = dst.(*ir.IndexExpr)
+		val src = src.(*ir.IndexExpr)
+		if mayAffectMemory(dst.index) || mayAffectMemory(src.index) {
+			return false
+		}
+		return ir.sameSafeExpr(dst.x, src.x)
+	default:
+		return false
+	}
+}
+
+// mayAffectMemory reports whether evaluation of n may affect the program's
+// memory state. If the expression can't affect memory state, then it can be
+// safely ignored by the escape analysis.
+fn mayAffectMemory(n ir.Node) bool {
+	// We may want to use a list of "memory safe" ops instead of generally
+	// "side-effect free", which would include all calls and other ops that can
+	// allocate or change global state. For now, it's safer to start with the latter.
+	//
+	// We're ignoring things like division by zero, index out of range,
+	// and nil pointer dereference here.
+
+	// TODO(rsc): It seems like it should be possible to replace this with
+	// an ir.Any looking for any op that's not the ones in the case statement.
+	// But that produces changes in the compiled output detected by buildall.
+	switch n.op() {
+	case ir.oname, ir.oliteral, ir.onil:
+		return false
+
+	case ir.oadd, ir.osub, ir.oor, ir.oxor, ir.omul, ir.olsh, ir.orsh, ir.oand, ir.oandnot, ir.odiv, ir.omod:
+		val n = n.(*ir.BinaryExpr)
+		return mayAffectMemory(n.x) || mayAffectMemory(n.y)
+
+	case ir.oindex:
+		val n = n.(*ir.IndexExpr)
+		return mayAffectMemory(n.x) || mayAffectMemory(n.index)
+
+	case ir.oconvnop, ir.oconv:
+		val n = n.(*ir.ConvExpr)
+		return mayAffectMemory(n.x)
+
+	case ir.olen, ir.ocap, ir.onot, ir.obitnot, ir.oplus, ir.oneg:
+		val n = n.(*ir.UnaryExpr)
+		return mayAffectMemory(n.x)
+
+	case ir.odot, ir.odotptr:
+		val n = n.(*ir.SelectorExpr)
+		return mayAffectMemory(n.x)
+
+	case ir.oderef:
+		val n = n.(*ir.StarExpr)
+		return mayAffectMemory(n.x)
+
+	default:
+		return true
+	}
+}
+
+// HeapAllocReason returns the reason the given Node must be heap
+// allocated, or the empty string if it doesn't.
+pub fn heapAllocReason(n ir.Node) string {
+	if n == nil || n.Type() == nil {
+		return ""
+	}
+
+	// Parameters are always passed via the stack.
+	if n.op() == ir.oname {
+		val n = n.(*ir.Name)
+		if n.class == ir.pparam || n.class == ir.pparamout {
+			return ""
+		}
+	}
+
+	if n.Type().size() > ir.maxStackVarSize {
+		return "too large for stack"
+	}
+	if n.Type().alignment() > i64(types.ptrSize) {
+		return "too aligned for stack"
+	}
+
+	if (n.op() == ir.onew || n.op() == ir.optrlit) && n.Type().elem().size() > ir.maxImplicitStackVarSize {
+		return "too large for stack"
+	}
+	if (n.op() == ir.onew || n.op() == ir.optrlit) && n.Type().elem().alignment() > i64(types.ptrSize) {
+		return "too aligned for stack"
+	}
+
+	if n.op() == ir.oclosure && typecheck.closureType(n.(*ir.ClosureExpr)).size() > ir.maxImplicitStackVarSize {
+		return "too large for stack"
+	}
+	if n.op() == ir.omethvalue && typecheck.methodValueType(n.(*ir.SelectorExpr)).size() > ir.maxImplicitStackVarSize {
+		return "too large for stack"
+	}
+
+	if n.op() == ir.omakeslice {
+		val n = n.(*ir.MakeExpr)
+
+		var r = n.cap
+		if n.cap == nil {
+			r = n.len
+		}
+
+		val elem = n.Type().elem()
+		if elem.size() == 0 {
+			// TODO: stack allocate these? See #65685.
+			return "zero-sized element"
+		}
+		if !ir.isSmallIntConst(r) {
+			// For non-constant sizes, we do a hybrid approach:
+			//
+			// if cap <= K {
+			//     var backing [K]E
+			//     s = backing[:len:cap]
+			// } else {
+			//     s = makeslice(E, len, cap)
+			// }
+			//
+			// It costs a constant amount of stack space, but may
+			// avoid a heap allocation.
+			// Note we have to be careful that assigning s[i] = v
+			// still escapes v, because we forbid heap->stack pointers.
+			// Implementation is in ../walk/builtin.go:walkMakeSlice.
+			return ""
+		}
+		if ir.int64Val(r) > ir.maxImplicitStackVarSize/elem.size() {
+			return "too large for stack"
+		}
+	}
+
+	return ""
+}

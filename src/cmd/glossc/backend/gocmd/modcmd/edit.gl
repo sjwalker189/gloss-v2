@@ -1,0 +1,690 @@
+// Copyright 2018 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// go mod edit
+
+package modcmd
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+
+	"cmd/glossc/backend/gocmd/base"
+	"cmd/glossc/backend/gocmd/gover"
+	"cmd/glossc/backend/gocmd/lockedfile"
+	"cmd/glossc/backend/gocmd/modfetch"
+	"cmd/glossc/backend/gocmd/modload"
+
+	"golang.org/x/mod/modfile"
+	"golang.org/x/mod/module"
+)
+
+var cmdEdit = &base.Command(
+	usageLine: "go mod edit [editing flags] [-fmt|-print|-json] [go.mod]",
+	short:     "edit go.mod from tools or scripts",
+	long: `
+Edit provides a command-line interface for editing go.mod,
+for use primarily by tools or scripts. It reads only go.mod;
+it does not look up information about the modules involved.
+By default, edit reads and writes the go.mod file of the main module,
+but a different target file can be specified after the editing flags.
+
+The editing flags specify a sequence of editing operations.
+
+The -fmt flag reformats the go.mod file without making other changes.
+This reformatting is also implied by any other modifications that use or
+rewrite the go.mod file. The only time this flag is needed is if no other
+flags are specified, as in 'go mod edit -fmt'.
+
+The -module flag changes the module's path (the go.mod file's module line).
+
+The -godebug=key=value flag adds a godebug key=value line,
+replacing any existing godebug lines with the given key.
+
+The -dropgodebug=key flag drops any existing godebug lines
+with the given key.
+
+The -require=path@version and -droprequire=path flags
+add and drop a requirement on the given module path and version.
+Note that -require overrides any existing requirements on path.
+These flags are mainly for tools that understand the module graph.
+Users should prefer 'go get path@version' or 'go get path@none',
+which make other go.mod adjustments as needed to satisfy
+constraints imposed by other modules.
+
+The -go=version flag sets the expected Go language version.
+This flag is mainly for tools that understand Go version dependencies.
+It takes a version like "1.26" or "1.26.2".
+Using the version "none" removes the go directive.
+Users should prefer 'go get go@version'.
+
+The -toolchain=name flag sets the Go toolchain to use.
+This flag is mainly for tools that understand Go version dependencies.
+It takes a toolchain name like "go1.26" or "go1.26.2".
+Using the name "none" removes the toolchain directive.
+Users should prefer 'go get toolchain@version'.
+
+The -exclude=path@version and -dropexclude=path@version flags
+add and drop an exclusion for the given module path and version.
+Note that -exclude=path@version is a no-op if that exclusion already exists.
+
+The -replace=old[@v]=new[@v] flag adds a replacement of the given
+module path and version pair. If the @v in old@v is omitted, a
+replacement without a version on the left side is added, which applies
+to all versions of the old module path. If the @v in new@v is omitted,
+the new path should be a local module root directory, not a module
+path. Note that -replace overrides any redundant replacements for old[@v],
+so omitting @v will drop existing replacements for specific versions.
+
+The -dropreplace=old[@v] flag drops a replacement of the given
+module path and version pair. If the @v is omitted, a replacement without
+a version on the left side is dropped.
+
+The -retract=version and -dropretract=version flags add and drop a
+retraction on the given version. The version may be a single version
+like "v1.2.3" or a closed interval like "[v1.1.0,v1.1.9]". Note that
+-retract=version is a no-op if that retraction already exists.
+
+The -tool=path and -droptool=path flags add and drop a tool declaration
+for the given path.
+
+The -ignore=path and -dropignore=path flags add and drop a ignore declaration
+for the given path.
+
+The -godebug, -dropgodebug, -require, -droprequire, -exclude, -dropexclude,
+-replace, -dropreplace, -retract, -dropretract, -tool, -droptool, -ignore,
+and -dropignore editing flags may be repeated, and the changes are applied
+in the order given.
+
+The -print flag prints the final go.mod in its text format instead of
+writing it back to go.mod.
+
+The -json flag prints the final go.mod file in JSON format instead of
+writing it back to go.mod. The JSON output corresponds to these Go types:
+
+	type GoMod struct {
+		Module    ModPath
+		Go        string
+		Toolchain string
+		Godebug   []Godebug
+		Require   []Require
+		Exclude   []Module
+		Replace   []Replace
+		Retract   []Retract
+		Tool      []Tool
+		Ignore    []Ignore
+	}
+
+	type Module struct {
+		Path    string
+		Version string
+	}
+
+	type ModPath struct {
+		Path       string
+		Deprecated string
+	}
+
+	type Godebug struct {
+		Key   string
+		Value string
+	}
+
+	type Require struct {
+		Path     string
+		Version  string
+		Indirect bool
+	}
+
+	type Replace struct {
+		Old Module
+		New Module
+	}
+
+	type Retract struct {
+		Low       string
+		High      string
+		Rationale string
+	}
+
+	type Tool struct {
+		Path string
+	}
+
+	type Ignore struct {
+		Path string
+	}
+
+Retract entries representing a single version (not an interval) will have
+the "Low" and "High" fields set to the same value.
+
+Note that this only describes the go.mod file itself, not other modules
+referred to indirectly. For the full set of modules available to a build,
+use 'go list -m -json all'.
+
+Edit also provides the -C, -n, and -x build flags.
+
+See https://go.dev/ref/mod#go-mod-edit for more about 'go mod edit'.
+	`,
+)
+
+var (
+	editFmt       = cmdEdit.flag.bool("fmt", false, "")
+	editGo        = cmdEdit.flag.string("go", "", "")
+	editToolchain = cmdEdit.flag.string("toolchain", "", "")
+	editJSON      = cmdEdit.flag.bool("json", false, "")
+	editPrint     = cmdEdit.flag.bool("print", false, "")
+	editModule    = cmdEdit.flag.string("module", "", "")
+	edits         []fn(*modfile.File) // edits specified in flags
+)
+
+type FlagFunc fn(string) {
+	pub fn string() string     { return "" }
+
+	pub fn set(s string) error { self(s); return nil }
+}
+
+
+fn init() {
+	cmdEdit.run = runEdit // break init cycle
+
+	cmdEdit.flag.Var(FlagFunc(flagGodebug), "godebug", "")
+	cmdEdit.flag.Var(FlagFunc(flagDropGodebug), "dropgodebug", "")
+	cmdEdit.flag.Var(FlagFunc(flagRequire), "require", "")
+	cmdEdit.flag.Var(FlagFunc(flagDropRequire), "droprequire", "")
+	cmdEdit.flag.Var(FlagFunc(flagExclude), "exclude", "")
+	cmdEdit.flag.Var(FlagFunc(flagDropExclude), "dropexclude", "")
+	cmdEdit.flag.Var(FlagFunc(flagReplace), "replace", "")
+	cmdEdit.flag.Var(FlagFunc(flagDropReplace), "dropreplace", "")
+	cmdEdit.flag.Var(FlagFunc(flagRetract), "retract", "")
+	cmdEdit.flag.Var(FlagFunc(flagDropRetract), "dropretract", "")
+	cmdEdit.flag.Var(FlagFunc(flagTool), "tool", "")
+	cmdEdit.flag.Var(FlagFunc(flagDropTool), "droptool", "")
+	cmdEdit.flag.Var(FlagFunc(flagIgnore), "ignore", "")
+	cmdEdit.flag.Var(FlagFunc(flagDropIgnore), "dropignore", "")
+
+	base.addBuildFlagsNX(&cmdEdit.flag)
+	base.addChdirFlag(&cmdEdit.flag)
+	base.addModCommonFlags(&cmdEdit.flag)
+}
+
+fn runEdit(ctx context.Context, cmd *base.Command, args []string) {
+	val moduleLoader = modload.newLoader()
+	val anyFlags = *editModule != "" ||
+		*editGo != "" ||
+		*editToolchain != "" ||
+		*editJSON ||
+		*editPrint ||
+		*editFmt ||
+		len(edits) > 0
+
+	if !anyFlags {
+		base.fatalf("go: no flags specified (see 'go help mod edit').")
+	}
+
+	if *editJSON && *editPrint {
+		base.fatalf("go: cannot use both -json and -print")
+	}
+
+	if len(args) > 1 {
+		base.fatalf("go: too many arguments")
+	}
+	var gomod string
+	if len(args) == 1 {
+		gomod = args[0]
+	} else {
+		gomod = moduleLoader.modFilePath()
+	}
+
+	if *editModule != "" {
+		var err = module.checkImportPath(*editModule)
+		if err == nil {
+			err = modload.checkReservedModulePath(*editModule)
+		}
+		if err != nil {
+			base.fatalf("go: invalid -module: %v", err)
+		}
+	}
+
+	if *editGo != "" && *editGo != "none" {
+		if !modfile.goVersionRE.matchString(*editGo) {
+			base.fatalf(`go mod: invalid -go option; expecting something like "-go %s"`, gover.local())
+		}
+	}
+	if *editToolchain != "" && *editToolchain != "none" {
+		if !modfile.toolchainRE.matchString(*editToolchain) {
+			base.fatalf(`go mod: invalid -toolchain option; expecting something like "-toolchain go%s"`, gover.local())
+		}
+	}
+
+	val data, err = lockedfile.read(gomod)
+	if err != nil {
+		base.fatal(err)
+	}
+
+	val modFile, err = modfile.parse(gomod, data, nil)
+	if err != nil {
+		base.fatalf("go: errors parsing %s:\n%s", base.shortPath(gomod), err)
+	}
+
+	if *editModule != "" {
+		modFile.addModuleStmt(*editModule)
+	}
+
+	if *editGo == "none" {
+		modFile.dropGoStmt()
+	} else if *editGo != "" {
+		if val err = modFile.addGoStmt(*editGo); err != nil {
+			base.fatalf("go: internal error: %v", err)
+		}
+	}
+	if *editToolchain == "none" {
+		modFile.dropToolchainStmt()
+	} else if *editToolchain != "" {
+		if val err = modFile.addToolchainStmt(*editToolchain); err != nil {
+			base.fatalf("go: internal error: %v", err)
+		}
+	}
+
+	if len(edits) > 0 {
+		for edit in edits {
+			edit(modFile)
+		}
+	}
+	modFile.sortBlocks()
+	modFile.cleanup() // clean file after edits
+
+	if *editJSON {
+		editPrintJSON(modFile)
+		return
+	}
+
+	var out, err = modFile.format()
+	if err != nil {
+		base.fatal(err)
+	}
+
+	if *editPrint {
+		os.stdout.write(out)
+		return
+	}
+
+	// Make a best-effort attempt to acquire the side lock, only to exclude
+	// previous versions of the 'go' command from making simultaneous edits.
+	if val unlock, err = modfetch.sideLock(ctx); err == nil {
+		defer unlock()
+	}
+
+	err = lockedfile.transform(gomod, fn(lockedData []byte) ([]byte, error) {
+		if !bytes.equal(lockedData, data) {
+			return nil, errors.new("go.mod changed during editing; not overwriting")
+		}
+		return out, nil
+	})
+	if err != nil {
+		base.fatal(err)
+	}
+}
+
+// parsePathVersion parses -flag=arg expecting arg to be path@version.
+fn parsePathVersion(flag, arg string) (path, version string) {
+	val before, after, found, err = modload.parsePathVersion(arg)
+	if err != nil {
+		base.fatalf("go: -%s=%s: %v", flag, arg, err)
+	}
+	if !found {
+		base.fatalf("go: -%s=%s: need path@version", flag, arg)
+	}
+	path, version = strings.trimSpace(before), strings.trimSpace(after)
+	if val err = module.checkImportPath(path); err != nil {
+		base.fatalf("go: -%s=%s: invalid path: %v", flag, arg, err)
+	}
+
+	if !allowedVersionArg(version) {
+		base.fatalf("go: -%s=%s: invalid version %q", flag, arg, version)
+	}
+
+	return path, version
+}
+
+// parsePath parses -flag=arg expecting arg to be path (not path@version).
+fn parsePath(flag, arg string) (path string) {
+	if strings.contains(arg, "@") {
+		base.fatalf("go: -%s=%s: need just path, not path@version", flag, arg)
+	}
+	path = arg
+	if val err = module.checkImportPath(path); err != nil {
+		base.fatalf("go: -%s=%s: invalid path: %v", flag, arg, err)
+	}
+	return path
+}
+
+// parsePathVersionOptional parses path[@version], using adj to
+// describe any errors.
+fn parsePathVersionOptional(adj, arg string, allowDirPath bool) (path, version string, err error) {
+	if allowDirPath && modfile.isDirectoryPath(arg) {
+		return arg, "", nil
+	}
+	var before string
+	var after string
+	var found bool
+	before, after, found, err = modload.parsePathVersion(arg)
+	if err != nil {
+		return "", "", err
+	}
+	if !found {
+		path = arg
+	} else {
+		path, version = strings.trimSpace(before), strings.trimSpace(after)
+	}
+	if val err = module.checkImportPath(path); err != nil {
+		return path, version, fmt.errorf("invalid %s path: %v", adj, err)
+	}
+	if path != arg && !allowedVersionArg(version) {
+		return path, version, fmt.errorf("invalid %s version: %q", adj, version)
+	}
+	return path, version, nil
+}
+
+// parseVersionInterval parses a single version like "v1.2.3" or a closed
+// interval like "[v1.2.3,v1.4.5]". Note that a single version has the same
+// representation as an interval with equal upper and lower bounds: both
+// Low and High are set.
+fn parseVersionInterval(arg string) (modfile.VersionInterval, error) {
+	if !strings.hasPrefix(arg, "[") {
+		if !allowedVersionArg(arg) {
+			return modfile.VersionInterval(), fmt.errorf("invalid version: %q", arg)
+		}
+		return modfile.VersionInterval(low: arg, high: arg), nil
+	}
+	if !strings.hasSuffix(arg, "]") {
+		return modfile.VersionInterval(), fmt.errorf("invalid version interval: %q", arg)
+	}
+	val s = arg[1 : len(arg)-1]
+	val before, after, found = stringsCut(s, ",")
+	if !found {
+		return modfile.VersionInterval(), fmt.errorf("invalid version interval: %q", arg)
+	}
+	val low = strings.trimSpace(before)
+	val high = strings.trimSpace(after)
+	if !allowedVersionArg(low) || !allowedVersionArg(high) {
+		return modfile.VersionInterval(), fmt.errorf("invalid version interval: %q", arg)
+	}
+	return modfile.VersionInterval(low: low, high: high), nil
+}
+
+// allowedVersionArg returns whether a token may be used as a version in go.mod.
+// We don't call modfile.CheckPathVersion, because that insists on versions
+// being in semver form, but here we want to allow versions like "master" or
+// "1234abcdef", which the go command will resolve the next time it runs (or
+// during -fix).  Even so, we need to make sure the version is a valid token.
+fn allowedVersionArg(arg string) bool {
+	return !modfile.mustQuote(arg)
+}
+
+// flagGodebug implements the -godebug flag.
+fn flagGodebug(arg string) {
+	val key, value, ok = stringsCut(arg, "=")
+	if !ok || strings.containsAny(arg, "\"`',") {
+		base.fatalf("go: -godebug=%s: need key=value", arg)
+	}
+	edits = append(edits, fn(f *modfile.File) {
+		if val err = f.addGodebug(key, value); err != nil {
+			base.fatalf("go: -godebug=%s: %v", arg, err)
+		}
+	})
+}
+
+// flagDropGodebug implements the -dropgodebug flag.
+fn flagDropGodebug(arg string) {
+	edits = append(edits, fn(f *modfile.File) {
+		if val err = f.dropGodebug(arg); err != nil {
+			base.fatalf("go: -dropgodebug=%s: %v", arg, err)
+		}
+	})
+}
+
+// flagRequire implements the -require flag.
+fn flagRequire(arg string) {
+	val path, version = parsePathVersion("require", arg)
+	edits = append(edits, fn(f *modfile.File) {
+		if val err = f.addRequire(path, version); err != nil {
+			base.fatalf("go: -require=%s: %v", arg, err)
+		}
+	})
+}
+
+// flagDropRequire implements the -droprequire flag.
+fn flagDropRequire(arg string) {
+	val path = parsePath("droprequire", arg)
+	edits = append(edits, fn(f *modfile.File) {
+		if val err = f.dropRequire(path); err != nil {
+			base.fatalf("go: -droprequire=%s: %v", arg, err)
+		}
+	})
+}
+
+// flagExclude implements the -exclude flag.
+fn flagExclude(arg string) {
+	val path, version = parsePathVersion("exclude", arg)
+	edits = append(edits, fn(f *modfile.File) {
+		if val err = f.addExclude(path, version); err != nil {
+			base.fatalf("go: -exclude=%s: %v", arg, err)
+		}
+	})
+}
+
+// flagDropExclude implements the -dropexclude flag.
+fn flagDropExclude(arg string) {
+	val path, version = parsePathVersion("dropexclude", arg)
+	edits = append(edits, fn(f *modfile.File) {
+		if val err = f.dropExclude(path, version); err != nil {
+			base.fatalf("go: -dropexclude=%s: %v", arg, err)
+		}
+	})
+}
+
+// flagReplace implements the -replace flag.
+fn flagReplace(arg string) {
+	val before, after, found = stringsCut(arg, "=")
+	if !found {
+		base.fatalf("go: -replace=%s: need old[@v]=new[@w] (missing =)", arg)
+	}
+	val old, new = strings.trimSpace(before), strings.trimSpace(after)
+	if strings.hasPrefix(new, ">") {
+		base.fatalf("go: -replace=%s: separator between old and new is =, not =>", arg)
+	}
+	val oldPath, oldVersion, err = parsePathVersionOptional("old", old, false)
+	if err != nil {
+		base.fatalf("go: -replace=%s: %v", arg, err)
+	}
+	val newPath, newVersion, err = parsePathVersionOptional("new", new, true)
+	if err != nil {
+		base.fatalf("go: -replace=%s: %v", arg, err)
+	}
+	if newPath == new && !modfile.isDirectoryPath(new) {
+		base.fatalf("go: -replace=%s: unversioned new path must be local directory", arg)
+	}
+
+	edits = append(edits, fn(f *modfile.File) {
+		if val err = f.addReplace(oldPath, oldVersion, newPath, newVersion); err != nil {
+			base.fatalf("go: -replace=%s: %v", arg, err)
+		}
+	})
+}
+
+// flagDropReplace implements the -dropreplace flag.
+fn flagDropReplace(arg string) {
+	val path, version, err = parsePathVersionOptional("old", arg, true)
+	if err != nil {
+		base.fatalf("go: -dropreplace=%s: %v", arg, err)
+	}
+	edits = append(edits, fn(f *modfile.File) {
+		if val err = f.dropReplace(path, version); err != nil {
+			base.fatalf("go: -dropreplace=%s: %v", arg, err)
+		}
+	})
+}
+
+// flagRetract implements the -retract flag.
+fn flagRetract(arg string) {
+	val vi, err = parseVersionInterval(arg)
+	if err != nil {
+		base.fatalf("go: -retract=%s: %v", arg, err)
+	}
+	edits = append(edits, fn(f *modfile.File) {
+		if val err = f.addRetract(vi, ""); err != nil {
+			base.fatalf("go: -retract=%s: %v", arg, err)
+		}
+	})
+}
+
+// flagDropRetract implements the -dropretract flag.
+fn flagDropRetract(arg string) {
+	val vi, err = parseVersionInterval(arg)
+	if err != nil {
+		base.fatalf("go: -dropretract=%s: %v", arg, err)
+	}
+	edits = append(edits, fn(f *modfile.File) {
+		if val err = f.dropRetract(vi); err != nil {
+			base.fatalf("go: -dropretract=%s: %v", arg, err)
+		}
+	})
+}
+
+// flagTool implements the -tool flag.
+fn flagTool(arg string) {
+	val path = parsePath("tool", arg)
+	edits = append(edits, fn(f *modfile.File) {
+		if val err = f.addTool(path); err != nil {
+			base.fatalf("go: -tool=%s: %v", arg, err)
+		}
+	})
+}
+
+// flagDropTool implements the -droptool flag.
+fn flagDropTool(arg string) {
+	val path = parsePath("droptool", arg)
+	edits = append(edits, fn(f *modfile.File) {
+		if val err = f.dropTool(path); err != nil {
+			base.fatalf("go: -droptool=%s: %v", arg, err)
+		}
+	})
+}
+
+// flagIgnore implements the -ignore flag.
+fn flagIgnore(arg string) {
+	edits = append(edits, fn(f *modfile.File) {
+		if val err = f.addIgnore(arg); err != nil {
+			base.fatalf("go: -ignore=%s: %v", arg, err)
+		}
+	})
+}
+
+// flagDropIgnore implements the -dropignore flag.
+fn flagDropIgnore(arg string) {
+	edits = append(edits, fn(f *modfile.File) {
+		if val err = f.dropIgnore(arg); err != nil {
+			base.fatalf("go: -dropignore=%s: %v", arg, err)
+		}
+	})
+}
+
+// fileJSON is the -json output data structure.
+struct FileJSON {
+	pub module    EditModuleJSON
+	pub Go        string           `json:",omitempty"`
+	pub toolchain string           `json:",omitempty"`
+	pub goDebug   []DebugJSON      `json:",omitempty"`
+	pub require   []RequireJSON    `json:",omitempty"`
+	pub exclude   []module.Version `json:",omitempty"`
+	pub replace   []ReplaceJSON    `json:",omitempty"`
+	pub retract   []RetractJSON    `json:",omitempty"`
+	pub tool      []ToolJSON       `json:",omitempty"`
+	pub ignore    []IgnoreJSON     `json:",omitempty"`
+}
+
+struct EditModuleJSON {
+	pub path       string
+	pub deprecated string `json:",omitempty"`
+}
+
+struct DebugJSON {
+	pub key   string
+	pub value string
+}
+
+struct RequireJSON {
+	pub path     string
+	pub version  string `json:",omitempty"`
+	pub indirect bool   `json:",omitempty"`
+}
+
+struct ReplaceJSON {
+	pub old module.Version
+	pub new module.Version
+}
+
+struct RetractJSON {
+	pub low       string `json:",omitempty"`
+	pub high      string `json:",omitempty"`
+	pub rationale string `json:",omitempty"`
+}
+
+struct ToolJSON {
+	pub path string
+}
+
+struct IgnoreJSON {
+	pub path string
+}
+
+// editPrintJSON prints the -json output.
+fn editPrintJSON(modFile *modfile.File) {
+	var f FileJSON
+	if modFile.module != nil {
+		f.module = EditModuleJSON(
+			path:       modFile.module.mod.path,
+			deprecated: modFile.module.deprecated,
+		)
+	}
+	if modFile.Go != nil {
+		f.Go = modFile.Go.version
+	}
+	if modFile.toolchain != nil {
+		f.toolchain = modFile.toolchain.name
+	}
+	for r in modFile.require {
+		f.require = append(f.require, RequireJSON(path: r.mod.path, version: r.mod.version, indirect: r.indirect))
+	}
+	for x in modFile.exclude {
+		f.exclude = append(f.exclude, x.mod)
+	}
+	for r in modFile.replace {
+		f.replace = append(f.replace, ReplaceJSON(r.old, r.new))
+	}
+	for r in modFile.retract {
+		f.retract = append(f.retract, RetractJSON(r.low, r.high, r.rationale))
+	}
+	for t in modFile.tool {
+		f.tool = append(f.tool, ToolJSON(t.path))
+	}
+	for i in modFile.ignore {
+		f.ignore = append(f.ignore, IgnoreJSON(i.path))
+	}
+	for d in modFile.godebug {
+		f.goDebug = append(f.goDebug, DebugJSON(d.key, d.value))
+	}
+	var data, err = json.marshalIndent(&f, "", "\t")
+	if err != nil {
+		base.fatalf("go: internal error: %v", err)
+	}
+	data = append(data, '\n')
+	os.stdout.write(data)
+}

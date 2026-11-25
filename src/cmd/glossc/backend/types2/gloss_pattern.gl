@@ -1,0 +1,268 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// This file implements type checking of Gloss pattern switches:
+//
+//	switch shape {
+//	case .Circle{r}:             // r is bound to the payload's field r
+//	case .Rect{w, h} if w == h:  // a guard
+//	case .Rect{w: 0}, .Empty:    // several patterns; 0 is compared
+//	case .Rect{w, h}:
+//	}
+//
+// A switch on a value of an enum or tuple type is a pattern switch. Its
+// cases are patterns:
+//
+//	_            matches anything
+//	x            matches anything and binds x (in sub-patterns), unless
+//	             x denotes a constant, which is compared
+//	V, .V, T.V   matches variant V of the enum type (with any payload)
+//	.V(p, ...)   matches tuple variant V whose elements match p, ...
+//	.V{f: p, g}  matches struct variant V whose field f matches p; g is
+//	             short for g: g
+//	(p, ...)     matches a tuple whose elements match p, ...
+//	expr         matches values equal to expr
+//
+// A pattern switch without a default clause must be exhaustive: every
+// value of the switched type must be matched by a clause without a guard.
+// Pattern switches are lowered to ordinary Go code by gloss_lower.go.
+
+package types2
+
+import (
+	"cmd/glossc/backend/syntax"
+	"go/constant"
+
+)
+
+type PatKind int
+
+const (
+	patWild PatKind = 0 // _
+	patBind PatKind = 1                   // x
+	patVariant PatKind = 2                // V, V(...), V{...}
+	patTuple PatKind = 3                  // (p, ...)
+	patValue PatKind = 4                  // expr
+	patUnion PatKind = 5                  // T (a member type of a union), binding v if not nil
+	patDeref PatKind = 6                  // a pattern matching the value of a Ref (elems[0])
+)
+
+// A pattern is a checked pattern.
+struct Pattern {
+	kind  PatKind
+	typ   Type           // type of the values matched
+	v     *Var           // patBind
+	index int            // patVariant: variant index
+	elems []PatElem      // patVariant: payload field patterns; patTuple: element patterns
+	value syntax.Expr    // patValue: the (checked) expression compared to
+	val   constant.Value // patValue: constant value, or nil
+	expr  syntax.Expr    // the pattern's syntax
+}
+
+// A patElem is the pattern for field field of a variant's payload or of
+// a tuple.
+struct PatElem {
+	field int
+	pat   *Pattern
+}
+
+// isPatternSubject reports whether a switch on values of type t is a
+// pattern switch.
+fn isPatternSubject(t Type) bool {
+	var t_ = t
+	if val base = refBase(t_); base != nil {
+		t_ = base // patterns match the value of a Ref
+	}
+	return asEnumType(t_) != nil || asTupleType(t_) != nil || asUnionType(t_) != nil
+}
+
+// refBase returns T if t is a Ref[T] (a pointer type), or nil.
+fn refBase(t Type) Type {
+	if val p, _ = unalias(t).(*Pointer); p != nil {
+		return p.base
+	}
+	return nil
+}
+
+// isDerefPattern reports whether e, a pattern for values of type Ref[T],
+// matches the value of the Ref: whether it is a variant, tuple or
+// literal pattern rather than a wildcard or a binding.
+fn isDerefPattern(e syntax.Expr, typ Type) bool {
+	val base = refBase(typ)
+	if base == nil || asEnumType(base) == nil && asTupleType(base) == nil && asUnionType(base) == nil {
+		return false
+	}
+	switch val e = syntax.unparen(e); typeof(e) {
+	case *syntax.ImplicitSelector, *syntax.SelectorExpr, *syntax.CallExpr, *syntax.CompositeLit, *syntax.TupleExpr:
+		return true
+	case *syntax.Name:
+		// A variant of the enum written without a dot, such as Leaf.
+		if val es = asEnumType(base); es != nil {
+			return enumVariantIndex(es, e.value) >= 0
+		}
+	}
+	return false
+}
+
+// A patternClause is a clause of a pattern switch.
+struct PatternClause {
+	clause *syntax.CaseClause
+	pats   []*Pattern // nil for the default clause
+	binds  []*Var
+}
+
+// A patternSwitch is a checked pattern switch statement or expression.
+struct PatternSwitch {
+	subject Type
+	clauses []*PatternClause
+}
+
+// ----------------------------------------------------------------------------
+// Exhaustiveness
+//
+// uncovered implements the usefulness algorithm of Luc Maranget,
+// "Warnings for pattern matching" (JFP 2007): a set of rows of patterns
+// is exhaustive if a row of wildcards is not useful with respect to it.
+
+// A ctor identifies a constructor of values: a variant (by index), the
+// single constructor of a tuple type, or a constant value.
+struct Ctor {
+	variant int    // variant index, or -1
+	value   string // constant value, or ""
+	unique  *Pattern
+}
+
+var tupleCtor = Ctor(variant: 0)
+
+// ctorOf returns the constructor matched by the pattern p, which is
+// neither a wildcard nor a binding.
+fn ctorOf(p *Pattern) Ctor {
+	switch p.kind {
+	case patVariant, patUnion:
+		return Ctor(variant: p.index)
+	case patTuple, patDeref:
+		return tupleCtor
+	}
+	if p.val != nil {
+		return Ctor(variant: -1, value: p.val.exactString())
+	}
+	return Ctor(variant: -1, unique: p) // matches nothing else
+}
+
+fn isWild(p *Pattern) bool { return p.kind == patWild || p.kind == patBind }
+
+// arity returns the types of the sub-values of constructor c of type t.
+fn arity(t Type, c Ctor) []Type {
+	if val base = refBase(t); base != nil && c.variant == 0 {
+		return []Type([base]) // a Ref's value
+	}
+	if c.variant < 0 || asUnionType(t) != nil {
+		return nil
+	}
+	var s *Struct
+	if val e = asEnumType(t); e != nil {
+		s, _ = enumVariantField(e, c.variant).typ.underlying().(*Struct)
+	} else {
+		s = asTupleType(t)
+	}
+	if s == nil {
+		return nil
+	}
+	val types = make([]Type, len(s.fields))
+	for i, f in s.fields {
+		types[i] = f.typ
+	}
+	return types
+}
+
+// allCtors returns all constructors of type t, if t has finitely many.
+fn allCtors(t Type) ([]Ctor, bool) {
+	if val u = asUnionType(t); u != nil {
+		val ctors = make([]Ctor, len(u.fields)-1)
+		for i, _ in ctors {
+			ctors[i] = Ctor(variant: i)
+		}
+		return ctors, true
+	}
+	if val e = asEnumType(t); e != nil {
+		val ctors = make([]Ctor, numEnumVariants(e))
+		for i, _ in ctors {
+			ctors[i] = Ctor(variant: i)
+		}
+		return ctors, true
+	}
+	if asTupleType(t) != nil || refBase(t) != nil {
+		return []Ctor([tupleCtor]), true
+	}
+	if val b, _ = t.underlying().(*Basic); b != nil && b.info_&isBoolean != 0 {
+		return []Ctor([{variant: -1, value: "false"}, {variant: -1, value: "true"}]), true
+	}
+	return nil, false
+}
+
+// specialize returns the rows matching constructor c of type t in their
+// first column, with the first column replaced by c's sub-patterns.
+fn specialize(rows [][]*Pattern, t Type, c Ctor) [][]*Pattern {
+	val n = len(arity(t, c))
+	var out [][]*Pattern
+	for row in rows {
+		val p = row[0]
+		var sub []*Pattern
+		switch {
+		case isWild(p):
+			sub = wilds(n)
+		case ctorOf(p) == c:
+			sub = wilds(n)
+			for el in p.elems {
+				sub[el.field] = el.pat
+			}
+		default:
+			continue
+		}
+		out = append(out, append(sub, row[1:]...))
+	}
+	return out
+}
+
+// defaultRows returns the rows whose first column is a wildcard, without
+// that column.
+fn defaultRows(rows [][]*Pattern) [][]*Pattern {
+	var out [][]*Pattern
+	for row in rows {
+		if isWild(row[0]) {
+			out = append(out, row[1:])
+		}
+	}
+	return out
+}
+
+fn wilds(n int) []*Pattern {
+	val ps = make([]*Pattern, n)
+	for i, _ in ps {
+		ps[i] = &Pattern(kind: patWild)
+	}
+	return ps
+}
+
+// A patternSwitchStmt is a checked pattern switch statement.
+struct PatternSwitchStmt {
+	stmt *syntax.SwitchStmt
+	*PatternSwitch
+}
+
+// switchWord is the keyword of the switch statement or expression n:
+// switch, or match.
+fn switchWord(n any) string {
+	switch typeof(n) {
+	case *syntax.SwitchStmt:
+		if n.match {
+			return "match"
+		}
+	case *syntax.SwitchExpr:
+		if n.match {
+			return "match"
+		}
+	}
+	return "switch"
+}

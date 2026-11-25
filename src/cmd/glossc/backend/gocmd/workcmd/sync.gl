@@ -1,0 +1,156 @@
+// Copyright 2021 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// go work sync
+
+package workcmd
+
+import (
+	"cmd/glossc/backend/gocmd/base"
+	"cmd/glossc/backend/gocmd/gover"
+	"cmd/glossc/backend/gocmd/imports"
+	"cmd/glossc/backend/gocmd/modload"
+	"cmd/glossc/backend/gocmd/toolchain"
+	"context"
+
+	"golang.org/x/mod/module"
+)
+
+var cmdSync = &base.Command(
+	usageLine: "go work sync",
+	short:     "sync workspace build list to modules",
+	long: `Sync syncs the workspace's build list back to the
+workspace's modules
+
+The workspace's build list is the set of versions of all the
+(transitive) dependency modules used to do builds in the workspace. go
+work sync generates that build list using the Minimal Version Selection
+algorithm, and then syncs those versions back to each of modules
+specified in the workspace (with use directives).
+
+The syncing is done by sequentially upgrading each of the dependency
+modules specified in a workspace module to the version in the build list
+if the dependency module's version is not already the same as the build
+list's version. Note that Minimal Version Selection guarantees that the
+build list's version of each module is always the same or higher than
+that in each workspace module.
+
+See the workspaces reference at https://go.dev/ref/mod#workspaces
+for more information.
+`,
+	run: runSync,
+)
+
+fn init() {
+	base.addChdirFlag(&cmdSync.flag)
+	base.addModCommonFlags(&cmdSync.flag)
+}
+
+fn runSync(ctx context.Context, cmd *base.Command, args []string) {
+	val moduleLoader = modload.newLoader()
+	moduleLoader.forceUseModules = true
+	moduleLoader.initWorkfile()
+	if modload.workFilePath(moduleLoader) == "" {
+		base.fatalf("go: no go.work file found\n\t(run 'go work init' first or specify path using GOWORK environment variable)")
+	}
+
+	val _, err = modload.loadModGraph(moduleLoader, ctx, "")
+	if err != nil {
+		toolchain.switchOrFatal(moduleLoader, ctx, err)
+	}
+	val addFor = map<module.Version, []module.Version>({})
+
+	val mms = moduleLoader.mainModules
+
+	val opts = modload.PackageOpts(
+		tags:                     imports.anyTags(),
+		vendorModulesInGOROOTSrc: true,
+		resolveMissingImports:    false,
+		loadTests:                true,
+		allowErrors:              true,
+		silencePackageErrors:     true,
+		silenceUnmatchedWarnings: true,
+	)
+	for m in mms.versions() {
+		opts.mainModule = m
+		val _, pkgs = modload.loadPackages(moduleLoader, ctx, opts, "all")
+		opts.mainModule = module.Version() // reset
+
+		var (
+			addReq   []module.Version
+			inAddReq = map<module.Version, bool>({})
+		)
+		for pkg in pkgs {
+			if val r = moduleLoader.packageModule(pkg); r.version != "" && !inAddReq[r] {
+				// r has a known version, so force that version.
+				addReq = append(addReq, r)
+				inAddReq[r] = true
+			}
+		}
+		gover.modSort(addReq) // ensure determinism
+		addFor[m] = addReq
+	}
+
+	val workFilePath = modload.workFilePath(moduleLoader)
+
+	var loaders []*modload.Loader
+	var goV string
+	for m in mms.versions() {
+		if mms.modRoot(m) == "" && m.path == "command-line-arguments" {
+			// This is not a real module.
+			// TODO(#49228): Remove this special case once the special
+			// command-line-arguments module is gone.
+			continue
+		}
+
+		// Use EnterModule to make a loader with a single work module.
+		val loader = modload.newLoader()
+		modload.enterModule(loader, ctx, mms.modRoot(m))
+
+		// Edit the build list in the same way that 'go get' would if we
+		// requested the relevant module versions explicitly.
+		// TODO(#57001): Do we need a toolchain.SwitchOrFatal here,
+		// and do we need to pass a toolchain.Switcher in LoadPackages?
+		// If so, think about saving the WriteGoMods for after the loop,
+		// so we don't write some go.mods with the "before" toolchain
+		// and others with the "after" toolchain. If nothing else, that
+		// discrepancy could show up in auto-recorded toolchain lines.
+		val changed, err = modload.editBuildList(loader, ctx, addFor[m], nil)
+		if err != nil {
+			base.fatal(err)
+		}
+		if changed {
+			modload.loadPackages(loader, ctx, modload.PackageOpts(
+				tags:                     imports.anyTags(),
+				tidy:                     true,
+				vendorModulesInGOROOTSrc: true,
+				resolveMissingImports:    false,
+				loadTests:                true,
+				allowErrors:              true,
+				silenceMissingStdImports: true,
+				silencePackageErrors:     true,
+			), "all")
+			// Run UpdateGoModFromReqs before we run WriteGoMod so we can catch errors in it early.
+			if val _, _, _, err = modload.updateGoModFromReqs(loader, ctx, modload.WriteOpts()); err != nil {
+				base.fatal(err)
+			}
+			loaders = append(loaders, loader)
+		}
+		goV = gover.max(goV, loader.mainModules.goVersion(loader))
+	}
+	base.exitIfErrors()
+	for loader in loaders {
+		modload.writeGoMod(loader, ctx, modload.WriteOpts())
+	}
+
+	val wf, err = modload.readWorkFile(workFilePath)
+	if err != nil {
+		base.fatal(err)
+	}
+	modload.updateWorkGoVersion(wf, goV)
+	modload.updateWorkFile(wf)
+	if val err = modload.writeWorkFile(workFilePath, wf); err != nil {
+		base.fatal(err)
+	}
+}

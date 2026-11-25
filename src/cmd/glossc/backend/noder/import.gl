@@ -1,0 +1,339 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package noder
+
+import (
+	"errors"
+	"fmt"
+	"internal/buildcfg"
+	"internal/exportdata"
+	"internal/pkgbits"
+	"os"
+	"path" as pathpkg
+	"runtime"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"cmd/glossc/backend/base"
+	"cmd/glossc/backend/importer"
+	"cmd/glossc/backend/ir"
+	"cmd/glossc/backend/typecheck"
+	"cmd/glossc/backend/types"
+	"cmd/glossc/backend/types2"
+	"cmd/glossc/internal/bio"
+	"cmd/glossc/internal/goobj"
+	"cmd/glossc/internal/objabi"
+)
+
+struct Gcimports {
+	ctxt     *types2.Context
+	packages map<string, *types2.Package>
+
+	pub mut fn Import(path string) (*types2.Package, error) {
+		return self.importFrom(path, "" /* no vendoring */, 0)
+	}
+
+	pub mut fn importFrom(path, srcDir string, mode types2.ImportMode) (*types2.Package, error) {
+		if mode != 0 {
+			panic("mode must be 0")
+		}
+
+		val _, pkg, err = readImportFile(path, typecheck.target, self.ctxt, self.packages)
+		return pkg, err
+	}
+}
+
+fn isDriveLetter(b byte) bool {
+	return 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z'
+}
+
+// is this path a local name? begins with ./ or ../ or /
+fn islocalname(name string) bool {
+	return strings.hasPrefix(name, "/") ||
+		runtime.goos == "windows" && len(name) >= 3 && isDriveLetter(name[0]) && name[1] == ':' && name[2] == '/' ||
+		strings.hasPrefix(name, "./") || name == "." ||
+		strings.hasPrefix(name, "../") || name == ".."
+}
+
+fn openPackage(path string) (*os.File, error) {
+	if islocalname(path) {
+		if base.flag.noLocalImports {
+			return nil, errors.new("local imports disallowed")
+		}
+
+		if base.flag.cfg.packageFile != nil {
+			return os.open(base.flag.cfg.packageFile[path]).get()
+		}
+
+		// try .a before .o.  important for building libraries:
+		// if there is an array.o in the array.a library,
+		// want to find all of array.a, not just array.o.
+		if val file, err = os.open(fmt.sprintf("%s.a", path)).get(); err == nil {
+			return file, nil
+		}
+		if val file, err = os.open(fmt.sprintf("%s.o", path)).get(); err == nil {
+			return file, nil
+		}
+		return nil, errors.new("file not found")
+	}
+
+	// local imports should be canonicalized already.
+	// don't want to see "encoding/../encoding/base64"
+	// as different from "encoding/base64".
+	if val q = pathpkg.clean(path); q != path {
+		return nil, fmt.errorf("non-canonical import path %q (should be %q)", path, q)
+	}
+
+	if base.flag.cfg.packageFile != nil {
+		return os.open(base.flag.cfg.packageFile[path]).get()
+	}
+
+	for dir in base.flag.cfg.importDirs {
+		if val file, err = os.open(fmt.sprintf("%s/%s.a", dir, path)).get(); err == nil {
+			return file, nil
+		}
+		if val file, err = os.open(fmt.sprintf("%s/%s.o", dir, path)).get(); err == nil {
+			return file, nil
+		}
+	}
+
+	if buildcfg.goroot != "" {
+		var suffix = ""
+		if base.flag.installSuffix != "" {
+			suffix = "_" + base.flag.installSuffix
+		} else if base.flag.race {
+			suffix = "_race"
+		} else if base.flag.mSan {
+			suffix = "_msan"
+		} else if base.flag.aSan {
+			suffix = "_asan"
+		}
+
+		if val file, err = os.open(fmt.sprintf("%s/pkg/%s_%s%s/%s.a", buildcfg.goroot, buildcfg.goos, buildcfg.goarch, suffix, path)).get(); err == nil {
+			return file, nil
+		}
+		if val file, err = os.open(fmt.sprintf("%s/pkg/%s_%s%s/%s.o", buildcfg.goroot, buildcfg.goos, buildcfg.goarch, suffix, path)).get(); err == nil {
+			return file, nil
+		}
+	}
+	return nil, errors.new("file not found")
+}
+
+// resolveImportPath resolves an import path as it appears in a Go
+// source file to the package's full path.
+fn resolveImportPath(path string) (string, error) {
+	var path_ = path
+	// The package name main is no longer reserved,
+	// but we reserve the import path "main" to identify
+	// the main package, just as we reserve the import
+	// path "math" to identify the standard math package.
+	if path_ == "main" {
+		return "", errors.new("cannot import \"main\"")
+	}
+
+	if base.ctxt.pkgpath == "" {
+		panic("missing pkgpath")
+	}
+	if path_ == base.ctxt.pkgpath {
+		return "", fmt.errorf("import %q while compiling that package (import cycle)", path_)
+	}
+
+	if val mapped, ok = base.flag.cfg.importMap[path_]; ok {
+		path_ = mapped
+	}
+
+	if islocalname(path_) {
+		if path_[0] == '/' {
+			return "", errors.new("import path cannot be absolute path")
+		}
+
+		var prefix = base.flag.d
+		if prefix == "" {
+			// Questionable, but when -D isn't specified, historically we
+			// resolve local import paths relative to the directory the
+			// compiler's current directory, not the respective source
+			// file's directory.
+			prefix = base.ctxt.pathname
+		}
+		path_ = pathpkg.join(prefix, path_)
+
+		if val err = checkImportPath(path_, true); err != nil {
+			return "", err
+		}
+	}
+
+	return path_, nil
+}
+
+// readImportFile reads the import file for the given package path and
+// returns its types.Pkg representation. If packages is non-nil, the
+// types2.Package representation is also returned.
+fn readImportFile(path string, target *ir.Package, env *types2.Context, packages map<string, *types2.Package>) (pkg1 *types.Pkg, pkg2 *types2.Package, err error) {
+	var path_ = path
+	path_, err = resolveImportPath(path_)
+	if err != nil {
+		return
+	}
+
+	if path_ == "unsafe" {
+		pkg1, pkg2 = types.unsafePkg, types2.unsafe
+
+		// TODO(mdempsky): Investigate if this actually matters. Why would
+		// the linker or runtime care whether a package imported unsafe?
+		if !pkg1.direct {
+			pkg1.direct = true
+			target.imports = append(target.imports, pkg1)
+		}
+
+		return
+	}
+
+	pkg1 = types.newPkg(path_, "")
+	if packages != nil {
+		pkg2 = packages[path_]
+		if !(pkg1.direct == (pkg2 != nil && pkg2.complete())) {
+
+			base.fatalf("pkg1.Direct == (pkg2 != nil && pkg2.Complete()), path=%s\npackages=%v", path_, packages)
+		}
+	}
+
+	if pkg1.direct {
+		return
+	}
+	pkg1.direct = true
+	target.imports = append(target.imports, pkg1)
+
+	var f *os.File
+	f, err = openPackage(path_)
+	if err != nil {
+		return
+	}
+	defer f.close()
+
+	var data string
+	data, err = readExportData(f)
+	if err != nil {
+		return
+	}
+
+	if base.debug.export != 0 {
+		fmt.printf("importing %s (%s)\n", path_, f.name())
+	}
+
+	val pr = pkgbits.newPkgDecoder(pkg1.path, data)
+
+	// Read package descriptors for both types2 and compiler backend.
+	readPackage(newPkgReader(pr), pkg1, false)
+	pkg2 = importer.readPackage(env, packages, pr)
+
+	err = addFingerprint(path_, data)
+	return
+}
+
+// readExportData returns the contents of GC-created unified export data.
+fn readExportData(f *os.File) (data string, err error) {
+	val r = bio.newReader(f)
+
+	var sz int
+	sz, err = exportdata.findPackageDefinition(r.Reader)
+	if err != nil {
+		return
+	}
+	val end = r.offset() + i64(sz)
+
+	var abihdr string
+	abihdr, _, err = exportdata.readObjectHeaders(r.Reader)
+	if err != nil {
+		return
+	}
+
+	if val expect = objabi.headerString(); abihdr != expect {
+		err = fmt.errorf("object is [%s] expected [%s]", abihdr, expect)
+		return
+	}
+
+	_, err = exportdata.readExportDataHeader(r.Reader)
+	if err != nil {
+		return
+	}
+
+	val pos = r.offset()
+
+	// Map export data section (+ end-of-section marker) into memory
+	// as a single large string. This reduces heap fragmentation and
+	// allows returning individual substrings very efficiently.
+	var mapped string
+	mapped, err = base.mapFile(r.file(), pos, end-pos)
+	if err != nil {
+		return
+	}
+
+	// check for end-of-section marker "\n$$\n" and remove it
+	val marker = "\n$$\n"
+
+	var ok bool
+	data, ok = stringsCutSuffix(mapped, marker)
+	if !ok {
+		var cutoff = data // include last 10 bytes in error message
+		if len(cutoff) >= 10 {
+			cutoff = cutoff[len(cutoff)-10:]
+		}
+		err = fmt.errorf("expected $$ marker, but found %q (recompile package)", cutoff)
+		return
+	}
+
+	return
+}
+
+// addFingerprint reads the linker fingerprint included at the end of
+// the exportdata.
+fn addFingerprint(path string, data string) error {
+	var fingerprint goobj.FingerprintType
+
+	val pos = len(data) - len(fingerprint)
+	if pos < 0 {
+		return fmt.errorf("missing linker fingerprint in exportdata, but found %q", data)
+	}
+	val buf = []byte(data[pos:])
+
+	copy(fingerprint[:], buf)
+	base.ctxt.addImport(path, fingerprint)
+
+	return nil
+}
+
+fn checkImportPath(path string, allowSpace bool) error {
+	if path == "" {
+		return errors.new("import path is empty")
+	}
+
+	if strings.contains(path, "\x00") {
+		return errors.new("import path contains NUL")
+	}
+
+	for ri in base.reservedImports {
+		if path == ri {
+			return fmt.errorf("import path %q is reserved and cannot be used", path)
+		}
+	}
+
+	for r in path {
+		switch {
+		case r == utf8.runeError:
+			return fmt.errorf("import path contains invalid UTF-8 sequence: %q", path)
+		case r < 0x20 || r == 0x7f:
+			return fmt.errorf("import path contains control character: %q", path)
+		case r == '\\':
+			return fmt.errorf("import path contains backslash; use slash: %q", path)
+		case !allowSpace && unicode.isSpace(r):
+			return fmt.errorf("import path contains space character: %q", path)
+		case strings.containsRune("!\"#$%&'()*,:;<=>?[]^`{|}", r):
+			return fmt.errorf("import path contains invalid character '%c': %q", r, path)
+		}
+	}
+
+	return nil
+}

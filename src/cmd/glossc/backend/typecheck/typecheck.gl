@@ -1,0 +1,1278 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package typecheck
+
+import (
+	"fmt"
+	"go/constant"
+	"strings"
+
+	"cmd/glossc/backend/base"
+	"cmd/glossc/backend/ir"
+	"cmd/glossc/backend/types"
+	"cmd/glossc/internal/src"
+)
+
+pub fn assignExpr(n ir.Node) ir.Node { return typecheck(n, ctxExpr|ctxAssign) }
+pub fn expr(n ir.Node) ir.Node       { return typecheck(n, ctxExpr) }
+pub fn stmt(n ir.Node) ir.Node       { return typecheck(n, ctxStmt) }
+
+pub fn exprs(exprs []ir.Node) { typecheckslice(exprs, ctxExpr) }
+pub fn stmts(stmts []ir.Node) { typecheckslice(stmts, ctxStmt) }
+
+pub fn call(pos src.XPos, callee ir.Node, args []ir.Node, dots bool) ir.Node {
+	val call = ir.newCallExpr(pos, ir.ocall, callee, args)
+	call.isDDD = dots
+	return typecheck(call, ctxStmt|ctxExpr)
+}
+
+pub fn callee(n ir.Node) ir.Node {
+	return typecheck(n, ctxExpr|ctxCallee)
+}
+
+var traceIndent []byte
+
+fn tracePrint(title string, n ir.Node) fn(np *ir.Node) {
+	var n_ = n
+	val indent = traceIndent
+
+	// guard against nil
+	var pos, op string
+	var tc u8
+	if n_ != nil {
+		pos = base.fmtPos(n_.pos())
+		op = n_.op().string()
+		tc = n_.typecheck()
+	}
+
+	types.skipSizeForTracing = true
+	defer fn() { types.skipSizeForTracing = false }()
+	fmt.printf("%s: %s%s %p %s %v tc=%d\n", pos, indent, title, n_, op, n_, tc)
+	traceIndent = append(traceIndent, ". "...)
+
+	return fn(np *ir.Node) {
+		traceIndent = traceIndent[:len(traceIndent)-2]
+
+		// if we have a result, use that
+		if np != nil {
+			n_ = *np
+		}
+
+		// guard against nil
+		// use outer pos, op so we don't get empty pos/op if n == nil (nicer output)
+		var tc u8
+		var typ *types.Type
+		if n_ != nil {
+			pos = base.fmtPos(n_.pos())
+			op = n_.op().string()
+			tc = n_.typecheck()
+			typ = n_.Type()
+		}
+
+		types.skipSizeForTracing = true
+		defer fn() { types.skipSizeForTracing = false }()
+		fmt.printf("%s: %s=> %p %s %v tc=%d type=%L\n", pos, indent, n_, op, n_, tc, typ)
+	}
+}
+
+const (
+	ctxStmt = 1 // evaluated at statement level
+	ctxExpr = 2                // evaluated in value context
+	ctxType = 4                // evaluated in type context
+	ctxCallee = 8              // call-only expressions are ok
+	ctxMultiOK = 16             // multivalue function returns are ok
+	ctxAssign = 32              // assigning to expression
+)
+
+// type checks the whole tree of an expression.
+// calculates expression types.
+// evaluates compile time constants.
+// marks variables that escape the local frame.
+// rewrites n.Op to be more specific in some cases.
+
+fn typecheckslice(l []ir.Node, top int) {
+	for i, _ in l {
+		l[i] = typecheck(l[i], top)
+	}
+}
+
+var _typekind = fn() []string {
+	val a_ = make([]string, 31)
+	
+	a_[types.tint] =        "int";
+	a_[types.tuint] =       "uint";
+	a_[types.tint8] =       "int8";
+	a_[types.tuint8] =      "uint8";
+	a_[types.tint16] =      "int16";
+	a_[types.tuint16] =     "uint16";
+	a_[types.tint32] =      "int32";
+	a_[types.tuint32] =     "uint32";
+	a_[types.tint64] =      "int64";
+	a_[types.tuint64] =     "uint64";
+	a_[types.tuintptr] =    "uintptr";
+	a_[types.tcomplex64] =  "complex64";
+	a_[types.tcomplex128] = "complex128";
+	a_[types.tfloat32] =    "float32";
+	a_[types.tfloat64] =    "float64";
+	a_[types.tbool] =       "bool";
+	a_[types.tstring] =     "string";
+	a_[types.tptr] =        "pointer";
+	a_[types.tunsafeptr] =  "unsafe.Pointer";
+	a_[types.tstruct] =     "struct";
+	a_[types.tinter] =      "interface";
+	a_[types.tchan] =       "chan";
+	a_[types.tmap] =        "map";
+	a_[types.tarray] =      "array";
+	a_[types.tslice] =      "slice";
+	a_[types.tfunc] =       "func";
+	a_[types.tnil] =        "nil";
+	a_[types.tideal] =      "untyped number";
+
+	return a_
+}()
+
+fn typekind(t *types.Type) string {
+	if t.isUntyped() {
+		return fmt.sprintf("%v", t)
+	}
+	val et = t.kind()
+	if int(et) < len(_typekind) {
+		val s = _typekind[et]
+		if s != "" {
+			return s
+		}
+	}
+	return fmt.sprintf("etype=%d", et)
+}
+
+// typecheck type checks node n.
+// The result of typecheck MUST be assigned back to n, e.g.
+//
+//	n.Left = typecheck(n.Left, top)
+fn typecheck(n ir.Node, top int) (res ir.Node) {
+	var n_ = n
+	if n_ == nil {
+		return nil
+	}
+
+	// only trace if there's work to do
+	if base.enableTrace && base.flag.lowerT {
+		defer tracePrint("typecheck", n_)(&res)
+	}
+
+	val lno = ir.setPos(n_)
+	defer fn() { base.pos = lno }()
+
+	// Skip typecheck if already done.
+	// But re-typecheck ONAME/OTYPE/OLITERAL/OPACK node in case context has changed.
+	if n_.typecheck() == 1 || n_.typecheck() == 3 {
+		switch n_.op() {
+		case ir.oname:
+			break
+
+		default:
+			return n_
+		}
+	}
+
+	if n_.typecheck() == 2 {
+		base.fatalfAt(n_.pos(), "typechecking loop")
+	}
+
+	n_.setTypecheck(2)
+	n_ = typecheck1(n_, top)
+	n_.setTypecheck(1)
+
+	val t = n_.Type()
+	if t != nil && !t.isFuncArgStruct() && n_.op() != ir.otype {
+		switch t.kind() {
+		case types.tfunc, // might have TANY; wait until it's called
+			types.tany, types.tforw, types.tideal, types.tnil, types.tblank:
+			break
+
+		default:
+			types.checkSize(t)
+		}
+	}
+
+	return n_
+}
+
+// indexlit implements typechecking of untyped values as
+// array/slice indexes. It is almost equivalent to DefaultLit
+// but also accepts untyped numeric values representable as
+// value of type int (see also checkmake for comparison).
+// The result of indexlit MUST be assigned back to n, e.g.
+//
+//	n.Left = indexlit(n.Left)
+fn indexlit(n ir.Node) ir.Node {
+	if n != nil && n.Type() != nil && n.Type().kind() == types.tideal {
+		return defaultLit(n, types.types[types.tint])
+	}
+	return n
+}
+
+// typecheck1 should ONLY be called from typecheck.
+fn typecheck1(n ir.Node, top int) ir.Node {
+	var n_ = n
+	// Skip over parens.
+	for n_.op() == ir.oparen {
+		n_ = n_.(*ir.ParenExpr).x
+	}
+
+	switch n_.op() {
+	default:
+		ir.dump("typecheck", n_)
+		base.fatalf("typecheck %v", n_.op())
+		panic("unreachable")
+
+	case ir.oname:
+		val n = n_.(*ir.Name)
+		if n.builtinOp != 0 {
+			if top&ctxCallee == 0 {
+				base.errorf("use of builtin %v not in function call", n.sym())
+				n.setType(nil)
+				return n
+			}
+			return n
+		}
+		if top&ctxAssign == 0 {
+			// not a write to the variable
+			if ir.isBlank(n) {
+				base.errorf("cannot use _ as value")
+				n.setType(nil)
+				return n
+			}
+			n.setUsed(true)
+		}
+		return n
+
+	// type or expr
+	case ir.oderef:
+		val n = n_.(*ir.StarExpr)
+		return tcStar(n, top)
+
+	// x op= y
+	case ir.oasop:
+		val n = n_.(*ir.AssignOpStmt)
+		n.x, n.y = expr(n.x), expr(n.y)
+		checkassign(n.x)
+		if n.incDec && !okforarith[n.x.Type().kind()] {
+			base.errorf("invalid operation: %v (non-numeric type %v)", n, n.x.Type())
+			return n
+		}
+		switch n.asOp {
+		case ir.olsh, ir.orsh:
+			n.x, n.y, _ = tcShift(n, n.x, n.y)
+		case ir.oadd, ir.oand, ir.oandnot, ir.odiv, ir.omod, ir.omul, ir.oor, ir.osub, ir.oxor:
+			n.x, n.y, _ = tcArith(n, n.asOp, n.x, n.y)
+		default:
+			base.fatalf("invalid assign op: %v", n.asOp)
+		}
+		return n
+
+	// logical operators
+	case ir.oandand, ir.ooror:
+		val n = n_.(*ir.LogicalExpr)
+		n.x, n.y = expr(n.x), expr(n.y)
+		if n.x.Type() == nil || n.y.Type() == nil {
+			n.setType(nil)
+			return n
+		}
+		// For "x == x && len(s)", it's better to report that "len(s)" (type int)
+		// can't be used with "&&" than to report that "x == x" (type untyped bool)
+		// can't be converted to int (see issue #41500).
+		if !n.x.Type().isBoolean() {
+			base.errorf("invalid operation: %v (operator %v not defined on %s)", n, n.op(), typekind(n.x.Type()))
+			n.setType(nil)
+			return n
+		}
+		if !n.y.Type().isBoolean() {
+			base.errorf("invalid operation: %v (operator %v not defined on %s)", n, n.op(), typekind(n.y.Type()))
+			n.setType(nil)
+			return n
+		}
+		val l, r, t = tcArith(n, n.op(), n.x, n.y)
+		n.x, n.y = l, r
+		n.setType(t)
+		return n
+
+	// shift operators
+	case ir.olsh, ir.orsh:
+		val n = n_.(*ir.BinaryExpr)
+		n.x, n.y = expr(n.x), expr(n.y)
+		val l, r, t = tcShift(n, n.x, n.y)
+		n.x, n.y = l, r
+		n.setType(t)
+		return n
+
+	// comparison operators
+	case ir.oeq, ir.oge, ir.ogt, ir.ole, ir.olt, ir.one:
+		val n = n_.(*ir.BinaryExpr)
+		n.x, n.y = expr(n.x), expr(n.y)
+		val l, r, t = tcArith(n, n.op(), n.x, n.y)
+		if t != nil {
+			n.x, n.y = l, r
+			n.setType(types.untypedBool)
+			n.x, n.y = defaultlit2(l, r, true)
+		}
+		return n
+
+	// binary operators
+	case ir.oadd, ir.oand, ir.oandnot, ir.odiv, ir.omod, ir.omul, ir.oor, ir.osub, ir.oxor:
+		val n = n_.(*ir.BinaryExpr)
+		n.x, n.y = expr(n.x), expr(n.y)
+		val l, r, t = tcArith(n, n.op(), n.x, n.y)
+		if t != nil && t.kind() == types.tstring && n.op() == ir.oadd {
+			// create or update OADDSTR node with list of strings in x + y + z + (w + v) + ...
+			var add *ir.AddStringExpr
+			if l.op() == ir.oaddstr {
+				add = l.(*ir.AddStringExpr)
+				add.setPos(n.pos())
+			} else {
+				add = ir.newAddStringExpr(n.pos(), []ir.Node([l]))
+			}
+			if r.op() == ir.oaddstr {
+				val r = r.(*ir.AddStringExpr)
+				add.list.append(r.list.take()...)
+			} else {
+				add.list.append(r)
+			}
+			add.setType(t)
+			return add
+		}
+		n.x, n.y = l, r
+		n.setType(t)
+		return n
+
+	case ir.obitnot, ir.oneg, ir.onot, ir.oplus:
+		val n = n_.(*ir.UnaryExpr)
+		return tcUnaryArith(n)
+
+	// exprs
+	case ir.ocomplit:
+		return tcCompLit(n_.(*ir.CompLitExpr))
+
+	case ir.oxdot, ir.odot:
+		val n = n_.(*ir.SelectorExpr)
+		return tcDot(n, top)
+
+	case ir.odottype:
+		val n = n_.(*ir.TypeAssertExpr)
+		return tcDotType(n)
+
+	case ir.oindex:
+		val n = n_.(*ir.IndexExpr)
+		return tcIndex(n)
+
+	case ir.orecv:
+		val n = n_.(*ir.UnaryExpr)
+		return tcRecv(n)
+
+	case ir.osend:
+		val n = n_.(*ir.SendStmt)
+		return tcSend(n)
+
+	case ir.osliceheader:
+		val n = n_.(*ir.SliceHeaderExpr)
+		return tcSliceHeader(n)
+
+	case ir.ostringheader:
+		val n = n_.(*ir.StringHeaderExpr)
+		return tcStringHeader(n)
+
+	case ir.omakeslicecopy:
+		val n = n_.(*ir.MakeExpr)
+		return tcMakeSliceCopy(n)
+
+	case ir.oslice, ir.oslice3:
+		val n = n_.(*ir.SliceExpr)
+		return tcSlice(n)
+
+	// call and call like
+	case ir.ocall:
+		val n = n_.(*ir.CallExpr)
+		return tcCall(n, top)
+
+	case ir.ocap, ir.olen:
+		val n = n_.(*ir.UnaryExpr)
+		return tcLenCap(n)
+
+	case ir.omin, ir.omax:
+		val n = n_.(*ir.CallExpr)
+		return tcMinMax(n)
+
+	case ir.oreal, ir.oimag:
+		val n = n_.(*ir.UnaryExpr)
+		return tcRealImag(n)
+
+	case ir.ocomplex:
+		val n = n_.(*ir.BinaryExpr)
+		return tcComplex(n)
+
+	case ir.oclear:
+		val n = n_.(*ir.UnaryExpr)
+		return tcClear(n)
+
+	case ir.oclose:
+		val n = n_.(*ir.UnaryExpr)
+		return tcClose(n)
+
+	case ir.odelete:
+		val n = n_.(*ir.CallExpr)
+		return tcDelete(n)
+
+	case ir.oappend:
+		val n = n_.(*ir.CallExpr)
+		return tcAppend(n)
+
+	case ir.ocopy:
+		val n = n_.(*ir.BinaryExpr)
+		return tcCopy(n)
+
+	case ir.oconv:
+		val n = n_.(*ir.ConvExpr)
+		return tcConv(n)
+
+	case ir.omake:
+		val n = n_.(*ir.CallExpr)
+		return tcMake(n)
+
+	case ir.onew:
+		val n = n_.(*ir.UnaryExpr)
+		return tcNew(n)
+
+	case ir.oprint, ir.oprintln:
+		val n = n_.(*ir.CallExpr)
+		return tcPrint(n)
+
+	case ir.opanic:
+		val n = n_.(*ir.UnaryExpr)
+		return tcPanic(n)
+
+	case ir.orecover:
+		val n = n_.(*ir.CallExpr)
+		return tcRecover(n)
+
+	case ir.ounsafeadd:
+		val n = n_.(*ir.BinaryExpr)
+		return tcUnsafeAdd(n)
+
+	case ir.ounsafeslice:
+		val n = n_.(*ir.BinaryExpr)
+		return tcUnsafeSlice(n)
+
+	case ir.ounsafeslicedata:
+		val n = n_.(*ir.UnaryExpr)
+		return tcUnsafeData(n)
+
+	case ir.ounsafestring:
+		val n = n_.(*ir.BinaryExpr)
+		return tcUnsafeString(n)
+
+	case ir.ounsafestringdata:
+		val n = n_.(*ir.UnaryExpr)
+		return tcUnsafeData(n)
+
+	case ir.oitab:
+		val n = n_.(*ir.UnaryExpr)
+		return tcITab(n)
+
+	case ir.oidata:
+		// Whoever creates the OIDATA node must know a priori the concrete type at that moment,
+		// usually by just having checked the OITAB.
+		val n = n_.(*ir.UnaryExpr)
+		base.fatalf("cannot typecheck interface data %v", n)
+		panic("unreachable")
+
+	case ir.osptr:
+		val n = n_.(*ir.UnaryExpr)
+		return tcSPtr(n)
+
+	case ir.ocfunc:
+		val n = n_.(*ir.UnaryExpr)
+		n.x = expr(n.x)
+		n.setType(types.types[types.tuintptr])
+		return n
+
+	case ir.ogetcallersp:
+		val n = n_.(*ir.CallExpr)
+		if len(n.args) != 0 {
+			base.fatalfAt(n.pos(), "unexpected arguments: %v", n)
+		}
+		n.setType(types.types[types.tuintptr])
+		return n
+
+	case ir.oconvnop:
+		val n = n_.(*ir.ConvExpr)
+		n.x = expr(n.x)
+		return n
+
+	// statements
+	case ir.oas:
+		val n = n_.(*ir.AssignStmt)
+		tcAssign(n)
+
+		// Code that creates temps does not bother to set defn, so do it here.
+		if n.x.op() == ir.oname && ir.isAutoTmp(n.x) {
+			n.x.name().defn = n
+		}
+		return n
+
+	case ir.oas2:
+		tcAssignList(n_.(*ir.AssignListStmt))
+		return n_
+
+	case ir.obreak,
+		ir.ocontinue,
+		ir.odcl,
+		ir.ogoto,
+		ir.ofall:
+		return n_
+
+	case ir.oblock:
+		val n = n_.(*ir.BlockStmt)
+		stmts(n.list)
+		return n
+
+	case ir.olabel:
+		if n_.sym().isBlank() {
+			// Empty identifier is valid but useless.
+			// Eliminate now to simplify life later.
+			// See issues 7538, 11589, 11593.
+			n_ = ir.newBlockStmt(n_.pos(), nil)
+		}
+		return n_
+
+	case ir.odefer, ir.ogo:
+		val n = n_.(*ir.GoDeferStmt)
+		n.call = typecheck(n.call, ctxStmt|ctxExpr)
+		tcGoDefer(n)
+		return n
+
+	case ir.ofor:
+		val n = n_.(*ir.ForStmt)
+		return tcFor(n)
+
+	case ir.oif:
+		val n = n_.(*ir.IfStmt)
+		return tcIf(n)
+
+	case ir.oreturn:
+		val n = n_.(*ir.ReturnStmt)
+		return tcReturn(n)
+
+	case ir.otailcall:
+		val n = n_.(*ir.TailCallStmt)
+		n.call = typecheck(n.call, ctxStmt|ctxExpr).(*ir.CallExpr)
+		return n
+
+	case ir.ochecknil:
+		val n = n_.(*ir.UnaryExpr)
+		return tcCheckNil(n)
+
+	case ir.oselect:
+		tcSelect(n_.(*ir.SelectStmt))
+		return n_
+
+	case ir.oswitch:
+		tcSwitch(n_.(*ir.SwitchStmt))
+		return n_
+
+	case ir.orange:
+		tcRange(n_.(*ir.RangeStmt))
+		return n_
+
+	case ir.otypesw:
+		val n = n_.(*ir.TypeSwitchGuard)
+		base.fatalf("use of .(type) outside type switch")
+		return n
+
+	case ir.odclfunc:
+		tcFunc(n_.(*ir.Func))
+		return n_
+	}
+
+	// No return n here!
+	// Individual cases can type-assert n, introducing a new one.
+	// Each must execute its own return n.
+}
+
+fn typecheckargs(n ir.InitNode) {
+	var list []ir.Node
+	switch typeof(n) {
+	default:
+		base.fatalf("typecheckargs %+v", n.op())
+	case *ir.CallExpr:
+		list = n.args
+		if n.isDDD {
+			exprs(list)
+			return
+		}
+	case *ir.ReturnStmt:
+		list = n.results
+	}
+	if len(list) != 1 {
+		exprs(list)
+		return
+	}
+
+	typecheckslice(list, ctxExpr|ctxMultiOK)
+	val t = list[0].Type()
+	if t == nil || !t.isFuncArgStruct() {
+		return
+	}
+
+	// Rewrite f(g()) into t1, t2, ... = g(); f(t1, t2, ...).
+	rewriteMultiValueCall(n, list[0])
+}
+
+// RewriteNonNameCall replaces non-Name call expressions with temps,
+// rewriting f()(...) to t0 := f(); t0(...).
+pub fn rewriteNonNameCall(n *ir.CallExpr) {
+	var np = &n.fun
+	if val dot, ok = (*np).(*ir.SelectorExpr); ok && (dot.op() == ir.odotmeth || dot.op() == ir.odotinter || dot.op() == ir.omethvalue) {
+		np = &dot.x // peel away method selector
+	}
+
+	// Check for side effects in the callee expression.
+	// We explicitly special case new(T) though, because it doesn't have
+	// observable side effects, and keeping it in place allows better escape analysis.
+	if !ir.any(*np, fn(n ir.Node) bool { return n.op() != ir.onew && callOrChan(n) }) {
+		return
+	}
+
+	val tmp = tempAt(base.pos, ir.curFunc, (*np).Type())
+	val as = ir.newAssignStmt(base.pos, tmp, *np)
+	as.ptrInit().append(stmt(ir.newDecl(n.pos(), ir.odcl, tmp)))
+	*np = tmp
+
+	n.ptrInit().append(stmt(as))
+}
+
+// RewriteMultiValueCall rewrites multi-valued f() to use temporaries,
+// so the backend wouldn't need to worry about tuple-valued expressions.
+pub fn rewriteMultiValueCall(n ir.InitNode, call ir.Node) {
+	val as = ir.newAssignListStmt(base.pos, ir.oas2, nil, []ir.Node([call]))
+	val results = call.Type().fields()
+	val list = make([]ir.Node, len(results))
+	for i, result in results {
+		val tmp = tempAt(base.pos, ir.curFunc, result.Type)
+		as.ptrInit().append(ir.newDecl(base.pos, ir.odcl, tmp))
+		as.lhs.append(tmp)
+		list[i] = tmp
+	}
+
+	n.ptrInit().append(stmt(as))
+
+	switch typeof(n) {
+	default:
+		base.fatalf("RewriteMultiValueCall %+v", n.op())
+	case *ir.CallExpr:
+		n.args = list
+	case *ir.ReturnStmt:
+		n.results = list
+	case *ir.AssignListStmt:
+		if n.op() != ir.oas2FUNC {
+			base.fatalf("RewriteMultiValueCall: invalid op %v", n.op())
+		}
+		as.setOp(ir.oas2FUNC)
+		n.setOp(ir.oas2)
+		n.rhs = make([]ir.Node, len(list))
+		for i, tmp in list {
+			n.rhs[i] = assignConv(tmp, n.lhs[i].Type(), "assignment")
+		}
+	}
+}
+
+fn checksliceindex(r ir.Node) bool {
+	val t = r.Type()
+	if t == nil {
+		return false
+	}
+	if !t.isInteger() {
+		base.errorf("invalid slice index %v (type %v)", r, t)
+		return false
+	}
+	return true
+}
+
+// The result of implicitstar MUST be assigned back to n, e.g.
+//
+//	n.Left = implicitstar(n.Left)
+fn implicitstar(n ir.Node) ir.Node {
+	// insert implicit * if needed for fixed array
+	var t = n.Type()
+	if t == nil || !t.isPtr() {
+		return n
+	}
+	t = t.elem()
+	if t == nil {
+		return n
+	}
+	if !t.isArray() {
+		return n
+	}
+	val star = ir.newStarExpr(base.pos, n)
+	star.setImplicit(true)
+	return expr(star)
+}
+
+fn needOneArg(n *ir.CallExpr, f string, args ...any) (ir.Node, bool) {
+	if len(n.args) == 0 {
+		val p = fmt.sprintf(f, args...)
+		base.errorf("missing argument to %s: %v", p, n)
+		return nil, false
+	}
+
+	if len(n.args) > 1 {
+		val p = fmt.sprintf(f, args...)
+		base.errorf("too many arguments to %s: %v", p, n)
+		return n.args[0], false
+	}
+
+	return n.args[0], true
+}
+
+fn needTwoArgs(n *ir.CallExpr) (ir.Node, ir.Node, bool) {
+	if len(n.args) != 2 {
+		if len(n.args) < 2 {
+			base.errorf("not enough arguments in call to %v", n)
+		} else {
+			base.errorf("too many arguments in call to %v", n)
+		}
+		return nil, nil, false
+	}
+	return n.args[0], n.args[1], true
+}
+
+// Lookdot1 looks up the specified method s in the list fs of methods, returning
+// the matching field or nil. If dostrcmp is 0, it matches the symbols. If
+// dostrcmp is 1, it matches by name exactly. If dostrcmp is 2, it matches names
+// with case folding.
+pub fn lookdot1(errnode ir.Node, s *types.Sym, t *types.Type, fs []*types.Field, dostrcmp int) *types.Field {
+	var r *types.Field
+	for f in fs {
+		if dostrcmp != 0 && f.sym.name == s.name {
+			return f
+		}
+		if dostrcmp == 2 && strings.equalFold(f.sym.name, s.name) {
+			return f
+		}
+		if f.sym != s {
+			continue
+		}
+		if r != nil {
+			if errnode != nil {
+				base.errorf("ambiguous selector %v", errnode)
+			} else if t.isPtr() {
+				base.errorf("ambiguous selector (%v).%v", t, s)
+			} else {
+				base.errorf("ambiguous selector %v.%v", t, s)
+			}
+			break
+		}
+
+		r = f
+	}
+
+	return r
+}
+
+// NewMethodExpr returns an OMETHEXPR node representing method
+// expression "recv.sym".
+pub fn newMethodExpr(pos src.XPos, recv *types.Type, sym *types.Sym) *ir.SelectorExpr {
+	// Compute the method set for recv.
+	var ms []*types.Field
+	if recv.isInterface() {
+		ms = recv.allMethods()
+	} else {
+		val mt = types.receiverBaseType(recv)
+		if mt == nil {
+			base.fatalfAt(pos, "type %v has no receiver base type", recv)
+		}
+		calcMethods(mt)
+		ms = mt.allMethods()
+	}
+
+	val m = lookdot1(nil, sym, recv, ms, 0)
+	if m == nil {
+		base.fatalfAt(pos, "type %v has no method %v", recv, sym)
+	}
+
+	if !types.isMethodApplicable(recv, m) {
+		base.fatalfAt(pos, "invalid method expression %v.%v (needs pointer receiver)", recv, sym)
+	}
+
+	val n = ir.newSelectorExpr(pos, ir.omethexpr, ir.typeNode(recv), sym)
+	n.selection = m
+	n.setType(newMethodType(m.Type, recv))
+	n.setTypecheck(1)
+	return n
+}
+
+fn derefall(t *types.Type) *types.Type {
+	var t_ = t
+	for t_ != nil && t_.isPtr() {
+		t_ = t_.elem()
+	}
+	return t_
+}
+
+// Lookdot looks up field or method n.Sel in the type t and returns the matching
+// field. It transforms the op of node n to ODOTINTER or ODOTMETH, if appropriate.
+// It also may add a StarExpr node to n.X as needed for access to non-pointer
+// methods. If dostrcmp is 0, it matches the field/method with the exact symbol
+// as n.Sel (appropriate for exported fields). If dostrcmp is 1, it matches by name
+// exactly. If dostrcmp is 2, it matches names with case folding.
+pub fn lookdot(n *ir.SelectorExpr, t *types.Type, dostrcmp int) *types.Field {
+	val s = n.sel
+
+	types.calcSize(t)
+	var f1 *types.Field
+	if t.isStruct() {
+		f1 = lookdot1(n, s, t, t.fields(), dostrcmp)
+	} else if t.isInterface() {
+		f1 = lookdot1(n, s, t, t.allMethods(), dostrcmp)
+	}
+
+	var f2 *types.Field
+	if n.x.Type() == t || n.x.Type().sym() == nil {
+		val mt = types.receiverBaseType(t)
+		if mt != nil {
+			f2 = lookdot1(n, s, mt, mt.methods(), dostrcmp)
+		}
+	}
+
+	if f1 != nil {
+		if dostrcmp > 1 {
+			// Already in the process of diagnosing an error.
+			return f1
+		}
+		if f2 != nil {
+			base.errorf("%v is both field and method", n.sel)
+		}
+		if f1.offset == types.badwidth {
+			base.fatalf("Lookdot badwidth t=%v, f1=%v@%p", t, f1, f1)
+		}
+		n.selection = f1
+		n.setType(f1.Type)
+		if t.isInterface() {
+			if n.x.Type().isPtr() {
+				val star = ir.newStarExpr(base.pos, n.x)
+				star.setImplicit(true)
+				n.x = expr(star)
+			}
+
+			n.setOp(ir.odotinter)
+		}
+		return f1
+	}
+
+	if f2 != nil {
+		if dostrcmp > 1 {
+			// Already in the process of diagnosing an error.
+			return f2
+		}
+		val orig = n.x
+		var tt = n.x.Type()
+		types.calcSize(tt)
+		val rcvr = f2.Type.recv().Type
+		if !types.identical(rcvr, tt) {
+			if rcvr.isPtr() && types.identical(rcvr.elem(), tt) {
+				checklvalue(n.x, "call pointer method on")
+				val addr = nodAddr(n.x)
+				addr.setImplicit(true)
+				n.x = typecheck(addr, ctxType|ctxExpr)
+			} else if tt.isPtr() && (!rcvr.isPtr() || rcvr.isPtr() && rcvr.elem().notInHeap()) && types.identical(tt.elem(), rcvr) {
+				val star = ir.newStarExpr(base.pos, n.x)
+				star.setImplicit(true)
+				n.x = typecheck(star, ctxType|ctxExpr)
+			} else if tt.isPtr() && tt.elem().isPtr() && types.identical(derefall(tt), derefall(rcvr)) {
+				base.errorf("calling method %v with receiver %L requires explicit dereference", n.sel, n.x)
+				for tt.isPtr() {
+					// Stop one level early for method with pointer receiver.
+					if rcvr.isPtr() && !tt.elem().isPtr() {
+						break
+					}
+					val star = ir.newStarExpr(base.pos, n.x)
+					star.setImplicit(true)
+					n.x = typecheck(star, ctxType|ctxExpr)
+					tt = tt.elem()
+				}
+			} else {
+				base.fatalf("method mismatch: %v for %v", rcvr, tt)
+			}
+		}
+
+		// Check that we haven't implicitly dereferenced any defined pointer types.
+		for var x = n.x; ; {
+			var inner ir.Node
+			var implicit = false
+			switch typeof(x) {
+			case *ir.AddrExpr:
+				inner, implicit = x.x, x.implicit()
+			case *ir.SelectorExpr:
+				inner, implicit = x.x, x.implicit()
+			case *ir.StarExpr:
+				inner, implicit = x.x, x.implicit()
+			}
+			if !implicit {
+				break
+			}
+			if inner.Type().sym() != nil && (x.op() == ir.oderef || x.op() == ir.odotptr) {
+				// Found an implicit dereference of a defined pointer type.
+				// Restore n.X for better error message.
+				n.x = orig
+				return nil
+			}
+			x = inner
+		}
+
+		n.selection = f2
+		n.setType(f2.Type)
+		n.setOp(ir.odotmeth)
+
+		return f2
+	}
+
+	return nil
+}
+
+fn nokeys(l ir.Nodes) bool {
+	for n in l {
+		if n.op() == ir.okey || n.op() == ir.ostructkey {
+			return false
+		}
+	}
+	return true
+}
+
+fn hasddd(params []*types.Field) bool {
+	// TODO(mdempsky): Simply check the last param.
+	for tl in params {
+		if tl.isDDD() {
+			return true
+		}
+	}
+
+	return false
+}
+
+// typecheck assignment: type list = expression list
+fn typecheckaste(op ir.Op, call ir.Node, isddd bool, params []*types.Field, nl ir.Nodes, desc fn() string) {
+	var t *types.Type
+	var i int
+
+	val lno = base.pos
+	defer fn() { base.pos = lno }()
+
+	var n ir.Node
+	if len(nl) == 1 {
+		n = nl[0]
+	}
+
+	val n1 = len(params)
+	val n2 = len(nl)
+toomany:
+	switch {
+	default:
+	notenough:
+		switch {
+		default:
+		invalidddd:
+			switch {
+			default:
+				if !hasddd(params) {
+					if isddd {
+						break invalidddd
+					}
+					if n2 > n1 {
+						break toomany
+					}
+					if n2 < n1 {
+						break notenough
+					}
+				} else {
+					if !isddd {
+						if n2 < n1-1 {
+							break notenough
+						}
+					} else {
+						if n2 > n1 {
+							break toomany
+						}
+						if n2 < n1 {
+							break notenough
+						}
+					}
+				}
+
+				i = 0
+				for tl in params {
+					t = tl.Type
+					if tl.isDDD() {
+						if isddd {
+							if i >= len(nl) {
+								break notenough
+							}
+							if len(nl)-i > 1 {
+								break toomany
+							}
+							n = nl[i]
+							ir.setPos(n)
+							if n.Type() != nil {
+								nl[i] = assignconvfn(n, t, desc)
+							}
+							return
+						}
+
+						// TODO(mdempsky): Make into ... call with implicit slice.
+						for ; i < len(nl); i++ {
+							n = nl[i]
+							ir.setPos(n)
+							if n.Type() != nil {
+								nl[i] = assignconvfn(n, t.elem(), desc)
+							}
+						}
+						return
+					}
+
+					if i >= len(nl) {
+						break notenough
+					}
+					n = nl[i]
+					ir.setPos(n)
+					if n.Type() != nil {
+						nl[i] = assignconvfn(n, t, desc)
+					}
+					i++
+				}
+
+				if i < len(nl) {
+					break toomany
+				}
+			}
+
+			if isddd {
+				if call != nil {
+					base.errorf("invalid use of ... in call to %v", call)
+				} else {
+					base.errorf("invalid use of ... in %v", op)
+				}
+			}
+			return
+		}
+
+		if n == nil || n.Type() != nil {
+			base.fatalf("not enough arguments to %v", op)
+		}
+		return
+	}
+
+	base.fatalf("too many arguments to %v", op)
+}
+
+// type check composite.
+fn fielddup(name string, hash map<string, bool>) {
+	if hash[name] {
+		base.errorf("duplicate field name in struct literal: %s", name)
+		return
+	}
+	hash[name] = true
+}
+
+// typecheckarraylit type-checks a sequence of slice/array literal elements.
+fn typecheckarraylit(elemType *types.Type, bound i64, elts []ir.Node, ctx string) i64 {
+	var bound_ = bound
+	// If there are key/value pairs, create a map to keep seen
+	// keys so we can check for duplicate indices.
+	var indices map<i64, bool>
+	for elt in elts {
+		if elt.op() == ir.okey {
+			indices = make(map<i64, bool>)
+			break
+		}
+	}
+
+	var key, length i64
+	for i, elt in elts {
+		ir.setPos(elt)
+		var r = elts[i]
+		var kv *ir.KeyExpr
+		if elt.op() == ir.okey {
+			val elt = elt.(*ir.KeyExpr)
+			elt.key = expr(elt.key)
+			key = indexConst(elt.key)
+			kv = elt
+			r = elt.value
+		}
+
+		r = expr(r)
+		r = assignConv(r, elemType, ctx)
+		if kv != nil {
+			kv.value = r
+		} else {
+			elts[i] = r
+		}
+
+		if key >= 0 {
+			if indices != nil {
+				if indices[key] {
+					base.errorf("duplicate index in %s: %d", ctx, key)
+				} else {
+					indices[key] = true
+				}
+			}
+
+			if bound_ >= 0 && key >= bound_ {
+				base.errorf("array index %d out of bounds [0:%d]", key, bound_)
+				bound_ = -1
+			}
+		}
+
+		key++
+		if key > length {
+			length = key
+		}
+	}
+
+	return length
+}
+
+// visible reports whether sym is exported or locally defined.
+fn visible(sym *types.Sym) bool {
+	return sym != nil && (types.isExported(sym.name) || sym.pkg == types.localPkg)
+}
+
+// nonexported reports whether sym is an unexported field.
+fn nonexported(sym *types.Sym) bool {
+	return sym != nil && !types.isExported(sym.name)
+}
+
+fn checklvalue(n ir.Node, verb string) {
+	if !ir.isAddressable(n) {
+		base.errorf("cannot %s %v", verb, n)
+	}
+}
+
+fn checkassign(n ir.Node) {
+	// have already complained about n being invalid
+	if n.Type() == nil {
+		if base.errors() == 0 {
+			base.fatalf("expected an error about %v", n)
+		}
+		return
+	}
+
+	if ir.isAddressable(n) {
+		return
+	}
+	if n.op() == ir.oindexmap {
+		val n = n.(*ir.IndexExpr)
+		n.assigned = true
+		return
+	}
+
+	defer n.setType(nil)
+
+	switch {
+	case n.op() == ir.odot && n.(*ir.SelectorExpr).x.op() == ir.oindexmap:
+		base.errorf("cannot assign to struct field %v in map", n)
+	case (n.op() == ir.oindex && n.(*ir.IndexExpr).x.Type().isString()) || n.op() == ir.oslicestr:
+		base.errorf("cannot assign to %v (strings are immutable)", n)
+	case n.op() == ir.oliteral && n.sym() != nil && ir.isConstNode(n):
+		base.errorf("cannot assign to %v (declared const)", n)
+	default:
+		base.errorf("cannot assign to %v", n)
+	}
+}
+
+fn checkassignto(src *types.Type, dst ir.Node) {
+	// TODO(mdempsky): Handle all untyped types correctly.
+	if src == types.untypedBool && dst.Type().isBoolean() {
+		return
+	}
+
+	if val op, why = assignOp(src, dst.Type()); op == ir.oxxx {
+		base.errorf("cannot assign %v to %L in multiple assignment%s", src, dst, why)
+		return
+	}
+}
+
+// The result of stringtoruneslit MUST be assigned back to n, e.g.
+//
+//	n.Left = stringtoruneslit(n.Left)
+fn stringtoruneslit(n *ir.ConvExpr) ir.Node {
+	if n.x.op() != ir.oliteral || n.x.val().kind() != constant.string {
+		base.fatalf("stringtoarraylit %v", n)
+	}
+
+	var l []ir.Node
+	var i = 0
+	for r in ir.stringVal(n.x) {
+		l = append(l, ir.newKeyExpr(base.pos, ir.newInt(base.pos, i64(i)), ir.newInt(base.pos, i64(r))))
+		i++
+	}
+
+	return expr(ir.newCompLitExpr(base.pos, ir.ocomplit, n.Type(), l))
+}
+
+fn checkmake(t *types.Type, arg string, np *ir.Node) bool {
+	var n = *np
+	if !n.Type().isInteger() && n.Type().kind() != types.tideal {
+		base.errorf("non-integer %s argument in make(%v) - %v", arg, t, n.Type())
+		return false
+	}
+
+	// DefaultLit is necessary for non-constants too: n might be 1.1<<k.
+	// TODO(gri) The length argument requirements for (array/slice) make
+	// are the same as for index expressions. Factor the code better;
+	// for instance, indexlit might be called here and incorporate some
+	// of the bounds checks done for make.
+	n = defaultLit(n, types.types[types.tint])
+	*np = n
+
+	return true
+}
+
+// checkunsafesliceorstring is like checkmake but for unsafe.{Slice,String}.
+fn checkunsafesliceorstring(op ir.Op, np *ir.Node) bool {
+	var n = *np
+	if !n.Type().isInteger() && n.Type().kind() != types.tideal {
+		base.errorf("non-integer len argument in %v - %v", op, n.Type())
+		return false
+	}
+
+	// DefaultLit is necessary for non-constants too: n might be 1.1<<k.
+	n = defaultLit(n, types.types[types.tint])
+	*np = n
+
+	return true
+}
+
+pub fn conv(n ir.Node, t *types.Type) ir.Node {
+	var n_ = n
+	if types.identicalStrict(n_.Type(), t) {
+		return n_
+	}
+	n_ = ir.newConvExpr(base.pos, ir.oconv, nil, n_)
+	n_.setType(t)
+	n_ = expr(n_)
+	return n_
+}
+
+// ConvNop converts node n to type t using the OCONVNOP op
+// and typechecks the result with ctxExpr.
+pub fn convNop(n ir.Node, t *types.Type) ir.Node {
+	var n_ = n
+	if types.identicalStrict(n_.Type(), t) {
+		return n_
+	}
+	n_ = ir.newConvExpr(base.pos, ir.oconvnop, nil, n_)
+	n_.setType(t)
+	n_ = expr(n_)
+	return n_
+}

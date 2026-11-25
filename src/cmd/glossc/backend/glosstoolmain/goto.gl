@@ -1,0 +1,359 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package glosstoolmain
+
+import (
+	"bytes"
+	"fmt"
+	"go/format"
+	"os"
+
+	"cmd/glossc/backend/syntax"
+)
+
+// expandGoto rewrites the goto statements of the Go source with labeled
+// break and continue (Gloss has no goto). A label after its gotos labels
+// a switch around the statements from the first goto up to it, which the
+// gotos break out of; a label before them labels a loop around the
+// statements from it to the last goto, which they continue:
+//
+//	if a {                 L: switch {
+//		goto L             default:
+//	}                          if a {
+//	b()                            break L
+//	L:                         }
+//	c()                        b()
+//	                       }
+//	                       c()
+//
+//	L:                     L: for {
+//	a()                        a()
+//	if b {                     if b {
+//		goto L                     continue L
+//	}                          }
+//	c()                        break
+//	                       }
+//	                       c()
+//
+// It leaves the gotos it can't rewrite this way (a label with gotos on
+// both sides, or an unlabeled break or continue that the new statement
+// would capture), for port to report. Like expandFallthrough, it works on
+// the Go source before type-checking.
+fn expandGoto(name string, src []byte) ([]byte, error) {
+	var src_ = src
+	val skip = map<string, bool>({}) // labels left alone, by "func.label"
+	var changed = false
+	for _ in 256 {
+		val f, err = syntax.parse(syntax.newFileBase(name), bytes.newReader(src_), nil, nil, 0)
+		if err != nil {
+			if os.getenv("GLOSSPORTDEBUG") != "" {
+				fmt.fprintf(os.stderr, "---- %s in expandGoto:\n%s", name, src_)
+			}
+			return nil, err
+		}
+		val x = newFixer(src_)
+		var done = false
+		for d in f.declList {
+			val fd, ok = d.(*syntax.FuncDecl)
+			if !ok || fd.body == nil || done {
+				continue
+			}
+			val gotos = map<string, []*syntax.BranchStmt>({})
+			val branches = map<string, bool>({}) // labels of break and continue
+			syntax.inspect(fd.body, fn(n syntax.Node) bool {
+				if val b, ok = n.(*syntax.BranchStmt); ok && b.label != nil {
+					if b.tok == syntax.Goto {
+						gotos[b.label.value] = append(gotos[b.label.value], b)
+					} else {
+						branches[b.label.value] = true
+					}
+				}
+				return true
+			})
+			if len(gotos) == 0 {
+				continue
+			}
+			forEachStmtList(fd.body, fn(list []syntax.Stmt) bool {
+				for k, s in list {
+					val ls, ok = s.(*syntax.LabeledStmt)
+					if !ok {
+						continue
+					}
+					val label = ls.label.value
+					val key = fd.name.value + "." + label
+					if len(gotos[label]) == 0 || branches[label] || skip[key] {
+						continue
+					}
+					if rewriteGoto(x, fd.body, list, k, ls, gotos[label]) {
+						done = true
+						return false
+					}
+					skip[key] = true
+				}
+				return true
+			})
+		}
+		if !done {
+			if changed {
+				// Indent the new blocks.
+				if val out, err = format.source(src_); err == nil {
+					src_ = out
+				}
+				if os.getenv("GLOSSPORTDEBUG") != "" {
+					fmt.fprintf(os.stderr, "---- %s after expandGoto:\n%s", name, src_)
+				}
+			}
+			return src_, nil
+		}
+		val out, err = x.apply()
+		if err != nil {
+			return nil, err
+		}
+		src_, changed = out, true
+	}
+	return nil, fmt.errorf("%s: too many goto statements", name)
+}
+
+// rewriteGoto rewrites the gotos to the label of list[k], reporting
+// whether it could.
+fn rewriteGoto(x *Fixer, body *syntax.BlockStmt, list []syntax.Stmt, k int, ls *syntax.LabeledStmt, gotos []*syntax.BranchStmt) bool {
+	var lo, hi = len(list), -1
+	for g in gotos {
+		val o = x.off(g.pos())
+		for i, s in list {
+			if x.off(stmtStart(s)) <= o && o < x.end(s) {
+				lo, hi = min(lo, i), max(hi, i)
+			}
+		}
+	}
+	val label = ls.label.value
+	switch {
+	case hi < k:
+		// Forward: the gotos break out of a switch ending before the
+		// label. (Go forbids declarations between a goto and its label,
+		// so none goes out of scope.)
+		if !retarget(x, body, list, capturedBranches(list[lo:k], false)) {
+			return false
+		}
+		x.replace(x.off(stmtStart(list[lo])), x.off(stmtStart(list[lo])), label+": switch {\ndefault:\n")
+		x.replace(x.end(list[k-1]), x.end(list[k-1]), "\n}")
+		x.replace(x.off(ls.label.pos()), x.off(stmtStart(ls.stmt)), "")
+		for g in gotos {
+			val o = x.off(g.pos())
+			x.replace(o, o+len("goto"), "break")
+		}
+		return true
+	case lo >= k:
+		// Backward: the gotos continue a loop starting at the label.
+		if declaredLater(list, k, hi) {
+			hi = len(list) - 1
+		}
+		if !retarget(x, body, list, capturedBranches(list[k:hi+1], true)) {
+			return false
+		}
+		val colon = x.off(ls.label.pos()) + len(label) + 1
+		x.replace(colon, colon, " for {")
+		var tail = "\nbreak\n}"
+		if terminating(list[hi]) {
+			tail = "\n}"
+		}
+		x.replace(x.end(list[hi]), x.end(list[hi]), tail)
+		for g in gotos {
+			val o = x.off(g.pos())
+			x.replace(o, o+len("goto"), "continue")
+		}
+		return true
+	}
+	return false
+}
+
+// forEachStmtList calls f for each statement list in body, innermost
+// first, until f returns false.
+fn forEachStmtList(body *syntax.BlockStmt, f fn([]syntax.Stmt) bool) {
+	var more = true
+	syntax.inspect(body, fn(n syntax.Node) bool {
+		if !more {
+			return false
+		}
+		switch typeof(n) {
+		case *syntax.BlockStmt:
+			more = f(n.list)
+		case *syntax.CaseClause:
+			more = f(n.body)
+		case *syntax.CommClause:
+			more = f(n.body)
+		}
+		return more
+	})
+}
+
+// capturedBranches returns the unlabeled breaks (and, if loop, continues)
+// of the statements that a switch (or loop) around them would capture.
+fn capturedBranches(list []syntax.Stmt, loop bool) []*syntax.BranchStmt {
+	var found []*syntax.BranchStmt
+	var visit fn(n syntax.Node, inSwitch, inLoop bool)
+	visit = fn(n syntax.Node, inSwitch, inLoop bool) {
+		syntax.inspect(n, fn(m syntax.Node) bool {
+			if m == n {
+				return true
+			}
+			switch typeof(m) {
+			case *syntax.FuncLit:
+				return false
+			case *syntax.ForStmt:
+				visit(m, true, true)
+				return false
+			case *syntax.SwitchStmt, *syntax.SelectStmt:
+				visit(m, true, inLoop)
+				return false
+			case *syntax.BranchStmt:
+				if m.label == nil && (m.tok == syntax.Break && !inSwitch || m.tok == syntax.Continue && loop && !inLoop) {
+					found = append(found, m)
+				}
+			}
+			return true
+		})
+	}
+	for s in list {
+		// The statement itself may be a loop or switch.
+		visit(&syntax.BlockStmt(list: []syntax.Stmt([s])), false, false)
+	}
+	return found
+}
+
+// retarget labels the branches with the label of the statement they
+// leave (the innermost loop, switch or select around list), labeling it
+// if need be. It reports false if there is none.
+fn retarget(x *Fixer, body *syntax.BlockStmt, list []syntax.Stmt, branches []*syntax.BranchStmt) bool {
+	if len(branches) == 0 {
+		return true
+	}
+	val o = x.off(stmtStart(list[0]))
+	var brk, cont syntax.Stmt // innermost breakable and loop around list
+	val labels = map<syntax.Stmt, string>({})
+	val used = map<string, bool>({})
+	syntax.inspect(body, fn(n syntax.Node) bool {
+		switch typeof(n) {
+		case *syntax.FuncLit:
+			return false
+		case *syntax.LabeledStmt:
+			labels[n.stmt] = n.label.value
+			used[n.label.value] = true
+		case *syntax.ForStmt, *syntax.SwitchStmt, *syntax.SelectStmt:
+			val s = n.(syntax.Stmt)
+			if x.off(stmtStart(s)) < o && o < x.end(s) {
+				brk = s
+				if val _, ok = s.(*syntax.ForStmt); ok {
+					cont = s
+				}
+			}
+		}
+		return true
+	})
+	val name = fn(s syntax.Stmt) string {
+		if val l, ok = labels[s]; ok {
+			return l
+		}
+		var l = "outer"
+		for var i = 2; used[l]; i++ {
+			l = fmt.sprintf("outer%d", i)
+		}
+		used[l], labels[s] = true, l
+		val so = x.off(stmtStart(s))
+		x.replace(so, so, l+":\n")
+		return l
+	}
+	for b in branches {
+		if brk == nil || b.tok == syntax.Continue && cont == nil {
+			return false // before any edit
+		}
+	}
+	for b in branches {
+		var target = brk
+		if b.tok == syntax.Continue {
+			target = cont
+		}
+		val bo = x.off(b.pos())
+		x.replace(bo, bo+len(branchWord(b.tok)), branchWord(b.tok)+" "+name(target))
+	}
+	return true
+}
+
+// declaredLater reports whether a name declared by list[k:hi+1] is
+// mentioned after it (where a loop around them would hide it).
+fn declaredLater(list []syntax.Stmt, k, hi int) bool {
+	val names = map<string, bool>({})
+	for s in list[k : hi+1] {
+		if val ls, ok = s.(*syntax.LabeledStmt); ok {
+			s = ls.stmt
+		}
+		switch typeof(s) {
+		case *syntax.AssignStmt:
+			if s.op == syntax.def {
+				for n in syntax.unpackListExpr(s.lhs) {
+					if val n, ok = n.(*syntax.Name); ok {
+						names[n.value] = true
+					}
+				}
+			}
+		case *syntax.DeclStmt:
+			for d in s.declList {
+				switch typeof(d) {
+				case *syntax.VarDecl:
+					for n in d.nameList {
+						names[n.value] = true
+					}
+				case *syntax.ConstDecl:
+					for n in d.nameList {
+						names[n.value] = true
+					}
+				case *syntax.TypeDecl:
+					names[d.name.value] = true
+				}
+			}
+		}
+	}
+	var found = false
+	for s in list[hi+1:] {
+		syntax.inspect(s, fn(n syntax.Node) bool {
+			if val n, ok = n.(*syntax.Name); ok && names[n.value] {
+				found = true
+			}
+			return !found
+		})
+	}
+	return found
+}
+
+// terminating reports whether the statement s ends its block for good, so
+// that no break may follow it.
+fn terminating(s syntax.Stmt) bool {
+	switch typeof(s) {
+	case *syntax.ReturnStmt:
+		return true
+	case *syntax.BranchStmt:
+		return s.tok == syntax.Goto || s.label != nil
+	case *syntax.ExprStmt:
+		if val c, ok = s.x.(*syntax.CallExpr); ok {
+			if val n, ok = c.fun.(*syntax.Name); ok && n.value == "panic" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// branchWord returns the keyword of the branch statement token tok.
+fn branchWord(tok syntax.Token) string {
+	switch tok {
+	case syntax.Break:
+		return "break"
+	case syntax.Continue:
+		return "continue"
+	case syntax.Goto:
+		return "goto"
+	}
+	return "fallthrough"
+}

@@ -1,0 +1,2342 @@
+// Copyright 2018 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package modload
+
+// This file contains the module-mode package loader, as well as some accessory
+// functions pertaining to the package import graph.
+//
+// There are two exported entry points into package loading — LoadPackages and
+// ImportFromFiles — both implemented in terms of loadFromRoots, which itself
+// manipulates an instance of the loader struct.
+//
+// Although most of the loading state is maintained in the loader struct,
+// one key piece - the build list - is a global, so that it can be modified
+// separate from the loading operation, such as during "go get"
+// upgrades/downgrades or in "go mod" operations.
+// TODO(#40775): It might be nice to make the loader take and return
+// a buildList rather than hard-coding use of the global.
+//
+// Loading is an iterative process. On each iteration, we try to load the
+// requested packages and their transitive imports, then try to resolve modules
+// for any imported packages that are still missing.
+//
+// The first step of each iteration identifies a set of “root” packages.
+// Normally the root packages are exactly those matching the named pattern
+// arguments. However, for the "all" meta-pattern, the final set of packages is
+// computed from the package import graph, and therefore cannot be an initial
+// input to loading that graph. Instead, the root packages for the "all" pattern
+// are those contained in the main module, and allPatternIsRoot parameter to the
+// loader instructs it to dynamically expand those roots to the full "all"
+// pattern as loading progresses.
+//
+// The pkgInAll flag on each loadPkg instance tracks whether that
+// package is known to match the "all" meta-pattern.
+// A package matches the "all" pattern if:
+// 	- it is in the main module, or
+// 	- it is imported by any test in the main module, or
+// 	- it is imported by a tool of the main module, or
+// 	- it is imported by another package in "all", or
+// 	- the main module specifies a go version ≤ 1.15, and the package is imported
+// 	  by a *test of* another package in "all".
+//
+// When graph pruning is in effect, we want to spot-check the graph-pruning
+// invariants — which depend on which packages are known to be in "all" — even
+// when we are only loading individual packages, so we set the pkgInAll flag
+// regardless of the whether the "all" pattern is a root.
+// (This is necessary to maintain the “import invariant” described in
+// https://golang.org/design/36460-lazy-module-loading.)
+//
+// Because "go mod vendor" prunes out the tests of vendored packages, the
+// behavior of the "all" pattern with -mod=vendor in Go 1.11–1.15 is the same
+// as the "all" pattern (regardless of the -mod flag) in 1.16+.
+// The loader uses the GoVersion parameter to determine whether the "all"
+// pattern should close over tests (as in Go 1.11–1.15) or stop at only those
+// packages transitively imported by the packages and tests in the main module
+// ("all" in Go 1.16+ and "go mod vendor" in Go 1.11+).
+//
+// Note that it is possible for a loaded package NOT to be in "all" even when we
+// are loading the "all" pattern. For example, packages that are transitive
+// dependencies of other roots named on the command line must be loaded, but are
+// not in "all". (The mod_notall test illustrates this behavior.)
+// Similarly, if the LoadTests flag is set but the "all" pattern does not close
+// over test dependencies, then when we load the test of a package that is in
+// "all" but outside the main module, the dependencies of that test will not
+// necessarily themselves be in "all". (That configuration does not arise in Go
+// 1.11–1.15, but it will be possible in Go 1.16+.)
+//
+// Loading proceeds from the roots, using a parallel work-queue with a limit on
+// the amount of active work (to avoid saturating disks, CPU cores, and/or
+// network connections). Each package is added to the queue the first time it is
+// imported by another package. When we have finished identifying the imports of
+// a package, we add the test for that package if it is needed. A test may be
+// needed if:
+// 	- the package matches a root pattern and tests of the roots were requested, or
+// 	- the package is in the main module and the "all" pattern is requested
+// 	  (because the "all" pattern includes the dependencies of tests in the main
+// 	  module), or
+// 	- the package is in "all" and the definition of "all" we are using includes
+// 	  dependencies of tests (as is the case in Go ≤1.15).
+//
+// After all available packages have been loaded, we examine the results to
+// identify any requested or imported packages that are still missing, and if
+// so, which modules we could add to the module graph in order to make the
+// missing packages available. We add those to the module graph and iterate,
+// until either all packages resolve successfully or we cannot identify any
+// module that would resolve any remaining missing package.
+//
+// If the main module is “tidy” (that is, if "go mod tidy" is a no-op for it)
+// and all requested packages are in "all", then loading completes in a single
+// iteration.
+// TODO(bcmills): We should also be able to load in a single iteration if the
+// requested packages all come from modules that are themselves tidy, regardless
+// of whether those packages are in "all". Today, that requires two iterations
+// if those packages are not found in existing dependencies of the main module.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"go/build"
+	"internal/diff"
+	"io/fs"
+	"maps"
+	"os"
+	"path" as pathpkg
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"cmd/glossc/backend/gocmd/base"
+	"cmd/glossc/backend/gocmd/cfg"
+	"cmd/glossc/backend/gocmd/fips140"
+	"cmd/glossc/backend/gocmd/fsys"
+	"cmd/glossc/backend/gocmd/gover"
+	"cmd/glossc/backend/gocmd/imports"
+	"cmd/glossc/backend/gocmd/modfetch"
+	"cmd/glossc/backend/gocmd/modindex"
+	"cmd/glossc/backend/gocmd/mvs"
+	"cmd/glossc/backend/gocmd/search"
+	"cmd/glossc/backend/gocmd/str"
+	"cmd/glossc/internal/par"
+
+	"golang.org/x/mod/module"
+)
+
+// PackageOpts control the behavior of the LoadPackages function.
+pub struct PackageOpts {
+	// TidyGoVersion is the Go version to which the go.mod file should be updated
+	// after packages have been loaded.
+	//
+	// An empty TidyGoVersion means to use the Go version already specified in the
+	// main module's go.mod file, or the latest Go version if there is no main
+	// module.
+	pub tidyGoVersion string
+
+	// Tags are the build tags in effect (as interpreted by the
+	// cmd/go/internal/imports package).
+	// If nil, treated as equivalent to imports.Tags().
+	pub tags map<string, bool>
+
+	// Tidy, if true, requests that the build list and go.sum file be reduced to
+	// the minimal dependencies needed to reproducibly reload the requested
+	// packages.
+	pub tidy bool
+
+	// TidyDiff, if true, causes tidy not to modify go.mod or go.sum but
+	// instead print the necessary changes as a unified diff. It exits
+	// with a non-zero code if the diff is not empty.
+	pub tidyDiff bool
+
+	// TidyCompatibleVersion is the oldest Go version that must be able to
+	// reproducibly reload the requested packages.
+	//
+	// If empty, the compatible version is the Go version immediately prior to the
+	// 'go' version listed in the go.mod file.
+	pub tidyCompatibleVersion string
+
+	// VendorModulesInGOROOTSrc indicates that if we are within a module in
+	// GOROOT/src, packages in the module's vendor directory should be resolved as
+	// actual module dependencies (instead of standard-library packages).
+	pub vendorModulesInGOROOTSrc bool
+
+	// ResolveMissingImports indicates that we should attempt to add module
+	// dependencies as needed to resolve imports of packages that are not found.
+	//
+	// For commands that support the -mod flag, resolving imports may still fail
+	// if the flag is set to "readonly" (the default) or "vendor".
+	pub resolveMissingImports bool
+
+	// AssumeRootsImported indicates that the transitive dependencies of the root
+	// packages should be treated as if those roots will be imported by the main
+	// module.
+	pub assumeRootsImported bool
+
+	// AllowPackage, if non-nil, is called after identifying the module providing
+	// each package. If AllowPackage returns a non-nil error, that error is set
+	// for the package, and the imports and test of that package will not be
+	// loaded.
+	//
+	// AllowPackage may be invoked concurrently by multiple goroutines,
+	// and may be invoked multiple times for a given package path.
+	pub allowPackage fn(ctx context.Context, path string, mod module.Version) error
+
+	// LoadTests loads the test dependencies of each package matching a requested
+	// pattern. If ResolveMissingImports is also true, test dependencies will be
+	// resolved if missing.
+	pub loadTests bool
+
+	// UseVendorAll causes the "all" package pattern to be interpreted as if
+	// running "go mod vendor" (or building with "-mod=vendor").
+	//
+	// This is a no-op for modules that declare 'go 1.16' or higher, for which this
+	// is the default (and only) interpretation of the "all" pattern in module mode.
+	pub useVendorAll bool
+
+	// AllowErrors indicates that LoadPackages should not terminate the process if
+	// an error occurs.
+	pub allowErrors bool
+
+	// SilencePackageErrors indicates that LoadPackages should not print errors
+	// that occur while matching or loading packages, and should not terminate the
+	// process if such an error occurs.
+	//
+	// Errors encountered in the module graph will still be reported.
+	//
+	// The caller may retrieve the silenced package errors using the Lookup
+	// function, and matching errors are still populated in the Errs field of the
+	// associated search.Match.)
+	pub silencePackageErrors bool
+
+	// SilenceMissingStdImports indicates that LoadPackages should not print
+	// errors or terminate the process if an imported package is missing, and the
+	// import path looks like it might be in the standard library (perhaps in a
+	// future version).
+	pub silenceMissingStdImports bool
+
+	// SilenceNoGoErrors indicates that LoadPackages should not print
+	// imports.ErrNoGo errors.
+	// This allows the caller to invoke LoadPackages (and report other errors)
+	// without knowing whether the requested packages exist for the given tags.
+	//
+	// Note that if a requested package does not exist *at all*, it will fail
+	// during module resolution and the error will not be suppressed.
+	pub silenceNoGoErrors bool
+
+	// SilenceUnmatchedWarnings suppresses the warnings normally emitted for
+	// patterns that did not match any packages.
+	pub silenceUnmatchedWarnings bool
+
+	// Resolve the query against this module.
+	pub mainModule module.Version
+
+	// If Switcher is non-nil, then LoadPackages passes all encountered errors
+	// to Switcher.Error and tries Switcher.Switch before base.ExitIfErrors.
+	pub switcher gover.Switcher
+}
+
+// LoadPackages identifies the set of packages matching the given patterns and
+// loads the packages in the import graph rooted at that set.
+pub fn loadPackages(ld *Loader, ctx context.Context, opts PackageOpts, patterns ...string) (matches []*search.Match, loadedPackages []string) {
+	val opts_ = opts
+	var patterns_ = patterns
+	if opts_.tags == nil {
+		opts_.tags = imports.tags()
+	}
+
+	patterns_ = search.cleanPatterns(patterns_)
+	matches = make([]*search.Match, 0, len(patterns_))
+	var allPatternIsRoot = false
+	for pattern in patterns_ {
+		matches = append(matches, search.newMatch(pattern))
+		if pattern == "all" {
+			allPatternIsRoot = true
+		}
+	}
+
+	val updateMatches = fn(rs *Requirements, pld *PackageLoader) {
+		for m in matches {
+			switch {
+			case m.isLocal():
+				// Evaluate list of file system directories on first iteration.
+				if m.dirs == nil {
+					var matchModRoots = ld.modRoots
+					if opts_.mainModule != (module.Version()) {
+						matchModRoots = []string([ld.mainModules.modRoot(opts_.mainModule)])
+					}
+					matchLocalDirs(ld, ctx, matchModRoots, m, rs)
+				}
+
+				// Make a copy of the directory list and translate to import paths.
+				// Note that whether a directory corresponds to an import path
+				// changes as the build list is updated, and a directory can change
+				// from not being in the build list to being in it and back as
+				// the exact version of a particular module increases during
+				// the loader iterations.
+				m.pkgs = m.pkgs[:0]
+				for dir in m.dirs {
+					val pkg, err = resolveLocalPackage(ld, ctx, dir, rs)
+					if err != nil {
+						if !m.isLiteral() && (err == errPkgIsBuiltin || err == errPkgIsGorootSrc) {
+							continue // Don't include "builtin" or GOROOT/src in wildcard patterns.
+						}
+
+						// If we're outside of a module, ensure that the failure mode
+						// indicates that.
+						if !ld.hasModRoot() {
+							die(ld)
+						}
+
+						if pld != nil {
+							m.addError(err)
+						}
+						continue
+					}
+					m.pkgs = append(m.pkgs, pkg)
+				}
+
+			case m.isLiteral():
+				m.pkgs = []string([m.pattern()])
+
+			case strings.contains(m.pattern(), "..."):
+				m.errs = m.errs[:0]
+				val mg, err = rs.graph(ld, ctx)
+				if err != nil {
+					// The module graph is (or may be) incomplete — perhaps we failed to
+					// load the requirements of some module. This is an error in matching
+					// the patterns to packages, because we may be missing some packages
+					// or we may erroneously match packages in the wrong versions of
+					// modules. However, for cases like 'go list -e', the error should not
+					// necessarily prevent us from loading the packages we could find.
+					m.errs = append(m.errs, err)
+				}
+				matchPackages(ld, ctx, m, opts_.tags, includeStd, mg.buildList())
+
+			case m.pattern() == "work":
+				var matchModules = ld.mainModules.versions()
+				if opts_.mainModule != (module.Version()) {
+					matchModules = []module.Version([opts_.mainModule])
+				}
+				matchPackages(ld, ctx, m, opts_.tags, omitStd, matchModules)
+
+			case m.pattern() == "all":
+				if pld == nil {
+					// The initial roots are the packages and tools in the main module.
+					// loadFromRoots will expand that to "all".
+					m.errs = m.errs[:0]
+					var matchModules = ld.mainModules.versions()
+					if opts_.mainModule != (module.Version()) {
+						matchModules = []module.Version([opts_.mainModule])
+					}
+					matchPackages(ld, ctx, m, opts_.tags, omitStd, matchModules)
+					for tool in ld.mainModules.tools() {
+						m.pkgs = append(m.pkgs, tool)
+					}
+				} else {
+					// Starting with the packages in the main module,
+					// enumerate the full list of "all".
+					m.pkgs = pld.computePatternAll()
+				}
+
+			case m.pattern() == "std" || m.pattern() == "cmd":
+				if m.pkgs == nil {
+					m.matchPackages() // Locate the packages within GOROOT/src.
+				}
+
+			case m.pattern() == "tool":
+				for tool in ld.mainModules.tools() {
+					m.pkgs = append(m.pkgs, tool)
+				}
+			default:
+				panic(fmt.sprintf("internal error: modload missing case for pattern %s", m.pattern()))
+			}
+		}
+	}
+
+	val initialRS, err = loadModFile_(ld, ctx, &opts_)
+	if err != nil {
+		base.fatal(err)
+	}
+
+	val pld = loadFromRoots(ld, ctx, LoaderParams(
+		PackageOpts:  opts_,
+		requirements: initialRS,
+
+		allPatternIsRoot: allPatternIsRoot,
+
+		listRoots: fn(rs *Requirements) (roots []string) {
+			updateMatches(rs, nil)
+			for m in matches {
+				roots = append(roots, m.pkgs...)
+			}
+			return roots
+		},
+	))
+
+	// One last pass to finalize wildcards.
+	updateMatches(pld.requirements, pld)
+
+	// List errors in matching patterns (such as directory permission
+	// errors for wildcard patterns).
+	if !pld.silencePackageErrors {
+		for match in matches {
+			for err in match.errs {
+				pld.error(err)
+			}
+		}
+	}
+	pld.exitIfErrors(ctx)
+
+	if !opts_.silenceUnmatchedWarnings {
+		search.warnUnmatched(matches)
+	}
+
+	if opts_.tidy {
+		if cfg.buildV {
+			val mg, _ = pld.requirements.graph(ld, ctx)
+			for m in initialRS.rootModules {
+				var unused bool
+				if pld.requirements.pruning == unpruned {
+					// m is unused if it was dropped from the module graph entirely. If it
+					// was only demoted from direct to indirect, it may still be in use via
+					// a transitive import.
+					unused = mg.selected(m.path) == "none"
+				} else {
+					// m is unused if it was dropped from the roots. If it is still present
+					// as a transitive dependency, that transitive dependency is not needed
+					// by any package or test in the main module.
+					val _, ok = pld.requirements.rootSelected(ld, m.path)
+					unused = !ok
+				}
+				if unused {
+					fmt.fprintf(os.stderr, "unused %s\n", m.path)
+				}
+			}
+		}
+
+		var keep = keepSums(ld, ctx, pld, pld.requirements, loadedZipSumsOnly)
+		var compatVersion = pld.tidyCompatibleVersion
+		val goVersion = pld.requirements.goVersion(ld)
+		if compatVersion == "" {
+			if gover.compare(goVersion, gover.goStrictVersion) < 0 {
+				compatVersion = gover.prev(goVersion)
+			} else {
+				// Starting at GoStrictVersion, we no longer maintain compatibility with
+				// versions older than what is listed in the go.mod file.
+				compatVersion = goVersion
+			}
+		}
+		if gover.compare(compatVersion, goVersion) > 0 {
+			// Each version of the Go toolchain knows how to interpret go.mod and
+			// go.sum files produced by all previous versions, so a compatibility
+			// version higher than the go.mod version adds nothing.
+			compatVersion = goVersion
+		}
+		if val compatPruning = pruningForGoVersion(compatVersion); compatPruning != pld.requirements.pruning {
+			val compatRS = newRequirements(ld, compatPruning, pld.requirements.rootModules, pld.requirements.direct)
+			pld.checkTidyCompatibility(ld, ctx, compatRS, compatVersion)
+
+			for m in keepSums(ld, ctx, pld, compatRS, loadedZipSumsOnly) {
+				keep[m] = true
+			}
+		}
+
+		if opts_.tidyDiff {
+			cfg.buildMod = "readonly"
+			ld.pkgLoader = pld
+			ld.requirements = ld.pkgLoader.requirements
+			val currentGoMod, updatedGoMod, _, err = updateGoModFromReqs(ld, ctx, WriteOpts())
+			if err != nil {
+				base.fatal(err)
+			}
+			val goModDiff = diff.diff("current/go.mod", currentGoMod, "tidy/go.mod", updatedGoMod)
+
+			ld.fetcher().trimGoSum(keep)
+			// Dropping compatibility for 1.16 may result in a strictly smaller go.sum.
+			// Update the keep map with only the loaded.requirements.
+			if gover.compare(compatVersion, "1.16") > 0 {
+				keep = keepSums(ld, ctx, ld.pkgLoader, ld.requirements, addBuildListZipSums)
+			}
+			val currentGoSum, tidyGoSum = ld.fetcher_.tidyGoSum(keep)
+			val goSumDiff = diff.diff("current/go.sum", currentGoSum, "tidy/go.sum", tidyGoSum)
+
+			if len(goModDiff) > 0 {
+				fmt.println(string(goModDiff))
+				base.setExitStatus(1)
+			}
+			if len(goSumDiff) > 0 {
+				fmt.println(string(goSumDiff))
+				base.setExitStatus(1)
+			}
+			base.exit()
+		}
+
+		if !explicitWriteGoMod {
+			ld.fetcher().trimGoSum(keep)
+
+			// commitRequirements below will also call WriteGoSum, but the "keep" map
+			// we have here could be strictly larger: commitRequirements only commits
+			// loaded.requirements, but here we may have also loaded (and want to
+			// preserve checksums for) additional entities from compatRS, which are
+			// only needed for compatibility with ld.TidyCompatibleVersion.
+			if val err = ld.fetcher().writeGoSum(ctx, keep, mustHaveCompleteRequirements(ld)); err != nil {
+				base.fatal(err)
+			}
+		}
+	}
+
+	if opts_.tidyDiff && !opts_.tidy {
+		panic("TidyDiff is set but Tidy is not.")
+	}
+
+	// Success! Update go.mod and go.sum (if needed) and return the results.
+	// We'll skip updating if ExplicitWriteGoMod is true (the caller has opted
+	// to call WriteGoMod itself) or if ResolveMissingImports is false (the
+	// command wants to examine the package graph as-is).
+	ld.pkgLoader = pld
+	ld.requirements = ld.pkgLoader.requirements
+
+	for pkg in pld.pkgs {
+		if !pkg.isTest() {
+			loadedPackages = append(loadedPackages, pkg.path)
+		}
+	}
+	sort.strings(loadedPackages)
+
+	if !explicitWriteGoMod && opts_.resolveMissingImports {
+		if val err = commitRequirements(ld, ctx, WriteOpts()); err != nil {
+			base.fatal(err)
+		}
+	}
+
+	return matches, loadedPackages
+}
+
+// matchLocalDirs is like m.MatchDirs, but tries to avoid scanning directories
+// outside of the standard library and active modules.
+fn matchLocalDirs(ld *Loader, ctx context.Context, modRoots []string, m *search.Match, rs *Requirements) {
+	if !m.isLocal() {
+		panic(fmt.sprintf("internal error: resolveLocalDirs on non-local pattern %s", m.pattern()))
+	}
+
+	if val i = stringsIndex(m.pattern(), "..."); i >= 0 {
+		// The pattern is local, but it is a wildcard. Its packages will
+		// only resolve to paths if they are inside of the standard
+		// library, the main module, or some dependency of the main
+		// module. Verify that before we walk the filesystem: a filesystem
+		// walk in a directory like /var or /etc can be very expensive!
+		val dir = filepath.dir(filepath.clean(m.pattern()[:i+3]))
+		var absDir = dir
+		if !filepath.isAbs(dir) {
+			absDir = filepath.join(base.cwd(), dir)
+		}
+
+		val modRoot = findModuleRoot(absDir)
+		if !slices.contains(modRoots, modRoot) && search.inDir(absDir, cfg.gorooTsrc) == "" && pathInModuleCache(ld, ctx, absDir, rs) == "" {
+			m.dirs = []string([])
+			var scope = "main module or its selected dependencies"
+			if ld.inWorkspaceMode() {
+				scope = "modules listed in go.work or their selected dependencies"
+			}
+			m.addError(fmt.errorf("directory prefix %s does not contain %s", base.shortPath(absDir), scope))
+			return
+		}
+	}
+
+	m.matchDirs(modRoots)
+}
+
+// resolveLocalPackage resolves a filesystem path to a package path.
+fn resolveLocalPackage(ld *Loader, ctx context.Context, dir string, rs *Requirements) (string, error) {
+	var absDir string
+	if filepath.isAbs(dir) {
+		absDir = filepath.clean(dir)
+	} else {
+		absDir = filepath.join(base.cwd(), dir)
+	}
+
+	val bp, err = cfg.buildContext.importDir(absDir, 0)
+	if err != nil && (bp == nil || len(bp.ignoredGoFiles) == 0) {
+		// golang.org/issue/32917: We should resolve a relative path to a
+		// package path only if the relative path actually contains the code
+		// for that package.
+		//
+		// If the named directory does not exist or contains no Go files,
+		// the package does not exist.
+		// Other errors may affect package loading, but not resolution.
+		if val _, err = fsys.stat(absDir); err != nil {
+			if os.isNotExist(err) {
+				// Canonicalize OS-specific errors to errDirectoryNotFound so that error
+				// messages will be easier for users to search for.
+				return "", &fs.PathError(op: "stat", path: absDir, err: errDirectoryNotFound)
+			}
+			return "", err
+		}
+		if val _, noGo = err.(*build.NoGoError); noGo {
+			// A directory that does not contain any Go source files — even ignored
+			// ones! — is not a Go package, and we can't resolve it to a package
+			// path because that path could plausibly be provided by some other
+			// module.
+			//
+			// Any other error indicates that the package “exists” (at least in the
+			// sense that it cannot exist in any other module), but has some other
+			// problem (such as a syntax error).
+			return "", err
+		}
+	}
+
+	for mod in ld.mainModules.versions() {
+		val modRoot = ld.mainModules.modRoot(mod)
+		if modRoot != "" && absDir == modRoot {
+			if absDir == cfg.gorooTsrc {
+				return "", errPkgIsGorootSrc
+			}
+			return ld.mainModules.pathPrefix(mod), nil
+		}
+	}
+
+	// Note: The checks for @ here are just to avoid misinterpreting
+	// the module cache directories (formerly GOPATH/src/mod/foo@v1.5.2/bar).
+	// It's not strictly necessary but helpful to keep the checks.
+	var pkgNotFoundErr error
+	var pkgNotFoundLongestPrefix = ""
+	for mainModule in ld.mainModules.versions() {
+		val modRoot = ld.mainModules.modRoot(mainModule)
+		if modRoot != "" && str.hasFilePathPrefix(absDir, modRoot) && !strings.contains(absDir[len(modRoot):], "@") {
+			val suffix = filepath.toSlash(str.trimFilePathPrefix(absDir, modRoot))
+			if val pkg, found = stringsCutPrefix(suffix, "vendor/"); found {
+				if cfg.buildMod != "vendor" {
+					return "", fmt.errorf("without -mod=vendor, directory %s has no package path", absDir)
+				}
+
+				readVendorList(vendorDir(ld))
+				if val _, ok = vendorPkgModule[pkg]; !ok {
+					return "", fmt.errorf("directory %s is not a package listed in vendor/modules.txt", absDir)
+				}
+				return pkg, nil
+			}
+
+			val mainModulePrefix = ld.mainModules.pathPrefix(mainModule)
+			if mainModulePrefix == "" {
+				val pkg = suffix
+				if pkg == "builtin" {
+					// "builtin" is a pseudo-package with a real source file.
+					// It's not included in "std", so it shouldn't resolve from "."
+					// within module "std" either.
+					return "", errPkgIsBuiltin
+				}
+				return pkg, nil
+			}
+
+			val pkg = pathpkg.join(mainModulePrefix, suffix)
+			if val _, ok, err = dirInModule(pkg, mainModulePrefix, modRoot, true); err != nil {
+				return "", err
+			} else if !ok {
+				// This main module could contain the directory but doesn't. Other main
+				// modules might contain the directory, so wait till we finish the loop
+				// to see if another main module contains directory. But if not,
+				// return an error.
+				if len(mainModulePrefix) > len(pkgNotFoundLongestPrefix) {
+					pkgNotFoundLongestPrefix = mainModulePrefix
+					pkgNotFoundErr = &PackageNotInModuleError(mainModules: []module.Version([mainModule]), pattern: pkg)
+				}
+				continue
+			}
+			return pkg, nil
+		}
+	}
+	if pkgNotFoundErr != nil {
+		return "", pkgNotFoundErr
+	}
+
+	if val sub = search.inDir(absDir, cfg.gorooTsrc); sub != "" && sub != "." && !strings.contains(sub, "@") {
+		val pkg = filepath.toSlash(sub)
+		if pkg == "builtin" {
+			return "", errPkgIsBuiltin
+		}
+		return pkg, nil
+	}
+
+	val pkg = pathInModuleCache(ld, ctx, absDir, rs)
+	if pkg == "" {
+		var dirstr = fmt.sprintf("directory %s", base.shortPath(absDir))
+		if dirstr == "directory ." {
+			dirstr = "current directory"
+		}
+		if ld.inWorkspaceMode() {
+			if val mr = findModuleRoot(absDir); mr != "" {
+				return "", fmt.errorf("%s is contained in a module that is not one of the workspace modules listed in go.work. You can add the module to the workspace using:\n\tgo work use %s", dirstr, base.shortPath(mr))
+			}
+			return "", fmt.errorf("%s outside modules listed in go.work or their selected dependencies", dirstr)
+		}
+		return "", fmt.errorf("%s outside main module or its selected dependencies", dirstr)
+	}
+	return pkg, nil
+}
+
+var (
+	errDirectoryNotFound = errors.new("directory not found")
+	errPkgIsGorootSrc    = errors.new("GOROOT/src is not an importable package")
+	errPkgIsBuiltin      = errors.new(`"builtin" is a pseudo-package, not an importable package`)
+)
+
+// pathInModuleCache returns the import path of the directory dir,
+// if dir is in the module cache copy of a module in our build list.
+fn pathInModuleCache(ld *Loader, ctx context.Context, dir string, rs *Requirements) string {
+	val tryMod = fn(m module.Version) (string, bool) {
+		if gover.isToolchain(m.path) {
+			return "", false
+		}
+		var root string
+		var err error
+		if val repl = replacement(ld, m); repl.path != "" && repl.version == "" {
+			root = repl.path
+			if !filepath.isAbs(root) {
+				root = filepath.join(replaceRelativeTo(ld), root)
+			}
+		} else if repl.path != "" {
+			root, err = modfetch.downloadDir(ctx, repl)
+		} else {
+			root, err = modfetch.downloadDir(ctx, m)
+		}
+		if err != nil {
+			return "", false
+		}
+
+		var sub = search.inDir(dir, root)
+		if sub == "" {
+			return "", false
+		}
+		sub = filepath.toSlash(sub)
+		if strings.contains(sub, "/vendor/") || strings.hasPrefix(sub, "vendor/") || strings.contains(sub, "@") {
+			return "", false
+		}
+
+		return pathpkg.join(m.path, filepath.toSlash(sub)), true
+	}
+
+	if rs.pruning == pruned {
+		for m in rs.rootModules {
+			if val v, _ = rs.rootSelected(ld, m.path); v != m.version {
+				continue // m is a root, but we have a higher root for the same path.
+			}
+			if val importPath, ok = tryMod(m); ok {
+				// checkMultiplePaths ensures that a module can be used for at most one
+				// requirement, so this must be it.
+				return importPath
+			}
+		}
+	}
+
+	// None of the roots contained dir, or the graph is unpruned (so we don't want
+	// to distinguish between roots and transitive dependencies). Either way,
+	// check the full graph to see if the directory is a non-root dependency.
+	//
+	// If the roots are not consistent with the full module graph, the selected
+	// versions of root modules may differ from what we already checked above.
+	// Re-check those paths too.
+
+	val mg, _ = rs.graph(ld, ctx)
+	var importPath string
+	for m in mg.buildList() {
+		var found bool
+		importPath, found = tryMod(m)
+		if found {
+			break
+		}
+	}
+	return importPath
+}
+
+// ImportFromFiles adds modules to the build list as needed
+// to satisfy the imports in the named Go source files.
+//
+// Errors in missing dependencies are silenced.
+//
+// TODO(bcmills): Silencing errors seems off. Take a closer look at this and
+// figure out what the error-reporting actually ought to be.
+pub fn importFromFiles(ld *Loader, ctx context.Context, gofiles []string) {
+	val rs = loadModFile(ld, ctx)
+
+	val tags = imports.tags()
+	val imports, testImports, err = imports.scanFiles(gofiles, tags)
+	if err != nil {
+		base.fatal(err)
+	}
+
+	ld.pkgLoader = loadFromRoots(ld, ctx, LoaderParams(
+		PackageOpts: PackageOpts(
+			tags:                  tags,
+			resolveMissingImports: true,
+			silencePackageErrors:  true,
+		),
+		requirements: rs,
+		listRoots: fn(*Requirements) (roots []string) {
+			roots = append(roots, imports...)
+			roots = append(roots, testImports...)
+			return roots
+		},
+	))
+	ld.requirements = ld.pkgLoader.requirements
+
+	if !explicitWriteGoMod {
+		if val err = commitRequirements(ld, ctx, WriteOpts()); err != nil {
+			base.fatal(err)
+		}
+	}
+}
+
+// Lookup returns the source directory, import path, and any loading error for
+// the package at path as imported from the package in parentDir.
+// Lookup requires that one of the Load functions in this package has already
+// been called.
+pub fn lookup(ld *Loader, parentPath string, parentIsStd bool, path string) (dir, realPath string, err error) {
+	var path_ = path
+	if path_ == "" {
+		panic("Lookup called with empty package path")
+	}
+
+	if parentIsStd {
+		path_ = ld.pkgLoader.stdVendor(ld, parentPath, path_)
+	}
+	val pkg, ok = ld.pkgLoader.pkgCache.get(path_)
+	if !ok {
+		// The loader should have found all the relevant paths.
+		// There are a few exceptions, though:
+		//	- during go list without -test, the p.Resolve calls to process p.TestImports and p.XTestImports
+		//	  end up here to canonicalize the import paths.
+		//	- during any load, non-loaded packages like "unsafe" end up here.
+		//	- during any load, build-injected dependencies like "runtime/cgo" end up here.
+		//	- because we ignore appengine/* in the module loader,
+		//	  the dependencies of any actual appengine/* library end up here.
+		val dir = findStandardImportPath(path_)
+		if dir != "" {
+			return dir, path_, nil
+		}
+		return "", "", errMissing
+	}
+	return pkg.dir, pkg.path, pkg.err
+}
+
+// A packageLoader manages the process of loading information about
+// the required packages for a particular build,
+// checking that the packages are available in the module set,
+// and updating the module set if needed.
+struct PackageLoader {
+	LoaderParams
+
+	// allClosesOverTests indicates whether the "all" pattern includes
+	// dependencies of tests outside the main module (as in Go 1.11–1.15).
+	// (Otherwise — as in Go 1.16+ — the "all" pattern includes only the packages
+	// transitively *imported by* the packages and tests in the main module.)
+	allClosesOverTests bool
+
+	// skipImportModFiles indicates whether we may skip loading go.mod files
+	// for imported packages (as in 'go mod tidy' in Go 1.17–1.20).
+	skipImportModFiles bool
+
+	work *par.Queue
+
+	// reset on each iteration
+	roots    []*LoadPkg
+	pkgCache *par.Cache<string, *LoadPkg>
+	pkgs     []*LoadPkg // transitive closure of loaded packages and tests; populated in buildStacks
+
+	mut fn reset() {
+		select {
+		case <-self.work.idle():
+		default:
+			panic("loader.reset when not idle")
+		}
+
+		self.roots = nil
+		self.pkgCache = &par.Cache<string, *LoadPkg>()
+		self.pkgs = nil
+	}
+
+	// error reports an error via either os.Stderr or base.Error,
+	// according to whether ld.AllowErrors is set.
+	mut fn error(err error) {
+		if self.allowErrors {
+			fmt.fprintf(os.stderr, "go: %v\n", err)
+		} else if self.switcher != nil {
+			self.switcher.error(err)
+		} else {
+			base.error(err)
+		}
+	}
+
+	// switchIfErrors switches toolchains if a switch is needed.
+	mut fn switchIfErrors(ctx context.Context) {
+		if self.switcher != nil {
+			self.switcher.Switch(ctx)
+		}
+	}
+
+	// exitIfErrors switches toolchains if a switch is needed
+	// or else exits if any errors have been reported.
+	mut fn exitIfErrors(ctx context.Context) {
+		self.switchIfErrors(ctx)
+		base.exitIfErrors()
+	}
+
+	// goVersion reports the Go version that should be used for the loader's
+	// requirements: ld.TidyGoVersion if set, or ld.requirements.GoVersion()
+	// otherwise.
+	mut fn goVersion(ld *Loader) string {
+		if self.tidyGoVersion != "" {
+			return self.tidyGoVersion
+		}
+		return self.requirements.goVersion(ld)
+	}
+
+	// updateRequirements ensures that ld.requirements is consistent with the
+	// information gained from ld.pkgs.
+	//
+	// In particular:
+	//
+	//   - Modules that provide packages directly imported from the main module are
+	//     marked as direct, and are promoted to explicit roots. If a needed root
+	//     cannot be promoted due to -mod=readonly or -mod=vendor, the importing
+	//     package is marked with an error.
+	//
+	//   - If ld scanned the "all" pattern independent of build constraints, it is
+	//     guaranteed to have seen every direct import. Module dependencies that did
+	//     not provide any directly-imported package are then marked as indirect.
+	//
+	//   - Root dependencies are updated to their selected versions.
+	//
+	// The "changed" return value reports whether the update changed the selected
+	// version of any module that either provided a loaded package or may now
+	// provide a package that was previously unresolved.
+	mut fn updateRequirements(ld *Loader, ctx context.Context) (changed bool, err error) {
+		var rs = self.requirements
+
+		// direct contains the set of modules believed to provide packages directly
+		// imported by the main module.
+		var direct map<string, bool>
+
+		// If we didn't scan all of the imports from the main module, or didn't use
+		// imports.AnyTags, then we didn't necessarily load every package that
+		// contributes “direct” imports — so we can't safely mark existing direct
+		// dependencies in ld.requirements as indirect-only. Propagate them as direct.
+		val loadedDirect = self.allPatternIsRoot && maps.equal(self.tags, imports.anyTags())
+		if loadedDirect {
+			direct = make(map<string, bool>)
+		} else {
+			// TODO(bcmills): It seems like a shame to allocate and copy a map here when
+			// it will only rarely actually vary from rs.direct. Measure this cost and
+			// maybe avoid the copy.
+			direct = make(map<string, bool>, len(rs.direct))
+			for mPath in rs.direct {
+				direct[mPath] = true
+			}
+		}
+
+		var maxTooNew *gover.TooNewError
+		for pkg in self.pkgs {
+			if pkg.err != nil {
+				if val tooNew, ok = errorsAsType<*gover.TooNewError>(pkg.err); ok {
+					if maxTooNew == nil || gover.compare(tooNew.goVersion, maxTooNew.goVersion) > 0 {
+						maxTooNew = tooNew
+					}
+				}
+			}
+			if pkg.mod.version != "" || !ld.mainModules.contains(pkg.mod.path) {
+				continue
+			}
+
+			for dep in pkg.imports {
+				if !dep.fromExternalModule(ld) {
+					continue
+				}
+
+				if ld.inWorkspaceMode() {
+					// In workspace mode / workspace pruning mode, the roots are the main modules
+					// rather than the main module's direct dependencies. The check below on the selected
+					// roots does not apply.
+					if cfg.buildMod == "vendor" {
+						// In workspace vendor mode, we don't need to load the requirements of the workspace
+						// modules' dependencies so the check below doesn't work. But that's okay, because
+						// checking whether modules are required directly for the purposes of pruning is
+						// less important in vendor mode: if we were able to load the package, we have
+						// everything we need  to build the package, and dependencies' tests are pruned out
+						// of the vendor directory anyway.
+						continue
+					}
+					if val mg, err = rs.graph(ld, ctx); err != nil {
+						return false, err
+					} else if val _, ok = mg.requiredBy(dep.mod); !ok {
+						// dep.mod is not an explicit dependency, but needs to be.
+						// See comment on error returned below.
+						pkg.err = &DirectImportFromImplicitDependencyError(
+							importerPath: pkg.path,
+							importedPath: dep.path,
+							module:       dep.mod,
+						)
+					}
+				} else if pkg.err == nil && cfg.buildMod != "mod" {
+					if val v, ok = rs.rootSelected(ld, dep.mod.path); !ok || v != dep.mod.version {
+						// dep.mod is not an explicit dependency, but needs to be.
+						// Because we are not in "mod" mode, we will not be able to update it.
+						// Instead, mark the importing package with an error.
+						//
+						// TODO(#41688): The resulting error message fails to include the file
+						// position of the import statement (because that information is not
+						// tracked by the module loader). Figure out how to plumb the import
+						// position through.
+						pkg.err = &DirectImportFromImplicitDependencyError(
+							importerPath: pkg.path,
+							importedPath: dep.path,
+							module:       dep.mod,
+						)
+						// cfg.BuildMod does not allow us to change dep.mod to be a direct
+						// dependency, so don't mark it as such.
+						continue
+					}
+				}
+
+				// dep is a package directly imported by a package or test in the main
+				// module and loaded from some other module (not the standard library).
+				// Mark its module as a direct dependency.
+				direct[dep.mod.path] = true
+			}
+		}
+		if maxTooNew != nil {
+			return false, maxTooNew
+		}
+
+		var addRoots []module.Version
+		if self.tidy {
+			// When we are tidying a module with a pruned dependency graph, we may need
+			// to add roots to preserve the versions of indirect, test-only dependencies
+			// that are upgraded above or otherwise missing from the go.mod files of
+			// direct dependencies. (For example, the direct dependency might be a very
+			// stable codebase that predates modules and thus lacks a go.mod file, or
+			// the author of the direct dependency may have forgotten to commit a change
+			// to the go.mod file, or may have made an erroneous hand-edit that causes
+			// it to be untidy.)
+			//
+			// Promoting an indirect dependency to a root adds the next layer of its
+			// dependencies to the module graph, which may increase the selected
+			// versions of other modules from which we have already loaded packages.
+			// So after we promote an indirect dependency to a root, we need to reload
+			// packages, which means another iteration of loading.
+			//
+			// As an extra wrinkle, the upgrades due to promoting a root can cause
+			// previously-resolved packages to become unresolved. For example, the
+			// module providing an unstable package might be upgraded to a version
+			// that no longer contains that package. If we then resolve the missing
+			// package, we might add yet another root that upgrades away some other
+			// dependency. (The tests in mod_tidy_convergence*.txt illustrate some
+			// particularly worrisome cases.)
+			//
+			// To ensure that this process of promoting, adding, and upgrading roots
+			// eventually terminates, during iteration we only ever add modules to the
+			// root set — we only remove irrelevant roots at the very end of
+			// iteration, after we have already added every root that we plan to need
+			// in the (eventual) tidy root set.
+			//
+			// Since we do not remove any roots during iteration, even if they no
+			// longer provide any imported packages, the selected versions of the
+			// roots can only increase and the set of roots can only expand. The set
+			// of extant root paths is finite and the set of versions of each path is
+			// finite, so the iteration *must* reach a stable fixed-point.
+			val tidy, err = tidyRoots(ld, ctx, rs, self.pkgs)
+			if err != nil {
+				return false, err
+			}
+			addRoots = tidy.rootModules
+		}
+
+		rs, err = updateRoots(ld, ctx, direct, rs, self.pkgs, addRoots, self.assumeRootsImported)
+		if err != nil {
+			// We don't actually know what even the root requirements are supposed to be,
+			// so we can't proceed with loading. Return the error to the caller
+			return false, err
+		}
+
+		if rs.goVersion(ld) != self.requirements.goVersion(ld) {
+			// A change in the selected Go version may or may not affect the set of
+			// loaded packages, but in some cases it can change the meaning of the "all"
+			// pattern, the level of pruning in the module graph, and even the set of
+			// packages present in the standard library. If it has changed, it's best to
+			// reload packages once more to be sure everything is stable.
+			changed = true
+		} else if rs != self.requirements && !slices.equal(rs.rootModules, self.requirements.rootModules) {
+			// The roots of the module graph have changed in some way (not just the
+			// "direct" markings). Check whether the changes affected any of the loaded
+			// packages.
+			var mg, err = rs.graph(ld, ctx)
+			if err != nil {
+				return false, err
+			}
+			for pkg in self.pkgs {
+				if pkg.fromExternalModule(ld) && mg.selected(pkg.mod.path) != pkg.mod.version {
+					changed = true
+					break
+				}
+				if pkg.err != nil {
+					// Promoting a module to a root may resolve an import that was
+					// previously missing (by pulling in a previously-prune dependency that
+					// provides it) or ambiguous (by promoting exactly one of the
+					// alternatives to a root and ignoring the second-level alternatives) or
+					// otherwise errored out (by upgrading from a version that cannot be
+					// fetched to one that can be).
+					//
+					// Instead of enumerating all of the possible errors, we'll just check
+					// whether importFromModules returns nil for the package.
+					// False-positives are ok: if we have a false-positive here, we'll do an
+					// extra iteration of package loading this time, but we'll still
+					// converge when the root set stops changing.
+					//
+					// In some sense, we can think of this as ‘upgraded the module providing
+					// pkg.path from "none" to a version higher than "none"’.
+					if _, _, _, _, err = importFromModules(ld, ctx, pkg.path, rs, nil, self.skipImportModFiles); err == nil {
+						changed = true
+						break
+					}
+				}
+			}
+		}
+
+		self.requirements = rs
+		return changed, nil
+	}
+
+	// resolveMissingImports returns a set of modules that could be added as
+	// dependencies in order to resolve missing packages from pkgs.
+	//
+	// The newly-resolved packages are added to the addedModuleFor map, and
+	// resolveMissingImports returns a map from each new module version to
+	// the first missing package that module would resolve.
+	mut fn resolveMissingImports(ld *Loader, ctx context.Context) (modAddedBy map<module.Version, *LoadPkg>, err error) {
+		struct PkgMod {
+			pkg *LoadPkg
+			mod *module.Version
+		}
+		var pkgMods []PkgMod
+		for pkg in self.pkgs {
+			if pkg.err == nil {
+				continue
+			}
+			if pkg.isTest() {
+				// If we are missing a test, we are also missing its non-test version, and
+				// we should only add the missing import once.
+				continue
+			}
+			if val _, ok = errorsAsType<*ImportMissingError>(pkg.err); !ok {
+				// Leave other errors for Import or load.Packages to report.
+				continue
+			}
+
+			val pkg = pkg
+			var mod module.Version
+			self.work.add(fn() {
+				var err error
+				mod, err = queryImport(ld, ctx, pkg.path, self.requirements)
+				if err != nil {
+					if val ime, ok = errorsAsType<*ImportMissingError>(err); ok {
+						for var curstack = pkg.stack; curstack != nil; curstack = curstack.stack {
+							if ld.mainModules.contains(curstack.mod.path) {
+								ime.importingMainModule = curstack.mod
+								ime.modRoot = ld.mainModules.modRoot(ime.importingMainModule)
+								break
+							}
+						}
+					}
+					// pkg.err was already non-nil, so we can reasonably attribute the error
+					// for pkg to either the original error or the one returned by
+					// queryImport. The existing error indicates only that we couldn't find
+					// the package, whereas the query error also explains why we didn't fix
+					// the problem — so we prefer the latter.
+					pkg.err = err
+				}
+
+				// err is nil, but we intentionally leave pkg.err non-nil and pkg.mod
+				// unset: we still haven't satisfied other invariants of a
+				// successfully-loaded package, such as scanning and loading the imports
+				// of that package. If we succeed in resolving the new dependency graph,
+				// the caller can reload pkg and update the error at that point.
+				//
+				// Even then, the package might not be loaded from the version we've
+				// identified here. The module may be upgraded by some other dependency,
+				// or by a transitive dependency of mod itself, or — less likely — the
+				// package may be rejected by an AllowPackage hook or rendered ambiguous
+				// by some other newly-added or newly-upgraded dependency.
+			})
+
+			pkgMods = append(pkgMods, PkgMod(pkg: pkg, mod: &mod))
+		}
+		<-self.work.idle()
+
+		modAddedBy = map<module.Version, *LoadPkg>({})
+
+		var (
+			maxTooNew    *gover.TooNewError
+			maxTooNewPkg *LoadPkg
+		)
+		for pm in pkgMods {
+			if val tooNew, ok = errorsAsType<*gover.TooNewError>(pm.pkg.err); ok {
+				if maxTooNew == nil || gover.compare(tooNew.goVersion, maxTooNew.goVersion) > 0 {
+					maxTooNew = tooNew
+					maxTooNewPkg = pm.pkg
+				}
+			}
+		}
+		if maxTooNew != nil {
+			fmt.fprintf(os.stderr, "go: toolchain upgrade needed to resolve %s\n", maxTooNewPkg.path)
+			return nil, maxTooNew
+		}
+
+		for pm in pkgMods {
+			val pkg, mod = pm.pkg, *pm.mod
+			if mod.path == "" {
+				continue
+			}
+
+			fmt.fprintf(os.stderr, "go: found %s in %s %s\n", pkg.path, mod.path, mod.version)
+			if modAddedBy[mod] == nil {
+				modAddedBy[mod] = pkg
+			}
+		}
+
+		return modAddedBy, nil
+	}
+
+	// pkg locates the *loadPkg for path, creating and queuing it for loading if
+	// needed, and updates its state to reflect the given flags.
+	//
+	// The imports of the returned *loadPkg will be loaded asynchronously in the
+	// ld.work queue, and its test (if requested) will also be populated once
+	// imports have been resolved. When ld.work goes idle, all transitive imports of
+	// the requested package (and its test, if requested) will have been loaded.
+	mut fn pkg(ld *Loader, ctx context.Context, path string, flags LoadPkgFlags) *LoadPkg {
+		if flags.has(pkgImportsLoaded) {
+			panic("internal error: (*packageLoader).pkg called with pkgImportsLoaded flag set")
+		}
+
+		val pkg = self.pkgCache.do(path, fn() *LoadPkg {
+			val pkg = &LoadPkg(
+				path: path,
+			)
+			self.applyPkgFlags(ld, ctx, pkg, flags)
+
+			self.work.add(fn() { self.load(ld, ctx, pkg) })
+			return pkg
+		})
+
+		self.applyPkgFlags(ld, ctx, pkg, flags)
+		return pkg
+	}
+
+	// applyPkgFlags updates pkg.flags to set the given flags and propagate the
+	// (transitive) effects of those flags, possibly loading or enqueueing further
+	// packages as a result.
+	mut fn applyPkgFlags(ld *Loader, ctx context.Context, pkg *LoadPkg, flags LoadPkgFlags) {
+		var flags_ = flags
+		if flags_ == 0 {
+			return
+		}
+
+		if flags_.has(pkgInAll) && self.allPatternIsRoot && !pkg.isTest() {
+			// This package matches a root pattern by virtue of being in "all".
+			flags_ |= pkgIsRoot
+		}
+		if flags_.has(pkgIsRoot) {
+			flags_ |= pkgFromRoot
+		}
+
+		val old = pkg.flags.update(flags_)
+		val new = old | flags_
+		if new == old || !new.has(pkgImportsLoaded) {
+			// We either didn't change the state of pkg, or we don't know anything about
+			// its dependencies yet. Either way, we can't usefully load its test or
+			// update its dependencies.
+			return
+		}
+
+		if !pkg.isTest() {
+			// Check whether we should add (or update the flags for) a test for pkg.
+			// ld.pkgTest is idempotent and extra invocations are inexpensive,
+			// so it's ok if we call it more than is strictly necessary.
+			var wantTest = false
+			switch {
+			case self.allPatternIsRoot && ld.mainModules.contains(pkg.mod.path):
+				// We are loading the "all" pattern, which includes packages imported by
+				// tests in the main module. This package is in the main module, so we
+				// need to identify the imports of its test even if LoadTests is not set.
+				//
+				// (We will filter out the extra tests explicitly in computePatternAll.)
+				wantTest = true
+
+			case self.allPatternIsRoot && self.allClosesOverTests && new.has(pkgInAll):
+				// This variant of the "all" pattern includes imports of tests of every
+				// package that is itself in "all", and pkg is in "all", so its test is
+				// also in "all" (as above).
+				wantTest = true
+
+			case self.loadTests && new.has(pkgIsRoot):
+				// LoadTest explicitly requests tests of “the root packages”.
+				wantTest = true
+			}
+
+			if wantTest {
+				var testFlags LoadPkgFlags
+				if ld.mainModules.contains(pkg.mod.path) || (self.allClosesOverTests && new.has(pkgInAll)) {
+					// Tests of packages in the main module are in "all", in the sense that
+					// they cause the packages they import to also be in "all". So are tests
+					// of packages in "all" if "all" closes over test dependencies.
+					testFlags |= pkgInAll
+				}
+				self.pkgTest(ld, ctx, pkg, testFlags)
+			}
+		}
+
+		if new.has(pkgInAll) && !old.has(pkgInAll|pkgImportsLoaded) {
+			// We have just marked pkg with pkgInAll, or we have just loaded its
+			// imports, or both. Now is the time to propagate pkgInAll to the imports.
+			for dep in pkg.imports {
+				self.applyPkgFlags(ld, ctx, dep, pkgInAll)
+			}
+		}
+
+		if new.has(pkgFromRoot) && !old.has(pkgFromRoot|pkgImportsLoaded) {
+			for dep in pkg.imports {
+				self.applyPkgFlags(ld, ctx, dep, pkgFromRoot)
+			}
+		}
+	}
+
+	// preloadRootModules loads the module requirements needed to identify the
+	// selected version of each module providing a package in rootPkgs,
+	// adding new root modules to the module graph if needed.
+	mut fn preloadRootModules(ld *Loader, ctx context.Context, rootPkgs []string) (changedBuildList bool) {
+		val needc = make(chan map<module.Version, bool>, 1)
+		needc <- map<module.Version, bool>({})
+		for path in rootPkgs {
+			val path = path
+			self.work.add(fn() {
+				// First, try to identify the module containing the package using only roots.
+				//
+				// If the main module is tidy and the package is in "all" — or if we're
+				// lucky — we can identify all of its imports without actually loading the
+				// full module graph.
+				var m, _, _, _, err = importFromModules(ld, ctx, path, self.requirements, nil, self.skipImportModFiles)
+				if err != nil {
+					if val _, ok = errorsAsType<*ImportMissingError>(err); ok && self.ResolveMissingImports {
+						// This package isn't provided by any selected module.
+						// If we can find it, it will be a new root dependency.
+						m, err = queryImport(ld, ctx, path, self.requirements)
+					}
+					if err != nil {
+						// We couldn't identify the root module containing this package.
+						// Leave it unresolved; we will report it during loading.
+						return
+					}
+				}
+				if m.path == "" {
+					// The package is in std or cmd. We don't need to change the root set.
+					return
+				}
+
+				val v, ok = self.requirements.rootSelected(ld, m.path)
+				if !ok || v != m.version {
+					// We found the requested package in m, but m is not a root, so
+					// loadModGraph will not load its requirements. We need to promote the
+					// module to a root to ensure that any other packages this package
+					// imports are resolved from correct dependency versions.
+					//
+					// (This is the “argument invariant” from
+					// https://golang.org/design/36460-lazy-module-loading.)
+					val need = <-needc
+					need[m] = true
+					needc <- need
+				}
+			})
+		}
+		<-self.work.idle()
+
+		val need = <-needc
+		if len(need) == 0 {
+			return false // No roots to add.
+		}
+
+		var toAdd = make([]module.Version, 0, len(need))
+		for m in need {
+			toAdd = append(toAdd, m)
+		}
+		gover.modSort(toAdd)
+
+		val rs, err = updateRoots(ld, ctx, self.requirements.direct, self.requirements, nil, toAdd, self.assumeRootsImported)
+		if err != nil {
+			// We are missing some root dependency, and for some reason we can't load
+			// enough of the module dependency graph to add the missing root. Package
+			// loading is doomed to fail, so fail quickly.
+			self.error(err)
+			self.exitIfErrors(ctx)
+			return false
+		}
+		if slices.equal(rs.rootModules, self.requirements.rootModules) {
+			// Something is deeply wrong. resolveMissingImports gave us a non-empty
+			// set of modules to add to the graph, but adding those modules had no
+			// effect — either they were already in the graph, or updateRoots did not
+			// add them as requested.
+			panic(fmt.sprintf("internal error: adding %v to module graph had no effect on root requirements (%v)", toAdd, rs.rootModules))
+		}
+
+		self.requirements = rs
+		return true
+	}
+
+	// load loads an individual package.
+	mut fn load(ld *Loader, ctx context.Context, pkg *LoadPkg) {
+		var mg *ModuleGraph
+		if self.requirements.pruning == unpruned {
+			var err error
+			mg, err = self.requirements.graph(ld, ctx)
+			if err != nil {
+				// We already checked the error from Graph in loadFromRoots and/or
+				// updateRequirements, so we ignored the error on purpose and we should
+				// keep trying to push past it.
+				//
+				// However, because mg may be incomplete (and thus may select inaccurate
+				// versions), we shouldn't use it to load packages. Instead, we pass a nil
+				// *ModuleGraph, which will cause mg to first try loading from only the
+				// main module and root dependencies.
+				mg = nil
+			}
+		}
+
+		var modroot string
+		pkg.mod, modroot, pkg.dir, pkg.altMods, pkg.err = importFromModules(ld, ctx, pkg.path, self.requirements, mg, self.skipImportModFiles)
+		if ld.mainModules.tools()[pkg.path] {
+			// Tools declared by main modules are always in "all".
+			// We apply the package flags before returning so that missing
+			// tool dependencies report an error https://go.dev/issue/70582
+			self.applyPkgFlags(ld, ctx, pkg, pkgInAll)
+		}
+		if pkg.dir == "" {
+			return
+		}
+		if ld.mainModules.contains(pkg.mod.path) {
+			// Go ahead and mark pkg as in "all". This provides the invariant that a
+			// package that is *only* imported by other packages in "all" is always
+			// marked as such before loading its imports.
+			//
+			// We don't actually rely on that invariant at the moment, but it may
+			// improve efficiency somewhat and makes the behavior a bit easier to reason
+			// about (by reducing churn on the flag bits of dependencies), and costs
+			// essentially nothing (these atomic flag ops are essentially free compared
+			// to scanning source code for imports).
+			self.applyPkgFlags(ld, ctx, pkg, pkgInAll)
+		}
+		if self.allowPackage != nil {
+			if val err = self.allowPackage(ctx, pkg.path, pkg.mod); err != nil {
+				pkg.err = err
+			}
+		}
+
+		pkg.inStd = (search.isStandardImportPath(pkg.path) && search.inDir(pkg.dir, cfg.gorooTsrc) != "")
+
+		var imports, testImports []string
+
+		if cfg.buildContext.compiler == "gccgo" && pkg.inStd {
+			// We can't scan standard packages for gccgo.
+		} else {
+			var err error
+			imports, testImports, err = scanDir(modroot, pkg.dir, self.tags)
+			if err != nil {
+				pkg.err = err
+				return
+			}
+		}
+
+		pkg.imports = make([]*LoadPkg, 0, len(imports))
+		var importFlags LoadPkgFlags
+		if pkg.flags.has(pkgInAll) {
+			importFlags = pkgInAll
+		}
+		for path in imports {
+			if pkg.inStd {
+				// Imports from packages in "std" and "cmd" should resolve using
+				// GOROOT/src/vendor even when "std" is not the main module.
+				path = self.stdVendor(ld, pkg.path, path)
+			}
+			pkg.imports = append(pkg.imports, self.pkg(ld, ctx, path, importFlags))
+		}
+		pkg.testImports = testImports
+
+		self.applyPkgFlags(ld, ctx, pkg, pkgImportsLoaded)
+	}
+
+	// pkgTest locates the test of pkg, creating it if needed, and updates its state
+	// to reflect the given flags.
+	//
+	// pkgTest requires that the imports of pkg have already been loaded (flagged
+	// with pkgImportsLoaded).
+	mut fn pkgTest(ld *Loader, ctx context.Context, pkg *LoadPkg, testFlags LoadPkgFlags) *LoadPkg {
+		if pkg.isTest() {
+			panic("pkgTest called on a test package")
+		}
+
+		var createdTest = false
+		pkg.testOnce.do(fn() {
+			pkg.test = &LoadPkg(
+				path:   pkg.path,
+				testOf: pkg,
+				mod:    pkg.mod,
+				dir:    pkg.dir,
+				err:    pkg.err,
+				inStd:  pkg.inStd,
+			)
+			self.applyPkgFlags(ld, ctx, pkg.test, testFlags)
+			createdTest = true
+		})
+
+		val test = pkg.test
+		if createdTest {
+			test.imports = make([]*LoadPkg, 0, len(pkg.testImports))
+			var importFlags LoadPkgFlags
+			if test.flags.has(pkgInAll) {
+				importFlags = pkgInAll
+			}
+			for path in pkg.testImports {
+				if pkg.inStd {
+					path = self.stdVendor(ld, test.path, path)
+				}
+				test.imports = append(test.imports, self.pkg(ld, ctx, path, importFlags))
+			}
+			pkg.testImports = nil
+			self.applyPkgFlags(ld, ctx, test, pkgImportsLoaded)
+		} else {
+			self.applyPkgFlags(ld, ctx, test, testFlags)
+		}
+
+		return test
+	}
+
+	// stdVendor returns the canonical import path for the package with the given
+	// path when imported from the standard-library package at parentPath.
+	mut fn stdVendor(ld *Loader, parentPath, path string) string {
+		if val p, _, ok = fips140.resolveImport(path); ok {
+			return p
+		}
+		if search.isStandardImportPath(path) {
+			return path
+		}
+
+		if str.hasPathPrefix(parentPath, "cmd") {
+			if !self.vendorModulesInGOROOTSrc || !ld.mainModules.contains("cmd") {
+				val vendorPath = pathpkg.join("cmd", "vendor", path)
+
+				if val _, err = os.stat(filepath.join(cfg.gorooTsrc, filepath.fromSlash(vendorPath))); err == nil {
+					return vendorPath
+				}
+			}
+		} else if !self.vendorModulesInGOROOTSrc || !ld.mainModules.contains("std") || str.hasPathPrefix(parentPath, "vendor") {
+			// If we are outside of the 'std' module, resolve imports from within 'std'
+			// to the vendor directory.
+			//
+			// Do the same for importers beginning with the prefix 'vendor/' even if we
+			// are *inside* of the 'std' module: the 'vendor/' packages that resolve
+			// globally from GOROOT/src/vendor (and are listed as part of 'go list std')
+			// are distinct from the real module dependencies, and cannot import
+			// internal packages from the real module.
+			//
+			// (Note that although the 'vendor/' packages match the 'std' *package*
+			// pattern, they are not part of the std *module*, and do not affect
+			// 'go mod tidy' and similar module commands when working within std.)
+			val vendorPath = pathpkg.join("vendor", path)
+			if val _, err = os.stat(filepath.join(cfg.gorooTsrc, filepath.fromSlash(vendorPath))); err == nil {
+				return vendorPath
+			}
+		}
+
+		// Not vendored: resolve from modules.
+		return path
+	}
+
+	// computePatternAll returns the list of packages matching pattern "all",
+	// starting with a list of the import paths for the packages in the main module.
+	mut fn computePatternAll() (all []string) {
+		for pkg in self.pkgs {
+			if module.checkImportPath(pkg.path) != nil {
+				// Don't add packages with invalid paths. This means that
+				// we don't try to load invalid imports of the main modules'
+				// packages. We will still report an errors invalid imports
+				// when we load the importing package.
+				continue
+			}
+			if pkg.flags.has(pkgInAll) && !pkg.isTest() {
+				all = append(all, pkg.path)
+			}
+		}
+		sort.strings(all)
+		return all
+	}
+
+	// checkMultiplePaths verifies that a given module path is used as itself
+	// or as a replacement for another module, but not both at the same time.
+	//
+	// (See https://golang.org/issue/26607 and https://golang.org/issue/34650.)
+	mut fn checkMultiplePaths(ld *Loader) {
+		if val cached = self.requirements.graph_.load(); cached != nil {
+			if val mg = cached.mg; mg != nil {
+				// The check depends only on the build list and workspace replace
+				// directives, both fixed for the lifetime of mg, so skip it on
+				// subsequent calls sharing the same graph.
+				mg.checkPathsOnce.do(fn() {
+					checkMultiplePathsUncached(ld, self, mg.buildList())
+				})
+				return
+			}
+		}
+		checkMultiplePathsUncached(ld, self, self.requirements.rootModules)
+	}
+
+	// checkTidyCompatibility emits an error if any package would be loaded from a
+	// different module under rs than under ld.requirements.
+	mut fn checkTidyCompatibility(ld *Loader, ctx context.Context, rs *Requirements, compatVersion string) {
+		val goVersion = rs.goVersion(ld)
+		var suggestUpgrade = false
+		var suggestEFlag = false
+		val suggestFixes = fn() {
+			if self.allowErrors {
+				// The user is explicitly ignoring these errors, so don't bother them with
+				// other options.
+				return
+			}
+
+			// We print directly to os.Stderr because this information is advice about
+			// how to fix errors, not actually an error itself.
+			// (The actual errors should have been logged already.)
+
+			fmt.fprintln(os.stderr)
+
+			var goFlag = ""
+			if goVersion != ld.mainModules.goVersion(ld) {
+				goFlag = " -go=" + goVersion
+			}
+
+			var compatFlag = ""
+			if compatVersion != gover.prev(goVersion) {
+				compatFlag = " -compat=" + compatVersion
+			}
+			if suggestUpgrade {
+				var eDesc = ""
+				var eFlag = ""
+				if suggestEFlag {
+					eDesc = ", leaving some packages unresolved"
+					eFlag = " -e"
+				}
+				fmt.fprintf(os.stderr, "To upgrade to the versions selected by go %s%s:\n\tgo mod tidy%s -go=%s && go mod tidy%s -go=%s%s\n", compatVersion, eDesc, eFlag, compatVersion, eFlag, goVersion, compatFlag)
+			} else if suggestEFlag {
+				// If some packages are missing but no package is upgraded, then we
+				// shouldn't suggest upgrading to the Go 1.16 versions explicitly — that
+				// wouldn't actually fix anything for Go 1.16 users, and *would* break
+				// something for Go 1.17 users.
+				fmt.fprintf(os.stderr, "To proceed despite packages unresolved in go %s:\n\tgo mod tidy -e%s%s\n", compatVersion, goFlag, compatFlag)
+			}
+
+			fmt.fprintf(os.stderr, "If reproducibility with go %s is not needed:\n\tgo mod tidy%s -compat=%s\n", compatVersion, goFlag, goVersion)
+
+			fmt.fprintf(os.stderr, "For information about 'go mod tidy' compatibility, see:\n\thttps://go.dev/ref/mod#graph-pruning\n")
+		}
+
+		val mg, err = rs.graph(ld, ctx)
+		if err != nil {
+			self.error(fmt.errorf("error loading go %s module graph: %w", compatVersion, err))
+			self.switchIfErrors(ctx)
+			suggestFixes()
+			self.exitIfErrors(ctx)
+			return
+		}
+
+		// Re-resolve packages in parallel.
+		//
+		// We re-resolve each package — rather than just checking versions — to ensure
+		// that we have fetched module source code (and, importantly, checksums for
+		// that source code) for all modules that are necessary to ensure that imports
+		// are unambiguous. That also produces clearer diagnostics, since we can say
+		// exactly what happened to the package if it became ambiguous or disappeared
+		// entirely.
+		//
+		// We re-resolve the packages in parallel because this process involves disk
+		// I/O to check for package sources, and because the process of checking for
+		// ambiguous imports may require us to download additional modules that are
+		// otherwise pruned out in Go 1.17 — we don't want to block progress on other
+		// packages while we wait for a single new download.
+		struct Mismatch {
+			mod module.Version
+			err error
+		}
+		val mismatchMu = make(chan map<*LoadPkg, Mismatch>, 1)
+		mismatchMu <- map<*LoadPkg, Mismatch>({})
+		for pkg in self.pkgs {
+			if pkg.mod.path == "" && pkg.err == nil {
+				// This package is from the standard library (which does not vary based on
+				// the module graph).
+				continue
+			}
+
+			val pkg = pkg
+			self.work.add(fn() {
+				val mod, _, _, _, err = importFromModules(ld, ctx, pkg.path, rs, mg, self.skipImportModFiles)
+				if mod != pkg.mod {
+					val mismatches = <-mismatchMu
+					mismatches[pkg] = Mismatch(mod: mod, err: err)
+					mismatchMu <- mismatches
+				}
+			})
+		}
+		<-self.work.idle()
+
+		val mismatches = <-mismatchMu
+		if len(mismatches) == 0 {
+			// Since we're running as part of 'go mod tidy', the roots of the module
+			// graph should contain only modules that are relevant to some package in
+			// the package graph. We checked every package in the package graph and
+			// didn't find any mismatches, so that must mean that all of the roots of
+			// the module graph are also consistent.
+			//
+			// If we're wrong, Go 1.16 in -mod=readonly mode will error out with
+			// "updates to go.mod needed", which would be very confusing. So instead,
+			// we'll double-check that our reasoning above actually holds — if it
+			// doesn't, we'll emit an internal error and hopefully the user will report
+			// it as a bug.
+			for m in self.requirements.rootModules {
+				if val v = mg.selected(m.path); v != m.version {
+					fmt.fprintln(os.stderr)
+					base.fatalf("go: internal error: failed to diagnose selected-version mismatch for module %s: go %s selects %s, but go %s selects %s\n\tPlease report this at https://go.dev/issue.", m.path, goVersion, m.version, compatVersion, v)
+				}
+			}
+			return
+		}
+
+		// Iterate over the packages (instead of the mismatches map) to emit errors in
+		// deterministic order.
+		for pkg in self.pkgs {
+			val mismatch, ok = mismatches[pkg]
+			if !ok {
+				continue
+			}
+
+			if pkg.isTest() {
+				// We already did (or will) report an error for the package itself,
+				// so don't report a duplicate (and more verbose) error for its test.
+				if val _, ok = mismatches[pkg.testOf]; !ok {
+					base.fatalf("go: internal error: mismatch recorded for test %s, but not its non-test package", pkg.path)
+				}
+				continue
+			}
+
+			switch {
+			case mismatch.err != nil:
+				// pkg resolved successfully, but errors out using the requirements in rs.
+				//
+				// This could occur because the import is provided by a single root (and
+				// is thus unambiguous in a main module with a pruned module graph) and
+				// also one or more transitive dependencies (and is ambiguous with an
+				// unpruned graph).
+				//
+				// It could also occur because some transitive dependency upgrades the
+				// module that previously provided the package to a version that no
+				// longer does, or to a version for which the module source code (but
+				// not the go.mod file in isolation) has a checksum error.
+				if val _, ok = errorsAsType<*ImportMissingError>(mismatch.err); ok {
+					val selected = module.Version(
+						path:    pkg.mod.path,
+						version: mg.selected(pkg.mod.path),
+					)
+					self.error(fmt.errorf("%s loaded from %v,\n\tbut go %s would fail to locate it in %s", pkg.stackText(), pkg.mod, compatVersion, selected))
+				} else {
+					if val _, ok = errorsAsType<*AmbiguousImportError>(mismatch.err); ok {
+						// TODO: Is this check needed?
+					}
+					self.error(fmt.errorf("%s loaded from %v,\n\tbut go %s would fail to locate it:\n\t%v", pkg.stackText(), pkg.mod, compatVersion, mismatch.err))
+				}
+
+				suggestEFlag = true
+
+				// Even if we press ahead with the '-e' flag, the older version will
+				// error out in readonly mode if it thinks the go.mod file contains
+				// any *explicit* dependency that is not at its selected version,
+				// even if that dependency is not relevant to any package being loaded.
+				//
+				// We check for that condition here. If all of the roots are consistent
+				// the '-e' flag suffices, but otherwise we need to suggest an upgrade.
+				if !suggestUpgrade {
+					for m in self.requirements.rootModules {
+						if val v = mg.selected(m.path); v != m.version {
+							suggestUpgrade = true
+							break
+						}
+					}
+				}
+
+			case pkg.err != nil:
+				// pkg had an error in with a pruned module graph (presumably suppressed
+				// with the -e flag), but the error went away using an unpruned graph.
+				//
+				// This is possible, if, say, the import is unresolved in the pruned graph
+				// (because the "latest" version of each candidate module either is
+				// unavailable or does not contain the package), but is resolved in the
+				// unpruned graph due to a newer-than-latest dependency that is normally
+				// pruned out.
+				//
+				// This could also occur if the source code for the module providing the
+				// package in the pruned graph has a checksum error, but the unpruned
+				// graph upgrades that module to a version with a correct checksum.
+				//
+				// pkg.err should have already been logged elsewhere — along with a
+				// stack trace — so log only the import path and non-error info here.
+				suggestUpgrade = true
+				self.error(fmt.errorf("%s failed to load from any module,\n\tbut go %s would load it from %v", pkg.path, compatVersion, mismatch.mod))
+
+			case pkg.mod != mismatch.mod:
+				// The package is loaded successfully by both Go versions, but from a
+				// different module in each. This could lead to subtle (and perhaps even
+				// unnoticed!) variations in behavior between builds with different
+				// toolchains.
+				suggestUpgrade = true
+				self.error(fmt.errorf("%s loaded from %v,\n\tbut go %s would select %v\n", pkg.stackText(), pkg.mod, compatVersion, mismatch.mod.version))
+
+			default:
+				base.fatalf("go: internal error: mismatch recorded for package %s, but no differences found", pkg.path)
+			}
+		}
+
+		self.switchIfErrors(ctx)
+		suggestFixes()
+		self.exitIfErrors(ctx)
+	}
+
+	// buildStacks computes minimal import stacks for each package,
+	// for use in error messages. When it completes, packages that
+	// are part of the original root set have pkg.stack == nil,
+	// and other packages have pkg.stack pointing at the next
+	// package up the import stack in their minimal chain.
+	// As a side effect, buildStacks also constructs ld.pkgs,
+	// the list of all packages loaded.
+	mut fn buildStacks() {
+		if len(self.pkgs) > 0 {
+			panic("buildStacks")
+		}
+		for pkg in self.roots {
+			pkg.stack = pkg // sentinel to avoid processing in next loop
+			self.pkgs = append(self.pkgs, pkg)
+		}
+		for var i = 0; i < len(self.pkgs); i++ { // not range: appending to ld.pkgs in loop
+			val pkg = self.pkgs[i]
+			for next in pkg.imports {
+				if next.stack == nil {
+					next.stack = pkg
+					self.pkgs = append(self.pkgs, next)
+				}
+			}
+			if val next = pkg.test; next != nil && next.stack == nil {
+				next.stack = pkg
+				self.pkgs = append(self.pkgs, next)
+			}
+		}
+		for pkg in self.roots {
+			pkg.stack = nil
+		}
+	}
+}
+
+// loaderParams configure the packages loaded by, and the properties reported
+// by, a loader instance.
+struct LoaderParams {
+	PackageOpts
+	requirements *Requirements
+
+	allPatternIsRoot bool // Is the "all" pattern an additional root?
+
+	listRoots fn(rs *Requirements) []string
+}
+
+// A loadPkg records information about a single loaded package.
+struct LoadPkg {
+	// Populated at construction time:
+	path   string // import path
+	testOf *LoadPkg
+
+	// Populated at construction time and updated by (*packageLoader).applyPkgFlags:
+	flags AtomicLoadPkgFlags
+
+	// Populated by (*packageLoader).load:
+	mod         module.Version // module providing package
+	dir         string         // directory containing source code
+	err         error          // error loading package
+	imports     []*LoadPkg     // packages imported by this one
+	testImports []string       // test-only imports, saved for use by pkg.test.
+	inStd       bool
+	altMods     []module.Version // modules that could have contained the package but did not
+
+	// Populated by (*packageLoader).pkgTest:
+	testOnce sync.Once
+	test     *LoadPkg
+
+	// Populated by postprocessing in (*packageLoader).buildStacks:
+	stack *LoadPkg // package importing this one in minimal import stack for this pkg
+
+	// isTest reports whether pkg is a test of another package.
+	mut fn isTest() bool {
+		return self.testOf != nil
+	}
+
+	// fromExternalModule reports whether pkg was loaded from a module other than
+	// the main module.
+	mut fn fromExternalModule(ld *Loader) bool {
+		if self.mod.path == "" {
+			return false // loaded from the standard library, not a module
+		}
+		return !ld.mainModules.contains(self.mod.path)
+	}
+
+	// stackText builds the import stack text to use when
+	// reporting an error in pkg. It has the general form
+	//
+	//	root imports
+	//		other imports
+	//		other2 tested by
+	//		other2.test imports
+	//		pkg
+	mut fn stackText() string {
+		var stack []*LoadPkg
+		for var p = self; p != nil; p = p.stack {
+			stack = append(stack, p)
+		}
+
+		var buf strings.Builder
+		for var i = len(stack) - 1; i >= 0; i-- {
+			val p = stack[i]
+			fmt.fprint(&buf, p.path)
+			if p.testOf != nil {
+				fmt.fprint(&buf, ".test")
+			}
+			if i > 0 {
+				if stack[i-1].testOf == p {
+					fmt.fprint(&buf, " tested by\n\t")
+				} else {
+					fmt.fprint(&buf, " imports\n\t")
+				}
+			}
+		}
+		return buf.string()
+	}
+
+	// why returns the text to use in "go mod why" output about the given package.
+	// It is less ornate than the stackText but contains the same information.
+	mut fn why() string {
+		var buf strings.Builder
+		var stack []*LoadPkg
+		for var p = self; p != nil; p = p.stack {
+			stack = append(stack, p)
+		}
+
+		for var i = len(stack) - 1; i >= 0; i-- {
+			val p = stack[i]
+			if p.testOf != nil {
+				fmt.fprintf(&buf, "%s.test\n", p.testOf.path)
+			} else {
+				fmt.fprintf(&buf, "%s\n", p.path)
+			}
+		}
+		return buf.string()
+	}
+}
+
+// loadPkgFlags is a set of flags tracking metadata about a package.
+type LoadPkgFlags i8 {
+	// has reports whether all of the flags in cond are set in f.
+	fn has(cond LoadPkgFlags) bool {
+		return self&cond == cond
+	}
+}
+
+const (
+	// pkgInAll indicates that the package is in the "all" package pattern,
+	// regardless of whether we are loading the "all" package pattern.
+	//
+	// When the pkgInAll flag and pkgImportsLoaded flags are both set, the caller
+	// who set the last of those flags must propagate the pkgInAll marking to all
+	// of the imports of the marked package.
+	//
+	// A test is marked with pkgInAll if that test would promote the packages it
+	// imports to be in "all" (such as when the test is itself within the main
+	// module, or when ld.allClosesOverTests is true).
+	pkgInAll LoadPkgFlags = 1
+
+	// pkgIsRoot indicates that the package matches one of the root package
+	// patterns requested by the caller.
+	//
+	// If LoadTests is set, then when pkgIsRoot and pkgImportsLoaded are both set,
+	// the caller who set the last of those flags must populate a test for the
+	// package (in the pkg.test field).
+	//
+	// If the "all" pattern is included as a root, then non-test packages in "all"
+	// are also roots (and must be marked pkgIsRoot).
+	pkgIsRoot LoadPkgFlags = 2
+
+	// pkgFromRoot indicates that the package is in the transitive closure of
+	// imports starting at the roots. (Note that every package marked as pkgIsRoot
+	// is also trivially marked pkgFromRoot.)
+	pkgFromRoot LoadPkgFlags = 4
+
+	// pkgImportsLoaded indicates that the imports and testImports fields of a
+	// loadPkg have been populated.
+	pkgImportsLoaded LoadPkgFlags = 8
+)
+
+// An atomicLoadPkgFlags stores a loadPkgFlags for which individual flags can be
+// added atomically.
+struct AtomicLoadPkgFlags {
+	bits atomic.Int32
+
+	// update sets the given flags in af (in addition to any flags already set).
+	//
+	// update returns the previous flag state so that the caller may determine which
+	// flags were newly-set.
+	mut fn update(flags LoadPkgFlags) (old LoadPkgFlags) {
+		for {
+			val old = self.bits.load()
+			val new = old | i32(flags)
+			if new == old || self.bits.compareAndSwap(old, new) {
+				return LoadPkgFlags(old)
+			}
+		}
+	}
+
+	// has reports whether all of the flags in cond are set in af.
+	mut fn has(cond LoadPkgFlags) bool {
+		return LoadPkgFlags(self.bits.load())&cond == cond
+	}
+}
+
+var errMissing = errors.new("cannot find package")
+
+// loadFromRoots attempts to load the build graph needed to process a set of
+// root packages and their dependencies.
+//
+// The set of root packages is returned by the params.listRoots function, and
+// expanded to the full set of packages by tracing imports (and possibly tests)
+// as needed.
+fn loadFromRoots(ld *Loader, ctx context.Context, params LoaderParams) *PackageLoader {
+	val pld = &PackageLoader(
+		LoaderParams: params,
+		work:         par.newQueue(runtime.gomaxprocs(0)),
+	)
+
+	if pld.requirements.pruning == unpruned {
+		// If the module graph does not support pruning, we assume that we will need
+		// the full module graph in order to load package dependencies.
+		//
+		// This might not be strictly necessary, but it matches the historical
+		// behavior of the 'go' command and keeps the go.mod file more consistent in
+		// case of erroneous hand-edits — which are less likely to be detected by
+		// spot-checks in modules that do not maintain the expanded go.mod
+		// requirements needed for graph pruning.
+		var err error
+		pld.requirements, _, err = expandGraph(ld, ctx, pld.requirements)
+		if err != nil {
+			pld.error(err)
+		}
+	}
+	pld.exitIfErrors(ctx)
+
+	val updateGoVersion = fn() {
+		val goVersion = pld.goVersion(ld)
+
+		if pld.requirements.pruning != workspace {
+			var err error
+			pld.requirements, err = convertPruning(ld, ctx, pld.requirements, pruningForGoVersion(goVersion))
+			if err != nil {
+				pld.error(err)
+				pld.exitIfErrors(ctx)
+			}
+		}
+
+		// If the module's Go version omits go.sum entries for go.mod files for test
+		// dependencies of external packages, avoid loading those files in the first
+		// place.
+		pld.skipImportModFiles = pld.tidy && gover.compare(goVersion, gover.tidyGoModSumVersion) < 0
+
+		// If the module's go version explicitly predates the change in "all" for
+		// graph pruning, continue to use the older interpretation.
+		pld.allClosesOverTests = gover.compare(goVersion, gover.narrowAllVersion) < 0 && !pld.useVendorAll
+	}
+
+	for {
+		pld.reset()
+		updateGoVersion()
+
+		// Load the root packages and their imports.
+		// Note: the returned roots can change on each iteration,
+		// since the expansion of package patterns depends on the
+		// build list we're using.
+		val rootPkgs = pld.listRoots(pld.requirements)
+
+		if pld.requirements.pruning == pruned && cfg.buildMod == "mod" {
+			// Before we start loading transitive imports of packages, locate all of
+			// the root packages and promote their containing modules to root modules
+			// dependencies. If their go.mod files are tidy (the common case) and the
+			// set of root packages does not change then we can select the correct
+			// versions of all transitive imports on the first try and complete
+			// loading in a single iteration.
+			val changedBuildList = pld.preloadRootModules(ld, ctx, rootPkgs)
+			if changedBuildList {
+				// The build list has changed, so the set of root packages may have also
+				// changed. Start over to pick up the changes. (Preloading roots is much
+				// cheaper than loading the full import graph, so we would rather pay
+				// for an extra iteration of preloading than potentially end up
+				// discarding the result of a full iteration of loading.)
+				continue
+			}
+		}
+
+		val inRoots = map<*LoadPkg, bool>({})
+		for path in rootPkgs {
+			val root = pld.pkg(ld, ctx, path, pkgIsRoot)
+			if !inRoots[root] {
+				pld.roots = append(pld.roots, root)
+				inRoots[root] = true
+			}
+		}
+
+		// ld.pkg adds imported packages to the work queue and calls applyPkgFlags,
+		// which adds tests (and test dependencies) as needed.
+		//
+		// When all of the work in the queue has completed, we'll know that the
+		// transitive closure of dependencies has been loaded.
+		<-pld.work.idle()
+
+		pld.buildStacks()
+
+		val changed, err = pld.updateRequirements(ld, ctx)
+		if err != nil {
+			pld.error(err)
+			break
+		}
+		if changed {
+			// Don't resolve missing imports until the module graph has stabilized.
+			// If the roots are still changing, they may turn out to specify a
+			// requirement on the missing package(s), and we would rather use a
+			// version specified by a new root than add a new dependency on an
+			// unrelated version.
+			continue
+		}
+
+		if !pld.ResolveMissingImports || (!ld.hasModRoot() && !ld.allowMissingModuleImports_) {
+			// We've loaded as much as we can without resolving missing imports.
+			break
+		}
+
+		val modAddedBy, err = pld.resolveMissingImports(ld, ctx)
+		if err != nil {
+			pld.error(err)
+			break
+		}
+		if len(modAddedBy) == 0 {
+			// The roots are stable, and we've resolved all of the missing packages
+			// that we can.
+			break
+		}
+
+		var toAdd = make([]module.Version, 0, len(modAddedBy))
+		for m in modAddedBy {
+			toAdd = append(toAdd, m)
+		}
+		gover.modSort(toAdd) // to make errors deterministic
+
+		// We ran updateRequirements before resolving missing imports and it didn't
+		// make any changes, so we know that the requirement graph is already
+		// consistent with ld.pkgs: we don't need to pass ld.pkgs to updateRoots
+		// again. (That would waste time looking for changes that we have already
+		// applied.)
+		var noPkgs []*LoadPkg
+		// We also know that we're going to call updateRequirements again next
+		// iteration so we don't need to also update it here. (That would waste time
+		// computing a "direct" map that we'll have to recompute later anyway.)
+		val direct = pld.requirements.direct
+		val rs, err = updateRoots(ld, ctx, direct, pld.requirements, noPkgs, toAdd, pld.assumeRootsImported)
+		if err != nil {
+			// If an error was found in a newly added module, report the package
+			// import stack instead of the module requirement stack. Packages
+			// are more descriptive.
+			if val err, ok = err.(*mvs.BuildListError); ok {
+				if val pkg = modAddedBy[err.module()]; pkg != nil {
+					pld.error(fmt.errorf("%s: %w", pkg.stackText(), err.err))
+					break
+				}
+			}
+			pld.error(err)
+			break
+		}
+		if slices.equal(rs.rootModules, pld.requirements.rootModules) {
+			// Something is deeply wrong. resolveMissingImports gave us a non-empty
+			// set of modules to add to the graph, but adding those modules had no
+			// effect — either they were already in the graph, or updateRoots did not
+			// add them as requested.
+			panic(fmt.sprintf("internal error: adding %v to module graph had no effect on root requirements (%v)", toAdd, rs.rootModules))
+		}
+		pld.requirements = rs
+	}
+	pld.exitIfErrors(ctx)
+
+	// Tidy the build list, if applicable, before we report errors.
+	// (The process of tidying may remove errors from irrelevant dependencies.)
+	if pld.tidy {
+		var rs, err = tidyRoots(ld, ctx, pld.requirements, pld.pkgs)
+		if err != nil {
+			pld.error(err)
+		} else {
+			if pld.tidyGoVersion != "" {
+				// Attempt to switch to the requested Go version. We have been using its
+				// pruning and semantics all along, but there may have been — and may
+				// still be — requirements on higher versions in the graph.
+				val tidy = overrideRoots(ld, ctx, rs, []module.Version([{path: "go", version: pld.tidyGoVersion}]))
+				val mg, err = tidy.graph(ld, ctx)
+				if err != nil {
+					pld.error(err)
+				}
+				if val v = mg.selected("go"); v == pld.tidyGoVersion {
+					rs = tidy
+				} else {
+					val conflict = Conflict(
+						path: mg.g.findPath(fn(m module.Version) bool {
+							return m.path == "go" && m.version == v
+						})[1:],
+						constraint: module.Version(path: "go", version: pld.tidyGoVersion),
+					)
+					var msg = conflict.summary()
+					if cfg.buildV {
+						msg = conflict.string()
+					}
+					pld.error(errors.new(msg))
+				}
+			}
+
+			if pld.requirements.pruning == pruned {
+				// We continuously add tidy roots to ld.requirements during loading, so
+				// at this point the tidy roots (other than possibly the "go" version
+				// edited above) should be a subset of the roots of ld.requirements,
+				// ensuring that no new dependencies are brought inside the
+				// graph-pruning horizon.
+				// If that is not the case, there is a bug in the loading loop above.
+				for m in rs.rootModules {
+					if m.path == "go" && pld.tidyGoVersion != "" {
+						continue
+					}
+					if val v, ok = pld.requirements.rootSelected(ld, m.path); !ok || v != m.version {
+						pld.error(fmt.errorf("internal error: a requirement on %v is needed but was not added during package loading (selected %s)", m, v))
+					}
+				}
+			}
+
+			pld.requirements = rs
+		}
+
+		pld.exitIfErrors(ctx)
+	}
+
+	// Report errors, if any.
+	for pkg in pld.pkgs {
+		if pkg.err == nil {
+			continue
+		}
+
+		// Add importer information to checksum errors.
+		if val sumErr, ok = errorsAsType<*ImportMissingSumError>(pkg.err); ok {
+			if val importer = pkg.stack; importer != nil {
+				sumErr.importer = importer.path
+				sumErr.importerVersion = importer.mod.version
+				sumErr.importerIsTest = importer.testOf != nil
+			}
+		}
+
+		if val stdErr, ok = errorsAsType<*ImportMissingError>(pkg.err); ok && stdErr.isStd {
+			// Add importer go version information to import errors of standard
+			// library packages arising from newer releases.
+			if val importer = pkg.stack; importer != nil {
+				if val v, ok = rawGoVersion.load(importer.mod); ok && gover.compare(gover.local(), v.(string)) < 0 {
+					stdErr.importerGoVersion = v.(string)
+				}
+			}
+			if pld.silenceMissingStdImports {
+				continue
+			}
+		}
+		if pld.silencePackageErrors {
+			continue
+		}
+		if pld.silenceNoGoErrors && errors.Is(pkg.err, imports.errNoGo) {
+			continue
+		}
+
+		pld.error(fmt.errorf("%s: %w", pkg.stackText(), pkg.err))
+	}
+
+	pld.checkMultiplePaths(ld)
+	return pld
+}
+
+fn checkMultiplePathsUncached(ld *Loader, pld *PackageLoader, mods []module.Version) {
+	val firstPath = map<module.Version, string>({})
+	for mod in mods {
+		val src = resolveReplacement(ld, mod)
+		if val prev, ok = firstPath[src]; !ok {
+			firstPath[src] = mod.path
+		} else if prev != mod.path {
+			pld.error(fmt.errorf("%s@%s used for two different module paths (%s and %s)", src.path, src.version, prev, mod.path))
+		}
+	}
+}
+
+// scanDir is like imports.ScanDir but elides known magic imports from the list,
+// so that we do not go looking for packages that don't really exist.
+//
+// The standard magic import is "C", for cgo.
+//
+// The only other known magic imports are appengine and appengine/*.
+// These are so old that they predate "go get" and did not use URL-like paths.
+// Most code today now uses google.golang.org/appengine instead,
+// but not all code has been so updated. When we mostly ignore build tags
+// during "go vendor", we look into "// +build appengine" files and
+// may see these legacy imports. We drop them so that the module
+// search does not look for modules to try to satisfy them.
+fn scanDir(modroot string, dir string, tags map<string, bool>) (imports_, testImports []string, err error) {
+Happy:
+	switch {
+	default:
+		if val ip, mierr = modindex.getPackage(modroot, dir); mierr == nil {
+			imports_, testImports, err = ip.scanDir(tags)
+			break Happy
+		} else if !errors.Is(mierr, modindex.errNotIndexed) {
+			return nil, nil, mierr
+		}
+
+		imports_, testImports, err = imports.scanDir(dir, tags)
+	}
+	val filter = fn(x []string) []string {
+		var w = 0
+		for pkg in x {
+			if pkg != "C" && pkg != "appengine" && !strings.hasPrefix(pkg, "appengine/") &&
+				pkg != "appengine_internal" && !strings.hasPrefix(pkg, "appengine_internal/") {
+				x[w] = pkg
+				w++
+			}
+		}
+		return x[:w]
+	}
+
+	return filter(imports_), filter(testImports), err
+}
+

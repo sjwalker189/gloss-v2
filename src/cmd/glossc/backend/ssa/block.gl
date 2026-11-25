@@ -1,0 +1,962 @@
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssa
+
+import "cmd/glossc/backend/types"
+import "html"
+
+import (
+	"cmd/glossc/internal/src"
+	"fmt"
+)
+
+// Block represents a basic block in the control flow graph of a function.
+pub struct Block {
+	// A unique identifier for the block. The system will attempt to allocate
+	// these IDs densely, but no guarantees.
+	pub ID ID
+
+	// Source position for block's control operation
+	pub pos src.XPos
+
+	// What cpu features (AVXnnn, SVEyyy) are implied to reach/execute this block?
+	pub CPUfeatures CPUfeatures
+
+	// The kind of block this is.
+	pub kind BlockKind
+
+	// Likely direction for branches.
+	// If BranchLikely, Succs[0] is the most likely branch taken.
+	// If BranchUnlikely, Succs[1] is the most likely branch taken.
+	// Ignored if len(Succs) < 2.
+	// Fatal if not BranchUnknown and len(Succs) > 2.
+	pub likely BranchPrediction
+
+	// After flagalloc, records whether flags are live at the end of the block.
+	pub flagsLiveAtEnd bool
+
+	// A block that would be good to align (according to the optimizer's guesses)
+	pub hotness Hotness
+
+	// Subsequent blocks, if any. The number and order depend on the block kind.
+	pub succs []Edge
+
+	// Inverse of successors.
+	// The order is significant to Phi nodes in the block.
+	// TODO: predecessors is a pain to maintain. Can we somehow order phi
+	// arguments by block id and have this field computed explicitly when needed?
+	pub preds []Edge
+
+	// A list of values that determine how the block is exited. The number
+	// and type of control values depends on the Kind of the block. For
+	// instance, a BlockIf has a single boolean control value and BlockExit
+	// has a single memory control value.
+	//
+	// The ControlValues() method may be used to get a slice with the non-nil
+	// control values that can be ranged over.
+	//
+	// Controls[1] must be nil if Controls[0] is nil.
+	pub controls [2]*Value
+
+	// Auxiliary info for the block. Its value depends on the Kind.
+	pub aux    Aux
+	pub auxInt i64
+
+	// The unordered set of Values that define the operation of this block.
+	// After the scheduling pass, this list is ordered.
+	pub values []*Value
+
+	// The containing function
+	pub Func *Func
+
+	// Storage for Succs, Preds and Values.
+	succstorage [2]Edge
+	predstorage [4]Edge
+	valstorage  [9]*Value
+
+	// short form print
+	pub mut fn string() string {
+		return fmt.sprintf("b%d", self.ID)
+	}
+
+	// long form print
+	pub mut fn longString() string {
+		var s = self.kind.string()
+		if self.aux != nil {
+			s += fmt.sprintf(" {%s}", self.aux)
+		}
+		if val t = self.auxIntString(); t != "" {
+			s += fmt.sprintf(" [%s]", t)
+		}
+		for c in self.controlValues() {
+			s += fmt.sprintf(" %s", c)
+		}
+		if len(self.succs) > 0 {
+			s += " ->"
+			for c in self.succs {
+				s += " " + c.b.string()
+			}
+		}
+		switch self.likely {
+		case branchUnlikely:
+			s += " (unlikely)"
+		case branchLikely:
+			s += " (likely)"
+		}
+		return s
+	}
+
+	// NumControls returns the number of non-nil control values the
+	// block has.
+	pub mut fn numControls() int {
+		if self.controls[0] == nil {
+			return 0
+		}
+		if self.controls[1] == nil {
+			return 1
+		}
+		return 2
+	}
+
+	// ControlValues returns a slice containing the non-nil control
+	// values of the block. The index of each control value will be
+	// the same as it is in the Controls property and can be used
+	// in ReplaceControl calls.
+	pub mut fn controlValues() []*Value {
+		if self.controls[0] == nil {
+			return self.controls[:0]
+		}
+		if self.controls[1] == nil {
+			return self.controls[:1]
+		}
+		return self.controls[:2]
+	}
+
+	// SetControl removes all existing control values and then adds
+	// the control value provided. The number of control values after
+	// a call to SetControl will always be 1.
+	pub mut fn setControl(v *Value) {
+		self.resetControls()
+		self.controls[0] = v
+		v.uses++
+	}
+
+	// ResetControls sets the number of controls for the block to 0.
+	pub mut fn resetControls() {
+		if self.controls[0] != nil {
+			self.controls[0].uses--
+		}
+		if self.controls[1] != nil {
+			self.controls[1].uses--
+		}
+		self.controls = [2]*Value([]) // reset both controls to nil
+	}
+
+	// AddControl appends a control value to the existing list of control values.
+	pub mut fn addControl(v *Value) {
+		val i = self.numControls()
+		self.controls[i] = v // panics if array is full
+		v.uses++
+	}
+
+	// ReplaceControl exchanges the existing control value at the index provided
+	// for the new value. The index must refer to a valid control value.
+	pub mut fn replaceControl(i int, v *Value) {
+		self.controls[i].uses--
+		self.controls[i] = v
+		v.uses++
+	}
+
+	// CopyControls replaces the controls for this block with those from the
+	// provided block. The provided block is not modified.
+	pub mut fn copyControls(from *Block) {
+		if self == from {
+			return
+		}
+		self.resetControls()
+		for c in from.controlValues() {
+			self.addControl(c)
+		}
+	}
+
+	// Reset sets the block to the provided kind and clears all the blocks control
+	// and auxiliary values. Other properties of the block, such as its successors,
+	// predecessors and values are left unmodified.
+	pub mut fn reset(kind BlockKind) {
+		self.kind = kind
+		self.resetControls()
+		self.aux = nil
+		self.auxInt = 0
+	}
+
+	// resetWithControl resets b and adds control v.
+	// It is equivalent to b.Reset(kind); b.AddControl(v),
+	// except that it is one call instead of two and avoids a bounds check.
+	// It is intended for use by rewrite rules, where this matters.
+	mut fn resetWithControl(kind BlockKind, v *Value) {
+		self.kind = kind
+		self.resetControls()
+		self.aux = nil
+		self.auxInt = 0
+		self.controls[0] = v
+		v.uses++
+	}
+
+	// resetWithControl2 resets b and adds controls v and w.
+	// It is equivalent to b.Reset(kind); b.AddControl(v); b.AddControl(w),
+	// except that it is one call instead of three and avoids two bounds checks.
+	// It is intended for use by rewrite rules, where this matters.
+	mut fn resetWithControl2(kind BlockKind, v, w *Value) {
+		self.kind = kind
+		self.resetControls()
+		self.aux = nil
+		self.auxInt = 0
+		self.controls[0] = v
+		self.controls[1] = w
+		v.uses++
+		w.uses++
+	}
+
+	// truncateValues truncates b.Values at the ith element, zeroing subsequent elements.
+	// The values in b.Values after i must already have had their args reset,
+	// to maintain correct value uses counts.
+	mut fn truncateValues(i int) {
+		clear(self.values[i:])
+		self.values = self.values[:i]
+	}
+
+	// AddEdgeTo adds an edge from block b to block c.
+	pub mut fn addEdgeTo(c *Block) {
+		val i = len(self.succs)
+		val j = len(c.preds)
+		self.succs = append(self.succs, Edge(c, j))
+		c.preds = append(c.preds, Edge(self, i))
+		self.Func.invalidateCFG()
+	}
+
+	// removePred removes the ith input edge from b.
+	// It is the responsibility of the caller to remove
+	// the corresponding successor edge, and adjust any
+	// phi values by calling b.removePhiArg(v, i).
+	mut fn removePred(i int) {
+		val n = len(self.preds) - 1
+		if i != n {
+			val e = self.preds[n]
+			self.preds[i] = e
+			// Update the other end of the edge we moved.
+			e.b.succs[e.i].i = i
+		}
+		self.preds[n] = Edge()
+		self.preds = self.preds[:n]
+		self.Func.invalidateCFG()
+	}
+
+	// removeSucc removes the ith output edge from b.
+	// It is the responsibility of the caller to remove
+	// the corresponding predecessor edge.
+	// Note that this potentially reorders successors of b, so it
+	// must be used very carefully.
+	mut fn removeSucc(i int) {
+		val n = len(self.succs) - 1
+		if i != n {
+			val e = self.succs[n]
+			self.succs[i] = e
+			// Update the other end of the edge we moved.
+			e.b.preds[e.i].i = i
+		}
+		self.succs[n] = Edge()
+		self.succs = self.succs[:n]
+		self.Func.invalidateCFG()
+	}
+
+	mut fn swapSuccessors() {
+		if len(self.succs) != 2 {
+			self.fatalf("swapSuccessors with len(Succs)=%d", len(self.succs))
+		}
+		val e0 = self.succs[0]
+		val e1 = self.succs[1]
+		self.succs[0] = e1
+		self.succs[1] = e0
+		e0.b.preds[e0.i].i = 1
+		e1.b.preds[e1.i].i = 0
+		self.likely *= -1
+	}
+
+	// Swaps b.Succs[x] and b.Succs[y].
+	mut fn swapSuccessorsByIdx(x, y int) {
+		if x == y {
+			return
+		}
+		val ex = self.succs[x]
+		val ey = self.succs[y]
+		self.succs[x] = ey
+		self.succs[y] = ex
+		ex.b.preds[ex.i].i = y
+		ey.b.preds[ey.i].i = x
+	}
+
+	// removePhiArg removes the ith arg from phi.
+	// It must be called after calling b.removePred(i) to
+	// adjust the corresponding phi value of the block:
+	//
+	// b.removePred(i)
+	// for _, v := range b.Values {
+	//
+	//	if v.Op != OpPhi {
+	//	    continue
+	//	}
+	//	b.removePhiArg(v, i)
+	//
+	// }
+	mut fn removePhiArg(phi *Value, i int) {
+		val n = len(self.preds)
+		if val numPhiArgs = len(phi.args); numPhiArgs-1 != n {
+			self.fatalf("inconsistent state for %v, num predecessors: %d, num phi args: %d", phi, n, numPhiArgs)
+		}
+		phi.args[i].uses--
+		phi.args[i] = phi.args[n]
+		phi.args[n] = nil
+		phi.args = phi.args[:n]
+		phielimValue(phi)
+	}
+
+	// uniquePred returns the predecessor of b, if there is exactly one.
+	// Returns nil otherwise.
+	mut fn uniquePred() *Block {
+		if len(self.preds) != 1 {
+			return nil
+		}
+		return self.preds[0].b
+	}
+
+	// LackingPos indicates whether b is a block whose position should be inherited
+	// from its successors.  This is true if all the values within it have unreliable positions
+	// and if it is "plain", meaning that there is no control flow that is also very likely
+	// to correspond to a well-understood source position.
+	pub mut fn lackingPos() bool {
+		// Non-plain predecessors are If or Defer, which both (1) have two successors,
+		// which might have different line numbers and (2) correspond to statements
+		// in the source code that have positions, so this case ought not occur anyway.
+		if self.kind != blockPlain {
+			return false
+		}
+		if self.pos != src.noXPos {
+			return false
+		}
+		for v in self.values {
+			if v.lackingPos() {
+				continue
+			}
+			return false
+		}
+		return true
+	}
+
+	pub mut fn auxIntString() string {
+		switch self.kind.auxIntType() {
+		case "int8":
+			return fmt.sprintf("%v", i8(self.auxInt))
+		case "uint8":
+			return fmt.sprintf("%v", u8(self.auxInt))
+		case "": // no aux int type
+			return ""
+		default: // type specified but not implemented - print as int64
+			return fmt.sprintf("%v", self.auxInt)
+		}
+	}
+
+	// likelyBranch reports whether block b is the likely branch of all of its predecessors.
+	mut fn likelyBranch() bool {
+		if len(self.preds) == 0 {
+			return false
+		}
+		for e in self.preds {
+			val p = e.b
+			if len(p.succs) == 1 || len(p.succs) == 2 && (p.likely == branchLikely && p.succs[0].b == self ||
+				p.likely == branchUnlikely && p.succs[1].b == self) {
+				continue
+			}
+			return false
+		}
+		return true
+	}
+
+	pub mut fn logf(msg string, args ...any)   { self.Func.logf(msg, args...) }
+
+	pub mut fn log() bool                      { return self.Func.log() }
+
+	pub mut fn fatalf(msg string, args ...any) { self.Func.fatalf(msg, args...) }
+
+	// removeEdge removes the i'th outgoing edge from b (and
+	// the corresponding incoming edge from b.Succs[i].b).
+	// Note that this potentially reorders successors of b, so it
+	// must be used very carefully.
+	mut fn removeEdge(i int) {
+		val e = self.succs[i]
+		val c = e.b
+		val j = e.i
+
+		// Adjust b.Succs
+		self.removeSucc(i)
+
+		// Adjust c.Preds
+		c.removePred(j)
+
+		// Remove phi args from c's phis.
+		for v in c.values {
+			if v.op != opPhi {
+				continue
+			}
+			c.removePhiArg(v, j)
+			// Note: this is trickier than it looks. Replacing
+			// a Phi with a Copy can in general cause problems because
+			// Phi and Copy don't have exactly the same semantics.
+			// Phi arguments always come from a predecessor block,
+			// whereas copies don't. This matters in loops like:
+			// 1: x = (Phi y)
+			//    y = (Add x 1)
+			//    goto 1
+			// If we replace Phi->Copy, we get
+			// 1: x = (Copy y)
+			//    y = (Add x 1)
+			//    goto 1
+			// (Phi y) refers to the *previous* value of y, whereas
+			// (Copy y) refers to the *current* value of y.
+			// The modified code has a cycle and the scheduler
+			// will barf on it.
+			//
+			// Fortunately, this situation can only happen for dead
+			// code loops. We know the code we're working with is
+			// not dead, so we're ok.
+			// Proof: If we have a potential bad cycle, we have a
+			// situation like this:
+			//   x = (Phi z)
+			//   y = (op1 x ...)
+			//   z = (op2 y ...)
+			// Where opX are not Phi ops. But such a situation
+			// implies a cycle in the dominator graph. In the
+			// example, x.Block dominates y.Block, y.Block dominates
+			// z.Block, and z.Block dominates x.Block (treating
+			// "dominates" as reflexive).  Cycles in the dominator
+			// graph can only happen in an unreachable cycle.
+		}
+	}
+
+	// NewValue0 returns a new value in the block with no arguments and zero aux values.
+	pub mut fn newValue0(pos src.XPos, op Op, t *types.Type) *Value {
+		val v = self.Func.newValue(op, t, self, pos)
+		v.auxInt = 0
+		v.args = v.argstorage[:0]
+		return v
+	}
+
+	// NewValue0I returns a new value in the block with no arguments and an auxint value.
+	pub mut fn newValue0I(pos src.XPos, op Op, t *types.Type, auxint i64) *Value {
+		val v = self.Func.newValue(op, t, self, pos)
+		v.auxInt = auxint
+		v.args = v.argstorage[:0]
+		return v
+	}
+
+	// NewValue0A returns a new value in the block with no arguments and an aux value.
+	pub mut fn newValue0A(pos src.XPos, op Op, t *types.Type, aux Aux) *Value {
+		val v = self.Func.newValue(op, t, self, pos)
+		v.auxInt = 0
+		v.aux = aux
+		v.args = v.argstorage[:0]
+		return v
+	}
+
+	// NewValue0IA returns a new value in the block with no arguments and both an auxint and aux values.
+	pub mut fn newValue0IA(pos src.XPos, op Op, t *types.Type, auxint i64, aux Aux) *Value {
+		val v = self.Func.newValue(op, t, self, pos)
+		v.auxInt = auxint
+		v.aux = aux
+		v.args = v.argstorage[:0]
+		return v
+	}
+
+	// NewValue1 returns a new value in the block with one argument and zero aux values.
+	pub mut fn newValue1(pos src.XPos, op Op, t *types.Type, arg *Value) *Value {
+		val v = self.Func.newValue(op, t, self, pos)
+		v.auxInt = 0
+		v.args = v.argstorage[:1]
+		v.argstorage[0] = arg
+		arg.uses++
+		return v
+	}
+
+	// NewValue1I returns a new value in the block with one argument and an auxint value.
+	pub mut fn newValue1I(pos src.XPos, op Op, t *types.Type, auxint i64, arg *Value) *Value {
+		val v = self.Func.newValue(op, t, self, pos)
+		v.auxInt = auxint
+		v.args = v.argstorage[:1]
+		v.argstorage[0] = arg
+		arg.uses++
+		return v
+	}
+
+	// NewValue1A returns a new value in the block with one argument and an aux value.
+	pub mut fn newValue1A(pos src.XPos, op Op, t *types.Type, aux Aux, arg *Value) *Value {
+		val v = self.Func.newValue(op, t, self, pos)
+		v.auxInt = 0
+		v.aux = aux
+		v.args = v.argstorage[:1]
+		v.argstorage[0] = arg
+		arg.uses++
+		return v
+	}
+
+	// NewValue1IA returns a new value in the block with one argument and both an auxint and aux values.
+	pub mut fn newValue1IA(pos src.XPos, op Op, t *types.Type, auxint i64, aux Aux, arg *Value) *Value {
+		val v = self.Func.newValue(op, t, self, pos)
+		v.auxInt = auxint
+		v.aux = aux
+		v.args = v.argstorage[:1]
+		v.argstorage[0] = arg
+		arg.uses++
+		return v
+	}
+
+	// NewValue2 returns a new value in the block with two arguments and zero aux values.
+	pub mut fn newValue2(pos src.XPos, op Op, t *types.Type, arg0, arg1 *Value) *Value {
+		val v = self.Func.newValue(op, t, self, pos)
+		v.auxInt = 0
+		v.args = v.argstorage[:2]
+		v.argstorage[0] = arg0
+		v.argstorage[1] = arg1
+		arg0.uses++
+		arg1.uses++
+		return v
+	}
+
+	// NewValue2A returns a new value in the block with two arguments and one aux values.
+	pub mut fn newValue2A(pos src.XPos, op Op, t *types.Type, aux Aux, arg0, arg1 *Value) *Value {
+		val v = self.Func.newValue(op, t, self, pos)
+		v.auxInt = 0
+		v.aux = aux
+		v.args = v.argstorage[:2]
+		v.argstorage[0] = arg0
+		v.argstorage[1] = arg1
+		arg0.uses++
+		arg1.uses++
+		return v
+	}
+
+	// NewValue2I returns a new value in the block with two arguments and an auxint value.
+	pub mut fn newValue2I(pos src.XPos, op Op, t *types.Type, auxint i64, arg0, arg1 *Value) *Value {
+		val v = self.Func.newValue(op, t, self, pos)
+		v.auxInt = auxint
+		v.args = v.argstorage[:2]
+		v.argstorage[0] = arg0
+		v.argstorage[1] = arg1
+		arg0.uses++
+		arg1.uses++
+		return v
+	}
+
+	// NewValue2IA returns a new value in the block with two arguments and both an auxint and aux values.
+	pub mut fn newValue2IA(pos src.XPos, op Op, t *types.Type, auxint i64, aux Aux, arg0, arg1 *Value) *Value {
+		val v = self.Func.newValue(op, t, self, pos)
+		v.auxInt = auxint
+		v.aux = aux
+		v.args = v.argstorage[:2]
+		v.argstorage[0] = arg0
+		v.argstorage[1] = arg1
+		arg0.uses++
+		arg1.uses++
+		return v
+	}
+
+	// NewValue3 returns a new value in the block with three arguments and zero aux values.
+	pub mut fn newValue3(pos src.XPos, op Op, t *types.Type, arg0, arg1, arg2 *Value) *Value {
+		val v = self.Func.newValue(op, t, self, pos)
+		v.auxInt = 0
+		v.args = v.argstorage[:3]
+		v.argstorage[0] = arg0
+		v.argstorage[1] = arg1
+		v.argstorage[2] = arg2
+		arg0.uses++
+		arg1.uses++
+		arg2.uses++
+		return v
+	}
+
+	// NewValue3I returns a new value in the block with three arguments and an auxint value.
+	pub mut fn newValue3I(pos src.XPos, op Op, t *types.Type, auxint i64, arg0, arg1, arg2 *Value) *Value {
+		val v = self.Func.newValue(op, t, self, pos)
+		v.auxInt = auxint
+		v.args = v.argstorage[:3]
+		v.argstorage[0] = arg0
+		v.argstorage[1] = arg1
+		v.argstorage[2] = arg2
+		arg0.uses++
+		arg1.uses++
+		arg2.uses++
+		return v
+	}
+
+	// NewValue3A returns a new value in the block with three argument and an aux value.
+	pub mut fn newValue3A(pos src.XPos, op Op, t *types.Type, aux Aux, arg0, arg1, arg2 *Value) *Value {
+		val v = self.Func.newValue(op, t, self, pos)
+		v.auxInt = 0
+		v.aux = aux
+		v.args = v.argstorage[:3]
+		v.argstorage[0] = arg0
+		v.argstorage[1] = arg1
+		v.argstorage[2] = arg2
+		arg0.uses++
+		arg1.uses++
+		arg2.uses++
+		return v
+	}
+
+	// NewValue4 returns a new value in the block with four arguments and zero aux values.
+	pub mut fn newValue4(pos src.XPos, op Op, t *types.Type, arg0, arg1, arg2, arg3 *Value) *Value {
+		val v = self.Func.newValue(op, t, self, pos)
+		v.auxInt = 0
+		v.args = []*Value([arg0, arg1, arg2, arg3])
+		arg0.uses++
+		arg1.uses++
+		arg2.uses++
+		arg3.uses++
+		return v
+	}
+
+	// NewValue4A returns a new value in the block with four arguments and zero aux values.
+	pub mut fn newValue4A(pos src.XPos, op Op, t *types.Type, aux Aux, arg0, arg1, arg2, arg3 *Value) *Value {
+		val v = self.Func.newValue(op, t, self, pos)
+		v.auxInt = 0
+		v.aux = aux
+		v.args = []*Value([arg0, arg1, arg2, arg3])
+		arg0.uses++
+		arg1.uses++
+		arg2.uses++
+		arg3.uses++
+		return v
+	}
+
+	// NewValue4I returns a new value in the block with four arguments and auxint value.
+	pub mut fn newValue4I(pos src.XPos, op Op, t *types.Type, auxint i64, arg0, arg1, arg2, arg3 *Value) *Value {
+		val v = self.Func.newValue(op, t, self, pos)
+		v.auxInt = auxint
+		v.args = []*Value([arg0, arg1, arg2, arg3])
+		arg0.uses++
+		arg1.uses++
+		arg2.uses++
+		arg3.uses++
+		return v
+	}
+
+	pub mut fn HTML() string {
+		// TODO: Using the value ID as the class ignores the fact
+		// that value IDs get recycled and that some values
+		// are transmuted into other values.
+		val s = html.escapeString(self.string())
+		return fmt.sprintf("<span class=\"%s ssa-block\">%s</span>", s, s)
+	}
+
+	pub mut fn longHTML() string {
+		// TODO: improve this for HTML?
+		var s = fmt.sprintf("<span class=\"%s ssa-block\">%s</span>", html.escapeString(self.string()), html.escapeString(self.kind.string()))
+		if self.aux != nil {
+			s += html.escapeString(fmt.sprintf(" {%v}", self.aux))
+		}
+		if val t = self.auxIntString(); t != "" {
+			s += html.escapeString(fmt.sprintf(" [%v]", t))
+		}
+		for c in self.controlValues() {
+			s += fmt.sprintf(" %s", c.HTML())
+		}
+		if len(self.succs) > 0 {
+			s += " &#8594;" // right arrow
+			for e in self.succs {
+				val c = e.b
+				s += " " + c.HTML()
+			}
+		}
+		switch self.likely {
+		case branchUnlikely:
+			s += " (unlikely)"
+		case branchLikely:
+			s += " (likely)"
+		}
+		if self.pos.isKnown() {
+			// TODO does not begin to deal with the full complexity of line numbers.
+			// Maybe we want a string/slice instead, of outer-inner when inlining.
+			s += fmt.sprintf(" <span class=\"l%v line-number\">(%s)</span>", self.pos.lineNumber(), self.pos.lineNumberHTML())
+		}
+		return s
+	}
+
+	mut fn unlikelyIndex() int {
+		switch self.likely {
+		case branchLikely:
+			return 1
+		case branchUnlikely:
+			return 0
+		}
+		return -1
+	}
+
+	pub mut fn firstPossibleStmtValue() *Value {
+		for v in self.values {
+			if notStmtBoundary(v.op) {
+				continue
+			}
+			return v
+		}
+		return nil
+	}
+
+	mut fn containsCall() bool {
+		if self.kind == blockDefer {
+			return true
+		}
+		for v in self.values {
+			if opcodeTable[v.op].call {
+				return true
+			}
+		}
+		return false
+	}
+
+	// replaceUses replaces all uses of old in b with new.
+	mut fn replaceUses(old, new *Value) {
+		for v in self.values {
+			for i, a in v.args {
+				if a == old {
+					v.setArg(i, new)
+				}
+			}
+		}
+		for i, v in self.controlValues() {
+			if v == old {
+				self.replaceControl(i, new)
+			}
+		}
+	}
+
+	// flowsTo checks that the subgraph starting from v and ends at t is a DAG, with
+	// the following constraints:
+	//
+	//	(1) v can reach t.
+	//	(2) v's connected component removing the paths containing t is a DAG.
+	//	(3) The blocks in the subgraph G defined in (2) has all their preds also in G,
+	//	    except v.
+	//	(4) The subgraph defined in (2) has a size smaller than cap.
+	//
+	//	We know that the subgraph G defined in constraint (2)(3) has the property that v
+	//	dominates all the blocks in G:
+	//		If there exist a block x in G that is not dominated by v, then there exist a
+	//		path P from entry to x that does not contain v. Denote x's predecessor in P
+	//		as x', then x' must also be in G given constraint (3), same to its pred x''
+	//		in P. Given constraint (2), by going back in P we will in the end reach v,
+	//		which conflicts with the definition of P.
+	//
+	// Constraint (2)'s DAG requirement could be further relaxed to contain "internal"
+	// loops that doesn't change the dominance relation of v. But that is more subtle
+	// and requires another constraint on the source block v, and a more complex proof.
+	// Furthermore optimizing the branch guarding a loop might bring less gains as the
+	// loop itself might be the bottleneck.
+	mut fn flowsTo(t *Block, cap int) map<*Block, struct{}> {
+		val seen = map<*Block, struct{}>({})
+		var boundedDFS fn(b *Block)
+		var hasPathToT = false
+		var fullyExplored = true
+		var isDAG = true
+		val visited = map<*Block, struct{}>({})
+		boundedDFS = fn(b *Block) {
+			if val _, ok = seen[b]; ok {
+				return
+			}
+			if val _, ok = visited[b]; ok {
+				isDAG = false
+				return
+			}
+			if b == t {
+				// do not put t into seen, this way
+				// if v can reach t's connected component without going through t,
+				// it will fail the pred check after boundedDFSUntil.
+				hasPathToT = true
+				return
+			}
+			if len(seen) > cap {
+				fullyExplored = false
+				return
+			}
+			seen[b] = struct{}()
+			visited[b] = struct{}()
+			for se in b.succs {
+				boundedDFS(se.b)
+				if !(isDAG && fullyExplored) {
+					return
+				}
+			}
+			delete(visited, b)
+		}
+		boundedDFS(self)
+		if hasPathToT && fullyExplored && isDAG {
+			for b in seen {
+				if b != self {
+					for se in b.preds {
+						if val _, ok = seen[se.b]; !ok {
+							return nil
+						}
+					}
+				}
+			}
+			return seen
+		}
+		return nil
+	}
+}
+
+// Edge represents a CFG edge.
+// Example edges for b branching to either c or d.
+// (c and d have other predecessors.)
+//
+//	b.Succs = [{c,3}, {d,1}]
+//	c.Preds = [?, ?, ?, {b,0}]
+//	d.Preds = [?, {b,1}, ?]
+//
+// These indexes allow us to edit the CFG in constant time.
+// In addition, it informs phi ops in degenerate cases like:
+//
+//	b:
+//	   if k then c else c
+//	c:
+//	   v = Phi(x, y)
+//
+// Then the indexes tell you whether x is chosen from
+// the if or else branch from b.
+//
+//	b.Succs = [{c,0},{c,1}]
+//	c.Preds = [{b,0},{b,1}]
+//
+// means x is chosen if k is true.
+pub struct Edge {
+	// block edge goes to (in a Succs list) or from (in a Preds list)
+	b *Block
+	// index of reverse edge.  Invariant:
+	//   e := x.Succs[idx]
+	//   e.b.Preds[e.i] = Edge{x,idx}
+	// and similarly for predecessors.
+	i int
+
+	pub fn block() *Block {
+		return self.b
+	}
+
+	pub fn index() int {
+		return self.i
+	}
+
+	pub fn string() string {
+		return fmt.sprintf("{%v,%d}", self.b, self.i)
+	}
+}
+
+
+// BlockKind is the kind of SSA block.
+pub type BlockKind u8 {
+	pub fn string() string { return blockString[self] }
+
+	pub fn auxIntType() string {
+		switch self {
+		case blockARM64TBZ:
+			return "int64"
+		case blockARM64TBNZ:
+			return "int64"
+		case blockS390XCIJ:
+			return "int8"
+		case blockS390XCGIJ:
+			return "int8"
+		case blockS390XCLIJ:
+			return "uint8"
+		case blockS390XCLGIJ:
+			return "uint8"
+		}
+		return ""
+	}
+}
+
+
+pub type BranchPrediction i8
+
+pub const (
+	branchUnlikely = BranchPrediction(-1)
+	branchUnknown  = BranchPrediction(0)
+	branchLikely   = BranchPrediction(+1)
+)
+
+pub type Hotness i8 // Could use negative numbers for specifically non-hot blocks, but don't, yet.
+pub const (
+	// These values are arranged in what seems to be order of increasing alignment importance.
+	// Currently only a few are relevant.  Implicitly, they are all in a loop.
+	hotNotFlowIn Hotness = 1 // This block is only reached by branches
+	hotInitial Hotness = 2                       // In the block order, the first one for a given loop.  Not necessarily topological header.
+	hotPgo Hotness = 4                           // By PGO-based heuristics, this block occurs in a hot loop
+
+	hotNot                 = 0
+	hotInitialNotFlowIn    = hotInitial | hotNotFlowIn          // typically first block of a rotated loop, loop is entered with a branch (not to this block).  No PGO
+	hotPgoInitial          = hotPgo | hotInitial                // special case; single block loop, initial block is header block has a flow-in entry, but PGO says it is hot
+	hotPgoInitialNotFLowIn = hotPgo | hotInitial | hotNotFlowIn // PGO says it is hot, and the loop is rotated so flow enters loop with a branch
+)
+
+pub type CPUfeatures u32 {
+	fn hasFeature(x CPUfeatures) bool {
+		return self&x == x
+	}
+
+	pub fn string() string {
+		if self == CPUNone {
+			return "none"
+		}
+		if self == CPUAll {
+			return "all"
+		}
+		var s = ""
+		val foo = fn(what string, feat CPUfeatures) {
+			if feat&self != 0 {
+				if s != "" {
+					s += "+"
+				}
+				s += what
+			}
+		}
+		foo("avx", CPUavx)
+		foo("avx2", CPUavx2)
+		foo("avx512", CPUavx512)
+		foo("avxvnni", CPUavxvnni)
+		foo("bitalg", CPUbitalg)
+		foo("gfni", CPUgfni)
+		foo("vbmi", CPUvbmi)
+		foo("vbmi2", CPUvbmi2)
+		foo("popcntdq", CPUvpopcntdq)
+		foo("avx512vnni", CPUavx512vnni)
+
+		return s
+	}
+}
+
+pub const (
+	CPUNone CPUfeatures = 0
+	CPUAll  CPUfeatures = ^CPUfeatures(0)
+	CPUavx CPUfeatures = 4
+	CPUavx2 CPUfeatures = 8
+	CPUavxvnni CPUfeatures = 16
+	CPUavx512 CPUfeatures = 32
+	CPUbitalg CPUfeatures = 64
+	CPUgfni CPUfeatures = 128
+	CPUvbmi CPUfeatures = 256
+	CPUvbmi2 CPUfeatures = 512
+	CPUvpopcntdq CPUfeatures = 1024
+	CPUavx512vnni CPUfeatures = 2048
+
+	CPUneon CPUfeatures = 4096
+	CPUsve2 CPUfeatures = 8192
+)
+

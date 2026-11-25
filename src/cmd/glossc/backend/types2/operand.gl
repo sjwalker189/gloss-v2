@@ -1,0 +1,637 @@
+// Copyright 2012 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// This file defines operands and associated operations.
+
+package types2
+
+import (
+	"bytes"
+	"cmd/glossc/backend/syntax"
+	"fmt"
+	"go/constant"
+	"internal/types/errors" as *
+)
+
+// An operandMode specifies the (addressing) mode of an operand.
+type OperandMode byte
+
+const (
+	invalid_ OperandMode = 0 // operand is invalid
+	novalue OperandMode = 1                      // operand represents no value (result of a function call w/o result)
+	builtin OperandMode = 2                      // operand is a built-in function
+	typexpr OperandMode = 3                      // operand is a type
+	constant_ OperandMode = 4                    // operand is a constant; the operand's typ is a Basic type
+	variable OperandMode = 5                     // operand is an addressable variable
+	mapindex OperandMode = 6                     // operand is a map index expression (acts like a variable on lhs, commaok on rhs of an assignment)
+	value OperandMode = 7                        // operand is a computed value
+	nilvalue OperandMode = 8                     // operand is the nil value - only used by types2
+	commaok OperandMode = 9                      // like value, but operand may be used in a comma,ok expression
+	commaerr OperandMode = 10                     // like commaok, but second value is error, not boolean
+	cgofunc OperandMode = 11                      // operand is a cgo function
+	deferred OperandMode = 12                     // Gloss: call argument whose checking waits for its parameter type (see checkDeferredArgs)
+)
+
+var operandModeString = [13]string([
+	"invalid operand",
+	"no value",
+	"built-in",
+	"type",
+	"constant",
+	"variable",
+	"map index expression",
+	"value",
+	"nil", // only used by types2
+	"comma, ok expression",
+	"comma, error expression",
+	"cgo function",
+	"deferred argument",
+])
+
+// An operand represents an intermediate value during type checking.
+// Operands have an (addressing) mode, the expression evaluating to
+// the operand, the operand's type, a value for constants, and an id
+// for built-in functions.
+// The zero value of operand is a ready to use invalid operand.
+struct Operand {
+	mode_ OperandMode
+	expr  syntax.Expr
+	typ_  Type
+	val   constant.Value
+	id    BuiltinId
+
+	// convertibleTo reports whether T(x) is valid. In the failure case, *cause
+	// may be set to the cause for the failure.
+	// The check parameter may be nil if convertibleTo is invoked through an
+	// exported API call, i.e., when all methods have been type-checked.
+	mut fn convertibleTo(check *Checker, T Type, cause *string) bool {
+		var T_ = T
+		// "x is assignable to T"
+		if val ok, _ = self.assignableTo(check, T_, cause); ok {
+			return true
+		}
+
+		val origT = T_
+		val V = unalias(self.typ())
+		T_ = unalias(T_)
+		val Vu = V.underlying()
+		val Tu = T_.underlying()
+		val Vp, _ = V.(*TypeParam)
+		val Tp, _ = T_.(*TypeParam)
+
+		// "V and T have identical underlying types if tags are ignored
+		// and V and T are not type parameters"
+		if identicalIgnoreTags(Vu, Tu) && Vp == nil && Tp == nil {
+			return true
+		}
+
+		// "V and T are unnamed pointer types and their pointer base types
+		// have identical underlying types if tags are ignored
+		// and their pointer base types are not type parameters"
+		if val V, ok = V.(*Pointer); ok {
+			if val T, ok = T_.(*Pointer); ok {
+				if identicalIgnoreTags(V.base.underlying(), T.base.underlying()) && !isTypeParam(V.base) && !isTypeParam(T.base) {
+					return true
+				}
+			}
+		}
+
+		// "V and T are both integer or floating point types"
+		if isIntegerOrFloat(Vu) && isIntegerOrFloat(Tu) {
+			return true
+		}
+
+		// "V and T are both complex types"
+		if isComplex_(Vu) && isComplex_(Tu) {
+			return true
+		}
+
+		// "V is an integer or a slice of bytes or runes and T is a string type"
+		if (isInteger_(Vu) || isBytesOrRunes(Vu)) && isString_(Tu) {
+			return true
+		}
+
+		// "V is a string and T is a slice of bytes or runes"
+		if isString_(Vu) && isBytesOrRunes(Tu) {
+			return true
+		}
+
+		// package unsafe:
+		// "any pointer or value of underlying type uintptr can be converted into a unsafe.Pointer"
+		if (isPointer(Vu) || isUintptr(Vu)) && isUnsafePointer(Tu) {
+			return true
+		}
+		// "and vice versa"
+		if isUnsafePointer(Vu) && (isPointer(Tu) || isUintptr(Tu)) {
+			return true
+		}
+
+		// "V is a slice, T is an array or pointer-to-array type,
+		// and the slice and array types have identical element types."
+		if val s, _ = Vu.(*Slice); s != nil {
+			switch val a = Tu; typeof(a) {
+			case *Array:
+				if identical(s.elem(), a.elem()) {
+					if check == nil || check.allowVersion(go1_20) {
+						return true
+					}
+					// check != nil
+					if cause != nil {
+						// TODO(gri) consider restructuring versionErrorf so we can use it here and below
+						*cause = "conversion of slice to array requires go1.20 or later"
+					}
+					return false
+				}
+			case *Pointer:
+				if val a, _ = a.elem().underlying().(*Array); a != nil {
+					if identical(s.elem(), a.elem()) {
+						if check == nil || check.allowVersion(go1_17) {
+							return true
+						}
+						// check != nil
+						if cause != nil {
+							*cause = "conversion of slice to array pointer requires go1.17 or later"
+						}
+						return false
+					}
+				}
+			}
+		}
+
+		// optimization: if we don't have type parameters, we're done
+		if Vp == nil && Tp == nil {
+			return false
+		}
+
+		val errorf = fn(format string, args ...any) {
+			if check != nil && cause != nil {
+				var msg = check.sprintf(format, args...)
+				if *cause != "" {
+					msg += "\n\t" + *cause
+				}
+				*cause = msg
+			}
+		}
+
+		// generic cases with specific type terms
+		// (generic operands cannot be constants, so we can ignore x.val)
+		switch {
+		case Vp != nil && Tp != nil:
+			val x = *self // don't clobber outer x
+			return Vp.is_(fn(V *TermImpl) bool {
+				if V == nil {
+					return false // no specific types
+				}
+				x.typ_ = V.typ
+				return Tp.is_(fn(T *TermImpl) bool {
+					if T == nil {
+						return false // no specific types
+					}
+					if !x.convertibleTo(check, T.typ, cause) {
+						errorf("cannot convert %s (in %s) to type %s (in %s)", V.typ, Vp, T.typ, Tp)
+						return false
+					}
+					return true
+				})
+			})
+		case Vp != nil:
+			val x = *self // don't clobber outer x
+			return Vp.is_(fn(V *TermImpl) bool {
+				if V == nil {
+					return false // no specific types
+				}
+				x.typ_ = V.typ
+				if !x.convertibleTo(check, T_, cause) {
+					errorf("cannot convert %s (in %s) to type %s", V.typ, Vp, origT)
+					return false
+				}
+				return true
+			})
+		case Tp != nil:
+			return Tp.is_(fn(T *TermImpl) bool {
+				if T == nil {
+					return false // no specific types
+				}
+				if !self.convertibleTo(check, T.typ, cause) {
+					errorf("cannot convert %s to type %s (in %s)", self.typ(), T.typ, Tp)
+					return false
+				}
+				return true
+			})
+		}
+
+		return false
+	}
+
+	mut fn mode() OperandMode {
+		return self.mode_
+	}
+
+	mut fn typ() Type {
+		return self.typ_
+	}
+
+	mut fn isValid() bool {
+		return self.mode() != invalid_
+	}
+
+	mut fn invalidate() {
+		self.mode_ = invalid_
+	}
+
+	// Pos returns the position of the expression corresponding to x.
+	// If x is invalid the position is nopos.
+	pub mut fn pos() syntax.Pos {
+		// x.expr may not be set if x is invalid
+		if self.expr == nil {
+			return nopos
+		}
+		return self.expr.pos()
+	}
+
+	pub mut fn string() string {
+		return operandString(self, nil)
+	}
+
+	// setConst sets x to the untyped constant for literal lit.
+	mut fn setConst(k syntax.LitKind, lit string) {
+		var kind BasicKind
+		switch k {
+		case syntax.intLit:
+			kind = untypedInt
+		case syntax.floatLit:
+			kind = untypedFloat
+		case syntax.imagLit:
+			kind = untypedComplex
+		case syntax.runeLit:
+			kind = untypedRune
+		case syntax.stringLit:
+			kind = untypedString
+		default:
+			// Gloss: a piece of a template literal, alone in the tree of a
+			// file with syntax errors.
+			self.invalidate()
+			self.typ_ = typ[invalid]
+			return
+		}
+
+		val val = makeFromLiteral(lit, k)
+		if val.kind() == constant.unknown {
+			self.invalidate()
+			self.typ_ = typ[invalid]
+			return
+		}
+		self.mode_ = constant_
+		self.typ_ = typ[kind]
+		self.val = val
+	}
+
+	// isNil reports whether x is the (untyped) nil value.
+	mut fn isNil() bool {
+		if isTypes2 {
+			return self.mode() == nilvalue
+		} else { // go/types
+			return self.mode() == value && self.typ() == typ[untypedNil]
+		}
+	}
+
+	// assignableTo reports whether x is assignable to a variable of type T. If the
+	// result is false and a non-nil cause is provided, it may be set to a more
+	// detailed explanation of the failure (result != ""). The returned error code
+	// is only valid if the (first) result is false. The check parameter may be nil
+	// if assignableTo is invoked through an exported API call, i.e., when all
+	// methods have been type-checked.
+	mut fn assignableTo(check *Checker, T Type, cause *string) (bool, Code) {
+		var T_ = T
+		if !self.isValid() || !isValid(T_) {
+			return true, 0 // avoid spurious errors
+		}
+
+		val origT = T_
+		val V = unalias(self.typ())
+		T_ = unalias(T_)
+
+		// x's type is identical to T
+		if identical(V, T_) {
+			return true, 0
+		}
+
+		val Vu = V.underlying()
+		val Tu = T_.underlying()
+		val Vp, _ = V.(*TypeParam)
+		val Tp, _ = T_.(*TypeParam)
+
+		// x is an untyped value representable by a value of type T.
+		if isUntyped_(Vu) {
+			assert(Vp == nil)
+			if Tp != nil {
+				// T is a type parameter: x is assignable to T if it is
+				// representable by each specific type in the type set of T.
+				return Tp.is_(fn(t *TermImpl) bool {
+					if t == nil {
+						return false
+					}
+					// A term may be a tilde term but the underlying
+					// type of an untyped value doesn't change so we
+					// don't need to do anything special.
+					val newType, _, _ = check.implicitTypeAndValue(self, t.typ)
+					return newType != nil
+				}), incompatibleAssign
+			}
+			val newType, _, _ = check.implicitTypeAndValue(self, T_)
+			return newType != nil, incompatibleAssign
+		}
+		// Vu is typed
+
+		// x's type V and T have identical underlying types
+		// and at least one of V or T is not a named type
+		// and neither V nor T is a type parameter.
+		if identical(Vu, Tu) && (!hasName(V) || !hasName(T_)) && Vp == nil && Tp == nil {
+			return true, 0
+		}
+
+		// T is an interface type, but not a type parameter, and V implements T.
+		// Also handle the case where T is a pointer to an interface so that we get
+		// the Checker.implements error cause.
+		if val _, ok = Tu.(*Interface); ok && Tp == nil || isInterfacePtr(Tu) {
+			if check.implements(V, T_, false, cause) {
+				return true, 0
+			}
+			// V doesn't implement T but V may still be assignable to T if V
+			// is a type parameter; do not report an error in that case yet.
+			if Vp == nil {
+				return false, invalidIfaceAssign
+			}
+			if cause != nil {
+				*cause = ""
+			}
+		}
+
+		// If V is an interface, check if a missing type assertion is the problem.
+		if val Vi, _ = Vu.(*Interface); Vi != nil && Vp == nil {
+			if check.implements(T_, V, false, nil) {
+				// T implements V, so give hint about type assertion.
+				if cause != nil {
+					*cause = "need type assertion"
+				}
+				return false, incompatibleAssign
+			}
+		}
+
+		// x is a bidirectional channel value, T is a channel
+		// type, x's type V and T have identical element types,
+		// and at least one of V or T is not a named type.
+		if val Vc, ok = Vu.(*Chan); ok && Vc.dir_ == sendRecv {
+			if val Tc, ok = Tu.(*Chan); ok && identical(Vc.elem_, Tc.elem_) {
+				return !hasName(V) || !hasName(T_), invalidChanAssign
+			}
+		}
+
+		// optimization: if we don't have type parameters, we're done
+		if Vp == nil && Tp == nil {
+			return false, incompatibleAssign
+		}
+
+		val errorf = fn(format string, args ...any) {
+			if check != nil && cause != nil {
+				var msg = check.sprintf(format, args...)
+				if *cause != "" {
+					msg += "\n\t" + *cause
+				}
+				*cause = msg
+			}
+		}
+
+		// x's type V is not a named type and T is a type parameter, and
+		// x is assignable to each specific type in T's type set.
+		if !hasName(V) && Tp != nil {
+			var ok = false
+			var code = incompatibleAssign
+			Tp.is_(fn(T *TermImpl) bool {
+				if T == nil {
+					return false // no specific types
+				}
+				ok, code = self.assignableTo(check, T.typ, cause)
+				if !ok {
+					errorf("cannot assign %s to %s (in %s)", self.typ(), T.typ, Tp)
+					return false
+				}
+				return true
+			})
+			return ok, code
+		}
+
+		// x's type V is a type parameter and T is not a named type,
+		// and values x' of each specific type in V's type set are
+		// assignable to T.
+		if Vp != nil && !hasName(T_) {
+			val x = *self // don't clobber outer x
+			var ok = false
+			var code = incompatibleAssign
+			Vp.is_(fn(V *TermImpl) bool {
+				if V == nil {
+					return false // no specific types
+				}
+				x.typ_ = V.typ
+				ok, code = x.assignableTo(check, T_, cause)
+				if !ok {
+					errorf("cannot assign %s (in %s) to %s", V.typ, Vp, origT)
+					return false
+				}
+				return true
+			})
+			return ok, code
+		}
+
+		return false, incompatibleAssign
+	}
+}
+
+// Operand string formats
+// (not all "untyped" cases can appear due to the type system,
+// but they fall out naturally here)
+//
+// mode       format
+//
+// invalid    <expr> (               <mode>                    )
+// novalue    <expr> (               <mode>                    )
+// builtin    <expr> (               <mode>                    )
+// typexpr    <expr> (               <mode>                    )
+//
+// constant   <expr> (<untyped kind> <mode>                    )
+// constant   <expr> (               <mode>       of type <typ>)
+// constant   <expr> (<untyped kind> <mode> <val>              )
+// constant   <expr> (               <mode> <val> of type <typ>)
+//
+// variable   <expr> (<untyped kind> <mode>                    )
+// variable   <expr> (               <mode>       of type <typ>)
+//
+// mapindex   <expr> (<untyped kind> <mode>                    )
+// mapindex   <expr> (               <mode>       of type <typ>)
+//
+// value      <expr> (<untyped kind> <mode>                    )
+// value      <expr> (               <mode>       of type <typ>)
+//
+// nilvalue   untyped nil
+// nilvalue   nil    (                            of type <typ>)
+//
+// commaok    <expr> (<untyped kind> <mode>                    )
+// commaok    <expr> (               <mode>       of type <typ>)
+//
+// commaerr   <expr> (<untyped kind> <mode>                    )
+// commaerr   <expr> (               <mode>       of type <typ>)
+//
+// cgofunc    <expr> (<untyped kind> <mode>                    )
+// cgofunc    <expr> (               <mode>       of type <typ>)
+fn operandString(x *Operand, qf Qualifier) string {
+	// special-case nil
+	if isTypes2 {
+		if x.mode() == nilvalue {
+			switch x.typ() {
+			case nil, typ[invalid]:
+				return "nil (with invalid type)"
+			case typ[untypedNil]:
+				return "nil"
+			default:
+				return fmt.sprintf("nil (of type %s)", typeString(x.typ(), qf))
+			}
+		}
+	} else { // go/types
+		if x.mode() == value && x.typ() == typ[untypedNil] {
+			return "nil"
+		}
+	}
+
+	var buf bytes.Buffer
+
+	var expr string
+	if x.expr != nil {
+		expr = exprString(x.expr)
+	} else {
+		switch x.mode() {
+		case builtin:
+			expr = predeclaredFuncs[x.id].name
+		case typexpr:
+			expr = typeString(x.typ(), qf)
+		case constant_:
+			expr = x.val.string()
+		}
+	}
+
+	// <expr> (
+	if expr != "" {
+		buf.writeString(expr)
+		buf.writeString(" (")
+	}
+
+	// <untyped kind>
+	var hasType = false
+	switch x.mode() {
+	case invalid_, novalue, builtin, typexpr:
+		// no type
+	default:
+		// should have a type, but be cautious (don't crash during printing)
+		if x.typ() != nil {
+			if isUntyped_(x.typ()) {
+				buf.writeString(x.typ().(*Basic).name_)
+				buf.writeByte(' ')
+				break
+			}
+			hasType = true
+		}
+	}
+
+	// <mode>
+	buf.writeString(operandModeString[x.mode()])
+
+	// <val>
+	if x.mode() == constant_ {
+		if val s = x.val.string(); s != expr {
+			buf.writeByte(' ')
+			buf.writeString(s)
+		}
+	}
+
+	// <typ>
+	if hasType {
+		if isValid(x.typ()) {
+			var desc string
+			if isGeneric(x.typ()) {
+				desc = "generic "
+			}
+
+			// Describe the type structure if it is an *Alias or *Named type.
+			// If the type is a renamed basic type, describe the basic type,
+			// as in "int32 type MyInt" for a *Named type MyInt.
+			// If it is a type parameter, describe the constraint instead.
+			val tpar, _ = unalias(x.typ()).(*TypeParam)
+			if tpar == nil {
+				switch typeof(x.typ()) {
+				case *Alias, *Named:
+					var what = compositeKind(x.typ())
+					if what == "" {
+						// x.typ must be basic type
+						what = x.typ().underlying().(*Basic).name_
+					}
+					desc += what + " "
+				}
+			}
+			// desc is "" or has a trailing space at the end
+
+			buf.writeString(" of " + desc + "type ")
+			writeType(&buf, x.typ(), qf)
+
+			if tpar != nil {
+				buf.writeString(" constrained by ")
+				writeType(&buf, tpar.bound, qf) // do not compute interface type sets here
+				// If we have the type set and it's empty, say so for better error messages.
+				if hasEmptyTypeset(tpar) {
+					buf.writeString(" with empty type set")
+				}
+			}
+		} else {
+			buf.writeString(" with invalid type")
+		}
+	}
+
+	// )
+	if expr != "" {
+		buf.writeByte(')')
+	}
+
+	return buf.string()
+}
+
+// compositeKind returns the kind of the given composite type
+// ("array", "slice", etc.) or the empty string if typ is not
+// composite but a basic type.
+fn compositeKind(typ Type) string {
+	switch typeof(typ.underlying()) {
+	case *Basic:
+		return ""
+	case *Array:
+		return "array"
+	case *Slice:
+		return "slice"
+	case *Struct:
+		return "struct"
+	case *Pointer:
+		return "pointer"
+	case *Signature:
+		return "func"
+	case *Interface:
+		return "interface"
+	case *Map:
+		return "map"
+	case *Chan:
+		return "chan"
+	case *Tuple:
+		return "tuple"
+	case *Union:
+		return "union"
+	default:
+		panic("unreachable")
+	}
+}
+

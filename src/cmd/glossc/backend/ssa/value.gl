@@ -1,0 +1,847 @@
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssa
+
+import "html"
+
+import (
+	"cmd/glossc/backend/ir"
+	"cmd/glossc/backend/types"
+	"cmd/glossc/internal/src"
+	"fmt"
+	"internal/buildcfg"
+	"math"
+	"sort"
+	"strings"
+)
+
+// A Value represents a value in the SSA representation of the program.
+// The ID and Type fields must not be modified. The remainder may be modified
+// if they preserve the value of the Value (e.g. changing a (mul 2 x) to an (add x x)).
+pub struct Value {
+	// A unique identifier for the value. For performance we allocate these IDs
+	// densely starting at 1.  There is no guarantee that there won't be occasional holes, though.
+	pub ID ID
+
+	// The operation that computes this value. See op.go.
+	pub op Op
+
+	// The type of this value. Normally this will be a Go type, but there
+	// are a few other pseudo-types, see ../types/type.go.
+	pub Type *types.Type
+
+	// Auxiliary info for this value. The type of this information depends on the opcode and type.
+	// AuxInt is used for integer values, Aux is used for other values.
+	// Floats are stored in AuxInt using math.Float64bits(f).
+	// Unused portions of AuxInt are filled by sign-extending the used portion,
+	// even if the represented value is unsigned.
+	// Users of AuxInt which interpret AuxInt as unsigned (e.g. shifts) must be careful.
+	// Use Value.AuxUnsigned to get the zero-extended value of AuxInt.
+	pub auxInt i64
+	pub aux    Aux
+
+	// Arguments of this value
+	pub args []*Value
+
+	// Containing basic block
+	pub block *Block
+
+	// Source position
+	pub pos src.XPos
+
+	// Use count. Each appearance in Value.Args and Block.Controls counts once.
+	pub uses i32
+
+	// wasm: Value stays on the WebAssembly stack. This value will not get a "register" (WebAssembly variable)
+	// nor a slot on Go stack, and the generation of this value is delayed to its use time.
+	pub onWasmStack bool
+
+	// Is this value in the per-function constant cache? If so, remove from cache before changing it or recycling it.
+	pub inCache bool
+
+	// Storage for the first three args
+	argstorage [3]*Value
+
+	mut fn clobbersFlags() bool {
+		if opcodeTable[self.op].clobberFlags {
+			return true
+		}
+		if self.Type.isTuple() && (self.Type.fieldType(0).isFlags() || self.Type.fieldType(1).isFlags()) {
+			// This case handles the possibility where a flag value is generated but never used.
+			// In that case, there's no corresponding Select to overwrite the flags value,
+			// so we must consider flags clobbered by the tuple-generating instruction.
+			return true
+		}
+		return false
+	}
+
+	pub mut fn HTML() string {
+		// TODO: Using the value ID as the class ignores the fact
+		// that value IDs get recycled and that some values
+		// are transmuted into other values.
+		val s = self.string()
+		return fmt.sprintf("<span class=\"%s ssa-value\">%s</span>", s, s)
+	}
+
+	pub mut fn longHTML() string {
+		// TODO: Any intra-value formatting?
+		// I'm wary of adding too much visual noise,
+		// but a little bit might be valuable.
+		// We already have visual noise in the form of punctuation
+		// maybe we could replace some of that with formatting.
+		var s = fmt.sprintf("<span class=\"%s ssa-long-value\">", self.string())
+
+		var linenumber = "<span class=\"no-line-number\">(?)</span>"
+		if self.pos.isKnown() {
+			linenumber = fmt.sprintf("<span class=\"l%v line-number\">(%s)</span>", self.pos.lineNumber(), self.pos.lineNumberHTML())
+		}
+
+		s += fmt.sprintf("%s %s = %s", self.HTML(), linenumber, self.op.string())
+
+		s += " &lt;" + html.escapeString(self.Type.string()) + "&gt;"
+		s += html.escapeString(self.auxString())
+		for a in self.args {
+			s += fmt.sprintf(" %s", a.HTML())
+		}
+		val r = self.block.Func.regAlloc
+		if int(self.ID) < len(r) && r[self.ID] != nil {
+			s += " : " + html.escapeString(r[self.ID].string())
+		}
+		if val reg = self.block.Func.tempRegs[self.ID]; reg != nil {
+			s += " tmp=" + reg.string()
+		}
+		var names []string
+		for name, values in self.block.Func.namedValues {
+			for value in values {
+				if value == self {
+					names = append(names, name.string())
+					break // drop duplicates.
+				}
+			}
+		}
+		if len(names) != 0 {
+			s += " (" + strings.join(names, ", ") + ")"
+		}
+
+		s += "</span>"
+		return s
+	}
+
+	// needRegister reports whether v needs a register.
+	mut fn needRegister() bool {
+		return !self.Type.isMemory() && !self.Type.isVoid() && !self.Type.isFlags() && !self.Type.isTuple()
+	}
+
+	// rematerializeable reports whether the register allocator should recompute
+	// a value instead of spilling/restoring it.
+	mut fn rematerializeable() bool {
+		if !opcodeTable[self.op].rematerializeable {
+			return false
+		}
+		for a in self.args {
+			// Fixed-register allocations (SP, SB, etc.) are always available.
+			// Any other argument of an opcode makes it not rematerializeable.
+			if !opcodeTable[a.op].fixedReg {
+				return false
+			}
+		}
+		return true
+	}
+
+	// isFlagOp reports if v is an OP with the flag type.
+	mut fn isFlagOp() bool {
+		if self.Type.isFlags() || self.Type.isTuple() && self.Type.fieldType(1).isFlags() {
+			return true
+		}
+		// PPC64 carry generators put their carry in a non-flag-typed register
+		// in their output.
+		switch self.op {
+		case opPPC64SUBC, opPPC64ADDC, opPPC64SUBCconst, opPPC64ADDCconst:
+			return true
+		}
+		return false
+	}
+
+	// hasFlagInput reports whether v has a flag value as any of its inputs.
+	mut fn hasFlagInput() bool {
+		for a in self.args {
+			if a.isFlagOp() {
+				return true
+			}
+		}
+		// PPC64 carry dependencies are conveyed through their final argument,
+		// so we treat those operations as taking flags as well.
+		switch self.op {
+		case opPPC64SUBE, opPPC64ADDE, opPPC64SUBZEzero, opPPC64ADDZE, opPPC64ADDZEzero:
+			return true
+		}
+		return false
+	}
+
+	// moveTo moves v to dst, adjusting the appropriate Block.Values slices.
+	// The caller is responsible for ensuring that this is safe.
+	// i is the index of v in v.Block.Values.
+	mut fn moveTo(dst *Block, i int) {
+		if dst.Func.scheduled {
+			self.fatalf("moveTo after scheduling")
+		}
+		val src = self.block
+		if src.values[i] != self {
+			self.fatalf("moveTo bad index %d", self, i)
+		}
+		if src == dst {
+			return
+		}
+		self.block = dst
+		dst.values = append(dst.values, self)
+		val last = len(src.values) - 1
+		src.values[i] = src.values[last]
+		src.values[last] = nil
+		src.values = src.values[:last]
+	}
+
+	// short form print. Just v#.
+	pub mut fn string() string {
+		if self == nil {
+			return "nil" // should never happen, but not panicking helps with debugging
+		}
+		return fmt.sprintf("v%d", self.ID)
+	}
+
+	pub mut fn auxInt8() i8 {
+		if opcodeTable[self.op].auxType != auxInt8 && opcodeTable[self.op].auxType != auxNameOffsetInt8 {
+			self.fatalf("op %s doesn't have an int8 aux field", self.op)
+		}
+		return i8(self.auxInt)
+	}
+
+	pub mut fn auxUInt8() u8 {
+		if opcodeTable[self.op].auxType != auxUInt8 {
+			self.fatalf("op %s doesn't have a uint8 aux field", self.op)
+		}
+		return u8(self.auxInt)
+	}
+
+	pub mut fn auxInt16() i16 {
+		if opcodeTable[self.op].auxType != auxInt16 {
+			self.fatalf("op %s doesn't have an int16 aux field", self.op)
+		}
+		return i16(self.auxInt)
+	}
+
+	pub mut fn auxInt32() i32 {
+		if opcodeTable[self.op].auxType != auxInt32 {
+			self.fatalf("op %s doesn't have an int32 aux field", self.op)
+		}
+		return i32(self.auxInt)
+	}
+
+	// AuxUnsigned returns v.AuxInt as an unsigned value for OpConst*.
+	// v.AuxInt is always sign-extended to 64 bits, even if the
+	// represented value is unsigned. This undoes that sign extension.
+	pub mut fn auxUnsigned() u64 {
+		val c = self.auxInt
+		switch self.op {
+		case opConst64:
+			return u64(c)
+		case opConst32:
+			return u64(u32(c))
+		case opConst16:
+			return u64(u16(c))
+		case opConst8:
+			return u64(u8(c))
+		}
+		self.fatalf("op %s isn't OpConst*", self.op)
+		return 0
+	}
+
+	pub mut fn auxFloat() f64 {
+		if opcodeTable[self.op].auxType != auxFloat32 && opcodeTable[self.op].auxType != auxFloat64 {
+			self.fatalf("op %s doesn't have a float aux field", self.op)
+		}
+		return math.float64frombits(u64(self.auxInt))
+	}
+
+	pub mut fn auxValAndOff() ValAndOff {
+		if opcodeTable[self.op].auxType != auxSymValAndOff {
+			self.fatalf("op %s doesn't have a ValAndOff aux field", self.op)
+		}
+		return ValAndOff(self.auxInt)
+	}
+
+	pub mut fn auxArm64BitField() Arm64BitField {
+		if opcodeTable[self.op].auxType != auxARM64BitField {
+			self.fatalf("op %s doesn't have a ARM64BitField aux field", self.op)
+		}
+		return Arm64BitField(self.auxInt)
+	}
+
+	pub mut fn auxArm64ConditionalParams() Arm64ConditionalParams {
+		if opcodeTable[self.op].auxType != auxARM64ConditionalParams {
+			self.fatalf("op %s doesn't have a ARM64ConditionalParams aux field", self.op)
+		}
+		return auxIntToArm64ConditionalParams(self.auxInt)
+	}
+
+	// long form print.  v# = opcode <type> [aux] args [: reg] (names)
+	pub mut fn longString() string {
+		if self == nil {
+			return "<NIL VALUE>"
+		}
+		var s = fmt.sprintf("v%d = %s", self.ID, self.op)
+		s += " <" + self.Type.string() + ">"
+		s += self.auxString()
+		for a in self.args {
+			s += fmt.sprintf(" %v", a)
+		}
+		if self.block == nil {
+			return s
+		}
+		val r = self.block.Func.regAlloc
+		if int(self.ID) < len(r) && r[self.ID] != nil {
+			s += " : " + r[self.ID].string()
+		}
+		if val reg = self.block.Func.tempRegs[self.ID]; reg != nil {
+			s += " tmp=" + reg.string()
+		}
+		var names []string
+		for name, values in self.block.Func.namedValues {
+			for value in values {
+				if value == self {
+					names = append(names, name.string())
+					break // drop duplicates.
+				}
+			}
+		}
+		if len(names) != 0 {
+			sort.strings(names) // Otherwise a source of variation in debugging output.
+			s += " (" + strings.join(names, ", ") + ")"
+		}
+		return s
+	}
+
+	mut fn auxString() string {
+		switch opcodeTable[self.op].auxType {
+		case auxBool:
+			if self.auxInt == 0 {
+				return " [false]"
+			} else {
+				return " [true]"
+			}
+		case auxInt8:
+			return fmt.sprintf(" [%d]", self.auxInt8())
+		case auxInt16:
+			return fmt.sprintf(" [%d]", self.auxInt16())
+		case auxInt32:
+			return fmt.sprintf(" [%d]", self.auxInt32())
+		case auxInt64, auxInt128:
+			return fmt.sprintf(" [%d]", self.auxInt)
+		case auxUInt8:
+			return fmt.sprintf(" [%d]", self.auxUInt8())
+		case auxARM64BitField:
+			val lsb = self.auxArm64BitField().lsb()
+			val width = self.auxArm64BitField().width()
+			return fmt.sprintf(" [lsb=%d,width=%d]", lsb, width)
+		case auxARM64ConditionalParams:
+			val params = self.auxArm64ConditionalParams()
+			val cond = params.cond()
+			val nzcv = params.nzcv()
+			val imm, ok = params.constValue()
+			if ok {
+				return fmt.sprintf(" [cond=%s,nzcv=%d,imm=%d]", cond, nzcv, imm)
+			}
+			return fmt.sprintf(" [cond=%s,nzcv=%d]", cond, nzcv)
+		case auxFloat32, auxFloat64:
+			return fmt.sprintf(" [%g]", self.auxFloat())
+		case auxString:
+			return fmt.sprintf(" {%q}", self.aux)
+		case auxSym, auxCall, auxTyp:
+			if self.aux != nil {
+				return fmt.sprintf(" {%v}", self.aux)
+			}
+			return ""
+		case auxSymOff, auxCallOff, auxTypSize, auxNameOffsetInt8:
+			var s = ""
+			if self.aux != nil {
+				s = fmt.sprintf(" {%v}", self.aux)
+			}
+			if self.auxInt != 0 || opcodeTable[self.op].auxType == auxNameOffsetInt8 {
+				s += fmt.sprintf(" [%v]", self.auxInt)
+			}
+			return s
+		case auxSymValAndOff:
+			var s = ""
+			if self.aux != nil {
+				s = fmt.sprintf(" {%v}", self.aux)
+			}
+			return s + fmt.sprintf(" [%s]", self.auxValAndOff())
+		case auxCCop:
+			return fmt.sprintf(" [%s]", Op(self.auxInt))
+		case auxS390XCCMask, auxS390XRotateParams:
+			return fmt.sprintf(" {%v}", self.aux)
+		case auxFlagConstant:
+			return fmt.sprintf("[%s]", FlagConstant(self.auxInt))
+		case auxNone:
+			return ""
+		default:
+			// If you see this, add a case above instead.
+			return fmt.sprintf("[auxtype=%d AuxInt=%d Aux=%v]", opcodeTable[self.op].auxType, self.auxInt, self.aux)
+		}
+	}
+
+	// If/when midstack inlining is enabled (-l=4), the compiler gets both larger and slower.
+	// Not-inlining this method is a help (*Value.reset and *Block.NewValue0 are similar).
+	//
+	//go:noinline
+	pub mut fn addArg(w *Value) {
+		if self.args == nil {
+			self.resetArgs() // use argstorage
+		}
+		self.args = append(self.args, w)
+		w.uses++
+	}
+
+	//go:noinline
+	pub mut fn addArg2(w1, w2 *Value) {
+		if self.args == nil {
+			self.resetArgs() // use argstorage
+		}
+		self.args = append(self.args, w1, w2)
+		w1.uses++
+		w2.uses++
+	}
+
+	//go:noinline
+	pub mut fn addArg3(w1, w2, w3 *Value) {
+		if self.args == nil {
+			self.resetArgs() // use argstorage
+		}
+		self.args = append(self.args, w1, w2, w3)
+		w1.uses++
+		w2.uses++
+		w3.uses++
+	}
+
+	//go:noinline
+	pub mut fn addArg4(w1, w2, w3, w4 *Value) {
+		self.args = append(self.args, w1, w2, w3, w4)
+		w1.uses++
+		w2.uses++
+		w3.uses++
+		w4.uses++
+	}
+
+	//go:noinline
+	pub mut fn addArg5(w1, w2, w3, w4, w5 *Value) {
+		self.args = append(self.args, w1, w2, w3, w4, w5)
+		w1.uses++
+		w2.uses++
+		w3.uses++
+		w4.uses++
+		w5.uses++
+	}
+
+	//go:noinline
+	pub mut fn addArg6(w1, w2, w3, w4, w5, w6 *Value) {
+		self.args = append(self.args, w1, w2, w3, w4, w5, w6)
+		w1.uses++
+		w2.uses++
+		w3.uses++
+		w4.uses++
+		w5.uses++
+		w6.uses++
+	}
+
+	pub mut fn addArgs(a ...*Value) {
+		if self.args == nil {
+			self.resetArgs() // use argstorage
+		}
+		self.args = append(self.args, a...)
+		for x in a {
+			x.uses++
+		}
+	}
+
+	pub mut fn setArg(i int, w *Value) {
+		self.args[i].uses--
+		self.args[i] = w
+		w.uses++
+	}
+
+	pub mut fn setArgs1(a *Value) {
+		self.resetArgs()
+		self.addArg(a)
+	}
+
+	pub mut fn setArgs2(a, b *Value) {
+		self.resetArgs()
+		self.addArg(a)
+		self.addArg(b)
+	}
+
+	pub mut fn setArgs3(a, b, c *Value) {
+		self.resetArgs()
+		self.addArg(a)
+		self.addArg(b)
+		self.addArg(c)
+	}
+
+	pub mut fn setArgs4(a, b, c, d *Value) {
+		self.resetArgs()
+		self.addArg(a)
+		self.addArg(b)
+		self.addArg(c)
+		self.addArg(d)
+	}
+
+	mut fn resetArgs() {
+		for a in self.args {
+			a.uses--
+		}
+		self.argstorage[0] = nil
+		self.argstorage[1] = nil
+		self.argstorage[2] = nil
+		self.args = self.argstorage[:0]
+	}
+
+	// reset is called from most rewrite rules.
+	// Allowing it to be inlined increases the size
+	// of cmd/compile by almost 10%, and slows it down.
+	//
+	//go:noinline
+	mut fn reset(op Op) {
+		if self.inCache {
+			self.block.Func.unCache(self)
+		}
+		self.op = op
+		self.resetArgs()
+		self.auxInt = 0
+		self.aux = nil
+	}
+
+	// invalidateRecursively marks a value as invalid (unused)
+	// and after decrementing reference counts on its Args,
+	// also recursively invalidates any of those whose use
+	// count goes to zero.  It returns whether any of the
+	// invalidated values was marked with IsStmt.
+	//
+	// BEWARE of doing this *before* you've applied intended
+	// updates to SSA.
+	mut fn invalidateRecursively() bool {
+		var lostStmt = self.pos.isStmt() == src.posIsStmt
+		if self.inCache {
+			self.block.Func.unCache(self)
+		}
+		self.op = opInvalid
+
+		for a in self.args {
+			a.uses--
+			if a.uses == 0 {
+				val lost = a.invalidateRecursively()
+				lostStmt = lost || lostStmt
+			}
+		}
+
+		self.argstorage[0] = nil
+		self.argstorage[1] = nil
+		self.argstorage[2] = nil
+		self.args = self.argstorage[:0]
+
+		self.auxInt = 0
+		self.aux = nil
+		return lostStmt
+	}
+
+	// copyOf is called from rewrite rules.
+	// It modifies v to be (Copy a).
+	//
+	//go:noinline
+	mut fn copyOf(a *Value) {
+		if self == a {
+			return
+		}
+		if self.inCache {
+			self.block.Func.unCache(self)
+		}
+		self.op = opCopy
+		self.resetArgs()
+		self.addArg(a)
+		self.auxInt = 0
+		self.aux = nil
+		self.Type = a.Type
+	}
+
+	// copyInto makes a new value identical to v and adds it to the end of b.
+	// unlike copyIntoWithXPos this does not check for v.Pos being a statement.
+	mut fn copyInto(b *Block) *Value {
+		val c = b.newValue0(self.pos.withNotStmt(), self.op, self.Type) // Lose the position, this causes line number churn otherwise.
+		c.aux = self.aux
+		c.auxInt = self.auxInt
+		c.addArgs(self.args...)
+		for a in self.args {
+			if a.Type.isMemory() {
+				self.fatalf("can't move a value with a memory arg %s", self.longString())
+			}
+		}
+		return c
+	}
+
+	// copyIntoWithXPos makes a new value identical to v and adds it to the end of b.
+	// The supplied position is used as the position of the new value.
+	// Because this is used for rematerialization, check for case that (rematerialized)
+	// input to value with position 'pos' carried a statement mark, and that the supplied
+	// position (of the instruction using the rematerialized value) is not marked, and
+	// preserve that mark if its line matches the supplied position.
+	mut fn copyIntoWithXPos(b *Block, pos src.XPos) *Value {
+		var pos_ = pos
+		if self.pos.isStmt() == src.posIsStmt && pos_.isStmt() != src.posIsStmt && self.pos.sameFileAndLine(pos_) {
+			pos_ = pos_.withIsStmt()
+		}
+		val c = b.newValue0(pos_, self.op, self.Type)
+		c.aux = self.aux
+		c.auxInt = self.auxInt
+		c.addArgs(self.args...)
+		for a in self.args {
+			if a.Type.isMemory() {
+				self.fatalf("can't move a value with a memory arg %s", self.longString())
+			}
+		}
+		return c
+	}
+
+	pub mut fn logf(msg string, args ...any) { self.block.logf(msg, args...) }
+
+	pub mut fn log() bool                    { return self.block.log() }
+
+	pub mut fn fatalf(msg string, args ...any) {
+		self.block.Func.fe.fatalf(self.pos, msg, args...)
+	}
+
+	// isGenericIntConst reports whether v is a generic integer constant.
+	mut fn isGenericIntConst() bool {
+		return self != nil && (self.op == opConst64 || self.op == opConst32 || self.op == opConst16 || self.op == opConst8)
+	}
+
+	// ResultReg returns the result register assigned to v, in cmd/internal/obj/$ARCH numbering.
+	// It is similar to Reg and Reg0, except that it is usable interchangeably for all Value Ops.
+	// If you know v.Op, using Reg or Reg0 (as appropriate) will be more efficient.
+	pub mut fn resultReg() i16 {
+		var reg = self.block.Func.regAlloc[self.ID]
+		if reg == nil {
+			self.fatalf("nil reg for value: %s\n%s\n", self.longString(), self.block.Func)
+		}
+		if val pair, ok = reg.(LocPair); ok {
+			reg = pair[0]
+		}
+		if reg == nil {
+			self.fatalf("nil reg0 for value: %s\n%s\n", self.longString(), self.block.Func)
+		}
+		return reg.(*Register).objNum_
+	}
+
+	// Reg returns the register assigned to v, in cmd/internal/obj/$ARCH numbering.
+	pub mut fn reg() i16 {
+		val reg = self.block.Func.regAlloc[self.ID]
+		if reg == nil {
+			self.fatalf("nil register for value: %s\n%s\n", self.longString(), self.block.Func)
+		}
+		return reg.(*Register).objNum_
+	}
+
+	// Reg0 returns the register assigned to the first output of v, in cmd/internal/obj/$ARCH numbering.
+	pub mut fn reg0() i16 {
+		val reg = self.block.Func.regAlloc[self.ID].(LocPair)[0]
+		if reg == nil {
+			self.fatalf("nil first register for value: %s\n%s\n", self.longString(), self.block.Func)
+		}
+		return reg.(*Register).objNum_
+	}
+
+	// Reg1 returns the register assigned to the second output of v, in cmd/internal/obj/$ARCH numbering.
+	pub mut fn reg1() i16 {
+		val reg = self.block.Func.regAlloc[self.ID].(LocPair)[1]
+		if reg == nil {
+			self.fatalf("nil second register for value: %s\n%s\n", self.longString(), self.block.Func)
+		}
+		return reg.(*Register).objNum_
+	}
+
+	// RegTmp returns the temporary register assigned to v, in cmd/internal/obj/$ARCH numbering.
+	pub mut fn regTmp() i16 {
+		val reg = self.block.Func.tempRegs[self.ID]
+		if reg == nil {
+			self.fatalf("nil tmp register for value: %s\n%s\n", self.longString(), self.block.Func)
+		}
+		return reg.objNum_
+	}
+
+	pub mut fn regName() string {
+		val reg = self.block.Func.regAlloc[self.ID]
+		if reg == nil {
+			self.fatalf("nil register for value: %s\n%s\n", self.longString(), self.block.Func)
+		}
+		return reg.(*Register).name
+	}
+
+	// MemoryArg returns the memory argument for the Value.
+	// The returned value, if non-nil, will be memory-typed (or a tuple with a memory-typed second part).
+	// Otherwise, nil is returned.
+	pub mut fn memoryArg() *Value {
+		if self.op == opPhi {
+			self.fatalf("MemoryArg on Phi")
+		}
+		val na = len(self.args)
+		if na == 0 {
+			return nil
+		}
+		if val m = self.args[na-1]; m.Type.isMemory() {
+			return m
+		}
+		return nil
+	}
+
+	// LackingPos indicates whether v is a value that is unlikely to have a correct
+	// position assigned to it.  Ignoring such values leads to more user-friendly positions
+	// assigned to nearby values and the blocks containing them.
+	pub mut fn lackingPos() bool {
+		// The exact definition of LackingPos is somewhat heuristically defined and may change
+		// in the future, for example if some of these operations are generated more carefully
+		// with respect to their source position.
+		return self.op == opVarDef || self.op == opVarLive || self.op == opPhi ||
+			(self.op == opFwdRef || self.op == opCopy) && self.Type == types.typeMem
+	}
+
+	// removeable reports whether the value v can be removed from the SSA graph entirely
+	// if its use count drops to 0.
+	mut fn removeable() bool {
+		if self.Type.isVoid() {
+			// Void ops (inline marks), must stay.
+			return false
+		}
+		if opcodeTable[self.op].nilCheck {
+			// Nil pointer checks must stay.
+			return false
+		}
+		if self.Type.isMemory() {
+			// We don't need to preserve all memory ops, but we do need
+			// to keep calls at least (because they might have
+			// synchronization operations we can't see).
+			return false
+		}
+		if self.op.hasSideEffects() {
+			// These are mostly synchronization operations.
+			return false
+		}
+		return true
+	}
+
+	// AddrSinkArg reports whether the idx'th argument is known
+	// to not propagate to the output value.
+	pub mut fn addrSinkArg(idx int) bool {
+		if idx == 0 {
+			return opcodeTable[self.op].addrSinkArg0
+		}
+		if idx == 1 {
+			return opcodeTable[self.op].addrSinkArg1
+		}
+		return false
+	}
+}
+
+// Examples:
+// Opcode          aux   args
+//  OpAdd          nil      2
+//  OpConst     string      0    string constant
+//  OpConst      int64      0    int64 constant
+//  OpAddcq      int64      1    amd64 op: v = arg[0] + constant
+
+
+
+
+// AutoVar returns a *Name and int64 representing the auto variable and offset within it
+// where v should be spilled.
+pub fn autoVar(v *Value) (*ir.Name, i64) {
+	if val loc, ok = v.block.Func.regAlloc[v.ID].(LocalSlot); ok {
+		if v.Type.size() > loc.Type.size() {
+			v.fatalf("v%d: spill/restore type %v doesn't fit in slot type %v", v.ID, v.Type, loc.Type)
+		}
+		return loc.n, loc.off
+	}
+	// Assume it is a register, return its spill slot, which needs to be live
+	val nameOff = v.aux.(*AuxNameOffset)
+	return nameOff.name, nameOff.offset
+}
+
+// CanSSA reports whether values of type t can be represented as a Value.
+pub fn canSSA(t *types.Type) bool {
+	types.calcSize(t)
+	if t.isSIMD() {
+		return true
+	}
+	if t.size() == 0 {
+		return true
+	}
+	var sizeLimit = i64(maxStruct * types.ptrSize)
+	if isGlossValue(t) {
+		// Gloss: Options, Results and tuples are returned in registers,
+		// like Go's multiple results: (string, string) is 4 words, and an
+		// Option of it 5.
+		sizeLimit = 2 * maxStruct * i64(types.ptrSize)
+	}
+	if t.size() > sizeLimit {
+		// 4*Widthptr is an arbitrary constant. We want it
+		// to be at least 3*Widthptr so slices can be registerized.
+		// Too big and we'll introduce too much register pressure.
+		if !buildcfg.experiment.simd {
+			return false
+		}
+	}
+	switch t.kind() {
+	case types.tarray:
+		// We can't do larger arrays because dynamic indexing is
+		// not supported on SSA variables.
+		// TODO: allow if all indexes are constant.
+		if t.numElem() <= 1 {
+			return canSSA(t.elem())
+		}
+		return false
+	case types.tstruct:
+		if types.isDirectIface(t) {
+			// Note: even if t.NumFields()>MaxStruct! See issue 77534.
+			return true
+		}
+		if t.numFields() > maxStruct {
+			return false
+		}
+		for t1 in t.fields() {
+			if !canSSA(t1.Type) {
+				return false
+			}
+		}
+		// Special check for SIMD. If the composite type
+		// contains SIMD vectors we can return true
+		// if it pass the checks below.
+		if !buildcfg.experiment.simd {
+			return true
+		}
+		if t.size() <= sizeLimit {
+			return true
+		}
+		val i, f = t.registers()
+		return i+f <= maxStruct
+	default:
+		return true
+	}
+}
+
+// isGlossValue reports whether t is the struct of a Gloss enum (its last
+// field is the tag, tagged gloss:"enum") or tuple (its fields are tagged
+// gloss:"tuple").
+fn isGlossValue(t *types.Type) bool {
+	if !t.isStruct() || t.numFields() == 0 {
+		return false
+	}
+	return t.field(t.numFields()-1).note == `gloss:"enum"` || t.field(0).note == `gloss:"tuple"`
+}

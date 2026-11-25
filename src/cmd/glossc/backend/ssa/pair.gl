@@ -1,0 +1,489 @@
+// Copyright 2016 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssa
+
+import (
+	"cmd/glossc/backend/ir"
+	"cmd/glossc/backend/types"
+	"cmd/glossc/internal/obj"
+	"slices"
+)
+
+// The pair pass finds memory operations that can be paired up
+// into single 2-register memory instructions.
+fn pair(f *Func) {
+	// Only arm64 for now. This pass is fairly arch-specific.
+	switch f.config.arch {
+	case "arm64":
+	default:
+		return
+	}
+	pairLoads(f)
+	pairStores(f)
+}
+
+struct PairableLoadInfo {
+	width i64 // width of one element in the pair, in bytes
+	pair  Op
+}
+
+// All pairableLoad ops must take 2 arguments, a pointer and a memory.
+// They must also take an offset in Aux/AuxInt.
+var pairableLoads = map<Op, PairableLoadInfo>({
+	opARM64MOVDload:  (8, opARM64LDP),
+	opARM64MOVWUload: (4, opARM64LDPW),
+	opARM64MOVWload:  (4, opARM64LDPSW),
+	// TODO: conceivably we could pair a signed and unsigned load
+	// if we knew the upper bits of one of them weren't being used.
+	opARM64FMOVDload: (8, opARM64FLDPD),
+	opARM64FMOVSload: (4, opARM64FLDPS),
+})
+
+struct PairableStoreInfo {
+	width i64 // width of one element in the pair, in bytes
+	pair  Op
+}
+
+// All pairableStore keys must take 3 arguments, a pointer, a value, and a memory.
+// All pairableStore values must take 4 arguments, a pointer, 2 values, and a memory.
+// They must also take an offset in Aux/AuxInt.
+var pairableStores = map<Op, PairableStoreInfo>({
+	opARM64MOVDstore:  (8, opARM64STP),
+	opARM64MOVWstore:  (4, opARM64STPW),
+	opARM64FMOVDstore: (8, opARM64FSTPD),
+	opARM64FMOVSstore: (4, opARM64FSTPS),
+})
+
+// offsetOk returns true if a pair instruction should be used
+// for the offset Aux+off, when the data width (of the
+// unpaired instructions) is width.
+// This function is best-effort. The compiled function must
+// still work if offsetOk always returns true.
+// TODO: this is currently arm64-specific.
+fn offsetOk(aux Aux, off, width i64) bool {
+	var off_ = off
+	if true {
+		// Seems to generate slightly smaller code if we just
+		// always allow this rewrite.
+		//
+		// Without pairing, we have 2 load instructions, like:
+		//   LDR 88(R0), R1
+		//   LDR 96(R0), R2
+		// with pairing we have, best case:
+		//   LDP 88(R0), R1, R2
+		// but maybe we need an adjuster if out of range or unaligned:
+		//   ADD R0, $88, R27
+		//   LDP (R27), R1, R2
+		// Even with the adjuster, it is at least no worse.
+		//
+		// A similar situation occurs when accessing globals.
+		// Two loads from globals requires 4 instructions,
+		// two ADRP and two LDR. With pairing, we need
+		// ADRP+ADD+LDP, three instructions.
+		//
+		// With pairing, it looks like the critical path might
+		// be a little bit longer. But it should never be more
+		// instructions.
+		// TODO: see if that longer critical path causes any
+		// regressions.
+		return true
+	}
+	if aux != nil {
+		if val _, ok = aux.(*ir.Name); !ok {
+			// Offset is probably too big (globals).
+			return false
+		}
+		// We let *ir.Names pass here, as
+		// they are probably small offsets from SP.
+		// There's no guarantee that we're in range
+		// in that case though (we don't know the
+		// stack frame size yet), so the assembler
+		// might need to issue fixup instructions.
+		// Assume some small frame size.
+		if off_ >= 0 {
+			off_ += 120
+		}
+		// TODO: figure out how often this helps vs. hurts.
+	}
+	switch width {
+	case 4:
+		if off_ >= -256 && off_ <= 252 && off_%4 == 0 {
+			return true
+		}
+	case 8:
+		if off_ >= -512 && off_ <= 504 && off_%8 == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+fn pairLoads(f *Func) {
+	var loads []*Value
+
+	// Registry of aux values for sorting.
+	val auxIDs = map<Aux, int>({})
+	val auxID = fn(aux Aux) int {
+		var id, ok = auxIDs[aux]
+		if !ok {
+			id = len(auxIDs)
+			auxIDs[aux] = id
+		}
+		return id
+	}
+
+	for b in f.blocks {
+		// Find loads.
+		loads = loads[:0]
+		clear(auxIDs)
+		for v in b.values {
+			val info = pairableLoads[v.op]
+			if info.width == 0 {
+				continue // not pairable
+			}
+			if !offsetOk(v.aux, v.auxInt, info.width) {
+				continue // not advisable
+			}
+			loads = append(loads, v)
+		}
+		if len(loads) < 2 {
+			continue
+		}
+
+		// Sort to put pairable loads together.
+		slices.sortFunc(loads, fn(x, y *Value) int {
+			// First sort by op, ptr, and memory arg.
+			if x.op != y.op {
+				return int(x.op - y.op)
+			}
+			if x.args[0].ID != y.args[0].ID {
+				return int(x.args[0].ID - y.args[0].ID)
+			}
+			if x.args[1].ID != y.args[1].ID {
+				return int(x.args[1].ID - y.args[1].ID)
+			}
+			// Then sort by aux. (nil first, then by aux ID)
+			if x.aux != nil {
+				if y.aux == nil {
+					return 1
+				}
+				val a, b = auxID(x.aux), auxID(y.aux)
+				if a != b {
+					return a - b
+				}
+			} else if y.aux != nil {
+				return -1
+			}
+			// Then sort by offset, low to high.
+			return int(x.auxInt - y.auxInt)
+		})
+
+		// Look for pairable loads.
+		for var i = 0; i < len(loads)-1; i++ {
+			val x = loads[i]
+			val y = loads[i+1]
+			if x.op != y.op || x.args[0] != y.args[0] || x.args[1] != y.args[1] {
+				continue
+			}
+			if x.aux != y.aux {
+				continue
+			}
+			if x.auxInt+pairableLoads[x.op].width != y.auxInt {
+				continue
+			}
+
+			// Commit point.
+
+			// Make the 2-register load.
+			val load = b.newValue2IA(x.pos, pairableLoads[x.op].pair, types.newTuple(x.Type, y.Type), x.auxInt, x.aux, x.args[0], x.args[1])
+
+			// Modify x to be (Select0 load). Similar for y.
+			x.reset(opSelect0)
+			x.setArgs1(load)
+			y.reset(opSelect1)
+			y.setArgs1(load)
+
+			i++ // Skip y next time around the loop.
+		}
+	}
+
+	// Try to pair a load with a load from a subsequent block.
+	// Note that this is always safe to do if the memory arguments match.
+	// (But see the memory barrier case below.)
+	struct NextBlockKey {
+		op     Op
+		ptr    ID
+		mem    ID
+		auxInt i64
+		aux    any
+	}
+	val nextBlock = map<NextBlockKey, *Value>({})
+	for b in f.blocks {
+		if memoryBarrierTest(b) {
+			// TODO: Do we really need to skip write barrier test blocks?
+			//     type T struct {
+			//         a *byte
+			//         b int
+			//     }
+			//     func f(t *T) int {
+			//         r := t.b
+			//         t.a = nil
+			//         return r
+			//     }
+			// This would issue a single LDP for both the t.a and t.b fields,
+			// *before* we check the write barrier flag. (We load the t.a field
+			// to put it in the write barrier buffer.) Not sure if that is ok.
+			continue
+		}
+		// Find loads in the next block(s) that we can move to this one.
+		// TODO: could maybe look further than just one successor hop.
+		clear(nextBlock)
+		for e in b.succs {
+			if len(e.b.preds) > 1 {
+				continue
+			}
+			for v in e.b.values {
+				val info = pairableLoads[v.op]
+				if info.width == 0 {
+					continue
+				}
+				if !offsetOk(v.aux, v.auxInt, info.width) {
+					continue // not advisable
+				}
+				nextBlock[NextBlockKey(op: v.op, ptr: v.args[0].ID, mem: v.args[1].ID, auxInt: v.auxInt, aux: v.aux)] = v
+			}
+		}
+		if len(nextBlock) == 0 {
+			continue
+		}
+		// don't move too many loads. Each requires a register across a basic block boundary.
+		val maxMoved = 4
+		var nMoved = 0
+		for var i = len(b.values) - 1; i >= 0 && nMoved < maxMoved; i-- {
+			val x = b.values[i]
+			val info = pairableLoads[x.op]
+			if info.width == 0 {
+				continue
+			}
+			if !offsetOk(x.aux, x.auxInt, info.width) {
+				continue // not advisable
+			}
+			val key = NextBlockKey(op: x.op, ptr: x.args[0].ID, mem: x.args[1].ID, auxInt: x.auxInt + info.width, aux: x.aux)
+			if val y = nextBlock[key]; y != nil {
+				delete(nextBlock, key)
+
+				// Make the 2-register load.
+				val load = b.newValue2IA(x.pos, info.pair, types.newTuple(x.Type, y.Type), x.auxInt, x.aux, x.args[0], x.args[1])
+
+				// Modify x to be (Select0 load).
+				x.reset(opSelect0)
+				x.setArgs1(load)
+				// Modify y to be (Copy (Select1 load)).
+				// Note: the Select* needs to live in the load's block, not y's block.
+				y.reset(opCopy)
+				y.setArgs1(b.newValue1(y.pos, opSelect1, y.Type, load))
+				nMoved++
+				continue
+			}
+			key.auxInt = x.auxInt - info.width
+			if val y = nextBlock[key]; y != nil {
+				delete(nextBlock, key)
+
+				// Make the 2-register load.
+				val load = b.newValue2IA(x.pos, info.pair, types.newTuple(y.Type, x.Type), y.auxInt, x.aux, x.args[0], x.args[1])
+
+				// Modify x to be (Select1 load).
+				x.reset(opSelect1)
+				x.setArgs1(load)
+				// Modify y to be (Copy (Select0 load)).
+				y.reset(opCopy)
+				y.setArgs1(b.newValue1(y.pos, opSelect0, y.Type, load))
+				nMoved++
+				continue
+			}
+		}
+	}
+}
+
+fn memoryBarrierTest(b *Block) bool {
+	if b.kind != blockARM64NZW {
+		return false
+	}
+	val c = b.controls[0]
+	if c.op != opARM64MOVWUload {
+		return false
+	}
+	if val globl, ok = c.aux.(*obj.LSym); ok {
+		return globl.name == "runtime.writeBarrier"
+	}
+	return false
+}
+
+// pairStores merges store instructions.
+// It collects stores into a buffer where they can be freely reordered.
+// When encountering an instruction that cannot be added to the buffer,
+// it pairs the accumulated stores, flushes the buffer, and continues processing.
+fn pairStores(f *Func) {
+	val last = f.cache.allocBoolSlice(f.numValues())
+	defer f.cache.freeBoolSlice(last)
+
+	// memChain contains a list of stores with the same ptr/aux pair and
+	// nonoverlapping write ranges [AuxInt:AuxInt+writeSize]. All of the
+	// elements of memChain can be reordered with each other.
+	var memChain = []*Value([])
+
+	// Limit of length of memChain array.
+	// This keeps us in O(n) territory.
+	val limit = 100
+
+	// flushMemChain sorts the stores in memChain and merges them when possible.
+	// Then it flushes memChain.
+	val flushMemChain = fn() {
+		if len(memChain) < 2 {
+			memChain = memChain[:0]
+			return
+		}
+
+		// Sort in increasing AuxInt to put pairable stores together.
+		slices.sortFunc(memChain, fn(x, y *Value) int {
+			return int(x.auxInt - y.auxInt)
+		})
+
+		val lastIdx = len(memChain) - 1
+		for var i = 0; i < lastIdx; i++ {
+			val v = memChain[i]
+			val w = memChain[i+1]
+			val info = pairableStores[v.op]
+
+			val off = v.auxInt
+			val mem = v.memoryArg()
+			val aux = v.aux
+			val pos = v.pos
+			val wmem = w.memoryArg()
+
+			if w.op == v.op && w.auxInt == off+info.width {
+				// Arguments for the merged store: ptr, val1, val2, mem.
+				val args = []*Value([v.args[0], v.args[1], w.args[1], mem])
+
+				v.reset(info.pair)
+				v.addArgs(args...)
+				v.aux = aux
+				v.auxInt = off
+				v.pos = pos
+
+				// Make w just a memory copy.
+				w.reset(opCopy)
+				w.setArgs1(wmem)
+
+				// Skip merged store (w)
+				i++
+			}
+		}
+
+		memChain = memChain[:0]
+	}
+
+	// prevStore returns the previous store in the
+	// same block, or nil if there are none.
+	val prevStore = fn(v *Value) *Value {
+		if v.op == opInitMem || v.op == opPhi {
+			return nil
+		}
+		val m = v.memoryArg()
+		if m.block != v.block {
+			return nil
+		}
+		return m
+	}
+
+	// storeWidth returns the width of store,
+	// or 0 if it is not a store this pass understands.
+	val storeWidth = fn(op Op) i64 {
+		var width i64
+		switch op {
+		case opARM64MOVDstore, opARM64FMOVDstore:
+			width = 8
+		case opARM64MOVWstore, opARM64FMOVSstore:
+			width = 4
+		case opARM64MOVHstore:
+			width = 2
+		case opARM64MOVBstore:
+			width = 1
+		default:
+			width = 0
+		}
+		return width
+	}
+
+	for b in f.blocks {
+		memChain = memChain[:0]
+
+		// Find last store in block, so we can
+		// walk the stores last to first.
+		// Last to first helps ensure that the rewrites we
+		// perform do not get in the way of subsequent rewrites.
+		for v in b.values {
+			if v.Type.isMemory() {
+				last[v.ID] = true
+			}
+		}
+		for v in b.values {
+			if v.Type.isMemory() {
+				if val m = prevStore(v); m != nil {
+					last[m.ID] = false
+				}
+			}
+		}
+		var lastMem *Value
+		for v in b.values {
+			if last[v.ID] {
+				lastMem = v
+				break
+			}
+		}
+
+		// Iterate over memory stores, accumulating them in memChain for potential merging.
+		// Flush the chain when reordering is unsafe or a conflict is detected.
+		for var v = lastMem; v != nil; v = prevStore(v) {
+			val writeSize = storeWidth(v.op)
+
+			if writeSize == 0 {
+				// We can't reorder stores with calls or other instructions
+				// with writeSize == 0.
+				flushMemChain()
+				continue
+			}
+			if v.uses != 1 && len(memChain) > 0 ||
+				len(memChain) > 0 && (v.args[0] != memChain[0].args[0] || v.aux != memChain[0].aux) ||
+				len(memChain) == limit {
+				// If v has multiple uses and it is not the latest store in the chain,
+				// we cannot merge it with other store instructions.
+				// If v has a different base pointer or Aux value from the current chain,
+				// we need to flush memChain and start a new one with v.
+				// If memChain length limit is exceeded, we also need to flush the chain
+				// and start a new one with v.
+				// Only look back so far.
+				// This keeps us in O(n) territory, and it
+				// also prevents us from keeping values
+				// in registers for too long (and thus
+				// needing to spill them).
+				flushMemChain()
+			}
+
+			for w in memChain {
+				val wWriteSize = storeWidth(w.op)
+				if overlap(w.auxInt, wWriteSize, v.auxInt, writeSize) {
+					// Aliases with w's location.
+					// Flush the chain and start a new one with v.
+					flushMemChain()
+					break
+				}
+			}
+
+			memChain = append(memChain, v)
+		}
+		flushMemChain()
+	}
+}

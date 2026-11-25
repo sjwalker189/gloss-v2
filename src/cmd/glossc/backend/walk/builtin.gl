@@ -1,0 +1,989 @@
+// Copyright 2009 The Go Authors. All rights reserved.walk/bui
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package walk
+
+import (
+	"fmt"
+	"go/constant"
+	"go/token"
+	"internal/abi"
+	"strings"
+
+	"cmd/glossc/backend/base"
+	"cmd/glossc/backend/escape"
+	"cmd/glossc/backend/ir"
+	"cmd/glossc/backend/reflectdata"
+	"cmd/glossc/backend/typecheck"
+	"cmd/glossc/backend/types"
+)
+
+// Rewrite append(src, x, y, z) so that any side effects in
+// x, y, z (including runtime panics) are evaluated in
+// initialization statements before the append.
+// For normal code generation, stop there and leave the
+// rest to ssagen.
+//
+// For race detector, expand append(src, a [, b]* ) to
+//
+//	init {
+//	  s := src
+//	  const argc = len(args) - 1
+//	  newLen := s.len + argc
+//	  if uint(newLen) <= uint(s.cap) {
+//	    s = s[:newLen]
+//	  } else {
+//	    s = growslice(s.ptr, newLen, s.cap, argc, elemType)
+//	  }
+//	  s[s.len - argc] = a
+//	  s[s.len - argc + 1] = b
+//	  ...
+//	}
+//	s
+fn walkAppend(n *ir.CallExpr, init *ir.Nodes, dst ir.Node) ir.Node {
+	if !ir.sameSafeExpr(dst, n.args[0]) {
+		n.args[0] = safeExpr(n.args[0], init)
+		n.args[0] = walkExpr(n.args[0], init)
+	}
+	walkExprListSafe(n.args[1:], init)
+
+	val nsrc = n.args[0]
+
+	// walkExprListSafe will leave OINDEX (s[n]) alone if both s
+	// and n are name or literal, but those may index the slice we're
+	// modifying here. Fix explicitly.
+	// Using cheapExpr also makes sure that the evaluation
+	// of all arguments (and especially any panics) happen
+	// before we begin to modify the slice in a visible way.
+	var ls = n.args[1:]
+	for i, n in ls {
+		n = cheapExpr(n, init)
+		if !types.identical(n.Type(), nsrc.Type().elem()) {
+			n = typecheck.assignConv(n, nsrc.Type().elem(), "append")
+			n = walkExpr(n, init)
+		}
+		ls[i] = n
+	}
+
+	val argc = len(n.args) - 1
+	if argc < 1 {
+		return nsrc
+	}
+
+	// General case, with no function calls left as arguments.
+	// Leave for ssagen, except that instrumentation requires the old form.
+	if !base.flag.cfg.instrumenting || base.flag.compilingRuntime {
+		return n
+	}
+
+	var l []ir.Node
+
+	// s = slice to append to
+	val s = typecheck.tempAt(base.pos, ir.curFunc, nsrc.Type())
+	l = append(l, ir.newAssignStmt(base.pos, s, nsrc))
+
+	// num = number of things to append
+	val num = ir.newInt(base.pos, i64(argc))
+
+	// newLen := s.len + num
+	val newLen = typecheck.tempAt(base.pos, ir.curFunc, types.types[types.tint])
+	l = append(l, ir.newAssignStmt(base.pos, newLen, ir.newBinaryExpr(base.pos, ir.oadd, ir.newUnaryExpr(base.pos, ir.olen, s), num)))
+
+	// if uint(newLen) <= uint(s.cap)
+	val nif = ir.newIfStmt(base.pos, nil, nil, nil)
+	nif.cond = ir.newBinaryExpr(base.pos, ir.ole, typecheck.conv(newLen, types.types[types.tuint]), typecheck.conv(ir.newUnaryExpr(base.pos, ir.ocap, s), types.types[types.tuint]))
+	nif.likely = true
+
+	// then { s = s[:n] }
+	val slice = ir.newSliceExpr(base.pos, ir.oslice, s, nil, newLen, nil)
+	slice.setBounded(true)
+	nif.body = []ir.Node([
+		ir.newAssignStmt(base.pos, s, slice),
+	])
+
+	// else { s = growslice(s.ptr, n, s.cap, a, T) }
+	nif.Else = []ir.Node([
+		ir.newAssignStmt(base.pos, s, walkGrowslice(s, nif.ptrInit(),
+			ir.newUnaryExpr(base.pos, ir.osptr, s),
+			newLen,
+			ir.newUnaryExpr(base.pos, ir.ocap, s),
+			num)),
+	])
+
+	l = append(l, nif)
+
+	ls = n.args[1:]
+	for i, n in ls {
+		// s[s.len-argc+i] = arg
+		val ix = ir.newIndexExpr(base.pos, s, ir.newBinaryExpr(base.pos, ir.osub, newLen, ir.newInt(base.pos, i64(argc-i))))
+		ix.setBounded(true)
+		l = append(l, ir.newAssignStmt(base.pos, ix, n))
+	}
+
+	typecheck.stmts(l)
+	walkStmtList(l)
+	init.append(l...)
+	return s
+}
+
+// growslice(ptr *T, newLen, oldCap, num int, <type>) (ret []T)
+fn walkGrowslice(slice *ir.Name, init *ir.Nodes, oldPtr, newLen, oldCap, num ir.Node) *ir.CallExpr {
+	val elemtype = slice.Type().elem()
+	val fn_ = typecheck.lookupRuntime("growslice", elemtype, elemtype)
+	val elemtypeptr = reflectdata.typePtrAt(base.pos, elemtype)
+	return mkcall1(fn_, slice.Type(), init, oldPtr, newLen, oldCap, num, elemtypeptr)
+}
+
+// walkClear walks an OCLEAR node.
+fn walkClear(n *ir.UnaryExpr, init *ir.Nodes) ir.Node {
+	val x = walkExpr(n.x, init)
+	val typ = n.x.Type()
+	switch {
+	case typ.isSlice():
+		if val n = arrayClear(x.pos(), x, nil); n != nil {
+			return n
+		}
+		// If n == nil, we are clearing an array which takes zero memory, do nothing.
+		return ir.newBlockStmt(n.pos(), nil)
+	case typ.isMap():
+		return mapClear(x, reflectdata.typePtrAt(x.pos(), typ))
+	}
+	panic("unreachable")
+}
+
+// walkClose walks an OCLOSE node.
+fn walkClose(n *ir.UnaryExpr, init *ir.Nodes) ir.Node {
+	return mkcall1(chanfn("closechan", 1, n.x.Type()), nil, init, n.x)
+}
+
+// Lower copy(a, b) to a memmove call or a runtime call.
+//
+//	init {
+//	  n := len(a)
+//	  if n > len(b) { n = len(b) }
+//	  if a.ptr != b.ptr { memmove(a.ptr, b.ptr, n*sizeof(elem(a))) }
+//	}
+//	n;
+//
+// Also works if b is a string.
+fn walkCopy(n *ir.BinaryExpr, init *ir.Nodes, runtimecall bool) ir.Node {
+	if n.x.Type().elem().hasPointers() {
+		ir.curFunc.setWBPos(n.pos())
+		val fn_ = writebarrierfn("typedslicecopy", n.x.Type().elem(), n.y.Type().elem())
+		n.x = cheapExpr(n.x, init)
+		val ptrL, lenL = backingArrayPtrLen(n.x)
+		n.y = cheapExpr(n.y, init)
+		val ptrR, lenR = backingArrayPtrLen(n.y)
+		return mkcall1(fn_, n.Type(), init, reflectdata.copyElemRType(base.pos, n), ptrL, lenL, ptrR, lenR)
+	}
+
+	if runtimecall {
+		// rely on runtime to instrument:
+		//  copy(n.Left, n.Right)
+		// n.Right can be a slice or string.
+
+		n.x = cheapExpr(n.x, init)
+		val ptrL, lenL = backingArrayPtrLen(n.x)
+		n.y = cheapExpr(n.y, init)
+		val ptrR, lenR = backingArrayPtrLen(n.y)
+
+		val fn_ = typecheck.lookupRuntime("slicecopy", ptrL.Type().elem(), ptrR.Type().elem())
+
+		return mkcall1(fn_, n.Type(), init, ptrL, lenL, ptrR, lenR, ir.newInt(base.pos, n.x.Type().elem().size()))
+	}
+
+	n.x = walkExpr(n.x, init)
+	n.y = walkExpr(n.y, init)
+	val nl = typecheck.tempAt(base.pos, ir.curFunc, n.x.Type())
+	val nr = typecheck.tempAt(base.pos, ir.curFunc, n.y.Type())
+	var l []ir.Node
+	l = append(l, ir.newAssignStmt(base.pos, nl, n.x))
+	l = append(l, ir.newAssignStmt(base.pos, nr, n.y))
+
+	val nfrm = ir.newUnaryExpr(base.pos, ir.osptr, nr)
+	val nto = ir.newUnaryExpr(base.pos, ir.osptr, nl)
+
+	val nlen = typecheck.tempAt(base.pos, ir.curFunc, types.types[types.tint])
+
+	// n = len(to)
+	l = append(l, ir.newAssignStmt(base.pos, nlen, ir.newUnaryExpr(base.pos, ir.olen, nl)))
+
+	// if n > len(frm) { n = len(frm) }
+	val nif = ir.newIfStmt(base.pos, nil, nil, nil)
+
+	nif.cond = ir.newBinaryExpr(base.pos, ir.ogt, nlen, ir.newUnaryExpr(base.pos, ir.olen, nr))
+	nif.body.append(ir.newAssignStmt(base.pos, nlen, ir.newUnaryExpr(base.pos, ir.olen, nr)))
+	l = append(l, nif)
+
+	// if to.ptr != frm.ptr { memmove( ... ) }
+	val ne = ir.newIfStmt(base.pos, ir.newBinaryExpr(base.pos, ir.one, nto, nfrm), nil, nil)
+	ne.likely = true
+	l = append(l, ne)
+
+	val fn_ = typecheck.lookupRuntime("memmove", nl.Type().elem(), nl.Type().elem())
+	var nwid = ir.Node(typecheck.tempAt(base.pos, ir.curFunc, types.types[types.tuintptr]))
+	val setwid = ir.newAssignStmt(base.pos, nwid, typecheck.conv(nlen, types.types[types.tuintptr]))
+	ne.body.append(setwid)
+	nwid = ir.newBinaryExpr(base.pos, ir.omul, nwid, ir.newInt(base.pos, nl.Type().elem().size()))
+	val call = mkcall1(fn_, nil, init, nto, nfrm, nwid)
+	ne.body.append(call)
+
+	typecheck.stmts(l)
+	walkStmtList(l)
+	init.append(l...)
+	return nlen
+}
+
+// walkDelete walks an ODELETE node.
+fn walkDelete(init *ir.Nodes, n *ir.CallExpr) ir.Node {
+	init.append(ir.takeInit(n)...)
+	var map_ = n.args[0]
+	var key = n.args[1]
+	map_ = walkExpr(map_, init)
+	key = walkExpr(key, init)
+
+	val t = map_.Type()
+	val fast = mapfast(t)
+	key = mapKeyArg(fast, n, key, false)
+	return mkcall1(mapfndel(mapdelete[fast], t), nil, init, reflectdata.deleteMapRType(base.pos, n), map_, key)
+}
+
+// walkLenCap walks an OLEN or OCAP node.
+fn walkLenCap(n *ir.UnaryExpr, init *ir.Nodes) ir.Node {
+	if isRuneCount(n) {
+		// Replace len([]rune(string)) with runtime.countrunes(string).
+		return mkcall("countrunes", n.Type(), init, typecheck.conv(n.x.(*ir.ConvExpr).x, types.types[types.tstring]))
+	}
+	if isByteCount(n) {
+		val conv = n.x.(*ir.ConvExpr)
+		walkStmtList(conv.init())
+		init.append(ir.takeInit(conv)...)
+		val _, len = backingArrayPtrLen(cheapExpr(conv.x, init))
+		return len
+	}
+	if isChanLenCap(n) {
+		var name = "chanlen"
+		if n.op() == ir.ocap {
+			name = "chancap"
+		}
+		// cannot use chanfn - closechan takes any, not chan any,
+		// because it accepts both send-only and recv-only channels.
+		val fn_ = typecheck.lookupRuntime(name, n.x.Type())
+		return mkcall1(fn_, n.Type(), init, n.x)
+	}
+
+	n.x = walkExpr(n.x, init)
+
+	// replace len(*[10]int) with 10.
+	// delayed until now to preserve side effects.
+	var t = n.x.Type()
+	if t.isPtr() {
+		t = t.elem()
+	}
+	if t.isArray() {
+		// evaluate any side effects in n.X. See issue 72844.
+		appendWalkStmt(init, ir.newAssignStmt(base.pos, ir.blankNode, n.x))
+
+		val con = ir.newConstExpr(constant.makeInt64(t.numElem()), n)
+		con.setTypecheck(1)
+		return con
+	}
+	return n
+}
+
+// walkMakeChan walks an OMAKECHAN node.
+fn walkMakeChan(n *ir.MakeExpr, init *ir.Nodes) ir.Node {
+	// When size fits into int, use makechan instead of
+	// makechan64, which is faster and shorter on 32 bit platforms.
+	val size = n.len
+	var fnname = "makechan64"
+	var argtype = types.types[types.tint64]
+
+	// Type checking guarantees that TIDEAL size is positive and fits in an int.
+	// The case of size overflow when converting TUINT or TUINTPTR to TINT
+	// will be handled by the negative range checks in makechan during runtime.
+	if size.Type().isKind(types.tideal) || size.Type().size() <= types.types[types.tuint].size() {
+		fnname = "makechan"
+		argtype = types.types[types.tint]
+	}
+
+	return mkcall1(chanfn(fnname, 1, n.Type()), n.Type(), init, reflectdata.makeChanRType(base.pos, n), typecheck.conv(size, argtype))
+}
+
+// walkMakeMap walks an OMAKEMAP node.
+fn walkMakeMap(n *ir.MakeExpr, init *ir.Nodes) ir.Node {
+	val t = n.Type()
+	val mapType = reflectdata.mapType()
+	val hint = n.len
+
+	// var m *Map
+	var m ir.Node
+	if n.esc() == ir.escNone {
+		// Allocate hmap on stack.
+
+		// var mv Map
+		// m = &mv
+		m = stackTempAddr(init, mapType)
+
+		// Allocate one group pointed to by m.dirPtr on stack if hint
+		// is not larger than MapGroupSlots. In case hint is
+		// larger, runtime.makemap will allocate on the heap.
+		// Maximum key and elem size is 128 bytes, larger objects
+		// are stored with an indirection. So max bucket size is 2048+eps.
+		if !ir.isConst(hint, constant.int) ||
+			constant.compare(hint.val(), token.leq, constant.makeInt64(abi.mapGroupSlots)) {
+
+			// In case hint is larger than MapGroupSlots
+			// runtime.makemap will allocate on the heap, see
+			// #20184
+			//
+			// if hint <= abi.MapGroupSlots {
+			//     var gv group
+			//     g = &gv
+			//     g.ctrl = abi.MapCtrlEmpty
+			//     m.dirPtr = g
+			// }
+
+			val nif = ir.newIfStmt(base.pos, ir.newBinaryExpr(base.pos, ir.ole, hint, ir.newInt(base.pos, abi.mapGroupSlots)), nil, nil)
+			nif.likely = true
+
+			val groupType = reflectdata.mapGroupType(t)
+
+			// var gv group
+			// g = &gv
+			val g = stackTempAddr(&nif.body, groupType)
+
+			// Can't use ir.NewInt because bit 63 is set, which
+			// makes conversion to uint64 upset.
+			val empty = ir.newBasicLit(base.pos, types.untypedInt, constant.makeUint64(abi.mapCtrlEmpty))
+
+			// g.ctrl = abi.MapCtrlEmpty
+			val csym = groupType.field(0).sym // g.ctrl see reflectdata/map.go
+			val ca = ir.newAssignStmt(base.pos, ir.newSelectorExpr(base.pos, ir.odot, g, csym), empty)
+			nif.body.append(ca)
+
+			// m.dirPtr = g
+			val dsym = mapType.field(2).sym // m.dirPtr see reflectdata/map.go
+			val na = ir.newAssignStmt(base.pos, ir.newSelectorExpr(base.pos, ir.odot, m, dsym), typecheck.convNop(g, types.types[types.tunsafeptr]))
+			nif.body.append(na)
+			appendWalkStmt(init, nif)
+		}
+	}
+
+	if ir.isConst(hint, constant.int) && constant.compare(hint.val(), token.leq, constant.makeInt64(abi.mapGroupSlots)) {
+		// Handling make(map[any]any) and
+		// make(map[any]any, hint) where hint <= abi.MapGroupSlots
+		// specially allows for faster map initialization and
+		// improves binary size by using calls with fewer arguments.
+		// For hint <= abi.MapGroupSlots no groups will be
+		// allocated by makemap. Therefore, no groups need to be
+		// allocated in this code path.
+		if n.esc() == ir.escNone {
+			// Only need to initialize m.seed since
+			// m map has been allocated on the stack already.
+			// m.seed = uintptr(rand())
+			val rand = mkcall("rand", types.types[types.tuint64], init)
+			val seedSym = mapType.field(1).sym // m.seed see reflectdata/map.go
+			appendWalkStmt(init, ir.newAssignStmt(base.pos, ir.newSelectorExpr(base.pos, ir.odot, m, seedSym), typecheck.conv(rand, types.types[types.tuintptr])))
+			return typecheck.convNop(m, t)
+		}
+		// Call runtime.makemap_small to allocate a
+		// map on the heap and initialize the map's seed field.
+		val fn_ = typecheck.lookupRuntime("makemap_small", t.key(), t.elem())
+		return mkcall1(fn_, n.Type(), init)
+	}
+
+	if n.esc() != ir.escNone {
+		m = typecheck.nodNil()
+	}
+
+	// Map initialization with a variable or large hint is
+	// more complicated. We therefore generate a call to
+	// runtime.makemap to initialize hmap and allocate the
+	// map buckets.
+
+	// When hint fits into int, use makemap instead of
+	// makemap64, which is faster and shorter on 32 bit platforms.
+	var fnname = "makemap64"
+	var argtype = types.types[types.tint64]
+
+	// Type checking guarantees that TIDEAL hint is positive and fits in an int.
+	// See checkmake call in TMAP case of OMAKE case in OpSwitch in typecheck1 function.
+	// The case of hint overflow when converting TUINT or TUINTPTR to TINT
+	// will be handled by the negative range checks in makemap during runtime.
+	if hint.Type().isKind(types.tideal) || hint.Type().size() <= types.types[types.tuint].size() {
+		fnname = "makemap"
+		argtype = types.types[types.tint]
+	}
+
+	val fn_ = typecheck.lookupRuntime(fnname, mapType, t.key(), t.elem())
+	return mkcall1(fn_, n.Type(), init, reflectdata.makeMapRType(base.pos, n), typecheck.conv(hint, argtype), m)
+}
+
+// walkMakeSlice walks an OMAKESLICE node.
+fn walkMakeSlice(n *ir.MakeExpr, init *ir.Nodes) ir.Node {
+	var init_ = init
+	var len = n.len
+	var cap = n.cap
+	len = safeExpr(len, init_)
+	if cap != nil {
+		cap = safeExpr(cap, init_)
+	} else {
+		cap = len
+	}
+	val t = n.Type()
+	if t.elem().notInHeap() {
+		base.errorf("%v can't be allocated in Go; it is incomplete (or unallocatable)", t.elem())
+	}
+
+	var tryStack = false
+	if n.esc() == ir.escNone {
+		if val why = escape.heapAllocReason(n); why != "" {
+			base.fatalf("%v has EscNone, but %v", n, why)
+		}
+		if ir.isSmallIntConst(cap) {
+			// Constant backing array - allocate it and slice it.
+			val cap = typecheck.indexConst(cap)
+			// Note that len might not be constant. If it isn't, check for panics.
+			// cap is constrained to [0,2^31) or [0,2^63) depending on whether
+			// we're in 32-bit or 64-bit systems. So it's safe to do:
+			//
+			// if uint64(len) > cap {
+			//     if len < 0 { panicmakeslicelen() }
+			//     panicmakeslicecap()
+			// }
+			val nif = ir.newIfStmt(base.pos, ir.newBinaryExpr(base.pos, ir.ogt, typecheck.conv(len, types.types[types.tuint64]), ir.newInt(base.pos, cap)), nil, nil)
+			val niflen = ir.newIfStmt(base.pos, ir.newBinaryExpr(base.pos, ir.olt, len, ir.newInt(base.pos, 0)), nil, nil)
+			niflen.body = []ir.Node([mkcall("panicmakeslicelen", nil, init_)])
+			nif.body.append(niflen, mkcall("panicmakeslicecap", nil, init_))
+			appendWalkStmt(init_, nif)
+
+			// var arr [cap]E
+			// s = arr[:len]
+			val t = types.newArray(t.elem(), cap) // [cap]E
+			val arr = typecheck.tempAt(base.pos, ir.curFunc, t)
+			appendWalkStmt(init_, ir.newAssignStmt(base.pos, arr, nil))    // zero temp
+			val s = ir.newSliceExpr(base.pos, ir.oslice, arr, nil, len, nil) // arr[:len]
+			// The conv is necessary in case n.Type is named.
+			return walkExpr(typecheck.expr(typecheck.conv(s, n.Type())), init_)
+		}
+		// Check that this optimization is enabled in general and for this node.
+		tryStack = base.flag.n == 0 && base.variableMakeHash.matchPos(n.pos(), nil)
+	}
+
+	// The final result is assigned to this variable.
+	val slice = typecheck.tempAt(base.pos, ir.curFunc, n.Type()) // []E result (possibly named)
+
+	if tryStack {
+		// K := maxStackSize/sizeof(E)
+		// if cap <= K {
+		//     var arr [K]E
+		//     slice = arr[:len:cap]
+		// } else {
+		//     slice = makeslice(elemType, len, cap)
+		// }
+		val maxStackSize = i64(base.debug.variableMakeThreshold)
+		val K = maxStackSize / t.elem().size() // rounds down
+		if K > 0 {                          // skip if elem size is too big.
+			val nif = ir.newIfStmt(base.pos, ir.newBinaryExpr(base.pos, ir.ole, typecheck.conv(cap, types.types[types.tuint64]), ir.newInt(base.pos, K)), nil, nil)
+
+			// cap is in bounds after the K check, but len might not be.
+			// (Note that the slicing below would generate a panic for
+			// the same bad cases, but we want makeslice panics, not
+			// regular slicing panics.)
+			val lenCap = ir.newIfStmt(base.pos, ir.newBinaryExpr(base.pos, ir.ogt, typecheck.conv(len, types.types[types.tuint64]), typecheck.conv(cap, types.types[types.tuint64])), nil, nil)
+			val lenZero = ir.newIfStmt(base.pos, ir.newBinaryExpr(base.pos, ir.olt, len, ir.newInt(base.pos, 0)), nil, nil)
+			lenZero.body.append(mkcall("panicmakeslicelen", nil, &lenZero.body))
+			lenCap.body.append(lenZero)
+			lenCap.body.append(mkcall("panicmakeslicecap", nil, &lenCap.body))
+			nif.body.append(lenCap)
+
+			var t = types.newArray(t.elem(), K) // [K]E
+			// Wrap in a struct containing a [0]uintptr field to force
+			// pointer alignment. Some user code expects higher alignment
+			// than what is guaranteed by the element type, because that's
+			// the behavior they observed of mallocgc, and then relied upon.
+			// See issue 73199.
+			val field = typecheck.lookup("arr")
+			t = types.newStruct([]*types.Field([
+				&types.Field(sym: types.blankSym, Type: types.newArray(types.types[types.tuintptr], 0)),
+				&types.Field(sym: field, Type: t),
+			]))
+			t.setNoalg(true)
+			val store = typecheck.tempAt(base.pos, ir.curFunc, t)            // var store struct{_ uintptr[0]; arr [K]E}
+			nif.body.append(ir.newAssignStmt(base.pos, store, nil))       // store = {} (zero it)
+			val arr = ir.newSelectorExpr(base.pos, ir.odot, store, field)    // arr = store.arr
+			val s = ir.newSliceExpr(base.pos, ir.oslice, arr, nil, len, cap) // store.arr[:len:cap]
+			nif.body.append(ir.newAssignStmt(base.pos, slice, s))         // slice = store.arr[:len:cap]
+
+			appendWalkStmt(init_, typecheck.stmt(nif))
+
+			// Put makeslice call below in the else branch.
+			init_ = &nif.Else
+		}
+	}
+
+	// Set up a call to makeslice.
+	// When len and cap can fit into int, use makeslice instead of
+	// makeslice64, which is faster and shorter on 32 bit platforms.
+	var fnname = "makeslice64"
+	var argtype = types.types[types.tint64]
+
+	// Type checking guarantees that TIDEAL len/cap are positive and fit in an int.
+	// The case of len or cap overflow when converting TUINT or TUINTPTR to TINT
+	// will be handled by the negative range checks in makeslice during runtime.
+	if (len.Type().isKind(types.tideal) || len.Type().size() <= types.types[types.tuint].size()) &&
+		(cap.Type().isKind(types.tideal) || cap.Type().size() <= types.types[types.tuint].size()) {
+		fnname = "makeslice"
+		argtype = types.types[types.tint]
+	}
+	val fn_ = typecheck.lookupRuntime(fnname)
+	val ptr = mkcall1(fn_, types.types[types.tunsafeptr], init_, reflectdata.makeSliceElemRType(base.pos, n), typecheck.conv(len, argtype), typecheck.conv(cap, argtype))
+	ptr.markNonNil()
+	len = typecheck.conv(len, types.types[types.tint])
+	cap = typecheck.conv(cap, types.types[types.tint])
+	val s = ir.newSliceHeaderExpr(base.pos, t, ptr, len, cap)
+	appendWalkStmt(init_, ir.newAssignStmt(base.pos, slice, s))
+
+	return slice
+}
+
+// walkMakeSliceCopy walks an OMAKESLICECOPY node.
+fn walkMakeSliceCopy(n *ir.MakeExpr, init *ir.Nodes) ir.Node {
+	if n.esc() == ir.escNone {
+		base.fatalf("OMAKESLICECOPY with EscNone: %v", n)
+	}
+
+	val t = n.Type()
+	if t.elem().notInHeap() {
+		base.errorf("%v can't be allocated in Go; it is incomplete (or unallocatable)", t.elem())
+	}
+
+	val length = typecheck.conv(n.len, types.types[types.tint])
+	val copylen = ir.newUnaryExpr(base.pos, ir.olen, n.cap)
+	val copyptr = ir.newUnaryExpr(base.pos, ir.osptr, n.cap)
+
+	if !t.elem().hasPointers() && n.bounded() {
+		// When len(to)==len(from) and elements have no pointers:
+		// replace make+copy with runtime.mallocgc+runtime.memmove.
+
+		// We do not check for overflow of len(to)*elem.Width here
+		// since len(from) is an existing checked slice capacity
+		// with same elem.Width for the from slice.
+		val size = ir.newBinaryExpr(base.pos, ir.omul, typecheck.conv(length, types.types[types.tuintptr]), typecheck.conv(ir.newInt(base.pos, t.elem().size()), types.types[types.tuintptr]))
+
+		// instantiate mallocgc(size uintptr, typ *byte, needszero bool) unsafe.Pointer
+		var fn_ = typecheck.lookupRuntime("mallocgc")
+		val ptr = mkcall1(fn_, types.types[types.tunsafeptr], init, size, typecheck.nodNil(), ir.newBool(base.pos, false))
+		ptr.markNonNil()
+		val sh = ir.newSliceHeaderExpr(base.pos, t, ptr, length, length)
+
+		val s = typecheck.tempAt(base.pos, ir.curFunc, t)
+		var r = typecheck.stmt(ir.newAssignStmt(base.pos, s, sh))
+		r = walkExpr(r, init)
+		init.append(r)
+
+		// instantiate memmove(to *any, frm *any, size uintptr)
+		fn_ = typecheck.lookupRuntime("memmove", t.elem(), t.elem())
+		val ncopy = mkcall1(fn_, nil, init, ir.newUnaryExpr(base.pos, ir.osptr, s), copyptr, size)
+		init.append(walkExpr(typecheck.stmt(ncopy), init))
+
+		return s
+	}
+	// Replace make+copy with runtime.makeslicecopy.
+	// instantiate makeslicecopy(typ *byte, tolen int, fromlen int, from unsafe.Pointer) unsafe.Pointer
+	val fn_ = typecheck.lookupRuntime("makeslicecopy")
+	val ptr = mkcall1(fn_, types.types[types.tunsafeptr], init, reflectdata.makeSliceElemRType(base.pos, n), length, copylen, typecheck.conv(copyptr, types.types[types.tunsafeptr]))
+	ptr.markNonNil()
+	val sh = ir.newSliceHeaderExpr(base.pos, t, ptr, length, length)
+	return walkExpr(typecheck.expr(sh), init)
+}
+
+// walkNew walks an ONEW node.
+fn walkNew(n *ir.UnaryExpr, init *ir.Nodes) ir.Node {
+	val t = n.Type().elem()
+	if t.notInHeap() {
+		base.errorf("%v can't be allocated in Go; it is incomplete (or unallocatable)", n.Type().elem())
+	}
+	if n.esc() == ir.escNone {
+		if t.size() > ir.maxImplicitStackVarSize {
+			base.fatalf("large ONEW with EscNone: %v", n)
+		}
+		return stackTempAddr(init, t)
+	}
+	types.calcSize(t)
+	n.markNonNil()
+	return n
+}
+
+fn walkMinMax(n *ir.CallExpr, init *ir.Nodes) ir.Node {
+	init.append(ir.takeInit(n)...)
+	walkExprList(n.args, init)
+	return n
+}
+
+// generate code for print.
+fn walkPrint(nn *ir.CallExpr, init *ir.Nodes) ir.Node {
+	// Hoist all the argument evaluation up before the lock.
+	walkExprListCheap(nn.args, init)
+
+	// For println, add " " between elements and "\n" at the end.
+	if nn.op() == ir.oprintln {
+		val s = nn.args
+		var t = make([]ir.Node, 0, len(s)*2)
+		for i, n in s {
+			if i != 0 {
+				t = append(t, ir.newString(base.pos, " "))
+			}
+			t = append(t, n)
+		}
+		t = append(t, ir.newString(base.pos, "\n"))
+		nn.args = t
+	}
+
+	// Collapse runs of constant strings.
+	val s = nn.args
+	var t = make([]ir.Node, 0, len(s))
+	for var i = 0; i < len(s); {
+		var strs []string
+		for i < len(s) && ir.isConst(s[i], constant.string) {
+			strs = append(strs, ir.stringVal(s[i]))
+			i++
+		}
+		if len(strs) > 0 {
+			t = append(t, ir.newString(base.pos, strings.join(strs, "")))
+		}
+		if i < len(s) {
+			t = append(t, s[i])
+			i++
+		}
+	}
+	nn.args = t
+
+	var calls = []ir.Node([mkcall("printlock", nil, init)])
+	for i, n in nn.args {
+		if n.op() == ir.oliteral {
+			if n.Type() == types.untypedRune {
+				n = typecheck.defaultLit(n, types.runeType)
+			}
+
+			switch n.val().kind() {
+			case constant.int:
+				n = typecheck.defaultLit(n, types.types[types.tint64])
+
+			case constant.float:
+				n = typecheck.defaultLit(n, types.types[types.tfloat64])
+			}
+		}
+
+		if n.op() != ir.oliteral && n.Type() != nil && n.Type().kind() == types.tideal {
+			n = typecheck.defaultLit(n, types.types[types.tint64])
+		}
+		n = typecheck.defaultLit(n, nil)
+		nn.args[i] = n
+		if n.Type() == nil || n.Type().kind() == types.tforw {
+			continue
+		}
+
+		var on *ir.Name
+		switch n.Type().kind() {
+		case types.tinter:
+			if n.Type().isEmptyInterface() {
+				on = typecheck.lookupRuntime("printeface", n.Type())
+			} else {
+				on = typecheck.lookupRuntime("printiface", n.Type())
+			}
+		case types.tptr:
+			if n.Type().elem().notInHeap() {
+				on = typecheck.lookupRuntime("printuintptr")
+				n = ir.newConvExpr(base.pos, ir.oconv, nil, n)
+				n.setType(types.types[types.tunsafeptr])
+				n = ir.newConvExpr(base.pos, ir.oconv, nil, n)
+				n.setType(types.types[types.tuintptr])
+				break
+			}
+			{
+on = typecheck.lookupRuntime("printpointer", n.Type())
+}
+		case types.tchan, types.tmap, types.tfunc, types.tunsafeptr:
+			on = typecheck.lookupRuntime("printpointer", n.Type())
+		case types.tslice:
+			on = typecheck.lookupRuntime("printslice", n.Type())
+		case types.tuint, types.tuint8, types.tuint16, types.tuint32, types.tuint64, types.tuintptr:
+			if types.runtimeSymName(n.Type().sym()) == "hex" {
+				on = typecheck.lookupRuntime("printhex")
+			} else {
+				on = typecheck.lookupRuntime("printuint")
+			}
+		case types.tint, types.tint8, types.tint16, types.tint32, types.tint64:
+			on = typecheck.lookupRuntime("printint")
+		case types.tfloat32:
+			on = typecheck.lookupRuntime("printfloat32")
+		case types.tfloat64:
+			on = typecheck.lookupRuntime("printfloat64")
+		case types.tcomplex64:
+			on = typecheck.lookupRuntime("printcomplex64")
+		case types.tcomplex128:
+			on = typecheck.lookupRuntime("printcomplex128")
+		case types.tbool:
+			on = typecheck.lookupRuntime("printbool")
+		case types.tstring:
+			var cs = ""
+			if ir.isConst(n, constant.string) {
+				cs = ir.stringVal(n)
+			}
+			// Print values of the named type `quoted` using printquoted.
+			if types.runtimeSymName(n.Type().sym()) == "quoted" {
+				on = typecheck.lookupRuntime("printquoted")
+			} else {
+				switch cs {
+				case " ":
+					on = typecheck.lookupRuntime("printsp")
+				case "\n":
+					on = typecheck.lookupRuntime("printnl")
+				default:
+					on = typecheck.lookupRuntime("printstring")
+				}
+			}
+		default:
+			badtype(nn.op(), n.Type(), nil)
+			continue
+		}
+
+		val r = ir.newCallExpr(base.pos, ir.ocall, on, nil)
+		if val params = on.Type().params(); len(params) > 0 {
+			val t = params[0].Type
+			n = typecheck.conv(n, t)
+			r.args.append(n)
+		}
+		calls = append(calls, r)
+	}
+
+	calls = append(calls, mkcall("printunlock", nil, init))
+
+	typecheck.stmts(calls)
+	walkExprList(calls, init)
+
+	val r = ir.newBlockStmt(base.pos, nil)
+	r.list = calls
+	return walkStmt(typecheck.stmt(r))
+}
+
+// walkRecover walks an ORECOVER node.
+fn walkRecover(nn *ir.CallExpr, init *ir.Nodes) ir.Node {
+	return mkcall("gorecover", nn.Type(), init)
+}
+
+// walkUnsafeData walks an OUNSAFESLICEDATA or OUNSAFESTRINGDATA expression.
+fn walkUnsafeData(n *ir.UnaryExpr, init *ir.Nodes) ir.Node {
+	val slice = walkExpr(n.x, init)
+	val res = typecheck.expr(ir.newUnaryExpr(n.pos(), ir.osptr, slice))
+	res.setType(n.Type())
+	return walkExpr(res, init)
+}
+
+fn walkUnsafeSlice(n *ir.BinaryExpr, init *ir.Nodes) ir.Node {
+	val ptr = safeExpr(n.x, init)
+	val len = safeExpr(n.y, init)
+	val sliceType = n.Type()
+
+	var lenType = types.types[types.tint64]
+	val unsafePtr = typecheck.conv(ptr, types.types[types.tunsafeptr])
+
+	// If checkptr enabled, call runtime.unsafeslicecheckptr to check ptr and len.
+	// for simplicity, unsafeslicecheckptr always uses int64.
+	// Type checking guarantees that TIDEAL len/cap are positive and fit in an int.
+	// The case of len or cap overflow when converting TUINT or TUINTPTR to TINT
+	// will be handled by the negative range checks in unsafeslice during runtime.
+	if ir.shouldCheckPtr(ir.curFunc, 1) {
+		val fnname = "unsafeslicecheckptr"
+		val fn_ = typecheck.lookupRuntime(fnname)
+		init.append(mkcall1(fn_, nil, init, reflectdata.unsafeSliceElemRType(base.pos, n), unsafePtr, typecheck.conv(len, lenType)))
+	} else {
+		// Otherwise, open code unsafe.Slice to prevent runtime call overhead.
+		// Keep this code in sync with runtime.unsafeslice{,64}
+		if len.Type().isKind(types.tideal) || len.Type().size() <= types.types[types.tuint].size() {
+			lenType = types.types[types.tint]
+		} else {
+			// len64 := int64(len)
+			// if int64(int(len64)) != len64 {
+			//     panicunsafeslicelen()
+			// }
+			val len64 = typecheck.conv(len, lenType)
+			val nif = ir.newIfStmt(base.pos, nil, nil, nil)
+			nif.cond = ir.newBinaryExpr(base.pos, ir.one, typecheck.conv(typecheck.conv(len64, types.types[types.tint]), lenType), len64)
+			nif.body.append(mkcall("panicunsafeslicelen", nil, &nif.body))
+			appendWalkStmt(init, nif)
+		}
+
+		// if len < 0 { panicunsafeslicelen() }
+		var nif = ir.newIfStmt(base.pos, nil, nil, nil)
+		nif.cond = ir.newBinaryExpr(base.pos, ir.olt, typecheck.conv(len, lenType), ir.newInt(base.pos, 0))
+		nif.body.append(mkcall("panicunsafeslicelen", nil, &nif.body))
+		appendWalkStmt(init, nif)
+
+		if sliceType.elem().size() == 0 {
+			// if ptr == nil && len > 0  {
+			//      panicunsafesliceptrnil()
+			// }
+			val nifPtr = ir.newIfStmt(base.pos, nil, nil, nil)
+			val isNil = ir.newBinaryExpr(base.pos, ir.oeq, unsafePtr, typecheck.nodNil())
+			val gtZero = ir.newBinaryExpr(base.pos, ir.ogt, typecheck.conv(len, lenType), ir.newInt(base.pos, 0))
+			nifPtr.cond =
+				ir.newLogicalExpr(base.pos, ir.oandand, isNil, gtZero)
+			nifPtr.body.append(mkcall("panicunsafeslicenilptr", nil, &nifPtr.body))
+			appendWalkStmt(init, nifPtr)
+
+			val h = ir.newSliceHeaderExpr(n.pos(), sliceType,
+				typecheck.conv(ptr, types.types[types.tunsafeptr]),
+				typecheck.conv(len, types.types[types.tint]),
+				typecheck.conv(len, types.types[types.tint]))
+			return walkExpr(typecheck.expr(h), init)
+		}
+
+		// mem, overflow := math.mulUintptr(et.size, len)
+		val mem = typecheck.tempAt(base.pos, ir.curFunc, types.types[types.tuintptr])
+		val overflow = typecheck.tempAt(base.pos, ir.curFunc, types.types[types.tbool])
+
+		val decl = types.newSignature(nil,
+			[]*types.Field([
+				types.newField(base.pos, nil, types.types[types.tuintptr]),
+				types.newField(base.pos, nil, types.types[types.tuintptr]),
+			]),
+			[]*types.Field([
+				types.newField(base.pos, nil, types.types[types.tuintptr]),
+				types.newField(base.pos, nil, types.types[types.tbool]),
+			]))
+
+		val fn_ = ir.newFunc(n.pos(), n.pos(), math_MulUintptr, decl)
+
+		val call = mkcall1(fn_.nname, fn_.Type().resultsTuple(), init, ir.newInt(base.pos, sliceType.elem().size()), typecheck.conv(typecheck.conv(len, lenType), types.types[types.tuintptr]))
+		appendWalkStmt(init, ir.newAssignListStmt(base.pos, ir.oas2, []ir.Node([mem, overflow]), []ir.Node([call])))
+
+		// if overflow || mem > -uintptr(ptr) {
+		//     if ptr == nil {
+		//         panicunsafesliceptrnil()
+		//     }
+		//     panicunsafeslicelen()
+		// }
+		nif = ir.newIfStmt(base.pos, nil, nil, nil)
+		val memCond = ir.newBinaryExpr(base.pos, ir.ogt, mem, ir.newUnaryExpr(base.pos, ir.oneg, typecheck.conv(unsafePtr, types.types[types.tuintptr])))
+		nif.cond = ir.newLogicalExpr(base.pos, ir.ooror, overflow, memCond)
+		val nifPtr = ir.newIfStmt(base.pos, nil, nil, nil)
+		nifPtr.cond = ir.newBinaryExpr(base.pos, ir.oeq, unsafePtr, typecheck.nodNil())
+		nifPtr.body.append(mkcall("panicunsafeslicenilptr", nil, &nifPtr.body))
+		nif.body.append(nifPtr, mkcall("panicunsafeslicelen", nil, &nif.body))
+		appendWalkStmt(init, nif)
+	}
+
+	val h = ir.newSliceHeaderExpr(n.pos(), sliceType,
+		typecheck.conv(ptr, types.types[types.tunsafeptr]),
+		typecheck.conv(len, types.types[types.tint]),
+		typecheck.conv(len, types.types[types.tint]))
+	return walkExpr(typecheck.expr(h), init)
+}
+
+var math_MulUintptr = &types.Sym(pkg: types.newPkg("internal/runtime/math", "math"), name: "MulUintptr")
+
+fn walkUnsafeString(n *ir.BinaryExpr, init *ir.Nodes) ir.Node {
+	val ptr = safeExpr(n.x, init)
+	val len = safeExpr(n.y, init)
+
+	var lenType = types.types[types.tint64]
+	val unsafePtr = typecheck.conv(ptr, types.types[types.tunsafeptr])
+
+	// If checkptr enabled, call runtime.unsafestringcheckptr to check ptr and len.
+	// for simplicity, unsafestringcheckptr always uses int64.
+	// Type checking guarantees that TIDEAL len are positive and fit in an int.
+	if ir.shouldCheckPtr(ir.curFunc, 1) {
+		val fnname = "unsafestringcheckptr"
+		val fn_ = typecheck.lookupRuntime(fnname)
+		init.append(mkcall1(fn_, nil, init, unsafePtr, typecheck.conv(len, lenType)))
+	} else {
+		// Otherwise, open code unsafe.String to prevent runtime call overhead.
+		// Keep this code in sync with runtime.unsafestring{,64}
+		if len.Type().isKind(types.tideal) || len.Type().size() <= types.types[types.tuint].size() {
+			lenType = types.types[types.tint]
+		} else {
+			// len64 := int64(len)
+			// if int64(int(len64)) != len64 {
+			//     panicunsafestringlen()
+			// }
+			val len64 = typecheck.conv(len, lenType)
+			val nif = ir.newIfStmt(base.pos, nil, nil, nil)
+			nif.cond = ir.newBinaryExpr(base.pos, ir.one, typecheck.conv(typecheck.conv(len64, types.types[types.tint]), lenType), len64)
+			nif.body.append(mkcall("panicunsafestringlen", nil, &nif.body))
+			appendWalkStmt(init, nif)
+		}
+
+		// if len < 0 { panicunsafestringlen() }
+		val nif = ir.newIfStmt(base.pos, nil, nil, nil)
+		nif.cond = ir.newBinaryExpr(base.pos, ir.olt, typecheck.conv(len, lenType), ir.newInt(base.pos, 0))
+		nif.body.append(mkcall("panicunsafestringlen", nil, &nif.body))
+		appendWalkStmt(init, nif)
+
+		// if uintpr(len) > -uintptr(ptr) {
+		//    if ptr == nil {
+		//       panicunsafestringnilptr()
+		//    }
+		//    panicunsafeslicelen()
+		// }
+		val nifLen = ir.newIfStmt(base.pos, nil, nil, nil)
+		nifLen.cond = ir.newBinaryExpr(base.pos, ir.ogt, typecheck.conv(len, types.types[types.tuintptr]), ir.newUnaryExpr(base.pos, ir.oneg, typecheck.conv(unsafePtr, types.types[types.tuintptr])))
+		val nifPtr = ir.newIfStmt(base.pos, nil, nil, nil)
+		nifPtr.cond = ir.newBinaryExpr(base.pos, ir.oeq, unsafePtr, typecheck.nodNil())
+		nifPtr.body.append(mkcall("panicunsafestringnilptr", nil, &nifPtr.body))
+		nifLen.body.append(nifPtr, mkcall("panicunsafestringlen", nil, &nifLen.body))
+		appendWalkStmt(init, nifLen)
+	}
+	val h = ir.newStringHeaderExpr(n.pos(),
+		typecheck.conv(ptr, types.types[types.tunsafeptr]),
+		typecheck.conv(len, types.types[types.tint]),
+	)
+	return walkExpr(typecheck.expr(h), init)
+}
+
+fn badtype(op ir.Op, tl, tr *types.Type) {
+	var s string
+	if tl != nil {
+		s += fmt.sprintf("\n\t%v", tl)
+	}
+	if tr != nil {
+		s += fmt.sprintf("\n\t%v", tr)
+	}
+
+	// common mistake: *struct and *interface.
+	if tl != nil && tr != nil && tl.isPtr() && tr.isPtr() {
+		if tl.elem().isStruct() && tr.elem().isInterface() {
+			s += "\n\t(*struct vs *interface)"
+		} else if tl.elem().isInterface() && tr.elem().isStruct() {
+			s += "\n\t(*interface vs *struct)"
+		}
+	}
+
+	base.errorf("illegal types for operand: %v%s", op, s)
+}
+
+fn writebarrierfn(name string, l *types.Type, r *types.Type) ir.Node {
+	return typecheck.lookupRuntime(name, l, r)
+}
+
+// isRuneCount reports whether n is of the form len([]rune(string)).
+// These are optimized into a call to runtime.countrunes.
+fn isRuneCount(n ir.Node) bool {
+	return base.flag.n == 0 && !base.flag.cfg.instrumenting && n.op() == ir.olen && n.(*ir.UnaryExpr).x.op() == ir.ostr2RUNES
+}
+
+// isByteCount reports whether n is of the form len(string([]byte)).
+fn isByteCount(n ir.Node) bool {
+	return base.flag.n == 0 && !base.flag.cfg.instrumenting && n.op() == ir.olen &&
+		(n.(*ir.UnaryExpr).x.op() == ir.obytes2STR || n.(*ir.UnaryExpr).x.op() == ir.obytes2STRTMP)
+}
+
+// isChanLenCap reports whether n is of the form len(c) or cap(c) for a channel c.
+// Note that this does not check for -n or instrumenting because this
+// is a correctness rewrite, not an optimization.
+fn isChanLenCap(n ir.Node) bool {
+	return (n.op() == ir.olen || n.op() == ir.ocap) && n.(*ir.UnaryExpr).x.Type().isChan()
+}

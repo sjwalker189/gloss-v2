@@ -266,7 +266,7 @@ translates a Go package to a first draft (in the earlier syntax:
   an unused import, import a standard package for an undefined name, and
   organize imports. Columns are UTF-16, as the protocol has them. A panic
   in the checker is reported as a diagnostic, not a crash.
-  `GLOSS_FUZZ=N gloss test -run TestFuzzLSP ./cmd/glossc/goport/glosstoolmain` fuzzes it.
+  `GLOSS_FUZZ=N gloss test -run TestFuzzLSP ./cmd/glossc/backend/glosstoolmain` fuzzes it.
 - `fmt` prints Gloss values as Gloss writes them: `Shape.Rect(w: 2, h: 3)`,
   `(1, "a")` as `(1, a)`, a union as the value it holds, `void()`, and
   `Ok()` for `Ok(void())`; `%#v` keeps Go's form. `%T` writes type names
@@ -417,11 +417,11 @@ cd doc/byexample && gloss run ./gen      # every Gloss by Example program
 | What | Where |
 |---|---|
 | The toolchain's commands | `src/cmd/glossc` (glossc), `glossasm`, `glosslink`, `glosstool`, `gloss` |
-| Parser (`GlossMode`, new nodes, keyword declarations, `extend`) | `src/cmd/glossc/goport/syntax` |
-| Type checking | `src/cmd/glossc/goport/types2` (`gloss*.gl`) |
-| Lowering to IR, middle and back end | `src/cmd/glossc/goport/{noder,ssa,ssagen,...}` |
-| Build command | `src/cmd/glossc/goport/gocmd`, `gomain` |
-| Formatter and language server | `src/cmd/glossc/goport/glosstoolmain`; `gloss fmt`, `gloss lsp` |
+| Parser (`GlossMode`, new nodes, keyword declarations, `extend`) | `src/cmd/glossc/backend/syntax` |
+| Type checking | `src/cmd/glossc/backend/types2` (`gloss*.gl`) |
+| Lowering to IR, middle and back end | `src/cmd/glossc/backend/{noder,ssa,ssagen,...}` |
+| Build command | `src/cmd/glossc/backend/gocmd`, `gomain` |
+| Formatter and language server | `src/cmd/glossc/backend/glosstoolmain`; `gloss fmt`, `gloss lsp` |
 | glossc's own front end (replacing the translated one) | `src/cmd/glossc/{syntax,cst,ast}` |
 | Prelude (`Option`, `Result`, collections, `Seq`, `Context`) | `src/gloss/core` |
 | Standard library | `src/gloss/std`, and `src/gloss/sys` below it |

@@ -1,0 +1,345 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// This file implements type checking of Gloss-only constructs:
+// expected types, arrow functions, inferred and spread composite
+// literals, overload sets, and casts.
+
+package types2
+
+import (
+	"cmd/glossc/backend/syntax"
+	"strings"
+)
+
+// ----------------------------------------------------------------------------
+// Expected types
+
+// needsExpectedType reports whether e is a Gloss expression that can only
+// be type-checked well once the type expected by its context is known.
+// Such call arguments are checked after the callee's parameter types are
+// known (see checkDeferredArgs).
+fn needsExpectedType(e syntax.Expr) bool {
+	switch val e = syntax.unparen(e); typeof(e) {
+	case *syntax.ImplicitSelector:
+		return true
+	case *syntax.CallExpr:
+		val _, ok = e.fun.(*syntax.ImplicitSelector)
+		return ok
+	case *syntax.CompositeLit:
+		if val _, ok = e.Type.(*syntax.ImplicitSelector); ok {
+			return true
+		}
+		return e.Type == nil
+	case *syntax.FuncLit:
+		return e.arrow
+	case *syntax.AutoCastExpr, *syntax.TupleExpr:
+		return true
+	}
+	return false
+}
+
+// selfTypedLit reports whether e is a list or map literal whose type can be
+// inferred from its elements.
+fn selfTypedLit(check *Checker, e syntax.Expr) bool {
+	val lit, ok = syntax.unparen(e).(*syntax.CompositeLit)
+	if ok && lit.Type == nil && lit.form == syntax.objLit && mapShaped(lit) {
+		return !check.needsExpected(lit.elemList[0].(*syntax.KeyValueExpr).key)
+	}
+	if !ok || lit.Type != nil || lit.form != syntax.listLit && lit.form != syntax.mapLit {
+		return false
+	}
+	for el in lit.elemList {
+		if val kv, ok = el.(*syntax.KeyValueExpr); ok {
+			if !check.needsExpected(kv.key) && !check.needsExpected(kv.value) {
+				return true
+			}
+		} else if !check.needsExpected(el) {
+			return true
+		}
+	}
+	return false
+}
+
+// ----------------------------------------------------------------------------
+// Arrow functions
+
+// arrowExprToStmt turns the body "return expr" of the expression-bodied
+// arrow function e into the expression statement "expr".
+fn arrowExprToStmt(e *syntax.FuncLit) {
+	val ret, ok = e.body.list[0].(*syntax.ReturnStmt)
+	if !ok {
+		return
+	}
+	val s = &syntax.ExprStmt()
+	s.setPos(ret.pos())
+	s.x = ret.results
+	e.body.list[0] = s
+}
+
+// ----------------------------------------------------------------------------
+// Struct literals with spread elements
+
+// A SpreadField describes how one field of a Gloss struct literal with
+// spread elements is initialized.
+pub struct SpreadField {
+	pub index  int  // index of the field in the struct type
+	pub elem   int  // index of the element of the composite literal providing the value
+	pub source *Var // for a spread element: the field of the spread source providing the value
+}
+
+// hasSpread reports whether the composite literal e has spread elements.
+fn hasSpread(e *syntax.CompositeLit) bool {
+	for el in e.elemList {
+		if val _, ok = el.(*syntax.SpreadExpr); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// isZeroSize reports whether values of type t have size zero, so that
+// the zero value is the only one. A type that mentions a type parameter
+// has no known size.
+fn isZeroSize(check *Checker, t Type) bool {
+	return !mentionsTypeParam(t, 0) && check.conf.sizeof(t) == 0
+}
+
+fn mentionsTypeParam(t Type, depth int) bool {
+	if depth > 16 {
+		return true // be conservative with deep or recursive types
+	}
+	switch val t = unalias(t); typeof(t) {
+	case *TypeParam:
+		return true
+	case *Named:
+		for i in t.typeArgs().len() {
+			if mentionsTypeParam(t.typeArgs().at(i), depth+1) {
+				return true
+			}
+		}
+		return mentionsTypeParam(t.underlying(), depth+1)
+	case *Pointer:
+		return mentionsTypeParam(t.base, depth+1)
+	case *Slice:
+		return mentionsTypeParam(t.elem_, depth+1)
+	case *Array:
+		return mentionsTypeParam(t.elem_, depth+1)
+	case *Map:
+		return mentionsTypeParam(t.key_, depth+1) || mentionsTypeParam(t.elem_, depth+1)
+	case *Chan:
+		return mentionsTypeParam(t.elem_, depth+1)
+	case *Struct:
+		for f in t.fields {
+			if mentionsTypeParam(f.typ, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// structFieldIndex returns the index of the field of s with the given
+// name (as seen from package pkg), or -1.
+fn structFieldIndex(s *Struct, pkg *Package, name string) int {
+	for i, f in s.fields {
+		if f.sameId(pkg, name, false) {
+			return i
+		}
+	}
+	for c in glossGoNames(name) {
+		// the field name of a pub type, declared capitalized, or of a Go
+		// type
+		if val i = structFieldIndex(s, pkg, c); i >= 0 {
+			return i
+		}
+	}
+	return -1
+}
+
+// ----------------------------------------------------------------------------
+// Overload sets
+
+// An OverloadSet is a Gloss explicit overload set: a named group of
+// functions. A call of an overload set calls the function of the group
+// whose parameters match the arguments of the call.
+pub struct OverloadSet {
+	ObjectImpl
+	decl  *syntax.OverloadDecl // nil for imported overload sets
+	funcs_ []*Func              // nil until resolved
+	lazy  fn() []*Func       // for imported overload sets
+
+	// Funcs returns the functions of the overload set.
+	pub mut fn funcs() []*Func {
+		if self.funcs_ == nil && self.lazy != nil {
+			self.funcs_ = self.lazy()
+			self.lazy = nil
+		}
+		return self.funcs_
+	}
+}
+
+// NewOverloadSet returns a new overload set with the given functions.
+pub fn newOverloadSet(pos syntax.Pos, pkg *Package, name string, funcs []*Func) *OverloadSet {
+	return &OverloadSet(ObjectImpl: ObjectImpl(nil, pos, pkg, name, nil, 0, nopos), funcs_: funcs)
+}
+
+// NewOverloadSetLazy returns a new overload set whose functions are
+// computed by resolve when they are first needed.
+pub fn newOverloadSetLazy(pos syntax.Pos, pkg *Package, name string, resolve fn() []*Func) *OverloadSet {
+	return &OverloadSet(ObjectImpl: ObjectImpl(nil, pos, pkg, name, nil, 0, nopos), lazy: resolve)
+}
+
+// ----------------------------------------------------------------------------
+// Casts
+
+// hasPointers reports whether values of type t contain pointers.
+fn hasPointers(t Type) bool {
+	switch val u = t.underlying(); typeof(u) {
+	case *Basic:
+		return u.kind_ == String || u.kind_ == unsafePointer
+	case *Array:
+		return u.len_ > 0 && hasPointers(u.elem_)
+	case *Struct:
+		for f in u.fields {
+			if hasPointers(f.typ) {
+				return true
+			}
+		}
+		return false
+	}
+	return true // pointers, slices, maps, channels, functions, interfaces
+}
+
+// ----------------------------------------------------------------------------
+// Prelude
+
+// collectionAliases returns the generic aliases List[T any] = []T and
+// Map[K comparable, V any] = map[K]V, as declared by the prelude.
+fn collectionAliases() []*Alias {
+	val tparam = fn(name string, constraint Type) *TypeParam {
+		return newTypeParam(newTypeName(nopos, nil, name, nil), constraint)
+	}
+	val anyT = universe.lookup("any").Type()
+	val t = tparam("T", anyT)
+	val list = newAlias(newTypeName(nopos, nil, "List", nil), newSlice(t))
+	list.setTypeParams([]*TypeParam([t]))
+	val k, v = tparam("K", universeComparable.Type()), tparam("V", anyT)
+	val m = newAlias(newTypeName(nopos, nil, "Map", nil), newMap(k, v))
+	m.setTypeParams([]*TypeParam([k, v]))
+	return []*Alias([list, m])
+}
+
+// ----------------------------------------------------------------------------
+// Extension methods
+
+// glossGoNames returns the Go names that the lowerCamelCase name can stand
+// for, most likely first: the name capitalized (println is Println), then
+// with more of its leading lowercase letters capitalized, for Go names
+// beginning with an initialism (eof is EOF, utfMax is UTFMax). It returns
+// nil if name doesn't begin with a lowercase letter.
+fn glossGoNames(name string) []string {
+	var n = 0
+	for n < len(name) && 'a' <= name[n] && name[n] <= 'z' {
+		n++
+	}
+	if n == 0 {
+		return nil
+	}
+	var names = make([]string, 0, n)
+	val b = []byte(name)
+	for i in n {
+		b[i] -= 'a' - 'A'
+		names = append(names, string(b))
+	}
+	return names
+}
+
+// glossValueNames is glossGoNames for a name looked up in a package's
+// scope: first the name of a pub value named like a type of its package
+// (pub fn lexer beside struct Lexer is Lexer_, see pubValueName).
+fn glossValueNames(name string) []string {
+	val names = glossGoNames(name)
+	if names == nil {
+		return nil
+	}
+	return append([]string([names[0] + "_"]), names...)
+}
+
+// mapShaped reports whether the Gloss object literal e looks like a map
+// literal: it has entries, all of them key: value, and no key is a bare
+// name (a bare name is a struct field: {name: v}).
+fn mapShaped(e *syntax.CompositeLit) bool {
+	if len(e.elemList) == 0 {
+		return false
+	}
+	for el in e.elemList {
+		val kv, ok = el.(*syntax.KeyValueExpr)
+		if !ok {
+			return false
+		}
+		if val _, ok = kv.key.(*syntax.Name); ok {
+			return false
+		}
+	}
+	return true
+}
+
+// objLitForm returns the form of the Gloss object literal {...} e with
+// the expected type hint: a map literal if a map is expected, or if
+// nothing is and e looks like a map; otherwise a struct value.
+fn objLitForm(e *syntax.CompositeLit, hint Type) syntax.LitForm {
+	if hint != nil {
+		if val u = asUnionType(hint); u != nil {
+			for i in len(u.fields) - 1 {
+				if val m = unionMember(u, i); m != nil {
+					if val _, ok = m.underlying().(*Map); ok && (mapShaped(e) || len(e.elemList) == 0) {
+						return syntax.mapLit
+					}
+				}
+			}
+			return syntax.parenLit
+		}
+		if val u, _ = commonUnder(hint, nil); u != nil {
+			switch typeof(u) {
+			case *Map:
+				return syntax.mapLit
+			case *Struct:
+				return syntax.parenLit
+			}
+			if mapShaped(e) {
+				return syntax.mapLit
+			}
+			return syntax.parenLit
+		}
+	}
+	if mapShaped(e) || len(e.elemList) == 0 {
+		return syntax.mapLit
+	}
+	return syntax.parenLit
+}
+
+// glossFuncName returns the Go name of a function or method as Gloss
+// writes it, lowering its leading capitals: Println is println, URLPath
+// urlPath. (It inverts glossGoNames.)
+fn glossFuncName(name string) string {
+	var r = 0
+	for r < len(name) && 'A' <= name[r] && name[r] <= 'Z' {
+		r++
+	}
+	switch {
+	case r == 0:
+		return name
+	case r > 1 && r < len(name) && 'a' <= name[r] && name[r] <= 'z':
+		r-- // URLPath: the last capital starts the next word
+	}
+	return strings.toLower(name[:r]) + name[r:]
+}
+
+// GlossBelowPrelude reports whether the package path is gloss/sys or one
+// of its subpackages, the layer between Go and Gloss that the prelude
+// itself imports: they are Gloss packages without the prelude.
+pub fn glossBelowPrelude(path string) bool {
+	return isGlossBasePath(path) || path == "gloss/sys" || strings.hasPrefix(path, "gloss/sys/")
+}

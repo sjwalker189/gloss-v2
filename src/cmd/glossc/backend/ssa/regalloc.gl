@@ -1,0 +1,3551 @@
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Register allocation.
+//
+// We use a version of a linear scan register allocator. We treat the
+// whole function as a single long basic block and run through
+// it using a greedy register allocator. Then all merge edges
+// (those targeting a block with len(Preds)>1) are processed to
+// shuffle data into the place that the target of the edge expects.
+//
+// The greedy allocator moves values into registers just before they
+// are used, spills registers only when necessary, and spills the
+// value whose next use is farthest in the future.
+//
+// The register allocator requires that a block is not scheduled until
+// at least one of its predecessors have been scheduled. The most recent
+// such predecessor provides the starting register state for a block.
+//
+// It also requires that there are no critical edges (critical =
+// comes from a block with >1 successor and goes to a block with >1
+// predecessor).  This makes it easy to add fixup code on merge edges -
+// the source of a merge edge has only one successor, so we can add
+// fixup code to the end of that block.
+
+// Spilling
+//
+// During the normal course of the allocator, we might throw a still-live
+// value out of all registers. When that value is subsequently used, we must
+// load it from a slot on the stack. We must also issue an instruction to
+// initialize that stack location with a copy of v.
+//
+// pre-regalloc:
+//   (1) v = Op ...
+//   (2) x = Op ...
+//   (3) ... = Op v ...
+//
+// post-regalloc:
+//   (1) v = Op ...    : AX // computes v, store result in AX
+//       s = StoreReg v     // spill v to a stack slot
+//   (2) x = Op ...    : AX // some other op uses AX
+//       c = LoadReg s : CX // restore v from stack slot
+//   (3) ... = Op c ...     // use the restored value
+//
+// Allocation occurs normally until we reach (3) and we realize we have
+// a use of v and it isn't in any register. At that point, we allocate
+// a spill (a StoreReg) for v. We can't determine the correct place for
+// the spill at this point, so we allocate the spill as blockless initially.
+// The restore is then generated to load v back into a register so it can
+// be used. Subsequent uses of v will use the restored value c instead.
+//
+// What remains is the question of where to schedule the spill.
+// During allocation, we keep track of the dominator of all restores of v.
+// The spill of v must dominate that block. The spill must also be issued at
+// a point where v is still in a register.
+//
+// To find the right place, start at b, the block which dominates all restores.
+//  - If b is v.Block, then issue the spill right after v.
+//    It is known to be in a register at that point, and dominates any restores.
+//  - Otherwise, if v is in a register at the start of b,
+//    put the spill of v at the start of b.
+//  - Otherwise, set b = immediate dominator of b, and repeat.
+//
+// Phi values are special, as always. We define two kinds of phis, those
+// where the merge happens in a register (a "register" phi) and those where
+// the merge happens in a stack location (a "stack" phi).
+//
+// A register phi must have the phi and all of its inputs allocated to the
+// same register. Register phis are spilled similarly to regular ops.
+//
+// A stack phi must have the phi and all of its inputs allocated to the same
+// stack location. Stack phis start out life already spilled - each phi
+// input must be a store (using StoreReg) at the end of the corresponding
+// predecessor block.
+//     b1: y = ... : AX        b2: z = ... : BX
+//         y2 = StoreReg y         z2 = StoreReg z
+//         goto b3                 goto b3
+//     b3: x = phi(y2, z2)
+// The stack allocator knows that StoreReg args of stack-allocated phis
+// must be allocated to the same stack slot as the phi that uses them.
+// x is now a spilled value and a restore must appear before its first use.
+
+// TODO
+
+// Use an affinity graph to mark two values which should use the
+// same register. This affinity graph will be used to prefer certain
+// registers for allocation. This affinity helps eliminate moves that
+// are required for phi implementations and helps generate allocations
+// for 2-register architectures.
+
+// Note: regalloc generates a not-quite-SSA output. If we have:
+//
+//             b1: x = ... : AX
+//                 x2 = StoreReg x
+//                 ... AX gets reused for something else ...
+//                 if ... goto b3 else b4
+//
+//   b3: x3 = LoadReg x2 : BX       b4: x4 = LoadReg x2 : CX
+//       ... use x3 ...                 ... use x4 ...
+//
+//             b2: ... use x3 ...
+//
+// If b3 is the primary predecessor of b2, then we use x3 in b2 and
+// add a x4:CX->BX copy at the end of b4.
+// But the definition of x3 doesn't dominate b2.  We should really
+// insert an extra phi at the start of b2 (x5=phi(x3,x4):BX) to keep
+// SSA form. For now, we ignore this problem as remaining in strict
+// SSA form isn't needed after regalloc. We'll just leave the use
+// of x3 not dominated by the definition of x3, and the CX->BX copy
+// will have no use (so don't run deadcode after regalloc!).
+// TODO: maybe we should introduce these extra phis?
+
+package ssa
+
+import (
+	"cmd/glossc/backend/base"
+	"cmd/glossc/backend/ir"
+	"cmd/glossc/backend/types"
+	"cmd/glossc/internal/src"
+	"cmd/glossc/internal/sys"
+	"cmp"
+	"fmt"
+	"internal/buildcfg"
+	"math"
+	"math/bits"
+	"slices"
+	"unsafe"
+)
+
+const (
+	moveSpills = 0
+	logSpills = 1
+	regDebug = 2
+	stackDebug = 3
+)
+
+// distance is a measure of how far into the future values are used.
+// distance is measured in units of instructions.
+const (
+	likelyDistance   = 1
+	normalDistance   = 10
+	unlikelyDistance = 100
+)
+
+// regalloc performs register allocation on f. It sets f.RegAlloc
+// to the resulting allocation.
+fn regalloc(f *Func) {
+	var s RegAllocState
+	s.init(f)
+	s.regalloc(f)
+	s.close()
+}
+
+type RegisterImpl u8
+
+const noRegister RegisterImpl = 255
+
+// For bulk initializing
+var noRegisters [32]RegisterImpl = [32]RegisterImpl([
+	noRegister, noRegister, noRegister, noRegister, noRegister, noRegister, noRegister, noRegister,
+	noRegister, noRegister, noRegister, noRegister, noRegister, noRegister, noRegister, noRegister,
+	noRegister, noRegister, noRegister, noRegister, noRegister, noRegister, noRegister, noRegister,
+	noRegister, noRegister, noRegister, noRegister, noRegister, noRegister, noRegister, noRegister,
+])
+
+// A regMask encodes a set of machine registers.
+struct RegMask {
+	v1, v2 u64
+
+	fn intersect(s RegMask) RegMask {
+		return RegMask(self.v1 & s.v1, self.v2 & s.v2)
+	}
+
+	fn union(s RegMask) RegMask {
+		return RegMask(self.v1 | s.v1, self.v2 | s.v2)
+	}
+
+	fn minus(s RegMask) RegMask {
+		return RegMask(self.v1 &^ s.v1, self.v2 &^ s.v2)
+	}
+
+	fn empty() bool {
+		return self.v1 == 0 && self.v2 == 0
+	}
+
+	fn pickReg() RegisterImpl {
+		if self.empty() {
+			panic("can't pick a register from an empty set")
+		}
+		// pick the lowest one
+		if self.v1 != 0 {
+			return RegisterImpl(bits.trailingZeros64(self.v1))
+		}
+		return RegisterImpl(bits.trailingZeros64(self.v2) + 64)
+	}
+
+	fn addReg(i RegisterImpl) RegMask {
+		if i < 64 {
+			return RegMask(self.v1 | 1<<i, self.v2)
+		}
+		return RegMask(self.v1, self.v2 | 1<<(i-64))
+	}
+
+	fn removeReg(i RegisterImpl) RegMask {
+		if i < 64 {
+			return RegMask(self.v1 &^ (1 << i), self.v2)
+		}
+		return RegMask(self.v1, self.v2 &^ (1 << (i - 64)))
+	}
+
+	fn hasReg(i RegisterImpl) bool {
+		if i < 64 {
+			return (self.v1>>i)&1 != 0
+		}
+		return (self.v2>>(i-64))&1 != 0
+	}
+
+	pub fn string() string {
+		var m_ = self
+		var s = ""
+		for var r = RegisterImpl(0); !m_.empty(); r++ {
+			if !m_.hasReg(r) {
+				continue
+			}
+			m_ = m_.removeReg(r)
+			if s != "" {
+				s += " "
+			}
+			s += fmt.sprintf("r%d", r)
+		}
+		return s
+	}
+}
+
+fn regMaskAt(i RegisterImpl) RegMask {
+	if i < 64 {
+		return RegMask(v1: 1 << i)
+	}
+	return RegMask(v2: 1 << (i - 64))
+}
+
+// countRegs returns the number of set bits in the register mask.
+fn countRegs(r RegMask) int {
+	return bits.onesCount64(r.v1) + bits.onesCount64(r.v2)
+}
+
+struct Use {
+	// distance from start of the block to a use of a value
+	//   dist == 0                 used by first instruction in block
+	//   dist == len(b.Values)-1   used by last instruction in block
+	//   dist == len(b.Values)     used by block's control value
+	//   dist  > len(b.Values)     used by a subsequent block
+	dist i32
+	pos  src.XPos // source position of the use
+	next *Use     // linked list of uses of a value in nondecreasing dist order
+}
+
+// A valState records the register allocation state for a (pre-regalloc) value.
+struct ValState {
+	regs              RegMask // the set of registers holding a Value (usually just one)
+	uses              *Use    // list of uses in this block
+	spill             *Value  // spilled copy of the Value (if any)
+	restoreMin        i32   // minimum of all restores' blocks' sdom.entry
+	restoreMax        i32   // maximum of all restores' blocks' sdom.exit
+	needReg           bool    // cached value of !v.Type.IsMemory() && !v.Type.IsVoid() && !.v.Type.IsFlags()
+	rematerializeable bool    // cached value of v.rematerializeable()
+}
+
+struct RegState {
+	v *Value // Original (preregalloc) Value stored in this register.
+	c *Value // A Value equal to v which is currently in a register.  Might be v or a copy of it.
+	// If a register is unused, v==c==nil
+}
+
+struct RegAllocState {
+	f *Func
+
+	sdom        SparseTree
+	registers   []Register
+	numRegs     RegisterImpl
+	pub SPReg       RegisterImpl
+	pub SBReg       RegisterImpl
+	pub gReg        RegisterImpl
+	pub zeroIntReg  RegisterImpl
+	allocatable RegMask
+
+	// live values at the end of each block.  live[b.ID] is a list of value IDs
+	// which are live at the end of b, together with a count of how many instructions
+	// forward to the next use.
+	live [][]LiveInfo
+	// desired register assignments at the end of each block.
+	// Note that this is a static map computed before allocation occurs. Dynamic
+	// register desires (from partially completed allocations) will trump
+	// this information.
+	desired []DesiredState
+
+	// current state of each (preregalloc) Value
+	values []ValState
+
+	// ID of SP, SB values
+	sp, sb ID
+
+	// For each Value, map from its value ID back to the
+	// preregalloc Value it was derived from.
+	orig []*Value
+
+	// current state of each register.
+	// Includes only registers in allocatable.
+	regs []RegState
+
+	// registers that contain values which can't be kicked out
+	nospill RegMask
+
+	// mask of registers currently in use
+	used RegMask
+
+	// mask of registers used since the start of the current block
+	usedSinceBlockStart RegMask
+
+	// mask of registers used in the current instruction
+	tmpused RegMask
+
+	// current block we're working on
+	curBlock *Block
+
+	// cache of use records
+	freeUseRecords *Use
+
+	// endRegs[blockid] is the register state at the end of each block.
+	// encoded as a set of endReg records.
+	endRegs [][]EndReg
+
+	// startRegs[blockid] is the register state at the start of merge blocks.
+	// saved state does not include the state of phi ops in the block.
+	startRegs [][]StartReg
+
+	// startRegsMask is a mask of the registers in startRegs[curBlock.ID].
+	// Registers dropped from startRegsMask are later synchronoized back to
+	// startRegs by dropping from there as well.
+	startRegsMask RegMask
+
+	// spillLive[blockid] is the set of live spills at the end of each block
+	spillLive [][]ID
+
+	// a set of copies we generated to move things around, and
+	// whether it is used in shuffle. Unused copies will be deleted.
+	copies map<*Value, bool>
+
+	loopnest *Loopnest
+
+	// choose a good order in which to visit blocks for allocation purposes.
+	visitOrder []*Block
+
+	// blockOrder[b.ID] corresponds to the index of block b in visitOrder.
+	blockOrder []i32
+
+	// whether to insert instructions that clobber dead registers at call sites
+	doClobber bool
+
+	// For each instruction index in a basic block, the index of the next call
+	// at or after that instruction index.
+	// If there is no next call, returns maxInt32.
+	// nextCall for a call instruction points to itself.
+	// (Indexes and results are pre-regalloc.)
+	nextCall []i32
+
+	// Index of the instruction we're currently working on.
+	// Index is expressed in terms of the pre-regalloc b.Values list.
+	curIdx int
+
+	pub mut fn regMaskString(m RegMask) string {
+		var m_ = m
+		var str = ""
+		for var r = RegisterImpl(0); !m_.empty(); r++ {
+			if !m_.hasReg(r) {
+				continue
+			}
+			m_ = m_.removeReg(r)
+			if str != "" {
+				str += " "
+			}
+			str += self.registers[r].string()
+		}
+		return str
+	}
+
+	// pickReg picks a register from the register mask.
+	mut fn pickReg(rm RegMask) RegisterImpl {
+		var rm_ = rm
+		if self.f.config.ctxt_.arch.Arch == sys.archRISCV64 {
+			// Prefer x8-x15 and f8-f15 to enable increased use of compressed instructions.
+			val riscv64CompressedMask = rm_.intersect(RegMask(v1: 0x0000ff000000ff00))
+			if !riscv64CompressedMask.empty() {
+				rm_ = riscv64CompressedMask
+			}
+		}
+		return rm_.pickReg()
+	}
+
+	// freeReg frees up register r. Any current user of r is kicked out.
+	mut fn freeReg(r RegisterImpl) {
+		if !self.allocatable.hasReg(r) && !self.isGReg(r) {
+			return
+		}
+		val v = self.regs[r].v
+		if v == nil {
+			self.f.fatalf("tried to free an already free register %d\n", r)
+		}
+
+		// Mark r as unused.
+		if self.f.pass.debug > regDebug {
+			fmt.printf("freeReg %s (dump %s/%s)\n", &self.registers[r], v, self.regs[r].c)
+		}
+		self.regs[r] = RegState()
+		self.values[v.ID].regs = self.values[v.ID].regs.removeReg(r)
+		self.used = self.used.removeReg(r)
+	}
+
+	// freeRegs frees up all registers listed in m.
+	mut fn freeRegs(m RegMask) {
+		for !m.intersect(self.used).empty() {
+			self.freeReg(self.pickReg(m.intersect(self.used)))
+		}
+	}
+
+	// clobberRegs inserts instructions that clobber registers listed in m.
+	mut fn clobberRegs(m RegMask) {
+		var m_ = m
+		m_ = m_.intersect(self.allocatable.intersect(self.f.config.gpRegMask)) // only integer register can contain pointers, only clobber them
+		for !m_.empty() {
+			val r = self.pickReg(m_)
+			m_ = m_.removeReg(r)
+			val x = self.curBlock.newValue0(src.noXPos, opClobberReg, types.typeVoid)
+			self.f.setHome(x, &self.registers[r])
+		}
+	}
+
+	// setOrig records that c's original value is the same as
+	// v's original value.
+	mut fn setOrig(c *Value, v *Value) {
+		if int(c.ID) >= cap(self.orig) {
+			val x = self.f.cache.allocValueSlice(int(c.ID) + 1)
+			copy(x, self.orig)
+			self.f.cache.freeValueSlice(self.orig)
+			self.orig = x
+		}
+		for int(c.ID) >= len(self.orig) {
+			self.orig = append(self.orig, nil)
+		}
+		if self.orig[c.ID] != nil {
+			self.f.fatalf("orig value set twice %s %s", c, v)
+		}
+		self.orig[c.ID] = self.orig[v.ID]
+	}
+
+	// assignReg assigns register r to hold c, a copy of v.
+	// r must be unused.
+	mut fn assignReg(r RegisterImpl, v *Value, c *Value) {
+		if self.f.pass.debug > regDebug {
+			fmt.printf("assignReg %s %s/%s\n", &self.registers[r], v, c)
+		}
+		// Allocate v to r.
+		self.values[v.ID].regs = self.values[v.ID].regs.addReg(r)
+		self.f.setHome(c, &self.registers[r])
+
+		// Allocate r to v.
+		if !self.allocatable.hasReg(r) && !self.isGReg(r) {
+			return
+		}
+		if self.regs[r].v != nil {
+			self.f.fatalf("tried to assign register %d to %s/%s but it is already used by %s", r, v, c, self.regs[r].v)
+		}
+		self.regs[r] = RegState(v, c)
+		self.used = self.used.addReg(r)
+	}
+
+	// allocReg chooses a register from the set of registers in mask.
+	// If there is no unused register, a Value will be kicked out of
+	// a register to make room.
+	mut fn allocReg(mask RegMask, v *Value) RegisterImpl {
+		var mask_ = mask
+		if v.onWasmStack {
+			return noRegister
+		}
+
+		mask_ = mask_.intersect(self.allocatable)
+		mask_ = mask_.minus(self.nospill)
+		if mask_.empty() {
+			self.f.fatalf("no register available for %s", v.longString())
+		}
+
+		// Pick an unused register if one is available.
+		if !mask_.minus(self.used).empty() {
+			val r = self.pickReg(mask_.minus(self.used))
+			self.usedSinceBlockStart = self.usedSinceBlockStart.addReg(r)
+			return r
+		}
+
+		// Pick a value to spill. Spill the value with the
+		// farthest-in-the-future use.
+		// TODO: Prefer registers with already spilled Values?
+		// TODO: Modify preference using affinity graph.
+		// TODO: if a single value is in multiple registers, spill one of them
+		// before spilling a value in just a single register.
+
+		// Find a register to spill. We spill the register containing the value
+		// whose next use is as far in the future as possible.
+		// https://en.wikipedia.org/wiki/Page_replacement_algorithm#The_theoretically_optimal_page_replacement_algorithm
+		var r RegisterImpl
+		var maxuse = i32(-1)
+		for var t = RegisterImpl(0); t < self.numRegs; t++ {
+			if !mask_.hasReg(t) {
+				continue
+			}
+			val v = self.regs[t].v
+			if val n = self.values[v.ID].uses.dist; n > maxuse {
+				// v's next use is farther in the future than any value
+				// we've seen so far. A new best spill candidate.
+				r = t
+				maxuse = n
+			}
+		}
+		if maxuse == -1 {
+			self.f.fatalf("couldn't find register to spill")
+		}
+
+		if self.f.config.ctxt_.arch.Arch == sys.archWasm {
+			// TODO(neelance): In theory this should never happen, because all wasm registers are equal.
+			// So if there is still a free register, the allocation should have picked that one in the first place instead of
+			// trying to kick some other value out. In practice, this case does happen and it breaks the stack optimization.
+			self.freeReg(r)
+			return r
+		}
+
+		// Try to move it around before kicking out, if there is a free register.
+		// We generate a Copy and record it. It will be deleted if never used.
+		val v2 = self.regs[r].v
+		val m = self.compatRegs(v2.Type).minus(self.used).minus(self.tmpused).removeReg(r)
+		if !m.empty() && !self.values[v2.ID].rematerializeable && countRegs(self.values[v2.ID].regs) == 1 {
+			self.usedSinceBlockStart = self.usedSinceBlockStart.addReg(r)
+			val r2 = self.pickReg(m)
+			val c = self.curBlock.newValue1(v2.pos, opCopy, v2.Type, self.regs[r].c)
+			self.copies[c] = false
+			if self.f.pass.debug > regDebug {
+				fmt.printf("copy %s to %s : %s\n", v2, c, &self.registers[r2])
+			}
+			self.setOrig(c, v2)
+			self.assignReg(r2, v2, c)
+		}
+
+		// If the evicted register isn't used between the start of the block
+		// and now then there is no reason to even request it on entry. We can
+		// drop from startRegs in that case.
+		if !self.usedSinceBlockStart.hasReg(r) {
+			if self.startRegsMask.hasReg(r) {
+				if self.f.pass.debug > regDebug {
+					fmt.printf("dropped from startRegs: %s\n", &self.registers[r])
+				}
+				self.startRegsMask = self.startRegsMask.removeReg(r)
+			}
+		}
+
+		self.freeReg(r)
+		self.usedSinceBlockStart = self.usedSinceBlockStart.addReg(r)
+		return r
+	}
+
+	// makeSpill returns a Value which represents the spilled value of v.
+	// b is the block in which the spill is used.
+	mut fn makeSpill(v *Value, b *Block) *Value {
+		val vi = &self.values[v.ID]
+		if vi.spill != nil {
+			// Final block not known - keep track of subtree where restores reside.
+			vi.restoreMin = min(vi.restoreMin, self.sdom[b.ID].entry_)
+			vi.restoreMax = max(vi.restoreMax, self.sdom[b.ID].exit_)
+			return vi.spill
+		}
+		// Make a spill for v. We don't know where we want
+		// to put it yet, so we leave it blockless for now.
+		val spill = self.f.newValueNoBlock(opStoreReg, v.Type, v.pos)
+		// We also don't know what the spill's arg will be.
+		// Leave it argless for now.
+		self.setOrig(spill, v)
+		vi.spill = spill
+		vi.restoreMin = self.sdom[b.ID].entry_
+		vi.restoreMax = self.sdom[b.ID].exit_
+		return spill
+	}
+
+	// allocValToReg allocates v to a register selected from regMask and
+	// returns the register copy of v. Any previous user is kicked out and spilled
+	// (if necessary). Load code is added at the current pc. If nospill is set the
+	// allocated register is marked nospill so the assignment cannot be
+	// undone until the caller allows it by clearing nospill. Returns a
+	// *Value which is either v or a copy of v allocated to the chosen register.
+	mut fn allocValToReg(v *Value, mask RegMask, nospill bool, pos src.XPos) *Value {
+		var mask_ = mask
+		var pos_ = pos
+		if self.f.config.ctxt_.arch.Arch == sys.archWasm && v.rematerializeable() {
+			val c = v.copyIntoWithXPos(self.curBlock, pos_)
+			c.onWasmStack = true
+			self.setOrig(c, v)
+			return c
+		}
+		if v.onWasmStack {
+			return v
+		}
+
+		val vi = &self.values[v.ID]
+		pos_ = pos_.withNotStmt()
+		// Check if v is already in a requested register.
+		if !mask_.intersect(vi.regs).empty() {
+			mask_ = mask_.intersect(vi.regs)
+			var r = self.pickReg(mask_)
+			if mask_.hasReg(self.SPReg) {
+				// Prefer the stack pointer if it is allowed.
+				// (Needed because the op might have an Aux symbol
+				// that needs SP as its base.)
+				r = self.SPReg
+			}
+			if !self.allocatable.hasReg(r) {
+				return v // v is in a fixed register
+			}
+			if self.regs[r].v != v || self.regs[r].c == nil {
+				panic("bad register state")
+			}
+			if nospill {
+				self.nospill = self.nospill.addReg(r)
+			}
+			self.usedSinceBlockStart = self.usedSinceBlockStart.addReg(r)
+			return self.regs[r].c
+		}
+
+		var r RegisterImpl
+		// If nospill is set, the value is used immediately, so it can live on the WebAssembly stack.
+		val onWasmStack = nospill && self.f.config.ctxt_.arch.Arch == sys.archWasm
+		if !onWasmStack {
+			// Allocate a register.
+			r = self.allocReg(mask_, v)
+		}
+
+		// Allocate v to the new register.
+		var c *Value
+		if !vi.regs.empty() {
+			// Copy from a register that v is already in.
+			var current *Value
+			if !vi.regs.minus(self.allocatable).empty() {
+				// v is in a fixed register, prefer that
+				current = v
+			} else {
+				val r2 = self.pickReg(vi.regs)
+				if self.regs[r2].v != v {
+					panic("bad register state")
+				}
+				current = self.regs[r2].c
+				self.usedSinceBlockStart = self.usedSinceBlockStart.addReg(r2)
+			}
+			c = self.curBlock.newValue1(pos_, opCopy, v.Type, current)
+		} else if v.rematerializeable() {
+			// Rematerialize instead of loading from the spill location.
+			c = v.copyIntoWithXPos(self.curBlock, pos_)
+			// We need to consider its output mask and potentially issue a Copy
+			// if there are register mask conflicts.
+			// This currently happens for the SIMD package only between GP and FP
+			// register. Because Intel's vector extension can put integer value into
+			// FP, which is seen as a vector. Example instruction: VPSLL[BWDQ]
+			// Because GP and FP masks do not overlap, mask & outputMask == 0
+			// detects this situation thoroughly.
+			val sourceMask = self.regspec(c).outputs[0].regs
+			if mask_.intersect(sourceMask).empty() && !onWasmStack {
+				self.setOrig(c, v)
+				self.assignReg(self.allocReg(sourceMask, v), v, c)
+				// v.Type for the new OpCopy is likely wrong and it might delay the problem
+				// until ssa to asm lowering, which might need the types to generate the right
+				// assembly for OpCopy. For Intel's GP to FP move, it happens to be that
+				// MOV instruction has such a variant so it happens to be right.
+				// But it's unclear for other architectures or situations, and the problem
+				// might be exposed when the assembler sees illegal instructions.
+				// Right now make we still pick v.Type, because at least its size should be correct
+				// for the rematerialization case the amd64 SIMD package exposed.
+				// TODO: We might need to figure out a way to find the correct type or make
+				// the asm lowering use reg info only for OpCopy.
+				c = self.curBlock.newValue1(pos_, opCopy, v.Type, c)
+			}
+		} else {
+			// Load v from its spill location.
+			val spill = self.makeSpill(v, self.curBlock)
+			if self.f.pass.debug > logSpills {
+				self.f.warnl(vi.spill.pos, "load spill for %v from %v", v, spill)
+			}
+			c = self.curBlock.newValue1(pos_, opLoadReg, v.Type, spill)
+			val sourceMask = self.compatRegs(v.Type)
+			if !sourceMask.hasReg(r) && !onWasmStack {
+				// Assign a temporary register that can be copied to the desired destination;
+				// this at least works where it is currently a problem (x86).
+				// This happens processing e.g. ASAN/TSAN with SIMD *simdtype methods.
+				self.setOrig(c, v)
+				self.assignReg(self.allocReg(sourceMask, v), v, c)
+				c = self.curBlock.newValue1(pos_, opCopy, v.Type, c)
+			}
+		}
+
+		self.setOrig(c, v)
+
+		if onWasmStack {
+			c.onWasmStack = true
+			return c
+		}
+
+		self.assignReg(r, v, c)
+		if c.op == opLoadReg && self.isGReg(r) {
+			self.f.fatalf("allocValToReg.OpLoadReg targeting g: " + c.longString())
+		}
+		if nospill {
+			self.nospill = self.nospill.addReg(r)
+		}
+		return c
+	}
+
+	mut fn init(f *Func) {
+		self.f = f
+		self.f.regAlloc = self.f.cache.locs[:0]
+		self.registers = f.config.registers
+		if val nr = len(self.registers); nr == 0 || nr > int(noRegister) || nr > int(unsafe.Sizeof(RegMask())*8) {
+			self.f.fatalf("bad number of registers: %d", nr)
+		} else {
+			self.numRegs = RegisterImpl(nr)
+		}
+		// Locate SP, SB, and g registers.
+		self.SPReg = noRegister
+		self.SBReg = noRegister
+		self.gReg = noRegister
+		self.zeroIntReg = noRegister
+		for var r = RegisterImpl(0); r < self.numRegs; r++ {
+			switch self.registers[r].string() {
+			case "SP":
+				self.SPReg = r
+			case "SB":
+				self.SBReg = r
+			case "g":
+				self.gReg = r
+			case "ZERO": // TODO: arch-specific?
+				self.zeroIntReg = r
+			}
+		}
+		// Make sure we found all required registers.
+		switch noRegister {
+		case self.SPReg:
+			self.f.fatalf("no SP register found")
+		case self.SBReg:
+			self.f.fatalf("no SB register found")
+		case self.gReg:
+			if f.config.hasGReg {
+				self.f.fatalf("no g register found")
+			}
+		}
+
+		// Figure out which registers we're allowed to use.
+		self.allocatable = self.f.config.gpRegMask.union(self.f.config.fpRegMask).union(self.f.config.specialRegMask).union(self.f.config.simdRegMask)
+		self.allocatable = self.allocatable.removeReg(self.SPReg)
+		self.allocatable = self.allocatable.removeReg(self.SBReg)
+		if self.f.config.hasGReg {
+			self.allocatable = self.allocatable.removeReg(self.gReg)
+		}
+		if self.zeroIntReg != noRegister {
+			self.allocatable = self.allocatable.removeReg(self.zeroIntReg)
+		}
+		if buildcfg.framePointerEnabled && self.f.config.FPReg >= 0 {
+			self.allocatable = self.allocatable.removeReg(RegisterImpl(self.f.config.FPReg))
+		}
+		if self.f.config.linkReg != -1 {
+			if isLeaf(f) {
+				// Leaf functions don't save/restore the link register.
+				self.allocatable = self.allocatable.removeReg(RegisterImpl(self.f.config.linkReg))
+			}
+		}
+		if self.f.config.ctxt_.flag_dynlink {
+			switch self.f.config.arch {
+			case "386":
+				// nothing to do.
+				// Note that for Flag_shared (position independent code)
+				// we do need to be careful, but that carefulness is hidden
+				// in the rewrite rules so we always have a free register
+				// available for global load/stores. See _gen/386.rules (search for Flag_shared).
+			case "amd64":
+				self.allocatable = self.allocatable.removeReg(15) // R15
+			case "arm":
+				self.allocatable = self.allocatable.removeReg(9) // R9
+			case "arm64":
+				// nothing to do
+			case "loong64": // R2 (aka TP) already reserved.
+				// nothing to do
+			case "ppc64", "ppc64le": // R2 already reserved.
+				// nothing to do
+			case "riscv64": // X3 (aka GP) and X4 (aka TP) already reserved.
+				// nothing to do
+			case "s390x":
+				self.allocatable = self.allocatable.removeReg(11) // R11
+			default:
+				self.f.fe.fatalf(src.noXPos, "arch %s not implemented", self.f.config.arch)
+			}
+		}
+
+		// Linear scan register allocation can be influenced by the order in which blocks appear.
+		// Decouple the register allocation order from the generated block order.
+		// This also creates an opportunity for experiments to find a better order.
+		self.visitOrder = layoutRegallocOrder(f)
+
+		// Compute block order. This array allows us to distinguish forward edges
+		// from backward edges and compute how far they go.
+		self.blockOrder = make([]i32, f.numBlocks())
+		for i, b in self.visitOrder {
+			self.blockOrder[b.ID] = i32(i)
+		}
+
+		self.regs = make([]RegState, self.numRegs)
+		val nv = f.numValues()
+		if cap(self.f.cache.regallocValues) >= nv {
+			self.f.cache.regallocValues = self.f.cache.regallocValues[:nv]
+		} else {
+			self.f.cache.regallocValues = make([]ValState, nv)
+		}
+		self.values = self.f.cache.regallocValues
+		self.orig = self.f.cache.allocValueSlice(nv)
+		self.copies = make(map<*Value, bool>)
+		for b in self.visitOrder {
+			for v in b.values {
+				if v.needRegister() {
+					self.values[v.ID].needReg = true
+					self.values[v.ID].rematerializeable = v.rematerializeable()
+					self.orig[v.ID] = v
+				}
+				// Note: needReg is false for values returning Tuple types.
+				// Instead, we mark the corresponding Selects as needReg.
+			}
+		}
+		self.computeLive()
+
+		self.endRegs = make([][]EndReg, f.numBlocks())
+		self.startRegs = make([][]StartReg, f.numBlocks())
+		self.spillLive = make([][]ID, f.numBlocks())
+		self.sdom = f.sdom()
+
+		// wasm: Mark instructions that can be optimized to have their values only on the WebAssembly stack.
+		if f.config.ctxt_.arch.Arch == sys.archWasm {
+			val canLiveOnStack = f.newSparseSet(f.numValues())
+			defer f.retSparseSet(canLiveOnStack)
+			for b in f.blocks {
+				// New block. Clear candidate set.
+				canLiveOnStack.clear()
+				for c in b.controlValues() {
+					if c.uses == 1 && !opcodeTable[c.op].generic {
+						canLiveOnStack.add(c.ID)
+					}
+				}
+				// Walking backwards.
+				for var i = len(b.values) - 1; i >= 0; i-- {
+					val v = b.values[i]
+					if canLiveOnStack.contains(v.ID) {
+						v.onWasmStack = true
+					} else {
+						// Value can not live on stack. Values are not allowed to be reordered, so clear candidate set.
+						canLiveOnStack.clear()
+					}
+					for arg in v.args {
+						// Value can live on the stack if:
+						// - it is only used once
+						// - it is used in the same basic block
+						// - it is not a "mem" value
+						// - it is a WebAssembly op
+						if arg.uses == 1 && arg.block == v.block && !arg.Type.isMemory() && !opcodeTable[arg.op].generic {
+							canLiveOnStack.add(arg.ID)
+						}
+					}
+				}
+			}
+		}
+
+		// The clobberdeadreg experiment inserts code to clobber dead registers
+		// at call sites.
+		// Ignore huge functions to avoid doing too much work.
+		if base.flag.clobberDeadReg && len(self.f.blocks) <= 10000 {
+			// TODO: honor GOCLOBBERDEADHASH, or maybe GOSSAHASH.
+			self.doClobber = true
+		}
+	}
+
+	mut fn close() {
+		self.f.cache.freeValueSlice(self.orig)
+	}
+
+	// Adds a use record for id at distance dist from the start of the block.
+	// All calls to addUse must happen with nonincreasing dist.
+	mut fn addUse(id ID, dist i32, pos src.XPos) {
+		var r = self.freeUseRecords
+		if r != nil {
+			self.freeUseRecords = r.next
+		} else {
+			r = &Use()
+		}
+		r.dist = dist
+		r.pos = pos
+		r.next = self.values[id].uses
+		self.values[id].uses = r
+		if r.next != nil && dist > r.next.dist {
+			self.f.fatalf("uses added in wrong order")
+		}
+	}
+
+	// advanceUses advances the uses of v's args from the state before v to the state after v.
+	// Any values which have no more uses are deallocated from registers.
+	mut fn advanceUses(v *Value) {
+		for a in v.args {
+			if !self.values[a.ID].needReg {
+				continue
+			}
+			val ai = &self.values[a.ID]
+			val r = ai.uses
+			ai.uses = r.next
+			if r.next == nil || (!opcodeTable[a.op].fixedReg && r.next.dist > self.nextCall[self.curIdx]) {
+				// Value is dead (or is not used again until after a call), free all registers that hold it.
+				self.freeRegs(ai.regs)
+			}
+			r.next = self.freeUseRecords
+			self.freeUseRecords = r
+		}
+		self.dropIfUnused(v)
+	}
+
+	// Drop v from registers if it isn't used again, or its only uses are after
+	// a call instruction.
+	mut fn dropIfUnused(v *Value) {
+		if !self.values[v.ID].needReg {
+			return
+		}
+		val vi = &self.values[v.ID]
+		val r = vi.uses
+		var nextCall = self.nextCall[self.curIdx]
+		if opcodeTable[v.op].call {
+			if self.curIdx == len(self.nextCall)-1 {
+				nextCall = math.maxInt32
+			} else {
+				nextCall = self.nextCall[self.curIdx+1]
+			}
+		}
+		if r == nil || (!opcodeTable[v.op].fixedReg && r.dist > nextCall) {
+			self.freeRegs(vi.regs)
+		}
+	}
+
+	// liveAfterCurrentInstruction reports whether v is live after
+	// the current instruction is completed.  v must be used by the
+	// current instruction.
+	mut fn liveAfterCurrentInstruction(v *Value) bool {
+		var u = self.values[v.ID].uses
+		if u == nil {
+			panic(fmt.errorf("u is nil, v = %s, s.values[v.ID] = %v", v.longString(), self.values[v.ID]))
+		}
+		val d = u.dist
+		for u != nil && u.dist == d {
+			u = u.next
+		}
+		return u != nil && u.dist > d
+	}
+
+	// Sets the state of the registers to that encoded in regs.
+	mut fn setState(regs []EndReg) {
+		self.freeRegs(self.used)
+		for x in regs {
+			self.assignReg(x.r, x.v, x.c)
+		}
+	}
+
+	// compatRegs returns the set of registers which can store a type t.
+	mut fn compatRegs(t *types.Type) RegMask {
+		var m RegMask
+		if t.isTuple() || t.isFlags() {
+			return RegMask()
+		}
+		if t.isSIMD() {
+			if t.size() > 8 {
+				return self.f.config.simdRegMask.intersect(self.allocatable)
+			} else {
+				// K mask
+				return self.f.config.gpRegMask.intersect(self.allocatable)
+			}
+		}
+		if t.isFloat() || t == types.typeInt128 {
+			if t.kind() == types.tfloat32 && !self.f.config.fp32RegMask.empty() {
+				m = self.f.config.fp32RegMask
+			} else if t.kind() == types.tfloat64 && !self.f.config.fp64RegMask.empty() {
+				m = self.f.config.fp64RegMask
+			} else {
+				m = self.f.config.fpRegMask
+			}
+		} else {
+			m = self.f.config.gpRegMask
+		}
+		return m.intersect(self.allocatable)
+	}
+
+	// regspec returns the regInfo for operation op.
+	mut fn regspec(v *Value) RegInfo {
+		val op = v.op
+		if op == opConvert {
+			// OpConvert is a generic op, so it doesn't have a
+			// register set in the static table. It can use any
+			// allocatable integer register.
+			val m = self.allocatable.intersect(self.f.config.gpRegMask)
+			return RegInfo(inputs: []InputInfo([{regs: m}]), outputs: []OutputInfo([{regs: m}]))
+		}
+		if op == opArgIntReg {
+			val reg = v.block.Func.config.intParamRegs[v.auxInt8()]
+			return RegInfo(outputs: []OutputInfo([{regs: regMaskAt(RegisterImpl(reg))}]))
+		}
+		if op == opArgFloatReg {
+			val reg = v.block.Func.config.floatParamRegs[v.auxInt8()]
+			return RegInfo(outputs: []OutputInfo([{regs: regMaskAt(RegisterImpl(reg))}]))
+		}
+		if op.isCall() {
+			if val ac, ok = v.aux.(*AuxCall); ok && ac.reg_ != nil {
+				return *ac.reg(&opcodeTable[op].reg, self.f.config)
+			}
+		}
+		if op == opMakeResult && self.f.ownAux.reg_ != nil {
+			return *self.f.ownAux.resultReg(self.f.config)
+		}
+		return opcodeTable[op].reg
+	}
+
+	mut fn isGReg(r RegisterImpl) bool {
+		return self.f.config.hasGReg && self.gReg == r
+	}
+
+	mut fn regalloc(f *Func) {
+		val regValLiveSet = f.newSparseSet(f.numValues()) // set of values that may be live in register
+		defer f.retSparseSet(regValLiveSet)
+		var oldSched []*Value
+		var phis []*Value
+		var phiRegs []RegisterImpl
+		var args []*Value
+
+		// Data structure used for computing desired registers.
+		var desired DesiredState
+		val desiredSecondReg = map<ID, [4]RegisterImpl>({}) // desired register allocation for 2nd part of a tuple
+
+		// Desired registers for inputs & outputs for each instruction in the block.
+		struct Dentry {
+			out [4]RegisterImpl    // desired output registers
+			in  [3][4]RegisterImpl // desired input registers (for inputs 0,1, and 2)
+		}
+		var dinfo []Dentry
+
+		if f.entry != f.blocks[0] {
+			f.fatalf("entry block must be first")
+		}
+
+		for b in self.visitOrder {
+			if self.f.pass.debug > regDebug {
+				fmt.printf("Begin processing block %v\n", b)
+			}
+			self.curBlock = b
+			self.startRegsMask = RegMask()
+			self.usedSinceBlockStart = RegMask()
+			clear(desiredSecondReg)
+
+			// Initialize regValLiveSet and uses fields for this block.
+			// Walk backwards through the block doing liveness analysis.
+			regValLiveSet.clear()
+			if self.live != nil {
+				for e in self.live[b.ID] {
+					self.addUse(e.ID, i32(len(b.values))+e.dist, e.pos) // pseudo-uses from beyond end of block
+					regValLiveSet.add(e.ID)
+				}
+			}
+			for v in b.controlValues() {
+				if self.values[v.ID].needReg {
+					self.addUse(v.ID, i32(len(b.values)), b.pos) // pseudo-use by control values
+					regValLiveSet.add(v.ID)
+				}
+			}
+			if cap(self.nextCall) < len(b.values) {
+				val c = cap(self.nextCall)
+				self.nextCall = append(self.nextCall[:c], make([]i32, len(b.values)-c)...)
+			} else {
+				self.nextCall = self.nextCall[:len(b.values)]
+			}
+			var nextCall i32 = math.maxInt32
+			for var i = len(b.values) - 1; i >= 0; i-- {
+				val v = b.values[i]
+				regValLiveSet.remove(v.ID)
+				if v.op == opPhi {
+					// Remove v from the live set, but don't add
+					// any inputs. This is the state the len(b.Preds)>1
+					// case below desires; it wants to process phis specially.
+					self.nextCall[i] = nextCall
+					continue
+				}
+				if opcodeTable[v.op].call {
+					// Function call clobbers all the registers but SP and SB.
+					regValLiveSet.clear()
+					if self.sp != 0 && self.values[self.sp].uses != nil {
+						regValLiveSet.add(self.sp)
+					}
+					if self.sb != 0 && self.values[self.sb].uses != nil {
+						regValLiveSet.add(self.sb)
+					}
+					nextCall = i32(i)
+				}
+				for a in v.args {
+					if !self.values[a.ID].needReg {
+						continue
+					}
+					self.addUse(a.ID, i32(i), v.pos)
+					regValLiveSet.add(a.ID)
+				}
+				self.nextCall[i] = nextCall
+			}
+			if self.f.pass.debug > regDebug {
+				fmt.printf("use distances for %s\n", b)
+				for i, _ in self.values {
+					val vi = &self.values[i]
+					var u = vi.uses
+					if u == nil {
+						continue
+					}
+					fmt.printf("  v%d:", i)
+					for u != nil {
+						fmt.printf(" %d", u.dist)
+						u = u.next
+					}
+					fmt.println()
+				}
+			}
+
+			// Make a copy of the block schedule so we can generate a new one in place.
+			// We make a separate copy for phis and regular values.
+			var nphi = 0
+			for v in b.values {
+				if v.op != opPhi {
+					break
+				}
+				nphi++
+			}
+			phis = append(phis[:0], b.values[:nphi]...)
+			oldSched = append(oldSched[:0], b.values[nphi:]...)
+			b.values = b.values[:0]
+
+			// Initialize start state of block.
+			if b == f.entry {
+				// Regalloc state is empty to start.
+				if nphi > 0 {
+					f.fatalf("phis in entry block")
+				}
+			} else if len(b.preds) == 1 {
+				// Start regalloc state with the end state of the previous block.
+				self.setState(self.endRegs[b.preds[0].b.ID])
+				if nphi > 0 {
+					f.fatalf("phis in single-predecessor block")
+				}
+				// Drop any values which are no longer live.
+				// This may happen because at the end of p, a value may be
+				// live but only used by some other successor of p.
+				for var r = RegisterImpl(0); r < self.numRegs; r++ {
+					val v = self.regs[r].v
+					if v != nil && !regValLiveSet.contains(v.ID) {
+						self.freeReg(r)
+					}
+				}
+			} else {
+				// This is the complicated case. We have more than one predecessor,
+				// which means we may have Phi ops.
+
+				// Start with the final register state of the predecessor with least spill values.
+				// This is based on the following points:
+				// 1, The less spill value indicates that the register pressure of this path is smaller,
+				//    so the values of this block are more likely to be allocated to registers.
+				// 2, Avoid the predecessor that contains the function call, because the predecessor that
+				//    contains the function call usually generates a lot of spills and lose the previous
+				//    allocation state.
+				// TODO: Improve this part. At least the size of endRegs of the predecessor also has
+				// an impact on the code size and compiler speed. But it is not easy to find a simple
+				// and efficient method that combines multiple factors.
+				var idx = -1
+				for i, p in b.preds {
+					// If the predecessor has not been visited yet, skip it because its end state
+					// (redRegs and spillLive) has not been computed yet.
+					val pb = p.b
+					if self.blockOrder[pb.ID] >= self.blockOrder[b.ID] {
+						continue
+					}
+					if idx == -1 {
+						idx = i
+						continue
+					}
+					val pSel = b.preds[idx].b
+					if len(self.spillLive[pb.ID]) < len(self.spillLive[pSel.ID]) {
+						idx = i
+					} else if len(self.spillLive[pb.ID]) == len(self.spillLive[pSel.ID]) {
+						// Use a bit of likely information. After critical pass, pb and pSel must
+						// be plain blocks, so check edge pb->pb.Preds instead of edge pb->b.
+						// TODO: improve the prediction of the likely predecessor. The following
+						// method is only suitable for the simplest cases. For complex cases,
+						// the prediction may be inaccurate, but this does not affect the
+						// correctness of the program.
+						// According to the layout algorithm, the predecessor with the
+						// smaller blockOrder is the true branch, and the test results show
+						// that it is better to choose the predecessor with a smaller
+						// blockOrder than no choice.
+						if pb.likelyBranch() && !pSel.likelyBranch() || self.blockOrder[pb.ID] < self.blockOrder[pSel.ID] {
+							idx = i
+						}
+					}
+				}
+				if idx < 0 {
+					f.fatalf("bad visitOrder, no predecessor of %s has been visited before it", b)
+				}
+				val p = b.preds[idx].b
+				self.setState(self.endRegs[p.ID])
+
+				if self.f.pass.debug > regDebug {
+					fmt.printf("starting merge block %s with end state of %s:\n", b, p)
+					for x in self.endRegs[p.ID] {
+						fmt.printf("  %s: orig:%s cache:%s\n", &self.registers[x.r], x.v, x.c)
+					}
+				}
+
+				// Decide on registers for phi ops. Use the registers determined
+				// by the primary predecessor if we can.
+				// TODO: pick best of (already processed) predecessors?
+				// Majority vote? Deepest nesting level?
+				phiRegs = phiRegs[:0]
+				var phiUsed RegMask
+
+				for v in phis {
+					if !self.values[v.ID].needReg {
+						phiRegs = append(phiRegs, noRegister)
+						continue
+					}
+					val a = v.args[idx]
+					// Some instructions target not-allocatable registers.
+					// They're not suitable for further (phi-function) allocation.
+					val m = self.values[a.ID].regs.minus(phiUsed).intersect(self.allocatable)
+					if !m.empty() {
+						val r = self.pickReg(m)
+						phiUsed = phiUsed.addReg(r)
+						phiRegs = append(phiRegs, r)
+					} else {
+						phiRegs = append(phiRegs, noRegister)
+					}
+				}
+
+				// Second pass - deallocate all in-register phi inputs.
+				for i, v in phis {
+					if !self.values[v.ID].needReg {
+						continue
+					}
+					val a = v.args[idx]
+					val r = phiRegs[i]
+					if r == noRegister {
+						continue
+					}
+					if regValLiveSet.contains(a.ID) {
+						// Input value is still live (it is used by something other than Phi).
+						// Try to move it around before kicking out, if there is a free register.
+						// We generate a Copy in the predecessor block and record it. It will be
+						// deleted later if never used.
+						//
+						// Pick a free register. At this point some registers used in the predecessor
+						// block may have been deallocated. Those are the ones used for Phis. Exclude
+						// them (and they are not going to be helpful anyway).
+						val m = self.compatRegs(a.Type).minus(self.used).minus(phiUsed)
+						if !m.empty() && !self.values[a.ID].rematerializeable && countRegs(self.values[a.ID].regs) == 1 {
+							val r2 = self.pickReg(m)
+							val c = p.newValue1(a.pos, opCopy, a.Type, self.regs[r].c)
+							self.copies[c] = false
+							if self.f.pass.debug > regDebug {
+								fmt.printf("copy %s to %s : %s\n", a, c, &self.registers[r2])
+							}
+							self.setOrig(c, a)
+							self.assignReg(r2, a, c)
+							self.endRegs[p.ID] = append(self.endRegs[p.ID], EndReg(r2, a, c))
+						}
+					}
+					self.freeReg(r)
+				}
+
+				// Copy phi ops into new schedule.
+				b.values = append(b.values, phis...)
+
+				// Third pass - pick registers for phis whose input
+				// was not in a register in the primary predecessor.
+				for i, v in phis {
+					if !self.values[v.ID].needReg {
+						continue
+					}
+					if phiRegs[i] != noRegister {
+						continue
+					}
+					var m = self.compatRegs(v.Type).minus(phiUsed).minus(self.used)
+					// If one of the other inputs of v is in a register, and the register is available,
+					// select this register, which can save some unnecessary copies.
+					for i, pe in b.preds {
+						if i == idx {
+							continue
+						}
+						var ri = noRegister
+						for er in self.endRegs[pe.b.ID] {
+							if er.v == self.orig[v.args[i].ID] {
+								ri = er.r
+								break
+							}
+						}
+						if ri != noRegister && m.hasReg(ri) {
+							m = regMaskAt(ri)
+							break
+						}
+					}
+					if !m.empty() {
+						val r = self.pickReg(m)
+						phiRegs[i] = r
+						phiUsed = phiUsed.addReg(r)
+					}
+				}
+
+				// Set registers for phis. Add phi spill code.
+				for i, v in phis {
+					if !self.values[v.ID].needReg {
+						continue
+					}
+					val r = phiRegs[i]
+					if r == noRegister {
+						// stack-based phi
+						// Spills will be inserted in all the predecessors below.
+						self.values[v.ID].spill = v // v starts life spilled
+						continue
+					}
+					// register-based phi
+					self.assignReg(r, v, v)
+				}
+
+				// Deallocate any values which are no longer live. Phis are excluded.
+				for var r = RegisterImpl(0); r < self.numRegs; r++ {
+					if phiUsed.hasReg(r) {
+						continue
+					}
+					val v = self.regs[r].v
+					if v != nil && !regValLiveSet.contains(v.ID) {
+						self.freeReg(r)
+					}
+				}
+
+				// Save the starting state for use by merge edges.
+				// We append to a stack allocated variable that we'll
+				// later copy into s.startRegs in one fell swoop, to save
+				// on allocations.
+				var regList = make([]StartReg, 0, 32)
+				for var r = RegisterImpl(0); r < self.numRegs; r++ {
+					val v = self.regs[r].v
+					if v == nil {
+						continue
+					}
+					if phiUsed.hasReg(r) {
+						// Skip registers that phis used, we'll handle those
+						// specially during merge edge processing.
+						continue
+					}
+					regList = append(regList, StartReg(r, v, self.regs[r].c, self.values[v.ID].uses.pos))
+					self.startRegsMask = self.startRegsMask.addReg(r)
+				}
+				self.startRegs[b.ID] = make([]StartReg, len(regList))
+				copy(self.startRegs[b.ID], regList)
+
+				if self.f.pass.debug > regDebug {
+					fmt.printf("after phis\n")
+					for x in self.startRegs[b.ID] {
+						fmt.printf("  %s: v%d\n", &self.registers[x.r], x.v.ID)
+					}
+				}
+			}
+
+			// Drop phis from registers if they immediately go dead.
+			for i, v in phis {
+				self.curIdx = i
+				self.dropIfUnused(v)
+			}
+
+			// Allocate space to record the desired registers for each value.
+			if val l = len(oldSched); cap(dinfo) < l {
+				dinfo = make([]Dentry, l)
+			} else {
+				dinfo = dinfo[:l]
+				clear(dinfo)
+			}
+
+			// Load static desired register info at the end of the block.
+			if self.desired != nil {
+				desired.copy(&self.desired[b.ID])
+			}
+
+			// Check actual assigned registers at the start of the next block(s).
+			// Dynamically assigned registers will trump the static
+			// desired registers computed during liveness analysis.
+			// Note that we do this phase after startRegs is set above, so that
+			// we get the right behavior for a block which branches to itself.
+			for e in b.succs {
+				val succ = e.b
+				// TODO: prioritize likely successor?
+				for x in self.startRegs[succ.ID] {
+					desired.add(x.v.ID, x.r)
+				}
+				// Process phi ops in succ.
+				val pidx = e.i
+				for v in succ.values {
+					if v.op != opPhi {
+						break
+					}
+					if !self.values[v.ID].needReg {
+						continue
+					}
+					var rp, ok = self.f.getHome(v.ID).(*Register)
+					if !ok {
+						// If v is not assigned a register, pick a register assigned to one of v's inputs.
+						// Hopefully v will get assigned that register later.
+						// If the inputs have allocated register information, add it to desired,
+						// which may reduce spill or copy operations when the register is available.
+						for a in v.args {
+							rp, ok = self.f.getHome(a.ID).(*Register)
+							if ok {
+								break
+							}
+						}
+						if !ok {
+							continue
+						}
+					}
+					desired.add(v.args[pidx].ID, RegisterImpl(rp.num))
+				}
+			}
+			// Walk values backwards computing desired register info.
+			// See computeDesired for more comments.
+			for var i = len(oldSched) - 1; i >= 0; i-- {
+				val v = oldSched[i]
+				val prefs = desired.remove(v.ID)
+				val regspec = self.regspec(v)
+				desired.clobber(regspec.clobbers)
+				for j in regspec.inputs {
+					if countRegs(j.regs) != 1 {
+						continue
+					}
+					desired.clobber(j.regs)
+					desired.add(v.args[j.idx].ID, self.pickReg(j.regs))
+				}
+				if opcodeTable[v.op].resultInArg0 || v.op == opAMD64ADDQconst || v.op == opAMD64ADDLconst || v.op == opSelect0 {
+					if opcodeTable[v.op].commutative {
+						desired.addList(v.args[1].ID, prefs)
+					}
+					desired.addList(v.args[0].ID, prefs)
+				}
+				// Save desired registers for this value.
+				dinfo[i].out = prefs
+				for j, a in v.args {
+					if j >= len(dinfo[i].in) {
+						break
+					}
+					dinfo[i].in[j] = desired.get(a.ID)
+				}
+				if v.op == opSelect1 && prefs[0] != noRegister {
+					// Save desired registers of select1 for
+					// use by the tuple generating instruction.
+					desiredSecondReg[v.args[0].ID] = prefs
+				}
+			}
+
+			// Process all the non-phi values.
+			for idx, v in oldSched {
+				self.curIdx = nphi + idx
+				var tmpReg = noRegister
+				if self.f.pass.debug > regDebug {
+					fmt.printf("  processing %s\n", v.longString())
+				}
+				val regspec = self.regspec(v)
+				if v.op == opPhi {
+					f.fatalf("phi %s not at start of block", v)
+				}
+				if opcodeTable[v.op].fixedReg {
+					switch v.op {
+					case opSP:
+						self.assignReg(self.SPReg, v, v)
+						self.sp = v.ID
+					case opSB:
+						self.assignReg(self.SBReg, v, v)
+						self.sb = v.ID
+					case opARM64ZERO, opLOONG64ZERO, opMIPS64ZERO:
+						self.assignReg(self.zeroIntReg, v, v)
+					case opAMD64Zero128, opAMD64Zero256, opAMD64Zero512:
+						val regspec = self.regspec(v)
+						val m = regspec.outputs[0].regs
+						if countRegs(m) != 1 {
+							f.fatalf("bad fixed-register op %s", v)
+						}
+						self.assignReg(self.pickReg(m), v, v)
+					default:
+						f.fatalf("unknown fixed-register op %s", v)
+					}
+					b.values = append(b.values, v)
+					self.advanceUses(v)
+					continue
+				}
+				if v.op == opSelect0 || v.op == opSelect1 || v.op == opSelectN {
+					if self.values[v.ID].needReg {
+						if v.op == opSelectN {
+							self.assignReg(RegisterImpl(self.f.getHome(v.args[0].ID).(LocResults)[int(v.auxInt)].(*Register).num), v, v)
+						} else {
+							var i = 0
+							if v.op == opSelect1 {
+								i = 1
+							}
+							self.assignReg(RegisterImpl(self.f.getHome(v.args[0].ID).(LocPair)[i].(*Register).num), v, v)
+						}
+					}
+					b.values = append(b.values, v)
+					self.advanceUses(v)
+					continue
+				}
+				if v.op == opGetG && self.f.config.hasGReg {
+					// use hardware g register
+					if self.regs[self.gReg].v != nil {
+						self.freeReg(self.gReg) // kick out the old value
+					}
+					self.assignReg(self.gReg, v, v)
+					b.values = append(b.values, v)
+					self.advanceUses(v)
+					continue
+				}
+				if v.op == opArg {
+					// Args are "pre-spilled" values. We don't allocate
+					// any register here. We just set up the spill pointer to
+					// point at itself and any later user will restore it to use it.
+					self.values[v.ID].spill = v
+					b.values = append(b.values, v)
+					self.advanceUses(v)
+					continue
+				}
+				if v.op == opKeepAlive {
+					// Make sure the argument to v is still live here.
+					self.advanceUses(v)
+					val a = v.args[0]
+					val vi = &self.values[a.ID]
+					if vi.regs.empty() && !vi.rematerializeable {
+						// Use the spill location.
+						// This forces later liveness analysis to make the
+						// value live at this point.
+						v.setArg(0, self.makeSpill(a, b))
+					} else if val _, ok = a.aux.(*ir.Name); ok && vi.rematerializeable {
+						// Rematerializeable value with a *ir.Name. This is the address of
+						// a stack object (e.g. an LEAQ). Keep the object live.
+						// Change it to VarLive, which is what plive expects for locals.
+						v.op = opVarLive
+						v.setArgs1(v.args[1])
+						v.aux = a.aux
+					} else {
+						// In-register and rematerializeable values are already live.
+						// These are typically rematerializeable constants like nil,
+						// or values of a variable that were modified since the last call.
+						v.op = opCopy
+						v.setArgs1(v.args[1])
+					}
+					b.values = append(b.values, v)
+					continue
+				}
+				if len(regspec.inputs) == 0 && len(regspec.outputs) == 0 {
+					// No register allocation required (or none specified yet)
+					if self.doClobber && v.op.isCall() {
+						self.clobberRegs(regspec.clobbers)
+					}
+					self.freeRegs(regspec.clobbers)
+					b.values = append(b.values, v)
+					self.advanceUses(v)
+					continue
+				}
+
+				if self.values[v.ID].rematerializeable {
+					// Value is rematerializeable, don't issue it here.
+					// It will get issued just before each use (see
+					// allocValueToReg).
+					for a in v.args {
+						a.uses--
+					}
+					self.advanceUses(v)
+					continue
+				}
+
+				if self.f.pass.debug > regDebug {
+					fmt.printf("value %s\n", v.longString())
+					fmt.printf("  out:")
+					for r in dinfo[idx].out {
+						if r != noRegister {
+							fmt.printf(" %s", &self.registers[r])
+						}
+					}
+					fmt.println()
+					for var i = 0; i < len(v.args) && i < 3; i++ {
+						fmt.printf("  in%d:", i)
+						for r in dinfo[idx].in[i] {
+							if r != noRegister {
+								fmt.printf(" %s", &self.registers[r])
+							}
+						}
+						fmt.println()
+					}
+				}
+
+				// Move arguments to registers.
+				// First, if an arg must be in a specific register and it is already
+				// in place, keep it.
+				args = append(args[:0], make([]*Value, len(v.args))...)
+				for i, a in v.args {
+					if !self.values[a.ID].needReg {
+						args[i] = a
+					}
+				}
+				for i in regspec.inputs {
+					val mask = i.regs
+					if countRegs(mask) == 1 && !mask.intersect(self.values[v.args[i.idx].ID].regs).empty() {
+						args[i.idx] = self.allocValToReg(v.args[i.idx], mask, true, v.pos)
+					}
+				}
+				// Then, if an arg must be in a specific register and that
+				// register is free, allocate that one. Otherwise when processing
+				// another input we may kick a value into the free register, which
+				// then will be kicked out again.
+				// This is a common case for passing-in-register arguments for
+				// function calls.
+				for {
+					var freed = false
+					for i in regspec.inputs {
+						if args[i.idx] != nil {
+							continue // already allocated
+						}
+						val mask = i.regs
+						if countRegs(mask) == 1 && !mask.minus(self.used).empty() {
+							args[i.idx] = self.allocValToReg(v.args[i.idx], mask, true, v.pos)
+							// If the input is in other registers that will be clobbered by v,
+							// or the input is dead, free the registers. This may make room
+							// for other inputs.
+							val oldregs = self.values[v.args[i.idx].ID].regs
+							if oldregs.minus(regspec.clobbers).empty() || !self.liveAfterCurrentInstruction(v.args[i.idx]) {
+								self.freeRegs(oldregs.minus(mask).minus(self.nospill))
+								freed = true
+							}
+						}
+					}
+					if !freed {
+						break
+					}
+				}
+				// Last, allocate remaining ones, in an ordering defined
+				// by the register specification (most constrained first).
+				for i in regspec.inputs {
+					if args[i.idx] != nil {
+						continue // already allocated
+					}
+					var mask = i.regs
+					if mask.intersect(self.values[v.args[i.idx].ID].regs).empty() {
+						// Need a new register for the input.
+						mask = mask.intersect(self.allocatable)
+						mask = mask.minus(self.nospill)
+						// Used desired register if available.
+						if i.idx < 3 {
+							for r in dinfo[idx].in[i.idx] {
+								if r != noRegister && mask.minus(self.used).hasReg(r) {
+									// Desired register is allowed and unused.
+									mask = regMaskAt(r)
+									break
+								}
+							}
+						}
+						// Avoid registers we're saving for other values.
+						if !mask.minus(desired.avoid).empty() {
+							mask = mask.minus(desired.avoid)
+						}
+					}
+					if mask.intersect(self.values[v.args[i.idx].ID].regs).hasReg(self.SPReg) {
+						// Prefer SP register. This ensures that local variables
+						// use SP as their base register (instead of a copy of the
+						// stack pointer living in another register). See issue 74836.
+						mask = regMaskAt(self.SPReg)
+					}
+					args[i.idx] = self.allocValToReg(v.args[i.idx], mask, true, v.pos)
+				}
+
+				// If the output clobbers the input register, make sure we have
+				// at least two copies of the input register so we don't
+				// have to reload the value from the spill location.
+			ok:
+				switch {
+				default:
+					if opcodeTable[v.op].resultInArg0 {
+						var m RegMask
+						if !self.liveAfterCurrentInstruction(v.args[0]) {
+							// arg0 is dead.  We can clobber its register.
+							break ok
+						}
+						if opcodeTable[v.op].commutative && !self.liveAfterCurrentInstruction(v.args[1]) {
+							args[0], args[1] = args[1], args[0]
+							break ok
+						}
+						if self.values[v.args[0].ID].rematerializeable {
+							// We can rematerialize the input, don't worry about clobbering it.
+							break ok
+						}
+						if opcodeTable[v.op].commutative && self.values[v.args[1].ID].rematerializeable {
+							args[0], args[1] = args[1], args[0]
+							break ok
+						}
+						if countRegs(self.values[v.args[0].ID].regs) >= 2 {
+							// we have at least 2 copies of arg0.  We can afford to clobber one.
+							break ok
+						}
+						if opcodeTable[v.op].commutative && countRegs(self.values[v.args[1].ID].regs) >= 2 {
+							args[0], args[1] = args[1], args[0]
+							break ok
+						}
+
+						// We can't overwrite arg0 (or arg1, if commutative).  So we
+						// need to make a copy of an input so we have a register we can modify.
+
+						// Possible new registers to copy into.
+						m = self.compatRegs(v.args[0].Type).minus(self.used)
+						if m.empty() {
+							// No free registers.  In this case we'll just clobber
+							// an input and future uses of that input must use a restore.
+							// TODO(khr): We should really do this like allocReg does it,
+							// spilling the value with the most distant next use.
+							break ok
+						}
+
+						// Try to move an input to the desired output, if allowed.
+						for r in dinfo[idx].out {
+							if r != noRegister && m.intersect(regspec.outputs[0].regs).hasReg(r) {
+								m = regMaskAt(r)
+								args[0] = self.allocValToReg(v.args[0], m, true, v.pos)
+								// Note: we update args[0] so the instruction will
+								// use the register copy we just made.
+								break ok
+							}
+						}
+						// Try to copy input to its desired location & use its old
+						// location as the result register.
+						for r in dinfo[idx].in[0] {
+							if r != noRegister && m.hasReg(r) {
+								m = regMaskAt(r)
+								val c = self.allocValToReg(v.args[0], m, true, v.pos)
+								self.copies[c] = false
+								// Note: no update to args[0] so the instruction will
+								// use the original copy.
+								break ok
+							}
+						}
+						if opcodeTable[v.op].commutative {
+							for r in dinfo[idx].in[1] {
+								if r != noRegister && m.hasReg(r) {
+									m = regMaskAt(r)
+									val c = self.allocValToReg(v.args[1], m, true, v.pos)
+									self.copies[c] = false
+									args[0], args[1] = args[1], args[0]
+									break ok
+								}
+							}
+						}
+
+						// Avoid future fixed uses if we can.
+						if !m.minus(desired.avoid).empty() {
+							m = m.minus(desired.avoid)
+						}
+						// Save input 0 to a new register so we can clobber it.
+						val c = self.allocValToReg(v.args[0], m, true, v.pos)
+						self.copies[c] = false
+
+						// Normally we use the register of the old copy of input 0 as the target.
+						// However, if input 0 is already in its desired register then we use
+						// the register of the new copy instead.
+						if regspec.outputs[0].regs.hasReg(RegisterImpl(self.f.getHome(c.ID).(*Register).num)) {
+							if val rp, ok = self.f.getHome(args[0].ID).(*Register); ok {
+								val r = RegisterImpl(rp.num)
+								for r2 in dinfo[idx].in[0] {
+									if r == r2 {
+										args[0] = c
+										break
+									}
+								}
+							}
+						}
+					}
+				}
+				for var i = 0; i < 2; i++ {
+					if !(i == 0 && regspec.clobbersArg0 || i == 1 && regspec.clobbersArg1) {
+						continue
+					}
+					if !self.liveAfterCurrentInstruction(v.args[i]) {
+						// arg is dead.  We can clobber its register.
+						continue
+					}
+					if self.values[v.args[i].ID].rematerializeable {
+						// We can rematerialize the input, don't worry about clobbering it.
+						continue
+					}
+					if countRegs(self.values[v.args[i].ID].regs) >= 2 {
+						// We have at least 2 copies of arg.  We can afford to clobber one.
+						continue
+					}
+					// Possible new registers to copy into.
+					val m = self.compatRegs(v.args[i].Type).minus(self.used)
+					if m.empty() {
+						// No free registers.  In this case we'll just clobber the
+						// input and future uses of that input must use a restore.
+						// TODO(khr): We should really do this like allocReg does it,
+						// spilling the value with the most distant next use.
+						continue
+					}
+					// Copy input to a different register that won't be clobbered.
+					val c = self.allocValToReg(v.args[i], m, true, v.pos)
+					self.copies[c] = false
+				}
+
+				// Pick a temporary register if needed.
+				// It should be distinct from all the input registers, so we
+				// allocate it after all the input registers, but before
+				// the input registers are freed via advanceUses below.
+				// (Not all instructions need that distinct part, but it is conservative.)
+				// We also ensure it is not any of the single-choice output registers.
+				if opcodeTable[v.op].needIntTemp {
+					var m = self.allocatable.intersect(self.f.config.gpRegMask)
+					for out in regspec.outputs {
+						if countRegs(out.regs) == 1 {
+							m = m.minus(out.regs)
+						}
+					}
+					if !m.minus(desired.avoid).minus(self.nospill).empty() {
+						m = m.minus(desired.avoid)
+					}
+					tmpReg = self.allocReg(m, &tmpVal)
+					self.nospill = self.nospill.addReg(tmpReg)
+					self.tmpused = self.tmpused.addReg(tmpReg)
+				}
+
+				if regspec.clobbersArg0 {
+					self.freeReg(RegisterImpl(self.f.getHome(args[0].ID).(*Register).num))
+				}
+				if regspec.clobbersArg1 && !(regspec.clobbersArg0 && self.f.getHome(args[0].ID) == self.f.getHome(args[1].ID)) {
+					self.freeReg(RegisterImpl(self.f.getHome(args[1].ID).(*Register).num))
+				}
+
+				// Now that all args are in regs, we're ready to issue the value itself.
+				// Before we pick a register for the output value, allow input registers
+				// to be deallocated. We do this here so that the output can use the
+				// same register as a dying input.
+				if !opcodeTable[v.op].resultNotInArgs {
+					self.tmpused = self.nospill
+					self.nospill = RegMask()
+					self.advanceUses(v) // frees any registers holding args that are no longer live
+				}
+
+				// Dump any registers which will be clobbered
+				if self.doClobber && v.op.isCall() {
+					// clobber registers that are marked as clobber in regmask, but
+					// don't clobber inputs.
+					self.clobberRegs(regspec.clobbers.minus(self.tmpused).minus(self.nospill))
+				}
+				self.freeRegs(regspec.clobbers)
+				self.tmpused = self.tmpused.union(regspec.clobbers)
+
+				// Pick registers for outputs.
+				{
+					val outRegs = noRegisters // TODO if this is costly, hoist and clear incrementally below.
+					var maxOutIdx = -1
+					var used RegMask
+					if tmpReg != noRegister {
+						// Ensure output registers are distinct from the temporary register.
+						// (Not all instructions need that distinct part, but it is conservative.)
+						used = used.addReg(tmpReg)
+					}
+					for out in regspec.outputs {
+						if out.regs.empty() {
+							continue
+						}
+						var mask = out.regs.intersect(self.allocatable).minus(used)
+						if mask.empty() {
+							self.f.fatalf("can't find any output register %s", v.longString())
+						}
+						if opcodeTable[v.op].resultInArg0 && out.idx == 0 {
+							if !opcodeTable[v.op].commutative {
+								// Output must use the same register as input 0.
+								val r = RegisterImpl(self.f.getHome(args[0].ID).(*Register).num)
+								if !mask.hasReg(r) {
+									self.f.fatalf("resultInArg0 value's input %v cannot be an output of %s", self.f.getHome(args[0].ID).(*Register), v.longString())
+								}
+								mask = regMaskAt(r)
+							} else {
+								// Output must use the same register as input 0 or 1.
+								val r0 = RegisterImpl(self.f.getHome(args[0].ID).(*Register).num)
+								val r1 = RegisterImpl(self.f.getHome(args[1].ID).(*Register).num)
+								// Check r0 and r1 for desired output register.
+								var found = false
+								for r in dinfo[idx].out {
+									if (r == r0 || r == r1) && mask.minus(self.used).hasReg(r) {
+										mask = regMaskAt(r)
+										found = true
+										if r == r1 {
+											args[0], args[1] = args[1], args[0]
+										}
+										break
+									}
+								}
+								if !found {
+									// Neither are desired, pick r0.
+									mask = regMaskAt(r0)
+								}
+							}
+						}
+						if out.idx == 0 { // desired registers only apply to the first element of a tuple result
+							for r in dinfo[idx].out {
+								if r != noRegister && mask.minus(self.used).hasReg(r) {
+									// Desired register is allowed and unused.
+									mask = regMaskAt(r)
+									break
+								}
+							}
+						}
+						if out.idx == 1 {
+							if val prefs, ok = desiredSecondReg[v.ID]; ok {
+								for r in prefs {
+									if r != noRegister && mask.minus(self.used).hasReg(r) {
+										// Desired register is allowed and unused.
+										mask = regMaskAt(r)
+										break
+									}
+								}
+							}
+						}
+						// Avoid registers we're saving for other values.
+						if !mask.minus(desired.avoid).minus(self.nospill).minus(self.used).empty() {
+							mask = mask.minus(desired.avoid)
+						}
+						val r = self.allocReg(mask, v)
+						if out.idx > maxOutIdx {
+							maxOutIdx = out.idx
+						}
+						outRegs[out.idx] = r
+						used = used.addReg(r)
+						self.tmpused = self.tmpused.addReg(r)
+					}
+					// Record register choices
+					if v.Type.isTuple() {
+						var outLocs LocPair
+						if val r = outRegs[0]; r != noRegister {
+							outLocs[0] = &self.registers[r]
+						}
+						if val r = outRegs[1]; r != noRegister {
+							outLocs[1] = &self.registers[r]
+						}
+						self.f.setHome(v, outLocs)
+						// Note that subsequent SelectX instructions will do the assignReg calls.
+					} else if v.Type.isResults() {
+						// preallocate outLocs to the right size, which is maxOutIdx+1
+						val outLocs = make(LocResults, maxOutIdx+1, maxOutIdx+1)
+						for var i = 0; i <= maxOutIdx; i++ {
+							if val r = outRegs[i]; r != noRegister {
+								outLocs[i] = &self.registers[r]
+							}
+						}
+						self.f.setHome(v, outLocs)
+					} else {
+						if val r = outRegs[0]; r != noRegister {
+							self.assignReg(r, v, v)
+						}
+					}
+					if tmpReg != noRegister {
+						// Remember the temp register allocation, if any.
+						if self.f.tempRegs == nil {
+							self.f.tempRegs = map<ID, *Register>({})
+						}
+						self.f.tempRegs[v.ID] = &self.registers[tmpReg]
+					}
+				}
+
+				// deallocate dead args, if we have not done so
+				if opcodeTable[v.op].resultNotInArgs {
+					self.nospill = RegMask()
+					self.advanceUses(v) // frees any registers holding args that are no longer live
+				}
+				self.tmpused = RegMask()
+
+				// Issue the Value itself.
+				for i, a in args {
+					v.setArg(i, a) // use register version of arguments
+				}
+				b.values = append(b.values, v)
+				self.dropIfUnused(v)
+			}
+
+			// Copy the control values - we need this so we can reduce the
+			// uses property of these values later.
+			val controls = append(make([]*Value, 0, 2), b.controlValues()...)
+
+			// Load control values into registers.
+			for i, v in b.controlValues() {
+				if !self.values[v.ID].needReg {
+					continue
+				}
+				if self.f.pass.debug > regDebug {
+					fmt.printf("  processing control %s\n", v.longString())
+				}
+				// We assume that a control input can be passed in any
+				// type-compatible register. If this turns out not to be true,
+				// we'll need to introduce a regspec for a block's control value.
+				b.replaceControl(i, self.allocValToReg(v, self.compatRegs(v.Type), false, b.pos))
+			}
+
+			// Reduce the uses of the control values once registers have been loaded.
+			// This loop is equivalent to the advanceUses method.
+			for v in controls {
+				val vi = &self.values[v.ID]
+				if !vi.needReg {
+					continue
+				}
+				// Remove this use from the uses list.
+				val u = vi.uses
+				vi.uses = u.next
+				if u.next == nil {
+					self.freeRegs(vi.regs) // value is dead
+				}
+				u.next = self.freeUseRecords
+				self.freeUseRecords = u
+			}
+
+			// If we are approaching a merge point and we are the primary
+			// predecessor of it, find live values that we use soon after
+			// the merge point and promote them to registers now.
+		badloop:
+			switch {
+			default:
+				if len(b.succs) == 1 {
+					if self.f.config.hasGReg && self.regs[self.gReg].v != nil {
+						self.freeReg(self.gReg) // Spill value in G register before any merge.
+					}
+					if self.blockOrder[b.ID] > self.blockOrder[b.succs[0].b.ID] {
+						// No point if we've already regalloc'd the destination.
+						break badloop
+					}
+					// For this to be worthwhile, the loop must have no calls in it.
+					val top = b.succs[0].b
+					val loop = self.loopnest.b2l[top.ID]
+					if loop == nil || loop.header != top || loop.containsUnavoidableCall {
+						break badloop
+					}
+
+					// Look into target block, find Phi arguments that come from b.
+					val phiArgs = regValLiveSet // reuse this space
+					phiArgs.clear()
+					for v in b.succs[0].b.values {
+						if v.op == opPhi {
+							phiArgs.add(v.args[b.succs[0].i].ID)
+						}
+					}
+
+					// Get mask of all registers that might be used soon in the destination.
+					// We don't want to kick values out of these registers, but we will
+					// kick out an unlikely-to-be-used value for a likely-to-be-used one.
+					var likelyUsedRegs RegMask
+					for live in self.live[b.ID] {
+						if live.dist < unlikelyDistance {
+							likelyUsedRegs = likelyUsedRegs.union(self.values[live.ID].regs)
+						}
+					}
+					// Promote values we're going to use soon in the destination to registers.
+					// Note that this iterates nearest-use first, as we sorted
+					// live lists by distance in computeLive.
+					for live in self.live[b.ID] {
+						if live.dist >= unlikelyDistance {
+							// Don't preload anything live after the loop.
+							continue
+						}
+						val vid = live.ID
+						val vi = &self.values[vid]
+						val v = self.orig[vid]
+						if phiArgs.contains(vid) {
+							// A phi argument needs its value in a regular register,
+							// as returned by compatRegs. Being in a fixed register
+							// (e.g. the zero register) or being easily
+							// rematerializeable isn't enough.
+							if !vi.regs.intersect(self.compatRegs(v.Type)).empty() {
+								continue
+							}
+						} else {
+							if !vi.regs.empty() {
+								continue
+							}
+							if vi.rematerializeable {
+								// TODO: maybe we should not skip rematerializeable
+								// values here. One rematerialization outside the loop
+								// is better than N in the loop. But rematerializations
+								// are cheap, and spilling another value may not be.
+								// And we don't want to materialize the zero register
+								// into a different register when it is just the
+								// argument to a store.
+								continue
+							}
+						}
+						if vi.rematerializeable && self.f.config.ctxt_.arch.Arch == sys.archWasm {
+							continue
+						}
+						// Registers we could load v into.
+						// Don't kick out other likely-used values.
+						var m = self.compatRegs(v.Type).minus(likelyUsedRegs)
+						if m.empty() {
+							// To many likely-used values to give them all a register.
+							continue
+						}
+
+						// Used desired register if available.
+					outerloop:
+						for e in desired.entries {
+							if e.ID != v.ID {
+								continue
+							}
+							for r in e.regs {
+								if r != noRegister && m.hasReg(r) {
+									m = regMaskAt(r)
+									break outerloop
+								}
+							}
+						}
+						if !m.minus(desired.avoid).empty() {
+							m = m.minus(desired.avoid)
+						}
+						self.allocValToReg(v, m, false, b.pos)
+						likelyUsedRegs = likelyUsedRegs.union(self.values[v.ID].regs)
+					}
+				}
+			}
+
+			// Save end-of-block register state.
+			// First count how many, this cuts allocations in half.
+			var k = 0
+			for var r = RegisterImpl(0); r < self.numRegs; r++ {
+				val v = self.regs[r].v
+				if v == nil {
+					continue
+				}
+				k++
+			}
+			var regList = make([]EndReg, 0, k)
+			for var r = RegisterImpl(0); r < self.numRegs; r++ {
+				val v = self.regs[r].v
+				if v == nil {
+					continue
+				}
+				regList = append(regList, EndReg(r, v, self.regs[r].c))
+			}
+			self.endRegs[b.ID] = regList
+
+			if checkEnabled {
+				regValLiveSet.clear()
+				if self.live != nil {
+					for x in self.live[b.ID] {
+						regValLiveSet.add(x.ID)
+					}
+				}
+				for var r = RegisterImpl(0); r < self.numRegs; r++ {
+					val v = self.regs[r].v
+					if v == nil {
+						continue
+					}
+					if !regValLiveSet.contains(v.ID) {
+						self.f.fatalf("val %s is in reg but not live at end of %s", v, b)
+					}
+				}
+			}
+
+			// If a value is live at the end of the block and
+			// isn't in a register, generate a use for the spill location.
+			// We need to remember this information so that
+			// the liveness analysis in stackalloc is correct.
+			if self.live != nil {
+				for e in self.live[b.ID] {
+					val vi = &self.values[e.ID]
+					if !vi.regs.empty() {
+						// in a register, we'll use that source for the merge.
+						continue
+					}
+					if vi.rematerializeable {
+						// we'll rematerialize during the merge.
+						continue
+					}
+					if self.f.pass.debug > regDebug {
+						fmt.printf("live-at-end spill for %s at %s\n", self.orig[e.ID], b)
+					}
+					val spill = self.makeSpill(self.orig[e.ID], b)
+					self.spillLive[b.ID] = append(self.spillLive[b.ID], spill.ID)
+				}
+
+				// Clear any final uses.
+				// All that is left should be the pseudo-uses added for values which
+				// are live at the end of b.
+				for e in self.live[b.ID] {
+					val u = self.values[e.ID].uses
+					if u == nil {
+						f.fatalf("live at end, no uses v%d", e.ID)
+					}
+					if u.next != nil {
+						f.fatalf("live at end, too many uses v%d", e.ID)
+					}
+					self.values[e.ID].uses = nil
+					u.next = self.freeUseRecords
+					self.freeUseRecords = u
+				}
+			}
+
+			// allocReg may have dropped registers from startRegsMask that
+			// aren't actually needed in startRegs. Synchronize back to
+			// startRegs.
+			//
+			// This must be done before placing spills, which will look at
+			// startRegs to decide if a block is a valid block for a spill.
+			if val c = countRegs(self.startRegsMask); c != len(self.startRegs[b.ID]) {
+				var regs = make([]StartReg, 0, c)
+				for sr in self.startRegs[b.ID] {
+					if !self.startRegsMask.hasReg(sr.r) {
+						continue
+					}
+					regs = append(regs, sr)
+				}
+				self.startRegs[b.ID] = regs
+			}
+		}
+
+		// Decide where the spills we generated will go.
+		self.placeSpills()
+
+		// Anything that didn't get a register gets a stack location here.
+		// (StoreReg, stack-based phis, inputs, ...)
+		val stacklive = stackalloc(self.f, self.spillLive)
+
+		// Fix up all merge edges.
+		self.shuffle(stacklive)
+
+		// Erase any copies we never used.
+		// Also, an unused copy might be the only use of another copy,
+		// so continue erasing until we reach a fixed point.
+		for {
+			var progress = false
+			for c, used in self.copies {
+				if !used && c.uses == 0 {
+					if self.f.pass.debug > regDebug {
+						fmt.printf("delete copied value %s\n", c.longString())
+					}
+					c.resetArgs()
+					f.freeValue(c)
+					delete(self.copies, c)
+					progress = true
+				}
+			}
+			if !progress {
+				break
+			}
+		}
+
+		for b in self.visitOrder {
+			var i = 0
+			for v in b.values {
+				if v.op == opInvalid {
+					continue
+				}
+				b.values[i] = v
+				i++
+			}
+			b.values = b.values[:i]
+		}
+	}
+
+	mut fn placeSpills() {
+		val mustBeFirst = fn(op Op) bool {
+			return op.isLoweredGetClosurePtr() || op == opPhi || op == opArgIntReg || op == opArgFloatReg
+		}
+
+		// Start maps block IDs to the list of spills
+		// that go at the start of the block (but after any phis).
+		val start = map<ID, []*Value>({})
+		// After maps value IDs to the list of spills
+		// that go immediately after that value ID.
+		val after = map<ID, []*Value>({})
+
+		for i, _ in self.values {
+			val vi = self.values[i]
+			val spill = vi.spill
+			if spill == nil {
+				continue
+			}
+			if spill.block != nil {
+				// Some spills are already fully set up,
+				// like OpArgs and stack-based phis.
+				continue
+			}
+			val v = self.orig[i]
+
+			// Walk down the dominator tree looking for a good place to
+			// put the spill of v.  At the start "best" is the best place
+			// we have found so far.
+			// TODO: find a way to make this O(1) without arbitrary cutoffs.
+			if v == nil {
+				panic(fmt.errorf("nil v, s.orig[%d], vi = %v, spill = %s", i, vi, spill.longString()))
+			}
+			var best = v.block
+			var bestArg = v
+			var bestDepth i16
+			if self.loopnest != nil && self.loopnest.b2l[best.ID] != nil {
+				bestDepth = self.loopnest.b2l[best.ID].depth
+			}
+			var b = best
+			val maxSpillSearch = 100
+			for var i = 0; i < maxSpillSearch; i++ {
+				// Find the child of b in the dominator tree which
+				// dominates all restores.
+				val p = b
+				b = nil
+				for var c = self.sdom.child(p); c != nil && i < maxSpillSearch; c, i = self.sdom.sibling(c), i+1 {
+					if self.sdom[c.ID].entry_ <= vi.restoreMin && self.sdom[c.ID].exit_ >= vi.restoreMax {
+						// c also dominates all restores.  Walk down into c.
+						b = c
+						break
+					}
+				}
+				if b == nil {
+					// Ran out of blocks which dominate all restores.
+					break
+				}
+
+				var depth i16
+				if self.loopnest != nil && self.loopnest.b2l[b.ID] != nil {
+					depth = self.loopnest.b2l[b.ID].depth
+				}
+				if depth > bestDepth {
+					// Don't push the spill into a deeper loop.
+					continue
+				}
+
+				// If v is in a register at the start of b, we can
+				// place the spill here (after the phis).
+				if len(b.preds) == 1 {
+					for e in self.endRegs[b.preds[0].b.ID] {
+						if e.v == v {
+							// Found a better spot for the spill.
+							best = b
+							bestArg = e.c
+							bestDepth = depth
+							break
+						}
+					}
+				} else {
+					for e in self.startRegs[b.ID] {
+						if e.v == v {
+							// Found a better spot for the spill.
+							best = b
+							bestArg = e.c
+							bestDepth = depth
+							break
+						}
+					}
+				}
+			}
+
+			// Put the spill in the best block we found.
+			spill.block = best
+			spill.addArg(bestArg)
+			if best == v.block && !mustBeFirst(v.op) {
+				// Place immediately after v.
+				after[v.ID] = append(after[v.ID], spill)
+			} else {
+				// Place at the start of best block.
+				start[best.ID] = append(start[best.ID], spill)
+			}
+		}
+
+		// Insert spill instructions into the block schedules.
+		var oldSched []*Value
+		for b in self.visitOrder {
+			var nfirst = 0
+			for v in b.values {
+				if !mustBeFirst(v.op) {
+					break
+				}
+				nfirst++
+			}
+			oldSched = append(oldSched[:0], b.values[nfirst:]...)
+			b.values = b.values[:nfirst]
+			b.values = append(b.values, start[b.ID]...)
+			for v in oldSched {
+				b.values = append(b.values, v)
+				b.values = append(b.values, after[v.ID]...)
+			}
+		}
+	}
+
+	// shuffle fixes up all the merge edges (those going into blocks of indegree > 1).
+	mut fn shuffle(stacklive [][]ID) {
+		var e EdgeState
+		e.s = self
+		e.cache = map<ID, []*Value>({})
+		e.contents = map<Location, ContentRecord>({})
+		if self.f.pass.debug > regDebug {
+			fmt.printf("shuffle %s\n", self.f.name)
+			fmt.println(self.f.string())
+		}
+
+		for b in self.visitOrder {
+			if len(b.preds) <= 1 {
+				continue
+			}
+			e.b = b
+			for i, edge in b.preds {
+				val p = edge.b
+				e.p = p
+				e.setup(i, self.endRegs[p.ID], self.startRegs[b.ID], stacklive[p.ID])
+				e.process()
+			}
+		}
+
+		if self.f.pass.debug > regDebug {
+			fmt.printf("post shuffle %s\n", self.f.name)
+			fmt.println(self.f.string())
+		}
+	}
+
+	// computeLive computes a map from block ID to a list of value IDs live at the end
+	// of that block. Together with the value ID is a count of how many instructions
+	// to the next use of that value. The resulting map is stored in s.live.
+	mut fn computeLive() {
+		val f = self.f
+		// single block functions do not have variables that are live across
+		// branches
+		if len(f.blocks) == 1 {
+			return
+		}
+		val po = f.postorderImpl()
+		self.live = make([][]LiveInfo, f.numBlocks())
+		self.desired = make([]DesiredState, f.numBlocks())
+		self.loopnest = f.loopnest()
+
+		var rematIDs = make([]ID, 0, 64)
+
+		val live = f.newSparseMapPos(f.numValues())
+		defer f.retSparseMapPos(live)
+		val t = f.newSparseMapPos(f.numValues())
+		defer f.retSparseMapPos(t)
+
+		self.loopnest.computeUnavoidableCalls()
+
+		// Liveness analysis.
+		// This is an adapted version of the algorithm described in chapter 2.4.2
+		// of Fabrice Rastello's On Sparse Intermediate Representations.
+		//   https://web.archive.org/web/20240417212122if_/https://inria.hal.science/hal-00761555/file/habilitation.pdf#section.50
+		//
+		// For our implementation, we fall back to a traditional iterative algorithm when we encounter
+		// Irreducible CFGs. They are very uncommon in Go code because they need to be constructed with
+		// gotos and our current loopnest definition does not compute all the information that
+		// we'd need to compute the loop ancestors for that step of the algorithm.
+		//
+		// Additionally, instead of only considering non-loop successors in the initial DFS phase,
+		// we compute the liveout as the union of all successors. This larger liveout set is a subset
+		// of the final liveout for the block and adding this information in the DFS phase means that
+		// we get slightly more accurate distance information.
+		var loopLiveIn map<*Loop, []LiveInfo>
+		var numCalls []i32
+		if len(self.loopnest.loops) > 0 && !self.loopnest.hasIrreducible {
+			loopLiveIn = make(map<*Loop, []LiveInfo>)
+			numCalls = f.cache.allocInt32Slice(f.numBlocks())
+			defer f.cache.freeInt32Slice(numCalls)
+		}
+
+		for {
+			var changed = false
+
+			for b in po {
+				// Start with known live values at the end of the block.
+				live.clear()
+				for e in self.live[b.ID] {
+					live.set(e.ID, e.dist, e.pos)
+				}
+				var update = false
+				// arguments to phi nodes are live at this blocks out
+				for e in b.succs {
+					val succ = e.b
+					val delta = branchDistance(b, succ)
+					for v in succ.values {
+						if v.op != opPhi {
+							break
+						}
+						val arg = v.args[e.i]
+						if self.values[arg.ID].needReg && (!live.contains(arg.ID) || delta < live.get(arg.ID)) {
+							live.set(arg.ID, delta, v.pos)
+							update = true
+						}
+					}
+				}
+				if update {
+					self.live[b.ID] = updateLive(live, self.live[b.ID])
+				}
+				// Add len(b.Values) to adjust from end-of-block distance
+				// to beginning-of-block distance.
+				val c = live.contents()
+				for i, _ in c {
+					c[i].val += i32(len(b.values))
+				}
+
+				// Mark control values as live
+				for c in b.controlValues() {
+					if self.values[c.ID].needReg {
+						live.set(c.ID, i32(len(b.values)), b.pos)
+					}
+				}
+
+				for var i = len(b.values) - 1; i >= 0; i-- {
+					val v = b.values[i]
+					live.remove(v.ID)
+					if v.op == opPhi {
+						continue
+					}
+					if opcodeTable[v.op].call {
+						if numCalls != nil {
+							numCalls[b.ID]++
+						}
+						rematIDs = rematIDs[:0]
+						val c = live.contents()
+						for i, _ in c {
+							c[i].val += unlikelyDistance
+							val vid = c[i].key
+							if self.values[vid].rematerializeable {
+								rematIDs = append(rematIDs, vid)
+							}
+						}
+						// We don't spill rematerializeable values, and assuming they
+						// are live across a call would only force shuffle to add some
+						// (dead) constant rematerialization. Remove them.
+						for r in rematIDs {
+							live.remove(r)
+						}
+					}
+					for a in v.args {
+						if self.values[a.ID].needReg {
+							live.set(a.ID, i32(i), v.pos)
+						}
+					}
+				}
+				// This is a loop header, save our live-in so that
+				// we can use it to fill in the loop bodies later
+				if loopLiveIn != nil {
+					val loop = self.loopnest.b2l[b.ID]
+					if loop != nil && loop.header.ID == b.ID {
+						loopLiveIn[loop] = updateLive(live, nil)
+					}
+				}
+				// For each predecessor of b, expand its list of live-at-end values.
+				// invariant: live contains the values live at the start of b
+				for e in b.preds {
+					val p = e.b
+					val delta = branchDistance(p, b)
+
+					// Start t off with the previously known live values at the end of p.
+					t.clear()
+					for e in self.live[p.ID] {
+						t.set(e.ID, e.dist, e.pos)
+					}
+					var update = false
+
+					// Add new live values from scanning this block.
+					for e in live.contents() {
+						val d = e.val + delta
+						if !t.contains(e.key) || d < t.get(e.key) {
+							update = true
+							t.set(e.key, d, e.pos)
+						}
+					}
+
+					if !update {
+						continue
+					}
+					self.live[p.ID] = updateLive(t, self.live[p.ID])
+					changed = true
+				}
+			}
+
+			// Doing a traditional iterative algorithm and have run
+			// out of changes
+			if !changed {
+				break
+			}
+
+			// Doing a pre-pass and will fill in the liveness information
+			// later
+			if loopLiveIn != nil {
+				break
+			}
+			// For loopless code, we have full liveness info after a single
+			// iteration
+			if len(self.loopnest.loops) == 0 {
+				break
+			}
+		}
+		if f.pass.debug > regDebug {
+			self.debugPrintLive("after dfs walk", f, self.live, self.desired)
+		}
+
+		// irreducible CFGs and functions without loops are already
+		// done, compute their desired registers and return
+		if loopLiveIn == nil {
+			self.computeDesired()
+			return
+		}
+
+		// Walk the loopnest from outer to inner, adding
+		// all live-in values from their parent. Instead of
+		// a recursive algorithm, iterate in depth order.
+		// TODO(dmo): can we permute the loopnest? can we avoid this copy?
+		val loops = slices.duplicate(self.loopnest.loops)
+		slices.sortFunc(loops, fn(a, b *Loop) int {
+			return cmp.compare(a.depth, b.depth)
+		})
+
+		val loopset = f.newSparseMapPos(f.numValues())
+		defer f.retSparseMapPos(loopset)
+		for loop in loops {
+			if loop.outer == nil {
+				continue
+			}
+			val livein = loopLiveIn[loop]
+			loopset.clear()
+			for l in livein {
+				loopset.set(l.ID, l.dist, l.pos)
+			}
+			var update = false
+			for l in loopLiveIn[loop.outer] {
+				if !loopset.contains(l.ID) {
+					loopset.set(l.ID, l.dist, l.pos)
+					update = true
+				}
+			}
+			if update {
+				loopLiveIn[loop] = updateLive(loopset, livein)
+			}
+		}
+		// unknownDistance is a sentinel value for when we know a variable
+		// is live at any given block, but we do not yet know how far until it's next
+		// use. The distance will be computed later.
+		val unknownDistance = -1
+
+		// add live-in values of the loop headers to their children.
+		// This includes the loop headers themselves, since they can have values
+		// that die in the middle of the block and aren't live-out
+		for b in po {
+			val loop = self.loopnest.b2l[b.ID]
+			if loop == nil {
+				continue
+			}
+			val headerLive = loopLiveIn[loop]
+			loopset.clear()
+			for l in self.live[b.ID] {
+				loopset.set(l.ID, l.dist, l.pos)
+			}
+			var update = false
+			for l in headerLive {
+				if !loopset.contains(l.ID) {
+					loopset.set(l.ID, unknownDistance, src.noXPos)
+					update = true
+				}
+			}
+			if update {
+				self.live[b.ID] = updateLive(loopset, self.live[b.ID])
+			}
+		}
+		if f.pass.debug > regDebug {
+			self.debugPrintLive("after live loop prop", f, self.live, self.desired)
+		}
+		// Filling in liveness from loops leaves some blocks with no distance information
+		// Run over them and fill in the information from their successors.
+		// To stabilize faster, we quit when no block has missing values and we only
+		// look at blocks that still have missing values in subsequent iterations
+		var unfinishedBlocks = f.cache.allocBlockSlice(len(po))
+		defer f.cache.freeBlockSlice(unfinishedBlocks)
+		copy(unfinishedBlocks, po)
+
+		for len(unfinishedBlocks) > 0 {
+			var n = 0
+			for b in unfinishedBlocks {
+				live.clear()
+				var unfinishedValues = 0
+				for l in self.live[b.ID] {
+					if l.dist == unknownDistance {
+						unfinishedValues++
+					}
+					live.set(l.ID, l.dist, l.pos)
+				}
+				var update = false
+				for e in b.succs {
+					val succ = e.b
+					for l in self.live[succ.ID] {
+						if !live.contains(l.ID) || l.dist == unknownDistance {
+							continue
+						}
+						var dist = i32(len(succ.values)) + l.dist + branchDistance(b, succ)
+						dist += numCalls[succ.ID] * unlikelyDistance
+						val val = live.get(l.ID)
+						switch {
+						case val == unknownDistance:
+							unfinishedValues--
+							{
+								update = true
+								live.set(l.ID, dist, l.pos)
+							}
+						case dist < val:
+							update = true
+							live.set(l.ID, dist, l.pos)
+						}
+					}
+				}
+				if update {
+					self.live[b.ID] = updateLive(live, self.live[b.ID])
+				}
+				if unfinishedValues > 0 {
+					unfinishedBlocks[n] = b
+					n++
+				}
+			}
+			unfinishedBlocks = unfinishedBlocks[:n]
+		}
+
+		// Sort live values in order of their nearest next use.
+		// Useful for promoting values to registers, nearest use first.
+		for b in f.blocks {
+			slices.sortFunc(self.live[b.ID], fn(a, b LiveInfo) int {
+				if a.dist != b.dist {
+					return cmp.compare(a.dist, b.dist)
+				}
+				return cmp.compare(a.ID, b.ID) // for deterministic sorting
+			})
+		}
+
+		self.computeDesired()
+
+		if f.pass.debug > regDebug {
+			self.debugPrintLive("final", f, self.live, self.desired)
+		}
+	}
+
+	// computeDesired computes the desired register information at the end of each block.
+	// It is essentially a liveness analysis on machine registers instead of SSA values
+	// The desired register information is stored in s.desired.
+	mut fn computeDesired() {
+
+		// TODO: Can we speed this up using the liveness information we have already
+		// from computeLive?
+		var desired DesiredState
+		val f = self.f
+		val po = f.postorderImpl()
+		var maxPreds = 0
+		for b in f.blocks {
+			maxPreds = max(maxPreds, len(b.preds))
+		}
+		// phiPrefs[i] collects desired registers for phi inputs coming from b.Preds[i].
+		val phiPrefs = make([]DesiredState, maxPreds)
+		for {
+			var changed = false
+			for b in po {
+				desired.copy(&self.desired[b.ID])
+				for i, _ in b.preds {
+					phiPrefs[i].reset()
+				}
+				var headerLoop *Loop // loop whose header is b, if any
+				if val l = self.loopnest.b2l[b.ID]; l != nil && l.header == b {
+					headerLoop = l
+				}
+				// Process non-phis, then phis.
+				var i = len(b.values) - 1
+				for ; i >= 0; i-- {
+					val v = b.values[i]
+					if v.op == opPhi {
+						break
+					}
+					val prefs = desired.remove(v.ID)
+					val regspec = self.regspec(v)
+					// Cancel desired registers if they get clobbered.
+					desired.clobber(regspec.clobbers)
+					// Update desired registers if there are any fixed register inputs.
+					for j in regspec.inputs {
+						if countRegs(j.regs) != 1 {
+							continue
+						}
+						desired.clobber(j.regs)
+						desired.add(v.args[j.idx].ID, self.pickReg(j.regs))
+					}
+					// Set desired register of input 0 if this is a 2-operand instruction.
+					if opcodeTable[v.op].resultInArg0 || v.op == opAMD64ADDQconst || v.op == opAMD64ADDLconst || v.op == opSelect0 {
+						// ADDQconst is added here because we want to treat it as resultInArg0 for
+						// the purposes of desired registers, even though it is not an absolute requirement.
+						// This is because we'd rather implement it as ADDQ instead of LEAQ.
+						// Same for ADDLconst
+						// Select0 is added here to propagate the desired register to the tuple-generating instruction.
+						if opcodeTable[v.op].commutative {
+							desired.addList(v.args[1].ID, prefs)
+						}
+						desired.addList(v.args[0].ID, prefs)
+					}
+				}
+				for ; i >= 0; i-- {
+					val v = b.values[i]
+					val prefs = desired.remove(v.ID)
+					if prefs[0] == noRegister {
+						continue
+					}
+					// Phi desires go to phiPrefs (per-pred), so drop them from desired.avoid.
+					// The merge below re-adds any bits other entries still need.
+					for r in prefs {
+						if r != noRegister {
+							desired.avoid = desired.avoid.minus(regMaskAt(r))
+						}
+					}
+					// Propagate v's desired registers back to its args.
+					for pidx, a in v.args {
+						if headerLoop != nil && self.loopnest.b2l[b.preds[pidx].b.ID] == headerLoop {
+							// Skip direct back-edges to avoid pessimizing the loop body to skip a single reg-reg move.
+							// We check only the immediate loop; it is simple and empirically sufficient.
+							continue
+						}
+						phiPrefs[pidx].addList(a.ID, prefs)
+					}
+				}
+				for pidx, e in b.preds {
+					val p = e.b
+					changed = self.desired[p.ID].merge(&desired) || changed
+					changed = self.desired[p.ID].merge(&phiPrefs[pidx]) || changed
+				}
+			}
+			if !changed || (!self.loopnest.hasIrreducible && len(self.loopnest.loops) == 0) {
+				break
+			}
+		}
+	}
+
+	mut fn debugPrintLive(stage string, f *Func, live [][]LiveInfo, desired []DesiredState) {
+		fmt.printf("%s: live values at end of each block: %s\n", stage, f.name)
+		for b in f.blocks {
+			self.debugPrintLiveBlock(b, live[b.ID], &desired[b.ID])
+		}
+	}
+
+	mut fn debugPrintLiveBlock(b *Block, live []LiveInfo, desired *DesiredState) {
+		fmt.printf("  %s:", b)
+		slices.sortFunc(live, fn(a, b LiveInfo) int {
+			return cmp.compare(a.ID, b.ID)
+		})
+		for x in live {
+			fmt.printf(" v%d(%d)", x.ID, x.dist)
+			for e in desired.entries {
+				if e.ID != x.ID {
+					continue
+				}
+				fmt.printf("[")
+				var first = true
+				for r in e.regs {
+					if r == noRegister {
+						continue
+					}
+					if !first {
+						fmt.printf(",")
+					}
+					fmt.print(&self.registers[r])
+					first = false
+				}
+				fmt.printf("]")
+			}
+		}
+		if val avoid = desired.avoid; !avoid.empty() {
+			fmt.printf(" avoid=%v", self.regMaskString(avoid))
+		}
+		fmt.println()
+	}
+}
+
+struct EndReg {
+	r RegisterImpl
+	v *Value // pre-regalloc value held in this register (TODO: can we use ID here?)
+	c *Value // cached version of the value
+}
+
+struct StartReg {
+	r   RegisterImpl
+	v   *Value   // pre-regalloc value needed in this register
+	c   *Value   // cached version of the value
+	pos src.XPos // source position of use of this register
+}
+
+// isLeaf reports whether f performs any calls.
+fn isLeaf(f *Func) bool {
+	for b in f.blocks {
+		for v in b.values {
+			if v.op.isCall() && !v.op.isTailCall() {
+				// tail call is not counted as it does not save the return PC or need a frame
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Dummy value used to represent the value being held in a temporary register.
+var tmpVal Value
+
+struct EdgeState {
+	s    *RegAllocState
+	p, b *Block // edge goes from p->b.
+
+	// for each pre-regalloc value, a list of equivalent cached values
+	cache      map<ID, []*Value>
+	cachedVals []ID // (superset of) keys of the above map, for deterministic iteration
+
+	// map from location to the value it contains
+	contents map<Location, ContentRecord>
+
+	// desired destination locations
+	destinations []DstRecord
+	extra        []DstRecord
+
+	usedRegs              RegMask // registers currently holding something
+	uniqueRegs            RegMask // registers holding the only copy of a value
+	finalRegs             RegMask // registers holding final target
+	rematerializeableRegs RegMask // registers that hold rematerializeable values
+
+	// setup initializes the edge state for shuffling.
+	mut fn setup(idx int, srcReg []EndReg, dstReg []StartReg, stacklive []ID) {
+		if self.s.f.pass.debug > regDebug {
+			fmt.printf("edge %s->%s\n", self.p, self.b)
+		}
+
+		// Clear state.
+		clear(self.cache)
+		self.cachedVals = self.cachedVals[:0]
+		clear(self.contents)
+		self.usedRegs = RegMask()
+		self.uniqueRegs = RegMask()
+		self.finalRegs = RegMask()
+		self.rematerializeableRegs = RegMask()
+
+		// Live registers can be sources.
+		for x in srcReg {
+			self.set(&self.s.registers[x.r], x.v.ID, x.c, false, src.noXPos) // don't care the position of the source
+		}
+		// So can all of the spill locations.
+		for spillID in stacklive {
+			val v = self.s.orig[spillID]
+			val spill = self.s.values[v.ID].spill
+			if !self.s.sdom.isAncestorEq(spill.block, self.p) {
+				// Spills were placed that only dominate the uses found
+				// during the first regalloc pass. The edge fixup code
+				// can't use a spill location if the spill doesn't dominate
+				// the edge.
+				// We are guaranteed that if the spill doesn't dominate this edge,
+				// then the value is available in a register (because we called
+				// makeSpill for every value not in a register at the start
+				// of an edge).
+				continue
+			}
+			self.set(self.s.f.getHome(spillID), v.ID, spill, false, src.noXPos) // don't care the position of the source
+		}
+
+		// Figure out all the destinations we need.
+		var dsts = self.destinations[:0]
+		for x in dstReg {
+			dsts = append(dsts, DstRecord(&self.s.registers[x.r], x.v.ID, nil, x.pos))
+		}
+		// Phis need their args to end up in a specific location.
+		for v in self.b.values {
+			if v.op != opPhi {
+				break
+			}
+			val loc = self.s.f.getHome(v.ID)
+			if loc == nil {
+				continue
+			}
+			dsts = append(dsts, DstRecord(loc, v.args[idx].ID, &v.args[idx], v.pos))
+		}
+		self.destinations = dsts
+
+		if self.s.f.pass.debug > regDebug {
+			for vid in self.cachedVals {
+				val a = self.cache[vid]
+				for c in a {
+					fmt.printf("src %s: v%d cache=%s\n", self.s.f.getHome(c.ID), vid, c)
+				}
+			}
+			for d in self.destinations {
+				fmt.printf("dst %s: v%d\n", d.loc, d.vid)
+			}
+		}
+	}
+
+	// process generates code to move all the values to the right destination locations.
+	mut fn process() {
+		var dsts = self.destinations
+
+		// Process the destinations until they are all satisfied.
+		for len(dsts) > 0 {
+			var i = 0
+			for d in dsts {
+				if !self.processDest(d.loc, d.vid, d.splice, d.pos) {
+					// Failed - save for next iteration.
+					dsts[i] = d
+					i++
+				}
+			}
+			if i < len(dsts) {
+				// Made some progress. Go around again.
+				dsts = dsts[:i]
+
+				// Append any extras destinations we generated.
+				dsts = append(dsts, self.extra...)
+				self.extra = self.extra[:0]
+				continue
+			}
+
+			// We made no progress. That means that any
+			// remaining unsatisfied moves are in simple cycles.
+			// For example, A -> B -> C -> D -> A.
+			//   A ----> B
+			//   ^       |
+			//   |       |
+			//   |       v
+			//   D <---- C
+
+			// To break the cycle, we pick an unused register, say R,
+			// and put a copy of B there.
+			//   A ----> B
+			//   ^       |
+			//   |       |
+			//   |       v
+			//   D <---- C <---- R=copyofB
+			// When we resume the outer loop, the A->B move can now proceed,
+			// and eventually the whole cycle completes.
+
+			// Copy any cycle location to a temp register. This duplicates
+			// one of the cycle entries, allowing the just duplicated value
+			// to be overwritten and the cycle to proceed.
+			val d = dsts[0]
+			val loc = d.loc
+			val vid = self.contents[loc].vid
+			var c = self.contents[loc].c
+			val r = self.findRegFor(c.Type)
+			if self.s.f.pass.debug > regDebug {
+				fmt.printf("breaking cycle with v%d in %s:%s\n", vid, loc, c)
+			}
+			self.erase(r)
+			val pos = d.pos.withNotStmt()
+			if val _, isReg = loc.(*Register); isReg {
+				c = self.p.newValue1(pos, opCopy, c.Type, c)
+			} else {
+				c = self.p.newValue1(pos, opLoadReg, c.Type, c)
+			}
+			self.set(r, vid, c, false, pos)
+			if c.op == opLoadReg && self.s.isGReg(RegisterImpl(r.(*Register).num)) {
+				self.s.f.fatalf("process.OpLoadReg targeting g: " + c.longString())
+			}
+		}
+	}
+
+	// processDest generates code to put value vid into location loc. Returns true
+	// if progress was made.
+	mut fn processDest(loc Location, vid ID, splice **Value, pos src.XPos) bool {
+		var pos_ = pos
+		pos_ = pos_.withNotStmt()
+		val occupant = self.contents[loc]
+		if occupant.vid == vid {
+			// Value is already in the correct place.
+			self.contents[loc] = ContentRecord(vid, occupant.c, true, pos_)
+			if splice != nil {
+				(*splice).uses--
+				*splice = occupant.c
+				occupant.c.uses++
+			}
+			// Note: if splice==nil then c will appear dead. This is
+			// non-SSA formed code, so be careful after this pass not to run
+			// deadcode elimination.
+			if val _, ok = self.s.copies[occupant.c]; ok {
+				// The copy at occupant.c was used to avoid spill.
+				self.s.copies[occupant.c] = true
+			}
+			return true
+		}
+
+		// Check if we're allowed to clobber the destination location.
+		if len(self.cache[occupant.vid]) == 1 && !self.s.values[occupant.vid].rematerializeable && !opcodeTable[self.s.orig[occupant.vid].op].fixedReg {
+			// We can't overwrite the last copy
+			// of a value that needs to survive.
+			return false
+		}
+
+		// Copy from a source of v, register preferred.
+		val v = self.s.orig[vid]
+		var c *Value
+		var src Location
+		if self.s.f.pass.debug > regDebug {
+			fmt.printf("moving v%d to %s\n", vid, loc)
+			fmt.printf("sources of v%d:", vid)
+		}
+		if opcodeTable[v.op].fixedReg {
+			c = v
+			src = self.s.f.getHome(v.ID)
+		} else {
+			for w in self.cache[vid] {
+				val h = self.s.f.getHome(w.ID)
+				if self.s.f.pass.debug > regDebug {
+					fmt.printf(" %s:%s", h, w)
+				}
+				val _, isreg = h.(*Register)
+				if src == nil || isreg {
+					c = w
+					src = h
+				}
+			}
+		}
+		if self.s.f.pass.debug > regDebug {
+			if src != nil {
+				fmt.printf(" [use %s]\n", src)
+			} else {
+				fmt.printf(" [no source]\n")
+			}
+		}
+		val _, dstReg = loc.(*Register)
+
+		// Pre-clobber destination. This avoids the
+		// following situation:
+		//   - v is currently held in R0 and stacktmp0.
+		//   - We want to copy stacktmp1 to stacktmp0.
+		//   - We choose R0 as the temporary register.
+		// During the copy, both R0 and stacktmp0 are
+		// clobbered, losing both copies of v. Oops!
+		// Erasing the destination early means R0 will not
+		// be chosen as the temp register, as it will then
+		// be the last copy of v.
+		self.erase(loc)
+		var x *Value
+		if c == nil || self.s.values[vid].rematerializeable {
+			if !self.s.values[vid].rematerializeable {
+				self.s.f.fatalf("can't find source for %s->%s: %s\n", self.p, self.b, v.longString())
+			}
+			if dstReg {
+				// We want to rematerialize v into a register that is incompatible with v's op's register mask.
+				// Instead of setting the wrong register for the rematerialized v, we should find the right register
+				// for it and emit an additional copy to move to the desired register.
+				// For #70451.
+				if !self.s.regspec(v).outputs[0].regs.hasReg(RegisterImpl(loc.(*Register).num)) {
+					val _, srcReg = src.(*Register)
+					if srcReg {
+						// It exists in a valid register already, so just copy it to the desired register
+						// If src is a Register, c must have already been set.
+						x = self.p.newValue1(pos_, opCopy, c.Type, c)
+					} else {
+						// We need a tmp register
+						x = v.copyInto(self.p)
+						val r = self.findRegFor(x.Type)
+						self.erase(r)
+						// Rematerialize to the tmp register
+						self.set(r, vid, x, false, pos_)
+						// Copy from tmp to the desired register
+						x = self.p.newValue1(pos_, opCopy, x.Type, x)
+					}
+				} else {
+					x = v.copyInto(self.p)
+				}
+			} else {
+				// Rematerialize into stack slot. Need a free
+				// register to accomplish this.
+				val r = self.findRegFor(v.Type)
+				self.erase(r)
+				x = v.copyIntoWithXPos(self.p, pos_)
+				self.set(r, vid, x, false, pos_)
+				// Make sure we spill with the size of the slot, not the
+				// size of x (which might be wider due to our dropping
+				// of narrowing conversions).
+				x = self.p.newValue1(pos_, opStoreReg, loc.(LocalSlot).Type, x)
+			}
+		} else {
+			// Emit move from src to dst.
+			val _, srcReg = src.(*Register)
+			if srcReg {
+				if dstReg {
+					x = self.p.newValue1(pos_, opCopy, c.Type, c)
+				} else {
+					x = self.p.newValue1(pos_, opStoreReg, loc.(LocalSlot).Type, c)
+				}
+			} else {
+				if dstReg {
+					x = self.p.newValue1(pos_, opLoadReg, c.Type, c)
+				} else {
+					// mem->mem. Use temp register.
+					val r = self.findRegFor(c.Type)
+					self.erase(r)
+					val t = self.p.newValue1(pos_, opLoadReg, c.Type, c)
+					self.set(r, vid, t, false, pos_)
+					x = self.p.newValue1(pos_, opStoreReg, loc.(LocalSlot).Type, t)
+				}
+			}
+		}
+		self.set(loc, vid, x, true, pos_)
+		if x.op == opLoadReg && self.s.isGReg(RegisterImpl(loc.(*Register).num)) {
+			self.s.f.fatalf("processDest.OpLoadReg targeting g: " + x.longString())
+		}
+		if splice != nil {
+			(*splice).uses--
+			*splice = x
+			x.uses++
+		}
+		return true
+	}
+
+	// set changes the contents of location loc to hold the given value and its cached representative.
+	mut fn set(loc Location, vid ID, c *Value, final bool, pos src.XPos) {
+		self.s.f.setHome(c, loc)
+		self.contents[loc] = ContentRecord(vid, c, final, pos)
+		var a = self.cache[vid]
+		if len(a) == 0 {
+			self.cachedVals = append(self.cachedVals, vid)
+		}
+		a = append(a, c)
+		self.cache[vid] = a
+		if val r, ok = loc.(*Register); ok {
+			if self.usedRegs.hasReg(RegisterImpl(r.num)) {
+				self.s.f.fatalf("%v is already set (v%d/%v)", r, vid, c)
+			}
+			self.usedRegs = self.usedRegs.addReg(RegisterImpl(r.num))
+			if final {
+				self.finalRegs = self.finalRegs.addReg(RegisterImpl(r.num))
+			}
+			if len(a) == 1 {
+				self.uniqueRegs = self.uniqueRegs.addReg(RegisterImpl(r.num))
+			}
+			if len(a) == 2 {
+				if val t, ok = self.s.f.getHome(a[0].ID).(*Register); ok {
+					self.uniqueRegs = self.uniqueRegs.removeReg(RegisterImpl(t.num))
+				}
+			}
+			if self.s.values[vid].rematerializeable {
+				self.rematerializeableRegs = self.rematerializeableRegs.addReg(RegisterImpl(r.num))
+			}
+		}
+		if self.s.f.pass.debug > regDebug {
+			fmt.printf("%s\n", c.longString())
+			fmt.printf("v%d now available in %s:%s\n", vid, loc, c)
+		}
+	}
+
+	// erase removes any user of loc.
+	mut fn erase(loc Location) {
+		val cr = self.contents[loc]
+		if cr.c == nil {
+			return
+		}
+		val vid = cr.vid
+
+		if cr.final {
+			// Add a destination to move this value back into place.
+			// Make sure it gets added to the tail of the destination queue
+			// so we make progress on other moves first.
+			self.extra = append(self.extra, DstRecord(loc, cr.vid, nil, cr.pos))
+		}
+
+		// Remove c from the list of cached values.
+		var a = self.cache[vid]
+		for i, c in a {
+			if self.s.f.getHome(c.ID) == loc {
+				if self.s.f.pass.debug > regDebug {
+					fmt.printf("v%d no longer available in %s:%s\n", vid, loc, c)
+				}
+				a[i], a = a[len(a)-1], a[:len(a)-1]
+				break
+			}
+		}
+		self.cache[vid] = a
+
+		// Update register masks.
+		if val r, ok = loc.(*Register); ok {
+			self.usedRegs = self.usedRegs.removeReg(RegisterImpl(r.num))
+			if cr.final {
+				self.finalRegs = self.finalRegs.removeReg(RegisterImpl(r.num))
+			}
+			self.rematerializeableRegs = self.rematerializeableRegs.removeReg(RegisterImpl(r.num))
+		}
+		if len(a) == 1 {
+			if val r, ok = self.s.f.getHome(a[0].ID).(*Register); ok {
+				self.uniqueRegs = self.uniqueRegs.addReg(RegisterImpl(r.num))
+			}
+		}
+	}
+
+	// findRegFor finds a register we can use to make a temp copy of type typ.
+	mut fn findRegFor(typ *types.Type) Location {
+		// Which registers are possibilities.
+		val m = self.s.compatRegs(typ)
+
+		// Pick a register. In priority order:
+		// 1) an unused register
+		// 2) a non-unique register not holding a final value
+		// 3) a non-unique register
+		// 4) a register holding a rematerializeable value
+		var x = m.minus(self.usedRegs)
+		if !x.empty() {
+			return &self.s.registers[self.s.pickReg(x)]
+		}
+		x = m.minus(self.uniqueRegs).minus(self.finalRegs)
+		if !x.empty() {
+			return &self.s.registers[self.s.pickReg(x)]
+		}
+		x = m.minus(self.uniqueRegs)
+		if !x.empty() {
+			return &self.s.registers[self.s.pickReg(x)]
+		}
+		x = m.intersect(self.rematerializeableRegs)
+		if !x.empty() {
+			return &self.s.registers[self.s.pickReg(x)]
+		}
+
+		// No register is available.
+		// Pick a register to spill.
+		for vid in self.cachedVals {
+			val a = self.cache[vid]
+			for c in a {
+				if val r, ok = self.s.f.getHome(c.ID).(*Register); ok && m.hasReg(RegisterImpl(r.num)) {
+					if !c.rematerializeable() {
+						val x = self.p.newValue1(c.pos, opStoreReg, c.Type, c)
+						// Allocate a temp location to spill a register to.
+						val t = LocalSlot(n: self.s.f.newLocal(c.pos, c.Type), Type: c.Type)
+						// TODO: reuse these slots. They'll need to be erased first.
+						self.set(t, vid, x, false, c.pos)
+						if self.s.f.pass.debug > regDebug {
+							fmt.printf("  SPILL %s->%s %s\n", r, t, x.longString())
+						}
+					}
+					// r will now be overwritten by the caller. At some point
+					// later, the newly saved value will be moved back to its
+					// final destination in processDest.
+					return r
+				}
+			}
+		}
+
+		fmt.printf("m:%d unique:%d final:%d rematerializable:%d\n", m, self.uniqueRegs, self.finalRegs, self.rematerializeableRegs)
+		for vid in self.cachedVals {
+			val a = self.cache[vid]
+			for c in a {
+				fmt.printf("v%d: %s %s\n", vid, c, self.s.f.getHome(c.ID))
+			}
+		}
+		self.s.f.fatalf("can't find empty register on edge %s->%s", self.p, self.b)
+		return nil
+	}
+}
+
+struct ContentRecord {
+	vid   ID       // pre-regalloc value
+	c     *Value   // cached value
+	final bool     // this is a satisfied destination
+	pos   src.XPos // source position of use of the value
+}
+
+struct DstRecord {
+	loc    Location // register or stack slot
+	vid    ID       // pre-regalloc value it should contain
+	splice **Value  // place to store reference to the generating instruction
+	pos    src.XPos // source position of use of this location
+}
+
+struct LiveInfo {
+	pub ID   ID       // ID of value
+	dist i32    // # of instructions before next use
+	pos  src.XPos // source position of next use
+}
+
+// updateLive updates a given liveInfo slice with the contents of t
+fn updateLive(t *SparseMapPos, live []LiveInfo) []LiveInfo {
+	var live_ = live
+	live_ = live_[:0]
+	if cap(live_) < t.size() {
+		live_ = make([]LiveInfo, 0, t.size())
+	}
+	for e in t.contents() {
+		live_ = append(live_, LiveInfo(e.key, e.val, e.pos))
+	}
+	return live_
+}
+
+// branchDistance calculates the distance between a block and a
+// successor in pseudo-instructions. This is used to indicate
+// likeliness
+fn branchDistance(b *Block, s *Block) i32 {
+	if len(b.succs) == 2 {
+		if b.succs[0].b == s && b.likely == branchLikely ||
+			b.succs[1].b == s && b.likely == branchUnlikely {
+			return likelyDistance
+		}
+		if b.succs[0].b == s && b.likely == branchUnlikely ||
+			b.succs[1].b == s && b.likely == branchLikely {
+			return unlikelyDistance
+		}
+	}
+	// Note: the branch distance must be at least 1 to distinguish the control
+	// value use from the first user in a successor block.
+	return normalDistance
+}
+
+// A desiredState represents desired register assignments.
+struct DesiredState {
+	// Desired assignments will be small, so we just use a list
+	// of valueID+registers entries.
+	entries []DesiredStateEntry
+	// Registers that other values want to be in.  This value will
+	// contain at least the union of the regs fields of entries, but
+	// may contain additional entries for values that were once in
+	// this data structure but are no longer.
+	avoid RegMask
+
+	// get returns a list of desired registers for value vid.
+	mut fn get(vid ID) [4]RegisterImpl {
+		for e in self.entries {
+			if e.ID == vid {
+				return e.regs
+			}
+		}
+		return [4]RegisterImpl([noRegister, noRegister, noRegister, noRegister])
+	}
+
+	// add records that we'd like value vid to be in register r.
+	mut fn add(vid ID, r RegisterImpl) {
+		self.avoid = self.avoid.addReg(r)
+		for i, _ in self.entries {
+			val e = &self.entries[i]
+			if e.ID != vid {
+				continue
+			}
+			if e.regs[0] == r {
+				// Already known and highest priority
+				return
+			}
+			for var j = 1; j < len(e.regs); j++ {
+				if e.regs[j] == r {
+					// Move from lower priority to top priority
+					copy(e.regs[1:], e.regs[:j])
+					e.regs[0] = r
+					return
+				}
+			}
+			copy(e.regs[1:], e.regs[:])
+			e.regs[0] = r
+			return
+		}
+		self.entries = append(self.entries, DesiredStateEntry(vid, [4]RegisterImpl([r, noRegister, noRegister, noRegister])))
+	}
+
+	mut fn addList(vid ID, regs [4]RegisterImpl) {
+		// regs is in priority order, so iterate in reverse order.
+		for var i = len(regs) - 1; i >= 0; i-- {
+			val r = regs[i]
+			if r != noRegister {
+				self.add(vid, r)
+			}
+		}
+	}
+
+	// clobber erases any desired registers in the set m.
+	mut fn clobber(m RegMask) {
+		for var i = 0; i < len(self.entries); {
+			val e = &self.entries[i]
+			var j = 0
+			for r in e.regs {
+				if r != noRegister && !m.hasReg(r) {
+					e.regs[j] = r
+					j++
+				}
+			}
+			if j == 0 {
+				// No more desired registers for this value.
+				self.entries[i] = self.entries[len(self.entries)-1]
+				self.entries = self.entries[:len(self.entries)-1]
+				continue
+			}
+			for ; j < len(e.regs); j++ {
+				e.regs[j] = noRegister
+			}
+			i++
+		}
+		self.avoid = self.avoid.minus(m)
+	}
+
+	// reset prepares d for re-use.
+	mut fn reset() {
+		self.entries = self.entries[:0]
+		self.avoid = RegMask()
+	}
+
+	// copy copies a desired state from another desiredState x.
+	mut fn copy(x *DesiredState) {
+		self.entries = append(self.entries[:0], x.entries...)
+		self.avoid = x.avoid
+	}
+
+	// remove removes the desired registers for vid and returns them.
+	mut fn remove(vid ID) [4]RegisterImpl {
+		for i, _ in self.entries {
+			if self.entries[i].ID == vid {
+				val regs = self.entries[i].regs
+				self.entries[i] = self.entries[len(self.entries)-1]
+				self.entries = self.entries[:len(self.entries)-1]
+				return regs
+			}
+		}
+		return [4]RegisterImpl([noRegister, noRegister, noRegister, noRegister])
+	}
+
+	// merge merges another desired state x into d. Returns whether the set has
+	// changed
+	mut fn merge(x *DesiredState) bool {
+		val oldAvoid = self.avoid
+		self.avoid = self.avoid.union(x.avoid)
+		// There should only be a few desired registers, so
+		// linear insert is ok.
+		for e in x.entries {
+			self.addList(e.ID, e.regs)
+		}
+		return oldAvoid != self.avoid
+	}
+}
+struct DesiredStateEntry {
+	// (pre-regalloc) value
+	pub ID ID
+	// Registers it would like to be in, in priority order.
+	// Unused slots are filled with noRegister.
+	// For opcodes that return tuples, we track desired registers only
+	// for the first element of the tuple (see desiredSecondReg for
+	// tracking the desired register for second part of a tuple).
+	regs [4]RegisterImpl
+}
+

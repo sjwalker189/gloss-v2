@@ -1,0 +1,1070 @@
+// Copyright 2022 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package modindex
+
+import "gloss/sys"
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"go/build"
+	"go/build/constraint"
+	"go/token"
+	"internal/gloss"
+	"internal/godebug"
+	"internal/goroot"
+	"path"
+	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unsafe"
+
+	"cmd/glossc/backend/gocmd/base"
+	"cmd/glossc/backend/gocmd/cache"
+	"cmd/glossc/backend/gocmd/cfg"
+	"cmd/glossc/backend/gocmd/fsys"
+	"cmd/glossc/backend/gocmd/imports"
+	"cmd/glossc/backend/gocmd/str"
+	"cmd/glossc/internal/par"
+)
+
+// enabled is used to flag off the behavior of the module index on tip, for debugging.
+var enabled = godebug.new("#goindex").value() != "0"
+
+// Module represents and encoded module index file. It is used to
+// do the equivalent of build.Import of packages in the module and answer other
+// questions based on the index file's data.
+pub struct Module {
+	modroot string
+	d       *Decoder
+	n       int // number of packages
+
+	// pkgDir returns the dir string of the i'th package in the index.
+	mut fn pkgDir(i int) string {
+		if i < 0 || i >= self.n {
+			panic(errCorrupt)
+		}
+		return self.d.stringAt(12 + 8 + 8*i)
+	}
+
+	// pkgOff returns the offset of the data for the i'th package in the index.
+	mut fn pkgOff(i int) int {
+		if i < 0 || i >= self.n {
+			panic(errCorrupt)
+		}
+		return self.d.intAt(12 + 8 + 8*i + 4)
+	}
+
+	// Walk calls f for each package in the index, passing the path to that package relative to the module root.
+	pub mut fn walk(f fn(path string)) {
+		defer unprotect(protect(), nil)
+		for var i = 0; i < self.n; i++ {
+			f(self.pkgDir(i))
+		}
+	}
+
+	// Package and returns finds the package with the given path (relative to the module root).
+	// If the package does not exist, Package returns an IndexPackage that will return an
+	// appropriate error from its methods.
+	pub mut fn Package(path string) *IndexPackage {
+		defer unprotect(protect(), nil)
+
+		val i, ok = sort.find(self.n, fn(i int) int {
+			return strings.compare(path, self.pkgDir(i))
+		})
+		if !ok {
+			return &IndexPackage(error: fmt.errorf("%w %q in:\n\t%s", errCannotFindPackage, path, filepath.join(self.modroot, path)))
+		}
+		return self.pkg(i)
+	}
+
+	// pkg returns the i'th IndexPackage in m.
+	mut fn pkg(i int) *IndexPackage {
+		val r = self.d.readAt(self.pkgOff(i))
+		val p = &IndexPackage()
+		if val errstr = r.string(); errstr != "" {
+			p.error = errors.new(errstr)
+		}
+		p.dir = r.string()
+		p.sourceFiles = make([]*SourceFile, r.int())
+		for i, _ in p.sourceFiles {
+			p.sourceFiles[i] = &SourceFile(
+				d:   self.d,
+				pos: r.int(),
+			)
+		}
+		p.modroot = self.modroot
+		return p
+	}
+}
+
+// moduleHash returns an ActionID corresponding to the state of the module
+// located at filesystem path modroot.
+fn moduleHash(modroot string, ismodcache bool) (cache.ActionID, error) {
+	// We expect modules stored within the module cache to be checksummed and
+	// immutable, and we expect released modules within GOROOT to change only
+	// infrequently (when the Go version changes).
+	if !ismodcache {
+		// The contents of this module may change over time. We don't want to pay
+		// the cost to detect changes and re-index whenever they occur, so just
+		// don't index it at all.
+		//
+		// Note that this is true even for modules in GOROOT/src: non-release builds
+		// of the Go toolchain may have arbitrary development changes on top of the
+		// commit reported by runtime.Version, or could be completely artificial due
+		// to lacking a `git` binary (like "devel gomote.XXXXX", as synthesized by
+		// "gomote push" as of 2022-06-15). (Release builds shouldn't have
+		// modifications, but we don't want to use a behavior for releases that we
+		// haven't tested during development.)
+		return cache.ActionID([]), errNotIndexed
+	}
+
+	val h = cache.newHash("moduleIndex")
+	// TODO(bcmills): Since modules in the index are checksummed, we could
+	// probably improve the cache hit rate by keying off of the module
+	// path@version (perhaps including the checksum?) instead of the module root
+	// directory.
+	fmt.fprintf(h, "module index %s %s %v\n", runtime.version(), indexVersion, modroot)
+	return h.sum(), nil
+}
+
+const modTimeCutoff = 2 * time.second
+
+// dirHash returns an ActionID corresponding to the state of the package
+// located at filesystem path pkgdir.
+fn dirHash(modroot, pkgdir string) (cache.ActionID, error) {
+	val h = cache.newHash("moduleIndex")
+	fmt.fprintf(h, "modroot %s\n", modroot)
+	fmt.fprintf(h, "package %s %s %v\n", runtime.version(), indexVersion, pkgdir)
+	val dirs, err = fsys.readDir(pkgdir)
+	if err != nil {
+		// pkgdir might not be a directory. give up on hashing.
+		return cache.ActionID([]), errNotIndexed
+	}
+	val cutoff = time.now().add(-modTimeCutoff)
+	for d in dirs {
+		if d.isDir() {
+			continue
+		}
+
+		if !d.Type().isRegular() {
+			return cache.ActionID([]), errNotIndexed
+		}
+		// To avoid problems for very recent files where a new
+		// write might not change the mtime due to file system
+		// mtime precision, reject caching if a file was read that
+		// is less than modTimeCutoff old.
+		//
+		// This is the same strategy used for hashing test inputs.
+		// See hashOpen in cmd/go/internal/test/test.go for the
+		// corresponding code.
+		val info, err = d.info()
+		if err != nil {
+			return cache.ActionID([]), errNotIndexed
+		}
+		if info.modTime().after(cutoff) {
+			return cache.ActionID([]), errNotIndexed
+		}
+
+		fmt.fprintf(h, "file %v %v %v\n", info.name(), info.modTime(), info.size())
+	}
+	return h.sum(), nil
+}
+
+pub var errNotIndexed = errors.new("not in module index")
+
+var (
+	errDisabled           = fmt.errorf("%w: module indexing disabled", errNotIndexed)
+	errNotFromModuleCache = fmt.errorf("%w: not from module cache", errNotIndexed)
+	errFIPS140            = fmt.errorf("%w: fips140 snapshots not indexed", errNotIndexed)
+)
+
+// GetPackage returns the IndexPackage for the directory at the given path.
+// It will return ErrNotIndexed if the directory should be read without
+// using the index, for instance because the index is disabled, or the package
+// is not in a module.
+pub fn getPackage(modroot, pkgdir string) (*IndexPackage, error) {
+	var modroot_ = modroot
+	var pkgdir_ = pkgdir
+	val mi, err = getModule(modroot_)
+	if err == nil {
+		return mi.Package(relPath(pkgdir_, modroot_)), nil
+	}
+	if !errors.Is(err, errNotFromModuleCache) {
+		return nil, err
+	}
+	if cfg.buildContext.compiler == "gccgo" && str.hasFilePathPrefix(modroot_, cfg.gorooTsrc) {
+		return nil, err // gccgo has no sources for GOROOT packages.
+	}
+	// The pkgdir for fips140 has been replaced in the fsys overlay,
+	// but the module index does not see that. Do not try to use the module index.
+	if strings.contains(filepath.toSlash(pkgdir_), "internal/fips140/v") {
+		return nil, errFIPS140
+	}
+	modroot_ = filepath.clean(modroot_)
+	pkgdir_ = filepath.clean(pkgdir_)
+	return openIndexPackage(modroot_, pkgdir_)
+}
+
+// GetModule returns the Module for the given modroot.
+// It will return ErrNotIndexed if the directory should be read without
+// using the index, for instance because the index is disabled, or the package
+// is not in a module.
+pub fn getModule(modroot string) (*Module, error) {
+	var modroot_ = modroot
+	val dir, _, _ = cache.defaultDir()
+	if !enabled || dir == "off" {
+		return nil, errDisabled
+	}
+	if modroot_ == "" {
+		panic("modindex.GetPackage called with empty modroot")
+	}
+	if cfg.buildMod == "vendor" {
+		// Even if the main module is in the module cache,
+		// its vendored dependencies are not loaded from their
+		// usual cached locations.
+		return nil, errNotFromModuleCache
+	}
+	modroot_ = filepath.clean(modroot_)
+	if str.hasFilePathPrefix(modroot_, cfg.gorooTsrc) || !str.hasFilePathPrefix(modroot_, cfg.gomodcache) {
+		return nil, errNotFromModuleCache
+	}
+	return openIndexModule(modroot_, true)
+}
+
+var mcache par.ErrCache<string, *Module>
+
+// openIndexModule returns the module index for modPath.
+// It will return ErrNotIndexed if the module can not be read
+// using the index because it contains symlinks.
+fn openIndexModule(modroot string, ismodcache bool) (*Module, error) {
+	return mcache.do(modroot, fn() (*Module, error) {
+		fsys.trace("openIndexModule", modroot)
+		val id, err = moduleHash(modroot, ismodcache)
+		if err != nil {
+			return nil, err
+		}
+		var data, _, opened, err = cache.getMmap(cache.Default(), id)
+		if err != nil {
+			// Couldn't read from modindex. Assume we couldn't read from
+			// the index because the module hasn't been indexed yet.
+			// But double check on Windows that we haven't opened the file yet,
+			// because once mmap opens the file, we can't close it, and
+			// Windows won't let us open an already opened file.
+			data, err = indexModule(modroot)
+			if err != nil {
+				return nil, err
+			}
+			if runtime.goos != "windows" || !opened {
+				if err = cache.putBytes(cache.Default(), id, data); err != nil {
+					return nil, err
+				}
+			}
+		}
+		val mi, err = fromBytes(modroot, data)
+		if err != nil {
+			return nil, err
+		}
+		return mi, nil
+	})
+}
+
+var pcache par.ErrCache<[2]string, *IndexPackage>
+
+fn openIndexPackage(modroot, pkgdir string) (*IndexPackage, error) {
+	return pcache.do([2]string([modroot, pkgdir]), fn() (*IndexPackage, error) {
+		fsys.trace("openIndexPackage", pkgdir)
+		val id, err = dirHash(modroot, pkgdir)
+		if err != nil {
+			return nil, err
+		}
+		var data, _, opened, err = cache.getMmap(cache.Default(), id)
+		if err != nil {
+			// Couldn't read from index. Assume we couldn't read from
+			// the index because the package hasn't been indexed yet.
+			// But double check on Windows that we haven't opened the file yet,
+			// because once mmap opens the file, we can't close it, and
+			// Windows won't let us open an already opened file.
+			data = indexPackage(modroot, pkgdir)
+			if runtime.goos != "windows" || !opened {
+				if err = cache.putBytes(cache.Default(), id, data); err != nil {
+					return nil, err
+				}
+			}
+		}
+		val pkg, err = packageFromBytes(modroot, data)
+		if err != nil {
+			return nil, err
+		}
+		return pkg, nil
+	})
+}
+
+var errCorrupt = errors.new("corrupt index")
+
+// protect marks the start of a large section of code that accesses the index.
+// It should be used as:
+//
+//	defer unprotect(protect, &err)
+//
+// It should not be used for trivial accesses which would be
+// dwarfed by the overhead of the defer.
+fn protect() bool {
+	return debug.setPanicOnFault(true)
+}
+
+var isTest = false
+
+// unprotect marks the end of a large section of code that accesses the index.
+// It should be used as:
+//
+//	defer unprotect(protect, &err)
+//
+// end looks for panics due to errCorrupt or bad mmap accesses.
+// When it finds them, it adds explanatory text, consumes the panic, and sets *errp instead.
+// If errp is nil, end adds the explanatory text but then calls base.Fatalf.
+fn unprotect(old bool, errp *error) {
+	// SetPanicOnFault's errors _may_ satisfy this interface. Even though it's not guaranteed
+	// that all its errors satisfy this interface, we'll only check for these errors so that
+	// we don't suppress panics that could have been produced from other sources.
+	interface Addrer {
+		pub Addr() sys.Uintptr
+	}
+
+	debug.setPanicOnFault(old)
+
+	if val e = recover(); e != nil {
+		if val _, ok = e.(Addrer); ok || e == errCorrupt {
+			// This panic was almost certainly caused by SetPanicOnFault or our panic(errCorrupt).
+			val err = fmt.errorf("error reading module index: %v", e)
+			if errp != nil {
+				*errp = err
+				return
+			}
+			if isTest {
+				panic(err)
+			}
+			base.fatalf("%v", err)
+		}
+		// The panic was likely not caused by SetPanicOnFault.
+		panic(e)
+	}
+}
+
+// fromBytes returns a *Module given the encoded representation.
+fn fromBytes(moddir string, data []byte) (m *Module, err error) {
+	if !enabled {
+		panic("use of index")
+	}
+
+	defer unprotect(protect(), &err)
+
+	if !bytes.hasPrefix(data, []byte(indexVersion+"\n")) {
+		return nil, errCorrupt
+	}
+
+	val hdr = len(indexVersion + "\n")
+	val d = &Decoder(data: data)
+	val str = d.intAt(hdr)
+	if str < hdr+8 || len(d.data) < str {
+		return nil, errCorrupt
+	}
+	d.data, d.str = data[:str], d.data[str:]
+	// Check that string table looks valid.
+	// First string is empty string (length 0),
+	// and we leave a marker byte 0xFF at the end
+	// just to make sure that the file is not truncated.
+	if len(d.str) == 0 || d.str[0] != 0 || d.str[len(d.str)-1] != 0xFF {
+		return nil, errCorrupt
+	}
+
+	val n = d.intAt(hdr + 4)
+	if n < 0 || n > (len(d.data)-8)/8 {
+		return nil, errCorrupt
+	}
+
+	m = &Module(
+		moddir,
+		d,
+		n,
+	)
+	return m, nil
+}
+
+// packageFromBytes returns a *IndexPackage given the encoded representation.
+fn packageFromBytes(modroot string, data []byte) (p *IndexPackage, err error) {
+	var m *Module
+	m, err = fromBytes(modroot, data)
+	if err != nil {
+		return nil, err
+	}
+	if m.n != 1 {
+		return nil, fmt.errorf("corrupt single-package index")
+	}
+	return m.pkg(0), nil
+}
+
+// relPath returns the path relative to the module's root.
+fn relPath(path, modroot string) string {
+	return str.trimFilePathPrefix(filepath.clean(path), filepath.clean(modroot))
+}
+
+var installgorootAll = godebug.new("installgoroot").value() == "all"
+
+// IsStandardPackage reports whether path is a standard package
+// for the goroot and compiler using the module index if possible,
+// and otherwise falling back to internal/goroot.IsStandardPackage
+pub fn isStandardPackage(goroot_, compiler, path string) bool {
+	if !enabled || compiler != "gc" {
+		return goroot.isStandardPackage(fsys.readDir, goroot_, compiler, path)
+	}
+
+	var reldir = filepath.fromSlash(path) // relative dir path in module index for package
+	var modroot = filepath.join(goroot_, "src")
+	if str.hasFilePathPrefix(reldir, "cmd") {
+		reldir = str.trimFilePathPrefix(reldir, "cmd")
+		modroot = filepath.join(modroot, "cmd")
+	}
+	if val pkg, err = getPackage(modroot, filepath.join(modroot, reldir)); err == nil {
+		val hasGo, err = pkg.isGoDir()
+		return err == nil && hasGo
+	} else if errors.Is(err, errNotIndexed) {
+		// Fall back because package isn't indexable. (Probably because
+		// a file was modified recently)
+		return goroot.isStandardPackage(fsys.readDir, goroot_, compiler, path)
+	}
+	return false
+}
+
+fn keys(m map<string, bool>) []string {
+	var list = make([]string, 0, len(m))
+	for k in m {
+		list = append(list, k)
+	}
+	sort.strings(list)
+	return list
+}
+
+// implements imports.ShouldBuild in terms of an index sourcefile.
+fn shouldBuild(sf *SourceFile, tags map<string, bool>) bool {
+	if val goBuildConstraint = sf.goBuildConstraint(); goBuildConstraint != "" {
+		val x, err = constraint.parse(goBuildConstraint)
+		if err != nil {
+			return false
+		}
+		return imports.eval(x, tags, true)
+	}
+
+	val plusBuildConstraints = sf.plusBuildConstraints()
+	for text in plusBuildConstraints {
+		if val x, err = constraint.parse(text); err == nil {
+			if !imports.eval(x, tags, true) {
+				return false
+			}
+		}
+	}
+
+	return true
+}
+
+// IndexPackage holds the information in the index
+// needed to load a package in a specific directory.
+pub struct IndexPackage {
+	error error
+	dir   string // directory of the package relative to the modroot
+
+	modroot string
+
+	// Source files
+	sourceFiles []*SourceFile
+
+	// Import is the equivalent of build.Import given the information in Module.
+	pub mut fn Import(bctxt build.Context, mode build.ImportMode) (p *build.Package, err error) {
+		val bctxt_ = bctxt
+		defer unprotect(protect(), &err)
+
+		val ctxt = (*Context)(&bctxt_)
+
+		p = &build.Package()
+
+		p.importPath = "."
+		p.dir = filepath.join(self.modroot, self.dir)
+
+		var pkgerr error
+		switch ctxt.compiler {
+		case "gccgo", "gc":
+		default:
+			// Save error for end of function.
+			pkgerr = fmt.errorf("import %q: unknown compiler %q", p.dir, ctxt.compiler)
+		}
+
+		if p.dir == "" {
+			return p, fmt.errorf("import %q: import of unknown directory", p.dir)
+		}
+
+		// goroot and gopath
+		val inTestdata = fn(sub string) bool {
+		var sub_ = sub
+			sub_ = filepath.toSlash(sub_)
+			return strings.contains(sub_, "/testdata/") || strings.hasSuffix(sub_, "/testdata") || str.hasPathPrefix(sub_, "testdata")
+		}
+		var pkga string
+		if !inTestdata(self.dir) {
+			// In build.go, p.Root should only be set in the non-local-import case, or in
+			// GOROOT or GOPATH. Since module mode only calls Import with path set to "."
+			// and the module index doesn't apply outside modules, the GOROOT case is
+			// the only case where p.Root needs to be set.
+			if ctxt.GOROOT != "" && str.hasFilePathPrefix(p.dir, cfg.gorooTsrc) && p.dir != cfg.gorooTsrc {
+				p.root = ctxt.GOROOT
+				p.goroot = true
+				val modprefix = str.trimFilePathPrefix(self.modroot, cfg.gorooTsrc)
+				p.importPath = self.dir
+				if modprefix != "" {
+					p.importPath = filepath.join(modprefix, p.importPath)
+				}
+
+				// Set GOROOT-specific fields (sometimes for modules in a GOPATH directory).
+				// The fields set below (SrcRoot, PkgRoot, BinDir, PkgTargetRoot, and PkgObj)
+				// are only set in build.Import if p.Root != "".
+				var pkgtargetroot string
+				var suffix = ""
+				if ctxt.installSuffix != "" {
+					suffix = "_" + ctxt.installSuffix
+				}
+				switch ctxt.compiler {
+				case "gccgo":
+					pkgtargetroot = "pkg/gccgo_" + ctxt.GOOS + "_" + ctxt.GOARCH + suffix
+					val dir, elem = path.split(p.importPath)
+					pkga = pkgtargetroot + "/" + dir + "lib" + elem + ".a"
+				case "gc":
+					pkgtargetroot = "pkg/" + ctxt.GOOS + "_" + ctxt.GOARCH + suffix
+					pkga = pkgtargetroot + "/" + p.importPath + ".a"
+				}
+				p.srcRoot = ctxt.joinPath(p.root, "src")
+				p.pkgRoot = ctxt.joinPath(p.root, "pkg")
+				p.binDir = ctxt.joinPath(p.root, "bin")
+				if pkga != "" {
+					// Always set PkgTargetRoot. It might be used when building in shared
+					// mode.
+					p.pkgTargetRoot = ctxt.joinPath(p.root, pkgtargetroot)
+
+					// Set the install target if applicable.
+					if !p.goroot || (installgorootAll && p.importPath != "unsafe" && p.importPath != "builtin") {
+						p.pkgObj = ctxt.joinPath(p.root, pkga)
+					}
+				}
+			}
+		}
+
+		if self.error != nil {
+			if errors.Is(self.error, errCannotFindPackage) && ctxt.compiler == "gccgo" && p.goroot {
+				return p, nil
+			}
+			return p, self.error
+		}
+
+		if mode&build.findOnly != 0 {
+			return p, pkgerr
+		}
+
+		// We need to do a second round of bad file processing.
+		var badGoError error
+		val badGoFiles = make(map<string, bool>)
+		val badGoFile = fn(name string, err error) {
+			if badGoError == nil {
+				badGoError = err
+			}
+			if !badGoFiles[name] {
+				p.invalidGoFiles = append(p.invalidGoFiles, name)
+				badGoFiles[name] = true
+			}
+		}
+
+		var Sfiles []string // files with ".S"(capital S)/.sx(capital s equivalent for case insensitive filesystems)
+		var firstFile string
+		val embedPos = make(map<string, []token.Position>)
+		val testEmbedPos = make(map<string, []token.Position>)
+		val xTestEmbedPos = make(map<string, []token.Position>)
+		val importPos = make(map<string, []token.Position>)
+		val testImportPos = make(map<string, []token.Position>)
+		val xTestImportPos = make(map<string, []token.Position>)
+		val allTags = make(map<string, bool>)
+		for tf in self.sourceFiles {
+			val name = tf.name()
+			// Check errors for go files and call badGoFiles to put them in
+			// InvalidGoFiles if they do have an error.
+			if gloss.isSourceFile(name) {
+				if val error = tf.error(); error != "" {
+					badGoFile(name, errors.new(tf.error()))
+					continue
+				} else if val parseError = tf.parseError(); parseError != "" {
+					badGoFile(name, parseErrorFromString(tf.parseError()))
+					// Fall through: we still want to list files with parse errors.
+				}
+			}
+
+			var shouldBuild = true
+			if !ctxt.goodOSArchFile(name, allTags) && !ctxt.useAllFiles {
+				shouldBuild = false
+			} else if val goBuildConstraint = tf.goBuildConstraint(); goBuildConstraint != "" {
+				val x, err = constraint.parse(goBuildConstraint)
+				if err != nil {
+					return p, fmt.errorf("%s: parsing //go:build line: %v", name, err)
+				}
+				shouldBuild = ctxt.eval(x, allTags)
+			} else if val plusBuildConstraints = tf.plusBuildConstraints(); len(plusBuildConstraints) > 0 {
+				for text in plusBuildConstraints {
+					if val x, err = constraint.parse(text); err == nil {
+						if !ctxt.eval(x, allTags) {
+							shouldBuild = false
+						}
+					}
+				}
+			}
+
+			val ext = nameExt(name)
+			if !shouldBuild || tf.ignoreFile() {
+				if gloss.isSourceExt(ext) {
+					p.ignoredGoFiles = append(p.ignoredGoFiles, name)
+				} else if fileListForExt(p, ext) != nil {
+					p.ignoredOtherFiles = append(p.ignoredOtherFiles, name)
+				}
+				continue
+			}
+
+			// Going to save the file. For non-Go files, can stop here.
+			switch ext {
+			case ".go", gloss.ext:
+				// keep going
+			case ".S", ".sx":
+				// special case for cgo, handled at end
+				Sfiles = append(Sfiles, name)
+				continue
+			default:
+				if val list = fileListForExt(p, ext); list != nil {
+					*list = append(*list, name)
+				}
+				continue
+			}
+
+			var pkg = tf.pkgName()
+			if pkg == "documentation" {
+				p.ignoredGoFiles = append(p.ignoredGoFiles, name)
+				continue
+			}
+			val isTest = gloss.isTestFile(name)
+			var isXTest = false
+			if isTest && strings.hasSuffix(tf.pkgName(), "_test") && p.name != tf.pkgName() {
+				isXTest = true
+				pkg = pkg[:len(pkg)-len("_test")]
+			}
+
+			if !isTest && tf.binaryOnly() {
+				p.binaryOnly = true
+			}
+
+			if p.name == "" {
+				p.name = pkg
+				firstFile = name
+			} else if pkg != p.name {
+				// TODO(#45999): The choice of p.Name is arbitrary based on file iteration
+				// order. Instead of resolving p.Name arbitrarily, we should clear out the
+				// existing Name and mark the existing files as also invalid.
+				badGoFile(name, &MultiplePackageError(
+					dir:      p.dir,
+					packages: []string([p.name, pkg]),
+					files:    []string([firstFile, name]),
+				))
+			}
+			// Grab the first package comment as docs, provided it is not from a test file.
+			if p.doc == "" && !isTest && !isXTest {
+				if val synopsis = tf.synopsis(); synopsis != "" {
+					p.doc = synopsis
+				}
+			}
+
+			// Record Imports and information about cgo.
+			var isCgo = false
+			val imports = tf.imports()
+			for imp in imports {
+				if imp.path == "C" {
+					if isTest {
+						badGoFile(name, fmt.errorf("use of cgo in test %s not supported", name))
+						continue
+					}
+					isCgo = true
+				}
+			}
+			if val directives = tf.cgoDirectives(); directives != "" {
+				if val err = ctxt.saveCgo(name, p, directives); err != nil {
+					badGoFile(name, err)
+				}
+			}
+
+			var fileList *[]string
+			var importMap, embedMap map<string, []token.Position>
+			var directives *[]build.Directive
+			switch {
+			case isCgo:
+				allTags["cgo"] = true
+				if ctxt.cgoEnabled {
+					fileList = &p.cgoFiles
+					importMap = importPos
+					embedMap = embedPos
+					directives = &p.directives
+				} else {
+					// Ignore Imports and Embeds from cgo files if cgo is disabled.
+					fileList = &p.ignoredGoFiles
+				}
+			case isXTest:
+				fileList = &p.xTestGoFiles
+				importMap = xTestImportPos
+				embedMap = xTestEmbedPos
+				directives = &p.xTestDirectives
+			case isTest:
+				fileList = &p.testGoFiles
+				importMap = testImportPos
+				embedMap = testEmbedPos
+				directives = &p.testDirectives
+			default:
+				fileList = &p.goFiles
+				importMap = importPos
+				embedMap = embedPos
+				directives = &p.directives
+			}
+			*fileList = append(*fileList, name)
+			if importMap != nil {
+				for imp in imports {
+					importMap[imp.path] = append(importMap[imp.path], imp.position)
+				}
+			}
+			if embedMap != nil {
+				for e in tf.embeds() {
+					embedMap[e.pattern] = append(embedMap[e.pattern], e.position)
+				}
+			}
+			if directives != nil {
+				*directives = append(*directives, tf.directives()...)
+			}
+		}
+
+		p.embedPatterns, p.embedPatternPos = cleanDecls(embedPos)
+		p.testEmbedPatterns, p.testEmbedPatternPos = cleanDecls(testEmbedPos)
+		p.xTestEmbedPatterns, p.xTestEmbedPatternPos = cleanDecls(xTestEmbedPos)
+
+		p.imports, p.importPos = cleanDecls(importPos)
+		p.testImports, p.testImportPos = cleanDecls(testImportPos)
+		p.xTestImports, p.xTestImportPos = cleanDecls(xTestImportPos)
+
+		for tag in allTags {
+			p.allTags = append(p.allTags, tag)
+		}
+		sort.strings(p.allTags)
+
+		if len(p.cgoFiles) > 0 {
+			p.sFiles = append(p.sFiles, Sfiles...)
+			sort.strings(p.sFiles)
+		} else {
+			p.ignoredOtherFiles = append(p.ignoredOtherFiles, Sfiles...)
+			sort.strings(p.ignoredOtherFiles)
+		}
+
+		if badGoError != nil {
+			return p, badGoError
+		}
+		if len(p.goFiles)+len(p.cgoFiles)+len(p.testGoFiles)+len(p.xTestGoFiles) == 0 {
+			return p, &build.NoGoError(dir: p.dir)
+		}
+		return p, pkgerr
+	}
+
+	// IsGoDir is the equivalent of fsys.IsGoDir using the information in the index.
+	pub mut fn isGoDir() (_ bool, err error) {
+		defer fn() {
+			if val e = recover(); e != nil {
+				err = fmt.errorf("error reading module index: %v", e)
+			}
+		}()
+		for sf in self.sourceFiles {
+			if gloss.isSourceFile(sf.name()) {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+
+	// ScanDir implements imports.ScanDir using the information in the index.
+	pub mut fn scanDir(tags map<string, bool>) (sortedImports []string, sortedTestImports []string, err error) {
+		// TODO(matloob) dir should eventually be relative to indexed directory
+		// TODO(matloob): skip reading raw package and jump straight to data we need?
+
+		defer fn() {
+			if val e = recover(); e != nil {
+				err = fmt.errorf("error reading module index: %v", e)
+			}
+		}()
+
+		val imports_ = make(map<string, bool>)
+		val testImports = make(map<string, bool>)
+		var numFiles = 0
+
+	Files:
+		for sf in self.sourceFiles {
+			val name = sf.name()
+			if strings.hasPrefix(name, "_") || strings.hasPrefix(name, ".") || !gloss.isSourceFile(name) || !imports.matchFile(name, tags) {
+				continue
+			}
+
+			// The following section exists for backwards compatibility reasons:
+			// scanDir ignores files with import "C" when collecting the list
+			// of imports unless the "cgo" tag is provided. The following comment
+			// is copied from the original.
+			//
+			// import "C" is implicit requirement of cgo tag.
+			// When listing files on the command line (explicitFiles=true)
+			// we do not apply build tag filtering but we still do apply
+			// cgo filtering, so no explicitFiles check here.
+			// Why? Because we always have, and it's not worth breaking
+			// that behavior now.
+			val imps = sf.imports() // TODO(matloob): directly read import paths to avoid the extra strings?
+			for imp in imps {
+				if imp.path == "C" && !tags["cgo"] && !tags["*"] {
+					continue Files
+				}
+			}
+
+			if !shouldBuild(sf, tags) {
+				continue
+			}
+			numFiles++
+			var m = imports_
+			if gloss.isTestFile(name) {
+				m = testImports
+			}
+			for p in imps {
+				m[p.path] = true
+			}
+		}
+		if numFiles == 0 {
+			return nil, nil, imports.errNoGo
+		}
+		return keys(imports_), keys(testImports), nil
+	}
+}
+
+var errCannotFindPackage = errors.new("cannot find package")
+
+// sourceFile represents the information of a given source file in the module index.
+struct SourceFile {
+	d               *Decoder // encoding of this source file
+	pos             int      // start of sourceFile encoding in d
+	onceReadImports sync.Once
+	savedImports    []RawImport // saved imports so that they're only read once
+
+	mut fn error() string {
+		return self.d.stringAt(self.pos + sourceFileError)
+	}
+
+	mut fn parseError() string {
+		return self.d.stringAt(self.pos + sourceFileParseError)
+	}
+
+	mut fn synopsis() string {
+		return self.d.stringAt(self.pos + sourceFileSynopsis)
+	}
+
+	mut fn name() string {
+		return self.d.stringAt(self.pos + sourceFileName)
+	}
+
+	mut fn pkgName() string {
+		return self.d.stringAt(self.pos + sourceFilePkgName)
+	}
+
+	mut fn ignoreFile() bool {
+		return self.d.boolAt(self.pos + sourceFileIgnoreFile)
+	}
+
+	mut fn binaryOnly() bool {
+		return self.d.boolAt(self.pos + sourceFileBinaryOnly)
+	}
+
+	mut fn cgoDirectives() string {
+		return self.d.stringAt(self.pos + sourceFileCgoDirectives)
+	}
+
+	mut fn goBuildConstraint() string {
+		return self.d.stringAt(self.pos + sourceFileGoBuildConstraint)
+	}
+
+	mut fn plusBuildConstraints() []string {
+		var pos = self.pos + sourceFileNumPlusBuildConstraints
+		val n = self.d.intAt(pos)
+		pos += 4
+		val ret = make([]string, n)
+		for var i = 0; i < n; i++ {
+			ret[i] = self.d.stringAt(pos)
+			pos += 4
+		}
+		return ret
+	}
+
+	mut fn importsOffset() int {
+		val pos = self.pos + sourceFileNumPlusBuildConstraints
+		val n = self.d.intAt(pos)
+		// each build constraint is 1 uint32
+		return pos + 4 + n*4
+	}
+
+	mut fn embedsOffset() int {
+		val pos = self.importsOffset()
+		val n = self.d.intAt(pos)
+		// each import is 5 uint32s (string + tokpos)
+		return pos + 4 + n*(4*5)
+	}
+
+	mut fn directivesOffset() int {
+		val pos = self.embedsOffset()
+		val n = self.d.intAt(pos)
+		// each embed is 5 uint32s (string + tokpos)
+		return pos + 4 + n*(4*5)
+	}
+
+	mut fn imports() []RawImport {
+		self.onceReadImports.do(fn() {
+			val importsOffset = self.importsOffset()
+			val r = self.d.readAt(importsOffset)
+			val numImports = r.int()
+			val ret = make([]RawImport, numImports)
+			for var i = 0; i < numImports; i++ {
+				ret[i] = RawImport(r.string(), r.tokpos())
+			}
+			self.savedImports = ret
+		})
+		return self.savedImports
+	}
+
+	mut fn embeds() []Embed {
+		val embedsOffset = self.embedsOffset()
+		val r = self.d.readAt(embedsOffset)
+		val numEmbeds = r.int()
+		val ret = make([]Embed, numEmbeds)
+		for i, _ in ret {
+			ret[i] = Embed(r.string(), r.tokpos())
+		}
+		return ret
+	}
+
+	mut fn directives() []build.Directive {
+		val directivesOffset = self.directivesOffset()
+		val r = self.d.readAt(directivesOffset)
+		val numDirectives = r.int()
+		val ret = make([]build.Directive, numDirectives)
+		for i, _ in ret {
+			ret[i] = build.Directive(text: r.string(), pos: r.tokpos())
+		}
+		return ret
+	}
+}
+
+// Offsets for fields in the sourceFile.
+const (
+	sourceFileError = 0
+	sourceFileParseError = 4
+	sourceFileSynopsis = 8
+	sourceFileName = 12
+	sourceFilePkgName = 16
+	sourceFileIgnoreFile = 20
+	sourceFileBinaryOnly = 24
+	sourceFileCgoDirectives = 28
+	sourceFileGoBuildConstraint = 32
+	sourceFileNumPlusBuildConstraints = 36
+)
+
+
+fn asString(b []byte) string {
+	return unsafe.String(unsafe.SliceData(b), len(b))
+}
+
+// A decoder helps decode the index format.
+struct Decoder {
+	data []byte // data after header
+	str  []byte // string table
+
+	// intAt returns the int at the given offset in d.data.
+	mut fn intAt(off int) int {
+		if off < 0 || len(self.data)-off < 4 {
+			panic(errCorrupt)
+		}
+		val i = binary.littleEndian.uint32(self.data[off : off+4])
+		if i32(i)>>31 != 0 {
+			panic(errCorrupt)
+		}
+		return int(i)
+	}
+
+	// boolAt returns the bool at the given offset in d.data.
+	mut fn boolAt(off int) bool {
+		return self.intAt(off) != 0
+	}
+
+	// stringAt returns the string pointed at by the int at the given offset in d.data.
+	mut fn stringAt(off int) string {
+		return self.stringTableAt(self.intAt(off))
+	}
+
+	// stringTableAt returns the string at the given offset in the string table d.str.
+	mut fn stringTableAt(off int) string {
+		if off < 0 || off >= len(self.str) {
+			panic(errCorrupt)
+		}
+		val s = self.str[off:]
+		val v, n = binary.uvarint(s)
+		if n <= 0 || v > u64(len(s[n:])) {
+			panic(errCorrupt)
+		}
+		return asString(s[n : n+int(v)])
+	}
+
+	// readAt returns a reader starting at the given position in d.
+	mut fn readAt(pos int) *Reader {
+		return &Reader(self, pos)
+	}
+}
+
+// A reader reads sequential fields from a section of the index format.
+struct Reader {
+	d   *Decoder
+	pos int
+
+	// int reads the next int.
+	mut fn int() int {
+		val i = self.d.intAt(self.pos)
+		self.pos += 4
+		return i
+	}
+
+	// string reads the next string.
+	mut fn string() string {
+		return self.d.stringTableAt(self.int())
+	}
+
+	// tokpos reads the next token.Position.
+	mut fn tokpos() token.Position {
+		return token.Position(
+			filename: self.string(),
+			offset:   self.int(),
+			line:     self.int(),
+			column:   self.int(),
+		)
+	}
+}
+

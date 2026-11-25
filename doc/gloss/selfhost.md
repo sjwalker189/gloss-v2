@@ -289,14 +289,14 @@ toolchain is written in Gloss:
 
 | Program | Is | Source |
 |---|---|---|
-| `gloss` (`bin/gloss`) | the go command | `cmd/glossc/gloss`, `goport/gomain`, `goport/gocmd/...` |
-| `glossc` | the compiler | `cmd/glossc`, `goport/...` |
-| `glossasm` | the assembler | `cmd/glossc/glossasm`, `goport/asm/...`, `goport/asmmain` |
-| `glosslink` | the linker | `cmd/glossc/glosslink`, `goport/link/...`, `goport/linkmain` |
+| `gloss` (`bin/gloss`) | the go command | `cmd/glossc/gloss`, `backend/gomain`, `backend/gocmd/...` |
+| `glossc` | the compiler | `cmd/glossc`, `backend/...` |
+| `glossasm` | the assembler | `cmd/glossc/glossasm`, `backend/asm/...`, `backend/asmmain` |
+| `glosslink` | the linker | `cmd/glossc/glosslink`, `backend/link/...`, `backend/linkmain` |
 
 with the `cmd/internal` packages they share in `cmd/glossc/internal`.
 They are Go's, translated by `glosstool port` (~880k lines, regenerated
-by `goport/port.sh` in about three minutes). `misc/gloss/selfhost.bash`
+by `backend/port.sh` in about three minutes). `misc/gloss/selfhost.bash`
 checks the bootstrap:
 
 - stage 1, the four built by the bootstrap toolchain (Go's go command,
@@ -310,7 +310,7 @@ checks the bootstrap:
 glosslink (`GLOSSBOOTSTRAP=1` runs Go's compile, asm and link).
 `misc/gloss/install.sh` builds the toolchain with the bootstrap tools and
 installs the Gloss ones only if their translation is of the current Go
-sources (`goport/SOURCES`, `goport/stamp.sh`); after changing the Go
+sources (`backend/SOURCES`, `backend/stamp.sh`); after changing the Go
 sources of the compiler, assembler, linker or go command, run `port.sh`.
 
 The translated packages keep Go's nil pointers and struct embedding
@@ -324,19 +324,19 @@ M2).
 
 The port tool turned out to translate compiler code well: v1's `syntax`
 package (11k lines) translates with a handful of scripted fix-ups
-(`src/cmd/glossc/goport/port.sh`), passes its own tests, and parses as
+(`src/cmd/glossc/backend/port.sh`), passes its own tests, and parses as
 fast as the Go original (2.9M lines of the standard library in ~0.9s
 either way). So the order changes, not the end state:
 
 1. **Self-host by translation first.** Translate all of v1's compiler
    (`types2`, which holds Gloss's rules, `noder`, the middle and back
-   ends) into `cmd/glossc/goport/...` and build glossc from it, until
+   ends) into `cmd/glossc/backend/...` and build glossc from it, until
    glossc compiles itself (M4).
 2. **Then the native front end** (M1, M2): glossc's own lexer, parser
    and type checker replace the translated `syntax` and `types2`
    package by package, checked against the translated ones.
 
-Translated packages live under `cmd/glossc/goport/` and are exempt from
+Translated packages live under `cmd/glossc/backend/` and are exempt from
 the no-nil rules, as the ported standard library is, until they are
 rewritten with `?*T`.
 

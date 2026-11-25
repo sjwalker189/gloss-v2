@@ -1,0 +1,1347 @@
+// Copyright 2012 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package vcs
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"internal/godebug"
+	"internal/lazyregexp"
+	"internal/singleflight"
+	"log"
+	"net/url" as urlpkg
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"cmd/glossc/backend/gocmd/base"
+	"cmd/glossc/backend/gocmd/cfg"
+	"cmd/glossc/backend/gocmd/search"
+	"cmd/glossc/backend/gocmd/str"
+	"cmd/glossc/backend/gocmd/web"
+	"cmd/glossc/internal/pathcache"
+
+	"golang.org/x/mod/module"
+)
+
+// A Cmd describes how to use a version control system
+// like Mercurial, Git, or Subversion.
+pub struct Cmd {
+	pub name  string
+	pub cmd   string      // name of binary to invoke command
+	pub env   []string    // any environment values to set/override
+	pub roots []IsVCSRoot // filters to identify repository root directories
+
+	pub scheme  []string
+	pub pingCmd string
+
+	pub status fn(v *Cmd, rootDir string) (Status, error)
+
+	pub mut fn isSecure(repo string) bool {
+		val u, err = urlpkg.parse(repo)
+		if err != nil {
+			// If repo is not a URL, it's not secure.
+			return false
+		}
+		if VCSTestRepoURL != "" && web.isLocalHost(u) {
+			// If the vcstest server is in use, it may redirect to other local ports for
+			// other protocols (such as svn). Assume that all loopback addresses are
+			// secure during testing.
+			return true
+		}
+		return self.isSecureScheme(u.scheme)
+	}
+
+	mut fn isSecureScheme(scheme string) bool {
+		switch self.cmd {
+		case "git":
+			// GIT_ALLOW_PROTOCOL is an environment variable defined by Git. It is a
+			// colon-separated list of schemes that are allowed to be used with git
+			// fetch/clone. Any scheme not mentioned will be considered insecure.
+			if val allow = os.getenv("GIT_ALLOW_PROTOCOL"); allow != "" {
+				for s in strings.splitSeq(allow, ":") {
+					if s == scheme {
+						return true
+					}
+				}
+				return false
+			}
+		}
+		return defaultSecureScheme[scheme]
+	}
+
+	pub mut fn string() string {
+		return self.name
+	}
+
+	// run runs the command line cmd in the given directory.
+	// keyval is a list of key, value pairs. run expands
+	// instances of {key} in cmd into value, but only after
+	// splitting cmd into individual arguments.
+	// If an error occurs, run prints the command line and the
+	// command's combined stdout+stderr to standard error.
+	// Otherwise run discards the command's output.
+	mut fn run(dir string, cmd string, keyval ...string) error {
+		val _, err = self.run1(dir, cmd, keyval, true)
+		return err
+	}
+
+	// runVerboseOnly is like run but only generates error output to standard error in verbose mode.
+	mut fn runVerboseOnly(dir string, cmd string, keyval ...string) error {
+		val _, err = self.run1(dir, cmd, keyval, false)
+		return err
+	}
+
+	// runOutput is like run but returns the output of the command.
+	mut fn runOutput(dir string, cmd string, keyval ...string) ([]byte, error) {
+		return self.run1(dir, cmd, keyval, true)
+	}
+
+	// runOutputVerboseOnly is like runOutput but only generates error output to
+	// standard error in verbose mode.
+	mut fn runOutputVerboseOnly(dir string, cmd string, keyval ...string) ([]byte, error) {
+		return self.run1(dir, cmd, keyval, false)
+	}
+
+	// run1 is the generalized implementation of run and runOutput.
+	mut fn run1(dir string, cmdline string, keyval []string, verbose bool) ([]byte, error) {
+		val m = make(map<string, string>)
+		for var i = 0; i < len(keyval); i += 2 {
+			m[keyval[i]] = keyval[i+1]
+		}
+		val args = strings.fields(cmdline)
+		for i, arg in args {
+			args[i] = expand(m, arg)
+		}
+
+		val _, err = pathcache.lookPath(self.cmd)
+		if err != nil {
+			fmt.fprintf(os.stderr,
+				"go: missing %s command. See https://go.dev/s/gogetcmd\n",
+				self.name)
+			return nil, err
+		}
+
+		val cmd = exec.command(self.cmd, args...)
+		cmd.dir = dir
+		if self.env != nil {
+			cmd.env = append(cmd.environ(), self.env...)
+		}
+		if cfg.buildX {
+			fmt.fprintf(os.stderr, "cd %s\n", dir)
+			fmt.fprintf(os.stderr, "%s %s\n", self.cmd, strings.join(args, " "))
+		}
+		val out, err = cmd.output()
+		if err != nil {
+			if verbose || cfg.buildV {
+				fmt.fprintf(os.stderr, "# cd %s; %s %s\n", dir, self.cmd, strings.join(args, " "))
+				if val ee, ok = err.(*exec.ExitError); ok && len(ee.stderr) > 0 {
+					os.stderr.write(ee.stderr)
+				} else {
+					fmt.fprintln(os.stderr, err.Error())
+				}
+			}
+		}
+		return out, err
+	}
+
+	// Ping pings to determine scheme to use.
+	pub mut fn ping(scheme, repo string) error {
+		// Run the ping command in an arbitrary working directory,
+		// but don't let the current working directory pollute the results.
+		// In module mode, we expect GOMODCACHE to exist and be a safe place for
+		// commands; in GOPATH mode, we expect that to be true of GOPATH/src.
+		var dir = cfg.gomodcache
+		if !cfg.modulesEnabled {
+			dir = filepath.join(cfg.buildContext.gopath, "src")
+		}
+		os.mkdirAll(dir, 0o777) // Ignore errors — if unsuccessful, the command will likely fail.
+
+		val release, err = base.acquireNet()
+		if err != nil {
+			return err
+		}
+		defer release()
+
+		return self.runVerboseOnly(dir, self.pingCmd, "scheme", scheme, "repo", repo)
+	}
+}
+
+// Status is the current state of a local repository.
+pub struct Status {
+	pub revision    string    // Optional.
+	pub commitTime  time.Time // Optional.
+	pub uncommitted bool      // Required.
+}
+
+pub var (
+	// VCSTestRepoURL is the URL of the HTTP server that serves the repos for
+	// vcs-test.golang.org.
+	//
+	// In tests, this is set to the URL of an httptest.Server hosting a
+	// cmd/go/internal/vcweb.Server.
+	VCSTestRepoURL string
+
+	// VCSTestHosts is the set of hosts supported by the vcs-test server.
+	VCSTestHosts []string
+
+	// VCSTestIsLocalHost reports whether the given URL refers to a local
+	// (loopback) host, such as "localhost" or "127.0.0.1:8080".
+	VCSTestIsLocalHost fn(*urlpkg.URL) bool
+)
+
+var defaultSecureScheme = map<string, bool>({
+	"https":   true,
+	"git+ssh": true,
+	"svn+ssh": true,
+	"ssh":     true,
+})
+
+// A tagCmd describes a command to list available tags
+// that can be passed to tagSyncCmd.
+struct TagCmd {
+	cmd     string // command to list tags
+	pattern string // regexp to extract tags from list
+}
+
+// vcsList lists the known version control systems
+var vcsList = []*Cmd([
+	vcsHg,
+	vcsGit,
+	vcsSvn,
+	vcsFossil,
+])
+
+// vcsMod is a stub for the "mod" scheme. It's returned by
+// repoRootForImportDynamic, but is otherwise not treated as a VCS command.
+var vcsMod = &Cmd(name: "mod")
+
+// vcsByCmd returns the version control system for the given
+// command name (hg, git, svn).
+fn vcsByCmd(cmd string) *Cmd {
+	for vcs in vcsList {
+		if vcs.cmd == cmd {
+			return vcs
+		}
+	}
+	return nil
+}
+
+// vcsHg describes how to use Mercurial.
+var vcsHg = &Cmd(
+	name: "Mercurial",
+	cmd:  "hg",
+
+	// HGPLAIN=+strictflags turns off additional output that a user may have
+	// enabled via config options or certain extensions.
+	env: []string(["HGPLAIN=+strictflags"]),
+	roots: []IsVCSRoot([
+		VcsDirRoot(".hg"),
+	]),
+
+	scheme:  []string(["https", "http", "ssh"]),
+	pingCmd: "identify -- {scheme}://{repo}",
+	status:  hgStatus,
+)
+
+fn hgStatus(vcsHg *Cmd, rootDir string) (Status, error) {
+	// Output changeset ID and seconds since epoch.
+	var out, err = vcsHg.runOutputVerboseOnly(rootDir, `log -r. -T {node}:{date|hgdate}`)
+	if err != nil {
+		return Status(), err
+	}
+
+	var rev string
+	var commitTime time.Time
+	if len(out) > 0 {
+		// Strip trailing timezone offset.
+		if val i = bytes.indexByte(out, ' '); i > 0 {
+			out = out[:i]
+		}
+		rev, commitTime, err = parseRevTime(out)
+		if err != nil {
+			return Status(), err
+		}
+	}
+
+	// Also look for untracked files.
+	out, err = vcsHg.runOutputVerboseOnly(rootDir, "status -S")
+	if err != nil {
+		return Status(), err
+	}
+	val uncommitted = len(out) > 0
+
+	return Status(
+		revision:    rev,
+		commitTime:  commitTime,
+		uncommitted: uncommitted,
+	), nil
+}
+
+// parseRevTime parses commit details in "revision:seconds" format.
+fn parseRevTime(out []byte) (string, time.Time, error) {
+	val buf = string(bytes.trimSpace(out))
+
+	val i = stringsIndexByte(buf, ':')
+	if i < 1 {
+		return "", time.Time(), errors.new("unrecognized VCS tool output")
+	}
+	val rev = buf[:i]
+
+	val secs, err = strconvParseInt(buf[i+1:], 10, 64)
+	if err != nil {
+		return "", time.Time(), fmt.errorf("unrecognized VCS tool output: %v", err)
+	}
+
+	return rev, time.unix(secs, 0), nil
+}
+
+// vcsGit describes how to use Git.
+var vcsGit = &Cmd(
+	name: "Git",
+	cmd:  "git",
+	roots: []IsVCSRoot([
+		VcsGitRoot(),
+	]),
+
+	scheme: []string(["git", "https", "http", "git+ssh", "ssh"]),
+
+	// Leave out the '--' separator in the ls-remote command: git 2.7.4 does not
+	// support such a separator for that command, and this use should be safe
+	// without it because the {scheme} value comes from the predefined list above.
+	// See golang.org/issue/33836.
+	pingCmd: "ls-remote {scheme}://{repo}",
+
+	status: gitStatus,
+)
+
+fn gitStatus(vcsGit *Cmd, rootDir string) (Status, error) {
+	var out, err = vcsGit.runOutputVerboseOnly(rootDir, "status --porcelain")
+	if err != nil {
+		return Status(), err
+	}
+	val uncommitted = len(out) > 0
+
+	// "git status" works for empty repositories, but "git log" does not.
+	// Assume there are no commits in the repo when "git log" fails with
+	// uncommitted files and skip tagging revision / committime.
+	var rev string
+	var commitTime time.Time
+	out, err = vcsGit.runOutputVerboseOnly(rootDir, "-c log.showsignature=false log -1 --format=%H:%ct")
+	if err != nil && !uncommitted {
+		return Status(), err
+	} else if err == nil {
+		rev, commitTime, err = parseRevTime(out)
+		if err != nil {
+			return Status(), err
+		}
+	}
+
+	return Status(
+		revision:    rev,
+		commitTime:  commitTime,
+		uncommitted: uncommitted,
+	), nil
+}
+
+// vcsSvn describes how to use Subversion.
+var vcsSvn = &Cmd(
+	name: "Subversion",
+	cmd:  "svn",
+	roots: []IsVCSRoot([
+		VcsDirRoot(".svn"),
+	]),
+
+	// There is no tag command in subversion.
+	// The branch information is all in the path names.
+
+	scheme:  []string(["https", "http", "svn", "svn+ssh"]),
+	pingCmd: "info -- {scheme}://{repo}",
+	status:  svnStatus,
+)
+
+fn svnStatus(vcsSvn *Cmd, rootDir string) (Status, error) {
+	var out, err = vcsSvn.runOutputVerboseOnly(rootDir, "info --show-item last-changed-revision")
+	if err != nil {
+		return Status(), err
+	}
+	val rev = strings.trimSpace(string(out))
+
+	out, err = vcsSvn.runOutputVerboseOnly(rootDir, "info --show-item last-changed-date")
+	if err != nil {
+		return Status(), err
+	}
+	var commitTime, err = time.parse(time.rfc3339, strings.trimSpace(string(out))).get()
+	if err != nil {
+		return Status(), fmt.errorf("unable to parse output of svn info: %v", err)
+	}
+
+	out, err = vcsSvn.runOutputVerboseOnly(rootDir, "status")
+	if err != nil {
+		return Status(), err
+	}
+	val uncommitted = len(out) > 0
+
+	return Status(
+		revision:    rev,
+		commitTime:  commitTime,
+		uncommitted: uncommitted,
+	), nil
+}
+
+// fossilRepoName is the name go get associates with a fossil repository. In the
+// real world the file can be named anything.
+const fossilRepoName = ".fossil"
+
+// vcsFossil describes how to use Fossil (fossil-scm.org)
+var vcsFossil = &Cmd(
+	name: "Fossil",
+	cmd:  "fossil",
+	roots: []IsVCSRoot([
+		VcsFileRoot(".fslckout"),
+		VcsFileRoot("_FOSSIL_"),
+	]),
+
+	scheme: []string(["https", "http"]),
+	status: fossilStatus,
+)
+
+var errFossilInfo = errors.new("unable to parse output of fossil info")
+
+fn fossilStatus(vcsFossil *Cmd, rootDir string) (Status, error) {
+	var outb, err = vcsFossil.runOutputVerboseOnly(rootDir, "info")
+	if err != nil {
+		return Status(), err
+	}
+	val out = string(outb)
+
+	// Expect:
+	// ...
+	// checkout:     91ed71f22c77be0c3e250920f47bfd4e1f9024d2 2021-09-21 12:00:00 UTC
+	// ...
+
+	// Extract revision and commit time.
+	// Ensure line ends with UTC (known timezone offset).
+	val prefix = "\ncheckout:"
+	val suffix = " UTC"
+	var i = stringsIndex(out, prefix)
+	if i < 0 {
+		return Status(), errFossilInfo
+	}
+	var checkout = out[i+len(prefix):]
+	i = stringsIndex(checkout, suffix)
+	if i < 0 {
+		return Status(), errFossilInfo
+	}
+	checkout = strings.trimSpace(checkout[:i])
+
+	i = stringsIndexByte(checkout, ' ')
+	if i < 0 {
+		return Status(), errFossilInfo
+	}
+	val rev = checkout[:i]
+
+	var commitTime, err = time.parseInLocation(time.dateTime, checkout[i+1:], time.utc).get()
+	if err != nil {
+		return Status(), fmt.errorf("%v: %v", errFossilInfo, err)
+	}
+
+	// Also look for untracked changes.
+	outb, err = vcsFossil.runOutputVerboseOnly(rootDir, "changes --differ")
+	if err != nil {
+		return Status(), err
+	}
+	val uncommitted = len(outb) > 0
+
+	return Status(
+		revision:    rev,
+		commitTime:  commitTime,
+		uncommitted: uncommitted,
+	), nil
+}
+
+// A vcsPath describes how to convert an import path into a
+// version control system and repository name.
+struct VcsPath {
+	pathPrefix     string                              // prefix this description applies to
+	regexp         *lazyregexp.Regexp                  // compiled pattern for import path
+	repo           string                              // repository to use (expand with match of re)
+	vcs            string                              // version control system to use (expand with match of re)
+	check          fn(match map<string, string>) error // additional checks
+	schemelessRepo bool                                // if true, the repo pattern lacks a scheme
+}
+
+var allowmultiplevcs = godebug.new("allowmultiplevcs")
+
+// FromDir inspects dir and its parents to determine the
+// version control system and code repository to use.
+// If no repository is found, FromDir returns an error
+// equivalent to os.ErrNotExist.
+pub fn fromDir(dir, srcRoot string) (repoDir string, vcsCmd *Cmd, err error) {
+	var dir_ = dir
+	var srcRoot_ = srcRoot
+	// Clean and double-check that dir is in (a subdirectory of) srcRoot.
+	dir_ = filepath.clean(dir_)
+	if srcRoot_ != "" {
+		srcRoot_ = filepath.clean(srcRoot_)
+		if len(dir_) <= len(srcRoot_) || dir_[len(srcRoot_)] != filepath.separator {
+			return "", nil, fmt.errorf("directory %q is outside source root %q", dir_, srcRoot_)
+		}
+	}
+
+	val origDir = dir_
+	for len(dir_) > len(srcRoot_) {
+		for vcs in vcsList {
+			if isVCSRootDir(dir_, vcs.roots) {
+				if vcsCmd == nil {
+					// Record first VCS we find.
+					vcsCmd = vcs
+					repoDir = dir_
+					if allowmultiplevcs.value() == "1" {
+						allowmultiplevcs.incNonDefault()
+						return repoDir, vcsCmd, nil
+					}
+					// If allowmultiplevcs is not set, keep looking for
+					// repositories in current and parent directories and report
+					// an error if one is found to mitigate VCS injection
+					// attacks.
+					continue
+				}
+				if vcsCmd == vcsGit && vcs == vcsGit {
+					// Nested Git is allowed, as this is how things like
+					// submodules work. Git explicitly protects against
+					// injection against itself.
+					continue
+				}
+				return "", nil, fmt.errorf("multiple VCS detected: %s in %q, and %s in %q",
+					vcsCmd.cmd, repoDir, vcs.cmd, dir_)
+			}
+		}
+
+		// Move to parent.
+		val ndir = filepath.dir(dir_)
+		if len(ndir) >= len(dir_) {
+			break
+		}
+		dir_ = ndir
+	}
+	if vcsCmd == nil {
+		return "", nil, &VcsNotFoundError(dir: origDir)
+	}
+	return repoDir, vcsCmd, nil
+}
+
+// isVCSRootDir reports whether dir is a VCS root according to roots.
+fn isVCSRootDir(dir string, roots []IsVCSRoot) bool {
+	for root in roots {
+		if root.isRoot(dir) {
+			return true
+		}
+	}
+	return false
+}
+
+interface IsVCSRoot {
+	isRoot(dir string) bool
+}
+
+// vcsFileRoot identifies a VCS root by the presence of a regular file.
+type VcsFileRoot string {
+	fn isRoot(dir string) bool {
+		val fi, err = os.stat(filepath.join(dir, string(self)))
+		return err == nil && fi.mode().isRegular()
+	}
+}
+
+// vcsDirRoot identifies a VCS root by the presence of a directory.
+type VcsDirRoot string {
+	fn isRoot(dir string) bool {
+		val fi, err = os.stat(filepath.join(dir, string(self)))
+		return err == nil && fi.isDir()
+	}
+}
+
+// vcsGitRoot identifies a Git root by the presence of a .git directory or a .git worktree file.
+// See https://go.dev/issue/58218.
+struct VcsGitRoot {
+	fn isRoot(dir string) bool {
+		val path = filepath.join(dir, ".git")
+		var fi, err = os.stat(path)
+		if err != nil {
+			return false
+		}
+		if fi.isDir() {
+			return true
+		}
+		// Is it a git worktree file?
+		// The format is "gitdir: <path>\n".
+		if !fi.mode().isRegular() || fi.size() == 0 || fi.size() > 4096 {
+			return false
+		}
+		var raw, err = os.readFile(path).get()
+		if err != nil {
+			return false
+		}
+		val rest, ok = stringsCutPrefix(string(raw), "gitdir:")
+		if !ok {
+			return false
+		}
+		var gitdir = strings.trimSpace(rest)
+		if gitdir == "" {
+			return false
+		}
+		if !filepath.isAbs(gitdir) {
+			gitdir = filepath.join(dir, gitdir)
+		}
+		fi, err = os.stat(gitdir)
+		return err == nil && fi.isDir()
+	}
+}
+
+struct VcsNotFoundError {
+	dir string
+
+	pub mut fn error() string {
+		return fmt.sprintf("directory %q is not using a known version control system", self.dir)
+	}
+
+	pub mut fn Is(err error) bool {
+		return err == os.errNotExist
+	}
+}
+
+// A govcsRule is a single GOVCS rule like private:hg|svn.
+struct GovcsRule {
+	pattern string
+	allowed []string
+}
+
+// A govcsConfig is a full GOVCS configuration.
+type GovcsConfig []GovcsRule {
+	mut fn allow(path string, private bool, vcs string) bool {
+		for rule in *self {
+			var match = false
+			switch rule.pattern {
+			case "private":
+				match = private
+			case "public":
+				match = !private
+			default:
+				// Note: rule.pattern is known to be comma-free,
+				// so MatchPrefixPatterns is only matching a single pattern for us.
+				match = module.matchPrefixPatterns(rule.pattern, path)
+			}
+			if !match {
+				continue
+			}
+			for allow in rule.allowed {
+				if allow == vcs || allow == "all" {
+					return true
+				}
+			}
+			return false
+		}
+
+		// By default, nothing is allowed.
+		return false
+	}
+}
+
+fn parseGOVCS(s string) (GovcsConfig, error) {
+	var s_ = s
+	s_ = strings.trimSpace(s_)
+	if s_ == "" {
+		return nil, nil
+	}
+	var cfg GovcsConfig
+	val have = make(map<string, string>)
+	for item in strings.splitSeq(s_, ",") {
+		item = strings.trimSpace(item)
+		if item == "" {
+			return nil, fmt.errorf("empty entry in GOVCS")
+		}
+		var pattern, list, found = stringsCut(item, ":")
+		if !found {
+			return nil, fmt.errorf("malformed entry in GOVCS (missing colon): %q", item)
+		}
+		pattern, list = strings.trimSpace(pattern), strings.trimSpace(list)
+		if pattern == "" {
+			return nil, fmt.errorf("empty pattern in GOVCS: %q", item)
+		}
+		if list == "" {
+			return nil, fmt.errorf("empty VCS list in GOVCS: %q", item)
+		}
+		if search.isRelativePath(pattern) {
+			return nil, fmt.errorf("relative pattern not allowed in GOVCS: %q", pattern)
+		}
+		if val old = have[pattern]; old != "" {
+			return nil, fmt.errorf("unreachable pattern in GOVCS: %q after %q", item, old)
+		}
+		have[pattern] = item
+		val allowed = strings.split(list, "|")
+		for i, a in allowed {
+			a = strings.trimSpace(a)
+			if a == "" {
+				return nil, fmt.errorf("empty VCS name in GOVCS: %q", item)
+			}
+			allowed[i] = a
+		}
+		cfg = append(cfg, GovcsRule(pattern, allowed))
+	}
+	return cfg, nil
+}
+
+var (
+	govcs     GovcsConfig
+	govcsErr  error
+	govcsOnce sync.Once
+)
+
+// defaultGOVCS is the default setting for GOVCS.
+// Setting GOVCS adds entries ahead of these but does not remove them.
+// (They are appended to the parsed GOVCS setting.)
+//
+// The rationale behind allowing only Git and Mercurial is that
+// these two systems have had the most attention to issues
+// of being run as clients of untrusted servers. In contrast,
+// Bazaar, Fossil, and Subversion have primarily been used
+// in trusted, authenticated environments and are not as well
+// scrutinized as attack surfaces.
+//
+// See golang.org/issue/41730 for details.
+var defaultGOVCS = GovcsConfig([
+	{"private", []string(["all"])},
+	{"public", []string(["git", "hg"])},
+])
+
+// checkGOVCS checks whether the policy defined by the environment variable
+// GOVCS allows the given vcs command to be used with the given repository
+// root path. Note that root may not be a real package or module path; it's
+// the same as the root path in the go-import meta tag.
+fn checkGOVCS(vcs *Cmd, root string) error {
+	if vcs == vcsMod {
+		// Direct module (proxy protocol) fetches don't
+		// involve an external version control system
+		// and are always allowed.
+		return nil
+	}
+
+	govcsOnce.do(fn() {
+		govcs, govcsErr = parseGOVCS(os.getenv("GOVCS"))
+		govcs = append(govcs, defaultGOVCS...)
+	})
+	if govcsErr != nil {
+		return govcsErr
+	}
+
+	val private = module.matchPrefixPatterns(cfg.goprivate, root)
+	if !govcs.allow(root, private, vcs.cmd) {
+		var what = "public"
+		if private {
+			what = "private"
+		}
+		return fmt.errorf("GOVCS disallows using %s for %s %s; see 'go help vcs'", vcs.cmd, what, root)
+	}
+
+	return nil
+}
+
+// RepoRoot describes the repository root for a tree of source code.
+pub struct RepoRoot {
+	pub repo     string // repository URL, including scheme
+	pub root     string // import path corresponding to the SubDir
+	pub subDir   string // subdirectory within the repo (empty for root)
+	pub isCustom bool   // defined by served <meta> tags (as opposed to hard-coded pattern)
+	pub VCS      *Cmd
+}
+
+fn httpPrefix(s string) string {
+	for prefix in [2]string(["http:", "https:"]) {
+		if strings.hasPrefix(s, prefix) {
+			return prefix
+		}
+	}
+	return ""
+}
+
+// ModuleMode specifies whether to prefer modules when looking up code sources.
+pub type ModuleMode int
+
+pub const (
+	ignoreMod ModuleMode = 0
+	preferMod ModuleMode = 1
+)
+
+// RepoRootForImportPath analyzes importPath to determine the
+// version control system, and code repository to use.
+pub fn repoRootForImportPath(importPath string, mod ModuleMode, security web.SecurityMode) (*RepoRoot, error) {
+	var rr, err = repoRootFromVCSPaths(importPath, security, vcsPaths)
+	if err == errUnknownSite {
+		rr, err = repoRootForImportDynamic(importPath, mod, security)
+		if err != nil {
+			err = importErrorf(importPath, "unrecognized import path %q: %v", importPath, err)
+		}
+	}
+
+	// Should have been taken care of above, but make sure.
+	if err == nil && strings.contains(importPath, "...") && strings.contains(rr.root, "...") {
+		// Do not allow wildcards in the repo root.
+		rr = nil
+		err = importErrorf(importPath, "cannot expand ... in %q", importPath)
+	}
+
+	return rr, err
+}
+
+var errUnknownSite = errors.new("dynamic lookup required to find mapping")
+
+// repoRootFromVCSPaths attempts to map importPath to a repoRoot
+// using the mappings defined in vcsPaths.
+fn repoRootFromVCSPaths(importPath string, security web.SecurityMode, vcsPaths []*VcsPath) (*RepoRoot, error) {
+	if str.hasPathPrefix(importPath, "example.net") {
+		// TODO(rsc): This should not be necessary, but it's required to keep
+		// tests like ../../testdata/script/mod_get_extra.txt from using the network.
+		// That script has everything it needs in the replacement set, but it is still
+		// doing network calls.
+		return nil, fmt.errorf("no modules on example.net")
+	}
+	if importPath == "rsc.io" {
+		// This special case allows tests like ../../testdata/script/govcs.txt
+		// to avoid making any network calls. The module lookup for a path
+		// like rsc.io/nonexist.svn/foo needs to not make a network call for
+		// a lookup on rsc.io.
+		return nil, fmt.errorf("rsc.io is not a module")
+	}
+	// A common error is to use https://packagepath because that's what
+	// hg and git require. Diagnose this helpfully.
+	if val prefix = httpPrefix(importPath); prefix != "" {
+		// The importPath has been cleaned, so has only one slash. The pattern
+		// ignores the slashes; the error message puts them back on the RHS at least.
+		return nil, fmt.errorf("%q not allowed in import path", prefix+"//")
+	}
+	for srv in vcsPaths {
+		if !str.hasPathPrefix(importPath, srv.pathPrefix) {
+			continue
+		}
+		val m = srv.regexp.findStringSubmatch(importPath)
+		if m == nil {
+			if srv.pathPrefix != "" {
+				return nil, importErrorf(importPath, "invalid %s import path %q", srv.pathPrefix, importPath)
+			}
+			continue
+		}
+
+		// Build map of named subexpression matches for expand.
+		val match = map<string, string>({
+			"prefix": srv.pathPrefix + "/",
+			"import": importPath,
+		})
+		for i, name in srv.regexp.subexpNames() {
+			if name != "" && match[name] == "" {
+				match[name] = m[i]
+			}
+		}
+		if srv.vcs != "" {
+			match["vcs"] = expand(match, srv.vcs)
+		}
+		if srv.repo != "" {
+			match["repo"] = expand(match, srv.repo)
+		}
+		if srv.check != nil {
+			if val err = srv.check(match); err != nil {
+				return nil, err
+			}
+		}
+		val vcs = vcsByCmd(match["vcs"])
+		if vcs == nil {
+			return nil, fmt.errorf("unknown version control system %q", match["vcs"])
+		}
+		if val err = checkGOVCS(vcs, match["root"]); err != nil {
+			return nil, err
+		}
+		var repoURL string
+		if !srv.schemelessRepo {
+			repoURL = match["repo"]
+		} else {
+			val repo = match["repo"]
+			var ok bool
+			repoURL, ok = interceptVCSTest(repo, vcs, security)
+			if !ok {
+				val scheme, err = fn() (string, error) {
+					for s in vcs.scheme {
+						if security == web.secureOnly && !vcs.isSecureScheme(s) {
+							continue
+						}
+
+						// If we know how to ping URL schemes for this VCS,
+						// check that this repo works.
+						// Otherwise, default to the first scheme
+						// that meets the requested security level.
+						if vcs.pingCmd == "" {
+							return s, nil
+						}
+						if val err = vcs.ping(s, repo); err == nil {
+							return s, nil
+						}
+					}
+					var securityFrag = ""
+					if security == web.secureOnly {
+						securityFrag = "secure "
+					}
+					return "", fmt.errorf("no %sprotocol found for repository", securityFrag)
+				}()
+				if err != nil {
+					return nil, err
+				}
+				repoURL = scheme + "://" + repo
+			}
+		}
+		val rr = &RepoRoot(
+			repo: repoURL,
+			root: match["root"],
+			VCS:  vcs,
+		)
+		return rr, nil
+	}
+	return nil, errUnknownSite
+}
+
+fn interceptVCSTest(repo string, vcs *Cmd, security web.SecurityMode) (repoURL string, ok bool) {
+	var repo_ = repo
+	if VCSTestRepoURL == "" {
+		return "", false
+	}
+	if vcs == vcsMod {
+		// Since the "mod" protocol is implemented internally,
+		// requests will be intercepted at a lower level (in cmd/go/internal/web).
+		return "", false
+	}
+
+	if val scheme, path, ok = stringsCut(repo_, "://"); ok {
+		if security == web.secureOnly && !vcs.isSecureScheme(scheme) {
+			return "", false // Let the caller reject the original URL.
+		}
+		repo_ = path // Remove leading URL scheme if present.
+	}
+	for host in VCSTestHosts {
+		if !str.hasPathPrefix(repo_, host) {
+			continue
+		}
+
+		val httpURL = VCSTestRepoURL + strings.trimPrefix(repo_, host)
+
+		if vcs == vcsSvn {
+			// Ping the vcweb HTTP server to tell it to initialize the SVN repository
+			// and get the SVN server URL.
+			val u, err = urlpkg.parse(httpURL + "?vcwebsvn=1")
+			if err != nil {
+				panic(fmt.sprintf("invalid vcs-test repo URL: %v", err))
+			}
+			var svnURL, err = web.getBytes(u)
+			svnURL = bytes.trimSpace(svnURL)
+			if err == nil && len(svnURL) > 0 {
+				return string(svnURL) + strings.trimPrefix(repo_, host), true
+			}
+
+			// vcs-test doesn't have a svn handler for the given path,
+			// so resolve the repo to HTTPS instead.
+		}
+
+		return httpURL, true
+	}
+	return "", false
+}
+
+// urlForImportPath returns a partially-populated URL for the given Go import path.
+//
+// The URL leaves the Scheme field blank so that web.Get will try any scheme
+// allowed by the selected security mode.
+fn urlForImportPath(importPath string) (*urlpkg.URL, error) {
+	var slash = stringsIndex(importPath, "/")
+	if slash < 0 {
+		slash = len(importPath)
+	}
+	var host, path = importPath[:slash], importPath[slash:]
+	if !strings.contains(host, ".") {
+		return nil, errors.new("import path does not begin with hostname")
+	}
+	if len(path) == 0 {
+		path = "/"
+	}
+	return &urlpkg.URL(host: host, path: path, rawQuery: "go-get=1"), nil
+}
+
+// repoRootForImportDynamic finds a *RepoRoot for a custom domain that's not
+// statically known by repoRootFromVCSPaths.
+//
+// This handles custom import paths like "name.tld/pkg/foo" or just "name.tld".
+fn repoRootForImportDynamic(importPath string, mod ModuleMode, security web.SecurityMode) (*RepoRoot, error) {
+	var url, err = urlForImportPath(importPath)
+	if err != nil {
+		return nil, err
+	}
+	val resp, err = web.get(security, url)
+	if err != nil {
+		var msg = "https fetch: %v"
+		if security == web.insecure {
+			msg = "http/" + msg
+		}
+		return nil, fmt.errorf(msg, err)
+	}
+	val body = resp.body
+	defer body.close()
+	val imports, err = parseMetaGoImports(body, mod)
+	if len(imports) == 0 {
+		if val respErr = resp.err(); respErr != nil {
+			// If the server's status was not OK, prefer to report that instead of
+			// an XML parse error.
+			return nil, respErr
+		}
+	}
+	if err != nil {
+		return nil, fmt.errorf("parsing %s: %v", importPath, err)
+	}
+	// Find the matched meta import.
+	var mmi, err = matchGoImport(imports, importPath)
+	if err != nil {
+		if val _, ok = err.(ImportMismatchError); !ok {
+			return nil, fmt.errorf("parse %s: %v", url, err)
+		}
+		return nil, fmt.errorf("parse %s: no go-import meta tags (%s)", resp.url, err)
+	}
+	if cfg.buildV {
+		log.printf("get %q: found meta tag %#v at %s", importPath, mmi, url)
+	}
+	// If the import was "uni.edu/bob/project", which said the
+	// prefix was "uni.edu" and the RepoRoot was "evilroot.com",
+	// make sure we don't trust Bob and check out evilroot.com to
+	// "uni.edu" yet (possibly overwriting/preempting another
+	// non-evil student). Instead, first verify the root and see
+	// if it matches Bob's claim.
+	if mmi.prefix != importPath {
+		if cfg.buildV {
+			log.printf("get %q: verifying non-authoritative meta tag", importPath)
+		}
+		var imports []MetaImport
+		url, imports, err = metaImportsForPrefix(mmi.prefix, mod, security)
+		if err != nil {
+			return nil, err
+		}
+		val metaImport2, err = matchGoImport(imports, importPath)
+		if err != nil || mmi != metaImport2 {
+			return nil, fmt.errorf("%s and %s disagree about go-import for %s", resp.url, url, mmi.prefix)
+		}
+	}
+
+	if val err = validateRepoSubDir(mmi.subDir); err != nil {
+		return nil, fmt.errorf("%s: invalid subdirectory %q: %v", resp.url, mmi.subDir, err)
+	}
+
+	if val err = validateRepoRoot(mmi.repoRoot); err != nil {
+		return nil, fmt.errorf("%s: invalid repo root %q: %v", resp.url, mmi.repoRoot, err)
+	}
+	var vcs *Cmd
+	if mmi.VCS == "mod" {
+		vcs = vcsMod
+	} else {
+		vcs = vcsByCmd(mmi.VCS)
+		if vcs == nil {
+			return nil, fmt.errorf("%s: unknown vcs %q", resp.url, mmi.VCS)
+		}
+	}
+
+	if val err = checkGOVCS(vcs, mmi.prefix); err != nil {
+		return nil, err
+	}
+
+	var repoURL, ok = interceptVCSTest(mmi.repoRoot, vcs, security)
+	if !ok {
+		repoURL = mmi.repoRoot
+	}
+	val rr = &RepoRoot(
+		repo:     repoURL,
+		root:     mmi.prefix,
+		subDir:   mmi.subDir,
+		isCustom: true,
+		VCS:      vcs,
+	)
+	return rr, nil
+}
+
+// validateRepoSubDir returns an error if subdir is not a valid subdirectory path.
+// We consider a subdirectory path to be valid as long as it doesn't have a leading
+// slash (/) or hyphen (-).
+fn validateRepoSubDir(subdir string) error {
+	if subdir == "" {
+		return nil
+	}
+	if subdir[0] == '/' {
+		return errors.new("leading slash")
+	}
+	if subdir[0] == '-' {
+		return errors.new("leading hyphen")
+	}
+	return nil
+}
+
+// validateRepoRoot returns an error if repoRoot does not seem to be
+// a valid URL with scheme.
+fn validateRepoRoot(repoRoot string) error {
+	val url, err = urlpkg.parse(repoRoot)
+	if err != nil {
+		return err
+	}
+	if url.scheme == "" {
+		return errors.new("no scheme")
+	}
+	if url.scheme == "file" {
+		return errors.new("file scheme disallowed")
+	}
+	return nil
+}
+
+var fetchGroup singleflight.Group
+var (
+	fetchCacheMu sync.Mutex
+	fetchCache   = map<string, FetchResult>({}) // key is metaImportsForPrefix's importPrefix
+)
+
+// metaImportsForPrefix takes a package's root import path as declared in a <meta> tag
+// and returns its HTML discovery URL and the parsed metaImport lines
+// found on the page.
+//
+// The importPath is of the form "golang.org/x/tools".
+// It is an error if no imports are found.
+// url will still be valid if err != nil.
+// The returned url will be of the form "https://golang.org/x/tools?go-get=1"
+fn metaImportsForPrefix(importPrefix string, mod ModuleMode, security web.SecurityMode) (*urlpkg.URL, []MetaImport, error) {
+	val setCache = fn(res FetchResult) (FetchResult, error) {
+		fetchCacheMu.lock()
+		defer fetchCacheMu.unlock()
+		fetchCache[importPrefix] = res
+		return res, nil
+	}
+
+	val resi, _, _ = fetchGroup.do(importPrefix, fn() (resi any, err error) {
+		fetchCacheMu.lock()
+		if val res, ok = fetchCache[importPrefix]; ok {
+			fetchCacheMu.unlock()
+			return res, nil
+		}
+		fetchCacheMu.unlock()
+
+		var url *urlpkg.URL
+		url, err = urlForImportPath(importPrefix)
+		if err != nil {
+			return setCache(FetchResult(err: err))
+		}
+		var resp *web.Response
+		resp, err = web.get(security, url)
+		if err != nil {
+			return setCache(FetchResult(url: url, err: fmt.errorf("fetching %s: %v", importPrefix, err)))
+		}
+		val body = resp.body
+		defer body.close()
+		var imports []MetaImport
+		imports, err = parseMetaGoImports(body, mod)
+		if len(imports) == 0 {
+			if val respErr = resp.err(); respErr != nil {
+				// If the server's status was not OK, prefer to report that instead of
+				// an XML parse error.
+				return setCache(FetchResult(url: url, err: respErr))
+			}
+		}
+		if err != nil {
+			return setCache(FetchResult(url: url, err: fmt.errorf("parsing %s: %v", resp.url, err)))
+		}
+		if len(imports) == 0 {
+			err = fmt.errorf("fetching %s: no go-import meta tag found in %s", importPrefix, resp.url)
+		}
+		return setCache(FetchResult(url: url, imports: imports, err: err))
+	})
+	val res = resi.(FetchResult)
+	return res.url, res.imports, res.err
+}
+
+struct FetchResult {
+	url     *urlpkg.URL
+	imports []MetaImport
+	err     error
+}
+
+// metaImport represents the parsed <meta name="go-import"
+// content="prefix vcs reporoot subdir" /> tags from HTML files.
+struct MetaImport {
+	pub prefix, VCS, repoRoot, subDir string
+}
+
+// An ImportMismatchError is returned where metaImport/s are present
+// but none match our import path.
+pub struct ImportMismatchError {
+	importPath string
+	mismatches []string // the meta imports that were discarded for not matching our importPath
+
+	pub fn error() string {
+		val formattedStrings = make([]string, len(self.mismatches))
+		for i, pre in self.mismatches {
+			formattedStrings[i] = fmt.sprintf("meta tag %s did not match import path %s", pre, self.importPath)
+		}
+		return strings.join(formattedStrings, ", ")
+	}
+}
+
+// matchGoImport returns the metaImport from imports matching importPath.
+// An error is returned if there are multiple matches.
+// An ImportMismatchError is returned if none match.
+fn matchGoImport(imports []MetaImport, importPath string) (MetaImport, error) {
+	var match = -1
+
+	val errImportMismatch = ImportMismatchError(importPath: importPath)
+	for i, im in imports {
+		if !str.hasPathPrefix(importPath, im.prefix) {
+			errImportMismatch.mismatches = append(errImportMismatch.mismatches, im.prefix)
+			continue
+		}
+
+		if match >= 0 {
+			if imports[match].VCS == "mod" && im.VCS != "mod" {
+				// All the mod entries precede all the non-mod entries.
+				// We have a mod entry and don't care about the rest,
+				// matching or not.
+				break
+			}
+			return MetaImport(), fmt.errorf("multiple meta tags match import path %q", importPath)
+		}
+		match = i
+	}
+
+	if match == -1 {
+		return MetaImport(), errImportMismatch
+	}
+	return imports[match], nil
+}
+
+// expand rewrites s to replace {k} with match[k] for each key k in match.
+fn expand(match map<string, string>, s string) string {
+	// We want to replace each match exactly once, and the result of expansion
+	// must not depend on the iteration order through the map.
+	// A strings.Replacer has exactly the properties we're looking for.
+	var oldNew = make([]string, 0, 2*len(match))
+	for k, v in match {
+		oldNew = append(oldNew, "{"+k+"}", v)
+	}
+	return strings.newReplacer(oldNew...).replace(s)
+}
+
+// vcsPaths defines the meaning of import paths referring to
+// commonly-used VCS hosting sites (github.com/user/dir)
+// and import paths referring to a fully-qualified importPath
+// containing a VCS type (foo.com/repo.git/dir)
+var vcsPaths = []*VcsPath([
+	// GitHub
+	&VcsPath(
+		pathPrefix: "github.com",
+		regexp:     lazyregexp.new(`^(?P<root>github\.com/[\w.\-]+/[\w.\-]+)(/[\w.\-]+)*$`),
+		vcs:        "git",
+		repo:       "https://{root}",
+		check:      noVCSSuffix,
+	),
+
+	// Bitbucket
+	&VcsPath(
+		pathPrefix: "bitbucket.org",
+		regexp:     lazyregexp.new(`^(?P<root>bitbucket\.org/(?P<bitname>[\w.\-]+/[\w.\-]+))(/[\w.\-]+)*$`),
+		vcs:        "git",
+		repo:       "https://{root}",
+		check:      noVCSSuffix,
+	),
+
+	// IBM DevOps Services (JazzHub)
+	&VcsPath(
+		pathPrefix: "hub.jazz.net/git",
+		regexp:     lazyregexp.new(`^(?P<root>hub\.jazz\.net/git/[a-z0-9]+/[\w.\-]+)(/[\w.\-]+)*$`),
+		vcs:        "git",
+		repo:       "https://{root}",
+		check:      noVCSSuffix,
+	),
+
+	// Git at Apache
+	&VcsPath(
+		pathPrefix: "git.apache.org",
+		regexp:     lazyregexp.new(`^(?P<root>git\.apache\.org/[a-z0-9_.\-]+\.git)(/[\w.\-]+)*$`),
+		vcs:        "git",
+		repo:       "https://{root}",
+	),
+
+	// Git at OpenStack
+	&VcsPath(
+		pathPrefix: "git.openstack.org",
+		regexp:     lazyregexp.new(`^(?P<root>git\.openstack\.org/[\w.\-]+/[\w.\-]+)(\.git)?(/[\w.\-]+)*$`),
+		vcs:        "git",
+		repo:       "https://{root}",
+	),
+
+	// chiselapp.com for fossil
+	&VcsPath(
+		pathPrefix: "chiselapp.com",
+		regexp:     lazyregexp.new(`^(?P<root>chiselapp\.com/user/[A-Za-z0-9]+/repository/[\w.\-]+)$`),
+		vcs:        "fossil",
+		repo:       "https://{root}",
+	),
+
+	// General syntax for any server.
+	// Must be last.
+	&VcsPath(
+		regexp:         lazyregexp.new(`(?P<root>(?P<repo>([a-z0-9.\-]+\.)+[a-z0-9.\-]+(:[0-9]+)?(/~?[\w.\-]+)+?)\.(?P<vcs>fossil|git|hg|svn))(/~?[\w.\-]+)*$`),
+		schemelessRepo: true,
+	),
+])
+
+// noVCSSuffix checks that the repository name does not
+// end in .foo for any version control system foo.
+// The usual culprit is ".git".
+fn noVCSSuffix(match map<string, string>) error {
+	val repo = match["repo"]
+	for vcs in vcsList {
+		if strings.hasSuffix(repo, "."+vcs.cmd) {
+			return fmt.errorf("invalid version control suffix in %s path", match["prefix"])
+		}
+	}
+	return nil
+}
+
+// importError is a copy of load.importError, made to avoid a dependency cycle
+// on cmd/go/internal/load. It just needs to satisfy load.ImportPathError.
+struct ImportError {
+	importPath_ string
+	err        error
+
+	pub mut fn error() string {
+		return self.err.Error()
+	}
+
+	pub mut fn unwrap() error {
+		// Don't return e.err directly, since we're only wrapping an error if %w
+		// was passed to ImportErrorf.
+		return errorsUnwrap(self.err)
+	}
+
+	pub mut fn importPath() string {
+		return self.importPath_
+	}
+}
+
+fn importErrorf(path, format string, args ...any) error {
+	val err = &ImportError(importPath_: path, err: fmt.errorf(format, args...))
+	if val errStr = err.error(); !strings.contains(errStr, path) {
+		panic(fmt.sprintf("path %q not in error %q", path, errStr))
+	}
+	return err
+}
+

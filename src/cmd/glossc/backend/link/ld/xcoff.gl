@@ -1,0 +1,1742 @@
+// Copyright 2018 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ld
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"math/bits"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+
+	"cmd/glossc/internal/objabi"
+	"cmd/glossc/backend/link/loader"
+	"cmd/glossc/backend/link/sym"
+)
+
+// This file handles all algorithms related to XCOFF files generation.
+// Most of them are adaptations of the ones in  cmd/link/internal/pe.go
+// as PE and XCOFF are based on COFF files.
+// XCOFF files generated are 64 bits.
+
+pub const (
+	// Total amount of space to reserve at the start of the file
+	// for File Header, Auxiliary Header, and Section Headers.
+	// May waste some.
+	XCOFFHDRRESERVE = FILHSZ_64 + AOUTHSZ_EXEC64 + SCNHSZ_64*23
+
+	// base on dump -o, then rounded from 32B to 64B to
+	// match worst case elf text section alignment on ppc64.
+	XCOFFSECTALIGN i64 = 64
+
+	// XCOFF binaries should normally have all its sections position-independent.
+	// However, this is not yet possible for .text because of some R_ADDR relocations
+	// inside RODATA symbols.
+	// .data and .bss are position-independent so their address start inside an unreachable
+	// segment during execution to force segfault if something is wrong.
+	XCOFFTEXTBASE = 0x100000000 // Start of text address
+	XCOFFDATABASE = 0x200000000 // Start of data address
+)
+
+// File Header
+pub struct XcoffFileHdr64 {
+	pub fmagic   u16 // Target machine
+	pub fnscns   u16 // Number of sections
+	pub ftimedat i32  // Time and date of file creation
+	pub fsymptr  u64 // Byte offset to symbol table start
+	pub fopthdr  u16 // Number of bytes in optional header
+	pub fflags   u16 // Flags
+	pub fnsyms   i32  // Number of entries in symbol table
+}
+
+pub const (
+	u64_TOCMAGIC = 0767 // AIX 64-bit XCOFF
+)
+
+// Flags that describe the type of the object file.
+pub const (
+	f_RELFLG    = 0x0001
+	f_EXEC      = 0x0002
+	f_LNNO      = 0x0004
+	f_FDPR_PROF = 0x0010
+	f_FDPR_OPTI = 0x0020
+	f_DSA       = 0x0040
+	f_VARPG     = 0x0100
+	f_DYNLOAD   = 0x1000
+	f_SHROBJ    = 0x2000
+	f_LOADONLY  = 0x4000
+)
+
+// Auxiliary Header
+pub struct XcoffAoutHdr64 {
+	pub omagic      i16    // Flags - Ignored If Vstamp Is 1
+	pub ovstamp     i16    // Version
+	pub odebugger   u32   // Reserved For Debugger
+	pub otextstart  u64   // Virtual Address Of Text
+	pub odatastart  u64   // Virtual Address Of Data
+	pub otoc        u64   // Toc Address
+	pub osnentry    i16    // Section Number For Entry Point
+	pub osntext     i16    // Section Number For Text
+	pub osndata     i16    // Section Number For Data
+	pub osntoc      i16    // Section Number For Toc
+	pub osnloader   i16    // Section Number For Loader
+	pub osnbss      i16    // Section Number For Bss
+	pub oalgntext   i16    // Max Text Alignment
+	pub oalgndata   i16    // Max Data Alignment
+	pub omodtype    [2]byte  // Module Type Field
+	pub ocpuflag    u8    // Bit Flags - Cputypes Of Objects
+	pub ocputype    u8    // Reserved for CPU type
+	pub otextpsize  u8    // Requested text page size
+	pub odatapsize  u8    // Requested data page size
+	pub ostackpsize u8    // Requested stack page size
+	pub oflags      u8    // Flags And TLS Alignment
+	pub otsize      u64   // Text Size In Bytes
+	pub odsize      u64   // Data Size In Bytes
+	pub obsize      u64   // Bss Size In Bytes
+	pub oentry      u64   // Entry Point Address
+	pub omaxstack   u64   // Max Stack Size Allowed
+	pub omaxdata    u64   // Max Data Size Allowed
+	pub osntdata    i16    // Section Number For Tdata Section
+	pub osntbss     i16    // Section Number For Tbss Section
+	pub ox64flags   u16   // Additional Flags For 64-Bit Objects
+	pub oresv3a     i16    // Reserved
+	pub oresv3      [2]i32 // Reserved
+}
+
+// Section Header
+pub struct XcoffScnHdr64 {
+	pub sname    [8]byte // Section Name
+	pub spaddr   u64  // Physical Address
+	pub svaddr   u64  // Virtual Address
+	pub ssize    u64  // Section Size
+	pub sscnptr  u64  // File Offset To Raw Data
+	pub srelptr  u64  // File Offset To Relocation
+	pub slnnoptr u64  // File Offset To Line Numbers
+	pub snreloc  u32  // Number Of Relocation Entries
+	pub snlnno   u32  // Number Of Line Number Entries
+	pub sflags   u32  // flags
+
+	// write writes XCOFF section sect into the output file.
+	mut fn write(ctxt *Link) {
+		binary.write(ctxt.out, binary.bigEndian, self)
+		ctxt.out.write32(0) // Add 4 empty bytes at the end to match alignment
+	}
+}
+
+// Flags defining the section type.
+pub const (
+	STYP_DWARF  = 0x0010
+	STYP_TEXT   = 0x0020
+	STYP_DATA   = 0x0040
+	STYP_BSS    = 0x0080
+	STYP_EXCEPT = 0x0100
+	STYP_INFO   = 0x0200
+	STYP_TDATA  = 0x0400
+	STYP_TBSS   = 0x0800
+	STYP_LOADER = 0x1000
+	STYP_DEBUG  = 0x2000
+	STYP_TYPCHK = 0x4000
+	STYP_OVRFLO = 0x8000
+)
+pub const (
+	SSUBTYP_DWINFO  = 0x10000 // DWARF info section
+	SSUBTYP_DWLINE  = 0x20000 // DWARF line-number section
+	SSUBTYP_DWPBNMS = 0x30000 // DWARF public names section
+	SSUBTYP_DWPBTYP = 0x40000 // DWARF public types section
+	SSUBTYP_DWARNGE = 0x50000 // DWARF aranges section
+	SSUBTYP_DWABREV = 0x60000 // DWARF abbreviation section
+	SSUBTYP_DWSTR   = 0x70000 // DWARF strings section
+	SSUBTYP_DWRNGES = 0x80000 // DWARF ranges section
+	SSUBTYP_DWLOC   = 0x90000 // DWARF location lists section
+	SSUBTYP_DWFRAME = 0xA0000 // DWARF frames section
+	SSUBTYP_DWMAC   = 0xB0000 // DWARF macros section
+)
+
+// Headers size
+pub const (
+	FILHSZ_32      = 20
+	FILHSZ_64      = 24
+	AOUTHSZ_EXEC32 = 72
+	AOUTHSZ_EXEC64 = 120
+	SCNHSZ_32      = 40
+	SCNHSZ_64      = 72
+	LDHDRSZ_32     = 32
+	LDHDRSZ_64     = 56
+	LDSYMSZ_64     = 24
+	RELSZ_64       = 14
+)
+
+// Type representing all XCOFF symbols.
+type XcoffSym any
+
+// Symbol Table Entry
+pub struct XcoffSymEnt64 {
+	pub nvalue  u64 // Symbol value
+	pub noffset u32 // Offset of the name in string table or .debug section
+	pub nscnum  i16  // Section number of symbol
+	pub ntype   u16 // Basic and derived type specification
+	pub nsclass u8  // Storage class of symbol
+	pub nnumaux i8   // Number of auxiliary entries
+}
+
+pub const SYMESZ = 18
+
+pub const (
+	// Nscnum
+	n_DEBUG = -2
+	n_ABS   = -1
+	n_UNDEF = 0
+
+	//Ntype
+	SYM_V_INTERNAL  = 0x1000
+	SYM_V_HIDDEN    = 0x2000
+	SYM_V_PROTECTED = 0x3000
+	SYM_V_EXPORTED  = 0x4000
+	SYM_TYPE_FUNC   = 0x0020 // is function
+)
+
+// Storage Class.
+pub const (
+	c_NULL    = 0   // Symbol table entry marked for deletion
+	c_EXT     = 2   // External symbol
+	c_STAT    = 3   // Static symbol
+	c_BLOCK   = 100 // Beginning or end of inner block
+	c_FCN     = 101 // Beginning or end of function
+	c_FILE    = 103 // Source file name and compiler information
+	c_HIDEXT  = 107 // Unnamed external symbol
+	c_BINCL   = 108 // Beginning of include file
+	c_EINCL   = 109 // End of include file
+	c_WEAKEXT = 111 // Weak external symbol
+	c_DWARF   = 112 // DWARF symbol
+	c_GSYM    = 128 // Global variable
+	c_LSYM    = 129 // Automatic variable allocated on stack
+	c_PSYM    = 130 // Argument to subroutine allocated on stack
+	c_RSYM    = 131 // Register variable
+	c_RPSYM   = 132 // Argument to function or procedure stored in register
+	c_STSYM   = 133 // Statically allocated symbol
+	c_BCOMM   = 135 // Beginning of common block
+	c_ECOML   = 136 // Local member of common block
+	c_ECOMM   = 137 // End of common block
+	c_DECL    = 140 // Declaration of object
+	c_ENTRY   = 141 // Alternate entry
+	c_FUN     = 142 // Function or procedure
+	c_BSTAT   = 143 // Beginning of static block
+	c_ESTAT   = 144 // End of static block
+	c_GTLS    = 145 // Global thread-local variable
+	c_STTLS   = 146 // Static thread-local variable
+)
+
+// File Auxiliary Entry
+pub struct XcoffAuxFile64 {
+	pub xzeroes  u32 // The name is always in the string table
+	pub xoffset  u32 // Offset in the string table
+	pub x_pad1   [6]byte
+	pub xftype   u8 // Source file string type
+	pub x_pad2   [2]byte
+	pub xauxtype u8 // Type of auxiliary entry
+}
+
+// Function Auxiliary Entry
+pub struct XcoffAuxFcn64 {
+	pub xlnnoptr u64 // File pointer to line number
+	pub xfsize   u32 // Size of function in bytes
+	pub xendndx  u32 // Symbol table index of next entry
+	pub xpad     u8  // Unused
+	pub xauxtype u8  // Type of auxiliary entry
+}
+
+// csect Auxiliary Entry.
+pub struct XcoffAuxCSect64 {
+	pub xscnlenlo u32 // Lower 4 bytes of length or symbol table index
+	pub xparmhash u32 // Offset of parameter type-check string
+	pub xsnhash   u16 // .typchk section number
+	pub xsmtyp    u8  // Symbol alignment and type
+	pub xsmclas   u8  // Storage-mapping class
+	pub xscnlenhi u32 // Upper 4 bytes of length or symbol table index
+	pub xpad      u8  // Unused
+	pub xauxtype  u8  // Type of auxiliary entry
+}
+
+// DWARF Auxiliary Entry
+pub struct XcoffAuxDWARF64 {
+	pub xscnlen  u64 // Length of this symbol section
+	pub x_pad    [9]byte
+	pub xauxtype u8 // Type of auxiliary entry
+}
+
+// Auxiliary type
+const (
+	_AUX_EXCEPT = 255
+	_AUX_FCN    = 254
+	_AUX_SYM    = 253
+	_AUX_FILE   = 252
+	_AUX_CSECT  = 251
+	_AUX_SECT   = 250
+)
+
+// Xftype field
+pub const (
+	XFT_FN = 0   // Source File Name
+	XFT_CT = 1   // Compile Time Stamp
+	XFT_CV = 2   // Compiler Version Number
+	XFT_CD = 128 // Compiler Defined Information/
+
+)
+
+// Symbol type field.
+pub const (
+	XTY_ER  = 0    // External reference
+	XTY_SD  = 1    // Section definition
+	XTY_LD  = 2    // Label definition
+	XTY_CM  = 3    // Common csect definition
+	XTY_WK  = 0x8  // Weak symbol
+	XTY_EXP = 0x10 // Exported symbol
+	XTY_ENT = 0x20 // Entry point symbol
+	XTY_IMP = 0x40 // Imported symbol
+)
+
+// Storage-mapping class.
+pub const (
+	XMC_PR     = 0  // Program code
+	XMC_RO     = 1  // Read-only constant
+	XMC_DB     = 2  // Debug dictionary table
+	XMC_TC     = 3  // TOC entry
+	XMC_UA     = 4  // Unclassified
+	XMC_RW     = 5  // Read/Write data
+	XMC_GL     = 6  // Global linkage
+	XMC_XO     = 7  // Extended operation
+	XMC_SV     = 8  // 32-bit supervisor call descriptor
+	XMC_BS     = 9  // BSS class
+	XMC_DS     = 10 // Function descriptor
+	XMC_UC     = 11 // Unnamed FORTRAN common
+	XMC_TC0    = 15 // TOC anchor
+	XMC_TD     = 16 // Scalar data entry in the TOC
+	XMC_SV64   = 17 // 64-bit supervisor call descriptor
+	XMC_SV3264 = 18 // Supervisor call descriptor for both 32-bit and 64-bit
+	XMC_TL     = 20 // Read/Write thread-local data
+	XMC_UL     = 21 // Read/Write thread-local data (.tbss)
+	XMC_TE     = 22 // TOC entry
+)
+
+// Loader Header
+pub struct XcoffLdHdr64 {
+	pub lversion i32  // Loader section version number
+	pub lnsyms   i32  // Number of symbol table entries
+	pub lnreloc  i32  // Number of relocation table entries
+	pub listlen  u32 // Length of import file ID string table
+	pub lnimpid  i32  // Number of import file IDs
+	pub lstlen   u32 // Length of string table
+	pub limpoff  u64 // Offset to start of import file IDs
+	pub lstoff   u64 // Offset to start of string table
+	pub lsymoff  u64 // Offset to start of symbol table
+	pub lrldoff  u64 // Offset to start of relocation entries
+}
+
+// Loader Symbol
+pub struct XcoffLdSym64 {
+	pub lvalue  u64 // Address field
+	pub loffset u32 // Byte offset into string table of symbol name
+	pub lscnum  i16  // Section number containing symbol
+	pub lsmtype i8   // Symbol type, export, import flags
+	pub lsmclas i8   // Symbol storage class
+	pub lifile  i32  // Import file ID; ordinal of import file IDs
+	pub lparm   u32 // Parameter type-check field
+}
+
+struct XcoffLoaderSymbol {
+	sym    loader.Sym
+	smtype i8
+	smclas i8
+}
+
+pub struct XcoffLdImportFile64 {
+	pub limpidpath string
+	pub limpidbase string
+	pub limpidmem  string
+}
+
+pub struct XcoffLdRel64 {
+	pub lvaddr  u64 // Address Field
+	pub lrtype  u16 // Relocation Size and Type
+	pub lrsecnm i16  // Section Number being relocated
+	pub lsymndx i32  // Loader-Section symbol table index
+}
+
+// xcoffLoaderReloc holds information about a relocation made by the loader.
+struct XcoffLoaderReloc {
+	sym    loader.Sym
+	roff   i32
+	rtype  u16
+	symndx i32
+}
+
+pub const (
+	XCOFF_R_POS = 0x00 // A(sym) Positive Relocation
+	XCOFF_R_NEG = 0x01 // -A(sym) Negative Relocation
+	XCOFF_R_REL = 0x02 // A(sym-*) Relative to self
+	XCOFF_R_TOC = 0x03 // A(sym-TOC) Relative to TOC
+	XCOFF_R_TRL = 0x12 // A(sym-TOC) TOC Relative indirect load.
+
+	XCOFF_R_TRLA = 0x13 // A(sym-TOC) TOC Rel load address. modifiable inst
+	XCOFF_R_GL   = 0x05 // A(external TOC of sym) Global Linkage
+	XCOFF_R_TCL  = 0x06 // A(local TOC of sym) Local object TOC address
+	XCOFF_R_RL   = 0x0C // A(sym) Pos indirect load. modifiable instruction
+	XCOFF_R_RLA  = 0x0D // A(sym) Pos Load Address. modifiable instruction
+	XCOFF_R_REF  = 0x0F // AL0(sym) Non relocating ref. No garbage collect
+	XCOFF_R_BA   = 0x08 // A(sym) Branch absolute. Cannot modify instruction
+	XCOFF_R_RBA  = 0x18 // A(sym) Branch absolute. modifiable instruction
+	XCOFF_R_BR   = 0x0A // A(sym-*) Branch rel to self. non modifiable
+	XCOFF_R_RBR  = 0x1A // A(sym-*) Branch rel to self. modifiable instr
+
+	XCOFF_R_TLS    = 0x20 // General-dynamic reference to TLS symbol
+	XCOFF_R_TLS_IE = 0x21 // Initial-exec reference to TLS symbol
+	XCOFF_R_TLS_LD = 0x22 // Local-dynamic reference to TLS symbol
+	XCOFF_R_TLS_LE = 0x23 // Local-exec reference to TLS symbol
+	XCOFF_R_TLSM   = 0x24 // Module reference to TLS symbol
+	XCOFF_R_TLSML  = 0x25 // Module reference to local (own) module
+
+	XCOFF_R_TOCU = 0x30 // Relative to TOC - high order bits
+	XCOFF_R_TOCL = 0x31 // Relative to TOC - low order bits
+)
+
+pub struct XcoffLdStr64 {
+	size u16
+	name string
+}
+
+// xcoffFile is used to build XCOFF file.
+struct XcoffFile {
+	xfhdr           XcoffFileHdr64
+	xahdr           XcoffAoutHdr64
+	sections        []*XcoffScnHdr64
+	sectText        *XcoffScnHdr64
+	sectData        *XcoffScnHdr64
+	sectBss         *XcoffScnHdr64
+	stringTable     XcoffStringTable
+	sectNameToScnum map<string, i16>
+	loaderSize      u64
+	symtabOffset    i64                // offset to the start of symbol table
+	symbolCount     u32               // number of symbol table records written
+	symtabSym       []XcoffSym           // XCOFF symbols for the symbol table
+	dynLibraries    map<string, int>       // Dynamic libraries in .loader section. The integer represents its import file number (- 1)
+	loaderSymbols   []*XcoffLoaderSymbol // symbols inside .loader symbol table
+	loaderReloc     []*XcoffLoaderReloc  // Reloc that must be made inside loader
+	sync.Mutex                           // currently protect loaderReloc
+
+	// addSection adds section to the XCOFF file f.
+	mut fn addSection(name string, addr u64, size u64, fileoff u64, flags u32) *XcoffScnHdr64 {
+		val sect = &XcoffScnHdr64(
+			spaddr:  addr,
+			svaddr:  addr,
+			ssize:   size,
+			sscnptr: fileoff,
+			sflags:  flags,
+		)
+		copy(sect.sname[:], name) // copy string to [8]byte
+		self.sections = append(self.sections, sect)
+		self.sectNameToScnum[name] = i16(len(self.sections))
+		return sect
+	}
+
+	// addDwarfSection adds a dwarf section to the XCOFF file f.
+	// This function is similar to addSection, but Dwarf section names
+	// must be modified to conventional names and they are various subtypes.
+	mut fn addDwarfSection(s *sym.Section) *XcoffScnHdr64 {
+		val newName, subtype = xcoffGetDwarfSubtype(s.name)
+		return self.addSection(newName, 0, s.length, s.seg.fileoff+s.vaddr-s.seg.vaddr, STYP_DWARF|subtype)
+	}
+
+	// getXCOFFscnum returns the XCOFF section number of a Go section.
+	mut fn getXCOFFscnum(sect *sym.Section) i16 {
+		switch sect.seg {
+		case &segtext:
+			return self.sectNameToScnum[".text"]
+		case &segdata:
+			if sect.name == ".noptrbss" || sect.name == ".bss" {
+				return self.sectNameToScnum[".bss"]
+			}
+			if sect.name == ".tbss" {
+				return self.sectNameToScnum[".tbss"]
+			}
+			return self.sectNameToScnum[".data"]
+		case &segdwarf:
+			val name, _ = xcoffGetDwarfSubtype(sect.name)
+			return self.sectNameToScnum[name]
+		case &segrelrodata:
+			return self.sectNameToScnum[".data"]
+		}
+		errorf("getXCOFFscnum not implemented for section %s", sect.name)
+		return -1
+	}
+
+	// addSymbol writes a symbol or an auxiliary symbol entry on ctxt.out.
+	mut fn addSymbol(sym XcoffSym) {
+		self.symtabSym = append(self.symtabSym, sym)
+		self.symbolCount++
+	}
+
+	// Write symbols needed when a new file appeared:
+	// - a C_FILE with one auxiliary entry for its name
+	// - C_DWARF symbols to provide debug information
+	// - a C_HIDEXT which will be a csect containing all of its functions
+	// It needs several parameters to create .csect symbols such as its entry point and its section number.
+	//
+	// Currently, a new file is in fact a new package. It seems to be OK, but it might change
+	// in the future.
+	mut fn writeSymbolNewFile(ctxt *Link, name string, firstEntry u64, extnum i16) {
+		val ldr = ctxt.loader
+		/* C_FILE */
+		var s = &XcoffSymEnt64(
+			noffset: u32(self.stringTable.add(".file")),
+			nsclass: c_FILE,
+			nscnum:  n_DEBUG,
+			ntype:   0, // Go isn't inside predefined language.
+			nnumaux: 1,
+		)
+		self.addSymbol(s)
+		currSymSrcFile.file = s
+
+		// Auxiliary entry for file name.
+		val auxf = &XcoffAuxFile64(
+			xoffset:  u32(self.stringTable.add(name)),
+			xftype:   XFT_FN,
+			xauxtype: _AUX_FILE,
+		)
+		self.addSymbol(auxf)
+
+		/* Dwarf */
+		for sect in segdwarf.sections {
+			var dwsize u64
+			if ctxt.linkMode == linkInternal {
+				// Find the size of this corresponding package DWARF compilation unit.
+				// This size is set during DWARF generation (see dwarf.go).
+				dwsize = getDwsectCUSize(sect.name, name)
+				// .debug_abbrev is common to all packages and not found with the previous function
+				if sect.name == ".debug_abbrev" {
+					dwsize = u64(ldr.symSize(sect.sym))
+
+				}
+			} else {
+				// There is only one .FILE with external linking.
+				dwsize = sect.length
+			}
+
+			// get XCOFF name
+			val name, _ = xcoffGetDwarfSubtype(sect.name)
+			val s = &XcoffSymEnt64(
+				nvalue:  currDwscnoff[sect.name],
+				noffset: u32(self.stringTable.add(name)),
+				nsclass: c_DWARF,
+				nscnum:  self.getXCOFFscnum(sect),
+				nnumaux: 1,
+			)
+
+			if currSymSrcFile.csectAux == nil {
+				// Dwarf relocations need the symbol number of .dw* symbols.
+				// It doesn't need to know it for each package, one is enough.
+				// currSymSrcFile.csectAux == nil means first package.
+				ldr.setSymDynid(sect.sym, i32(self.symbolCount))
+
+				if sect.name == ".debug_frame" && ctxt.linkMode != linkExternal {
+					// CIE size must be added to the first package.
+					dwsize += 48
+				}
+			}
+
+			self.addSymbol(s)
+
+			// update the DWARF section offset in this file
+			if sect.name != ".debug_abbrev" {
+				currDwscnoff[sect.name] += dwsize
+			}
+
+			// Auxiliary dwarf section
+			val auxd = &XcoffAuxDWARF64(
+				xscnlen:  dwsize,
+				xauxtype: _AUX_SECT,
+			)
+
+			self.addSymbol(auxd)
+		}
+
+		/* .csect */
+		// Check if extnum is in text.
+		// This is temporary and only here to check if this algorithm is correct.
+		if extnum != 1 {
+			exitf("XCOFF symtab: A new file was detected with its first symbol not in .text")
+		}
+
+		currSymSrcFile.csectSymNb = u64(self.symbolCount)
+
+		// No offset because no name
+		s = &XcoffSymEnt64(
+			nvalue:  firstEntry,
+			nscnum:  extnum,
+			nsclass: c_HIDEXT,
+			ntype:   0, // check visibility ?
+			nnumaux: 1,
+		)
+		self.addSymbol(s)
+
+		val aux = &XcoffAuxCSect64(
+			xsmclas:  XMC_PR,
+			xsmtyp:   XTY_SD | logBase2(funcalign)<<3,
+			xauxtype: _AUX_CSECT,
+		)
+		self.addSymbol(aux)
+
+		currSymSrcFile.csectAux = aux
+		currSymSrcFile.csectVAStart = i64(firstEntry)
+		currSymSrcFile.csectVAEnd = i64(firstEntry)
+	}
+
+	// Update values for the previous package.
+	//   - Svalue of the C_FILE symbol: if it is the last one, this Svalue must be -1
+	//   - Xsclen of the csect symbol.
+	mut fn updatePreviousFile(ctxt *Link, last bool) {
+		// first file
+		if currSymSrcFile.file == nil {
+			return
+		}
+
+		// Update C_FILE
+		val cfile = currSymSrcFile.file
+		if last {
+			cfile.nvalue = 0xFFFFFFFFFFFFFFFF
+		} else {
+			cfile.nvalue = u64(self.symbolCount)
+		}
+
+		// update csect scnlen in this auxiliary entry
+		val aux = currSymSrcFile.csectAux
+		val csectSize = currSymSrcFile.csectVAEnd - currSymSrcFile.csectVAStart
+		aux.xscnlenlo = u32(csectSize & 0xFFFFFFFF)
+		aux.xscnlenhi = u32(csectSize >> 32)
+	}
+
+	// Write symbol representing a .text function.
+	// The symbol table is split with C_FILE corresponding to each package
+	// and not to each source file as it should be.
+	mut fn writeSymbolFunc(ctxt *Link, x loader.Sym) []XcoffSym {
+		// New XCOFF symbols which will be written.
+		var syms = []XcoffSym([])
+
+		// Check if a new file is detected.
+		val ldr = ctxt.loader
+		var name = ldr.symName(x)
+		if strings.contains(name, "-tramp") || strings.hasPrefix(name, "runtime.text.") {
+			// Trampoline don't have a FILE so there are considered
+			// in the current file.
+			// Same goes for runtime.text.X symbols.
+		} else if ldr.symPkg(x) == "" { // Undefined global symbol
+			// If this happens, the algorithm must be redone.
+			if currSymSrcFile.name != "" {
+				exitf("undefined global symbol found inside another file")
+			}
+		} else {
+			// Current file has changed. New C_FILE, C_DWARF, etc must be generated.
+			if currSymSrcFile.name != ldr.symPkg(x) {
+				if ctxt.linkMode == linkInternal {
+					// update previous file values
+					xfile.updatePreviousFile(ctxt, false)
+					currSymSrcFile.name = ldr.symPkg(x)
+					self.writeSymbolNewFile(ctxt, ldr.symPkg(x), u64(ldr.symValue(x)), xfile.getXCOFFscnum(ldr.symSect(x)))
+				} else {
+					// With external linking, ld will crash if there is several
+					// .FILE and DWARF debugging enable, somewhere during
+					// the relocation phase.
+					// Therefore, all packages are merged under a fake .FILE
+					// "go_functions".
+					// TODO(aix); remove once ld has been fixed or the triggering
+					// relocation has been found and fixed.
+					if currSymSrcFile.name == "" {
+						currSymSrcFile.name = ldr.symPkg(x)
+						self.writeSymbolNewFile(ctxt, "go_functions", u64(ldr.symValue(x)), xfile.getXCOFFscnum(ldr.symSect(x)))
+					}
+				}
+
+			}
+		}
+
+		name = ldr.symExtname(x)
+		name = mangleABIName(ctxt, ldr, x, name)
+
+		val s = &XcoffSymEnt64(
+			nsclass: c_EXT,
+			noffset: u32(xfile.stringTable.add(name)),
+			nvalue:  u64(ldr.symValue(x)),
+			nscnum:  self.getXCOFFscnum(ldr.symSect(x)),
+			ntype:   SYM_TYPE_FUNC,
+			nnumaux: 2,
+		)
+
+		if ldr.isFileLocal(x) || ldr.attrVisibilityHidden(x) || ldr.attrLocal(x) || ldr.isContentHashed(x) {
+			s.nsclass = c_HIDEXT
+		}
+
+		ldr.setSymDynid(x, i32(xfile.symbolCount))
+		syms = append(syms, s)
+
+		// Keep track of the section size by tracking the VA range. Individual
+		// alignment differences may introduce a few extra bytes of padding
+		// which are not fully accounted for by ldr.SymSize(x).
+		val sv = ldr.symValue(x) + ldr.symSize(x)
+		if currSymSrcFile.csectVAEnd < sv {
+			currSymSrcFile.csectVAEnd = sv
+		}
+
+		// create auxiliary entries
+		val a2 = &XcoffAuxFcn64(
+			xfsize:   u32(ldr.symSize(x)),
+			xlnnoptr: 0,                     // TODO
+			xendndx:  xfile.symbolCount + 3, // this symbol + 2 aux entries
+			xauxtype: _AUX_FCN,
+		)
+		syms = append(syms, a2)
+
+		val a4 = &XcoffAuxCSect64(
+			xscnlenlo: u32(currSymSrcFile.csectSymNb & 0xFFFFFFFF),
+			xscnlenhi: u32(currSymSrcFile.csectSymNb >> 32),
+			xsmclas:   XMC_PR, // Program Code
+			xsmtyp:    XTY_LD, // label definition (based on C)
+			xauxtype:  _AUX_CSECT,
+		)
+		a4.xsmtyp |= xcoffAlign(ldr, x, textSym) << 3
+
+		syms = append(syms, a4)
+		return syms
+	}
+
+	// Generate XCOFF Symbol table.
+	// It will be written in out file in Asmbxcoff, because it must be
+	// at the very end, especially after relocation sections which needs symbols' index.
+	mut fn asmaixsym(ctxt *Link) {
+		val ldr = ctxt.loader
+		// Get correct size for symbols wrapping others symbols like go.string.*
+		// sym.Size can be used directly as the symbols have already been written.
+		for name, size in outerSymSize {
+			val sym = ldr.lookup(name, 0)
+			if sym == 0 {
+				errorf("unknown outer symbol with name %s", name)
+			} else {
+				val s = ldr.makeSymbolUpdater(sym)
+				s.setSize(size)
+			}
+		}
+
+		// These symbols won't show up in the first loop below because we
+		// skip sym.STEXT symbols. Normal sym.STEXT symbols are emitted by walking textp.
+		var s = ldr.lookup("runtime.text", 0)
+		if ldr.symType(s).isText() {
+			// We've already included this symbol in ctxt.Textp on AIX with external linker.
+			// See data.go:/textaddress
+			if !ctxt.isExternal() {
+				putaixsym(ctxt, s, textSym)
+			}
+		}
+
+		var n = 1
+		// Generate base addresses for all text sections if there are multiple
+		for sect in segtext.sections[1:] {
+			if sect.name != ".text" || ctxt.isExternal() {
+				// On AIX, runtime.text.X are symbols already in the symtab.
+				break
+			}
+			s = ldr.lookup(fmt.sprintf("runtime.text.%d", n), 0)
+			if s == 0 {
+				break
+			}
+			if ldr.symType(s).isText() {
+				putaixsym(ctxt, s, textSym)
+			}
+			n++
+		}
+
+		s = ldr.lookup("runtime.etext", 0)
+		if ldr.symType(s).isText() {
+			// We've already included this symbol in ctxt.Textp
+			// on AIX with external linker.
+			// See data.go:/textaddress
+			if !ctxt.isExternal() {
+				putaixsym(ctxt, s, textSym)
+			}
+		}
+
+		val shouldBeInSymbolTable = fn(s loader.Sym, name string) bool {
+			if ldr.attrNotInSymbolTable(s) {
+				return false
+			}
+			if (name == "" || name[0] == '.') && !ldr.isFileLocal(s) && name != ".TOC." {
+				return false
+			}
+			return true
+		}
+
+		for var s, nsym = loader.Sym(1), loader.Sym(ldr.nSym()); s < nsym; s++ {
+			if !shouldBeInSymbolTable(s, ldr.symName(s)) {
+				continue
+			}
+			val st = ldr.symType(s)
+			switch {
+			case st == sym.stlsbss:
+				if ctxt.isExternal() {
+					putaixsym(ctxt, s, TLSSym)
+				}
+
+			case st == sym.sbss, st == sym.snoptrbss, st == sym.sgcmask, st == sym.slibfuzzer_8BIT_COUNTER, st == sym.scoverage_COUNTER:
+				if ldr.attrReachable(s) {
+					val data = ldr.data(s)
+					if len(data) > 0 {
+						ldr.errorf(s, "should not be bss (size=%d type=%v special=%v)", len(data), ldr.symType(s), ldr.attrSpecial(s))
+					}
+					putaixsym(ctxt, s, BSSSym)
+				}
+
+			case st >= sym.selfrxsect && st < sym.sFirstUnallocated: // data sections handled in dodata
+				if ldr.attrReachable(s) {
+					putaixsym(ctxt, s, dataSym)
+				}
+
+			case st == sym.sundefext:
+				putaixsym(ctxt, s, undefinedSym)
+
+			case st == sym.sdynimport:
+				if ldr.attrReachable(s) {
+					putaixsym(ctxt, s, undefinedSym)
+				}
+			}
+		}
+
+		for s in ctxt.textp {
+			putaixsym(ctxt, s, textSym)
+		}
+
+		if ctxt.debugvlog != 0 {
+			ctxt.logf("symsize = %d\n", u32(symSize))
+		}
+		xfile.updatePreviousFile(ctxt, true)
+	}
+
+	mut fn genDynSym(ctxt *Link) {
+		val ldr = ctxt.loader
+		var dynsyms []loader.Sym
+		for var s = loader.Sym(1); s < loader.Sym(ldr.nSym()); s++ {
+			if !ldr.attrReachable(s) {
+				continue
+			}
+			if val t = ldr.symType(s); t != sym.shostobj && t != sym.sdynimport {
+				continue
+			}
+			dynsyms = append(dynsyms, s)
+		}
+
+		for s in dynsyms {
+			self.adddynimpsym(ctxt, s)
+
+			if val _, ok = self.dynLibraries[ldr.symDynimplib(s)]; !ok {
+				self.dynLibraries[ldr.symDynimplib(s)] = len(self.dynLibraries)
+			}
+		}
+	}
+
+	// (*xcoffFile)adddynimpsym adds the dynamic symbol "s" to a XCOFF file.
+	// A new symbol named s.Extname() is created to be the actual dynamic symbol
+	// in the .loader section and in the symbol table as an External Reference.
+	// The symbol "s" is transformed to SXCOFFTOC to end up in .data section.
+	// However, there is no writing protection on those symbols and
+	// it might need to be added.
+	// TODO(aix): Handles dynamic symbols without library.
+	mut fn adddynimpsym(ctxt *Link, s loader.Sym) {
+		// Check that library name is given.
+		// Pattern is already checked when compiling.
+		val ldr = ctxt.loader
+		if ctxt.isInternal() && ldr.symDynimplib(s) == "" {
+			ctxt.errorf(s, "imported symbol must have a given library")
+		}
+
+		val sb = ldr.makeSymbolUpdater(s)
+		sb.setReachable(true)
+		sb.setType(sym.sxcofftoc)
+
+		// Create new dynamic symbol
+		val extsym = ldr.createSymForUpdate(ldr.symExtname(s), 0)
+		extsym.setType(sym.sdynimport)
+		extsym.setDynimplib(ldr.symDynimplib(s))
+		extsym.setExtname(ldr.symExtname(s))
+		extsym.setDynimpvers(ldr.symDynimpvers(s))
+
+		// Add loader symbol
+		val lds = &XcoffLoaderSymbol(
+			sym:    extsym.sym(),
+			smtype: XTY_IMP,
+			smclas: XMC_DS,
+		)
+		if ldr.symName(s) == "__n_pthreads" {
+			// Currently, all imported symbols made by cgo_import_dynamic are
+			// syscall functions, except __n_pthreads which is a variable.
+			// TODO(aix): Find a way to detect variables imported by cgo.
+			lds.smclas = XMC_RW
+		}
+		self.loaderSymbols = append(self.loaderSymbols, lds)
+
+		// Relocation to retrieve the external address
+		sb.addBytes(make([]byte, 8))
+		val r, _ = sb.addRel(objabi.r_ADDR)
+		r.setSym(extsym.sym())
+		r.setSiz(u8(ctxt.arch.ptrSize))
+		// TODO: maybe this could be
+		// sb.SetSize(0)
+		// sb.SetData(nil)
+		// sb.AddAddr(ctxt.Arch, extsym.Sym())
+		// If the size is not 0 to begin with, I don't think the added 8 bytes
+		// of zeros are necessary.
+	}
+
+	mut fn writeLdrScn(ctxt *Link, globalOff u64) {
+		var symtab []*XcoffLdSym64
+		var strtab []*XcoffLdStr64
+		var importtab []*XcoffLdImportFile64
+		var reloctab []*XcoffLdRel64
+		var dynimpreloc []*XcoffLdRel64
+
+		// As the string table is updated in any loader subsection,
+		//  its length must be computed at the same time.
+		var stlen = u32(0)
+
+		// Loader Header
+		val hdr = &XcoffLdHdr64(
+			lversion: 2,
+			lsymoff:  LDHDRSZ_64,
+		)
+
+		val ldr = ctxt.loader
+		/* Symbol table */
+		for s in self.loaderSymbols {
+			val lds = &XcoffLdSym64(
+				loffset: stlen + 2,
+				lsmtype: s.smtype,
+				lsmclas: s.smclas,
+			)
+			val sym = s.sym
+			switch s.smtype {
+			default:
+				ldr.errorf(sym, "unexpected loader symbol type: 0x%x", s.smtype)
+			case XTY_ENT | XTY_SD:
+				lds.lvalue = u64(ldr.symValue(sym))
+				lds.lscnum = self.getXCOFFscnum(ldr.symSect(sym))
+			case XTY_IMP:
+				lds.lifile = i32(self.dynLibraries[ldr.symDynimplib(sym)] + 1)
+			}
+			val ldstr = &XcoffLdStr64(
+				size: u16(len(ldr.symName(sym)) + 1), // + null terminator
+				name: ldr.symName(sym),
+			)
+			stlen += u32(2 + ldstr.size) // 2 = sizeof ldstr.size
+			symtab = append(symtab, lds)
+			strtab = append(strtab, ldstr)
+
+		}
+
+		hdr.lnsyms = i32(len(symtab))
+		hdr.lrldoff = hdr.lsymoff + u64(24*hdr.lnsyms) // 24 = sizeof one symbol
+		var off = hdr.lrldoff                                // current offset is the same of reloc offset
+
+		/* Reloc */
+		// Ensure deterministic order
+		sort.slice(self.loaderReloc, fn(i, j int) bool {
+			val r1, r2 = self.loaderReloc[i], self.loaderReloc[j]
+			if r1.sym != r2.sym {
+				return r1.sym < r2.sym
+			}
+			if r1.roff != r2.roff {
+				return r1.roff < r2.roff
+			}
+			if r1.rtype != r2.rtype {
+				return r1.rtype < r2.rtype
+			}
+			return r1.symndx < r2.symndx
+		})
+
+		val ep = ldr.lookup(*flagEntrySymbol, 0)
+		var xldr = &XcoffLdRel64(
+			lvaddr:  u64(ldr.symValue(ep)),
+			lrtype:  0x3F00,
+			lrsecnm: self.getXCOFFscnum(ldr.symSect(ep)),
+			lsymndx: 0,
+		)
+		off += 16
+		reloctab = append(reloctab, xldr)
+
+		off += u64(16 * len(self.loaderReloc))
+		for r in self.loaderReloc {
+			val symp = r.sym
+			if symp == 0 {
+				panic("unexpected 0 sym value")
+			}
+			xldr = &XcoffLdRel64(
+				lvaddr:  u64(ldr.symValue(symp) + i64(r.roff)),
+				lrtype:  r.rtype,
+				lsymndx: r.symndx,
+			)
+
+			if ldr.symSect(symp) != nil {
+				xldr.lrsecnm = self.getXCOFFscnum(ldr.symSect(symp))
+			}
+
+			reloctab = append(reloctab, xldr)
+		}
+
+		off += u64(16 * len(dynimpreloc))
+		reloctab = append(reloctab, dynimpreloc...)
+
+		hdr.lnreloc = i32(len(reloctab))
+		hdr.limpoff = off
+
+		/* Import */
+		// Default import: /usr/lib:/lib
+		var ldimpf = &XcoffLdImportFile64(
+			limpidpath: "/usr/lib:/lib",
+		)
+		off += u64(len(ldimpf.limpidpath) + len(ldimpf.limpidbase) + len(ldimpf.limpidmem) + 3) // + null delimiter
+		importtab = append(importtab, ldimpf)
+
+		// The map created by adddynimpsym associates the name to a number
+		// This number represents the librairie index (- 1) in this import files section
+		// Therefore, they must be sorted before being put inside the section
+		val libsOrdered = make([]string, len(self.dynLibraries))
+		for key, val in self.dynLibraries {
+			if libsOrdered[val] != "" {
+				continue
+			}
+			libsOrdered[val] = key
+		}
+
+		for lib in libsOrdered {
+			// lib string is defined as base.a/mem.o or path/base.a/mem.o
+			val n = strings.split(lib, "/")
+			var path = ""
+			val base = n[len(n)-2]
+			val mem = n[len(n)-1]
+			if len(n) > 2 {
+				path = lib[:len(lib)-len(base)-len(mem)-2]
+
+			}
+			ldimpf = &XcoffLdImportFile64(
+				limpidpath: path,
+				limpidbase: base,
+				limpidmem:  mem,
+			)
+			off += u64(len(ldimpf.limpidpath) + len(ldimpf.limpidbase) + len(ldimpf.limpidmem) + 3) // + null delimiter
+			importtab = append(importtab, ldimpf)
+		}
+
+		hdr.lnimpid = i32(len(importtab))
+		hdr.listlen = u32(off - hdr.limpoff)
+		hdr.lstoff = off
+		hdr.lstlen = stlen
+
+		/* Writing */
+		ctxt.out.seekSet(i64(globalOff))
+		binary.write(ctxt.out, ctxt.arch.byteOrder, hdr)
+
+		for s in symtab {
+			binary.write(ctxt.out, ctxt.arch.byteOrder, s)
+
+		}
+		for r in reloctab {
+			binary.write(ctxt.out, ctxt.arch.byteOrder, r)
+		}
+		for f in importtab {
+			ctxt.out.writeString(f.limpidpath)
+			ctxt.out.write8(0)
+			ctxt.out.writeString(f.limpidbase)
+			ctxt.out.write8(0)
+			ctxt.out.writeString(f.limpidmem)
+			ctxt.out.write8(0)
+		}
+		for s in strtab {
+			ctxt.out.write16(s.size)
+			ctxt.out.writeString(s.name)
+			ctxt.out.write8(0) // null terminator
+		}
+
+		self.loaderSize = off + u64(stlen)
+	}
+
+	mut fn writeFileHeader(ctxt *Link) {
+		// File header
+		self.xfhdr.fmagic = u64_TOCMAGIC
+		self.xfhdr.fnscns = u16(len(self.sections))
+		self.xfhdr.ftimedat = 0
+
+		if !*flagS {
+			self.xfhdr.fsymptr = u64(self.symtabOffset)
+			self.xfhdr.fnsyms = i32(self.symbolCount)
+		}
+
+		if ctxt.buildMode == buildModeExe && ctxt.linkMode == linkInternal {
+			val ldr = ctxt.loader
+			self.xfhdr.fopthdr = AOUTHSZ_EXEC64
+			self.xfhdr.fflags = f_EXEC
+
+			// auxiliary header
+			self.xahdr.ovstamp = 1 // based on dump -o
+			self.xahdr.omagic = 0x10b
+			copy(self.xahdr.omodtype[:], "1L")
+			val entry = ldr.lookup(*flagEntrySymbol, 0)
+			self.xahdr.oentry = u64(ldr.symValue(entry))
+			self.xahdr.osnentry = self.getXCOFFscnum(ldr.symSect(entry))
+			val toc = ldr.lookup("TOC", 0)
+			self.xahdr.otoc = u64(ldr.symValue(toc))
+			self.xahdr.osntoc = self.getXCOFFscnum(ldr.symSect(toc))
+
+			self.xahdr.oalgntext = i16(logBase2(int(XCOFFSECTALIGN)))
+			self.xahdr.oalgndata = 0x5
+
+			binary.write(ctxt.out, binary.bigEndian, &self.xfhdr)
+			binary.write(ctxt.out, binary.bigEndian, &self.xahdr)
+		} else {
+			self.xfhdr.fopthdr = 0
+			binary.write(ctxt.out, binary.bigEndian, &self.xfhdr)
+		}
+
+	}
+
+	// emitRelocations emits relocation entries for go.o in external linking.
+	mut fn emitRelocations(ctxt *Link, fileoff i64) {
+		ctxt.out.seekSet(fileoff)
+		for ctxt.out.offset()&7 != 0 {
+			ctxt.out.write8(0)
+		}
+
+		val ldr = ctxt.loader
+		// relocsect relocates symbols from first in section sect, and returns
+		// the total number of relocations emitted.
+		val relocsect = fn(sect *sym.Section, syms []loader.Sym, base u64) u32 {
+		var syms_ = syms
+			// ctxt.Logf("%s 0x%x\n", sect.Name, sect.Vaddr)
+			// If main section has no bits, nothing to relocate.
+			if sect.vaddr >= sect.seg.vaddr+sect.seg.filelen {
+				return 0
+			}
+			sect.reloff = u64(ctxt.out.offset())
+			for i, s in syms_ {
+				if !ldr.attrReachable(s) {
+					continue
+				}
+				if u64(ldr.symValue(s)) >= sect.vaddr {
+					syms_ = syms_[i:]
+					break
+				}
+			}
+			val eaddr = i64(sect.vaddr + sect.length)
+			for s in syms_ {
+				if !ldr.attrReachable(s) {
+					continue
+				}
+				if ldr.symValue(s) >= eaddr {
+					break
+				}
+
+				// Compute external relocations on the go, and pass to Xcoffreloc1 to stream out.
+				// Relocation must be ordered by address, so create a list of sorted indices.
+				val relocs = ldr.relocs(s)
+				val sorted = make([]int, relocs.count())
+				for var i = 0; i < relocs.count(); i++ {
+					sorted[i] = i
+				}
+				sort.slice(sorted, fn(i, j int) bool {
+					return relocs.at(sorted[i]).off() < relocs.at(sorted[j]).off()
+				})
+
+				for ri in sorted {
+					val r = relocs.at(ri)
+					val rr, ok = extreloc(ctxt, ldr, s, r)
+					if !ok {
+						continue
+					}
+					if rr.xsym == 0 {
+						ldr.errorf(s, "missing xsym in relocation")
+						continue
+					}
+					if ldr.symDynid(rr.xsym) < 0 {
+						ldr.errorf(s, "reloc %s to non-coff symbol %s (outer=%s) %d %d", r.Type(), ldr.symName(r.sym()), ldr.symName(rr.xsym), ldr.symType(r.sym()), ldr.symDynid(rr.xsym))
+					}
+					if !thearch.xcoffreloc1(ctxt.arch, ctxt.out, ldr, s, rr, i64(u64(ldr.symValue(s)+i64(r.off()))-base)) {
+						ldr.errorf(s, "unsupported obj reloc %d(%s)/%d to %s", r.Type(), r.Type(), r.siz(), ldr.symName(r.sym()))
+					}
+				}
+			}
+			sect.rellen = u64(ctxt.out.offset()) - sect.reloff
+			return u32(sect.rellen) / RELSZ_64
+		}
+		val sects = []struct {
+			xcoffSect *XcoffScnHdr64
+			segs      []*sym.Segment
+		}([
+			(self.sectText, []*sym.Segment([&segtext])),
+			(self.sectData, []*sym.Segment([&segrelrodata, &segdata])),
+		])
+		for s in sects {
+			s.xcoffSect.srelptr = u64(ctxt.out.offset())
+			var n = u32(0)
+			for seg in s.segs {
+				for sect in seg.sections {
+					if sect.name == ".text" {
+						n += relocsect(sect, ctxt.textp, 0)
+					} else {
+						n += relocsect(sect, ctxt.datap, 0)
+					}
+				}
+			}
+			s.xcoffSect.snreloc += n
+		}
+
+	dwarfLoop:
+		for var i = 0; i < len(segdwarf.sections); i++ {
+			val sect = segdwarf.sections[i]
+			val si = dwarfp[i]
+			if si.secSym() != sect.sym ||
+				ldr.symSect(si.secSym()) != sect {
+				panic("inconsistency between dwarfp and Segdwarf")
+			}
+			for xcoffSect in self.sections {
+				val _, subtyp = xcoffGetDwarfSubtype(sect.name)
+				if xcoffSect.sflags&0xF0000 == subtyp {
+					xcoffSect.srelptr = u64(ctxt.out.offset())
+					xcoffSect.snreloc = relocsect(sect, si.syms, sect.vaddr)
+					continue dwarfLoop
+				}
+			}
+			errorf("emitRelocations: could not find %q section", sect.name)
+		}
+	}
+}
+
+// Var used by XCOFF Generation algorithms
+var (
+	xfile XcoffFile
+)
+
+// xcoffStringTable is a XCOFF string table.
+struct XcoffStringTable {
+	strings    []string
+	stringsLen int
+
+	// size returns size of string table t.
+	mut fn size() int {
+		// string table starts with 4-byte length at the beginning
+		return self.stringsLen + 4
+	}
+
+	// add adds string str to string table t.
+	mut fn add(str string) int {
+		val off = self.size()
+		self.strings = append(self.strings, str)
+		self.stringsLen += len(str) + 1 // each string will have 0 appended to it
+		return off
+	}
+
+	// write writes string table t into the output file.
+	mut fn write(out *OutBuf) {
+		out.write32(u32(self.size()))
+		for s in self.strings {
+			out.writeString(s)
+			out.write8(0)
+		}
+	}
+}
+
+// xcoffGetDwarfSubtype returns the XCOFF name of the DWARF section str
+// and its subtype constant.
+fn xcoffGetDwarfSubtype(str string) (string, u32) {
+	switch str {
+	default:
+		exitf("unknown DWARF section name for XCOFF: %s", str)
+	case ".debug_abbrev":
+		return ".dwabrev", SSUBTYP_DWABREV
+	case ".debug_info":
+		return ".dwinfo", SSUBTYP_DWINFO
+	case ".debug_frame":
+		return ".dwframe", SSUBTYP_DWFRAME
+	case ".debug_line":
+		return ".dwline", SSUBTYP_DWLINE
+	case ".debug_loc":
+		return ".dwloc", SSUBTYP_DWLOC
+	case ".debug_pubnames":
+		return ".dwpbnms", SSUBTYP_DWPBNMS
+	case ".debug_pubtypes":
+		return ".dwpbtyp", SSUBTYP_DWPBTYP
+	case ".debug_ranges":
+		return ".dwrnges", SSUBTYP_DWRNGES
+	}
+	// never used
+	return "", 0
+}
+
+// Xcoffinit initialised some internal value and setups
+// already known header information.
+pub fn xcoffinit(ctxt *Link) {
+	xfile.dynLibraries = make(map<string, int>)
+
+	HEADR = i32(rnd(XCOFFHDRRESERVE, XCOFFSECTALIGN))
+	if *flagRound != -1 {
+		errorf("-R not available on AIX")
+	}
+	*flagRound = XCOFFSECTALIGN
+	if *flagTextAddr != -1 {
+		errorf("-T not available on AIX")
+	}
+	*flagTextAddr = rnd(XCOFFTEXTBASE, *flagRound) + i64(HEADR)
+}
+
+// SYMBOL TABLE
+
+// type records C_FILE information needed for genasmsym in XCOFF.
+struct XcoffSymSrcFile {
+	name         string
+	file         *XcoffSymEnt64   // Symbol of this C_FILE
+	csectAux     *XcoffAuxCSect64 // Symbol for the current .csect
+	csectSymNb   u64           // Symbol number for the current .csect
+	csectVAStart i64
+	csectVAEnd   i64
+}
+
+var (
+	currDwscnoff   = make(map<string, u64>) // Needed to create C_DWARF symbols
+	currSymSrcFile XcoffSymSrcFile
+	outerSymSize   = make(map<string, i64>)
+)
+
+// xcoffUpdateOuterSize stores the size of outer symbols in order to have it
+// in the symbol table.
+fn xcoffUpdateOuterSize(ctxt *Link, size i64, stype sym.SymKind) {
+	if size == 0 {
+		return
+	}
+	// TODO: use CarrierSymByType
+
+	val ldr = ctxt.loader
+	switch stype {
+	default:
+		errorf("unknown XCOFF outer symbol for type %s", stype.string())
+	case sym.srodata, sym.srodatarelro, sym.sstring:
+		// Nothing to do
+	case sym.stype:
+		// runtime.types size must be removed, as it's a real symbol.
+		val tsize = ldr.symSize(ldr.lookup("runtime.types", 0))
+		outerSymSize["type:*"] = size - tsize
+	case sym.sgostring:
+		outerSymSize["go:string.*"] = size
+	case sym.sgofunc:
+		if !ctxt.dynlinkingGo() {
+			outerSymSize["go:funcdesc"] = size
+		}
+	case sym.sgcbits:
+		outerSymSize["runtime.gcbits.*"] = size
+	case sym.spclntab:
+		// go:func.* size must be removed from pclntab,
+		// as it's a real symbol. Same for runtime.findfunctab.
+		var fsize = ldr.symSize(ldr.lookup("go:func.*", 0))
+		val fft = ldr.lookup("runtime.findfunctab", 0)
+		fsize = rnd(fsize, i64(symalign(ldr, fft)))
+		val tsize = ldr.symSize(fft)
+		outerSymSize["runtime.pclntab"] = size - (fsize + tsize)
+	case sym.sgcmask:
+		outerSymSize["runtime.gcmask.*"] = size
+	}
+}
+
+// xcoffAlign returns the log base 2 of the symbol's alignment.
+fn xcoffAlign(ldr *loader.Loader, x loader.Sym, t SymbolType) u8 {
+	var align = ldr.symAlign(x)
+	if align == 0 {
+		if t == textSym {
+			align = i32(funcalign)
+		} else {
+			align = symalign(ldr, x)
+		}
+	}
+	return logBase2(int(align))
+}
+
+// logBase2 returns the log in base 2 of a.
+fn logBase2(a int) u8 {
+	return u8(bits.len(uint(a)) - 1)
+}
+
+// put function used by genasmsym to write symbol table.
+fn putaixsym(ctxt *Link, x loader.Sym, t SymbolType) {
+	// All XCOFF symbols generated by this GO symbols
+	// Can be a symbol entry or an auxiliary entry
+	var syms = []XcoffSym([])
+
+	val ldr = ctxt.loader
+	var name = ldr.symName(x)
+	if t == undefinedSym {
+		name = ldr.symExtname(x)
+	}
+
+	switch t {
+	default:
+		return
+
+	case textSym:
+		if ldr.symPkg(x) != "" || strings.contains(name, "-tramp") || strings.hasPrefix(name, "runtime.text.") {
+			// Function within a file
+			syms = xfile.writeSymbolFunc(ctxt, x)
+		} else {
+			// Only runtime.text and runtime.etext come through this way
+			if name != "runtime.text" && name != "runtime.etext" && name != "go:buildid" {
+				exitf("putaixsym: unknown text symbol %s", name)
+			}
+			val s = &XcoffSymEnt64(
+				nsclass: c_HIDEXT,
+				noffset: u32(xfile.stringTable.add(name)),
+				nvalue:  u64(ldr.symValue(x)),
+				nscnum:  xfile.getXCOFFscnum(ldr.symSect(x)),
+				ntype:   SYM_TYPE_FUNC,
+				nnumaux: 1,
+			)
+			ldr.setSymDynid(x, i32(xfile.symbolCount))
+			syms = append(syms, s)
+
+			val size = u64(ldr.symSize(x))
+			val a4 = &XcoffAuxCSect64(
+				xauxtype:  _AUX_CSECT,
+				xscnlenlo: u32(size & 0xFFFFFFFF),
+				xscnlenhi: u32(size >> 32),
+				xsmclas:   XMC_PR,
+				xsmtyp:    XTY_SD,
+			)
+			a4.xsmtyp |= xcoffAlign(ldr, x, textSym) << 3
+			syms = append(syms, a4)
+		}
+
+	case dataSym, BSSSym:
+		val s = &XcoffSymEnt64(
+			nsclass: c_EXT,
+			noffset: u32(xfile.stringTable.add(name)),
+			nvalue:  u64(ldr.symValue(x)),
+			nscnum:  xfile.getXCOFFscnum(ldr.symSect(x)),
+			nnumaux: 1,
+		)
+
+		if ldr.isFileLocal(x) || ldr.attrVisibilityHidden(x) || ldr.attrLocal(x) {
+			// There is more symbols in the case of a global data
+			// which are related to the assembly generated
+			// to access such symbols.
+			// But as Golang as its own way to check if a symbol is
+			// global or local (the capital letter), we don't need to
+			// implement them yet.
+			s.nsclass = c_HIDEXT
+		}
+
+		ldr.setSymDynid(x, i32(xfile.symbolCount))
+		syms = append(syms, s)
+
+		// Create auxiliary entry
+
+		// Normally, size should be the size of csect containing all
+		// the data and bss symbols of one file/package.
+		// However, it's easier to just have a csect for each symbol.
+		// It might change
+		val size = u64(ldr.symSize(x))
+		val a4 = &XcoffAuxCSect64(
+			xauxtype:  _AUX_CSECT,
+			xscnlenlo: u32(size & 0xFFFFFFFF),
+			xscnlenhi: u32(size >> 32),
+		)
+
+		if val ty = ldr.symType(x); ty >= sym.sstring && ty <= sym.spclntab {
+			if ctxt.isExternal() && strings.hasPrefix(ldr.symSect(x).name, ".data.rel.ro") {
+				// During external linking, read-only datas with relocation
+				// must be in .data.
+				a4.xsmclas = XMC_RW
+			} else {
+				// Read only data
+				a4.xsmclas = XMC_RO
+			}
+		} else if /*ty == sym.SDATA &&*/ strings.hasPrefix(ldr.symName(x), "TOC.") && ctxt.isExternal() {
+			a4.xsmclas = XMC_TC
+		} else if ldr.symName(x) == "TOC" {
+			a4.xsmclas = XMC_TC0
+		} else {
+			a4.xsmclas = XMC_RW
+		}
+		if t == dataSym {
+			a4.xsmtyp |= XTY_SD
+		} else {
+			a4.xsmtyp |= XTY_CM
+		}
+
+		a4.xsmtyp |= xcoffAlign(ldr, x, t) << 3
+
+		syms = append(syms, a4)
+
+	case undefinedSym:
+		if val ty = ldr.symType(x); ty != sym.sdynimport && ty != sym.shostobj && ty != sym.sundefext {
+			return
+		}
+		val s = &XcoffSymEnt64(
+			nsclass: c_EXT,
+			noffset: u32(xfile.stringTable.add(name)),
+			nnumaux: 1,
+		)
+		ldr.setSymDynid(x, i32(xfile.symbolCount))
+		syms = append(syms, s)
+
+		val a4 = &XcoffAuxCSect64(
+			xauxtype: _AUX_CSECT,
+			xsmclas:  XMC_DS,
+			xsmtyp:   XTY_ER | XTY_IMP,
+		)
+
+		if ldr.symName(x) == "__n_pthreads" {
+			// Currently, all imported symbols made by cgo_import_dynamic are
+			// syscall functions, except __n_pthreads which is a variable.
+			// TODO(aix): Find a way to detect variables imported by cgo.
+			a4.xsmclas = XMC_RW
+		}
+
+		syms = append(syms, a4)
+
+	case TLSSym:
+		val s = &XcoffSymEnt64(
+			nsclass: c_EXT,
+			noffset: u32(xfile.stringTable.add(name)),
+			nscnum:  xfile.getXCOFFscnum(ldr.symSect(x)),
+			nvalue:  u64(ldr.symValue(x)),
+			nnumaux: 1,
+		)
+
+		ldr.setSymDynid(x, i32(xfile.symbolCount))
+		syms = append(syms, s)
+
+		val size = u64(ldr.symSize(x))
+		val a4 = &XcoffAuxCSect64(
+			xauxtype:  _AUX_CSECT,
+			xsmclas:   XMC_UL,
+			xsmtyp:    XTY_CM,
+			xscnlenlo: u32(size & 0xFFFFFFFF),
+			xscnlenhi: u32(size >> 32),
+		)
+
+		syms = append(syms, a4)
+	}
+
+	for s in syms {
+		xfile.addSymbol(s)
+	}
+}
+
+// Xcoffadddynrel adds a dynamic relocation in a XCOFF file.
+// This relocation will be made by the loader.
+pub fn xcoffadddynrel(target *Target, ldr *loader.Loader, syms *ArchSyms, s loader.Sym, r loader.Reloc, rIdx int) bool {
+	val r_ = r
+	if target.isExternal() {
+		return true
+	}
+	if ldr.symType(s) <= sym.spclntab {
+		ldr.errorf(s, "cannot have a relocation to %s in a text section symbol", ldr.symName(r_.sym()))
+		return false
+	}
+
+	val xldr = &XcoffLoaderReloc(
+		sym:  s,
+		roff: r_.off(),
+	)
+	val targ = r_.sym()
+	var targType sym.SymKind
+	if targ != 0 {
+		targType = ldr.symType(targ)
+	}
+
+	switch r_.Type() {
+	default:
+		ldr.errorf(s, "unexpected .loader relocation to symbol: %s (type: %s)", ldr.symName(targ), r_.Type().string())
+		return false
+	case objabi.r_ADDR:
+		if ldr.symType(s) == sym.sxcofftoc && targType == sym.sdynimport {
+			// Imported symbol relocation
+			for i, dynsym in xfile.loaderSymbols {
+				if ldr.symName(dynsym.sym) == ldr.symName(targ) {
+					xldr.symndx = i32(i + 3) // +3 because of 3 section symbols
+					break
+				}
+			}
+		} else if val t = ldr.symType(s); t.isDATA() || t.isNOPTRDATA() || t == sym.sbuildinfo || t == sym.sxcofftoc || t == sym.smoduledata {
+			switch ldr.symSect(targ).seg {
+			default:
+				ldr.errorf(s, "unknown segment for .loader relocation with symbol %s", ldr.symName(targ))
+			case &segtext:
+			case &segrodata:
+				xldr.symndx = 0 // .text
+			case &segdata:
+				if targType == sym.sbss || targType == sym.snoptrbss || targType == sym.sgcmask {
+					xldr.symndx = 2 // .bss
+				} else {
+					xldr.symndx = 1 // .data
+				}
+			}
+
+		} else {
+			ldr.errorf(s, "unexpected type for .loader relocation R_ADDR for symbol %s: %s to %s", ldr.symName(targ), ldr.symType(s), ldr.symType(targ))
+			return false
+		}
+
+		xldr.rtype = 0x3F<<8 + XCOFF_R_POS
+	}
+
+	xfile.lock()
+	xfile.loaderReloc = append(xfile.loaderReloc, xldr)
+	xfile.unlock()
+	return true
+}
+
+// Loader section
+// Currently, this section is created from scratch when assembling the XCOFF file
+// according to information retrieved in xfile object.
+
+// Create loader section and returns its size.
+pub fn loaderblk(ctxt *Link, off u64) {
+	xfile.writeLdrScn(ctxt, off)
+}
+
+// XCOFF assembling and writing file
+
+fn xcoffwrite(ctxt *Link) {
+	ctxt.out.seekSet(0)
+
+	xfile.writeFileHeader(ctxt)
+
+	for sect in xfile.sections {
+		sect.write(ctxt)
+	}
+}
+
+// Generate XCOFF assembly file.
+fn asmbXcoff(ctxt *Link) {
+	ctxt.out.seekSet(0)
+	var fileoff = i64(segdwarf.fileoff + segdwarf.filelen)
+	fileoff = rnd(fileoff, *flagRound)
+
+	xfile.sectNameToScnum = make(map<string, i16>)
+
+	// Add sections
+	var s = xfile.addSection(".text", segtext.vaddr, segtext.length, segtext.fileoff, STYP_TEXT)
+	xfile.xahdr.otextstart = s.svaddr
+	xfile.xahdr.osntext = xfile.sectNameToScnum[".text"]
+	xfile.xahdr.otsize = s.ssize
+	xfile.sectText = s
+
+	var segdataVaddr = segdata.vaddr
+	var segdataFilelen = segdata.filelen
+	var segdataFileoff = segdata.fileoff
+	val segbssFilelen = segdata.length - segdata.filelen
+	if len(segrelrodata.sections) > 0 {
+		// Merge relro segment to data segment as
+		// relro data are inside data segment on AIX.
+		segdataVaddr = segrelrodata.vaddr
+		segdataFileoff = segrelrodata.fileoff
+		segdataFilelen = segdata.vaddr + segdata.filelen - segrelrodata.vaddr
+	}
+
+	s = xfile.addSection(".data", segdataVaddr, segdataFilelen, segdataFileoff, STYP_DATA)
+	xfile.xahdr.odatastart = s.svaddr
+	xfile.xahdr.osndata = xfile.sectNameToScnum[".data"]
+	xfile.xahdr.odsize = s.ssize
+	xfile.sectData = s
+
+	s = xfile.addSection(".bss", segdataVaddr+segdataFilelen, segbssFilelen, 0, STYP_BSS)
+	xfile.xahdr.osnbss = xfile.sectNameToScnum[".bss"]
+	xfile.xahdr.obsize = s.ssize
+	xfile.sectBss = s
+
+	if ctxt.linkMode == linkExternal {
+		var tbss *sym.Section
+		for s in segdata.sections {
+			if s.name == ".tbss" {
+				tbss = s
+				break
+			}
+		}
+		s = xfile.addSection(".tbss", tbss.vaddr, tbss.length, 0, STYP_TBSS)
+	}
+
+	// add dwarf sections
+	for sect in segdwarf.sections {
+		xfile.addDwarfSection(sect)
+	}
+
+	// add and write remaining sections
+	if ctxt.linkMode == linkInternal {
+		// Loader section
+		if ctxt.buildMode == buildModeExe {
+			loaderblk(ctxt, u64(fileoff))
+			s = xfile.addSection(".loader", 0, xfile.loaderSize, u64(fileoff), STYP_LOADER)
+			xfile.xahdr.osnloader = xfile.sectNameToScnum[".loader"]
+
+			// Update fileoff for symbol table
+			fileoff += i64(xfile.loaderSize)
+		}
+	}
+
+	// Create Symbol table
+	xfile.asmaixsym(ctxt)
+
+	if ctxt.linkMode == linkExternal {
+		xfile.emitRelocations(ctxt, fileoff)
+	}
+
+	// Write Symbol table
+	xfile.symtabOffset = ctxt.out.offset()
+	for s in xfile.symtabSym {
+		binary.write(ctxt.out, ctxt.arch.byteOrder, s)
+	}
+	// write string table
+	xfile.stringTable.write(ctxt.out)
+
+	// write headers
+	xcoffwrite(ctxt)
+}
+
+// xcoffCreateExportFile creates a file with exported symbols for
+// -Wl,-bE option.
+// ld won't export symbols unless they are listed in an export file.
+fn xcoffCreateExportFile(ctxt *Link) (fname string) {
+	fname = filepath.join(*flagTmpdir, "export_file.exp")
+	var buf bytes.Buffer
+
+	val ldr = ctxt.loader
+	for s in ldr.forAllCgoExportStatic() {
+		val extname = ldr.symExtname(s)
+		if !strings.hasPrefix(extname, "._cgoexp_") {
+			continue
+		}
+		if ldr.isFileLocal(s) {
+			continue // Only export non-static symbols
+		}
+
+		// Retrieve the name of the initial symbol
+		// exported by cgo.
+		// The corresponding Go symbol is:
+		// _cgoexp_hashcode_symname.
+		val name = strings.splitN(extname, "_", 4)[3]
+
+		buf.write([]byte(name + "\n"))
+	}
+
+	val err = os.writeFile(fname, buf.bytes(), 0666)
+	if err != nil {
+		errorf("WriteFile %s failed: %v", fname, err)
+	}
+
+	return fname
+}

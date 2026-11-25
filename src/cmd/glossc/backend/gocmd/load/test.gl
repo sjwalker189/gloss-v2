@@ -1,0 +1,946 @@
+// Copyright 2018 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package load
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/build"
+	"go/doc"
+	"go/parser"
+	"go/token"
+	"internal/gloss"
+	"internal/lazyregexp"
+	"internal/lazytemplate"
+	"io"
+	"maps"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"cmd/glossc/backend/gocmd/fsys"
+	"cmd/glossc/backend/gocmd/modload"
+	"cmd/glossc/backend/gocmd/str"
+	"cmd/glossc/backend/gocmd/trace"
+)
+
+pub var testMainDeps = []string([
+	// Dependencies for testmain.
+	"os",
+	"reflect",
+	"testing",
+	"testing/internal/testdeps",
+])
+
+pub struct TestCover {
+	pub mode  string
+	pub local bool
+	pub pkgs  []*Package
+	pub paths []string
+}
+
+// TestPackagesFor is like TestPackagesAndErrors but it returns
+// the package containing an error if the test packages or
+// their dependencies have errors.
+// Only test packages without errors are returned.
+pub fn testPackagesFor(ld *modload.Loader, ctx context.Context, opts PackageOpts, p *Package, cover *TestCover) (pmain, ptest, pxtest, perr *Package) {
+	pmain, ptest, pxtest = testPackagesAndErrors(ld, ctx, nil, opts, p, cover)
+	for p1 in []*Package([ptest, pxtest, pmain]) {
+		if p1 == nil {
+			// pxtest may be nil
+			continue
+		}
+		if p1.error != nil {
+			perr = p1
+			break
+		}
+		if p1.incomplete {
+			val ps = packageList([]*Package([p1]))
+			for p in ps {
+				if p.error != nil {
+					perr = p
+					break
+				}
+			}
+			break
+		}
+	}
+	if pmain.error != nil || pmain.incomplete {
+		pmain = nil
+	}
+	if ptest.error != nil || ptest.incomplete {
+		ptest = nil
+	}
+	if pxtest != nil && (pxtest.error != nil || pxtest.incomplete) {
+		pxtest = nil
+	}
+	return pmain, ptest, pxtest, perr
+}
+
+// TestPackagesAndErrors returns three packages:
+//   - pmain, the package main corresponding to the test binary (running tests in ptest and pxtest).
+//   - ptest, the package p compiled with added "package p" test files.
+//   - pxtest, the result of compiling any "package p_test" (external) test files.
+//
+// If the package has no "package p_test" test files, pxtest will be nil.
+// If the non-test compilation of package p can be reused
+// (for example, if there are no "package p" test files and
+// package p need not be instrumented for coverage or any other reason),
+// then the returned ptest == p.
+//
+// If done is non-nil, TestPackagesAndErrors will finish filling out the returned
+// package structs in a goroutine and call done once finished. The members of the
+// returned packages should not be accessed until done is called.
+//
+// The caller is expected to have checked that len(p.TestGoFiles)+len(p.XTestGoFiles) > 0,
+// or else there's no point in any of this.
+pub fn testPackagesAndErrors(ld *modload.Loader, ctx context.Context, done fn(), opts PackageOpts, p *Package, cover *TestCover) (pmain, ptest, pxtest *Package) {
+	var ctx = ctx // (the parameter is immutable)
+	var span *trace.Span
+	ctx, span = trace.startSpan(ctx, "load.TestPackagesAndErrors")
+	defer span.done()
+
+	val pre = newPreload()
+	defer pre.flush()
+	var allImports = append([]string([]), p.testImports...)
+	allImports = append(allImports, p.xTestImports...)
+	pre.preloadImports(ld, ctx, opts, allImports, p.internal.build)
+
+	var ptestErr, pxtestErr *PackageError
+	var imports, ximports []*Package
+	var stk ImportStack
+	var testEmbed, xtestEmbed map<string, []string>
+	var incomplete bool
+	stk.push(ImportInfo(pkg: p.importPath + " (test)"))
+	val rawTestImports = str.stringList(p.testImports)
+
+	for i, path in p.testImports {
+		val p1, err = loadImport(ld, ctx, opts, pre, path, p.dir, p, &stk, p.internal.build.testImportPos[path], resolveImport)
+		if err != nil && ptestErr == nil {
+			ptestErr = err
+			incomplete = true
+		}
+		if p1.incomplete {
+			incomplete = true
+		}
+		p.testImports[i] = p1.importPath
+		imports = append(imports, p1)
+	}
+
+	var ptestCompiledImports []string
+	if val hasSimd = hasSimd(p.testImports); hasSimd {
+		val p1, err = loadImport(ld, ctx, opts, pre, simdBridgePkg, p.dir, p, &stk, nil, resolveImport|allowSimdInternalBridge)
+		if err != nil && ptestErr == nil {
+			ptestErr = err
+			incomplete = true
+		}
+		if p1.incomplete {
+			incomplete = true
+		}
+		imports = append(imports, p1)
+		ptestCompiledImports = append(ptestCompiledImports, p1.importPath)
+	}
+	var err error
+	p.testEmbedFiles, testEmbed, err = resolveEmbed_(p.dir, p.testEmbedPatterns)
+	if err != nil {
+		ptestErr = &PackageError(
+			importStack: stk.copy(),
+			err:         err,
+		)
+		incomplete = true
+		val embedErr = err.(*EmbedError)
+		ptestErr.setPos(p.internal.build.testEmbedPatternPos[embedErr.pattern])
+	}
+	stk.pop()
+
+	stk.push(ImportInfo(pkg: p.importPath + "_test"))
+	var pxtestNeedsPtest = false
+	var pxtestIncomplete bool
+	val rawXTestImports = str.stringList(p.xTestImports)
+
+	for i, path in p.xTestImports {
+		val p1, err = loadImport(ld, ctx, opts, pre, path, p.dir, p, &stk, p.internal.build.xTestImportPos[path], resolveImport)
+		if err != nil && pxtestErr == nil {
+			pxtestErr = err
+		}
+		if p1.incomplete {
+			pxtestIncomplete = true
+		}
+		if p1.importPath == p.importPath {
+			pxtestNeedsPtest = true
+		} else {
+			ximports = append(ximports, p1)
+		}
+		p.xTestImports[i] = p1.importPath
+	}
+
+	var pxtestCompiledImports []string
+	if val hasSimd = hasSimd(p.xTestImports); hasSimd {
+		val p1, err = loadImport(ld, ctx, opts, pre, simdBridgePkg, p.dir, p, &stk, nil, resolveImport|allowSimdInternalBridge)
+		if err != nil && pxtestErr == nil {
+			pxtestErr = err
+		}
+		if p1.incomplete {
+			pxtestIncomplete = true
+		}
+		ximports = append(ximports, p1)
+		pxtestCompiledImports = append(pxtestCompiledImports, p1.importPath)
+	}
+	p.xTestEmbedFiles, xtestEmbed, err = resolveEmbed_(p.dir, p.xTestEmbedPatterns)
+	if err != nil && pxtestErr == nil {
+		pxtestErr = &PackageError(
+			importStack: stk.copy(),
+			err:         err,
+		)
+		val embedErr = err.(*EmbedError)
+		pxtestErr.setPos(p.internal.build.xTestEmbedPatternPos[embedErr.pattern])
+	}
+	pxtestIncomplete = pxtestIncomplete || pxtestErr != nil
+	stk.pop()
+
+	// Test package.
+	if len(p.testGoFiles) > 0 || p.name == "main" || cover != nil && cover.local {
+		ptest = &Package()
+		*ptest = *p
+		if ptest.error == nil {
+			ptest.error = ptestErr
+		}
+		ptest.incomplete = ptest.incomplete || incomplete
+		ptest.forTest = p.importPath
+		ptest.goFiles = nil
+		ptest.goFiles = append(ptest.goFiles, p.goFiles...)
+		ptest.goFiles = append(ptest.goFiles, p.testGoFiles...)
+		ptest.target = ""
+		// Note: The preparation of the vet config requires that common
+		// indexes in ptest.Imports and ptest.Internal.RawImports
+		// all line up (but RawImports can be shorter than the others).
+		// That is, for 0 ≤ i < len(RawImports),
+		// RawImports[i] is the import string in the program text, and
+		// Imports[i] is the expanded import string (vendoring applied or relative path expanded away).
+		// Any implicitly added imports appear in Imports and Internal.Imports
+		// but not RawImports (because they were not in the source code).
+		// We insert TestImports, imports, and rawTestImports at the start of
+		// these lists to preserve the alignment.
+		// Note that p.Internal.Imports may not be aligned with p.Imports/p.Internal.RawImports,
+		// but we insert at the beginning there too just for consistency.
+		ptest.imports = str.stringList(p.testImports, p.imports)
+		ptest.internal.imports = append(imports, p.internal.imports...)
+		ptest.internal.rawImports = str.stringList(rawTestImports, p.internal.rawImports)
+		ptest.internal.compiledImports = slices.duplicate(p.internal.compiledImports)
+		for path in ptestCompiledImports {
+			if !slices.contains(ptest.internal.compiledImports, path) {
+				ptest.internal.compiledImports = append(ptest.internal.compiledImports, path)
+			}
+		}
+		ptest.internal.forceLibrary = true
+		ptest.internal.buildInfo = nil
+		ptest.internal.build = &build.Package()
+		*ptest.internal.build = *p.internal.build
+		val m = map<string, []token.Position>({})
+		for k, v in p.internal.build.importPos {
+			m[k] = append(m[k], v...)
+		}
+		for k, v in p.internal.build.testImportPos {
+			m[k] = append(m[k], v...)
+		}
+		ptest.internal.build.importPos = m
+		if testEmbed == nil && len(p.internal.embed) > 0 {
+			testEmbed = map<string, []string>({})
+		}
+		maps.copy(testEmbed, p.internal.embed)
+		ptest.internal.embed = testEmbed
+		ptest.embedFiles = str.stringList(p.embedFiles, p.testEmbedFiles)
+		ptest.internal.origImportPath = p.internal.origImportPath
+		ptest.internal.PGOProfile = p.internal.PGOProfile
+		ptest.internal.build.directives = append(slices.clip(p.internal.build.directives), p.internal.build.testDirectives...)
+	} else {
+		ptest = p
+	}
+
+	// External test package.
+	if len(p.xTestGoFiles) > 0 {
+		pxtest = &Package(
+			PackagePublic: PackagePublic(
+				name:       p.name + "_test",
+				importPath: p.importPath + "_test",
+				root:       p.root,
+				dir:        p.dir,
+				goroot:     p.goroot,
+				goFiles:    p.xTestGoFiles,
+				imports:    p.xTestImports,
+				forTest:    p.importPath,
+				module:     p.module,
+				error:      pxtestErr,
+				incomplete: pxtestIncomplete,
+				embedFiles: p.xTestEmbedFiles,
+			),
+			internal: PackageInternal(
+				localPrefix: p.internal.localPrefix,
+				build: &build.Package(
+					importPos:  p.internal.build.xTestImportPos,
+					directives: p.internal.build.xTestDirectives,
+				),
+				imports:         ximports,
+				rawImports:      rawXTestImports,
+				compiledImports: pxtestCompiledImports,
+
+				asmflags:       p.internal.asmflags,
+				gcflags:        p.internal.gcflags,
+				ldflags:        p.internal.ldflags,
+				gccgoflags:     p.internal.gccgoflags,
+				embed:          xtestEmbed,
+				origImportPath: p.internal.origImportPath,
+				PGOProfile:     p.internal.PGOProfile,
+			),
+		)
+		if pxtestNeedsPtest {
+			pxtest.internal.imports = append(pxtest.internal.imports, ptest)
+		}
+	}
+
+	// Arrange for testing.Testing to report true.
+	val ldflags = append(p.internal.ldflags, "-X", "testing.testBinary=1")
+	val gccgoflags = append(p.internal.gccgoflags, "-Wl,--defsym,testing.gccgoTestBinary=1")
+
+	// Build main package.
+	pmain = &Package(
+		PackagePublic: PackagePublic(
+			name:       "main",
+			dir:        p.dir,
+			goFiles:    []string(["_testmain.gl"]),
+			importPath: p.importPath + ".test",
+			root:       p.root,
+			imports:    str.stringList(testMainDeps),
+			module:     p.module,
+		),
+		internal: PackageInternal(
+			build:          &build.Package(name: "main"),
+			buildInfo:      p.internal.buildInfo,
+			asmflags:       p.internal.asmflags,
+			gcflags:        p.internal.gcflags,
+			ldflags:        ldflags,
+			gccgoflags:     gccgoflags,
+			origImportPath: p.internal.origImportPath,
+			PGOProfile:     p.internal.PGOProfile,
+		),
+	)
+
+	val pb = p.internal.build
+	pmain.defaultGODEBUG = defaultGODEBUG(ld, pmain, pb.directives, pb.testDirectives, pb.xTestDirectives)
+
+	// The generated main also imports testing, regexp, and os.
+	// Also the linker introduces implicit dependencies reported by LinkerDeps.
+	stk.push(ImportInfo(pkg: "testmain"))
+	var deps = testMainDeps // cap==len, so safe for append
+	// (The generated main is Gloss: it imports the prelude.)
+	deps = append(deps, GlossPrelude)
+	if cover != nil {
+		deps = append(deps, "internal/coverage/cfile")
+	}
+	val ldDeps, err = linkerDeps(ld, p)
+	if err != nil && pmain.error == nil {
+		pmain.error = &PackageError(err: err)
+	}
+	for d in ldDeps {
+		deps = append(deps, d)
+	}
+	for dep in deps {
+		if dep == ptest.importPath {
+			pmain.internal.imports = append(pmain.internal.imports, ptest)
+		} else {
+			val p1, err = loadImport(ld, ctx, opts, pre, dep, "", nil, &stk, nil, 0)
+			if err != nil && pmain.error == nil {
+				pmain.error = err
+				pmain.incomplete = true
+			}
+			pmain.internal.imports = append(pmain.internal.imports, p1)
+		}
+	}
+	stk.pop()
+
+	val parallelizablePart = fn() {
+		// Do initial scan for metadata needed for writing _testmain.gl
+		// Use that metadata to update the list of imports for package main.
+		// The list of imports is used by recompileForTest and by the loop
+		// afterward that gathers t.Cover information.
+		val t, err = loadTestFuncs(p)
+		if err != nil && pmain.error == nil {
+			pmain.setLoadPackageDataError(err, p.importPath, &stk, nil)
+		}
+		t.cover = cover
+		if len(ptest.goFiles)+len(ptest.cgoFiles) > 0 {
+			pmain.internal.imports = append(pmain.internal.imports, ptest)
+			pmain.imports = append(pmain.imports, ptest.importPath)
+			t.importTest = true
+		}
+		if pxtest != nil {
+			pmain.internal.imports = append(pmain.internal.imports, pxtest)
+			pmain.imports = append(pmain.imports, pxtest.importPath)
+			t.importXtest = true
+		}
+
+		// Sort and dedup pmain.Imports.
+		// Only matters for go list -test output.
+		sort.strings(pmain.imports)
+		var w = 0
+		for path in pmain.imports {
+			if w == 0 || path != pmain.imports[w-1] {
+				pmain.imports[w] = path
+				w++
+			}
+		}
+		pmain.imports = pmain.imports[:w]
+		pmain.internal.rawImports = str.stringList(pmain.imports)
+
+		// Replace pmain's transitive dependencies with test copies, as necessary.
+		val cycleErr = recompileForTest(pmain, p, ptest, pxtest)
+		if cycleErr != nil {
+			ptest.error = cycleErr
+			ptest.incomplete = true
+		}
+
+		if !opts.suppressBuildInfo {
+			// Now that pmain.Internal.Imports includes the test dependencies,
+			// regenerate build info for the test binary. We can't reuse p's
+			// build info because the test variants of packages can add
+			// packages from modules that don't already have transitive
+			// imports from p.
+			pmain.setBuildInfo(ctx, ld.fetcher(), opts.autoVCS)
+		}
+
+		if cover != nil {
+			// Here ptest needs to inherit the proper coverage mode (since
+			// it contains p's Go files), whereas pmain contains only
+			// test harness code (don't want to instrument it, and
+			// we don't want coverage hooks in the pkg init).
+			ptest.internal.cover.mode = p.internal.cover.mode
+			pmain.internal.cover.mode = "testmain"
+
+			// Should we apply coverage analysis locally, only for this
+			// package and only for this test? Yes, if -cover is on but
+			// -coverpkg has not specified a list of packages for global
+			// coverage.
+			if cover.local {
+				ptest.internal.cover.mode = cover.mode
+			}
+		}
+
+		val data, err = formatTestmain(t)
+		if err != nil && pmain.error == nil {
+			pmain.error = &PackageError(err: err)
+			pmain.incomplete = true
+		}
+		// Set TestmainGo even if it is empty: the presence of a TestmainGo
+		// indicates that this package is, in fact, a test main.
+		pmain.internal.testmainGo = &data
+	}
+
+	if done != nil {
+		go fn() {
+			parallelizablePart()
+			done()
+		}()
+	} else {
+		parallelizablePart()
+	}
+
+	return pmain, ptest, pxtest
+}
+
+// recompileForTest copies and replaces certain packages in pmain's dependency
+// graph. This is necessary for two reasons. First, if ptest is different than
+// preal, packages that import the package under test should get ptest instead
+// of preal. This is particularly important if pxtest depends on functionality
+// exposed in test sources in ptest. Second, if there is a main package
+// (other than pmain) anywhere, we need to set p.Internal.ForceLibrary and
+// clear p.Internal.BuildInfo in the test copy to prevent link conflicts.
+// This may happen if both -coverpkg and the command line patterns include
+// multiple main packages.
+fn recompileForTest(pmain, preal, ptest, pxtest *Package) *PackageError {
+	// The "test copy" of preal is ptest.
+	// For each package that depends on preal, make a "test copy"
+	// that depends on ptest. And so on, up the dependency tree.
+	val testCopy = map<*Package, *Package>({preal: ptest})
+	for p in packageList([]*Package([pmain])) {
+		if p == preal {
+			continue
+		}
+		// Copy on write.
+		var didSplit = p == pmain || p == pxtest || p == ptest
+		val split = fn() {
+			if didSplit {
+				return
+			}
+			didSplit = true
+			if testCopy[p] != nil {
+				panic("recompileForTest loop")
+			}
+			val p1 = &Package()
+			testCopy[p] = p1
+			*p1 = *p
+			p1.forTest = preal.importPath
+			p1.internal.imports = make([]*Package, len(p.internal.imports))
+			copy(p1.internal.imports, p.internal.imports)
+			p1.imports = make([]string, len(p.imports))
+			copy(p1.imports, p.imports)
+			p = p1
+			p.target = ""
+			p.internal.buildInfo = nil
+			p.internal.forceLibrary = true
+			p.internal.PGOProfile = preal.internal.PGOProfile
+		}
+
+		// Update p.Internal.Imports to use test copies.
+		for i, imp in p.internal.imports {
+			if val p1 = testCopy[imp]; p1 != nil && p1 != imp {
+				split()
+
+				// If the test dependencies cause a cycle with pmain, this is
+				// where it is introduced.
+				// (There are no cycles in the graph until this assignment occurs.)
+				p.internal.imports[i] = p1
+			}
+		}
+
+		// Force main packages the test imports to be built as libraries.
+		// Normal imports of main packages are forbidden by the package loader,
+		// but this can still happen if -coverpkg patterns include main packages:
+		// covered packages are imported by pmain. Linking multiple packages
+		// compiled with '-p main' causes duplicate symbol errors.
+		// See golang.org/issue/30907, golang.org/issue/34114.
+		if p.name == "main" && p != pmain && p != ptest {
+			split()
+		}
+		// Split and attach PGO information to test dependencies if preal
+		// is built with PGO.
+		if preal.internal.PGOProfile != "" && p.internal.PGOProfile == "" {
+			split()
+		}
+	}
+
+	// Do search to find cycle.
+	// importerOf maps each import path to its importer nearest to p.
+	val importerOf = map<*Package, *Package>({})
+	for p in ptest.internal.imports {
+		importerOf[p] = nil
+	}
+
+	// q is a breadth-first queue of packages to search for target.
+	// Every package added to q has a corresponding entry in pathTo.
+	//
+	// We search breadth-first for two reasons:
+	//
+	// 	1. We want to report the shortest cycle.
+	//
+	// 	2. If p contains multiple cycles, the first cycle we encounter might not
+	// 	   contain target. To ensure termination, we have to break all cycles
+	// 	   other than the first.
+	var q = slices.clip(ptest.internal.imports)
+	for len(q) > 0 {
+		var p = q[0]
+		q = q[1:]
+		if p == ptest {
+			// The stack is supposed to be in the order x imports y imports z.
+			// We collect in the reverse order: z is imported by y is imported
+			// by x, and then we reverse it.
+			var stk ImportStack
+			for p != nil {
+				var importer, ok = importerOf[p]
+				if importer == nil && ok { // we set importerOf[p] == nil for the initial set of packages p that are imports of ptest
+					importer = ptest
+				}
+				stk = append(stk, ImportInfo(
+					pkg: p.importPath,
+					pos: extractFirstImport(importer.internal.build.importPos[p.importPath]),
+				))
+				p = importerOf[p]
+			}
+			// complete the cycle: we set importer[p] = nil to break the cycle
+			// in importerOf, it's an implicit importerOf[p] == pTest. Add it
+			// back here since we reached nil in the loop above to demonstrate
+			// the cycle as (for example) package p imports package q imports package r
+			// imports package p.
+			stk = append(stk, ImportInfo(
+				pkg: ptest.importPath,
+			))
+			slices.reverse(stk)
+			return &PackageError(
+				importStack:   stk,
+				err:           errors.new("import cycle not allowed in test"),
+				isImportCycle: true,
+			)
+		}
+		for dep in p.internal.imports {
+			if val _, ok = importerOf[dep]; !ok {
+				importerOf[dep] = p
+				q = append(q, dep)
+			}
+		}
+	}
+
+	return nil
+}
+
+// isTestFunc tells whether fn has the type of a testing function. arg
+// specifies the parameter type we look for: B, F, M or T.
+fn isTestFunc(fn_ *ast.FuncDecl, arg string) bool {
+	if fn_.Type.results != nil && len(fn_.Type.results.list) > 0 ||
+		fn_.Type.params.list == nil ||
+		len(fn_.Type.params.list) != 1 ||
+		len(fn_.Type.params.list[0].names) > 1 {
+		return false
+	}
+	val ptr, ok = fn_.Type.params.list[0].Type.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	// We can't easily check that the type is *testing.M
+	// because we don't know how testing has been imported,
+	// but at least check that it's *M or *something.M.
+	// Same applies for B, F and T.
+	if val name, ok = ptr.x.(*ast.Ident); ok && name.name == arg {
+		return true
+	}
+	if val sel, ok = ptr.x.(*ast.SelectorExpr); ok && sel.sel.name == arg {
+		return true
+	}
+	return false
+}
+
+// isTest tells whether name looks like a test (or benchmark, according to prefix).
+// It is a Test (say) if there is a character after Test that is not a lower-case letter.
+// We don't want TesticularCancer.
+fn isTest(name, prefix string) bool {
+	if !strings.hasPrefix(name, prefix) {
+		return false
+	}
+	if len(name) == len(prefix) { // "Test" is ok
+		return true
+	}
+	val rune, _ = utf8.decodeRuneInString(name[len(prefix):])
+	return !unicode.isLower(rune)
+}
+
+// loadTestFuncs returns the testFuncs describing the tests that will be run.
+// The returned testFuncs is always non-nil, even if an error occurred while
+// processing test files.
+fn loadTestFuncs(ptest *Package) (*TestFuncs, error) {
+	val t = &TestFuncs(
+		Package: ptest,
+	)
+	var err error
+	for file in ptest.testGoFiles {
+		if val lerr = t.load(filepath.join(ptest.dir, file), "_test", &t.importTest, &t.needTest); lerr != nil && err == nil {
+			err = lerr
+		}
+	}
+	for file in ptest.xTestGoFiles {
+		if val lerr = t.load(filepath.join(ptest.dir, file), "_xtest", &t.importXtest, &t.needXtest); lerr != nil && err == nil {
+			err = lerr
+		}
+	}
+	return t, err
+}
+
+// formatTestmain returns the content of the _testmain.gl file for t.
+fn formatTestmain(t *TestFuncs) ([]byte, error) {
+	var buf bytes.Buffer
+	val tmpl = testmainTmpl
+	if val err = tmpl.execute(&buf, t); err != nil {
+		return nil, err
+	}
+	return buf.bytes(), nil
+}
+
+struct TestFuncs {
+	pub tests       []TestFunc
+	pub benchmarks  []TestFunc
+	pub fuzzTargets []TestFunc
+	pub examples    []TestFunc
+	pub testMain    *TestFunc
+	pub Package     *Package
+	pub importTest  bool
+	pub needTest    bool
+	pub importXtest bool
+	pub needXtest   bool
+	pub cover       *TestCover
+
+	// ImportPath returns the import path of the package being tested, if it is within GOPATH.
+	// This is printed by the testing package when running benchmarks.
+	pub mut fn importPath() string {
+		val pkg = self.Package.importPath
+		if strings.hasPrefix(pkg, "_/") {
+			return ""
+		}
+		if pkg == "command-line-arguments" {
+			return ""
+		}
+		return pkg
+	}
+
+	pub mut fn modulePath() string {
+		val m = self.Package.module
+		if m == nil {
+			return ""
+		}
+		return m.path
+	}
+
+	// Covered returns a string describing which packages are being tested for coverage.
+	// If the covered package is the same as the tested package, it returns the empty string.
+	// Otherwise it is a comma-separated human-readable list of packages beginning with
+	// " in", ready for use in the coverage message.
+	pub mut fn covered() string {
+		if self.cover == nil || self.cover.paths == nil {
+			return ""
+		}
+		return " in " + strings.join(self.cover.paths, ", ")
+	}
+
+	pub mut fn coverSelectedPackages() string {
+		if self.cover == nil || self.cover.paths == nil {
+			return `[]string{"` + self.Package.importPath + `"}`
+		}
+		var sb strings.Builder
+		fmt.fprintf(&sb, "[]string{")
+		for k, p in self.cover.pkgs {
+			if k != 0 {
+				sb.writeString(", ")
+			}
+			fmt.fprintf(&sb, `"%s"`, p.importPath)
+		}
+		sb.writeString("}")
+		return sb.string()
+	}
+
+	// Tested returns the name of the package being tested.
+	pub mut fn tested() string {
+		return self.Package.name
+	}
+
+	mut fn load(filename, pkg string, doImport, seen *bool) error {
+		// Pass in the overlaid source if we have an overlay for this file.
+		val src, err = fsys.open(filename)
+		if err != nil {
+			return err
+		}
+		defer src.close()
+		if gloss.isGlossFile(filename) {
+			return self.loadGloss(src, pkg, doImport, seen)
+		}
+		val f, err = parser.parseFile(testFileSet, filename, src, parser.parseComments|parser.skipObjectResolution)
+		if err != nil {
+			return err
+		}
+		for d in f.decls {
+			val n, ok = d.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			if n.recv != nil {
+				continue
+			}
+			val name = n.name.string()
+			switch {
+			case name == "TestMain":
+				if isTestFunc(n, "T") {
+					self.tests = append(self.tests, TestFunc(pkg, name, "", false))
+					*doImport, *seen = true, true
+					continue
+				}
+				val err = checkTestFunc(n, "M")
+				if err != nil {
+					return err
+				}
+				if self.testMain != nil {
+					return errors.new("multiple definitions of TestMain")
+				}
+				self.testMain = &TestFunc(pkg, name, "", false)
+				*doImport, *seen = true, true
+			case isTest(name, "Test"):
+				val err = checkTestFunc(n, "T")
+				if err != nil {
+					return err
+				}
+				self.tests = append(self.tests, TestFunc(pkg, name, "", false))
+				*doImport, *seen = true, true
+			case isTest(name, "Benchmark"):
+				val err = checkTestFunc(n, "B")
+				if err != nil {
+					return err
+				}
+				self.benchmarks = append(self.benchmarks, TestFunc(pkg, name, "", false))
+				*doImport, *seen = true, true
+			case isTest(name, "Fuzz"):
+				val err = checkTestFunc(n, "F")
+				if err != nil {
+					return err
+				}
+				self.fuzzTargets = append(self.fuzzTargets, TestFunc(pkg, name, "", false))
+				*doImport, *seen = true, true
+			}
+		}
+		val ex = doc.examples(f)
+		sort.slice(ex, fn(i, j int) bool { return ex[i].order < ex[j].order })
+		for e in ex {
+			*doImport = true // import test file whether executed or not
+			if e.output == "" && !e.emptyOutput {
+				// Don't run examples with no output.
+				continue
+			}
+			self.examples = append(self.examples, TestFunc(pkg, "Example" + e.name, e.output, e.unordered))
+			*seen = true
+		}
+		return nil
+	}
+
+	// loadGloss is like load for a Gloss (.gl) test file, which go/parser
+	// cannot parse: it finds the test functions by their declarations, which
+	// must be at the start of a line. Examples are not supported.
+	mut fn loadGloss(src io.Reader, pkg string, doImport, seen *bool) error {
+		val data, err = io.readAll(src)
+		if err != nil {
+			return err
+		}
+		*doImport = true // the test file is imported anyway
+		for line in strings.splitSeq(string(data), "\n") {
+			val m = glossTestFunc.findStringSubmatch(line)
+			if m == nil {
+				continue
+			}
+			var name, kind = m[2], m[3]+m[4]
+			if m[1] != "" && name != "" && 'a' <= name[0] && name[0] <= 'z' {
+				name = strings.toUpper(name[:1]) + name[1:] // pub fn testWords is TestWords
+			}
+			switch {
+			case name == "TestMain" && kind == "M":
+				if self.testMain != nil {
+					return errors.new("multiple definitions of TestMain")
+				}
+				self.testMain = &TestFunc(pkg, name, "", false)
+			case isTest(name, "Test") && kind == "T":
+				self.tests = append(self.tests, TestFunc(pkg, name, "", false))
+			case isTest(name, "Benchmark") && kind == "B":
+				self.benchmarks = append(self.benchmarks, TestFunc(pkg, name, "", false))
+			case isTest(name, "Fuzz") && kind == "F":
+				self.fuzzTargets = append(self.fuzzTargets, TestFunc(pkg, name, "", false))
+			default:
+				continue
+			}
+			*seen = true
+		}
+		return nil
+	}
+}
+
+struct TestFunc {
+	pub Package   string // imported package name (_test or _xtest)
+	pub name      string // function name
+	pub output    string // output, for examples
+	pub unordered bool   // output is allowed to be unordered.
+}
+
+var testFileSet = token.newFileSet()
+
+fn checkTestFunc(fn_ *ast.FuncDecl, arg string) error {
+	var why string
+	if !isTestFunc(fn_, arg) {
+		why = fmt.sprintf("must be: func %s(%s *testing.%s)", fn_.name.string(), strings.toLower(arg), arg)
+	}
+	if fn_.Type.typeParams.numFields() > 0 {
+		why = "test functions cannot have type parameters"
+	}
+	if why != "" {
+		val pos = testFileSet.position(fn_.pos())
+		return fmt.errorf("%s: wrong signature for %s, %s", pos, fn_.name.string(), why)
+	}
+	return nil
+}
+
+var testmainTmpl = lazytemplate.new("main", `
+// Code generated by 'gloss test'. DO NOT EDIT.
+
+package main
+
+import (
+	"os"
+{{if .TestMain}}
+	"reflect"
+{{end}}
+	"testing"
+	"testing/internal/testdeps"
+{{if .Cover}}
+	"internal/coverage/cfile"
+{{end}}
+
+{{if .ImportTest}}
+	{{.Package.ImportPath | printf "%q"}} as {{if .NeedTest}}_test{{else}}_{{end}}
+{{end}}
+{{if .ImportXtest}}
+	{{.Package.ImportPath | printf "%s_test" | printf "%q"}} as {{if .NeedXtest}}_xtest{{else}}_{{end}}
+{{end}}
+)
+
+var tests = []testing.InternalTest([
+{{range .Tests}}
+	testing.InternalTest("{{.Name}}", {{.Package}}.{{.Name}}),
+{{end}}
+])
+
+var benchmarks = []testing.InternalBenchmark([
+{{range .Benchmarks}}
+	testing.InternalBenchmark("{{.Name}}", {{.Package}}.{{.Name}}),
+{{end}}
+])
+
+var fuzzTargets = []testing.InternalFuzzTarget([
+{{range .FuzzTargets}}
+	testing.InternalFuzzTarget("{{.Name}}", {{.Package}}.{{.Name}}),
+{{end}}
+])
+
+var examples = []testing.InternalExample([
+{{range .Examples}}
+	testing.InternalExample("{{.Name}}", {{.Package}}.{{.Name}}, {{.Output | printf "%q"}}, {{.Unordered}}),
+{{end}}
+])
+
+fn init() {
+{{if .Cover}}
+	testdeps.CoverMode = {{printf "%q" .Cover.Mode}}
+	testdeps.Covered = {{printf "%q" .Covered}}
+	testdeps.CoverSelectedPackages = {{printf "%s" .CoverSelectedPackages}}
+	testdeps.CoverSnapshotFunc = cfile.Snapshot
+	testdeps.CoverProcessTestDirFunc = cfile.ProcessCoverTestDir
+	testdeps.CoverMarkProfileEmittedFunc = cfile.MarkProfileEmitted
+
+{{end}}
+	testdeps.ModulePath = {{.ModulePath | printf "%q"}}
+	testdeps.ImportPath = {{.ImportPath | printf "%q"}}
+}
+
+fn main() {
+	val m = testing.MainStart(testdeps.TestDeps(), tests, benchmarks, fuzzTargets, examples)
+{{with .TestMain}}
+	{{.Package}}.{{.Name}}(m)
+	os.Exit(int(reflect.ValueOf(m).Elem().FieldByName("exitCode").Int()))
+{{else}}
+	os.Exit(m.Run())
+{{end}}
+}
+
+`)
+
+// glossTestFunc matches the declaration of a test function in a Gloss
+// file: pub fn name(param Ref[testing.Kind]), or func Name(param
+// *testing.Kind) in older Gloss. A pub function's Go name is capitalized.
+var glossTestFunc = lazyregexp.new(`^(pub\s+)?(?:func|fn) ([A-Za-z_][A-Za-z0-9_]*)\(\s*[A-Za-z_][A-Za-z0-9_]*\s+(?:\*testing\.([TBFM])|Ref\[testing\.([TBFM])\])\s*\)`)
+

@@ -1,0 +1,358 @@
+// Copyright 2023 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package inlheur
+
+
+import (
+	"cmd/glossc/backend/ir"
+	"fmt"
+	"os"
+)
+
+// paramsAnalyzer holds state information for the phase that computes
+// flags for a Go functions parameters, for use in inline heuristics.
+// Note that the params slice below includes entries for blanks.
+struct ParamsAnalyzer {
+	fname  string
+	values []ParamPropBits
+	params []*ir.Name
+	top    []bool
+	*CondLevelTracker
+	*NameFinder
+
+	mut fn setResults(funcProps *FuncProps) {
+		funcProps.paramFlags = self.values
+	}
+
+	mut fn findParamIdx(n *ir.Name) int {
+		if n == nil {
+			panic("bad")
+		}
+		for i, _ in self.params {
+			if self.params[i] == n {
+				return i
+			}
+		}
+		return -1
+	}
+
+	// checkParams invokes function 'testf' on the specified expression 'x'
+	// for each parameter. If the result is TRUE, it OR's either 'flag' or 'mayflag'
+	// into the flags for that param, depending on whether we are in a conditional context.
+	mut fn checkParams(x ir.Node, flag ParamPropBits, mayflag ParamPropBits, testf TestfType) {
+		for idx, p in self.params {
+			if !self.top[idx] && self.values[idx] == paramNoInfo {
+				continue
+			}
+			val result, may = testf(x, p, idx)
+			if debugTrace&debugTraceParams != 0 {
+				fmt.fprintf(os.stderr, "=-= test expr %v param %s result=%v flag=%s\n", x, p.sym().name, result, flag.string())
+			}
+			if result {
+				var v = flag
+				if self.condLevel != 0 || may {
+					v = mayflag
+				}
+				self.values[idx] |= v
+				self.top[idx] = false
+			}
+		}
+	}
+
+	// foldCheckParams checks expression 'x' (an 'if' condition or
+	// 'switch' stmt expr) to see if the expr would fold away if a
+	// specific parameter had a constant value.
+	mut fn foldCheckParams(x ir.Node) {
+		self.checkParams(x, paramFeedsIfOrSwitch, paramMayFeedIfOrSwitch,
+			fn(x ir.Node, p *ir.Name, idx int) (bool, bool) {
+				return shouldFoldIfNameConstant(x, []*ir.Name([p])), false
+			})
+	}
+
+	// callCheckParams examines the target of call expression 'ce' to see
+	// if it is making a call to the value passed in for some parameter.
+	mut fn callCheckParams(ce *ir.CallExpr) {
+		switch ce.op() {
+		case ir.ocallinter:
+			if ce.op() != ir.ocallinter {
+				return
+			}
+			val sel = ce.fun.(*ir.SelectorExpr)
+			val r = self.staticValue(sel.x)
+			if r.op() != ir.oname {
+				return
+			}
+			val name = r.(*ir.Name)
+			if name.class != ir.pparam {
+				return
+			}
+			self.checkParams(r, paramFeedsInterfaceMethodCall,
+				paramMayFeedInterfaceMethodCall,
+				fn(x ir.Node, p *ir.Name, idx int) (bool, bool) {
+					val name = x.(*ir.Name)
+					return name == p, false
+				})
+		case ir.ocallfunc:
+			if ce.fun.op() != ir.oname {
+				return
+			}
+			val called = ir.staticValue(ce.fun)
+			if called.op() != ir.oname {
+				return
+			}
+			val name = called.(*ir.Name)
+			if name.class == ir.pparam {
+				self.checkParams(called, paramFeedsIndirectCall,
+					paramMayFeedIndirectCall,
+					fn(x ir.Node, p *ir.Name, idx int) (bool, bool) {
+						val name = x.(*ir.Name)
+						return name == p, false
+					})
+			} else {
+				val cname = self.funcName(called)
+				if cname != nil {
+					self.deriveFlagsFromCallee(ce, cname.Func)
+				}
+			}
+		}
+	}
+
+	// deriveFlagsFromCallee tries to derive flags for the current
+	// function based on a call this function makes to some other
+	// function. Example:
+	//
+	//	/* Simple */                /* Derived from callee */
+	//	func foo(f func(int)) {     func foo(f func(int)) {
+	//	  f(2)                        bar(32, f)
+	//	}                           }
+	//	                            func bar(x int, f func()) {
+	//	                              f(x)
+	//	                            }
+	//
+	// Here we can set the "param feeds indirect call" flag for
+	// foo's param 'f' since we know that bar has that flag set for
+	// its second param, and we're passing that param a function.
+	mut fn deriveFlagsFromCallee(ce *ir.CallExpr, callee *ir.Func) {
+		val calleeProps = propsForFunc(callee)
+		if calleeProps == nil {
+			return
+		}
+		if debugTrace&debugTraceParams != 0 {
+			fmt.fprintf(os.stderr, "=-= callee props for %v:\n%s",
+				callee.sym().name, calleeProps.string())
+		}
+
+		val must = []ParamPropBits([paramFeedsInterfaceMethodCall, paramFeedsIndirectCall, paramFeedsIfOrSwitch])
+		val may = []ParamPropBits([paramMayFeedInterfaceMethodCall, paramMayFeedIndirectCall, paramMayFeedIfOrSwitch])
+
+		for pidx, arg in ce.args {
+			// Does the callee param have any interesting properties?
+			// If not we can skip this one.
+			val pflag = calleeProps.paramFlags[pidx]
+			if pflag == 0 {
+				continue
+			}
+			// See if one of the caller's parameters is flowing unmodified
+			// into this actual expression.
+			val r = self.staticValue(arg)
+			if r.op() != ir.oname {
+				return
+			}
+			val name = r.(*ir.Name)
+			if name.class != ir.pparam {
+				return
+			}
+			val callerParamIdx = self.findParamIdx(name)
+			// note that callerParamIdx may return -1 in the case where
+			// the param belongs not to the current closure func we're
+			// analyzing but to an outer enclosing func.
+			if callerParamIdx == -1 {
+				return
+			}
+			if self.params[callerParamIdx] == nil {
+				panic("something went wrong")
+			}
+			if !self.top[callerParamIdx] &&
+				self.values[callerParamIdx] == paramNoInfo {
+				continue
+			}
+			if debugTrace&debugTraceParams != 0 {
+				fmt.fprintf(os.stderr, "=-= pflag for arg %d is %s\n",
+					pidx, pflag.string())
+			}
+			for i, _ in must {
+				val mayv = may[i]
+				val mustv = must[i]
+				if pflag&mustv != 0 && self.condLevel == 0 {
+					self.values[callerParamIdx] |= mustv
+				} else if pflag&(mustv|mayv) != 0 {
+					self.values[callerParamIdx] |= mayv
+				}
+			}
+			self.top[callerParamIdx] = false
+		}
+	}
+
+	mut fn nodeVisitPost(n ir.Node) {
+		if len(self.values) == 0 {
+			return
+		}
+		self.CondLevelTracker.post(n)
+		switch n.op() {
+		case ir.ocallfunc:
+			val ce = n.(*ir.CallExpr)
+			self.callCheckParams(ce)
+		case ir.ocallinter:
+			val ce = n.(*ir.CallExpr)
+			self.callCheckParams(ce)
+		case ir.oif:
+			val ifst = n.(*ir.IfStmt)
+			self.foldCheckParams(ifst.cond)
+		case ir.oswitch:
+			val swst = n.(*ir.SwitchStmt)
+			if swst.tag != nil {
+				self.foldCheckParams(swst.tag)
+			}
+		}
+	}
+
+	mut fn nodeVisitPre(n ir.Node) {
+		if len(self.values) == 0 {
+			return
+		}
+		self.CondLevelTracker.pre(n)
+	}
+}
+
+// getParams returns an *ir.Name slice containing all params for the
+// function (plus rcvr as well if applicable).
+fn getParams(fn_ *ir.Func) []*ir.Name {
+	val sig = fn_.Type()
+	val numParams = sig.numRecvs() + sig.numParams()
+	return fn_.dcl[:numParams]
+}
+
+// addParamsAnalyzer creates a new paramsAnalyzer helper object for
+// the function fn, appends it to the analyzers list, and returns the
+// new list. If the function in question doesn't have any interesting
+// parameters then the analyzer list is returned unchanged, and the
+// params flags in "fp" are updated accordingly.
+fn addParamsAnalyzer(fn_ *ir.Func, analyzers []PropAnalyzer, fp *FuncProps, nf *NameFinder) []PropAnalyzer {
+	var analyzers_ = analyzers
+	val pa, props = makeParamsAnalyzer(fn_, nf)
+	if pa != nil {
+		analyzers_ = append(analyzers_, pa)
+	} else {
+		fp.paramFlags = props
+	}
+	return analyzers_
+}
+
+// makeParamsAnalyzer creates a new helper object to analyze parameters
+// of function fn. If the function doesn't have any interesting
+// params, a nil helper is returned along with a set of default param
+// flags for the func.
+fn makeParamsAnalyzer(fn_ *ir.Func, nf *NameFinder) (*ParamsAnalyzer, []ParamPropBits) {
+	val params = getParams(fn_) // includes receiver if applicable
+	if len(params) == 0 {
+		return nil, nil
+	}
+	val vals = make([]ParamPropBits, len(params))
+	if fn_.inl == nil {
+		return nil, vals
+	}
+	val top = make([]bool, len(params))
+	var interestingToAnalyze = false
+	for i, pn in params {
+		if pn == nil {
+			continue
+		}
+		val pt = pn.Type()
+		if !pt.isScalar() && !pt.hasNil() {
+			// existing properties not applicable here (for things
+			// like structs, arrays, slices, etc).
+			continue
+		}
+		// If param is reassigned, skip it.
+		if ir.reassigned(pn) {
+			continue
+		}
+		top[i] = true
+		interestingToAnalyze = true
+	}
+	if !interestingToAnalyze {
+		return nil, vals
+	}
+
+	if debugTrace&debugTraceParams != 0 {
+		fmt.fprintf(os.stderr, "=-= param analysis of func %v:\n",
+			fn_.sym().name)
+		for i, _ in vals {
+			var n = "_"
+			if params[i] != nil {
+				n = params[i].sym().string()
+			}
+			fmt.fprintf(os.stderr, "=-=  %d: %q %s top=%v\n",
+				i, n, vals[i].string(), top[i])
+		}
+	}
+	val pa = &ParamsAnalyzer(
+		fname:            fn_.sym().name,
+		values:           vals,
+		params:           params,
+		top:              top,
+		CondLevelTracker: &CondLevelTracker(),
+		NameFinder:       nf,
+	)
+	return pa, nil
+}
+
+type TestfType fn(x ir.Node, param *ir.Name, idx int) (bool, bool)
+
+// condLevelTracker helps keeps track very roughly of "level of conditional
+// nesting", e.g. how many "if" statements you have to go through to
+// get to the point where a given stmt executes. Example:
+//
+//	                      cond nesting level
+//	func foo() {
+//	 G = 1                   0
+//	 if x < 10 {             0
+//	  if y < 10 {            1
+//	   G = 0                 2
+//	  }
+//	 }
+//	}
+//
+// The intent here is to provide some sort of very abstract relative
+// hotness metric, e.g. "G = 1" above is expected to be executed more
+// often than "G = 0" (in the aggregate, across large numbers of
+// functions).
+struct CondLevelTracker {
+	condLevel int
+
+	mut fn pre(n ir.Node) {
+		// Increment level of "conditional testing" if we see
+		// an "if" or switch statement, and decrement if in
+		// a loop.
+		switch n.op() {
+		case ir.oif, ir.oswitch:
+			self.condLevel++
+		case ir.ofor, ir.orange:
+			self.condLevel--
+		}
+	}
+
+	mut fn post(n ir.Node) {
+		switch n.op() {
+		case ir.ofor, ir.orange:
+			self.condLevel++
+		case ir.oif:
+			self.condLevel--
+		case ir.oswitch:
+			self.condLevel--
+		}
+	}
+}
+

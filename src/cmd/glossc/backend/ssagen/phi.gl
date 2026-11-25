@@ -1,0 +1,548 @@
+// Copyright 2016 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssagen
+
+import (
+	"container/heap"
+	"fmt"
+
+	"cmd/glossc/backend/ir"
+	"cmd/glossc/backend/ssa"
+	"cmd/glossc/backend/types"
+	"cmd/glossc/internal/src"
+)
+
+// This file contains the algorithm to place phi nodes in a function.
+// For small functions, we use Braun, Buchwald, Hack, Leißa, Mallon, and Zwinkau.
+// https://pp.info.uni-karlsruhe.de/uploads/publikationen/braun13cc.pdf
+// For large functions, we use Sreedhar & Gao: A Linear Time Algorithm for Placing Φ-Nodes.
+// http://citeseerx.ist.psu.edu/viewdoc/download?doi=10.1.1.8.1979&rep=rep1&type=pdf
+
+const smallBlocks = 500
+
+const debugPhi = false
+
+// fwdRefAux wraps an arbitrary ir.Node as an ssa.Aux for use with OpFwdref.
+struct FwdRefAux {
+	_ [0]fn() // ensure ir.Node isn't compared for equality
+	pub n ir.Node
+
+	pub fn canBeAnSSAAux() {}
+}
+
+struct PhiState {
+	s       *StateImpl                   // SSA state
+	f       *ssa.Func                // function to work on
+	defvars []map<ir.Node, *ssa.Value> // defined variables at end of each block
+
+	varnum map<ir.Node, i32> // variable numbering
+
+	// properties of the dominator tree
+	idom  []*ssa.Block // dominator parents
+	tree  []DomBlock   // dominator child+sibling
+	level []i32      // level in dominator tree (0 = root or unreachable, 1 = children of root, ...)
+
+	// scratch locations
+	priq   BlockHeap    // priority queue of blocks, higher level (toward leaves) = higher priority
+	q      []*ssa.Block // inner loop queue
+	queued *SparseSet   // has been put in q
+	hasPhi *SparseSet   // has a phi
+	hasDef *SparseSet   // has a write of the variable we're processing
+
+	// miscellaneous
+	placeholder *ssa.Value // value to use as a "not set yet" placeholder.
+
+	mut fn insertPhis() {
+		if debugPhi {
+			fmt.println(self.f.string())
+		}
+
+		// Find all the variables for which we need to match up reads & writes.
+		// This step prunes any basic-block-only variables from consideration.
+		// Generate a numbering for these variables.
+		self.varnum = map<ir.Node, i32>({})
+		var vars []ir.Node
+		var vartypes []*types.Type
+		for b in self.f.blocks {
+			for v in b.values {
+				if v.op != ssa.opFwdRef {
+					continue
+				}
+				val var_ = v.aux.(FwdRefAux).n
+
+				// Optimization: look back 1 block for the definition.
+				if len(b.preds) == 1 {
+					val c = b.preds[0].block()
+					if val w = self.defvars[c.id][var_]; w != nil {
+						v.op = ssa.opCopy
+						v.aux = nil
+						v.addArg(w)
+						continue
+					}
+				}
+
+				if val _, ok = self.varnum[var_]; ok {
+					continue
+				}
+				self.varnum[var_] = i32(len(vartypes))
+				if debugPhi {
+					fmt.printf("var%d = %v\n", len(vartypes), var_)
+				}
+				vars = append(vars, var_)
+				vartypes = append(vartypes, v.Type)
+			}
+		}
+
+		if len(vartypes) == 0 {
+			return
+		}
+
+		// Find all definitions of the variables we need to process.
+		// defs[n] contains all the blocks in which variable number n is assigned.
+		val defs = make([][]*ssa.Block, len(vartypes))
+		for b in self.f.blocks {
+			for var_ in self.defvars[b.id] { // TODO: encode defvars some other way (explicit ops)? make defvars[n] a slice instead of a map.
+				if val n, ok = self.varnum[var_]; ok {
+					defs[n] = append(defs[n], b)
+				}
+			}
+		}
+
+		// Make dominator tree.
+		self.idom = self.f.idom()
+		self.tree = make([]DomBlock, self.f.numBlocks())
+		for b in self.f.blocks {
+			val p = self.idom[b.id]
+			if p != nil {
+				self.tree[b.id].sibling = self.tree[p.id].firstChild
+				self.tree[p.id].firstChild = b
+			}
+		}
+		// Compute levels in dominator tree.
+		// With parent pointers we can do a depth-first walk without
+		// any auxiliary storage.
+		self.level = make([]i32, self.f.numBlocks())
+		var b = self.f.entry
+	levels:
+		for {
+			if val p = self.idom[b.id]; p != nil {
+				self.level[b.id] = self.level[p.id] + 1
+				if debugPhi {
+					fmt.printf("level %s = %d\n", b, self.level[b.id])
+				}
+			}
+			if val c = self.tree[b.id].firstChild; c != nil {
+				b = c
+				continue
+			}
+			for {
+				if val c = self.tree[b.id].sibling; c != nil {
+					b = c
+					continue levels
+				}
+				b = self.idom[b.id]
+				if b == nil {
+					break levels
+				}
+			}
+		}
+
+		// Allocate scratch locations.
+		self.priq.level = self.level
+		self.q = make([]*ssa.Block, 0, self.f.numBlocks())
+		self.queued = newSparseSet(self.f.numBlocks())
+		self.hasPhi = newSparseSet(self.f.numBlocks())
+		self.hasDef = newSparseSet(self.f.numBlocks())
+		self.placeholder = self.s.entryNewValue0(ssa.opUnknown, types.typeInvalid)
+
+		// Generate phi ops for each variable.
+		for n, _ in vartypes {
+			self.insertVarPhis(n, vars[n], defs[n], vartypes[n])
+		}
+
+		// Resolve FwdRefs to the correct write or phi.
+		self.resolveFwdRefs()
+
+		// Erase variable numbers stored in AuxInt fields of phi ops. They are no longer needed.
+		for b in self.f.blocks {
+			for v in b.values {
+				if v.op == ssa.opPhi {
+					v.auxInt = 0
+				}
+				// Any remaining FwdRefs are dead code.
+				if v.op == ssa.opFwdRef {
+					v.op = ssa.opUnknown
+					v.aux = nil
+				}
+			}
+		}
+	}
+
+	mut fn insertVarPhis(n int, var_ ir.Node, defs []*ssa.Block, typ *types.Type) {
+		val priq = &self.priq
+		var q = self.q
+		val queued = self.queued
+		queued.clear()
+		val hasPhi = self.hasPhi
+		hasPhi.clear()
+		val hasDef = self.hasDef
+		hasDef.clear()
+
+		// Add defining blocks to priority queue.
+		for b in defs {
+			priq.a = append(priq.a, b)
+			hasDef.add(b.id)
+			if debugPhi {
+				fmt.printf("def of var%d in %s\n", n, b)
+			}
+		}
+		heap.init(priq)
+
+		// Visit blocks defining variable n, from deepest to shallowest.
+		for len(priq.a) > 0 {
+			val currentRoot = heap.pop(priq).(*ssa.Block)
+			if debugPhi {
+				fmt.printf("currentRoot %s\n", currentRoot)
+			}
+			// Walk subtree below definition.
+			// Skip subtrees we've done in previous iterations.
+			// Find edges exiting tree dominated by definition (the dominance frontier).
+			// Insert phis at target blocks.
+			if queued.contains(currentRoot.id) {
+				self.s.fatalf("root already in queue")
+			}
+			q = append(q, currentRoot)
+			queued.add(currentRoot.id)
+			for len(q) > 0 {
+				val b = q[len(q)-1]
+				q = q[:len(q)-1]
+				if debugPhi {
+					fmt.printf("  processing %s\n", b)
+				}
+
+				val currentRootLevel = self.level[currentRoot.id]
+				for e in b.succs {
+					val c = e.block()
+					// TODO: if the variable is dead at c, skip it.
+					if self.level[c.id] > currentRootLevel {
+						// a D-edge, or an edge whose target is in currentRoot's subtree.
+						continue
+					}
+					if hasPhi.contains(c.id) {
+						continue
+					}
+					// Add a phi to block c for variable n.
+					hasPhi.add(c.id)
+					val v = c.newValue0I(self.s.blockStarts[b.id], ssa.opPhi, typ, i64(n))
+					// Note: we store the variable number in the phi's AuxInt field. Used temporarily by phi building.
+					if var_.op() == ir.oname {
+						self.s.addNamedValue(var_.(*ir.Name), v)
+					}
+					for _ in c.preds {
+						v.addArg(self.placeholder) // Actual args will be filled in by resolveFwdRefs.
+					}
+					if debugPhi {
+						fmt.printf("new phi for var%d in %s: %s\n", n, c, v)
+					}
+					if !hasDef.contains(c.id) {
+						// There's now a new definition of this variable in block c.
+						// Add it to the priority queue to explore.
+						heap.push(priq, c)
+						hasDef.add(c.id)
+					}
+				}
+
+				// Visit children if they have not been visited yet.
+				for var c = self.tree[b.id].firstChild; c != nil; c = self.tree[c.id].sibling {
+					if !queued.contains(c.id) {
+						q = append(q, c)
+						queued.add(c.id)
+					}
+				}
+			}
+		}
+	}
+
+	// resolveFwdRefs links all FwdRef uses up to their nearest dominating definition.
+	mut fn resolveFwdRefs() {
+		// Do a depth-first walk of the dominator tree, keeping track
+		// of the most-recently-seen value for each variable.
+
+		// Map from variable ID to SSA value at the current point of the walk.
+		val values = make([]*ssa.Value, len(self.varnum))
+		for i, _ in values {
+			values[i] = self.placeholder
+		}
+
+		// Stack of work to do.
+		struct StackEntry {
+			b *ssa.Block // block to explore
+
+			// variable/value pair to reinstate on exit
+			n i32 // variable ID
+			v *ssa.Value
+
+			// Note: only one of b or n,v will be set.
+		}
+		var stk []StackEntry
+
+		stk = append(stk, StackEntry(b: self.f.entry))
+		for len(stk) > 0 {
+			val work = stk[len(stk)-1]
+			stk = stk[:len(stk)-1]
+
+			val b = work.b
+			if b == nil {
+				// On exit from a block, this case will undo any assignments done below.
+				values[work.n] = work.v
+				continue
+			}
+
+			// Process phis as new defs. They come before FwdRefs in this block.
+			for v in b.values {
+				if v.op != ssa.opPhi {
+					continue
+				}
+				val n = i32(v.auxInt)
+				// Remember the old assignment so we can undo it when we exit b.
+				stk = append(stk, StackEntry(n: n, v: values[n]))
+				// Record the new assignment.
+				values[n] = v
+			}
+
+			// Replace a FwdRef op with the current incoming value for its variable.
+			for v in b.values {
+				if v.op != ssa.opFwdRef {
+					continue
+				}
+				val n = self.varnum[v.aux.(FwdRefAux).n]
+				v.op = ssa.opCopy
+				v.aux = nil
+				v.addArg(values[n])
+			}
+
+			// Establish values for variables defined in b.
+			for var_, v in self.defvars[b.id] {
+				val n, ok = self.varnum[var_]
+				if !ok {
+					// some variable not live across a basic block boundary.
+					continue
+				}
+				// Remember the old assignment so we can undo it when we exit b.
+				stk = append(stk, StackEntry(n: n, v: values[n]))
+				// Record the new assignment.
+				values[n] = v
+			}
+
+			// Replace phi args in successors with the current incoming value.
+			for e in b.succs {
+				val c, i = e.block(), e.index()
+				for var j = len(c.values) - 1; j >= 0; j-- {
+					val v = c.values[j]
+					if v.op != ssa.opPhi {
+						break // All phis will be at the end of the block during phi building.
+					}
+					// Only set arguments that have been resolved.
+					// For very wide CFGs, this significantly speeds up phi resolution.
+					// See golang.org/issue/8225.
+					if val w = values[v.auxInt]; w.op != ssa.opUnknown {
+						v.setArg(i, w)
+					}
+				}
+			}
+
+			// Walk children in dominator tree.
+			for var c = self.tree[b.id].firstChild; c != nil; c = self.tree[c.id].sibling {
+				stk = append(stk, StackEntry(b: c))
+			}
+		}
+	}
+}
+
+// domBlock contains extra per-block information to record the dominator tree.
+struct DomBlock {
+	firstChild *ssa.Block // first child of block in dominator tree
+	sibling    *ssa.Block // next child of parent in dominator tree
+}
+
+// A block heap is used as a priority queue to implement the PiggyBank
+// from Sreedhar and Gao.  That paper uses an array which is better
+// asymptotically but worse in the common case when the PiggyBank
+// holds a sparse set of blocks.
+struct BlockHeap {
+	a     []*ssa.Block // block IDs in heap
+	level []i32      // depth in dominator tree (static, used for determining priority)
+
+	pub mut fn len() int      { return len(self.a) }
+
+	pub mut fn swap(i, j int) { val a = self.a; a[i], a[j] = a[j], a[i] }
+
+	pub mut fn push(x any) {
+		val v = x.(*ssa.Block)
+		self.a = append(self.a, v)
+	}
+
+	pub mut fn pop() any {
+		val old = self.a
+		val n = len(old)
+		val x = old[n-1]
+		self.a = old[:n-1]
+		return x
+	}
+
+	pub mut fn less(i, j int) bool {
+		return self.level[self.a[i].id] > self.level[self.a[j].id]
+	}
+}
+
+
+
+// TODO: stop walking the iterated domininance frontier when
+// the variable is dead. Maybe detect that by checking if the
+// node we're on is reverse dominated by all the reads?
+// Reverse dominated by the highest common successor of all the reads?
+
+// copy of ../ssa/sparseset.go
+// TODO: move this file to ../ssa, then use sparseSet there.
+struct SparseSet {
+	dense  []ssa.ID
+	sparse []i32
+
+	mut fn contains(x ssa.ID) bool {
+		val i = self.sparse[x]
+		return i < i32(len(self.dense)) && self.dense[i] == x
+	}
+
+	mut fn add(x ssa.ID) {
+		val i = self.sparse[x]
+		if i < i32(len(self.dense)) && self.dense[i] == x {
+			return
+		}
+		self.dense = append(self.dense, x)
+		self.sparse[x] = i32(len(self.dense)) - 1
+	}
+
+	mut fn clear() {
+		self.dense = self.dense[:0]
+	}
+}
+
+// newSparseSet returns a sparseSet that can represent
+// integers between 0 and n-1.
+fn newSparseSet(n int) *SparseSet {
+	return &SparseSet(dense: nil, sparse: make([]i32, n))
+}
+
+// Variant to use for small functions.
+struct SimplePhiState {
+	s         *StateImpl                   // SSA state
+	f         *ssa.Func                // function to work on
+	fwdrefs   []*ssa.Value             // list of FwdRefs to be processed
+	defvars   []map<ir.Node, *ssa.Value> // defined variables at end of each block
+	reachable []bool                   // which blocks are reachable
+
+	mut fn insertPhis() {
+		self.reachable = ssa.reachableBlocks(self.f)
+
+		// Find FwdRef ops.
+		for b in self.f.blocks {
+			for v in b.values {
+				if v.op != ssa.opFwdRef {
+					continue
+				}
+				self.fwdrefs = append(self.fwdrefs, v)
+				val var_ = v.aux.(FwdRefAux).n
+				if val _, ok = self.defvars[b.id][var_]; !ok {
+					self.defvars[b.id][var_] = v // treat FwdDefs as definitions.
+				}
+			}
+		}
+
+		var args []*ssa.Value
+
+	loop:
+		for len(self.fwdrefs) > 0 {
+			val v = self.fwdrefs[len(self.fwdrefs)-1]
+			self.fwdrefs = self.fwdrefs[:len(self.fwdrefs)-1]
+			val b = v.block
+			val var_ = v.aux.(FwdRefAux).n
+			if b == self.f.entry {
+				// No variable should be live at entry.
+				self.s.fatalf("value %v (%v) incorrectly live at entry", var_, v)
+			}
+			if !self.reachable[b.id] {
+				// This block is dead.
+				// It doesn't matter what we use here as long as it is well-formed.
+				v.op = ssa.opUnknown
+				v.aux = nil
+				continue
+			}
+			// Find variable value on each predecessor.
+			args = args[:0]
+			for e in b.preds {
+				args = append(args, self.lookupVarOutgoing(e.block(), v.Type, var_, v.pos))
+			}
+
+			// Decide if we need a phi or not. We need a phi if there
+			// are two different args (which are both not v).
+			var w *ssa.Value
+			for a in args {
+				if a == v {
+					continue // self-reference
+				}
+				if a == w {
+					continue // already have this witness
+				}
+				if w != nil {
+					// two witnesses, need a phi value
+					v.op = ssa.opPhi
+					v.addArgs(args...)
+					v.aux = nil
+					v.pos = self.s.blockStarts[b.id]
+					continue loop
+				}
+				w = a // save witness
+			}
+			if w == nil {
+				self.s.fatalf("no witness for reachable phi %s", v)
+			}
+			// One witness. Make v a copy of w.
+			v.op = ssa.opCopy
+			v.aux = nil
+			v.addArg(w)
+		}
+	}
+
+	// lookupVarOutgoing finds the variable's value at the end of block b.
+	mut fn lookupVarOutgoing(b *ssa.Block, t *types.Type, var_ ir.Node, line src.XPos) *ssa.Value {
+		var b_ = b
+		for {
+			if val v = self.defvars[b_.id][var_]; v != nil {
+				return v
+			}
+			// The variable is not defined by b and we haven't looked it up yet.
+			// If b has exactly one predecessor, loop to look it up there.
+			// Otherwise, give up and insert a new FwdRef and resolve it later.
+			if len(b_.preds) != 1 {
+				break
+			}
+			b_ = b_.preds[0].block()
+			if !self.reachable[b_.id] {
+				// This is rare; it happens with oddly interleaved infinite loops in dead code.
+				// See issue 19783.
+				break
+			}
+		}
+		// Generate a FwdRef for the variable and return that.
+		val v = b_.newValue0A(line, ssa.opFwdRef, t, FwdRefAux(n: var_))
+		self.defvars[b_.id][var_] = v
+		if var_.op() == ir.oname {
+			self.s.addNamedValue(var_.(*ir.Name), v)
+		}
+		self.fwdrefs = append(self.fwdrefs, v)
+		return v
+	}
+}
+

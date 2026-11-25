@@ -1,0 +1,389 @@
+// Copyright 2022 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package compare contains code for generating comparison
+// routines for structs, strings and interfaces.
+package compare
+
+import (
+	"cmd/glossc/backend/base"
+	"cmd/glossc/backend/ir"
+	"cmd/glossc/backend/typecheck"
+	"cmd/glossc/backend/types"
+	"fmt"
+	"math/bits"
+	"sort"
+)
+
+// IsRegularMemory reports whether t can be compared/hashed as regular memory.
+pub fn isRegularMemory(t *types.Type) bool {
+	return types.algType(t) == types.amem
+}
+
+// Memrun finds runs of struct fields for which memory-only algs are appropriate.
+// t is the parent struct type, and start is the field index at which to start the run.
+// size is the length in bytes of the memory included in the run.
+// next is the index just after the end of the memory run.
+pub fn memrun(t *types.Type, start int) (size i64, next int) {
+	next = start
+	for {
+		next++
+		if next == t.numFields() {
+			break
+		}
+		// Stop run after a padded field.
+		if types.isPaddedField(t, next-1) {
+			break
+		}
+		// Also, stop before a blank or non-memory field.
+		if val f = t.field(next); f.sym.isBlank() || !isRegularMemory(f.Type) {
+			break
+		}
+		// For issue 46283, don't combine fields if the resulting load would
+		// require a larger alignment than the component fields.
+		if base.ctxt.arch.alignment > 1 {
+			var align = t.alignment()
+			if val off = t.field(start).offset; off&(align-1) != 0 {
+				// Offset is less aligned than the containing type.
+				// Use offset to determine alignment.
+				align = 1 << uint(bits.trailingZeros64(u64(off)))
+			}
+			val size = t.field(next).end() - t.field(start).offset
+			if size > align {
+				break
+			}
+		}
+	}
+	return t.field(next-1).end() - t.field(start).offset, next
+}
+
+// EqCanPanic reports whether == on type t could panic (has an interface somewhere).
+// t must be comparable.
+pub fn eqCanPanic(t *types.Type) bool {
+	switch t.kind() {
+	default:
+		return false
+	case types.tinter:
+		return true
+	case types.tarray:
+		return eqCanPanic(t.elem())
+	case types.tstruct:
+		for f in t.fields() {
+			if !f.sym.isBlank() && eqCanPanic(f.Type) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// EqStructCost returns the cost of an equality comparison of two structs.
+//
+// The cost is determined using an algorithm which takes into consideration
+// the size of the registers in the current architecture and the size of the
+// memory-only fields in the struct.
+pub fn eqStructCost(t *types.Type) i64 {
+	var cost = i64(0)
+
+	for var i, fields = 0, t.fields(); i < len(fields); {
+		val f = fields[i]
+
+		// Skip blank-named fields.
+		if f.sym.isBlank() {
+			i++
+			continue
+		}
+
+		val n, _, next = eqStructFieldCost(t, i)
+
+		cost += n
+		i = next
+	}
+
+	return cost
+}
+
+// eqStructFieldCost returns the cost of an equality comparison of two struct fields.
+// t is the parent struct type, and i is the index of the field in the parent struct type.
+// eqStructFieldCost may compute the cost of several adjacent fields at once. It returns
+// the cost, the size of the set of fields it computed the cost for (in bytes), and the
+// index of the first field not part of the set of fields for which the cost
+// has already been calculated.
+fn eqStructFieldCost(t *types.Type, i int) (i64, i64, int) {
+	var (
+		cost    = i64(0)
+		regSize = i64(types.regSize)
+
+		size i64
+		next int
+	)
+
+	if base.ctxt.arch.canMergeLoads {
+		// If we can merge adjacent loads then we can calculate the cost of the
+		// comparison using the size of the memory run and the size of the registers.
+		size, next = memrun(t, i)
+		cost = size / regSize
+		if size%regSize != 0 {
+			cost++
+		}
+		return cost, size, next
+	}
+
+	// If we cannot merge adjacent loads then we have to use the size of the
+	// field and take into account the type to determine how many loads and compares
+	// are needed.
+	val ft = t.field(i).Type
+	size = ft.size()
+	next = i + 1
+
+	return calculateCostForType(ft), size, next
+}
+
+fn calculateCostForType(t *types.Type) i64 {
+	var cost i64
+	switch t.kind() {
+	case types.tstruct:
+		return eqStructCost(t)
+	case types.tslice:
+		// Slices are not comparable.
+		base.fatalf("calculateCostForType: unexpected slice type")
+	case types.tarray:
+		val elemCost = calculateCostForType(t.elem())
+		cost = t.numElem() * elemCost
+	case types.tstring, types.tinter, types.tcomplex64, types.tcomplex128:
+		cost = 2
+	case types.tint64, types.tuint64:
+		cost = 8 / i64(types.regSize)
+	default:
+		cost = 1
+	}
+	return cost
+}
+
+// EqStruct compares two structs np and nq for equality.
+// It works by building a list of boolean conditions to satisfy.
+// Conditions must be evaluated in the returned order and
+// properly short-circuited by the caller.
+// The first return value is the flattened list of conditions,
+// the second value is a boolean indicating whether any of the
+// comparisons could panic.
+pub fn eqStruct(t *types.Type, np, nq ir.Node) ([]ir.Node, bool) {
+	// The conditions are a list-of-lists. Conditions are reorderable
+	// within each inner list. The outer lists must be evaluated in order.
+	var conds [][]ir.Node
+	conds = append(conds, []ir.Node([]))
+	val and = fn(n ir.Node) {
+		val i = len(conds) - 1
+		conds[i] = append(conds[i], n)
+	}
+
+	// Walk the struct using memequal for runs of AMEM
+	// and calling specific equality tests for the others.
+	for var i, fields = 0, t.fields(); i < len(fields); {
+		val f = fields[i]
+
+		// Skip blank-named fields.
+		if f.sym.isBlank() {
+			i++
+			continue
+		}
+
+		val typeCanPanic = eqCanPanic(f.Type)
+
+		// Compare non-memory fields with field equality.
+		if !isRegularMemory(f.Type) {
+			if typeCanPanic {
+				// Enforce ordering by starting a new set of reorderable conditions.
+				conds = append(conds, []ir.Node([]))
+			}
+			switch {
+			case f.Type.isString():
+				val p = typecheck.dotField(base.pos, typecheck.expr(np), i)
+				val q = typecheck.dotField(base.pos, typecheck.expr(nq), i)
+				val eqlen, eqmem = eqString(p, q)
+				and(eqlen)
+				and(eqmem)
+			default:
+				and(eqfield(np, nq, i))
+			}
+			if typeCanPanic {
+				// Also enforce ordering after something that can panic.
+				conds = append(conds, []ir.Node([]))
+			}
+			i++
+			continue
+		}
+
+		val cost, size, next = eqStructFieldCost(t, i)
+		if cost <= 4 {
+			// Cost of 4 or less: use plain field equality.
+			for var j = i; j < next; j++ {
+				and(eqfield(np, nq, j))
+			}
+		} else {
+			// Higher cost: use memequal.
+			val cc = eqmem(np, nq, i, size)
+			and(cc)
+		}
+		i = next
+	}
+
+	// Sort conditions to put runtime calls last.
+	// Preserve the rest of the ordering.
+	var flatConds []ir.Node
+	for c in conds {
+		val isCall = fn(n ir.Node) bool {
+			return n.op() == ir.ocall || n.op() == ir.ocallfunc
+		}
+		sort.sliceStable(c, fn(i, j int) bool {
+			return !isCall(c[i]) && isCall(c[j])
+		})
+		flatConds = append(flatConds, c...)
+	}
+	return flatConds, len(conds) > 1
+}
+
+// EqString returns the nodes
+//
+//	len(s) == len(t)
+//
+// and
+//
+//	memequal(s.ptr, t.ptr, len(s))
+//
+// which can be used to construct string equality comparison.
+// eqlen must be evaluated before eqmem, and shortcircuiting is required.
+pub fn eqString(s, t ir.Node) (eqlen *ir.BinaryExpr, eqmem *ir.CallExpr) {
+	var s_ = s
+	var t_ = t
+	s_ = typecheck.conv(s_, types.types[types.tstring])
+	t_ = typecheck.conv(t_, types.types[types.tstring])
+	val sptr = ir.newConvExpr(base.pos, ir.oconvnop, types.types[types.tunsafeptr], ir.newUnaryExpr(base.pos, ir.osptr, s_))
+	val tptr = ir.newConvExpr(base.pos, ir.oconvnop, types.types[types.tunsafeptr], ir.newUnaryExpr(base.pos, ir.osptr, t_))
+	val slen = typecheck.conv(ir.newUnaryExpr(base.pos, ir.olen, s_), types.types[types.tuintptr])
+	val tlen = typecheck.conv(ir.newUnaryExpr(base.pos, ir.olen, t_), types.types[types.tuintptr])
+
+	// Pick the 3rd arg to memequal. Both slen and tlen are fine to use, because we short
+	// circuit the memequal call if they aren't the same. But if one is a constant some
+	// memequal optimizations are easier to apply.
+	val probablyConstant = fn(n ir.Node) bool {
+	var n_ = n
+		if n_.op() == ir.oconvnop {
+			n_ = n_.(*ir.ConvExpr).x
+		}
+		if n_.op() == ir.oliteral {
+			return true
+		}
+		if n_.op() != ir.oname {
+			return false
+		}
+		val name = n_.(*ir.Name)
+		if name.class != ir.pauto {
+			return false
+		}
+		if val def = name.defn; def == nil {
+			// n starts out as the empty string
+			return true
+		} else if def.op() == ir.oas && (def.(*ir.AssignStmt).y == nil || def.(*ir.AssignStmt).y.op() == ir.oliteral) {
+			// n starts out as a constant string
+			return true
+		}
+		return false
+	}
+	var cmplen = slen
+	if probablyConstant(t_) && !probablyConstant(s_) {
+		cmplen = tlen
+	}
+
+	val fn_ = typecheck.lookupRuntime("memequal")
+	val call = typecheck.call(base.pos, fn_, []ir.Node([sptr, tptr, ir.copy(cmplen)]), false).(*ir.CallExpr)
+
+	var cmp = ir.newBinaryExpr(base.pos, ir.oeq, slen, tlen)
+	cmp = typecheck.expr(cmp).(*ir.BinaryExpr)
+	cmp.setType(types.types[types.tbool])
+	return cmp, call
+}
+
+// EqInterface returns the nodes
+//
+//	s.tab == t.tab (or s.typ == t.typ, as appropriate)
+//
+// and
+//
+//	ifaceeq(s.tab, s.data, t.data) (or efaceeq(s.typ, s.data, t.data), as appropriate)
+//
+// which can be used to construct interface equality comparison.
+// eqtab must be evaluated before eqdata, and shortcircuiting is required.
+pub fn eqInterface(s, t ir.Node) (eqtab *ir.BinaryExpr, eqdata *ir.CallExpr) {
+	if !types.identical(s.Type(), t.Type()) {
+		base.fatalf("EqInterface %v %v", s.Type(), t.Type())
+	}
+	// func ifaceeq(tab *uintptr, x, y unsafe.Pointer) (ret bool)
+	// func efaceeq(typ *uintptr, x, y unsafe.Pointer) (ret bool)
+	var fn_ ir.Node
+	if s.Type().isEmptyInterface() {
+		fn_ = typecheck.lookupRuntime("efaceeq")
+	} else {
+		fn_ = typecheck.lookupRuntime("ifaceeq")
+	}
+
+	val stab = ir.newUnaryExpr(base.pos, ir.oitab, s)
+	val ttab = ir.newUnaryExpr(base.pos, ir.oitab, t)
+	val sdata = ir.newUnaryExpr(base.pos, ir.oidata, s)
+	val tdata = ir.newUnaryExpr(base.pos, ir.oidata, t)
+	sdata.setType(types.types[types.tunsafeptr])
+	tdata.setType(types.types[types.tunsafeptr])
+	sdata.setTypecheck(1)
+	tdata.setTypecheck(1)
+
+	val call = typecheck.call(base.pos, fn_, []ir.Node([stab, sdata, tdata]), false).(*ir.CallExpr)
+
+	var cmp = ir.newBinaryExpr(base.pos, ir.oeq, stab, ttab)
+	cmp = typecheck.expr(cmp).(*ir.BinaryExpr)
+	cmp.setType(types.types[types.tbool])
+	return cmp, call
+}
+
+// eqfield returns the node
+//
+//	p.field == q.field
+fn eqfield(p, q ir.Node, field int) ir.Node {
+	val nx = typecheck.dotField(base.pos, typecheck.expr(p), field)
+	val ny = typecheck.dotField(base.pos, typecheck.expr(q), field)
+	return typecheck.expr(ir.newBinaryExpr(base.pos, ir.oeq, nx, ny))
+}
+
+// eqmem returns the node
+//
+//	memequal(&p.field, &q.field, size)
+fn eqmem(p, q ir.Node, field int, size i64) ir.Node {
+	val nx = typecheck.expr(typecheck.nodAddr(typecheck.dotField(base.pos, p, field)))
+	val ny = typecheck.expr(typecheck.nodAddr(typecheck.dotField(base.pos, q, field)))
+
+	val fn_, needsize = eqmemfunc(size, nx.Type().elem())
+	val call = ir.newCallExpr(base.pos, ir.ocall, fn_, nil)
+	call.args.append(nx)
+	call.args.append(ny)
+	if needsize {
+		call.args.append(ir.newInt(base.pos, size))
+	}
+
+	return call
+}
+
+fn eqmemfunc(size i64, t *types.Type) (fn_ *ir.Name, needsize bool) {
+	var size_ = size
+	if !base.ctxt.arch.canMergeLoads && t.alignment() < i64(base.ctxt.arch.alignment) && t.alignment() < t.size() {
+		// We can't use larger comparisons if the value might not be aligned
+		// enough for the larger comparison. See issues 46283 and 67160.
+		size_ = 0
+	}
+	switch size_ {
+	case 1, 2, 4, 8, 16:
+		val buf = fmt.sprintf("memequal%d", int(size_)*8)
+		return typecheck.lookupRuntime(buf, t, t), false
+	}
+
+	return typecheck.lookupRuntime("memequal", t, t), true
+}

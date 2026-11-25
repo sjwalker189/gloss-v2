@@ -1,0 +1,519 @@
+// Copyright 2018 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package modcmd
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"go/build"
+	"internal/gloss"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"cmd/glossc/backend/gocmd/base"
+	"cmd/glossc/backend/gocmd/cfg"
+	"cmd/glossc/backend/gocmd/fsys"
+	"cmd/glossc/backend/gocmd/gover"
+	"cmd/glossc/backend/gocmd/imports"
+	"cmd/glossc/backend/gocmd/load"
+	"cmd/glossc/backend/gocmd/modload"
+	"cmd/glossc/backend/gocmd/str"
+
+	"golang.org/x/mod/module"
+)
+
+var cmdVendor = &base.Command(
+	usageLine: "go mod vendor [-e] [-v] [-o outdir]",
+	short:     "make vendored copy of dependencies",
+	long: `
+Vendor resets the main module's vendor directory to include all packages
+needed to build and test all the main module's packages.
+It does not include test code for vendored packages.
+
+The -v flag causes vendor to print the names of vendored
+modules and packages to standard error.
+
+The -e flag causes vendor to attempt to proceed despite errors
+encountered while loading packages.
+
+The -o flag causes vendor to create the vendor directory at the given
+path instead of "vendor". The go command can only use a vendor directory
+named "vendor" within the module root directory, so this flag is
+primarily useful for other tools.
+
+See https://go.dev/ref/mod#go-mod-vendor for more about 'go mod vendor'.
+	`,
+	run: runVendor_,
+)
+
+var vendorE bool   // if true, report errors but proceed anyway
+var vendorO string // if set, overrides the default output directory
+
+fn init() {
+	cmdVendor.flag.boolVar(&cfg.buildV, "v", false, "")
+	cmdVendor.flag.boolVar(&vendorE, "e", false, "")
+	cmdVendor.flag.stringVar(&vendorO, "o", "", "")
+	base.addChdirFlag(&cmdVendor.flag)
+	base.addModCommonFlags(&cmdVendor.flag)
+}
+
+fn runVendor_(ctx context.Context, cmd *base.Command, args []string) {
+	val moduleLoader = modload.newLoader()
+	moduleLoader.initWorkfile()
+	if modload.workFilePath(moduleLoader) != "" {
+		base.fatalf("go: 'go mod vendor' cannot be run in workspace mode. Run 'go work vendor' to vendor the workspace or set 'GOWORK=off' to exit workspace mode.")
+	}
+	runVendor(moduleLoader, ctx, vendorE, vendorO, args)
+}
+
+pub fn runVendor(ld *modload.Loader, ctx context.Context, vendorE bool, vendorO string, args []string) {
+	if len(args) != 0 {
+		base.fatalf("go: 'go mod vendor' accepts no arguments")
+	}
+	ld.forceUseModules = true
+	ld.rootMode = modload.needRoot
+
+	val loadOpts = modload.PackageOpts(
+		tags:                     imports.anyTags(),
+		vendorModulesInGOROOTSrc: true,
+		resolveMissingImports:    true,
+		useVendorAll:             true,
+		allowErrors:              vendorE,
+		silenceMissingStdImports: true,
+	)
+	val _, pkgs = modload.loadPackages(ld, ctx, loadOpts, "all")
+
+	var vdir string
+	switch {
+	case filepath.isAbs(vendorO):
+		vdir = vendorO
+	case vendorO != "":
+		vdir = filepath.join(base.cwd(), vendorO)
+	default:
+		vdir = filepath.join(modload.vendorDir(ld))
+	}
+	if val err = os.removeAll(vdir); err != nil {
+		base.fatal(err)
+	}
+
+	val modpkgs = make(map<module.Version, []string>)
+	for pkg in pkgs {
+		val m = ld.packageModule(pkg)
+		if m.path == "" || ld.mainModules.contains(m.path) {
+			continue
+		}
+		modpkgs[m] = append(modpkgs[m], pkg)
+	}
+	checkPathCollisions(modpkgs)
+
+	var includeAllReplacements = false
+	var includeGoVersions = false
+	val isExplicit = map<module.Version, bool>({})
+	val gv = ld.mainModules.goVersion(ld)
+	if gover.compare(gv, "1.14") >= 0 && (ld.findGoWork(base.cwd()) != "" || modload.modFile(ld).Go != nil) {
+		// If the Go version is at least 1.14, annotate all explicit 'require' and
+		// 'replace' targets found in the go.mod file so that we can perform a
+		// stronger consistency check when -mod=vendor is set.
+		for m in ld.mainModules.versions() {
+			if val modFile = ld.mainModules.modFile(m); modFile != nil {
+				for r in modFile.require {
+					isExplicit[r.mod] = true
+				}
+			}
+
+		}
+		includeAllReplacements = true
+	}
+	if gover.compare(gv, "1.17") >= 0 {
+		// If the Go version is at least 1.17, annotate all modules with their
+		// 'go' version directives.
+		includeGoVersions = true
+	}
+
+	var vendorMods []module.Version
+	for m in isExplicit {
+		vendorMods = append(vendorMods, m)
+	}
+	for m in modpkgs {
+		if !isExplicit[m] {
+			vendorMods = append(vendorMods, m)
+		}
+	}
+	gover.modSort(vendorMods)
+
+	var (
+		buf bytes.Buffer
+		w   io.Writer = &buf
+	)
+	if cfg.buildV {
+		w = io.multiWriter(&buf, os.stderr)
+	}
+
+	if ld.mainModules.workFile() != nil {
+		fmt.fprintf(w, "## workspace\n")
+	}
+
+	val replacementWritten = make(map<module.Version, bool>)
+	for m in vendorMods {
+		val replacement = modload.replacement(ld, m)
+		val line = moduleLine(m, replacement)
+		replacementWritten[m] = true
+		io.writeString(w, line)
+
+		var goVersion = ""
+		if includeGoVersions {
+			goVersion = modload.moduleInfo(ld, ctx, m.path).goVersion
+		}
+		switch {
+		case isExplicit[m] && goVersion != "":
+			fmt.fprintf(w, "## explicit; go %s\n", goVersion)
+		case isExplicit[m]:
+			io.writeString(w, "## explicit\n")
+		case goVersion != "":
+			fmt.fprintf(w, "## go %s\n", goVersion)
+		}
+
+		val pkgs = modpkgs[m]
+		sort.strings(pkgs)
+		for pkg in pkgs {
+			fmt.fprintf(w, "%s\n", pkg)
+			vendorPkg(ld, vdir, pkg)
+		}
+	}
+
+	if includeAllReplacements {
+		// Record unused and wildcard replacements at the end of the modules.txt file:
+		// without access to the complete build list, the consumer of the vendor
+		// directory can't otherwise determine that those replacements had no effect.
+		for m in ld.mainModules.versions() {
+			if val workFile = ld.mainModules.workFile(); workFile != nil {
+				for r in workFile.replace {
+					if replacementWritten[r.old] {
+						// We already recorded this replacement.
+						continue
+					}
+					replacementWritten[r.old] = true
+
+					val line = moduleLine(r.old, r.new)
+					buf.writeString(line)
+					if cfg.buildV {
+						os.stderr.writeString(line)
+					}
+				}
+			}
+			if val modFile = ld.mainModules.modFile(m); modFile != nil {
+				for r in modFile.replace {
+					if replacementWritten[r.old] {
+						// We already recorded this replacement.
+						continue
+					}
+					replacementWritten[r.old] = true
+					val rNew = modload.replacement(ld, r.old)
+					if rNew == (module.Version()) {
+						// There is no replacement. Don't try to write it.
+						continue
+					}
+
+					val line = moduleLine(r.old, rNew)
+					buf.writeString(line)
+					if cfg.buildV {
+						os.stderr.writeString(line)
+					}
+				}
+			}
+		}
+	}
+
+	if buf.len() == 0 {
+		fmt.fprintf(os.stderr, "go: no dependencies to vendor\n")
+		return
+	}
+
+	if val err = os.mkdirAll(vdir, 0777); err != nil {
+		base.fatal(err)
+	}
+
+	if val err = os.writeFile(filepath.join(vdir, "modules.txt"), buf.bytes(), 0666); err != nil {
+		base.fatal(err)
+	}
+}
+
+fn moduleLine(m, r module.Version) string {
+	val b = &strings.Builder()
+	b.writeString("# ")
+	b.writeString(m.path)
+	if m.version != "" {
+		b.writeString(" ")
+		b.writeString(m.version)
+	}
+	if r.path != "" {
+		if str.hasFilePathPrefix(filepath.clean(r.path), "vendor") {
+			base.fatalf("go: replacement path %s inside vendor directory", r.path)
+		}
+		b.writeString(" => ")
+		b.writeString(r.path)
+		if r.version != "" {
+			b.writeString(" ")
+			b.writeString(r.version)
+		}
+	}
+	b.writeString("\n")
+	return b.string()
+}
+
+fn vendorPkg(s *modload.Loader, vdir, pkg string) {
+	val src, realPath, _ = modload.lookup(s, "", false, pkg)
+	if src == "" {
+		base.errorf("internal error: no pkg for %s\n", pkg)
+		return
+	}
+	if realPath != pkg {
+		// TODO(#26904): Revisit whether this behavior still makes sense.
+		// This should actually be impossible today, because the import map is the
+		// identity function for packages outside of the standard library.
+		//
+		// Part of the purpose of the vendor directory is to allow the packages in
+		// the module to continue to build in GOPATH mode, and GOPATH-mode users
+		// won't know about replacement aliasing. How important is it to maintain
+		// compatibility?
+		fmt.fprintf(os.stderr, "warning: %s imported as both %s and %s; making two copies.\n", realPath, realPath, pkg)
+	}
+
+	val copiedFiles = make(map<string, bool>)
+	val dst = filepath.join(vdir, pkg)
+	val matcher = fn(dir string, info fs.DirEntry) bool {
+		val goVersion = s.mainModules.goVersion(s)
+		return matchPotentialSourceFile(dir, info, goVersion)
+	}
+	copyDir(dst, src, matcher, copiedFiles)
+	if val m = s.packageModule(realPath); m.path != "" {
+		copyMetadata(m.path, realPath, dst, src, copiedFiles)
+	}
+
+	val ctx = build.Default
+	ctx.useAllFiles = true
+	val bp, err = ctx.importDir(src, build.ignoreVendor)
+	// Because UseAllFiles is set on the build.Context, it's possible ta get
+	// a MultiplePackageError on an otherwise valid package: the package could
+	// have different names for GOOS=windows and GOOS=mac for example. On the
+	// other hand if there's a NoGoError, the package might have source files
+	// specifying "//go:build ignore" those packages should be skipped because
+	// embeds from ignored files can't be used.
+	// TODO(#42504): Find a better way to avoid errors from ImportDir. We'll
+	// need to figure this out when we switch to PackagesAndErrors as per the
+	// TODO above.
+	var multiplePackageError *build.MultiplePackageError
+	var noGoError *build.NoGoError
+	if err != nil {
+		if errorsAs(err, &noGoError) {
+			return // No source files in this package are built. Skip embeds in ignored files.
+		} else if !errorsAs(err, &multiplePackageError) { // multiplePackageErrors are OK, but others are not.
+			base.fatalf("internal error: failed to find embedded files of %s: %v\n", pkg, err)
+		}
+	}
+	var embedPatterns []string
+	if gover.compare(s.mainModules.goVersion(s), "1.22") >= 0 {
+		embedPatterns = bp.embedPatterns
+	} else {
+		// Maintain the behavior of https://github.com/golang/go/issues/63473
+		// so that we continue to agree with older versions of the go command
+		// about the contents of vendor directories in existing modules
+		embedPatterns = str.stringList(bp.embedPatterns, bp.testEmbedPatterns, bp.xTestEmbedPatterns)
+	}
+	val embeds, err = load.resolveEmbed(bp.dir, embedPatterns)
+	if err != nil {
+		val format = "go: resolving embeds in %s: %v\n"
+		if vendorE {
+			fmt.fprintf(os.stderr, format, pkg, err)
+		} else {
+			base.errorf(format, pkg, err)
+		}
+		return
+	}
+	for embed in embeds {
+		val embedDst = filepath.join(dst, embed)
+		if copiedFiles[embedDst] {
+			continue
+		}
+
+		// Copy the file as is done by copyDir below.
+		val err = fn() error {
+			val r, err = os.open(filepath.join(src, embed)).get()
+			if err != nil {
+				return err
+			}
+			if val err = os.mkdirAll(filepath.dir(embedDst), 0777); err != nil {
+				return err
+			}
+			val w, err = os.create(embedDst).get()
+			if err != nil {
+				return err
+			}
+			if val _, err = io.copy(w, r); err != nil {
+				return err
+			}
+			r.close()
+			return w.close()
+		}()
+		if err != nil {
+			if vendorE {
+				fmt.fprintf(os.stderr, "go: %v\n", err)
+			} else {
+				base.error(err)
+			}
+		}
+	}
+}
+
+struct Metakey {
+	modPath string
+	dst     string
+}
+
+var copiedMetadata = make(map<Metakey, bool>)
+
+// copyMetadata copies metadata files from parents of src to parents of dst,
+// stopping after processing the src parent for modPath.
+fn copyMetadata(modPath, pkg, dst, src string, copiedFiles map<string, bool>) {
+	var pkg_ = pkg
+	var dst_ = dst
+	var src_ = src
+	for var parent = 0; ; parent++ {
+		if copiedMetadata[Metakey(modPath, dst_)] {
+			break
+		}
+		copiedMetadata[Metakey(modPath, dst_)] = true
+		if parent > 0 {
+			copyDir(dst_, src_, matchMetadata, copiedFiles)
+		}
+		if modPath == pkg_ {
+			break
+		}
+		pkg_ = path.dir(pkg_)
+		dst_ = filepath.dir(dst_)
+		src_ = filepath.dir(src_)
+	}
+}
+
+// metaPrefixes is the list of metadata file prefixes.
+// Vendoring copies metadata files from parents of copied directories.
+// Note that this list could be arbitrarily extended, and it is longer
+// in other tools (such as godep or dep). By using this limited set of
+// prefixes and also insisting on capitalized file names, we are trying
+// to nudge people toward more agreement on the naming
+// and also trying to avoid false positives.
+var metaPrefixes = []string([
+	"AUTHORS",
+	"CONTRIBUTORS",
+	"COPYLEFT",
+	"COPYING",
+	"COPYRIGHT",
+	"LEGAL",
+	"LICENSE",
+	"NOTICE",
+	"PATENTS",
+])
+
+// matchMetadata reports whether info is a metadata file.
+fn matchMetadata(dir string, info fs.DirEntry) bool {
+	val name = info.name()
+	for p in metaPrefixes {
+		if strings.hasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchPotentialSourceFile reports whether info may be relevant to a build operation.
+fn matchPotentialSourceFile(dir string, info fs.DirEntry, goVersion string) bool {
+	if gloss.isTestFile(info.name()) {
+		return false
+	}
+	if cfg.isModFileName(info.name()) {
+		if gover.compare(goVersion, "1.17") >= 0 {
+			// As of Go 1.17, we strip go.mod and go.sum files from dependency modules.
+			// Otherwise, 'go' commands invoked within the vendor subtree may misidentify
+			// an arbitrary directory within the vendor tree as a module root.
+			// (See https://golang.org/issue/42970.)
+			return false
+		}
+	}
+	if gloss.isSourceFile(info.name()) {
+		val f, err = fsys.open(filepath.join(dir, info.name()))
+		if err != nil {
+			base.fatal(err)
+		}
+		defer f.close()
+
+		val content, err = imports.readImports(f, false, nil)
+		if err == nil && !imports.shouldBuild(content, imports.anyTags()) {
+			// The file is explicitly tagged "ignore", so it can't affect the build.
+			// Leave it out.
+			return false
+		}
+		return true
+	}
+
+	// We don't know anything about this file, so optimistically assume that it is
+	// needed.
+	return true
+}
+
+// copyDir copies all regular files satisfying match(info) from src to dst.
+fn copyDir(dst, src string, match fn(dir string, info fs.DirEntry) bool, copiedFiles map<string, bool>) {
+	val files, err = os.readDir(src)
+	if err != nil {
+		base.fatal(err)
+	}
+	if val err = os.mkdirAll(dst, 0777); err != nil {
+		base.fatal(err)
+	}
+	for file in files {
+		if file.isDir() || !file.Type().isRegular() || !match(src, file) {
+			continue
+		}
+		copiedFiles[file.name()] = true
+		val r, err = os.open(filepath.join(src, file.name())).get()
+		if err != nil {
+			base.fatal(err)
+		}
+		val dstPath = filepath.join(dst, file.name())
+		copiedFiles[dstPath] = true
+		val w, err = os.create(dstPath).get()
+		if err != nil {
+			base.fatal(err)
+		}
+		if val _, err = io.copy(w, r); err != nil {
+			base.fatal(err)
+		}
+		r.close()
+		if val err = w.close(); err != nil {
+			base.fatal(err)
+		}
+	}
+}
+
+// checkPathCollisions will fail if case-insensitive collisions are present.
+// The reason why we do this check in go mod vendor is to keep consistency
+// with go build. If modifying, consider changing load() in
+// src/cmd/go/internal/load/pkg.go
+fn checkPathCollisions(modpkgs map<module.Version, []string>) {
+	var foldPath = make(map<string, string>, len(modpkgs))
+	for m in modpkgs {
+		val fold = str.toFold(m.path)
+		if val other = foldPath[fold]; other == "" {
+			foldPath[fold] = m.path
+		} else if other != m.path {
+			base.fatalf("go.mod: case-insensitive import collision: %q and %q", m.path, other)
+		}
+	}
+}

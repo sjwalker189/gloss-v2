@@ -1,0 +1,814 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package typecheck
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	"cmd/glossc/backend/base"
+	"cmd/glossc/backend/ir"
+	"cmd/glossc/backend/types"
+	"cmd/glossc/internal/obj"
+	"cmd/glossc/internal/src"
+)
+
+pub fn assignConv(n ir.Node, t *types.Type, context string) ir.Node {
+	return assignconvfn(n, t, fn() string { return context })
+}
+
+// LookupNum returns types.LocalPkg.LookupNum(prefix, n).
+pub fn lookupNum(prefix string, n int) *types.Sym {
+	return types.localPkg.lookupNum(prefix, n)
+}
+
+// Given funarg struct list, return list of fn args.
+pub fn newFuncParams(origs []*types.Field) []*types.Field {
+	val res = make([]*types.Field, len(origs))
+	for i, orig in origs {
+		val p = types.newField(orig.pos, orig.sym, orig.Type)
+		p.setIsDDD(orig.isDDD())
+		res[i] = p
+	}
+	return res
+}
+
+// NodAddr returns a node representing &n at base.Pos.
+pub fn nodAddr(n ir.Node) *ir.AddrExpr {
+	return nodAddrAt(base.pos, n)
+}
+
+// NodAddrAt returns a node representing &n at position pos.
+pub fn nodAddrAt(pos src.XPos, n ir.Node) *ir.AddrExpr {
+	return ir.newAddrExpr(pos, expr(n))
+}
+
+// LinksymAddr returns a new expression that evaluates to the address
+// of lsym. typ specifies the type of the addressed memory.
+pub fn linksymAddr(pos src.XPos, lsym *obj.LSym, typ *types.Type) *ir.AddrExpr {
+	val n = ir.newLinksymExpr(pos, lsym, typ)
+	return expr(nodAddrAt(pos, n)).(*ir.AddrExpr)
+}
+
+pub fn nodNil() ir.Node {
+	return ir.newNilExpr(base.pos, types.types[types.tnil])
+}
+
+// AddImplicitDots finds missing fields in obj.field that
+// will give the shortest unique addressing and
+// modifies the tree with missing field names.
+pub fn addImplicitDots(n *ir.SelectorExpr) *ir.SelectorExpr {
+	n.x = typecheck(n.x, ctxType|ctxExpr)
+	val t = n.x.Type()
+	if t == nil {
+		return n
+	}
+
+	if n.x.op() == ir.otype {
+		return n
+	}
+
+	val s = n.sel
+	if s == nil {
+		return n
+	}
+
+	switch val path, ambig = dotpath(s, t, nil, false); {
+	case path != nil:
+		// rebuild elided dots
+		for var c = len(path) - 1; c >= 0; c-- {
+			val dot = ir.newSelectorExpr(n.pos(), ir.odot, n.x, path[c].field.sym)
+			dot.setImplicit(true)
+			dot.setType(path[c].field.Type)
+			n.x = dot
+		}
+	case ambig:
+		base.errorf("ambiguous selector %v", n)
+		n.x = nil
+	}
+
+	return n
+}
+
+// CalcMethods calculates all the methods (including embedding) of a non-interface
+// type t.
+pub fn calcMethods(t *types.Type) {
+	if t == nil || len(t.allMethods()) != 0 {
+		return
+	}
+
+	// mark top-level method symbols
+	// so that expand1 doesn't consider them.
+	for f in t.methods() {
+		f.sym.setUniq(true)
+	}
+
+	// generate all reachable methods
+	slist = slist[:0]
+	expand1(t, true)
+
+	// check each method to be uniquely reachable
+	var ms []*types.Field
+	for i, sl in slist {
+		slist[i].field = nil
+		sl.field.sym.setUniq(false)
+
+		var f *types.Field
+		val path, _ = dotpath(sl.field.sym, t, &f, false)
+		if path == nil {
+			continue
+		}
+
+		// dotpath may have dug out arbitrary fields, we only want methods.
+		if !f.isMethod() {
+			continue
+		}
+
+		// add it to the base type method list
+		f = f.copy()
+		f.embedded = 1 // needs a trampoline
+		for d in path {
+			if d.field.Type.isPtr() {
+				f.embedded = 2
+				break
+			}
+		}
+		ms = append(ms, f)
+	}
+
+	for f in t.methods() {
+		f.sym.setUniq(false)
+	}
+
+	ms = append(ms, t.methods()...)
+	slices.sortFunc(ms, types.compareFields)
+	t.setAllMethods(ms)
+}
+
+// adddot1 returns the number of fields or methods named s at depth d in Type t.
+// If exactly one exists, it will be returned in *save (if save is not nil),
+// and dotlist will contain the path of embedded fields traversed to find it,
+// in reverse order. If none exist, more will indicate whether t contains any
+// embedded fields at depth d, so callers can decide whether to retry at
+// a greater depth.
+fn adddot1(s *types.Sym, t *types.Type, d int, save **types.Field, ignorecase bool) (c int, more bool) {
+	var d_ = d
+	if t.recur() {
+		return
+	}
+	t.setRecur(true)
+	defer t.setRecur(false)
+
+	var u *types.Type
+	d_--
+	if d_ < 0 {
+		// We've reached our target depth. If t has any fields/methods
+		// named s, then we're done. Otherwise, we still need to check
+		// below for embedded fields.
+		c = lookdot0(s, t, save, ignorecase)
+		if c != 0 {
+			return c, false
+		}
+	}
+
+	u = t
+	if u.isPtr() {
+		u = u.elem()
+	}
+	if !u.isStruct() && !u.isInterface() {
+		return c, false
+	}
+
+	var fields []*types.Field
+	if u.isStruct() {
+		fields = u.fields()
+	} else {
+		fields = u.allMethods()
+	}
+	for f in fields {
+		if f.embedded == 0 || f.sym == nil {
+			continue
+		}
+		if d_ < 0 {
+			// Found an embedded field at target depth.
+			return c, true
+		}
+		val a, more1 = adddot1(s, f.Type, d_, save, ignorecase)
+		if a != 0 && c == 0 {
+			dotlist[d_].field = f
+		}
+		c += a
+		if more1 {
+			more = true
+		}
+	}
+
+	return c, more
+}
+
+// dotlist is used by adddot1 to record the path of embedded fields
+// used to access a target field or method.
+// Must be non-nil so that dotpath returns a non-nil slice even if d is zero.
+var dotlist = make([]Dlist, 10)
+
+// Convert node n for assignment to type t.
+fn assignconvfn(n ir.Node, t *types.Type, context fn() string) ir.Node {
+	var n_ = n
+	if n_ == nil || n_.Type() == nil {
+		return n_
+	}
+
+	if t.kind() == types.tblank && n_.Type().kind() == types.tnil {
+		base.errorf("use of untyped nil")
+	}
+
+	n_ = convlit1(n_, t, false, context)
+	if n_.Type() == nil {
+		base.fatalf("cannot assign %v to %v", n_, t)
+	}
+	if n_.Type().isUntyped() {
+		base.fatalf("%L has untyped type", n_)
+	}
+	if t.kind() == types.tblank {
+		return n_
+	}
+	if types.identical(n_.Type(), t) {
+		return n_
+	}
+
+	var op, why = assignOp(n_.Type(), t)
+	if op == ir.oxxx {
+		base.errorf("cannot use %L as type %v in %s%s", n_, t, context(), why)
+		op = ir.oconv
+	}
+
+	val r = ir.newConvExpr(base.pos, op, t, n_)
+	r.setTypecheck(1)
+	r.setImplicit(true)
+	return r
+}
+
+// Is type src assignment compatible to type dst?
+// If so, return op code to use in conversion.
+// If not, return OXXX. In this case, the string return parameter may
+// hold a reason why. In all other cases, it'll be the empty string.
+fn assignOp(src, dst *types.Type) (ir.Op, string) {
+	if src == dst {
+		return ir.oconvnop, ""
+	}
+	if src == nil || dst == nil || src.kind() == types.tforw || dst.kind() == types.tforw || src.underlying() == nil || dst.underlying() == nil {
+		return ir.oxxx, ""
+	}
+
+	// 1. src type is identical to dst.
+	if types.identical(src, dst) {
+		return ir.oconvnop, ""
+	}
+
+	// 2. src and dst have identical underlying types and
+	//   a. either src or dst is not a named type, or
+	//   b. both are empty interface types, or
+	//   c. at least one is a gcshape type.
+	// For assignable but different non-empty interface types,
+	// we want to recompute the itab. Recomputing the itab ensures
+	// that itabs are unique (thus an interface with a compile-time
+	// type I has an itab with interface type I).
+	if types.identical(src.underlying(), dst.underlying()) {
+		if src.isEmptyInterface() {
+			// Conversion between two empty interfaces
+			// requires no code.
+			return ir.oconvnop, ""
+		}
+		if (src.sym() == nil || dst.sym() == nil) && !src.isInterface() {
+			// Conversion between two types, at least one unnamed,
+			// needs no conversion. The exception is nonempty interfaces
+			// which need to have their itab updated.
+			return ir.oconvnop, ""
+		}
+		if src.isShape() || dst.isShape() {
+			// Conversion between a shape type and one of the types
+			// it represents also needs no conversion.
+			return ir.oconvnop, ""
+		}
+	}
+
+	// 3. dst is an interface type and src implements dst.
+	if dst.isInterface() && src.kind() != types.tnil {
+		if src.isShape() {
+			// Shape types implement things they have already
+			// been typechecked to implement, even if they
+			// don't have the methods for them.
+			return ir.oconviface, ""
+		}
+		if src.hasShape() {
+			// Unified IR uses OCONVIFACE for converting all derived types
+			// to interface type, not just type arguments themselves.
+			return ir.oconviface, ""
+		}
+
+		val why = implementsExplain(src, dst)
+		if why == "" {
+			return ir.oconviface, ""
+		}
+		return ir.oxxx, ":\n\t" + why
+	}
+
+	if isptrto(dst, types.tinter) {
+		val why = fmt.sprintf(":\n\t%v is pointer to interface, not interface", dst)
+		return ir.oxxx, why
+	}
+
+	if src.isInterface() && dst.kind() != types.tblank {
+		var why string
+		if implements(dst, src) {
+			why = ": need type assertion"
+		}
+		return ir.oxxx, why
+	}
+
+	// 4. src is a bidirectional channel value, dst is a channel type,
+	// src and dst have identical element types, and
+	// either src or dst is not a named type.
+	if src.isChan() && src.chanDir() == types.cboth && dst.isChan() {
+		if types.identical(src.elem(), dst.elem()) && (src.sym() == nil || dst.sym() == nil) {
+			return ir.oconvnop, ""
+		}
+	}
+
+	// 5. src is the predeclared identifier nil and dst is a nillable type.
+	if src.kind() == types.tnil {
+		switch dst.kind() {
+		case types.tptr,
+			types.tfunc,
+			types.tmap,
+			types.tchan,
+			types.tinter,
+			types.tslice:
+			return ir.oconvnop, ""
+		}
+	}
+
+	// 6. rule about untyped constants - already converted by DefaultLit.
+
+	// 7. Any typed value can be assigned to the blank identifier.
+	if dst.kind() == types.tblank {
+		return ir.oconvnop, ""
+	}
+
+	return ir.oxxx, ""
+}
+
+// Can we convert a value of type src to a value of type dst?
+// If so, return op code to use in conversion (maybe OCONVNOP).
+// If not, return OXXX. In this case, the string return parameter may
+// hold a reason why. In all other cases, it'll be the empty string.
+// srcConstant indicates whether the value of type src is a constant.
+fn convertOp(srcConstant bool, src, dst *types.Type) (ir.Op, string) {
+	if src == dst {
+		return ir.oconvnop, ""
+	}
+	if src == nil || dst == nil {
+		return ir.oxxx, ""
+	}
+
+	// Conversions from regular to not-in-heap are not allowed
+	// (unless it's unsafe.Pointer). These are runtime-specific
+	// rules.
+	// (a) Disallow (*T) to (*U) where T is not-in-heap but U isn't.
+	if src.isPtr() && dst.isPtr() && dst.elem().notInHeap() && !src.elem().notInHeap() {
+		val why = fmt.sprintf(":\n\t%v is incomplete (or unallocatable), but %v is not", dst.elem(), src.elem())
+		return ir.oxxx, why
+	}
+	// (b) Disallow string to []T where T is not-in-heap.
+	if src.isString() && dst.isSlice() && dst.elem().notInHeap() && (dst.elem().kind() == types.byteType.kind() || dst.elem().kind() == types.runeType.kind()) {
+		val why = fmt.sprintf(":\n\t%v is incomplete (or unallocatable)", dst.elem())
+		return ir.oxxx, why
+	}
+
+	// 1. src can be assigned to dst.
+	val op, why = assignOp(src, dst)
+	if op != ir.oxxx {
+		return op, why
+	}
+
+	// The rules for interfaces are no different in conversions
+	// than assignments. If interfaces are involved, stop now
+	// with the good message from assignop.
+	// Otherwise clear the error.
+	if src.isInterface() || dst.isInterface() {
+		return ir.oxxx, why
+	}
+
+	// 2. Ignoring struct tags, src and dst have identical underlying types.
+	if types.identicalIgnoreTags(src.underlying(), dst.underlying()) {
+		return ir.oconvnop, ""
+	}
+
+	// 3. src and dst are unnamed pointer types and, ignoring struct tags,
+	// their base types have identical underlying types.
+	if src.isPtr() && dst.isPtr() && src.sym() == nil && dst.sym() == nil {
+		if types.identicalIgnoreTags(src.elem().underlying(), dst.elem().underlying()) {
+			return ir.oconvnop, ""
+		}
+	}
+
+	// 4. src and dst are both integer or floating point types.
+	if (src.isInteger() || src.isFloat()) && (dst.isInteger() || dst.isFloat()) {
+		if types.simType[src.kind()] == types.simType[dst.kind()] {
+			return ir.oconvnop, ""
+		}
+		return ir.oconv, ""
+	}
+
+	// 5. src and dst are both complex types.
+	if src.isComplex() && dst.isComplex() {
+		if types.simType[src.kind()] == types.simType[dst.kind()] {
+			return ir.oconvnop, ""
+		}
+		return ir.oconv, ""
+	}
+
+	// Special case for constant conversions: any numeric
+	// conversion is potentially okay. We'll validate further
+	// within evconst. See #38117.
+	if srcConstant && (src.isInteger() || src.isFloat() || src.isComplex()) && (dst.isInteger() || dst.isFloat() || dst.isComplex()) {
+		return ir.oconv, ""
+	}
+
+	// 6. src is an integer or has type []byte or []rune
+	// and dst is a string type.
+	if src.isInteger() && dst.isString() {
+		return ir.orunestr, ""
+	}
+
+	if src.isSlice() && dst.isString() {
+		if src.elem().kind() == types.byteType.kind() {
+			return ir.obytes2STR, ""
+		}
+		if src.elem().kind() == types.runeType.kind() {
+			return ir.orunes2STR, ""
+		}
+	}
+
+	// 7. src is a string and dst is []byte or []rune.
+	// String to slice.
+	if src.isString() && dst.isSlice() {
+		if dst.elem().kind() == types.byteType.kind() {
+			return ir.ostr2BYTES, ""
+		}
+		if dst.elem().kind() == types.runeType.kind() {
+			return ir.ostr2RUNES, ""
+		}
+	}
+
+	// 8. src is a pointer or uintptr and dst is unsafe.Pointer.
+	if (src.isPtr() || src.isUintptr()) && dst.isUnsafePtr() {
+		return ir.oconvnop, ""
+	}
+
+	// 9. src is unsafe.Pointer and dst is a pointer or uintptr.
+	if src.isUnsafePtr() && (dst.isPtr() || dst.isUintptr()) {
+		return ir.oconvnop, ""
+	}
+
+	// 10. src is a slice and dst is an array or pointer-to-array.
+	// They must have same element type.
+	if src.isSlice() {
+		if dst.isArray() && types.identical(src.elem(), dst.elem()) {
+			return ir.oslice2ARR, ""
+		}
+		if dst.isPtr() && dst.elem().isArray() &&
+			types.identical(src.elem(), dst.elem().elem()) {
+			return ir.oslice2ARRPTR, ""
+		}
+	}
+
+	return ir.oxxx, ""
+}
+
+// Code to resolve elided DOTs in embedded types.
+
+// A dlist stores a pointer to a TFIELD Type embedded within
+// a TSTRUCT or TINTER Type.
+struct Dlist {
+	field *types.Field
+}
+
+// dotpath computes the unique shortest explicit selector path to fully qualify
+// a selection expression x.f, where x is of type t and f is the symbol s.
+// If no such path exists, dotpath returns nil.
+// If there are multiple shortest paths to the same depth, ambig is true.
+fn dotpath(s *types.Sym, t *types.Type, save **types.Field, ignorecase bool) (path []Dlist, ambig bool) {
+	// The embedding of types within structs imposes a tree structure onto
+	// types: structs parent the types they embed, and types parent their
+	// fields or methods. Our goal here is to find the shortest path to
+	// a field or method named s in the subtree rooted at t. To accomplish
+	// that, we iteratively perform depth-first searches of increasing depth
+	// until we either find the named field/method or exhaust the tree.
+	for var d = 0; ; d++ {
+		if d > len(dotlist) {
+			dotlist = append(dotlist, Dlist())
+		}
+		if val c, more = adddot1(s, t, d, save, ignorecase); c == 1 {
+			return dotlist[:d], false
+		} else if c > 1 {
+			return nil, true
+		} else if !more {
+			return nil, false
+		}
+	}
+}
+
+fn expand0(t *types.Type) {
+	var u = t
+	if u.isPtr() {
+		u = u.elem()
+	}
+
+	if u.isInterface() {
+		for f in u.allMethods() {
+			if f.sym.uniq() {
+				continue
+			}
+			f.sym.setUniq(true)
+			slist = append(slist, Symlink(field: f))
+		}
+
+		return
+	}
+
+	u = types.receiverBaseType(t)
+	if u != nil {
+		for f in u.methods() {
+			if f.sym.uniq() {
+				continue
+			}
+			f.sym.setUniq(true)
+			slist = append(slist, Symlink(field: f))
+		}
+	}
+}
+
+fn expand1(t *types.Type, top bool) {
+	if t.recur() {
+		return
+	}
+	t.setRecur(true)
+
+	if !top {
+		expand0(t)
+	}
+
+	var u = t
+	if u.isPtr() {
+		u = u.elem()
+	}
+
+	if u.isStruct() || u.isInterface() {
+		var fields []*types.Field
+		if u.isStruct() {
+			fields = u.fields()
+		} else {
+			fields = u.allMethods()
+		}
+		for f in fields {
+			if f.embedded == 0 {
+				continue
+			}
+			if f.sym == nil {
+				continue
+			}
+			expand1(f.Type, false)
+		}
+	}
+
+	t.setRecur(false)
+}
+
+fn ifacelookdot(s *types.Sym, t *types.Type, ignorecase bool) *types.Field {
+	if t == nil {
+		return nil
+	}
+
+	var m *types.Field
+	val path, _ = dotpath(s, t, &m, ignorecase)
+	if path == nil {
+		return nil
+	}
+
+	if !m.isMethod() {
+		return nil
+	}
+
+	return m
+}
+
+// Implements reports whether t implements the interface iface. t can be
+// an interface, a type parameter, or a concrete type.
+pub fn implements(t, iface *types.Type) bool {
+	var missing, have *types.Field
+	var ptr int
+	return implements_(t, iface, &missing, &have, &ptr)
+}
+
+// ImplementsExplain reports whether t implements the interface iface. t can be
+// an interface, a type parameter, or a concrete type. If t does not implement
+// iface, a non-empty string is returned explaining why.
+pub fn implementsExplain(t, iface *types.Type) string {
+	var missing, have *types.Field
+	var ptr int
+	if implements_(t, iface, &missing, &have, &ptr) {
+		return ""
+	}
+
+	if isptrto(t, types.tinter) {
+		return fmt.sprintf("%v is pointer to interface, not interface", t)
+	} else if have != nil && have.sym == missing.sym && have.nointerface() {
+		return fmt.sprintf("%v does not implement %v (%v method is marked 'nointerface')", t, iface, missing.sym)
+	} else if have != nil && have.sym == missing.sym {
+		return fmt.sprintf("%v does not implement %v (wrong type for %v method)\n"+
+			"\t\thave %v%S\n\t\twant %v%S", t, iface, missing.sym, have.sym, have.Type, missing.sym, missing.Type)
+	} else if ptr != 0 {
+		return fmt.sprintf("%v does not implement %v (%v method has pointer receiver)", t, iface, missing.sym)
+	} else if have != nil {
+		return fmt.sprintf("%v does not implement %v (missing %v method)\n"+
+			"\t\thave %v%S\n\t\twant %v%S", t, iface, missing.sym, have.sym, have.Type, missing.sym, missing.Type)
+	}
+	return fmt.sprintf("%v does not implement %v (missing %v method)", t, iface, missing.sym)
+}
+
+// implements reports whether t implements the interface iface. t can be
+// an interface, a type parameter, or a concrete type. If implements returns
+// false, it stores a method of iface that is not implemented in *m. If the
+// method name matches but the type is wrong, it additionally stores the type
+// of the method (on t) in *samename.
+fn implements_(t, iface *types.Type, m, samename **types.Field, ptr *int) bool {
+	var t_ = t
+	val t0 = t_
+	if t_ == nil {
+		return false
+	}
+
+	if t_.isInterface() {
+		var i = 0
+		val tms = t_.allMethods()
+		for im in iface.allMethods() {
+			for i < len(tms) && tms[i].sym != im.sym {
+				i++
+			}
+			if i == len(tms) {
+				*m = im
+				*samename = nil
+				*ptr = 0
+				return false
+			}
+			val tm = tms[i]
+			if !types.identical(tm.Type, im.Type) {
+				*m = im
+				*samename = tm
+				*ptr = 0
+				return false
+			}
+		}
+
+		return true
+	}
+
+	t_ = types.receiverBaseType(t_)
+	var tms []*types.Field
+	if t_ != nil {
+		calcMethods(t_)
+		tms = t_.allMethods()
+	}
+	var i = 0
+	for im in iface.allMethods() {
+		for i < len(tms) && tms[i].sym != im.sym {
+			i++
+		}
+		if i == len(tms) {
+			*m = im
+			*samename = ifacelookdot(im.sym, t_, true)
+			*ptr = 0
+			return false
+		}
+		val tm = tms[i]
+		if tm.nointerface() || !types.identical(tm.Type, im.Type) {
+			*m = im
+			*samename = tm
+			*ptr = 0
+			return false
+		}
+
+		// if pointer receiver in method,
+		// the method does not exist for value types.
+		if !types.isMethodApplicable(t0, tm) {
+			if false && base.flag.lowerR != 0 {
+				base.errorf("interface pointer mismatch")
+			}
+
+			*m = im
+			*samename = nil
+			*ptr = 1
+			return false
+		}
+	}
+
+	return true
+}
+
+fn isptrto(t *types.Type, et types.Kind) bool {
+	var t_ = t
+	if t_ == nil {
+		return false
+	}
+	if !t_.isPtr() {
+		return false
+	}
+	t_ = t_.elem()
+	if t_ == nil {
+		return false
+	}
+	if t_.kind() != et {
+		return false
+	}
+	return true
+}
+
+// lookdot0 returns the number of fields or methods named s associated
+// with Type t. If exactly one exists, it will be returned in *save
+// (if save is not nil).
+fn lookdot0(s *types.Sym, t *types.Type, save **types.Field, ignorecase bool) int {
+	var u = t
+	if u.isPtr() {
+		u = u.elem()
+	}
+
+	var c = 0
+	if u.isStruct() || u.isInterface() {
+		var fields []*types.Field
+		if u.isStruct() {
+			fields = u.fields()
+		} else {
+			fields = u.allMethods()
+		}
+		for f in fields {
+			if f.sym == s || (ignorecase && f.isMethod() && strings.equalFold(f.sym.name, s.name)) {
+				if save != nil {
+					*save = f
+				}
+				c++
+			}
+		}
+	}
+
+	u = t
+	if t.sym() != nil && t.isPtr() && !t.elem().isPtr() {
+		// If t is a defined pointer type, then x.m is shorthand for (*x).m.
+		u = t.elem()
+	}
+	u = types.receiverBaseType(u)
+	if u != nil {
+		for f in u.methods() {
+			if f.embedded == 0 && (f.sym == s || (ignorecase && strings.equalFold(f.sym.name, s.name))) {
+				if save != nil {
+					*save = f
+				}
+				c++
+			}
+		}
+	}
+
+	return c
+}
+
+var slist []Symlink
+
+// Code to help generate trampoline functions for methods on embedded
+// types. These are approx the same as the corresponding AddImplicitDots
+// routines except that they expect to be called with unique tasks and
+// they return the actual methods.
+
+struct Symlink {
+	field *types.Field
+}
+
+// FieldOffset returns the offset of field f in t,
+// including any implicit offsets from embedded fields.
+pub fn fieldOffset(t *types.Type, f *types.Field) i64 {
+	if f.sym == nil {
+		return f.offset
+	}
+	val path, ambig = dotpath(f.sym, t, nil, false)
+	if path == nil || ambig {
+		return f.offset
+	}
+	var offset i64
+	for d in path {
+		offset += d.field.offset
+	}
+	offset += f.offset
+	return offset
+}

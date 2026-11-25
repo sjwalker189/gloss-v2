@@ -1,0 +1,472 @@
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// TODO: live at start of block instead?
+
+package ssa
+
+import (
+	"cmd/glossc/backend/ir"
+	"cmd/glossc/backend/types"
+	"cmd/glossc/internal/src"
+	"fmt"
+)
+
+struct StackAllocState {
+	f *Func
+
+	// live is the output of stackalloc.
+	// live[b.id] = live values at the end of block b.
+	live [][]ID
+
+	// The following slices are reused across multiple users
+	// of stackAllocState.
+	values    []StackValState
+	interfere [][]ID // interfere[v.id] = values that interfere with v.
+	names     []LocalSlot
+
+	nArgSlot, // Number of Values sourced to arg slot
+	nNotNeed, // Number of Values not needing a stack slot
+	nNamedSlot, // Number of Values using a named stack slot
+	nReuse, // Number of values reusing a stack slot
+	nAuto, // Number of autos allocated for stack slots.
+	nSelfInterfere i32 // Number of self-interferences
+
+	mut fn init(f *Func, spillLive [][]ID) {
+		self.f = f
+
+		// Initialize value information.
+		if val n = f.numValues(); cap(self.values) >= n {
+			self.values = self.values[:n]
+		} else {
+			self.values = make([]StackValState, n)
+		}
+		for b in f.blocks {
+			for v in b.values {
+				self.values[v.ID].typ = v.Type
+				self.values[v.ID].needSlot = !v.Type.isMemory() && !v.Type.isVoid() && !v.Type.isFlags() && f.getHome(v.ID) == nil && !v.rematerializeable() && !v.onWasmStack
+				self.values[v.ID].isArg = hasAnyArgOp(v)
+				self.values[v.ID].defBlock = b.ID
+				if f.pass.debug > stackDebug && self.values[v.ID].needSlot {
+					fmt.printf("%s needs a stack slot\n", v)
+				}
+				if v.op == opStoreReg {
+					self.values[v.args[0].ID].spill = v
+				}
+			}
+		}
+
+		// Compute liveness info for values needing a slot.
+		self.computeLive(spillLive)
+
+		// Build interference graph among values needing a slot.
+		self.buildInterferenceGraph()
+	}
+
+	mut fn stackalloc() {
+		val f = self.f
+
+		// Build map from values to their names, if any.
+		// A value may be associated with more than one name (e.g. after
+		// the assignment i=j). This step picks one name per value arbitrarily.
+		if val n = f.numValues(); cap(self.names) >= n {
+			self.names = self.names[:n]
+		} else {
+			self.names = make([]LocalSlot, n)
+		}
+		val names = self.names
+		val empty = LocalSlot()
+		for name in f.names {
+			// Note: not "range f.NamedValues" above, because
+			// that would be nondeterministic.
+			for v in f.namedValues[(*name)] {
+				if v.op == opArgIntReg || v.op == opArgFloatReg {
+					val aux = v.aux.(*AuxNameOffset)
+					// Never let an arg be bound to a differently named thing.
+					if name.n != aux.name || name.off != aux.offset {
+						if f.pass.debug > stackDebug {
+							fmt.printf("stackalloc register arg %s skipping name %s\n", v, name)
+						}
+						continue
+					}
+				} else if name.n.class == ir.pparam && v.op != opArg {
+					// PPARAM's only bind to OpArg
+					if f.pass.debug > stackDebug {
+						fmt.printf("stackalloc PPARAM name %s skipping non-Arg %s\n", name, v)
+					}
+					continue
+				}
+
+				if names[v.ID] == empty {
+					if f.pass.debug > stackDebug {
+						fmt.printf("stackalloc value %s to name %s\n", v, *name)
+					}
+					names[v.ID] = *name
+				}
+			}
+		}
+
+		// Allocate args to their assigned locations.
+		for v in f.entry.values {
+			if !hasAnyArgOp(v) {
+				continue
+			}
+			if v.aux == nil {
+				f.fatalf("%s has nil Aux\n", v.longString())
+			}
+			if v.op == opArg {
+				val loc = LocalSlot(n: v.aux.(*ir.Name), Type: v.Type, off: v.auxInt)
+				if f.pass.debug > stackDebug {
+					fmt.printf("stackalloc OpArg %s to %s\n", v, loc)
+				}
+				f.setHome(v, loc)
+				continue
+			}
+			// You might think this below would be the right idea, but you would be wrong.
+			// It almost works; as of 105a6e9518 - 2021-04-23,
+			// GOSSAHASH=11011011001011111 == cmd/compile/internal/noder.(*noder).embedded
+			// is compiled incorrectly.  I believe the cause is one of those SSA-to-registers
+			// puzzles that the register allocator untangles; in the event that a register
+			// parameter does not end up bound to a name, "fixing" it is a bad idea.
+			//
+			//if f.DebugTest {
+			//	if v.Op == OpArgIntReg || v.Op == OpArgFloatReg {
+			//		aux := v.Aux.(*AuxNameOffset)
+			//		loc := LocalSlot{N: aux.Name, Type: v.Type, Off: aux.Offset}
+			//		if f.pass.debug > stackDebug {
+			//			fmt.Printf("stackalloc Op%s %s to %s\n", v.Op, v, loc)
+			//		}
+			//		names[v.ID] = loc
+			//		continue
+			//	}
+			//}
+
+		}
+
+		// For each type, we keep track of all the stack slots we
+		// have allocated for that type. This map is keyed by
+		// strings returned by types.LinkString. This guarantees
+		// type equality, but also lets us match the same type represented
+		// by two different types.Type structures. See issue 65783.
+		val locations = map<string, []LocalSlot>({})
+
+		// Each time we assign a stack slot to a value v, we remember
+		// the slot we used via an index into locations[v.Type].
+		val slots = f.cache.allocIntSlice(f.numValues())
+		defer f.cache.freeIntSlice(slots)
+		for i, _ in slots {
+			slots[i] = -1
+		}
+
+		// Pick a stack slot for each value needing one.
+		val used = f.cache.allocBoolSlice(f.numValues())
+		defer f.cache.freeBoolSlice(used)
+		for b in f.blocks {
+			for v in b.values {
+				if !self.values[v.ID].needSlot {
+					self.nNotNeed++
+					continue
+				}
+				if hasAnyArgOp(v) {
+					self.nArgSlot++
+					continue // already picked
+				}
+
+				// If this is a named value, try to use the name as
+				// the spill location.
+				var name LocalSlot
+				if v.op == opStoreReg {
+					name = names[v.args[0].ID]
+				} else {
+					name = names[v.ID]
+				}
+			noname:
+				switch {
+				default:
+					if name.n != nil && v.Type.compare(name.Type) == types.cmPeq {
+						for id in self.interfere[v.ID] {
+							val h = f.getHome(id)
+							if h != nil && h.(LocalSlot).n == name.n && h.(LocalSlot).off == name.off {
+								// A variable can interfere with itself.
+								// It is rare, but it can happen.
+								self.nSelfInterfere++
+								break noname
+							}
+						}
+						if f.pass.debug > stackDebug {
+							fmt.printf("stackalloc %s to %s\n", v, name)
+						}
+						self.nNamedSlot++
+						f.setHome(v, name)
+						continue
+					}
+				}
+
+				val typeKey = v.Type.linkString()
+				var locs = locations[typeKey]
+				// Mark all positions in locs used by interfering values.
+				for var i = 0; i < len(locs); i++ {
+					used[i] = false
+				}
+				for xid in self.interfere[v.ID] {
+					val slot = slots[xid]
+					if slot >= 0 {
+						used[slot] = true
+					}
+				}
+				// Find an unused stack slot.
+				var i int
+				for i = 0; i < len(locs); i++ {
+					if !used[i] {
+						self.nReuse++
+						break
+					}
+				}
+				// If there is no unused stack slot, allocate a new one.
+				if i == len(locs) {
+					self.nAuto++
+					locs = append(locs, LocalSlot(n: f.newLocal(v.pos, v.Type), Type: v.Type, off: 0))
+					locations[typeKey] = locs
+				}
+				// Use the stack variable at that index for v.
+				val loc = locs[i]
+				if f.pass.debug > stackDebug {
+					fmt.printf("stackalloc %s to %s\n", v, loc)
+				}
+				f.setHome(v, loc)
+				slots[v.ID] = i
+			}
+		}
+	}
+
+	// computeLive computes a map from block ID to a list of
+	// stack-slot-needing value IDs live at the end of that block.
+	mut fn computeLive(spillLive [][]ID) {
+
+		// Because values using stack slots are few and far inbetween
+		// (compared to the set of all values), we use a path exploration
+		// algorithm to calculate liveness here.
+		val f = self.f
+		for b in f.blocks {
+			for spillvid in spillLive[b.ID] {
+				val val = &self.values[spillvid]
+				val.addUseBlock(b, true)
+			}
+			for v in b.values {
+				for i, a in v.args {
+					val val = &self.values[a.ID]
+					var useBlock = b
+					var forceLiveout = false
+					if v.op == opPhi {
+						useBlock = b.preds[i].b
+						forceLiveout = true
+						if val spill = val.spill; spill != nil {
+							//TODO: remove?  Subsumed by SpillUse?
+							self.values[spill.ID].addUseBlock(useBlock, true)
+						}
+					}
+					if !val.needSlot {
+						continue
+					}
+					val.addUseBlock(useBlock, forceLiveout)
+				}
+			}
+		}
+
+		self.live = make([][]ID, f.numBlocks())
+		val push = fn(bid, vid ID) {
+			var l = self.live[bid]
+			if l == nil || l[len(l)-1] != vid {
+				l = append(l, vid)
+				self.live[bid] = l
+			}
+		}
+		// TODO: If we can help along the interference graph by calculating livein sets,
+		// we can do so trivially by turning this sparse set into an array of arrays
+		// and checking the top for the current value instead of inclusion in the sparse set.
+		val seen = f.newSparseSet(f.numBlocks())
+		defer f.retSparseSet(seen)
+		// instead of pruning out duplicate blocks when we build the useblocks slices
+		// or when we add them to the queue, rely on the seen set to stop considering
+		// them. This is slightly faster than building the workqueues as sets
+		//
+		// However, this means that the queue can grow larger than the number of blocks,
+		// usually in very short functions. Returning a slice with values appended beyond the
+		// original allocation can corrupt the allocator state, so cap the queue and return
+		// the originally allocated slice regardless.
+		val allocedBqueue = f.cache.allocBlockSlice(f.numBlocks())
+		defer f.cache.freeBlockSlice(allocedBqueue)
+		var bqueue = allocedBqueue[:0:f.numBlocks()]
+
+		for vid, v in self.values {
+			if !v.needSlot {
+				continue
+			}
+			seen.clear()
+			bqueue = bqueue[:0]
+			for b in v.useBlocks {
+				if b.liveout {
+					push(b.b.ID, ID(vid))
+				}
+				bqueue = append(bqueue, b.b)
+			}
+			for len(bqueue) > 0 {
+				val work = bqueue[len(bqueue)-1]
+				bqueue = bqueue[:len(bqueue)-1]
+				if seen.contains(work.ID) || work.ID == v.defBlock {
+					continue
+				}
+				seen.add(work.ID)
+				for e in work.preds {
+					push(e.b.ID, ID(vid))
+					bqueue = append(bqueue, e.b)
+				}
+			}
+		}
+
+		if self.f.pass.debug > stackDebug {
+			for b in self.f.blocks {
+				fmt.printf("stacklive %s %v\n", b, self.live[b.ID])
+			}
+		}
+	}
+
+	mut fn buildInterferenceGraph() {
+		val f = self.f
+		if val n = f.numValues(); cap(self.interfere) >= n {
+			self.interfere = self.interfere[:n]
+		} else {
+			self.interfere = make([][]ID, n)
+		}
+		val live = f.newSparseSet(f.numValues())
+		defer f.retSparseSet(live)
+		for b in f.blocks {
+			// Propagate liveness backwards to the start of the block.
+			// Two values interfere if one is defined while the other is live.
+			live.clear()
+			live.addAll(self.live[b.ID])
+			for var i = len(b.values) - 1; i >= 0; i-- {
+				val v = b.values[i]
+				if self.values[v.ID].needSlot {
+					live.remove(v.ID)
+					for id in live.contents() {
+						// Note: args can have different types and still interfere
+						// (with each other or with other values). See issue 23522.
+						if self.values[v.ID].typ.compare(self.values[id].typ) == types.cmPeq || hasAnyArgOp(v) || self.values[id].isArg {
+							self.interfere[v.ID] = append(self.interfere[v.ID], id)
+							self.interfere[id] = append(self.interfere[id], v.ID)
+						}
+					}
+				}
+				for a in v.args {
+					if self.values[a.ID].needSlot {
+						live.add(a.ID)
+					}
+				}
+				if hasAnyArgOp(v) && self.values[v.ID].needSlot {
+					// OpArg is an input argument which is pre-spilled.
+					// We add back v.ID here because we want this value
+					// to appear live even before this point. Being live
+					// all the way to the start of the entry block prevents other
+					// values from being allocated to the same slot and clobbering
+					// the input value before we have a chance to load it.
+
+					// TODO(register args) this is apparently not wrong for register args -- is it necessary?
+					live.add(v.ID)
+				}
+			}
+		}
+		if f.pass.debug > stackDebug {
+			for vid, i in self.interfere {
+				if len(i) > 0 {
+					fmt.printf("v%d interferes with", vid)
+					for x in i {
+						fmt.printf(" v%d", x)
+					}
+					fmt.println()
+				}
+			}
+		}
+	}
+}
+
+fn newStackAllocState(f *Func) *StackAllocState {
+	val s = f.cache.stackAllocState
+	if s == nil {
+		return &StackAllocState()
+	}
+	if s.f != nil {
+		f.fe.fatalf(src.noXPos, "newStackAllocState called without previous free")
+	}
+	return s
+}
+
+fn putStackAllocState(s *StackAllocState) {
+	clear(s.values)
+	clear(s.interfere)
+	clear(s.names)
+	s.f.cache.stackAllocState = s
+	s.f = nil
+	s.live = nil
+	s.nArgSlot, s.nNotNeed, s.nNamedSlot, s.nReuse, s.nAuto, s.nSelfInterfere = 0, 0, 0, 0, 0, 0
+}
+
+struct StackValState {
+	typ       *types.Type
+	spill     *Value
+	needSlot  bool
+	isArg     bool
+	defBlock  ID
+	useBlocks []StackUseBlock
+
+	// addUseBlock adds a block to the set of blocks that uses this value.
+	// Note that we only loosely enforce the set property by checking the last
+	// block that was appended to the list and duplicates may occur.
+	// Because we add values block by block (barring phi-nodes), the number of duplicates is
+	// small and we deduplicate as part of the liveness algorithm later anyway.
+	mut fn addUseBlock(b *Block, liveout bool) {
+		val entry = StackUseBlock(
+			b:       b,
+			liveout: liveout,
+		)
+		if self.useBlocks == nil || self.useBlocks[len(self.useBlocks)-1] != entry {
+			self.useBlocks = append(self.useBlocks, StackUseBlock(
+				b:       b,
+				liveout: liveout,
+			))
+		}
+	}
+}
+
+struct StackUseBlock {
+	b       *Block
+	liveout bool
+}
+
+// stackalloc allocates storage in the stack frame for
+// all Values that did not get a register.
+// Returns a map from block ID to the stack values live at the end of that block.
+fn stackalloc(f *Func, spillLive [][]ID) [][]ID {
+	if f.pass.debug > stackDebug {
+		fmt.println("before stackalloc")
+		fmt.println(f.string())
+	}
+	val s = newStackAllocState(f)
+	s.init(f, spillLive)
+	defer putStackAllocState(s)
+
+	s.stackalloc()
+	if f.pass.stats > 0 {
+		f.logStat("stack_alloc_stats",
+			s.nArgSlot, "arg_slots", s.nNotNeed, "slot_not_needed",
+			s.nNamedSlot, "named_slots", s.nAuto, "auto_slots",
+			s.nReuse, "reused_slots", s.nSelfInterfere, "self_interfering")
+	}
+
+	return s.live
+}
+
+fn hasAnyArgOp(v *Value) bool {
+	return v.op == opArg || v.op == opArgIntReg || v.op == opArgFloatReg
+}

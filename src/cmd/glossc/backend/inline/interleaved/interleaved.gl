@@ -1,0 +1,360 @@
+// Copyright 2023 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package interleaved implements the interleaved devirtualization and
+// inlining pass.
+package interleaved
+
+import (
+	"cmd/glossc/backend/base"
+	"cmd/glossc/backend/devirtualize"
+	"cmd/glossc/backend/inline"
+	"cmd/glossc/backend/inline/inlheur"
+	"cmd/glossc/backend/ir"
+	"cmd/glossc/backend/pgoir"
+	"cmd/glossc/backend/typecheck"
+	"fmt"
+)
+
+// DevirtualizeAndInlinePackage interleaves devirtualization and inlining on
+// all functions within pkg.
+pub fn devirtualizeAndInlinePackage(pkg *ir.Package, profile *pgoir.Profile) {
+	if base.flag.w > 1 {
+		for fn_ in typecheck.target.funcs {
+			val s = fmt.sprintf("\nbefore devirtualize-and-inline %v", fn_.sym())
+			ir.dumpList(s, fn_.body)
+		}
+	}
+
+	if profile != nil && base.debug.pgoDevirtualize > 0 {
+		// TODO(mdempsky): Integrate into DevirtualizeAndInlineFunc below.
+		ir.visitFuncsBottomUp(typecheck.target.funcs, fn(list []*ir.Func, recursive bool) {
+			for fn_ in list {
+				devirtualize.profileGuided(fn_, profile)
+			}
+		})
+		ir.curFunc = nil
+	}
+
+	if base.flag.lowerL != 0 {
+		inlheur.setupScoreAdjustments()
+	}
+
+	var inlProfile *pgoir.Profile // copy of profile for inlining
+	if base.debug.pgoInline != 0 {
+		inlProfile = profile
+	}
+
+	// First compute inlinability of all functions in the package.
+	inline.canInlineFuncs(pkg.funcs, inlProfile)
+
+	val inlState = make(map<*ir.Func, *InlClosureState>)
+	val calleeUseCounts = make(map<*ir.Func, int>)
+
+	var state devirtualize.State
+
+	// Pre-process all the functions, adding parentheses around call sites and starting their "inl state".
+	for fn_ in typecheck.target.funcs {
+		val bigCaller = base.flag.lowerL != 0 && inline.isBigFunc(fn_)
+		if bigCaller && base.flag.lowerM > 1 {
+			fmt.printf("%v: function %v considered 'big'; reducing max cost of inlinees\n", ir.line(fn_), fn_)
+		}
+
+		val s = &InlClosureState(bigCaller: bigCaller, profile: profile, fn_: fn_, callSites: make(map<*ir.ParenExpr, bool>), useCounts: calleeUseCounts)
+		s.parenthesize()
+		inlState[fn_] = s
+
+		// Do a first pass at counting call sites.
+		for i, _ in s.parens {
+			s.resolve(&state, i)
+		}
+	}
+
+	ir.visitFuncsBottomUp(typecheck.target.funcs, fn(list []*ir.Func, recursive bool) {
+
+		var anyInlineHeuristics = false
+
+		// inline heuristics, placed here because they have static state and that's what seems to work.
+		for fn_ in list {
+			if base.flag.lowerL != 0 {
+				if inlheur.enabled() && !fn_.wrapper() {
+					inlheur.scoreCalls(fn_)
+					anyInlineHeuristics = true
+				}
+				if base.debug.dumpInlFuncProps != "" && !fn_.wrapper() {
+					inlheur.dumpFuncProps(fn_, base.debug.dumpInlFuncProps)
+				}
+			}
+		}
+
+		if anyInlineHeuristics {
+			defer inlheur.scoreCallsCleanup()
+		}
+
+		// Iterate to a fixed point over all the functions.
+		var done = false
+		for !done {
+			done = true
+			for fn_ in list {
+				val s = inlState[fn_]
+
+				ir.withFunc(fn_, fn() {
+					var l1 = len(s.parens)
+					var l0 = 0
+
+					// Batch iterations so that newly discovered call sites are
+					// resolved in a batch before inlining attempts.
+					// Do this to avoid discovering new closure calls 1 at a time
+					// which might cause first call to be seen as a single (high-budget)
+					// call before the second is observed.
+					for {
+						for var i = l0; i < l1; i++ { // can't use "range parens" here
+							val paren = s.parens[i]
+							if val origCall, inlinedCall = s.edit(&state, i); inlinedCall != nil {
+								// Update AST and recursively mark nodes.
+								paren.x = inlinedCall
+								ir.editChildren(inlinedCall, s.mark) // mark may append to parens
+								state.inlinedCall(s.fn_, origCall, inlinedCall)
+								done = false
+							}
+						}
+						l0, l1 = l1, len(s.parens)
+						if l0 == l1 {
+							break
+						}
+						for var i = l0; i < l1; i++ {
+							s.resolve(&state, i)
+						}
+
+					}
+
+				}) // WithFunc
+
+			}
+		}
+	})
+
+	ir.curFunc = nil
+
+	if base.flag.lowerL != 0 {
+		if base.debug.dumpInlFuncProps != "" {
+			inlheur.dumpFuncProps(nil, base.debug.dumpInlFuncProps)
+		}
+		if inlheur.enabled() {
+			inline.postProcessCallSites(inlProfile)
+			inlheur.tearDown()
+		}
+	}
+
+	// remove parentheses
+	for fn_ in typecheck.target.funcs {
+		inlState[fn_].unparenthesize()
+	}
+
+}
+
+// DevirtualizeAndInlineFunc interleaves devirtualization and inlining
+// on a single function.
+pub fn devirtualizeAndInlineFunc(fn_ *ir.Func, profile *pgoir.Profile) {
+	ir.withFunc(fn_, fn() {
+		if base.flag.lowerL != 0 {
+			if inlheur.enabled() && !fn_.wrapper() {
+				inlheur.scoreCalls(fn_)
+				defer inlheur.scoreCallsCleanup()
+			}
+			if base.debug.dumpInlFuncProps != "" && !fn_.wrapper() {
+				inlheur.dumpFuncProps(fn_, base.debug.dumpInlFuncProps)
+			}
+		}
+
+		val bigCaller = base.flag.lowerL != 0 && inline.isBigFunc(fn_)
+		if bigCaller && base.flag.lowerM > 1 {
+			fmt.printf("%v: function %v considered 'big'; reducing max cost of inlinees\n", ir.line(fn_), fn_)
+		}
+
+		val s = &InlClosureState(bigCaller: bigCaller, profile: profile, fn_: fn_, callSites: make(map<*ir.ParenExpr, bool>), useCounts: make(map<*ir.Func, int>))
+		s.parenthesize()
+		s.fixpoint()
+		s.unparenthesize()
+	})
+}
+
+struct CallSite {
+	fn_         *ir.Func
+	whichParen int
+}
+
+struct InlClosureState {
+	fn_        *ir.Func
+	profile   *pgoir.Profile
+	callSites map<*ir.ParenExpr, bool> // callSites[p] == "p appears in parens" (do not append again)
+	resolved  []*ir.Func             // for each call in parens, the resolved target of the call
+	useCounts map<*ir.Func, int>       // shared among all InlClosureStates
+	parens    []*ir.ParenExpr
+	bigCaller bool
+
+	// resolve attempts to resolve a call to a potentially inlineable callee
+	// and updates use counts on the callees.  Returns the call site count
+	// for that callee.
+	mut fn resolve(state *devirtualize.State, i int) (*ir.Func, int) {
+		val p = self.parens[i]
+		if i < len(self.resolved) {
+			if val callee = self.resolved[i]; callee != nil {
+				return callee, self.useCounts[callee]
+			}
+		}
+		val n = p.x
+		val call, ok = n.(*ir.CallExpr)
+		if !ok { // previously inlined
+			return nil, -1
+		}
+		devirtualize.staticCall(state, call)
+		if val callee = inline.inlineCallTarget(self.fn_, call, self.profile); callee != nil {
+			for len(self.resolved) <= i {
+				self.resolved = append(self.resolved, nil)
+			}
+			self.resolved[i] = callee
+			val c = self.useCounts[callee] + 1
+			self.useCounts[callee] = c
+			return callee, c
+		}
+		return nil, 0
+	}
+
+	mut fn edit(state *devirtualize.State, i int) (*ir.CallExpr, *ir.InlinedCallExpr) {
+		val n = self.parens[i].x
+		val call, ok = n.(*ir.CallExpr)
+		if !ok {
+			return nil, nil
+		}
+		// This is redundant with earlier calls to
+		// resolve, but because things can change it
+		// must be re-checked.
+		val callee, count = self.resolve(state, i)
+		if count <= 0 {
+			return nil, nil
+		}
+		if val inlCall = inline.tryInlineCall(self.fn_, call, self.bigCaller, self.profile, count == 1 && callee.closureParent != nil); inlCall != nil {
+			return call, inlCall
+		}
+		return nil, nil
+	}
+
+	// Mark inserts parentheses, and is called repeatedly.
+	// These inserted parentheses mark the call sites where
+	// inlining will be attempted.
+	mut fn mark(n ir.Node) ir.Node {
+		var n_ = n
+		// Consider the expression "f(g())". We want to be able to replace
+		// "g()" in-place with its inlined representation. But if we first
+		// replace "f(...)" with its inlined representation, then "g()" will
+		// instead appear somewhere within this new AST.
+		//
+		// To mitigate this, each matched node n is wrapped in a ParenExpr,
+		// so we can reliably replace n in-place by assigning ParenExpr.X.
+		// It's safe to use ParenExpr here, because typecheck already
+		// removed them all.
+
+		var p, _ = n_.(*ir.ParenExpr)
+		if p != nil && self.callSites[p] {
+			return n_ // already visited n.X before wrapping
+		}
+
+		if p != nil {
+			n_ = p.x // in this case p was copied in from a (marked) inlined function, this is a new unvisited node.
+		}
+
+		val ok = match(n_)
+
+		// can't wrap TailCall's child into ParenExpr
+		if val t, ok = n_.(*ir.TailCallStmt); ok {
+			ir.editChildren(t.call, self.mark)
+		} else {
+			ir.editChildren(n_, self.mark)
+		}
+
+		if ok {
+			if p == nil {
+				p = ir.newParenExpr(n_.pos(), n_)
+				p.setType(n_.Type())
+				p.setTypecheck(n_.typecheck())
+				self.callSites[p] = true
+			}
+
+			self.parens = append(self.parens, p)
+			n_ = p
+		} else if p != nil {
+			n_ = p // didn't change anything, restore n
+		}
+		return n_
+	}
+
+	// parenthesize applies s.mark to all the nodes within
+	// s.fn to mark calls and simplify rewriting them in place.
+	mut fn parenthesize() {
+		ir.editChildren(self.fn_, self.mark)
+	}
+
+	mut fn unparenthesize() {
+		if self == nil {
+			return
+		}
+		if len(self.parens) == 0 {
+			return // short circuit
+		}
+
+		var unparen fn(ir.Node) ir.Node
+		unparen = fn(n ir.Node) ir.Node {
+		var n_ = n
+			if val paren, ok = n_.(*ir.ParenExpr); ok {
+				n_ = paren.x
+			}
+			ir.editChildren(n_, unparen)
+			return n_
+		}
+		ir.editChildren(self.fn_, unparen)
+	}
+
+	// fixpoint repeatedly edits a function until it stabilizes, returning
+	// whether anything changed in any of the fixpoint iterations.
+	//
+	// It applies s.edit(n) to each node n within the parentheses in s.parens.
+	// If s.edit(n) returns nil, no change is made. Otherwise, the result
+	// replaces n in fn's body, and fixpoint iterates at least once more.
+	//
+	// After an iteration where all edit calls return nil, fixpoint
+	// returns.
+	mut fn fixpoint() bool {
+		var changed = false
+		var state devirtualize.State
+		ir.withFunc(self.fn_, fn() {
+			var done = false
+			for !done {
+				done = true
+				for var i = 0; i < len(self.parens); i++ { // can't use "range parens" here
+					val paren = self.parens[i]
+					if val origCall, inlinedCall = self.edit(&state, i); inlinedCall != nil {
+						// Update AST and recursively mark nodes.
+						paren.x = inlinedCall
+						ir.editChildren(inlinedCall, self.mark) // mark may append to parens
+						state.inlinedCall(self.fn_, origCall, inlinedCall)
+						done = false
+						changed = true
+					}
+				}
+			}
+		})
+		return changed
+	}
+}
+
+fn match(n ir.Node) bool {
+	switch typeof(n) {
+	case *ir.CallExpr:
+		return true
+	case *ir.TailCallStmt:
+		n.call.noInline = true // can't inline yet
+	}
+	return false
+}

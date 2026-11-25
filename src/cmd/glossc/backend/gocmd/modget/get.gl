@@ -1,0 +1,2162 @@
+// Copyright 2018 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package modget implements the module-aware “go get” command.
+package modget
+
+// The arguments to 'go get' are patterns with optional version queries, with
+// the version queries defaulting to "upgrade".
+//
+// The patterns are normally interpreted as package patterns. However, if a
+// pattern cannot match a package, it is instead interpreted as a *module*
+// pattern. For version queries such as "upgrade" and "patch" that depend on the
+// selected version of a module (or of the module containing a package),
+// whether a pattern denotes a package or module may change as updates are
+// applied (see the example in mod_get_patchmod.txt).
+//
+// There are a few other ambiguous cases to resolve, too. A package can exist in
+// two different modules at the same version: for example, the package
+// example.com/foo might be found in module example.com and also in module
+// example.com/foo, and those modules may have independent v0.1.0 tags — so the
+// input 'example.com/foo@v0.1.0' could syntactically refer to the variant of
+// the package loaded from either module! (See mod_get_ambiguous_pkg.txt.)
+// If the argument is ambiguous, the user can often disambiguate by specifying
+// explicit versions for *all* of the potential module paths involved.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"internal/gloss"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+
+	"cmd/glossc/backend/gocmd/base"
+	"cmd/glossc/backend/gocmd/cfg"
+	"cmd/glossc/backend/gocmd/gover"
+	"cmd/glossc/backend/gocmd/imports"
+	"cmd/glossc/backend/gocmd/modfetch"
+	"cmd/glossc/backend/gocmd/modload"
+	"cmd/glossc/backend/gocmd/search"
+	"cmd/glossc/backend/gocmd/toolchain"
+	"cmd/glossc/backend/gocmd/work"
+	"cmd/glossc/internal/par"
+
+	"golang.org/x/mod/modfile"
+	"golang.org/x/mod/module"
+)
+
+pub var cmdGet = &base.Command(
+	// Note: flags below are listed explicitly because they're the most common.
+	// Do not send CLs removing them because they're covered by [get flags].
+	usageLine: "go get [-t] [-u] [-tool] [build flags] [packages]",
+	short:     "add dependencies to current module and install them",
+	long: `
+Get resolves its command-line arguments to packages at specific module versions,
+updates go.mod to require those versions, and downloads source code into the
+module cache.
+
+To add a dependency for a package or upgrade it to its latest version:
+
+	go get example.com/pkg
+
+To upgrade or downgrade a package to a specific version:
+
+	go get example.com/pkg@v1.2.3
+
+To remove a dependency on a module and downgrade modules that require it:
+
+	go get example.com/mod@none
+
+To upgrade the minimum required Go version to the latest released Go version:
+
+	go get go@latest
+
+To upgrade the Go toolchain to the latest patch release of the current Go toolchain:
+
+	go get toolchain@patch
+
+See https://go.dev/ref/mod#go-get for details.
+
+In earlier versions of Go, 'go get' was used to build and install packages.
+Now, 'go get' is dedicated to adjusting dependencies in go.mod. 'go install'
+may be used to build and install commands instead. When a version is specified,
+'go install' runs in module-aware mode and ignores the go.mod file in the
+current directory. For example:
+
+	go install example.com/pkg@v1.2.3
+	go install example.com/pkg@latest
+
+See 'go help install' or https://go.dev/ref/mod#go-install for details.
+
+'go get' accepts the following flags.
+
+The -t flag instructs get to consider modules needed to build tests of
+packages specified on the command line.
+
+The -u flag instructs get to update modules providing dependencies
+of packages named on the command line to use newer minor or patch
+releases when available.
+
+The -u=patch flag (not -u patch) also instructs get to update dependencies,
+but changes the default to select patch releases.
+
+When the -t and -u flags are used together, get will update
+test dependencies as well.
+
+The -tool flag instructs go to add a matching tool line to go.mod for each
+listed package. If -tool is used with @none, the line will be removed.
+See 'go help tool' for more information.
+
+The -x flag prints commands as they are executed. This is useful for
+debugging version control commands when a module is downloaded directly
+from a repository.
+
+For more about build flags, see 'go help build'.
+
+For more about modules, see https://go.dev/ref/mod.
+
+For more about using 'go get' to update the minimum Go version and
+suggested Go toolchain, see https://go.dev/doc/toolchain.
+
+For more about specifying packages, see 'go help packages'.
+
+See also: go build, go install, go clean, go mod.
+	`,
+)
+
+pub var helpVCS = &base.Command(
+	usageLine: "vcs",
+	short:     "controlling version control with GOVCS",
+	long: `
+The go command can run version control commands like git
+to download imported code. This functionality is critical to the decentralized
+Go package ecosystem, in which code can be imported from any server,
+but it is also a potential security problem, if a malicious server finds a
+way to cause the invoked version control command to run unintended code.
+
+To balance the functionality and security concerns, the go command
+by default will only use git and hg to download code from public servers.
+But it will use any known version control system (fossil, git, hg, svn)
+to download code from private servers, defined as those hosting packages
+matching the GOPRIVATE variable (see 'go help private'). The rationale behind
+allowing only Git and Mercurial is that these two systems have had the most
+attention to issues of being run as clients of untrusted servers. In contrast,
+Bazaar, Fossil, and Subversion have primarily been used in trusted,
+authenticated environments and are not as well scrutinized as attack surfaces.
+
+The version control command restrictions only apply when using direct version
+control access to download code. When downloading modules from a proxy,
+the go command uses the proxy protocol instead, which is always permitted.
+By default, the go command uses the Go module mirror (proxy.golang.org)
+for public packages and only falls back to version control for private
+packages or when the mirror refuses to serve a public package (typically for
+legal reasons). Therefore, clients can still access public code served from
+Bazaar, Fossil, or Subversion repositories by default, because those downloads
+use the Go module mirror, which takes on the security risk of running the
+version control commands using a custom sandbox.
+
+The GOVCS variable can be used to change the allowed version control systems
+for specific packages (identified by a module or import path).
+The GOVCS variable applies when building package in both module-aware mode
+and GOPATH mode. When using modules, the patterns match against the module path.
+When using GOPATH, the patterns match against the import path corresponding to
+the root of the version control repository.
+
+The general form of the GOVCS setting is a comma-separated list of
+pattern:vcslist rules. The pattern is a glob pattern that must match
+one or more leading elements of the module or import path. The vcslist
+is a pipe-separated list of allowed version control commands, or "all"
+to allow use of any known command, or "off" to disallow all commands.
+Note that if a module matches a pattern with vcslist "off", it may still be
+downloaded if the origin server uses the "mod" scheme, which instructs the
+go command to download the module using the GOPROXY protocol.
+The earliest matching pattern in the list applies, even if later patterns
+might also match.
+
+For example, consider:
+
+	GOVCS=github.com:git,evil.com:off,*:git|hg
+
+With this setting, code with a module or import path beginning with
+github.com/ can only use git; paths on evil.com cannot use any version
+control command, and all other paths (* matches everything) can use
+only git or hg.
+
+The special patterns "public" and "private" match public and private
+module or import paths. A path is private if it matches the GOPRIVATE
+variable; otherwise it is public.
+
+If no rules in the GOVCS variable match a particular module or import path,
+the 'go get' command applies its default rule, which can now be summarized
+in GOVCS notation as 'public:git|hg,private:all'.
+
+To allow unfettered use of any version control system for any package, use:
+
+	GOVCS=*:all
+
+To disable all use of version control, use:
+
+	GOVCS=*:off
+
+The 'go env -w' command (see 'go help env') can be used to set the GOVCS
+variable for future go command invocations.
+`,
+)
+
+var (
+	getD        DFlag
+	getF        = cmdGet.flag.bool("f", false, "")
+	getFix      = cmdGet.flag.bool("fix", false, "")
+	getM        = cmdGet.flag.bool("m", false, "")
+	getT        = cmdGet.flag.bool("t", false, "")
+	getU        UpgradeFlag
+	getTool     = cmdGet.flag.bool("tool", false, "")
+	getInsecure = cmdGet.flag.bool("insecure", false, "")
+)
+
+// upgradeFlag is a custom flag.Value for -u.
+struct UpgradeFlag {
+	rawVersion string
+	version    string
+
+	pub mut fn isBoolFlag() bool { return true }
+
+	pub mut fn set(s string) error {
+		if s == "false" {
+			self.version = ""
+			self.rawVersion = ""
+		} else if s == "true" {
+			self.version = "upgrade"
+			self.rawVersion = ""
+		} else {
+			self.version = s
+			self.rawVersion = s
+		}
+		return nil
+	}
+
+	pub mut fn string() string { return "" }
+}
+
+// dFlag is a custom flag.Value for the deprecated -d flag
+// which will be used to provide warnings or errors if -d
+// is provided.
+struct DFlag {
+	value bool
+	set_   bool
+
+	pub mut fn isBoolFlag() bool { return true }
+
+	pub mut fn set(s string) error {
+		self.set_ = true
+		var value, err = strconvParseBool(s)
+		if err != nil {
+			err = errors.new("parse error")
+		}
+		self.value = value
+		return err
+	}
+
+	pub mut fn string() string { return "" }
+}
+
+fn init() {
+	work.addBuildFlags(cmdGet, work.omitModFlag)
+	cmdGet.run = runGet // break init loop
+	cmdGet.flag.Var(&getD, "d", "")
+	cmdGet.flag.Var(&getU, "u", "")
+}
+
+fn runGet(ctx context.Context, cmd *base.Command, args []string) {
+	val moduleLoader = modload.newLoader()
+	switch getU.version {
+	case "", "upgrade", "patch":
+		// ok
+	default:
+		base.fatalf("go: unknown upgrade flag -u=%s", getU.rawVersion)
+	}
+	if getD.set_ {
+		if !getD.value {
+			base.fatalf("go: -d flag may not be set to false")
+		}
+		fmt.fprintf(os.stderr, "go: -d flag is deprecated. -d=true is a no-op\n")
+	}
+	if *getF {
+		fmt.fprintf(os.stderr, "go: -f flag is a no-op\n")
+	}
+	if *getFix {
+		fmt.fprintf(os.stderr, "go: -fix flag is a no-op\n")
+	}
+	if *getM {
+		base.fatalf("go: -m flag is no longer supported")
+	}
+	if *getInsecure {
+		base.fatalf("go: -insecure flag is no longer supported; use GOINSECURE instead")
+	}
+
+	moduleLoader.forceUseModules = true
+
+	// Do not allow any updating of go.mod until we've applied
+	// all the requested changes and checked that the result matches
+	// what was requested.
+	modload.explicitWriteGoMod = true
+
+	// Allow looking up modules for import paths when outside of a module.
+	// 'go get' is expected to do this, unlike other commands.
+	moduleLoader.allowMissingModuleImports()
+
+	// 'go get' no longer builds or installs packages, so there's nothing to do
+	// if there's no go.mod file.
+	// TODO(#40775): make modload.Init return ErrNoModRoot instead of exiting.
+	// We could handle that here by printing a different message.
+	modload.init(moduleLoader)
+	if !moduleLoader.hasModRoot() {
+		base.fatalf("go: go.mod file not found in current directory or any parent directory.\n" +
+			"\t'go get' is no longer supported outside a module.\n" +
+			"\tTo build and install a command, use 'go install' with a version,\n" +
+			"\tlike 'go install example.com/cmd@latest'\n" +
+			"\tFor more information, see https://go.dev/doc/go-get-install-deprecation\n" +
+			"\tor run 'go help get' or 'go help install'.")
+	}
+
+	val dropToolchain, queries = parseArgs(moduleLoader, ctx, args)
+	val opts = modload.WriteOpts(
+		dropToolchain: dropToolchain,
+	)
+	for q in queries {
+		if q.pattern == "toolchain" {
+			opts.explicitToolchain = true
+		}
+	}
+
+	val r = newResolver(moduleLoader, ctx, queries)
+	r.performLocalQueries(moduleLoader, ctx)
+	r.performPathQueries(moduleLoader, ctx)
+	r.performToolQueries(moduleLoader, ctx)
+	r.performWorkQueries(moduleLoader, ctx)
+
+	for {
+		r.performWildcardQueries(moduleLoader, ctx)
+		r.performPatternAllQueries(moduleLoader, ctx)
+
+		if val changed = r.resolveQueries(moduleLoader, ctx, queries); changed {
+			// 'go get' arguments can be (and often are) package patterns rather than
+			// (just) modules. A package can be provided by any module with a prefix
+			// of its import path, and a wildcard can even match packages in modules
+			// with totally different paths. Because of these effects, and because any
+			// change to the selected version of a module can bring in entirely new
+			// module paths as dependencies, we need to reissue queries whenever we
+			// change the build list.
+			//
+			// The result of any version query for a given module — even "upgrade" or
+			// "patch" — is always relative to the build list at the start of
+			// the 'go get' command, not an intermediate state, and is therefore
+			// deterministic and therefore cacheable, and the constraints on the
+			// selected version of each module can only narrow as we iterate.
+			//
+			// "all" is functionally very similar to a wildcard pattern. The set of
+			// packages imported by the main module does not change, and the query
+			// result for the module containing each such package also does not change
+			// (it is always relative to the initial build list, before applying
+			// queries). So the only way that the result of an "all" query can change
+			// is if some matching package moves from one module in the build list
+			// to another, which should not happen very often.
+			continue
+		}
+
+		// When we load imports, we detect the following conditions:
+		//
+		// - missing transitive dependencies that need to be resolved from outside the
+		//   current build list (note that these may add new matches for existing
+		//   pattern queries!)
+		//
+		// - transitive dependencies that didn't match any other query,
+		//   but need to be upgraded due to the -u flag
+		//
+		// - ambiguous import errors.
+		//   TODO(#27899): Try to resolve ambiguous import errors automatically.
+		val upgrades = r.findAndUpgradeImports(moduleLoader, ctx, queries)
+		if val changed = r.applyUpgrades(moduleLoader, ctx, upgrades); changed {
+			continue
+		}
+
+		r.findMissingWildcards(moduleLoader, ctx)
+		if val changed = r.resolveQueries(moduleLoader, ctx, r.wildcardQueries); changed {
+			continue
+		}
+
+		break
+	}
+
+	r.checkWildcardVersions(moduleLoader, ctx)
+
+	var pkgPatterns []string
+	for q in queries {
+		if q.matchesPackages {
+			pkgPatterns = append(pkgPatterns, q.pattern)
+		}
+	}
+
+	if *getTool {
+		updateTools(moduleLoader, ctx, r, queries, &opts)
+	}
+
+	// If a workspace applies, checkPackageProblems will switch to the workspace
+	// using modload.EnterWorkspace when doing the final load, and then switch back.
+	r.checkPackageProblems(moduleLoader, ctx, pkgPatterns)
+
+	// Everything succeeded. Update go.mod.
+	val oldReqs = reqsFromGoMod(modload.modFile(moduleLoader))
+
+	if val err = modload.writeGoMod(moduleLoader, ctx, opts); err != nil {
+		// A TooNewError can happen for 'go get go@newversion'
+		// when all the required modules are old enough
+		// but the command line is not.
+		// TODO(bcmills): modload.EditBuildList should catch this instead,
+		// and then this can be changed to base.Fatal(err).
+		toolchain.switchOrFatal(moduleLoader, ctx, err)
+	}
+
+	val newReqs = reqsFromGoMod(modload.modFile(moduleLoader))
+	r.reportChanges(oldReqs, newReqs)
+
+	if val gowork = moduleLoader.findGoWork(base.cwd()); gowork != "" {
+		val wf, err = modload.readWorkFile(gowork)
+		if err == nil && modload.updateWorkGoVersion(wf, moduleLoader.mainModules.goVersion(moduleLoader)) {
+			modload.writeWorkFile(gowork, wf)
+		}
+	}
+}
+
+fn updateTools(ld *modload.Loader, ctx context.Context, r *Resolver, queries []*Query, opts *modload.WriteOpts) {
+	val pkgOpts = modload.PackageOpts(
+		vendorModulesInGOROOTSrc: true,
+		loadTests:                *getT,
+		resolveMissingImports:    false,
+		allowErrors:              true,
+		silenceNoGoErrors:        true,
+	)
+	var patterns = []string([])
+	for q in queries {
+		if search.isMetaPackage(q.pattern) || q.pattern == "toolchain" {
+			base.fatalf("go: go get -tool does not work with \"%s\".", q.pattern)
+		}
+		patterns = append(patterns, q.pattern)
+	}
+
+	val matches, _ = modload.loadPackages(ld, ctx, pkgOpts, patterns...)
+	for i, m in matches {
+		if queries[i].version == "none" {
+			opts.dropTools = append(opts.dropTools, m.pkgs...)
+		} else {
+			opts.addTools = append(opts.addTools, m.pkgs...)
+		}
+	}
+
+	val mg, err = modload.loadModGraph(ld, ctx, "")
+	if err != nil {
+		toolchain.switchOrFatal(ld, ctx, err)
+	}
+	r.buildList = mg.buildList()
+	r.buildListVersion = make(map<string, string>, len(r.buildList))
+	for m in r.buildList {
+		r.buildListVersion[m.path] = m.version
+	}
+}
+
+// parseArgs parses command-line arguments and reports errors.
+//
+// The command-line arguments are of the form path@version or simply path, with
+// implicit @upgrade. path@none is "downgrade away".
+fn parseArgs(ld *modload.Loader, ctx context.Context, rawArgs []string) (dropToolchain bool, queries []*Query) {
+	defer base.exitIfErrors()
+
+	for arg in search.cleanPatterns(rawArgs) {
+		val q, err = newQuery(ld, arg)
+		if err != nil {
+			base.error(err)
+			continue
+		}
+
+		if q.version == "none" {
+			switch q.pattern {
+			case "go":
+				base.errorf("go: cannot use go@none")
+				continue
+			case "toolchain":
+				dropToolchain = true
+				continue
+			}
+		}
+
+		// If there were no arguments, CleanPatterns returns ".". Set the raw
+		// string back to "" for better errors.
+		if len(rawArgs) == 0 {
+			q.raw = ""
+		}
+
+		// Guard against 'go get x.go', a common mistake.
+		// Note that package and module paths may end with '.go', so only print an error
+		// if the argument has no version and either has no slash or refers to an existing file.
+		if gloss.isSourceFile(q.raw) && q.rawVersion == "" {
+			if !strings.contains(q.raw, "/") {
+				base.errorf("go: %s: arguments must be package or module paths", q.raw)
+				continue
+			}
+			if val fi, err = os.stat(q.raw); err == nil && !fi.isDir() {
+				base.errorf("go: %s exists as a file, but 'go get' requires package arguments", q.raw)
+				continue
+			}
+		}
+
+		queries = append(queries, q)
+	}
+
+	return dropToolchain, queries
+}
+
+struct Resolver {
+	localQueries      []*Query // queries for absolute or relative paths
+	pathQueries       []*Query // package path literal queries in original order
+	wildcardQueries   []*Query // path wildcard queries in original order
+	patternAllQueries []*Query // queries with the pattern "all"
+	workQueries       []*Query // queries with the pattern "work"
+	toolQueries       []*Query // queries with the pattern "tool"
+
+	// Indexed "none" queries. These are also included in the slices above;
+	// they are indexed here to speed up noneForPath.
+	nonesByPath   map<string, *Query> // path-literal "@none" queries indexed by path
+	wildcardNones []*Query          // wildcard "@none" queries
+
+	// resolvedVersion maps each module path to the version of that module that
+	// must be selected in the final build list, along with the first query
+	// that resolved the module to that version (the “reason”).
+	resolvedVersion map<string, VersionReason>
+
+	buildList        []module.Version
+	buildListVersion map<string, string> // index of buildList (module path → version)
+
+	initialVersion map<string, string> // index of the initial build list at the start of 'go get'
+
+	missing []PathSet // candidates for missing transitive dependencies
+
+	work *par.Queue
+
+	matchInModuleCache par.ErrCache<MatchInModuleKey, []string>
+
+	// workspace is used to check whether, in workspace mode, any of the workspace
+	// modules would contain a package.
+	workspace *Workspace
+
+	// initialSelected returns the version of the module with the given path that
+	// was selected at the start of this 'go get' invocation.
+	mut fn initialSelected(mPath string) (version string) {
+		val v, ok = self.initialVersion[mPath]
+		if !ok {
+			return "none"
+		}
+		return v
+	}
+
+	// selected returns the version of the module with the given path that is
+	// selected in the resolver's current build list.
+	mut fn selected(mPath string) (version string) {
+		val v, ok = self.buildListVersion[mPath]
+		if !ok {
+			return "none"
+		}
+		return v
+	}
+
+	// noneForPath returns a "none" query matching the given module path,
+	// or found == false if no such query exists.
+	mut fn noneForPath(mPath string) (nq *Query, found bool) {
+		if nq = self.nonesByPath[mPath]; nq != nil {
+			return nq, true
+		}
+		for nq in self.wildcardNones {
+			if nq.matchesPath(mPath) {
+				return nq, true
+			}
+		}
+		return nil, false
+	}
+
+	// queryModule wraps modload.Query, substituting r.checkAllowedOr to decide
+	// allowed versions.
+	mut fn queryModule(ld *modload.Loader, ctx context.Context, mPath, query string, selected fn(string) string) (module.Version, error) {
+		val current = self.initialSelected(mPath)
+		val rev, err = modload.query(ld, ctx, mPath, query, current, self.checkAllowedOr(ld, query, selected))
+		if err != nil {
+			return module.Version(), err
+		}
+		return module.Version(path: mPath, version: rev.version), nil
+	}
+
+	// queryPackages wraps modload.QueryPackage, substituting r.checkAllowedOr to
+	// decide allowed versions.
+	mut fn queryPackages(ld *modload.Loader, ctx context.Context, pattern, query string, selected fn(string) string) (pkgMods []module.Version, err error) {
+		var results []modload.QueryResult
+		results, err = modload.queryPackages(ld, ctx, pattern, query, selected, self.checkAllowedOr(ld, query, selected))
+		if len(results) > 0 {
+			pkgMods = make([]module.Version, 0, len(results))
+			for qr in results {
+				pkgMods = append(pkgMods, qr.mod)
+			}
+		}
+		return pkgMods, err
+	}
+
+	// queryPattern wraps modload.QueryPattern, substituting r.checkAllowedOr to
+	// decide allowed versions.
+	mut fn queryPattern(ld *modload.Loader, ctx context.Context, pattern, query string, selected fn(string) string) (pkgMods []module.Version, mod module.Version, err error) {
+		var results []modload.QueryResult
+		var modOnly *modload.QueryResult
+		results, modOnly, err = modload.queryPattern(ld, ctx, pattern, query, selected, self.checkAllowedOr(ld, query, selected))
+		if len(results) > 0 {
+			pkgMods = make([]module.Version, 0, len(results))
+			for qr in results {
+				pkgMods = append(pkgMods, qr.mod)
+			}
+		}
+		if modOnly != nil {
+			mod = modOnly.mod
+		}
+		return pkgMods, mod, err
+	}
+
+	// checkAllowedOr is like modload.CheckAllowed, but it always allows the requested
+	// and current versions (even if they are retracted or otherwise excluded).
+	mut fn checkAllowedOr(s *modload.Loader, requested string, selected fn(string) string) modload.AllowedFunc {
+		return fn(ctx context.Context, m module.Version) error {
+			if m.version == requested {
+				return s.checkExclusions(ctx, m)
+			}
+			if (requested == "upgrade" || requested == "patch") && m.version == selected(m.path) {
+				return nil
+			}
+			return s.checkAllowed(ctx, m)
+		}
+	}
+
+	// matchInModule is a caching wrapper around modload.MatchInModule.
+	mut fn matchInModule(ld *modload.Loader, ctx context.Context, pattern string, m module.Version) (packages []string, err error) {
+		return self.matchInModuleCache.do(MatchInModuleKey(pattern, m), fn() ([]string, error) {
+			val match = modload.matchInModule(ld, ctx, pattern, m, imports.anyTags())
+			if len(match.errs) > 0 {
+				return match.pkgs, match.errs[0]
+			}
+			return match.pkgs, nil
+		})
+	}
+
+	// queryNone adds a candidate set to q for each module matching q.pattern.
+	// Each candidate set has only one possible module version: the matched
+	// module at version "none".
+	//
+	// We interpret arguments to 'go get' as packages first, and fall back to
+	// modules second. However, no module exists at version "none", and therefore no
+	// package exists at that version either: we know that the argument cannot match
+	// any packages, and thus it must match modules instead.
+	mut fn queryNone(ld *modload.Loader, ctx context.Context, q *Query) {
+		if search.isMetaPackage(q.pattern) {
+			panic(fmt.sprintf("internal error: queryNone called with pattern %q", q.pattern))
+		}
+
+		if !q.isWildcard() {
+			q.pathOnce(q.pattern, fn() PathSet {
+				val hasModRoot = ld.hasModRoot()
+				if hasModRoot && ld.mainModules.contains(q.pattern) {
+					val v = module.Version(path: q.pattern)
+					// The user has explicitly requested to downgrade their own module to
+					// version "none". This is not an entirely unreasonable request: it
+					// could plausibly mean “downgrade away everything that depends on any
+					// explicit version of the main module”, or “downgrade away the
+					// package with the same path as the main module, found in a module
+					// with a prefix of the main module's path”.
+					//
+					// However, neither of those behaviors would be consistent with the
+					// plain meaning of the query. To try to reduce confusion, reject the
+					// query explicitly.
+					return errSet(&modload.QueryMatchesMainModulesError(
+						mainModules:     []module.Version([v]),
+						pattern:         q.pattern,
+						query:           q.version,
+						patternIsModule: ld.mainModules.contains(q.pattern),
+					))
+				}
+
+				return PathSet(mod: module.Version(path: q.pattern, version: "none"))
+			})
+		}
+
+		for curM in self.buildList {
+			if !q.matchesPath(curM.path) {
+				continue
+			}
+			q.pathOnce(curM.path, fn() PathSet {
+				if ld.hasModRoot() && curM.version == "" && ld.mainModules.contains(curM.path) {
+					return errSet(&modload.QueryMatchesMainModulesError(
+						mainModules:     []module.Version([curM]),
+						pattern:         q.pattern,
+						query:           q.version,
+						patternIsModule: ld.mainModules.contains(q.pattern),
+					))
+				}
+				return PathSet(mod: module.Version(path: curM.path, version: "none"))
+			})
+		}
+	}
+
+	mut fn performLocalQueries(ld *modload.Loader, ctx context.Context) {
+		for q in self.localQueries {
+			q.pathOnce(q.pattern, fn() PathSet {
+				var absDetail = ""
+				if !filepath.isAbs(q.pattern) {
+					if val absPath, err = filepath.abs(q.pattern); err == nil {
+						absDetail = fmt.sprintf(" (%s)", absPath)
+					}
+				}
+
+				// Absolute paths like C:\foo and relative paths like ../foo... are
+				// restricted to matching packages in the main module.
+				val pkgPattern, mainModule = ld.mainModules.dirImportPath(ld, ctx, q.pattern)
+				if pkgPattern == "." {
+					ld.mustHaveModRoot()
+					val versions = ld.mainModules.versions()
+					var modRoots = make([]string, 0, len(versions))
+					for m in versions {
+						modRoots = append(modRoots, ld.mainModules.modRoot(m))
+					}
+					var plural string
+					if len(modRoots) != 1 {
+						plural = "s"
+					}
+					return errSet(fmt.errorf("%s%s is not within module%s rooted at %s", q.pattern, absDetail, plural, strings.join(modRoots, ", ")))
+				}
+
+				val match = modload.matchInModule(ld, ctx, pkgPattern, mainModule, imports.anyTags())
+				if len(match.errs) > 0 {
+					return PathSet(err: match.errs[0])
+				}
+
+				if len(match.pkgs) == 0 {
+					if q.raw == "" || q.raw == "." {
+						return errSet(fmt.errorf("no package to get in current directory"))
+					}
+					if !q.isWildcard() {
+						ld.mustHaveModRoot()
+						return errSet(fmt.errorf("%s%s is not a package in module rooted at %s", q.pattern, absDetail, ld.mainModules.modRoot(mainModule)))
+					}
+					search.warnUnmatched([]*search.Match([match]))
+					return PathSet()
+				}
+
+				return PathSet(pkgMods: []module.Version([mainModule]))
+			})
+		}
+	}
+
+	// performWildcardQueries populates the candidates for each query whose pattern
+	// is a wildcard.
+	//
+	// The candidates for a given module path matching (or containing a package
+	// matching) a wildcard query depend only on the initial build list, but the set
+	// of modules may be expanded by other queries, so wildcard queries need to be
+	// re-evaluated whenever a potentially-matching module path is added to the
+	// build list.
+	mut fn performWildcardQueries(ld *modload.Loader, ctx context.Context) {
+		for q in self.wildcardQueries {
+			val q = q
+			self.work.add(fn() {
+				if q.version == "none" {
+					self.queryNone(ld, ctx, q)
+				} else {
+					self.queryWildcard(ld, ctx, q)
+				}
+			})
+		}
+		<-self.work.idle()
+	}
+
+	// queryWildcard adds a candidate set to q for each module for which:
+	//   - some version of the module is already in the build list, and
+	//   - that module exists at some version matching q.version, and
+	//   - either the module path itself matches q.pattern, or some package within
+	//     the module at q.version matches q.pattern.
+	mut fn queryWildcard(ld *modload.Loader, ctx context.Context, q *Query) {
+		// For wildcard patterns, modload.QueryPattern only identifies modules
+		// matching the prefix of the path before the wildcard. However, the build
+		// list may already contain other modules with matching packages, and we
+		// should consider those modules to satisfy the query too.
+		// We want to match any packages in existing dependencies, but we only want to
+		// resolve new dependencies if nothing else turns up.
+		for curM in self.buildList {
+			if !q.canMatchInModule(curM.path) {
+				continue
+			}
+			q.pathOnce(curM.path, fn() PathSet {
+				if val _, hit = self.noneForPath(curM.path); hit {
+					// This module is being removed, so it will no longer be in the build list
+					// (and thus will no longer match the pattern).
+					return PathSet()
+				}
+
+				if ld.mainModules.contains(curM.path) && !versionOkForMainModule(q.version) {
+					if q.matchesPath(curM.path) {
+						return errSet(&modload.QueryMatchesMainModulesError(
+							mainModules:     []module.Version([curM]),
+							pattern:         q.pattern,
+							query:           q.version,
+							patternIsModule: ld.mainModules.contains(q.pattern),
+						))
+					}
+
+					val packages, err = self.matchInModule(ld, ctx, q.pattern, curM)
+					if err != nil {
+						return errSet(err)
+					}
+					if len(packages) > 0 {
+						return errSet(&modload.QueryMatchesPackagesInMainModuleError(
+							pattern:  q.pattern,
+							query:    q.version,
+							packages: packages,
+						))
+					}
+
+					return self.tryWildcard(ld, ctx, q, curM)
+				}
+
+				val m, err = self.queryModule(ld, ctx, curM.path, q.version, self.initialSelected)
+				if err != nil {
+					if !isNoSuchModuleVersion(err) {
+						// We can't tell whether a matching version exists.
+						return errSet(err)
+					}
+					// There is no version of curM.Path matching the query.
+
+					// We haven't checked whether curM contains any matching packages at its
+					// currently-selected version, or whether curM.Path itself matches q. If
+					// either of those conditions holds, *and* no other query changes the
+					// selected version of curM, then we will fail in checkWildcardVersions.
+					// (This could be an error, but it's too soon to tell.)
+					//
+					// However, even then the transitive requirements of some other query
+					// may downgrade this module out of the build list entirely, in which
+					// case the pattern will no longer include it and it won't be an error.
+					//
+					// Either way, punt on the query rather than erroring out just yet.
+					return PathSet()
+				}
+
+				return self.tryWildcard(ld, ctx, q, m)
+			})
+		}
+
+		// Even if no modules matched, we shouldn't query for a new module to provide
+		// the pattern yet: some other query may yet induce a new requirement that
+		// will match the wildcard. Instead, we'll check in findMissingWildcards.
+	}
+
+	// tryWildcard returns a pathSet for module m matching query q.
+	// If m does not actually match q, tryWildcard returns an empty pathSet.
+	mut fn tryWildcard(ld *modload.Loader, ctx context.Context, q *Query, m module.Version) PathSet {
+		val mMatches = q.matchesPath(m.path)
+		val packages, err = self.matchInModule(ld, ctx, q.pattern, m)
+		if err != nil {
+			return errSet(err)
+		}
+		if len(packages) > 0 {
+			return PathSet(pkgMods: []module.Version([m]))
+		}
+		if mMatches {
+			return PathSet(mod: m)
+		}
+		return PathSet()
+	}
+
+	// findMissingWildcards adds a candidate set for each query in r.wildcardQueries
+	// that has not yet resolved to any version containing packages.
+	mut fn findMissingWildcards(ld *modload.Loader, ctx context.Context) {
+		for q in self.wildcardQueries {
+			if q.version == "none" || q.matchesPackages {
+				continue // q is not “missing”
+			}
+			self.work.add(fn() {
+				q.pathOnce(q.pattern, fn() PathSet {
+					val pkgMods, mod, err = self.queryPattern(ld, ctx, q.pattern, q.version, self.initialSelected)
+					if err != nil {
+						if isNoSuchPackageVersion(err) && len(q.resolved) > 0 {
+							// q already resolved one or more modules but matches no packages.
+							// That's ok: this pattern is just a module pattern, and we don't
+							// need to add any more modules to satisfy it.
+							return PathSet()
+						}
+						return errSet(err)
+					}
+
+					return PathSet(pkgMods: pkgMods, mod: mod)
+				})
+			})
+		}
+		<-self.work.idle()
+	}
+
+	// checkWildcardVersions reports an error if any module in the build list has a
+	// path (or contains a package) matching a query with a wildcard pattern, but
+	// has a selected version that does *not* match the query.
+	mut fn checkWildcardVersions(ld *modload.Loader, ctx context.Context) {
+		defer base.exitIfErrors()
+
+		for q in self.wildcardQueries {
+			for curM in self.buildList {
+				if !q.canMatchInModule(curM.path) {
+					continue
+				}
+				if !q.matchesPath(curM.path) {
+					val packages, err = self.matchInModule(ld, ctx, q.pattern, curM)
+					if len(packages) == 0 {
+						if err != nil {
+							reportError(q, err)
+						}
+						continue // curM is not relevant to q.
+					}
+				}
+
+				val rev, err = self.queryModule(ld, ctx, curM.path, q.version, self.initialSelected)
+				if err != nil {
+					reportError(q, err)
+					continue
+				}
+				if rev.version == curM.version {
+					continue // curM already matches q.
+				}
+
+				if !q.matchesPath(curM.path) {
+					val m = module.Version(path: curM.path, version: rev.version)
+					val packages, err = self.matchInModule(ld, ctx, q.pattern, m)
+					if err != nil {
+						reportError(q, err)
+						continue
+					}
+					if len(packages) == 0 {
+						// curM at its original version contains a path matching q.pattern,
+						// but at rev.Version it does not, so (somewhat paradoxically) if
+						// we changed the version of curM it would no longer match the query.
+						var version any = m
+						if rev.version != q.version {
+							version = fmt.sprintf("%s@%s (%s)", m.path, q.version, m.version)
+						}
+						reportError(q, fmt.errorf("%v matches packages in %v but not %v: specify a different version for module %s", q, curM, version, m.path))
+						continue
+					}
+				}
+
+				// Since queryModule succeeded and either curM or one of the packages it
+				// contains matches q.pattern, we should have either selected the version
+				// of curM matching q, or reported a conflict error (and exited).
+				// If we're still here and the version doesn't match,
+				// something has gone very wrong.
+				reportError(q, fmt.errorf("internal error: selected %v instead of %v", curM, rev.version))
+			}
+		}
+	}
+
+	// performPathQueries populates the candidates for each query whose pattern is
+	// a path literal.
+	//
+	// The candidate packages and modules for path literals depend only on the
+	// initial build list, not the current build list, so we only need to query path
+	// literals once.
+	mut fn performPathQueries(ld *modload.Loader, ctx context.Context) {
+		for q in self.pathQueries {
+			val q = q
+			self.work.add(fn() {
+				if q.version == "none" {
+					self.queryNone(ld, ctx, q)
+				} else {
+					self.queryPath(ld, ctx, q)
+				}
+			})
+		}
+		<-self.work.idle()
+	}
+
+	// queryPath adds a candidate set to q for the package with path q.pattern.
+	// The candidate set consists of all modules that could provide q.pattern
+	// and have a version matching q, plus (if it exists) the module whose path
+	// is itself q.pattern (at a matching version).
+	mut fn queryPath(ld *modload.Loader, ctx context.Context, q *Query) {
+		q.pathOnce(q.pattern, fn() PathSet {
+			if search.isMetaPackage(q.pattern) || q.isWildcard() {
+				panic(fmt.sprintf("internal error: queryPath called with pattern %q", q.pattern))
+			}
+			if q.version == "none" {
+				panic(`internal error: queryPath called with version "none"`)
+			}
+
+			if search.isStandardImportPath(q.pattern) {
+				val stdOnly = module.Version()
+				val packages, _ = self.matchInModule(ld, ctx, q.pattern, stdOnly)
+				if len(packages) > 0 {
+					if q.rawVersion != "" {
+						return errSet(fmt.errorf("can't request explicit version %q of standard library package %s", q.version, q.pattern))
+					}
+
+					q.matchesPackages = true
+					return PathSet() // No module needed for standard library.
+				}
+			}
+
+			val pkgMods, mod, err = self.queryPattern(ld, ctx, q.pattern, q.version, self.initialSelected)
+			if err != nil {
+				return errSet(err)
+			}
+			return PathSet(pkgMods: pkgMods, mod: mod)
+		})
+	}
+
+	// performToolQueries populates the candidates for each query whose
+	// pattern is "tool".
+	mut fn performToolQueries(ld *modload.Loader, ctx context.Context) {
+		for q in self.toolQueries {
+			for tool in ld.mainModules.tools() {
+				q.pathOnce(tool, fn() PathSet {
+					val pkgMods, err = self.queryPackages(ld, ctx, tool, q.version, self.initialSelected)
+					return PathSet(pkgMods: pkgMods, err: err)
+				})
+			}
+		}
+	}
+
+	// performWorkQueries populates the candidates for each query whose pattern is "work".
+	// The candidate module to resolve the work pattern is exactly the single main module.
+	mut fn performWorkQueries(ld *modload.Loader, ctx context.Context) {
+		for q in self.workQueries {
+			q.pathOnce(q.pattern, fn() PathSet {
+				// TODO(matloob): Maybe export MainModules.mustGetSingleMainModule and call that.
+				// There are a few other places outside the modload package where we expect
+				// a single main module.
+				if len(ld.mainModules.versions()) != 1 {
+					panic("internal error: number of main modules is not exactly one in resolution phase of go get")
+				}
+				val mainModule = ld.mainModules.versions()[0]
+
+				// We know what the result is going to be, assuming the main module is not
+				// empty, (it's the main module itself) but first check to see that there
+				// are packages in the main module, so that if there aren't any, we can
+				// return the expected warning that the pattern matched no packages.
+				val match = modload.matchInModule(ld, ctx, q.pattern, mainModule, imports.anyTags())
+				if len(match.errs) > 0 {
+					return PathSet(err: match.errs[0])
+				}
+				if len(match.pkgs) == 0 {
+					search.warnUnmatched([]*search.Match([match]))
+					return PathSet() // There are no packages in the main module, so the main module isn't needed to resolve them.
+				}
+
+				return PathSet(pkgMods: []module.Version([mainModule]))
+			})
+		}
+	}
+
+	// performPatternAllQueries populates the candidates for each query whose
+	// pattern is "all".
+	//
+	// The candidate modules for a given package in "all" depend only on the initial
+	// build list, but we cannot follow the dependencies of a given package until we
+	// know which candidate is selected — and that selection may depend on the
+	// results of other queries. We need to re-evaluate the "all" queries whenever
+	// the module for one or more packages in "all" are resolved.
+	mut fn performPatternAllQueries(ld *modload.Loader, ctx context.Context) {
+		if len(self.patternAllQueries) == 0 {
+			return
+		}
+
+		val findPackage = fn(ctx context.Context, path string, m module.Version) (versionOk bool) {
+			versionOk = true
+			for q in self.patternAllQueries {
+				q.pathOnce(path, fn() PathSet {
+					val pkgMods, err = self.queryPackages(ld, ctx, path, q.version, self.initialSelected)
+					if len(pkgMods) != 1 || pkgMods[0] != m {
+						// There are candidates other than m for the given path, so we can't
+						// be certain that m will actually be the module selected to provide
+						// the package. Don't load its dependencies just yet, because they
+						// might no longer be dependencies after we resolve the correct
+						// version.
+						versionOk = false
+					}
+					return PathSet(pkgMods: pkgMods, err: err)
+				})
+			}
+			return versionOk
+		}
+
+		self.loadPackages(ld, ctx, []string(["all"]), findPackage)
+
+		// Since we built up the candidate lists concurrently, they may be in a
+		// nondeterministic order. We want 'go get' to be fully deterministic,
+		// including in which errors it chooses to report, so sort the candidates
+		// into a deterministic-but-arbitrary order.
+		for q in self.patternAllQueries {
+			sort.slice(q.candidates, fn(i, j int) bool {
+				return q.candidates[i].path < q.candidates[j].path
+			})
+		}
+	}
+
+	// findAndUpgradeImports returns a pathSet for each package that is not yet
+	// in the build list but is transitively imported by the packages matching the
+	// given queries (which must already have been resolved).
+	//
+	// If the getU flag ("-u") is set, findAndUpgradeImports also returns a
+	// pathSet for each module that is not constrained by any other
+	// command-line argument and has an available matching upgrade.
+	mut fn findAndUpgradeImports(ld *modload.Loader, ctx context.Context, queries []*Query) (upgrades []PathSet) {
+		var patterns = make([]string, 0, len(queries))
+		for q in queries {
+			if q.matchesPackages {
+				patterns = append(patterns, q.pattern)
+			}
+		}
+		if len(patterns) == 0 {
+			return nil
+		}
+
+		// mu guards concurrent writes to upgrades, which will be sorted
+		// (to restore determinism) after loading.
+		var mu sync.Mutex
+
+		val findPackage = fn(ctx context.Context, path string, m module.Version) (versionOk bool) {
+			var version = "latest"
+			if m.path != "" {
+				if getU.version == "" {
+					// The user did not request that we upgrade transitive dependencies.
+					return true
+				}
+				if val _, ok = self.resolvedVersion[m.path]; ok {
+					// We cannot upgrade m implicitly because its version is determined by
+					// an explicit pattern argument.
+					return true
+				}
+				version = getU.version
+			}
+
+			// Unlike other queries, the "-u" flag upgrades relative to the build list
+			// after applying changes so far, not the initial build list.
+			// This is for two reasons:
+			//
+			// 	- The "-u" flag intentionally applies to transitive dependencies,
+			// 	  which may not be known or even resolved in advance of applying
+			// 	  other version changes.
+			//
+			// 	- The "-u" flag, unlike other arguments, does not cause version
+			// 	  conflicts with other queries. (The other query always wins.)
+
+			val pkgMods, err = self.queryPackages(ld, ctx, path, version, self.selected)
+			for u in pkgMods {
+				if u == m {
+					// The selected package version is already upgraded appropriately; there
+					// is no need to change it.
+					return true
+				}
+			}
+
+			if err != nil {
+				if isNoSuchPackageVersion(err) || (m.path == "" && module.checkPath(path) != nil) {
+					// We can't find the package because it doesn't — or can't — even exist
+					// in any module at the latest version. (Note that invalid module paths
+					// could in general exist due to replacements, so we at least need to
+					// run the query to check those.)
+					//
+					// There is no version change we can make to fix the package, so leave
+					// it unresolved. Either some other query (perhaps a wildcard matching a
+					// newly-added dependency for some other missing package) will fill in
+					// the gaps, or we will report an error (with a better import stack) in
+					// the final LoadPackages call.
+					return true
+				}
+			}
+
+			mu.lock()
+			upgrades = append(upgrades, PathSet(path: path, pkgMods: pkgMods, err: err))
+			mu.unlock()
+			return false
+		}
+
+		self.loadPackages(ld, ctx, patterns, findPackage)
+
+		// Since we built up the candidate lists concurrently, they may be in a
+		// nondeterministic order. We want 'go get' to be fully deterministic,
+		// including in which errors it chooses to report, so sort the candidates
+		// into a deterministic-but-arbitrary order.
+		sort.slice(upgrades, fn(i, j int) bool {
+			return upgrades[i].path < upgrades[j].path
+		})
+		return upgrades
+	}
+
+	// loadPackages loads the packages matching the given patterns, invoking the
+	// findPackage function for each package that may require a change to the
+	// build list.
+	//
+	// loadPackages invokes the findPackage function for each package loaded from a
+	// module outside the main module. If the module or version that supplies that
+	// package needs to be changed due to a query, findPackage may return false
+	// and the imports of that package will not be loaded.
+	//
+	// loadPackages also invokes the findPackage function for each imported package
+	// that is neither present in the standard library nor in any module in the
+	// build list.
+	mut fn loadPackages(ld *modload.Loader, ctx context.Context, patterns []string, findPackage fn(ctx context.Context, path string, m module.Version) (versionOk bool)) {
+		val opts = modload.PackageOpts(
+			tags:                     imports.anyTags(),
+			vendorModulesInGOROOTSrc: true,
+			loadTests:                *getT,
+			assumeRootsImported:      true, // After 'go get foo', imports of foo should build.
+			silencePackageErrors:     true, // May be fixed by subsequent upgrades or downgrades.
+			switcher:                 toolchain.newSwitcher(ld),
+		)
+
+		opts.allowPackage = fn(ctx context.Context, path string, m module.Version) error {
+			if m.path == "" || m.version == "" {
+				// Packages in the standard library and main modules are already at their
+				// latest (and only) available versions.
+				return nil
+			}
+			if val ok = findPackage(ctx, path, m); !ok {
+				return errVersionChange
+			}
+			return nil
+		}
+
+		val _, pkgs = modload.loadPackages(ld, ctx, opts, patterns...)
+		for pkgPath in pkgs {
+			val parentPath = ""
+			val parentIsStd = false
+			val _, _, err = modload.lookup(ld, parentPath, parentIsStd, pkgPath)
+			if err == nil {
+				continue
+			}
+			if errors.Is(err, errVersionChange) {
+				// We already added candidates during loading.
+				continue
+			}
+			if self.workspace != nil && self.workspace.hasPackage(pkgPath) {
+				// Don't try to resolve imports that are in the resolver's associated workspace. (#73654)
+				continue
+			}
+
+			if val _, ok = errorsAsType<*modload.ImportMissingError>(err); !ok {
+				if val _, ok = errorsAsType<*modload.AmbiguousImportError>(err); !ok {
+					// The package, which is a dependency of something we care about, has some
+					// problem that we can't resolve with a version change.
+					// Leave the error for the final LoadPackages call.
+					continue
+				}
+			}
+
+			val path = pkgPath
+			self.work.add(fn() {
+				findPackage(ctx, path, module.Version())
+			})
+		}
+		<-self.work.idle()
+	}
+
+	// resolveQueries resolves candidate sets that are attached to the given
+	// queries and/or needed to provide the given missing-package dependencies.
+	//
+	// resolveQueries starts by resolving one module version from each
+	// unambiguous pathSet attached to the given queries.
+	//
+	// If no unambiguous query results in a change to the build list,
+	// resolveQueries revisits the ambiguous query candidates and resolves them
+	// arbitrarily in order to guarantee forward progress.
+	//
+	// If all pathSets are resolved without any changes to the build list,
+	// resolveQueries returns with changed=false.
+	mut fn resolveQueries(ld *modload.Loader, ctx context.Context, queries []*Query) (changed bool) {
+		defer base.exitIfErrors()
+
+		// Note: this is O(N²) with the number of pathSets in the worst case.
+		//
+		// We could perhaps get it down to O(N) if we were to index the pathSets
+		// by module path, so that we only revisit a given pathSet when the
+		// version of some module in its containingPackage list has been determined.
+		//
+		// However, N tends to be small, and most candidate sets will include only one
+		// candidate module (so they will be resolved in the first iteration), so for
+		// now we'll stick to the simple O(N²) approach.
+
+		var resolved = 0
+		for {
+			val prevResolved = resolved
+
+			// If we found modules that were too new, find the max of the required versions
+			// and then try to switch to a newer toolchain.
+			val sw = toolchain.newSwitcher(ld)
+			for q in queries {
+				for cs in q.candidates {
+					sw.error(cs.err)
+				}
+			}
+			// Only switch if we need a newer toolchain.
+			// Otherwise leave the cs.err for reporting later.
+			if sw.needSwitch() {
+				sw.Switch(ctx)
+				// If NeedSwitch is true and Switch returns, Switch has failed to locate a newer toolchain.
+				// It printed the errors along with one more about not finding a good toolchain.
+				base.exit()
+			}
+
+			for q in queries {
+				var unresolved = q.candidates[:0]
+
+				for cs in q.candidates {
+					if cs.err != nil {
+						reportError(q, cs.err)
+						resolved++
+						continue
+					}
+
+					var filtered, isPackage, m, unique = self.disambiguate(ld, cs)
+					if !unique {
+						unresolved = append(unresolved, filtered)
+						continue
+					}
+
+					if m.path == "" {
+						// The query is not viable. Choose an arbitrary candidate from
+						// before filtering and “resolve” it to report a conflict.
+						isPackage, m = self.chooseArbitrarily(cs)
+					}
+					if isPackage {
+						q.matchesPackages = true
+					}
+					self.resolve(ld, q, m)
+					resolved++
+				}
+
+				q.candidates = unresolved
+			}
+
+			base.exitIfErrors()
+			if resolved == prevResolved {
+				break // No unambiguous candidate remains.
+			}
+		}
+
+		if resolved > 0 {
+			if changed = self.updateBuildList(ld, ctx, nil); changed {
+				// The build list has changed, so disregard any remaining ambiguous queries:
+				// they might now be determined by requirements in the build list, which we
+				// would prefer to use instead of arbitrary versions.
+				return true
+			}
+		}
+
+		// The build list will be the same on the next iteration as it was on this
+		// iteration, so any ambiguous queries will remain so. In order to make
+		// progress, resolve them arbitrarily but deterministically.
+		//
+		// If that results in conflicting versions, the user can re-run 'go get'
+		// with additional explicit versions for the conflicting packages or
+		// modules.
+		var resolvedArbitrarily = 0
+		for q in queries {
+			for cs in q.candidates {
+				val isPackage, m = self.chooseArbitrarily(cs)
+				if isPackage {
+					q.matchesPackages = true
+				}
+				self.resolve(ld, q, m)
+				resolvedArbitrarily++
+			}
+		}
+		if resolvedArbitrarily > 0 {
+			changed = self.updateBuildList(ld, ctx, nil)
+		}
+		return changed
+	}
+
+	// applyUpgrades disambiguates candidate sets that are needed to upgrade (or
+	// provide) transitive dependencies imported by previously-resolved packages.
+	//
+	// applyUpgrades modifies the build list by adding one module version from each
+	// pathSet in upgrades, then downgrading (or further upgrading) those modules as
+	// needed to maintain any already-resolved versions of other modules.
+	// applyUpgrades does not mark the new versions as resolved, so they can still
+	// be further modified by other queries (such as wildcards).
+	//
+	// If all pathSets are resolved without any changes to the build list,
+	// applyUpgrades returns with changed=false.
+	mut fn applyUpgrades(ld *modload.Loader, ctx context.Context, upgrades []PathSet) (changed bool) {
+		defer base.exitIfErrors()
+		val sw = toolchain.newSwitcher(ld)
+
+		// Arbitrarily add a "latest" version that provides each missing package, but
+		// do not mark the version as resolved: we still want to allow the explicit
+		// queries to modify the resulting versions.
+		var tentative []module.Version
+		for cs in upgrades {
+			if cs.err != nil {
+				sw.error(cs.err)
+				continue
+			}
+
+			var filtered, _, m, unique = self.disambiguate(ld, cs)
+			if !unique {
+				_, m = self.chooseArbitrarily(filtered)
+			}
+			if m.path == "" {
+				// There is no viable candidate for the missing package.
+				// Leave it unresolved.
+				continue
+			}
+			tentative = append(tentative, m)
+		}
+		// Switch if necessary. Otherwise, report the errors from sw.Error above.
+		sw.Switch(ctx)
+		base.exitIfErrors()
+
+		changed = self.updateBuildList(ld, ctx, tentative)
+		return changed
+	}
+
+	// disambiguate eliminates candidates from cs that conflict with other module
+	// versions that have already been resolved. If there is only one (unique)
+	// remaining candidate, disambiguate returns that candidate, along with
+	// an indication of whether that result interprets cs.path as a package
+	//
+	// Note: we're only doing very simple disambiguation here. The goal is to
+	// reproduce the user's intent, not to find a solution that a human couldn't.
+	// In the vast majority of cases, we expect only one module per pathSet,
+	// but we want to give some minimal additional tools so that users can add an
+	// extra argument or two on the command line to resolve simple ambiguities.
+	mut fn disambiguate(s *modload.Loader, cs PathSet) (filtered PathSet, isPackage bool, m module.Version, unique bool) {
+		if len(cs.pkgMods) == 0 && cs.mod.path == "" {
+			panic("internal error: resolveIfUnambiguous called with empty pathSet")
+		}
+
+		for m in cs.pkgMods {
+			if val _, ok = self.noneForPath(m.path); ok {
+				// A query with version "none" forces the candidate module to version
+				// "none", so we cannot use any other version for that module.
+				continue
+			}
+
+			if s.mainModules.contains(m.path) {
+				if m.version == "" {
+					return PathSet(), true, m, true
+				}
+				// A main module can only be set to its own version.
+				continue
+			}
+
+			val vr, ok = self.resolvedVersion[m.path]
+			if !ok {
+				// m is a viable answer to the query, but other answers may also
+				// still be viable.
+				filtered.pkgMods = append(filtered.pkgMods, m)
+				continue
+			}
+
+			if vr.version != m.version {
+				// Some query forces the candidate module to a version other than this
+				// one.
+				//
+				// The command could be something like
+				//
+				// 	go get example.com/foo/bar@none example.com/foo/bar/baz@latest
+				//
+				// in which case we *cannot* resolve the package from
+				// example.com/foo/bar (because it is constrained to version
+				// "none") and must fall through to module example.com/foo@latest.
+				continue
+			}
+
+			// Some query forces the candidate module *to* the candidate version.
+			// As a result, this candidate is the only viable choice to provide
+			// its package(s): any other choice would result in an ambiguous import
+			// for this path.
+			//
+			// For example, consider the command
+			//
+			// 	go get example.com/foo@latest example.com/foo/bar/baz@latest
+			//
+			// If modules example.com/foo and example.com/foo/bar both provide
+			// package example.com/foo/bar/baz, then we *must* resolve the package
+			// from example.com/foo: if we instead resolved it from
+			// example.com/foo/bar, we would have two copies of the package.
+			return PathSet(), true, m, true
+		}
+
+		if cs.mod.path != "" {
+			val vr, ok = self.resolvedVersion[cs.mod.path]
+			if !ok || vr.version == cs.mod.version {
+				filtered.mod = cs.mod
+			}
+		}
+
+		if len(filtered.pkgMods) == 1 &&
+			(filtered.mod.path == "" || filtered.mod == filtered.pkgMods[0]) {
+			// Exactly one viable module contains the package with the given path
+			// (by far the common case), so we can resolve it unambiguously.
+			return PathSet(), true, filtered.pkgMods[0], true
+		}
+
+		if len(filtered.pkgMods) == 0 {
+			// All modules that could provide the path as a package conflict with other
+			// resolved arguments. If it can refer to a module instead, return that;
+			// otherwise, this pathSet cannot be resolved (and we will return the
+			// zero module.Version).
+			return PathSet(), false, filtered.mod, true
+		}
+
+		// The query remains ambiguous: there are at least two different modules
+		// to which cs.path could refer.
+		return filtered, false, module.Version(), false
+	}
+
+	// chooseArbitrarily returns an arbitrary (but deterministic) module version
+	// from among those in the given set.
+	//
+	// chooseArbitrarily prefers module paths that were already in the build list at
+	// the start of 'go get', prefers modules that provide packages over those that
+	// do not, and chooses the first module meeting those criteria (so biases toward
+	// longer paths).
+	mut fn chooseArbitrarily(cs PathSet) (isPackage bool, m module.Version) {
+		// Prefer to upgrade some module that was already in the build list.
+		for m in cs.pkgMods {
+			if self.initialSelected(m.path) != "none" {
+				return true, m
+			}
+		}
+
+		// Otherwise, arbitrarily choose the first module that provides the package.
+		if len(cs.pkgMods) > 0 {
+			return true, cs.pkgMods[0]
+		}
+
+		return false, cs.mod
+	}
+
+	// checkPackageProblems reloads packages for the given patterns and reports
+	// missing and ambiguous package errors. It also reports retractions and
+	// deprecations for resolved modules and modules needed to build named packages.
+	// It also adds a sum for each updated module in the build list if we had one
+	// before and didn't get one while loading packages.
+	//
+	// We skip missing-package errors earlier in the process, since we want to
+	// resolve pathSets ourselves, but at that point, we don't have enough context
+	// to log the package-import chains leading to each error.
+	mut fn checkPackageProblems(ld *modload.Loader, ctx context.Context, pkgPatterns []string) {
+		defer base.exitIfErrors()
+
+		// Enter workspace mode, if the current main module would belong to it, when
+		// doing the workspace load. We want to check that the workspace loads properly
+		// and doesn't have missing or ambiguous imports (rather than checking the module
+		// by itself) because the module may have unreleased dependencies in the workspace.
+		// We'll also report issues for retracted and deprecated modules using the workspace
+		// info, but switch back to single module mode when fetching sums so that we update
+		// the single module's go.sum file.
+		var exitWorkspace fn()
+		if self.workspace != nil && self.workspace.hasModule(ld.mainModules.versions()[0].path) {
+			var err error
+			exitWorkspace, err = modload.enterWorkspace(ld, ctx)
+			if err != nil {
+				// A TooNewError can happen for
+				// go get go@newversion when all the required modules
+				// are old enough but the go command itself is not new
+				// enough. See the related comment on the SwitchOrFatal
+				// in runGet when WriteGoMod returns an error.
+				toolchain.switchOrFatal(ld, ctx, err)
+			}
+		}
+
+		// Gather information about modules we might want to load retractions and
+		// deprecations for. Loading this metadata requires at least one version
+		// lookup per module, and we don't want to load information that's neither
+		// relevant nor actionable.
+		type ModFlags int
+		val resolved = ModFlags(1) // version resolved by 'go get'
+		val named = ModFlags(2)                         // explicitly named on command line or provides a named package
+		val hasPkg = ModFlags(4)                        // needed to build named packages
+		val direct = ModFlags(8)                        // provides a direct dependency of the main module or workspace modules
+		val relevantMods = make(map<module.Version, ModFlags>)
+		for path, reason in self.resolvedVersion {
+			val m = module.Version(path: path, version: reason.version)
+			relevantMods[m] |= resolved
+		}
+
+		// Reload packages, reporting errors for missing and ambiguous imports.
+		if len(pkgPatterns) > 0 {
+			// LoadPackages will print errors (since it has more context) but will not
+			// exit, since we need to load retractions later.
+			val pkgOpts = modload.PackageOpts(
+				vendorModulesInGOROOTSrc: true,
+				loadTests:                *getT,
+				resolveMissingImports:    false,
+				allowErrors:              true,
+				silenceNoGoErrors:        true,
+			)
+			val matches, pkgs = modload.loadPackages(ld, ctx, pkgOpts, pkgPatterns...)
+			for m in matches {
+				if len(m.errs) > 0 {
+					base.setExitStatus(1)
+					break
+				}
+			}
+			for pkg in pkgs {
+				if val dir, _, err = modload.lookup(ld, "", false, pkg); err != nil {
+					if dir != "" && errors.Is(err, imports.errNoGo) {
+						// Since dir is non-empty, we must have located source files
+						// associated with either the package or its test — ErrNoGo must
+						// indicate that none of those source files happen to apply in this
+						// configuration. If we are actually building the package (no -d
+						// flag), we will report the problem then; otherwise, assume that the
+						// user is going to build or test this package in some other
+						// configuration and suppress the error.
+						continue
+					}
+
+					base.setExitStatus(1)
+					if val ambiguousErr, ok = errorsAsType<*modload.AmbiguousImportError>(err); ok {
+						for m in ambiguousErr.modules {
+							relevantMods[m] |= hasPkg
+						}
+					}
+				}
+				if val m = ld.packageModule(pkg); m.path != "" {
+					relevantMods[m] |= hasPkg
+				}
+			}
+			for match in matches {
+				for pkg in match.pkgs {
+					val m = ld.packageModule(pkg)
+					relevantMods[m] |= named
+				}
+			}
+		}
+
+		val reqs = modload.loadModFile(ld, ctx)
+		for m in relevantMods {
+			if reqs.isDirect(m.path) {
+				relevantMods[m] |= direct
+			}
+		}
+
+		// Load retractions for modules mentioned on the command line and modules
+		// needed to build named packages. We care about retractions of indirect
+		// dependencies, since we might be able to upgrade away from them.
+		struct ModMessage {
+			m       module.Version
+			message string
+		}
+		var retractions = make([]ModMessage, 0, len(relevantMods))
+		for m, flags in relevantMods {
+			if flags&(resolved|named|hasPkg) != 0 {
+				retractions = append(retractions, ModMessage(m: m))
+			}
+		}
+		sort.slice(retractions, fn(i, j int) bool { return retractions[i].m.path < retractions[j].m.path })
+		for i, _ in retractions {
+			val i = i
+			self.work.add(fn() {
+				val err = ld.checkRetractions(ctx, retractions[i].m)
+				if val _, ok = errorsAsType<*modload.ModuleRetractedError>(err); ok {
+					retractions[i].message = err.Error()
+				}
+			})
+		}
+
+		// Load deprecations for modules mentioned on the command line. Only load
+		// deprecations for indirect dependencies if they're also direct dependencies
+		// of the main module or workspace modules. Deprecations of purely indirect
+		// dependencies are not actionable.
+		var deprecations = make([]ModMessage, 0, len(relevantMods))
+		for m, flags in relevantMods {
+			if flags&(resolved|named) != 0 || flags&(hasPkg|direct) == hasPkg|direct {
+				deprecations = append(deprecations, ModMessage(m: m))
+			}
+		}
+		sort.slice(deprecations, fn(i, j int) bool { return deprecations[i].m.path < deprecations[j].m.path })
+		for i, _ in deprecations {
+			val i = i
+			self.work.add(fn() {
+				val deprecation, err = modload.checkDeprecation(ld, ctx, deprecations[i].m)
+				if err != nil || deprecation == "" {
+					return
+				}
+				deprecations[i].message = modload.shortMessage(deprecation, "")
+			})
+		}
+
+		// exit the workspace if we had entered it earlier. We want to add the sums
+		// to the go.sum file for the module we're running go get from.
+		if exitWorkspace != nil {
+			// Wait for retraction and deprecation checks (that depend on the global
+			// modload state containing the workspace) to finish before we reset the
+			// state back to single module mode.
+			<-self.work.idle()
+			exitWorkspace()
+		}
+
+		// Load sums for updated modules that had sums before. When we update a
+		// module, we may update another module in the build list that provides a
+		// package in 'all' that wasn't loaded as part of this 'go get' command.
+		// If we don't add a sum for that module, builds may fail later.
+		// Note that an incidentally updated package could still import packages
+		// from unknown modules or from modules in the build list that we didn't
+		// need previously. We can't handle that case without loading 'all'.
+		val sumErrs = make([]error, len(self.buildList))
+		for i, _ in self.buildList {
+			val i = i
+			val m = self.buildList[i]
+			var mActual = m
+			if val mRepl = modload.replacement(ld, m); mRepl.path != "" {
+				mActual = mRepl
+			}
+			val old = module.Version(path: m.path, version: self.initialVersion[m.path])
+			if old.version == "" {
+				continue
+			}
+			var oldActual = old
+			if val oldRepl = modload.replacement(ld, old); oldRepl.path != "" {
+				oldActual = oldRepl
+			}
+			if mActual == oldActual || mActual.version == "" || !modfetch.haveSum(ld.fetcher(), oldActual) {
+				continue
+			}
+			self.work.add(fn() {
+				if var _, err = ld.fetcher().downloadZip(ctx, mActual); err != nil {
+					var verb = "upgraded"
+					if gover.modCompare(m.path, m.version, old.version) < 0 {
+						verb = "downgraded"
+					}
+					var replaced = ""
+					if mActual != m {
+						replaced = fmt.sprintf(" (replaced by %s)", mActual)
+					}
+					err = fmt.errorf("%s %s %s => %s%s: error finding sum for %s: %v", verb, m.path, old.version, m.version, replaced, mActual, err)
+					sumErrs[i] = err
+				}
+			})
+		}
+
+		<-self.work.idle()
+
+		// Report deprecations, then retractions, then errors fetching sums.
+		// Only errors fetching sums are hard errors.
+		for mm in deprecations {
+			if mm.message != "" {
+				fmt.fprintf(os.stderr, "go: module %s is deprecated: %s\n", mm.m.path, mm.message)
+			}
+		}
+		var retractPath string
+		for mm in retractions {
+			if mm.message != "" {
+				fmt.fprintf(os.stderr, "go: warning: %v\n", mm.message)
+				if retractPath == "" {
+					retractPath = mm.m.path
+				} else {
+					retractPath = "<module>"
+				}
+			}
+		}
+		if retractPath != "" {
+			fmt.fprintf(os.stderr, "go: to switch to the latest unretracted version, run:\n\tgo get %s@latest\n", retractPath)
+		}
+		for err in sumErrs {
+			if err != nil {
+				base.error(err)
+			}
+		}
+	}
+
+	// reportChanges logs version changes to os.Stderr.
+	//
+	// reportChanges only logs changes to modules named on the command line and to
+	// explicitly required modules in go.mod. Most changes to indirect requirements
+	// are not relevant to the user and are not logged.
+	//
+	// reportChanges should be called after WriteGoMod.
+	mut fn reportChanges(oldReqs, newReqs []module.Version) {
+		struct Change {
+			path, old, new string
+		}
+		val changes = make(map<string, Change>)
+
+		// Collect changes in modules matched by command line arguments.
+		for path, reason in self.resolvedVersion {
+			if gover.isToolchain(path) {
+				continue
+			}
+			val old = self.initialVersion[path]
+			val new = reason.version
+			if old != new && (old != "" || new != "none") {
+				changes[path] = Change(path, old, new)
+			}
+		}
+
+		// Collect changes to explicit requirements in go.mod.
+		for req in oldReqs {
+			if gover.isToolchain(req.path) {
+				continue
+			}
+			val path = req.path
+			val old = req.version
+			val new = self.buildListVersion[path]
+			if old != new {
+				changes[path] = Change(path, old, new)
+			}
+		}
+		for req in newReqs {
+			if gover.isToolchain(req.path) {
+				continue
+			}
+			val path = req.path
+			val old = self.initialVersion[path]
+			val new = req.version
+			if old != new {
+				changes[path] = Change(path, old, new)
+			}
+		}
+
+		// Toolchain diffs are easier than requirements: diff old and new directly.
+		val toolchainVersions = fn(reqs []module.Version) (goV, toolchain string) {
+			for req in reqs {
+				if req.path == "go" {
+					goV = req.version
+				}
+				if req.path == "toolchain" {
+					toolchain = req.version
+				}
+			}
+			return
+		}
+		val oldGo, oldToolchain = toolchainVersions(oldReqs)
+		val newGo, newToolchain = toolchainVersions(newReqs)
+		if oldGo != newGo {
+			changes["go"] = Change("go", oldGo, newGo)
+		}
+		if oldToolchain != newToolchain {
+			changes["toolchain"] = Change("toolchain", oldToolchain, newToolchain)
+		}
+
+		var sortedChanges = make([]Change, 0, len(changes))
+		for _, c in changes {
+			sortedChanges = append(sortedChanges, c)
+		}
+		sort.slice(sortedChanges, fn(i, j int) bool {
+			val pi = sortedChanges[i].path
+			val pj = sortedChanges[j].path
+			if pi == pj {
+				return false
+			}
+			// go first; toolchain second
+			switch {
+			case pi == "go":
+				return true
+			case pj == "go":
+				return false
+			case pi == "toolchain":
+				return true
+			case pj == "toolchain":
+				return false
+			}
+			return pi < pj
+		})
+
+		for c in sortedChanges {
+			if c.old == "" {
+				fmt.fprintf(os.stderr, "go: added %s %s\n", c.path, c.new)
+			} else if c.new == "none" || c.new == "" {
+				fmt.fprintf(os.stderr, "go: removed %s %s\n", c.path, c.old)
+			} else if gover.modCompare(c.path, c.new, c.old) > 0 {
+				fmt.fprintf(os.stderr, "go: upgraded %s %s => %s\n", c.path, c.old, c.new)
+				if c.path == "go" && gover.compare(c.old, gover.explicitIndirectVersion) < 0 && gover.compare(c.new, gover.explicitIndirectVersion) >= 0 {
+					fmt.fprintf(os.stderr, "\tnote: expanded dependencies to upgrade to go %s or higher; run 'go mod tidy' to clean up\n", gover.explicitIndirectVersion)
+				}
+
+			} else {
+				fmt.fprintf(os.stderr, "go: downgraded %s %s => %s\n", c.path, c.old, c.new)
+			}
+		}
+
+		// TODO(golang.org/issue/33284): attribute changes to command line arguments.
+		// For modules matched by command line arguments, this probably isn't
+		// necessary, but it would be useful for unmatched direct dependencies of
+		// the main module.
+	}
+
+	// resolve records that module m must be at its indicated version (which may be
+	// "none") due to query q. If some other query forces module m to be at a
+	// different version, resolve reports a conflict error.
+	mut fn resolve(s *modload.Loader, q *Query, m module.Version) {
+		if m.path == "" {
+			panic("internal error: resolving a module.Version with an empty path")
+		}
+
+		if s.mainModules.contains(m.path) && m.version != "" {
+			reportError(q, &modload.QueryMatchesMainModulesError(
+				mainModules:     []module.Version([{path: m.path}]),
+				pattern:         q.pattern,
+				query:           q.version,
+				patternIsModule: s.mainModules.contains(q.pattern),
+			))
+			return
+		}
+
+		val vr, ok = self.resolvedVersion[m.path]
+		if ok && vr.version != m.version {
+			reportConflict(q, m, vr)
+			return
+		}
+		self.resolvedVersion[m.path] = VersionReason(m.version, q)
+		q.resolved = append(q.resolved, m)
+	}
+
+	// updateBuildList updates the module loader's global build list to be
+	// consistent with r.resolvedVersion, and to include additional modules
+	// provided that they do not conflict with the resolved versions.
+	//
+	// If the additional modules conflict with the resolved versions, they will be
+	// downgraded to a non-conflicting version (possibly "none").
+	//
+	// If the resulting build list is the same as the one resulting from the last
+	// call to updateBuildList, updateBuildList returns with changed=false.
+	mut fn updateBuildList(ld *modload.Loader, ctx context.Context, additions []module.Version) (changed bool) {
+		defer base.exitIfErrors()
+
+		var resolved = make([]module.Version, 0, len(self.resolvedVersion))
+		for mPath, rv in self.resolvedVersion {
+			if !ld.mainModules.contains(mPath) {
+				resolved = append(resolved, module.Version(path: mPath, version: rv.version))
+			}
+		}
+
+		var err error
+		changed, err = modload.editBuildList(ld, ctx, additions, resolved)
+		if err != nil {
+			if errors.Is(err, gover.errTooNew) {
+				toolchain.switchOrFatal(ld, ctx, err)
+			}
+
+			val constraint, ok = errorsAsType<*modload.ConstraintError>(err)
+			if !ok {
+				base.fatal(err)
+			}
+
+			if cfg.buildV {
+				// Log complete paths for the conflicts before we summarize them.
+				for c in constraint.conflicts {
+					fmt.fprintf(os.stderr, "go: %v\n", c.string())
+				}
+			}
+
+			// modload.EditBuildList reports constraint errors at
+			// the module level, but 'go get' operates on packages.
+			// Rewrite the errors to explain them in terms of packages.
+			val reason = fn(m module.Version) string {
+				val rv, ok = self.resolvedVersion[m.path]
+				if !ok {
+					return fmt.sprintf("(INTERNAL ERROR: no reason found for %v)", m)
+				}
+				return rv.reason.resolvedString(module.Version(path: m.path, version: rv.version))
+			}
+			for c in constraint.conflicts {
+				var adverb = ""
+				if len(c.path) > 2 {
+					adverb = "indirectly "
+				}
+				val firstReason = reason(c.path[0])
+				val last = c.path[len(c.path)-1]
+				if c.err != nil {
+					base.errorf("go: %v %srequires %v: %v", firstReason, adverb, last, c.unwrapModuleError())
+				} else {
+					base.errorf("go: %v %srequires %v, not %v", firstReason, adverb, last, reason(c.constraint))
+				}
+			}
+			return false
+		}
+		if !changed {
+			return false
+		}
+
+		val mg, err = modload.loadModGraph(ld, ctx, "")
+		if err != nil {
+			toolchain.switchOrFatal(ld, ctx, err)
+		}
+
+		self.buildList = mg.buildList()
+		self.buildListVersion = make(map<string, string>, len(self.buildList))
+		for m in self.buildList {
+			self.buildListVersion[m.path] = m.version
+		}
+		return true
+	}
+}
+
+struct VersionReason {
+	version string
+	reason  *Query
+}
+
+struct MatchInModuleKey {
+	pattern string
+	m       module.Version
+}
+
+fn newResolver(ld *modload.Loader, ctx context.Context, queries []*Query) *Resolver {
+	// LoadModGraph also sets modload.Target, which is needed by various resolver
+	// methods.
+	val mg, err = modload.loadModGraph(ld, ctx, "")
+	if err != nil {
+		toolchain.switchOrFatal(ld, ctx, err)
+	}
+
+	val buildList = mg.buildList()
+	val initialVersion = make(map<string, string>, len(buildList))
+	for m in buildList {
+		initialVersion[m.path] = m.version
+	}
+
+	val r = &Resolver(
+		work:             par.newQueue(runtime.gomaxprocs(0)),
+		resolvedVersion:  map<string, VersionReason>({}),
+		buildList:        buildList,
+		buildListVersion: initialVersion,
+		initialVersion:   initialVersion,
+		nonesByPath:      map<string, *Query>({}),
+		workspace:        loadWorkspace(ld.findGoWork(base.cwd())),
+	)
+
+	for q in queries {
+		if q.pattern == "all" {
+			r.patternAllQueries = append(r.patternAllQueries, q)
+		} else if q.pattern == "work" {
+			r.workQueries = append(r.workQueries, q)
+		} else if q.pattern == "tool" {
+			r.toolQueries = append(r.toolQueries, q)
+		} else if q.patternIsLocal {
+			r.localQueries = append(r.localQueries, q)
+		} else if q.isWildcard() {
+			r.wildcardQueries = append(r.wildcardQueries, q)
+		} else {
+			r.pathQueries = append(r.pathQueries, q)
+		}
+
+		if q.version == "none" {
+			// Index "none" queries to make noneForPath more efficient.
+			if q.isWildcard() {
+				r.wildcardNones = append(r.wildcardNones, q)
+			} else {
+				// All "<path>@none" queries for the same path are identical; we only
+				// need to index one copy.
+				r.nonesByPath[q.pattern] = q
+			}
+		}
+	}
+
+	return r
+}
+
+// errVersionChange is a sentinel error indicating that a module's version needs
+// to be updated before its dependencies can be loaded.
+var errVersionChange = errors.new("version change needed")
+
+fn reqsFromGoMod(f *modfile.File) []module.Version {
+	var reqs = make([]module.Version, len(f.require), 2+len(f.require))
+	for i, r in f.require {
+		reqs[i] = r.mod
+	}
+	if f.Go != nil {
+		reqs = append(reqs, module.Version(path: "go", version: f.Go.version))
+	}
+	if f.toolchain != nil {
+		reqs = append(reqs, module.Version(path: "toolchain", version: f.toolchain.name))
+	}
+	return reqs
+}
+
+// isNoSuchModuleVersion reports whether err indicates that the requested module
+// does not exist at the requested version, either because the module does not
+// exist at all or because it does not include that specific version.
+fn isNoSuchModuleVersion(err error) bool {
+	if errors.Is(err, os.errNotExist) {
+		return true
+	}
+	val _, ok = errorsAsType<*modload.NoMatchingVersionError>(err)
+	return ok
+}
+
+// isNoSuchPackageVersion reports whether err indicates that the requested
+// package does not exist at the requested version, either because no module
+// that could contain it exists at that version, or because every such module
+// that does exist does not actually contain the package.
+fn isNoSuchPackageVersion(err error) bool {
+	if isNoSuchModuleVersion(err) {
+		return true
+	}
+	val _, ok = errorsAsType<*modload.PackageNotInModuleError>(err)
+	return ok
+}
+
+// workspace represents the set of modules in a workspace.
+// It can be used
+struct Workspace {
+	modules map<string, string> // path -> modroot
+
+	// hasPackage reports whether there is a workspace module that could
+	// provide the package with the given path.
+	mut fn hasPackage(pkgpath string) bool {
+		for modPath, modroot in self.modules {
+			if modload.pkgIsInLocalModule(pkgpath, modPath, modroot) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// hasModule reports whether there is a workspace module with the given
+	// path.
+	mut fn hasModule(modPath string) bool {
+		val _, ok = self.modules[modPath]
+		return ok
+	}
+}
+
+// loadWorkspace loads infomation about a workspace using a go.work
+// file path.
+fn loadWorkspace(workFilePath string) *Workspace {
+	if workFilePath == "" {
+		// Return the empty workspace checker. All HasPackage checks will return false.
+		return nil
+	}
+
+	val _, modRoots, err = modload.loadWorkFile(workFilePath)
+	if err != nil {
+		return nil
+	}
+
+	val w = &Workspace(modules: make(map<string, string>))
+	for modRoot in modRoots {
+		val modFile = cfg.modFileIn(modRoot)
+		val _, f, err = modload.readModFile(modFile, nil)
+		if err != nil {
+			continue // Error will be reported in the final load of the workspace.
+		}
+		w.modules[f.module.mod.path] = modRoot
+	}
+
+	return w
+}
+

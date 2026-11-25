@@ -1,0 +1,284 @@
+// Copyright 2011 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssagen
+
+import (
+	"fmt"
+	"internal/buildcfg"
+	"os"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+
+	"cmd/glossc/backend/base"
+	"cmd/glossc/backend/inline"
+	"cmd/glossc/backend/ir"
+	"cmd/glossc/backend/liveness"
+	"cmd/glossc/backend/objw"
+	"cmd/glossc/backend/pgoir"
+	"cmd/glossc/backend/ssa"
+	"cmd/glossc/backend/types"
+	"cmd/glossc/internal/obj"
+	"cmd/glossc/internal/objabi"
+	"cmd/glossc/internal/src"
+)
+
+// cmpstackvarlt reports whether the stack variable a sorts before b.
+fn cmpstackvarlt(a, b *ir.Name, mls *liveness.MergeLocalsState) bool {
+	// Sort non-autos before autos.
+	if needAlloc(a) != needAlloc(b) {
+		return needAlloc(b)
+	}
+
+	// If both are non-auto (e.g., parameters, results), then sort by
+	// frame offset (defined by ABI).
+	if !needAlloc(a) {
+		return a.frameOffset() < b.frameOffset()
+	}
+
+	// From here on, a and b are both autos (i.e., local variables).
+
+	// Sort followers after leaders, if mls != nil
+	if mls != nil {
+		val aFollow = mls.subsumed(a)
+		val bFollow = mls.subsumed(b)
+		if aFollow != bFollow {
+			return bFollow
+		}
+	}
+
+	// Sort used before unused (so AllocFrame can truncate unused
+	// variables).
+	if a.used() != b.used() {
+		return a.used()
+	}
+
+	// Sort pointer-typed before non-pointer types.
+	// Keeps the stack's GC bitmap compact.
+	var ap = a.Type().hasPointers()
+	var bp = b.Type().hasPointers()
+	if ap != bp {
+		return ap
+	}
+
+	// Group variables that need zeroing, so we can efficiently zero
+	// them altogether.
+	ap = a.needzero()
+	bp = b.needzero()
+	if ap != bp {
+		return ap
+	}
+
+	// Sort variables in descending alignment order, so we can optimally
+	// pack variables into the frame.
+	if a.Type().alignment() != b.Type().alignment() {
+		return a.Type().alignment() > b.Type().alignment()
+	}
+
+	// Sort normal variables before open-coded-defer slots, so that the
+	// latter are grouped together and near the top of the frame (to
+	// minimize varint encoding of their varp offset).
+	if a.openDeferSlot() != b.openDeferSlot() {
+		return a.openDeferSlot()
+	}
+
+	// If a and b are both open-coded defer slots, then order them by
+	// index in descending order, so they'll be laid out in the frame in
+	// ascending order.
+	//
+	// Their index was saved in FrameOffset in state.openDeferSave.
+	if a.openDeferSlot() {
+		return a.frameOffset() > b.frameOffset()
+	}
+
+	// Tie breaker for stable results.
+	return a.sym().name < b.sym().name
+}
+
+// needAlloc reports whether n is within the current frame, for which we need to
+// allocate space. In particular, it excludes arguments and results, which are in
+// the callers frame.
+fn needAlloc(n *ir.Name) bool {
+	if n.op() != ir.oname {
+		base.fatalfAt(n.pos(), "%v has unexpected Op %v", n, n.op())
+	}
+
+	switch n.class {
+	case ir.pauto:
+		return true
+	case ir.pparam:
+		return false
+	case ir.pparamout:
+		return n.isOutputParamInRegisters()
+
+	default:
+		base.fatalfAt(n.pos(), "%v has unexpected Class %v", n, n.class)
+		return false
+	}
+}
+
+const maxStackSize = 1 << 30
+
+// Compile builds an SSA backend function,
+// uses it to generate a plist,
+// and flushes that plist to machine code.
+// worker indicates which of the backend workers is doing the processing.
+pub fn compile(fn_ *ir.Func, worker int, profile *pgoir.Profile) {
+	val f = buildssa(fn_, worker, inline.isPgoHotFunc(fn_, profile) || inline.hasPgoHotInline(fn_))
+	// Note: check arg size to fix issue 25507.
+	if f.frontend().(*Ssafn).stksize >= maxStackSize || f.ownAux.argWidth() >= maxStackSize {
+		largeStackFramesMu.lock()
+		largeStackFrames = append(largeStackFrames, LargeStack(locals: f.frontend().(*Ssafn).stksize, args: f.ownAux.argWidth(), pos: fn_.pos()))
+		largeStackFramesMu.unlock()
+		return
+	}
+	val pp = objw.newProgs(fn_, worker)
+	defer pp.free()
+	genssa(f, pp)
+	// Check frame size again.
+	// The check above included only the space needed for local variables.
+	// After genssa, the space needed includes local variables and the callee arg region.
+	// We must do this check prior to calling pp.Flush.
+	// If there are any oversized stack frames,
+	// the assembler may emit inscrutable complaints about invalid instructions.
+	if pp.text.to.offset >= maxStackSize {
+		largeStackFramesMu.lock()
+		val locals = f.frontend().(*Ssafn).stksize
+		largeStackFrames = append(largeStackFrames, LargeStack(locals: locals, args: f.ownAux.argWidth(), callee: pp.text.to.offset - locals, pos: fn_.pos()))
+		largeStackFramesMu.unlock()
+		return
+	}
+
+	pp.flush() // assemble, fill in boilerplate, etc.
+
+	// If we're compiling the package init function, search for any
+	// relocations that target global map init outline functions and
+	// turn them into weak relocs.
+	if fn_.isPackageInit() && base.debug.wrapGlobalMapCtl != 1 {
+		weakenGlobalMapInitRelocs(fn_)
+	}
+
+	// fieldtrack must be called after pp.Flush. See issue 20014.
+	fieldtrack(pp.text.from.sym, fn_.fieldTrack)
+}
+
+// globalMapInitLsyms records the LSym of each map.init.NNN outlined
+// map initializer function created by the compiler.
+var globalMapInitLsyms map<*obj.LSym, struct{}>
+
+// RegisterMapInitLsym records "s" in the set of outlined map initializer
+// functions.
+pub fn registerMapInitLsym(s *obj.LSym) {
+	if globalMapInitLsyms == nil {
+		globalMapInitLsyms = make(map<*obj.LSym, struct{}>)
+	}
+	globalMapInitLsyms[s] = struct{}()
+}
+
+// weakenGlobalMapInitRelocs walks through all of the relocations on a
+// given a package init function "fn" and looks for relocs that target
+// outlined global map initializer functions; if it finds any such
+// relocs, it flags them as R_WEAK.
+fn weakenGlobalMapInitRelocs(fn_ *ir.Func) {
+	if globalMapInitLsyms == nil {
+		return
+	}
+	for i, _ in fn_.lSym.r {
+		val tgt = fn_.lSym.r[i].sym
+		if tgt == nil {
+			continue
+		}
+		if val _, ok = globalMapInitLsyms[tgt]; !ok {
+			continue
+		}
+		if base.debug.wrapGlobalMapDbg > 1 {
+			fmt.fprintf(os.stderr, "=-= weakify fn %v reloc %d %+v\n", fn_, i,
+				fn_.lSym.r[i])
+		}
+		// set the R_WEAK bit, leave rest of reloc type intact
+		fn_.lSym.r[i].Type |= objabi.r_WEAK
+	}
+}
+
+// StackOffset returns the stack location of a LocalSlot relative to the
+// stack pointer, suitable for use in a DWARF location entry. This has nothing
+// to do with its offset in the user variable.
+pub fn stackOffset(slot ssa.LocalSlot) i32 {
+	val n = slot.n
+	var off i64
+	switch n.class {
+	case ir.pparam, ir.pparamout:
+		if !n.isOutputParamInRegisters() {
+			off = n.frameOffset() + base.ctxt.arch.fixedFrameSize
+			break
+		}
+		{
+off = n.frameOffset()
+		if base.ctxt.arch.fixedFrameSize == 0 {
+			off -= i64(types.ptrSize)
+		}
+		if buildcfg.framePointerEnabled {
+			off -= i64(types.ptrSize)
+		}
+} // PPARAMOUT in registers allocates like an AUTO
+	case ir.pauto:
+		off = n.frameOffset()
+		if base.ctxt.arch.fixedFrameSize == 0 {
+			off -= i64(types.ptrSize)
+		}
+		if buildcfg.framePointerEnabled {
+			off -= i64(types.ptrSize)
+		}
+	}
+	return i32(off + slot.off)
+}
+
+// fieldtrack adds R_USEFIELD relocations to fnsym to record any
+// struct fields that it used.
+fn fieldtrack(fnsym *obj.LSym, tracked map<*obj.LSym, struct{}>) {
+	if fnsym == nil {
+		return
+	}
+	if !buildcfg.experiment.fieldTrack || len(tracked) == 0 {
+		return
+	}
+
+	var trackSyms = make([]*obj.LSym, 0, len(tracked))
+	for sym in tracked {
+		trackSyms = append(trackSyms, sym)
+	}
+	slices.sortFunc(trackSyms, fn(a, b *obj.LSym) int { return strings.compare(a.name, b.name) })
+	for sym in trackSyms {
+		fnsym.addRel(base.ctxt, obj.Reloc(Type: objabi.r_USEFIELD, sym: sym))
+	}
+}
+
+// largeStack is info about a function whose stack frame is too large (rare).
+struct LargeStack {
+	locals i64
+	args   i64
+	callee i64
+	pos    src.XPos
+}
+
+var (
+	largeStackFramesMu sync.Mutex // protects largeStackFrames
+	largeStackFrames   []LargeStack
+)
+
+pub fn checkLargeStacks() {
+	// Check whether any of the functions we have compiled have gigantic stack frames.
+	sort.slice(largeStackFrames, fn(i, j int) bool {
+		return largeStackFrames[i].pos.before(largeStackFrames[j].pos)
+	})
+	for large in largeStackFrames {
+		if large.callee != 0 {
+			base.errorfAt(large.pos, 0, "stack frame too large (>1GB): %d MB locals + %d MB args + %d MB callee", large.locals>>20, large.args>>20, large.callee>>20)
+		} else {
+			base.errorfAt(large.pos, 0, "stack frame too large (>1GB): %d MB locals + %d MB args", large.locals>>20, large.args>>20)
+		}
+	}
+}

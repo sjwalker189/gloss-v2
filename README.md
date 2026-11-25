@@ -123,7 +123,7 @@ compile times before and after.
 | What | Where |
 |---|---|
 | Compiler, assembler, linker, tools, `gloss` command | `src/cmd/glossc` |
-| Parser, type checker, lowering, SSA back end | `src/cmd/glossc/goport/...` |
+| Parser, type checker, lowering, SSA back end | `src/cmd/glossc/backend/...` |
 | glossc's new front end (replacing the translated one) | `src/cmd/glossc/{syntax,cst,ast}` |
 | Prelude (`Option`, `Result`, collections, `Seq`, `Context`) | `src/gloss/core` |
 | Standard library | `src/gloss/std`, on top of `src/gloss/sys` |
