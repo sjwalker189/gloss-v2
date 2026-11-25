@@ -1,0 +1,1117 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package glosstoolmain
+
+// glosstool valvar rewrites Gloss code to the declaration syntax of
+// val and var, using the types of the code:
+//
+//	x := v             val x = v (var x = v if x is assigned)
+//	for i, x := range  for i, x in (for x in xs over a slice's elements)
+//	if P := v          if val P = v (and for P := v)
+//	switch x := y.(type)  switch val x = y.(type)
+//	const n = 4        val n = 4, in a function (a val of constants is
+//	                   a constant)
+//
+// x := v assigns the names of x already declared in the block (Go's
+// rule), while val x = v declares them anew, shadowing the old: where
+// that would change what the code does (the old variable is a result,
+// is captured by a function literal or has its address taken), the new
+// names are declared on a line of their own and the statement assigns.
+//
+// It type-checks each package for this system, then, for the files that
+// this system leaves out, for the other systems Gloss can be built for,
+// so it covers files with build constraints too.
+//
+//	glosstool valvar [-n] [-v] pattern...
+//
+// The patterns are packages, as for gloss list (std, cmd, ./...), or
+// directories of test programs, each file a program (test/gloss).
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"path" as pathpkg
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"cmd/glossc/goport/syntax"
+	"cmd/glossc/goport/types2"
+)
+
+fn runValVar(args []string) int {
+	fs := flag.newFlagSet("valvar", flag.exitOnError)
+	dryRun := fs.bool("n", false, "report what would change without writing")
+	verbose := fs.bool("v", false, "report each package")
+	fs.parse(args)
+	vv := &ValVar(dryRun: *dryRun, verbose: *verbose, files: map<string, *VvFile>({}), fors: map<string, []*syntax.ForStmt>({}))
+	return vv.run(fs.args())
+}
+
+// A vvFile is a file being rewritten.
+struct VvFile {
+	name    string
+	src     []byte
+	x       *Fixer
+	done    bool     // rewritten (with the types of some system)
+	systems []string // the systems that build it
+}
+
+// A vvPkg is a package to check for one system: its files, which are
+// parsed anew for each check.
+struct VvPkg {
+	dir, path string
+	files     []string
+	base      bool // a package of the base layer
+	program   bool // a test program: one file, package main
+}
+
+struct ValVar {
+	dryRun, verbose bool
+	files           map<string, *VvFile>
+	fors            map<string, []*syntax.ForStmt> // the for statements of the file being rewritten
+	manual          []string // what needs rewriting by hand
+	nfail           int
+
+	// run rewrites the packages of the patterns.
+	mut fn run(patterns []string) int {
+		var pkgPatterns, progDirs []string
+		for _, p := range patterns {
+			if fi, err := os.stat(p); err == nil && fi.isDir() && isProgramDir(p) {
+				progDirs = append(progDirs, p)
+			} else {
+				pkgPatterns = append(pkgPatterns, p)
+			}
+		}
+		host := os.getenv("GOOS")
+		if host == "" {
+			out, _ := goEnv("GOHOSTOS")
+			arch, _ := goEnv("GOHOSTARCH")
+			host = out + "/" + arch
+		} else {
+			host += "/" + os.getenv("GOARCH")
+		}
+		systems := []string([host])
+		if len(pkgPatterns) > 0 {
+			out, err := goTool("tool", "dist", "list")
+			if err != nil {
+				fmt.fprintf(os.stderr, "valvar: listing the systems: %v\n", err)
+			} else {
+				// 64-bit ARM and x86 first: the systems Gloss builds for.
+				var rest []string
+				for _, s := range strings.fields(out) {
+					if s == host {
+						continue
+					}
+					if strings.hasSuffix(s, "/amd64") || strings.hasSuffix(s, "/arm64") {
+						systems = append(systems, s)
+					} else {
+						rest = append(rest, s)
+					}
+				}
+				systems = append(systems, rest...)
+			}
+		}
+
+		// The test programs, for this system.
+		for _, dir := range progDirs {
+			entries, _ := os.readDir(dir)
+			for _, e := range entries {
+				if strings.hasSuffix(e.name(), ".gl") {
+					name := filepath.join(dir, e.name())
+					self.check(VvPkg(dir: dir, path: "main", files: []string([name]), program: true), host, true)
+				}
+			}
+		}
+
+		// The packages, for each system, while some file is left: first
+		// where they type-check, then, for the files left, with the type
+		// errors of the first system that builds them (export data can be
+		// missing for a system the toolchain can't build for).
+		struct Fallback {
+			pkg VvPkg
+			sys string
+		}
+		var fallbacks []Fallback
+		listed := map<string, bool>({})
+		for _, sys := range systems {
+			pkgs := self.list(pkgPatterns, sys)
+			if pkgs == nil {
+				continue
+			}
+			setSystem(sys)
+			n := 0
+			for _, p := range pkgs {
+				left := false
+				fresh := false
+				for _, f := range p.files {
+					if vf := self.file(f); !vf.done {
+						left = true
+						if !listed[f] {
+							listed[f] = true
+							fresh = true
+						}
+					}
+				}
+				if left {
+					if !self.check(p, sys, false) && fresh {
+						fallbacks = append(fallbacks, Fallback(p, sys))
+					}
+					n++
+				}
+			}
+			if self.verbose || n > 0 {
+				fmt.fprintf(os.stderr, "valvar: %s: checked %d packages\n", sys, n)
+			}
+		}
+		for _, fb := range fallbacks {
+			left := false
+			for _, f := range fb.pkg.files {
+				if !self.file(f).done {
+					left = true
+				}
+			}
+			if left {
+				setSystem(fb.sys)
+				self.check(fb.pkg, fb.sys, true)
+			}
+		}
+		setSystem("")
+
+		status := 0
+		var names []string
+		for name := range self.files {
+			names = append(names, name)
+		}
+		sort.strings(names)
+		nchanged := 0
+		for _, name := range names {
+			f := self.files[name]
+			if !f.done {
+				self.manual = append(self.manual, name+": not type-checked for any system")
+				continue
+			}
+			if len(f.x.edits) == 0 {
+				continue
+			}
+			out, err := f.x.apply()
+			if err != nil {
+				fmt.fprintf(os.stderr, "%s: %v\n", name, err)
+				status = 1
+				continue
+			}
+			nchanged++
+			if self.dryRun {
+				continue
+			}
+			if err := os.writeFile(name, out, 0o666); err != nil {
+				fmt.fprintln(os.stderr, err)
+				status = 1
+			}
+		}
+		for _, m := range self.manual {
+			fmt.println("manual:", m)
+		}
+		fmt.fprintf(os.stderr, "valvar: %d files changed, %d to finish by hand, %d packages with type errors\n", nchanged, len(self.manual), self.nfail)
+		return status
+	}
+
+	// file returns the file named name, read on first use.
+	mut fn file(name string) *VvFile {
+		if f, ok := self.files[name]; ok {
+			return f
+		}
+		src, _ := os.readFile(name).get()
+		f := &VvFile(name: name, src: src, x: newFixer(src))
+		self.files[name] = f
+		return f
+	}
+
+	// list lists the packages of patterns for the system sys: a package
+	// with its in-package tests, and its external tests as a package of
+	// their own.
+	mut fn list(patterns []string, sys string) []VvPkg {
+		if len(patterns) == 0 {
+			return nil
+		}
+		goos, goarch, _ := stringsCut(sys, "/")
+		args := []string(["-e", "-f", "{{.Dir}}|{{.ImportPath}}|{{.Goroot}}|{{join .GoFiles \",\"}}|{{join .TestGoFiles \",\"}}|{{join .XTestGoFiles \",\"}}"])
+		args = append(args, patterns...)
+		out, err := goListEnv([]string(["GOOS=" + goos, "GOARCH=" + goarch, "CGO_ENABLED=0"]), args...)
+		if err != nil {
+			fmt.fprintf(os.stderr, "valvar: %s: %v\n", sys, err)
+			return nil
+		}
+		var pkgs []VvPkg
+		for _, line := range strings.split(out, "\n") {
+			parts := strings.split(line, "|")
+			if len(parts) != 6 {
+				continue
+			}
+			dir, path := parts[0], parts[1]
+			base := parts[2] == "true" && types2.isGlossBasePath(path)
+			var files, xfiles []string
+			for _, f := range strings.split(parts[3]+","+parts[4], ",") {
+				if strings.hasSuffix(f, ".gl") {
+					files = append(files, filepath.join(dir, f))
+				}
+			}
+			for _, f := range strings.split(parts[5], ",") {
+				if strings.hasSuffix(f, ".gl") {
+					xfiles = append(xfiles, filepath.join(dir, f))
+				}
+			}
+			if len(files) > 0 {
+				pkgs = append(pkgs, VvPkg(dir: dir, path: path, files: files, base: base))
+			}
+			if len(xfiles) > 0 {
+				pkgs = append(pkgs, VvPkg(dir: dir, path: path + "_test", files: xfiles, base: base))
+			}
+		}
+		return pkgs
+	}
+
+	// check type-checks the package p for the system sys and rewrites
+	// its files that aren't yet, if p type-checks or withErrors is set.
+	// It reports whether it did.
+	mut fn check(p VvPkg, sys string, withErrors bool) bool {
+		mode := syntax.glossMode
+		if p.base {
+			mode |= syntax.glossBaseMode
+		}
+		var asts []*syntax.File
+		var vfs []*VvFile
+		for _, name := range p.files {
+			vf := self.file(name)
+			var first error
+			f, _ := syntax.parse(syntax.newFileBase(name), strings.newReader(string(vf.src)), fn(err error) {
+				if first == nil {
+					first = err
+				}
+			}, nil, mode)
+			if f == nil || first != nil {
+				fmt.fprintf(os.stderr, "valvar: %s: %v\n", name, first)
+				if f == nil {
+					return false
+				}
+			}
+			asts = append(asts, f)
+			vfs = append(vfs, vf)
+		}
+		info := &types2.Info(
+			types:      map<syntax.Expr, types2.TypeAndValue>({}),
+			defs:       map<*syntax.Name, types2.Object>({}),
+			uses:       map<*syntax.Name, types2.Object>({}),
+			selections: map<*syntax.SelectorExpr, *types2.Selection>({}),
+			scopes:     map<syntax.Node, *types2.Scope>({}),
+		)
+		// The base layer and gloss/sys import Go's packages, not the
+		// Gloss standard packages that shadow them.
+		goImports := p.base || p.path == "gloss/sys" || strings.hasPrefix(p.path, "gloss/sys/")
+		imports := []string([])
+		if !p.base {
+			imports = append(imports, preludePath)
+		}
+		for _, f := range asts {
+			for _, d := range f.declList {
+				if id, ok := d.(*syntax.ImportDecl); ok && id.path != nil {
+					if ip, err := unquote(id.path.value); err == nil {
+						if !goImports {
+							ip = glossStdPath(ip)
+						}
+						imports = append(imports, vvImportPath(p, ip))
+					}
+				}
+			}
+		}
+		resolveExports(p.dir, imports)
+		_, goarch, _ := stringsCut(sys, "/")
+		nerr := 0
+		var firstErr string
+		conf := types2.Config(
+			gloss:        true,
+			glossNoLower: true,
+			importer:     &VvImporter(pkg: p, exp: &ExportImporter(dir: p.dir, packages: make(map<string, *types2.Package>), gloss: !goImports)),
+			sizes:        types2.sizesFor("gc", goarch),
+			error: fn(err error) {
+				if e, ok := err.(types2.Error); ok && e.soft {
+					return
+				}
+				if nerr == 0 {
+					firstErr = err.error()
+				}
+				nerr++
+			},
+		)
+		if !p.base && p.path != preludePath {
+			conf.glossPrelude = preludePath
+		}
+		path := p.path
+		ok := true
+		var pkg *types2.Package
+		fn() {
+			defer fn() {
+				if r := recover(); r != nil {
+					fmt.fprintf(os.stderr, "valvar: %s (%s): panic: %v\n", p.path, sys, r)
+					ok = false
+				}
+			}()
+			pkg, _ = conf.check(path, asts, info)
+		}()
+		if !ok {
+			return false
+		}
+		if nerr > 0 && !withErrors {
+			return false
+		}
+		if nerr > 0 {
+			self.nfail++
+			fmt.fprintf(os.stderr, "valvar: %s (%s): %d type errors: %s\n", p.path, sys, nerr, firstErr)
+		} else if self.verbose {
+			fmt.fprintf(os.stderr, "valvar: %s (%s)\n", p.path, sys)
+		}
+		for i, f := range asts {
+			vf := vfs[i]
+			if vf.done {
+				continue
+			}
+			vf.done = true
+			r := &VvRewriter(info: info, x: vf.x, file: vf.name, vv: self, pkg: pkg, goImports: goImports)
+			r.rewrite(f)
+		}
+		return true
+	}
+}
+
+// A vvRewriter rewrites one file, with the types of its package.
+struct VvRewriter {
+	info      *types2.Info
+	x         *Fixer
+	file      string
+	vv        *ValVar
+	pkg       *types2.Package
+	goImports bool               // the package imports Go's packages (the base layer)
+	imports   map<string, string> // import path -> the file's name for the package, "" if it has none
+
+	muts     map<*types2.Var, []int> // offsets of assignments to a variable
+	addrs    map<*types2.Var, []int> // offsets where its address is taken
+	decls    map<*types2.Var, []int> // offsets of the := that declare or redeclare it
+	captured map<*types2.Var, bool>  // used in a function literal it isn't declared in
+	consts   map<*syntax.DeclStmt, bool>
+
+	mut fn manual(pos syntax.Pos, what string) {
+		self.vv.manual = append(self.vv.manual, fmt.sprintf("%s:%d:%d: %s", self.file, pos.line(), pos.col(), what))
+	}
+
+	mut fn rewrite(f *syntax.File) {
+		self.muts = map<*types2.Var, []int>({})
+		self.addrs = map<*types2.Var, []int>({})
+		self.decls = map<*types2.Var, []int>({})
+		self.captured = map<*types2.Var, bool>({})
+		self.imports = map<string, string>({})
+		for _, d := range f.declList {
+			id, ok := d.(*syntax.ImportDecl)
+			if !ok || id.path == nil {
+				continue
+			}
+			ip, err := unquote(id.path.value)
+			if err != nil {
+				continue
+			}
+			if !self.goImports {
+				ip = glossStdPath(ip)
+			}
+			switch {
+			case id.names != nil || id.all:
+				self.imports[ip] = ""
+			case id.localPkgName != nil:
+				self.imports[ip] = id.localPkgName.value
+			default:
+				self.imports[ip] = "."
+			}
+		}
+		self.collect(f)
+		syntax.inspect(f, fn(n syntax.Node) bool {
+			switch n := n; typeof(n) {
+			case *syntax.AssignStmt:
+				if n.op == syntax.def && n.decl == 0 {
+					self.shortVarDecl(n)
+				}
+			case *syntax.TypeSwitchGuard:
+				if n.lhs != nil {
+					self.defineToVal(n.lhs, self.x.end(n.lhs), true)
+				}
+			case *syntax.IfStmt:
+				if n.let != nil {
+					self.defineToVal(n.let, self.x.end(n.let), false)
+				}
+			case *syntax.ForStmt:
+				self.vv.fors[self.file] = append(self.vv.fors[self.file], n)
+			case *syntax.RangeClause:
+				self.rangeClause(n)
+			case *syntax.FuncDecl:
+				if n.body != nil {
+					self.localConsts(n.body)
+				}
+			case *syntax.FuncLit:
+				self.localConsts(n.body)
+			}
+			return true
+		})
+	}
+
+	// typeText returns the type t as the file writes it, if it can.
+	mut fn typeText(t types2.Type) (string, bool) {
+		ok := true
+		text := types2.typeString(t, fn(p *types2.Package) string {
+			if p == self.pkg || p.path() == preludePath {
+				return ""
+			}
+			name, imported := self.imports[p.path()]
+			if !imported || name == "" {
+				ok = false
+				return p.name()
+			}
+			if name == "." {
+				return p.name()
+			}
+			return name
+		})
+		if strings.contains(text, "untyped") || strings.contains(text, "invalid") {
+			ok = false
+		}
+		return text, ok
+	}
+
+	// obj returns the variable that the name n declares or uses, or nil.
+	mut fn obj(n *syntax.Name) *types2.Var {
+		if v, ok := self.info.defs[n].(*types2.Var); ok && v != nil {
+			return v
+		}
+		v, _ := self.info.uses[n].(*types2.Var)
+		return v
+	}
+
+	// collect records the assignments to the file's variables, where their
+	// addresses are taken, and their declarations by :=.
+	mut fn collect(f *syntax.File) {
+		var lits []*syntax.FuncLit
+		syntax.inspect(f, fn(n syntax.Node) bool {
+			switch n := n; typeof(n) {
+			case nil:
+				return true
+			case *syntax.FuncLit:
+				lits = append(lits, n)
+			case *syntax.AssignStmt:
+				lhs := syntax.unpackListExpr(n.lhs)
+				switch {
+				case n.op == syntax.def:
+					o := self.x.off(n.pos())
+					for _, e := range lhs {
+						if name, ok := e.(*syntax.Name); ok {
+							if v := self.obj(name); v != nil {
+								self.decls[v] = append(self.decls[v], o)
+							}
+						}
+					}
+				default:
+					for _, e := range lhs {
+						self.assigned(e)
+					}
+				}
+			case *syntax.RangeClause:
+				if !n.def && n.lhs != nil {
+					for _, e := range syntax.unpackListExpr(n.lhs) {
+						self.assigned(e)
+					}
+				}
+			case *syntax.Operation:
+				if n.op == syntax.and && n.y == nil {
+					self.addressed(n.x)
+				}
+			case *syntax.SliceExpr:
+				if t := self.typeOf(n.x); t != nil {
+					if _, ok := t.underlying().(*types2.Array); ok {
+						self.addressed(n.x)
+					}
+				}
+			case *syntax.SelectorExpr:
+				if sel := self.info.selections[n]; sel != nil && sel.kind() == types2.methodVal {
+					if sig, ok := sel.obj().Type().(*types2.Signature); ok && sig.recv() != nil {
+						if _, ptr := sig.recv().Type().(*types2.Pointer); ptr {
+							if t := self.typeOf(n.x); t != nil {
+								if _, isPtr := t.underlying().(*types2.Pointer); !isPtr {
+									self.addressed(n.x)
+								}
+							}
+						}
+					}
+				}
+			}
+			return true
+		})
+		// The variables used in function literals they aren't declared in.
+		for _, lit := range lits {
+			start, end := self.x.off(lit.pos()), self.x.end(lit)
+			syntax.inspect(lit.body, fn(n syntax.Node) bool {
+				if name, ok := n.(*syntax.Name); ok {
+					if v, ok := self.info.uses[name].(*types2.Var); ok && v != nil && v.pos().isKnown() && v.kind() != types2.packageVar && v.kind() != types2.fieldVar && v.pos().base().filename() == lit.pos().base().filename() {
+						if o := self.x.off(v.pos()); o < start || o >= end {
+							self.captured[v] = true
+						}
+					}
+				}
+				return true
+			})
+		}
+	}
+
+	mut fn typeOf(e syntax.Expr) types2.Type {
+		if tv, ok := self.info.types[e]; ok {
+			return tv.Type
+		}
+		return nil
+	}
+
+	// root returns the variable of which e, a variable, field or array
+	// element, is a part, or nil (e is reached through a pointer, a
+	// slice or a map).
+	mut fn root(e syntax.Expr) *types2.Var {
+		e_ := e
+		for {
+			switch x := e_; typeof(x) {
+			case *syntax.ParenExpr:
+				e_ = x.x
+			case *syntax.Name:
+				return self.obj(x)
+			case *syntax.SelectorExpr:
+				t := self.typeOf(x.x)
+				if t == nil {
+					return nil
+				}
+				if _, ok := t.underlying().(*types2.Struct); !ok {
+					return nil
+				}
+				e_ = x.x
+			case *syntax.IndexExpr:
+				t := self.typeOf(x.x)
+				if t == nil {
+					return nil
+				}
+				if _, ok := t.underlying().(*types2.Array); !ok {
+					return nil
+				}
+				e_ = x.x
+			default:
+				return nil
+			}
+		}
+	}
+
+	// assigned records the assignment to e, if it is a variable.
+	mut fn assigned(e syntax.Expr) {
+		if name, ok := syntax.unparen(e).(*syntax.Name); ok {
+			if v := self.obj(name); v != nil {
+				self.muts[v] = append(self.muts[v], self.x.off(name.pos()))
+			}
+		}
+	}
+
+	// addressed records that the address of e, or of a part of it, is taken.
+	mut fn addressed(e syntax.Expr) {
+		if v := self.root(e); v != nil {
+			self.addrs[v] = append(self.addrs[v], self.x.off(syntax.startPos(e)))
+		}
+	}
+
+	// within reports whether one of the offsets is after the declaration
+	// of v at offset o and before its next redeclaration.
+	mut fn within(v *types2.Var, offs []int, o int) bool {
+		next := len(self.x.src) + 1
+		for _, d := range self.decls[v] {
+			if d > o && d < next {
+				next = d
+			}
+		}
+		for _, m := range offs {
+			if m > o && m < next {
+				return true
+			}
+		}
+		return false
+	}
+
+	// shortVarDecl rewrites lhs := rhs as val lhs = rhs or var lhs = rhs.
+	mut fn shortVarDecl(s *syntax.AssignStmt) {
+		o := self.x.off(s.pos())
+		if string(self.x.src[o:o+2]) != ":=" {
+			return // made by the parser (a select's cases)
+		}
+		lhs := syntax.unpackListExpr(s.lhs)
+		rhs := syntax.unpackListExpr(s.rhs)
+		allConst := len(lhs) == len(rhs)
+		for _, e := range rhs {
+			if tv, ok := self.info.types[e]; !ok || tv.Value == nil {
+				allConst = false
+			}
+		}
+		isVar := false
+		var reused []*syntax.Name
+		for _, e := range lhs {
+			name, ok := e.(*syntax.Name)
+			if !ok {
+				self.manual(s.pos(), "non-name on the left of :=")
+				return
+			}
+			if name.value == "_" {
+				continue
+			}
+			v := self.obj(name)
+			if v == nil {
+				self.manual(s.pos(), "no type information for "+name.value)
+				return
+			}
+			if self.info.defs[name] == nil {
+				reused = append(reused, name)
+			}
+			if self.within(v, self.muts[v], o) || allConst && self.within(v, self.addrs[v], o) {
+				isVar = true
+			}
+		}
+		for _, name := range reused {
+			v := self.obj(name)
+			if v.kind() != types2.localVar || self.captured[v] || len(self.addrs[v]) > 0 {
+				// A val would shadow the variable: declare the new names
+				// on a line of their own and assign.
+				self.declareAndAssign(s, lhs, o)
+				return
+			}
+		}
+		kw := "val "
+		if isVar {
+			kw = "var "
+		}
+		self.x.replace(self.x.off(syntax.startPos(s.lhs)), self.x.off(syntax.startPos(s.lhs)), kw)
+		self.x.replace(o, o+2, "=")
+	}
+
+	// declareAndAssign rewrites lhs := rhs, which assigns some names of lhs
+	// and declares the others, as var declarations of the new names on
+	// the line before and the assignment lhs = rhs (:= at offset o).
+	mut fn declareAndAssign(s *syntax.AssignStmt, lhs []syntax.Expr, o int) {
+		start := self.x.off(syntax.startPos(s.lhs))
+		ls := self.x.lineStartOf(start)
+		indent := string(self.x.src[ls:start])
+		if strings.trim(indent, " \t") != "" {
+			self.manual(s.pos(), "a := that assigns and declares, not at the start of its line")
+			return
+		}
+		var lines []string
+		for _, e := range lhs {
+			name := e.(*syntax.Name)
+			if name.value == "_" || self.info.defs[name] == nil {
+				continue
+			}
+			t, ok := self.typeText(self.obj(name).Type())
+			if !ok {
+				self.manual(s.pos(), fmt.sprintf("%s := assigns and declares, and the type of %s can't be written here", syntax.String(s.lhs), name.value))
+				return
+			}
+			lines = append(lines, "var " + name.value + " " + t + "\n" + indent)
+		}
+		self.x.replace(start, start, strings.join(lines, ""))
+		self.x.replace(o, o+2, "=")
+	}
+
+	// defineToVal rewrites lhs := (in a pattern test or type switch) as
+	// val lhs =, where the := follows lhs's end at offset end. A type
+	// switch on typeof(x) has a name x with no := (quiet).
+	mut fn defineToVal(lhs syntax.Expr, end int, quiet bool) {
+		o := self.x.nextTok(end)
+		if o+2 > len(self.x.src) || string(self.x.src[o:o+2]) != ":=" {
+			if o+1 <= len(self.x.src) && self.x.src[o] == '=' {
+				return // already val P = v
+			}
+			if !quiet {
+				self.manual(syntax.startPos(lhs), "no := after the pattern")
+			}
+			return
+		}
+		start := self.x.off(syntax.startPos(lhs))
+		self.x.replace(start, start, "val ")
+		self.x.replace(o, o+2, "=")
+	}
+
+	// rangeClause rewrites for lhs := range x as for lhs in x.
+	mut fn rangeClause(r *syntax.RangeClause) {
+		if r.in_ {
+			return
+		}
+		kw := self.x.off(r.pos())
+		if string(self.x.src[kw:kw+5]) != "range" {
+			self.manual(r.pos(), "no range keyword at the range clause")
+			return
+		}
+		if r.lhs == nil {
+			self.x.replace(kw, kw+5, "_ in")
+			return
+		}
+		t := self.typeOf(r.x)
+		if t == nil {
+			self.manual(r.pos(), "no type for the range expression")
+			return
+		}
+		if !r.def {
+			self.rangeAssign(r, t, kw)
+			return
+		}
+		lhs := syntax.unpackListExpr(r.lhs)
+		var names []string
+		for _, e := range lhs {
+			names = append(names, syntax.String(e))
+		}
+		if vvIndexed(t) {
+			switch {
+			case len(names) == 1:
+				names = append(names, "_")
+			case len(names) == 2 && names[0] == "_":
+				names = names[1:]
+			}
+		}
+		start := self.x.off(syntax.startPos(r.lhs))
+		self.x.replace(start, kw+5, strings.join(names, ", ") + " in")
+	}
+
+	// rangeAssign rewrites for lhs = range x, which assigns existing
+	// variables, as for tmp in x { lhs = tmp; ... }.
+	mut fn rangeAssign(r *syntax.RangeClause, t types2.Type, kw int) {
+		var forStmt *syntax.ForStmt
+		for _, f := range self.vv.fors[self.file] {
+			if f.Init == r {
+				forStmt = f
+			}
+		}
+		if forStmt == nil {
+			self.manual(r.pos(), "for "+syntax.String(r.lhs)+" = range: no for statement")
+			return
+		}
+		lhs := syntax.unpackListExpr(r.lhs)
+		var tmps, dsts, srcs []string
+		for i, e := range lhs {
+			text := syntax.String(e)
+			if text == "_" {
+				tmps = append(tmps, "_")
+				continue
+			}
+			tmp := fmt.sprintf("it%d_", i)
+			if n, ok := e.(*syntax.Name); ok {
+				tmp = n.value + "_"
+			}
+			tmps = append(tmps, tmp)
+			dsts = append(dsts, text)
+			srcs = append(srcs, tmp)
+		}
+		if vvIndexed(t) {
+			switch {
+			case len(tmps) == 1:
+				tmps = append(tmps, "_")
+			case len(tmps) == 2 && tmps[0] == "_":
+				tmps = tmps[1:]
+			}
+		}
+		start := self.x.off(syntax.startPos(r.lhs))
+		self.x.replace(start, kw+5, strings.join(tmps, ", ") + " in")
+		brace := self.x.off(forStmt.body.pos())
+		ls := self.x.lineStartOf(self.x.off(forStmt.pos()))
+		indent := ""
+		for k := ls; k < len(self.x.src) && (self.x.src[k] == '\t' || self.x.src[k] == ' '); k++ {
+			indent += string(self.x.src[k])
+		}
+		if len(dsts) > 0 {
+			self.x.replace(brace+1, brace+1, "\n" + indent + "\t" + strings.join(dsts, ", ") + " = " + strings.join(srcs, ", "))
+		}
+	}
+
+	// localConsts rewrites the constant declarations in body (but not in
+	// function literals, which are visited on their own) as vals.
+	mut fn localConsts(body *syntax.BlockStmt) {
+		if body == nil {
+			return
+		}
+		var visit fn(list []syntax.Stmt)
+		visit = fn(list []syntax.Stmt) {
+			for _, s := range list {
+				switch s := s; typeof(s) {
+				case *syntax.DeclStmt:
+					if len(s.declList) > 0 {
+						if _, ok := s.declList[0].(*syntax.ConstDecl); ok {
+							self.constDecl(s)
+						}
+					}
+				case *syntax.BlockStmt:
+					visit(s.list)
+				case *syntax.IfStmt:
+					visit(s.then.list)
+					for e := s.Else; e != nil; {
+						switch el := e; typeof(el) {
+						case *syntax.IfStmt:
+							visit(el.then.list)
+							e = el.Else
+						case *syntax.BlockStmt:
+							visit(el.list)
+							e = nil
+						default:
+							e = nil
+						}
+					}
+				case *syntax.ForStmt:
+					visit(s.body.list)
+				case *syntax.SwitchStmt:
+					for _, c := range s.body {
+						visit(c.body)
+					}
+				case *syntax.SelectStmt:
+					for _, c := range s.body {
+						visit(c.body)
+					}
+				case *syntax.LabeledStmt:
+					visit([]syntax.Stmt([s.stmt]))
+				}
+			}
+		}
+		visit(body.list)
+	}
+
+	// constDecl rewrites the local constant declaration s (a const or a
+	// group) as vals, one line per spec.
+	mut fn constDecl(s *syntax.DeclStmt) {
+		start := self.x.off(s.pos())
+		if string(self.x.src[start:start+5]) != "const" {
+			self.manual(s.pos(), "no const keyword at a constant declaration")
+			return
+		}
+		end := self.x.end(s)
+		grouped := false
+		if d, ok := s.declList[0].(*syntax.ConstDecl); ok && d.group != nil {
+			grouped = true
+		}
+		if !grouped {
+			d := s.declList[0].(*syntax.ConstDecl)
+			text, ok := self.constSpec(d)
+			if !ok {
+				return
+			}
+			self.x.replace(start, self.x.end(d), text)
+			return
+		}
+		// A group: one val per spec, at the group's indentation, keeping
+		// the comments.
+		ls := self.x.lineStartOf(start)
+		indent := string(self.x.src[ls:start])
+		open := bytesIndexByte(self.x.src[start:end], '(')
+		if open < 0 || self.x.src[end-1] != ')' {
+			self.manual(s.pos(), "unexpected form of a constant group")
+			return
+		}
+		var b strings.Builder
+		pos := start + open + 1
+		for _, decl := range s.declList {
+			d := decl.(*syntax.ConstDecl)
+			text, ok := self.constSpec(d)
+			if !ok {
+				return
+			}
+			ds := self.x.off(d.pos())
+			de := self.x.end(d)
+			b.writeString(dedent(string(self.x.src[pos:ds]), indent))
+			b.writeString(text)
+			pos = de
+		}
+		tail := string(self.x.src[pos : end-1])
+		tail = strings.trimRight(tail, " \t\n")
+		b.writeString(dedent(tail, indent))
+		out := strings.trimLeft(b.string(), " \t\n")
+		self.x.replace(start, end, out)
+	}
+
+	// constSpec returns the val declaration of the constant spec d.
+	mut fn constSpec(d *syntax.ConstDecl) (string, bool) {
+		var names []string
+		for _, n := range d.nameList {
+			names = append(names, n.value)
+		}
+		values := syntax.unpackListExpr(d.values)
+		usesIota := false
+		if d.values != nil {
+			syntax.inspect(d.values, fn(n syntax.Node) bool {
+				if name, ok := n.(*syntax.Name); ok && name.value == "iota" {
+					usesIota = true
+				}
+				return true
+			})
+		}
+		var vals []string
+		if d.values != nil && !usesIota && len(values) == len(names) {
+			for _, v := range values {
+				text := self.x.text(v)
+				if d.Type != nil {
+					text = self.x.text(d.Type) + "(" + text + ")"
+				}
+				vals = append(vals, text)
+			}
+		} else {
+			// An implicit or iota value: its constant.
+			for _, n := range d.nameList {
+				c, ok := self.info.defs[n].(*types2.Const)
+				if !ok || c == nil {
+					self.manual(d.pos(), "no value for constant "+n.value)
+					return "", false
+				}
+				text := c.val().exactString()
+				t := c.Type()
+				if b, ok := t.(*types2.Basic); !ok || b.info()&types2.isUntyped == 0 {
+					if nt, ok := t.(*types2.Named); ok && nt.obj().pkg() != nil && nt.obj().pkg() != c.pkg() {
+						self.manual(d.pos(), "constant "+n.value+" of a type of another package")
+						return "", false
+					}
+					text = typeName(t) + "(" + text + ")"
+				}
+				vals = append(vals, text)
+			}
+		}
+		return "val " + strings.join(names, ", ") + " = " + strings.join(vals, ", "), true
+	}
+}
+
+// typeName returns the name of the type t, as code of its own package
+// writes it.
+fn typeName(t types2.Type) string {
+	return types2.typeString(t, fn(*types2.Package) string { return "" })
+}
+
+// dedent removes one level of indentation (a tab) from the lines of s
+// that start with indent and a tab.
+fn dedent(s, indent string) string {
+	lines := strings.split(s, "\n")
+	for i, l := range lines {
+		if i > 0 && strings.hasPrefix(l, indent+"\t") {
+			lines[i] = indent + l[len(indent)+1:]
+		}
+	}
+	return strings.join(lines, "\n")
+}
+
+fn bytesIndexByte(b []byte, c byte) int {
+	for i, x := range b {
+		if x == c {
+			return i
+		}
+	}
+	return -1
+}
+
+// vvIndexed reports whether ranging over t gives an index and an element.
+fn vvIndexed(t types2.Type) bool {
+	u := types2.coreType(t)
+	if p, ok := u.(*types2.Pointer); ok {
+		u = types2.coreType(p.elem())
+	}
+	switch u := u; typeof(u) {
+	case *types2.Slice, *types2.Array:
+		return true
+	case *types2.Basic:
+		return u.info()&types2.isString != 0
+	}
+	return false
+}
+
+// isProgramDir reports whether dir holds test programs, each file a
+// program of its own (test/gloss): whether a file has a run directive.
+fn isProgramDir(dir string) bool {
+	entries, _ := os.readDir(dir)
+	for _, e := range entries {
+		if strings.hasSuffix(e.name(), ".gl") {
+			if src, err := os.readFile(filepath.join(dir, e.name())).get(); err == nil && v1TestDirective(src) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// setSystem makes the export data and package paths that follow be for
+// the system sys ("goos/goarch"), or this one ("").
+fn setSystem(sys string) {
+	exportMu.lock()
+	exports = make(map<string, ExportEntry>)
+	exportMu.unlock()
+	if sys == "" {
+		os.unsetenv("GOOS")
+		os.unsetenv("GOARCH")
+		return
+	}
+	goos, goarch, _ := stringsCut(sys, "/")
+	os.setenv("GOOS", goos)
+	os.setenv("GOARCH", goarch)
+	os.setenv("CGO_ENABLED", "0")
+}
+
+// goListEnv runs gloss list with the environment variables env added.
+fn goListEnv(env []string, args ...string) (string, error) {
+	saved := map<string, string>({})
+	for _, kv := range env {
+		k, v, _ := stringsCut(kv, "=")
+		saved[k] = os.getenv(k)
+		os.setenv(k, v)
+	}
+	defer fn() {
+		for k, v := range saved {
+			if v == "" {
+				os.unsetenv(k)
+			} else {
+				os.setenv(k, v)
+			}
+		}
+	}()
+	dir := os.getwd().unwrap(".")
+	return goList(dir, args...)
+}
+
+fn goEnv(name string) (string, error) {
+	out, err := goTool("env", name)
+	return strings.trimSpace(out), err
+}
+
+// goTool runs the gloss command with args.
+fn goTool(args ...string) (string, error) {
+	bin := filepath.join(goroot(), "bin", "gloss")
+	cmd := exec.command(bin, args...)
+	cmd.env = append(os.environ(), "GOROOT="+goroot())
+	out, err := cmd.output()
+	return string(out), err
+}
+
+// vvImportPath returns the import path that the package p's import of
+// path refers to: a relative import (./cst) is the package in that
+// directory, by its import path (cmd/glossc/cst).
+fn vvImportPath(p VvPkg, path string) string {
+	if !strings.hasPrefix(path, "./") && !strings.hasPrefix(path, "../") {
+		return path
+	}
+	from := strings.trimSuffix(p.path, "_test")
+	return pathpkg.join(from, path)
+}
+
+// A vvImporter imports for the package pkg, resolving relative imports.
+struct VvImporter {
+	pkg VvPkg
+	exp *ExportImporter
+
+	pub mut fn Import(path string) (*types2.Package, error) {
+		return self.exp.Import(vvImportPath(self.pkg, path))
+	}
+}
