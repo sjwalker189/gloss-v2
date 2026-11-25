@@ -31,7 +31,7 @@ module.exports = grammar(Go, {
       'break', 'default', 'fn', 'interface', 'select',
       'case', 'defer', 'go', 'map', 'struct',
       'chan', 'else', 'goto', 'package', 'switch',
-      'const', 'fallthrough', 'if', 'range', 'type',
+      'const', 'fallthrough', 'if', 'type',
       'continue', 'for', 'import', 'return', 'var',
     ],
     // After `.` (and as a method name) any keyword is a name: xs.map(f)
@@ -89,6 +89,15 @@ module.exports = grammar(Go, {
     [$.union_type, $.match_arm],
     [$.arrow_parameters, $.tuple_expression],
     [$.tuple_type, $.arrow_parameters, $.tuple_expression],
+    [$.var_spec, $._simple_type, $._expression],
+    [$.var_spec, $._expression],
+    [$.var_spec, $.parameter_declaration, $._simple_type, $._expression],
+    [$.var_spec, $.parameter_declaration, $._simple_type, $._expression, $.arrow_parameters],
+    [$.var_spec, $._simple_type],
+    [$.var_spec, $.parameter_declaration, $._expression],
+    [$.var_spec, $.parameter_declaration],
+    [$.var_spec, $.parameter_declaration, $._simple_type, $.arrow_parameters],
+    [$.parameter_declaration, $.expression_list],
   ]),
 
   rules: {
@@ -213,7 +222,12 @@ module.exports = grammar(Go, {
     // pub const (...), pub type T ..., pub var x = 1
     const_declaration: ($, original) => seq(optional('pub'), original),
     type_declaration: ($, original) => seq(optional('pub'), original),
-    var_declaration: ($, original) => seq(optional('pub'), original),
+    // var x T, var x T = v; val x T = v in a function
+    var_declaration: $ => seq(
+      optional('pub'),
+      choice('var', 'val'),
+      choice($.var_spec, $.var_spec_list),
+    ),
     // pub name T: a struct field visible to other packages
     field_declaration: ($, original) => seq(optional('pub'), original),
 
@@ -672,7 +686,7 @@ module.exports = grammar(Go, {
 
     literal_element: ($, original) => choice(original, $.spread_element),
 
-    // if Some(x) := opt { ... } else { ... }
+    // if val Some(x) = opt { ... } else { ... }
     if_statement: $ => seq(
       'if',
       choice(
@@ -684,8 +698,9 @@ module.exports = grammar(Go, {
           field('condition', $._expression),
         ),
         seq(
+          'val',
           field('pattern', $._expression),
-          ':=',
+          '=',
           field('value', $._expression),
         ),
       ),
@@ -696,7 +711,7 @@ module.exports = grammar(Go, {
       )),
     ),
 
-    // for Some(e) := cur { ... }: loops while the pattern matches
+    // for val Some(e) = cur { ... }: loops while the pattern matches
     for_statement: $ => seq(
       'for',
       optional(choice(
@@ -704,12 +719,52 @@ module.exports = grammar(Go, {
         $.for_clause,
         $.range_clause,
         seq(
+          'val',
           field('pattern', $._expression),
-          ':=',
+          '=',
           field('value', $._expression),
         ),
       )),
       field('body', $.block),
+    ),
+
+    // for k, v in m; for x in xs
+    range_clause: $ => seq(
+      field('left', $.expression_list),
+      'in',
+      field('right', $._expression),
+    ),
+
+    // val x = v, var x = v (also in statement headers)
+    short_var_declaration: $ => seq(
+      field('keyword', choice('val', 'var')),
+      field('left', $.expression_list),
+      '=',
+      field('right', $.expression_list),
+    ),
+
+    // select { case val v = <-ch: ... }
+    receive_statement: $ => seq(
+      optional(seq(
+        choice('val', 'var'),
+        field('left', $.expression_list),
+        '=',
+      )),
+      field('right', $._expression),
+    ),
+
+    // switch val x = y.(type) (the base layer)
+    _type_switch_header: $ => seq(
+      optional(seq(
+        field('initializer', $._simple_statement),
+        ';',
+      )),
+      optional(seq('val', field('alias', $.expression_list), '=')),
+      field('value', $._expression),
+      '.',
+      '(',
+      'type',
+      ')',
     ),
 
     // ...src

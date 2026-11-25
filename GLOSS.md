@@ -22,6 +22,16 @@ unchanged.
 ```gloss
 import "strings" as { toUpper }  // import names; "fmt" as format renames; "math" as * imports all
 
+// Declarations: val can't be assigned, var can; declaring a name again shadows it
+fn sum(xs []int) int {
+	var total = 0
+	for x in xs {                // for x in xs: the elements; for i, x in xs: with the index
+		total += x
+	}
+	val n = 4                    // a val of constant values is a constant
+	return total * n
+}
+
 // Types are declared keyword first; methods go in the braces, with self
 pub struct Counter {
 	n int
@@ -50,16 +60,16 @@ pub enum Shape {
 interface Areaer { area() float }
 
 // Constructors, object literals, lists, maps and pipelines
-u := User(name: "ada", home: Point(1, 2))
-v := User(...u, age: 37)          // spread: copy u's fields
+val u = User(name: "ada", home: Point(1, 2))
+val v = User(...u, age: 37)      // spread: copy u's fields
 fn mk() User { return {name: "ada", home: {x: 1}} }  // type from the context
-xs := [1, 2, 3]                   // []int; a List<int> where one is expected
-ages := {"ada": 36}               // map<string, int>
+val xs = [1, 2, 3]                // []int; a List<int> where one is expected
+val ages = {"ada": 36}            // map<string, int>
 "hello" |> toUpper |> fmt.println
 xs |> List |> _.map(double) |> _.reduce(add, 0)
 
 // Iteration is lazy: steps run as the result is consumed, in one loop
-evens := List(xs).filter(x => x%2 == 0).map(x => x * x).collect()
+val evens = List(xs).filter(x => x%2 == 0).map(x => x * x).collect()
 
 // Labeled arguments
 plus(a: 1, b: 2)
@@ -67,19 +77,19 @@ plus(:a, :b)                      // a: a, b: b
 
 // Option, Result and ? (from the prelude, gloss/core)
 fn parsePort(s string) Result<int, error> {
-	p := strconv.atoi(s)?         // a (v, err) call used as a value is a Result
+	val p = strconv.atoi(s)?      // a (v, err) call used as a value is a Result
 	if p <= 0 {
 		return Err(errors.new("port must be positive"))
 	}
 	return Ok(p)
 }
-port := parsePort(s).unwrap(8080) // unwrap always takes a fallback
+val port = parsePort(s).unwrap(8080) // unwrap always takes a fallback
 
 // Patterns in if and for
-if Some(u) := users.get(id) {
+if val Some(u) = users.get(id) {
 	greet(u)
 }
-for Some(e) := cur {
+for val Some(e) = cur {
 	cur = e.next
 }
 
@@ -93,34 +103,34 @@ fn show(x int | string | nil) string {
 
 // Tuples
 fn divmod(a, b int) (int, int) { return a / b, a % b }
-t := divmod(7, 2)                 // t: (int, int)
-q, r := t
+val t = divmod(7, 2)              // t: (int, int)
+val q, r = t
 
 // Generators
 fn naturals() iter.Seq<int> {
-	for i := 0; ; i++ {
+	for var i = 0; ; i++ {
 		yield i
 	}
 }
 
 // Tasks and channels: library types, no syntax
 import "sync"
-t := sync.spawn(() => fetch(url))   // a Task<Page>; fetch runs in a new goroutine
-page := t.wait()
-ch := sync.Channel<Page>(buffer: 8)
-ev := sync.select(                  // the first ready case; compiles to Go's select
+val t = sync.spawn(() => fetch(url)) // a Task<Page>; fetch runs in a new goroutine
+val page = t.wait()
+val ch = sync.Channel<Page>(buffer: 8)
+val ev = sync.select(               // the first ready case; compiles to Go's select
 	ch.onReceive(p => Event.Got(p)),          // p: Option<Page>, None once closed
 	sync.after(time.Second).onReceive(_ => Event.Timeout),
 )
 
 // Deep copies and comparisons, generated per type
-c := clone team
-same := matches(team, c)
+val c = clone team
+val same = matches(team, c)
 
 // Explicit overloading; conversions are T(x)
 fn area = { areaCircle, areaRect }
-f := float32(n)
-bits := transmute(uint32) f
+val f = float32(n)
+val bits = transmute(uint32) f
 
 // Implicit context: scoped to the function and its callees
 fn handle(r Request) {
@@ -130,8 +140,8 @@ fn handle(r Request) {
 
 // Pointers are Go's, but never nil; parameters are immutable
 var next ?*Counter                       // an absent pointer is explicit: ?T is Option<T>
-c := &Counter()
-c.inc()
+val c = &Counter()
+c.inc()                                  // a val can't be assigned; it can change in place
 
 // Unfinished code
 fn validate(o Order) Result<Order, error> { todo "check stock levels" }
@@ -161,9 +171,10 @@ fn validate(o Order) Result<Order, error> { todo "check stock levels" }
 | Pointers | Go's `*T`, `&x` (of any variable, field or element), `*p` and `mut fn` methods; `&T(...)` makes a new value (there is no `new`). A pointer is never nil in Gloss code: `nil` is not a pointer, an absent one is `?*T` (`Option<*T>`, stored as the bare pointer with nil for `None`), and a type holding a pointer has no zero value, so `var x T` needs a value, a constructor must give pointer fields, `make([]*T, n)` must be empty (`make([]*T, 0, n)`), and a map of pointers is read with `Map(m).get(k)`. The standard library (`gloss/...`) and the base layer (the runtime and the library Go had, translated with Go's rules: `runtime`, `os`, `net`, ...) are exempt: ported from Go, they still use nil pointers, so a pointer it returns may be nil, and its types keep Go's zero values. `&` of a value that isn't a variable boxes a copy (`&f(x)`, `&0`, `&int(0)`). There is no `Ref` |
 | Directives | compiler directives are written `//gloss:name`, such as `//gloss:noinline` and `//gloss:linkname local pkg.name`; the base layer's `//go:name` spelling means the same |
 | Immutable parameters | parameters and `self` can't be assigned or changed in place (`p.x = 1`, `n++`); local variables can. What a parameter points to can change: the value of a `*T`, and the elements of slices and maps, so a `mut fn` changes the value through `self`. A `mut fn` can be called on a local variable (it takes its address) |
-| Shadowing `:=` | when no name on the left of `:=` is new, it declares new variables that shadow the old ones for the rest of the block, possibly of other types: `srv := connect(srv)`; when some name is new, the others are assigned, as in Go |
-| Patterns in `if` and `for` | `if pattern := x { ... } else ...`: the block runs if the enum, tuple or union value `x` matches the pattern (a pattern rather than plain names on the left of `:=`), with its bindings in scope; need not be exhaustive. `for pattern := x { ... }` loops while `x` matches |
-| Constants | `const`, as in Go, without `iota` |
+| Declarations | `val x = v` declares a name that can't be assigned (`x = 1`, `x++` are errors; its fields, elements and `mut fn` methods can still change it), `var x = v` one that can; `val a, b = f()`, `val x T = v`, `var x T`. Each declares all its names: a name already declared in the block is shadowed for the rest of it, possibly with another type (`val srv = connect(srv)`), so there is no "no new variables" error. A `val` whose values are all constant is a constant (`val n = 4; var buf [n]byte`). An unused `val` or `var` is an error. They work in statement headers (`if val x = f(); x > 0`, `for var i = 0; i < n; i++`, `switch val x = v; x`). Go's `x := v` is an error (`glosstool valvar` rewrites it) |
+| Range loops | `for x in xs` gives the elements of a slice, array, string (its runes) or List, and the keys of a map; `for i, x in xs` and `for k, v in m` give both; `for i in n` counts from 0 to n-1, and `for v in ch` receives until the channel is closed. Iterators (`Seq<T>`, generators) work the same way. Go's `for k, v := range x` is an error |
+| Patterns in `if` and `for` | `if val pattern = x { ... } else ...`: the block runs if the enum, tuple or union value `x` matches the pattern, with its bindings in scope; need not be exhaustive (`if val Some(u) = users.get(id)`, `if val .Rect(w, h) = s`, `if val (a, 0) = t`). `for val pattern = x { ... }` loops while `x` matches |
+| Constants | `const`, at package level, as in Go without `iota`; in a function, a `val` of constant values is a constant (`const` there is an error) |
 | `float` | the predeclared `float` is `float64` |
 | Type match | `switch typeof(x) { case T: ... }` or `match typeof(x) { T => ... }` matches the type of an interface value (replacing Go's `x.(type)`, which Gloss rejects; `glosstool typeof` rewrites it), a union, or a type parameter's value; in each case `x` (a variable or a field path like `s.state`) has the case's type. On a type parameter limited to a list of types the cases must cover it, statically: no interface or dispatch is involved in the Odin compiler. Works as a switch expression |
 | Union constraints | a union type used as a constraint is the set of its members: `type State = Pending \| Connected`; `type Server<T State> struct { state T }` |
@@ -178,13 +189,13 @@ fn validate(o Order) Result<Order, error> { todo "check stock levels" }
 | `echo` | `echo x` (or `echo(x)`) prints `file:line` and `x` in Gloss syntax (`inspect(x)`) to standard error and evaluates to `x`; the compiler warns about each one |
 | `todo` | `todo` and `todo "message"` (the message is the rest of the expression: `todo "area of " + name`): an expression of any (expected) type, or a statement ending a function, that panics if evaluated; the compiler warns about each one. `todo("message")` is an error |
 | `inspect` | `inspect(v)` returns `v` in Gloss syntax: `Point(X: 1)`, `[1, 2]`, `{"a": 1}`, `Shape.Rect(w: 2, h: 3)`, `Some(3)` |
-| `unwrap`, `okOr` | `o.unwrap(fallback)` on `Option` and `Result` always takes the value to use instead; nothing in the prelude panics. `o.okOr(err)` turns an `Option` into a `Result`, for `?`: `k, v := strings.cut(s, "=").okOr(errBad)?` |
+| `unwrap`, `okOr` | `o.unwrap(fallback)` on `Option` and `Result` always takes the value to use instead; nothing in the prelude panics. `o.okOr(err)` turns an `Option` into a `Result`, for `?`: `val k, v = strings.cut(s, "=").okOr(errBad)?` |
 | `clone`, `matches` | `clone x` is a deep copy (slices, maps, pointers, structs, enums, tuples; strings are shared, channels and functions copied as references); `matches(a, b)` is deep equality (nil and empty slices or maps are equal). For types known at compile time the compiler generates a copy or comparison function per type (`reflectdata/gloss_deep.go`); generic code uses the prelude's reflective versions |
 | Generators | a function returning `iter.Seq<T>` (or `iter.Seq2`, `Seq<T>`) with `yield v` statements is an iterator; stopping the loop early stops it |
 | Tasks | no syntax: `sync.spawn(() => f(x))` runs a function in a new goroutine and returns a `sync.Task<T>` of its result; `t.wait()` waits and returns it, `t.done()` reports whether it has. An arrow function whose block returns no value, `spawn(() => { work() })`, gives a `Task<void>` (it calls `sync.spawnVoid`). `go`, `spawn f(x)` and `spawn { ... }` are errors in Gloss code |
-| Channels | no syntax: `sync.Channel<T>` (a named `chan T` with methods) is made with `Channel<T>()`, `Channel<T>(n)` or `Channel<T>(buffer: n)`; `ch.send(v)`, `ch.receive()` (an `Option<T>`, None once closed and empty), `ch.close()`; `for v := range ch` until closed. `sync.after(d)` is a Channel that receives the time once, after d. Channel types (`chan T`), `<-ch` and `ch <- v` are errors in Gloss code |
+| Channels | no syntax: `sync.Channel<T>` (a named `chan T` with methods) is made with `Channel<T>()`, `Channel<T>(n)` or `Channel<T>(buffer: n)`; `ch.send(v)`, `ch.receive()` (an `Option<T>`, None once closed and empty), `ch.close()`; `for v in ch` until closed. `sync.after(d)` is a Channel that receives the time once, after d. Channel types (`chan T`), `<-ch` and `ch <- v` are errors in Gloss code |
 | Select | `sync.select(cases...)` waits for the first ready case and returns its function's result: `ch.onReceive(v => ...)` (v an Option), `ch.onSend(x, () => ...)`, `sync.otherwise(() => ...)` (when nothing is ready). A call whose cases are written in it compiles to Go's `select` statement (the parser lowers it, inlining the cases' arrow functions); cases built elsewhere (`select(...cases)`) run through reflection. The `select` statement is an error in Gloss code |
-| Go interop | import any Go package; calls of functions returning `(..., error)` used as a single value are `Result`s, while `v, err := f()` still works |
+| Go interop | import any Go package; calls of functions returning `(..., error)` used as a single value are `Result`s, while `val v, err = f()` still works |
 
 ### Removed from Go
 
@@ -195,6 +206,9 @@ layer between Gloss and Go):
 | Removed | Instead |
 |---|---|
 | `new` | `&T(...)` |
+| `x := v` | `val x = v`, or `var x = v` to assign `x` later |
+| `for k, v := range x` | `for k, v in x` (`for x in xs` for the elements) |
+| `const` in a function | `val n = 4` (a val of constant values is a constant) |
 | `nil` as a pointer | `?*T` (`Option<*T>`); pointers are never nil |
 | Changing parameters and receivers | a local copy, a new value returned, a pointer, or a `mut fn` |
 | `type T struct {...}`, methods `fn (r T) m()` | `struct T { ... fn m() ... }` with `self` |
@@ -244,7 +258,7 @@ translates a Go package to a first draft (in the earlier syntax:
   errors), hover (with doc comments and the builtins' documentation), go
   to definition (also into Go and the standard library), references and
   rename (across the module's packages), document highlights, signature
-  help, semantic tokens, inlay hints (the types of := variables),
+  help, semantic tokens, inlay hints (the types of val and var names),
   completion (scope, fields, methods, package members, and the variants
   of the enum a pattern, argument, assignment or returned value expects),
   document and workspace symbols,
@@ -274,6 +288,16 @@ translates a Go package to a first draft (in the earlier syntax:
   (moving methods across files and renaming receivers to `self`), and
   `.collect()` where an eager collection method's result was used as a
   list, and type parameters and arguments from `[]` to `<>`.
+- `go tool glosstool valvar [-n] packages...` rewrites `:=`, range loops,
+  `if P := v` and local constants to `val`, `var`, `for ... in` and
+  `if val P = v`, using the code's types: a name becomes `var` where it is
+  assigned (or a constant would mean something else: converted, shifted,
+  a divisor), and a `:=` that assigned a result, or a captured or
+  addressed variable, becomes declarations and an assignment, since a
+  `val` would shadow the old variable. It type-checks each package for
+  this system, then for the others its files need. The patterns are
+  packages (`std`, `cmd`, `./...`) or directories of test programs.
+  `glosstool port` runs it on what it writes.
 - `go tool glosstool fix -tour [-w] files...` rewrites the `gleam-syntax`
   forms to the current syntax (`func`, `N :: v`, `if let`, `(f: v)`,
   `[k: v]`, `UnwrapOr`); they are compile errors now.

@@ -15,7 +15,9 @@ syntax:
   (`fn area = { areaCircle, areaRect }`);
 - arrow functions, switch expressions and patterns with guards, `x?`,
   `x is T`, `.Variant`, `...spread`, casts, `clone x`;
-- pattern tests `if Some(x) := v { ... }` and loops `for Some(e) := cur { ... }`;
+- declarations `val x = v` and `var x = v` (Go's `:=` is gone), range
+  loops `for k, v in m`, pattern tests `if val Some(x) = v { ... }` and
+  loops `for val Some(e) = cur { ... }`;
 - constructors with labeled arguments (`User(name: "a")`, `f(:a, :b)`),
   object literals (`{f: v}`, `{...s, f: v}`, `{1, 2}`, `{"a": 1}`, `{}`)
   and list literals (`[1, 2]`);
@@ -44,6 +46,10 @@ require('nvim-treesitter.parsers').gloss = {
   filetype = 'gloss',
 }
 ```
+
+`val` is a keyword wherever a statement can start, so a variable named
+`val` at the start of a statement (`val = 1`, `for val in xs`) is a parse
+error here, although the compiler, which looks ahead, accepts it.
 
 `echo` and `todo` are keywords in this grammar, although Gloss lets them
 be shadowed, so code using a package or variable named `echo` (such as
