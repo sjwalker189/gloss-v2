@@ -18,13 +18,14 @@ GLOSSBOOTSTRAP=1 go install cmd/go cmd/compile cmd/link cmd/asm cmd/compile/glos
 # The toolchain written in Gloss (doc/gloss/selfhost.md): glossc, glossasm
 # and glosslink, which the go command uses in place of compile, asm and
 # link when they are installed (GLOSSBOOTSTRAP=1 uses Go's), and gloss,
-# the go command in Gloss, which bin/gloss is. They are installed only if
+# the go command in Gloss, which bin/gloss is, and glosstool (gloss fmt,
+# gloss lsp), over the Go one. They are installed only if
 # their translation (cmd/glossc/goport) is of the current Go sources;
 # otherwise bin/gloss is bin/go under the name the toolchain looks for.
 goport=$GOROOT/src/cmd/glossc/goport
 tools=$GOROOT/pkg/tool/$(go env GOHOSTOS)_$(go env GOHOSTARCH)
 if [ "$(cat "$goport/SOURCES" 2>/dev/null)" = "$("$goport/stamp.sh")" ]; then
-	GLOSSBOOTSTRAP=1 go install cmd/glossc cmd/glossc/glossasm cmd/glossc/glosslink cmd/glossc/gloss
+	GLOSSBOOTSTRAP=1 go install cmd/glossc cmd/glossc/glossasm cmd/glossc/glosslink cmd/glossc/gloss cmd/glossc/glosstool
 	rm -f "$GOROOT/bin/gloss"
 	cp "$tools/gloss" "$GOROOT/bin/gloss"
 else

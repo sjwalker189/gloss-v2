@@ -24,8 +24,8 @@ import (
 // signature help, and the conversion of positions between the protocol's
 // UTF-16 columns and the byte columns of the checker.
 
-// A ref is an occurrence of an object's name in the package's source.
-type ref struct {
+// A refLoc is an occurrence of an object's name in the package's source.
+type refLoc struct {
 	path string
 	pos  position // 0-based, byte column
 	len  int      // bytes of the name in the source
@@ -34,7 +34,7 @@ type ref struct {
 
 // refs returns the occurrences of the object named at p in path, in the
 // package's files, and the object.
-func (ps *pkgState) refs(path string, p position) ([]ref, types2.Object) {
+func (ps *pkgState) refs(path string, p position) ([]refLoc, types2.Object) {
 	n := ps.nameAt(path, p)
 	if n == nil || ps.info == nil {
 		return nil, nil
@@ -43,8 +43,8 @@ func (ps *pkgState) refs(path string, p position) ([]ref, types2.Object) {
 	if obj == nil {
 		return nil, nil
 	}
-	var out []ref
-	seen := make(map[ref]bool)
+	var out []refLoc
+	seen := make(map[refLoc]bool)
 	add := func(name *syntax.Name, def bool) {
 		file := name.Pos().Base().Filename()
 		if _, ok := ps.files[file]; !ok {
@@ -54,7 +54,7 @@ func (ps *pkgState) refs(path string, p position) ([]ref, types2.Object) {
 		if !ps.isSourceText(file, line, col, name.Value) {
 			return // a name the checker added
 		}
-		r := ref{file, position{line, col}, len(name.Value), def}
+		r := refLoc{file, position{line, col}, len(name.Value), def}
 		if !seen[r] {
 			seen[r] = true
 			out = append(out, r)
@@ -98,7 +98,7 @@ func origin(obj types2.Object) types2.Object {
 // importerRefs returns the uses of obj, declared in the package ps, in
 // the packages of the module that import it. Their objects come from
 // export data, so they are matched by the position of the declaration.
-func (s *server) importerRefs(ps *pkgState, obj types2.Object) []ref {
+func (s *server) importerRefs(ps *pkgState, obj types2.Object) []refLoc {
 	if obj == nil || obj.Pkg() == nil || obj.Pkg() != ps.pkg || !obj.Pos().IsKnown() {
 		return nil
 	}
@@ -120,7 +120,7 @@ func (s *server) importerRefs(ps *pkgState, obj types2.Object) []ref {
 	}
 	pkgPath := obj.Pkg().Path()
 	quoted := []byte(strconv.Quote(pkgPath))
-	var out []ref
+	var out []refLoc
 	root := moduleRoot(ps.dir)
 	s.mu.Lock()
 	if r := uriToPath(s.root); s.root != "" && (ps.dir == r || strings.HasPrefix(ps.dir, r+string(filepath.Separator))) {
@@ -178,7 +178,7 @@ func (s *server) importerRefs(ps *pkgState, obj types2.Object) []ref {
 				file := name.Pos().Base().Filename()
 				line, col := int(name.Pos().Line())-1, int(name.Pos().Col())-1
 				if _, ok := other.files[file]; ok && other.isSourceText(file, line, col, name.Value) {
-					out = append(out, ref{file, position{line, col}, len(name.Value), false})
+					out = append(out, refLoc{file, position{line, col}, len(name.Value), false})
 				}
 			}
 			for f, ls := range other.lines {

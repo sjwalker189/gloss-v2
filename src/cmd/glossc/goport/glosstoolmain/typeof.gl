@@ -1,0 +1,173 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package glosstoolmain
+
+
+// glosstool typeof rewrites Go's type switches to Gloss's switch typeof:
+//
+//	switch x.(type) {             switch typeof(x) {
+//	switch x := x.(type) {        switch typeof(x) {
+//	switch v := e.(type) {        switch v := e; typeof(v) {
+//	switch x.(type) {             switch typeof(any(x)) {
+//	  ... x = y ...                 (when a case assigns to x)
+//
+// Each keeps its meaning: in a case, the switched name has the case's
+// type, except in the last form, where x is not narrowed because a case
+// assigns to it. A type switch that already has an init statement is reported, to
+// rewrite by hand.
+
+import (
+	"bytes"
+	"flag"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+
+	"cmd/glossc/goport/syntax"
+)
+
+fn runTypeof(args []string) int {
+	fs := flag.newFlagSet("typeof", flag.exitOnError)
+	write := fs.bool("w", false, "write the result to the files instead of standard output")
+	fs.parse(args)
+	status := 0
+	for _, name := range fs.args() {
+		src, err := os.readFile(name).get()
+		if err != nil {
+			fmt.fprintln(os.stderr, err)
+			status = 1
+			continue
+		}
+		out, todo_, err := rewriteTypeSwitches(name, src)
+		if err != nil {
+			fmt.fprintln(os.stderr, err)
+			status = 1
+			continue
+		}
+		for _, t := range todo_ {
+			fmt.fprintf(os.stderr, "%s: type switch with an init statement: rewrite by hand\n", t)
+			status = 1
+		}
+		if *write {
+			if !bytes.equal(out, src) {
+				if err := os.writeFile(name, out, 0o666); err != nil {
+					fmt.fprintln(os.stderr, err)
+					status = 1
+				}
+			}
+		} else {
+			os.stdout.write(out)
+		}
+	}
+	return status
+}
+
+// rewriteTypeSwitches rewrites the type switches of the Gloss file src.
+// It returns the positions of those it left alone.
+fn rewriteTypeSwitches(name string, src []byte) ([]byte, []string, error) {
+	f, err := parseGloss(name, src)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Byte offsets of the starts of the lines.
+	lines := []int([0])
+	for i, c := range src {
+		if c == '\n' {
+			lines = append(lines, i+1)
+		}
+	}
+	off := fn(p syntax.Pos) int { return lines[p.line()-1] + int(p.col()) - 1 }
+
+	struct Edit {
+		start, end int
+		text       string
+	}
+	var edits []Edit
+	var todo_ []string
+	syntax.inspect(f, fn(n syntax.Node) bool {
+		s, ok := n.(*syntax.SwitchStmt)
+		if !ok {
+			return true
+		}
+		g, ok := s.tag.(*syntax.TypeSwitchGuard)
+		if !ok {
+			return true
+		}
+		if s.init != nil {
+			// switch init; v := x.(type) { ... } is
+			// { init; switch v := x; typeof(v) { ... } }.
+			is_ := off(syntax.startPos(s.init))
+			gs := off(syntax.startPos(g.x))
+			if g.lhs != nil {
+				gs = off(g.lhs.pos())
+			}
+			semi := bytes.lastIndexByte(src[:gs], ';')
+			ss := off(s.pos())
+			if semi < is_ || !s.rbrace.isKnown() {
+				todo_ = append(todo_, s.pos().string())
+				return true
+			}
+			rb := off(s.rbrace)
+			edits = append(edits,
+				Edit(ss, ss, "{\n" + string(src[is_:semi]) + "\n"),
+				Edit(is_, semi + 1, ""),
+				Edit(rb + 1, rb + 1, "\n}"))
+		}
+		xs := off(syntax.startPos(g.x))
+		end := bytes.index(src[xs:], []byte(".(type)"))
+		if end < 0 {
+			todo_ = append(todo_, s.pos().string())
+			return true
+		}
+		end += xs
+		x := string(src[xs:end])
+		start := xs
+		var text string
+		switch {
+		case g.lhs == nil && assignsName(s, x):
+			text = "typeof(any(" + x + "))"
+		case g.lhs == nil:
+			text = "typeof(" + x + ")"
+		case isName(g.x, g.lhs.value):
+			start = off(g.lhs.pos())
+			text = "typeof(" + x + ")"
+		default:
+			start = off(g.lhs.pos())
+			text = g.lhs.value + " := " + x + "; typeof(" + g.lhs.value + ")"
+		}
+		edits = append(edits, Edit(start, end + len(".(type)"), text))
+		return true
+	})
+	sort.sliceStable(edits, fn(i, j int) bool { return edits[i].start > edits[j].start })
+	out := append([]byte(nil), src...)
+	for _, e := range edits {
+		out = append(out[:e.start], append([]byte(e.text), out[e.end:]...)...)
+	}
+	return out, todo_, nil
+}
+
+fn isName(e syntax.Expr, name string) bool {
+	n, ok := syntax.unparen(e).(*syntax.Name)
+	return ok && n.value == name && !strings.contains(name, ".")
+}
+
+// assignsName reports whether a case of s assigns to the name x (x = v).
+fn assignsName(s *syntax.SwitchStmt, x string) bool {
+	found := false
+	for _, c := range s.body {
+		syntax.inspect(c, fn(n syntax.Node) bool {
+			if as, ok := n.(*syntax.AssignStmt); ok && as.op != syntax.def {
+				for _, lhs := range syntax.unpackListExpr(as.lhs) {
+					if isName(lhs, x) {
+						found = true
+					}
+				}
+			}
+			return !found
+		})
+	}
+	return found
+}

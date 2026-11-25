@@ -1200,6 +1200,17 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 				o := x.off(n.Pos())
 				x.replace(o, o+len(n.Value), c)
 			}
+		case *syntax.BasicLit:
+			if n.Kind == syntax.StringLit && strings.HasPrefix(n.Value, "`") && strings.Contains(n.Value, "${") {
+				// A raw string with ${ would be a template literal: \${
+				// stands for ${.
+				o := x.off(n.Pos())
+				for i := 0; i+1 < len(n.Value); i++ {
+					if n.Value[i] == '$' && n.Value[i+1] == '{' {
+						x.replace(o+i, o+i, "\\")
+					}
+				}
+			}
 		case *syntax.TypeDecl:
 			for _, tp := range n.TParamList {
 				p.parenTerms(x, tp.Type)

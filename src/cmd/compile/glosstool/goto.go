@@ -275,7 +275,7 @@ func retarget(x *fixer, body *syntax.BlockStmt, list []syntax.Stmt, branches []*
 			target = cont
 		}
 		bo := x.off(b.Pos())
-		x.replace(bo, bo+len(b.Tok.String()), b.Tok.String()+" "+name(target))
+		x.replace(bo, bo+len(branchWord(b.Tok)), branchWord(b.Tok)+" "+name(target))
 	}
 	return true
 }
@@ -342,4 +342,17 @@ func terminating(s syntax.Stmt) bool {
 		}
 	}
 	return false
+}
+
+// branchWord returns the keyword of the branch statement token tok.
+func branchWord(tok syntax.Token) string {
+	switch tok {
+	case syntax.Break:
+		return "break"
+	case syntax.Continue:
+		return "continue"
+	case syntax.Goto:
+		return "goto"
+	}
+	return "fallthrough"
 }

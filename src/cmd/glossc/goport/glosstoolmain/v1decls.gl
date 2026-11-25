@@ -1,0 +1,579 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package glosstoolmain
+
+import (
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+
+	"cmd/glossc/goport/syntax"
+	"cmd/glossc/goport/types2"
+)
+
+// A v1Type is a type declaration being rewritten by v1Decls.
+struct V1Type {
+	file    *IdiomFile
+	decl    *syntax.TypeDecl
+	methods []string // the methods moving into its braces, as text
+	local   bool     // declared in a function
+}
+
+// v1Decls rewrites the type declarations of p to keyword declarations
+// and moves the methods into their types' braces.
+fn v1Decls(p *IdiomPkg) {
+	types := map<string, *V1Type>({})
+	var order []*V1Type
+	for _, f := range p.files {
+		for _, d := range f.ast.declList {
+			if td, ok := d.(*syntax.TypeDecl); ok && !td.keyword {
+				t := &V1Type(file: f, decl: td)
+				types[td.name.value] = t
+				order = append(order, t)
+			}
+		}
+		syntax.inspect(f.ast, fn(n syntax.Node) bool {
+			if ds, ok := n.(*syntax.DeclStmt); ok {
+				for _, d := range ds.declList {
+					if td, ok := d.(*syntax.TypeDecl); ok && !td.keyword {
+						order = append(order, &V1Type(file: f, decl: td, local: true))
+					}
+				}
+			}
+			return true
+		})
+	}
+	// The methods, in file order.
+	extends := map<V1ExtendKey, *V1Extend>({})
+	var keys []V1ExtendKey // in order
+	for _, f := range p.files {
+		for _, d := range f.ast.declList {
+			fd, ok := d.(*syntax.FuncDecl)
+			if !ok || fd.recv == nil || fd.method {
+				continue
+			}
+			base, tparams, ptr := v1RecvBase(fd.recv.Type)
+			t := types[base]
+			if t == nil {
+				fmt.fprintf(os.stderr, "%s:%d: method %s: no declaration of %s in the package\n", f.name, fd.pos().line(), fd.name.value, base)
+				continue
+			}
+			if t.file != f && portBase {
+				// The base layer keeps a method in its own file (which
+				// may be for one system or architecture only), in an
+				// extend block there.
+				text, ok := v1MethodText(p, f, fd, t, tparams, ptr)
+				if !ok {
+					continue
+				}
+				key := V1ExtendKey(f, base)
+				if extends[key] == nil {
+					// The block replaces the first method.
+					start, end := v1MethodRange(f, fd)
+					extends[key] = &V1Extend(decl: t.decl, start: start, end: end)
+					keys = append(keys, key)
+				} else {
+					v1RemoveMethod(f, fd)
+				}
+				extends[key].methods = append(extends[key].methods, text)
+				continue
+			}
+			if t.file.test != f.test {
+				fmt.fprintf(os.stderr, "%s:%d: method %s of %s is in a test file but %s isn't: move it by hand\n", f.name, fd.pos().line(), fd.name.value, base, base)
+				continue
+			}
+			if t.decl.alias {
+				// A method of an alias of a type of the package
+				// (type token = Token) is the type's.
+				if n, ok := t.decl.Type.(*syntax.Name); ok && types[n.value] != nil && !types[n.value].decl.alias {
+					t = types[n.value]
+				}
+			}
+			if t.decl.alias {
+				fmt.fprintf(os.stderr, "%s:%d: method %s of alias %s: move it by hand\n", f.name, fd.pos().line(), fd.name.value, base)
+				continue
+			}
+			text, ok := v1MethodText(p, f, fd, t, tparams, ptr)
+			if !ok {
+				continue
+			}
+			t.methods = append(t.methods, text)
+			v1RemoveMethod(f, fd)
+		}
+	}
+	for _, t := range order {
+		v1RewriteType(p, t)
+	}
+	for _, key := range keys {
+		e := extends[key]
+		head := key.base
+		var params []string
+		for _, tp := range e.decl.tParamList {
+			if tp.name != nil {
+				params = append(params, tp.name.value)
+			}
+		}
+		if len(params) > 0 {
+			head += "<" + strings.join(params, ", ") + ">"
+		}
+		key.file.x.replace(e.start, e.end, "extend "+head+" {\n"+v1Indent(e.methods, "\t")+"}\n\n")
+	}
+}
+
+// A v1ExtendKey names the extend block of a file for a type.
+struct V1ExtendKey {
+	file *IdiomFile
+	base string
+}
+
+// A v1Extend is an extend block being written: the methods of a type
+// declared in another file of the package.
+struct V1Extend {
+	decl       *syntax.TypeDecl
+	start, end int      // where it goes: its first method's place
+	methods    []string // as text
+}
+
+// v1RemoveMethod removes the method fd and its doc comment from f.
+fn v1RemoveMethod(f *IdiomFile, fd *syntax.FuncDecl) {
+	start, end := v1MethodRange(f, fd)
+	f.x.replace(start, end, "")
+}
+
+// v1MethodRange returns the extent of the method fd in f, with its doc
+// comment and the line end, and a blank line after it if one is before it.
+fn v1MethodRange(f *IdiomFile, fd *syntax.FuncDecl) (int, int) {
+	x := f.x
+	start := v1DocStart(x, x.lineStartOf(x.off(fd.pos())))
+	end := v1FuncEnd(x, fd)
+	for end < len(x.src) && x.src[end] != '\n' {
+		end++
+	}
+	if end < len(x.src) {
+		end++
+	}
+	// and a blank line after it, if one is before it too
+	if end < len(x.src) && x.src[end] == '\n' && (start == 0 || start >= 2 && x.src[start-1] == '\n' && x.src[start-2] == '\n') {
+		end++
+	}
+	return start, end
+}
+
+// v1RecvBase returns the name of the base type of the receiver type e,
+// its type parameter names, and whether it is a pointer.
+fn v1RecvBase(e syntax.Expr) (base string, tparams []*syntax.Name, ptr bool) {
+	e_ := e
+	e_ = syntax.unparen(e_)
+	if op, ok := e_.(*syntax.Operation); ok && op.op == syntax.mul && op.y == nil {
+		ptr = true
+		e_ = syntax.unparen(op.x)
+	}
+	if ix, ok := e_.(*syntax.IndexExpr); ok {
+		for _, a := range syntax.unpackListExpr(ix.index) {
+			if n, ok := a.(*syntax.Name); ok {
+				tparams = append(tparams, n)
+			}
+		}
+		e_ = ix.x
+	}
+	if n, ok := e_.(*syntax.Name); ok {
+		base = n.value
+	}
+	return
+}
+
+// v1DocStart returns the start of the comment lines just above the line
+// starting at o (or o).
+fn v1DocStart(x *Fixer, o int) int {
+	o_ := o
+	o_ = v1CommentsAbove(x, o_)
+	// Directives apply across blank lines (//go:nocheckptr, a blank line,
+	// then the doc comment): a block of comments with one goes too.
+	for o_ > 0 {
+		blank := x.lineStartOf(o_ - 1)
+		if strings.trimSpace(string(x.src[blank:o_-1])) != "" || blank == 0 {
+			break
+		}
+		start := v1CommentsAbove(x, blank)
+		if start == blank || !strings.contains(string(x.src[start:blank]), "//go:") {
+			break
+		}
+		o_ = start
+	}
+	return o_
+}
+
+// v1CommentsAbove returns the start of the comment lines just above the
+// line starting at o (or o).
+fn v1CommentsAbove(x *Fixer, o int) int {
+	o_ := o
+	for o_ > 0 {
+		prev := x.lineStartOf(o_ - 1)
+		line := strings.trimSpace(string(x.src[prev : o_-1]))
+		if !strings.hasPrefix(line, "//") {
+			break
+		}
+		o_ = prev
+	}
+	return o_
+}
+
+// v1MethodText returns the text of the method fd as it is written in its
+// type's braces (unindented).
+fn v1MethodText(p *IdiomPkg, f *IdiomFile, fd *syntax.FuncDecl, t *V1Type, tparams []*syntax.Name, ptr bool) (string, bool) {
+	x := f.x
+	declStart := x.lineStartOf(x.off(fd.pos()))
+	docStart := v1DocStart(x, declStart)
+	end := v1FuncEnd(x, fd)
+	src := x.src[declStart:end]
+	// Renames inside the method: the receiver to self, and the receiver's
+	// type parameters to the type's.
+	renames := map<types2.Object, string>({})
+	recvName := ""
+	if fd.recv.name != nil && fd.recv.name.value != "_" && fd.recv.name.value != "self" {
+		recvName = fd.recv.name.value
+		if obj := p.info.defs[fd.recv.name]; obj != nil {
+			renames[obj] = "self"
+		}
+	}
+	var declParams []string
+	for _, tp := range t.decl.tParamList {
+		if tp.name != nil {
+			declParams = append(declParams, tp.name.value)
+		}
+	}
+	for i, n := range tparams {
+		if i < len(declParams) && n.value != declParams[i] && n.value != "_" {
+			if obj := p.info.defs[n]; obj != nil {
+				renames[obj] = declParams[i]
+			}
+		}
+	}
+	struct Rename {
+		start, end int
+		text       string
+	}
+	var edits []Rename
+	// Locals of the method named like the receiver keep their names.
+	shadows := map<types2.Object, bool>({})
+	// A value receiver that the method changes (r.f = v, &r) is copied
+	// first, as Gloss's receivers are immutable: r := self.
+	copyRecv := false
+	var recvObj types2.Object
+	if recvName != "" && fd.body != nil {
+		recvObj = p.info.defs[fd.recv.name]
+		var root fn(e syntax.Expr) types2.Object
+		root = fn(e syntax.Expr) types2.Object {
+			switch e := syntax.unparen(e); typeof(e) {
+			case *syntax.Name:
+				return p.info.uses[e]
+			case *syntax.SelectorExpr:
+				if t := p.info.types[e.x].Type; t != nil {
+					if _, isPtr := t.underlying().(*types2.Pointer); isPtr {
+						return nil
+					}
+				}
+				return root(e.x)
+			case *syntax.IndexExpr:
+				if t := p.info.types[e.x].Type; t != nil {
+					if _, isArray := t.underlying().(*types2.Array); !isArray {
+						return nil
+					}
+				}
+				return root(e.x)
+			}
+			return nil
+		}
+		syntax.inspect(fd.body, fn(n syntax.Node) bool {
+			switch typeof(n) {
+			case *syntax.Name:
+				if obj := p.info.defs[n]; obj != nil && n.value == recvName {
+					shadows[obj] = true
+				}
+			case *syntax.AssignStmt:
+				for _, l := range syntax.unpackListExpr(n.lhs) {
+					if n.op != syntax.def && recvObj != nil && root(l) == recvObj {
+						copyRecv = !ptr
+					}
+				}
+			case *syntax.Operation:
+				if n.op == syntax.and && n.y == nil && recvObj != nil && root(n.x) == recvObj {
+					copyRecv = !ptr
+				}
+			}
+			return true
+		})
+		if portBase {
+			copyRecv = false // (the base layer's receivers are Go's, variables)
+		}
+		if copyRecv {
+			delete(renames, recvObj)
+			o := x.off(fd.body.pos()) + 1 // past {
+			edits = append(edits, Rename(o - declStart, o - declStart, "\n\t" + recvName + " := self"))
+		}
+	}
+	ok := true
+	if fd.body != nil {
+		syntax.inspect(fd, fn(n syntax.Node) bool {
+			nm, isName := n.(*syntax.Name)
+			if !isName {
+				return true
+			}
+			if obj := p.info.defs[nm]; obj != nil && nm.value == "self" && fd.recv.name != nil && nm != fd.recv.name {
+				// The method's own self (noder's pkgInit) is self_.
+				renames[obj] = "self_"
+				o := x.off(nm.pos())
+				if o >= declStart && o+len("self") <= end {
+					edits = append(edits, Rename(o - declStart, o + len("self") - declStart, "self_"))
+				}
+				return true
+			}
+			if obj := p.info.defs[nm]; obj != nil && recvName != "" && nm.value == recvName && nm != fd.recv.name {
+				fmt.fprintf(os.stderr, "%s:%d: method %s declares another %s: check the renames by hand\n", f.name, nm.pos().line(), fd.name.value, recvName)
+			}
+			obj := p.info.uses[nm]
+			to, doRename := renames[obj]
+			if !doRename && !copyRecv && recvName != "" && nm != fd.recv.name && p.info.defs[nm] == nil && !shadows[obj] {
+				// The receiver by name: narrowing (typeof, is) makes
+				// new variables of it and its field paths.
+				o := x.off(nm.pos())
+				if o+len(recvName) <= len(x.src) && string(x.src[o:o+len(recvName)]) == recvName && (o+len(recvName) == len(x.src) || !isIdentByte(x.src[o+len(recvName)])) && (o == 0 || x.src[o-1] != '.') {
+					if v, isVar := obj.(*types2.Var); obj == nil || isVar && !v.isField() {
+						to, doRename = "self", true
+					}
+				}
+			}
+			if obj != nil || doRename {
+				if doRename {
+					o := x.off(nm.pos())
+					// (the checker may have changed nm.Value: use the source)
+					e := o
+					for e < len(x.src) && isIdentByte(x.src[e]) {
+						e++
+					}
+					if o >= declStart && e <= end {
+						edits = append(edits, Rename(o - declStart, e - declStart, to))
+					}
+				}
+			}
+			return true
+		})
+	}
+	if !ok {
+		return "", false
+	}
+	sort.slice(edits, fn(i, j int) bool { return edits[i].start < edits[j].start })
+	var b strings.Builder
+	// The doc comment, as it is.
+	b.write(x.src[docStart:declStart])
+	// [pub ][mut ]fn name...: drop "fn (r T) " and the "pub " stays.
+	head := string(src)
+	nameOff := x.off(fd.name.pos()) - declStart
+	fnOff := stringsIndex(head, "fn")
+	if fnOff < 0 || fnOff > nameOff {
+		fmt.fprintf(os.stderr, "%s:%d: method %s: can't find fn\n", f.name, fd.pos().line(), fd.name.value)
+		return "", false
+	}
+	b.writeString(head[:fnOff])
+	if ptr {
+		b.writeString("mut ")
+	}
+	b.writeString("fn ")
+	pos := nameOff
+	for _, e := range edits {
+		if e.start < pos {
+			continue // (in the receiver)
+		}
+		b.writeString(head[pos:e.start])
+		b.writeString(e.text)
+		pos = e.end
+	}
+	b.writeString(head[pos:])
+	return b.string(), true
+}
+
+fn isIdentByte(c byte) bool {
+	return c == '_' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c >= 0x80
+}
+
+// v1RewriteType rewrites the declaration of t, with the methods moving
+// into it.
+fn v1RewriteType(p *IdiomPkg, t *V1Type) {
+	x := t.file.x
+	d := t.decl
+	if d.group != nil {
+		fmt.fprintf(os.stderr, "%s:%d: type %s is in a group: rewrite by hand\n", t.file.name, d.pos().line(), d.name.value)
+		return
+	}
+	nameOff := x.off(d.name.pos())
+	// the type keyword before the name
+	kwOff := nameOff - 1
+	for kwOff > 0 && (x.src[kwOff] == ' ' || x.src[kwOff] == '\t') {
+		kwOff--
+	}
+	kwOff -= len("type") - 1
+	if kwOff < 0 || string(x.src[kwOff:kwOff+4]) != "type" {
+		fmt.fprintf(os.stderr, "%s:%d: type %s: can't find the type keyword\n", t.file.name, d.pos().line(), d.name.value)
+		return
+	}
+	var kw string
+	switch typeof(d.Type) {
+	case *syntax.StructType:
+		kw = "struct"
+	case *syntax.EnumType:
+		kw = "enum"
+	case *syntax.InterfaceType:
+		kw = "interface"
+	}
+	indent := ""
+	if t.local {
+		ls := x.lineStartOf(kwOff)
+		indent = string(x.src[ls:kwOff])
+	}
+	methods := v1Indent(t.methods, indent+"\t")
+	if kw == "" || d.alias {
+		// type T U { methods }
+		if len(t.methods) == 0 {
+			return
+		}
+		end := typeEnd(x, d.Type)
+		x.replace(end, end, " {\n"+methods+indent+"}")
+		return
+	}
+	typOff := x.off(d.Type.pos())
+	if string(x.src[typOff:typOff+len(kw)]) != kw {
+		fmt.fprintf(os.stderr, "%s:%d: type %s: can't find %s\n", t.file.name, d.pos().line(), d.name.value, kw)
+		return
+	}
+	lb := typOff + len(kw)
+	for lb < len(x.src) && (x.src[lb] == ' ' || x.src[lb] == '\t') {
+		lb++
+	}
+	if lb >= len(x.src) || x.src[lb] != '{' {
+		fmt.fprintf(os.stderr, "%s:%d: type %s: can't find {\n", t.file.name, d.pos().line(), d.name.value)
+		return
+	}
+	rb, ok := x.match[lb]
+	if !ok {
+		return
+	}
+	// type Name[P] kw { -> kw Name[P] {
+	x.replace(kwOff, lb, kw+" "+strings.trimSpace(string(x.src[nameOff:typOff]))+" ")
+	if len(t.methods) == 0 {
+		return
+	}
+	body := string(x.src[lb+1 : rb])
+	if !strings.contains(body, "\n") {
+		// a one-line body: one member per line
+		var members []string
+		for _, m := range strings.split(body, ";") {
+			if m = strings.trimSpace(m); m != "" {
+				members = append(members, indent+"\t"+m+"\n")
+			}
+		}
+		text := "{\n" + strings.join(members, "")
+		if len(members) > 0 {
+			text += "\n"
+		}
+		x.replace(lb, rb+1, text+methods+indent+"}")
+		return
+	}
+	// before the closing brace's line
+	ls := x.lineStartOf(rb)
+	if strings.trimSpace(string(x.src[ls:rb])) != "" {
+		x.replace(rb, rb, "\n"+methods+indent)
+		return
+	}
+	sep := "\n"
+	if strings.trimSpace(body) == "" {
+		sep = ""
+	}
+	x.replace(ls, ls, sep+methods)
+}
+
+// v1Indent joins the methods, separated by blank lines, with each line
+// indented by indent (except the lines of multi-line raw strings).
+fn v1Indent(methods []string, indent string) string {
+	var b strings.Builder
+	for i, m := range methods {
+		if i > 0 {
+			b.writeString("\n")
+		}
+		inRaw := false
+		for _, line := range strings.splitAfter(strings.trimRight(m, "\n")+"\n", "\n") {
+			if line == "" {
+				continue
+			}
+			if !inRaw && strings.trimSpace(line) != "" {
+				b.writeString(indent)
+			}
+			b.writeString(line)
+			if strings.count(v1StripStrings(line), "`")%2 == 1 {
+				inRaw = !inRaw
+			}
+		}
+	}
+	return b.string()
+}
+
+// v1StripStrings removes the "..." and '...' literals and the // comment
+// of line, leaving its backquotes.
+fn v1StripStrings(line string) string {
+	var b strings.Builder
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case c == '/' && i+1 < len(line) && line[i+1] == '/':
+			return b.string()
+		case c == '"' || c == '\'':
+			for i++; i < len(line) && line[i] != c; i++ {
+				if line[i] == '\\' {
+					i++
+				}
+			}
+		default:
+			b.writeByte(c)
+		}
+	}
+	return b.string()
+}
+
+// v1FuncEnd returns the offset just past the function declaration fd.
+fn v1FuncEnd(x *Fixer, fd *syntax.FuncDecl) int {
+	if fd.body != nil {
+		return x.off(fd.body.rbrace) + 1
+	}
+	return x.end(fd)
+}
+
+// typeEnd returns the offset just past the type expression t, including
+// the closing brackets that syntax.EndPos misses (the } of struct{} in
+// map<K, struct{}>): past every bracket opened within t.
+fn typeEnd(x *Fixer, t syntax.Expr) int {
+	start, end := x.off(syntax.startPos(t)), x.end(t)
+	// Brackets left on the line ({}> of struct{}>): a type declaration
+	// has nothing else after its type.
+	for o := end; o < len(x.src); o++ {
+		c := x.src[o]
+		if c == ' ' || c == '\t' {
+			continue
+		}
+		if stringsIndexByte("{}<>[]()", c) < 0 {
+			break
+		}
+		end = o + 1
+	}
+	for changed := true; changed; {
+		changed = false
+		for o := start; o < end; o++ {
+			if c, ok := x.match[o]; ok && c >= end {
+				end = c + 1
+				changed = true
+			}
+		}
+	}
+	return end
+}

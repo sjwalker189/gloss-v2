@@ -28,6 +28,7 @@ dst() {
 	cmd/go) echo "cmd/glossc/goport/gomain" ;;
 	cmd/link) echo "cmd/glossc/goport/linkmain" ;;
 	cmd/asm) echo "cmd/glossc/goport/asmmain" ;;
+	cmd/compile/glosstool) echo "cmd/glossc/goport/glosstoolmain" ;;
 	cmd/internal/*) echo "cmd/glossc/internal/${1#cmd/internal/}" ;;
 	*) echo "port.sh: no port path for $1" >&2; return 1 ;;
 	esac
@@ -151,6 +152,8 @@ all=(
 	cmd/go/internal/cmdflag cmd/internal/test2json cmd/go/internal/test
 	cmd/go/internal/tool cmd/go/internal/version cmd/go/internal/vet
 	cmd/go/internal/workcmd cmd/go
+	# glosstool (gloss fmt, gloss lsp).
+	cmd/compile/glosstool
 )
 pkgs=("$@")
 [ ${#pkgs[@]} -eq 0 ] && pkgs=("${all[@]}")
@@ -164,6 +167,9 @@ for p in "${pkgs[@]}"; do
 		;;
 	cmd/asm)
 		mainpkg asmmain
+		;;
+	cmd/compile/glosstool)
+		mainpkg glosstoolmain
 		;;
 	cmd/go)
 		# The go command's tests drive whole builds and scripts.

@@ -36,9 +36,9 @@ func v1Generics(p *idiomPkg, f *idiomFile) {
 		}
 		return o
 	}
-	// The closers a map type's value type adds after its own: the >
-	// of map<K, map<K2, V>> is at the same offset as the inner map's.
-	extraClose := map[*syntax.MapType]int{}
+	// The > of the map types, by offset: map<K, []map<K2, V>> ends two
+	// maps at one offset, which take one edit (equal edits are one).
+	closers := map[int]int{}
 	syntax.Inspect(f.ast, func(n syntax.Node) bool {
 		switch n := n.(type) {
 		case *syntax.FuncDecl:
@@ -62,11 +62,6 @@ func v1Generics(p *idiomPkg, f *idiomFile) {
 			if x.nextTok(close+1) == typeStart(x, n.Value) {
 				// Go's map[K]V
 				x.replace(close, close+1, ", ")
-				if inner, ok := n.Value.(*syntax.MapType); ok {
-					// map[K]map[K2]V: the inner map closes both.
-					extraClose[inner] = extraClose[n] + 1
-					break
-				}
 				end := x.end(n.Value)
 				if ft, ok := n.Value.(*syntax.FuncType); ok {
 					// (A func type ends after its parameters' ) at least.)
@@ -86,7 +81,7 @@ func v1Generics(p *idiomPkg, f *idiomFile) {
 						}
 					}
 				}
-				x.replace(end, end, strings.Repeat(">", 1+extraClose[n]))
+				closers[end]++
 			} else {
 				x.replace(close, close+1, ">")
 			}
@@ -97,6 +92,9 @@ func v1Generics(p *idiomPkg, f *idiomFile) {
 		}
 		return true
 	})
+	for end, n := range closers {
+		x.replace(end, end, strings.Repeat(">", n))
+	}
 }
 
 // v1Instance reports whether e, written x[...], instantiates a generic
