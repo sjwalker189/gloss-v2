@@ -1,0 +1,1006 @@
+// Copyright 2020 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssa
+
+import (
+	"cmd/glossc/goport/abi"
+	"cmd/glossc/goport/base"
+	"cmd/glossc/goport/ir"
+	"cmd/glossc/goport/types"
+	"cmd/glossc/goport/internal/src"
+	"fmt"
+)
+
+fn postExpandCallsDecompose(f *Func) {
+	decomposeUser(f)    // redo user decompose to cleanup after expand calls
+	decomposeBuiltin(f) // handles both regular decomposition and cleanup.
+}
+
+fn expandCalls(f *Func) {
+	// Convert each aggregate arg to a call into "dismantle aggregate, store/pass parts"
+	// Convert each aggregate result from a call into "assemble aggregate from parts"
+	// Convert each multivalue exit into "dismantle aggregate, store/return parts"
+	// Convert incoming aggregate arg into assembly of parts.
+	// Feed modified AST to decompose.
+
+	sp, _ := f.spSb()
+
+	x := &ExpandState(
+		f:               f,
+		debug:           f.pass.debug,
+		regSize:         f.config.regSize,
+		sp:              sp,
+		typs:            &f.config.types,
+		wideSelects:     make(map<*Value, *Value>),
+		commonArgs:      make(map<SelKey, *Value>),
+		commonSelectors: make(map<SelKey, *Value>),
+		memForCall:      make(map<ID, *Value>),
+	)
+
+	// For 32-bit, need to deal with decomposition of 64-bit integers, which depends on endianness.
+	if f.config.bigEndian {
+		x.firstOp = opInt64Hi
+		x.secondOp = opInt64Lo
+		x.firstType = x.typs.int32
+		x.secondType = x.typs.uInt32
+	} else {
+		x.firstOp = opInt64Lo
+		x.secondOp = opInt64Hi
+		x.firstType = x.typs.uInt32
+		x.secondType = x.typs.int32
+	}
+
+	// Defer select processing until after all calls and selects are seen.
+	var selects []*Value
+	var calls []*Value
+	var args []*Value
+	var exitBlocks []*Block
+
+	var m0 *Value
+
+	// Accumulate lists of calls, args, selects, and exit blocks to process,
+	// note "wide" selects consumed by stores,
+	// rewrite mem for each call,
+	// rewrite each OpSelectNAddr.
+	for _, b := range f.blocks {
+		for _, v := range b.values {
+			switch v.op {
+			case opInitMem:
+				m0 = v
+
+			case opClosureLECall, opInterLECall, opStaticLECall, opTailLECall, opTailLECallInter:
+				calls = append(calls, v)
+
+			case opArg:
+				args = append(args, v)
+
+			case opStore:
+				if a := v.args[1]; a.op == opSelectN && !canSSA(a.Type) {
+					if a.uses > 1 {
+						panic(fmt.errorf("Saw double use of wide SelectN %s operand of Store %s",
+							a.longString(), v.longString()))
+					}
+					x.wideSelects[a] = v
+				}
+
+			case opSelectN:
+				if v.Type == types.typeMem {
+					// rewrite the mem selector in place
+					call := v.args[0]
+					aux := call.aux.(*AuxCall)
+					mem := x.memForCall[call.ID]
+					if mem == nil {
+						v.auxInt = i64(aux.abiInfo.outRegistersUsed())
+						x.memForCall[call.ID] = v
+					} else {
+						panic(fmt.errorf("Saw two memories for call %v, %v and %v", call, mem, v))
+					}
+				} else {
+					selects = append(selects, v)
+				}
+
+			case opSelectNAddr:
+				call := v.args[0]
+				which := v.auxInt
+				aux := call.aux.(*AuxCall)
+				pt := v.Type
+				off := x.offsetFrom(x.f.entry, x.sp, aux.offsetOfResult(which), pt)
+				v.copyOf(off)
+			}
+		}
+
+		// rewrite function results from an exit block
+		// values returned by function need to be split out into registers.
+		if isBlockMultiValueExit(b) {
+			exitBlocks = append(exitBlocks, b)
+		}
+	}
+
+	// Convert each aggregate arg into Make of its parts (and so on, to primitive types)
+	for _, v := range args {
+		var rc RegisterCursor
+		a := x.prAssignForArg(v)
+		aux := x.f.ownAux
+		regs := a.registers
+		var offset i64
+		if len(regs) == 0 {
+			offset = a.frameOffset(aux.abiInfo)
+		}
+		auxBase := x.offsetFrom(x.f.entry, x.sp, offset, types.newPtr(v.Type))
+		rc.init(regs, aux.abiInfo, nil, auxBase, 0)
+		x.rewriteSelectOrArg(f.entry.pos, f.entry, v, v, m0, v.Type, rc)
+	}
+
+	// Rewrite selects of results (which may be aggregates) into make-aggregates of register/memory-targeted selects
+	for _, v := range selects {
+		if v.op == opInvalid {
+			continue
+		}
+
+		call := v.args[0]
+		aux := call.aux.(*AuxCall)
+		mem := x.memForCall[call.ID]
+		if mem == nil {
+			mem = call.block.newValue1I(call.pos, opSelectN, types.typeMem, i64(aux.abiInfo.outRegistersUsed()), call)
+			x.memForCall[call.ID] = mem
+		}
+
+		i := v.auxInt
+		regs := aux.regsOfResult(i)
+
+		// If this select cannot fit into SSA and is stored, either disaggregate to register stores, or mem-mem move.
+		if store := x.wideSelects[v]; store != nil {
+			// Use the mem that comes from the store operation.
+			storeAddr := store.args[0]
+			mem := store.args[2]
+			if len(regs) > 0 {
+				// Cannot do a rewrite that builds up a result from pieces; instead, copy pieces to the store operation.
+				var rc RegisterCursor
+				rc.init(regs, aux.abiInfo, nil, storeAddr, 0)
+				mem = x.rewriteWideSelectToStores(call.pos, call.block, v, mem, v.Type, rc)
+				store.copyOf(mem)
+			} else {
+				// Move directly from AuxBase to store target; rewrite the store instruction.
+				offset := aux.offsetOfResult(i)
+				auxBase := x.offsetFrom(x.f.entry, x.sp, offset, types.newPtr(v.Type))
+				// was Store dst, v, mem
+				// now Move dst, auxBase, mem
+				move_ := store.block.newValue3A(store.pos, opMove, types.typeMem, v.Type, storeAddr, auxBase, mem)
+				move_.auxInt = v.Type.size()
+				store.copyOf(move_)
+			}
+			continue
+		}
+
+		var auxBase *Value
+		if len(regs) == 0 {
+			offset := aux.offsetOfResult(i)
+			auxBase = x.offsetFrom(x.f.entry, x.sp, offset, types.newPtr(v.Type))
+		}
+		var rc RegisterCursor
+		rc.init(regs, aux.abiInfo, nil, auxBase, 0)
+		x.rewriteSelectOrArg(call.pos, call.block, v, v, mem, v.Type, rc)
+	}
+
+	rewriteCall := fn(v *Value, newOp Op, argStart int) {
+		// Break aggregate args passed to call into smaller pieces.
+		x.rewriteCallArgs(v, argStart)
+		v.op = newOp
+		rts := abi.registerTypes(v.aux.(*AuxCall).abiInfo.outParams())
+		v.Type = types.newResults(append(rts, types.typeMem))
+	}
+
+	// Rewrite calls
+	for _, v := range calls {
+		switch v.op {
+		case opStaticLECall:
+			rewriteCall(v, opStaticCall, 0)
+		case opTailLECall:
+			rewriteCall(v, opTailCall, 0)
+		case opTailLECallInter:
+			rewriteCall(v, opTailCallInter, 1)
+		case opClosureLECall:
+			rewriteCall(v, opClosureCall, 2)
+		case opInterLECall:
+			rewriteCall(v, opInterCall, 1)
+		}
+	}
+
+	// Rewrite results from exit blocks
+	for _, b := range exitBlocks {
+		v := b.controls[0]
+		x.rewriteFuncResults(v, b, f.ownAux)
+		b.setControl(v)
+	}
+
+}
+
+fn isBlockMultiValueExit(b *Block) bool {
+	return (b.kind == blockRet || b.kind == blockRetJmp) && b.controls[0] != nil && b.controls[0].op == opMakeResult
+}
+
+pub type Abi1RO u8 // An offset within a parameter's slice of register indices, for abi1.
+
+// A registerCursor tracks which register is used for an Arg or regValues, or a piece of such.
+struct RegisterCursor {
+	storeDest   *Value // if there are no register targets, then this is the base of the store.
+	storeOffset i64
+	regs        []abi.RegIndex // the registers available for this Arg/result (which is all in registers or not at all)
+	nextSlice   Abi1RO         // the next register/register-slice offset
+	config      *abi.ABIConfig
+	regValues   *[]*Value // values assigned to registers accumulate here
+
+	pub mut fn string() string {
+		dest := "<none>"
+		if self.storeDest != nil {
+			dest = fmt.sprintf("%s+%d", self.storeDest.string(), self.storeOffset)
+		}
+		regs := "<none>"
+		if self.regValues != nil {
+			regs = ""
+			for i, x := range *self.regValues {
+				if i > 0 {
+					regs = regs + "; "
+				}
+				regs = regs + x.longString()
+			}
+		}
+
+		// not printing the config because that has not been useful
+		return fmt.sprintf("RCSR{storeDest=%v, regsLen=%d, nextSlice=%d, regValues=[%s]}", dest, len(self.regs), self.nextSlice, regs)
+	}
+
+	// next effectively post-increments the register cursor; the receiver is advanced,
+	// the (aligned) old value is returned.
+	mut fn next(t *types.Type) RegisterCursor {
+		self.storeOffset = types.roundUp(self.storeOffset, t.alignment())
+		rc := *self
+		self.storeOffset = types.roundUp(self.storeOffset+t.size(), t.alignment())
+		if int(self.nextSlice) < len(self.regs) {
+			w := self.config.numParamRegs(t)
+			self.nextSlice += Abi1RO(w)
+		}
+		return rc
+	}
+
+	// plus returns a register cursor offset from the original, without modifying the original.
+	mut fn plus(regWidth Abi1RO) RegisterCursor {
+		rc := *self
+		rc.nextSlice += regWidth
+		return rc
+	}
+
+	mut fn init(regs []abi.RegIndex, info *abi.ABIParamResultInfo, result *[]*Value, storeDest *Value, storeOffset i64) {
+		self.regs = regs
+		self.nextSlice = 0
+		self.storeOffset = storeOffset
+		self.storeDest = storeDest
+		self.config = info.config()
+		self.regValues = result
+	}
+
+	mut fn addArg(v *Value) {
+		*self.regValues = append(*self.regValues, v)
+	}
+
+	mut fn hasRegs() bool {
+		return len(self.regs) > 0
+	}
+
+	pub mut fn argOpAndRegisterFor() (Op, i64) {
+		r := self.regs[self.nextSlice]
+		return argOpAndRegisterFor(r, self.config)
+	}
+}
+
+// ArgOpAndRegisterFor converts an abi register index into an ssa Op and corresponding
+// arg register index.
+pub fn argOpAndRegisterFor(r abi.RegIndex, abiConfig *abi.ABIConfig) (Op, i64) {
+	i := abiConfig.floatIndexFor(r)
+	if i >= 0 { // float PR
+		return opArgFloatReg, i
+	}
+	return opArgIntReg, i64(r)
+}
+
+struct SelKey {
+	from          *Value // what is selected from
+	offsetOrIndex i64  // whatever is appropriate for the selector
+	size          i64
+	typ           *types.Type
+}
+
+struct ExpandState {
+	f       *Func
+	debug   int // odd values log lost statement markers, so likely settings are 1 (stmts), 2 (expansion), and 3 (both)
+	regSize i64
+	sp      *Value
+	typs    *Types
+
+	firstOp    Op          // for 64-bit integers on 32-bit machines, first word in memory
+	secondOp   Op          // for 64-bit integers on 32-bit machines, second word in memory
+	firstType  *types.Type // first half type, for Int64
+	secondType *types.Type // second half type, for Int64
+
+	wideSelects     map<*Value, *Value> // Selects that are not SSA-able, mapped to consuming stores.
+	commonSelectors map<SelKey, *Value> // used to de-dupe selectors
+	commonArgs      map<SelKey, *Value> // used to de-dupe OpArg/OpArgIntReg/OpArgFloatReg
+	memForCall      map<ID, *Value>     // For a call, need to know the unique selector that gets the mem.
+	indentLevel     int               // Indentation for debugging recursion
+
+	mut fn rewriteFuncResults(v *Value, b *Block, aux *AuxCall) {
+		// This is very similar to rewriteCallArgs
+		// differences:
+		// firstArg + preArgs
+		// sp vs auxBase
+
+		m0 := v.memoryArg()
+		mem := m0
+
+		allResults := []*Value([])
+		var oldArgs []*Value
+		argsWithoutMem := v.args[:len(v.args)-1]
+
+		for j, a := range argsWithoutMem {
+			oldArgs = append(oldArgs, a)
+			i := i64(j)
+			auxType := aux.typeOfResult(i)
+			auxBase := b.newValue2A(v.pos, opLocalAddr, types.newPtr(auxType), aux.nameOfResult(i), self.sp, mem)
+			auxOffset := i64(0)
+			aRegs := aux.regsOfResult(i64(j))
+			if a.op == opDereference {
+				a.op = opLoad
+			}
+			var rc RegisterCursor
+			var result *[]*Value
+			if len(aRegs) > 0 {
+				result = &allResults
+			} else {
+				if a.op == opLoad && a.args[0].op == opLocalAddr && a.args[0].aux == aux.nameOfResult(i) {
+					continue // Self move to output parameter
+				}
+			}
+			rc.init(aRegs, aux.abiInfo, result, auxBase, auxOffset)
+			mem = self.decomposeAsNecessary(v.pos, b, a, mem, rc)
+		}
+		v.resetArgs()
+		v.addArgs(allResults...)
+		v.addArg(mem)
+		for _, a := range oldArgs {
+			if a.uses == 0 {
+				if self.debug > 1 {
+					self.printf("...marking %v unused\n", a.longString())
+				}
+				self.invalidateRecursively(a)
+			}
+		}
+		v.Type = types.newResults(append(abi.registerTypes(aux.abiInfo.outParams()), types.typeMem))
+		return
+	}
+
+	mut fn rewriteCallArgs(v *Value, firstArg int) {
+		if self.debug > 1 {
+			self.indent(3)
+			defer self.indent(-3)
+			self.printf("rewriteCallArgs(%s; %d)\n", v.longString(), firstArg)
+		}
+		// Thread the stores on the memory arg
+		aux := v.aux.(*AuxCall)
+		m0 := v.memoryArg()
+		mem := m0
+		allResults := []*Value([])
+		oldArgs := []*Value([])
+		argsWithoutMem := v.args[firstArg : len(v.args)-1] // Also strip closure/interface Op-specific args
+
+		sp := self.sp
+		if v.op == opTailLECall || v.op == opTailLECallInter {
+			// For tail call, we unwind the frame before the call so we'll use the caller's
+			// SP.
+			sp = v.block.newValue1(src.noXPos, opGetCallerSP, self.typs.uintptr, mem)
+		}
+
+		for i, a := range argsWithoutMem { // skip leading non-parameter SSA Args and trailing mem SSA Arg.
+			oldArgs = append(oldArgs, a)
+			auxI := i64(i)
+			aRegs := aux.regsOfArg(auxI)
+			aType := aux.typeOfArg(auxI)
+
+			if a.op == opDereference {
+				a.op = opLoad
+			}
+			var rc RegisterCursor
+			var result *[]*Value
+			var aOffset i64
+			if len(aRegs) > 0 {
+				result = &allResults
+			} else {
+				aOffset = aux.offsetOfArg(auxI)
+			}
+			if v.op == opTailLECall && a.op == opArg && a.auxInt == 0 {
+				// It's common for a tail call passing the same arguments (e.g. method wrapper),
+				// so this would be a self copy. Detect this and optimize it out.
+				n := a.aux.(*ir.Name)
+				if n.class == ir.pparam && n.frameOffset()+self.f.config.ctxt_.arch.arch.fixedFrameSize == aOffset {
+					continue
+				}
+			}
+			if self.debug > 1 {
+				self.printf("...storeArg %s, %v, %d\n", a.longString(), aType, aOffset)
+			}
+
+			rc.init(aRegs, aux.abiInfo, result, sp, aOffset)
+			mem = self.decomposeAsNecessary(v.pos, v.block, a, mem, rc)
+		}
+		var preArgStore [2]*Value
+		preArgs := append(preArgStore[:0], v.args[0:firstArg]...)
+		v.resetArgs()
+		v.addArgs(preArgs...)
+		v.addArgs(allResults...)
+		v.addArg(mem)
+		for _, a := range oldArgs {
+			if a.uses == 0 {
+				self.invalidateRecursively(a)
+			}
+		}
+
+		return
+	}
+
+	mut fn decomposePair(pos src.XPos, b *Block, a, mem *Value, t0, t1 *types.Type, o0, o1 Op, rc *RegisterCursor) *Value {
+		pos_ := pos
+		mem_ := mem
+		e := b.newValue1(pos_, o0, t0, a)
+		pos_ = pos_.withNotStmt()
+		mem_ = self.decomposeAsNecessary(pos_, b, e, mem_, rc.next(t0))
+		e = b.newValue1(pos_, o1, t1, a)
+		mem_ = self.decomposeAsNecessary(pos_, b, e, mem_, rc.next(t1))
+		return mem_
+	}
+
+	mut fn decomposeOne(pos src.XPos, b *Block, a, mem *Value, t0 *types.Type, o0 Op, rc *RegisterCursor) *Value {
+		pos_ := pos
+		mem_ := mem
+		e := b.newValue1(pos_, o0, t0, a)
+		pos_ = pos_.withNotStmt()
+		mem_ = self.decomposeAsNecessary(pos_, b, e, mem_, rc.next(t0))
+		return mem_
+	}
+
+	// decomposeAsNecessary converts a value (perhaps an aggregate) passed to a call or returned by a function,
+	// into the appropriate sequence of stores and register assignments to transmit that value in a given ABI, and
+	// returns the current memory after this convert/rewrite (it may be the input memory, perhaps stores were needed.)
+	// 'pos' is the source position all this is tied to
+	// 'b' is the enclosing block
+	// 'a' is the value to decompose
+	// 'm0' is the input memory arg used for the first store (or returned if there are no stores)
+	// 'rc' is a registerCursor which identifies the register/memory destination for the value
+	mut fn decomposeAsNecessary(pos src.XPos, b *Block, a, m0 *Value, rc RegisterCursor) *Value {
+		pos_ := pos
+		m0_ := m0
+		rc_ := rc
+		if self.debug > 1 {
+			self.indent(3)
+			defer self.indent(-3)
+		}
+		at := a.Type
+		if at.size() == 0 {
+			return m0_
+		}
+		if a.op == opDereference {
+			a.op = opLoad // For purposes of parameter passing expansion, a Dereference is a Load.
+		}
+
+		if !rc_.hasRegs() && !canSSA(at) {
+			dst := self.offsetFrom(b, rc_.storeDest, rc_.storeOffset, types.newPtr(at))
+			if self.debug > 1 {
+				self.printf("...recur store %s at %s\n", a.longString(), dst.longString())
+			}
+			if a.op == opLoad {
+				m0_ = b.newValue3A(pos_, opMove, types.typeMem, at, dst, a.args[0], m0_)
+				m0_.auxInt = at.size()
+				return m0_
+			} else {
+				panic(fmt.errorf("Store of not a load"))
+			}
+		}
+
+		mem := m0_
+		switch at.kind() {
+		case types.tarray:
+			et := at.elem()
+			for i := i64(0); i < at.numElem(); i++ {
+				e := b.newValue1I(pos_, opArraySelect, et, i, a)
+				pos_ = pos_.withNotStmt()
+				mem = self.decomposeAsNecessary(pos_, b, e, mem, rc_.next(et))
+			}
+			return mem
+
+		case types.tstruct:
+			if at.isSIMD() {
+				break // XXX
+			}
+			for i := 0; i < at.numFields(); i++ {
+				et := at.field(i).Type // might need to read offsets from the fields
+				e := b.newValue1I(pos_, opStructSelect, et, i64(i), a)
+				pos_ = pos_.withNotStmt()
+				if self.debug > 1 {
+					self.printf("...recur decompose %s, %v\n", e.longString(), et)
+				}
+				mem = self.decomposeAsNecessary(pos_, b, e, mem, rc_.next(et))
+			}
+			return mem
+
+		case types.tslice:
+			mem = self.decomposeOne(pos_, b, a, mem, at.elem().ptrTo(), opSlicePtr, &rc_)
+			pos_ = pos_.withNotStmt()
+			mem = self.decomposeOne(pos_, b, a, mem, self.typs.int, opSliceLen, &rc_)
+			return self.decomposeOne(pos_, b, a, mem, self.typs.int, opSliceCap, &rc_)
+
+		case types.tstring:
+			return self.decomposePair(pos_, b, a, mem, self.typs.bytePtr, self.typs.int, opStringPtr, opStringLen, &rc_)
+
+		case types.tinter:
+			mem = self.decomposeOne(pos_, b, a, mem, self.typs.uintptr, opITab, &rc_)
+			pos_ = pos_.withNotStmt()
+			// Immediate interfaces cause so many headaches.
+			if a.op == opIMake {
+				data := a.args[1]
+				for data.op == opStructMake || data.op == opArrayMake1 {
+					// A struct make might have a few zero-sized fields.
+					// Use the pointer-y one we know is there.
+					for _, a := range data.args {
+						if a.Type.size() > 0 {
+							data = a
+							break
+						}
+					}
+				}
+				return self.decomposeAsNecessary(pos_, b, data, mem, rc_.next(data.Type))
+			}
+			return self.decomposeOne(pos_, b, a, mem, self.typs.bytePtr, opIData, &rc_)
+
+		case types.tcomplex64:
+			return self.decomposePair(pos_, b, a, mem, self.typs.float32, self.typs.float32, opComplexReal, opComplexImag, &rc_)
+
+		case types.tcomplex128:
+			return self.decomposePair(pos_, b, a, mem, self.typs.float64, self.typs.float64, opComplexReal, opComplexImag, &rc_)
+
+		case types.tint64:
+			if at.size() > self.regSize {
+				return self.decomposePair(pos_, b, a, mem, self.firstType, self.secondType, self.firstOp, self.secondOp, &rc_)
+			}
+		case types.tuint64:
+			if at.size() > self.regSize {
+				return self.decomposePair(pos_, b, a, mem, self.typs.uInt32, self.typs.uInt32, self.firstOp, self.secondOp, &rc_)
+			}
+		}
+
+		// An atomic type, either record the register or store it and update the memory.
+
+		if rc_.hasRegs() {
+			if self.debug > 1 {
+				self.printf("...recur addArg %s\n", a.longString())
+			}
+			rc_.addArg(a)
+		} else {
+			dst := self.offsetFrom(b, rc_.storeDest, rc_.storeOffset, types.newPtr(at))
+			if self.debug > 1 {
+				self.printf("...recur store %s at %s\n", a.longString(), dst.longString())
+			}
+			mem = b.newValue3A(pos_, opStore, types.typeMem, at, dst, a, mem)
+		}
+
+		return mem
+	}
+
+	// Convert scalar OpArg into the proper OpWhateverArg instruction
+	// Convert scalar OpSelectN into perhaps-differently-indexed OpSelectN
+	// Convert aggregate OpArg into Make of its parts (which are eventually scalars)
+	// Convert aggregate OpSelectN into Make of its parts (which are eventually scalars)
+	// Returns the converted value.
+	//
+	//   - "pos" the position for any generated instructions
+	//   - "b" the block for any generated instructions
+	//   - "container" the outermost OpArg/OpSelectN
+	//   - "a" the instruction to overwrite, if any (only the outermost caller)
+	//   - "m0" the memory arg for any loads that are necessary
+	//   - "at" the type of the Arg/part
+	//   - "rc" the register/memory cursor locating the various parts of the Arg.
+	mut fn rewriteSelectOrArg(pos src.XPos, b *Block, container, a, m0 *Value, at *types.Type, rc RegisterCursor) *Value {
+		pos_ := pos
+		a_ := a
+		rc_ := rc
+
+		if at == types.typeMem {
+			a_.copyOf(m0)
+			return a_
+		}
+
+		makeOf := fn(a *Value, op Op, args []*Value) *Value {
+		a_ := a
+			if a_ == nil {
+				a_ = b.newValue0(pos_, op, at)
+				a_.addArgs(args...)
+			} else {
+				a_.resetArgs()
+				a_.aux, a_.auxInt = nil, 0
+				a_.pos, a_.op, a_.Type = pos_, op, at
+				a_.addArgs(args...)
+			}
+			return a_
+		}
+
+		if at.size() == 0 {
+			// For consistency, create these values even though they'll ultimately be unused
+			return makeOf(a_, opEmpty, nil)
+		}
+
+		sk := SelKey(from: container, size: 0, offsetOrIndex: rc_.storeOffset, typ: at)
+		dupe := self.commonSelectors[sk]
+		if dupe != nil {
+			if a_ == nil {
+				return dupe
+			}
+			a_.copyOf(dupe)
+			return a_
+		}
+
+		var argStore [10]*Value
+		args := argStore[:0]
+
+		addArg := fn(a0 *Value) {
+			if a0 == nil {
+				as := "<nil>"
+				if a_ != nil {
+					as = a_.longString()
+				}
+				panic(fmt.errorf("a0 should not be nil, a=%v, container=%v, at=%v", as, container.longString(), at))
+			}
+			args = append(args, a0)
+		}
+
+		switch at.kind() {
+		case types.tarray:
+			et := at.elem()
+			for i := i64(0); i < at.numElem(); i++ {
+				e := self.rewriteSelectOrArg(pos_, b, container, nil, m0, et, rc_.next(et))
+				addArg(e)
+			}
+			a_ = makeOf(a_, opArrayMake1, args)
+			self.commonSelectors[sk] = a_
+			return a_
+
+		case types.tstruct:
+			// Assume ssagen/ssa.go (in buildssa) spills large aggregates so they won't appear here.
+			if at.isSIMD() {
+				break // XXX
+			}
+			for i := 0; i < at.numFields(); i++ {
+				et := at.field(i).Type
+				e := self.rewriteSelectOrArg(pos_, b, container, nil, m0, et, rc_.next(et))
+				if e == nil {
+					panic(fmt.errorf("nil e, et=%v, et.Size()=%d, i=%d", et, et.size(), i))
+				}
+				addArg(e)
+				pos_ = pos_.withNotStmt()
+			}
+			if at.numFields() > maxStruct && !types.isDirectIface(at) {
+				panic(fmt.errorf("Too many fields (%d, %d bytes), container=%s", at.numFields(), at.size(), container.longString()))
+			}
+			a_ = makeOf(a_, opStructMake, args)
+			self.commonSelectors[sk] = a_
+			return a_
+
+		case types.tslice:
+			addArg(self.rewriteSelectOrArg(pos_, b, container, nil, m0, at.elem().ptrTo(), rc_.next(self.typs.bytePtr)))
+			pos_ = pos_.withNotStmt()
+			addArg(self.rewriteSelectOrArg(pos_, b, container, nil, m0, self.typs.int, rc_.next(self.typs.int)))
+			addArg(self.rewriteSelectOrArg(pos_, b, container, nil, m0, self.typs.int, rc_.next(self.typs.int)))
+			a_ = makeOf(a_, opSliceMake, args)
+			self.commonSelectors[sk] = a_
+			return a_
+
+		case types.tstring:
+			addArg(self.rewriteSelectOrArg(pos_, b, container, nil, m0, self.typs.bytePtr, rc_.next(self.typs.bytePtr)))
+			pos_ = pos_.withNotStmt()
+			addArg(self.rewriteSelectOrArg(pos_, b, container, nil, m0, self.typs.int, rc_.next(self.typs.int)))
+			a_ = makeOf(a_, opStringMake, args)
+			self.commonSelectors[sk] = a_
+			return a_
+
+		case types.tinter:
+			addArg(self.rewriteSelectOrArg(pos_, b, container, nil, m0, self.typs.uintptr, rc_.next(self.typs.uintptr)))
+			pos_ = pos_.withNotStmt()
+			addArg(self.rewriteSelectOrArg(pos_, b, container, nil, m0, self.typs.bytePtr, rc_.next(self.typs.bytePtr)))
+			a_ = makeOf(a_, opIMake, args)
+			self.commonSelectors[sk] = a_
+			return a_
+
+		case types.tcomplex64:
+			addArg(self.rewriteSelectOrArg(pos_, b, container, nil, m0, self.typs.float32, rc_.next(self.typs.float32)))
+			pos_ = pos_.withNotStmt()
+			addArg(self.rewriteSelectOrArg(pos_, b, container, nil, m0, self.typs.float32, rc_.next(self.typs.float32)))
+			a_ = makeOf(a_, opComplexMake, args)
+			self.commonSelectors[sk] = a_
+			return a_
+
+		case types.tcomplex128:
+			addArg(self.rewriteSelectOrArg(pos_, b, container, nil, m0, self.typs.float64, rc_.next(self.typs.float64)))
+			pos_ = pos_.withNotStmt()
+			addArg(self.rewriteSelectOrArg(pos_, b, container, nil, m0, self.typs.float64, rc_.next(self.typs.float64)))
+			a_ = makeOf(a_, opComplexMake, args)
+			self.commonSelectors[sk] = a_
+			return a_
+
+		case types.tint64:
+			if at.size() > self.regSize {
+				addArg(self.rewriteSelectOrArg(pos_, b, container, nil, m0, self.firstType, rc_.next(self.firstType)))
+				pos_ = pos_.withNotStmt()
+				addArg(self.rewriteSelectOrArg(pos_, b, container, nil, m0, self.secondType, rc_.next(self.secondType)))
+				if !self.f.config.bigEndian {
+					// Int64Make args are big, little
+					args[0], args[1] = args[1], args[0]
+				}
+				a_ = makeOf(a_, opInt64Make, args)
+				self.commonSelectors[sk] = a_
+				return a_
+			}
+		case types.tuint64:
+			if at.size() > self.regSize {
+				addArg(self.rewriteSelectOrArg(pos_, b, container, nil, m0, self.typs.uInt32, rc_.next(self.typs.uInt32)))
+				pos_ = pos_.withNotStmt()
+				addArg(self.rewriteSelectOrArg(pos_, b, container, nil, m0, self.typs.uInt32, rc_.next(self.typs.uInt32)))
+				if !self.f.config.bigEndian {
+					// Int64Make args are big, little
+					args[0], args[1] = args[1], args[0]
+				}
+				a_ = makeOf(a_, opInt64Make, args)
+				self.commonSelectors[sk] = a_
+				return a_
+			}
+		}
+
+		// An atomic type, either record the register or store it and update the memory.
+
+		// Depending on the container Op, the leaves are either OpSelectN or OpArg{Int,Float}Reg
+
+		if container.op == opArg {
+			if rc_.hasRegs() {
+				op, i := rc_.argOpAndRegisterFor()
+				name := container.aux.(*ir.Name)
+				a_ = makeOf(a_, op, nil)
+				a_.auxInt = i
+				a_.aux = &AuxNameOffset(name, rc_.storeOffset)
+			} else {
+				key := SelKey(container, rc_.storeOffset, at.size(), at)
+				w := self.commonArgs[key]
+				if w != nil && w.uses != 0 {
+					if a_ == nil {
+						a_ = w
+					} else {
+						a_.copyOf(w)
+					}
+				} else {
+					if a_ == nil {
+						aux := container.aux
+						auxInt := container.auxInt + rc_.storeOffset
+						a_ = container.block.newValue0IA(container.pos, opArg, at, auxInt, aux)
+					} else {
+						// do nothing, the original should be okay.
+					}
+					self.commonArgs[key] = a_
+				}
+			}
+		} else if container.op == opSelectN {
+			call := container.args[0]
+			aux := call.aux.(*AuxCall)
+			which := container.auxInt
+
+			if at == types.typeMem {
+				if a_ != m0 || a_ != self.memForCall[call.ID] {
+					panic(fmt.errorf("Memories %s, %s, and %s should all be equal after %s", a_.longString(), m0.longString(), self.memForCall[call.ID], call.longString()))
+				}
+			} else if rc_.hasRegs() {
+				firstReg := u32(0)
+				for i := 0; i < int(which); i++ {
+					firstReg += u32(len(aux.abiInfo.outParam(i).registers))
+				}
+				reg := i64(rc_.nextSlice + Abi1RO(firstReg))
+				a_ = makeOf(a_, opSelectN, [call])
+				a_.auxInt = reg
+			} else {
+				off := self.offsetFrom(self.f.entry, self.sp, rc_.storeOffset+aux.offsetOfResult(which), types.newPtr(at))
+				a_ = makeOf(a_, opLoad, [off, m0])
+			}
+
+		} else {
+			panic(fmt.errorf("Expected container OpArg or OpSelectN, saw %v instead", container.longString()))
+		}
+
+		self.commonSelectors[sk] = a_
+		return a_
+	}
+
+	// rewriteWideSelectToStores handles the case of a SelectN'd result from a function call that is too large for SSA,
+	// but is transferred in registers.  In this case the register cursor tracks both operands; the register sources and
+	// the memory destinations.
+	// This returns the memory flowing out of the last store
+	mut fn rewriteWideSelectToStores(pos src.XPos, b *Block, container, m0 *Value, at *types.Type, rc RegisterCursor) *Value {
+		pos_ := pos
+		m0_ := m0
+		rc_ := rc
+
+		if at.size() == 0 {
+			return m0_
+		}
+
+		switch at.kind() {
+		case types.tarray:
+			et := at.elem()
+			for i := i64(0); i < at.numElem(); i++ {
+				m0_ = self.rewriteWideSelectToStores(pos_, b, container, m0_, et, rc_.next(et))
+			}
+			return m0_
+
+		case types.tstruct:
+			// Assume ssagen/ssa.go (in buildssa) spills large aggregates so they won't appear here.
+			if at.isSIMD() {
+				break // XXX
+			}
+			for i := 0; i < at.numFields(); i++ {
+				et := at.field(i).Type
+				m0_ = self.rewriteWideSelectToStores(pos_, b, container, m0_, et, rc_.next(et))
+				pos_ = pos_.withNotStmt()
+			}
+			return m0_
+
+		case types.tslice:
+			m0_ = self.rewriteWideSelectToStores(pos_, b, container, m0_, at.elem().ptrTo(), rc_.next(self.typs.bytePtr))
+			pos_ = pos_.withNotStmt()
+			m0_ = self.rewriteWideSelectToStores(pos_, b, container, m0_, self.typs.int, rc_.next(self.typs.int))
+			m0_ = self.rewriteWideSelectToStores(pos_, b, container, m0_, self.typs.int, rc_.next(self.typs.int))
+			return m0_
+
+		case types.tstring:
+			m0_ = self.rewriteWideSelectToStores(pos_, b, container, m0_, self.typs.bytePtr, rc_.next(self.typs.bytePtr))
+			pos_ = pos_.withNotStmt()
+			m0_ = self.rewriteWideSelectToStores(pos_, b, container, m0_, self.typs.int, rc_.next(self.typs.int))
+			return m0_
+
+		case types.tinter:
+			m0_ = self.rewriteWideSelectToStores(pos_, b, container, m0_, self.typs.uintptr, rc_.next(self.typs.uintptr))
+			pos_ = pos_.withNotStmt()
+			m0_ = self.rewriteWideSelectToStores(pos_, b, container, m0_, self.typs.bytePtr, rc_.next(self.typs.bytePtr))
+			return m0_
+
+		case types.tcomplex64:
+			m0_ = self.rewriteWideSelectToStores(pos_, b, container, m0_, self.typs.float32, rc_.next(self.typs.float32))
+			pos_ = pos_.withNotStmt()
+			m0_ = self.rewriteWideSelectToStores(pos_, b, container, m0_, self.typs.float32, rc_.next(self.typs.float32))
+			return m0_
+
+		case types.tcomplex128:
+			m0_ = self.rewriteWideSelectToStores(pos_, b, container, m0_, self.typs.float64, rc_.next(self.typs.float64))
+			pos_ = pos_.withNotStmt()
+			m0_ = self.rewriteWideSelectToStores(pos_, b, container, m0_, self.typs.float64, rc_.next(self.typs.float64))
+			return m0_
+
+		case types.tint64:
+			if at.size() > self.regSize {
+				m0_ = self.rewriteWideSelectToStores(pos_, b, container, m0_, self.firstType, rc_.next(self.firstType))
+				pos_ = pos_.withNotStmt()
+				m0_ = self.rewriteWideSelectToStores(pos_, b, container, m0_, self.secondType, rc_.next(self.secondType))
+				return m0_
+			}
+		case types.tuint64:
+			if at.size() > self.regSize {
+				m0_ = self.rewriteWideSelectToStores(pos_, b, container, m0_, self.typs.uInt32, rc_.next(self.typs.uInt32))
+				pos_ = pos_.withNotStmt()
+				m0_ = self.rewriteWideSelectToStores(pos_, b, container, m0_, self.typs.uInt32, rc_.next(self.typs.uInt32))
+				return m0_
+			}
+		}
+
+		// TODO could change treatment of too-large OpArg, would deal with it here.
+		if container.op == opSelectN {
+			call := container.args[0]
+			aux := call.aux.(*AuxCall)
+			which := container.auxInt
+
+			if rc_.hasRegs() {
+				firstReg := u32(0)
+				for i := 0; i < int(which); i++ {
+					firstReg += u32(len(aux.abiInfo.outParam(i).registers))
+				}
+				reg := i64(rc_.nextSlice + Abi1RO(firstReg))
+				a := b.newValue1I(pos_, opSelectN, at, reg, call)
+				dst := self.offsetFrom(b, rc_.storeDest, rc_.storeOffset, types.newPtr(at))
+				m0_ = b.newValue3A(pos_, opStore, types.typeMem, at, dst, a, m0_)
+			} else {
+				panic(fmt.errorf("Expected rc to have registers"))
+			}
+		} else {
+			panic(fmt.errorf("Expected container OpSelectN, saw %v instead", container.longString()))
+		}
+		return m0_
+	}
+
+	// offsetFrom creates an offset from a pointer, simplifying chained offsets and offsets from SP
+	mut fn offsetFrom(b *Block, from *Value, offset i64, pt *types.Type) *Value {
+		from_ := from
+		offset_ := offset
+		ft := from_.Type
+		if offset_ == 0 {
+			if ft == pt {
+				return from_
+			}
+			// This captures common, (apparently) safe cases.  The unsafe cases involve ft == uintptr
+			if (ft.isPtr() || ft.isUnsafePtr()) && pt.isPtr() {
+				return from_
+			}
+		}
+		// Simplify, canonicalize
+		for from_.op == opOffPtr {
+			offset_ += from_.auxInt
+			from_ = from_.args[0]
+		}
+		if from_ == self.sp {
+			return self.f.constOffPtrSP(pt, offset_, self.sp)
+		}
+		return b.newValue1I(from_.pos.withNotStmt(), opOffPtr, pt, offset_, from_)
+	}
+
+	// prAssignForArg returns the ABIParamAssignment for v, assumed to be an OpArg.
+	mut fn prAssignForArg(v *Value) *abi.ABIParamAssignment {
+		if v.op != opArg {
+			panic(fmt.errorf("Wanted OpArg, instead saw %s", v.longString()))
+		}
+		return paramAssignmentForArgName(self.f, v.aux.(*ir.Name))
+	}
+
+	// indent increments (or decrements) the indentation.
+	mut fn indent(n int) {
+		self.indentLevel += n
+	}
+
+	// Printf does an indented fmt.Printf on the format and args.
+	pub mut fn printf(format string, a ...any) (n int, err error) {
+		if self.indentLevel > 0 {
+			fmt.printf("%[1]*s", self.indentLevel, "")
+		}
+		return fmt.printf(format, a...)
+	}
+
+	mut fn invalidateRecursively(a *Value) {
+		var s string
+		if self.debug > 0 {
+			plus := " "
+			if a.pos.lico.isStmt() == src.posIsStmt {
+				plus = " +"
+			}
+			s = a.string() + plus + a.pos.lineNumber() + " " + a.longString()
+			if self.debug > 1 {
+				self.printf("...marking %v unused\n", s)
+			}
+		}
+		lost := a.invalidateRecursively()
+		if self.debug&1 != 0 && lost { // For odd values of x.debug, do this.
+			self.printf("Lost statement marker in %s on former %s\n", base.ctxt.pkgpath+"."+self.f.name, s)
+		}
+	}
+}
+
+// ParamAssignmentForArgName returns the ABIParamAssignment for f's arg with matching name.
+pub fn paramAssignmentForArgName(f *Func, name *ir.Name) *abi.ABIParamAssignment {
+	abiInfo := f.ownAux.abiInfo
+	ip := abiInfo.inParams()
+	for i, a := range ip {
+		if a.name == name {
+			return &ip[i]
+		}
+	}
+	panic(fmt.errorf("Did not match param %v in prInfo %+v", name, abiInfo.inParams()))
+}
+

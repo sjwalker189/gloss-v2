@@ -1,0 +1,423 @@
+// Copyright 2022 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package base
+
+import (
+	"bytes"
+	"cmd/glossc/goport/internal/obj"
+	"cmd/glossc/goport/internal/src"
+	"fmt"
+	"internal/bisect"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+)
+
+struct HashAndMask {
+	// a hash h matches if (h^hash)&mask == 0
+	hash u64
+	mask u64
+	name string // base name, or base name + "0", "1", etc.
+}
+
+pub struct HashDebug {
+	mu   sync.Mutex // for logfile, posTmp, bytesTmp
+	name string     // base name of the flag/variable.
+	// what file (if any) receives the yes/no logging?
+	// default is os.Stdout
+	logfile          io.Writer
+	posTmp           []src.Pos
+	bytesTmp         bytes.Buffer
+	matches          []HashAndMask // A hash matches if one of these matches.
+	excludes         []HashAndMask // explicitly excluded hash suffixes
+	bisect           *bisect.Matcher
+	fileSuffixOnly   bool // for Pos hashes, remove the directory prefix.
+	inlineSuffixOnly bool // for Pos hashes, remove all but the most inline position.
+
+	// SetInlineSuffixOnly controls whether hashing and reporting use the entire
+	// inline position, or just the most-inline suffix.  Compiler debugging tends
+	// to want the whole inlining, debugging user problems (loopvarhash, e.g.)
+	// typically does not need to see the entire inline tree, there is just one
+	// copy of the source code.
+	pub mut fn setInlineSuffixOnly(b bool) *HashDebug {
+		self.inlineSuffixOnly = b
+		return self
+	}
+
+	// TODO: Delete when we switch to bisect-only.
+	mut fn excluded(hash u64) bool {
+		for _, m := range self.excludes {
+			if (m.hash^hash)&m.mask == 0 {
+				return true
+			}
+		}
+		return false
+	}
+
+	// TODO: Delete when we switch to bisect-only.
+	mut fn match(hash u64) *HashAndMask {
+		for i, m := range self.matches {
+			if (m.hash^hash)&m.mask == 0 {
+				return &self.matches[i]
+			}
+		}
+		return nil
+	}
+
+	// MatchPkgFunc returns true if either the variable used to create d is
+	// unset, or if its value is y, or if it is a suffix of the base-two
+	// representation of the hash of pkg and fn.  If the variable is not nil,
+	// then a true result is accompanied by stylized output to d.logfile, which
+	// is used for automated bug search.
+	pub mut fn matchPkgFunc(pkg, fn_ string, note fn() string) bool {
+		if self == nil {
+			return true
+		}
+		// Written this way to make inlining likely.
+		return self.matchPkgFuncImpl(pkg, fn_, note)
+	}
+
+	mut fn matchPkgFuncImpl(pkg, fn_ string, note fn() string) bool {
+		hash := bisect.hash(pkg, fn_)
+		return self.matchAndLog(hash, fn() string { return pkg + "." + fn_ }, note)
+	}
+
+	// MatchPos is similar to MatchPkgFunc, but for hash computation
+	// it uses the source position including all inlining information instead of
+	// package name and path.
+	// Note that the default answer for no environment variable (d == nil)
+	// is "yes", do the thing.
+	pub mut fn matchPos(pos src.XPos, desc fn() string) bool {
+		if self == nil {
+			return true
+		}
+		// Written this way to make inlining likely.
+		return self.matchPosImpl(ctxt, pos, desc)
+	}
+
+	mut fn matchPosImpl(ctxt *obj.Link, pos src.XPos, note fn() string) bool {
+		return self.matchPosWithInfoImpl(ctxt, pos, nil, note)
+	}
+
+	mut fn matchPosWithInfoImpl(ctxt *obj.Link, pos src.XPos, info any, note fn() string) bool {
+		hash := self.hashPos(ctxt, pos)
+		if info != nil {
+			hash = bisect.hash(hash, info)
+		}
+		return self.matchAndLog(hash,
+			fn() string {
+				r := self.fmtPos(ctxt, pos)
+				if info != nil {
+					r += fmt.sprintf(" (%v)", info)
+				}
+				return r
+			},
+			note)
+	}
+
+	// MatchPosWithInfo is similar to MatchPos, but with additional information
+	// that is included for hash computation, so it can distinguish multiple
+	// matches on the same source location.
+	// Note that the default answer for no environment variable (d == nil)
+	// is "yes", do the thing.
+	pub mut fn matchPosWithInfo(pos src.XPos, info any, desc fn() string) bool {
+		if self == nil {
+			return true
+		}
+		// Written this way to make inlining likely.
+		return self.matchPosWithInfoImpl(ctxt, pos, info, desc)
+	}
+
+	// matchAndLog is the core matcher. It reports whether the hash matches the pattern.
+	// If a report needs to be printed, match prints that report to the log file.
+	// The text func must be non-nil and should return a user-readable
+	// representation of what was hashed. The note func may be nil; if non-nil,
+	// it should return additional information to display to the user when this
+	// change is selected.
+	mut fn matchAndLog(hash u64, text, note fn() string) bool {
+		if self.bisect != nil {
+			enabled := self.bisect.shouldEnable(hash)
+			if self.bisect.shouldPrint(hash) {
+				disabled := ""
+				if !enabled {
+					disabled = " [DISABLED]"
+				}
+				var t string
+				if !self.bisect.markerOnly() {
+					t = text()
+					if note != nil {
+						if n := note(); n != "" {
+							t += ": " + n + disabled
+							disabled = ""
+						}
+					}
+				}
+				self.log(self.name, hash, strings.trimSpace(t+disabled))
+			}
+			return enabled
+		}
+
+		// TODO: Delete rest of function body when we switch to bisect-only.
+		if self.excluded(hash) {
+			return false
+		}
+		if m := self.match(hash); m != nil {
+			self.log(m.name, hash, text())
+			return true
+		}
+		return false
+	}
+
+	// short returns the form of file name to use for d.
+	// The default is the full path, but fileSuffixOnly selects
+	// just the final path element.
+	mut fn short(name string) string {
+		if self.fileSuffixOnly {
+			return filepath.base(name)
+		}
+		return name
+	}
+
+	// hashPos returns a hash of the position pos, including its entire inline stack.
+	// If d.inlineSuffixOnly is true, hashPos only considers the innermost (leaf) position on the inline stack.
+	mut fn hashPos(ctxt *obj.Link, pos src.XPos) u64 {
+		if self.inlineSuffixOnly {
+			p := ctxt.innermostPos(pos)
+			return bisect.hash(self.short(p.filename()), p.lico.line(), p.lico.col())
+		}
+		h := bisect.hash()
+		ctxt.allPos(pos, fn(p src.Pos) {
+			h = bisect.hash(h, self.short(p.filename()), p.lico.line(), p.lico.col())
+		})
+		return h
+	}
+
+	// fmtPos returns a textual formatting of the position pos, including its entire inline stack.
+	// If d.inlineSuffixOnly is true, fmtPos only considers the innermost (leaf) position on the inline stack.
+	mut fn fmtPos(ctxt *obj.Link, pos src.XPos) string {
+		format := fn(p src.Pos) string {
+			return fmt.sprintf("%s:%d:%d", self.short(p.filename()), p.lico.line(), p.lico.col())
+		}
+		if self.inlineSuffixOnly {
+			return format(ctxt.innermostPos(pos))
+		}
+		var stk []string
+		ctxt.allPos(pos, fn(p src.Pos) {
+			stk = append(stk, format(p))
+		})
+		return strings.join(stk, "; ")
+	}
+
+	// log prints a match with the given hash and textual formatting.
+	// TODO: Delete varname parameter when we switch to bisect-only.
+	mut fn log(varname string, hash u64, text string) {
+		self.mu.lock()
+		defer self.mu.unlock()
+
+		file := self.logfile
+		if file == nil {
+			if tmpfile := os.getenv("GSHS_LOGFILE"); tmpfile != "" {
+				var err error
+				file, err = os.openFile(tmpfile, os.o_RDWR|os.o_CREATE|os.o_APPEND, 0666).get()
+				if err != nil {
+					fatalf("could not open hash-testing logfile %s", tmpfile)
+					return
+				}
+			}
+			if file == nil {
+				file = os.stdout
+			}
+			self.logfile = file
+		}
+
+		// Bisect output.
+		fmt.fprintf(file, "%s %s\n", text, bisect.marker(hash))
+
+		// Gossahash output.
+		// TODO: Delete rest of function when we switch to bisect-only.
+		fmt.fprintf(file, "%s triggered %s %s\n", varname, text, hashString(hash))
+	}
+}
+
+// The default compiler-debugging HashDebug, for "-d=gossahash=..."
+var hashDebug *HashDebug
+
+pub var convertHash *HashDebug      // for debugging float-to-[u]int conversion changes
+pub var fmaHash *HashDebug          // for debugging fused-multiply-add floating point changes
+pub var loopVarHash *HashDebug      // for debugging shared/private loop variable changes
+pub var PGOHash *HashDebug          // for debugging PGO optimization decisions
+pub var literalAllocHash *HashDebug // for debugging literal allocation optimizations
+pub var mergeLocalsHash *HashDebug  // for debugging local stack slot merging changes
+pub var variableMakeHash *HashDebug // for debugging variable-sized make optimizations
+
+// DebugHashMatchPkgFunc reports whether debug variable Gossahash
+//
+//  1. is empty (returns true; this is a special more-quickly implemented case of 4 below)
+//
+//  2. is "y" or "Y" (returns true)
+//
+//  3. is "n" or "N" (returns false)
+//
+//  4. does not explicitly exclude the sha1 hash of pkgAndName (see step 6)
+//
+//  5. is a suffix of the sha1 hash of pkgAndName (returns true)
+//
+//  6. OR
+//     if the (non-empty) value is in the regular language
+//     "(-[01]+/)+?([01]+(/[01]+)+?"
+//     (exclude..)(....include...)
+//     test the [01]+ exclude substrings, if any suffix-match, return false (4 above)
+//     test the [01]+ include substrings, if any suffix-match, return true
+//     The include substrings AFTER the first slash are numbered 0,1, etc and
+//     are named fmt.Sprintf("%s%d", varname, number)
+//     As an extra-special case for multiple failure search,
+//     an excludes-only string ending in a slash (terminated, not separated)
+//     implicitly specifies the include string "0/1", that is, match everything.
+//     (Exclude strings are used for automated search for multiple failures.)
+//     Clause 6 is not really intended for human use and only
+//     matters for failures that require multiple triggers.
+//
+// Otherwise it returns false.
+//
+// Unless Flags.Gossahash is empty, when DebugHashMatchPkgFunc returns true the message
+//
+//	"%s triggered %s\n", varname, pkgAndName
+//
+// is printed on the file named in environment variable GSHS_LOGFILE,
+// or standard out if that is empty.  "Varname" is either the name of
+// the variable or the name of the substring, depending on which matched.
+//
+// Typical use:
+//
+//  1. you make a change to the compiler, say, adding a new phase
+//
+//  2. it is broken in some mystifying way, for example, make.bash builds a broken
+//     compiler that almost works, but crashes compiling a test in run.bash.
+//
+//  3. add this guard to the code, which by default leaves it broken, but does not
+//     run the broken new code if Flags.Gossahash is non-empty and non-matching:
+//
+//     if !base.DebugHashMatch(ir.PkgFuncName(fn)) {
+//     return nil // early exit, do nothing
+//     }
+//
+//  4. rebuild w/o the bad code,
+//     GOCOMPILEDEBUG=gossahash=n ./all.bash
+//     to verify that you put the guard in the right place with the right sense of the test.
+//
+//  5. use github.com/dr2chase/gossahash to search for the error:
+//
+//     go install github.com/dr2chase/gossahash@latest
+//
+//     gossahash -- <the thing that fails>
+//
+//     for example: GOMAXPROCS=1 gossahash -- ./all.bash
+//
+//  6. gossahash should return a single function whose miscompilation
+//     causes the problem, and you can focus on that.
+pub fn debugHashMatchPkgFunc(pkg, fn_ string) bool {
+	return hashDebug.matchPkgFunc(pkg, fn_, nil)
+}
+
+pub fn debugHashMatchPos(pos src.XPos) bool {
+	return hashDebug.matchPos(pos, nil)
+}
+
+// HasDebugHash returns true if Flags.Gossahash is non-empty, which
+// results in hashDebug being not-nil.  I.e., if !HasDebugHash(),
+// there is no need to create the string for hashing and testing.
+pub fn hasDebugHash() bool {
+	return hashDebug != nil
+}
+
+// TODO: Delete when we switch to bisect-only.
+fn toHashAndMask(s, varname string) HashAndMask {
+	s_ := s
+	l := len(s_)
+	if l > 64 {
+		s_ = s_[l-64:]
+		l = 64
+	}
+	m := ^(^u64(0) << l)
+	h, err := strconvParseUint(s_, 2, 64)
+	if err != nil {
+		fatalf("Could not parse %s (=%s) as a binary number", varname, s_)
+	}
+
+	return HashAndMask(name: varname, hash: h, mask: m)
+}
+
+// NewHashDebug returns a new hash-debug tester for the
+// environment variable ev.  If ev is not set, it returns
+// nil, allowing a lightweight check for normal-case behavior.
+pub fn newHashDebug(ev, s string, file io.Writer) *HashDebug {
+	if s == "" {
+		return nil
+	}
+
+	hd := &HashDebug(name: ev, logfile: file)
+	if !strings.contains(s, "/") {
+		m, err := bisect.new(s)
+		if err != nil {
+			fatalf("%s: %v", ev, err)
+		}
+		hd.bisect = m
+		return hd
+	}
+
+	// TODO: Delete remainder of function when we switch to bisect-only.
+	ss := strings.split(s, "/")
+	// first remove any leading exclusions; these are preceded with "-"
+	i := 0
+	for len(ss) > 0 {
+		s := ss[0]
+		if len(s) == 0 || len(s) > 0 && s[0] != '-' {
+			break
+		}
+		ss = ss[1:]
+		hd.excludes = append(hd.excludes, toHashAndMask(s[1:], fmt.sprintf("%s%d", "HASH_EXCLUDE", i)))
+		i++
+	}
+	// hash searches may use additional EVs with 0, 1, 2, ... suffixes.
+	i = 0
+	for _, s := range ss {
+		if s == "" {
+			if i != 0 || len(ss) > 1 && ss[1] != "" || len(ss) > 2 {
+				fatalf("Empty hash match string for %s should be first (and only) one", ev)
+			}
+			// Special case of should match everything.
+			hd.matches = append(hd.matches, toHashAndMask("0", fmt.sprintf("%s0", ev)))
+			hd.matches = append(hd.matches, toHashAndMask("1", fmt.sprintf("%s1", ev)))
+			break
+		}
+		if i == 0 {
+			hd.matches = append(hd.matches, toHashAndMask(s, ev))
+		} else {
+			hd.matches = append(hd.matches, toHashAndMask(s, fmt.sprintf("%s%d", ev, i-1)))
+		}
+		i++
+	}
+	return hd
+}
+
+// TODO: Delete when we switch to bisect-only.
+fn hashString(hash u64) string {
+	hash_ := hash
+	hstr := ""
+	if hash_ == 0 {
+		hstr = "0"
+	} else {
+		for ; hash_ != 0; hash_ = hash_ >> 1 {
+			hstr = string('0'+byte(hash_&1)) + hstr
+		}
+	}
+	if len(hstr) > 24 {
+		hstr = hstr[len(hstr)-24:]
+	}
+	return hstr
+}
+

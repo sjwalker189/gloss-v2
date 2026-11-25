@@ -1,0 +1,590 @@
+// Copyright 2019 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Writes dwarf information to object files.
+
+package obj
+
+import "cmd/glossc/goport/internal/goobj"
+
+import "internal/abi"
+
+import (
+	"cmd/glossc/goport/internal/dwarf"
+	"cmd/glossc/goport/internal/objabi"
+	"cmd/glossc/goport/internal/src"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+)
+
+// Generate a sequence of opcodes that is as short as possible.
+// See section 6.2.5
+pub const (
+	LINE_BASE   = -4
+	LINE_RANGE  = 10
+	PC_RANGE    = (255 - OPCODE_BASE) / LINE_RANGE
+	OPCODE_BASE = 11
+)
+
+fn putpclcdelta(linkctxt *Link, dctxt DwCtxt, s *LSym, deltaPC u64, deltaLC i64) {
+	deltaPC_ := deltaPC
+	deltaLC_ := deltaLC
+	// Choose a special opcode that minimizes the number of bytes needed to
+	// encode the remaining PC delta and LC delta.
+	var opcode i64
+	if deltaLC_ < LINE_BASE {
+		if deltaPC_ >= PC_RANGE {
+			opcode = OPCODE_BASE + (LINE_RANGE * PC_RANGE)
+		} else {
+			opcode = OPCODE_BASE + (LINE_RANGE * i64(deltaPC_))
+		}
+	} else if deltaLC_ < LINE_BASE+LINE_RANGE {
+		if deltaPC_ >= PC_RANGE {
+			opcode = OPCODE_BASE + (deltaLC_ - LINE_BASE) + (LINE_RANGE * PC_RANGE)
+			if opcode > 255 {
+				opcode -= LINE_RANGE
+			}
+		} else {
+			opcode = OPCODE_BASE + (deltaLC_ - LINE_BASE) + (LINE_RANGE * i64(deltaPC_))
+		}
+	} else {
+		if deltaPC_ <= PC_RANGE {
+			opcode = OPCODE_BASE + (LINE_RANGE - 1) + (LINE_RANGE * i64(deltaPC_))
+			if opcode > 255 {
+				opcode = 255
+			}
+		} else {
+			// Use opcode 249 (pc+=23, lc+=5) or 255 (pc+=24, lc+=1).
+			//
+			// Let x=deltaPC-PC_RANGE.  If we use opcode 255, x will be the remaining
+			// deltaPC that we need to encode separately before emitting 255.  If we
+			// use opcode 249, we will need to encode x+1.  If x+1 takes one more
+			// byte to encode than x, then we use opcode 255.
+			//
+			// In all other cases x and x+1 take the same number of bytes to encode,
+			// so we use opcode 249, which may save us a byte in encoding deltaLC,
+			// for similar reasons.
+			switch deltaPC_ - PC_RANGE {
+			// PC_RANGE is the largest deltaPC we can encode in one byte, using
+			// DW_LNS_const_add_pc.
+			//
+			// (1<<16)-1 is the largest deltaPC we can encode in three bytes, using
+			// DW_LNS_fixed_advance_pc.
+			//
+			// (1<<(7n))-1 is the largest deltaPC we can encode in n+1 bytes for
+			// n=1,3,4,5,..., using DW_LNS_advance_pc.
+			case PC_RANGE, (1 << 7) - 1, (1 << 16) - 1, (1 << 21) - 1, (1 << 28) - 1,
+				(1 << 35) - 1, (1 << 42) - 1, (1 << 49) - 1, (1 << 56) - 1, (1 << 63) - 1:
+				opcode = 255
+			default:
+				opcode = OPCODE_BASE + LINE_RANGE*PC_RANGE - 1 // 249
+			}
+		}
+	}
+	if opcode < OPCODE_BASE || opcode > 255 {
+		panic(fmt.sprintf("produced invalid special opcode %d", opcode))
+	}
+
+	// Subtract from deltaPC and deltaLC the amounts that the opcode will add.
+	deltaPC_ -= u64((opcode - OPCODE_BASE) / LINE_RANGE)
+	deltaLC_ -= (opcode-OPCODE_BASE)%LINE_RANGE + LINE_BASE
+
+	// Encode deltaPC.
+	if deltaPC_ != 0 {
+		if deltaPC_ <= PC_RANGE {
+			// Adjust the opcode so that we can use the 1-byte DW_LNS_const_add_pc
+			// instruction.
+			opcode -= LINE_RANGE * i64(PC_RANGE-deltaPC_)
+			if opcode < OPCODE_BASE {
+				panic(fmt.sprintf("produced invalid special opcode %d", opcode))
+			}
+			dctxt.addUint8(s, dwarf.dw_LNS_const_add_pc)
+		} else if (1<<14) <= deltaPC_ && deltaPC_ < (1<<16) {
+			dctxt.addUint8(s, dwarf.dw_LNS_fixed_advance_pc)
+			dctxt.addUint16(s, u16(deltaPC_))
+		} else {
+			dctxt.addUint8(s, dwarf.dw_LNS_advance_pc)
+			dwarf.uleb128put(dctxt, s, i64(deltaPC_))
+		}
+	}
+
+	// Encode deltaLC.
+	if deltaLC_ != 0 {
+		dctxt.addUint8(s, dwarf.dw_LNS_advance_line)
+		dwarf.sleb128put(dctxt, s, deltaLC_)
+	}
+
+	// Output the special opcode.
+	dctxt.addUint8(s, u8(opcode))
+}
+
+// implement dwarf.Context
+struct DwCtxt {
+	pub link *Link
+
+	fn generateDebugLinesSymbol(a0 *LSym, a1 *LSym) { self.link.generateDebugLinesSymbol(a0, a1) }
+
+	fn dwarfSym(a0 *LSym) (*LSym, *LSym, *LSym, *LSym, *LSym) { return self.link.dwarfSym(a0) }
+
+	fn populateDWARF(a0 Func, a1 *LSym) { self.link.populateDWARF(a0, a1) }
+
+	pub fn dwarfIntConst(a0 string, a1 string, a2 i64) { self.link.dwarfIntConst(a0, a1, a2) }
+
+	pub fn dwarfGlobal(a0 string, a1 *LSym) { self.link.dwarfGlobal(a0, a1) }
+
+	pub fn dwarfAbstractFunc(a0 Func, a1 *LSym) { self.link.dwarfAbstractFunc(a0, a1) }
+
+	pub fn isFIPS() bool { return self.link.isFIPS() }
+
+	pub fn outermostPos(a0 src.XPos) src.Pos { return self.link.outermostPos(a0) }
+
+	pub fn innermostPos(a0 src.XPos) src.Pos { return self.link.innermostPos(a0) }
+
+	pub fn allPos(a0 src.XPos, a1 fn(src.Pos)) { self.link.allPos(a0, a1) }
+
+	pub fn addImport(a0 string, a1 goobj.FingerprintType) { self.link.addImport(a0, a1) }
+
+	fn getFileIndexAndLine(a0 src.XPos) (int, i32) { return self.link.getFileIndexAndLine(a0) }
+
+	pub fn diag(a0 string, a1 ...any) { self.link.diag(a0, a1...) }
+
+	fn writeSymDebug(a0 *LSym) { self.link.writeSymDebug(a0) }
+
+	fn writeSymDebugNamed(a0 *LSym, a1 string) { self.link.writeSymDebugNamed(a0, a1) }
+
+	pub fn initTextSym(a0 *LSym, a1 int, a2 src.XPos) { self.link.initTextSym(a0, a1, a2) }
+
+	fn toFuncFlag(a0 int) abi.FuncFlag { return self.link.toFuncFlag(a0) }
+
+	pub fn globl(a0 *LSym, a1 i64, a2 int) { self.link.globl(a0, a1, a2) }
+
+	pub fn globlPos(a0 *LSym, a1 i64, a2 int, a3 src.XPos) { self.link.globlPos(a0, a1, a2, a3) }
+
+	pub fn emitEntryLiveness(a0 *LSym, a1 *Prog, a2 ProgAlloc) *Prog { return self.link.emitEntryLiveness(a0, a1, a2) }
+
+	pub fn emitEntryStackMap(a0 *LSym, a1 *Prog, a2 ProgAlloc) *Prog { return self.link.emitEntryStackMap(a0, a1, a2) }
+
+	pub fn emitEntryUnsafePoint(a0 *LSym, a1 *Prog, a2 ProgAlloc) *Prog { return self.link.emitEntryUnsafePoint(a0, a1, a2) }
+
+	pub fn startUnsafePoint(a0 *Prog, a1 ProgAlloc) *Prog { return self.link.startUnsafePoint(a0, a1) }
+
+	pub fn endUnsafePoint(a0 *Prog, a1 ProgAlloc, a2 i64) *Prog { return self.link.endUnsafePoint(a0, a1, a2) }
+
+	pub fn lookupDerived(a0 *LSym, a1 string) *LSym { return self.link.lookupDerived(a0, a1) }
+
+	pub fn lookupStatic(a0 string) *LSym { return self.link.lookupStatic(a0) }
+
+	pub fn lookupABI(a0 string, a1 ABI) *LSym { return self.link.lookupABI(a0, a1) }
+
+	pub fn lookupABIInit(a0 string, a1 ABI, a2 fn(s *LSym)) *LSym { return self.link.lookupABIInit(a0, a1, a2) }
+
+	pub fn lookup(a0 string) *LSym { return self.link.lookup(a0) }
+
+	pub fn lookupInit(a0 string, a1 fn(s *LSym)) *LSym { return self.link.lookupInit(a0, a1) }
+
+	fn rodataKind() (string, objabi.SymKind) { return self.link.rodataKind() }
+
+	pub fn float32Sym(a0 f32) *LSym { return self.link.float32Sym(a0) }
+
+	pub fn float64Sym(a0 f64) *LSym { return self.link.float64Sym(a0) }
+
+	pub fn int32Sym(a0 i64) *LSym { return self.link.int32Sym(a0) }
+
+	pub fn int64Sym(a0 i64) *LSym { return self.link.int64Sym(a0) }
+
+	pub fn int128Sym(a0 i64, a1 i64) *LSym { return self.link.int128Sym(a0, a1) }
+
+	pub fn GCLocalsSym(a0 []byte) *LSym { return self.link.GCLocalsSym(a0) }
+
+	pub fn numberSyms() { self.link.numberSyms() }
+
+	fn traverseSyms(a0 TraverseFlag, a1 fn(*LSym)) { self.link.traverseSyms(a0, a1) }
+
+	fn traverseFuncAux(a0 TraverseFlag, a1 *LSym, a2 fn(parent *LSym, aux *LSym), a3 []string) { self.link.traverseFuncAux(a0, a1, a2, a3) }
+
+	fn traverseAuxSyms(a0 TraverseFlag, a1 fn(parent *LSym, aux *LSym)) { self.link.traverseAuxSyms(a0, a1) }
+
+	pub fn newProg() *Prog { return self.link.newProg() }
+
+	pub fn canReuseProgs() bool { return self.link.canReuseProgs() }
+
+	pub fn ptrSize() int {
+		return self.link.arch.arch.ptrSize
+	}
+
+	pub fn size(s dwarf.Sym) i64 {
+		return s.(*LSym).size
+	}
+
+	pub fn addInt(s dwarf.Sym, size int, i i64) {
+		ls := s.(*LSym)
+		ls.writeInt(self.link, ls.size, size, i)
+	}
+
+	pub fn addUint16(s dwarf.Sym, i u16) {
+		self.addInt(s, 2, i64(i))
+	}
+
+	pub fn addUint8(s dwarf.Sym, i u8) {
+		b := []byte([i])
+		self.addBytes(s, b)
+	}
+
+	pub fn addBytes(s dwarf.Sym, b []byte) {
+		ls := s.(*LSym)
+		ls.writeBytes(self.link, ls.size, b)
+	}
+
+	pub fn addString(s dwarf.Sym, v string) {
+		ls := s.(*LSym)
+		ls.writeString(self.link, ls.size, len(v), v)
+		ls.writeInt(self.link, ls.size, 1, 0)
+	}
+
+	pub fn addAddress(s dwarf.Sym, data any, value i64) {
+		ls := s.(*LSym)
+		size := self.ptrSize()
+		if data != nil {
+			rsym := data.(*LSym)
+			ls.writeAddr(self.link, ls.size, size, rsym, value)
+		} else {
+			ls.writeInt(self.link, ls.size, size, value)
+		}
+	}
+
+	pub fn addCURelativeAddress(s dwarf.Sym, data any, value i64) {
+		ls := s.(*LSym)
+		rsym := data.(*LSym)
+		ls.writeCURelativeAddr(self.link, ls.size, rsym, value)
+	}
+
+	pub fn addSectionOffset(s dwarf.Sym, size int, t any, ofs i64) {
+		panic("should be used only in the linker")
+	}
+
+	pub fn addDWARFAddrSectionOffset(s dwarf.Sym, t any, ofs i64) {
+		size := 4
+		if isDwarf64(self.link) {
+			size = 8
+		}
+
+		ls := s.(*LSym)
+		rsym := t.(*LSym)
+		ls.writeAddr(self.link, ls.size, size, rsym, ofs)
+		r := &ls.r[len(ls.r)-1]
+		r.Type = objabi.r_DWARFSECREF
+	}
+
+	pub fn currentOffset(s dwarf.Sym) i64 {
+		ls := s.(*LSym)
+		return ls.size
+	}
+
+	// Here "from" is a symbol corresponding to an inlined or concrete
+	// function, "to" is the symbol for the corresponding abstract
+	// function, and "dclIdx" is the index of the symbol of interest with
+	// respect to the Dcl slice of the original pre-optimization version
+	// of the inlined function.
+	pub fn recordDclReference(from dwarf.Sym, to dwarf.Sym, dclIdx int, inlIndex int) {
+		ls := from.(*LSym)
+		tls := to.(*LSym)
+		ridx := len(ls.r) - 1
+		self.link.dwFixups.referenceChildDIE(ls, ridx, tls, dclIdx, inlIndex)
+	}
+
+	pub fn recordChildDieOffsets(s dwarf.Sym, vars []*dwarf.Var, offsets []i32) {
+		ls := s.(*LSym)
+		self.link.dwFixups.registerChildDIEOffsets(ls, vars, offsets)
+	}
+
+	pub fn logf(format string, args ...any) {
+		self.link.logf(format, args...)
+	}
+
+	pub fn addIndirectTextRef(s dwarf.Sym, t any) {
+		ls := s.(*LSym)
+		tsym := t.(*LSym)
+		// Note the doubling below -- DwTextCount is an estimate and
+		// usually a little short due to additional wrapper functions and
+		// such; by using c.DwTextCount*2 as the limit we'll ensure that
+		// we don't run out of space.
+		ls.writeDwTxtAddrx(self.link, ls.size, tsym, self.link.dwTextCount*2)
+	}
+}
+
+
+fn isDwarf64(ctxt *Link) bool {
+	return ctxt.headtype == objabi.haix
+}
+
+// textPos returns the source position of the first instruction (prog)
+// of the specified function.
+fn textPos(fn_ *LSym) src.XPos {
+	if p := fn_.Func().text; p != nil {
+		return p.pos
+	}
+	return src.noXPos
+}
+
+// This table is designed to aid in the creation of references between
+// DWARF subprogram DIEs.
+//
+// In most cases when one DWARF DIE has to refer to another DWARF DIE,
+// the target of the reference has an LSym, which makes it easy to use
+// the existing relocation mechanism. For DWARF inlined routine DIEs,
+// however, the subprogram DIE has to refer to a child
+// parameter/variable DIE of the abstract subprogram. This child DIE
+// doesn't have an LSym, and also of interest is the fact that when
+// DWARF generation is happening for inlined function F within caller
+// G, it's possible that DWARF generation hasn't happened yet for F,
+// so there is no way to know the offset of a child DIE within F's
+// abstract function. Making matters more complex, each inlined
+// instance of F may refer to a subset of the original F's variables
+// (depending on what happens with optimization, some vars may be
+// eliminated).
+//
+// The fixup table below helps overcome this hurdle. At the point
+// where a parameter/variable reference is made (via a call to
+// "ReferenceChildDIE"), a fixup record is generate that records
+// the relocation that is targeting that child variable. At a later
+// point when the abstract function DIE is emitted, there will be
+// a call to "RegisterChildDIEOffsets", at which point the offsets
+// needed to apply fixups are captured. Finally, once the parallel
+// portion of the compilation is done, fixups can actually be applied
+// during the "Finalize" method (this can't be done during the
+// parallel portion of the compile due to the possibility of data
+// races).
+//
+// This table is also used to record the "precursor" function node for
+// each function that is the target of an inline -- child DIE references
+// have to be made with respect to the original pre-optimization
+// version of the function (to allow for the fact that each inlined
+// body may be optimized differently).
+pub struct DwarfFixupTable {
+	ctxt      *Link
+	mu        sync.Mutex
+	symtab    map<*LSym, int> // maps abstract fn LSYM to index in svec
+	svec      []SymFixups
+	precursor map<*LSym, FnState> // maps fn Lsym to precursor Node, absfn sym
+
+	pub mut fn getPrecursorFunc(s *LSym) Func {
+		if fnstate, found := self.precursor[s]; found {
+			return fnstate.precursor
+		}
+		return nil
+	}
+
+	pub mut fn setPrecursorFunc(s *LSym, fn_ Func) {
+		if _, found := self.precursor[s]; found {
+			self.ctxt.diag("internal error: DwarfFixupTable.SetPrecursorFunc double call on %v", s)
+		}
+
+		// initialize abstract function symbol now. This is done here so
+		// as to avoid data races later on during the parallel portion of
+		// the back end.
+		absfn := self.ctxt.lookupDerived(s, dwarf.infoPrefix+s.name+dwarf.abstractFuncSuffix)
+		absfn.attribute.set(attrDuplicateOK, true)
+		absfn.Type = objabi.sdwarfabsfcn
+		self.ctxt.data = append(self.ctxt.data, absfn)
+
+		// In the case of "late" inlining (inlines that happen during
+		// wrapper generation as opposed to the main inlining phase) it's
+		// possible that we didn't cache the abstract function sym for the
+		// text symbol -- do so now if needed. See issue 38068.
+		if fn_ := s.Func(); fn_ != nil && fn_.dwarfAbsFnSym == nil {
+			fn_.dwarfAbsFnSym = absfn
+		}
+
+		self.precursor[s] = FnState(precursor: fn_, absfn: absfn)
+	}
+
+	// Make a note of a child DIE reference: relocation 'ridx' within symbol 's'
+	// is targeting child 'c' of DIE with symbol 'tgt'.
+	pub mut fn referenceChildDIE(s *LSym, ridx int, tgt *LSym, dclidx int, inlIndex int) {
+		// Protect against concurrent access if multiple backend workers
+		self.mu.lock()
+		defer self.mu.unlock()
+
+		// Create entry for symbol if not already present.
+		idx, found := self.symtab[tgt]
+		if !found {
+			self.svec = append(self.svec, SymFixups(inlIndex: i32(inlIndex)))
+			idx = len(self.svec) - 1
+			self.symtab[tgt] = idx
+		}
+
+		// Do we have child DIE offsets available? If so, then apply them,
+		// otherwise create a fixup record.
+		sf := &self.svec[idx]
+		if len(sf.doffsets) > 0 {
+			found := false
+			for _, do := range sf.doffsets {
+				if do.dclIdx == i32(dclidx) {
+					off := do.offset
+					s.r[ridx].add += i64(off)
+					found = true
+					break
+				}
+			}
+			if !found {
+				self.ctxt.diag("internal error: DwarfFixupTable.ReferenceChildDIE unable to locate child DIE offset for dclIdx=%d src=%v tgt=%v", dclidx, s, tgt)
+			}
+		} else {
+			sf.fixups = append(sf.fixups, RelFixup(s, i32(ridx), i32(dclidx)))
+		}
+	}
+
+	// Called once DWARF generation is complete for a given abstract function,
+	// whose children might have been referenced via a call above. Stores
+	// the offsets for any child DIEs (vars, params) so that they can be
+	// consumed later in on DwarfFixupTable.Finalize, which applies any
+	// outstanding fixups.
+	pub mut fn registerChildDIEOffsets(s *LSym, vars []*dwarf.Var, coffsets []i32) {
+		// Length of these two slices should agree
+		if len(vars) != len(coffsets) {
+			self.ctxt.diag("internal error: RegisterChildDIEOffsets vars/offsets length mismatch")
+			return
+		}
+
+		// Generate the slice of declOffset's based in vars/coffsets
+		doffsets := make([]DeclOffset, len(coffsets))
+		for i := range coffsets {
+			doffsets[i].dclIdx = vars[i].childIndex
+			doffsets[i].offset = coffsets[i]
+		}
+
+		self.mu.lock()
+		defer self.mu.unlock()
+
+		// Store offsets for this symbol.
+		idx, found := self.symtab[s]
+		if !found {
+			sf := SymFixups(inlIndex: -1, defseen: true, doffsets: doffsets)
+			self.svec = append(self.svec, sf)
+			self.symtab[s] = len(self.svec) - 1
+		} else {
+			sf := &self.svec[idx]
+			sf.doffsets = doffsets
+			sf.defseen = true
+		}
+	}
+
+	mut fn processFixups(slot int, s *LSym) {
+		sf := &self.svec[slot]
+		for _, f := range sf.fixups {
+			dfound := false
+			for _, doffset := range sf.doffsets {
+				if doffset.dclIdx == f.dclidx {
+					f.refsym.r[f.relidx].add += i64(doffset.offset)
+					dfound = true
+					break
+				}
+			}
+			if !dfound {
+				self.ctxt.diag("internal error: DwarfFixupTable has orphaned fixup on %v targeting %v relidx=%d dclidx=%d", f.refsym, s, f.relidx, f.dclidx)
+			}
+		}
+	}
+
+	// return the LSym corresponding to the 'abstract subprogram' DWARF
+	// info entry for a function.
+	pub mut fn absFuncDwarfSym(fnsym *LSym) *LSym {
+		// Protect against concurrent access if multiple backend workers
+		self.mu.lock()
+		defer self.mu.unlock()
+
+		if fnstate, found := self.precursor[fnsym]; found {
+			return fnstate.absfn
+		}
+		self.ctxt.diag("internal error: AbsFuncDwarfSym requested for %v, not seen during inlining", fnsym)
+		return nil
+	}
+
+	// Called after all functions have been compiled; the main job of this
+	// function is to identify cases where there are outstanding fixups.
+	// This scenario crops up when we have references to variables of an
+	// inlined routine, but that routine is defined in some other package.
+	// This helper walks through and locate these fixups, then invokes a
+	// helper to create an abstract subprogram DIE for each one.
+	pub mut fn finalize(myimportpath string, trace bool) {
+		if trace {
+			self.ctxt.logf("DwarfFixupTable.Finalize invoked for %s\n", myimportpath)
+		}
+
+		// Collect up the keys from the precursor map, then sort the
+		// resulting list (don't want to rely on map ordering here).
+		fns := make([]*LSym, len(self.precursor))
+		idx := 0
+		for fn_ := range self.precursor {
+			fns[idx] = fn_
+			idx++
+		}
+		slices.sortFunc(fns, fn(a, b *LSym) int {
+			return strings.compare(a.name, b.name)
+		})
+
+		// Should not be called during parallel portion of compilation.
+		if self.ctxt.inParallel {
+			self.ctxt.diag("internal error: DwarfFixupTable.Finalize call during parallel backend")
+		}
+
+		// Generate any missing abstract functions.
+		for _, s := range fns {
+			absfn := self.absFuncDwarfSym(s)
+			slot, found := self.symtab[absfn]
+			if !found || !self.svec[slot].defseen {
+				self.ctxt.genAbstractFunc(s)
+			}
+		}
+
+		// Apply fixups.
+		for _, s := range fns {
+			absfn := self.absFuncDwarfSym(s)
+			slot, found := self.symtab[absfn]
+			if !found {
+				self.ctxt.diag("internal error: DwarfFixupTable.Finalize orphan abstract function for %v", s)
+			} else {
+				self.processFixups(slot, s)
+			}
+		}
+	}
+}
+
+struct SymFixups {
+	fixups   []RelFixup
+	doffsets []DeclOffset
+	inlIndex i32
+	defseen  bool
+}
+
+struct DeclOffset {
+	// Index of variable within DCL list of pre-optimization function
+	dclIdx i32
+	// Offset of var's child DIE with respect to containing subprogram DIE
+	offset i32
+}
+
+struct RelFixup {
+	refsym *LSym
+	relidx i32
+	dclidx i32
+}
+
+struct FnState {
+	// precursor function
+	precursor Func
+	// abstract function symbol
+	absfn *LSym
+}
+
+pub fn newDwarfFixupTable(ctxt *Link) *DwarfFixupTable {
+	return &DwarfFixupTable(
+		ctxt:      ctxt,
+		symtab:    make(map<*LSym, int>),
+		precursor: make(map<*LSym, FnState>),
+	)
+}
+

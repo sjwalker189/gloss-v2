@@ -1,0 +1,562 @@
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package obj
+
+import (
+	"bytes"
+	"cmd/glossc/goport/internal/objabi"
+	"fmt"
+	"internal/abi"
+	"internal/buildcfg"
+	"io"
+	"strings"
+)
+
+pub const REG_NONE = 0
+
+
+var armCondCode = [
+	".EQ",
+	".NE",
+	".CS",
+	".CC",
+	".MI",
+	".PL",
+	".VS",
+	".VC",
+	".HI",
+	".LS",
+	".GE",
+	".LT",
+	".GT",
+	".LE",
+	"",
+	".NV",
+]
+
+/* ARM scond byte */
+pub const (
+	c_SCOND     = (1 << 4) - 1
+	c_SBIT      = 1 << 4
+	c_PBIT      = 1 << 5
+	c_WBIT      = 1 << 6
+	c_FBIT      = 1 << 7
+	c_UBIT      = 1 << 7
+	c_SCOND_XOR = 14
+)
+
+// CConv formats opcode suffix bits (Prog.Scond).
+pub fn cConv(s u8) string {
+	if s == 0 {
+		return ""
+	}
+	for i := range opSuffixSpace {
+		sset := &opSuffixSpace[i]
+		if sset.arch == buildcfg.goarch {
+			return sset.cconv(s)
+		}
+	}
+	return fmt.sprintf("SC???%d", s)
+}
+
+// CConvARM formats ARM opcode suffix bits (mostly condition codes).
+pub fn cConvARM(s u8) string {
+	// TODO: could be great to move suffix-related things into
+	// ARM asm backends some day.
+	// obj/x86 can be used as an example.
+
+	sc := armCondCode[(s&c_SCOND)^c_SCOND_XOR]
+	if s&c_SBIT != 0 {
+		sc += ".S"
+	}
+	if s&c_PBIT != 0 {
+		sc += ".P"
+	}
+	if s&c_WBIT != 0 {
+		sc += ".W"
+	}
+	if s&c_UBIT != 0 { /* ambiguous with FBIT */
+		sc += ".U"
+	}
+	return sc
+}
+
+fn isZReg(r int) bool {
+	return (r >= rBaseARM64+96 && r <= rBaseARM64+127) ||
+		(r >= rBaseARM64+2048 && r < rBaseARM64+3072)
+}
+
+// Dconv accepts an argument 'a' within a prog 'p' and returns a string
+// with a formatted version of the argument.
+pub fn dconv(p *Prog, a *Addr) string {
+	buf := &bytes.Buffer()
+	writeDconv_(buf, p, a, false)
+	return buf.string()
+}
+
+// DconvWithABIDetail accepts an argument 'a' within a prog 'p'
+// and returns a string with a formatted version of the argument, in
+// which text symbols are rendered with explicit ABI selectors.
+pub fn dconvWithABIDetail(p *Prog, a *Addr) string {
+	buf := &bytes.Buffer()
+	writeDconv_(buf, p, a, true)
+	return buf.string()
+}
+
+// WriteDconv accepts an argument 'a' within a prog 'p'
+// and writes a formatted version of the arg to the writer.
+pub fn writeDconv(w io.Writer, p *Prog, a *Addr) {
+	writeDconv_(w, p, a, false)
+}
+
+fn writeDconv_(w io.Writer, p *Prog, a *Addr, abiDetail bool) {
+	switch a.Type {
+	default:
+		fmt.fprintf(w, "type=%d", a.Type)
+
+	case TYPE_NONE:
+		if a.name != NAME_NONE || a.reg != 0 || a.sym != nil {
+			a.writeNameTo(w)
+			fmt.fprintf(w, "(%v)(NONE)", rconv(int(a.reg)))
+		}
+
+	case TYPE_REG:
+		if buildcfg.goarch == "arm64" && a.offset&(i64(1)<<62) != 0 {
+			preg := int((a.offset)&31) + rBaseARM64 + 128
+			arng2 := (a.offset >> 5) & 15
+			selreg := int((a.offset>>9)&31) + rBaseARM64
+			idximm := (a.offset >> 14) & 63
+
+			arngStr := ""
+			switch arng2 {
+			case 9:
+				arngStr = ".B"
+			case 10:
+				arngStr = ".H"
+			case 11:
+				arngStr = ".S"
+			case 12:
+				arngStr = ".D"
+			case 13:
+				arngStr = ".Q"
+			}
+
+			fmt.fprintf(w, "[%s,$%d](%s%s)", rconv(selreg), idximm, rconv(preg), arngStr)
+			return
+		}
+
+		// TODO(rsc): This special case is for x86 instructions like
+		//	PINSRQ	CX,$1,X6
+		// where the $1 is included in the p->to Addr.
+		// Move into a new field.
+		if a.offset != 0 && (a.reg < rBaseARM64 || a.reg >= rBaseMIPS) {
+			fmt.fprintf(w, "$%d,%v", a.offset, rconv(int(a.reg)))
+			return
+		}
+
+		if a.name != NAME_NONE || a.sym != nil {
+			a.writeNameTo(w)
+			fmt.fprintf(w, "(%v)(REG)", rconv(int(a.reg)))
+		} else {
+			io.writeString(w, rconv(int(a.reg)))
+		}
+
+		if ((rBaseARM64+1<<10+1<<9) /* arm64.REG_ELEM */ <= a.reg && a.reg < (rBaseARM64+1<<11) /* arm64.REG_ZARNG */) ||
+			((rBaseARM64+1<<11+1<<9) /* arm64.REG_ZARNGELEM */ <= a.reg && a.reg < (rBaseARM64+1<<11+1<<10+1<<9) /* arm64.REG_PARNGZM */) {
+			fmt.fprintf(w, "[%d]", a.index)
+		}
+
+		if (rBaseLOONG64+(1<<10)+(1<<11)) /* loong64.REG_ELEM */ <= a.reg &&
+			a.reg < (rBaseLOONG64+(1<<10)+(2<<11)) /* loong64.REG_ELEM_END */ {
+			fmt.fprintf(w, "[%d]", a.index)
+		}
+
+	case TYPE_BRANCH:
+		if a.sym != nil {
+			fmt.fprintf(w, "%s%s(SB)", a.sym.name, abiDecorate(a, abiDetail))
+		} else if a.target() != nil {
+			fmt.fprint(w, a.target().pc)
+		} else {
+			fmt.fprintf(w, "%d(PC)", a.offset)
+		}
+
+	case TYPE_INDIR:
+		io.writeString(w, "*")
+		a.writeNameToImpl(w, abiDetail)
+
+	case TYPE_MEM:
+		if buildcfg.goarch == "arm64" && (a.scale < 0 || (a.index != REG_NONE && (isZReg(int(a.reg)) || isZReg(int(a.index))))) {
+			// SVE extended addressing pattern
+			if a.index == REG_NONE {
+				if a.offset < 0 {
+					fmt.fprintf(w, "(-VL*%d)(%v)", -a.offset, rconv(int(a.reg)))
+				} else {
+					fmt.fprintf(w, "(VL*%d)(%v)", a.offset, rconv(int(a.reg)))
+				}
+			} else {
+				amount := 0
+				mod := 0
+				if a.scale < 0 {
+					amount = int((a.scale >> 12) & 0x7)
+					mod = int((a.scale >> 9) & 0x7)
+				}
+				modStr := ""
+				switch mod {
+				case 1:
+					modStr = ".UXTW"
+				case 2:
+					modStr = ".SXTW"
+				}
+				amountStr := ""
+				if amount != 0 {
+					amountStr = fmt.sprintf("<<%d", amount)
+				}
+				fmt.fprintf(w, "(%v%s%s)(%v)", rconv(int(a.reg)), modStr, amountStr, rconv(int(a.index)))
+			}
+		} else {
+			a.writeNameTo(w)
+			if a.index != REG_NONE {
+				if a.scale == 0 {
+					// arm64 shifted or extended register offset, scale = 0.
+					fmt.fprintf(w, "(%v)", rconv(int(a.index)))
+				} else {
+					fmt.fprintf(w, "(%v*%d)", rconv(int(a.index)), int(a.scale))
+				}
+			}
+		}
+
+	case TYPE_CONST:
+		io.writeString(w, "$")
+		a.writeNameTo(w)
+		if a.reg != 0 {
+			fmt.fprintf(w, "(%v)", rconv(int(a.reg)))
+		}
+
+	case TYPE_TEXTSIZE:
+		if a.val.(i32) == abi.argsSizeUnknown {
+			fmt.fprintf(w, "$%d", a.offset)
+		} else {
+			fmt.fprintf(w, "$%d-%d", a.offset, a.val.(i32))
+		}
+
+	case TYPE_FCONST:
+		str := fmt.sprintf("%.17g", a.val.(f64))
+		// Make sure 1 prints as 1.0
+		if !strings.containsAny(str, ".e") {
+			str += ".0"
+		}
+		fmt.fprintf(w, "$(%s)", str)
+
+	case TYPE_SCONST:
+		fmt.fprintf(w, "$%q", a.val.(string))
+
+	case TYPE_ADDR:
+		io.writeString(w, "$")
+		a.writeNameToImpl(w, abiDetail)
+
+	case TYPE_SHIFT:
+		v := int(a.offset)
+		ops := "<<>>->@>"
+		switch buildcfg.goarch {
+		case "arm":
+			op := ops[((v>>5)&3)<<1:]
+			if v&(1<<4) != 0 {
+				fmt.fprintf(w, "R%d%c%cR%d", v&15, op[0], op[1], (v>>8)&15)
+			} else {
+				fmt.fprintf(w, "R%d%c%c%d", v&15, op[0], op[1], (v>>7)&31)
+			}
+			if a.reg != 0 {
+				fmt.fprintf(w, "(%v)", rconv(int(a.reg)))
+			}
+		case "arm64":
+			op := ops[((v>>22)&3)<<1:]
+			r := (v >> 16) & 31
+			fmt.fprintf(w, "%s%c%c%d", rconv(r+rBaseARM64), op[0], op[1], (v>>10)&63)
+		default:
+			panic("TYPE_SHIFT is not supported on " + buildcfg.goarch)
+		}
+
+	case TYPE_REGREG:
+		fmt.fprintf(w, "(%v, %v)", rconv(int(a.reg)), rconv(int(a.offset)))
+
+	case TYPE_REGREG2:
+		fmt.fprintf(w, "%v, %v", rconv(int(a.offset)), rconv(int(a.reg)))
+
+	case TYPE_REGLIST:
+		io.writeString(w, rLconv(a.offset))
+
+	case TYPE_SPECIAL:
+		io.writeString(w, SPCconv(a.offset))
+	}
+}
+
+fn offConv(off i64) string {
+	if off == 0 {
+		return ""
+	}
+	return fmt.sprintf("%+d", off)
+}
+
+// opSuffixSet is like regListSet, but for opcode suffixes.
+//
+// Unlike some other similar structures, uint8 space is not
+// divided by its own values set (because there are only 256 of them).
+// Instead, every arch may interpret/format all 8 bits as they like,
+// as long as they register proper cconv function for it.
+struct OpSuffixSet {
+	arch  string
+	cconv fn(suffix u8) string
+}
+
+var opSuffixSpace []OpSuffixSet
+
+// RegisterOpSuffix assigns cconv function for formatting opcode suffixes
+// when compiling for GOARCH=arch.
+//
+// cconv is never called with 0 argument.
+pub fn registerOpSuffix(arch string, cconv fn(u8) string) {
+	opSuffixSpace = append(opSuffixSpace, OpSuffixSet(
+		arch:  arch,
+		cconv: cconv,
+	))
+}
+
+struct RegSet {
+	lo    int
+	hi    int
+	pub rconv fn(int) string
+}
+
+// Few enough architectures that a linear scan is fastest.
+// Not even worth sorting.
+var regSpace []RegSet
+
+/*
+	Each architecture defines a register space as a unique
+	integer range.
+	Here is the list of architectures and the base of their register spaces.
+*/
+
+pub const (
+	// Because of masking operations in the encodings, each register
+	// space should start at 0 modulo some power of 2.
+	rBase386     = 1 * 1024
+	rBaseAMD64   = 2 * 1024
+	rBaseARM     = 3 * 1024
+	rBasePPC64   = 4 * 1024  // range [4k, 8k)
+	rBaseARM64   = 8 * 1024  // range [8k, 18k)
+	rBaseMIPS    = 18 * 1024 // range [18k, 19k)
+	rBaseS390X   = 19 * 1024 // range [19k, 20k)
+	rBaseRISCV   = 20 * 1024 // range [20k, 21k)
+	rBaseWasm    = 21 * 1024
+	rBaseLOONG64 = 22 * 1024 // range [22K, 25k)
+)
+
+// RegisterRegister binds a pretty-printer (Rconv) for register
+// numbers to a given register number range. Lo is inclusive,
+// hi exclusive (valid registers are lo through hi-1).
+pub fn registerRegister(lo, hi int, Rconv fn(int) string) {
+	regSpace = append(regSpace, RegSet(lo, hi, Rconv))
+}
+
+pub fn rconv(reg int) string {
+	if reg == REG_NONE {
+		return "NONE"
+	}
+	for i := range regSpace {
+		rs := &regSpace[i]
+		if rs.lo <= reg && reg < rs.hi {
+			return rs.rconv(reg)
+		}
+	}
+	return fmt.sprintf("R???%d", reg)
+}
+
+struct RegListSet {
+	lo     i64
+	hi     i64
+	pub rLconv fn(i64) string
+}
+
+var regListSpace []RegListSet
+
+// Each architecture is allotted a distinct subspace: [Lo, Hi) for declaring its
+// arch-specific register list numbers.
+pub const (
+	regListARMLo = 0
+	regListARMHi = 1 << 16
+
+	// arm64 uses the 60th bit to differentiate from other archs
+	regListARM64Lo = 1 << 60
+	regListARM64Hi = 1<<61 - 1
+
+	// x86 uses the 61th bit to differentiate from other archs
+	regListX86Lo = 1 << 61
+	regListX86Hi = 1<<62 - 1
+)
+
+// RegisterRegisterList binds a pretty-printer (RLconv) for register list
+// numbers to a given register list number range. Lo is inclusive,
+// hi exclusive (valid register list are lo through hi-1).
+pub fn registerRegisterList(lo, hi i64, rlconv fn(i64) string) {
+	regListSpace = append(regListSpace, RegListSet(lo, hi, rlconv))
+}
+
+pub fn rLconv(list i64) string {
+	for i := range regListSpace {
+		rls := &regListSpace[i]
+		if rls.lo <= list && list < rls.hi {
+			return rls.rLconv(list)
+		}
+	}
+	return fmt.sprintf("RL???%d", list)
+}
+
+// Special operands
+struct SpcSet {
+	lo      i64
+	hi      i64
+	pub SPCconv fn(i64) string
+}
+
+var spcSpace []SpcSet
+
+// Each architecture is allotted a distinct subspace: [Lo, Hi) for declaring its
+// arch-specific special operands.
+pub const (
+	specialOperandARM64Base = 0 << 16
+	specialOperandRISCVBase = 1 << 16
+)
+
+// RegisterSpecialOperands binds a pretty-printer (SPCconv) for special
+// operand numbers to a given special operand number range. Lo is inclusive,
+// hi is exclusive (valid special operands are lo through hi-1).
+pub fn registerSpecialOperands(lo, hi i64, rlconv fn(i64) string) {
+	spcSpace = append(spcSpace, SpcSet(lo, hi, rlconv))
+}
+
+// SPCconv returns the string representation of the special operand spc.
+pub fn SPCconv(spc i64) string {
+	for i := range spcSpace {
+		spcs := &spcSpace[i]
+		if spcs.lo <= spc && spc < spcs.hi {
+			return spcs.SPCconv(spc)
+		}
+	}
+	return fmt.sprintf("SPC???%d", spc)
+}
+
+struct OpSet {
+	lo    As
+	names []string
+}
+
+// Not even worth sorting
+var aSpace []OpSet
+
+// RegisterOpcode binds a list of instruction names
+// to a given instruction number range.
+pub fn registerOpcode(lo As, Anames []string) {
+	if len(Anames) > allowedOpCodes {
+		panic(fmt.sprintf("too many instructions, have %d max %d", len(Anames), allowedOpCodes))
+	}
+	aSpace = append(aSpace, OpSet(lo, Anames))
+}
+
+pub var anames = [
+	"XXX",
+	"CALL",
+	"DUFFCOPY",
+	"DUFFZERO",
+	"END",
+	"FUNCDATA",
+	"JMP",
+	"NOP",
+	"PCALIGN",
+	"PCALIGNMAX",
+	"PCDATA",
+	"RET",
+	"GETCALLERPC",
+	"TEXT",
+	"UNDEF",
+]
+
+pub fn bool2int(b bool) int {
+	// The compiler currently only optimizes this form.
+	// See issue 6011.
+	var i int
+	if b {
+		i = 1
+	} else {
+		i = 0
+	}
+	return i
+}
+
+fn abiDecorate(a *Addr, abiDetail bool) string {
+	if !abiDetail || a.sym == nil {
+		return ""
+	}
+	return fmt.sprintf("<%s>", a.sym.attribute.ABI())
+}
+
+// AlignmentPadding bytes to add to align code as requested.
+// Alignment is restricted to powers of 2 between 8 and 2048 inclusive.
+//
+// pc_: current offset in function, in bytes
+// p:  a PCALIGN or PCALIGNMAX prog
+// ctxt: the context, for current function
+// cursym: current function being assembled
+// returns number of bytes of padding needed,
+// updates minimum alignment for the function.
+pub fn alignmentPadding(pc i32, p *Prog, ctxt *Link, cursym *LSym) int {
+	v := alignmentPaddingLength(pc, p, ctxt)
+	requireAlignment(p.from.offset, ctxt, cursym)
+	return v
+}
+
+// AlignmentPaddingLength is the number of bytes to add to align code as requested.
+// Alignment is restricted to powers of 2 between 8 and 2048 inclusive.
+// This only computes the length and does not update the (missing parameter)
+// current function's own required alignment.
+//
+// pc: current offset in function, in bytes
+// p:  a PCALIGN or PCALIGNMAX prog
+// ctxt: the context, for current function
+// returns number of bytes of padding needed,
+pub fn alignmentPaddingLength(pc i32, p *Prog, ctxt *Link) int {
+	a := p.from.offset
+	if !((a&(a-1) == 0) && 8 <= a && a <= 2048) {
+		ctxt.diag("alignment value of an instruction must be a power of two and in the range [8, 2048], got %d\n", a)
+		return 0
+	}
+	pc64 := i64(pc)
+	lob := pc64 & (a - 1) // Low Order Bits -- if not zero, then not aligned
+	if p.as == APCALIGN {
+		if lob != 0 {
+			return int(a - lob)
+		}
+		return 0
+	}
+	// emit as many as s bytes of padding to obtain alignment
+	s := p.to.offset
+	if s < 0 || s >= a {
+		ctxt.diag("PCALIGNMAX 'amount' %d must be non-negative and smaller than the alignment %d\n", s, a)
+		return 0
+	}
+	if s >= a-lob {
+		return int(a - lob)
+	}
+	return 0
+}
+
+// requireAlignment ensures that the function is aligned enough to support
+// the required code alignment
+fn requireAlignment(a i64, ctxt *Link, cursym *LSym) {
+	// TODO remove explicit knowledge about AIX.
+	if ctxt.headtype != objabi.haix && cursym.align < i16(a) {
+		cursym.align = i16(a)
+	}
+}

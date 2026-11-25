@@ -329,6 +329,19 @@ func v1Refs(p *idiomPkg, f *idiomFile) {
 				start := x.off(syntax.StartPos(n))
 				astart := x.off(syntax.StartPos(arg))
 				cend := v1CallEnd(x, n)
+				// Ref(T()).m() is (&T()).m(): & binds looser than .m().
+				switch par := parent.(type) {
+				case *syntax.SelectorExpr:
+					if par.X == n {
+						x.replace(start, start, "(")
+						x.replace(cend, cend, ")")
+					}
+				case *syntax.IndexExpr:
+					if par.X == n {
+						x.replace(start, start, "(")
+						x.replace(cend, cend, ")")
+					}
+				}
 				aend := cend - 1 // (the checker rewrites some arguments, T() say)
 				if targ != nil {
 					// Ref[T](v) -> &T(v), or &T(...v), a copy, if v is a

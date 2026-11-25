@@ -1,0 +1,689 @@
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssa
+
+import (
+	"cmd/glossc/goport/ir"
+	"cmd/glossc/goport/internal/obj/s390x"
+	"math"
+	"math/bits"
+)
+
+// checkFunc checks invariants of f.
+fn checkFunc_(f *Func) {
+	blockMark := make([]bool, f.numBlocks())
+	valueMark := make([]bool, f.numValues())
+
+	for _, b := range f.blocks {
+		if blockMark[b.ID] {
+			f.fatalf("block %s appears twice in %s!", b, f.name)
+		}
+		blockMark[b.ID] = true
+		if b.Func != f {
+			f.fatalf("%s.Func=%s, want %s", b, b.Func.name, f.name)
+		}
+
+		for i, e := range b.preds {
+			if se := e.b.succs[e.i]; se.b != b || se.i != i {
+				f.fatalf("block pred/succ not crosslinked correctly %d:%s %d:%s", i, b, se.i, se.b)
+			}
+		}
+		for i, e := range b.succs {
+			if pe := e.b.preds[e.i]; pe.b != b || pe.i != i {
+				f.fatalf("block succ/pred not crosslinked correctly %d:%s %d:%s", i, b, pe.i, pe.b)
+			}
+		}
+
+		switch b.kind {
+		case blockExit:
+			if len(b.succs) != 0 {
+				f.fatalf("exit block %s has successors", b)
+			}
+			if b.numControls() != 1 {
+				f.fatalf("exit block %s has no control value", b)
+			}
+			if !b.controls[0].Type.isMemory() {
+				f.fatalf("exit block %s has non-memory control value %s", b, b.controls[0].longString())
+			}
+		case blockRet:
+			if len(b.succs) != 0 {
+				f.fatalf("ret block %s has successors", b)
+			}
+			if b.numControls() != 1 {
+				f.fatalf("ret block %s has nil control", b)
+			}
+			if !b.controls[0].Type.isMemory() {
+				f.fatalf("ret block %s has non-memory control value %s", b, b.controls[0].longString())
+			}
+		case blockRetJmp:
+			if len(b.succs) != 0 {
+				f.fatalf("retjmp block %s len(Succs)==%d, want 0", b, len(b.succs))
+			}
+			if b.numControls() != 1 {
+				f.fatalf("retjmp block %s has nil control", b)
+			}
+			if !b.controls[0].Type.isMemory() {
+				f.fatalf("retjmp block %s has non-memory control value %s", b, b.controls[0].longString())
+			}
+		case blockPlain:
+			if len(b.succs) != 1 {
+				f.fatalf("plain block %s len(Succs)==%d, want 1", b, len(b.succs))
+			}
+			if b.numControls() != 0 {
+				f.fatalf("plain block %s has non-nil control %s", b, b.controls[0].longString())
+			}
+		case blockIf:
+			if len(b.succs) != 2 {
+				f.fatalf("if block %s len(Succs)==%d, want 2", b, len(b.succs))
+			}
+			if b.numControls() != 1 {
+				f.fatalf("if block %s has no control value", b)
+			}
+			if !b.controls[0].Type.isBoolean() {
+				f.fatalf("if block %s has non-bool control value %s", b, b.controls[0].longString())
+			}
+		case blockDefer:
+			if len(b.succs) != 2 {
+				f.fatalf("defer block %s len(Succs)==%d, want 2", b, len(b.succs))
+			}
+			if b.numControls() != 1 {
+				f.fatalf("defer block %s has no control value", b)
+			}
+			if !b.controls[0].Type.isMemory() {
+				f.fatalf("defer block %s has non-memory control value %s", b, b.controls[0].longString())
+			}
+		case blockFirst:
+			if len(b.succs) != 2 {
+				f.fatalf("plain/dead block %s len(Succs)==%d, want 2", b, len(b.succs))
+			}
+			if b.numControls() != 0 {
+				f.fatalf("plain/dead block %s has a control value", b)
+			}
+		case blockJumpTable:
+			if b.numControls() != 1 {
+				f.fatalf("jumpTable block %s has no control value", b)
+			}
+		}
+		if len(b.succs) != 2 && b.likely != branchUnknown {
+			f.fatalf("likeliness prediction %d for block %s with %d successors", b.likely, b, len(b.succs))
+		}
+
+		for _, v := range b.values {
+			// Check to make sure argument count makes sense (argLen of -1 indicates
+			// variable length args)
+			nArgs := opcodeTable[v.op].argLen
+			if nArgs != -1 && i32(len(v.args)) != nArgs {
+				f.fatalf("value %s has %d args, expected %d", v.longString(),
+					len(v.args), nArgs)
+			}
+
+			// Check to make sure aux values make sense.
+			canHaveAux := false
+			canHaveAuxInt := false
+			// TODO: enforce types of Aux in this switch (like auxString does below)
+			switch opcodeTable[v.op].auxType {
+			case auxNone:
+			case auxBool:
+				if v.auxInt < 0 || v.auxInt > 1 {
+					f.fatalf("bad bool AuxInt value for %v", v)
+				}
+				canHaveAuxInt = true
+			case auxInt8:
+				if v.auxInt != i64(i8(v.auxInt)) {
+					f.fatalf("bad int8 AuxInt value for %v", v)
+				}
+				canHaveAuxInt = true
+			case auxInt16:
+				if v.auxInt != i64(i16(v.auxInt)) {
+					f.fatalf("bad int16 AuxInt value for %v", v)
+				}
+				canHaveAuxInt = true
+			case auxInt32:
+				if v.auxInt != i64(i32(v.auxInt)) {
+					f.fatalf("bad int32 AuxInt value for %v", v)
+				}
+				canHaveAuxInt = true
+			case auxInt64, auxARM64BitField, auxARM64ConditionalParams:
+				canHaveAuxInt = true
+			case auxInt128:
+				// AuxInt must be zero, so leave canHaveAuxInt set to false.
+			case auxUInt8:
+				// Cast to int8 due to requirement of AuxInt, check its comment for details.
+				if v.auxInt != i64(i8(v.auxInt)) {
+					f.fatalf("bad uint8 AuxInt value for %v, saw %d but need %d", v, v.auxInt, i64(i8(v.auxInt)))
+				}
+				canHaveAuxInt = true
+			case auxFloat32:
+				canHaveAuxInt = true
+				if math.isNaN(v.auxFloat()) {
+					f.fatalf("value %v has an AuxInt that encodes a NaN", v)
+				}
+				if !isExactFloat32(v.auxFloat()) {
+					f.fatalf("value %v has an AuxInt value that is not an exact float32", v)
+				}
+			case auxFloat64:
+				canHaveAuxInt = true
+				if math.isNaN(v.auxFloat()) {
+					f.fatalf("value %v has an AuxInt that encodes a NaN", v)
+				}
+			case auxString:
+				if _, ok := v.aux.(StringAux); !ok {
+					f.fatalf("value %v has Aux type %T, want string", v, v.aux)
+				}
+				canHaveAux = true
+			case auxCallOff:
+				canHaveAuxInt = true
+				{
+if ac, ok := v.aux.(*AuxCall); ok {
+					if v.op == opStaticCall && ac.Fn == nil {
+						f.fatalf("value %v has *AuxCall with nil Fn", v)
+					}
+				} else {
+					f.fatalf("value %v has Aux type %T, want *AuxCall", v, v.aux)
+				}
+				canHaveAux = true
+}
+			case auxCall:
+				if ac, ok := v.aux.(*AuxCall); ok {
+					if v.op == opStaticCall && ac.Fn == nil {
+						f.fatalf("value %v has *AuxCall with nil Fn", v)
+					}
+				} else {
+					f.fatalf("value %v has Aux type %T, want *AuxCall", v, v.aux)
+				}
+				canHaveAux = true
+			case auxNameOffsetInt8:
+				if _, ok := v.aux.(*AuxNameOffset); !ok {
+					f.fatalf("value %v has Aux type %T, want *AuxNameOffset", v, v.aux)
+				}
+				canHaveAux = true
+				canHaveAuxInt = true
+			case auxSym, auxTyp:
+				canHaveAux = true
+			case auxSymOff, auxSymValAndOff, auxTypSize:
+				canHaveAuxInt = true
+				canHaveAux = true
+			case auxCCop:
+				if opcodeTable[Op(v.auxInt)].name == "OpInvalid" {
+					f.fatalf("value %v has an AuxInt value that is not a valid opcode", v)
+				}
+				canHaveAuxInt = true
+			case auxS390XCCMask:
+				if _, ok := v.aux.(s390x.CCMask); !ok {
+					f.fatalf("bad type %T for S390XCCMask in %v", v.aux, v)
+				}
+				canHaveAux = true
+			case auxS390XRotateParams:
+				if _, ok := v.aux.(s390x.RotateParams); !ok {
+					f.fatalf("bad type %T for S390XRotateParams in %v", v.aux, v)
+				}
+				canHaveAux = true
+			case auxFlagConstant:
+				if v.auxInt < 0 || v.auxInt > 15 {
+					f.fatalf("bad FlagConstant AuxInt value for %v", v)
+				}
+				canHaveAuxInt = true
+			case auxPanicBoundsC, auxPanicBoundsCC:
+				canHaveAux = true
+				canHaveAuxInt = true
+			default:
+				f.fatalf("unknown aux type for %s", v.op)
+			}
+			if !canHaveAux && v.aux != nil {
+				f.fatalf("value %s has an Aux value %v but shouldn't", v.longString(), v.aux)
+			}
+			if !canHaveAuxInt && v.auxInt != 0 {
+				f.fatalf("value %s has an AuxInt value %d but shouldn't", v.longString(), v.auxInt)
+			}
+
+			for i, arg := range v.args {
+				if arg == nil {
+					f.fatalf("value %s has nil arg", v.longString())
+				}
+				if v.op != opPhi {
+					// For non-Phi ops, memory args must be last, if present
+					if arg.Type.isMemory() && i != len(v.args)-1 {
+						f.fatalf("value %s has non-final memory arg (%d < %d)", v.longString(), i, len(v.args)-1)
+					}
+				}
+			}
+
+			if valueMark[v.ID] {
+				f.fatalf("value %s appears twice!", v.longString())
+			}
+			valueMark[v.ID] = true
+
+			if v.block != b {
+				f.fatalf("%s.block != %s", v, b)
+			}
+			if v.op == opPhi && len(v.args) != len(b.preds) {
+				f.fatalf("phi length %s does not match pred length %d for block %s", v.longString(), len(b.preds), b)
+			}
+
+			if v.op == opAddr {
+				if len(v.args) == 0 {
+					f.fatalf("no args for OpAddr %s", v.longString())
+				}
+				if v.args[0].op != opSB {
+					f.fatalf("bad arg to OpAddr %v", v)
+				}
+			}
+
+			if v.op == opLocalAddr {
+				if len(v.args) != 2 {
+					f.fatalf("wrong # of args for OpLocalAddr %s", v.longString())
+				}
+				if v.args[0].op != opSP {
+					f.fatalf("bad arg 0 to OpLocalAddr %v", v)
+				}
+				if !v.args[1].Type.isMemory() {
+					f.fatalf("bad arg 1 to OpLocalAddr %v", v)
+				}
+			}
+
+			if (v.op == opStructMake || v.op == opArrayMake1) && v.Type.size() == 0 {
+				f.fatalf("zero-sized Make; use Empty instead %v", v)
+			}
+
+			if f.regAlloc != nil && f.config.softFloat && v.Type.isFloat() {
+				f.fatalf("unexpected floating-point type %v", v.longString())
+			}
+
+			// Check types.
+			// TODO: more type checks?
+			switch c := f.config; v.op {
+			case opSP, opSB:
+				if v.Type != c.types.uintptr {
+					f.fatalf("bad %s type: want uintptr, have %s",
+						v.op, v.Type.string())
+				}
+			case opStringLen:
+				if v.Type != c.types.int {
+					f.fatalf("bad %s type: want int, have %s",
+						v.op, v.Type.string())
+				}
+			case opLoad:
+				if !v.args[1].Type.isMemory() {
+					f.fatalf("bad arg 1 type to %s: want mem, have %s",
+						v.op, v.args[1].Type.string())
+				}
+			case opStore:
+				if !v.Type.isMemory() {
+					f.fatalf("bad %s type: want mem, have %s",
+						v.op, v.Type.string())
+				}
+				if !v.args[2].Type.isMemory() {
+					f.fatalf("bad arg 2 type to %s: want mem, have %s",
+						v.op, v.args[2].Type.string())
+				}
+			case opCondSelect:
+				if !v.args[2].Type.isBoolean() {
+					f.fatalf("bad arg 2 type to %s: want boolean, have %s",
+						v.op, v.args[2].Type.string())
+				}
+			case opAddPtr:
+				if !v.args[0].Type.isPtrShaped() && v.args[0].Type != c.types.uintptr {
+					f.fatalf("bad arg 0 type to %s: want ptr, have %s", v.op, v.args[0].longString())
+				}
+				if !v.args[1].Type.isInteger() {
+					f.fatalf("bad arg 1 type to %s: want integer, have %s", v.op, v.args[1].longString())
+				}
+			case opVarDef:
+				n := v.aux.(*ir.Name)
+				if !n.miniExpr.Type().hasPointers() && !isMergeCandidate(n) {
+					f.fatalf("vardef must be merge candidate or have pointer type %s", v.aux.(*ir.Name).miniExpr.Type().string())
+				}
+			case opNilCheck:
+				// nil checks have pointer type before scheduling, and
+				// void type after scheduling.
+				if f.scheduled {
+					if v.uses != 0 {
+						f.fatalf("nilcheck must have 0 uses %s", v.uses)
+					}
+					if !v.Type.isVoid() {
+						f.fatalf("nilcheck must have void type %s", v.Type.string())
+					}
+				} else {
+					if !v.Type.isPtrShaped() && !v.Type.isUintptr() {
+						f.fatalf("nilcheck must have pointer type %s", v.Type.string())
+					}
+				}
+				if !v.args[0].Type.isPtrShaped() && !v.args[0].Type.isUintptr() {
+					f.fatalf("nilcheck must have argument of pointer type %s", v.args[0].Type.string())
+				}
+				if !v.args[1].Type.isMemory() {
+					f.fatalf("bad arg 1 type to %s: want mem, have %s",
+						v.op, v.args[1].Type.string())
+				}
+			}
+			// Check size of args.
+			// This list isn't exhaustive, just the common ops.
+			// It also can't handle ops with args of different types, like shifts.
+			var argSize i64
+			switch v.op {
+			case opAdd8, opSub8, opMul8, opDiv8, opDiv8u, opMod8, opMod8u,
+				opAnd8, opOr8, opXor8,
+				opEq8, opNeq8, opLess8, opLeq8,
+				opNeg8, opCom8,
+				opSignExt8to16, opSignExt8to32, opSignExt8to64,
+				opZeroExt8to16, opZeroExt8to32, opZeroExt8to64:
+				argSize = 1
+			case opAdd16, opSub16, opMul16, opDiv16, opDiv16u, opMod16, opMod16u,
+				opAnd16, opOr16, opXor16,
+				opEq16, opNeq16, opLess16, opLeq16,
+				opNeg16, opCom16,
+				opSignExt16to32, opSignExt16to64,
+				opZeroExt16to32, opZeroExt16to64,
+				opTrunc16to8:
+				argSize = 2
+			case opAdd32, opSub32, opMul32, opDiv32, opDiv32u, opMod32, opMod32u,
+				opAnd32, opOr32, opXor32,
+				opEq32, opNeq32, opLess32, opLeq32,
+				opNeg32, opCom32,
+				opSignExt32to64, opZeroExt32to64,
+				opTrunc32to8, opTrunc32to16:
+				argSize = 4
+			case opAdd64, opSub64, opMul64, opDiv64, opDiv64u, opMod64, opMod64u,
+				opAnd64, opOr64, opXor64,
+				opEq64, opNeq64, opLess64, opLeq64,
+				opNeg64, opCom64,
+				opTrunc64to8, opTrunc64to16, opTrunc64to32:
+				argSize = 8
+			}
+			if argSize != 0 {
+				for i, arg := range v.args {
+					if arg.Type.size() != argSize {
+						f.fatalf("arg %d to %s (%v) should be %d bytes in size, it is %s", i, v.op, v, argSize, arg.Type.string())
+					}
+				}
+			}
+
+			// TODO: check for cycles in values
+		}
+	}
+
+	// Check to make sure all Blocks referenced are in the function.
+	if !blockMark[f.entry.ID] {
+		f.fatalf("entry block %v is missing", f.entry)
+	}
+	for _, b := range f.blocks {
+		for _, c := range b.preds {
+			if !blockMark[c.b.ID] {
+				f.fatalf("predecessor block %v for %v is missing", c, b)
+			}
+		}
+		for _, c := range b.succs {
+			if !blockMark[c.b.ID] {
+				f.fatalf("successor block %v for %v is missing", c, b)
+			}
+		}
+	}
+
+	if len(f.entry.preds) > 0 {
+		f.fatalf("entry block %s of %s has predecessor(s) %v", f.entry, f.name, f.entry.preds)
+	}
+
+	// Check to make sure all Values referenced are in the function.
+	for _, b := range f.blocks {
+		for _, v := range b.values {
+			for i, a := range v.args {
+				if !valueMark[a.ID] {
+					f.fatalf("%v, arg %d of %s, is missing", a, i, v.longString())
+				}
+			}
+		}
+		for _, c := range b.controlValues() {
+			if !valueMark[c.ID] {
+				f.fatalf("control value for %s is missing: %v", b, c)
+			}
+		}
+	}
+	for b := f.freeBlocks; b != nil; b = b.succstorage[0].b {
+		if blockMark[b.ID] {
+			f.fatalf("used block b%d in free list", b.ID)
+		}
+	}
+	for v := f.freeValues; v != nil; v = v.argstorage[0] {
+		if valueMark[v.ID] {
+			f.fatalf("used value v%d in free list", v.ID)
+		}
+	}
+
+	// Check to make sure all args dominate uses.
+	if f.regAlloc == nil {
+		// Note: regalloc introduces non-dominating args.
+		// See TODO in regalloc.go.
+		sdom := f.sdom()
+		for _, b := range f.blocks {
+			for _, v := range b.values {
+				for i, arg := range v.args {
+					x := arg.block
+					y := b
+					if v.op == opPhi {
+						y = b.preds[i].b
+					}
+					if !domCheck(f, sdom, x, y) {
+						f.fatalf("arg %d of value %s does not dominate, arg=%s", i, v.longString(), arg.longString())
+					}
+				}
+			}
+			for _, c := range b.controlValues() {
+				if !domCheck(f, sdom, c.block, b) {
+					f.fatalf("control value %s for %s doesn't dominate", c, b)
+				}
+			}
+		}
+	}
+
+	// Check loop construction
+	if f.regAlloc == nil && f.pass != nil { // non-nil pass allows better-targeted debug printing
+		ln := f.loopnest()
+		if !ln.hasIrreducible {
+			po := f.postorderImpl() // use po to avoid unreachable blocks.
+			for _, b := range po {
+				for _, s := range b.succs {
+					bb := s.block()
+					if ln.b2l[b.ID] == nil && ln.b2l[bb.ID] != nil && bb != ln.b2l[bb.ID].header {
+						f.fatalf("block %s not in loop branches to non-header block %s in loop", b.string(), bb.string())
+					}
+					if ln.b2l[b.ID] != nil && ln.b2l[bb.ID] != nil && bb != ln.b2l[bb.ID].header && !ln.b2l[b.ID].isWithinOrEq(ln.b2l[bb.ID]) {
+						f.fatalf("block %s in loop branches to non-header block %s in non-containing loop", b.string(), bb.string())
+					}
+				}
+			}
+		}
+	}
+
+	// Check use counts
+	uses := make([]i32, f.numValues())
+	for _, b := range f.blocks {
+		for _, v := range b.values {
+			for _, a := range v.args {
+				uses[a.ID]++
+			}
+		}
+		for _, c := range b.controlValues() {
+			uses[c.ID]++
+		}
+	}
+	for _, b := range f.blocks {
+		for _, v := range b.values {
+			if v.uses != uses[v.ID] {
+				f.fatalf("%s has %d uses, but has Uses=%d", v, uses[v.ID], v.uses)
+			}
+		}
+	}
+
+	memCheck(f)
+}
+
+fn memCheck(f *Func) {
+	// Check that if a tuple has a memory type, it is second.
+	for _, b := range f.blocks {
+		for _, v := range b.values {
+			if v.Type.isTuple() && v.Type.fieldType(0).isMemory() {
+				f.fatalf("memory is first in a tuple: %s\n", v.longString())
+			}
+		}
+	}
+
+	// Single live memory checks.
+	// These checks only work if there are no memory copies.
+	// (Memory copies introduce ambiguity about which mem value is really live.
+	// probably fixable, but it's easier to avoid the problem.)
+	// For the same reason, disable this check if some memory ops are unused.
+	for _, b := range f.blocks {
+		for _, v := range b.values {
+			if (v.op == opCopy || v.uses == 0) && v.Type.isMemory() {
+				return
+			}
+		}
+		if b != f.entry && len(b.preds) == 0 {
+			return
+		}
+	}
+
+	// Compute live memory at the end of each block.
+	lastmem := make([]*Value, f.numBlocks())
+	ss := newSparseSet(f.numValues())
+	for _, b := range f.blocks {
+		// Mark overwritten memory values. Those are args of other
+		// ops that generate memory values.
+		ss.clear()
+		for _, v := range b.values {
+			if v.op == opPhi || !v.Type.isMemory() {
+				continue
+			}
+			if m := v.memoryArg(); m != nil {
+				ss.add(m.ID)
+			}
+		}
+		// There should be at most one remaining unoverwritten memory value.
+		for _, v := range b.values {
+			if !v.Type.isMemory() {
+				continue
+			}
+			if ss.contains(v.ID) {
+				continue
+			}
+			if lastmem[b.ID] != nil {
+				f.fatalf("two live memory values in %s: %s and %s", b, lastmem[b.ID], v)
+			}
+			lastmem[b.ID] = v
+		}
+		// If there is no remaining memory value, that means there was no memory update.
+		// Take any memory arg.
+		if lastmem[b.ID] == nil {
+			for _, v := range b.values {
+				if v.op == opPhi {
+					continue
+				}
+				m := v.memoryArg()
+				if m == nil {
+					continue
+				}
+				if lastmem[b.ID] != nil && lastmem[b.ID] != m {
+					f.fatalf("two live memory values in %s: %s and %s", b, lastmem[b.ID], m)
+				}
+				lastmem[b.ID] = m
+			}
+		}
+	}
+	// Propagate last live memory through storeless blocks.
+	for {
+		changed := false
+		for _, b := range f.blocks {
+			if lastmem[b.ID] != nil {
+				continue
+			}
+			for _, e := range b.preds {
+				p := e.b
+				if lastmem[p.ID] != nil {
+					lastmem[b.ID] = lastmem[p.ID]
+					changed = true
+					break
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	// Check merge points.
+	for _, b := range f.blocks {
+		for _, v := range b.values {
+			if v.op == opPhi && v.Type.isMemory() {
+				for i, a := range v.args {
+					if a != lastmem[b.preds[i].b.ID] {
+						f.fatalf("inconsistent memory phi %s %d %s %s", v.longString(), i, a, lastmem[b.preds[i].b.ID])
+					}
+				}
+			}
+		}
+	}
+
+	// Check that only one memory is live at any point.
+	if f.scheduled {
+		for _, b := range f.blocks {
+			var mem *Value // the current live memory in the block
+			for _, v := range b.values {
+				if v.op == opPhi {
+					if v.Type.isMemory() {
+						mem = v
+					}
+					continue
+				}
+				if mem == nil && len(b.preds) > 0 {
+					// If no mem phi, take mem of any predecessor.
+					mem = lastmem[b.preds[0].b.ID]
+				}
+				for _, a := range v.args {
+					if a.Type.isMemory() && a != mem {
+						f.fatalf("two live mems @ %s: %s and %s", v, mem, a)
+					}
+				}
+				if v.Type.isMemory() {
+					mem = v
+				}
+			}
+		}
+	}
+
+	// Check that after scheduling, phis are always first in the block.
+	if f.scheduled {
+		for _, b := range f.blocks {
+			seenNonPhi := false
+			for _, v := range b.values {
+				switch v.op {
+				case opPhi:
+					if seenNonPhi {
+						f.fatalf("phi after non-phi @ %s: %s", b, v)
+					}
+				default:
+					seenNonPhi = true
+				}
+			}
+		}
+	}
+}
+
+// domCheck reports whether x dominates y (including x==y).
+fn domCheck(f *Func, sdom SparseTree, x, y *Block) bool {
+	if !sdom.isAncestorEq(f.entry, y) {
+		// unreachable - ignore
+		return true
+	}
+	return sdom.isAncestorEq(x, y)
+}
+
+// isExactFloat32 reports whether x can be exactly represented as a float32.
+fn isExactFloat32(x f64) bool {
+	// Check the mantissa is in range.
+	if bits.trailingZeros64(math.float64bits(x)) < 52-23 {
+		return false
+	}
+	// Check the exponent is in range. The mantissa check above is sufficient for NaN values.
+	return math.isNaN(x) || x == f64(f32(x))
+}

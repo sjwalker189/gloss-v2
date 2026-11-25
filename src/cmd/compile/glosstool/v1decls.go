@@ -181,6 +181,61 @@ func v1MethodText(p *idiomPkg, f *idiomFile, fd *syntax.FuncDecl, t *v1Type, tpa
 		text       string
 	}
 	var edits []rename
+	// Locals of the method named like the receiver keep their names.
+	shadows := map[types2.Object]bool{}
+	// A value receiver that the method changes (r.f = v, &r) is copied
+	// first, as Gloss's receivers are immutable: r := self.
+	copyRecv := false
+	var recvObj types2.Object
+	if recvName != "" && fd.Body != nil {
+		recvObj = p.info.Defs[fd.Recv.Name]
+		var root func(e syntax.Expr) types2.Object
+		root = func(e syntax.Expr) types2.Object {
+			switch e := syntax.Unparen(e).(type) {
+			case *syntax.Name:
+				return p.info.Uses[e]
+			case *syntax.SelectorExpr:
+				if t := p.info.Types[e.X].Type; t != nil {
+					if _, isPtr := t.Underlying().(*types2.Pointer); isPtr {
+						return nil
+					}
+				}
+				return root(e.X)
+			case *syntax.IndexExpr:
+				if t := p.info.Types[e.X].Type; t != nil {
+					if _, isArray := t.Underlying().(*types2.Array); !isArray {
+						return nil
+					}
+				}
+				return root(e.X)
+			}
+			return nil
+		}
+		syntax.Inspect(fd.Body, func(n syntax.Node) bool {
+			switch n := n.(type) {
+			case *syntax.Name:
+				if obj := p.info.Defs[n]; obj != nil && n.Value == recvName {
+					shadows[obj] = true
+				}
+			case *syntax.AssignStmt:
+				for _, l := range syntax.UnpackListExpr(n.Lhs) {
+					if n.Op != syntax.Def && recvObj != nil && root(l) == recvObj {
+						copyRecv = !ptr
+					}
+				}
+			case *syntax.Operation:
+				if n.Op == syntax.And && n.Y == nil && recvObj != nil && root(n.X) == recvObj {
+					copyRecv = !ptr
+				}
+			}
+			return true
+		})
+		if copyRecv {
+			delete(renames, recvObj)
+			o := x.off(fd.Body.Pos()) + 1 // past {
+			edits = append(edits, rename{o - declStart, o - declStart, "\n\t" + recvName + " := self"})
+		}
+	}
 	ok := true
 	if fd.Body != nil {
 		syntax.Inspect(fd, func(n syntax.Node) bool {
@@ -197,7 +252,7 @@ func v1MethodText(p *idiomPkg, f *idiomFile, fd *syntax.FuncDecl, t *v1Type, tpa
 			}
 			obj := p.info.Uses[nm]
 			to, doRename := renames[obj]
-			if !doRename && recvName != "" && nm != fd.Recv.Name && p.info.Defs[nm] == nil {
+			if !doRename && !copyRecv && recvName != "" && nm != fd.Recv.Name && p.info.Defs[nm] == nil && !shadows[obj] {
 				// The receiver by name: narrowing (typeof, is) makes
 				// new variables of it and its field paths.
 				o := x.off(nm.Pos())
@@ -300,7 +355,7 @@ func v1RewriteType(p *idiomPkg, t *v1Type) {
 		if len(t.methods) == 0 {
 			return
 		}
-		end := x.end(d.Type)
+		end := typeEnd(x, d.Type)
 		x.replace(end, end, " {\n"+methods+indent+"}")
 		return
 	}
@@ -408,4 +463,33 @@ func v1FuncEnd(x *fixer, fd *syntax.FuncDecl) int {
 		return x.off(fd.Body.Rbrace) + 1
 	}
 	return x.end(fd)
+}
+
+// typeEnd returns the offset just past the type expression t, including
+// the closing brackets that syntax.EndPos misses (the } of struct{} in
+// map<K, struct{}>): past every bracket opened within t.
+func typeEnd(x *fixer, t syntax.Expr) int {
+	start, end := x.off(syntax.StartPos(t)), x.end(t)
+	// Brackets left on the line ({}> of struct{}>): a type declaration
+	// has nothing else after its type.
+	for o := end; o < len(x.src); o++ {
+		c := x.src[o]
+		if c == ' ' || c == '\t' {
+			continue
+		}
+		if strings.IndexByte("{}<>[]()", c) < 0 {
+			break
+		}
+		end = o + 1
+	}
+	for changed := true; changed; {
+		changed = false
+		for o := start; o < end; o++ {
+			if c, ok := x.match[o]; ok && c >= end {
+				end = c + 1
+				changed = true
+			}
+		}
+	}
+	return end
 }

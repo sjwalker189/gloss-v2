@@ -1,0 +1,469 @@
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssa
+
+import (
+	"cmd/glossc/goport/types"
+	"cmp"
+	"slices"
+)
+
+// decompose converts phi ops on compound builtin types into phi
+// ops on simple types, then invokes rewrite rules to decompose
+// other ops on those types.
+fn decomposeBuiltin(f *Func) {
+	// Decompose phis
+	for _, b := range f.blocks {
+		for _, v := range b.values {
+			if v.op != opPhi {
+				continue
+			}
+			decomposeBuiltinPhi(v)
+		}
+	}
+
+	// Decompose other values
+	// Note: Leave dead values because we need to keep the original
+	// values around so the name component resolution below can still work.
+	applyRewrite(f, rewriteBlockdec, rewriteValuedec, leaveDeadValues)
+	if f.config.regSize == 4 {
+		applyRewrite(f, rewriteBlockdec64, rewriteValuedec64, leaveDeadValues)
+	}
+
+	// Split up named values into their components.
+	// accumulate old names for aggregates (that are decomposed) in toDelete for efficient bulk deletion,
+	// accumulate new LocalSlots in newNames for addition after the iteration.  This decomposition is for
+	// builtin types with leaf components, and thus there is no need to reprocess the newly create LocalSlots.
+	var toDelete []NamedVal
+	var newNames []*LocalSlot
+	for i, name := range f.names {
+		t := name.Type
+		switch {
+		case t.isInteger() && t.size() > f.config.regSize:
+			hiName, loName := f.splitInt64(name)
+			newNames = maybeAppend2(f, newNames, hiName, loName)
+			for j, v := range f.namedValues[(*name)] {
+				if v.op != opInt64Make {
+					continue
+				}
+				f.namedValues[(*hiName)] = append(f.namedValues[(*hiName)], v.args[0])
+				f.namedValues[(*loName)] = append(f.namedValues[(*loName)], v.args[1])
+				toDelete = append(toDelete, NamedVal(i, j))
+			}
+		case t.isComplex():
+			rName, iName := f.splitComplex(name)
+			newNames = maybeAppend2(f, newNames, rName, iName)
+			for j, v := range f.namedValues[(*name)] {
+				if v.op != opComplexMake {
+					continue
+				}
+				f.namedValues[(*rName)] = append(f.namedValues[(*rName)], v.args[0])
+				f.namedValues[(*iName)] = append(f.namedValues[(*iName)], v.args[1])
+				toDelete = append(toDelete, NamedVal(i, j))
+			}
+		case t.isString():
+			ptrName, lenName := f.splitString(name)
+			newNames = maybeAppend2(f, newNames, ptrName, lenName)
+			for j, v := range f.namedValues[(*name)] {
+				if v.op != opStringMake {
+					continue
+				}
+				f.namedValues[(*ptrName)] = append(f.namedValues[(*ptrName)], v.args[0])
+				f.namedValues[(*lenName)] = append(f.namedValues[(*lenName)], v.args[1])
+				toDelete = append(toDelete, NamedVal(i, j))
+			}
+		case t.isSlice():
+			ptrName, lenName, capName := f.splitSlice(name)
+			newNames = maybeAppend2(f, newNames, ptrName, lenName)
+			newNames = maybeAppend(f, newNames, capName)
+			for j, v := range f.namedValues[(*name)] {
+				if v.op != opSliceMake {
+					continue
+				}
+				f.namedValues[(*ptrName)] = append(f.namedValues[(*ptrName)], v.args[0])
+				f.namedValues[(*lenName)] = append(f.namedValues[(*lenName)], v.args[1])
+				f.namedValues[(*capName)] = append(f.namedValues[(*capName)], v.args[2])
+				toDelete = append(toDelete, NamedVal(i, j))
+			}
+		case t.isInterface():
+			typeName, dataName := f.splitInterface(name)
+			newNames = maybeAppend2(f, newNames, typeName, dataName)
+			for j, v := range f.namedValues[(*name)] {
+				if v.op != opIMake {
+					continue
+				}
+				f.namedValues[(*typeName)] = append(f.namedValues[(*typeName)], v.args[0])
+				f.namedValues[(*dataName)] = append(f.namedValues[(*dataName)], v.args[1])
+				toDelete = append(toDelete, NamedVal(i, j))
+			}
+		case t.isFloat():
+			// floats are never decomposed, even ones bigger than RegSize
+		case t.size() > f.config.regSize && !t.isSIMD():
+			f.fatalf("undecomposed named type %s %v", name, t)
+		}
+	}
+
+	deleteNamedVals(f, toDelete)
+	f.names = append(f.names, newNames...)
+}
+
+fn maybeAppend(f *Func, ss []*LocalSlot, s *LocalSlot) []*LocalSlot {
+	if _, ok := f.namedValues[(*s)]; !ok {
+		f.namedValues[(*s)] = nil
+		return append(ss, s)
+	}
+	return ss
+}
+
+fn maybeAppend2(f *Func, ss []*LocalSlot, s1, s2 *LocalSlot) []*LocalSlot {
+	return maybeAppend(f, maybeAppend(f, ss, s1), s2)
+}
+
+fn decomposeBuiltinPhi(v *Value) {
+	switch {
+	case v.Type.isInteger() && v.Type.size() > v.block.Func.config.regSize:
+		decomposeInt64Phi(v)
+	case v.Type.isComplex():
+		decomposeComplexPhi(v)
+	case v.Type.isString():
+		decomposeStringPhi(v)
+	case v.Type.isSlice():
+		decomposeSlicePhi(v)
+	case v.Type.isInterface():
+		decomposeInterfacePhi(v)
+	case v.Type.isFloat():
+		// floats are never decomposed, even ones bigger than RegSize
+	case v.Type.size() > v.block.Func.config.regSize && !v.Type.isSIMD():
+		v.fatalf("%v undecomposed type %v", v, v.Type)
+	}
+}
+
+fn decomposeStringPhi(v *Value) {
+	types := &v.block.Func.config.types
+	ptrType := types.bytePtr
+	lenType := types.int
+
+	ptr := v.block.newValue0(v.pos, opPhi, ptrType)
+	len := v.block.newValue0(v.pos, opPhi, lenType)
+	for _, a := range v.args {
+		ptr.addArg(a.block.newValue1(v.pos, opStringPtr, ptrType, a))
+		len.addArg(a.block.newValue1(v.pos, opStringLen, lenType, a))
+	}
+	v.reset(opStringMake)
+	v.addArg(ptr)
+	v.addArg(len)
+}
+
+fn decomposeSlicePhi(v *Value) {
+	types := &v.block.Func.config.types
+	ptrType := v.Type.elem().ptrTo()
+	lenType := types.int
+
+	ptr := v.block.newValue0(v.pos, opPhi, ptrType)
+	len := v.block.newValue0(v.pos, opPhi, lenType)
+	cap := v.block.newValue0(v.pos, opPhi, lenType)
+	for _, a := range v.args {
+		ptr.addArg(a.block.newValue1(v.pos, opSlicePtr, ptrType, a))
+		len.addArg(a.block.newValue1(v.pos, opSliceLen, lenType, a))
+		cap.addArg(a.block.newValue1(v.pos, opSliceCap, lenType, a))
+	}
+	v.reset(opSliceMake)
+	v.addArg(ptr)
+	v.addArg(len)
+	v.addArg(cap)
+}
+
+fn decomposeInt64Phi(v *Value) {
+	cfgtypes := &v.block.Func.config.types
+	var partType *types.Type
+	if v.Type.isSigned() {
+		partType = cfgtypes.int32
+	} else {
+		partType = cfgtypes.uInt32
+	}
+
+	hi := v.block.newValue0(v.pos, opPhi, partType)
+	lo := v.block.newValue0(v.pos, opPhi, cfgtypes.uInt32)
+	for _, a := range v.args {
+		hi.addArg(a.block.newValue1(v.pos, opInt64Hi, partType, a))
+		lo.addArg(a.block.newValue1(v.pos, opInt64Lo, cfgtypes.uInt32, a))
+	}
+	v.reset(opInt64Make)
+	v.addArg(hi)
+	v.addArg(lo)
+}
+
+fn decomposeComplexPhi(v *Value) {
+	cfgtypes := &v.block.Func.config.types
+	var partType *types.Type
+	switch z := v.Type.size(); z {
+	case 8:
+		partType = cfgtypes.float32
+	case 16:
+		partType = cfgtypes.float64
+	default:
+		v.fatalf("decomposeComplexPhi: bad complex size %d", z)
+	}
+
+	real := v.block.newValue0(v.pos, opPhi, partType)
+	imag := v.block.newValue0(v.pos, opPhi, partType)
+	for _, a := range v.args {
+		real.addArg(a.block.newValue1(v.pos, opComplexReal, partType, a))
+		imag.addArg(a.block.newValue1(v.pos, opComplexImag, partType, a))
+	}
+	v.reset(opComplexMake)
+	v.addArg(real)
+	v.addArg(imag)
+}
+
+fn decomposeInterfacePhi(v *Value) {
+	uintptrType := v.block.Func.config.types.uintptr
+	ptrType := v.block.Func.config.types.bytePtr
+
+	itab := v.block.newValue0(v.pos, opPhi, uintptrType)
+	data := v.block.newValue0(v.pos, opPhi, ptrType)
+	for _, a := range v.args {
+		itab.addArg(a.block.newValue1(v.pos, opITab, uintptrType, a))
+		data.addArg(a.block.newValue1(v.pos, opIData, ptrType, a))
+	}
+	v.reset(opIMake)
+	v.addArg(itab)
+	v.addArg(data)
+}
+
+fn decomposeUser(f *Func) {
+	for _, b := range f.blocks {
+		for _, v := range b.values {
+			if v.op != opPhi {
+				continue
+			}
+			decomposeUserPhi(v)
+		}
+	}
+	// Split up named values into their components.
+	i := 0
+	var newNames []*LocalSlot
+	for _, name := range f.names {
+		t := name.Type
+		switch {
+		case isStructNotSIMD(t):
+			newNames = decomposeUserStructInto(f, name, newNames)
+		case t.isArray():
+			newNames = decomposeUserArrayInto(f, name, newNames)
+		default:
+			f.names[i] = name
+			i++
+		}
+	}
+	f.names = f.names[:i]
+	f.names = append(f.names, newNames...)
+}
+
+// decomposeUserArrayInto creates names for the element(s) of arrays referenced
+// by name where possible, and appends those new names to slots, which is then
+// returned.
+fn decomposeUserArrayInto(f *Func, name *LocalSlot, slots []*LocalSlot) []*LocalSlot {
+	t := name.Type
+	if t.size() == 0 {
+		// TODO(khr): Not sure what to do here.  Probably nothing.
+		// Names for empty arrays aren't important.
+		return slots
+	}
+	if t.numElem() != 1 {
+		// shouldn't get here due to CanSSA
+		f.fatalf("array not of size 1")
+	}
+	elemName := f.splitArray(name)
+	var keep []*Value
+	for _, v := range f.namedValues[(*name)] {
+		if v.op != opArrayMake1 {
+			keep = append(keep, v)
+			continue
+		}
+		f.namedValues[(*elemName)] = append(f.namedValues[(*elemName)], v.args[0])
+	}
+	if len(keep) == 0 {
+		// delete the name for the array as a whole
+		delete(f.namedValues, *name)
+	} else {
+		f.namedValues[(*name)] = keep
+	}
+
+	if t.elem().isArray() {
+		return decomposeUserArrayInto(f, elemName, slots)
+	} else if isStructNotSIMD(t.elem()) {
+		return decomposeUserStructInto(f, elemName, slots)
+	}
+
+	return append(slots, elemName)
+}
+
+// decomposeUserStructInto creates names for the fields(s) of structs referenced
+// by name where possible, and appends those new names to slots, which is then
+// returned.
+fn decomposeUserStructInto(f *Func, name *LocalSlot, slots []*LocalSlot) []*LocalSlot {
+	slots_ := slots
+	fnames := []*LocalSlot([]) // slots for struct in name
+	t := name.Type
+	n := t.numFields()
+
+	for i := 0; i < n; i++ {
+		fs := f.splitStruct(name, i)
+		fnames = append(fnames, fs)
+		// arrays and structs will be decomposed further, so
+		// there's no need to record a name
+		if !fs.Type.isArray() && !isStructNotSIMD(fs.Type) {
+			slots_ = maybeAppend(f, slots_, fs)
+		}
+	}
+
+	var keep []*Value
+	// create named values for each struct field
+	for _, v := range f.namedValues[(*name)] {
+		if v.op != opStructMake || len(v.args) != n {
+			keep = append(keep, v)
+			continue
+		}
+		for i := 0; i < len(fnames); i++ {
+			f.namedValues[(*fnames[i])] = append(f.namedValues[(*fnames[i])], v.args[i])
+		}
+	}
+	if len(keep) == 0 {
+		// delete the name for the struct as a whole
+		delete(f.namedValues, *name)
+	} else {
+		f.namedValues[(*name)] = keep
+	}
+
+	// now that this f.NamedValues contains values for the struct
+	// fields, recurse into nested structs
+	for i := 0; i < n; i++ {
+		if isStructNotSIMD(name.Type.fieldType(i)) {
+			slots_ = decomposeUserStructInto(f, fnames[i], slots_)
+			delete(f.namedValues, *fnames[i])
+		} else if name.Type.fieldType(i).isArray() {
+			slots_ = decomposeUserArrayInto(f, fnames[i], slots_)
+			delete(f.namedValues, *fnames[i])
+		}
+	}
+	return slots_
+}
+fn decomposeUserPhi(v *Value) {
+	switch {
+	case isStructNotSIMD(v.Type):
+		decomposeStructPhi(v)
+	case v.Type.isArray():
+		decomposeArrayPhi(v)
+	}
+}
+
+// decomposeStructPhi replaces phi-of-struct with structmake(phi-for-each-field),
+// and then recursively decomposes the phis for each field.
+fn decomposeStructPhi(v *Value) {
+	t := v.Type
+	if t.size() == 0 {
+		v.reset(opEmpty)
+		return
+	}
+	n := t.numFields()
+	fields := make([]*Value, 0, maxStruct)
+	for i := 0; i < n; i++ {
+		fields = append(fields, v.block.newValue0(v.pos, opPhi, t.fieldType(i)))
+	}
+	for _, a := range v.args {
+		for i := 0; i < n; i++ {
+			fields[i].addArg(a.block.newValue1I(v.pos, opStructSelect, t.fieldType(i), i64(i), a))
+		}
+	}
+	v.reset(opStructMake)
+	v.addArgs(fields...)
+
+	// Recursively decompose phis for each field.
+	for _, f := range fields {
+		decomposeUserPhi(f)
+	}
+}
+
+// decomposeArrayPhi replaces phi-of-array with arraymake(phi-of-array-element),
+// and then recursively decomposes the element phi.
+fn decomposeArrayPhi(v *Value) {
+	t := v.Type
+	if t.size() == 0 {
+		v.reset(opEmpty)
+		return
+	}
+	if t.numElem() != 1 {
+		v.fatalf("SSAable array must have no more than 1 element")
+	}
+	elem := v.block.newValue0(v.pos, opPhi, t.elem())
+	for _, a := range v.args {
+		elem.addArg(a.block.newValue1I(v.pos, opArraySelect, t.elem(), 0, a))
+	}
+	v.reset(opArrayMake1)
+	v.addArg(elem)
+
+	// Recursively decompose elem phi.
+	decomposeUserPhi(elem)
+}
+
+// MaxStruct is the maximum number of fields a struct
+// can have and still be SSAable.
+pub const maxStruct = 4
+
+struct NamedVal {
+	locIndex, valIndex int // f.NamedValues[f.Names[locIndex]][valIndex] = key
+}
+
+// deleteNamedVals removes particular values with debugger names from f's naming data structures,
+// removes all values with OpInvalid, and re-sorts the list of Names.
+fn deleteNamedVals(f *Func, toDelete []NamedVal) {
+	// Arrange to delete from larger indices to smaller, to ensure swap-with-end deletion does not invalidate pending indices.
+	slices.sortFunc(toDelete, fn(a, b NamedVal) int {
+		if a.locIndex != b.locIndex {
+			return cmp.compare(b.locIndex, a.locIndex)
+		}
+		return cmp.compare(b.valIndex, a.valIndex)
+	})
+
+	// Get rid of obsolete names
+	for _, d := range toDelete {
+		loc := f.names[d.locIndex]
+		vals := f.namedValues[(*loc)]
+		l := len(vals) - 1
+		if l > 0 {
+			vals[d.valIndex] = vals[l]
+		}
+		vals[l] = nil
+		f.namedValues[(*loc)] = vals[:l]
+	}
+	// Delete locations with no values attached.
+	end := len(f.names)
+	for i := len(f.names) - 1; i >= 0; i-- {
+		loc := f.names[i]
+		vals := f.namedValues[(*loc)]
+		last := len(vals)
+		for j := len(vals) - 1; j >= 0; j-- {
+			if vals[j].op == opInvalid {
+				last--
+				vals[j] = vals[last]
+				vals[last] = nil
+			}
+		}
+		if last < len(vals) {
+			f.namedValues[(*loc)] = vals[:last]
+		}
+		if len(vals) == 0 {
+			delete(f.namedValues, *loc)
+			end--
+			f.names[i] = f.names[end]
+			f.names[end] = nil
+		}
+	}
+	f.names = f.names[:end]
+}
+
+fn isStructNotSIMD(t *types.Type) bool {
+	return t.isStruct() && !t.isSIMD()
+}

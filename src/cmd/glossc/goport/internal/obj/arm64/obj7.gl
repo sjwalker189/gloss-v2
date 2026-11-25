@@ -1,0 +1,616 @@
+// cmd/7l/noop.c, cmd/7l/obj.c, cmd/ld/pass.c from Vita Nuova.
+// https://bitbucket.org/plan9-from-bell-labs/9-cc/src/master/
+//
+// 	Copyright © 1994-1999 Lucent Technologies Inc. All rights reserved.
+// 	Portions Copyright © 1995-1997 C H Forsyth (forsyth@terzarima.net)
+// 	Portions Copyright © 1997-1999 Vita Nuova Limited
+// 	Portions Copyright © 2000-2007 Vita Nuova Holdings Limited (www.vitanuova.com)
+// 	Portions Copyright © 2004,2006 Bruce Ellis
+// 	Portions Copyright © 2005-2007 C H Forsyth (forsyth@terzarima.net)
+// 	Revisions Copyright © 2000-2007 Lucent Technologies Inc. and others
+// 	Portions Copyright © 2009 The Go Authors. All rights reserved.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+package arm64
+
+import (
+	"cmd/glossc/goport/internal/obj"
+	"cmd/glossc/goport/internal/src"
+	"cmd/glossc/goport/internal/sys"
+	"internal/abi"
+	"internal/buildcfg"
+	"log"
+	"math"
+)
+
+// zrReplace is the set of instructions for which $0 in the From operand
+// should be replaced with REGZERO.
+var zrReplace = map<obj.As, bool>({
+	AMOVD:  true,
+	AMOVW:  true,
+	AMOVWU: true,
+	AMOVH:  true,
+	AMOVHU: true,
+	AMOVB:  true,
+	AMOVBU: true,
+	ASBC:   true,
+	ASBCW:  true,
+	ASBCS:  true,
+	ASBCSW: true,
+	AADC:   true,
+	AADCW:  true,
+	AADCS:  true,
+	AADCSW: true,
+	AFMOVD: true,
+	AFMOVS: true,
+	AMSR:   true,
+})
+
+fn progedit(ctxt *obj.Link, p *obj.Prog, newprog obj.ProgAlloc) {
+	c := Ctxt7(ctxt: ctxt, newprog: newprog)
+
+	p.from.class = 0
+	p.to.class = 0
+
+	// Previously we rewrote $0 to ZR, but we have now removed this change.
+	// In order to be compatible with some previous legal instruction formats,
+	// reserve the previous conversion for some specific instructions.
+	if p.from.Type == obj.type_CONST && p.from.offset == 0 && zrReplace[p.as] {
+		p.from.Type = obj.type_REG
+		p.from.reg = REGZERO
+	}
+
+	// Rewrite BR/BL to symbol as TYPE_BRANCH.
+	switch p.as {
+	case AB, ABL, obj.aret:
+		if p.to.sym != nil {
+			p.to.Type = obj.type_BRANCH
+		}
+		break
+	}
+
+	// Rewrite float and vector constants to values stored in memory.
+	switch p.as {
+	case AVMOVS:
+		if p.from.Type == obj.type_CONST {
+			p.from.Type = obj.type_MEM
+			p.from.sym = c.ctxt.int32Sym(p.from.offset)
+			p.from.name = obj.name_EXTERN
+			p.from.offset = 0
+		}
+
+	case AVMOVD:
+		if p.from.Type == obj.type_CONST {
+			p.from.Type = obj.type_MEM
+			p.from.sym = c.ctxt.int64Sym(p.from.offset)
+			p.from.name = obj.name_EXTERN
+			p.from.offset = 0
+		}
+
+	case AVMOVQ:
+		if p.from.Type == obj.type_CONST {
+			p.from.Type = obj.type_MEM
+			p.from.sym = c.ctxt.int128Sym(p.getFrom3().offset, p.from.offset)
+			p.from.name = obj.name_EXTERN
+			p.from.offset = 0
+			p.restArgs = nil
+		}
+
+	case AFMOVS:
+		if p.from.Type == obj.type_FCONST {
+			f64 := p.from.val.(f64)
+			f32 := f32(f64)
+			if c.chipfloat7(f64) > 0 {
+				break
+			}
+			if math.float32bits(f32) == 0 {
+				p.from.Type = obj.type_REG
+				p.from.reg = REGZERO
+				break
+			}
+			p.from.Type = obj.type_MEM
+			p.from.sym = c.ctxt.float32Sym(f32)
+			p.from.name = obj.name_EXTERN
+			p.from.offset = 0
+		}
+
+	case AFMOVD:
+		if p.from.Type == obj.type_FCONST {
+			f64 := p.from.val.(f64)
+			if c.chipfloat7(f64) > 0 {
+				break
+			}
+			if math.float64bits(f64) == 0 {
+				p.from.Type = obj.type_REG
+				p.from.reg = REGZERO
+				break
+			}
+			p.from.Type = obj.type_MEM
+			p.from.sym = c.ctxt.float64Sym(f64)
+			p.from.name = obj.name_EXTERN
+			p.from.offset = 0
+		}
+	}
+
+	if c.ctxt.flag_dynlink {
+		c.rewriteToUseGot(p)
+	}
+}
+
+fn preprocess(ctxt *obj.Link, cursym *obj.LSym, newprog obj.ProgAlloc) {
+	if cursym.Func().text == nil || cursym.Func().text.link == nil {
+		return
+	}
+
+	c := Ctxt7(ctxt: ctxt, newprog: newprog, cursym: cursym)
+
+	p := c.cursym.Func().text
+	textstksiz := p.to.offset
+	if textstksiz == -8 {
+		// Historical way to mark NOFRAME.
+		p.from.sym.attribute.set(obj.attrNoFrame, true)
+		textstksiz = 0
+	}
+	if textstksiz < 0 {
+		c.ctxt.diag("negative frame size %d - did you mean NOFRAME?", textstksiz)
+	}
+	if p.from.sym.attribute.noFrame() {
+		if textstksiz != 0 {
+			c.ctxt.diag("NOFRAME functions must have a frame size of 0, not %d", textstksiz)
+		}
+	}
+
+	c.cursym.Func().args = p.to.val.(i32)
+	c.cursym.Func().locals = i32(textstksiz)
+
+	/*
+	 * find leaf subroutines
+	 */
+	for p := c.cursym.Func().text; p != nil; p = p.link {
+		switch p.as {
+		case obj.atext:
+			p.mark |= LEAF
+
+		case ABL:
+			c.cursym.Func().text.mark &^= LEAF
+		}
+	}
+
+	var q *obj.Prog
+	var q1 *obj.Prog
+	for p := c.cursym.Func().text; p != nil; p = p.link {
+		o := p.as
+		switch o {
+		case obj.atext:
+			c.cursym.Func().text = p
+			c.autosize = i32(textstksiz)
+
+			if p.mark&LEAF != 0 && c.autosize == 0 {
+				// A leaf function with no locals has no frame.
+				p.from.sym.attribute.set(obj.attrNoFrame, true)
+			}
+
+			if !p.from.sym.attribute.noFrame() {
+				// If there is a stack frame at all, it includes
+				// space to save the LR.
+				c.autosize += 8
+			}
+
+			if c.autosize != 0 {
+				extrasize := i32(0)
+				if c.autosize%16 == 8 {
+					// Allocate extra 8 bytes on the frame top to save FP
+					extrasize = 8
+				} else if c.autosize&(16-1) == 0 {
+					// Allocate extra 16 bytes to save FP for the old frame whose size is 8 mod 16
+					extrasize = 16
+				} else {
+					c.ctxt.diag("%v: unaligned frame size %d - must be 16 aligned", p, c.autosize-8)
+				}
+				c.autosize += extrasize
+				c.cursym.Func().locals += extrasize
+
+				// low 32 bits for autosize
+				// high 32 bits for extrasize
+				p.to.offset = i64(c.autosize) | i64(extrasize)<<32
+			} else {
+				// NOFRAME
+				p.to.offset = 0
+			}
+
+			if c.autosize == 0 && c.cursym.Func().text.mark&LEAF == 0 {
+				if c.ctxt.debugvlog {
+					c.ctxt.logf("save suppressed in: %s\n", c.cursym.Func().text.from.sym.name)
+				}
+				c.cursym.Func().text.mark |= LEAF
+			}
+
+			if cursym.Func().text.mark&LEAF != 0 {
+				cursym.attribute.set(obj.attrLeaf, true)
+				if p.from.sym.attribute.noFrame() {
+					break
+				}
+			}
+
+			if p.mark&LEAF != 0 && c.autosize < abi.stackSmall {
+				// A leaf function with a small stack can be marked
+				// NOSPLIT, avoiding a stack check.
+				p.from.sym.attribute.set(obj.attrNoSplit, true)
+			}
+
+			if !p.from.sym.attribute.noSplit() {
+				p = c.stacksplit(p, c.autosize) // emit split check
+			}
+
+			var prologueEnd *obj.Prog
+
+			aoffset := c.autosize
+			if aoffset > 0xf0 {
+				// MOVD.W offset variant range is -0x100 to 0xf8, SP should be 16-byte aligned.
+				// so the maximum aoffset value is 0xf0.
+				aoffset = 0xf0
+			}
+
+			// Frame is non-empty. Make sure to save link register, even if
+			// it is a leaf function, so that traceback works.
+			q = p
+			if c.autosize > aoffset {
+				// Frame size is too large for a MOVD.W instruction. Store the frame pointer
+				// register and link register before decrementing SP, so if a signal comes
+				// during the execution of the function prologue, the traceback code will
+				// not see a half-updated stack frame.
+
+				// SUB $autosize, RSP, R20
+				q1 = obj.appendp(q, c.newprog)
+				q1.pos = p.pos
+				q1.as = ASUB
+				q1.from.Type = obj.type_CONST
+				q1.from.offset = i64(c.autosize)
+				q1.reg = REGSP
+				q1.to.Type = obj.type_REG
+				q1.to.reg = REG_R20
+
+				prologueEnd = q1
+
+				// STP (R29, R30), -8(R20)
+				q1 = obj.appendp(q1, c.newprog)
+				q1.pos = p.pos
+				q1.as = ASTP
+				q1.from.Type = obj.type_REGREG
+				q1.from.reg = REGFP
+				q1.from.offset = REGLINK
+				q1.to.Type = obj.type_MEM
+				q1.to.reg = REG_R20
+				q1.to.offset = -8
+
+				// This is not async preemptible, as if we open a frame
+				// at the current SP, it will clobber the saved LR.
+				q1 = c.ctxt.startUnsafePoint(q1, c.newprog)
+
+				// MOVD R20, RSP
+				q1 = obj.appendp(q1, c.newprog)
+				q1.pos = p.pos
+				q1.as = AMOVD
+				q1.from.Type = obj.type_REG
+				q1.from.reg = REG_R20
+				q1.to.Type = obj.type_REG
+				q1.to.reg = REGSP
+				q1.spadj = c.autosize
+
+				q1 = c.ctxt.endUnsafePoint(q1, c.newprog, -1)
+
+				if buildcfg.goos == "ios" {
+					// iOS does not support SA_ONSTACK. We will run the signal handler
+					// on the G stack. If we write below SP, it may be clobbered by
+					// the signal handler. So we save FP and LR after decrementing SP.
+					// STP (R29, R30), -8(RSP)
+					q1 = obj.appendp(q1, c.newprog)
+					q1.pos = p.pos
+					q1.as = ASTP
+					q1.from.Type = obj.type_REGREG
+					q1.from.reg = REGFP
+					q1.from.offset = REGLINK
+					q1.to.Type = obj.type_MEM
+					q1.to.reg = REGSP
+					q1.to.offset = -8
+				}
+			} else {
+				// small frame, update SP and save LR in a single MOVD.W instruction.
+				// So if a signal comes during the execution of the function prologue,
+				// the traceback code will not see a half-updated stack frame.
+				// Also, on Linux, in a cgo binary we may get a SIGSETXID signal
+				// early on before the signal stack is set, as glibc doesn't allow
+				// us to block SIGSETXID. So it is important that we don't write below
+				// the SP until the signal stack is set.
+				// Luckily, all the functions from thread entry to setting the signal
+				// stack have small frames.
+				q1 = obj.appendp(q, c.newprog)
+				q1.as = AMOVD
+				q1.pos = p.pos
+				q1.from.Type = obj.type_REG
+				q1.from.reg = REGLINK
+				q1.to.Type = obj.type_MEM
+				q1.scond = c_XPRE
+				q1.to.offset = i64(-aoffset)
+				q1.to.reg = REGSP
+				q1.spadj = aoffset
+
+				prologueEnd = q1
+
+				// Frame pointer.
+				q1 = obj.appendp(q1, c.newprog)
+				q1.pos = p.pos
+				q1.as = AMOVD
+				q1.from.Type = obj.type_REG
+				q1.from.reg = REGFP
+				q1.to.Type = obj.type_MEM
+				q1.to.reg = REGSP
+				q1.to.offset = -8
+			}
+
+			prologueEnd.pos = prologueEnd.pos.withXlogue(src.posPrologueEnd)
+
+			q1 = obj.appendp(q1, c.newprog)
+			q1.pos = p.pos
+			q1.as = ASUB
+			q1.from.Type = obj.type_CONST
+			q1.from.offset = 8
+			q1.reg = REGSP
+			q1.to.Type = obj.type_REG
+			q1.to.reg = REGFP
+
+		case obj.aret:
+			nocache(p)
+			if p.from.Type == obj.type_CONST {
+				c.ctxt.diag("using BECOME (%v) is not supported!", p)
+				break
+			}
+
+			retJMP, retReg := p.to.sym, p.to.reg
+			if retReg == 0 {
+				retReg = REGLINK
+			}
+			p.to = obj.Addr()
+			aoffset := c.autosize
+			if c.cursym.Func().text.mark&LEAF != 0 {
+				if aoffset != 0 {
+					// Restore frame pointer.
+					// ADD $framesize-8, RSP, R29
+					p.as = AADD
+					p.from.Type = obj.type_CONST
+					p.from.offset = i64(c.autosize) - 8
+					p.reg = REGSP
+					p.to.Type = obj.type_REG
+					p.to.reg = REGFP
+
+					// Pop stack frame.
+					// ADD $framesize, RSP, RSP
+					p = obj.appendp(p, c.newprog)
+					p.as = AADD
+					p.from.Type = obj.type_CONST
+					p.from.offset = i64(c.autosize)
+					p.to.Type = obj.type_REG
+					p.to.reg = REGSP
+					p.spadj = -c.autosize
+				}
+			} else if aoffset <= 0xF0 {
+				// small frame, restore LR and update SP in a single MOVD.P instruction.
+				// There is no correctness issue to use a single LDP for LR and FP,
+				// but the instructions are not pattern matched with the prologue's
+				// MOVD.W and MOVD, which may cause performance issue in
+				// store-forwarding.
+
+				// MOVD -8(RSP), R29
+				p.as = AMOVD
+				p.from.Type = obj.type_MEM
+				p.from.reg = REGSP
+				p.from.offset = -8
+				p.to.Type = obj.type_REG
+				p.to.reg = REGFP
+				p = obj.appendp(p, c.newprog)
+
+				// MOVD.P offset(RSP), R30
+				p.as = AMOVD
+				p.from.Type = obj.type_MEM
+				p.scond = c_XPOST
+				p.from.offset = i64(aoffset)
+				p.from.reg = REGSP
+				p.to.Type = obj.type_REG
+				p.to.reg = REGLINK
+				p.spadj = -aoffset
+			} else {
+				// LDP -8(RSP), (R29, R30)
+				p.as = ALDP
+				p.from.Type = obj.type_MEM
+				p.from.offset = -8
+				p.from.reg = REGSP
+				p.to.Type = obj.type_REGREG
+				p.to.reg = REGFP
+				p.to.offset = REGLINK
+
+				if aoffset < 1<<12 {
+					// ADD $aoffset, RSP, RSP
+					q = newprog()
+					q.as = AADD
+					q.from.Type = obj.type_CONST
+					q.from.offset = i64(aoffset)
+					q.to.Type = obj.type_REG
+					q.to.reg = REGSP
+					q.spadj = -aoffset
+					q.pos = p.pos
+					q.link = p.link
+					p.link = q
+					p = q
+				} else {
+					// Put frame size in a separate register and
+					// add it in with a single instruction,
+					// so we never have a partial frame during
+					// the epilog. See issue 73259.
+
+					// MOVD $aoffset, REGTMP
+					q = newprog()
+					q.as = AMOVD
+					q.from.Type = obj.type_CONST
+					q.from.offset = i64(aoffset)
+					q.to.Type = obj.type_REG
+					q.to.reg = REGTMP
+					q.pos = p.pos
+					q.link = p.link
+					p.link = q
+					p = q
+					// ADD REGTMP, RSP, RSP
+					q = newprog()
+					q.as = AADD
+					q.from.Type = obj.type_REG
+					q.from.reg = REGTMP
+					q.to.Type = obj.type_REG
+					q.to.reg = REGSP
+					q.spadj = -aoffset
+					q.pos = p.pos
+					q.link = p.link
+					p.link = q
+					p = q
+				}
+			}
+
+			// If enabled, this code emits 'MOV PC, R27' before every 'MOV LR, PC',
+			// so that if you are debugging a low-level crash where PC and LR are zero,
+			// you can look at R27 to see what jumped to the zero.
+			// This is useful when bringing up Go on a new system.
+			// (There is similar code in ../ppc64/obj9.go:/if.false.)
+			const debugRETZERO = false
+			if debugRETZERO {
+				if p.as != obj.aret {
+					q = newprog()
+					q.pos = p.pos
+					q.link = p.link
+					p.link = q
+					p = q
+				}
+				p.as = AADR
+				p.from.Type = obj.type_BRANCH
+				p.from.offset = 0
+				p.to.Type = obj.type_REG
+				p.to.reg = REGTMP
+
+			}
+
+			if p.as != obj.aret {
+				q = newprog()
+				q.pos = p.pos
+				q.link = p.link
+				p.link = q
+				p = q
+			}
+
+			if retJMP != nil {
+				p.as = AB
+				p.to.Type = obj.type_BRANCH
+				p.to.sym = retJMP
+				p.spadj = +c.autosize
+				break
+			}
+
+			p.as = obj.aret
+			p.to.Type = obj.type_MEM
+			p.to.offset = 0
+			p.to.reg = retReg
+			p.spadj = +c.autosize
+
+		case AADD, ASUB:
+			if p.to.Type == obj.type_REG && p.to.reg == REGSP && p.from.Type == obj.type_CONST {
+				if p.as == AADD {
+					p.spadj = i32(-p.from.offset)
+				} else {
+					p.spadj = i32(+p.from.offset)
+				}
+			}
+
+		case obj.agetcallerpc:
+			if cursym.attribute.leaf() {
+				/* MOVD LR, Rd */
+				p.as = AMOVD
+				p.from.Type = obj.type_REG
+				p.from.reg = REGLINK
+			} else {
+				/* MOVD (RSP), Rd */
+				p.as = AMOVD
+				p.from.Type = obj.type_MEM
+				p.from.reg = REGSP
+			}
+		}
+		if p.to.Type == obj.type_REG && p.to.reg == REGSP && p.spadj == 0 {
+			f := c.cursym.Func()
+			if f.funcFlag&abi.funcFlagSPWrite == 0 {
+				c.cursym.Func().funcFlag |= abi.funcFlagSPWrite
+				if ctxt.debugvlog || !ctxt.isAsm {
+					ctxt.logf("auto-SPWRITE: %s %v\n", c.cursym.name, p)
+					if !ctxt.isAsm {
+						ctxt.diag("invalid auto-SPWRITE in non-assembly")
+						ctxt.diagFlush()
+						log.fatalf("bad SPWRITE")
+					}
+				}
+			}
+		}
+		if p.from.Type == obj.type_SHIFT && (p.to.reg == REG_RSP || p.reg == REG_RSP) {
+			offset := p.from.offset
+			op := offset & (3 << 22)
+			if op != SHIFT_LL {
+				ctxt.diag("illegal combination: %v", p)
+			}
+			r := (offset >> 16) & 31
+			shift := (offset >> 10) & 63
+			if shift > 4 {
+				// the shift amount is out of range, in order to avoid repeated error
+				// reportings, don't call ctxt.Diag, because asmout case 27 has the
+				// same check.
+				shift = 7
+			}
+			p.from.Type = obj.type_REG
+			p.from.reg = i16(REG_LSL + r + (shift&7)<<5)
+			p.from.offset = 0
+		}
+	}
+}
+
+fn nocache(p *obj.Prog) {
+	p.optab = 0
+	p.from.class = 0
+	p.to.class = 0
+}
+
+var unaryDst = map<obj.As, bool>({
+	AWORD:  true,
+	ADWORD: true,
+	ABL:    true,
+	AB:     true,
+	ACLREX: true,
+})
+
+pub var linkarm64 = obj.LinkArch(
+	arch:           sys.archARM64,
+	init:           buildop,
+	preprocess:     preprocess,
+	assemble:       span7,
+	progedit:       progedit,
+	unaryDst:       unaryDst,
+	dwarfRegisters: ARM64DWARFRegisters,
+)

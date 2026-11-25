@@ -1,0 +1,361 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssa
+
+import (
+	"slices"
+	"strings"
+)
+
+// knownBits does constant folding across bitfields
+fn knownBits(f *Func) {
+	kb := &KnownBitsState(
+		entries:         f.cache.allocKnownBitsEntriesSlice(f.numValues()),
+		seenValues:      f.cache.allocBitset(f.numValues()),
+		reachableBlocks: f.cache.allocBitset(f.numBlocks()),
+	)
+	defer f.cache.freeKnownBitsEntriesSlice(kb.entries)
+	defer f.cache.freeBitset(kb.seenValues)
+	defer f.cache.freeBitset(kb.reachableBlocks)
+	clear(kb.seenValues)
+	clear(kb.entries)
+	clear(kb.reachableBlocks)
+
+	blocks := f.postorderImpl()
+	for _, b := range blocks {
+		kb.reachableBlocks.set(u32(b.ID))
+	}
+
+	for _, b := range slices.backward(blocks) {
+		for _, v := range b.values {
+			if v.uses == 0 || !(v.Type.isInteger() || v.Type.isBoolean()) {
+				continue
+			}
+			switch v.op {
+			case opConst64, opConst32, opConst16, opConst8, opConstBool:
+				continue
+			}
+			val, k := kb.fold(v)
+			if k != -1 {
+				continue
+			}
+			if f.pass.debug > 0 {
+				var pval any = val
+				if v.Type.isBoolean() {
+					pval = val != 0
+				}
+				f.warnl(v.pos, "known value of %v (%v): %v", v, v.op, pval)
+			}
+			var c *Value
+			switch v.Type.size() {
+			case 1:
+				if v.Type.isBoolean() {
+					c = f.constBool(v.Type, val != 0)
+					break
+				}
+				c = f.constInt8(v.Type, i8(val))
+			case 2:
+				c = f.constInt16(v.Type, i16(val))
+			case 4:
+				c = f.constInt32(v.Type, i32(val))
+			case 8:
+				c = f.constInt64(v.Type, val)
+			default:
+				panic("unreachable; unknown integer size")
+			}
+			v.copyOf(c)
+		}
+	}
+}
+
+struct KnownBitsState {
+	entries         []KnownBitsEntry // indexed by Value.ID
+	seenValues      Bitset           // indexed by Value.ID (at the bit level)
+	reachableBlocks Bitset           // indexed by Block.ID (at the bit level)
+
+	mut fn fold(v *Value) (value, known i64) {
+		if self.seenValues.test(u32(v.ID)) {
+			return self.entries[v.ID].value, self.entries[v.ID].known
+		}
+		defer fn() {
+			// maintain the invariants:
+			// 3. booleans are stored as 1 byte values who are either 0 or 1.
+			if v.Type.isBoolean() {
+				value &= 1
+				known |= ^1
+			}
+
+			// 2. all values are sign-extended to int64 (inspired by RISC-V's xlen=64)
+			switch v.Type.size() {
+			case 1:
+				value = i64(i8(value))
+				known = i64(i8(known))
+			case 2:
+				value = i64(i16(value))
+				known = i64(i16(known))
+			case 4:
+				value = i64(i32(value))
+				known = i64(i32(known))
+			case 8:
+			default:
+				panic("unreachable; unknown integer size")
+			}
+
+			// 1. unknown bits are always set to 0 inside value
+			value &= known
+
+			self.entries[v.ID].known = known
+			self.entries[v.ID].value = value
+			if v.block.Func.pass.debug > 1 {
+				v.block.Func.warnl(v.pos, "known bits state %v: %v", v, self.entries[v.ID])
+			}
+		}()
+		self.seenValues.set(u32(v.ID)) // set seen early to give up on loops
+
+		switch v.op {
+		// TODO: rotates, ...
+		case opConst64, opConst32, opConst16, opConst8, opConstBool:
+			return v.auxInt, -1
+		case opAnd64, opAnd32, opAnd16, opAnd8, opAndB:
+			x, xk := self.fold(v.args[0])
+			y, yk := self.fold(v.args[1])
+			onesInBoth := x & y
+			zerosInX := ^x & xk
+			zerosInY := ^y & yk
+			return x & y, onesInBoth | zerosInX | zerosInY
+		case opOr64, opOr32, opOr16, opOr8, opOrB:
+			x, xk := self.fold(v.args[0])
+			y, yk := self.fold(v.args[1])
+			zerosInBoth := ^x & ^y & (xk & yk)
+			onesInX := x
+			onesInY := y
+			return x | y, onesInX | onesInY | zerosInBoth
+		case opXor64, opXor32, opXor16, opXor8:
+			x, xk := self.fold(v.args[0])
+			y, yk := self.fold(v.args[1])
+			return x ^ y, xk & yk
+		case opCom64, opCom32, opCom16, opCom8, opNot:
+			x, xk := self.fold(v.args[0])
+			return ^x, xk
+		case opPhi:
+			set := false
+			for i, arg := range v.args {
+				if !self.isLiveInEdge(v.block, uint(i)) {
+					continue
+				}
+				a, k := self.fold(arg)
+				if !set {
+					value, known = a, k
+					set = true
+				} else {
+					known &^= value ^ a
+					known &= k
+				}
+				if known == 0 {
+					break
+				}
+			}
+			return value, known
+		case opCopy, opCvtBoolToUint8,
+			opSignExt8to16, opSignExt8to32, opSignExt8to64, opSignExt16to32, opSignExt16to64, opSignExt32to64,
+			// The defer block handles maintaining the sign-extension invariant using v.Type.Size()
+			// thus we can just pass Truncs as-is.
+			opTrunc64to32, opTrunc64to16, opTrunc64to8, opTrunc32to16, opTrunc32to8, opTrunc16to8:
+			return self.fold(v.args[0])
+		case opEq64, opEq32, opEq16, opEq8, opEqB:
+			x, xk := self.fold(v.args[0])
+			y, yk := self.fold(v.args[1])
+			differentBits := x ^ y
+			if differentBits&xk&yk != 0 {
+				return 0, -1
+			}
+			if xk == -1 && yk == -1 {
+				return boolToAuxInt(x == y), -1
+			}
+			return 0, -1 << 1
+		case opNeq64, opNeq32, opNeq16, opNeq8, opNeqB:
+			x, xk := self.fold(v.args[0])
+			y, yk := self.fold(v.args[1])
+			differentBits := x ^ y
+			if differentBits&xk&yk != 0 {
+				return 1, -1
+			}
+			if xk == -1 && yk == -1 {
+				return boolToAuxInt(x != y), -1
+			}
+			return 0, -1 << 1
+		case opZeroExt8to16, opZeroExt8to32, opZeroExt8to64, opZeroExt16to32, opZeroExt16to64, opZeroExt32to64:
+			x, k := self.fold(v.args[0])
+			srcSize := v.args[0].Type.size() * 8
+			mask := i64(1<<srcSize - 1)
+			return x & mask, k | ^mask
+		case opLsh8x8, opLsh16x8, opLsh32x8, opLsh64x8,
+			opLsh8x16, opLsh16x16, opLsh32x16, opLsh64x16,
+			opLsh8x32, opLsh16x32, opLsh32x32, opLsh64x32,
+			opLsh8x64, opLsh16x64, opLsh32x64, opLsh64x64:
+			return self.computeKnownBitsForShift(v, fn(x, xk, xSize, shift i64) (value, known i64) {
+				return x << shift, xk<<shift | (1<<shift - 1)
+			})
+		case opRsh8Ux8, opRsh16Ux8, opRsh32Ux8, opRsh64Ux8,
+			opRsh8Ux16, opRsh16Ux16, opRsh32Ux16, opRsh64Ux16,
+			opRsh8Ux32, opRsh16Ux32, opRsh32Ux32, opRsh64Ux32,
+			opRsh8Ux64, opRsh16Ux64, opRsh32Ux64, opRsh64Ux64:
+			return self.computeKnownBitsForShift(v, fn(x, xk, xSize, shift i64) (value, known i64) {
+		x_ := x
+		xk_ := xk
+				x_ &= (1<<xSize - 1)
+				xk_ |= -1 << xSize
+				return i64(u64(x_) >> shift), i64(u64(xk_)>>shift | (^u64(0) << (64 - shift)))
+			})
+		case opRsh8x8, opRsh16x8, opRsh32x8, opRsh64x8,
+			opRsh8x16, opRsh16x16, opRsh32x16, opRsh64x16,
+			opRsh8x32, opRsh16x32, opRsh32x32, opRsh64x32,
+			opRsh8x64, opRsh16x64, opRsh32x64, opRsh64x64:
+			return self.computeKnownBitsForShift(v, fn(x, xk, xSize, shift i64) (value, known i64) {
+				return x >> shift, xk >> shift
+			})
+		default:
+			return 0, 0
+		}
+	}
+
+	mut fn isLiveInEdge(b *Block, index uint) bool {
+		inEdge := b.preds[index]
+		return self.isLiveOutEdge(inEdge.b, uint(inEdge.i))
+	}
+
+	mut fn isLiveOutEdge(b *Block, index uint) bool {
+		if !self.reachableBlocks.test(u32(b.ID)) {
+			return false
+		}
+
+		switch b.kind {
+		case blockFirst:
+			return index == 0
+		case blockPlain, blockIf, blockDefer, blockRet, blockRetJmp, blockExit, blockJumpTable:
+			return true
+		default:
+			panic("unreachable; unknown block kind")
+		}
+	}
+
+	// computeKnownBitsForShift computes the known bits for a shift operation.
+	// Considering the following piece of code x = x << uint8(i)
+	// The algorithm is based on two observations:
+	//
+	//  1. computing a shift of a lattice by a constant (i) is easy:
+	//     value, known = x<<i, xk<<i|(1<<i-1)
+	//     each point in the lattice is shifted by the constant, all new shifted in bits are known zeros.
+	//
+	//  2. x = uint8(x) << i is equivalent to
+	//
+	//     switch i {
+	//     case 0:  x0 = x << 0
+	//     case 1:  x1 = x << 1
+	//     case 2:  x2 = x << 2
+	//     case 3:  x3 = x << 3
+	//     case 4:  x4 = x << 4
+	//     case 5:  x5 = x << 5
+	//     case 6:  x6 = x << 6
+	//     case 7:  x7 = x << 7
+	//     default: xd = x << 8
+	//     }
+	//     x = phi(x0, x1, x2, x3, x4, x5, x6, x7, xd)
+	//
+	// The algorithm below then models the phi in the equivalence above using same intersection algorithm phi uses.
+	// We also leverage known bits of the shift amount to remove "branches" in the switch that are proved to be impossible.
+	mut fn computeKnownBitsForShift(v *Value, doShiftByAConst fn(x, xk, xSize, shift i64) (value, known i64)) (value, known i64) {
+		xSize := v.args[0].Type.size() * 8
+		x, xk := self.fold(v.args[0])
+		y, yk := self.fold(v.args[1])
+		if u64(y) >= u64(xSize) {
+			return doShiftByAConst(x, xk, xSize, 64)
+		}
+
+		set := false
+		if v.auxInt == 0 && u64(^yk) >= u64(xSize) {
+			// this implement the default case of the equivalent switch above.
+			// if the shift isn't bounded and there are unknown bits above the shift size we might completely stomp all bits.
+
+			value, known = doShiftByAConst(x, xk, xSize, 64)
+			set = true
+		}
+
+		yk |= ^(xSize - 1)
+
+		for i := range allPossibleValues(y, yk) {
+			a, k := doShiftByAConst(x, xk, xSize, i)
+			if !set {
+				value, known = a, k
+				set = true
+			} else {
+				known &^= value ^ a
+				known &= k
+			}
+			if known == 0 {
+				break
+			}
+		}
+
+		return value & known, known
+	}
+}
+
+struct KnownBitsEntry {
+	// Two invariants:
+	// 1. unknown bits are always set to 0 inside value
+	// 2. all values are sign-extended to int64 (inspired by RISC-V's xlen=64)
+	//    This means let's say you know an 8 bits value is 0b10??????,
+	//    known = int64(int8(0b11000000))
+	//    value = int64(int8(0b10000000))
+	// 3. booleans are stored as 1 byte values who are either 0 or 1.
+	known, value i64
+
+	pub fn string() string {
+		lut := []rune([ // indexed by knownBit<<1 | valueBit
+			'?',
+			'¿', // violates invariant 1
+			'0',
+			'1',
+		])
+		var sb strings.Builder
+		sb.grow(64)
+		for i := 63; i >= 0; i-- {
+			bits := (self.known>>i&1)<<1 | (self.value >> i & 1)
+			sb.writeRune(lut[bits])
+		}
+		return sb.string()
+	}
+}
+
+// allPossibleValues iterates over all values that could exist.
+// It scales exponentially with the number of unknown bits,
+// the exact number of iterations will be uint128(1)<<bits.OnesCount64(^known)
+// thus be careful with what values you pass to it.
+fn allPossibleValues(value, known i64) fn(yield_ fn(v i64) bool) {
+	unknown := ^known
+	return fn(yield_ fn(v i64) bool) {
+		// This finds the next valid value for the variable bits.
+		// It is equivalent to (s|known + 1) & unknown.
+		// The s|known step creates blocks of 1s in all the known bits.
+		// +1 finds the next possible value, the blocks of 1s set in the previous step allows it to skip over blocks of known bits.
+		// & unknown clears garbage generated by the blocks of ones and overflow.
+		//
+		// You can transform (s|known + 1) & unknown into (s - unknown) & unknown through:
+		// (s +  known   + 1) & unknown: s | known → s + known (since s & known == 0)
+		// (s + ^unknown + 1) & unknown: known → ^unknown (definition of unknown)
+		// (s + -unknown)     & unknown: ^unknown + 1 → -unknown (two's complement negation)
+		// (s -  unknown)     & unknown: s + -unknown → s - unknown (arithmetic)
+		for s := i64(0); ; s = (s - unknown) & unknown {
+			// fixed bits | current variable bits gives the current iteration
+			if !yield_(value | s) {
+				return
+			}
+			if s == unknown {
+				break
+			}
+		}
+	}
+}

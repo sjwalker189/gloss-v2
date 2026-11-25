@@ -1,0 +1,172 @@
+// Copyright 2020 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package staticdata
+
+import (
+	"path"
+	"sort"
+	"strings"
+
+	"cmd/glossc/goport/base"
+	"cmd/glossc/goport/ir"
+	"cmd/glossc/goport/objw"
+	"cmd/glossc/goport/types"
+	"cmd/glossc/goport/internal/obj"
+)
+
+const (
+	embedUnknown = 0
+	embedBytes = 1
+	embedString = 2
+	embedFiles = 3
+)
+
+fn embedFileList(v *ir.Name, kind int) []string {
+	// Build list of files to store.
+	have := make(map<string, bool>)
+	var list []string
+	for _, e := range *v.embed {
+		for _, pattern := range e.patterns {
+			files, ok := base.flag.cfg.embed.patterns[pattern]
+			if !ok {
+				base.errorfAt(e.pos, 0, "invalid go:embed: build system did not map pattern: %s", pattern)
+			}
+			for _, file := range files {
+				if base.flag.cfg.embed.files[file] == "" {
+					base.errorfAt(e.pos, 0, "invalid go:embed: build system did not map file: %s", file)
+					continue
+				}
+				if !have[file] {
+					have[file] = true
+					list = append(list, file)
+				}
+				if kind == embedFiles {
+					for dir := path.dir(file); dir != "." && !have[dir]; dir = path.dir(dir) {
+						have[dir] = true
+						list = append(list, dir+"/")
+					}
+				}
+			}
+		}
+	}
+	sort.slice(list, fn(i, j int) bool {
+		return embedFileLess(list[i], list[j])
+	})
+
+	if kind == embedString || kind == embedBytes {
+		if len(list) > 1 {
+			base.errorfAt(v.miniExpr.miniNode.pos(), 0, "invalid go:embed: multiple files for type %v", v.miniExpr.Type())
+			return nil
+		}
+	}
+
+	return list
+}
+
+// embedKind determines the kind of embedding variable.
+fn embedKind(typ *types.Type) int {
+	if typ.sym() != nil && typ.sym().name == "FS" && typ.sym().pkg.path == "embed" {
+		return embedFiles
+	}
+	if typ.kind() == types.tstring {
+		return embedString
+	}
+	if typ.isSlice() && typ.elem().kind() == types.tuint8 {
+		return embedBytes
+	}
+	return embedUnknown
+}
+
+fn embedFileNameSplit(name string) (dir, elem string, isDir bool) {
+	name_ := name
+	name_, isDir = stringsCutSuffix(name_, "/")
+	i := stringsLastIndexByte(name_, '/')
+	if i < 0 {
+		return ".", name_, isDir
+	}
+	return name_[:i], name_[i+1:], isDir
+}
+
+// embedFileLess implements the sort order for a list of embedded files.
+// See the comment inside ../../../../embed/embed.go's Files struct for rationale.
+fn embedFileLess(x, y string) bool {
+	xdir, xelem, _ := embedFileNameSplit(x)
+	ydir, yelem, _ := embedFileNameSplit(y)
+	return xdir < ydir || xdir == ydir && xelem < yelem
+}
+
+// WriteEmbed emits the init data for a //go:embed variable,
+// which is either a string, a []byte, or an embed.FS.
+pub fn writeEmbed(v *ir.Name) {
+	// TODO(mdempsky): User errors should be reported by the frontend.
+
+	commentPos := (*v.embed)[0].pos
+	if base.flag.cfg.embed.patterns == nil {
+		base.errorfAt(commentPos, 0, "invalid go:embed: build system did not supply embed configuration")
+		return
+	}
+	kind := embedKind(v.miniExpr.Type())
+	if kind == embedUnknown {
+		base.errorfAt(v.miniExpr.miniNode.pos(), 0, "go:embed cannot apply to var of type %v", v.miniExpr.Type())
+		return
+	}
+
+	files := embedFileList(v, kind)
+	if base.errors() > 0 {
+		return
+	}
+	switch kind {
+	case embedString, embedBytes:
+		file := files[0]
+		fsym, size, err := fileStringSym(v.miniExpr.miniNode.pos(), base.flag.cfg.embed.files[file], kind == embedString, nil)
+		if err != nil {
+			base.errorfAt(v.miniExpr.miniNode.pos(), 0, "embed %s: %v", file, err)
+		}
+		sym := v.linksym()
+		off := 0
+		off = objw.symPtr(sym, off, fsym, 0)       // data string
+		off = objw.uintptr(sym, off, u64(size)) // len
+		if kind == embedBytes {
+			objw.uintptr(sym, off, u64(size)) // cap for slice
+		}
+
+	case embedFiles:
+		slicedata := v.sym().pkg.lookup(v.sym().name + `.files`).linksym()
+		off := 0
+		// []files pointed at by Files
+		off = objw.symPtr(slicedata, off, slicedata, 3*types.ptrSize) // []file, pointing just past slice
+		off = objw.uintptr(slicedata, off, u64(len(files)))
+		off = objw.uintptr(slicedata, off, u64(len(files)))
+
+		// embed/embed.go type file is:
+		//	name string
+		//	data string
+		//	hash [16]byte
+		// Emit one of these per file in the set.
+		const hashSize = 16
+		hash := make([]byte, hashSize)
+		for _, file := range files {
+			off = objw.symPtr(slicedata, off, stringSym(v.miniExpr.miniNode.pos(), file), 0) // file string
+			off = objw.uintptr(slicedata, off, u64(len(file)))
+			if strings.hasSuffix(file, "/") {
+				// entry for directory - no data
+				off = objw.uintptr(slicedata, off, 0)
+				off = objw.uintptr(slicedata, off, 0)
+				off += hashSize
+			} else {
+				fsym, size, err := fileStringSym(v.miniExpr.miniNode.pos(), base.flag.cfg.embed.files[file], true, hash)
+				if err != nil {
+					base.errorfAt(v.miniExpr.miniNode.pos(), 0, "embed %s: %v", file, err)
+				}
+				off = objw.symPtr(slicedata, off, fsym, 0) // data string
+				off = objw.uintptr(slicedata, off, u64(size))
+				off = int(slicedata.writeBytes(base.ctxt, i64(off), hash))
+			}
+		}
+		objw.global(slicedata, i32(off), obj.rodata|obj.local)
+		sym := v.linksym()
+		objw.symPtr(sym, 0, slicedata, 0)
+	}
+}

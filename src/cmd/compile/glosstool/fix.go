@@ -649,7 +649,21 @@ func (x *fixer) compositeLit(lit *syntax.CompositeLit, parent syntax.Node) {
 		if a, ok := typ.(*syntax.ArrayType); ok && a.Len == nil {
 			// [...]T{...} -> [n]T([...])
 			o := x.off(a.Pos())
-			x.replace(o, x.off(syntax.StartPos(a.Elem)), fmt.Sprintf("[%d]", len(lit.ElemList)))
+			elem := x.off(syntax.StartPos(a.Elem))
+			if _, isFunc := a.Elem.(*syntax.FuncType); isFunc {
+				// A function type's position is its (: keep its fn.
+				for _, kw := range []string{"fn", "func"} {
+					k := elem
+					for k > 0 && (x.src[k-1] == ' ' || x.src[k-1] == '\t') {
+						k--
+					}
+					if k >= len(kw) && string(x.src[k-len(kw):k]) == kw {
+						elem = k - len(kw)
+						break
+					}
+				}
+			}
+			x.replace(o, elem, fmt.Sprintf("[%d]", len(lit.ElemList)))
 		}
 		x.replace(x.end(lit.Type), lb+1, "(["+body)
 		x.replace(rb, rb+1, "])")

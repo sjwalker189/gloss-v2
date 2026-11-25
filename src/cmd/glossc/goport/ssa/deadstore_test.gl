@@ -1,0 +1,508 @@
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssa
+
+import (
+	"cmd/glossc/goport/types"
+	"cmd/glossc/goport/internal/src"
+	"fmt"
+	"sort"
+	"testing"
+)
+
+pub fn testDeadStore(t *testing.T) {
+	c := testConfig(t)
+	ptrType := c.config.types.bytePtr
+	t.logf("PTRTYPE %v", ptrType)
+	fun := c.fun("entry",
+		bloc("entry",
+			valu("start", opInitMem, types.typeMem, 0, nil),
+			valu("sb", opSB, c.config.types.uintptr, 0, nil),
+			valu("v", opConstBool, c.config.types.bool, 1, nil),
+			valu("addr1", opAddr, ptrType, 0, nil, "sb"),
+			valu("addr2", opAddr, ptrType, 0, nil, "sb"),
+			valu("addr3", opAddr, ptrType, 0, nil, "sb"),
+			valu("zero1", opZero, types.typeMem, 1, c.config.types.bool, "addr3", "start"),
+			valu("store1", opStore, types.typeMem, 0, c.config.types.bool, "addr1", "v", "zero1"),
+			valu("store2", opStore, types.typeMem, 0, c.config.types.bool, "addr2", "v", "store1"),
+			valu("store3", opStore, types.typeMem, 0, c.config.types.bool, "addr1", "v", "store2"),
+			valu("store4", opStore, types.typeMem, 0, c.config.types.bool, "addr3", "v", "store3"),
+			Goto("exit")),
+		bloc("exit",
+			exit("store3")))
+
+	checkFunc(fun.f)
+	dse(fun.f)
+	checkFunc(fun.f)
+
+	v1 := fun.values["store1"]
+	if v1.op != opCopy {
+		t.errorf("dead store not removed")
+	}
+
+	v2 := fun.values["zero1"]
+	if v2.op != opCopy {
+		t.errorf("dead store (zero) not removed")
+	}
+}
+
+pub fn testDeadStorePhi(t *testing.T) {
+	// make sure we don't get into an infinite loop with phi values.
+	c := testConfig(t)
+	ptrType := c.config.types.bytePtr
+	fun := c.fun("entry",
+		bloc("entry",
+			valu("start", opInitMem, types.typeMem, 0, nil),
+			valu("sb", opSB, c.config.types.uintptr, 0, nil),
+			valu("v", opConstBool, c.config.types.bool, 1, nil),
+			valu("addr", opAddr, ptrType, 0, nil, "sb"),
+			Goto("loop")),
+		bloc("loop",
+			valu("phi", opPhi, types.typeMem, 0, nil, "start", "store"),
+			valu("store", opStore, types.typeMem, 0, c.config.types.bool, "addr", "v", "phi"),
+			If("v", "loop", "exit")),
+		bloc("exit",
+			exit("store")))
+
+	checkFunc(fun.f)
+	dse(fun.f)
+	checkFunc(fun.f)
+}
+
+pub fn testDeadStoreTypes(t *testing.T) {
+	// Make sure a narrow store can't shadow a wider one. We test an even
+	// stronger restriction, that one store can't shadow another unless the
+	// types of the address fields are identical (where identicalness is
+	// decided by the CSE pass).
+	c := testConfig(t)
+	t1 := c.config.types.uInt64.ptrTo()
+	t2 := c.config.types.uInt32.ptrTo()
+	fun := c.fun("entry",
+		bloc("entry",
+			valu("start", opInitMem, types.typeMem, 0, nil),
+			valu("sb", opSB, c.config.types.uintptr, 0, nil),
+			valu("v", opConstBool, c.config.types.bool, 1, nil),
+			valu("addr1", opAddr, t1, 0, nil, "sb"),
+			valu("addr2", opAddr, t2, 0, nil, "sb"),
+			valu("store1", opStore, types.typeMem, 0, c.config.types.bool, "addr1", "v", "start"),
+			valu("store2", opStore, types.typeMem, 0, c.config.types.bool, "addr2", "v", "store1"),
+			Goto("exit")),
+		bloc("exit",
+			exit("store2")))
+
+	checkFunc(fun.f)
+	cse(fun.f)
+	dse(fun.f)
+	checkFunc(fun.f)
+
+	v := fun.values["store1"]
+	if v.op == opCopy {
+		t.errorf("store %s incorrectly removed", v)
+	}
+}
+
+pub fn testDeadStoreUnsafe(t *testing.T) {
+	// Make sure a narrow store can't shadow a wider one. The test above
+	// covers the case of two different types, but unsafe pointer casting
+	// can get to a point where the size is changed but type unchanged.
+	c := testConfig(t)
+	ptrType := c.config.types.uInt64.ptrTo()
+	fun := c.fun("entry",
+		bloc("entry",
+			valu("start", opInitMem, types.typeMem, 0, nil),
+			valu("sb", opSB, c.config.types.uintptr, 0, nil),
+			valu("v", opConstBool, c.config.types.bool, 1, nil),
+			valu("addr1", opAddr, ptrType, 0, nil, "sb"),
+			valu("store1", opStore, types.typeMem, 0, c.config.types.int64, "addr1", "v", "start"), // store 8 bytes
+			valu("store2", opStore, types.typeMem, 0, c.config.types.bool, "addr1", "v", "store1"), // store 1 byte
+			Goto("exit")),
+		bloc("exit",
+			exit("store2")))
+
+	checkFunc(fun.f)
+	cse(fun.f)
+	dse(fun.f)
+	checkFunc(fun.f)
+
+	v := fun.values["store1"]
+	if v.op == opCopy {
+		t.errorf("store %s incorrectly removed", v)
+	}
+}
+
+pub fn testDeadStoreSmallStructInit(t *testing.T) {
+	c := testConfig(t)
+	ptrType := c.config.types.bytePtr
+	typ := types.newStruct([
+		types.newField(src.noXPos, &types.Sym(name: "A"), c.config.types.int),
+		types.newField(src.noXPos, &types.Sym(name: "B"), c.config.types.int),
+	])
+	name := c.temp(typ)
+	fun := c.fun("entry",
+		bloc("entry",
+			valu("start", opInitMem, types.typeMem, 0, nil),
+			valu("sp", opSP, c.config.types.uintptr, 0, nil),
+			valu("zero", opConst64, c.config.types.int, 0, nil),
+			valu("v6", opLocalAddr, ptrType, 0, name, "sp", "start"),
+			valu("v3", opOffPtr, ptrType, 8, nil, "v6"),
+			valu("v22", opOffPtr, ptrType, 0, nil, "v6"),
+			valu("zerostore1", opStore, types.typeMem, 0, c.config.types.int, "v22", "zero", "start"),
+			valu("zerostore2", opStore, types.typeMem, 0, c.config.types.int, "v3", "zero", "zerostore1"),
+			valu("v8", opLocalAddr, ptrType, 0, name, "sp", "zerostore2"),
+			valu("v23", opOffPtr, ptrType, 8, nil, "v8"),
+			valu("v25", opOffPtr, ptrType, 0, nil, "v8"),
+			valu("zerostore3", opStore, types.typeMem, 0, c.config.types.int, "v25", "zero", "zerostore2"),
+			valu("zerostore4", opStore, types.typeMem, 0, c.config.types.int, "v23", "zero", "zerostore3"),
+			Goto("exit")),
+		bloc("exit",
+			exit("zerostore4")))
+
+	fun.f.name = "smallstructinit"
+	checkFunc(fun.f)
+	cse(fun.f)
+	dse(fun.f)
+	checkFunc(fun.f)
+
+	v1 := fun.values["zerostore1"]
+	if v1.op != opCopy {
+		t.errorf("dead store not removed")
+	}
+	v2 := fun.values["zerostore2"]
+	if v2.op != opCopy {
+		t.errorf("dead store not removed")
+	}
+}
+
+pub fn testDeadStoreArrayGap(t *testing.T) {
+	c := testConfig(t)
+	ptr := c.config.types.bytePtr
+	i64_ := c.config.types.int64
+
+	typ := types.newArray(i64_, 5)
+	tmp := c.temp(typ)
+
+	fun := c.fun("entry",
+		bloc("entry",
+			valu("start", opInitMem, types.typeMem, 0, nil),
+			valu("sp", opSP, c.config.types.uintptr, 0, nil),
+
+			valu("base", opLocalAddr, ptr, 0, tmp, "sp", "start"),
+
+			valu("p0", opOffPtr, ptr, 0, nil, "base"),
+			valu("p1", opOffPtr, ptr, 8, nil, "base"),
+			valu("p2", opOffPtr, ptr, 16, nil, "base"),
+			valu("p3", opOffPtr, ptr, 24, nil, "base"),
+			valu("p4", opOffPtr, ptr, 32, nil, "base"),
+
+			valu("one", opConst64, i64_, 1, nil),
+			valu("seven", opConst64, i64_, 7, nil),
+			valu("zero", opConst64, i64_, 0, nil),
+
+			valu("mem0", opZero, types.typeMem, 40, typ, "base", "start"),
+
+			valu("s0", opStore, types.typeMem, 0, i64_, "p0", "one", "mem0"),
+			valu("s1", opStore, types.typeMem, 0, i64_, "p1", "seven", "s0"),
+			valu("s2", opStore, types.typeMem, 0, i64_, "p3", "one", "s1"),
+			valu("s3", opStore, types.typeMem, 0, i64_, "p4", "one", "s2"),
+			valu("s4", opStore, types.typeMem, 0, i64_, "p2", "zero", "s3"),
+
+			Goto("exit")),
+		bloc("exit",
+			exit("s4")))
+
+	checkFunc(fun.f)
+	dse(fun.f)
+	checkFunc(fun.f)
+
+	if op := fun.values["mem0"].op; op != opCopy {
+		t.fatalf("dead Zero not removed: got %s, want OpCopy", op)
+	}
+}
+
+pub fn testShadowRanges(t *testing.T) {
+	t.run("simple insert & contains", fn(t *testing.T) {
+		var sr ShadowRanges
+		sr.add(10, 20)
+
+		wantRanges(t, sr.ranges, [[10, 20]])
+		if !sr.contains(12, 18) || !sr.contains(10, 20) {
+			t.fatalf("contains failed after simple add")
+		}
+		if sr.contains(9, 11) || sr.contains(11, 21) {
+			t.fatalf("contains erroneously true for non-contained range")
+		}
+	})
+
+	t.run("merge overlapping", fn(t *testing.T) {
+		var sr ShadowRanges
+		sr.add(10, 20)
+		sr.add(15, 25)
+
+		wantRanges(t, sr.ranges, [[10, 25]])
+		if !sr.contains(13, 24) {
+			t.fatalf("contains should be true after merge")
+		}
+	})
+
+	t.run("merge touching boundary", fn(t *testing.T) {
+		var sr ShadowRanges
+		sr.add(100, 150)
+		// touches at 150 - should coalesce
+		sr.add(150, 180)
+
+		wantRanges(t, sr.ranges, [[100, 180]])
+	})
+
+	t.run("union across several ranges", fn(t *testing.T) {
+		var sr ShadowRanges
+		sr.add(10, 20)
+		sr.add(30, 40)
+		// bridges second, not first
+		sr.add(25, 35)
+
+		wantRanges(t, sr.ranges, [[10, 20], [25, 40]])
+
+		// envelops everything
+		sr.add(5, 50)
+		wantRanges(t, sr.ranges, [[5, 50]])
+	})
+
+	t.run("disjoint intervals stay separate", fn(t *testing.T) {
+		var sr ShadowRanges
+		sr.add(10, 20)
+		sr.add(22, 30)
+
+		wantRanges(t, sr.ranges, [[10, 20], [22, 30]])
+		// spans both
+		if sr.contains(15, 25) {
+			t.fatalf("contains across two disjoint ranges should be false")
+		}
+	})
+
+	t.run("large uint16 offsets still work", fn(t *testing.T) {
+		var sr ShadowRanges
+		sr.add(40000, 45000)
+
+		if !sr.contains(42000, 43000) {
+			t.fatalf("contains failed for large uint16 values")
+		}
+	})
+
+	t.run("out-of-bounds inserts ignored", fn(t *testing.T) {
+		var sr ShadowRanges
+		sr.add(10, 20)
+		sr.add(-5, 5)
+		sr.add(70000, 70010)
+
+		wantRanges(t, sr.ranges, [[10, 20]])
+	})
+}
+
+// canonicalise order for comparisons
+fn sortRanges(r []ShadowRange) {
+	sort.slice(r, fn(i, j int) bool { return r[i].lo < r[j].lo })
+}
+
+// compare actual slice with expected pairs
+fn wantRanges(t *testing.T, got []ShadowRange, want [][2]u16) {
+	t.helper()
+	sortRanges(got)
+
+	if len(got) != len(want) {
+		t.fatalf("len(ranges)=%d, want %d (got=%v)", len(got), len(want), got)
+	}
+
+	for i, w := range want {
+		if got[i].lo != w[0] || got[i].hi != w[1] {
+			t.fatalf("range %d = [%d,%d], want [%d,%d] (full=%v)",
+				i, got[i].lo, got[i].hi, w[0], w[1], got)
+		}
+	}
+}
+
+pub fn benchmarkDeadStore(b *testing.B) {
+	cfg := testConfig(b)
+	ptr := cfg.config.types.bytePtr
+
+	f := cfg.fun("entry",
+		bloc("entry",
+			valu("start", opInitMem, types.typeMem, 0, nil),
+			valu("sb", opSB, cfg.config.types.uintptr, 0, nil),
+			valu("v", opConstBool, cfg.config.types.bool, 1, nil),
+			valu("a1", opAddr, ptr, 0, nil, "sb"),
+			valu("a2", opAddr, ptr, 0, nil, "sb"),
+			valu("a3", opAddr, ptr, 0, nil, "sb"),
+			valu("z1", opZero, types.typeMem, 1, cfg.config.types.bool, "a3", "start"),
+			valu("s1", opStore, types.typeMem, 0, cfg.config.types.bool, "a1", "v", "z1"),
+			valu("s2", opStore, types.typeMem, 0, cfg.config.types.bool, "a2", "v", "s1"),
+			valu("s3", opStore, types.typeMem, 0, cfg.config.types.bool, "a1", "v", "s2"),
+			valu("s4", opStore, types.typeMem, 0, cfg.config.types.bool, "a3", "v", "s3"),
+			Goto("exit")),
+		bloc("exit",
+			exit("s3")))
+
+	runBench(b, fn() {
+		dse(f.f)
+	})
+}
+
+pub fn benchmarkDeadStorePhi(b *testing.B) {
+	cfg := testConfig(b)
+	ptr := cfg.config.types.bytePtr
+
+	f := cfg.fun("entry",
+		bloc("entry",
+			valu("start", opInitMem, types.typeMem, 0, nil),
+			valu("sb", opSB, cfg.config.types.uintptr, 0, nil),
+			valu("v", opConstBool, cfg.config.types.bool, 1, nil),
+			valu("addr", opAddr, ptr, 0, nil, "sb"),
+			Goto("loop")),
+		bloc("loop",
+			valu("phi", opPhi, types.typeMem, 0, nil, "start", "store"),
+			valu("store", opStore, types.typeMem, 0, cfg.config.types.bool, "addr", "v", "phi"),
+			If("v", "loop", "exit")),
+		bloc("exit",
+			exit("store")))
+
+	runBench(b, fn() {
+		dse(f.f)
+	})
+}
+
+pub fn benchmarkDeadStoreTypes(b *testing.B) {
+	cfg := testConfig(b)
+
+	t1 := cfg.config.types.uInt64.ptrTo()
+	t2 := cfg.config.types.uInt32.ptrTo()
+
+	f := cfg.fun("entry",
+		bloc("entry",
+			valu("start", opInitMem, types.typeMem, 0, nil),
+			valu("sb", opSB, cfg.config.types.uintptr, 0, nil),
+			valu("v", opConstBool, cfg.config.types.bool, 1, nil),
+			valu("a1", opAddr, t1, 0, nil, "sb"),
+			valu("a2", opAddr, t2, 0, nil, "sb"),
+			valu("s1", opStore, types.typeMem, 0, cfg.config.types.bool, "a1", "v", "start"),
+			valu("s2", opStore, types.typeMem, 0, cfg.config.types.bool, "a2", "v", "s1"),
+			Goto("exit")),
+		bloc("exit",
+			exit("s2")))
+	cse(f.f)
+
+	runBench(b, fn() {
+		dse(f.f)
+	})
+}
+
+pub fn benchmarkDeadStoreUnsafe(b *testing.B) {
+	cfg := testConfig(b)
+	ptr := cfg.config.types.uInt64.ptrTo()
+	f := cfg.fun("entry",
+		bloc("entry",
+			valu("start", opInitMem, types.typeMem, 0, nil),
+			valu("sb", opSB, cfg.config.types.uintptr, 0, nil),
+			valu("v", opConstBool, cfg.config.types.bool, 1, nil),
+			valu("a1", opAddr, ptr, 0, nil, "sb"),
+			valu("s1", opStore, types.typeMem, 0, cfg.config.types.int64, "a1", "v", "start"),
+			valu("s2", opStore, types.typeMem, 0, cfg.config.types.bool, "a1", "v", "s1"),
+			Goto("exit")),
+		bloc("exit",
+			exit("s2")))
+	cse(f.f)
+	runBench(b, fn() {
+		dse(f.f)
+	})
+}
+
+pub fn benchmarkDeadStoreSmallStructInit(b *testing.B) {
+	cfg := testConfig(b)
+	ptr := cfg.config.types.bytePtr
+
+	typ := types.newStruct([
+		types.newField(src.noXPos, &types.Sym(name: "A"), cfg.config.types.int),
+		types.newField(src.noXPos, &types.Sym(name: "B"), cfg.config.types.int),
+	])
+	tmp := cfg.temp(typ)
+
+	f := cfg.fun("entry",
+		bloc("entry",
+			valu("start", opInitMem, types.typeMem, 0, nil),
+			valu("sp", opSP, cfg.config.types.uintptr, 0, nil),
+			valu("zero", opConst64, cfg.config.types.int, 0, nil),
+
+			valu("v6", opLocalAddr, ptr, 0, tmp, "sp", "start"),
+			valu("v3", opOffPtr, ptr, 8, nil, "v6"),
+			valu("v22", opOffPtr, ptr, 0, nil, "v6"),
+			valu("s1", opStore, types.typeMem, 0, cfg.config.types.int, "v22", "zero", "start"),
+			valu("s2", opStore, types.typeMem, 0, cfg.config.types.int, "v3", "zero", "s1"),
+
+			valu("v8", opLocalAddr, ptr, 0, tmp, "sp", "s2"),
+			valu("v23", opOffPtr, ptr, 8, nil, "v8"),
+			valu("v25", opOffPtr, ptr, 0, nil, "v8"),
+			valu("s3", opStore, types.typeMem, 0, cfg.config.types.int, "v25", "zero", "s2"),
+			valu("s4", opStore, types.typeMem, 0, cfg.config.types.int, "v23", "zero", "s3"),
+			Goto("exit")),
+		bloc("exit",
+			exit("s4")))
+	cse(f.f)
+
+	runBench(b, fn() {
+		dse(f.f)
+	})
+}
+
+pub fn benchmarkDeadStoreLargeBlock(b *testing.B) {
+	// create a very large block with many shadowed stores
+	const (
+		addrCount = 128
+		// first 7 are dead
+		storesPerAddr = 8
+	)
+	cfg := testConfig(b)
+	ptrType := cfg.config.types.bytePtr
+	boolType := cfg.config.types.bool
+
+	items := []interface{}([
+		valu("start", opInitMem, types.typeMem, 0, nil),
+		valu("sb", opSB, cfg.config.types.uintptr, 0, nil),
+		valu("v", opConstBool, boolType, 1, nil),
+	])
+
+	for i := 0; i < addrCount; i++ {
+		items = append(items,
+			valu(fmt.sprintf("addr%d", i), opAddr, ptrType, 0, nil, "sb"),
+		)
+	}
+
+	prev := "start"
+	for round := 0; round < storesPerAddr; round++ {
+		for i := 0; i < addrCount; i++ {
+			store := fmt.sprintf("s_%03d_%d", i, round)
+			addr := fmt.sprintf("addr%d", i)
+			items = append(items,
+				valu(store, opStore, types.typeMem, 0, boolType, addr, "v", prev),
+			)
+			prev = store
+		}
+	}
+
+	items = append(items, Goto("exit"))
+	entryBlk := bloc("entry", items...)
+	exitBlk := bloc("exit", exit(prev))
+
+	f := cfg.fun("stress", entryBlk, exitBlk)
+
+	runBench(b, fn() {
+		dse(f.f)
+	})
+}
+
+fn runBench(b *testing.B, build fn()) {
+	b.reportAllocs()
+	b.resetTimer()
+	for i := 0; i < b.n; i++ {
+		build()
+	}
+}

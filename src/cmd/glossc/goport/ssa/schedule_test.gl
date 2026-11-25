@@ -1,0 +1,160 @@
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssa
+
+import (
+	"cmd/glossc/goport/types"
+	"testing"
+)
+
+pub fn testSchedule(t *testing.T) {
+	c := testConfig(t)
+	cases := []Fun([
+		c.fun("entry",
+			bloc("entry",
+				valu("mem0", opInitMem, types.typeMem, 0, nil),
+				valu("ptr", opConst64, c.config.types.int64, 0xABCD, nil),
+				valu("v", opConst64, c.config.types.int64, 12, nil),
+				valu("mem1", opStore, types.typeMem, 0, c.config.types.int64, "ptr", "v", "mem0"),
+				valu("mem2", opStore, types.typeMem, 0, c.config.types.int64, "ptr", "v", "mem1"),
+				valu("mem3", opStore, types.typeMem, 0, c.config.types.int64, "ptr", "sum", "mem2"),
+				valu("l1", opLoad, c.config.types.int64, 0, nil, "ptr", "mem1"),
+				valu("l2", opLoad, c.config.types.int64, 0, nil, "ptr", "mem2"),
+				valu("sum", opAdd64, c.config.types.int64, 0, nil, "l1", "l2"),
+				Goto("exit")),
+			bloc("exit",
+				exit("mem3"))),
+	])
+	for _, c := range cases {
+		schedule(c.f)
+		if !isSingleLiveMem(c.f) {
+			t.error("single-live-mem restriction not enforced by schedule for func:")
+			printFunc(c.f)
+		}
+	}
+}
+
+fn isSingleLiveMem(f *Func) bool {
+	for _, b := range f.blocks {
+		var liveMem *Value
+		for _, v := range b.values {
+			for _, w := range v.args {
+				if w.Type.isMemory() {
+					if liveMem == nil {
+						liveMem = w
+						continue
+					}
+					if w != liveMem {
+						return false
+					}
+				}
+			}
+			if v.Type.isMemory() {
+				liveMem = v
+			}
+		}
+	}
+	return true
+}
+
+pub fn testStoreOrder(t *testing.T) {
+	// In the function below, v2 depends on v3 and v4, v4 depends on v3, and v3 depends on store v5.
+	// storeOrder did not handle this case correctly.
+	c := testConfig(t)
+	fun := c.fun("entry",
+		bloc("entry",
+			valu("mem0", opInitMem, types.typeMem, 0, nil),
+			valu("a", opAdd64, c.config.types.int64, 0, nil, "b", "c"),                        // v2
+			valu("b", opLoad, c.config.types.int64, 0, nil, "ptr", "mem1"),                    // v3
+			valu("c", opNeg64, c.config.types.int64, 0, nil, "b"),                             // v4
+			valu("mem1", opStore, types.typeMem, 0, c.config.types.int64, "ptr", "v", "mem0"), // v5
+			valu("mem2", opStore, types.typeMem, 0, c.config.types.int64, "ptr", "a", "mem1"),
+			valu("ptr", opConst64, c.config.types.int64, 0xABCD, nil),
+			valu("v", opConst64, c.config.types.int64, 12, nil),
+			Goto("exit")),
+		bloc("exit",
+			exit("mem2")))
+
+	checkFunc(fun.f)
+	order := storeOrder(fun.f.blocks[0].values, fun.f.newSparseSet(fun.f.numValues()), make([]i32, fun.f.numValues()))
+
+	// check that v2, v3, v4 is sorted after v5
+	var ai, bi, ci, si int
+	for i, v := range order {
+		switch v.ID {
+		case 2:
+			ai = i
+		case 3:
+			bi = i
+		case 4:
+			ci = i
+		case 5:
+			si = i
+		}
+	}
+	if ai < si || bi < si || ci < si {
+		t.logf("Func: %s", fun.f)
+		t.errorf("store order is wrong: got %v, want v2 v3 v4 after v5", order)
+	}
+}
+
+pub fn testCarryChainOrder(t *testing.T) {
+	// In the function below, there are two carry chains that have no dependencies on each other,
+	// one is A1 -> A1carry -> A1Carryvalue, the other is A2 -> A2carry -> A2Carryvalue. If they
+	// are not scheduled properly, the carry will be clobbered, causing the carry to be regenerated.
+	c := testConfigARM64(t)
+	fun := c.fun("entry",
+		bloc("entry",
+			valu("mem0", opInitMem, types.typeMem, 0, nil),
+			valu("x", opARM64MOVDconst, c.config.types.uInt64, 5, nil),
+			valu("y", opARM64MOVDconst, c.config.types.uInt64, 6, nil),
+			valu("z", opARM64MOVDconst, c.config.types.uInt64, 7, nil),
+			valu("A1", opARM64ADDSflags, types.newTuple(c.config.types.uInt64, types.typeFlags), 0, nil, "x", "z"), // x+z, set flags
+			valu("A1carry", opSelect1, types.typeFlags, 0, nil, "A1"),
+			valu("A2", opARM64ADDSflags, types.newTuple(c.config.types.uInt64, types.typeFlags), 0, nil, "y", "z"), // y+z, set flags
+			valu("A2carry", opSelect1, types.typeFlags, 0, nil, "A2"),
+			valu("A1value", opSelect0, c.config.types.uInt64, 0, nil, "A1"),
+			valu("A1Carryvalue", opARM64ADCzerocarry, c.config.types.uInt64, 0, nil, "A1carry"), // 0+0+A1carry
+			valu("A2value", opSelect0, c.config.types.uInt64, 0, nil, "A2"),
+			valu("A2Carryvalue", opARM64ADCzerocarry, c.config.types.uInt64, 0, nil, "A2carry"), // 0+0+A2carry
+			valu("ValueSum", opARM64ADD, c.config.types.uInt64, 0, nil, "A1value", "A2value"),
+			valu("CarrySum", opARM64ADD, c.config.types.uInt64, 0, nil, "A1Carryvalue", "A2Carryvalue"),
+			valu("Sum", opARM64AND, c.config.types.uInt64, 0, nil, "ValueSum", "CarrySum"),
+			Goto("exit")),
+		bloc("exit",
+			exit("mem0")),
+	)
+
+	checkFunc(fun.f)
+	schedule(fun.f)
+
+	// The expected order is A1 < A1carry < A1Carryvalue < A2 < A2carry < A2Carryvalue.
+	// There is no dependency between the two carry chains, so it doesn't matter which
+	// comes first and which comes after, but the unsorted position of A1 is before A2,
+	// so A1Carryvalue < A2.
+	var ai, bi, ci, di, ei, fi int
+	for i, v := range fun.f.blocks[0].values {
+		switch {
+		case fun.values["A1"] == v:
+			ai = i
+		case fun.values["A1carry"] == v:
+			bi = i
+		case fun.values["A1Carryvalue"] == v:
+			ci = i
+		case fun.values["A2"] == v:
+			di = i
+		case fun.values["A2carry"] == v:
+			ei = i
+		case fun.values["A2Carryvalue"] == v:
+			fi = i
+		}
+	}
+	if !(ai < bi && bi < ci && ci < di && di < ei && ei < fi) {
+		t.logf("Func: %s", fun.f)
+		t.errorf("carry chain order is wrong: got %v, want V%d after V%d after V%d after V%d after V%d after V%d,",
+			fun.f.blocks[0], fun.values["A1"].ID, fun.values["A1carry"].ID, fun.values["A1Carryvalue"].ID,
+			fun.values["A2"].ID, fun.values["A2carry"].ID, fun.values["A2Carryvalue"].ID)
+	}
+}

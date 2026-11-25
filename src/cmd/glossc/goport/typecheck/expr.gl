@@ -1,0 +1,914 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package typecheck
+
+import (
+	"fmt"
+	"internal/types/errors"
+	"strings"
+
+	"cmd/glossc/goport/base"
+	"cmd/glossc/goport/ir"
+	"cmd/glossc/goport/types"
+	"cmd/glossc/goport/internal/src"
+)
+
+fn tcShift(n, l, r ir.Node) (ir.Node, ir.Node, *types.Type) {
+	r_ := r
+	if l.Type() == nil || r_.Type() == nil {
+		return l, r_, nil
+	}
+
+	r_ = defaultLit(r_, types.types[types.tuint])
+	t := r_.Type()
+	if !t.isInteger() {
+		base.errorf("invalid operation: %v (shift count type %v, must be integer)", n, r_.Type())
+		return l, r_, nil
+	}
+	t = l.Type()
+	if t != nil && t.kind() != types.tideal && !t.isInteger() {
+		base.errorf("invalid operation: %v (shift of type %v)", n, t)
+		return l, r_, nil
+	}
+
+	// no DefaultLit for left
+	// the outer context gives the type
+	t = l.Type()
+	if (l.Type() == types.untypedFloat || l.Type() == types.untypedComplex) && r_.op() == ir.oliteral {
+		t = types.untypedInt
+	}
+	return l, r_, t
+}
+
+// tcArith typechecks operands of a binary arithmetic expression.
+// The result of tcArith MUST be assigned back to original operands,
+// t is the type of the expression, and should be set by the caller. e.g:
+//
+//	n.X, n.Y, t = tcArith(n, op, n.X, n.Y)
+//	n.SetType(t)
+fn tcArith(n ir.Node, op ir.Op, l, r ir.Node) (ir.Node, ir.Node, *types.Type) {
+	l_ := l
+	r_ := r
+	l_, r_ = defaultlit2(l_, r_, false)
+	if l_.Type() == nil || r_.Type() == nil {
+		return l_, r_, nil
+	}
+	t := l_.Type()
+	if t.kind() == types.tideal {
+		t = r_.Type()
+	}
+	aop := ir.oxxx
+	if n.op().isCmp() && t.kind() != types.tideal && !types.identical(l_.Type(), r_.Type()) {
+		// comparison is okay as long as one side is
+		// assignable to the other.  convert so they have
+		// the same type.
+		//
+		// the only conversion that isn't a no-op is concrete == interface.
+		// in that case, check comparability of the concrete type.
+		// The conversion allocates, so only do it if the concrete type is huge.
+		converted := false
+		if r_.Type().kind() != types.tblank {
+			aop, _ = assignOp(l_.Type(), r_.Type())
+			if aop != ir.oxxx {
+				if r_.Type().isInterface() && !l_.Type().isInterface() && !types.isComparable(l_.Type()) {
+					base.errorf("invalid operation: %v (operator %v not defined on %s)", n, op, typekind(l_.Type()))
+					return l_, r_, nil
+				}
+
+				types.calcSize(l_.Type())
+				if r_.Type().isInterface() == l_.Type().isInterface() || l_.Type().size() >= 1<<16 {
+					l_ = ir.newConvExpr(base.pos, aop, r_.Type(), l_)
+					l_.setTypecheck(1)
+				}
+
+				t = r_.Type()
+				converted = true
+			}
+		}
+
+		if !converted && l_.Type().kind() != types.tblank {
+			aop, _ = assignOp(r_.Type(), l_.Type())
+			if aop != ir.oxxx {
+				if l_.Type().isInterface() && !r_.Type().isInterface() && !types.isComparable(r_.Type()) {
+					base.errorf("invalid operation: %v (operator %v not defined on %s)", n, op, typekind(r_.Type()))
+					return l_, r_, nil
+				}
+
+				types.calcSize(r_.Type())
+				if r_.Type().isInterface() == l_.Type().isInterface() || r_.Type().size() >= 1<<16 {
+					r_ = ir.newConvExpr(base.pos, aop, l_.Type(), r_)
+					r_.setTypecheck(1)
+				}
+
+				t = l_.Type()
+			}
+		}
+	}
+
+	if t.kind() != types.tideal && !types.identical(l_.Type(), r_.Type()) {
+		l_, r_ = defaultlit2(l_, r_, true)
+		if l_.Type() == nil || r_.Type() == nil {
+			return l_, r_, nil
+		}
+		if l_.Type().isInterface() == r_.Type().isInterface() || aop == 0 {
+			base.errorf("invalid operation: %v (mismatched types %v and %v)", n, l_.Type(), r_.Type())
+			return l_, r_, nil
+		}
+	}
+
+	if t.kind() == types.tideal {
+		t = mixUntyped(l_.Type(), r_.Type())
+	}
+	if dt := defaultType(t); !okfor[op][dt.kind()] {
+		base.errorf("invalid operation: %v (operator %v not defined on %s)", n, op, typekind(t))
+		return l_, r_, nil
+	}
+
+	// okfor allows any array == array, map == map, func == func.
+	// restrict to slice/map/func == nil and nil == slice/map/func.
+	if l_.Type().isArray() && !types.isComparable(l_.Type()) {
+		base.errorf("invalid operation: %v (%v cannot be compared)", n, l_.Type())
+		return l_, r_, nil
+	}
+
+	if l_.Type().isSlice() && !ir.isNil(l_) && !ir.isNil(r_) {
+		base.errorf("invalid operation: %v (slice can only be compared to nil)", n)
+		return l_, r_, nil
+	}
+
+	if l_.Type().isMap() && !ir.isNil(l_) && !ir.isNil(r_) {
+		base.errorf("invalid operation: %v (map can only be compared to nil)", n)
+		return l_, r_, nil
+	}
+
+	if l_.Type().kind() == types.tfunc && !ir.isNil(l_) && !ir.isNil(r_) {
+		base.errorf("invalid operation: %v (func can only be compared to nil)", n)
+		return l_, r_, nil
+	}
+
+	if l_.Type().isStruct() {
+		if f := types.incomparableField(l_.Type()); f != nil {
+			base.errorf("invalid operation: %v (struct containing %v cannot be compared)", n, f.Type)
+			return l_, r_, nil
+		}
+	}
+
+	return l_, r_, t
+}
+
+// The result of tcCompLit MUST be assigned back to n, e.g.
+//
+//	n.Left = tcCompLit(n.Left)
+fn tcCompLit(n *ir.CompLitExpr) (res ir.Node) {
+	if base.enableTrace && base.flag.lowerT {
+		defer tracePrint("tcCompLit", n)(&res)
+	}
+
+	lno := base.pos
+	defer fn() {
+		base.pos = lno
+	}()
+
+	ir.setPos(n)
+
+	t := n.miniExpr.Type()
+	base.assertfAt(t != nil, n.miniExpr.miniNode.pos(), "missing type in composite literal")
+
+	switch t.kind() {
+	default:
+		base.errorf("invalid composite literal type %v", t)
+		n.miniExpr.setType(nil)
+
+	case types.tarray:
+		typecheckarraylit(t.elem(), t.numElem(), n.list, "array literal")
+		n.setOp(ir.oarraylit)
+
+	case types.tslice:
+		length := typecheckarraylit(t.elem(), -1, n.list, "slice literal")
+		n.setOp(ir.oslicelit)
+		n.len = length
+
+	case types.tmap:
+		for i3, l := range n.list {
+			ir.setPos(l)
+			if l.op() != ir.okey {
+				n.list[i3] = expr(l)
+				base.errorf("missing key in map literal")
+				continue
+			}
+			l := l.(*ir.KeyExpr)
+
+			r := l.key
+			r = expr(r)
+			l.key = assignConv(r, t.key(), "map key")
+
+			r = l.value
+			r = expr(r)
+			l.value = assignConv(r, t.elem(), "map value")
+		}
+
+		n.setOp(ir.omaplit)
+
+	case types.tstruct:
+		// Need valid field offsets for Xoffset below.
+		types.calcSize(t)
+
+		errored := false
+		if len(n.list) != 0 && nokeys(n.list) {
+			// simple list of variables
+			ls := n.list
+			for i, n1 := range ls {
+				ir.setPos(n1)
+				n1 = expr(n1)
+				ls[i] = n1
+				if i >= t.numFields() {
+					if !errored {
+						base.errorf("too many values in %v", n)
+						errored = true
+					}
+					continue
+				}
+
+				f := t.field(i)
+				s := f.sym
+
+				// Do the test for assigning to unexported fields.
+				// But if this is an instantiated function, then
+				// the function has already been typechecked. In
+				// that case, don't do the test, since it can fail
+				// for the closure structs created in
+				// walkClosure(), because the instantiated
+				// function is compiled as if in the source
+				// package of the generic function.
+				if !(ir.curFunc != nil && strings.contains(ir.curFunc.nname.sym().name, "[")) {
+					if s != nil && !types.isExported(s.name) && s.pkg != types.localPkg {
+						base.errorf("implicit assignment of unexported field '%s' in %v literal", s.name, t)
+					}
+				}
+				// No pushtype allowed here. Must name fields for that.
+				n1 = assignConv(n1, f.Type, "field value")
+				ls[i] = ir.newStructKeyExpr(base.pos, f, n1)
+			}
+			if len(ls) < t.numFields() {
+				base.errorf("too few values in %v", n)
+			}
+		} else {
+			hash := make(map<string, bool>)
+
+			// keyed list
+			ls := n.list
+			for i, n := range ls {
+				ir.setPos(n)
+
+				sk, ok := n.(*ir.StructKeyExpr)
+				if !ok {
+					kv, ok := n.(*ir.KeyExpr)
+					if !ok {
+						if !errored {
+							base.errorf("mixture of field:value and value initializers")
+							errored = true
+						}
+						ls[i] = expr(n)
+						continue
+					}
+
+					sk = tcStructLitKey(t, kv)
+					if sk == nil {
+						continue
+					}
+
+					fielddup(sk.sym().name, hash)
+				}
+
+				// No pushtype allowed here. Tried and rejected.
+				sk.value = expr(sk.value)
+				sk.value = assignConv(sk.value, sk.field.Type, "field value")
+				ls[i] = sk
+			}
+		}
+
+		n.setOp(ir.ostructlit)
+	}
+
+	return n
+}
+
+// tcStructLitKey typechecks an OKEY node that appeared within a
+// struct literal.
+fn tcStructLitKey(typ *types.Type, kv *ir.KeyExpr) *ir.StructKeyExpr {
+	key := kv.key
+
+	sym := key.sym()
+
+	// An OXDOT uses the Sym field to hold
+	// the field to the right of the dot,
+	// so s will be non-nil, but an OXDOT
+	// is never a valid struct literal key.
+	if sym == nil || sym.pkg != types.localPkg || key.op() == ir.oxdot || sym.isBlank() {
+		base.errorf("invalid field name %v in struct initializer", key)
+		return nil
+	}
+
+	if f := lookdot1(nil, sym, typ, typ.fields(), 0); f != nil {
+		return ir.newStructKeyExpr(kv.miniExpr.miniNode.pos(), f, kv.value)
+	}
+
+	var f *types.Field
+	if p, ambig := dotpath(sym, typ, &f, false); p != nil {
+		if ambig {
+			base.errorf("ambiguous promoted field '%v' in struct literal of type %v", sym, typ)
+			return nil
+		}
+		if f.isMethod() {
+			base.errorf("cannot use method '%v' in struct literal of type %v", sym, typ)
+			return nil
+		}
+		return ir.newStructKeyExpr(kv.miniExpr.miniNode.pos(), f, kv.value)
+	}
+
+	if ci := lookdot1(nil, sym, typ, typ.fields(), 2); ci != nil { // Case-insensitive lookup.
+		if visible(ci.sym) {
+			base.errorf("unknown field '%v' in struct literal of type %v (but does have %v)", sym, typ, ci.sym)
+		} else if nonexported(sym) && sym.name == ci.sym.name { // Ensure exactness before the suggestion.
+			base.errorf("cannot refer to unexported field '%v' in struct literal of type %v", sym, typ)
+		} else {
+			base.errorf("unknown field '%v' in struct literal of type %v", sym, typ)
+		}
+		return nil
+	}
+
+	p, _ := dotpath(sym, typ, &f, true)
+	if p == nil || f.isMethod() {
+		base.errorf("unknown field '%v' in struct literal of type %v", sym, typ)
+		return nil
+	}
+
+	// dotpath returns the parent embedded types in reverse order.
+	var ep []string
+	for ei := len(p) - 1; ei >= 0; ei-- {
+		ep = append(ep, p[ei].field.sym.name)
+	}
+	ep = append(ep, f.sym.name)
+	base.errorf("unknown field '%v' in struct literal of type %v (but does have %v)", sym, typ, strings.join(ep, "."))
+	return nil
+}
+
+// tcConv typechecks an OCONV node.
+fn tcConv(n *ir.ConvExpr) ir.Node {
+	types.checkSize(n.miniExpr.Type()) // ensure width is calculated for backend
+	n.x = expr(n.x)
+	n.x = convlit1(n.x, n.miniExpr.Type(), true, nil)
+	t := n.x.Type()
+	if t == nil || n.miniExpr.Type() == nil {
+		n.miniExpr.setType(nil)
+		return n
+	}
+	op, why := convertOp(n.x.op() == ir.oliteral, t, n.miniExpr.Type())
+	if op == ir.oxxx {
+		// Due to //go:nointerface, we may be stricter than types2 here (#63333).
+		base.errorfAt(n.miniExpr.miniNode.pos(), errors.invalidConversion, "cannot convert %L to type %v%s", n.x, n.miniExpr.Type(), why)
+		n.miniExpr.setType(nil)
+		return n
+	}
+
+	n.setOp(op)
+	switch n.miniExpr.miniNode.op() {
+	case ir.oconvnop:
+		if t.kind() == n.miniExpr.Type().kind() {
+			switch t.kind() {
+			case types.tfloat32, types.tfloat64, types.tcomplex64, types.tcomplex128:
+				// Floating point casts imply rounding and
+				// so the conversion must be kept.
+				n.setOp(ir.oconv)
+			}
+		}
+
+	// do not convert to []byte literal. See CL 125796.
+	// generated code and compiler memory footprint is better without it.
+	case ir.ostr2BYTES:
+		// ok
+
+	case ir.ostr2RUNES:
+		if n.x.op() == ir.oliteral {
+			return stringtoruneslit(n)
+		}
+
+	case ir.obytes2STR:
+		if t.elem() != types.byteType && t.elem() != types.types[types.tuint8] {
+			// If t is a slice of a user-defined byte type B (not uint8
+			// or byte), then add an extra CONVNOP from []B to []byte, so
+			// that the call to slicebytetostring() added in walk will
+			// typecheck correctly.
+			n.x = ir.newConvExpr(n.x.pos(), ir.oconvnop, types.newSlice(types.byteType), n.x)
+			n.x.setTypecheck(1)
+		}
+
+	case ir.orunes2STR:
+		if t.elem() != types.runeType && t.elem() != types.types[types.tint32] {
+			// If t is a slice of a user-defined rune type B (not uint32
+			// or rune), then add an extra CONVNOP from []B to []rune, so
+			// that the call to slicerunetostring() added in walk will
+			// typecheck correctly.
+			n.x = ir.newConvExpr(n.x.pos(), ir.oconvnop, types.newSlice(types.runeType), n.x)
+			n.x.setTypecheck(1)
+		}
+
+	}
+	return n
+}
+
+// DotField returns a field selector expression that selects the
+// index'th field of the given expression, which must be of struct or
+// pointer-to-struct type.
+pub fn dotField(pos src.XPos, x ir.Node, index int) *ir.SelectorExpr {
+	op, typ := ir.odot, x.Type()
+	if typ.isPtr() {
+		op, typ = ir.odotptr, typ.elem()
+	}
+	if !typ.isStruct() {
+		base.fatalfAt(pos, "DotField of non-struct: %L", x)
+	}
+
+	// TODO(mdempsky): This is the backend's responsibility.
+	types.calcSize(typ)
+
+	field := typ.field(index)
+	return dot(pos, field.Type, op, x, field)
+}
+
+fn dot(pos src.XPos, typ *types.Type, op ir.Op, x ir.Node, selection *types.Field) *ir.SelectorExpr {
+	n := ir.newSelectorExpr(pos, op, x, selection.sym)
+	n.selection = selection
+	n.miniExpr.setType(typ)
+	n.miniExpr.miniNode.setTypecheck(1)
+	return n
+}
+
+// XDotField returns an expression representing the field selection
+// x.sym. If any implicit field selection are necessary, those are
+// inserted too.
+pub fn xDotField(pos src.XPos, x ir.Node, sym *types.Sym) *ir.SelectorExpr {
+	n := expr(ir.newSelectorExpr(pos, ir.oxdot, x, sym)).(*ir.SelectorExpr)
+	if n.miniExpr.miniNode.op() != ir.odot && n.miniExpr.miniNode.op() != ir.odotptr {
+		base.fatalfAt(pos, "unexpected result op: %v (%v)", n.miniExpr.miniNode.op(), n)
+	}
+	return n
+}
+
+// XDotMethod returns an expression representing the method value
+// x.sym (i.e., x is a value, not a type). If any implicit field
+// selection are necessary, those are inserted too.
+//
+// If callee is true, the result is an ODOTMETH/ODOTINTER, otherwise
+// an OMETHVALUE.
+pub fn xDotMethod(pos src.XPos, x ir.Node, sym *types.Sym, callee bool) *ir.SelectorExpr {
+	n := ir.newSelectorExpr(pos, ir.oxdot, x, sym)
+	if callee {
+		n = Callee(n).(*ir.SelectorExpr)
+		if n.miniExpr.miniNode.op() != ir.odotmeth && n.miniExpr.miniNode.op() != ir.odotinter {
+			base.fatalfAt(pos, "unexpected result op: %v (%v)", n.miniExpr.miniNode.op(), n)
+		}
+	} else {
+		n = expr(n).(*ir.SelectorExpr)
+		if n.miniExpr.miniNode.op() != ir.omethvalue {
+			base.fatalfAt(pos, "unexpected result op: %v (%v)", n.miniExpr.miniNode.op(), n)
+		}
+	}
+	return n
+}
+
+// tcDot typechecks an OXDOT or ODOT node.
+fn tcDot(n *ir.SelectorExpr, top int) ir.Node {
+	n_ := n
+	if n_.miniExpr.miniNode.op() == ir.oxdot {
+		n_ = addImplicitDots(n_)
+		n_.setOp(ir.odot)
+		if n_.x == nil {
+			n_.miniExpr.setType(nil)
+			return n_
+		}
+	}
+
+	n_.x = expr(n_.x)
+	n_.x = defaultLit(n_.x, nil)
+
+	t := n_.x.Type()
+	if t == nil {
+		base.updateErrorDot(ir.line(n_), fmt.sprint(n_.x), fmt.sprint(n_))
+		n_.miniExpr.setType(nil)
+		return n_
+	}
+
+	if n_.x.op() == ir.otype {
+		base.fatalfAt(n_.miniExpr.miniNode.pos(), "use NewMethodExpr to construct OMETHEXPR")
+	}
+
+	if t.isPtr() && !t.elem().isInterface() {
+		t = t.elem()
+		if t == nil {
+			n_.miniExpr.setType(nil)
+			return n_
+		}
+		n_.setOp(ir.odotptr)
+		types.checkSize(t)
+	}
+
+	if n_.sel.isBlank() {
+		base.errorf("cannot refer to blank field or method")
+		n_.miniExpr.setType(nil)
+		return n_
+	}
+
+	if lookdot(n_, t, 0) == nil {
+		// Legitimate field or method lookup failed, try to explain the error
+		switch {
+		case t.isEmptyInterface():
+			base.errorf("%v undefined (type %v is interface with no methods)", n_, n_.x.Type())
+
+		case t.isPtr() && t.elem().isInterface():
+			// Pointer to interface is almost always a mistake.
+			base.errorf("%v undefined (type %v is pointer to interface, not interface)", n_, n_.x.Type())
+
+		case lookdot(n_, t, 1) != nil:
+			// Field or method matches by name, but it is not exported.
+			base.errorf("%v undefined (cannot refer to unexported field or method %v)", n_, n_.sel)
+
+		default:
+			if mt := lookdot(n_, t, 2); mt != nil && visible(mt.sym) { // Case-insensitive lookup.
+				base.errorf("%v undefined (type %v has no field or method %v, but does have %v)", n_, n_.x.Type(), n_.sel, mt.sym)
+			} else {
+				base.errorf("%v undefined (type %v has no field or method %v)", n_, n_.x.Type(), n_.sel)
+			}
+		}
+		n_.miniExpr.setType(nil)
+		return n_
+	}
+
+	if (n_.miniExpr.miniNode.op() == ir.odotinter || n_.miniExpr.miniNode.op() == ir.odotmeth) && top&ctxCallee == 0 {
+		n_.setOp(ir.omethvalue)
+		n_.miniExpr.setType(newMethodType(n_.miniExpr.Type(), nil))
+	}
+	return n_
+}
+
+// tcDotType typechecks an ODOTTYPE node.
+fn tcDotType(n *ir.TypeAssertExpr) ir.Node {
+	n.x = expr(n.x)
+	n.x = defaultLit(n.x, nil)
+	l := n.x
+	t := l.Type()
+	if t == nil {
+		n.miniExpr.setType(nil)
+		return n
+	}
+	if !t.isInterface() {
+		base.errorf("invalid type assertion: %v (non-interface type %v on left)", n, t)
+		n.miniExpr.setType(nil)
+		return n
+	}
+
+	base.assertfAt(n.miniExpr.Type() != nil, n.miniExpr.miniNode.pos(), "missing type: %v", n)
+
+	if n.miniExpr.Type() != nil && !n.miniExpr.Type().isInterface() {
+		why := implementsExplain(n.miniExpr.Type(), t)
+		if why != "" {
+			base.fatalf("impossible type assertion:\n\t%s", why)
+			n.miniExpr.setType(nil)
+			return n
+		}
+	}
+	return n
+}
+
+// tcITab typechecks an OITAB node.
+fn tcITab(n *ir.UnaryExpr) ir.Node {
+	n.x = expr(n.x)
+	t := n.x.Type()
+	if t == nil {
+		n.miniExpr.setType(nil)
+		return n
+	}
+	if !t.isInterface() {
+		base.fatalf("OITAB of %v", t)
+	}
+	n.miniExpr.setType(types.newPtr(types.types[types.tuintptr]))
+	return n
+}
+
+// tcIndex typechecks an OINDEX node.
+fn tcIndex(n *ir.IndexExpr) ir.Node {
+	n.x = expr(n.x)
+	n.x = defaultLit(n.x, nil)
+	n.x = implicitstar(n.x)
+	l := n.x
+	n.index = expr(n.index)
+	r := n.index
+	t := l.Type()
+	if t == nil || r.Type() == nil {
+		n.miniExpr.setType(nil)
+		return n
+	}
+	switch t.kind() {
+	default:
+		base.errorf("invalid operation: %v (type %v does not support indexing)", n, t)
+		n.miniExpr.setType(nil)
+		return n
+
+	case types.tstring, types.tarray, types.tslice:
+		n.index = indexlit(n.index)
+		if t.isString() {
+			n.miniExpr.setType(types.byteType)
+		} else {
+			n.miniExpr.setType(t.elem())
+		}
+		why := "string"
+		if t.isArray() {
+			why = "array"
+		} else if t.isSlice() {
+			why = "slice"
+		}
+
+		if n.index.Type() != nil && !n.index.Type().isInteger() {
+			base.errorf("non-integer %s index %v", why, n.index)
+			return n
+		}
+
+	case types.tmap:
+		n.index = assignConv(n.index, t.key(), "map index")
+		n.miniExpr.setType(t.elem())
+		n.setOp(ir.oindexmap)
+		n.assigned = false
+	}
+	return n
+}
+
+// tcLenCap typechecks an OLEN or OCAP node.
+fn tcLenCap(n *ir.UnaryExpr) ir.Node {
+	n.x = expr(n.x)
+	n.x = defaultLit(n.x, nil)
+	l := n.x
+	t := l.Type()
+	if t == nil {
+		n.miniExpr.setType(nil)
+		return n
+	}
+	var ok bool
+	if t.isPtr() && t.elem().isArray() {
+		ok = true
+	} else if n.miniExpr.miniNode.op() == ir.olen {
+		ok = okforlen[t.kind()]
+	} else {
+		ok = okforcap[t.kind()]
+	}
+	if !ok {
+		base.errorf("invalid argument %L for %v", l, n.miniExpr.miniNode.op())
+		n.miniExpr.setType(nil)
+		return n
+	}
+
+	n.miniExpr.setType(types.types[types.tint])
+	return n
+}
+
+// tcUnsafeData typechecks an OUNSAFESLICEDATA or OUNSAFESTRINGDATA node.
+fn tcUnsafeData(n *ir.UnaryExpr) ir.Node {
+	n.x = expr(n.x)
+	n.x = defaultLit(n.x, nil)
+	l := n.x
+	t := l.Type()
+	if t == nil {
+		n.miniExpr.setType(nil)
+		return n
+	}
+
+	var kind types.Kind
+	if n.miniExpr.miniNode.op() == ir.ounsafeslicedata {
+		kind = types.tslice
+	} else {
+		/* kind is string */
+		kind = types.tstring
+	}
+
+	if t.kind() != kind {
+		base.errorf("invalid argument %L for %v", l, n.miniExpr.miniNode.op())
+		n.miniExpr.setType(nil)
+		return n
+	}
+
+	if kind == types.tstring {
+		t = types.byteType
+	} else {
+		t = t.elem()
+	}
+	n.miniExpr.setType(types.newPtr(t))
+	return n
+}
+
+// tcRecv typechecks an ORECV node.
+fn tcRecv(n *ir.UnaryExpr) ir.Node {
+	n.x = expr(n.x)
+	n.x = defaultLit(n.x, nil)
+	l := n.x
+	t := l.Type()
+	if t == nil {
+		n.miniExpr.setType(nil)
+		return n
+	}
+	if !t.isChan() {
+		base.errorf("invalid operation: %v (receive from non-chan type %v)", n, t)
+		n.miniExpr.setType(nil)
+		return n
+	}
+
+	if !t.chanDir().canRecv() {
+		base.errorf("invalid operation: %v (receive from send-only type %v)", n, t)
+		n.miniExpr.setType(nil)
+		return n
+	}
+
+	n.miniExpr.setType(t.elem())
+	return n
+}
+
+// tcSPtr typechecks an OSPTR node.
+fn tcSPtr(n *ir.UnaryExpr) ir.Node {
+	n.x = expr(n.x)
+	t := n.x.Type()
+	if t == nil {
+		n.miniExpr.setType(nil)
+		return n
+	}
+	if !t.isSlice() && !t.isString() {
+		base.fatalf("OSPTR of %v", t)
+	}
+	if t.isString() {
+		n.miniExpr.setType(types.newPtr(types.types[types.tuint8]))
+	} else {
+		n.miniExpr.setType(types.newPtr(t.elem()))
+	}
+	return n
+}
+
+// tcSlice typechecks an OSLICE or OSLICE3 node.
+fn tcSlice(n *ir.SliceExpr) ir.Node {
+	n.x = defaultLit(expr(n.x), nil)
+	n.low = indexlit(expr(n.low))
+	n.high = indexlit(expr(n.high))
+	n.max = indexlit(expr(n.max))
+	hasmax := n.miniExpr.miniNode.op().isSlice3()
+	l := n.x
+	if l.Type() == nil {
+		n.miniExpr.setType(nil)
+		return n
+	}
+	if l.Type().isArray() {
+		if !ir.isAddressable(n.x) {
+			base.errorf("invalid operation %v (slice of unaddressable value)", n)
+			n.miniExpr.setType(nil)
+			return n
+		}
+
+		addr := nodAddr(n.x)
+		addr.setImplicit(true)
+		n.x = expr(addr)
+		l = n.x
+	}
+	t := l.Type()
+	var tp *types.Type
+	if t.isString() {
+		if hasmax {
+			base.errorf("invalid operation %v (3-index slice of string)", n)
+			n.miniExpr.setType(nil)
+			return n
+		}
+		n.miniExpr.setType(t)
+		n.setOp(ir.oslicestr)
+	} else if t.isPtr() && t.elem().isArray() {
+		tp = t.elem()
+		n.miniExpr.setType(types.newSlice(tp.elem()))
+		types.calcSize(n.miniExpr.Type())
+		if hasmax {
+			n.setOp(ir.oslice3ARR)
+		} else {
+			n.setOp(ir.oslicearr)
+		}
+	} else if t.isSlice() {
+		n.miniExpr.setType(t)
+	} else {
+		base.errorf("cannot slice %v (type %v)", l, t)
+		n.miniExpr.setType(nil)
+		return n
+	}
+
+	if n.low != nil && !checksliceindex(n.low) {
+		n.miniExpr.setType(nil)
+		return n
+	}
+	if n.high != nil && !checksliceindex(n.high) {
+		n.miniExpr.setType(nil)
+		return n
+	}
+	if n.max != nil && !checksliceindex(n.max) {
+		n.miniExpr.setType(nil)
+		return n
+	}
+	return n
+}
+
+// tcSliceHeader typechecks an OSLICEHEADER node.
+fn tcSliceHeader(n *ir.SliceHeaderExpr) ir.Node {
+	// Errors here are Fatalf instead of Errorf because only the compiler
+	// can construct an OSLICEHEADER node.
+	// Components used in OSLICEHEADER that are supplied by parsed source code
+	// have already been typechecked in e.g. OMAKESLICE earlier.
+	t := n.miniExpr.Type()
+	if t == nil {
+		base.fatalf("no type specified for OSLICEHEADER")
+	}
+
+	if !t.isSlice() {
+		base.fatalf("invalid type %v for OSLICEHEADER", n.miniExpr.Type())
+	}
+
+	if n.ptr == nil || n.ptr.Type() == nil || !n.ptr.Type().isUnsafePtr() {
+		base.fatalf("need unsafe.Pointer for OSLICEHEADER")
+	}
+
+	n.ptr = expr(n.ptr)
+	n.len = defaultLit(expr(n.len), types.types[types.tint])
+	n.cap = defaultLit(expr(n.cap), types.types[types.tint])
+
+	return n
+}
+
+// tcStringHeader typechecks an OSTRINGHEADER node.
+fn tcStringHeader(n *ir.StringHeaderExpr) ir.Node {
+	t := n.miniExpr.Type()
+	if t == nil {
+		base.fatalf("no type specified for OSTRINGHEADER")
+	}
+
+	if !t.isString() {
+		base.fatalf("invalid type %v for OSTRINGHEADER", n.miniExpr.Type())
+	}
+
+	if n.ptr == nil || n.ptr.Type() == nil || !n.ptr.Type().isUnsafePtr() {
+		base.fatalf("need unsafe.Pointer for OSTRINGHEADER")
+	}
+
+	n.ptr = expr(n.ptr)
+	n.len = defaultLit(expr(n.len), types.types[types.tint])
+
+	return n
+}
+
+// tcStar typechecks an ODEREF node, which may be an expression or a type.
+fn tcStar(n *ir.StarExpr, top int) ir.Node {
+	n.x = typecheck(n.x, ctxExpr|ctxType)
+	l := n.x
+	t := l.Type()
+	if t == nil {
+		n.miniExpr.setType(nil)
+		return n
+	}
+
+	// TODO(mdempsky): Remove (along with ctxType above) once I'm
+	// confident this code path isn't needed any more.
+	if l.op() == ir.otype {
+		base.fatalf("unexpected type in deref expression: %v", l)
+	}
+
+	if !t.isPtr() {
+		if top&(ctxExpr|ctxStmt) != 0 {
+			base.errorf("invalid indirect of %L", n.x)
+			n.miniExpr.setType(nil)
+			return n
+		}
+		base.errorf("%v is not a type", l)
+		return n
+	}
+
+	n.miniExpr.setType(t.elem())
+	return n
+}
+
+// tcUnaryArith typechecks a unary arithmetic expression.
+fn tcUnaryArith(n *ir.UnaryExpr) ir.Node {
+	n.x = expr(n.x)
+	l := n.x
+	t := l.Type()
+	if t == nil {
+		n.miniExpr.setType(nil)
+		return n
+	}
+	if !okfor[n.miniExpr.miniNode.op()][defaultType(t).kind()] {
+		base.errorf("invalid operation: %v (operator %v not defined on %s)", n, n.miniExpr.miniNode.op(), typekind(t))
+		n.miniExpr.setType(nil)
+		return n
+	}
+
+	n.miniExpr.setType(t)
+	return n
+}

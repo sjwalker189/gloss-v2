@@ -1,0 +1,969 @@
+// cmd/9l/noop.c, cmd/9l/pass.c, cmd/9l/span.c from Vita Nuova.
+//
+//	Copyright © 1994-1999 Lucent Technologies Inc.  All rights reserved.
+//	Portions Copyright © 1995-1997 C H Forsyth (forsyth@terzarima.net)
+//	Portions Copyright © 1997-1999 Vita Nuova Limited
+//	Portions Copyright © 2000-2008 Vita Nuova Holdings Limited (www.vitanuova.com)
+//	Portions Copyright © 2004,2006 Bruce Ellis
+//	Portions Copyright © 2005-2007 C H Forsyth (forsyth@terzarima.net)
+//	Revisions Copyright © 2000-2008 Lucent Technologies Inc. and others
+//	Portions Copyright © 2009 The Go Authors. All rights reserved.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+package ppc64
+
+import (
+	"cmd/glossc/goport/internal/obj"
+	"cmd/glossc/goport/internal/objabi"
+	"cmd/glossc/goport/internal/src"
+	"cmd/glossc/goport/internal/sys"
+	"internal/abi"
+	"internal/buildcfg"
+	"log"
+	"math"
+	"math/bits"
+	"strings"
+)
+
+// Test if this value can encoded as a mask for
+// li -1, rx; rlic rx,rx,sh,mb.
+// Masks can also extend from the msb and wrap to
+// the lsb too. That is, the valid masks are 32 bit strings
+// of the form: 0..01..10..0 or 1..10..01..1 or 1...1
+fn isPPC64DoublewordRotateMask(v64 i64) bool {
+	// Isolate rightmost 1 (if none 0) and add.
+	v := u64(v64)
+	vp := (v & -v) + v
+	// Likewise, for the wrapping case.
+	vn := ^v
+	vpn := (vn & -vn) + vn
+	return (v&vp == 0 || vn&vpn == 0) && v != 0
+}
+
+// Encode a doubleword rotate mask into mb (mask begin) and
+// me (mask end, inclusive). Note, POWER ISA labels bits in
+// big endian order.
+fn encodePPC64RLDCMask(mask i64) (mb, me int) {
+	// Determine boundaries and then decode them
+	mb = bits.leadingZeros64(u64(mask))
+	me = 64 - bits.trailingZeros64(u64(mask))
+	mbn := bits.leadingZeros64(^u64(mask))
+	men := 64 - bits.trailingZeros64(^u64(mask))
+	// Check for a wrapping mask (e.g bits at 0 and 63)
+	if mb == 0 && me == 64 {
+		// swap the inverted values
+		mb, me = men, mbn
+	}
+	// Note, me is inclusive.
+	return mb, me - 1
+}
+
+// Is this a symbol which should never have a TOC prologue generated?
+// These are special functions which should not have a TOC regeneration
+// prologue.
+fn isNOTOCfunc(name string) bool {
+	switch {
+	case name == "runtime.duffzero":
+		return true
+	case name == "runtime.duffcopy":
+		return true
+	case strings.hasPrefix(name, "runtime.elf_"):
+		return true
+	default:
+		return false
+	}
+}
+
+// Try converting FMOVD/FMOVS to XXSPLTIDP. If it is converted,
+// return true.
+fn convertFMOVtoXXSPLTIDP(p *obj.Prog) bool {
+	if p.from.Type != obj.type_FCONST || buildcfg.goppc64 < 10 {
+		return false
+	}
+	v := p.from.val.(f64)
+	if f64(f32(v)) != v {
+		return false
+	}
+	// Secondly, is this value a normal value?
+	ival := i64(math.float32bits(f32(v)))
+	isDenorm := ival&0x7F800000 == 0 && ival&0x007FFFFF != 0
+	if !isDenorm {
+		p.as = AXXSPLTIDP
+		p.from.Type = obj.type_CONST
+		p.from.offset = ival
+		// Convert REG_Fx into equivalent REG_VSx
+		p.to.reg = REG_VS0 + (p.to.reg & 31)
+	}
+	return !isDenorm
+}
+
+fn progedit(ctxt *obj.Link, p *obj.Prog, newprog obj.ProgAlloc) {
+	p_ := p
+	p_.from.class = 0
+	p_.to.class = 0
+
+	c := Ctxt9(ctxt: ctxt, newprog: newprog)
+
+	// Rewrite BR/BL to symbol as TYPE_BRANCH.
+	switch p_.as {
+	case ABR,
+		ABL,
+		obj.aret,
+		obj.aduffzero,
+		obj.aduffcopy:
+		if p_.to.sym != nil {
+			p_.to.Type = obj.type_BRANCH
+		}
+	}
+
+	// Rewrite float constants to values stored in memory.
+	switch p_.as {
+	case AFMOVS:
+		if p_.from.Type == obj.type_FCONST && !convertFMOVtoXXSPLTIDP(p_) {
+			f32 := f32(p_.from.val.(f64))
+			p_.from.Type = obj.type_MEM
+			p_.from.sym = ctxt.float32Sym(f32)
+			p_.from.name = obj.name_EXTERN
+			p_.from.offset = 0
+		}
+
+	case AFMOVD:
+		if p_.from.Type == obj.type_FCONST {
+			f64 := p_.from.val.(f64)
+			// Constant not needed in memory for float +/- 0
+			if f64 != 0 && !convertFMOVtoXXSPLTIDP(p_) {
+				p_.from.Type = obj.type_MEM
+				p_.from.sym = ctxt.float64Sym(f64)
+				p_.from.name = obj.name_EXTERN
+				p_.from.offset = 0
+			}
+		}
+
+	case AMOVW, AMOVWZ:
+		// Note, for backwards compatibility, MOVW $const, Rx and MOVWZ $const, Rx are identical.
+		if p_.from.Type == obj.type_CONST && p_.from.offset != 0 && p_.from.offset&0xFFFF == 0 {
+			// This is a constant shifted 16 bits to the left, convert it to ADDIS/ORIS $const,...
+			p_.as = AADDIS
+			// Use ORIS for large constants which should not be sign extended.
+			if p_.from.offset >= 0x80000000 {
+				p_.as = AORIS
+			}
+			p_.reg = REG_R0
+			p_.from.offset >>= 16
+		}
+
+	case AMOVD:
+		// Skip this opcode if it is not a constant load.
+		if p_.from.Type != obj.type_CONST || p_.from.name != obj.name_NONE || p_.from.reg != 0 {
+			break
+		}
+
+		// 32b constants (signed and unsigned) can be generated via 1 or 2 instructions. They can be assembled directly.
+		isS32 := i64(i32(p_.from.offset)) == p_.from.offset
+		isU32 := u64(u32(p_.from.offset)) == u64(p_.from.offset)
+		// If prefixed instructions are supported, a 34b signed constant can be generated by one pli instruction.
+		isS34 := pfxEnabled && (p_.from.offset<<30)>>30 == p_.from.offset
+
+		// Try converting MOVD $const,Rx into ADDIS/ORIS $s32>>16,R0,Rx
+		switch {
+		case isS32 && p_.from.offset&0xFFFF == 0 && p_.from.offset != 0:
+			p_.as = AADDIS
+			p_.from.offset >>= 16
+			p_.reg = REG_R0
+
+		case isU32 && p_.from.offset&0xFFFF == 0 && p_.from.offset != 0:
+			p_.as = AORIS
+			p_.from.offset >>= 16
+			p_.reg = REG_R0
+
+		case isS32 || isU32 || isS34:
+			// The assembler can generate this opcode in 1 (on Power10) or 2 opcodes.
+
+		// Otherwise, see if the large constant can be generated with 2 instructions. If not, load it from memory.
+		default:
+			// Is this a shifted 16b constant? If so, rewrite it to avoid a creating and loading a constant.
+			val := p_.from.offset
+			shift := bits.trailingZeros64(u64(val))
+			mask := i64(0xFFFF) << shift
+			if val&mask == val || (val>>(shift+16) == -1 && (val>>shift)<<shift == val) {
+				// Rewrite this value into MOVD $const>>shift, Rto; SLD $shift, Rto
+				q := obj.appendp(p_, c.newprog)
+				q.as = ASLD
+				q.from.setConst(i64(shift))
+				q.to = p_.to
+				p_.from.offset >>= shift
+				p_ = q
+			} else if isPPC64DoublewordRotateMask(val) {
+				// This constant is a mask value, generate MOVD $-1, Rto; RLDIC Rto, ^me, mb, Rto
+				mb, me := encodePPC64RLDCMask(val)
+				q := obj.appendp(p_, c.newprog)
+				q.as = ARLDC
+				q.addRestSourceConst((^i64(me)) & 0x3F)
+				q.addRestSourceConst(i64(mb))
+				q.from = p_.to
+				q.to = p_.to
+				p_.from.offset = -1
+				p_ = q
+			} else {
+				// Load the constant from memory.
+				p_.from.Type = obj.type_MEM
+				p_.from.sym = ctxt.int64Sym(p_.from.offset)
+				p_.from.name = obj.name_EXTERN
+				p_.from.offset = 0
+			}
+		}
+	}
+
+	switch p_.as {
+	// Rewrite SUB constants into ADD.
+	case ASUBC:
+		if p_.from.Type == obj.type_CONST {
+			p_.from.offset = -p_.from.offset
+			p_.as = AADDC
+		}
+
+	case ASUBCCC:
+		if p_.from.Type == obj.type_CONST {
+			p_.from.offset = -p_.from.offset
+			p_.as = AADDCCC
+		}
+
+	case ASUB:
+		if p_.from.Type != obj.type_CONST {
+			break
+		}
+		// Rewrite SUB $const,... into ADD $-const,...
+		p_.from.offset = -p_.from.offset
+		p_.as = AADD
+		// This is now an ADD opcode, try simplifying it below.
+		if p_.from.Type != obj.type_CONST || p_.from.offset == 0 || i64(i32(p_.from.offset)) != p_.from.offset {
+			break
+		}
+		if p_.from.offset&0xFFFF == 0 {
+			// The constant can be added using ADDIS
+			p_.as = AADDIS
+			p_.from.offset >>= 16
+		} else if buildcfg.goppc64 >= 10 {
+			// Let the assembler generate paddi for large constants.
+			break
+		} else if (p_.from.offset < -0x8000 && i64(i32(p_.from.offset)) == p_.from.offset) || (p_.from.offset > 0xFFFF && p_.from.offset < 0x7FFF8000) {
+			// For a constant x, 0xFFFF (UINT16_MAX) < x < 0x7FFF8000 or -0x80000000 (INT32_MIN) <= x < -0x8000 (INT16_MIN)
+			// This is not done for 0x7FFF < x < 0x10000; the assembler will generate a slightly faster instruction sequence.
+			//
+			// The constant x can be rewritten as ADDIS + ADD as follows:
+			//     ADDIS $x>>16 + (x>>15)&1, rX, rY
+			//     ADD   $int64(int16(x)), rY, rY
+			// The range is slightly asymmetric as 0x7FFF8000 and above overflow the sign bit, whereas for
+			// negative values, this would happen with constant values between -1 and -32768 which can
+			// assemble into a single addi.
+			is_ := p_.from.offset>>16 + (p_.from.offset>>15)&1
+			i := i64(i16(p_.from.offset))
+			p_.as = AADDIS
+			p_.from.offset = is_
+			q := obj.appendp(p_, c.newprog)
+			q.as = AADD
+			q.from.setConst(i)
+			q.reg = p_.to.reg
+			q.to = p_.to
+			p_ = q
+		}
+
+	// Rewrite ADD/OR/XOR/ANDCC $const,... forms into ADDIS/ORIS/XORIS/ANDISCC
+	case AADD:
+		// Don't rewrite if this is not adding a constant value, or is not an int32
+		if p_.from.Type != obj.type_CONST || p_.from.offset == 0 || i64(i32(p_.from.offset)) != p_.from.offset {
+			break
+		}
+		if p_.from.offset&0xFFFF == 0 {
+			// The constant can be added using ADDIS
+			p_.as = AADDIS
+			p_.from.offset >>= 16
+		} else if buildcfg.goppc64 >= 10 {
+			// Let the assembler generate paddi for large constants.
+			break
+		} else if (p_.from.offset < -0x8000 && i64(i32(p_.from.offset)) == p_.from.offset) || (p_.from.offset > 0xFFFF && p_.from.offset < 0x7FFF8000) {
+			// For a constant x, 0xFFFF (UINT16_MAX) < x < 0x7FFF8000 or -0x80000000 (INT32_MIN) <= x < -0x8000 (INT16_MIN)
+			// This is not done for 0x7FFF < x < 0x10000; the assembler will generate a slightly faster instruction sequence.
+			//
+			// The constant x can be rewritten as ADDIS + ADD as follows:
+			//     ADDIS $x>>16 + (x>>15)&1, rX, rY
+			//     ADD   $int64(int16(x)), rY, rY
+			// The range is slightly asymmetric as 0x7FFF8000 and above overflow the sign bit, whereas for
+			// negative values, this would happen with constant values between -1 and -32768 which can
+			// assemble into a single addi.
+			is_ := p_.from.offset>>16 + (p_.from.offset>>15)&1
+			i := i64(i16(p_.from.offset))
+			p_.as = AADDIS
+			p_.from.offset = is_
+			q := obj.appendp(p_, c.newprog)
+			q.as = AADD
+			q.from.setConst(i)
+			q.reg = p_.to.reg
+			q.to = p_.to
+			p_ = q
+		}
+	case AOR:
+		if p_.from.Type == obj.type_CONST && u64(p_.from.offset)&0xFFFFFFFF0000FFFF == 0 && p_.from.offset != 0 {
+			p_.as = AORIS
+			p_.from.offset >>= 16
+		}
+	case AXOR:
+		if p_.from.Type == obj.type_CONST && u64(p_.from.offset)&0xFFFFFFFF0000FFFF == 0 && p_.from.offset != 0 {
+			p_.as = AXORIS
+			p_.from.offset >>= 16
+		}
+	case AANDCC:
+		if p_.from.Type == obj.type_CONST && u64(p_.from.offset)&0xFFFFFFFF0000FFFF == 0 && p_.from.offset != 0 {
+			p_.as = AANDISCC
+			p_.from.offset >>= 16
+		}
+
+	// To maintain backwards compatibility, we accept some 4 argument usage of
+	// several opcodes which was likely not intended, but did work. These are not
+	// added to optab to avoid the chance this behavior might be used with newer
+	// instructions.
+	//
+	// Rewrite argument ordering like "ADDEX R3, $3, R4, R5" into
+	//                                "ADDEX R3, R4, $3, R5"
+	case AVSHASIGMAW, AVSHASIGMAD, AADDEX, AXXSLDWI, AXXPERMDI:
+		if len(p_.restArgs) == 2 && p_.reg == 0 && p_.restArgs[0].addr.Type == obj.type_CONST && p_.restArgs[1].addr.Type == obj.type_REG {
+			p_.reg = p_.restArgs[1].addr.reg
+			p_.restArgs = p_.restArgs[:1]
+		}
+	}
+
+	if c.ctxt.headtype == objabi.haix {
+		c.rewriteToUseTOC(p_)
+	} else if c.ctxt.flag_dynlink {
+		c.rewriteToUseGot(p_)
+	}
+}
+
+fn preprocess(ctxt *obj.Link, cursym *obj.LSym, newprog obj.ProgAlloc) {
+	// TODO(minux): add morestack short-cuts with small fixed frame-size.
+	if cursym.Func().text == nil || cursym.Func().text.link == nil {
+		return
+	}
+
+	c := Ctxt9(ctxt: ctxt, cursym: cursym, newprog: newprog)
+
+	p := c.cursym.Func().text
+	textstksiz := p.to.offset
+	if textstksiz == -8 {
+		// Compatibility hack.
+		p.from.sym.attribute.set(obj.attrNoFrame, true)
+		textstksiz = 0
+	}
+	if textstksiz%8 != 0 {
+		c.ctxt.diag("frame size %d not a multiple of 8", textstksiz)
+	}
+	if p.from.sym.attribute.noFrame() {
+		if textstksiz != 0 {
+			c.ctxt.diag("NOFRAME functions must have a frame size of 0, not %d", textstksiz)
+		}
+	}
+
+	c.cursym.Func().args = p.to.val.(i32)
+	c.cursym.Func().locals = i32(textstksiz)
+
+	/*
+	 * find leaf subroutines
+	 * expand RET
+	 * expand BECOME pseudo
+	 */
+
+	var q *obj.Prog
+	var q1 *obj.Prog
+	for p := c.cursym.Func().text; p != nil; p = p.link {
+		switch p.as {
+		/* too hard, just leave alone */
+		case obj.atext:
+			q = p
+
+			p.mark |= LABEL | LEAF | SYNC
+			if p.link != nil {
+				p.link.mark |= LABEL
+			}
+
+		case ANOR:
+			q = p
+			if p.to.Type == obj.type_REG {
+				if p.to.reg == REGZERO {
+					p.mark |= LABEL | SYNC
+				}
+			}
+
+		case ALWAR,
+			ALBAR,
+			ASTBCCC,
+			ASTWCCC,
+			AEIEIO,
+			AICBI,
+			AISYNC,
+			ATLBIE,
+			ATLBIEL,
+			ASLBIA,
+			ASLBIE,
+			ASLBMFEE,
+			ASLBMFEV,
+			ASLBMTE,
+			ADCBF,
+			ADCBI,
+			ADCBST,
+			ADCBT,
+			ADCBTST,
+			ADCBZ,
+			ASYNC,
+			ATLBSYNC,
+			APTESYNC,
+			ALWSYNC,
+			ATW,
+			AWORD,
+			ARFI,
+			ARFCI,
+			ARFID,
+			AHRFID:
+			q = p
+			p.mark |= LABEL | SYNC
+			continue
+
+		case AMOVW, AMOVWZ, AMOVD:
+			q = p
+			if p.from.reg >= REG_SPECIAL || p.to.reg >= REG_SPECIAL {
+				p.mark |= LABEL | SYNC
+			}
+			continue
+
+		case AFABS,
+			AFABSCC,
+			AFADD,
+			AFADDCC,
+			AFCTIW,
+			AFCTIWCC,
+			AFCTIWZ,
+			AFCTIWZCC,
+			AFDIV,
+			AFDIVCC,
+			AFMADD,
+			AFMADDCC,
+			AFMOVD,
+			AFMOVDU,
+			/* case AFMOVDS: */
+			AFMOVS,
+			AFMOVSU,
+
+			/* case AFMOVSD: */
+			AFMSUB,
+			AFMSUBCC,
+			AFMUL,
+			AFMULCC,
+			AFNABS,
+			AFNABSCC,
+			AFNEG,
+			AFNEGCC,
+			AFNMADD,
+			AFNMADDCC,
+			AFNMSUB,
+			AFNMSUBCC,
+			AFRSP,
+			AFRSPCC,
+			AFSUB,
+			AFSUBCC:
+			q = p
+
+			p.mark |= FLOAT
+			continue
+
+		case ABL,
+			ABCL,
+			obj.aduffzero,
+			obj.aduffcopy:
+			c.cursym.Func().text.mark &^= LEAF
+			p.mark |= BRANCH
+			q = p
+			q1 = p.to.target()
+			if q1 != nil {
+				// NOPs are not removed due to #40689.
+
+				if q1.mark&LEAF == 0 {
+					q1.mark |= LABEL
+				}
+			} else {
+				p.mark |= LABEL
+			}
+			q1 = p.link
+			if q1 != nil {
+				q1.mark |= LABEL
+			}
+			continue
+
+		case ABC,
+			ABEQ,
+			ABGE,
+			ABGT,
+			ABLE,
+			ABLT,
+			ABNE,
+			ABR,
+			ABVC,
+			ABVS:
+			p.mark |= BRANCH
+			q = p
+			q1 = p.to.target()
+			if q1 != nil {
+				// NOPs are not removed due to #40689.
+
+				if q1.mark&LEAF == 0 {
+					q1.mark |= LABEL
+				}
+			} else {
+				p.mark |= LABEL
+			}
+			q1 = p.link
+			if q1 != nil {
+				q1.mark |= LABEL
+			}
+			continue
+
+		case AFCMPO, AFCMPU:
+			q = p
+			p.mark |= FCMP | FLOAT
+			continue
+
+		case obj.aret:
+			q = p
+			if p.link != nil {
+				p.link.mark |= LABEL
+			}
+			continue
+
+		case obj.anop:
+			// NOPs are not removed due to
+			// #40689
+			continue
+
+		default:
+			q = p
+			continue
+		}
+	}
+
+	autosize := i32(0)
+	for p := c.cursym.Func().text; p != nil; p = p.link {
+		o := p.as
+		switch o {
+		case obj.atext:
+			autosize = i32(textstksiz)
+
+			if p.mark&LEAF != 0 && autosize == 0 {
+				// A leaf function with no locals has no frame.
+				p.from.sym.attribute.set(obj.attrNoFrame, true)
+			}
+
+			if !p.from.sym.attribute.noFrame() {
+				// If there is a stack frame at all, it includes
+				// space to save the LR.
+				autosize += i32(c.ctxt.arch.arch.fixedFrameSize)
+			}
+
+			if p.mark&LEAF != 0 && autosize < abi.stackSmall {
+				// A leaf function with a small stack can be marked
+				// NOSPLIT, avoiding a stack check.
+				p.from.sym.attribute.set(obj.attrNoSplit, true)
+			}
+
+			p.to.offset = i64(autosize)
+
+			q = p
+
+			if needTOCpointer(c.ctxt) && !isNOTOCfunc(c.cursym.name) {
+				// When compiling Go into PIC, without PCrel support, all functions must start
+				// with instructions to load the TOC pointer into r2:
+				//
+				//	addis r2, r12, .TOC.-func@ha
+				//	addi r2, r2, .TOC.-func@l+4
+				//
+				// We could probably skip this prologue in some situations
+				// but it's a bit subtle. However, it is both safe and
+				// necessary to leave the prologue off duffzero and
+				// duffcopy as we rely on being able to jump to a specific
+				// instruction offset for them.
+				//
+				// These are AWORDS because there is no (afaict) way to
+				// generate the addis instruction except as part of the
+				// load of a large constant, and in that case there is no
+				// way to use r12 as the source.
+				//
+				// Note that the same condition is tested in
+				// putelfsym in cmd/link/internal/ld/symtab.go
+				// where we set the st_other field to indicate
+				// the presence of these instructions.
+				q = obj.appendp(q, c.newprog)
+				q.as = AWORD
+				q.pos = p.pos
+				q.from.Type = obj.type_CONST
+				q.from.offset = 0x3c4c0000
+				q = obj.appendp(q, c.newprog)
+				q.as = AWORD
+				q.pos = p.pos
+				q.from.Type = obj.type_CONST
+				q.from.offset = 0x38420000
+				c.cursym.addRel(c.ctxt, obj.Reloc(
+					Type: objabi.r_ADDRPOWER_PCREL,
+					off:  0,
+					siz:  8,
+					sym:  c.ctxt.lookup(".TOC."),
+				))
+			}
+
+			if !c.cursym.Func().text.from.sym.attribute.noSplit() {
+				q = c.stacksplit(q, autosize) // emit split check
+			}
+
+			if autosize != 0 {
+				var prologueEnd *obj.Prog
+				// Save the link register and update the SP.  MOVDU is used unless
+				// the frame size is too large.  The link register must be saved
+				// even for non-empty leaf functions so that traceback works.
+				if autosize >= -BIG && autosize <= BIG {
+					// Use MOVDU to adjust R1 when saving R31, if autosize is small.
+					q = obj.appendp(q, c.newprog)
+					q.as = AMOVD
+					q.pos = p.pos
+					q.from.Type = obj.type_REG
+					q.from.reg = REG_LR
+					q.to.Type = obj.type_REG
+					q.to.reg = REGTMP
+					prologueEnd = q
+
+					q = obj.appendp(q, c.newprog)
+					q.as = AMOVDU
+					q.pos = p.pos
+					q.from.Type = obj.type_REG
+					q.from.reg = REGTMP
+					q.to.Type = obj.type_MEM
+					q.to.offset = i64(-autosize)
+					q.to.reg = REGSP
+					q.spadj = autosize
+				} else {
+					// Frame size is too large for an stdu MOVDU instruction, use stdux MOVDU.
+					q = obj.appendp(q, c.newprog)
+					q.as = AMOVD
+					q.pos = p.pos
+					q.from.Type = obj.type_REG
+					q.from.reg = REG_LR
+					q.to.Type = obj.type_REG
+					q.to.reg = REG_R29
+
+					// Create stack adjustment in REGTMP
+					q = obj.appendp(q, c.newprog)
+					q.as = AMOVD
+					q.pos = p.pos
+					q.from.Type = obj.type_CONST
+					q.from.offset = i64(-autosize)
+					q.to.Type = obj.type_REG
+					q.to.reg = REGTMP
+
+					prologueEnd = q
+
+					// MOVDU R29, R31(R1)
+					q = obj.appendp(q, c.newprog)
+					q.as = AMOVDU
+					q.pos = p.pos
+					q.from.Type = obj.type_REG
+					q.from.reg = REG_R29
+					q.to.Type = obj.type_MEM
+					q.to.reg = REGTMP
+					q.to.index = REGSP
+					q.spadj = autosize
+				}
+
+				prologueEnd.pos = prologueEnd.pos.withXlogue(src.posPrologueEnd)
+			} else if c.cursym.Func().text.mark&LEAF == 0 {
+				// A very few functions that do not return to their caller
+				// (e.g. gogo) are not identified as leaves but still have
+				// no frame.
+				c.cursym.Func().text.mark |= LEAF
+			}
+
+			if c.cursym.Func().text.mark&LEAF != 0 {
+				c.cursym.attribute.set(obj.attrLeaf, true)
+				break
+			}
+
+			if needTOCpointer(c.ctxt) {
+				q = obj.appendp(q, c.newprog)
+				q.as = AMOVD
+				q.pos = p.pos
+				q.from.Type = obj.type_REG
+				q.from.reg = REG_R2
+				q.to.Type = obj.type_MEM
+				q.to.reg = REGSP
+				q.to.offset = 24
+			}
+
+		case obj.aret:
+			if p.from.Type == obj.type_CONST {
+				c.ctxt.diag("using BECOME (%v) is not supported!", p)
+				break
+			}
+
+			retTarget, retReg := p.to.sym, p.to.reg
+			if retReg == obj.reg_NONE {
+				retReg = REG_LR
+			} else {
+				// Move target address into REG_CTR.
+				// (Indirect branches can only go to REG_LR or REG_CTR.)
+				x := newprog()
+				*x = *p
+				p.as = AMOVD
+				p.from.Type = obj.type_REG
+				p.from.reg = retReg
+				p.to.Type = obj.type_REG
+				p.to.reg = REG_CTR
+				retReg = REG_CTR
+				p.link = x
+				p = x
+			}
+
+			if c.cursym.Func().text.mark&LEAF != 0 {
+				if autosize == 0 {
+					p.as = ABR
+					p.from = obj.Addr()
+					if retTarget == nil {
+						p.to.Type = obj.type_REG
+						p.to.reg = retReg
+					} else {
+						p.to.Type = obj.type_BRANCH
+						p.to.sym = retTarget
+					}
+					p.mark |= BRANCH
+					break
+				}
+
+				p.as = AADD
+				p.from.Type = obj.type_CONST
+				p.from.offset = i64(autosize)
+				p.to.Type = obj.type_REG
+				p.to.reg = REGSP
+				p.spadj = -autosize
+
+				q = c.newprog()
+				q.as = ABR
+				q.pos = p.pos
+				if retTarget == nil {
+					q.to.Type = obj.type_REG
+					q.to.reg = retReg
+				} else {
+					q.to.Type = obj.type_BRANCH
+					q.to.sym = retTarget
+				}
+				q.mark |= BRANCH
+				q.spadj = +autosize
+
+				q.link = p.link
+				p.link = q
+				break
+			}
+
+			p.as = AMOVD
+			p.from.Type = obj.type_MEM
+			p.from.offset = 0
+			p.from.reg = REGSP
+			p.to.Type = obj.type_REG
+			p.to.reg = REGTMP
+
+			q = c.newprog()
+			q.as = AMOVD
+			q.pos = p.pos
+			q.from.Type = obj.type_REG
+			q.from.reg = REGTMP
+			q.to.Type = obj.type_REG
+			q.to.reg = REG_LR
+
+			q.link = p.link
+			p.link = q
+			p = q
+
+			if false {
+				// Debug bad returns
+				q = c.newprog()
+
+				q.as = AMOVD
+				q.pos = p.pos
+				q.from.Type = obj.type_MEM
+				q.from.offset = 0
+				q.from.reg = REGTMP
+				q.to.Type = obj.type_REG
+				q.to.reg = REGTMP
+
+				q.link = p.link
+				p.link = q
+				p = q
+			}
+			prev := p
+			if autosize != 0 {
+				q = c.newprog()
+				q.as = AADD
+				q.pos = p.pos
+				q.from.Type = obj.type_CONST
+				q.from.offset = i64(autosize)
+				q.to.Type = obj.type_REG
+				q.to.reg = REGSP
+				q.spadj = -autosize
+
+				q.link = p.link
+				prev.link = q
+				prev = q
+			}
+
+			q1 = c.newprog()
+			q1.as = ABR
+			q1.pos = p.pos
+			if retTarget == nil {
+				q1.to.Type = obj.type_REG
+				q1.to.reg = retReg
+			} else {
+				q1.to.Type = obj.type_BRANCH
+				q1.to.sym = retTarget
+			}
+			q1.mark |= BRANCH
+			q1.spadj = +autosize
+
+			q1.link = q.link
+			prev.link = q1
+		case AADD:
+			if p.to.Type == obj.type_REG && p.to.reg == REGSP && p.from.Type == obj.type_CONST {
+				p.spadj = i32(-p.from.offset)
+			}
+		case AMOVDU:
+			if p.to.Type == obj.type_MEM && p.to.reg == REGSP {
+				p.spadj = i32(-p.to.offset)
+			}
+			if p.from.Type == obj.type_MEM && p.from.reg == REGSP {
+				p.spadj = i32(-p.from.offset)
+			}
+		case obj.agetcallerpc:
+			if cursym.attribute.leaf() {
+				/* MOVD LR, Rd */
+				p.as = AMOVD
+				p.from.Type = obj.type_REG
+				p.from.reg = REG_LR
+			} else {
+				/* MOVD (RSP), Rd */
+				p.as = AMOVD
+				p.from.Type = obj.type_MEM
+				p.from.reg = REGSP
+			}
+		}
+
+		if p.to.Type == obj.type_REG && p.to.reg == REGSP && p.spadj == 0 && p.as != ACMPU {
+			f := c.cursym.Func()
+			if f.funcFlag&abi.funcFlagSPWrite == 0 {
+				c.cursym.Func().funcFlag |= abi.funcFlagSPWrite
+				if ctxt.debugvlog || !ctxt.isAsm {
+					ctxt.logf("auto-SPWRITE: %s %v\n", c.cursym.name, p)
+					if !ctxt.isAsm {
+						ctxt.diag("invalid auto-SPWRITE in non-assembly")
+						ctxt.diagFlush()
+						log.fatalf("bad SPWRITE")
+					}
+				}
+			}
+		}
+	}
+}
+
+/*
+// instruction scheduling
+
+	if(debug['Q'] == 0)
+		return;
+
+	curtext = nil;
+	q = nil;	// p - 1
+	q1 = firstp;	// top of block
+	o = 0;		// count of instructions
+	for(p = firstp; p != nil; p = p1) {
+		p1 = p->link;
+		o++;
+		if(p->mark & NOSCHED){
+			if(q1 != p){
+				sched(q1, q);
+			}
+			for(; p != nil; p = p->link){
+				if(!(p->mark & NOSCHED))
+					break;
+				q = p;
+			}
+			p1 = p;
+			q1 = p;
+			o = 0;
+			continue;
+		}
+		if(p->mark & (LABEL|SYNC)) {
+			if(q1 != p)
+				sched(q1, q);
+			q1 = p;
+			o = 1;
+		}
+		if(p->mark & (BRANCH|SYNC)) {
+			sched(q1, p);
+			q1 = p1;
+			o = 0;
+		}
+		if(o >= NSCHED) {
+			sched(q1, p);
+			q1 = p1;
+			o = 0;
+		}
+		q = p;
+	}
+*/
+
+// MMA accumulator to/from instructions are slightly ambiguous since
+// the argument represents both source and destination, specified as
+// an accumulator. It is treated as a unary destination to simplify
+// the code generation in ppc64map.
+var unaryDst = map<obj.As, bool>({
+	AXXSETACCZ: true,
+	AXXMTACC:   true,
+	AXXMFACC:   true,
+})
+
+pub var linkppc64 = obj.LinkArch(
+	arch:           sys.archPPC64,
+	init:           buildop,
+	preprocess:     preprocess,
+	assemble:       span9,
+	progedit:       progedit,
+	unaryDst:       unaryDst,
+	dwarfRegisters: PPC64DWARFRegisters,
+)
+
+pub var linkppc64le = obj.LinkArch(
+	arch:           sys.archPPC64LE,
+	init:           buildop,
+	preprocess:     preprocess,
+	assemble:       span9,
+	progedit:       progedit,
+	unaryDst:       unaryDst,
+	dwarfRegisters: PPC64DWARFRegisters,
+)

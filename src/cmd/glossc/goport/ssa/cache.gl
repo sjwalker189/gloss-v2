@@ -1,0 +1,453 @@
+// Copyright 2017 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssa
+
+import "gloss/sys"
+import "internal/unsafeheader"
+import "math/bits"
+import "unsafe"
+
+import (
+	"cmd/glossc/goport/internal/obj"
+	"sort"
+)
+
+// A Cache holds reusable compiler state.
+// It is intended to be re-used for multiple Func compilations.
+pub struct Cache {
+	// Storage for low-numbered values and blocks.
+	values [2000]Value
+	blocks [200]Block
+	locs   [2000]Location
+
+	// Reusable stackAllocState.
+	// See stackalloc.go's {new,put}StackAllocState.
+	stackAllocState *StackAllocState
+
+	scrPoset []*Poset // scratch poset to be reused
+
+	// Reusable regalloc state.
+	regallocValues []ValState
+
+	pub valueToProgAfter []*obj.Prog
+	debugState       DebugState
+
+	pub liveness any // *gc.livenessFuncCache
+
+	// Free "headers" for use by the allocators in allocators.go.
+	// Used to put slices in sync.Pools without allocation.
+	hdrValueSlice []*[]*Value
+	hdrLimitSlice []*[]Limit
+
+	mut fn allocValueSlice(n int) []*Value {
+		var s []*Value
+		n2 := n
+		if n2 < 32 {
+			n2 = 32
+		}
+		b := bits.len(uint(n2 - 1))
+		v := poolFreeValueSlice[b-5].get()
+		if v == nil {
+			s = make([]*Value, 1<<b)
+		} else {
+			sp := v.(*[]*Value)
+			s = *sp
+			*sp = nil
+			self.hdrValueSlice = append(self.hdrValueSlice, sp)
+		}
+		s = s[:n]
+		return s
+	}
+
+	mut fn freeValueSlice(s []*Value) {
+		clear(s)
+		b := bits.len(uint(cap(s)) - 1)
+		var sp *[]*Value
+		if len(self.hdrValueSlice) == 0 {
+			sp = &[]*Value(nil)
+		} else {
+			sp = self.hdrValueSlice[len(self.hdrValueSlice)-1]
+			self.hdrValueSlice[len(self.hdrValueSlice)-1] = nil
+			self.hdrValueSlice = self.hdrValueSlice[:len(self.hdrValueSlice)-1]
+		}
+		*sp = s
+		poolFreeValueSlice[b-5].put(sp)
+	}
+
+	mut fn allocLimitSlice(n int) []Limit {
+		var s []Limit
+		n2 := n
+		if n2 < 8 {
+			n2 = 8
+		}
+		b := bits.len(uint(n2 - 1))
+		v := poolFreeLimitSlice[b-3].get()
+		if v == nil {
+			s = make([]Limit, 1<<b)
+		} else {
+			sp := v.(*[]Limit)
+			s = *sp
+			*sp = nil
+			self.hdrLimitSlice = append(self.hdrLimitSlice, sp)
+		}
+		s = s[:n]
+		return s
+	}
+
+	mut fn freeLimitSlice(s []Limit) {
+		clear(s)
+		b := bits.len(uint(cap(s)) - 1)
+		var sp *[]Limit
+		if len(self.hdrLimitSlice) == 0 {
+			sp = &[]Limit(nil)
+		} else {
+			sp = self.hdrLimitSlice[len(self.hdrLimitSlice)-1]
+			self.hdrLimitSlice[len(self.hdrLimitSlice)-1] = nil
+			self.hdrLimitSlice = self.hdrLimitSlice[:len(self.hdrLimitSlice)-1]
+		}
+		*sp = s
+		poolFreeLimitSlice[b-3].put(sp)
+	}
+
+	mut fn allocSparseSet(n int) *SparseSet {
+		var s *SparseSet
+		n2 := n
+		if n2 < 32 {
+			n2 = 32
+		}
+		b := bits.len(uint(n2 - 1))
+		v := poolFreeSparseSet[b-5].get()
+		if v == nil {
+			s = newSparseSet(1 << b)
+		} else {
+			s = v.(*SparseSet)
+		}
+		return s
+	}
+
+	mut fn freeSparseSet(s *SparseSet) {
+		s.clear()
+		b := bits.len(uint(s.cap()) - 1)
+		poolFreeSparseSet[b-5].put(s)
+	}
+
+	mut fn allocSparseMap(n int) *SparseMap {
+		var s *SparseMap
+		n2 := n
+		if n2 < 32 {
+			n2 = 32
+		}
+		b := bits.len(uint(n2 - 1))
+		v := poolFreeSparseMap[b-5].get()
+		if v == nil {
+			s = newSparseMap(1 << b)
+		} else {
+			s = v.(*SparseMap)
+		}
+		return s
+	}
+
+	mut fn freeSparseMap(s *SparseMap) {
+		s.clear()
+		b := bits.len(uint(s.cap()) - 1)
+		poolFreeSparseMap[b-5].put(s)
+	}
+
+	mut fn allocSparseMapPos(n int) *SparseMapPos {
+		var s *SparseMapPos
+		n2 := n
+		if n2 < 32 {
+			n2 = 32
+		}
+		b := bits.len(uint(n2 - 1))
+		v := poolFreeSparseMapPos[b-5].get()
+		if v == nil {
+			s = newSparseMapPos(1 << b)
+		} else {
+			s = v.(*SparseMapPos)
+		}
+		return s
+	}
+
+	mut fn freeSparseMapPos(s *SparseMapPos) {
+		s.clear()
+		b := bits.len(uint(s.cap()) - 1)
+		poolFreeSparseMapPos[b-5].put(s)
+	}
+
+	mut fn allocBlockSlice(n int) []*Block {
+		var base *Value
+		var derived *Block
+		if unsafe.Sizeof(base)%unsafe.Sizeof(derived) != 0 {
+			panic("bad")
+		}
+		scale := unsafe.Sizeof(base) / unsafe.Sizeof(derived)
+		b := self.allocValueSlice(int((sys.Uintptr(n) + scale - 1) / scale))
+		s := unsafeheader.Slice(
+			data: unsafe.Pointer(&b[0]),
+			len:  n,
+			cap:  cap(b) * int(scale),
+		)
+		return *(*[]*Block)(unsafe.Pointer(&s))
+	}
+
+	mut fn freeBlockSlice(s []*Block) {
+		var base *Value
+		var derived *Block
+		scale := unsafe.Sizeof(base) / unsafe.Sizeof(derived)
+		b := unsafeheader.Slice(
+			data: unsafe.Pointer(&s[0]),
+			len:  int((sys.Uintptr(len(s)) + scale - 1) / scale),
+			cap:  int((sys.Uintptr(cap(s)) + scale - 1) / scale),
+		)
+		self.freeValueSlice(*(*[]*Value)(unsafe.Pointer(&b)))
+	}
+
+	mut fn allocInt64(n int) []i64 {
+		var base Limit
+		var derived i64
+		if unsafe.Sizeof(base)%unsafe.Sizeof(derived) != 0 {
+			panic("bad")
+		}
+		scale := unsafe.Sizeof(base) / unsafe.Sizeof(derived)
+		b := self.allocLimitSlice(int((sys.Uintptr(n) + scale - 1) / scale))
+		s := unsafeheader.Slice(
+			data: unsafe.Pointer(&b[0]),
+			len:  n,
+			cap:  cap(b) * int(scale),
+		)
+		return *(*[]i64)(unsafe.Pointer(&s))
+	}
+
+	mut fn freeInt64(s []i64) {
+		var base Limit
+		var derived i64
+		scale := unsafe.Sizeof(base) / unsafe.Sizeof(derived)
+		b := unsafeheader.Slice(
+			data: unsafe.Pointer(&s[0]),
+			len:  int((sys.Uintptr(len(s)) + scale - 1) / scale),
+			cap:  int((sys.Uintptr(cap(s)) + scale - 1) / scale),
+		)
+		self.freeLimitSlice(*(*[]Limit)(unsafe.Pointer(&b)))
+	}
+
+	mut fn allocIntSlice(n int) []int {
+		var base Limit
+		var derived int
+		if unsafe.Sizeof(base)%unsafe.Sizeof(derived) != 0 {
+			panic("bad")
+		}
+		scale := unsafe.Sizeof(base) / unsafe.Sizeof(derived)
+		b := self.allocLimitSlice(int((sys.Uintptr(n) + scale - 1) / scale))
+		s := unsafeheader.Slice(
+			data: unsafe.Pointer(&b[0]),
+			len:  n,
+			cap:  cap(b) * int(scale),
+		)
+		return *(*[]int)(unsafe.Pointer(&s))
+	}
+
+	mut fn freeIntSlice(s []int) {
+		var base Limit
+		var derived int
+		scale := unsafe.Sizeof(base) / unsafe.Sizeof(derived)
+		b := unsafeheader.Slice(
+			data: unsafe.Pointer(&s[0]),
+			len:  int((sys.Uintptr(len(s)) + scale - 1) / scale),
+			cap:  int((sys.Uintptr(cap(s)) + scale - 1) / scale),
+		)
+		self.freeLimitSlice(*(*[]Limit)(unsafe.Pointer(&b)))
+	}
+
+	mut fn allocInt32Slice(n int) []i32 {
+		var base Limit
+		var derived i32
+		if unsafe.Sizeof(base)%unsafe.Sizeof(derived) != 0 {
+			panic("bad")
+		}
+		scale := unsafe.Sizeof(base) / unsafe.Sizeof(derived)
+		b := self.allocLimitSlice(int((sys.Uintptr(n) + scale - 1) / scale))
+		s := unsafeheader.Slice(
+			data: unsafe.Pointer(&b[0]),
+			len:  n,
+			cap:  cap(b) * int(scale),
+		)
+		return *(*[]i32)(unsafe.Pointer(&s))
+	}
+
+	mut fn freeInt32Slice(s []i32) {
+		var base Limit
+		var derived i32
+		scale := unsafe.Sizeof(base) / unsafe.Sizeof(derived)
+		b := unsafeheader.Slice(
+			data: unsafe.Pointer(&s[0]),
+			len:  int((sys.Uintptr(len(s)) + scale - 1) / scale),
+			cap:  int((sys.Uintptr(cap(s)) + scale - 1) / scale),
+		)
+		self.freeLimitSlice(*(*[]Limit)(unsafe.Pointer(&b)))
+	}
+
+	mut fn allocInt8Slice(n int) []i8 {
+		var base Limit
+		var derived i8
+		if unsafe.Sizeof(base)%unsafe.Sizeof(derived) != 0 {
+			panic("bad")
+		}
+		scale := unsafe.Sizeof(base) / unsafe.Sizeof(derived)
+		b := self.allocLimitSlice(int((sys.Uintptr(n) + scale - 1) / scale))
+		s := unsafeheader.Slice(
+			data: unsafe.Pointer(&b[0]),
+			len:  n,
+			cap:  cap(b) * int(scale),
+		)
+		return *(*[]i8)(unsafe.Pointer(&s))
+	}
+
+	mut fn freeInt8Slice(s []i8) {
+		var base Limit
+		var derived i8
+		scale := unsafe.Sizeof(base) / unsafe.Sizeof(derived)
+		b := unsafeheader.Slice(
+			data: unsafe.Pointer(&s[0]),
+			len:  int((sys.Uintptr(len(s)) + scale - 1) / scale),
+			cap:  int((sys.Uintptr(cap(s)) + scale - 1) / scale),
+		)
+		self.freeLimitSlice(*(*[]Limit)(unsafe.Pointer(&b)))
+	}
+
+	mut fn allocBoolSlice(n int) []bool {
+		var base Limit
+		var derived bool
+		if unsafe.Sizeof(base)%unsafe.Sizeof(derived) != 0 {
+			panic("bad")
+		}
+		scale := unsafe.Sizeof(base) / unsafe.Sizeof(derived)
+		b := self.allocLimitSlice(int((sys.Uintptr(n) + scale - 1) / scale))
+		s := unsafeheader.Slice(
+			data: unsafe.Pointer(&b[0]),
+			len:  n,
+			cap:  cap(b) * int(scale),
+		)
+		return *(*[]bool)(unsafe.Pointer(&s))
+	}
+
+	mut fn freeBoolSlice(s []bool) {
+		var base Limit
+		var derived bool
+		scale := unsafe.Sizeof(base) / unsafe.Sizeof(derived)
+		b := unsafeheader.Slice(
+			data: unsafe.Pointer(&s[0]),
+			len:  int((sys.Uintptr(len(s)) + scale - 1) / scale),
+			cap:  int((sys.Uintptr(cap(s)) + scale - 1) / scale),
+		)
+		self.freeLimitSlice(*(*[]Limit)(unsafe.Pointer(&b)))
+	}
+
+	mut fn allocIDSlice(n int) []ID {
+		var base Limit
+		var derived ID
+		if unsafe.Sizeof(base)%unsafe.Sizeof(derived) != 0 {
+			panic("bad")
+		}
+		scale := unsafe.Sizeof(base) / unsafe.Sizeof(derived)
+		b := self.allocLimitSlice(int((sys.Uintptr(n) + scale - 1) / scale))
+		s := unsafeheader.Slice(
+			data: unsafe.Pointer(&b[0]),
+			len:  n,
+			cap:  cap(b) * int(scale),
+		)
+		return *(*[]ID)(unsafe.Pointer(&s))
+	}
+
+	mut fn freeIDSlice(s []ID) {
+		var base Limit
+		var derived ID
+		scale := unsafe.Sizeof(base) / unsafe.Sizeof(derived)
+		b := unsafeheader.Slice(
+			data: unsafe.Pointer(&s[0]),
+			len:  int((sys.Uintptr(len(s)) + scale - 1) / scale),
+			cap:  int((sys.Uintptr(cap(s)) + scale - 1) / scale),
+		)
+		self.freeLimitSlice(*(*[]Limit)(unsafe.Pointer(&b)))
+	}
+
+	mut fn allocUintSlice(n int) []uint {
+		var base Limit
+		var derived uint
+		if unsafe.Sizeof(base)%unsafe.Sizeof(derived) != 0 {
+			panic("bad")
+		}
+		scale := unsafe.Sizeof(base) / unsafe.Sizeof(derived)
+		b := self.allocLimitSlice(int((sys.Uintptr(n) + scale - 1) / scale))
+		s := unsafeheader.Slice(
+			data: unsafe.Pointer(&b[0]),
+			len:  n,
+			cap:  cap(b) * int(scale),
+		)
+		return *(*[]uint)(unsafe.Pointer(&s))
+	}
+
+	mut fn freeUintSlice(s []uint) {
+		var base Limit
+		var derived uint
+		scale := unsafe.Sizeof(base) / unsafe.Sizeof(derived)
+		b := unsafeheader.Slice(
+			data: unsafe.Pointer(&s[0]),
+			len:  int((sys.Uintptr(len(s)) + scale - 1) / scale),
+			cap:  int((sys.Uintptr(cap(s)) + scale - 1) / scale),
+		)
+		self.freeLimitSlice(*(*[]Limit)(unsafe.Pointer(&b)))
+	}
+
+	mut fn allocKnownBitsEntriesSlice(n int) []KnownBitsEntry {
+		var base Limit
+		var derived KnownBitsEntry
+		if unsafe.Sizeof(base)%unsafe.Sizeof(derived) != 0 {
+			panic("bad")
+		}
+		scale := unsafe.Sizeof(base) / unsafe.Sizeof(derived)
+		b := self.allocLimitSlice(int((sys.Uintptr(n) + scale - 1) / scale))
+		s := unsafeheader.Slice(
+			data: unsafe.Pointer(&b[0]),
+			len:  n,
+			cap:  cap(b) * int(scale),
+		)
+		return *(*[]KnownBitsEntry)(unsafe.Pointer(&s))
+	}
+
+	mut fn freeKnownBitsEntriesSlice(s []KnownBitsEntry) {
+		var base Limit
+		var derived KnownBitsEntry
+		scale := unsafe.Sizeof(base) / unsafe.Sizeof(derived)
+		b := unsafeheader.Slice(
+			data: unsafe.Pointer(&s[0]),
+			len:  int((sys.Uintptr(len(s)) + scale - 1) / scale),
+			cap:  int((sys.Uintptr(cap(s)) + scale - 1) / scale),
+		)
+		self.freeLimitSlice(*(*[]Limit)(unsafe.Pointer(&b)))
+	}
+
+	pub mut fn reset() {
+		nv := sort.search(len(self.values), fn(i int) bool { return self.values[i].ID == 0 })
+		clear(self.values[:nv])
+		nb := sort.search(len(self.blocks), fn(i int) bool { return self.blocks[i].ID == 0 })
+		clear(self.blocks[:nb])
+		nl := sort.search(len(self.locs), fn(i int) bool { return self.locs[i] == nil })
+		clear(self.locs[:nl])
+
+		// regalloc sets the length of c.regallocValues to whatever it may use,
+		// so clear according to length.
+		clear(self.regallocValues)
+	}
+
+	mut fn allocBitset(n int) Bitset {
+		return Bitset(self.allocUintSlice(computeBitsetSize(n)))
+	}
+
+	mut fn freeBitset(bs Bitset) {
+		self.freeUintSlice([]uint(bs))
+	}
+}
+

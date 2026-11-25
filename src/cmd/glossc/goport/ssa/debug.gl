@@ -1,0 +1,1905 @@
+// Copyright 2017 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssa
+
+import (
+	"cmd/glossc/goport/abi"
+	"cmd/glossc/goport/abt"
+	"cmd/glossc/goport/ir"
+	"cmd/glossc/goport/types"
+	"cmd/glossc/goport/internal/dwarf"
+	"cmd/glossc/goport/internal/obj"
+	"cmd/glossc/goport/internal/src"
+	"cmp"
+	"fmt"
+	"internal/buildcfg"
+	"math/bits"
+	"slices"
+	"strings"
+)
+
+pub type SlotID i32
+pub type VarID i32
+
+// A FuncDebug contains all the debug information for the variables in a
+// function. Variables are identified by their LocalSlot, which may be
+// the result of decomposing a larger variable.
+pub struct FuncDebug {
+	// Slots is all the slots used in the debug info, indexed by their SlotID.
+	pub slots []LocalSlot
+	// The user variables, indexed by VarID.
+	pub vars []*ir.Name
+	// The slots that make up each variable, indexed by VarID.
+	pub varSlots [][]SlotID
+	// The location list data, indexed by VarID. Must be processed by PutLocationList.
+	pub locationLists [][]LocListEntry
+	// Register-resident output parameters for the function. This is filled in at
+	// SSA generation time.
+	pub regOutputParams []*ir.Name
+	// Variable declarations that were removed during optimization
+	pub optDcl []*ir.Name
+	// The ssa.Func.EntryID value, used to build location lists for
+	// return values promoted to heap in later DWARF generation.
+	pub entryID ID
+
+	// Filled in by the user. Translates Block and Value ID to PC.
+	//
+	// NOTE: block is only used if value is BlockStart.ID or BlockEnd.ID.
+	// Otherwise, it is ignored.
+	pub getPC fn(block, value ID) i64
+
+	// PutLocationList adds entries (a location list in structured form)
+	// to listSym, encoding it in the appropriate DWARF format.
+	pub mut fn putLocationList(entries []LocListEntry, ctxt *obj.Link, listSym, startPC *obj.LSym) {
+		if buildcfg.experiment.dwarf5 {
+			self.putLocationListDwarf5(entries, ctxt, listSym, startPC)
+		} else {
+			self.putLocationListDwarf4(entries, ctxt, listSym, startPC)
+		}
+	}
+
+	// PutLocationListDwarf5 adds entries (a location list in structured form)
+	// to listSym in DWARF 5 format.
+	pub mut fn putLocationListDwarf5(entries []LocListEntry, ctxt *obj.Link, listSym, startPC *obj.LSym) {
+		getPC := self.getPC
+
+		// base address entry
+		listSym.writeInt(ctxt, listSym.size, 1, dwarf.dw_LLE_base_addressx)
+		listSym.writeDwTxtAddrx(ctxt, listSym.size, startPC, ctxt.dwTextCount*2)
+
+		var stbuf, enbuf [10]byte
+		for _, entry := range entries {
+			begin := getPC(entry.startBlock, entry.startValue)
+			end := getPC(entry.endBlock, entry.endValue)
+
+			// Write LLE_offset_pair tag followed by payload (ULEB for start
+			// and then end).
+			listSym.writeInt(ctxt, listSym.size, 1, dwarf.dw_LLE_offset_pair)
+			stb := stbuf[:0]
+			enb := enbuf[:0]
+			stb = dwarf.appendUleb128(stb, u64(begin))
+			enb = dwarf.appendUleb128(enb, u64(end))
+			listSym.writeBytes(ctxt, listSym.size, stb)
+			listSym.writeBytes(ctxt, listSym.size, enb)
+
+			// DWARF5 uses ULEB128-encoded length for the location expression.
+			stb = stbuf[:0]
+			stb = dwarf.appendUleb128(stb, u64(len(entry.expr)))
+			listSym.writeBytes(ctxt, listSym.size, stb)
+			listSym.writeBytes(ctxt, listSym.size, entry.expr)
+		}
+
+		// Terminator
+		listSym.writeInt(ctxt, listSym.size, 1, dwarf.dw_LLE_end_of_list)
+	}
+
+	// PutLocationListDwarf4 adds entries (a location list in structured form)
+	// to listSym in DWARF 4 format.
+	pub mut fn putLocationListDwarf4(entries []LocListEntry, ctxt *obj.Link, listSym, startPC *obj.LSym) {
+		getPC := self.getPC
+
+		if ctxt.useBASEntries {
+			listSym.writeInt(ctxt, listSym.size, ctxt.arch.arch.ptrSize, ^0)
+			listSym.writeAddr(ctxt, listSym.size, ctxt.arch.arch.ptrSize, startPC, 0)
+		}
+
+		for _, entry := range entries {
+			begin := getPC(entry.startBlock, entry.startValue)
+			end := getPC(entry.endBlock, entry.endValue)
+
+			// Horrible hack. If a range contains only zero-width
+			// instructions, e.g. an Arg, and it's at the beginning of the
+			// function, this would be indistinguishable from an
+			// end entry. Fudge it.
+			if begin == 0 && end == 0 {
+				end = 1
+			}
+
+			if ctxt.useBASEntries {
+				listSym.writeInt(ctxt, listSym.size, ctxt.arch.arch.ptrSize, begin)
+				listSym.writeInt(ctxt, listSym.size, ctxt.arch.arch.ptrSize, end)
+			} else {
+				listSym.writeCURelativeAddr(ctxt, listSym.size, startPC, begin)
+				listSym.writeCURelativeAddr(ctxt, listSym.size, startPC, end)
+			}
+
+			// Write 2-byte length prefix followed by the location expression.
+			listSym.writeInt(ctxt, listSym.size, 2, i64(len(entry.expr)))
+			listSym.writeBytes(ctxt, listSym.size, entry.expr)
+		}
+
+		// End entry.
+		listSym.writeInt(ctxt, listSym.size, ctxt.arch.arch.ptrSize, 0)
+		listSym.writeInt(ctxt, listSym.size, ctxt.arch.arch.ptrSize, 0)
+	}
+}
+
+// LocListEntry represents a single entry in a location list.
+// StartBlock/StartValue and EndBlock/EndValue are SSA coordinates
+// that get resolved to PCs during final encoding.
+pub struct LocListEntry {
+	pub startBlock, startValue ID
+	pub endBlock, endValue     ID
+	pub expr                   []byte // DWARF location expression (DW_OP_*)
+}
+
+pub struct BlockDebug {
+	// State at the start and end of the block. These are initialized,
+	// and updated from new information that flows on back edges.
+	startState, endState abt.T
+	// Use these to avoid excess work in the merge. If none of the
+	// predecessors has changed since the last check, the old answer is
+	// still good.
+	lastCheckedTime, lastChangedTime i32
+	// Whether the block had any changes to user variables at all.
+	relevant bool
+	// false until the block has been processed at least once. This
+	// affects how the merge is done; the goal is to maximize sharing
+	// and avoid allocation.
+	everProcessed bool
+}
+
+// A liveSlot is a slot that's live in loc at entry/exit of a block.
+struct LiveSlot {
+	pub varLoc VarLoc
+
+	fn absent() bool { return self.varLoc.absent() }
+
+	fn intersect(a0 VarLoc) VarLoc { return self.varLoc.intersect(a0) }
+
+	fn onStack() bool { return self.varLoc.stackOffset.onStack() }
+
+	fn stackOffsetValue() i32 { return self.varLoc.stackOffset.stackOffsetValue() }
+
+	pub mut fn string() string {
+		return fmt.sprintf("0x%x.%d.%d", self.varLoc.registers, self.varLoc.stackOffset.stackOffsetValue(), i32(self.varLoc.stackOffset)&1)
+	}
+}
+
+// StackOffset encodes whether a value is on the stack and if so, where.
+// It is a 31-bit integer followed by a presence flag at the low-order
+// bit.
+pub type StackOffset i32 {
+	fn onStack() bool {
+		return self != 0
+	}
+
+	fn stackOffsetValue() i32 {
+		return i32(self) >> 1
+	}
+}
+
+// stateAtPC is the current state of all variables at some point.
+struct StateAtPC {
+	// The location of each known slot, indexed by SlotID.
+	slots []VarLoc
+	// The slots present in each register, indexed by register number.
+	registers [][]SlotID
+
+	// reset fills state with the live variables from live.
+	mut fn reset(live abt.T) {
+		live_ := live
+		slots, registers := self.slots, self.registers
+		clear(slots)
+		for i := range registers {
+			registers[i] = registers[i][:0]
+		}
+		for it := live_.iterator(); !it.done(); {
+			k, d := it.next()
+			live := d.(*LiveSlot)
+			slots[k] = live.varLoc
+			if live.varLoc.registers == 0 {
+				continue
+			}
+
+			mask := u64(live.varLoc.registers)
+			for {
+				if mask == 0 {
+					break
+				}
+				reg := u8(bits.trailingZeros64(mask))
+				mask &^= 1 << reg
+
+				registers[reg] = append(registers[reg], SlotID(k))
+			}
+		}
+		self.slots, self.registers = slots, registers
+	}
+}
+
+// A VarLoc describes the storage for part of a user variable.
+pub struct VarLoc {
+	// The registers this variable is available in. There can be more than
+	// one in various situations, e.g. it's being moved between registers.
+	pub registers RegisterSet
+
+	pub stackOffset StackOffset
+
+	fn onStack() bool { return self.stackOffset.onStack() }
+
+	fn stackOffsetValue() i32 { return self.stackOffset.stackOffsetValue() }
+
+	fn absent() bool {
+		return self.registers == 0 && !self.stackOffset.onStack()
+	}
+
+	fn intersect(other VarLoc) VarLoc {
+		loc_ := self
+		if !loc_.stackOffset.onStack() || !other.stackOffset.onStack() || loc_.stackOffset != other.stackOffset {
+			loc_.stackOffset = 0
+		}
+		loc_.registers &= other.registers
+		return loc_
+	}
+}
+
+pub var blockStart = &Value(
+	ID:  -10000,
+	op:  opInvalid,
+	aux: stringToAux("BlockStart"),
+)
+
+pub var blockEnd = &Value(
+	ID:  -20000,
+	op:  opInvalid,
+	aux: stringToAux("BlockEnd"),
+)
+
+pub var funcEnd = &Value(
+	ID:  -30000,
+	op:  opInvalid,
+	aux: stringToAux("FuncEnd"),
+)
+
+// RegisterSet is a bitmap of registers, indexed by Register.num.
+pub type RegisterSet u64
+
+struct DebugState {
+	// See FuncDebug.
+	slots    []LocalSlot
+	vars     []*ir.Name
+	varSlots [][]SlotID
+	lists    [][]LocListEntry
+
+	// The user variable that each slot rolls up to, indexed by SlotID.
+	slotVars []VarID
+
+	f             *Func
+	loggingLevel  int
+	convergeCount int // testing; iterate over block debug state this many times
+	registers     []Register
+	stackOffset   fn(LocalSlot) i32
+	ctxt          *obj.Link
+
+	// The names (slots) associated with each value, indexed by Value ID.
+	valueNames [][]SlotID
+
+	// The current state of whatever analysis is running.
+	currentState StateAtPC
+	changedVars  *SparseSet
+	changedSlots *SparseSet
+
+	// The pending location list entry for each user variable, indexed by VarID.
+	pendingEntries []PendingEntry
+
+	varParts        map<*ir.Name, []SlotID>
+	blockDebug      []BlockDebug
+	pendingSlotLocs []VarLoc
+
+	pub mut fn locString(loc VarLoc) string {
+		if loc.absent() {
+			return "<nil>"
+		}
+
+		var storage []string
+		if loc.stackOffset.onStack() {
+			storage = append(storage, fmt.sprintf("@%+d", loc.stackOffset.stackOffsetValue()))
+		}
+
+		mask := u64(loc.registers)
+		for {
+			if mask == 0 {
+				break
+			}
+			reg := u8(bits.trailingZeros64(mask))
+			mask &^= 1 << reg
+
+			storage = append(storage, self.registers[reg].string())
+		}
+		return strings.join(storage, ",")
+	}
+
+	// logf prints debug-specific logging to stdout (always stdout) if the
+	// current function is tagged by GOSSAFUNC (for ssa output directed
+	// either to stdout or html).
+	mut fn logf(msg string, args ...any) {
+		if self.f.printOrHtmlSSA {
+			fmt.printf(msg, args...)
+		}
+	}
+
+	mut fn initializeCache(f *Func, numVars, numSlots int) {
+		// One blockDebug per block. Initialized in allocBlock.
+		if cap(self.blockDebug) < f.numBlocks() {
+			self.blockDebug = make([]BlockDebug, f.numBlocks())
+		} else {
+			clear(self.blockDebug[:f.numBlocks()])
+		}
+
+		// A list of slots per Value. Reuse the previous child slices.
+		if cap(self.valueNames) < f.numValues() {
+			old := self.valueNames
+			self.valueNames = make([][]SlotID, f.numValues())
+			copy(self.valueNames, old)
+		}
+		vn := self.valueNames[:f.numValues()]
+		for i := range vn {
+			vn[i] = vn[i][:0]
+		}
+
+		// Slot and register contents for currentState. Cleared by reset().
+		if cap(self.currentState.slots) < numSlots {
+			self.currentState.slots = make([]VarLoc, numSlots)
+		} else {
+			self.currentState.slots = self.currentState.slots[:numSlots]
+		}
+		if cap(self.currentState.registers) < len(self.registers) {
+			self.currentState.registers = make([][]SlotID, len(self.registers))
+		} else {
+			self.currentState.registers = self.currentState.registers[:len(self.registers)]
+		}
+
+		// A relatively small slice, but used many times as the return from processValue.
+		self.changedVars = newSparseSet(numVars)
+		self.changedSlots = newSparseSet(numSlots)
+
+		// A pending entry per user variable, with space to track each of its pieces.
+		numPieces := 0
+		for i := range self.varSlots {
+			numPieces += len(self.varSlots[i])
+		}
+		if cap(self.pendingSlotLocs) < numPieces {
+			self.pendingSlotLocs = make([]VarLoc, numPieces)
+		} else {
+			clear(self.pendingSlotLocs[:numPieces])
+		}
+		if cap(self.pendingEntries) < numVars {
+			self.pendingEntries = make([]PendingEntry, numVars)
+		}
+		pe := self.pendingEntries[:numVars]
+		freePieceIdx := 0
+		for varID, slots := range self.varSlots {
+			pe[varID] = PendingEntry(
+				pieces: self.pendingSlotLocs[freePieceIdx : freePieceIdx+len(slots)],
+			)
+			freePieceIdx += len(slots)
+		}
+		self.pendingEntries = pe
+
+		if cap(self.lists) < numVars {
+			self.lists = make([][]LocListEntry, numVars)
+		} else {
+			self.lists = self.lists[:numVars]
+			clear(self.lists)
+		}
+	}
+
+	mut fn allocBlock(b *Block) *BlockDebug {
+		return &self.blockDebug[b.ID]
+	}
+
+	mut fn blockEndStateString(b *BlockDebug) string {
+		endState := StateAtPC(slots: make([]VarLoc, len(self.slots)), registers: make([][]SlotID, len(self.registers)))
+		endState.reset(b.endState)
+		return self.stateString(endState)
+	}
+
+	mut fn stateString(state StateAtPC) string {
+		var strs []string
+		for slotID, loc := range state.slots {
+			if !loc.absent() {
+				strs = append(strs, fmt.sprintf("\t%v = %v\n", self.slots[slotID], self.locString(loc)))
+			}
+		}
+
+		strs = append(strs, "\n")
+		for reg, slots := range state.registers {
+			if len(slots) != 0 {
+				var slotStrs []string
+				for _, slot := range slots {
+					slotStrs = append(slotStrs, self.slots[slot].string())
+				}
+				strs = append(strs, fmt.sprintf("\t%v = %v\n", &self.registers[reg], slotStrs))
+			}
+		}
+
+		if len(strs) == 1 {
+			return "(no vars)\n"
+		}
+		return strings.join(strs, "")
+	}
+
+	// liveness walks the function in control flow order, calculating the start
+	// and end state of each block.
+	mut fn liveness() []*BlockDebug {
+		blockLocs := make([]*BlockDebug, self.f.numBlocks())
+		counterTime := i32(1)
+
+		// Reverse postorder: visit a block after as many as possible of its
+		// predecessors have been visited.
+		po := self.f.postorder()
+		converged := false
+
+		// The iteration rule is that by default, run until converged, but
+		// if a particular iteration count is specified, run that many
+		// iterations, no more, no less.  A count is specified as the
+		// thousands digit of the location lists debug flag,
+		// e.g. -d=locationlists=4000
+		keepGoing := fn(k int) bool {
+			if self.convergeCount == 0 {
+				return !converged
+			}
+			return k < self.convergeCount
+		}
+		for k := 0; keepGoing(k); k++ {
+			if self.loggingLevel > 0 {
+				self.logf("Liveness pass %d\n", k)
+			}
+			converged = true
+			for i := len(po) - 1; i >= 0; i-- {
+				b := po[i]
+				locs := blockLocs[b.ID]
+				if locs == nil {
+					locs = self.allocBlock(b)
+					blockLocs[b.ID] = locs
+				}
+
+				// Build the starting state for the block from the final
+				// state of its predecessors.
+				startState, blockChanged := self.mergePredecessors(b, blockLocs, nil, false)
+				locs.lastCheckedTime = counterTime
+				counterTime++
+				if self.loggingLevel > 1 {
+					self.logf("Processing %v, block changed %v, initial state:\n%v", b, blockChanged, self.stateString(self.currentState))
+				}
+
+				if blockChanged {
+					// If the start did not change, then the old endState is good
+					converged = false
+					changed := false
+					self.changedSlots.clear()
+
+					// Update locs/registers with the effects of each Value.
+					for _, v := range b.values {
+						slots := self.valueNames[v.ID]
+
+						// Loads and stores inherit the names of their sources.
+						var source *Value
+						switch v.op {
+						case opStoreReg:
+							source = v.args[0]
+						case opLoadReg:
+							switch a := v.args[0]; a.op {
+							case opArg, opPhi:
+								source = a
+							case opStoreReg:
+								source = a.args[0]
+							default:
+								if self.loggingLevel > 1 {
+									self.logf("at %v: load with unexpected source op: %v (%v)\n", v, a.op, a)
+								}
+							}
+						}
+						// Update valueNames with the source so that later steps
+						// don't need special handling.
+						if source != nil && k == 0 {
+							// limit to k == 0 otherwise there are duplicates.
+							slots = append(slots, self.valueNames[source.ID]...)
+							self.valueNames[v.ID] = slots
+						}
+
+						reg, _ := self.f.getHome(v.ID).(*Register)
+						c := self.processValue(v, slots, reg)
+						changed = changed || c
+					}
+
+					if self.loggingLevel > 1 {
+						self.logf("Block %v done, locs:\n%v", b, self.stateString(self.currentState))
+					}
+
+					locs.relevant = locs.relevant || changed
+					if !changed {
+						locs.endState = startState
+					} else {
+						for _, id := range self.changedSlots.contents() {
+							slotID := SlotID(id)
+							slotLoc := self.currentState.slots[slotID]
+							if slotLoc.absent() {
+								startState.delete(i32(slotID))
+								continue
+							}
+							old := startState.find(i32(slotID)) // do NOT replace existing values
+							if oldLS, ok := old.(*LiveSlot); !ok || oldLS.varLoc != slotLoc {
+								startState.insert(i32(slotID),
+									&LiveSlot(varLoc: slotLoc))
+							}
+						}
+						locs.endState = startState
+					}
+					locs.lastChangedTime = counterTime
+				}
+				counterTime++
+			}
+		}
+		return blockLocs
+	}
+
+	// mergePredecessors takes the end state of each of b's predecessors and
+	// intersects them to form the starting state for b. It puts that state
+	// in blockLocs[b.ID].startState, and fills state.currentState with it.
+	// It returns the start state and whether this is changed from the
+	// previously approximated value of startState for this block.  After
+	// the first call, subsequent calls can only shrink startState.
+	//
+	// Passing forLocationLists=true enables additional side-effects that
+	// are necessary for building location lists but superfluous while still
+	// iterating to an answer.
+	//
+	// If previousBlock is non-nil, it registers changes vs. that block's
+	// end state in state.changedVars. Note that previousBlock will often
+	// not be a predecessor.
+	//
+	// Note that mergePredecessors behaves slightly differently between
+	// first and subsequent calls for a block.  For the first call, the
+	// starting state is approximated by taking the state from the
+	// predecessor whose state is smallest, and removing any elements not
+	// in all the other predecessors; this makes the smallest number of
+	// changes and shares the most state.  On subsequent calls the old
+	// value of startState is adjusted with new information; this is judged
+	// to do the least amount of extra work.
+	//
+	// To improve performance, each block's state information is marked with
+	// lastChanged and lastChecked "times" so unchanged predecessors can be
+	// skipped on after-the-first iterations.  Doing this allows extra
+	// iterations by the caller to be almost free.
+	//
+	// It is important to know that the set representation used for
+	// startState, endState, and merges can share data for two sets where
+	// one is a small delta from the other.  Doing this does require a
+	// little care in how sets are updated, both in mergePredecessors, and
+	// using its result.
+	mut fn mergePredecessors(b *Block, blockLocs []*BlockDebug, previousBlock *Block, forLocationLists bool) (abt.T, bool) {
+		// Filter out back branches.
+		var predsBuf [10]*Block
+
+		preds := predsBuf[:0]
+		locs := blockLocs[b.ID]
+
+		blockChanged := !locs.everProcessed // the first time it always changes.
+		updating := locs.everProcessed
+
+		// For the first merge, exclude predecessors that have not been seen yet.
+		// I.e., backedges.
+		for _, pred := range b.preds {
+			if bl := blockLocs[pred.b.ID]; bl != nil && bl.everProcessed {
+				// crucially, a self-edge has bl != nil, but bl.everProcessed is false the first time.
+				preds = append(preds, pred.b)
+			}
+		}
+
+		locs.everProcessed = true
+
+		if self.loggingLevel > 1 {
+			// The logf below would cause preds to be heap-allocated if
+			// it were passed directly.
+			preds2 := make([]*Block, len(preds))
+			copy(preds2, preds)
+			self.logf("Merging %v into %v (changed=%d, checked=%d)\n", preds2, b, locs.lastChangedTime, locs.lastCheckedTime)
+		}
+
+		self.changedVars.clear()
+
+		markChangedVars := fn(slots, merged abt.T) {
+		slots_ := slots
+		merged_ := merged
+			if !forLocationLists {
+				return
+			}
+			// Fill changedVars with those that differ between the previous
+			// block (in the emit order, not necessarily a flow predecessor)
+			// and the start state for this block.
+			for it := slots_.iterator(); !it.done(); {
+				k, v := it.next()
+				m := merged_.find(k)
+				if m == nil || v.(*LiveSlot).varLoc != m.(*LiveSlot).varLoc {
+					self.changedVars.add(ID(self.slotVars[k]))
+				}
+			}
+		}
+
+		reset := fn(ourStartState abt.T) {
+			if !(forLocationLists || blockChanged) {
+				// there is no change and this is not for location lists, do
+				// not bother to reset currentState because it will not be
+				// examined.
+				return
+			}
+			self.currentState.reset(ourStartState)
+		}
+
+		// Zero predecessors
+		if len(preds) == 0 {
+			if previousBlock != nil {
+				self.f.fatalf("Function %v, block %s with no predecessors is not first block, has previous %s", self.f, b.string(), previousBlock.string())
+			}
+			// startState is empty
+			reset(abt.T())
+			return abt.T(), blockChanged
+		}
+
+		// One predecessor
+		l0 := blockLocs[preds[0].ID]
+		p0 := l0.endState
+		if len(preds) == 1 {
+			if previousBlock != nil && preds[0].ID != previousBlock.ID {
+				// Change from previous block is its endState minus the predecessor's endState
+				markChangedVars(blockLocs[previousBlock.ID].endState, p0)
+			}
+			locs.startState = p0
+			blockChanged = blockChanged || l0.lastChangedTime > locs.lastCheckedTime
+			reset(p0)
+			return p0, blockChanged
+		}
+
+		// More than one predecessor
+
+		if updating {
+			// After the first approximation, i.e., when updating, results
+			// can only get smaller, because initially backedge
+			// predecessors do not participate in the intersection.  This
+			// means that for the update, given the prior approximation of
+			// startState, there is no need to re-intersect with unchanged
+			// blocks.  Therefore remove unchanged blocks from the
+			// predecessor list.
+			for i := len(preds) - 1; i >= 0; i-- {
+				pred := preds[i]
+				if blockLocs[pred.ID].lastChangedTime > locs.lastCheckedTime {
+					continue // keep this predecessor
+				}
+				preds[i] = preds[len(preds)-1]
+				preds = preds[:len(preds)-1]
+				if self.loggingLevel > 2 {
+					self.logf("Pruned b%d, lastChanged was %d but b%d lastChecked is %d\n", pred.ID, blockLocs[pred.ID].lastChangedTime, b.ID, locs.lastCheckedTime)
+				}
+			}
+			// Check for an early out; this should always hit for the update
+			// if there are no cycles.
+			if len(preds) == 0 {
+				blockChanged = false
+
+				reset(locs.startState)
+				if self.loggingLevel > 2 {
+					self.logf("Early out, no predecessors changed since last check\n")
+				}
+				if previousBlock != nil {
+					markChangedVars(blockLocs[previousBlock.ID].endState, locs.startState)
+				}
+				return locs.startState, blockChanged
+			}
+		}
+
+		baseID := preds[0].ID
+		baseState := p0
+
+		// Choose the predecessor with the smallest endState for intersection work
+		for _, pred := range preds[1:] {
+			if blockLocs[pred.ID].endState.size() < baseState.size() {
+				baseState = blockLocs[pred.ID].endState
+				baseID = pred.ID
+			}
+		}
+
+		if self.loggingLevel > 2 {
+			self.logf("Starting %v with state from b%v:\n%v", b, baseID, self.blockEndStateString(blockLocs[baseID]))
+			for _, pred := range preds {
+				if pred.ID == baseID {
+					continue
+				}
+				self.logf("Merging in state from %v:\n%v", pred, self.blockEndStateString(blockLocs[pred.ID]))
+			}
+		}
+
+		self.currentState.reset(abt.T())
+		// The normal logic of "reset" is included in the intersection loop below.
+
+		slotLocs := self.currentState.slots
+
+		// If this is the first call, do updates on the "baseState"; if this
+		// is a subsequent call, tweak the startState instead. Note that
+		// these "set" values are values; there are no side effects to
+		// other values as these are modified.
+		newState := baseState
+		if updating {
+			newState = blockLocs[b.ID].startState
+		}
+
+		for it := newState.iterator(); !it.done(); {
+			k, d := it.next()
+			thisSlot := d.(*LiveSlot)
+			x := thisSlot.varLoc
+			x0 := x // initial value in newState
+
+			// Intersect this slot with the slot in all the predecessors
+			for _, other := range preds {
+				if !updating && other.ID == baseID {
+					continue
+				}
+				otherSlot := blockLocs[other.ID].endState.find(k)
+				if otherSlot == nil {
+					x = VarLoc()
+					break
+				}
+				y := otherSlot.(*LiveSlot).varLoc
+				x = x.intersect(y)
+				if x.absent() {
+					x = VarLoc()
+					break
+				}
+			}
+
+			// Delete if necessary, but not otherwise (in order to maximize sharing).
+			if x.absent() {
+				if !x0.absent() {
+					blockChanged = true
+					newState.delete(k)
+				}
+				slotLocs[k] = VarLoc()
+				continue
+			}
+			if x != x0 {
+				blockChanged = true
+				newState.insert(k, &LiveSlot(varLoc: x))
+			}
+
+			slotLocs[k] = x
+			mask := u64(x.registers)
+			for {
+				if mask == 0 {
+					break
+				}
+				reg := u8(bits.trailingZeros64(mask))
+				mask &^= 1 << reg
+				self.currentState.registers[reg] = append(self.currentState.registers[reg], SlotID(k))
+			}
+		}
+
+		if previousBlock != nil {
+			markChangedVars(blockLocs[previousBlock.ID].endState, newState)
+		}
+		locs.startState = newState
+		return newState, blockChanged
+	}
+
+	// processValue updates locs and state.registerContents to reflect v, a
+	// value with the names in vSlots and homed in vReg.  "v" becomes
+	// visible after execution of the instructions evaluating it. It
+	// returns which VarIDs were modified by the Value's execution.
+	mut fn processValue(v *Value, vSlots []SlotID, vReg *Register) bool {
+		locs := self.currentState
+		changed := false
+		setSlot := fn(slot SlotID, loc VarLoc) {
+			changed = true
+			self.changedVars.add(ID(self.slotVars[slot]))
+			self.changedSlots.add(ID(slot))
+			self.currentState.slots[slot] = loc
+		}
+
+		// Handle any register clobbering. Call operations, for example,
+		// clobber all registers even though they don't explicitly write to
+		// them.
+		clobbers := opcodeTable[v.op].reg.clobbers
+		for {
+			if clobbers.empty() {
+				break
+			}
+			reg := clobbers.pickReg()
+			clobbers = clobbers.removeReg(reg)
+
+			for _, slot := range locs.registers[reg] {
+				if self.loggingLevel > 1 {
+					self.logf("at %v: %v clobbered out of %v\n", v, self.slots[slot], &self.registers[reg])
+				}
+
+				last := locs.slots[slot]
+				if last.absent() {
+					self.f.fatalf("at %v: slot %v in register %v with no location entry", v, self.slots[slot], &self.registers[reg])
+					continue
+				}
+				regs := last.registers &^ (1 << reg)
+				setSlot(slot, VarLoc(regs, last.stackOffset))
+			}
+
+			locs.registers[reg] = locs.registers[reg][:0]
+		}
+
+		switch {
+		case v.op == opVarDef:
+			n := v.aux.(*ir.Name)
+			if ir.isSynthetic(n) || !isVarWantedForDebug(n) {
+				break
+			}
+
+			slotID := self.varParts[n][0]
+			var stackOffset StackOffset
+			if v.op == opVarDef {
+				stackOffset = StackOffset(self.stackOffset(self.slots[slotID])<<1 | 1)
+			}
+			setSlot(slotID, VarLoc(0, stackOffset))
+			if self.loggingLevel > 1 {
+				if v.op == opVarDef {
+					self.logf("at %v: stack-only var %v now live\n", v, self.slots[slotID])
+				} else {
+					self.logf("at %v: stack-only var %v now dead\n", v, self.slots[slotID])
+				}
+			}
+
+		case v.op == opArg:
+			home := self.f.getHome(v.ID).(LocalSlot)
+			stackOffset := self.stackOffset(home)<<1 | 1
+			for _, slot := range vSlots {
+				if self.loggingLevel > 1 {
+					self.logf("at %v: arg %v now on stack in location %v\n", v, self.slots[slot], home)
+					if last := locs.slots[slot]; !last.absent() {
+						self.logf("at %v: unexpected arg op on already-live slot %v\n", v, self.slots[slot])
+					}
+				}
+
+				setSlot(slot, VarLoc(0, StackOffset(stackOffset)))
+			}
+
+		case v.op == opStoreReg:
+			home := self.f.getHome(v.ID).(LocalSlot)
+			stackOffset := self.stackOffset(home)<<1 | 1
+			for _, slot := range vSlots {
+				last := locs.slots[slot]
+				if last.absent() {
+					if self.loggingLevel > 1 {
+						self.logf("at %v: unexpected spill of unnamed register %s\n", v, vReg)
+					}
+					break
+				}
+
+				setSlot(slot, VarLoc(last.registers, StackOffset(stackOffset)))
+				if self.loggingLevel > 1 {
+					self.logf("at %v: %v spilled to stack location %v@%d\n", v, self.slots[slot], home, self.stackOffset(home))
+				}
+			}
+
+		case vReg != nil:
+			if self.loggingLevel > 1 {
+				newSlots := make([]bool, len(self.slots))
+				for _, slot := range vSlots {
+					newSlots[slot] = true
+				}
+
+				for _, slot := range locs.registers[vReg.num] {
+					if !newSlots[slot] {
+						self.logf("at %v: overwrote %v in register %v\n", v, self.slots[slot], vReg)
+					}
+				}
+			}
+
+			for _, slot := range locs.registers[vReg.num] {
+				last := locs.slots[slot]
+				setSlot(slot, VarLoc(last.registers &^ (1 << u8(vReg.num)), last.stackOffset))
+			}
+			locs.registers[vReg.num] = locs.registers[vReg.num][:0]
+			locs.registers[vReg.num] = append(locs.registers[vReg.num], vSlots...)
+			for _, slot := range vSlots {
+				if self.loggingLevel > 1 {
+					self.logf("at %v: %v now in %s\n", v, self.slots[slot], vReg)
+				}
+
+				last := locs.slots[slot]
+				setSlot(slot, VarLoc(1<<u8(vReg.num) | last.registers, last.stackOffset))
+			}
+		}
+		return changed
+	}
+
+	// buildLocationLists builds location lists for all the user variables
+	// in state.f, using the information about block state in blockLocs.
+	// The returned location lists are not fully complete. They are in
+	// terms of SSA values rather than PCs, and have no base address/end
+	// entries. They will be finished by PutLocationList.
+	mut fn buildLocationLists(blockLocs []*BlockDebug) {
+		// Run through the function in program text order, building up location
+		// lists as we go. The heavy lifting has mostly already been done.
+
+		var prevBlock *Block
+		for _, b := range self.f.blocks {
+			self.mergePredecessors(b, blockLocs, prevBlock, true)
+
+			// Handle any differences among predecessor blocks and previous block (perhaps not a predecessor)
+			for _, varID := range self.changedVars.contents() {
+				self.updateVar(VarID(varID), b, blockStart)
+			}
+			self.changedVars.clear()
+
+			if !blockLocs[b.ID].relevant {
+				continue
+			}
+
+			mustBeFirst := fn(v *Value) bool {
+				return v.op == opPhi || v.op.isLoweredGetClosurePtr() ||
+					v.op == opArgIntReg || v.op == opArgFloatReg
+			}
+
+			blockPrologComplete := fn(v *Value) bool {
+				if b.ID != self.f.entry.ID {
+					return !opcodeTable[v.op].zeroWidth
+				} else {
+					return v.op == opInitMem
+				}
+			}
+
+			// Examine the prolog portion of the block to process special
+			// zero-width ops such as Arg, Phi, LoweredGetClosurePtr (etc)
+			// whose lifetimes begin at the block starting point. In an
+			// entry block, allow for the possibility that we may see Arg
+			// ops that appear _after_ other non-zero-width operations.
+			// Example:
+			//
+			//   v33 = ArgIntReg <uintptr> {foo+0} [0] : AX (foo)
+			//   v34 = ArgIntReg <uintptr> {bar+0} [0] : BX (bar)
+			//   ...
+			//   v77 = StoreReg <unsafe.Pointer> v67 : ctx+8[unsafe.Pointer]
+			//   v78 = StoreReg <unsafe.Pointer> v68 : ctx[unsafe.Pointer]
+			//   v79 = Arg <*uint8> {args} : args[*uint8] (args[*uint8])
+			//   v80 = Arg <int> {args} [8] : args+8[int] (args+8[int])
+			//   ...
+			//   v1 = InitMem <mem>
+			//
+			// We can stop scanning the initial portion of the block when
+			// we either see the InitMem op (for entry blocks) or the
+			// first non-zero-width op (for other blocks).
+			for idx := 0; idx < len(b.values); idx++ {
+				v := b.values[idx]
+				if blockPrologComplete(v) {
+					break
+				}
+				// Consider only "lifetime begins at block start" ops.
+				if !mustBeFirst(v) && v.op != opArg {
+					continue
+				}
+				slots := self.valueNames[v.ID]
+				reg, _ := self.f.getHome(v.ID).(*Register)
+				changed := self.processValue(v, slots, reg) // changed == added to state.changedVars
+				if changed {
+					for _, varID := range self.changedVars.contents() {
+						self.updateVar(VarID(varID), v.block, blockStart)
+					}
+					self.changedVars.clear()
+				}
+			}
+
+			// Now examine the block again, handling things other than the
+			// "begins at block start" lifetimes.
+			zeroWidthPending := false
+			prologComplete := false
+			// expect to see values in pattern (apc)* (zerowidth|real)*
+			for _, v := range b.values {
+				if blockPrologComplete(v) {
+					prologComplete = true
+				}
+				slots := self.valueNames[v.ID]
+				reg, _ := self.f.getHome(v.ID).(*Register)
+				changed := self.processValue(v, slots, reg) // changed == added to state.changedVars
+
+				if opcodeTable[v.op].zeroWidth {
+					if prologComplete && mustBeFirst(v) {
+						panic(fmt.errorf("Unexpected placement of op '%s' appearing after non-pseudo-op at beginning of block %s in %s\n%s", v.longString(), b, b.Func.name, b.Func))
+					}
+					if changed {
+						if mustBeFirst(v) || v.op == opArg {
+							// already taken care of above
+							continue
+						}
+						zeroWidthPending = true
+					}
+					continue
+				}
+				if !changed && !zeroWidthPending {
+					continue
+				}
+
+				// Not zero-width; i.e., a "real" instruction.
+				zeroWidthPending = false
+				for _, varID := range self.changedVars.contents() {
+					self.updateVar(VarID(varID), v.block, v)
+				}
+				self.changedVars.clear()
+			}
+			for _, varID := range self.changedVars.contents() {
+				self.updateVar(VarID(varID), b, blockEnd)
+			}
+
+			prevBlock = b
+		}
+
+		if self.loggingLevel > 0 {
+			self.logf("location lists:\n")
+		}
+
+		// Flush any leftover entries live at the end of the last block.
+		for varID := range self.lists {
+			self.writePendingEntry(VarID(varID), -1, funcEnd.ID)
+			list := self.lists[varID]
+			if self.loggingLevel > 0 {
+				if len(list) == 0 {
+					self.logf("\t%v : empty list\n", self.vars[varID])
+				} else {
+					self.logf("\t%v : %d entries\n", self.vars[varID], len(list))
+				}
+			}
+		}
+	}
+
+	// updateVar updates the pending location list entry for varID to
+	// reflect the new locations in curLoc, beginning at v in block b.
+	// v may be one of the special values indicating block start or end.
+	mut fn updateVar(varID VarID, b *Block, v *Value) {
+		curLoc := self.currentState.slots
+		// Assemble the location list entry with whatever's live.
+		empty := true
+		for _, slotID := range self.varSlots[varID] {
+			if !curLoc[slotID].absent() {
+				empty = false
+				break
+			}
+		}
+		pending := &self.pendingEntries[varID]
+		if empty {
+			self.writePendingEntry(varID, b.ID, v.ID)
+			pending.clear()
+			return
+		}
+
+		// Extend the previous entry if possible.
+		if pending.present {
+			merge := true
+			for i, slotID := range self.varSlots[varID] {
+				if !canMerge(pending.pieces[i], curLoc[slotID]) {
+					merge = false
+					break
+				}
+			}
+			if merge {
+				return
+			}
+		}
+
+		self.writePendingEntry(varID, b.ID, v.ID)
+		pending.present = true
+		pending.startBlock = b.ID
+		pending.startValue = v.ID
+		for i, slot := range self.varSlots[varID] {
+			pending.pieces[i] = curLoc[slot]
+		}
+	}
+
+	// writePendingEntry writes out the pending entry for varID, if any,
+	// terminated at endBlock/Value.
+	mut fn writePendingEntry(varID VarID, endBlock, endValue ID) {
+		pending := self.pendingEntries[varID]
+		if !pending.present {
+			return
+		}
+
+		// Skip zero-width entries where start and end coordinates are identical.
+		if pending.startBlock == endBlock && pending.startValue == endValue {
+			if self.loggingLevel > 1 {
+				self.logf("Skipping empty location list for %v in %s\n", self.vars[varID], self.f.name)
+			}
+			return
+		}
+
+		if self.loggingLevel > 1 {
+			var partStrs []string
+			for i, slot := range self.varSlots[varID] {
+				partStrs = append(partStrs, fmt.sprintf("%v@%v", self.slots[slot], self.locString(pending.pieces[i])))
+			}
+			self.logf("Add entry for %v: \tb%vv%v-b%vv%v = \t%v\n", self.vars[varID], pending.startBlock, pending.startValue, endBlock, endValue, strings.join(partStrs, " "))
+		}
+
+		// Build the DWARF location expression.
+		var expr []byte
+		for i, slotID := range self.varSlots[varID] {
+			loc := pending.pieces[i]
+			slot := self.slots[slotID]
+
+			if !loc.absent() {
+				if loc.stackOffset.onStack() {
+					if loc.stackOffset.stackOffsetValue() == 0 {
+						expr = append(expr, dwarf.dw_OP_call_frame_cfa)
+					} else {
+						expr = append(expr, dwarf.dw_OP_fbreg)
+						expr = dwarf.appendSleb128(expr, i64(loc.stackOffset.stackOffsetValue()))
+					}
+				} else {
+					regnum := self.ctxt.arch.dwarfRegisters[self.registers[firstReg(loc.registers)].objNum()]
+					if regnum < 32 {
+						expr = append(expr, dwarf.dw_OP_reg0+byte(regnum))
+					} else {
+						expr = append(expr, dwarf.dw_OP_regx)
+						expr = dwarf.appendUleb128(expr, u64(regnum))
+					}
+				}
+			}
+
+			if len(self.varSlots[varID]) > 1 {
+				expr = append(expr, dwarf.dw_OP_piece)
+				expr = dwarf.appendUleb128(expr, u64(slot.Type.size()))
+			}
+		}
+
+		entry := LocListEntry(
+			startBlock: pending.startBlock,
+			startValue: pending.startValue,
+			endBlock:   endBlock,
+			endValue:   endValue,
+			expr:       expr,
+		)
+		self.lists[varID] = append(self.lists[varID], entry)
+	}
+}
+
+// slotCanonicalizer is a table used to lookup and canonicalize
+// LocalSlot's in a type insensitive way (e.g. taking into account the
+// base name, offset, and width of the slot, but ignoring the slot
+// type).
+struct SlotCanonicalizer {
+	slmap  map<SlotKey, SlKeyIdx>
+	slkeys []LocalSlot
+
+	// lookup looks up a LocalSlot in the slot canonicalizer "sc", returning
+	// a canonical index for the slot, and adding it to the table if need
+	// be. Return value is the canonical slot index, and a boolean indicating
+	// whether the slot was found in the table already (TRUE => found).
+	mut fn lookup(ls LocalSlot) (SlKeyIdx, bool) {
+		split := noSlot
+		if ls.splitOf != nil {
+			split, _ = self.lookup(*ls.splitOf)
+		}
+		k := SlotKey(
+			name: ls.n, offset: ls.off, width: ls.Type.size(),
+			splitOf: split, splitOffset: ls.splitOffset,
+		)
+		if idx, ok := self.slmap[k]; ok {
+			return idx, true
+		}
+		rv := SlKeyIdx(len(self.slkeys))
+		self.slkeys = append(self.slkeys, ls)
+		self.slmap[k] = rv
+		return rv, false
+	}
+
+	mut fn canonSlot(idx SlKeyIdx) LocalSlot {
+		return self.slkeys[idx]
+	}
+}
+
+fn newSlotCanonicalizer() *SlotCanonicalizer {
+	return &SlotCanonicalizer(
+		slmap:  make(map<SlotKey, SlKeyIdx>),
+		slkeys: [LocalSlot(n: nil)],
+	)
+}
+
+pub type SlKeyIdx u32
+
+const noSlot = SlKeyIdx(0)
+
+// slotKey is a type-insensitive encapsulation of a LocalSlot; it
+// is used to key a map within slotCanonicalizer.
+struct SlotKey {
+	name        *ir.Name
+	offset      i64
+	width       i64
+	splitOf     SlKeyIdx // idx in slkeys slice in slotCanonicalizer
+	splitOffset i64
+}
+
+// PopulateABIInRegArgOps examines the entry block of the function
+// and looks for incoming parameters that have missing or partial
+// OpArg{Int,Float}Reg values, inserting additional values in
+// cases where they are missing. Example:
+//
+//	func foo(s string, used int, notused int) int {
+//	  return len(s) + used
+//	}
+//
+// In the function above, the incoming parameter "used" is fully live,
+// "notused" is not live, and "s" is partially live (only the length
+// field of the string is used). At the point where debug value
+// analysis runs, we might expect to see an entry block with:
+//
+//	b1:
+//	  v4 = ArgIntReg <uintptr> {s+8} [0] : BX
+//	  v5 = ArgIntReg <int> {used} [0] : CX
+//
+// While this is an accurate picture of the live incoming params,
+// we also want to have debug locations for non-live params (or
+// their non-live pieces), e.g. something like
+//
+//	b1:
+//	  v9 = ArgIntReg <*uint8> {s+0} [0] : AX
+//	  v4 = ArgIntReg <uintptr> {s+8} [0] : BX
+//	  v5 = ArgIntReg <int> {used} [0] : CX
+//	  v10 = ArgIntReg <int> {unused} [0] : DI
+//
+// This function examines the live OpArg{Int,Float}Reg values and
+// synthesizes new (dead) values for the non-live params or the
+// non-live pieces of partially live params.
+pub fn populateABIInRegArgOps(f *Func) {
+	pri := f.ABISelf.abiAnalyzeFuncType(f.Type)
+
+	// When manufacturing new slots that correspond to splits of
+	// composite parameters, we want to avoid creating a new sub-slot
+	// that differs from some existing sub-slot only by type, since
+	// the debug location analysis will treat that slot as a separate
+	// entity. To achieve this, create a lookup table of existing
+	// slots that is type-insenstitive.
+	sc := newSlotCanonicalizer()
+	for _, sl := range f.names {
+		sc.lookup(*sl)
+	}
+
+	// Add slot -> value entry to f.NamedValues if not already present.
+	addToNV := fn(v *Value, sl LocalSlot) {
+		values, ok := f.namedValues[sl]
+		if !ok {
+			// Haven't seen this slot yet.
+			sla := f.localSlotAddr(sl)
+			f.names = append(f.names, sla)
+		} else {
+			for _, ev := range values {
+				if v == ev {
+					return
+				}
+			}
+		}
+		values = append(values, v)
+		f.namedValues[sl] = values
+	}
+
+	newValues := []*Value([])
+
+	abiRegIndexToRegister := fn(reg abi.RegIndex) i8 {
+		i := f.ABISelf.floatIndexFor(reg)
+		if i >= 0 { // float PR
+			return f.config.floatParamRegs[i]
+		} else {
+			return f.config.intParamRegs[reg]
+		}
+	}
+
+	// Helper to construct a new OpArg{Float,Int}Reg op value.
+	var pos src.XPos
+	if len(f.entry.values) != 0 {
+		pos = f.entry.values[0].pos
+	}
+	synthesizeOpIntFloatArg := fn(n *ir.Name, t *types.Type, reg abi.RegIndex, sl LocalSlot) *Value {
+		aux := &AuxNameOffset(n, sl.off)
+		op, auxInt := argOpAndRegisterFor(reg, f.ABISelf)
+		v := f.newValueNoBlock(op, t, pos)
+		v.auxInt = auxInt
+		v.aux = aux
+		v.args = nil
+		v.block = f.entry
+		newValues = append(newValues, v)
+		addToNV(v, sl)
+		f.setHome(v, &f.config.registers[abiRegIndexToRegister(reg)])
+		return v
+	}
+
+	// Make a pass through the entry block looking for
+	// OpArg{Int,Float}Reg ops. Record the slots they use in a table
+	// ("sc"). We use a type-insensitive lookup for the slot table,
+	// since the type we get from the ABI analyzer won't always match
+	// what the compiler uses when creating OpArg{Int,Float}Reg ops.
+	for _, v := range f.entry.values {
+		if v.op == opArgIntReg || v.op == opArgFloatReg {
+			aux := v.aux.(*AuxNameOffset)
+			sl := LocalSlot(n: aux.name, Type: v.Type, off: aux.offset)
+			// install slot in lookup table
+			idx, _ := sc.lookup(sl)
+			// add to f.NamedValues if not already present
+			addToNV(v, sc.canonSlot(idx))
+		} else if v.op.isCall() {
+			// if we hit a call, we've gone too far.
+			break
+		}
+	}
+
+	// Now make a pass through the ABI in-params, looking for params
+	// or pieces of params that we didn't encounter in the loop above.
+	for _, inp := range pri.inParams() {
+		if !isNamedRegParam(inp) {
+			continue
+		}
+		n := inp.name
+
+		// Param is spread across one or more registers. Walk through
+		// each piece to see whether we've seen an arg reg op for it.
+		types, offsets := inp.registerTypesAndOffsets()
+		for k, t := range types {
+			// Note: this recipe for creating a LocalSlot is designed
+			// to be compatible with the one used in expand_calls.go
+			// as opposed to decompose.go. The expand calls code just
+			// takes the base name and creates an offset into it,
+			// without using the SplitOf/SplitOffset fields. The code
+			// in decompose.go does the opposite -- it creates a
+			// LocalSlot object with "Off" set to zero, but with
+			// SplitOf pointing to a parent slot, and SplitOffset
+			// holding the offset into the parent object.
+			pieceSlot := LocalSlot(n: n, Type: t, off: offsets[k])
+
+			// Look up this piece to see if we've seen a reg op
+			// for it. If not, create one.
+			_, found := sc.lookup(pieceSlot)
+			if !found {
+				// This slot doesn't appear in the map, meaning it
+				// corresponds to an in-param that is not live, or
+				// a portion of an in-param that is not live/used.
+				// Add a new dummy OpArg{Int,Float}Reg for it.
+				synthesizeOpIntFloatArg(n, t, inp.registers[k],
+					pieceSlot)
+			}
+		}
+	}
+
+	// Insert the new values into the head of the block.
+	f.entry.values = append(newValues, f.entry.values...)
+}
+
+// BuildFuncDebug builds debug information for f, placing the results
+// in "rval". f must be fully processed, so that each Value is where it
+// will be when machine code is emitted.
+pub fn buildFuncDebug(ctxt *obj.Link, f *Func, loggingLevel int, stackOffset fn(LocalSlot) i32, rval *FuncDebug) {
+	if f.regAlloc == nil {
+		f.fatalf("BuildFuncDebug on func %v that has not been fully processed", f)
+	}
+	state := &f.cache.debugState
+	state.loggingLevel = loggingLevel % 1000
+
+	// A specific number demands exactly that many iterations. Under
+	// particular circumstances it make require more than the total of
+	// 2 passes implied by a single run through liveness and a single
+	// run through location list generation.
+	state.convergeCount = loggingLevel / 1000
+	state.f = f
+	state.registers = f.config.registers
+	state.stackOffset = stackOffset
+	state.ctxt = ctxt
+
+	if buildcfg.experiment.regabiArgs {
+		populateABIInRegArgOps(f)
+	}
+
+	if state.loggingLevel > 0 {
+		state.logf("Generating location lists for function %q\n", f.name)
+	}
+
+	if state.varParts == nil {
+		state.varParts = make(map<*ir.Name, []SlotID>)
+	} else {
+		clear(state.varParts)
+	}
+
+	// Recompose any decomposed variables, and establish the canonical
+	// IDs for each var and slot by filling out state.vars and state.slots.
+
+	state.slots = state.slots[:0]
+	state.vars = state.vars[:0]
+	for i, slot := range f.names {
+		state.slots = append(state.slots, *slot)
+		if ir.isSynthetic(slot.n) || !isVarWantedForDebug(slot.n) {
+			continue
+		}
+
+		topSlot := slot
+		for topSlot.splitOf != nil {
+			topSlot = topSlot.splitOf
+		}
+		if _, ok := state.varParts[topSlot.n]; !ok {
+			state.vars = append(state.vars, topSlot.n)
+		}
+		state.varParts[topSlot.n] = append(state.varParts[topSlot.n], SlotID(i))
+	}
+
+	// Recreate the LocalSlot for each stack-only variable.
+	// This would probably be better as an output from stackframe.
+	for _, b := range f.blocks {
+		for _, v := range b.values {
+			if v.op == opVarDef {
+				n := v.aux.(*ir.Name)
+				if ir.isSynthetic(n) || !isVarWantedForDebug(n) {
+					continue
+				}
+
+				if _, ok := state.varParts[n]; !ok {
+					slot := LocalSlot(n: n, Type: v.Type, off: 0)
+					state.slots = append(state.slots, slot)
+					state.varParts[n] = [SlotID(len(state.slots) - 1)]
+					state.vars = append(state.vars, n)
+				}
+			}
+		}
+	}
+
+	// Fill in the var<->slot mappings.
+	if cap(state.varSlots) < len(state.vars) {
+		state.varSlots = make([][]SlotID, len(state.vars))
+	} else {
+		state.varSlots = state.varSlots[:len(state.vars)]
+		for i := range state.varSlots {
+			state.varSlots[i] = state.varSlots[i][:0]
+		}
+	}
+	if cap(state.slotVars) < len(state.slots) {
+		state.slotVars = make([]VarID, len(state.slots))
+	} else {
+		state.slotVars = state.slotVars[:len(state.slots)]
+	}
+
+	for varID, n := range state.vars {
+		parts := state.varParts[n]
+		slices.sortFunc(parts, fn(a, b SlotID) int {
+			return cmp.compare(varOffset(state.slots[a]), varOffset(state.slots[b]))
+		})
+
+		state.varSlots[varID] = parts
+		for _, slotID := range parts {
+			state.slotVars[slotID] = VarID(varID)
+		}
+	}
+
+	state.initializeCache(f, len(state.varParts), len(state.slots))
+
+	for i, slot := range f.names {
+		if ir.isSynthetic(slot.n) || !isVarWantedForDebug(slot.n) {
+			continue
+		}
+		for _, value := range f.namedValues[(*slot)] {
+			state.valueNames[value.ID] = append(state.valueNames[value.ID], SlotID(i))
+		}
+	}
+
+	blockLocs := state.liveness()
+	state.buildLocationLists(blockLocs)
+
+	// Populate "rval" with what we've computed.
+	rval.slots = state.slots
+	rval.varSlots = state.varSlots
+	rval.vars = state.vars
+	rval.locationLists = state.lists
+}
+
+// varOffset returns the offset of slot within the user variable it was
+// decomposed from. This has nothing to do with its stack offset.
+fn varOffset(slot LocalSlot) i64 {
+	slot_ := slot
+	offset := slot_.off
+	s := &slot_
+	for ; s.splitOf != nil; s = s.splitOf {
+		offset += s.splitOffset
+	}
+	return offset
+}
+
+// A pendingEntry represents the beginning of a location list entry, missing
+// only its end coordinate.
+struct PendingEntry {
+	present                bool
+	startBlock, startValue ID
+	// The location of each piece of the variable, in the same order as the
+	// SlotIDs in varParts.
+	pieces []VarLoc
+
+	mut fn clear() {
+		self.present = false
+		self.startBlock = 0
+		self.startValue = 0
+		clear(self.pieces)
+	}
+}
+
+// canMerge reports whether a new location description is a superset
+// of the (non-empty) pending location description, if so, the two
+// can be merged (i.e., pending is still a valid and useful location
+// description).
+fn canMerge(pending, new VarLoc) bool {
+	if pending.absent() && new.absent() {
+		return true
+	}
+	if pending.absent() || new.absent() {
+		return false
+	}
+	// pending is not absent, therefore it has either a stack mapping,
+	// or registers, or both.
+	if pending.stackOffset.onStack() && pending.stackOffset != new.stackOffset {
+		// if pending has a stack offset, then new must also, and it
+		// must be the same (StackOffset encodes onStack).
+		return false
+	}
+	if pending.registers&new.registers != pending.registers {
+		// There is at least one register in pending not mentioned in new.
+		return false
+	}
+	return true
+}
+
+// firstReg returns the first register in set that is present.
+fn firstReg(set RegisterSet) u8 {
+	if set == 0 {
+		// This is wrong, but there seem to be some situations where we
+		// produce locations with no storage.
+		return 0
+	}
+	return u8(bits.trailingZeros64(u64(set)))
+}
+
+// locatePrologEnd walks the entry block of a function with incoming
+// register arguments and locates the last instruction in the prolog
+// that spills a register arg. It returns the ID of that instruction,
+// and (where appropriate) the prolog's lowered closure ptr store inst.
+//
+// Example:
+//
+//	b1:
+//	    v3 = ArgIntReg <int> {p1+0} [0] : AX
+//	    ... more arg regs ..
+//	    v4 = ArgFloatReg <float32> {f1+0} [0] : X0
+//	    v52 = MOVQstore <mem> {p1} v2 v3 v1
+//	    ... more stores ...
+//	    v68 = MOVSSstore <mem> {f4} v2 v67 v66
+//	    v38 = MOVQstoreconst <mem> {blob} [val=0,off=0] v2 v32
+//
+// Important: locatePrologEnd is expected to work properly only with
+// optimization turned off (e.g. "-N"). If optimization is enabled
+// we can't be assured of finding all input arguments spilled in the
+// entry block prolog.
+fn locatePrologEnd(f *Func, needCloCtx bool) (ID, *Value) {
+
+	// returns true if this instruction looks like it moves an ABI
+	// register (or context register for rangefunc bodies) to the
+	// stack, along with the value being stored.
+	isRegMoveLike := fn(v *Value) (bool, ID) {
+		n, ok := v.aux.(*ir.Name)
+		var r ID
+		if (!ok || n.class != ir.pparam) && !needCloCtx {
+			return false, r
+		}
+		regInputs, memInputs, spInputs := 0, 0, 0
+		for _, a := range v.args {
+			if a.op == opArgIntReg || a.op == opArgFloatReg ||
+				(needCloCtx && a.op.isLoweredGetClosurePtr()) {
+				regInputs++
+				r = a.ID
+			} else if a.Type.isMemory() {
+				memInputs++
+			} else if a.op == opSP {
+				spInputs++
+			} else {
+				return false, r
+			}
+		}
+		return v.Type.isMemory() && memInputs == 1 &&
+			regInputs == 1 && spInputs == 1, r
+	}
+
+	// OpArg*Reg values we've seen so far on our forward walk,
+	// for which we have not yet seen a corresponding spill.
+	regArgs := make([]ID, 0, 32)
+
+	// removeReg tries to remove a value from regArgs, returning true
+	// if found and removed, or false otherwise.
+	removeReg := fn(r ID) bool {
+		for i := 0; i < len(regArgs); i++ {
+			if regArgs[i] == r {
+				regArgs = slices.delete(regArgs, i, i+1)
+				return true
+			}
+		}
+		return false
+	}
+
+	// Walk forwards through the block. When we see OpArg*Reg, record
+	// the value it produces in the regArgs list. When see a store that uses
+	// the value, remove the entry. When we hit the last store (use)
+	// then we've arrived at the end of the prolog.
+	var cloRegStore *Value
+	for k, v := range f.entry.values {
+		if v.op == opArgIntReg || v.op == opArgFloatReg {
+			regArgs = append(regArgs, v.ID)
+			continue
+		}
+		if needCloCtx && v.op.isLoweredGetClosurePtr() {
+			regArgs = append(regArgs, v.ID)
+			cloRegStore = v
+			continue
+		}
+		if ok, r := isRegMoveLike(v); ok {
+			if removed := removeReg(r); removed {
+				if len(regArgs) == 0 {
+					// Found our last spill; return the value after
+					// it. Note that it is possible that this spill is
+					// the last instruction in the block. If so, then
+					// return the "end of block" sentinel.
+					if k < len(f.entry.values)-1 {
+						return f.entry.values[k+1].ID, cloRegStore
+					}
+					return blockEnd.ID, cloRegStore
+				}
+			}
+		}
+		if v.op.isCall() {
+			// if we hit a call, we've gone too far.
+			return v.ID, cloRegStore
+		}
+	}
+	// nothing found
+	return ID(-1), cloRegStore
+}
+
+// isNamedRegParam returns true if the param corresponding to "p"
+// is a named, non-blank input parameter assigned to one or more
+// registers.
+fn isNamedRegParam(p abi.ABIParamAssignment) bool {
+	if p.name == nil {
+		return false
+	}
+	n := p.name
+	if n.sym() == nil || n.sym().isBlank() {
+		return false
+	}
+	if len(p.registers) == 0 {
+		return false
+	}
+	return true
+}
+
+// BuildFuncDebugNoOptimized populates a FuncDebug object "rval" with
+// entries corresponding to the register-resident input parameters for
+// the function "f"; it is used when we are compiling without
+// optimization but the register ABI is enabled. For each reg param,
+// it constructs a 2-element location list: the first element holds
+// the input register, and the second element holds the stack location
+// of the param (the assumption being that when optimization is off,
+// each input param reg will be spilled in the prolog). In addition
+// to the register params, here we also build location lists (where
+// appropriate for the ".closureptr" compiler-synthesized variable
+// needed by the debugger for range func bodies.
+pub fn buildFuncDebugNoOptimized(ctxt *obj.Link, f *Func, loggingEnabled bool, stackOffset fn(LocalSlot) i32, rval *FuncDebug) {
+	needCloCtx := f.cloSlot != nil
+	pri := f.ABISelf.abiAnalyzeFuncType(f.Type)
+
+	// Look to see if we have any named register-promoted parameters,
+	// and/or whether we need location info for the ".closureptr"
+	// synthetic variable; if not bail early and let the caller sort
+	// things out for the remainder of the params/locals.
+	numRegParams := 0
+	for _, inp := range pri.inParams() {
+		if isNamedRegParam(inp) {
+			numRegParams++
+		}
+	}
+	if numRegParams == 0 && !needCloCtx {
+		return
+	}
+
+	state := DebugState(f: f)
+
+	if loggingEnabled {
+		state.logf("generating -N reg param loc lists for func %q\n", f.name)
+	}
+
+	// cloReg stores the obj register num that the context register
+	// appears in within the function prolog, where appropriate.
+	var cloReg i16
+
+	extraForCloCtx := 0
+	if needCloCtx {
+		extraForCloCtx = 1
+	}
+
+	// Allocate location lists.
+	rval.locationLists = make([][]LocListEntry, numRegParams+extraForCloCtx)
+
+	// Locate the value corresponding to the last spill of
+	// an input register.
+	afterPrologVal, cloRegStore := locatePrologEnd(f, needCloCtx)
+
+	if needCloCtx {
+		reg, _ := state.f.getHome(cloRegStore.ID).(*Register)
+		cloReg = reg.objNum()
+		if loggingEnabled {
+			state.logf("needCloCtx is true for func %q, cloreg=%v\n",
+				f.name, reg)
+		}
+	}
+
+	addVarSlot := fn(name *ir.Name, typ *types.Type) {
+		sl := LocalSlot(n: name, Type: typ, off: 0)
+		rval.vars = append(rval.vars, name)
+		rval.slots = append(rval.slots, sl)
+		slid := len(rval.varSlots)
+		rval.varSlots = append(rval.varSlots, []SlotID([SlotID(slid)]))
+	}
+
+	// Make an initial pass to populate the vars/slots for our return
+	// value, covering first the input parameters and then (if needed)
+	// the special ".closureptr" var for rangefunc bodies.
+	params := []abi.ABIParamAssignment([])
+	for _, inp := range pri.inParams() {
+		if !isNamedRegParam(inp) {
+			// will be sorted out elsewhere
+			continue
+		}
+		if !isVarWantedForDebug(inp.name) {
+			continue
+		}
+		addVarSlot(inp.name, inp.Type)
+		params = append(params, inp)
+	}
+	if needCloCtx {
+		addVarSlot(f.cloSlot, f.cloSlot.miniExpr.Type())
+		cloAssign := abi.ABIParamAssignment(
+			Type:      f.cloSlot.miniExpr.Type(),
+			name:      f.cloSlot,
+			registers: [0], // dummy
+		)
+		params = append(params, cloAssign)
+	}
+
+	// Walk the input params again and process the register-resident elements.
+	pidx := 0
+	for _, inp := range params {
+		if !isNamedRegParam(inp) {
+			// will be sorted out elsewhere
+			continue
+		}
+		if !isVarWantedForDebug(inp.name) {
+			continue
+		}
+
+		sl := rval.slots[pidx]
+		n := rval.vars[pidx]
+
+		if afterPrologVal == ID(-1) {
+			// This can happen for degenerate functions with infinite
+			// loops such as that in issue 45948. In such cases, leave
+			// the var/slot set up for the param, but don't try to
+			// emit a location list.
+			if loggingEnabled {
+				state.logf("locatePrologEnd failed, skipping %v\n", n)
+			}
+			pidx++
+			continue
+		}
+
+		// Param is arriving in one or more registers. We need a 2-element
+		// location expression for it. First entry in location list
+		// will correspond to lifetime in input registers.
+		if loggingEnabled {
+			state.logf("param %v:\n  [<entry>, %d]:\n", n, afterPrologVal)
+		}
+		var regExpr []byte
+		rtypes, _ := inp.registerTypesAndOffsets()
+		padding := make([]u64, 0, 32)
+		padding = inp.computePadding(padding)
+		for k, r := range inp.registers {
+			var reg i16
+			if n == f.cloSlot {
+				reg = cloReg
+			} else {
+				reg = objRegForAbiReg(r, f.config)
+			}
+			dwreg := ctxt.arch.dwarfRegisters[reg]
+			if dwreg < 32 {
+				regExpr = append(regExpr, dwarf.dw_OP_reg0+byte(dwreg))
+			} else {
+				regExpr = append(regExpr, dwarf.dw_OP_regx)
+				regExpr = dwarf.appendUleb128(regExpr, u64(dwreg))
+			}
+			if loggingEnabled {
+				state.logf("    piece %d -> dwreg %d", k, dwreg)
+			}
+			if len(inp.registers) > 1 {
+				regExpr = append(regExpr, dwarf.dw_OP_piece)
+				ts := rtypes[k].size()
+				regExpr = dwarf.appendUleb128(regExpr, u64(ts))
+				if padding[k] > 0 {
+					if loggingEnabled {
+						state.logf(" [pad %d bytes]", padding[k])
+					}
+					regExpr = append(regExpr, dwarf.dw_OP_piece)
+					regExpr = dwarf.appendUleb128(regExpr, padding[k])
+				}
+			}
+			if loggingEnabled {
+				state.logf("\n")
+			}
+		}
+		rval.locationLists[pidx] = append(rval.locationLists[pidx], LocListEntry(
+			startBlock: f.entry.ID,
+			startValue: blockStart.ID,
+			endBlock:   f.entry.ID,
+			endValue:   afterPrologVal,
+			expr:       regExpr,
+		))
+
+		// Second entry in the location list will be the stack home
+		// of the param, once it has been spilled.  Emit that now.
+		var stackExpr []byte
+		soff := stackOffset(sl)
+		if soff == 0 {
+			stackExpr = append(stackExpr, dwarf.dw_OP_call_frame_cfa)
+		} else {
+			stackExpr = append(stackExpr, dwarf.dw_OP_fbreg)
+			stackExpr = dwarf.appendSleb128(stackExpr, i64(soff))
+		}
+		if loggingEnabled {
+			state.logf("  [%d, <end>): stackOffset=%d\n", afterPrologVal, soff)
+		}
+
+		rval.locationLists[pidx] = append(rval.locationLists[pidx], LocListEntry(
+			startBlock: f.entry.ID,
+			startValue: afterPrologVal,
+			endBlock:   f.entry.ID,
+			endValue:   funcEnd.ID,
+			expr:       stackExpr,
+		))
+
+		pidx++
+	}
+}
+
+// IsVarWantedForDebug returns true if the debug info for the node should
+// be generated.
+// For example, internal variables for range-over-func loops have little
+// value to users, so we don't generate debug info for them.
+pub fn isVarWantedForDebug(n ir.Node) bool {
+	name := n.sym().name
+	if len(name) > 0 && name[0] == '&' {
+		name = name[1:]
+	}
+	if len(name) > 0 && name[0] == '#' {
+		// #yield is used by delve.
+		return strings.hasPrefix(name, "#yield")
+	}
+	return true
+}

@@ -1,0 +1,661 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// “Abstract” syntax representation.
+
+package ir
+
+import "io"
+import "strconv"
+
+import (
+	"fmt"
+	"go/constant"
+
+	"cmd/glossc/goport/base"
+	"cmd/glossc/goport/types"
+	"cmd/glossc/goport/internal/src"
+)
+
+// A Node is the abstract interface to an IR node.
+pub interface Node {
+	// Formatting
+	// For debugging output, use one of
+	//  Dump/FDump/DumpList/FDumplist (in fmt.go)
+	//  DumpAny/FDumpAny (in dump.go)
+	format(s fmt.State, verb rune)
+
+	// Source position.
+	pos() src.XPos
+	setPos(x src.XPos)
+
+	// For making copies. For Copy and SepCopy.
+	copy_() Node
+
+	doChildren(fn(Node) bool) bool
+	doChildrenWithHidden(fn(Node) bool) bool
+	editChildren(fn(Node) Node)
+	editChildrenWithHidden(fn(Node) Node)
+
+	// Abstract graph structure, for generic traversals.
+	op() Op
+	Init() Nodes
+
+	// Fields specific to certain Ops only.
+	Type() *types.Type
+	setType(t *types.Type)
+	name() *Name
+	sym() *types.Sym
+	val() constant.Value
+	setVal(v constant.Value)
+
+	// Storage for analysis passes.
+	esc() u16
+	setEsc(x u16)
+
+	// Typecheck values:
+	//  0 means the node is not typechecked
+	//  1 means the node is completely typechecked
+	//  2 means typechecking of the node is in progress
+	typecheck() u8
+	setTypecheck(x u8)
+	nonNil() bool
+	markNonNil()
+}
+
+// Line returns n's position as a string. If n has been inlined,
+// it uses the outermost position where n has been inlined.
+pub fn line(n Node) string {
+	return base.fmtPos(n.pos())
+}
+
+pub fn isSynthetic(n Node) bool {
+	name := n.sym().name
+	return name[0] == '.' || name[0] == '~'
+}
+
+// IsAutoTmp indicates if n was created by the compiler as a temporary,
+// based on the setting of the .AutoTemp flag in n's Name.
+pub fn isAutoTmp(n Node) bool {
+	if n == nil || n.op() != ONAME {
+		return false
+	}
+	return n.name().autoTemp()
+}
+
+// MayBeShared reports whether n may occur in multiple places in the AST.
+// Extra care must be taken when mutating such a node.
+pub fn mayBeShared(n Node) bool {
+	switch n.op() {
+	case ONAME, OLITERAL, ONIL, OTYPE:
+		return true
+	}
+	return false
+}
+
+pub interface InitNode {
+	Node
+	ptrInit() *Nodes
+	setInit(x Nodes)
+}
+
+pub fn takeInit(n Node) Nodes {
+	init := n.Init()
+	if len(init) != 0 {
+		n.(InitNode).setInit(nil)
+	}
+	return init
+}
+
+//go:generate stringer -type=Op -trimprefix=O node.go
+
+pub type Op u8 {
+	// IsSlice3 reports whether o is a slice3 op (OSLICE3, OSLICE3ARR).
+	// o must be a slicing op.
+	pub fn isSlice3() bool {
+		switch self {
+		case OSLICE, OSLICEARR, OSLICESTR:
+			return false
+		case OSLICE3, OSLICE3ARR:
+			return true
+		}
+		base.fatalf("IsSlice3 op %v", self)
+		return false
+	}
+
+	// GoString returns the Go syntax for the Op, or else its name.
+	pub fn goString() string {
+		if int(self) < len(opNames) && opNames[self] != "" {
+			return opNames[self]
+		}
+		return self.string()
+	}
+
+	// Format implements formatting for an Op.
+	// The valid formats are:
+	//
+	//	%v	Go syntax ("+", "<-", "print")
+	//	%+v	Debug syntax ("ADD", "RECV", "PRINT")
+	pub fn format(s fmt.State, verb rune) {
+		switch verb {
+		default:
+			fmt.fprintf(s, "%%!%c(Op=%d)", verb, int(self))
+		case 'v':
+			if s.flag('+') {
+				// %+v is OMUL instead of "*"
+				io.writeString(s, self.string())
+				return
+			}
+			io.writeString(s, self.goString())
+		}
+	}
+
+	// IsCmp reports whether op is a comparison operation (==, !=, <, <=,
+	// >, or >=).
+	pub fn isCmp() bool {
+		switch self {
+		case OEQ, ONE, OLT, OLE, OGT, OGE:
+			return true
+		}
+		return false
+	}
+
+	pub fn string() string {
+		idx := int(self) - 0
+		if self < 0 || idx >= len(_Op_index)-1 {
+			return "Op(" + strconv.formatInt(i64(self), 10) + ")"
+		}
+		return _Op_name[_Op_index[idx]:_Op_index[idx+1]]
+	}
+}
+
+// Node ops.
+pub const (
+	OXXX Op = 0
+
+	// names
+	ONAME Op = 1 // var or func name
+	// Unnamed arg or return value: f(int, string) (int, error) { etc }
+	// Also used for a qualified package identifier that hasn't been resolved yet.
+	ONONAME Op = 2
+	OTYPE Op = 3    // type name
+	OLITERAL Op = 4 // literal
+	ONIL Op = 5     // nil
+
+	// expressions
+	OADD Op = 6          // X + Y
+	OSUB Op = 7          // X - Y
+	OOR Op = 8           // X | Y
+	OXOR Op = 9          // X ^ Y
+	OADDSTR Op = 10       // +{List} (string addition, list elements are strings)
+	OADDR Op = 11         // &X
+	OANDAND Op = 12       // X && Y
+	OAPPEND Op = 13       // append(Args); after walk, X may contain elem type descriptor
+	OBYTES2STR Op = 14    // Type(X) (Type is string, X is a []byte)
+	OBYTES2STRTMP Op = 15 // Type(X) (Type is string, X is a []byte, ephemeral)
+	ORUNES2STR Op = 16    // Type(X) (Type is string, X is a []rune)
+	OSTR2BYTES Op = 17    // Type(X) (Type is []byte, X is a string)
+	OSTR2BYTESTMP Op = 18 // Type(X) (Type is []byte, X is a string, ephemeral)
+	OSTR2RUNES Op = 19    // Type(X) (Type is []rune, X is a string)
+	OSLICE2ARR Op = 20    // Type(X) (Type is [N]T, X is a []T)
+	OSLICE2ARRPTR Op = 21 // Type(X) (Type is *[N]T, X is a []T)
+	// X = Y or (if Def=true) X := Y
+	// If Def, then Init includes a DCL node for X.
+	OAS Op = 22
+	// Lhs = Rhs (x, y, z = a, b, c) or (if Def=true) Lhs := Rhs
+	// If Def, then Init includes DCL nodes for Lhs
+	OAS2 Op = 23
+	OAS2DOTTYPE Op = 24 // Lhs = Rhs (x, ok = I.(int))
+	OAS2FUNC Op = 25    // Lhs = Rhs (x, y = f())
+	OAS2MAPR Op = 26    // Lhs = Rhs (x, ok = m["foo"])
+	OAS2RECV Op = 27    // Lhs = Rhs (x, ok = <-c)
+	OASOP Op = 28       // X AsOp= Y (x += y)
+	OCALL Op = 29       // X(Args) (function call, method call or type conversion)
+
+	// OCALLFUNC, OCALLMETH, and OCALLINTER have the same structure.
+	// Prior to walk, they are: X(Args), where Args is all regular arguments.
+	// After walk, if any argument whose evaluation might requires temporary variable,
+	// that temporary variable will be pushed to Init, Args will contain an updated
+	// set of arguments.
+	OCALLFUNC Op = 30  // X(Args) (function call f(args))
+	OCALLMETH Op = 31  // X(Args) (direct method call x.Method(args))
+	OCALLINTER Op = 32 // X(Args) (interface method call x.Method(args))
+	OCAP Op = 33       // cap(X)
+	OCLEAR Op = 34     // clear(X)
+	OCLOSE Op = 35     // close(X)
+	OCLOSURE Op = 36   // func Type { Func.Closure.Body } (func literal)
+	OCOMPLIT Op = 37   // Type{List} (composite literal, not yet lowered to specific form)
+	OMAPLIT Op = 38    // Type{List} (composite literal, Type is map)
+	OSTRUCTLIT Op = 39 // Type{List} (composite literal, Type is struct)
+	OARRAYLIT Op = 40  // Type{List} (composite literal, Type is array)
+	OSLICELIT Op = 41  // Type{List} (composite literal, Type is slice), Len is slice length.
+	OPTRLIT Op = 42    // &X (X is composite literal)
+	OCONV Op = 43      // Type(X) (type conversion)
+	OCONVIFACE Op = 44 // Type(X) (type conversion, to interface)
+	OCONVNOP Op = 45   // Type(X) (type conversion, no effect)
+	OCOPY Op = 46      // copy(X, Y)
+	ODCL Op = 47       // var X (declares X of type X.Type)
+
+	// Used during parsing but don't last.
+	ODCLFUNC Op = 48 // func f() or func (r) f()
+
+	ODELETE Op = 49        // delete(Args)
+	ODOT Op = 50           // X.Sel (X is of struct type)
+	ODOTPTR Op = 51        // X.Sel (X is of pointer to struct type)
+	ODOTMETH Op = 52       // X.Sel (X is non-interface, Sel is method name)
+	ODOTINTER Op = 53      // X.Sel (X is interface, Sel is method name)
+	OXDOT Op = 54          // X.Sel (before rewrite to one of the preceding)
+	ODOTTYPE Op = 55       // X.Ntype or X.Type (.Ntype during parsing, .Type once resolved); after walk, Itab contains address of interface type descriptor and Itab.X contains address of concrete type descriptor
+	ODOTTYPE2 Op = 56      // X.Ntype or X.Type (.Ntype during parsing, .Type once resolved; on rhs of OAS2DOTTYPE); after walk, Itab contains address of interface type descriptor
+	OEQ Op = 57            // X == Y
+	ONE Op = 58            // X != Y
+	OLT Op = 59            // X < Y
+	OLE Op = 60            // X <= Y
+	OGE Op = 61            // X >= Y
+	OGT Op = 62            // X > Y
+	ODEREF Op = 63         // *X
+	OINDEX Op = 64         // X[Index] (index of array or slice)
+	OINDEXMAP Op = 65      // X[Index] (index of map)
+	OKEY Op = 66           // Key:Value (key:value in struct/array/map literal)
+	OSTRUCTKEY Op = 67     // Field:Value (key:value in struct literal, after type checking)
+	OLEN Op = 68           // len(X)
+	OMAKE Op = 69          // make(Args) (before type checking converts to one of the following)
+	OMAKECHAN Op = 70      // make(Type[, Len]) (type is chan)
+	OMAKEMAP Op = 71       // make(Type[, Len]) (type is map)
+	OMAKESLICE Op = 72     // make(Type[, Len[, Cap]]) (type is slice)
+	OMAKESLICECOPY Op = 73 // makeslicecopy(Type, Len, Cap) (type is slice; Len is length and Cap is the copied from slice)
+	// OMAKESLICECOPY is created by the order pass and corresponds to:
+	//  s = make(Type, Len); copy(s, Cap)
+	//
+	// Bounded can be set on the node when Len == len(Cap) is known at compile time.
+	//
+	// This node is created so the walk pass can optimize this pattern which would
+	// otherwise be hard to detect after the order pass.
+	OMUL Op = 74              // X * Y
+	ODIV Op = 75              // X / Y
+	OMOD Op = 76              // X % Y
+	OLSH Op = 77              // X << Y
+	ORSH Op = 78              // X >> Y
+	OAND Op = 79              // X & Y
+	OANDNOT Op = 80           // X &^ Y
+	ONEW Op = 81              // new(X); corresponds to calls to new(T) in source code
+	ONOT Op = 82              // !X
+	OBITNOT Op = 83           // ^X
+	OPLUS Op = 84             // +X
+	ONEG Op = 85              // -X
+	OOROR Op = 86             // X || Y
+	OPANIC Op = 87            // panic(X)
+	OPRINT Op = 88            // print(List)
+	OPRINTLN Op = 89          // println(List)
+	OPAREN Op = 90            // (X)
+	OSEND Op = 91             // Chan <- Value
+	OSLICE Op = 92            // X[Low : High] (X is untypechecked or slice)
+	OSLICEARR Op = 93         // X[Low : High] (X is pointer to array)
+	OSLICESTR Op = 94         // X[Low : High] (X is string)
+	OSLICE3 Op = 95           // X[Low : High : Max] (X is untypedchecked or slice)
+	OSLICE3ARR Op = 96        // X[Low : High : Max] (X is pointer to array)
+	OSLICEHEADER Op = 97      // sliceheader{Ptr, Len, Cap} (Ptr is unsafe.Pointer, Len is length, Cap is capacity)
+	OSTRINGHEADER Op = 98     // stringheader{Ptr, Len} (Ptr is unsafe.Pointer, Len is length)
+	ORECOVER Op = 99          // recover()
+	ORECV Op = 100             // <-X
+	ORUNESTR Op = 101          // Type(X) (Type is string, X is rune)
+	OSELRECV2 Op = 102         // like OAS2: Lhs = Rhs where len(Lhs)=2, len(Rhs)=1, Rhs[0].Op = ORECV (appears as .Var of OCASE)
+	OMIN Op = 103              // min(List)
+	OMAX Op = 104              // max(List)
+	OREAL Op = 105             // real(X)
+	OIMAG Op = 106             // imag(X)
+	OCOMPLEX Op = 107          // complex(X, Y)
+	OUNSAFEADD Op = 108        // unsafe.Add(X, Y)
+	OUNSAFESLICE Op = 109      // unsafe.Slice(X, Y)
+	OUNSAFESLICEDATA Op = 110  // unsafe.SliceData(X)
+	OUNSAFESTRING Op = 111     // unsafe.String(X, Y)
+	OUNSAFESTRINGDATA Op = 112 // unsafe.StringData(X)
+	OMETHEXPR Op = 113         // X(Args) (method expression T.Method(args), first argument is the method receiver)
+	OMETHVALUE Op = 114        // X.Sel   (method expression t.Method, not called)
+
+	// statements
+	OBLOCK Op = 115 // { List } (block of code)
+	OBREAK Op = 116 // break [Label]
+	// OCASE:  case List: Body (List==nil means default)
+	//   For OTYPESW, List is a OTYPE node for the specified type (or OLITERAL
+	//   for nil) or an ODYNAMICTYPE indicating a runtime type for generics.
+	//   If a type-switch variable is specified, Var is an
+	//   ONAME for the version of the type-switch variable with the specified
+	//   type.
+	OCASE Op = 117
+	OCONTINUE Op = 118 // continue [Label]
+	ODEFER Op = 119    // defer Call
+	OFALL Op = 120     // fallthrough
+	OFOR Op = 121      // for Init; Cond; Post { Body }
+	OGOTO Op = 122     // goto Label
+	OIF Op = 123       // if Init; Cond { Then } else { Else }
+	OLABEL Op = 124    // Label:
+	OGO Op = 125       // go Call
+	ORANGE Op = 126    // for Key, Value = range X { Body }
+	ORETURN Op = 127   // return Results
+	OSELECT Op = 128   // select { Cases }
+	OSWITCH Op = 129   // switch Init; Expr { Cases }
+	// OTYPESW:  X := Y.(type) (appears as .Tag of OSWITCH)
+	//   X is nil if there is no type-switch variable
+	OTYPESW Op = 130
+
+	// misc
+	// intermediate representation of an inlined call.  Uses Init (assignments
+	// for the captured variables, parameters, retvars, & INLMARK op),
+	// Body (body of the inlined function), and ReturnVars (list of
+	// return values)
+	OINLCALL Op = 131         // intermediary representation of an inlined call.
+	OMAKEFACE Op = 132        // construct an interface value from rtype/itab and data pointers
+	OITAB Op = 133            // rtype/itab pointer of an interface value
+	OIDATA Op = 134           // data pointer of an interface value
+	OSPTR Op = 135            // base pointer of a slice or string. Bounded==1 means known non-nil.
+	OCFUNC Op = 136           // reference to c function pointer (not go func value)
+	OCHECKNIL Op = 137        // emit code to ensure pointer/interface not nil
+	ORESULT Op = 138          // result of a function call; Xoffset is stack offset
+	OINLMARK Op = 139         // start of an inlined body, with file/line of caller. Xoffset is an index into the inline tree.
+	OLINKSYMOFFSET Op = 140   // offset within a name
+	OJUMPTABLE Op = 141       // A jump table structure for implementing dense expression switches
+	OINTERFACESWITCH Op = 142 // A type switch with interface cases
+	OMOVE2HEAP Op = 143       // Promote a stack-backed slice to heap
+
+	// opcodes for generics
+	ODYNAMICDOTTYPE Op = 144  // x = i.(T) where T is a type parameter (or derived from a type parameter)
+	ODYNAMICDOTTYPE2 Op = 145 // x, ok = i.(T) where T is a type parameter (or derived from a type parameter)
+	ODYNAMICTYPE Op = 146     // a type node for type switches (represents a dynamic target type for a type switch)
+
+	// arch-specific opcodes
+	OTAILCALL Op = 147    // tail call to another function
+	OGETG Op = 148        // runtime.getg() (read g pointer)
+	OGETCALLERSP Op = 149 // internal/runtime/sys.GetCallerSP() (stack pointer in caller frame)
+
+	OEND Op = 150
+)
+
+// Nodes is a slice of Node.
+pub type Nodes []Node {
+	// Format implements formatting for a Nodes.
+	// The valid formats are:
+	//
+	//	%v	Go syntax, semicolon-separated
+	//	%.v	Go syntax, comma-separated
+	//	%+v	Debug syntax, as in DumpList.
+	pub fn format(s fmt.State, verb rune) {
+		if s.flag('+') && verb == 'v' {
+			// %+v is DumpList output
+			dumpNodes(s, self, 1)
+			return
+		}
+
+		if verb != 'v' {
+			fmt.fprintf(s, "%%!%c(Nodes)", verb)
+			return
+		}
+
+		sep := "; "
+		if _, ok := s.precision(); ok { // %.v is expr list
+			sep = ", "
+		}
+
+		for i, n := range self {
+			fmt.fprint(s, n)
+			if i+1 < len(self) {
+				fmt.fprint(s, sep)
+			}
+		}
+	}
+
+	// Append appends entries to Nodes.
+	pub mut fn append(a ...Node) {
+		if len(a) == 0 {
+			return
+		}
+		*self = append(*self, a...)
+	}
+
+	// Prepend prepends entries to Nodes.
+	// If a slice is passed in, this will take ownership of it.
+	pub mut fn prepend(a ...Node) {
+		if len(a) == 0 {
+			return
+		}
+		*self = append(a, *self...)
+	}
+
+	// Take clears n, returning its former contents.
+	pub mut fn take() []Node {
+		ret := *self
+		*self = nil
+		return ret
+	}
+
+	// Copy returns a copy of the content of the slice.
+	pub fn copy() Nodes {
+		if self == nil {
+			return nil
+		}
+		c := make(Nodes, len(self))
+		copy(c, self)
+		return c
+	}
+}
+
+// ToNodes returns s as a slice of Nodes.
+pub fn toNodes<T Node>(s []T) Nodes {
+	res := make(Nodes, len(s))
+	for i, n := range s {
+		res[i] = n
+	}
+	return res
+}
+
+// NameQueue is a FIFO queue of *Name. The zero value of NameQueue is
+// a ready-to-use empty queue.
+pub struct NameQueue {
+	ring       []*Name
+	head, tail int
+
+	// Empty reports whether q contains no Names.
+	pub mut fn empty() bool {
+		return self.head == self.tail
+	}
+
+	// PushRight appends n to the right of the queue.
+	pub mut fn pushRight(n *Name) {
+		if len(self.ring) == 0 {
+			self.ring = make([]*Name, 16)
+		} else if self.head+len(self.ring) == self.tail {
+			// Grow the ring.
+			nring := make([]*Name, len(self.ring)*2)
+			// Copy the old elements.
+			part := self.ring[self.head%len(self.ring):]
+			if self.tail-self.head <= len(part) {
+				part = part[:self.tail-self.head]
+				copy(nring, part)
+			} else {
+				pos := copy(nring, part)
+				copy(nring[pos:], self.ring[:self.tail%len(self.ring)])
+			}
+			self.ring, self.head, self.tail = nring, 0, self.tail-self.head
+		}
+
+		self.ring[self.tail%len(self.ring)] = n
+		self.tail++
+	}
+
+	// PopLeft pops a Name from the left of the queue. It panics if q is
+	// empty.
+	pub mut fn popLeft() *Name {
+		if self.empty() {
+			panic("dequeue empty")
+		}
+		n := self.ring[self.head%len(self.ring)]
+		self.head++
+		return n
+	}
+}
+
+// NameSet is a set of Names.
+pub type NameSet map<*Name, struct{}> {
+	// Has reports whether s contains n.
+	pub fn has(n *Name) bool {
+		_, isPresent := self[n]
+		return isPresent
+	}
+
+	// Add adds n to s.
+	pub mut fn add(n *Name) {
+		if *self == nil {
+			*self = make(map<*Name, struct{}>)
+		}
+		(*self)[n] = struct{}()
+	}
+}
+
+pub type PragmaFlag u16
+
+pub const (
+	// Func pragmas.
+	nointerface PragmaFlag = 1
+	noescape PragmaFlag = 2                    // func parameters don't escape
+	norace PragmaFlag = 4                      // func must not have race detector annotations
+	nosplit PragmaFlag = 8                     // func should not execute on separate stack
+	noinline PragmaFlag = 16                    // func should not be inlined
+	noCheckPtr PragmaFlag = 32                  // func should not be instrumented by checkptr
+	cgoUnsafeArgs PragmaFlag = 64               // treat a pointer to one arg as a pointer to them all
+	uintptrKeepAlive PragmaFlag = 128            // pointers converted to uintptr must be kept alive
+	uintptrEscapes PragmaFlag = 256              // pointers converted to uintptr escape
+
+	// Runtime-only func pragmas.
+	// See ../../../../runtime/HACKING.md for detailed descriptions.
+	systemstack PragmaFlag = 512        // func must run on system stack
+	nowritebarrier PragmaFlag = 1024     // emit compiler error instead of write barrier
+	nowritebarrierrec PragmaFlag = 2048  // error on write barrier in this or recursive callees
+	yeswritebarrierrec PragmaFlag = 4096 // cancels Nowritebarrierrec in this function and callees
+
+	// Go command pragmas
+	goBuildPragma PragmaFlag = 8192
+
+	registerParams PragmaFlag = 16384 // TODO(register args) remove after register abi is working
+
+)
+
+pub var blankNode *Name
+
+pub fn isConst(n Node, ct constant.Kind) bool {
+	return constType(n) == ct
+}
+
+// IsNil reports whether n represents the universal untyped zero value "nil".
+pub fn isNil(n Node) bool {
+	return n != nil && n.op() == ONIL
+}
+
+pub fn isBlank(n Node) bool {
+	if n == nil {
+		return false
+	}
+	return n.sym().isBlank()
+}
+
+// IsMethod reports whether n is a method.
+// n must be a function or a method.
+pub fn isMethod(n Node) bool {
+	return n.Type().recv() != nil
+}
+
+// HasUniquePos reports whether n has a unique position that can be
+// used for reporting error messages.
+//
+// It's primarily used to distinguish references to named objects,
+// whose Pos will point back to their declaration position rather than
+// their usage position.
+pub fn hasUniquePos(n Node) bool {
+	switch n.op() {
+	case ONAME:
+		return false
+	case OLITERAL, ONIL, OTYPE:
+		if n.sym() != nil {
+			return false
+		}
+	}
+
+	if !n.pos().isKnown() {
+		if base.flag.k != 0 {
+			base.warn("setlineno: unknown position (line 0)")
+		}
+		return false
+	}
+
+	return true
+}
+
+pub fn setPos(n Node) src.XPos {
+	lno := base.pos
+	if n != nil && hasUniquePos(n) {
+		base.pos = n.pos()
+	}
+	return lno
+}
+
+// The result of InitExpr MUST be assigned back to n, e.g.
+//
+//	n.X = InitExpr(init, n.X)
+pub fn initExpr(init []Node, expr Node) Node {
+	if len(init) == 0 {
+		return expr
+	}
+
+	n, ok := expr.(InitNode)
+	if !ok || mayBeShared(n) {
+		// Introduce OCONVNOP to hold init list.
+		n = newConvExpr(base.pos, OCONVNOP, nil, expr)
+		n.setType(expr.Type())
+		n.setTypecheck(1)
+	}
+
+	n.ptrInit().prepend(init...)
+	return n
+}
+
+// what's the outer value that a write to n affects?
+// outer value means containing struct or array.
+pub fn outerValue(n Node) Node {
+	n_ := n
+	for {
+		switch nn := n_; nn.op() {
+		case OXDOT:
+			base.fatalfAt(n_.pos(), "OXDOT in OuterValue: %v", n_)
+		case ODOT:
+			nn := nn.(*SelectorExpr)
+			n_ = nn.x
+			continue
+		case OPAREN:
+			nn := nn.(*ParenExpr)
+			n_ = nn.x
+			continue
+		case OCONVNOP:
+			nn := nn.(*ConvExpr)
+			n_ = nn.x
+			continue
+		case OINDEX:
+			nn := nn.(*IndexExpr)
+			if nn.x.Type() == nil {
+				base.fatalf("OuterValue needs type for %v", nn.x)
+			}
+			if nn.x.Type().isArray() {
+				n_ = nn.x
+				continue
+			}
+		}
+
+		return n_
+	}
+}
+
+pub const (
+	escUnknown = 0
+	escNone = 1    // Does not escape to heap, result, or parameters.
+	escHeap = 2    // Reachable from the heap
+	escNever = 3   // By construction will not escape.
+)

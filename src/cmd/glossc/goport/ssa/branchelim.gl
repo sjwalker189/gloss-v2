@@ -1,0 +1,475 @@
+// Copyright 2017 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssa
+
+import "cmd/glossc/goport/internal/src"
+
+// branchelim tries to eliminate branches by
+// generating CondSelect instructions.
+//
+// Search for basic blocks that look like
+//
+//	bb0            bb0
+//	 | \          /   \
+//	 | bb1  or  bb1   bb2    <- trivial if/else blocks
+//	 | /          \   /
+//	bb2            bb3
+//
+// where the intermediate blocks are mostly empty (with no side-effects);
+// rewrite Phis in the postdominator as CondSelects.
+fn branchelim(f *Func) {
+	// FIXME: add support for lowering CondSelects on more architectures
+	if !f.config.haveCondSelect {
+		return
+	}
+
+	// Find all the values used in computing the address of any load.
+	// Typically these values have operations like AddPtr, Lsh64x64, etc.
+	loadAddr := f.newSparseSet(f.numValues())
+	defer f.retSparseSet(loadAddr)
+	for _, b := range f.blocks {
+		for _, v := range b.values {
+			switch v.op {
+			case opLoad, opAtomicLoad8, opAtomicLoad32, opAtomicLoad64, opAtomicLoadPtr, opAtomicLoadAcq32, opAtomicLoadAcq64:
+				loadAddr.add(v.args[0].ID)
+			case opMove:
+				loadAddr.add(v.args[1].ID)
+			}
+		}
+	}
+	po := f.postorderImpl()
+	for {
+		n := loadAddr.size()
+		for _, b := range po {
+			for i := len(b.values) - 1; i >= 0; i-- {
+				v := b.values[i]
+				if !loadAddr.contains(v.ID) {
+					continue
+				}
+				for _, a := range v.args {
+					if a.Type.isInteger() || a.Type.isPtr() || a.Type.isUnsafePtr() {
+						loadAddr.add(a.ID)
+					}
+				}
+			}
+		}
+		if loadAddr.size() == n {
+			break
+		}
+	}
+
+	change := true
+	for change {
+		change = false
+		for _, b := range f.blocks {
+			change = elimIf(f, loadAddr, b) || elimIfElse(f, loadAddr, b) || change
+		}
+	}
+}
+
+fn canCondSelect(v *Value, arch string, loadAddr *SparseSet) bool {
+	if loadAddr != nil && // prove calls this on some multiplies and doesn't take care of loadAddrs
+		loadAddr.contains(v.ID) {
+		// The result of the soon-to-be conditional move is used to compute a load address.
+		// We want to avoid generating a conditional move in this case
+		// because the load address would now be data-dependent on the condition.
+		// Previously it would only be control-dependent on the condition, which is faster
+		// if the branch predicts well (or possibly even if it doesn't, if the load will
+		// be an expensive cache miss).
+		// See issue #26306.
+		return false
+	}
+	if arch == "loong64" {
+		// We should not generate conditional moves if neither of the arguments is constant zero,
+		// because it requires three instructions (OR, MASKEQZ, MASKNEZ) and will increase the
+		// register pressure.
+		if !(v.args[0].isGenericIntConst() && v.args[0].auxInt == 0) &&
+			!(v.args[1].isGenericIntConst() && v.args[1].auxInt == 0) {
+			return false
+		}
+	}
+	// For now, stick to simple scalars that fit in registers
+	switch {
+	case v.Type.size() > v.block.Func.config.regSize:
+		return false
+	case v.Type.isPtrShaped():
+		return true
+	case v.Type.isInteger():
+		if arch == "amd64" && v.Type.size() < 2 {
+			// amd64 doesn't support CMOV with byte registers
+			return false
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// elimIf converts the one-way branch starting at dom in f to a conditional move if possible.
+// loadAddr is a set of values which are used to compute the address of a load.
+// Those values are exempt from CMOV generation.
+fn elimIf(f *Func, loadAddr *SparseSet, dom *Block) bool {
+	// See if dom is an If with one arm that
+	// is trivial and succeeded by the other
+	// successor of dom.
+	if dom.kind != blockIf || dom.likely != branchUnknown {
+		return false
+	}
+	var simple, post *Block
+	for i := range dom.succs {
+		bb, other := dom.succs[i].block(), dom.succs[i^1].block()
+		if isLeafPlain(bb) && bb.succs[0].block() == other {
+			simple = bb
+			post = other
+			break
+		}
+	}
+	if simple == nil || len(post.preds) != 2 || post == dom {
+		return false
+	}
+
+	// We've found our diamond CFG of blocks.
+	// Now decide if fusing 'simple' into dom+post
+	// looks profitable.
+
+	// Check that there are Phis, and that all of them
+	// can be safely rewritten to CondSelect.
+	hasphis := false
+	for _, v := range post.values {
+		if v.op == opPhi {
+			hasphis = true
+			if !canCondSelect(v, f.config.arch, loadAddr) {
+				return false
+			}
+		}
+	}
+	if !hasphis {
+		return false
+	}
+
+	// Pick some upper bound for the number of instructions
+	// we'd be willing to execute just to generate a dead
+	// argument to CondSelect. In the worst case, this is
+	// the number of useless instructions executed.
+	const maxfuseinsts = 2
+
+	if len(simple.values) > maxfuseinsts || !canSpeculativelyExecute(simple) {
+		return false
+	}
+
+	// Replace Phi instructions in b with CondSelect instructions
+	swap := (post.preds[0].block() == dom) != (dom.succs[0].block() == post)
+	for _, v := range post.values {
+		if v.op != opPhi {
+			continue
+		}
+		v.op = opCondSelect
+		if swap {
+			v.args[0], v.args[1] = v.args[1], v.args[0]
+		}
+		v.addArg(dom.controls[0])
+	}
+
+	// Put all of the instructions into 'dom'
+	// and update the CFG appropriately.
+	dom.kind = post.kind
+	dom.copyControls(post)
+	dom.aux = post.aux
+	dom.succs = append(dom.succs[:0], post.succs...)
+	for i := range dom.succs {
+		e := dom.succs[i]
+		e.b.preds[e.i].b = dom
+	}
+
+	// Try really hard to preserve statement marks attached to blocks.
+	simplePos := simple.pos
+	postPos := post.pos
+	simpleStmt := simplePos.lico.isStmt() == src.posIsStmt
+	postStmt := postPos.lico.isStmt() == src.posIsStmt
+
+	for _, v := range simple.values {
+		v.block = dom
+	}
+	for _, v := range post.values {
+		v.block = dom
+	}
+
+	// findBlockPos determines if b contains a stmt-marked value
+	// that has the same line number as the Pos for b itself.
+	// (i.e. is the position on b actually redundant?)
+	findBlockPos := fn(b *Block) bool {
+		pos := b.pos
+		for _, v := range b.values {
+			// See if there is a stmt-marked value already that matches simple.Pos (and perhaps post.Pos)
+			if pos.sameFileAndLine(v.pos) && v.pos.lico.isStmt() == src.posIsStmt {
+				return true
+			}
+		}
+		return false
+	}
+	if simpleStmt {
+		simpleStmt = !findBlockPos(simple)
+		if !simpleStmt && simplePos.sameFileAndLine(postPos) {
+			postStmt = false
+		}
+
+	}
+	if postStmt {
+		postStmt = !findBlockPos(post)
+	}
+
+	// If simpleStmt and/or postStmt are still true, then try harder
+	// to find the corresponding statement marks new homes.
+
+	// setBlockPos determines if b contains a can-be-statement value
+	// that has the same line number as the Pos for b itself, and
+	// puts a statement mark on it, and returns whether it succeeded
+	// in this operation.
+	setBlockPos := fn(b *Block) bool {
+		pos := b.pos
+		for _, v := range b.values {
+			if pos.sameFileAndLine(v.pos) && !isPoorStatementOp(v.op) {
+				v.pos = v.pos.withIsStmt()
+				return true
+			}
+		}
+		return false
+	}
+	// If necessary and possible, add a mark to a value in simple
+	if simpleStmt {
+		if setBlockPos(simple) && simplePos.sameFileAndLine(postPos) {
+			postStmt = false
+		}
+	}
+	// If necessary and possible, add a mark to a value in post
+	if postStmt {
+		postStmt = !setBlockPos(post)
+	}
+
+	// Before giving up (this was added because it helps), try the end of "dom", and if that is not available,
+	// try the values in the successor block if it is uncomplicated.
+	if postStmt {
+		if dom.pos.lico.isStmt() != src.posIsStmt {
+			dom.pos = postPos
+		} else {
+			// Try the successor block
+			if len(dom.succs) == 1 && len(dom.succs[0].block().preds) == 1 {
+				succ := dom.succs[0].block()
+				for _, v := range succ.values {
+					if isPoorStatementOp(v.op) {
+						continue
+					}
+					if postPos.sameFileAndLine(v.pos) {
+						v.pos = v.pos.withIsStmt()
+					}
+					postStmt = false
+					break
+				}
+				// If postStmt still true, tag the block itself if possible
+				if postStmt && succ.pos.lico.isStmt() != src.posIsStmt {
+					succ.pos = postPos
+				}
+			}
+		}
+	}
+
+	dom.values = append(dom.values, simple.values...)
+	dom.values = append(dom.values, post.values...)
+
+	// Trash 'post' and 'simple'
+	clobberBlock(post)
+	clobberBlock(simple)
+
+	f.invalidateCFG()
+	return true
+}
+
+// is this a BlockPlain with one predecessor?
+fn isLeafPlain(b *Block) bool {
+	return b.kind == blockPlain && len(b.preds) == 1
+}
+
+fn clobberBlock(b *Block) {
+	b.values = nil
+	b.preds = nil
+	b.succs = nil
+	b.aux = nil
+	b.resetControls()
+	b.likely = branchUnknown
+	b.kind = blockInvalid
+}
+
+// elimIfElse converts the two-way branch starting at dom in f to a conditional move if possible.
+// loadAddr is a set of values which are used to compute the address of a load.
+// Those values are exempt from CMOV generation.
+fn elimIfElse(f *Func, loadAddr *SparseSet, b *Block) bool {
+	// See if 'b' ends in an if/else: it should
+	// have two successors, both of which are BlockPlain
+	// and succeeded by the same block.
+	if b.kind != blockIf || b.likely != branchUnknown {
+		return false
+	}
+	yes, no := b.succs[0].block(), b.succs[1].block()
+	if !isLeafPlain(yes) || len(yes.values) > 1 || !canSpeculativelyExecute(yes) {
+		return false
+	}
+	if !isLeafPlain(no) || len(no.values) > 1 || !canSpeculativelyExecute(no) {
+		return false
+	}
+	if b.succs[0].block().succs[0].block() != b.succs[1].block().succs[0].block() {
+		return false
+	}
+	// block that postdominates the if/else
+	post := b.succs[0].block().succs[0].block()
+	if len(post.preds) != 2 || post == b {
+		return false
+	}
+	hasphis := false
+	for _, v := range post.values {
+		if v.op == opPhi {
+			hasphis = true
+			if !canCondSelect(v, f.config.arch, loadAddr) {
+				return false
+			}
+		}
+	}
+	if !hasphis {
+		return false
+	}
+
+	// Don't generate CondSelects if branch is cheaper.
+	if !shouldElimIfElse(no, yes, post, f.config.arch) {
+		return false
+	}
+
+	// now we're committed: rewrite each Phi as a CondSelect
+	swap := post.preds[0].block() != b.succs[0].block()
+	for _, v := range post.values {
+		if v.op != opPhi {
+			continue
+		}
+		v.op = opCondSelect
+		if swap {
+			v.args[0], v.args[1] = v.args[1], v.args[0]
+		}
+		v.addArg(b.controls[0])
+	}
+
+	// Move the contents of all of these
+	// blocks into 'b' and update CFG edges accordingly
+	b.kind = post.kind
+	b.copyControls(post)
+	b.aux = post.aux
+	b.succs = append(b.succs[:0], post.succs...)
+	for i := range b.succs {
+		e := b.succs[i]
+		e.b.preds[e.i].b = b
+	}
+	for i := range post.values {
+		post.values[i].block = b
+	}
+	for i := range yes.values {
+		yes.values[i].block = b
+	}
+	for i := range no.values {
+		no.values[i].block = b
+	}
+	b.values = append(b.values, yes.values...)
+	b.values = append(b.values, no.values...)
+	b.values = append(b.values, post.values...)
+
+	// trash post, yes, and no
+	clobberBlock(yes)
+	clobberBlock(no)
+	clobberBlock(post)
+
+	f.invalidateCFG()
+	return true
+}
+
+// shouldElimIfElse reports whether estimated cost of eliminating branch
+// is lower than threshold.
+fn shouldElimIfElse(no, yes, post *Block, arch string) bool {
+	switch arch {
+	default:
+		return true
+	case "amd64":
+		const maxcost = 2
+		phi := 0
+		other := 0
+		for _, v := range post.values {
+			if v.op == opPhi {
+				// Each phi results in CondSelect, which lowers into CMOV,
+				// CMOV has latency >1 on most CPUs.
+				phi++
+			}
+			for _, x := range v.args {
+				if x.block == no || x.block == yes {
+					other++
+				}
+			}
+		}
+		cost := phi * 1
+		if phi > 1 {
+			// If we have more than 1 phi and some values in post have args
+			// in yes or no blocks, we may have to recalculate condition, because
+			// those args may clobber flags. For now assume that all operations clobber flags.
+			cost += other * 1
+		}
+		return cost < maxcost
+	}
+}
+
+// canSpeculativelyExecute reports whether every value in the block can
+// be evaluated without causing any observable side effects (memory
+// accesses, panics and so on) except for execution time changes. It
+// also ensures that the block does not contain any phis which we can't
+// speculatively execute.
+// Warning: this function cannot currently detect values that represent
+// instructions the execution of which need to be guarded with CPU
+// hardware feature checks. See issue #34950.
+fn canSpeculativelyExecute(b *Block) bool {
+	// don't fuse memory ops, Phi ops, divides (can panic),
+	// or anything else with side-effects
+	for _, v := range b.values {
+		if v.op == opPhi || isDivMod(v.op) || isPtrArithmetic(v.op) ||
+			v.Type.isMemory() || opcodeTable[v.op].hasSideEffects {
+			return false
+		}
+
+		// Allow inlining markers to be speculatively executed
+		// even though they have a memory argument.
+		// See issue #74915.
+		if v.op != opInlMark && v.memoryArg() != nil {
+			return false
+		}
+	}
+	return true
+}
+
+fn isDivMod(op Op) bool {
+	switch op {
+	case opDiv8, opDiv8u, opDiv16, opDiv16u,
+		opDiv32, opDiv32u, opDiv64, opDiv64u, opDiv128u,
+		opDiv32F, opDiv64F,
+		opMod8, opMod8u, opMod16, opMod16u,
+		opMod32, opMod32u, opMod64, opMod64u:
+		return true
+	default:
+		return false
+	}
+}
+
+fn isPtrArithmetic(op Op) bool {
+	// Pointer arithmetic can't be speculatively executed because the result
+	// may be an invalid pointer (if, for example, the condition is that the
+	// base pointer is not nil). See issue 56990.
+	switch op {
+	case opOffPtr, opAddPtr, opSubPtr:
+		return true
+	default:
+		return false
+	}
+}

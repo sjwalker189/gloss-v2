@@ -1,0 +1,604 @@
+// Copyright 2023 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssa
+
+// ----------------------------------------------------------------------------
+// Sparse Conditional Constant Propagation
+//
+// Described in
+// Mark N. Wegman, F. Kenneth Zadeck: Constant Propagation with Conditional Branches.
+// TOPLAS 1991.
+//
+// This algorithm uses three level lattice for SSA value
+//
+//      Top        undefined
+//     / | \
+// .. 1  2  3 ..   constant
+//     \ | /
+//     Bottom      not constant
+//
+// It starts with optimistically assuming that all SSA values are initially Top
+// and then propagates constant facts only along reachable control flow paths.
+// Since some basic blocks are not visited yet, corresponding inputs of phi become
+// Top, we use the meet(phi) to compute its lattice.
+//
+// 	  Top ∩ any = any
+// 	  Bottom ∩ any = Bottom
+// 	  ConstantA ∩ ConstantA = ConstantA
+// 	  ConstantA ∩ ConstantB = Bottom
+//
+// Each lattice value is lowered most twice(Top to Constant, Constant to Bottom)
+// due to lattice depth, resulting in a fast convergence speed of the algorithm.
+// In this way, sccp can discover optimization opportunities that cannot be found
+// by just combining constant folding and constant propagation and dead code
+// elimination separately.
+
+// Three level lattice holds compile time knowledge about SSA value
+const (
+	top i8 = 0 // undefined
+	constant i8 = 1             // constant
+	bottom i8 = 2               // not a constant
+)
+
+struct Lattice {
+	tag i8   // lattice type
+	val *Value // constant value
+}
+
+struct Worklist {
+	f            *Func               // the target function to be optimized out
+	edges        []Edge              // propagate constant facts through edges
+	inUses       *SparseSet          // IDs already in uses, for duplicate check
+	uses         []*Value            // re-visiting set
+	visited      map<Edge, bool>       // visited edges
+	latticeCells map<*Value, Lattice>  // constant lattices
+	defUse       map<*Value, []*Value> // def-use chains for some values
+	defBlock     map<*Value, []*Block> // use blocks of def
+	visitedBlock []bool              // visited block
+
+	mut fn getLatticeCell(val *Value) Lattice {
+		if !possibleConst(val) {
+			// they are always worst
+			return Lattice(bottom, nil)
+		}
+		lt, exist := self.latticeCells[val]
+		if !exist {
+			return Lattice(top, nil) // optimistically for un-visited value
+		}
+		return lt
+	}
+
+	// buildDefUses builds def-use chain for some values early, because once the
+	// lattice of a value is changed, we need to update lattices of use. But we don't
+	// need all uses of it, only uses that can become constants would be added into
+	// re-visit worklist since no matter how many times they are revisited, uses which
+	// can't become constants lattice remains unchanged, i.e. Bottom.
+	mut fn buildDefUses() {
+		for _, block := range self.f.blocks {
+			for _, val := range block.values {
+				for _, arg := range val.args {
+					// find its uses, only uses that can become constants take into account
+					if possibleConst(arg) && possibleConst(val) {
+						// Phi may refer to itself as uses, avoid duplicate visits
+						if arg == val {
+							continue
+						}
+						if _, exist := self.defUse[arg]; !exist {
+							self.defUse[arg] = make([]*Value, 0, arg.uses)
+						}
+						self.defUse[arg] = append(self.defUse[arg], val)
+					}
+				}
+			}
+			for _, ctl := range block.controlValues() {
+				// for control values that can become constants, find their use blocks
+				if possibleConst(ctl) {
+					self.defBlock[ctl] = append(self.defBlock[ctl], block)
+				}
+			}
+		}
+	}
+
+	// addUses finds all uses of value and appends them into work list for further process
+	mut fn addUses(val *Value) {
+		for _, use := range self.defUse[val] {
+			// Provenly not a constant, ignore
+			useLt := self.getLatticeCell(use)
+			if useLt.tag == bottom {
+				continue
+			}
+			// Avoid duplicate visits
+			if !self.inUses.contains(use.ID) {
+				self.inUses.add(use.ID)
+				self.uses = append(self.uses, use)
+			}
+		}
+		for _, block := range self.defBlock[val] {
+			if self.visitedBlock[block.ID] {
+				self.propagate(block)
+			}
+		}
+	}
+
+	// meet meets all of phi arguments and computes result lattice
+	mut fn meet(val *Value) Lattice {
+		optimisticLt := Lattice(top, nil)
+		for i := 0; i < len(val.args); i++ {
+			edge := Edge(val.block, i)
+			// If incoming edge for phi is not visited, assume top optimistically.
+			// According to rules of meet:
+			// 		Top ∩ any = any
+			// Top participates in meet() but does not affect the result, so here
+			// we will ignore Top and only take other lattices into consideration.
+			if _, exist := self.visited[edge]; exist {
+				lt := self.getLatticeCell(val.args[i])
+				if lt.tag == constant {
+					if optimisticLt.tag == top {
+						optimisticLt = lt
+					} else {
+						if !equals(optimisticLt, lt) {
+							// ConstantA ∩ ConstantB = Bottom
+							return Lattice(bottom, nil)
+						}
+					}
+				} else if lt.tag == bottom {
+					// Bottom ∩ any = Bottom
+					return Lattice(bottom, nil)
+				} else {
+					// Top ∩ any = any
+				}
+			} else {
+				// Top ∩ any = any
+			}
+		}
+
+		// ConstantA ∩ ConstantA = ConstantA or Top ∩ any = any
+		return optimisticLt
+	}
+
+	mut fn visitValue(val *Value) {
+		// Impossible to be a constant, fast fail
+		if !possibleConst(val) {
+			return
+		}
+
+		// Provenly not a constant, fast fail
+		oldLt := self.getLatticeCell(val)
+		if oldLt.tag == bottom {
+			return
+		}
+
+		// Re-visit all uses of value if its lattice is changed
+		defer fn() {
+			newLt := self.getLatticeCell(val)
+			if !equals(newLt, oldLt) {
+				if oldLt.tag > newLt.tag {
+					self.f.fatalf("Must lower lattice\n")
+				}
+				self.addUses(val)
+			}
+		}()
+
+		switch val.op {
+		// they are constant values, aren't they?
+		case opConst64, opConst32, opConst16, opConst8,
+			opConstBool, opConst32F, opConst64F: //TODO: support ConstNil ConstString etc
+			self.latticeCells[val] = Lattice(constant, val)
+		// lattice value of copy(x) actually means lattice value of (x)
+		case opCopy:
+			self.latticeCells[val] = self.getLatticeCell(val.args[0])
+		// phi should be processed specially
+		case opPhi:
+			self.latticeCells[val] = self.meet(val)
+		// fold 1-input operations:
+		case
+			// negate
+			opNeg8, opNeg16, opNeg32, opNeg64, opNeg32F, opNeg64F,
+			opCom8, opCom16, opCom32, opCom64,
+			// math
+			opFloor, opCeil, opTrunc, opRoundToEven, opSqrt,
+			// conversion
+			opTrunc16to8, opTrunc32to8, opTrunc32to16, opTrunc64to8,
+			opTrunc64to16, opTrunc64to32, opCvt32to32F, opCvt32to64F,
+			opCvt64to32F, opCvt64to64F, opCvt32Fto32, opCvt32Fto64,
+			opCvt64Fto32, opCvt64Fto64, opCvt32Fto64F, opCvt64Fto32F,
+			opCvtBoolToUint8,
+			opZeroExt8to16, opZeroExt8to32, opZeroExt8to64, opZeroExt16to32,
+			opZeroExt16to64, opZeroExt32to64, opSignExt8to16, opSignExt8to32,
+			opSignExt8to64, opSignExt16to32, opSignExt16to64, opSignExt32to64,
+			// bit
+			opCtz8, opCtz16, opCtz32, opCtz64,
+			// mask
+			opSlicemask,
+			// safety check
+			opIsNonNil,
+			// not
+			opNot:
+			lt1 := self.getLatticeCell(val.args[0])
+
+			if lt1.tag == constant {
+				// here we take a shortcut by reusing generic rules to fold constants
+				self.latticeCells[val] = computeLattice(self.f, val, lt1.val)
+			} else {
+				self.latticeCells[val] = Lattice(lt1.tag, nil)
+			}
+		// fold 2-input operations
+		case
+			// add
+			opAdd64, opAdd32, opAdd16, opAdd8,
+			opAdd32F, opAdd64F,
+			// sub
+			opSub64, opSub32, opSub16, opSub8,
+			opSub32F, opSub64F,
+			// mul
+			opMul64, opMul32, opMul16, opMul8,
+			opMul32F, opMul64F,
+			// div
+			opDiv32F, opDiv64F,
+			opDiv8, opDiv16, opDiv32, opDiv64,
+			opDiv8u, opDiv16u, opDiv32u, opDiv64u, //TODO: support div128u
+			// mod
+			opMod8, opMod16, opMod32, opMod64,
+			opMod8u, opMod16u, opMod32u, opMod64u,
+			// compare
+			opEq64, opEq32, opEq16, opEq8,
+			opEq32F, opEq64F,
+			opLess64, opLess32, opLess16, opLess8,
+			opLess64U, opLess32U, opLess16U, opLess8U,
+			opLess32F, opLess64F,
+			opLeq64, opLeq32, opLeq16, opLeq8,
+			opLeq64U, opLeq32U, opLeq16U, opLeq8U,
+			opLeq32F, opLeq64F,
+			opEqB, opNeqB,
+			// shift
+			opLsh64x64, opRsh64x64, opRsh64Ux64, opLsh32x64,
+			opRsh32x64, opRsh32Ux64, opLsh16x64, opRsh16x64,
+			opRsh16Ux64, opLsh8x64, opRsh8x64, opRsh8Ux64,
+			// safety check
+			opIsInBounds, opIsSliceInBounds,
+			// bit
+			opAnd8, opAnd16, opAnd32, opAnd64,
+			opOr8, opOr16, opOr32, opOr64,
+			opXor8, opXor16, opXor32, opXor64:
+			lt1 := self.getLatticeCell(val.args[0])
+			lt2 := self.getLatticeCell(val.args[1])
+
+			if lt1.tag == constant && lt2.tag == constant {
+				// here we take a shortcut by reusing generic rules to fold constants
+				self.latticeCells[val] = computeLattice(self.f, val, lt1.val, lt2.val)
+			} else {
+				if lt1.tag == bottom || lt2.tag == bottom {
+					self.latticeCells[val] = Lattice(bottom, nil)
+				} else {
+					self.latticeCells[val] = Lattice(top, nil)
+				}
+			}
+		default:
+			// Any other type of value cannot be a constant, they are always worst(Bottom)
+		}
+	}
+
+	// propagate propagates constants facts through CFG. If the block has single successor,
+	// add the successor anyway. If the block has multiple successors, only add the
+	// branch destination corresponding to lattice value of condition value.
+	mut fn propagate(block *Block) {
+		switch block.kind {
+		case blockExit, blockRet, blockRetJmp, blockInvalid:
+			// control flow ends, do nothing then
+			break
+		case blockDefer:
+			// we know nothing about control flow, add all branch destinations
+			self.edges = append(self.edges, block.succs...)
+		case blockFirst:
+			{
+	self.edges = append(self.edges, block.succs[0])
+	} // always takes the first branch
+		case blockPlain:
+			self.edges = append(self.edges, block.succs[0])
+		case blockIf, blockJumpTable:
+			cond := block.controlValues()[0]
+			condLattice := self.getLatticeCell(cond)
+			if condLattice.tag == bottom {
+				// we know nothing about control flow, add all branch destinations
+				self.edges = append(self.edges, block.succs...)
+			} else if condLattice.tag == constant {
+				// add branchIdx destinations depends on its condition
+				var branchIdx i64
+				if block.kind == blockIf {
+					branchIdx = 1 - condLattice.val.auxInt
+				} else {
+					branchIdx = condLattice.val.auxInt
+					if branchIdx < 0 || branchIdx >= i64(len(block.succs)) {
+						// unreachable code, do nothing then
+						break
+					}
+				}
+				self.edges = append(self.edges, block.succs[branchIdx])
+			} else {
+				// condition value is not visited yet, don't propagate it now
+			}
+		default:
+			self.f.fatalf("All kind of block should be processed above.")
+		}
+	}
+
+	// replaceConst will replace non-constant values that have been proven by sccp
+	// to be constants.
+	mut fn replaceConst() (int, int) {
+		constCnt, rewireCnt := 0, 0
+		for val, lt := range self.latticeCells {
+			if lt.tag == constant {
+				if !isConst(val) {
+					if self.f.pass.debug > 0 {
+						self.f.warnl(val.pos, "Replace %v with %v", val.longString(), lt.val.longString())
+					}
+					val.reset(lt.val.op)
+					val.auxInt = lt.val.auxInt
+					constCnt++
+				}
+				// If const value controls this block, rewires successors according to its value
+				ctrlBlock := self.defBlock[val]
+				for _, block := range ctrlBlock {
+					if rewireSuccessor(block, lt.val) {
+						rewireCnt++
+						if self.f.pass.debug > 0 {
+							self.f.warnl(block.pos, "Rewire %v %v successors", block.kind, block)
+						}
+					}
+				}
+			}
+		}
+		return constCnt, rewireCnt
+	}
+}
+
+// sccp stands for sparse conditional constant propagation, it propagates constants
+// through CFG conditionally and applies constant folding, constant replacement and
+// dead code elimination all together.
+fn sccp(f *Func) {
+	var t Worklist
+	t.f = f
+	t.edges = make([]Edge, 0)
+	t.visited = make(map<Edge, bool>)
+	t.edges = append(t.edges, Edge(f.entry, 0))
+	t.defUse = make(map<*Value, []*Value>)
+	t.defBlock = make(map<*Value, []*Block>)
+	t.latticeCells = make(map<*Value, Lattice>)
+	t.visitedBlock = f.cache.allocBoolSlice(f.numBlocks())
+	t.inUses = f.newSparseSet(f.numValues())
+	defer f.retSparseSet(t.inUses)
+	defer f.cache.freeBoolSlice(t.visitedBlock)
+
+	// build it early since we rely heavily on the def-use chain later
+	t.buildDefUses()
+
+	// pick up either an edge or SSA value from worklist, process it
+	for {
+		if len(t.edges) > 0 {
+			edge := t.edges[0]
+			t.edges = t.edges[1:]
+			if _, exist := t.visited[edge]; !exist {
+				dest := edge.b
+				destVisited := t.visitedBlock[dest.ID]
+
+				// mark edge as visited
+				t.visited[edge] = true
+				t.visitedBlock[dest.ID] = true
+				for _, val := range dest.values {
+					if val.op == opPhi || !destVisited {
+						t.visitValue(val)
+					}
+				}
+				// propagates constants facts through CFG, taking condition test
+				// into account
+				if !destVisited {
+					t.propagate(dest)
+				}
+			}
+			continue
+		}
+		if len(t.uses) > 0 {
+			use := t.uses[0]
+			t.uses = t.uses[1:]
+			t.inUses.remove(use.ID)
+			t.visitValue(use)
+			continue
+		}
+		break
+	}
+
+	// apply optimizations based on discovered constants
+	constCnt, rewireCnt := t.replaceConst()
+	if f.pass.debug > 0 {
+		if constCnt > 0 || rewireCnt > 0 {
+			f.warnl(f.entry.pos, "Phase SCCP for %v : %v constants, %v dce", f.name, constCnt, rewireCnt)
+		}
+	}
+}
+
+fn equals(a, b Lattice) bool {
+	if a == b {
+		// fast path
+		return true
+	}
+	if a.tag != b.tag {
+		return false
+	}
+	if a.tag == constant {
+		// The same content of const value may be different, we should
+		// compare with auxInt instead
+		v1 := a.val
+		v2 := b.val
+		if v1.op == v2.op && v1.auxInt == v2.auxInt {
+			return true
+		} else {
+			return false
+		}
+	}
+	return true
+}
+
+// possibleConst checks if Value can be folded to const. For those Values that can
+// never become constants(e.g. StaticCall), we don't make futile efforts.
+fn possibleConst(val *Value) bool {
+	if isConst(val) {
+		return true
+	}
+	switch val.op {
+	case opCopy:
+		return true
+	case opPhi:
+		return true
+	case
+		// negate
+		opNeg8, opNeg16, opNeg32, opNeg64, opNeg32F, opNeg64F,
+		opCom8, opCom16, opCom32, opCom64,
+		// math
+		opFloor, opCeil, opTrunc, opRoundToEven, opSqrt,
+		// conversion
+		opTrunc16to8, opTrunc32to8, opTrunc32to16, opTrunc64to8,
+		opTrunc64to16, opTrunc64to32, opCvt32to32F, opCvt32to64F,
+		opCvt64to32F, opCvt64to64F, opCvt32Fto32, opCvt32Fto64,
+		opCvt64Fto32, opCvt64Fto64, opCvt32Fto64F, opCvt64Fto32F,
+		opCvtBoolToUint8,
+		opZeroExt8to16, opZeroExt8to32, opZeroExt8to64, opZeroExt16to32,
+		opZeroExt16to64, opZeroExt32to64, opSignExt8to16, opSignExt8to32,
+		opSignExt8to64, opSignExt16to32, opSignExt16to64, opSignExt32to64,
+		// bit
+		opCtz8, opCtz16, opCtz32, opCtz64,
+		// mask
+		opSlicemask,
+		// safety check
+		opIsNonNil,
+		// not
+		opNot:
+		return true
+	case
+		// add
+		opAdd64, opAdd32, opAdd16, opAdd8,
+		opAdd32F, opAdd64F,
+		// sub
+		opSub64, opSub32, opSub16, opSub8,
+		opSub32F, opSub64F,
+		// mul
+		opMul64, opMul32, opMul16, opMul8,
+		opMul32F, opMul64F,
+		// div
+		opDiv32F, opDiv64F,
+		opDiv8, opDiv16, opDiv32, opDiv64,
+		opDiv8u, opDiv16u, opDiv32u, opDiv64u,
+		opMod8, opMod16, opMod32, opMod64,
+		opMod8u, opMod16u, opMod32u, opMod64u,
+		// compare
+		opEq64, opEq32, opEq16, opEq8,
+		opEq32F, opEq64F,
+		opLess64, opLess32, opLess16, opLess8,
+		opLess64U, opLess32U, opLess16U, opLess8U,
+		opLess32F, opLess64F,
+		opLeq64, opLeq32, opLeq16, opLeq8,
+		opLeq64U, opLeq32U, opLeq16U, opLeq8U,
+		opLeq32F, opLeq64F,
+		opEqB, opNeqB,
+		// shift
+		opLsh64x64, opRsh64x64, opRsh64Ux64, opLsh32x64,
+		opRsh32x64, opRsh32Ux64, opLsh16x64, opRsh16x64,
+		opRsh16Ux64, opLsh8x64, opRsh8x64, opRsh8Ux64,
+		// safety check
+		opIsInBounds, opIsSliceInBounds,
+		// bit
+		opAnd8, opAnd16, opAnd32, opAnd64,
+		opOr8, opOr16, opOr32, opOr64,
+		opXor8, opXor16, opXor32, opXor64:
+		return true
+	default:
+		return false
+	}
+}
+
+fn isConst(val *Value) bool {
+	switch val.op {
+	case opConst64, opConst32, opConst16, opConst8,
+		opConstBool, opConst32F, opConst64F:
+		return true
+	default:
+		return false
+	}
+}
+
+fn computeLattice(f *Func, val *Value, args ...*Value) Lattice {
+	// In general, we need to perform constant evaluation based on constant args:
+	//
+	//  res := lattice{constant, nil}
+	// 	switch op {
+	// 	case OpAdd16:
+	//		res.val = newConst(argLt1.val.AuxInt16() + argLt2.val.AuxInt16())
+	// 	case OpAdd32:
+	// 		res.val = newConst(argLt1.val.AuxInt32() + argLt2.val.AuxInt32())
+	//	case OpDiv8:
+	//		if !isDivideByZero(argLt2.val.AuxInt8()) {
+	//			res.val = newConst(argLt1.val.AuxInt8() / argLt2.val.AuxInt8())
+	//		}
+	//  ...
+	// 	}
+	//
+	// However, this would create a huge switch for all opcodes that can be
+	// evaluated during compile time. Moreover, some operations can be evaluated
+	// only if its arguments satisfy additional conditions(e.g. divide by zero).
+	// It's fragile and error-prone. We did a trick by reusing the existing rules
+	// in generic rules for compile-time evaluation. But generic rules rewrite
+	// original value, this behavior is undesired, because the lattice of values
+	// may change multiple times, once it was rewritten, we lose the opportunity
+	// to change it permanently, which can lead to errors. For example, We cannot
+	// change its value immediately after visiting Phi, because some of its input
+	// edges may still not be visited at this moment.
+	constValue := f.newValue(val.op, val.Type, f.entry, val.pos)
+	constValue.addArgs(args...)
+	matched := rewriteValuegeneric(constValue)
+	if matched {
+		if isConst(constValue) {
+			return Lattice(constant, constValue)
+		}
+	}
+	// Either we can not match generic rules for given value or it does not
+	// satisfy additional constraints(e.g. divide by zero), in these cases, clean
+	// up temporary value immediately in case they are not dominated by their args.
+	constValue.reset(opInvalid)
+	return Lattice(bottom, nil)
+}
+
+// rewireSuccessor rewires corresponding successors according to constant value
+// discovered by previous analysis. As the result, some successors become unreachable
+// and thus can be removed in further deadcode phase
+fn rewireSuccessor(block *Block, constVal *Value) bool {
+	switch block.kind {
+	case blockIf:
+		block.removeEdge(int(constVal.auxInt))
+		block.kind = blockPlain
+		block.likely = branchUnknown
+		block.resetControls()
+		return true
+	case blockJumpTable:
+		// Remove everything but the known taken branch.
+		idx := int(constVal.auxInt)
+		if idx < 0 || idx >= len(block.succs) {
+			// This can only happen in unreachable code,
+			// as an invariant of jump tables is that their
+			// input index is in range.
+			// See issue 64826.
+			return false
+		}
+		block.swapSuccessorsByIdx(0, idx)
+		for len(block.succs) > 1 {
+			block.removeEdge(1)
+		}
+		block.kind = blockPlain
+		block.likely = branchUnknown
+		block.resetControls()
+		return true
+	default:
+		return false
+	}
+}
+

@@ -1,0 +1,188 @@
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssa
+
+import (
+	"testing"
+
+	"cmd/glossc/goport/base"
+	"cmd/glossc/goport/ir"
+	"cmd/glossc/goport/typecheck"
+	"cmd/glossc/goport/types"
+	"cmd/glossc/goport/internal/obj"
+	"cmd/glossc/goport/internal/obj/arm64"
+	"cmd/glossc/goport/internal/obj/s390x"
+	"cmd/glossc/goport/internal/obj/x86"
+	"cmd/glossc/goport/internal/src"
+	"cmd/glossc/goport/internal/sys"
+)
+
+pub var checkFunc = checkFunc_
+pub var opt = opt_
+pub var deadcode = deadcode_
+pub var copyelim = copyelim_
+
+var testCtxts = map<string, *obj.Link>({
+	"amd64": obj.linknew(&x86.linkamd64),
+	"s390x": obj.linknew(&s390x.links390x),
+	"arm64": obj.linknew(&arm64.linkarm64),
+})
+
+fn testConfig(tb testing.TB) *Conf      { return testConfigArch(tb, "amd64") }
+fn testConfigS390X(tb testing.TB) *Conf { return testConfigArch(tb, "s390x") }
+fn testConfigARM64(tb testing.TB) *Conf { return testConfigArch(tb, "arm64") }
+
+fn testConfigArch(tb testing.TB, arch string) *Conf {
+	ctxt, ok := testCtxts[arch]
+	if !ok {
+		tb.fatalf("unknown arch %s", arch)
+	}
+	if ctxt.arch.arch.ptrSize != 8 {
+		tb.fatal("testTypes is 64-bit only")
+	}
+	c := &Conf(
+		config: newConfig(arch, testTypes, ctxt, true, false),
+		tb:     tb,
+	)
+	return c
+}
+
+pub struct Conf {
+	config *Config
+	tb     testing.TB
+	fe     Frontend
+
+	pub mut fn frontend() Frontend {
+		if self.fe == nil {
+			pkg := types.newPkg("my/import/path", "path")
+			fn_ := ir.newFunc(src.noXPos, src.noXPos, pkg.lookup("function"), types.newSignature(nil, nil, nil))
+			fn_.declareParams(true)
+			fn_.lSym = &obj.LSym(name: "my/import/path.function")
+
+			self.fe = TestFrontend(
+				t:    self.tb,
+				ctxt: self.config.ctxt_,
+				f:    fn_,
+			)
+		}
+		return self.fe
+	}
+
+	pub mut fn temp(typ *types.Type) *ir.Name {
+		n := ir.newNameAt(src.noXPos, &types.Sym(name: "aFakeAuto"), typ)
+		n.class = ir.pauto
+		return n
+	}
+
+	// Fun takes the name of an entry bloc and a series of Bloc calls, and
+	// returns a fun containing the composed Func. entry must be a name
+	// supplied to one of the Bloc functions. Each of the bloc names and
+	// valu names should be unique across the Fun.
+	pub mut fn fun(entry string, blocs ...BlocImpl) Fun {
+		// TODO: Either mark some SSA tests as t.Parallel,
+		// or set up a shared Cache and Reset it between tests.
+		// But not both.
+		f := self.config.newFunc(self.frontend(), &Cache())
+		f.pass = &emptyPass
+		f.cachedLineStarts = newXposmap({0: (0, 100), 1: (0, 100), 2: (0, 100), 3: (0, 100), 4: (0, 100)})
+
+		blocks := make(map<string, *Block>)
+		values := make(map<string, *Value>)
+		// Create all the blocks and values.
+		for _, bloc := range blocs {
+			b := f.newBlock(bloc.control.kind)
+			blocks[bloc.name] = b
+			for _, valu := range bloc.valus {
+				// args are filled in the second pass.
+				values[valu.name] = b.newValue0IA(src.noXPos, valu.op, valu.t, valu.auxint, valu.aux)
+			}
+		}
+		// Connect the blocks together and specify control values.
+		f.entry = blocks[entry]
+		for _, bloc := range blocs {
+			b := blocks[bloc.name]
+			c := bloc.control
+			// Specify control values.
+			if c.control != "" {
+				cval, ok := values[c.control]
+				if !ok {
+					f.fatalf("control value for block %s missing", bloc.name)
+				}
+				b.setControl(cval)
+			}
+			// Fill in args.
+			for _, valu := range bloc.valus {
+				v := values[valu.name]
+				for _, arg := range valu.args {
+					a, ok := values[arg]
+					if !ok {
+						b.fatalf("arg %s missing for value %s in block %s",
+							arg, valu.name, bloc.name)
+					}
+					v.addArg(a)
+				}
+			}
+			// Connect to successors.
+			for _, succ := range c.succs {
+				b.addEdgeTo(blocks[succ])
+			}
+		}
+		return Fun(f, blocks, values)
+	}
+}
+
+// TestFrontend is a test-only frontend.
+// It assumes 64 bit integers and pointers.
+pub struct TestFrontend {
+	t    testing.TB
+	ctxt *obj.Link
+	f    *ir.Func
+
+	pub fn stringData(s string) *obj.LSym {
+		return nil
+	}
+
+	pub fn splitSlot(parent *LocalSlot, suffix string, offset i64, t *types.Type) LocalSlot {
+		return LocalSlot(n: parent.n, Type: t, off: offset)
+	}
+
+	pub fn syslook(s string) *obj.LSym {
+		return self.ctxt.lookup(s)
+	}
+
+	pub fn useWriteBarrier() bool {
+		return true // only writebarrier_test cares
+	}
+
+	pub fn logf(msg string, args ...any) { self.t.logf(msg, args...) }
+
+	pub fn log() bool                    { return true }
+
+	pub fn fatalf(_ src.XPos, msg string, args ...any) { self.t.fatalf(msg, args...) }
+
+	pub fn warnl(_ src.XPos, msg string, args ...any)  { self.t.logf(msg, args...) }
+
+	pub fn debug_checknil() bool                       { return false }
+
+	pub fn Func() *ir.Func {
+		return self.f
+	}
+}
+
+
+
+
+var testTypes Types
+
+fn init() {
+	// TODO(mdempsky): Push into types.InitUniverse or typecheck.InitUniverse.
+	types.ptrSize = 8
+	types.regSize = 8
+	types.maxWidth = 1 << 50
+
+	base.ctxt = &obj.Link(arch: &obj.LinkArch(arch: &sys.Arch(alignment: 1, canMergeLoads: true)))
+	typecheck.initUniverse()
+	testTypes.setTypPtrs()
+}

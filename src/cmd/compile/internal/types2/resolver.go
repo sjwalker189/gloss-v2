@@ -90,7 +90,9 @@ func validatedImportPath(path string) (string, error) {
 // declarePkgObj declares obj in the package scope, records its ident -> obj mapping,
 // and updates check.objMap. The object must not be a function or method.
 func (check *Checker) declarePkgObj(ident *syntax.Name, obj Object, d *declInfo) {
-	assert(ident.Value == obj.Name() || syntax.ExportedName(ident.Value) == strings.TrimSuffix(obj.Name(), "_")) // Gloss: pub (see pubValueName)
+	// Gloss: pub names are exported, with _ after them if a type has the
+	// name (see pubValueName).
+	assert(ident.Value == obj.Name() || syntax.ExportedName(ident.Value) == obj.Name() || syntax.ExportedName(ident.Value)+"_" == obj.Name())
 
 	// spec: "A package-scope or file-scope identifier with name init
 	// may only be declared to be a function with this (func()) signature."

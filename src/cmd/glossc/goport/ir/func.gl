@@ -1,0 +1,762 @@
+// Copyright 2020 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ir
+
+import "go/constant"
+
+import (
+	"cmd/glossc/goport/base"
+	"cmd/glossc/goport/types"
+	"cmd/glossc/goport/internal/hash"
+	"cmd/glossc/goport/internal/obj"
+	"cmd/glossc/goport/internal/objabi"
+	"cmd/glossc/goport/internal/src"
+	"encoding/base64"
+	"fmt"
+	"unicode/utf8"
+)
+
+// A Func corresponds to a single function in a Go program
+// (and vice versa: each function is denoted by exactly one *Func).
+//
+// There are multiple nodes that represent a Func in the IR.
+//
+// The ONAME node (Func.Nname) is used for plain references to it.
+// The ODCLFUNC node (the Func itself) is used for its declaration code.
+// The OCLOSURE node (Func.OClosure) is used for a reference to a
+// function literal.
+//
+// An imported function will have an ONAME node which points to a Func
+// with an empty body.
+// A declared function or method has an ODCLFUNC (the Func itself) and an ONAME.
+// A function literal is represented directly by an OCLOSURE, but it also
+// has an ODCLFUNC (and a matching ONAME) representing the compiled
+// underlying form of the closure, which accesses the captured variables
+// using a special data structure passed in a register.
+//
+// A method declaration is represented like functions, except f.Sym
+// will be the qualified method name (e.g., "T.m").
+//
+// A method expression (T.M) is represented as an OMETHEXPR node,
+// in which n.Left and n.Right point to the type and method, respectively.
+// Each distinct mention of a method expression in the source code
+// constructs a fresh node.
+//
+// A method value (t.M) is represented by ODOTMETH/ODOTINTER
+// when it is called directly and by OMETHVALUE otherwise.
+// These are like method expressions, except that for ODOTMETH/ODOTINTER,
+// the method name is stored in Sym instead of Right.
+// Each OMETHVALUE ends up being implemented as a new
+// function, a bit like a closure, with its own ODCLFUNC.
+// The OMETHVALUE uses n.Func to record the linkage to
+// the generated ODCLFUNC, but there is no
+// pointer from the Func back to the OMETHVALUE.
+pub struct Func {
+	// if you add or remove a field, don't forget to update sizeof_test.go
+
+	pub miniNode MiniNode
+	pub body Nodes
+
+	pub nname    *Name        // ONAME node
+	pub oClosure *ClosureExpr // OCLOSURE node
+
+	// ONAME nodes for all params/locals for this func/closure, does NOT
+	// include closurevars until transforming closures during walk.
+	// Names must be listed PPARAMs, PPARAMOUTs, then PAUTOs,
+	// with PPARAMs and PPARAMOUTs in order corresponding to the function signature.
+	// Anonymous and blank params are declared as ~pNN (for PPARAMs) and ~rNN (for PPARAMOUTs).
+	pub dcl []*Name
+
+	// ClosureVars lists the free variables that are used within a
+	// function literal, but formally declared in an enclosing
+	// function. The variables in this slice are the closure function's
+	// own copy of the variables, which are used within its function
+	// body. They will also each have IsClosureVar set, and will have
+	// Byval set if they're captured by value.
+	pub closureVars []*Name
+
+	// Enclosed functions that need to be compiled.
+	// Populated during walk.
+	pub closures []*Func
+
+	// Parent of a closure
+	pub closureParent *Func
+
+	// Parents records the parent scope of each scope within a
+	// function. The root scope (0) has no parent, so the i'th
+	// scope's parent is stored at Parents[i-1].
+	pub parents []ScopeID
+
+	// Marks records scope boundary changes.
+	pub marks []Mark
+
+	pub fieldTrack map<*obj.LSym, struct{}>
+	pub debugInfo  any
+	pub lSym       *obj.LSym // Linker object in this function's native ABI (Func.ABI)
+
+	pub inl *Inline
+
+	// RangeParent, if non-nil, is the first non-range body function containing
+	// the closure for the body of a range function.
+	pub rangeParent *Func
+
+	// funcLitGen, rangeLitGen and goDeferGen track how many closures have been
+	// created in this function for function literals, range-over-func loops,
+	// and go/defer wrappers, respectively. Used by closureName for creating
+	// unique function names.
+	// Tracking goDeferGen separately avoids wrappers throwing off
+	// function literal numbering (e.g., runtime/trace_test.TestTraceSymbolize.func11).
+	funcLitGen  i32
+	rangeLitGen i32
+	goDeferGen  i32
+
+	pub label i32 // largest auto-generated label in this function
+
+	pub endlineno src.XPos
+	pub WBPos     src.XPos // position of first write barrier; see SetWBPos
+
+	pub pragma PragmaFlag // go:xxx function annotations
+
+	flags Bitset16
+
+	// ABI is a function's "definition" ABI. This is the ABI that
+	// this function's generated code is expecting to be called by.
+	//
+	// For most functions, this will be obj.ABIInternal. It may be
+	// a different ABI for functions defined in assembly or ABI wrappers.
+	//
+	// This is included in the export data and tracked across packages.
+	pub ABI obj.ABI
+	// ABIRefs is the set of ABIs by which this function is referenced.
+	// For ABIs other than this function's definition ABI, the
+	// compiler generates ABI wrapper functions. This is only tracked
+	// within a package.
+	pub ABIRefs obj.ABISet
+
+	pub numDefers  i32 // number of defer calls in the function
+	pub numReturns i32 // number of explicit returns in the function
+
+	// NWBRCalls records the LSyms of functions called by this
+	// function for go:nowritebarrierrec analysis. Only filled in
+	// if nowritebarrierrecCheck != nil.
+	pub NWBRCalls *[]SymAndPos
+
+	// For wrapper functions, WrappedFunc point to the original Func.
+	// Currently only used for go/defer wrappers.
+	pub wrappedFunc *Func
+
+	// WasmImport is used by the //go:wasmimport directive to store info about
+	// a WebAssembly function import.
+	pub wasmImport *WasmImport
+	// WasmExport is used by the //go:wasmexport directive to store info about
+	// a WebAssembly function export.
+	pub wasmExport *WasmExport
+
+	pub mut fn op() Op { return self.miniNode.op() }
+
+	pub mut fn pos() src.XPos { return self.miniNode.pos() }
+
+	pub mut fn setPos(a0 src.XPos) { self.miniNode.setPos(a0) }
+
+	pub mut fn esc() u16 { return self.miniNode.esc() }
+
+	pub mut fn setEsc(a0 u16) { self.miniNode.setEsc(a0) }
+
+	pub mut fn typecheck() u8 { return self.miniNode.typecheck() }
+
+	pub mut fn setTypecheck(a0 u8) { self.miniNode.setTypecheck(a0) }
+
+	pub mut fn walked() bool { return self.miniNode.walked() }
+
+	pub mut fn setWalked(a0 bool) { self.miniNode.setWalked(a0) }
+
+	pub mut fn Init() Nodes { return self.miniNode.Init() }
+
+	mut fn no(a0 string) string { return self.miniNode.no(a0) }
+
+	pub mut fn setType(a0 *types.Type) { self.miniNode.setType(a0) }
+
+	pub mut fn name() *Name { return self.miniNode.name() }
+
+	pub mut fn val() constant.Value { return self.miniNode.val() }
+
+	pub mut fn setVal(a0 constant.Value) { self.miniNode.setVal(a0) }
+
+	pub mut fn nonNil() bool { return self.miniNode.nonNil() }
+
+	pub mut fn markNonNil() { self.miniNode.markNonNil() }
+
+	pub mut fn isStmt() {}
+
+	pub mut fn copy_() Node                                   { panic(self.miniNode.no("copy")) }
+
+	pub mut fn doChildren(do fn(Node) bool) bool           { return doNodes(self.body, do) }
+
+	pub mut fn doChildrenWithHidden(do fn(Node) bool) bool { return doNodes(self.body, do) }
+
+	pub mut fn editChildren(edit fn(Node) Node)            { editNodes(self.body, edit) }
+
+	pub mut fn editChildrenWithHidden(edit fn(Node) Node)  { editNodes(self.body, edit) }
+
+	pub mut fn Type() *types.Type                { return self.nname.miniExpr.Type() }
+
+	pub mut fn sym() *types.Sym                  { return self.nname.sym() }
+
+	pub mut fn linksym() *obj.LSym               { return self.nname.linksym() }
+
+	pub mut fn linksymABI(abi obj.ABI) *obj.LSym { return self.nname.linksymABI(abi) }
+
+	pub mut fn dupok() bool                    { return self.flags&funcDupok != 0 }
+
+	pub mut fn wrapper() bool                  { return self.flags&funcWrapper != 0 }
+
+	pub mut fn ABIWrapper() bool               { return self.flags&funcABIWrapper != 0 }
+
+	pub mut fn needctxt() bool                 { return self.flags&funcNeedctxt != 0 }
+
+	pub mut fn hasDefer() bool                 { return self.flags&funcHasDefer != 0 }
+
+	pub mut fn nilCheckDisabled() bool         { return self.flags&funcNilCheckDisabled != 0 }
+
+	pub mut fn inlinabilityChecked() bool      { return self.flags&funcInlinabilityChecked != 0 }
+
+	pub mut fn neverReturns() bool             { return self.flags&funcNeverReturns != 0 }
+
+	pub mut fn openCodedDeferDisallowed() bool { return self.flags&funcOpenCodedDeferDisallowed != 0 }
+
+	pub mut fn closureResultsLost() bool       { return self.flags&funcClosureResultsLost != 0 }
+
+	pub mut fn isPackageInit() bool            { return self.flags&funcPackageInit != 0 }
+
+	pub mut fn setDupok(b bool)                    { self.flags.set(funcDupok, b) }
+
+	pub mut fn setWrapper(b bool)                  { self.flags.set(funcWrapper, b) }
+
+	pub mut fn setABIWrapper(b bool)               { self.flags.set(funcABIWrapper, b) }
+
+	pub mut fn setNeedctxt(b bool)                 { self.flags.set(funcNeedctxt, b) }
+
+	pub mut fn setHasDefer(b bool)                 { self.flags.set(funcHasDefer, b) }
+
+	pub mut fn setNilCheckDisabled(b bool)         { self.flags.set(funcNilCheckDisabled, b) }
+
+	pub mut fn setInlinabilityChecked(b bool)      { self.flags.set(funcInlinabilityChecked, b) }
+
+	pub mut fn setNeverReturns(b bool)             { self.flags.set(funcNeverReturns, b) }
+
+	pub mut fn setOpenCodedDeferDisallowed(b bool) { self.flags.set(funcOpenCodedDeferDisallowed, b) }
+
+	pub mut fn setClosureResultsLost(b bool)       { self.flags.set(funcClosureResultsLost, b) }
+
+	pub mut fn setIsPackageInit(b bool)            { self.flags.set(funcPackageInit, b) }
+
+	pub mut fn setWBPos(pos src.XPos) {
+		if base.debug.wb != 0 {
+			base.warnfAt(pos, "write barrier")
+		}
+		if !self.WBPos.isKnown() {
+			self.WBPos = pos
+		}
+	}
+
+	// IsClosure reports whether f is a function literal that captures at least one value.
+	pub mut fn isClosure() bool {
+		if self.oClosure == nil {
+			return false
+		}
+		return len(self.closureVars) > 0
+	}
+
+	// DeclareParams creates Names for all of the parameters in fn's
+	// signature and adds them to fn.Dcl.
+	//
+	// If setNname is true, then it also sets types.Field.Nname for each
+	// parameter.
+	pub mut fn declareParams(setNname bool) {
+		if self.dcl != nil {
+			base.fatalfAt(self.miniNode.pos(), "%v already has Dcl", self)
+		}
+
+		declareParams := fn(params []*types.Field, ctxt Class, prefix string, offset int) {
+			for i, param := range params {
+				sym := param.sym
+				if sym == nil || sym.isBlank() {
+					sym = self.sym().pkg.lookupNum(prefix, i)
+				}
+
+				name := newNameAt(param.pos, sym, param.Type)
+				name.class = ctxt
+				name.curfn = self
+				self.dcl[offset+i] = name
+
+				if setNname {
+					param.nname = name
+				}
+			}
+		}
+
+		sig := self.Type()
+		params := sig.recvParams()
+		results := sig.results()
+
+		self.dcl = make([]*Name, len(params)+len(results))
+		declareParams(params, PPARAM, "~p", 0)
+		declareParams(results, PPARAMOUT, "~r", len(params))
+	}
+
+	// NewLocal returns a new function-local variable with the given name and type.
+	pub mut fn newLocal(pos src.XPos, sym *types.Sym, typ *types.Type) *Name {
+		if self.dcl == nil {
+			base.fatalfAt(pos, "must call DeclParams on %v first", self)
+		}
+
+		n := newNameAt(pos, sym, typ)
+		n.class = PAUTO
+		n.curfn = self
+		self.dcl = append(self.dcl, n)
+		return n
+	}
+
+	pub mut fn format(s fmt.State, verb rune) { fmtNode(self, s, verb) }
+}
+
+// WasmImport stores metadata associated with the //go:wasmimport pragma.
+pub struct WasmImport {
+	pub module string
+	pub name   string
+}
+
+// WasmExport stores metadata associated with the //go:wasmexport pragma.
+pub struct WasmExport {
+	pub name string
+}
+
+// NewFunc returns a new Func with the given name and type.
+//
+// fpos is the position of the "func" token, and npos is the position
+// of the name identifier.
+//
+// TODO(mdempsky): I suspect there's no need for separate fpos and
+// npos.
+pub fn newFunc(fpos, npos src.XPos, sym *types.Sym, typ *types.Type) *Func {
+	name := newNameAt(npos, sym, typ)
+	name.class = PFUNC
+	sym.setFunc(true)
+
+	fn_ := &Func(nname: name)
+	fn_.miniNode.pos_ = fpos
+	fn_.miniNode.op_ = ODCLFUNC
+	// Most functions are ABIInternal. The importer or symabis
+	// pass may override this.
+	fn_.ABI = obj.abiInternal
+	fn_.miniNode.setTypecheck(1)
+
+	name.Func = fn_
+
+	return fn_
+}
+
+
+
+// An Inline holds fields used for function bodies that can be inlined.
+pub struct Inline {
+	pub cost i32 // heuristic cost of inlining this function
+
+	// Copy of Func.Dcl for use during inlining. This copy is needed
+	// because the function's Dcl may change from later compiler
+	// transformations. This field is also populated when a function
+	// from another package is imported and inlined.
+	pub dcl     []*Name
+	pub haveDcl bool // whether we've loaded Dcl
+
+	// Function properties, encoded as a string (these are used for
+	// making inlining decisions). See cmd/compile/internal/inline/inlheur.
+	pub properties string
+
+	// CanDelayResults reports whether it's safe for the inliner to delay
+	// initializing the result parameters until immediately before the
+	// "return" statement.
+	pub canDelayResults bool
+}
+
+// A Mark represents a scope boundary.
+pub struct Mark {
+	// Pos is the position of the token that marks the scope
+	// change.
+	pub pos src.XPos
+
+	// Scope identifies the innermost scope to the right of Pos.
+	pub scope ScopeID
+}
+
+// A ScopeID represents a lexical scope within a function.
+pub type ScopeID i32
+
+const (
+	funcDupok = 1 // duplicate definitions ok
+	funcWrapper = 2                              // hide frame from users (elide in tracebacks, don't count as a frame for recover())
+	funcABIWrapper = 4                           // is an ABI wrapper (also set flagWrapper)
+	funcNeedctxt = 8                             // function uses context register (has closure variables)
+	funcHasDefer = 16                             // contains a defer statement
+	funcNilCheckDisabled = 32                     // disable nil checks when compiling this function
+	funcInlinabilityChecked = 64                  // inliner has already determined whether the function is inlinable
+	funcNeverReturns = 128                         // function never returns (in most cases calls panic(), os.Exit(), or equivalent)
+	funcOpenCodedDeferDisallowed = 256             // can't do open-coded defers
+	funcClosureResultsLost = 512                   // closure is called indirectly and we lost track of its results; used by escape analysis
+	funcPackageInit = 1024                          // compiler emitted .init func for package
+)
+
+pub struct SymAndPos {
+	pub sym *obj.LSym // LSym of callee
+	pub pos src.XPos  // line of call
+}
+
+
+
+// FuncName returns the name (without the package) of the function f.
+pub fn funcName(f *Func) string {
+	if f == nil || f.nname == nil {
+		return "<nil>"
+	}
+	return f.sym().name
+}
+
+// PkgFuncName returns the name of the function referenced by f, with package
+// prepended.
+//
+// This differs from the compiler's internal convention where local functions
+// lack a package. This is primarily useful when the ultimate consumer of this
+// is a human looking at message.
+pub fn pkgFuncName(f *Func) string {
+	if f == nil || f.nname == nil {
+		return "<nil>"
+	}
+	s := f.sym()
+	pkg := s.pkg
+	if pkg == nil {
+		return "<nil>." + s.name
+	}
+	return pkg.path + "." + s.name
+}
+
+// LinkFuncName returns the name of the function f, as it will appear in the
+// symbol table of the final linked binary.
+pub fn linkFuncName(f *Func) string {
+	if f == nil || f.nname == nil {
+		return "<nil>"
+	}
+	s := f.sym()
+	pkg := s.pkg
+
+	return objabi.pathToPrefix(pkg.path) + "." + s.name
+}
+
+// ParseLinkFuncName parsers a symbol name (as returned from LinkFuncName) back
+// to the package path and local symbol name.
+pub fn parseLinkFuncName(name string) (pkg, sym string, err error) {
+	pkg, sym = splitPkg(name)
+	if pkg == "" {
+		return "", "", fmt.errorf("no package path in name")
+	}
+
+	pkg, err = objabi.prefixToPath(pkg) // unescape
+	if err != nil {
+		return "", "", fmt.errorf("malformed package path: %v", err)
+	}
+
+	return pkg, sym, nil
+}
+
+// Borrowed from x/mod.
+fn modPathOK(r rune) bool {
+	if r < utf8.runeSelf {
+		return r == '-' || r == '.' || r == '_' || r == '~' ||
+			'0' <= r && r <= '9' ||
+			'A' <= r && r <= 'Z' ||
+			'a' <= r && r <= 'z'
+	}
+	return false
+}
+
+fn escapedImportPathOK(r rune) bool {
+	return modPathOK(r) || r == '+' || r == '/' || r == '%'
+}
+
+// splitPkg splits the full linker symbol name into package and local symbol
+// name.
+fn splitPkg(name string) (pkgpath, sym string) {
+	// package-sym split is at first dot after last the / that comes before
+	// any characters illegal in a package path.
+
+	lastSlashIdx := 0
+	for i, r := range name {
+		// Catches cases like:
+		// * example.foo[sync/atomic.Uint64].
+		// * example%2ecom.foo[sync/atomic.Uint64].
+		//
+		// Note that name is still escaped; unescape occurs after splitPkg.
+		if !escapedImportPathOK(r) {
+			break
+		}
+		if r == '/' {
+			lastSlashIdx = i
+		}
+	}
+	for i := lastSlashIdx; i < len(name); i++ {
+		r := name[i]
+		if r == '.' {
+			return name[:i], name[i+1:]
+		}
+	}
+
+	return "", name
+}
+
+pub var curFunc *Func
+
+// WithFunc invokes do with CurFunc and base.Pos set to curfn and
+// curfn.Pos(), respectively, and then restores their previous values
+// before returning.
+pub fn withFunc(curfn *Func, do fn()) {
+	oldfn, oldpos := curFunc, base.pos
+	defer fn() { curFunc, base.pos = oldfn, oldpos }()
+
+	curFunc, base.pos = curfn, curfn.miniNode.pos()
+	do()
+}
+
+pub fn funcSymName(s *types.Sym) string {
+	return s.name + "·f"
+}
+
+// ClosureDebugRuntimeCheck applies boilerplate checks for debug flags
+// and compiling runtime.
+pub fn closureDebugRuntimeCheck(clo *ClosureExpr) {
+	if base.debug.closure > 0 {
+		if clo.miniExpr.miniNode.esc() == escHeap {
+			base.warnfAt(clo.miniExpr.miniNode.pos(), "heap closure, captured vars = %v", clo.Func.closureVars)
+		} else {
+			base.warnfAt(clo.miniExpr.miniNode.pos(), "stack closure, captured vars = %v", clo.Func.closureVars)
+		}
+	}
+	if base.flag.compilingRuntime && clo.miniExpr.miniNode.esc() == escHeap && !clo.isGoWrap {
+		base.errorfAt(clo.miniExpr.miniNode.pos(), 0, "heap-allocated closure %s, not allowed in runtime", funcName(clo.Func))
+	}
+}
+
+// globClosgen is like Func.Closgen, but for the global scope.
+var globClosgen i32
+
+// closureName generates a new unique name for a closure within outerfn at pos.
+// gen is an optional counter for the closure name. If it is 0, the counter
+// will be computed based on outerfn.
+fn closureName(outerfn *Func, pos src.XPos, why Op, gen int) *types.Sym {
+	gen_ := gen
+	pkg := types.localPkg
+	outer := "glob."
+	var suffix string = "."
+	switch why {
+	default:
+		base.fatalfAt(pos, "closureName: bad Op: %v", why)
+	case OCLOSURE:
+		if outerfn.oClosure == nil {
+			suffix = ".func"
+		}
+	case ORANGE:
+		suffix = "-range"
+	case OGO:
+		suffix = ".gowrap"
+	case ODEFER:
+		suffix = ".deferwrap"
+	}
+
+	// There may be multiple functions named "_". In those
+	// cases, we can't use their individual Closgens as it
+	// would lead to name clashes.
+	if !isBlank(outerfn.nname) {
+		pkg = outerfn.sym().pkg
+		outer = funcName(outerfn)
+	}
+
+	// If this closure was created due to inlining, find the original
+	// outer function's name for the closure (#60324).
+	var inlHash string
+	if inlIndex := base.ctxt.innermostPos(pos).base().inliningIndex(); inlIndex >= 0 {
+		// The compiler doesn't like multiple symbols with the same
+		// name. We make a unique suffix temporarily for the
+		// compiler, and strip it during object file writing, so
+		// it will not be the linker symbol name. For linking,
+		// we use a content hash to disambiguate instead.
+		// We choose the suffix as a hash of the inline call stack.
+		h := hash.new32()
+		fmt.fprint(h, inlIndex)
+		base.ctxt.inlTree.allParents(inlIndex, fn(call obj.InlinedCall) {
+			if call.parent >= 0 {
+				fmt.fprint(h, " ", call.parent)
+			}
+		})
+		inlHash = base64.stdEncoding.encodeToString(h.sum(nil)[:8])
+
+		outer = base.ctxt.inlTree.inlinedFuncName(inlIndex)
+		if pkgPath := base.ctxt.inlTree.inlinedFuncPkg(inlIndex); pkgPath != "" {
+			pkg = types.newPkg(pkgPath, "")
+		}
+	}
+
+	if gen_ == 0 {
+		p := &globClosgen
+		if !isBlank(outerfn.nname) {
+			switch why {
+			case OCLOSURE:
+				p = &outerfn.funcLitGen
+			case ORANGE:
+				p = &outerfn.rangeLitGen
+			default:
+				p = &outerfn.goDeferGen
+			}
+		}
+		*p = *p + 1
+		gen_ = int(*p)
+	}
+
+	name := fmt.sprintf("%s%s%d", outer, suffix, gen_)
+	if inlHash != "" {
+		// Attach the inline hash (see the comment above).
+		// If it already has a hash, trim it, so we don't include
+		// two hashes for nested closures. The new hash should be
+		// enough to disambiguate.
+		name = obj.trimInlineHash(name) + "#" + inlHash + "#"
+	}
+
+	return pkg.lookup(name)
+}
+
+// NewClosureFunc creates a new Func to represent a function literal
+// with the given type.
+//
+// fpos the position used for the underlying ODCLFUNC and ONAME,
+// whereas cpos is the position used for the OCLOSURE. They're
+// separate because in the presence of inlining, the OCLOSURE node
+// should have an inline-adjusted position, whereas the ODCLFUNC and
+// ONAME must not.
+//
+// outerfn is the enclosing function. The returned function is
+// appending to pkg.Funcs.
+//
+// why is the reason we're generating this Func. It can be OCLOSURE
+// (for a normal function literal) or OGO or ODEFER (for wrapping a
+// call expression that has parameters or results).
+//
+// gen is an optional counter for the closure name. If it is 0,
+// the counter will be computed based on outerfn.
+pub fn newClosureFunc(fpos, cpos src.XPos, why Op, typ *types.Type, outerfn *Func, pkg *Package, gen int) *Func {
+	if outerfn == nil {
+		base.fatalfAt(fpos, "outerfn is nil")
+	}
+
+	fn_ := newFunc(fpos, fpos, closureName(outerfn, cpos, why, gen), typ)
+	fn_.setDupok(outerfn.dupok()) // if the outer function is dupok, so is the closure
+
+	fn_.linksym().attribute.set(obj.attrContentAddressable, true)
+
+	clo := &ClosureExpr(Func: fn_)
+	clo.miniExpr.miniNode.op_ = OCLOSURE
+	clo.miniExpr.miniNode.pos_ = cpos
+	clo.miniExpr.setType(typ)
+	clo.miniExpr.miniNode.setTypecheck(1)
+	if why == ORANGE {
+		clo.Func.rangeParent = outerfn
+		if outerfn.oClosure != nil && outerfn.oClosure.Func.rangeParent != nil {
+			clo.Func.rangeParent = outerfn.oClosure.Func.rangeParent
+		}
+	}
+	fn_.oClosure = clo
+
+	fn_.nname.defn = fn_
+	pkg.funcs = append(pkg.funcs, fn_)
+	fn_.closureParent = outerfn
+
+	return fn_
+}
+
+// IsFuncPCIntrinsic returns whether n is a direct call of internal/abi.FuncPCABIxxx functions.
+pub fn isFuncPCIntrinsic(n *CallExpr) bool {
+	if n.miniExpr.miniNode.op() != OCALLFUNC || n.fun.op() != ONAME {
+		return false
+	}
+	fn_ := n.fun.(*Name).sym()
+	return (fn_.name == "FuncPCABI0" || fn_.name == "FuncPCABIInternal") &&
+		fn_.pkg.path == "internal/abi"
+}
+
+// IsIfaceOfFunc inspects whether n is an interface conversion from a direct
+// reference of a func. If so, it returns referenced Func; otherwise nil.
+//
+// This is only usable before walk.walkConvertInterface, which converts to an
+// OMAKEFACE.
+pub fn isIfaceOfFunc(n Node) *Func {
+	if n, ok := n.(*ConvExpr); ok && n.miniExpr.miniNode.op() == OCONVIFACE {
+		if name, ok := n.x.(*Name); ok && name.miniExpr.miniNode.op() == ONAME && name.class == PFUNC {
+			return name.Func
+		}
+	}
+	return nil
+}
+
+// FuncPC returns a uintptr-typed expression that evaluates to the PC of a
+// function as uintptr, as returned by internal/abi.FuncPC{ABI0,ABIInternal}.
+//
+// n should be a Node of an interface type, as is passed to
+// internal/abi.FuncPC{ABI0,ABIInternal}.
+//
+// TODO(prattmic): Since n is simply an interface{} there is no assertion that
+// it is actually a function at all. Perhaps we should emit a runtime type
+// assertion?
+pub fn funcPC(pos src.XPos, n Node, wantABI obj.ABI) Node {
+	if !n.Type().isInterface() {
+		base.errorfAt(pos, 0, "internal/abi.FuncPC%s expects an interface value, got %v", wantABI, n.Type())
+	}
+
+	if fn_ := isIfaceOfFunc(n); fn_ != nil {
+		name := fn_.nname
+		abi := fn_.ABI
+		if abi != wantABI {
+			base.errorfAt(pos, 0, "internal/abi.FuncPC%s expects an %v function, %s is defined as %v", wantABI, wantABI, name.sym().name, abi)
+		}
+		var e Node = newLinksymExpr(pos, name.linksymABI(abi), types.types[types.tuintptr])
+		e = newAddrExpr(pos, e)
+		e.setType(types.types[types.tuintptr].ptrTo())
+		e = newConvExpr(pos, OCONVNOP, types.types[types.tuintptr], e)
+		e.setTypecheck(1)
+		return e
+	}
+	// fn is not a defined function. It must be ABIInternal.
+	// Read the address from func value, i.e. *(*uintptr)(idata(fn)).
+	if wantABI != obj.abiInternal {
+		base.errorfAt(pos, 0, "internal/abi.FuncPC%s does not accept func expression, which is ABIInternal", wantABI)
+	}
+	var e Node = newUnaryExpr(pos, OIDATA, n)
+	e.setType(types.types[types.tuintptr].ptrTo())
+	e.setTypecheck(1)
+	e = newStarExpr(pos, e)
+	e.setType(types.types[types.tuintptr])
+	e.setTypecheck(1)
+	return e
+}
+
+// ContainsClosure reports whether c is a closure contained within f.
+pub fn containsClosure(f, c *Func) bool {
+	// Common cases.
+	if f == c || c.oClosure == nil {
+		return false
+	}
+
+	for p := c.closureParent; p != nil; p = p.closureParent {
+		if p == f {
+			return true
+		}
+	}
+	return false
+}

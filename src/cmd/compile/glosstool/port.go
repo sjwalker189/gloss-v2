@@ -49,6 +49,7 @@ func runPort(args []string) int {
 	goarch := fs.String("goarch", "mips64le", "choose the files as for this GOARCH (one without assembly gives the portable versions)")
 	goos := fs.String("goos", "", "choose the files as for this GOOS (default: the host's); files that depend on the GOOS keep their build constraints")
 	tags := fs.String("tags", "", "comma-separated build tags to choose the files with (purego: the portable versions of crypto)")
+	fs.Var(&portImportMap, "importmap", "from=to: the packages whose paths start with from are ported to the paths starting with to (repeatable); imports of ported ones use the ported paths")
 	fs.Parse(args)
 	// The translation writes the syntax of Gloss before v1 (type T struct,
 	// methods with receivers, generics in []), which glosstool v1 then
@@ -133,7 +134,11 @@ func runPort(args []string) int {
 			status = 1
 		}
 	}
+	mapImports(*outDir)
 	ungroupTypeDecls(*outDir)
+	if os.Getenv("GLOSSPORTSTOP") != "" {
+		return status // debugging: the translation before glosstool v1
+	}
 	if s := portV1(*outDir); s != 0 {
 		status = s
 	}
@@ -187,6 +192,7 @@ type porter struct {
 	copies     map[types2.Object]string   // changed parameters -> their local copies
 	late       []edit                     // closing insertions, after the others at the same offset
 	needSys    bool                       // the file being ported needs gloss/sys
+	glossSys   string                     // the file's name of gloss/sys
 
 	exportedIfaces map[*syntax.InterfaceType]bool // the interface types of exported type declarations
 	handled        map[syntax.Node]bool           // pointer operations already rewritten
@@ -273,6 +279,10 @@ func newPorter(dir string, names []string) (*porter, error) {
 // type checker maps it back (glossGoNames).
 func lowerCamel(name string) string {
 	c := plainLowerCamel(name)
+	if glossPredeclaredName[c] {
+		// wasm's I32 keeps its name: i32 is a type.
+		return name
+	}
 	if c != name && syntax.ExportedName(c) != name {
 		// An initialism-led name (RGBA, EOF, URLValues) keeps its Go
 		// spelling, so that pub gives it its Go name: a type with a pub
@@ -343,7 +353,7 @@ func (p *porter) note(pos syntax.Pos, format string, args ...any) {
 //
 //	case 4:            case 4:
 //		a()                a()
-//		fallthrough        b()
+//		fallthrough        { b() }
 //	case 3:            case 3:
 //		b()                b()
 //
@@ -378,7 +388,9 @@ func expandFallthrough(name string, src []byte) ([]byte, error) {
 				if len(next.Body) > 0 {
 					start := x.off(stmtStart(next.Body[0]))
 					end := x.end(next.Body[len(next.Body)-1])
-					text = string(src[start:end])
+					// In a block: the next case has its own scope, where
+					// it may declare the names this case declared.
+					text = "{\n" + string(src[start:end]) + "\n}"
 				}
 				o := x.off(br.Pos())
 				x.replace(o, o+len("fallthrough"), text)
@@ -434,9 +446,10 @@ func (p *porter) planRenames() {
 	for _, name := range scope.Names() {
 		taken[name] = scope.Lookup(name)
 	}
-	// Names that are keywords in Gloss only (fn, is, ...) get a _.
+	// Names that are keywords in Gloss only (fn, is, ...) get a _, and
+	// so do the names Gloss predeclares (wasm's i32 constant).
 	for _, obj := range p.info.Defs {
-		if obj != nil && !obj.Exported() && glossKeywords[obj.Name()] {
+		if obj != nil && !obj.Exported() && (glossKeywords[obj.Name()] || glossPredeclaredName[obj.Name()]) {
 			p.renamed[obj] = obj.Name() + "_"
 		}
 	}
@@ -768,6 +781,14 @@ func dropBuildConstraints(src []byte) []byte {
 // values.
 func (p *porter) renamePass(f *portFile) ([]byte, error) {
 	p.needSys = false
+	// gloss/sys is sys, or glosssys if the file imports another sys
+	// (cmd/internal/sys).
+	p.glossSys = "sys"
+	for _, d := range f.ast.DeclList {
+		if id, ok := d.(*syntax.ImportDecl); ok && id.Path != nil && id.Path.Value != `"gloss/sys"` && (strings.HasSuffix(id.Path.Value, `/sys"`) || id.LocalPkgName != nil && id.LocalPkgName.Value == "sys") {
+			p.glossSys = "glosssys"
+		}
+	}
 	p.closers = map[int]int{}
 	x := newFixer(f.src)
 	p.exportedIfaces = map[*syntax.InterfaceType]bool{}
@@ -779,6 +800,21 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 		}
 	}
 	p.pkgUses = map[string]int{}
+	// Renamed imports are written import "path" as name in Gloss, and
+	// dot imports import "path" as *.
+	for _, d := range f.ast.DeclList {
+		id, ok := d.(*syntax.ImportDecl)
+		if !ok || id.Path == nil || id.LocalPkgName == nil || id.LocalPkgName.Value == "_" {
+			continue
+		}
+		name := id.LocalPkgName.Value
+		if name == "." {
+			name = "*"
+		}
+		start := x.off(id.LocalPkgName.Pos())
+		end := x.off(id.Path.Pos()) + len(id.Path.Value)
+		x.replace(start, end, id.Path.Value+" as "+name)
+	}
 	syntax.Inspect(f.ast, func(n syntax.Node) bool {
 		if id, ok := n.(*syntax.Name); ok {
 			if pn, ok := p.info.Uses[id].(*types2.PkgName); ok {
@@ -868,15 +904,12 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 		case *syntax.FuncDecl:
 			if n.Body != nil {
 				p.copyChangedParams(x, n.Recv, n.Type, n.Body)
-				p.refLocals(x, n.Body)
-				p.refVars(x, n)
+				// (Locals and variables whose address is taken stay as
+				// they are: Gloss v1 has &x of any variable. refLocals
+				// and refVars made them Refs before v1.)
 			}
 		case *syntax.FuncLit:
 			p.copyChangedParams(x, nil, n.Type, n.Body)
-			if !inFuncDecl[n] {
-				// (refVars of the enclosing function covers the others.)
-				p.refVarsIn(x, nil, n.Type, n.Body)
-			}
 		case *syntax.Operation:
 			if !p.handled[n] {
 				p.operation(x, n)
@@ -909,10 +942,9 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 			p.fieldCall(x, n)
 			if tv, ok := p.info.Types[n.Fun]; ok && tv.IsType() && len(n.ArgList) == 1 {
 				switch tv.Type.Underlying().(type) {
-				case *types2.Pointer, *types2.Struct:
-					// (*T)(p) and S(v) convert: cast(Ref[T])(p) and
-					// cast(S)(v) (Ref[T](v) would make a new Ref, and
-					// S(v) construct an S).
+				case *types2.Struct:
+					// S(v) converts: cast(S)(v) (S(v) would construct an
+					// S). ((*T)(p) converts in Gloss as in Go.)
 					// (In parentheses: cast(T) x.m() would cast x.m().)
 					o := x.off(syntax.StartPos(n.Fun))
 					if _, paren := n.Fun.(*syntax.ParenExpr); paren {
@@ -963,7 +995,7 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 				// Gloss has no uintptr: gloss/sys names Go's.
 				if n, ok := name.(*syntax.Name); ok && n.Value == "uintptr" {
 					o := x.off(n.Pos())
-					x.replace(o, o+len("uintptr"), "sys.Uintptr")
+					x.replace(o, o+len("uintptr"), p.glossSys+".Uintptr")
 					p.needSys = true
 				} else {
 					p.note(name.Pos(), "uintptr: Gloss has none (use uint, or move the code to gloss/sys)")
@@ -984,7 +1016,11 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 	p.forwardMethods(x, f)
 	if p.needSys && !importsPath(f.ast, "gloss/sys") {
 		o := x.lineEnd(x.off(f.ast.PkgName.Pos())) + 1
-		x.replace(o, o, "\nimport \"gloss/sys\"\n")
+		if p.glossSys != "sys" {
+			x.replace(o, o, "\nimport \"gloss/sys\" as "+p.glossSys+"\n")
+		} else {
+			x.replace(o, o, "\nimport \"gloss/sys\"\n")
+		}
 	}
 	p.needSys = false
 	p.dropUnusedImports(x, f)
@@ -1075,12 +1111,10 @@ func (p *porter) copyChangedParams(x *fixer, recv *syntax.Field, ftype *syntax.F
 		}
 		return true
 	})
-	// Parameters whose address is taken are refVars's.
+	// Parameters whose address is taken are copied too: &p of the copy.
 	syntax.Inspect(body, func(n syntax.Node) bool {
 		if a, ok := n.(*syntax.Operation); ok && a.Op == syntax.And && a.Y == nil {
-			if name, ok := syntax.Unparen(a.X).(*syntax.Name); ok {
-				delete(changed, p.info.Uses[name])
-			}
+			lhs(a.X)
 		}
 		return true
 	})
@@ -1293,6 +1327,9 @@ func (p *porter) promoted(x *fixer, sel *syntax.SelectorExpr) {
 func (p *porter) ported(path string) bool {
 	if path == p.pkg.Path() {
 		return true
+	}
+	if mapped, ok := portImportMap.mapped(path); ok {
+		return mapped != ""
 	}
 	files, _ := filepath.Glob(filepath.Join(goroot(), "src", "gloss", "std", filepath.FromSlash(path), "*.gl"))
 	for _, f := range files {
@@ -1613,7 +1650,7 @@ func (p *porter) sysName(x *fixer, sel *syntax.SelectorExpr) bool {
 	default:
 		name = prefix + name
 	}
-	x.replace(x.off(syntax.StartPos(sel)), x.end(sel), "sys."+name)
+	x.replace(x.off(syntax.StartPos(sel)), x.end(sel), p.glossSys+"."+name)
 	p.pkgUses[pn.Imported().Path()]--
 	p.needSys = true
 	return true
@@ -1636,13 +1673,17 @@ func (p *porter) compatCall(x *fixer, sel *syntax.SelectorExpr) bool {
 	if !ok {
 		return false
 	}
+	if !p.ported(obj.Pkg().Path()) {
+		// No Gloss version yet (bytes): the Go package is used as it is.
+		return false
+	}
 	if e.rename != "" {
 		o := x.off(sel.Sel.Pos())
 		x.replace(o, o+len(sel.Sel.Value), e.rename)
 		return true
 	}
 	if e.sys != "" {
-		x.replace(x.off(syntax.StartPos(sel)), x.end(sel), "sys."+e.sys)
+		x.replace(x.off(syntax.StartPos(sel)), x.end(sel), p.glossSys+"."+e.sys)
 		p.pkgUses[p.info.Uses[id].(*types2.PkgName).Imported().Path()]--
 		p.needSys = true
 		return true
@@ -1693,7 +1734,7 @@ func (p *porter) typeText(t types2.Type) string {
 	case *types2.Basic:
 		if t.Kind() == types2.Uintptr {
 			p.needSys = true
-			return "sys.Uintptr"
+			return p.glossSys + ".Uintptr"
 		}
 	case *types2.TypeParam:
 		if c, ok := p.renamed[t.Obj()]; ok {
@@ -1938,7 +1979,7 @@ func (p *porter) unorderedListLit(x *fixer, lit *syntax.CompositeLit, t types2.T
 		}
 	}
 	rb := x.off(lit.Rbrace)
-	x.replace(rb, rb+1, "return a_\n}()")
+	x.replace(rb, rb+1, "\n\treturn a_\n}()")
 	return true
 }
 
@@ -2150,7 +2191,11 @@ func (p *porter) derefAssign(x *fixer, n *syntax.AssignStmt) {
 	p.handled[d] = true
 	ptr := p.exprText(x, d.X)
 	if u := p.refView(d); u != "" {
-		// T's own Set would hide set: sys.store(p, v)
+		// T's own Set would hide set: *p = v stays (Gloss v1 has Go's
+		// pointers).
+		return
+	}
+	if u := p.refView(d); u != "" {
 		p.needSys = true
 		star := x.off(d.Pos())
 		lhsEnd := x.end(n.Lhs)
@@ -2257,10 +2302,8 @@ func (p *porter) operation(x *fixer, n *syntax.Operation) {
 			start := x.off(n.Pos())
 			e := x.end(n.X)
 			if u := p.refView(n); u != "" {
-				// T's own Get would hide get: sys.deref(p)
-				x.replace(start, start+1, "sys.deref(")
-				x.replace(e, e, ")")
-				p.needSys = true
+				// T's own Get would hide get: *p stays (Gloss v1 has
+				// Go's pointers).
 				return
 			}
 			x.replace(start, start+1, "")
@@ -2275,9 +2318,9 @@ func (p *porter) operation(x *fixer, n *syntax.Operation) {
 			x.replace(start, start+1, "Ref(")
 			e := x.end(n.X)
 			x.replace(e, e, ")")
-		} else {
-			p.note(n.Pos(), "&%s: Gloss has no address-of; use a Ref", syntax.String(n.X))
 		}
+		// Otherwise &x stays: Gloss v1 takes the address of any variable,
+		// field or element.
 	}
 }
 
@@ -2522,9 +2565,12 @@ func isExportedName(name string) bool {
 // Gloss tree, under its import path.
 func portV1(dir string) int {
 	status := 0
-	// (Ref and the sized types again last: the declarations pass moves
-	// methods into braces as their original text.)
-	for i, stage := range []v1Passes{{ref: true}, {ref: true, decls: true, lazy: true, generics: true, types: true}, {generics: true}, {ref: true, types: true}} {
+	// (Ref, the sized types and local type declarations again last: the
+	// declarations pass moves methods into braces as their original text.)
+	// (Generics before declarations: both insert text at the end of a
+	// type, map<K, struct{}> and its method block.)
+	// (And after Ref: map[Ref[T]]V's brackets are edited by both.)
+	for i, stage := range []v1Passes{{ref: true}, {ref: true, types: true}, {generics: true}, {ref: true, decls: true, lazy: true, types: true}, {generics: true}, {ref: true, types: true, decls: true}} {
 		v1Quiet = i == 0
 		if s := migrateV1([]string{dir}, stage, false); s != 0 {
 			status = s
@@ -2679,6 +2725,9 @@ func portFixImports(dir string) {
 		}
 		f, err := parseGloss(name, src)
 		if err != nil || f == nil {
+			if os.Getenv("GLOSSPORTDEBUG") != "" {
+				fmt.Fprintf(os.Stderr, "portFixImports: %s: %v\n", name, err)
+			}
 			continue
 		}
 		fi := &fileImports{name: name, src: src, f: f, names: map[string]*syntax.ImportDecl{}, used: map[string]bool{}}
@@ -2698,7 +2747,9 @@ func portFixImports(dir string) {
 			case *syntax.TypeDecl:
 				declared[d.Name.Value] = true
 			case *syntax.FuncDecl:
-				declared[d.Name.Value] = true
+				if d.Recv == nil && !d.Method {
+					declared[d.Name.Value] = true // (not methods: LSym.hash)
+				}
 			case *syntax.VarDecl:
 				for _, n := range d.NameList {
 					declared[n.Value] = true
@@ -2733,7 +2784,7 @@ func portFixImports(dir string) {
 				if end > len(x.src) {
 					end = len(x.src)
 				}
-				if bytes.HasPrefix(bytes.TrimSpace(x.src[start:end]), []byte("import")) {
+				if line := bytes.TrimSpace(x.src[start:end]); bytes.HasPrefix(line, []byte("import")) || d.Group != nil && bytes.HasPrefix(line, []byte(`"`)) {
 					x.replace(start, end, "")
 					changed = true
 				}
@@ -2771,4 +2822,91 @@ func portFixImports(dir string) {
 			}
 		}
 	}
+}
+
+// An importMap maps the import paths of ported packages (-importmap).
+type importMap []struct{ from, to string }
+
+func (m *importMap) String() string { return fmt.Sprint(*m) }
+
+func (m *importMap) Set(v string) error {
+	from, to, ok := strings.Cut(v, "=")
+	if !ok {
+		return fmt.Errorf("want from=to")
+	}
+	*m = append(*m, struct{ from, to string }{from, to})
+	return nil
+}
+
+var portImportMap importMap
+
+// mapped returns the ported path of the package path and true if a
+// mapping covers it; the path is "" if the package isn't ported yet (has
+// no Gloss files there).
+func (m importMap) mapped(path string) (string, bool) {
+	for _, e := range m {
+		if path == strings.TrimSuffix(e.from, "/") || strings.HasPrefix(path, e.from) {
+			to := e.to + strings.TrimPrefix(path, e.from)
+			if path == strings.TrimSuffix(e.from, "/") {
+				to = strings.TrimSuffix(e.to, "/")
+			}
+			files, _ := filepath.Glob(filepath.Join(goroot(), "src", filepath.FromSlash(to), "*.gl"))
+			for _, f := range files {
+				if !strings.HasSuffix(f, "_test.gl") {
+					return to, true
+				}
+			}
+			return "", true
+		}
+	}
+	return "", false
+}
+
+// mapImports rewrites the imports of the files in dir of packages ported
+// under -importmap to their ported paths.
+func mapImports(dir string) {
+	if len(portImportMap) == 0 {
+		return
+	}
+	names, _ := filepath.Glob(filepath.Join(dir, "*.gl"))
+	for _, name := range names {
+		src, err := os.ReadFile(name)
+		if err != nil {
+			continue
+		}
+		f, err := parseGloss(name, src)
+		if err != nil || f == nil {
+			continue
+		}
+		x := newFixer(src)
+		changed := false
+		for _, d := range f.DeclList {
+			id, ok := d.(*syntax.ImportDecl)
+			if !ok || id.Path == nil {
+				continue
+			}
+			path, err := strconv.Unquote(id.Path.Value)
+			if err != nil {
+				continue
+			}
+			if to, ok := portImportMap.mapped(path); ok && to != "" {
+				start := x.off(id.Path.Pos())
+				x.replace(start, start+len(id.Path.Value), strconv.Quote(to))
+				changed = true
+			}
+		}
+		if changed {
+			if out, err := x.apply(); err == nil {
+				os.WriteFile(name, out, 0o666)
+			}
+		}
+	}
+}
+
+// glossPredeclaredName holds the names that Gloss predeclares and Go
+// doesn't, which a lower-camel Go name must not become.
+var glossPredeclaredName = map[string]bool{
+	"i8": true, "i16": true, "i32": true, "i64": true,
+	"u8": true, "u16": true, "u32": true, "u64": true,
+	"f32": true, "f64": true, "isize": true, "usize": true,
 }

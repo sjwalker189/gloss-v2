@@ -1,0 +1,3379 @@
+// Copyright 2016 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssa
+
+import (
+	"cmd/glossc/goport/types"
+	"cmd/glossc/goport/internal/src"
+	"cmp"
+	"fmt"
+	"math"
+	"math/bits"
+	"slices"
+	"strings"
+)
+
+type Branch int {
+	pub fn string() string {
+		switch self {
+		case unknown:
+			return "unk"
+		case positive:
+			return "pos"
+		case negative:
+			return "neg"
+		default:
+			return fmt.sprintf("jmp%d", self-jumpTable0)
+		}
+	}
+}
+
+const (
+	unknown Branch = 0
+	positive Branch = 1
+	negative Branch = 2
+	// The outedges from a jump table are jumpTable0,
+	// jumpTable0+1, jumpTable0+2, etc. There could be an
+	// arbitrary number so we can't list them all here.
+	jumpTable0 Branch = 3
+)
+
+// relation represents the set of possible relations between
+// pairs of variables (v, w). Without a priori knowledge the
+// mask is lt | eq | gt meaning v can be less than, equal to or
+// greater than w. When the execution path branches on the condition
+// `v op w` the set of relations is updated to exclude any
+// relation not possible due to `v op w` being true (or false).
+//
+// E.g.
+//
+//	r := relation(...)
+//
+//	if v < w {
+//	  newR := r & lt
+//	}
+//	if v >= w {
+//	  newR := r & (eq|gt)
+//	}
+//	if v != w {
+//	  newR := r & (lt|gt)
+//	}
+type Relation uint {
+	pub fn string() string {
+		if self < Relation(len(relationStrings)) {
+			return relationStrings[self]
+		}
+		return fmt.sprintf("relation(%d)", uint(self))
+	}
+}
+
+const (
+	lt_ Relation = 1
+	eq_ Relation = 2
+	gt Relation = 4
+)
+
+var relationStrings = [8]string([
+	"none", "<", "==", "<=",
+	">", "!=", ">=", "any",
+])
+
+// domain represents the domain of a variable pair in which a set
+// of relations is known. For example, relations learned for unsigned
+// pairs cannot be transferred to signed pairs because the same bit
+// representation can mean something else.
+type Domain uint {
+	pub fn string() string {
+		d_ := self
+		s := ""
+		for i, ds := range domainStrings {
+			if d_&(1<<uint(i)) != 0 {
+				if len(s) != 0 {
+					s += "|"
+				}
+				s += ds
+				d_ &^= 1 << uint(i)
+			}
+		}
+		if d_ != 0 {
+			if len(s) != 0 {
+				s += "|"
+			}
+			s += fmt.sprintf("0x%x", uint(d_))
+		}
+		return s
+	}
+}
+
+const (
+	signed Domain = 1
+	unsigned Domain = 2
+	pointer Domain = 4
+	boolean Domain = 8
+)
+
+var domainStrings = [4]string([
+	"signed", "unsigned", "pointer", "boolean",
+])
+
+// a limit records known upper and lower bounds for a value.
+//
+// If we have min>max or umin>umax, then this limit is
+// called "unsatisfiable". When we encounter such a limit, we
+// know that any code for which that limit applies is unreachable.
+// We don't particularly care how unsatisfiable limits propagate,
+// including becoming satisfiable, because any optimization
+// decisions based on those limits only apply to unreachable code.
+struct Limit {
+	min, max   i64  // min <= value <= max, signed
+	umin, umax u64 // umin <= value <= umax, unsigned
+	// For booleans, we use 0==false, 1==true for both ranges
+	// For pointers, we use 0,0,0,0 for nil and minInt64,maxInt64,1,maxUint64 for nonnil
+
+	pub fn string() string {
+		return fmt.sprintf("sm,SM=%d,%d um,UM=%d,%d", self.min, self.max, self.umin, self.umax)
+	}
+
+	fn intersect(l2 Limit) Limit {
+		l_ := self
+		l_.min = max(l_.min, l2.min)
+		l_.umin = max(l_.umin, l2.umin)
+		l_.max = min(l_.max, l2.max)
+		l_.umax = min(l_.umax, l2.umax)
+		return l_
+	}
+
+	fn signedMin(m i64) Limit {
+		l_ := self
+		l_.min = max(l_.min, m)
+		return l_
+	}
+
+	fn signedMinMax(minimum, maximum i64) Limit {
+		l_ := self
+		l_.min = max(l_.min, minimum)
+		l_.max = min(l_.max, maximum)
+		return l_
+	}
+
+	fn unsignedMin(m u64) Limit {
+		l_ := self
+		l_.umin = max(l_.umin, m)
+		return l_
+	}
+
+	fn unsignedMax(m u64) Limit {
+		l_ := self
+		l_.umax = min(l_.umax, m)
+		return l_
+	}
+
+	fn unsignedMinMax(minimum, maximum u64) Limit {
+		l_ := self
+		l_.umin = max(l_.umin, minimum)
+		l_.umax = min(l_.umax, maximum)
+		return l_
+	}
+
+	fn nonzero() bool {
+		return self.min > 0 || self.umin > 0 || self.max < 0
+	}
+
+	fn maybeZero() bool {
+		return !self.nonzero()
+	}
+
+	fn nonnegative() bool {
+		return self.min >= 0
+	}
+
+	fn unsat() bool {
+		return self.min > self.max || self.umin > self.umax
+	}
+
+	// unsignedFixedLeadingBits extracts the all the most significant fixed bits from the limit.
+	// fixed and count are an other way to represent a limit, you can convert them to a limit as follows:
+	//
+	//	umin = fixed
+	//	umax = fixed | (1<<(64-count) - 1)
+	//
+	// In order to be useful for bitmanip analysis fixed and count are a coarser tool than a limit:
+	// 1. the varying section (umax-umin) is always one less than a power of two
+	// 2. that section is naturally aligned inside the 64-bit space
+	fn unsignedFixedLeadingBits() (fixed u64, count uint) {
+		varying := uint(bits.len64(self.umin ^ self.umax))
+		count = uint(bits.leadingZeros64(self.umin ^ self.umax))
+		fixed = self.umin &^ (1<<varying - 1)
+		return
+	}
+
+	// add returns the limit obtained by adding a value with limit l
+	// to a value with limit l2. The result must fit in b bits.
+	fn add(l2 Limit, b uint) Limit {
+		var isLConst, isL2Const bool
+		var lConst, l2Const u64
+		if self.min == self.max {
+			isLConst = true
+			lConst = convertIntWithBitsize<u64>(self.min, b)
+		} else if self.umin == self.umax {
+			isLConst = true
+			lConst = self.umin
+		}
+		if l2.min == l2.max {
+			isL2Const = true
+			l2Const = convertIntWithBitsize<u64>(l2.min, b)
+		} else if l2.umin == l2.umax {
+			isL2Const = true
+			l2Const = l2.umin
+		}
+		if isLConst && isL2Const {
+			r := lConst + l2Const
+			r &= (u64(1) << b) - 1
+			int64r := convertIntWithBitsize<i64>(r, b)
+			return Limit(min: int64r, max: int64r, umin: r, umax: r)
+		}
+
+		r := noLimit()
+		min, minOk := safeAdd(self.min, l2.min, b)
+		max, maxOk := safeAdd(self.max, l2.max, b)
+		if minOk && maxOk {
+			r.min = min
+			r.max = max
+		}
+		umin, uminOk := safeAddU(self.umin, l2.umin, b)
+		umax, umaxOk := safeAddU(self.umax, l2.umax, b)
+		if uminOk && umaxOk {
+			r.umin = umin
+			r.umax = umax
+		}
+		return r
+	}
+
+	// same as add but for subtraction.
+	fn sub(l2 Limit, b uint) Limit {
+		r := noLimit()
+		min, minOk := safeSub(self.min, l2.max, b)
+		max, maxOk := safeSub(self.max, l2.min, b)
+		if minOk && maxOk {
+			r.min = min
+			r.max = max
+		}
+		umin, uminOk := safeSubU(self.umin, l2.umax, b)
+		umax, umaxOk := safeSubU(self.umax, l2.umin, b)
+		if uminOk && umaxOk {
+			r.umin = umin
+			r.umax = umax
+		}
+		return r
+	}
+
+	// same as add but for multiplication.
+	fn mul(l2 Limit, b uint) Limit {
+		r := noLimit()
+		umaxhi, umaxlo := bits.mul64(self.umax, l2.umax)
+		if umaxhi == 0 && fitsInBitsU(umaxlo, b) {
+			r.umax = umaxlo
+			r.umin = self.umin * l2.umin
+			// Note: if the code containing this multiply is
+			// unreachable, then we may have umin>umax, and this
+			// multiply may overflow.  But that's ok for
+			// unreachable code. If this code is reachable, we
+			// know umin<=umax, so this multiply will not overflow
+			// because the max multiply didn't.
+		}
+		// Signed is harder, so don't bother. The only useful
+		// case is when we know both multiplicands are nonnegative,
+		// but that case is handled above because we would have then
+		// previously propagated signed info to the unsigned domain,
+		// and will propagate it back after the multiply.
+		return r
+	}
+
+	// Similar to add, but compute 1 << l if it fits without overflow in b bits.
+	fn exp2(b uint) Limit {
+		r := noLimit()
+		if self.umax < u64(b) {
+			r.umin = 1 << self.umin
+			r.umax = 1 << self.umax
+			// Same as above in mul, signed<->unsigned propagation
+			// will handle the signed case for us.
+		}
+		return r
+	}
+
+	// Similar to add, but computes the complement of the limit for bitsize b.
+	fn com(b uint) Limit {
+		switch b {
+		case 64:
+			return Limit(
+				min:  ^self.max,
+				max:  ^self.min,
+				umin: ^self.umax,
+				umax: ^self.umin,
+			)
+		case 32:
+			return Limit(
+				min:  i64(^i32(self.max)),
+				max:  i64(^i32(self.min)),
+				umin: u64(^u32(self.umax)),
+				umax: u64(^u32(self.umin)),
+			)
+		case 16:
+			return Limit(
+				min:  i64(^i16(self.max)),
+				max:  i64(^i16(self.min)),
+				umin: u64(^u16(self.umax)),
+				umax: u64(^u16(self.umin)),
+			)
+		case 8:
+			return Limit(
+				min:  i64(^i8(self.max)),
+				max:  i64(^i8(self.min)),
+				umin: u64(^u8(self.umax)),
+				umax: u64(^u8(self.umin)),
+			)
+		default:
+			panic("unreachable")
+		}
+	}
+
+	// Similar to add, but computes the negation of the limit for bitsize b.
+	fn neg(b uint) Limit {
+		return self.com(b).add(Limit(min: 1, max: 1, umin: 1, umax: 1), b)
+	}
+
+	// Similar to add, but computes the TrailingZeros of the limit for bitsize b.
+	fn ctz(b uint) Limit {
+		fixed, fixedCount := self.unsignedFixedLeadingBits()
+		if fixedCount == 64 {
+			constResult := min(uint(bits.trailingZeros64(fixed)), b)
+			return Limit(min: i64(constResult), max: i64(constResult), umin: u64(constResult), umax: u64(constResult))
+		}
+
+		varying := 64 - fixedCount
+		if self.umin&((1<<varying)-1) != 0 {
+			// there will always be at least one non-zero bit in the varying part
+			varying--
+			return noLimit().unsignedMax(u64(varying))
+		}
+		return noLimit().unsignedMax(u64(min(uint(bits.trailingZeros64(fixed)), b)))
+	}
+
+	// Similar to add, but computes the Len of the limit for bitsize b.
+	fn bitlen(b uint) Limit {
+		return noLimit().unsignedMinMax(
+			u64(bits.len64(self.umin)),
+			u64(bits.len64(self.umax)),
+		)
+	}
+
+	// Similar to add, but computes the PopCount of the limit for bitsize b.
+	fn popcount(b uint) Limit {
+		fixed, fixedCount := self.unsignedFixedLeadingBits()
+		varying := 64 - fixedCount
+		fixedContribution := u64(bits.onesCount64(fixed))
+
+		min := fixedContribution
+		max := fixedContribution + u64(varying)
+
+		varyingMask := u64(1)<<varying - 1
+
+		if varyingPartOfUmax := self.umax & varyingMask; uint(bits.onesCount64(varyingPartOfUmax)) != varying {
+			// there is at least one zero bit in the varying part
+			max--
+		}
+		if varyingPartOfUmin := self.umin & varyingMask; varyingPartOfUmin != 0 {
+			// there is at least one non-zero bit in the varying part
+			min++
+		}
+
+		return noLimit().unsignedMinMax(min, max)
+	}
+
+	fn constValue() (_ i64, ok bool) {
+		switch {
+		case self.min == self.max:
+			return self.min, true
+		case self.umin == self.umax:
+			return i64(self.umin), true
+		default:
+			return 0, false
+		}
+	}
+}
+
+
+
+// If x and y can add without overflow or underflow
+// (using b bits), safeAdd returns x+y, true.
+// Otherwise, returns 0, false.
+fn safeAdd(x, y i64, b uint) (i64, bool) {
+	s := x + y
+	if x >= 0 && y >= 0 && s < 0 {
+		return 0, false // 64-bit overflow
+	}
+	if x < 0 && y < 0 && s >= 0 {
+		return 0, false // 64-bit underflow
+	}
+	if !fitsInBits(s, b) {
+		return 0, false
+	}
+	return s, true
+}
+
+// same as safeAdd for unsigned arithmetic.
+fn safeAddU(x, y u64, b uint) (u64, bool) {
+	s := x + y
+	if s < x || s < y {
+		return 0, false // 64-bit overflow
+	}
+	if !fitsInBitsU(s, b) {
+		return 0, false
+	}
+	return s, true
+}
+
+// same as safeAdd but for subtraction.
+fn safeSub(x, y i64, b uint) (i64, bool) {
+	x_ := x
+	y_ := y
+	if y_ == math.minInt64 {
+		if x_ == math.maxInt64 {
+			return 0, false // 64-bit overflow
+		}
+		x_++
+		y_++
+	}
+	return safeAdd(x_, -y_, b)
+}
+
+// same as safeAddU but for subtraction.
+fn safeSubU(x, y u64, b uint) (u64, bool) {
+	if x < y {
+		return 0, false // 64-bit underflow
+	}
+	s := x - y
+	if !fitsInBitsU(s, b) {
+		return 0, false
+	}
+	return s, true
+}
+
+// fitsInBits reports whether x fits in b bits (signed).
+fn fitsInBits(x i64, b uint) bool {
+	if b == 64 {
+		return true
+	}
+	m := i64(-1) << (b - 1)
+	M := -m - 1
+	return x >= m && x <= M
+}
+
+// fitsInBitsU reports whether x fits in b bits (unsigned).
+fn fitsInBitsU(x u64, b uint) bool {
+	return x>>b == 0
+}
+
+fn noLimit() Limit {
+	return noLimitForBitsize(64)
+}
+
+fn noLimitForBitsize(bitsize uint) Limit {
+	return Limit(min: -(1 << (bitsize - 1)), max: 1<<(bitsize-1) - 1, umin: 0, umax: 1<<bitsize - 1)
+}
+
+fn convertIntWithBitsize<Target u64 | i64, Source u64 | i64>(x Source, bitsize uint) Target {
+	switch bitsize {
+	case 64:
+		return Target(x)
+	case 32:
+		return Target(i32(x))
+	case 16:
+		return Target(i16(x))
+	case 8:
+		return Target(i8(x))
+	default:
+		panic("unreachable")
+	}
+}
+
+// a limitFact is a limit known for a particular value.
+struct LimitFact {
+	vid   ID
+	limit Limit
+}
+
+// An ordering encodes facts like v < w.
+struct Ordering {
+	next *Ordering // linked list of all known orderings for v.
+	// Note: v is implicit here, determined by which linked list it is in.
+	w *Value
+	d Domain
+	r Relation // one of ==,!=,<,<=,>,>=
+	// if d is boolean or pointer, r can only be ==, !=
+}
+
+// factsTable keeps track of relations between pairs of values.
+//
+// The fact table logic is sound, but incomplete. Outside of a few
+// special cases, it performs no deduction or arithmetic. While there
+// are known decision procedures for this, the ad hoc approach taken
+// by the facts table is effective for real code while remaining very
+// efficient.
+struct FactsTable {
+	// unsat is true if facts contains a contradiction.
+	//
+	// Note that the factsTable logic is incomplete, so if unsat
+	// is false, the assertions in factsTable could be satisfiable
+	// *or* unsatisfiable.
+	unsat      bool // true if facts contains a contradiction
+	unsatDepth int  // number of unsat checkpoints
+
+	// order* is a couple of partial order sets that record information
+	// about relations between SSA values in the signed and unsigned
+	// domain.
+	orderS *Poset
+	orderU *Poset
+
+	// orderings contains a list of known orderings between values.
+	// These lists are indexed by v.ID.
+	// We do not record transitive orderings. Only explicitly learned
+	// orderings are recorded. Transitive orderings can be obtained
+	// by walking along the individual orderings.
+	orderings map<ID, *Ordering>
+	// stack of IDs which have had an entry added in orderings.
+	// In addition, ID==0 are checkpoint markers.
+	orderingsStack []ID
+	orderingCache  *Ordering // unused ordering records
+
+	// known lower and upper constant bounds on individual values.
+	limits       []Limit     // indexed by value ID
+	limitStack   []LimitFact // previous entries
+	recurseCheck []bool      // recursion detector for limit propagation
+
+	// For each slice s, a map from s to a len(s)/cap(s) value (if any)
+	// TODO: check if there are cases that matter where we have
+	// more than one len(s) for a slice. We could keep a list if necessary.
+	lens map<ID, *Value>
+	caps map<ID, *Value>
+
+	// reusedTopoSortScoresTable recycle allocations for topo-sort
+	reusedTopoSortScoresTable []uint
+
+	// initLimitForNewValue initializes the limits for newly created values,
+	// possibly needing to expand the limits slice. Currently used by
+	// simplifyBlock when certain provably constant results are folded.
+	mut fn initLimitForNewValue(v *Value) {
+		if int(v.ID) >= len(self.limits) {
+			f := v.block.Func
+			n := f.numValues()
+			if cap(self.limits) >= n {
+				self.limits = self.limits[:n]
+			} else {
+				old := self.limits
+				self.limits = f.cache.allocLimitSlice(n)
+				copy(self.limits, old)
+				f.cache.freeLimitSlice(old)
+			}
+		}
+		self.limits[v.ID] = initLimit(v)
+	}
+
+	// signedMin records the fact that we know v is at least
+	// min in the signed domain.
+	mut fn signedMin(v *Value, min i64) {
+		self.newLimit(v, Limit(min: min, max: math.maxInt64, umin: 0, umax: math.maxUint64))
+	}
+
+	// signedMax records the fact that we know v is at most
+	// max in the signed domain.
+	mut fn signedMax(v *Value, max i64) {
+		self.newLimit(v, Limit(min: math.minInt64, max: max, umin: 0, umax: math.maxUint64))
+	}
+
+	mut fn signedMinMax(v *Value, min, max i64) {
+		self.newLimit(v, Limit(min: min, max: max, umin: 0, umax: math.maxUint64))
+	}
+
+	// setNonNegative records the fact that v is known to be non-negative.
+	mut fn setNonNegative(v *Value) {
+		self.signedMin(v, 0)
+	}
+
+	// unsignedMin records the fact that we know v is at least
+	// min in the unsigned domain.
+	mut fn unsignedMin(v *Value, min u64) {
+		self.newLimit(v, Limit(min: math.minInt64, max: math.maxInt64, umin: min, umax: math.maxUint64))
+	}
+
+	// unsignedMax records the fact that we know v is at most
+	// max in the unsigned domain.
+	mut fn unsignedMax(v *Value, max u64) {
+		self.newLimit(v, Limit(min: math.minInt64, max: math.maxInt64, umin: 0, umax: max))
+	}
+
+	mut fn unsignedMinMax(v *Value, min, max u64) {
+		self.newLimit(v, Limit(min: math.minInt64, max: math.maxInt64, umin: min, umax: max))
+	}
+
+	mut fn booleanFalse(v *Value) {
+		self.newLimit(v, Limit(min: 0, max: 0, umin: 0, umax: 0))
+	}
+
+	mut fn booleanTrue(v *Value) {
+		self.newLimit(v, Limit(min: 1, max: 1, umin: 1, umax: 1))
+	}
+
+	mut fn pointerNil(v *Value) {
+		self.newLimit(v, Limit(min: 0, max: 0, umin: 0, umax: 0))
+	}
+
+	mut fn pointerNonNil(v *Value) {
+		l := noLimit()
+		l.umin = 1
+		self.newLimit(v, l)
+	}
+
+	// newLimit adds new limiting information for v.
+	mut fn newLimit(v *Value, newLim Limit) {
+		oldLim := self.limits[v.ID]
+
+		// Merge old and new information.
+		lim := oldLim.intersect(newLim)
+
+		// signed <-> unsigned propagation
+		if lim.min >= 0 {
+			lim = lim.unsignedMinMax(u64(lim.min), u64(lim.max))
+		}
+		if fitsInBitsU(lim.umax, uint(8*v.Type.size()-1)) {
+			lim = lim.signedMinMax(i64(lim.umin), i64(lim.umax))
+		}
+
+		if lim == oldLim {
+			return // nothing new to record
+		}
+
+		if lim.unsat() {
+			self.unsat = true
+			return
+		}
+
+		// Check for recursion. This normally happens because in unsatisfiable
+		// cases we have a < b < a, and every update to a's limits returns
+		// here again with the limit increased by 2.
+		// Normally this is caught early by the orderS/orderU posets, but in
+		// cases where the comparisons jump between signed and unsigned domains,
+		// the posets will not notice.
+		if self.recurseCheck[v.ID] {
+			// This should only happen for unsatisfiable cases. TODO: check
+			return
+		}
+		self.recurseCheck[v.ID] = true
+		defer fn() {
+			self.recurseCheck[v.ID] = false
+		}()
+
+		// Record undo information.
+		self.limitStack = append(self.limitStack, LimitFact(v.ID, oldLim))
+		// Record new information.
+		self.limits[v.ID] = lim
+		if v.block.Func.pass.debug > 2 {
+			// TODO: pos is probably wrong. This is the position where v is defined,
+			// not the position where we learned the fact about it (which was
+			// probably some subsequent compare+branch).
+			v.block.Func.warnl(v.pos, "new limit %s %s unsat=%v", v, lim.string(), self.unsat)
+		}
+
+		// Propagate this new constant range to other values
+		// that we know are ordered with respect to this one.
+		// Note overflow/underflow in the arithmetic below is ok,
+		// it will just lead to imprecision (undetected unsatisfiability).
+		for o := self.orderings[v.ID]; o != nil; o = o.next {
+			switch o.d {
+			case signed:
+				switch o.r {
+				case eq_: // v == w
+					self.signedMinMax(o.w, lim.min, lim.max)
+				case lt_ | eq_: // v <= w
+					self.signedMin(o.w, lim.min)
+				case lt_: // v < w
+					self.signedMin(o.w, lim.min+1)
+				case gt | eq_: // v >= w
+					self.signedMax(o.w, lim.max)
+				case gt: // v > w
+					self.signedMax(o.w, lim.max-1)
+				case lt_ | gt: // v != w
+					if lim.min == lim.max { // v is a constant
+						c := lim.min
+						if self.limits[o.w.ID].min == c {
+							self.signedMin(o.w, c+1)
+						}
+						if self.limits[o.w.ID].max == c {
+							self.signedMax(o.w, c-1)
+						}
+					}
+				}
+			case unsigned:
+				switch o.r {
+				case eq_: // v == w
+					self.unsignedMinMax(o.w, lim.umin, lim.umax)
+				case lt_ | eq_: // v <= w
+					self.unsignedMin(o.w, lim.umin)
+				case lt_: // v < w
+					self.unsignedMin(o.w, lim.umin+1)
+				case gt | eq_: // v >= w
+					self.unsignedMax(o.w, lim.umax)
+				case gt: // v > w
+					self.unsignedMax(o.w, lim.umax-1)
+				case lt_ | gt: // v != w
+					if lim.umin == lim.umax { // v is a constant
+						c := lim.umin
+						if self.limits[o.w.ID].umin == c {
+							self.unsignedMin(o.w, c+1)
+						}
+						if self.limits[o.w.ID].umax == c {
+							self.unsignedMax(o.w, c-1)
+						}
+					}
+				}
+			case boolean:
+				switch o.r {
+				case eq_:
+					if lim.min == 0 && lim.max == 0 { // constant false
+						self.booleanFalse(o.w)
+					}
+					if lim.min == 1 && lim.max == 1 { // constant true
+						self.booleanTrue(o.w)
+					}
+				case lt_ | gt:
+					if lim.min == 0 && lim.max == 0 { // constant false
+						self.booleanTrue(o.w)
+					}
+					if lim.min == 1 && lim.max == 1 { // constant true
+						self.booleanFalse(o.w)
+					}
+				}
+			case pointer:
+				switch o.r {
+				case eq_:
+					if lim.umax == 0 { // nil
+						self.pointerNil(o.w)
+					}
+					if lim.umin > 0 { // non-nil
+						self.pointerNonNil(o.w)
+					}
+				case lt_ | gt:
+					if lim.umax == 0 { // nil
+						self.pointerNonNil(o.w)
+					}
+					// note: not equal to non-nil doesn't tell us anything.
+				}
+			}
+		}
+
+		// If this is new known constant for a boolean value,
+		// extract relation between its args. For example, if
+		// We learn v is false, and v is defined as a<b, then we learn a>=b.
+		if v.Type.isBoolean() {
+			// If we reach here, it is because we have a more restrictive
+			// value for v than the default. The only two such values
+			// are constant true or constant false.
+			if lim.min != lim.max {
+				v.block.Func.fatalf("boolean not constant %v", v)
+			}
+			isTrue := lim.min == 1
+			if dr, ok := domainRelationTable[v.op]; ok && v.op != opIsInBounds && v.op != opIsSliceInBounds {
+				d := dr.d
+				r := dr.r
+				if d == signed && self.isNonNegative(v.args[0]) && self.isNonNegative(v.args[1]) {
+					d |= unsigned
+				}
+				if !isTrue {
+					r ^= lt_ | gt | eq_
+				}
+				// TODO: v.Block is wrong?
+				addRestrictions(v.block, self, d, v.args[0], v.args[1], r)
+			}
+			switch v.op {
+			case opIsNonNil:
+				if isTrue {
+					self.pointerNonNil(v.args[0])
+				} else {
+					self.pointerNil(v.args[0])
+				}
+			case opIsInBounds, opIsSliceInBounds:
+				// 0 <= a0 < a1 (or 0 <= a0 <= a1)
+				r := lt_
+				if v.op == opIsSliceInBounds {
+					r |= eq_
+				}
+				if isTrue {
+					// On the positive branch, we learn:
+					//   signed: 0 <= a0 < a1 (or 0 <= a0 <= a1)
+					//   unsigned:    a0 < a1 (or a0 <= a1)
+					self.setNonNegative(v.args[0])
+					self.update(v.block, v.args[0], v.args[1], signed, r)
+					self.update(v.block, v.args[0], v.args[1], unsigned, r)
+				} else {
+					// On the negative branch, we learn (0 > a0 ||
+					// a0 >= a1). In the unsigned domain, this is
+					// simply a0 >= a1 (which is the reverse of the
+					// positive branch, so nothing surprising).
+					// But in the signed domain, we can't express the ||
+					// condition, so check if a0 is non-negative instead,
+					// to be able to learn something.
+					r ^= lt_ | gt | eq_ // >= (index) or > (slice)
+					if self.isNonNegative(v.args[0]) {
+						self.update(v.block, v.args[0], v.args[1], signed, r)
+					}
+					self.update(v.block, v.args[0], v.args[1], unsigned, r)
+					// TODO: v.Block is wrong here
+				}
+			}
+		}
+	}
+
+	mut fn addOrdering(v, w *Value, d Domain, r Relation) {
+		o := self.orderingCache
+		if o == nil {
+			o = &Ordering()
+		} else {
+			self.orderingCache = o.next
+		}
+		o.w = w
+		o.d = d
+		o.r = r
+		o.next = self.orderings[v.ID]
+		self.orderings[v.ID] = o
+		self.orderingsStack = append(self.orderingsStack, v.ID)
+	}
+
+	// update updates the set of relations between v and w in domain d
+	// restricting it to r.
+	mut fn update(parent *Block, v, w *Value, d Domain, r Relation) {
+		v_ := v
+		w_ := w
+		r_ := r
+		if parent.Func.pass.debug > 2 {
+			parent.Func.warnl(parent.pos, "parent=%s, update %s %s %s", parent, v_, w_, r_)
+		}
+		// No need to do anything else if we already found unsat.
+		if self.unsat {
+			return
+		}
+
+		// Self-fact. It's wasteful to register it into the facts
+		// table, so just note whether it's satisfiable
+		if v_ == w_ {
+			if r_&eq_ == 0 {
+				self.unsat = true
+			}
+			return
+		}
+
+		if d == signed || d == unsigned {
+			var ok bool
+			order := self.orderS
+			if d == unsigned {
+				order = self.orderU
+			}
+			switch r_ {
+			case lt_:
+				ok = order.setOrder(v_, w_)
+			case gt:
+				ok = order.setOrder(w_, v_)
+			case lt_ | eq_:
+				ok = order.setOrderOrEqual(v_, w_)
+			case gt | eq_:
+				ok = order.setOrderOrEqual(w_, v_)
+			case eq_:
+				ok = order.setEqual(v_, w_)
+			case lt_ | gt:
+				ok = order.setNonEqual(v_, w_)
+			default:
+				panic("unknown relation")
+			}
+			self.addOrdering(v_, w_, d, r_)
+			self.addOrdering(w_, v_, d, reverseBits[r_])
+
+			if !ok {
+				if parent.Func.pass.debug > 2 {
+					parent.Func.warnl(parent.pos, "unsat %s %s %s", v_, w_, r_)
+				}
+				self.unsat = true
+				return
+			}
+		}
+		if d == boolean || d == pointer {
+			for o := self.orderings[v_.ID]; o != nil; o = o.next {
+				if o.d == d && o.w == w_ {
+					// We already know a relationship between v and w.
+					// Either it is a duplicate, or it is a contradiction,
+					// as we only allow eq and lt|gt for these domains,
+					if o.r != r_ {
+						self.unsat = true
+					}
+					return
+				}
+			}
+			// TODO: this does not do transitive equality.
+			// We could use a poset like above, but somewhat degenerate (==,!= only).
+			self.addOrdering(v_, w_, d, r_)
+			self.addOrdering(w_, v_, d, r_) // note: reverseBits unnecessary for eq and lt|gt.
+		}
+
+		// Extract new constant limits based on the comparison.
+		vLimit := self.limits[v_.ID]
+		wLimit := self.limits[w_.ID]
+		// Note: all the +1/-1 below could overflow/underflow. Either will
+		// still generate correct results, it will just lead to imprecision.
+		// In fact if there is overflow/underflow, the corresponding
+		// code is unreachable because the known range is outside the range
+		// of the value's type.
+		switch d {
+		case signed:
+			switch r_ {
+			case eq_: // v == w
+				self.signedMinMax(v_, wLimit.min, wLimit.max)
+				self.signedMinMax(w_, vLimit.min, vLimit.max)
+			case lt_: // v < w
+				self.signedMax(v_, wLimit.max-1)
+				self.signedMin(w_, vLimit.min+1)
+			case lt_ | eq_: // v <= w
+				self.signedMax(v_, wLimit.max)
+				self.signedMin(w_, vLimit.min)
+			case gt: // v > w
+				self.signedMin(v_, wLimit.min+1)
+				self.signedMax(w_, vLimit.max-1)
+			case gt | eq_: // v >= w
+				self.signedMin(v_, wLimit.min)
+				self.signedMax(w_, vLimit.max)
+			case lt_ | gt: // v != w
+				if vLimit.min == vLimit.max { // v is a constant
+					c := vLimit.min
+					if wLimit.min == c {
+						self.signedMin(w_, c+1)
+					}
+					if wLimit.max == c {
+						self.signedMax(w_, c-1)
+					}
+				}
+				if wLimit.min == wLimit.max { // w is a constant
+					c := wLimit.min
+					if vLimit.min == c {
+						self.signedMin(v_, c+1)
+					}
+					if vLimit.max == c {
+						self.signedMax(v_, c-1)
+					}
+				}
+			}
+		case unsigned:
+			switch r_ {
+			case eq_: // v == w
+				self.unsignedMinMax(v_, wLimit.umin, wLimit.umax)
+				self.unsignedMinMax(w_, vLimit.umin, vLimit.umax)
+			case lt_: // v < w
+				self.unsignedMax(v_, wLimit.umax-1)
+				self.unsignedMin(w_, vLimit.umin+1)
+			case lt_ | eq_: // v <= w
+				self.unsignedMax(v_, wLimit.umax)
+				self.unsignedMin(w_, vLimit.umin)
+			case gt: // v > w
+				self.unsignedMin(v_, wLimit.umin+1)
+				self.unsignedMax(w_, vLimit.umax-1)
+			case gt | eq_: // v >= w
+				self.unsignedMin(v_, wLimit.umin)
+				self.unsignedMax(w_, vLimit.umax)
+			case lt_ | gt: // v != w
+				if vLimit.umin == vLimit.umax { // v is a constant
+					c := vLimit.umin
+					if wLimit.umin == c {
+						self.unsignedMin(w_, c+1)
+					}
+					if wLimit.umax == c {
+						self.unsignedMax(w_, c-1)
+					}
+				}
+				if wLimit.umin == wLimit.umax { // w is a constant
+					c := wLimit.umin
+					if vLimit.umin == c {
+						self.unsignedMin(v_, c+1)
+					}
+					if vLimit.umax == c {
+						self.unsignedMax(v_, c-1)
+					}
+				}
+			}
+		case boolean:
+			switch r_ {
+			case eq_: // v == w
+				if vLimit.min == 1 { // v is true
+					self.booleanTrue(w_)
+				}
+				if vLimit.max == 0 { // v is false
+					self.booleanFalse(w_)
+				}
+				if wLimit.min == 1 { // w is true
+					self.booleanTrue(v_)
+				}
+				if wLimit.max == 0 { // w is false
+					self.booleanFalse(v_)
+				}
+			case lt_ | gt: // v != w
+				if vLimit.min == 1 { // v is true
+					self.booleanFalse(w_)
+				}
+				if vLimit.max == 0 { // v is false
+					self.booleanTrue(w_)
+				}
+				if wLimit.min == 1 { // w is true
+					self.booleanFalse(v_)
+				}
+				if wLimit.max == 0 { // w is false
+					self.booleanTrue(v_)
+				}
+			}
+		case pointer:
+			switch r_ {
+			case eq_: // v == w
+				if vLimit.umax == 0 { // v is nil
+					self.pointerNil(w_)
+				}
+				if vLimit.umin > 0 { // v is non-nil
+					self.pointerNonNil(w_)
+				}
+				if wLimit.umax == 0 { // w is nil
+					self.pointerNil(v_)
+				}
+				if wLimit.umin > 0 { // w is non-nil
+					self.pointerNonNil(v_)
+				}
+			case lt_ | gt: // v != w
+				if vLimit.umax == 0 { // v is nil
+					self.pointerNonNil(w_)
+				}
+				if wLimit.umax == 0 { // w is nil
+					self.pointerNonNil(v_)
+				}
+				// Note: the other direction doesn't work.
+				// Being not equal to a non-nil pointer doesn't
+				// make you (necessarily) a nil pointer.
+			}
+		}
+
+		// Derived facts below here are only about numbers.
+		if d != signed && d != unsigned {
+			return
+		}
+
+		// Additional facts we know given the relationship between len and cap.
+		//
+		// TODO: Since prove now derives transitive relations, it
+		// should be sufficient to learn that len(w) <= cap(w) at the
+		// beginning of prove where we look for all len/cap ops.
+		if v_.op == opSliceLen && r_&lt_ == 0 && self.caps[v_.args[0].ID] != nil {
+			// len(s) > w implies cap(s) > w
+			// len(s) >= w implies cap(s) >= w
+			// len(s) == w implies cap(s) >= w
+			self.update(parent, self.caps[v_.args[0].ID], w_, d, r_|gt)
+		}
+		if w_.op == opSliceLen && r_&gt == 0 && self.caps[w_.args[0].ID] != nil {
+			// same, length on the RHS.
+			self.update(parent, v_, self.caps[w_.args[0].ID], d, r_|lt_)
+		}
+		if v_.op == opSliceCap && r_&gt == 0 && self.lens[v_.args[0].ID] != nil {
+			// cap(s) < w implies len(s) < w
+			// cap(s) <= w implies len(s) <= w
+			// cap(s) == w implies len(s) <= w
+			self.update(parent, self.lens[v_.args[0].ID], w_, d, r_|lt_)
+		}
+		if w_.op == opSliceCap && r_&lt_ == 0 && self.lens[w_.args[0].ID] != nil {
+			// same, capacity on the RHS.
+			self.update(parent, v_, self.lens[w_.args[0].ID], d, r_|gt)
+		}
+
+		// Process fence-post implications.
+		//
+		// First, make the condition > or >=.
+		if r_ == lt_ || r_ == lt_|eq_ {
+			v_, w_ = w_, v_
+			r_ = reverseBits[r_]
+		}
+		switch r_ {
+		case gt:
+			if x, delta := isConstDelta(v_); x != nil && delta == 1 {
+				// x+1 > w  ⇒  x >= w
+				//
+				// This is useful for eliminating the
+				// growslice branch of append.
+				self.update(parent, x, w_, d, gt|eq_)
+			} else if x, delta := isConstDelta(w_); x != nil && delta == -1 {
+				// v > x-1  ⇒  v >= x
+				self.update(parent, v_, x, d, gt|eq_)
+			}
+		case gt | eq_:
+			if x, delta := isConstDelta(v_); x != nil && delta == -1 {
+				// x-1 >= w && x > min  ⇒  x > w
+				//
+				// Useful for i > 0; s[i-1].
+				lim := self.limits[x.ID]
+				if (d == signed && lim.min > opMin[v_.op]) || (d == unsigned && lim.umin > 0) {
+					self.update(parent, x, w_, d, gt)
+				}
+			} else if x, delta := isConstDelta(w_); x != nil && delta == 1 {
+				// v >= x+1 && x < max  ⇒  v > x
+				lim := self.limits[x.ID]
+				if (d == signed && lim.max < opMax[w_.op]) || (d == unsigned && lim.umax < opUMax[w_.op]) {
+					self.update(parent, v_, x, d, gt)
+				}
+			}
+		}
+
+		// Process: x+delta > w (with delta constant)
+		// Only signed domain for now (useful for accesses to slices in loops).
+		if r_ == gt || r_ == gt|eq_ {
+			if x, delta := isConstDelta(v_); x != nil && d == signed {
+				if parent.Func.pass.debug > 1 {
+					parent.Func.warnl(parent.pos, "x+d %s w; x:%v %v delta:%v w:%v d:%v", r_, x, parent.string(), delta, w_.auxInt, d)
+				}
+				underflow := true
+				if delta < 0 {
+					l := self.limits[x.ID]
+					if (x.Type.size() == 8 && l.min >= math.minInt64-delta) ||
+						(x.Type.size() == 4 && l.min >= math.minInt32-delta) {
+						underflow = false
+					}
+				}
+				if delta < 0 && !underflow {
+					// If delta < 0 and x+delta cannot underflow then x > x+delta (that is, x > v)
+					self.update(parent, x, v_, signed, gt)
+				}
+				if !w_.isGenericIntConst() {
+					// If we know that x+delta > w but w is not constant, we can derive:
+					//    if delta < 0 and x+delta cannot underflow, then x > w
+					// This is useful for loops with bounds "len(slice)-K" (delta = -K)
+					if delta < 0 && !underflow {
+						self.update(parent, x, w_, signed, r_)
+					}
+				} else {
+					// With w,delta constants, we want to derive: x+delta > w  ⇒  x > w-delta
+					//
+					// We compute (using integers of the correct size):
+					//    min = w - delta
+					//    max = MaxInt - delta
+					//
+					// And we prove that:
+					//    if min<max: min < x AND x <= max
+					//    if min>max: min < x OR  x <= max
+					//
+					// This is always correct, even in case of overflow.
+					//
+					// If the initial fact is x+delta >= w instead, the derived conditions are:
+					//    if min<max: min <= x AND x <= max
+					//    if min>max: min <= x OR  x <= max
+					//
+					// Notice the conditions for max are still <=, as they handle overflows.
+					var min, max i64
+					switch x.Type.size() {
+					case 8:
+						min = w_.auxInt - delta
+						max = i64(^u64(0)>>1) - delta
+					case 4:
+						min = i64(i32(w_.auxInt) - i32(delta))
+						max = i64(i32(^u32(0)>>1) - i32(delta))
+					case 2:
+						min = i64(i16(w_.auxInt) - i16(delta))
+						max = i64(i16(^u16(0)>>1) - i16(delta))
+					case 1:
+						min = i64(i8(w_.auxInt) - i8(delta))
+						max = i64(i8(^u8(0)>>1) - i8(delta))
+					default:
+						panic("unimplemented")
+					}
+
+					if min < max {
+						// Record that x > min and max >= x
+						if r_ == gt {
+							min++
+						}
+						self.signedMinMax(x, min, max)
+					} else {
+						// We know that either x>min OR x<=max. factsTable cannot record OR conditions,
+						// so let's see if we can already prove that one of them is false, in which case
+						// the other must be true
+						l := self.limits[x.ID]
+						if l.max <= min {
+							if r_&eq_ == 0 || l.max < min {
+								// x>min (x>=min) is impossible, so it must be x<=max
+								self.signedMax(x, max)
+							}
+						} else if l.min > max {
+							// x<=max is impossible, so it must be x>min
+							if r_ == gt {
+								min++
+							}
+							self.signedMin(x, min)
+						}
+					}
+				}
+			}
+		}
+
+		// Look through value-preserving extensions.
+		// If the domain is appropriate for the pre-extension Type,
+		// repeat the update with the pre-extension Value.
+		if isCleanExt(v_) {
+			switch {
+			case d == signed && v_.args[0].Type.isSigned():
+				{
+	self.update(parent, v_.args[0], w_, d, r_)
+	}
+			case d == unsigned && !v_.args[0].Type.isSigned():
+				self.update(parent, v_.args[0], w_, d, r_)
+			}
+		}
+		if isCleanExt(w_) {
+			switch {
+			case d == signed && w_.args[0].Type.isSigned():
+				{
+	self.update(parent, v_, w_.args[0], d, r_)
+	}
+			case d == unsigned && !w_.args[0].Type.isSigned():
+				self.update(parent, v_, w_.args[0], d, r_)
+			}
+		}
+	}
+
+	// isNonNegative reports whether v is known to be non-negative.
+	mut fn isNonNegative(v *Value) bool {
+		return self.limits[v.ID].min >= 0
+	}
+
+	// checkpoint saves the current state of known relations.
+	// Called when descending on a branch.
+	mut fn checkpoint() {
+		if self.unsat {
+			self.unsatDepth++
+		}
+		self.limitStack = append(self.limitStack, checkpointBound)
+		self.orderS.checkpoint()
+		self.orderU.checkpoint()
+		self.orderingsStack = append(self.orderingsStack, 0)
+	}
+
+	// restore restores known relation to the state just
+	// before the previous checkpoint.
+	// Called when backing up on a branch.
+	mut fn restore() {
+		if self.unsatDepth > 0 {
+			self.unsatDepth--
+		} else {
+			self.unsat = false
+		}
+		for {
+			old := self.limitStack[len(self.limitStack)-1]
+			self.limitStack = self.limitStack[:len(self.limitStack)-1]
+			if old.vid == 0 { // checkpointBound
+				break
+			}
+			self.limits[old.vid] = old.limit
+		}
+		self.orderS.undo()
+		self.orderU.undo()
+		for {
+			id := self.orderingsStack[len(self.orderingsStack)-1]
+			self.orderingsStack = self.orderingsStack[:len(self.orderingsStack)-1]
+			if id == 0 { // checkpoint marker
+				break
+			}
+			o := self.orderings[id]
+			self.orderings[id] = o.next
+			o.next = self.orderingCache
+			self.orderingCache = o
+		}
+	}
+
+	// cleanup returns the posets to the free list
+	mut fn cleanup(f *Func) {
+		for _, po := range []*Poset([self.orderS, self.orderU]) {
+			// Make sure it's empty as it should be. A non-empty poset
+			// might cause errors and miscompilations if reused.
+			if checkEnabled {
+				if err := po.checkEmpty(); err != nil {
+					f.fatalf("poset not empty after function %s: %v", f.name, err)
+				}
+			}
+			f.retPoset(po)
+		}
+		f.cache.freeLimitSlice(self.limits)
+		f.cache.freeBoolSlice(self.recurseCheck)
+		if cap(self.reusedTopoSortScoresTable) > 0 {
+			f.cache.freeUintSlice(self.reusedTopoSortScoresTable)
+		}
+	}
+
+	// flowLimit updates the known limits of v in ft.
+	// flowLimit can use the ranges of input arguments.
+	//
+	// Note: this calculation only happens at the point the value is defined. We do not reevaluate
+	// it later. So for example:
+	//
+	//	v := x + y
+	//	if 0 <= x && x < 5 && 0 <= y && y < 5 { ... use v ... }
+	//
+	// we don't discover that the range of v is bounded in the conditioned
+	// block. We could recompute the range of v once we enter the block so
+	// we know that it is 0 <= v <= 8, but we don't have a mechanism to do
+	// that right now.
+	mut fn flowLimit(v *Value) {
+		if !v.Type.isInteger() {
+			// TODO: boolean?
+			return
+		}
+
+		// Additional limits based on opcode and argument.
+		// No need to repeat things here already done in initLimit.
+		switch v.op {
+
+		// extensions
+		case opZeroExt8to64, opZeroExt8to32, opZeroExt8to16, opZeroExt16to64, opZeroExt16to32, opZeroExt32to64:
+			a := self.limits[v.args[0].ID]
+			self.unsignedMinMax(v, a.umin, a.umax)
+		case opSignExt8to64, opSignExt8to32, opSignExt8to16, opSignExt16to64, opSignExt16to32, opSignExt32to64:
+			a := self.limits[v.args[0].ID]
+			self.signedMinMax(v, a.min, a.max)
+		case opTrunc64to8, opTrunc64to16, opTrunc64to32, opTrunc32to8, opTrunc32to16, opTrunc16to8:
+			a := self.limits[v.args[0].ID]
+			if a.umax <= 1<<(u64(v.Type.size())*8)-1 {
+				self.unsignedMinMax(v, a.umin, a.umax)
+			}
+
+		// math/bits
+		case opCtz64, opCtz32, opCtz16, opCtz8:
+			a := v.args[0]
+			al := self.limits[a.ID]
+			self.newLimit(v, al.ctz(uint(a.Type.size())*8))
+
+		case opPopCount64, opPopCount32, opPopCount16, opPopCount8:
+			a := v.args[0]
+			al := self.limits[a.ID]
+			self.newLimit(v, al.popcount(uint(a.Type.size())*8))
+
+		case opBitLen64, opBitLen32, opBitLen16, opBitLen8:
+			a := v.args[0]
+			al := self.limits[a.ID]
+			self.newLimit(v, al.bitlen(uint(a.Type.size())*8))
+
+		// Masks.
+
+		// TODO: if y.umax and y.umin share a leading bit pattern, y also has that leading bit pattern.
+		// we could compare the patterns of always set bits in a and b and learn more about minimum and maximum.
+		// But I doubt this help any real world code.
+		case opOr64, opOr32, opOr16, opOr8:
+			// OR can only make the value bigger and can't flip bits proved to be zero in both inputs.
+			a := self.limits[v.args[0].ID]
+			b := self.limits[v.args[1].ID]
+			self.unsignedMinMax(v,
+				max(a.umin, b.umin),
+				1<<bits.len64(a.umax|b.umax)-1)
+		case opXor64, opXor32, opXor16, opXor8:
+			// XOR can't flip bits that are proved to be zero in both inputs.
+			a := self.limits[v.args[0].ID]
+			b := self.limits[v.args[1].ID]
+			self.unsignedMax(v, 1<<bits.len64(a.umax|b.umax)-1)
+		case opCom64, opCom32, opCom16, opCom8:
+			a := self.limits[v.args[0].ID]
+			self.newLimit(v, a.com(uint(v.Type.size())*8))
+
+		// Arithmetic.
+		case opAdd64, opAdd32, opAdd16, opAdd8:
+			a := self.limits[v.args[0].ID]
+			b := self.limits[v.args[1].ID]
+			self.newLimit(v, a.add(b, uint(v.Type.size())*8))
+		case opSub64, opSub32, opSub16, opSub8:
+			a := self.limits[v.args[0].ID]
+			b := self.limits[v.args[1].ID]
+			self.newLimit(v, a.sub(b, uint(v.Type.size())*8))
+			self.detectMod(v)
+			self.detectSliceLenRelation(v)
+			self.detectSubRelations(v)
+		case opNeg64, opNeg32, opNeg16, opNeg8:
+			a := self.limits[v.args[0].ID]
+			bitsize := uint(v.Type.size()) * 8
+			self.newLimit(v, a.neg(bitsize))
+		case opMul64, opMul32, opMul16, opMul8:
+			a := self.limits[v.args[0].ID]
+			b := self.limits[v.args[1].ID]
+			self.newLimit(v, a.mul(b, uint(v.Type.size())*8))
+		case opLsh64x64, opLsh64x32, opLsh64x16, opLsh64x8,
+			opLsh32x64, opLsh32x32, opLsh32x16, opLsh32x8,
+			opLsh16x64, opLsh16x32, opLsh16x16, opLsh16x8,
+			opLsh8x64, opLsh8x32, opLsh8x16, opLsh8x8:
+			a := self.limits[v.args[0].ID]
+			b := self.limits[v.args[1].ID]
+			bitsize := uint(v.Type.size()) * 8
+			self.newLimit(v, a.mul(b.exp2(bitsize), bitsize))
+		case opRsh64x64, opRsh64x32, opRsh64x16, opRsh64x8,
+			opRsh32x64, opRsh32x32, opRsh32x16, opRsh32x8,
+			opRsh16x64, opRsh16x32, opRsh16x16, opRsh16x8,
+			opRsh8x64, opRsh8x32, opRsh8x16, opRsh8x8:
+			a := self.limits[v.args[0].ID]
+			b := self.limits[v.args[1].ID]
+			if b.min >= 0 {
+				// Shift of negative makes a value closer to 0 (greater),
+				// so if a.min is negative, v.min is a.min>>b.min instead of a.min>>b.max,
+				// and similarly if a.max is negative, v.max is a.max>>b.max.
+				// Easier to compute min and max of both than to write sign logic.
+				vmin := min(a.min>>b.min, a.min>>b.max)
+				vmax := max(a.max>>b.min, a.max>>b.max)
+				self.signedMinMax(v, vmin, vmax)
+			}
+		case opRsh64Ux64, opRsh64Ux32, opRsh64Ux16, opRsh64Ux8,
+			opRsh32Ux64, opRsh32Ux32, opRsh32Ux16, opRsh32Ux8,
+			opRsh16Ux64, opRsh16Ux32, opRsh16Ux16, opRsh16Ux8,
+			opRsh8Ux64, opRsh8Ux32, opRsh8Ux16, opRsh8Ux8:
+			a := self.limits[v.args[0].ID]
+			b := self.limits[v.args[1].ID]
+			if b.min >= 0 {
+				self.unsignedMinMax(v, a.umin>>b.max, a.umax>>b.min)
+			}
+		case opDiv64, opDiv32, opDiv16, opDiv8:
+			a := self.limits[v.args[0].ID]
+			b := self.limits[v.args[1].ID]
+			if !(a.nonnegative() && b.nonnegative()) {
+				// TODO: we could handle signed limits but I didn't bother.
+				break
+			}
+			{
+	a := self.limits[v.args[0].ID]
+			b := self.limits[v.args[1].ID]
+			lim := noLimit()
+			if b.umax > 0 {
+				lim = lim.unsignedMin(a.umin / b.umax)
+			}
+			if b.umin > 0 {
+				lim = lim.unsignedMax(a.umax / b.umin)
+			}
+			self.newLimit(v, lim)
+	}
+		case opDiv64u, opDiv32u, opDiv16u, opDiv8u:
+			a := self.limits[v.args[0].ID]
+			b := self.limits[v.args[1].ID]
+			lim := noLimit()
+			if b.umax > 0 {
+				lim = lim.unsignedMin(a.umin / b.umax)
+			}
+			if b.umin > 0 {
+				lim = lim.unsignedMax(a.umax / b.umin)
+			}
+			self.newLimit(v, lim)
+		case opMod64, opMod32, opMod16, opMod8:
+			self.modLimit(true, v, v.args[0], v.args[1])
+		case opMod64u, opMod32u, opMod16u, opMod8u:
+			self.modLimit(false, v, v.args[0], v.args[1])
+
+		case opPhi:
+			// Compute the union of all the input phis.
+			// Often this will convey no information, because the block
+			// is not dominated by its predecessors and hence the
+			// phi arguments might not have been processed yet. But if
+			// the values are declared earlier, it may help. e.g., for
+			//    v = phi(c3, c5)
+			// where c3 = OpConst [3] and c5 = OpConst [5] are
+			// defined in the entry block, we can derive [3,5]
+			// as the limit for v.
+			l := self.limits[v.args[0].ID]
+			for _, a := range v.args[1:] {
+				l2 := self.limits[a.ID]
+				l.min = min(l.min, l2.min)
+				l.max = max(l.max, l2.max)
+				l.umin = min(l.umin, l2.umin)
+				l.umax = max(l.umax, l2.umax)
+			}
+			self.newLimit(v, l)
+		}
+	}
+
+	// detectSliceLenRelation matches the pattern where
+	//  1. v := slicelen - index, OR v := slicecap - index
+	//     AND
+	//  2. index <= slicelen - K
+	//     THEN
+	//
+	// slicecap - index >= slicelen - index >= K
+	//
+	// Note that "index" is not used for indexing in this pattern, but
+	// in the motivating example (chunked slice iteration) it is.
+	mut fn detectSliceLenRelation(v *Value) {
+		if v.op != opSub64 {
+			return
+		}
+
+		if !(v.args[0].op == opSliceLen || v.args[0].op == opStringLen || v.args[0].op == opSliceCap) {
+			return
+		}
+
+		index := v.args[1]
+		if !self.isNonNegative(index) {
+			return
+		}
+		slice := v.args[0].args[0]
+
+		for o := self.orderings[index.ID]; o != nil; o = o.next {
+			if o.d != signed {
+				continue
+			}
+			or := o.r
+			if or != lt_ && or != lt_|eq_ {
+				continue
+			}
+			ow := o.w
+			if ow.op != opAdd64 && ow.op != opSub64 {
+				continue
+			}
+			var lenOffset *Value
+			if bound := ow.args[0]; (bound.op == opSliceLen || bound.op == opStringLen) && bound.args[0] == slice {
+				lenOffset = ow.args[1]
+			} else if bound := ow.args[1]; (bound.op == opSliceLen || bound.op == opStringLen) && bound.args[0] == slice {
+				// Do not infer K - slicelen, see issue #76709.
+				if ow.op == opAdd64 {
+					lenOffset = ow.args[0]
+				}
+			}
+			if lenOffset == nil || lenOffset.op != opConst64 {
+				continue
+			}
+			K := lenOffset.auxInt
+			if ow.op == opAdd64 {
+				K = -K
+			}
+			if K < 0 {
+				continue
+			}
+			if or == lt_ {
+				K++
+			}
+			if K < 0 { // We hate thinking about overflow
+				continue
+			}
+			self.signedMin(v, K)
+		}
+	}
+
+	// v must be Sub{64,32,16,8}.
+	mut fn detectSubRelations(v *Value) {
+		// v = x-y
+		x := v.args[0]
+		y := v.args[1]
+		if x == y {
+			self.signedMinMax(v, 0, 0)
+			return
+		}
+		xLim := self.limits[x.ID]
+		yLim := self.limits[y.ID]
+
+		// Check if we might wrap around. If so, give up.
+		width := uint(v.Type.size()) * 8
+
+		// v >= 1 in the signed domain?
+		var vSignedMinOne bool
+
+		// Signed optimizations
+		if _, ok := safeSub(xLim.min, yLim.max, width); ok {
+			// Large abs negative y can also overflow
+			if _, ok := safeSub(xLim.max, yLim.min, width); ok {
+				// x-y won't overflow
+
+				// Subtracting a positive non-zero number only makes
+				// things smaller. If it's positive or zero, it might
+				// also do nothing (x-0 == v).
+				if yLim.min > 0 {
+					self.update(v.block, v, x, signed, lt_)
+				} else if yLim.min == 0 {
+					self.update(v.block, v, x, signed, lt_|eq_)
+				}
+
+				// Subtracting a number from a bigger one
+				// can't go below 1. If the numbers might be
+				// equal, then it can't go below 0.
+				//
+				// This requires the overflow checks because
+				// large negative y can cause an overflow.
+				if self.orderS.ordered(y, x) {
+					self.signedMin(v, 1)
+					vSignedMinOne = true
+				} else if self.orderS.orderedOrEqual(y, x) {
+					self.setNonNegative(v)
+				}
+			}
+		}
+
+		// Unsigned optimizations
+		if _, ok := safeSubU(xLim.umin, yLim.umax, width); ok {
+			if yLim.umin > 0 {
+				self.update(v.block, v, x, unsigned, lt_)
+			} else {
+				self.update(v.block, v, x, unsigned, lt_|eq_)
+			}
+		}
+
+		// Proving v >= 1 in the signed domain automatically
+		// proves it in the unsigned domain, so we can skip it.
+		//
+		// We don't need overflow checks here, since if y < x,
+		// then x-y can never overflow for uint.
+		if !vSignedMinOne && self.orderU.ordered(y, x) {
+			self.unsignedMin(v, 1)
+		}
+	}
+
+	// x%d has been rewritten to x - (x/d)*d.
+	mut fn detectMod(v *Value) {
+		var opDiv, opDivU, opMul, opConst Op
+		switch v.op {
+		case opSub64:
+			opDiv = opDiv64
+			opDivU = opDiv64u
+			opMul = opMul64
+			opConst = opConst64
+		case opSub32:
+			opDiv = opDiv32
+			opDivU = opDiv32u
+			opMul = opMul32
+			opConst = opConst32
+		case opSub16:
+			opDiv = opDiv16
+			opDivU = opDiv16u
+			opMul = opMul16
+			opConst = opConst16
+		case opSub8:
+			opDiv = opDiv8
+			opDivU = opDiv8u
+			opMul = opMul8
+			opConst = opConst8
+		}
+
+		mul := v.args[1]
+		if mul.op != opMul {
+			return
+		}
+		div, con := mul.args[0], mul.args[1]
+		if div.op == opConst {
+			div, con = con, div
+		}
+		if con.op != opConst || (div.op != opDiv && div.op != opDivU) || div.args[0] != v.args[0] || div.args[1].op != opConst || div.args[1].auxInt != con.auxInt {
+			return
+		}
+		self.modLimit(div.op == opDiv, v, v.args[0], con)
+	}
+
+	// modLimit sets v with facts derived from v = p % q.
+	mut fn modLimit(signed bool, v, p, q *Value) {
+		a := self.limits[p.ID]
+		b := self.limits[q.ID]
+		if signed {
+			if a.min < 0 && b.min > 0 {
+				self.signedMinMax(v, -(b.max - 1), b.max-1)
+				return
+			}
+			if !(a.nonnegative() && b.nonnegative()) {
+				// TODO: we could handle signed limits but I didn't bother.
+				return
+			}
+			if a.min >= 0 && b.min > 0 {
+				self.setNonNegative(v)
+			}
+		}
+		// Underflow in the arithmetic below is ok, it gives to MaxUint64 which does nothing to the limit.
+		self.unsignedMax(v, min(a.umax, b.umax-1))
+	}
+
+	mut fn addValueFact(b *Block, v *Value) {
+		switch v.op {
+		case opAdd64, opAdd32, opAdd16, opAdd8:
+			x := self.limits[v.args[0].ID]
+			y := self.limits[v.args[1].ID]
+			if !unsignedAddOverflows(x.umax, y.umax, v.Type) {
+				r := gt
+				if x.maybeZero() {
+					r |= eq_
+				}
+				self.update(b, v, v.args[1], unsigned, r)
+				r = gt
+				if y.maybeZero() {
+					r |= eq_
+				}
+				self.update(b, v, v.args[0], unsigned, r)
+			}
+			if x.min >= 0 && !signedAddOverflowsOrUnderflows(x.max, y.max, v.Type) {
+				r := gt
+				if x.maybeZero() {
+					r |= eq_
+				}
+				self.update(b, v, v.args[1], signed, r)
+			}
+			if y.min >= 0 && !signedAddOverflowsOrUnderflows(x.max, y.max, v.Type) {
+				r := gt
+				if y.maybeZero() {
+					r |= eq_
+				}
+				self.update(b, v, v.args[0], signed, r)
+			}
+			if x.max <= 0 && !signedAddOverflowsOrUnderflows(x.min, y.min, v.Type) {
+				r := lt_
+				if x.maybeZero() {
+					r |= eq_
+				}
+				self.update(b, v, v.args[1], signed, r)
+			}
+			if y.max <= 0 && !signedAddOverflowsOrUnderflows(x.min, y.min, v.Type) {
+				r := lt_
+				if y.maybeZero() {
+					r |= eq_
+				}
+				self.update(b, v, v.args[0], signed, r)
+			}
+		case opSub64, opSub32, opSub16, opSub8:
+			x := self.limits[v.args[0].ID]
+			y := self.limits[v.args[1].ID]
+			if !unsignedSubUnderflows(x.umin, y.umax) {
+				r := lt_
+				if y.maybeZero() {
+					r |= eq_
+				}
+				self.update(b, v, v.args[0], unsigned, r)
+			}
+			// FIXME: we could also do signed facts but the overflow checks are much trickier and I don't need it yet.
+		case opAnd64, opAnd32, opAnd16, opAnd8:
+			self.update(b, v, v.args[0], unsigned, lt_|eq_)
+			self.update(b, v, v.args[1], unsigned, lt_|eq_)
+			if self.isNonNegative(v.args[0]) {
+				self.update(b, v, v.args[0], signed, lt_|eq_)
+			}
+			if self.isNonNegative(v.args[1]) {
+				self.update(b, v, v.args[1], signed, lt_|eq_)
+			}
+		case opOr64, opOr32, opOr16, opOr8:
+			// TODO: investigate how to always add facts without much slowdown, see issue #57959
+			//ft.update(b, v, v.Args[0], unsigned, gt|eq)
+			//ft.update(b, v, v.Args[1], unsigned, gt|eq)
+		case opDiv64, opDiv32, opDiv16, opDiv8:
+			if !self.isNonNegative(v.args[1]) {
+				break
+			}
+			{
+	if !self.isNonNegative(v.args[0]) {
+				break
+			}
+			{
+	switch add := v.args[0]; add.op {
+			// round-up division pattern; given:
+			// v = (x + y) / z
+			// if y < z then v <= x
+			case opAdd64, opAdd32, opAdd16, opAdd8:
+				z := v.args[1]
+				zl := self.limits[z.ID]
+				var uminDivisor u64
+				switch v.op {
+				case opDiv64u, opDiv32u, opDiv16u, opDiv8u,
+					opDiv64, opDiv32, opDiv16, opDiv8:
+					uminDivisor = zl.umin
+				case opRsh8Ux64, opRsh8Ux32, opRsh8Ux16, opRsh8Ux8,
+					opRsh16Ux64, opRsh16Ux32, opRsh16Ux16, opRsh16Ux8,
+					opRsh32Ux64, opRsh32Ux32, opRsh32Ux16, opRsh32Ux8,
+					opRsh64Ux64, opRsh64Ux32, opRsh64Ux16, opRsh64Ux8,
+					opRsh8x64, opRsh8x32, opRsh8x16, opRsh8x8,
+					opRsh16x64, opRsh16x32, opRsh16x16, opRsh16x8,
+					opRsh32x64, opRsh32x32, opRsh32x16, opRsh32x8,
+					opRsh64x64, opRsh64x32, opRsh64x16, opRsh64x8:
+					uminDivisor = 1 << zl.umin
+				default:
+					panic("unreachable")
+				}
+
+				x := add.args[0]
+				xl := self.limits[x.ID]
+				y := add.args[1]
+				yl := self.limits[y.ID]
+				if !unsignedAddOverflows(xl.umax, yl.umax, add.Type) {
+					if xl.umax < uminDivisor {
+						self.update(b, v, y, unsigned, lt_|eq_)
+					}
+					if yl.umax < uminDivisor {
+						self.update(b, v, x, unsigned, lt_|eq_)
+					}
+				}
+			}
+			self.update(b, v, v.args[0], unsigned, lt_|eq_)
+	}
+	}
+		case opRsh8x64, opRsh8x32, opRsh8x16, opRsh8x8,
+			opRsh16x64, opRsh16x32, opRsh16x16, opRsh16x8,
+			opRsh32x64, opRsh32x32, opRsh32x16, opRsh32x8,
+			opRsh64x64, opRsh64x32, opRsh64x16, opRsh64x8:
+			if !self.isNonNegative(v.args[0]) {
+				break
+			}
+			{
+	switch add := v.args[0]; add.op {
+			// round-up division pattern; given:
+			// v = (x + y) / z
+			// if y < z then v <= x
+			case opAdd64, opAdd32, opAdd16, opAdd8:
+				z := v.args[1]
+				zl := self.limits[z.ID]
+				var uminDivisor u64
+				switch v.op {
+				case opDiv64u, opDiv32u, opDiv16u, opDiv8u,
+					opDiv64, opDiv32, opDiv16, opDiv8:
+					uminDivisor = zl.umin
+				case opRsh8Ux64, opRsh8Ux32, opRsh8Ux16, opRsh8Ux8,
+					opRsh16Ux64, opRsh16Ux32, opRsh16Ux16, opRsh16Ux8,
+					opRsh32Ux64, opRsh32Ux32, opRsh32Ux16, opRsh32Ux8,
+					opRsh64Ux64, opRsh64Ux32, opRsh64Ux16, opRsh64Ux8,
+					opRsh8x64, opRsh8x32, opRsh8x16, opRsh8x8,
+					opRsh16x64, opRsh16x32, opRsh16x16, opRsh16x8,
+					opRsh32x64, opRsh32x32, opRsh32x16, opRsh32x8,
+					opRsh64x64, opRsh64x32, opRsh64x16, opRsh64x8:
+					uminDivisor = 1 << zl.umin
+				default:
+					panic("unreachable")
+				}
+
+				x := add.args[0]
+				xl := self.limits[x.ID]
+				y := add.args[1]
+				yl := self.limits[y.ID]
+				if !unsignedAddOverflows(xl.umax, yl.umax, add.Type) {
+					if xl.umax < uminDivisor {
+						self.update(b, v, y, unsigned, lt_|eq_)
+					}
+					if yl.umax < uminDivisor {
+						self.update(b, v, x, unsigned, lt_|eq_)
+					}
+				}
+			}
+			self.update(b, v, v.args[0], unsigned, lt_|eq_)
+	}
+		case opDiv64u, opDiv32u, opDiv16u, opDiv8u,
+			opRsh8Ux64, opRsh8Ux32, opRsh8Ux16, opRsh8Ux8,
+			opRsh16Ux64, opRsh16Ux32, opRsh16Ux16, opRsh16Ux8,
+			opRsh32Ux64, opRsh32Ux32, opRsh32Ux16, opRsh32Ux8,
+			opRsh64Ux64, opRsh64Ux32, opRsh64Ux16, opRsh64Ux8:
+			switch add := v.args[0]; add.op {
+			// round-up division pattern; given:
+			// v = (x + y) / z
+			// if y < z then v <= x
+			case opAdd64, opAdd32, opAdd16, opAdd8:
+				z := v.args[1]
+				zl := self.limits[z.ID]
+				var uminDivisor u64
+				switch v.op {
+				case opDiv64u, opDiv32u, opDiv16u, opDiv8u,
+					opDiv64, opDiv32, opDiv16, opDiv8:
+					uminDivisor = zl.umin
+				case opRsh8Ux64, opRsh8Ux32, opRsh8Ux16, opRsh8Ux8,
+					opRsh16Ux64, opRsh16Ux32, opRsh16Ux16, opRsh16Ux8,
+					opRsh32Ux64, opRsh32Ux32, opRsh32Ux16, opRsh32Ux8,
+					opRsh64Ux64, opRsh64Ux32, opRsh64Ux16, opRsh64Ux8,
+					opRsh8x64, opRsh8x32, opRsh8x16, opRsh8x8,
+					opRsh16x64, opRsh16x32, opRsh16x16, opRsh16x8,
+					opRsh32x64, opRsh32x32, opRsh32x16, opRsh32x8,
+					opRsh64x64, opRsh64x32, opRsh64x16, opRsh64x8:
+					uminDivisor = 1 << zl.umin
+				default:
+					panic("unreachable")
+				}
+
+				x := add.args[0]
+				xl := self.limits[x.ID]
+				y := add.args[1]
+				yl := self.limits[y.ID]
+				if !unsignedAddOverflows(xl.umax, yl.umax, add.Type) {
+					if xl.umax < uminDivisor {
+						self.update(b, v, y, unsigned, lt_|eq_)
+					}
+					if yl.umax < uminDivisor {
+						self.update(b, v, x, unsigned, lt_|eq_)
+					}
+				}
+			}
+			self.update(b, v, v.args[0], unsigned, lt_|eq_)
+		case opMod64, opMod32, opMod16, opMod8:
+			if !self.isNonNegative(v.args[0]) || !self.isNonNegative(v.args[1]) {
+				break
+			}
+			{
+	self.update(b, v, v.args[0], unsigned, lt_|eq_)
+			// Note: we have to be careful that this doesn't imply
+			// that the modulus is >0, which isn't true until *after*
+			// the mod instruction executes (and thus panics if the
+			// modulus is 0). See issue 67625.
+			self.update(b, v, v.args[1], unsigned, lt_)
+	}
+		case opMod64u, opMod32u, opMod16u, opMod8u:
+			self.update(b, v, v.args[0], unsigned, lt_|eq_)
+			// Note: we have to be careful that this doesn't imply
+			// that the modulus is >0, which isn't true until *after*
+			// the mod instruction executes (and thus panics if the
+			// modulus is 0). See issue 67625.
+			self.update(b, v, v.args[1], unsigned, lt_)
+		case opStringLen:
+			if v.args[0].op == opStringMake {
+				self.update(b, v, v.args[0].args[1], signed, eq_)
+			}
+		case opSliceLen:
+			if v.args[0].op == opSliceMake {
+				self.update(b, v, v.args[0].args[1], signed, eq_)
+			}
+		case opSliceCap:
+			if v.args[0].op == opSliceMake {
+				self.update(b, v, v.args[0].args[2], signed, eq_)
+			}
+		case opIsInBounds:
+			if checkForChunkedIndexBounds(self, b, v.args[0], v.args[1], false) {
+				if b.Func.pass.debug > 0 {
+					b.Func.warnl(v.pos, "Proved %s for blocked indexing", v.op)
+				}
+				self.booleanTrue(v)
+			}
+		case opIsSliceInBounds:
+			if checkForChunkedIndexBounds(self, b, v.args[0], v.args[1], true) {
+				if b.Func.pass.debug > 0 {
+					b.Func.warnl(v.pos, "Proved %s for blocked reslicing", v.op)
+				}
+				self.booleanTrue(v)
+			}
+		case opPhi:
+			addLocalFactsPhi(self, v)
+		}
+	}
+
+	mut fn simplifyValue(b *Block, v *Value) {
+		switch v.op {
+		case opStaticLECall:
+			if b.Func.pass.debug > 0 && len(v.args) == 2 {
+				fn_ := auxToCall(v.aux).Fn
+				if fn_ != nil && strings.contains(fn_.string(), "prove") {
+					// Print bounds of any argument to single-arg function with "prove" in name,
+					// for debugging and especially for test/prove.go.
+					// (v.Args[1] is mem).
+					x := v.args[0]
+					b.Func.warnl(v.pos, "Proved %v (%v)", self.limits[x.ID], x)
+				}
+			}
+		case opSlicemask:
+			// Replace OpSlicemask operations in b with constants where possible.
+			cap := v.args[0]
+			x, delta := isConstDelta(cap)
+			if x != nil {
+				// slicemask(x + y)
+				// if x is larger than -y (y is negative), then slicemask is -1.
+				lim := self.limits[x.ID]
+				if lim.umin > u64(-delta) {
+					if v.Type.size() == 8 {
+						v.reset(opConst64)
+					} else {
+						v.reset(opConst32)
+					}
+					if b.Func.pass.debug > 0 {
+						b.Func.warnl(v.pos, "Proved slicemask not needed")
+					}
+					v.auxInt = -1
+				}
+				break
+			}
+			lim := self.limits[cap.ID]
+			if lim.umin > 0 {
+				if v.Type.size() == 8 {
+					v.reset(opConst64)
+				} else {
+					v.reset(opConst32)
+				}
+				if b.Func.pass.debug > 0 {
+					b.Func.warnl(v.pos, "Proved slicemask not needed (by limit)")
+				}
+				v.auxInt = -1
+			}
+
+		case opCtz8, opCtz16, opCtz32, opCtz64:
+			// On some architectures, notably amd64, we can generate much better
+			// code for CtzNN if we know that the argument is non-zero.
+			// Capture that information here for use in arch-specific optimizations.
+			x := v.args[0]
+			lim := self.limits[x.ID]
+			if lim.umin > 0 || lim.min > 0 || lim.max < 0 {
+				if b.Func.pass.debug > 0 {
+					b.Func.warnl(v.pos, "Proved %v non-zero", v.op)
+				}
+				v.op = ctzNonZeroOp[v.op]
+			}
+		case opRsh8x8, opRsh8x16, opRsh8x32, opRsh8x64,
+			opRsh16x8, opRsh16x16, opRsh16x32, opRsh16x64,
+			opRsh32x8, opRsh32x16, opRsh32x32, opRsh32x64,
+			opRsh64x8, opRsh64x16, opRsh64x32, opRsh64x64:
+			if self.isNonNegative(v.args[0]) {
+				if b.Func.pass.debug > 0 {
+					b.Func.warnl(v.pos, "Proved %v is unsigned", v.op)
+				}
+				v.op = unsignedOp[v.op]
+			}
+			{
+	by := v.args[1]
+			lim := self.limits[by.ID]
+			bits := 8 * v.args[0].Type.size()
+			if lim.umax < u64(bits) || (lim.max < bits && self.isNonNegative(by)) {
+				v.auxInt = 1 // see shiftIsBounded
+				if b.Func.pass.debug > 0 && !by.isGenericIntConst() {
+					b.Func.warnl(v.pos, "Proved %v bounded", v.op)
+				}
+			}
+	}
+		case opLsh8x8, opLsh8x16, opLsh8x32, opLsh8x64,
+			opLsh16x8, opLsh16x16, opLsh16x32, opLsh16x64,
+			opLsh32x8, opLsh32x16, opLsh32x32, opLsh32x64,
+			opLsh64x8, opLsh64x16, opLsh64x32, opLsh64x64,
+			opRsh8Ux8, opRsh8Ux16, opRsh8Ux32, opRsh8Ux64,
+			opRsh16Ux8, opRsh16Ux16, opRsh16Ux32, opRsh16Ux64,
+			opRsh32Ux8, opRsh32Ux16, opRsh32Ux32, opRsh32Ux64,
+			opRsh64Ux8, opRsh64Ux16, opRsh64Ux32, opRsh64Ux64:
+			// Check whether, for a << b, we know that b
+			// is strictly less than the number of bits in a.
+			by := v.args[1]
+			lim := self.limits[by.ID]
+			bits := 8 * v.args[0].Type.size()
+			if lim.umax < u64(bits) || (lim.max < bits && self.isNonNegative(by)) {
+				v.auxInt = 1 // see shiftIsBounded
+				if b.Func.pass.debug > 0 && !by.isGenericIntConst() {
+					b.Func.warnl(v.pos, "Proved %v bounded", v.op)
+				}
+			}
+		case opDiv8, opDiv16, opDiv32, opDiv64, opMod8, opMod16, opMod32, opMod64:
+			p, q := self.limits[v.args[0].ID], self.limits[v.args[1].ID] // p/q
+			if p.nonnegative() && q.nonnegative() {
+				if b.Func.pass.debug > 0 {
+					b.Func.warnl(v.pos, "Proved %v is unsigned", v.op)
+				}
+				v.op = unsignedOp[v.op]
+				v.auxInt = 0
+				break
+			}
+			// Fixup code can be avoided on x86 if we know
+			//  the divisor is not -1 or the dividend > MinIntNN.
+			if v.op != opDiv8 && v.op != opMod8 && (q.max < -1 || q.min > -1 || p.min > mostNegativeDividend[v.op]) {
+				// See DivisionNeedsFixUp in rewrite.go.
+				// v.AuxInt = 1 means we have proved that the divisor is not -1
+				// or that the dividend is not the most negative integer,
+				// so we do not need to add fix-up code.
+				if b.Func.pass.debug > 0 {
+					b.Func.warnl(v.pos, "Proved %v does not need fix-up", v.op)
+				}
+				// Only usable on amd64 and 386, and only for ≥ 16-bit ops.
+				// Don't modify AuxInt on other architectures, as that can interfere with CSE.
+				// (Print the debug info above always, so that test/prove.go can be
+				// checked on non-x86 systems.)
+				// TODO: add other architectures?
+				if b.Func.config.arch == "386" || b.Func.config.arch == "amd64" {
+					v.auxInt = 1
+				}
+			}
+		case opMul64, opMul32, opMul16, opMul8:
+			if vl := self.limits[v.ID]; vl.min == vl.max || vl.umin == vl.umax {
+				// v is going to be constant folded away; don't "optimize" it.
+				break
+			}
+			x := v.args[0]
+			xl := self.limits[x.ID]
+			y := v.args[1]
+			yl := self.limits[y.ID]
+			if xl.umin == xl.umax && isPowerOfTwo(xl.umin) ||
+				xl.min == xl.max && isPowerOfTwo(xl.min) ||
+				yl.umin == yl.umax && isPowerOfTwo(yl.umin) ||
+				yl.min == yl.max && isPowerOfTwo(yl.min) {
+				// 0,1 * a power of two is better done as a shift
+				break
+			}
+			switch xOne, yOne := xl.umax <= 1, yl.umax <= 1; {
+			case xOne && yOne:
+				v.op = bytesizeToAnd[v.Type.size()]
+				if b.Func.pass.debug > 0 {
+					b.Func.warnl(v.pos, "Rewrote Mul %v into And", v)
+				}
+			case yOne && b.Func.config.haveCondSelect:
+				x, y = y, x
+				{
+	if !canCondSelect(v, b.Func.config.arch, nil) {
+					break
+				}
+				zero := b.Func.constVal(bytesizeToConst[v.Type.size()], v.Type, 0, true)
+				self.initLimitForNewValue(zero)
+				check := b.newValue2(v.pos, bytesizeToNeq[v.Type.size()], types.types[types.tbool], zero, x)
+				self.initLimitForNewValue(check)
+				v.reset(opCondSelect)
+				v.addArg3(y, zero, check)
+
+				if b.Func.pass.debug > 0 {
+					b.Func.warnl(v.pos, "Rewrote Mul %v into CondSelect; %v is bool", v, x)
+				}
+	}
+			case xOne && b.Func.config.haveCondSelect:
+				if !canCondSelect(v, b.Func.config.arch, nil) {
+					break
+				}
+				zero := b.Func.constVal(bytesizeToConst[v.Type.size()], v.Type, 0, true)
+				self.initLimitForNewValue(zero)
+				check := b.newValue2(v.pos, bytesizeToNeq[v.Type.size()], types.types[types.tbool], zero, x)
+				self.initLimitForNewValue(check)
+				v.reset(opCondSelect)
+				v.addArg3(y, zero, check)
+
+				if b.Func.pass.debug > 0 {
+					b.Func.warnl(v.pos, "Rewrote Mul %v into CondSelect; %v is bool", v, x)
+				}
+			}
+		case opEq64, opEq32, opEq16, opEq8,
+			opNeq64, opNeq32, opNeq16, opNeq8:
+			// Canonicalize:
+			// [0,1] != 1 → [0,1] == 0
+			// [0,1] == 1 → [0,1] != 0
+			// Comparison with zero often encode smaller.
+			xPos, yPos := 0, 1
+			x, y := v.args[xPos], v.args[yPos]
+			xl, yl := self.limits[x.ID], self.limits[y.ID]
+			xConst, xIsConst := xl.constValue()
+			yConst, yIsConst := yl.constValue()
+			switch {
+			case xIsConst && yIsConst:
+			case xIsConst:
+				xPos, yPos = yPos, xPos
+				x, y = y, x
+				xl, yl = yl, xl
+				xConst, yConst = yConst, xConst
+				{
+	if yConst != 1 ||
+					xl.umax > 1 {
+					break
+				}
+				zero := b.Func.constVal(bytesizeToConst[x.Type.size()], x.Type, 0, true)
+				self.initLimitForNewValue(zero)
+				oldOp := v.op
+				v.op = invertEqNeqOp[v.op]
+				v.setArg(yPos, zero)
+				if b.Func.pass.debug > 0 {
+					b.Func.warnl(v.pos, "Rewrote %v (%v) %v argument is boolean-like; rewrote to %v against 0", v, oldOp, x, v.op)
+				}
+	}
+			case yIsConst:
+				if yConst != 1 ||
+					xl.umax > 1 {
+					break
+				}
+				zero := b.Func.constVal(bytesizeToConst[x.Type.size()], x.Type, 0, true)
+				self.initLimitForNewValue(zero)
+				oldOp := v.op
+				v.op = invertEqNeqOp[v.op]
+				v.setArg(yPos, zero)
+				if b.Func.pass.debug > 0 {
+					b.Func.warnl(v.pos, "Rewrote %v (%v) %v argument is boolean-like; rewrote to %v against 0", v, oldOp, x, v.op)
+				}
+			}
+		case opAnd64, opAnd32, opAnd16, opAnd8:
+			x, y := v.args[0], v.args[1]
+			xl, yl := self.limits[x.ID], self.limits[y.ID]
+			xConst, xIsConst := xl.constValue()
+			yConst, yIsConst := yl.constValue()
+			// Remove no-op Ands
+			switch {
+			case xIsConst && yIsConst:
+			case xIsConst:
+				x, y = y, x
+				xl, yl = yl, xl
+				xConst, yConst = yConst, xConst
+				{
+	knownBits, fixedLen := xl.unsignedFixedLeadingBits()
+				varyingLen := 64 - fixedLen
+				wantBits := knownBits | (u64(1)<<varyingLen - 1)
+				// wantBits has the fixed bits and the worst case bits (set) for the varying bits
+				// if after anding it with y it isn't modified we know the and is always a no-op.
+				if wantBits&u64(yConst) != wantBits {
+					break
+				}
+
+				oldOp := v.op
+				v.copyOf(x)
+				if b.Func.pass.debug > 0 {
+					b.Func.warnl(v.pos, "Proved %v is a no-op %v", v, oldOp)
+				}
+	}
+			case yIsConst:
+				knownBits, fixedLen := xl.unsignedFixedLeadingBits()
+				varyingLen := 64 - fixedLen
+				wantBits := knownBits | (u64(1)<<varyingLen - 1)
+				// wantBits has the fixed bits and the worst case bits (set) for the varying bits
+				// if after anding it with y it isn't modified we know the and is always a no-op.
+				if wantBits&u64(yConst) != wantBits {
+					break
+				}
+
+				oldOp := v.op
+				v.copyOf(x)
+				if b.Func.pass.debug > 0 {
+					b.Func.warnl(v.pos, "Proved %v is a no-op %v", v, oldOp)
+				}
+			}
+		case opOr64, opOr32, opOr16, opOr8:
+			x, y := v.args[0], v.args[1]
+			xl, yl := self.limits[x.ID], self.limits[y.ID]
+			xConst, xIsConst := xl.constValue()
+			yConst, yIsConst := yl.constValue()
+			// Remove no-op Ors
+			switch {
+			case xIsConst && yIsConst:
+			case xIsConst:
+				x, y = y, x
+				xl, yl = yl, xl
+				xConst, yConst = yConst, xConst
+				{
+	wantBits, _ := xl.unsignedFixedLeadingBits()
+				// wantBits has the fixed bits and the worst case bits (unset) for the varying bits
+				// if after oring it with y it isn't modified we know the or is always a no-op.
+				if wantBits|u64(yConst) != wantBits {
+					break
+				}
+
+				oldOp := v.op
+				v.copyOf(x)
+				if b.Func.pass.debug > 0 {
+					b.Func.warnl(v.pos, "Proved %v is a no-op %v", v, oldOp)
+				}
+	}
+			case yIsConst:
+				wantBits, _ := xl.unsignedFixedLeadingBits()
+				// wantBits has the fixed bits and the worst case bits (unset) for the varying bits
+				// if after oring it with y it isn't modified we know the or is always a no-op.
+				if wantBits|u64(yConst) != wantBits {
+					break
+				}
+
+				oldOp := v.op
+				v.copyOf(x)
+				if b.Func.pass.debug > 0 {
+					b.Func.warnl(v.pos, "Proved %v is a no-op %v", v, oldOp)
+				}
+			}
+		}
+	}
+
+	mut fn constantFoldArguments(v *Value) {
+		for i, arg := range v.args {
+			lim := self.limits[arg.ID]
+			constValue, ok := lim.constValue()
+			if !ok {
+				continue
+			}
+			switch arg.op {
+			case opConst64, opConst32, opConst16, opConst8, opConstBool, opConstNil:
+				continue
+			}
+			typ := arg.Type
+			f := v.block.Func
+			var c *Value
+			switch {
+			case typ.isBoolean():
+				c = f.constBool(typ, constValue != 0)
+			case typ.isInteger() && typ.size() == 1:
+				c = f.constInt8(typ, i8(constValue))
+			case typ.isInteger() && typ.size() == 2:
+				c = f.constInt16(typ, i16(constValue))
+			case typ.isInteger() && typ.size() == 4:
+				c = f.constInt32(typ, i32(constValue))
+			case typ.isInteger() && typ.size() == 8:
+				c = f.constInt64(typ, constValue)
+			case typ.isPtrShaped():
+				if constValue == 0 {
+					c = f.constNil(typ)
+				} else {
+					// Not sure how this might happen, but if it
+					// does, just skip it.
+					continue
+				}
+			default:
+				// Not sure how this might happen, but if it
+				// does, just skip it.
+				continue
+			}
+			v.setArg(i, c)
+			self.initLimitForNewValue(c)
+			if f.pass.debug > 1 {
+				f.warnl(v.pos, "Proved %v's arg %d (%v) is constant %d", v, i, arg, constValue)
+			}
+		}
+	}
+
+	mut fn simplifyBlock(sdom SparseTree, b *Block) {
+		if b.kind != blockIf {
+			return
+		}
+
+		// Consider outgoing edges from this block.
+		parent := b
+		for i, branch := range [2]Branch([positive, negative]) {
+			child := parent.succs[i].b
+			if getBranch(sdom, parent, child) != unknown {
+				// For edges to uniquely dominated blocks, we
+				// already did this when we visited the child.
+				continue
+			}
+			// For edges to other blocks, this can trim a branch
+			// even if we couldn't get rid of the child itself.
+			self.checkpoint()
+			addBranchRestrictions(self, parent, branch)
+			unsat := self.unsat
+			self.restore()
+			if unsat {
+				// This branch is impossible, so remove it
+				// from the block.
+				removeBranch(parent, branch)
+				// No point in considering the other branch.
+				// (It *is* possible for both to be
+				// unsatisfiable since the fact table is
+				// incomplete. We could turn this into a
+				// BlockExit, but it doesn't seem worth it.)
+				break
+			}
+		}
+	}
+
+	// topoSortValuesInBlock ensure ranging over b.Values visit values before they are being used.
+	// It does not consider dependencies with other blocks; thus Phi nodes are considered to not have any dependencies.
+	// The result is always deterministic and does not depend on the previous slice ordering.
+	mut fn topoSortValuesInBlock(b *Block) {
+		f := b.Func
+		want := f.numValues()
+
+		scores := self.reusedTopoSortScoresTable
+		if want <= cap(scores) {
+			scores = scores[:want]
+		} else {
+			if cap(scores) > 0 {
+				f.cache.freeUintSlice(scores)
+			}
+			scores = f.cache.allocUintSlice(want)
+			self.reusedTopoSortScoresTable = scores
+		}
+
+		for _, v := range b.values {
+			scores[v.ID] = 0 // sentinel
+		}
+
+		slices.sortFunc(b.values, fn(a, b *Value) int {
+			dependencyScoreA := getDependencyScore(scores, a)
+			dependencyScoreB := getDependencyScore(scores, b)
+			if dependencyScoreA != dependencyScoreB {
+				return cmp.compare(dependencyScoreA, dependencyScoreB)
+			}
+			return cmp.compare(a.ID, b.ID)
+		})
+	}
+}
+
+// checkpointBound is an invalid value used for checkpointing
+// and restoring factsTable.
+var checkpointBound = LimitFact()
+
+fn newFactsTable(f *Func) *FactsTable {
+	ft := &FactsTable()
+	ft.orderS = f.newPoset()
+	ft.orderU = f.newPoset()
+	ft.orderS.setUnsigned(false)
+	ft.orderU.setUnsigned(true)
+	ft.orderings = make(map<ID, *Ordering>)
+	ft.limits = f.cache.allocLimitSlice(f.numValues())
+	for _, b := range f.blocks {
+		for _, v := range b.values {
+			ft.limits[v.ID] = initLimit(v)
+		}
+	}
+	ft.limitStack = make([]LimitFact, 4)
+	ft.recurseCheck = f.cache.allocBoolSlice(f.numValues())
+	return ft
+}
+
+
+
+
+var opMin = map<Op, i64>({
+	opAdd64: math.minInt64, opSub64: math.minInt64,
+	opAdd32: math.minInt32, opSub32: math.minInt32,
+})
+
+var opMax = map<Op, i64>({
+	opAdd64: math.maxInt64, opSub64: math.maxInt64,
+	opAdd32: math.maxInt32, opSub32: math.maxInt32,
+})
+
+var opUMax = map<Op, u64>({
+	opAdd64: math.maxUint64, opSub64: math.maxUint64,
+	opAdd32: math.maxUint32, opSub32: math.maxUint32,
+})
+
+var (
+	reverseBits = [8]Relation([0, 4, 2, 6, 1, 5, 3, 7])
+
+	// maps what we learn when the positive branch is taken.
+	// For example:
+	//      OpLess8:   {signed, lt},
+	//	v1 = (OpLess8 v2 v3).
+	// If we learn that v1 is true, then we can deduce that v2<v3
+	// in the signed domain.
+	domainRelationTable = map<Op, struct {
+		d Domain
+		r Relation
+	}>({
+		opEq8:   (signed | unsigned, eq_),
+		opEq16:  (signed | unsigned, eq_),
+		opEq32:  (signed | unsigned, eq_),
+		opEq64:  (signed | unsigned, eq_),
+		opEqPtr: (pointer, eq_),
+		opEqB:   (boolean, eq_),
+
+		opNeq8:   (signed | unsigned, lt_ | gt),
+		opNeq16:  (signed | unsigned, lt_ | gt),
+		opNeq32:  (signed | unsigned, lt_ | gt),
+		opNeq64:  (signed | unsigned, lt_ | gt),
+		opNeqPtr: (pointer, lt_ | gt),
+		opNeqB:   (boolean, lt_ | gt),
+
+		opLess8:   (signed, lt_),
+		opLess8U:  (unsigned, lt_),
+		opLess16:  (signed, lt_),
+		opLess16U: (unsigned, lt_),
+		opLess32:  (signed, lt_),
+		opLess32U: (unsigned, lt_),
+		opLess64:  (signed, lt_),
+		opLess64U: (unsigned, lt_),
+
+		opLeq8:   (signed, lt_ | eq_),
+		opLeq8U:  (unsigned, lt_ | eq_),
+		opLeq16:  (signed, lt_ | eq_),
+		opLeq16U: (unsigned, lt_ | eq_),
+		opLeq32:  (signed, lt_ | eq_),
+		opLeq32U: (unsigned, lt_ | eq_),
+		opLeq64:  (signed, lt_ | eq_),
+		opLeq64U: (unsigned, lt_ | eq_),
+	})
+)
+
+// addSlicesOfSameLen finds the slices that are in the same block and whose Op
+// is OpPhi and always have the same length, then add the equality relationship
+// between them to ft. If two slices start out with the same length and decrease
+// in length by the same amount on each round of the loop (or in the if block),
+// then we think their lengths are always equal.
+//
+// See https://go.dev/issues/75144
+//
+// In fact, we are just propagating the equality
+//
+//	if len(a) == len(b) { // from here
+//		for len(a) > 4 {
+//			a = a[4:]
+//			b = b[4:]
+//		}
+//		if len(a) == len(b) { // to here
+//			return true
+//		}
+//	}
+//
+// or change the for to if:
+//
+//	if len(a) == len(b) { // from here
+//		if len(a) > 4 {
+//			a = a[4:]
+//			b = b[4:]
+//		}
+//		if len(a) == len(b) { // to here
+//			return true
+//		}
+//	}
+fn addSlicesOfSameLen(ft *FactsTable, b *Block) {
+	// Let w points to the first value we're interested in, and then we
+	// only process those values ​​that appear to be the same length as w,
+	// looping only once. This should be enough in most cases. And u is
+	// similar to w, see comment for predIndex.
+	var u, w *Value
+	var i, j, k SliceInfo
+	isInterested := fn(v *Value) bool {
+		j = getSliceInfo(v)
+		return j.sliceWhere != sliceUnknown
+	}
+	for _, v := range b.values {
+		if v.uses == 0 {
+			continue
+		}
+		if v.op == opPhi && len(v.args) == 2 && ft.lens[v.ID] != nil && isInterested(v) {
+			if j.predIndex == 1 && ft.lens[v.args[0].ID] != nil {
+				// found v = (Phi x (SliceMake _ (Add64 (Const64 [n]) (SliceLen x)) _))) or
+				// v = (Phi x (SliceMake _ (Add64 (Const64 [n]) (SliceLen v)) _)))
+				if w == nil {
+					k = j
+					w = v
+					continue
+				}
+				// propagate the equality
+				if j == k && ft.orderS.equal(ft.lens[v.args[0].ID], ft.lens[w.args[0].ID]) {
+					ft.update(b, ft.lens[v.ID], ft.lens[w.ID], signed, eq_)
+				}
+			} else if j.predIndex == 0 && ft.lens[v.args[1].ID] != nil {
+				// found v = (Phi (SliceMake _ (Add64 (Const64 [n]) (SliceLen x)) _)) x) or
+				// v = (Phi (SliceMake _ (Add64 (Const64 [n]) (SliceLen v)) _)) x)
+				if u == nil {
+					i = j
+					u = v
+					continue
+				}
+				// propagate the equality
+				if j == i && ft.orderS.equal(ft.lens[v.args[1].ID], ft.lens[u.args[1].ID]) {
+					ft.update(b, ft.lens[v.ID], ft.lens[u.ID], signed, eq_)
+				}
+			}
+		}
+	}
+}
+
+type SliceWhere int
+
+const (
+	sliceUnknown SliceWhere = 0
+	sliceInFor SliceWhere = 1
+	sliceInIf SliceWhere = 2
+)
+
+// predIndex is used to indicate the branch represented by the predecessor
+// block in which the slicing operation occurs.
+type PredIndex int
+
+struct SliceInfo {
+	lengthDiff i64
+	sliceWhere SliceWhere
+	predIndex PredIndex
+}
+
+// getSliceInfo returns the negative increment of the slice length in a slice
+// operation by examine the Phi node at the merge block. So, we only interest
+// in the slice operation if it is inside a for block or an if block.
+// Otherwise it returns sliceInfo{0, sliceUnknown, 0}.
+//
+// For the following for block:
+//
+//	for len(a) > 4 {
+//	    a = a[4:]
+//	}
+//
+// vp = (Phi v3 v9)
+// v5 = (SliceLen vp)
+// v7 = (Add64 (Const64 [-4]) v5)
+// v9 = (SliceMake _ v7 _)
+//
+// returns sliceInfo{-4, sliceInFor, 1}
+//
+// For a subsequent merge block after an if block:
+//
+//	if len(a) > 4 {
+//	    a = a[4:]
+//	}
+//	a // here
+//
+// vp = (Phi v3 v9)
+// v5 = (SliceLen v3)
+// v7 = (Add64 (Const64 [-4]) v5)
+// v9 = (SliceMake _ v7 _)
+//
+// returns sliceInfo{-4, sliceInIf, 1}
+//
+// Returns sliceInfo{0, sliceUnknown, 0} if it is not the slice
+// operation we are interested in.
+fn getSliceInfo(vp *Value) (inf SliceInfo) {
+	if vp.op != opPhi || len(vp.args) != 2 {
+		return
+	}
+	var i PredIndex
+	var l *Value // length for OpSliceMake
+	if vp.args[0].op != opSliceMake && vp.args[1].op == opSliceMake {
+		l = vp.args[1].args[1]
+		i = 1
+	} else if vp.args[0].op == opSliceMake && vp.args[1].op != opSliceMake {
+		l = vp.args[0].args[1]
+		i = 0
+	} else {
+		return
+	}
+	var op Op
+	switch l.op {
+	case opAdd64:
+		op = opConst64
+	case opAdd32:
+		op = opConst32
+	default:
+		return
+	}
+	if l.args[0].op == op && l.args[1].op == opSliceLen && l.args[1].args[0] == vp {
+		return SliceInfo(l.args[0].auxInt, sliceInFor, i)
+	}
+	if l.args[1].op == op && l.args[0].op == opSliceLen && l.args[0].args[0] == vp {
+		return SliceInfo(l.args[1].auxInt, sliceInFor, i)
+	}
+	if l.args[0].op == op && l.args[1].op == opSliceLen && l.args[1].args[0] == vp.args[1-i] {
+		return SliceInfo(l.args[0].auxInt, sliceInIf, i)
+	}
+	if l.args[1].op == op && l.args[0].op == opSliceLen && l.args[0].args[0] == vp.args[1-i] {
+		return SliceInfo(l.args[1].auxInt, sliceInIf, i)
+	}
+	return
+}
+
+// prove removes redundant BlockIf branches that can be inferred
+// from previous dominating comparisons.
+//
+// By far, the most common redundant pair are generated by bounds checking.
+// For example for the code:
+//
+//	a[i] = 4
+//	foo(a[i])
+//
+// The compiler will generate the following code:
+//
+//	if i >= len(a) {
+//	    panic("not in bounds")
+//	}
+//	a[i] = 4
+//	if i >= len(a) {
+//	    panic("not in bounds")
+//	}
+//	foo(a[i])
+//
+// The second comparison i >= len(a) is clearly redundant because if the
+// else branch of the first comparison is executed, we already know that i < len(a).
+// The code for the second panic can be removed.
+//
+// prove works by finding contradictions and trimming branches whose
+// conditions are unsatisfiable given the branches leading up to them.
+// It tracks a "fact table" of branch conditions. For each branching
+// block, it asserts the branch conditions that uniquely dominate that
+// block, and then separately asserts the block's branch condition and
+// its negation. If either leads to a contradiction, it can trim that
+// successor.
+fn prove(f *Func) {
+	// Find induction variables.
+	var indVars map<*Block, []IndVar>
+	for _, v := range findIndVar(f) {
+		ind := v.ind
+		if len(ind.args) != 2 {
+			// the rewrite code assumes there is only ever two parents to loops
+			panic("unexpected induction with too many parents")
+		}
+
+		nxt := v.nxt
+		if !(ind.uses == 2 && // 2 used by comparison and next
+			nxt.uses == 1) { // 1 used by induction
+			// ind or nxt is used inside the loop, add it for the facts table
+			if indVars == nil {
+				indVars = make(map<*Block, []IndVar>)
+			}
+			indVars[v.entry] = append(indVars[v.entry], v)
+			continue
+		} else {
+			// Since this induction variable is not used for anything but counting the iterations,
+			// no point in putting it into the facts table.
+		}
+
+		maybeRewriteLoopToDownwardCountingLoop(f, v)
+	}
+
+	ft := newFactsTable(f)
+	ft.checkpoint()
+
+	// Find length and capacity ops.
+	for _, b := range f.blocks {
+		for _, v := range b.values {
+			if v.uses == 0 {
+				// We don't care about dead values.
+				// (There can be some that are CSEd but not removed yet.)
+				continue
+			}
+			switch v.op {
+			case opSliceLen:
+				if ft.lens == nil {
+					ft.lens = {}
+				}
+				// Set all len Values for the same slice as equal in the poset.
+				// The poset handles transitive relations, so Values related to
+				// any OpSliceLen for this slice will be correctly related to others.
+				if l, ok := ft.lens[v.args[0].ID]; ok {
+					ft.update(b, v, l, signed, eq_)
+				} else {
+					ft.lens[v.args[0].ID] = v
+				}
+			case opSliceCap:
+				if ft.caps == nil {
+					ft.caps = {}
+				}
+				// Same as case OpSliceLen above, but for slice cap.
+				if c, ok := ft.caps[v.args[0].ID]; ok {
+					ft.update(b, v, c, signed, eq_)
+				} else {
+					ft.caps[v.args[0].ID] = v
+				}
+			}
+		}
+	}
+
+	// current node state
+	type WalkState int
+	const (
+		descend WalkState = 0
+		restore WalkState = 1
+	)
+	// work maintains the DFS stack.
+	struct Bp {
+		block *Block    // current handled block
+		state WalkState // what's to do
+	}
+	work := make([]Bp, 0, 256)
+	work = append(work, Bp(
+		block: f.entry,
+		state: descend,
+	))
+
+	idom := f.idom()
+	sdom := f.sdom()
+
+	// DFS on the dominator tree.
+	//
+	// For efficiency, we consider only the dominator tree rather
+	// than the entire flow graph. On the way down, we consider
+	// incoming branches and accumulate conditions that uniquely
+	// dominate the current block. If we discover a contradiction,
+	// we can eliminate the entire block and all of its children.
+	// On the way back up, we consider outgoing branches that
+	// haven't already been considered. This way we consider each
+	// branch condition only once.
+	for len(work) > 0 {
+		node := work[len(work)-1]
+		work = work[:len(work)-1]
+		parent := idom[node.block.ID]
+		branch := getBranch(sdom, parent, node.block)
+
+		switch node.state {
+		case descend:
+			ft.checkpoint()
+
+			// Entering the block, add facts about the induction variable
+			// that is bound to this block.
+			for _, iv := range indVars[node.block] {
+				addIndVarRestrictions(ft, parent, iv)
+			}
+
+			// Add results of reaching this block via a branch from
+			// its immediate dominator (if any).
+			if branch != unknown {
+				addBranchRestrictions(ft, parent, branch)
+			}
+
+			// Add slices of the same length start from current block.
+			addSlicesOfSameLen(ft, node.block)
+
+			if ft.unsat {
+				// node.block is unreachable.
+				// Remove it and don't visit
+				// its children.
+				removeBranch(parent, branch)
+				ft.restore()
+				break
+			}
+			// Otherwise, we can now commit to
+			// taking this branch. We'll restore
+			// ft when we unwind.
+
+			ft.topoSortValuesInBlock(node.block)
+
+			for _, v := range node.block.values {
+				ft.flowLimit(v)
+				// constant fold arguments before addValueFact to avoid v's v.Args learned facts time traveling into v's arguments.
+				// in other words if v teaches us something about it's arguments,
+				// we can't use that to optimize v's arguments since v hasn't ran yet.
+				ft.constantFoldArguments(v)
+				ft.addValueFact(node.block, v)
+				ft.simplifyValue(node.block, v)
+			}
+
+			ft.simplifyBlock(sdom, node.block)
+
+			work = append(work, Bp(
+				block: node.block,
+				state: restore,
+			))
+			for s := sdom.child(node.block); s != nil; s = sdom.sibling(s) {
+				work = append(work, Bp(
+					block: s,
+					state: descend,
+				))
+			}
+
+		case restore:
+			ft.restore()
+		}
+	}
+
+	ft.restore()
+
+	ft.cleanup(f)
+}
+
+// initLimit sets initial constant limit for v.  This limit is based
+// only on the operation itself, not any of its input arguments. This
+// method is only used in two places, once when the prove pass startup
+// and the other when a new ssa value is created, both for init. (unlike
+// flowLimit, below, which computes additional constraints based on
+// ranges of opcode arguments).
+fn initLimit(v *Value) Limit {
+	if v.Type.isBoolean() {
+		switch v.op {
+		case opConstBool:
+			b := v.auxInt
+			return Limit(min: b, max: b, umin: u64(b), umax: u64(b))
+		default:
+			return Limit(min: 0, max: 1, umin: 0, umax: 1)
+		}
+	}
+	if v.Type.isPtrShaped() { // These are the types that EqPtr/NeqPtr operate on, except uintptr.
+		switch v.op {
+		case opConstNil:
+			return Limit(min: 0, max: 0, umin: 0, umax: 0)
+		case opAddr, opLocalAddr: // TODO: others?
+			l := noLimit()
+			l.umin = 1
+			return l
+		default:
+			return noLimit()
+		}
+	}
+	if !v.Type.isInteger() {
+		return noLimit()
+	}
+
+	// Default limits based on type.
+	lim := noLimitForBitsize(uint(v.Type.size()) * 8)
+
+	// Tighter limits on some opcodes.
+	switch v.op {
+	// constants
+	case opConst64:
+		lim = Limit(min: v.auxInt, max: v.auxInt, umin: u64(v.auxInt), umax: u64(v.auxInt))
+	case opConst32:
+		lim = Limit(min: v.auxInt, max: v.auxInt, umin: u64(u32(v.auxInt)), umax: u64(u32(v.auxInt)))
+	case opConst16:
+		lim = Limit(min: v.auxInt, max: v.auxInt, umin: u64(u16(v.auxInt)), umax: u64(u16(v.auxInt)))
+	case opConst8:
+		lim = Limit(min: v.auxInt, max: v.auxInt, umin: u64(u8(v.auxInt)), umax: u64(u8(v.auxInt)))
+
+	// extensions
+	case opZeroExt8to64, opZeroExt8to32, opZeroExt8to16:
+		lim = lim.signedMinMax(0, 1<<8-1)
+		lim = lim.unsignedMax(1<<8 - 1)
+	case opZeroExt16to64, opZeroExt16to32:
+		lim = lim.signedMinMax(0, 1<<16-1)
+		lim = lim.unsignedMax(1<<16 - 1)
+	case opZeroExt32to64:
+		lim = lim.signedMinMax(0, 1<<32-1)
+		lim = lim.unsignedMax(1<<32 - 1)
+	case opSignExt8to64, opSignExt8to32, opSignExt8to16:
+		lim = lim.signedMinMax(math.minInt8, math.maxInt8)
+	case opSignExt16to64, opSignExt16to32:
+		lim = lim.signedMinMax(math.minInt16, math.maxInt16)
+	case opSignExt32to64:
+		lim = lim.signedMinMax(math.minInt32, math.maxInt32)
+
+	// math/bits intrinsics
+	case opCtz64, opBitLen64, opPopCount64,
+		opCtz32, opBitLen32, opPopCount32,
+		opCtz16, opBitLen16, opPopCount16,
+		opCtz8, opBitLen8, opPopCount8:
+		lim = lim.unsignedMax(u64(v.args[0].Type.size() * 8))
+
+	// bool to uint8 conversion
+	case opCvtBoolToUint8:
+		lim = lim.unsignedMax(1)
+
+	// length operations
+	case opSliceLen, opSliceCap:
+		f := v.block.Func
+		elemSize := u64(v.args[0].Type.elem().size())
+		if elemSize > 0 {
+			heapSize := u64(1)<<(u64(f.config.ptrSize)*8) - 1
+			maximumElementsFittingInHeap := heapSize / elemSize
+			lim = lim.unsignedMax(maximumElementsFittingInHeap)
+		}
+		{
+lim = lim.signedMin(0)
+}
+	case opStringLen:
+		lim = lim.signedMin(0)
+	}
+
+	// signed <-> unsigned propagation
+	if lim.min >= 0 {
+		lim = lim.unsignedMinMax(u64(lim.min), u64(lim.max))
+	}
+	if fitsInBitsU(lim.umax, uint(8*v.Type.size()-1)) {
+		lim = lim.signedMinMax(i64(lim.umin), i64(lim.umax))
+	}
+
+	return lim
+}
+
+// getBranch returns the range restrictions added by p
+// when reaching b. p is the immediate dominator of b.
+fn getBranch(sdom SparseTree, p *Block, b *Block) Branch {
+	if p == nil {
+		return unknown
+	}
+	switch p.kind {
+	case blockIf:
+		// If p and p.Succs[0] are dominators it means that every path
+		// from entry to b passes through p and p.Succs[0]. We care that
+		// no path from entry to b passes through p.Succs[1]. If p.Succs[0]
+		// has one predecessor then (apart from the degenerate case),
+		// there is no path from entry that can reach b through p.Succs[1].
+		// TODO: how about p->yes->b->yes, i.e. a loop in yes.
+		if sdom.isAncestorEq(p.succs[0].b, b) && len(p.succs[0].b.preds) == 1 {
+			return positive
+		}
+		if sdom.isAncestorEq(p.succs[1].b, b) && len(p.succs[1].b.preds) == 1 {
+			return negative
+		}
+	case blockJumpTable:
+		// TODO: this loop can lead to quadratic behavior, as
+		// getBranch can be called len(p.Succs) times.
+		for i, e := range p.succs {
+			if sdom.isAncestorEq(e.b, b) && len(e.b.preds) == 1 {
+				return jumpTable0 + Branch(i)
+			}
+		}
+	}
+	return unknown
+}
+
+// addIndVarRestrictions updates the factsTables ft with the facts
+// learned from the induction variable indVar which drives the loop
+// starting in Block b.
+fn addIndVarRestrictions(ft *FactsTable, b *Block, iv IndVar) {
+	d := signed
+	if ft.isNonNegative(iv.min) && ft.isNonNegative(iv.max) {
+		d |= unsigned
+	}
+
+	if iv.flags&indVarMinExc == 0 {
+		addRestrictions(b, ft, d, iv.min, iv.ind, lt_|eq_)
+	} else {
+		addRestrictions(b, ft, d, iv.min, iv.ind, lt_)
+	}
+
+	if iv.flags&indVarMaxInc == 0 {
+		addRestrictions(b, ft, d, iv.ind, iv.max, lt_)
+	} else {
+		addRestrictions(b, ft, d, iv.ind, iv.max, lt_|eq_)
+	}
+}
+
+// addBranchRestrictions updates the factsTables ft with the facts learned when
+// branching from Block b in direction br.
+fn addBranchRestrictions(ft *FactsTable, b *Block, br Branch) {
+	c := b.controls[0]
+	switch {
+	case br == negative:
+		ft.booleanFalse(c)
+	case br == positive:
+		ft.booleanTrue(c)
+	case br >= jumpTable0:
+		idx := br - jumpTable0
+		val := i64(idx)
+		if v, off := isConstDelta(c); v != nil {
+			// Establish the bound on the underlying value we're switching on,
+			// not on the offset-ed value used as the jump table index.
+			c = v
+			val -= off
+		}
+		ft.newLimit(c, Limit(min: val, max: val, umin: u64(val), umax: u64(val)))
+	default:
+		panic("unknown branch")
+	}
+}
+
+// addRestrictions updates restrictions from the immediate
+// dominating block (p) using r.
+fn addRestrictions(parent *Block, ft *FactsTable, t Domain, v, w *Value, r Relation) {
+	if t == 0 {
+		// Trivial case: nothing to do.
+		// Should not happen, but just in case.
+		return
+	}
+	for i := Domain(1); i <= t; i <<= 1 {
+		if t&i == 0 {
+			continue
+		}
+		ft.update(parent, v, w, i, r)
+	}
+}
+
+fn unsignedAddOverflows(a, b u64, t *types.Type) bool {
+	switch t.size() {
+	case 8:
+		return a+b < a
+	case 4:
+		return a+b > math.maxUint32
+	case 2:
+		return a+b > math.maxUint16
+	case 1:
+		return a+b > math.maxUint8
+	default:
+		panic("unreachable")
+	}
+}
+
+fn signedAddOverflowsOrUnderflows(a, b i64, t *types.Type) bool {
+	r := a + b
+	switch t.size() {
+	case 8:
+		return (a >= 0 && b >= 0 && r < 0) || (a < 0 && b < 0 && r >= 0)
+	case 4:
+		return r < math.minInt32 || math.maxInt32 < r
+	case 2:
+		return r < math.minInt16 || math.maxInt16 < r
+	case 1:
+		return r < math.minInt8 || math.maxInt8 < r
+	default:
+		panic("unreachable")
+	}
+}
+
+fn unsignedSubUnderflows(a, b u64) bool {
+	return a < b
+}
+
+// checkForChunkedIndexBounds looks for index expressions of the form
+// A[i+delta] where delta < K and i <= len(A)-K.  That is, this is a chunked
+// iteration where the index is not directly compared to the length.
+// if isReslice, then delta can be equal to K.
+fn checkForChunkedIndexBounds(ft *FactsTable, b *Block, index, bound *Value, isReslice bool) bool {
+	if bound.op != opSliceLen && bound.op != opStringLen && bound.op != opSliceCap {
+		return false
+	}
+
+	// this is a slice bounds check against len or capacity,
+	// and refers back to a prior check against length, which
+	// will also work for the cap since that is not smaller
+	// than the length.
+
+	slice := bound.args[0]
+	lim := ft.limits[index.ID]
+	if lim.min < 0 {
+		return false
+	}
+	i, delta := isConstDelta(index)
+	if i == nil {
+		return false
+	}
+	if delta < 0 {
+		return false
+	}
+	// special case for blocked iteration over a slice.
+	// slicelen > i + delta && <==== if clauses above
+	// && index >= 0           <==== if clause above
+	// delta >= 0 &&           <==== if clause above
+	// slicelen-K >/>= x       <==== checked below
+	// && K >=/> delta         <==== checked below
+	// then v > w
+	// example: i <=/< len - 4/3 means i+{0,1,2,3} are legal indices
+	for o := ft.orderings[i.ID]; o != nil; o = o.next {
+		if o.d != signed {
+			continue
+		}
+		if ow := o.w; ow.op == opAdd64 {
+			var lenOffset *Value
+			if bound := ow.args[0]; (bound.op == opSliceLen || bound.op == opStringLen) && bound.args[0] == slice {
+				lenOffset = ow.args[1]
+			} else if bound := ow.args[1]; (bound.op == opSliceLen || bound.op == opStringLen) && bound.args[0] == slice {
+				lenOffset = ow.args[0]
+			}
+			if lenOffset == nil || lenOffset.op != opConst64 {
+				continue
+			}
+			if K := -lenOffset.auxInt; K >= 0 {
+				or := o.r
+				if isReslice {
+					K++
+				}
+				if or == lt_ {
+					or = lt_ | eq_
+					K++
+				}
+				if K < 0 { // We hate thinking about overflow
+					continue
+				}
+
+				if delta < K && or == lt_|eq_ {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+fn addLocalFactsPhi(ft *FactsTable, v *Value) {
+	// Look for phis that implement min/max.
+	//   z:
+	//      c = Less64 x y (or other Less/Leq operation)
+	//      If c -> bx by
+	//   bx: <- z
+	//       -> b ...
+	//   by: <- z
+	//      -> b ...
+	//   b: <- bx by
+	//      v = Phi x y
+	// Then v is either min or max of x,y.
+	// If it is the min, then we deduce v <= x && v <= y.
+	// If it is the max, then we deduce v >= x && v >= y.
+	// The min case is useful for the copy builtin, see issue 16833.
+	if len(v.args) != 2 {
+		return
+	}
+	b := v.block
+	x := v.args[0]
+	y := v.args[1]
+	bx := b.preds[0].b
+	by := b.preds[1].b
+	var z *Block // branch point
+	switch {
+	case bx == by: // bx == by == z case
+		z = bx
+	case by.uniquePred() == bx: // bx == z case
+		z = bx
+	case bx.uniquePred() == by: // by == z case
+		z = by
+	case bx.uniquePred() == by.uniquePred():
+		z = bx.uniquePred()
+	}
+	if z == nil || z.kind != blockIf {
+		return
+	}
+	c := z.controls[0]
+	if len(c.args) != 2 {
+		return
+	}
+	var isMin bool // if c, a less-than comparison, is true, phi chooses x.
+	if bx == z {
+		isMin = b.preds[0].i == 0
+	} else {
+		isMin = bx.preds[0].i == 0
+	}
+	if c.args[0] == x && c.args[1] == y {
+		// ok
+	} else if c.args[0] == y && c.args[1] == x {
+		// Comparison is reversed from how the values are listed in the Phi.
+		isMin = !isMin
+	} else {
+		// Not comparing x and y.
+		return
+	}
+	var dom Domain
+	switch c.op {
+	case opLess64, opLess32, opLess16, opLess8, opLeq64, opLeq32, opLeq16, opLeq8:
+		dom = signed
+	case opLess64U, opLess32U, opLess16U, opLess8U, opLeq64U, opLeq32U, opLeq16U, opLeq8U:
+		dom = unsigned
+	default:
+		return
+	}
+	var rel Relation
+	if isMin {
+		rel = lt_ | eq_
+	} else {
+		rel = gt | eq_
+	}
+	ft.update(b, v, x, dom, rel)
+	ft.update(b, v, y, dom, rel)
+}
+
+var ctzNonZeroOp = map<Op, Op>({
+	opCtz8:  opCtz8NonZero,
+	opCtz16: opCtz16NonZero,
+	opCtz32: opCtz32NonZero,
+	opCtz64: opCtz64NonZero,
+})
+var mostNegativeDividend = map<Op, i64>({
+	opDiv16: -1 << 15,
+	opMod16: -1 << 15,
+	opDiv32: -1 << 31,
+	opMod32: -1 << 31,
+	opDiv64: -1 << 63,
+	opMod64: -1 << 63,
+})
+var unsignedOp = map<Op, Op>({
+	opDiv8:     opDiv8u,
+	opDiv16:    opDiv16u,
+	opDiv32:    opDiv32u,
+	opDiv64:    opDiv64u,
+	opMod8:     opMod8u,
+	opMod16:    opMod16u,
+	opMod32:    opMod32u,
+	opMod64:    opMod64u,
+	opRsh8x8:   opRsh8Ux8,
+	opRsh8x16:  opRsh8Ux16,
+	opRsh8x32:  opRsh8Ux32,
+	opRsh8x64:  opRsh8Ux64,
+	opRsh16x8:  opRsh16Ux8,
+	opRsh16x16: opRsh16Ux16,
+	opRsh16x32: opRsh16Ux32,
+	opRsh16x64: opRsh16Ux64,
+	opRsh32x8:  opRsh32Ux8,
+	opRsh32x16: opRsh32Ux16,
+	opRsh32x32: opRsh32Ux32,
+	opRsh32x64: opRsh32Ux64,
+	opRsh64x8:  opRsh64Ux8,
+	opRsh64x16: opRsh64Ux16,
+	opRsh64x32: opRsh64Ux32,
+	opRsh64x64: opRsh64Ux64,
+})
+
+var bytesizeToConst = [9]Op([
+	Op(), opConst8,
+	opConst16,
+	Op(), opConst32,
+	Op(), Op(), Op(), opConst64,
+])
+var bytesizeToNeq = [9]Op([
+	Op(), opNeq8,
+	opNeq16,
+	Op(), opNeq32,
+	Op(), Op(), Op(), opNeq64,
+])
+var bytesizeToAnd = [9]Op([
+	Op(), opAnd8,
+	opAnd16,
+	Op(), opAnd32,
+	Op(), Op(), Op(), opAnd64,
+])
+
+var invertEqNeqOp = map<Op, Op>({
+	opEq8:  opNeq8,
+	opNeq8: opEq8,
+
+	opEq16:  opNeq16,
+	opNeq16: opEq16,
+
+	opEq32:  opNeq32,
+	opNeq32: opEq32,
+
+	opEq64:  opNeq64,
+	opNeq64: opEq64,
+})
+
+fn removeBranch(b *Block, branch Branch) {
+	c := b.controls[0]
+	if c != nil && b.Func.pass.debug > 0 {
+		verb := "Proved"
+		if branch == positive {
+			verb = "Disproved"
+		}
+		if b.Func.pass.debug > 1 {
+			b.Func.warnl(b.pos, "%s %s (%s)", verb, c.op, c)
+		} else {
+			b.Func.warnl(b.pos, "%s %s", verb, c.op)
+		}
+	}
+	if c != nil && c.pos.lico.isStmt() == src.posIsStmt && c.pos.sameFileAndLine(b.pos) {
+		// attempt to preserve statement marker.
+		b.pos = b.pos.withIsStmt()
+	}
+	if branch == positive || branch == negative {
+		b.kind = blockFirst
+		b.resetControls()
+		if branch == positive {
+			b.swapSuccessors()
+		}
+	} else {
+		// TODO: figure out how to remove an entry from a jump table
+	}
+}
+
+// isConstDelta returns non-nil if v is equivalent to w+delta (signed).
+fn isConstDelta(v *Value) (w *Value, delta i64) {
+	cop := opConst64
+	switch v.op {
+	case opAdd32, opSub32:
+		cop = opConst32
+	case opAdd16, opSub16:
+		cop = opConst16
+	case opAdd8, opSub8:
+		cop = opConst8
+	}
+	switch v.op {
+	case opAdd64, opAdd32, opAdd16, opAdd8:
+		if v.args[0].op == cop {
+			return v.args[1], v.args[0].auxInt
+		}
+		if v.args[1].op == cop {
+			return v.args[0], v.args[1].auxInt
+		}
+	case opSub64, opSub32, opSub16, opSub8:
+		if v.args[1].op == cop {
+			aux := v.args[1].auxInt
+			if aux != -aux { // Overflow; too bad
+				return v.args[0], -aux
+			}
+		}
+	}
+	return nil, 0
+}
+
+// isCleanExt reports whether v is the result of a value-preserving
+// sign or zero extension.
+fn isCleanExt(v *Value) bool {
+	switch v.op {
+	case opSignExt8to16, opSignExt8to32, opSignExt8to64,
+		opSignExt16to32, opSignExt16to64, opSignExt32to64:
+		// signed -> signed is the only value-preserving sign extension
+		return v.args[0].Type.isSigned() && v.Type.isSigned()
+
+	case opZeroExt8to16, opZeroExt8to32, opZeroExt8to64,
+		opZeroExt16to32, opZeroExt16to64, opZeroExt32to64:
+		// unsigned -> signed/unsigned are value-preserving zero extensions
+		return !v.args[0].Type.isSigned()
+	}
+	return false
+}
+
+fn getDependencyScore(scores []uint, v *Value) (score uint) {
+	if score = scores[v.ID]; score != 0 {
+		return score
+	}
+	defer fn() {
+		scores[v.ID] = score
+	}()
+	if v.op == opPhi {
+		return 1
+	}
+	score = 2 // NIT(@Jorropo): always order phis first to make GOSSAFUNC pretty.
+	for _, a := range v.args {
+		if a.block != v.block {
+			continue
+		}
+		score = max(score, getDependencyScore(scores, a)+1)
+	}
+	return score
+}
+

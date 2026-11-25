@@ -1,0 +1,518 @@
+// Copyright 2020 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssa
+
+// addressingModes combines address calculations into memory operations
+// that can perform complicated addressing modes.
+fn addressingModes(f *Func) {
+	isInImmediateRange := is32Bit
+	switch f.config.arch {
+	default:
+		// Most architectures can't do this.
+		return
+	case "amd64", "386":
+	case "s390x":
+		isInImmediateRange = is20Bit
+	}
+
+	var tmp []*Value
+	for _, b := range f.blocks {
+		for _, v := range b.values {
+			if !combineFirst[v.op] {
+				continue
+			}
+			// All matched operations have the pointer in arg[0].
+			// All results have the pointer in arg[0] and the index in arg[1].
+			// *Except* for operations which update a register,
+			// which are marked with resultInArg0. Those have
+			// the pointer in arg[1], and the corresponding result op
+			// has the pointer in arg[1] and the index in arg[2].
+			ptrIndex := 0
+			if opcodeTable[v.op].resultInArg0 {
+				ptrIndex = 1
+			}
+			p := v.args[ptrIndex]
+			c, ok := combine[[2]Op([v.op, p.op])]
+			if !ok {
+				continue
+			}
+			// See if we can combine the Aux/AuxInt values.
+			switch [2]AuxType([opcodeTable[v.op].auxType, opcodeTable[p.op].auxType]) {
+			case [2]AuxType([auxSymOff, auxInt32]):
+				// TODO: introduce auxSymOff32
+				if !isInImmediateRange(v.auxInt + p.auxInt) {
+					continue
+				}
+				v.auxInt += p.auxInt
+			case [2]AuxType([auxSymOff, auxSymOff]):
+				if v.aux != nil && p.aux != nil {
+					continue
+				}
+				if !isInImmediateRange(v.auxInt + p.auxInt) {
+					continue
+				}
+				if p.aux != nil {
+					v.aux = p.aux
+				}
+				v.auxInt += p.auxInt
+			case [2]AuxType([auxSymValAndOff, auxInt32]):
+				vo := ValAndOff(v.auxInt)
+				if !vo.canAdd64(p.auxInt) {
+					continue
+				}
+				v.auxInt = i64(vo.addOffset64(p.auxInt))
+			case [2]AuxType([auxSymValAndOff, auxSymOff]):
+				vo := ValAndOff(v.auxInt)
+				if v.aux != nil && p.aux != nil {
+					continue
+				}
+				if !vo.canAdd64(p.auxInt) {
+					continue
+				}
+				if p.aux != nil {
+					v.aux = p.aux
+				}
+				v.auxInt = i64(vo.addOffset64(p.auxInt))
+			case [2]AuxType([auxSymOff, auxNone]):
+				// nothing to do
+			case [2]AuxType([auxSymValAndOff, auxNone]):
+				// nothing to do
+			default:
+				f.fatalf("unknown aux combining for %s and %s\n", v.op, p.op)
+			}
+			// Combine the operations.
+			tmp = append(tmp[:0], v.args[:ptrIndex]...)
+			tmp = append(tmp, p.args...)
+			tmp = append(tmp, v.args[ptrIndex+1:]...)
+			v.resetArgs()
+			v.op = c
+			v.addArgs(tmp...)
+			if needSplit[c] {
+				// It turns out that some of the combined instructions have faster two-instruction equivalents,
+				// but not the two instructions that led to them being combined here.  For example
+				// (CMPBconstload c (ADDQ x y)) -> (CMPBconstloadidx1 c x y) -> (CMPB c (MOVBloadidx1 x y))
+				// The final pair of instructions turns out to be notably faster, at least in some benchmarks.
+				f.config.splitLoad(v)
+			}
+		}
+	}
+}
+
+// combineFirst contains ops which appear in combine as the
+// first part of the key.
+var combineFirst = map<Op, bool>({})
+
+fn init() {
+	for k := range combine {
+		combineFirst[k[0]] = true
+	}
+}
+
+// needSplit contains instructions that should be postprocessed by splitLoad
+// into a more-efficient two-instruction form.
+var needSplit = map<Op, bool>({
+	opAMD64CMPBloadidx1: true,
+	opAMD64CMPWloadidx1: true,
+	opAMD64CMPLloadidx1: true,
+	opAMD64CMPQloadidx1: true,
+	opAMD64CMPWloadidx2: true,
+	opAMD64CMPLloadidx4: true,
+	opAMD64CMPQloadidx8: true,
+
+	opAMD64CMPBconstloadidx1: true,
+	opAMD64CMPWconstloadidx1: true,
+	opAMD64CMPLconstloadidx1: true,
+	opAMD64CMPQconstloadidx1: true,
+	opAMD64CMPWconstloadidx2: true,
+	opAMD64CMPLconstloadidx4: true,
+	opAMD64CMPQconstloadidx8: true,
+})
+
+// For each entry k, v in this map, if we have a value x with:
+//
+//	x.Op == k[0]
+//	x.Args[0].Op == k[1]
+//
+// then we can set x.Op to v and set x.Args like this:
+//
+//	x.Args[0].Args + x.Args[1:]
+//
+// Additionally, the Aux/AuxInt from x.Args[0] is merged into x.
+var combine = map<[2]Op, Op>({
+	// amd64
+	[2]Op([opAMD64MOVBload, opAMD64ADDQ]):  opAMD64MOVBloadidx1,
+	[2]Op([opAMD64MOVWload, opAMD64ADDQ]):  opAMD64MOVWloadidx1,
+	[2]Op([opAMD64MOVLload, opAMD64ADDQ]):  opAMD64MOVLloadidx1,
+	[2]Op([opAMD64MOVQload, opAMD64ADDQ]):  opAMD64MOVQloadidx1,
+	[2]Op([opAMD64MOVSSload, opAMD64ADDQ]): opAMD64MOVSSloadidx1,
+	[2]Op([opAMD64MOVSDload, opAMD64ADDQ]): opAMD64MOVSDloadidx1,
+
+	[2]Op([opAMD64MOVBstore, opAMD64ADDQ]):  opAMD64MOVBstoreidx1,
+	[2]Op([opAMD64MOVWstore, opAMD64ADDQ]):  opAMD64MOVWstoreidx1,
+	[2]Op([opAMD64MOVLstore, opAMD64ADDQ]):  opAMD64MOVLstoreidx1,
+	[2]Op([opAMD64MOVQstore, opAMD64ADDQ]):  opAMD64MOVQstoreidx1,
+	[2]Op([opAMD64MOVSSstore, opAMD64ADDQ]): opAMD64MOVSSstoreidx1,
+	[2]Op([opAMD64MOVSDstore, opAMD64ADDQ]): opAMD64MOVSDstoreidx1,
+
+	[2]Op([opAMD64MOVBstoreconst, opAMD64ADDQ]): opAMD64MOVBstoreconstidx1,
+	[2]Op([opAMD64MOVWstoreconst, opAMD64ADDQ]): opAMD64MOVWstoreconstidx1,
+	[2]Op([opAMD64MOVLstoreconst, opAMD64ADDQ]): opAMD64MOVLstoreconstidx1,
+	[2]Op([opAMD64MOVQstoreconst, opAMD64ADDQ]): opAMD64MOVQstoreconstidx1,
+
+	[2]Op([opAMD64MOVBload, opAMD64LEAQ1]):  opAMD64MOVBloadidx1,
+	[2]Op([opAMD64MOVWload, opAMD64LEAQ1]):  opAMD64MOVWloadidx1,
+	[2]Op([opAMD64MOVWload, opAMD64LEAQ2]):  opAMD64MOVWloadidx2,
+	[2]Op([opAMD64MOVLload, opAMD64LEAQ1]):  opAMD64MOVLloadidx1,
+	[2]Op([opAMD64MOVLload, opAMD64LEAQ4]):  opAMD64MOVLloadidx4,
+	[2]Op([opAMD64MOVLload, opAMD64LEAQ8]):  opAMD64MOVLloadidx8,
+	[2]Op([opAMD64MOVQload, opAMD64LEAQ1]):  opAMD64MOVQloadidx1,
+	[2]Op([opAMD64MOVQload, opAMD64LEAQ8]):  opAMD64MOVQloadidx8,
+	[2]Op([opAMD64MOVSSload, opAMD64LEAQ1]): opAMD64MOVSSloadidx1,
+	[2]Op([opAMD64MOVSSload, opAMD64LEAQ4]): opAMD64MOVSSloadidx4,
+	[2]Op([opAMD64MOVSDload, opAMD64LEAQ1]): opAMD64MOVSDloadidx1,
+	[2]Op([opAMD64MOVSDload, opAMD64LEAQ8]): opAMD64MOVSDloadidx8,
+
+	[2]Op([opAMD64MOVBstore, opAMD64LEAQ1]):  opAMD64MOVBstoreidx1,
+	[2]Op([opAMD64MOVWstore, opAMD64LEAQ1]):  opAMD64MOVWstoreidx1,
+	[2]Op([opAMD64MOVWstore, opAMD64LEAQ2]):  opAMD64MOVWstoreidx2,
+	[2]Op([opAMD64MOVLstore, opAMD64LEAQ1]):  opAMD64MOVLstoreidx1,
+	[2]Op([opAMD64MOVLstore, opAMD64LEAQ4]):  opAMD64MOVLstoreidx4,
+	[2]Op([opAMD64MOVLstore, opAMD64LEAQ8]):  opAMD64MOVLstoreidx8,
+	[2]Op([opAMD64MOVQstore, opAMD64LEAQ1]):  opAMD64MOVQstoreidx1,
+	[2]Op([opAMD64MOVQstore, opAMD64LEAQ8]):  opAMD64MOVQstoreidx8,
+	[2]Op([opAMD64MOVSSstore, opAMD64LEAQ1]): opAMD64MOVSSstoreidx1,
+	[2]Op([opAMD64MOVSSstore, opAMD64LEAQ4]): opAMD64MOVSSstoreidx4,
+	[2]Op([opAMD64MOVSDstore, opAMD64LEAQ1]): opAMD64MOVSDstoreidx1,
+	[2]Op([opAMD64MOVSDstore, opAMD64LEAQ8]): opAMD64MOVSDstoreidx8,
+
+	[2]Op([opAMD64MOVBstoreconst, opAMD64LEAQ1]): opAMD64MOVBstoreconstidx1,
+	[2]Op([opAMD64MOVWstoreconst, opAMD64LEAQ1]): opAMD64MOVWstoreconstidx1,
+	[2]Op([opAMD64MOVWstoreconst, opAMD64LEAQ2]): opAMD64MOVWstoreconstidx2,
+	[2]Op([opAMD64MOVLstoreconst, opAMD64LEAQ1]): opAMD64MOVLstoreconstidx1,
+	[2]Op([opAMD64MOVLstoreconst, opAMD64LEAQ4]): opAMD64MOVLstoreconstidx4,
+	[2]Op([opAMD64MOVQstoreconst, opAMD64LEAQ1]): opAMD64MOVQstoreconstidx1,
+	[2]Op([opAMD64MOVQstoreconst, opAMD64LEAQ8]): opAMD64MOVQstoreconstidx8,
+
+	[2]Op([opAMD64SETEQstore, opAMD64LEAQ1]): opAMD64SETEQstoreidx1,
+	[2]Op([opAMD64SETNEstore, opAMD64LEAQ1]): opAMD64SETNEstoreidx1,
+	[2]Op([opAMD64SETLstore, opAMD64LEAQ1]):  opAMD64SETLstoreidx1,
+	[2]Op([opAMD64SETLEstore, opAMD64LEAQ1]): opAMD64SETLEstoreidx1,
+	[2]Op([opAMD64SETGstore, opAMD64LEAQ1]):  opAMD64SETGstoreidx1,
+	[2]Op([opAMD64SETGEstore, opAMD64LEAQ1]): opAMD64SETGEstoreidx1,
+	[2]Op([opAMD64SETBstore, opAMD64LEAQ1]):  opAMD64SETBstoreidx1,
+	[2]Op([opAMD64SETBEstore, opAMD64LEAQ1]): opAMD64SETBEstoreidx1,
+	[2]Op([opAMD64SETAstore, opAMD64LEAQ1]):  opAMD64SETAstoreidx1,
+	[2]Op([opAMD64SETAEstore, opAMD64LEAQ1]): opAMD64SETAEstoreidx1,
+
+	// These instructions are re-split differently for performance, see needSplit above.
+	// TODO if 386 versions are created, also update needSplit and _gen/386splitload.rules
+	[2]Op([opAMD64CMPBload, opAMD64ADDQ]): opAMD64CMPBloadidx1,
+	[2]Op([opAMD64CMPWload, opAMD64ADDQ]): opAMD64CMPWloadidx1,
+	[2]Op([opAMD64CMPLload, opAMD64ADDQ]): opAMD64CMPLloadidx1,
+	[2]Op([opAMD64CMPQload, opAMD64ADDQ]): opAMD64CMPQloadidx1,
+
+	[2]Op([opAMD64CMPBload, opAMD64LEAQ1]): opAMD64CMPBloadidx1,
+	[2]Op([opAMD64CMPWload, opAMD64LEAQ1]): opAMD64CMPWloadidx1,
+	[2]Op([opAMD64CMPWload, opAMD64LEAQ2]): opAMD64CMPWloadidx2,
+	[2]Op([opAMD64CMPLload, opAMD64LEAQ1]): opAMD64CMPLloadidx1,
+	[2]Op([opAMD64CMPLload, opAMD64LEAQ4]): opAMD64CMPLloadidx4,
+	[2]Op([opAMD64CMPQload, opAMD64LEAQ1]): opAMD64CMPQloadidx1,
+	[2]Op([opAMD64CMPQload, opAMD64LEAQ8]): opAMD64CMPQloadidx8,
+
+	[2]Op([opAMD64CMPBconstload, opAMD64ADDQ]): opAMD64CMPBconstloadidx1,
+	[2]Op([opAMD64CMPWconstload, opAMD64ADDQ]): opAMD64CMPWconstloadidx1,
+	[2]Op([opAMD64CMPLconstload, opAMD64ADDQ]): opAMD64CMPLconstloadidx1,
+	[2]Op([opAMD64CMPQconstload, opAMD64ADDQ]): opAMD64CMPQconstloadidx1,
+
+	[2]Op([opAMD64CMPBconstload, opAMD64LEAQ1]): opAMD64CMPBconstloadidx1,
+	[2]Op([opAMD64CMPWconstload, opAMD64LEAQ1]): opAMD64CMPWconstloadidx1,
+	[2]Op([opAMD64CMPWconstload, opAMD64LEAQ2]): opAMD64CMPWconstloadidx2,
+	[2]Op([opAMD64CMPLconstload, opAMD64LEAQ1]): opAMD64CMPLconstloadidx1,
+	[2]Op([opAMD64CMPLconstload, opAMD64LEAQ4]): opAMD64CMPLconstloadidx4,
+	[2]Op([opAMD64CMPQconstload, opAMD64LEAQ1]): opAMD64CMPQconstloadidx1,
+	[2]Op([opAMD64CMPQconstload, opAMD64LEAQ8]): opAMD64CMPQconstloadidx8,
+
+	[2]Op([opAMD64ADDLload, opAMD64ADDQ]): opAMD64ADDLloadidx1,
+	[2]Op([opAMD64ADDQload, opAMD64ADDQ]): opAMD64ADDQloadidx1,
+	[2]Op([opAMD64SUBLload, opAMD64ADDQ]): opAMD64SUBLloadidx1,
+	[2]Op([opAMD64SUBQload, opAMD64ADDQ]): opAMD64SUBQloadidx1,
+	[2]Op([opAMD64ANDLload, opAMD64ADDQ]): opAMD64ANDLloadidx1,
+	[2]Op([opAMD64ANDQload, opAMD64ADDQ]): opAMD64ANDQloadidx1,
+	[2]Op([opAMD64ORLload, opAMD64ADDQ]):  opAMD64ORLloadidx1,
+	[2]Op([opAMD64ORQload, opAMD64ADDQ]):  opAMD64ORQloadidx1,
+	[2]Op([opAMD64XORLload, opAMD64ADDQ]): opAMD64XORLloadidx1,
+	[2]Op([opAMD64XORQload, opAMD64ADDQ]): opAMD64XORQloadidx1,
+
+	[2]Op([opAMD64ADDLload, opAMD64LEAQ1]): opAMD64ADDLloadidx1,
+	[2]Op([opAMD64ADDLload, opAMD64LEAQ4]): opAMD64ADDLloadidx4,
+	[2]Op([opAMD64ADDLload, opAMD64LEAQ8]): opAMD64ADDLloadidx8,
+	[2]Op([opAMD64ADDQload, opAMD64LEAQ1]): opAMD64ADDQloadidx1,
+	[2]Op([opAMD64ADDQload, opAMD64LEAQ8]): opAMD64ADDQloadidx8,
+	[2]Op([opAMD64SUBLload, opAMD64LEAQ1]): opAMD64SUBLloadidx1,
+	[2]Op([opAMD64SUBLload, opAMD64LEAQ4]): opAMD64SUBLloadidx4,
+	[2]Op([opAMD64SUBLload, opAMD64LEAQ8]): opAMD64SUBLloadidx8,
+	[2]Op([opAMD64SUBQload, opAMD64LEAQ1]): opAMD64SUBQloadidx1,
+	[2]Op([opAMD64SUBQload, opAMD64LEAQ8]): opAMD64SUBQloadidx8,
+	[2]Op([opAMD64ANDLload, opAMD64LEAQ1]): opAMD64ANDLloadidx1,
+	[2]Op([opAMD64ANDLload, opAMD64LEAQ4]): opAMD64ANDLloadidx4,
+	[2]Op([opAMD64ANDLload, opAMD64LEAQ8]): opAMD64ANDLloadidx8,
+	[2]Op([opAMD64ANDQload, opAMD64LEAQ1]): opAMD64ANDQloadidx1,
+	[2]Op([opAMD64ANDQload, opAMD64LEAQ8]): opAMD64ANDQloadidx8,
+	[2]Op([opAMD64ORLload, opAMD64LEAQ1]):  opAMD64ORLloadidx1,
+	[2]Op([opAMD64ORLload, opAMD64LEAQ4]):  opAMD64ORLloadidx4,
+	[2]Op([opAMD64ORLload, opAMD64LEAQ8]):  opAMD64ORLloadidx8,
+	[2]Op([opAMD64ORQload, opAMD64LEAQ1]):  opAMD64ORQloadidx1,
+	[2]Op([opAMD64ORQload, opAMD64LEAQ8]):  opAMD64ORQloadidx8,
+	[2]Op([opAMD64XORLload, opAMD64LEAQ1]): opAMD64XORLloadidx1,
+	[2]Op([opAMD64XORLload, opAMD64LEAQ4]): opAMD64XORLloadidx4,
+	[2]Op([opAMD64XORLload, opAMD64LEAQ8]): opAMD64XORLloadidx8,
+	[2]Op([opAMD64XORQload, opAMD64LEAQ1]): opAMD64XORQloadidx1,
+	[2]Op([opAMD64XORQload, opAMD64LEAQ8]): opAMD64XORQloadidx8,
+
+	[2]Op([opAMD64ADDLmodify, opAMD64ADDQ]): opAMD64ADDLmodifyidx1,
+	[2]Op([opAMD64ADDQmodify, opAMD64ADDQ]): opAMD64ADDQmodifyidx1,
+	[2]Op([opAMD64SUBLmodify, opAMD64ADDQ]): opAMD64SUBLmodifyidx1,
+	[2]Op([opAMD64SUBQmodify, opAMD64ADDQ]): opAMD64SUBQmodifyidx1,
+	[2]Op([opAMD64ANDLmodify, opAMD64ADDQ]): opAMD64ANDLmodifyidx1,
+	[2]Op([opAMD64ANDQmodify, opAMD64ADDQ]): opAMD64ANDQmodifyidx1,
+	[2]Op([opAMD64ORLmodify, opAMD64ADDQ]):  opAMD64ORLmodifyidx1,
+	[2]Op([opAMD64ORQmodify, opAMD64ADDQ]):  opAMD64ORQmodifyidx1,
+	[2]Op([opAMD64XORLmodify, opAMD64ADDQ]): opAMD64XORLmodifyidx1,
+	[2]Op([opAMD64XORQmodify, opAMD64ADDQ]): opAMD64XORQmodifyidx1,
+
+	[2]Op([opAMD64ADDLmodify, opAMD64LEAQ1]): opAMD64ADDLmodifyidx1,
+	[2]Op([opAMD64ADDLmodify, opAMD64LEAQ4]): opAMD64ADDLmodifyidx4,
+	[2]Op([opAMD64ADDLmodify, opAMD64LEAQ8]): opAMD64ADDLmodifyidx8,
+	[2]Op([opAMD64ADDQmodify, opAMD64LEAQ1]): opAMD64ADDQmodifyidx1,
+	[2]Op([opAMD64ADDQmodify, opAMD64LEAQ8]): opAMD64ADDQmodifyidx8,
+	[2]Op([opAMD64SUBLmodify, opAMD64LEAQ1]): opAMD64SUBLmodifyidx1,
+	[2]Op([opAMD64SUBLmodify, opAMD64LEAQ4]): opAMD64SUBLmodifyidx4,
+	[2]Op([opAMD64SUBLmodify, opAMD64LEAQ8]): opAMD64SUBLmodifyidx8,
+	[2]Op([opAMD64SUBQmodify, opAMD64LEAQ1]): opAMD64SUBQmodifyidx1,
+	[2]Op([opAMD64SUBQmodify, opAMD64LEAQ8]): opAMD64SUBQmodifyidx8,
+	[2]Op([opAMD64ANDLmodify, opAMD64LEAQ1]): opAMD64ANDLmodifyidx1,
+	[2]Op([opAMD64ANDLmodify, opAMD64LEAQ4]): opAMD64ANDLmodifyidx4,
+	[2]Op([opAMD64ANDLmodify, opAMD64LEAQ8]): opAMD64ANDLmodifyidx8,
+	[2]Op([opAMD64ANDQmodify, opAMD64LEAQ1]): opAMD64ANDQmodifyidx1,
+	[2]Op([opAMD64ANDQmodify, opAMD64LEAQ8]): opAMD64ANDQmodifyidx8,
+	[2]Op([opAMD64ORLmodify, opAMD64LEAQ1]):  opAMD64ORLmodifyidx1,
+	[2]Op([opAMD64ORLmodify, opAMD64LEAQ4]):  opAMD64ORLmodifyidx4,
+	[2]Op([opAMD64ORLmodify, opAMD64LEAQ8]):  opAMD64ORLmodifyidx8,
+	[2]Op([opAMD64ORQmodify, opAMD64LEAQ1]):  opAMD64ORQmodifyidx1,
+	[2]Op([opAMD64ORQmodify, opAMD64LEAQ8]):  opAMD64ORQmodifyidx8,
+	[2]Op([opAMD64XORLmodify, opAMD64LEAQ1]): opAMD64XORLmodifyidx1,
+	[2]Op([opAMD64XORLmodify, opAMD64LEAQ4]): opAMD64XORLmodifyidx4,
+	[2]Op([opAMD64XORLmodify, opAMD64LEAQ8]): opAMD64XORLmodifyidx8,
+	[2]Op([opAMD64XORQmodify, opAMD64LEAQ1]): opAMD64XORQmodifyidx1,
+	[2]Op([opAMD64XORQmodify, opAMD64LEAQ8]): opAMD64XORQmodifyidx8,
+
+	[2]Op([opAMD64ADDLconstmodify, opAMD64ADDQ]): opAMD64ADDLconstmodifyidx1,
+	[2]Op([opAMD64ADDQconstmodify, opAMD64ADDQ]): opAMD64ADDQconstmodifyidx1,
+	[2]Op([opAMD64ANDLconstmodify, opAMD64ADDQ]): opAMD64ANDLconstmodifyidx1,
+	[2]Op([opAMD64ANDQconstmodify, opAMD64ADDQ]): opAMD64ANDQconstmodifyidx1,
+	[2]Op([opAMD64ORLconstmodify, opAMD64ADDQ]):  opAMD64ORLconstmodifyidx1,
+	[2]Op([opAMD64ORQconstmodify, opAMD64ADDQ]):  opAMD64ORQconstmodifyidx1,
+	[2]Op([opAMD64XORLconstmodify, opAMD64ADDQ]): opAMD64XORLconstmodifyidx1,
+	[2]Op([opAMD64XORQconstmodify, opAMD64ADDQ]): opAMD64XORQconstmodifyidx1,
+
+	[2]Op([opAMD64ADDLconstmodify, opAMD64LEAQ1]): opAMD64ADDLconstmodifyidx1,
+	[2]Op([opAMD64ADDLconstmodify, opAMD64LEAQ4]): opAMD64ADDLconstmodifyidx4,
+	[2]Op([opAMD64ADDLconstmodify, opAMD64LEAQ8]): opAMD64ADDLconstmodifyidx8,
+	[2]Op([opAMD64ADDQconstmodify, opAMD64LEAQ1]): opAMD64ADDQconstmodifyidx1,
+	[2]Op([opAMD64ADDQconstmodify, opAMD64LEAQ8]): opAMD64ADDQconstmodifyidx8,
+	[2]Op([opAMD64ANDLconstmodify, opAMD64LEAQ1]): opAMD64ANDLconstmodifyidx1,
+	[2]Op([opAMD64ANDLconstmodify, opAMD64LEAQ4]): opAMD64ANDLconstmodifyidx4,
+	[2]Op([opAMD64ANDLconstmodify, opAMD64LEAQ8]): opAMD64ANDLconstmodifyidx8,
+	[2]Op([opAMD64ANDQconstmodify, opAMD64LEAQ1]): opAMD64ANDQconstmodifyidx1,
+	[2]Op([opAMD64ANDQconstmodify, opAMD64LEAQ8]): opAMD64ANDQconstmodifyidx8,
+	[2]Op([opAMD64ORLconstmodify, opAMD64LEAQ1]):  opAMD64ORLconstmodifyidx1,
+	[2]Op([opAMD64ORLconstmodify, opAMD64LEAQ4]):  opAMD64ORLconstmodifyidx4,
+	[2]Op([opAMD64ORLconstmodify, opAMD64LEAQ8]):  opAMD64ORLconstmodifyidx8,
+	[2]Op([opAMD64ORQconstmodify, opAMD64LEAQ1]):  opAMD64ORQconstmodifyidx1,
+	[2]Op([opAMD64ORQconstmodify, opAMD64LEAQ8]):  opAMD64ORQconstmodifyidx8,
+	[2]Op([opAMD64XORLconstmodify, opAMD64LEAQ1]): opAMD64XORLconstmodifyidx1,
+	[2]Op([opAMD64XORLconstmodify, opAMD64LEAQ4]): opAMD64XORLconstmodifyidx4,
+	[2]Op([opAMD64XORLconstmodify, opAMD64LEAQ8]): opAMD64XORLconstmodifyidx8,
+	[2]Op([opAMD64XORQconstmodify, opAMD64LEAQ1]): opAMD64XORQconstmodifyidx1,
+	[2]Op([opAMD64XORQconstmodify, opAMD64LEAQ8]): opAMD64XORQconstmodifyidx8,
+
+	[2]Op([opAMD64ADDSSload, opAMD64LEAQ1]): opAMD64ADDSSloadidx1,
+	[2]Op([opAMD64ADDSSload, opAMD64LEAQ4]): opAMD64ADDSSloadidx4,
+	[2]Op([opAMD64ADDSDload, opAMD64LEAQ1]): opAMD64ADDSDloadidx1,
+	[2]Op([opAMD64ADDSDload, opAMD64LEAQ8]): opAMD64ADDSDloadidx8,
+	[2]Op([opAMD64SUBSSload, opAMD64LEAQ1]): opAMD64SUBSSloadidx1,
+	[2]Op([opAMD64SUBSSload, opAMD64LEAQ4]): opAMD64SUBSSloadidx4,
+	[2]Op([opAMD64SUBSDload, opAMD64LEAQ1]): opAMD64SUBSDloadidx1,
+	[2]Op([opAMD64SUBSDload, opAMD64LEAQ8]): opAMD64SUBSDloadidx8,
+	[2]Op([opAMD64MULSSload, opAMD64LEAQ1]): opAMD64MULSSloadidx1,
+	[2]Op([opAMD64MULSSload, opAMD64LEAQ4]): opAMD64MULSSloadidx4,
+	[2]Op([opAMD64MULSDload, opAMD64LEAQ1]): opAMD64MULSDloadidx1,
+	[2]Op([opAMD64MULSDload, opAMD64LEAQ8]): opAMD64MULSDloadidx8,
+	[2]Op([opAMD64DIVSSload, opAMD64LEAQ1]): opAMD64DIVSSloadidx1,
+	[2]Op([opAMD64DIVSSload, opAMD64LEAQ4]): opAMD64DIVSSloadidx4,
+	[2]Op([opAMD64DIVSDload, opAMD64LEAQ1]): opAMD64DIVSDloadidx1,
+	[2]Op([opAMD64DIVSDload, opAMD64LEAQ8]): opAMD64DIVSDloadidx8,
+
+	[2]Op([opAMD64SARXLload, opAMD64ADDQ]): opAMD64SARXLloadidx1,
+	[2]Op([opAMD64SARXQload, opAMD64ADDQ]): opAMD64SARXQloadidx1,
+	[2]Op([opAMD64SHLXLload, opAMD64ADDQ]): opAMD64SHLXLloadidx1,
+	[2]Op([opAMD64SHLXQload, opAMD64ADDQ]): opAMD64SHLXQloadidx1,
+	[2]Op([opAMD64SHRXLload, opAMD64ADDQ]): opAMD64SHRXLloadidx1,
+	[2]Op([opAMD64SHRXQload, opAMD64ADDQ]): opAMD64SHRXQloadidx1,
+
+	[2]Op([opAMD64SARXLload, opAMD64LEAQ1]): opAMD64SARXLloadidx1,
+	[2]Op([opAMD64SARXLload, opAMD64LEAQ4]): opAMD64SARXLloadidx4,
+	[2]Op([opAMD64SARXLload, opAMD64LEAQ8]): opAMD64SARXLloadidx8,
+	[2]Op([opAMD64SARXQload, opAMD64LEAQ1]): opAMD64SARXQloadidx1,
+	[2]Op([opAMD64SARXQload, opAMD64LEAQ8]): opAMD64SARXQloadidx8,
+	[2]Op([opAMD64SHLXLload, opAMD64LEAQ1]): opAMD64SHLXLloadidx1,
+	[2]Op([opAMD64SHLXLload, opAMD64LEAQ4]): opAMD64SHLXLloadidx4,
+	[2]Op([opAMD64SHLXLload, opAMD64LEAQ8]): opAMD64SHLXLloadidx8,
+	[2]Op([opAMD64SHLXQload, opAMD64LEAQ1]): opAMD64SHLXQloadidx1,
+	[2]Op([opAMD64SHLXQload, opAMD64LEAQ8]): opAMD64SHLXQloadidx8,
+	[2]Op([opAMD64SHRXLload, opAMD64LEAQ1]): opAMD64SHRXLloadidx1,
+	[2]Op([opAMD64SHRXLload, opAMD64LEAQ4]): opAMD64SHRXLloadidx4,
+	[2]Op([opAMD64SHRXLload, opAMD64LEAQ8]): opAMD64SHRXLloadidx8,
+	[2]Op([opAMD64SHRXQload, opAMD64LEAQ1]): opAMD64SHRXQloadidx1,
+	[2]Op([opAMD64SHRXQload, opAMD64LEAQ8]): opAMD64SHRXQloadidx8,
+
+	// amd64/v3
+	[2]Op([opAMD64MOVBELload, opAMD64ADDQ]):  opAMD64MOVBELloadidx1,
+	[2]Op([opAMD64MOVBEQload, opAMD64ADDQ]):  opAMD64MOVBEQloadidx1,
+	[2]Op([opAMD64MOVBELload, opAMD64LEAQ1]): opAMD64MOVBELloadidx1,
+	[2]Op([opAMD64MOVBELload, opAMD64LEAQ4]): opAMD64MOVBELloadidx4,
+	[2]Op([opAMD64MOVBELload, opAMD64LEAQ8]): opAMD64MOVBELloadidx8,
+	[2]Op([opAMD64MOVBEQload, opAMD64LEAQ1]): opAMD64MOVBEQloadidx1,
+	[2]Op([opAMD64MOVBEQload, opAMD64LEAQ8]): opAMD64MOVBEQloadidx8,
+
+	[2]Op([opAMD64MOVBEWstore, opAMD64ADDQ]):  opAMD64MOVBEWstoreidx1,
+	[2]Op([opAMD64MOVBELstore, opAMD64ADDQ]):  opAMD64MOVBELstoreidx1,
+	[2]Op([opAMD64MOVBEQstore, opAMD64ADDQ]):  opAMD64MOVBEQstoreidx1,
+	[2]Op([opAMD64MOVBEWstore, opAMD64LEAQ1]): opAMD64MOVBEWstoreidx1,
+	[2]Op([opAMD64MOVBEWstore, opAMD64LEAQ2]): opAMD64MOVBEWstoreidx2,
+	[2]Op([opAMD64MOVBELstore, opAMD64LEAQ1]): opAMD64MOVBELstoreidx1,
+	[2]Op([opAMD64MOVBELstore, opAMD64LEAQ4]): opAMD64MOVBELstoreidx4,
+	[2]Op([opAMD64MOVBELstore, opAMD64LEAQ8]): opAMD64MOVBELstoreidx8,
+	[2]Op([opAMD64MOVBEQstore, opAMD64LEAQ1]): opAMD64MOVBEQstoreidx1,
+	[2]Op([opAMD64MOVBEQstore, opAMD64LEAQ8]): opAMD64MOVBEQstoreidx8,
+
+	// 386
+	[2]Op([op386MOVBload, op386ADDL]):  op386MOVBloadidx1,
+	[2]Op([op386MOVWload, op386ADDL]):  op386MOVWloadidx1,
+	[2]Op([op386MOVLload, op386ADDL]):  op386MOVLloadidx1,
+	[2]Op([op386MOVSSload, op386ADDL]): op386MOVSSloadidx1,
+	[2]Op([op386MOVSDload, op386ADDL]): op386MOVSDloadidx1,
+
+	[2]Op([op386MOVBstore, op386ADDL]):  op386MOVBstoreidx1,
+	[2]Op([op386MOVWstore, op386ADDL]):  op386MOVWstoreidx1,
+	[2]Op([op386MOVLstore, op386ADDL]):  op386MOVLstoreidx1,
+	[2]Op([op386MOVSSstore, op386ADDL]): op386MOVSSstoreidx1,
+	[2]Op([op386MOVSDstore, op386ADDL]): op386MOVSDstoreidx1,
+
+	[2]Op([op386MOVBstoreconst, op386ADDL]): op386MOVBstoreconstidx1,
+	[2]Op([op386MOVWstoreconst, op386ADDL]): op386MOVWstoreconstidx1,
+	[2]Op([op386MOVLstoreconst, op386ADDL]): op386MOVLstoreconstidx1,
+
+	[2]Op([op386MOVBload, op386LEAL1]):  op386MOVBloadidx1,
+	[2]Op([op386MOVWload, op386LEAL1]):  op386MOVWloadidx1,
+	[2]Op([op386MOVWload, op386LEAL2]):  op386MOVWloadidx2,
+	[2]Op([op386MOVLload, op386LEAL1]):  op386MOVLloadidx1,
+	[2]Op([op386MOVLload, op386LEAL4]):  op386MOVLloadidx4,
+	[2]Op([op386MOVSSload, op386LEAL1]): op386MOVSSloadidx1,
+	[2]Op([op386MOVSSload, op386LEAL4]): op386MOVSSloadidx4,
+	[2]Op([op386MOVSDload, op386LEAL1]): op386MOVSDloadidx1,
+	[2]Op([op386MOVSDload, op386LEAL8]): op386MOVSDloadidx8,
+
+	[2]Op([op386MOVBstore, op386LEAL1]):  op386MOVBstoreidx1,
+	[2]Op([op386MOVWstore, op386LEAL1]):  op386MOVWstoreidx1,
+	[2]Op([op386MOVWstore, op386LEAL2]):  op386MOVWstoreidx2,
+	[2]Op([op386MOVLstore, op386LEAL1]):  op386MOVLstoreidx1,
+	[2]Op([op386MOVLstore, op386LEAL4]):  op386MOVLstoreidx4,
+	[2]Op([op386MOVSSstore, op386LEAL1]): op386MOVSSstoreidx1,
+	[2]Op([op386MOVSSstore, op386LEAL4]): op386MOVSSstoreidx4,
+	[2]Op([op386MOVSDstore, op386LEAL1]): op386MOVSDstoreidx1,
+	[2]Op([op386MOVSDstore, op386LEAL8]): op386MOVSDstoreidx8,
+
+	[2]Op([op386MOVBstoreconst, op386LEAL1]): op386MOVBstoreconstidx1,
+	[2]Op([op386MOVWstoreconst, op386LEAL1]): op386MOVWstoreconstidx1,
+	[2]Op([op386MOVWstoreconst, op386LEAL2]): op386MOVWstoreconstidx2,
+	[2]Op([op386MOVLstoreconst, op386LEAL1]): op386MOVLstoreconstidx1,
+	[2]Op([op386MOVLstoreconst, op386LEAL4]): op386MOVLstoreconstidx4,
+
+	[2]Op([op386ADDLload, op386LEAL4]): op386ADDLloadidx4,
+	[2]Op([op386SUBLload, op386LEAL4]): op386SUBLloadidx4,
+	[2]Op([op386MULLload, op386LEAL4]): op386MULLloadidx4,
+	[2]Op([op386ANDLload, op386LEAL4]): op386ANDLloadidx4,
+	[2]Op([op386ORLload, op386LEAL4]):  op386ORLloadidx4,
+	[2]Op([op386XORLload, op386LEAL4]): op386XORLloadidx4,
+
+	[2]Op([op386ADDLmodify, op386LEAL4]): op386ADDLmodifyidx4,
+	[2]Op([op386SUBLmodify, op386LEAL4]): op386SUBLmodifyidx4,
+	[2]Op([op386ANDLmodify, op386LEAL4]): op386ANDLmodifyidx4,
+	[2]Op([op386ORLmodify, op386LEAL4]):  op386ORLmodifyidx4,
+	[2]Op([op386XORLmodify, op386LEAL4]): op386XORLmodifyidx4,
+
+	[2]Op([op386ADDLconstmodify, op386LEAL4]): op386ADDLconstmodifyidx4,
+	[2]Op([op386ANDLconstmodify, op386LEAL4]): op386ANDLconstmodifyidx4,
+	[2]Op([op386ORLconstmodify, op386LEAL4]):  op386ORLconstmodifyidx4,
+	[2]Op([op386XORLconstmodify, op386LEAL4]): op386XORLconstmodifyidx4,
+
+	// s390x
+	[2]Op([opS390XMOVDload, opS390XADD]): opS390XMOVDloadidx,
+	[2]Op([opS390XMOVWload, opS390XADD]): opS390XMOVWloadidx,
+	[2]Op([opS390XMOVHload, opS390XADD]): opS390XMOVHloadidx,
+	[2]Op([opS390XMOVBload, opS390XADD]): opS390XMOVBloadidx,
+
+	[2]Op([opS390XMOVWZload, opS390XADD]): opS390XMOVWZloadidx,
+	[2]Op([opS390XMOVHZload, opS390XADD]): opS390XMOVHZloadidx,
+	[2]Op([opS390XMOVBZload, opS390XADD]): opS390XMOVBZloadidx,
+
+	[2]Op([opS390XMOVDBRload, opS390XADD]): opS390XMOVDBRloadidx,
+	[2]Op([opS390XMOVWBRload, opS390XADD]): opS390XMOVWBRloadidx,
+	[2]Op([opS390XMOVHBRload, opS390XADD]): opS390XMOVHBRloadidx,
+
+	[2]Op([opS390XFMOVDload, opS390XADD]): opS390XFMOVDloadidx,
+	[2]Op([opS390XFMOVSload, opS390XADD]): opS390XFMOVSloadidx,
+
+	[2]Op([opS390XMOVDstore, opS390XADD]): opS390XMOVDstoreidx,
+	[2]Op([opS390XMOVWstore, opS390XADD]): opS390XMOVWstoreidx,
+	[2]Op([opS390XMOVHstore, opS390XADD]): opS390XMOVHstoreidx,
+	[2]Op([opS390XMOVBstore, opS390XADD]): opS390XMOVBstoreidx,
+
+	[2]Op([opS390XMOVDBRstore, opS390XADD]): opS390XMOVDBRstoreidx,
+	[2]Op([opS390XMOVWBRstore, opS390XADD]): opS390XMOVWBRstoreidx,
+	[2]Op([opS390XMOVHBRstore, opS390XADD]): opS390XMOVHBRstoreidx,
+
+	[2]Op([opS390XFMOVDstore, opS390XADD]): opS390XFMOVDstoreidx,
+	[2]Op([opS390XFMOVSstore, opS390XADD]): opS390XFMOVSstoreidx,
+
+	[2]Op([opS390XMOVDload, opS390XMOVDaddridx]): opS390XMOVDloadidx,
+	[2]Op([opS390XMOVWload, opS390XMOVDaddridx]): opS390XMOVWloadidx,
+	[2]Op([opS390XMOVHload, opS390XMOVDaddridx]): opS390XMOVHloadidx,
+	[2]Op([opS390XMOVBload, opS390XMOVDaddridx]): opS390XMOVBloadidx,
+
+	[2]Op([opS390XMOVWZload, opS390XMOVDaddridx]): opS390XMOVWZloadidx,
+	[2]Op([opS390XMOVHZload, opS390XMOVDaddridx]): opS390XMOVHZloadidx,
+	[2]Op([opS390XMOVBZload, opS390XMOVDaddridx]): opS390XMOVBZloadidx,
+
+	[2]Op([opS390XMOVDBRload, opS390XMOVDaddridx]): opS390XMOVDBRloadidx,
+	[2]Op([opS390XMOVWBRload, opS390XMOVDaddridx]): opS390XMOVWBRloadidx,
+	[2]Op([opS390XMOVHBRload, opS390XMOVDaddridx]): opS390XMOVHBRloadidx,
+
+	[2]Op([opS390XFMOVDload, opS390XMOVDaddridx]): opS390XFMOVDloadidx,
+	[2]Op([opS390XFMOVSload, opS390XMOVDaddridx]): opS390XFMOVSloadidx,
+
+	[2]Op([opS390XMOVDstore, opS390XMOVDaddridx]): opS390XMOVDstoreidx,
+	[2]Op([opS390XMOVWstore, opS390XMOVDaddridx]): opS390XMOVWstoreidx,
+	[2]Op([opS390XMOVHstore, opS390XMOVDaddridx]): opS390XMOVHstoreidx,
+	[2]Op([opS390XMOVBstore, opS390XMOVDaddridx]): opS390XMOVBstoreidx,
+
+	[2]Op([opS390XMOVDBRstore, opS390XMOVDaddridx]): opS390XMOVDBRstoreidx,
+	[2]Op([opS390XMOVWBRstore, opS390XMOVDaddridx]): opS390XMOVWBRstoreidx,
+	[2]Op([opS390XMOVHBRstore, opS390XMOVDaddridx]): opS390XMOVHBRstoreidx,
+
+	[2]Op([opS390XFMOVDstore, opS390XMOVDaddridx]): opS390XFMOVDstoreidx,
+	[2]Op([opS390XFMOVSstore, opS390XMOVDaddridx]): opS390XFMOVSstoreidx,
+})

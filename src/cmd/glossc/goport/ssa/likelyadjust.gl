@@ -1,0 +1,460 @@
+// Copyright 2016 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssa
+
+import (
+	"fmt"
+)
+
+struct Loop {
+	header *Block // The header node of this (reducible) loop
+	outer  *Loop  // loop containing this loop
+
+	// Next three fields used by regalloc and/or
+	// aid in computation of inner-ness and list of blocks.
+	nBlocks i32 // Number of blocks in this loop but not within inner loops
+	depth   i16 // Nesting depth of the loop; 1 is outermost.
+	isInner bool  // True if never discovered to contain a loop
+
+	// True if all paths through the loop have a call.
+	// Computed and used by regalloc; stored here for convenience.
+	containsUnavoidableCall bool
+
+	pub mut fn string() string {
+		return fmt.sprintf("hdr:%s", self.header)
+	}
+
+	pub mut fn longString() string {
+		i := ""
+		o := ""
+		if self.isInner {
+			i = ", INNER"
+		}
+		if self.outer != nil {
+			o = ", o=" + self.outer.header.string()
+		}
+		return fmt.sprintf("hdr:%s%s%s", self.header, i, o)
+	}
+
+	mut fn isWithinOrEq(ll *Loop) bool {
+		l_ := self
+		if ll == nil { // nil means whole program
+			return true
+		}
+		for ; l_ != nil; l_ = l_.outer {
+			if l_ == ll {
+				return true
+			}
+		}
+		return false
+	}
+
+	// nearestOuterLoop returns the outer loop of loop most nearly
+	// containing block b; the header must dominate b.  loop itself
+	// is assumed to not be that loop. For acceptable performance,
+	// we're relying on loop nests to not be terribly deep.
+	mut fn nearestOuterLoop(sdom SparseTree, b *Block) *Loop {
+		var o *Loop
+		for o = self.outer; o != nil && !sdom.isAncestorEq(o.header, b); o = o.outer {
+		}
+		return o
+	}
+}
+
+struct Loopnest {
+	f              *Func
+	b2l            []*Loop
+	po             []*Block
+	sdom           SparseTree
+	loops          []*Loop
+	hasIrreducible bool // TODO current treatment of irreducible loops is very flaky, if accurate loops are needed, must punt at function level.
+
+	// depth returns the loop nesting level of block b.
+	mut fn depth(b ID) i16 {
+		if l := self.b2l[b]; l != nil {
+			return l.depth
+		}
+		return 0
+	}
+
+	// computeUnavoidableCalls computes the containsUnavoidableCall fields in the loop nest.
+	mut fn computeUnavoidableCalls() {
+		f := self.f
+
+		hasCall := f.cache.allocBoolSlice(f.numBlocks())
+		defer f.cache.freeBoolSlice(hasCall)
+		for _, b := range f.blocks {
+			if b.containsCall() {
+				hasCall[b.ID] = true
+			}
+		}
+		found := f.cache.allocSparseSet(f.numBlocks())
+		defer f.cache.freeSparseSet(found)
+		// Run dfs to find path through the loop that avoids all calls.
+		// Such path either escapes the loop or returns back to the header.
+		// It isn't enough to have exit not dominated by any call, for example:
+		// ... some loop
+		// call1    call2
+		//   \       /
+		//     block
+		// ...
+		// block is not dominated by any single call, but we don't have call-free path to it.
+	loopLoop:
+		for _, l := range self.loops {
+			found.clear()
+			tovisit := make([]*Block, 0, 8)
+			tovisit = append(tovisit, l.header)
+			for len(tovisit) > 0 {
+				cur := tovisit[len(tovisit)-1]
+				tovisit = tovisit[:len(tovisit)-1]
+				if hasCall[cur.ID] {
+					continue
+				}
+				for _, s := range cur.succs {
+					nb := s.block()
+					if nb == l.header {
+						// Found a call-free path around the loop.
+						continue loopLoop
+					}
+					if found.contains(nb.ID) {
+						// Already found via another path.
+						continue
+					}
+					nl := self.b2l[nb.ID]
+					if nl == nil || (nl.depth <= l.depth && nl != l) {
+						// Left the loop.
+						continue
+					}
+					tovisit = append(tovisit, nb)
+					found.add(nb.ID)
+				}
+			}
+			// No call-free path was found.
+			l.containsUnavoidableCall = true
+		}
+	}
+}
+
+const (
+	blDEFAULT = 0
+	blMin     = blDEFAULT
+	blCALL    = 1
+	blRET     = 2
+	blEXIT    = 3
+)
+
+var bllikelies = [4]string(["default", "call", "ret", "exit"])
+
+fn describePredictionAgrees(b *Block, prediction BranchPrediction) string {
+	s := ""
+	if prediction == b.likely {
+		s = " (agrees with previous)"
+	} else if b.likely != branchUnknown {
+		s = " (disagrees with previous, ignored)"
+	}
+	return s
+}
+
+fn describeBranchPrediction(f *Func, b *Block, likely, not i8, prediction BranchPrediction) {
+	f.warnl(b.pos, "Branch prediction rule %s < %s%s",
+		bllikelies[likely-blMin], bllikelies[not-blMin], describePredictionAgrees(b, prediction))
+}
+
+fn likelyadjust(f *Func) {
+	// The values assigned to certain and local only matter
+	// in their rank order.  0 is default, more positive
+	// is less likely. It's possible to assign a negative
+	// unlikeliness (though not currently the case).
+	certain := f.cache.allocInt8Slice(f.numBlocks()) // In the long run, all outcomes are at least this bad. Mainly for Exit
+	defer f.cache.freeInt8Slice(certain)
+	local := f.cache.allocInt8Slice(f.numBlocks()) // for our immediate predecessors.
+	defer f.cache.freeInt8Slice(local)
+
+	po := f.postorderImpl()
+	nest := f.loopnest()
+	b2l := nest.b2l
+
+	for _, b := range po {
+		switch b.kind {
+		case blockExit:
+			// Very unlikely.
+			local[b.ID] = blEXIT
+			certain[b.ID] = blEXIT
+
+			// Ret, it depends.
+		case blockRet, blockRetJmp:
+			local[b.ID] = blRET
+			certain[b.ID] = blRET
+
+			// Calls. TODO not all calls are equal, names give useful clues.
+			// Any name-based heuristics are only relative to other calls,
+			// and less influential than inferences from loop structure.
+		case blockDefer:
+			local[b.ID] = blCALL
+			certain[b.ID] = max(blCALL, certain[b.succs[0].b.ID])
+
+		default:
+			if len(b.succs) == 1 {
+				certain[b.ID] = certain[b.succs[0].b.ID]
+			} else if len(b.succs) == 2 {
+				// If successor is an unvisited backedge, it's in loop and we don't care.
+				// Its default unlikely is also zero which is consistent with favoring loop edges.
+				// Notice that this can act like a "reset" on unlikeliness at loops; the
+				// default "everything returns" unlikeliness is erased by min with the
+				// backedge likeliness; however a loop with calls on every path will be
+				// tagged with call cost. Net effect is that loop entry is favored.
+				b0 := b.succs[0].b.ID
+				b1 := b.succs[1].b.ID
+				certain[b.ID] = min(certain[b0], certain[b1])
+
+				l := b2l[b.ID]
+				l0 := b2l[b0]
+				l1 := b2l[b1]
+
+				prediction := b.likely
+				// Weak loop heuristic -- both source and at least one dest are in loops,
+				// and there is a difference in the destinations.
+				// TODO what is best arrangement for nested loops?
+				if l != nil && l0 != l1 {
+					noprediction := false
+					switch {
+					// prefer not to exit loops
+					case l1 == nil:
+						prediction = branchLikely
+					case l0 == nil:
+						prediction = branchUnlikely
+
+						// prefer to stay in loop, not exit to outer.
+					case l == l0:
+						prediction = branchLikely
+					case l == l1:
+						prediction = branchUnlikely
+					default:
+						noprediction = true
+					}
+					if f.pass.debug > 0 && !noprediction {
+						f.warnl(b.pos, "Branch prediction rule stay in loop%s",
+							describePredictionAgrees(b, prediction))
+					}
+
+				} else {
+					// Lacking loop structure, fall back on heuristics.
+					if certain[b1] > certain[b0] {
+						prediction = branchLikely
+						if f.pass.debug > 0 {
+							describeBranchPrediction(f, b, certain[b0], certain[b1], prediction)
+						}
+					} else if certain[b0] > certain[b1] {
+						prediction = branchUnlikely
+						if f.pass.debug > 0 {
+							describeBranchPrediction(f, b, certain[b1], certain[b0], prediction)
+						}
+					} else if local[b1] > local[b0] {
+						prediction = branchLikely
+						if f.pass.debug > 0 {
+							describeBranchPrediction(f, b, local[b0], local[b1], prediction)
+						}
+					} else if local[b0] > local[b1] {
+						prediction = branchUnlikely
+						if f.pass.debug > 0 {
+							describeBranchPrediction(f, b, local[b1], local[b0], prediction)
+						}
+					}
+				}
+				if b.likely != prediction {
+					if b.likely == branchUnknown {
+						b.likely = prediction
+					}
+				}
+			}
+			// Look for calls in the block.  If there is one, make this block unlikely.
+			for _, v := range b.values {
+				if opcodeTable[v.op].call {
+					local[b.ID] = blCALL
+					certain[b.ID] = max(blCALL, certain[b.succs[0].b.ID])
+					break
+				}
+			}
+		}
+		if f.pass.debug > 2 {
+			f.warnl(b.pos, "BP: Block %s, local=%s, certain=%s", b, bllikelies[local[b.ID]-blMin], bllikelies[certain[b.ID]-blMin])
+		}
+
+	}
+}
+
+fn loopnestfor(f *Func) *Loopnest {
+	po := f.postorderImpl()
+	sdom := f.sdom()
+	b2l := make([]*Loop, f.numBlocks())
+	loops := make([]*Loop, 0)
+	visited := f.cache.allocBoolSlice(f.numBlocks())
+	defer f.cache.freeBoolSlice(visited)
+	sawIrred := false
+
+	if f.pass.debug > 2 {
+		fmt.printf("loop finding in %s\n", f.name)
+	}
+
+	// Reducible-loop-nest-finding.
+	for _, b := range po {
+		if f.pass != nil && f.pass.debug > 3 {
+			fmt.printf("loop finding at %s\n", b)
+		}
+
+		var innermost *Loop // innermost header reachable from this block
+
+		// IF any successor s of b is in a loop headed by h
+		// AND h dominates b
+		// THEN b is in the loop headed by h.
+		//
+		// Choose the first/innermost such h.
+		//
+		// IF s itself dominates b, then s is a loop header;
+		// and there may be more than one such s.
+		// Since there's at most 2 successors, the inner/outer ordering
+		// between them can be established with simple comparisons.
+		for _, e := range b.succs {
+			bb := e.b
+			l := b2l[bb.ID]
+
+			if sdom.isAncestorEq(bb, b) { // Found a loop header
+				if f.pass != nil && f.pass.debug > 4 {
+					fmt.printf("loop finding    succ %s of %s is header\n", bb.string(), b.string())
+				}
+				if l == nil {
+					l = &Loop(header: bb, isInner: true)
+					loops = append(loops, l)
+					b2l[bb.ID] = l
+				}
+			} else if !visited[bb.ID] { // Found an irreducible loop
+				sawIrred = true
+				if f.pass != nil && f.pass.debug > 4 {
+					fmt.printf("loop finding    succ %s of %s is IRRED, in %s\n", bb.string(), b.string(), f.name)
+				}
+			} else if l != nil {
+				// TODO handle case where l is irreducible.
+				// Perhaps a loop header is inherited.
+				// is there any loop containing our successor whose
+				// header dominates b?
+				if !sdom.isAncestorEq(l.header, b) {
+					l = l.nearestOuterLoop(sdom, b)
+				}
+				if f.pass != nil && f.pass.debug > 4 {
+					if l == nil {
+						fmt.printf("loop finding    succ %s of %s has no loop\n", bb.string(), b.string())
+					} else {
+						fmt.printf("loop finding    succ %s of %s provides loop with header %s\n", bb.string(), b.string(), l.header.string())
+					}
+				}
+			} else { // No loop
+				if f.pass != nil && f.pass.debug > 4 {
+					fmt.printf("loop finding    succ %s of %s has no loop\n", bb.string(), b.string())
+				}
+
+			}
+
+			if l == nil || innermost == l {
+				continue
+			}
+
+			if innermost == nil {
+				innermost = l
+				continue
+			}
+
+			if sdom.isAncestor(innermost.header, l.header) {
+				sdom.outerinner(innermost, l)
+				innermost = l
+			} else if sdom.isAncestor(l.header, innermost.header) {
+				sdom.outerinner(l, innermost)
+			}
+		}
+
+		if innermost != nil {
+			b2l[b.ID] = innermost
+			innermost.nBlocks++
+		}
+		visited[b.ID] = true
+	}
+
+	// Compute depths.
+	for _, l := range loops {
+		if l.depth != 0 {
+			// Already computed because it is an ancestor of
+			// a previous loop.
+			continue
+		}
+		// Find depth by walking up the loop tree.
+		d := i16(0)
+		for x := l; x != nil; x = x.outer {
+			if x.depth != 0 {
+				d += x.depth
+				break
+			}
+			d++
+		}
+		// Set depth for every ancestor.
+		for x := l; x != nil; x = x.outer {
+			if x.depth != 0 {
+				break
+			}
+			x.depth = d
+			d--
+		}
+	}
+	// Double-check depths.
+	for _, l := range loops {
+		want := i16(1)
+		if l.outer != nil {
+			want = l.outer.depth + 1
+		}
+		if l.depth != want {
+			l.header.fatalf("bad depth calculation for loop %s: got %d want %d", l.header, l.depth, want)
+		}
+	}
+
+	ln := &Loopnest(f: f, b2l: b2l, po: po, sdom: sdom, loops: loops, hasIrreducible: sawIrred)
+
+	// Curious about the loopiness? "-d=ssa/likelyadjust/stats"
+	if f.pass != nil && f.pass.stats > 0 && len(loops) > 0 {
+
+		// Note stats for non-innermost loops are slightly flawed because
+		// they don't account for inner loop exits that span multiple levels.
+
+		for _, l := range loops {
+			inner := 0
+			if l.isInner {
+				inner++
+			}
+
+			f.logStat("loopstats in "+f.name+":",
+				l.depth, "depth",
+				inner, "is_inner", l.nBlocks, "n_blocks")
+		}
+	}
+
+	if f.pass != nil && f.pass.debug > 1 && len(loops) > 0 {
+		fmt.printf("Loops in %s:\n", f.name)
+		for _, l := range loops {
+			fmt.printf("%s, b=", l.longString())
+			for _, b := range f.blocks {
+				if b2l[b.ID] == l {
+					fmt.printf(" %s", b)
+				}
+			}
+			fmt.print("\n")
+		}
+		fmt.printf("Nonloop blocks in %s:", f.name)
+		for _, b := range f.blocks {
+			if b2l[b.ID] == nil {
+				fmt.printf(" %s", b)
+			}
+		}
+		fmt.print("\n")
+	}
+	return ln
+}
+

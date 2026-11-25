@@ -59,6 +59,15 @@ func v1Generics(p *idiomPkg, f *idiomFile) {
 				// Go's map[K]V
 				x.replace(close, close+1, ", ")
 				end := x.end(n.Value)
+				if st, ok := n.Value.(*syntax.StructType); ok {
+					// (The end of struct{ ... } is its closing brace,
+					// which a type's method block may follow.)
+					if o := x.nextTok(x.off(st.Pos()) + len("struct")); o < len(x.src) && x.src[o] == '{' {
+						if c, ok := x.match[o]; ok {
+							end = c + 1
+						}
+					}
+				}
 				x.replace(end, end, ">")
 			} else {
 				x.replace(close, close+1, ">")

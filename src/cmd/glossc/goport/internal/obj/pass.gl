@@ -1,0 +1,181 @@
+// Inferno utils/6l/pass.c
+// https://bitbucket.org/inferno-os/inferno-os/src/master/utils/6l/pass.c
+//
+//	Copyright © 1994-1999 Lucent Technologies Inc.  All rights reserved.
+//	Portions Copyright © 1995-1997 C H Forsyth (forsyth@terzarima.net)
+//	Portions Copyright © 1997-1999 Vita Nuova Limited
+//	Portions Copyright © 2000-2007 Vita Nuova Holdings Limited (www.vitanuova.com)
+//	Portions Copyright © 2004,2006 Bruce Ellis
+//	Portions Copyright © 2005-2007 C H Forsyth (forsyth@terzarima.net)
+//	Revisions Copyright © 2000-2007 Lucent Technologies Inc. and others
+//	Portions Copyright © 2009 The Go Authors. All rights reserved.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+package obj
+
+// Code and data passes.
+
+// brloop returns the ultimate destination of the series of unconditional jumps beginning at p.
+// In the case of an infinite loop, brloop returns nil.
+fn brloop(p *Prog) *Prog {
+	c := 0
+	for q := p; q != nil; q = q.to.target() {
+		if q.as != AJMP || q.to.target() == nil {
+			return q
+		}
+		c++
+		if c >= 5000 {
+			// infinite loop
+			return nil
+		}
+	}
+	panic("unreachable")
+}
+
+// checkaddr checks that a has an expected encoding, especially TYPE_CONST vs TYPE_ADDR.
+fn checkaddr(ctxt *Link, p *Prog, a *Addr) {
+	switch a.Type {
+	case TYPE_NONE, TYPE_REGREG2, TYPE_REGLIST:
+		return
+
+	case TYPE_BRANCH, TYPE_TEXTSIZE:
+		if a.reg != 0 || a.index != 0 || a.scale != 0 || a.name != 0 {
+			break
+		}
+		return
+
+	case TYPE_MEM:
+		return
+
+	case TYPE_CONST:
+		// TODO(rsc): After fixing SHRQ, check a.Index != 0 too.
+		if a.name != 0 || a.sym != nil || a.reg != 0 {
+			ctxt.diag("argument is TYPE_CONST, should be TYPE_ADDR, in %v", p)
+			return
+		}
+
+		if a.reg != 0 || a.scale != 0 || a.name != 0 || a.sym != nil || a.val != nil {
+			break
+		}
+		return
+
+	case TYPE_FCONST, TYPE_SCONST:
+		if a.reg != 0 || a.index != 0 || a.scale != 0 || a.name != 0 || a.offset != 0 || a.sym != nil {
+			break
+		}
+		return
+
+	case TYPE_REG:
+		// TODO(rsc): After fixing PINSRQ, check a.Offset != 0 too.
+		// TODO(rsc): After fixing SHRQ, check a.Index != 0 too.
+		if a.scale != 0 || a.name != 0 || a.sym != nil {
+			break
+		}
+		return
+
+	case TYPE_ADDR:
+		if a.val != nil {
+			break
+		}
+		if a.reg == 0 && a.index == 0 && a.scale == 0 && a.name == 0 && a.sym == nil {
+			ctxt.diag("argument is TYPE_ADDR, should be TYPE_CONST, in %v", p)
+		}
+		return
+
+	case TYPE_SHIFT, TYPE_REGREG:
+		if a.index != 0 || a.scale != 0 || a.name != 0 || a.sym != nil || a.val != nil {
+			break
+		}
+		return
+
+	case TYPE_INDIR:
+		// Expect sym and name to be set, nothing else.
+		// Technically more is allowed, but this is only used for *name(SB).
+		if a.reg != 0 || a.index != 0 || a.scale != 0 || a.name == 0 || a.offset != 0 || a.sym == nil || a.val != nil {
+			break
+		}
+		return
+	case TYPE_SPECIAL:
+		if a.reg != 0 || a.index != 0 || a.scale != 0 || a.name != 0 || a.class != 0 || a.sym != nil {
+			break
+		}
+		return
+	}
+
+	ctxt.diag("invalid encoding for argument %v", p)
+}
+
+fn linkpatch(ctxt *Link, sym *LSym, newprog ProgAlloc) {
+	for p := sym.Func().text; p != nil; p = p.link {
+		checkaddr(ctxt, p, &p.from)
+		for _, v := range p.restArgs {
+			checkaddr(ctxt, p, &v.addr)
+		}
+		checkaddr(ctxt, p, &p.to)
+
+		if ctxt.arch.progedit != nil {
+			ctxt.arch.progedit(ctxt, p, newprog)
+		}
+		if p.to.Type != TYPE_BRANCH {
+			continue
+		}
+		if p.to.val != nil {
+			continue
+		}
+
+		if p.to.sym != nil {
+			continue
+		}
+		q := sym.Func().text
+		for q != nil && p.to.offset != q.pc {
+			if q.forwd != nil && p.to.offset >= q.forwd.pc {
+				q = q.forwd
+			} else {
+				q = q.link
+			}
+		}
+
+		if q == nil {
+			name := "<nil>"
+			if p.to.sym != nil {
+				name = p.to.sym.name
+			}
+			ctxt.diag("branch out of range (%#x)\n%v [%s]", u32(p.to.offset), p, name)
+			p.to.Type = TYPE_NONE
+		}
+
+		p.to.setTarget(q)
+	}
+
+	if !ctxt.flag_optimize {
+		return
+	}
+
+	// Collapse series of jumps to jumps.
+	for p := sym.Func().text; p != nil; p = p.link {
+		if p.to.target() == nil {
+			continue
+		}
+		p.to.setTarget(brloop(p.to.target()))
+		if p.to.target() != nil && p.to.Type == TYPE_BRANCH {
+			p.to.offset = p.to.target().pc
+		}
+	}
+}

@@ -1,0 +1,2898 @@
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssa
+
+import (
+	"cmd/glossc/goport/base"
+	"cmd/glossc/goport/ir"
+	"cmd/glossc/goport/logopt"
+	"cmd/glossc/goport/reflectdata"
+	"cmd/glossc/goport/rttype"
+	"cmd/glossc/goport/typecheck"
+	"cmd/glossc/goport/types"
+	"cmd/glossc/goport/internal/obj"
+	"cmd/glossc/goport/internal/obj/s390x"
+	"cmd/glossc/goport/internal/objabi"
+	"cmd/glossc/goport/internal/src"
+	"encoding/binary"
+	"fmt"
+	"internal/buildcfg"
+	"io"
+	"math"
+	"math/bits"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+type DeadValueChoice bool
+
+const (
+	leaveDeadValues  DeadValueChoice = false
+	removeDeadValues                 = true
+
+	repZeroThreshold = 1408 // size beyond which we use REP STOS for zeroing
+	repMoveThreshold = 1408 // size beyond which we use REP MOVS for copying
+)
+
+// deadcode indicates whether rewrite should try to remove any values that become dead.
+fn applyRewrite(f *Func, rb BlockRewriter, rv ValueRewriter, deadcode DeadValueChoice) {
+	// repeat rewrites until we find no more rewrites
+	pendingLines := f.cachedLineStarts // Holds statement boundaries that need to be moved to a new value/block
+	pendingLines.clear()
+	debug := f.pass.debug
+	if debug > 1 {
+		fmt.printf("%s: rewriting for %s\n", f.pass.name, f.name)
+	}
+	// if the number of rewrite iterations reaches itersLimit we will
+	// at that point turn on cycle detection. Instead of a fixed limit,
+	// size the limit according to func size to allow for cases such
+	// as the one in issue #66773.
+	itersLimit := f.numBlocks()
+	if itersLimit < 20 {
+		itersLimit = 20
+	}
+	var iters int
+	var states map<string, bool>
+	for {
+		if debug > 1 {
+			fmt.printf("%s: iter %d\n", f.pass.name, iters)
+		}
+		change := false
+		deadChange := false
+		for _, b := range f.blocks {
+			var b0 *Block
+			if debug > 1 {
+				fmt.printf("%s: start block\n", f.pass.name)
+				b0 = &Block()
+				*b0 = *b
+				b0.succs = append([]Edge([]), b.succs...) // make a new copy, not aliasing
+			}
+			for i, c := range b.controlValues() {
+				for c.op == opCopy {
+					c = c.args[0]
+					b.replaceControl(i, c)
+				}
+			}
+			if rb(b) {
+				change = true
+				if debug > 1 {
+					fmt.printf("rewriting %s  ->  %s\n", b0.longString(), b.longString())
+				}
+			}
+			for j, v := range b.values {
+				if debug > 1 {
+					fmt.printf("%s: consider %v\n", f.pass.name, v.longString())
+				}
+				var v0 *Value
+				if debug > 1 {
+					v0 = &Value()
+					*v0 = *v
+					v0.args = append([]*Value([]), v.args...) // make a new copy, not aliasing
+				}
+				if v.uses == 0 && v.removeable() {
+					if v.op != opInvalid && deadcode == removeDeadValues {
+						// Reset any values that are now unused, so that we decrement
+						// the use count of all of its arguments.
+						// Not quite a deadcode pass, because it does not handle cycles.
+						// But it should help Uses==1 rules to fire.
+						v.reset(opInvalid)
+						deadChange = true
+					}
+					// No point rewriting values which aren't used.
+					continue
+				}
+
+				vchange := phielimValue(v)
+				if vchange && debug > 1 {
+					fmt.printf("rewriting %s  ->  %s\n", v0.longString(), v.longString())
+				}
+
+				// Eliminate copy inputs.
+				// If any copy input becomes unused, mark it
+				// as invalid and discard its argument. Repeat
+				// recursively on the discarded argument.
+				// This phase helps remove phantom "dead copy" uses
+				// of a value so that a x.Uses==1 rule condition
+				// fires reliably.
+				for i, a := range v.args {
+					if a.op != opCopy {
+						continue
+					}
+					aa := copySource(a)
+					v.setArg(i, aa)
+					// If a, a copy, has a line boundary indicator, attempt to find a new value
+					// to hold it.  The first candidate is the value that will replace a (aa),
+					// if it shares the same block and line and is eligible.
+					// The second option is v, which has a as an input.  Because aa is earlier in
+					// the data flow, it is the better choice.
+					if a.pos.lico.isStmt() == src.posIsStmt {
+						if aa.block == a.block && aa.pos.lico.line() == a.pos.lico.line() && aa.pos.lico.isStmt() != src.posNotStmt {
+							aa.pos = aa.pos.withIsStmt()
+						} else if v.block == a.block && v.pos.lico.line() == a.pos.lico.line() && v.pos.lico.isStmt() != src.posNotStmt {
+							v.pos = v.pos.withIsStmt()
+						} else {
+							// Record the lost line and look for a new home after all rewrites are complete.
+							// TODO: it's possible (in FOR loops, in particular) for statement boundaries for the same
+							// line to appear in more than one block, but only one block is stored, so if both end
+							// up here, then one will be lost.
+							pendingLines.set(a.pos, i32(a.block.ID))
+						}
+						a.pos = a.pos.withNotStmt()
+					}
+					vchange = true
+					for a.uses == 0 {
+						b := a.args[0]
+						a.reset(opInvalid)
+						a = b
+					}
+				}
+				if vchange && debug > 1 {
+					fmt.printf("rewriting %s  ->  %s\n", v0.longString(), v.longString())
+				}
+
+				// apply rewrite function
+				if rv(v) {
+					vchange = true
+					// If value changed to a poor choice for a statement boundary, move the boundary
+					if v.pos.lico.isStmt() == src.posIsStmt {
+						if k := nextGoodStatementIndex(v, j, b); k != j {
+							v.pos = v.pos.withNotStmt()
+							b.values[k].pos = b.values[k].pos.withIsStmt()
+						}
+					}
+				}
+
+				change = change || vchange
+				if vchange && debug > 1 {
+					fmt.printf("rewriting %s  ->  %s\n", v0.longString(), v.longString())
+				}
+			}
+		}
+		if !change && !deadChange {
+			break
+		}
+		iters++
+		if (iters > itersLimit || debug >= 2) && change {
+			// We've done a suspiciously large number of rewrites (or we're in debug mode).
+			// As of Sep 2021, 90% of rewrites complete in 4 iterations or fewer
+			// and the maximum value encountered during make.bash is 12.
+			// Start checking for cycles. (This is too expensive to do routinely.)
+			// Note: we avoid this path for deadChange-only iterations, to fix #51639.
+			if states == nil {
+				states = make(map<string, bool>)
+			}
+			h := f.rewriteHash()
+			if _, ok := states[h]; ok {
+				// We've found a cycle.
+				// To diagnose it, set debug to 2 and start again,
+				// so that we'll print all rules applied until we complete another cycle.
+				// If debug is already >= 2, we've already done that, so it's time to crash.
+				if debug < 2 {
+					debug = 2
+					states = make(map<string, bool>)
+				} else {
+					f.fatalf("rewrite cycle detected")
+				}
+			}
+			states[h] = true
+		}
+	}
+	// remove clobbered values
+	for _, b := range f.blocks {
+		j := 0
+		for i, v := range b.values {
+			vl := v.pos
+			if v.op == opInvalid {
+				if v.pos.lico.isStmt() == src.posIsStmt {
+					pendingLines.set(vl, i32(b.ID))
+				}
+				f.freeValue(v)
+				continue
+			}
+			if v.pos.lico.isStmt() != src.posNotStmt && !notStmtBoundary(v.op) {
+				if pl, ok := pendingLines.get(vl); ok && pl == i32(b.ID) {
+					pendingLines.remove(vl)
+					v.pos = v.pos.withIsStmt()
+				}
+			}
+			if i != j {
+				b.values[j] = v
+			}
+			j++
+		}
+		if pl, ok := pendingLines.get(b.pos); ok && pl == i32(b.ID) {
+			b.pos = b.pos.withIsStmt()
+			pendingLines.remove(b.pos)
+		}
+		b.truncateValues(j)
+	}
+}
+
+// Common functions called from rewriting rules
+
+fn is64BitFloat(t *types.Type) bool {
+	return t.size() == 8 && t.isFloat()
+}
+
+fn is32BitFloat(t *types.Type) bool {
+	return t.size() == 4 && t.isFloat()
+}
+
+fn is64BitInt(t *types.Type) bool {
+	return t.size() == 8 && t.isInteger()
+}
+
+fn is32BitInt(t *types.Type) bool {
+	return t.size() == 4 && t.isInteger()
+}
+
+fn is16BitInt(t *types.Type) bool {
+	return t.size() == 2 && t.isInteger()
+}
+
+fn is8BitInt(t *types.Type) bool {
+	return t.size() == 1 && t.isInteger()
+}
+
+fn isPtr(t *types.Type) bool {
+	return t.isPtrShaped()
+}
+
+fn copyCompatibleType(t1, t2 *types.Type) bool {
+	if t1.size() != t2.size() {
+		return false
+	}
+	if t1.isInteger() {
+		return t2.isInteger()
+	}
+	if isPtr(t1) {
+		return isPtr(t2)
+	}
+	return t1.compare(t2) == types.cmPeq
+}
+
+// mergeSym merges two symbolic offsets. There is no real merging of
+// offsets, we just pick the non-nil one.
+fn mergeSym(x, y Sym) Sym {
+	if x == nil {
+		return y
+	}
+	if y == nil {
+		return x
+	}
+	panic(fmt.sprintf("mergeSym with two non-nil syms %v %v", x, y))
+}
+
+fn canMergeSym(x, y Sym) bool {
+	return x == nil || y == nil
+}
+
+// canMergeLoadClobber reports whether the load can be merged into target without
+// invalidating the schedule.
+// It also checks that the other non-load argument x is something we
+// are ok with clobbering.
+fn canMergeLoadClobber(target, load, x *Value) bool {
+	// The register containing x is going to get clobbered.
+	// Don't merge if we still need the value of x.
+	// We don't have liveness information here, but we can
+	// approximate x dying with:
+	//  1) target is x's only use.
+	//  2) target is not in a deeper loop than x.
+	switch {
+	case x.uses == 2 && x.op == opPhi && len(x.args) == 2 && (x.args[0] == target || x.args[1] == target) && target.uses == 1:
+		// This is a simple detector to determine that x is probably
+		// not live after target. (It does not need to be perfect,
+		// regalloc will issue a reg-reg move to save it if we are wrong.)
+		// We have:
+		//   x = Phi(?, target)
+		//   target = Op(load, x)
+		// Because target has only one use as a Phi argument, we can schedule it
+		// very late. Hopefully, later than the other use of x. (The other use died
+		// between x and target, or exists on another branch entirely).
+	case x.uses > 1:
+		return false
+	}
+	loopnest := x.block.Func.loopnest()
+	if loopnest.depth(target.block.ID) > loopnest.depth(x.block.ID) {
+		return false
+	}
+	return canMergeLoad(target, load)
+}
+
+// canMergeLoad reports whether the load can be merged into target without
+// invalidating the schedule.
+fn canMergeLoad(target, load *Value) bool {
+	if target.block.ID != load.block.ID {
+		// If the load is in a different block do not merge it.
+		return false
+	}
+
+	// We can't merge the load into the target if the load
+	// has more than one use.
+	if load.uses != 1 {
+		return false
+	}
+
+	mem := load.memoryArg()
+
+	// We need the load's memory arg to still be alive at target. That
+	// can't be the case if one of target's args depends on a memory
+	// state that is a successor of load's memory arg.
+	//
+	// For example, it would be invalid to merge load into target in
+	// the following situation because newmem has killed oldmem
+	// before target is reached:
+	//     load = read ... oldmem
+	//   newmem = write ... oldmem
+	//     arg0 = read ... newmem
+	//   target = add arg0 load
+	//
+	// If the argument comes from a different block then we can exclude
+	// it immediately because it must dominate load (which is in the
+	// same block as target).
+	var args []*Value
+	for _, a := range target.args {
+		if a != load && a.block.ID == target.block.ID {
+			args = append(args, a)
+		}
+	}
+
+	// memPreds contains memory states known to be predecessors of load's
+	// memory state. It is lazily initialized.
+	var memPreds map<*Value, bool>
+	for i := 0; len(args) > 0; i++ {
+		const limit = 100
+		if i >= limit {
+			// Give up if we have done a lot of iterations.
+			return false
+		}
+		v := args[len(args)-1]
+		args = args[:len(args)-1]
+		if target.block.ID != v.block.ID {
+			// Since target and load are in the same block
+			// we can stop searching when we leave the block.
+			continue
+		}
+		if v.op == opPhi {
+			// A Phi implies we have reached the top of the block.
+			// The memory phi, if it exists, is always
+			// the first logical store in the block.
+			continue
+		}
+		if v.Type.isTuple() && v.Type.fieldType(1).isMemory() {
+			// We could handle this situation however it is likely
+			// to be very rare.
+			return false
+		}
+		if v.op.symEffect()&symAddr != 0 {
+			// This case prevents an operation that calculates the
+			// address of a local variable from being forced to schedule
+			// before its corresponding VarDef.
+			// See issue 28445.
+			//   v1 = LOAD ...
+			//   v2 = VARDEF
+			//   v3 = LEAQ
+			//   v4 = CMPQ v1 v3
+			// We don't want to combine the CMPQ with the load, because
+			// that would force the CMPQ to schedule before the VARDEF, which
+			// in turn requires the LEAQ to schedule before the VARDEF.
+			return false
+		}
+		if v.Type.isMemory() {
+			if memPreds == nil {
+				// Initialise a map containing memory states
+				// known to be predecessors of load's memory
+				// state.
+				memPreds = make(map<*Value, bool>)
+				m := mem
+				const limit = 50
+				for i := 0; i < limit; i++ {
+					if m.op == opPhi {
+						// The memory phi, if it exists, is always
+						// the first logical store in the block.
+						break
+					}
+					if m.block.ID != target.block.ID {
+						break
+					}
+					if !m.Type.isMemory() {
+						break
+					}
+					memPreds[m] = true
+					if len(m.args) == 0 {
+						break
+					}
+					m = m.memoryArg()
+				}
+			}
+
+			// We can merge if v is a predecessor of mem.
+			//
+			// For example, we can merge load into target in the
+			// following scenario:
+			//      x = read ... v
+			//    mem = write ... v
+			//   load = read ... mem
+			// target = add x load
+			if memPreds[v] {
+				continue
+			}
+			return false
+		}
+		if len(v.args) > 0 && v.args[len(v.args)-1] == mem {
+			// If v takes mem as an input then we know mem
+			// is valid at this point.
+			continue
+		}
+		for _, a := range v.args {
+			if target.block.ID == a.block.ID {
+				args = append(args, a)
+			}
+		}
+	}
+
+	return true
+}
+
+// isSameCall reports whether aux is the same as the given named symbol.
+fn isSameCall(aux Aux, name string) bool {
+	fn_ := aux.(*AuxCall).Fn
+	return fn_ != nil && fn_.string() == name
+}
+
+fn isMalloc(aux Aux) bool {
+	return isNewObject_(aux) || isSpecializedMalloc(aux)
+}
+
+fn isNewObject_(aux Aux) bool {
+	fn_ := aux.(*AuxCall).Fn
+	return fn_ != nil && fn_.string() == "runtime.newobject"
+}
+
+fn isSpecializedMalloc(aux Aux) bool {
+	fn_ := aux.(*AuxCall).Fn
+	if fn_ == nil {
+		return false
+	}
+	name := fn_.string()
+	return strings.hasPrefix(name, "runtime.mallocgcSmallNoScanSC") ||
+		strings.hasPrefix(name, "runtime.mallocgcSmallScanNoHeaderSC") ||
+		strings.hasPrefix(name, "runtime.mallocgcTinySC")
+}
+
+// canLoadUnaligned reports if the architecture supports unaligned load operations.
+fn canLoadUnaligned(c *Config) bool {
+	return c.ctxt_.arch.arch.alignment == 1
+}
+
+// nlzX returns the number of leading zeros.
+fn nlz64(x i64) int { return bits.leadingZeros64(u64(x)) }
+fn nlz32(x i32) int { return bits.leadingZeros32(u32(x)) }
+fn nlz16(x i16) int { return bits.leadingZeros16(u16(x)) }
+fn nlz8(x i8) int   { return bits.leadingZeros8(u8(x)) }
+
+// ntzX returns the number of trailing zeros.
+fn ntz64(x i64) int { return bits.trailingZeros64(u64(x)) }
+fn ntz32(x i32) int { return bits.trailingZeros32(u32(x)) }
+fn ntz16(x i16) int { return bits.trailingZeros16(u16(x)) }
+fn ntz8(x i8) int   { return bits.trailingZeros8(u8(x)) }
+
+// oneBit reports whether x contains exactly one set bit.
+fn oneBit<T i8 | i16 | i32 | i64>(x T) bool {
+	return x&(x-1) == 0 && x != 0
+}
+
+// nto returns the number of trailing ones.
+fn nto(x i64) i64 {
+	return i64(ntz64(^x))
+}
+
+// logX returns logarithm of n base 2.
+// n must be a positive power of 2 (isPowerOfTwoX returns true).
+fn log8(n i8) i64   { return log8u(u8(n)) }
+fn log16(n i16) i64 { return log16u(u16(n)) }
+fn log32(n i32) i64 { return log32u(u32(n)) }
+fn log64(n i64) i64 { return log64u(u64(n)) }
+
+// logXu returns the logarithm of n base 2.
+// n must be a power of 2 (isPowerOfTwo returns true)
+fn log8u(n u8) i64   { return i64(bits.len8(n)) - 1 }
+fn log16u(n u16) i64 { return i64(bits.len16(n)) - 1 }
+fn log32u(n u32) i64 { return i64(bits.len32(n)) - 1 }
+fn log64u(n u64) i64 { return i64(bits.len64(n)) - 1 }
+
+// isPowerOfTwoX functions report whether n is a power of 2.
+fn isPowerOfTwo<T i8 | i16 | i32 | i64 | u8 | u16 | u32 | u64>(n T) bool {
+	return n > 0 && n&(n-1) == 0
+}
+
+// is32Bit reports whether n can be represented as a signed 32 bit integer.
+fn is32Bit(n i64) bool {
+	return n == i64(i32(n))
+}
+
+// is16Bit reports whether n can be represented as a signed 16 bit integer.
+fn is16Bit(n i64) bool {
+	return n == i64(i16(n))
+}
+
+// is8Bit reports whether n can be represented as a signed 8 bit integer.
+fn is8Bit(n i64) bool {
+	return n == i64(i8(n))
+}
+
+// isU8Bit reports whether n can be represented as an unsigned 8 bit integer.
+fn isU8Bit(n i64) bool {
+	return n == i64(u8(n))
+}
+
+// is12Bit reports whether n can be represented as a signed 12 bit integer.
+fn is12Bit(n i64) bool {
+	return -(1<<11) <= n && n < (1<<11)
+}
+
+// isU12Bit reports whether n can be represented as an unsigned 12 bit integer.
+fn isU12Bit(n i64) bool {
+	return 0 <= n && n < (1<<12)
+}
+
+// isU16Bit reports whether n can be represented as an unsigned 16 bit integer.
+fn isU16Bit(n i64) bool {
+	return n == i64(u16(n))
+}
+
+// isU32Bit reports whether n can be represented as an unsigned 32 bit integer.
+fn isU32Bit(n i64) bool {
+	return n == i64(u32(n))
+}
+
+// is20Bit reports whether n can be represented as a signed 20 bit integer.
+fn is20Bit(n i64) bool {
+	return -(1<<19) <= n && n < (1<<19)
+}
+
+// b2i translates a boolean value to 0 or 1 for assigning to auxInt.
+fn b2i(b bool) i64 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// b2i32 translates a boolean value to 0 or 1.
+fn b2i32(b bool) i32 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+fn canMulStrengthReduce(config *Config, x i64) bool {
+	_, ok := config.mulRecipes[x]
+	return ok
+}
+fn canMulStrengthReduce32(config *Config, x i32) bool {
+	_, ok := config.mulRecipes[i64(x)]
+	return ok
+}
+
+// mulStrengthReduce returns v*x evaluated at the location
+// (block and source position) of m.
+// canMulStrengthReduce must have returned true.
+fn mulStrengthReduce(m *Value, v *Value, x i64) *Value {
+	return v.block.Func.config.mulRecipes[x].build(m, v)
+}
+
+// mulStrengthReduce32 returns v*x evaluated at the location
+// (block and source position) of m.
+// canMulStrengthReduce32 must have returned true.
+// The upper 32 bits of m might be set to junk.
+fn mulStrengthReduce32(m *Value, v *Value, x i32) *Value {
+	return v.block.Func.config.mulRecipes[i64(x)].build(m, v)
+}
+
+// shiftIsBounded reports whether (left/right) shift Value v is known to be bounded.
+// A shift is bounded if it is shifting by less than the width of the shifted value.
+fn shiftIsBounded(v *Value) bool {
+	return v.auxInt != 0
+}
+
+// canonLessThan returns whether x is "ordered" less than y, for purposes of normalizing
+// generated code as much as possible.
+fn canonLessThan(x, y *Value) bool {
+	if x.op != y.op {
+		return x.op < y.op
+	}
+	if !x.pos.sameFileAndLine(y.pos) {
+		return x.pos.before(y.pos)
+	}
+	return x.ID < y.ID
+}
+
+// truncate64Fto32F converts a float64 value to a float32 preserving the bit pattern
+// of the mantissa. It will panic if the truncation results in lost information.
+fn truncate64Fto32F(f f64) f32 {
+	if !isExactFloat32(f) {
+		panic("truncate64Fto32F: truncation is not exact")
+	}
+	if !math.isNaN(f) {
+		return f32(f)
+	}
+	// NaN bit patterns aren't necessarily preserved across conversion
+	// instructions so we need to do the conversion manually.
+	b := math.float64bits(f)
+	m := b & ((1 << 52) - 1) // mantissa (a.k.a. significand)
+	//          | sign                  | exponent   | mantissa       |
+	r := u32(((b >> 32) & (1 << 31)) | 0x7f800000 | (m >> (52 - 23)))
+	return math.float32frombits(r)
+}
+
+// DivisionNeedsFixUp reports whether the division needs fix-up code.
+pub fn divisionNeedsFixUp(v *Value) bool {
+	return v.auxInt == 0
+}
+
+// auxTo32F decodes a float32 from the AuxInt value provided.
+fn auxTo32F(i i64) f32 {
+	return truncate64Fto32F(math.float64frombits(u64(i)))
+}
+
+fn auxIntToBool(i i64) bool {
+	if i == 0 {
+		return false
+	}
+	return true
+}
+fn auxIntToInt8(i i64) i8 {
+	return i8(i)
+}
+fn auxIntToInt16(i i64) i16 {
+	return i16(i)
+}
+fn auxIntToInt32(i i64) i32 {
+	return i32(i)
+}
+fn auxIntToInt64(i i64) i64 {
+	return i
+}
+fn auxIntToUint8(i i64) u8 {
+	return u8(i)
+}
+fn auxIntToUint64(i i64) u64 {
+	return u64(i)
+}
+fn auxIntToFloat32(i i64) f32 {
+	return f32(math.float64frombits(u64(i)))
+}
+fn auxIntToFloat64(i i64) f64 {
+	return math.float64frombits(u64(i))
+}
+fn auxIntToValAndOff(i i64) ValAndOff {
+	return ValAndOff(i)
+}
+fn auxIntToArm64BitField(i i64) Arm64BitField {
+	return Arm64BitField(i)
+}
+fn auxIntToArm64ConditionalParams(i i64) Arm64ConditionalParams {
+	i_ := i
+	var params Arm64ConditionalParams
+	params.cond_ = Op(i_ & 0xffff)
+	i_ >>= 16
+	params.nzcv_ = u8(i_ & 0x0f)
+	i_ >>= 4
+	params.constValue_ = u8(i_ & 0x1f)
+	i_ >>= 5
+	params.ind = i_ == 1
+	return params
+}
+fn auxIntToFlagConstant(x i64) FlagConstant {
+	return FlagConstant(x)
+}
+
+fn auxIntToOp(cc i64) Op {
+	return Op(cc)
+}
+
+fn boolToAuxInt(b bool) i64 {
+	if b {
+		return 1
+	}
+	return 0
+}
+fn int8ToAuxInt(i i8) i64 {
+	return i64(i)
+}
+fn int16ToAuxInt(i i16) i64 {
+	return i64(i)
+}
+fn int32ToAuxInt(i i32) i64 {
+	return i64(i)
+}
+fn int64ToAuxInt(i i64) i64 {
+	return i
+}
+fn uint8ToAuxInt(i u8) i64 {
+	return i64(i8(i))
+}
+fn uint64ToAuxInt(i u64) i64 {
+	return i64(i)
+}
+fn float32ToAuxInt(f f32) i64 {
+	return i64(math.float64bits(f64(f)))
+}
+fn float64ToAuxInt(f f64) i64 {
+	return i64(math.float64bits(f))
+}
+fn valAndOffToAuxInt(v ValAndOff) i64 {
+	return i64(v)
+}
+fn arm64BitFieldToAuxInt(v Arm64BitField) i64 {
+	return i64(v)
+}
+fn arm64ConditionalParamsToAuxInt(v Arm64ConditionalParams) i64 {
+	if v.cond_&^0xffff != 0 {
+		panic("condition value exceeds 16 bits")
+	}
+
+	var i i64
+	if v.ind {
+		i = 1 << 25
+	}
+	i |= i64(v.constValue_) << 20
+	i |= i64(v.nzcv_) << 16
+	i |= i64(v.cond_)
+	return i
+}
+
+fn flagConstantToAuxInt(x FlagConstant) i64 {
+	return i64(x)
+}
+
+fn opToAuxInt(o Op) i64 {
+	return i64(o)
+}
+
+// Aux is an interface to hold miscellaneous data in Blocks and Values.
+pub interface Aux {
+	canBeAnSSAAux()
+}
+
+// for now only used to mark moves that need to avoid clobbering flags
+type AuxMarkImpl bool {
+	pub fn canBeAnSSAAux() {}
+}
+
+pub var auxMark AuxMarkImpl
+
+// stringAux wraps string values for use in Aux.
+type StringAux string {
+	pub fn canBeAnSSAAux() {}
+}
+
+fn auxToString(i Aux) string {
+	return string(i.(StringAux))
+}
+fn auxToSym(i Aux) Sym {
+	// TODO: kind of a hack - allows nil interface through
+	s, _ := i.(Sym)
+	return s
+}
+fn auxToType(i Aux) *types.Type {
+	return i.(*types.Type)
+}
+fn auxToCall(i Aux) *AuxCall {
+	return i.(*AuxCall)
+}
+fn auxToS390xCCMask(i Aux) s390x.CCMask {
+	return i.(s390x.CCMask)
+}
+fn auxToS390xRotateParams(i Aux) s390x.RotateParams {
+	return i.(s390x.RotateParams)
+}
+
+pub fn stringToAux(s string) Aux {
+	return StringAux(s)
+}
+fn symToAux(s Sym) Aux {
+	return s
+}
+fn callToAux(s *AuxCall) Aux {
+	return s
+}
+fn typeToAux(t *types.Type) Aux {
+	return t
+}
+fn s390xCCMaskToAux(c s390x.CCMask) Aux {
+	return c
+}
+fn s390xRotateParamsToAux(r s390x.RotateParams) Aux {
+	return r
+}
+
+// uaddOvf reports whether unsigned a+b would overflow.
+fn uaddOvf(a, b i64) bool {
+	return u64(a)+u64(b) < u64(a)
+}
+
+fn devirtLECall(v *Value, sym *obj.LSym) *Value {
+	v.op = opStaticLECall
+	auxcall := v.aux.(*AuxCall)
+	auxcall.Fn = sym
+	// Remove first arg
+	v.args[0].uses--
+	copy(v.args[0:], v.args[1:])
+	v.args[len(v.args)-1] = nil // aid GC
+	v.args = v.args[:len(v.args)-1]
+	if f := v.block.Func; f.pass.debug > 0 {
+		f.warnl(v.pos, "de-virtualizing call")
+	}
+	return v
+}
+
+// isSamePtr reports whether p1 and p2 point to the same address.
+fn isSamePtr(p1, p2 *Value) bool {
+	p1_ := p1
+	p2_ := p2
+	if p1_ == p2_ {
+		return true
+	}
+	if p1_.op != p2_.op {
+		for p1_.op == opOffPtr && p1_.auxInt == 0 {
+			p1_ = p1_.args[0]
+		}
+		for p2_.op == opOffPtr && p2_.auxInt == 0 {
+			p2_ = p2_.args[0]
+		}
+		if p1_ == p2_ {
+			return true
+		}
+		if p1_.op != p2_.op {
+			return false
+		}
+	}
+	switch p1_.op {
+	case opOffPtr:
+		return p1_.auxInt == p2_.auxInt && isSamePtr(p1_.args[0], p2_.args[0])
+	case opAddr, opLocalAddr:
+		return p1_.aux == p2_.aux
+	case opAddPtr:
+		return p1_.args[1] == p2_.args[1] && isSamePtr(p1_.args[0], p2_.args[0])
+	}
+	return false
+}
+
+fn isStackPtr(v *Value) bool {
+	v_ := v
+	for v_.op == opOffPtr || v_.op == opAddPtr {
+		v_ = v_.args[0]
+	}
+	return v_.op == opSP || v_.op == opLocalAddr
+}
+
+// disjoint reports whether the memory region specified by [p1:p1+n1)
+// does not overlap with [p2:p2+n2).
+// A return value of false does not imply the regions overlap.
+fn disjoint(p1 *Value, n1 i64, p2 *Value, n2 i64) bool {
+	if n1 == 0 || n2 == 0 {
+		return true
+	}
+	if p1 == p2 {
+		return false
+	}
+	baseAndOffset := fn(ptr *Value) (base *Value, offset i64) {
+		base, offset = ptr, 0
+		for base.op == opOffPtr {
+			offset += base.auxInt
+			base = base.args[0]
+		}
+		if opcodeTable[base.op].nilCheck {
+			base = base.args[0]
+		}
+		return base, offset
+	}
+
+	// Run types-based analysis
+	if disjointTypes(p1.Type, p2.Type) {
+		return true
+	}
+
+	p1, off1 := baseAndOffset(p1)
+	p2, off2 := baseAndOffset(p2)
+	if isSamePtr(p1, p2) {
+		return !overlap(off1, n1, off2, n2)
+	}
+	// p1 and p2 are not the same, so if they are both OpAddrs then
+	// they point to different variables.
+	// If one pointer is on the stack and the other is an argument
+	// then they can't overlap.
+	switch p1.op {
+	case opAddr, opLocalAddr:
+		if p2.op == opAddr || p2.op == opLocalAddr || p2.op == opSP {
+			return true
+		}
+		return (p2.op == opArg || p2.op == opArgIntReg) && p1.args[0].op == opSP
+	case opArg, opArgIntReg:
+		if p2.op == opSP || p2.op == opLocalAddr {
+			return true
+		}
+	case opSP:
+		return p2.op == opAddr || p2.op == opLocalAddr || p2.op == opArg || p2.op == opArgIntReg || p2.op == opSP
+	}
+	return false
+}
+
+// disjointTypes reports whether a memory region pointed to by a pointer of type
+// t1 does not overlap with a memory region pointed to by a pointer of type t2 --
+// based on type aliasing rules.
+fn disjointTypes(t1 *types.Type, t2 *types.Type) bool {
+	t1_ := t1
+	t2_ := t2
+	// Unsafe pointer can alias with anything.
+	if t1_.isUnsafePtr() || t2_.isUnsafePtr() {
+		return false
+	}
+
+	if !t1_.isPtr() || !t2_.isPtr() {
+		// Treat non-pointer types (such as TFUNC, TMAP, uintptr) conservatively.
+		return false
+	}
+
+	t1_ = t1_.elem()
+	t2_ = t2_.elem()
+
+	// Not-in-heap types are not supported -- they are rare and non-important; also,
+	// type.HasPointers check doesn't work for them correctly.
+	if t1_.notInHeap() || t2_.notInHeap() {
+		return false
+	}
+
+	isPtrShaped := fn(t *types.Type) bool { return int(t.size()) == types.ptrSize && t.hasPointers() }
+
+	// Pointers and non-pointers are disjoint (https://pkg.go.dev/unsafe#Pointer).
+	if (isPtrShaped(t1_) && !t2_.hasPointers()) ||
+		(isPtrShaped(t2_) && !t1_.hasPointers()) {
+		return true
+	}
+
+	return false
+}
+
+// moveSize returns the number of bytes an aligned MOV instruction moves.
+fn moveSize(align i64, c *Config) i64 {
+	switch {
+	case align%8 == 0 && c.ptrSize == 8:
+		return 8
+	case align%4 == 0:
+		return 4
+	case align%2 == 0:
+		return 2
+	}
+	return 1
+}
+
+// mergePoint finds a block among a's blocks which dominates b and is itself
+// dominated by all of a's blocks. Returns nil if it can't find one.
+// Might return nil even if one does exist.
+fn mergePoint(b *Block, a ...*Value) *Block {
+	b_ := b
+	// Walk backward from b looking for one of the a's blocks.
+
+	// Max distance
+	d := 100
+
+found:
+	switch {
+	default:
+		for d > 0 {
+			for _, x := range a {
+				if b_ == x.block {
+					break found
+				}
+			}
+			if len(b_.preds) > 1 {
+				// Don't know which way to go back. Abort.
+				return nil
+			}
+			b_ = b_.preds[0].b
+			d--
+		}
+		return nil
+	} // too far away
+	r := b_
+
+	// Keep going, counting the other a's that we find. They must all dominate r.
+	na := 0
+	for d > 0 {
+		for _, x := range a {
+			if b_ == x.block {
+				na++
+			}
+		}
+		if na == len(a) {
+			// Found all of a in a backwards walk. We can return r.
+			return r
+		}
+		if len(b_.preds) > 1 {
+			return nil
+		}
+		b_ = b_.preds[0].b
+		d--
+
+	}
+	return nil // too far away
+}
+
+// clobber invalidates values. Returns true.
+// clobber is used by rewrite rules to:
+//
+//	A) make sure the values are really dead and never used again.
+//	B) decrement use counts of the values' args.
+fn clobber(vv ...*Value) bool {
+	for _, v := range vv {
+		v.reset(opInvalid)
+		// Note: leave v.Block intact.  The Block field is used after clobber.
+	}
+	return true
+}
+
+// resetCopy resets v to be a copy of arg.
+// Always returns true.
+fn resetCopy(v *Value, arg *Value) bool {
+	v.reset(opCopy)
+	v.addArg(arg)
+	return true
+}
+
+// clobberIfDead resets v when use count is 1. Returns true.
+// clobberIfDead is used by rewrite rules to decrement
+// use counts of v's args when v is dead and never used.
+fn clobberIfDead(v *Value) bool {
+	if v.uses == 1 {
+		v.reset(opInvalid)
+	}
+	// Note: leave v.Block intact.  The Block field is used after clobberIfDead.
+	return true
+}
+
+// noteRule is an easy way to track if a rule is matched when writing
+// new ones.  Make the rule of interest also conditional on
+//
+//	noteRule("note to self: rule of interest matched")
+//
+// and that message will print when the rule matches.
+fn noteRule(s string) bool {
+	fmt.println(s)
+	return true
+}
+
+// countRule increments Func.ruleMatches[key].
+// If Func.ruleMatches is non-nil at the end
+// of compilation, it will be printed to stdout.
+// This is intended to make it easier to find which functions
+// which contain lots of rules matches when developing new rules.
+fn countRule(v *Value, key string) bool {
+	f := v.block.Func
+	if f.ruleMatches == nil {
+		f.ruleMatches = make(map<string, int>)
+	}
+	f.ruleMatches[key]++
+	return true
+}
+
+// warnRule generates compiler debug output with string s when
+// v is not in autogenerated code, cond is true and the rule has fired.
+fn warnRule(cond bool, v *Value, s string) bool {
+	if pos := v.pos; pos.lico.line() > 1 && cond {
+		v.block.Func.warnl(pos, s)
+	}
+	return true
+}
+
+// for a pseudo-op like (LessThan x), extract x.
+fn flagArg(v *Value) *Value {
+	if len(v.args) != 1 || !v.args[0].Type.isFlags() {
+		return nil
+	}
+	return v.args[0]
+}
+
+// amd64CapAVXShift caps an AMD64 AVX vector shift amount c so that over-shifts
+// always result in 0.
+//
+// These instructions have room for an 8-bit immediate and any value larger than
+// the element width will result in 0 or -1 (for an arithmetic right shift).
+// Thus, we simply cap this at 255.
+fn amd64CapAVXShift(auxInt i64) u8 {
+	u := auxIntToUint64(auxInt)
+	if u > 255 {
+		return 255
+	}
+	return u8(u)
+}
+
+// arm64Negate finds the complement to an ARM64 condition code,
+// for example !Equal -> NotEqual or !LessThan -> GreaterEqual
+//
+// For floating point, it's more subtle because NaN is unordered. We do
+// !LessThanF -> NotLessThanF, the latter takes care of NaNs.
+fn arm64Negate(op Op) Op {
+	switch op {
+	case opARM64LessThan:
+		return opARM64GreaterEqual
+	case opARM64LessThanU:
+		return opARM64GreaterEqualU
+	case opARM64GreaterThan:
+		return opARM64LessEqual
+	case opARM64GreaterThanU:
+		return opARM64LessEqualU
+	case opARM64LessEqual:
+		return opARM64GreaterThan
+	case opARM64LessEqualU:
+		return opARM64GreaterThanU
+	case opARM64GreaterEqual:
+		return opARM64LessThan
+	case opARM64GreaterEqualU:
+		return opARM64LessThanU
+	case opARM64Equal:
+		return opARM64NotEqual
+	case opARM64NotEqual:
+		return opARM64Equal
+	case opARM64LessThanF:
+		return opARM64NotLessThanF
+	case opARM64NotLessThanF:
+		return opARM64LessThanF
+	case opARM64LessEqualF:
+		return opARM64NotLessEqualF
+	case opARM64NotLessEqualF:
+		return opARM64LessEqualF
+	case opARM64GreaterThanF:
+		return opARM64NotGreaterThanF
+	case opARM64NotGreaterThanF:
+		return opARM64GreaterThanF
+	case opARM64GreaterEqualF:
+		return opARM64NotGreaterEqualF
+	case opARM64NotGreaterEqualF:
+		return opARM64GreaterEqualF
+	default:
+		panic("unreachable")
+	}
+}
+
+// arm64Invert evaluates (InvertFlags op), which
+// is the same as altering the condition codes such
+// that the same result would be produced if the arguments
+// to the flag-generating instruction were reversed, e.g.
+// (InvertFlags (CMP x y)) -> (CMP y x)
+fn arm64Invert(op Op) Op {
+	switch op {
+	case opARM64LessThan:
+		return opARM64GreaterThan
+	case opARM64LessThanU:
+		return opARM64GreaterThanU
+	case opARM64GreaterThan:
+		return opARM64LessThan
+	case opARM64GreaterThanU:
+		return opARM64LessThanU
+	case opARM64LessEqual:
+		return opARM64GreaterEqual
+	case opARM64LessEqualU:
+		return opARM64GreaterEqualU
+	case opARM64GreaterEqual:
+		return opARM64LessEqual
+	case opARM64GreaterEqualU:
+		return opARM64LessEqualU
+	case opARM64Equal, opARM64NotEqual:
+		return op
+	case opARM64LessThanF:
+		return opARM64GreaterThanF
+	case opARM64GreaterThanF:
+		return opARM64LessThanF
+	case opARM64LessEqualF:
+		return opARM64GreaterEqualF
+	case opARM64GreaterEqualF:
+		return opARM64LessEqualF
+	case opARM64NotLessThanF:
+		return opARM64NotGreaterThanF
+	case opARM64NotGreaterThanF:
+		return opARM64NotLessThanF
+	case opARM64NotLessEqualF:
+		return opARM64NotGreaterEqualF
+	case opARM64NotGreaterEqualF:
+		return opARM64NotLessEqualF
+	default:
+		panic("unreachable")
+	}
+}
+
+// evaluate an ARM64 op against a flags value
+// that is potentially constant; return 1 for true,
+// -1 for false, and 0 for not constant.
+fn ccARM64Eval(op Op, flags *Value) int {
+	fop := flags.op
+	if fop == opARM64InvertFlags {
+		return -ccARM64Eval(op, flags.args[0])
+	}
+	if fop != opARM64FlagConstant {
+		return 0
+	}
+	fc := FlagConstant(flags.auxInt)
+	b2i := fn(b bool) int {
+		if b {
+			return 1
+		}
+		return -1
+	}
+	switch op {
+	case opARM64Equal:
+		return b2i(fc.eq())
+	case opARM64NotEqual:
+		return b2i(fc.ne())
+	case opARM64LessThan:
+		return b2i(fc.lt())
+	case opARM64LessThanU:
+		return b2i(fc.ult())
+	case opARM64GreaterThan:
+		return b2i(fc.gt())
+	case opARM64GreaterThanU:
+		return b2i(fc.ugt())
+	case opARM64LessEqual:
+		return b2i(fc.le())
+	case opARM64LessEqualU:
+		return b2i(fc.ule())
+	case opARM64GreaterEqual:
+		return b2i(fc.ge())
+	case opARM64GreaterEqualU:
+		return b2i(fc.uge())
+	}
+	return 0
+}
+
+// logRule logs the use of the rule s. This will only be enabled if
+// rewrite rules were generated with the -log option, see _gen/rulegen.go.
+fn logRule(s string) {
+	if ruleFile == nil {
+		// Open a log file to write log to. We open in append
+		// mode because all.bash runs the compiler lots of times,
+		// and we want the concatenation of all of those logs.
+		// This means, of course, that users need to rm the old log
+		// to get fresh data.
+		// TODO: all.bash runs compilers in parallel. Need to synchronize logging somehow?
+		w, err := os.openFile(filepath.join(os.getenv("GOROOT"), "src", "rulelog"),
+			os.o_CREATE|os.o_WRONLY|os.o_APPEND, 0666).get()
+		if err != nil {
+			panic(err)
+		}
+		ruleFile = w
+	}
+	// Ignore errors in case of multiple processes fighting over the file.
+	fmt.fprintln(ruleFile, s)
+}
+
+var ruleFile io.Writer
+
+fn isConstZero(v *Value) bool {
+	switch v.op {
+	case opConstNil:
+		return true
+	case opConst64, opConst32, opConst16, opConst8, opConstBool, opConst32F, opConst64F:
+		return v.auxInt == 0
+	case opStringMake, opIMake, opComplexMake:
+		return isConstZero(v.args[0]) && isConstZero(v.args[1])
+	case opSliceMake:
+		return isConstZero(v.args[0]) && isConstZero(v.args[1]) && isConstZero(v.args[2])
+	case opStringPtr, opStringLen, opSlicePtr, opSliceLen, opSliceCap, opITab, opIData, opComplexReal, opComplexImag:
+		return isConstZero(v.args[0])
+	}
+	return false
+}
+
+// reciprocalExact64 reports whether 1/c is exactly representable.
+fn reciprocalExact64(c f64) bool {
+	b := math.float64bits(c)
+	man := b & (1<<52 - 1)
+	if man != 0 {
+		return false // not a power of 2, denormal, or NaN
+	}
+	exp := b >> 52 & (1<<11 - 1)
+	// exponent bias is 0x3ff.  So taking the reciprocal of a number
+	// changes the exponent to 0x7fe-exp.
+	switch exp {
+	case 0:
+		return false // ±0
+	case 0x7ff:
+		return false // ±inf
+	case 0x7fe:
+		return false // exponent is not representable
+	default:
+		return true
+	}
+}
+
+// reciprocalExact32 reports whether 1/c is exactly representable.
+fn reciprocalExact32(c f32) bool {
+	b := math.float32bits(c)
+	man := b & (1<<23 - 1)
+	if man != 0 {
+		return false // not a power of 2, denormal, or NaN
+	}
+	exp := b >> 23 & (1<<8 - 1)
+	// exponent bias is 0x7f.  So taking the reciprocal of a number
+	// changes the exponent to 0xfe-exp.
+	switch exp {
+	case 0:
+		return false // ±0
+	case 0xff:
+		return false // ±inf
+	case 0xfe:
+		return false // exponent is not representable
+	default:
+		return true
+	}
+}
+
+// check if an immediate can be directly encoded into an ARM's instruction.
+fn isARMImmRot(v u32) bool {
+	v_ := v
+	for i := 0; i < 16; i++ {
+		if v_&^0xff == 0 {
+			return true
+		}
+		v_ = v_<<2 | v_>>30
+	}
+
+	return false
+}
+
+// overlap reports whether the ranges given by the given offset and
+// size pairs overlap.
+fn overlap(offset1, size1, offset2, size2 i64) bool {
+	if offset1 >= offset2 && offset2+size2 > offset1 {
+		return true
+	}
+	if offset2 >= offset1 && offset1+size1 > offset2 {
+		return true
+	}
+	return false
+}
+
+// check if value zeroes out upper 32-bit of 64-bit register.
+// depth limits recursion depth. In AMD64.rules 3 is used as limit,
+// because it catches same amount of cases as 4.
+pub fn zeroUpper32Bits(x *Value, depth int) bool {
+	if x.Type.isSigned() && x.Type.size() < 8 {
+		// If the value is signed, it might get re-sign-extended
+		// during spill and restore. See issue 68227.
+		return false
+	}
+	switch x.op {
+	case opAMD64MOVLconst, opAMD64MOVLload, opAMD64MOVLQZX, opAMD64MOVLloadidx1,
+		opAMD64MOVWload, opAMD64MOVWloadidx1, opAMD64MOVBload, opAMD64MOVBloadidx1,
+		opAMD64MOVLloadidx4, opAMD64ADDLload, opAMD64SUBLload, opAMD64ANDLload,
+		opAMD64ORLload, opAMD64XORLload, opAMD64CVTTSD2SL,
+		opAMD64ADDL, opAMD64ADDLconst, opAMD64SUBL, opAMD64SUBLconst,
+		opAMD64ANDL, opAMD64ANDLconst, opAMD64ORL, opAMD64ORLconst,
+		opAMD64XORL, opAMD64XORLconst, opAMD64NEGL, opAMD64NOTL,
+		opAMD64SHRL, opAMD64SHRLconst, opAMD64SARL, opAMD64SARLconst,
+		opAMD64SHLL, opAMD64SHLLconst:
+		return true
+	case opAMD64MOVQconst:
+		return u64(u32(x.auxInt)) == u64(x.auxInt)
+	case opARM64REV16W, opARM64REVW, opARM64RBITW, opARM64CLZW, opARM64EXTRWconst,
+		opARM64MULW, opARM64MNEGW, opARM64UDIVW, opARM64DIVW, opARM64UMODW,
+		opARM64MADDW, opARM64MSUBW, opARM64RORW, opARM64RORWconst:
+		return true
+	case opArg: // note: but not ArgIntReg
+		// amd64 always loads args from the stack unsigned.
+		// most other architectures load them sign/zero extended based on the type.
+		return x.Type.size() == 4 && x.block.Func.config.arch == "amd64"
+	case opPhi, opSelect0, opSelect1:
+		// Phis can use each-other as an arguments, instead of tracking visited values,
+		// just limit recursion depth.
+		if depth <= 0 {
+			return false
+		}
+		for i := range x.args {
+			if !zeroUpper32Bits(x.args[i], depth-1) {
+				return false
+			}
+		}
+		return true
+
+	}
+	return false
+}
+
+// ZeroUpper48Bits is similar to ZeroUpper32Bits, but for upper 48 bits.
+pub fn zeroUpper48Bits(x *Value, depth int) bool {
+	if x.Type.isSigned() && x.Type.size() < 8 {
+		return false
+	}
+	switch x.op {
+	case opAMD64MOVWQZX, opAMD64MOVWload, opAMD64MOVWloadidx1, opAMD64MOVWloadidx2:
+		return true
+	case opAMD64MOVQconst, opAMD64MOVLconst:
+		return u64(u16(x.auxInt)) == u64(x.auxInt)
+	case opArg: // note: but not ArgIntReg
+		return x.Type.size() == 2 && x.block.Func.config.arch == "amd64"
+	case opPhi, opSelect0, opSelect1:
+		// Phis can use each-other as an arguments, instead of tracking visited values,
+		// just limit recursion depth.
+		if depth <= 0 {
+			return false
+		}
+		for i := range x.args {
+			if !zeroUpper48Bits(x.args[i], depth-1) {
+				return false
+			}
+		}
+		return true
+
+	}
+	return false
+}
+
+// ZeroUpper56Bits is similar to ZeroUpper32Bits, but for upper 56 bits.
+pub fn zeroUpper56Bits(x *Value, depth int) bool {
+	if x.Type.isSigned() && x.Type.size() < 8 {
+		return false
+	}
+	switch x.op {
+	case opAMD64MOVBQZX, opAMD64MOVBload, opAMD64MOVBloadidx1:
+		return true
+	case opAMD64MOVQconst, opAMD64MOVLconst:
+		return u64(u8(x.auxInt)) == u64(x.auxInt)
+	case opArg: // note: but not ArgIntReg
+		return x.Type.size() == 1 && x.block.Func.config.arch == "amd64"
+	case opPhi, opSelect0, opSelect1:
+		// Phis can use each-other as an arguments, instead of tracking visited values,
+		// just limit recursion depth.
+		if depth <= 0 {
+			return false
+		}
+		for i := range x.args {
+			if !zeroUpper56Bits(x.args[i], depth-1) {
+				return false
+			}
+		}
+		return true
+
+	}
+	return false
+}
+
+fn isInlinableMemclr(c *Config, sz i64) bool {
+	if sz < 0 {
+		return false
+	}
+	// TODO: expand this check to allow other architectures
+	// see CL 454255 and issue 56997
+	switch c.arch {
+	case "amd64", "arm64":
+		return true
+	case "ppc64le", "ppc64", "loong64":
+		return sz < 512
+	}
+	return false
+}
+
+// isInlinableMemmove reports whether the given arch performs a Move of the given size
+// faster than memmove. It will only return true if replacing the memmove with a Move is
+// safe, either because Move will do all of its loads before any of its stores, or
+// because the arguments are known to be disjoint.
+// This is used as a check for replacing memmove with Move ops.
+fn isInlinableMemmove_(dst, src *Value, sz i64, c *Config) bool {
+	// It is always safe to convert memmove into Move when its arguments are disjoint.
+	// Move ops may or may not be faster for large sizes depending on how the platform
+	// lowers them, so we only perform this optimization on platforms that we know to
+	// have fast Move ops.
+	switch c.arch {
+	case "amd64":
+		return sz <= 16 || (sz < 1024 && disjoint(dst, sz, src, sz))
+	case "arm64":
+		return sz <= 64 || (sz <= 1024 && disjoint(dst, sz, src, sz))
+	case "loong64":
+		return sz <= 16 || (sz <= 64 && disjoint(dst, sz, src, sz))
+	case "386":
+		return sz <= 8
+	case "s390x", "ppc64", "ppc64le":
+		return sz <= 8 || disjoint(dst, sz, src, sz)
+	case "arm", "mips", "mips64", "mipsle", "mips64le":
+		return sz <= 4
+	}
+	return false
+}
+pub fn isInlinableMemmove(dst, src *Value, sz i64, c *Config) bool {
+	return isInlinableMemmove_(dst, src, sz, c)
+}
+
+// logLargeCopy logs the occurrence of a large copy.
+// The best place to do this is in the rewrite rules where the size of the move is easy to find.
+// "Large" is arbitrarily chosen to be 128 bytes; this may change.
+fn logLargeCopy_(v *Value, s i64) bool {
+	if s < 128 {
+		return true
+	}
+	if logopt.enabled() {
+		logopt.logOpt(v.pos, "copy", "lower", v.block.Func.name, fmt.sprintf("%d bytes", s))
+	}
+	return true
+}
+pub fn logLargeCopy(funcName string, pos src.XPos, s i64) {
+	if s < 128 {
+		return
+	}
+	if logopt.enabled() {
+		logopt.logOpt(pos, "copy", "lower", funcName, fmt.sprintf("%d bytes", s))
+	}
+}
+
+// hasSmallRotate reports whether the architecture has rotate instructions
+// for sizes < 32-bit.  This is used to decide whether to promote some rotations.
+fn hasSmallRotate(c *Config) bool {
+	switch c.arch {
+	case "amd64", "386":
+		return true
+	default:
+		return false
+	}
+}
+
+fn supportsPPC64PCRel() bool {
+	// PCRel is currently supported for >= power10, linux only
+	// Internal and external linking supports this on ppc64le; internal linking on ppc64.
+	return buildcfg.goppc64 >= 10 && buildcfg.goos == "linux"
+}
+
+fn newPPC64ShiftAuxInt(sh, mb, me, sz i64) i32 {
+	if sh < 0 || sh >= sz {
+		panic("PPC64 shift arg sh out of range")
+	}
+	if mb < 0 || mb >= sz {
+		panic("PPC64 shift arg mb out of range")
+	}
+	if me < 0 || me >= sz {
+		panic("PPC64 shift arg me out of range")
+	}
+	return i32(sh<<16 | mb<<8 | me)
+}
+
+pub fn getPPC64Shiftsh(auxint i64) i64 {
+	return i64(i8(auxint >> 16))
+}
+
+pub fn getPPC64Shiftmb(auxint i64) i64 {
+	return i64(i8(auxint >> 8))
+}
+
+// Test if this value can encoded as a mask for a rlwinm like
+// operation.  Masks can also extend from the msb and wrap to
+// the lsb too.  That is, the valid masks are 32 bit strings
+// of the form: 0..01..10..0 or 1..10..01..1 or 1...1
+//
+// Note: This ignores the upper 32 bits of the input. When a
+// zero extended result is desired (e.g a 64 bit result), the
+// user must verify the upper 32 bits are 0 and the mask is
+// contiguous (that is, non-wrapping).
+fn isPPC64WordRotateMask(v64 i64) bool {
+	// Isolate rightmost 1 (if none 0) and add.
+	v := u32(v64)
+	vp := (v & -v) + v
+	// Likewise, for the wrapping case.
+	vn := ^v
+	vpn := (vn & -vn) + vn
+	return (v&vp == 0 || vn&vpn == 0) && v != 0
+}
+
+// Test if this mask is a valid, contiguous bitmask which can be
+// represented by a RLWNM mask and also clears the upper 32 bits
+// of the register.
+fn isPPC64WordRotateMaskNonWrapping(v64 i64) bool {
+	// Isolate rightmost 1 (if none 0) and add.
+	v := u32(v64)
+	vp := (v & -v) + v
+	return (v&vp == 0) && v != 0 && u64(u32(v64)) == u64(v64)
+}
+
+// Compress mask and shift into single value of the form
+// me | mb<<8 | rotate<<16 | nbits<<24 where me and mb can
+// be used to regenerate the input mask.
+fn encodePPC64RotateMask(rotate, mask, nbits i64) i64 {
+	var mb, me, mbn, men int
+
+	// Determine boundaries and then decode them
+	if mask == 0 || ^mask == 0 || rotate >= nbits {
+		panic(fmt.sprintf("invalid PPC64 rotate mask: %x %d %d", u64(mask), rotate, nbits))
+	} else if nbits == 32 {
+		mb = bits.leadingZeros32(u32(mask))
+		me = 32 - bits.trailingZeros32(u32(mask))
+		mbn = bits.leadingZeros32(^u32(mask))
+		men = 32 - bits.trailingZeros32(^u32(mask))
+	} else {
+		mb = bits.leadingZeros64(u64(mask))
+		me = 64 - bits.trailingZeros64(u64(mask))
+		mbn = bits.leadingZeros64(^u64(mask))
+		men = 64 - bits.trailingZeros64(^u64(mask))
+	}
+	// Check for a wrapping mask (e.g bits at 0 and 63)
+	if mb == 0 && me == int(nbits) {
+		// swap the inverted values
+		mb, me = men, mbn
+	}
+
+	return i64(me) | i64(mb<<8) | rotate<<16 | nbits<<24
+}
+
+// Merge (RLDICL [encoded] (SRDconst [s] x)) into (RLDICL [new_encoded] x)
+// SRDconst on PPC64 is an extended mnemonic of RLDICL. If the input to an
+// RLDICL is an SRDconst, and the RLDICL does not rotate its value, the two
+// operations can be combined. This functions assumes the two opcodes can
+// be merged, and returns an encoded rotate+mask value of the combined RLDICL.
+fn mergePPC64RLDICLandSRDconst(encoded, s i64) i64 {
+	encoded_ := encoded
+	mb := s
+	r := 64 - s
+	// A larger mb is a smaller mask.
+	if (encoded_>>8)&0xFF < mb {
+		encoded_ = (encoded_ &^ 0xFF00) | mb<<8
+	}
+	// The rotate is expected to be 0.
+	if (encoded_ & 0xFF0000) != 0 {
+		panic("non-zero rotate")
+	}
+	return encoded_ | r<<16
+}
+
+// DecodePPC64RotateMask is the inverse operation of encodePPC64RotateMask.  The values returned as
+// mb and me satisfy the POWER ISA definition of MASK(x,y) where MASK(mb,me) = mask.
+pub fn decodePPC64RotateMask(sauxint i64) (rotate, mb, me i64, mask u64) {
+	auxint := u64(sauxint)
+	rotate = i64((auxint >> 16) & 0xFF)
+	mb = i64((auxint >> 8) & 0xFF)
+	me = i64((auxint >> 0) & 0xFF)
+	nbits := i64((auxint >> 24) & 0xFF)
+	mask = ((1 << uint(nbits-mb)) - 1) ^ ((1 << uint(nbits-me)) - 1)
+	if mb > me {
+		mask = ^mask
+	}
+	if nbits == 32 {
+		mask = u64(u32(mask))
+	}
+
+	// Fixup ME to match ISA definition.  The second argument to MASK(..,me)
+	// is inclusive.
+	me = (me - 1) & (nbits - 1)
+	return
+}
+
+// This verifies that the mask is a set of
+// consecutive bits including the least
+// significant bit.
+fn isPPC64ValidShiftMask(v i64) bool {
+	if (v != 0) && ((v+1)&v) == 0 {
+		return true
+	}
+	return false
+}
+
+fn getPPC64ShiftMaskLength(v i64) i64 {
+	return i64(bits.len64(u64(v)))
+}
+
+// Decompose a shift right into an equivalent rotate/mask,
+// and return mask & m.
+fn mergePPC64RShiftMask(m, s, nbits i64) i64 {
+	smask := u64((1<<uint(nbits))-1) >> uint(s)
+	return m & i64(smask)
+}
+
+// Combine (ANDconst [m] (SRWconst [s])) into (RLWINM [y]) or return 0
+fn mergePPC64AndSrwi(m, s i64) i64 {
+	mask := mergePPC64RShiftMask(m, s, 32)
+	if !isPPC64WordRotateMask(mask) {
+		return 0
+	}
+	return encodePPC64RotateMask((32-s)&31, mask, 32)
+}
+
+// Combine (ANDconst [m] (SRDconst [s])) into (RLWINM [y]) or return 0
+fn mergePPC64AndSrdi(m, s i64) i64 {
+	mask := mergePPC64RShiftMask(m, s, 64)
+
+	// Verify the rotate and mask result only uses the lower 32 bits.
+	rv := bits.rotateLeft64(0xFFFFFFFF00000000, -int(s))
+	if rv&u64(mask) != 0 {
+		return 0
+	}
+	if !isPPC64WordRotateMaskNonWrapping(mask) {
+		return 0
+	}
+	return encodePPC64RotateMask((32-s)&31, mask, 32)
+}
+
+// Combine (ANDconst [m] (SLDconst [s])) into (RLWINM [y]) or return 0
+fn mergePPC64AndSldi(m, s i64) i64 {
+	mask := -1 << s & m
+
+	// Verify the rotate and mask result only uses the lower 32 bits.
+	rv := bits.rotateLeft64(0xFFFFFFFF00000000, int(s))
+	if rv&u64(mask) != 0 {
+		return 0
+	}
+	if !isPPC64WordRotateMaskNonWrapping(mask) {
+		return 0
+	}
+	return encodePPC64RotateMask(s&31, mask, 32)
+}
+
+// Test if a word shift right feeding into a CLRLSLDI can be merged into RLWINM.
+// Return the encoded RLWINM constant, or 0 if they cannot be merged.
+fn mergePPC64ClrlsldiSrw(sld, srw i64) i64 {
+	mask_1 := u64(0xFFFFFFFF >> uint(srw))
+	// for CLRLSLDI, it's more convenient to think of it as a mask left bits then rotate left.
+	mask_2 := u64(0xFFFFFFFFFFFFFFFF) >> uint(getPPC64Shiftmb(sld))
+
+	// Rewrite mask to apply after the final left shift.
+	mask_3 := (mask_1 & mask_2) << uint(getPPC64Shiftsh(sld))
+
+	r_1 := 32 - srw
+	r_2 := getPPC64Shiftsh(sld)
+	r_3 := (r_1 + r_2) & 31 // This can wrap.
+
+	if u64(u32(mask_3)) != mask_3 || mask_3 == 0 {
+		return 0
+	}
+	return encodePPC64RotateMask(r_3, i64(mask_3), 32)
+}
+
+// Test if a doubleword shift right feeding into a CLRLSLDI can be merged into RLWINM.
+// Return the encoded RLWINM constant, or 0 if they cannot be merged.
+fn mergePPC64ClrlsldiSrd(sld, srd i64) i64 {
+	mask_1 := u64(0xFFFFFFFFFFFFFFFF) >> uint(srd)
+	// for CLRLSLDI, it's more convenient to think of it as a mask left bits then rotate left.
+	mask_2 := u64(0xFFFFFFFFFFFFFFFF) >> uint(getPPC64Shiftmb(sld))
+
+	// Rewrite mask to apply after the final left shift.
+	mask_3 := (mask_1 & mask_2) << uint(getPPC64Shiftsh(sld))
+
+	r_1 := 64 - srd
+	r_2 := getPPC64Shiftsh(sld)
+	r_3 := (r_1 + r_2) & 63 // This can wrap.
+
+	if u64(u32(mask_3)) != mask_3 || mask_3 == 0 {
+		return 0
+	}
+	// This combine only works when selecting and shifting the lower 32 bits.
+	v1 := bits.rotateLeft64(0xFFFFFFFF00000000, int(r_3))
+	if v1&mask_3 != 0 {
+		return 0
+	}
+	return encodePPC64RotateMask(r_3&31, i64(mask_3), 32)
+}
+
+// Test if a RLWINM feeding into a CLRLSLDI can be merged into RLWINM.  Return
+// the encoded RLWINM constant, or 0 if they cannot be merged.
+fn mergePPC64ClrlsldiRlwinm(sld i32, rlw i64) i64 {
+	r_1, _, _, mask_1 := decodePPC64RotateMask(rlw)
+	// for CLRLSLDI, it's more convenient to think of it as a mask left bits then rotate left.
+	mask_2 := u64(0xFFFFFFFFFFFFFFFF) >> uint(getPPC64Shiftmb(i64(sld)))
+
+	// combine the masks, and adjust for the final left shift.
+	mask_3 := (mask_1 & mask_2) << uint(getPPC64Shiftsh(i64(sld)))
+	r_2 := getPPC64Shiftsh(i64(sld))
+	r_3 := (r_1 + r_2) & 31 // This can wrap.
+
+	// Verify the result is still a valid bitmask of <= 32 bits.
+	if !isPPC64WordRotateMask(i64(mask_3)) || u64(u32(mask_3)) != mask_3 {
+		return 0
+	}
+	return encodePPC64RotateMask(r_3, i64(mask_3), 32)
+}
+
+// Test if RLWINM feeding into an ANDconst can be merged. Return the encoded RLWINM constant,
+// or 0 if they cannot be merged.
+fn mergePPC64AndRlwinm(mask u32, rlw i64) i64 {
+	r, _, _, mask_rlw := decodePPC64RotateMask(rlw)
+	mask_out := (mask_rlw & u64(mask))
+
+	// Verify the result is still a valid bitmask of <= 32 bits.
+	if !isPPC64WordRotateMask(i64(mask_out)) {
+		return 0
+	}
+	return encodePPC64RotateMask(r, i64(mask_out), 32)
+}
+
+// Test if RLWINM opcode rlw clears the upper 32 bits of the
+// result. Return rlw if it does, 0 otherwise.
+fn mergePPC64MovwzregRlwinm(rlw i64) i64 {
+	_, mb, me, _ := decodePPC64RotateMask(rlw)
+	if mb > me {
+		return 0
+	}
+	return rlw
+}
+
+// Test if AND feeding into an ANDconst can be merged. Return the encoded RLWINM constant,
+// or 0 if they cannot be merged.
+fn mergePPC64RlwinmAnd(rlw i64, mask u32) i64 {
+	r, _, _, mask_rlw := decodePPC64RotateMask(rlw)
+
+	// Rotate the input mask, combine with the rlwnm mask, and test if it is still a valid rlwinm mask.
+	r_mask := bits.rotateLeft32(mask, int(r))
+
+	mask_out := (mask_rlw & u64(r_mask))
+
+	// Verify the result is still a valid bitmask of <= 32 bits.
+	if !isPPC64WordRotateMask(i64(mask_out)) {
+		return 0
+	}
+	return encodePPC64RotateMask(r, i64(mask_out), 32)
+}
+
+// Test if RLWINM feeding into SRDconst can be merged. Return the encoded RLIWNM constant,
+// or 0 if they cannot be merged.
+fn mergePPC64SldiRlwinm(sldi, rlw i64) i64 {
+	r_1, mb, me, mask_1 := decodePPC64RotateMask(rlw)
+	if mb > me || mb < sldi {
+		// Wrapping masks cannot be merged as the upper 32 bits are effectively undefined in this case.
+		// Likewise, if mb is less than the shift amount, it cannot be merged.
+		return 0
+	}
+	// combine the masks, and adjust for the final left shift.
+	mask_3 := mask_1 << sldi
+	r_3 := (r_1 + sldi) & 31 // This can wrap.
+
+	// Verify the result is still a valid bitmask of <= 32 bits.
+	if u64(u32(mask_3)) != mask_3 {
+		return 0
+	}
+	return encodePPC64RotateMask(r_3, i64(mask_3), 32)
+}
+
+// Compute the encoded RLWINM constant from combining (SLDconst [sld] (SRWconst [srw] x)),
+// or return 0 if they cannot be combined.
+fn mergePPC64SldiSrw(sld, srw i64) i64 {
+	if sld > srw || srw >= 32 {
+		return 0
+	}
+	mask_r := u32(0xFFFFFFFF) >> uint(srw)
+	mask_l := u32(0xFFFFFFFF) >> uint(sld)
+	mask := (mask_r & mask_l) << uint(sld)
+	return encodePPC64RotateMask((32-srw+sld)&31, i64(mask), 32)
+}
+
+// Convert a PPC64 opcode from the Op to OpCC form. This converts (op x y)
+// to (Select0 (opCC x y)) without having to explicitly fixup every user
+// of op.
+//
+// E.g consider the case:
+// a = (ADD x y)
+// b = (CMPconst [0] a)
+// c = (OR a z)
+//
+// A rule like (CMPconst [0] (ADD x y)) => (CMPconst [0] (Select0 (ADDCC x y)))
+// would produce:
+// a  = (ADD x y)
+// a' = (ADDCC x y)
+// a” = (Select0 a')
+// b  = (CMPconst [0] a”)
+// c  = (OR a z)
+//
+// which makes it impossible to rewrite the second user. Instead the result
+// of this conversion is:
+// a' = (ADDCC x y)
+// a  = (Select0 a')
+// b  = (CMPconst [0] a)
+// c  = (OR a z)
+//
+// Which makes it trivial to rewrite b using a lowering rule.
+fn convertPPC64OpToOpCC(op *Value) *Value {
+	ccOpMap := map<Op, Op>({
+		opPPC64ADD:      opPPC64ADDCC,
+		opPPC64ADDconst: opPPC64ADDCCconst,
+		opPPC64AND:      opPPC64ANDCC,
+		opPPC64ANDN:     opPPC64ANDNCC,
+		opPPC64ANDconst: opPPC64ANDCCconst,
+		opPPC64CNTLZD:   opPPC64CNTLZDCC,
+		opPPC64MULHDU:   opPPC64MULHDUCC,
+		opPPC64NEG:      opPPC64NEGCC,
+		opPPC64NOR:      opPPC64NORCC,
+		opPPC64OR:       opPPC64ORCC,
+		opPPC64RLDICL:   opPPC64RLDICLCC,
+		opPPC64SUB:      opPPC64SUBCC,
+		opPPC64XOR:      opPPC64XORCC,
+	})
+	b := op.block
+	opCC := b.newValue0I(op.pos, ccOpMap[op.op], types.newTuple(op.Type, types.typeFlags), op.auxInt)
+	opCC.addArgs(op.args...)
+	op.reset(opSelect0)
+	op.addArgs(opCC)
+	return op
+}
+
+// Try converting a RLDICL to ANDCC. If successful, return the mask otherwise 0.
+fn convertPPC64RldiclAndccconst(sauxint i64) i64 {
+	r, _, _, mask := decodePPC64RotateMask(sauxint)
+	if r != 0 || mask&0xFFFF != mask {
+		return 0
+	}
+	return i64(mask)
+}
+
+// Convenience function to rotate a 32 bit constant value by another constant.
+fn rotateLeft32(v, rotate i64) i64 {
+	return i64(bits.rotateLeft32(u32(v), int(rotate)))
+}
+
+fn rotateRight64(v, rotate i64) i64 {
+	return i64(bits.rotateLeft64(u64(v), int(-rotate)))
+}
+
+// encodes the lsb and width for arm(64) bitfield ops into the expected auxInt format.
+fn armBFAuxInt(lsb, width i64) Arm64BitField {
+	if lsb < 0 || lsb > 63 {
+		panic("ARM(64) bit field lsb constant out of range")
+	}
+	if width < 1 || lsb+width > 64 {
+		panic("ARM(64) bit field width constant out of range")
+	}
+	return Arm64BitField(width | lsb<<8)
+}
+
+// checks if mask >> rshift applied at lsb is a valid arm64 bitfield op mask.
+fn isARM64BFMask(lsb, mask, rshift i64) bool {
+	shiftedMask := i64(u64(mask) >> u64(rshift))
+	return shiftedMask != 0 && isPowerOfTwo(shiftedMask+1) && nto(shiftedMask)+lsb < 64
+}
+
+// returns the bitfield width of mask >> rshift for arm64 bitfield ops.
+fn arm64BFWidth(mask, rshift i64) i64 {
+	shiftedMask := i64(u64(mask) >> u64(rshift))
+	if shiftedMask == 0 {
+		panic("ARM64 BF mask is zero")
+	}
+	return nto(shiftedMask)
+}
+
+// encodes condition code and NZCV flags into result.
+fn arm64ConditionalParamsAuxInt(cond Op, nzcv u8) Arm64ConditionalParams {
+	if cond < opARM64Equal || cond > opARM64GreaterEqualU {
+		panic("Wrong conditional operation")
+	}
+	if nzcv&0x0f != nzcv {
+		panic("Wrong value of NZCV flag")
+	}
+	return Arm64ConditionalParams(cond, nzcv, 0, false)
+}
+
+// encodes condition code, NZCV flags and constant value into auxint.
+fn arm64ConditionalParamsAuxIntWithValue(cond Op, nzcv u8, value u8) Arm64ConditionalParams {
+	if value&0x1f != value {
+		panic("Wrong value of constant")
+	}
+	params := arm64ConditionalParamsAuxInt(cond, nzcv)
+	params.constValue_ = value
+	params.ind = true
+	return params
+}
+
+// registerizable reports whether t is a primitive type that fits in
+// a register. It assumes float64 values will always fit into registers
+// even if that isn't strictly true.
+fn registerizable(b *Block, typ *types.Type) bool {
+	if typ.isPtrShaped() || typ.isFloat() || typ.isBoolean() {
+		return true
+	}
+	if typ.isInteger() {
+		return typ.size() <= b.Func.config.regSize
+	}
+	return false
+}
+
+// needRaceCleanup reports whether this call to racefuncenter/exit isn't needed.
+fn needRaceCleanup(sym *AuxCall, v *Value) bool {
+	f := v.block.Func
+	if !f.config.race {
+		return false
+	}
+	if !isSameCall(sym, "runtime.racefuncenter") && !isSameCall(sym, "runtime.racefuncexit") {
+		return false
+	}
+	for _, b := range f.blocks {
+		for _, v := range b.values {
+			switch v.op {
+			case opStaticCall, opStaticLECall:
+				// Check for racefuncenter will encounter racefuncexit and vice versa.
+				// Allow calls to panic*
+				s := v.aux.(*AuxCall).Fn.string()
+				switch s {
+				case "runtime.racefuncenter", "runtime.racefuncexit",
+					"runtime.panicdivide", "runtime.panicwrap",
+					"runtime.panicshift":
+					continue
+				}
+				// If we encountered any call, we need to keep racefunc*,
+				// for accurate stacktraces.
+				return false
+			case opPanicBounds, opPanicExtend:
+				// Note: these are panic generators that are ok (like the static calls above).
+			case opClosureCall, opInterCall, opClosureLECall, opInterLECall:
+				// We must keep the race functions if there are any other call types.
+				return false
+			}
+		}
+	}
+	if isSameCall(sym, "runtime.racefuncenter") {
+		// TODO REGISTER ABI this needs to be cleaned up.
+		// If we're removing racefuncenter, remove its argument as well.
+		if v.args[0].op != opStore {
+			if v.op == opStaticLECall {
+				// there is no store, yet.
+				return true
+			}
+			return false
+		}
+		mem := v.args[0].args[2]
+		v.args[0].reset(opCopy)
+		v.args[0].addArg(mem)
+	}
+	return true
+}
+
+// symIsRO reports whether sym is a read-only global.
+fn symIsRO(sym Sym) bool {
+	lsym := sym.(*obj.LSym)
+	return lsym.Type == objabi.srodata && len(lsym.r) == 0
+}
+
+// symIsROZero reports whether sym is a read-only global whose data contains all zeros.
+fn symIsROZero(sym Sym) bool {
+	lsym := sym.(*obj.LSym)
+	if lsym.Type != objabi.srodata || len(lsym.r) != 0 {
+		return false
+	}
+	for _, b := range lsym.p {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// isFixedLoad returns true if the load can be resolved to fixed address or constant,
+// and can be rewritten by rewriteFixedLoad.
+fn isFixedLoad(v *Value, sym Sym, off i64) bool {
+	lsym := sym.(*obj.LSym)
+	if (v.Type.isPtrShaped() || v.Type.isUintptr()) && lsym.Type == objabi.srodata {
+		for _, r := range lsym.r {
+			if (r.Type == objabi.r_ADDR || r.Type == objabi.r_WEAKADDR) && i64(r.off) == off && r.add == 0 {
+				return true
+			}
+		}
+		return false
+	}
+
+	if ti := lsym.typeInfo(); ti != nil {
+		// Type symbols do not contain information about their fields, unlike the cases above.
+		// Hand-implement field accesses.
+		// TODO: can this be replaced with reflectdata.writeType and just use the code above?
+
+		t := ti.Type.(*types.Type)
+
+		for _, f := range rttype.Type.fields() {
+			if f.offset == off && copyCompatibleType(v.Type, f.Type) {
+				switch f.sym.name {
+				case "Size_", "PtrBytes", "Hash", "Kind_", "GCData":
+					return true
+				default:
+					// fmt.Println("unknown field", f.Sym.Name)
+					return false
+				}
+			}
+		}
+
+		if t.isPtr() && off == rttype.ptrType.offsetOf("Elem") {
+			return true
+		}
+
+		return false
+	}
+
+	return false
+}
+
+// rewriteFixedLoad rewrites a load to a fixed address or constant, if isFixedLoad returns true.
+fn rewriteFixedLoad(v *Value, sym Sym, sb *Value, off i64) *Value {
+	b := v.block
+	f := b.Func
+
+	lsym := sym.(*obj.LSym)
+	if (v.Type.isPtrShaped() || v.Type.isUintptr()) && lsym.Type == objabi.srodata {
+		for _, r := range lsym.r {
+			if (r.Type == objabi.r_ADDR || r.Type == objabi.r_WEAKADDR) && i64(r.off) == off && r.add == 0 {
+				if strings.hasPrefix(r.sym.name, "type:") {
+					// In case we're loading a type out of a dictionary, we need to record
+					// that the containing function might put that type in an interface.
+					// That information is currently recorded in relocations in the dictionary,
+					// but if we perform this load at compile time then the dictionary
+					// might be dead.
+					reflectdata.markTypeSymUsedInInterface(r.sym, f.fe.Func().linksym())
+				} else if strings.hasPrefix(r.sym.name, "go:itab") {
+					// Same, but if we're using an itab we need to record that the
+					// itab._type might be put in an interface.
+					reflectdata.markTypeSymUsedInInterface(r.sym, f.fe.Func().linksym())
+				}
+				v.reset(opAddr)
+				v.aux = symToAux(r.sym)
+				v.addArg(sb)
+				return v
+			}
+		}
+		base.fatalf("fixedLoad data not known for %s:%d", sym, off)
+	}
+
+	if ti := lsym.typeInfo(); ti != nil {
+		// Type symbols do not contain information about their fields, unlike the cases above.
+		// Hand-implement field accesses.
+		// TODO: can this be replaced with reflectdata.writeType and just use the code above?
+
+		t := ti.Type.(*types.Type)
+
+		ptrSizedOpConst := opConst64
+		if f.config.ptrSize == 4 {
+			ptrSizedOpConst = opConst32
+		}
+
+		for _, f := range rttype.Type.fields() {
+			if f.offset == off && copyCompatibleType(v.Type, f.Type) {
+				switch f.sym.name {
+				case "Size_":
+					v.reset(ptrSizedOpConst)
+					v.auxInt = t.size()
+					return v
+				case "PtrBytes":
+					v.reset(ptrSizedOpConst)
+					v.auxInt = types.ptrDataSize(t)
+					return v
+				case "Hash":
+					v.reset(opConst32)
+					v.auxInt = i64(i32(types.typeHash(t)))
+					return v
+				case "Kind_":
+					v.reset(opConst8)
+					v.auxInt = i64(i8(reflectdata.abiKindOfType(t)))
+					return v
+				case "GCData":
+					gcdata, _ := reflectdata.gcSym(t, true)
+					v.reset(opAddr)
+					v.aux = symToAux(gcdata)
+					v.addArg(sb)
+					return v
+				default:
+					base.fatalf("unknown field %s for fixedLoad of %s at offset %d", f.sym.name, lsym.name, off)
+				}
+			}
+		}
+
+		if t.isPtr() && off == rttype.ptrType.offsetOf("Elem") {
+			elemSym := reflectdata.typeLinksym(t.elem())
+			reflectdata.markTypeSymUsedInInterface(elemSym, f.fe.Func().linksym())
+			v.reset(opAddr)
+			v.aux = symToAux(elemSym)
+			v.addArg(sb)
+			return v
+		}
+
+		base.fatalf("fixedLoad data not known for %s:%d", sym, off)
+	}
+
+	base.fatalf("fixedLoad data not known for %s:%d", sym, off)
+	return nil
+}
+
+// read8 reads one byte from the read-only global sym at offset off.
+fn read8(sym Sym, off i64) u8 {
+	lsym := sym.(*obj.LSym)
+	if off >= i64(len(lsym.p)) || off < 0 {
+		// Invalid index into the global sym.
+		// This can happen in dead code, so we don't want to panic.
+		// Just return any value, it will eventually get ignored.
+		// See issue 29215.
+		return 0
+	}
+	return lsym.p[off]
+}
+
+// read16 reads two bytes from the read-only global sym at offset off.
+fn read16(sym Sym, off i64, byteorder binary.ByteOrder) u16 {
+	lsym := sym.(*obj.LSym)
+	// lsym.P is written lazily.
+	// Bytes requested after the end of lsym.P are 0.
+	var src []byte
+	if 0 <= off && off < i64(len(lsym.p)) {
+		src = lsym.p[off:]
+	}
+	buf := make([]byte, 2)
+	copy(buf, src)
+	return byteorder.uint16(buf)
+}
+
+// read32 reads four bytes from the read-only global sym at offset off.
+fn read32(sym Sym, off i64, byteorder binary.ByteOrder) u32 {
+	lsym := sym.(*obj.LSym)
+	var src []byte
+	if 0 <= off && off < i64(len(lsym.p)) {
+		src = lsym.p[off:]
+	}
+	buf := make([]byte, 4)
+	copy(buf, src)
+	return byteorder.uint32(buf)
+}
+
+// read64 reads eight bytes from the read-only global sym at offset off.
+fn read64(sym Sym, off i64, byteorder binary.ByteOrder) u64 {
+	lsym := sym.(*obj.LSym)
+	var src []byte
+	if 0 <= off && off < i64(len(lsym.p)) {
+		src = lsym.p[off:]
+	}
+	buf := make([]byte, 8)
+	copy(buf, src)
+	return byteorder.uint64(buf)
+}
+
+// sequentialAddresses reports true if it can prove that x + n == y
+fn sequentialAddresses(x, y *Value, n i64) bool {
+	if x == y && n == 0 {
+		return true
+	}
+	if x.op == op386ADDL && y.op == op386LEAL1 && y.auxInt == n && y.aux == nil &&
+		(x.args[0] == y.args[0] && x.args[1] == y.args[1] ||
+			x.args[0] == y.args[1] && x.args[1] == y.args[0]) {
+		return true
+	}
+	if x.op == op386LEAL1 && y.op == op386LEAL1 && y.auxInt == x.auxInt+n && x.aux == y.aux &&
+		(x.args[0] == y.args[0] && x.args[1] == y.args[1] ||
+			x.args[0] == y.args[1] && x.args[1] == y.args[0]) {
+		return true
+	}
+	if x.op == opAMD64ADDQ && y.op == opAMD64LEAQ1 && y.auxInt == n && y.aux == nil &&
+		(x.args[0] == y.args[0] && x.args[1] == y.args[1] ||
+			x.args[0] == y.args[1] && x.args[1] == y.args[0]) {
+		return true
+	}
+	if x.op == opAMD64LEAQ1 && y.op == opAMD64LEAQ1 && y.auxInt == x.auxInt+n && x.aux == y.aux &&
+		(x.args[0] == y.args[0] && x.args[1] == y.args[1] ||
+			x.args[0] == y.args[1] && x.args[1] == y.args[0]) {
+		return true
+	}
+	return false
+}
+
+// flagConstant represents the result of a compile-time comparison.
+// The sense of these flags does not necessarily represent the hardware's notion
+// of a flags register - these are just a compile-time construct.
+// We happen to match the semantics to those of arm/arm64.
+// Note that these semantics differ from x86: the carry flag has the opposite
+// sense on a subtraction!
+//
+//	On amd64, C=1 represents a borrow, e.g. SBB on amd64 does x - y - C.
+//	On arm64, C=0 represents a borrow, e.g. SBC on arm64 does x - y - ^C.
+//	 (because it does x + ^y + C).
+//
+// See https://en.wikipedia.org/wiki/Carry_flag#Vs._borrow_flag
+type FlagConstant u8 {
+	// N reports whether the result of an operation is negative (high bit set).
+	pub fn n() bool {
+		return self&1 != 0
+	}
+
+	// Z reports whether the result of an operation is 0.
+	pub fn z() bool {
+		return self&2 != 0
+	}
+
+	// C reports whether an unsigned add overflowed (carry), or an
+	// unsigned subtract did not underflow (borrow).
+	pub fn c() bool {
+		return self&4 != 0
+	}
+
+	// V reports whether a signed operation overflowed or underflowed.
+	pub fn v() bool {
+		return self&8 != 0
+	}
+
+	fn eq() bool {
+		return self.z()
+	}
+
+	fn ne() bool {
+		return !self.z()
+	}
+
+	fn lt() bool {
+		return self.n() != self.v()
+	}
+
+	fn le() bool {
+		return self.z() || self.lt()
+	}
+
+	fn gt() bool {
+		return !self.z() && self.ge()
+	}
+
+	fn ge() bool {
+		return self.n() == self.v()
+	}
+
+	fn ult() bool {
+		return !self.c()
+	}
+
+	fn ule() bool {
+		return self.z() || self.ult()
+	}
+
+	fn ugt() bool {
+		return !self.z() && self.uge()
+	}
+
+	fn uge() bool {
+		return self.c()
+	}
+
+	fn ltNoov() bool {
+		return self.lt() && !self.v()
+	}
+
+	fn leNoov() bool {
+		return self.le() && !self.v()
+	}
+
+	fn gtNoov() bool {
+		return self.gt() && !self.v()
+	}
+
+	fn geNoov() bool {
+		return self.ge() && !self.v()
+	}
+
+	pub fn string() string {
+		return fmt.sprintf("N=%v,Z=%v,C=%v,V=%v", self.n(), self.z(), self.c(), self.v())
+	}
+}
+
+
+
+struct FlagConstantBuilder {
+	pub n bool
+	pub z bool
+	pub c bool
+	pub v bool
+
+	fn encode() FlagConstant {
+		var fc FlagConstant
+		if self.n {
+			fc |= 1
+		}
+		if self.z {
+			fc |= 2
+		}
+		if self.c {
+			fc |= 4
+		}
+		if self.v {
+			fc |= 8
+		}
+		return fc
+	}
+}
+
+// Note: addFlags(x,y) != subFlags(x,-y) in some situations:
+//  - the results of the C flag are different
+//  - the results of the V flag when y==minint are different
+
+// addFlags64 returns the flags that would be set from computing x+y.
+fn addFlags64(x, y i64) FlagConstant {
+	var fcb FlagConstantBuilder
+	fcb.z = x+y == 0
+	fcb.n = x+y < 0
+	fcb.c = u64(x+y) < u64(x)
+	fcb.v = x >= 0 && y >= 0 && x+y < 0 || x < 0 && y < 0 && x+y >= 0
+	return fcb.encode()
+}
+
+// subFlags64 returns the flags that would be set from computing x-y.
+fn subFlags64(x, y i64) FlagConstant {
+	var fcb FlagConstantBuilder
+	fcb.z = x-y == 0
+	fcb.n = x-y < 0
+	fcb.c = u64(y) <= u64(x) // This code follows the arm carry flag model.
+	fcb.v = x >= 0 && y < 0 && x-y < 0 || x < 0 && y >= 0 && x-y >= 0
+	return fcb.encode()
+}
+
+// addFlags32 returns the flags that would be set from computing x+y.
+fn addFlags32(x, y i32) FlagConstant {
+	var fcb FlagConstantBuilder
+	fcb.z = x+y == 0
+	fcb.n = x+y < 0
+	fcb.c = u32(x+y) < u32(x)
+	fcb.v = x >= 0 && y >= 0 && x+y < 0 || x < 0 && y < 0 && x+y >= 0
+	return fcb.encode()
+}
+
+// subFlags32 returns the flags that would be set from computing x-y.
+fn subFlags32(x, y i32) FlagConstant {
+	var fcb FlagConstantBuilder
+	fcb.z = x-y == 0
+	fcb.n = x-y < 0
+	fcb.c = u32(y) <= u32(x) // This code follows the arm carry flag model.
+	fcb.v = x >= 0 && y < 0 && x-y < 0 || x < 0 && y >= 0 && x-y >= 0
+	return fcb.encode()
+}
+
+// logicFlags64 returns flags set to the sign/zeroness of x.
+// C and V are set to false.
+fn logicFlags64(x i64) FlagConstant {
+	var fcb FlagConstantBuilder
+	fcb.z = x == 0
+	fcb.n = x < 0
+	return fcb.encode()
+}
+
+// logicFlags32 returns flags set to the sign/zeroness of x.
+// C and V are set to false.
+fn logicFlags32(x i32) FlagConstant {
+	var fcb FlagConstantBuilder
+	fcb.z = x == 0
+	fcb.n = x < 0
+	return fcb.encode()
+}
+
+fn makeJumpTableSym(b *Block) *obj.LSym {
+	s := base.ctxt.lookup(fmt.sprintf("%s.jump%d", b.Func.fe.Func().lSym.name, b.ID))
+	// The jump table symbol is accessed only from the function symbol.
+	s.attribute.set(obj.attrStatic, true)
+	return s
+}
+
+// canRotate reports whether the architecture supports
+// rotates of integer registers with the given number of bits.
+fn canRotate(c *Config, bits i64) bool {
+	if bits > c.ptrSize*8 {
+		// Don't rewrite to rotates bigger than the machine word.
+		return false
+	}
+	switch c.arch {
+	case "386", "amd64", "arm64", "loong64", "riscv64":
+		return true
+	case "arm", "s390x", "ppc64", "ppc64le", "wasm":
+		return bits >= 32
+	default:
+		return false
+	}
+}
+
+// isARM64bitcon reports whether a constant can be encoded into a logical instruction.
+fn isARM64bitcon(x u64) bool {
+	x_ := x
+	if x_ == 1<<64-1 || x_ == 0 {
+		return false
+	}
+	// determine the period and sign-extend a unit to 64 bits
+	switch {
+	case x_ != x_>>32|x_<<32:
+		// period is 64
+		// nothing to do
+	case x_ != x_>>16|x_<<48:
+		// period is 32
+		x_ = u64(i64(i32(x_)))
+	case x_ != x_>>8|x_<<56:
+		// period is 16
+		x_ = u64(i64(i16(x_)))
+	case x_ != x_>>4|x_<<60:
+		// period is 8
+		x_ = u64(i64(i8(x_)))
+	default:
+		// period is 4 or 2, always true
+		// 0001, 0010, 0100, 1000 -- 0001 rotate
+		// 0011, 0110, 1100, 1001 -- 0011 rotate
+		// 0111, 1011, 1101, 1110 -- 0111 rotate
+		// 0101, 1010             -- 01   rotate, repeat
+		return true
+	}
+	return sequenceOfOnes(x_) || sequenceOfOnes(^x_)
+}
+
+// sequenceOfOnes tests whether a constant is a sequence of ones in binary, with leading and trailing zeros.
+fn sequenceOfOnes(x u64) bool {
+	y := x & -x // lowest set bit of x. x is good iff x+y is a power of 2
+	y += x
+	return (y-1)&y == 0
+}
+
+// isARM64addcon reports whether x can be encoded as the immediate value in an ADD or SUB instruction.
+fn isARM64addcon(v i64) bool {
+	v_ := v
+	/* uimm12 or uimm24? */
+	if v_ < 0 {
+		return false
+	}
+	if (v_ & 0xFFF) == 0 {
+		v_ >>= 12
+	}
+	return v_ <= 0xFFF
+}
+
+// setPos sets the position of v to pos, then returns true.
+// Useful for setting the result of a rewrite's position to
+// something other than the default.
+fn setPos(v *Value, pos src.XPos) bool {
+	v.pos = pos
+	return true
+}
+
+// isNonNegative reports whether v is known to be greater or equal to zero.
+// Note that this is pretty simplistic. The prove pass generates more detailed
+// nonnegative information about values.
+fn isNonNegative(v *Value) bool {
+	if !v.Type.isInteger() {
+		v.fatalf("isNonNegative bad type: %v", v.Type)
+	}
+	// TODO: return true if !v.Type.IsSigned()
+	// SSA isn't type-safe enough to do that now (issue 37753).
+	// The checks below depend only on the pattern of bits.
+
+	switch v.op {
+	case opConst64:
+		return v.auxInt >= 0
+
+	case opConst32:
+		return i32(v.auxInt) >= 0
+
+	case opConst16:
+		return i16(v.auxInt) >= 0
+
+	case opConst8:
+		return i8(v.auxInt) >= 0
+
+	case opStringLen, opSliceLen, opSliceCap,
+		opZeroExt8to64, opZeroExt16to64, opZeroExt32to64,
+		opZeroExt8to32, opZeroExt16to32, opZeroExt8to16,
+		opCtz64, opCtz32, opCtz16, opCtz8,
+		opCtz64NonZero, opCtz32NonZero, opCtz16NonZero, opCtz8NonZero,
+		opBitLen64, opBitLen32, opBitLen16, opBitLen8:
+		return true
+
+	case opRsh64Ux64, opRsh32Ux64:
+		by := v.args[1]
+		return by.op == opConst64 && by.auxInt > 0
+
+	case opRsh64x64, opRsh32x64, opRsh8x64, opRsh16x64, opRsh32x32, opRsh64x32,
+		opSignExt32to64, opSignExt16to64, opSignExt8to64, opSignExt16to32, opSignExt8to32:
+		return isNonNegative(v.args[0])
+
+	case opAnd64, opAnd32, opAnd16, opAnd8:
+		return isNonNegative(v.args[0]) || isNonNegative(v.args[1])
+
+	case opMod64, opMod32, opMod16, opMod8,
+		opDiv64, opDiv32, opDiv16, opDiv8,
+		opOr64, opOr32, opOr16, opOr8,
+		opXor64, opXor32, opXor16, opXor8:
+		return isNonNegative(v.args[0]) && isNonNegative(v.args[1])
+
+		// We could handle OpPhi here, but the improvements from doing
+		// so are very minor, and it is neither simple nor cheap.
+	}
+	return false
+}
+
+fn rewriteStructLoad(v *Value) *Value {
+	b := v.block
+	ptr := v.args[0]
+	mem := v.args[1]
+
+	t := v.Type
+	args := make([]*Value, t.numFields())
+	for i := range args {
+		ft := t.fieldType(i)
+		addr := b.newValue1I(v.pos, opOffPtr, ft.ptrTo(), t.fieldOff(i), ptr)
+		args[i] = b.newValue2(v.pos, opLoad, ft, addr, mem)
+	}
+
+	v.reset(opStructMake)
+	v.addArgs(args...)
+	return v
+}
+
+fn rewriteStructStore(v *Value) *Value {
+	b := v.block
+	dst := v.args[0]
+	x := v.args[1]
+	if x.op != opStructMake {
+		base.fatalf("invalid struct store: %v", x)
+	}
+	mem := v.args[2]
+
+	t := x.Type
+	for i, arg := range x.args {
+		ft := t.fieldType(i)
+
+		addr := b.newValue1I(v.pos, opOffPtr, ft.ptrTo(), t.fieldOff(i), dst)
+		mem = b.newValue3A(v.pos, opStore, types.typeMem, typeToAux(ft), addr, arg, mem)
+	}
+
+	return mem
+}
+
+// isDirectAndComparableType reports whether v represents a type
+// (a *runtime._type) whose value is stored directly in an
+// interface (i.e., is pointer or pointer-like) and is comparable.
+fn isDirectAndComparableType(v *Value) bool {
+	return isDirectAndComparableType1(v)
+}
+
+// v is a type
+fn isDirectAndComparableType1(v *Value) bool {
+	switch v.op {
+	case opITab:
+		return isDirectAndComparableType2(v.args[0])
+	case opAddr:
+		lsym := v.aux.(*obj.LSym)
+		if ti := lsym.typeInfo(); ti != nil {
+			t := ti.Type.(*types.Type)
+			return types.isDirectIface(t) && types.isComparable(t)
+		}
+	}
+	return false
+}
+
+// v is an empty interface
+fn isDirectAndComparableType2(v *Value) bool {
+	switch v.op {
+	case opIMake:
+		return isDirectAndComparableType1(v.args[0])
+	}
+	return false
+}
+
+// isDirectAndComparableIface reports whether v represents an itab
+// (a *runtime._itab) for a type whose value is stored directly
+// in an interface (i.e., is pointer or pointer-like) and is comparable.
+fn isDirectAndComparableIface(v *Value) bool {
+	return isDirectAndComparableIface1(v, 9)
+}
+
+// v is an itab
+fn isDirectAndComparableIface1(v *Value, depth int) bool {
+	if depth == 0 {
+		return false
+	}
+	switch v.op {
+	case opITab:
+		return isDirectAndComparableIface2(v.args[0], depth-1)
+	case opAddr:
+		lsym := v.aux.(*obj.LSym)
+		if ii := lsym.itabInfo(); ii != nil {
+			t := ii.Type.(*types.Type)
+			return types.isDirectIface(t) && types.isComparable(t)
+		}
+	case opConstNil:
+		// We can treat this as direct, because if the itab is
+		// nil, the data field must be nil also.
+		return true
+	}
+	return false
+}
+
+// v is an interface
+fn isDirectAndComparableIface2(v *Value, depth int) bool {
+	if depth == 0 {
+		return false
+	}
+	switch v.op {
+	case opIMake:
+		return isDirectAndComparableIface1(v.args[0], depth-1)
+	case opPhi:
+		for _, a := range v.args {
+			if !isDirectAndComparableIface2(a, depth-1) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+fn bitsAdd64(x, y, carry i64) (r struct{ sum, carry i64 }) {
+	s, c := bits.add64(u64(x), u64(y), u64(carry))
+	r.sum, r.carry = i64(s), i64(c)
+	return
+}
+
+fn bitsMulU64(x, y i64) (r struct{ hi, lo i64 }) {
+	hi, lo := bits.mul64(u64(x), u64(y))
+	r.hi, r.lo = i64(hi), i64(lo)
+	return
+}
+fn bitsMulU32(x, y i32) (r struct{ hi, lo i32 }) {
+	hi, lo := bits.mul32(u32(x), u32(y))
+	r.hi, r.lo = i32(hi), i32(lo)
+	return
+}
+
+// flagify rewrites v which is (X ...) to (Select0 (Xflags ...)).
+fn flagify(v *Value) bool {
+	var flagVersion Op
+	switch v.op {
+	case opAMD64ADDQconst:
+		flagVersion = opAMD64ADDQconstflags
+	case opAMD64ADDLconst:
+		flagVersion = opAMD64ADDLconstflags
+	default:
+		base.fatalf("can't flagify op %s", v.op)
+	}
+	inner := v.copyInto(v.block)
+	inner.op = flagVersion
+	inner.Type = types.newTuple(v.Type, types.typeFlags)
+	v.reset(opSelect0)
+	v.addArg(inner)
+	return true
+}
+
+// PanicBoundsC contains a constant for a bounds failure.
+pub struct PanicBoundsC {
+	pub c i64
+
+	pub fn canBeAnSSAAux() {
+	}
+}
+
+// PanicBoundsCC contains 2 constants for a bounds failure.
+pub struct PanicBoundsCC {
+	pub cx i64
+	pub cy i64
+
+	pub fn canBeAnSSAAux() {
+	}
+}
+
+
+fn auxToPanicBoundsC(i Aux) PanicBoundsC {
+	return i.(PanicBoundsC)
+}
+fn auxToPanicBoundsCC(i Aux) PanicBoundsCC {
+	return i.(PanicBoundsCC)
+}
+fn panicBoundsCToAux(p PanicBoundsC) Aux {
+	return p
+}
+fn panicBoundsCCToAux(p PanicBoundsCC) Aux {
+	return p
+}
+
+fn isDictArgSym(sym Sym) bool {
+	return sym.(*ir.Name).sym().name == typecheck.localDictName
+}
+
+// When v is (IMake typ (StructMake ...)), convert to
+// (IMake typ arg) where arg is the pointer-y argument to
+// the StructMake (there must be exactly one).
+fn imakeOfStructMake(v *Value) *Value {
+	var arg *Value
+	for _, a := range v.args[1].args {
+		if a.Type.size() > 0 {
+			arg = a
+			break
+		}
+	}
+	return v.block.newValue2(v.pos, opIMake, v.Type, v.args[0], arg)
+}
+
+// bool2int converts bool to int: true to 1, false to 0
+fn bool2int(x bool) int {
+	var b int
+	if x {
+		b = 1
+	}
+	return b
+}
+
+// rewriteCondSelectIntoMath reports whether x OP (y * constant) should be used instead of a CondSelect.
+// x arbitrary, y in [0,1]
+fn rewriteCondSelectIntoMath(config *Config, op Op, constant i64) bool {
+	switch config.arch {
+	case "amd64":
+		if constant == 1 {
+			return true
+		}
+		switch op {
+		case opAdd64, opAdd32, opAdd16, opAdd8:
+			switch constant {
+			case 2, 4, 8:
+				// Implemented with LEA a + b * displacement form
+				return true
+			}
+		}
+	case "arm64":
+		switch op {
+		case opAdd64, opAdd32, opAdd16, opAdd8:
+			if constant == 1 {
+				return false // better done as CSINC
+			}
+			{
+				return isPowerOfTwo(u64(constant))
+			}
+		case opSub64, opSub32, opSub16, opSub8,
+			opAnd64, opAnd32, opAnd16, opAnd8,
+			opOr64, opOr32, opOr16, opOr8,
+			opXor64, opXor32, opXor16, opXor8:
+			// Implemented using an inline LSL
+			return isPowerOfTwo(u64(constant))
+		default:
+			if constant == 1 {
+				return true
+			}
+		}
+	default:
+		// TODO: fine tune for other architectures.
+		return constant == 1
+	}
+	return false
+}
+
+fn addToSub(op Op) Op {
+	switch op {
+	case opAdd64:
+		return opSub64
+	case opAdd32:
+		return opSub32
+	case opAdd16:
+		return opSub16
+	case opAdd8:
+		return opSub8
+	default:
+		panic(fmt.sprintf("unexpected op %v", op))
+	}
+}
+
+fn modularMultiplicativeInverse(x u64) (y u64) {
+	if x%2 != 1 {
+		panic("even numbers in a power-of-two modulus do not have a multiplicative inverse")
+	}
+	// we start with 3 bits of precision because each odd number is its own multiplicative inverse mod 8
+	y = x // 3 bits
+
+	// now use the Newton-Raphson method to double the number of correct bits in each iteration.
+	y *= 2 - x*y // 6 bits
+	y *= 2 - x*y // 12 bits
+	y *= 2 - x*y // 24 bits
+	y *= 2 - x*y // 48 bits
+	y *= 2 - x*y // 96 bits; good enough
+	return
+}

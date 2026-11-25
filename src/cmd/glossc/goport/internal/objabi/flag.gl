@@ -1,0 +1,470 @@
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package objabi
+
+import "gloss/sys"
+
+import (
+	"flag"
+	"fmt"
+	"internal/bisect"
+	"internal/buildcfg"
+	"io"
+	"log"
+	"os"
+	"reflect"
+	"sort"
+	"strings"
+)
+
+pub fn flagcount(name, usage string, val *int) {
+	flag.Var((*Count)(val), name, usage)
+}
+
+pub fn flagfn1(name, usage string, f fn(string)) {
+	flag.Var(Fn1(f), name, usage)
+}
+
+pub fn flagprint(w io.Writer) {
+	flag.commandLine.setOutput(w)
+	flag.printDefaults()
+}
+
+pub fn flagparse(usage fn()) {
+	flag.usage = usage
+	os.args = expandArgs(os.args)
+	flag.parse()
+}
+
+// expandArgs expands "response files" arguments in the provided slice.
+//
+// A "response file" argument starts with '@' and the rest of that
+// argument is a filename with arguments. Arguments are separated by
+// whitespace, and can use single quotes (literal) or double quotes
+// (with escape sequences). Each argument in the named files can also
+// contain response file arguments. See Issue 77177.
+//
+// The returned slice 'out' aliases 'in' if the input did not contain
+// any response file arguments.
+//
+// TODO: handle relative paths of recursive expansions in different directories?
+// Is there a spec for this? Are relative paths allowed?
+fn expandArgs(in []string) (out []string) {
+	// out is nil until we see a "@" argument.
+	for i, s := range in {
+		if strings.hasPrefix(s, "@") {
+			if out == nil {
+				out = make([]string, 0, len(in)*2)
+				out = append(out, in[:i]...)
+			}
+			slurp, err := os.readFile(s[1:]).get()
+			if err != nil {
+				log.fatal(err)
+			}
+			args := parseArgs(slurp)
+			out = append(out, expandArgs(args)...)
+		} else if out != nil {
+			out = append(out, s)
+		}
+	}
+	if out == nil {
+		return in
+	}
+	return
+}
+
+// ParseArgs parses response file content into arguments using GCC-compatible rules.
+// Arguments are separated by whitespace. Single quotes preserve content literally.
+// Double quotes allow escape sequences: \\, \", \$, \`, and backslash-newline
+// for line continuation (both LF and CRLF). Outside quotes, backslash escapes the
+// next character, backslash-newline is line continuation (both LF and CRLF).
+// We aim to follow GCC's buildargv implementation.
+// Source code: https://github.com/gcc-mirror/gcc/blob/releases/gcc-15.2.0/libiberty/argv.c#L167
+// Known deviations from GCC:
+// - CRLF is treated as line continuation to be Windows-friendly; GCC only recognizes LF.
+// - Obsolete \f and \v are not treated as whitespaces
+// This function is public to test with cmd/go/internal/work.encodeArg
+pub fn parseArgs(s []byte) []string {
+	var args []string
+	var arg strings.Builder
+	hasArg := false // tracks if we've started an argument (for empty quotes)
+	inSingleQuote := false
+	inDoubleQuote := false
+	i := 0
+
+	for i < len(s) {
+		c := s[i]
+
+		if inSingleQuote {
+			if c == '\'' {
+				inSingleQuote = false
+			} else {
+				arg.writeByte(c) // No escape processing in single quotes
+			}
+			i++
+			continue
+		}
+
+		if inDoubleQuote {
+			if c == '\\' && i+1 < len(s) {
+				next := s[i+1]
+				switch next {
+				case '\\':
+					arg.writeByte('\\')
+					i += 2
+				case '"':
+					arg.writeByte('"')
+					i += 2
+				case '$':
+					arg.writeByte('$')
+					i += 2
+				case '`':
+					arg.writeByte('`')
+					i += 2
+				case '\n':
+					// Line continuation - skip backslash and newline
+					i += 2
+				case '\r':
+					// Line continuation for CRLF - skip backslash, CR, and LF
+					if i+2 < len(s) && s[i+2] == '\n' {
+						i += 3
+					} else {
+						arg.writeByte(c)
+						i++
+					}
+				default:
+					// Unknown escape - keep backslash and char
+					arg.writeByte(c)
+					i++
+				}
+			} else if c == '"' {
+				inDoubleQuote = false
+				i++
+			} else {
+				arg.writeByte(c)
+				i++
+			}
+			continue
+		}
+
+		// Normal mode (outside quotes)
+		switch c {
+		case ' ', '\t', '\n', '\r':
+			if arg.len() > 0 || hasArg {
+				args = append(args, arg.string())
+				arg.reset()
+				hasArg = false
+			}
+		case '\'':
+			inSingleQuote = true
+			hasArg = true // Empty quotes still produce an arg
+		case '"':
+			inDoubleQuote = true
+			hasArg = true // Empty quotes still produce an arg
+		case '\\':
+			// Backslash escapes the next character outside quotes.
+			// Backslash-newline is line continuation (handles both LF and CRLF).
+			if i+1 < len(s) {
+				next := s[i+1]
+				if next == '\n' {
+					i += 2
+					continue
+				}
+				if next == '\r' && i+2 < len(s) && s[i+2] == '\n' {
+					i += 3
+					continue
+				}
+				// Backslash escapes the next character
+				arg.writeByte(next)
+				hasArg = true
+				i += 2
+				continue
+			}
+			// Trailing backslash at end of input — consumed and discarded
+			i++
+			continue
+		default:
+			arg.writeByte(c)
+		}
+		i++
+	}
+
+	// Don't forget the last argument
+	if arg.len() > 0 || hasArg {
+		args = append(args, arg.string())
+	}
+
+	return args
+}
+
+pub fn addVersionFlag() {
+	flag.Var(VersionFlag(), "V", "print version and exit")
+}
+
+var buildID string // filled in by linker
+
+struct VersionFlag {
+	pub fn isBoolFlag() bool { return true }
+
+	pub fn get() any         { return nil }
+
+	pub fn string() string   { return "" }
+
+	pub fn set(s string) error {
+		name := os.args[0]
+		name = name[stringsLastIndex(name, `/`)+1:]
+		name = name[stringsLastIndex(name, `\`)+1:]
+		name = strings.trimSuffix(name, ".exe")
+
+		p := ""
+
+		// If the enabled experiments differ from the baseline,
+		// include that difference.
+		if goexperiment := buildcfg.experiment.string(); goexperiment != "" {
+			p = " X:" + goexperiment
+		}
+
+		// The go command invokes -V=full to get a unique identifier
+		// for this tool. It is assumed that the release version is sufficient
+		// for releases, but during development we include the full
+		// build ID of the binary, so that if the compiler is changed and
+		// rebuilt, we notice and rebuild all packages.
+		if s == "full" {
+			if strings.contains(buildcfg.version, "devel") {
+				p += " buildID=" + buildID
+			}
+		}
+
+		fmt.printf("%s version %s%s\n", name, buildcfg.version, p)
+		os.exit(0)
+		return nil
+	}
+}
+
+
+// count is a flag.Value that is like a flag.Bool and a flag.Int.
+// If used as -name, it increments the count, but -name=x sets the count.
+// Used for verbose flag -v.
+type Count int {
+	pub mut fn string() string {
+		return fmt.sprint(int(sys.deref(self)))
+	}
+
+	pub mut fn set(s string) error {
+		switch s {
+		case "true":
+			sys.store(self, sys.deref(self) + 1)
+		case "false":
+			sys.store(self, 0)
+		default:
+			n, err := strconvAtoi(s)
+			if err != nil {
+				return fmt.errorf("invalid count %q", s)
+			}
+			sys.store(self, Count(n))
+		}
+		return nil
+	}
+
+	pub mut fn get() any {
+		return int(sys.deref(self))
+	}
+
+	pub mut fn isBoolFlag() bool {
+		return true
+	}
+
+	pub mut fn isCountFlag() bool {
+		return true
+	}
+}
+
+type Fn1 fn(string) {
+	pub fn set(s string) error {
+		self(s)
+		return nil
+	}
+
+	pub fn string() string { return "" }
+}
+
+struct DebugField {
+	name         string
+	help         string
+	concurrentOk bool // true if this field/flag is compatible with concurrent compilation
+	val          any  // *int or *string
+}
+
+pub struct DebugFlag {
+	tab          map<string, DebugField>
+	concurrentOk *bool    // this is non-nil only for compiler's DebugFlags, but only compiler has concurrent:ok fields
+	debugSSA     DebugSSA // this is non-nil only for compiler's DebugFlags.
+
+	pub mut fn set(debugstr string) error {
+		if debugstr == "" {
+			return nil
+		}
+		for name := range strings.splitSeq(debugstr, ",") {
+			if name == "" {
+				continue
+			}
+			// display help about the debug option itself and quit
+			if name == "help" {
+				fmt.print(debugHelpHeader)
+				maxLen, names := 0, []string([])
+				if self.debugSSA != nil {
+					maxLen = len("ssa/help")
+				}
+				for name := range self.tab {
+					if len(name) > maxLen {
+						maxLen = len(name)
+					}
+					names = append(names, name)
+				}
+				sort.strings(names)
+				// Indent multi-line help messages.
+				nl := fmt.sprintf("\n\t%-*s\t", maxLen, "")
+				for _, name := range names {
+					help := self.tab[name].help
+					fmt.printf("\t%-*s\t%s\n", maxLen, name, strings.replaceAll(help, "\n", nl))
+				}
+				if self.debugSSA != nil {
+					// ssa options have their own help
+					fmt.printf("\t%-*s\t%s\n", maxLen, "ssa/help", "print help about SSA debugging")
+				}
+				os.exit(0)
+			}
+
+			val, valstring, haveInt := 1, "", true
+			if i := stringsIndexAny(name, "=:"); i >= 0 {
+				var err error
+				name, valstring = name[:i], name[i+1:]
+				val, err = strconvAtoi(valstring)
+				if err != nil {
+					val, haveInt = 1, false
+				}
+			}
+
+			if t, ok := self.tab[name]; ok {
+				switch vp := t.val; typeof(vp) {
+				case nil:
+					// Ignore
+				case *string:
+					*vp = valstring
+				case *int:
+					if !haveInt {
+						log.fatalf("invalid debug value %v", name)
+					}
+					*vp = val
+				case **bisect.Matcher:
+					var err error
+					var deref0_ *bisect.Matcher
+		deref0_, err = bisect.new(valstring)
+		*vp = deref0_
+					if err != nil {
+						log.fatalf("debug flag %v: %v", name, err)
+					}
+				default:
+					panic("bad debugtab type")
+				}
+				// assembler DebugFlags don't have a ConcurrentOk field to reset, so check against that.
+				if !t.concurrentOk && self.concurrentOk != nil {
+					*self.concurrentOk = false
+				}
+			} else if self.debugSSA != nil && strings.hasPrefix(name, "ssa/") {
+				// expect form ssa/phase/flag
+				// e.g. -d=ssa/generic_cse/time
+				// _ in phase name also matches space
+				phase := name[4:]
+				flag := "debug" // default flag is debug
+				if i := stringsIndex(phase, "/"); i >= 0 {
+					flag = phase[i+1:]
+					phase = phase[:i]
+				}
+				err := self.debugSSA(phase, flag, val, valstring)
+				if err != "" {
+					log.fatal(err)
+				}
+				// Setting this false for -d=ssa/... preserves old behavior
+				// of turning off concurrency for any debug flags.
+				// It's not known for sure if this is necessary, but it is safe.
+				*self.concurrentOk = false
+
+			} else {
+				return fmt.errorf("unknown debug key %s\n", name)
+			}
+		}
+
+		return nil
+	}
+
+	pub mut fn string() string {
+		return ""
+	}
+}
+
+// A DebugSSA function is called to set a -d ssa/... option.
+// If nil, those options are reported as invalid options.
+// If DebugSSA returns a non-empty string, that text is reported as a compiler error.
+// If phase is "help", it should print usage information and terminate the process.
+pub type DebugSSA fn(phase, flag string, val int, valString string) string
+
+// NewDebugFlag constructs a DebugFlag for the fields of debug, which
+// must be a pointer to a struct.
+//
+// Each field of *debug is a different value, named for the lower-case of the field name.
+// Each field must be an int or string and must have a `help` struct tag.
+// There may be an "Any bool" field, which will be set if any debug flags are set.
+//
+// The returned flag takes a comma-separated list of settings.
+// Each setting is name=value; for ints, name is short for name=1.
+//
+// If debugSSA is non-nil, any debug flags of the form ssa/... will be
+// passed to debugSSA for processing.
+pub fn newDebugFlag(debug any, debugSSA DebugSSA) *DebugFlag {
+	flag := &DebugFlag(
+		tab:      make(map<string, DebugField>),
+		debugSSA: debugSSA,
+	)
+
+	v := reflect.valueOf(debug).elem()
+	t := v.Type()
+	for i := 0; i < t.numField(); i++ {
+		f := t.field(i)
+		ptr := v.field(i).addr().Interface()
+		if f.name == "ConcurrentOk" {
+			switch typeof(ptr) {
+			default:
+				panic("debug.ConcurrentOk must have type bool")
+			case *bool:
+				flag.concurrentOk = ptr
+			}
+			continue
+		}
+		name := strings.toLower(f.name)
+		help := f.tag.get("help")
+		if help == "" {
+			panic(fmt.sprintf("debug.%s is missing help text", f.name))
+		}
+		concurrent := f.tag.get("concurrent")
+
+		switch typeof(ptr) {
+		default:
+			panic(fmt.sprintf("debug.%s has invalid type %v (must be int, string, or *bisect.Matcher)", f.name, f.Type))
+		case *int, *string, **bisect.Matcher:
+			// ok
+		}
+		flag.tab[name] = DebugField(name, help, concurrent == "ok", ptr)
+	}
+
+	return flag
+}
+
+const debugHelpHeader = `usage: -d arg[,arg]* and arg is <key>[=<value>]
+
+<key> is one of:
+
+`
+

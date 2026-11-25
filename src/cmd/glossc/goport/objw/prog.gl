@@ -1,0 +1,211 @@
+// Derived from Inferno utils/6c/txt.c
+// https://bitbucket.org/inferno-os/inferno-os/src/master/utils/6c/txt.c
+//
+//	Copyright © 1994-1999 Lucent Technologies Inc.  All rights reserved.
+//	Portions Copyright © 1995-1997 C H Forsyth (forsyth@terzarima.net)
+//	Portions Copyright © 1997-1999 Vita Nuova Limited
+//	Portions Copyright © 2000-2007 Vita Nuova Holdings Limited (www.vitanuova.com)
+//	Portions Copyright © 2004,2006 Bruce Ellis
+//	Portions Copyright © 2005-2007 C H Forsyth (forsyth@terzarima.net)
+//	Revisions Copyright © 2000-2007 Lucent Technologies Inc. and others
+//	Portions Copyright © 2009 The Go Authors. All rights reserved.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+package objw
+
+import (
+	"cmd/glossc/goport/base"
+	"cmd/glossc/goport/ir"
+	"cmd/glossc/goport/internal/obj"
+	"cmd/glossc/goport/internal/src"
+	"internal/abi"
+)
+
+var sharedProgArray = &[10000]obj.Prog([]) // *T instead of T to work around issue 19839
+
+// NewProgs returns a new Progs for fn.
+// worker indicates which of the backend workers will use the Progs.
+pub fn newProgs(fn_ *ir.Func, worker int) *Progs {
+	pp := &Progs()
+	if base.ctxt.canReuseProgs() {
+		sz := len(sharedProgArray) / base.flag.lowerC
+		pp.cache = sharedProgArray[sz*worker : sz*(worker+1)]
+	}
+	pp.curFunc = fn_
+
+	// prime the pump
+	pp.next = pp.newProg()
+	pp.clear(pp.next)
+
+	pp.pos = fn_.miniNode.pos()
+	pp.setText(fn_)
+	// PCDATA tables implicitly start with index -1.
+	pp.prevLive = -1
+	pp.nextLive = pp.prevLive
+	pp.nextUnsafe = pp.prevUnsafe
+	return pp
+}
+
+// Progs accumulates Progs for a function and converts them into machine code.
+pub struct Progs {
+	pub text       *obj.Prog  // ATEXT Prog for this function
+	pub next       *obj.Prog  // next Prog
+	pub PC         i64      // virtual PC; count of Progs
+	pub pos        src.XPos   // position to use for new Progs
+	pub curFunc    *ir.Func   // fn these Progs are for
+	pub cache      []obj.Prog // local progcache
+	pub cacheIndex int        // first free element of progcache
+
+	pub nextLive StackMapIndex // liveness index for the next Prog
+	pub prevLive StackMapIndex // last emitted liveness index
+
+	pub nextUnsafe bool // unsafe mark for the next Prog
+	pub prevUnsafe bool // last emitted unsafe mark
+
+	pub mut fn newProg() *obj.Prog {
+		var p *obj.Prog
+		if self.cacheIndex < len(self.cache) {
+			p = &self.cache[self.cacheIndex]
+			self.cacheIndex++
+		} else {
+			p = &obj.Prog()
+		}
+		p.ctxt = base.ctxt
+		return p
+	}
+
+	// Flush converts from pp to machine code.
+	pub mut fn flush() {
+		plist := &obj.Plist(firstpc: self.text, curfn: self.curFunc)
+		obj.flushplist(base.ctxt, plist, self.newProg)
+	}
+
+	// Free clears pp and any associated resources.
+	pub mut fn free() {
+		if base.ctxt.canReuseProgs() {
+			// Clear progs to enable GC and avoid abuse.
+			clear(self.cache[:self.cacheIndex])
+		}
+		// Clear pp to avoid abuse.
+		*self = Progs()
+	}
+
+	// Prog adds a Prog with instruction As to pp.
+	pub mut fn prog(as obj.As) *obj.Prog {
+		if self.nextLive != stackMapDontCare && self.nextLive != self.prevLive {
+			// Emit stack map index change.
+			idx := self.nextLive
+			self.prevLive = idx
+			p := self.prog(obj.apcdata)
+			p.from.setConst(abi.pcdata_StackMapIndex)
+			p.to.setConst(i64(idx))
+		}
+		if self.nextUnsafe != self.prevUnsafe {
+			// Emit unsafe-point marker.
+			self.prevUnsafe = self.nextUnsafe
+			p := self.prog(obj.apcdata)
+			p.from.setConst(abi.pcdata_UnsafePoint)
+			if self.nextUnsafe {
+				p.to.setConst(abi.unsafePointUnsafe)
+			} else {
+				p.to.setConst(abi.unsafePointSafe)
+			}
+		}
+
+		p := self.next
+		self.next = self.newProg()
+		self.clear(self.next)
+		p.link = self.next
+
+		if !self.pos.isKnown() && base.flag.k != 0 {
+			base.warn("prog: unknown position (line 0)")
+		}
+
+		p.as = as
+		p.pos = self.pos
+		if self.pos.lico.isStmt() == src.posIsStmt {
+			// Clear IsStmt for later Progs at this pos provided that as can be marked as a stmt
+			if losesStmtMark(as) {
+				return p
+			}
+			self.pos = self.pos.withNotStmt()
+		}
+		return p
+	}
+
+	pub mut fn clear(p *obj.Prog) {
+		obj.nopout(p)
+		p.as = obj.aend
+		p.pc = self.PC
+		self.PC++
+	}
+
+	pub mut fn append(p *obj.Prog, as obj.As, ftype obj.AddrType, freg i16, foffset i64, ttype obj.AddrType, treg i16, toffset i64) *obj.Prog {
+		q := self.newProg()
+		self.clear(q)
+		q.as = as
+		q.pos = p.pos
+		q.from.Type = ftype
+		q.from.reg = freg
+		q.from.offset = foffset
+		q.to.Type = ttype
+		q.to.reg = treg
+		q.to.offset = toffset
+		q.link = p.link
+		p.link = q
+		return q
+	}
+
+	pub mut fn setText(fn_ *ir.Func) {
+		if self.text != nil {
+			base.fatalf("Progs.SetText called twice")
+		}
+		ptxt := self.prog(obj.atext)
+		self.text = ptxt
+
+		fn_.lSym.Func().text = ptxt
+		ptxt.from.Type = obj.type_MEM
+		ptxt.from.name = obj.name_EXTERN
+		ptxt.from.sym = fn_.lSym
+	}
+}
+
+pub type StackMapIndex int {
+	pub fn stackMapValid() bool {
+		return self != stackMapDontCare
+	}
+}
+
+// StackMapDontCare indicates that the stack map index at a Value
+// doesn't matter.
+//
+// This is a sentinel value that should never be emitted to the PCDATA
+// stream. We use -1000 because that's obviously never a valid stack
+// index (but -1 is).
+pub const stackMapDontCare StackMapIndex = -1000
+
+// LosesStmtMark reports whether a prog with op as loses its statement mark on the way to DWARF.
+// The attributes from some opcodes are lost in translation.
+// TODO: this is an artifact of how funcpctab combines information for instructions at a single PC.
+// Should try to fix it there.
+pub fn losesStmtMark(as obj.As) bool {
+	// is_stmt does not work for these; it DOES for ANOP even though that generates no code.
+	return as == obj.apcdata || as == obj.afuncdata
+}

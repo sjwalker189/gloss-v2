@@ -1,0 +1,159 @@
+// Copyright 2016 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssa
+
+// We are looking for loops with following structure
+// (loop bodies may have control flow inside):
+//
+//              +--------------+
+//              |              |
+//              |  preheader   |
+//              |              |
+//              +-------+------+
+//                      |
+//                      |
+//              +-------v------+
+//              |              |
+//       +------>    header    |
+//       |      |              |
+//       |      +-------+------+
+//       |              |
+//       |              |
+//       |      +-------v------+
+//       |      |              |
+//       +------+  loop body   |
+//              |              |
+//              +--------------+
+//
+//
+// We consider all phis and memory operations as initial loop dependent set.
+// So loop independent values are all loop values,
+// minus transitive closure of initial loop dependent values.
+// We remove those values from their BBs and move them to preheader.
+
+fn licm(f *Func) {
+	// See likelyadjust.go for details about loop info.
+	nest := loopnestfor(f)
+	if len(nest.loops) == 0 || nest.hasIrreducible {
+		return
+	}
+
+	uses := uses(f)
+	defer uses.free(f)
+
+	loopDependent := f.cache.allocBoolSlice(f.numValues())
+	defer f.cache.freeBoolSlice(loopDependent)
+	queue := f.cache.allocValueSlice(f.numValues())
+	defer f.cache.freeValueSlice(queue)
+	queue = queue[:0]
+
+	// Start with all values we can't move out of loops.
+	for _, b := range f.blocks {
+		if loop := nest.b2l[b.ID]; loop == nil || !loop.isInner {
+			// Values outside any loop we don't care about.
+			// Values not in a leaf loop we can't handle.
+			continue
+		}
+		for _, v := range b.values {
+			if opcodeTable[v.op].earlyOk {
+				// Double check we didn't mark the wrong ops as earlyOk
+				if v.Type.isMemory() || opcodeTable[v.op].nilCheck || opcodeTable[v.op].hasSideEffects || v.memoryArg() != nil {
+					v.fatalf("op %s has bad earlyOk mark", v.op)
+				}
+				if !v.Type.isPtr() {
+					// Note: can't move pointer arithmetic, as it may be guarded by conditionals
+					// and thus could materialize a bad pointer across a safepoint.
+
+					continue // Ok to lift out of loop.
+				}
+			}
+			if v.op == opSelect0 || v.op == opSelect1 {
+				// These ops can (and must) move with the op they are selecting from.
+				continue
+			}
+			loopDependent[v.ID] = true
+			queue = append(queue, v)
+		}
+	}
+
+	// If a value can't be moved out of a loop, neither can its users.
+	// The queue contains values which are loop dependent, but their users
+	// have not been marked as loop dependent yet.
+	for len(queue) > 0 {
+		v := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+
+		for _, u := range uses.get(v) {
+			if loop := nest.b2l[u.block.ID]; loop == nil || !loop.isInner {
+				continue // see above
+			}
+			if loopDependent[u.ID] {
+				continue
+			}
+			loopDependent[u.ID] = true
+			queue = append(queue, u)
+		}
+	}
+
+	// Anything not marked as loop-dependent can be moved out of its loop.
+	for _, b := range f.blocks {
+		loop := nest.b2l[b.ID]
+		if loop == nil || !loop.isInner {
+			// loopDependent check is wrong for loops containing other loops,
+			// because then a value might have an argument computed inside
+			// a nested loop.
+			continue
+		}
+		if len(loop.header.preds) != 2 {
+			continue // is never true?
+		}
+		anyMoved := false
+		for i, v := range b.values {
+			if loopDependent[v.ID] {
+				continue
+			}
+			// Figure out where to move loop-independent values.
+			h := loop.header
+			var inIdx int
+			if int(h.preds[0].b.ID) >= len(nest.b2l) || nest.b2l[h.preds[0].b.ID] != loop {
+				inIdx = 0
+			} else {
+				inIdx = 1
+			}
+			dest := h.preds[inIdx].b
+			if dest.kind != blockPlain {
+				outIdx := h.preds[inIdx].i
+				// Introduce a new block between the loop
+				// header predecessor and the loop header itself.
+				mid := f.newBlock(blockPlain)
+				mid.pos = dest.pos
+				// Splice into graph.
+				mid.preds = append(mid.preds, Edge(dest, outIdx))
+				mid.succs = append(mid.succs, Edge(h, inIdx))
+				h.preds[inIdx] = Edge(mid, 0)
+				dest.succs[outIdx] = Edge(mid, 0)
+
+				dest = mid
+			}
+
+			b.values[i] = nil
+			v.block = dest
+			dest.values = append(dest.values, v)
+			anyMoved = true
+		}
+		if anyMoved {
+			// We just nil'd entries in b.Values above. Compact out the nils.
+			i := 0
+			for _, v := range b.values {
+				if v == nil {
+					continue
+				}
+				b.values[i] = v
+				i++
+			}
+			b.values = b.values[:i]
+		}
+	}
+}
