@@ -7,6 +7,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -61,7 +62,7 @@ func v1Decls(p *idiomPkg) {
 				fmt.Fprintf(os.Stderr, "%s:%d: method %s: no declaration of %s in the package\n", f.name, fd.Pos().Line(), fd.Name.Value, base)
 				continue
 			}
-			if t.file != f && portBase {
+			if t.file != f && (portBase || v1Constrained(f) && !v1Constrained(t.file)) {
 				// The base layer keeps a method in its own file (which
 				// may be for one system or architecture only), in an
 				// extend block there.
@@ -581,4 +582,32 @@ func typeEnd(x *fixer, t syntax.Expr) int {
 		}
 	}
 	return end
+}
+
+// v1Constrained reports whether the file is for some systems or
+// architectures only: it has a //go:build line or a _GOOS or _GOARCH
+// suffix.
+func v1Constrained(f *idiomFile) bool {
+	src := string(f.src)
+	if strings.HasPrefix(src, "//go:build ") || strings.Contains(src, "\n//go:build ") {
+		return true
+	}
+	name := strings.TrimSuffix(strings.TrimSuffix(filepath.Base(f.name), ".gl"), "_test")
+	for _, part := range strings.Split(name, "_")[1:] {
+		if v1Systems[part] {
+			return true
+		}
+	}
+	return false
+}
+
+// v1Systems are the GOOS and GOARCH values (file name suffixes).
+var v1Systems = map[string]bool{
+	"aix": true, "android": true, "darwin": true, "dragonfly": true, "freebsd": true,
+	"hurd": true, "illumos": true, "ios": true, "js": true, "linux": true, "nacl": true,
+	"netbsd": true, "openbsd": true, "plan9": true, "solaris": true, "wasip1": true,
+	"windows": true, "zos": true,
+	"386": true, "amd64": true, "arm": true, "arm64": true, "loong64": true, "mips": true,
+	"mipsle": true, "mips64": true, "mips64le": true, "ppc64": true, "ppc64le": true,
+	"riscv64": true, "s390x": true, "wasm": true,
 }

@@ -39,6 +39,7 @@ func v1Generics(p *idiomPkg, f *idiomFile) {
 	// The > of the map types, by offset: map<K, []map<K2, V>> ends two
 	// maps at one offset, which take one edit (equal edits are one).
 	closers := map[int]int{}
+	seenMaps := map[*syntax.MapType]bool{} // (a type shared by several fields is visited once per field)
 	syntax.Inspect(f.ast, func(n syntax.Node) bool {
 		switch n := n.(type) {
 		case *syntax.FuncDecl:
@@ -50,6 +51,10 @@ func v1Generics(p *idiomPkg, f *idiomFile) {
 				angle(before(n.TParamList[0].Pos()))
 			}
 		case *syntax.MapType:
+			if seenMaps[n] {
+				break
+			}
+			seenMaps[n] = true
 			open := x.nextTok(x.off(n.Pos()) + len("map"))
 			if open >= len(x.src) || x.src[open] != '[' {
 				break

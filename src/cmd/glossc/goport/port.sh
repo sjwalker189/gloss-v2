@@ -17,6 +17,8 @@ set -euo pipefail
 here="$GOROOT/src/cmd/glossc/goport"
 tool="$GOROOT/pkg/tool/$(go env GOHOSTOS)_$(go env GOHOSTARCH)/glosstool"
 compile="$GOROOT/src/cmd/compile/internal"
+work=$(mktemp -d)
+trap '[ -n "${KEEPWORK:-}" ] || rm -rf "$work"' EXIT
 
 # dst maps the import path of a package of Go's compiler to its port's.
 dst() {
@@ -34,22 +36,52 @@ dst() {
 	esac
 }
 
+# The systems the toolchain runs on (each on arm64 and amd64): a package
+# is translated for each, and the translations merged (see merge).
+systems=(darwin linux)
+
 port() { # import path
-	local d
+	local d goos t
 	d="$GOROOT/src/$(dst "$1")"
 	# (Only the package's files: a package may hold others, inline/inlheur.)
 	mkdir -p "$d"
 	rm -f "$d"/*.gl
-	"$tool" port -tests -importmap cmd/compile/internal/=cmd/glossc/goport/ -importmap cmd/internal/=cmd/glossc/internal/ -importmap cmd/link/internal/=cmd/glossc/goport/link/ -importmap cmd/asm/internal/=cmd/glossc/goport/asm/ -importmap cmd/go/internal/=cmd/glossc/goport/gocmd/ -o "$d" "$GOROOT/src/$1" 2>&1 | grep -v 'is a keyword in Gloss; it keeps its Go name\|renamed .*Gloss name\|^typecheck: ' || true
+	for goos in "${systems[@]}"; do
+		t="$work/$goos"
+		rm -rf "$t"
+		mkdir -p "$t"
+		GOOS=$goos "$tool" port -goos "$goos" -tests -importmap cmd/compile/internal/=cmd/glossc/goport/ -importmap cmd/internal/=cmd/glossc/internal/ -importmap cmd/link/internal/=cmd/glossc/goport/link/ -importmap cmd/asm/internal/=cmd/glossc/goport/asm/ -importmap cmd/go/internal/=cmd/glossc/goport/gocmd/ -o "$t" "$GOROOT/src/$1" 2>&1 | grep -v 'is a keyword in Gloss; it keeps its Go name\|renamed .*Gloss name\|^typecheck: ' || true
+	done
+	merge "$d"
+}
+
+# merge puts the translations for each system in d: a file translated for
+# several is the first's (a difference is reported), and the files of one
+# system keep their build constraints.
+merge() { # dir
+	python3 - "$1" "$work" "${systems[@]}" <<'PY'
+import os, sys
+d, work, systems = sys.argv[1], sys.argv[2], sys.argv[3:]
+files = {}
+for s in systems:
+    for f in sorted(os.listdir(os.path.join(work, s))):
+        if f.endswith(".gl"):
+            text = open(os.path.join(work, s, f)).read()
+            if f in files and files[f] != text:
+                print(f"port.sh: {d}/{f}: the translations for {systems[0]} and {s} differ", file=sys.stderr)
+            files.setdefault(f, text)
+for f, text in files.items():
+    open(os.path.join(d, f), "w").write(text)
+PY
 }
 
 # prune removes the imports that the compiler reports unused in the
 # translation of the package (a local variable named like a package hides
 # that it is unused from glosstool).
 prune() { # import path
-	local d
+	local d goos
 	d="$GOROOT/src/$(dst "$1")"
-	(cd "$d" && gloss build -gcflags=-e . 2>&1; cd "$d" && gloss vet . 2>&1) | python3 -c '
+	for goos in "${systems[@]}"; do (cd "$d" && GOOS=$goos gloss build -gcflags=-e . 2>&1; cd "$d" && GOOS=$goos gloss vet . 2>&1); done | python3 -c '
 import re, sys, os
 d = sys.argv[1]
 lines = {}
