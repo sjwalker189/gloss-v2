@@ -11,6 +11,8 @@ sections below are the original design.
   64-bit `int`, no Go interop, const generics, foreign functions, unsafe
   code, attributes, modules) carry over as the self-hosted compiler's
   plan: the "Planned" notes in Gloss by Example.
+  The self-hosted compiler is a hybrid, a new front end in Gloss with
+  Go's back end translated to it: doc/gloss/selfhost.md.
 - **Standard library.** The smallest core: `fmt`, `strings`, `strconv`,
   `math`, `errors`, `io`, `os`, `testing` and what they are built on
   (doc/gloss/stdlib.md). Packages are added when the self-hosted

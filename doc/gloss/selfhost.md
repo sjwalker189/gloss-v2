@@ -1,0 +1,264 @@
+# Self-hosting Gloss
+
+Decided 2026-11-25: the self-hosted compiler is a **hybrid**. Its front end
+is new, written in Gloss. Its back end is Go's, translated to Gloss. This
+document is the plan. It extends the v1 section of plan.md.
+
+The goal has two parts, reached in order:
+
+1. **Self-hosted.** The Gloss compiler is written in Gloss and compiles
+   itself. The programs it builds still link against Go's runtime, and
+   `gloss/sys` still imports Go.
+2. **Go is gone.** Gloss has its own linker, build command and runtime.
+   Nothing in the toolchain or in a Gloss binary comes from Go.
+
+## Why a hybrid
+
+| | New in Gloss | Translated from Go |
+|---|---|---|
+| **What** | lexer, parser, type checker, lowering | inlining, escape analysis, walk, SSA, code generation, object files |
+| **Go lines today** | syntax + types2 + noder ≈ 57k | ≈ 170k (plus generated code, regenerated) |
+| **Why** | This is where Gloss differs from Go, and where the fork is hackiest: enums, unions, patterns and Option are rewritten into Go constructs inside Go's type checker, with the "Go name" layer on top. | The back end does not care about the source language. It is tuned, tested and fast to compile, and rewriting it would take years to match. |
+
+A full translation (Go's own route off C in Go 1.5) would carry the
+fork's hacks into Gloss. A compiler written entirely from scratch would
+spend years on a back end as good as Go's, and generating C or LLVM IR
+compiles too slowly for Gloss's compile-speed target.
+
+## The seam: unified IR
+
+Go's compiler already has the seam we need. `noder.unified`
+(src/cmd/compile/internal/noder/unified.go) does not build `ir` from
+types2 directly. It serialises the checked package to **unified IR**, a
+byte string in the `internal/pkgbits` format (`writePkgStub`). Then it
+reads that string back into `ir` (`readPackage`, `readBodies`). Export
+data is the same format.
+
+So the new front end's output is unified IR:
+
+```
+          new, in Gloss                         Go's, later translated
+.gl ─▶ lex ─▶ parse ─▶ check ─▶ lower ─▶ unified IR ─▶ read ─▶ ir ─▶ inline/escape/walk ─▶ SSA ─▶ obj
+```
+
+- **Testable early.** The new front end can be tested end to end long
+  before any back end is translated. v1 gets a flag that takes the
+  unified IR from a file instead of from `writePkgStub`. Every run test
+  then exercises the new front end with the existing back end.
+- **No extra cost.** Go already writes and reads this format in every
+  compile, so keeping the seam costs nothing. Later, the bytes can become
+  an in-memory structure.
+- **One format for exports.** Packages compiled by the two compilers
+  interoperate during the transition, because both write the same export
+  data.
+
+The lowering targets Go-level constructs, as v1's lowering does now:
+
+- enums become tagged structs;
+- patterns become tests and assignments;
+- `?` becomes an early return;
+- context becomes a parameter.
+
+Once we own the back end, it can learn native operations (Option niches,
+match tables) where that pays.
+
+## Milestones
+
+Each milestone has a gate: a check that must pass before the next one
+starts. Compile time is measured with misc/gloss/perf at every gate.
+
+### M0: Ground rules (days)
+
+- **Location.** Move `gloss-compiler` into this repository as
+  `src/cmd/glossc` and put it under version control. It is a program
+  built by v1 with `gloss build`.
+- **Bootstrap.** v1, the Go fork, is the bootstrap compiler. glossc's
+  source may use only what v1 compiles. Later, the rule becomes "what
+  the previous glossc release compiles", as Go's is.
+- **Targets.** darwin/arm64, linux/arm64 and linux/amd64. Other ports
+  come after M4.
+- **Speed target.** glossc, built by itself, compiles Gloss by Example
+  and gloss/std at least as fast as v1.
+
+### M1: Front end checks code (the largest new piece)
+
+The lossless CST and the AST views already exist (≈ 4.8k lines). Build on
+them:
+
+1. **Packages and imports.**
+   - Relative imports, the implicit package name and `pub`, with the
+     rules in internal/gloss.
+   - Reading imported packages' export data. That needs a unified-IR
+     *type* reader, a port of the importer half of noder (≈ 2k lines).
+2. **Resolver.** Scopes, the prelude, qualified and destructured
+   imports, overload sets.
+3. **Type checker** with Gloss's semantics native:
+   - enums, unions, tuples, Option and Result;
+   - patterns and exhaustiveness;
+   - lazy Seq, non-nil pointers;
+   - generics in `<>`, labeled arguments, implicit context.
+
+   It has no Go-name layer: names keep their case, and `pub` alone
+   exports.
+
+**Not in M1:** packages that import Go (`gloss/sys` and below). v1 keeps
+compiling them, and glossc reads their export data.
+
+**Gate:**
+- glossc checks gloss/std, doc/byexample and test/gloss.
+- On every errorcheck test, its diagnostics match v1's, line for line.
+  Where they differ, glossc's are better and the test changes.
+
+Fuzz the parser against v1's, as glosstool already does.
+
+### M2: Lowering to unified IR
+
+- Write unified IR for a checked package. Mirror noder/writer.go
+  (≈ 3.9k lines), driven by glossc's own types rather than types2's.
+- Add a v1 flag, `-glossunit=file`, that skips syntax and types2 and
+  reads the package from that file. It is ~20 lines in `unified`.
+- `gloss build -compiler=glossc` runs glossc and then v1's back end.
+- Decide here:
+  - **generics:** Go's shaped generics or monomorphisation;
+  - **enum layout:** the overlapping layout in plan.md §1 or v1's.
+
+**Gate:**
+- Every test/gloss run test passes with `-compiler=glossc`.
+- Every byexample output matches, and so do the gloss/std tests.
+- glossc's front end is no slower than syntax + types2 + writer for the
+  same packages.
+
+### M3: Translate the back end
+
+Run `glosstool port` over the back-end packages, in dependency order:
+
+| Packages | Go lines |
+|---|---|
+| base, types, ir, typecheck (what remains after the front end) | ≈ 23k |
+| noder/reader.go and linker (the unified IR reader) | ≈ 5k |
+| inline, devirtualize, escape, staticinit, walk | ≈ 17k |
+| ssagen, ssa, liveness, abi | ≈ 53k |
+| reflectdata, staticdata, dwarfgen, objw | ≈ 6k |
+| arm64, amd64 | ≈ 10k |
+| cmd/internal/obj, obj/arm64, obj/x86 | ≈ 58k, much of it tables |
+
+Generated code is not translated. Its generators are ported to emit
+Gloss instead:
+
+- ssa/_gen (rulegen), which emits the rewrite rules (≈ 307k lines) and
+  opGen (≈ 117k lines);
+- ir's mknode;
+- typecheck's mkbuiltin;
+- the stringers.
+
+Start with a **spike**: port `ssa` alone (33k lines), and record what the
+port tool cannot handle and what is slow. The spike decides the order and
+the prerequisites below.
+
+**Gate:**
+- glossc, built by v1, compiles and runs every test without v1's back
+  end, using Go's linker and runtime.
+- The output binaries match v1's in run time and size, within noise.
+
+### M4: Self-hosting
+
+1. v1 builds glossc (stage 1).
+2. Stage 1 builds glossc (stage 2), and stage 2 builds glossc (stage 3).
+3. Stages 2 and 3 must be byte-identical.
+4. Stage 2's compile time is measured against v1's.
+
+`gloss build` uses glossc by default. v1 is frozen at a tag, kept only to
+bootstrap, and its Gloss-specific layers are deleted from the Go
+compiler:
+
+- types2's gloss_*.go;
+- syntax's Gloss grammar;
+- the Go-name machinery.
+
+**This is milestone 1 of the goal: self-hosted.**
+
+### M5: Linker and build command
+
+- **Linker.** Translate cmd/link (≈ 25k lines in ld, plus the arch
+  packages), or write a smaller Mach-O/ELF linker for the three targets.
+  Decide after M3 shows how well translation goes.
+- **Build command.** Write a new `gloss` build command in Gloss: packages,
+  the build cache, test running and the LSP host. It is much smaller than
+  cmd/go, because Gloss has no modules, no GOPATH and no vendoring. The
+  LSP (glosstool) moves onto glossc's front end, which was designed to
+  serve it.
+
+### M6: Runtime
+
+The goal's second milestone, "Go is gone", is reached here.
+
+- **Runtime in Gloss:**
+  - the allocator and garbage collector;
+  - the scheduler: Tasks and Channels are library code, so the runtime
+    only needs threads and parking;
+  - maps, strings, slices, panics, stack growth and the system-call
+    layer;
+  - the assembly the runtime needs, for the three targets.
+- **gloss/sys** gets its own implementation instead of importing Go.
+- The **Go import path is removed**: `.go` files, Go interop, and the
+  translation from `(v, err)` to Result.
+
+This needs the language features that are only planned today:
+
+- unsafe code;
+- foreign functions;
+- attributes, the equivalent of `//go:nosplit`, `//go:linkname` and
+  `//go:noescape`.
+
+## Prerequisites for M3
+
+These are measured on the packages to translate (non-test files,
+generated rules excluded):
+
+| | Count | Needed |
+|---|---|---|
+| `== nil` / `!= nil` | ≈ 2,550 | `Option<*T>` and `Option<interface>` the size of a pointer, with `None` as nil |
+| `unsafe.` | ≈ 150 | v1's `unsafe` is enough for M3; M6 needs the planned unsafe code |
+| `goto` | ≈ 130 | Rewrite by hand into labeled loops, or support `goto` |
+| struct embedding | throughout `ir` (`miniExpr`, `miniNode`) | Composition must translate (glosstool port reports it today) |
+
+- **Pointer-sized Option.** This one decides the compiler's speed.
+  Today `Option<*N>` is 16 bytes, measured with v1. The back end's data
+  structures are pointer graphs with nil for "absent". Doubling their
+  size would slow the compiler and grow its memory. The niche layout is
+  already planned (plan.md §1). It must exist in v1 first, because v1
+  compiles stages 1 and 2.
+- **Port tool update.** `glosstool port` still writes the
+  syntax from before v1 (`Ref[T]`). It must emit v1's:
+  - `*T`;
+  - `Option` where a value is compared with nil;
+  - methods in braces;
+  - `<>` generics.
+
+  It needs a mode that keeps Go's API names, because the back end is
+  internal and doesn't need idiomatic renaming.
+- **Concurrency.** The back end compiles functions in parallel.
+  `sync.spawn`, `Channel`, `Mutex` and `WaitGroup` cover what it uses.
+  Check that they cost no more than goroutines.
+- **Performance parity of compiled Gloss.** Check that List and Option
+  methods, bounds checks and enum switches compile to what the
+  equivalent Go does. Any gap shows up directly as slower compiles, so
+  the M3 spike measures it.
+
+## Order of work
+
+M1 and the two M3 prerequisites (the Option niche and the port tool)
+are independent. Work on them in parallel: the niche helps every Gloss
+program now, and the spike shows the size of M3 before we commit to it.
+
+1. M0.
+2. In parallel:
+   - M1;
+   - the Option niche in v1;
+   - the port tool for v1.
+3. The M3 spike on `ssa`.
+4. M2.
+5. M3.
+6. M4.
+7. M5.
+8. M6.
