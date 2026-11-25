@@ -94,7 +94,7 @@ func (check *Checker) sprintf(format string, args ...any) string {
 	var qf Qualifier
 	if check != nil {
 		qf = check.qualifier
-		if len(check.written) > 0 {
+		if len(check.written) > 0 || len(check.chainVars) > 0 {
 			defer check.showWritten(args)()
 		}
 	}
@@ -111,7 +111,8 @@ func (check *Checker) showWritten(args []any) func() {
 		orig string
 	}
 	var swaps []swap
-	visit := func(e syntax.Expr) {
+	var visit func(e syntax.Expr)
+	visit = func(e syntax.Expr) {
 		if e == nil {
 			return
 		}
@@ -120,6 +121,13 @@ func (check *Checker) showWritten(args []any) func() {
 				if w, ok := check.written[name]; ok && w != name.Value {
 					swaps = append(swaps, swap{name, name.Value})
 					name.Value = w
+				}
+				if c, ok := check.chainVars[name]; ok && name.Value == "?" {
+					// The value of x in x?.f stands for x?, so that
+					// ?.f is shown as x?.f.
+					visit(c.X)
+					swaps = append(swaps, swap{name, name.Value})
+					name.Value = ExprString(c.X) + "?"
 				}
 			}
 			return true

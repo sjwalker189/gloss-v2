@@ -442,8 +442,8 @@ func (s *scanner) ident() {
 	// possibly a keyword
 	lit := s.segment()
 	if s.mode&glossTokens != 0 {
-		if s.tok == _Dot {
-			// Gloss: after a '.', every word is a name, so keywords
+		if s.tok == _Dot || s.tok == _QDot {
+			// Gloss: after a '.' (or '?.'), every word is a name, so keywords
 			// can name methods and fields: xs.map, errors.is, wg.go.
 			s.nlsemi = true
 			s.lit = string(lit)

@@ -154,6 +154,7 @@ type Checker struct {
 	switchExprs    map[*syntax.SwitchExpr]*switchExprInfo
 	tries          map[*syntax.TryExpr]*tryInfo
 	chains         map[*syntax.ChainExpr]*chainInfo   // Gloss: checked x?.f... chains
+	chainVars      map[*syntax.Name]*syntax.ChainExpr // Gloss: the ? of x?.f..., for messages
 	coalesces      map[*syntax.Operation]*coalesceInfo // Gloss: checked x ?? y
 	goResults      map[*syntax.CallExpr]Type      // calls whose (..., error) results are a Result
 	variantExprs   map[syntax.Expr]bool           // Gloss: expressions constructing enum values

@@ -73,6 +73,10 @@ func (check *Checker) chainExpr(x *operand, e *syntax.ChainExpr) {
 	info := &chainInfo{opt: x.typ(), some: some}
 
 	// The body refers to x's Some value as "?".
+	if check.chainVars == nil {
+		check.chainVars = make(map[*syntax.Name]*syntax.ChainExpr)
+	}
+	check.chainVars[e.Var] = e
 	info.v = newVar(LocalVar, e.Var.Pos(), check.pkg, e.Var.Value, elem)
 	outer := check.scope
 	check.scope = NewScope(outer, e.Pos(), syntax.EndPos(e), "optional chain")

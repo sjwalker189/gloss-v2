@@ -124,6 +124,7 @@ func TestGlossExprs(t *testing.T) {
 		{`u?.address?.city`, `u?.address?.city`},
 		{`u?.greet(1).x[0]`, `u?.greet(1).x[0]`},
 		{`t?.0`, `t?.0`},
+		{`wg?.go(f)`, `wg?.go(f)`},
 		{`f()?.x`, `f()?.x`},
 		{`f()? .x`, `(f()?).x`},
 		{`(x?).f`, `(x?).f`},
