@@ -222,12 +222,13 @@ generated rules excluded):
 | `goto` | ≈ 130 | Rewrite by hand into labeled loops, or support `goto` |
 | struct embedding | throughout `ir` (`miniExpr`, `miniNode`) | Composition must translate (glosstool port reports it today) |
 
-- **Pointer-sized Option.** This one decides the compiler's speed.
-  Today `Option<*N>` is 16 bytes, measured with v1. The back end's data
-  structures are pointer graphs with nil for "absent". Doubling their
-  size would slow the compiler and grow its memory. The niche layout is
-  already planned (plan.md §1). It must exist in v1 first, because v1
-  compiles stages 1 and 2.
+- **Pointer-sized Option** (done 2026-11-25). This one decides the
+  compiler's speed. The back end's data structures are pointer graphs
+  with nil for "absent", and doubling their size would slow the compiler
+  and grow its memory. v1 now stores `Option<*T>` as the pointer, with
+  nil for `None`. Missing pointers are written `?*T` (planned, short for
+  `Option<*T>`), and `?.` and `??` chain and default them, as in
+  JavaScript.
 - **Port tool update.** `glosstool port` still writes the
   syntax from before v1 (`Ref[T]`). It must emit v1's:
   - `*T`;

@@ -81,6 +81,28 @@ func isEnumStruct(s *Struct) bool {
 	return len(s.fields) >= 2 && len(s.tags) == len(s.fields) && s.tags[len(s.tags)-1] == enumTag && s.tags[0] == variantsTag
 }
 
+// IsNicheEnum reports whether the enum struct s is stored as a bare
+// pointer: it has two variants, the first with no payload and the second
+// with a single pointer, as Option<*T> has. Its tag is then not stored:
+// the nil pointer is the first variant. The compiler's back end gives
+// such a struct a zero-size tag field (see types.IsGlossNicheEnum).
+func IsNicheEnum(s *Struct) bool {
+	if !isEnumStruct(s) || len(s.fields) != 3 {
+		return false
+	}
+	vs := enumVariants(s)
+	if len(vs.fields) != 2 || len(vs.tags) != 2 || vs.tags[0] != variantTag+`"` || vs.tags[1] != variantTag+`,1"` {
+		return false
+	}
+	switch t := s.fields[1].typ.Underlying().(type) {
+	case *Pointer:
+		return true
+	case *Basic:
+		return t.kind == UnsafePointer
+	}
+	return false
+}
+
 // enumVariants returns the struct describing the variants of the enum
 // struct s: the element type of its zero-size first field.
 func enumVariants(s *Struct) *Struct {

@@ -516,8 +516,10 @@ func CalcStructSize(t *Type) {
 	// For non-zero-sized structs which end in a zero-sized field, we
 	// add an extra byte of padding to the type. This padding ensures
 	// that taking the address of a zero-sized field can't manufacture a
-	// pointer to the next object in the heap. See issue 9401.
-	if size > 0 && fields[len(fields)-1].Type.width == 0 {
+	// pointer to the next object in the heap. See issue 9401. (Gloss: not
+	// after the zero-size tag of an enum stored as a pointer, which is
+	// never addressed.)
+	if size > 0 && fields[len(fields)-1].Type.width == 0 && fields[len(fields)-1].Note != glossEnumNote {
 		size++
 	}
 

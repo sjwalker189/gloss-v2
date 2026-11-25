@@ -11,6 +11,7 @@ import (
 	"internal/buildcfg"
 	"internal/pkgbits"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"cmd/compile/internal/base"
@@ -606,6 +607,10 @@ func (r *reader) structType() *types.Type {
 			field.Embedded = 1
 		}
 		fields[i] = field
+	}
+	if types.GlossNicheEligible(fields) {
+		// Gloss: an enum like Option<*T> is stored as the pointer.
+		fields[2].Type = types.NewGlossNicheTag()
 	}
 	return types.NewStruct(fields)
 }
@@ -2255,6 +2260,15 @@ func (r *reader) expr() (res ir.Node) {
 		pos := r.pos()
 		sym := r.selector()
 
+		if t := x.Type(); t != nil {
+			if t.IsPtr() {
+				t = t.Elem()
+			}
+			if types.IsGlossNicheEnum(t) && sym == t.Field(2).Sym {
+				// The tag of an enum stored as a pointer isn't stored.
+				return typecheck.GlossNicheTag(pos, x, t)
+			}
+		}
 		return typecheck.XDotField(pos, x, sym)
 
 	case exprMethodVal:
@@ -3280,6 +3294,9 @@ func (r *reader) compLit() ir.Node {
 		}
 	}
 
+	if types.IsGlossNicheEnum(typ) {
+		elems = slices.DeleteFunc(elems, func(n ir.Node) bool { return n == nil })
+	}
 	lit := typecheck.Expr(ir.NewCompLitExpr(pos, ir.OCOMPLIT, typ, elems))
 	if rtype != nil {
 		lit := lit.(*ir.CompLitExpr)
@@ -3334,7 +3351,8 @@ func (r *reader) structElems(typ *types.Type, valuesOnly bool, elems []ir.Node) 
 	for i := range elems {
 		pos := r.pos()
 		var fld *types.Field
-		if n := r.Int(); n < 0 {
+		n := r.Int()
+		if n < 0 {
 			// embedded field
 			typ := typ // don't modify the original typ
 			for range -n {
@@ -3343,6 +3361,13 @@ func (r *reader) structElems(typ *types.Type, valuesOnly bool, elems []ir.Node) 
 			}
 		} else { // n >= 0
 			fld = typ.Field(n)
+		}
+		if n == 2 && types.IsGlossNicheEnum(typ) {
+			// The tag of an enum stored as a pointer isn't stored: the
+			// payload's pointer tells the variant. (The tag's value is a
+			// constant.)
+			r.expr()
+			continue
 		}
 		sk := ir.NewStructKeyExpr(pos, fld, nil)
 		sk.Value = r.expr()

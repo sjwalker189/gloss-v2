@@ -135,6 +135,10 @@ func (s *gcSizes) Sizeof(T Type) int64 {
 		if n == 0 {
 			return 0
 		}
+		if IsNicheEnum(t) {
+			// Gloss: the tag isn't stored (see IsNicheEnum).
+			return s.WordSize
+		}
 		offsets := s.Offsetsof(t.fields)
 		offs := offsets[n-1]
 		size := s.Sizeof(t.fields[n-1].typ)

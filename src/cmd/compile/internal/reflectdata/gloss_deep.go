@@ -297,8 +297,7 @@ func cloneFunc(t *types.Type) *ir.Func {
 					list = append(list, ir.NewAssignStmt(pos, slot, c))
 				}
 				if len(list) > 0 {
-					isV := ir.NewBinaryExpr(pos, ir.OEQ, ir.NewSelectorExpr(pos, ir.OXDOT, x, e.tag.Sym), ir.NewInt(pos, int64(i)))
-					body = append(body, ir.NewIfStmt(pos, isV, list, nil))
+					body = append(body, ir.NewIfStmt(pos, e.isVariant(pos, x, i), list, nil))
 				}
 			}
 			body = append(body, ret(out))
@@ -415,17 +414,14 @@ func deepEqFunc(t *types.Type) *ir.Func {
 	case types.TSTRUCT:
 		if e, _ := glossEnumOf(t); e != nil {
 			// The tags, then the payload fields of the variant.
-			tagA := ir.NewSelectorExpr(pos, ir.OXDOT, a, e.tag.Sym)
-			tagB := ir.NewSelectorExpr(pos, ir.OXDOT, b, e.tag.Sym)
-			body = append(body, ifNot(ir.NewBinaryExpr(pos, ir.OEQ, tagA, tagB)))
+			body = append(body, ifNot(e.sameVariant(pos, a, b)))
 			for i, v := range e.variants {
 				var list []ir.Node
 				for _, f := range v.fields {
 					list = append(list, ifNot(eq(f.decode(pos, a), f.decode(pos, b), f.typ)))
 				}
 				if len(list) > 0 {
-					isV := ir.NewBinaryExpr(pos, ir.OEQ, ir.NewSelectorExpr(pos, ir.OXDOT, a, e.tag.Sym), ir.NewInt(pos, int64(i)))
-					body = append(body, ir.NewIfStmt(pos, isV, list, nil))
+					body = append(body, ir.NewIfStmt(pos, e.isVariant(pos, a, i), list, nil))
 				}
 			}
 			body = append(body, retBool(true))
@@ -495,6 +491,7 @@ func glossEnumKey(t *types.Type) string {
 // glossEnum describes the layout of a Gloss enum struct type.
 type glossEnum struct {
 	tag      *types.Field // the tag field
+	niche    bool         // stored as a pointer: the tag field has size 0
 	variants []glossVariant
 }
 
@@ -517,7 +514,7 @@ func glossEnumOf(t *types.Type) (*glossEnum, bool) {
 	if fs[0].Note != `gloss:"variants"` || fs[len(fs)-1].Note != `gloss:"enum"` || !fs[0].Type.IsArray() {
 		return nil, false
 	}
-	e := &glossEnum{tag: fs[len(fs)-1]}
+	e := &glossEnum{tag: fs[len(fs)-1], niche: types.IsGlossNicheEnum(t)}
 	split := false
 	for _, v := range fs[0].Type.Elem().Fields() {
 		atoms := strings.TrimSuffix(strings.TrimPrefix(v.Note, `gloss:"variant`), `"`)
@@ -545,6 +542,28 @@ func glossEnumOf(t *types.Type) (*glossEnum, bool) {
 		e.variants = append(e.variants, gv)
 	}
 	return e, split
+}
+
+// isVariant returns the condition that the enum value x is of variant i.
+func (e *glossEnum) isVariant(pos src.XPos, x ir.Node, i int) ir.Node {
+	if e.niche {
+		// The variant with the pointer, or (0) the one without.
+		op := ir.ONE
+		if i == 0 {
+			op = ir.OEQ
+		}
+		return ir.NewBinaryExpr(pos, op, ir.NewSelectorExpr(pos, ir.OXDOT, x, e.variants[1].fields[0].slots[0].Sym), typecheck.NodNil())
+	}
+	return ir.NewBinaryExpr(pos, ir.OEQ, ir.NewSelectorExpr(pos, ir.OXDOT, x, e.tag.Sym), ir.NewInt(pos, int64(i)))
+}
+
+// sameVariant returns the condition that the enum values a and b are of
+// the same variant.
+func (e *glossEnum) sameVariant(pos src.XPos, a, b ir.Node) ir.Node {
+	if e.niche {
+		return ir.NewBinaryExpr(pos, ir.OEQ, e.isVariant(pos, a, 1), e.isVariant(pos, b, 1))
+	}
+	return ir.NewBinaryExpr(pos, ir.OEQ, ir.NewSelectorExpr(pos, ir.OXDOT, a, e.tag.Sym), ir.NewSelectorExpr(pos, ir.OXDOT, b, e.tag.Sym))
 }
 
 // isGlossSplitEnum reports whether t is a Gloss enum with split strings.

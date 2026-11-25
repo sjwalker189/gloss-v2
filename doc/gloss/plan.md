@@ -111,7 +111,7 @@ var s2 Shape = .Rect{w: 2, h: 3}      // leading-dot variant, enum inferred from
 **Lowering:** a struct `{ tag uint8; <per-variant payload fields> }`.
 - v1 lays payloads out without overlap. This is simple and keeps the GC safe.
 - v2 overlaps payloads into a shared region for pointer words and a shared region for scalar words, so the GC pointer bitmap stays static.
-- A niche optimisation makes `Option[*T]` and `Option[map/chan/func/slice]` represent `None` as nil.
+- A niche optimisation stores `Option<*T>` (any enum with an empty first variant and a second holding one pointer) as the pointer, with `None` as nil. Done 2026-11-25. Maps, slices and funcs can be nil in Gloss, so their Options keep the tag.
 
 Methods and generics work as they do for structs.
 

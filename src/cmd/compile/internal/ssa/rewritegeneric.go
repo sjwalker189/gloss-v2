@@ -10124,6 +10124,24 @@ func rewriteValuegeneric_OpEq8(v *Value) bool {
 	b := v.Block
 	config := b.Func.Config
 	typ := &b.Func.Config.Types
+	// match: (Eq8 (CvtBoolToUint8 x) (CvtBoolToUint8 y))
+	// result: (EqB x y)
+	for {
+		for _i0 := 0; _i0 <= 1; _i0, v_0, v_1 = _i0+1, v_1, v_0 {
+			if v_0.Op != OpCvtBoolToUint8 {
+				continue
+			}
+			x := v_0.Args[0]
+			if v_1.Op != OpCvtBoolToUint8 {
+				continue
+			}
+			y := v_1.Args[0]
+			v.reset(OpEqB)
+			v.AddArg2(x, y)
+			return true
+		}
+		break
+	}
 	// match: (Eq8 x x)
 	// result: (ConstBool [true])
 	for {
@@ -22053,6 +22071,24 @@ func rewriteValuegeneric_OpNeq8(v *Value) bool {
 	v_1 := v.Args[1]
 	v_0 := v.Args[0]
 	b := v.Block
+	// match: (Neq8 (CvtBoolToUint8 x) (CvtBoolToUint8 y))
+	// result: (NeqB x y)
+	for {
+		for _i0 := 0; _i0 <= 1; _i0, v_0, v_1 = _i0+1, v_1, v_0 {
+			if v_0.Op != OpCvtBoolToUint8 {
+				continue
+			}
+			x := v_0.Args[0]
+			if v_1.Op != OpCvtBoolToUint8 {
+				continue
+			}
+			y := v_1.Args[0]
+			v.reset(OpNeqB)
+			v.AddArg2(x, y)
+			return true
+		}
+		break
+	}
 	// match: (Neq8 x x)
 	// result: (ConstBool [false])
 	for {
