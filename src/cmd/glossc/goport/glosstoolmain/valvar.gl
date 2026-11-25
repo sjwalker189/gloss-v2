@@ -388,7 +388,7 @@ struct ValVar {
 				continue
 			}
 			vf.done = true
-			val r = &VvRewriter(info: info, x: vf.x, file: vf.name, vv: self, pkg: pkg, goImports: goImports)
+			val r = &VvRewriter(info: info, x: vf.x, file: vf.name, vv: self, pkg: pkg, goImports: goImports, base: p.base)
 			r.rewrite(f)
 		}
 		return true
@@ -408,6 +408,9 @@ struct VvRewriter {
 	muts     map<*types2.Var, []int> // offsets of assignments to a variable
 	addrs    map<*types2.Var, []int> // offsets where its address is taken
 	decls    map<*types2.Var, []int> // offsets of the := that declare or redeclare it
+	declEnd  map<int, int>           // the end of the statement of each := (by its offset)
+	constUses map<*types2.Var, []int> // offsets where its value as a constant would differ (T(x), x << n, n / x)
+	base     bool                    // a package of the base layer (Go's rules: parameters can be assigned)
 	captured map<*types2.Var, bool>  // used in a function literal it isn't declared in
 	reads    map<*types2.Var, []int> // offsets where its value is used
 	explicit map<*syntax.AssignStmt, bool> // := that become declarations and an assignment
@@ -423,6 +426,8 @@ struct VvRewriter {
 		self.muts = map<*types2.Var, []int>({})
 		self.addrs = map<*types2.Var, []int>({})
 		self.decls = map<*types2.Var, []int>({})
+		self.declEnd = map<int, int>({})
+		self.constUses = map<*types2.Var, []int>({})
 		self.captured = map<*types2.Var, bool>({})
 		self.reads = map<*types2.Var, []int>({})
 		self.lhsNames = map<*syntax.Name, bool>({})
@@ -480,19 +485,22 @@ struct VvRewriter {
 	}
 
 	// typeText returns the type t as the file writes it, if it can.
-	mut fn typeText(t types2.Type) (string, bool) {
+	mut fn typeText(t types2.Type, pos syntax.Pos) (string, bool) {
 		var ok = true
 		val text = types2.typeString(t, fn(p *types2.Package) string {
 			if p == self.pkg || p.path() == preludePath {
 				return ""
 			}
-			val name, imported = self.imports[p.path()]
+			var name, imported = self.imports[p.path()]
 			if !imported || name == "" {
 				ok = false
 				return p.name()
 			}
 			if name == "." {
-				return p.name()
+				name = p.name()
+			}
+			if self.hidden(name, pos) {
+				ok = false
 			}
 			return name
 		})
@@ -500,6 +508,27 @@ struct VvRewriter {
 			ok = false
 		}
 		return text, ok
+	}
+
+	// hidden reports whether a declaration other than an import hides the
+	// name at pos.
+	mut fn hidden(name string, pos syntax.Pos) bool {
+		if self.pkg == nil {
+			return true
+		}
+		for var sc = self.pkg.scope().innermost(pos); sc != nil; sc = sc.parent() {
+			val obj = sc.lookup(name)
+			if obj == nil {
+				continue
+			}
+			if val _, isPkg = obj.(*types2.PkgName); isPkg {
+				return false
+			}
+			if sc == self.pkg.scope() || !obj.pos().isKnown() || obj.pos().line() < pos.line() || obj.pos().line() == pos.line() && obj.pos().col() < pos.col() {
+				return true
+			}
+		}
+		return false
 	}
 
 	// obj returns the variable that the name n declares or uses, or nil.
@@ -526,6 +555,7 @@ struct VvRewriter {
 				switch {
 				case n.op == syntax.def:
 					val o = self.x.off(n.pos())
+					self.declEnd[o] = self.x.end(n)
 					for e in lhs {
 						if val name, ok = e.(*syntax.Name); ok {
 							self.lhsNames[name] = true
@@ -546,8 +576,20 @@ struct VvRewriter {
 					}
 				}
 			case *syntax.Operation:
-				if n.op == syntax.and && n.y == nil {
+				switch {
+				case n.op == syntax.and && n.y == nil:
 					self.addressed(n.x)
+				case n.op == syntax.shl || n.op == syntax.shr:
+					self.constUse(n.x)
+					self.constUse(n.y)
+				case n.op == syntax.div || n.op == syntax.rem:
+					self.constUse(n.y)
+				}
+			case *syntax.TransmuteExpr:
+				self.constUse(n.x)
+			case *syntax.CallExpr:
+				if val tv, ok = self.info.types[n.fun]; ok && tv.isType() && len(n.argList) == 1 {
+					self.constUse(n.argList[0]) // a conversion
 				}
 			case *syntax.SliceExpr:
 				if val t = self.typeOf(n.x); t != nil {
@@ -648,6 +690,17 @@ struct VvRewriter {
 		}
 	}
 
+	// constUse records a use of e, if it is a variable, whose meaning would
+	// change if it were a constant: a conversion (checked for overflow), a
+	// shift or a divisor.
+	mut fn constUse(e syntax.Expr) {
+		if val name, ok = syntax.unparen(e).(*syntax.Name); ok {
+			if val v = self.obj(name); v != nil {
+				self.constUses[v] = append(self.constUses[v], self.x.off(name.pos()))
+			}
+		}
+	}
+
 	// addressed records that the address of e, or of a part of it, is taken.
 	mut fn addressed(e syntax.Expr) {
 		if val v = self.root(e); v != nil {
@@ -666,6 +719,24 @@ struct VvRewriter {
 		}
 		for m in offs {
 			if m > o && m < next {
+				return true
+			}
+		}
+		return false
+	}
+
+	// withinReads reports whether v is read after offset o (the end of a
+	// statement declaring it) and up to the end of its next redeclaration,
+	// whose values are still the old variable's.
+	mut fn withinReads(v *types2.Var, o int) bool {
+		var next = len(self.x.src) + 1
+		for d in self.decls[v] {
+			if d > o && self.declEnd[d] < next {
+				next = self.declEnd[d]
+			}
+		}
+		for r in self.reads[v] {
+			if r > o && r < next {
 				return true
 			}
 		}
@@ -702,7 +773,7 @@ struct VvRewriter {
 				switch {
 				case v.kind() == types2.resultVar || self.captured[v] || len(self.addrs[v]) > 0:
 					self.explicit[s] = true
-				case !self.within(v, self.reads[v], end):
+				case !self.withinReads(v, end):
 					self.blank[name] = true // nothing reads the new variable
 				case v.kind() == types2.localVar && !self.readBefore(v, end):
 					self.explicit[s] = true // nothing would read the old one
@@ -759,8 +830,8 @@ struct VvRewriter {
 			prev = self.x.off(v.pos())
 		}
 		for d in self.decls[v] {
-			if d < o && d > prev {
-				prev = d
+			if val e, ok = self.declEnd[d]; ok && e < o && e > prev {
+				prev = e
 			}
 		}
 		for r in self.reads[v] {
@@ -809,14 +880,14 @@ struct VvRewriter {
 				self.x.replace(b, b+len(name.value), "_")
 				continue
 			}
-			if self.within(v, self.muts[v], o) || allConst && self.within(v, self.addrs[v], o) {
+			if self.within(v, self.muts[v], o) || allConst && (self.within(v, self.addrs[v], o) || self.within(v, self.constUses[v], o)) {
 				isVar = true
 			}
 		}
 		if len(reused) > 0 && self.explicit[s] {
 			// A val would shadow a variable it assigns: declare the new
 			// names on a line of their own and assign.
-			self.declareAndAssign(s, lhs, o)
+			self.declareAndAssign(s, lhs, o, isVar)
 			return
 		}
 		var kw = "val "
@@ -830,7 +901,7 @@ struct VvRewriter {
 	// declareAndAssign rewrites lhs := rhs, which assigns some names of lhs
 	// and declares the others, as var declarations of the new names on
 	// the line before and the assignment lhs = rhs (:= at offset o).
-	mut fn declareAndAssign(s *syntax.AssignStmt, lhs []syntax.Expr, o int) {
+	mut fn declareAndAssign(s *syntax.AssignStmt, lhs []syntax.Expr, o int, isVar bool) {
 		val start = self.x.off(syntax.startPos(s.lhs))
 		val ls = self.x.lineStartOf(start)
 		val indent = string(self.x.src[ls:start])
@@ -838,21 +909,70 @@ struct VvRewriter {
 			self.manual(s.pos(), "a := that assigns and declares, not at the start of its line")
 			return
 		}
-		var lines []string
+		var lines = self.paramCopies(lhs, indent)
 		for e in lhs {
 			val name = e.(*syntax.Name)
 			if name.value == "_" || self.info.defs[name] == nil {
 				continue
 			}
-			val t, ok = self.typeText(self.obj(name).Type())
+			val t, ok = self.typeText(self.obj(name).Type(), s.pos())
 			if !ok {
-				self.manual(s.pos(), fmt.sprintf("%s := assigns and declares, and the type of %s can't be written here", syntax.String(s.lhs), name.value))
+				// The type can't be written: declare the old names'
+				// values as temporaries too, and assign them after.
+				self.declareTemps(s, lhs, o, indent, isVar)
 				return
 			}
 			lines = append(lines, "var " + name.value + " " + t + "\n" + indent)
 		}
 		self.x.replace(start, start, strings.join(lines, ""))
 		self.x.replace(o, o+2, "=")
+	}
+
+	// paramCopies returns declarations of local copies of the parameters
+	// that lhs assigns, each a line ending in indent: Gloss's parameters
+	// are immutable (the base layer's aren't).
+	mut fn paramCopies(lhs []syntax.Expr, indent string) []string {
+		var lines []string
+		if self.base {
+			return lines
+		}
+		for e in lhs {
+			val name = e.(*syntax.Name)
+			if name.value == "_" || self.info.defs[name] != nil {
+				continue
+			}
+			if val v = self.obj(name); v != nil && v.kind() == types2.paramVar {
+				lines = append(lines, "var " + name.value + " = " + name.value + " // (the parameter is immutable)\n" + indent)
+			}
+		}
+		return lines
+	}
+
+	// declareTemps rewrites lhs := rhs, which assigns the old names of lhs
+	// and declares the new ones, as val lhs' = rhs, where lhs' has a
+	// temporary (old_) in place of each old name, then old = old_ on the
+	// next line.
+	mut fn declareTemps(s *syntax.AssignStmt, lhs []syntax.Expr, o int, indent string, isVar bool) {
+		var dsts, tmps []string
+		for e in lhs {
+			val name = e.(*syntax.Name)
+			if name.value == "_" || self.info.defs[name] != nil {
+				continue
+			}
+			val b = self.x.off(name.pos())
+			self.x.replace(b, b+len(name.value), name.value+"_")
+			dsts = append(dsts, name.value)
+			tmps = append(tmps, name.value+"_")
+		}
+		var kw = "val "
+		if isVar {
+			kw = "var "
+		}
+		val start = self.x.off(syntax.startPos(s.lhs))
+		self.x.replace(start, start, strings.join(self.paramCopies(lhs, indent), "") + kw)
+		self.x.replace(o, o+2, "=")
+		val end = self.x.end(s)
+		self.x.replace(end, end, "\n" + indent + strings.join(dsts, ", ") + " = " + strings.join(tmps, ", "))
 	}
 
 	// defineToVal rewrites lhs := (in a pattern test or type switch) as
