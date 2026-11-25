@@ -1,0 +1,168 @@
+// Copyright 2010 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build unix || js || wasip1 || windows
+
+package net
+
+import (
+	"context"
+	"syscall"
+)
+
+fn sockaddrToIP(sa syscall.Sockaddr) Addr {
+	switch sa := sa.(type) {
+	case *syscall.SockaddrInet4:
+		return &IPAddr{IP: sa.Addr[0:]}
+	case *syscall.SockaddrInet6:
+		return &IPAddr{IP: sa.Addr[0:], Zone: zoneCache.name(int(sa.ZoneId))}
+	}
+	return nil
+}
+
+extend IPAddr {
+	mut fn family() int {
+		if self == nil || len(self.IP) <= IPv4len {
+			return syscall.AF_INET
+		}
+		if self.IP.To4() != nil {
+			return syscall.AF_INET
+		}
+		return syscall.AF_INET6
+	}
+
+	mut fn sockaddr(family int) (syscall.Sockaddr, error) {
+		if self == nil {
+			return nil, nil
+		}
+		return ipToSockaddr(family, self.IP, 0, self.Zone)
+	}
+
+	mut fn toLocal(net string) sockaddr {
+		return &IPAddr{loopbackIP(net), self.Zone}
+	}
+}
+
+extend IPConn {
+	mut fn readFrom(b []byte) (int, *IPAddr, error) {
+		// TODO(cw,rsc): consider using readv if we know the family
+		// type to avoid the header trim/copy
+		var addr *IPAddr
+		n, sa, err := self.fd.readFrom(b)
+		switch sa := sa.(type) {
+		case *syscall.SockaddrInet4:
+			addr = &IPAddr{IP: sa.Addr[0:]}
+			n = stripIPv4Header(n, b)
+		case *syscall.SockaddrInet6:
+			addr = &IPAddr{IP: sa.Addr[0:], Zone: zoneCache.name(int(sa.ZoneId))}
+		}
+		return n, addr, err
+	}
+
+	mut fn readMsg(b, oob []byte) (n, oobn, flags int, addr *IPAddr, err error) {
+		var sa syscall.Sockaddr
+		n, oobn, flags, sa, err = self.fd.readMsg(b, oob, 0)
+		switch sa := sa.(type) {
+		case *syscall.SockaddrInet4:
+			addr = &IPAddr{IP: sa.Addr[0:]}
+		case *syscall.SockaddrInet6:
+			addr = &IPAddr{IP: sa.Addr[0:], Zone: zoneCache.name(int(sa.ZoneId))}
+		}
+		return
+	}
+
+	mut fn writeTo(b []byte, addr *IPAddr) (int, error) {
+		if self.fd.isConnected {
+			return 0, ErrWriteToConnected
+		}
+		if addr == nil {
+			return 0, errMissingAddress
+		}
+		sa, err := addr.sockaddr(self.fd.family)
+		if err != nil {
+			return 0, err
+		}
+		return self.fd.writeTo(b, sa)
+	}
+
+	mut fn writeMsg(b, oob []byte, addr *IPAddr) (n, oobn int, err error) {
+		if self.fd.isConnected {
+			return 0, 0, ErrWriteToConnected
+		}
+		if addr == nil {
+			return 0, 0, errMissingAddress
+		}
+		sa, err := addr.sockaddr(self.fd.family)
+		if err != nil {
+			return 0, 0, err
+		}
+		return self.fd.writeMsg(b, oob, sa)
+	}
+}
+
+fn stripIPv4Header(n int, b []byte) int {
+	if len(b) < 20 {
+		return n
+	}
+	l := int(b[0]&0x0f) << 2
+	if 20 > l || l > len(b) {
+		return n
+	}
+	if b[0]>>4 != 4 {
+		return n
+	}
+	copy(b, b[l:])
+	return n - l
+}
+
+extend sysDialer {
+	mut fn dialIP(ctx context.Context, laddr, raddr *IPAddr) (*IPConn, error) {
+		network, proto, err := parseNetwork(ctx, self.network, true)
+		if err != nil {
+			return nil, err
+		}
+		switch network {
+		case "ip", "ip4", "ip6":
+		default:
+			return nil, UnknownNetworkError(self.network)
+		}
+		ctrlCtxFn := self.Dialer.ControlContext
+		if ctrlCtxFn == nil && self.Dialer.Control != nil {
+			ctrlCtxFn = fn(ctx context.Context, network, address string, c syscall.RawConn) error {
+				return self.Dialer.Control(network, address, c)
+			}
+		}
+		fd, err := internetSocket(ctx, network, laddr, raddr, syscall.SOCK_RAW, proto, "dial", ctrlCtxFn)
+		if err != nil {
+			return nil, err
+		}
+		return newIPConn(fd), nil
+	}
+}
+
+extend sysListener {
+	mut fn listenIP(ctx context.Context, laddr *IPAddr) (*IPConn, error) {
+		network, proto, err := parseNetwork(ctx, self.network, true)
+		if err != nil {
+			return nil, err
+		}
+		switch network {
+		case "ip", "ip4", "ip6":
+		default:
+			return nil, UnknownNetworkError(self.network)
+		}
+		var ctrlCtxFn fn(ctx context.Context, network, address string, c syscall.RawConn) error
+		if self.ListenConfig.Control != nil {
+			ctrlCtxFn = fn(ctx context.Context, network, address string, c syscall.RawConn) error {
+				return self.ListenConfig.Control(network, address, c)
+			}
+		}
+		fd, err := internetSocket(ctx, network, laddr, nil, syscall.SOCK_RAW, proto, "listen", ctrlCtxFn)
+		if err != nil {
+			return nil, err
+		}
+		return newIPConn(fd), nil
+	}
+}
+

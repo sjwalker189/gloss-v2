@@ -1,0 +1,1234 @@
+// Copyright 2020 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build goexperiment.jsonv2
+
+package jsontext
+
+import (
+	"bytes"
+	"errors"
+	"io"
+
+	"encoding/json/internal/jsonflags"
+	"encoding/json/internal/jsonopts"
+	"encoding/json/internal/jsonwire"
+)
+
+// NOTE: The logic for decoding is complicated by the fact that reading from
+// an io.Reader into a temporary buffer means that the buffer may contain a
+// truncated portion of some valid input, requiring the need to fetch more data.
+//
+// This file is structured in the following way:
+//
+//   - consumeXXX functions parse an exact JSON token from a []byte.
+//     If the buffer appears truncated, then it returns io.ErrUnexpectedEOF.
+//     The consumeSimpleXXX functions are so named because they only handle
+//     a subset of the grammar for the JSON token being parsed.
+//     They do not handle the full grammar to keep these functions inlinable.
+//
+//   - Decoder.consumeXXX methods parse the next JSON token from Decoder.buf,
+//     automatically fetching more input if necessary. These methods take
+//     a position relative to the start of Decoder.buf as an argument and
+//     return the end of the consumed JSON token as a position,
+//     also relative to the start of Decoder.buf.
+//
+//   - In the event of an I/O error or state machine violations,
+//     the implementation avoids mutating the state of Decoder
+//     (aside from the book-keeping needed to implement Decoder.fetch).
+//     For this reason, only Decoder.ReadToken and Decoder.ReadValue are
+//     responsible for updating Decoder.prevStart and Decoder.prevEnd.
+//
+//   - For performance, much of the implementation uses the pattern of calling
+//     the inlinable consumeXXX functions first, and if more work is necessary,
+//     then it calls the slower Decoder.consumeXXX methods.
+//     TODO: Revisit this pattern if the Go compiler provides finer control
+//     over exactly which calls are inlined or not.
+
+// Decoder is a streaming decoder for raw JSON tokens and values.
+// It is used to read a stream of top-level JSON values,
+// each separated by optional whitespace characters.
+//
+// [Decoder.ReadToken] and [Decoder.ReadValue] calls may be interleaved.
+// For example, the following JSON value:
+//
+//	{"name":"value","array":[null,false,true,3.14159],"object":{"k":"v"}}
+//
+// can be parsed with the following calls (ignoring errors for brevity):
+//
+//	d.ReadToken() // {
+//	d.ReadToken() // "name"
+//	d.ReadToken() // "value"
+//	d.ReadValue() // "array"
+//	d.ReadToken() // [
+//	d.ReadToken() // null
+//	d.ReadToken() // false
+//	d.ReadValue() // true
+//	d.ReadToken() // 3.14159
+//	d.ReadToken() // ]
+//	d.ReadValue() // "object"
+//	d.ReadValue() // {"k":"v"}
+//	d.ReadToken() // }
+//
+// The above is one of many possible sequences of calls and
+// may not represent the most sensible method to call for any given token/value.
+// For example, it is probably more common to call [Decoder.ReadToken] to obtain a
+// string token for object names.
+struct Decoder {
+	s decoderState
+
+	// Reset resets a decoder such that it is reading afresh from r and
+	// configured with the provided options. Reset must not be called on
+	// a Decoder passed to the [encoding/json/v2.UnmarshalerFrom.UnmarshalJSONFrom] method
+	// or the [encoding/json/v2.UnmarshalFromFunc] function.
+	mut fn Reset(r io.Reader, opts ...Options) {
+		switch {
+		case self == nil:
+			panic("jsontext: invalid nil Decoder")
+		case r == nil:
+			panic("jsontext: invalid nil io.Reader")
+		case self.s.Flags.Get(jsonflags.WithinArshalCall):
+			panic("jsontext: cannot reset Decoder passed to json.UnmarshalerFrom")
+		}
+		// Reuse the buffer if it does not alias a previous [bytes.Buffer].
+		b := self.s.buf[:0]
+		if _, ok := self.s.rd.(*bytes.Buffer); ok {
+			b = nil
+		}
+		self.s.reset(b, r, opts...)
+	}
+
+	// Options returns the options used to construct the decoder and
+	// may additionally contain semantic options passed to a
+	// [encoding/json/v2.UnmarshalDecode] call.
+	//
+	// If operating within
+	// a [encoding/json/v2.UnmarshalerFrom.UnmarshalJSONFrom] method call or
+	// a [encoding/json/v2.UnmarshalFromFunc] function call,
+	// then the returned options are only valid within the call.
+	mut fn Options() Options {
+		return &self.s.Struct
+	}
+
+	// PeekKind retrieves the next token kind, but does not advance the read offset.
+	//
+	// It returns [KindInvalid] if an error occurs. Any such error is cached until
+	// the next read call and it is the caller's responsibility to eventually
+	// follow up a PeekKind call with a read call.
+	mut fn PeekKind() Kind {
+		return self.s.PeekKind()
+	}
+
+	// SkipValue is semantically equivalent to calling [Decoder.ReadValue] and discarding
+	// the result, except that memory is not wasted trying to hold the entire result.
+	mut fn SkipValue() error {
+		return self.s.SkipValue()
+	}
+
+	// ReadToken reads the next [Token], advancing the read offset.
+	// The returned token is only valid until the next Peek, Read, or Skip call.
+	// It returns [io.EOF] if there are no more tokens.
+	mut fn ReadToken() (Token, error) {
+		return self.s.ReadToken()
+	}
+
+	// ReadValue returns the next raw JSON value, advancing the read offset.
+	// The value is stripped of any leading or trailing whitespace and
+	// contains the exact bytes of the input, which may contain invalid UTF-8
+	// if [AllowInvalidUTF8] is specified.
+	//
+	// The returned value is only valid until the next Peek, Read, or Skip call and
+	// may not be mutated while the Decoder remains in use.
+	// If the decoder is currently at the end token for an object or array,
+	// then it reports a [SyntacticError] and the internal state remains unchanged.
+	// It returns [io.EOF] if there are no more values.
+	mut fn ReadValue() (Value, error) {
+		var flags jsonwire.ValueFlags
+		return self.s.ReadValue(&flags)
+	}
+
+	// InputOffset returns the current input byte offset. It gives the location
+	// of the next byte immediately after the most recently returned token or value.
+	// The number of bytes actually read from the underlying [io.Reader] may be more
+	// than this offset due to internal buffering.
+	mut fn InputOffset() i64 {
+		return self.s.previousOffsetEnd()
+	}
+
+	// UnreadBuffer returns the data remaining in the unread buffer,
+	// which may contain zero or more bytes.
+	// This is the data already consumed from the input [io.Reader],
+	// but not yet read by a [Decoder.ReadToken] or [Decoder.ReadValue] call.
+	// It may contain bytes that do not form valid JSON, since it has not yet
+	// been validated according to the JSON grammar.
+	// The exact amount of buffered data is an implementation detail
+	// of the Decoder and may change over time.
+	//
+	// It is the caller's responsibility to concatenate this buffer with
+	// the remainder of the input Reader to obtain the full sequence
+	// of bytes after the last read JSON token or value.
+	//
+	// The returned buffer must not be mutated while Decoder continues to be used.
+	// The buffer contents are valid until the next Peek, Read, or Skip call.
+	mut fn UnreadBuffer() []byte {
+		return self.s.unreadBuffer()
+	}
+
+	// StackDepth returns the depth of the state machine for JSON data
+	// that has already been read.
+	// Each level on the stack represents a nested JSON object or array.
+	// It is incremented whenever a [BeginObject] or [BeginArray] token is encountered
+	// and decremented whenever an [EndObject] or [EndArray] token is encountered.
+	//
+	// StackDepth returns 0 when not inside any object or array.
+	// In particular, it returns 0 before any tokens have been read,
+	// after any top-level value has been read, and between values
+	// when decoding a stream of top-level values (e.g., NDJSON).
+	// StackDepth returns 1 inside a top-level object or array,
+	// 2 inside a nested object or array, and so on.
+	//
+	// For example, consider decoding the following JSON:
+	//
+	//	{"a": [1, 2], "b": {"c": 3}}
+	//
+	// While decoding, StackDepth would report the following:
+	//
+	//   - At the start, StackDepth reports 0.
+	//   - After decoding the outer '{', StackDepth reports 1.
+	//   - After decoding the inner '[', StackDepth reports 2.
+	//   - After decoding the inner ']', StackDepth reports 1.
+	//   - After decoding the outer '}', StackDepth reports 0.
+	mut fn StackDepth() int {
+		// NOTE: Keep in sync with Encoder.StackDepth.
+		return self.s.Tokens.Depth() - 1
+	}
+
+	// StackIndex returns information about the specified stack level.
+	// It must be a number between 0 and [Decoder.StackDepth], inclusive.
+	// For each level, it reports the kind:
+	//
+	//   - [KindInvalid] for a level of zero,
+	//   - [KindBeginObject] for a level representing a JSON object, and
+	//   - [KindBeginArray] for a level representing a JSON array.
+	//
+	// It also reports the length of that JSON object or array decoded so far.
+	// Each name and value in a JSON object is counted separately,
+	// so the effective number of members is half the length.
+	// A complete JSON object must have an even length.
+	mut fn StackIndex(i int) (Kind, i64) {
+		// NOTE: Keep in sync with Encoder.StackIndex.
+		switch s := self.s.Tokens.index(i); {
+		case i > 0 && s.isObject():
+			return '{', s.Length()
+		case i > 0 && s.isArray():
+			return '[', s.Length()
+		default:
+			return 0, s.Length()
+		}
+	}
+
+	// StackPointer returns a JSON Pointer (RFC 6901) to the most recently read value.
+	mut fn StackPointer() Pointer {
+		return Pointer(self.s.AppendStackPointer(nil, -1))
+	}
+}
+
+// decoderState is the low-level state of Decoder.
+// It has exported fields and methods for use by the "json" package.
+struct decoderState {
+	state
+	decodeBuffer
+	jsonopts.Struct
+
+	pub StringCache *[256]string // only used when unmarshaling; identical to json.stringCache
+
+	mut fn reset(b []byte, r io.Reader, opts ...Options) {
+		self.state.reset()
+		self.decodeBuffer = decodeBuffer{buf: b, rd: r}
+		opts2 := jsonopts.Struct{} // avoid mutating d.Struct in case it is part of opts
+		opts2.Join(opts...)
+		self.Struct = opts2
+	}
+
+	mut fn options() *jsonopts.Struct { return &self.Struct }
+
+	// fetch reads at least 1 byte from the underlying io.Reader.
+	// It returns io.ErrUnexpectedEOF if zero bytes were read and io.EOF was seen.
+	mut fn fetch() error {
+		if self.rd == nil {
+			return io.ErrUnexpectedEOF
+		}
+
+		// Inform objectNameStack that we are about to fetch new buffer content.
+		self.Names.copyQuotedBuffer(self.buf)
+
+		// Specialize bytes.Buffer for better performance.
+		if bb, ok := self.rd.(*bytes.Buffer); ok {
+			switch {
+			case bb.Len() == 0:
+				return io.ErrUnexpectedEOF
+			case len(self.buf) == 0:
+				self.buf = bb.Next(bb.Len()) // "read" all data in the buffer
+				return nil
+			default:
+				// This only occurs if a partially filled bytes.Buffer was provided
+				// and more data is written to it while Decoder is reading from it.
+				// This practice will lead to data corruption since future writes
+				// may overwrite the contents of the current buffer.
+				//
+				// The user is trying to use a bytes.Buffer as a pipe,
+				// but a bytes.Buffer is a poor implementation of a pipe,
+				// the purpose-built io.Pipe should be used instead.
+				return &ioError{action: "read", err: errBufferWriteAfterNext}
+			}
+		}
+
+		// Allocate initial buffer if empty.
+		if cap(self.buf) == 0 {
+			self.buf = make([]byte, 0, 64)
+		}
+
+		// Check whether to grow the buffer.
+		const maxBufferSize = 4 << 10
+		const growthSizeFactor = 2 // higher value is faster
+		const growthRateFactor = 2 // higher value is slower
+		// By default, grow if below the maximum buffer size.
+		grow := cap(self.buf) <= maxBufferSize/growthSizeFactor
+		// Growing can be expensive, so only grow
+		// if a sufficient number of bytes have been processed.
+		grow = grow && i64(cap(self.buf)) < self.previousOffsetEnd()/growthRateFactor
+		// If prevStart==0, then fetch was called in order to fetch more data
+		// to finish consuming a large JSON value contiguously.
+		// Grow if less than 25% of the remaining capacity is available.
+		// Note that this may cause the input buffer to exceed maxBufferSize.
+		grow = grow || (self.prevStart == 0 && len(self.buf) >= 3*cap(self.buf)/4)
+
+		if grow {
+			// Allocate a new buffer and copy the contents of the old buffer over.
+			// TODO: Provide a hard limit on the maximum internal buffer size?
+			buf := make([]byte, 0, cap(self.buf)*growthSizeFactor)
+			self.buf = append(buf, self.buf[self.prevStart:]...)
+		} else {
+			// Move unread portion of the data to the front.
+			n := copy(self.buf[:cap(self.buf)], self.buf[self.prevStart:])
+			self.buf = self.buf[:n]
+		}
+		self.baseOffset += i64(self.prevStart)
+		self.prevEnd -= self.prevStart
+		self.prevStart = 0
+
+		// Read more data into the internal buffer.
+		for {
+			n, err := self.rd.Read(self.buf[len(self.buf):cap(self.buf)])
+			switch {
+			case n > 0:
+				self.buf = self.buf[:len(self.buf)+n]
+				return nil // ignore errors if any bytes are read
+			case err == io.EOF:
+				return io.ErrUnexpectedEOF
+			case err != nil:
+				return &ioError{action: "read", err: err}
+			default:
+				continue // Read returned (0, nil)
+			}
+		}
+	}
+
+	mut fn PeekKind() Kind {
+		// Check whether we have a cached peek result.
+		if self.peekPos > 0 {
+			return Kind(self.buf[self.peekPos]).normalize()
+		}
+
+		var err error
+		self.invalidatePreviousRead()
+		pos := self.prevEnd
+
+		// Consume leading whitespace.
+		pos += jsonwire.ConsumeWhitespace(self.buf[pos:])
+		if self.needMore(pos) {
+			if pos, err = self.consumeWhitespace(pos); err != nil {
+				if err == io.ErrUnexpectedEOF && self.Tokens.Depth() == 1 {
+					err = io.EOF // EOF possibly if no Tokens present after top-level value
+				}
+				self.peekPos, self.peekErr = -1, wrapSyntacticError(self, err, pos, 0)
+				return invalidKind
+			}
+		}
+
+		// Consume colon or comma.
+		var delim byte
+		if c := self.buf[pos]; c == ':' || c == ',' {
+			delim = c
+			pos += 1
+			pos += jsonwire.ConsumeWhitespace(self.buf[pos:])
+			if self.needMore(pos) {
+				if pos, err = self.consumeWhitespace(pos); err != nil {
+					err = wrapSyntacticError(self, err, pos, 0)
+					self.peekPos, self.peekErr = -1, self.checkDelimBeforeIOError(delim, err)
+					return invalidKind
+				}
+			}
+		}
+		next := Kind(self.buf[pos]).normalize()
+		if self.Tokens.needDelim(next) != delim {
+			self.peekPos, self.peekErr = -1, self.checkDelim(delim, next)
+			return invalidKind
+		}
+
+		// This may set peekPos to zero, which is indistinguishable from
+		// the uninitialized state. While a small hit to performance, it is correct
+		// since ReadValue and ReadToken will disregard the cached result and
+		// recompute the next kind.
+		self.peekPos, self.peekErr = pos, nil
+		return next
+	}
+
+	// checkDelimBeforeIOError checks whether the delim is even valid
+	// before returning an IO error, which occurs after the delim.
+	mut fn checkDelimBeforeIOError(delim byte, err error) error {
+		// Since an IO error occurred, we do not know what the next kind is.
+		// However, knowing the next kind is necessary to validate
+		// whether the current delim is at least potentially valid.
+		// Since a JSON string is always valid as the next token,
+		// conservatively assume that is the next kind for validation.
+		const next = Kind('"')
+		if self.Tokens.needDelim(next) != delim {
+			err = self.checkDelim(delim, next)
+		}
+		return err
+	}
+
+	// CountNextDelimWhitespace counts the number of upcoming bytes of
+	// delimiter or whitespace characters.
+	// This method is used for error reporting at the semantic layer.
+	mut fn CountNextDelimWhitespace() int {
+		self.PeekKind() // populate unreadBuffer
+		return len(self.unreadBuffer()) - len(bytes.TrimLeft(self.unreadBuffer(), ",: \n\r\t"))
+	}
+
+	// checkDelim checks whether delim is valid for the given next kind.
+	mut fn checkDelim(delim byte, next Kind) error {
+		where := "at start of value"
+		switch self.Tokens.needDelim(next) {
+		case delim:
+			return nil
+		case ':':
+			where = "after object name (expecting ':')"
+		case ',':
+			if self.Tokens.Last.isObject() {
+				where = "after object value (expecting ',' or '}')"
+			} else {
+				where = "after array element (expecting ',' or ']')"
+			}
+		}
+		pos := self.prevEnd // restore position to right after leading whitespace
+		pos += jsonwire.ConsumeWhitespace(self.buf[pos:])
+		err := jsonwire.NewInvalidCharacterError(self.buf[pos:], where)
+		return wrapSyntacticError(self, err, pos, 0)
+	}
+
+	mut fn SkipValue() error {
+		switch self.PeekKind() {
+		case '{', '[':
+			// For JSON objects and arrays, keep skipping all tokens
+			// until the depth matches the starting depth.
+			depth := self.Tokens.Depth()
+			for {
+				if _, err := self.ReadToken(); err != nil {
+					return err
+				}
+				if depth >= self.Tokens.Depth() {
+					return nil
+				}
+			}
+		default:
+			// Trying to skip a value when the next token is a '}' or ']'
+			// will result in an error being returned here.
+			var flags jsonwire.ValueFlags
+			if _, err := self.ReadValue(&flags); err != nil {
+				return err
+			}
+			return nil
+		}
+	}
+
+	// SkipValueRemainder skips the remainder of a value
+	// after reading a '{' or '[' token.
+	mut fn SkipValueRemainder() error {
+		if self.Tokens.Depth()-1 > 0 && self.Tokens.Last.Length() == 0 {
+			for n := self.Tokens.Depth(); self.Tokens.Depth() >= n; {
+				if _, err := self.ReadToken(); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	// SkipUntil skips all tokens until the state machine
+	// is at or past the specified depth and length.
+	mut fn SkipUntil(depth int, length i64) error {
+		for self.Tokens.Depth() > depth || (self.Tokens.Depth() == depth && self.Tokens.Last.Length() < length) {
+			if _, err := self.ReadToken(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	mut fn ReadToken() (Token, error) {
+		// Determine the next kind.
+		var err error
+		var next Kind
+		pos := self.peekPos
+		if pos != 0 {
+			// Use cached peek result.
+			if self.peekErr != nil {
+				err := self.peekErr
+				self.peekPos, self.peekErr = 0, nil // possibly a transient I/O error
+				return Token{}, err
+			}
+			next = Kind(self.buf[pos]).normalize()
+			self.peekPos = 0 // reset cache
+		} else {
+			self.invalidatePreviousRead()
+			pos = self.prevEnd
+
+			// Consume leading whitespace.
+			pos += jsonwire.ConsumeWhitespace(self.buf[pos:])
+			if self.needMore(pos) {
+				if pos, err = self.consumeWhitespace(pos); err != nil {
+					if err == io.ErrUnexpectedEOF && self.Tokens.Depth() == 1 {
+						err = io.EOF // EOF possibly if no Tokens present after top-level value
+					}
+					return Token{}, wrapSyntacticError(self, err, pos, 0)
+				}
+			}
+
+			// Consume colon or comma.
+			var delim byte
+			if c := self.buf[pos]; c == ':' || c == ',' {
+				delim = c
+				pos += 1
+				pos += jsonwire.ConsumeWhitespace(self.buf[pos:])
+				if self.needMore(pos) {
+					if pos, err = self.consumeWhitespace(pos); err != nil {
+						err = wrapSyntacticError(self, err, pos, 0)
+						return Token{}, self.checkDelimBeforeIOError(delim, err)
+					}
+				}
+			}
+			next = Kind(self.buf[pos]).normalize()
+			if self.Tokens.needDelim(next) != delim {
+				return Token{}, self.checkDelim(delim, next)
+			}
+		}
+
+		// Handle the next token.
+		var n int
+		switch next {
+		case 'n':
+			if jsonwire.ConsumeNull(self.buf[pos:]) == 0 {
+				pos, err = self.consumeLiteral(pos, "null")
+				if err != nil {
+					return Token{}, wrapSyntacticError(self, err, pos, +1)
+				}
+			} else {
+				pos += len("null")
+			}
+			if err = self.Tokens.appendLiteral(); err != nil {
+				return Token{}, wrapSyntacticError(self, err, pos-len("null"), +1) // report position at start of literal
+			}
+			self.prevStart, self.prevEnd = pos, pos
+			return Null, nil
+
+		case 'f':
+			if jsonwire.ConsumeFalse(self.buf[pos:]) == 0 {
+				pos, err = self.consumeLiteral(pos, "false")
+				if err != nil {
+					return Token{}, wrapSyntacticError(self, err, pos, +1)
+				}
+			} else {
+				pos += len("false")
+			}
+			if err = self.Tokens.appendLiteral(); err != nil {
+				return Token{}, wrapSyntacticError(self, err, pos-len("false"), +1) // report position at start of literal
+			}
+			self.prevStart, self.prevEnd = pos, pos
+			return False, nil
+
+		case 't':
+			if jsonwire.ConsumeTrue(self.buf[pos:]) == 0 {
+				pos, err = self.consumeLiteral(pos, "true")
+				if err != nil {
+					return Token{}, wrapSyntacticError(self, err, pos, +1)
+				}
+			} else {
+				pos += len("true")
+			}
+			if err = self.Tokens.appendLiteral(); err != nil {
+				return Token{}, wrapSyntacticError(self, err, pos-len("true"), +1) // report position at start of literal
+			}
+			self.prevStart, self.prevEnd = pos, pos
+			return True, nil
+
+		case '"':
+			var flags jsonwire.ValueFlags // TODO: Preserve this in Token?
+			if n = jsonwire.ConsumeSimpleString(self.buf[pos:]); n == 0 {
+				oldAbsPos := self.baseOffset + i64(pos)
+				pos, err = self.consumeString(&flags, pos)
+				newAbsPos := self.baseOffset + i64(pos)
+				n = int(newAbsPos - oldAbsPos)
+				if err != nil {
+					return Token{}, wrapSyntacticError(self, err, pos, +1)
+				}
+			} else {
+				pos += n
+			}
+			if self.Tokens.Last.NeedObjectName() {
+				if !self.Flags.Get(jsonflags.AllowDuplicateNames) {
+					if !self.Tokens.Last.isValidNamespace() {
+						return Token{}, wrapSyntacticError(self, errInvalidNamespace, pos-n, +1)
+					}
+					if self.Tokens.Last.isActiveNamespace() && !self.Namespaces.Last().insertQuoted(self.buf[pos-n:pos], flags.IsVerbatim()) {
+						err = wrapWithObjectName(ErrDuplicateName, self.buf[pos-n:pos])
+						return Token{}, wrapSyntacticError(self, err, pos-n, +1) // report position at start of string
+					}
+				}
+				self.Names.ReplaceLastQuotedOffset(pos - n) // only replace if insertQuoted succeeds
+			}
+			if err = self.Tokens.appendString(); err != nil {
+				return Token{}, wrapSyntacticError(self, err, pos-n, +1) // report position at start of string
+			}
+			self.prevStart, self.prevEnd = pos-n, pos
+			return Token{raw: &self.decodeBuffer, num: u64(self.previousOffsetStart())}, nil
+
+		case '0':
+			// NOTE: Since JSON numbers are not self-terminating,
+			// we need to make sure that the next byte is not part of a number.
+			if n = jsonwire.ConsumeSimpleNumber(self.buf[pos:]); n == 0 || self.needMore(pos+n) {
+				oldAbsPos := self.baseOffset + i64(pos)
+				pos, err = self.consumeNumber(pos)
+				newAbsPos := self.baseOffset + i64(pos)
+				n = int(newAbsPos - oldAbsPos)
+				if err != nil {
+					return Token{}, wrapSyntacticError(self, err, pos, +1)
+				}
+			} else {
+				pos += n
+			}
+			if err = self.Tokens.appendNumber(); err != nil {
+				return Token{}, wrapSyntacticError(self, err, pos-n, +1) // report position at start of number
+			}
+			self.prevStart, self.prevEnd = pos-n, pos
+			return Token{raw: &self.decodeBuffer, num: u64(self.previousOffsetStart())}, nil
+
+		case '{':
+			if err = self.Tokens.pushObject(); err != nil {
+				return Token{}, wrapSyntacticError(self, err, pos, +1)
+			}
+			self.Names.push()
+			if !self.Flags.Get(jsonflags.AllowDuplicateNames) {
+				self.Namespaces.push()
+			}
+			self.Flags.Clear(jsonflags.TagFlags) // tags only apply to current depth
+			pos += 1
+			self.prevStart, self.prevEnd = pos, pos
+			return BeginObject, nil
+
+		case '}':
+			if err = self.Tokens.popObject(); err != nil {
+				return Token{}, wrapSyntacticError(self, err, pos, +1)
+			}
+			self.Names.pop()
+			if !self.Flags.Get(jsonflags.AllowDuplicateNames) {
+				self.Namespaces.pop()
+			}
+			pos += 1
+			self.prevStart, self.prevEnd = pos, pos
+			return EndObject, nil
+
+		case '[':
+			if err = self.Tokens.pushArray(); err != nil {
+				return Token{}, wrapSyntacticError(self, err, pos, +1)
+			}
+			self.Flags.Clear(jsonflags.TagFlags) // tags only apply to current depth
+			pos += 1
+			self.prevStart, self.prevEnd = pos, pos
+			return BeginArray, nil
+
+		case ']':
+			if err = self.Tokens.popArray(); err != nil {
+				return Token{}, wrapSyntacticError(self, err, pos, +1)
+			}
+			pos += 1
+			self.prevStart, self.prevEnd = pos, pos
+			return EndArray, nil
+
+		default:
+			err = jsonwire.NewInvalidCharacterError(self.buf[pos:], "at start of value")
+			return Token{}, wrapSyntacticError(self, err, pos, +1)
+		}
+	}
+
+	mut fn ReadValue(flags *jsonwire.ValueFlags) (Value, error) {
+		// Determine the next kind.
+		var err error
+		var next Kind
+		pos := self.peekPos
+		if pos != 0 {
+			// Use cached peek result.
+			if self.peekErr != nil {
+				err := self.peekErr
+				self.peekPos, self.peekErr = 0, nil // possibly a transient I/O error
+				return nil, err
+			}
+			next = Kind(self.buf[pos]).normalize()
+			self.peekPos = 0 // reset cache
+		} else {
+			self.invalidatePreviousRead()
+			pos = self.prevEnd
+
+			// Consume leading whitespace.
+			pos += jsonwire.ConsumeWhitespace(self.buf[pos:])
+			if self.needMore(pos) {
+				if pos, err = self.consumeWhitespace(pos); err != nil {
+					if err == io.ErrUnexpectedEOF && self.Tokens.Depth() == 1 {
+						err = io.EOF // EOF possibly if no Tokens present after top-level value
+					}
+					return nil, wrapSyntacticError(self, err, pos, 0)
+				}
+			}
+
+			// Consume colon or comma.
+			var delim byte
+			if c := self.buf[pos]; c == ':' || c == ',' {
+				delim = c
+				pos += 1
+				pos += jsonwire.ConsumeWhitespace(self.buf[pos:])
+				if self.needMore(pos) {
+					if pos, err = self.consumeWhitespace(pos); err != nil {
+						err = wrapSyntacticError(self, err, pos, 0)
+						return nil, self.checkDelimBeforeIOError(delim, err)
+					}
+				}
+			}
+			next = Kind(self.buf[pos]).normalize()
+			if self.Tokens.needDelim(next) != delim {
+				return nil, self.checkDelim(delim, next)
+			}
+		}
+
+		// Handle the next value.
+		oldAbsPos := self.baseOffset + i64(pos)
+		pos, err = self.consumeValue(flags, pos, self.Tokens.Depth())
+		newAbsPos := self.baseOffset + i64(pos)
+		n := int(newAbsPos - oldAbsPos)
+		if err != nil {
+			return nil, wrapSyntacticError(self, err, pos, +1)
+		}
+		switch next {
+		case 'n', 't', 'f':
+			err = self.Tokens.appendLiteral()
+		case '"':
+			if self.Tokens.Last.NeedObjectName() {
+				if !self.Flags.Get(jsonflags.AllowDuplicateNames) {
+					if !self.Tokens.Last.isValidNamespace() {
+						err = errInvalidNamespace
+						break
+					}
+					if self.Tokens.Last.isActiveNamespace() && !self.Namespaces.Last().insertQuoted(self.buf[pos-n:pos], flags.IsVerbatim()) {
+						err = wrapWithObjectName(ErrDuplicateName, self.buf[pos-n:pos])
+						break
+					}
+				}
+				self.Names.ReplaceLastQuotedOffset(pos - n) // only replace if insertQuoted succeeds
+			}
+			err = self.Tokens.appendString()
+		case '0':
+			err = self.Tokens.appendNumber()
+		case '{':
+			if err = self.Tokens.pushObject(); err != nil {
+				break
+			}
+			if err = self.Tokens.popObject(); err != nil {
+				panic("BUG: popObject should never fail immediately after pushObject: " + err.Error())
+			}
+		case '[':
+			if err = self.Tokens.pushArray(); err != nil {
+				break
+			}
+			if err = self.Tokens.popArray(); err != nil {
+				panic("BUG: popArray should never fail immediately after pushArray: " + err.Error())
+			}
+		}
+		if err != nil {
+			return nil, wrapSyntacticError(self, err, pos-n, +1) // report position at start of value
+		}
+		self.prevEnd = pos
+		self.prevStart = pos - n
+		return self.buf[pos-n : pos : pos], nil
+	}
+
+	// CheckNextValue checks whether the next value is syntactically valid,
+	// but does not advance the read offset.
+	// If last, it verifies that the stream cleanly terminates with [io.EOF].
+	mut fn CheckNextValue(last bool) error {
+		self.PeekKind() // populates d.peekPos and d.peekErr
+		pos, err := self.peekPos, self.peekErr
+		self.peekPos, self.peekErr = 0, nil
+		if err != nil {
+			return err
+		}
+
+		var flags jsonwire.ValueFlags
+		if pos, err := self.consumeValue(&flags, pos, self.Tokens.Depth()); err != nil {
+			return wrapSyntacticError(self, err, pos, +1)
+		} else if last {
+			return self.checkEOF(pos)
+		}
+		return nil
+	}
+
+	// AtEOF reports whether the decoder is at EOF.
+	mut fn AtEOF() bool {
+		_, err := self.consumeWhitespace(self.prevEnd)
+		return err == io.ErrUnexpectedEOF
+	}
+
+	// CheckEOF verifies that the input has no more data.
+	mut fn CheckEOF() error {
+		return self.checkEOF(self.prevEnd)
+	}
+
+	mut fn checkEOF(pos int) error {
+		switch pos, err := self.consumeWhitespace(pos); err {
+		case nil:
+			err := jsonwire.NewInvalidCharacterError(self.buf[pos:], "after top-level value")
+			return wrapSyntacticError(self, err, pos, 0)
+		case io.ErrUnexpectedEOF:
+			return nil
+		default:
+			return err
+		}
+	}
+
+	// consumeWhitespace consumes all whitespace starting at d.buf[pos:].
+	// It returns the new position in d.buf immediately after the last whitespace.
+	// If it returns nil, there is guaranteed to at least be one unread byte.
+	//
+	// The following pattern is common in this implementation:
+	//
+	//	pos += jsonwire.ConsumeWhitespace(d.buf[pos:])
+	//	if d.needMore(pos) {
+	//		if pos, err = d.consumeWhitespace(pos); err != nil {
+	//			return ...
+	//		}
+	//	}
+	//
+	// It is difficult to simplify this without sacrificing performance since
+	// consumeWhitespace must be inlined. The body of the if statement is
+	// executed only in rare situations where we need to fetch more data.
+	// Since fetching may return an error, we also need to check the error.
+	mut fn consumeWhitespace(pos int) (newPos int, err error) {
+		for {
+			pos += jsonwire.ConsumeWhitespace(self.buf[pos:])
+			if self.needMore(pos) {
+				absPos := self.baseOffset + i64(pos)
+				err = self.fetch() // will mutate d.buf and invalidate pos
+				pos = int(absPos - self.baseOffset)
+				if err != nil {
+					return pos, err
+				}
+				continue
+			}
+			return pos, nil
+		}
+	}
+
+	// consumeValue consumes a single JSON value starting at d.buf[pos:].
+	// It returns the new position in d.buf immediately after the value.
+	mut fn consumeValue(flags *jsonwire.ValueFlags, pos, depth int) (newPos int, err error) {
+		for {
+			var n int
+			var err error
+			switch next := Kind(self.buf[pos]).normalize(); next {
+			case 'n':
+				if n = jsonwire.ConsumeNull(self.buf[pos:]); n == 0 {
+					n, err = jsonwire.ConsumeLiteral(self.buf[pos:], "null")
+				}
+			case 'f':
+				if n = jsonwire.ConsumeFalse(self.buf[pos:]); n == 0 {
+					n, err = jsonwire.ConsumeLiteral(self.buf[pos:], "false")
+				}
+			case 't':
+				if n = jsonwire.ConsumeTrue(self.buf[pos:]); n == 0 {
+					n, err = jsonwire.ConsumeLiteral(self.buf[pos:], "true")
+				}
+			case '"':
+				if n = jsonwire.ConsumeSimpleString(self.buf[pos:]); n == 0 {
+					return self.consumeString(flags, pos)
+				}
+			case '0':
+				// NOTE: Since JSON numbers are not self-terminating,
+				// we need to make sure that the next byte is not part of a number.
+				if n = jsonwire.ConsumeSimpleNumber(self.buf[pos:]); n == 0 || self.needMore(pos+n) {
+					return self.consumeNumber(pos)
+				}
+			case '{':
+				return self.consumeObject(flags, pos, depth)
+			case '[':
+				return self.consumeArray(flags, pos, depth)
+			default:
+				if (self.Tokens.Last.isObject() && next == ']') || (self.Tokens.Last.isArray() && next == '}') {
+					return pos, errMismatchDelim
+				}
+				return pos, jsonwire.NewInvalidCharacterError(self.buf[pos:], "at start of value")
+			}
+			if err == io.ErrUnexpectedEOF {
+				absPos := self.baseOffset + i64(pos)
+				err = self.fetch() // will mutate d.buf and invalidate pos
+				pos = int(absPos - self.baseOffset)
+				if err != nil {
+					return pos + n, err
+				}
+				continue
+			}
+			return pos + n, err
+		}
+	}
+
+	// consumeLiteral consumes a single JSON literal starting at d.buf[pos:].
+	// It returns the new position in d.buf immediately after the literal.
+	mut fn consumeLiteral(pos int, lit string) (newPos int, err error) {
+		for {
+			n, err := jsonwire.ConsumeLiteral(self.buf[pos:], lit)
+			if err == io.ErrUnexpectedEOF {
+				absPos := self.baseOffset + i64(pos)
+				err = self.fetch() // will mutate d.buf and invalidate pos
+				pos = int(absPos - self.baseOffset)
+				if err != nil {
+					return pos + n, err
+				}
+				continue
+			}
+			return pos + n, err
+		}
+	}
+
+	// consumeString consumes a single JSON string starting at d.buf[pos:].
+	// It returns the new position in d.buf immediately after the string.
+	mut fn consumeString(flags *jsonwire.ValueFlags, pos int) (newPos int, err error) {
+		var n int
+		for {
+			n, err = jsonwire.ConsumeStringResumable(flags, self.buf[pos:], n, !self.Flags.Get(jsonflags.AllowInvalidUTF8))
+			if err == io.ErrUnexpectedEOF {
+				absPos := self.baseOffset + i64(pos)
+				err = self.fetch() // will mutate d.buf and invalidate pos
+				pos = int(absPos - self.baseOffset)
+				if err != nil {
+					return pos + n, err
+				}
+				continue
+			}
+			return pos + n, err
+		}
+	}
+
+	// consumeNumber consumes a single JSON number starting at d.buf[pos:].
+	// It returns the new position in d.buf immediately after the number.
+	mut fn consumeNumber(pos int) (newPos int, err error) {
+		var n int
+		var state jsonwire.ConsumeNumberState
+		for {
+			n, state, err = jsonwire.ConsumeNumberResumable(self.buf[pos:], n, state)
+			// NOTE: Since JSON numbers are not self-terminating,
+			// we need to make sure that the next byte is not part of a number.
+			if err == io.ErrUnexpectedEOF || self.needMore(pos+n) {
+				mayTerminate := err == nil
+				absPos := self.baseOffset + i64(pos)
+				err = self.fetch() // will mutate d.buf and invalidate pos
+				pos = int(absPos - self.baseOffset)
+				if err != nil {
+					if mayTerminate && err == io.ErrUnexpectedEOF {
+						return pos + n, nil
+					}
+					return pos, err
+				}
+				continue
+			}
+			return pos + n, err
+		}
+	}
+
+	// consumeObject consumes a single JSON object starting at d.buf[pos:].
+	// It returns the new position in d.buf immediately after the object.
+	mut fn consumeObject(flags *jsonwire.ValueFlags, pos, depth int) (newPos int, err error) {
+		var n int
+		var names *objectNamespace
+		if !self.Flags.Get(jsonflags.AllowDuplicateNames) {
+			self.Namespaces.push()
+			defer self.Namespaces.pop()
+			names = self.Namespaces.Last()
+		}
+
+		// Handle before start.
+		if uint(pos) >= uint(len(self.buf)) || self.buf[pos] != '{' {
+			panic("BUG: consumeObject must be called with a buffer that starts with '{'")
+		} else if depth == maxNestingDepth+1 {
+			return pos, errMaxDepth
+		}
+		pos++
+
+		// Handle after start.
+		pos += jsonwire.ConsumeWhitespace(self.buf[pos:])
+		if self.needMore(pos) {
+			if pos, err = self.consumeWhitespace(pos); err != nil {
+				return pos, err
+			}
+		}
+		if self.buf[pos] == '}' {
+			pos++
+			return pos, nil
+		}
+
+		depth++
+		for {
+			// Handle before name.
+			pos += jsonwire.ConsumeWhitespace(self.buf[pos:])
+			if self.needMore(pos) {
+				if pos, err = self.consumeWhitespace(pos); err != nil {
+					return pos, err
+				}
+			}
+			var flags2 jsonwire.ValueFlags
+			if n = jsonwire.ConsumeSimpleString(self.buf[pos:]); n == 0 {
+				oldAbsPos := self.baseOffset + i64(pos)
+				pos, err = self.consumeString(&flags2, pos)
+				newAbsPos := self.baseOffset + i64(pos)
+				n = int(newAbsPos - oldAbsPos)
+				flags.Join(flags2)
+				if err != nil {
+					return pos, err
+				}
+			} else {
+				pos += n
+			}
+			quotedName := self.buf[pos-n : pos]
+			if !self.Flags.Get(jsonflags.AllowDuplicateNames) && !names.insertQuoted(quotedName, flags2.IsVerbatim()) {
+				return pos - n, wrapWithObjectName(ErrDuplicateName, quotedName)
+			}
+
+			// Handle after name.
+			pos += jsonwire.ConsumeWhitespace(self.buf[pos:])
+			if self.needMore(pos) {
+				if pos, err = self.consumeWhitespace(pos); err != nil {
+					return pos, wrapWithObjectName(err, quotedName)
+				}
+			}
+			if self.buf[pos] != ':' {
+				err := jsonwire.NewInvalidCharacterError(self.buf[pos:], "after object name (expecting ':')")
+				return pos, wrapWithObjectName(err, quotedName)
+			}
+			pos++
+
+			// Handle before value.
+			pos += jsonwire.ConsumeWhitespace(self.buf[pos:])
+			if self.needMore(pos) {
+				if pos, err = self.consumeWhitespace(pos); err != nil {
+					return pos, wrapWithObjectName(err, quotedName)
+				}
+			}
+			pos, err = self.consumeValue(flags, pos, depth)
+			if err != nil {
+				return pos, wrapWithObjectName(err, quotedName)
+			}
+
+			// Handle after value.
+			pos += jsonwire.ConsumeWhitespace(self.buf[pos:])
+			if self.needMore(pos) {
+				if pos, err = self.consumeWhitespace(pos); err != nil {
+					return pos, err
+				}
+			}
+			switch self.buf[pos] {
+			case ',':
+				pos++
+				continue
+			case '}':
+				pos++
+				return pos, nil
+			default:
+				return pos, jsonwire.NewInvalidCharacterError(self.buf[pos:], "after object value (expecting ',' or '}')")
+			}
+		}
+	}
+
+	// consumeArray consumes a single JSON array starting at d.buf[pos:].
+	// It returns the new position in d.buf immediately after the array.
+	mut fn consumeArray(flags *jsonwire.ValueFlags, pos, depth int) (newPos int, err error) {
+		// Handle before start.
+		if uint(pos) >= uint(len(self.buf)) || self.buf[pos] != '[' {
+			panic("BUG: consumeArray must be called with a buffer that starts with '['")
+		} else if depth == maxNestingDepth+1 {
+			return pos, errMaxDepth
+		}
+		pos++
+
+		// Handle after start.
+		pos += jsonwire.ConsumeWhitespace(self.buf[pos:])
+		if self.needMore(pos) {
+			if pos, err = self.consumeWhitespace(pos); err != nil {
+				return pos, err
+			}
+		}
+		if self.buf[pos] == ']' {
+			pos++
+			return pos, nil
+		}
+
+		var idx i64
+		depth++
+		for {
+			// Handle before value.
+			pos += jsonwire.ConsumeWhitespace(self.buf[pos:])
+			if self.needMore(pos) {
+				if pos, err = self.consumeWhitespace(pos); err != nil {
+					return pos, err
+				}
+			}
+			pos, err = self.consumeValue(flags, pos, depth)
+			if err != nil {
+				return pos, wrapWithArrayIndex(err, idx)
+			}
+
+			// Handle after value.
+			pos += jsonwire.ConsumeWhitespace(self.buf[pos:])
+			if self.needMore(pos) {
+				if pos, err = self.consumeWhitespace(pos); err != nil {
+					return pos, err
+				}
+			}
+			switch self.buf[pos] {
+			case ',':
+				pos++
+				idx++
+				continue
+			case ']':
+				pos++
+				return pos, nil
+			default:
+				return pos, jsonwire.NewInvalidCharacterError(self.buf[pos:], "after array element (expecting ',' or ']')")
+			}
+		}
+	}
+
+	mut fn AppendStackPointer(b []byte, where int) []byte {
+		self.Names.copyQuotedBuffer(self.buf)
+		return self.state.appendStackPointer(b, where)
+	}
+}
+
+// decodeBuffer is a buffer split into 4 segments:
+//
+//   - buf[0:prevEnd]         // already read portion of the buffer
+//   - buf[prevStart:prevEnd] // previously read value
+//   - buf[prevEnd:len(buf)]  // unread portion of the buffer
+//   - buf[len(buf):cap(buf)] // unused portion of the buffer
+//
+// Invariants:
+//
+//	0 ≤ prevStart ≤ prevEnd ≤ len(buf) ≤ cap(buf)
+struct decodeBuffer {
+	peekPos int   // non-zero if valid offset into buf for start of next token
+	peekErr error // implies peekPos is -1
+
+	buf       []byte // may alias rd if it is a bytes.Buffer
+	prevStart int
+	prevEnd   int
+
+	// baseOffset is added to prevStart and prevEnd to obtain
+	// the absolute offset relative to the start of io.Reader stream.
+	baseOffset i64
+
+	rd io.Reader
+
+	// invalidatePreviousRead invalidates buffers returned by Peek and Read calls
+	// so that the first byte is an invalid character.
+	// This Hyrum-proofs the API against faulty application code that assumes
+	// values returned by ReadValue remain valid past subsequent Read calls.
+	mut fn invalidatePreviousRead() {
+		// Avoid mutating the buffer if d.rd is nil which implies that d.buf
+		// is provided by the user code and may not expect mutations.
+		isBytesBuffer := fn(r io.Reader) bool {
+			_, ok := r.(*bytes.Buffer)
+			return ok
+		}
+		if self.rd != nil && !isBytesBuffer(self.rd) && self.prevStart < self.prevEnd && uint(self.prevStart) < uint(len(self.buf)) {
+			self.buf[self.prevStart] = invalidateBufferByte
+			self.prevStart = self.prevEnd
+		}
+	}
+
+	// needMore reports whether there are no more unread bytes.
+	mut fn needMore(pos int) bool {
+		// NOTE: The arguments and logic are kept simple to keep this inlinable.
+		return pos == len(self.buf)
+	}
+
+	mut fn offsetAt(pos int) i64     { return self.baseOffset + i64(pos) }
+
+	mut fn previousOffsetStart() i64 { return self.baseOffset + i64(self.prevStart) }
+
+	mut fn previousOffsetEnd() i64   { return self.baseOffset + i64(self.prevEnd) }
+
+	mut fn previousBuffer() []byte     { return self.buf[self.prevStart:self.prevEnd] }
+
+	mut fn unreadBuffer() []byte       { return self.buf[self.prevEnd:len(self.buf)] }
+
+	// PreviousTokenOrValue returns the previously read token or value
+	// unless it has been invalidated by a call to PeekKind.
+	// If a token is just a delimiter, then this returns a 1-byte buffer.
+	// This method is used for error reporting at the semantic layer.
+	mut fn PreviousTokenOrValue() []byte {
+		b := self.previousBuffer()
+		// If peek was called, then the previous token or buffer is invalidated.
+		if self.peekPos > 0 || len(b) > 0 && b[0] == invalidateBufferByte {
+			return nil
+		}
+		// ReadToken does not preserve the buffer for null, bools, or delimiters.
+		// Manually re-construct that buffer.
+		if len(b) == 0 {
+			b = self.buf[:self.prevEnd] // entirety of the previous buffer
+			for _, tok := range []string{"null", "false", "true", "{", "}", "[", "]"} {
+				if len(b) >= len(tok) && string(b[len(b)-len(tok):]) == tok {
+					return b[len(b)-len(tok):]
+				}
+			}
+		}
+		return b
+	}
+}
+
+// NewDecoder constructs a new streaming decoder reading from r.
+//
+// If r is a [bytes.Buffer], then the decoder parses directly from the buffer
+// without first copying the contents to an intermediate buffer.
+// Additional writes to the buffer must not occur while the decoder is in use.
+fn NewDecoder(r io.Reader, opts ...Options) *Decoder {
+	d := new(Decoder)
+	d.Reset(r, opts...)
+	return d
+}
+
+var errBufferWriteAfterNext = errors.New("invalid bytes.Buffer.Write call after calling bytes.Buffer.Next")
+
+const invalidateBufferByte = '#' // invalid starting character for JSON grammar
+
+
+
+
+
+

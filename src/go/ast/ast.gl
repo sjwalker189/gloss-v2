@@ -1,0 +1,1310 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package ast declares the types used to represent syntax trees for Go
+// packages.
+//
+// Syntax trees may be constructed directly, but they are typically
+// produced from Go source code by the parser; see the
+// [go/parser.ParseFile] function.
+package ast
+
+import (
+	"go/token"
+	"strings"
+)
+
+// ----------------------------------------------------------------------------
+// Interfaces
+//
+// There are 3 main classes of nodes: Expressions and type nodes,
+// statement nodes, and declaration nodes. The node names usually
+// match the corresponding Go spec production names to which they
+// correspond. The node fields correspond to the individual parts
+// of the respective productions.
+//
+// All nodes contain position information marking the beginning of
+// the corresponding source text segment; it is accessible via the
+// Pos accessor method. Nodes may contain additional position info
+// for language constructs where comments may be found between parts
+// of the construct (typically any larger, parenthesized subpart).
+// That position information is needed to properly position comments
+// when printing the construct.
+
+// All node types implement the Node interface.
+interface Node {
+	Pos() token.Pos // position of first character belonging to the node
+	End() token.Pos // position of first character immediately after the node
+}
+
+// All expression nodes implement the Expr interface.
+interface Expr {
+	Node
+	exprNode()
+}
+
+// All statement nodes implement the Stmt interface.
+interface Stmt {
+	Node
+	stmtNode()
+}
+
+// All declaration nodes implement the Decl interface.
+interface Decl {
+	Node
+	declNode()
+}
+
+// ----------------------------------------------------------------------------
+// Comments
+
+// A Comment node represents a single //-style or /*-style comment.
+//
+// The Text field contains the comment text without carriage returns (\r) that
+// may have been present in the source. Because a comment's end position is
+// computed using len(Text), the position reported by [Comment.End] does not match the
+// true source end position for comments containing carriage returns.
+struct Comment {
+	pub Slash token.Pos // position of "/" starting the comment
+	pub Text  string    // comment text (excluding '\n' for //-style comments)
+
+	mut fn Pos() token.Pos { return self.Slash }
+
+	mut fn End() token.Pos { return token.Pos(int(self.Slash) + len(self.Text)) }
+}
+
+
+// A CommentGroup represents a sequence of comments
+// with no other tokens and no empty lines between.
+struct CommentGroup {
+	pub List []*Comment // len(List) > 0
+
+	mut fn Pos() token.Pos { return self.List[0].Pos() }
+
+	mut fn End() token.Pos { return self.List[len(self.List)-1].End() }
+
+	// Text returns the text of the comment.
+	// Comment markers (//, /*, and */), the first space of a line comment, and
+	// leading and trailing empty lines are removed.
+	// Comment directives like "//line" and "//go:noinline" are also removed.
+	// Multiple empty lines are reduced to one, and trailing space on lines is trimmed.
+	// Unless the result is empty, it is newline-terminated.
+	mut fn Text() string {
+		if self == nil {
+			return ""
+		}
+		comments := make([]string, len(self.List))
+		for i, c := range self.List {
+			comments[i] = c.Text
+		}
+
+		lines := make([]string, 0, 10) // most comments are less than 10 lines
+		for _, c := range comments {
+			// Remove comment markers.
+			// The parser has given us exactly the comment text.
+			switch c[1] {
+			case '/':
+				//-style comment (no newline at the end)
+				c = c[2:]
+				if len(c) == 0 {
+					// empty line
+					break
+				}
+				if c[0] == ' ' {
+					// strip first space - required for Example tests
+					c = c[1:]
+					break
+				}
+				if isDirective(c) {
+					// Ignore //go:noinline, //line, and so on.
+					continue
+				}
+			case '*':
+				/*-style comment */
+				c = c[2 : len(c)-2]
+			}
+
+			// Split on newlines.
+			cl := strings.SplitSeq(c, "\n")
+
+			// Walk lines, stripping trailing white space and adding to list.
+			for l := range cl {
+				lines = append(lines, stripTrailingWhitespace(l))
+			}
+		}
+
+		// Remove leading blank lines; convert runs of
+		// interior blank lines to a single blank line.
+		n := 0
+		for _, line := range lines {
+			if line != "" || n > 0 && lines[n-1] != "" {
+				lines[n] = line
+				n++
+			}
+		}
+		lines = lines[0:n]
+
+		// Add final "" entry to get trailing newline from Join.
+		if n > 0 && lines[n-1] != "" {
+			lines = append(lines, "")
+		}
+
+		return strings.Join(lines, "\n")
+	}
+}
+
+
+fn isWhitespace(ch byte) bool { return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' }
+
+fn stripTrailingWhitespace(s string) string {
+	i := len(s)
+	for i > 0 && isWhitespace(s[i-1]) {
+		i--
+	}
+	return s[0:i]
+}
+
+// isDirective reports whether c is a comment directive.
+// This code is also in go/printer.
+fn isDirective(c string) bool {
+	// "//line " is a line directive.
+	// "//extern " is for gccgo.
+	// "//export " is for cgo.
+	// (The // has been removed.)
+	if strings.HasPrefix(c, "line ") || strings.HasPrefix(c, "extern ") || strings.HasPrefix(c, "export ") {
+		return true
+	}
+
+	// "//[a-z0-9]+:[a-z0-9]"
+	// (The // has been removed.)
+	colon := strings.Index(c, ":")
+	if colon <= 0 || colon+1 >= len(c) {
+		return false
+	}
+	for i := 0; i <= colon+1; i++ {
+		if i == colon {
+			continue
+		}
+		b := c[i]
+		if !('a' <= b && b <= 'z' || '0' <= b && b <= '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// ----------------------------------------------------------------------------
+// Expressions and types
+
+// A Field represents a Field declaration list in a struct type,
+// a method list in an interface type, or a parameter/result declaration
+// in a signature.
+// [Field.Names] is nil for unnamed parameters (parameter lists which only contain types)
+// and embedded struct fields. In the latter case, the field name is the type name.
+struct Field {
+	pub Doc     *CommentGroup // associated documentation; or nil
+	pub Names   []*Ident      // field/method/(type) parameter names; or nil
+	pub Type    Expr          // field/method/parameter type; or nil
+	pub Tag     *BasicLit     // field tag; or nil
+	pub Comment *CommentGroup // line comments; or nil
+
+	mut fn Pos() token.Pos {
+		if len(self.Names) > 0 {
+			return self.Names[0].Pos()
+		}
+		if self.Type != nil {
+			return self.Type.Pos()
+		}
+		return token.NoPos
+	}
+
+	mut fn End() token.Pos {
+		if self.Tag != nil {
+			return self.Tag.End()
+		}
+		if self.Type != nil {
+			return self.Type.End()
+		}
+		if len(self.Names) > 0 {
+			return self.Names[len(self.Names)-1].End()
+		}
+		return token.NoPos
+	}
+}
+
+// A FieldList represents a list of Fields, enclosed by parentheses,
+// curly braces, or square brackets.
+struct FieldList {
+	pub Opening token.Pos // position of opening parenthesis/brace/bracket, if any
+	pub List    []*Field  // field list; or nil
+	pub Closing token.Pos // position of closing parenthesis/brace/bracket, if any
+
+	mut fn Pos() token.Pos {
+		if self.Opening.IsValid() {
+			return self.Opening
+		}
+		// the list should not be empty in this case;
+		// be conservative and guard against bad ASTs
+		if len(self.List) > 0 {
+			return self.List[0].Pos()
+		}
+		return token.NoPos
+	}
+
+	mut fn End() token.Pos {
+		if self.Closing.IsValid() {
+			return self.Closing + 1
+		}
+		// the list should not be empty in this case;
+		// be conservative and guard against bad ASTs
+		if n := len(self.List); n > 0 {
+			return self.List[n-1].End()
+		}
+		return token.NoPos
+	}
+
+	// NumFields returns the number of parameters or struct fields represented by a [FieldList].
+	mut fn NumFields() int {
+		n := 0
+		if self != nil {
+			for _, g := range self.List {
+				m := len(g.Names)
+				if m == 0 {
+					m = 1
+				}
+				n += m
+			}
+		}
+		return n
+	}
+}
+
+// An expression is represented by a tree consisting of one
+// or more of the following concrete expression nodes.
+
+	// A BadExpr node is a placeholder for an expression containing
+	// syntax errors for which a correct expression node cannot be
+	// created.
+	//
+	struct BadExpr {
+		pub From, To token.Pos // position range of bad expression
+
+	mut fn Pos() token.Pos  { return self.From }
+
+	mut fn End() token.Pos { return self.To }
+
+	// exprNode() ensures that only expression/type nodes can be
+	// assigned to an Expr.
+	mut fn exprNode()        {}
+	}
+
+	// An Ident node represents an identifier.
+	struct Ident {
+		pub NamePos token.Pos // identifier position
+		pub Name    string    // identifier name
+		pub Obj     *Object   // denoted object, or nil. Deprecated: see Object.
+
+	mut fn Pos() token.Pos    { return self.NamePos }
+
+	mut fn End() token.Pos   { return token.Pos(int(self.NamePos) + len(self.Name)) }
+
+	mut fn exprNode()          {}
+
+	// IsExported reports whether id starts with an upper-case letter.
+	mut fn IsExported() bool { return token.IsExported(self.Name) }
+
+	mut fn String() string {
+		if self != nil {
+			return self.Name
+		}
+		return "<nil>"
+	}
+	}
+
+	// An Ellipsis node stands for the "..." type in a
+	// parameter list or the "..." length in an array type.
+	//
+	struct Ellipsis {
+		pub Ellipsis token.Pos // position of "..."
+		pub Elt      Expr      // ellipsis element type (parameter lists only); or nil
+
+	mut fn Pos() token.Pos { return self.Ellipsis }
+
+	mut fn End() token.Pos {
+		if self.Elt != nil {
+			return self.Elt.End()
+		}
+		return self.Ellipsis + 3 // len("...")
+	}
+
+	mut fn exprNode()       {}
+	}
+
+	// A BasicLit node represents a literal of basic type.
+	//
+	// Note that for the CHAR and STRING kinds, the literal is stored
+	// with its quotes. For example, for a double-quoted STRING, the
+	// first and the last rune in the Value field will be ". The
+	// [strconv.Unquote] and [strconv.UnquoteChar] functions can be
+	// used to unquote STRING and CHAR values, respectively.
+	//
+	// For raw string literals (Kind == token.STRING && Value[0] == '`'),
+	// the Value field contains the string text without carriage returns (\r) that
+	// may have been present in the source.
+	struct BasicLit {
+		pub ValuePos token.Pos   // literal position
+		pub ValueEnd token.Pos   // position immediately after the literal
+		pub Kind     token.Token // token.INT, token.FLOAT, token.IMAG, token.CHAR, or token.STRING
+		pub Value    string      // literal string; e.g. 42, 0x7f, 3.14, 1e-9, 2.4i, 'a', '\x7f', "foo" or `\m\n\o`
+
+	mut fn Pos() token.Pos { return self.ValuePos }
+
+	mut fn End() token.Pos {
+		if !self.ValueEnd.IsValid() {
+			// Not from parser; use a heuristic.
+			// (Incorrect for `...` containing \r\n;
+			// see https://go.dev/issue/76031.)
+			return token.Pos(int(self.ValuePos) + len(self.Value))
+		}
+		return self.ValueEnd
+	}
+
+	mut fn exprNode()       {}
+	}
+
+	// A FuncLit node represents a function literal.
+	struct FuncLit {
+		pub Type *FuncType  // function type
+		pub Body *BlockStmt // function body
+
+	mut fn Pos() token.Pos  { return self.Type.Pos() }
+
+	mut fn End() token.Pos        { return self.Body.End() }
+
+	mut fn exprNode()        {}
+	}
+
+	// A CompositeLit node represents a composite literal.
+	struct CompositeLit {
+		pub Type       Expr      // literal type; or nil
+		pub Lbrace     token.Pos // position of "{"
+		pub Elts       []Expr    // list of composite elements; or nil
+		pub Rbrace     token.Pos // position of "}"
+		pub Incomplete bool      // true if (source) expressions are missing in the Elts list
+
+	mut fn Pos() token.Pos {
+		if self.Type != nil {
+			return self.Type.Pos()
+		}
+		return self.Lbrace
+	}
+
+	mut fn End() token.Pos   { return self.Rbrace + 1 }
+
+	mut fn exprNode()   {}
+	}
+
+	// A ParenExpr node represents a parenthesized expression.
+	struct ParenExpr {
+		pub Lparen token.Pos // position of "("
+		pub X      Expr      // parenthesized expression
+		pub Rparen token.Pos // position of ")"
+
+	mut fn Pos() token.Pos      { return self.Lparen }
+
+	mut fn End() token.Pos      { return self.Rparen + 1 }
+
+	mut fn exprNode()      {}
+	}
+
+	// A SelectorExpr node represents an expression followed by a selector.
+	struct SelectorExpr {
+		pub X   Expr   // expression
+		pub Sel *Ident // field selector
+
+	mut fn Pos() token.Pos   { return self.X.Pos() }
+
+	mut fn End() token.Pos   { return self.Sel.End() }
+
+	mut fn exprNode()   {}
+	}
+
+	// An IndexExpr node represents an expression followed by an index.
+	struct IndexExpr {
+		pub X      Expr      // expression
+		pub Lbrack token.Pos // position of "["
+		pub Index  Expr      // index expression
+		pub Rbrack token.Pos // position of "]"
+
+	mut fn Pos() token.Pos      { return self.X.Pos() }
+
+	mut fn End() token.Pos      { return self.Rbrack + 1 }
+
+	mut fn exprNode()      {}
+	}
+
+	// An IndexListExpr node represents an expression followed by multiple
+	// indices.
+	struct IndexListExpr {
+		pub X       Expr      // expression
+		pub Lbrack  token.Pos // position of "["
+		pub Indices []Expr    // index expressions
+		pub Rbrack  token.Pos // position of "]"
+
+	mut fn Pos() token.Pos  { return self.X.Pos() }
+
+	mut fn End() token.Pos  { return self.Rbrack + 1 }
+
+	mut fn exprNode()  {}
+	}
+
+	// A SliceExpr node represents an expression followed by slice indices.
+	struct SliceExpr {
+		pub X      Expr      // expression
+		pub Lbrack token.Pos // position of "["
+		pub Low    Expr      // begin of slice range; or nil
+		pub High   Expr      // end of slice range; or nil
+		pub Max    Expr      // maximum capacity of slice; or nil
+		pub Slice3 bool      // true if 3-index slice (2 colons present)
+		pub Rbrack token.Pos // position of "]"
+
+	mut fn Pos() token.Pos      { return self.X.Pos() }
+
+	mut fn End() token.Pos      { return self.Rbrack + 1 }
+
+	mut fn exprNode()      {}
+	}
+
+	// A TypeAssertExpr node represents an expression followed by a
+	// type assertion.
+	//
+	struct TypeAssertExpr {
+		pub X      Expr      // expression
+		pub Lparen token.Pos // position of "("
+		pub Type   Expr      // asserted type; nil means type switch X.(type)
+		pub Rparen token.Pos // position of ")"
+
+	mut fn Pos() token.Pos { return self.X.Pos() }
+
+	mut fn End() token.Pos { return self.Rparen + 1 }
+
+	mut fn exprNode() {}
+	}
+
+	// A CallExpr node represents an expression followed by an argument list.
+	struct CallExpr {
+		pub Fun      Expr      // function expression
+		pub Lparen   token.Pos // position of "("
+		pub Args     []Expr    // function arguments; or nil
+		pub Ellipsis token.Pos // position of "..." (token.NoPos if there is no "...")
+		pub Rparen   token.Pos // position of ")"
+
+	mut fn Pos() token.Pos       { return self.Fun.Pos() }
+
+	mut fn End() token.Pos       { return self.Rparen + 1 }
+
+	mut fn exprNode()       {}
+	}
+
+	// A StarExpr node represents an expression of the form "*" Expression.
+	// Semantically it could be a unary "*" expression, or a pointer type.
+	//
+	struct StarExpr {
+		pub Star token.Pos // position of "*"
+		pub X    Expr      // operand
+
+	mut fn Pos() token.Pos       { return self.Star }
+
+	mut fn End() token.Pos       { return self.X.End() }
+
+	mut fn exprNode()       {}
+	}
+
+	// A UnaryExpr node represents a unary expression.
+	// Unary "*" expressions are represented via StarExpr nodes.
+	//
+	struct UnaryExpr {
+		pub OpPos token.Pos   // position of Op
+		pub Op    token.Token // operator
+		pub X     Expr        // operand
+
+	mut fn Pos() token.Pos      { return self.OpPos }
+
+	mut fn End() token.Pos      { return self.X.End() }
+
+	mut fn exprNode()      {}
+	}
+
+	// A BinaryExpr node represents a binary expression.
+	struct BinaryExpr {
+		pub X     Expr        // left operand
+		pub OpPos token.Pos   // position of Op
+		pub Op    token.Token // operator
+		pub Y     Expr        // right operand
+
+	mut fn Pos() token.Pos     { return self.X.Pos() }
+
+	mut fn End() token.Pos     { return self.Y.End() }
+
+	mut fn exprNode()     {}
+	}
+
+	// A KeyValueExpr node represents (key : value) pairs
+	// in composite literals.
+	//
+	struct KeyValueExpr {
+		pub Key   Expr
+		pub Colon token.Pos // position of ":"
+		pub Value Expr
+
+	mut fn Pos() token.Pos   { return self.Key.Pos() }
+
+	mut fn End() token.Pos   { return self.Value.End() }
+
+	mut fn exprNode()   {}
+	}
+
+
+// The direction of a channel type is indicated by a bit
+// mask including one or both of the following constants.
+type ChanDir int
+
+const (
+	SEND ChanDir = 1 << iota
+	RECV
+)
+
+// A type is represented by a tree consisting of one
+// or more of the following type-specific expression
+// nodes.
+
+	// An ArrayType node represents an array or slice type.
+	struct ArrayType {
+		pub Lbrack token.Pos // position of "["
+		pub Len    Expr      // Ellipsis node for [...]T array types, nil for slice types
+		pub Elt    Expr      // element type
+
+	mut fn Pos() token.Pos      { return self.Lbrack }
+
+	mut fn End() token.Pos      { return self.Elt.End() }
+
+	mut fn exprNode()     {}
+	}
+
+	// A StructType node represents a struct type.
+	struct StructType {
+		pub Struct     token.Pos  // position of "struct" keyword
+		pub Fields     *FieldList // list of field declarations
+		pub Incomplete bool       // true if (source) fields are missing in the Fields list
+
+	mut fn Pos() token.Pos     { return self.Struct }
+
+	mut fn End() token.Pos     { return self.Fields.End() }
+
+	mut fn exprNode()    {}
+	}
+
+	// Pointer types are represented via StarExpr nodes.
+
+	// A FuncType node represents a function type.
+	struct FuncType {
+		pub Func       token.Pos  // position of "func" keyword (token.NoPos if there is no "func")
+		pub TypeParams *FieldList // type parameters; or nil
+		pub Params     *FieldList // (incoming) parameters; non-nil
+		pub Results    *FieldList // (outgoing) results; or nil
+
+	mut fn Pos() token.Pos {
+		if self.Func.IsValid() || self.Params == nil { // see issue 3870
+			return self.Func
+		}
+		return self.Params.Pos() // interface method declarations have no "func" keyword
+	}
+
+	mut fn End() token.Pos {
+		if self.Results != nil {
+			return self.Results.End()
+		}
+		return self.Params.End()
+	}
+
+	mut fn exprNode()      {}
+	}
+
+	// An InterfaceType node represents an interface type.
+	struct InterfaceType {
+		pub Interface  token.Pos  // position of "interface" keyword
+		pub Methods    *FieldList // list of embedded interfaces, methods, or types
+		pub Incomplete bool       // true if (source) methods or types are missing in the Methods list
+
+	mut fn Pos() token.Pos { return self.Interface }
+
+	mut fn End() token.Pos { return self.Methods.End() }
+
+	mut fn exprNode() {}
+	}
+
+	// A MapType node represents a map type.
+	struct MapType {
+		pub Map   token.Pos // position of "map" keyword
+		pub Key   Expr
+		pub Value Expr
+
+	mut fn Pos() token.Pos       { return self.Map }
+
+	mut fn End() token.Pos       { return self.Value.End() }
+
+	mut fn exprNode()       {}
+	}
+
+	// A ChanType node represents a channel type.
+	struct ChanType {
+		pub Begin token.Pos // position of "chan" keyword or "<-" (whichever comes first)
+		pub Arrow token.Pos // position of "<-" (token.NoPos if there is no "<-")
+		pub Dir   ChanDir   // channel direction
+		pub Value Expr      // value type
+
+	mut fn Pos() token.Pos      { return self.Begin }
+
+	mut fn End() token.Pos      { return self.Value.End() }
+
+	mut fn exprNode()      {}
+	}
+
+
+// Pos and End implementations for expression/type nodes.
+
+
+
+
+
+// ----------------------------------------------------------------------------
+// Convenience functions for Idents
+
+// NewIdent creates a new [Ident] without position.
+// Useful for ASTs generated by code other than the Go parser.
+fn NewIdent(name string) *Ident { return &Ident{token.NoPos, name, nil} }
+
+// IsExported reports whether name starts with an upper-case letter.
+fn IsExported(name string) bool { return token.IsExported(name) }
+
+// ----------------------------------------------------------------------------
+// Statements
+
+// A statement is represented by a tree consisting of one
+// or more of the following concrete statement nodes.
+
+	// A BadStmt node is a placeholder for statements containing
+	// syntax errors for which no correct statement nodes can be
+	// created.
+	//
+	struct BadStmt {
+		pub From, To token.Pos // position range of bad statement
+
+	mut fn Pos() token.Pos        { return self.From }
+
+	mut fn End() token.Pos  { return self.To }
+
+	// stmtNode() ensures that only statement nodes can be
+	// assigned to a Stmt.
+	mut fn stmtNode()        {}
+	}
+
+	// A DeclStmt node represents a declaration in a statement list.
+	struct DeclStmt {
+		pub Decl Decl // *GenDecl with CONST, TYPE, or VAR token
+
+	mut fn Pos() token.Pos       { return self.Decl.Pos() }
+
+	mut fn End() token.Pos { return self.Decl.End() }
+
+	mut fn stmtNode()       {}
+	}
+
+	// An EmptyStmt node represents an empty statement.
+	// The "position" of the empty statement is the position
+	// of the immediately following (explicit or implicit) semicolon.
+	//
+	struct EmptyStmt {
+		pub Semicolon token.Pos // position of following ";"
+		pub Implicit  bool      // if set, ";" was omitted in the source
+
+	mut fn Pos() token.Pos      { return self.Semicolon }
+
+	mut fn End() token.Pos {
+		if self.Implicit {
+			return self.Semicolon
+		}
+		return self.Semicolon + 1 /* len(";") */
+	}
+
+	mut fn stmtNode()      {}
+	}
+
+	// A LabeledStmt node represents a labeled statement.
+	struct LabeledStmt {
+		pub Label *Ident
+		pub Colon token.Pos // position of ":"
+		pub Stmt  Stmt
+
+	mut fn Pos() token.Pos    { return self.Label.Pos() }
+
+	mut fn End() token.Pos { return self.Stmt.End() }
+
+	mut fn stmtNode()    {}
+	}
+
+	// An ExprStmt node represents a (stand-alone) expression
+	// in a statement list.
+	//
+	struct ExprStmt {
+		pub X Expr // expression
+
+	mut fn Pos() token.Pos       { return self.X.Pos() }
+
+	mut fn End() token.Pos    { return self.X.End() }
+
+	mut fn stmtNode()       {}
+	}
+
+	// A SendStmt node represents a send statement.
+	struct SendStmt {
+		pub Chan  Expr
+		pub Arrow token.Pos // position of "<-"
+		pub Value Expr
+
+	mut fn Pos() token.Pos       { return self.Chan.Pos() }
+
+	mut fn End() token.Pos    { return self.Value.End() }
+
+	mut fn stmtNode()       {}
+	}
+
+	// An IncDecStmt node represents an increment or decrement statement.
+	struct IncDecStmt {
+		pub X      Expr
+		pub TokPos token.Pos   // position of Tok
+		pub Tok    token.Token // INC or DEC
+
+	mut fn Pos() token.Pos     { return self.X.Pos() }
+
+	mut fn End() token.Pos {
+		return self.TokPos + 2 /* len("++") */
+	}
+
+	mut fn stmtNode()     {}
+	}
+
+	// An AssignStmt node represents an assignment or
+	// a short variable declaration.
+	//
+	struct AssignStmt {
+		pub Lhs    []Expr
+		pub TokPos token.Pos   // position of Tok
+		pub Tok    token.Token // assignment token, DEFINE
+		pub Rhs    []Expr
+
+	mut fn Pos() token.Pos     { return self.Lhs[0].Pos() }
+
+	mut fn End() token.Pos { return self.Rhs[len(self.Rhs)-1].End() }
+
+	mut fn stmtNode()     {}
+	}
+
+	// A GoStmt node represents a go statement.
+	struct GoStmt {
+		pub Go   token.Pos // position of "go" keyword
+		pub Call *CallExpr
+
+	mut fn Pos() token.Pos         { return self.Go }
+
+	mut fn End() token.Pos     { return self.Call.End() }
+
+	mut fn stmtNode()         {}
+	}
+
+	// A DeferStmt node represents a defer statement.
+	struct DeferStmt {
+		pub Defer token.Pos // position of "defer" keyword
+		pub Call  *CallExpr
+
+	mut fn Pos() token.Pos      { return self.Defer }
+
+	mut fn End() token.Pos  { return self.Call.End() }
+
+	mut fn stmtNode()      {}
+	}
+
+	// A ReturnStmt node represents a return statement.
+	struct ReturnStmt {
+		pub Return  token.Pos // position of "return" keyword
+		pub Results []Expr    // result expressions; or nil
+
+	mut fn Pos() token.Pos     { return self.Return }
+
+	mut fn End() token.Pos {
+		if n := len(self.Results); n > 0 {
+			return self.Results[n-1].End()
+		}
+		return self.Return + 6 // len("return")
+	}
+
+	mut fn stmtNode()     {}
+	}
+
+	// A BranchStmt node represents a break, continue, goto,
+	// or fallthrough statement.
+	//
+	struct BranchStmt {
+		pub TokPos token.Pos   // position of Tok
+		pub Tok    token.Token // keyword token (BREAK, CONTINUE, GOTO, FALLTHROUGH)
+		pub Label  *Ident      // label name; or nil
+
+	mut fn Pos() token.Pos     { return self.TokPos }
+
+	mut fn End() token.Pos {
+		if self.Label != nil {
+			return self.Label.End()
+		}
+		return token.Pos(int(self.TokPos) + len(self.Tok.String()))
+	}
+
+	mut fn stmtNode()     {}
+	}
+
+	// A BlockStmt node represents a braced statement list.
+	struct BlockStmt {
+		pub Lbrace token.Pos // position of "{"
+		pub List   []Stmt
+		pub Rbrace token.Pos // position of "}", if any (may be absent due to syntax error)
+
+	mut fn Pos() token.Pos      { return self.Lbrace }
+
+	mut fn End() token.Pos {
+		if self.Rbrace.IsValid() {
+			return self.Rbrace + 1
+		}
+		if n := len(self.List); n > 0 {
+			return self.List[n-1].End()
+		}
+		return self.Lbrace + 1
+	}
+
+	mut fn stmtNode()      {}
+	}
+
+	// An IfStmt node represents an if statement.
+	struct IfStmt {
+		pub If   token.Pos // position of "if" keyword
+		pub Init Stmt      // initialization statement; or nil
+		pub Cond Expr      // condition
+		pub Body *BlockStmt
+		pub Else Stmt // else branch; or nil
+
+	mut fn Pos() token.Pos         { return self.If }
+
+	mut fn End() token.Pos {
+		if self.Else != nil {
+			return self.Else.End()
+		}
+		return self.Body.End()
+	}
+
+	mut fn stmtNode()         {}
+	}
+
+	// A CaseClause represents a case of an expression or type switch statement.
+	struct CaseClause {
+		pub Case  token.Pos // position of "case" or "default" keyword
+		pub List  []Expr    // list of expressions or types; nil means default case
+		pub Colon token.Pos // position of ":"
+		pub Body  []Stmt    // statement list; or nil
+
+	mut fn Pos() token.Pos     { return self.Case }
+
+	mut fn End() token.Pos {
+		if n := len(self.Body); n > 0 {
+			return self.Body[n-1].End()
+		}
+		return self.Colon + 1
+	}
+
+	mut fn stmtNode()     {}
+	}
+
+	// A SwitchStmt node represents an expression switch statement.
+	struct SwitchStmt {
+		pub Switch token.Pos  // position of "switch" keyword
+		pub Init   Stmt       // initialization statement; or nil
+		pub Tag    Expr       // tag expression; or nil
+		pub Body   *BlockStmt // CaseClauses only
+
+	mut fn Pos() token.Pos     { return self.Switch }
+
+	mut fn End() token.Pos     { return self.Body.End() }
+
+	mut fn stmtNode()     {}
+	}
+
+	// A TypeSwitchStmt node represents a type switch statement.
+	struct TypeSwitchStmt {
+		pub Switch token.Pos  // position of "switch" keyword
+		pub Init   Stmt       // initialization statement; or nil
+		pub Assign Stmt       // x := y.(type) or y.(type)
+		pub Body   *BlockStmt // CaseClauses only
+
+	mut fn Pos() token.Pos { return self.Switch }
+
+	mut fn End() token.Pos { return self.Body.End() }
+
+	mut fn stmtNode() {}
+	}
+
+	// A CommClause node represents a case of a select statement.
+	struct CommClause {
+		pub Case  token.Pos // position of "case" or "default" keyword
+		pub Comm  Stmt      // send or receive statement; nil means default case
+		pub Colon token.Pos // position of ":"
+		pub Body  []Stmt    // statement list; or nil
+
+	mut fn Pos() token.Pos     { return self.Case }
+
+	mut fn End() token.Pos {
+		if n := len(self.Body); n > 0 {
+			return self.Body[n-1].End()
+		}
+		return self.Colon + 1
+	}
+
+	mut fn stmtNode()     {}
+	}
+
+	// A SelectStmt node represents a select statement.
+	struct SelectStmt {
+		pub Select token.Pos  // position of "select" keyword
+		pub Body   *BlockStmt // CommClauses only
+
+	mut fn Pos() token.Pos     { return self.Select }
+
+	mut fn End() token.Pos { return self.Body.End() }
+
+	mut fn stmtNode()     {}
+	}
+
+	// A ForStmt represents a for statement.
+	struct ForStmt {
+		pub For  token.Pos // position of "for" keyword
+		pub Init Stmt      // initialization statement; or nil
+		pub Cond Expr      // condition; or nil
+		pub Post Stmt      // post iteration statement; or nil
+		pub Body *BlockStmt
+
+	mut fn Pos() token.Pos        { return self.For }
+
+	mut fn End() token.Pos    { return self.Body.End() }
+
+	mut fn stmtNode()        {}
+	}
+
+	// A RangeStmt represents a for statement with a range clause.
+	struct RangeStmt {
+		pub For        token.Pos   // position of "for" keyword
+		pub Key, Value Expr        // Key, Value may be nil
+		pub TokPos     token.Pos   // position of Tok; invalid if Key == nil
+		pub Tok        token.Token // ILLEGAL if Key == nil, ASSIGN, DEFINE
+		pub Range      token.Pos   // position of "range" keyword
+		pub X          Expr        // value to range over
+		pub Body       *BlockStmt
+
+	mut fn Pos() token.Pos      { return self.For }
+
+	mut fn End() token.Pos  { return self.Body.End() }
+
+	mut fn stmtNode()      {}
+	}
+
+
+// Pos and End implementations for statement nodes.
+
+
+
+
+// ----------------------------------------------------------------------------
+// Declarations
+
+// A Spec node represents a single (non-parenthesized) import,
+// constant, type, or variable declaration.
+
+	// The Spec type stands for any of *ImportSpec, *ValueSpec, and *TypeSpec.
+	interface Spec {
+		Node
+		specNode()
+	}
+
+	// An ImportSpec node represents a single package import.
+	struct ImportSpec {
+		pub Doc     *CommentGroup // associated documentation; or nil
+		pub Name    *Ident        // local package name (including "."); or nil
+		pub Path    *BasicLit     // import path
+		pub Comment *CommentGroup // line comments; or nil
+		pub EndPos  token.Pos     // end of spec (overrides Path.Pos if nonzero)
+
+	mut fn Pos() token.Pos {
+		if self.Name != nil {
+			return self.Name.Pos()
+		}
+		return self.Path.Pos()
+	}
+
+	mut fn End() token.Pos {
+		if self.EndPos != 0 {
+			return self.EndPos
+		}
+		return self.Path.End()
+	}
+
+	// specNode() ensures that only spec nodes can be
+	// assigned to a Spec.
+	mut fn specNode() {}
+	}
+
+	// A ValueSpec node represents a constant or variable declaration
+	// (ConstSpec or VarSpec production).
+	//
+	struct ValueSpec {
+		pub Doc     *CommentGroup // associated documentation; or nil
+		pub Names   []*Ident      // value names (len(Names) > 0)
+		pub Type    Expr          // value type; or nil
+		pub Values  []Expr        // initial values; or nil
+		pub Comment *CommentGroup // line comments; or nil
+
+	mut fn Pos() token.Pos { return self.Names[0].Pos() }
+
+	mut fn End() token.Pos {
+		if n := len(self.Values); n > 0 {
+			return self.Values[n-1].End()
+		}
+		if self.Type != nil {
+			return self.Type.End()
+		}
+		return self.Names[len(self.Names)-1].End()
+	}
+
+	mut fn specNode()  {}
+	}
+
+	// A TypeSpec node represents a type declaration (TypeSpec production).
+	struct TypeSpec {
+		pub Doc        *CommentGroup // associated documentation; or nil
+		pub Name       *Ident        // type name
+		pub TypeParams *FieldList    // type parameters; or nil
+		pub Assign     token.Pos     // position of '=', if any
+		pub Type       Expr          // *Ident, *ParenExpr, *SelectorExpr, *StarExpr, or any of the *XxxTypes
+		pub Comment    *CommentGroup // line comments; or nil
+
+	mut fn Pos() token.Pos  { return self.Name.Pos() }
+
+	mut fn End() token.Pos { return self.Type.End() }
+
+	mut fn specNode()   {}
+	}
+
+
+// Pos and End implementations for spec nodes.
+
+
+
+
+// A declaration is represented by one of the following declaration nodes.
+
+	// A BadDecl node is a placeholder for a declaration containing
+	// syntax errors for which a correct declaration node cannot be
+	// created.
+	//
+	struct BadDecl {
+		pub From, To token.Pos // position range of bad declaration
+
+	mut fn Pos() token.Pos  { return self.From }
+
+	mut fn End() token.Pos { return self.To }
+
+	// declNode() ensures that only declaration nodes can be
+	// assigned to a Decl.
+	mut fn declNode()  {}
+	}
+
+	// A GenDecl node (generic declaration node) represents an import,
+	// constant, type or variable declaration. A valid Lparen position
+	// (Lparen.IsValid()) indicates a parenthesized declaration.
+	//
+	// Relationship between Tok value and Specs element type:
+	//
+	//	token.IMPORT  *ImportSpec
+	//	token.CONST   *ValueSpec
+	//	token.TYPE    *TypeSpec
+	//	token.VAR     *ValueSpec
+	//
+	struct GenDecl {
+		pub Doc    *CommentGroup // associated documentation; or nil
+		pub TokPos token.Pos     // position of Tok
+		pub Tok    token.Token   // IMPORT, CONST, TYPE, or VAR
+		pub Lparen token.Pos     // position of '(', if any
+		pub Specs  []Spec
+		pub Rparen token.Pos // position of ')', if any
+
+	mut fn Pos() token.Pos  { return self.TokPos }
+
+	mut fn End() token.Pos {
+		if self.Rparen.IsValid() {
+			return self.Rparen + 1
+		}
+		return self.Specs[0].End()
+	}
+
+	mut fn declNode()  {}
+	}
+
+	// A FuncDecl node represents a function declaration.
+	struct FuncDecl {
+		pub Doc  *CommentGroup // associated documentation; or nil
+		pub Recv *FieldList    // receiver (methods); or nil (functions)
+		pub Name *Ident        // function/method name
+		pub Type *FuncType     // function signature: type and value parameters, results, and position of "func" keyword
+		pub Body *BlockStmt    // function body; or nil for external (non-Go) function
+
+	mut fn Pos() token.Pos { return self.Type.Pos() }
+
+	mut fn End() token.Pos {
+		if self.Body != nil {
+			return self.Body.End()
+		}
+		return self.Type.End()
+	}
+
+	mut fn declNode() {}
+	}
+
+
+// Pos and End implementations for declaration nodes.
+
+
+
+
+// ----------------------------------------------------------------------------
+// Files and packages
+
+// A File node represents a Go source file.
+//
+// The Comments list contains all comments in the source file in order of
+// appearance, including the comments that are pointed to from other nodes
+// via Doc and Comment fields.
+//
+// For correct printing of source code containing comments (using packages
+// go/format and go/printer), special care must be taken to update comments
+// when a File's syntax tree is modified: For printing, comments are interspersed
+// between tokens based on their position. If syntax tree nodes are
+// removed or moved, relevant comments in their vicinity must also be removed
+// (from the [File.Comments] list) or moved accordingly (by updating their
+// positions). A [CommentMap] may be used to facilitate some of these operations.
+//
+// Whether and how a comment is associated with a node depends on the
+// interpretation of the syntax tree by the manipulating program: except for Doc
+// and [Comment] comments directly associated with nodes, the remaining comments
+// are "free-floating" (see also issues [#18593], [#20744]).
+//
+// [#18593]: https://go.dev/issue/18593
+// [#20744]: https://go.dev/issue/20744
+struct File {
+	pub Doc     *CommentGroup // associated documentation; or nil
+	pub Package token.Pos     // position of "package" keyword
+	pub Name    *Ident        // package name
+	pub Decls   []Decl        // top-level declarations; or nil
+
+	pub FileStart, FileEnd token.Pos       // start and end of entire file
+	pub Scope              *Scope          // package scope (this file only). Deprecated: see Object
+	pub Imports            []*ImportSpec   // imports in this file
+	pub Unresolved         []*Ident        // unresolved identifiers in this file. Deprecated: see Object
+	pub Comments           []*CommentGroup // comments in the file, in lexical order
+	pub GoVersion          string          // minimum Go version required by //go:build or // +build directives
+
+	// Pos returns the position of the package declaration.
+	// It may be invalid, for example in an empty file.
+	//
+	// (Use FileStart for the start of the entire file. It is always valid.)
+	mut fn Pos() token.Pos { return self.Package }
+
+	// End returns the end of the last declaration in the file.
+	// It may be invalid, for example in an empty file.
+	//
+	// (Use FileEnd for the end of the entire file. It is always valid.)
+	mut fn End() token.Pos {
+		if n := len(self.Decls); n > 0 {
+			return self.Decls[n-1].End()
+		}
+		return self.Name.End()
+	}
+}
+
+// A Package node represents a set of source files
+// collectively building a Go package.
+//
+// Deprecated: use the type checker [go/types] instead; see [Object].
+struct Package {
+	pub Name    string             // package name
+	pub Scope   *Scope             // package scope across all files
+	pub Imports map<string, *Object> // map of package id -> package object
+	pub Files   map<string, *File>   // Go source files by filename
+
+	mut fn Pos() token.Pos { return token.NoPos }
+
+	mut fn End() token.Pos { return token.NoPos }
+}
+
+
+// IsGenerated reports whether the file was generated by a program,
+// not handwritten, by detecting the special comment described
+// at https://go.dev/s/generatedcode.
+//
+// The syntax tree must have been parsed with the [go/parser.ParseComments] flag.
+// Example:
+//
+//	f, err := parser.ParseFile(fset, filename, src, parser.ParseComments|parser.PackageClauseOnly|parser.SkipObjectResolution)
+//	if err != nil { ... }
+//	gen := ast.IsGenerated(f)
+fn IsGenerated(file *File) bool {
+	_, ok := generator(file)
+	return ok
+}
+
+fn generator(file *File) (string, bool) {
+	for _, group := range file.Comments {
+		for _, comment := range group.List {
+			if comment.Pos() > file.Package {
+				break // after package declaration
+			}
+			// opt: check Contains first to avoid unnecessary array allocation in Split.
+			const prefix = "// Code generated "
+			if strings.Contains(comment.Text, prefix) {
+				for line := range strings.SplitSeq(comment.Text, "\n") {
+					if rest, ok := strings.CutPrefix(line, prefix); ok {
+						if gen, ok := strings.CutSuffix(rest, " DO NOT EDIT."); ok {
+							return gen, true
+						}
+					}
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+// Unparen returns the expression with any enclosing parentheses removed.
+fn Unparen(e Expr) Expr {
+	for {
+		paren, ok := e.(*ParenExpr)
+		if !ok {
+			return e
+		}
+		e = paren.X
+	}
+}

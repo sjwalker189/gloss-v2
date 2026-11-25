@@ -14,7 +14,7 @@ import (
  * Helpers for building runtime.
  */
 
-// mkzversion writes zversion.go:
+// mkzversion writes zversion.gl (the base layer is Gloss):
 //
 //	package sys
 //
@@ -26,7 +26,7 @@ func mkzversion(dir, file string) {
 	writefile(buf.String(), file, writeSkipSame)
 }
 
-// mkbuildcfg writes internal/buildcfg/zbootstrap.go:
+// mkbuildcfg writes internal/buildcfg/zbootstrap.gl:
 //
 //	package buildcfg
 //

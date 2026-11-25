@@ -1,0 +1,867 @@
+// Copyright 2011 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package parse builds parse trees for templates as defined by text/template
+// and html/template. Clients should use those packages to construct templates
+// rather than this one, which provides shared internal data structures not
+// intended for general use.
+package parse
+
+import (
+	"bytes"
+	"fmt"
+	"runtime"
+	"strconv"
+	"strings"
+)
+
+// Tree is the representation of a single parsed template.
+struct Tree {
+	pub Name      string    // name of the template represented by the tree.
+	pub ParseName string    // name of the top-level template during parsing, for error messages.
+	pub Root      *ListNode // top-level root of the tree.
+	pub Mode      Mode      // parsing mode.
+	text      string    // text parsed to create the template (or its parent)
+	// Parsing only; cleared after parse.
+	funcs      []map<string, any>
+	lex        *lexer
+	token      [3]item // three-token lookahead for parser.
+	peekCount  int
+	vars       []string // variables defined at the moment.
+	treeSet    map<string, *Tree>
+	actionLine int // line of left delim starting action
+	rangeDepth int
+	stackDepth int // depth of nested parenthesized expressions
+
+	leftDelim  string
+	rightDelim string
+
+	// Copy returns a copy of the [Tree]. Any parsing state is discarded.
+	mut fn Copy() *Tree {
+		if self == nil {
+			return nil
+		}
+		return &Tree{
+			Name:       self.Name,
+			ParseName:  self.ParseName,
+			Root:       self.Root.CopyList(),
+			text:       self.text,
+			leftDelim:  self.leftDelim,
+			rightDelim: self.rightDelim,
+		}
+	}
+
+	// next returns the next token.
+	mut fn next() item {
+		if self.peekCount > 0 {
+			self.peekCount--
+		} else {
+			self.token[0] = self.lex.nextItem()
+		}
+		return self.token[self.peekCount]
+	}
+
+	// backup backs the input stream up one token.
+	mut fn backup() {
+		self.peekCount++
+	}
+
+	// backup2 backs the input stream up two tokens.
+	// The zeroth token is already there.
+	mut fn backup2(t1 item) {
+		self.token[1] = t1
+		self.peekCount = 2
+	}
+
+	// backup3 backs the input stream up three tokens
+	// The zeroth token is already there.
+	mut fn backup3(t2, t1 item) { // Reverse order: we're pushing back.
+		self.token[1] = t1
+		self.token[2] = t2
+		self.peekCount = 3
+	}
+
+	// peek returns but does not consume the next token.
+	mut fn peek() item {
+		if self.peekCount > 0 {
+			return self.token[self.peekCount-1]
+		}
+		self.peekCount = 1
+		self.token[0] = self.lex.nextItem()
+		return self.token[0]
+	}
+
+	// nextNonSpace returns the next non-space token.
+	mut fn nextNonSpace() (token item) {
+		for {
+			token = self.next()
+			if token.typ != itemSpace {
+				break
+			}
+		}
+		return token
+	}
+
+	// peekNonSpace returns but does not consume the next non-space token.
+	mut fn peekNonSpace() item {
+		token := self.nextNonSpace()
+		self.backup()
+		return token
+	}
+
+	// ErrorContext returns a textual representation of the location of the node in the input text.
+	// The receiver is only used when the node does not have a pointer to the tree inside,
+	// which can occur in old code.
+	mut fn ErrorContext(n Node) (location, context string) {
+		pos := int(n.Position())
+		tree := n.tree()
+		if tree == nil {
+			tree = self
+		}
+		text := tree.text[:pos]
+		byteNum := strings.LastIndex(text, "\n")
+		if byteNum == -1 {
+			byteNum = pos // On first line.
+		} else {
+			byteNum++ // After the newline.
+			byteNum = pos - byteNum
+		}
+		lineNum := 1 + strings.Count(text, "\n")
+		context = n.String()
+		return fmt.Sprintf("%s:%d:%d", tree.ParseName, lineNum, byteNum), context
+	}
+
+	// errorf formats the error and terminates processing.
+	mut fn errorf(format string, args ...any) {
+		self.Root = nil
+		format = fmt.Sprintf("template: %s:%d: %s", self.ParseName, self.token[0].line, format)
+		panic(fmt.Errorf(format, args...))
+	}
+
+	// error terminates processing.
+	mut fn error(err error) {
+		self.errorf("%s", err)
+	}
+
+	// expect consumes the next token and guarantees it has the required type.
+	mut fn expect(expected itemType, context string) item {
+		token := self.nextNonSpace()
+		if token.typ != expected {
+			self.unexpected(token, context)
+		}
+		return token
+	}
+
+	// expectOneOf consumes the next token and guarantees it has one of the required types.
+	mut fn expectOneOf(expected1, expected2 itemType, context string) item {
+		token := self.nextNonSpace()
+		if token.typ != expected1 && token.typ != expected2 {
+			self.unexpected(token, context)
+		}
+		return token
+	}
+
+	// unexpected complains about the token and terminates processing.
+	mut fn unexpected(token item, context string) {
+		if token.typ == itemError {
+			extra := ""
+			if self.actionLine != 0 && self.actionLine != token.line {
+				extra = fmt.Sprintf(" in action started at %s:%d", self.ParseName, self.actionLine)
+				if strings.HasSuffix(token.val, " action") {
+					extra = extra[len(" in action"):] // avoid "action in action"
+				}
+			}
+			self.errorf("%s%s", token, extra)
+		}
+		self.errorf("unexpected %s in %s", token, context)
+	}
+
+	// recover is the handler that turns panics into returns from the top level of Parse.
+	mut fn recover(errp *error) {
+		e := recover()
+		if e != nil {
+			if _, ok := e.(runtime.Error); ok {
+				panic(e)
+			}
+			if self != nil {
+				self.stopParse()
+			}
+			*errp = e.(error)
+		}
+	}
+
+	// startParse initializes the parser, using the lexer.
+	mut fn startParse(funcs []map<string, any>, lex *lexer, treeSet map<string, *Tree>) {
+		self.Root = nil
+		self.lex = lex
+		self.vars = []string{"$"}
+		self.funcs = funcs
+		self.treeSet = treeSet
+		self.stackDepth = 0
+		lex.options = lexOptions{
+			emitComment: self.Mode&ParseComments != 0,
+			breakOK:     !self.hasFunction("break"),
+			continueOK:  !self.hasFunction("continue"),
+		}
+	}
+
+	// stopParse terminates parsing.
+	mut fn stopParse() {
+		self.lex = nil
+		self.vars = nil
+		self.funcs = nil
+		self.treeSet = nil
+	}
+
+	// Parse parses the template definition string to construct a representation of
+	// the template for execution. If either action delimiter string is empty, the
+	// default ("{{" or "}}") is used. Embedded template definitions are added to
+	// the treeSet map.
+	mut fn Parse(text, leftDelim, rightDelim string, treeSet map<string, *Tree>, funcs ...map<string, any>) (tree *Tree, err error) {
+		defer self.recover(&err)
+		self.ParseName = self.Name
+		self.leftDelim = leftDelim
+		if self.leftDelim == "" {
+			self.leftDelim = defaultLeftDelim
+		}
+		self.rightDelim = rightDelim
+		if self.rightDelim == "" {
+			self.rightDelim = defaultRightDelim
+		}
+		lexer := lex(self.Name, text, self.leftDelim, self.rightDelim)
+		self.startParse(funcs, lexer, treeSet)
+		self.text = text
+		self.parse()
+		self.add()
+		self.stopParse()
+		return self, nil
+	}
+
+	// add adds tree to t.treeSet.
+	mut fn add() {
+		tree := self.treeSet[self.Name]
+		if tree == nil || IsEmptyTree(tree.Root) {
+			self.treeSet[self.Name] = self
+			return
+		}
+		if !IsEmptyTree(self.Root) {
+			self.errorf("template: multiple definition of template %q", self.Name)
+		}
+	}
+
+	// parse is the top-level parser for a template, essentially the same
+	// as itemList except it also parses {{define}} actions.
+	// It runs to EOF.
+	mut fn parse() {
+		self.Root = self.newList(self.peek().pos)
+		for self.peek().typ != itemEOF {
+			if self.peek().typ == itemLeftDelim {
+				delim := self.next()
+				if self.nextNonSpace().typ == itemDefine {
+					newT := New("definition") // name will be updated once we know it.
+					newT.text = self.text
+					newT.Mode = self.Mode
+					newT.leftDelim = self.leftDelim
+					newT.rightDelim = self.rightDelim
+					newT.ParseName = self.ParseName
+					newT.startParse(self.funcs, self.lex, self.treeSet)
+					newT.parseDefinition()
+					continue
+				}
+				self.backup2(delim)
+			}
+			switch n := self.textOrAction(); n.Type() {
+			case nodeEnd, nodeElse:
+				self.errorf("unexpected %s", n)
+			default:
+				self.Root.append(n)
+			}
+		}
+	}
+
+	// parseDefinition parses a {{define}} ...  {{end}} template definition and
+	// installs the definition in t.treeSet. The "define" keyword has already
+	// been scanned.
+	mut fn parseDefinition() {
+		const context = "define clause"
+		name := self.expectOneOf(itemString, itemRawString, context)
+		var err error
+		self.Name, err = strconv.Unquote(name.val)
+		if err != nil {
+			self.error(err)
+		}
+		self.expect(itemRightDelim, context)
+		var end Node
+		self.Root, end = self.itemList()
+		if end.Type() != nodeEnd {
+			self.errorf("unexpected %s in %s", end, context)
+		}
+		self.add()
+		self.stopParse()
+	}
+
+	// itemList:
+	//
+	//	textOrAction*
+	//
+	// Terminates at {{end}} or {{else}}, returned separately.
+	mut fn itemList() (list *ListNode, next Node) {
+		list = self.newList(self.peekNonSpace().pos)
+		for self.peekNonSpace().typ != itemEOF {
+			n := self.textOrAction()
+			switch n.Type() {
+			case nodeEnd, nodeElse:
+				return list, n
+			}
+			list.append(n)
+		}
+		self.errorf("unexpected EOF")
+		return
+	}
+
+	// textOrAction:
+	//
+	//	text | comment | action
+	mut fn textOrAction() Node {
+		switch token := self.nextNonSpace(); token.typ {
+		case itemText:
+			return self.newText(token.pos, token.val)
+		case itemLeftDelim:
+			self.actionLine = token.line
+			defer self.clearActionLine()
+			return self.action()
+		case itemComment:
+			return self.newComment(token.pos, token.val)
+		default:
+			self.unexpected(token, "input")
+		}
+		return nil
+	}
+
+	mut fn clearActionLine() {
+		self.actionLine = 0
+	}
+
+	// Action:
+	//
+	//	control
+	//	command ("|" command)*
+	//
+	// Left delim is past. Now get actions.
+	// First word could be a keyword such as range.
+	mut fn action() (n Node) {
+		switch token := self.nextNonSpace(); token.typ {
+		case itemBlock:
+			return self.blockControl()
+		case itemBreak:
+			return self.breakControl(token.pos, token.line)
+		case itemContinue:
+			return self.continueControl(token.pos, token.line)
+		case itemElse:
+			return self.elseControl()
+		case itemEnd:
+			return self.endControl()
+		case itemIf:
+			return self.ifControl()
+		case itemRange:
+			return self.rangeControl()
+		case itemTemplate:
+			return self.templateControl()
+		case itemWith:
+			return self.withControl()
+		}
+		self.backup()
+		token := self.peek()
+		// Do not pop variables; they persist until "end".
+		return self.newAction(token.pos, token.line, self.pipeline("command", itemRightDelim))
+	}
+
+	// Break:
+	//
+	//	{{break}}
+	//
+	// Break keyword is past.
+	mut fn breakControl(pos Pos, line int) Node {
+		if token := self.nextNonSpace(); token.typ != itemRightDelim {
+			self.unexpected(token, "{{break}}")
+		}
+		if self.rangeDepth == 0 {
+			self.errorf("{{break}} outside {{range}}")
+		}
+		return self.newBreak(pos, line)
+	}
+
+	// Continue:
+	//
+	//	{{continue}}
+	//
+	// Continue keyword is past.
+	mut fn continueControl(pos Pos, line int) Node {
+		if token := self.nextNonSpace(); token.typ != itemRightDelim {
+			self.unexpected(token, "{{continue}}")
+		}
+		if self.rangeDepth == 0 {
+			self.errorf("{{continue}} outside {{range}}")
+		}
+		return self.newContinue(pos, line)
+	}
+
+	// Pipeline:
+	//
+	//	declarations? command ('|' command)*
+	mut fn pipeline(context string, end itemType) (pipe *PipeNode) {
+		token := self.peekNonSpace()
+		pipe = self.newPipeline(token.pos, token.line, nil)
+		// Are there declarations or assignments?
+	decls:
+		if v := self.peekNonSpace(); v.typ == itemVariable {
+			self.next()
+			// Since space is a token, we need 3-token look-ahead here in the worst case:
+			// in "$x foo" we need to read "foo" (as opposed to ":=") to know that $x is an
+			// argument variable rather than a declaration. So remember the token
+			// adjacent to the variable so we can push it back if necessary.
+			tokenAfterVariable := self.peek()
+			next := self.peekNonSpace()
+			switch {
+			case next.typ == itemAssign, next.typ == itemDeclare:
+				pipe.IsAssign = next.typ == itemAssign
+				self.nextNonSpace()
+				pipe.Decl = append(pipe.Decl, self.newVariable(v.pos, v.val))
+				self.vars = append(self.vars, v.val)
+			case next.typ == itemChar && next.val == ",":
+				self.nextNonSpace()
+				pipe.Decl = append(pipe.Decl, self.newVariable(v.pos, v.val))
+				self.vars = append(self.vars, v.val)
+				if context == "range" && len(pipe.Decl) < 2 {
+					switch self.peekNonSpace().typ {
+					case itemVariable, itemRightDelim, itemRightParen:
+						// second initialized variable in a range pipeline
+						goto decls
+					default:
+						self.errorf("range can only initialize variables")
+					}
+				}
+				self.errorf("too many declarations in %s", context)
+			case tokenAfterVariable.typ == itemSpace:
+				self.backup3(v, tokenAfterVariable)
+			default:
+				self.backup2(v)
+			}
+		}
+		for {
+			switch token := self.nextNonSpace(); token.typ {
+			case end:
+				// At this point, the pipeline is complete
+				self.checkPipeline(pipe, context)
+				return
+			case itemBool, itemCharConstant, itemComplex, itemDot, itemField, itemIdentifier,
+				itemNumber, itemNil, itemRawString, itemString, itemVariable, itemLeftParen:
+				self.backup()
+				pipe.append(self.command())
+			default:
+				self.unexpected(token, context)
+			}
+		}
+	}
+
+	mut fn checkPipeline(pipe *PipeNode, context string) {
+		// Reject empty pipelines
+		if len(pipe.Cmds) == 0 {
+			self.errorf("missing value for %s", context)
+		}
+		// Only the first command of a pipeline can start with a non executable operand
+		for i, c := range pipe.Cmds[1:] {
+			switch c.Args[0].Type() {
+			case NodeBool, NodeDot, NodeNil, NodeNumber, NodeString:
+				// With A|B|C, pipeline stage 2 is B
+				self.errorf("non executable command in pipeline stage %d", i+2)
+			}
+		}
+	}
+
+	mut fn parseControl(context string) (pos Pos, line int, pipe *PipeNode, list, elseList *ListNode) {
+		defer self.popVars(len(self.vars))
+		pipe = self.pipeline(context, itemRightDelim)
+		if context == "range" {
+			self.rangeDepth++
+		}
+		var next Node
+		list, next = self.itemList()
+		if context == "range" {
+			self.rangeDepth--
+		}
+		switch next.Type() {
+		case nodeEnd: // done
+		case nodeElse:
+			// Special case for "else if" and "else with".
+			// If the "else" is followed immediately by an "if" or "with",
+			// the elseControl will have left the "if" or "with" token pending. Treat
+			//	{{if a}}_{{else if b}}_{{end}}
+			//  {{with a}}_{{else with b}}_{{end}}
+			// as
+			//	{{if a}}_{{else}}{{if b}}_{{end}}{{end}}
+			//  {{with a}}_{{else}}{{with b}}_{{end}}{{end}}.
+			// To do this, parse the "if" or "with" as usual and stop at it {{end}};
+			// the subsequent{{end}} is assumed. This technique works even for long if-else-if chains.
+			if context == "if" && self.peek().typ == itemIf {
+				self.next() // Consume the "if" token.
+				elseList = self.newList(next.Position())
+				elseList.append(self.ifControl())
+			} else if context == "with" && self.peek().typ == itemWith {
+				self.next()
+				elseList = self.newList(next.Position())
+				elseList.append(self.withControl())
+			} else {
+				elseList, next = self.itemList()
+				if next.Type() != nodeEnd {
+					self.errorf("expected end; found %s", next)
+				}
+			}
+		}
+		return pipe.Position(), pipe.Line, pipe, list, elseList
+	}
+
+	// If:
+	//
+	//	{{if pipeline}} itemList {{end}}
+	//	{{if pipeline}} itemList {{else}} itemList {{end}}
+	//
+	// If keyword is past.
+	mut fn ifControl() Node {
+		return self.newIf(self.parseControl("if"))
+	}
+
+	// Range:
+	//
+	//	{{range pipeline}} itemList {{end}}
+	//	{{range pipeline}} itemList {{else}} itemList {{end}}
+	//
+	// Range keyword is past.
+	mut fn rangeControl() Node {
+		r := self.newRange(self.parseControl("range"))
+		return r
+	}
+
+	// With:
+	//
+	//	{{with pipeline}} itemList {{end}}
+	//	{{with pipeline}} itemList {{else}} itemList {{end}}
+	//
+	// If keyword is past.
+	mut fn withControl() Node {
+		return self.newWith(self.parseControl("with"))
+	}
+
+	// End:
+	//
+	//	{{end}}
+	//
+	// End keyword is past.
+	mut fn endControl() Node {
+		return self.newEnd(self.expect(itemRightDelim, "end").pos)
+	}
+
+	// Else:
+	//
+	//	{{else}}
+	//
+	// Else keyword is past.
+	mut fn elseControl() Node {
+		peek := self.peekNonSpace()
+		// The "{{else if ... " and "{{else with ..." will be
+		// treated as "{{else}}{{if ..." and "{{else}}{{with ...".
+		// So return the else node here.
+		if peek.typ == itemIf || peek.typ == itemWith {
+			return self.newElse(peek.pos, peek.line)
+		}
+		token := self.expect(itemRightDelim, "else")
+		return self.newElse(token.pos, token.line)
+	}
+
+	// Block:
+	//
+	//	{{block stringValue pipeline}}
+	//
+	// Block keyword is past.
+	// The name must be something that can evaluate to a string.
+	// The pipeline is mandatory.
+	mut fn blockControl() Node {
+		const context = "block clause"
+
+		token := self.nextNonSpace()
+		name := self.parseTemplateName(token, context)
+		pipe := self.pipeline(context, itemRightDelim)
+
+		block := New(name) // name will be updated once we know it.
+		block.text = self.text
+		block.Mode = self.Mode
+		block.leftDelim = self.leftDelim
+		block.rightDelim = self.rightDelim
+		block.ParseName = self.ParseName
+		block.startParse(self.funcs, self.lex, self.treeSet)
+		var end Node
+		block.Root, end = block.itemList()
+		if end.Type() != nodeEnd {
+			self.errorf("unexpected %s in %s", end, context)
+		}
+		block.add()
+		block.stopParse()
+
+		return self.newTemplate(token.pos, token.line, name, pipe)
+	}
+
+	// Template:
+	//
+	//	{{template stringValue pipeline}}
+	//
+	// Template keyword is past. The name must be something that can evaluate
+	// to a string.
+	mut fn templateControl() Node {
+		const context = "template clause"
+		token := self.nextNonSpace()
+		name := self.parseTemplateName(token, context)
+		var pipe *PipeNode
+		if self.nextNonSpace().typ != itemRightDelim {
+			self.backup()
+			// Do not pop variables; they persist until "end".
+			pipe = self.pipeline(context, itemRightDelim)
+		}
+		return self.newTemplate(token.pos, token.line, name, pipe)
+	}
+
+	mut fn parseTemplateName(token item, context string) (name string) {
+		switch token.typ {
+		case itemString, itemRawString:
+			s, err := strconv.Unquote(token.val)
+			if err != nil {
+				self.error(err)
+			}
+			name = s
+		default:
+			self.unexpected(token, context)
+		}
+		return
+	}
+
+	// command:
+	//
+	//	operand (space operand)*
+	//
+	// space-separated arguments up to a pipeline character or right delimiter.
+	// we consume the pipe character but leave the right delim to terminate the action.
+	mut fn command() *CommandNode {
+		cmd := self.newCommand(self.peekNonSpace().pos)
+		for {
+			self.peekNonSpace() // skip leading spaces.
+			operand := self.operand()
+			if operand != nil {
+				cmd.append(operand)
+			}
+			switch token := self.next(); token.typ {
+			case itemSpace:
+				continue
+			case itemRightDelim, itemRightParen:
+				self.backup()
+			case itemPipe:
+				// nothing here; break loop below
+			default:
+				self.unexpected(token, "operand")
+			}
+			break
+		}
+		if len(cmd.Args) == 0 {
+			self.errorf("empty command")
+		}
+		return cmd
+	}
+
+	// operand:
+	//
+	//	term .Field*
+	//
+	// An operand is a space-separated component of a command,
+	// a term possibly followed by field accesses.
+	// A nil return means the next item is not an operand.
+	mut fn operand() Node {
+		node := self.term()
+		if node == nil {
+			return nil
+		}
+		if self.peek().typ == itemField {
+			chain := self.newChain(self.peek().pos, node)
+			for self.peek().typ == itemField {
+				chain.Add(self.next().val)
+			}
+			// Compatibility with original API: If the term is of type NodeField
+			// or NodeVariable, just put more fields on the original.
+			// Otherwise, keep the Chain node.
+			// Obvious parsing errors involving literal values are detected here.
+			// More complex error cases will have to be handled at execution time.
+			switch node.Type() {
+			case NodeField:
+				node = self.newField(chain.Position(), chain.String())
+			case NodeVariable:
+				node = self.newVariable(chain.Position(), chain.String())
+			case NodeBool, NodeString, NodeNumber, NodeNil, NodeDot:
+				self.errorf("unexpected . after term %q", node.String())
+			default:
+				node = chain
+			}
+		}
+		return node
+	}
+
+	// term:
+	//
+	//	literal (number, string, nil, boolean)
+	//	function (identifier)
+	//	.
+	//	.Field
+	//	$
+	//	'(' pipeline ')'
+	//
+	// A term is a simple "expression".
+	// A nil return means the next item is not a term.
+	mut fn term() Node {
+		switch token := self.nextNonSpace(); token.typ {
+		case itemIdentifier:
+			checkFunc := self.Mode&SkipFuncCheck == 0
+			if checkFunc && !self.hasFunction(token.val) {
+				self.errorf("function %q not defined", token.val)
+			}
+			return NewIdentifier(token.val).SetTree(self).SetPos(token.pos)
+		case itemDot:
+			return self.newDot(token.pos)
+		case itemNil:
+			return self.newNil(token.pos)
+		case itemVariable:
+			return self.useVar(token.pos, token.val)
+		case itemField:
+			return self.newField(token.pos, token.val)
+		case itemBool:
+			return self.newBool(token.pos, token.val == "true")
+		case itemCharConstant, itemComplex, itemNumber:
+			number, err := self.newNumber(token.pos, token.val, token.typ)
+			if err != nil {
+				self.error(err)
+			}
+			return number
+		case itemLeftParen:
+			if self.stackDepth >= maxStackDepth {
+				self.errorf("max expression depth exceeded")
+			}
+			self.stackDepth++
+			defer fn() { self.stackDepth-- }()
+			return self.pipeline("parenthesized pipeline", itemRightParen)
+		case itemString, itemRawString:
+			s, err := strconv.Unquote(token.val)
+			if err != nil {
+				self.error(err)
+			}
+			return self.newString(token.pos, token.val, s)
+		}
+		self.backup()
+		return nil
+	}
+
+	// hasFunction reports if a function name exists in the Tree's maps.
+	mut fn hasFunction(name string) bool {
+		for _, funcMap := range self.funcs {
+			if funcMap == nil {
+				continue
+			}
+			if funcMap[name] != nil {
+				return true
+			}
+		}
+		return false
+	}
+
+	// popVars trims the variable list to the specified length
+	mut fn popVars(n int) {
+		self.vars = self.vars[:n]
+	}
+
+	// useVar returns a node for a variable reference. It errors if the
+	// variable is not defined.
+	mut fn useVar(pos Pos, name string) Node {
+		v := self.newVariable(pos, name)
+		for _, varName := range self.vars {
+			if varName == v.Ident[0] {
+				return v
+			}
+		}
+		self.errorf("undefined variable %q", v.Ident[0])
+		return nil
+	}
+}
+
+// A Mode value is a set of flags (or 0). Modes control parser behavior.
+type Mode uint
+
+const (
+	ParseComments Mode = 1 << iota // parse comments and add them to AST
+	SkipFuncCheck                  // do not check that functions are defined
+)
+
+// maxStackDepth is the maximum depth permitted for nested
+// parenthesized expressions.
+var maxStackDepth = 10000
+
+// init reduces maxStackDepth for WebAssembly due to its smaller stack size.
+fn init() {
+	if runtime.GOARCH == "wasm" {
+		maxStackDepth = 1000
+	}
+}
+
+// Parse returns a map from template name to [Tree], created by parsing the
+// templates described in the argument string. The top-level template will be
+// given the specified name. If an error is encountered, parsing stops and an
+// empty map is returned with the error.
+fn Parse(name, text, leftDelim, rightDelim string, funcs ...map<string, any>) (map<string, *Tree>, error) {
+	treeSet := make(map<string, *Tree>)
+	t := New(name)
+	t.text = text
+	_, err := t.Parse(text, leftDelim, rightDelim, treeSet, funcs...)
+	return treeSet, err
+}
+
+// Parsing.
+
+// New allocates a new parse tree with the given name.
+fn New(name string, funcs ...map<string, any>) *Tree {
+	return &Tree{
+		Name:  name,
+		funcs: funcs,
+	}
+}
+
+// IsEmptyTree reports whether this tree (node) is empty of everything but space or comments.
+fn IsEmptyTree(n Node) bool {
+	switch n := n.(type) {
+	case nil:
+		return true
+	case *ActionNode:
+	case *CommentNode:
+		return true
+	case *IfNode:
+	case *ListNode:
+		for _, node := range n.Nodes {
+			if !IsEmptyTree(node) {
+				return false
+			}
+		}
+		return true
+	case *RangeNode:
+	case *TemplateNode:
+	case *TextNode:
+		return len(bytes.TrimSpace(n.Text)) == 0
+	case *WithNode:
+	default:
+		panic("unknown node: " + n.String())
+	}
+	return false
+}
+

@@ -1,0 +1,541 @@
+// Copyright 2025 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package hpke
+
+import (
+	"bytes"
+	"crypto"
+	"crypto/ecdh"
+	"crypto/fips140"
+	"crypto/internal/fips140/drbg"
+	"crypto/internal/rand"
+	"crypto/mlkem"
+	"crypto/sha3"
+	"errors"
+	"internal/byteorder"
+)
+
+var mlkem768X25519 = &hybridKEM{
+	id: 0x647a,
+	label: /**/ `\./` +
+		/*   */ `/^\`,
+	curve: ecdh.X25519(),
+
+	curveSeedSize:    32,
+	curvePointSize:   32,
+	pqEncapsKeySize:  mlkem.EncapsulationKeySize768,
+	pqCiphertextSize: mlkem.CiphertextSize768,
+
+	pqNewPublicKey: fn(data []byte) (crypto.Encapsulator, error) {
+		return mlkem.NewEncapsulationKey768(data)
+	},
+	pqNewPrivateKey: fn(data []byte) (crypto.Decapsulator, error) {
+		return mlkem.NewDecapsulationKey768(data)
+	},
+}
+
+// MLKEM768X25519 returns a KEM implementing MLKEM768-X25519 (a.k.a. X-Wing)
+// from draft-ietf-hpke-pq.
+fn MLKEM768X25519() KEM {
+	return mlkem768X25519
+}
+
+var mlkem768P256 = &hybridKEM{
+	id:    0x0050,
+	label: "MLKEM768-P256",
+	curve: ecdh.P256(),
+
+	curveSeedSize:    32,
+	curvePointSize:   65,
+	pqEncapsKeySize:  mlkem.EncapsulationKeySize768,
+	pqCiphertextSize: mlkem.CiphertextSize768,
+
+	pqNewPublicKey: fn(data []byte) (crypto.Encapsulator, error) {
+		return mlkem.NewEncapsulationKey768(data)
+	},
+	pqNewPrivateKey: fn(data []byte) (crypto.Decapsulator, error) {
+		return mlkem.NewDecapsulationKey768(data)
+	},
+}
+
+// MLKEM768P256 returns a KEM implementing MLKEM768-P256 from draft-ietf-hpke-pq.
+fn MLKEM768P256() KEM {
+	return mlkem768P256
+}
+
+var mlkem1024P384 = &hybridKEM{
+	id:    0x0051,
+	label: "MLKEM1024-P384",
+	curve: ecdh.P384(),
+
+	curveSeedSize:    48,
+	curvePointSize:   97,
+	pqEncapsKeySize:  mlkem.EncapsulationKeySize1024,
+	pqCiphertextSize: mlkem.CiphertextSize1024,
+
+	pqNewPublicKey: fn(data []byte) (crypto.Encapsulator, error) {
+		return mlkem.NewEncapsulationKey1024(data)
+	},
+	pqNewPrivateKey: fn(data []byte) (crypto.Decapsulator, error) {
+		return mlkem.NewDecapsulationKey1024(data)
+	},
+}
+
+// MLKEM1024P384 returns a KEM implementing MLKEM1024-P384 from draft-ietf-hpke-pq.
+fn MLKEM1024P384() KEM {
+	return mlkem1024P384
+}
+
+struct hybridKEM {
+	id    u16
+	label string
+	curve ecdh.Curve
+
+	curveSeedSize    int
+	curvePointSize   int
+	pqEncapsKeySize  int
+	pqCiphertextSize int
+
+	pqNewPublicKey  fn(data []byte) (crypto.Encapsulator, error)
+	pqNewPrivateKey fn(data []byte) (crypto.Decapsulator, error)
+
+	mut fn ID() u16 {
+		return self.id
+	}
+
+	mut fn encSize() int {
+		return self.pqCiphertextSize + self.curvePointSize
+	}
+
+	mut fn sharedSecret(ssPQ, ssT, ctT, ekT []byte) []byte {
+		h := sha3.New256()
+		h.Write(ssPQ)
+		h.Write(ssT)
+		h.Write(ctT)
+		h.Write(ekT)
+		h.Write([]byte(self.label))
+		return h.Sum(nil)
+	}
+
+	mut fn NewPublicKey(data []byte) (PublicKey, error) {
+		if len(data) != self.pqEncapsKeySize+self.curvePointSize {
+			return nil, errors.New("invalid public key size")
+		}
+		pq, err := self.pqNewPublicKey(data[:self.pqEncapsKeySize])
+		if err != nil {
+			return nil, err
+		}
+		var k *ecdh.PublicKey
+		fips140.WithoutEnforcement(fn() { // Hybrid of ML-KEM, which is Approved.
+			k, err = self.curve.NewPublicKey(data[self.pqEncapsKeySize:])
+		})
+		if err != nil {
+			return nil, err
+		}
+		return NewHybridPublicKey(pq, k)
+	}
+
+	mut fn GenerateKey() (PrivateKey, error) {
+		seed := make([]byte, 32)
+		drbg.Read(seed)
+		return self.NewPrivateKey(seed)
+	}
+
+	mut fn NewPrivateKey(priv []byte) (PrivateKey, error) {
+		if len(priv) != 32 {
+			return nil, errors.New("hpke: invalid hybrid KEM secret length")
+		}
+
+		s := sha3.NewSHAKE256()
+		s.Write(priv)
+
+		seedPQ := make([]byte, mlkem.SeedSize)
+		s.Read(seedPQ)
+		pq, err := self.pqNewPrivateKey(seedPQ)
+		if err != nil {
+			return nil, err
+		}
+
+		seedT := make([]byte, self.curveSeedSize)
+		for {
+			s.Read(seedT)
+			var k ecdh.KeyExchanger
+			fips140.WithoutEnforcement(fn() { // Hybrid of ML-KEM, which is Approved.
+				k, err = self.curve.NewPrivateKey(seedT)
+			})
+			if err != nil {
+				continue
+			}
+			return newHybridPrivateKey(pq, k, priv)
+		}
+	}
+
+	mut fn DeriveKeyPair(ikm []byte) (PrivateKey, error) {
+		suiteID := byteorder.BEAppendUint16([]byte("KEM"), self.id)
+		dk, err := SHAKE256().labeledDerive(suiteID, ikm, "DeriveKeyPair", nil, 32)
+		if err != nil {
+			return nil, err
+		}
+		return self.NewPrivateKey(dk)
+	}
+}
+
+struct hybridPublicKey {
+	kem *hybridKEM
+	t   *ecdh.PublicKey
+	pq  crypto.Encapsulator
+
+	mut fn KEM() KEM {
+		return self.kem
+	}
+
+	mut fn Bytes() []byte {
+		return append(self.pq.Bytes(), self.t.Bytes()...)
+	}
+
+	mut fn encap() (sharedSecret []byte, encapPub []byte, err error) {
+		var skE *ecdh.PrivateKey
+		fips140.WithoutEnforcement(fn() { // Hybrid of ML-KEM, which is Approved.
+			skE, err = self.t.Curve().GenerateKey(rand.Reader)
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		if testingOnlyGenerateKey != nil {
+			skE = testingOnlyGenerateKey()
+		}
+		var ssT []byte
+		fips140.WithoutEnforcement(fn() {
+			ssT, err = skE.ECDH(self.t)
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		ctT := skE.PublicKey().Bytes()
+
+		ssPQ, ctPQ := self.pq.Encapsulate()
+		if testingOnlyEncapsulate != nil {
+			ssPQ, ctPQ = testingOnlyEncapsulate()
+		}
+
+		ss := self.kem.sharedSecret(ssPQ, ssT, ctT, self.t.Bytes())
+		ct := append(ctPQ, ctT...)
+		return ss, ct, nil
+	}
+}
+
+// NewHybridPublicKey returns a PublicKey implementing one of
+//
+//   - MLKEM768-X25519 (a.k.a. X-Wing)
+//   - MLKEM768-P256
+//   - MLKEM1024-P384
+//
+// from draft-ietf-hpke-pq, depending on the underlying curve of t
+// ([ecdh.X25519], [ecdh.P256], or [ecdh.P384]) and the type of pq (either
+// *[mlkem.EncapsulationKey768] or *[mlkem.EncapsulationKey1024]).
+//
+// This function is meant for applications that already have instantiated
+// crypto/ecdh and crypto/mlkem public keys. Otherwise, applications should use
+// the [KEM.NewPublicKey] method of e.g. [MLKEM768X25519].
+fn NewHybridPublicKey(pq crypto.Encapsulator, t *ecdh.PublicKey) (PublicKey, error) {
+	switch t.Curve() {
+	case ecdh.X25519():
+		if _, ok := pq.(*mlkem.EncapsulationKey768); !ok {
+			return nil, errors.New("invalid PQ KEM for X25519 hybrid")
+		}
+		return &hybridPublicKey{mlkem768X25519, t, pq}, nil
+	case ecdh.P256():
+		if _, ok := pq.(*mlkem.EncapsulationKey768); !ok {
+			return nil, errors.New("invalid PQ KEM for P-256 hybrid")
+		}
+		return &hybridPublicKey{mlkem768P256, t, pq}, nil
+	case ecdh.P384():
+		if _, ok := pq.(*mlkem.EncapsulationKey1024); !ok {
+			return nil, errors.New("invalid PQ KEM for P-384 hybrid")
+		}
+		return &hybridPublicKey{mlkem1024P384, t, pq}, nil
+	default:
+		return nil, errors.New("unsupported curve")
+	}
+}
+
+var testingOnlyEncapsulate fn() (ss, ct []byte)
+
+struct hybridPrivateKey {
+	kem  *hybridKEM
+	seed []byte // can be nil
+	t    ecdh.KeyExchanger
+	pq   crypto.Decapsulator
+
+	mut fn KEM() KEM {
+		return self.kem
+	}
+
+	mut fn Bytes() ([]byte, error) {
+		if self.seed == nil {
+			return nil, errors.New("private key seed not available")
+		}
+		return self.seed, nil
+	}
+
+	mut fn PublicKey() PublicKey {
+		return &hybridPublicKey{
+			kem: self.kem,
+			t:   self.t.PublicKey(),
+			pq:  self.pq.Encapsulator(),
+		}
+	}
+
+	mut fn decap(enc []byte) ([]byte, error) {
+		if len(enc) != self.kem.pqCiphertextSize+self.kem.curvePointSize {
+			return nil, errors.New("invalid encapsulated key size")
+		}
+		ctPQ, ctT := enc[:self.kem.pqCiphertextSize], enc[self.kem.pqCiphertextSize:]
+		ssPQ, err := self.pq.Decapsulate(ctPQ)
+		if err != nil {
+			return nil, err
+		}
+		var pub_ *ecdh.PublicKey
+		fips140.WithoutEnforcement(fn() { // Hybrid of ML-KEM, which is Approved.
+			pub_, err = self.t.Curve().NewPublicKey(ctT)
+		})
+		if err != nil {
+			return nil, err
+		}
+		var ssT []byte
+		fips140.WithoutEnforcement(fn() {
+			ssT, err = self.t.ECDH(pub_)
+		})
+		if err != nil {
+			return nil, err
+		}
+		ss := self.kem.sharedSecret(ssPQ, ssT, ctT, self.t.PublicKey().Bytes())
+		return ss, nil
+	}
+}
+
+// NewHybridPrivateKey returns a PrivateKey implementing
+//
+//   - MLKEM768-X25519 (a.k.a. X-Wing)
+//   - MLKEM768-P256
+//   - MLKEM1024-P384
+//
+// from draft-ietf-hpke-pq, depending on the underlying curve of t
+// ([ecdh.X25519], [ecdh.P256], or [ecdh.P384]) and the type of pq.Encapsulator()
+// (either *[mlkem.EncapsulationKey768] or *[mlkem.EncapsulationKey1024]).
+//
+// This function is meant for applications that already have instantiated
+// crypto/ecdh and crypto/mlkem private keys, or another implementation of a
+// [ecdh.KeyExchanger] and [crypto.Decapsulator] (e.g. a hardware key).
+// Otherwise, applications should use the [KEM.NewPrivateKey] method of e.g.
+// [MLKEM768X25519].
+fn NewHybridPrivateKey(pq crypto.Decapsulator, t ecdh.KeyExchanger) (PrivateKey, error) {
+	return newHybridPrivateKey(pq, t, nil)
+}
+
+fn newHybridPrivateKey(pq crypto.Decapsulator, t ecdh.KeyExchanger, seed []byte) (PrivateKey, error) {
+	switch t.Curve() {
+	case ecdh.X25519():
+		if _, ok := pq.Encapsulator().(*mlkem.EncapsulationKey768); !ok {
+			return nil, errors.New("invalid PQ KEM for X25519 hybrid")
+		}
+		return &hybridPrivateKey{mlkem768X25519, bytes.Clone(seed), t, pq}, nil
+	case ecdh.P256():
+		if _, ok := pq.Encapsulator().(*mlkem.EncapsulationKey768); !ok {
+			return nil, errors.New("invalid PQ KEM for P-256 hybrid")
+		}
+		return &hybridPrivateKey{mlkem768P256, bytes.Clone(seed), t, pq}, nil
+	case ecdh.P384():
+		if _, ok := pq.Encapsulator().(*mlkem.EncapsulationKey1024); !ok {
+			return nil, errors.New("invalid PQ KEM for P-384 hybrid")
+		}
+		return &hybridPrivateKey{mlkem1024P384, bytes.Clone(seed), t, pq}, nil
+	default:
+		return nil, errors.New("unsupported curve")
+	}
+}
+
+var mlkem768 = &mlkemKEM{
+	id:             0x0041,
+	ciphertextSize: mlkem.CiphertextSize768,
+	newPublicKey: fn(data []byte) (crypto.Encapsulator, error) {
+		return mlkem.NewEncapsulationKey768(data)
+	},
+	newPrivateKey: fn(data []byte) (crypto.Decapsulator, error) {
+		return mlkem.NewDecapsulationKey768(data)
+	},
+	generateKey: fn() (crypto.Decapsulator, error) {
+		return mlkem.GenerateKey768()
+	},
+}
+
+// MLKEM768 returns a KEM implementing ML-KEM-768 from draft-ietf-hpke-pq.
+fn MLKEM768() KEM {
+	return mlkem768
+}
+
+var mlkem1024 = &mlkemKEM{
+	id:             0x0042,
+	ciphertextSize: mlkem.CiphertextSize1024,
+	newPublicKey: fn(data []byte) (crypto.Encapsulator, error) {
+		return mlkem.NewEncapsulationKey1024(data)
+	},
+	newPrivateKey: fn(data []byte) (crypto.Decapsulator, error) {
+		return mlkem.NewDecapsulationKey1024(data)
+	},
+	generateKey: fn() (crypto.Decapsulator, error) {
+		return mlkem.GenerateKey1024()
+	},
+}
+
+// MLKEM1024 returns a KEM implementing ML-KEM-1024 from draft-ietf-hpke-pq.
+fn MLKEM1024() KEM {
+	return mlkem1024
+}
+
+struct mlkemKEM {
+	id             u16
+	ciphertextSize int
+	newPublicKey   fn(data []byte) (crypto.Encapsulator, error)
+	newPrivateKey  fn(data []byte) (crypto.Decapsulator, error)
+	generateKey    fn() (crypto.Decapsulator, error)
+
+	mut fn ID() u16 {
+		return self.id
+	}
+
+	mut fn encSize() int {
+		return self.ciphertextSize
+	}
+
+	mut fn NewPublicKey(data []byte) (PublicKey, error) {
+		pq, err := (self.newPublicKey)(data)
+		if err != nil {
+			return nil, err
+		}
+		return NewMLKEMPublicKey(pq)
+	}
+
+	mut fn GenerateKey() (PrivateKey, error) {
+		pq, err := (self.generateKey)()
+		if err != nil {
+			return nil, err
+		}
+		return NewMLKEMPrivateKey(pq)
+	}
+
+	mut fn NewPrivateKey(priv []byte) (PrivateKey, error) {
+		pq, err := (self.newPrivateKey)(priv)
+		if err != nil {
+			return nil, err
+		}
+		return NewMLKEMPrivateKey(pq)
+	}
+
+	mut fn DeriveKeyPair(ikm []byte) (PrivateKey, error) {
+		suiteID := byteorder.BEAppendUint16([]byte("KEM"), self.id)
+		dk, err := SHAKE256().labeledDerive(suiteID, ikm, "DeriveKeyPair", nil, 64)
+		if err != nil {
+			return nil, err
+		}
+		return self.NewPrivateKey(dk)
+	}
+}
+
+struct mlkemPublicKey {
+	kem *mlkemKEM
+	pq  crypto.Encapsulator
+
+	mut fn KEM() KEM {
+		return self.kem
+	}
+
+	mut fn Bytes() []byte {
+		return self.pq.Bytes()
+	}
+
+	mut fn encap() (sharedSecret []byte, encapPub []byte, err error) {
+		ss, ct := self.pq.Encapsulate()
+		if testingOnlyEncapsulate != nil {
+			ss, ct = testingOnlyEncapsulate()
+		}
+		return ss, ct, nil
+	}
+}
+
+// NewMLKEMPublicKey returns a KEMPublicKey implementing
+//
+//   - ML-KEM-768
+//   - ML-KEM-1024
+//
+// from draft-ietf-hpke-pq, depending on the type of pub
+// (*[mlkem.EncapsulationKey768] or *[mlkem.EncapsulationKey1024]).
+//
+// This function is meant for applications that already have an instantiated
+// crypto/mlkem public key. Otherwise, applications should use the
+// [KEM.NewPublicKey] method of e.g. [MLKEM768].
+fn NewMLKEMPublicKey(pub_ crypto.Encapsulator) (PublicKey, error) {
+	switch pub_.(type) {
+	case *mlkem.EncapsulationKey768:
+		return &mlkemPublicKey{mlkem768, pub_}, nil
+	case *mlkem.EncapsulationKey1024:
+		return &mlkemPublicKey{mlkem1024, pub_}, nil
+	default:
+		return nil, errors.New("unsupported public key type")
+	}
+}
+
+struct mlkemPrivateKey {
+	kem *mlkemKEM
+	pq  crypto.Decapsulator
+
+	mut fn KEM() KEM {
+		return self.kem
+	}
+
+	mut fn Bytes() ([]byte, error) {
+		pq, ok := self.pq.(interface {
+			Bytes() []byte
+		})
+		if !ok {
+			return nil, errors.New("private key seed not available")
+		}
+		return pq.Bytes(), nil
+	}
+
+	mut fn PublicKey() PublicKey {
+		return &mlkemPublicKey{
+			kem: self.kem,
+			pq:  self.pq.Encapsulator(),
+		}
+	}
+
+	mut fn decap(enc []byte) ([]byte, error) {
+		return self.pq.Decapsulate(enc)
+	}
+}
+
+// NewMLKEMPrivateKey returns a KEMPrivateKey implementing
+//
+//   - ML-KEM-768
+//   - ML-KEM-1024
+//
+// from draft-ietf-hpke-pq, depending on the type of priv.Encapsulator()
+// (either *[mlkem.EncapsulationKey768] or *[mlkem.EncapsulationKey1024]).
+//
+// This function is meant for applications that already have an instantiated
+// crypto/mlkem private key. Otherwise, applications should use the
+// [KEM.NewPrivateKey] method of e.g. [MLKEM768].
+fn NewMLKEMPrivateKey(priv crypto.Decapsulator) (PrivateKey, error) {
+	switch priv.Encapsulator().(type) {
+	case *mlkem.EncapsulationKey768:
+		return &mlkemPrivateKey{mlkem768, priv}, nil
+	case *mlkem.EncapsulationKey1024:
+		return &mlkemPrivateKey{mlkem1024, priv}, nil
+	default:
+		return nil, errors.New("unsupported public key type")
+	}
+}
+

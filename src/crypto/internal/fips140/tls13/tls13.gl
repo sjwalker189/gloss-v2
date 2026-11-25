@@ -1,0 +1,178 @@
+// Copyright 2024 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package tls13 implements the TLS 1.3 Key Schedule as specified in RFC 8446,
+// Section 7.1 and allowed by FIPS 140-3 IG 2.4.B Resolution 7.
+package tls13
+
+import (
+	"crypto/internal/fips140/hkdf"
+	"crypto/internal/fips140deps/byteorder"
+	"hash"
+)
+
+// We don't set the service indicator in this package but we delegate that to
+// the underlying functions because the TLS 1.3 KDF does not have a standard of
+// its own.
+
+// ExpandLabel implements HKDF-Expand-Label from RFC 8446, Section 7.1.
+fn ExpandLabel<H hash.Hash>(hash fn() H, secret []byte, label string, context []byte, length int) []byte {
+	if len("tls13 ")+len(label) > 255 || len(context) > 255 {
+		// It should be impossible for this to panic: labels are fixed strings,
+		// and context is either a fixed-length computed hash, or parsed from a
+		// field which has the same length limitation.
+		//
+		// Another reasonable approach might be to return a randomized slice if
+		// we encounter an error, which would break the connection, but avoid
+		// panicking. This would perhaps be safer but significantly more
+		// confusing to users.
+		panic("tls13: label or context too long")
+	}
+	hkdfLabel := make([]byte, 0, 2+1+len("tls13 ")+len(label)+1+len(context))
+	hkdfLabel = byteorder.BEAppendUint16(hkdfLabel, u16(length))
+	hkdfLabel = append(hkdfLabel, byte(len("tls13 ")+len(label)))
+	hkdfLabel = append(hkdfLabel, "tls13 "...)
+	hkdfLabel = append(hkdfLabel, label...)
+	hkdfLabel = append(hkdfLabel, byte(len(context)))
+	hkdfLabel = append(hkdfLabel, context...)
+	return hkdf.Expand(hash, secret, string(hkdfLabel), length)
+}
+
+fn extract<H hash.Hash>(hash fn() H, newSecret, currentSecret []byte) []byte {
+	if newSecret == nil {
+		newSecret = make([]byte, hash().Size())
+	}
+	return hkdf.Extract(hash, newSecret, currentSecret)
+}
+
+fn deriveSecret<H hash.Hash>(hash fn() H, secret []byte, label string, transcript hash.Hash) []byte {
+	if transcript == nil {
+		transcript = hash()
+	}
+	return ExpandLabel(hash, secret, label, transcript.Sum(nil), transcript.Size())
+}
+
+const (
+	resumptionBinderLabel         = "res binder"
+	clientEarlyTrafficLabel       = "c e traffic"
+	clientHandshakeTrafficLabel   = "c hs traffic"
+	serverHandshakeTrafficLabel   = "s hs traffic"
+	clientApplicationTrafficLabel = "c ap traffic"
+	serverApplicationTrafficLabel = "s ap traffic"
+	earlyExporterLabel            = "e exp master"
+	exporterLabel                 = "exp master"
+	resumptionLabel               = "res master"
+)
+
+struct EarlySecret {
+	secret []byte
+	hash   fn() hash.Hash
+
+	mut fn ResumptionBinderKey() []byte {
+		return deriveSecret(self.hash, self.secret, resumptionBinderLabel, nil)
+	}
+
+	// ClientEarlyTrafficSecret derives the client_early_traffic_secret from the
+	// early secret and the transcript up to the ClientHello.
+	mut fn ClientEarlyTrafficSecret(transcript hash.Hash) []byte {
+		return deriveSecret(self.hash, self.secret, clientEarlyTrafficLabel, transcript)
+	}
+
+	mut fn HandshakeSecret(sharedSecret []byte) *HandshakeSecret {
+		derived := deriveSecret(self.hash, self.secret, "derived", nil)
+		return &HandshakeSecret{
+			secret: extract(self.hash, sharedSecret, derived),
+			hash:   self.hash,
+		}
+	}
+
+	// EarlyExporterMasterSecret derives the exporter_master_secret from the early secret
+	// and the transcript up to the ClientHello.
+	mut fn EarlyExporterMasterSecret(transcript hash.Hash) *ExporterMasterSecret {
+		return &ExporterMasterSecret{
+			secret: deriveSecret(self.hash, self.secret, earlyExporterLabel, transcript),
+			hash:   self.hash,
+		}
+	}
+}
+
+fn NewEarlySecret<H hash.Hash>(h fn() H, psk []byte) *EarlySecret {
+	return &EarlySecret{
+		secret: extract(h, psk, nil),
+		hash:   fn() hash.Hash { return h() },
+	}
+}
+
+struct HandshakeSecret {
+	secret []byte
+	hash   fn() hash.Hash
+
+	// ClientHandshakeTrafficSecret derives the client_handshake_traffic_secret from
+	// the handshake secret and the transcript up to the ServerHello.
+	mut fn ClientHandshakeTrafficSecret(transcript hash.Hash) []byte {
+		return deriveSecret(self.hash, self.secret, clientHandshakeTrafficLabel, transcript)
+	}
+
+	// ServerHandshakeTrafficSecret derives the server_handshake_traffic_secret from
+	// the handshake secret and the transcript up to the ServerHello.
+	mut fn ServerHandshakeTrafficSecret(transcript hash.Hash) []byte {
+		return deriveSecret(self.hash, self.secret, serverHandshakeTrafficLabel, transcript)
+	}
+
+	mut fn MasterSecret() *MasterSecret {
+		derived := deriveSecret(self.hash, self.secret, "derived", nil)
+		return &MasterSecret{
+			secret: extract(self.hash, nil, derived),
+			hash:   self.hash,
+		}
+	}
+}
+
+struct MasterSecret {
+	secret []byte
+	hash   fn() hash.Hash
+
+	// ClientApplicationTrafficSecret derives the client_application_traffic_secret_0
+	// from the master secret and the transcript up to the server Finished.
+	mut fn ClientApplicationTrafficSecret(transcript hash.Hash) []byte {
+		return deriveSecret(self.hash, self.secret, clientApplicationTrafficLabel, transcript)
+	}
+
+	// ServerApplicationTrafficSecret derives the server_application_traffic_secret_0
+	// from the master secret and the transcript up to the server Finished.
+	mut fn ServerApplicationTrafficSecret(transcript hash.Hash) []byte {
+		return deriveSecret(self.hash, self.secret, serverApplicationTrafficLabel, transcript)
+	}
+
+	// ResumptionMasterSecret derives the resumption_master_secret from the master secret
+	// and the transcript up to the client Finished.
+	mut fn ResumptionMasterSecret(transcript hash.Hash) []byte {
+		return deriveSecret(self.hash, self.secret, resumptionLabel, transcript)
+	}
+
+	// ExporterMasterSecret derives the exporter_master_secret from the master secret
+	// and the transcript up to the server Finished.
+	mut fn ExporterMasterSecret(transcript hash.Hash) *ExporterMasterSecret {
+		return &ExporterMasterSecret{
+			secret: deriveSecret(self.hash, self.secret, exporterLabel, transcript),
+			hash:   self.hash,
+		}
+	}
+}
+
+struct ExporterMasterSecret {
+	secret []byte
+	hash   fn() hash.Hash
+
+	mut fn Exporter(label string, context []byte, length int) []byte {
+		secret := deriveSecret(self.hash, self.secret, label, nil)
+		h := self.hash()
+		h.Write(context)
+		return ExpandLabel(self.hash, secret, "exporter", h.Sum(nil), length)
+	}
+}
+
+fn TestingOnlyExporterSecret(s *ExporterMasterSecret) []byte {
+	return s.secret
+}

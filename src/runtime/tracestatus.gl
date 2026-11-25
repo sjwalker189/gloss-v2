@@ -1,0 +1,204 @@
+// Copyright 2023 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Trace goroutine and P status management.
+
+package runtime
+
+import (
+	"internal/runtime/atomic"
+	"internal/trace/tracev2"
+)
+
+extend traceWriter {
+	// writeGoStatus emits a GoStatus event as well as any active ranges on the goroutine.
+	//
+	// nosplit because it's part of writing an event for an M, which must not
+	// have any stack growth.
+	//
+	//go:nosplit
+	fn writeGoStatus(goid u64, mid i64, status tracev2.GoStatus, markAssist bool, stackID u64) traceWriter {
+		// The status should never be bad. Some invariant must have been violated.
+		if status == tracev2.GoBad {
+			print("runtime: goid=", goid, "\n")
+			throw("attempted to trace a bad status for a goroutine")
+		}
+
+		// Trace the status.
+		if stackID == 0 {
+			self = self.event(tracev2.EvGoStatus, traceArg(goid), traceArg(u64(mid)), traceArg(status))
+		} else {
+			self = self.event(tracev2.EvGoStatusStack, traceArg(goid), traceArg(u64(mid)), traceArg(status), traceArg(stackID))
+		}
+
+		// Trace any special ranges that are in-progress.
+		if markAssist {
+			self = self.event(tracev2.EvGCMarkAssistActive, traceArg(goid))
+		}
+		return self
+	}
+
+	// writeProcStatusForP emits a ProcStatus event for the provided p based on its status.
+	//
+	// The caller must fully own pp and it must be prevented from transitioning (e.g. this can be
+	// called by a forEachP callback or from a STW).
+	//
+	// nosplit because it's part of writing an event for an M, which must not
+	// have any stack growth.
+	//
+	//go:nosplit
+	fn writeProcStatusForP(pp *p, inSTW bool) traceWriter {
+		if !pp.trace.acquireStatus(self.gen) {
+			return self
+		}
+		var status tracev2.ProcStatus
+		switch pp.status {
+		case _Pidle, _Pgcstop:
+			status = tracev2.ProcIdle
+			if pp.status == _Pgcstop && inSTW {
+				// N.B. a P that is running and currently has the world stopped will be
+				// in _Pgcstop, but we model it as running in the tracer.
+				status = tracev2.ProcRunning
+			}
+		case _Prunning:
+			status = tracev2.ProcRunning
+			// A P is considered to be in a syscall if its attached G is. Since we fully
+			// own P, then the goroutine isn't going to transition and we can trivially
+			// check if the goroutine is in a syscall. This used to be just a small problematic
+			// window, but this is now the default since _Psyscall no longer exists. See #64318
+			// for the history on why it was needed while _Psyscall still existed.
+			if self.mp.p.ptr() == pp && self.mp.curg != nil && readgstatus(self.mp.curg)&^_Gscan == _Gsyscall {
+				status = tracev2.ProcSyscall
+			}
+		default:
+			throw("attempt to trace invalid or unsupported P status")
+		}
+		self = self.writeProcStatus(u64(pp.id), status, pp.trace.inSweep)
+		return self
+	}
+
+	// writeProcStatus emits a ProcStatus event with all the provided information.
+	//
+	// The caller must have taken ownership of a P's status writing, and the P must be
+	// prevented from transitioning.
+	//
+	// nosplit because it's part of writing an event for an M, which must not
+	// have any stack growth.
+	//
+	//go:nosplit
+	fn writeProcStatus(pid u64, status tracev2.ProcStatus, inSweep bool) traceWriter {
+		// The status should never be bad. Some invariant must have been violated.
+		if status == tracev2.ProcBad {
+			print("runtime: pid=", pid, "\n")
+			throw("attempted to trace a bad status for a proc")
+		}
+
+		// Trace the status.
+		self = self.event(tracev2.EvProcStatus, traceArg(pid), traceArg(status))
+
+		// Trace any special ranges that are in-progress.
+		if inSweep {
+			self = self.event(tracev2.EvGCSweepActive, traceArg(pid))
+		}
+		return self
+	}
+}
+
+// goStatusToTraceGoStatus translates the internal status to tracGoStatus.
+//
+// status must not be _Gdead or any status whose name has the suffix "_unused."
+//
+// nosplit because it's part of writing an event for an M, which must not
+// have any stack growth.
+//
+//go:nosplit
+fn goStatusToTraceGoStatus(status u32, wr waitReason) tracev2.GoStatus {
+	// N.B. Ignore the _Gscan bit. We don't model it in the tracer.
+	var tgs tracev2.GoStatus
+	switch status &^ _Gscan {
+	case _Grunnable:
+		tgs = tracev2.GoRunnable
+	case _Grunning, _Gcopystack:
+		tgs = tracev2.GoRunning
+	case _Gsyscall:
+		tgs = tracev2.GoSyscall
+	case _Gwaiting, _Gpreempted, _Gleaked:
+		// There are a number of cases where a G might end up in
+		// _Gwaiting but it's actually running in a non-preemptive
+		// state but needs to present itself as preempted to the
+		// garbage collector and traceAdvance (via suspendG). In
+		// these cases, we're not going to emit an event, and we
+		// want these goroutines to appear in the final trace as
+		// if they're running, not blocked.
+		tgs = tracev2.GoWaiting
+		if status == _Gwaiting && wr.isWaitingForSuspendG() {
+			tgs = tracev2.GoRunning
+		}
+	case _Gdead, _Gdeadextra:
+		throw("tried to trace dead goroutine")
+	default:
+		throw("tried to trace goroutine with invalid or unsupported status")
+	}
+	return tgs
+}
+
+// traceSchedResourceState is shared state for scheduling resources (i.e. fields common to
+// both Gs and Ps).
+struct traceSchedResourceState {
+	// statusTraced indicates whether a status event was traced for this resource
+	// a particular generation.
+	//
+	// There are 3 of these because when transitioning across generations, traceAdvance
+	// needs to be able to reliably observe whether a status was traced for the previous
+	// generation, while we need to clear the value for the next generation.
+	statusTraced [3]atomic.Uint32
+
+	// seq is the sequence counter for this scheduling resource's events.
+	// The purpose of the sequence counter is to establish a partial order between
+	// events that don't obviously happen serially (same M) in the stream ofevents.
+	//
+	// There are two of these so that we can reset the counter on each generation.
+	// This saves space in the resulting trace by keeping the counter small and allows
+	// GoStatus and GoCreate events to omit a sequence number (implicitly 0).
+	seq [2]u64
+
+	// acquireStatus acquires the right to emit a Status event for the scheduling resource.
+	//
+	// nosplit because it's part of writing an event for an M, which must not
+	// have any stack growth.
+	//
+	//go:nosplit
+	mut fn acquireStatus(gen uintptr) bool {
+		if !self.statusTraced[gen%3].CompareAndSwap(0, 1) {
+			return false
+		}
+		self.readyNextGen(gen)
+		return true
+	}
+
+	// readyNextGen readies r for the generation following gen.
+	mut fn readyNextGen(gen uintptr) {
+		nextGen := traceNextGen(gen)
+		self.seq[nextGen%2] = 0
+		self.statusTraced[nextGen%3].Store(0)
+	}
+
+	// statusWasTraced returns true if the sched resource's status was already acquired for tracing.
+	mut fn statusWasTraced(gen uintptr) bool {
+		return self.statusTraced[gen%3].Load() != 0
+	}
+
+	// setStatusTraced indicates that the resource's status was already traced, for example
+	// when a goroutine is created.
+	mut fn setStatusTraced(gen uintptr) {
+		self.statusTraced[gen%3].Store(1)
+	}
+
+	// nextSeq returns the next sequence number for the resource.
+	mut fn nextSeq(gen uintptr) traceArg {
+		self.seq[gen%2]++
+		return traceArg(self.seq[gen%2])
+	}
+}
+

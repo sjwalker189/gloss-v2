@@ -48,6 +48,7 @@ func v1Decls(p *idiomPkg) {
 	}
 	// The methods, in file order.
 	extends := map[v1ExtendKey]*v1Extend{}
+	var keys []v1ExtendKey // in order
 	for _, f := range p.files {
 		for _, d := range f.ast.DeclList {
 			fd, ok := d.(*syntax.FuncDecl)
@@ -70,10 +71,14 @@ func v1Decls(p *idiomPkg) {
 				}
 				key := v1ExtendKey{f, base}
 				if extends[key] == nil {
-					extends[key] = &v1Extend{decl: t.decl, at: v1DocStart(f.x, f.x.lineStartOf(f.x.off(fd.Pos())))}
+					// The block replaces the first method.
+					start, end := v1MethodRange(f, fd)
+					extends[key] = &v1Extend{decl: t.decl, start: start, end: end}
+					keys = append(keys, key)
+				} else {
+					v1RemoveMethod(f, fd)
 				}
 				extends[key].methods = append(extends[key].methods, text)
-				v1RemoveMethod(f, fd)
 				continue
 			}
 			if t.file.test != f.test {
@@ -102,7 +107,8 @@ func v1Decls(p *idiomPkg) {
 	for _, t := range order {
 		v1RewriteType(p, t)
 	}
-	for key, e := range extends {
+	for _, key := range keys {
+		e := extends[key]
 		head := key.base
 		var params []string
 		for _, tp := range e.decl.TParamList {
@@ -113,7 +119,7 @@ func v1Decls(p *idiomPkg) {
 		if len(params) > 0 {
 			head += "<" + strings.Join(params, ", ") + ">"
 		}
-		key.file.x.replace(e.at, e.at, "extend "+head+" {\n"+v1Indent(e.methods, "\t")+"}\n\n")
+		key.file.x.replace(e.start, e.end, "extend "+head+" {\n"+v1Indent(e.methods, "\t")+"}\n\n")
 	}
 }
 
@@ -126,13 +132,20 @@ type v1ExtendKey struct {
 // A v1Extend is an extend block being written: the methods of a type
 // declared in another file of the package.
 type v1Extend struct {
-	decl    *syntax.TypeDecl
-	at      int      // where it goes: where its first method was
-	methods []string // as text
+	decl       *syntax.TypeDecl
+	start, end int      // where it goes: its first method's place
+	methods    []string // as text
 }
 
 // v1RemoveMethod removes the method fd and its doc comment from f.
 func v1RemoveMethod(f *idiomFile, fd *syntax.FuncDecl) {
+	start, end := v1MethodRange(f, fd)
+	f.x.replace(start, end, "")
+}
+
+// v1MethodRange returns the extent of the method fd in f, with its doc
+// comment and the line end, and a blank line after it if one is before it.
+func v1MethodRange(f *idiomFile, fd *syntax.FuncDecl) (int, int) {
 	x := f.x
 	start := v1DocStart(x, x.lineStartOf(x.off(fd.Pos())))
 	end := v1FuncEnd(x, fd)
@@ -146,7 +159,7 @@ func v1RemoveMethod(f *idiomFile, fd *syntax.FuncDecl) {
 	if end < len(x.src) && x.src[end] == '\n' && (start == 0 || start >= 2 && x.src[start-1] == '\n' && x.src[start-2] == '\n') {
 		end++
 	}
-	x.replace(start, end, "")
+	return start, end
 }
 
 // v1RecvBase returns the name of the base type of the receiver type e,
@@ -182,6 +195,26 @@ func (x *fixer) lineStartOf(o int) int {
 // v1DocStart returns the start of the comment lines just above the line
 // starting at o (or o).
 func v1DocStart(x *fixer, o int) int {
+	o = v1CommentsAbove(x, o)
+	// Directives apply across blank lines (//go:nocheckptr, a blank line,
+	// then the doc comment): a block of comments with one goes too.
+	for o > 0 {
+		blank := x.lineStartOf(o - 1)
+		if strings.TrimSpace(string(x.src[blank:o-1])) != "" || blank == 0 {
+			break
+		}
+		start := v1CommentsAbove(x, blank)
+		if start == blank || !strings.Contains(string(x.src[start:blank]), "//go:") {
+			break
+		}
+		o = start
+	}
+	return o
+}
+
+// v1CommentsAbove returns the start of the comment lines just above the
+// line starting at o (or o).
+func v1CommentsAbove(x *fixer, o int) int {
 	for o > 0 {
 		prev := x.lineStartOf(o - 1)
 		line := strings.TrimSpace(string(x.src[prev : o-1]))
@@ -278,6 +311,9 @@ func v1MethodText(p *idiomPkg, f *idiomFile, fd *syntax.FuncDecl, t *v1Type, tpa
 			}
 			return true
 		})
+		if portBase {
+			copyRecv = false // (the base layer's receivers are Go's, variables)
+		}
 		if copyRecv {
 			delete(renames, recvObj)
 			o := x.off(fd.Body.Pos()) + 1 // past {

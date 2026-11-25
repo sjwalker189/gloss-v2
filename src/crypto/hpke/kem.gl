@@ -1,0 +1,390 @@
+// Copyright 2025 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package hpke
+
+import (
+	"crypto/ecdh"
+	"crypto/internal/rand"
+	"errors"
+	"internal/byteorder"
+	"slices"
+)
+
+// A KEM is a Key Encapsulation Mechanism, one of the three components of an
+// HPKE ciphersuite.
+interface KEM {
+	// ID returns the HPKE KEM identifier.
+	ID() u16
+
+	// GenerateKey generates a new key pair.
+	GenerateKey() (PrivateKey, error)
+
+	// NewPublicKey deserializes a public key from bytes.
+	//
+	// It implements DeserializePublicKey, as defined in RFC 9180.
+	NewPublicKey([]byte) (PublicKey, error)
+
+	// NewPrivateKey deserializes a private key from bytes.
+	//
+	// It implements DeserializePrivateKey, as defined in RFC 9180.
+	NewPrivateKey([]byte) (PrivateKey, error)
+
+	// DeriveKeyPair derives a key pair from the given input keying material.
+	//
+	// It implements DeriveKeyPair, as defined in RFC 9180.
+	DeriveKeyPair(ikm []byte) (PrivateKey, error)
+
+	encSize() int
+}
+
+// NewKEM returns the KEM implementation for the given KEM ID.
+//
+// Applications are encouraged to use specific implementations like [DHKEM] or
+// [MLKEM768X25519] instead, unless runtime agility is required.
+fn NewKEM(id u16) (KEM, error) {
+	switch id {
+	case 0x0010: // DHKEM(P-256, HKDF-SHA256)
+		return DHKEM(ecdh.P256()), nil
+	case 0x0011: // DHKEM(P-384, HKDF-SHA384)
+		return DHKEM(ecdh.P384()), nil
+	case 0x0012: // DHKEM(P-521, HKDF-SHA512)
+		return DHKEM(ecdh.P521()), nil
+	case 0x0020: // DHKEM(X25519, HKDF-SHA256)
+		return DHKEM(ecdh.X25519()), nil
+	case 0x0041: // ML-KEM-768
+		return MLKEM768(), nil
+	case 0x0042: // ML-KEM-1024
+		return MLKEM1024(), nil
+	case 0x647a: // MLKEM768-X25519
+		return MLKEM768X25519(), nil
+	case 0x0050: // MLKEM768-P256
+		return MLKEM768P256(), nil
+	case 0x0051: // MLKEM1024-P384
+		return MLKEM1024P384(), nil
+	default:
+		return nil, errors.New("unsupported KEM")
+	}
+}
+
+// A PublicKey is an instantiation of a KEM (one of the three components of an
+// HPKE ciphersuite) with an encapsulation key (i.e. the public key).
+//
+// A PublicKey is usually obtained from a method of the corresponding [KEM] or
+// [PrivateKey], such as [KEM.NewPublicKey] or [PrivateKey.PublicKey].
+interface PublicKey {
+	// KEM returns the instantiated KEM.
+	KEM() KEM
+
+	// Bytes returns the public key as the output of SerializePublicKey.
+	Bytes() []byte
+
+	encap() (sharedSecret, enc []byte, err error)
+}
+
+// A PrivateKey is an instantiation of a KEM (one of the three components of
+// an HPKE ciphersuite) with a decapsulation key (i.e. the secret key).
+//
+// A PrivateKey is usually obtained from a method of the corresponding [KEM],
+// such as [KEM.GenerateKey] or [KEM.NewPrivateKey].
+interface PrivateKey {
+	// KEM returns the instantiated KEM.
+	KEM() KEM
+
+	// Bytes returns the private key as the output of SerializePrivateKey, as
+	// defined in RFC 9180.
+	//
+	// Note that for X25519 this might not match the input to NewPrivateKey.
+	// This is a requirement of RFC 9180, Section 7.1.2.
+	Bytes() ([]byte, error)
+
+	// PublicKey returns the corresponding PublicKey.
+	PublicKey() PublicKey
+
+	decap(enc []byte) (sharedSecret []byte, err error)
+}
+
+struct dhKEM {
+	kdf     KDF
+	id      u16
+	curve   ecdh.Curve
+	pub Nsecret u16
+	pub Nsk     u16
+	pub Nenc    int
+
+	mut fn extractAndExpand(dhKey, kemContext []byte) ([]byte, error) {
+		suiteID := byteorder.BEAppendUint16([]byte("KEM"), self.id)
+		eaePRK, err := self.kdf.labeledExtract(suiteID, nil, "eae_prk", dhKey)
+		if err != nil {
+			return nil, err
+		}
+		return self.kdf.labeledExpand(suiteID, eaePRK, "shared_secret", kemContext, self.Nsecret)
+	}
+
+	mut fn ID() u16 {
+		return self.id
+	}
+
+	mut fn encSize() int {
+		return self.Nenc
+	}
+
+	mut fn NewPublicKey(data []byte) (PublicKey, error) {
+		pub_, err := self.curve.NewPublicKey(data)
+		if err != nil {
+			return nil, err
+		}
+		return NewDHKEMPublicKey(pub_)
+	}
+
+	mut fn GenerateKey() (PrivateKey, error) {
+		priv, err := self.curve.GenerateKey(rand.Reader)
+		if err != nil {
+			return nil, err
+		}
+		return NewDHKEMPrivateKey(priv)
+	}
+
+	mut fn NewPrivateKey(ikm []byte) (PrivateKey, error) {
+		priv, err := self.curve.NewPrivateKey(ikm)
+		if err != nil {
+			return nil, err
+		}
+		return NewDHKEMPrivateKey(priv)
+	}
+
+	mut fn DeriveKeyPair(ikm []byte) (PrivateKey, error) {
+		// DeriveKeyPair from RFC 9180 Section 7.1.3.
+		suiteID := byteorder.BEAppendUint16([]byte("KEM"), self.id)
+		prk, err := self.kdf.labeledExtract(suiteID, nil, "dkp_prk", ikm)
+		if err != nil {
+			return nil, err
+		}
+		if self == dhKEMX25519 {
+			s, err := self.kdf.labeledExpand(suiteID, prk, "sk", nil, self.Nsk)
+			if err != nil {
+				return nil, err
+			}
+			return self.NewPrivateKey(s)
+		}
+		var counter u8
+		for counter < 4 {
+			s, err := self.kdf.labeledExpand(suiteID, prk, "candidate", []byte{counter}, self.Nsk)
+			if err != nil {
+				return nil, err
+			}
+			if self == dhKEMP521 {
+				s[0] &= 0x01
+			}
+			r, err := self.NewPrivateKey(s)
+			if err != nil {
+				counter++
+				continue
+			}
+			return r, nil
+		}
+		panic("chance of four rejections is < 2^-128")
+	}
+}
+
+var dhKEMP256 = &dhKEM{HKDFSHA256(), 0x0010, ecdh.P256(), 32, 32, 65}
+var dhKEMP384 = &dhKEM{HKDFSHA384(), 0x0011, ecdh.P384(), 48, 48, 97}
+var dhKEMP521 = &dhKEM{HKDFSHA512(), 0x0012, ecdh.P521(), 64, 66, 133}
+var dhKEMX25519 = &dhKEM{HKDFSHA256(), 0x0020, ecdh.X25519(), 32, 32, 32}
+
+// DHKEM returns a KEM implementing one of
+//
+//   - DHKEM(P-256, HKDF-SHA256)
+//   - DHKEM(P-384, HKDF-SHA384)
+//   - DHKEM(P-521, HKDF-SHA512)
+//   - DHKEM(X25519, HKDF-SHA256)
+//
+// depending on curve.
+fn DHKEM(curve ecdh.Curve) KEM {
+	switch curve {
+	case ecdh.P256():
+		return dhKEMP256
+	case ecdh.P384():
+		return dhKEMP384
+	case ecdh.P521():
+		return dhKEMP521
+	case ecdh.X25519():
+		return dhKEMX25519
+	default:
+		// The set of ecdh.Curve implementations is closed, because the
+		// interface has unexported methods. Therefore, this default case is
+		// only hit if a new curve is added that DHKEM doesn't support.
+		return unsupportedCurveKEM{}
+	}
+}
+
+struct unsupportedCurveKEM {
+	fn ID() u16 {
+		return 0
+	}
+
+	fn GenerateKey() (PrivateKey, error) {
+		return nil, errors.New("unsupported curve")
+	}
+
+	fn NewPublicKey([]byte) (PublicKey, error) {
+		return nil, errors.New("unsupported curve")
+	}
+
+	fn NewPrivateKey([]byte) (PrivateKey, error) {
+		return nil, errors.New("unsupported curve")
+	}
+
+	fn DeriveKeyPair([]byte) (PrivateKey, error) {
+		return nil, errors.New("unsupported curve")
+	}
+
+	fn encSize() int {
+		return 0
+	}
+}
+
+
+struct dhKEMPublicKey {
+	kem *dhKEM
+	pub_ *ecdh.PublicKey
+
+	mut fn KEM() KEM {
+		return self.kem
+	}
+
+	mut fn Bytes() []byte {
+		return self.pub_.Bytes()
+	}
+
+	mut fn encap() (sharedSecret []byte, encapPub []byte, err error) {
+		privEph, err := self.pub_.Curve().GenerateKey(rand.Reader)
+		if err != nil {
+			return nil, nil, err
+		}
+		if testingOnlyGenerateKey != nil {
+			privEph = testingOnlyGenerateKey()
+		}
+		dhVal, err := privEph.ECDH(self.pub_)
+		if err != nil {
+			return nil, nil, err
+		}
+		encPubEph := privEph.PublicKey().Bytes()
+
+		encPubRecip := self.pub_.Bytes()
+		kemContext := append(encPubEph, encPubRecip...)
+		sharedSecret, err = self.kem.extractAndExpand(dhVal, kemContext)
+		if err != nil {
+			return nil, nil, err
+		}
+		return sharedSecret, encPubEph, nil
+	}
+}
+
+// NewDHKEMPublicKey returns a PublicKey implementing
+//
+//   - DHKEM(P-256, HKDF-SHA256)
+//   - DHKEM(P-384, HKDF-SHA384)
+//   - DHKEM(P-521, HKDF-SHA512)
+//   - DHKEM(X25519, HKDF-SHA256)
+//
+// depending on the underlying curve of pub ([ecdh.X25519], [ecdh.P256],
+// [ecdh.P384], or [ecdh.P521]).
+//
+// This function is meant for applications that already have an instantiated
+// crypto/ecdh public key. Otherwise, applications should use the
+// [KEM.NewPublicKey] method of [DHKEM].
+fn NewDHKEMPublicKey(pub_ *ecdh.PublicKey) (PublicKey, error) {
+	kem, ok := DHKEM(pub_.Curve()).(*dhKEM)
+	if !ok {
+		return nil, errors.New("unsupported curve")
+	}
+	return &dhKEMPublicKey{
+		kem: kem,
+		pub_: pub_,
+	}, nil
+}
+
+// testingOnlyGenerateKey is only used during testing, to provide
+// a fixed test key to use when checking the RFC 9180 vectors.
+var testingOnlyGenerateKey fn() *ecdh.PrivateKey
+
+struct dhKEMPrivateKey {
+	kem  *dhKEM
+	priv ecdh.KeyExchanger
+
+	mut fn KEM() KEM {
+		return self.kem
+	}
+
+	mut fn Bytes() ([]byte, error) {
+		// Bizarrely, RFC 9180, Section 7.1.2 says SerializePrivateKey MUST clamp
+		// the output, which I thought we all agreed to instead do as part of the DH
+		// function, letting private keys be random bytes.
+		//
+		// At the same time, it says DeserializePrivateKey MUST also clamp, implying
+		// that the input doesn't have to be clamped, so Bytes by spec doesn't
+		// necessarily match the NewPrivateKey input.
+		//
+		// I'm sure this will not lead to any unexpected behavior or interop issue.
+		priv, ok := self.priv.(*ecdh.PrivateKey)
+		if !ok {
+			return nil, errors.New("ecdh: private key does not support Bytes")
+		}
+		if self.kem == dhKEMX25519 {
+			b := priv.Bytes()
+			b[0] &= 248
+			b[31] &= 127
+			b[31] |= 64
+			return b, nil
+		}
+		return priv.Bytes(), nil
+	}
+
+	mut fn PublicKey() PublicKey {
+		return &dhKEMPublicKey{
+			kem: self.kem,
+			pub_: self.priv.PublicKey(),
+		}
+	}
+
+	mut fn decap(encPubEph []byte) ([]byte, error) {
+		pubEph, err := self.priv.Curve().NewPublicKey(encPubEph)
+		if err != nil {
+			return nil, err
+		}
+		dhVal, err := self.priv.ECDH(pubEph)
+		if err != nil {
+			return nil, err
+		}
+		kemContext := append(slices.Clip(encPubEph), self.priv.PublicKey().Bytes()...)
+		return self.kem.extractAndExpand(dhVal, kemContext)
+	}
+}
+
+// NewDHKEMPrivateKey returns a PrivateKey implementing
+//
+//   - DHKEM(P-256, HKDF-SHA256)
+//   - DHKEM(P-384, HKDF-SHA384)
+//   - DHKEM(P-521, HKDF-SHA512)
+//   - DHKEM(X25519, HKDF-SHA256)
+//
+// depending on the underlying curve of priv ([ecdh.X25519], [ecdh.P256],
+// [ecdh.P384], or [ecdh.P521]).
+//
+// This function is meant for applications that already have an instantiated
+// crypto/ecdh private key, or another implementation of a [ecdh.KeyExchanger]
+// (e.g. a hardware key). Otherwise, applications should use the
+// [KEM.NewPrivateKey] method of [DHKEM].
+fn NewDHKEMPrivateKey(priv ecdh.KeyExchanger) (PrivateKey, error) {
+	kem, ok := DHKEM(priv.Curve()).(*dhKEM)
+	if !ok {
+		return nil, errors.New("unsupported curve")
+	}
+	return &dhKEMPrivateKey{
+		kem:  kem,
+		priv: priv,
+	}, nil
+}
+

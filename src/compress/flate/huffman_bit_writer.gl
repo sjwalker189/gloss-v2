@@ -1,0 +1,1117 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package flate
+
+import (
+	"io"
+	"math"
+	"sync"
+)
+
+const (
+	// The largest offset code.
+	offsetCodeCount = 30
+
+	// The special code used to mark the end of a block.
+	endBlockMarker = 256
+
+	// The first length code.
+	lengthCodesStart = 257
+
+	// The number of codegen codes.
+	codegenCodeCount = 19
+	badCode          = 255
+
+	// maxPredefinedTokens is the maximum number of tokens
+	// where we check if fixed size is smaller.
+	maxPredefinedTokens = 250
+
+	// bufferFlushSize indicates the buffer size
+	// after which bytes are flushed to the writer.
+	// Should preferably be a multiple of 6, since
+	// we accumulate 6 bytes between writes to the buffer.
+	bufferFlushSize = 246
+)
+
+// lengthExtraBitsMinCode is the minimum length code that emits extra bits.
+const lengthExtraBitsMinCode = 8
+
+// lengthExtraBits[i] is the number of extra bits needed by
+// length code i + lengthCodesStart.
+var lengthExtraBits = [32]u8{
+	/* 257 */ 0, 0, 0,
+	/* 260 */ 0, 0, 0, 0, 0, 1, 1, 1, 1, 2,
+	/* 270 */ 2, 2, 2, 3, 3, 3, 3, 4, 4, 4,
+	/* 280 */ 4, 5, 5, 5, 5, 0,
+}
+
+// lengthBase[i] is the length indicated by length code i + lengthCodesStart.
+var lengthBase = [32]u8{
+	0, 1, 2, 3, 4, 5, 6, 7, 8, 10,
+	12, 14, 16, 20, 24, 28, 32, 40, 48, 56,
+	64, 80, 96, 112, 128, 160, 192, 224, 255,
+}
+
+// offsetExtraBitsMinCode is the minimum offset code that emits extra bits.
+const offsetExtraBitsMinCode = 4
+
+// offsetExtraBits[i] is the number of extra bits for offset code i.
+var offsetExtraBits = [32]i8{
+	0, 0, 0, 0, 1, 1, 2, 2, 3, 3,
+	4, 4, 5, 5, 6, 6, 7, 7, 8, 8,
+	9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+	/* extended window */
+	14, 14,
+}
+
+// offsetCombined combines offset lookup of extra bits and offset code in a single table.
+var offsetCombined = [32]u32{
+	0x0, 0x0, 0x0, 0x0, 0x401, 0x601, 0x802, 0xc02,
+	0x1003, 0x1803, 0x2004, 0x3004, 0x4005, 0x6005,
+	0x8006, 0xc006, 0x10007, 0x18007, 0x20008, 0x30008,
+	0x40009, 0x60009, 0x8000a, 0xc000a, 0x10000b, 0x18000b,
+	0x20000c, 0x30000c, 0x40000d, 0x60000d, 0x0, 0x0}
+
+/*
+Generated with:
+
+func genOffsetCombined() {
+	var offsetBase = [32]uint32{
+		0x000000, 0x000001, 0x000002, 0x000003, 0x000004,
+		0x000006, 0x000008, 0x00000c, 0x000010, 0x000018,
+		0x000020, 0x000030, 0x000040, 0x000060, 0x000080,
+		0x0000c0, 0x000100, 0x000180, 0x000200, 0x000300,
+		0x000400, 0x000600, 0x000800, 0x000c00, 0x001000,
+		0x001800, 0x002000, 0x003000, 0x004000, 0x006000,
+
+		0x008000, 0x00c000,
+	}
+
+	for i := range offsetCombined[:] {
+		// Don't use extended window values...
+		if offsetExtraBits[i] == 0 || offsetBase[i] > 0x006000 {
+			continue
+		}
+		offsetCombined[i] = uint32(offsetExtraBits[i]) | (offsetBase[i] << 8)
+	}
+	fmt.Printf("offsetCombined = %#v\n", offsetCombined)
+}
+*/
+
+// codegenOrder is the order in which codegen code sizes are written.
+var codegenOrder = []u32{16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15}
+
+// huffmanBitWriter encodes tokens and values to a stream.
+// The huffmanBitWriter supports reusing huffman tables and will combine
+// blocks, if compression is less than creating a new table.
+//
+// An incoming block estimates the output size of a new table using a
+// 'fresh' by calculating the optimal size and adding a penalty.
+// A Huffman table is not optimal, which is why we add a penalty,
+// and generating a new table is slower for both compression and decompression.
+struct huffmanBitWriter {
+	// writer is the underlying writer.
+	// Do not use it directly; use the write method, which ensures
+	// that Write errors are sticky.
+	writer io.Writer
+
+	// Data waiting to be written is bytes[0:nbytes]
+	// and then the low nbits of bits.
+	bits   u64
+	nbits  u8
+	nbytes u8
+
+	// If wroteHuffman is set, a table for outputting only literals
+	// has been generated and offsets are invalid.
+	wroteHuffman    bool
+	literalEncoding *huffmanEncoder
+	tmpLitEncoding  *huffmanEncoder
+	offsetEncoding  *huffmanEncoder
+	codegenEncoding *huffmanEncoder
+	err             error
+
+	// If prevHeader is non-zero the Huffman table can be reused.
+	// It also indicates that an EOB has not yet been emitted, so if a new table
+	// is generated, an EOB with the previous table must be written.
+	prevHeader int
+
+	// logNewTablePenalty is a log2 penalty reduction for creating new tables.
+	// The initial penalty is 100%.
+	// Adding 1 will cut the penalty in half.
+	logNewTablePenalty uint
+	bytes              [256 + 8]byte
+	literalFreq        [lengthCodesStart + 32]u16
+	offsetFreq         [32]u16
+	codegenFreq        [codegenCodeCount]u16
+
+	// codegen must have an extra space for the final symbol.
+	codegen [literalCount + offsetCodeCount + 1]u8
+
+	// reset the huffmanBitWriter state and replace the output.
+	mut fn reset(writer io.Writer) {
+		self.writer = writer
+		self.bits, self.nbits, self.nbytes, self.err = 0, 0, 0, nil
+		self.prevHeader = 0
+		self.wroteHuffman = false
+	}
+
+	// canReuse checks if the current generated tables can be
+	// reused for the provided tokens.
+	mut fn canReuse(t *tokens) (ok bool) {
+		a := t.offHist[:offsetCodeCount]
+		b := self.offsetEncoding.codes
+		b = b[:len(a)]
+		for i, v := range a {
+			if v != 0 && b[i].zero() {
+				return false
+			}
+		}
+
+		a = t.extraHist[:literalCount-256]
+		b = self.literalEncoding.codes[256:literalCount]
+		b = b[:len(a)]
+		for i, v := range a {
+			if v != 0 && b[i].zero() {
+				return false
+			}
+		}
+
+		a = t.litHist[:256]
+		b = self.literalEncoding.codes[:len(a)]
+		for i, v := range a {
+			if v != 0 && b[i].zero() {
+				return false
+			}
+		}
+		return true
+	}
+
+	// flush flushes the currently encoded data.
+	// An EOB will be written if the current block hasn't been ended.
+	mut fn flush() {
+		if self.err != nil {
+			self.nbits = 0
+			return
+		}
+		if self.prevHeader > 0 {
+			// We owe an EOB
+			self.writeCode(self.literalEncoding.codes[endBlockMarker])
+			self.prevHeader = 0
+		}
+		n := self.nbytes
+		for self.nbits != 0 {
+			self.bytes[n] = byte(self.bits)
+			self.bits >>= 8
+			if self.nbits > 8 { // Avoid underflow
+				self.nbits -= 8
+			} else {
+				self.nbits = 0
+			}
+			n++
+		}
+		self.bits = 0
+		if n > 0 {
+			self.write(self.bytes[:n])
+		}
+		self.nbytes = 0
+	}
+
+	// write writes the provided bytes directly to the output,
+	// ignoring all queued bytes.
+	mut fn write(b []byte) {
+		if self.err != nil {
+			return
+		}
+		_, self.err = self.writer.Write(b)
+	}
+
+	// writeBits writes nb bits from b to the stream.
+	mut fn writeBits(b i32, nb u8) {
+		self.bits |= u64(b) << (self.nbits & 63)
+		self.nbits += nb
+		if self.nbits >= 48 {
+			self.flushBits()
+		}
+	}
+
+	// writeBytes writes the provided bytes to the stream.
+	mut fn writeBytes(bytes []byte) {
+		if self.err != nil {
+			return
+		}
+		n := self.nbytes
+		if self.nbits&7 != 0 {
+			self.err = InternalError("writeBytes with unfinished bits")
+			return
+		}
+		for self.nbits != 0 {
+			self.bytes[n] = byte(self.bits)
+			self.bits >>= 8
+			self.nbits -= 8
+			n++
+		}
+		if n != 0 {
+			self.write(self.bytes[:n])
+		}
+		self.nbytes = 0
+		self.write(bytes)
+	}
+
+	// RFC 1951 3.2.7 specifies a special run-length encoding for specifying
+	// the literal and offset lengths arrays (which are concatenated into a single
+	// array).  This method generates that run-length encoding.
+	//
+	// The result is written into the codegen array, and the frequencies
+	// of each code is written into the codegenFreq array.
+	// Codes 0-15 are single byte codes. Codes 16-18 are followed by additional
+	// information. Code badCode is an end marker
+	//
+	//	numLiterals      The number of literals in literalEncoding
+	//	numOffsets       The number of offsets in offsetEncoding
+	//	litenc, offenc   The literal and offset encoder to use
+	mut fn generateCodegen(numLiterals int, numOffsets int, litEnc, offEnc *huffmanEncoder) {
+		clear(self.codegenFreq[:])
+		// Note that we are using codegen both as a temporary variable for holding
+		// a copy of the frequencies, and as the place where we put the result.
+		// This is fine because the output is always shorter than the input used
+		// so far.
+		codegen := self.codegen[:] // cache
+		// Copy the concatenated code sizes to codegen. Put a marker at the end.
+		cgnl := codegen[:numLiterals]
+		for i := range cgnl {
+			cgnl[i] = litEnc.codes[i].len()
+		}
+
+		cgnl = codegen[numLiterals : numLiterals+numOffsets]
+		for i := range cgnl {
+			cgnl[i] = offEnc.codes[i].len()
+		}
+		codegen[numLiterals+numOffsets] = badCode
+
+		size := codegen[0]
+		count := 1
+		outIndex := 0
+		for inIndex := 1; size != badCode; inIndex++ {
+			// INVARIANT: We have seen "count" copies of size that have not yet
+			// had output generated for them.
+			nextSize := codegen[inIndex]
+			if nextSize == size {
+				count++
+				continue
+			}
+			// We need to generate codegen indicating "count" of size.
+			if size != 0 {
+				codegen[outIndex] = size
+				outIndex++
+				self.codegenFreq[size]++
+				count--
+				for count >= 3 {
+					n := min(6, count)
+					codegen[outIndex] = 16
+					outIndex++
+					codegen[outIndex] = u8(n - 3)
+					outIndex++
+					self.codegenFreq[16]++
+					count -= n
+				}
+			} else {
+				for count >= 11 {
+					n := min(138, count)
+					codegen[outIndex] = 18
+					outIndex++
+					codegen[outIndex] = u8(n - 11)
+					outIndex++
+					self.codegenFreq[18]++
+					count -= n
+				}
+				if count >= 3 {
+					// count >= 3 && count <= 10
+					codegen[outIndex] = 17
+					outIndex++
+					codegen[outIndex] = u8(count - 3)
+					outIndex++
+					self.codegenFreq[17]++
+					count = 0
+				}
+			}
+			count--
+			for ; count >= 0; count-- {
+				codegen[outIndex] = size
+				outIndex++
+				self.codegenFreq[size]++
+			}
+			// Set up invariant for next time through the loop.
+			size = nextSize
+			count = 1
+		}
+		// Marker indicating the end of the codegen.
+		codegen[outIndex] = badCode
+	}
+
+	// codegens returns current number of non-zero codegens.
+	mut fn codegens() int {
+		numCodegens := len(self.codegenFreq)
+		for numCodegens > 4 && self.codegenFreq[codegenOrder[numCodegens-1]] == 0 {
+			numCodegens--
+		}
+		return numCodegens
+	}
+
+	// headerSize returns the size of the header with the current encodings.
+	mut fn headerSize() (size, numCodegens int) {
+		numCodegens = len(self.codegenFreq)
+		for numCodegens > 4 && self.codegenFreq[codegenOrder[numCodegens-1]] == 0 {
+			numCodegens--
+		}
+		return 3 + 5 + 5 + 4 + (3 * numCodegens) +
+			self.codegenEncoding.bitLength(self.codegenFreq[:]) +
+			int(self.codegenFreq[16])*2 +
+			int(self.codegenFreq[17])*3 +
+			int(self.codegenFreq[18])*7, numCodegens
+	}
+
+	// dynamicSize returns the size of dynamically encoded data in bits.
+	mut fn dynamicReuseSize(litEnc, offEnc *huffmanEncoder) (size int) {
+		size = litEnc.bitLength(self.literalFreq[:]) +
+			offEnc.bitLength(self.offsetFreq[:])
+		return size
+	}
+
+	// dynamicSize returns the size of dynamically encoded data in bits.
+	mut fn dynamicSize(litEnc, offEnc *huffmanEncoder, extraBits int) (size, numCodegens int) {
+		header, numCodegens := self.headerSize()
+		size = header +
+			litEnc.bitLength(self.literalFreq[:]) +
+			offEnc.bitLength(self.offsetFreq[:]) +
+			extraBits
+		return size, numCodegens
+	}
+
+	// extraBitSize returns the number of bits that will be written
+	// as "extra" bits on matches.
+	mut fn extraBitSize() int {
+		total := 0
+		for i, n := range self.literalFreq[257:literalCount] {
+			total += int(n) * int(lengthExtraBits[i&31])
+		}
+		for i, n := range self.offsetFreq[:offsetCodeCount] {
+			total += int(n) * int(offsetExtraBits[i&31])
+		}
+		return total
+	}
+
+	// fixedSize returns the size of dynamically encoded data in bits.
+	mut fn fixedSize(extraBits int) int {
+		return 3 +
+			fixedLiteralEncoding().bitLength(self.literalFreq[:]) +
+			fixedOffsetEncoding().bitLength(self.offsetFreq[:]) +
+			extraBits
+	}
+
+	// storedSize calculates the stored size, including header.
+	// The function returns the size in bits and whether the block
+	// fits inside a single block.
+	mut fn storedSize(in []byte) (int, bool) {
+		if in == nil {
+			return 0, false
+		}
+		if len(in) <= maxStoreBlockSize {
+			return (len(in) + 5) * 8, true
+		}
+		return 0, false
+	}
+
+	// writeCode writes 'c' to the stream.
+	mut fn writeCode(c hcode) {
+		self.bits |= c.code64() << (self.nbits & reg8SizeMask64)
+		self.nbits += c.len()
+		if self.nbits >= 48 {
+			self.flushBits()
+		}
+	}
+
+	// flushBits writes accumulated bits to the byte buffer.
+	mut fn flushBits() {
+		bits := self.bits
+		self.bits >>= 48
+		self.nbits -= 48
+		n := self.nbytes
+
+		// We overwrite, but faster...
+		storeLE64(self.bytes[n:], bits)
+		n += 6
+
+		if n >= bufferFlushSize {
+			if self.err != nil {
+				n = 0
+				return
+			}
+			self.write(self.bytes[:n])
+			n = 0
+		}
+
+		self.nbytes = n
+	}
+
+	// writeDynamicHeader writes the header of a dynamic Huffman block to the output stream.
+	//
+	// numLiterals is the number of literals specified in codegen.
+	// numOffsets is the number of offsets specified in codegen.
+	// numCodegens is the number of codegens used in codegen.
+	mut fn writeDynamicHeader(numLiterals int, numOffsets int, numCodegens int, isEof bool) {
+		if self.err != nil {
+			return
+		}
+		var firstBits i32 = 4
+		if isEof {
+			firstBits = 5
+		}
+		self.writeBits(firstBits, 3)
+		self.writeBits(i32(numLiterals-257), 5)
+		self.writeBits(i32(numOffsets-1), 5)
+		self.writeBits(i32(numCodegens-4), 4)
+
+		for i := range numCodegens {
+			value := uint(self.codegenEncoding.codes[codegenOrder[i]].len())
+			self.writeBits(i32(value), 3)
+		}
+
+		i := 0
+		for {
+			var codeWord = u32(self.codegen[i])
+			i++
+			if codeWord == badCode {
+				break
+			}
+			self.writeCode(self.codegenEncoding.codes[codeWord])
+
+			switch codeWord {
+			case 16:
+				self.writeBits(i32(self.codegen[i]), 2)
+				i++
+			case 17:
+				self.writeBits(i32(self.codegen[i]), 3)
+				i++
+			case 18:
+				self.writeBits(i32(self.codegen[i]), 7)
+				i++
+			}
+		}
+	}
+
+	// writeStoredHeader writes a stored header.
+	// If the stored block is only used for EOF,
+	// it is replaced with a fixed huffman block.
+	mut fn writeStoredHeader(length int, isEof bool) {
+		if self.err != nil {
+			return
+		}
+		if self.prevHeader > 0 {
+			// We owe an EOB
+			self.writeCode(self.literalEncoding.codes[endBlockMarker])
+			self.prevHeader = 0
+		}
+
+		// To write EOF, use a fixed encoding block. 10 bits instead of 5 bytes.
+		if length == 0 && isEof {
+			self.writeFixedHeader(isEof)
+			// EOB: 7 bits, value: 0
+			self.writeBits(0, 7)
+			self.flush()
+			return
+		}
+
+		var flag i32
+		if isEof {
+			flag = 1
+		}
+		self.writeBits(flag, 3)
+		self.flush()
+		self.writeBits(i32(length), 16)
+		self.writeBits(i32(^u16(length)), 16)
+	}
+
+	// writeFixedHeader writes a fixed encoding header to the output stream.
+	mut fn writeFixedHeader(isEof bool) {
+		if self.err != nil {
+			return
+		}
+		if self.prevHeader > 0 {
+			// We owe an EOB
+			self.writeCode(self.literalEncoding.codes[endBlockMarker])
+			self.prevHeader = 0
+		}
+
+		// Indicate that we are a fixed Huffman block
+		var value i32 = 2
+		if isEof {
+			value = 3
+		}
+		self.writeBits(value, 3)
+	}
+
+	// writeBlock writes a block of tokens using the smallest encoding.
+	// The original input can be supplied, and if the Huffman-encoded data
+	// is larger than the original bytes, the data will be written as a
+	// stored block.
+	// If the input is nil, the tokens will always be Huffman encoded.
+	mut fn writeBlock(tokens *tokens, eof bool, input []byte) {
+		if self.err != nil {
+			return
+		}
+
+		tokens.AddEOB()
+		if self.prevHeader > 0 {
+			// We owe an EOB
+			self.writeCode(self.literalEncoding.codes[endBlockMarker])
+			self.prevHeader = 0
+		}
+		numLiterals, numOffsets := self.indexTokens(tokens)
+		self.generate()
+		var extraBits int
+		storedSize, storable := self.storedSize(input)
+		if storable {
+			extraBits = self.extraBitSize()
+		}
+
+		// Figure out smallest code.
+		// Fixed Huffman baseline.
+		var literalEncoding = fixedLiteralEncoding()
+		var offsetEncoding = fixedOffsetEncoding()
+		var size = math.MaxInt32
+		if tokens.n < maxPredefinedTokens {
+			size = self.fixedSize(extraBits)
+		}
+
+		// Dynamic Huffman?
+		var numCodegens int
+
+		// Generate codegen and codegenFrequencies, which indicates how to encode
+		// the literalEncoding and the offsetEncoding.
+		self.generateCodegen(numLiterals, numOffsets, self.literalEncoding, self.offsetEncoding)
+		self.codegenEncoding.generate(self.codegenFreq[:], 7)
+		dynamicSize, numCodegens := self.dynamicSize(self.literalEncoding, self.offsetEncoding, extraBits)
+
+		if dynamicSize < size {
+			size = dynamicSize
+			literalEncoding = self.literalEncoding
+			offsetEncoding = self.offsetEncoding
+		}
+
+		// Stored bytes?
+		if storable && storedSize <= size {
+			self.writeStoredHeader(len(input), eof)
+			self.writeBytes(input)
+			return
+		}
+
+		// Huffman.
+		if literalEncoding == fixedLiteralEncoding() {
+			self.writeFixedHeader(eof)
+		} else {
+			self.writeDynamicHeader(numLiterals, numOffsets, numCodegens, eof)
+		}
+
+		// Write the tokens.
+		self.writeTokens(tokens.Slice(), literalEncoding.codes, offsetEncoding.codes)
+	}
+
+	// writeBlockDynamic encodes a block using a dynamic Huffman table.
+	// This should be used if the symbols used have a disproportionate
+	// histogram distribution.
+	mut fn writeBlockDynamic(tokens *tokens, eof bool, input []byte, sync bool) {
+		if self.err != nil {
+			return
+		}
+
+		sync = sync || eof
+		if sync {
+			tokens.AddEOB()
+		} else {
+			// Ensure we can always write EOB.
+			tokens.extraHist[0] = 1
+		}
+
+		// We cannot reuse pure Huffman table, and must mark as EOF.
+		if (self.wroteHuffman || eof) && self.prevHeader > 0 {
+			// We will not try to reuse.
+			self.writeCode(self.literalEncoding.codes[endBlockMarker])
+			self.prevHeader = 0
+			self.wroteHuffman = false
+		}
+
+		if self.prevHeader > 0 && !self.canReuse(tokens) {
+			self.writeCode(self.literalEncoding.codes[endBlockMarker])
+			self.prevHeader = 0
+		}
+
+		numLiterals, numOffsets := self.indexTokens(tokens)
+		extraBits := 0
+		ssize, storable := self.storedSize(input)
+
+		if storable || self.prevHeader > 0 {
+			extraBits = self.extraBitSize()
+		}
+
+		var size int
+
+		// Check whether we should reuse the previous Huffman table.
+		if self.prevHeader > 0 {
+			// Estimate size for using a new table.
+			// Use the previous header size as the best estimate.
+			newSize := self.prevHeader + tokens.EstimatedBits()
+
+			// The estimated size is calculated as an optimal table.
+			// We add a penalty to make it more realistic and re-use a bit more.
+			newSize += int(self.literalEncoding.codes[endBlockMarker].len()) + newSize>>self.logNewTablePenalty
+
+			// Calculate the size for reusing the current table.
+			reuseSize := self.dynamicReuseSize(self.literalEncoding, self.offsetEncoding) + extraBits
+
+			// Check if a new table is better.
+			if newSize < reuseSize {
+				// Write the EOB we owe.
+				self.writeCode(self.literalEncoding.codes[endBlockMarker])
+				size = newSize
+				self.prevHeader = 0
+			} else {
+				size = reuseSize
+			}
+
+			// Small blocks can be more efficient with fixed encoding.
+			if tokens.n < maxPredefinedTokens {
+				if preSize := self.fixedSize(extraBits) + 7; preSize < size {
+					// Check if we get a reasonable size decrease.
+					if storable && ssize <= size {
+						self.writeStoredHeader(len(input), eof)
+						self.writeBytes(input)
+						return
+					}
+					self.writeFixedHeader(eof)
+					if !sync {
+						tokens.AddEOB()
+					}
+					self.writeTokens(tokens.Slice(), fixedLiteralEncoding().codes, fixedOffsetEncoding().codes)
+					return
+				}
+			}
+
+			// Check if we get a reasonable size decrease.
+			if storable && ssize <= size {
+				self.writeStoredHeader(len(input), eof)
+				self.writeBytes(input)
+				return
+			}
+		}
+
+		// We want a new block/table
+		if self.prevHeader == 0 {
+			self.literalFreq[endBlockMarker] = 1
+
+			self.generate()
+			// Generate codegen and codegenFrequencies, which indicates how to encode
+			// the literalEncoding and the offsetEncoding.
+			self.generateCodegen(numLiterals, numOffsets, self.literalEncoding, self.offsetEncoding)
+			self.codegenEncoding.generate(self.codegenFreq[:], 7)
+
+			var numCodegens int
+			size, numCodegens = self.dynamicSize(self.literalEncoding, self.offsetEncoding, extraBits)
+
+			// Store predefined or raw, if we don't get a reasonable improvement.
+			if tokens.n < maxPredefinedTokens {
+				if preSize := self.fixedSize(extraBits); preSize <= size {
+					// Store bytes, if we don't get an improvement.
+					if storable && ssize <= preSize {
+						self.writeStoredHeader(len(input), eof)
+						self.writeBytes(input)
+						return
+					}
+					self.writeFixedHeader(eof)
+					if !sync {
+						tokens.AddEOB()
+					}
+					self.writeTokens(tokens.Slice(), fixedLiteralEncoding().codes, fixedOffsetEncoding().codes)
+					return
+				}
+			}
+
+			if storable && ssize <= size {
+				// Store bytes, if we don't get an improvement.
+				self.writeStoredHeader(len(input), eof)
+				self.writeBytes(input)
+				return
+			}
+
+			// Write Huffman table.
+			self.writeDynamicHeader(numLiterals, numOffsets, numCodegens, eof)
+			if !sync {
+				self.prevHeader, _ = self.headerSize()
+			}
+			self.wroteHuffman = false
+		}
+
+		if sync {
+			self.prevHeader = 0
+		}
+		// Write the tokens.
+		self.writeTokens(tokens.Slice(), self.literalEncoding.codes, self.offsetEncoding.codes)
+	}
+
+	// indexTokens indexes a slice of tokens, updates literalFreq and offsetFreq,
+	// and generates literalEncoding and offsetEncoding.
+	// It returns the number of literal and offset tokens.
+	mut fn indexTokens(t *tokens) (numLiterals, numOffsets int) {
+		*(*[256]u16)(self.literalFreq[:]) = t.litHist
+		*(*[32]u16)(self.literalFreq[256:]) = t.extraHist
+		self.offsetFreq = t.offHist
+
+		if t.n == 0 {
+			return
+		}
+		// get the number of literals
+		numLiterals = len(self.literalFreq)
+		for self.literalFreq[numLiterals-1] == 0 {
+			numLiterals--
+		}
+		// get the number of offsets
+		numOffsets = len(self.offsetFreq)
+		for numOffsets > 0 && self.offsetFreq[numOffsets-1] == 0 {
+			numOffsets--
+		}
+		if numOffsets == 0 {
+			// We haven't found a single match. If we want to go with the dynamic encoding,
+			// we should count at least one offset to be sure that the offset huffman tree could be encoded.
+			self.offsetFreq[0] = 1
+			numOffsets = 1
+		}
+		return
+	}
+
+	// generate literalEncoding and offsetEncoding based on respective histograms.
+	mut fn generate() {
+		self.literalEncoding.generate(self.literalFreq[:literalCount], 15)
+		self.offsetEncoding.generate(self.offsetFreq[:offsetCodeCount], 15)
+	}
+
+	// writeTokens writes a slice of tokens to the output.
+	// Codes for literal and offset encoding must be supplied.
+	mut fn writeTokens(tokens []token, lenCodes, offCodes []hcode) {
+		if self.err != nil {
+			return
+		}
+		if len(tokens) == 0 {
+			return
+		}
+
+		// Only last token should be endBlockMarker.
+		var deferEOB bool
+		if tokens[len(tokens)-1] == endBlockMarker {
+			tokens = tokens[:len(tokens)-1]
+			deferEOB = true
+		}
+
+		// Create slices up to the next power of two to avoid bounds checks.
+		lits := lenCodes[:256]
+		offs := offCodes[:32]
+		lengths := lenCodes[lengthCodesStart:]
+		lengths = lengths[:32]
+
+		// Go 1.16 LOVES having these on stack.
+		bits, nbits, nbytes := self.bits, self.nbits, self.nbytes
+
+		for _, t := range tokens {
+			if t < 256 {
+				c := lits[t]
+				bits |= c.code64() << (nbits & 63)
+				nbits += c.len()
+				if nbits >= 48 {
+					storeLE64(self.bytes[nbytes:], bits)
+					bits >>= 48
+					nbits -= 48
+					nbytes += 6
+					if nbytes >= bufferFlushSize {
+						if self.err != nil {
+							nbytes = 0
+							return
+						}
+						_, self.err = self.writer.Write(self.bytes[:nbytes])
+						nbytes = 0
+					}
+				}
+				continue
+			}
+
+			// Write the length
+			length := t.length()
+			lenCode := lengthCode(length) & 31
+			// inlined 'w.writeCode(lengths[lengthCode])'
+			c := lengths[lenCode]
+			bits |= c.code64() << (nbits & 63)
+			nbits += c.len()
+			if nbits >= 48 {
+				storeLE64(self.bytes[nbytes:], bits)
+				bits >>= 48
+				nbits -= 48
+				nbytes += 6
+				if nbytes >= bufferFlushSize {
+					if self.err != nil {
+						nbytes = 0
+						return
+					}
+					_, self.err = self.writer.Write(self.bytes[:nbytes])
+					nbytes = 0
+				}
+			}
+
+			if lenCode >= lengthExtraBitsMinCode {
+				extraLengthBits := lengthExtraBits[lenCode]
+				//w.writeBits(extraLength, extraLengthBits)
+				extraLength := i32(length - lengthBase[lenCode])
+				bits |= u64(extraLength) << (nbits & 63)
+				nbits += extraLengthBits
+				if nbits >= 48 {
+					storeLE64(self.bytes[nbytes:], bits)
+					bits >>= 48
+					nbits -= 48
+					nbytes += 6
+					if nbytes >= bufferFlushSize {
+						if self.err != nil {
+							nbytes = 0
+							return
+						}
+						_, self.err = self.writer.Write(self.bytes[:nbytes])
+						nbytes = 0
+					}
+				}
+			}
+			// Write the offset
+			offset := t.offset()
+			offCode := (offset >> 16) & 31
+			// inlined 'w.writeCode(offs[offCode])'
+			c = offs[offCode]
+			bits |= c.code64() << (nbits & 63)
+			nbits += c.len()
+			if nbits >= 48 {
+				storeLE64(self.bytes[nbytes:], bits)
+				bits >>= 48
+				nbits -= 48
+				nbytes += 6
+				if nbytes >= bufferFlushSize {
+					if self.err != nil {
+						nbytes = 0
+						return
+					}
+					_, self.err = self.writer.Write(self.bytes[:nbytes])
+					nbytes = 0
+				}
+			}
+
+			if offCode >= offsetExtraBitsMinCode {
+				offsetComb := offsetCombined[offCode]
+				bits |= u64((offset-(offsetComb>>8))&matchOffsetOnlyMask) << (nbits & 63)
+				nbits += u8(offsetComb)
+				if nbits >= 48 {
+					storeLE64(self.bytes[nbytes:], bits)
+					bits >>= 48
+					nbits -= 48
+					nbytes += 6
+					if nbytes >= bufferFlushSize {
+						if self.err != nil {
+							nbytes = 0
+							return
+						}
+						_, self.err = self.writer.Write(self.bytes[:nbytes])
+						nbytes = 0
+					}
+				}
+			}
+		}
+		// Restore...
+		self.bits, self.nbits, self.nbytes = bits, nbits, nbytes
+
+		if deferEOB {
+			self.writeCode(lenCodes[endBlockMarker])
+		}
+	}
+
+	// writeBlockHuff encodes a block of bytes as either
+	// Huffman-encoded literals or uncompressed bytes if the
+	// results gain very little from compression.
+	mut fn writeBlockHuff(eof bool, input []byte, sync bool) {
+		if self.err != nil {
+			return
+		}
+
+		// Clear histogram
+		clear(self.literalFreq[:])
+		if !self.wroteHuffman {
+			clear(self.offsetFreq[:])
+		}
+
+		const numLiterals = endBlockMarker + 1
+		const numOffsets = 1
+
+		// Estimate size of literal encoding.
+		const guessHeaderSizeBits = 70 * 8 // 70 bytes; see https://stackoverflow.com/a/25454430
+		histogram(input, self.literalFreq[:numLiterals])
+		ssize, storable := self.storedSize(input)
+		if storable && len(input) > 1024 {
+			// Quick check for incompressible content.
+			// The following checks if all frequencies lie
+			// close to the average frequency.
+			// If so, we quickly store the data uncompressed.
+			// This will typically only trigger on random data.
+			// Most other data will typically exit after only a few iterations.
+			abs := f64(0)
+			avg := f64(len(input)) / 256
+			max := f64(len(input) * 2)
+			for _, v := range self.literalFreq[:256] {
+				diff := f64(v) - avg
+				abs += diff * diff
+				if abs >= max {
+					break
+				}
+			}
+			if abs < max {
+				// No chance we can compress this...
+				self.writeStoredHeader(len(input), eof)
+				self.writeBytes(input)
+				return
+			}
+		}
+		self.literalFreq[endBlockMarker] = 1
+		self.tmpLitEncoding.generate(self.literalFreq[:numLiterals], 15)
+		estBits := self.tmpLitEncoding.canEncodeLen(self.literalFreq[:numLiterals])
+		if estBits < math.MaxInt32 {
+			estBits += self.prevHeader
+			if self.prevHeader == 0 {
+				estBits += guessHeaderSizeBits
+			}
+			estBits += estBits >> self.logNewTablePenalty
+		}
+
+		// Store bytes, if we don't get a reasonable improvement.
+		if storable && ssize <= estBits {
+			self.writeStoredHeader(len(input), eof)
+			self.writeBytes(input)
+			return
+		}
+
+		if self.prevHeader > 0 {
+			reuseSize := self.literalEncoding.canEncodeLen(self.literalFreq[:256])
+			if estBits < reuseSize {
+				// We owe an EOB
+				self.writeCode(self.literalEncoding.codes[endBlockMarker])
+				self.prevHeader = 0
+			}
+		}
+
+		if self.prevHeader == 0 {
+			// Use the temp encoding, so swap.
+			self.literalEncoding, self.tmpLitEncoding = self.tmpLitEncoding, self.literalEncoding
+			// Generate codegen and codegenFrequencies, which indicates how to encode
+			// the literalEncoding and the offsetEncoding.
+			self.generateCodegen(numLiterals, numOffsets, self.literalEncoding, huffOffset())
+			self.codegenEncoding.generate(self.codegenFreq[:], 7)
+			numCodegens := self.codegens()
+
+			// Huffman.
+			self.writeDynamicHeader(numLiterals, numOffsets, numCodegens, eof)
+			self.wroteHuffman = true
+			self.prevHeader, _ = self.headerSize()
+		}
+
+		encoding := self.literalEncoding.codes[:256]
+		// Go 1.16 LOVES having these on stack. At least 1.5x the speed.
+		bits, nbits, nbytes := self.bits, self.nbits, self.nbytes
+
+		// Unroll, write 3 codes/loop.
+		// Fastest number of unrolls.
+		for len(input) > 3 {
+			// We must have at least 48 bits free.
+			if nbits >= 8 {
+				n := nbits >> 3
+				storeLE64(self.bytes[nbytes:], bits)
+				bits >>= (n * 8) & 63
+				nbits -= n * 8
+				nbytes += n
+			}
+			if nbytes >= bufferFlushSize {
+				if self.err != nil {
+					nbytes = 0
+					return
+				}
+				_, self.err = self.writer.Write(self.bytes[:nbytes])
+				nbytes = 0
+			}
+			a, b := encoding[input[0]], encoding[input[1]]
+			bits |= a.code64() << (nbits & 63)
+			bits |= b.code64() << ((nbits + a.len()) & 63)
+			c := encoding[input[2]]
+			nbits += b.len() + a.len()
+			bits |= c.code64() << (nbits & 63)
+			nbits += c.len()
+			input = input[3:]
+		}
+
+		// Remaining...
+		for _, t := range input {
+			if nbits >= 48 {
+				storeLE64(self.bytes[nbytes:], bits)
+				bits >>= 48
+				nbits -= 48
+				nbytes += 6
+				if nbytes >= bufferFlushSize {
+					if self.err != nil {
+						nbytes = 0
+						return
+					}
+					_, self.err = self.writer.Write(self.bytes[:nbytes])
+					nbytes = 0
+				}
+			}
+			// Bitwriting inlined, ~30% speedup
+			c := encoding[t]
+			bits |= c.code64() << (nbits & 63)
+
+			nbits += c.len()
+		}
+		// Restore...
+		self.bits, self.nbits, self.nbytes = bits, nbits, nbytes
+
+		// Flush if needed to have space.
+		if self.nbits >= 48 {
+			self.flushBits()
+		}
+
+		if eof || sync {
+			self.writeCode(self.literalEncoding.codes[endBlockMarker])
+			self.prevHeader = 0
+			self.wroteHuffman = false
+		}
+	}
+}
+
+// newHuffmanBitWriter creates a new huffmanBitWriter that will write to w.
+fn newHuffmanBitWriter(w io.Writer) *huffmanBitWriter {
+	return &huffmanBitWriter{
+		writer:          w,
+		literalEncoding: newHuffmanEncoder(literalCount),
+		tmpLitEncoding:  newHuffmanEncoder(literalCount),
+		codegenEncoding: newHuffmanEncoder(codegenCodeCount),
+		offsetEncoding:  newHuffmanEncoder(offsetCodeCount),
+	}
+}
+
+// huffOffset is a static offset encoder used for Huffman-only encoding.
+// It can be reused since we will not be encoding offset values.
+var huffOffset = sync.OnceValue(fn() *huffmanEncoder {
+	w := newHuffmanBitWriter(nil)
+	w.offsetFreq[0] = 1
+	h := newHuffmanEncoder(offsetCodeCount)
+	h.generate(w.offsetFreq[:offsetCodeCount], 15)
+	return h
+})
+

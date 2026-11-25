@@ -1,0 +1,1038 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package binary implements simple translation between numbers and byte
+// sequences and encoding and decoding of varints.
+//
+// Numbers are translated by reading and writing fixed-size values.
+// A fixed-size value is either a fixed-size arithmetic
+// type (bool, int8, uint8, int16, float32, complex64, ...)
+// or an array or struct containing only fixed-size values.
+//
+// The varint functions encode and decode single integer values using
+// a variable-length encoding; smaller values require fewer bytes.
+// For a specification, see
+// https://developers.google.com/protocol-buffers/docs/encoding.
+//
+// This package favors simplicity over efficiency. Clients that require
+// high-performance serialization, especially for large data structures,
+// should look at more advanced solutions such as the [encoding/gob]
+// package or [google.golang.org/protobuf] for protocol buffers.
+package binary
+
+import (
+	"errors"
+	"io"
+	"math"
+	"reflect"
+	"slices"
+	"sync"
+)
+
+var errBufferTooSmall = errors.New("buffer too small")
+
+// A ByteOrder specifies how to convert byte slices into
+// 16-, 32-, or 64-bit unsigned integers.
+//
+// It is implemented by [LittleEndian], [BigEndian], and [NativeEndian].
+interface ByteOrder {
+	Uint16([]byte) u16
+	Uint32([]byte) u32
+	Uint64([]byte) u64
+	PutUint16([]byte, u16)
+	PutUint32([]byte, u32)
+	PutUint64([]byte, u64)
+	String() string
+}
+
+// AppendByteOrder specifies how to append 16-, 32-, or 64-bit unsigned integers
+// into a byte slice.
+//
+// It is implemented by [LittleEndian], [BigEndian], and [NativeEndian].
+interface AppendByteOrder {
+	AppendUint16([]byte, u16) []byte
+	AppendUint32([]byte, u32) []byte
+	AppendUint64([]byte, u64) []byte
+	String() string
+}
+
+// LittleEndian is the little-endian implementation of [ByteOrder] and [AppendByteOrder].
+var LittleEndian littleEndian
+
+// BigEndian is the big-endian implementation of [ByteOrder] and [AppendByteOrder].
+var BigEndian bigEndian
+
+struct littleEndian {
+	// Uint16 returns the uint16 representation of b[0:2].
+	fn Uint16(b []byte) u16 {
+		_ = b[1] // bounds check hint to compiler; see golang.org/issue/14808
+		return u16(b[0]) | u16(b[1])<<8
+	}
+
+	// PutUint16 stores v into b[0:2].
+	fn PutUint16(b []byte, v u16) {
+		_ = b[1] // early bounds check to guarantee safety of writes below
+		b[0] = byte(v)
+		b[1] = byte(v >> 8)
+	}
+
+	// AppendUint16 appends the bytes of v to b and returns the appended slice.
+	fn AppendUint16(b []byte, v u16) []byte {
+		return append(b,
+			byte(v),
+			byte(v>>8),
+		)
+	}
+
+	// Uint32 returns the uint32 representation of b[0:4].
+	fn Uint32(b []byte) u32 {
+		_ = b[3] // bounds check hint to compiler; see golang.org/issue/14808
+		return u32(b[0]) | u32(b[1])<<8 | u32(b[2])<<16 | u32(b[3])<<24
+	}
+
+	// PutUint32 stores v into b[0:4].
+	fn PutUint32(b []byte, v u32) {
+		_ = b[3] // early bounds check to guarantee safety of writes below
+		b[0] = byte(v)
+		b[1] = byte(v >> 8)
+		b[2] = byte(v >> 16)
+		b[3] = byte(v >> 24)
+	}
+
+	// AppendUint32 appends the bytes of v to b and returns the appended slice.
+	fn AppendUint32(b []byte, v u32) []byte {
+		return append(b,
+			byte(v),
+			byte(v>>8),
+			byte(v>>16),
+			byte(v>>24),
+		)
+	}
+
+	// Uint64 returns the uint64 representation of b[0:8].
+	fn Uint64(b []byte) u64 {
+		_ = b[7] // bounds check hint to compiler; see golang.org/issue/14808
+		return u64(b[0]) | u64(b[1])<<8 | u64(b[2])<<16 | u64(b[3])<<24 |
+			u64(b[4])<<32 | u64(b[5])<<40 | u64(b[6])<<48 | u64(b[7])<<56
+	}
+
+	// PutUint64 stores v into b[0:8].
+	fn PutUint64(b []byte, v u64) {
+		_ = b[7] // early bounds check to guarantee safety of writes below
+		b[0] = byte(v)
+		b[1] = byte(v >> 8)
+		b[2] = byte(v >> 16)
+		b[3] = byte(v >> 24)
+		b[4] = byte(v >> 32)
+		b[5] = byte(v >> 40)
+		b[6] = byte(v >> 48)
+		b[7] = byte(v >> 56)
+	}
+
+	// AppendUint64 appends the bytes of v to b and returns the appended slice.
+	fn AppendUint64(b []byte, v u64) []byte {
+		return append(b,
+			byte(v),
+			byte(v>>8),
+			byte(v>>16),
+			byte(v>>24),
+			byte(v>>32),
+			byte(v>>40),
+			byte(v>>48),
+			byte(v>>56),
+		)
+	}
+
+	fn String() string { return "LittleEndian" }
+
+	fn GoString() string { return "binary.LittleEndian" }
+}
+
+struct bigEndian {
+	// Uint16 returns the uint16 representation of b[0:2].
+	fn Uint16(b []byte) u16 {
+		_ = b[1] // bounds check hint to compiler; see golang.org/issue/14808
+		return u16(b[1]) | u16(b[0])<<8
+	}
+
+	// PutUint16 stores v into b[0:2].
+	fn PutUint16(b []byte, v u16) {
+		_ = b[1] // early bounds check to guarantee safety of writes below
+		b[0] = byte(v >> 8)
+		b[1] = byte(v)
+	}
+
+	// AppendUint16 appends the bytes of v to b and returns the appended slice.
+	fn AppendUint16(b []byte, v u16) []byte {
+		return append(b,
+			byte(v>>8),
+			byte(v),
+		)
+	}
+
+	// Uint32 returns the uint32 representation of b[0:4].
+	fn Uint32(b []byte) u32 {
+		_ = b[3] // bounds check hint to compiler; see golang.org/issue/14808
+		return u32(b[3]) | u32(b[2])<<8 | u32(b[1])<<16 | u32(b[0])<<24
+	}
+
+	// PutUint32 stores v into b[0:4].
+	fn PutUint32(b []byte, v u32) {
+		_ = b[3] // early bounds check to guarantee safety of writes below
+		b[0] = byte(v >> 24)
+		b[1] = byte(v >> 16)
+		b[2] = byte(v >> 8)
+		b[3] = byte(v)
+	}
+
+	// AppendUint32 appends the bytes of v to b and returns the appended slice.
+	fn AppendUint32(b []byte, v u32) []byte {
+		return append(b,
+			byte(v>>24),
+			byte(v>>16),
+			byte(v>>8),
+			byte(v),
+		)
+	}
+
+	// Uint64 returns the uint64 representation of b[0:8].
+	fn Uint64(b []byte) u64 {
+		_ = b[7] // bounds check hint to compiler; see golang.org/issue/14808
+		return u64(b[7]) | u64(b[6])<<8 | u64(b[5])<<16 | u64(b[4])<<24 |
+			u64(b[3])<<32 | u64(b[2])<<40 | u64(b[1])<<48 | u64(b[0])<<56
+	}
+
+	// PutUint64 stores v into b[0:8].
+	fn PutUint64(b []byte, v u64) {
+		_ = b[7] // early bounds check to guarantee safety of writes below
+		b[0] = byte(v >> 56)
+		b[1] = byte(v >> 48)
+		b[2] = byte(v >> 40)
+		b[3] = byte(v >> 32)
+		b[4] = byte(v >> 24)
+		b[5] = byte(v >> 16)
+		b[6] = byte(v >> 8)
+		b[7] = byte(v)
+	}
+
+	// AppendUint64 appends the bytes of v to b and returns the appended slice.
+	fn AppendUint64(b []byte, v u64) []byte {
+		return append(b,
+			byte(v>>56),
+			byte(v>>48),
+			byte(v>>40),
+			byte(v>>32),
+			byte(v>>24),
+			byte(v>>16),
+			byte(v>>8),
+			byte(v),
+		)
+	}
+
+	fn String() string { return "BigEndian" }
+
+	fn GoString() string { return "binary.BigEndian" }
+}
+
+extend nativeEndian {
+	fn String() string { return "NativeEndian" }
+
+	fn GoString() string { return "binary.NativeEndian" }
+}
+
+// Read reads structured binary data from r into data.
+// Data must be a pointer to a fixed-size value or a slice
+// of fixed-size values.
+// Bytes read from r are decoded using the specified byte order
+// and written to successive fields of the data.
+// When decoding boolean values, a zero byte is decoded as false, and
+// any other non-zero byte is decoded as true.
+// When reading into structs, the field data for fields with
+// blank (_) field names is skipped; i.e., blank field names
+// may be used for padding.
+// When reading into a struct, all non-blank fields must be exported
+// or Read may panic.
+//
+// The error is [io.EOF] only if no bytes were read.
+// If an [io.EOF] happens after reading some but not all the bytes,
+// Read returns [io.ErrUnexpectedEOF].
+fn Read(r io.Reader, order ByteOrder, data any) error {
+	// Fast path for basic types and slices.
+	if n, _ := intDataSize(data); n != 0 {
+		bs := make([]byte, n)
+		if _, err := io.ReadFull(r, bs); err != nil {
+			return err
+		}
+
+		if decodeFast(bs, order, data) {
+			return nil
+		}
+	}
+
+	// Fallback to reflect-based decoding.
+	v := reflect.ValueOf(data)
+	size := -1
+	switch v.Kind() {
+	case reflect.Pointer:
+		v = v.Elem()
+		size = dataSize(v)
+	case reflect.Slice:
+		size = dataSize(v)
+	}
+	if size < 0 {
+		return errors.New("binary.Read: invalid type " + reflect.TypeOf(data).String())
+	}
+
+	d := &decoder{order: order, buf: make([]byte, size)}
+	if _, err := io.ReadFull(r, d.buf); err != nil {
+		return err
+	}
+	d.value(v)
+	return nil
+}
+
+// Decode decodes binary data from buf into data according to
+// the given byte order.
+// It returns an error if buf is too small, otherwise the number of
+// bytes consumed from buf.
+fn Decode(buf []byte, order ByteOrder, data any) (int, error) {
+	if n, _ := intDataSize(data); n != 0 {
+		if len(buf) < n {
+			return 0, errBufferTooSmall
+		}
+
+		if decodeFast(buf, order, data) {
+			return n, nil
+		}
+	}
+
+	// Fallback to reflect-based decoding.
+	v := reflect.ValueOf(data)
+	size := -1
+	switch v.Kind() {
+	case reflect.Pointer:
+		v = v.Elem()
+		size = dataSize(v)
+	case reflect.Slice:
+		size = dataSize(v)
+	}
+	if size < 0 {
+		return 0, errors.New("binary.Decode: invalid type " + reflect.TypeOf(data).String())
+	}
+
+	if len(buf) < size {
+		return 0, errBufferTooSmall
+	}
+	d := &decoder{order: order, buf: buf[:size]}
+	d.value(v)
+	return size, nil
+}
+
+fn decodeFast(bs []byte, order ByteOrder, data any) bool {
+	switch data := data.(type) {
+	case *bool:
+		*data = bs[0] != 0
+	case *i8:
+		*data = i8(bs[0])
+	case *u8:
+		*data = bs[0]
+	case *i16:
+		*data = i16(order.Uint16(bs))
+	case *u16:
+		*data = order.Uint16(bs)
+	case *i32:
+		*data = i32(order.Uint32(bs))
+	case *u32:
+		*data = order.Uint32(bs)
+	case *i64:
+		*data = i64(order.Uint64(bs))
+	case *u64:
+		*data = order.Uint64(bs)
+	case *f32:
+		*data = math.Float32frombits(order.Uint32(bs))
+	case *f64:
+		*data = math.Float64frombits(order.Uint64(bs))
+	case []bool:
+		for i, x := range bs { // Easier to loop over the input for 8-bit values.
+			data[i] = x != 0
+		}
+	case []i8:
+		for i, x := range bs {
+			data[i] = i8(x)
+		}
+	case []u8:
+		copy(data, bs)
+	case []i16:
+		for i := range data {
+			data[i] = i16(order.Uint16(bs[2*i:]))
+		}
+	case []u16:
+		for i := range data {
+			data[i] = order.Uint16(bs[2*i:])
+		}
+	case []i32:
+		for i := range data {
+			data[i] = i32(order.Uint32(bs[4*i:]))
+		}
+	case []u32:
+		for i := range data {
+			data[i] = order.Uint32(bs[4*i:])
+		}
+	case []i64:
+		for i := range data {
+			data[i] = i64(order.Uint64(bs[8*i:]))
+		}
+	case []u64:
+		for i := range data {
+			data[i] = order.Uint64(bs[8*i:])
+		}
+	case []f32:
+		for i := range data {
+			data[i] = math.Float32frombits(order.Uint32(bs[4*i:]))
+		}
+	case []f64:
+		for i := range data {
+			data[i] = math.Float64frombits(order.Uint64(bs[8*i:]))
+		}
+	default:
+		return false
+	}
+	return true
+}
+
+// Write writes the binary representation of data into w.
+// Data must be a fixed-size value or a slice of fixed-size
+// values, or a pointer to such data.
+// Boolean values encode as one byte: 1 for true, and 0 for false.
+// Bytes written to w are encoded using the specified byte order
+// and read from successive fields of the data.
+// When writing structs, zero values are written for fields
+// with blank (_) field names.
+fn Write(w io.Writer, order ByteOrder, data any) error {
+	// Fast path for basic types and slices.
+	if n, bs := intDataSize(data); n != 0 {
+		if bs == nil {
+			bs = make([]byte, n)
+			encodeFast(bs, order, data)
+		}
+
+		_, err := w.Write(bs)
+		return err
+	}
+
+	// Fallback to reflect-based encoding.
+	v := reflect.Indirect(reflect.ValueOf(data))
+	size := dataSize(v)
+	if size < 0 {
+		return errors.New("binary.Write: some values are not fixed-sized in type " + reflect.TypeOf(data).String())
+	}
+
+	buf := make([]byte, size)
+	e := &encoder{order: order, buf: buf}
+	e.value(v)
+	_, err := w.Write(buf)
+	return err
+}
+
+// Encode encodes the binary representation of data into buf according to
+// the given byte order.
+// It returns an error if buf is too small, otherwise the number of
+// bytes written into buf.
+fn Encode(buf []byte, order ByteOrder, data any) (int, error) {
+	// Fast path for basic types and slices.
+	if n, _ := intDataSize(data); n != 0 {
+		if len(buf) < n {
+			return 0, errBufferTooSmall
+		}
+
+		encodeFast(buf, order, data)
+		return n, nil
+	}
+
+	// Fallback to reflect-based encoding.
+	v := reflect.Indirect(reflect.ValueOf(data))
+	size := dataSize(v)
+	if size < 0 {
+		return 0, errors.New("binary.Encode: some values are not fixed-sized in type " + reflect.TypeOf(data).String())
+	}
+
+	if len(buf) < size {
+		return 0, errBufferTooSmall
+	}
+	e := &encoder{order: order, buf: buf}
+	e.value(v)
+	return size, nil
+}
+
+// Append appends the binary representation of data to buf.
+// buf may be nil, in which case a new buffer will be allocated.
+// See [Write] on which data are acceptable.
+// It returns the (possibly extended) buffer containing data or an error.
+fn Append(buf []byte, order ByteOrder, data any) ([]byte, error) {
+	// Fast path for basic types and slices.
+	if n, _ := intDataSize(data); n != 0 {
+		buf, pos := ensure(buf, n)
+		encodeFast(pos, order, data)
+		return buf, nil
+	}
+
+	// Fallback to reflect-based encoding.
+	v := reflect.Indirect(reflect.ValueOf(data))
+	size := dataSize(v)
+	if size < 0 {
+		return nil, errors.New("binary.Append: some values are not fixed-sized in type " + reflect.TypeOf(data).String())
+	}
+
+	buf, pos := ensure(buf, size)
+	e := &encoder{order: order, buf: pos}
+	e.value(v)
+	return buf, nil
+}
+
+fn encodeFast(bs []byte, order ByteOrder, data any) {
+	switch v := data.(type) {
+	case *bool:
+		if *v {
+			bs[0] = 1
+		} else {
+			bs[0] = 0
+		}
+	case bool:
+		if v {
+			bs[0] = 1
+		} else {
+			bs[0] = 0
+		}
+	case []bool:
+		for i, x := range v {
+			if x {
+				bs[i] = 1
+			} else {
+				bs[i] = 0
+			}
+		}
+	case *i8:
+		bs[0] = byte(*v)
+	case i8:
+		bs[0] = byte(v)
+	case []i8:
+		for i, x := range v {
+			bs[i] = byte(x)
+		}
+	case *u8:
+		bs[0] = *v
+	case u8:
+		bs[0] = v
+	case []u8:
+		copy(bs, v)
+	case *i16:
+		order.PutUint16(bs, u16(*v))
+	case i16:
+		order.PutUint16(bs, u16(v))
+	case []i16:
+		for i, x := range v {
+			order.PutUint16(bs[2*i:], u16(x))
+		}
+	case *u16:
+		order.PutUint16(bs, *v)
+	case u16:
+		order.PutUint16(bs, v)
+	case []u16:
+		for i, x := range v {
+			order.PutUint16(bs[2*i:], x)
+		}
+	case *i32:
+		order.PutUint32(bs, u32(*v))
+	case i32:
+		order.PutUint32(bs, u32(v))
+	case []i32:
+		for i, x := range v {
+			order.PutUint32(bs[4*i:], u32(x))
+		}
+	case *u32:
+		order.PutUint32(bs, *v)
+	case u32:
+		order.PutUint32(bs, v)
+	case []u32:
+		for i, x := range v {
+			order.PutUint32(bs[4*i:], x)
+		}
+	case *i64:
+		order.PutUint64(bs, u64(*v))
+	case i64:
+		order.PutUint64(bs, u64(v))
+	case []i64:
+		for i, x := range v {
+			order.PutUint64(bs[8*i:], u64(x))
+		}
+	case *u64:
+		order.PutUint64(bs, *v)
+	case u64:
+		order.PutUint64(bs, v)
+	case []u64:
+		for i, x := range v {
+			order.PutUint64(bs[8*i:], x)
+		}
+	case *f32:
+		order.PutUint32(bs, math.Float32bits(*v))
+	case f32:
+		order.PutUint32(bs, math.Float32bits(v))
+	case []f32:
+		for i, x := range v {
+			order.PutUint32(bs[4*i:], math.Float32bits(x))
+		}
+	case *f64:
+		order.PutUint64(bs, math.Float64bits(*v))
+	case f64:
+		order.PutUint64(bs, math.Float64bits(v))
+	case []f64:
+		for i, x := range v {
+			order.PutUint64(bs[8*i:], math.Float64bits(x))
+		}
+	}
+}
+
+// Size returns how many bytes [Write] would generate to encode the value v, which
+// must be a fixed-size value or a slice of fixed-size values, or a pointer to such data.
+// If v is neither of these, Size returns -1.
+fn Size(v any) int {
+	switch data := v.(type) {
+	case bool, i8, u8:
+		return 1
+	case *bool:
+		if data == nil {
+			return -1
+		}
+		return 1
+	case *i8:
+		if data == nil {
+			return -1
+		}
+		return 1
+	case *u8:
+		if data == nil {
+			return -1
+		}
+		return 1
+	case []bool:
+		return len(data)
+	case []i8:
+		return len(data)
+	case []u8:
+		return len(data)
+	case i16, u16:
+		return 2
+	case *i16:
+		if data == nil {
+			return -1
+		}
+		return 2
+	case *u16:
+		if data == nil {
+			return -1
+		}
+		return 2
+	case []i16:
+		return 2 * len(data)
+	case []u16:
+		return 2 * len(data)
+	case i32, u32:
+		return 4
+	case *i32:
+		if data == nil {
+			return -1
+		}
+		return 4
+	case *u32:
+		if data == nil {
+			return -1
+		}
+		return 4
+	case []i32:
+		return 4 * len(data)
+	case []u32:
+		return 4 * len(data)
+	case i64, u64:
+		return 8
+	case *i64:
+		if data == nil {
+			return -1
+		}
+		return 8
+	case *u64:
+		if data == nil {
+			return -1
+		}
+		return 8
+	case []i64:
+		return 8 * len(data)
+	case []u64:
+		return 8 * len(data)
+	case f32:
+		return 4
+	case *f32:
+		if data == nil {
+			return -1
+		}
+		return 4
+	case f64:
+		return 8
+	case *f64:
+		if data == nil {
+			return -1
+		}
+		return 8
+	case []f32:
+		return 4 * len(data)
+	case []f64:
+		return 8 * len(data)
+	}
+	return dataSize(reflect.Indirect(reflect.ValueOf(v)))
+}
+
+var structSize sync.Map // map[reflect.Type]int
+
+// dataSize returns the number of bytes the actual data represented by v occupies in memory.
+// For compound structures, it sums the sizes of the elements. Thus, for instance, for a slice
+// it returns the length of the slice times the element size and does not count the memory
+// occupied by the header. If the type of v is not acceptable, dataSize returns -1.
+fn dataSize(v reflect.Value) int {
+	switch v.Kind() {
+	case reflect.Slice, reflect.Array:
+		t := v.Type().Elem()
+		if size, ok := structSize.Load(t); ok {
+			return size.(int) * v.Len()
+		}
+
+		size := sizeof(t)
+		if size >= 0 {
+			if t.Kind() == reflect.Struct {
+				structSize.Store(t, size)
+			}
+			return size * v.Len()
+		}
+
+	case reflect.Struct:
+		t := v.Type()
+		if size, ok := structSize.Load(t); ok {
+			return size.(int)
+		}
+		size := sizeof(t)
+		structSize.Store(t, size)
+		return size
+
+	default:
+		if v.IsValid() {
+			return sizeof(v.Type())
+		}
+	}
+
+	return -1
+}
+
+// sizeof returns the size >= 0 of variables for the given type or -1 if the type is not acceptable.
+fn sizeof(t reflect.Type) int {
+	switch t.Kind() {
+	case reflect.Array:
+		if s := sizeof(t.Elem()); s >= 0 {
+			return s * t.Len()
+		}
+
+	case reflect.Struct:
+		sum := 0
+		for i, n := 0, t.NumField(); i < n; i++ {
+			s := sizeof(t.Field(i).Type)
+			if s < 0 {
+				return -1
+			}
+			sum += s
+		}
+		return sum
+
+	case reflect.Bool,
+		reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
+		reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128:
+		return int(t.Size())
+	}
+
+	return -1
+}
+
+struct coder {
+	order  ByteOrder
+	buf    []byte
+	offset int
+}
+
+type decoder coder {
+	mut fn bool() bool {
+		x := self.buf[self.offset]
+		self.offset++
+		return x != 0
+	}
+
+	mut fn uint8() u8 {
+		x := self.buf[self.offset]
+		self.offset++
+		return x
+	}
+
+	mut fn uint16() u16 {
+		x := self.order.Uint16(self.buf[self.offset : self.offset+2])
+		self.offset += 2
+		return x
+	}
+
+	mut fn uint32() u32 {
+		x := self.order.Uint32(self.buf[self.offset : self.offset+4])
+		self.offset += 4
+		return x
+	}
+
+	mut fn uint64() u64 {
+		x := self.order.Uint64(self.buf[self.offset : self.offset+8])
+		self.offset += 8
+		return x
+	}
+
+	mut fn int8() i8 { return i8(self.uint8()) }
+
+	mut fn int16() i16 { return i16(self.uint16()) }
+
+	mut fn int32() i32 { return i32(self.uint32()) }
+
+	mut fn int64() i64 { return i64(self.uint64()) }
+
+	mut fn value(v reflect.Value) {
+		switch v.Kind() {
+		case reflect.Array:
+			l := v.Len()
+			for i := 0; i < l; i++ {
+				self.value(v.Index(i))
+			}
+
+		case reflect.Struct:
+			t := v.Type()
+			l := v.NumField()
+			for i := 0; i < l; i++ {
+				// Note: Calling v.CanSet() below is an optimization.
+				// It would be sufficient to check the field name,
+				// but creating the StructField info for each field is
+				// costly (run "go test -bench=ReadStruct" and compare
+				// results when making changes to this code).
+				if v := v.Field(i); v.CanSet() || t.Field(i).Name != "_" {
+					self.value(v)
+				} else {
+					self.skip(v)
+				}
+			}
+
+		case reflect.Slice:
+			l := v.Len()
+			for i := 0; i < l; i++ {
+				self.value(v.Index(i))
+			}
+
+		case reflect.Bool:
+			v.SetBool(self.bool())
+
+		case reflect.Int8:
+			v.SetInt(i64(self.int8()))
+		case reflect.Int16:
+			v.SetInt(i64(self.int16()))
+		case reflect.Int32:
+			v.SetInt(i64(self.int32()))
+		case reflect.Int64:
+			v.SetInt(self.int64())
+
+		case reflect.Uint8:
+			v.SetUint(u64(self.uint8()))
+		case reflect.Uint16:
+			v.SetUint(u64(self.uint16()))
+		case reflect.Uint32:
+			v.SetUint(u64(self.uint32()))
+		case reflect.Uint64:
+			v.SetUint(self.uint64())
+
+		case reflect.Float32:
+			v.SetFloat(f64(math.Float32frombits(self.uint32())))
+		case reflect.Float64:
+			v.SetFloat(math.Float64frombits(self.uint64()))
+
+		case reflect.Complex64:
+			v.SetComplex(complex(
+				f64(math.Float32frombits(self.uint32())),
+				f64(math.Float32frombits(self.uint32())),
+			))
+		case reflect.Complex128:
+			v.SetComplex(complex(
+				math.Float64frombits(self.uint64()),
+				math.Float64frombits(self.uint64()),
+			))
+		}
+	}
+
+	mut fn skip(v reflect.Value) {
+		self.offset += dataSize(v)
+	}
+}
+type encoder coder {
+	mut fn bool(x bool) {
+		if x {
+			self.buf[self.offset] = 1
+		} else {
+			self.buf[self.offset] = 0
+		}
+		self.offset++
+	}
+
+	mut fn uint8(x u8) {
+		self.buf[self.offset] = x
+		self.offset++
+	}
+
+	mut fn uint16(x u16) {
+		self.order.PutUint16(self.buf[self.offset:self.offset+2], x)
+		self.offset += 2
+	}
+
+	mut fn uint32(x u32) {
+		self.order.PutUint32(self.buf[self.offset:self.offset+4], x)
+		self.offset += 4
+	}
+
+	mut fn uint64(x u64) {
+		self.order.PutUint64(self.buf[self.offset:self.offset+8], x)
+		self.offset += 8
+	}
+
+	mut fn int8(x i8) { self.uint8(u8(x)) }
+
+	mut fn int16(x i16) { self.uint16(u16(x)) }
+
+	mut fn int32(x i32) { self.uint32(u32(x)) }
+
+	mut fn int64(x i64) { self.uint64(u64(x)) }
+
+	mut fn value(v reflect.Value) {
+		switch v.Kind() {
+		case reflect.Array:
+			l := v.Len()
+			for i := 0; i < l; i++ {
+				self.value(v.Index(i))
+			}
+
+		case reflect.Struct:
+			t := v.Type()
+			l := v.NumField()
+			for i := 0; i < l; i++ {
+				// see comment for corresponding code in decoder.value()
+				if v := v.Field(i); v.CanSet() || t.Field(i).Name != "_" {
+					self.value(v)
+				} else {
+					self.skip(v)
+				}
+			}
+
+		case reflect.Slice:
+			l := v.Len()
+			for i := 0; i < l; i++ {
+				self.value(v.Index(i))
+			}
+
+		case reflect.Bool:
+			self.bool(v.Bool())
+
+		case reflect.Int8:
+			self.int8(i8(v.Int()))
+		case reflect.Int16:
+			self.int16(i16(v.Int()))
+		case reflect.Int32:
+			self.int32(i32(v.Int()))
+		case reflect.Int64:
+			self.int64(v.Int())
+
+		case reflect.Uint8:
+			self.uint8(u8(v.Uint()))
+		case reflect.Uint16:
+			self.uint16(u16(v.Uint()))
+		case reflect.Uint32:
+			self.uint32(u32(v.Uint()))
+		case reflect.Uint64:
+			self.uint64(v.Uint())
+
+		case reflect.Float32:
+			self.uint32(math.Float32bits(f32(v.Float())))
+		case reflect.Float64:
+			self.uint64(math.Float64bits(v.Float()))
+
+		case reflect.Complex64:
+			x := v.Complex()
+			self.uint32(math.Float32bits(f32(real(x))))
+			self.uint32(math.Float32bits(f32(imag(x))))
+		case reflect.Complex128:
+			x := v.Complex()
+			self.uint64(math.Float64bits(real(x)))
+			self.uint64(math.Float64bits(imag(x)))
+		}
+	}
+
+	mut fn skip(v reflect.Value) {
+		n := dataSize(v)
+		clear(self.buf[self.offset : self.offset+n])
+		self.offset += n
+	}
+}
+
+// intDataSize returns the size of the data required to represent the data when encoded,
+// and optionally a byte slice containing the encoded data if no conversion is necessary.
+// It returns zero, nil if the type cannot be implemented by the fast path in Read or Write.
+fn intDataSize(data any) (int, []byte) {
+	switch data := data.(type) {
+	case bool, i8, u8, *bool, *i8, *u8:
+		return 1, nil
+	case []bool:
+		return len(data), nil
+	case []i8:
+		return len(data), nil
+	case []u8:
+		return len(data), data
+	case i16, u16, *i16, *u16:
+		return 2, nil
+	case []i16:
+		return 2 * len(data), nil
+	case []u16:
+		return 2 * len(data), nil
+	case i32, u32, *i32, *u32:
+		return 4, nil
+	case []i32:
+		return 4 * len(data), nil
+	case []u32:
+		return 4 * len(data), nil
+	case i64, u64, *i64, *u64:
+		return 8, nil
+	case []i64:
+		return 8 * len(data), nil
+	case []u64:
+		return 8 * len(data), nil
+	case f32, *f32:
+		return 4, nil
+	case f64, *f64:
+		return 8, nil
+	case []f32:
+		return 4 * len(data), nil
+	case []f64:
+		return 8 * len(data), nil
+	}
+	return 0, nil
+}
+
+// ensure grows buf to length len(buf) + n and returns the grown buffer
+// and a slice starting at the original length of buf (that is, buf2[len(buf):]).
+fn ensure(buf []byte, n int) (buf2, pos []byte) {
+	l := len(buf)
+	buf = slices.Grow(buf, n)[:l+n]
+	return buf, buf[l:]
+}

@@ -25,7 +25,7 @@ func (check *Checker) ident(x *operand, e *syntax.Name, wantType bool) {
 		return
 	}
 	scope, obj := check.lookupScope(e.Value)
-	if check.gloss() && scope == Universe {
+	if check.gloss() && !check.base() && scope == Universe {
 		if short, ok := glossLongTypes[e.Value]; ok {
 			// Gloss: int32 is written i32, as in Odin.
 			check.errorf(e, UndeclaredName, "Gloss writes %s as %s", e.Value, short)

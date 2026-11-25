@@ -557,7 +557,7 @@ _0args:
 	CMP $6, R12; BNE 2(PC);
 	MOVD	R3, (RSP)
 
-	MOVD	libcCallInfo_fn(R19), R12
+	MOVD	libcCallInfo_fn_(R19), R12
 	BL	(R12)
 
 	MOVD	R20, RSP	// free stack space

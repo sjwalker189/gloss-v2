@@ -283,7 +283,7 @@ func (s *server) checkPackage(dir string) *pkgState {
 			if e, ok := err.(syntax.Error); ok {
 				ps.diags = append(ps.diags, diag{path, int(e.Pos.Line()) - 1, int(e.Pos.Col()) - 1, e.Msg, false})
 			}
-		}, nil, syntax.CheckBranches|syntax.GlossMode)
+		}, nil, syntax.CheckBranches|glossMode())
 		if f == nil || f.PkgName == nil {
 			continue
 		}
@@ -792,7 +792,7 @@ func (s *server) symbols(path string) any {
 	if !ok {
 		return []any{}
 	}
-	f, _ := syntax.Parse(syntax.NewFileBase(path), strings.NewReader(text), func(error) {}, nil, syntax.GlossMode)
+	f, _ := syntax.Parse(syntax.NewFileBase(path), strings.NewReader(text), func(error) {}, nil, glossMode())
 	syms := []map[string]any{}
 	if f == nil {
 		return syms

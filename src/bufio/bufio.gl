@@ -1,0 +1,842 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package bufio implements buffered I/O. It wraps an io.Reader or io.Writer
+// object, creating another object (Reader or Writer) that also implements
+// the interface but provides buffering and some help for textual I/O.
+package bufio
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"strings"
+	"unicode/utf8"
+)
+
+const (
+	defaultBufSize = 4096
+)
+
+var (
+	ErrInvalidUnreadByte = errors.New("bufio: invalid use of UnreadByte")
+	ErrInvalidUnreadRune = errors.New("bufio: invalid use of UnreadRune")
+	ErrBufferFull        = errors.New("bufio: buffer full")
+	ErrNegativeCount     = errors.New("bufio: negative count")
+)
+
+// Buffered input.
+
+// Reader implements buffering for an io.Reader object.
+// A new Reader is created by calling [NewReader] or [NewReaderSize];
+// alternatively the zero value of a Reader may be used after calling [Reader.Reset]
+// on it.
+struct Reader {
+	buf          []byte
+	rd           io.Reader // reader provided by the client
+	r, w         int       // buf read and write positions
+	err          error
+	lastByte     int // last byte read for UnreadByte; -1 means invalid
+	lastRuneSize int // size of last rune read for UnreadRune; -1 means invalid
+
+	// Size returns the size of the underlying buffer in bytes.
+	mut fn Size() int { return len(self.buf) }
+
+	// Reset discards any buffered data, resets all state, and switches
+	// the buffered reader to read from r.
+	// Calling Reset on the zero value of [Reader] initializes the internal buffer
+	// to the default size.
+	// Calling b.Reset(b) (that is, resetting a [Reader] to itself) does nothing.
+	mut fn Reset(r io.Reader) {
+		// If a Reader r is passed to NewReader, NewReader will return r.
+		// Different layers of code may do that, and then later pass r
+		// to Reset. Avoid infinite recursion in that case.
+		if self == r {
+			return
+		}
+		if self.buf == nil {
+			self.buf = make([]byte, defaultBufSize)
+		}
+		self.reset(self.buf, r)
+	}
+
+	mut fn reset(buf []byte, r io.Reader) {
+		*self = Reader{
+			buf:          buf,
+			rd:           r,
+			lastByte:     -1,
+			lastRuneSize: -1,
+		}
+	}
+
+	// fill reads a new chunk into the buffer.
+	mut fn fill() {
+		// Slide existing data to beginning.
+		if self.r > 0 {
+			copy(self.buf, self.buf[self.r:self.w])
+			self.w -= self.r
+			self.r = 0
+		}
+
+		if self.w >= len(self.buf) {
+			panic("bufio: tried to fill full buffer")
+		}
+
+		// Read new data: try a limited number of times.
+		for i := maxConsecutiveEmptyReads; i > 0; i-- {
+			n, err := self.rd.Read(self.buf[self.w:])
+			if n < 0 {
+				panic(errNegativeRead)
+			}
+			self.w += n
+			if err != nil {
+				self.err = err
+				return
+			}
+			if n > 0 {
+				return
+			}
+		}
+		self.err = io.ErrNoProgress
+	}
+
+	mut fn readErr() error {
+		err := self.err
+		self.err = nil
+		return err
+	}
+
+	// Peek returns the next n bytes without advancing the reader. The bytes stop
+	// being valid at the next read call. If necessary, Peek will read more bytes
+	// into the buffer in order to make n bytes available. If Peek returns fewer
+	// than n bytes, it also returns an error explaining why the read is short.
+	// The error is [ErrBufferFull] if n is larger than b's buffer size.
+	//
+	// Calling Peek prevents a [Reader.UnreadByte] or [Reader.UnreadRune] call from succeeding
+	// until the next read operation.
+	mut fn Peek(n int) ([]byte, error) {
+		if n < 0 {
+			return nil, ErrNegativeCount
+		}
+
+		self.lastByte = -1
+		self.lastRuneSize = -1
+
+		for self.w-self.r < n && self.w-self.r < len(self.buf) && self.err == nil {
+			self.fill() // b.w-b.r < len(b.buf) => buffer is not full
+		}
+
+		if n > len(self.buf) {
+			return self.buf[self.r:self.w], ErrBufferFull
+		}
+
+		// 0 <= n <= len(b.buf)
+		var err error
+		if avail := self.w - self.r; avail < n {
+			// not enough data in buffer
+			n = avail
+			err = self.readErr()
+			if err == nil {
+				err = ErrBufferFull
+			}
+		}
+		return self.buf[self.r : self.r+n], err
+	}
+
+	// Discard skips the next n bytes, returning the number of bytes discarded.
+	//
+	// If Discard skips fewer than n bytes, it also returns an error.
+	// If 0 <= n <= b.Buffered(), Discard is guaranteed to succeed without
+	// reading from the underlying io.Reader.
+	mut fn Discard(n int) (discarded int, err error) {
+		if n < 0 {
+			return 0, ErrNegativeCount
+		}
+		if n == 0 {
+			return
+		}
+
+		self.lastByte = -1
+		self.lastRuneSize = -1
+
+		remain := n
+		for {
+			skip := self.Buffered()
+			if skip == 0 {
+				self.fill()
+				skip = self.Buffered()
+			}
+			if skip > remain {
+				skip = remain
+			}
+			self.r += skip
+			remain -= skip
+			if remain == 0 {
+				return n, nil
+			}
+			if self.err != nil {
+				return n - remain, self.readErr()
+			}
+		}
+	}
+
+	// Read reads data into p.
+	// It returns the number of bytes read into p.
+	// The bytes are taken from at most one Read on the underlying [Reader],
+	// hence n may be less than len(p).
+	// To read exactly len(p) bytes, use io.ReadFull(b, p).
+	// If the underlying [Reader] can return a non-zero count with io.EOF,
+	// then this Read method can do so as well; see the [io.Reader] docs.
+	mut fn Read(p []byte) (n int, err error) {
+		n = len(p)
+		if n == 0 {
+			if self.Buffered() > 0 {
+				return 0, nil
+			}
+			return 0, self.readErr()
+		}
+		if self.r == self.w {
+			if self.err != nil {
+				return 0, self.readErr()
+			}
+			if len(p) >= len(self.buf) {
+				// Large read, empty buffer.
+				// Read directly into p to avoid copy.
+				n, self.err = self.rd.Read(p)
+				if n < 0 {
+					panic(errNegativeRead)
+				}
+				if n > 0 {
+					self.lastByte = int(p[n-1])
+					self.lastRuneSize = -1
+				}
+				return n, self.readErr()
+			}
+			// One read.
+			// Do not use b.fill, which will loop.
+			self.r = 0
+			self.w = 0
+			n, self.err = self.rd.Read(self.buf)
+			if n < 0 {
+				panic(errNegativeRead)
+			}
+			if n == 0 {
+				return 0, self.readErr()
+			}
+			self.w += n
+		}
+
+		// copy as much as we can
+		// Note: if the slice panics here, it is probably because
+		// the underlying reader returned a bad count. See issue 49795.
+		n = copy(p, self.buf[self.r:self.w])
+		self.r += n
+		self.lastByte = int(self.buf[self.r-1])
+		self.lastRuneSize = -1
+		return n, nil
+	}
+
+	// ReadByte reads and returns a single byte.
+	// If no byte is available, returns an error.
+	mut fn ReadByte() (byte, error) {
+		self.lastRuneSize = -1
+		for self.r == self.w {
+			if self.err != nil {
+				return 0, self.readErr()
+			}
+			self.fill() // buffer is empty
+		}
+		c := self.buf[self.r]
+		self.r++
+		self.lastByte = int(c)
+		return c, nil
+	}
+
+	// UnreadByte unreads the last byte. Only the most recently read byte can be unread.
+	//
+	// UnreadByte returns an error if the most recent method called on the
+	// [Reader] was not a read operation. Notably, [Reader.Peek], [Reader.Discard], and [Reader.WriteTo] are not
+	// considered read operations.
+	mut fn UnreadByte() error {
+		if self.lastByte < 0 || self.r == 0 && self.w > 0 {
+			return ErrInvalidUnreadByte
+		}
+		// b.r > 0 || b.w == 0
+		if self.r > 0 {
+			self.r--
+		} else {
+			// b.r == 0 && b.w == 0
+			self.w = 1
+		}
+		self.buf[self.r] = byte(self.lastByte)
+		self.lastByte = -1
+		self.lastRuneSize = -1
+		return nil
+	}
+
+	// ReadRune reads a single UTF-8 encoded Unicode character and returns the
+	// rune and its size in bytes. If the encoded rune is invalid, it consumes one byte
+	// and returns unicode.ReplacementChar (U+FFFD) with a size of 1.
+	mut fn ReadRune() (r rune, size int, err error) {
+		for self.r+utf8.UTFMax > self.w && !utf8.FullRune(self.buf[self.r:self.w]) && self.err == nil && self.w-self.r < len(self.buf) {
+			self.fill() // b.w-b.r < len(buf) => buffer is not full
+		}
+		self.lastRuneSize = -1
+		if self.r == self.w {
+			return 0, 0, self.readErr()
+		}
+		r, size = utf8.DecodeRune(self.buf[self.r:self.w])
+		self.r += size
+		self.lastByte = int(self.buf[self.r-1])
+		self.lastRuneSize = size
+		return r, size, nil
+	}
+
+	// UnreadRune unreads the last rune. If the most recent method called on
+	// the [Reader] was not a [Reader.ReadRune], [Reader.UnreadRune] returns an error. (In this
+	// regard it is stricter than [Reader.UnreadByte], which will unread the last byte
+	// from any read operation.)
+	mut fn UnreadRune() error {
+		if self.lastRuneSize < 0 || self.r < self.lastRuneSize {
+			return ErrInvalidUnreadRune
+		}
+		self.r -= self.lastRuneSize
+		self.lastByte = -1
+		self.lastRuneSize = -1
+		return nil
+	}
+
+	// Buffered returns the number of bytes that can be read from the current buffer.
+	mut fn Buffered() int { return self.w - self.r }
+
+	// ReadSlice reads until the first occurrence of delim in the input,
+	// returning a slice pointing at the bytes in the buffer.
+	// The bytes stop being valid at the next read.
+	// If ReadSlice encounters an error before finding a delimiter,
+	// it returns all the data in the buffer and the error itself (often io.EOF).
+	// ReadSlice fails with error [ErrBufferFull] if the buffer fills without a delim.
+	// Because the data returned from ReadSlice will be overwritten
+	// by the next I/O operation, most clients should use
+	// [Reader.ReadBytes] or ReadString instead.
+	// ReadSlice returns err != nil if and only if line does not end in delim.
+	mut fn ReadSlice(delim byte) (line []byte, err error) {
+		s := 0 // search start index
+		for {
+			// Search buffer.
+			if i := bytes.IndexByte(self.buf[self.r+s:self.w], delim); i >= 0 {
+				i += s
+				line = self.buf[self.r : self.r+i+1]
+				self.r += i + 1
+				break
+			}
+
+			// Pending error?
+			if self.err != nil {
+				line = self.buf[self.r:self.w]
+				self.r = self.w
+				err = self.readErr()
+				break
+			}
+
+			// Buffer full?
+			if self.Buffered() >= len(self.buf) {
+				self.r = self.w
+				line = self.buf
+				err = ErrBufferFull
+				break
+			}
+
+			s = self.w - self.r // do not rescan area we scanned before
+
+			self.fill() // buffer is not full
+		}
+
+		// Handle last byte, if any.
+		if i := len(line) - 1; i >= 0 {
+			self.lastByte = int(line[i])
+			self.lastRuneSize = -1
+		}
+
+		return
+	}
+
+	// ReadLine is a low-level line-reading primitive. Most callers should use
+	// [Reader.ReadBytes]('\n') or [Reader.ReadString]('\n') instead or use a [Scanner].
+	//
+	// ReadLine tries to return a single line, not including the end-of-line bytes.
+	// If the line was too long for the buffer then isPrefix is set and the
+	// beginning of the line is returned. The rest of the line will be returned
+	// from future calls. isPrefix will be false when returning the last fragment
+	// of the line. The returned buffer is only valid until the next call to
+	// ReadLine. ReadLine either returns a non-nil line or it returns an error,
+	// never both.
+	//
+	// The text returned from ReadLine does not include the line end ("\r\n" or "\n").
+	// No indication or error is given if the input ends without a final line end.
+	// Calling [Reader.UnreadByte] after ReadLine will always unread the last byte read
+	// (possibly a character belonging to the line end) even if that byte is not
+	// part of the line returned by ReadLine.
+	mut fn ReadLine() (line []byte, isPrefix bool, err error) {
+		line, err = self.ReadSlice('\n')
+		if err == ErrBufferFull {
+			// Handle the case where "\r\n" straddles the buffer.
+			if len(line) > 0 && line[len(line)-1] == '\r' {
+				// Put the '\r' back on buf and drop it from line.
+				// Let the next call to ReadLine check for "\r\n".
+				if self.r == 0 {
+					// should be unreachable
+					panic("bufio: tried to rewind past start of buffer")
+				}
+				self.r--
+				line = line[:len(line)-1]
+			}
+			return line, true, nil
+		}
+
+		if len(line) == 0 {
+			if err != nil {
+				line = nil
+			}
+			return
+		}
+		err = nil
+
+		if line[len(line)-1] == '\n' {
+			drop := 1
+			if len(line) > 1 && line[len(line)-2] == '\r' {
+				drop = 2
+			}
+			line = line[:len(line)-drop]
+		}
+		return
+	}
+
+	// collectFragments reads until the first occurrence of delim in the input. It
+	// returns (slice of full buffers, remaining bytes before delim, total number
+	// of bytes in the combined first two elements, error).
+	// The complete result is equal to
+	// `bytes.Join(append(fullBuffers, finalFragment), nil)`, which has a
+	// length of `totalLen`. The result is structured in this way to allow callers
+	// to minimize allocations and copies.
+	mut fn collectFragments(delim byte) (fullBuffers [][]byte, finalFragment []byte, totalLen int, err error) {
+		var frag []byte
+		// Use ReadSlice to look for delim, accumulating full buffers.
+		for {
+			var e error
+			frag, e = self.ReadSlice(delim)
+			if e == nil { // got final fragment
+				break
+			}
+			if e != ErrBufferFull { // unexpected error
+				err = e
+				break
+			}
+
+			// Make a copy of the buffer.
+			buf := bytes.Clone(frag)
+			fullBuffers = append(fullBuffers, buf)
+			totalLen += len(buf)
+		}
+
+		totalLen += len(frag)
+		return fullBuffers, frag, totalLen, err
+	}
+
+	// ReadBytes reads until the first occurrence of delim in the input,
+	// returning a slice containing the data up to and including the delimiter.
+	// If ReadBytes encounters an error before finding a delimiter,
+	// it returns the data read before the error and the error itself (often io.EOF).
+	// ReadBytes returns err != nil if and only if the returned data does not end in
+	// delim.
+	// For simple uses, a Scanner may be more convenient.
+	mut fn ReadBytes(delim byte) ([]byte, error) {
+		full, frag, n, err := self.collectFragments(delim)
+		// Allocate new buffer to hold the full pieces and the fragment.
+		buf := make([]byte, n)
+		n = 0
+		// Copy full pieces and fragment in.
+		for i := range full {
+			n += copy(buf[n:], full[i])
+		}
+		copy(buf[n:], frag)
+		return buf, err
+	}
+
+	// ReadString reads until the first occurrence of delim in the input,
+	// returning a string containing the data up to and including the delimiter.
+	// If ReadString encounters an error before finding a delimiter,
+	// it returns the data read before the error and the error itself (often io.EOF).
+	// ReadString returns err != nil if and only if the returned data does not end in
+	// delim.
+	// For simple uses, a Scanner may be more convenient.
+	mut fn ReadString(delim byte) (string, error) {
+		full, frag, n, err := self.collectFragments(delim)
+		// Allocate new buffer to hold the full pieces and the fragment.
+		var buf strings.Builder
+		buf.Grow(n)
+		// Copy full pieces and fragment in.
+		for _, fb := range full {
+			buf.Write(fb)
+		}
+		buf.Write(frag)
+		return buf.String(), err
+	}
+
+	// WriteTo implements io.WriterTo.
+	// This may make multiple calls to the [Reader.Read] method of the underlying [Reader].
+	// If the underlying reader supports the [Reader.WriteTo] method,
+	// this calls the underlying [Reader.WriteTo] without buffering.
+	mut fn WriteTo(w io.Writer) (n i64, err error) {
+		self.lastByte = -1
+		self.lastRuneSize = -1
+
+		if self.r < self.w {
+			n, err = self.writeBuf(w)
+			if err != nil {
+				return
+			}
+		}
+
+		if r, ok := self.rd.(io.WriterTo); ok {
+			m, err := r.WriteTo(w)
+			n += m
+			return n, err
+		}
+
+		if w, ok := w.(io.ReaderFrom); ok {
+			m, err := w.ReadFrom(self.rd)
+			n += m
+			return n, err
+		}
+
+		if self.w-self.r < len(self.buf) {
+			self.fill() // buffer not full
+		}
+
+		for self.r < self.w {
+			// b.r < b.w => buffer is not empty
+			m, err := self.writeBuf(w)
+			n += m
+			if err != nil {
+				return n, err
+			}
+			self.fill() // buffer is empty
+		}
+
+		if self.err == io.EOF {
+			self.err = nil
+		}
+
+		return n, self.readErr()
+	}
+
+	// writeBuf writes the [Reader]'s buffer to the writer.
+	mut fn writeBuf(w io.Writer) (i64, error) {
+		n, err := w.Write(self.buf[self.r:self.w])
+		if n < 0 {
+			panic(errNegativeWrite)
+		}
+		self.r += n
+		return i64(n), err
+	}
+}
+
+const minReadBufferSize = 16
+const maxConsecutiveEmptyReads = 100
+
+// NewReaderSize returns a new [Reader] whose buffer has at least the specified
+// size. If the argument io.Reader is already a [Reader] with large enough
+// size, it returns the underlying [Reader].
+fn NewReaderSize(rd io.Reader, size int) *Reader {
+	// Is it already a Reader?
+	b, ok := rd.(*Reader)
+	if ok && len(b.buf) >= size {
+		return b
+	}
+	r := new(Reader)
+	r.reset(make([]byte, max(size, minReadBufferSize)), rd)
+	return r
+}
+
+// NewReader returns a new [Reader] whose buffer has the default size.
+fn NewReader(rd io.Reader) *Reader {
+	return NewReaderSize(rd, defaultBufSize)
+}
+
+var errNegativeRead = errors.New("bufio: reader returned negative count from Read")
+
+var errNegativeWrite = errors.New("bufio: writer returned negative count from Write")
+
+// buffered output
+
+// Writer implements buffering for an [io.Writer] object.
+// If an error occurs writing to a [Writer], no more data will be
+// accepted and all subsequent writes, and [Writer.Flush], will return the error.
+// After all data has been written, the client should call the
+// [Writer.Flush] method to guarantee all data has been forwarded to
+// the underlying [io.Writer].
+struct Writer {
+	err error
+	buf []byte
+	n   int
+	wr  io.Writer
+
+	// Size returns the size of the underlying buffer in bytes.
+	mut fn Size() int { return len(self.buf) }
+
+	// Reset discards any unflushed buffered data, clears any error, and
+	// resets b to write its output to w.
+	// Calling Reset on the zero value of [Writer] initializes the internal buffer
+	// to the default size.
+	// Calling w.Reset(w) (that is, resetting a [Writer] to itself) does nothing.
+	mut fn Reset(w io.Writer) {
+		// If a Writer w is passed to NewWriter, NewWriter will return w.
+		// Different layers of code may do that, and then later pass w
+		// to Reset. Avoid infinite recursion in that case.
+		if self == w {
+			return
+		}
+		if self.buf == nil {
+			self.buf = make([]byte, defaultBufSize)
+		}
+		self.err = nil
+		self.n = 0
+		self.wr = w
+	}
+
+	// Flush writes any buffered data to the underlying [io.Writer].
+	mut fn Flush() error {
+		if self.err != nil {
+			return self.err
+		}
+		if self.n == 0 {
+			return nil
+		}
+		n, err := self.wr.Write(self.buf[0:self.n])
+		if n < self.n && err == nil {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			if n > 0 && n < self.n {
+				copy(self.buf[0:self.n-n], self.buf[n:self.n])
+			}
+			self.n -= n
+			self.err = err
+			return err
+		}
+		self.n = 0
+		return nil
+	}
+
+	// Available returns how many bytes are unused in the buffer.
+	mut fn Available() int { return len(self.buf) - self.n }
+
+	// AvailableBuffer returns an empty buffer with b.Available() capacity.
+	// This buffer is intended to be appended to and
+	// passed to an immediately succeeding [Writer.Write] call.
+	// The buffer is only valid until the next write operation on b.
+	mut fn AvailableBuffer() []byte {
+		return self.buf[self.n:][:0]
+	}
+
+	// Buffered returns the number of bytes that have been written into the current buffer.
+	mut fn Buffered() int { return self.n }
+
+	// Write writes the contents of p into the buffer.
+	// It returns the number of bytes written.
+	// If nn < len(p), it also returns an error explaining
+	// why the write is short.
+	mut fn Write(p []byte) (nn int, err error) {
+		for len(p) > self.Available() && self.err == nil {
+			var n int
+			if self.Buffered() == 0 {
+				// Large write, empty buffer.
+				// Write directly from p to avoid copy.
+				n, self.err = self.wr.Write(p)
+			} else {
+				n = copy(self.buf[self.n:], p)
+				self.n += n
+				self.Flush()
+			}
+			nn += n
+			p = p[n:]
+		}
+		if self.err != nil {
+			return nn, self.err
+		}
+		n := copy(self.buf[self.n:], p)
+		self.n += n
+		nn += n
+		return nn, nil
+	}
+
+	// WriteByte writes a single byte.
+	mut fn WriteByte(c byte) error {
+		if self.err != nil {
+			return self.err
+		}
+		if self.Available() <= 0 && self.Flush() != nil {
+			return self.err
+		}
+		self.buf[self.n] = c
+		self.n++
+		return nil
+	}
+
+	// WriteRune writes a single Unicode code point, returning
+	// the number of bytes written and any error.
+	mut fn WriteRune(r rune) (size int, err error) {
+		// Compare as uint32 to correctly handle negative runes.
+		if u32(r) < utf8.RuneSelf {
+			err = self.WriteByte(byte(r))
+			if err != nil {
+				return 0, err
+			}
+			return 1, nil
+		}
+		if self.err != nil {
+			return 0, self.err
+		}
+		n := self.Available()
+		if n < utf8.UTFMax {
+			if self.Flush(); self.err != nil {
+				return 0, self.err
+			}
+			n = self.Available()
+			if n < utf8.UTFMax {
+				// Can only happen if buffer is silly small.
+				return self.WriteString(string(r))
+			}
+		}
+		size = utf8.EncodeRune(self.buf[self.n:], r)
+		self.n += size
+		return size, nil
+	}
+
+	// WriteString writes a string.
+	// It returns the number of bytes written.
+	// If the count is less than len(s), it also returns an error explaining
+	// why the write is short.
+	mut fn WriteString(s string) (int, error) {
+		var sw io.StringWriter
+		tryStringWriter := true
+
+		nn := 0
+		for len(s) > self.Available() && self.err == nil {
+			var n int
+			if self.Buffered() == 0 && sw == nil && tryStringWriter {
+				// Check at most once whether b.wr is a StringWriter.
+				sw, tryStringWriter = self.wr.(io.StringWriter)
+			}
+			if self.Buffered() == 0 && tryStringWriter {
+				// Large write, empty buffer, and the underlying writer supports
+				// WriteString: forward the write to the underlying StringWriter.
+				// This avoids an extra copy.
+				n, self.err = sw.WriteString(s)
+			} else {
+				n = copy(self.buf[self.n:], s)
+				self.n += n
+				self.Flush()
+			}
+			nn += n
+			s = s[n:]
+		}
+		if self.err != nil {
+			return nn, self.err
+		}
+		n := copy(self.buf[self.n:], s)
+		self.n += n
+		nn += n
+		return nn, nil
+	}
+
+	// ReadFrom implements [io.ReaderFrom]. If the underlying writer
+	// supports the ReadFrom method, this calls the underlying ReadFrom.
+	// If there is buffered data and an underlying ReadFrom, this fills
+	// the buffer and writes it before calling ReadFrom.
+	mut fn ReadFrom(r io.Reader) (n i64, err error) {
+		if self.err != nil {
+			return 0, self.err
+		}
+		readerFrom, readerFromOK := self.wr.(io.ReaderFrom)
+		var m int
+		for {
+			if self.Available() == 0 {
+				if err1 := self.Flush(); err1 != nil {
+					return n, err1
+				}
+			}
+			if readerFromOK && self.Buffered() == 0 {
+				nn, err := readerFrom.ReadFrom(r)
+				self.err = err
+				n += nn
+				return n, err
+			}
+			nr := 0
+			for nr < maxConsecutiveEmptyReads {
+				m, err = r.Read(self.buf[self.n:])
+				if m != 0 || err != nil {
+					break
+				}
+				nr++
+			}
+			if nr == maxConsecutiveEmptyReads {
+				return n, io.ErrNoProgress
+			}
+			self.n += m
+			n += i64(m)
+			if err != nil {
+				break
+			}
+		}
+		if err == io.EOF {
+			// If we filled the buffer exactly, flush preemptively.
+			if self.Available() == 0 {
+				err = self.Flush()
+			} else {
+				err = nil
+			}
+		}
+		return n, err
+	}
+}
+
+// NewWriterSize returns a new [Writer] whose buffer has at least the specified
+// size. If the argument io.Writer is already a [Writer] with large enough
+// size, it returns the underlying [Writer].
+fn NewWriterSize(w io.Writer, size int) *Writer {
+	// Is it already a Writer?
+	b, ok := w.(*Writer)
+	if ok && len(b.buf) >= size {
+		return b
+	}
+	if size <= 0 {
+		size = defaultBufSize
+	}
+	return &Writer{
+		buf: make([]byte, size),
+		wr:  w,
+	}
+}
+
+// NewWriter returns a new [Writer] whose buffer has the default size.
+// If the argument io.Writer is already a [Writer] with large enough buffer size,
+// it returns the underlying [Writer].
+fn NewWriter(w io.Writer) *Writer {
+	return NewWriterSize(w, defaultBufSize)
+}
+
+// buffered input and output
+
+// ReadWriter stores pointers to a [Reader] and a [Writer].
+// It implements [io.ReadWriter].
+struct ReadWriter {
+	*Reader
+	*Writer
+}
+
+// NewReadWriter allocates a new [ReadWriter] that dispatches to r and w.
+fn NewReadWriter(r *Reader, w *Writer) *ReadWriter {
+	return &ReadWriter{r, w}
+}

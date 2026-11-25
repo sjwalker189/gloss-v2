@@ -25,9 +25,12 @@ mkdir -p "$out"
 one() { # import path
 	local p=$1 t d
 	for t in "${targets[@]}"; do
-		d="$out/.targets/${t/\//_}/$p"
-		rm -rf "$d"
+		# (Flat: the translation of a package is checked as the files of
+		# its directory, which mustn't hold its subpackages'.)
+		d="$out/.targets/${t/\//_}/${p//\//%}"
+		# (Only the package's own files: its subpackages' are beside them.)
 		mkdir -p "$d"
+		rm -f "$d"/*.gl
 		(cd "$GOROOT/src" && GOOS="${t%/*}" GOARCH="${t#*/}" "$tool" port -base -goos "${t%/*}" -goarch "${t#*/}" -o "$d" "./$p") >"$d.log" 2>&1 || echo "$p: $t: failed (see $d.log)"
 	done
 	python3 "$here/merge.py" "$GOROOT/src/$p" "$out/$p" "$out/.targets" "$p" "${targets[@]}"

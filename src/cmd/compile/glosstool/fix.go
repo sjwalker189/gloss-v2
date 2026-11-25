@@ -92,7 +92,7 @@ func parseGloss(name string, src []byte) (*syntax.File, error) {
 		if first == nil && !oldSyntaxError(err) {
 			first = err
 		}
-	}, nil, syntax.GlossMode)
+	}, nil, glossMode())
 	if f == nil && first == nil {
 		first = fmt.Errorf("%s: cannot parse", name)
 	}
@@ -470,8 +470,8 @@ func (x *fixer) visit(n syntax.Node, parent syntax.Node) {
 				x.kvOwner[kv] = n
 			}
 		}
-		if n.Form != syntax.BraceLit {
-			return
+		if n.Form != syntax.BraceLit || portBase {
+			return // (the base layer keeps Go's composite literals)
 		}
 		x.compositeLit(n, parent)
 	}
@@ -671,6 +671,9 @@ func (x *fixer) compositeLit(lit *syntax.CompositeLit, parent syntax.Node) {
 	}
 
 	if lit.Type == nil {
+		if len(lit.ElemList) == 0 {
+			return // {}: the zero value (() would be the empty tuple)
+		}
 		// {k: v} -> (k: v); {a, b} -> (a, b); {a} -> (a,)
 		if len(lit.ElemList) == 1 && lit.NKeys == 0 {
 			if _, ok := lit.ElemList[0].(*syntax.SpreadExpr); !ok {

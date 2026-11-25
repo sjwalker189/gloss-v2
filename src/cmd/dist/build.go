@@ -684,8 +684,8 @@ var gentab = []struct {
 	gen  func(dir, file string)
 }{
 	{"cmd/go/internal/cfg", "zdefaultcc.go", mkzdefaultcc},
-	{"internal/runtime/sys", "zversion.go", mkzversion},
-	{"time/tzdata", "zzipdata.go", mktzdata},
+	{"internal/runtime/sys", "zversion.gl", mkzversion},
+	{"time/tzdata", "zzipdata.gl", mktzdata},
 }
 
 // installed maps from a dir name (as given to install) to a chan

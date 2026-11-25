@@ -1,0 +1,259 @@
+// Copyright 2010 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package gzip
+
+import (
+	"compress/flate"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"time"
+)
+
+// These constants are copied from the [flate] package, so that code that imports
+// [compress/gzip] does not also have to import [compress/flate].
+const (
+	NoCompression      = flate.NoCompression
+	BestSpeed          = flate.BestSpeed
+	BestCompression    = flate.BestCompression
+	DefaultCompression = flate.DefaultCompression
+	HuffmanOnly        = flate.HuffmanOnly
+)
+
+// A Writer is an [io.WriteCloser].
+// Writes to a Writer are compressed and written to w.
+struct Writer {
+	Header      // written at first call to Write, Flush, or Close
+	w           io.Writer
+	level       int
+	wroteHeader bool
+	closed      bool
+	buf         [10]byte
+	compressor  *flate.Writer
+	digest      u32 // CRC-32, IEEE polynomial (section 8)
+	size        u32 // Uncompressed size (section 2.3.1)
+	err         error
+
+	mut fn init(w io.Writer, level int) {
+		compressor := self.compressor
+		if compressor != nil {
+			compressor.Reset(w)
+		}
+		*self = Writer{
+			Header: Header{
+				OS: 255, // unknown
+			},
+			w:          w,
+			level:      level,
+			compressor: compressor,
+		}
+	}
+
+	// Reset discards the [Writer] z's state and makes it equivalent to the
+	// result of its original state from [NewWriter] or [NewWriterLevel], but
+	// writing to w instead. This permits reusing a [Writer] rather than
+	// allocating a new one.
+	mut fn Reset(w io.Writer) {
+		self.init(w, self.level)
+	}
+
+	// writeBytes writes a length-prefixed byte slice to z.w.
+	mut fn writeBytes(b []byte) error {
+		if len(b) > 0xffff {
+			return errors.New("gzip.Write: Extra data is too large")
+		}
+		le.PutUint16(self.buf[:2], u16(len(b)))
+		_, err := self.w.Write(self.buf[:2])
+		if err != nil {
+			return err
+		}
+		_, err = self.w.Write(b)
+		return err
+	}
+
+	// writeString writes a UTF-8 string s in GZIP's format to z.w.
+	// GZIP (RFC 1952) specifies that strings are NUL-terminated ISO 8859-1 (Latin-1).
+	mut fn writeString(s string) (err error) {
+		// GZIP stores Latin-1 strings; error if non-Latin-1; convert if non-ASCII.
+		needconv := false
+		for _, v := range s {
+			if v == 0 || v > 0xff {
+				return errors.New("gzip.Write: non-Latin-1 header string")
+			}
+			if v > 0x7f {
+				needconv = true
+			}
+		}
+		if needconv {
+			b := make([]byte, 0, len(s))
+			for _, v := range s {
+				b = append(b, byte(v))
+			}
+			_, err = self.w.Write(b)
+		} else {
+			_, err = io.WriteString(self.w, s)
+		}
+		if err != nil {
+			return err
+		}
+		// GZIP strings are NUL-terminated.
+		self.buf[0] = 0
+		_, err = self.w.Write(self.buf[:1])
+		return err
+	}
+
+	// Write writes a compressed form of p to the underlying [io.Writer]. The
+	// compressed bytes are not necessarily flushed until the [Writer] is closed.
+	mut fn Write(p []byte) (int, error) {
+		if self.err != nil {
+			return 0, self.err
+		}
+		var n int
+		// Write the GZIP header lazily.
+		if !self.wroteHeader {
+			self.wroteHeader = true
+			self.buf = [10]byte{0: gzipID1, 1: gzipID2, 2: gzipDeflate}
+			if self.Extra != nil {
+				self.buf[3] |= 0x04
+			}
+			if self.Name != "" {
+				self.buf[3] |= 0x08
+			}
+			if self.Comment != "" {
+				self.buf[3] |= 0x10
+			}
+			if self.ModTime.After(time.Unix(0, 0)) {
+				// Section 2.3.1, the zero value for MTIME means that the
+				// modified time is not set.
+				le.PutUint32(self.buf[4:8], u32(self.ModTime.Unix()))
+			}
+			if self.level == BestCompression {
+				self.buf[8] = 2
+			} else if self.level == BestSpeed {
+				self.buf[8] = 4
+			}
+			self.buf[9] = self.OS
+			_, self.err = self.w.Write(self.buf[:10])
+			if self.err != nil {
+				return 0, self.err
+			}
+			if self.Extra != nil {
+				self.err = self.writeBytes(self.Extra)
+				if self.err != nil {
+					return 0, self.err
+				}
+			}
+			if self.Name != "" {
+				self.err = self.writeString(self.Name)
+				if self.err != nil {
+					return 0, self.err
+				}
+			}
+			if self.Comment != "" {
+				self.err = self.writeString(self.Comment)
+				if self.err != nil {
+					return 0, self.err
+				}
+			}
+			if self.compressor == nil {
+				self.compressor, _ = flate.NewWriter(self.w, self.level)
+			}
+		}
+		self.size += u32(len(p))
+		self.digest = crc32.Update(self.digest, crc32.IEEETable, p)
+		n, self.err = self.compressor.Write(p)
+		return n, self.err
+	}
+
+	// Flush flushes any pending compressed data to the underlying writer.
+	//
+	// It is useful mainly in compressed network protocols, to ensure that
+	// a remote reader has enough data to reconstruct a packet. Flush does
+	// not return until the data has been written. If the underlying
+	// writer returns an error, Flush returns that error.
+	//
+	// In the terminology of the zlib library, Flush is equivalent to Z_SYNC_FLUSH.
+	mut fn Flush() error {
+		if self.err != nil {
+			return self.err
+		}
+		if self.closed {
+			return nil
+		}
+		if !self.wroteHeader {
+			self.Write(nil)
+			if self.err != nil {
+				return self.err
+			}
+		}
+		self.err = self.compressor.Flush()
+		return self.err
+	}
+
+	// Close closes the [Writer] by flushing any unwritten data to the underlying
+	// [io.Writer] and writing the GZIP footer.
+	// It does not close the underlying [io.Writer].
+	mut fn Close() error {
+		if self.err != nil {
+			return self.err
+		}
+		if self.closed {
+			return nil
+		}
+		self.closed = true
+		if !self.wroteHeader {
+			self.Write(nil)
+			if self.err != nil {
+				return self.err
+			}
+		}
+		self.err = self.compressor.Close()
+		if self.err != nil {
+			return self.err
+		}
+		le.PutUint32(self.buf[:4], self.digest)
+		le.PutUint32(self.buf[4:8], self.size)
+		_, self.err = self.w.Write(self.buf[:8])
+		return self.err
+	}
+}
+
+// NewWriter returns a new [Writer].
+// Writes to the returned writer are compressed and written to w.
+//
+// It is the caller's responsibility to call Close on the [Writer] when done.
+// Writes may be buffered and not flushed until Close.
+//
+// Callers that wish to set the fields in Writer.[Header] must do so before
+// the first call to Write, Flush, or Close.
+//
+// Note that the exact bytes written to w are not covered by the Go 1
+// compatibility promise. Callers, including tests, should not depend on the
+// exact written bytes.
+fn NewWriter(w io.Writer) *Writer {
+	z, _ := NewWriterLevel(w, DefaultCompression)
+	return z
+}
+
+// NewWriterLevel is like [NewWriter] but specifies the compression level instead
+// of assuming [DefaultCompression].
+//
+// The compression level can be [DefaultCompression], [NoCompression], [HuffmanOnly]
+// or any integer value between [BestSpeed] and [BestCompression] inclusive.
+// The error returned will be nil if the level is valid.
+//
+// Note that the exact bytes written to w are not covered by the Go 1
+// compatibility promise. Callers, including tests, should not depend on the
+// exact written bytes.
+fn NewWriterLevel(w io.Writer, level int) (*Writer, error) {
+	if level < HuffmanOnly || level > BestCompression {
+		return nil, fmt.Errorf("gzip: invalid compression level: %d", level)
+	}
+	z := new(Writer)
+	z.init(w, level)
+	return z, nil
+}
+

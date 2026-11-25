@@ -1,0 +1,256 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build unix || js || wasip1 || windows
+
+package net
+
+import (
+	"context"
+	"errors"
+	"os"
+	"syscall"
+)
+
+fn unixSocket(ctx context.Context, net string, laddr, raddr sockaddr, mode string, ctxCtrlFn fn(context.Context, string, string, syscall.RawConn) error) (*netFD, error) {
+	var sotype int
+	switch net {
+	case "unix":
+		sotype = syscall.SOCK_STREAM
+	case "unixgram":
+		sotype = syscall.SOCK_DGRAM
+	case "unixpacket":
+		sotype = syscall.SOCK_SEQPACKET
+	default:
+		return nil, UnknownNetworkError(net)
+	}
+
+	switch mode {
+	case "dial":
+		if laddr != nil && laddr.isWildcard() {
+			laddr = nil
+		}
+		if raddr != nil && raddr.isWildcard() {
+			raddr = nil
+		}
+		if raddr == nil && (sotype != syscall.SOCK_DGRAM || laddr == nil) {
+			return nil, errMissingAddress
+		}
+	case "listen":
+	default:
+		return nil, errors.New("unknown mode: " + mode)
+	}
+
+	fd, err := socket(ctx, net, syscall.AF_UNIX, sotype, 0, false, laddr, raddr, ctxCtrlFn)
+	if err != nil {
+		return nil, err
+	}
+	return fd, nil
+}
+
+fn sockaddrToUnix(sa syscall.Sockaddr) Addr {
+	if s, ok := sa.(*syscall.SockaddrUnix); ok {
+		return &UnixAddr{Name: s.Name, Net: "unix"}
+	}
+	return nil
+}
+
+fn sockaddrToUnixgram(sa syscall.Sockaddr) Addr {
+	if s, ok := sa.(*syscall.SockaddrUnix); ok {
+		return &UnixAddr{Name: s.Name, Net: "unixgram"}
+	}
+	return nil
+}
+
+fn sockaddrToUnixpacket(sa syscall.Sockaddr) Addr {
+	if s, ok := sa.(*syscall.SockaddrUnix); ok {
+		return &UnixAddr{Name: s.Name, Net: "unixpacket"}
+	}
+	return nil
+}
+
+fn sotypeToNet(sotype int) string {
+	switch sotype {
+	case syscall.SOCK_STREAM:
+		return "unix"
+	case syscall.SOCK_DGRAM:
+		return "unixgram"
+	case syscall.SOCK_SEQPACKET:
+		return "unixpacket"
+	default:
+		panic("sotypeToNet unknown socket type")
+	}
+}
+
+extend UnixAddr {
+	mut fn family() int {
+		return syscall.AF_UNIX
+	}
+
+	mut fn sockaddr(family int) (syscall.Sockaddr, error) {
+		if self == nil {
+			return nil, nil
+		}
+		return &syscall.SockaddrUnix{Name: self.Name}, nil
+	}
+
+	mut fn toLocal(net string) sockaddr {
+		return self
+	}
+}
+
+extend UnixConn {
+	mut fn readFrom(b []byte) (int, *UnixAddr, error) {
+		var addr *UnixAddr
+		n, sa, err := self.fd.readFrom(b)
+		switch sa := sa.(type) {
+		case *syscall.SockaddrUnix:
+			if sa.Name != "" {
+				addr = &UnixAddr{Name: sa.Name, Net: sotypeToNet(self.fd.sotype)}
+			}
+		}
+		return n, addr, err
+	}
+
+	mut fn readMsg(b, oob []byte) (n, oobn, flags int, addr *UnixAddr, err error) {
+		var sa syscall.Sockaddr
+		n, oobn, flags, sa, err = self.fd.readMsg(b, oob, readMsgFlags)
+		if readMsgFlags == 0 && err == nil && oobn > 0 {
+			setReadMsgCloseOnExec(oob[:oobn])
+		}
+
+		switch sa := sa.(type) {
+		case *syscall.SockaddrUnix:
+			if sa.Name != "" {
+				addr = &UnixAddr{Name: sa.Name, Net: sotypeToNet(self.fd.sotype)}
+			}
+		}
+		return
+	}
+
+	mut fn writeTo(b []byte, addr *UnixAddr) (int, error) {
+		if self.fd.isConnected {
+			return 0, ErrWriteToConnected
+		}
+		if addr == nil {
+			return 0, errMissingAddress
+		}
+		if addr.Net != sotypeToNet(self.fd.sotype) {
+			return 0, syscall.EAFNOSUPPORT
+		}
+		sa := &syscall.SockaddrUnix{Name: addr.Name}
+		return self.fd.writeTo(b, sa)
+	}
+
+	mut fn writeMsg(b, oob []byte, addr *UnixAddr) (n, oobn int, err error) {
+		if self.fd.sotype == syscall.SOCK_DGRAM && self.fd.isConnected {
+			return 0, 0, ErrWriteToConnected
+		}
+		var sa syscall.Sockaddr
+		if addr != nil {
+			if addr.Net != sotypeToNet(self.fd.sotype) {
+				return 0, 0, syscall.EAFNOSUPPORT
+			}
+			sa = &syscall.SockaddrUnix{Name: addr.Name}
+		}
+		return self.fd.writeMsg(b, oob, sa)
+	}
+}
+
+extend sysDialer {
+	mut fn dialUnix(ctx context.Context, laddr, raddr *UnixAddr) (*UnixConn, error) {
+		ctrlCtxFn := self.Dialer.ControlContext
+		if ctrlCtxFn == nil && self.Dialer.Control != nil {
+			ctrlCtxFn = fn(ctx context.Context, network, address string, c syscall.RawConn) error {
+				return self.Dialer.Control(network, address, c)
+			}
+		}
+		fd, err := unixSocket(ctx, self.network, laddr, raddr, "dial", ctrlCtxFn)
+		if err != nil {
+			return nil, err
+		}
+		return newUnixConn(fd), nil
+	}
+}
+
+extend UnixListener {
+	mut fn accept() (*UnixConn, error) {
+		fd, err := self.fd.accept()
+		if err != nil {
+			return nil, err
+		}
+		return newUnixConn(fd), nil
+	}
+
+	mut fn close() error {
+		// The operating system doesn't clean up
+		// the file that announcing created, so
+		// we have to clean it up ourselves.
+		// There's a race here--we can't know for
+		// sure whether someone else has come along
+		// and replaced our socket name already--
+		// but this sequence (remove then close)
+		// is at least compatible with the auto-remove
+		// sequence in ListenUnix. It's only non-Go
+		// programs that can mess us up.
+		// Even if there are racy calls to Close, we want to unlink only for the first one.
+		self.unlinkOnce.Do(fn() {
+			if self.path[0] != '@' && self.unlink {
+				syscall.Unlink(self.path)
+			}
+		})
+		return self.fd.Close()
+	}
+
+	mut fn file() (*os.File, error) {
+		f, err := self.fd.dup()
+		if err != nil {
+			return nil, err
+		}
+		return f, nil
+	}
+
+	// SetUnlinkOnClose sets whether the underlying socket file should be removed
+	// from the file system when the listener is closed.
+	//
+	// The default behavior is to unlink the socket file only when package net created it.
+	// That is, when the listener and the underlying socket file were created by a call to
+	// Listen or ListenUnix, then by default closing the listener will remove the socket file.
+	// but if the listener was created by a call to FileListener to use an already existing
+	// socket file, then by default closing the listener will not remove the socket file.
+	mut fn SetUnlinkOnClose(unlink bool) {
+		self.unlink = unlink
+	}
+}
+
+extend sysListener {
+	mut fn listenUnix(ctx context.Context, laddr *UnixAddr) (*UnixListener, error) {
+		var ctrlCtxFn fn(ctx context.Context, network, address string, c syscall.RawConn) error
+		if self.ListenConfig.Control != nil {
+			ctrlCtxFn = fn(ctx context.Context, network, address string, c syscall.RawConn) error {
+				return self.ListenConfig.Control(network, address, c)
+			}
+		}
+		fd, err := unixSocket(ctx, self.network, laddr, nil, "listen", ctrlCtxFn)
+		if err != nil {
+			return nil, err
+		}
+		return &UnixListener{fd: fd, path: fd.laddr.String(), unlink: true}, nil
+	}
+
+	mut fn listenUnixgram(ctx context.Context, laddr *UnixAddr) (*UnixConn, error) {
+		var ctrlCtxFn fn(ctx context.Context, network, address string, c syscall.RawConn) error
+		if self.ListenConfig.Control != nil {
+			ctrlCtxFn = fn(ctx context.Context, network, address string, c syscall.RawConn) error {
+				return self.ListenConfig.Control(network, address, c)
+			}
+		}
+		fd, err := unixSocket(ctx, self.network, laddr, nil, "listen", ctrlCtxFn)
+		if err != nil {
+			return nil, err
+		}
+		return newUnixConn(fd), nil
+	}
+}
+

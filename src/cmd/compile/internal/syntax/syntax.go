@@ -17,6 +17,7 @@ type Mode uint
 const (
 	CheckBranches Mode = 1 << iota // check correct use of labels, break, continue, and goto statements
 	GlossMode                      // parse Gloss (.gl) syntax instead of Go syntax
+	GlossBaseMode                  // with GlossMode: a file of the base layer, which keeps Go's x.(type)
 )
 
 // Error describes a syntax error. Error implements the error interface.

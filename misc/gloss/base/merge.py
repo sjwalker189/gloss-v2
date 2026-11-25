@@ -13,7 +13,7 @@ for f in os.listdir(outdir):
         os.remove(os.path.join(outdir, f))
 files = {}  # name -> {target: text}
 for t in targets:
-    d = os.path.join(tdir, t.replace("/", "_"), path)
+    d = os.path.join(tdir, t.replace("/", "_"), path.replace("/", "%"))
     if not os.path.isdir(d):
         continue
     for f in os.listdir(d):

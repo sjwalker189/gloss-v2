@@ -18,20 +18,38 @@ if [ "$1" = -undo ]; then
 fi
 out=$1
 cd "$out"
-for drop in $(find . -name DROP -not -path './.targets/*'); do
+for drop in $(find . -name DROP -not -path './.targets/*' -not -path './.backup/*'); do
 	p=${drop#./}
 	p=${p%/DROP}
 	dir="$GOROOT/src/$p"
 	if $undo; then
 		rm -f "$dir"/*.gl
 		git -C "$dir" checkout -- .
+		# (and the generated files git doesn't track, zbootstrap.go)
+		if [ -d "$out/.backup/$p" ]; then
+			cp "$out/.backup/$p"/*.go "$dir"/
+		fi
 		continue
 	fi
 	for f in "$dir"/*.go; do
 		case $f in
 		*_test.go) ;;
-		*) rm -f "$f" ;;
+		*)
+			if ! git -C "$dir" ls-files --error-unmatch "$(basename "$f")" >/dev/null 2>&1; then
+				mkdir -p "$out/.backup/$p"
+				cp "$f" "$out/.backup/$p"/
+			fi
+			rm -f "$f"
+			;;
 		esac
 	done
 	cp "$out/$p"/*.gl "$dir"/ 2>/dev/null || true
 done
+
+# Assembly reads the offsets of fields by name (go_asm.h): the fields
+# named like a Gloss keyword (fn) are fn_ now.
+if ! $undo; then
+	find "$GOROOT/src/runtime" "$GOROOT/src/internal" "$GOROOT/src/reflect" -name '*.s' -o -name '*.h' | while read -r f; do
+		perl -pi -e 's/\b((?:_defer|cgothreadstart|cleanupFn|finalizer|funcval|libcall|libcCallInfo|reflectMethodValue|specialfinalizer|stkframe)_fn)\b/$1_/g' "$f"
+	done
+fi

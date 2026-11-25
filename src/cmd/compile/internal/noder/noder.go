@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"cmd/compile/internal/base"
+	"cmd/compile/internal/types2"
 	"cmd/compile/internal/ir"
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/typecheck"
@@ -59,6 +60,9 @@ func LoadPackage(filenames []string) {
 				mode := syntax.CheckBranches
 				if gloss.IsGlossFile(filename) {
 					mode |= syntax.GlossMode
+					if base.Flag.Std && types2.IsGlossBasePath(base.Ctxt.Pkgpath) {
+						mode |= syntax.GlossBaseMode
+					}
 				}
 				p.file, _ = syntax.Parse(fbase, f, p.error, p.pragma, mode) // errors are tracked via p.error
 			}()

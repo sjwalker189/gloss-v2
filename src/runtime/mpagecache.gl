@@ -1,0 +1,186 @@
+// Copyright 2019 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package runtime
+
+import (
+	"internal/runtime/sys"
+	"unsafe"
+)
+
+const pageCachePages = 8 * unsafe.Sizeof(pageCache{}.cache)
+
+// pageCache represents a per-p cache of pages the allocator can
+// allocate from without a lock. More specifically, it represents
+// a pageCachePages*pageSize chunk of memory with 0 or more free
+// pages in it.
+struct pageCache {
+	base  uintptr // base address of the chunk
+	cache u64  // 64-bit bitmap representing free pages (1 means free)
+	scav  u64  // 64-bit bitmap representing scavenged pages (1 means scavenged)
+
+	// empty reports whether the page cache has no free pages.
+	mut fn empty() bool {
+		return self.cache == 0
+	}
+
+	// alloc allocates npages from the page cache and is the main entry
+	// point for allocation.
+	//
+	// Returns a base address and the amount of scavenged memory in the
+	// allocated region in bytes.
+	//
+	// Returns a base address of zero on failure, in which case the
+	// amount of scavenged memory should be ignored.
+	mut fn alloc(npages uintptr) (uintptr, uintptr) {
+		if self.cache == 0 {
+			return 0, 0
+		}
+		if npages == 1 {
+			i := uintptr(sys.TrailingZeros64(self.cache))
+			scav := (self.scav >> i) & 1
+			self.cache &^= 1 << i // set bit to mark in-use
+			self.scav &^= 1 << i  // clear bit to mark unscavenged
+			return self.base + i*pageSize, uintptr(scav) * pageSize
+		}
+		return self.allocN(npages)
+	}
+
+	// allocN is a helper which attempts to allocate npages worth of pages
+	// from the cache. It represents the general case for allocating from
+	// the page cache.
+	//
+	// Returns a base address and the amount of scavenged memory in the
+	// allocated region in bytes.
+	mut fn allocN(npages uintptr) (uintptr, uintptr) {
+		i := findBitRange64(self.cache, uint(npages))
+		if i >= 64 {
+			return 0, 0
+		}
+		mask := ((u64(1) << npages) - 1) << i
+		scav := sys.OnesCount64(self.scav & mask)
+		self.cache &^= mask // mark in-use bits
+		self.scav &^= mask  // clear scavenged bits
+		return self.base + uintptr(i*pageSize), uintptr(scav) * pageSize
+	}
+
+	// flush empties out unallocated free pages in the given cache
+	// into s. Then, it clears the cache, such that empty returns
+	// true.
+	//
+	// p.mheapLock must be held.
+	//
+	// Must run on the system stack because p.mheapLock must be held.
+	//
+	//go:systemstack
+	mut fn flush(p *pageAlloc) {
+		assertLockHeld(p.mheapLock)
+
+		if self.empty() {
+			return
+		}
+		ci := chunkIndex(self.base)
+		pi := chunkPageIndex(self.base)
+
+		// This method is called very infrequently, so just do the
+		// slower, safer thing by iterating over each bit individually.
+		for i := uint(0); i < 64; i++ {
+			if self.cache&(1<<i) != 0 {
+				p.chunkOf(ci).free1(pi + i)
+
+				// Update density statistics.
+				p.scav.index.free(ci, pi+i, 1)
+			}
+			if self.scav&(1<<i) != 0 {
+				p.chunkOf(ci).scavenged.setRange(pi+i, 1)
+			}
+		}
+
+		// Since this is a lot like a free, we need to make sure
+		// we update the searchAddr just like free does.
+		if b := (offAddr{self.base}); b.lessThan(p.searchAddr) {
+			p.searchAddr = b
+		}
+		p.update(self.base, pageCachePages, false, false)
+		*self = pageCache{}
+	}
+}
+
+extend pageAlloc {
+	// allocToCache acquires a pageCachePages-aligned chunk of free pages which
+	// may not be contiguous, and returns a pageCache structure which owns the
+	// chunk.
+	//
+	// p.mheapLock must be held.
+	//
+	// Must run on the system stack because p.mheapLock must be held.
+	//
+	//go:systemstack
+	mut fn allocToCache() pageCache {
+		assertLockHeld(self.mheapLock)
+
+		// If the searchAddr refers to a region which has a higher address than
+		// any known chunk, then we know we're out of memory.
+		if chunkIndex(self.searchAddr.addr()) >= self.end {
+			return pageCache{}
+		}
+		c := pageCache{}
+		ci := chunkIndex(self.searchAddr.addr()) // chunk index
+		var chunk *pallocData
+		if self.summary[len(self.summary)-1][ci] != 0 {
+			// Fast path: there's free pages at or near the searchAddr address.
+			chunk = self.chunkOf(ci)
+			j, _ := chunk.find(1, chunkPageIndex(self.searchAddr.addr()))
+			if j == ^uint(0) {
+				throw("bad summary data")
+			}
+			c = pageCache{
+				base:  chunkBase(ci) + alignDown(uintptr(j), 64)*pageSize,
+				cache: ^chunk.pages64(j),
+				scav:  chunk.scavenged.block64(j),
+			}
+		} else {
+			// Slow path: the searchAddr address had nothing there, so go find
+			// the first free page the slow way.
+			addr, _ := self.find(1)
+			if addr == 0 {
+				// We failed to find adequate free space, so mark the searchAddr as OoM
+				// and return an empty pageCache.
+				self.searchAddr = maxSearchAddr()
+				return pageCache{}
+			}
+			ci = chunkIndex(addr)
+			chunk = self.chunkOf(ci)
+			c = pageCache{
+				base:  alignDown(addr, 64*pageSize),
+				cache: ^chunk.pages64(chunkPageIndex(addr)),
+				scav:  chunk.scavenged.block64(chunkPageIndex(addr)),
+			}
+		}
+
+		// Set the page bits as allocated and clear the scavenged bits, but
+		// be careful to only set and clear the relevant bits.
+		cpi := chunkPageIndex(c.base)
+		chunk.allocPages64(cpi, c.cache)
+		chunk.scavenged.clearBlock64(cpi, c.cache&c.scav /* free and scavenged */)
+
+		// Update as an allocation, but note that it's not contiguous.
+		self.update(c.base, pageCachePages, false, true)
+
+		// Update density statistics.
+		self.scav.index.alloc(ci, uint(sys.OnesCount64(c.cache)))
+
+		// Set the search address to the last page represented by the cache.
+		// Since all of the pages in this block are going to the cache, and we
+		// searched for the first free page, we can confidently start at the
+		// next page.
+		//
+		// However, p.searchAddr is not allowed to point into unmapped heap memory
+		// unless it is maxSearchAddr, so make it the last page as opposed to
+		// the page after.
+		self.searchAddr = offAddr{c.base + pageSize*(pageCachePages-1)}
+		return c
+	}
+}
+

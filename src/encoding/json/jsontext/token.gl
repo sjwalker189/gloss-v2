@@ -1,0 +1,700 @@
+// Copyright 2020 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build goexperiment.jsonv2
+
+package jsontext
+
+import (
+	"bytes"
+	"errors"
+	"math"
+	"strconv"
+
+	"encoding/json/internal/jsonflags"
+	"encoding/json/internal/jsonwire"
+)
+
+// NOTE: Token is analogous to v1 json.Token.
+
+const (
+	maxInt64  = math.MaxInt64
+	minInt64  = math.MinInt64
+	maxUint64 = math.MaxUint64
+	minUint64 = 0 // for consistency and readability purposes
+
+	invalidTokenPanic = "invalid jsontext.Token; it has been voided by a subsequent json.Decoder call"
+)
+
+var errInvalidToken = errors.New("invalid jsontext.Token")
+
+// Token represents a lexical JSON token, which may be one of the following:
+//   - a JSON literal (i.e., null, true, or false)
+//   - a JSON string (e.g., "hello, world!")
+//   - a JSON number (e.g., 123.456)
+//   - a begin or end delimiter for a JSON object (i.e., { or } )
+//   - a begin or end delimiter for a JSON array (i.e., [ or ] )
+//
+// A Token cannot represent entire array or object values, while a [Value] can.
+// There is no Token to represent commas and colons since
+// these structural tokens can be inferred from the surrounding context.
+//
+// A Token stores data in one of two forms:
+//
+//   - As raw JSON text: backed by the internal buffer of the [Decoder]
+//     and only ever produced by [Decoder.ReadToken].
+//     Such a token is only valid until the next call to any method on that
+//     [Decoder] (e.g., [Decoder.PeekKind], [Decoder.ReadToken],
+//     [Decoder.ReadValue], or [Decoder.SkipValue]).
+//     Call [Token.Clone] to copy the raw text into an independent allocation
+//     that persists beyond subsequent [Decoder] calls.
+//
+//   - As a typed Go value: a self-contained representation produced by
+//     the constructor functions (e.g., [String], [Int], [Uint], [Float]).
+//     Such tokens are valid indefinitely and do not need to be cloned.
+struct Token {
+	nonComparable
+
+	// Tokens can exist in either a "raw" or an "exact" form.
+	// Tokens produced by the Decoder are in the "raw" form.
+	// Tokens returned by constructors are usually in the "exact" form.
+	// The Encoder accepts Tokens in either the "raw" or "exact" form.
+	//
+	// The following chart shows the possible values for each Token type:
+	//	╔══════════════════╦════════════╤════════════╤════════════╗
+	//	║ Token type       ║ raw field  │ str field  │ num field  ║
+	//	╠══════════════════╬════════════╪════════════╪════════════╣
+	//	║ null   (raw)     ║ "null"     │ ""         │ 0          ║
+	//	║ false  (raw)     ║ "false"    │ ""         │ 0          ║
+	//	║ true   (raw)     ║ "true"     │ ""         │ 0          ║
+	//	║ string (raw)     ║ non-empty  │ ""         │ offset     ║
+	//	║ string (string)  ║ nil        │ non-empty  │ 0          ║
+	//	║ number (raw)     ║ non-empty  │ ""         │ offset     ║
+	//	║ number (float32) ║ nil        │ "F"        │ non-zero   ║
+	//	║ number (float64) ║ nil        │ "f"        │ non-zero   ║
+	//	║ number (int64)   ║ nil        │ "i"        │ non-zero   ║
+	//	║ number (uint64)  ║ nil        │ "u"        │ non-zero   ║
+	//	║ object (delim)   ║ "{" or "}" │ ""         │ 0          ║
+	//	║ array  (delim)   ║ "[" or "]" │ ""         │ 0          ║
+	//	╚══════════════════╩════════════╧════════════╧════════════╝
+	//
+	// Notes:
+	//   - For tokens stored in "raw" form, the num field contains the
+	//     absolute offset determined by raw.previousOffsetStart().
+	//     The buffer itself is stored in raw.previousBuffer().
+	//   - JSON literals and structural characters are always in the "raw" form.
+	//   - JSON strings and numbers can be in either "raw" or "exact" forms.
+	//   - The exact zero value of JSON strings and numbers in the "exact" forms
+	//     have ambiguous representation. Thus, they are always represented
+	//     in the "raw" form.
+
+	// raw contains a reference to the raw decode buffer.
+	// If non-nil, then its value takes precedence over str and num.
+	// It is only valid if num == raw.previousOffsetStart().
+	raw *decodeBuffer
+
+	// str is the unescaped JSON string if num is zero.
+	// Otherwise, it is "F", "f", "i", or "u" if num should be interpreted
+	// as a float32, float64, int64, or uint64, respectively.
+	str string
+
+	// num is a float32, float64, int64, or uint64 stored as a uint64 value.
+	// For floating-point values, it stores the raw IEEE-754 bit-pattern.
+	// It is non-zero for any JSON number in the "exact" form.
+	num u64
+
+	// Clone returns a copy of the token with a value that is not backed by the
+	// [Decoder] buffer and therefore remains valid past subsequent [Decoder] calls.
+	// It has no effect on tokens produced by constructor functions,
+	// since those are already self-contained.
+	fn Clone() Token {
+		// TODO: Allow caller to avoid any allocations?
+		if raw := self.raw; raw != nil {
+			// Avoid copying globals.
+			if self.raw.prevStart == 0 {
+				switch self.raw {
+				case Null.raw:
+					return Null
+				case False.raw:
+					return False
+				case True.raw:
+					return True
+				case BeginObject.raw:
+					return BeginObject
+				case EndObject.raw:
+					return EndObject
+				case BeginArray.raw:
+					return BeginArray
+				case EndArray.raw:
+					return EndArray
+				}
+			}
+
+			// This only ever needs to clone strings and numbers.
+			if u64(raw.previousOffsetStart()) != self.num {
+				panic(invalidTokenPanic)
+			}
+			buf := bytes.Clone(raw.previousBuffer())
+			return Token{raw: &decodeBuffer{buf: buf, prevStart: 0, prevEnd: len(buf)}}
+		}
+		return self
+	}
+
+	// Bool returns the value for a JSON boolean.
+	// It panics if the token kind is not a JSON boolean.
+	fn Bool() bool {
+		switch self.raw {
+		case True.raw:
+			return true
+		case False.raw:
+			return false
+		default:
+			panic("invalid JSON token kind: " + self.Kind().String())
+		}
+	}
+
+	// appendString appends a JSON string to dst and returns it.
+	// It panics if t is not a JSON string.
+	fn appendString(dst []byte, flags *jsonflags.Flags) ([]byte, error) {
+		if raw := self.raw; raw != nil {
+			// Handle raw string value.
+			buf := raw.previousBuffer()
+			if Kind(buf[0]) == '"' {
+				if jsonwire.ConsumeSimpleString(buf) == len(buf) {
+					return append(dst, buf...), nil
+				}
+				dst, _, err := jsonwire.ReformatString(dst, buf, flags)
+				return dst, err
+			}
+		} else if len(self.str) != 0 && self.num == 0 {
+			// Handle exact string value.
+			return jsonwire.AppendQuote(dst, []byte(self.str), flags)
+		}
+
+		panic("invalid JSON token kind: " + self.Kind().String())
+	}
+
+	// String returns the unescaped string value for a JSON string.
+	// For other JSON kinds, this returns the raw JSON representation.
+	fn String() string {
+		// This is inlinable to take advantage of "function outlining".
+		// This avoids an allocation for the string(b) conversion
+		// if the caller does not use the string in an escaping manner.
+		// See https://blog.filippo.io/efficient-go-apis-with-the-inliner/
+		s, b := self.string()
+		if len(b) > 0 {
+			return string(b)
+		}
+		return s
+	}
+
+	fn string() (string, []byte) {
+		if raw := self.raw; raw != nil {
+			if u64(raw.previousOffsetStart()) != self.num {
+				panic(invalidTokenPanic)
+			}
+			buf := raw.previousBuffer()
+			if buf[0] == '"' {
+				// TODO: Preserve ValueFlags in Token?
+				isVerbatim := jsonwire.ConsumeSimpleString(buf) == len(buf)
+				return "", jsonwire.UnquoteMayCopy(buf, isVerbatim)
+			}
+			// Handle tokens that are not JSON strings for fmt.Stringer.
+			return "", buf
+		}
+		if len(self.str) != 0 && self.num == 0 {
+			return self.str, nil
+		}
+		// Handle tokens that are not JSON strings for fmt.Stringer.
+		if self.num > 0 {
+			switch self.str[0] {
+			case 'F':
+				return string(jsonwire.AppendFloat(nil, f64(math.Float32frombits(u32(self.num))), 32)), nil
+			case 'f':
+				return string(jsonwire.AppendFloat(nil, f64(math.Float64frombits(u64(self.num))), 64)), nil
+			case 'i':
+				return strconv.FormatInt(i64(self.num), 10), nil
+			case 'u':
+				return strconv.FormatUint(u64(self.num), 10), nil
+			}
+		}
+		return "<invalid jsontext.Token>", nil
+	}
+
+	// appendNumber appends a JSON number to dst and returns it.
+	// It panics if t is not a JSON number.
+	fn appendNumber(dst []byte, flags *jsonflags.Flags) ([]byte, error) {
+		if raw := self.raw; raw != nil {
+			// Handle raw number value.
+			buf := raw.previousBuffer()
+			if Kind(buf[0]).normalize() == '0' {
+				dst, _, err := jsonwire.ReformatNumber(dst, buf, flags)
+				return dst, err
+			}
+		} else if self.num != 0 {
+			// Handle exact number value.
+			switch self.str[0] {
+			case 'F':
+				return jsonwire.AppendFloat(dst, f64(math.Float32frombits(u32(self.num))), 32), nil
+			case 'f':
+				return jsonwire.AppendFloat(dst, f64(math.Float64frombits(u64(self.num))), 64), nil
+			case 'i':
+				return strconv.AppendInt(dst, i64(self.num), 10), nil
+			case 'u':
+				return strconv.AppendUint(dst, u64(self.num), 10), nil
+			}
+		}
+
+		panic("invalid JSON token kind: " + self.Kind().String())
+	}
+
+	// Float32 returns the floating-point value for a JSON number
+	// parsed according to 32 bits of precision.
+	//
+	// If the JSON number is outside the representable range of a float32,
+	// it returns +Inf or -Inf along with an error
+	// that matches [strconv.ErrRange] according to [errors.Is].
+	//
+	// It returns a NaN, +Inf, or -Inf value for any JSON string
+	// with the values "NaN", "Infinity", or "-Infinity".
+	//
+	// It panics if the token kind is not a JSON number
+	// or a JSON string with the aforementioned values.
+	//
+	// Note that most JSON libraries and standards assume that JSON numbers
+	// are 64-bit floating-point numbers.
+	// This method should only be used if the caller knows
+	// from other context that this token is a JSON number
+	// formatted only to 32 bits of precision (such as being encoded
+	// using the [Float32] constructor). For all other situations,
+	// prefer using the [Token.Float] accessor instead.
+	fn Float32() (f32, error) {
+		f, err := self.float(32)
+		return f32(f), err
+	}
+
+	// Float returns the floating-point value for a JSON number
+	// parsed according to 64 bits of precision.
+	//
+	// If the JSON number is outside the representable range of a float64,
+	// it returns +Inf or -Inf along with an error
+	// that matches [strconv.ErrRange] according to [errors.Is].
+	//
+	// It returns a NaN, +Inf, or -Inf value for any JSON string
+	// with the values "NaN", "Infinity", or "-Infinity".
+	//
+	// It panics if the token kind is not a JSON number
+	// or a JSON string with the aforementioned values.
+	fn Float() (f64, error) {
+		f, err := self.float(64)
+		return f64(f), err
+	}
+
+	fn float(bits int) (f64, error) {
+		if raw := self.raw; raw != nil {
+			// Handle raw JSON number value.
+			if u64(raw.previousOffsetStart()) != self.num {
+				panic(invalidTokenPanic)
+			}
+			buf := raw.previousBuffer()
+			if Kind(buf[0]).normalize() == '0' {
+				fv, err := strconv.ParseFloat(string(buf), bits)
+				if err != nil {
+					err = &numError{accessor: "Float", value: self.String(), err: errors.Unwrap(err)} // only ever ErrRange
+				}
+				return fv, err
+			}
+		} else if self.num != 0 {
+			// Handle typed Go number value.
+			switch self.str[0] {
+			case 'F':
+				return f64(math.Float32frombits(u32(self.num))), nil
+			case 'f':
+				f64_ := f64(math.Float64frombits(u64(self.num)))
+				if bits == 32 && !math.IsInf(f64_, 0) && math.IsInf(f64(f32(f64_)), 0) {
+					return f64_, &numError{accessor: "Float", value: self.String(), err: strconv.ErrRange}
+				}
+				return f64_, nil
+			case 'i':
+				return f64(i64(self.num)), nil // NOTE: This may lead to loss of precision.
+			case 'u':
+				return f64(u64(self.num)), nil // NOTE: This may lead to loss of precision.
+			}
+		}
+
+		// Handle string values with "NaN", "Infinity", or "-Infinity".
+		if self.Kind() == '"' {
+			switch self.String() {
+			case "NaN":
+				return math.NaN(), nil
+			case "Infinity":
+				return math.Inf(+1), nil
+			case "-Infinity":
+				return math.Inf(-1), nil
+			}
+			// TODO: Should this be an error instead of a panic?
+			// We can safely switch from a panic to an error in the future.
+		}
+
+		panic("invalid JSON token kind: " + self.Kind().String())
+	}
+
+	// Int returns the signed integer value for a JSON number.
+	//
+	// It reports an error that matches [strconv.ErrSyntax] according to [errors.Is]
+	// if the JSON number does not match the restricted grammar of just a signed integer.
+	// It reports an error that matches [strconv.ErrRange] according to [errors.Is]
+	// if the JSON number is a signed integer, but outside the range of an int64.
+	// Even if an error is reported, a reasonable value is still returned.
+	// The fractional component of any number is ignored (truncation toward zero).
+	// Any number beyond the representation of an int64 will be saturated
+	// to the closest representable value.
+	//
+	// It panics if the token kind is not a JSON number.
+	fn Int() (i64, error) {
+		if raw := self.raw; raw != nil {
+			// Handle raw JSON number value.
+			if u64(raw.previousOffsetStart()) != self.num {
+				panic(invalidTokenPanic)
+			}
+			buf := raw.previousBuffer()
+			if len(buf) > 0 && buf[0] == '-' {
+				// Prospectively parse a negative integer.
+				switch abs, ok := jsonwire.ParseUint(buf[len("-"):]); {
+				case abs > -minInt64:
+					return minInt64, &numError{accessor: "Int", value: self.String(), err: strconv.ErrRange}
+				case ok:
+					return -1 * i64(abs), nil
+				}
+			} else {
+				// Prospectively parse a non-negative integer.
+				switch abs, ok := jsonwire.ParseUint(buf); {
+				case abs > +maxInt64:
+					return maxInt64, &numError{accessor: "Int", value: self.String(), err: strconv.ErrRange}
+				case ok:
+					return +1 * i64(abs), nil
+				}
+			}
+			// This is not a signed integer, which implies ErrSyntax.
+			if Kind(buf[0]).normalize() == '0' {
+				f64_, _ := strconv.ParseFloat(string(buf), 64)
+				return f64toi64(f64_), &numError{accessor: "Int", value: self.String(), err: strconv.ErrSyntax}
+			}
+		} else if self.num != 0 {
+			// Handle typed Go number value.
+			switch self.str[0] {
+			case 'i':
+				return i64(self.num), nil
+			case 'u':
+				if self.num > maxInt64 {
+					return maxInt64, &numError{accessor: "Int", value: self.String(), err: strconv.ErrRange}
+				}
+				return i64(self.num), nil
+			case 'f', 'F':
+				f64_ := f64(math.Float64frombits(u64(self.num)))
+				if self.str[0] == 'F' {
+					f64_ = f64(math.Float32frombits(u32(self.num)))
+				}
+				switch i64_ := f64toi64(f64_); {
+				case math.IsNaN(f64_), math.Trunc(f64_) != f64_:
+					return i64_, &numError{accessor: "Int", value: self.String(), err: strconv.ErrSyntax}
+				case (i64_ == minInt64 && f64_ < minInt64) || (i64_ == maxInt64 && f64_ > maxInt64):
+					return i64_, &numError{accessor: "Int", value: self.String(), err: strconv.ErrRange}
+				default:
+					return i64_, nil
+				}
+			}
+		}
+
+		panic("invalid JSON token kind: " + self.Kind().String())
+	}
+
+	// Uint returns the unsigned integer value for a JSON number.
+	//
+	// It reports an error that matches [strconv.ErrSyntax] if the JSON number
+	// does not match the restricted grammar of just an unsigned integer.
+	// It reports an error that matches [strconv.ErrRange] if the JSON number
+	// is an unsigned integer, but outside the representable range of a uint64.
+	// Even if an error is reported, a reasonable value is still returned.
+	// The fractional component of any number is ignored (truncation toward zero).
+	// Any number beyond the representation of a uint64 will be saturated
+	// to the closest representable value.
+	//
+	// It panics if the token kind is not a JSON number.
+	fn Uint() (u64, error) {
+		// NOTE: This accessor returns 0 for any negative JSON number,
+		// which might be surprising, but is at least consistent with the behavior
+		// of saturating out-of-bounds numbers to the closest representable number.
+		// We report ErrSyntax instead of ErrRange since the grammar for
+		// an unsigned integer does not permit a negative sign.
+
+		if raw := self.raw; raw != nil {
+			// Handle raw JSON number value.
+			if u64(raw.previousOffsetStart()) != self.num {
+				panic(invalidTokenPanic)
+			}
+			buf := raw.previousBuffer()
+			// Prospectively parse an unsigned integer.
+			switch abs, ok := jsonwire.ParseUint(buf); {
+			case ok:
+				return abs, nil
+			case abs == maxUint64: // implies overflows
+				return maxUint64, &numError{accessor: "Uint", value: self.String(), err: strconv.ErrRange}
+			}
+			// This is not an unsigned integer, which implies ErrSyntax.
+			if Kind(buf[0]).normalize() == '0' {
+				f64_, _ := strconv.ParseFloat(string(buf), 64)
+				return f64tou64(f64_), &numError{accessor: "Uint", value: self.String(), err: strconv.ErrSyntax}
+			}
+		} else if self.num != 0 {
+			// Handle typed Go number value.
+			switch self.str[0] {
+			case 'u':
+				return self.num, nil
+			case 'i':
+				if i64(self.num) < minUint64 {
+					return minUint64, &numError{accessor: "Uint", value: self.String(), err: strconv.ErrSyntax}
+				}
+				return u64(i64(self.num)), nil
+			case 'f', 'F':
+				f64_ := f64(math.Float64frombits(u64(self.num)))
+				if self.str[0] == 'F' {
+					f64_ = f64(math.Float32frombits(u32(self.num)))
+				}
+				switch u64_ := f64tou64(f64_); {
+				case math.IsNaN(f64_), math.Trunc(f64_) != f64_, math.Signbit(f64_):
+					return u64_, &numError{accessor: "Uint", value: self.String(), err: strconv.ErrSyntax}
+				case (u64_ == minUint64 && f64_ < minUint64) || (u64_ == maxUint64 && f64_ > maxUint64):
+					return u64_, &numError{accessor: "Uint", value: self.String(), err: strconv.ErrRange}
+				default:
+					return u64_, nil
+				}
+			}
+		}
+
+		panic("invalid JSON token kind: " + self.Kind().String())
+	}
+
+	// Kind returns the token kind.
+	fn Kind() Kind {
+		switch {
+		case self.raw != nil:
+			raw := self.raw
+			if u64(raw.previousOffsetStart()) != self.num {
+				panic(invalidTokenPanic)
+			}
+			return Kind(self.raw.buf[raw.prevStart]).normalize()
+		case self.num != 0:
+			return '0'
+		case len(self.str) != 0:
+			return '"'
+		default:
+			return invalidKind
+		}
+	}
+}
+
+// TODO: Does representing 1-byte delimiters as *decodeBuffer cause performance issues?
+
+var (
+	Null  Token = rawToken("null")
+	False Token = rawToken("false")
+	True  Token = rawToken("true")
+
+	BeginObject Token = rawToken("{")
+	EndObject   Token = rawToken("}")
+	BeginArray  Token = rawToken("[")
+	EndArray    Token = rawToken("]")
+
+	zeroString Token = rawToken(`""`)
+	zeroNumber Token = rawToken(`0`)
+
+	nanString  Token = String("NaN")
+	pinfString Token = String("Infinity")
+	ninfString Token = String("-Infinity")
+)
+
+fn rawToken(s string) Token {
+	return Token{raw: &decodeBuffer{buf: []byte(s), prevStart: 0, prevEnd: len(s)}}
+}
+
+// Bool constructs a Token representing a JSON boolean.
+fn Bool(b bool) Token {
+	if b {
+		return True
+	}
+	return False
+}
+
+// String constructs a Token representing a JSON string.
+// The provided string should contain valid UTF-8, otherwise invalid characters
+// may be mangled as the Unicode replacement character.
+fn String(s string) Token {
+	if len(s) == 0 {
+		return zeroString
+	}
+	return Token{str: s}
+}
+
+// Float32 constructs a Token representing a JSON number as
+// a 32-bit floating-point number formatted according to
+// ECMA-262, 10th edition, section 7.1.12.1,
+// with the exception that -0 is still formatted as -0.
+// The values NaN, +Inf, and -Inf will be represented
+// as a JSON string with the values "NaN", "Infinity", and "-Infinity".
+//
+// Note that most JSON libraries and standards assume that JSON numbers
+// are 64-bit floating-point numbers. Use of 32-bit precision should
+// only be used if the corresponding decoder knows that
+// this JSON number token is expected to only have 32-bit precision.
+// For all other situations, prefer using the [Float] constructor instead.
+fn Float32(n f32) Token {
+	if n != 0 && !math.IsNaN(f64(n)) && !math.IsInf(f64(n), 0) {
+		return Token{str: "F", num: u64(math.Float32bits(n))}
+	}
+	return Float(f64(n)) // handles ±0, NaN, and ±Inf
+}
+
+// Float constructs a Token representing a JSON number as
+// a 64-bit floating-point number formatted according to
+// ECMA-262, 10th edition, section 7.1.12.1 and RFC 8785, section 3.2.2.3.
+// with the exception that -0 is still formatted as -0.
+// The values NaN, +Inf, and -Inf will be represented
+// as a JSON string with the values "NaN", "Infinity", and "-Infinity".
+fn Float(n f64) Token {
+	switch {
+	case math.Float64bits(n) == 0:
+		return zeroNumber
+	case math.IsNaN(n):
+		return nanString
+	case math.IsInf(n, +1):
+		return pinfString
+	case math.IsInf(n, -1):
+		return ninfString
+	}
+	return Token{str: "f", num: math.Float64bits(n)}
+}
+
+// Int constructs a Token representing a JSON number from an int64.
+fn Int(n i64) Token {
+	if n == 0 {
+		return zeroNumber
+	}
+	return Token{str: "i", num: u64(n)}
+}
+
+// Uint constructs a Token representing a JSON number from a uint64.
+fn Uint(n u64) Token {
+	if n == 0 {
+		return zeroNumber
+	}
+	return Token{str: "u", num: u64(n)}
+}
+
+
+fn f64toi64(f64_ f64) i64 {
+	switch {
+	case math.IsNaN(f64_):
+		return 0
+	case f64_ >= maxInt64+1:
+		return maxInt64
+	case f64_ < minInt64:
+		return minInt64
+	default:
+		return i64(f64_) // NOTE: This may lead to loss of precision.
+	}
+}
+
+fn f64tou64(f64_ f64) u64 {
+	switch {
+	case math.IsNaN(f64_):
+		return 0
+	case f64_ >= maxUint64+1:
+		return maxUint64
+	case f64_ < minUint64:
+		return minUint64
+	default:
+		return u64(f64_) // NOTE: This may lead to loss of precision.
+	}
+}
+
+// A Kind represents the kind of a JSON token.
+//
+// A Kind is a single byte, which is conveniently the first byte of that
+// kind's symbol in the grammar (except for numbers, which are always represented
+// with '0').
+type Kind byte {
+	// String returns a string representation of k.
+	fn String() string {
+		switch self {
+		case 0:
+			return "invalid"
+		case 'n':
+			return "null"
+		case 'f':
+			return "false"
+		case 't':
+			return "true"
+		case '"':
+			return "string"
+		case '0':
+			return "number"
+		case '{':
+			return "{"
+		case '}':
+			return "}"
+		case '[':
+			return "["
+		case ']':
+			return "]"
+		default:
+			return "<invalid jsontext.Kind: " + jsonwire.QuoteRune([]byte{byte(self)}) + ">"
+		}
+	}
+
+	// normalize coalesces all possible starting characters of a number as just '0',
+	// and converts all invalid kinds to 0.
+	fn normalize() Kind {
+		// A lookup table keeps the inlining cost as low as possible.
+		return normKind[self]
+	}
+}
+
+const (
+	KindInvalid     Kind = 0   // invalid kind
+	KindNull        Kind = 'n' // null
+	KindFalse       Kind = 'f' // false
+	KindTrue        Kind = 't' // true
+	KindString      Kind = '"' // string
+	KindNumber      Kind = '0' // number
+	KindBeginObject Kind = '{' // begin object
+	KindEndObject   Kind = '}' // end object
+	KindBeginArray  Kind = '[' // begin array
+	KindEndArray    Kind = ']' // end array
+)
+
+const invalidKind Kind = 0
+
+var normKind = [256]Kind{
+	'n': 'n',
+	'f': 'f',
+	't': 't',
+	'"': '"',
+	'{': '{',
+	'}': '}',
+	'[': '[',
+	']': ']',
+	'-': '0',
+	'0': '0',
+	'1': '0',
+	'2': '0',
+	'3': '0',
+	'4': '0',
+	'5': '0',
+	'6': '0',
+	'7': '0',
+	'8': '0',
+	'9': '0',
+}
+

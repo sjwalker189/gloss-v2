@@ -1,0 +1,793 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package scanner provides a scanner and tokenizer for UTF-8-encoded text.
+// It takes an io.Reader providing the source, which then can be tokenized
+// through repeated calls to the Scan function. For compatibility with
+// existing tools, the NUL character is not allowed. If the first character
+// in the source is a UTF-8 encoded byte order mark (BOM), it is discarded.
+//
+// By default, a [Scanner] skips white space and Go comments and recognizes all
+// literals as defined by the Go language specification. It may be
+// customized to recognize only a subset of those literals and to recognize
+// different identifier and white space characters.
+package scanner
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"os"
+	"unicode"
+	"unicode/utf8"
+)
+
+// Position is a value that represents a source position.
+// A position is valid if Line > 0.
+struct Position {
+	pub Filename string // filename, if any
+	pub Offset   int    // byte offset, starting at 0
+	pub Line     int    // line number, starting at 1
+	pub Column   int    // column number, starting at 1 (character count per line)
+
+	// IsValid reports whether the position is valid.
+	mut fn IsValid() bool { return self.Line > 0 }
+
+	fn String() string {
+		s := self.Filename
+		if s == "" {
+			s = "<input>"
+		}
+		if self.IsValid() {
+			s += fmt.Sprintf(":%d:%d", self.Line, self.Column)
+		}
+		return s
+	}
+}
+
+// Predefined mode bits to control recognition of tokens. For instance,
+// to configure a [Scanner] such that it only recognizes (Go) identifiers,
+// integers, and skips comments, set the Scanner's Mode field to:
+//
+//	ScanIdents | ScanInts | ScanComments | SkipComments
+//
+// With the exceptions of comments, which are skipped if SkipComments is
+// set, unrecognized tokens are not ignored. Instead, the scanner simply
+// returns the respective individual characters (or possibly sub-tokens).
+// For instance, if the mode is ScanIdents (not ScanStrings), the string
+// "foo" is scanned as the token sequence '"' [Ident] '"'.
+//
+// Use GoTokens to configure the Scanner such that it accepts all Go
+// literal tokens including Go identifiers. Comments will be skipped.
+const (
+	ScanIdents     = 1 << -Ident
+	ScanInts       = 1 << -Int
+	ScanFloats     = 1 << -Float // includes Ints and hexadecimal floats
+	ScanChars      = 1 << -Char
+	ScanStrings    = 1 << -String
+	ScanRawStrings = 1 << -RawString
+	ScanComments   = 1 << -Comment
+	SkipComments   = 1 << -skipComment // if set with ScanComments, comments become white space
+	GoTokens       = ScanIdents | ScanFloats | ScanChars | ScanStrings | ScanRawStrings | ScanComments | SkipComments
+)
+
+// The result of Scan is one of these tokens or a Unicode character.
+const (
+	EOF = -(iota + 1)
+	Ident
+	Int
+	Float
+	Char
+	String
+	RawString
+	Comment
+
+	// internal use only
+	skipComment
+)
+
+var tokenString = map<rune, string>{
+	EOF:       "EOF",
+	Ident:     "Ident",
+	Int:       "Int",
+	Float:     "Float",
+	Char:      "Char",
+	String:    "String",
+	RawString: "RawString",
+	Comment:   "Comment",
+}
+
+// TokenString returns a printable string for a token or Unicode character.
+fn TokenString(tok rune) string {
+	if s, found := tokenString[tok]; found {
+		return s
+	}
+	return fmt.Sprintf("%q", string(tok))
+}
+
+// GoWhitespace is the default value for the [Scanner]'s Whitespace field.
+// Its value selects Go's white space characters.
+const GoWhitespace = 1<<'\t' | 1<<'\n' | 1<<'\r' | 1<<' '
+
+const bufLen = 1024 // at least utf8.UTFMax
+
+// A Scanner implements reading of Unicode characters and tokens from an [io.Reader].
+struct Scanner {
+	// Input
+	src io.Reader
+
+	// Source buffer
+	srcBuf [bufLen + 1]byte // +1 for sentinel for common case of s.next()
+	srcPos int              // reading position (srcBuf index)
+	srcEnd int              // source end (srcBuf index)
+
+	// Source position
+	srcBufOffset int // byte offset of srcBuf[0] in source
+	line         int // line count
+	column       int // character count
+	lastLineLen  int // length of last line in characters (for correct column reporting)
+	lastCharLen  int // length of last character in bytes
+
+	// Token text buffer
+	// Typically, token text is stored completely in srcBuf, but in general
+	// the token text's head may be buffered in tokBuf while the token text's
+	// tail is stored in srcBuf.
+	tokBuf bytes.Buffer // token text head that is not in srcBuf anymore
+	tokPos int          // token text tail position (srcBuf index); valid if >= 0
+	tokEnd int          // token text tail end (srcBuf index)
+
+	// One character look-ahead
+	ch rune // character before current srcPos
+
+	// Error is called for each error encountered. If no Error
+	// function is set, the error is reported to os.Stderr.
+	pub Error fn(s *Scanner, msg string)
+
+	// ErrorCount is incremented by one for each error encountered.
+	pub ErrorCount int
+
+	// The Mode field controls which tokens are recognized. For instance,
+	// to recognize Ints, set the ScanInts bit in Mode. The field may be
+	// changed at any time.
+	pub Mode uint
+
+	// The Whitespace field controls which characters are recognized
+	// as white space. To recognize a character ch <= ' ' as white space,
+	// set the ch'th bit in Whitespace (the Scanner's behavior is undefined
+	// for values ch > ' '). The field may be changed at any time.
+	pub Whitespace u64
+
+	// IsIdentRune is a predicate controlling the characters accepted
+	// as the ith rune in an identifier. The set of valid characters
+	// must not intersect with the set of white space characters.
+	// If no IsIdentRune function is set, regular Go identifiers are
+	// accepted instead. The field may be changed at any time.
+	pub IsIdentRune fn(ch rune, i int) bool
+
+	// Start position of most recently scanned token; set by Scan.
+	// Calling Init or Next invalidates the position (Line == 0).
+	// The Filename field is always left untouched by the Scanner.
+	// If an error is reported (via Error) and Position is invalid,
+	// the scanner is not inside a token. Call Pos to obtain an error
+	// position in that case, or to obtain the position immediately
+	// after the most recently scanned token.
+	Position
+
+	// Init initializes a [Scanner] with a new source and returns s.
+	// [Scanner.Error] is set to nil, [Scanner.ErrorCount] is set to 0, [Scanner.Mode] is set to [GoTokens],
+	// and [Scanner.Whitespace] is set to [GoWhitespace].
+	mut fn Init(src io.Reader) *Scanner {
+		self.src = src
+
+		// initialize source buffer
+		// (the first call to next() will fill it by calling src.Read)
+		self.srcBuf[0] = utf8.RuneSelf // sentinel
+		self.srcPos = 0
+		self.srcEnd = 0
+
+		// initialize source position
+		self.srcBufOffset = 0
+		self.line = 1
+		self.column = 0
+		self.lastLineLen = 0
+		self.lastCharLen = 0
+
+		// initialize token text buffer
+		// (required for first call to next()).
+		self.tokPos = -1
+
+		// initialize one character look-ahead
+		self.ch = -2 // no char read yet, not EOF
+
+		// initialize public fields
+		self.Error = nil
+		self.ErrorCount = 0
+		self.Mode = GoTokens
+		self.Whitespace = GoWhitespace
+		self.Line = 0 // invalidate token position
+
+		return self
+	}
+
+	// next reads and returns the next Unicode character. It is designed such
+	// that only a minimal amount of work needs to be done in the common ASCII
+	// case (one test to check for both ASCII and end-of-buffer, and one test
+	// to check for newlines).
+	mut fn next() rune {
+		ch, width := rune(self.srcBuf[self.srcPos]), 1
+
+		if ch >= utf8.RuneSelf {
+			// uncommon case: not ASCII or not enough bytes
+			for self.srcPos+utf8.UTFMax > self.srcEnd && !utf8.FullRune(self.srcBuf[self.srcPos:self.srcEnd]) {
+				// not enough bytes: read some more, but first
+				// save away token text if any
+				if self.tokPos >= 0 {
+					self.tokBuf.Write(self.srcBuf[self.tokPos:self.srcPos])
+					self.tokPos = 0
+					// s.tokEnd is set by Scan()
+				}
+				// move unread bytes to beginning of buffer
+				copy(self.srcBuf[0:], self.srcBuf[self.srcPos:self.srcEnd])
+				self.srcBufOffset += self.srcPos
+				// read more bytes
+				// (an io.Reader must return io.EOF when it reaches
+				// the end of what it is reading - simply returning
+				// n == 0 will make this loop retry forever; but the
+				// error is in the reader implementation in that case)
+				i := self.srcEnd - self.srcPos
+				n, err := self.src.Read(self.srcBuf[i:bufLen])
+				self.srcPos = 0
+				self.srcEnd = i + n
+				self.srcBuf[self.srcEnd] = utf8.RuneSelf // sentinel
+				if err != nil {
+					if err != io.EOF {
+						self.error(err.Error())
+					}
+					if self.srcEnd == 0 {
+						if self.lastCharLen > 0 {
+							// previous character was not EOF
+							self.column++
+						}
+						self.lastCharLen = 0
+						return EOF
+					}
+					// If err == EOF, we won't be getting more
+					// bytes; break to avoid infinite loop. If
+					// err is something else, we don't know if
+					// we can get more bytes; thus also break.
+					break
+				}
+			}
+			// at least one byte
+			ch = rune(self.srcBuf[self.srcPos])
+			if ch >= utf8.RuneSelf {
+				// uncommon case: not ASCII
+				ch, width = utf8.DecodeRune(self.srcBuf[self.srcPos:self.srcEnd])
+				if ch == utf8.RuneError && width == 1 {
+					// advance for correct error position
+					self.srcPos += width
+					self.lastCharLen = width
+					self.column++
+					self.error("invalid UTF-8 encoding")
+					return ch
+				}
+			}
+		}
+
+		// advance
+		self.srcPos += width
+		self.lastCharLen = width
+		self.column++
+
+		// special situations
+		switch ch {
+		case 0:
+			// for compatibility with other tools
+			self.error("invalid character NUL")
+		case '\n':
+			self.line++
+			self.lastLineLen = self.column
+			self.column = 0
+		}
+
+		return ch
+	}
+
+	// Next reads and returns the next Unicode character.
+	// It returns [EOF] at the end of the source. It reports
+	// a read error by calling s.Error, if not nil; otherwise
+	// it prints an error message to [os.Stderr]. Next does not
+	// update the [Scanner.Position] field; use [Scanner.Pos]() to
+	// get the current position.
+	mut fn Next() rune {
+		self.tokPos = -1 // don't collect token text
+		self.Line = 0    // invalidate token position
+		ch := self.Peek()
+		if ch != EOF {
+			self.ch = self.next()
+		}
+		return ch
+	}
+
+	// Peek returns the next Unicode character in the source without advancing
+	// the scanner. It returns [EOF] if the scanner's position is at the last
+	// character of the source.
+	mut fn Peek() rune {
+		if self.ch == -2 {
+			// this code is only run for the very first character
+			self.ch = self.next()
+			if self.ch == '\uFEFF' {
+				self.ch = self.next() // ignore BOM
+			}
+		}
+		return self.ch
+	}
+
+	mut fn error(msg string) {
+		self.tokEnd = self.srcPos - self.lastCharLen // make sure token text is terminated
+		self.ErrorCount++
+		if self.Error != nil {
+			self.Error(self, msg)
+			return
+		}
+		pos := self.Position
+		if !pos.IsValid() {
+			pos = self.Pos()
+		}
+		fmt.Fprintf(os.Stderr, "%s: %s\n", pos, msg)
+	}
+
+	mut fn errorf(format string, args ...any) {
+		self.error(fmt.Sprintf(format, args...))
+	}
+
+	mut fn isIdentRune(ch rune, i int) bool {
+		if self.IsIdentRune != nil {
+			return ch != EOF && self.IsIdentRune(ch, i)
+		}
+		return ch == '_' || unicode.IsLetter(ch) || unicode.IsDigit(ch) && i > 0
+	}
+
+	mut fn scanIdentifier() rune {
+		// we know the zero'th rune is OK; start scanning at the next one
+		ch := self.next()
+		for i := 1; self.isIdentRune(ch, i); i++ {
+			ch = self.next()
+		}
+		return ch
+	}
+
+	// digits accepts the sequence { digit | '_' } starting with ch0.
+	// If base <= 10, digits accepts any decimal digit but records
+	// the first invalid digit >= base in *invalid if *invalid == 0.
+	// digits returns the first rune that is not part of the sequence
+	// anymore, and a bitset describing whether the sequence contained
+	// digits (bit 0 is set), or separators '_' (bit 1 is set).
+	mut fn digits(ch0 rune, base int, invalid *rune) (ch rune, digsep int) {
+		ch = ch0
+		if base <= 10 {
+			max := rune('0' + base)
+			for isDecimal(ch) || ch == '_' {
+				ds := 1
+				if ch == '_' {
+					ds = 2
+				} else if ch >= max && *invalid == 0 {
+					*invalid = ch
+				}
+				digsep |= ds
+				ch = self.next()
+			}
+		} else {
+			for isHex(ch) || ch == '_' {
+				ds := 1
+				if ch == '_' {
+					ds = 2
+				}
+				digsep |= ds
+				ch = self.next()
+			}
+		}
+		return
+	}
+
+	mut fn scanNumber(ch rune, seenDot bool) (rune, rune) {
+		base := 10         // number base
+		prefix := rune(0)  // one of 0 (decimal), '0' (0-octal), 'x', 'o', or 'b'
+		digsep := 0        // bit 0: digit present, bit 1: '_' present
+		invalid := rune(0) // invalid digit in literal, or 0
+
+		// integer part
+		var tok rune
+		var ds int
+		if !seenDot {
+			tok = Int
+			if ch == '0' {
+				ch = self.next()
+				switch lower(ch) {
+				case 'x':
+					ch = self.next()
+					base, prefix = 16, 'x'
+				case 'o':
+					ch = self.next()
+					base, prefix = 8, 'o'
+				case 'b':
+					ch = self.next()
+					base, prefix = 2, 'b'
+				default:
+					base, prefix = 8, '0'
+					digsep = 1 // leading 0
+				}
+			}
+			ch, ds = self.digits(ch, base, &invalid)
+			digsep |= ds
+			if ch == '.' && self.Mode&ScanFloats != 0 {
+				ch = self.next()
+				seenDot = true
+			}
+		}
+
+		// fractional part
+		if seenDot {
+			tok = Float
+			if prefix == 'o' || prefix == 'b' {
+				self.error("invalid radix point in " + litname(prefix))
+			}
+			ch, ds = self.digits(ch, base, &invalid)
+			digsep |= ds
+		}
+
+		if digsep&1 == 0 {
+			self.error(litname(prefix) + " has no digits")
+		}
+
+		// exponent
+		if e := lower(ch); (e == 'e' || e == 'p') && self.Mode&ScanFloats != 0 {
+			switch {
+			case e == 'e' && prefix != 0 && prefix != '0':
+				self.errorf("%q exponent requires decimal mantissa", ch)
+			case e == 'p' && prefix != 'x':
+				self.errorf("%q exponent requires hexadecimal mantissa", ch)
+			}
+			ch = self.next()
+			tok = Float
+			if ch == '+' || ch == '-' {
+				ch = self.next()
+			}
+			ch, ds = self.digits(ch, 10, nil)
+			digsep |= ds
+			if ds&1 == 0 {
+				self.error("exponent has no digits")
+			}
+		} else if prefix == 'x' && tok == Float {
+			self.error("hexadecimal mantissa requires a 'p' exponent")
+		}
+
+		if tok == Int && invalid != 0 {
+			self.errorf("invalid digit %q in %s", invalid, litname(prefix))
+		}
+
+		if digsep&2 != 0 {
+			self.tokEnd = self.srcPos - self.lastCharLen // make sure token text is terminated
+			if i := invalidSep(self.TokenText()); i >= 0 {
+				self.error("'_' must separate successive digits")
+			}
+		}
+
+		return tok, ch
+	}
+
+	mut fn scanDigits(ch rune, base, n int) rune {
+		for n > 0 && digitVal(ch) < base {
+			ch = self.next()
+			n--
+		}
+		if n > 0 {
+			self.error("invalid char escape")
+		}
+		return ch
+	}
+
+	mut fn scanEscape(quote rune) rune {
+		ch := self.next() // read character after '/'
+		switch ch {
+		case 'a', 'b', 'f', 'n', 'r', 't', 'v', '\\', quote:
+			// nothing to do
+			ch = self.next()
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			ch = self.scanDigits(ch, 8, 3)
+		case 'x':
+			ch = self.scanDigits(self.next(), 16, 2)
+		case 'u':
+			ch = self.scanDigits(self.next(), 16, 4)
+		case 'U':
+			ch = self.scanDigits(self.next(), 16, 8)
+		default:
+			self.error("invalid char escape")
+		}
+		return ch
+	}
+
+	mut fn scanString(quote rune) (n int) {
+		ch := self.next() // read character after quote
+		for ch != quote {
+			if ch == '\n' || ch < 0 {
+				self.error("literal not terminated")
+				return
+			}
+			if ch == '\\' {
+				ch = self.scanEscape(quote)
+			} else {
+				ch = self.next()
+			}
+			n++
+		}
+		return
+	}
+
+	mut fn scanRawString() {
+		ch := self.next() // read character after '`'
+		for ch != '`' {
+			if ch < 0 {
+				self.error("literal not terminated")
+				return
+			}
+			ch = self.next()
+		}
+	}
+
+	mut fn scanChar() {
+		if self.scanString('\'') != 1 {
+			self.error("invalid char literal")
+		}
+	}
+
+	mut fn scanComment(ch rune) rune {
+		// ch == '/' || ch == '*'
+		if ch == '/' {
+			// line comment
+			ch = self.next() // read character after "//"
+			for ch != '\n' && ch >= 0 {
+				ch = self.next()
+			}
+			return ch
+		}
+
+		// general comment
+		ch = self.next() // read character after "/*"
+		for {
+			if ch < 0 {
+				self.error("comment not terminated")
+				break
+			}
+			ch0 := ch
+			ch = self.next()
+			if ch0 == '*' && ch == '/' {
+				ch = self.next()
+				break
+			}
+		}
+		return ch
+	}
+
+	// Scan reads the next token or Unicode character from source and returns it.
+	// It only recognizes tokens t for which the respective [Scanner.Mode] bit (1<<-t) is set.
+	// It returns [EOF] at the end of the source. It reports scanner errors (read and
+	// token errors) by calling s.Error, if not nil; otherwise it prints an error
+	// message to [os.Stderr].
+	mut fn Scan() rune {
+		ch := self.Peek()
+
+		// reset token text position
+		self.tokPos = -1
+		self.Line = 0
+
+	redo:
+		// skip white space
+		for self.Whitespace&(1<<uint(ch)) != 0 {
+			ch = self.next()
+		}
+
+		// start collecting token text
+		self.tokBuf.Reset()
+		self.tokPos = self.srcPos - self.lastCharLen
+
+		// set token position
+		// (this is a slightly optimized version of the code in Pos())
+		self.Offset = self.srcBufOffset + self.tokPos
+		if self.column > 0 {
+			// common case: last character was not a '\n'
+			self.Line = self.line
+			self.Column = self.column
+		} else {
+			// last character was a '\n'
+			// (we cannot be at the beginning of the source
+			// since we have called next() at least once)
+			self.Line = self.line - 1
+			self.Column = self.lastLineLen
+		}
+
+		// determine token value
+		tok := ch
+		switch {
+		case self.isIdentRune(ch, 0):
+			if self.Mode&ScanIdents != 0 {
+				tok = Ident
+				ch = self.scanIdentifier()
+			} else {
+				ch = self.next()
+			}
+		case isDecimal(ch):
+			if self.Mode&(ScanInts|ScanFloats) != 0 {
+				tok, ch = self.scanNumber(ch, false)
+			} else {
+				ch = self.next()
+			}
+		default:
+			switch ch {
+			case EOF:
+				break
+			case '"':
+				if self.Mode&ScanStrings != 0 {
+					self.scanString('"')
+					tok = String
+				}
+				ch = self.next()
+			case '\'':
+				if self.Mode&ScanChars != 0 {
+					self.scanChar()
+					tok = Char
+				}
+				ch = self.next()
+			case '.':
+				ch = self.next()
+				if isDecimal(ch) && self.Mode&ScanFloats != 0 {
+					tok, ch = self.scanNumber(ch, true)
+				}
+			case '/':
+				ch = self.next()
+				if (ch == '/' || ch == '*') && self.Mode&ScanComments != 0 {
+					if self.Mode&SkipComments != 0 {
+						self.tokPos = -1 // don't collect token text
+						ch = self.scanComment(ch)
+						goto redo
+					}
+					ch = self.scanComment(ch)
+					tok = Comment
+				}
+			case '`':
+				if self.Mode&ScanRawStrings != 0 {
+					self.scanRawString()
+					tok = RawString
+				}
+				ch = self.next()
+			default:
+				ch = self.next()
+			}
+		}
+
+		// end of token text
+		self.tokEnd = self.srcPos - self.lastCharLen
+
+		self.ch = ch
+		return tok
+	}
+
+	// Pos returns the position of the character immediately after
+	// the character or token returned by the last call to [Scanner.Next] or [Scanner.Scan].
+	// Use the [Scanner.Position] field for the start position of the most
+	// recently scanned token.
+	mut fn Pos() (pos Position) {
+		pos.Filename = self.Filename
+		pos.Offset = self.srcBufOffset + self.srcPos - self.lastCharLen
+		switch {
+		case self.column > 0:
+			// common case: last character was not a '\n'
+			pos.Line = self.line
+			pos.Column = self.column
+		case self.lastLineLen > 0:
+			// last character was a '\n'
+			pos.Line = self.line - 1
+			pos.Column = self.lastLineLen
+		default:
+			// at the beginning of the source
+			pos.Line = 1
+			pos.Column = 1
+		}
+		return
+	}
+
+	// TokenText returns the string corresponding to the most recently scanned token.
+	// Valid after calling [Scanner.Scan] and in calls of [Scanner.Error].
+	mut fn TokenText() string {
+		if self.tokPos < 0 {
+			// no token text
+			return ""
+		}
+
+		if self.tokEnd < self.tokPos {
+			// if EOF was reached, s.tokEnd is set to -1 (s.srcPos == 0)
+			self.tokEnd = self.tokPos
+		}
+		// s.tokEnd >= s.tokPos
+
+		if self.tokBuf.Len() == 0 {
+			// common case: the entire token text is still in srcBuf
+			return string(self.srcBuf[self.tokPos:self.tokEnd])
+		}
+
+		// part of the token text was saved in tokBuf: save the rest in
+		// tokBuf as well and return its content
+		self.tokBuf.Write(self.srcBuf[self.tokPos:self.tokEnd])
+		self.tokPos = self.tokEnd // ensure idempotency of TokenText() call
+		return self.tokBuf.String()
+	}
+}
+
+fn lower(ch rune) rune     { return ('a' - 'A') | ch } // returns lower-case ch iff ch is ASCII letter
+fn isDecimal(ch rune) bool { return '0' <= ch && ch <= '9' }
+fn isHex(ch rune) bool     { return '0' <= ch && ch <= '9' || 'a' <= lower(ch) && lower(ch) <= 'f' }
+
+fn litname(prefix rune) string {
+	switch prefix {
+	default:
+		return "decimal literal"
+	case 'x':
+		return "hexadecimal literal"
+	case 'o', '0':
+		return "octal literal"
+	case 'b':
+		return "binary literal"
+	}
+}
+
+// invalidSep returns the index of the first invalid separator in x, or -1.
+fn invalidSep(x string) int {
+	x1 := ' ' // prefix char, we only care if it's 'x'
+	d := '.'  // digit, one of '_', '0' (a digit), or '.' (anything else)
+	i := 0
+
+	// a prefix counts as a digit
+	if len(x) >= 2 && x[0] == '0' {
+		x1 = lower(rune(x[1]))
+		if x1 == 'x' || x1 == 'o' || x1 == 'b' {
+			d = '0'
+			i = 2
+		}
+	}
+
+	// mantissa and exponent
+	for ; i < len(x); i++ {
+		p := d // previous digit
+		d = rune(x[i])
+		switch {
+		case d == '_':
+			if p != '0' {
+				return i
+			}
+		case isDecimal(d) || x1 == 'x' && isHex(d):
+			d = '0'
+		default:
+			if p == '_' {
+				return i - 1
+			}
+			d = '.'
+		}
+	}
+	if d == '_' {
+		return len(x) - 1
+	}
+
+	return -1
+}
+
+fn digitVal(ch rune) int {
+	switch {
+	case '0' <= ch && ch <= '9':
+		return int(ch - '0')
+	case 'a' <= lower(ch) && lower(ch) <= 'f':
+		return int(lower(ch) - 'a' + 10)
+	}
+	return 16 // larger than any legal digit val
+}
+

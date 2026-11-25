@@ -1,0 +1,1172 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// DWARF debug information entry parser.
+// An entry is a sequence of data items of a given format.
+// The first word in the entry is an index into what DWARF
+// calls the ``abbreviation table.''  An abbreviation is really
+// just a type descriptor: it's an array of attribute tag/value format pairs.
+
+package dwarf
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"strconv"
+)
+
+// a single entry's description: a sequence of attributes
+struct abbrev {
+	tag      Tag
+	children bool
+	field    []afield
+}
+
+struct afield {
+	attr  Attr
+	fmt   format
+	class Class
+	val   i64 // for formImplicitConst
+}
+
+// a map from entry format ids to their descriptions
+type abbrevTable map<u32, abbrev>
+
+extend Data {
+	// parseAbbrev returns the abbreviation table that starts at byte off
+	// in the .debug_abbrev section.
+	mut fn parseAbbrev(off u64, vers int) (abbrevTable, error) {
+		if m, ok := self.abbrevCache[off]; ok {
+			return m, nil
+		}
+
+		data := self.abbrev
+		if off > u64(len(data)) {
+			data = nil
+		} else {
+			data = data[off:]
+		}
+		b := makeBuf(self, unknownFormat{}, "abbrev", 0, data)
+
+		// Error handling is simplified by the buf getters
+		// returning an endless stream of 0s after an error.
+		m := make(abbrevTable)
+		for {
+			// Table ends with id == 0.
+			id := u32(b.uint())
+			if id == 0 {
+				break
+			}
+
+			// Walk over attributes, counting.
+			n := 0
+			b1 := b // Read from copy of b.
+			b1.uint()
+			b1.uint8()
+			for {
+				tag := b1.uint()
+				fmt := b1.uint()
+				if tag == 0 && fmt == 0 {
+					break
+				}
+				if format(fmt) == formImplicitConst {
+					b1.int()
+				}
+				n++
+			}
+			if b1.err != nil {
+				return nil, b1.err
+			}
+
+			// Walk over attributes again, this time writing them down.
+			var a abbrev
+			a.tag = Tag(b.uint())
+			a.children = b.uint8() != 0
+			a.field = make([]afield, n)
+			for i := range a.field {
+				a.field[i].attr = Attr(b.uint())
+				a.field[i].fmt = format(b.uint())
+				a.field[i].class = formToClass(a.field[i].fmt, a.field[i].attr, vers, &b)
+				if a.field[i].fmt == formImplicitConst {
+					a.field[i].val = b.int()
+				}
+			}
+			b.uint()
+			b.uint()
+
+			m[id] = a
+		}
+		if b.err != nil {
+			return nil, b.err
+		}
+		self.abbrevCache[off] = m
+		return m, nil
+	}
+
+	// Reader returns a new Reader for [Data].
+	// The reader is positioned at byte offset 0 in the DWARF “info” section.
+	mut fn Reader() *Reader {
+		r := &Reader{d: self}
+		r.Seek(0)
+		return r
+	}
+
+	// Ranges returns the PC ranges covered by e, a slice of [low,high) pairs.
+	// Only some entry types, such as [TagCompileUnit] or [TagSubprogram], have PC
+	// ranges; for others, this will return nil with no error.
+	mut fn Ranges(e *Entry) ([][2]u64, error) {
+		var ret [][2]u64
+
+		low, lowOK := e.Val(AttrLowpc).(u64)
+
+		var high u64
+		var highOK bool
+		highField := e.AttrField(AttrHighpc)
+		if highField != nil {
+			switch highField.Class {
+			case ClassAddress:
+				high, highOK = highField.Val.(u64)
+			case ClassConstant:
+				off, ok := highField.Val.(i64)
+				if ok {
+					high = low + u64(off)
+					highOK = true
+				}
+			}
+		}
+
+		if lowOK && highOK {
+			ret = append(ret, [2]u64{low, high})
+		}
+
+		var u *unit
+		if uidx := self.offsetToUnit(e.Offset); uidx >= 0 && uidx < len(self.unit) {
+			u = &self.unit[uidx]
+		}
+
+		if u != nil && u.vers >= 5 && self.rngLists != nil {
+			// DWARF version 5 and later
+			field := e.AttrField(AttrRanges)
+			if field == nil {
+				return ret, nil
+			}
+			switch field.Class {
+			case ClassRangeListPtr:
+				ranges, rangesOK := field.Val.(i64)
+				if !rangesOK {
+					return ret, nil
+				}
+				cu, base, err := self.baseAddressForEntry(e)
+				if err != nil {
+					return nil, err
+				}
+				return self.dwarf5Ranges(u, cu, base, ranges, ret)
+
+			case ClassRngList:
+				rnglist, ok := field.Val.(u64)
+				if !ok {
+					return ret, nil
+				}
+				cu, base, err := self.baseAddressForEntry(e)
+				if err != nil {
+					return nil, err
+				}
+				return self.dwarf5Ranges(u, cu, base, i64(rnglist), ret)
+
+			default:
+				return ret, nil
+			}
+		}
+
+		// DWARF version 2 through 4
+		ranges, rangesOK := e.Val(AttrRanges).(i64)
+		if rangesOK && self.ranges != nil {
+			_, base, err := self.baseAddressForEntry(e)
+			if err != nil {
+				return nil, err
+			}
+			return self.dwarf2Ranges(u, base, ranges, ret)
+		}
+
+		return ret, nil
+	}
+
+	// baseAddressForEntry returns the initial base address to be used when
+	// looking up the range list of entry e.
+	// DWARF specifies that this should be the lowpc attribute of the enclosing
+	// compilation unit, however comments in gdb/dwarf2read.c say that some
+	// versions of GCC use the entrypc attribute, so we check that too.
+	mut fn baseAddressForEntry(e *Entry) (*Entry, u64, error) {
+		var cu *Entry
+		if e.Tag == TagCompileUnit {
+			cu = e
+		} else {
+			i := self.offsetToUnit(e.Offset)
+			if i == -1 {
+				return nil, 0, errors.New("no unit for entry")
+			}
+			u := &self.unit[i]
+			b := makeBuf(self, u, "info", u.off, u.data)
+			cu = b.entry(nil, u)
+			if b.err != nil {
+				return nil, 0, b.err
+			}
+		}
+
+		if cuEntry, cuEntryOK := cu.Val(AttrEntrypc).(u64); cuEntryOK {
+			return cu, cuEntry, nil
+		} else if cuLow, cuLowOK := cu.Val(AttrLowpc).(u64); cuLowOK {
+			return cu, cuLow, nil
+		}
+
+		return cu, 0, nil
+	}
+
+	mut fn dwarf2Ranges(u *unit, base u64, ranges i64, ret [][2]u64) ([][2]u64, error) {
+		if ranges < 0 || ranges > i64(len(self.ranges)) {
+			return nil, fmt.Errorf("invalid range offset %d (max %d)", ranges, len(self.ranges))
+		}
+		buf := makeBuf(self, u, "ranges", Offset(ranges), self.ranges[ranges:])
+		for len(buf.data) > 0 {
+			low := buf.addr()
+			high := buf.addr()
+
+			if low == 0 && high == 0 {
+				break
+			}
+
+			if low == ^u64(0)>>uint((8-u.addrsize())*8) {
+				base = high
+			} else {
+				ret = append(ret, [2]u64{base + low, base + high})
+			}
+		}
+
+		return ret, nil
+	}
+
+	// dwarf5Ranges interprets a debug_rnglists sequence, see DWARFv5 section
+	// 2.17.3 (page 53).
+	mut fn dwarf5Ranges(u *unit, cu *Entry, base u64, ranges i64, ret [][2]u64) ([][2]u64, error) {
+		if ranges < 0 || ranges > i64(len(self.rngLists)) {
+			return nil, fmt.Errorf("invalid rnglist offset %d (max %d)", ranges, len(self.ranges))
+		}
+		var addrBase i64
+		if cu != nil {
+			addrBase, _ = cu.Val(AttrAddrBase).(i64)
+		}
+
+		buf := makeBuf(self, u, "rnglists", 0, self.rngLists)
+		buf.skip(int(ranges))
+		for {
+			opcode := buf.uint8()
+			switch opcode {
+			case rleEndOfList:
+				if buf.err != nil {
+					return nil, buf.err
+				}
+				return ret, nil
+
+			case rleBaseAddressx:
+				baseIdx := buf.uint()
+				var err error
+				base, err = self.debugAddr(u, u64(addrBase), baseIdx)
+				if err != nil {
+					return nil, err
+				}
+
+			case rleStartxEndx:
+				startIdx := buf.uint()
+				endIdx := buf.uint()
+
+				start, err := self.debugAddr(u, u64(addrBase), startIdx)
+				if err != nil {
+					return nil, err
+				}
+				end, err := self.debugAddr(u, u64(addrBase), endIdx)
+				if err != nil {
+					return nil, err
+				}
+				ret = append(ret, [2]u64{start, end})
+
+			case rleStartxLength:
+				startIdx := buf.uint()
+				len := buf.uint()
+				start, err := self.debugAddr(u, u64(addrBase), startIdx)
+				if err != nil {
+					return nil, err
+				}
+				ret = append(ret, [2]u64{start, start + len})
+
+			case rleOffsetPair:
+				off1 := buf.uint()
+				off2 := buf.uint()
+				ret = append(ret, [2]u64{base + off1, base + off2})
+
+			case rleBaseAddress:
+				base = buf.addr()
+
+			case rleStartEnd:
+				start := buf.addr()
+				end := buf.addr()
+				ret = append(ret, [2]u64{start, end})
+
+			case rleStartLength:
+				start := buf.addr()
+				len := buf.uint()
+				ret = append(ret, [2]u64{start, start + len})
+			}
+		}
+	}
+
+	// debugAddr returns the address at idx in debug_addr
+	mut fn debugAddr(format dataFormat, addrBase, idx u64) (u64, error) {
+		off := idx*u64(format.addrsize()) + addrBase
+
+		if u64(int(off)) != off {
+			return 0, errors.New("offset out of range")
+		}
+
+		b := makeBuf(self, format, "addr", 0, self.addr)
+		b.skip(int(off))
+		val := b.addr()
+		if b.err != nil {
+			return 0, b.err
+		}
+		return val, nil
+	}
+}
+
+// attrIsExprloc indicates attributes that allow exprloc values that
+// are encoded as block values in DWARF 2 and 3. See DWARF 4, Figure
+// 20.
+var attrIsExprloc = map<Attr, bool>{
+	AttrLocation:      true,
+	AttrByteSize:      true,
+	AttrBitOffset:     true,
+	AttrBitSize:       true,
+	AttrStringLength:  true,
+	AttrLowerBound:    true,
+	AttrReturnAddr:    true,
+	AttrStrideSize:    true,
+	AttrUpperBound:    true,
+	AttrCount:         true,
+	AttrDataMemberLoc: true,
+	AttrFrameBase:     true,
+	AttrSegment:       true,
+	AttrStaticLink:    true,
+	AttrUseLocation:   true,
+	AttrVtableElemLoc: true,
+	AttrAllocated:     true,
+	AttrAssociated:    true,
+	AttrDataLocation:  true,
+	AttrStride:        true,
+}
+
+// attrPtrClass indicates the *ptr class of attributes that have
+// encoding formSecOffset in DWARF 4 or formData* in DWARF 2 and 3.
+var attrPtrClass = map<Attr, Class>{
+	AttrLocation:      ClassLocListPtr,
+	AttrStmtList:      ClassLinePtr,
+	AttrStringLength:  ClassLocListPtr,
+	AttrReturnAddr:    ClassLocListPtr,
+	AttrStartScope:    ClassRangeListPtr,
+	AttrDataMemberLoc: ClassLocListPtr,
+	AttrFrameBase:     ClassLocListPtr,
+	AttrMacroInfo:     ClassMacPtr,
+	AttrSegment:       ClassLocListPtr,
+	AttrStaticLink:    ClassLocListPtr,
+	AttrUseLocation:   ClassLocListPtr,
+	AttrVtableElemLoc: ClassLocListPtr,
+	AttrRanges:        ClassRangeListPtr,
+	// The following are new in DWARF 5.
+	AttrStrOffsetsBase: ClassStrOffsetsPtr,
+	AttrAddrBase:       ClassAddrPtr,
+	AttrRnglistsBase:   ClassRngListsPtr,
+	AttrLoclistsBase:   ClassLocListPtr,
+}
+
+// formToClass returns the DWARF 4 Class for the given form. If the
+// DWARF version is less then 4, it will disambiguate some forms
+// depending on the attribute.
+fn formToClass(form format, attr Attr, vers int, b *buf) Class {
+	switch form {
+	default:
+		b.error("cannot determine class of unknown attribute form")
+		return 0
+
+	case formIndirect:
+		return ClassUnknown
+
+	case formAddr, formAddrx, formAddrx1, formAddrx2, formAddrx3, formAddrx4:
+		return ClassAddress
+
+	case formDwarfBlock1, formDwarfBlock2, formDwarfBlock4, formDwarfBlock:
+		// In DWARF 2 and 3, ClassExprLoc was encoded as a
+		// block. DWARF 4 distinguishes ClassBlock and
+		// ClassExprLoc, but there are no attributes that can
+		// be both, so we also promote ClassBlock values in
+		// DWARF 4 that should be ClassExprLoc in case
+		// producers get this wrong.
+		if attrIsExprloc[attr] {
+			return ClassExprLoc
+		}
+		return ClassBlock
+
+	case formData1, formData2, formData4, formData8, formSdata, formUdata, formData16, formImplicitConst:
+		// In DWARF 2 and 3, ClassPtr was encoded as a
+		// constant. Unlike ClassExprLoc/ClassBlock, some
+		// DWARF 4 attributes need to distinguish Class*Ptr
+		// from ClassConstant, so we only do this promotion
+		// for versions 2 and 3.
+		if class, ok := attrPtrClass[attr]; vers < 4 && ok {
+			return class
+		}
+		return ClassConstant
+
+	case formFlag, formFlagPresent:
+		return ClassFlag
+
+	case formRefAddr, formRef1, formRef2, formRef4, formRef8, formRefUdata, formRefSup4, formRefSup8:
+		return ClassReference
+
+	case formRefSig8:
+		return ClassReferenceSig
+
+	case formString, formStrp, formStrx, formStrpSup, formLineStrp, formStrx1, formStrx2, formStrx3, formStrx4:
+		return ClassString
+
+	case formSecOffset:
+		// DWARF 4 defines four *ptr classes, but doesn't
+		// distinguish them in the encoding. Disambiguate
+		// these classes using the attribute.
+		if class, ok := attrPtrClass[attr]; ok {
+			return class
+		}
+		return ClassUnknown
+
+	case formExprloc:
+		return ClassExprLoc
+
+	case formGnuRefAlt:
+		return ClassReferenceAlt
+
+	case formGnuStrpAlt:
+		return ClassStringAlt
+
+	case formLoclistx:
+		return ClassLocList
+
+	case formRnglistx:
+		return ClassRngList
+	}
+}
+
+// An Entry is a sequence of attribute/value pairs.
+struct Entry {
+	pub Offset   Offset // offset of Entry in DWARF info
+	pub Tag      Tag    // tag (kind of Entry)
+	pub Children bool   // whether Entry is followed by children
+	pub Field    []Field
+
+	// Val returns the value associated with attribute [Attr] in [Entry],
+	// or nil if there is no such attribute.
+	//
+	// A common idiom is to merge the check for nil return with
+	// the check that the value has the expected dynamic type, as in:
+	//
+	//	v, ok := e.Val(AttrSibling).(int64)
+	mut fn Val(a Attr) any {
+		if f := self.AttrField(a); f != nil {
+			return f.Val
+		}
+		return nil
+	}
+
+	// AttrField returns the [Field] associated with attribute [Attr] in
+	// [Entry], or nil if there is no such attribute.
+	mut fn AttrField(a Attr) *Field {
+		for i, f := range self.Field {
+			if f.Attr == a {
+				return &self.Field[i]
+			}
+		}
+		return nil
+	}
+}
+
+// A Field is a single attribute/value pair in an [Entry].
+//
+// A value can be one of several "attribute classes" defined by DWARF.
+// The Go types corresponding to each class are:
+//
+//	DWARF class       Go type        Class
+//	-----------       -------        -----
+//	address           uint64         ClassAddress
+//	block             []byte         ClassBlock
+//	constant          int64          ClassConstant
+//	flag              bool           ClassFlag
+//	reference
+//	  to info         dwarf.Offset   ClassReference
+//	  to type unit    uint64         ClassReferenceSig
+//	string            string         ClassString
+//	exprloc           []byte         ClassExprLoc
+//	lineptr           int64          ClassLinePtr
+//	loclistptr        int64          ClassLocListPtr
+//	macptr            int64          ClassMacPtr
+//	rangelistptr      int64          ClassRangeListPtr
+//
+// For unrecognized or vendor-defined attributes, [Class] may be
+// [ClassUnknown].
+struct Field {
+	pub Attr  Attr
+	pub Val   any
+	pub Class Class
+}
+
+// A Class is the DWARF 4 class of an attribute value.
+//
+// In general, a given attribute's value may take on one of several
+// possible classes defined by DWARF, each of which leads to a
+// slightly different interpretation of the attribute.
+//
+// DWARF version 4 distinguishes attribute value classes more finely
+// than previous versions of DWARF. The reader will disambiguate
+// coarser classes from earlier versions of DWARF into the appropriate
+// DWARF 4 class. For example, DWARF 2 uses "constant" for constants
+// as well as all types of section offsets, but the reader will
+// canonicalize attributes in DWARF 2 files that refer to section
+// offsets to one of the Class*Ptr classes, even though these classes
+// were only defined in DWARF 3.
+type Class int {
+	//go:generate stringer -type=Class
+
+	fn GoString() string {
+		return "dwarf." + self.String()
+	}
+}
+
+const (
+	// ClassUnknown represents values of unknown DWARF class.
+	ClassUnknown Class = iota
+
+	// ClassAddress represents values of type uint64 that are
+	// addresses on the target machine.
+	ClassAddress
+
+	// ClassBlock represents values of type []byte whose
+	// interpretation depends on the attribute.
+	ClassBlock
+
+	// ClassConstant represents values of type int64 that are
+	// constants. The interpretation of this constant depends on
+	// the attribute.
+	ClassConstant
+
+	// ClassExprLoc represents values of type []byte that contain
+	// an encoded DWARF expression or location description.
+	ClassExprLoc
+
+	// ClassFlag represents values of type bool.
+	ClassFlag
+
+	// ClassLinePtr represents values that are an int64 offset
+	// into the "line" section.
+	ClassLinePtr
+
+	// ClassLocListPtr represents values that are an int64 offset
+	// into the "loclist" section.
+	ClassLocListPtr
+
+	// ClassMacPtr represents values that are an int64 offset into
+	// the "mac" section.
+	ClassMacPtr
+
+	// ClassRangeListPtr represents values that are an int64 offset into
+	// the "rangelist" section.
+	ClassRangeListPtr
+
+	// ClassReference represents values that are an Offset offset
+	// of an Entry in the info section (for use with Reader.Seek).
+	// The DWARF specification combines ClassReference and
+	// ClassReferenceSig into class "reference".
+	ClassReference
+
+	// ClassReferenceSig represents values that are a uint64 type
+	// signature referencing a type Entry.
+	ClassReferenceSig
+
+	// ClassString represents values that are strings. If the
+	// compilation unit specifies the AttrUseUTF8 flag (strongly
+	// recommended), the string value will be encoded in UTF-8.
+	// Otherwise, the encoding is unspecified.
+	ClassString
+
+	// ClassReferenceAlt represents values of type int64 that are
+	// an offset into the DWARF "info" section of an alternate
+	// object file.
+	ClassReferenceAlt
+
+	// ClassStringAlt represents values of type int64 that are an
+	// offset into the DWARF string section of an alternate object
+	// file.
+	ClassStringAlt
+
+	// ClassAddrPtr represents values that are an int64 offset
+	// into the "addr" section.
+	ClassAddrPtr
+
+	// ClassLocList represents values that are an int64 offset
+	// into the "loclists" section.
+	ClassLocList
+
+	// ClassRngList represents values that are a uint64 offset
+	// from the base of the "rnglists" section.
+	ClassRngList
+
+	// ClassRngListsPtr represents values that are an int64 offset
+	// into the "rnglists" section. These are used as the base for
+	// ClassRngList values.
+	ClassRngListsPtr
+
+	// ClassStrOffsetsPtr represents values that are an int64
+	// offset into the "str_offsets" section.
+	ClassStrOffsetsPtr
+)
+
+// An Offset represents the location of an [Entry] within the DWARF info.
+// (See [Reader.Seek].)
+type Offset u32
+
+extend buf {
+	// Entry reads a single entry from buf, decoding
+	// according to the given abbreviation table.
+	mut fn entry(cu *Entry, u *unit) *Entry {
+		atab, ubase, vers := u.atable, u.base, u.vers
+		off := self.off
+		id := u32(self.uint())
+		if id == 0 {
+			return &Entry{}
+		}
+		a, ok := atab[id]
+		if !ok {
+			self.error("unknown abbreviation table index")
+			return nil
+		}
+		e := &Entry{
+			Offset:   off,
+			Tag:      a.tag,
+			Children: a.children,
+			Field:    make([]Field, len(a.field)),
+		}
+
+		resolveStrx := fn(strBase, off u64) string {
+			off += strBase
+			if u64(int(off)) != off {
+				self.error("DW_FORM_strx offset out of range")
+			}
+
+			b1 := makeBuf(self.dwarf, self.format, "str_offsets", 0, self.dwarf.strOffsets)
+			b1.skip(int(off))
+			is64, _ := self.format.dwarf64()
+			if is64 {
+				off = b1.uint64()
+			} else {
+				off = u64(b1.uint32())
+			}
+			if b1.err != nil {
+				self.err = b1.err
+				return ""
+			}
+			if u64(int(off)) != off {
+				self.error("DW_FORM_strx indirect offset out of range")
+			}
+			b1 = makeBuf(self.dwarf, self.format, "str", 0, self.dwarf.str)
+			b1.skip(int(off))
+			val := b1.string()
+			if b1.err != nil {
+				self.err = b1.err
+			}
+			return val
+		}
+
+		resolveRnglistx := fn(rnglistsBase, off u64) u64 {
+			is64, _ := self.format.dwarf64()
+			if is64 {
+				off *= 8
+			} else {
+				off *= 4
+			}
+			off += rnglistsBase
+			if u64(int(off)) != off {
+				self.error("DW_FORM_rnglistx offset out of range")
+			}
+
+			b1 := makeBuf(self.dwarf, self.format, "rnglists", 0, self.dwarf.rngLists)
+			b1.skip(int(off))
+			if is64 {
+				off = b1.uint64()
+			} else {
+				off = u64(b1.uint32())
+			}
+			if b1.err != nil {
+				self.err = b1.err
+				return 0
+			}
+			if u64(int(off)) != off {
+				self.error("DW_FORM_rnglistx indirect offset out of range")
+			}
+			return rnglistsBase + off
+		}
+
+		for i := range e.Field {
+			e.Field[i].Attr = a.field[i].attr
+			e.Field[i].Class = a.field[i].class
+			fmt := a.field[i].fmt
+			if fmt == formIndirect {
+				fmt = format(self.uint())
+				e.Field[i].Class = formToClass(fmt, a.field[i].attr, vers, self)
+			}
+			var val any
+			switch fmt {
+			default:
+				self.error("unknown entry attr format 0x" + strconv.FormatInt(i64(fmt), 16))
+
+			// address
+			case formAddr:
+				val = self.addr()
+			case formAddrx, formAddrx1, formAddrx2, formAddrx3, formAddrx4:
+				var off u64
+				switch fmt {
+				case formAddrx:
+					off = self.uint()
+				case formAddrx1:
+					off = u64(self.uint8())
+				case formAddrx2:
+					off = u64(self.uint16())
+				case formAddrx3:
+					off = u64(self.uint24())
+				case formAddrx4:
+					off = u64(self.uint32())
+				}
+				if self.dwarf.addr == nil {
+					self.error("DW_FORM_addrx with no .debug_addr section")
+				}
+				if self.err != nil {
+					return nil
+				}
+
+				addrBase := i64(u.addrBase())
+				var err error
+				val, err = self.dwarf.debugAddr(self.format, u64(addrBase), off)
+				if err != nil {
+					if self.err == nil {
+						self.err = err
+					}
+					return nil
+				}
+
+			// block
+			case formDwarfBlock1:
+				val = self.bytes(int(self.uint8()))
+			case formDwarfBlock2:
+				val = self.bytes(int(self.uint16()))
+			case formDwarfBlock4:
+				val = self.bytes(int(self.uint32()))
+			case formDwarfBlock:
+				val = self.bytes(int(self.uint()))
+
+			// constant
+			case formData1:
+				val = i64(self.uint8())
+			case formData2:
+				val = i64(self.uint16())
+			case formData4:
+				val = i64(self.uint32())
+			case formData8:
+				val = i64(self.uint64())
+			case formData16:
+				val = self.bytes(16)
+			case formSdata:
+				val = self.int()
+			case formUdata:
+				val = i64(self.uint())
+			case formImplicitConst:
+				val = a.field[i].val
+
+			// flag
+			case formFlag:
+				val = self.uint8() == 1
+			// New in DWARF 4.
+			case formFlagPresent:
+				// The attribute is implicitly indicated as present, and no value is
+				// encoded in the debugging information entry itself.
+				val = true
+
+			// reference to other entry
+			case formRefAddr:
+				vers := self.format.version()
+				if vers == 0 {
+					self.error("unknown version for DW_FORM_ref_addr")
+				} else if vers == 2 {
+					val = Offset(self.addr())
+				} else {
+					is64, known := self.format.dwarf64()
+					if !known {
+						self.error("unknown size for DW_FORM_ref_addr")
+					} else if is64 {
+						val = Offset(self.uint64())
+					} else {
+						val = Offset(self.uint32())
+					}
+				}
+			case formRef1:
+				val = Offset(self.uint8()) + ubase
+			case formRef2:
+				val = Offset(self.uint16()) + ubase
+			case formRef4:
+				val = Offset(self.uint32()) + ubase
+			case formRef8:
+				val = Offset(self.uint64()) + ubase
+			case formRefUdata:
+				val = Offset(self.uint()) + ubase
+
+			// string
+			case formString:
+				val = self.string()
+			case formStrp, formLineStrp:
+				var off u64 // offset into .debug_str
+				is64, known := self.format.dwarf64()
+				if !known {
+					self.error("unknown size for DW_FORM_strp/line_strp")
+				} else if is64 {
+					off = self.uint64()
+				} else {
+					off = u64(self.uint32())
+				}
+				if u64(int(off)) != off {
+					self.error("DW_FORM_strp/line_strp offset out of range")
+				}
+				if self.err != nil {
+					return nil
+				}
+				var b1 buf
+				if fmt == formStrp {
+					b1 = makeBuf(self.dwarf, self.format, "str", 0, self.dwarf.str)
+				} else {
+					if len(self.dwarf.lineStr) == 0 {
+						self.error("DW_FORM_line_strp with no .debug_line_str section")
+						return nil
+					}
+					b1 = makeBuf(self.dwarf, self.format, "line_str", 0, self.dwarf.lineStr)
+				}
+				b1.skip(int(off))
+				val = b1.string()
+				if b1.err != nil {
+					self.err = b1.err
+					return nil
+				}
+			case formStrx, formStrx1, formStrx2, formStrx3, formStrx4:
+				var off u64
+				switch fmt {
+				case formStrx:
+					off = self.uint()
+				case formStrx1:
+					off = u64(self.uint8())
+				case formStrx2:
+					off = u64(self.uint16())
+				case formStrx3:
+					off = u64(self.uint24())
+				case formStrx4:
+					off = u64(self.uint32())
+				}
+				if len(self.dwarf.strOffsets) == 0 {
+					self.error("DW_FORM_strx with no .debug_str_offsets section")
+				}
+				is64, known := self.format.dwarf64()
+				if !known {
+					self.error("unknown offset size for DW_FORM_strx")
+				}
+				if self.err != nil {
+					return nil
+				}
+				if is64 {
+					off *= 8
+				} else {
+					off *= 4
+				}
+
+				strBase := i64(u.strOffsetsBase())
+				val = resolveStrx(u64(strBase), off)
+
+			case formStrpSup:
+				is64, known := self.format.dwarf64()
+				if !known {
+					self.error("unknown size for DW_FORM_strp_sup")
+				} else if is64 {
+					val = self.uint64()
+				} else {
+					val = self.uint32()
+				}
+
+			// lineptr, loclistptr, macptr, rangelistptr
+			// New in DWARF 4, but clang can generate them with -gdwarf-2.
+			// Section reference, replacing use of formData4 and formData8.
+			case formSecOffset, formGnuRefAlt, formGnuStrpAlt:
+				is64, known := self.format.dwarf64()
+				if !known {
+					self.error("unknown size for form 0x" + strconv.FormatInt(i64(fmt), 16))
+				} else if is64 {
+					val = i64(self.uint64())
+				} else {
+					val = i64(self.uint32())
+				}
+
+			// exprloc
+			// New in DWARF 4.
+			case formExprloc:
+				val = self.bytes(int(self.uint()))
+
+			// reference
+			// New in DWARF 4.
+			case formRefSig8:
+				// 64-bit type signature.
+				val = self.uint64()
+			case formRefSup4:
+				val = self.uint32()
+			case formRefSup8:
+				val = self.uint64()
+
+			// loclist
+			case formLoclistx:
+				val = self.uint()
+
+			// rnglist
+			case formRnglistx:
+				off := self.uint()
+
+				rnglistsBase := i64(u.rngListsBase())
+				val = resolveRnglistx(u64(rnglistsBase), off)
+			}
+
+			e.Field[i].Val = val
+		}
+		if self.err != nil {
+			return nil
+		}
+		return e
+	}
+}
+
+// A Reader allows reading [Entry] structures from a DWARF “info” section.
+// The [Entry] structures are arranged in a tree. The [Reader.Next] function
+// return successive entries from a pre-order traversal of the tree.
+// If an entry has children, its Children field will be true, and the children
+// follow, terminated by an [Entry] with [Tag] 0.
+struct Reader {
+	b            buf
+	d            *Data
+	err          error
+	unit         int
+	lastUnit     bool   // set if last entry returned by Next is TagCompileUnit/TagPartialUnit
+	lastChildren bool   // .Children of last entry returned by Next
+	lastSibling  Offset // .Val(AttrSibling) of last entry returned by Next
+	cu           *Entry // current compilation unit
+
+	// AddressSize returns the size in bytes of addresses in the current compilation
+	// unit.
+	mut fn AddressSize() int {
+		return self.d.unit[self.unit].asize
+	}
+
+	// ByteOrder returns the byte order in the current compilation unit.
+	mut fn ByteOrder() binary.ByteOrder {
+		return self.b.order
+	}
+
+	// Seek positions the [Reader] at offset off in the encoded entry stream.
+	// Offset 0 can be used to denote the first entry.
+	mut fn Seek(off Offset) {
+		d := self.d
+		self.err = nil
+		self.lastChildren = false
+		if off == 0 {
+			if len(d.unit) == 0 {
+				return
+			}
+			u := &d.unit[0]
+			self.unit = 0
+			self.b = makeBuf(self.d, u, "info", u.off, u.data)
+			self.collectDwarf5BaseOffsets(u)
+			self.cu = nil
+			return
+		}
+
+		i := d.offsetToUnit(off)
+		if i == -1 {
+			self.err = errors.New("offset out of range")
+			return
+		}
+		if i != self.unit {
+			self.cu = nil
+		}
+		u := &d.unit[i]
+		self.unit = i
+		self.b = makeBuf(self.d, u, "info", off, u.data[off-u.off:])
+		self.collectDwarf5BaseOffsets(u)
+	}
+
+	// maybeNextUnit advances to the next unit if this one is finished.
+	mut fn maybeNextUnit() {
+		for len(self.b.data) == 0 && self.unit+1 < len(self.d.unit) {
+			self.nextUnit()
+		}
+	}
+
+	// nextUnit advances to the next unit.
+	mut fn nextUnit() {
+		self.unit++
+		u := &self.d.unit[self.unit]
+		self.b = makeBuf(self.d, u, "info", u.off, u.data)
+		self.cu = nil
+		self.collectDwarf5BaseOffsets(u)
+	}
+
+	mut fn collectDwarf5BaseOffsets(u *unit) {
+		if u.vers < 5 || u.unit5 != nil {
+			return
+		}
+		u.unit5 = new(unit5)
+		if err := self.d.collectDwarf5BaseOffsets(u); err != nil {
+			self.err = err
+		}
+	}
+
+	// Next reads the next entry from the encoded entry stream.
+	// It returns nil, nil when it reaches the end of the section.
+	// It returns an error if the current offset is invalid or the data at the
+	// offset cannot be decoded as a valid [Entry].
+	mut fn Next() (*Entry, error) {
+		if self.err != nil {
+			return nil, self.err
+		}
+		self.maybeNextUnit()
+		if len(self.b.data) == 0 {
+			return nil, nil
+		}
+		u := &self.d.unit[self.unit]
+		e := self.b.entry(self.cu, u)
+		if self.b.err != nil {
+			self.err = self.b.err
+			return nil, self.err
+		}
+		self.lastUnit = false
+		if e != nil {
+			self.lastChildren = e.Children
+			if self.lastChildren {
+				self.lastSibling, _ = e.Val(AttrSibling).(Offset)
+			}
+			if e.Tag == TagCompileUnit || e.Tag == TagPartialUnit {
+				self.lastUnit = true
+				self.cu = e
+			}
+		} else {
+			self.lastChildren = false
+		}
+		return e, nil
+	}
+
+	// SkipChildren skips over the child entries associated with
+	// the last [Entry] returned by [Reader.Next]. If that [Entry] did not have
+	// children or [Reader.Next] has not been called, SkipChildren is a no-op.
+	mut fn SkipChildren() {
+		if self.err != nil || !self.lastChildren {
+			return
+		}
+
+		// If the last entry had a sibling attribute,
+		// that attribute gives the offset of the next
+		// sibling, so we can avoid decoding the
+		// child subtrees.
+		if self.lastSibling >= self.b.off {
+			self.Seek(self.lastSibling)
+			return
+		}
+
+		if self.lastUnit && self.unit+1 < len(self.d.unit) {
+			self.nextUnit()
+			return
+		}
+
+		for {
+			e, err := self.Next()
+			if err != nil || e == nil || e.Tag == 0 {
+				break
+			}
+			if e.Children {
+				self.SkipChildren()
+			}
+		}
+	}
+
+	// clone returns a copy of the reader. This is used by the typeReader
+	// interface.
+	mut fn clone_() typeReader {
+		return self.d.Reader()
+	}
+
+	// offset returns the current buffer offset. This is used by the
+	// typeReader interface.
+	mut fn offset() Offset {
+		return self.b.off
+	}
+
+	// SeekPC returns the [Entry] for the compilation unit that includes pc,
+	// and positions the reader to read the children of that unit.  If pc
+	// is not covered by any unit, SeekPC returns [ErrUnknownPC] and the
+	// position of the reader is undefined.
+	//
+	// Because compilation units can describe multiple regions of the
+	// executable, in the worst case SeekPC must search through all the
+	// ranges in all the compilation units. Each call to SeekPC starts the
+	// search at the compilation unit of the last call, so in general
+	// looking up a series of PCs will be faster if they are sorted. If
+	// the caller wishes to do repeated fast PC lookups, it should build
+	// an appropriate index using the Ranges method.
+	mut fn SeekPC(pc u64) (*Entry, error) {
+		unit := self.unit
+		for i := 0; i < len(self.d.unit); i++ {
+			if unit >= len(self.d.unit) {
+				unit = 0
+			}
+			self.err = nil
+			self.lastChildren = false
+			self.unit = unit
+			self.cu = nil
+			u := &self.d.unit[unit]
+			self.b = makeBuf(self.d, u, "info", u.off, u.data)
+			self.collectDwarf5BaseOffsets(u)
+			e, err := self.Next()
+			if err != nil {
+				return nil, err
+			}
+			if e == nil || e.Tag == 0 {
+				return nil, ErrUnknownPC
+			}
+			ranges, err := self.d.Ranges(e)
+			if err != nil {
+				return nil, err
+			}
+			for _, pcs := range ranges {
+				if pcs[0] <= pc && pc < pcs[1] {
+					return e, nil
+				}
+			}
+			unit++
+		}
+		return nil, ErrUnknownPC
+	}
+}
+

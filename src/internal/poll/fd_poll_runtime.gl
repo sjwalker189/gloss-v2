@@ -1,0 +1,182 @@
+// Copyright 2013 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build unix || windows || wasip1
+
+package poll
+
+import (
+	"errors"
+	"sync"
+	"syscall"
+	"time"
+	"unsafe" as _ // for go:linkname
+)
+
+// runtimeNano returns the current value of the runtime clock in nanoseconds.
+//
+//go:linkname runtimeNano runtime.nanotime
+fn runtimeNano() i64
+
+fn runtime_pollServerInit()
+fn runtime_pollOpen(fd uintptr) (uintptr, int)
+fn runtime_pollClose(ctx uintptr)
+fn runtime_pollWait(ctx uintptr, mode int) int
+fn runtime_pollWaitCanceled(ctx uintptr, mode int)
+fn runtime_pollReset(ctx uintptr, mode int) int
+fn runtime_pollSetDeadline(ctx uintptr, d i64, mode int)
+fn runtime_pollUnblock(ctx uintptr)
+fn runtime_isPollServerDescriptor(fd uintptr) bool
+
+struct pollDesc {
+	runtimeCtx uintptr
+
+	mut fn init(fd *FD) error {
+		serverInit.Do(runtime_pollServerInit)
+		ctx, errno := runtime_pollOpen(uintptr(fd.Sysfd))
+		if errno != 0 {
+			return errnoErr(syscall.Errno(errno))
+		}
+		self.runtimeCtx = ctx
+		return nil
+	}
+
+	mut fn close() {
+		if self.runtimeCtx == 0 {
+			return
+		}
+		runtime_pollClose(self.runtimeCtx)
+		self.runtimeCtx = 0
+	}
+
+	// Evict evicts fd from the pending list, unblocking any I/O running on fd.
+	mut fn evict() {
+		if self.runtimeCtx == 0 {
+			return
+		}
+		runtime_pollUnblock(self.runtimeCtx)
+	}
+
+	mut fn prepare(mode int, isFile bool) error {
+		if self.runtimeCtx == 0 {
+			return nil
+		}
+		res := runtime_pollReset(self.runtimeCtx, mode)
+		return convertErr(res, isFile)
+	}
+
+	mut fn prepareRead(isFile bool) error {
+		return self.prepare('r', isFile)
+	}
+
+	mut fn prepareWrite(isFile bool) error {
+		return self.prepare('w', isFile)
+	}
+
+	mut fn wait(mode int, isFile bool) error {
+		if self.runtimeCtx == 0 {
+			return errors.New("waiting for unsupported file type")
+		}
+		res := runtime_pollWait(self.runtimeCtx, mode)
+		return convertErr(res, isFile)
+	}
+
+	mut fn waitRead(isFile bool) error {
+		return self.wait('r', isFile)
+	}
+
+	mut fn waitWrite(isFile bool) error {
+		return self.wait('w', isFile)
+	}
+
+	mut fn waitCanceled(mode int) {
+		if self.runtimeCtx == 0 {
+			return
+		}
+		runtime_pollWaitCanceled(self.runtimeCtx, mode)
+	}
+
+	mut fn pollable() bool {
+		return self.runtimeCtx != 0
+	}
+}
+
+var serverInit sync.Once
+
+// Error values returned by runtime_pollReset and runtime_pollWait.
+// These must match the values in runtime/netpoll.go.
+const (
+	pollNoError        = 0
+	pollErrClosing     = 1
+	pollErrTimeout     = 2
+	pollErrNotPollable = 3
+)
+
+fn convertErr(res int, isFile bool) error {
+	switch res {
+	case pollNoError:
+		return nil
+	case pollErrClosing:
+		return errClosing(isFile)
+	case pollErrTimeout:
+		return ErrDeadlineExceeded
+	case pollErrNotPollable:
+		return ErrNotPollable
+	}
+	println("unreachable: ", res)
+	panic("unreachable")
+}
+
+extend FD {
+	// SetDeadline sets the read and write deadlines associated with fd.
+	mut fn SetDeadline(t time.Time) error {
+		return setDeadlineImpl(self, t, 'r'+'w')
+	}
+
+	// SetReadDeadline sets the read deadline associated with fd.
+	mut fn SetReadDeadline(t time.Time) error {
+		return setDeadlineImpl(self, t, 'r')
+	}
+
+	// SetWriteDeadline sets the write deadline associated with fd.
+	mut fn SetWriteDeadline(t time.Time) error {
+		return setDeadlineImpl(self, t, 'w')
+	}
+}
+
+fn setDeadlineImpl(fd *FD, t time.Time, mode int) error {
+	var d i64
+	if !t.IsZero() {
+		d = i64(time.Until(t))
+		if d == 0 {
+			d = -1 // don't confuse deadline right now with no deadline
+		}
+	}
+	if err := fd.incref(); err != nil {
+		return err
+	}
+	defer fd.decref()
+
+	if fd.pd.runtimeCtx == 0 {
+		return ErrNoDeadline
+	}
+	runtime_pollSetDeadline(fd.pd.runtimeCtx, d, mode)
+	return nil
+}
+
+// IsPollDescriptor reports whether fd is the descriptor being used by the poller.
+// This is only used for testing.
+//
+// IsPollDescriptor should be an internal detail,
+// but widely used packages access it using linkname.
+// Notable members of the hall of shame include:
+//   - github.com/opencontainers/runc
+//
+// Do not remove or change the type signature.
+// See go.dev/issue/67401.
+//
+//go:linkname IsPollDescriptor
+fn IsPollDescriptor(fd uintptr) bool {
+	return runtime_isPollServerDescriptor(fd)
+}

@@ -22,7 +22,7 @@ TEXT callCfunction<>(SB),	NOSPLIT|NOFRAME,$0
 
 
 // asmsyscall6 calls a library function with a function descriptor
-// stored in libcall_fn and store the results in libcall structure
+// stored in libcall_fn_ and store the results in libcall structure
 // Up to 6 arguments can be passed to this C function
 // Called by runtime.asmcgocall
 // It reserves a stack of 288 bytes for the C function. It must
@@ -41,7 +41,7 @@ GLOBL	runtime·asmsyscall6(SB), NOPTR, $24
 TEXT asmsyscall6<>(SB),NOSPLIT,$256
 	// Save libcall for later
 	MOVD	R3, 112(R1)
-	MOVD	libcall_fn(R3), R12
+	MOVD	libcall_fn_(R3), R12
 	MOVD	libcall_args(R3), R9
 	MOVD	0(R9), R3
 	MOVD	8(R9), R4
@@ -130,7 +130,7 @@ TEXT sigtramp<>(SB),NOSPLIT|NOFRAME|TOPFRAME,$0
 
 	// Save m->libcall. We need to do this because we
 	// might get interrupted by a signal in runtime·asmcgocall.
-	MOVD	(m_mOS+mOS_libcall+libcall_fn)(R6), R7
+	MOVD	(m_mOS+mOS_libcall+libcall_fn_)(R6), R7
 	MOVD	R7, 96(R1)
 	MOVD	(m_mOS+mOS_libcall+libcall_args)(R6), R7
 	MOVD	R7, 104(R1)
@@ -162,7 +162,7 @@ sigtramp:
 
 	// restore libcall
 	MOVD	96(R1), R7
-	MOVD	R7, (m_mOS+mOS_libcall+libcall_fn)(R6)
+	MOVD	R7, (m_mOS+mOS_libcall+libcall_fn_)(R6)
 	MOVD	104(R1), R7
 	MOVD	R7, (m_mOS+mOS_libcall+libcall_args)(R6)
 	MOVD	112(R1), R7

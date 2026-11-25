@@ -21,6 +21,7 @@ type parser struct {
 	errh  ErrorHandler
 	mode  Mode
 	gloss bool // parsing Gloss syntax (mode&GlossMode != 0)
+	glossBase bool // parsing a file of the base layer (mode&GlossBaseMode != 0)
 
 	// ahead holds tokens scanned beyond the current token (see peek).
 	// It is only used when parsing Gloss syntax.
@@ -59,6 +60,7 @@ func (p *parser) init(file *PosBase, r io.Reader, errh ErrorHandler, pragh Pragm
 	p.errh = errh
 	p.mode = mode
 	p.gloss = mode&GlossMode != 0
+	p.glossBase = mode&GlossBaseMode != 0
 	p.ahead = p.ahead[:0]
 	p.pragh = pragh
 	scanMode := directives
@@ -1605,7 +1607,7 @@ loop:
 			case _Lparen:
 				p.next()
 				if p.got(_Type) {
-					if p.gloss {
+					if p.gloss && !p.glossBase {
 						p.errorAt(pos, "Gloss writes a type switch as switch typeof(x), not x.(type)")
 					}
 					t := new(TypeSwitchGuard)

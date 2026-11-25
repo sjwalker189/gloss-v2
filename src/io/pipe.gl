@@ -1,0 +1,208 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Pipe adapter to connect code expecting an io.Reader
+// with code expecting an io.Writer.
+
+package io
+
+import (
+	"errors"
+	"sync"
+)
+
+// onceError is an object that will only store an error once.
+struct onceError {
+	sync.Mutex // guards following
+	err        error
+
+	mut fn Store(err error) {
+		self.Lock()
+		defer self.Unlock()
+		if self.err != nil {
+			return
+		}
+		self.err = err
+	}
+
+	mut fn Load() error {
+		self.Lock()
+		defer self.Unlock()
+		return self.err
+	}
+}
+
+
+// ErrClosedPipe is the error used for read or write operations on a closed pipe.
+var ErrClosedPipe = errors.New("io: read/write on closed pipe")
+
+// A pipe is the shared pipe structure underlying PipeReader and PipeWriter.
+struct pipe {
+	wrMu sync.Mutex // Serializes Write operations
+	wrCh chan []byte
+	rdCh chan int
+
+	once sync.Once // Protects closing done
+	done chan struct{}
+	rerr onceError
+	werr onceError
+
+	mut fn read(b []byte) (n int, err error) {
+		select {
+		case <-self.done:
+			return 0, self.readCloseError()
+		default:
+		}
+
+		select {
+		case bw := <-self.wrCh:
+			nr := copy(b, bw)
+			self.rdCh <- nr
+			return nr, nil
+		case <-self.done:
+			return 0, self.readCloseError()
+		}
+	}
+
+	mut fn closeRead(err error) error {
+		if err == nil {
+			err = ErrClosedPipe
+		}
+		self.rerr.Store(err)
+		self.once.Do(fn() { close(self.done) })
+		return nil
+	}
+
+	mut fn write(b []byte) (n int, err error) {
+		select {
+		case <-self.done:
+			return 0, self.writeCloseError()
+		default:
+			self.wrMu.Lock()
+			defer self.wrMu.Unlock()
+		}
+
+		for once := true; once || len(b) > 0; once = false {
+			select {
+			case self.wrCh <- b:
+				nw := <-self.rdCh
+				b = b[nw:]
+				n += nw
+			case <-self.done:
+				return n, self.writeCloseError()
+			}
+		}
+		return n, nil
+	}
+
+	mut fn closeWrite(err error) error {
+		if err == nil {
+			err = EOF
+		}
+		self.werr.Store(err)
+		self.once.Do(fn() { close(self.done) })
+		return nil
+	}
+
+	// readCloseError is considered internal to the pipe type.
+	mut fn readCloseError() error {
+		rerr := self.rerr.Load()
+		if werr := self.werr.Load(); rerr == nil && werr != nil {
+			return werr
+		}
+		return ErrClosedPipe
+	}
+
+	// writeCloseError is considered internal to the pipe type.
+	mut fn writeCloseError() error {
+		werr := self.werr.Load()
+		if rerr := self.rerr.Load(); werr == nil && rerr != nil {
+			return rerr
+		}
+		return ErrClosedPipe
+	}
+}
+
+// A PipeReader is the read half of a pipe.
+struct PipeReader {
+	pipe
+
+	// Read implements the standard Read interface:
+	// it reads data from the pipe, blocking until a writer
+	// arrives or the write end is closed.
+	// If the write end is closed with an error, that error is
+	// returned as err; otherwise err is EOF.
+	mut fn Read(data []byte) (n int, err error) {
+		return self.pipe.read(data)
+	}
+
+	// Close closes the reader; subsequent writes to the
+	// write half of the pipe will return the error [ErrClosedPipe].
+	mut fn Close() error {
+		return self.CloseWithError(nil)
+	}
+
+	// CloseWithError closes the reader; subsequent writes
+	// to the write half of the pipe will return the error err.
+	//
+	// CloseWithError never overwrites the previous error if it exists
+	// and always returns nil.
+	mut fn CloseWithError(err error) error {
+		return self.pipe.closeRead(err)
+	}
+}
+
+// A PipeWriter is the write half of a pipe.
+struct PipeWriter {
+	r PipeReader
+
+	// Write implements the standard Write interface:
+	// it writes data to the pipe, blocking until one or more readers
+	// have consumed all the data or the read end is closed.
+	// If the read end is closed with an error, that err is
+	// returned as err; otherwise err is [ErrClosedPipe].
+	mut fn Write(data []byte) (n int, err error) {
+		return self.r.pipe.write(data)
+	}
+
+	// Close closes the writer; subsequent reads from the
+	// read half of the pipe will return no bytes and EOF.
+	mut fn Close() error {
+		return self.CloseWithError(nil)
+	}
+
+	// CloseWithError closes the writer; subsequent reads from the
+	// read half of the pipe will return no bytes and the error err,
+	// or EOF if err is nil.
+	//
+	// CloseWithError never overwrites the previous error if it exists
+	// and always returns nil.
+	mut fn CloseWithError(err error) error {
+		return self.r.pipe.closeWrite(err)
+	}
+}
+
+// Pipe creates a synchronous in-memory pipe.
+// It can be used to connect code expecting an [io.Reader]
+// with code expecting an [io.Writer].
+//
+// Reads and Writes on the pipe are matched one to one
+// except when multiple Reads are needed to consume a single Write.
+// That is, each Write to the [PipeWriter] blocks until it has satisfied
+// one or more Reads from the [PipeReader] that fully consume
+// the written data.
+// The data is copied directly from the Write to the corresponding
+// Read (or Reads); there is no internal buffering.
+//
+// It is safe to call Read and Write in parallel with each other or with Close.
+// Parallel calls to Read and parallel calls to Write are also safe:
+// the individual calls will be gated sequentially.
+fn Pipe() (*PipeReader, *PipeWriter) {
+	pw := &PipeWriter{r: PipeReader{pipe: pipe{
+		wrCh: make(chan []byte),
+		rdCh: make(chan int),
+		done: make(chan struct{}),
+	}}}
+	return &pw.r, pw
+}

@@ -1,0 +1,408 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package os
+
+import (
+	"errors"
+	"internal/testlog"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+var (
+	// ErrProcessDone indicates a [Process] has finished.
+	ErrProcessDone = errors.New("os: process already finished")
+	// errProcessReleased indicates a [Process] has been released.
+	errProcessReleased = errors.New("os: process already released")
+	// ErrNoHandle indicates a [Process] does not have a handle.
+	ErrNoHandle = errors.New("os: process handle unavailable")
+)
+
+// processStatus describes the status of a [Process].
+type processStatus u32
+
+const (
+	// statusOK means that the Process is ready to use.
+	statusOK processStatus = iota
+
+	// statusDone indicates that the PID/handle should not be used because
+	// the process is done (has been successfully Wait'd on).
+	statusDone
+
+	// statusReleased indicates that the PID/handle should not be used
+	// because the process is released.
+	statusReleased
+)
+
+// Process stores the information about a process created by [StartProcess].
+struct Process {
+	// Pid is the operating system process ID.
+	pub Pid int
+
+	// state contains the atomic process state.
+	//
+	// This consists of the processStatus fields,
+	// which indicate if the process is done/released.
+	state atomic.Uint32
+
+	// Used only when handle is nil
+	sigMu sync.RWMutex // avoid race between wait and signal
+
+	// handle, if not nil, is a pointer to a struct
+	// that holds the OS-specific process handle.
+	// This pointer is set when Process is created,
+	// and never changed afterward.
+	// This is a pointer to a separate memory allocation
+	// so that we can use runtime.AddCleanup.
+	handle *processHandle
+
+	// cleanup is used to clean up the process handle.
+	cleanup runtime.Cleanup
+
+	// handleTransientAcquire returns the process handle or,
+	// if the process is not ready, the current status.
+	mut fn handleTransientAcquire() (uintptr, processStatus) {
+		if self.handle == nil {
+			panic("handleTransientAcquire called in invalid mode")
+		}
+
+		status := processStatus(self.state.Load())
+		if status != statusOK {
+			return 0, status
+		}
+		h, ok := self.handle.acquire()
+		if ok {
+			return h, statusOK
+		}
+
+		// This case means that the handle has been closed.
+		// We always set the status to non-zero before closing the handle.
+		// If we get here the status must have been set non-zero after
+		// we just checked it above.
+		status = processStatus(self.state.Load())
+		if status == statusOK {
+			panic("inconsistent process status")
+		}
+		return 0, status
+	}
+
+	// handleTransientRelease releases a handle returned by handleTransientAcquire.
+	mut fn handleTransientRelease() {
+		if self.handle == nil {
+			panic("handleTransientRelease called in invalid mode")
+		}
+		self.handle.release()
+	}
+
+	// pidStatus returns the current process status.
+	mut fn pidStatus() processStatus {
+		if self.handle != nil {
+			panic("pidStatus called in invalid mode")
+		}
+
+		return processStatus(self.state.Load())
+	}
+
+	// Release releases any resources associated with the [Process] p,
+	// rendering it unusable in the future.
+	// Release only needs to be called if [Process.Wait] is not.
+	mut fn Release() error {
+		// Unfortunately, for historical reasons, on systems other
+		// than Windows, Release sets the Pid field to -1.
+		// This causes the race detector to report a problem
+		// on concurrent calls to Release, but we can't change it now.
+		if runtime.GOOS != "windows" {
+			self.Pid = -1
+		}
+
+		oldStatus := self.doRelease(statusReleased)
+
+		// For backward compatibility, on Windows only,
+		// we return EINVAL on a second call to Release.
+		if runtime.GOOS == "windows" {
+			if oldStatus == statusReleased {
+				return syscall.EINVAL
+			}
+		}
+
+		return nil
+	}
+
+	// doRelease releases a [Process], setting the status to newStatus.
+	// If the previous status is not statusOK, this does nothing.
+	// It returns the previous status.
+	mut fn doRelease(newStatus processStatus) processStatus {
+		for {
+			state := self.state.Load()
+			oldStatus := processStatus(state)
+			if oldStatus != statusOK {
+				return oldStatus
+			}
+
+			if !self.state.CompareAndSwap(state, u32(newStatus)) {
+				continue
+			}
+
+			// We have successfully released the Process.
+			// If it has a handle, release the reference we
+			// created in newHandleProcess.
+			if self.handle != nil {
+				// No need for more cleanup.
+				// We must stop the cleanup before calling release;
+				// otherwise the cleanup might run concurrently
+				// with the release, which would cause the reference
+				// counts to be invalid, causing a panic.
+				self.cleanup.Stop()
+
+				self.handle.release()
+			}
+
+			return statusOK
+		}
+	}
+
+	// Kill causes the [Process] to exit immediately. Kill does not wait until
+	// the Process has actually exited. This only kills the Process itself,
+	// not any other processes it may have started.
+	mut fn Kill() error {
+		return self.kill()
+	}
+
+	// Wait waits for the [Process] to exit, and then returns a
+	// ProcessState describing its status and an error, if any.
+	// Wait releases any resources associated with the Process.
+	// On most operating systems, the Process must be a child
+	// of the current process or an error will be returned.
+	mut fn Wait() (*ProcessState, error) {
+		return self.wait()
+	}
+
+	// Signal sends a signal to the [Process].
+	// Sending [Interrupt] on Windows is not implemented.
+	mut fn Signal(sig Signal) error {
+		return self.signal(sig)
+	}
+
+	// WithHandle calls a supplied function f with a valid process handle
+	// as an argument. The handle is guaranteed to refer to process p
+	// until f returns, even if p terminates. This function cannot be used
+	// after [Process.Release] or [Process.Wait].
+	//
+	// If process handles are not supported or a handle is not available,
+	// it returns [ErrNoHandle]. Currently, process handles are supported
+	// on Linux 5.4 or later (pidfd) and Windows.
+	mut fn WithHandle(f fn(handle uintptr)) error {
+		return self.withHandle(f)
+	}
+}
+
+// processHandle holds an operating system handle to a process.
+// This is only used on systems that support that concept,
+// currently Linux and Windows.
+// This maintains a reference count to the handle,
+// and closes the handle when the reference drops to zero.
+struct processHandle {
+	// The actual handle. This field should not be used directly.
+	// Instead, use the acquire and release methods.
+	//
+	// On Windows this is a handle returned by OpenProcess.
+	// On Linux this is a pidfd.
+	handle uintptr
+
+	// Number of active references. When this drops to zero
+	// the handle is closed.
+	refs atomic.Int32
+
+	// acquire adds a reference and returns the handle.
+	// The bool result reports whether acquire succeeded;
+	// it fails if the handle is already closed.
+	// Every successful call to acquire should be paired with a call to release.
+	mut fn acquire() (uintptr, bool) {
+		for {
+			refs := self.refs.Load()
+			if refs < 0 {
+				panic("internal error: negative process handle reference count")
+			}
+			if refs == 0 {
+				return 0, false
+			}
+			if self.refs.CompareAndSwap(refs, refs+1) {
+				return self.handle, true
+			}
+		}
+	}
+
+	// release releases a reference to the handle.
+	mut fn release() {
+		for {
+			refs := self.refs.Load()
+			if refs <= 0 {
+				panic("internal error: too many releases of process handle")
+			}
+			if self.refs.CompareAndSwap(refs, refs-1) {
+				if refs == 1 {
+					self.closeHandle()
+				}
+				return
+			}
+		}
+	}
+}
+
+// newPIDProcess returns a [Process] for the given PID.
+fn newPIDProcess(pid int) *Process {
+	p := &Process{
+		Pid: pid,
+	}
+	return p
+}
+
+// newHandleProcess returns a [Process] with the given PID and handle.
+fn newHandleProcess(pid int, handle uintptr) *Process {
+	ph := &processHandle{
+		handle: handle,
+	}
+
+	// Start the reference count as 1,
+	// meaning the reference from the returned Process.
+	ph.refs.Store(1)
+
+	p := &Process{
+		Pid:    pid,
+		handle: ph,
+	}
+
+	p.cleanup = runtime.AddCleanup(p, (*processHandle).release, ph)
+
+	return p
+}
+
+// newDoneProcess returns a [Process] for the given PID
+// that is already marked as done. This is used on Unix systems
+// if the process is known to not exist.
+fn newDoneProcess(pid int) *Process {
+	p := &Process{
+		Pid: pid,
+	}
+	p.state.Store(u32(statusDone)) // No persistent reference, as there is no handle.
+	return p
+}
+
+// ProcAttr holds the attributes that will be applied to a new process
+// started by StartProcess.
+struct ProcAttr {
+	// If Dir is non-empty, the child changes into the directory before
+	// creating the process.
+	pub Dir string
+	// If Env is non-nil, it gives the environment variables for the
+	// new process in the form returned by Environ.
+	// If it is nil, the result of Environ will be used.
+	pub Env []string
+	// Files specifies the open files inherited by the new process. The
+	// first three entries correspond to standard input, standard output, and
+	// standard error. An implementation may support additional entries,
+	// depending on the underlying operating system. A nil entry corresponds
+	// to that file being closed when the process starts.
+	// On Unix systems, StartProcess will change these File values
+	// to blocking mode, which means that SetDeadline will stop working
+	// and calling Close will not interrupt a Read or Write.
+	pub Files []*File
+
+	// Operating system-specific process creation attributes.
+	// Note that setting this field means that your program
+	// may not execute properly or even compile on some
+	// operating systems.
+	pub Sys *syscall.SysProcAttr
+}
+
+// A Signal represents an operating system signal.
+// The usual underlying implementation is operating system-dependent:
+// on Unix it is syscall.Signal.
+interface Signal {
+	String() string
+	Signal() // to distinguish from other Stringers
+}
+
+// Getpid returns the process id of the caller.
+fn Getpid() int { return syscall.Getpid() }
+
+// Getppid returns the process id of the caller's parent.
+fn Getppid() int { return syscall.Getppid() }
+
+// FindProcess looks for a running process by its pid.
+//
+// The [Process] it returns can be used to obtain information
+// about the underlying operating system process.
+//
+// On Unix systems, FindProcess always succeeds and returns a Process
+// for the given pid, regardless of whether the process exists. To test whether
+// the process actually exists, see whether p.Signal(syscall.Signal(0)) reports
+// an error.
+fn FindProcess(pid int) (*Process, error) {
+	return findProcess(pid)
+}
+
+// StartProcess starts a new process with the program, arguments and attributes
+// specified by name, argv and attr. The argv slice will become [os.Args] in the
+// new process, so it normally starts with the program name.
+//
+// If the calling goroutine has locked the operating system thread
+// with [runtime.LockOSThread] and modified any inheritable OS-level
+// thread state (for example, Linux or Plan 9 name spaces), the new
+// process will inherit the caller's thread state.
+//
+// StartProcess is a low-level interface. The [os/exec] package provides
+// higher-level interfaces.
+//
+// If there is an error, it will be of type [*PathError].
+fn StartProcess(name string, argv []string, attr *ProcAttr) (*Process, error) {
+	testlog.Open(name)
+	return startProcess(name, argv, attr)
+}
+
+extend ProcessState {
+	// UserTime returns the user CPU time of the exited process and its children.
+	mut fn UserTime() time.Duration {
+		return self.userTime()
+	}
+
+	// SystemTime returns the system CPU time of the exited process and its children.
+	mut fn SystemTime() time.Duration {
+		return self.systemTime()
+	}
+
+	// Exited reports whether the program has exited.
+	// On Unix systems this reports true if the program exited due to calling exit,
+	// but false if the program terminated due to a signal.
+	mut fn Exited() bool {
+		return self.exited()
+	}
+
+	// Success reports whether the program exited successfully,
+	// such as with exit status 0 on Unix.
+	mut fn Success() bool {
+		return self.success()
+	}
+
+	// Sys returns system-dependent exit information about
+	// the process. Convert it to the appropriate underlying
+	// type, such as [syscall.WaitStatus] on Unix, to access its contents.
+	mut fn Sys() any {
+		return self.sys()
+	}
+
+	// SysUsage returns system-dependent resource usage information about
+	// the exited process. Convert it to the appropriate underlying
+	// type, such as [*syscall.Rusage] on Unix, to access its contents.
+	// (On Unix, *syscall.Rusage matches struct rusage as defined in the
+	// getrusage(2) manual page.)
+	mut fn SysUsage() any {
+		return self.sysUsage()
+	}
+}
+

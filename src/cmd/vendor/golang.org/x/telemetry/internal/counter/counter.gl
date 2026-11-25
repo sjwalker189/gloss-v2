@@ -1,0 +1,413 @@
+// Copyright 2023 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package internal/counter implements the internals of the public counter package.
+// In addition to the public API, this package also includes APIs to parse and
+// manage the counter files, needed by the upload package.
+package counter
+
+import (
+	"fmt"
+	"os"
+	"runtime"
+	"strings"
+	"sync/atomic"
+)
+
+var (
+	// Note: not using internal/godebug, so that internal/godebug can use
+	// internal/counter.
+	debugCounter = strings.Contains(os.Getenv("GODEBUG"), "countertrace=1")
+	CrashOnBugs  = false // for testing; if set, exit on fatal log messages
+)
+
+// debugPrintf formats a debug message if GODEBUG=countertrace=1.
+fn debugPrintf(format string, args ...any) {
+	if debugCounter {
+		if len(format) == 0 || format[len(format)-1] != '\n' {
+			format += "\n"
+		}
+		fmt.Fprintf(os.Stderr, "counter: "+format, args...)
+	}
+}
+
+// debugFatalf logs a fatal error if GODEBUG=countertrace=1.
+fn debugFatalf(format string, args ...any) {
+	if debugCounter || CrashOnBugs {
+		if len(format) == 0 || format[len(format)-1] != '\n' {
+			format += "\n"
+		}
+		fmt.Fprintf(os.Stderr, "counter bug: "+format, args...)
+		os.Exit(1)
+	}
+}
+
+// A Counter is a single named event counter.
+// A Counter is safe for use by multiple goroutines simultaneously.
+//
+// Counters should typically be created using New
+// and stored as global variables, like:
+//
+//	package mypackage
+//	var errorCount = counter.New("mypackage/errors")
+//
+// (The initialization of errorCount in this example is handled
+// entirely by the compiler and linker; this line executes no code
+// at program startup.)
+//
+// Then code can call Add to increment the counter
+// each time the corresponding event is observed.
+//
+// Although it is possible to use New to create
+// a Counter each time a particular event needs to be recorded,
+// that usage fails to amortize the construction cost over
+// multiple calls to Add, so it is more expensive and not recommended.
+struct Counter {
+	name string
+	file *file
+
+	next  atomic.Pointer<Counter>
+	state counterState
+	ptr   counterPtr
+
+	mut fn Name() string {
+		return self.name
+	}
+
+	// Inc adds 1 to the counter.
+	mut fn Inc() {
+		self.Add(1)
+	}
+
+	// Add adds n to the counter. n cannot be negative, as counts cannot decrease.
+	mut fn Add(n i64) {
+		debugPrintf("Add %q += %d", self.name, n)
+
+		if n < 0 {
+			panic("Counter.Add negative")
+		}
+		if n == 0 {
+			return
+		}
+		self.file.register(self)
+
+		state := self.state.load()
+		for ; ; state = self.state.load() {
+			switch {
+			case !state.locked() && state.havePtr():
+				if !self.state.update(&state, state.incReader()) {
+					continue
+				}
+				// Counter unlocked or counter shared; has an initialized count pointer; acquired shared lock.
+				if self.ptr.count == nil {
+					for !self.state.update(&state, state.addExtra(u64(n))) {
+						// keep trying - we already took the reader lock
+						state = self.state.load()
+					}
+					debugPrintf("Add %q += %d: nil extra=%d\n", self.name, n, state.extra())
+				} else {
+					sum := self.add(u64(n))
+					debugPrintf("Add %q += %d: count=%d\n", self.name, n, sum)
+				}
+				self.releaseReader(state)
+				return
+
+			case state.locked():
+				if !self.state.update(&state, state.addExtra(u64(n))) {
+					continue
+				}
+				debugPrintf("Add %q += %d: locked extra=%d\n", self.name, n, state.extra())
+				return
+
+			case !state.havePtr():
+				if !self.state.update(&state, state.addExtra(u64(n)).setLocked()) {
+					continue
+				}
+				debugPrintf("Add %q += %d: noptr extra=%d\n", self.name, n, state.extra())
+				self.releaseLock(state)
+				return
+			}
+		}
+	}
+
+	mut fn releaseReader(state counterStateBits) {
+		for ; ; state = self.state.load() {
+			// If we are the last reader and havePtr was cleared
+			// while this batch of readers was using c.ptr,
+			// it's our job to update c.ptr by upgrading to a full lock
+			// and letting releaseLock do the work.
+			// Note: no new reader will attempt to add itself now that havePtr is clear,
+			// so we are only racing against possible additions to extra.
+			if state.readers() == 1 && !state.havePtr() {
+				if !self.state.update(&state, state.setLocked()) {
+					continue
+				}
+				debugPrintf("releaseReader %s: last reader, need ptr\n", self.name)
+				self.releaseLock(state)
+				return
+			}
+
+			// Release reader.
+			if !self.state.update(&state, state.decReader()) {
+				continue
+			}
+			debugPrintf("releaseReader %s: released (%d readers now)\n", self.name, state.readers())
+			return
+		}
+	}
+
+	mut fn releaseLock(state counterStateBits) {
+		for ; ; state = self.state.load() {
+			if !state.havePtr() {
+				// Set havePtr before updating ptr,
+				// to avoid race with the next clear of havePtr.
+				if !self.state.update(&state, state.setHavePtr()) {
+					continue
+				}
+				debugPrintf("releaseLock %s: reset havePtr (extra=%d)\n", self.name, state.extra())
+
+				// Optimization: only bother loading a new pointer
+				// if we have a value to add to it.
+				self.ptr = counterPtr{nil, nil}
+				if state.extra() != 0 {
+					self.ptr = self.file.lookup(self.name)
+					debugPrintf("releaseLock %s: ptr=%v\n", self.name, self.ptr)
+				}
+			}
+
+			if extra := state.extra(); extra != 0 && self.ptr.count != nil {
+				if !self.state.update(&state, state.clearExtra()) {
+					continue
+				}
+				sum := self.add(extra)
+				debugPrintf("releaseLock %s: flush extra=%d -> count=%d\n", self.name, extra, sum)
+			}
+
+			// Took care of refreshing ptr and flushing extra.
+			// Now we can release the lock, unless of course
+			// another goroutine cleared havePtr or added to extra,
+			// in which case we go around again.
+			if !self.state.update(&state, state.clearLocked()) {
+				continue
+			}
+			debugPrintf("releaseLock %s: unlocked\n", self.name)
+			return
+		}
+	}
+
+	// add wraps the atomic.Uint64.Add operation to handle integer overflow.
+	mut fn add(n u64) u64 {
+		count := self.ptr.count
+		for {
+			old := count.Load()
+			sum := old + n
+			if sum < old {
+				sum = ^u64(0)
+			}
+			if count.CompareAndSwap(old, sum) {
+				runtime.KeepAlive(self.ptr.m)
+				return sum
+			}
+		}
+	}
+
+	mut fn invalidate() {
+		for {
+			state := self.state.load()
+			if !state.havePtr() {
+				debugPrintf("invalidate %s: no ptr\n", self.name)
+				return
+			}
+			if self.state.update(&state, state.clearHavePtr()) {
+				debugPrintf("invalidate %s: cleared havePtr\n", self.name)
+				return
+			}
+		}
+	}
+
+	mut fn refresh() {
+		for {
+			state := self.state.load()
+			if state.havePtr() || state.readers() > 0 || state.extra() == 0 {
+				debugPrintf("refresh %s: havePtr=%v readers=%d extra=%d\n", self.name, state.havePtr(), state.readers(), state.extra())
+				return
+			}
+			if self.state.update(&state, state.setLocked()) {
+				debugPrintf("refresh %s: locked havePtr=%v readers=%d extra=%d\n", self.name, state.havePtr(), state.readers(), state.extra())
+				self.releaseLock(state)
+				return
+			}
+		}
+	}
+}
+
+struct counterPtr {
+	m     *mappedFile
+	count *atomic.Uint64
+}
+
+struct counterState {
+	bits atomic.Uint64
+
+	mut fn load() counterStateBits {
+		return counterStateBits(self.bits.Load())
+	}
+
+	mut fn update(old *counterStateBits, new counterStateBits) bool {
+		if self.bits.CompareAndSwap(u64(*old), u64(new)) {
+			*old = new
+			return true
+		}
+		return false
+	}
+}
+
+type counterStateBits u64 {
+	fn readers() int  { return int(self & stateReaders) }
+
+	fn locked() bool  { return self&stateReaders == stateLocked }
+
+	fn havePtr() bool { return self&stateHavePtr != 0 }
+
+	fn extra() u64 { return u64(self&stateExtra) >> stateExtraShift }
+
+	fn incReader() counterStateBits    { return self + 1 }
+
+	fn decReader() counterStateBits    { return self - 1 }
+
+	fn setLocked() counterStateBits    { return self | stateLocked }
+
+	fn clearLocked() counterStateBits  { return self &^ stateLocked }
+
+	fn setHavePtr() counterStateBits   { return self | stateHavePtr }
+
+	fn clearHavePtr() counterStateBits { return self &^ stateHavePtr }
+
+	fn clearExtra() counterStateBits   { return self &^ stateExtra }
+
+	fn addExtra(n u64) counterStateBits {
+		const maxExtra = u64(stateExtra) >> stateExtraShift // 0x1ffffffff
+		x := self.extra()
+		if x+n < x || x+n > maxExtra {
+			x = maxExtra
+		} else {
+			x += n
+		}
+		return self.clearExtra() | counterStateBits(x)<<stateExtraShift
+	}
+}
+
+const (
+	stateReaders    counterStateBits = 1<<30 - 1
+	stateLocked     counterStateBits = stateReaders
+	stateHavePtr    counterStateBits = 1 << 30
+	stateExtraShift                  = 31
+	stateExtra      counterStateBits = 1<<64 - 1<<stateExtraShift
+)
+
+
+
+// New returns a counter with the given name.
+// New can be called in global initializers and will be compiled down to
+// linker-initialized data. That is, calling New to initialize a global
+// has no cost at program startup.
+fn New(name string) *Counter {
+	// Note: not calling defaultFile.New in order to keep this
+	// function something the compiler can inline and convert
+	// into static data initializations, with no init-time footprint.
+	return &Counter{name: name, file: &defaultFile}
+}
+
+// Read reads the given counter.
+// This is the implementation of x/telemetry/counter/countertest.ReadCounter.
+fn Read(c *Counter) (u64, error) {
+	if c.file.current.Load() == nil {
+		return c.state.load().extra(), nil
+	}
+	pf, err := readFile(c.file)
+	if err != nil {
+		return 0, err
+	}
+	v, ok := pf.Count[DecodeStack(c.Name())]
+	if !ok {
+		return v, fmt.Errorf("not found:%q", DecodeStack(c.Name()))
+	}
+	return v, nil
+}
+
+fn readFile(f *file) (*File, error) {
+	if f == nil {
+		debugPrintf("No file")
+		return nil, fmt.Errorf("counter is not initialized - was Open called?")
+	}
+
+	// Note: don't call f.rotate here as this will enqueue a follow-up rotation.
+	f.rotate1()
+
+	if f.err != nil {
+		return nil, fmt.Errorf("failed to rotate mapped file - %v", f.err)
+	}
+	current := f.current.Load()
+	if current == nil {
+		return nil, fmt.Errorf("counter has no mapped file")
+	}
+	name := current.f.Name()
+	data, err := ReadMapped(name)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read from file: %v", err)
+	}
+	pf, err := Parse(name, data)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse: %v", err)
+	}
+	return pf, nil
+}
+
+// ReadFile reads the counters and stack counters from the given file.
+// This is the implementation of x/telemetry/counter/countertest.ReadFile.
+fn ReadFile(name string) (counters, stackCounters map<string, u64>, _ error) {
+	// TODO: Document the format of the stackCounters names.
+
+	data, err := ReadMapped(name)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read from file: %v", err)
+	}
+	pf, err := Parse(name, data)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to parse: %v", err)
+	}
+	counters = make(map<string, u64>)
+	stackCounters = make(map<string, u64>)
+	for k, v := range pf.Count {
+		if IsStackCounter(k) {
+			stackCounters[DecodeStack(k)] = v
+		} else {
+			counters[k] = v
+		}
+	}
+	return counters, stackCounters, nil
+}
+
+// ReadMapped reads the contents of the given file by memory mapping.
+//
+// This avoids file synchronization issues.
+fn ReadMapped(name string) ([]byte, error) {
+	f, err := os.OpenFile(name, os.O_RDWR, 0666)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	mapping, err := memmap(f)
+	if err != nil {
+		return nil, err
+	}
+	data := make([]byte, fi.Size())
+	copy(data, mapping.Data)
+	munmap(mapping)
+	return data, nil
+}

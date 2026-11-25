@@ -42,7 +42,7 @@ TEXT runtime·miniterrno(SB),NOSPLIT,$0
 TEXT runtime·asmsysvicall6(SB),NOSPLIT,$0
 	// asmcgocall will put first argument into DI.
 	PUSHQ	DI			// save for later
-	MOVQ	libcall_fn(DI), AX
+	MOVQ	libcall_fn_(DI), AX
 	MOVQ	libcall_args(DI), R11
 	MOVQ	libcall_n(DI), R10
 
@@ -156,7 +156,7 @@ allgood:
 	// save m->libcall
 	MOVQ	g_m(R10), BP
 	LEAQ	(m_mOS+mOS_libcall)(BP), R11
-	MOVQ	libcall_fn(R11), R10
+	MOVQ	libcall_fn_(R11), R10
 	MOVQ	R10, 72(SP)
 	MOVQ	libcall_args(R11), R10
 	MOVQ	R10, 80(SP)
@@ -199,7 +199,7 @@ allgood:
 	// restore libcall
 	LEAQ	(m_mOS+mOS_libcall)(BP), R11
 	MOVQ	72(SP), R10
-	MOVQ	R10, libcall_fn(R11)
+	MOVQ	R10, libcall_fn_(R11)
 	MOVQ	80(SP), R10
 	MOVQ	R10, libcall_args(R11)
 	MOVQ	88(SP), R10

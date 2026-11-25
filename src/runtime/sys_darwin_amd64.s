@@ -512,7 +512,7 @@ TEXT runtime·syscallN_trampoline(SB),NOSPLIT,$0
 	MOVQ	DI, R13
 	MOVQ	SP, R14
 
-	MOVQ	libcCallInfo_fn(R13), R11
+	MOVQ	libcCallInfo_fn_(R13), R11
 	MOVQ	libcCallInfo_n(R13), CX
 	MOVQ	libcCallInfo_args(R13), R10
 

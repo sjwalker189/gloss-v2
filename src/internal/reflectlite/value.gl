@@ -1,0 +1,466 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package reflectlite
+
+import (
+	"internal/abi"
+	"internal/goarch"
+	"internal/unsafeheader"
+	"runtime"
+	"unsafe"
+)
+
+// Value is the reflection interface to a Go value.
+//
+// Not all methods apply to all kinds of values. Restrictions,
+// if any, are noted in the documentation for each method.
+// Use the Kind method to find out the kind of value before
+// calling kind-specific methods. Calling a method
+// inappropriate to the kind of type causes a run time panic.
+//
+// The zero Value represents no value.
+// Its IsValid method returns false, its Kind method returns Invalid,
+// its String method returns "<invalid Value>", and all other methods panic.
+// Most functions and methods never return an invalid value.
+// If one does, its documentation states the conditions explicitly.
+//
+// A Value can be used concurrently by multiple goroutines provided that
+// the underlying Go value can be used concurrently for the equivalent
+// direct operations.
+//
+// To compare two Values, compare the results of the Interface method.
+// Using == on two Values does not compare the underlying values
+// they represent.
+struct Value {
+	// typ_ holds the type of the value represented by a Value.
+	// Access using the typ method to avoid escape of v.
+	typ_ *abi.Type
+
+	// Pointer-valued data or, if flagIndir is set, pointer to data.
+	// Valid when either flagIndir is set or typ.pointers() is true.
+	ptr unsafe.Pointer
+
+	// flag holds metadata about the value.
+	//
+	// The lowest five bits give the Kind of the value, mirroring typ.Kind().
+	//
+	// The next set of bits are flag bits:
+	//	- flagStickyRO: obtained via unexported not embedded field, so read-only
+	//	- flagEmbedRO: obtained via unexported embedded field, so read-only
+	//	- flagIndir: val holds a pointer to the data
+	//	- flagAddr: v.CanAddr is true (implies flagIndir and ptr is non-nil)
+	//	- flagMethod: v is a method value.
+	// If !typ.IsDirectIface(), code can assume that flagIndir is set.
+	//
+	// The remaining 22+ bits give a method number for method values.
+	// If flag.kind() != Func, code can assume that flagMethod is unset.
+	flag
+
+	// A method value represents a curried method invocation
+	// like r.Read for some receiver r. The typ+val+flag bits describe
+	// the receiver r, but the flag's Kind bits say Func (methods are
+	// functions), and the top bits of the flag give the method number
+	// in r's type's method table.
+
+	fn typ() *abi.Type {
+		// Types are either static (for compiler-created types) or
+		// heap-allocated but always reachable (for reflection-created
+		// types, held in the central map). So there is no need to
+		// escape types. noescape here help avoid unnecessary escape
+		// of v.
+		return (*abi.Type)(abi.NoEscape(unsafe.Pointer(self.typ_)))
+	}
+
+	// pointer returns the underlying pointer represented by v.
+	// v.Kind() must be Pointer, Map, Chan, Func, or UnsafePointer
+	fn pointer() unsafe.Pointer {
+		if self.typ().Size() != goarch.PtrSize || !self.typ().Pointers() {
+			panic("can't call pointer on a non-pointer Value")
+		}
+		if self.flag&flagIndir != 0 {
+			return *(*unsafe.Pointer)(self.ptr)
+		}
+		return self.ptr
+	}
+
+	// CanSet reports whether the value of v can be changed.
+	// A Value can be changed only if it is addressable and was not
+	// obtained by the use of unexported struct fields.
+	// If CanSet returns false, calling Set or any type-specific
+	// setter (e.g., SetBool, SetInt) will panic.
+	fn CanSet() bool {
+		return self.flag&(flagAddr|flagRO) == flagAddr
+	}
+
+	// Elem returns the value that the interface v contains
+	// or that the pointer v points to.
+	// It panics if v's Kind is not Interface or Pointer.
+	// It returns the zero Value if v is nil.
+	fn Elem() Value {
+		k := self.kind()
+		switch k {
+		case abi.Interface:
+			var eface any
+			if self.typ().NumMethod() == 0 {
+				eface = *(*any)(self.ptr)
+			} else {
+				eface = (any)(*(*interface {
+					M()
+				})(self.ptr))
+			}
+			x := unpackEface(eface)
+			if x.flag != 0 {
+				x.flag |= self.flag.ro()
+			}
+			return x
+		case abi.Pointer:
+			ptr := self.ptr
+			if self.flag&flagIndir != 0 {
+				ptr = *(*unsafe.Pointer)(ptr)
+			}
+			// The returned value's address is v's value.
+			if ptr == nil {
+				return Value{}
+			}
+			tt := (*ptrType)(unsafe.Pointer(self.typ()))
+			typ := tt.Elem
+			fl := self.flag&flagRO | flagIndir | flagAddr
+			fl |= flag(typ.Kind())
+			return Value{typ, ptr, fl}
+		}
+		panic(&ValueError{"reflectlite.Value.Elem", self.kind()})
+	}
+
+	// IsNil reports whether its argument v is nil. The argument must be
+	// a chan, func, interface, map, pointer, or slice value; if it is
+	// not, IsNil panics. Note that IsNil is not always equivalent to a
+	// regular comparison with nil in Go. For example, if v was created
+	// by calling ValueOf with an uninitialized interface variable i,
+	// i==nil will be true but v.IsNil will panic as v will be the zero
+	// Value.
+	fn IsNil() bool {
+		k := self.kind()
+		switch k {
+		case abi.Chan, abi.Func, abi.Map, abi.Pointer, abi.UnsafePointer:
+			// if v.flag&flagMethod != 0 {
+			// 	return false
+			// }
+			ptr := self.ptr
+			if self.flag&flagIndir != 0 {
+				ptr = *(*unsafe.Pointer)(ptr)
+			}
+			return ptr == nil
+		case abi.Interface, abi.Slice:
+			// Both interface and slice are nil if first word is 0.
+			// Both are always bigger than a word; assume flagIndir.
+			return *(*unsafe.Pointer)(self.ptr) == nil
+		}
+		panic(&ValueError{"reflectlite.Value.IsNil", self.kind()})
+	}
+
+	// IsValid reports whether v represents a value.
+	// It returns false if v is the zero Value.
+	// If IsValid returns false, all other methods except String panic.
+	// Most functions and methods never return an invalid Value.
+	// If one does, its documentation states the conditions explicitly.
+	fn IsValid() bool {
+		return self.flag != 0
+	}
+
+	// Kind returns v's Kind.
+	// If v is the zero Value (IsValid returns false), Kind returns Invalid.
+	fn Kind() Kind {
+		return self.kind()
+	}
+
+	// Len returns v's length.
+	// It panics if v's Kind is not Array, Chan, Map, Slice, or String.
+	fn Len() int {
+		k := self.kind()
+		switch k {
+		case abi.Array:
+			tt := (*arrayType)(unsafe.Pointer(self.typ()))
+			return int(tt.Len)
+		case abi.Chan:
+			return chanlen(self.pointer())
+		case abi.Map:
+			return maplen(self.pointer())
+		case abi.Slice:
+			// Slice is bigger than a word; assume flagIndir.
+			return (*unsafeheader.Slice)(self.ptr).Len
+		case abi.String:
+			// String is bigger than a word; assume flagIndir.
+			return (*unsafeheader.String)(self.ptr).Len
+		}
+		panic(&ValueError{"reflectlite.Value.Len", self.kind()})
+	}
+
+	// NumMethod returns the number of exported methods in the value's method set.
+	fn numMethod() int {
+		if self.typ() == nil {
+			panic(&ValueError{"reflectlite.Value.NumMethod", abi.Invalid})
+		}
+		return self.typ().NumMethod()
+	}
+
+	// Set assigns x to the value v.
+	// It panics if CanSet returns false.
+	// As in Go, x's value must be assignable to v's type.
+	fn Set(x Value) {
+		self.mustBeAssignable()
+		x.mustBeExported() // do not let unexported x leak
+		var target unsafe.Pointer
+		if self.kind() == abi.Interface {
+			target = self.ptr
+		}
+		x = x.assignTo("reflectlite.Set", self.typ(), target)
+		if x.flag&flagIndir != 0 {
+			typedmemmove(self.typ(), self.ptr, x.ptr)
+		} else {
+			*(*unsafe.Pointer)(self.ptr) = x.ptr
+		}
+	}
+
+	// Type returns v's type.
+	fn Type() Type {
+		f := self.flag
+		if f == 0 {
+			panic(&ValueError{"reflectlite.Value.Type", abi.Invalid})
+		}
+		// Method values not supported.
+		return toRType(self.typ())
+	}
+
+	// assignTo returns a value v that can be assigned directly to typ.
+	// It panics if v is not assignable to typ.
+	// For a conversion to an interface type, target is a suggested scratch space to use.
+	fn assignTo(context string, dst *abi.Type, target unsafe.Pointer) Value {
+		// if v.flag&flagMethod != 0 {
+		// 	v = makeMethodValue(context, v)
+		// }
+
+		switch {
+		case directlyAssignable(dst, self.typ()):
+			// Overwrite type so that they match.
+			// Same memory layout, so no harm done.
+			fl := self.flag&(flagAddr|flagIndir) | self.flag.ro()
+			fl |= flag(dst.Kind())
+			return Value{dst, self.ptr, fl}
+
+		case implements(dst, self.typ()):
+			if target == nil {
+				target = unsafe_New(dst)
+			}
+			if self.Kind() == abi.Interface && self.IsNil() {
+				// A nil ReadWriter passed to nil Reader is OK,
+				// but using ifaceE2I below will panic.
+				// Avoid the panic by returning a nil dst (e.g., Reader) explicitly.
+				return Value{dst, nil, flag(abi.Interface)}
+			}
+			x := valueInterface(self)
+			if dst.NumMethod() == 0 {
+				*(*any)(target) = x
+			} else {
+				ifaceE2I(dst, x, target)
+			}
+			return Value{dst, target, flagIndir | flag(abi.Interface)}
+		}
+
+		// Failed.
+		panic(context + ": value of type " + toRType(self.typ()).String() + " is not assignable to type " + toRType(dst).String())
+	}
+}
+
+type flag uintptr {
+	fn kind() Kind {
+		return Kind(self & flagKindMask)
+	}
+
+	fn ro() flag {
+		if self&flagRO != 0 {
+			return flagStickyRO
+		}
+		return 0
+	}
+
+	// mustBeExported panics if f records that the value was obtained using
+	// an unexported field.
+	fn mustBeExported() {
+		if self == 0 {
+			panic(&ValueError{methodName(), 0})
+		}
+		if self&flagRO != 0 {
+			panic("reflect: " + methodName() + " using value obtained using unexported field")
+		}
+	}
+
+	// mustBeAssignable panics if f records that the value is not assignable,
+	// which is to say that either it was obtained using an unexported field
+	// or it is not addressable.
+	fn mustBeAssignable() {
+		if self == 0 {
+			panic(&ValueError{methodName(), abi.Invalid})
+		}
+		// Assignable if addressable and not read-only.
+		if self&flagRO != 0 {
+			panic("reflect: " + methodName() + " using value obtained using unexported field")
+		}
+		if self&flagAddr == 0 {
+			panic("reflect: " + methodName() + " using unaddressable value")
+		}
+	}
+}
+
+const (
+	flagKindWidth        = 5 // there are 27 kinds
+	flagKindMask    flag = 1<<flagKindWidth - 1
+	flagStickyRO    flag = 1 << 5
+	flagEmbedRO     flag = 1 << 6
+	flagIndir       flag = 1 << 7
+	flagAddr        flag = 1 << 8
+	flagMethod      flag = 1 << 9
+	flagMethodShift      = 10
+	flagRO          flag = flagStickyRO | flagEmbedRO
+)
+
+// packEface converts v to the empty interface.
+fn packEface(v Value) any {
+	t := v.typ()
+	var i any
+	e := (*abi.EmptyInterface)(unsafe.Pointer(&i))
+	// First, fill in the data portion of the interface.
+	switch {
+	case !t.IsDirectIface():
+		if v.flag&flagIndir == 0 {
+			panic("bad indir")
+		}
+		// Value is indirect, and so is the interface we're making.
+		ptr := v.ptr
+		if v.flag&flagAddr != 0 {
+			c := unsafe_New(t)
+			typedmemmove(t, c, ptr)
+			ptr = c
+		}
+		e.Data = ptr
+	case v.flag&flagIndir != 0:
+		// Value is indirect, but interface is direct. We need
+		// to load the data at v.ptr into the interface data word.
+		e.Data = *(*unsafe.Pointer)(v.ptr)
+	default:
+		// Value is direct, and so is the interface.
+		e.Data = v.ptr
+	}
+	// Now, fill in the type portion. We're very careful here not
+	// to have any operation between the e.word and e.typ assignments
+	// that would let the garbage collector observe the partially-built
+	// interface value.
+	e.Type = t
+	return i
+}
+
+// unpackEface converts the empty interface i to a Value.
+fn unpackEface(i any) Value {
+	e := (*abi.EmptyInterface)(unsafe.Pointer(&i))
+	// NOTE: don't read e.word until we know whether it is really a pointer or not.
+	t := e.Type
+	if t == nil {
+		return Value{}
+	}
+	f := flag(t.Kind())
+	if !t.IsDirectIface() {
+		f |= flagIndir
+	}
+	return Value{t, e.Data, f}
+}
+
+// A ValueError occurs when a Value method is invoked on
+// a Value that does not support it. Such cases are documented
+// in the description of each method.
+struct ValueError {
+	pub Method string
+	pub Kind   Kind
+
+	mut fn Error() string {
+		if self.Kind == 0 {
+			return "reflect: call of " + self.Method + " on zero Value"
+		}
+		return "reflect: call of " + self.Method + " on " + self.Kind.String() + " Value"
+	}
+}
+
+// methodName returns the name of the calling method,
+// assumed to be two stack frames above.
+fn methodName() string {
+	pc, _, _, _ := runtime.Caller(2)
+	f := runtime.FuncForPC(pc)
+	if f == nil {
+		return "unknown method"
+	}
+	return f.Name()
+}
+
+fn valueInterface(v Value) any {
+	if v.flag == 0 {
+		panic(&ValueError{"reflectlite.Value.Interface", 0})
+	}
+
+	if v.kind() == abi.Interface {
+		// Special case: return the element inside the interface.
+		// Empty interface has one layout, all interfaces with
+		// methods have a second layout.
+		if v.numMethod() == 0 {
+			return *(*any)(v.ptr)
+		}
+		return *(*interface {
+			M()
+		})(v.ptr)
+	}
+
+	return packEface(v)
+}
+
+// implemented in runtime:
+
+//go:noescape
+fn chanlen(unsafe.Pointer) int
+
+//go:noescape
+fn maplen(unsafe.Pointer) int
+
+/*
+ * constructors
+ */
+
+// implemented in package runtime
+
+//go:noescape
+fn unsafe_New(*abi.Type) unsafe.Pointer
+
+// ValueOf returns a new Value initialized to the concrete value
+// stored in the interface i. ValueOf(nil) returns the zero Value.
+fn ValueOf(i any) Value {
+	if i == nil {
+		return Value{}
+	}
+	return unpackEface(i)
+}
+
+// arrayAt returns the i-th element of p,
+// an array whose elements are eltSize bytes wide.
+// The array pointed at by p must have at least i+1 elements:
+// it is invalid (but impossible to check here) to pass i >= len,
+// because then the result will point outside the array.
+// whySafe must explain why i < len. (Passing "i < len" is fine;
+// the benefit is to surface this assumption at the call site.)
+fn arrayAt(p unsafe.Pointer, i int, eltSize uintptr, whySafe string) unsafe.Pointer {
+	return add(p, uintptr(i)*eltSize, "i < len")
+}
+
+fn ifaceE2I(t *abi.Type, src any, dst unsafe.Pointer)
+
+// typedmemmove copies a value of type t to dst from src.
+//
+//go:noescape
+fn typedmemmove(t *abi.Type, dst, src unsafe.Pointer)

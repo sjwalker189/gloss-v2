@@ -1,0 +1,1239 @@
+// Copyright 2010 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package fmt
+
+import (
+	"errors"
+	"io"
+	"math"
+	"os"
+	"reflect"
+	"strconv"
+	"sync"
+	"unicode/utf8"
+)
+
+// ScanState represents the scanner state passed to custom scanners.
+// Scanners may do rune-at-a-time scanning or ask the ScanState
+// to discover the next space-delimited token.
+interface ScanState {
+	// ReadRune reads the next rune (Unicode code point) from the input.
+	// If invoked during Scanln, Fscanln, or Sscanln, ReadRune() will
+	// return EOF after returning the first '\n' or when reading beyond
+	// the specified width.
+	ReadRune() (r rune, size int, err error)
+	// UnreadRune causes the next call to ReadRune to return the same rune.
+	UnreadRune() error
+	// SkipSpace skips space in the input. Newlines are treated appropriately
+	// for the operation being performed; see the package documentation
+	// for more information.
+	SkipSpace()
+	// Token skips space in the input if skipSpace is true, then returns the
+	// run of Unicode code points c satisfying f(c).  If f is nil,
+	// !unicode.IsSpace(c) is used; that is, the token will hold non-space
+	// characters. Newlines are treated appropriately for the operation being
+	// performed; see the package documentation for more information.
+	// The returned slice points to shared data that may be overwritten
+	// by the next call to Token, a call to a Scan function using the ScanState
+	// as input, or when the calling Scan method returns.
+	Token(skipSpace bool, f fn(rune) bool) (token []byte, err error)
+	// Width returns the value of the width option and whether it has been set.
+	// The unit is Unicode code points.
+	Width() (wid int, ok bool)
+	// Because ReadRune is implemented by the interface, Read should never be
+	// called by the scanning routines and a valid implementation of
+	// ScanState may choose always to return an error from Read.
+	Read(buf []byte) (n int, err error)
+}
+
+// Scanner is implemented by any value that has a Scan method, which scans
+// the input for the representation of a value and stores the result in the
+// receiver, which must be a pointer to be useful. The Scan method is called
+// for any argument to [Scan], [Scanf], or [Scanln] that implements it.
+interface Scanner {
+	Scan(state ScanState, verb rune) error
+}
+
+// Scan scans text read from standard input, storing successive
+// space-separated values into successive arguments. Newlines count
+// as space. It returns the number of items successfully scanned.
+// If that is less than the number of arguments, err will report why.
+fn Scan(a ...any) (n int, err error) {
+	return Fscan(os.Stdin, a...)
+}
+
+// Scanln is similar to [Scan], but stops scanning at a newline and
+// after the final item there must be a newline or EOF.
+fn Scanln(a ...any) (n int, err error) {
+	return Fscanln(os.Stdin, a...)
+}
+
+// Scanf scans text read from standard input, storing successive
+// space-separated values into successive arguments as determined by
+// the format. It returns the number of items successfully scanned.
+// If that is less than the number of arguments, err will report why.
+// Newlines in the input must match newlines in the format.
+// The one exception: the verb %c always scans the next rune in the
+// input, even if it is a space (or tab etc.) or newline.
+fn Scanf(format string, a ...any) (n int, err error) {
+	return Fscanf(os.Stdin, format, a...)
+}
+
+type stringReader string {
+	mut fn Read(b []byte) (n int, err error) {
+		n = copy(b, *self)
+		*self = (*self)[n:]
+		if n == 0 {
+			err = io.EOF
+		}
+		return
+	}
+}
+
+// Sscan scans the argument string, storing successive space-separated
+// values into successive arguments. Newlines count as space. It
+// returns the number of items successfully scanned. If that is less
+// than the number of arguments, err will report why.
+fn Sscan(str string, a ...any) (n int, err error) {
+	return Fscan((*stringReader)(&str), a...)
+}
+
+// Sscanln is similar to [Sscan], but stops scanning at a newline and
+// after the final item there must be a newline or EOF.
+fn Sscanln(str string, a ...any) (n int, err error) {
+	return Fscanln((*stringReader)(&str), a...)
+}
+
+// Sscanf scans the argument string, storing successive space-separated
+// values into successive arguments as determined by the format. It
+// returns the number of items successfully parsed.
+// Newlines in the input must match newlines in the format.
+fn Sscanf(str string, format string, a ...any) (n int, err error) {
+	return Fscanf((*stringReader)(&str), format, a...)
+}
+
+// Fscan scans text read from r, storing successive space-separated
+// values into successive arguments. Newlines count as space. It
+// returns the number of items successfully scanned. If that is less
+// than the number of arguments, err will report why.
+fn Fscan(r io.Reader, a ...any) (n int, err error) {
+	s, old := newScanState(r, true, false)
+	n, err = s.doScan(a)
+	s.free(old)
+	return
+}
+
+// Fscanln is similar to [Fscan], but stops scanning at a newline and
+// after the final item there must be a newline or EOF.
+fn Fscanln(r io.Reader, a ...any) (n int, err error) {
+	s, old := newScanState(r, false, true)
+	n, err = s.doScan(a)
+	s.free(old)
+	return
+}
+
+// Fscanf scans text read from r, storing successive space-separated
+// values into successive arguments as determined by the format. It
+// returns the number of items successfully parsed.
+// Newlines in the input must match newlines in the format.
+fn Fscanf(r io.Reader, format string, a ...any) (n int, err error) {
+	s, old := newScanState(r, false, false)
+	n, err = s.doScanf(format, a)
+	s.free(old)
+	return
+}
+
+// scanError represents an error generated by the scanning software.
+// It's used as a unique signature to identify such errors when recovering.
+struct scanError {
+	err error
+}
+
+const eof = -1
+
+// ss is the internal implementation of ScanState.
+struct ss {
+	rs    io.RuneScanner // where to read input
+	buf   buffer         // token accumulator
+	count int            // runes consumed so far.
+	atEOF bool           // already read EOF
+	ssave
+
+	// The Read method is only in ScanState so that ScanState
+	// satisfies io.Reader. It will never be called when used as
+	// intended, so there is no need to make it actually work.
+	mut fn Read(buf []byte) (n int, err error) {
+		return 0, errors.New("ScanState's Read should not be called. Use ReadRune")
+	}
+
+	mut fn ReadRune() (r rune, size int, err error) {
+		if self.atEOF || self.count >= self.argLimit {
+			err = io.EOF
+			return
+		}
+
+		r, size, err = self.rs.ReadRune()
+		if err == nil {
+			self.count++
+			if self.nlIsEnd && r == '\n' {
+				self.atEOF = true
+			}
+		} else if err == io.EOF {
+			self.atEOF = true
+		}
+		return
+	}
+
+	mut fn Width() (wid int, ok bool) {
+		if self.maxWid == hugeWid {
+			return 0, false
+		}
+		return self.maxWid, true
+	}
+
+	// The public method returns an error; this private one panics.
+	// If getRune reaches EOF, the return value is EOF (-1).
+	mut fn getRune() (r rune) {
+		r, _, err := self.ReadRune()
+		if err != nil {
+			if err == io.EOF {
+				return eof
+			}
+			self.error(err)
+		}
+		return
+	}
+
+	// mustReadRune turns io.EOF into a panic(io.ErrUnexpectedEOF).
+	// It is called in cases such as string scanning where an EOF is a
+	// syntax error.
+	mut fn mustReadRune() (r rune) {
+		r = self.getRune()
+		if r == eof {
+			self.error(io.ErrUnexpectedEOF)
+		}
+		return
+	}
+
+	mut fn UnreadRune() error {
+		self.rs.UnreadRune()
+		self.atEOF = false
+		self.count--
+		return nil
+	}
+
+	mut fn error(err error) {
+		panic(scanError{err})
+	}
+
+	mut fn errorString(err string) {
+		panic(scanError{errors.New(err)})
+	}
+
+	mut fn Token(skipSpace bool, f fn(rune) bool) (tok []byte, err error) {
+		defer fn() {
+			if e := recover(); e != nil {
+				if se, ok := e.(scanError); ok {
+					err = se.err
+				} else {
+					panic(e)
+				}
+			}
+		}()
+		if f == nil {
+			f = notSpace
+		}
+		self.buf = self.buf[:0]
+		tok = self.token(skipSpace, f)
+		return
+	}
+
+	// free saves used ss structs in ssFree; avoid an allocation per invocation.
+	mut fn free(old ssave) {
+		// If it was used recursively, just restore the old state.
+		if old.validSave {
+			self.ssave = old
+			return
+		}
+		// Don't hold on to ss structs with large buffers.
+		if cap(self.buf) > 1024 {
+			return
+		}
+		self.buf = self.buf[:0]
+		self.rs = nil
+		ssFree.Put(self)
+	}
+
+	// SkipSpace provides Scan methods the ability to skip space and newline
+	// characters in keeping with the current scanning mode set by format strings
+	// and [Scan]/[Scanln].
+	mut fn SkipSpace() {
+		for {
+			r := self.getRune()
+			if r == eof {
+				return
+			}
+			if r == '\r' && self.peek("\n") {
+				continue
+			}
+			if r == '\n' {
+				if self.nlIsSpace {
+					continue
+				}
+				self.errorString("unexpected newline")
+				return
+			}
+			if !isSpace(r) {
+				self.UnreadRune()
+				break
+			}
+		}
+	}
+
+	// token returns the next space-delimited string from the input. It
+	// skips white space. For Scanln, it stops at newlines. For Scan,
+	// newlines are treated as spaces.
+	mut fn token(skipSpace bool, f fn(rune) bool) []byte {
+		if skipSpace {
+			self.SkipSpace()
+		}
+		// read until white space or newline
+		for {
+			r := self.getRune()
+			if r == eof {
+				break
+			}
+			if !f(r) {
+				self.UnreadRune()
+				break
+			}
+			self.buf.writeRune(r)
+		}
+		return self.buf
+	}
+
+	// consume reads the next rune in the input and reports whether it is in the ok string.
+	// If accept is true, it puts the character into the input token.
+	mut fn consume(ok string, accept bool) bool {
+		r := self.getRune()
+		if r == eof {
+			return false
+		}
+		if indexRune(ok, r) >= 0 {
+			if accept {
+				self.buf.writeRune(r)
+			}
+			return true
+		}
+		if r != eof && accept {
+			self.UnreadRune()
+		}
+		return false
+	}
+
+	// peek reports whether the next character is in the ok string, without consuming it.
+	mut fn peek(ok string) bool {
+		r := self.getRune()
+		if r != eof {
+			self.UnreadRune()
+		}
+		return indexRune(ok, r) >= 0
+	}
+
+	mut fn notEOF() {
+		// Guarantee there is data to be read.
+		if r := self.getRune(); r == eof {
+			panic(io.EOF)
+		}
+		self.UnreadRune()
+	}
+
+	// accept checks the next rune in the input. If it's a byte (sic) in the string, it puts it in the
+	// buffer and returns true. Otherwise it return false.
+	mut fn accept(ok string) bool {
+		return self.consume(ok, true)
+	}
+
+	// okVerb verifies that the verb is present in the list, setting s.err appropriately if not.
+	mut fn okVerb(verb rune, okVerbs, typ string) bool {
+		for _, v := range okVerbs {
+			if v == verb {
+				return true
+			}
+		}
+		self.errorString("bad verb '%" + string(verb) + "' for " + typ)
+		return false
+	}
+
+	// scanBool returns the value of the boolean represented by the next token.
+	mut fn scanBool(verb rune) bool {
+		self.SkipSpace()
+		self.notEOF()
+		if !self.okVerb(verb, "tv", "boolean") {
+			return false
+		}
+		// Syntax-checking a boolean is annoying. We're not fastidious about case.
+		switch self.getRune() {
+		case '0':
+			return false
+		case '1':
+			return true
+		case 't', 'T':
+			if self.accept("rR") && (!self.accept("uU") || !self.accept("eE")) {
+				self.error(errBool)
+			}
+			return true
+		case 'f', 'F':
+			if self.accept("aA") && (!self.accept("lL") || !self.accept("sS") || !self.accept("eE")) {
+				self.error(errBool)
+			}
+			return false
+		}
+		return false
+	}
+
+	// getBase returns the numeric base represented by the verb and its digit string.
+	mut fn getBase(verb rune) (base int, digits string) {
+		self.okVerb(verb, "bdoUxXv", "integer") // sets s.err
+		base = 10
+		digits = decimalDigits
+		switch verb {
+		case 'b':
+			base = 2
+			digits = binaryDigits
+		case 'o':
+			base = 8
+			digits = octalDigits
+		case 'x', 'X', 'U':
+			base = 16
+			digits = hexadecimalDigits
+		}
+		return
+	}
+
+	// scanNumber returns the numerical string with specified digits starting here.
+	mut fn scanNumber(digits string, haveDigits bool) string {
+		if !haveDigits {
+			self.notEOF()
+			if !self.accept(digits) {
+				self.errorString("expected integer")
+			}
+		}
+		for self.accept(digits) {
+		}
+		return string(self.buf)
+	}
+
+	// scanRune returns the next rune value in the input.
+	mut fn scanRune(bitSize int) i64 {
+		self.notEOF()
+		r := self.getRune()
+		n := uint(bitSize)
+		x := (i64(r) << (64 - n)) >> (64 - n)
+		if x != i64(r) {
+			self.errorString("overflow on character value " + string(r))
+		}
+		return i64(r)
+	}
+
+	// scanBasePrefix reports whether the integer begins with a base prefix
+	// and returns the base, digit string, and whether a zero was found.
+	// It is called only if the verb is %v.
+	mut fn scanBasePrefix() (base int, digits string, zeroFound bool) {
+		if !self.peek("0") {
+			return 0, decimalDigits + "_", false
+		}
+		self.accept("0")
+		// Special cases for 0, 0b, 0o, 0x.
+		switch {
+		case self.peek("bB"):
+			self.consume("bB", true)
+			return 0, binaryDigits + "_", true
+		case self.peek("oO"):
+			self.consume("oO", true)
+			return 0, octalDigits + "_", true
+		case self.peek("xX"):
+			self.consume("xX", true)
+			return 0, hexadecimalDigits + "_", true
+		default:
+			return 0, octalDigits + "_", true
+		}
+	}
+
+	// scanInt returns the value of the integer represented by the next
+	// token, checking for overflow. Any error is stored in s.err.
+	mut fn scanInt(verb rune, bitSize int) i64 {
+		if verb == 'c' {
+			return self.scanRune(bitSize)
+		}
+		self.SkipSpace()
+		self.notEOF()
+		base, digits := self.getBase(verb)
+		haveDigits := false
+		if verb == 'U' {
+			if !self.consume("U", false) || !self.consume("+", false) {
+				self.errorString("bad unicode format ")
+			}
+		} else {
+			self.accept(sign) // If there's a sign, it will be left in the token buffer.
+			if verb == 'v' {
+				base, digits, haveDigits = self.scanBasePrefix()
+			}
+		}
+		tok := self.scanNumber(digits, haveDigits)
+		i, err := strconv.ParseInt(tok, base, 64)
+		if err != nil {
+			self.error(err)
+		}
+		n := uint(bitSize)
+		x := (i << (64 - n)) >> (64 - n)
+		if x != i {
+			self.errorString("integer overflow on token " + tok)
+		}
+		return i
+	}
+
+	// scanUint returns the value of the unsigned integer represented
+	// by the next token, checking for overflow. Any error is stored in s.err.
+	mut fn scanUint(verb rune, bitSize int) u64 {
+		if verb == 'c' {
+			return u64(self.scanRune(bitSize))
+		}
+		self.SkipSpace()
+		self.notEOF()
+		base, digits := self.getBase(verb)
+		haveDigits := false
+		if verb == 'U' {
+			if !self.consume("U", false) || !self.consume("+", false) {
+				self.errorString("bad unicode format ")
+			}
+		} else if verb == 'v' {
+			base, digits, haveDigits = self.scanBasePrefix()
+		}
+		tok := self.scanNumber(digits, haveDigits)
+		i, err := strconv.ParseUint(tok, base, 64)
+		if err != nil {
+			self.error(err)
+		}
+		n := uint(bitSize)
+		x := (i << (64 - n)) >> (64 - n)
+		if x != i {
+			self.errorString("unsigned integer overflow on token " + tok)
+		}
+		return i
+	}
+
+	// floatToken returns the floating-point number starting here, no longer than swid
+	// if the width is specified. It's not rigorous about syntax because it doesn't check that
+	// we have at least some digits, but Atof will do that.
+	mut fn floatToken() string {
+		self.buf = self.buf[:0]
+		// NaN?
+		if self.accept("nN") && self.accept("aA") && self.accept("nN") {
+			return string(self.buf)
+		}
+		// leading sign?
+		self.accept(sign)
+		// Inf?
+		if self.accept("iI") && self.accept("nN") && self.accept("fF") {
+			return string(self.buf)
+		}
+		digits := decimalDigits + "_"
+		exp := exponent
+		if self.accept("0") && self.accept("xX") {
+			digits = hexadecimalDigits + "_"
+			exp = "pP"
+		}
+		// digits?
+		for self.accept(digits) {
+		}
+		// decimal point?
+		if self.accept(period) {
+			// fraction?
+			for self.accept(digits) {
+			}
+		}
+		// exponent?
+		if self.accept(exp) {
+			// leading sign?
+			self.accept(sign)
+			// digits?
+			for self.accept(decimalDigits + "_") {
+			}
+		}
+		return string(self.buf)
+	}
+
+	// complexTokens returns the real and imaginary parts of the complex number starting here.
+	// The number might be parenthesized and has the format (N+Ni) where N is a floating-point
+	// number and there are no spaces within.
+	mut fn complexTokens() (real, imag string) {
+		// TODO: accept N and Ni independently?
+		parens := self.accept("(")
+		real = self.floatToken()
+		self.buf = self.buf[:0]
+		// Must now have a sign.
+		if !self.accept("+-") {
+			self.error(errComplex)
+		}
+		// Sign is now in buffer
+		imagSign := string(self.buf)
+		imag = self.floatToken()
+		if !self.accept("i") {
+			self.error(errComplex)
+		}
+		if parens && !self.accept(")") {
+			self.error(errComplex)
+		}
+		return real, imagSign + imag
+	}
+
+	// convertFloat converts the string to a float64value.
+	mut fn convertFloat(str string, n int) f64 {
+		// strconv.ParseFloat will handle "+0x1.fp+2",
+		// but we have to implement our non-standard
+		// decimal+binary exponent mix (1.2p4) ourselves.
+		if p := indexRune(str, 'p'); p >= 0 && !hasX(str) {
+			// Atof doesn't handle power-of-2 exponents,
+			// but they're easy to evaluate.
+			f, err := strconv.ParseFloat(str[:p], n)
+			if err != nil {
+				// Put full string into error.
+				if e, ok := err.(*strconv.NumError); ok {
+					e.Num = str
+				}
+				self.error(err)
+			}
+			m, err := strconv.Atoi(str[p+1:])
+			if err != nil {
+				// Put full string into error.
+				if e, ok := err.(*strconv.NumError); ok {
+					e.Num = str
+				}
+				self.error(err)
+			}
+			return math.Ldexp(f, m)
+		}
+		f, err := strconv.ParseFloat(str, n)
+		if err != nil {
+			self.error(err)
+		}
+		return f
+	}
+
+	// scanComplex converts the next token to a complex128 value.
+	// The atof argument is a type-specific reader for the underlying type.
+	// If we're reading complex64, atof will parse float32s and convert them
+	// to float64's to avoid reproducing this code for each complex type.
+	mut fn scanComplex(verb rune, n int) complex128 {
+		if !self.okVerb(verb, floatVerbs, "complex") {
+			return 0
+		}
+		self.SkipSpace()
+		self.notEOF()
+		sreal, simag := self.complexTokens()
+		real := self.convertFloat(sreal, n/2)
+		imag := self.convertFloat(simag, n/2)
+		return complex(real, imag)
+	}
+
+	// convertString returns the string represented by the next input characters.
+	// The format of the input is determined by the verb.
+	mut fn convertString(verb rune) (str string) {
+		if !self.okVerb(verb, "svqxX", "string") {
+			return ""
+		}
+		self.SkipSpace()
+		self.notEOF()
+		switch verb {
+		case 'q':
+			str = self.quotedString()
+		case 'x', 'X':
+			str = self.hexString()
+		default:
+			str = string(self.token(true, notSpace)) // %s and %v just return the next word
+		}
+		return
+	}
+
+	// quotedString returns the double- or back-quoted string represented by the next input characters.
+	mut fn quotedString() string {
+		self.notEOF()
+		quote := self.getRune()
+		switch quote {
+		case '`':
+			// Back-quoted: Anything goes until EOF or back quote.
+			for {
+				r := self.mustReadRune()
+				if r == quote {
+					break
+				}
+				self.buf.writeRune(r)
+			}
+			return string(self.buf)
+		case '"':
+			// Double-quoted: Include the quotes and let strconv.Unquote do the backslash escapes.
+			self.buf.writeByte('"')
+			for {
+				r := self.mustReadRune()
+				self.buf.writeRune(r)
+				if r == '\\' {
+					// In a legal backslash escape, no matter how long, only the character
+					// immediately after the escape can itself be a backslash or quote.
+					// Thus we only need to protect the first character after the backslash.
+					self.buf.writeRune(self.mustReadRune())
+				} else if r == '"' {
+					break
+				}
+			}
+			result, err := strconv.Unquote(string(self.buf))
+			if err != nil {
+				self.error(err)
+			}
+			return result
+		default:
+			self.errorString("expected quoted string")
+		}
+		return ""
+	}
+
+	// hexByte returns the next hex-encoded (two-character) byte from the input.
+	// It returns ok==false if the next bytes in the input do not encode a hex byte.
+	// If the first byte is hex and the second is not, processing stops.
+	mut fn hexByte() (b byte, ok bool) {
+		rune1 := self.getRune()
+		if rune1 == eof {
+			return
+		}
+		value1, ok := hexDigit(rune1)
+		if !ok {
+			self.UnreadRune()
+			return
+		}
+		value2, ok := hexDigit(self.mustReadRune())
+		if !ok {
+			self.errorString("illegal hex digit")
+			return
+		}
+		return byte(value1<<4 | value2), true
+	}
+
+	// hexString returns the space-delimited hexpair-encoded string.
+	mut fn hexString() string {
+		self.notEOF()
+		for {
+			b, ok := self.hexByte()
+			if !ok {
+				break
+			}
+			self.buf.writeByte(b)
+		}
+		if len(self.buf) == 0 {
+			self.errorString("no hex data for %x string")
+			return ""
+		}
+		return string(self.buf)
+	}
+
+	// scanPercent scans a literal percent character.
+	mut fn scanPercent() {
+		self.SkipSpace()
+		self.notEOF()
+		if !self.accept("%") {
+			self.errorString("missing literal %")
+		}
+	}
+
+	// scanOne scans a single value, deriving the scanner from the type of the argument.
+	mut fn scanOne(verb rune, arg any) {
+		self.buf = self.buf[:0]
+		var err error
+		// If the parameter has its own Scan method, use that.
+		if v, ok := arg.(Scanner); ok {
+			err = v.Scan(self, verb)
+			if err != nil {
+				if err == io.EOF {
+					err = io.ErrUnexpectedEOF
+				}
+				self.error(err)
+			}
+			return
+		}
+
+		switch v := arg.(type) {
+		case *bool:
+			*v = self.scanBool(verb)
+		case *complex64:
+			*v = complex64(self.scanComplex(verb, 64))
+		case *complex128:
+			*v = self.scanComplex(verb, 128)
+		case *int:
+			*v = int(self.scanInt(verb, intBits))
+		case *i8:
+			*v = i8(self.scanInt(verb, 8))
+		case *i16:
+			*v = i16(self.scanInt(verb, 16))
+		case *i32:
+			*v = i32(self.scanInt(verb, 32))
+		case *i64:
+			*v = self.scanInt(verb, 64)
+		case *uint:
+			*v = uint(self.scanUint(verb, intBits))
+		case *u8:
+			*v = u8(self.scanUint(verb, 8))
+		case *u16:
+			*v = u16(self.scanUint(verb, 16))
+		case *u32:
+			*v = u32(self.scanUint(verb, 32))
+		case *u64:
+			*v = self.scanUint(verb, 64)
+		case *uintptr:
+			*v = uintptr(self.scanUint(verb, uintptrBits))
+		// Floats are tricky because you want to scan in the precision of the result, not
+		// scan in high precision and convert, in order to preserve the correct error condition.
+		case *f32:
+			if self.okVerb(verb, floatVerbs, "float32") {
+				self.SkipSpace()
+				self.notEOF()
+				*v = f32(self.convertFloat(self.floatToken(), 32))
+			}
+		case *f64:
+			if self.okVerb(verb, floatVerbs, "float64") {
+				self.SkipSpace()
+				self.notEOF()
+				*v = self.convertFloat(self.floatToken(), 64)
+			}
+		case *string:
+			*v = self.convertString(verb)
+		case *[]byte:
+			// We scan to string and convert so we get a copy of the data.
+			// If we scanned to bytes, the slice would point at the buffer.
+			*v = []byte(self.convertString(verb))
+		default:
+			val := reflect.ValueOf(v)
+			ptr := val
+			if ptr.Kind() != reflect.Pointer {
+				self.errorString("type not a pointer: " + val.Type().String())
+				return
+			}
+			switch v := ptr.Elem(); v.Kind() {
+			case reflect.Bool:
+				v.SetBool(self.scanBool(verb))
+			case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+				v.SetInt(self.scanInt(verb, v.Type().Bits()))
+			case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+				v.SetUint(self.scanUint(verb, v.Type().Bits()))
+			case reflect.String:
+				v.SetString(self.convertString(verb))
+			case reflect.Slice:
+				// For now, can only handle (renamed) []byte.
+				typ := v.Type()
+				if typ.Elem().Kind() != reflect.Uint8 {
+					self.errorString("can't scan type: " + val.Type().String())
+				}
+				str := self.convertString(verb)
+				v.Set(reflect.MakeSlice(typ, len(str), len(str)))
+				for i := 0; i < len(str); i++ {
+					v.Index(i).SetUint(u64(str[i]))
+				}
+			case reflect.Float32, reflect.Float64:
+				self.SkipSpace()
+				self.notEOF()
+				v.SetFloat(self.convertFloat(self.floatToken(), v.Type().Bits()))
+			case reflect.Complex64, reflect.Complex128:
+				v.SetComplex(self.scanComplex(verb, v.Type().Bits()))
+			default:
+				self.errorString("can't scan type: " + val.Type().String())
+			}
+		}
+	}
+
+	// doScan does the real work for scanning without a format string.
+	mut fn doScan(a []any) (numProcessed int, err error) {
+		defer errorHandler(&err)
+		for _, arg := range a {
+			self.scanOne('v', arg)
+			numProcessed++
+		}
+		// Check for newline (or EOF) if required (Scanln etc.).
+		if self.nlIsEnd {
+			for {
+				r := self.getRune()
+				if r == '\n' || r == eof {
+					break
+				}
+				if !isSpace(r) {
+					self.errorString("expected newline")
+					break
+				}
+			}
+		}
+		return
+	}
+
+	// advance determines whether the next characters in the input match
+	// those of the format. It returns the number of bytes (sic) consumed
+	// in the format. All runs of space characters in either input or
+	// format behave as a single space. Newlines are special, though:
+	// newlines in the format must match those in the input and vice versa.
+	// This routine also handles the %% case. If the return value is zero,
+	// either format starts with a % (with no following %) or the input
+	// is empty. If it is negative, the input did not match the string.
+	mut fn advance(format string) (i int) {
+		for i < len(format) {
+			fmtc, w := utf8.DecodeRuneInString(format[i:])
+
+			// Space processing.
+			// In the rest of this comment "space" means spaces other than newline.
+			// Newline in the format matches input of zero or more spaces and then newline or end-of-input.
+			// Spaces in the format before the newline are collapsed into the newline.
+			// Spaces in the format after the newline match zero or more spaces after the corresponding input newline.
+			// Other spaces in the format match input of one or more spaces or end-of-input.
+			if isSpace(fmtc) {
+				newlines := 0
+				trailingSpace := false
+				for isSpace(fmtc) && i < len(format) {
+					if fmtc == '\n' {
+						newlines++
+						trailingSpace = false
+					} else {
+						trailingSpace = true
+					}
+					i += w
+					fmtc, w = utf8.DecodeRuneInString(format[i:])
+				}
+				for j := 0; j < newlines; j++ {
+					inputc := self.getRune()
+					for isSpace(inputc) && inputc != '\n' {
+						inputc = self.getRune()
+					}
+					if inputc != '\n' && inputc != eof {
+						self.errorString("newline in format does not match input")
+					}
+				}
+				if trailingSpace {
+					inputc := self.getRune()
+					if newlines == 0 {
+						// If the trailing space stood alone (did not follow a newline),
+						// it must find at least one space to consume.
+						if !isSpace(inputc) && inputc != eof {
+							self.errorString("expected space in input to match format")
+						}
+						if inputc == '\n' {
+							self.errorString("newline in input does not match format")
+						}
+					}
+					for isSpace(inputc) && inputc != '\n' {
+						inputc = self.getRune()
+					}
+					if inputc != eof {
+						self.UnreadRune()
+					}
+				}
+				continue
+			}
+
+			// Verbs.
+			if fmtc == '%' {
+				// % at end of string is an error.
+				if i+w == len(format) {
+					self.errorString("missing verb: % at end of format string")
+				}
+				// %% acts like a real percent
+				nextc, _ := utf8.DecodeRuneInString(format[i+w:]) // will not match % if string is empty
+				if nextc != '%' {
+					return
+				}
+				i += w // skip the first %
+			}
+
+			// Literals.
+			inputc := self.mustReadRune()
+			if fmtc != inputc {
+				self.UnreadRune()
+				return -1
+			}
+			i += w
+		}
+		return
+	}
+
+	// doScanf does the real work when scanning with a format string.
+	// At the moment, it handles only pointers to basic types.
+	mut fn doScanf(format string, a []any) (numProcessed int, err error) {
+		defer errorHandler(&err)
+		end := len(format) - 1
+		// We process one item per non-trivial format
+		for i := 0; i <= end; {
+			w := self.advance(format[i:])
+			if w > 0 {
+				i += w
+				continue
+			}
+			// Either we failed to advance, we have a percent character, or we ran out of input.
+			if format[i] != '%' {
+				// Can't advance format. Why not?
+				if w < 0 {
+					self.errorString("input does not match format")
+				}
+				// Otherwise at EOF; "too many operands" error handled below
+				break
+			}
+			i++ // % is one byte
+
+			// do we have 20 (width)?
+			var widPresent bool
+			self.maxWid, widPresent, i = parsenum(format, i, end)
+			if !widPresent {
+				self.maxWid = hugeWid
+			}
+
+			c, w := utf8.DecodeRuneInString(format[i:])
+			i += w
+
+			if c != 'c' {
+				self.SkipSpace()
+			}
+			if c == '%' {
+				self.scanPercent()
+				continue // Do not consume an argument.
+			}
+			self.argLimit = self.limit
+			if f := self.count + self.maxWid; f < self.argLimit {
+				self.argLimit = f
+			}
+
+			if numProcessed >= len(a) { // out of operands
+				self.errorString("too few operands for format '%" + format[i-w:] + "'")
+				break
+			}
+			arg := a[numProcessed]
+
+			self.scanOne(c, arg)
+			numProcessed++
+			self.argLimit = self.limit
+		}
+		if numProcessed < len(a) {
+			self.errorString("too many operands")
+		}
+		return
+	}
+}
+
+// ssave holds the parts of ss that need to be
+// saved and restored on recursive scans.
+struct ssave {
+	validSave bool // is or was a part of an actual ss.
+	nlIsEnd   bool // whether newline terminates scan
+	nlIsSpace bool // whether newline counts as white space
+	argLimit  int  // max value of ss.count for this arg; argLimit <= limit
+	limit     int  // max value of ss.count.
+	maxWid    int  // width of this arg.
+}
+
+// space is a copy of the unicode.White_Space ranges,
+// to avoid depending on package unicode.
+var space = [][2]u16{
+	{0x0009, 0x000d},
+	{0x0020, 0x0020},
+	{0x0085, 0x0085},
+	{0x00a0, 0x00a0},
+	{0x1680, 0x1680},
+	{0x2000, 0x200a},
+	{0x2028, 0x2029},
+	{0x202f, 0x202f},
+	{0x205f, 0x205f},
+	{0x3000, 0x3000},
+}
+
+fn isSpace(r rune) bool {
+	if r >= 1<<16 {
+		return false
+	}
+	rx := u16(r)
+	for _, rng := range space {
+		if rx < rng[0] {
+			return false
+		}
+		if rx <= rng[1] {
+			return true
+		}
+	}
+	return false
+}
+
+// notSpace is the default scanning function used in Token.
+fn notSpace(r rune) bool {
+	return !isSpace(r)
+}
+
+// readRune is a structure to enable reading UTF-8 encoded code points
+// from an io.Reader. It is used if the Reader given to the scanner does
+// not already implement io.RuneScanner.
+struct readRune {
+	reader   io.Reader
+	buf      [utf8.UTFMax]byte // used only inside ReadRune
+	pending  int               // number of bytes in pendBuf; only >0 for bad UTF-8
+	pendBuf  [utf8.UTFMax]byte // bytes left over
+	peekRune rune              // if >=0 next rune; when <0 is ^(previous Rune)
+
+	// readByte returns the next byte from the input, which may be
+	// left over from a previous read if the UTF-8 was ill-formed.
+	mut fn readByte() (b byte, err error) {
+		if self.pending > 0 {
+			b = self.pendBuf[0]
+			copy(self.pendBuf[0:], self.pendBuf[1:])
+			self.pending--
+			return
+		}
+		n, err := io.ReadFull(self.reader, self.pendBuf[:1])
+		if n != 1 {
+			return 0, err
+		}
+		return self.pendBuf[0], err
+	}
+
+	// ReadRune returns the next UTF-8 encoded code point from the
+	// io.Reader inside r.
+	mut fn ReadRune() (rr rune, size int, err error) {
+		if self.peekRune >= 0 {
+			rr = self.peekRune
+			self.peekRune = ^self.peekRune
+			size = utf8.RuneLen(rr)
+			return
+		}
+		self.buf[0], err = self.readByte()
+		if err != nil {
+			return
+		}
+		if self.buf[0] < utf8.RuneSelf { // fast check for common ASCII case
+			rr = rune(self.buf[0])
+			size = 1 // Known to be 1.
+			// Flip the bits of the rune so it's available to UnreadRune.
+			self.peekRune = ^rr
+			return
+		}
+		var n int
+		for n = 1; !utf8.FullRune(self.buf[:n]); n++ {
+			self.buf[n], err = self.readByte()
+			if err != nil {
+				if err == io.EOF {
+					err = nil
+					break
+				}
+				return
+			}
+		}
+		rr, size = utf8.DecodeRune(self.buf[:n])
+		if size < n { // an error, save the bytes for the next read
+			copy(self.pendBuf[self.pending:], self.buf[size:n])
+			self.pending += n - size
+		}
+		// Flip the bits of the rune so it's available to UnreadRune.
+		self.peekRune = ^rr
+		return
+	}
+
+	mut fn UnreadRune() error {
+		if self.peekRune >= 0 {
+			return errors.New("fmt: scanning called UnreadRune with no rune available")
+		}
+		// Reverse bit flip of previously read rune to obtain valid >=0 state.
+		self.peekRune = ^self.peekRune
+		return nil
+	}
+}
+
+var ssFree = sync.Pool{
+	New: fn() any { return new(ss) },
+}
+
+// newScanState allocates a new ss struct or grab a cached one.
+fn newScanState(r io.Reader, nlIsSpace, nlIsEnd bool) (s *ss, old ssave) {
+	s = ssFree.Get().(*ss)
+	if rs, ok := r.(io.RuneScanner); ok {
+		s.rs = rs
+	} else {
+		s.rs = &readRune{reader: r, peekRune: -1}
+	}
+	s.nlIsSpace = nlIsSpace
+	s.nlIsEnd = nlIsEnd
+	s.atEOF = false
+	s.limit = hugeWid
+	s.argLimit = hugeWid
+	s.maxWid = hugeWid
+	s.validSave = true
+	s.count = 0
+	return
+}
+
+var errComplex = errors.New("syntax error scanning complex number")
+var errBool = errors.New("syntax error scanning boolean")
+
+fn indexRune(s string, r rune) int {
+	for i, c := range s {
+		if c == r {
+			return i
+		}
+	}
+	return -1
+}
+
+// Numerical elements
+const (
+	binaryDigits      = "01"
+	octalDigits       = "01234567"
+	decimalDigits     = "0123456789"
+	hexadecimalDigits = "0123456789aAbBcCdDeEfF"
+	sign              = "+-"
+	period            = "."
+	exponent          = "eEpP"
+)
+
+fn hasX(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] == 'x' || s[i] == 'X' {
+			return true
+		}
+	}
+	return false
+}
+
+// hexDigit returns the value of the hexadecimal digit.
+fn hexDigit(d rune) (int, bool) {
+	digit := int(d)
+	switch digit {
+	case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return digit - '0', true
+	case 'a', 'b', 'c', 'd', 'e', 'f':
+		return 10 + digit - 'a', true
+	case 'A', 'B', 'C', 'D', 'E', 'F':
+		return 10 + digit - 'A', true
+	}
+	return -1, false
+}
+
+const (
+	floatVerbs = "beEfFgGv"
+
+	hugeWid = 1 << 30
+
+	intBits     = 32 << (^uint(0) >> 63)
+	uintptrBits = 32 << (^uintptr(0) >> 63)
+)
+
+// errorHandler turns local panics into error returns.
+fn errorHandler(errp *error) {
+	if e := recover(); e != nil {
+		if se, ok := e.(scanError); ok { // catch local error
+			*errp = se.err
+		} else if eof, ok := e.(error); ok && eof == io.EOF { // out of input
+			*errp = eof
+		} else {
+			panic(e)
+		}
+	}
+}
+

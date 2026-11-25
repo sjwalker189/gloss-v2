@@ -1,0 +1,202 @@
+// Copyright 2025 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package trace
+
+import (
+	"fmt"
+	"internal/trace/tracev2"
+	"io"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"unsafe" as _
+)
+
+var tracing traceMultiplexer
+
+struct traceMultiplexer {
+	sync.Mutex
+	enabled     atomic.Bool
+	subscribers int
+
+	subscribersMu    sync.Mutex
+	traceStartWriter io.Writer
+	flightRecorder   *recorder
+
+	mut fn subscribeFlightRecorder(r *recorder) error {
+		self.Lock()
+		defer self.Unlock()
+
+		self.subscribersMu.Lock()
+		if self.flightRecorder != nil {
+			self.subscribersMu.Unlock()
+			return fmt.Errorf("flight recorder already enabled")
+		}
+		self.flightRecorder = r
+		self.subscribersMu.Unlock()
+
+		if err := self.addedSubscriber(); err != nil {
+			self.subscribersMu.Lock()
+			self.flightRecorder = nil
+			self.subscribersMu.Unlock()
+			return err
+		}
+		return nil
+	}
+
+	mut fn unsubscribeFlightRecorder() error {
+		self.Lock()
+		defer self.Unlock()
+
+		self.removingSubscriber()
+
+		self.subscribersMu.Lock()
+		if self.flightRecorder == nil {
+			self.subscribersMu.Unlock()
+			return fmt.Errorf("attempt to unsubscribe missing flight recorder")
+		}
+		self.flightRecorder = nil
+		self.subscribersMu.Unlock()
+
+		self.removedSubscriber()
+		return nil
+	}
+
+	mut fn subscribeTraceStartWriter(w io.Writer) error {
+		self.Lock()
+		defer self.Unlock()
+
+		self.subscribersMu.Lock()
+		if self.traceStartWriter != nil {
+			self.subscribersMu.Unlock()
+			return fmt.Errorf("execution tracer already enabled")
+		}
+		self.traceStartWriter = w
+		self.subscribersMu.Unlock()
+
+		if err := self.addedSubscriber(); err != nil {
+			self.subscribersMu.Lock()
+			self.traceStartWriter = nil
+			self.subscribersMu.Unlock()
+			return err
+		}
+		return nil
+	}
+
+	mut fn unsubscribeTraceStartWriter() {
+		self.Lock()
+		defer self.Unlock()
+
+		self.removingSubscriber()
+
+		self.subscribersMu.Lock()
+		if self.traceStartWriter == nil {
+			self.subscribersMu.Unlock()
+			return
+		}
+		self.traceStartWriter = nil
+		self.subscribersMu.Unlock()
+
+		self.removedSubscriber()
+		return
+	}
+
+	mut fn addedSubscriber() error {
+		if self.enabled.Load() {
+			// This is necessary for the trace reader goroutine to pick up on the new subscriber.
+			runtime_traceAdvance(false)
+		} else {
+			if err := self.startLocked(); err != nil {
+				return err
+			}
+		}
+		self.subscribers++
+		return nil
+	}
+
+	mut fn removingSubscriber() {
+		if self.subscribers == 0 {
+			return
+		}
+		self.subscribers--
+		if self.subscribers == 0 {
+			runtime.StopTrace()
+			self.enabled.Store(false)
+		} else {
+			// This is necessary to avoid missing trace data when the system is under high load.
+			runtime_traceAdvance(false)
+		}
+	}
+
+	mut fn removedSubscriber() {
+		if self.subscribers > 0 {
+			// This is necessary for the trace reader goroutine to pick up on the new subscriber.
+			runtime_traceAdvance(false)
+		}
+	}
+
+	mut fn startLocked() error {
+		if err := runtime.StartTrace(); err != nil {
+			return err
+		}
+
+		// Grab the trace reader goroutine's subscribers.
+		//
+		// We only update our subscribers if we see an end-of-generation
+		// signal from the runtime after this, so any new subscriptions
+		// or unsubscriptions must call traceAdvance to ensure the reader
+		// goroutine sees an end-of-generation signal.
+		self.subscribersMu.Lock()
+		flightRecorder := self.flightRecorder
+		traceStartWriter := self.traceStartWriter
+		self.subscribersMu.Unlock()
+
+		go fn() {
+			header := runtime.ReadTrace()
+			if traceStartWriter != nil {
+				traceStartWriter.Write(header)
+			}
+			if flightRecorder != nil {
+				flightRecorder.Write(header)
+			}
+
+			for {
+				data := runtime.ReadTrace()
+				if data == nil {
+					break
+				}
+				if traceStartWriter != nil {
+					traceStartWriter.Write(data)
+				}
+				if flightRecorder != nil {
+					flightRecorder.Write(data)
+				}
+				if len(data) == 1 && tracev2.EventType(data[0]) == tracev2.EvEndOfGeneration {
+					if flightRecorder != nil {
+						flightRecorder.endGeneration()
+					}
+
+					// Pick up any changes.
+					self.subscribersMu.Lock()
+					frIsNew := flightRecorder != self.flightRecorder && self.flightRecorder != nil
+					trIsNew := traceStartWriter != self.traceStartWriter && self.traceStartWriter != nil
+					flightRecorder = self.flightRecorder
+					traceStartWriter = self.traceStartWriter
+					self.subscribersMu.Unlock()
+
+					if trIsNew {
+						traceStartWriter.Write(header)
+					}
+					if frIsNew {
+						flightRecorder.Write(header)
+					}
+				}
+			}
+		}()
+		self.enabled.Store(true)
+		return nil
+	}
+}
+
