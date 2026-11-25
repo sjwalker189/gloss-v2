@@ -36,7 +36,19 @@ var ToolchainVersion = runtime.Version()
 type gcToolchain struct{}
 
 func (gcToolchain) compiler() string {
-	return base.Tool("compile")
+	return base.Tool(compilerTool())
+}
+
+// compilerTool returns the name of the compiler: glossc, the self-hosted
+// Gloss compiler (doc/gloss/selfhost.md), if it is installed, unless
+// GLOSSBOOTSTRAP=1 asks for the bootstrap compiler, compile.
+func compilerTool() string {
+	if os.Getenv("GLOSSBOOTSTRAP") != "1" {
+		if _, err := base.ToolPath("glossc"); err == nil {
+			return "glossc"
+		}
+	}
+	return "compile"
 }
 
 func (gcToolchain) linker() string {
@@ -134,7 +146,7 @@ func (gcToolchain) gc(b *Builder, a *Action, archive string, importcfg, embedcfg
 		defaultGcFlags = append(defaultGcFlags, fmt.Sprintf("-c=%d", c))
 	}
 
-	args := []any{cfg.BuildToolexec, base.Tool("compile"), "-o", ofile, "-trimpath", a.trimpath(), defaultGcFlags, gcflags}
+	args := []any{cfg.BuildToolexec, base.Tool(compilerTool()), "-o", ofile, "-trimpath", a.trimpath(), defaultGcFlags, gcflags}
 	if p.Internal.LocalPrefix == "" {
 		args = append(args, "-nolocalimports")
 	} else {
@@ -622,6 +634,9 @@ func (gcToolchain) ld(b *Builder, root *Action, targetPath, importcfg, mainpkg s
 		// Rely on the external build id instead.
 		if !platform.MustLinkExternal(cfg.Goos, cfg.Goarch, false) {
 			ldflags = append(ldflags, "-X=cmd/internal/objabi.buildID="+root.buildID)
+			// Gloss: the self-hosted compiler's objabi, translated from
+			// cmd/internal/objabi (ignored by other tools).
+			ldflags = append(ldflags, "-X=cmd/glossc/goport/internal/objabi.buildID="+root.buildID)
 		}
 	}
 

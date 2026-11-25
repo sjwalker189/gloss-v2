@@ -1538,8 +1538,13 @@ func (p *porter) forwardMethods(x *fixer, f *portFile) {
 			}
 		}
 		if b.Len() > 0 {
-			// Import the packages the methods' types name.
+			// Import the packages the methods' types name, in order.
+			var paths []string
 			for path := range p.typePkgs {
+				paths = append(paths, path)
+			}
+			sort.Strings(paths)
+			for _, path := range paths {
 				if !importsPath(f.ast, path) && !added[path] {
 					added[path] = true
 					e := x.end(f.ast.PkgName)

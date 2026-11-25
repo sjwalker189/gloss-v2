@@ -13,7 +13,18 @@ PATH=$GOROOT/bin:$PATH
 export PATH
 
 cd "$GOROOT/src"
-go install cmd/go cmd/compile cmd/link cmd/asm cmd/compile/glosstool
+# The toolchain is built by the bootstrap compiler, cmd/compile.
+GLOSSBOOTSTRAP=1 go install cmd/go cmd/compile cmd/link cmd/asm cmd/compile/glosstool
+# glossc, the self-hosted compiler: the go command uses it when it is
+# installed (GLOSSBOOTSTRAP=1 uses cmd/compile). It is installed only if
+# its translation (cmd/glossc/goport) is of the current compiler.
+goport=$GOROOT/src/cmd/glossc/goport
+if [ "$(cat "$goport/SOURCES" 2>/dev/null)" = "$("$goport/stamp.sh")" ]; then
+	GLOSSBOOTSTRAP=1 go install cmd/glossc
+else
+	rm -f "$GOROOT/pkg/tool/$(go env GOHOSTOS)_$(go env GOHOSTARCH)/glossc"
+	echo "gloss: glossc is out of date with cmd/compile: run src/cmd/glossc/goport/port.sh (using cmd/compile until then)"
+fi
 # bin/gloss is bin/go under the name the toolchain looks for.
 [ -L "$GOROOT/bin/gloss" ] || ln -sf go "$GOROOT/bin/gloss"
 echo "gloss: $("$GOROOT/bin/gloss" version)"

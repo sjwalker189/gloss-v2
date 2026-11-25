@@ -115,3 +115,7 @@ for p in "${pkgs[@]}"; do
 	esac
 	prune "$p"
 done
+# What the translations are made from (see stamp.sh), when all are made.
+if [ $# -eq 0 ]; then
+	"$here/stamp.sh" >"$here/SOURCES"
+fi
