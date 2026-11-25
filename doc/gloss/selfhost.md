@@ -69,9 +69,12 @@ starts. Compile time is measured with misc/gloss/perf at every gate.
 
 ### M0: Ground rules (days)
 
-- **Location.** Move `gloss-compiler` into this repository as
-  `src/cmd/glossc` and put it under version control. It is a program
-  built by v1 with `gloss build`.
+- **Location** (done 2026-11-25). `src/cmd/glossc` started as a copy of
+  the standalone `gloss-compiler` project, which stays as it was. It is
+  a program built by v1 with `gloss build`; its packages import each
+  other by relative path (`"./syntax"`), which in the Gloss tree name
+  the tree's packages (`cmd/glossc/syntax`) under both `go` and
+  `gloss`.
 - **Bootstrap.** v1, the Go fork, is the bootstrap compiler. glossc's
   source may use only what v1 compiles. Later, the rule becomes "what
   the previous glossc release compiles", as Go's is.

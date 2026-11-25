@@ -733,6 +733,13 @@ func loadImport(ld *modload.Loader, ctx context.Context, opts PackageOpts, pre *
 
 	if parent != nil {
 		path = glossImportPath(parent, path)
+		if build.IsLocalImport(path) && parent.Goroot && hasGlossFiles(parent.GoFiles, parent.TestGoFiles, parent.XTestGoFiles) {
+			// Gloss: "./syntax" in the tree's cmd/glossc is cmd/glossc/syntax,
+			// with modules (go) or without (gloss).
+			if ip, ok := glossTreeImportPath(filepath.Join(parent.Dir, path)); ok {
+				path = ip
+			}
+		}
 		if !cfg.Gloss && build.IsLocalImport(path) && !parent.Internal.Local && hasGlossFiles(parent.GoFiles, parent.TestGoFiles, parent.XTestGoFiles) {
 			// Gloss: import "./syntax" in module app is import "app/syntax".
 			p := &Package{PackagePublic: PackagePublic{ImportPath: path, Incomplete: true}}
@@ -806,7 +813,9 @@ func loadImport(ld *modload.Loader, ctx context.Context, opts PackageOpts, pre *
 		setCmdline(p)
 	} else {
 		p = new(Package)
-		p.Internal.Local = build.IsLocalImport(path)
+		// Gloss: a relative path to a package of the Gloss tree names
+		// the tree's package (see glossTreeImportPath), which isn't local.
+		p.Internal.Local = build.IsLocalImport(path) && !(cfg.Gloss && !strings.HasPrefix(importPath, "_/"))
 		p.ImportPath = importPath
 		packageCache[importPath] = p
 
@@ -934,6 +943,11 @@ func loadPackageData(ld *modload.Loader, ctx context.Context, path, parentPath, 
 		} else if build.IsLocalImport(path) {
 			r.dir = filepath.Join(parentDir, path)
 			r.path = dirToImportPath(r.dir)
+			if cfg.Gloss {
+				if ip, ok := glossTreeImportPath(r.dir); ok {
+					r.path = ip
+				}
+			}
 		} else if mode&ResolveImport != 0 {
 			// We do our own path resolution, because we want to
 			// find out the key to use in packageCache without the
@@ -3757,6 +3771,18 @@ func hasGlossFiles(lists ...[]string) bool {
 		}
 	}
 	return false
+}
+
+// glossTreeImportPath returns the import path of the directory dir if it
+// is in the Gloss tree ($GOROOT/src): a relative import there, such as
+// "./syntax" in cmd/glossc, names the tree's package cmd/glossc/syntax,
+// not a local package.
+func glossTreeImportPath(dir string) (string, bool) {
+	rel, err := filepath.Rel(cfg.GOROOTsrc, dir)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", false
+	}
+	return filepath.ToSlash(rel), true
 }
 
 // glossRelativeImport returns the relative import that likely means path,

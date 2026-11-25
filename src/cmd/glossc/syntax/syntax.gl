@@ -1,0 +1,516 @@
+package syntax
+
+// An element whose closing tag (or `/>`) has not been reached yet.
+struct Element {
+	// Brace depth when the element was opened. Code inside `{...}` within
+	// the element runs deeper than this.
+	braceDepth int
+	// Still between `<name` and the `>` / `/>` that ends the opening tag.
+	inOpenTag bool
+}
+
+struct Lexer {
+	src    string
+	pos    int
+	tokens List<Token>
+
+	// Kind of the last non-trivia token, and how many generic `<` are open.
+	prev         TokenKind
+	genericDepth int
+
+	braceDepth int
+	elements   List<Element>
+
+	pub mut fn tokenize() []Token {
+		for self.pos < len(self.src) {
+			ch := self.src[self.pos]
+
+			// Between an element's tags everything up to `<` or `{` is text.
+			// `{` drops through to code mode below.
+			if self.inElementContent() && ch != '{' {
+				if ch == '<' {
+					self.readTagInContent()
+				} else {
+					self.readElementText()
+				}
+				continue
+			}
+
+			// Attributes inside `<name ...>`. `{` drops through to code mode.
+			if self.inOpenTag() && ch != '{' {
+				self.readTagPart()
+				continue
+			}
+
+			switch {
+			case isWhitespace(ch): self.readWhitespace()
+			case isUpperCase(ch): self.readTypeIdent()
+			case isLowerCase(ch) || ch == '_': self.readIdent()
+			case isDigit(ch): self.readNumber()
+			default: {
+					switch ch {
+					case '"': self.readString('"')
+					case '`': self.readString('`')
+					case '\'': self.readChar()
+					case '.': self.consume(Period)
+					case ',': self.consume(Comma)
+					case ';': {
+							self.genericDepth = 0
+							self.consume(SemiColon)
+						}
+					case '(': self.consume(LParen)
+					case ')': self.consume(RParen)
+					case '{': {
+							self.genericDepth = 0
+							self.braceDepth += 1
+							self.consume(LBrace)
+						}
+					case '}': {
+							self.genericDepth = 0
+							if self.braceDepth > 0 {
+								self.braceDepth -= 1
+							}
+							self.consume(RBrace)
+						}
+					case '[': self.consume(LBracket)
+					case ']': self.consume(RBracket)
+					case '^': self.consume(Caret)
+					case '~': self.consume(BitwiseNot)
+					case ':': self.consumeOr('=', Declare, Colon)
+					case '!': self.consumeOr('=', NotEq, Bang)
+					case '+': self.consumeOr('=', PlusAssign, Plus)
+					case '-': self.consumeOr('=', MinusAssign, Minus)
+					case '*': self.consumeOr('=', MulAssign, Mul)
+					case '%': self.consumeOr('=', ModAssign, Mod)
+					case '&': self.consumeOr('&', And, BitwiseAnd)
+					case '|': self.consumeOr('|', Or, BitwiseOr)
+					case '=': {
+							switch self.peek() {
+							case '=': self.consumeN(Eq, 2)
+							case '>': self.consumeN(FatArrow, 2)
+							default: self.consume(Assign)
+							}
+						}
+					case '<': {
+							switch {
+							case !endsOperand(self.prev) && isLetter(self.peek()): self.readOpenTag()
+							case maybeExpectingGenericParameters(self.prev): {
+									self.genericDepth += 1
+									self.consume(LAngle)
+								}
+							case self.peek() == '=': self.consumeN(LtEq, 2)
+							case self.peek() == '<': self.consumeN(BitshiftL, 2)
+							default: self.consume(Lt)
+							}
+						}
+					case '>': {
+							// Inside generic args each `>` closes one level, so
+							// `List<List<int>>` ends in two RAngles, not BitshiftR.
+							switch {
+							case self.genericDepth > 0: {
+									self.genericDepth -= 1
+									self.consume(RAngle)
+								}
+							case self.peek() == '=': self.consumeN(GtEq, 2)
+							case self.peek() == '>': self.consumeN(BitshiftR, 2)
+							default: self.consume(Gt)
+							}
+						}
+					case '/': {
+							switch self.peek() {
+							case '/': self.readLineComment()
+							case '*': self.readBlockComment()
+							case '=': self.consumeN(DivAssign, 2)
+							default: self.consume(Div)
+							}
+						}
+					default: self.consume(Error)
+					}
+				}
+			}
+		}
+
+		self.push(EOF, self.pos, 0)
+
+		return self.tokens
+	}
+
+	// ---- Elements ----
+
+	fn inElementContent() bool {
+		n := len(self.elements)
+		return n > 0 && !self.elements[n - 1].inOpenTag && self.braceDepth == self.elements[n - 1].braceDepth
+	}
+
+	fn inOpenTag() bool {
+		n := len(self.elements)
+		return n > 0 && self.elements[n - 1].inOpenTag && self.braceDepth == self.elements[n - 1].braceDepth
+	}
+
+	mut fn popElement() {
+		self.elements = self.elements[:len(self.elements) - 1]
+	}
+
+	// `<name`
+	mut fn readOpenTag() {
+		self.consume(ElementOpenStart)
+		self.readElementIdent()
+		self.elements.push(Element(braceDepth: self.braceDepth, inOpenTag: true))
+	}
+
+	// `<` seen between tags: a child element or this element's closing tag.
+	mut fn readTagInContent() {
+		next := self.peek()
+		switch {
+		case next == '/': self.readCloseTag()
+		case isLetter(next): self.readOpenTag()
+		default: self.consume(Error)
+		}
+	}
+
+	// `</name>`
+	mut fn readCloseTag() {
+		self.consumeN(ElementCloseStart, 2)
+		self.readInlineWhitespace()
+		if !isLetter(self.at(self.pos)) {
+			self.push(Error, self.pos, 0)
+			return
+		}
+		self.readElementIdent()
+		self.readInlineWhitespace()
+		if self.at(self.pos) != '>' {
+			self.push(Error, self.pos, 0)
+			return
+		}
+		self.consume(ElementCloseEnd)
+		self.popElement()
+	}
+
+	// One token from inside `<name ...>`: an attribute name, `=`, a string
+	// value, or the `>` / `/>` that ends the tag.
+	mut fn readTagPart() {
+		ch := self.src[self.pos]
+		n := len(self.elements)
+		switch {
+		case isWhitespace(ch): self.readWhitespace()
+		case ch == '>': {
+				self.consume(ElementOpenEnd)
+				self.elements[n - 1].inOpenTag = false
+			}
+		case ch == '/' && self.peek() == '>': {
+				self.consumeN(ElementVoidEnd, 2)
+				self.popElement()
+			}
+		case ch == '=': self.consume(Assign)
+		case ch == '"': self.readString('"')
+		case isLetter(ch): self.readAttributeName()
+		default: self.consume(Error)
+		}
+	}
+
+	mut fn readInlineWhitespace() {
+		if isWhitespace(self.at(self.pos)) {
+			self.readWhitespace()
+		}
+	}
+
+	// Tag names may be dotted: `ui.Button`.
+	mut fn readElementIdent() {
+		start := self.pos
+		self.advanceWhile(ch => isLetter(ch) || isDigit(ch) || ch == '.')
+		self.push(ElementIdent, start, self.pos - start)
+	}
+
+	mut fn readAttributeName() {
+		start := self.pos
+		self.advanceWhile(ch => isLetter(ch) || isDigit(ch) || ch == '-')
+		self.push(ElementAttr, start, self.pos - start)
+	}
+
+	mut fn readElementText() {
+		start := self.pos
+		self.advanceWhile(ch => ch != '<' && ch != '{')
+		self.push(ElementText, start, self.pos - start)
+	}
+
+	// Byte after the current one, or 0 at end of input.
+	fn peek() byte {
+		return self.at(self.pos + 1)
+	}
+
+	fn at(i int) byte {
+		if i < len(self.src) {
+			return self.src[i]
+		}
+		return 0
+	}
+
+	// Emits `two` (2 bytes) if the next byte is `next`, otherwise `one` (1 byte).
+	mut fn consumeOr(next byte, two TokenKind, one TokenKind) {
+		if self.peek() == next {
+			self.consumeN(two, 2)
+		} else {
+			self.consume(one)
+		}
+	}
+
+	mut fn consumeN(kind TokenKind, n int) {
+		self.push(kind, self.pos, n)
+		self.pos += n
+	}
+
+	mut fn consume(kind TokenKind) {
+		length := utf8_len(self.src[self.pos])
+		if self.pos + length > len(self.src) {
+			length = len(self.src) - self.pos
+		}
+		self.push(kind, self.pos, length)
+		self.pos += length
+	}
+
+	mut fn readWhitespace() {
+		start := self.pos
+		self.advanceWhile(ch => isWhitespace(ch))
+		self.push(Whitespace, start, self.pos - start)
+	}
+
+	mut fn readLineComment() {
+		start := self.pos
+		self.advanceWhile(ch => ch != '\n')
+		self.push(Comment, start, self.pos - start)
+	}
+
+	mut fn readBlockComment() {
+		start := self.pos
+		self.pos += 2
+		for self.pos < len(self.src) {
+			if self.src[self.pos] == '*' && self.peek() == '/' {
+				self.pos += 2
+				self.push(Comment, start, self.pos - start)
+				return
+			}
+			self.pos += 1
+		}
+		// Unterminated block comment.
+		self.push(Error, start, self.pos - start)
+	}
+
+	mut fn readTypeIdent() {
+		start := self.pos
+		self.advanceWhile(isIdentChar)
+		self.push(TypeIdent, start, self.pos - start)
+	}
+
+	mut fn readIdent() {
+		start := self.pos
+		self.advanceWhile(isIdentChar)
+		text := self.src[start:self.pos]
+		kind := match keyword(text) {
+			Some(k) => k,
+			None    => match text {
+				"true"  => TokenKind.True,
+				"false" => TokenKind.False,
+				"nil"   => TokenKind.Nil,
+				_       => TokenKind.Ident,
+			},
+		}
+		self.push(kind, start, self.pos - start)
+	}
+
+	// Int:   123, 1_000, 0x1F, 0o17, 0b1010
+	// Float: 1.5, 1e9, 2.5e-3
+	mut fn readNumber() {
+		start := self.pos
+
+		if self.src[self.pos] == '0' {
+			radix := self.peek()
+			if radix == 'x' || radix == 'o' || radix == 'b' {
+				self.pos += 2
+				digits := self.pos
+				self.advanceWhile(ch => ch == '_' || isHexDigit(ch))
+				if self.pos == digits {
+					self.push(Error, start, self.pos - start)
+				} else {
+					self.push(Int, start, self.pos - start)
+				}
+				return
+			}
+		}
+
+		kind := TokenKind.Int
+		self.advanceWhile(ch => ch == '_' || isDigit(ch))
+
+		// Only a fraction if a digit follows the '.', so `1.method()` and
+		// `0..n` still lex as Int Period.
+		if self.at(self.pos) == '.' && isDigit(self.peek()) {
+			kind = TokenKind.Float
+			self.pos += 1
+			self.advanceWhile(ch => ch == '_' || isDigit(ch))
+		}
+
+		if self.at(self.pos) == 'e' || self.at(self.pos) == 'E' {
+			next := self.peek()
+			sign := next == '+' || next == '-'
+			if isDigit(next) || (sign && isDigit(self.at(self.pos + 2))) {
+				kind = TokenKind.Float
+				self.pos += 1
+				if sign {
+					self.pos += 1
+				}
+				self.advanceWhile(isDigit)
+			}
+		}
+
+		self.push(kind, start, self.pos - start)
+	}
+
+	// Double-quoted strings support backslash escapes and end at a newline;
+	// backtick strings are raw and may span lines.
+	mut fn readString(quote byte) {
+		start := self.pos
+		self.pos += 1
+		for self.pos < len(self.src) {
+			ch := self.src[self.pos]
+			if ch == quote {
+				self.pos += 1
+				self.push(String, start, self.pos - start)
+				return
+			}
+			if quote == '"' && ch == '\n' {
+				break
+			}
+			if quote == '"' && ch == '\\' {
+				self.pos += 1
+			}
+			self.pos += 1
+		}
+		// Unterminated string.
+		if self.pos > len(self.src) {
+			self.pos = len(self.src)
+		}
+		self.push(Error, start, self.pos - start)
+	}
+
+	mut fn readChar() {
+		start := self.pos
+		self.pos += 1
+		for self.pos < len(self.src) {
+			ch := self.src[self.pos]
+			if ch == '\'' {
+				self.pos += 1
+				self.push(Char, start, self.pos - start)
+				return
+			}
+			if ch == '\n' {
+				break
+			}
+			if ch == '\\' {
+				self.pos += 1
+			}
+			self.pos += 1
+		}
+		// Unterminated char literal.
+		if self.pos > len(self.src) {
+			self.pos = len(self.src)
+		}
+		self.push(Error, start, self.pos - start)
+	}
+
+	mut fn push(kind TokenKind, start int, len int) {
+		if kind != Whitespace && kind != Comment {
+			self.prev = kind
+		}
+		self.tokens.push(Token(
+			kind: kind,
+			start: u32(start),
+			len: u32(len),
+		))
+	}
+
+	mut fn advanceWhile(cond fn(u8) bool) {
+		for self.pos < len(self.src) {
+			if cond(self.src[self.pos]) {
+				self.pos += 1
+			} else {
+				break
+			}
+		}
+	}
+}
+
+// All tokens of `src`, trivia included, ending with EOF.
+pub fn tokenize(src string) []Token {
+	lexer := newLexer(src)
+	return lexer.tokenize()
+}
+
+pub fn newLexer(src string) Lexer {
+	return Lexer(
+		src: src,
+		tokens: make(List<Token>, 0, len(src) / 3 + 16),
+	)
+}
+
+// Helpers
+
+// Whether a token can end an operand. After one, `<` is a comparison
+// (`a < b`, `f() < 3`); anywhere else `<name` starts an element
+// (`return <div>`, `x := <br/>`, `(<li>`).
+fn endsOperand(prev TokenKind) bool {
+	return prev == Ident || prev == TypeIdent || prev == True || prev == False ||
+		prev == Nil || prev == Int || prev == Float || prev == String || prev == Char ||
+		prev == RParen || prev == RBracket || prev == RAngle ||
+		prev == ElementCloseEnd || prev == ElementVoidEnd
+}
+
+// A `<` directly after a type name (`List<`, `Option<`) opens generic
+// arguments; anywhere else it is a comparison or shift.
+fn maybeExpectingGenericParameters(prev TokenKind) bool {
+	return match prev {
+		TypeIdent => true,
+		_         => false,
+	}
+}
+
+fn isWhitespace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 0x0c || c == 0x0b
+}
+
+fn isDigit(c byte) bool {
+	return c >= '0' && c <= '9'
+}
+
+fn isHexDigit(c byte) bool {
+	return isDigit(c) || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
+fn isIdentChar(c byte) bool {
+	return c == '_' || isLetter(c) || isDigit(c)
+}
+
+fn isUpperCase(c byte) bool {
+	return c >= 'A' && c <= 'Z'
+}
+
+fn isLowerCase(c byte) bool {
+	return c >= 'a' && c <= 'z'
+}
+
+fn isLetter(c byte) bool {
+	return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
+}
+
+// Length in bytes of the UTF-8 sequence starting with lead byte `c` (so an
+// unknown multibyte char becomes one Error_Token, not several).
+fn utf8_len(c byte) int {
+	switch {
+	case c <= 0x7f:
+		return 1
+	case c >= 0xc0 && c <= 0xdf:
+		return 2
+	case c >= 0xe0 && c <= 0xef:
+		return 3
+	default:
+		return 4
+	}
+}

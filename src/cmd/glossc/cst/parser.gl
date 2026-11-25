@@ -1,0 +1,1337 @@
+package cst
+
+import "../syntax"
+
+// Parses `src` into a lossless tree. Never fails: syntax errors are recorded
+// in Tree.errors(), and tokens that fit nowhere are wrapped in Error nodes.
+pub fn parse(src string) Tree {
+	tokens := syntax.tokenize(src)
+	p := Parser(
+		tokens: tokens,
+		pos: 0,
+		b: Builder(
+			tree: Tree(
+				src: src,
+				tokens: tokens,
+				nodes: make(List<NodeData>, 0, len(tokens) / 2 + 8),
+				children: make(List<Child>, 0, len(tokens) * 2),
+				errors: make(List<SyntaxError>, 0, 4),
+				rootIndex: 0,
+			),
+			pending: make(List<Child>, 0, 64),
+			open: make(List<OpenNode>, 0, 32),
+		),
+	)
+	p.sourceFile()
+	tree := p.b.tree
+	tree.rootIndex = len(tree.nodes) - 1
+	return tree
+}
+
+// Recursive descent, with precedence climbing for binary operators.
+//
+// The grammar works on significant tokens only. Trivia is added to the tree
+// just before the next significant token or node, so it ends up in the
+// innermost node that is open at that point.
+//
+// A line break ends a statement: binary operators and postfix `(`, `[` and
+// `.` must be on the same line as the operand they continue.
+struct Parser {
+	tokens []syntax.Token
+	pos    int // raw index of the first token not yet in the tree
+	b      Builder
+
+	// ---- Tokens ----
+
+	// Raw index of the nth significant token from `pos` (EOF if none).
+	fn nthIndex(n int) int {
+		last := len(self.tokens) - 1
+		remaining := n
+		for i := self.pos; i < last; i += 1 {
+			if !syntax.isTrivia(self.tokens[i].kind) {
+				if remaining == 0 {
+					return i
+				}
+				remaining -= 1
+			}
+		}
+		return last
+	}
+
+	fn nth(n int) syntax.TokenKind {
+		return self.tokens[self.nthIndex(n)].kind
+	}
+
+	fn current() syntax.TokenKind {
+		return self.nth(0)
+	}
+
+	fn at(kind syntax.TokenKind) bool {
+		return self.current() == kind
+	}
+
+	fn atEOF() bool {
+		return self.at(EOF)
+	}
+
+	fn currentStart() u32 {
+		return self.tokens[self.nthIndex(0)].start
+	}
+
+	fn currentText() string {
+		t := self.tokens[self.nthIndex(0)]
+		return self.b.tree.src[t.start:t.start + t.len]
+	}
+
+	// Whether a line break separates the current token from the previous
+	// significant one.
+	fn newlineBefore() bool {
+		for i := self.nthIndex(0) - 1; i >= 0 && syntax.isTrivia(self.tokens[i].kind); i -= 1 {
+			t := self.tokens[i]
+			if hasNewline(self.b.tree.src[t.start:t.start + t.len]) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// ---- Tree building ----
+
+	mut fn flushTrivia() {
+		last := len(self.tokens) - 1
+		for self.pos < last && syntax.isTrivia(self.tokens[self.pos].kind) {
+			self.b.token(self.pos)
+			self.pos += 1
+		}
+	}
+
+	mut fn bump() {
+		self.flushTrivia()
+		if self.pos < len(self.tokens) - 1 {
+			self.b.token(self.pos)
+			self.pos += 1
+		}
+	}
+
+	mut fn eat(kind syntax.TokenKind) bool {
+		if self.at(kind) {
+			self.bump()
+			return true
+		}
+		return false
+	}
+
+	mut fn expect(kind syntax.TokenKind, what string) bool {
+		if self.eat(kind) {
+			return true
+		}
+		self.error("expected " + what)
+		return false
+	}
+
+	mut fn start(kind NodeKind) {
+		self.flushTrivia()
+		self.b.startNode(kind)
+	}
+
+	mut fn checkpoint() int {
+		self.flushTrivia()
+		return self.b.checkpoint()
+	}
+
+	mut fn startAt(checkpoint int, kind NodeKind) {
+		self.b.startNodeAt(checkpoint, kind)
+	}
+
+	mut fn finish() {
+		self.b.finishNode(self.currentStart())
+	}
+
+	// ---- Errors ----
+
+	// Records an error at the current token. Only the first error at a
+	// position is kept, so one mistake doesn't report a cascade.
+	mut fn error(message string) {
+		start := self.currentStart()
+		n := len(self.b.tree.errors)
+		if n > 0 && self.b.tree.errors[n - 1].start == start {
+			return
+		}
+		self.b.tree.errors.push(SyntaxError(message: message, start: start))
+	}
+
+	mut fn errorBump(message string) {
+		self.error(message)
+		self.start(NodeKind.Error)
+		self.bump()
+		self.finish()
+	}
+
+	// Whether the current token closes an enclosing construct, so an error
+	// there should not consume it.
+	fn atCloser() bool {
+		switch self.current() {
+		case RParen, RBracket, RBrace, Comma, SemiColon, Colon, FatArrow, EOF:
+			return true
+		default:
+			return false
+		}
+	}
+
+	// ---- Declarations ----
+
+	mut fn sourceFile() {
+		// Opened before any trivia is flushed: the root has no parent to
+		// hold a leading comment.
+		self.b.startNode(SourceFile)
+		if self.at(Package) {
+			self.packageClause()
+		} else {
+			self.error("expected `package` clause")
+		}
+		for !self.atEOF() {
+			before := self.nthIndex(0)
+			self.declaration()
+			if self.nthIndex(0) == before {
+				self.errorBump("expected a declaration")
+			}
+		}
+		self.flushTrivia()
+		self.finish()
+	}
+
+	mut fn packageClause() {
+		self.start(PackageClause)
+		self.bump()
+		self.expect(Ident, "package name")
+		self.finish()
+	}
+
+	// Kind of the declaration starting at the current token, past modifiers.
+	fn declarationKeyword() syntax.TokenKind {
+		i := 0
+		for isModifier(self.nth(i)) {
+			i += 1
+		}
+		return self.nth(i)
+	}
+
+	mut fn declaration() {
+		switch self.declarationKeyword() {
+		case Import: self.importDecl()
+		case Fn: self.fnDecl()
+		case Struct: self.structDecl()
+		case Enum: self.enumDecl()
+		case Interface: self.interfaceDecl()
+		case Type: self.typeDecl()
+		case Const: self.varDecl(ConstDecl)
+		case Var: self.varDecl(VarDecl)
+		default: {
+				// Skip to the next token that can start a declaration.
+				self.error("expected a declaration")
+				self.start(NodeKind.Error)
+				self.bump()
+				for !self.atEOF() && !startsDeclaration(self.current()) {
+					self.bump()
+				}
+				self.finish()
+			}
+		}
+	}
+
+	mut fn modifiers() {
+		for isModifier(self.current()) {
+			self.bump()
+		}
+	}
+
+	// `import "path" [as name]`
+	mut fn importDecl() {
+		self.start(ImportDecl)
+		self.modifiers()
+		self.bump()
+		self.expect(String, "import path")
+		if self.eat(As) {
+			self.expect(Ident, "import name")
+		}
+		self.finish()
+	}
+
+	// `[pub] [mut] [extern] fn name<T>(params) Result { body }`. The body is
+	// optional: interface methods and extern functions have none.
+	mut fn fnDecl() {
+		self.start(FnDecl)
+		self.modifiers()
+		self.expect(Fn, "`fn`")
+		if !self.eat(Ident) && !self.eat(TypeIdent) {
+			self.error("expected function name")
+		}
+		if self.at(LAngle) || self.at(Lt) {
+			self.genericParams()
+		}
+		if self.at(LParen) {
+			self.paramList()
+		} else {
+			self.error("expected `(`")
+		}
+		if self.atTypeStart() && !self.newlineBefore() {
+			self.typeRef()
+		}
+		if self.at(LBrace) {
+			self.block()
+		}
+		self.finish()
+	}
+
+	// `<T, U Constraint>`. A `<` after a lowercase name lexes as Lt and its
+	// `>` as Gt, so both spellings are accepted.
+	mut fn genericParams() {
+		self.start(GenericParamList)
+		self.bump()
+		for !self.atGenericClose() && !self.atEOF() {
+			before := self.nthIndex(0)
+			self.start(GenericParam)
+			if !self.eat(TypeIdent) && !self.eat(Ident) {
+				self.error("expected type parameter name")
+			}
+			if self.atTypeStart() {
+				self.typeRef()
+			}
+			self.finish()
+			if self.nthIndex(0) == before {
+				self.errorBump("expected type parameter")
+			}
+			if !self.eat(Comma) {
+				break
+			}
+		}
+		if !self.eat(RAngle) && !self.eat(Gt) {
+			self.error("expected `>`")
+		}
+		self.finish()
+	}
+
+	fn atGenericClose() bool {
+		return self.at(RAngle) || self.at(Gt)
+	}
+
+	mut fn paramList() {
+		self.start(ParamList)
+		self.bump()
+		for !self.at(RParen) && !self.atEOF() {
+			before := self.nthIndex(0)
+			self.param()
+			if self.nthIndex(0) == before {
+				self.errorBump("expected a parameter")
+			}
+			if !self.eat(Comma) {
+				break
+			}
+		}
+		self.expect(RParen, "`)`")
+		self.finish()
+	}
+
+	// `[mut] name [Type]`. The type is optional for arrow function
+	// parameters and Go-style `a, b int` groups.
+	mut fn param() {
+		self.start(Param)
+		self.eat(Mut)
+		if !self.eat(Ident) {
+			self.error("expected parameter name")
+		}
+		if self.atTypeStart() {
+			self.typeRef()
+		}
+		self.finish()
+	}
+
+	mut fn structDecl() {
+		self.start(StructDecl)
+		self.modifiers()
+		self.bump()
+		self.expect(TypeIdent, "struct name")
+		if self.at(LAngle) {
+			self.genericParams()
+		}
+		if self.expect(LBrace, "`{`") {
+			for !self.at(RBrace) && !self.atEOF() {
+				before := self.nthIndex(0)
+				switch self.declarationKeyword() {
+				case Fn: self.fnDecl()
+				case Ident: self.fieldDecl()
+				default: self.errorBump("expected a field or method")
+				}
+				if self.nthIndex(0) == before {
+					self.errorBump("expected a field or method")
+				}
+				self.memberSeparator()
+			}
+			self.expect(RBrace, "`}`")
+		}
+		self.finish()
+	}
+
+	// `[pub] name Type [= default]`
+	mut fn fieldDecl() {
+		self.start(FieldDecl)
+		self.modifiers()
+		self.expect(Ident, "field name")
+		self.typeRef()
+		if self.eat(Assign) {
+			self.expr()
+		}
+		self.finish()
+	}
+
+	// Members are separated by line breaks, `;` or `,`.
+	mut fn memberSeparator() {
+		if self.eat(SemiColon) || self.eat(Comma) {
+			return
+		}
+		if !self.at(RBrace) && !self.atEOF() && !self.newlineBefore() {
+			self.error("expected a line break")
+		}
+	}
+
+	mut fn enumDecl() {
+		self.start(EnumDecl)
+		self.modifiers()
+		self.bump()
+		self.expect(TypeIdent, "enum name")
+		if self.at(LAngle) {
+			self.genericParams()
+		}
+		if self.expect(LBrace, "`{`") {
+			for !self.at(RBrace) && !self.atEOF() {
+				if self.at(TypeIdent) {
+					self.variant()
+				} else {
+					self.errorBump("expected a variant")
+				}
+				self.memberSeparator()
+			}
+			self.expect(RBrace, "`}`")
+		}
+		self.finish()
+	}
+
+	// `Name`, `Name(Type, ...)`, `Name(field Type, ...)`, `Name = value`
+	mut fn variant() {
+		self.start(Variant)
+		self.bump()
+		if self.at(LParen) && !self.newlineBefore() {
+			self.bump()
+			for !self.at(RParen) && !self.atEOF() {
+				before := self.nthIndex(0)
+				if self.at(Ident) && isTypeStart(self.nth(1)) {
+					self.param()
+				} else {
+					self.typeRef()
+				}
+				if self.nthIndex(0) == before {
+					self.errorBump("expected a payload type")
+				}
+				if !self.eat(Comma) {
+					break
+				}
+			}
+			self.expect(RParen, "`)`")
+		}
+		if self.eat(Assign) {
+			self.expr()
+		}
+		self.finish()
+	}
+
+	mut fn interfaceDecl() {
+		self.start(InterfaceDecl)
+		self.modifiers()
+		self.bump()
+		self.expect(TypeIdent, "interface name")
+		if self.at(LAngle) {
+			self.genericParams()
+		}
+		if self.expect(LBrace, "`{`") {
+			for !self.at(RBrace) && !self.atEOF() {
+				before := self.nthIndex(0)
+				if self.declarationKeyword() == Fn {
+					self.fnDecl()
+				} else {
+					// An embedded interface.
+					self.typeRef()
+				}
+				if self.nthIndex(0) == before {
+					self.errorBump("expected a method")
+				}
+				self.memberSeparator()
+			}
+			self.expect(RBrace, "`}`")
+		}
+		self.finish()
+	}
+
+	// `type Name<T> = Type` or `type Name Type`
+	mut fn typeDecl() {
+		self.start(TypeDecl)
+		self.modifiers()
+		self.bump()
+		self.expect(TypeIdent, "type name")
+		if self.at(LAngle) {
+			self.genericParams()
+		}
+		self.eat(Assign)
+		self.typeRef()
+		self.finish()
+	}
+
+	// `const name [Type] = value` and `var name [Type] [= value]`
+	mut fn varDecl(kind NodeKind) {
+		self.start(kind)
+		self.modifiers()
+		self.bump()
+		if !self.eat(Ident) && !self.eat(TypeIdent) {
+			self.error("expected a name")
+		}
+		if self.atTypeStart() {
+			self.typeRef()
+		}
+		if self.eat(Assign) {
+			self.expr()
+		}
+		self.finish()
+	}
+
+	// ---- Types ----
+
+	fn atTypeStart() bool {
+		return isTypeStart(self.current())
+	}
+
+	mut fn typeRef() {
+		switch self.current() {
+		case Ident, TypeIdent: self.nameType()
+		case LBracket: {
+				// `[]T`, or `[N]T`
+				self.start(SliceType)
+				self.bump()
+				if !self.at(RBracket) {
+					self.expr()
+				}
+				self.expect(RBracket, "`]`")
+				self.typeRef()
+				self.finish()
+			}
+		case Mul: {
+				self.start(PointerType)
+				self.bump()
+				self.typeRef()
+				self.finish()
+			}
+		case Fn: {
+				// `fn(A, B) R`
+				self.start(FnType)
+				self.bump()
+				self.expect(LParen, "`(`")
+				self.typeList(RParen)
+				self.expect(RParen, "`)`")
+				if self.atTypeStart() && !self.newlineBefore() {
+					self.typeRef()
+				}
+				self.finish()
+			}
+		case LParen: {
+				self.start(TupleType)
+				self.bump()
+				self.typeList(RParen)
+				self.expect(RParen, "`)`")
+				self.finish()
+			}
+		default: self.error("expected a type")
+		}
+	}
+
+	// `name`, `pkg.Name`, `Name<Args>`
+	mut fn nameType() {
+		self.start(NameType)
+		self.bump()
+		for self.at(Period) && (self.nth(1) == Ident || self.nth(1) == TypeIdent) {
+			self.bump()
+			self.bump()
+		}
+		if self.at(LAngle) || self.at(Lt) {
+			self.genericArgs()
+		}
+		self.finish()
+	}
+
+	mut fn genericArgs() {
+		self.start(GenericArgList)
+		self.bump()
+		for !self.atGenericClose() && !self.atEOF() {
+			before := self.nthIndex(0)
+			self.typeRef()
+			if self.nthIndex(0) == before {
+				self.errorBump("expected a type")
+			}
+			if !self.eat(Comma) {
+				break
+			}
+		}
+		if !self.eat(RAngle) && !self.eat(Gt) {
+			self.error("expected `>`")
+		}
+		self.finish()
+	}
+
+	mut fn typeList(end syntax.TokenKind) {
+		for !self.at(end) && !self.atEOF() {
+			before := self.nthIndex(0)
+			self.typeRef()
+			if self.nthIndex(0) == before {
+				self.errorBump("expected a type")
+			}
+			if !self.eat(Comma) {
+				break
+			}
+		}
+	}
+
+	// ---- Statements ----
+
+	mut fn block() {
+		self.start(Block)
+		if self.expect(LBrace, "`{`") {
+			self.statements()
+			self.expect(RBrace, "`}`")
+		}
+		self.finish()
+	}
+
+	// Statements up to `}`, or up to the next `case` / `default` inside a
+	// switch.
+	mut fn statements() {
+		for !self.at(RBrace) && !self.at(Case) && !self.at(Default) && !self.atEOF() {
+			before := self.nthIndex(0)
+			self.statement()
+			if self.nthIndex(0) == before {
+				self.errorBump("expected a statement")
+				continue
+			}
+			if self.eat(SemiColon) {
+				continue
+			}
+			if !self.at(RBrace) && !self.at(Case) && !self.at(Default) && !self.atEOF() && !self.newlineBefore() {
+				self.error("expected a line break or `;` after the statement")
+			}
+		}
+	}
+
+	mut fn statement() {
+		switch self.current() {
+		case LBrace: self.block()
+		case If: self.ifStmt()
+		case For: self.forStmt()
+		case Switch: self.switchStmt()
+		case Return: self.returnStmt()
+		case Break: self.jumpStmt(BreakStmt)
+		case Continue: self.jumpStmt(ContinueStmt)
+		case Defer: self.keywordStmt(DeferStmt)
+		case Yield: self.keywordStmt(YieldStmt)
+		case Echo: self.keywordStmt(EchoStmt)
+		case Unsafe: {
+				self.start(UnsafeStmt)
+				self.bump()
+				self.block()
+				self.finish()
+			}
+		case Const: self.varDecl(ConstDecl)
+		case Var: self.varDecl(VarDecl)
+		case Fn: {
+				if self.nth(1) == Ident {
+					self.fnDecl()
+				} else {
+					self.simpleStmt(true)
+				}
+			}
+		default: self.simpleStmt(true)
+		}
+	}
+
+	// An expression, `a, b := e`, or `a = e` / `a += e`. With `wrapExpr`
+	// false, a bare expression is left unwrapped, as `if` and `for`
+	// conditions are.
+	mut fn simpleStmt(wrapExpr bool) {
+		self.simpleStmtOrList(wrapExpr, true)
+	}
+
+	// With `lists` false, a `,` ends the statement (as in a match arm).
+	mut fn simpleStmtOrList(wrapExpr bool, lists bool) {
+		cp := self.checkpoint()
+		self.expr()
+		list := false
+		for lists && self.eat(Comma) {
+			list = true
+			self.expr()
+		}
+		switch {
+		case self.at(Declare): {
+				self.bump()
+				self.exprListIf(lists)
+				self.startAt(cp, DeclareStmt)
+				self.finish()
+			}
+		case isAssignOp(self.current()): {
+				self.bump()
+				self.exprListIf(lists)
+				self.startAt(cp, AssignStmt)
+				self.finish()
+			}
+		default: {
+				if list {
+					self.error("expected `:=` or `=` after the expression list")
+				}
+				if wrapExpr || list {
+					self.startAt(cp, ExprStmt)
+					self.finish()
+				}
+			}
+		}
+	}
+
+	mut fn exprListIf(lists bool) {
+		if lists {
+			self.exprList()
+		} else {
+			self.expr()
+		}
+	}
+
+	mut fn exprList() {
+		self.expr()
+		for self.eat(Comma) {
+			self.expr()
+		}
+	}
+
+	// `if [init;] cond { } [else if ... | else { }]`. `cond` may be a
+	// pattern binding: `if Some(v) := e { }`.
+	mut fn ifStmt() {
+		self.start(IfStmt)
+		self.bump()
+		self.simpleStmt(false)
+		if self.eat(SemiColon) {
+			self.expr()
+		}
+		self.block()
+		if self.eat(Else) {
+			if self.at(If) {
+				self.ifStmt()
+			} else {
+				self.block()
+			}
+		}
+		self.finish()
+	}
+
+	// `for { }`, `for cond { }`, `for k, v := range e { }`,
+	// `for init; cond; post { }`
+	mut fn forStmt() {
+		self.start(ForStmt)
+		self.bump()
+		if !self.at(LBrace) {
+			if !self.at(SemiColon) {
+				self.simpleStmt(false)
+			}
+			if self.eat(SemiColon) {
+				if !self.at(SemiColon) {
+					self.expr()
+				}
+				self.expect(SemiColon, "`;`")
+				if !self.at(LBrace) {
+					self.simpleStmt(true)
+				}
+			}
+		}
+		self.block()
+		self.finish()
+	}
+
+	// `switch [subject] { case a, b [if guard]: ... default: ... }`
+	mut fn switchStmt() {
+		self.start(SwitchStmt)
+		self.bump()
+		if !self.at(LBrace) {
+			self.expr()
+		}
+		if self.expect(LBrace, "`{`") {
+			for !self.at(RBrace) && !self.atEOF() {
+				if self.at(Case) || self.at(Default) {
+					self.caseClause()
+				} else {
+					self.errorBump("expected `case` or `default`")
+				}
+			}
+			self.expect(RBrace, "`}`")
+		}
+		self.finish()
+	}
+
+	mut fn caseClause() {
+		self.start(CaseClause)
+		if !self.eat(Default) {
+			self.bump()
+			self.exprList()
+			if self.eat(If) {
+				self.expr()
+			}
+		}
+		self.expect(Colon, "`:`")
+		self.statements()
+		self.finish()
+	}
+
+	mut fn returnStmt() {
+		self.start(ReturnStmt)
+		self.bump()
+		if !self.atStatementEnd() {
+			self.exprList()
+		}
+		self.finish()
+	}
+
+	// `break [label]`, `continue [label]`
+	mut fn jumpStmt(kind NodeKind) {
+		self.start(kind)
+		self.bump()
+		if self.at(Ident) && !self.newlineBefore() {
+			self.bump()
+		}
+		self.finish()
+	}
+
+	// `defer e`, `defer { }`, `yield e`, `echo e`
+	mut fn keywordStmt(kind NodeKind) {
+		self.start(kind)
+		self.bump()
+		if self.at(LBrace) {
+			self.block()
+		} else {
+			self.exprList()
+		}
+		self.finish()
+	}
+
+	fn atStatementEnd() bool {
+		return self.at(RBrace) || self.at(SemiColon) || self.at(Case) || self.at(Default) || self.atEOF() || self.newlineBefore()
+	}
+
+	// ---- Expressions ----
+
+	mut fn expr() {
+		self.binaryExpr(1)
+	}
+
+	mut fn binaryExpr(minPrec int) {
+		cp := self.checkpoint()
+		self.prefixExpr()
+		for {
+			op := self.current()
+			prec := infixPrecedence(op)
+			if prec == 0 || prec < minPrec || self.newlineBefore() {
+				break
+			}
+			self.bump()
+			switch op {
+			case Is: {
+					self.typeRef()
+					self.startAt(cp, IsExpr)
+				}
+			case Matches: {
+					self.pattern()
+					self.startAt(cp, MatchesExpr)
+				}
+			default: {
+					self.binaryExpr(prec + 1)
+					self.startAt(cp, BinaryExpr)
+				}
+			}
+			self.finish()
+		}
+	}
+
+	mut fn prefixExpr() {
+		switch self.current() {
+		case Minus, Plus, Bang, BitwiseNot, Caret, BitwiseAnd, Mul, Clone: {
+				self.start(PrefixExpr)
+				self.bump()
+				self.prefixExpr()
+				self.finish()
+			}
+		case Range: {
+				self.start(RangeExpr)
+				self.bump()
+				self.expr()
+				self.finish()
+			}
+		default: self.postfixExpr()
+		}
+	}
+
+	mut fn postfixExpr() {
+		cp := self.checkpoint()
+		self.atom()
+		for !self.newlineBefore() {
+			switch self.current() {
+			case LParen: {
+					self.argList()
+					self.startAt(cp, CallExpr)
+					self.finish()
+				}
+			case LBracket: {
+					// `a[i]`, `a[i:j]`, `a[:j]`, `a[i:]`
+					self.bump()
+					if !self.at(Colon) {
+						self.expr()
+					}
+					kind := NodeKind.IndexExpr
+					if self.eat(Colon) {
+						kind = NodeKind.SliceExpr
+						if !self.at(RBracket) {
+							self.expr()
+						}
+					}
+					self.expect(RBracket, "`]`")
+					self.startAt(cp, kind)
+					self.finish()
+				}
+			case Period: {
+					self.bump()
+					if !self.eat(Ident) && !self.eat(TypeIdent) && !self.eat(Int) {
+						self.error("expected a field name")
+					}
+					self.startAt(cp, FieldExpr)
+					self.finish()
+				}
+			default: return
+			}
+		}
+	}
+
+	// `(a, label: b, :c)`
+	mut fn argList() {
+		self.start(ArgList)
+		self.bump()
+		for !self.at(RParen) && !self.atEOF() {
+			before := self.nthIndex(0)
+			self.start(Arg)
+			switch {
+			case self.at(Ident) && self.nth(1) == Colon: {
+					self.bump()
+					self.bump()
+					self.expr()
+				}
+			case self.at(Colon) && self.nth(1) == Ident: {
+					// `:name` is short for `name: name`
+					self.bump()
+					self.bump()
+				}
+			default: self.expr()
+			}
+			self.finish()
+			if self.nthIndex(0) == before {
+				self.errorBump("expected an argument")
+			}
+			if !self.eat(Comma) {
+				break
+			}
+		}
+		self.expect(RParen, "`)`")
+		self.finish()
+	}
+
+	mut fn atom() {
+		switch self.current() {
+		case Int, Float, String, Char, True, False, Nil: {
+				self.start(Literal)
+				self.bump()
+				self.finish()
+			}
+		case Ident: {
+				if self.nth(1) == FatArrow {
+					self.arrowFn()
+				} else {
+					self.start(NameExpr)
+					self.bump()
+					self.finish()
+				}
+			}
+		case TypeIdent: {
+				if self.nth(1) == LAngle {
+					self.typeExpr()
+				} else {
+					self.start(NameExpr)
+					self.bump()
+					self.finish()
+				}
+			}
+		case LParen: {
+				if self.parenIsArrowParams() {
+					self.arrowFn()
+				} else {
+					self.parenOrTuple()
+				}
+			}
+		case LBracket: {
+				if self.nth(1) == RBracket && isTypeStart(self.nth(2)) {
+					self.typeExpr()
+				} else {
+					self.listExpr()
+				}
+			}
+		case Fn: self.typeExpr()
+		case Match: self.matchExpr()
+		case ElementOpenStart: self.element()
+		default: {
+				if self.atCloser() {
+					self.error("expected an expression")
+				} else {
+					self.errorBump("expected an expression")
+				}
+			}
+		}
+	}
+
+	// A type used as a value, e.g. the first argument of `make`.
+	mut fn typeExpr() {
+		self.start(TypeExpr)
+		self.typeRef()
+		self.finish()
+	}
+
+	mut fn parenOrTuple() {
+		cp := self.checkpoint()
+		self.bump()
+		kind := NodeKind.ParenExpr
+		if self.at(RParen) {
+			kind = NodeKind.TupleExpr
+		} else {
+			self.expr()
+			for self.eat(Comma) {
+				kind = NodeKind.TupleExpr
+				if self.at(RParen) {
+					break
+				}
+				self.expr()
+			}
+		}
+		self.expect(RParen, "`)`")
+		self.startAt(cp, kind)
+		self.finish()
+	}
+
+	mut fn listExpr() {
+		self.start(ListExpr)
+		self.bump()
+		for !self.at(RBracket) && !self.atEOF() {
+			before := self.nthIndex(0)
+			self.expr()
+			if self.nthIndex(0) == before {
+				self.errorBump("expected a list element")
+			}
+			if !self.eat(Comma) {
+				break
+			}
+		}
+		self.expect(RBracket, "`]`")
+		self.finish()
+	}
+
+	// Whether the `(` at the current token opens arrow function
+	// parameters: its matching `)` is followed by `=>`.
+	fn parenIsArrowParams() bool {
+		depth := 0
+		last := len(self.tokens) - 1
+		for i := self.nthIndex(0); i < last; i += 1 {
+			kind := self.tokens[i].kind
+			switch kind {
+			case LParen: depth += 1
+			case RParen: {
+					depth -= 1
+					if depth == 0 {
+						for j := i + 1; j < last; j += 1 {
+							if !syntax.isTrivia(self.tokens[j].kind) {
+								return self.tokens[j].kind == FatArrow
+							}
+						}
+						return false
+					}
+				}
+			case LBrace, RBrace, SemiColon: return false
+			default: {}
+			}
+		}
+		return false
+	}
+
+	// `x => e`, `(a, b int) => e`, `() => { }`
+	mut fn arrowFn() {
+		self.start(ArrowFn)
+		if self.at(Ident) {
+			self.start(ParamList)
+			self.start(Param)
+			self.bump()
+			self.finish()
+			self.finish()
+		} else {
+			self.paramList()
+		}
+		self.expect(FatArrow, "`=>`")
+		if self.at(LBrace) {
+			self.block()
+		} else {
+			self.expr()
+		}
+		self.finish()
+	}
+
+	// `match e { pattern [if guard] => body, ... }`
+	mut fn matchExpr() {
+		self.start(MatchExpr)
+		self.bump()
+		self.expr()
+		if self.expect(LBrace, "`{`") {
+			for !self.at(RBrace) && !self.atEOF() {
+				before := self.nthIndex(0)
+				self.matchArm()
+				if self.nthIndex(0) == before {
+					self.errorBump("expected a match arm")
+					continue
+				}
+				if !self.eat(Comma) && !self.at(RBrace) && !self.newlineBefore() {
+					self.error("expected `,` after the match arm")
+				}
+			}
+			self.expect(RBrace, "`}`")
+		}
+		self.finish()
+	}
+
+	mut fn matchArm() {
+		self.start(MatchArm)
+		self.pattern()
+		if self.eat(If) {
+			self.expr()
+		}
+		self.expect(FatArrow, "`=>`")
+		switch self.current() {
+		case LBrace: self.block()
+		case If: self.ifStmt()
+		case Return: self.returnStmt()
+		case For: self.forStmt()
+		case Switch: self.switchStmt()
+		// An expression, or an assignment such as `out += x`.
+		default: self.simpleStmtOrList(false, false)
+		}
+		self.finish()
+	}
+
+	// ---- Patterns ----
+
+	mut fn pattern() {
+		switch self.current() {
+		case Ident: {
+				switch {
+				case self.nth(1) == Period: self.variantPat()
+				case self.currentText() == "_": self.singleTokenNode(WildcardPat)
+				default: self.singleTokenNode(BindPat)
+				}
+			}
+		case TypeIdent: self.variantPat()
+		case Int, Float, String, Char, True, False, Nil: self.singleTokenNode(LiteralPat)
+		case Minus: {
+				self.start(LiteralPat)
+				self.bump()
+				if !self.eat(Int) && !self.eat(Float) {
+					self.error("expected a number")
+				}
+				self.finish()
+			}
+		case LParen: {
+				self.start(TuplePat)
+				self.bump()
+				self.patternList()
+				self.expect(RParen, "`)`")
+				self.finish()
+			}
+		default: {
+				if self.atCloser() {
+					self.error("expected a pattern")
+				} else {
+					self.errorBump("expected a pattern")
+				}
+			}
+		}
+	}
+
+	mut fn singleTokenNode(kind NodeKind) {
+		self.start(kind)
+		self.bump()
+		self.finish()
+	}
+
+	// `Name`, `Type.Name`, `pkg.Type.Name`, each with optional
+	// `(patterns)` or `(field: pattern, ...)`
+	mut fn variantPat() {
+		self.start(VariantPat)
+		self.bump()
+		for self.at(Period) && (self.nth(1) == TypeIdent || self.nth(1) == Ident) {
+			self.bump()
+			self.bump()
+		}
+		if self.at(LParen) && !self.newlineBefore() {
+			self.bump()
+			self.patternList()
+			self.expect(RParen, "`)`")
+		}
+		self.finish()
+	}
+
+	mut fn patternList() {
+		for !self.at(RParen) && !self.atEOF() {
+			before := self.nthIndex(0)
+			if self.at(Ident) && self.nth(1) == Colon {
+				self.start(FieldPat)
+				self.bump()
+				self.bump()
+				self.pattern()
+				self.finish()
+			} else {
+				self.pattern()
+			}
+			if self.nthIndex(0) == before {
+				self.errorBump("expected a pattern")
+			}
+			if !self.eat(Comma) {
+				break
+			}
+		}
+	}
+
+	// ---- Elements ----
+
+	// `<name attr="v" attr={e}>children</name>` or `<name ... />`
+	mut fn element() {
+		self.start(Element)
+		self.bump()
+		self.expect(ElementIdent, "tag name")
+		for self.at(ElementAttr) {
+			self.attribute()
+		}
+		switch {
+		case self.eat(ElementVoidEnd): {}
+		case self.eat(ElementOpenEnd): {
+				for !self.at(ElementCloseStart) && !self.atEOF() {
+					switch self.current() {
+					case ElementText: self.bump()
+					case ElementOpenStart: self.element()
+					case LBrace: self.embeddedExpr()
+					default: self.errorBump("unexpected token in element")
+					}
+				}
+				if self.at(ElementCloseStart) {
+					self.closeTag()
+				} else {
+					self.error("expected a closing tag")
+				}
+			}
+		default: self.error("expected `>` or `/>`")
+		}
+		self.finish()
+	}
+
+	mut fn attribute() {
+		self.start(Attribute)
+		self.bump()
+		if self.eat(Assign) {
+			switch self.current() {
+			case String: self.bump()
+			case LBrace: self.embeddedExpr()
+			default: self.error("expected a string or `{` after `=`")
+			}
+		}
+		self.finish()
+	}
+
+	mut fn embeddedExpr() {
+		self.start(EmbeddedExpr)
+		self.bump()
+		if !self.at(RBrace) {
+			self.expr()
+		}
+		self.expect(RBrace, "`}`")
+		self.finish()
+	}
+
+	mut fn closeTag() {
+		self.start(CloseTag)
+		self.bump()
+		self.expect(ElementIdent, "tag name")
+		self.expect(ElementCloseEnd, "`>`")
+		self.finish()
+	}
+}
+
+// ---- Token classes ----
+
+fn isModifier(kind syntax.TokenKind) bool {
+	return kind == Pub || kind == Mut || kind == Extern || kind == Foreign
+}
+
+fn startsDeclaration(kind syntax.TokenKind) bool {
+	switch kind {
+	case Pub, Mut, Extern, Foreign, Import, Fn, Struct, Enum, Interface, Type, Const, Var:
+		return true
+	default:
+		return false
+	}
+}
+
+fn isTypeStart(kind syntax.TokenKind) bool {
+	switch kind {
+	case Ident, TypeIdent, LBracket, Mul, Fn, LParen:
+		return true
+	default:
+		return false
+	}
+}
+
+fn isAssignOp(kind syntax.TokenKind) bool {
+	switch kind {
+	case Assign, PlusAssign, MinusAssign, MulAssign, DivAssign, ModAssign:
+		return true
+	default:
+		return false
+	}
+}
+
+// Binding power of a binary operator; 0 if `kind` isn't one.
+fn infixPrecedence(kind syntax.TokenKind) int {
+	switch kind {
+	case Or: return 1
+	case And: return 2
+	case Eq, NotEq, Lt, LtEq, Gt, GtEq, RAngle, Is, Matches: return 3
+	case Plus, Minus, BitwiseOr, Caret, BitwiseXor: return 4
+	case Mul, Div, Mod, BitshiftL, BitshiftR, BitwiseAnd: return 5
+	default: return 0
+	}
+}
+
+fn hasNewline(s string) bool {
+	for i := 0; i < len(s); i += 1 {
+		if s[i] == '\n' {
+			return true
+		}
+	}
+	return false
+}
