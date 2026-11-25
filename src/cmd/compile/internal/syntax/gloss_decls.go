@@ -35,6 +35,17 @@ package syntax
 //	Member          = FieldDecl | Variant | MethodSpec | Method .
 //	Method          = [ "pub" ] [ "mut" ] "fn" MethodName Signature FunctionBody .
 
+// A type's methods can also be declared in another file of its package,
+// in an extend block there, such as one for one system:
+//
+//	extend File {
+//		fn readdir() ([]string, error) { ... }
+//	}
+//
+//	ExtendDecl = "extend" identifier [ TypeParams ] "{" { Method ";" } "}" .
+//
+// The type parameters are the type's, named as the methods use them.
+
 // GlossOldDecls makes the parser accept the declarations of earlier
 // versions of Gloss, type T struct {...} and methods declared outside
 // their type, so that glosstool v1 can rewrite them.
@@ -106,6 +117,39 @@ func (p *parser) keywordTypeDecl() *TypeDecl {
 		d.Type = et
 	}
 	return d
+}
+
+// extendAhead reports whether the current token starts an extend block:
+// extend T { or extend T<.
+func (p *parser) extendAhead() bool {
+	return p.tok == _Name && p.lit == "extend" && p.peek(0) == _Name && (p.peek(1) == _Lbrace || p.peek(1) == _Operator && p.ahead[1].op == Lss)
+}
+
+// extendDecl parses extend T {...} and returns its methods. The current
+// token is extend.
+func (p *parser) extendDecl() []Decl {
+	if trace {
+		defer p.trace("extendDecl")()
+	}
+
+	p.takePragma() // (pragmas go on the methods)
+	p.next()
+	d := new(TypeDecl) // the type, as far as the methods' receivers need it
+	d.pos = p.pos()
+	d.Name = p.name()
+	if p.lss() {
+		p.next()
+		d.TParamList = p.paramList(nil, nil, _Rangle, true, false)
+		if len(d.TParamList) == 0 {
+			p.syntaxError("empty type parameter list")
+		}
+	}
+	p.typeMethods(d)
+	var decls []Decl
+	for _, m := range d.Methods {
+		decls = append(decls, m)
+	}
+	return decls
 }
 
 // typeMethods parses the methods of the type declaration d written

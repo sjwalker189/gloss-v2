@@ -438,7 +438,7 @@ func (check *Checker) typeDecl(obj *TypeName, tdecl *syntax.TypeDecl) {
 	// Gloss: the fields of a pub type are exported.
 	defer func(pub bool) { check.pubFields = pub }(check.pubFields)
 	check.pubFields = check.gloss() && tdecl.Pub
-	if check.gloss() && glossStrict {
+	if check.gloss() && glossStrict && !check.base() {
 		if r, _ := utf8.DecodeRuneInString(obj.name); obj.name != "_" && !unicode.IsUpper(r) {
 			check.errorf(tdecl.Name, UnsupportedFeature, "Gloss type names start with a capital letter: %s", obj.name)
 		}

@@ -488,6 +488,10 @@ func (p *parser) fileOrNil() *File {
 			// Gloss: struct T {...}, enum T {...}, interface T {...}
 			f.DeclList = append(f.DeclList, p.keywordTypeDecl())
 			goto declared
+		case p.gloss && !pub && p.extendAhead():
+			// Gloss: extend T {...}
+			f.DeclList = append(f.DeclList, p.extendDecl()...)
+			goto declared
 		}
 
 		switch p.tok {
@@ -3993,11 +3997,12 @@ type tokenState struct {
 	kind      LitKind
 	op        Operator
 	prec      int
+	pragma    Pragma // directives scanned (by peek) before the token
 }
 
 func (p *parser) tokenState() tokenState {
 	s := &p.scanner
-	return tokenState{s.line, s.col, s.blank, s.tok, s.lit, s.bad, s.kind, s.op, s.prec}
+	return tokenState{line: s.line, col: s.col, blank: s.blank, tok: s.tok, lit: s.lit, bad: s.bad, kind: s.kind, op: s.op, prec: s.prec}
 }
 
 func (p *parser) setTokenState(t tokenState) {
@@ -4009,8 +4014,15 @@ func (p *parser) setTokenState(t tokenState) {
 // consumed first.
 func (p *parser) next() {
 	if len(p.ahead) > 0 {
-		p.setTokenState(p.ahead[0])
+		t := p.ahead[0]
+		p.setTokenState(t)
 		p.ahead = p.ahead[1:]
+		if t.pragma != nil {
+			// The directives before the token, which peek scanned
+			// early, are the parser's now, as if scanned now.
+			p.clearPragma()
+			p.pragma = t.pragma
+		}
 		return
 	}
 	p.scanner.next()
@@ -4025,6 +4037,8 @@ func (p *parser) newlineSemi(line uint) {
 		return
 	}
 	cur := p.tokenState()
+	// The directives scanned before the current token are its own.
+	cur.pragma, p.pragma = p.pragma, nil
 	p.ahead = append([]tokenState{cur}, p.ahead...)
 	p.tok, p.lit = _Semi, "newline"
 }
@@ -4034,8 +4048,15 @@ func (p *parser) newlineSemi(line uint) {
 func (p *parser) peek(i int) token {
 	for len(p.ahead) <= i {
 		cur := p.tokenState()
+		// Directives scanned on the way go with the token (see next),
+		// not to whatever the parser is parsing now.
+		prag := p.pragma
+		p.pragma = nil
 		p.scanner.next()
-		p.ahead = append(p.ahead, p.tokenState())
+		t := p.tokenState()
+		t.pragma = p.pragma
+		p.pragma = prag
+		p.ahead = append(p.ahead, t)
 		p.setTokenState(cur)
 	}
 	return p.ahead[i].tok

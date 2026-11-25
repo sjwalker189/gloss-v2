@@ -1234,5 +1234,5 @@ func glossFuncName(name string) string {
 // of its subpackages, the layer between Go and Gloss that the prelude
 // itself imports: they are Gloss packages without the prelude.
 func GlossBelowPrelude(path string) bool {
-	return path == "gloss/sys" || strings.HasPrefix(path, "gloss/sys/")
+	return IsGlossBasePath(path) || path == "gloss/sys" || strings.HasPrefix(path, "gloss/sys/")
 }

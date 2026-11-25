@@ -47,6 +47,7 @@ func v1Decls(p *idiomPkg) {
 		})
 	}
 	// The methods, in file order.
+	extends := map[v1ExtendKey]*v1Extend{}
 	for _, f := range p.files {
 		for _, d := range f.ast.DeclList {
 			fd, ok := d.(*syntax.FuncDecl)
@@ -57,6 +58,22 @@ func v1Decls(p *idiomPkg) {
 			t := types[base]
 			if t == nil {
 				fmt.Fprintf(os.Stderr, "%s:%d: method %s: no declaration of %s in the package\n", f.name, fd.Pos().Line(), fd.Name.Value, base)
+				continue
+			}
+			if t.file != f && portBase {
+				// The base layer keeps a method in its own file (which
+				// may be for one system or architecture only), in an
+				// extend block there.
+				text, ok := v1MethodText(p, f, fd, t, tparams, ptr)
+				if !ok {
+					continue
+				}
+				key := v1ExtendKey{f, base}
+				if extends[key] == nil {
+					extends[key] = &v1Extend{decl: t.decl, at: v1DocStart(f.x, f.x.lineStartOf(f.x.off(fd.Pos())))}
+				}
+				extends[key].methods = append(extends[key].methods, text)
+				v1RemoveMethod(f, fd)
 				continue
 			}
 			if t.file.test != f.test {
@@ -79,26 +96,57 @@ func v1Decls(p *idiomPkg) {
 				continue
 			}
 			t.methods = append(t.methods, text)
-			// Remove the method and its doc comment.
-			x := f.x
-			start := v1DocStart(x, x.lineStartOf(x.off(fd.Pos())))
-			end := v1FuncEnd(x, fd)
-			for end < len(x.src) && x.src[end] != '\n' {
-				end++
-			}
-			if end < len(x.src) {
-				end++
-			}
-			// and a blank line after it, if one is before it too
-			if end < len(x.src) && x.src[end] == '\n' && (start == 0 || start >= 2 && x.src[start-1] == '\n' && x.src[start-2] == '\n') {
-				end++
-			}
-			x.replace(start, end, "")
+			v1RemoveMethod(f, fd)
 		}
 	}
 	for _, t := range order {
 		v1RewriteType(p, t)
 	}
+	for key, e := range extends {
+		head := key.base
+		var params []string
+		for _, tp := range e.decl.TParamList {
+			if tp.Name != nil {
+				params = append(params, tp.Name.Value)
+			}
+		}
+		if len(params) > 0 {
+			head += "<" + strings.Join(params, ", ") + ">"
+		}
+		key.file.x.replace(e.at, e.at, "extend "+head+" {\n"+v1Indent(e.methods, "\t")+"}\n\n")
+	}
+}
+
+// A v1ExtendKey names the extend block of a file for a type.
+type v1ExtendKey struct {
+	file *idiomFile
+	base string
+}
+
+// A v1Extend is an extend block being written: the methods of a type
+// declared in another file of the package.
+type v1Extend struct {
+	decl    *syntax.TypeDecl
+	at      int      // where it goes: where its first method was
+	methods []string // as text
+}
+
+// v1RemoveMethod removes the method fd and its doc comment from f.
+func v1RemoveMethod(f *idiomFile, fd *syntax.FuncDecl) {
+	x := f.x
+	start := v1DocStart(x, x.lineStartOf(x.off(fd.Pos())))
+	end := v1FuncEnd(x, fd)
+	for end < len(x.src) && x.src[end] != '\n' {
+		end++
+	}
+	if end < len(x.src) {
+		end++
+	}
+	// and a blank line after it, if one is before it too
+	if end < len(x.src) && x.src[end] == '\n' && (start == 0 || start >= 2 && x.src[start-1] == '\n' && x.src[start-2] == '\n') {
+		end++
+	}
+	x.replace(start, end, "")
 }
 
 // v1RecvBase returns the name of the base type of the receiver type e,

@@ -103,7 +103,7 @@ func (check *Checker) shrunk() bool {
 		return false
 	}
 	p := check.pkg.path
-	return p != "gloss/core" && p != "gloss/sys" && !strings.HasPrefix(p, "gloss/sys/")
+	return p != "gloss/core" && !GlossBelowPrelude(p)
 }
 
 // removedUniverse returns why the predeclared name is not available in

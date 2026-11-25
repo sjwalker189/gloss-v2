@@ -1989,7 +1989,7 @@ func (p *Package) load(ld *modload.Loader, ctx context.Context, opts PackageOpts
 
 	// Gloss packages implicitly import the Gloss prelude, except the
 	// prelude and gloss/sys, which the prelude imports.
-	if !opts.IgnoreImports && p.ImportPath != GlossPrelude && p.ImportPath != "gloss/sys" && !strings.HasPrefix(p.ImportPath, "gloss/sys/") {
+	if !opts.IgnoreImports && p.ImportPath != GlossPrelude && !glossBelowPrelude(p.ImportPath) {
 		if hasGlossFiles(p.GoFiles, p.TestGoFiles) {
 			addImport(GlossPrelude, true)
 		}
@@ -3727,7 +3727,7 @@ func glossImportPath(parent *Package, path string) string {
 	if !hasGlossFiles(parent.GoFiles, parent.TestGoFiles, parent.XTestGoFiles) {
 		return path
 	}
-	if p := parent.ImportPath; p == GlossPrelude || p == "gloss/sys" || strings.HasPrefix(p, "gloss/sys/") {
+	if p := parent.ImportPath; p == GlossPrelude || glossBelowPrelude(p) {
 		return path
 	}
 	if after, ok := strings.CutPrefix(path, glossGoPrefix); ok && search.IsStandardImportPath(after) {
@@ -3758,6 +3758,35 @@ func glossImportPath(parent *Package, path string) string {
 		return GlossStd + "/" + path
 	}
 	return path
+}
+
+// glossBelowPrelude reports whether the package path is of a package the
+// prelude is built on, which doesn't import it: gloss/sys and its
+// subpackages, and the base layer (isGlossBasePath).
+func glossBelowPrelude(path string) bool {
+	return path == "gloss/sys" || strings.HasPrefix(path, "gloss/sys/") || isGlossBasePath(path)
+}
+
+// isGlossBasePath reports whether the import path is that of a package of
+// Gloss's base layer: the runtime and the packages that were Go's standard
+// library, translated to Gloss with Go's names and rules (types2's
+// IsGlossBasePath is the same).
+func isGlossBasePath(path string) bool {
+	if strings.HasPrefix(path, "cmd/vendor/") {
+		return true
+	}
+	first, _, _ := strings.Cut(path, "/")
+	switch first {
+	case "archive", "arena", "bufio", "builtin", "bytes", "cmp", "compress", "container",
+		"context", "crypto", "database", "debug", "embed", "encoding", "errors", "expvar",
+		"flag", "fmt", "go", "hash", "html", "image", "index", "internal", "io", "iter",
+		"log", "maps", "math", "mime", "net", "os", "path", "plugin", "reflect", "regexp",
+		"runtime", "simd", "slices", "sort", "strconv", "strings", "structs", "sync",
+		"syscall", "testing", "text", "time", "unicode", "unique", "unsafe", "uuid",
+		"vendor", "weak":
+		return true
+	}
+	return false
 }
 
 // hasGlossFiles reports whether any of the file lists contains a Gloss

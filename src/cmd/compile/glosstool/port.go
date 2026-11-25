@@ -43,6 +43,11 @@ import (
 	"strings"
 )
 
+// portBase is set when porting a package of the base layer: the runtime
+// and the packages below the prelude, which keep Go's goto, fallthrough
+// and recover (see doc/gloss/selfhost.md, M6).
+var portBase bool
+
 func runPort(args []string) int {
 	fs := flag.NewFlagSet("port", flag.ExitOnError)
 	outDir := fs.String("o", "", "write the .gl files to this directory (default: standard output)")
@@ -51,6 +56,7 @@ func runPort(args []string) int {
 	goos := fs.String("goos", "", "choose the files as for this GOOS (default: the host's); files that depend on the GOOS keep their build constraints")
 	tags := fs.String("tags", "", "comma-separated build tags to choose the files with (purego: the portable versions of crypto)")
 	portKeepLitTypes = true
+	fs.BoolVar(&portBase, "base", false, "port a package of the base layer (the runtime and the packages below the prelude): keep goto, fallthrough and recover as they are")
 	fs.Var(&portImportMap, "importmap", "from=to: the packages whose paths start with from are ported to the paths starting with to (repeatable); imports of ported ones use the ported paths")
 	fs.Parse(args)
 	// The translation writes the syntax of Gloss before v1 (type T struct,
@@ -115,6 +121,13 @@ func runPort(args []string) int {
 		}
 		defer os.RemoveAll(tmp)
 		*outDir = tmp
+	}
+	if portBase {
+		// The translation is checked as the package it is (the base
+		// layer's rules go by import path).
+		exportMu.Lock()
+		pkgPaths[*outDir] = p.pkg.Path()
+		exportMu.Unlock()
 	}
 	status := 0
 	for _, f := range p.files {
@@ -212,19 +225,24 @@ func newPorter(dir string, names []string) (*porter, error) {
 		if err != nil {
 			return nil, err
 		}
-		src, err = expandFallthrough(name, src)
-		if err != nil {
-			return nil, err
-		}
-		src, err = expandGoto(name, src)
-		if err != nil {
-			return nil, err
+		if !portBase {
+			src, err = expandFallthrough(name, src)
+			if err != nil {
+				return nil, err
+			}
+			src, err = expandGoto(name, src)
+			if err != nil {
+				return nil, err
+			}
 		}
 		srcs = append(srcs, src)
 	}
-	srcs, err := expandRecover(names, srcs)
-	if err != nil {
-		return nil, err
+	if !portBase {
+		var err error
+		srcs, err = expandRecover(names, srcs)
+		if err != nil {
+			return nil, err
+		}
 	}
 	for i, name := range names {
 		src := srcs[i]
@@ -272,6 +290,9 @@ func newPorter(dir string, names []string) (*porter, error) {
 	p.pkg = pkg
 	p.planRenames()
 	p.planTypeParams()
+	if portBase {
+		p.keepGoNames()
+	}
 	return p, nil
 }
 
@@ -608,6 +629,24 @@ func (p *porter) planRenames() {
 	}
 }
 
+// keepGoNames undoes the renames that give Go's names their Gloss
+// spelling, for a package of the base layer: it keeps Go's names, and
+// Go's rule that a capitalized name is exported, without pub, so that the
+// names the compiler, the linker and assembly know (runtime.g,
+// runtime.mallocgc) and the API stay as they are. Only the names that
+// Gloss reserves (fn, is, i32) still change.
+func (p *porter) keepGoNames() {
+	for obj := range p.renamed {
+		if !glossKeywords[obj.Name()] && !glossPredeclaredName[obj.Name()] {
+			delete(p.renamed, obj)
+		}
+	}
+	clear(p.pub)
+	clear(p.pubMeths)
+	clear(p.ifaceMeths)
+	clear(p.keepRefs)
+}
+
 // planIfaceMethods renames the unexported methods of exported interfaces
 // (which Gloss exports) whose exported name a field or another method of
 // the package already has: go/doc/comment's Text.text is text_, as
@@ -799,7 +838,8 @@ func (p *porter) newName(n *syntax.Name, obj types2.Object) (string, bool) {
 			return c, true
 		}
 	}
-	if obj.Pkg() == nil || obj.Pkg() == p.pkg || !obj.Exported() {
+	if obj.Pkg() == nil || obj.Pkg() == p.pkg || !obj.Exported() || portBase {
+		// (The base layer spells other packages' names as Go does.)
 		return "", false
 	}
 	if v, ok := obj.(*types2.Var); ok && v.Embedded() {
@@ -857,6 +897,11 @@ func (p *porter) port(f *portFile) ([]byte, error) {
 	src, err = fixTourSource(f.name, src)
 	if err != nil {
 		return nil, err
+	}
+	if portBase {
+		// The base layer keeps its directives and build constraints:
+		// its files are for all of Gloss's targets.
+		return src, nil
 	}
 	if p.osFiles[f.name] {
 		return dropLinknames(src), nil // its constraint stays
@@ -1074,13 +1119,17 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 		case *syntax.FuncLit:
 			p.copyChangedParams(x, nil, n.Type, n.Body)
 		case *syntax.Operation:
-			if !p.handled[n] {
+			if !p.handled[n] && !portBase {
 				p.operation(x, n)
 			}
 		case *syntax.AssignStmt:
-			p.derefAssign(x, n)
+			if !portBase {
+				p.derefAssign(x, n)
+			}
 		case *syntax.ReturnStmt:
-			p.returnAddr(x, n)
+			if !portBase {
+				p.returnAddr(x, n)
+			}
 		case *syntax.CompositeLit:
 			p.listLit(x, n)
 		case *syntax.SelectorExpr:
@@ -1092,15 +1141,17 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 			p.pubFields(x, n)
 			p.embeddedFields(x, n)
 		case *syntax.InterfaceType:
-			if !p.exportedIfaces[n] {
+			if !p.exportedIfaces[n] && !portBase {
 				p.pubMethods(x, n)
 			}
 		case *syntax.BranchStmt:
-			if n.Tok == syntax.Goto || n.Tok == syntax.Fallthrough {
+			if (n.Tok == syntax.Goto || n.Tok == syntax.Fallthrough) && !portBase {
 				p.note(n.Pos(), "%s: rewrite with labeled break/continue or a list of cases", n.Tok)
 			}
 		case *syntax.ConstDecl:
-			p.constValues(x, n)
+			if !portBase { // (the base layer keeps iota)
+				p.constValues(x, n)
+			}
 		case *syntax.CallExpr:
 			p.fieldCall(x, n)
 			if tv, ok := p.info.Types[n.Fun]; ok && tv.IsType() && len(n.ArgList) == 1 {
@@ -1121,7 +1172,7 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 					p.late = append(p.late, edit{ce, ce, ")"})
 				}
 			}
-			if id, ok := n.Fun.(*syntax.Name); ok && id.Value == "new" && p.info.Uses[id] == types2.Universe.Lookup("new") && len(n.ArgList) == 1 {
+			if id, ok := n.Fun.(*syntax.Name); ok && id.Value == "new" && p.info.Uses[id] == types2.Universe.Lookup("new") && len(n.ArgList) == 1 && !portBase {
 				// new(T) of a named type is Ref(T()), T's zero value.
 				if tv := p.info.Types[n.ArgList[0]]; tv.IsType() {
 					if _, named := tv.Type.(*types2.Named); named {
@@ -1158,7 +1209,7 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 		return true
 	})
 	for name, tv := range p.info.Types {
-		if b := tv.Type; b != nil && name.Pos().Base().Filename() == f.name {
+		if b := tv.Type; b != nil && name.Pos().Base().Filename() == f.name && !portBase {
 			if basic, ok := b.(*types2.Basic); ok && basic.Kind() == types2.Uintptr && tv.IsType() {
 				// Gloss has no uintptr: gloss/sys names Go's.
 				if n, ok := name.(*syntax.Name); ok && n.Value == "uintptr" {
@@ -1822,9 +1873,9 @@ var sysPackages = map[string]string{
 // sysName rewrites the selector pkg.Name of a package that Gloss reaches
 // through gloss/sys, reporting whether it did.
 func (p *porter) sysName(x *fixer, sel *syntax.SelectorExpr) bool {
-	if len(portImportMap) > 0 {
-		// The toolchain's translations (-importmap) use Go's internal
-		// packages as they are.
+	if len(portImportMap) > 0 || portBase {
+		// The toolchain's translations (-importmap) and the base layer
+		// use the internal packages as they are.
 		return false
 	}
 	id, ok := sel.X.(*syntax.Name)
@@ -1868,7 +1919,7 @@ func (p *porter) compatCall(x *fixer, sel *syntax.SelectorExpr) bool {
 	}
 	key := obj.Pkg().Path() + "." + obj.Name()
 	e, ok := compatTable[key]
-	if !ok {
+	if !ok || portBase {
 		return false
 	}
 	if !p.ported(obj.Pkg().Path()) {
@@ -1930,7 +1981,7 @@ func (p *porter) typeText(t types2.Type) string {
 	// Spell the types that hold pointers the Gloss way.
 	switch t := t.(type) {
 	case *types2.Basic:
-		if t.Kind() == types2.Uintptr {
+		if t.Kind() == types2.Uintptr && !portBase {
 			p.needSys = true
 			return p.glossSys + ".Uintptr"
 		}
@@ -1957,6 +2008,9 @@ func (p *porter) typeText(t types2.Type) string {
 			return name + "[" + strings.Join(args, ", ") + "]"
 		}
 	case *types2.Pointer:
+		if portBase {
+			return "*" + p.typeText(t.Elem())
+		}
 		return "Ref[" + p.typeText(t.Elem()) + "]"
 	case *types2.Slice:
 		return "[]" + p.typeText(t.Elem())
@@ -3140,4 +3194,4 @@ var glossPredeclaredName = map[string]bool{
 // portKeepEmbedding reports whether the translation keeps Go's struct
 // embedding: the toolchain's (-importmap), whose packages Gloss lets
 // embed (types2's isToolchainPort).
-func portKeepEmbedding() bool { return len(portImportMap) > 0 }
+func portKeepEmbedding() bool { return len(portImportMap) > 0 || portBase }

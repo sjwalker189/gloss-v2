@@ -40,11 +40,11 @@ func (check *Checker) nonNil() bool {
 // gloss), which keep Go's struct embedding too: the go command's
 // templates read fields promoted through it ({{.ImportPath}}).
 func isToolchainPort(path string) bool {
-	return strings.HasPrefix(path, "cmd/glossc/goport/") || strings.HasPrefix(path, "cmd/glossc/internal/")
+	return IsGlossBasePath(path) || strings.HasPrefix(path, "cmd/glossc/goport/") || strings.HasPrefix(path, "cmd/glossc/internal/")
 }
 
 func isLegacyPkg(path string) bool {
-	return path == "gloss" || strings.HasPrefix(path, "gloss/") || strings.HasPrefix(path, "cmd/glossc/goport/") || strings.HasPrefix(path, "cmd/glossc/internal/")
+	return IsGlossBasePath(path) || path == "gloss" || strings.HasPrefix(path, "gloss/") || strings.HasPrefix(path, "cmd/glossc/goport/") || strings.HasPrefix(path, "cmd/glossc/internal/")
 }
 
 // isPointerType reports whether t is a pointer type (*T, or Ref[T]).
@@ -222,4 +222,40 @@ func (check *Checker) noZeroResults(sig *Signature) {
 			check.errorf(v, InvalidDeclCycle, "named result %s: %s has no zero value; leave the result unnamed and return a value", v.name, v.typ)
 		}
 	}
+}
+
+// IsGlossBasePath reports whether the import path is that of a package of
+// Gloss's base layer: the runtime and the packages that were Go's standard
+// library (and its vendored golang.org/x packages), which the prelude and
+// everything else are built on. Their Gloss files are Go's, translated
+// with their names, so they are checked by Go's rules: no prelude, no
+// shadowing by gloss/std, Go's names and exports, nil, embedding, goto
+// and the other features Gloss leaves out (doc/gloss/selfhost.md, M6).
+// (cmd/go's load.isGlossBasePath is the same.)
+func IsGlossBasePath(path string) bool {
+	if strings.HasPrefix(path, "cmd/vendor/") {
+		return true
+	}
+	first, _, _ := strings.Cut(path, "/")
+	return glossBaseRoots[first]
+}
+
+// glossBaseRoots are the first elements of the base layer's import paths.
+var glossBaseRoots = map[string]bool{
+	"archive": true, "arena": true, "bufio": true, "builtin": true, "bytes": true,
+	"cmp": true, "compress": true, "container": true, "context": true, "crypto": true,
+	"database": true, "debug": true, "embed": true, "encoding": true, "errors": true,
+	"expvar": true, "flag": true, "fmt": true, "go": true, "hash": true, "html": true,
+	"image": true, "index": true, "internal": true, "io": true, "iter": true, "log": true,
+	"maps": true, "math": true, "mime": true, "net": true, "os": true, "path": true,
+	"plugin": true, "reflect": true, "regexp": true, "runtime": true, "simd": true,
+	"slices": true, "sort": true, "strconv": true, "strings": true, "structs": true,
+	"sync": true, "syscall": true, "testing": true, "text": true, "time": true,
+	"unicode": true, "unique": true, "unsafe": true, "uuid": true, "vendor": true, "weak": true,
+}
+
+// base reports whether the package being checked is of the base layer
+// (IsGlossBasePath).
+func (check *Checker) base() bool {
+	return check.gloss() && check.pkg != nil && IsGlossBasePath(check.pkg.path)
 }

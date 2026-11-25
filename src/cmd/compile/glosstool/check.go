@@ -189,7 +189,8 @@ func glossStdPath(path string) string {
 	if after, ok := strings.CutPrefix(path, "golang/"); ok {
 		return after
 	}
-	if strings.HasPrefix(path, "gloss/") || strings.Contains(strings.SplitN(path, "/", 2)[0], ".") && !strings.HasPrefix(path, "golang.org/x/") {
+	if portBase || strings.HasPrefix(path, "gloss/") || strings.Contains(strings.SplitN(path, "/", 2)[0], ".") && !strings.HasPrefix(path, "golang.org/x/") {
+		// (The base layer's imports are its own packages.)
 		return path
 	}
 	if gl, _ := filepath.Glob(filepath.Join(goroot(), "src", "gloss", "std", filepath.FromSlash(path), "*.gl")); len(gl) > 0 {
