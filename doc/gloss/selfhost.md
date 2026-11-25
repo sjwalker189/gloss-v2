@@ -249,6 +249,39 @@ generated rules excluded):
   equivalent Go does. Any gap shows up directly as slower compiles, so
   the M3 spike measures it.
 
+## Status: Go is gone (2026-11-25)
+
+Both parts of the goal are reached: Gloss builds itself, and nothing in
+the toolchain or in a Gloss binary comes from Go. The tree has no Go
+source left, and building it needs no Go toolchain.
+
+- **Base layer.** The runtime and every package that was Go's standard
+  library (and its vendored golang.org/x packages) are Gloss files in
+  place, translated by `glosstool port -base` for darwin/arm64,
+  linux/arm64 and linux/amd64. They keep Go's names, exports, pointers,
+  `goto`, `iota`, type switches and composite literals (types2's
+  `IsGlossBasePath`; the parser's `GlossBaseMode`), and get no prelude
+  and no `gloss/std` shadowing. Methods declared in another file than
+  their type's go in `extend T { ... }` blocks. The runtime's machine code
+  is Go's but for alignment nops and a few spills. Gloss has no cgo:
+  runtime/cgo, runtime/race and plugin are gone. Their tests (Go's) are
+  gone too.
+- **Toolchain.** glossc, glossasm, glosslink, glosstool and gloss
+  (`src/cmd/glossc`) are the sources now; Go's cmd/ tree, port.sh and the
+  rest of Go's tooling are deleted. The gloss command runs only the Gloss
+  tools, and collects no telemetry.
+- **Bootstrap.** `misc/gloss/install.sh` builds the toolchain with a Gloss
+  toolchain (the installed one, or `$GLOSS_BOOTSTRAP`), twice;
+  `misc/gloss/bootstrap.sh` makes one for a machine without one.
+  `misc/gloss/selfhost.bash` checks that stage 1 and stage 2 are the same
+  bytes.
+- **Tests.** test/gloss runs with `misc/gloss/testgloss`, written in Gloss.
+
+Still to do: glossc's own front end (M1, M2) replacing the translated
+`syntax` and `types2`; rewriting the translations idiomatically (`?*T`
+for nil, no embedding); a Gloss version string (the toolchain still calls
+itself go1.27-devel, which the build command's version logic expects).
+
 ## Status: self-hosted (2026-11-25)
 
 **Gloss builds itself, toolchain and all.** Every program of the
