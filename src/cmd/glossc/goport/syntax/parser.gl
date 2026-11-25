@@ -3284,8 +3284,19 @@ struct Parser {
 			return self.newRangeClause(nil, false)
 		}
 
+		if lhs_ == nil && self.gloss && (self.tok == _Var || self.valAhead()) {
+			// Gloss: val lhs = rhs or var lhs = rhs (in a statement header,
+			// a select case, or a pattern test if val Some(x) = v)
+			return self.declAssign(keyword)
+		}
+
 		if lhs_ == nil {
 			lhs_ = self.exprList()
+		}
+
+		if keyword == _For && self.gloss && self.tok == _Name && self.lit == "in" {
+			// Gloss: for lhs in x
+			return self.newInClause(lhs_)
 		}
 
 		if _, ok := lhs_.(*ListExpr); !ok && self.tok != _Assign && self.tok != _Define {
@@ -3365,6 +3376,60 @@ struct Parser {
 			s.x = lhs_
 			return s
 		}
+	}
+
+	// valAhead reports whether the current name val starts a Gloss val
+	// declaration: whether it is followed by a name (val x = v, val
+	// Some(x) = v), rather than being an expression (val = 2, val.f).
+	mut fn valAhead() bool {
+		return self.tok == _Name && self.lit == "val" && self.peek(0) == _Name
+	}
+
+	// declAssign parses val lhs = rhs or var lhs = rhs, at a val or var
+	// token, as an AssignStmt declaring the names of lhs (Op == Def).
+	mut fn declAssign(keyword TokenImpl) SimpleStmt {
+		decl := DeclVal
+		if self.tok == _Var {
+			decl = DeclVar
+		}
+		self.next()
+		lhs := self.exprList()
+		pos := self.pos()
+		if !self.got(_Assign) {
+			self.syntaxError("expected = in " + declKeyword(decl) + " declaration")
+			self.advance(_Semi, _Rbrace, _Lbrace)
+			b := &BadExpr()
+			b.pos_ = pos
+			a := self.newAssignStmt(pos, def, lhs, b)
+			a.decl = decl
+			return a
+		}
+		rhs := self.exprList()
+		if x, ok := rhs.(*TypeSwitchGuard); ok && keyword == _Switch {
+			if name, ok := lhs.(*Name); ok {
+				// switch val lhs = rhs.(type)
+				x.lhs = name
+				s := &ExprStmt()
+				s.pos_ = x.pos()
+				s.x = x
+				return s
+			}
+		}
+		a := self.newAssignStmt(pos, def, lhs, rhs)
+		a.decl = decl
+		return a
+	}
+
+	// newInClause parses the rest of for lhs in x, at in.
+	mut fn newInClause(lhs Expr) *RangeClause {
+		r := &RangeClause()
+		r.pos_ = self.pos()
+		self.next() // consume in
+		r.lhs = lhs
+		r.def = true
+		r.in_ = true
+		r.x = self.expr()
+		return r
 	}
 
 	mut fn newRangeClause(lhs Expr, def bool) *RangeClause {
@@ -3465,6 +3530,52 @@ struct Parser {
 		return s
 	}
 
+	// localDecl parses a val or var declaration statement in a function:
+	// val x = v and var x = v are AssignStmts declaring x (as in a
+	// statement header); with a type, val x T = v and var x T [= v] are
+	// VarDecls.
+	mut fn localDecl() Stmt {
+		decl := DeclVal
+		if self.tok == _Var {
+			decl = DeclVar
+		}
+		pos := self.pos()
+		pragma := self.takePragma()
+		self.next()
+		names := self.nameList(self.name())
+		if self.tok == _Assign {
+			apos := self.pos()
+			self.next()
+			var lhs Expr = names[0]
+			if len(names) > 1 {
+				l := &ListExpr()
+				l.pos_ = names[0].pos()
+				for _, n := range names {
+					l.elemList = append(l.elemList, n)
+				}
+				lhs = l
+			}
+			a := self.newAssignStmt(apos, def, lhs, self.exprList())
+			a.decl = decl
+			return a
+		}
+		d := &VarDecl()
+		d.pos_ = pos
+		d.pragma = pragma
+		d.nameList = names
+		d.val = decl == DeclVal
+		d.Type = self.type_()
+		if self.gotAssign() {
+			d.values = self.exprList()
+		} else if d.val {
+			self.syntaxError("val declaration needs a value: val x T = v")
+		}
+		s := &DeclStmt()
+		s.pos_ = pos
+		s.declList = []Decl([d])
+		return s
+	}
+
 	mut fn forStmt() Stmt {
 		if trace {
 			defer self.trace("forStmt")()
@@ -3521,7 +3632,7 @@ struct Parser {
 
 		if self.tok != _Semi {
 			// accept potential varDecl but complain
-			if self.got(_Var) {
+			if !self.gloss && self.got(_Var) {
 				self.syntaxError(fmt.sprintf("var declaration not allowed in %s initializer", keyword.string()))
 			}
 			init = self.simpleStmt(nil, keyword)
@@ -3942,6 +4053,10 @@ struct Parser {
 				self.next()
 				return self.match(pos, false).(*SwitchStmt)
 			}
+			if self.gloss && self.valAhead() {
+				// Gloss: val x = v, val x T = v
+				return self.localDecl()
+			}
 			if self.gloss && self.odinConstAhead() {
 				// Gloss: N :: v
 				s := &DeclStmt()
@@ -3959,6 +4074,10 @@ struct Parser {
 
 		switch self.tok {
 		case _Var:
+			if self.gloss && self.peek(0) == _Name {
+				// Gloss: var x = v, var x T, var x T = v
+				return self.localDecl()
+			}
 			return self.declStmt(self.varDecl)
 
 		case _Const:
@@ -5661,4 +5780,12 @@ fn templateText(s string) string {
 	s_ := s
 	s_ = strings.replaceAll(s_, "\r", "")
 	return strings.replaceAll(s_, "\\${", "${")
+}
+
+// declKeyword returns the keyword of a Gloss declaration.
+pub fn declKeyword(d DeclKind) string {
+	if d == DeclVar {
+		return "var"
+	}
+	return "val"
 }

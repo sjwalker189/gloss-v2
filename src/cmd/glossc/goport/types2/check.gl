@@ -498,11 +498,23 @@ pub struct Checker {
 					return typ[invalid]
 				}
 			}
+			if c, _ := x.expr.(*syntax.Name); c != nil && self.gloss() {
+				if obj, _ := self.lookup(c.value).(*Const); obj != nil && obj.parent_ != self.pkg.scope_ {
+					self.errorf(&x, unassignableOperand, "cannot assign to %s: it is declared with val (declare it with var to assign it)", c.value)
+					return typ[invalid]
+				}
+			}
 			self.errorf(&x, unassignableOperand, "cannot assign to %s (neither addressable nor a map index expression)", x.expr)
 			return typ[invalid]
 		}
 		if !self.checkMutable(lhs, "assign to") {
 			return typ[invalid]
+		}
+		if ident != nil {
+			if w, _ := self.lookup(ident.value).(*Var); w != nil && w.val_ {
+				self.errorf(lhs, unassignableOperand, "cannot assign to %s: it is declared with val (declare it with var to assign it)", ident.value)
+				return typ[invalid]
+			}
 		}
 
 		return x.typ()
@@ -780,21 +792,31 @@ pub struct Checker {
 		// orig_rhs[0] was already evaluated
 	}
 
-	mut fn shortVarDecl(pos Poser, lhs, rhs []syntax.Expr) {
+	// shortVarDecl checks lhs := rhs, or the Gloss declaration val lhs =
+	// rhs or var lhs = rhs (decl != 0). A Gloss declaration declares all
+	// the names of lhs; a name already declared in the block is shadowed
+	// for the rest of it. A val whose values are all constant declares
+	// constants.
+	mut fn shortVarDecl(pos Poser, lhs, rhs []syntax.Expr, decl syntax.DeclKind) {
 		top := len(self.delayed)
 		scope := self.scope
+		what := ":="
+		if decl != 0 {
+			what = syntax.declKeyword(decl) + " declaration"
+		}
 
 		// collect lhs variables
 		seen := make(map<string, bool>, len(lhs))
 		lhsVars := make([]*Var, len(lhs))
 		newVars := make([]*Var, 0, len(lhs))
 		hasErr := false
+		shadow := false
 		for i, lhs := range lhs {
 			ident, _ := lhs.(*syntax.Name)
 			if ident == nil {
 				self.useLHS(lhs)
 				// TODO(gri) This is redundant with a go/parser error. Consider omitting in go/types?
-				self.errorf(lhs, badDecl, "non-name %s on left side of :=", lhs)
+				self.errorf(lhs, badDecl, "non-name %s on left side of %s", lhs, what)
 				hasErr = true
 				continue
 			}
@@ -802,7 +824,7 @@ pub struct Checker {
 			name := ident.value
 			if name != "_" {
 				if seen[name] {
-					self.errorf(lhs, repeatedDecl, "%s repeated on left side of :=", lhs)
+					self.errorf(lhs, repeatedDecl, "%s repeated on left side of %s", lhs, what)
 					hasErr = true
 					continue
 				}
@@ -814,19 +836,25 @@ pub struct Checker {
 			// must use Scope.Lookup here and call Scope.Insert
 			// (via check.declare) later.
 			if alt := scope.lookup(name); alt != nil {
-				self.recordUse(ident, alt)
-				// redeclared object must be a variable
-				if obj, _ := alt.(*Var); obj != nil {
-					lhsVars[i] = obj
+				if decl != 0 {
+					// Gloss: val x = v declares a new x, shadowing the old.
+					shadow = true
 				} else {
-					self.errorf(lhs, unassignableOperand, "cannot assign to %s", lhs)
-					hasErr = true
+					self.recordUse(ident, alt)
+					// redeclared object must be a variable
+					if obj, _ := alt.(*Var); obj != nil {
+						lhsVars[i] = obj
+					} else {
+						self.errorf(lhs, unassignableOperand, "cannot assign to %s", lhs)
+						hasErr = true
+					}
+					continue
 				}
-				continue
 			}
 
 			// declare new variable
 			obj := newVar_(localVar, ident.pos(), self.pkg, name, nil)
+			obj.val_ = decl == syntax.DeclVal
 			lhsVars[i] = obj
 			if name != "_" {
 				newVars = append(newVars, obj)
@@ -838,8 +866,7 @@ pub struct Checker {
 		// that shadow the old ones for the rest of the block (srv :=
 		// srv.connect() moves a typestate value to its next state). When some
 		// name is new, the others are assigned, as in Go.
-		shadow := false
-		if self.gloss() && len(newVars) == 0 && !hasErr {
+		if self.gloss() && decl == 0 && len(newVars) == 0 && !hasErr {
 			for i, lhs := range lhs {
 				ident, _ := lhs.(*syntax.Name)
 				if ident == nil || ident.value == "_" {
@@ -863,13 +890,20 @@ pub struct Checker {
 			}
 		}
 
-		self.initVars(lhsVars, rhs, nil)
+		var consts []*Const // Gloss: the constants a val declares
+		if decl == syntax.DeclVal && len(lhs) == len(rhs) && !hasErr {
+			consts = self.valConsts(lhs, lhsVars, rhs)
+		} else {
+			self.initVars(lhsVars, rhs, nil)
+		}
 
 		// process function literals in rhs expressions before scope changes
 		self.processDelayed(top)
 
 		if len(newVars) == 0 && !hasErr {
-			self.softErrorf(pos, noNewVar, "no new variables on left side of :=")
+			if decl == 0 {
+				self.softErrorf(pos, noNewVar, "no new variables on left side of :=")
+			}
 			return
 		}
 
@@ -885,9 +919,53 @@ pub struct Checker {
 			self.scope = newScope(scope, scopePos, scope.end, "shadow")
 			scope = self.scope
 		}
-		for _, obj := range newVars {
-			self.declare(scope, nil, obj, scopePos) // id = nil: recordDef already called
+		if consts != nil {
+			for _, obj := range consts {
+				if obj.name_ != "_" {
+					self.declare(scope, nil, obj, scopePos)
+				}
+			}
+			return
 		}
+		for _, obj := range newVars {
+			self.declare(scope, nil, obj, scopePos)
+		}
+	}
+
+	// valConsts checks the values of the Gloss declaration val lhs = rhs,
+	// one per name. If all are constant, the names are constants: it
+	// returns them, recorded as the names' definitions. Otherwise it
+	// initializes the variables lhsVars, and returns nil.
+	mut fn valConsts(lhs []syntax.Expr, lhsVars []*Var, rhs []syntax.Expr) []*Const {
+		context := "assignment"
+		if len(lhs) > 1 {
+			context = "multiple assignment"
+		}
+		xs := make([]Operand, len(rhs))
+		allConst := true
+		for i, e := range rhs {
+			self.exprExpected(newTarget(nil, lhsVars[i].name_), &xs[i], e, nil)
+			if xs[i].mode() != constant_ {
+				allConst = false
+			}
+		}
+		if !allConst {
+			for i, obj := range lhsVars {
+				self.initVar(obj, &xs[i], context)
+			}
+			return nil
+		}
+		consts := make([]*Const, len(lhs))
+		for i, e := range lhs {
+			ident := e.(*syntax.Name)
+			obj := newConst(ident.pos(), self.pkg, ident.value, nil, nil)
+			self.initConst(obj, &xs[i])
+			if ident.value != "_" {
+				self.recordDef(ident, obj)
+			}
+			consts[i] = obj
+		}
+		return consts
 	}
 
 	// builtin type-checks a call to the built-in specified by id and
@@ -4876,7 +4954,18 @@ pub struct Checker {
 				// declare all variables
 				// (only at this point are the variable scopes (parents) set)
 				scopePos := syntax.endPos(s) // see constant declarations
+				if self.gloss() {
+					// Gloss: a name already declared in the block is
+					// shadowed for the rest of it; stmtList closes the scope.
+					for _, name := range s.nameList {
+						if name.value != "_" && self.scope.lookup(name.value) != nil {
+							self.scope = newScope(self.scope, scopePos, self.scope.end, "shadow")
+							break
+						}
+					}
+				}
 				for i, name := range s.nameList {
+					lhs0[i].val_ = s.val
 					// see constant declarations
 					self.declare(self.scope, name, lhs0[i], scopePos)
 				}
@@ -14843,8 +14932,9 @@ switch  utyp := u; typeof(utyp) {
 	// variables are assigned to only (=) or whether there is a short variable
 	// declaration (:=). If the latter and there are no variables, an error is
 	// reported at noNewVarPos.
-	mut fn rangeStmt(inner StmtContext, rangeStmt *syntax.ForStmt, noNewVarPos Poser, sKey, sValue, sExtra, rangeVar syntax.Expr, isDef bool) {
+	mut fn rangeStmt(inner StmtContext, rangeStmt *syntax.ForStmt, noNewVarPos Poser, sKey0, sValue0, sExtra, rangeVar syntax.Expr, isDef bool) {
 		rangeVar_ := rangeVar
+		sKey, sValue := sKey0, sValue0
 		// check expression to iterate over
 		var x Operand
 
@@ -14857,6 +14947,17 @@ switch  utyp := u; typeof(utyp) {
 
 		self.hasCallOrRecv = false
 		self.expr(nil, &x, rangeVar_)
+
+		if rc, _ := rangeStmt.Init.(*syntax.RangeClause); rc != nil && rc.in_ && sKey != nil && sValue == nil && x.isValid() && indexedRange(x.typ()) {
+			// Gloss: for x in xs, over a slice, array or string, binds the
+			// element: it is for _, x := range xs.
+			blank := syntax.newName(sKey.pos(), "_")
+			l := &syntax.ListExpr()
+			l.setPos(sKey.pos())
+			l.elemList = []syntax.Expr([blank, sKey])
+			rc.lhs = l
+			sKey, sValue = blank, sKey
+		}
 
 		if isTypes2 && x.isValid() && sValue == nil && !self.hasCallOrRecv {
 			if t, ok := arrayPtrDeref(x.typ().underlying()).(*Array); ok {
@@ -14971,7 +15072,7 @@ switch  utyp := u; typeof(utyp) {
 				for _, obj := range vars {
 					self.declare(self.scope, nil /* recordDef already called */, obj, scopePos)
 				}
-			} else {
+			} else if rc, _ := rangeStmt.Init.(*syntax.RangeClause); rc == nil || !rc.in_ {
 				self.error(noNewVarPos, noNewVar, "no new variables on left side of :=")
 			}
 		} else if sKey != nil /* lhs[0] != nil */ {
@@ -16789,7 +16890,7 @@ switch  utyp := u; typeof(utyp) {
 				self.assignVars(lhs, rhs)
 				return
 			case syntax.def:
-				self.shortVarDecl(s.pos(), lhs, rhs)
+				self.shortVarDecl(s.pos(), lhs, rhs, s.decl)
 				return
 			}
 
@@ -18330,4 +18431,17 @@ fn instantiatedIdent(expr syntax.Expr) *syntax.Name {
 
 	// extra debugging of go.dev/issue/63933
 	panic(sprintf(nil, true, "instantiated ident not found; please report: %s", expr))
+}
+
+// indexedRange reports whether ranging over a value of type t gives an
+// index and an element (a slice, array, pointer to an array or string), so
+// that the one name of a Gloss for x in t binds the element.
+fn indexedRange(t Type) bool {
+	switch u := arrayPtrDeref(coreType(t)); typeof(u) {
+	case *Slice, *Array:
+		return true
+	case *Basic:
+		return isString_(u)
+	}
+	return false
 }
