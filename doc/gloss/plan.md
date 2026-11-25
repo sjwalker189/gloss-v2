@@ -104,7 +104,7 @@ type Shape enum {
 type Option[T any] enum { Some(T); None }
 type Result[T, E any] enum { Ok(T); Err(E) }
 
-s := Shape.Circle{r: 1}
+val s = Shape.Circle{r: 1}
 var s2 Shape = .Rect{w: 2, h: 3}      // leading-dot variant, enum inferred from expected type
 ```
 
@@ -131,11 +131,11 @@ func show(x int | string | nil) string {
 ### 3. Tuples
 ```gloss
 func divmod(a, b int) (int, int) { return a / b, a % b }
-t := divmod(7, 2)          // t: (int, int)
-q, r := t                  // destructure
+val t = divmod(7, 2)        // t: (int, int)
+val q, r = t                // destructure
 print(t.0, t.1)
 f(...t)                    // spread into params
-pairs := [](string, int){("a", 1)}
+val pairs = [](string, int){("a", 1)}
 ```
 - **Lowering:** an anonymous struct `struct{ _0 T0; _1 T1 }`.
 - Calls whose results are destructured immediately keep Go's multi-register return ABI, so they cost nothing extra. Results are packed into the struct only when the value is used as a tuple.
@@ -143,7 +143,7 @@ pairs := [](string, int){("a", 1)}
 
 ### 4. Arrow functions
 ```gloss
-double := (x int) => x * 2
+val double = (x int) => x * 2
 xs.map(x => x * 2)                       // param type inferred from expected func type
 xs.forEach((x, i) => { log(i, x) })
 ```
@@ -159,7 +159,7 @@ xs.forEach((x, i) => { log(i, x) })
 
 ### 6. Exhaustive switch and patterns
 ```gloss
-area := switch s {
+val area = switch s {
 case .Circle{r}:          math.Pi * r * r
 case .Rect{w, h} if w == h: w * w
 case .Rect{w, h}:         w * h
@@ -190,9 +190,9 @@ func (f File[Closed]) open(p string) Result[File[Open], IOError]  // value recei
 func (f *File[Open]) read(b []byte) Result[int, IOError]          // pointer receiver borrows
 func (f File[Open]) close() File[Closed]
 
-f := File[Closed]{}.open("x")?
+val f = File[Closed]{}.open("x")?
 f.read(buf)?
-g := f.close()
+val g = f.close()
 f.read(buf)   // error: use of moved value f
 ```
 Two additions:
@@ -218,8 +218,8 @@ save({ id: 1, tags: { "x" } })
 
 ### 10. Smart spread
 ```gloss
-u := User{ ...dto, id: newID }     // copy same-named fields; explicit fields win
-v := { ...a, ...b }                // with an expected type; later spreads win
+val u = User{ ...dto, id: newID }   // copy same-named fields; explicit fields win
+val v = { ...a, ...b }              // with an expected type; later spreads win
 ```
 - Target fields are filled by name from the spread sources. Extra source fields are ignored.
 - A field with the same name but a different, non-assignable type is a compile error, never a silent skip.
@@ -262,10 +262,10 @@ func handle(r Request) Response {
 import "os"
 import "strconv"
 
-f := os.Open("x")?                        // Go: (*os.File, error) → Result[*os.File, error]
-n := strconv.Atoi(s)?                      // Result[int, error]
+val f = os.Open("x")?                      // Go: (*os.File, error) → Result[*os.File, error]
+val n = strconv.Atoi(s)?                    // Result[int, error]
 os.Remove("tmp")?                          // Go: error → Result[(), error]
-k, v := strings.Cut(s, "=")                // (string, string, bool) stays a tuple
+val k, v = strings.Cut(s, "=")              // (string, string, bool) stays a tuple
 ```
 **Rule.** When a Gloss call reaches a function or method declared in a **Go** package, and that function's last result is exactly `error`, the call's type changes:
 
@@ -277,9 +277,9 @@ k, v := strings.Cut(s, "=")                // (string, string, bool) stays a tup
 
 Every other Go signature is unchanged. Comma-ok `(T, bool)` results stay tuples.
 
-**Lowering.** The call becomes `v, err := f(); if err != nil { Err(err) } else { Ok(v) }`. It is inlined, with no allocation and no wrapper function.
+**Lowering.** The call becomes `val v, err = f(); if err != nil { Err(err) } else { Ok(v) }`. It is inlined, with no allocation and no wrapper function.
 
-**Function values.** A Go function used as a value (`g := os.Open`) gets the converted signature through a compiler-generated adapter closure.
+**Function values.** A Go function used as a value (`val g = os.Open`) gets the converted signature through a compiler-generated adapter closure.
 
 **Gloss types implementing Go interfaces.** Suppose a Gloss method is `Read([]byte) Result[int, error]` and its type is assigned to `io.Reader`. When the conversion would make the signatures match, the checker accepts it and generates an adapter method with the Go signature `(int, error)`. The adapter is emitted next to the type, the same way Go emits method wrappers today. Go code can then call Gloss values through interfaces such as `io.Reader`, `http.Handler` and `sort.Interface`.
 
