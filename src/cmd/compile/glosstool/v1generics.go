@@ -5,6 +5,7 @@
 package main
 
 import (
+	"strings"
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
 )
@@ -35,6 +36,9 @@ func v1Generics(p *idiomPkg, f *idiomFile) {
 		}
 		return o
 	}
+	// The closers a map type's value type adds after its own: the >
+	// of map<K, map<K2, V>> is at the same offset as the inner map's.
+	extraClose := map[*syntax.MapType]int{}
 	syntax.Inspect(f.ast, func(n syntax.Node) bool {
 		switch n := n.(type) {
 		case *syntax.FuncDecl:
@@ -55,10 +59,24 @@ func v1Generics(p *idiomPkg, f *idiomFile) {
 				break
 			}
 			x.replace(open, open+1, "<")
-			if x.nextTok(close+1) == x.off(syntax.StartPos(n.Value)) {
+			if x.nextTok(close+1) == typeStart(x, n.Value) {
 				// Go's map[K]V
 				x.replace(close, close+1, ", ")
+				if inner, ok := n.Value.(*syntax.MapType); ok {
+					// map[K]map[K2]V: the inner map closes both.
+					extraClose[inner] = extraClose[n] + 1
+					break
+				}
 				end := x.end(n.Value)
+				if ft, ok := n.Value.(*syntax.FuncType); ok {
+					// (A func type ends after its parameters' ) at least.)
+					paren := x.nextTok(typeStart(x, ft) + 2)
+					if paren < len(x.src) && x.src[paren] == '(' {
+						if c, ok := x.match[paren]; ok && c+1 > end {
+							end = c + 1
+						}
+					}
+				}
 				if st, ok := n.Value.(*syntax.StructType); ok {
 					// (The end of struct{ ... } is its closing brace,
 					// which a type's method block may follow.)
@@ -68,7 +86,7 @@ func v1Generics(p *idiomPkg, f *idiomFile) {
 						}
 					}
 				}
-				x.replace(end, end, ">")
+				x.replace(end, end, strings.Repeat(">", 1+extraClose[n]))
 			} else {
 				x.replace(close, close+1, ">")
 			}
@@ -157,4 +175,22 @@ func v1Types(p *idiomPkg, f *idiomFile) {
 		f.x.replace(start, start+len(name.Value), s)
 		return true
 	})
+}
+
+// typeStart returns the offset of the first token of the type t: a
+// function type's position is its (, after its fn (or func).
+func typeStart(x *fixer, t syntax.Expr) int {
+	o := x.off(syntax.StartPos(t))
+	if _, isFunc := t.(*syntax.FuncType); isFunc {
+		k := o
+		for k > 0 && (x.src[k-1] == ' ' || x.src[k-1] == '\t') {
+			k--
+		}
+		for _, kw := range []string{"fn", "func"} {
+			if k >= len(kw) && string(x.src[k-len(kw):k]) == kw {
+				return k - len(kw)
+			}
+		}
+	}
+	return o
 }

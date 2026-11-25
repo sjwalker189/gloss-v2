@@ -1,0 +1,619 @@
+// Copyright 2023 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package loopvar applies the proper variable capture, according
+// to experiment, flags, language version, etc.
+package loopvar
+
+import (
+	"cmd/glossc/goport/base"
+	"cmd/glossc/goport/ir"
+	"cmd/glossc/goport/logopt"
+	"cmd/glossc/goport/typecheck"
+	"cmd/glossc/goport/types"
+	"cmd/glossc/goport/internal/src"
+	"fmt"
+)
+
+pub struct VarAndLoop {
+	pub name    *ir.Name
+	pub loop    ir.Node  // the *ir.RangeStmt or *ir.ForStmt. Used for identity and position
+	pub lastPos src.XPos // the last position observed within Loop
+}
+
+// ForCapture transforms for and range loops that declare variables that might be
+// captured by a closure or escaped to the heap, using a syntactic check that
+// conservatively overestimates the loops where capture occurs, but still avoids
+// transforming the (large) majority of loops. It returns the list of names
+// subject to this change, that may (once transformed) be heap allocated in the
+// process. (This allows checking after escape analysis to call out any such
+// variables, in case it causes allocation/performance problems).
+//
+// The decision to transform loops is normally encoded in the For/Range loop node
+// field DistinctVars but is also dependent on base.LoopVarHash, and some values
+// of base.Debug.LoopVar (which is set per-package).  Decisions encoded in DistinctVars
+// are preserved across inlining, so if package a calls b.F and loops in b.F are
+// transformed, then they are always transformed, whether b.F is inlined or not.
+//
+// Per-package, the debug flag settings that affect this transformer:
+//
+// base.LoopVarHash != nil => use hash setting to govern transformation.
+// note that LoopVarHash != nil sets base.Debug.LoopVar to 1 (unless it is >= 11, for testing/debugging).
+//
+// base.Debug.LoopVar == 11 => transform ALL loops ignoring syntactic/potential escape. Do not log, can be in addition to GOEXPERIMENT.
+//
+// The effect of GOEXPERIMENT=loopvar is to change the default value (0) of base.Debug.LoopVar to 1 for all packages.
+pub fn forCapture(fn_ *ir.Func) []VarAndLoop {
+	// if a loop variable is transformed it is appended to this slice for later logging
+	var transformed []VarAndLoop
+
+	describe := fn(n *ir.Name) string {
+		pos := n.miniExpr.miniNode.pos()
+		inner := base.ctxt.innermostPos(pos)
+		outer := base.ctxt.outermostPos(pos)
+		if inner == outer {
+			return fmt.sprintf("loop variable %v now per-iteration", n)
+		}
+		return fmt.sprintf("loop variable %v now per-iteration (loop inlined into %s:%d)", n, outer.filename(), outer.lico.line())
+	}
+
+	forCapture := fn() {
+		seq := 1
+
+		dclFixups := make(map<*ir.Name, ir.Stmt>)
+
+		// possibly leaked includes names of declared loop variables that may be leaked;
+		// the mapped value is true if the name is *syntactically* leaked, and those loops
+		// will be transformed.
+		possiblyLeaked := make(map<*ir.Name, bool>)
+
+		// these enable an optimization of "escape" under return statements
+		loopDepth := 0
+		returnInLoopDepth := 0
+
+		// noteMayLeak is called for candidate variables in for range/3-clause, and
+		// adds them (mapped to false) to possiblyLeaked.
+		noteMayLeak := fn(x ir.Node) {
+			if n, ok := x.(*ir.Name); ok {
+				if n.miniExpr.Type().kind() == types.tblank {
+					return
+				}
+				// default is false (leak candidate, not yet known to leak), but flag can make all variables "leak"
+				possiblyLeaked[n] = base.debug.loopVar >= 11
+			}
+		}
+
+		// For reporting, keep track of the last position within any loop.
+		// Loops nest, also need to be sensitive to inlining.
+		var lastPos src.XPos
+
+		updateLastPos := fn(p src.XPos) {
+			pl, ll := p.lico.line(), lastPos.lico.line()
+			if p.sameFile(lastPos) &&
+				(pl > ll || pl == ll && p.lico.col() > lastPos.lico.col()) {
+				lastPos = p
+			}
+		}
+
+		// maybeReplaceVar unshares an iteration variable for a range loop,
+		// if that variable was actually (syntactically) leaked,
+		// subject to hash-variable debugging.
+		maybeReplaceVar := fn(k ir.Node, x *ir.RangeStmt) ir.Node {
+			if n, ok := k.(*ir.Name); ok && possiblyLeaked[n] {
+				desc := fn() string {
+					return describe(n)
+				}
+				if base.loopVarHash.matchPos(n.miniExpr.miniNode.pos(), desc) {
+					// Rename the loop key, prefix body with assignment from loop key
+					transformed = append(transformed, VarAndLoop(n, x, lastPos))
+					tk := typecheck.tempAt(base.pos, fn_, n.miniExpr.Type())
+					tk.miniExpr.miniNode.setTypecheck(1)
+					as := ir.newAssignStmt(x.miniStmt.miniNode.pos(), n, tk)
+					as.def = true
+					as.miniStmt.miniNode.setTypecheck(1)
+					x.body.prepend(as)
+					dclFixups[n] = as
+					return tk
+				}
+			}
+			return k
+		}
+
+		// scanChildrenThenTransform processes node x to:
+		//  1. if x is a for/range w/ DistinctVars, note declared iteration variables possiblyLeaked (PL)
+		//  2. search all of x's children for syntactically escaping references to v in PL,
+		//     meaning either address-of-v or v-captured-by-a-closure
+		//  3. for all v in PL that had a syntactically escaping reference, transform the declaration
+		//     and (in case of 3-clause loop) the loop to the unshared loop semantics.
+		//  This is all much simpler for range loops; 3-clause loops can have an arbitrary number
+		//  of iteration variables and the transformation is more involved, range loops have at most 2.
+		var scanChildrenThenTransform fn(x ir.Node) bool
+		scanChildrenThenTransform = fn(n ir.Node) bool {
+
+			if loopDepth > 0 {
+				updateLastPos(n.pos())
+			}
+
+			switch x := n; typeof(x) {
+			case *ir.ClosureExpr:
+				if returnInLoopDepth >= loopDepth {
+					// This expression is a child of a return, which escapes all loops above
+					// the return, but not those between this expression and the return.
+					break
+				}
+				for _, cv := range x.Func.closureVars {
+					v := cv.canonical()
+					if _, ok := possiblyLeaked[v]; ok {
+						possiblyLeaked[v] = true
+					}
+				}
+
+			case *ir.AddrExpr:
+				if returnInLoopDepth >= loopDepth {
+					// This expression is a child of a return, which escapes all loops above
+					// the return, but not those between this expression and the return.
+					break
+				}
+				// Explicitly note address-taken so that return-statements can be excluded
+				y := ir.outerValue(x.x)
+				if y.op() != ir.oname {
+					break
+				}
+				z, ok := y.(*ir.Name)
+				if !ok {
+					break
+				}
+				switch z.class {
+				case ir.pauto, ir.pparam, ir.pparamout, ir.pautoheap:
+					if _, ok := possiblyLeaked[z]; ok {
+						possiblyLeaked[z] = true
+					}
+				}
+
+			case *ir.ReturnStmt:
+				savedRILD := returnInLoopDepth
+				returnInLoopDepth = loopDepth
+				defer fn() { returnInLoopDepth = savedRILD }()
+
+			case *ir.RangeStmt:
+				if !(x.def && x.distinctVars) {
+					// range loop must define its iteration variables AND have distinctVars.
+					x.distinctVars = false
+					break
+				}
+				noteMayLeak(x.key)
+				noteMayLeak(x.value)
+				loopDepth++
+				savedLastPos := lastPos
+				lastPos = x.miniStmt.miniNode.pos() // this sets the file.
+				ir.doChildren(n, scanChildrenThenTransform)
+				loopDepth--
+				x.key = maybeReplaceVar(x.key, x)
+				x.value = maybeReplaceVar(x.value, x)
+				thisLastPos := lastPos
+				lastPos = savedLastPos
+				updateLastPos(thisLastPos) // this will propagate lastPos if in the same file.
+				x.distinctVars = false
+				return false
+
+			case *ir.ForStmt:
+				if !x.distinctVars {
+					break
+				}
+				forAllDefInInit(x, noteMayLeak)
+				loopDepth++
+				savedLastPos := lastPos
+				lastPos = x.miniStmt.miniNode.pos() // this sets the file.
+				ir.doChildren(n, scanChildrenThenTransform)
+				loopDepth--
+				var leaked []*ir.Name
+				// Collect the leaking variables for the much-more-complex transformation.
+				forAllDefInInit(x, fn(z ir.Node) {
+					if n, ok := z.(*ir.Name); ok && possiblyLeaked[n] {
+						desc := fn() string {
+							return describe(n)
+						}
+						// Hash on n.Pos() for most precise failure location.
+						if base.loopVarHash.matchPos(n.miniExpr.miniNode.pos(), desc) {
+							leaked = append(leaked, n)
+						}
+					}
+				})
+
+				if len(leaked) > 0 {
+					// need to transform the for loop just so.
+
+					/* Contrived example, w/ numbered comments from the transformation:
+									BEFORE:
+										var escape []*int
+										for z := 0; z < n; z++ {
+											if reason() {
+												escape = append(escape, &z)
+												continue
+											}
+											z = z + z
+											stuff
+										}
+									AFTER:
+										for z', tmp_first := 0, true; ; { // (4)
+											                              // (5) body' follows:
+											z := z'                       // (1)
+											if tmp_first {tmp_first = false} else {z++} // (6)
+											if ! (z < n) { break }        // (7)
+											                              // (3, 8) body_continue
+											if reason() {
+					                            escape = append(escape, &z)
+												goto next                 // rewritten continue
+											}
+											z = z + z
+											stuff
+										next:                             // (9)
+											z' = z                       // (2)
+										}
+
+										In the case that the loop contains no increment (z++),
+										there is no need for step 6,
+										and thus no need to test, update, or declare tmp_first (part of step 4).
+										Similarly if the loop contains no exit test (z < n),
+										then there is no need for step 7.
+					*/
+
+					// Expressed in terms of the input ForStmt
+					//
+					// 	type ForStmt struct {
+					// 	init     Nodes
+					// 	Label    *types.Sym
+					// 	Cond     Node  // empty if OFORUNTIL
+					// 	Post     Node
+					// 	Body     Nodes
+					// 	HasBreak bool
+					// }
+
+					// OFOR: init; loop: if !Cond {break}; Body; Post; goto loop
+
+					// (1) prebody = {z := z' for z in leaked}
+					// (2) postbody = {z' = z for z in leaked}
+					// (3) body_continue = {body : s/continue/goto next}
+					// (4) init' = (init : s/z/z' for z in leaked) + tmp_first := true
+					// (5) body' = prebody +        // appears out of order below
+					// (6)         if tmp_first {tmp_first = false} else {Post} +
+					// (7)         if !cond {break} +
+					// (8)         body_continue (3) +
+					// (9)         next: postbody (2)
+					// (10) cond' = {}
+					// (11) post' = {}
+
+					// minor optimizations:
+					//   if Post is empty, tmp_first and step 6 can be skipped.
+					//   if Cond is empty, that code can also be skipped.
+
+					var preBody, postBody ir.Nodes
+
+					// Given original iteration variable z, what is the corresponding z'
+					// that carries the value from iteration to iteration?
+					zPrimeForZ := make(map<*ir.Name, *ir.Name>)
+
+					// (1,2) initialize preBody and postBody
+					for _, z := range leaked {
+						transformed = append(transformed, VarAndLoop(z, x, lastPos))
+
+						tz := typecheck.tempAt(base.pos, fn_, z.miniExpr.Type())
+						tz.miniExpr.miniNode.setTypecheck(1)
+						zPrimeForZ[z] = tz
+
+						as := ir.newAssignStmt(x.miniStmt.miniNode.pos(), z, tz)
+						as.def = true
+						as.miniStmt.miniNode.setTypecheck(1)
+						z.defn = as
+						preBody.append(as)
+						dclFixups[z] = as
+
+						as = ir.newAssignStmt(x.miniStmt.miniNode.pos(), tz, z)
+						as.miniStmt.miniNode.setTypecheck(1)
+						postBody.append(as)
+
+					}
+
+					// (3) rewrite continues in body -- rewrite is inplace, so works for top level visit, too.
+					label := typecheck.lookup(fmt.sprintf(".3clNext_%d", seq))
+					seq++
+					labelStmt := ir.newLabelStmt(x.miniStmt.miniNode.pos(), label)
+					labelStmt.miniStmt.miniNode.setTypecheck(1)
+
+					loopLabel := x.label
+					loopDepth := 0
+					var editContinues fn(x ir.Node) bool
+					editContinues = fn(x ir.Node) bool {
+
+						switch c := x; typeof(c) {
+						case *ir.BranchStmt:
+							// If this is a continue targeting the loop currently being rewritten, transform it to an appropriate GOTO
+							if c.miniStmt.miniNode.op() == ir.ocontinue && (loopDepth == 0 && c.label == nil || loopLabel != nil && c.label == loopLabel) {
+								c.label = label
+								c.setOp(ir.ogoto)
+							}
+						case *ir.RangeStmt, *ir.ForStmt:
+							loopDepth++
+							ir.doChildren(x, editContinues)
+							loopDepth--
+							return false
+						}
+						ir.doChildren(x, editContinues)
+						return false
+					}
+					for _, y := range x.body {
+						editContinues(y)
+					}
+					bodyContinue := x.body
+
+					// (4) rewrite init
+					forAllDefInInitUpdate(x, fn(z ir.Node, pz *ir.Node) {
+						// note tempFor[n] can be nil if hash searching.
+						if n, ok := z.(*ir.Name); ok && possiblyLeaked[n] && zPrimeForZ[n] != nil {
+							*pz = zPrimeForZ[n]
+						}
+					})
+
+					postNotNil := x.post != nil
+					var tmpFirstDcl ir.Node
+					if postNotNil {
+						// body' = prebody +
+						// (6)     if tmp_first {tmp_first = false} else {Post} +
+						//         if !cond {break} + ...
+						tmpFirst := typecheck.tempAt(base.pos, fn_, types.types[types.tbool])
+						tmpFirstDcl = typecheck.stmt(ir.newAssignStmt(x.miniStmt.miniNode.pos(), tmpFirst, ir.newBool(base.pos, true)))
+						tmpFirstSetFalse := typecheck.stmt(ir.newAssignStmt(x.miniStmt.miniNode.pos(), tmpFirst, ir.newBool(base.pos, false)))
+						ifTmpFirst := ir.newIfStmt(x.miniStmt.miniNode.pos(), tmpFirst, ir.Nodes([tmpFirstSetFalse]), ir.Nodes([x.post]))
+						ifTmpFirst.miniStmt.ptrInit().append(typecheck.stmt(ir.newDecl(base.pos, ir.odcl, tmpFirst))) // declares tmpFirst
+						preBody.append(typecheck.stmt(ifTmpFirst))
+					}
+
+					// body' = prebody +
+					//         if tmp_first {tmp_first = false} else {Post} +
+					// (7)     if !cond {break} + ...
+					if x.cond != nil {
+						notCond := ir.newUnaryExpr(x.cond.pos(), ir.onot, x.cond)
+						notCond.miniExpr.setType(x.cond.Type())
+						notCond.miniExpr.miniNode.setTypecheck(1)
+						newBreak := ir.newBranchStmt(x.miniStmt.miniNode.pos(), ir.obreak, nil)
+						newBreak.miniStmt.miniNode.setTypecheck(1)
+						ifNotCond := ir.newIfStmt(x.miniStmt.miniNode.pos(), notCond, ir.Nodes([newBreak]), nil)
+						ifNotCond.miniStmt.miniNode.setTypecheck(1)
+						preBody.append(ifNotCond)
+					}
+
+					if postNotNil {
+						x.miniStmt.ptrInit().append(tmpFirstDcl)
+					}
+
+					// (8)
+					preBody.append(bodyContinue...)
+					// (9)
+					preBody.append(labelStmt)
+					preBody.append(postBody...)
+
+					// (5) body' = prebody + ...
+					x.body = preBody
+
+					// (10) cond' = {}
+					x.cond = nil
+
+					// (11) post' = {}
+					x.post = nil
+				}
+				thisLastPos := lastPos
+				lastPos = savedLastPos
+				updateLastPos(thisLastPos) // this will propagate lastPos if in the same file.
+				x.distinctVars = false
+
+				return false
+			}
+
+			ir.doChildren(n, scanChildrenThenTransform)
+
+			return false
+		}
+		scanChildrenThenTransform(fn_)
+		if len(transformed) > 0 {
+			// editNodes scans a slice C of ir.Node, looking for declarations that
+			// appear in dclFixups.  Any declaration D whose "fixup" is an assignmnt
+			// statement A is removed from the C and relocated to the Init
+			// of A.  editNodes returns the modified slice of ir.Node.
+			editNodes := fn(c ir.Nodes) ir.Nodes {
+				j := 0
+				for _, n := range c {
+					if d, ok := n.(*ir.Decl); ok {
+						if s := dclFixups[d.x]; s != nil {
+							switch a := s; typeof(a) {
+							case *ir.AssignStmt:
+								a.miniStmt.ptrInit().prepend(d)
+								delete(dclFixups, d.x) // can't be sure of visit order, wouldn't want to visit twice.
+							default:
+								base.fatalf("not implemented yet for node type %v", s.op())
+							}
+							continue // do not copy this node, and do not increment j
+						}
+					}
+					c[j] = n
+					j++
+				}
+				for k := j; k < len(c); k++ {
+					c[k] = nil
+				}
+				return c[:j]
+			}
+			// fixup all tagged declarations in all the statements lists in fn.
+			rewriteNodes(fn_, editNodes)
+		}
+	}
+	ir.withFunc(fn_, forCapture)
+
+	if ir.matchAstDump(fn_, "loopvar") {
+		ir.astDump(fn_, "loopvar, "+ir.funcName(fn_))
+	}
+
+	return transformed
+}
+
+// forAllDefInInitUpdate applies "do" to all the defining assignments in the Init clause of a ForStmt.
+// This abstracts away some of the boilerplate from the already complex and verbose for-3-clause case.
+fn forAllDefInInitUpdate(x *ir.ForStmt, do fn(z ir.Node, update *ir.Node)) {
+	for _, s := range x.miniStmt.init() {
+		switch y := s; typeof(y) {
+		case *ir.AssignListStmt:
+			if !y.def {
+				continue
+			}
+			for i, z := range y.lhs {
+				do(z, &y.lhs[i])
+			}
+		case *ir.AssignStmt:
+			if !y.def {
+				continue
+			}
+			do(y.x, &y.x)
+		}
+	}
+}
+
+// forAllDefInInit is forAllDefInInitUpdate without the update option.
+fn forAllDefInInit(x *ir.ForStmt, do fn(z ir.Node)) {
+	forAllDefInInitUpdate(x, fn(z ir.Node, _ *ir.Node) { do(z) })
+}
+
+// rewriteNodes applies editNodes to all statement lists in fn.
+fn rewriteNodes(fn_ *ir.Func, editNodes fn(c ir.Nodes) ir.Nodes) {
+	var forNodes fn(x ir.Node) bool
+	forNodes = fn(n ir.Node) bool {
+		if stmt, ok := n.(ir.InitNode); ok {
+			// process init list
+			stmt.setInit(editNodes(stmt.init()))
+		}
+		switch x := n; typeof(x) {
+		case *ir.Func:
+			x.body = editNodes(x.body)
+		case *ir.InlinedCallExpr:
+			x.body = editNodes(x.body)
+
+		case *ir.CaseClause:
+			x.body = editNodes(x.body)
+		case *ir.CommClause:
+			x.body = editNodes(x.body)
+
+		case *ir.BlockStmt:
+			x.list = editNodes(x.list)
+
+		case *ir.ForStmt:
+			x.body = editNodes(x.body)
+		case *ir.RangeStmt:
+			x.body = editNodes(x.body)
+		case *ir.IfStmt:
+			x.body = editNodes(x.body)
+			x.Else = editNodes(x.Else)
+		case *ir.SelectStmt:
+			x.compiled = editNodes(x.compiled)
+		case *ir.SwitchStmt:
+			x.compiled = editNodes(x.compiled)
+		}
+		ir.doChildren(n, forNodes)
+		return false
+	}
+	forNodes(fn_)
+}
+
+pub fn logTransformations(transformed []VarAndLoop) {
+	print := 2 <= base.debug.loopVar && base.debug.loopVar != 11
+
+	if print || logopt.enabled() { // 11 is do them all, quietly, 12 includes debugging.
+		fileToPosBase := make(map<string, *src.PosBase>) // used to remove inline context for innermost reporting.
+
+		// trueInlinedPos rebases inner w/o inline context so that it prints correctly in WarnfAt; otherwise it prints as outer.
+		trueInlinedPos := fn(inner src.Pos) src.XPos {
+	inner_ := inner
+			afn := inner_.absFilename()
+			pb, ok := fileToPosBase[afn]
+			if !ok {
+				pb = src.newFileBase(inner_.filename(), afn)
+				fileToPosBase[afn] = pb
+			}
+			inner_.setBase(pb)
+			return base.ctxt.posTable.xPos(inner_)
+		}
+
+		struct Unit {}
+		loopsSeen := make(map<ir.Node, Unit>)
+		struct LoopPos {
+			loop  ir.Node
+			last  src.XPos
+			curfn *ir.Func
+		}
+		var loops []LoopPos
+		for _, lv := range transformed {
+			n := lv.name
+			if _, ok := loopsSeen[lv.loop]; !ok {
+				l := lv.loop
+				loopsSeen[l] = Unit()
+				loops = append(loops, LoopPos(l, lv.lastPos, n.curfn))
+			}
+			pos := n.miniExpr.miniNode.pos()
+
+			inner := base.ctxt.innermostPos(pos)
+			outer := base.ctxt.outermostPos(pos)
+
+			if logopt.enabled() {
+				// For automated checking of coverage of this transformation, include this in the JSON information.
+				var nString any = n
+				if inner != outer {
+					nString = fmt.sprintf("%v (from inline)", n)
+				}
+				if n.miniExpr.miniNode.esc() == ir.escHeap {
+					logopt.logOpt(pos, "iteration-variable-to-heap", "loopvar", ir.funcName(n.curfn), nString)
+				} else {
+					logopt.logOpt(pos, "iteration-variable-to-stack", "loopvar", ir.funcName(n.curfn), nString)
+				}
+			}
+			if print {
+				if inner == outer {
+					if n.miniExpr.miniNode.esc() == ir.escHeap {
+						base.warnfAt(pos, "loop variable %v now per-iteration, heap-allocated", n)
+					} else {
+						base.warnfAt(pos, "loop variable %v now per-iteration, stack-allocated", n)
+					}
+				} else {
+					innerXPos := trueInlinedPos(inner)
+					if n.miniExpr.miniNode.esc() == ir.escHeap {
+						base.warnfAt(innerXPos, "loop variable %v now per-iteration, heap-allocated (loop inlined into %s:%d)", n, outer.filename(), outer.lico.line())
+					} else {
+						base.warnfAt(innerXPos, "loop variable %v now per-iteration, stack-allocated (loop inlined into %s:%d)", n, outer.filename(), outer.lico.line())
+					}
+				}
+			}
+		}
+		for _, l := range loops {
+			pos := l.loop.pos()
+			last := l.last
+			loopKind := "range"
+			if _, ok := l.loop.(*ir.ForStmt); ok {
+				loopKind = "for"
+			}
+			if logopt.enabled() {
+				// Intended to help with performance debugging, we record whole loop ranges
+				logopt.logOptRange(pos, last, "loop-modified-"+loopKind, "loopvar", ir.funcName(l.curfn))
+			}
+			if print && 4 <= base.debug.loopVar {
+				// TODO decide if we want to keep this, or not.  It was helpful for validating logopt, otherwise, eh.
+				inner := base.ctxt.innermostPos(pos)
+				outer := base.ctxt.outermostPos(pos)
+
+				if inner == outer {
+					base.warnfAt(pos, "%s loop ending at %d:%d was modified", loopKind, last.lico.line(), last.lico.col())
+				} else {
+					pos = trueInlinedPos(inner)
+					last = trueInlinedPos(base.ctxt.innermostPos(last))
+					base.warnfAt(pos, "%s loop ending at %d:%d was modified (loop inlined into %s:%d)", loopKind, last.lico.line(), last.lico.col(), outer.filename(), outer.lico.line())
+				}
+			}
+		}
+	}
+}

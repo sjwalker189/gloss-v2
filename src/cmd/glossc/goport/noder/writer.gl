@@ -1,0 +1,3961 @@
+// Copyright 2021 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package noder
+
+
+import "io"
+
+import (
+	"fmt"
+	"go/constant"
+	"go/token"
+	"go/version"
+	"internal/buildcfg"
+	"internal/pkgbits"
+	"os"
+	"slices"
+	"strings"
+
+	"cmd/glossc/goport/base"
+	"cmd/glossc/goport/ir"
+	"cmd/glossc/goport/syntax"
+	"cmd/glossc/goport/types"
+	"cmd/glossc/goport/types2"
+)
+
+// This file implements the Unified IR package writer and defines the
+// Unified IR export data format.
+//
+// Low-level coding details (e.g., byte-encoding of individual
+// primitive values, or handling element bitstreams and
+// cross-references) are handled by internal/pkgbits, so here we only
+// concern ourselves with higher-level worries like mapping Go
+// language constructs into elements.
+
+// There are two central types in the writing process: the "writer"
+// type handles writing out individual elements, while the "pkgWriter"
+// type keeps track of which elements have already been created.
+//
+// For each sort of "thing" (e.g., position, package, object, type)
+// that can be written into the export data, there are generally
+// several methods that work together:
+//
+// - writer.thing handles writing out a *use* of a thing, which often
+//   means writing a relocation to that thing's encoded index.
+//
+// - pkgWriter.thingIdx handles reserving an index for a thing, and
+//   writing out any elements needed for the thing.
+//
+// - writer.doThing handles writing out the *definition* of a thing,
+//   which in general is a mix of low-level coding primitives (e.g.,
+//   ints and strings) or uses of other things.
+//
+// A design goal of Unified IR is to have a single, canonical writer
+// implementation, but multiple reader implementations each tailored
+// to their respective needs. For example, within cmd/compile's own
+// backend, inlining is implemented largely by just re-running the
+// function body reading code.
+
+// TODO(mdempsky): Add an importer for Unified IR to the x/tools repo,
+// and better document the file format boundary between public and
+// private data.
+
+type Index = pkgbits.Index
+
+fn assert(p bool) { base.assert(p) }
+
+// A pkgWriter constructs Unified IR export data from the results of
+// running the types2 type checker on a Go compilation unit.
+struct PkgWriter {
+	pub pkgEncoder pkgbits.PkgEncoder
+
+	m                     PosMap
+	gloss                 bool // writing a Gloss package
+	glossTemps            int  // number of Gloss temporaries allocated (see exprGlossTemp)
+	curpkg                *types2.Package
+	info                  *types2.Info
+	rangeFuncBodyClosures map<*syntax.FuncLit, bool> // non-public information, e.g., which functions are closures range function bodies?
+
+	// Indices for previously written syntax and types2 things.
+
+	posBasesIdx map<*syntax.PosBase, Index>
+	pkgsIdx     map<*types2.Package, Index>
+	typsIdx     map<types2.Type, Index>
+	objsIdx     map<types2.Object, Index>
+
+	// Maps from types2.Objects back to their syntax.Decl.
+
+	funDecls map<*types2.Func, *syntax.FuncDecl>
+	typDecls map<*types2.TypeName, TypeDeclGen>
+
+	// linknames maps package-scope objects to their linker symbol name,
+	// if specified by a //go:linkname or //go:linknamestd directive.
+	linknames map<types2.Object, struct {
+		remote string
+		std    bool
+	}>
+
+	// cgoPragmas accumulates any //go:cgo_* pragmas that need to be
+	// passed through to cmd/link.
+	cgoPragmas [][]string
+
+	pub mut fn syncMarkers() bool { return self.pkgEncoder.syncMarkers() }
+
+	pub mut fn dumpTo(a0 io.Writer) [8]byte { return self.pkgEncoder.dumpTo(a0) }
+
+	pub mut fn stringIdx(a0 string) pkgbits.RelElemIdx { return self.pkgEncoder.stringIdx(a0) }
+
+	pub mut fn newEncoder(a0 pkgbits.SectionKind, a1 pkgbits.SyncMarker) *pkgbits.Encoder { return self.pkgEncoder.newEncoder(a0, a1) }
+
+	pub mut fn newEncoderRaw(a0 pkgbits.SectionKind) *pkgbits.Encoder { return self.pkgEncoder.newEncoderRaw(a0) }
+
+	// errorf reports a user error about thing p.
+	mut fn errorf(p Poser, msg string, args ...any) {
+		base.errorfAt(self.m.pos(p), 0, msg, args...)
+	}
+
+	// fatalf reports an internal compiler error about thing p.
+	mut fn fatalf(p Poser, msg string, args ...any) {
+		base.fatalfAt(self.m.pos(p), msg, args...)
+	}
+
+	// unexpected reports a fatal error about a thing of unexpected
+	// dynamic type.
+	mut fn unexpected(what string, p Poser) {
+		self.fatalf(p, "unexpected %s: %v (%T)", what, p, p)
+	}
+
+	mut fn typeAndValue(x syntax.Expr) syntax.TypeAndValue {
+		tv, ok := self.maybeTypeAndValue(x)
+		if !ok {
+			self.fatalf(x, "missing Types entry: %v", syntax.string(x))
+		}
+		return tv
+	}
+
+	mut fn maybeTypeAndValue(x syntax.Expr) (syntax.TypeAndValue, bool) {
+		tv := x.getTypeInfo()
+
+		// If x is a generic function whose type arguments are inferred
+		// from assignment context, then we need to find its inferred type
+		// in Info.Instances instead.
+		if name, ok := x.(*syntax.Name); ok {
+			if inst, ok := self.info.instances[name]; ok {
+				tv.Type = inst.Type
+			}
+		}
+
+		return tv, tv.Type != nil
+	}
+
+	// typeOf returns the Type of the given value expression.
+	mut fn typeOf(expr syntax.Expr) types2.Type {
+		if self.gloss {
+			if typ, ok := self.info.tuplePacks[syntax.unparen(expr)]; ok {
+				// Gloss: the results of the call are packed into a tuple.
+				return typ
+			}
+		}
+		tv := self.typeAndValue(expr)
+		if !tv.exprFlags.isValue() {
+			self.fatalf(expr, "expected value: %v", syntax.string(expr))
+		}
+		return tv.Type
+	}
+
+	mut fn newWriter(k pkgbits.SectionKind, marker pkgbits.SyncMarker) *Writer {
+		return &Writer(
+			encoder: self.pkgEncoder.newEncoder(k, marker),
+			p:       self,
+		)
+	}
+
+	// posBaseIdx returns the index for the given PosBase.
+	mut fn posBaseIdx(b *syntax.PosBase) Index {
+		if idx, ok := self.posBasesIdx[b]; ok {
+			return idx
+		}
+
+		w := self.newWriter(pkgbits.sectionPosBase, pkgbits.syncPosBase)
+		w.p.posBasesIdx[b] = w.encoder.idx
+
+		w.encoder.string(trimFilename(b))
+
+		if !w.encoder.bool(b.isFileBase()) {
+			w.pos(b)
+			w.encoder.uint(b.line())
+			w.encoder.uint(b.col())
+		}
+
+		return w.encoder.flush()
+	}
+
+	// pkgIdx returns the index for the given package, adding it to the
+	// package export data if needed.
+	mut fn pkgIdx(pkg *types2.Package) Index {
+		if idx, ok := self.pkgsIdx[pkg]; ok {
+			return idx
+		}
+
+		w := self.newWriter(pkgbits.sectionPkg, pkgbits.syncPkgDef)
+		self.pkgsIdx[pkg] = w.encoder.idx
+
+		// The universe and package unsafe need to be handled specially by
+		// importers anyway, so we serialize them using just their package
+		// path. This ensures that readers don't confuse them for
+		// user-defined packages.
+		switch pkg {
+		case nil: // universe
+			w.encoder.string("builtin") // same package path used by godoc
+		case types2.unsafe:
+			w.encoder.string("unsafe")
+		default:
+			// TODO(mdempsky): Write out pkg.Path() for curpkg too.
+			var path string
+			if pkg != w.p.curpkg {
+				path = pkg.path()
+			}
+			base.assertf(path != "builtin" && path != "unsafe", "unexpected path for user-defined package: %q", path)
+			w.encoder.string(path)
+			w.encoder.string(pkg.name())
+
+			w.encoder.len(len(pkg.imports()))
+			for _, imp := range pkg.imports() {
+				w.pkg(imp)
+			}
+		}
+
+		return w.encoder.flush()
+	}
+
+	// typIdx returns the index where the export data description of type
+	// can be read back in. If no such index exists yet, it's created.
+	//
+	// typIdx also reports whether typ is a derived type; that is, whether
+	// its identity depends on type parameters.
+	mut fn typIdx(typ types2.Type, dict *WriterDict) TypeInfo {
+		typ_ := typ
+		// Strip non-global aliases, because they only appear in inline
+		// bodies anyway. Otherwise, they can cause types.Sym collisions
+		// (e.g., "main.C" for both of the local type aliases in
+		// test/fixedbugs/issue50190.go).
+		for {
+			if alias, ok := typ_.(*types2.Alias); ok && !isGlobal(alias.obj()) {
+				typ_ = alias.rhs()
+			} else {
+				break
+			}
+		}
+
+		if idx, ok := self.typsIdx[typ_]; ok {
+			return TypeInfo(idx: idx, derived: false)
+		}
+		if dict != nil {
+			if idx, ok := dict.derivedIdx[typ_]; ok {
+				return TypeInfo(idx: idx, derived: true)
+			}
+		}
+
+		w := self.newWriter(pkgbits.sectionType, pkgbits.syncTypeIdx)
+		w.dict = dict
+
+		switch typ := typ_; typeof(typ) {
+		default:
+			base.fatalf("unexpected type: %v (%T)", typ, typ)
+
+		case *types2.Basic:
+			switch kind := typ.kind(); {
+			case kind == types2.invalid:
+				base.fatalf("unexpected types2.Invalid")
+
+			case types2.typ[kind] == typ:
+				w.encoder.code(pkgbits.typeBasic)
+				w.encoder.len(int(kind))
+
+			default:
+				// Handle "byte" and "rune" as references to their TypeNames.
+				obj := types2.universe.lookup(typ.name()).(*types2.TypeName)
+				assert(obj.object.Type() == typ)
+
+				w.encoder.code(pkgbits.typeNamed)
+				w.namedType(obj, nil)
+			}
+
+		case *types2.Named:
+			w.encoder.code(pkgbits.typeNamed)
+			w.namedType(splitNamed(typ))
+
+		case *types2.Alias:
+			w.encoder.code(pkgbits.typeNamed)
+			w.namedType(splitAlias(typ))
+
+		case *types2.TypeParam:
+			w.derived = true
+			w.encoder.code(pkgbits.typeTypeParam)
+			w.encoder.len(w.dict.typeParamIndex(typ))
+
+		case *types2.Array:
+			w.encoder.code(pkgbits.typeArray)
+			w.encoder.uint64(u64(typ.len()))
+			w.typ(typ.elem())
+
+		case *types2.Chan:
+			w.encoder.code(pkgbits.typeChan)
+			w.encoder.len(int(typ.dir()))
+			w.typ(typ.elem())
+
+		case *types2.Map:
+			w.encoder.code(pkgbits.typeMap)
+			w.typ(typ.key())
+			w.typ(typ.elem())
+
+		case *types2.Pointer:
+			w.encoder.code(pkgbits.typePointer)
+			w.typ(typ.elem())
+
+		case *types2.Signature:
+			base.assertf(typ.typeParams() == nil, "unexpected type params: %v", typ)
+			w.encoder.code(pkgbits.typeSignature)
+			w.signature(typ)
+
+		case *types2.Slice:
+			w.encoder.code(pkgbits.typeSlice)
+			w.typ(typ.elem())
+
+		case *types2.Struct:
+			w.encoder.code(pkgbits.typeStruct)
+			w.structType(typ)
+
+		case *types2.Interface:
+			// Handle "any" as reference to its TypeName.
+			// The underlying "any" interface is canonical, so this logic handles both
+			// GODEBUG=gotypesalias=1 (when any is represented as a types2.Alias), and
+			// gotypesalias=0.
+			if types2.unalias(typ) == types2.unalias(anyTypeName.object.Type()) {
+				w.encoder.code(pkgbits.typeNamed)
+				w.obj(anyTypeName, nil)
+				break
+			}
+
+			w.encoder.code(pkgbits.typeInterface)
+			w.interfaceType(typ)
+
+		case *types2.Union:
+			w.encoder.code(pkgbits.typeUnion)
+			w.unionType(typ)
+		}
+
+		if w.derived {
+			idx := Index(len(dict.derived))
+			dict.derived = append(dict.derived, DerivedInfo(idx: w.encoder.flush()))
+			dict.derivedIdx[typ_] = idx
+			return TypeInfo(idx: idx, derived: true)
+		}
+
+		self.typsIdx[typ_] = w.encoder.idx
+		return TypeInfo(idx: w.encoder.flush(), derived: false)
+	}
+
+	// objInstIdx returns the indices for an object and a corresponding
+	// list of type arguments used to instantiate it, adding them to the
+	// export data as needed.
+	mut fn objInstIdx(obj types2.Object, explicits []types2.Type, dict *WriterDict) ObjInfo {
+		explicitInfos := make([]TypeInfo, len(explicits))
+		for i := range explicitInfos {
+			explicitInfos[i] = self.typIdx(explicits[i], dict)
+		}
+		return ObjInfo(idx: self.objIdx(obj), explicits: explicitInfos)
+	}
+
+	// objIdx returns the index for the given Object, adding it to the
+	// export data as needed.
+	mut fn objIdx(obj types2.Object) Index {
+		// TODO(mdempsky): Validate that obj is a global object (or a local
+		// defined type, which we hoist to global scope anyway).
+
+		if idx, ok := self.objsIdx[obj]; ok {
+			return idx
+		}
+
+		dict := &WriterDict(
+			derivedIdx: make(map<types2.Type, Index>),
+		)
+
+		if isDefinedType(obj) && obj.pkg() == self.curpkg {
+			decl, ok := self.typDecls[obj.(*types2.TypeName)]
+			if !ok {
+				base.fatalf("%v not in pw.typDecls", obj.(*types2.TypeName))
+			}
+			dict.implicits = decl.implicits
+		}
+
+		if isLazyMethod(obj) {
+			dict.receivers = asTypeParamSlice(obj.Type().(*types2.Signature).recvTypeParams())
+		}
+
+		// We encode objects into 4 elements across different sections, all
+		// sharing the same index:
+		//
+		// - RelocName has just the object's qualified name (i.e.,
+		//   Object.Pkg and Object.Name) and the CodeObj indicating what
+		//   specific type of Object it is (Var, Func, etc).
+		//
+		// - RelocObj has the remaining public details about the object,
+		//   relevant to go/types importers.
+		//
+		// - RelocObjExt has additional private details about the object,
+		//   which are only relevant to cmd/compile itself. This is
+		//   separated from RelocObj so that go/types importers are
+		//   unaffected by internal compiler changes.
+		//
+		// - RelocObjDict has public details about the object's type
+		//   parameters and derived type's used by the object. This is
+		//   separated to facilitate the eventual introduction of
+		//   shape-based stenciling.
+		//
+		// TODO(mdempsky): Re-evaluate whether RelocName still makes sense
+		// to keep separate from RelocObj.
+
+		w := self.newWriter(pkgbits.sectionObj, pkgbits.syncObject1)
+		wext := self.newWriter(pkgbits.sectionObjExt, pkgbits.syncObject1)
+		wname := self.newWriter(pkgbits.sectionName, pkgbits.syncObject1)
+		wdict := self.newWriter(pkgbits.sectionObjDict, pkgbits.syncObject1)
+
+		self.objsIdx[obj] = w.encoder.idx // break cycles
+		assert(wext.encoder.idx == w.encoder.idx)
+		assert(wname.encoder.idx == w.encoder.idx)
+		assert(wdict.encoder.idx == w.encoder.idx)
+
+		w.dict = dict
+		wext.dict = dict
+
+		code := w.doObj(wext, obj)
+		w.encoder.flush()
+		wext.encoder.flush()
+
+		wname.qualifiedIdent(obj)
+		wname.encoder.code(code)
+		wname.encoder.flush()
+
+		wdict.objDict(obj, w.dict)
+		wdict.encoder.flush()
+
+		return w.encoder.idx
+	}
+
+	mut fn selectorIdx(obj types2.Object) SelectorInfo {
+		pkgIdx := self.pkgIdx(obj.pkg())
+		nameIdx := self.pkgEncoder.stringIdx(obj.name())
+		return SelectorInfo(pkgIdx: pkgIdx, nameIdx: nameIdx)
+	}
+
+	// bodyIdx returns the index for the given function body (specified by
+	// block), adding it to the export data
+	mut fn bodyIdx(sig *types2.Signature, block *syntax.BlockStmt, dict *WriterDict) (idx Index, closureVars []PosVar) {
+		w := self.newWriter(pkgbits.sectionBody, pkgbits.syncFuncBody)
+		w.sig = sig
+		w.dict = dict
+
+		w.declareParams(sig)
+		if w.encoder.bool(block != nil) {
+			w.stmts(block.list)
+			w.pos(block.rbrace)
+		}
+
+		return w.encoder.flush(), w.closureVars
+	}
+
+	mut fn collectDecls(noders []*Noder) {
+		var typegen int
+		for _, p := range noders {
+			var file FileImports
+
+			syntax.walk(p.file, &DeclCollector(
+				pw:      self,
+				typegen: &typegen,
+				file:    &file,
+			))
+
+			self.cgoPragmas = append(self.cgoPragmas, p.pragcgobuf...)
+
+			for _, l := range p.linknames {
+				directive := "go:linkname"
+				if l.std {
+					directive = "go:linknamestd"
+				}
+				if !file.importedUnsafe {
+					self.errorf(l.pos, "//%s only allowed in Go files that import \"unsafe\"", directive)
+					continue
+				}
+				if strings.contains(l.remote, "[") && strings.contains(l.remote, "]") {
+					self.errorf(l.pos, "//%s reference of an instantiation is not allowed", directive)
+					continue
+				}
+
+				switch obj := self.curpkg.scope().lookup(l.local); typeof(obj) {
+				case *types2.Func, *types2.Var:
+					if _, ok := self.linknames[obj]; !ok {
+						self.linknames[obj] = struct {
+							remote string
+							std    bool
+						}(l.remote, l.std)
+					} else {
+						self.errorf(l.pos, "duplicate //%s for %s", directive, l.local)
+					}
+
+				default:
+					if types.allowsGoVersion(1, 18) {
+						self.errorf(l.pos, "//%s must refer to declared function or variable", directive)
+					}
+				}
+			}
+		}
+	}
+
+	mut fn checkPragmas(p syntax.Pragma, allowed ir.PragmaFlag, embedOK bool) {
+		if p == nil {
+			return
+		}
+		pragma := p.(*Pragmas)
+
+		for _, pos := range pragma.pos {
+			if pos.flag&^allowed != 0 {
+				self.errorf(pos.pos, "misplaced compiler directive")
+			}
+		}
+
+		if !embedOK {
+			for _, e := range pragma.embeds {
+				self.errorf(e.pos, "misplaced go:embed directive")
+			}
+		}
+	}
+
+	// staticBool analyzes a boolean expression and reports whether it's
+	// always true (positive result), always false (negative result), or
+	// unknown (zero).
+	//
+	// It also simplifies the expression while preserving semantics, if
+	// possible.
+	mut fn staticBool(ep *syntax.Expr) int {
+		if val := self.typeAndValue(*ep).value; val != nil {
+			if constant.boolVal(val) {
+				return +1
+			} else {
+				return -1
+			}
+		}
+
+		if e, ok := (*ep).(*syntax.Operation); ok {
+			switch e.op {
+			case syntax.not:
+				return self.staticBool(&e.x)
+
+			case syntax.andAnd:
+				x := self.staticBool(&e.x)
+				if x < 0 {
+					*ep = e.x
+					return x
+				}
+
+				y := self.staticBool(&e.y)
+				if x > 0 || y < 0 {
+					if self.typeAndValue(e.x).value != nil {
+						*ep = e.y
+					}
+					return y
+				}
+
+			case syntax.orOr:
+				x := self.staticBool(&e.x)
+				if x > 0 {
+					*ep = e.x
+					return x
+				}
+
+				y := self.staticBool(&e.y)
+				if x < 0 || y > 0 {
+					if self.typeAndValue(e.x).value != nil {
+						*ep = e.y
+					}
+					return y
+				}
+			}
+		}
+
+		return 0
+	}
+
+	// hasImplicitTypeParams reports whether obj is a defined type with
+	// implicit type parameters (e.g., declared within a generic function
+	// or method).
+	mut fn hasImplicitTypeParams(obj *types2.TypeName) bool {
+		if obj.object.pkg() == self.curpkg {
+			decl, ok := self.typDecls[obj]
+			assert(ok)
+			if len(decl.implicits) != 0 {
+				return true
+			}
+		}
+		return false
+	}
+
+	// isBuiltin reports whether expr is a (possibly parenthesized)
+	// referenced to the specified built-in function.
+	mut fn isBuiltin(expr syntax.Expr, builtin string) bool {
+		if name, ok := syntax.unparen(expr).(*syntax.Name); ok && name.value == builtin {
+			return self.typeAndValue(name).exprFlags.isBuiltin()
+		}
+		return false
+	}
+
+	// terminates reports whether stmt terminates normal control flow
+	// (i.e., does not merely advance to the following statement).
+	mut fn terminates(stmt syntax.Stmt) bool {
+		switch typeof(stmt) {
+		case *syntax.BranchStmt:
+			if stmt.tok == syntax.Goto {
+				return true
+			}
+		case *syntax.ReturnStmt:
+			return true
+		case *syntax.ExprStmt:
+			if call, ok := syntax.unparen(stmt.x).(*syntax.CallExpr); ok {
+				if self.isBuiltin(call.fun, "panic") {
+					return true
+				}
+			}
+
+			// The handling of BlockStmt here is approximate, but it serves to
+			// allow dead-code elimination for:
+			//
+			//	if true {
+			//		return x
+			//	}
+			//	unreachable
+		case *syntax.IfStmt:
+			cond := self.staticBool(&stmt.cond)
+			return (cond < 0 || self.terminates(stmt.then)) && (cond > 0 || self.terminates(stmt.Else))
+		case *syntax.BlockStmt:
+			return self.terminates(lastNonEmptyStmt(stmt.list))
+		}
+
+		return false
+	}
+}
+
+// newPkgWriter returns an initialized pkgWriter for the specified
+// package.
+fn newPkgWriter(m PosMap, pkg *types2.Package, info *types2.Info, otherInfo map<*syntax.FuncLit, bool>) *PkgWriter {
+	return &PkgWriter(
+		pkgEncoder: pkgbits.newPkgEncoder(uirVersion, base.debug.syncFrames),
+
+		m:                     m,
+		curpkg:                pkg,
+		info:                  info,
+		rangeFuncBodyClosures: otherInfo,
+
+		pkgsIdx: make(map<*types2.Package, Index>),
+		objsIdx: make(map<types2.Object, Index>),
+		typsIdx: make(map<types2.Type, Index>),
+
+		posBasesIdx: make(map<*syntax.PosBase, Index>),
+
+		funDecls: make(map<*types2.Func, *syntax.FuncDecl>),
+		typDecls: make(map<*types2.TypeName, TypeDeclGen>),
+
+		linknames: make(map<types2.Object, struct {
+			remote string
+			std    bool
+		}>),
+	)
+}
+
+// A writer provides APIs for writing out an individual element.
+struct Writer {
+	p *PkgWriter
+
+	pub encoder *pkgbits.Encoder
+
+	// sig holds the signature for the current function body, if any.
+	sig *types2.Signature
+
+	// TODO(mdempsky): We should be able to prune localsIdx whenever a
+	// scope closes, and then maybe we can just use the same map for
+	// storing the TypeParams too (as their TypeName instead).
+
+	// localsIdx tracks any local variables declared within this
+	// function body. It's unused for writing out non-body things.
+	localsIdx map<*types2.Var, int>
+
+	// closureVars tracks any free variables that are referenced by this
+	// function body. It's unused for writing out non-body things.
+	closureVars    []PosVar
+	closureVarsIdx map<*types2.Var, int> // index of previously seen free variables
+
+	dict *WriterDict
+
+	// packing is the Gloss multi-valued call currently being written as
+	// the operand of its exprGlossPack (see expr).
+	packing syntax.Expr
+
+	// derived tracks whether the type being written out references any
+	// type parameters. It's unused for writing non-type things.
+	derived bool
+
+	pub fn flush() pkgbits.RelElemIdx { return self.encoder.flush() }
+
+	pub fn sync(a0 pkgbits.SyncMarker) { self.encoder.sync(a0) }
+
+	pub fn bool(a0 bool) bool { return self.encoder.bool(a0) }
+
+	pub fn int64(a0 i64) { self.encoder.int64(a0) }
+
+	pub fn uint64(a0 u64) { self.encoder.uint64(a0) }
+
+	pub fn len(a0 int) { self.encoder.len(a0) }
+
+	pub fn int(a0 int) { self.encoder.int(a0) }
+
+	pub fn uint(a0 uint) { self.encoder.uint(a0) }
+
+	pub fn reloc(a0 pkgbits.SectionKind, a1 pkgbits.RelElemIdx) { self.encoder.reloc(a0, a1) }
+
+	pub fn code(a0 pkgbits.Code) { self.encoder.code(a0) }
+
+	pub fn string(a0 string) { self.encoder.string(a0) }
+
+	pub fn stringRef(a0 pkgbits.RelElemIdx) { self.encoder.stringRef(a0) }
+
+	pub fn strings(a0 []string) { self.encoder.strings(a0) }
+
+	pub fn value(a0 constant.Value) { self.encoder.value(a0) }
+
+	pub fn version() pkgbits.Version { return self.encoder.version() }
+
+	// pos writes the position of p into the element bitstream.
+	mut fn pos(p Poser) {
+		self.encoder.sync(pkgbits.syncPos)
+		pos := p.pos()
+
+		// TODO(mdempsky): Track down the remaining cases here and fix them.
+		if !self.encoder.bool(pos.isKnown()) {
+			return
+		}
+
+		// TODO(mdempsky): Delta encoding.
+		self.posBase(pos.base())
+		self.encoder.uint(pos.line())
+		self.encoder.uint(pos.col())
+	}
+
+	// posBase writes a reference to the given PosBase into the element
+	// bitstream.
+	mut fn posBase(b *syntax.PosBase) {
+		self.encoder.reloc(pkgbits.sectionPosBase, self.p.posBaseIdx(b))
+	}
+
+	// pkg writes a use of the given Package into the element bitstream.
+	mut fn pkg(pkg *types2.Package) {
+		self.pkgRef(self.p.pkgIdx(pkg))
+	}
+
+	mut fn pkgRef(idx Index) {
+		self.encoder.sync(pkgbits.syncPkg)
+		self.encoder.reloc(pkgbits.sectionPkg, idx)
+	}
+
+	// typ writes a use of the given type into the bitstream.
+	mut fn typ(typ types2.Type) {
+		self.typInfo(self.p.typIdx(typ, self.dict))
+	}
+
+	// typInfo writes a use of the given type (specified as a typeInfo
+	// instead) into the bitstream.
+	mut fn typInfo(info TypeInfo) {
+		self.encoder.sync(pkgbits.syncType)
+		if self.encoder.bool(info.derived) {
+			self.encoder.len(int(info.idx))
+			self.derived = true
+		} else {
+			self.encoder.reloc(pkgbits.sectionType, info.idx)
+		}
+	}
+
+	// namedType writes a use of the given named type into the bitstream.
+	mut fn namedType(obj *types2.TypeName, targs []types2.Type) {
+		// Named types that are declared within a generic function (and
+		// thus have implicit type parameters) are always derived types.
+		if self.p.hasImplicitTypeParams(obj) {
+			self.derived = true
+		}
+
+		self.obj(obj, targs)
+	}
+
+	mut fn structType(typ *types2.Struct) {
+		self.encoder.len(typ.numFields())
+		for i := 0; i < typ.numFields(); i++ {
+			f := typ.field(i)
+			self.pos(f)
+			self.selector(f)
+			self.typ(f.object.Type())
+			self.encoder.string(typ.tag(i))
+			self.encoder.bool(f.embedded())
+		}
+	}
+
+	mut fn unionType(typ *types2.Union) {
+		self.encoder.len(typ.len())
+		for i := 0; i < typ.len(); i++ {
+			t := typ.term(i)
+			self.encoder.bool(t.tilde())
+			self.typ(t.Type())
+		}
+	}
+
+	mut fn interfaceType(typ *types2.Interface) {
+		// If typ has no embedded types but it's not a basic interface, then
+		// the natural description we write out below will fail to
+		// reconstruct it.
+		if typ.numEmbeddeds() == 0 && !typ.isMethodSet() {
+			// Currently, this can only happen for the underlying Interface of
+			// "comparable", which is needed to handle type declarations like
+			// "type C comparable".
+			assert(typ == comparableTypeName.object.Type().(*types2.Named).underlying())
+
+			// Export as "interface{ comparable }".
+			self.encoder.len(0)                         // NumExplicitMethods
+			self.encoder.len(1)                         // NumEmbeddeds
+			self.encoder.bool(false)                    // IsImplicit
+			self.typ(comparableTypeName.object.Type()) // EmbeddedType(0)
+			return
+		}
+
+		self.encoder.len(typ.numExplicitMethods())
+		self.encoder.len(typ.numEmbeddeds())
+
+		if typ.numExplicitMethods() == 0 && typ.numEmbeddeds() == 1 {
+			self.encoder.bool(typ.isImplicit())
+		} else {
+			// Implicit interfaces always have 0 explicit methods and 1
+			// embedded type, so we skip writing out the implicit flag
+			// otherwise as a space optimization.
+			assert(!typ.isImplicit())
+		}
+
+		for i := 0; i < typ.numExplicitMethods(); i++ {
+			m := typ.explicitMethod(i)
+			sig := m.object.Type().(*types2.Signature)
+			assert(sig.typeParams() == nil)
+
+			self.pos(m)
+			self.selector(m)
+			self.signature(sig)
+		}
+
+		for i := 0; i < typ.numEmbeddeds(); i++ {
+			self.typ(typ.embeddedType(i))
+		}
+	}
+
+	mut fn signature(sig *types2.Signature) {
+		self.encoder.sync(pkgbits.syncSignature)
+		self.params(sig.params())
+		self.params(sig.results())
+		self.encoder.bool(sig.variadic())
+	}
+
+	mut fn params(typ *types2.Tuple) {
+		self.encoder.sync(pkgbits.syncParams)
+		self.encoder.len(typ.len())
+		for i := 0; i < typ.len(); i++ {
+			self.param(typ.at(i))
+		}
+	}
+
+	mut fn param(param *types2.Var) {
+		self.encoder.sync(pkgbits.syncParam)
+		self.pos(param)
+		self.localIdent(param)
+		self.typ(param.object.Type())
+	}
+
+	// obj writes a use of the given object into the bitstream.
+	//
+	// If obj is a generic object, then explicits are the explicit type
+	// arguments used to instantiate it (i.e., used to substitute the
+	// object's own declared type parameters).
+	mut fn obj(obj types2.Object, explicits []types2.Type) {
+		self.objInfo(self.p.objInstIdx(obj, explicits, self.dict))
+	}
+
+	// objInfo writes a use of the given encoded object into the
+	// bitstream.
+	mut fn objInfo(info ObjInfo) {
+		self.encoder.sync(pkgbits.syncObject)
+		if self.encoder.version().has(pkgbits.derivedFuncInstance) {
+			self.encoder.bool(false)
+		}
+		self.encoder.reloc(pkgbits.sectionObj, info.idx)
+
+		self.encoder.len(len(info.explicits))
+		for _, info := range info.explicits {
+			self.typInfo(info)
+		}
+	}
+
+	// doObj writes the RelocObj definition for obj to w, and the
+	// RelocObjExt definition to wext.
+	mut fn doObj(wext *Writer, obj types2.Object) pkgbits.CodeObj {
+		if obj.pkg() != self.p.curpkg {
+			return pkgbits.objStub
+		}
+
+		switch typeof(obj) {
+		default:
+			self.p.unexpected("object", obj)
+			panic("unreachable")
+
+		case *types2.Const:
+			self.pos(obj)
+			self.typ(obj.object.Type())
+			self.encoder.value(obj.val())
+			return pkgbits.objConst
+
+		case *types2.OverloadSet:
+			self.pos(obj)
+			funcs := obj.funcs()
+			self.encoder.len(len(funcs))
+			for _, fn_ := range funcs {
+				self.obj(fn_, nil)
+			}
+			return pkgbits.objOverload
+
+		case *types2.Func:
+			if base.flag.lowerH > 0 {
+				// Unified IR panics are the worst; this is a huge help in debugging them.
+				defer fn() {
+					if p := recover(); p != nil {
+						fmt.printf("Intercepted unified IR writer panic for function %s, repanicking", obj.fullName())
+						panic(p)
+					}
+				}()
+			}
+			decl, ok := self.p.funDecls[obj]
+			assert(ok)
+			sig := obj.object.Type().(*types2.Signature)
+
+			self.pos(obj)
+			if isLazyMethod(obj) {
+				self.encoder.bool(true) // generic method
+
+				self.selector(obj)
+				self.typeParamNames(sig.recvTypeParams())
+				self.param(sig.recv())
+			} else {
+				if self.encoder.version().has(pkgbits.genericMethods) {
+					self.encoder.bool(false) // function
+				}
+			}
+			self.typeParamNames(sig.typeParams())
+			self.signature(sig)
+			self.pos(decl)
+			wext.funcExt(obj)
+			return pkgbits.objFunc
+
+		case *types2.TypeName:
+			if obj.isAlias() {
+				self.pos(obj)
+				rhs := obj.object.Type()
+				var tparams *types2.TypeParamList
+				if alias, ok := rhs.(*types2.Alias); ok { // materialized alias
+					assert(alias.typeArgs() == nil)
+					tparams = alias.typeParams()
+					rhs = alias.rhs()
+				}
+				if self.encoder.version().has(pkgbits.aliasTypeParamNames) {
+					self.typeParamNames(tparams)
+				}
+				assert(self.encoder.version().has(pkgbits.aliasTypeParamNames) || tparams.len() == 0)
+				self.typ(rhs)
+				return pkgbits.objAlias
+			}
+
+			named := obj.object.Type().(*types2.Named)
+			assert(named.typeArgs() == nil)
+
+			self.pos(obj)
+			self.typeParamNames(named.typeParams())
+			wext.typeExt(obj)
+			self.typ(named.underlying())
+
+			// separate generic and non-generic methods
+			var methods, gmethods []*types2.Func
+			for i := range named.numMethods() {
+				m := named.method(i)
+				if isLazyMethod(m) {
+					gmethods = append(gmethods, m)
+				} else {
+					methods = append(methods, m)
+				}
+			}
+			// encode non-generic methods inline
+			self.encoder.len(len(methods))
+			for _, m := range methods {
+				self.method(wext, m)
+			}
+			if len(gmethods) > 0 {
+				assert(self.encoder.version().has(pkgbits.genericMethods))
+			}
+			// encode a pointer to each generic method
+			if self.encoder.version().has(pkgbits.genericMethods) {
+				self.encoder.len(len(gmethods))
+				for _, m := range gmethods {
+					self.encoder.reloc(pkgbits.sectionObj, self.p.objIdx(m))
+				}
+			}
+
+			return pkgbits.objType
+
+		case *types2.Var:
+			self.pos(obj)
+			self.typ(obj.object.Type())
+			wext.varExt(obj)
+			return pkgbits.objVar
+		}
+	}
+
+	// objDict writes the dictionary needed for reading the given object.
+	mut fn objDict(obj types2.Object, dict *WriterDict) {
+		// TODO(mdempsky): Split objDict into multiple entries? reader.go
+		// doesn't care about the type parameter bounds, and reader2.go
+		// doesn't care about referenced functions.
+
+		self.dict = dict // TODO(mdempsky): This is a bit sketchy.
+		self.encoder.len(len(dict.implicits))
+
+		rtparams := objRecvTypeParams(obj)
+		tparams := objTypeParams(obj)
+
+		if self.encoder.version().has(pkgbits.genericMethods) {
+			self.encoder.len(len(rtparams))
+		} else {
+			assert(len(rtparams) == 0)
+		}
+		self.encoder.len(len(tparams))
+
+		for _, rtparam := range rtparams {
+			self.typ(rtparam.constraint())
+		}
+		for _, tparam := range tparams {
+			self.typ(tparam.constraint())
+		}
+
+		nderived := len(dict.derived)
+		self.encoder.len(nderived)
+		for _, typ := range dict.derived {
+			self.encoder.reloc(pkgbits.sectionType, typ.idx)
+			if self.encoder.version().has(pkgbits.derivedInfoNeeded) {
+				self.encoder.bool(false)
+			}
+		}
+
+		// Write runtime dictionary information.
+		//
+		// N.B., the go/types importer reads up to the section, but doesn't
+		// read any further, so it's safe to change. (See TODO above.)
+
+		// For each type parameter, write out whether the constraint is a
+		// basic interface. This is used to determine how aggressively we
+		// can shape corresponding type arguments.
+		//
+		// This is somewhat redundant with writing out the full type
+		// parameter constraints above, but the compiler currently skips
+		// over those. Also, we don't care about the *declared* constraints,
+		// but how the type parameters are actually *used*. E.g., if a type
+		// parameter is constrained to `int | uint` but then never used in
+		// arithmetic/conversions/etc, we could shape those together.
+		for _, implicit := range dict.implicits {
+			self.encoder.bool(implicit.underlying().(*types2.Interface).isMethodSet())
+		}
+		for _, rtparam := range rtparams {
+			self.encoder.bool(rtparam.underlying().(*types2.Interface).isMethodSet())
+		}
+		for _, tparam := range tparams {
+			self.encoder.bool(tparam.underlying().(*types2.Interface).isMethodSet())
+		}
+
+		self.encoder.len(len(dict.typeParamMethodExprs))
+		for _, info := range dict.typeParamMethodExprs {
+			self.encoder.len(info.typeParamIdx)
+			self.selectorInfo(info.methodInfo)
+		}
+
+		self.encoder.len(len(dict.subdicts))
+		for _, info := range dict.subdicts {
+			self.objInfo(info)
+		}
+
+		self.encoder.len(len(dict.rtypes))
+		for _, info := range dict.rtypes {
+			self.typInfo(info)
+		}
+
+		self.encoder.len(len(dict.itabs))
+		for _, info := range dict.itabs {
+			self.typInfo(info.typ)
+			self.typInfo(info.iface)
+		}
+
+		assert(len(dict.derived) == nderived)
+	}
+
+	mut fn typeParamNames(tparams *types2.TypeParamList) {
+		self.encoder.sync(pkgbits.syncTypeParamNames)
+
+		ntparams := tparams.len()
+		for i := 0; i < ntparams; i++ {
+			tparam := tparams.at(i).obj()
+			self.pos(tparam)
+			self.localIdent(tparam)
+		}
+	}
+
+	mut fn method(wext *Writer, meth *types2.Func) {
+		decl, ok := self.p.funDecls[meth]
+		assert(ok)
+		sig := meth.object.Type().(*types2.Signature)
+
+		self.encoder.sync(pkgbits.syncMethod)
+		self.pos(meth)
+		self.selector(meth)
+		self.typeParamNames(sig.recvTypeParams())
+		self.param(sig.recv())
+		self.signature(sig)
+
+		self.pos(decl) // XXX: Hack to workaround linker limitations.
+		wext.funcExt(meth)
+	}
+
+	// qualifiedIdent writes out the name of an object typically declared at package
+	// scope. It's also used to refer to generic methods and locally defined types.
+	mut fn qualifiedIdent(obj types2.Object) {
+		self.encoder.sync(pkgbits.syncSym)
+
+		name := obj.name()
+		if isDefinedType(obj) && obj.pkg() == self.p.curpkg {
+			decl, ok := self.p.typDecls[obj.(*types2.TypeName)]
+			assert(ok)
+			if decl.gen != 0 {
+				// For local defined types, we embed a scope-disambiguation
+				// number directly into their name. types.SplitVargenSuffix then
+				// knows to look for this.
+				//
+				// TODO(mdempsky): Find a better solution; this is terrible.
+				name = fmt.sprintf("%s·%v", name, decl.gen)
+			}
+		}
+
+		// Generic methods are promoted to objects and thus need qualified identifiers.
+		// They must be contextualized by their defining type.
+		if isLazyMethod(obj) {
+			recv := obj.Type().(*types2.Signature).recv().object.Type()
+			fstr := "%s.%s"
+			if _, ok := recv.(*types2.Pointer); ok {
+				fstr = "(*%s).%s"
+			}
+			name = fmt.sprintf(fstr, types2.unalias(deref2(recv)).(*types2.Named).obj().object.name(), name)
+		}
+
+		self.pkg(obj.pkg())
+		self.encoder.string(name)
+	}
+
+	// localIdent writes the name of a locally declared object (i.e.,
+	// objects that can only be accessed by non-qualified name, within the
+	// context of a particular function).
+	mut fn localIdent(obj types2.Object) {
+		assert(!isGlobal(obj))
+		self.encoder.sync(pkgbits.syncLocalIdent)
+		self.pkg(obj.pkg())
+		self.encoder.string(obj.name())
+	}
+
+	// selector writes the name of a field or method (i.e., objects that
+	// can only be accessed using selector expressions).
+	mut fn selector(obj types2.Object) {
+		self.selectorInfo(self.p.selectorIdx(obj))
+	}
+
+	mut fn selectorInfo(info SelectorInfo) {
+		self.encoder.sync(pkgbits.syncSelector)
+		self.pkgRef(info.pkgIdx)
+		self.encoder.stringRef(info.nameIdx)
+	}
+
+	mut fn funcExt(obj *types2.Func) {
+		decl, ok := self.p.funDecls[obj]
+		assert(ok)
+
+		// TODO(mdempsky): Extend these pragma validation flags to account
+		// for generics. E.g., linkname probably doesn't make sense at
+		// least.
+
+		pragma := asPragmaFlag(decl.pragma)
+		if pragma&ir.systemstack != 0 && pragma&ir.nosplit != 0 {
+			self.p.errorf(decl, "go:nosplit and go:systemstack cannot be combined")
+		}
+		wi := asWasmImport(decl.pragma)
+		we := asWasmExport(decl.pragma)
+
+		if decl.body != nil {
+			if pragma&ir.noescape != 0 {
+				self.p.errorf(decl, "can only use //go:noescape with external func implementations")
+			}
+			if wi != nil {
+				self.p.errorf(decl, "can only use //go:wasmimport with external func implementations")
+			}
+			if (pragma&ir.uintptrKeepAlive != 0 && pragma&ir.uintptrEscapes == 0) && pragma&ir.nosplit == 0 {
+				// Stack growth can't handle uintptr arguments that may
+				// be pointers (as we don't know which are pointers
+				// when creating the stack map). Thus uintptrkeepalive
+				// functions (and all transitive callees) must be
+				// nosplit.
+				//
+				// N.B. uintptrescapes implies uintptrkeepalive but it
+				// is OK since the arguments must escape to the heap.
+				//
+				// TODO(prattmic): Add recursive nosplit check of callees.
+				// TODO(prattmic): Functions with no body (i.e.,
+				// assembly) must also be nosplit, but we can't check
+				// that here.
+				self.p.errorf(decl, "go:uintptrkeepalive requires go:nosplit")
+			}
+		} else {
+			if base.flag.complete || decl.name.value == "init" {
+				// Linknamed functions are allowed to have no body. Hopefully
+				// the linkname target has a body. See issue 23311.
+				// Wasmimport functions are also allowed to have no body.
+				if _, ok := self.p.linknames[obj]; !ok && wi == nil {
+					self.p.errorf(decl, "missing function body")
+				}
+			}
+		}
+
+		sig, block := obj.object.Type().(*types2.Signature), decl.body
+		body, closureVars := self.p.bodyIdx(sig, block, self.dict)
+		if len(closureVars) > 0 {
+			fmt.fprintln(os.stderr, "CLOSURE", closureVars)
+		}
+		assert(len(closureVars) == 0)
+
+		self.encoder.sync(pkgbits.syncFuncExt)
+		self.pragmaFlag(pragma)
+		self.linkname(obj)
+
+		if buildcfg.goarch == "wasm" {
+			if wi != nil {
+				self.encoder.string(wi.module)
+				self.encoder.string(wi.name)
+			} else {
+				self.encoder.string("")
+				self.encoder.string("")
+			}
+			if we != nil {
+				self.encoder.string(we.name)
+			} else {
+				self.encoder.string("")
+			}
+		}
+
+		self.encoder.bool(false) // stub extension
+		self.encoder.reloc(pkgbits.sectionBody, body)
+		self.encoder.sync(pkgbits.syncEOF)
+	}
+
+	mut fn typeExt(obj *types2.TypeName) {
+		decl, ok := self.p.typDecls[obj]
+		assert(ok)
+
+		self.encoder.sync(pkgbits.syncTypeExt)
+
+		self.pragmaFlag(asPragmaFlag(decl.typeDecl.pragma))
+
+		// No LSym.SymIdx info yet.
+		self.encoder.int64(-1)
+		self.encoder.int64(-1)
+	}
+
+	mut fn varExt(obj *types2.Var) {
+		self.encoder.sync(pkgbits.syncVarExt)
+		self.linkname(obj)
+	}
+
+	mut fn linkname(obj types2.Object) {
+		self.encoder.sync(pkgbits.syncLinkname)
+		self.encoder.int64(-1)
+		info := self.p.linknames[obj]
+		self.encoder.string(info.remote)
+		self.encoder.bool(info.std)
+	}
+
+	mut fn pragmaFlag(p ir.PragmaFlag) {
+		self.encoder.sync(pkgbits.syncPragma)
+		self.encoder.int(int(p))
+	}
+
+	mut fn declareParams(sig *types2.Signature) {
+		addLocals := fn(params *types2.Tuple) {
+			for i := 0; i < params.len(); i++ {
+				self.addLocal(params.at(i))
+			}
+		}
+
+		if recv := sig.recv(); recv != nil {
+			self.addLocal(recv)
+		}
+		addLocals(sig.params())
+		addLocals(sig.results())
+	}
+
+	// addLocal records the declaration of a new local variable.
+	mut fn addLocal(obj *types2.Var) {
+		idx := len(self.localsIdx)
+
+		self.encoder.sync(pkgbits.syncAddLocal)
+		if self.p.pkgEncoder.syncMarkers() {
+			self.encoder.int(idx)
+		}
+		self.varDictIndex(obj)
+
+		if self.localsIdx == nil {
+			self.localsIdx = make(map<*types2.Var, int>)
+		}
+		self.localsIdx[obj] = idx
+	}
+
+	// useLocal writes a reference to the given local or free variable
+	// into the bitstream.
+	mut fn useLocal(pos syntax.Pos, obj *types2.Var) {
+		self.encoder.sync(pkgbits.syncUseObjLocal)
+
+		if idx, ok := self.localsIdx[obj]; self.encoder.bool(ok) {
+			self.encoder.len(idx)
+			return
+		}
+
+		idx, ok := self.closureVarsIdx[obj]
+		if !ok {
+			if self.closureVarsIdx == nil {
+				self.closureVarsIdx = make(map<*types2.Var, int>)
+			}
+			idx = len(self.closureVars)
+			self.closureVars = append(self.closureVars, PosVar(pos, obj))
+			self.closureVarsIdx[obj] = idx
+		}
+		self.encoder.len(idx)
+	}
+
+	mut fn openScope(pos syntax.Pos) {
+		self.encoder.sync(pkgbits.syncOpenScope)
+		self.pos(pos)
+	}
+
+	mut fn closeScope(pos syntax.Pos) {
+		self.encoder.sync(pkgbits.syncCloseScope)
+		self.pos(pos)
+		self.closeAnotherScope()
+	}
+
+	mut fn closeAnotherScope() {
+		self.encoder.sync(pkgbits.syncCloseAnotherScope)
+	}
+
+	// stmt writes the given statement into the function body bitstream.
+	mut fn stmt(stmt syntax.Stmt) {
+		var stmts []syntax.Stmt
+		if stmt != nil {
+			stmts = []syntax.Stmt([stmt])
+		}
+		self.stmts(stmts)
+	}
+
+	mut fn stmts(stmts []syntax.Stmt) {
+		dead := false
+		self.encoder.sync(pkgbits.syncStmts)
+		var lastLabel = -1
+		for i, stmt := range stmts {
+			if _, ok := stmt.(*syntax.LabeledStmt); ok {
+				lastLabel = i
+			}
+		}
+		for i, stmt := range stmts {
+			if dead && i > lastLabel {
+				// Any statements after a terminating and last label statement are safe to omit.
+				// Otherwise, code after label statement may refer to dead stmts between terminating
+				// and label statement, see issue #65593.
+				if _, ok := stmt.(*syntax.LabeledStmt); !ok {
+					continue
+				}
+			}
+			self.stmt1(stmt)
+			dead = self.p.terminates(stmt)
+		}
+		self.encoder.code(stmtEnd)
+		self.encoder.sync(pkgbits.syncStmtsEnd)
+	}
+
+	mut fn stmt1(stmt syntax.Stmt) {
+		switch typeof(stmt) {
+		default:
+			self.p.unexpected("statement", stmt)
+
+		case nil, *syntax.EmptyStmt:
+			return
+
+		case *syntax.AssignStmt:
+			switch {
+			case stmt.rhs == nil:
+				self.encoder.code(stmtIncDec)
+				self.op(binOps[stmt.op])
+				self.expr(stmt.lhs)
+				self.pos(stmt)
+
+			case stmt.op != 0 && stmt.op != syntax.def:
+				self.encoder.code(stmtAssignOp)
+				self.op(binOps[stmt.op])
+				self.expr(stmt.lhs)
+				self.pos(stmt)
+
+				var typ types2.Type
+				if stmt.op != syntax.shl && stmt.op != syntax.shr {
+					typ = self.p.typeOf(stmt.lhs)
+				}
+				self.implicitConvExpr(typ, stmt.rhs)
+
+			default:
+				self.assignStmt(stmt, stmt.lhs, stmt.rhs)
+			}
+
+		case *syntax.BlockStmt:
+			self.encoder.code(stmtBlock)
+			self.blockStmt(stmt)
+
+		case *syntax.BranchStmt:
+			self.encoder.code(stmtBranch)
+			self.pos(stmt)
+			var op ir.Op
+			switch stmt.tok {
+			case syntax.Break:
+				op = ir.obreak
+			case syntax.Continue:
+				op = ir.ocontinue
+			case syntax.Fallthrough:
+				op = ir.ofall
+			case syntax.Goto:
+				op = ir.ogoto
+			}
+			self.op(op)
+			self.optLabel(stmt.label)
+
+		case *syntax.CallStmt:
+			self.encoder.code(stmtCall)
+			self.pos(stmt)
+			var op ir.Op
+			switch stmt.tok {
+			case syntax.Defer:
+				op = ir.odefer
+			case syntax.Go:
+				op = ir.ogo
+			}
+			self.op(op)
+			self.expr(stmt.call)
+			if stmt.tok == syntax.Defer {
+				self.optExpr(stmt.deferAt)
+			}
+
+		case *syntax.DeclStmt:
+			for _, decl := range stmt.declList {
+				self.declStmt(decl)
+			}
+
+		case *syntax.ExprStmt:
+			self.encoder.code(stmtExpr)
+			self.expr(stmt.x)
+
+		case *syntax.ForStmt:
+			self.encoder.code(stmtFor)
+			self.forStmt(stmt)
+
+		case *syntax.IfStmt:
+			self.encoder.code(stmtIf)
+			self.ifStmt(stmt)
+
+		case *syntax.LabeledStmt:
+			self.encoder.code(stmtLabel)
+			self.pos(stmt)
+			self.label(stmt.label)
+			self.stmt1(stmt.stmt)
+
+		case *syntax.ReturnStmt:
+			self.encoder.code(stmtReturn)
+			self.pos(stmt)
+
+			resultTypes := self.sig.results()
+			dstType := fn(i int) types2.Type {
+				return resultTypes.at(i).object.Type()
+			}
+			self.multiExpr(stmt, dstType, syntax.unpackListExpr(stmt.results))
+
+		case *syntax.SelectStmt:
+			self.encoder.code(stmtSelect)
+			self.selectStmt(stmt)
+
+		case *syntax.SendStmt:
+			chanType := types2.coreType(self.p.typeOf(stmt.Chan)).(*types2.Chan)
+
+			self.encoder.code(stmtSend)
+			self.pos(stmt)
+			self.expr(stmt.Chan)
+			self.implicitConvExpr(chanType.elem(), stmt.value)
+
+		case *syntax.SwitchStmt:
+			self.encoder.code(stmtSwitch)
+			self.switchStmt(stmt)
+		}
+	}
+
+	mut fn assignList(expr syntax.Expr) {
+		exprs := syntax.unpackListExpr(expr)
+		self.encoder.len(len(exprs))
+
+		for _, expr := range exprs {
+			self.assign(expr)
+		}
+	}
+
+	mut fn assign(expr syntax.Expr) {
+		expr_ := expr
+		expr_ = syntax.unparen(expr_)
+
+		if name, ok := expr_.(*syntax.Name); ok {
+			if name.value == "_" {
+				self.encoder.code(assignBlank)
+				return
+			}
+
+			if obj, ok := self.p.info.defs[name]; ok {
+				obj := obj.(*types2.Var)
+
+				self.encoder.code(assignDef)
+				self.pos(obj)
+				self.localIdent(obj)
+				self.typ(obj.object.Type())
+
+				// TODO(mdempsky): Minimize locals index size by deferring
+				// this until the variables actually come into scope.
+				self.addLocal(obj)
+				return
+			}
+		}
+
+		self.encoder.code(assignExpr)
+		self.expr(expr_)
+	}
+
+	mut fn declStmt(decl syntax.Decl) {
+		switch typeof(decl) {
+		default:
+			self.p.unexpected("declaration", decl)
+
+		case *syntax.ConstDecl, *syntax.TypeDecl:
+
+		case *syntax.VarDecl:
+			self.assignStmt(decl, namesAsExpr(decl.nameList), decl.values)
+		}
+	}
+
+	// assignStmt writes out an assignment for "lhs = rhs".
+	mut fn assignStmt(pos Poser, lhs0, rhs0 syntax.Expr) {
+		lhs := syntax.unpackListExpr(lhs0)
+		rhs := syntax.unpackListExpr(rhs0)
+
+		self.encoder.code(stmtAssign)
+		self.pos(pos)
+
+		// As if w.assignList(lhs0).
+		self.encoder.len(len(lhs))
+		for _, expr := range lhs {
+			self.assign(expr)
+		}
+
+		dstType := fn(i int) types2.Type {
+			dst := lhs[i]
+
+			// Finding dstType is somewhat involved, because for VarDecl
+			// statements, the Names are only added to the info.{Defs,Uses}
+			// maps, not to info.Types.
+			if name, ok := syntax.unparen(dst).(*syntax.Name); ok {
+				if name.value == "_" {
+					return nil // ok: no implicit conversion
+				} else if def, ok := self.p.info.defs[name].(*types2.Var); ok {
+					return def.object.Type()
+				} else if use, ok := self.p.info.uses[name].(*types2.Var); ok {
+					return use.object.Type()
+				} else {
+					self.p.fatalf(dst, "cannot find type of destination object: %v", dst)
+				}
+			}
+
+			return self.p.typeOf(dst)
+		}
+
+		self.multiExpr(pos, dstType, rhs)
+	}
+
+	mut fn blockStmt(stmt *syntax.BlockStmt) {
+		self.encoder.sync(pkgbits.syncBlockStmt)
+		self.openScope(stmt.stmt.node.pos())
+		self.stmts(stmt.list)
+		self.closeScope(stmt.rbrace)
+	}
+
+	mut fn forStmt(stmt *syntax.ForStmt) {
+		self.encoder.sync(pkgbits.syncForStmt)
+		self.openScope(stmt.stmt.node.pos())
+
+		if rang, ok := stmt.init.(*syntax.RangeClause); self.encoder.bool(ok) {
+			self.pos(rang)
+			self.assignList(rang.lhs)
+			self.expr(rang.x)
+
+			xtyp := self.p.typeOf(rang.x)
+			if _, isMap := types2.coreType(xtyp).(*types2.Map); isMap {
+				self.rtype(xtyp)
+			}
+			{
+				lhs := syntax.unpackListExpr(rang.lhs)
+				assign := fn(i int, src types2.Type) {
+					if i >= len(lhs) {
+						return
+					}
+					dst := syntax.unparen(lhs[i])
+					if name, ok := dst.(*syntax.Name); ok && name.value == "_" {
+						return
+					}
+
+					var dstType types2.Type
+					if rang.def {
+						// For `:=` assignments, the LHS names only appear in Defs,
+						// not Types (as used by typeOf).
+						dstType = self.p.info.defs[dst.(*syntax.Name)].(*types2.Var).object.Type()
+					} else {
+						dstType = self.p.typeOf(dst)
+					}
+
+					self.convRTTI(src, dstType)
+				}
+
+				keyType, valueType := types2.rangeKeyVal(self.p.typeOf(rang.x))
+				assign(0, keyType)
+				assign(1, valueType)
+			}
+
+		} else {
+			if stmt.cond != nil && self.p.staticBool(&stmt.cond) < 0 { // always false
+				stmt.post = nil
+				stmt.body.list = nil
+			}
+
+			self.pos(stmt)
+			self.stmt(stmt.init)
+			self.optExpr(stmt.cond)
+			self.stmt(stmt.post)
+		}
+
+		self.blockStmt(stmt.body)
+		self.encoder.bool(self.distinctVars(stmt))
+		self.closeAnotherScope()
+	}
+
+	mut fn distinctVars(stmt *syntax.ForStmt) bool {
+		lv := base.debug.loopVar
+		fileVersion := self.p.info.fileVersions[stmt.stmt.node.pos().fileBase()]
+		is122 := fileVersion == "" || version.compare(fileVersion, "go1.22") >= 0
+
+		// Turning off loopvar for 1.22 is only possible with loopvarhash=qn
+		//
+		// Debug.LoopVar values to be preserved for 1.21 compatibility are 1 and 2,
+		// which are also set (=1) by GOEXPERIMENT=loopvar.  The knobs for turning on
+		// the new, unshared, loopvar behavior apply to versions less than 1.21 because
+		// (1) 1.21 also did that and (2) this is believed to be the likely use case;
+		// anyone checking to see if it affects their code will just run the GOEXPERIMENT
+		// but will not also update all their go.mod files to 1.21.
+		//
+		// -gcflags=-d=loopvar=3 enables logging for 1.22 but does not turn loopvar on for <= 1.21.
+
+		return is122 || lv > 0 && lv != 3
+	}
+
+	mut fn ifStmt(stmt *syntax.IfStmt) {
+		cond := self.p.staticBool(&stmt.cond)
+
+		self.encoder.sync(pkgbits.syncIfStmt)
+		self.openScope(stmt.stmt.node.pos())
+		self.pos(stmt)
+		self.stmt(stmt.init)
+		self.expr(stmt.cond)
+		self.encoder.int(cond)
+		if cond >= 0 {
+			self.blockStmt(stmt.then)
+		} else {
+			self.pos(stmt.then.rbrace)
+		}
+		if cond <= 0 {
+			self.stmt(stmt.Else)
+		}
+		self.closeAnotherScope()
+	}
+
+	mut fn selectStmt(stmt *syntax.SelectStmt) {
+		self.encoder.sync(pkgbits.syncSelectStmt)
+
+		self.pos(stmt)
+		self.encoder.len(len(stmt.body))
+		for i, clause := range stmt.body {
+			if i > 0 {
+				self.closeScope(clause.node.pos())
+			}
+			self.openScope(clause.node.pos())
+
+			self.pos(clause)
+			self.stmt(clause.comm)
+			self.stmts(clause.body)
+		}
+		if len(stmt.body) > 0 {
+			self.closeScope(stmt.rbrace)
+		}
+	}
+
+	mut fn switchStmt(stmt *syntax.SwitchStmt) {
+		self.encoder.sync(pkgbits.syncSwitchStmt)
+
+		self.openScope(stmt.stmt.node.pos())
+		self.pos(stmt)
+		self.stmt(stmt.init)
+
+		var iface, tagType types2.Type
+		var tagTypeIsChan bool
+		if guard, ok := stmt.tag.(*syntax.TypeSwitchGuard); self.encoder.bool(ok) {
+			iface = self.p.typeOf(guard.x)
+
+			self.pos(guard)
+			if tag := guard.lhs; self.encoder.bool(tag != nil) {
+				self.pos(tag)
+
+				// Like w.localIdent, but we don't have a types2.Object.
+				self.encoder.sync(pkgbits.syncLocalIdent)
+				self.pkg(self.p.curpkg)
+				self.encoder.string(tag.value)
+			}
+			self.expr(guard.x)
+		} else {
+			tag := stmt.tag
+
+			var tagValue constant.Value
+			if tag != nil {
+				tv := self.p.typeAndValue(tag)
+				tagType = tv.Type
+				tagValue = tv.value
+				_, tagTypeIsChan = tagType.underlying().(*types2.Chan)
+			} else {
+				tagType = types2.typ[types2.bool]
+				tagValue = constant.makeBool(true)
+			}
+
+			if tagValue != nil {
+				// If the switch tag has a constant value, look for a case
+				// clause that we always branch to.
+				fn() {
+					var target *syntax.CaseClause
+				Outer:
+					for _, clause := range stmt.body {
+						if clause.cases == nil {
+							target = clause
+						}
+						for _, cas := range syntax.unpackListExpr(clause.cases) {
+							tv := self.p.typeAndValue(cas)
+							if tv.value == nil {
+								return // non-constant case; give up
+							}
+							if constant.compare(tagValue, token.eql, tv.value) {
+								target = clause
+								break Outer
+							}
+						}
+					}
+					// We've found the target clause, if any.
+
+					if target != nil {
+						if hasFallthrough(target.body) {
+							return // fallthrough is tricky; give up
+						}
+
+						// Rewrite as single "default" case.
+						target.cases = nil
+						stmt.body = []*syntax.CaseClause([target])
+					} else {
+						stmt.body = nil
+					}
+
+					// Clear switch tag (i.e., replace with implicit "true").
+					tag = nil
+					stmt.tag = nil
+					tagType = types2.typ[types2.bool]
+				}()
+			}
+
+			// Walk is going to emit comparisons between the tag value and
+			// each case expression, and we want these comparisons to always
+			// have the same type. If there are any case values that can't be
+			// converted to the tag value's type, then convert everything to
+			// `any` instead.
+			//
+			// Except that we need to keep comparisons of channel values from
+			// being wrapped in any(). See issue #67190.
+
+			if !tagTypeIsChan {
+			Outer:
+				for _, clause := range stmt.body {
+					for _, cas := range syntax.unpackListExpr(clause.cases) {
+						if casType := self.p.typeOf(cas); !types2.assignableTo(casType, tagType) && (types2.isInterface(casType) || types2.isInterface(tagType)) {
+							tagType = types2.newInterfaceType(nil, nil)
+							break Outer
+						}
+					}
+				}
+			}
+
+			if self.encoder.bool(tag != nil) {
+				self.implicitConvExpr(tagType, tag)
+			}
+		}
+
+		self.encoder.len(len(stmt.body))
+		for i, clause := range stmt.body {
+			if i > 0 {
+				self.closeScope(clause.node.pos())
+			}
+			self.openScope(clause.node.pos())
+
+			self.pos(clause)
+
+			cases := syntax.unpackListExpr(clause.cases)
+			if iface != nil {
+				self.encoder.len(len(cases))
+				for _, cas := range cases {
+					if self.encoder.bool(isNil(self.p, cas)) {
+						continue
+					}
+					self.exprType(iface, cas)
+				}
+			} else {
+				// As if w.exprList(clause.Cases),
+				// but with implicit conversions to tagType.
+
+				self.encoder.sync(pkgbits.syncExprList)
+				self.encoder.sync(pkgbits.syncExprs)
+				self.encoder.len(len(cases))
+				for _, cas := range cases {
+					typ := tagType
+					if tagTypeIsChan {
+						typ = nil
+					}
+					self.implicitConvExpr(typ, cas)
+				}
+			}
+
+			if obj, ok := self.p.info.implicits[clause]; ok {
+				// TODO(mdempsky): These pos details are quirkish, but also
+				// necessary so the variable's position is correct for DWARF
+				// scope assignment later. It would probably be better for us to
+				// instead just set the variable's DWARF scoping info earlier so
+				// we can give it the correct position information.
+				pos := clause.node.pos()
+				if typs := syntax.unpackListExpr(clause.cases); len(typs) != 0 {
+					pos = typeExprEndPos(typs[len(typs)-1])
+				}
+				self.pos(pos)
+
+				obj := obj.(*types2.Var)
+				self.typ(obj.object.Type())
+				self.addLocal(obj)
+			}
+
+			self.stmts(clause.body)
+		}
+		if len(stmt.body) > 0 {
+			self.closeScope(stmt.rbrace)
+		}
+
+		self.closeScope(stmt.rbrace)
+	}
+
+	mut fn label(label *syntax.Name) {
+		self.encoder.sync(pkgbits.syncLabel)
+
+		// TODO(mdempsky): Replace label strings with dense indices.
+		self.encoder.string(label.value)
+	}
+
+	mut fn optLabel(label *syntax.Name) {
+		self.encoder.sync(pkgbits.syncOptLabel)
+		if self.encoder.bool(label != nil) {
+			self.label(label)
+		}
+	}
+
+	// expr writes the given expression into the function body bitstream.
+	mut fn expr(expr syntax.Expr) {
+		expr_ := expr
+		base.assertf(expr_ != nil, "missing expression")
+
+		expr_ = syntax.unparen(expr_) // skip parens; unneeded after typecheck
+
+		if self.p.gloss {
+			if index, ok := self.p.info.variants[expr_]; ok {
+				self.encoder.code(exprCompLit)
+				self.variantLit(expr_, index)
+				return
+			}
+		}
+
+		if self.p.gloss && expr_ != self.packing {
+			if typ, ok := self.p.info.tuplePacks[expr_]; ok {
+				// Gloss: pack the call's results into a tuple.
+				self.encoder.code(exprGlossPack)
+				self.pos(expr_)
+				self.typ(typ)
+				saved := self.packing
+				self.packing = expr_
+				self.expr(expr_)
+				self.packing = saved
+				return
+			}
+		}
+
+		obj, inst := lookupObj(self.p, expr_)
+		targs := asTypeSlice(inst.typeArgs)
+
+		if tv, ok := self.p.maybeTypeAndValue(expr_); ok {
+			if tv.exprFlags.isRuntimeHelper() {
+				if pkg := obj.pkg(); pkg != nil && pkg.name() == "runtime" {
+					objName := obj.name()
+					self.encoder.code(exprRuntimeBuiltin)
+					self.encoder.string(objName)
+					return
+				}
+			}
+
+			if tv.exprFlags.isType() {
+				self.p.fatalf(expr_, "unexpected type expression %v", syntax.string(expr_))
+			}
+
+			if tv.value != nil {
+				self.encoder.code(exprConst)
+				self.pos(expr_)
+				typ := idealType(tv)
+				assert(typ != nil)
+				self.typ(typ)
+				self.encoder.value(tv.value)
+				return
+			}
+
+			if _, isNil := obj.(*types2.Nil); isNil && self.p.gloss && types2.asUnionType(tv.Type) != nil {
+				// Gloss: nil of a union type is its zero value.
+				self.encoder.code(exprCompLit)
+				self.encoder.sync(pkgbits.syncCompLit)
+				self.pos(expr_)
+				self.typ(tv.Type)
+				self.encoder.int(0)
+				return
+			}
+			if _, isNil := obj.(*types2.Nil); isNil {
+				self.encoder.code(exprZero)
+				self.pos(expr_)
+				self.typ(tv.Type)
+				return
+			}
+
+			// With shape types (and particular pointer shaping), we may have
+			// an expression of type "go.shape.*uint8", but need to reshape it
+			// to another shape-identical type to allow use in field
+			// selection, indexing, etc.
+			if typ := tv.Type; !tv.exprFlags.isBuiltin() && !isTuple(typ) && !isUntyped(typ) {
+				self.encoder.code(exprReshape)
+				self.typ(typ)
+				// fallthrough
+			}
+		}
+
+		if obj != nil {
+			if len(targs) != 0 {
+				obj := obj.(*types2.Func)
+
+				self.encoder.code(exprFuncInst)
+				self.pos(expr_)
+				self.funcInst(obj, targs)
+				return
+			}
+
+			if isGlobal(obj) {
+				self.encoder.code(exprGlobal)
+				self.obj(obj, nil)
+				return
+			}
+
+			obj := obj.(*types2.Var)
+			assert(!obj.isField())
+
+			self.encoder.code(exprLocal)
+			self.useLocal(expr_.pos(), obj)
+			return
+		}
+
+		switch expr := expr_; typeof(expr) {
+		default:
+			self.p.unexpected("expression", expr)
+
+		case *syntax.CompositeLit:
+			if fields, ok := self.p.info.spreads[expr]; ok {
+				self.encoder.code(exprGlossSpreadLit)
+				self.spreadLit(expr, fields)
+				break
+			}
+			self.encoder.code(exprCompLit)
+			self.compLit(expr)
+
+		case *syntax.TupleExpr:
+			self.encoder.code(exprCompLit)
+			self.tupleLit(expr)
+
+		case *syntax.IsExpr:
+			// x is T: x._tag == index of T
+			u := types2.asUnionType(self.p.typeOf(expr.x))
+			self.encoder.code(exprBinaryOp)
+			self.op(binOps[syntax.eql])
+			self.encoder.code(exprFieldVal)
+			self.expr(expr.x)
+			self.pos(expr)
+			self.selector(u.field(0))
+			self.pos(expr)
+			self.encoder.code(exprConst)
+			self.pos(expr)
+			self.typ(u.field(0).object.Type())
+			self.encoder.value(constant.makeInt64(i64(self.p.info.isExprs[expr])))
+
+		case *syntax.AutoCastExpr:
+			self.convertExpr(self.p.typeOf(expr), expr.x, false)
+
+		case *syntax.TransmuteExpr:
+			self.encoder.code(exprGlossTransmute)
+			self.pos(expr)
+			self.typ(self.p.typeOf(expr))
+			self.expr(expr.x)
+
+		case *syntax.FuncLit:
+			self.encoder.code(exprFuncLit)
+			self.funcLit(expr)
+
+		case *syntax.SelectorExpr:
+			sel, ok := self.p.info.selections[expr]
+			assert(ok)
+
+			switch sel.kind() {
+			default:
+				self.p.fatalf(expr, "unexpected selection kind: %v", sel.kind())
+
+			case types2.fieldVal:
+				self.encoder.code(exprFieldVal)
+				self.expr(expr.x)
+				self.pos(expr)
+				self.selector(sel.obj())
+
+			case types2.methodVal:
+				self.methVal(expr, sel)
+
+			case types2.methodExpr:
+				self.methExpr(expr, sel)
+			}
+
+		case *syntax.IndexExpr:
+			// might be explicit instantiation of a generic method
+			if selector, ok := expr.x.(*syntax.SelectorExpr); ok {
+				if sel, ok := self.p.info.selections[selector]; ok {
+					switch sel.kind() {
+					default:
+						self.p.fatalf(selector, "unexpected selection kind: %v", sel.kind())
+					case types2.fieldVal:
+						// not a method
+					case types2.methodVal:
+						self.methVal(selector, sel)
+						return
+					case types2.methodExpr:
+						self.methExpr(selector, sel)
+						return
+					}
+				}
+			}
+			_ = self.p.typeOf(expr.index) // ensure this is an index expression, not an instantiation
+
+			xtyp := self.p.typeOf(expr.x)
+
+			var keyType types2.Type
+			if mapType, ok := types2.coreType(xtyp).(*types2.Map); ok {
+				keyType = mapType.key()
+			}
+
+			self.encoder.code(exprIndex)
+			self.expr(expr.x)
+			self.pos(expr)
+			self.implicitConvExpr(keyType, expr.index)
+			if keyType != nil {
+				self.rtype(xtyp)
+			}
+
+		case *syntax.SliceExpr:
+			self.encoder.code(exprSlice)
+			self.expr(expr.x)
+			self.pos(expr)
+			for _, n := range &expr.index {
+				self.optExpr(n)
+			}
+
+		case *syntax.AssertExpr:
+			iface := self.p.typeOf(expr.x)
+
+			self.encoder.code(exprAssert)
+			self.expr(expr.x)
+			self.pos(expr)
+			self.exprType(iface, expr.Type)
+			self.rtype(iface)
+
+		case *syntax.Operation:
+			if expr.y == nil && expr.op == syntax.and {
+				if _, ok := syntax.unparen(expr.x).(*syntax.CompositeLit); !ok && !self.p.typeAndValue(expr.x).exprFlags.addressable() {
+					// Gloss: &e of a value that isn't addressable
+					// (&f(x), &T(...)) is new(e).
+					self.encoder.code(exprNew)
+					self.pos(expr)
+					self.encoder.bool(true)
+					self.expr(expr.x)
+					break
+				}
+			}
+			if expr.y == nil {
+				self.encoder.code(exprUnaryOp)
+				self.op(unOps[expr.op])
+				self.pos(expr)
+				self.expr(expr.x)
+				break
+			}
+
+			var commonType types2.Type
+			switch expr.op {
+			case syntax.shl, syntax.shr:
+				// ok: operands are allowed to have different types
+			default:
+				xtyp := self.p.typeOf(expr.x)
+				ytyp := self.p.typeOf(expr.y)
+				switch {
+				case types2.assignableTo(xtyp, ytyp):
+					commonType = ytyp
+				case types2.assignableTo(ytyp, xtyp):
+					commonType = xtyp
+				default:
+					self.p.fatalf(expr, "failed to find common type between %v and %v", xtyp, ytyp)
+				}
+			}
+
+			self.encoder.code(exprBinaryOp)
+			self.op(binOps[expr.op])
+			self.implicitConvExpr(commonType, expr.x)
+			self.pos(expr)
+			self.implicitConvExpr(commonType, expr.y)
+
+		case *syntax.CallExpr:
+			if expr.strHeader {
+				// Gloss: the string of an enum's split string payload
+				self.encoder.code(exprGlossStrHeader)
+				self.pos(expr)
+				self.expr(expr.argList[0])
+				self.expr(expr.argList[1])
+				break
+			}
+			tv := self.p.typeAndValue(expr.fun)
+			if tv.exprFlags.isType() {
+				if len(expr.argList) != 1 || expr.hasDots {
+					self.p.fatalf(expr, "unexpected conversion %v", syntax.string(expr))
+				}
+				self.convertExpr(tv.Type, expr.argList[0], false)
+				break
+			}
+
+			var rtype types2.Type
+			if tv.exprFlags.isBuiltin() {
+				switch obj, _ := lookupObj(self.p, syntax.unparen(expr.fun)); obj.name() {
+				case "make":
+					assert(len(expr.argList) >= 1)
+					assert(!expr.hasDots)
+
+					self.encoder.code(exprMake)
+					self.pos(expr)
+					self.exprType(nil, expr.argList[0])
+					self.exprs(expr.argList[1:])
+
+					typ := self.p.typeOf(expr)
+					switch coreType := types2.coreType(typ); typeof(coreType) {
+					default:
+						self.p.fatalf(expr, "unexpected core type: %v", coreType)
+					case *types2.Chan:
+						self.rtype(typ)
+					case *types2.Map:
+						self.rtype(typ)
+					case *types2.Slice:
+						self.rtype(sliceElem(typ))
+					}
+
+					return
+
+				case "new":
+					assert(len(expr.argList) == 1)
+					assert(!expr.hasDots)
+					arg := expr.argList[0]
+
+					self.encoder.code(exprNew)
+					self.pos(expr)
+					tv := self.p.typeAndValue(arg)
+					if self.encoder.bool(!tv.exprFlags.isType()) {
+						self.expr(arg) // new(expr), go1.26
+					} else {
+						self.exprType(nil, arg) // new(T)
+					}
+					return
+
+				case "Sizeof":
+					assert(len(expr.argList) == 1)
+					assert(!expr.hasDots)
+
+					self.encoder.code(exprSizeof)
+					self.pos(expr)
+					self.typ(self.p.typeOf(expr.argList[0]))
+					return
+
+				case "Alignof":
+					assert(len(expr.argList) == 1)
+					assert(!expr.hasDots)
+
+					self.encoder.code(exprAlignof)
+					self.pos(expr)
+					self.typ(self.p.typeOf(expr.argList[0]))
+					return
+
+				case "Offsetof":
+					assert(len(expr.argList) == 1)
+					assert(!expr.hasDots)
+					selector := syntax.unparen(expr.argList[0]).(*syntax.SelectorExpr)
+					index := self.p.info.selections[selector].index()
+
+					self.encoder.code(exprOffsetof)
+					self.pos(expr)
+					self.typ(deref2(self.p.typeOf(selector.x)))
+					self.encoder.len(len(index) - 1)
+					for _, idx := range index {
+						self.encoder.len(idx)
+					}
+					return
+
+				case "append":
+					rtype = sliceElem(self.p.typeOf(expr))
+				case "copy":
+					typ := self.p.typeOf(expr.argList[0])
+					if tuple, ok := typ.(*types2.Tuple); ok { // "copy(g())"
+						typ = tuple.at(0).object.Type()
+					}
+					rtype = sliceElem(typ)
+				case "delete":
+					typ := self.p.typeOf(expr.argList[0])
+					if tuple, ok := typ.(*types2.Tuple); ok { // "delete(g())"
+						typ = tuple.at(0).object.Type()
+					}
+					rtype = typ
+				case "Slice":
+					rtype = sliceElem(self.p.typeOf(expr))
+				}
+			}
+
+			writeFunExpr := fn() {
+				fun := syntax.unparen(expr.fun)
+
+				expr := fun
+				if idx, ok := expr.(*syntax.IndexExpr); ok {
+					expr = idx.x
+				}
+				if selector, ok := expr.(*syntax.SelectorExpr); ok {
+					if sel, ok := self.p.info.selections[selector]; ok && sel.kind() == types2.methodVal {
+						self.encoder.bool(true) // method call
+						typ := self.recvExpr(selector, sel)
+						self.methodExpr(selector, typ, sel)
+						return
+					}
+				}
+
+				self.encoder.bool(false) // not a method call (i.e., normal function call)
+
+				if obj, inst := lookupObj(self.p, fun); self.encoder.bool(obj != nil && inst.typeArgs.len() != 0) {
+					obj := obj.(*types2.Func)
+
+					self.pos(fun)
+					self.funcInst(obj, asTypeSlice(inst.typeArgs))
+					return
+				}
+
+				self.expr(fun)
+			}
+
+			sigType := types2.coreType(tv.Type).(*types2.Signature)
+			paramTypes := sigType.params()
+
+			self.encoder.code(exprCall)
+			writeFunExpr()
+			self.pos(expr)
+
+			paramType := fn(i int) types2.Type {
+				if sigType.variadic() && !expr.hasDots && i >= paramTypes.len()-1 {
+					return paramTypes.at(paramTypes.len() - 1).object.Type().(*types2.Slice).elem()
+				}
+				return paramTypes.at(i).object.Type()
+			}
+
+			self.multiExpr(expr, paramType, expr.argList)
+			self.encoder.bool(expr.hasDots)
+			if rtype != nil {
+				self.rtype(rtype)
+			}
+		}
+	}
+
+	mut fn optExpr(expr syntax.Expr) {
+		if self.encoder.bool(expr != nil) {
+			self.expr(expr)
+		}
+	}
+
+	mut fn methVal(expr *syntax.SelectorExpr, sel *types2.Selection) {
+		self.encoder.code(exprMethodVal)
+		typ := self.recvExpr(expr, sel)
+		self.pos(expr)
+		self.methodExpr(expr, typ, sel)
+	}
+
+	mut fn methExpr(expr *syntax.SelectorExpr, sel *types2.Selection) {
+		self.encoder.code(exprMethodExpr)
+
+		tv := self.p.typeAndValue(expr.x)
+		assert(tv.exprFlags.isType())
+
+		index := sel.index()
+		implicits := index[:len(index)-1]
+
+		typ := tv.Type
+		self.typ(typ)
+
+		self.encoder.len(len(implicits))
+		for _, ix := range implicits {
+			self.encoder.len(ix)
+			typ = deref2(typ).underlying().(*types2.Struct).field(ix).object.Type()
+		}
+
+		recv := sel.obj().(*types2.Func).object.Type().(*types2.Signature).recv().object.Type()
+		if self.encoder.bool(isPtrTo(typ, recv)) { // need deref
+			typ = recv
+		} else if self.encoder.bool(isPtrTo(recv, typ)) { // need addr
+			typ = recv
+		}
+
+		self.pos(expr)
+		self.methodExpr(expr, typ, sel)
+	}
+
+	// recvExpr writes out expr.X, but handles any implicit addressing,
+	// dereferencing, and field selections appropriate for the method
+	// selection.
+	mut fn recvExpr(expr *syntax.SelectorExpr, sel *types2.Selection) types2.Type {
+		index := sel.index()
+		implicits := index[:len(index)-1]
+
+		self.encoder.code(exprRecv)
+		self.expr(expr.x)
+		self.pos(expr)
+		self.encoder.len(len(implicits))
+
+		typ := self.p.typeOf(expr.x)
+		for _, ix := range implicits {
+			typ = deref2(typ).underlying().(*types2.Struct).field(ix).object.Type()
+			self.encoder.len(ix)
+		}
+
+		recv := sel.obj().(*types2.Func).object.Type().(*types2.Signature).recv().object.Type()
+		if self.encoder.bool(isPtrTo(typ, recv)) { // needs deref
+			typ = recv
+		} else if self.encoder.bool(isPtrTo(recv, typ)) { // needs addr
+			typ = recv
+		}
+
+		return typ
+	}
+
+	// funcInst writes a reference to an instantiated function.
+	mut fn funcInst(obj *types2.Func, targs []types2.Type) {
+		info := self.p.objInstIdx(obj, targs, self.dict)
+
+		// Type arguments list contains derived types; we can emit a static
+		// call to the shaped function, but need to dynamically compute the
+		// runtime dictionary pointer.
+		if self.encoder.bool(info.anyDerived()) {
+			self.encoder.len(self.dict.subdictIdx(info))
+			return
+		}
+
+		// Type arguments list is statically known; we can emit a static
+		// call with a statically reference to the respective runtime
+		// dictionary.
+		self.objInfo(info)
+	}
+
+	// methodExpr writes out a reference to the method selected by
+	// expr. sel should be the corresponding types2.Selection, and recv
+	// the type produced after any implicit addressing, dereferencing, and
+	// field selection. (Note: recv might differ from sel.Obj()'s receiver
+	// parameter in the case of interface types, and is needed for
+	// handling type parameter methods.)
+	mut fn methodExpr(expr *syntax.SelectorExpr, recv types2.Type, sel *types2.Selection) {
+		fun := sel.obj().(*types2.Func)
+		sig := fun.object.Type().(*types2.Signature)
+
+		self.typ(recv)
+
+		// only pass the signature if it's not a generic method
+		if isLazyMethod(fun) {
+			assert(self.encoder.version().has(pkgbits.genericMethods))
+			self.encoder.bool(true)
+		} else {
+			if self.encoder.version().has(pkgbits.genericMethods) {
+				self.encoder.bool(false)
+			}
+			self.typ(sig)
+		}
+
+		self.pos(expr)
+		self.selector(fun)
+
+		// Method on a type parameter. These require an indirect call
+		// through the current function's runtime dictionary.
+		if typeParam, ok := types2.unalias(recv).(*types2.TypeParam); self.encoder.bool(ok) {
+			typeParamIdx := self.dict.typeParamIndex(typeParam)
+			methodInfo := self.p.selectorIdx(fun)
+
+			self.encoder.len(self.dict.typeParamMethodExprIdx(typeParamIdx, methodInfo))
+			return
+		}
+
+		if isInterface(recv) != isInterface(sig.recv().object.Type()) {
+			self.p.fatalf(expr, "isInterface inconsistency: %v and %v", recv, sig.recv().object.Type())
+		}
+
+		if isConcreteMethod(sig) {
+			tname, tExplicits := splitNamed(types2.unalias(deref2(recv)).(*types2.Named))
+			var info ObjInfo
+			if isLazyMethod(fun) {
+				// For generic methods, the shaped object is the method itself.
+				mExplicits := asTypeSlice(self.p.info.instances[expr.sel].typeArgs)
+				info = self.p.objInstIdx(fun.origin(), slices.concat(tExplicits, mExplicits), self.dict)
+			} else {
+				// For non-generic concrete methods on generic types, the shaped object
+				// is the type. The method must be looked up on the type by name.
+				info = self.p.objInstIdx(tname, tExplicits, self.dict)
+			}
+			// We don't know all of the type arguments statically. These can be
+			// handled by a static call to the shaped method, but require
+			// dynamically looking up the appropriate dictionary argument
+			// in the current function's runtime dictionary.
+			if info.anyDerived() {
+				self.encoder.bool(true) // dynamic subdictionary
+				self.encoder.len(self.dict.subdictIdx(info))
+				return
+			}
+			// We know all of the type arguments statically. These can be handled
+			// by a static call to the shaped method, and with a static reference
+			// to either the receiver type's or method's dictionary (see above).
+			if len(info.explicits) > 0 {
+				self.encoder.bool(false) // no dynamic subdictionary
+				self.encoder.bool(true)  // static dictionary
+				self.objInfo(info)
+				return
+			}
+			// no type arguments
+		}
+
+		self.encoder.bool(false) // no dynamic subdictionary
+		self.encoder.bool(false) // no static dictionary
+	}
+
+	// multiExpr writes a sequence of expressions, where the i'th value is
+	// implicitly converted to dstType(i). It also handles when exprs is a
+	// single, multi-valued expression (e.g., the multi-valued argument in
+	// an f(g()) call, or the RHS operand in a comma-ok assignment).
+	mut fn multiExpr(pos Poser, dstType fn(int) types2.Type, exprs []syntax.Expr) {
+		self.encoder.sync(pkgbits.syncMultiExpr)
+
+		if self.p.gloss && self.glossMultiExpr(dstType, exprs) {
+			return
+		}
+
+		if len(exprs) == 1 {
+			expr := exprs[0]
+			if tuple, ok := self.p.typeOf(expr).(*types2.Tuple); ok {
+				assert(tuple.len() > 1)
+				self.encoder.bool(true) // N:1 assignment
+				self.pos(pos)
+				self.expr(expr)
+
+				self.encoder.len(tuple.len())
+				for i := 0; i < tuple.len(); i++ {
+					src := tuple.at(i).object.Type()
+					// TODO(mdempsky): Investigate not writing src here. I think
+					// the reader should be able to infer it from expr anyway.
+					self.typ(src)
+					if dst := dstType(i); self.encoder.bool(dst != nil && !types2.identical(src, dst)) {
+						if src == nil || dst == nil {
+							self.p.fatalf(pos, "src is %v, dst is %v", src, dst)
+						}
+						if !types2.assignableTo(src, dst) {
+							self.p.fatalf(pos, "%v is not assignable to %v", src, dst)
+						}
+						self.typ(dst)
+						self.convRTTI(src, dst)
+					}
+				}
+				return
+			}
+		}
+
+		self.encoder.bool(false) // N:N assignment
+		self.encoder.len(len(exprs))
+		for i, expr := range exprs {
+			self.implicitConvExpr(dstType(i), expr)
+		}
+	}
+
+	// implicitConvExpr is like expr, but if dst is non-nil and different
+	// from expr's type, then an implicit conversion operation is inserted
+	// at expr's position.
+	mut fn implicitConvExpr(dst types2.Type, expr syntax.Expr) {
+		self.convertExpr(dst, expr, true)
+	}
+
+	mut fn convertExpr(dst types2.Type, expr syntax.Expr, implicit bool) {
+		src := self.p.typeOf(expr)
+
+		if self.p.gloss && dst != nil && !types2.identical(src, dst) {
+			if u := types2.asUnionType(dst); u != nil {
+				self.unionValue(expr, src, dst, u)
+				return
+			}
+		}
+
+		// Omit implicit no-op conversions.
+		identical := dst == nil || types2.identical(src, dst)
+		if implicit && identical {
+			self.expr(expr)
+			return
+		}
+
+		if implicit && !types2.assignableTo(src, dst) {
+			self.p.fatalf(expr, "%v is not assignable to %v", src, dst)
+		}
+
+		self.encoder.code(exprConvert)
+		self.encoder.bool(implicit)
+		self.typ(dst)
+		self.pos(expr)
+		self.convRTTI(src, dst)
+		self.encoder.bool(isTypeParam(dst))
+		self.encoder.bool(identical)
+		self.expr(expr)
+	}
+
+	mut fn compLit(lit *syntax.CompositeLit) {
+		typ := self.p.typeOf(lit)
+
+		self.encoder.sync(pkgbits.syncCompLit)
+		self.pos(lit)
+		self.typ(typ)
+
+		if ptr, ok := types2.coreType(typ).(*types2.Pointer); ok {
+			typ = ptr.elem()
+		}
+
+		if self.encoder.version().has(pkgbits.compactCompLiterals) {
+			{
+typ0 := typ
+switch  typ := types2.coreType(typ); typeof(typ) {
+			default:
+				self.p.fatalf(lit, "unexpected composite literal type: %v", typ)
+			case *types2.Array:
+				self.arrayElems(typ.elem(), lit.elemList)
+			case *types2.Map:
+				self.rtype(typ0)
+				self.mapElems(typ.key(), typ.elem(), lit.elemList)
+			case *types2.Slice:
+				self.arrayElems(typ.elem(), lit.elemList)
+			case *types2.Struct:
+				self.structElems(typ, lit.nKeys == 0, lit.elemList)
+			}
+}
+			return
+		}
+
+		// old format
+		var keyType, elemType types2.Type
+		var structType *types2.Struct
+		{
+typ0 := typ
+switch  typ := types2.coreType(typ); typeof(typ) {
+		default:
+			self.p.fatalf(lit, "unexpected composite literal type: %v", typ)
+		case *types2.Array:
+			elemType = typ.elem()
+		case *types2.Map:
+			self.rtype(typ0)
+			keyType, elemType = typ.key(), typ.elem()
+		case *types2.Slice:
+			elemType = typ.elem()
+		case *types2.Struct:
+			structType = typ
+		}
+}
+
+		self.encoder.len(len(lit.elemList))
+		for i, elem := range lit.elemList {
+			elemType := elemType
+			if structType != nil {
+				if kv, ok := elem.(*syntax.KeyValueExpr); ok {
+					// use position of expr.Key rather than of elem (which has position of ':')
+					self.pos(kv.key)
+					i = fieldIndex(self.p.info, structType, kv.key.(*syntax.Name))
+					elem = kv.value
+				} else {
+					self.pos(elem)
+				}
+				elemType = structType.field(i).object.Type()
+				self.encoder.len(i)
+			} else {
+				if kv, ok := elem.(*syntax.KeyValueExpr); self.encoder.bool(ok) {
+					// use position of expr.Key rather than of elem (which has position of ':')
+					self.pos(kv.key)
+					self.implicitConvExpr(keyType, kv.key)
+					elem = kv.value
+				}
+			}
+			self.implicitConvExpr(elemType, elem)
+		}
+	}
+
+	mut fn arrayElems(elemType types2.Type, elems []syntax.Expr) {
+		valuesOnly := true
+		for _, elem := range elems {
+			if _, ok := elem.(*syntax.KeyValueExpr); ok {
+				valuesOnly = false
+				break
+			}
+		}
+
+		if valuesOnly {
+			self.encoder.int(len(elems))
+			for _, elem := range elems {
+				self.implicitConvExpr(elemType, elem)
+			}
+			return
+		}
+		// some elements may have a key
+		self.encoder.int(-len(elems))
+		for _, elem := range elems {
+			if kv, ok := elem.(*syntax.KeyValueExpr); self.encoder.bool(ok) {
+				self.pos(kv.key) // use position of Key rather than of elem (which has position of ':')
+				self.implicitConvExpr(nil, kv.key)
+				elem = kv.value
+			}
+			self.implicitConvExpr(elemType, elem)
+		}
+	}
+
+	mut fn mapElems(keyType, valueType types2.Type, elems []syntax.Expr) {
+		// all elements have a key
+		self.encoder.int(-len(elems))
+		for _, elem := range elems {
+			kv := elem.(*syntax.KeyValueExpr)
+			self.pos(kv.key) // use position of Key rather than of elem (which has position of ':')
+			self.implicitConvExpr(keyType, kv.key)
+			self.implicitConvExpr(valueType, kv.value)
+		}
+	}
+
+	mut fn structElems(typ *types2.Struct, valuesOnly bool, elems []syntax.Expr) {
+		n := len(elems)
+		if valuesOnly {
+			// no element has a key
+			self.encoder.int(n)
+			for i, elem := range elems {
+				self.pos(elem)
+				self.implicitConvExpr(typ.field(i).object.Type(), elem)
+			}
+			return
+		}
+		// all elements have a key
+		self.encoder.int(-n)
+		for _, elem := range elems {
+			kv := elem.(*syntax.KeyValueExpr)
+			self.pos(kv.key) // use position of Key rather than of elem (which has position of ':')
+			// TODO(gri): rather than doing this lookup again, perhaps the index should be recorded by types2
+			fld, index, _ := types2.lookupFieldOrMethod(typ, false, self.p.curpkg, kv.key.(*syntax.Name).value)
+			if n := len(index); n > 1 {
+				// embedded field
+				self.encoder.int(-n)
+				for _, i := range index {
+					self.encoder.int(i)
+				}
+			} else { // n == 1
+				self.encoder.int(index[0])
+			}
+			self.implicitConvExpr(fld.Type(), kv.value)
+		}
+	}
+
+	mut fn funcLit(expr *syntax.FuncLit) {
+		sig := self.p.typeOf(expr).(*types2.Signature)
+
+		body, closureVars := self.p.bodyIdx(sig, expr.body, self.dict)
+
+		self.encoder.sync(pkgbits.syncFuncLit)
+		self.pos(expr)
+		self.signature(sig)
+		self.encoder.bool(self.p.rangeFuncBodyClosures[expr])
+
+		self.encoder.len(len(closureVars))
+		for _, cv := range closureVars {
+			self.pos(cv.pos)
+			self.useLocal(cv.pos, cv.var_)
+		}
+
+		self.encoder.reloc(pkgbits.sectionBody, body)
+	}
+
+	mut fn exprs(exprs []syntax.Expr) {
+		self.encoder.sync(pkgbits.syncExprs)
+		self.encoder.len(len(exprs))
+		for _, expr := range exprs {
+			self.expr(expr)
+		}
+	}
+
+	// rtype writes information so that the reader can construct an
+	// expression of type *runtime._type representing typ.
+	mut fn rtype(typ types2.Type) {
+		typ_ := typ
+		typ_ = types2.Default(typ_)
+
+		info := self.p.typIdx(typ_, self.dict)
+		self.rtypeInfo(info)
+	}
+
+	mut fn rtypeInfo(info TypeInfo) {
+		self.encoder.sync(pkgbits.syncRType)
+
+		if self.encoder.bool(info.derived) {
+			self.encoder.len(self.dict.rtypeIdx(info))
+		} else {
+			self.typInfo(info)
+		}
+	}
+
+	// varDictIndex writes out information for populating DictIndex for
+	// the ir.Name that will represent obj.
+	mut fn varDictIndex(obj *types2.Var) {
+		info := self.p.typIdx(obj.object.Type(), self.dict)
+		if self.encoder.bool(info.derived) {
+			self.encoder.len(self.dict.rtypeIdx(info))
+		}
+	}
+
+	mut fn itab(typ, iface types2.Type) {
+		typ_ := typ
+		iface_ := iface
+		typ_ = types2.Default(typ_)
+		iface_ = types2.Default(iface_)
+
+		typInfo := self.p.typIdx(typ_, self.dict)
+		ifaceInfo := self.p.typIdx(iface_, self.dict)
+
+		self.rtypeInfo(typInfo)
+		self.rtypeInfo(ifaceInfo)
+		if self.encoder.bool(typInfo.derived || ifaceInfo.derived) {
+			self.encoder.len(self.dict.itabIdx(typInfo, ifaceInfo))
+		}
+	}
+
+	// convRTTI writes information so that the reader can construct
+	// expressions for converting from src to dst.
+	mut fn convRTTI(src, dst types2.Type) {
+		self.encoder.sync(pkgbits.syncConvRTTI)
+		self.itab(src, dst)
+	}
+
+	mut fn exprType(iface types2.Type, typ syntax.Expr) {
+		base.assertf(iface == nil || isInterface(iface), "%v must be nil or an interface type", iface)
+
+		tv := self.p.typeAndValue(typ)
+		assert(tv.exprFlags.isType())
+
+		self.encoder.sync(pkgbits.syncExprType)
+		self.pos(typ)
+
+		if self.encoder.bool(iface != nil && !iface.underlying().(*types2.Interface).empty()) {
+			self.itab(tv.Type, iface)
+		} else {
+			self.rtype(tv.Type)
+
+			info := self.p.typIdx(tv.Type, self.dict)
+			self.encoder.bool(info.derived)
+		}
+	}
+
+	// op writes an Op into the bitstream.
+	mut fn op(op ir.Op) {
+		// TODO(mdempsky): Remove in favor of explicit codes? Would make
+		// export data more stable against internal refactorings, but low
+		// priority at the moment.
+		assert(op != 0)
+		self.encoder.sync(pkgbits.syncOp)
+		self.encoder.len(int(op))
+	}
+
+	mut fn pkgInit(noders []*Noder) {
+		self.encoder.len(len(self.p.cgoPragmas))
+		for _, cgoPragma := range self.p.cgoPragmas {
+			self.encoder.strings(cgoPragma)
+		}
+
+		self.pkgInitOrder()
+
+		self.encoder.sync(pkgbits.syncDecls)
+		for _, p := range noders {
+			for _, decl := range p.file.declList {
+				self.pkgDecl(decl)
+			}
+		}
+		self.encoder.code(declEnd)
+
+		self.encoder.sync(pkgbits.syncEOF)
+	}
+
+	mut fn pkgInitOrder() {
+		// TODO(mdempsky): Write as a function body instead?
+		self.encoder.len(len(self.p.info.initOrder))
+		for _, init := range self.p.info.initOrder {
+			self.encoder.len(len(init.lhs))
+			for _, v := range init.lhs {
+				self.obj(v, nil)
+			}
+			self.expr(init.rhs)
+		}
+	}
+
+	mut fn pkgDecl(decl syntax.Decl) {
+		switch typeof(decl) {
+		default:
+			self.p.unexpected("declaration", decl)
+
+		case *syntax.ImportDecl:
+
+		case *syntax.OverloadDecl:
+			// Gloss: overload sets have no code; their calls call functions.
+
+		case *syntax.ConstDecl:
+			self.encoder.code(declOther)
+			self.pkgObjs(decl.nameList...)
+
+		case *syntax.FuncDecl:
+			if decl.name.value == "_" {
+				break // skip blank functions
+			}
+
+			obj := self.p.info.defs[decl.name].(*types2.Func)
+			sig := obj.object.Type().(*types2.Signature)
+
+			if sig.recvTypeParams() != nil || sig.typeParams() != nil {
+				break // skip generic functions
+			}
+
+			if recv := sig.recv(); recv != nil {
+				self.encoder.code(declMethod)
+				self.typ(recvBase(recv))
+				self.selector(obj)
+				break
+			}
+
+			self.encoder.code(declFunc)
+			self.pkgObjs(decl.name)
+
+		case *syntax.TypeDecl:
+			if len(decl.tParamList) != 0 {
+				break // skip generic type decls
+			}
+
+			if decl.name.value == "_" {
+				break // skip blank type decls
+			}
+
+			name := self.p.info.defs[decl.name].(*types2.TypeName)
+			// Skip type declarations for interfaces that are only usable as
+			// type parameter bounds.
+			if iface, ok := name.object.Type().underlying().(*types2.Interface); ok && !iface.isMethodSet() {
+				break
+			}
+
+			self.encoder.code(declOther)
+			self.pkgObjs(decl.name)
+
+		case *syntax.VarDecl:
+			self.encoder.code(declVar)
+			self.pkgObjs(decl.nameList...)
+
+			var embeds []PragmaEmbed
+			if p, ok := decl.pragma.(*Pragmas); ok {
+				embeds = p.embeds
+			}
+			self.encoder.len(len(embeds))
+			for _, embed := range embeds {
+				self.pos(embed.pos)
+				self.encoder.strings(embed.patterns)
+			}
+		}
+	}
+
+	mut fn pkgObjs(names ...*syntax.Name) {
+		self.encoder.sync(pkgbits.syncDeclNames)
+		self.encoder.len(len(names))
+
+		for _, name := range names {
+			obj, ok := self.p.info.defs[name]
+			assert(ok)
+
+			self.encoder.sync(pkgbits.syncDeclName)
+			self.obj(obj, nil)
+		}
+	}
+
+	// spreadLit writes the Gloss struct literal lit with spread elements.
+	// fields describes how the elements initialize the literal's fields.
+	//
+	// The elements are written in source order; the reader evaluates each
+	// into a temporary. Then each initialized field is written with the
+	// element providing its value, and for a spread element, the field of
+	// the spread source selected for it.
+	mut fn spreadLit(lit *syntax.CompositeLit, fields []types2.SpreadField) {
+		typ := self.p.typeOf(lit)
+
+		self.encoder.sync(pkgbits.syncCompLit)
+		self.pos(lit)
+		self.typ(typ)
+
+		if ptr, ok := types2.coreType(typ).(*types2.Pointer); ok {
+			typ = ptr.elem()
+		}
+		str := types2.coreType(typ).(*types2.Struct)
+
+		self.encoder.len(len(lit.elemList))
+		for _, elem := range lit.elemList {
+			switch typeof(elem) {
+			default:
+				self.p.unexpected("spread literal element", elem)
+			case *syntax.SpreadExpr:
+				self.pos(elem)
+				self.expr(elem.x)
+			case *syntax.KeyValueExpr:
+				self.pos(elem.key)
+				fld := self.p.info.uses[elem.key.(*syntax.Name)].(*types2.Var)
+				self.implicitConvExpr(fld.object.Type(), elem.value)
+			}
+		}
+
+		self.encoder.len(len(fields))
+		for _, f := range fields {
+			self.encoder.len(f.index)
+			self.encoder.len(f.elem)
+			if self.encoder.bool(f.source != nil) {
+				self.selector(f.source)
+				src, dst := f.source.object.Type(), str.field(f.index).object.Type()
+				if self.encoder.bool(!types2.identical(src, dst)) {
+					self.typ(dst)
+					self.convRTTI(src, dst)
+				}
+			}
+		}
+	}
+
+	// tupleLit writes the Gloss tuple expression expr as a struct literal
+	// (see exprCompLit).
+	mut fn tupleLit(expr *syntax.TupleExpr) {
+		typ := self.p.typeOf(expr)
+
+		self.encoder.sync(pkgbits.syncCompLit)
+		self.pos(expr)
+		self.typ(typ)
+
+		if !self.encoder.version().has(pkgbits.compactCompLiterals) {
+			self.p.fatalf(expr, "Gloss tuples require compact composite literals")
+		}
+		self.structElems(types2.coreType(typ).(*types2.Struct), true, expr.elemList)
+	}
+
+	// glossMultiExpr writes exprs (see multiExpr) if they contain Gloss
+	// tuples to expand: a tuple value destructured into several variables, or
+	// tuples spread into call arguments with ...t. It reports whether it
+	// wrote exprs.
+	//
+	// The expanded values are written as N:N values: each tuple is stored in
+	// a temporary when its first element is evaluated, and its other
+	// elements are selected from that temporary.
+	mut fn glossMultiExpr(dstType fn(int) types2.Type, exprs []syntax.Expr) bool {
+		struct Piece {
+			expr syntax.Expr
+			tup  *types2.Struct // non-nil if expr is a tuple to expand
+		}
+		var pieces []Piece
+		expand := false
+		for _, e := range exprs {
+			x := e
+			if s, ok := e.(*syntax.SpreadExpr); ok {
+				x = s.x
+			} else if len(exprs) != 1 || !self.p.info.tupleUnpacks[syntax.unparen(e)] {
+				pieces = append(pieces, Piece(e, nil))
+				continue
+			}
+			expand = true
+			pieces = append(pieces, Piece(x, types2.asTupleType(self.p.typeOf(x))))
+		}
+		if !expand {
+			return false
+		}
+
+		n := 0
+		for _, pc := range pieces {
+			if pc.tup != nil {
+				n += pc.tup.numFields()
+			} else {
+				n++
+			}
+		}
+
+		self.encoder.bool(false) // N:N assignment
+		self.encoder.len(n)
+		i := 0
+		for _, pc := range pieces {
+			if pc.tup == nil {
+				self.implicitConvExpr(dstType(i), pc.expr)
+				i++
+				continue
+			}
+			k := self.p.glossTemps
+			self.p.glossTemps++
+			for j := 0; j < pc.tup.numFields(); j++ {
+				f := pc.tup.field(j)
+				if dst := dstType(i); dst != nil && !types2.identical(f.object.Type(), dst) {
+					self.convHeader(pc.expr, f.object.Type(), dst)
+				}
+				self.encoder.code(exprFieldVal)
+				if j == 0 {
+					self.encoder.code(exprGlossTemp)
+					self.encoder.len(k)
+					self.pos(pc.expr)
+					self.expr(pc.expr)
+				} else {
+					self.encoder.code(exprGlossTempRef)
+					self.encoder.len(k)
+				}
+				self.pos(pc.expr)
+				self.selector(f)
+				i++
+			}
+		}
+		return true
+	}
+
+	// convHeader writes the header of the implicit conversion of a value of
+	// type src to type dst at pos (see convertExpr). The value must be
+	// written next.
+	mut fn convHeader(pos Poser, src, dst types2.Type) {
+		if !types2.assignableTo(src, dst) {
+			self.p.fatalf(pos, "%v is not assignable to %v", src, dst)
+		}
+		self.encoder.code(exprConvert)
+		self.encoder.bool(true) // implicit
+		self.typ(dst)
+		self.pos(pos)
+		self.convRTTI(src, dst)
+		self.encoder.bool(isTypeParam(dst))
+		self.encoder.bool(false) // not identical
+	}
+
+	// variantLit writes the Gloss expression expr constructing a value of
+	// variant index of an enum type as a struct literal (see exprCompLit):
+	// the literal sets the enum's tag field to the variant's index and the
+	// slots holding the variant's payload fields to the payload's elements
+	// (see types2's gloss_enum.go). expr is a unit variant, the call of a
+	// tuple variant, or the composite literal of a struct variant.
+	mut fn variantLit(expr syntax.Expr, index int) {
+		typ := self.p.typeOf(expr)
+		enum_ := types2.asEnumType(typ)
+		_, payload := types2.enumVariant(enum_, index)
+		pstr := types2.coreType(payload).(*types2.Struct)
+		atoms := types2.enumPayloadAtoms(enum_, index)
+
+		// The payload's elements, as (payload field index, value) pairs.
+		struct Elem {
+			field int
+			value syntax.Expr
+		}
+		var elems []Elem
+		switch expr := syntax.unparen(expr); typeof(expr) {
+		case *syntax.CallExpr:
+			for i, arg := range expr.argList {
+				elems = append(elems, Elem(i, arg))
+			}
+		case *syntax.CompositeLit:
+			for i, e := range expr.elemList {
+				if kv, ok := e.(*syntax.KeyValueExpr); ok {
+					_, idx, _ := types2.lookupFieldOrMethod(pstr, false, self.p.curpkg, kv.key.(*syntax.Name).value)
+					if len(idx) != 1 {
+						self.p.fatalf(kv, "unexpected variant field %v", syntax.string(kv.key))
+					}
+					elems = append(elems, Elem(idx[0], kv.value))
+				} else {
+					elems = append(elems, Elem(i, e))
+				}
+			}
+		case *syntax.Name, *syntax.SelectorExpr, *syntax.ImplicitSelector:
+		default:
+			self.p.fatalf(expr, "unexpected variant expression %v", syntax.string(expr))
+		}
+
+		n := 0
+		for _, el := range elems {
+			n += len(atoms[el.field])
+		}
+		self.encoder.sync(pkgbits.syncCompLit)
+		self.pos(expr)
+		self.typ(typ)
+		self.encoder.int(-(1 + n)) // keyed elements
+
+		// tag
+		tag := types2.enumTagIndex(enum_)
+		self.pos(expr)
+		self.encoder.int(tag)
+		self.encoder.code(exprConst)
+		self.pos(expr)
+		self.typ(enum_.field(tag).object.Type())
+		self.encoder.value(constant.makeInt64(i64(index)))
+
+		// payload fields, in their slots: a field of a slot's own type; a
+		// pointer or integer converted to the slot's type; or a string split
+		// into its data and length (see types2.EnumPayloadAtoms).
+		for _, el := range elems {
+			ft := pstr.field(el.field).object.Type()
+			a := atoms[el.field]
+			if len(a) == 2 {
+				k := self.p.glossTemps
+				self.p.glossTemps++
+				self.pos(el.value)
+				self.encoder.int(a[0])
+				self.encoder.code(exprGlossStrData)
+				self.pos(el.value)
+				self.encoder.code(exprGlossTemp)
+				self.encoder.len(k)
+				self.pos(el.value)
+				self.implicitConvExpr(ft, el.value)
+				self.pos(el.value)
+				self.encoder.int(a[1])
+				self.encoder.code(exprGlossStrLen)
+				self.pos(el.value)
+				self.encoder.code(exprGlossTempRef)
+				self.encoder.len(k)
+				continue
+			}
+			self.pos(el.value)
+			self.encoder.int(a[0])
+			if st := enum_.field(a[0]).object.Type(); !types2.identical(st, ft) {
+				// an explicit conversion to the slot's type
+				self.encoder.code(exprConvert)
+				self.encoder.bool(false)
+				self.typ(st)
+				self.pos(el.value)
+				self.convRTTI(ft, st)
+				self.encoder.bool(false)
+				self.encoder.bool(false)
+			}
+			self.implicitConvExpr(ft, el.value)
+		}
+	}
+
+	// unionValue writes the value of expr, of the member type src of the
+	// Gloss union type dst (with struct u), as a value of dst: a struct
+	// literal setting the union's tag to the member's index and the member's
+	// field to the value.
+	mut fn unionValue(expr syntax.Expr, src, dst types2.Type, u *types2.Struct) {
+		if su := types2.asUnionType(src); su != nil {
+			self.unionWiden(expr, src, dst, su, u)
+			return
+		}
+		index := -1
+		for i := 1; i < u.numFields(); i++ {
+			f := u.field(i)
+			if f.object.name() != "Nil" && types2.identical(f.object.Type(), src) {
+				index = i - 1
+				break
+			}
+		}
+		if index < 0 {
+			self.p.fatalf(expr, "%v is not a member of %v", src, dst)
+		}
+
+		self.encoder.code(exprCompLit)
+		self.encoder.sync(pkgbits.syncCompLit)
+		self.pos(expr)
+		self.typ(dst)
+		self.encoder.int(-2) // keyed elements
+
+		self.pos(expr)
+		self.encoder.int(0)
+		self.encoder.code(exprConst)
+		self.pos(expr)
+		self.typ(u.field(0).object.Type())
+		self.encoder.value(constant.makeInt64(i64(index)))
+
+		self.pos(expr)
+		self.encoder.int(index + 1)
+		self.expr(expr)
+	}
+
+	// unionWiden writes the value of expr, of the union type src (with struct
+	// su), as a value of the union type dst (with struct du), whose members
+	// include src's members: with t holding the value,
+	//
+	//	dst{_tag: [n]uint8{perm...}[t._tag], Vj: t.Vi, ...}
+	//
+	// where perm maps the member indices of src to those of dst.
+	mut fn unionWiden(expr syntax.Expr, src, dst types2.Type, su, du *types2.Struct) {
+		n := su.numFields() - 1
+		perm := make([]int, n)
+		for i := range perm {
+			perm[i] = unionMemberIndex(du, su.field(i+1))
+			if perm[i] < 0 {
+				self.p.fatalf(expr, "%v is not a subset of %v", src, dst)
+			}
+		}
+		tagType := du.field(0).object.Type()
+		k := self.p.glossTemps
+		self.p.glossTemps++
+
+		self.encoder.code(exprCompLit)
+		self.encoder.sync(pkgbits.syncCompLit)
+		self.pos(expr)
+		self.typ(dst)
+		self.encoder.int(-(1 + n)) // keyed elements
+
+		// tag
+		self.pos(expr)
+		self.encoder.int(0)
+		self.encoder.code(exprIndex)
+		self.encoder.code(exprCompLit)
+		self.encoder.sync(pkgbits.syncCompLit)
+		self.pos(expr)
+		self.typ(types2.newArray(tagType, i64(n)))
+		self.encoder.int(n)
+		for _, p := range perm {
+			self.encoder.code(exprConst)
+			self.pos(expr)
+			self.typ(tagType)
+			self.encoder.value(constant.makeInt64(i64(p)))
+		}
+		self.pos(expr)
+		self.encoder.code(exprFieldVal)
+		self.encoder.code(exprGlossTemp)
+		self.encoder.len(k)
+		self.pos(expr)
+		self.expr(expr)
+		self.pos(expr)
+		self.selector(su.field(0))
+
+		// payloads
+		for i, p := range perm {
+			self.pos(expr)
+			self.encoder.int(p + 1)
+			self.encoder.code(exprFieldVal)
+			self.encoder.code(exprGlossTempRef)
+			self.encoder.len(k)
+			self.pos(expr)
+			self.selector(su.field(i + 1))
+		}
+	}
+}
+
+// A writerDict tracks types and objects that are used by a declaration.
+struct WriterDict {
+	// implicits contains type parameters from enclosing declarations.
+	implicits []*types2.TypeParam
+	// receivers contains receiver type parameters of the declaration.
+	receivers []*types2.TypeParam
+
+	// derived is a slice of type indices for computing derived types
+	// (i.e., types that depend on the declaration's type parameters).
+	derived []DerivedInfo
+
+	// derivedIdx maps a Type to its corresponding index within the
+	// derived slice, if present.
+	derivedIdx map<types2.Type, Index>
+
+	// These slices correspond to entries in the runtime dictionary.
+	typeParamMethodExprs []WriterMethodExprInfo
+	subdicts             []ObjInfo
+	rtypes               []TypeInfo
+	itabs                []ItabInfo
+
+	// typeParamIndex returns the index of the given type parameter within
+	// the dictionary. This may differ from typ.Index() when there are
+	// implicit or receiver type parameters.
+	mut fn typeParamIndex(typ *types2.TypeParam) int {
+		for idx, implicit := range self.implicits {
+			if implicit == typ {
+				return idx
+			}
+		}
+
+		for idx, receiver := range self.receivers {
+			if receiver == typ {
+				return len(self.implicits) + idx
+			}
+		}
+
+		return len(self.implicits) + len(self.receivers) + typ.index()
+	}
+
+	// typeParamMethodExprIdx returns the index where the given encoded
+	// method expression function pointer appears within this dictionary's
+	// type parameters method expressions section, adding it if necessary.
+	mut fn typeParamMethodExprIdx(typeParamIdx int, methodInfo SelectorInfo) int {
+		newInfo := WriterMethodExprInfo(typeParamIdx, methodInfo)
+
+		for idx, oldInfo := range self.typeParamMethodExprs {
+			if oldInfo == newInfo {
+				return idx
+			}
+		}
+
+		idx := len(self.typeParamMethodExprs)
+		self.typeParamMethodExprs = append(self.typeParamMethodExprs, newInfo)
+		return idx
+	}
+
+	// subdictIdx returns the index where the given encoded object's
+	// runtime dictionary appears within this dictionary's subdictionary
+	// section, adding it if necessary.
+	mut fn subdictIdx(newInfo ObjInfo) int {
+		for idx, oldInfo := range self.subdicts {
+			if oldInfo.equals(newInfo) {
+				return idx
+			}
+		}
+
+		idx := len(self.subdicts)
+		self.subdicts = append(self.subdicts, newInfo)
+		return idx
+	}
+
+	// rtypeIdx returns the index where the given encoded type's
+	// *runtime._type value appears within this dictionary's rtypes
+	// section, adding it if necessary.
+	mut fn rtypeIdx(newInfo TypeInfo) int {
+		for idx, oldInfo := range self.rtypes {
+			if oldInfo == newInfo {
+				return idx
+			}
+		}
+
+		idx := len(self.rtypes)
+		self.rtypes = append(self.rtypes, newInfo)
+		return idx
+	}
+
+	// itabIdx returns the index where the given encoded type pair's
+	// *runtime.itab value appears within this dictionary's itabs section,
+	// adding it if necessary.
+	mut fn itabIdx(typInfo, ifaceInfo TypeInfo) int {
+		newInfo := ItabInfo(typInfo, ifaceInfo)
+
+		for idx, oldInfo := range self.itabs {
+			if oldInfo == newInfo {
+				return idx
+			}
+		}
+
+		idx := len(self.itabs)
+		self.itabs = append(self.itabs, newInfo)
+		return idx
+	}
+}
+
+struct ItabInfo {
+	typ   TypeInfo
+	iface TypeInfo
+}
+
+// A derivedInfo represents a reference to an encoded generic Go type.
+struct DerivedInfo {
+	idx Index
+}
+
+// A typeInfo represents a reference to an encoded Go type.
+//
+// If derived is true, then the typeInfo represents a generic Go type
+// that contains type parameters. In this case, idx is an index into
+// the readerDict.derived{,Types} arrays.
+//
+// Otherwise, the typeInfo represents a non-generic Go type, and idx
+// is an index into the reader.typs array instead.
+struct TypeInfo {
+	idx     Index
+	derived bool
+}
+
+// An objInfo represents a reference to an encoded, instantiated (if
+// applicable) Go object.
+struct ObjInfo {
+	idx       Index      // index for the generic function declaration
+	explicits []TypeInfo // info for the type arguments
+
+	// anyDerived reports whether any of info's explicit type arguments
+	// are derived types.
+	fn anyDerived() bool {
+		for _, explicit := range self.explicits {
+			if explicit.derived {
+				return true
+			}
+		}
+		return false
+	}
+
+	// equals reports whether info and other represent the same Go object
+	// (i.e., same base object and identical type arguments, if any).
+	fn equals(other ObjInfo) bool {
+		if self.idx != other.idx {
+			return false
+		}
+		assert(len(self.explicits) == len(other.explicits))
+		for i, targ := range self.explicits {
+			if targ != other.explicits[i] {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+// A selectorInfo represents a reference to an encoded field or method
+// name (i.e., objects that can only be accessed using selector
+// expressions).
+struct SelectorInfo {
+	pkgIdx  Index
+	nameIdx Index
+}
+
+struct WriterMethodExprInfo {
+	typeParamIdx int
+	methodInfo   SelectorInfo
+}
+
+// @@@ Positions
+
+// @@@ Packages
+
+// @@@ Types
+
+var (
+	anyTypeName        = types2.universe.lookup("any").(*types2.TypeName)
+	comparableTypeName = types2.universe.lookup("comparable").(*types2.TypeName)
+	runeTypeName       = types2.universe.lookup("rune").(*types2.TypeName)
+)
+
+// @@@ Objects
+
+// TODO(mdempsky): We should be able to omit pkg from both localIdent
+// and selector, because they should always be known from context.
+// However, past frustrations with this optimization in iexport make
+// me a little nervous to try it again.
+
+// @@@ Compiler extensions
+
+// @@@ Function bodies
+
+// @@@ Statements
+
+// @@@ Expressions
+
+fn sliceElem(typ types2.Type) types2.Type {
+	return types2.coreType(typ).(*types2.Slice).elem()
+}
+
+struct PosVar {
+	pos  syntax.Pos
+	var_ *types2.Var
+
+	pub fn string() string {
+		return self.pos.string() + ":" + self.var_.string()
+	}
+}
+
+// isUntyped reports whether typ is an untyped type.
+fn isUntyped(typ types2.Type) bool {
+	// Note: types2.Unalias is unnecessary here, since untyped types can't be aliased.
+	basic, ok := typ.(*types2.Basic)
+	return ok && basic.info()&types2.isUntyped != 0
+}
+
+// isTuple reports whether typ is a tuple type.
+fn isTuple(typ types2.Type) bool {
+	// Note: types2.Unalias is unnecessary here, since tuple types can't be aliased.
+	_, ok := typ.(*types2.Tuple)
+	return ok
+}
+
+// isInterface reports whether typ is known to be an interface type.
+// If typ is a type parameter, then isInterface reports an internal
+// compiler error instead.
+fn isInterface(typ types2.Type) bool {
+	if _, ok := types2.unalias(typ).(*types2.TypeParam); ok {
+		// typ is a type parameter and may be instantiated as either a
+		// concrete or interface type, so the writer can't depend on
+		// knowing this.
+		base.fatalf("%v is a type parameter", typ)
+	}
+
+	_, ok := typ.underlying().(*types2.Interface)
+	return ok
+}
+
+// isConcreteMethod reports whether typ is a concrete method. That is,
+// it's a method with a receiver that isn't an interface type.
+fn isConcreteMethod(typ types2.Type) bool {
+	sig, ok := typ.(*types2.Signature)
+	return ok && sig.recv() != nil && !isInterface(sig.recv().object.Type())
+}
+
+// TODO(mark): Use isGenericMethod. It is included now to help justify
+// the existence of isConcreteMethod.
+
+// isGenericMethod reports whether typ is a generic method. That is,
+// it's a method with type parameters apart from those which may or
+// may not appear on the receiver type.
+//
+// Note that generic methods are always concrete methods.
+fn isGenericMethod(typ types2.Type) bool {
+	sig, ok := typ.(*types2.Signature)
+	return ok && sig.recv() != nil && sig.typeParams().len() > 0
+}
+
+// isLazyMethod reports whether the method obj is encoded and instantiated
+// like a generic method: separately from its type's method set, and only
+// where it is called. That holds for generic methods and for the Gloss
+// prelude's statically called methods (see types2.IsGlossStaticMethod).
+fn isLazyMethod(obj types2.Object) bool {
+	f, ok := obj.(*types2.Func)
+	return ok && (isGenericMethod(f.object.Type()) || types2.isGlossStaticMethod(f.origin()))
+}
+
+// @@@ Package initialization
+
+// Caution: This code is still clumsy, because toolstash -cmp is
+// particularly sensitive to it.
+
+struct TypeDeclGen {
+	pub typeDecl *syntax.TypeDecl
+	gen int
+
+	// Implicit type parameters in scope at this type declaration.
+	implicits []*types2.TypeParam
+
+	pub fn string() string { return self.typeDecl.string() }
+
+	pub fn pos() syntax.Pos { return self.typeDecl.decl.node.pos() }
+
+	pub fn setPos(a0 syntax.Pos) { self.typeDecl.decl.node.setPos(a0) }
+}
+
+struct FileImports {
+	importedEmbed, importedUnsafe bool
+}
+
+// declCollector is a visitor type that collects compiler-needed
+// information about declarations that types2 doesn't track.
+//
+// Notably, it maps declared types and functions back to their
+// declaration statement, keeps track of implicit type parameters, and
+// assigns unique type "generation" numbers to local defined types.
+struct DeclCollector {
+	pw         *PkgWriter
+	typegen    *int
+	file       *FileImports
+	withinFunc bool
+	implicits  []*types2.TypeParam
+
+	mut fn withTParams(obj types2.Object) *DeclCollector {
+		tparams := slices.concat(objRecvTypeParams(obj), objTypeParams(obj))
+		if len(tparams) == 0 {
+			return self
+		}
+
+		copy := *self
+		copy.implicits = copy.implicits[:len(copy.implicits):len(copy.implicits)]
+		for _, tparam := range tparams {
+			copy.implicits = append(copy.implicits, tparam)
+		}
+		return &copy
+	}
+
+	pub mut fn visit(n syntax.Node) syntax.Visitor {
+		pw := self.pw
+
+		switch typeof(n) {
+		case *syntax.File:
+			pw.checkPragmas(n.pragma, ir.goBuildPragma, false)
+
+		case *syntax.ImportDecl:
+			pw.checkPragmas(n.pragma, 0, false)
+
+			switch pw.info.pkgNameOf(n).imported().path() {
+			case "embed":
+				self.file.importedEmbed = true
+			case "unsafe":
+				self.file.importedUnsafe = true
+			}
+
+		case *syntax.ConstDecl:
+			pw.checkPragmas(n.pragma, 0, false)
+
+		case *syntax.OverloadDecl:
+			pw.checkPragmas(n.pragma, 0, false)
+			return nil
+
+		case *syntax.FuncDecl:
+			pw.checkPragmas(n.pragma, funcPragmas, false)
+
+			obj := pw.info.defs[n.name].(*types2.Func)
+			pw.funDecls[obj] = n
+
+			return self.withTParams(obj)
+
+		case *syntax.TypeDecl:
+			obj := pw.info.defs[n.name].(*types2.TypeName)
+			d := TypeDeclGen(typeDecl: n, implicits: self.implicits)
+
+			if n.alias {
+				pw.checkPragmas(n.pragma, 0, false)
+			} else {
+				pw.checkPragmas(n.pragma, 0, false)
+
+				// Assign a unique ID to function-scoped defined types.
+				if self.withinFunc {
+					*self.typegen = *self.typegen + 1
+					d.gen = *self.typegen
+				}
+			}
+
+			pw.typDecls[obj] = d
+
+			// TODO(mdempsky): Omit? Not strictly necessary; only matters for
+			// type declarations within function literals within parameterized
+			// type declarations, but types2 the function literals will be
+			// constant folded away.
+			return self.withTParams(obj)
+
+		case *syntax.VarDecl:
+			pw.checkPragmas(n.pragma, 0, true)
+
+			if p, ok := n.pragma.(*Pragmas); ok && len(p.embeds) > 0 {
+				if err := checkEmbed(n, self.file.importedEmbed, self.withinFunc); err != nil {
+					pw.errorf(p.embeds[0].pos, "%s", err)
+				}
+			}
+
+		case *syntax.BlockStmt:
+			if !self.withinFunc {
+				copy := *self
+				copy.withinFunc = true
+				return &copy
+			}
+		}
+
+		return self
+	}
+}
+
+// @@@ Helpers
+
+// isDefinedType reports whether obj is a defined type.
+fn isDefinedType(obj types2.Object) bool {
+	if obj, ok := obj.(*types2.TypeName); ok {
+		return !obj.isAlias()
+	}
+	return false
+}
+
+// isGlobal reports whether obj was declared at package scope.
+//
+// Caveat: blank objects are not declared.
+fn isGlobal(obj types2.Object) bool {
+	return obj.parent() == obj.pkg().scope()
+}
+
+// lookupObj returns the object that expr refers to, if any. If expr
+// is an explicit instantiation of a generic object, then the instance
+// object is returned as well.
+fn lookupObj(p *PkgWriter, expr syntax.Expr) (obj types2.Object, inst types2.Instance) {
+	expr_ := expr
+	if index, ok := expr_.(*syntax.IndexExpr); ok {
+		args := syntax.unpackListExpr(index.index)
+		if len(args) == 1 {
+			tv := p.typeAndValue(args[0])
+			if tv.exprFlags.isValue() {
+				return // normal index expression
+			}
+		}
+
+		expr_ = index.x
+	}
+
+	// Strip package qualifier, if present.
+	if sel, ok := expr_.(*syntax.SelectorExpr); ok {
+		if !isPkgQual(p.info, sel) {
+			return // normal selector expression
+		}
+		expr_ = sel.sel
+	}
+
+	if name, ok := expr_.(*syntax.Name); ok {
+		obj = p.info.uses[name]
+		inst = p.info.instances[name]
+	}
+	return
+}
+
+// isPkgQual reports whether the given selector expression is a
+// package-qualified identifier.
+fn isPkgQual(info *types2.Info, sel *syntax.SelectorExpr) bool {
+	if name, ok := sel.x.(*syntax.Name); ok {
+		_, isPkgName := info.uses[name].(*types2.PkgName)
+		return isPkgName
+	}
+	return false
+}
+
+// isNil reports whether expr is a (possibly parenthesized) reference
+// to the predeclared nil value.
+fn isNil(p *PkgWriter, expr syntax.Expr) bool {
+	tv := p.typeAndValue(expr)
+	return tv.exprFlags.isNil()
+}
+
+// recvBase returns the base type for the given receiver parameter.
+fn recvBase(recv *types2.Var) *types2.Named {
+	typ := types2.unalias(recv.object.Type())
+	if ptr, ok := typ.(*types2.Pointer); ok {
+		typ = types2.unalias(ptr.elem())
+	}
+	return typ.(*types2.Named)
+}
+
+// namesAsExpr returns a list of names as a syntax.Expr.
+fn namesAsExpr(names []*syntax.Name) syntax.Expr {
+	if len(names) == 1 {
+		return names[0]
+	}
+
+	exprs := make([]syntax.Expr, len(names))
+	for i, name := range names {
+		exprs[i] = name
+	}
+	return &syntax.ListExpr(elemList: exprs)
+}
+
+// fieldIndex returns the index of the struct field named by key.
+fn fieldIndex(info *types2.Info, str *types2.Struct, key *syntax.Name) int {
+	field := info.uses[key].(*types2.Var)
+
+	for i := 0; i < str.numFields(); i++ {
+		if str.field(i) == field {
+			return i
+		}
+	}
+
+	panic(fmt.sprintf("%s: %v is not a field of %v", key.expr.node.pos(), field, str))
+}
+
+// objRecvTypeParams returns the receiver type parameters on the given object.
+fn objRecvTypeParams(obj types2.Object) []*types2.TypeParam {
+	if f, ok := obj.(*types2.Func); ok {
+		return asTypeParamSlice(f.signature().recvTypeParams())
+	}
+	return nil
+}
+
+// objTypeParams returns the type parameters on the given object.
+fn objTypeParams(obj types2.Object) []*types2.TypeParam {
+	switch t := obj; typeof(t) {
+	case *types2.Func:
+		return asTypeParamSlice(t.signature().typeParams())
+	case *types2.TypeName:
+		switch t := obj.Type(); typeof(t) {
+		case *types2.Named:
+			return asTypeParamSlice(t.typeParams())
+		case *types2.Alias:
+			return asTypeParamSlice(t.typeParams())
+		}
+	}
+	return nil
+}
+
+// asTypeParamSlice unpacks a types2.TypeParamList to a []types2.TypeParam
+fn asTypeParamSlice(l *types2.TypeParamList) []*types2.TypeParam {
+	if l.len() == 0 {
+		return nil
+	}
+	s := make([]*types2.TypeParam, l.len())
+	for i := range l.len() {
+		s[i] = l.at(i)
+	}
+	return s
+}
+
+// splitNamed decomposes a use of a defined type into its original
+// type definition and the type arguments used to instantiate it.
+fn splitNamed(typ *types2.Named) (*types2.TypeName, []types2.Type) {
+	base.assertf(typ.typeParams().len() == typ.typeArgs().len(), "use of uninstantiated type: %v", typ)
+
+	orig := typ.origin()
+	base.assertf(orig.typeArgs() == nil, "origin %v of %v has type arguments", orig, typ)
+	base.assertf(typ.obj() == orig.obj(), "%v has object %v, but %v has object %v", typ, typ.obj(), orig, orig.obj())
+
+	return typ.obj(), asTypeSlice(typ.typeArgs())
+}
+
+// splitAlias is like splitNamed, but for an alias type.
+fn splitAlias(typ *types2.Alias) (*types2.TypeName, []types2.Type) {
+	orig := typ.origin()
+	base.assertf(typ.obj() == orig.obj(), "alias type %v has object %v, but %v has object %v", typ, typ.obj(), orig, orig.obj())
+
+	return typ.obj(), asTypeSlice(typ.typeArgs())
+}
+
+// asTypeSlice unpacks a types2.TypeList to a []types2.Type
+fn asTypeSlice(l *types2.TypeList) []types2.Type {
+	if l.len() == 0 {
+		return nil
+	}
+	s := make([]types2.Type, l.len())
+	for i := range l.len() {
+		s[i] = l.at(i)
+	}
+	return s
+}
+
+fn asPragmaFlag(p syntax.Pragma) ir.PragmaFlag {
+	if p == nil {
+		return 0
+	}
+	return p.(*Pragmas).flag
+}
+
+fn asWasmImport(p syntax.Pragma) *WasmImport {
+	if p == nil {
+		return nil
+	}
+	return p.(*Pragmas).wasmImport
+}
+
+fn asWasmExport(p syntax.Pragma) *WasmExport {
+	if p == nil {
+		return nil
+	}
+	return p.(*Pragmas).wasmExport
+}
+
+// isPtrTo reports whether from is the type *to.
+fn isPtrTo(from, to types2.Type) bool {
+	ptr, ok := types2.unalias(from).(*types2.Pointer)
+	return ok && types2.identical(ptr.elem(), to)
+}
+
+// hasFallthrough reports whether stmts ends in a fallthrough
+// statement.
+fn hasFallthrough(stmts []syntax.Stmt) bool {
+	// From spec: the last non-empty statement may be a (possibly labeled) "fallthrough" statement
+	// Stripping (possible nested) labeled statement if any.
+	stmt := lastNonEmptyStmt(stmts)
+	for {
+		ls, ok := stmt.(*syntax.LabeledStmt)
+		if !ok {
+			break
+		}
+		stmt = ls.stmt
+	}
+	last, ok := stmt.(*syntax.BranchStmt)
+	return ok && last.tok == syntax.Fallthrough
+}
+
+// lastNonEmptyStmt returns the last non-empty statement in list, if
+// any.
+fn lastNonEmptyStmt(stmts []syntax.Stmt) syntax.Stmt {
+	for i := len(stmts) - 1; i >= 0; i-- {
+		stmt := stmts[i]
+		if _, ok := stmt.(*syntax.EmptyStmt); !ok {
+			return stmt
+		}
+	}
+	return nil
+}
+
+// unionMemberIndex returns the index of the member of the union u whose
+// field is f, or -1.
+fn unionMemberIndex(u *types2.Struct, f *types2.Var) int {
+	for i := 1; i < u.numFields(); i++ {
+		g := u.field(i)
+		if g.object.name() == "Nil" && f.object.name() == "Nil" || g.object.name() != "Nil" && f.object.name() != "Nil" && types2.identical(g.object.Type(), f.object.Type()) {
+			return i - 1
+		}
+	}
+	return -1
+}
+

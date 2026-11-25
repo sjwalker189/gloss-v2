@@ -1,0 +1,2231 @@
+// Copyright 2016 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package arm64
+
+import (
+	"math"
+
+	"cmd/glossc/goport/base"
+	"cmd/glossc/goport/ir"
+	"cmd/glossc/goport/logopt"
+	"cmd/glossc/goport/objw"
+	"cmd/glossc/goport/ssa"
+	"cmd/glossc/goport/ssagen"
+	"cmd/glossc/goport/types"
+	"cmd/glossc/goport/internal/obj"
+	"cmd/glossc/goport/internal/obj/arm64"
+	"internal/abi"
+)
+
+// loadByType returns the load instruction of the given type.
+fn loadByType(t *types.Type) obj.As {
+	if t.isSIMD() {
+		if t.size() == 16 {
+			return arm64.afmovq // Use FMOVQ (LDR Q) for 128-bit SIMD loads
+		}
+	} else if t.isFloat() {
+		switch t.size() {
+		case 4:
+			return arm64.afmovs
+		case 8:
+			return arm64.afmovd
+		}
+	} else {
+		switch t.size() {
+		case 1:
+			if t.isSigned() {
+				return arm64.amovb
+			} else {
+				return arm64.amovbu
+			}
+		case 2:
+			if t.isSigned() {
+				return arm64.amovh
+			} else {
+				return arm64.amovhu
+			}
+		case 4:
+			if t.isSigned() {
+				return arm64.amovw
+			} else {
+				return arm64.amovwu
+			}
+		case 8:
+			return arm64.amovd
+		}
+	}
+	panic("bad load type")
+}
+
+// storeByType returns the store instruction of the given type.
+fn storeByType(t *types.Type) obj.As {
+	if t.isSIMD() {
+		if t.size() == 16 {
+			return arm64.afmovq // Use FMOVQ (STR Q) for 128-bit SIMD stores
+		}
+	} else if t.isFloat() {
+		switch t.size() {
+		case 4:
+			return arm64.afmovs
+		case 8:
+			return arm64.afmovd
+		}
+	} else {
+		switch t.size() {
+		case 1:
+			return arm64.amovb
+		case 2:
+			return arm64.amovh
+		case 4:
+			return arm64.amovw
+		case 8:
+			return arm64.amovd
+		}
+	}
+	panic("bad store type")
+}
+
+// loadByType2 returns an opcode that can load consecutive memory locations into 2 registers with type t.
+// returns obj.AXXX if no such opcode exists.
+fn loadByType2(t *types.Type) obj.As {
+	if t.isFloat() {
+		switch t.size() {
+		case 4:
+			return arm64.afldps
+		case 8:
+			return arm64.afldpd
+		}
+	} else {
+		switch t.size() {
+		case 4:
+			return arm64.aldpw
+		case 8:
+			return arm64.aldp
+		}
+	}
+	return obj.axxx
+}
+
+// storeByType2 returns an opcode that can store registers with type t into 2 consecutive memory locations.
+// returns obj.AXXX if no such opcode exists.
+fn storeByType2(t *types.Type) obj.As {
+	if t.isFloat() {
+		switch t.size() {
+		case 4:
+			return arm64.afstps
+		case 8:
+			return arm64.afstpd
+		}
+	} else {
+		switch t.size() {
+		case 4:
+			return arm64.astpw
+		case 8:
+			return arm64.astp
+		}
+	}
+	return obj.axxx
+}
+
+// makeshift encodes a register shifted by a constant, used as an Offset in Prog.
+fn makeshift(v *ssa.Value, reg i16, typ i64, s i64) i64 {
+	if s < 0 || s >= 64 {
+		v.fatalf("shift out of range: %d", s)
+	}
+	return i64(reg&31)<<16 | typ | (s&63)<<10
+}
+
+// genshift generates a Prog for r = r0 op (r1 shifted by n).
+fn genshift(s *ssagen.State, v *ssa.Value, as obj.As, r0, r1, r i16, typ i64, n i64) *obj.Prog {
+	p := s.prog(as)
+	p.from.Type = obj.type_SHIFT
+	p.from.offset = makeshift(v, r1, typ, n)
+	p.reg = r0
+	if r != 0 {
+		p.to.Type = obj.type_REG
+		p.to.reg = r
+	}
+	return p
+}
+
+// generate the memory operand for the indexed load/store instructions.
+// base and idx are registers.
+fn genIndexedOperand(op ssa.Op, base, idx i16) obj.Addr {
+	// Reg: base register, Index: (shifted) index register
+	mop := obj.Addr(Type: obj.type_MEM, reg: base)
+	switch op {
+	case ssa.opARM64MOVDloadidx8, ssa.opARM64MOVDstoreidx8,
+		ssa.opARM64FMOVDloadidx8, ssa.opARM64FMOVDstoreidx8:
+		mop.index = arm64.reg_LSL | 3<<5 | idx&31
+	case ssa.opARM64MOVWloadidx4, ssa.opARM64MOVWUloadidx4, ssa.opARM64MOVWstoreidx4,
+		ssa.opARM64FMOVSloadidx4, ssa.opARM64FMOVSstoreidx4:
+		mop.index = arm64.reg_LSL | 2<<5 | idx&31
+	case ssa.opARM64MOVHloadidx2, ssa.opARM64MOVHUloadidx2, ssa.opARM64MOVHstoreidx2:
+		mop.index = arm64.reg_LSL | 1<<5 | idx&31
+	default: // not shifted
+		mop.index = idx
+	}
+	return mop
+}
+
+// simdRegArng encodes ssa value's register with specified simd arrangement
+fn simdRegArng(reg i16, arng i16) i16 {
+	reg_ := reg
+	if reg_ < arm64.reg_F0 || arm64.reg_F31 < reg_ {
+		base.fatalf("expected fp register: r%d", reg_)
+	}
+	var err error
+	if reg_, err = arm64.registerArrangement(reg_, arng, false); err != nil {
+		base.fatalf("bad simd register arrangement: %v", err)
+	}
+	return reg_
+}
+
+// simdRegElem encodes ssa value's reference to a vector register element
+fn simdRegElem(reg i16, arng i16, idx i16) (res obj.Addr) {
+	if reg < arm64.reg_F0 || arm64.reg_F31 < reg {
+		base.fatalf("expected fp register: r%d", reg)
+	}
+	elem, err := arm64.registerArrangement(reg, arng, true /*indexing*/)
+	if err != nil {
+		base.fatalf("bad simd register indexing arrangement: %v", err)
+	}
+	res.Type = obj.type_REG
+	res.class = arm64.c_ELEM
+	res.index = idx
+	res.reg = elem
+	return
+}
+
+// allLanes converts an element arrangement to its 128-bit vector arrangement.
+// e.g., ARNG_B -> ARNG_16B, ARNG_S -> ARNG_4S
+fn allLanes(arng i16) i16 {
+	switch arng {
+	case arm64.arng_B:
+		return arm64.arng_16B
+	case arm64.arng_H:
+		return arm64.arng_8H
+	case arm64.arng_S:
+		return arm64.arng_4S
+	case arm64.arng_D:
+		return arm64.arng_2D
+	default:
+		base.fatalf("unsupported element arrangement: %d", arng)
+		return 0
+	}
+}
+
+// arngNarrow converts arng to its narrow (halved element width and vector width) arrangement.
+fn arngNarrow(arng i16) i16 {
+	switch arng {
+	case arm64.arng_8H:
+		return arm64.arng_8B
+	case arm64.arng_4S:
+		return arm64.arng_4H
+	case arm64.arng_2D:
+		return arm64.arng_2S
+	default:
+		base.fatalf("unsupported narrow input arrangement: %d", arng)
+		return 0
+	}
+}
+
+// arngLong converts a half-lane arrangement to its long (doubled element width and vector width) arrangement.
+fn arngLong(arng i16) i16 {
+	switch arng {
+	case arm64.arng_8B:
+		return arm64.arng_8H
+	case arm64.arng_4H:
+		return arm64.arng_4S
+	case arm64.arng_2S:
+		return arm64.arng_2D
+	case arm64.arng_1D:
+		return arm64.arng_1Q
+	default:
+		base.fatalf("unsupported long input arrangement: %d", arng)
+		return 0
+	}
+}
+
+// arngHalfLanes converts a full-width arrangement to its half-lane (64-bit) arrangement.
+// Same element width, half the lanes. Used for long base variant sources.
+fn arngHalfLanes(arng i16) i16 {
+	switch arng {
+	case arm64.arng_16B:
+		return arm64.arng_8B
+	case arm64.arng_8H:
+		return arm64.arng_4H
+	case arm64.arng_4S:
+		return arm64.arng_2S
+	case arm64.arng_2D:
+		return arm64.arng_1D
+	default:
+		base.fatalf("unsupported halfLanes input arrangement: %d", arng)
+		return 0
+	}
+}
+
+// arngTwiceLanes converts a half-lane (64-bit) arrangement to its full-width arrangement.
+// Same element width, double the lanes. Inverse of arngHalfLanes.
+fn arngTwiceLanes(arng i16) i16 {
+	switch arng {
+	case arm64.arng_8B:
+		return arm64.arng_16B
+	case arm64.arng_4H:
+		return arm64.arng_8H
+	case arm64.arng_2S:
+		return arm64.arng_4S
+	default:
+		base.fatalf("unsupported twiceLanes input arrangement: %d", arng)
+		return 0
+	}
+}
+
+// simdV01Imm generates a VMOVI-like instruction, e.g. VMOVI $0, V0.B16
+fn simdV01Imm(s *ssagen.State, v *ssa.Value, arrangement i16) *obj.Prog {
+	p := s.prog(v.op.asm())
+	p.from.Type = obj.type_CONST
+	p.from.offset = i64(v.auxUInt8())
+	p.to.Type = obj.type_REG
+	p.to.reg = simdRegArng(v.reg(), arrangement)
+	return p
+}
+
+// simdV11Asm generates element-wise unary vector operations with explicit asm, e.g. VMOV V1.B16, V0.B16
+fn simdV11Asm(s *ssagen.State, asm obj.As, src, dst i16, arrangement i16) *obj.Prog {
+	p := s.prog(asm)
+	p.from.Type = obj.type_REG
+	p.from.reg = simdRegArng(src, arrangement)
+	p.to.Type = obj.type_REG
+	p.to.reg = simdRegArng(dst, arrangement)
+	return p
+}
+
+// simdV11 generates element-wise unary vector operations, e.g. VCNT V1.B8, V0.B8
+fn simdV11(s *ssagen.State, v *ssa.Value, arrangement i16) *obj.Prog {
+	return simdV11Asm(s, v.op.asm(), v.args[0].reg(), v.reg(), arrangement)
+}
+
+// simdV11Imm generates a unary vector operation with immediate constant,
+// e.g. VUSHR $3, V1.B16, V0.B16
+fn simdV11Imm(s *ssagen.State, v *ssa.Value, arrangement i16) *obj.Prog {
+	p := s.prog(v.op.asm())
+	p.from.Type = obj.type_CONST
+	p.from.offset = i64(v.auxUInt8())
+	p.reg = simdRegArng(v.args[0].reg(), arrangement)
+	p.to.Type = obj.type_REG
+	p.to.reg = simdRegArng(v.reg(), arrangement)
+	return p
+}
+
+// simdV11ImmIn1 generates a broadcast1ToN instruction,
+// e.g. VDUP V1.S[0], V0.S4 (duplicate element 0 to all lanes)
+// The arrangement parameter specifies the element arrangement (e.g., ARNG_S, ARNG_D)
+fn simdV11ImmIn1(s *ssagen.State, v *ssa.Value, arrangement i16) *obj.Prog {
+	p := s.prog(v.op.asm())
+	p.from = simdRegElem(v.args[0].reg(), arrangement, i16(v.auxUInt8()))
+	p.to.Type = obj.type_REG
+	p.to.reg = simdRegArng(v.reg(), allLanes(arrangement))
+	return p
+}
+
+// simdV11Scalar generates vector-to-scalar reduction operations, e.g. VUADDLV V1.B8, V0
+fn simdV11Scalar(s *ssagen.State, v *ssa.Value, arrangement i16) *obj.Prog {
+	p := s.prog(v.op.asm())
+	p.from.Type = obj.type_REG
+	p.from.reg = simdRegArng(v.args[0].reg(), arrangement)
+	p.to.Type = obj.type_REG
+	p.to.reg = v.reg() - arm64.reg_F0 + arm64.reg_V0
+	return p
+}
+
+// simdV11ScalarImmIn1 generates a SIMD instruction with indexed input and
+// scalar-in-vector-register output, e.g. VDUP V1.S[1], V0
+// The arrangement parameter specifies the source arrangement (e.g., S, D)
+fn simdV11ScalarImmIn1(s *ssagen.State, v *ssa.Value, arrangement i16) *obj.Prog {
+	p := s.prog(v.op.asm())
+	p.from = simdRegElem(v.args[0].reg(), arrangement, i16(v.auxUInt8()))
+	p.to.Type = obj.type_REG
+	p.to.reg = v.reg() - arm64.reg_F0 + arm64.reg_V0
+	p.to.class = arm64.c_VREG
+	return p
+}
+
+// simdV21 generates element-wise binary vector operations, e.g. VFADD V1.S4, V2.S4, V0.S4
+fn simdV21(s *ssagen.State, v *ssa.Value, arrangement i16) *obj.Prog {
+	p := s.prog(v.op.asm())
+	p.from.Type = obj.type_REG
+	p.from.reg = simdRegArng(v.args[1].reg(), arrangement)
+	p.reg = simdRegArng(v.args[0].reg(), arrangement)
+	p.to.Type = obj.type_REG
+	p.to.reg = simdRegArng(v.reg(), arrangement)
+	return p
+}
+
+// simdV21Imm generates a binary instruction with immediate, e.g. EXT $imm, Vm.16B, Vn.16B, Vd.16B
+fn simdV21Imm(s *ssagen.State, v *ssa.Value, arrangement i16) *obj.Prog {
+	p := s.prog(v.op.asm())
+	p.from.Type = obj.type_CONST
+	p.from.offset = i64(v.auxUInt8())
+	p.reg = simdRegArng(v.args[0].reg(), arrangement)
+	p.to.Type = obj.type_REG
+	p.to.reg = simdRegArng(v.reg(), arrangement)
+	p.addRestSource(obj.Addr(Type: obj.type_REG, reg: simdRegArng(v.args[1].reg(), arrangement)))
+	return p
+}
+
+// simdV31ResultInArg0 generates a destructive 3-register instruction,
+// e.g. VBIT Vm.16B, Vn.16B, Vd.16B.
+fn simdV31ResultInArg0(s *ssagen.State, v *ssa.Value, arrangement i16) *obj.Prog {
+	p := s.prog(v.op.asm())
+	p.from.Type = obj.type_REG
+	p.from.reg = simdRegArng(v.args[2].reg(), arrangement)
+	p.reg = simdRegArng(v.args[1].reg(), arrangement)
+	p.to.Type = obj.type_REG
+	p.to.reg = simdRegArng(v.reg(), arrangement)
+	return p
+}
+
+// simdV21List generates a binary instruction with register list, e.g. TBL Vm.Ta, {Vn.B16}, Vd.Ta.
+fn simdV21List(s *ssagen.State, v *ssa.Value, arrangement i16) *obj.Prog {
+	if v.op.asm() != arm64.avtbl { // TODO: support other instructions as needed.
+		panic("simdV21List: expected VTBL")
+	}
+	p := s.prog(v.op.asm())
+	p.from.Type = obj.type_REG
+	p.from.reg = simdRegArng(v.args[1].reg(), arrangement)
+	// TBL requires B16 table arrangement.
+	// Also, multi-element register lists are not supported by regalloc.
+	const listB16 = i64(1 << 30)
+	regList, _ := arm64.registerListOffset(int(v.args[0].reg()&31), 1, listB16, 0)
+	p.addRestSource(obj.Addr(Type: obj.type_REGLIST, offset: regList))
+	p.to.Type = obj.type_REG
+	p.to.reg = simdRegArng(v.reg(), arrangement)
+	return p
+}
+
+// simdV31ResultInArg0List generates a destructive 3-register instruction
+// with register list, e.g. TBX Vm.Ta, {Vn.B16}, Vd.Ta.
+fn simdV31ResultInArg0List(s *ssagen.State, v *ssa.Value, arrangement i16) *obj.Prog {
+	if v.op.asm() != arm64.avtbx { // TODO: support other instructions as needed.
+		panic("simdV31ResultInArg0List: expected VTBX")
+	}
+	p := s.prog(v.op.asm())
+	p.from.Type = obj.type_REG
+	p.from.reg = simdRegArng(v.args[2].reg(), arrangement)
+	// TBX requires B16 table arrangement.
+	// Also, multi-element register lists are not supported by regalloc.
+	const listB16 = i64(1 << 30)
+	regList, _ := arm64.registerListOffset(int(v.args[1].reg()&31), 1, listB16, 0)
+	p.addRestSource(obj.Addr(Type: obj.type_REGLIST, offset: regList))
+	p.to.Type = obj.type_REG
+	p.to.reg = simdRegArng(v.reg(), arrangement)
+	return p
+}
+
+// simdVfpvResultInArg0ImmOutIn1 generates vector floating-point SetElem,
+// e.g. VMOV V2.S[0], V1.S[3] (INS element instruction)
+// The arrangement parameter specifies the vector element arrangement (e.g., S, D)
+fn simdVfpvResultInArg0ImmOutIn1(s *ssagen.State, v *ssa.Value, arrangement i16) *obj.Prog {
+	p := s.prog(v.op.asm())
+	p.to = simdRegElem(v.reg(), arrangement, i16(v.auxUInt8()))
+	p.from = simdRegElem(v.args[1].reg(), arrangement, 0)
+	return p
+}
+
+// simdVgpImmIn1 generates vector GetElem instruction VMOV V1.S[2], R0
+// The arrangement parameter specifies the vector element arrangement (e.g., S, D)
+fn simdVgpImmIn1(s *ssagen.State, v *ssa.Value, arrangement i16) *obj.Prog {
+	p := s.prog(v.op.asm())
+	p.from = simdRegElem(v.args[0].reg(), arrangement, i16(v.auxUInt8()))
+	p.to.reg = v.reg()
+	p.to.Type = obj.type_REG
+	return p
+}
+
+// simdVgpvResultInArg0ImmOutIn0 generates vector SetElem, e.g. VMOV R0, V1.S[2] (INS general instruction)
+// The arrangement parameter specifies the vector element arrangement (e.g., S, D)
+fn simdVgpvResultInArg0ImmOutIn0(s *ssagen.State, v *ssa.Value, arrangement i16) *obj.Prog {
+	p := s.prog(v.op.asm())
+	p.to = simdRegElem(v.reg(), arrangement, i16(v.auxUInt8()))
+	p.from.reg = v.args[1].reg()
+	p.from.Type = obj.type_REG
+	return p
+}
+
+// Narrow and long lowering helpers
+
+// simdV11Narrow generates a pure narrowing instruction, e.g. XTN Vn.8H, Vd.8B
+fn simdV11Narrow(s *ssagen.State, v *ssa.Value, arrangement i16) *obj.Prog {
+	p := s.prog(v.op.asm())
+	p.from.Type = obj.type_REG
+	p.from.reg = simdRegArng(v.args[0].reg(), arrangement)
+	p.to.Type = obj.type_REG
+	p.to.reg = simdRegArng(v.reg(), arngNarrow(arrangement))
+	return p
+}
+
+// simdV21Narrow2 generates a a destructive (updating upper half only) narrow "2" instruction,
+// e.g. XTN2 V1.4S, V0.8H. The arrangement parameter specifies the source arrangement.
+fn simdV21Narrow2(s *ssagen.State, v *ssa.Value, arrangement i16) *obj.Prog {
+	p := s.prog(v.op.asm())
+	p.from.Type = obj.type_REG
+	p.from.reg = simdRegArng(v.args[1].reg(), arrangement)
+	p.to.Type = obj.type_REG
+	p.to.reg = simdRegArng(v.reg(), arngTwiceLanes(arngNarrow(arrangement)))
+	return p
+}
+
+// simdV11ImmNarrow generates a pure narrowing instruction with immediate, e.g. SHRN $imm, V1.4S, V0.8B
+// The arrangement parameter specifies the source arrangement.
+fn simdV11ImmNarrow(s *ssagen.State, v *ssa.Value, arrangement i16) *obj.Prog {
+	p := s.prog(v.op.asm())
+	p.from.Type = obj.type_CONST
+	p.from.offset = i64(v.auxUInt8())
+	p.reg = simdRegArng(v.args[0].reg(), arrangement)
+	p.to.Type = obj.type_REG
+	p.to.reg = simdRegArng(v.reg(), arngNarrow(arrangement))
+	return p
+}
+
+// simdV21ImmNarrow2 generates a destructive (updating upper half only) narrow "2" instruction
+// with immediate, e.g. SHRN2 $imm, V1.4S, V0.16B. The arrangement parameter specifies the source arrangement.
+fn simdV21ImmNarrow2(s *ssagen.State, v *ssa.Value, arrangement i16) *obj.Prog {
+	p := s.prog(v.op.asm())
+	p.from.Type = obj.type_CONST
+	p.from.offset = i64(v.auxUInt8())
+	p.reg = simdRegArng(v.args[1].reg(), arrangement)
+	p.to.Type = obj.type_REG
+	p.to.reg = simdRegArng(v.reg(), arngTwiceLanes(arngNarrow(arrangement)))
+	return p
+}
+
+// simdV11Long generates a unary long instruction, e.g. SXTL V1.4H, V0.8H
+// The instruction reads the lower half of the source, the destination has 2x element size.
+fn simdV11Long(s *ssagen.State, v *ssa.Value, arrangement i16) *obj.Prog {
+	src := arngHalfLanes(arrangement)
+	p := s.prog(v.op.asm())
+	p.from.Type = obj.type_REG
+	p.from.reg = simdRegArng(v.args[0].reg(), src)
+	p.to.Type = obj.type_REG
+	p.to.reg = simdRegArng(v.reg(), arngLong(src))
+	return p
+}
+
+// simdV11Long2 generates a unary long "2" instruction, e.g. SXTL2 V1.4S, V0.2D
+// The instruction reads the upper half of the source, the destination has 2x element size.
+fn simdV11Long2(s *ssagen.State, v *ssa.Value, arrangement i16) *obj.Prog {
+	p := s.prog(v.op.asm())
+	p.from.Type = obj.type_REG
+	p.from.reg = simdRegArng(v.args[0].reg(), arrangement)
+	p.to.Type = obj.type_REG
+	p.to.reg = simdRegArng(v.reg(), arngLong(arngHalfLanes(arrangement)))
+	return p
+}
+
+// simdV11ImmLong generates a long instruction with immediate, e.g. USHLL $imm, V1.4H, V0.8H
+// The instruction reads the lower half of the source, the destination has 2x element size.
+fn simdV11ImmLong(s *ssagen.State, v *ssa.Value, arrangement i16) *obj.Prog {
+	src := arngHalfLanes(arrangement)
+	p := s.prog(v.op.asm())
+	p.from.Type = obj.type_CONST
+	p.from.offset = i64(v.auxUInt8())
+	p.reg = simdRegArng(v.args[0].reg(), src)
+	p.to.Type = obj.type_REG
+	p.to.reg = simdRegArng(v.reg(), arngLong(src))
+	return p
+}
+
+// simdV11ImmLong2 generates a long "2" instruction with immediate, e.g. USHLL2 $imm, V1.4S, V0.2D
+// The instruction reads the upper half of the source, the destination has 2x element size.
+fn simdV11ImmLong2(s *ssagen.State, v *ssa.Value, arrangement i16) *obj.Prog {
+	p := s.prog(v.op.asm())
+	p.from.Type = obj.type_CONST
+	p.from.offset = i64(v.auxUInt8())
+	p.reg = simdRegArng(v.args[0].reg(), arrangement)
+	p.to.Type = obj.type_REG
+	p.to.reg = simdRegArng(v.reg(), arngLong(arngHalfLanes(arrangement)))
+	return p
+}
+
+// simdV21Long generates a binary long instruction, e.g. UMULL V1.4H, V2.4H, V0.8H
+// The instruction reads lower halves of its sources, the destination has 2x element size.
+fn simdV21Long(s *ssagen.State, v *ssa.Value, arrangement i16) *obj.Prog {
+	src := arngHalfLanes(arrangement)
+	p := s.prog(v.op.asm())
+	p.from.Type = obj.type_REG
+	p.from.reg = simdRegArng(v.args[1].reg(), src)
+	p.reg = simdRegArng(v.args[0].reg(), src)
+	p.to.Type = obj.type_REG
+	p.to.reg = simdRegArng(v.reg(), arngLong(src))
+	return p
+}
+
+// simdV21Long2 generates a binary long "2" instruction, e.g. UMULL2 V1.4S, V2.4S, V0.2D
+// The instruction reads upper halves of its sources, the destination has 2x element size.
+fn simdV21Long2(s *ssagen.State, v *ssa.Value, arrangement i16) *obj.Prog {
+	p := s.prog(v.op.asm())
+	p.from.Type = obj.type_REG
+	p.from.reg = simdRegArng(v.args[1].reg(), arrangement)
+	p.reg = simdRegArng(v.args[0].reg(), arrangement)
+	p.to.Type = obj.type_REG
+	p.to.reg = simdRegArng(v.reg(), arngLong(arngHalfLanes(arrangement)))
+	return p
+}
+
+fn ssaGenValue(s *ssagen.State, v *ssa.Value) {
+	switch v.op {
+	case ssa.opCopy, ssa.opARM64MOVDreg:
+		if v.Type.isMemory() {
+			return
+		}
+		x := v.args[0].reg()
+		y := v.reg()
+		if x == y {
+			return
+		}
+		as := arm64.amovd
+		if v.Type.isFloat() {
+			switch v.Type.size() {
+			case 4:
+				as = arm64.afmovs
+			case 8:
+				as = arm64.afmovd
+			default:
+				panic("bad float size")
+			}
+		} else if v.Type.isSIMD() {
+			if v.Type.size() == 16 {
+				simdV11Asm(s, arm64.avmov, x, y, arm64.arng_16B)
+				return
+			} else {
+				panic("bad simd size")
+			}
+		}
+		p := s.prog(as)
+		p.from.Type = obj.type_REG
+		p.from.reg = x
+		p.to.Type = obj.type_REG
+		p.to.reg = y
+	case ssa.opARM64MOVDnop, ssa.opARM64ZERO:
+		// nothing to do
+	case ssa.opARM64VMOVI16B:
+		simdV01Imm(s, v, arm64.arng_16B)
+	case ssa.opLoadReg:
+		if v.Type.isFlags() {
+			v.fatalf("load flags not implemented: %v", v.longString())
+			return
+		}
+		p := s.prog(loadByType(v.Type))
+		ssagen.addrAuto(&p.from, v.args[0])
+		p.to.Type = obj.type_REG
+		p.to.reg = v.reg()
+	case ssa.opStoreReg:
+		if v.Type.isFlags() {
+			v.fatalf("store flags not implemented: %v", v.longString())
+			return
+		}
+		p := s.prog(storeByType(v.Type))
+		p.from.Type = obj.type_REG
+		p.from.reg = v.args[0].reg()
+		ssagen.addrAuto(&p.to, v)
+	case ssa.opArgIntReg, ssa.opArgFloatReg:
+		ssagen.checkArgReg(v)
+		// The assembler needs to wrap the entry safepoint/stack growth code with spill/unspill
+		// The loop only runs once.
+		args := v.block.Func.regArgs
+		if len(args) == 0 {
+			break
+		}
+		v.block.Func.regArgs = nil // prevent from running again
+
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			// Offset by size of the saved LR slot.
+			addr := ssagen.spillSlotAddr(a, arm64.regsp, base.ctxt.arch.arch.fixedFrameSize)
+			// Look for double-register operations if we can.
+			if i < len(args)-1 {
+				b := args[i+1]
+				if a.Type.size() == b.Type.size() &&
+					a.Type.isFloat() == b.Type.isFloat() &&
+					b.offset == a.offset+a.Type.size() {
+					ld := loadByType2(a.Type)
+					st := storeByType2(a.Type)
+					if ld != obj.axxx && st != obj.axxx {
+						s.funcInfo().addSpill(obj.RegSpill(reg: a.reg, reg2: b.reg, addr: addr, unspill: ld, spill: st))
+						i++ // b is done also, skip it.
+						continue
+					}
+				}
+			}
+			// Pass the spill/unspill information along to the assembler.
+			s.funcInfo().addSpill(obj.RegSpill(reg: a.reg, addr: addr, unspill: loadByType(a.Type), spill: storeByType(a.Type)))
+		}
+
+	case ssa.opARM64ADD,
+		ssa.opARM64SUB,
+		ssa.opARM64AND,
+		ssa.opARM64OR,
+		ssa.opARM64XOR,
+		ssa.opARM64BIC,
+		ssa.opARM64EON,
+		ssa.opARM64ORN,
+		ssa.opARM64MUL,
+		ssa.opARM64MULW,
+		ssa.opARM64MNEG,
+		ssa.opARM64MNEGW,
+		ssa.opARM64MULH,
+		ssa.opARM64UMULH,
+		ssa.opARM64MULL,
+		ssa.opARM64UMULL,
+		ssa.opARM64DIV,
+		ssa.opARM64UDIV,
+		ssa.opARM64DIVW,
+		ssa.opARM64UDIVW,
+		ssa.opARM64MOD,
+		ssa.opARM64UMOD,
+		ssa.opARM64MODW,
+		ssa.opARM64UMODW,
+		ssa.opARM64SLL,
+		ssa.opARM64SRL,
+		ssa.opARM64SRA,
+		ssa.opARM64FADDS,
+		ssa.opARM64FADDD,
+		ssa.opARM64FSUBS,
+		ssa.opARM64FSUBD,
+		ssa.opARM64FMULS,
+		ssa.opARM64FMULD,
+		ssa.opARM64FNMULS,
+		ssa.opARM64FNMULD,
+		ssa.opARM64FDIVS,
+		ssa.opARM64FDIVD,
+		ssa.opARM64FMINS,
+		ssa.opARM64FMIND,
+		ssa.opARM64FMAXS,
+		ssa.opARM64FMAXD,
+		ssa.opARM64ROR,
+		ssa.opARM64RORW:
+		r := v.reg()
+		r1 := v.args[0].reg()
+		r2 := v.args[1].reg()
+		p := s.prog(v.op.asm())
+		p.from.Type = obj.type_REG
+		p.from.reg = r2
+		p.reg = r1
+		p.to.Type = obj.type_REG
+		p.to.reg = r
+	case ssa.opARM64FMADDS,
+		ssa.opARM64FMADDD,
+		ssa.opARM64FNMADDS,
+		ssa.opARM64FNMADDD,
+		ssa.opARM64FMSUBS,
+		ssa.opARM64FMSUBD,
+		ssa.opARM64FNMSUBS,
+		ssa.opARM64FNMSUBD,
+		ssa.opARM64MADD,
+		ssa.opARM64MADDW,
+		ssa.opARM64MSUB,
+		ssa.opARM64MSUBW:
+		rt := v.reg()
+		ra := v.args[0].reg()
+		rm := v.args[1].reg()
+		rn := v.args[2].reg()
+		p := s.prog(v.op.asm())
+		p.reg = ra
+		p.from.Type = obj.type_REG
+		p.from.reg = rm
+		p.addRestSourceReg(rn)
+		p.to.Type = obj.type_REG
+		p.to.reg = rt
+	case ssa.opARM64ADDconst,
+		ssa.opARM64SUBconst,
+		ssa.opARM64ANDconst,
+		ssa.opARM64ORconst,
+		ssa.opARM64XORconst,
+		ssa.opARM64SLLconst,
+		ssa.opARM64SRLconst,
+		ssa.opARM64SRAconst,
+		ssa.opARM64RORconst,
+		ssa.opARM64RORWconst:
+		p := s.prog(v.op.asm())
+		p.from.Type = obj.type_CONST
+		p.from.offset = v.auxInt
+		p.reg = v.args[0].reg()
+		p.to.Type = obj.type_REG
+		p.to.reg = v.reg()
+	case ssa.opARM64ADDSconstflags:
+		p := s.prog(v.op.asm())
+		p.from.Type = obj.type_CONST
+		p.from.offset = v.auxInt
+		p.reg = v.args[0].reg()
+		p.to.Type = obj.type_REG
+		p.to.reg = v.reg0()
+	case ssa.opARM64ADCzerocarry:
+		p := s.prog(v.op.asm())
+		p.from.Type = obj.type_REG
+		p.from.reg = arm64.regzero
+		p.reg = arm64.regzero
+		p.to.Type = obj.type_REG
+		p.to.reg = v.reg()
+	case ssa.opARM64ADCSflags,
+		ssa.opARM64ADDSflags,
+		ssa.opARM64SBCSflags,
+		ssa.opARM64SUBSflags:
+		r := v.reg0()
+		r1 := v.args[0].reg()
+		r2 := v.args[1].reg()
+		p := s.prog(v.op.asm())
+		p.from.Type = obj.type_REG
+		p.from.reg = r2
+		p.reg = r1
+		p.to.Type = obj.type_REG
+		p.to.reg = r
+	case ssa.opARM64NEGSflags:
+		p := s.prog(v.op.asm())
+		p.from.Type = obj.type_REG
+		p.from.reg = v.args[0].reg()
+		p.to.Type = obj.type_REG
+		p.to.reg = v.reg0()
+	case ssa.opARM64NGCzerocarry:
+		p := s.prog(v.op.asm())
+		p.from.Type = obj.type_REG
+		p.from.reg = arm64.regzero
+		p.to.Type = obj.type_REG
+		p.to.reg = v.reg()
+	case ssa.opARM64EXTRconst,
+		ssa.opARM64EXTRWconst:
+		p := s.prog(v.op.asm())
+		p.from.Type = obj.type_CONST
+		p.from.offset = v.auxInt
+		p.addRestSourceReg(v.args[0].reg())
+		p.reg = v.args[1].reg()
+		p.to.Type = obj.type_REG
+		p.to.reg = v.reg()
+	case ssa.opARM64MVNshiftLL, ssa.opARM64NEGshiftLL:
+		genshift(s, v, v.op.asm(), 0, v.args[0].reg(), v.reg(), arm64.shift_LL, v.auxInt)
+	case ssa.opARM64MVNshiftRL, ssa.opARM64NEGshiftRL:
+		genshift(s, v, v.op.asm(), 0, v.args[0].reg(), v.reg(), arm64.shift_LR, v.auxInt)
+	case ssa.opARM64MVNshiftRA, ssa.opARM64NEGshiftRA:
+		genshift(s, v, v.op.asm(), 0, v.args[0].reg(), v.reg(), arm64.shift_AR, v.auxInt)
+	case ssa.opARM64MVNshiftRO:
+		genshift(s, v, v.op.asm(), 0, v.args[0].reg(), v.reg(), arm64.shift_ROR, v.auxInt)
+	case ssa.opARM64ADDshiftLL,
+		ssa.opARM64SUBshiftLL,
+		ssa.opARM64ANDshiftLL,
+		ssa.opARM64ORshiftLL,
+		ssa.opARM64XORshiftLL,
+		ssa.opARM64EONshiftLL,
+		ssa.opARM64ORNshiftLL,
+		ssa.opARM64BICshiftLL:
+		genshift(s, v, v.op.asm(), v.args[0].reg(), v.args[1].reg(), v.reg(), arm64.shift_LL, v.auxInt)
+	case ssa.opARM64ADDshiftRL,
+		ssa.opARM64SUBshiftRL,
+		ssa.opARM64ANDshiftRL,
+		ssa.opARM64ORshiftRL,
+		ssa.opARM64XORshiftRL,
+		ssa.opARM64EONshiftRL,
+		ssa.opARM64ORNshiftRL,
+		ssa.opARM64BICshiftRL:
+		genshift(s, v, v.op.asm(), v.args[0].reg(), v.args[1].reg(), v.reg(), arm64.shift_LR, v.auxInt)
+	case ssa.opARM64ADDshiftRA,
+		ssa.opARM64SUBshiftRA,
+		ssa.opARM64ANDshiftRA,
+		ssa.opARM64ORshiftRA,
+		ssa.opARM64XORshiftRA,
+		ssa.opARM64EONshiftRA,
+		ssa.opARM64ORNshiftRA,
+		ssa.opARM64BICshiftRA:
+		genshift(s, v, v.op.asm(), v.args[0].reg(), v.args[1].reg(), v.reg(), arm64.shift_AR, v.auxInt)
+	case ssa.opARM64ANDshiftRO,
+		ssa.opARM64ORshiftRO,
+		ssa.opARM64XORshiftRO,
+		ssa.opARM64EONshiftRO,
+		ssa.opARM64ORNshiftRO,
+		ssa.opARM64BICshiftRO:
+		genshift(s, v, v.op.asm(), v.args[0].reg(), v.args[1].reg(), v.reg(), arm64.shift_ROR, v.auxInt)
+	case ssa.opARM64MOVDconst:
+		p := s.prog(v.op.asm())
+		p.from.Type = obj.type_CONST
+		p.from.offset = v.auxInt
+		p.to.Type = obj.type_REG
+		p.to.reg = v.reg()
+	case ssa.opARM64FMOVSconst,
+		ssa.opARM64FMOVDconst:
+		p := s.prog(v.op.asm())
+		p.from.Type = obj.type_FCONST
+		p.from.val = math.float64frombits(u64(v.auxInt))
+		p.to.Type = obj.type_REG
+		p.to.reg = v.reg()
+	case ssa.opARM64FCMPS0,
+		ssa.opARM64FCMPD0:
+		p := s.prog(v.op.asm())
+		p.from.Type = obj.type_FCONST
+		p.from.val = math.float64frombits(0)
+		p.reg = v.args[0].reg()
+	case ssa.opARM64CMP,
+		ssa.opARM64CMPW,
+		ssa.opARM64CMN,
+		ssa.opARM64CMNW,
+		ssa.opARM64TST,
+		ssa.opARM64TSTW,
+		ssa.opARM64FCMPS,
+		ssa.opARM64FCMPD:
+		p := s.prog(v.op.asm())
+		p.from.Type = obj.type_REG
+		p.from.reg = v.args[1].reg()
+		p.reg = v.args[0].reg()
+	case ssa.opARM64CMPconst,
+		ssa.opARM64CMPWconst,
+		ssa.opARM64CMNconst,
+		ssa.opARM64CMNWconst,
+		ssa.opARM64TSTconst,
+		ssa.opARM64TSTWconst:
+		p := s.prog(v.op.asm())
+		p.from.Type = obj.type_CONST
+		p.from.offset = v.auxInt
+		p.reg = v.args[0].reg()
+	case ssa.opARM64CMPshiftLL, ssa.opARM64CMNshiftLL, ssa.opARM64TSTshiftLL:
+		genshift(s, v, v.op.asm(), v.args[0].reg(), v.args[1].reg(), 0, arm64.shift_LL, v.auxInt)
+	case ssa.opARM64CMPshiftRL, ssa.opARM64CMNshiftRL, ssa.opARM64TSTshiftRL:
+		genshift(s, v, v.op.asm(), v.args[0].reg(), v.args[1].reg(), 0, arm64.shift_LR, v.auxInt)
+	case ssa.opARM64CMPshiftRA, ssa.opARM64CMNshiftRA, ssa.opARM64TSTshiftRA:
+		genshift(s, v, v.op.asm(), v.args[0].reg(), v.args[1].reg(), 0, arm64.shift_AR, v.auxInt)
+	case ssa.opARM64TSTshiftRO:
+		genshift(s, v, v.op.asm(), v.args[0].reg(), v.args[1].reg(), 0, arm64.shift_ROR, v.auxInt)
+	case ssa.opARM64MOVDaddr:
+		p := s.prog(arm64.amovd)
+		p.from.Type = obj.type_ADDR
+		p.from.reg = v.args[0].reg()
+		p.to.Type = obj.type_REG
+		p.to.reg = v.reg()
+
+		var wantreg string
+		// MOVD $sym+off(base), R
+		// the assembler expands it as the following:
+		// - base is SP: add constant offset to SP (R13)
+		//               when constant is large, tmp register (R11) may be used
+		// - base is SB: load external address from constant pool (use relocation)
+		switch typeof(v.aux) {
+		default:
+			v.fatalf("aux is of unknown type %T", v.aux)
+		case *obj.LSym:
+			wantreg = "SB"
+			ssagen.addAux(&p.from, v)
+		case *ir.Name:
+			wantreg = "SP"
+			ssagen.addAux(&p.from, v)
+		case nil:
+			// No sym, just MOVD $off(SP), R
+			wantreg = "SP"
+			p.from.offset = v.auxInt
+		}
+		if reg := v.args[0].regName(); reg != wantreg {
+			v.fatalf("bad reg %s for symbol type %T, want %s", reg, v.aux, wantreg)
+		}
+	case ssa.opARM64MOVBload,
+		ssa.opARM64MOVBUload,
+		ssa.opARM64MOVHload,
+		ssa.opARM64MOVHUload,
+		ssa.opARM64MOVWload,
+		ssa.opARM64MOVWUload,
+		ssa.opARM64MOVDload,
+		ssa.opARM64FMOVSload,
+		ssa.opARM64FMOVDload,
+		ssa.opARM64FMOVQload:
+		p := s.prog(v.op.asm())
+		p.from.Type = obj.type_MEM
+		p.from.reg = v.args[0].reg()
+		ssagen.addAux(&p.from, v)
+		p.to.Type = obj.type_REG
+		p.to.reg = v.reg()
+	case ssa.opARM64LDP, ssa.opARM64LDPW, ssa.opARM64LDPSW, ssa.opARM64FLDPD, ssa.opARM64FLDPS, ssa.opARM64FLDPQ:
+		p := s.prog(v.op.asm())
+		p.from.Type = obj.type_MEM
+		p.from.reg = v.args[0].reg()
+		ssagen.addAux(&p.from, v)
+		p.to.Type = obj.type_REGREG
+		p.to.reg = v.reg0()
+		p.to.offset = i64(v.reg1())
+	case ssa.opARM64MOVBloadidx,
+		ssa.opARM64MOVBUloadidx,
+		ssa.opARM64MOVHloadidx,
+		ssa.opARM64MOVHUloadidx,
+		ssa.opARM64MOVWloadidx,
+		ssa.opARM64MOVWUloadidx,
+		ssa.opARM64MOVDloadidx,
+		ssa.opARM64FMOVSloadidx,
+		ssa.opARM64FMOVDloadidx,
+		ssa.opARM64MOVHloadidx2,
+		ssa.opARM64MOVHUloadidx2,
+		ssa.opARM64MOVWloadidx4,
+		ssa.opARM64MOVWUloadidx4,
+		ssa.opARM64MOVDloadidx8,
+		ssa.opARM64FMOVDloadidx8,
+		ssa.opARM64FMOVSloadidx4:
+		p := s.prog(v.op.asm())
+		p.from = genIndexedOperand(v.op, v.args[0].reg(), v.args[1].reg())
+		p.to.Type = obj.type_REG
+		p.to.reg = v.reg()
+	case ssa.opARM64LDAR,
+		ssa.opARM64LDARB,
+		ssa.opARM64LDARW:
+		p := s.prog(v.op.asm())
+		p.from.Type = obj.type_MEM
+		p.from.reg = v.args[0].reg()
+		ssagen.addAux(&p.from, v)
+		p.to.Type = obj.type_REG
+		p.to.reg = v.reg0()
+	case ssa.opARM64MOVBstore,
+		ssa.opARM64MOVHstore,
+		ssa.opARM64MOVWstore,
+		ssa.opARM64MOVDstore,
+		ssa.opARM64FMOVSstore,
+		ssa.opARM64FMOVDstore,
+		ssa.opARM64FMOVQstore,
+		ssa.opARM64STLRB,
+		ssa.opARM64STLR,
+		ssa.opARM64STLRW:
+		p := s.prog(v.op.asm())
+		p.from.Type = obj.type_REG
+		p.from.reg = v.args[1].reg()
+		p.to.Type = obj.type_MEM
+		p.to.reg = v.args[0].reg()
+		ssagen.addAux(&p.to, v)
+	case ssa.opARM64MOVBstoreidx,
+		ssa.opARM64MOVHstoreidx,
+		ssa.opARM64MOVWstoreidx,
+		ssa.opARM64MOVDstoreidx,
+		ssa.opARM64FMOVSstoreidx,
+		ssa.opARM64FMOVDstoreidx,
+		ssa.opARM64MOVHstoreidx2,
+		ssa.opARM64MOVWstoreidx4,
+		ssa.opARM64FMOVSstoreidx4,
+		ssa.opARM64MOVDstoreidx8,
+		ssa.opARM64FMOVDstoreidx8:
+		p := s.prog(v.op.asm())
+		p.to = genIndexedOperand(v.op, v.args[0].reg(), v.args[1].reg())
+		p.from.Type = obj.type_REG
+		p.from.reg = v.args[2].reg()
+	case ssa.opARM64STP, ssa.opARM64STPW, ssa.opARM64FSTPD, ssa.opARM64FSTPS, ssa.opARM64FSTPQ:
+		p := s.prog(v.op.asm())
+		p.from.Type = obj.type_REGREG
+		p.from.reg = v.args[1].reg()
+		p.from.offset = i64(v.args[2].reg())
+		p.to.Type = obj.type_MEM
+		p.to.reg = v.args[0].reg()
+		ssagen.addAux(&p.to, v)
+	case ssa.opARM64BFI,
+		ssa.opARM64BFXIL:
+		p := s.prog(v.op.asm())
+		p.from.Type = obj.type_CONST
+		p.from.offset = v.auxInt >> 8
+		p.addRestSourceConst(v.auxInt & 0xff)
+		p.reg = v.args[1].reg()
+		p.to.Type = obj.type_REG
+		p.to.reg = v.reg()
+	case ssa.opARM64SBFIZ,
+		ssa.opARM64SBFX,
+		ssa.opARM64UBFIZ,
+		ssa.opARM64UBFX:
+		p := s.prog(v.op.asm())
+		p.from.Type = obj.type_CONST
+		p.from.offset = v.auxInt >> 8
+		p.addRestSourceConst(v.auxInt & 0xff)
+		p.reg = v.args[0].reg()
+		p.to.Type = obj.type_REG
+		p.to.reg = v.reg()
+	case ssa.opARM64LoweredAtomicExchange64,
+		ssa.opARM64LoweredAtomicExchange32,
+		ssa.opARM64LoweredAtomicExchange8:
+		// LDAXR	(Rarg0), Rout
+		// STLXR	Rarg1, (Rarg0), Rtmp
+		// CBNZ		Rtmp, -2(PC)
+		var ld, st obj.As
+		switch v.op {
+		case ssa.opARM64LoweredAtomicExchange8:
+			ld = arm64.aldaxrb
+			st = arm64.astlxrb
+		case ssa.opARM64LoweredAtomicExchange32:
+			ld = arm64.aldaxrw
+			st = arm64.astlxrw
+		case ssa.opARM64LoweredAtomicExchange64:
+			ld = arm64.aldaxr
+			st = arm64.astlxr
+		}
+		r0 := v.args[0].reg()
+		r1 := v.args[1].reg()
+		out := v.reg0()
+		p := s.prog(ld)
+		p.from.Type = obj.type_MEM
+		p.from.reg = r0
+		p.to.Type = obj.type_REG
+		p.to.reg = out
+		p1 := s.prog(st)
+		p1.from.Type = obj.type_REG
+		p1.from.reg = r1
+		p1.to.Type = obj.type_MEM
+		p1.to.reg = r0
+		p1.regTo2 = arm64.regtmp
+		p2 := s.prog(arm64.acbnz)
+		p2.from.Type = obj.type_REG
+		p2.from.reg = arm64.regtmp
+		p2.to.Type = obj.type_BRANCH
+		p2.to.setTarget(p)
+	case ssa.opARM64LoweredAtomicExchange64Variant,
+		ssa.opARM64LoweredAtomicExchange32Variant,
+		ssa.opARM64LoweredAtomicExchange8Variant:
+		var swap obj.As
+		switch v.op {
+		case ssa.opARM64LoweredAtomicExchange8Variant:
+			swap = arm64.aswpalb
+		case ssa.opARM64LoweredAtomicExchange32Variant:
+			swap = arm64.aswpalw
+		case ssa.opARM64LoweredAtomicExchange64Variant:
+			swap = arm64.aswpald
+		}
+		r0 := v.args[0].reg()
+		r1 := v.args[1].reg()
+		out := v.reg0()
+
+		// SWPALD	Rarg1, (Rarg0), Rout
+		p := s.prog(swap)
+		p.from.Type = obj.type_REG
+		p.from.reg = r1
+		p.to.Type = obj.type_MEM
+		p.to.reg = r0
+		p.regTo2 = out
+
+	case ssa.opARM64LoweredAtomicAdd64,
+		ssa.opARM64LoweredAtomicAdd32:
+		// LDAXR	(Rarg0), Rout
+		// ADD		Rarg1, Rout
+		// STLXR	Rout, (Rarg0), Rtmp
+		// CBNZ		Rtmp, -3(PC)
+		ld := arm64.aldaxr
+		st := arm64.astlxr
+		if v.op == ssa.opARM64LoweredAtomicAdd32 {
+			ld = arm64.aldaxrw
+			st = arm64.astlxrw
+		}
+		r0 := v.args[0].reg()
+		r1 := v.args[1].reg()
+		out := v.reg0()
+		p := s.prog(ld)
+		p.from.Type = obj.type_MEM
+		p.from.reg = r0
+		p.to.Type = obj.type_REG
+		p.to.reg = out
+		p1 := s.prog(arm64.aadd)
+		p1.from.Type = obj.type_REG
+		p1.from.reg = r1
+		p1.to.Type = obj.type_REG
+		p1.to.reg = out
+		p2 := s.prog(st)
+		p2.from.Type = obj.type_REG
+		p2.from.reg = out
+		p2.to.Type = obj.type_MEM
+		p2.to.reg = r0
+		p2.regTo2 = arm64.regtmp
+		p3 := s.prog(arm64.acbnz)
+		p3.from.Type = obj.type_REG
+		p3.from.reg = arm64.regtmp
+		p3.to.Type = obj.type_BRANCH
+		p3.to.setTarget(p)
+	case ssa.opARM64LoweredAtomicAdd64Variant,
+		ssa.opARM64LoweredAtomicAdd32Variant:
+		// LDADDAL	Rarg1, (Rarg0), Rout
+		// ADD		Rarg1, Rout
+		op := arm64.aldaddald
+		if v.op == ssa.opARM64LoweredAtomicAdd32Variant {
+			op = arm64.aldaddalw
+		}
+		r0 := v.args[0].reg()
+		r1 := v.args[1].reg()
+		out := v.reg0()
+		p := s.prog(op)
+		p.from.Type = obj.type_REG
+		p.from.reg = r1
+		p.to.Type = obj.type_MEM
+		p.to.reg = r0
+		p.regTo2 = out
+		p1 := s.prog(arm64.aadd)
+		p1.from.Type = obj.type_REG
+		p1.from.reg = r1
+		p1.to.Type = obj.type_REG
+		p1.to.reg = out
+	case ssa.opARM64LoweredAtomicCas64,
+		ssa.opARM64LoweredAtomicCas32:
+		// LDAXR	(Rarg0), Rtmp
+		// CMP		Rarg1, Rtmp
+		// BNE		3(PC)
+		// STLXR	Rarg2, (Rarg0), Rtmp
+		// CBNZ		Rtmp, -4(PC)
+		// CSET		EQ, Rout
+		ld := arm64.aldaxr
+		st := arm64.astlxr
+		cmp := arm64.acmp
+		if v.op == ssa.opARM64LoweredAtomicCas32 {
+			ld = arm64.aldaxrw
+			st = arm64.astlxrw
+			cmp = arm64.acmpw
+		}
+		r0 := v.args[0].reg()
+		r1 := v.args[1].reg()
+		r2 := v.args[2].reg()
+		out := v.reg0()
+		p := s.prog(ld)
+		p.from.Type = obj.type_MEM
+		p.from.reg = r0
+		p.to.Type = obj.type_REG
+		p.to.reg = arm64.regtmp
+		p1 := s.prog(cmp)
+		p1.from.Type = obj.type_REG
+		p1.from.reg = r1
+		p1.reg = arm64.regtmp
+		p2 := s.prog(arm64.abne)
+		p2.to.Type = obj.type_BRANCH
+		p3 := s.prog(st)
+		p3.from.Type = obj.type_REG
+		p3.from.reg = r2
+		p3.to.Type = obj.type_MEM
+		p3.to.reg = r0
+		p3.regTo2 = arm64.regtmp
+		p4 := s.prog(arm64.acbnz)
+		p4.from.Type = obj.type_REG
+		p4.from.reg = arm64.regtmp
+		p4.to.Type = obj.type_BRANCH
+		p4.to.setTarget(p)
+		p5 := s.prog(arm64.acset)
+		p5.from.Type = obj.type_SPECIAL // assembler encodes conditional bits in Offset
+		p5.from.offset = i64(arm64.spop_EQ)
+		p5.to.Type = obj.type_REG
+		p5.to.reg = out
+		p2.to.setTarget(p5)
+	case ssa.opARM64LoweredAtomicCas64Variant,
+		ssa.opARM64LoweredAtomicCas32Variant:
+		// Rarg0: ptr
+		// Rarg1: old
+		// Rarg2: new
+		// MOV  	Rarg1, Rtmp
+		// CASAL	Rtmp, (Rarg0), Rarg2
+		// CMP  	Rarg1, Rtmp
+		// CSET 	EQ, Rout
+		cas := arm64.acasald
+		cmp := arm64.acmp
+		mov := arm64.amovd
+		if v.op == ssa.opARM64LoweredAtomicCas32Variant {
+			cas = arm64.acasalw
+			cmp = arm64.acmpw
+			mov = arm64.amovw
+		}
+		r0 := v.args[0].reg()
+		r1 := v.args[1].reg()
+		r2 := v.args[2].reg()
+		out := v.reg0()
+
+		// MOV  	Rarg1, Rtmp
+		p := s.prog(mov)
+		p.from.Type = obj.type_REG
+		p.from.reg = r1
+		p.to.Type = obj.type_REG
+		p.to.reg = arm64.regtmp
+
+		// CASAL	Rtmp, (Rarg0), Rarg2
+		p1 := s.prog(cas)
+		p1.from.Type = obj.type_REG
+		p1.from.reg = arm64.regtmp
+		p1.to.Type = obj.type_MEM
+		p1.to.reg = r0
+		p1.regTo2 = r2
+
+		// CMP  	Rarg1, Rtmp
+		p2 := s.prog(cmp)
+		p2.from.Type = obj.type_REG
+		p2.from.reg = r1
+		p2.reg = arm64.regtmp
+
+		// CSET 	EQ, Rout
+		p3 := s.prog(arm64.acset)
+		p3.from.Type = obj.type_SPECIAL // assembler encodes conditional bits in Offset
+		p3.from.offset = i64(arm64.spop_EQ)
+		p3.to.Type = obj.type_REG
+		p3.to.reg = out
+
+	case ssa.opARM64LoweredAtomicAnd64,
+		ssa.opARM64LoweredAtomicOr64,
+		ssa.opARM64LoweredAtomicAnd32,
+		ssa.opARM64LoweredAtomicOr32,
+		ssa.opARM64LoweredAtomicAnd8,
+		ssa.opARM64LoweredAtomicOr8:
+		// LDAXR[BW] (Rarg0), Rout
+		// AND/OR	Rarg1, Rout, tmp1
+		// STLXR[BW] tmp1, (Rarg0), Rtmp
+		// CBNZ		Rtmp, -3(PC)
+		ld := arm64.aldaxr
+		st := arm64.astlxr
+		if v.op == ssa.opARM64LoweredAtomicAnd32 || v.op == ssa.opARM64LoweredAtomicOr32 {
+			ld = arm64.aldaxrw
+			st = arm64.astlxrw
+		}
+		if v.op == ssa.opARM64LoweredAtomicAnd8 || v.op == ssa.opARM64LoweredAtomicOr8 {
+			ld = arm64.aldaxrb
+			st = arm64.astlxrb
+		}
+		r0 := v.args[0].reg()
+		r1 := v.args[1].reg()
+		out := v.reg0()
+		tmp := v.regTmp()
+		p := s.prog(ld)
+		p.from.Type = obj.type_MEM
+		p.from.reg = r0
+		p.to.Type = obj.type_REG
+		p.to.reg = out
+		p1 := s.prog(v.op.asm())
+		p1.from.Type = obj.type_REG
+		p1.from.reg = r1
+		p1.reg = out
+		p1.to.Type = obj.type_REG
+		p1.to.reg = tmp
+		p2 := s.prog(st)
+		p2.from.Type = obj.type_REG
+		p2.from.reg = tmp
+		p2.to.Type = obj.type_MEM
+		p2.to.reg = r0
+		p2.regTo2 = arm64.regtmp
+		p3 := s.prog(arm64.acbnz)
+		p3.from.Type = obj.type_REG
+		p3.from.reg = arm64.regtmp
+		p3.to.Type = obj.type_BRANCH
+		p3.to.setTarget(p)
+
+	case ssa.opARM64LoweredAtomicAnd8Variant,
+		ssa.opARM64LoweredAtomicAnd32Variant,
+		ssa.opARM64LoweredAtomicAnd64Variant:
+		atomic_clear := arm64.aldclrald
+		if v.op == ssa.opARM64LoweredAtomicAnd32Variant {
+			atomic_clear = arm64.aldclralw
+		}
+		if v.op == ssa.opARM64LoweredAtomicAnd8Variant {
+			atomic_clear = arm64.aldclralb
+		}
+		r0 := v.args[0].reg()
+		r1 := v.args[1].reg()
+		out := v.reg0()
+
+		// MNV       Rarg1 Rtemp
+		p := s.prog(arm64.amvn)
+		p.from.Type = obj.type_REG
+		p.from.reg = r1
+		p.to.Type = obj.type_REG
+		p.to.reg = arm64.regtmp
+
+		// LDCLRAL[BDW]  Rtemp, (Rarg0), Rout
+		p1 := s.prog(atomic_clear)
+		p1.from.Type = obj.type_REG
+		p1.from.reg = arm64.regtmp
+		p1.to.Type = obj.type_MEM
+		p1.to.reg = r0
+		p1.regTo2 = out
+
+	case ssa.opARM64LoweredAtomicOr8Variant,
+		ssa.opARM64LoweredAtomicOr32Variant,
+		ssa.opARM64LoweredAtomicOr64Variant:
+		atomic_or := arm64.aldorald
+		if v.op == ssa.opARM64LoweredAtomicOr32Variant {
+			atomic_or = arm64.aldoralw
+		}
+		if v.op == ssa.opARM64LoweredAtomicOr8Variant {
+			atomic_or = arm64.aldoralb
+		}
+		r0 := v.args[0].reg()
+		r1 := v.args[1].reg()
+		out := v.reg0()
+
+		// LDORAL[BDW]  Rarg1, (Rarg0), Rout
+		p := s.prog(atomic_or)
+		p.from.Type = obj.type_REG
+		p.from.reg = r1
+		p.to.Type = obj.type_MEM
+		p.to.reg = r0
+		p.regTo2 = out
+
+	case ssa.opARM64MOVBreg,
+		ssa.opARM64MOVBUreg,
+		ssa.opARM64MOVHreg,
+		ssa.opARM64MOVHUreg,
+		ssa.opARM64MOVWreg,
+		ssa.opARM64MOVWUreg:
+		a := v.args[0]
+		for a.op == ssa.opCopy || a.op == ssa.opARM64MOVDreg {
+			a = a.args[0]
+		}
+		if a.op == ssa.opLoadReg {
+			t := a.Type
+			switch {
+			case v.op == ssa.opARM64MOVBreg && t.size() == 1 && t.isSigned(),
+				v.op == ssa.opARM64MOVBUreg && t.size() == 1 && !t.isSigned(),
+				v.op == ssa.opARM64MOVHreg && t.size() == 2 && t.isSigned(),
+				v.op == ssa.opARM64MOVHUreg && t.size() == 2 && !t.isSigned(),
+				v.op == ssa.opARM64MOVWreg && t.size() == 4 && t.isSigned(),
+				v.op == ssa.opARM64MOVWUreg && t.size() == 4 && !t.isSigned():
+				// arg is a proper-typed load, already zero/sign-extended, don't extend again
+				if v.reg() == v.args[0].reg() {
+					return
+				}
+				p := s.prog(arm64.amovd)
+				p.from.Type = obj.type_REG
+				p.from.reg = v.args[0].reg()
+				p.to.Type = obj.type_REG
+				p.to.reg = v.reg()
+				return
+			default:
+			}
+		}
+		{
+p := s.prog(v.op.asm())
+		p.from.Type = obj.type_REG
+		p.from.reg = v.args[0].reg()
+		p.to.Type = obj.type_REG
+		p.to.reg = v.reg()
+}
+	case ssa.opARM64MVN,
+		ssa.opARM64NEG,
+		ssa.opARM64FABSD,
+		ssa.opARM64FABSS,
+		ssa.opARM64FMOVDfpgp,
+		ssa.opARM64FMOVDgpfp,
+		ssa.opARM64FMOVSfpgp,
+		ssa.opARM64FMOVSgpfp,
+		ssa.opARM64FNEGS,
+		ssa.opARM64FNEGD,
+		ssa.opARM64FSQRTS,
+		ssa.opARM64FSQRTD,
+		ssa.opARM64FCVTZSSW,
+		ssa.opARM64FCVTZSDW,
+		ssa.opARM64FCVTZUSW,
+		ssa.opARM64FCVTZUDW,
+		ssa.opARM64FCVTZSS,
+		ssa.opARM64FCVTZSD,
+		ssa.opARM64FCVTZUS,
+		ssa.opARM64FCVTZUD,
+		ssa.opARM64SCVTFWS,
+		ssa.opARM64SCVTFWD,
+		ssa.opARM64SCVTFS,
+		ssa.opARM64SCVTFD,
+		ssa.opARM64UCVTFWS,
+		ssa.opARM64UCVTFWD,
+		ssa.opARM64UCVTFS,
+		ssa.opARM64UCVTFD,
+		ssa.opARM64FCVTSD,
+		ssa.opARM64FCVTDS,
+		ssa.opARM64REV,
+		ssa.opARM64REVW,
+		ssa.opARM64REV16,
+		ssa.opARM64REV16W,
+		ssa.opARM64RBIT,
+		ssa.opARM64RBITW,
+		ssa.opARM64CLZ,
+		ssa.opARM64CLZW,
+		ssa.opARM64FRINTAD,
+		ssa.opARM64FRINTMD,
+		ssa.opARM64FRINTND,
+		ssa.opARM64FRINTPD,
+		ssa.opARM64FRINTZD,
+		ssa.opARM64FRINTAS,
+		ssa.opARM64FRINTMS,
+		ssa.opARM64FRINTNS,
+		ssa.opARM64FRINTPS,
+		ssa.opARM64FRINTZS:
+		p := s.prog(v.op.asm())
+		p.from.Type = obj.type_REG
+		p.from.reg = v.args[0].reg()
+		p.to.Type = obj.type_REG
+		p.to.reg = v.reg()
+	case ssa.opARM64LoweredRound32F, ssa.opARM64LoweredRound64F:
+		// input is already rounded
+	case ssa.opARM64VCNT:
+		simdV11(s, v, arm64.arng_8B)
+	case ssa.opARM64VUADDLV:
+		simdV11Scalar(s, v, arm64.arng_8B)
+	case ssa.opARM64CSEL, ssa.opARM64CSEL0:
+		r1 := i16(arm64.regzero)
+		if v.op != ssa.opARM64CSEL0 {
+			r1 = v.args[1].reg()
+		}
+		p := s.prog(v.op.asm())
+		p.from.Type = obj.type_SPECIAL // assembler encodes conditional bits in Offset
+		condCode := condBits[ssa.Op(v.auxInt)]
+		p.from.offset = i64(condCode)
+		p.reg = v.args[0].reg()
+		p.addRestSourceReg(r1)
+		p.to.Type = obj.type_REG
+		p.to.reg = v.reg()
+	case ssa.opARM64CSINC, ssa.opARM64CSINV, ssa.opARM64CSNEG:
+		p := s.prog(v.op.asm())
+		p.from.Type = obj.type_SPECIAL // assembler encodes conditional bits in Offset
+		condCode := condBits[ssa.Op(v.auxInt)]
+		p.from.offset = i64(condCode)
+		p.reg = v.args[0].reg()
+		p.addRestSourceReg(v.args[1].reg())
+		p.to.Type = obj.type_REG
+		p.to.reg = v.reg()
+	case ssa.opARM64CSETM:
+		p := s.prog(arm64.acsetm)
+		p.from.Type = obj.type_SPECIAL // assembler encodes conditional bits in Offset
+		condCode := condBits[ssa.Op(v.auxInt)]
+		p.from.offset = i64(condCode)
+		p.to.Type = obj.type_REG
+		p.to.reg = v.reg()
+	case ssa.opARM64CCMP,
+		ssa.opARM64CCMN,
+		ssa.opARM64CCMPconst,
+		ssa.opARM64CCMNconst,
+		ssa.opARM64CCMPW,
+		ssa.opARM64CCMNW,
+		ssa.opARM64CCMPWconst,
+		ssa.opARM64CCMNWconst:
+		p := s.prog(v.op.asm())
+		p.reg = v.args[0].reg()
+		params := v.auxArm64ConditionalParams()
+		p.from.Type = obj.type_SPECIAL // assembler encodes conditional bits in Offset
+		p.from.offset = i64(condBits[params.cond()])
+		constValue, ok := params.constValue()
+		if ok {
+			p.addRestSourceConst(constValue)
+		} else {
+			p.addRestSourceReg(v.args[1].reg())
+		}
+		p.to.Type = obj.type_CONST
+		p.to.offset = params.nzcv()
+	case ssa.opARM64LoweredZero:
+		ptrReg := v.args[0].reg()
+		n := v.auxInt
+		if n < 16 {
+			v.fatalf("Zero too small %d", n)
+		}
+
+		// Generate zeroing instructions.
+		var off i64
+		for n >= 16 {
+			//  STP     (ZR, ZR), off(ptrReg)
+			zero16(s, ptrReg, off, false)
+			off += 16
+			n -= 16
+		}
+		// Write any fractional portion.
+		// An overlapping 16-byte write can't be used here
+		// because STP's offsets must be a multiple of 8.
+		if n > 8 {
+			//  MOVD    ZR, off(ptrReg)
+			zero8(s, ptrReg, off)
+			off += 8
+			n -= 8
+		}
+		if n != 0 {
+			//  MOVD    ZR, off+n-8(ptrReg)
+			// TODO: for n<=4 we could use a smaller write.
+			zero8(s, ptrReg, off+n-8)
+		}
+	case ssa.opARM64LoweredZeroLoop:
+		ptrReg := v.args[0].reg()
+		countReg := v.regTmp()
+		n := v.auxInt
+		loopSize := i64(64)
+		if n < 3*loopSize {
+			// - a loop count of 0 won't work.
+			// - a loop count of 1 is useless.
+			// - a loop count of 2 is a code size ~tie
+			//     3 instructions to implement the loop
+			//     4 instructions in the loop body
+			//   vs
+			//     8 instructions in the straightline code
+			//   Might as well use straightline code.
+			v.fatalf("ZeroLoop size too small %d", n)
+		}
+
+		// Put iteration count in a register.
+		//   MOVD    $n, countReg
+		p := s.prog(arm64.amovd)
+		p.from.Type = obj.type_CONST
+		p.from.offset = n / loopSize
+		p.to.Type = obj.type_REG
+		p.to.reg = countReg
+		cntInit := p
+
+		// Zero loopSize bytes starting at ptrReg.
+		// Increment ptrReg by loopSize as a side effect.
+		for range loopSize / 16 {
+			//  STP.P   (ZR, ZR), 16(ptrReg)
+			zero16(s, ptrReg, 0, true)
+			// TODO: should we use the postincrement form,
+			// or use a separate += 64 instruction?
+			// postincrement saves an instruction, but maybe
+			// it requires more integer units to do the +=16s.
+		}
+		// Decrement loop count.
+		//   SUB     $1, countReg
+		p = s.prog(arm64.asub)
+		p.from.Type = obj.type_CONST
+		p.from.offset = 1
+		p.to.Type = obj.type_REG
+		p.to.reg = countReg
+		// Jump to loop header if we're not done yet.
+		//   CBNZ    head
+		p = s.prog(arm64.acbnz)
+		p.from.Type = obj.type_REG
+		p.from.reg = countReg
+		p.to.Type = obj.type_BRANCH
+		p.to.setTarget(cntInit.link)
+
+		// Multiples of the loop size are now done.
+		n %= loopSize
+
+		// Write any fractional portion.
+		var off i64
+		for n >= 16 {
+			//  STP     (ZR, ZR), off(ptrReg)
+			zero16(s, ptrReg, off, false)
+			off += 16
+			n -= 16
+		}
+		if n > 8 {
+			// Note: an overlapping 16-byte write can't be used
+			// here because STP's offsets must be a multiple of 8.
+			//  MOVD    ZR, off(ptrReg)
+			zero8(s, ptrReg, off)
+			off += 8
+			n -= 8
+		}
+		if n != 0 {
+			//  MOVD    ZR, off+n-8(ptrReg)
+			// TODO: for n<=4 we could use a smaller write.
+			zero8(s, ptrReg, off+n-8)
+		}
+		// TODO: maybe we should use the count register to instead
+		// hold an end pointer and compare against that?
+		//   ADD $n, ptrReg, endReg
+		// then
+		//   CMP ptrReg, endReg
+		//   BNE loop
+		// There's a past-the-end pointer here, any problem with that?
+
+	case ssa.opARM64LoweredMove:
+		dstReg := v.args[0].reg()
+		srcReg := v.args[1].reg()
+		if dstReg == srcReg {
+			break
+		}
+		tmpReg1 := i16(arm64.reg_R25)
+		tmpFReg1 := i16(arm64.reg_F16)
+		tmpFReg2 := i16(arm64.reg_F17)
+		n := v.auxInt
+		if n < 16 {
+			v.fatalf("Move too small %d", n)
+		}
+
+		// Generate copying instructions.
+		var off i64
+		for n >= 32 {
+			//  FLDPQ   off(srcReg), (tmpFReg1, tmpFReg2)
+			//  FSTPQ   (tmpFReg1, tmpFReg2), off(dstReg)
+			move32(s, srcReg, dstReg, tmpFReg1, tmpFReg2, off, false)
+			off += 32
+			n -= 32
+		}
+		for n >= 16 {
+			//  FMOVQ   off(src), tmpFReg1
+			//  FMOVQ   tmpFReg1, off(dst)
+			move16(s, srcReg, dstReg, tmpFReg1, off, false)
+			off += 16
+			n -= 16
+		}
+		if n > 8 {
+			//  MOVD    off(srcReg), tmpReg1
+			//  MOVD    tmpReg1, off(dstReg)
+			move8(s, srcReg, dstReg, tmpReg1, off)
+			off += 8
+			n -= 8
+		}
+		if n != 0 {
+			//  MOVD    off+n-8(srcReg), tmpReg1
+			//  MOVD    tmpReg1, off+n-8(dstReg)
+			move8(s, srcReg, dstReg, tmpReg1, off+n-8)
+		}
+	case ssa.opARM64LoweredMoveLoop:
+		dstReg := v.args[0].reg()
+		srcReg := v.args[1].reg()
+		if dstReg == srcReg {
+			break
+		}
+		countReg := i16(arm64.reg_R24)
+		tmpReg1 := i16(arm64.reg_R25)
+		tmpFReg1 := i16(arm64.reg_F16)
+		tmpFReg2 := i16(arm64.reg_F17)
+		n := v.auxInt
+		loopSize := i64(64)
+		if n < 3*loopSize {
+			// - a loop count of 0 won't work.
+			// - a loop count of 1 is useless.
+			// - a loop count of 2 is a code size ~tie
+			//     3 instructions to implement the loop
+			//     4 instructions in the loop body
+			//   vs
+			//     8 instructions in the straightline code
+			//   Might as well use straightline code.
+			v.fatalf("ZeroLoop size too small %d", n)
+		}
+
+		// Put iteration count in a register.
+		//   MOVD    $n, countReg
+		p := s.prog(arm64.amovd)
+		p.from.Type = obj.type_CONST
+		p.from.offset = n / loopSize
+		p.to.Type = obj.type_REG
+		p.to.reg = countReg
+		cntInit := p
+
+		// Move loopSize bytes starting at srcReg to dstReg.
+		// Increment srcReg and destReg by loopSize as a side effect.
+		for range loopSize / 32 {
+			// FLDPQ.P 32(srcReg), (tmpFReg1, tmpFReg2)
+			// FSTPQ.P (tmpFReg1, tmpFReg2), 32(dstReg)
+			move32(s, srcReg, dstReg, tmpFReg1, tmpFReg2, 0, true)
+		}
+		// Decrement loop count.
+		//   SUB     $1, countReg
+		p = s.prog(arm64.asub)
+		p.from.Type = obj.type_CONST
+		p.from.offset = 1
+		p.to.Type = obj.type_REG
+		p.to.reg = countReg
+		// Jump to loop header if we're not done yet.
+		//   CBNZ    head
+		p = s.prog(arm64.acbnz)
+		p.from.Type = obj.type_REG
+		p.from.reg = countReg
+		p.to.Type = obj.type_BRANCH
+		p.to.setTarget(cntInit.link)
+
+		// Multiples of the loop size are now done.
+		n %= loopSize
+
+		// Copy any fractional portion.
+		var off i64
+		for n >= 32 {
+			//  FLDPQ   off(srcReg), (tmpFReg1, tmpFReg2)
+			//  FSTPQ   (tmpFReg1, tmpFReg2), off(dstReg)
+			move32(s, srcReg, dstReg, tmpFReg1, tmpFReg2, off, false)
+			off += 32
+			n -= 32
+		}
+		for n >= 16 {
+			//  FMOVQ   off(src), tmpFReg1
+			//  FMOVQ   tmpFReg1, off(dst)
+			move16(s, srcReg, dstReg, tmpFReg1, off, false)
+			off += 16
+			n -= 16
+		}
+		if n > 8 {
+			//  MOVD    off(srcReg), tmpReg1
+			//  MOVD    tmpReg1, off(dstReg)
+			move8(s, srcReg, dstReg, tmpReg1, off)
+			off += 8
+			n -= 8
+		}
+		if n != 0 {
+			//  MOVD    off+n-8(srcReg), tmpReg1
+			//  MOVD    tmpReg1, off+n-8(dstReg)
+			move8(s, srcReg, dstReg, tmpReg1, off+n-8)
+		}
+
+	case ssa.opARM64CALLstatic, ssa.opARM64CALLclosure, ssa.opARM64CALLinter:
+		s.call(v)
+	case ssa.opARM64CALLtail, ssa.opARM64CALLtailinter:
+		s.tailCall(v)
+	case ssa.opARM64LoweredWB:
+		p := s.prog(obj.acall)
+		p.to.Type = obj.type_MEM
+		p.to.name = obj.name_EXTERN
+		// AuxInt encodes how many buffer entries we need.
+		p.to.sym = ir.syms.gcWriteBarrier[v.auxInt-1]
+	case ssa.opARM64LoweredMemEq:
+		p := s.prog(obj.acall)
+		p.to.Type = obj.type_MEM
+		p.to.name = obj.name_EXTERN
+		p.to.sym = ir.syms.memequal
+
+	case ssa.opARM64LoweredPanicBoundsRR, ssa.opARM64LoweredPanicBoundsRC, ssa.opARM64LoweredPanicBoundsCR, ssa.opARM64LoweredPanicBoundsCC:
+		// Compute the constant we put in the PCData entry for this call.
+		code, signed := ssa.BoundsKind(v.auxInt).code()
+		xIsReg := false
+		yIsReg := false
+		xVal := 0
+		yVal := 0
+		switch v.op {
+		case ssa.opARM64LoweredPanicBoundsRR:
+			xIsReg = true
+			xVal = int(v.args[0].reg() - arm64.reg_R0)
+			yIsReg = true
+			yVal = int(v.args[1].reg() - arm64.reg_R0)
+		case ssa.opARM64LoweredPanicBoundsRC:
+			xIsReg = true
+			xVal = int(v.args[0].reg() - arm64.reg_R0)
+			c := v.aux.(ssa.PanicBoundsC).c
+			if c >= 0 && c <= abi.boundsMaxConst {
+				yVal = int(c)
+			} else {
+				// Move constant to a register
+				yIsReg = true
+				if yVal == xVal {
+					yVal = 1
+				}
+				p := s.prog(arm64.amovd)
+				p.from.Type = obj.type_CONST
+				p.from.offset = c
+				p.to.Type = obj.type_REG
+				p.to.reg = arm64.reg_R0 + i16(yVal)
+			}
+		case ssa.opARM64LoweredPanicBoundsCR:
+			yIsReg = true
+			yVal = int(v.args[0].reg() - arm64.reg_R0)
+			c := v.aux.(ssa.PanicBoundsC).c
+			if c >= 0 && c <= abi.boundsMaxConst {
+				xVal = int(c)
+			} else {
+				// Move constant to a register
+				if xVal == yVal {
+					xVal = 1
+				}
+				p := s.prog(arm64.amovd)
+				p.from.Type = obj.type_CONST
+				p.from.offset = c
+				p.to.Type = obj.type_REG
+				p.to.reg = arm64.reg_R0 + i16(xVal)
+			}
+		case ssa.opARM64LoweredPanicBoundsCC:
+			c := v.aux.(ssa.PanicBoundsCC).cx
+			if c >= 0 && c <= abi.boundsMaxConst {
+				xVal = int(c)
+			} else {
+				// Move constant to a register
+				xIsReg = true
+				p := s.prog(arm64.amovd)
+				p.from.Type = obj.type_CONST
+				p.from.offset = c
+				p.to.Type = obj.type_REG
+				p.to.reg = arm64.reg_R0 + i16(xVal)
+			}
+			c = v.aux.(ssa.PanicBoundsCC).cy
+			if c >= 0 && c <= abi.boundsMaxConst {
+				yVal = int(c)
+			} else {
+				// Move constant to a register
+				yIsReg = true
+				yVal = 1
+				p := s.prog(arm64.amovd)
+				p.from.Type = obj.type_CONST
+				p.from.offset = c
+				p.to.Type = obj.type_REG
+				p.to.reg = arm64.reg_R0 + i16(yVal)
+			}
+		}
+		c := abi.boundsEncode(code, signed, xIsReg, yIsReg, xVal, yVal)
+
+		p := s.prog(obj.apcdata)
+		p.from.setConst(abi.pcdata_PanicBounds)
+		p.to.setConst(i64(c))
+		p = s.prog(obj.acall)
+		p.to.Type = obj.type_MEM
+		p.to.name = obj.name_EXTERN
+		p.to.sym = ir.syms.panicBounds
+
+	case ssa.opARM64LoweredNilCheck:
+		// Issue a load which will fault if arg is nil.
+		p := s.prog(arm64.amovb)
+		p.from.Type = obj.type_MEM
+		p.from.reg = v.args[0].reg()
+		ssagen.addAux(&p.from, v)
+		p.to.Type = obj.type_REG
+		p.to.reg = arm64.regtmp
+		if logopt.enabled() {
+			logopt.logOpt(v.pos, "nilcheck", "genssa", v.block.Func.name)
+		}
+		if base.debug.nil != 0 && v.pos.lico.line() > 1 { // v.Line==1 in generated wrappers
+			base.warnfAt(v.pos, "generated nil check")
+		}
+	case ssa.opARM64Equal,
+		ssa.opARM64NotEqual,
+		ssa.opARM64LessThan,
+		ssa.opARM64LessEqual,
+		ssa.opARM64GreaterThan,
+		ssa.opARM64GreaterEqual,
+		ssa.opARM64LessThanU,
+		ssa.opARM64LessEqualU,
+		ssa.opARM64GreaterThanU,
+		ssa.opARM64GreaterEqualU,
+		ssa.opARM64LessThanF,
+		ssa.opARM64LessEqualF,
+		ssa.opARM64GreaterThanF,
+		ssa.opARM64GreaterEqualF,
+		ssa.opARM64NotLessThanF,
+		ssa.opARM64NotLessEqualF,
+		ssa.opARM64NotGreaterThanF,
+		ssa.opARM64NotGreaterEqualF,
+		ssa.opARM64LessThanNoov,
+		ssa.opARM64GreaterEqualNoov:
+		// generate boolean values using CSET
+		p := s.prog(arm64.acset)
+		p.from.Type = obj.type_SPECIAL // assembler encodes conditional bits in Offset
+		condCode := condBits[v.op]
+		p.from.offset = i64(condCode)
+		p.to.Type = obj.type_REG
+		p.to.reg = v.reg()
+	case ssa.opARM64PRFM:
+		p := s.prog(v.op.asm())
+		p.from.Type = obj.type_MEM
+		p.from.reg = v.args[0].reg()
+		p.to.Type = obj.type_CONST
+		p.to.offset = v.auxInt
+	case ssa.opARM64LoweredGetClosurePtr:
+		// Closure pointer is R26 (arm64.REGCTXT).
+		ssagen.checkLoweredGetClosurePtr(v)
+	case ssa.opARM64LoweredGetCallerSP:
+		// caller's SP is FixedFrameSize below the address of the first arg
+		p := s.prog(arm64.amovd)
+		p.from.Type = obj.type_ADDR
+		p.from.offset = -base.ctxt.arch.arch.fixedFrameSize
+		p.from.name = obj.name_PARAM
+		p.to.Type = obj.type_REG
+		p.to.reg = v.reg()
+	case ssa.opARM64LoweredGetCallerPC:
+		p := s.prog(obj.agetcallerpc)
+		p.to.Type = obj.type_REG
+		p.to.reg = v.reg()
+	case ssa.opARM64DMB:
+		p := s.prog(v.op.asm())
+		p.from.Type = obj.type_CONST
+		p.from.offset = v.auxInt
+	case ssa.opARM64FlagConstant:
+		v.fatalf("FlagConstant op should never make it to codegen %v", v.longString())
+	case ssa.opARM64InvertFlags:
+		v.fatalf("InvertFlags should never make it to codegen %v", v.longString())
+	case ssa.opClobber:
+		// MOVW	$0xdeaddead, REGTMP
+		// MOVW	REGTMP, (slot)
+		// MOVW	REGTMP, 4(slot)
+		p := s.prog(arm64.amovw)
+		p.from.Type = obj.type_CONST
+		p.from.offset = 0xdeaddead
+		p.to.Type = obj.type_REG
+		p.to.reg = arm64.regtmp
+		p = s.prog(arm64.amovw)
+		p.from.Type = obj.type_REG
+		p.from.reg = arm64.regtmp
+		p.to.Type = obj.type_MEM
+		p.to.reg = arm64.regsp
+		ssagen.addAux(&p.to, v)
+		p = s.prog(arm64.amovw)
+		p.from.Type = obj.type_REG
+		p.from.reg = arm64.regtmp
+		p.to.Type = obj.type_MEM
+		p.to.reg = arm64.regsp
+		ssagen.addAux2(&p.to, v, v.auxInt+4)
+	case ssa.opClobberReg:
+		x := u64(0xdeaddeaddeaddead)
+		p := s.prog(arm64.amovd)
+		p.from.Type = obj.type_CONST
+		p.from.offset = i64(x)
+		p.to.Type = obj.type_REG
+		p.to.reg = v.reg()
+	default:
+		if !ssaGenSIMDValue(s, v) {
+			v.fatalf("genValue not implemented: %s", v.longString())
+		}
+	}
+}
+
+var condBits = map<ssa.Op, arm64.SpecialOperand>({
+	ssa.opARM64Equal:         arm64.spop_EQ,
+	ssa.opARM64NotEqual:      arm64.spop_NE,
+	ssa.opARM64LessThan:      arm64.spop_LT,
+	ssa.opARM64LessThanU:     arm64.spop_LO,
+	ssa.opARM64LessEqual:     arm64.spop_LE,
+	ssa.opARM64LessEqualU:    arm64.spop_LS,
+	ssa.opARM64GreaterThan:   arm64.spop_GT,
+	ssa.opARM64GreaterThanU:  arm64.spop_HI,
+	ssa.opARM64GreaterEqual:  arm64.spop_GE,
+	ssa.opARM64GreaterEqualU: arm64.spop_HS,
+	ssa.opARM64LessThanF:     arm64.spop_MI, // Less than
+	ssa.opARM64LessEqualF:    arm64.spop_LS, // Less than or equal to
+	ssa.opARM64GreaterThanF:  arm64.spop_GT, // Greater than
+	ssa.opARM64GreaterEqualF: arm64.spop_GE, // Greater than or equal to
+
+	// The following condition codes have unordered to handle comparisons related to NaN.
+	ssa.opARM64NotLessThanF:     arm64.spop_PL, // Greater than, equal to, or unordered
+	ssa.opARM64NotLessEqualF:    arm64.spop_HI, // Greater than or unordered
+	ssa.opARM64NotGreaterThanF:  arm64.spop_LE, // Less than, equal to or unordered
+	ssa.opARM64NotGreaterEqualF: arm64.spop_LT, // Less than or unordered
+
+	ssa.opARM64LessThanNoov:     arm64.spop_MI, // Less than but without honoring overflow
+	ssa.opARM64GreaterEqualNoov: arm64.spop_PL, // Greater than or equal to but without honoring overflow
+})
+
+var blockJump = map<ssa.BlockKind, struct {
+	asm, invasm obj.As
+}>({
+	ssa.blockARM64EQ:     (arm64.abeq, arm64.abne),
+	ssa.blockARM64NE:     (arm64.abne, arm64.abeq),
+	ssa.blockARM64LT:     (arm64.ablt, arm64.abge),
+	ssa.blockARM64GE:     (arm64.abge, arm64.ablt),
+	ssa.blockARM64LE:     (arm64.able, arm64.abgt),
+	ssa.blockARM64GT:     (arm64.abgt, arm64.able),
+	ssa.blockARM64ULT:    (arm64.ablo, arm64.abhs),
+	ssa.blockARM64UGE:    (arm64.abhs, arm64.ablo),
+	ssa.blockARM64UGT:    (arm64.abhi, arm64.abls),
+	ssa.blockARM64ULE:    (arm64.abls, arm64.abhi),
+	ssa.blockARM64Z:      (arm64.acbz, arm64.acbnz),
+	ssa.blockARM64NZ:     (arm64.acbnz, arm64.acbz),
+	ssa.blockARM64ZW:     (arm64.acbzw, arm64.acbnzw),
+	ssa.blockARM64NZW:    (arm64.acbnzw, arm64.acbzw),
+	ssa.blockARM64TBZ:    (arm64.atbz, arm64.atbnz),
+	ssa.blockARM64TBNZ:   (arm64.atbnz, arm64.atbz),
+	ssa.blockARM64FLT:    (arm64.abmi, arm64.abpl),
+	ssa.blockARM64FGE:    (arm64.abge, arm64.ablt),
+	ssa.blockARM64FLE:    (arm64.abls, arm64.abhi),
+	ssa.blockARM64FGT:    (arm64.abgt, arm64.able),
+	ssa.blockARM64LTnoov: (arm64.abmi, arm64.abpl),
+	ssa.blockARM64GEnoov: (arm64.abpl, arm64.abmi),
+})
+
+// To model a 'LEnoov' ('<=' without overflow checking) branching.
+var leJumps = [2][2]ssagen.IndexJump([
+	[{jump: arm64.abeq, index: 0}, {jump: arm64.abpl, index: 1}], // next == b.Succs[0]
+	[{jump: arm64.abmi, index: 0}, {jump: arm64.abeq, index: 0}], // next == b.Succs[1]
+])
+
+// To model a 'GTnoov' ('>' without overflow checking) branching.
+var gtJumps = [2][2]ssagen.IndexJump([
+	[{jump: arm64.abmi, index: 1}, {jump: arm64.abeq, index: 1}], // next == b.Succs[0]
+	[{jump: arm64.abeq, index: 1}, {jump: arm64.abpl, index: 0}], // next == b.Succs[1]
+])
+
+fn ssaGenBlock(s *ssagen.State, b, next *ssa.Block) {
+	switch b.kind {
+	case ssa.blockPlain, ssa.blockDefer:
+		if b.succs[0].block() != next {
+			p := s.prog(obj.ajmp)
+			p.to.Type = obj.type_BRANCH
+			s.branches = append(s.branches, ssagen.Branch(p: p, b: b.succs[0].block()))
+		}
+
+	case ssa.blockExit, ssa.blockRetJmp:
+
+	case ssa.blockRet:
+		s.prog(obj.aret)
+
+	case ssa.blockARM64EQ, ssa.blockARM64NE,
+		ssa.blockARM64LT, ssa.blockARM64GE,
+		ssa.blockARM64LE, ssa.blockARM64GT,
+		ssa.blockARM64ULT, ssa.blockARM64UGT,
+		ssa.blockARM64ULE, ssa.blockARM64UGE,
+		ssa.blockARM64Z, ssa.blockARM64NZ,
+		ssa.blockARM64ZW, ssa.blockARM64NZW,
+		ssa.blockARM64FLT, ssa.blockARM64FGE,
+		ssa.blockARM64FLE, ssa.blockARM64FGT,
+		ssa.blockARM64LTnoov, ssa.blockARM64GEnoov:
+		jmp := blockJump[b.kind]
+		var p *obj.Prog
+		switch next {
+		case b.succs[0].block():
+			p = s.br(jmp.invasm, b.succs[1].block())
+		case b.succs[1].block():
+			p = s.br(jmp.asm, b.succs[0].block())
+		default:
+			if b.likely != ssa.branchUnlikely {
+				p = s.br(jmp.asm, b.succs[0].block())
+				s.br(obj.ajmp, b.succs[1].block())
+			} else {
+				p = s.br(jmp.invasm, b.succs[1].block())
+				s.br(obj.ajmp, b.succs[0].block())
+			}
+		}
+		if !b.controls[0].Type.isFlags() {
+			p.from.Type = obj.type_REG
+			p.from.reg = b.controls[0].reg()
+		}
+	case ssa.blockARM64TBZ, ssa.blockARM64TBNZ:
+		jmp := blockJump[b.kind]
+		var p *obj.Prog
+		switch next {
+		case b.succs[0].block():
+			p = s.br(jmp.invasm, b.succs[1].block())
+		case b.succs[1].block():
+			p = s.br(jmp.asm, b.succs[0].block())
+		default:
+			if b.likely != ssa.branchUnlikely {
+				p = s.br(jmp.asm, b.succs[0].block())
+				s.br(obj.ajmp, b.succs[1].block())
+			} else {
+				p = s.br(jmp.invasm, b.succs[1].block())
+				s.br(obj.ajmp, b.succs[0].block())
+			}
+		}
+		p.from.offset = b.auxInt
+		p.from.Type = obj.type_CONST
+		p.reg = b.controls[0].reg()
+
+	case ssa.blockARM64LEnoov:
+		s.combJump(b, next, &leJumps)
+	case ssa.blockARM64GTnoov:
+		s.combJump(b, next, &gtJumps)
+
+	case ssa.blockARM64JUMPTABLE:
+		// MOVD	(TABLE)(IDX<<3), Rtmp
+		// JMP	(Rtmp)
+		p := s.prog(arm64.amovd)
+		p.from = genIndexedOperand(ssa.opARM64MOVDloadidx8, b.controls[1].reg(), b.controls[0].reg())
+		p.to.Type = obj.type_REG
+		p.to.reg = arm64.regtmp
+		p = s.prog(obj.ajmp)
+		p.to.Type = obj.type_MEM
+		p.to.reg = arm64.regtmp
+		// Save jump tables for later resolution of the target blocks.
+		s.jumpTables = append(s.jumpTables, b)
+
+	default:
+		b.fatalf("branch not implemented: %s", b.longString())
+	}
+}
+
+fn loadRegResult(s *ssagen.State, f *ssa.Func, t *types.Type, reg i16, n *ir.Name, off i64) *obj.Prog {
+	p := s.prog(loadByType(t))
+	p.from.Type = obj.type_MEM
+	p.from.name = obj.name_AUTO
+	p.from.sym = n.linksym()
+	p.from.offset = n.frameOffset() + off
+	p.to.Type = obj.type_REG
+	p.to.reg = reg
+	return p
+}
+
+fn spillArgReg(pp *objw.Progs, p *obj.Prog, f *ssa.Func, t *types.Type, reg i16, n *ir.Name, off i64) *obj.Prog {
+	p_ := p
+	p_ = pp.append(p_, storeByType(t), obj.type_REG, reg, 0, obj.type_MEM, 0, n.frameOffset()+off)
+	p_.to.name = obj.name_PARAM
+	p_.to.sym = n.linksym()
+	p_.pos = p_.pos.withNotStmt()
+	return p_
+}
+
+// zero16 zeroes 16 bytes at reg+off.
+// If postInc is true, increment reg by 16.
+fn zero16(s *ssagen.State, reg i16, off i64, postInc bool) {
+	//   STP     (ZR, ZR), off(reg)
+	p := s.prog(arm64.astp)
+	p.from.Type = obj.type_REGREG
+	p.from.reg = arm64.regzero
+	p.from.offset = i64(arm64.regzero)
+	p.to.Type = obj.type_MEM
+	p.to.reg = reg
+	p.to.offset = off
+	if postInc {
+		if off != 0 {
+			panic("can't postinc with non-zero offset")
+		}
+		//   STP.P  (ZR, ZR), 16(reg)
+		p.scond = arm64.c_XPOST
+		p.to.offset = 16
+	}
+}
+
+// zero8 zeroes 8 bytes at reg+off.
+fn zero8(s *ssagen.State, reg i16, off i64) {
+	//   MOVD     ZR, off(reg)
+	p := s.prog(arm64.amovd)
+	p.from.Type = obj.type_REG
+	p.from.reg = arm64.regzero
+	p.to.Type = obj.type_MEM
+	p.to.reg = reg
+	p.to.offset = off
+}
+
+// move32 copies 32 bytes at src+off to dst+off.
+// Uses registers tmp1 and tmp2.
+// If postInc is true, increment src and dst by 32.
+fn move32(s *ssagen.State, src, dst, tmp1, tmp2 i16, off i64, postInc bool) {
+	// FLDPQ   off(src), (tmp1, tmp2)
+	ld := s.prog(arm64.afldpq)
+	ld.from.Type = obj.type_MEM
+	ld.from.reg = src
+	ld.from.offset = off
+	ld.to.Type = obj.type_REGREG
+	ld.to.reg = tmp1
+	ld.to.offset = i64(tmp2)
+	// FSTPQ   (tmp1, tmp2), off(dst)
+	st := s.prog(arm64.afstpq)
+	st.from.Type = obj.type_REGREG
+	st.from.reg = tmp1
+	st.from.offset = i64(tmp2)
+	st.to.Type = obj.type_MEM
+	st.to.reg = dst
+	st.to.offset = off
+	if postInc {
+		if off != 0 {
+			panic("can't postinc with non-zero offset")
+		}
+		ld.scond = arm64.c_XPOST
+		st.scond = arm64.c_XPOST
+		ld.from.offset = 32
+		st.to.offset = 32
+	}
+}
+
+// move16 copies 16 bytes at src+off to dst+off.
+// Uses register tmp1
+// If postInc is true, increment src and dst by 16.
+fn move16(s *ssagen.State, src, dst, tmp1 i16, off i64, postInc bool) {
+	// FMOVQ     off(src), tmp1
+	ld := s.prog(arm64.afmovq)
+	ld.from.Type = obj.type_MEM
+	ld.from.reg = src
+	ld.from.offset = off
+	ld.to.Type = obj.type_REG
+	ld.to.reg = tmp1
+	// FMOVQ     tmp1, off(dst)
+	st := s.prog(arm64.afmovq)
+	st.from.Type = obj.type_REG
+	st.from.reg = tmp1
+	st.to.Type = obj.type_MEM
+	st.to.reg = dst
+	st.to.offset = off
+	if postInc {
+		if off != 0 {
+			panic("can't postinc with non-zero offset")
+		}
+		ld.scond = arm64.c_XPOST
+		st.scond = arm64.c_XPOST
+		ld.from.offset = 16
+		st.to.offset = 16
+	}
+}
+
+// move8 copies 8 bytes at src+off to dst+off.
+// Uses register tmp.
+fn move8(s *ssagen.State, src, dst, tmp i16, off i64) {
+	// MOVD    off(src), tmp
+	ld := s.prog(arm64.amovd)
+	ld.from.Type = obj.type_MEM
+	ld.from.reg = src
+	ld.from.offset = off
+	ld.to.Type = obj.type_REG
+	ld.to.reg = tmp
+	// MOVD    tmp, off(dst)
+	st := s.prog(arm64.amovd)
+	st.from.Type = obj.type_REG
+	st.from.reg = tmp
+	st.to.Type = obj.type_MEM
+	st.to.reg = dst
+	st.to.offset = off
+}

@@ -96,8 +96,24 @@ func rewriteTypeSwitches(name string, src []byte) ([]byte, []string, error) {
 			return true
 		}
 		if s.Init != nil {
-			todo = append(todo, s.Pos().String())
-			return true
+			// switch init; v := x.(type) { ... } is
+			// { init; switch v := x; typeof(v) { ... } }.
+			is := off(syntax.StartPos(s.Init))
+			gs := off(syntax.StartPos(g.X))
+			if g.Lhs != nil {
+				gs = off(g.Lhs.Pos())
+			}
+			semi := bytes.LastIndexByte(src[:gs], ';')
+			ss := off(s.Pos())
+			if semi < is || !s.Rbrace.IsKnown() {
+				todo = append(todo, s.Pos().String())
+				return true
+			}
+			rb := off(s.Rbrace)
+			edits = append(edits,
+				edit{ss, ss, "{\n" + string(src[is:semi]) + "\n"},
+				edit{is, semi + 1, ""},
+				edit{rb + 1, rb + 1, "\n}"})
 		}
 		xs := off(syntax.StartPos(g.X))
 		end := bytes.Index(src[xs:], []byte(".(type)"))
@@ -124,7 +140,7 @@ func rewriteTypeSwitches(name string, src []byte) ([]byte, []string, error) {
 		edits = append(edits, edit{start, end + len(".(type)"), text})
 		return true
 	})
-	sort.Slice(edits, func(i, j int) bool { return edits[i].start > edits[j].start })
+	sort.SliceStable(edits, func(i, j int) bool { return edits[i].start > edits[j].start })
 	out := append([]byte(nil), src...)
 	for _, e := range edits {
 		out = append(out[:e.start], append([]byte(e.text), out[e.end:]...)...)

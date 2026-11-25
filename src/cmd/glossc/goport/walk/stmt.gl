@@ -1,0 +1,233 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package walk
+
+import (
+	"cmd/glossc/goport/base"
+	"cmd/glossc/goport/ir"
+)
+
+// The result of walkStmt MUST be assigned back to n, e.g.
+//
+//	n.Left = walkStmt(n.Left)
+fn walkStmt(n ir.Node) ir.Node {
+	n_ := n
+	if n_ == nil {
+		return n_
+	}
+
+	ir.setPos(n_)
+
+	walkStmtList(n_.init())
+
+	switch n_.op() {
+	default:
+		if n_.op() == ir.oname {
+			n := n_.(*ir.Name)
+			base.errorf("%v is not a top level statement", n.sym())
+		} else {
+			base.errorf("%v is not a top level statement", n_.op())
+		}
+		ir.dump("nottop", n_)
+		return n_
+
+	case ir.oas,
+		ir.oasop,
+		ir.oas2,
+		ir.oas2DOTTYPE,
+		ir.oas2RECV,
+		ir.oas2FUNC,
+		ir.oas2MAPR,
+		ir.oclear,
+		ir.oclose,
+		ir.ocopy,
+		ir.ocallinter,
+		ir.ocall,
+		ir.ocallfunc,
+		ir.odelete,
+		ir.osend,
+		ir.oprint,
+		ir.oprintln,
+		ir.opanic,
+		ir.orecover,
+		ir.ogetg:
+		if n_.typecheck() == 0 {
+			base.fatalf("missing typecheck: %+v", n_)
+		}
+
+		init := ir.takeInit(n_)
+		n_ = walkExpr(n_, &init)
+		if n_.op() == ir.oname {
+			// copy rewrote to a statement list and a temp for the length.
+			// Throw away the temp to avoid plain values as statements.
+			n_ = ir.newBlockStmt(n_.pos(), init)
+			init = nil
+		}
+		if len(init) > 0 {
+			switch n_.op() {
+			case ir.oas, ir.oas2, ir.oblock:
+				n_.(ir.InitNode).ptrInit().prepend(init...)
+
+			default:
+				init.append(n_)
+				n_ = ir.newBlockStmt(n_.pos(), init)
+			}
+		}
+		return n_
+
+	// special case for a receive where we throw away
+	// the value received.
+	case ir.orecv:
+		n := n_.(*ir.UnaryExpr)
+		return walkRecv(n)
+
+	case ir.obreak,
+		ir.ocontinue,
+		ir.ofall,
+		ir.ogoto,
+		ir.olabel,
+		ir.ojumptable,
+		ir.ointerfaceswitch,
+		ir.odcl,
+		ir.ochecknil:
+		return n_
+
+	case ir.oblock:
+		n := n_.(*ir.BlockStmt)
+		walkStmtList(n.list)
+		return n
+
+	case ir.ocase:
+		base.errorf("case statement out of place")
+		panic("unreachable")
+
+	case ir.odefer:
+		n_ft := n_.(*ir.GoDeferStmt)
+		ir.curFunc.setHasDefer(true)
+		ir.curFunc.numDefers++
+		if ir.curFunc.numDefers > maxOpenDefers || n_ft.deferAt != nil {
+			// Don't allow open-coded defers if there are more than
+			// 8 defers in the function, since we use a single
+			// byte to record active defers.
+			// Also don't allow if we need to use deferprocat.
+			ir.curFunc.setOpenCodedDeferDisallowed(true)
+		}
+		if n_ft.miniStmt.miniNode.esc() != ir.escNever {
+			// If n.Esc is not EscNever, then this defer occurs in a loop,
+			// so open-coded defers cannot be used in this function.
+			ir.curFunc.setOpenCodedDeferDisallowed(true)
+		}
+		{
+n := n_.(*ir.GoDeferStmt)
+		return walkGoDefer(n)
+}
+	case ir.ogo:
+		n := n_.(*ir.GoDeferStmt)
+		return walkGoDefer(n)
+
+	case ir.ofor:
+		n := n_.(*ir.ForStmt)
+		return walkFor(n)
+
+	case ir.oif:
+		n := n_.(*ir.IfStmt)
+		return walkIf(n)
+
+	case ir.oreturn:
+		n := n_.(*ir.ReturnStmt)
+		return walkReturn(n)
+
+	case ir.otailcall:
+		n := n_.(*ir.TailCallStmt)
+
+		var init ir.Nodes
+		n.call.fun = walkExpr(n.call.fun, &init)
+
+		if len(init) > 0 {
+			init.append(n)
+			return ir.newBlockStmt(n.miniStmt.miniNode.pos(), init)
+		}
+		return n
+
+	case ir.oinlmark:
+		n := n_.(*ir.InlineMarkStmt)
+		return n
+
+	case ir.oselect:
+		n := n_.(*ir.SelectStmt)
+		walkSelect(n)
+		return n
+
+	case ir.oswitch:
+		n := n_.(*ir.SwitchStmt)
+		walkSwitch(n)
+		return n
+
+	case ir.orange:
+		n := n_.(*ir.RangeStmt)
+		return walkRange(n)
+	}
+
+	// No return! Each case must return (or panic),
+	// to avoid confusion about what gets returned
+	// in the presence of type assertions.
+}
+
+fn walkStmtList(s []ir.Node) {
+	for i := range s {
+		s[i] = walkStmt(s[i])
+	}
+}
+
+// walkFor walks an OFOR node.
+fn walkFor(n *ir.ForStmt) ir.Node {
+	if n.cond != nil {
+		init := ir.takeInit(n.cond)
+		walkStmtList(init)
+		n.cond = walkExpr(n.cond, &init)
+		n.cond = ir.initExpr(init, n.cond)
+	}
+
+	n.post = walkStmt(n.post)
+	walkStmtList(n.body)
+	return n
+}
+
+// validGoDeferCall reports whether call is a valid call to appear in
+// a go or defer statement; that is, whether it's a regular function
+// call without arguments or results.
+fn validGoDeferCall(call ir.Node) bool {
+	if call, ok := call.(*ir.CallExpr); ok && call.miniExpr.miniNode.op() == ir.ocallfunc && len(call.keepAlive) == 0 {
+		sig := call.fun.Type()
+		return sig.numParams()+sig.numResults() == 0
+	}
+	return false
+}
+
+// walkGoDefer walks an OGO or ODEFER node.
+fn walkGoDefer(n *ir.GoDeferStmt) ir.Node {
+	if !validGoDeferCall(n.call) {
+		base.fatalfAt(n.miniStmt.miniNode.pos(), "invalid %v call: %v", n.miniStmt.miniNode.op(), n.call)
+	}
+
+	var init ir.Nodes
+
+	call := n.call.(*ir.CallExpr)
+	call.fun = walkExpr(call.fun, &init)
+
+	if len(init) > 0 {
+		init.append(n)
+		return ir.newBlockStmt(n.miniStmt.miniNode.pos(), init)
+	}
+	return n
+}
+
+// walkIf walks an OIF node.
+fn walkIf(n *ir.IfStmt) ir.Node {
+	n.cond = walkExpr(n.cond, n.miniStmt.ptrInit())
+	walkStmtList(n.body)
+	walkStmtList(n.Else)
+	return n
+}

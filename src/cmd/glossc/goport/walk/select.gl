@@ -1,0 +1,303 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package walk
+
+import (
+	"cmd/glossc/goport/base"
+	"cmd/glossc/goport/ir"
+	"cmd/glossc/goport/typecheck"
+	"cmd/glossc/goport/types"
+	"cmd/glossc/goport/internal/src"
+)
+
+fn walkSelect(sel *ir.SelectStmt) {
+	lno := ir.setPos(sel)
+	if sel.miniStmt.miniNode.walked() {
+		base.fatalf("double walkSelect")
+	}
+	sel.miniStmt.miniNode.setWalked(true)
+
+	init := ir.takeInit(sel)
+
+	init = append(init, walkSelectCases(sel.cases)...)
+	sel.cases = nil
+
+	sel.compiled = init
+	walkStmtList(sel.compiled)
+
+	base.pos = lno
+}
+
+fn walkSelectCases(cases []*ir.CommClause) []ir.Node {
+	ncas := len(cases)
+	sellineno := base.pos
+
+	// optimization: zero-case select
+	if ncas == 0 {
+		return []ir.Node([mkcallstmt("block")])
+	}
+
+	// optimization: one-case select: single op.
+	if ncas == 1 {
+		cas := cases[0]
+		ir.setPos(cas)
+		l := cas.miniStmt.init()
+		if cas.comm != nil { // not default:
+			n := cas.comm
+			l = append(l, ir.takeInit(n)...)
+			switch n.op() {
+			default:
+				base.fatalf("select %v", n.op())
+
+			case ir.osend:
+				// already ok
+
+			case ir.oselrecv2:
+				r := n.(*ir.AssignListStmt)
+				if ir.isBlank(r.lhs[0]) && ir.isBlank(r.lhs[1]) {
+					n = r.rhs[0]
+					break
+				}
+				r.setOp(ir.oas2RECV)
+			}
+
+			l = append(l, n)
+		}
+
+		l = append(l, cas.body...)
+		l = append(l, ir.newBranchStmt(base.pos, ir.obreak, nil))
+		return l
+	}
+
+	// convert case value arguments to addresses.
+	// this rewrite is used by both the general code and the next optimization.
+	var dflt *ir.CommClause
+	for _, cas := range cases {
+		ir.setPos(cas)
+		n := cas.comm
+		if n == nil {
+			dflt = cas
+			continue
+		}
+		switch n.op() {
+		case ir.osend:
+			n := n.(*ir.SendStmt)
+			n.value = typecheck.nodAddr(n.value)
+			n.value = typecheck.expr(n.value)
+
+		case ir.oselrecv2:
+			n := n.(*ir.AssignListStmt)
+			if !ir.isBlank(n.lhs[0]) {
+				n.lhs[0] = typecheck.nodAddr(n.lhs[0])
+				n.lhs[0] = typecheck.expr(n.lhs[0])
+			}
+		}
+	}
+
+	// optimization: two-case select but one is default: single non-blocking op.
+	if ncas == 2 && dflt != nil {
+		cas := cases[0]
+		if cas == dflt {
+			cas = cases[1]
+		}
+
+		n := cas.comm
+		ir.setPos(n)
+		r := ir.newIfStmt(base.pos, nil, nil, nil)
+		r.miniStmt.setInit(cas.miniStmt.init())
+		var cond ir.Node
+		switch n.op() {
+		default:
+			base.fatalf("select %v", n.op())
+
+		case ir.osend:
+			// if selectnbsend(c, v) { body } else { default body }
+			n := n.(*ir.SendStmt)
+			ch := n.Chan
+			cond = mkcall1(chanfn("selectnbsend", 2, ch.Type()), types.types[types.tbool], r.miniStmt.ptrInit(), ch, n.value)
+
+		case ir.oselrecv2:
+			n := n.(*ir.AssignListStmt)
+			recv := n.rhs[0].(*ir.UnaryExpr)
+			ch := recv.x
+			elem := n.lhs[0]
+			if ir.isBlank(elem) {
+				elem = typecheck.nodNil()
+			}
+			cond = typecheck.tempAt(base.pos, ir.curFunc, types.types[types.tbool])
+			fn_ := chanfn("selectnbrecv", 2, ch.Type())
+			call := mkcall1(fn_, fn_.Type().resultsTuple(), r.miniStmt.ptrInit(), elem, ch)
+			as := ir.newAssignListStmt(r.miniStmt.miniNode.pos(), ir.oas2, []ir.Node([cond, n.lhs[1]]), []ir.Node([call]))
+			r.miniStmt.ptrInit().append(typecheck.stmt(as))
+		}
+
+		r.cond = typecheck.expr(cond)
+		r.body = cas.body
+		r.Else = append(dflt.miniStmt.init(), dflt.body...)
+		return []ir.Node([r, ir.newBranchStmt(base.pos, ir.obreak, nil)])
+	}
+
+	if dflt != nil {
+		ncas--
+	}
+	casorder := make([]*ir.CommClause, ncas)
+	nsends, nrecvs := 0, 0
+
+	var init []ir.Node
+
+	// generate sel-struct
+	base.pos = sellineno
+	selv := typecheck.tempAt(base.pos, ir.curFunc, types.newArray(scasetype(), i64(ncas)))
+	init = append(init, typecheck.stmt(ir.newAssignStmt(base.pos, selv, nil)))
+
+	// No initialization for order; runtime.selectgo is responsible for that.
+	order := typecheck.tempAt(base.pos, ir.curFunc, types.newArray(types.types[types.tuint16], 2*i64(ncas)))
+
+	var pc0, pcs ir.Node
+	if base.flag.race {
+		pcs = typecheck.tempAt(base.pos, ir.curFunc, types.newArray(types.types[types.tuintptr], i64(ncas)))
+		pc0 = typecheck.expr(typecheck.nodAddr(ir.newIndexExpr(base.pos, pcs, ir.newInt(base.pos, 0))))
+	} else {
+		pc0 = typecheck.nodNil()
+	}
+
+	// register cases
+	for _, cas := range cases {
+		ir.setPos(cas)
+
+		init = append(init, ir.takeInit(cas)...)
+
+		n := cas.comm
+		if n == nil { // default:
+			continue
+		}
+
+		var i int
+		var c, elem ir.Node
+		switch n.op() {
+		default:
+			base.fatalf("select %v", n.op())
+		case ir.osend:
+			n := n.(*ir.SendStmt)
+			i = nsends
+			nsends++
+			c = n.Chan
+			elem = n.value
+		case ir.oselrecv2:
+			n := n.(*ir.AssignListStmt)
+			nrecvs++
+			i = ncas - nrecvs
+			recv := n.rhs[0].(*ir.UnaryExpr)
+			c = recv.x
+			elem = n.lhs[0]
+		}
+
+		casorder[i] = cas
+
+		setField := fn(f string, val ir.Node) {
+			r := ir.newAssignStmt(base.pos, ir.newSelectorExpr(base.pos, ir.odot, ir.newIndexExpr(base.pos, selv, ir.newInt(base.pos, i64(i))), typecheck.lookup(f)), val)
+			init = append(init, typecheck.stmt(r))
+		}
+
+		c = typecheck.convNop(c, types.types[types.tunsafeptr])
+		setField("c", c)
+		if !ir.isBlank(elem) {
+			elem = typecheck.convNop(elem, types.types[types.tunsafeptr])
+			setField("elem", elem)
+		}
+
+		// TODO(mdempsky): There should be a cleaner way to
+		// handle this.
+		if base.flag.race {
+			r := mkcallstmt("selectsetpc", typecheck.nodAddr(ir.newIndexExpr(base.pos, pcs, ir.newInt(base.pos, i64(i)))))
+			init = append(init, r)
+		}
+	}
+	if nsends+nrecvs != ncas {
+		base.fatalf("walkSelectCases: miscount: %v + %v != %v", nsends, nrecvs, ncas)
+	}
+
+	// run the select
+	base.pos = sellineno
+	chosen := typecheck.tempAt(base.pos, ir.curFunc, types.types[types.tint])
+	recvOK := typecheck.tempAt(base.pos, ir.curFunc, types.types[types.tbool])
+	r := ir.newAssignListStmt(base.pos, ir.oas2, nil, nil)
+	r.lhs = []ir.Node([chosen, recvOK])
+	fn_ := typecheck.lookupRuntime("selectgo")
+	var fnInit ir.Nodes
+	r.rhs = []ir.Node([mkcall1(fn_, fn_.miniExpr.Type().resultsTuple(), &fnInit, bytePtrToIndex(selv, 0), bytePtrToIndex(order, 0), pc0, ir.newInt(base.pos, i64(nsends)), ir.newInt(base.pos, i64(nrecvs)), ir.newBool(base.pos, dflt == nil))])
+	init = append(init, fnInit...)
+	init = append(init, typecheck.stmt(r))
+
+	// selv, order, and pcs (if race) are no longer alive after selectgo.
+
+	// dispatch cases
+	dispatch := fn(cond ir.Node, cas *ir.CommClause) {
+	cond_ := cond
+		var list ir.Nodes
+
+		if n := cas.comm; n != nil && n.op() == ir.oselrecv2 {
+			n := n.(*ir.AssignListStmt)
+			if !ir.isBlank(n.lhs[1]) {
+				x := ir.newAssignStmt(base.pos, n.lhs[1], recvOK)
+				list.append(typecheck.stmt(x))
+			}
+		}
+
+		list.append(cas.body.take()...)
+		list.append(ir.newBranchStmt(base.pos, ir.obreak, nil))
+
+		var r ir.Node
+		if cond_ != nil {
+			cond_ = typecheck.expr(cond_)
+			cond_ = typecheck.defaultLit(cond_, nil)
+			r = ir.newIfStmt(base.pos, cond_, list, nil)
+		} else {
+			r = ir.newBlockStmt(base.pos, list)
+		}
+
+		init = append(init, r)
+	}
+
+	if dflt != nil {
+		ir.setPos(dflt)
+		dispatch(ir.newBinaryExpr(base.pos, ir.olt, chosen, ir.newInt(base.pos, 0)), dflt)
+	}
+	for i, cas := range casorder {
+		ir.setPos(cas)
+		if i == len(casorder)-1 {
+			dispatch(nil, cas)
+			break
+		}
+		dispatch(ir.newBinaryExpr(base.pos, ir.oeq, chosen, ir.newInt(base.pos, i64(i))), cas)
+	}
+
+	return init
+}
+
+// bytePtrToIndex returns a Node representing "(*byte)(&n[i])".
+fn bytePtrToIndex(n ir.Node, i i64) ir.Node {
+	s := typecheck.nodAddr(ir.newIndexExpr(base.pos, n, ir.newInt(base.pos, i)))
+	t := types.newPtr(types.types[types.tuint8])
+	return typecheck.convNop(s, t)
+}
+
+var scase *types.Type
+
+// Keep in sync with src/runtime/select.go.
+fn scasetype() *types.Type {
+	if scase == nil {
+		n := ir.newDeclNameAt(src.noXPos, ir.otype, ir.pkgs.runtime.lookup("scase"))
+		scase = types.newNamed(n)
+		n.miniExpr.setType(scase)
+		n.miniExpr.miniNode.setTypecheck(1)
+
+		scase.setUnderlying(types.newStruct([]*types.Field([
+			types.newField(base.pos, typecheck.lookup("c"), types.types[types.tunsafeptr]),
+			types.newField(base.pos, typecheck.lookup("elem"), types.types[types.tunsafeptr]),
+		])))
+	}
+	return scase
+}

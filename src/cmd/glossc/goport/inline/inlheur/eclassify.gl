@@ -1,0 +1,248 @@
+// Copyright 2023 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package inlheur
+
+import (
+	"cmd/glossc/goport/ir"
+	"fmt"
+	"os"
+)
+
+// ShouldFoldIfNameConstant analyzes expression tree 'e' to see
+// whether it contains only combinations of simple references to all
+// of the names in 'names' with selected constants + operators. The
+// intent is to identify expression that could be folded away to a
+// constant if the value of 'n' were available. Return value is TRUE
+// if 'e' does look foldable given the value of 'n', and given that
+// 'e' actually makes reference to 'n'. Some examples where the type
+// of "n" is int64, type of "s" is string, and type of "p" is *byte:
+//
+//	Simple?		Expr
+//	yes			n<10
+//	yes			n*n-100
+//	yes			(n < 10 || n > 100) && (n >= 12 || n <= 99 || n != 101)
+//	yes			s == "foo"
+//	yes			p == nil
+//	no			n<foo()
+//	no			n<1 || n>m
+//	no			float32(n)<1.0
+//	no			*p == 1
+//	no			1 + 100
+//	no			1 / n
+//	no			1 + unsafe.Sizeof(n)
+//
+// To avoid complexities (e.g. nan, inf) we stay way from folding and
+// floating point or complex operations (integers, bools, and strings
+// only). We also try to be conservative about avoiding any operation
+// that might result in a panic at runtime, e.g. for "n" with type
+// int64:
+//
+//	1<<(n-9) < 100/(n<<9999)
+//
+// we would return FALSE due to the negative shift count and/or
+// potential divide by zero.
+pub fn shouldFoldIfNameConstant(n ir.Node, names []*ir.Name) bool {
+	cl := makeExprClassifier(names)
+	var doNode fn(ir.Node) bool
+	doNode = fn(n ir.Node) bool {
+		ir.doChildren(n, doNode)
+		cl.visit(n)
+		return false
+	}
+	doNode(n)
+	if cl.getdisp(n) != exprSimple {
+		return false
+	}
+	for _, v := range cl.names {
+		if !v {
+			return false
+		}
+	}
+	return true
+}
+
+// exprClassifier holds intermediate state about nodes within an
+// expression tree being analyzed by ShouldFoldIfNameConstant. Here
+// "name" is the name node passed in, and "disposition" stores the
+// result of classifying a given IR node.
+struct ExprClassifier {
+	names       map<*ir.Name, bool>
+	disposition map<ir.Node, Disp>
+
+	// Visit sets the classification for 'n' based on the previously
+	// calculated classifications for n's children, as part of a bottom-up
+	// walk over an expression tree.
+	pub mut fn visit(n ir.Node) {
+
+		ndisp := exprNoInfo
+
+		binparts := fn(n ir.Node) (ir.Node, ir.Node) {
+			if lex, ok := n.(*ir.LogicalExpr); ok {
+				return lex.x, lex.y
+			} else if bex, ok := n.(*ir.BinaryExpr); ok {
+				return bex.x, bex.y
+			} else {
+				panic("bad")
+			}
+		}
+
+		t := n.Type()
+		if t == nil {
+			if debugTrace&debugTraceExprClassify != 0 {
+				fmt.fprintf(os.stderr, "=-= *** untyped op=%s\n",
+					n.op().string())
+			}
+		} else if t.isInteger() || t.isString() || t.isBoolean() || t.hasNil() {
+			switch n.op() {
+			// FIXME: maybe add support for OADDSTR?
+			case ir.onil:
+				ndisp = exprLiterals
+
+			case ir.oliteral:
+				if _, ok := n.(*ir.BasicLit); ok {
+				} else {
+					panic("unexpected")
+				}
+				ndisp = exprLiterals
+
+			case ir.oname:
+				nn := n.(*ir.Name)
+				if _, ok := self.names[nn]; ok {
+					ndisp = exprSimple
+					self.names[nn] = true
+				} else {
+					sv := ir.staticValue(n)
+					if sv.op() == ir.oname {
+						nn = sv.(*ir.Name)
+					}
+					if _, ok := self.names[nn]; ok {
+						ndisp = exprSimple
+						self.names[nn] = true
+					}
+				}
+
+			case ir.onot,
+				ir.oplus,
+				ir.oneg:
+				uex := n.(*ir.UnaryExpr)
+				ndisp = self.getdisp(uex.x)
+
+			case ir.oeq,
+				ir.one,
+				ir.olt,
+				ir.ogt,
+				ir.oge,
+				ir.ole:
+				// compare ops
+				x, y := binparts(n)
+				ndisp = self.dispmeet(x, y)
+				if debugTrace&debugTraceExprClassify != 0 {
+					fmt.fprintf(os.stderr, "=-= meet(%s,%s) = %s for op=%s\n",
+						self.getdisp(x), self.getdisp(y), self.dispmeet(x, y),
+						n.op().string())
+				}
+			case ir.olsh,
+				ir.orsh,
+				ir.odiv,
+				ir.omod:
+				x, y := binparts(n)
+				if self.getdisp(y) == exprLiterals {
+					ndisp = self.dispmeet(x, y)
+				}
+
+			case ir.oadd,
+				ir.osub,
+				ir.oor,
+				ir.oxor,
+				ir.omul,
+				ir.oand,
+				ir.oandnot,
+				ir.oandand,
+				ir.ooror:
+				x, y := binparts(n)
+				if debugTrace&debugTraceExprClassify != 0 {
+					fmt.fprintf(os.stderr, "=-= meet(%s,%s) = %s for op=%s\n",
+						self.getdisp(x), self.getdisp(y), self.dispmeet(x, y),
+						n.op().string())
+				}
+				ndisp = self.dispmeet(x, y)
+			}
+		}
+
+		if debugTrace&debugTraceExprClassify != 0 {
+			fmt.fprintf(os.stderr, "=-= op=%s disp=%v\n", n.op().string(),
+				ndisp.string())
+		}
+
+		self.disposition[n] = ndisp
+	}
+
+	mut fn getdisp(x ir.Node) Disp {
+		if d, ok := self.disposition[x]; ok {
+			return d
+		} else {
+			panic("missing node from disp table")
+		}
+	}
+
+	// dispmeet performs a "meet" operation on the data flow states of
+	// node x and y (where the term "meet" is being drawn from traditional
+	// lattice-theoretical data flow analysis terminology).
+	mut fn dispmeet(x, y ir.Node) Disp {
+		xd := self.getdisp(x)
+		if xd == exprNoInfo {
+			return exprNoInfo
+		}
+		yd := self.getdisp(y)
+		if yd == exprNoInfo {
+			return exprNoInfo
+		}
+		if xd == exprSimple || yd == exprSimple {
+			return exprSimple
+		}
+		if xd != exprLiterals || yd != exprLiterals {
+			panic("unexpected")
+		}
+		return exprLiterals
+	}
+}
+
+type Disp int {
+	pub fn string() string {
+		switch self {
+		case exprNoInfo:
+			return "noinfo"
+		case exprSimple:
+			return "simple"
+		case exprLiterals:
+			return "literals"
+		default:
+			return fmt.sprintf("unknown<%d>", self)
+		}
+	}
+}
+
+const (
+	// no info on this expr
+	exprNoInfo Disp = 0
+
+	// expr contains only literals
+	exprLiterals Disp = 1
+
+	// expr is legal combination of literals and specified names
+	exprSimple Disp = 2
+)
+
+fn makeExprClassifier(names []*ir.Name) *ExprClassifier {
+	m := make(map<*ir.Name, bool>, len(names))
+	for _, n := range names {
+		m[n] = false
+	}
+	return &ExprClassifier(
+		names:       m,
+		disposition: make(map<ir.Node, Disp>),
+	)
+}
+

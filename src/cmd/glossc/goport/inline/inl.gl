@@ -1,0 +1,1404 @@
+// Copyright 2011 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+//
+// The inlining facility makes 2 passes: first CanInline determines which
+// functions are suitable for inlining, and for those that are it
+// saves a copy of the body. Then InlineCalls walks each function body to
+// expand calls to inlinable functions.
+//
+// The Debug.l flag controls the aggressiveness. Note that main() swaps level 0 and 1,
+// making 1 the default and -l disable. Additional levels (beyond -l) may be buggy and
+// are not supported.
+//      0: disabled
+//      1: 80-nodes leaf functions, oneliners, panic, lazy typechecking (default)
+//      2: (unassigned)
+//      3: (unassigned)
+//      4: allow non-leaf functions
+//
+// At some point this may get another default and become switch-offable with -N.
+//
+// The -d typcheckinl flag enables early typechecking of all imported bodies,
+// which is useful to flush out bugs.
+//
+// The Debug.m flag enables diagnostic output.  a single -m is useful for verifying
+// which calls get inlined or not, more is for debugging, and may go away at any point.
+
+package inline
+
+import (
+	"fmt"
+	"go/constant"
+	"internal/buildcfg"
+	"strings"
+
+	"cmd/glossc/goport/base"
+	"cmd/glossc/goport/inline/inlheur"
+	"cmd/glossc/goport/ir"
+	"cmd/glossc/goport/logopt"
+	"cmd/glossc/goport/pgoir"
+	"cmd/glossc/goport/typecheck"
+	"cmd/glossc/goport/types"
+	"cmd/glossc/goport/internal/obj"
+	"cmd/glossc/goport/internal/pgo"
+	"cmd/glossc/goport/internal/src"
+)
+
+// Inlining budget parameters, gathered in one place
+const (
+	inlineMaxBudget       = 80
+	inlineExtraAppendCost = 0
+	// default is to inline if there's at most one call. -l=4 overrides this by using 1 instead.
+	inlineExtraCallCost  = 57              // 57 was benchmarked to provided most benefit with no bad surprises; see https://github.com/golang/go/issues/19348#issuecomment-439370742
+	inlineParamCallCost  = 17              // calling a parameter only costs this much extra (inlining might expose a constant function)
+	inlineExtraPanicCost = 1               // do not penalize inlining panics.
+	inlineExtraThrowCost = inlineMaxBudget // with current (2018-05/1.11) code, inlining runtime.throw does not help.
+
+	inlineBigFunctionNodes      = 5000                 // Functions with this many nodes are considered "big".
+	inlineBigFunctionMaxCost    = 20                   // Max cost of inlinee when inlining into a "big" function.
+	inlineClosureCalledOnceCost = 10 * inlineMaxBudget // if a closure is just called once, inline it.
+)
+
+var (
+	// List of all hot callee nodes.
+	// TODO(prattmic): Make this non-global.
+	candHotCalleeMap = make(map<*pgoir.IRNode, struct{}>)
+
+	// Set of functions that contain hot call sites.
+	hasHotCall = make(map<*ir.Func, struct{}>)
+
+	// List of all hot call sites. CallSiteInfo.Callee is always nil.
+	// TODO(prattmic): Make this non-global.
+	candHotEdgeMap = make(map<pgoir.CallSiteInfo, struct{}>)
+
+	// Threshold in percentage for hot callsite inlining.
+	inlineHotCallSiteThresholdPercent f64
+
+	// Threshold in CDF percentage for hot callsite inlining,
+	// that is, for a threshold of X the hottest callsites that
+	// make up the top X% of total edge weight will be
+	// considered hot for inlining candidates.
+	inlineCDFHotCallSiteThresholdPercent = f64(99)
+
+	// Budget increased due to hotness.
+	inlineHotMaxBudget i32 = 2000
+)
+
+pub fn isPgoHotFunc(fn_ *ir.Func, profile *pgoir.Profile) bool {
+	if profile == nil {
+		return false
+	}
+	if n, ok := profile.weightedCG.irNodes[ir.linkFuncName(fn_)]; ok {
+		_, ok := candHotCalleeMap[n]
+		return ok
+	}
+	return false
+}
+
+pub fn hasPgoHotInline(fn_ *ir.Func) bool {
+	_, has := hasHotCall[fn_]
+	return has
+}
+
+// PGOInlinePrologue records the hot callsites from ir-graph.
+pub fn PGOInlinePrologue(p *pgoir.Profile) {
+	if base.debug.pgoInlineCDFThreshold != "" {
+		if s, err := strconvParseFloat(base.debug.pgoInlineCDFThreshold, 64); err == nil && s >= 0 && s <= 100 {
+			inlineCDFHotCallSiteThresholdPercent = s
+		} else {
+			base.fatalf("invalid PGOInlineCDFThreshold, must be between 0 and 100")
+		}
+	}
+	var hotCallsites []pgo.NamedCallEdge
+	inlineHotCallSiteThresholdPercent, hotCallsites = hotNodesFromCDF(p)
+	if base.debug.pgoDebug > 0 {
+		fmt.printf("hot-callsite-thres-from-CDF=%v\n", inlineHotCallSiteThresholdPercent)
+	}
+
+	if x := base.debug.pgoInlineBudget; x != 0 {
+		inlineHotMaxBudget = i32(x)
+	}
+
+	for _, n := range hotCallsites {
+		// mark inlineable callees from hot edges
+		if callee := p.weightedCG.irNodes[n.calleeName]; callee != nil {
+			candHotCalleeMap[callee] = struct{}()
+		}
+		// mark hot call sites
+		if caller := p.weightedCG.irNodes[n.callerName]; caller != nil && caller.ast != nil {
+			csi := pgoir.CallSiteInfo(lineOffset: n.callSiteOffset, caller: caller.ast)
+			candHotEdgeMap[csi] = struct{}()
+		}
+	}
+
+	if base.debug.pgoDebug >= 3 {
+		fmt.printf("hot-cg before inline in dot format:")
+		p.printWeightedCallGraphDOT(inlineHotCallSiteThresholdPercent)
+	}
+}
+
+// hotNodesFromCDF computes an edge weight threshold and the list of hot
+// nodes that make up the given percentage of the CDF. The threshold, as
+// a percent, is the lower bound of weight for nodes to be considered hot
+// (currently only used in debug prints) (in case of equal weights,
+// comparing with the threshold may not accurately reflect which nodes are
+// considered hot).
+fn hotNodesFromCDF(p *pgoir.Profile) (f64, []pgo.NamedCallEdge) {
+	cum := i64(0)
+	for i, n := range p.profile.namedEdgeMap.byWeight {
+		w := p.profile.namedEdgeMap.weight[n]
+		cum += w
+		if pgo.weightInPercentage(cum, p.profile.totalWeight) > inlineCDFHotCallSiteThresholdPercent {
+			// nodes[:i+1] to include the very last node that makes it to go over the threshold.
+			// (Say, if the CDF threshold is 50% and one hot node takes 60% of weight, we want to
+			// include that node instead of excluding it.)
+			return pgo.weightInPercentage(w, p.profile.totalWeight), p.profile.namedEdgeMap.byWeight[:i+1]
+		}
+	}
+	return 0, p.profile.namedEdgeMap.byWeight
+}
+
+// CanInlineFuncs computes whether a batch of functions are inlinable.
+pub fn canInlineFuncs(funcs []*ir.Func, profile *pgoir.Profile) {
+	if profile != nil {
+		PGOInlinePrologue(profile)
+	}
+
+	if base.flag.lowerL == 0 {
+		return
+	}
+
+	ir.visitFuncsBottomUp(funcs, fn(funcs []*ir.Func, recursive bool) {
+		for _, fn_ := range funcs {
+			canInline(fn_, profile)
+			if inlheur.enabled() {
+				analyzeFuncProps(fn_, profile)
+			}
+		}
+	})
+}
+
+fn simdCreditMultiplier(fn_ *ir.Func) i32 {
+	for _, field := range fn_.Type().recvParamsResults() {
+		if field.Type.isSIMD() {
+			return 3
+		}
+	}
+	// Sometimes code uses closures, that do not take simd
+	// parameters, to perform repetitive SIMD operations.
+	// fn.  These really need to be inlined, or the anticipated
+	// awesome SIMD performance will be missed.
+	for _, v := range fn_.closureVars {
+		if v.miniExpr.Type().isSIMD() {
+			return 16 // <strike>11</strike> 16 ought to be enough.
+		}
+	}
+
+	return 1
+}
+
+// inlineBudget determines the max budget for function 'fn' prior to
+// analyzing the hairiness of the body of 'fn'. We pass in the pgo
+// profile if available (which can change the budget), also a
+// 'relaxed' flag, which expands the budget slightly to allow for the
+// possibility that a call to the function might have its score
+// adjusted downwards. If 'verbose' is set, then print a remark where
+// we boost the budget due to PGO.
+// Note that inlineCostOk has the final say on whether an inline will
+// happen; changes here merely make inlines possible.
+fn inlineBudget(fn_ *ir.Func, profile *pgoir.Profile, relaxed bool, verbose bool) i32 {
+	// Update the budget for profile-guided inlining.
+	budget := i32(inlineMaxBudget)
+
+	budget *= simdCreditMultiplier(fn_)
+
+	if isPgoHotFunc(fn_, profile) {
+		budget = inlineHotMaxBudget
+		if verbose {
+			fmt.printf("hot-node enabled increased budget=%v for func=%v\n", budget, ir.pkgFuncName(fn_))
+		}
+	}
+	if relaxed {
+		budget += inlheur.budgetExpansion(inlineMaxBudget)
+	}
+	if fn_.closureParent != nil {
+		// be very liberal here, if the closure is only called once, the budget is large
+		budget = max(budget, inlineClosureCalledOnceCost)
+	}
+
+	return budget
+}
+
+// CanInline determines whether fn is inlineable.
+// If so, CanInline saves copies of fn.Body and fn.Dcl in fn.Inl.
+// fn and fn.Body will already have been typechecked.
+pub fn canInline(fn_ *ir.Func, profile *pgoir.Profile) {
+	if fn_.nname == nil {
+		base.fatalf("CanInline no nname %+v", fn_)
+	}
+
+	var reason string // reason, if any, that the function was not inlined
+	if base.flag.lowerM > 1 || logopt.enabled() {
+		defer fn() {
+			if reason != "" {
+				if base.flag.lowerM > 1 {
+					fmt.printf("%v: cannot inline %v: %s\n", ir.line(fn_), fn_.nname, reason)
+				}
+				if logopt.enabled() {
+					logopt.logOpt(fn_.miniNode.pos(), "cannotInlineFunction", "inline", ir.funcName(fn_), reason)
+				}
+			}
+		}()
+	}
+
+	reason = inlineImpossible(fn_)
+	if reason != "" {
+		return
+	}
+	if fn_.miniNode.typecheck() == 0 {
+		base.fatalf("CanInline on non-typechecked function %v", fn_)
+	}
+
+	n := fn_.nname
+	if n.Func.inlinabilityChecked() {
+		return
+	}
+	defer n.Func.setInlinabilityChecked(true)
+
+	cc := i32(inlineExtraCallCost)
+	if base.flag.lowerL == 4 {
+		cc = 1 // this appears to yield better performance than 0.
+	}
+
+	// Used a "relaxed" inline budget if the new inliner is enabled.
+	relaxed := inlheur.enabled()
+
+	// Compute the inline budget for this func.
+	budget := inlineBudget(fn_, profile, relaxed, base.debug.pgoDebug > 0)
+
+	// At this point in the game the function we're looking at may
+	// have "stale" autos, vars that still appear in the Dcl list, but
+	// which no longer have any uses in the function body (due to
+	// elimination by deadcode). We'd like to exclude these dead vars
+	// when creating the "Inline.Dcl" field below; to accomplish this,
+	// the hairyVisitor below builds up a map of used/referenced
+	// locals, and we use this map to produce a pruned Inline.Dcl
+	// list. See issue 25459 for more context.
+
+	dbg := ir.matchAstDump(fn_, "inline")
+
+	visitor := HairyVisitor(
+		curFunc:       fn_,
+		debug:         isDebugFn(fn_),
+		isBigFunc:     isBigFunc(fn_),
+		budget:        budget,
+		maxBudget:     budget,
+		extraCallCost: cc,
+		profile:       profile,
+		dbg:           dbg, // Useful for downstream debugging
+	)
+
+	if visitor.tooHairy(fn_) {
+		reason = visitor.reason
+		if dbg {
+			ir.astDump(fn_, "inline, too hairy because "+visitor.reason+", "+ir.funcName(fn_))
+		}
+		return
+	} else if dbg {
+		ir.astDump(fn_, "inline, OK, "+ir.funcName(fn_))
+	}
+
+	n.Func.inl = &ir.Inline(
+		cost:            budget - visitor.budget,
+		dcl:             pruneUnusedAutos(n.Func.dcl, &visitor),
+		haveDcl:         true,
+		canDelayResults: canDelayResults(fn_),
+	)
+	if base.flag.lowerM != 0 || logopt.enabled() {
+		noteInlinableFunc(n, fn_, budget-visitor.budget)
+	}
+}
+
+// noteInlinableFunc issues a message to the user that the specified
+// function is inlinable.
+fn noteInlinableFunc(n *ir.Name, fn_ *ir.Func, cost i32) {
+	if base.flag.lowerM > 1 {
+		fmt.printf("%v: can inline %v with cost %d as: %v { %v }\n", ir.line(fn_), n.diagName(), cost, fn_.Type(), fn_.body)
+	} else if base.flag.lowerM != 0 {
+		fmt.printf("%v: can inline %v\n", ir.line(fn_), n.diagName())
+	}
+	// JSON optimization log output.
+	if logopt.enabled() {
+		logopt.logOpt(fn_.miniNode.pos(), "canInlineFunction", "inline", ir.funcName(fn_), fmt.sprintf("cost: %d", cost))
+	}
+}
+
+// InlineImpossible returns a non-empty reason string if fn is impossible to
+// inline regardless of cost or contents.
+pub fn inlineImpossible(fn_ *ir.Func) string {
+	var reason string // reason, if any, that the function can not be inlined.
+	if fn_.nname == nil {
+		reason = "no name"
+		return reason
+	}
+
+	// If marked "go:noinline", don't inline.
+	if fn_.pragma&ir.noinline != 0 {
+		reason = "marked go:noinline"
+		return reason
+	}
+
+	// If marked "go:norace" and -race compilation, don't inline.
+	if base.flag.race && fn_.pragma&ir.norace != 0 {
+		reason = "marked go:norace with -race compilation"
+		return reason
+	}
+
+	// If marked "go:nocheckptr" and -d checkptr compilation, don't inline.
+	if base.debug.checkptr != 0 && fn_.pragma&ir.noCheckPtr != 0 {
+		reason = "marked go:nocheckptr"
+		return reason
+	}
+
+	// If marked "go:cgo_unsafe_args", don't inline, since the function
+	// makes assumptions about its argument frame layout.
+	if fn_.pragma&ir.cgoUnsafeArgs != 0 {
+		reason = "marked go:cgo_unsafe_args"
+		return reason
+	}
+
+	// If marked as "go:uintptrkeepalive", don't inline, since the keep
+	// alive information is lost during inlining.
+	//
+	// TODO(prattmic): This is handled on calls during escape analysis,
+	// which is after inlining. Move prior to inlining so the keep-alive is
+	// maintained after inlining.
+	if fn_.pragma&ir.uintptrKeepAlive != 0 {
+		reason = "marked as having a keep-alive uintptr argument"
+		return reason
+	}
+
+	// If marked as "go:uintptrescapes", don't inline, since the escape
+	// information is lost during inlining.
+	if fn_.pragma&ir.uintptrEscapes != 0 {
+		reason = "marked as having an escaping uintptr argument"
+		return reason
+	}
+
+	// The nowritebarrierrec checker currently works at function
+	// granularity, so inlining yeswritebarrierrec functions can confuse it
+	// (#22342). As a workaround, disallow inlining them for now.
+	if fn_.pragma&ir.yeswritebarrierrec != 0 {
+		reason = "marked go:yeswritebarrierrec"
+		return reason
+	}
+
+	// If a local function has no fn.Body (is defined outside of Go), cannot inline it.
+	// Imported functions don't have fn.Body but might have inline body in fn.Inl.
+	if len(fn_.body) == 0 && !typecheck.haveInlineBody(fn_) {
+		reason = "no function body"
+		return reason
+	}
+
+	return ""
+}
+
+// canDelayResults reports whether inlined calls to fn can delay
+// declaring the result parameter until the "return" statement.
+fn canDelayResults(fn_ *ir.Func) bool {
+	// We can delay declaring+initializing result parameters if:
+	// (1) there's exactly one "return" statement in the inlined function;
+	// (2) it's not an empty return statement (#44355); and
+	// (3) the result parameters aren't named.
+
+	nreturns := 0
+	ir.visitList(fn_.body, fn(n ir.Node) {
+		if n, ok := n.(*ir.ReturnStmt); ok {
+			nreturns++
+			if len(n.results) == 0 {
+				nreturns++ // empty return statement (case 2)
+			}
+		}
+	})
+
+	if nreturns != 1 {
+		return false // not exactly one return statement (case 1)
+	}
+
+	// temporaries for return values.
+	for _, param := range fn_.Type().results() {
+		if sym := param.sym; sym != nil && !sym.isBlank() {
+			return false // found a named result parameter (case 3)
+		}
+	}
+
+	return true
+}
+
+// hairyVisitor visits a function body to determine its inlining
+// hairiness and whether or not it can be inlined.
+struct HairyVisitor {
+	// This is needed to access the current caller in the doNode function.
+	curFunc       *ir.Func
+	isBigFunc     bool
+	debug         bool
+	budget        i32
+	maxBudget     i32
+	reason        string
+	extraCallCost i32
+	usedLocals    ir.NameSet
+	do            fn(ir.Node) bool
+	profile       *pgoir.Profile
+	dbg           bool
+
+	mut fn tooHairy(fn_ *ir.Func) bool {
+		self.do = self.doNode // cache closure
+		if ir.doChildren(fn_, self.do) {
+			return true
+		}
+		if self.budget < 0 {
+			self.reason = fmt.sprintf("function too complex: cost %d exceeds budget %d", self.maxBudget-self.budget, self.maxBudget)
+			return true
+		}
+		return false
+	}
+
+	// doNode visits n and its children, updates the state in v, and returns true if
+	// n makes the current function too hairy for inlining.
+	mut fn doNode(n ir.Node) bool {
+		if n == nil {
+			return false
+		}
+		if self.debug {
+			fmt.printf("%v: doNode %v budget is %d\n", ir.line(n), n.op(), self.budget)
+		}
+	opSwitch:
+		switch n.op() {
+		// Call is okay if inlinable and we have the budget for the body.
+		case ir.ocallfunc:
+			n := n.(*ir.CallExpr)
+			var cheap bool
+			if n.fun.op() == ir.oname {
+				name := n.fun.(*ir.Name)
+				if name.class == ir.pfunc {
+					s := name.sym()
+					fn_ := s.name
+					switch s.pkg.path {
+					case "internal/abi":
+						switch fn_ {
+						case "NoEscape":
+							// Special case for internal/abi.NoEscape. It does just type
+							// conversions to appease the escape analysis, and doesn't
+							// generate code.
+							cheap = true
+						}
+						if strings.hasPrefix(fn_, "EscapeNonString[") {
+							// internal/abi.EscapeNonString[T] is a compiler intrinsic
+							// implemented in the escape analysis phase.
+							cheap = true
+						}
+					case "internal/runtime/sys":
+						switch fn_ {
+						case "GetCallerPC", "GetCallerSP":
+							// Functions that call GetCallerPC/SP can not be inlined
+							// because users expect the PC/SP of the logical caller,
+							// but GetCallerPC/SP returns the physical caller.
+							self.reason = "call to " + fn_
+							return true
+						}
+					case "go.runtime":
+						switch fn_ {
+						case "throw":
+							// runtime.throw is a "cheap call" like panic in normal code.
+							self.budget -= inlineExtraThrowCost
+							break opSwitch
+						case "panicrangestate":
+							cheap = true
+						case "deferrangefunc":
+							self.reason = "defer call in range func"
+							return true
+						}
+					}
+				}
+				// Special case for coverage counter updates; although
+				// these correspond to real operations, we treat them as
+				// zero cost for the moment. This is due to the existence
+				// of tests that are sensitive to inlining-- if the
+				// insertion of coverage instrumentation happens to tip a
+				// given function over the threshold and move it from
+				// "inlinable" to "not-inlinable", this can cause changes
+				// in allocation behavior, which can then result in test
+				// failures (a good example is the TestAllocations in
+				// crypto/ed25519).
+				if isAtomicCoverageCounterUpdate(n) {
+					return false
+				}
+			}
+			if n.fun.op() == ir.omethexpr {
+				if meth := ir.methodExprName(n.fun); meth != nil {
+					if fn_ := meth.Func; fn_ != nil {
+						s := fn_.sym()
+						if types.runtimeSymName(s) == "heapBits.nextArena" {
+							// Special case: explicitly allow mid-stack inlining of
+							// runtime.heapBits.next even though it calls slow-path
+							// runtime.heapBits.nextArena.
+							cheap = true
+						}
+						// Special case: on architectures that can do unaligned loads,
+						// explicitly mark encoding/binary methods as cheap,
+						// because in practice they are, even though our inlining
+						// budgeting system does not see that. See issue 42958.
+						if base.ctxt.arch.arch.canMergeLoads && s.pkg.path == "encoding/binary" {
+							switch s.name {
+							case "littleEndian.Uint64", "littleEndian.Uint32", "littleEndian.Uint16",
+								"bigEndian.Uint64", "bigEndian.Uint32", "bigEndian.Uint16",
+								"littleEndian.PutUint64", "littleEndian.PutUint32", "littleEndian.PutUint16",
+								"bigEndian.PutUint64", "bigEndian.PutUint32", "bigEndian.PutUint16",
+								"littleEndian.AppendUint64", "littleEndian.AppendUint32", "littleEndian.AppendUint16",
+								"bigEndian.AppendUint64", "bigEndian.AppendUint32", "bigEndian.AppendUint16":
+								cheap = true
+							}
+						}
+					}
+				}
+			}
+
+			// A call to a parameter is optimistically a cheap call, if it's a constant function
+			// perhaps it will inline, it also can simplify escape analysis.
+			extraCost := self.extraCallCost
+
+			if n.fun.op() == ir.oname {
+				name := n.fun.(*ir.Name)
+				if name.class == ir.pfunc {
+					// Special case: on architectures that can do unaligned loads,
+					// explicitly mark internal/byteorder methods as cheap,
+					// because in practice they are, even though our inlining
+					// budgeting system does not see that. See issue 42958.
+					if base.ctxt.arch.arch.canMergeLoads && name.sym().pkg.path == "internal/byteorder" {
+						switch name.sym().name {
+						case "LEUint64", "LEUint32", "LEUint16",
+							"BEUint64", "BEUint32", "BEUint16",
+							"LEPutUint64", "LEPutUint32", "LEPutUint16",
+							"BEPutUint64", "BEPutUint32", "BEPutUint16",
+							"LEAppendUint64", "LEAppendUint32", "LEAppendUint16",
+							"BEAppendUint64", "BEAppendUint32", "BEAppendUint16":
+							cheap = true
+						}
+					}
+				}
+				if name.class == ir.pparam || name.class == ir.pautoheap && name.isClosureVar() {
+					extraCost = min(extraCost, inlineParamCallCost)
+				}
+			}
+
+			if cheap {
+				if self.debug {
+					if ir.isIntrinsicCall(n) {
+						fmt.printf("%v: cheap call is also intrinsic, %v\n", ir.line(n), n)
+					}
+				}
+				break // treat like any other node, that is, cost of 1
+			}
+
+			if ir.isIntrinsicCall(n) {
+				if self.debug {
+					fmt.printf("%v: intrinsic call, %v\n", ir.line(n), n)
+				}
+				break // Treat like any other node.
+			}
+
+			if callee := inlCallee(self.curFunc, n.fun, self.profile, false); callee != nil && typecheck.haveInlineBody(callee) {
+				// Check whether we'd actually inline this call. Set
+				// log == false since we aren't actually doing inlining
+				// yet.
+				if ok, _, _ := canInlineCallExpr(self.curFunc, n, callee, self.isBigFunc, false, false); ok {
+					// mkinlcall would inline this call [1], so use
+					// the cost of the inline body as the cost of
+					// the call, as that is what will actually
+					// appear in the code.
+					//
+					// [1] This is almost a perfect match to the
+					// mkinlcall logic, except that
+					// canInlineCallExpr considers inlining cycles
+					// by looking at what has already been inlined.
+					// Since we haven't done any inlining yet we
+					// will miss those.
+					//
+					// TODO: in the case of a single-call closure, the inlining budget here is potentially much, much larger.
+					//
+					self.budget -= callee.inl.cost
+					break
+				}
+			}
+
+			if self.debug {
+				fmt.printf("%v: costly OCALLFUNC %v\n", ir.line(n), n)
+			}
+
+			// Call cost for non-leaf inlining.
+			self.budget -= extraCost
+
+		case ir.ocallmeth:
+			base.fatalfAt(n.pos(), "OCALLMETH missed by typecheck")
+
+		// Things that are too hairy, irrespective of the budget
+		case ir.ocall, ir.ocallinter:
+			// Call cost for non-leaf inlining.
+			if self.debug {
+				fmt.printf("%v: costly OCALL %v\n", ir.line(n), n)
+			}
+			self.budget -= self.extraCallCost
+
+		case ir.opanic:
+			n := n.(*ir.UnaryExpr)
+			if n.x.op() == ir.oconviface && n.x.(*ir.ConvExpr).implicit() {
+				// Hack to keep reflect.flag.mustBe inlinable for TestIntendedInlining.
+				// Before CL 284412, these conversions were introduced later in the
+				// compiler, so they didn't count against inlining budget.
+				self.budget++
+			}
+			self.budget -= inlineExtraPanicCost
+
+		case ir.orecover:
+			// TODO: maybe we could allow inlining of recover() now?
+			self.reason = "call to recover"
+			return true
+
+		case ir.oclosure:
+			if base.debug.inlFuncsWithClosures == 0 {
+				self.reason = "not inlining functions with closures"
+				return true
+			}
+
+			// TODO(danscales): Maybe make budget proportional to number of closure
+			// variables, e.g.:
+			//v.budget -= int32(len(n.(*ir.ClosureExpr).Func.ClosureVars) * 3)
+			// TODO(austin): However, if we're able to inline this closure into
+			// v.curFunc, then we actually pay nothing for the closure captures. We
+			// should try to account for that if we're going to account for captures.
+			self.budget -= 15
+
+		case ir.ogo, ir.odefer, ir.otailcall:
+			self.reason = "unhandled op " + n.op().string()
+			return true
+
+		case ir.oappend:
+			self.budget -= inlineExtraAppendCost
+
+		case ir.oaddr:
+			n := n.(*ir.AddrExpr)
+			// Make "&s.f" cost 0 when f's offset is zero.
+			if dot, ok := n.x.(*ir.SelectorExpr); ok && (dot.miniExpr.miniNode.op() == ir.odot || dot.miniExpr.miniNode.op() == ir.odotptr) {
+				if _, ok := dot.x.(*ir.Name); ok && dot.selection.offset == 0 {
+					self.budget += 2 // undo ir.OADDR+ir.ODOT/ir.ODOTPTR
+				}
+			}
+
+		case ir.oderef:
+			// *(*X)(unsafe.Pointer(&x)) is low-cost
+			n := n.(*ir.StarExpr)
+
+			ptr := n.x
+			for ptr.op() == ir.oconvnop {
+				ptr = ptr.(*ir.ConvExpr).x
+			}
+			if ptr.op() == ir.oaddr {
+				self.budget += 1 // undo half of default cost of ir.ODEREF+ir.OADDR
+			}
+
+		case ir.oconvnop:
+			// This doesn't produce code, but the children might.
+			self.budget++ // undo default cost
+
+		case ir.ofall, ir.otype:
+			// These nodes don't produce code; omit from inlining budget.
+			return false
+
+		case ir.oif:
+			n := n.(*ir.IfStmt)
+			if ir.isConst(n.cond, constant.bool) {
+				// This if and the condition cost nothing.
+				if doList(n.miniStmt.init(), self.do) {
+					return true
+				}
+				if ir.boolVal(n.cond) {
+					return doList(n.body, self.do)
+				} else {
+					return doList(n.Else, self.do)
+				}
+			}
+
+		case ir.oname:
+			n := n.(*ir.Name)
+			if n.class == ir.pauto {
+				self.usedLocals.add(n)
+			}
+
+		case ir.oblock:
+			// The only OBLOCK we should see at this point is an empty one.
+			// In any event, let the visitList(n.List()) below take care of the statements,
+			// and don't charge for the OBLOCK itself. The ++ undoes the -- below.
+			self.budget++
+
+		case ir.ostructlit:
+			// Gloss: a value of an enum (Some(x), Ok(v)) is a tag and a few
+			// payload words, and a tuple its elements: charge 1, and for the
+			// values that aren't constants, so that functions returning
+			// Options, Results and tuples inline like Go's functions
+			// returning (v, ok).
+			n := n.(*ir.CompLitExpr)
+			if isGlossEnum(n.miniExpr.Type()) || isGlossTuple(n.miniExpr.Type()) {
+				self.budget--
+				for _, e := range n.list {
+					if kv, ok := e.(*ir.StructKeyExpr); ok {
+						e = kv.value
+					}
+					if e.op() == ir.oliteral {
+						continue
+					}
+					if self.do(e) {
+						return true
+					}
+				}
+				return false
+			}
+
+		case ir.omethvalue, ir.oslicelit:
+			self.budget-- // Hack for toolstash -cmp.
+
+		case ir.omethexpr:
+			self.budget++ // Hack for toolstash -cmp.
+
+		case ir.oas2:
+			n := n.(*ir.AssignListStmt)
+
+			// Unified IR unconditionally rewrites:
+			//
+			//	a, b = f()
+			//
+			// into:
+			//
+			//	DCL tmp1
+			//	DCL tmp2
+			//	tmp1, tmp2 = f()
+			//	a, b = tmp1, tmp2
+			//
+			// so that it can insert implicit conversions as necessary. To
+			// minimize impact to the existing inlining heuristics (in
+			// particular, to avoid breaking the existing inlinability regress
+			// tests), we need to compensate for this here.
+			//
+			// See also identical logic in IsBigFunc.
+			if len(n.rhs) > 0 {
+				if init := n.rhs[0].init(); len(init) == 1 {
+					if _, ok := init[0].(*ir.AssignListStmt); ok {
+						// 4 for each value, because each temporary variable now
+						// appears 3 times (DCL, LHS, RHS), plus an extra DCL node.
+						//
+						// 1 for the extra "tmp1, tmp2 = f()" assignment statement.
+						self.budget += 4*i32(len(n.lhs)) + 1
+					}
+				}
+			}
+
+		case ir.oas:
+			// Special case for coverage counter updates and coverage
+			// function registrations. Although these correspond to real
+			// operations, we treat them as zero cost for the moment. This
+			// is primarily due to the existence of tests that are
+			// sensitive to inlining-- if the insertion of coverage
+			// instrumentation happens to tip a given function over the
+			// threshold and move it from "inlinable" to "not-inlinable",
+			// this can cause changes in allocation behavior, which can
+			// then result in test failures (a good example is the
+			// TestAllocations in crypto/ed25519).
+			n := n.(*ir.AssignStmt)
+			if n.x.op() == ir.oindex && isIndexingCoverageCounter(n.x) {
+				return false
+			}
+
+		case ir.oslice, ir.oslicearr, ir.oslicestr, ir.oslice3, ir.oslice3ARR:
+			n := n.(*ir.SliceExpr)
+
+			// Ignore superfluous slicing.
+			if n.low != nil && n.low.op() == ir.oliteral && ir.int64Val(n.low) == 0 {
+				self.budget++
+			}
+			if n.high != nil && n.high.op() == ir.olen && n.high.(*ir.UnaryExpr).x == n.x {
+				self.budget += 2
+			}
+		}
+
+		self.budget--
+
+		// When debugging, don't stop early, to get full cost of inlining this function
+		if self.budget < 0 && base.flag.lowerM < 2 && !logopt.enabled() && !self.debug {
+			self.reason = "too expensive"
+			return true
+		}
+
+		return ir.doChildren(n, self.do)
+	}
+}
+
+fn isDebugFn(fn_ *ir.Func) bool {
+	// if n := fn.Nname; n != nil {
+	// 	if n.Sym().Name == "Int32x8.Transpose8" && n.Sym().Pkg.Path == "simd/archsimd" {
+	// 		fmt.Printf("isDebugFn '%s' DOT '%s'\n", n.Sym().Pkg.Path, n.Sym().Name)
+	// 		return true
+	// 	}
+	// }
+	return false
+}
+
+// IsBigFunc reports whether fn is a "big" function.
+//
+// Note: The criteria for "big" is heuristic and subject to change.
+pub fn isBigFunc(fn_ *ir.Func) bool {
+	budget := inlineBigFunctionNodes
+	return ir.any(fn_, fn(n ir.Node) bool {
+		// See logic in hairyVisitor.doNode, explaining unified IR's
+		// handling of "a, b = f()" assignments.
+		if n, ok := n.(*ir.AssignListStmt); ok && n.miniStmt.miniNode.op() == ir.oas2 && len(n.rhs) > 0 {
+			if init := n.rhs[0].init(); len(init) == 1 {
+				if _, ok := init[0].(*ir.AssignListStmt); ok {
+					budget += 4*len(n.lhs) + 1
+				}
+			}
+		}
+
+		budget--
+		return budget <= 0
+	})
+}
+
+// inlineCallCheck returns whether a call will never be inlineable
+// for basic reasons, and whether the call is an intrinisic call.
+// The intrinsic result singles out intrinsic calls for debug logging.
+fn inlineCallCheck(callerfn *ir.Func, call *ir.CallExpr) (bool, bool) {
+	if base.flag.lowerL == 0 {
+		return false, false
+	}
+	if call.miniExpr.miniNode.op() != ir.ocallfunc {
+		return false, false
+	}
+	if call.goDefer || call.noInline {
+		return false, false
+	}
+
+	// Prevent inlining some reflect.Value methods when using checkptr,
+	// even when package reflect was compiled without it (#35073).
+	if base.debug.checkptr != 0 && call.fun.op() == ir.omethexpr {
+		if method := ir.methodExprName(call.fun); method != nil {
+			switch types.reflectSymName(method.sym()) {
+			case "Value.UnsafeAddr", "Value.Pointer":
+				return false, false
+			}
+		}
+	}
+
+	// internal/abi.EscapeNonString[T] is a compiler intrinsic implemented
+	// in the escape analysis phase.
+	if fn_ := ir.staticCalleeName(call.fun); fn_ != nil && fn_.sym().pkg.path == "internal/abi" &&
+		strings.hasPrefix(fn_.sym().name, "EscapeNonString[") {
+		return false, true
+	}
+
+	if ir.isIntrinsicCall(call) {
+		return false, true
+	}
+	return true, false
+}
+
+// InlineCallTarget returns the resolved-for-inlining target of a call.
+// It does not necessarily guarantee that the target can be inlined, though
+// obvious exclusions are applied.
+pub fn inlineCallTarget(callerfn *ir.Func, call *ir.CallExpr, profile *pgoir.Profile) *ir.Func {
+	if mightInline, _ := inlineCallCheck(callerfn, call); !mightInline {
+		return nil
+	}
+	return inlCallee(callerfn, call.fun, profile, true)
+}
+
+// TryInlineCall returns an inlined call expression for call, or nil
+// if inlining is not possible.
+pub fn tryInlineCall(callerfn *ir.Func, call *ir.CallExpr, bigCaller bool, profile *pgoir.Profile, closureCalledOnce bool) *ir.InlinedCallExpr {
+	mightInline, isIntrinsic := inlineCallCheck(callerfn, call)
+
+	// Preserve old logging behavior
+	if (mightInline || isIntrinsic) && base.flag.lowerM > 3 {
+		fmt.printf("%v:call to func %+v\n", ir.line(call), call.fun)
+	}
+	if !mightInline {
+		return nil
+	}
+
+	if fn_ := inlCallee(callerfn, call.fun, profile, false); fn_ != nil && typecheck.haveInlineBody(fn_) {
+		return mkinlcall(callerfn, call, fn_, bigCaller, closureCalledOnce, profile)
+	}
+	return nil
+}
+
+// inlCallee takes a function-typed expression and returns the underlying function ONAME
+// that it refers to if statically known. Otherwise, it returns nil.
+// resolveOnly skips cost-based inlineability checks for closures; the result may not actually be inlineable.
+fn inlCallee(caller *ir.Func, fn_ ir.Node, profile *pgoir.Profile, resolveOnly bool) (res *ir.Func) {
+	fn__ := fn_
+	fn__ = ir.staticValue(fn__)
+	switch fn__.op() {
+	case ir.omethexpr:
+		fn_ := fn__.(*ir.SelectorExpr)
+		n := ir.methodExprName(fn_)
+		// Check that receiver type matches fn.X.
+		// TODO(mdempsky): Handle implicit dereference
+		// of pointer receiver argument?
+		if n == nil || !types.identical(n.miniExpr.Type().recv().Type, fn_.x.Type()) {
+			return nil
+		}
+		return n.Func
+	case ir.oname:
+		fn_ := fn__.(*ir.Name)
+		if fn_.class == ir.pfunc {
+			return fn_.Func
+		}
+	case ir.oclosure:
+		fn_ := fn__.(*ir.ClosureExpr)
+		c := fn_.Func
+		if len(c.closureVars) != 0 && c.closureVars[0].outer.curfn != caller {
+			return nil // inliner doesn't support inlining across closure frames
+		}
+		if !resolveOnly {
+			canInline(c, profile)
+		}
+		return c
+	}
+	return nil
+}
+
+var inlgen int
+
+// SSADumpInline gives the SSA back end a chance to dump the function
+// when producing output for debugging the compiler itself.
+pub var SSADumpInline = fn(*ir.Func) {}
+
+// InlineCall allows the inliner implementation to be overridden.
+// If it returns nil, the function will not be inlined.
+pub var inlineCall = fn(callerfn *ir.Func, call *ir.CallExpr, fn_ *ir.Func, inlIndex int, profile *pgoir.Profile) *ir.InlinedCallExpr {
+	base.fatalf("inline.InlineCall not overridden")
+	panic("unreachable")
+}
+
+// inlineCostOK returns true if call n from caller to callee is cheap enough to
+// inline. bigCaller indicates that caller is a big function.
+//
+// In addition to the "cost OK" boolean, it also returns
+//   - the "max cost" limit used to make the decision (which may differ depending on func size)
+//   - the score assigned to this specific callsite
+//   - whether the inlined function is "hot" according to PGO.
+fn inlineCostOK(n *ir.CallExpr, caller, callee *ir.Func, bigCaller, closureCalledOnce bool) (bool, i32, i32, bool) {
+	maxCost := i32(inlineMaxBudget)
+
+	if bigCaller {
+		// We use this to restrict inlining into very big functions.
+		// See issue 26546 and 17566.
+		maxCost = inlineBigFunctionMaxCost
+	}
+
+	simdMaxCost := simdCreditMultiplier(callee) * maxCost
+
+	if callee.closureParent != nil {
+		maxCost *= 2           // favor inlining closures
+		if closureCalledOnce { // really favor inlining the one call to this closure
+			maxCost = max(maxCost, inlineClosureCalledOnceCost)
+		}
+	}
+
+	maxCost = max(maxCost, simdMaxCost)
+
+	metric := callee.inl.cost
+	if inlheur.enabled() {
+		score, ok := inlheur.getCallSiteScore(caller, n)
+		if ok {
+			metric = i32(score)
+		}
+	}
+
+	lineOffset := pgoir.nodeLineOffset(n, caller)
+	csi := pgoir.CallSiteInfo(lineOffset: lineOffset, caller: caller)
+	_, hot := candHotEdgeMap[csi]
+
+	if metric <= maxCost {
+		// Simple case. Function is already cheap enough.
+		return true, 0, metric, hot
+	}
+
+	// We'll also allow inlining of hot functions below inlineHotMaxBudget,
+	// but only in small functions.
+
+	if !hot {
+		// Cold
+		return false, maxCost, metric, false
+	}
+
+	// Hot
+
+	if bigCaller {
+		if base.debug.pgoDebug > 0 {
+			fmt.printf("hot-big check disallows inlining for call %s (cost %d) at %v in big function %s\n", ir.pkgFuncName(callee), callee.inl.cost, ir.line(n), ir.pkgFuncName(caller))
+		}
+		return false, maxCost, metric, false
+	}
+
+	if metric > inlineHotMaxBudget {
+		return false, inlineHotMaxBudget, metric, false
+	}
+
+	if !base.pgoHash.matchPosWithInfo(n.miniExpr.miniNode.pos(), "inline", nil) {
+		// De-selected by PGO Hash.
+		return false, maxCost, metric, false
+	}
+
+	if base.debug.pgoDebug > 0 {
+		fmt.printf("hot-budget check allows inlining for call %s (cost %d) at %v in function %s\n", ir.pkgFuncName(callee), callee.inl.cost, ir.line(n), ir.pkgFuncName(caller))
+	}
+
+	return true, 0, metric, hot
+}
+
+// parsePos returns all the inlining positions and the innermost position.
+fn parsePos(pos src.XPos, posTmp []src.Pos) ([]src.Pos, src.Pos) {
+	posTmp_ := posTmp
+	ctxt := base.ctxt
+	ctxt.allPos(pos, fn(p src.Pos) {
+		posTmp_ = append(posTmp_, p)
+	})
+	l := len(posTmp_) - 1
+	return posTmp_[:l], posTmp_[l]
+}
+
+// canInlineCallExpr returns true if the call n from caller to callee
+// can be inlined, plus the score computed for the call expr in question,
+// and whether the callee is hot according to PGO.
+// bigCaller indicates that caller is a big function. log
+// indicates that the 'cannot inline' reason should be logged.
+//
+// Preconditions: CanInline(callee) has already been called.
+fn canInlineCallExpr(callerfn *ir.Func, n *ir.CallExpr, callee *ir.Func, bigCaller, closureCalledOnce bool, log bool) (bool, i32, bool) {
+	if callee.inl == nil {
+		// callee is never inlinable.
+		if log && logopt.enabled() {
+			logopt.logOpt(n.miniExpr.miniNode.pos(), "cannotInlineCall", "inline", ir.funcName(callerfn),
+				fmt.sprintf("%s cannot be inlined", ir.pkgFuncName(callee)))
+		}
+		return false, 0, false
+	}
+
+	ok, maxCost, callSiteScore, hot := inlineCostOK(n, callerfn, callee, bigCaller, closureCalledOnce)
+	if !ok {
+		// callee cost too high for this call site.
+		if log && logopt.enabled() {
+			logopt.logOpt(n.miniExpr.miniNode.pos(), "cannotInlineCall", "inline", ir.funcName(callerfn),
+				fmt.sprintf("cost %d of %s exceeds max caller cost %d", callee.inl.cost, ir.pkgFuncName(callee), maxCost))
+		}
+		return false, 0, false
+	}
+
+	callees, calleeInner := parsePos(n.miniExpr.miniNode.pos(), make([]src.Pos, 0, 10))
+
+	for _, p := range callees {
+		if p.lico.line() == calleeInner.lico.line() && p.lico.col() == calleeInner.lico.col() && p.absFilename() == calleeInner.absFilename() {
+			if log && logopt.enabled() {
+				logopt.logOpt(n.miniExpr.miniNode.pos(), "cannotInlineCall", "inline", fmt.sprintf("recursive call to %s", ir.funcName(callerfn)))
+			}
+			return false, 0, false
+		}
+	}
+
+	if base.flag.cfg.instrumenting && types.isNoInstrumentPkg(callee.sym().pkg) {
+		// Runtime package must not be instrumented.
+		// Instrument skips runtime package. However, some runtime code can be
+		// inlined into other packages and instrumented there. To avoid this,
+		// we disable inlining of runtime functions when instrumenting.
+		// The example that we observed is inlining of LockOSThread,
+		// which lead to false race reports on m contents.
+		if log && logopt.enabled() {
+			logopt.logOpt(n.miniExpr.miniNode.pos(), "cannotInlineCall", "inline", ir.funcName(callerfn),
+				fmt.sprintf("call to runtime function %s in instrumented build", ir.pkgFuncName(callee)))
+		}
+		return false, 0, false
+	}
+
+	if base.flag.race && types.isNoRacePkg(callee.sym().pkg) {
+		if log && logopt.enabled() {
+			logopt.logOpt(n.miniExpr.miniNode.pos(), "cannotInlineCall", "inline", ir.funcName(callerfn),
+				fmt.sprintf(`call to into "no-race" package function %s in race build`, ir.pkgFuncName(callee)))
+		}
+		return false, 0, false
+	}
+
+	if base.debug.checkptr != 0 && types.isRuntimePkg(callee.sym().pkg) {
+		// We don't instrument runtime packages for checkptr (see base/flag.go).
+		if log && logopt.enabled() {
+			logopt.logOpt(n.miniExpr.miniNode.pos(), "cannotInlineCall", "inline", ir.funcName(callerfn),
+				fmt.sprintf(`call to into runtime package function %s in -d=checkptr build`, ir.pkgFuncName(callee)))
+		}
+		return false, 0, false
+	}
+
+	// Check if we've already inlined this function at this particular
+	// call site, in order to stop inlining when we reach the beginning
+	// of a recursion cycle again. We don't inline immediately recursive
+	// functions, but allow inlining if there is a recursion cycle of
+	// many functions. Most likely, the inlining will stop before we
+	// even hit the beginning of the cycle again, but this catches the
+	// unusual case.
+	parent := base.ctxt.posTable.pos(n.miniExpr.miniNode.pos()).base().inliningIndex()
+	sym := callee.linksym()
+	for inlIndex := parent; inlIndex >= 0; inlIndex = base.ctxt.inlTree.parent(inlIndex) {
+		if base.ctxt.inlTree.inlinedFunction(inlIndex) == sym {
+			if log {
+				if base.flag.lowerM > 1 {
+					fmt.printf("%v: cannot inline %v into %v: repeated recursive cycle\n", ir.line(n), callee, ir.funcName(callerfn))
+				}
+				if logopt.enabled() {
+					logopt.logOpt(n.miniExpr.miniNode.pos(), "cannotInlineCall", "inline", ir.funcName(callerfn),
+						fmt.sprintf("repeated recursive cycle to %s", ir.pkgFuncName(callee)))
+				}
+			}
+			return false, 0, false
+		}
+	}
+
+	return true, callSiteScore, hot
+}
+
+// mkinlcall returns an OINLCALL node that can replace OCALLFUNC n, or
+// nil if it cannot be inlined. callerfn is the function that contains
+// n, and fn is the function being called.
+//
+// The result of mkinlcall MUST be assigned back to n, e.g.
+//
+//	n.Left = mkinlcall(n.Left, fn, isddd)
+fn mkinlcall(callerfn *ir.Func, n *ir.CallExpr, fn_ *ir.Func, bigCaller, closureCalledOnce bool, profile *pgoir.Profile) *ir.InlinedCallExpr {
+	ok, score, hot := canInlineCallExpr(callerfn, n, fn_, bigCaller, closureCalledOnce, true)
+	if !ok {
+		return nil
+	}
+	if hot {
+		hasHotCall[callerfn] = struct{}()
+	}
+	typecheck.assertFixedCall(n)
+
+	parent := base.ctxt.posTable.pos(n.miniExpr.miniNode.pos()).base().inliningIndex()
+	sym := fn_.linksym()
+	inlIndex := base.ctxt.inlTree.add(parent, n.miniExpr.miniNode.pos(), sym, ir.funcName(fn_))
+
+	closureInitLSym := fn(n *ir.CallExpr, fn_ *ir.Func) {
+		// The linker needs FuncInfo metadata for all inlined
+		// functions. This is typically handled by gc.enqueueFunc
+		// calling ir.InitLSym for all function declarations in
+		// typecheck.Target.Decls (ir.UseClosure adds all closures to
+		// Decls).
+		//
+		// However, closures in Decls are ignored, and are
+		// instead enqueued when walk of the calling function
+		// discovers them.
+		//
+		// This presents a problem for direct calls to closures.
+		// Inlining will replace the entire closure definition with its
+		// body, which hides the closure from walk and thus suppresses
+		// symbol creation.
+		//
+		// Explicitly create a symbol early in this edge case to ensure
+		// we keep this metadata.
+		//
+		// TODO: Refactor to keep a reference so this can all be done
+		// by enqueueFunc.
+
+		if n.miniExpr.miniNode.op() != ir.ocallfunc {
+			// Not a standard call.
+			return
+		}
+
+		var nf = n.fun
+		// Skips ir.OCONVNOPs, see issue #73716.
+		for nf.op() == ir.oconvnop {
+			nf = nf.(*ir.ConvExpr).x
+		}
+		if nf.op() != ir.oclosure {
+			// Not a direct closure call or one with type conversion.
+			return
+		}
+
+		clo := nf.(*ir.ClosureExpr)
+		if !clo.Func.isClosure() {
+			// enqueueFunc will handle non closures anyways.
+			return
+		}
+
+		ir.initLSym(fn_, true)
+	}
+
+	closureInitLSym(n, fn_)
+
+	if base.flag.genDwarfInl > 0 {
+		if !sym.attribute.wasInlined() {
+			base.ctxt.dwFixups.setPrecursorFunc(sym, fn_)
+			sym.attribute.set(obj.attrWasInlined, true)
+		}
+	}
+
+	if base.flag.lowerM != 0 {
+		if buildcfg.experiment.newInliner {
+			fmt.printf("%v: inlining call to %v with score %d\n",
+				ir.line(n), fn_.nname.diagName(), score)
+		} else {
+			fmt.printf("%v: inlining call to %v\n", ir.line(n), fn_.nname.diagName())
+		}
+	}
+	if base.flag.lowerM > 2 {
+		fmt.printf("%v: Before inlining: %+v\n", ir.line(n), n)
+	}
+
+	res := inlineCall(callerfn, n, fn_, inlIndex, profile)
+
+	if res == nil {
+		base.fatalfAt(n.miniExpr.miniNode.pos(), "inlining call to %v failed", fn_.nname.diagName())
+	}
+
+	if base.flag.lowerM > 2 {
+		fmt.printf("%v: After inlining %+v\n\n", ir.line(res), res)
+	}
+
+	if inlheur.enabled() {
+		inlheur.updateCallsiteTable(callerfn, n, res)
+	}
+
+	return res
+}
+
+// CalleeEffects appends any side effects from evaluating callee to init.
+pub fn calleeEffects(init *ir.Nodes, callee ir.Node) {
+	callee_ := callee
+	for {
+		init.append(ir.takeInit(callee_)...)
+
+		switch callee_.op() {
+		case ir.oname, ir.oclosure, ir.omethexpr:
+			return // done
+
+		case ir.oconvnop:
+			conv := callee_.(*ir.ConvExpr)
+			callee_ = conv.x
+
+		case ir.oinlcall:
+			ic := callee_.(*ir.InlinedCallExpr)
+			init.append(ic.body.take()...)
+			callee_ = ic.singleResult()
+
+		default:
+			base.fatalfAt(callee_.pos(), "unexpected callee expression: %v", callee_)
+		}
+	}
+}
+
+fn pruneUnusedAutos(ll []*ir.Name, vis *HairyVisitor) []*ir.Name {
+	s := make([]*ir.Name, 0, len(ll))
+	for _, n := range ll {
+		if n.class == ir.pauto {
+			if !vis.usedLocals.has(n) {
+				// TODO(mdempsky): Simplify code after confident that this
+				// never happens anymore.
+				base.fatalfAt(n.miniExpr.miniNode.pos(), "unused auto: %v", n)
+				continue
+			}
+		}
+		s = append(s, n)
+	}
+	return s
+}
+
+fn doList(list []ir.Node, do fn(ir.Node) bool) bool {
+	for _, x := range list {
+		if x != nil {
+			if do(x) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isIndexingCoverageCounter returns true if the specified node 'n' is indexing
+// into a coverage counter array.
+fn isIndexingCoverageCounter(n ir.Node) bool {
+	if n.op() != ir.oindex {
+		return false
+	}
+	ixn := n.(*ir.IndexExpr)
+	if ixn.x.op() != ir.oname || !ixn.x.Type().isArray() {
+		return false
+	}
+	nn := ixn.x.(*ir.Name)
+	// CoverageAuxVar implies either a coverage counter or a package
+	// ID; since the cover tool never emits code to index into ID vars
+	// this is effectively testing whether nn is a coverage counter.
+	return nn.coverageAuxVar()
+}
+
+// isAtomicCoverageCounterUpdate examines the specified node to
+// determine whether it represents a call to sync/atomic.AddUint32 to
+// increment a coverage counter.
+fn isAtomicCoverageCounterUpdate(cn *ir.CallExpr) bool {
+	if cn.fun.op() != ir.oname {
+		return false
+	}
+	name := cn.fun.(*ir.Name)
+	if name.class != ir.pfunc {
+		return false
+	}
+	fn_ := name.sym().name
+	if name.sym().pkg.path != "sync/atomic" ||
+		(fn_ != "AddUint32" && fn_ != "StoreUint32") {
+		return false
+	}
+	if len(cn.args) != 2 || cn.args[0].op() != ir.oaddr {
+		return false
+	}
+	adn := cn.args[0].(*ir.AddrExpr)
+	v := isIndexingCoverageCounter(adn.x)
+	return v
+}
+
+pub fn postProcessCallSites(profile *pgoir.Profile) {
+	if base.debug.dumpInlCallSiteScores != 0 {
+		budgetCallback := fn(fn_ *ir.Func, prof *pgoir.Profile) (i32, bool) {
+			v := inlineBudget(fn_, prof, false, false)
+			return v, v == inlineHotMaxBudget
+		}
+		inlheur.dumpInlCallSiteScores(profile, budgetCallback)
+	}
+}
+
+fn analyzeFuncProps(fn_ *ir.Func, p *pgoir.Profile) {
+	canInline := fn(fn_ *ir.Func) { CanInline(fn_, p) }
+	budgetForFunc := fn(fn_ *ir.Func) i32 {
+		return inlineBudget(fn_, p, true, false)
+	}
+	inlheur.analyzeFunc(fn_, canInline, budgetForFunc, inlineMaxBudget)
+}
+
+// isGlossEnum reports whether t is the struct that represents a Gloss enum
+// (its last field is the tag, tagged gloss:"enum").
+fn isGlossEnum(t *types.Type) bool {
+	if t == nil || !t.isStruct() || t.numFields() == 0 {
+		return false
+	}
+	return t.field(t.numFields()-1).note == `gloss:"enum"`
+}
+
+// isGlossTuple reports whether t is the struct that represents a Gloss
+// tuple (its fields are tagged gloss:"tuple").
+fn isGlossTuple(t *types.Type) bool {
+	return t != nil && t.isStruct() && t.numFields() > 0 && t.field(0).note == `gloss:"tuple"`
+}

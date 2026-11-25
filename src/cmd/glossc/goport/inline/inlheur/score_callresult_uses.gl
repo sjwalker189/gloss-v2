@@ -1,0 +1,335 @@
+// Copyright 2023 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package inlheur
+
+import (
+	"cmd/glossc/goport/ir"
+	"fmt"
+	"os"
+)
+
+// This file contains code to re-score callsites based on how the
+// results of the call were used.  Example:
+//
+//    func foo() {
+//       x, fptr := bar()
+//       switch x {
+//         case 10: fptr = baz()
+//         default: blix()
+//       }
+//       fptr(100)
+//     }
+//
+// The initial scoring pass will assign a score to "bar()" based on
+// various criteria, however once the first pass of scoring is done,
+// we look at the flags on the result from bar, and check to see
+// how those results are used. If bar() always returns the same constant
+// for its first result, and if the variable receiving that result
+// isn't redefined, and if that variable feeds into an if/switch
+// condition, then we will try to adjust the score for "bar" (on the
+// theory that if we inlined, we can constant fold / deadcode).
+
+struct ResultPropAndCS {
+	defcs *CallSite
+	props ResultPropBits
+}
+
+struct ResultUseAnalyzer {
+	resultNameTab map<*ir.Name, ResultPropAndCS>
+	fn_            *ir.Func
+	cstab         CallSiteTab
+	condLevelTracker *CondLevelTracker
+
+	fn pre(a0 ir.Node) { self.condLevelTracker.pre(a0) }
+
+	fn post(a0 ir.Node) { self.condLevelTracker.post(a0) }
+
+	mut fn nodeVisitPost(n ir.Node) {
+		self.condLevelTracker.post(n)
+	}
+
+	mut fn nodeVisitPre(n ir.Node) {
+		self.condLevelTracker.pre(n)
+		switch n.op() {
+		case ir.ocallinter:
+			if debugTrace&debugTraceScoring != 0 {
+				fmt.fprintf(os.stderr, "=-= rescore examine iface call %v:\n", n)
+			}
+			self.callTargetCheckResults(n)
+		case ir.ocallfunc:
+			if debugTrace&debugTraceScoring != 0 {
+				fmt.fprintf(os.stderr, "=-= rescore examine call %v:\n", n)
+			}
+			self.callTargetCheckResults(n)
+		case ir.oif:
+			ifst := n.(*ir.IfStmt)
+			self.foldCheckResults(ifst.cond)
+		case ir.oswitch:
+			swst := n.(*ir.SwitchStmt)
+			if swst.tag != nil {
+				self.foldCheckResults(swst.tag)
+			}
+
+		}
+	}
+
+	// callTargetCheckResults examines a given call to see whether the
+	// callee expression is potentially an inlinable function returned
+	// from a potentially inlinable call. Examples:
+	//
+	//	Scenario 1: named intermediate
+	//
+	//	   fn1 := foo()         conc := bar()
+	//	   fn1("blah")          conc.MyMethod()
+	//
+	//	Scenario 2: returned func or concrete object feeds directly to call
+	//
+	//	   foo()("blah")        bar().MyMethod()
+	//
+	// In the second case although at the source level the result of the
+	// direct call feeds right into the method call or indirect call,
+	// we're relying on the front end having inserted an auto-temp to
+	// capture the value.
+	mut fn callTargetCheckResults(call ir.Node) {
+		ce := call.(*ir.CallExpr)
+		rname := self.getCallResultName(ce)
+		if rname == nil {
+			return
+		}
+		if debugTrace&debugTraceScoring != 0 {
+			fmt.fprintf(os.stderr, "=-= staticvalue returns %v:\n",
+				rname)
+		}
+		if rname.class != ir.pauto {
+			return
+		}
+		switch call.op() {
+		case ir.ocallinter:
+			if debugTrace&debugTraceScoring != 0 {
+				fmt.fprintf(os.stderr, "=-= in %s checking %v for cci prop:\n",
+					self.fn_.sym().name, rname)
+			}
+			if cs := self.returnHasProp(rname, resultIsConcreteTypeConvertedToInterface); cs != nil {
+
+				adj := returnFeedsConcreteToInterfaceCallAdj
+				cs.score, cs.scoreMask = adjustScore(adj, cs.score, cs.scoreMask)
+			}
+		case ir.ocallfunc:
+			if debugTrace&debugTraceScoring != 0 {
+				fmt.fprintf(os.stderr, "=-= in %s checking %v for samefunc props:\n",
+					self.fn_.sym().name, rname)
+				v, ok := self.resultNameTab[rname]
+				if !ok {
+					fmt.fprintf(os.stderr, "=-= no entry for %v in rt\n", rname)
+				} else {
+					fmt.fprintf(os.stderr, "=-= props for %v: %q\n", rname, v.props.string())
+				}
+			}
+			if cs := self.returnHasProp(rname, resultAlwaysSameInlinableFunc); cs != nil {
+				adj := returnFeedsInlinableFuncToIndCallAdj
+				cs.score, cs.scoreMask = adjustScore(adj, cs.score, cs.scoreMask)
+			} else if cs := self.returnHasProp(rname, resultAlwaysSameFunc); cs != nil {
+				adj := returnFeedsFuncToIndCallAdj
+				cs.score, cs.scoreMask = adjustScore(adj, cs.score, cs.scoreMask)
+
+			}
+		}
+	}
+
+	// foldCheckResults examines the specified if/switch condition 'cond'
+	// to see if it refers to locals defined by a (potentially inlinable)
+	// function call at call site C, and if so, whether 'cond' contains
+	// only combinations of simple references to all of the names in
+	// 'names' with selected constants + operators. If these criteria are
+	// met, then we adjust the score for call site C to reflect the
+	// fact that inlining will enable deadcode and/or constant propagation.
+	// Note: for this heuristic to kick in, the names in question have to
+	// be all from the same callsite. Examples:
+	//
+	//	  q, r := baz()	    x, y := foo()
+	//	  switch q+r {		a, b, c := bar()
+	//		...			    if x && y && a && b && c {
+	//	  }					   ...
+	//					    }
+	//
+	// For the call to "baz" above we apply a score adjustment, but not
+	// for the calls to "foo" or "bar".
+	mut fn foldCheckResults(cond ir.Node) {
+		namesUsed := collectNamesUsed(cond)
+		if len(namesUsed) == 0 {
+			return
+		}
+		var cs *CallSite
+		for _, n := range namesUsed {
+			rpcs, found := self.resultNameTab[n]
+			if !found {
+				return
+			}
+			if cs != nil && rpcs.defcs != cs {
+				return
+			}
+			cs = rpcs.defcs
+			if rpcs.props&resultAlwaysSameConstant == 0 {
+				return
+			}
+		}
+		if debugTrace&debugTraceScoring != 0 {
+			nls := fn(nl []*ir.Name) string {
+				r := ""
+				for _, n := range nl {
+					r += " " + n.sym().name
+				}
+				return r
+			}
+			fmt.fprintf(os.stderr, "=-= calling ShouldFoldIfNameConstant on names={%s} cond=%v\n", nls(namesUsed), cond)
+		}
+
+		if !shouldFoldIfNameConstant(cond, namesUsed) {
+			return
+		}
+		adj := returnFeedsConstToIfAdj
+		cs.score, cs.scoreMask = adjustScore(adj, cs.score, cs.scoreMask)
+	}
+
+	mut fn returnHasProp(name *ir.Name, prop ResultPropBits) *CallSite {
+		v, ok := self.resultNameTab[name]
+		if !ok {
+			return nil
+		}
+		if v.props&prop == 0 {
+			return nil
+		}
+		return v.defcs
+	}
+
+	mut fn getCallResultName(ce *ir.CallExpr) *ir.Name {
+		var callTarg ir.Node
+		if sel, ok := ce.fun.(*ir.SelectorExpr); ok {
+			// method call
+			callTarg = sel.x
+		} else if ctarg, ok := ce.fun.(*ir.Name); ok {
+			// regular call
+			callTarg = ctarg
+		} else {
+			return nil
+		}
+		r := ir.staticValue(callTarg)
+		if debugTrace&debugTraceScoring != 0 {
+			fmt.fprintf(os.stderr, "=-= staticname on %v returns %v:\n",
+				callTarg, r)
+		}
+		if r.op() == ir.ocallfunc {
+			// This corresponds to the "x := foo()" case; here
+			// ir.StaticValue has brought us all the way back to
+			// the call expression itself. We need to back off to
+			// the name defined by the call; do this by looking up
+			// the callsite.
+			ce := r.(*ir.CallExpr)
+			cs, ok := self.cstab[ce]
+			if !ok {
+				return nil
+			}
+			names, _, _ := namesDefined(cs)
+			if len(names) == 0 {
+				return nil
+			}
+			return names[0]
+		} else if r.op() == ir.oname {
+			return r.(*ir.Name)
+		}
+		return nil
+	}
+}
+
+// namesDefined returns a list of ir.Name's corresponding to locals
+// that receive the results from the call at site 'cs', plus the
+// properties object for the called function. If a given result
+// isn't cleanly assigned to a newly defined local, the
+// slot for that result in the returned list will be nil. Example:
+//
+//	call                             returned name list
+//
+//	x := foo()                       [ x ]
+//	z, y := bar()                    [ nil, nil ]
+//	_, q := baz()                    [ nil, q ]
+//
+// In the case of a multi-return call, such as "x, y := foo()",
+// the pattern we see from the front end will be a call op
+// assigning to auto-temps, and then an assignment of the auto-temps
+// to the user-level variables. In such cases we return
+// first the user-level variable (in the first func result)
+// and then the auto-temp name in the second result.
+fn namesDefined(cs *CallSite) ([]*ir.Name, []*ir.Name, *FuncProps) {
+	// If this call doesn't feed into an assignment (and of course not
+	// all calls do), then we don't have anything to work with here.
+	if cs.assign == nil {
+		return nil, nil, nil
+	}
+	funcInlHeur, ok := fpmap[cs.callee]
+	if !ok {
+		// TODO: add an assert/panic here.
+		return nil, nil, nil
+	}
+	if len(funcInlHeur.props.resultFlags) == 0 {
+		return nil, nil, nil
+	}
+
+	// Single return case.
+	if len(funcInlHeur.props.resultFlags) == 1 {
+		asgn, ok := cs.assign.(*ir.AssignStmt)
+		if !ok {
+			return nil, nil, nil
+		}
+		// locate name being assigned
+		aname, ok := asgn.x.(*ir.Name)
+		if !ok {
+			return nil, nil, nil
+		}
+		return []*ir.Name([aname]), []*ir.Name([nil]), funcInlHeur.props
+	}
+
+	// Multi-return case
+	asgn, ok := cs.assign.(*ir.AssignListStmt)
+	if !ok || !asgn.def {
+		return nil, nil, nil
+	}
+	userVars := make([]*ir.Name, len(funcInlHeur.props.resultFlags))
+	autoTemps := make([]*ir.Name, len(funcInlHeur.props.resultFlags))
+	for idx, x := range asgn.lhs {
+		if n, ok := x.(*ir.Name); ok {
+			userVars[idx] = n
+			r := asgn.rhs[idx]
+			if r.op() == ir.oconvnop {
+				r = r.(*ir.ConvExpr).x
+			}
+			if ir.isAutoTmp(r) {
+				autoTemps[idx] = r.(*ir.Name)
+			}
+			if debugTrace&debugTraceScoring != 0 {
+				fmt.fprintf(os.stderr, "=-= multi-ret namedef uv=%v at=%v\n",
+					x, autoTemps[idx])
+			}
+		} else {
+			return nil, nil, nil
+		}
+	}
+	return userVars, autoTemps, funcInlHeur.props
+}
+
+fn collectNamesUsed(expr ir.Node) []*ir.Name {
+	res := []*ir.Name([])
+	ir.visit(expr, fn(n ir.Node) {
+		if n.op() != ir.oname {
+			return
+		}
+		nn := n.(*ir.Name)
+		if nn.class != ir.pauto {
+			return
+		}
+		res = append(res, nn)
+	})
+	return res
+}
+

@@ -419,7 +419,10 @@ func v1Refs(p *idiomPkg, f *idiomFile) {
 				break
 			}
 			if _, ok := types2.Unalias(tv.Type).(*types2.Pointer); !ok {
-				break
+				// (or a type parameter P *T)
+				if _, ok := types2.CoreType(tv.Type).(*types2.Pointer); !ok {
+					break
+				}
 			}
 			xstart := x.off(syntax.StartPos(sel.X))
 			xend := x.end(sel.X)

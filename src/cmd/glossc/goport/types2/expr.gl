@@ -1,0 +1,290 @@
+// Copyright 2012 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// This file implements typechecking of expressions.
+
+package types2
+
+import (
+	"cmd/glossc/goport/syntax"
+	"fmt"
+	"go/constant"
+	"go/token"
+)
+
+/*
+Basic algorithm:
+
+Expressions are checked recursively, top down. Expression checker functions
+are generally of the form:
+
+  func f(x *operand, e *syntax.Expr, ...)
+
+where e is the expression to be checked, and x is the result of the check.
+The check performed by f may fail in which case x.mode_ == invalid, and
+related error messages will have been issued by f.
+
+If a hint argument is present, it is the composite literal element type
+of an outer composite literal; it is used to type-check composite literal
+elements that have no explicit type specification in the source
+(e.g.: []T{{...}, {...}}, the hint is the type T in this case).
+
+All expressions are checked via rawExpr, which dispatches according
+to expression kind. Upon returning, rawExpr is recording the types and
+constant values for all expressions that have an untyped type (those types
+may change on the way up in the expression tree). Usually these are constants,
+but the results of comparisons or non-constant shifts of untyped constants
+may also be untyped, but not constant.
+
+Untyped expressions may eventually become fully typed (i.e., not untyped),
+typically when the value is assigned to a variable, or is used otherwise.
+The updateExprType method is used to record this final type and update
+the recorded types: the type-checked expression tree is again traversed down,
+and the new type is propagated as needed. Untyped constant expression values
+that become fully typed must now be representable by the full type (constant
+sub-expression trees are left alone except for their roots). This mechanism
+ensures that a client sees the actual (run-time) type an untyped value would
+have. It also permits type-checking of lhs shift operands "as if the shift
+were not present": when updateExprType visits an untyped lhs shift operand
+and assigns it it's final type, that type must be an integer type, and a
+constant lhs must be representable as an integer.
+
+When an expression gets its final type, either on the way out from rawExpr,
+on the way down in updateExprType, or at the end of the type checker run,
+the type (and constant value, if any) is recorded via Info.Types, if present.
+*/
+
+type OpPredicates map<syntax.Operator, fn(Type) bool>
+
+var unaryOpPredicates OpPredicates
+
+fn init() {
+	// Setting unaryOpPredicates in init avoids declaration cycles.
+	unaryOpPredicates = OpPredicates({
+		syntax.add: allNumeric,
+		syntax.sub: allNumeric,
+		syntax.xor: allInteger,
+		syntax.not: allBoolean,
+	})
+}
+
+// opPos returns the position of the operator if x is an operation;
+// otherwise it returns the start position of x.
+fn opPos(x syntax.Expr) syntax.Pos {
+	switch op := x; typeof(op) {
+	case nil:
+		return nopos // don't crash
+	case *syntax.Operation:
+		return op.expr.node.pos()
+	default:
+		return syntax.startPos(x)
+	}
+}
+
+// opName returns the name of the operation if x is an operation
+// that might overflow; otherwise it returns the empty string.
+fn opName(x syntax.Expr) string {
+	if e, _ := x.(*syntax.Operation); e != nil {
+		op := int(e.op)
+		if e.y == nil {
+			if op < len(op2str1) {
+				return op2str1[op]
+			}
+		} else {
+			if op < len(op2str2) {
+				return op2str2[op]
+			}
+		}
+	}
+	return ""
+}
+
+var op2str1 = [17]string([
+	"", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "bitwise complement",
+])
+
+// This is only used for operations that may cause overflow.
+var op2str2 = [23]string([
+	"", "", "", "", "", "", "", "", "", "", "", "", "", "addition",
+	"subtraction",
+	"", "bitwise XOR",
+	"multiplication",
+	"", "", "", "", "shift",
+])
+
+fn isShift(op syntax.Operator) bool {
+	return op == syntax.shl || op == syntax.shr
+}
+
+fn isComparison(op syntax.Operator) bool {
+	// Note: tokens are not ordered well to make this much easier
+	switch op {
+	case syntax.eql, syntax.neq, syntax.lss, syntax.leq, syntax.gtr, syntax.geq:
+		return true
+	}
+	return false
+}
+
+var binaryOpPredicates OpPredicates
+
+fn init() {
+	// Setting binaryOpPredicates in init avoids declaration cycles.
+	binaryOpPredicates = OpPredicates({
+		syntax.add: allNumericOrString,
+		syntax.sub: allNumeric,
+		syntax.mul: allNumeric,
+		syntax.div: allNumeric,
+		syntax.rem: allInteger,
+
+		syntax.and:    allInteger,
+		syntax.or:     allInteger,
+		syntax.xor:    allInteger,
+		syntax.andNot: allInteger,
+
+		syntax.andAnd: allBoolean,
+		syntax.orOr:   allBoolean,
+	})
+}
+
+// exprKind describes the kind of an expression; the kind
+// determines if an expression is valid in 'statement context'.
+type ExprKind int
+
+const (
+	conversion ExprKind = 0
+	expression ExprKind = 1
+	statement ExprKind = 2
+)
+
+// target represent the (signature) type and description of the LHS
+// variable of an assignment, or of a function result variable.
+struct Target {
+	sig  *Signature
+	desc string
+}
+
+// newTarget creates a new target for the given type and description.
+// The result is nil if typ is not a signature.
+fn newTarget(typ Type, desc string) *Target {
+	if typ != nil {
+		if u, _ := commonUnder(typ, nil); u != nil {
+			if sig, _ := u.(*Signature); sig != nil {
+				return &Target(sig, desc)
+			}
+		}
+	}
+	return nil
+}
+
+// keyVal maps a complex, float, integer, string or boolean constant value
+// to the corresponding complex128, float64, int64, uint64, string, or bool
+// Go value if possible; otherwise it returns x.
+// A complex constant that can be represented as a float (such as 1.2 + 0i)
+// is returned as a floating point value; if a floating point value can be
+// represented as an integer (such as 1.0) it is returned as an integer value.
+// This ensures that constants of different kind but equal value (such as
+// 1.0 + 0i, 1.0, 1) result in the same value.
+fn keyVal(x constant.Value) any {
+	x_ := x
+	switch x_.kind() {
+	case constant.complex:
+		f := constant.toFloat(x_)
+		if f.kind() != constant.float {
+			r, _ := constant.float64Val(constant.real(x_))
+			i, _ := constant.float64Val(constant.imag(x_))
+			return [2]f64([r, i])
+		}
+		x_ = f
+		{
+			i := constant.toInt(x_)
+			if i.kind() != constant.int {
+				v, _ := constant.float64Val(x_)
+				return v
+			}
+			x_ = i
+			{
+				if v, ok := constant.int64Val(x_); ok {
+					return v
+				}
+				if v, ok := constant.uint64Val(x_); ok {
+					return v
+				}
+			}
+		}
+	case constant.float:
+		i := constant.toInt(x_)
+		if i.kind() != constant.int {
+			v, _ := constant.float64Val(x_)
+			return v
+		}
+		x_ = i
+		{
+			if v, ok := constant.int64Val(x_); ok {
+				return v
+			}
+			if v, ok := constant.uint64Val(x_); ok {
+				return v
+			}
+		}
+	case constant.int:
+		if v, ok := constant.int64Val(x_); ok {
+			return v
+		}
+		if v, ok := constant.uint64Val(x_); ok {
+			return v
+		}
+	case constant.string:
+		return constant.stringVal(x_)
+	case constant.bool:
+		return constant.boolVal(x_)
+	}
+	return x_
+}
+
+// nth returns a string of the form "nth " + what, where nth
+// stands for 1st, 2nd, 3rd, 4th, etc. depending on n.
+fn nth(n int, what string) string {
+	var ext string
+	switch n {
+	case 1:
+		ext = "st"
+	case 2:
+		ext = "nd"
+	case 3:
+		ext = "rd"
+	default:
+		ext = "th"
+	}
+	return fmt.sprintf("%d%s %s", n, ext, what)
+}
+
+// op2tok translates syntax.Operators into token.Tokens.
+var op2tok = [24]token.Token([
+	token.Token(), token.illegal,
+	token.not,
+	token.illegal,
+
+	token.Token(), token.lor,
+	token.land,
+
+	token.eql,
+	token.neq,
+	token.lss,
+	token.leq,
+	token.gtr,
+	token.geq,
+
+	token.add,
+	token.sub,
+	token.or,
+	token.xor,
+
+	token.mul,
+	token.quo,
+	token.rem,
+	token.and,
+	token.and_NOT,
+	token.shl,
+	token.shr,
+])

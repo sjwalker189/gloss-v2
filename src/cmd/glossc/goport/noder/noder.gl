@@ -1,0 +1,634 @@
+// Copyright 2016 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package noder
+
+import (
+	"errors"
+	"fmt"
+	"internal/buildcfg"
+	"internal/gloss"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"cmd/glossc/goport/base"
+	"cmd/glossc/goport/ir"
+	"cmd/glossc/goport/syntax"
+	"cmd/glossc/goport/typecheck"
+	"cmd/glossc/goport/types"
+	"cmd/glossc/goport/internal/objabi"
+)
+
+pub fn loadPackage(filenames []string) {
+	base.timer.start("fe", "parse")
+
+	// Limit the number of simultaneously open files.
+	sem := make(chan struct{}, runtime.gomaxprocs(0)+10)
+
+	noders := make([]*Noder, len(filenames))
+	for i := range noders {
+		p := Noder(
+			err: make(chan syntax.Error),
+		)
+		noders[i] = &p
+	}
+
+	// Move the entire syntax processing logic into a separate goroutine to avoid blocking on the "sem".
+	go fn() {
+		for i, filename := range filenames {
+			p := noders[i]
+			sem <- struct{}()
+			go fn() {
+				defer fn() { <-sem }()
+				defer close(p.err)
+				fbase := syntax.newFileBase(filename)
+
+				f, err := os.open(filename).get()
+				if err != nil {
+					p.error(syntax.Error(msg: err.Error()))
+					return
+				}
+				defer f.close()
+
+				mode := syntax.checkBranches
+				if gloss.isGlossFile(filename) {
+					mode |= syntax.glossMode
+				}
+				p.file, _ = syntax.parse(fbase, f, p.error, p.pragma, mode) // errors are tracked via p.error
+			}()
+		}
+	}()
+
+	var lines uint
+	var m PosMap
+	for _, p := range noders {
+		for e := range p.err {
+			base.errorfAt(m.makeXPos(e.pos), 0, "%s", e.msg)
+		}
+		if p.file == nil {
+			base.errorExit()
+		}
+		lines += p.file.eof.line()
+	}
+	base.timer.addEvent(i64(lines), "lines")
+
+	files := make([]*syntax.File, len(noders))
+	for i, p := range noders {
+		files[i] = p.file
+	}
+	syntax.glossPackageName(files, base.ctxt.pkgpath)
+
+	if !checkGlossFiles(&m, noders) {
+		base.errorExit()
+	}
+
+	unified(m, noders)
+}
+
+// trimFilename returns the "trimmed" filename of b, which is the
+// absolute filename after applying -trimpath processing. This
+// filename form is suitable for use in object files and export data.
+//
+// If b's filename has already been trimmed (i.e., because it was read
+// in from an imported package's export data), then the filename is
+// returned unchanged.
+fn trimFilename(b *syntax.PosBase) string {
+	filename := b.filename()
+	if !b.trimmed() {
+		dir := ""
+		if b.isFileBase() {
+			dir = base.ctxt.pathname
+		}
+		filename = objabi.absFile(dir, filename, base.flag.trimPath)
+	}
+	return filename
+}
+
+// noder transforms package syntax's AST into a Node tree.
+struct Noder {
+	file       *syntax.File
+	linknames  []Linkname
+	pragcgobuf [][]string
+	err        chan syntax.Error
+
+	// pragcgo is called concurrently if files are parsed concurrently.
+	mut fn pragcgo(pos syntax.Pos, text string) {
+		f := pragmaFields(text)
+
+		verb := strings.trimPrefix(f[0], "go:")
+		f[0] = verb
+
+		switch verb {
+		case "cgo_export_static", "cgo_export_dynamic":
+			switch {
+			case len(f) == 2 && !isQuoted(f[1]):
+			case len(f) == 3 && !isQuoted(f[1]) && !isQuoted(f[2]):
+			default:
+				self.error(syntax.Error(pos: pos, msg: fmt.sprintf(`usage: //go:%s local [remote]`, verb)))
+			return
+		}
+	case "cgo_import_dynamic":
+		switch {
+		case len(f) == 2 && !isQuoted(f[1]):
+		case len(f) == 3 && !isQuoted(f[1]) && !isQuoted(f[2]):
+		case len(f) == 4 && !isQuoted(f[1]) && !isQuoted(f[2]) && isQuoted(f[3]):
+			f[3] = strings.trim(f[3], `"`)
+				if buildcfg.goos == "aix" && f[3] != "" {
+					// On Aix, library pattern must be "lib.a/object.o"
+					// or "lib.a/libname.so.X"
+					n := strings.split(f[3], "/")
+					if len(n) != 2 || !strings.hasSuffix(n[0], ".a") || (!strings.hasSuffix(n[1], ".o") && !strings.contains(n[1], ".so.")) {
+						self.error(syntax.Error(pos: pos, msg: `usage: //go:cgo_import_dynamic local [remote ["lib.a/object.o"]]`))
+					return
+				}
+			}
+		default:
+			self.error(syntax.Error(pos: pos, msg: `usage: //go:cgo_import_dynamic local [remote ["library"]]`))
+				return
+			}
+		case "cgo_import_static":
+			switch {
+			case len(f) == 2 && !isQuoted(f[1]):
+			default:
+				self.error(syntax.Error(pos: pos, msg: `usage: //go:cgo_import_static local`))
+			return
+		}
+	case "cgo_dynamic_linker":
+		switch {
+		case len(f) == 2 && isQuoted(f[1]):
+			f[1] = strings.trim(f[1], `"`)
+			default:
+				self.error(syntax.Error(pos: pos, msg: `usage: //go:cgo_dynamic_linker "path"`))
+			return
+		}
+	case "cgo_ldflag":
+		switch {
+		case len(f) == 2 && isQuoted(f[1]):
+			f[1] = strings.trim(f[1], `"`)
+			default:
+				self.error(syntax.Error(pos: pos, msg: `usage: //go:cgo_ldflag "arg"`))
+			return
+		}
+	default:
+		return
+	}
+	self.pragcgobuf = append(self.pragcgobuf, f)
+}
+
+	// error is called concurrently if files are parsed concurrently.
+	mut fn error(err error) {
+		self.err <- err.(syntax.Error)
+	}
+
+	mut fn checkUnusedDuringParse(pragma *Pragmas) {
+		for _, pos := range pragma.pos {
+			if pos.flag&pragma.flag != 0 {
+				self.error(syntax.Error(pos: pos.pos, msg: "misplaced compiler directive"))
+			}
+		}
+		if len(pragma.embeds) > 0 {
+			for _, e := range pragma.embeds {
+				self.error(syntax.Error(pos: e.pos, msg: "misplaced go:embed directive"))
+			}
+		}
+		if pragma.wasmImport != nil {
+			self.error(syntax.Error(pos: pragma.wasmImport.pos, msg: "misplaced go:wasmimport directive"))
+		}
+		if pragma.wasmExport != nil {
+			self.error(syntax.Error(pos: pragma.wasmExport.pos, msg: "misplaced go:wasmexport directive"))
+		}
+	}
+
+	// pragma is called concurrently if files are parsed concurrently.
+	mut fn pragma(pos syntax.Pos, blankLine bool, text string, old syntax.Pragma) syntax.Pragma {
+		pragma, _ := old.(*Pragmas)
+		if pragma == nil {
+			pragma = &Pragmas()
+		}
+
+		if text == "" {
+			// unused pragma; only called with old != nil.
+			self.checkUnusedDuringParse(pragma)
+			return nil
+		}
+
+		if strings.hasPrefix(text, "line ") {
+			// line directives are handled by syntax package
+			panic("unreachable")
+		}
+
+		if !blankLine {
+			// directive must be on line by itself
+			self.error(syntax.Error(pos: pos, msg: "misplaced compiler directive"))
+			return pragma
+		}
+
+		switch {
+		case strings.hasPrefix(text, "go:wasmimport "):
+			f := strings.fields(text)
+			if len(f) != 3 {
+				self.error(syntax.Error(pos: pos, msg: "usage: //go:wasmimport importmodule importname"))
+				break
+			}
+
+			if buildcfg.goarch == "wasm" {
+				// Only actually use them if we're compiling to WASM though.
+				pragma.wasmImport = &WasmImport(
+					pos:    pos,
+					module: f[1],
+					name:   f[2],
+				)
+			}
+
+		case strings.hasPrefix(text, "go:wasmexport "):
+			f := strings.fields(text)
+			if len(f) != 2 {
+				// TODO: maybe make the name optional? It was once mentioned on proposal 65199.
+				self.error(syntax.Error(pos: pos, msg: "usage: //go:wasmexport exportname"))
+				break
+			}
+
+			if buildcfg.goarch == "wasm" {
+				// Only actually use them if we're compiling to WASM though.
+				pragma.wasmExport = &WasmExport(
+					pos:  pos,
+					name: f[1],
+				)
+			}
+
+		case strings.hasPrefix(text, "go:linkname "), strings.hasPrefix(text, "go:linknamestd "):
+			f := strings.fields(text)
+			if !(2 <= len(f) && len(f) <= 3) {
+				self.error(syntax.Error(pos: pos, msg: fmt.sprintf("usage: //%s localname [linkname]", f[0])))
+				break
+			}
+			// The second argument is optional. If omitted, we use
+			// the default object symbol name for this and
+			// linkname only serves to mark this symbol as
+			// something that may be referenced via the object
+			// symbol name from another package.
+			var target string
+			if len(f) == 3 {
+				target = f[2]
+			} else if base.ctxt.pkgpath != "" {
+				// Use the default object symbol name if the
+				// user didn't provide one.
+				target = objabi.pathToPrefix(base.ctxt.pkgpath) + "." + f[1]
+			} else {
+				panic("missing pkgpath")
+			}
+			self.linknames = append(self.linknames, Linkname(pos, f[0] == "go:linknamestd", f[1], target))
+
+		case text == "go:embed", strings.hasPrefix(text, "go:embed "):
+			args, err := parseGoEmbed(text[len("go:embed"):])
+			if err != nil {
+				self.error(syntax.Error(pos: pos, msg: err.Error()))
+			}
+			if len(args) == 0 {
+				self.error(syntax.Error(pos: pos, msg: "usage: //go:embed pattern..."))
+				break
+			}
+			pragma.embeds = append(pragma.embeds, PragmaEmbed(pos, args))
+
+		case strings.hasPrefix(text, "go:cgo_import_dynamic "):
+			// This is permitted for general use because Solaris
+			// code relies on it in golang.org/x/sys/unix and others.
+			fields := pragmaFields(text)
+			if len(fields) >= 4 {
+				lib := strings.trim(fields[3], `"`)
+			if lib != "" && !safeArg(lib) && !isCgoGeneratedFile(pos) {
+				self.error(syntax.Error(pos: pos, msg: fmt.sprintf("invalid library name %q in cgo_import_dynamic directive", lib)))
+			}
+			self.pragcgo(pos, text)
+			pragma.flag |= pragmaFlag("go:cgo_import_dynamic")
+			break
+		}
+		{
+if !isCgoGeneratedFile(pos) && !base.flag.std {
+			self.error(syntax.Error(pos: pos, msg: fmt.sprintf("//%s only allowed in cgo-generated code", text)))
+		}
+		self.pragcgo(pos, text)
+		{
+verb := text
+		if i := stringsIndex(text, " "); i >= 0 {
+			verb = verb[:i]
+		}
+		flag := pragmaFlag(verb)
+		const runtimePragmas = ir.systemstack | ir.nowritebarrier | ir.nowritebarrierrec | ir.yeswritebarrierrec
+		if !base.flag.compilingRuntime && flag&runtimePragmas != 0 {
+			self.error(syntax.Error(pos: pos, msg: fmt.sprintf("//%s only allowed in runtime", verb)))
+		}
+		if flag == ir.uintptrKeepAlive && !base.flag.std {
+			self.error(syntax.Error(pos: pos, msg: fmt.sprintf("//%s is only allowed in the standard library", verb)))
+		}
+		if flag == 0 && !allowedStdPragmas[verb] && base.flag.std {
+			self.error(syntax.Error(pos: pos, msg: fmt.sprintf("//%s is not allowed in the standard library", verb)))
+		}
+		pragma.flag |= flag
+		pragma.pos = append(pragma.pos, PragmaPos(flag, pos))
+}
+}
+	case strings.hasPrefix(text, "go:cgo_"):
+		// For security, we disallow //go:cgo_* directives other
+		// than cgo_import_dynamic outside cgo-generated files.
+		// Exception: they are allowed in the standard library, for runtime and syscall.
+		if !isCgoGeneratedFile(pos) && !base.flag.std {
+			self.error(syntax.Error(pos: pos, msg: fmt.sprintf("//%s only allowed in cgo-generated code", text)))
+		}
+		self.pragcgo(pos, text)
+		{
+verb := text
+		if i := stringsIndex(text, " "); i >= 0 {
+			verb = verb[:i]
+		}
+		flag := pragmaFlag(verb)
+		const runtimePragmas = ir.systemstack | ir.nowritebarrier | ir.nowritebarrierrec | ir.yeswritebarrierrec
+		if !base.flag.compilingRuntime && flag&runtimePragmas != 0 {
+			self.error(syntax.Error(pos: pos, msg: fmt.sprintf("//%s only allowed in runtime", verb)))
+		}
+		if flag == ir.uintptrKeepAlive && !base.flag.std {
+			self.error(syntax.Error(pos: pos, msg: fmt.sprintf("//%s is only allowed in the standard library", verb)))
+		}
+		if flag == 0 && !allowedStdPragmas[verb] && base.flag.std {
+			self.error(syntax.Error(pos: pos, msg: fmt.sprintf("//%s is not allowed in the standard library", verb)))
+		}
+		pragma.flag |= flag
+		pragma.pos = append(pragma.pos, PragmaPos(flag, pos))
+} // because of //go:cgo_unsafe_args
+	default:
+		verb := text
+		if i := stringsIndex(text, " "); i >= 0 {
+			verb = verb[:i]
+		}
+		flag := pragmaFlag(verb)
+		const runtimePragmas = ir.systemstack | ir.nowritebarrier | ir.nowritebarrierrec | ir.yeswritebarrierrec
+		if !base.flag.compilingRuntime && flag&runtimePragmas != 0 {
+			self.error(syntax.Error(pos: pos, msg: fmt.sprintf("//%s only allowed in runtime", verb)))
+		}
+		if flag == ir.uintptrKeepAlive && !base.flag.std {
+			self.error(syntax.Error(pos: pos, msg: fmt.sprintf("//%s is only allowed in the standard library", verb)))
+		}
+		if flag == 0 && !allowedStdPragmas[verb] && base.flag.std {
+			self.error(syntax.Error(pos: pos, msg: fmt.sprintf("//%s is not allowed in the standard library", verb)))
+		}
+		pragma.flag |= flag
+		pragma.pos = append(pragma.pos, PragmaPos(flag, pos))
+	}
+
+	return pragma
+}
+}
+
+// linkname records a //go:linkname or //go:linknamestd directive.
+struct Linkname {
+	pos    syntax.Pos
+	std    bool
+	local  string
+	remote string
+}
+
+var unOps = fn() [21]ir.Op {
+	var a_ [21]ir.Op
+	
+	a_[syntax.recv] = ir.orecv;
+	a_[syntax.mul] =  ir.oderef;
+	a_[syntax.and] =  ir.oaddr;
+
+	a_[syntax.not] = ir.onot;
+	a_[syntax.xor] = ir.obitnot;
+	a_[syntax.add] = ir.oplus;
+	a_[syntax.sub] = ir.oneg;
+
+	return a_
+}()
+
+var binOps = [24]ir.Op([
+	ir.Op(), ir.Op(), ir.Op(), ir.Op(), ir.Op(), ir.ooror,
+	ir.oandand,
+
+	ir.oeq,
+	ir.one,
+	ir.olt,
+	ir.ole,
+	ir.ogt,
+	ir.oge,
+
+	ir.oadd,
+	ir.osub,
+	ir.oor,
+	ir.oxor,
+
+	ir.omul,
+	ir.odiv,
+	ir.omod,
+	ir.oand,
+	ir.oandnot,
+	ir.olsh,
+	ir.orsh,
+])
+
+// pragmas that are allowed in the std lib, but don't have
+// a syntax.Pragma value (see lex.go) associated with them.
+var allowedStdPragmas = map<string, bool>({
+	"go:cgo_export_static":  true,
+	"go:cgo_export_dynamic": true,
+	"go:cgo_import_static":  true,
+	"go:cgo_import_dynamic": true,
+	"go:cgo_ldflag":         true,
+	"go:cgo_dynamic_linker": true,
+	"go:embed":              true,
+	"go:fix":                true,
+	"go:generate":           true,
+})
+
+// *pragmas is the value stored in a syntax.pragmas during parsing.
+struct Pragmas {
+	pub flag       ir.PragmaFlag // collected bits
+	pub pos        []PragmaPos   // position of each individual flag
+	pub embeds     []PragmaEmbed
+	pub wasmImport *WasmImport
+	pub wasmExport *WasmExport
+
+	pub mut fn nointerface() bool {
+		return self.flag&ir.nointerface != 0
+	}
+}
+
+// WasmImport stores metadata associated with the //go:wasmimport pragma
+pub struct WasmImport {
+	pub pos    syntax.Pos
+	pub module string
+	pub name   string
+}
+
+// WasmExport stores metadata associated with the //go:wasmexport pragma
+pub struct WasmExport {
+	pub pos  syntax.Pos
+	pub name string
+}
+
+struct PragmaPos {
+	pub flag ir.PragmaFlag
+	pub pos  syntax.Pos
+}
+
+struct PragmaEmbed {
+	pub pos      syntax.Pos
+	pub patterns []string
+}
+
+// isCgoGeneratedFile reports whether pos is in a file
+// generated by cgo, which is to say a file with name
+// beginning with "_cgo_". Such files are allowed to
+// contain cgo directives, and for security reasons
+// (primarily misuse of linker flags), other files are not.
+// See golang.org/issue/23672.
+// Note that cmd/go ignores files whose names start with underscore,
+// so the only _cgo_ files we will see from cmd/go are generated by cgo.
+// It's easy to bypass this check by calling the compiler directly;
+// we only protect against uses by cmd/go.
+fn isCgoGeneratedFile(pos syntax.Pos) bool {
+	// We need the absolute file, independent of //line directives,
+	// so we call pos.Base().Pos().
+	return strings.hasPrefix(filepath.base(trimFilename(pos.base().pos().base())), "_cgo_")
+}
+
+// safeArg reports whether arg is a "safe" command-line argument,
+// meaning that when it appears in a command-line, it probably
+// doesn't have some special meaning other than its own name.
+// This is copied from SafeArg in cmd/go/internal/load/pkg.go.
+fn safeArg(name string) bool {
+	if name == "" {
+		return false
+	}
+	c := name[0]
+	return '0' <= c && c <= '9' || 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' || c == '.' || c == '_' || c == '/' || c >= utf8.runeSelf
+}
+
+// parseGoEmbed parses the text following "//go:embed" to extract the glob patterns.
+// It accepts unquoted space-separated patterns as well as double-quoted and back-quoted Go strings.
+// go/build/read.go also processes these strings and contains similar logic.
+fn parseGoEmbed(args string) ([]string, error) {
+	args_ := args
+	var list []string
+	for args_ = strings.trimSpace(args_); args_ != ""; args_ = strings.trimSpace(args_) {
+		var path string
+	Switch:
+		switch args_[0] {
+		default:
+			i := len(args_)
+			for j, c := range args_ {
+				if unicode.isSpace(c) {
+					i = j
+					break
+				}
+			}
+			path = args_[:i]
+			args_ = args_[i:]
+
+		case '`':
+			i := stringsIndex(args_[1:], "`")
+			if i < 0 {
+				return nil, fmt.errorf("invalid quoted string in //go:embed: %s", args_)
+			}
+			path = args_[1 : 1+i]
+			args_ = args_[1+i+1:]
+
+		case '"':
+			i := 1
+			for ; i < len(args_); i++ {
+				if args_[i] == '\\' {
+					i++
+					continue
+				}
+				if args_[i] == '"' {
+					q, err := strconvUnquote(args_[:i+1])
+					if err != nil {
+						return nil, fmt.errorf("invalid quoted string in //go:embed: %s", args_[:i+1])
+					}
+					path = q
+					args_ = args_[i+1:]
+					break Switch
+				}
+			}
+			if i >= len(args_) {
+				return nil, fmt.errorf("invalid quoted string in //go:embed: %s", args_)
+			}
+		}
+
+		if args_ != "" {
+			r, _ := utf8.decodeRuneInString(args_)
+			if !unicode.isSpace(r) {
+				return nil, fmt.errorf("invalid quoted string in //go:embed: %s", args_)
+			}
+		}
+		list = append(list, path)
+	}
+	return list, nil
+}
+
+// A function named init is a special case.
+// It is called by the initialization before main is run.
+// To make it unique within a package and also uncallable,
+// the name, normally "pkg.init", is altered to "pkg.init.0".
+var renameinitgen int
+
+pub fn renameinit() *types.Sym {
+	s := typecheck.lookupNum("init.", renameinitgen)
+	renameinitgen++
+	return s
+}
+
+fn checkEmbed(decl *syntax.VarDecl, haveEmbed, withinFunc bool) error {
+	switch {
+	case !haveEmbed:
+		return errors.new("go:embed requires import \"embed\" (or import _ \"embed\", if package is not used)")
+	case len(decl.nameList) > 1:
+		return errors.new("go:embed cannot apply to multiple vars")
+	case decl.values != nil:
+		return errors.new("go:embed cannot apply to var with initializer")
+	case decl.Type == nil:
+		// Should not happen, since Values == nil now.
+		return errors.new("go:embed cannot apply to var without type")
+	case withinFunc:
+		return errors.new("go:embed cannot apply to var inside func")
+	case !types.allowsGoVersion(1, 16):
+		return fmt.errorf("go:embed requires go1.16 or later (-lang was set to %s; check go.mod)", base.flag.lang)
+
+	default:
+		return nil
+	}
+}
+
+// checkGlossFiles reports an error and returns false if a package mixes
+// Go (.go) and Gloss (.gl) source files. A package is checked either
+// entirely with Go semantics or entirely with Gloss semantics.
+fn checkGlossFiles(m *PosMap, noders []*Noder) bool {
+	var goFile, glFile *syntax.File
+	for _, p := range noders {
+		if p.file.gloss {
+			if glFile == nil {
+				glFile = p.file
+			}
+		} else if goFile == nil {
+			goFile = p.file
+		}
+	}
+	if goFile != nil && glFile != nil {
+		base.errorfAt(m.makeXPos(glFile.node.pos()), 0, "package mixes Go and Gloss files: %s and %s",
+			goFile.node.pos().relFilename(), glFile.node.pos().relFilename())
+		return false
+	}
+	return true
+}
+
+// isGlossPackage reports whether the package being compiled is made of
+// Gloss (.gl) source files.
+fn isGlossPackage(noders []*Noder) bool {
+	return len(noders) > 0 && noders[0].file.gloss
+}

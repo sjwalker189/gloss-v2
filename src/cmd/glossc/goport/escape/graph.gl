@@ -1,0 +1,236 @@
+// Copyright 2018 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package escape
+
+import (
+	"cmd/glossc/goport/base"
+	"cmd/glossc/goport/ir"
+	"cmd/glossc/goport/logopt"
+	"cmd/glossc/goport/types"
+	"fmt"
+)
+
+// Below we implement the methods for walking the AST and recording
+// data flow edges. Note that because a sub-expression might have
+// side-effects, it's important to always visit the entire AST.
+//
+// For example, write either:
+//
+//     if x {
+//         e.discard(n.Left)
+//     } else {
+//         e.value(k, n.Left)
+//     }
+//
+// or
+//
+//     if x {
+//         k = e.discardHole()
+//     }
+//     e.value(k, n.Left)
+//
+// Do NOT write:
+//
+//    // BAD: possibly loses side-effects within n.Left
+//    if !x {
+//        e.value(k, n.Left)
+//    }
+
+// A location represents an abstract location that stores a Go
+// variable.
+struct Location {
+	n         ir.Node  // represented variable or expression, if any
+	curfn     *ir.Func // enclosing function
+	edges     []Edge   // incoming edges
+	loopDepth int      // loopDepth at declaration
+
+	// resultIndex records the tuple index (starting at 1) for
+	// PPARAMOUT variables within their function's result type.
+	// For non-PPARAMOUT variables it's 0.
+	resultIndex int
+
+	// derefs and walkgen are used during walkOne to track the
+	// minimal dereferences from the walk root.
+	derefs  int // >= -1
+	walkgen u32
+
+	// dst and dstEdgeindex track the next immediate assignment
+	// destination location during walkone, along with the index
+	// of the edge pointing back to this location.
+	dst        *Location
+	dstEdgeIdx int
+
+	// queuedWalkAll is used by walkAll to track whether this location is
+	// in its work queue.
+	queuedWalkAll bool
+
+	// queuedWalkOne is used by walkOne to track whether this location is
+	// in its work queue. The value is the walkgen when this location was
+	// last queued for walkOne, or 0 if it's not currently queued.
+	queuedWalkOne u32
+
+	// attrs is a bitset of location attributes.
+	attrs LocAttr
+
+	// paramEsc records the represented parameter's leak set.
+	paramEsc Leaks
+
+	captured   bool // has a closure captured this variable?
+	reassigned bool // has this variable been reassigned?
+	addrtaken  bool // has this variable's address been taken?
+	param      bool // is this variable a parameter (ONAME of class ir.PPARAM)?
+	paramOut   bool // is this variable an out parameter (ONAME of class ir.PPARAMOUT)?
+
+	mut fn hasAttr(attr LocAttr) bool { return self.attrs&attr != 0 }
+
+	mut fn asHole() Hole {
+		return Hole(dst: self)
+	}
+
+	// leak records that parameter l leaks to sink.
+	mut fn leakTo(sink *Location, derefs int) {
+		// If sink is a result parameter that doesn't escape (#44614)
+		// and we can fit return bits into the escape analysis tag,
+		// then record as a result leak.
+		if !sink.hasAttr(attrEscapes) && sink.isName(ir.pparamout) && sink.curfn == self.curfn {
+			ri := sink.resultIndex - 1
+			if ri < numEscResults {
+				// Leak to result parameter.
+				self.paramEsc.addResult(ri, derefs)
+				return
+			}
+		}
+
+		// Otherwise, record as heap leak.
+		self.paramEsc.addHeap(derefs)
+	}
+
+	mut fn isName(c ir.Class) bool {
+		return self.n != nil && self.n.op() == ir.oname && self.n.(*ir.Name).class == c
+	}
+}
+
+type LocAttr u8
+
+const (
+	// attrEscapes indicates whether the represented variable's address
+	// escapes; that is, whether the variable must be heap allocated.
+	attrEscapes LocAttr = 1
+
+	// attrPersists indicates whether the represented expression's
+	// address outlives the statement; that is, whether its storage
+	// cannot be immediately reused.
+	attrPersists LocAttr = 2
+
+	// attrMutates indicates whether pointers that are reachable from
+	// this location may have their addressed memory mutated. This is
+	// used to detect string->[]byte conversions that can be safely
+	// optimized away.
+	attrMutates LocAttr = 4
+
+	// attrCalls indicates whether closures that are reachable from this
+	// location may be called without tracking their results. This is
+	// used to better optimize indirect closure calls.
+	attrCalls LocAttr = 8
+)
+
+// An edge represents an assignment edge between two Go variables.
+struct Edge {
+	src    *Location
+	derefs int // >= -1
+	notes  *Note
+}
+
+// A hole represents a context for evaluation of a Go
+// expression. E.g., when evaluating p in "x = **p", we'd have a hole
+// with dst==x and derefs==2.
+struct Hole {
+	dst    *Location
+	derefs int // >= -1
+	notes  *Note
+
+	// addrtaken indicates whether this context is taking the address of
+	// the expression, independent of whether the address will actually
+	// be stored into a variable.
+	addrtaken bool
+
+	fn note(where ir.Node, why string) Hole {
+		k_ := self
+		if where == nil || why == "" {
+			base.fatalf("note: missing where/why")
+		}
+		if base.flag.lowerM >= 2 || logopt.enabled() {
+			k_.notes = &Note(
+				next:  k_.notes,
+				where: where,
+				why:   why,
+			)
+		}
+		return k_
+	}
+
+	fn shift(delta int) Hole {
+		k_ := self
+		k_.derefs += delta
+		if k_.derefs < -1 {
+			base.fatalf("derefs underflow: %v", k_.derefs)
+		}
+		k_.addrtaken = delta < 0
+		return k_
+	}
+
+	fn deref(where ir.Node, why string) Hole { return self.shift(1).note(where, why) }
+
+	fn addr(where ir.Node, why string) Hole  { return self.shift(-1).note(where, why) }
+
+	fn dotType(t *types.Type, where ir.Node, why string) Hole {
+		k_ := self
+		if !t.isInterface() && !types.isDirectIface(t) {
+			k_ = k_.shift(1)
+		}
+		return k_.note(where, why)
+	}
+}
+
+struct Note {
+	next  *Note
+	where ir.Node
+	why   string
+}
+
+
+
+// Fmt is called from node printing to print information about escape analysis results.
+pub fn fmt(n ir.Node) string {
+	text := ""
+	switch n.esc() {
+	case ir.escUnknown:
+		break
+
+	case ir.escHeap:
+		text = "esc(h)"
+
+	case ir.escNone:
+		text = "esc(no)"
+
+	case ir.escNever:
+		text = "esc(N)"
+
+	default:
+		text = fmt.sprintf("esc(%d)", n.esc())
+	}
+
+	if n.op() == ir.oname {
+		n := n.(*ir.Name)
+		if loc, ok := n.opt.(*Location); ok && loc.loopDepth != 0 {
+			if text != "" {
+				text += " "
+			}
+			text += fmt.sprintf("ld(%d)", loc.loopDepth)
+		}
+	}
+
+	return text
+}

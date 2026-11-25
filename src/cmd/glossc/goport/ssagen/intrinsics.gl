@@ -1,0 +1,2535 @@
+// Copyright 2024 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ssagen
+
+import (
+	"fmt"
+	"internal/abi"
+	"internal/buildcfg"
+	"slices"
+	"strings"
+
+	"cmd/glossc/goport/base"
+	"cmd/glossc/goport/ir"
+	"cmd/glossc/goport/ssa"
+	"cmd/glossc/goport/typecheck"
+	"cmd/glossc/goport/types"
+	"cmd/glossc/goport/internal/sys"
+)
+
+var intrinsics IntrinsicBuilders
+
+// An intrinsicBuilder converts a call node n into an ssa value that
+// implements that call as an intrinsic. args is a list of arguments to the func.
+type IntrinsicBuilder fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value
+
+struct IntrinsicKey {
+	arch *sys.Arch
+	pkg  string
+	fn_   string
+}
+
+// intrinsicBuildConfig specifies the config to use for intrinsic building.
+struct IntrinsicBuildConfig {
+	instrumenting bool
+
+	go386     string
+	goamd64   int
+	goarm     buildcfg.GoarmFeatures
+	goarm64   buildcfg.Goarm64Features
+	gomips    string
+	gomips64  string
+	goppc64   int
+	goriscv64 int
+}
+
+type IntrinsicBuilders map<IntrinsicKey, IntrinsicBuilder> {
+	// add adds the intrinsic builder b for pkg.fn for the given architecture.
+	fn add(arch *sys.Arch, pkg, fn_ string, b IntrinsicBuilder) {
+		if _, found := self[IntrinsicKey(arch, pkg, fn_)]; found {
+			panic(fmt.sprintf("intrinsic already exists for %v.%v on %v", pkg, fn_, arch.name))
+		}
+		self[IntrinsicKey(arch, pkg, fn_)] = b
+	}
+
+	// addForArchs adds the intrinsic builder b for pkg.fn for the given architectures.
+	fn addForArchs(pkg, fn_ string, b IntrinsicBuilder, archs ...*sys.Arch) {
+		for _, arch := range archs {
+			self.add(arch, pkg, fn_, b)
+		}
+	}
+
+	// addForFamilies does the same as addForArchs but operates on architecture families.
+	fn addForFamilies(pkg, fn_ string, b IntrinsicBuilder, archFamilies ...sys.ArchFamily) {
+		for _, arch := range sys.archs {
+			if arch.inFamily(archFamilies...) {
+				intrinsics.add(arch, pkg, fn_, b)
+			}
+		}
+	}
+
+	// alias aliases pkg.fn to targetPkg.targetFn for all architectures in archs
+	// for which targetPkg.targetFn already exists.
+	fn alias(pkg, fn_, targetPkg, targetFn string, archs ...*sys.Arch) {
+		// TODO(jsing): Consider making this work even if the alias is added
+		// before the intrinsic.
+		aliased := false
+		for _, arch := range archs {
+			if b := intrinsics.lookup(arch, targetPkg, targetFn); b != nil {
+				intrinsics.add(arch, pkg, fn_, b)
+				aliased = true
+			}
+		}
+		if !aliased {
+			panic(fmt.sprintf("attempted to alias undefined intrinsic: %s.%s", pkg, fn_))
+		}
+	}
+
+	// lookup looks up the intrinsic for a pkg.fn on the specified architecture.
+	fn lookup(arch *sys.Arch, pkg, fn_ string) IntrinsicBuilder {
+		return intrinsics[IntrinsicKey(arch, pkg, fn_)]
+	}
+}
+
+fn initIntrinsics(cfg *IntrinsicBuildConfig) {
+	cfg_ := cfg
+	if cfg_ == nil {
+		cfg_ = &IntrinsicBuildConfig(
+			instrumenting: base.flag.cfg.instrumenting,
+			go386:         buildcfg.go386,
+			goamd64:       buildcfg.goamd64,
+			goarm:         buildcfg.goarm,
+			goarm64:       buildcfg.goarm64,
+			gomips:        buildcfg.gomips,
+			gomips64:      buildcfg.gomips64,
+			goppc64:       buildcfg.goppc64,
+			goriscv64:     buildcfg.goriscv64,
+		)
+	}
+	intrinsics = IntrinsicBuilders({})
+
+	var p4 []*sys.Arch
+	var p8 []*sys.Arch
+	var lwatomics []*sys.Arch
+	for _, a := range sys.archs {
+		if a.ptrSize == 4 {
+			p4 = append(p4, a)
+		} else {
+			p8 = append(p8, a)
+		}
+		if a.family != sys.ppc64 {
+			lwatomics = append(lwatomics, a)
+		}
+	}
+	all := sys.archs[:]
+
+	add := fn(pkg, fn_ string, b IntrinsicBuilder, archs ...*sys.Arch) {
+		intrinsics.addForArchs(pkg, fn_, b, archs...)
+	}
+	addF := fn(pkg, fn_ string, b IntrinsicBuilder, archFamilies ...sys.ArchFamily) {
+		intrinsics.addForFamilies(pkg, fn_, b, archFamilies...)
+	}
+	alias := fn(pkg, fn_, pkg2, fn2 string, archs ...*sys.Arch) {
+		intrinsics.alias(pkg, fn_, pkg2, fn2, archs...)
+	}
+
+	/******** runtime ********/
+	if !cfg_.instrumenting {
+		add("runtime", "slicebytetostringtmp",
+			fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+				// Compiler frontend optimizations emit OBYTES2STRTMP nodes
+				// for the backend instead of slicebytetostringtmp calls
+				// when not instrumenting.
+				return s.newValue2(ssa.opStringMake, n.miniExpr.Type(), args[0], args[1])
+			},
+			all...)
+	}
+	addF("internal/runtime/math", "MulUintptr",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			if s.config.ptrSize == 4 {
+				return s.newValue2(ssa.opMul32uover, types.newTuple(types.types[types.tuint], types.types[types.tuint]), args[0], args[1])
+			}
+			return s.newValue2(ssa.opMul64uover, types.newTuple(types.types[types.tuint], types.types[types.tuint]), args[0], args[1])
+		},
+		sys.amd64, sys.i386, sys.loong64, sys.mips64, sys.ppc64, sys.riscv64, sys.arm64)
+	add("runtime", "KeepAlive",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			data := s.newValue1(ssa.opIData, s.f.config.types.bytePtr, args[0])
+			s.vars[memVar] = s.newValue2(ssa.opKeepAlive, types.typeMem, data, s.mem())
+			return nil
+		},
+		all...)
+
+	addF("runtime", "publicationBarrier",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			s.vars[memVar] = s.newValue1(ssa.opPubBarrier, types.typeMem, s.mem())
+			return nil
+		},
+		sys.arm64, sys.loong64, sys.mips, sys.mips64, sys.ppc64, sys.riscv64)
+
+	/******** internal/runtime/sys ********/
+	add("internal/runtime/sys", "GetCallerPC",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue0(ssa.opGetCallerPC, s.f.config.types.uintptr)
+		},
+		all...)
+
+	add("internal/runtime/sys", "GetCallerSP",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opGetCallerSP, s.f.config.types.uintptr, s.mem())
+		},
+		all...)
+
+	add("internal/runtime/sys", "GetClosurePtr",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue0(ssa.opGetClosurePtr, s.f.config.types.uintptr)
+		},
+		all...)
+
+	addF("internal/runtime/sys", "Bswap32",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opBswap32, types.types[types.tuint32], args[0])
+		},
+		sys.amd64, sys.i386, sys.arm64, sys.arm, sys.loong64, sys.s390X)
+	addF("internal/runtime/sys", "Bswap64",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opBswap64, types.types[types.tuint64], args[0])
+		},
+		sys.amd64, sys.i386, sys.arm64, sys.arm, sys.loong64, sys.s390X)
+
+	addF("runtime", "memequal",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue4(ssa.opMemEq, s.f.config.types.bool, args[0], args[1], args[2], s.mem())
+		},
+		sys.arm64)
+
+	if cfg_.goppc64 >= 10 {
+		// Use only on Power10 as the new byte reverse instructions that Power10 provide
+		// make it worthwhile as an intrinsic
+		addF("internal/runtime/sys", "Bswap32",
+			fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+				return s.newValue1(ssa.opBswap32, types.types[types.tuint32], args[0])
+			},
+			sys.ppc64)
+		addF("internal/runtime/sys", "Bswap64",
+			fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+				return s.newValue1(ssa.opBswap64, types.types[types.tuint64], args[0])
+			},
+			sys.ppc64)
+	}
+
+	if cfg_.goriscv64 >= 22 {
+		addF("internal/runtime/sys", "Bswap32",
+			fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+				return s.newValue1(ssa.opBswap32, types.types[types.tuint32], args[0])
+			},
+			sys.riscv64)
+		addF("internal/runtime/sys", "Bswap64",
+			fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+				return s.newValue1(ssa.opBswap64, types.types[types.tuint64], args[0])
+			},
+			sys.riscv64)
+	}
+
+	/****** Prefetch ******/
+	makePrefetchFunc := fn(op ssa.Op) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			s.vars[memVar] = s.newValue2(op, types.typeMem, args[0], s.mem())
+			return nil
+		}
+	}
+
+	// Make Prefetch intrinsics for supported platforms
+	// On the unsupported platforms stub function will be eliminated
+	addF("internal/runtime/sys", "Prefetch", makePrefetchFunc(ssa.opPrefetchCache),
+		sys.amd64, sys.arm64, sys.loong64, sys.ppc64)
+	addF("internal/runtime/sys", "PrefetchStreamed", makePrefetchFunc(ssa.opPrefetchCacheStreamed),
+		sys.amd64, sys.arm64, sys.loong64, sys.ppc64)
+
+	/******** internal/runtime/atomic ********/
+	type AtomicOpEmitter fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value, op ssa.Op, typ types.Kind, needReturn bool)
+
+	addF("internal/runtime/atomic", "Load",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			v := s.newValue2(ssa.opAtomicLoad32, types.newTuple(types.types[types.tuint32], types.typeMem), args[0], s.mem())
+			s.vars[memVar] = s.newValue1(ssa.opSelect1, types.typeMem, v)
+			return s.newValue1(ssa.opSelect0, types.types[types.tuint32], v)
+		},
+		sys.amd64, sys.arm64, sys.loong64, sys.mips, sys.mips64, sys.ppc64, sys.riscv64, sys.s390X)
+	addF("internal/runtime/atomic", "Load8",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			v := s.newValue2(ssa.opAtomicLoad8, types.newTuple(types.types[types.tuint8], types.typeMem), args[0], s.mem())
+			s.vars[memVar] = s.newValue1(ssa.opSelect1, types.typeMem, v)
+			return s.newValue1(ssa.opSelect0, types.types[types.tuint8], v)
+		},
+		sys.amd64, sys.arm64, sys.loong64, sys.mips, sys.mips64, sys.ppc64, sys.riscv64, sys.s390X)
+	addF("internal/runtime/atomic", "Load64",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			v := s.newValue2(ssa.opAtomicLoad64, types.newTuple(types.types[types.tuint64], types.typeMem), args[0], s.mem())
+			s.vars[memVar] = s.newValue1(ssa.opSelect1, types.typeMem, v)
+			return s.newValue1(ssa.opSelect0, types.types[types.tuint64], v)
+		},
+		sys.amd64, sys.arm64, sys.loong64, sys.mips64, sys.ppc64, sys.riscv64, sys.s390X)
+	addF("internal/runtime/atomic", "LoadAcq",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			v := s.newValue2(ssa.opAtomicLoadAcq32, types.newTuple(types.types[types.tuint32], types.typeMem), args[0], s.mem())
+			s.vars[memVar] = s.newValue1(ssa.opSelect1, types.typeMem, v)
+			return s.newValue1(ssa.opSelect0, types.types[types.tuint32], v)
+		},
+		sys.ppc64)
+	addF("internal/runtime/atomic", "LoadAcq64",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			v := s.newValue2(ssa.opAtomicLoadAcq64, types.newTuple(types.types[types.tuint64], types.typeMem), args[0], s.mem())
+			s.vars[memVar] = s.newValue1(ssa.opSelect1, types.typeMem, v)
+			return s.newValue1(ssa.opSelect0, types.types[types.tuint64], v)
+		},
+		sys.ppc64)
+	addF("internal/runtime/atomic", "Loadp",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			v := s.newValue2(ssa.opAtomicLoadPtr, types.newTuple(s.f.config.types.bytePtr, types.typeMem), args[0], s.mem())
+			s.vars[memVar] = s.newValue1(ssa.opSelect1, types.typeMem, v)
+			return s.newValue1(ssa.opSelect0, s.f.config.types.bytePtr, v)
+		},
+		sys.amd64, sys.arm64, sys.loong64, sys.mips, sys.mips64, sys.ppc64, sys.riscv64, sys.s390X)
+
+	addF("internal/runtime/atomic", "Store",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			s.vars[memVar] = s.newValue3(ssa.opAtomicStore32, types.typeMem, args[0], args[1], s.mem())
+			return nil
+		},
+		sys.amd64, sys.arm64, sys.mips, sys.mips64, sys.ppc64, sys.riscv64, sys.s390X)
+	addF("internal/runtime/atomic", "Store8",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			s.vars[memVar] = s.newValue3(ssa.opAtomicStore8, types.typeMem, args[0], args[1], s.mem())
+			return nil
+		},
+		sys.amd64, sys.arm64, sys.loong64, sys.mips, sys.mips64, sys.ppc64, sys.riscv64, sys.s390X)
+	addF("internal/runtime/atomic", "Store64",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			s.vars[memVar] = s.newValue3(ssa.opAtomicStore64, types.typeMem, args[0], args[1], s.mem())
+			return nil
+		},
+		sys.amd64, sys.arm64, sys.mips64, sys.ppc64, sys.riscv64, sys.s390X)
+	addF("internal/runtime/atomic", "StorepNoWB",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			s.vars[memVar] = s.newValue3(ssa.opAtomicStorePtrNoWB, types.typeMem, args[0], args[1], s.mem())
+			return nil
+		},
+		sys.amd64, sys.arm64, sys.loong64, sys.mips, sys.mips64, sys.riscv64, sys.s390X)
+	addF("internal/runtime/atomic", "StoreRel",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			s.vars[memVar] = s.newValue3(ssa.opAtomicStoreRel32, types.typeMem, args[0], args[1], s.mem())
+			return nil
+		},
+		sys.ppc64)
+	addF("internal/runtime/atomic", "StoreRel64",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			s.vars[memVar] = s.newValue3(ssa.opAtomicStoreRel64, types.typeMem, args[0], args[1], s.mem())
+			return nil
+		},
+		sys.ppc64)
+
+	makeAtomicStoreGuardedIntrinsicLoong64 := fn(op0, op1 ssa.Op, typ types.Kind, emit AtomicOpEmitter) IntrinsicBuilder {
+		return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			// Target Atomic feature is identified by dynamic detection
+			addr := s.entryNewValue1A(ssa.opAddr, types.types[types.tbool].ptrTo(), ir.syms.loong64HasDBAR_HINTS, s.sb)
+			v := s.load(types.types[types.tbool], addr)
+			b := s.endBlock()
+			b.kind = ssa.blockIf
+			b.setControl(v)
+			bTrue := s.f.newBlock(ssa.blockPlain)
+			bFalse := s.f.newBlock(ssa.blockPlain)
+			bEnd := s.f.newBlock(ssa.blockPlain)
+			b.addEdgeTo(bTrue)
+			b.addEdgeTo(bFalse)
+			b.likely = ssa.branchLikely
+
+			// most loong64 machines support the finer-grained DBAR hints
+			s.startBlock(bTrue)
+			emit(s, n, args, op0, typ, false)
+			s.endBlock().addEdgeTo(bEnd)
+
+			// Use original instruction sequence.
+			s.startBlock(bFalse)
+			emit(s, n, args, op1, typ, false)
+			s.endBlock().addEdgeTo(bEnd)
+
+			// Merge results.
+			s.startBlock(bEnd)
+
+			return nil
+		}
+	}
+
+	atomicStoreEmitterLoong64 := fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value, op ssa.Op, typ types.Kind, needReturn bool) {
+		v := s.newValue3(op, types.newTuple(types.types[typ], types.typeMem), args[0], args[1], s.mem())
+		s.vars[memVar] = s.newValue1(ssa.opSelect1, types.typeMem, v)
+		if needReturn {
+			s.vars[n] = s.newValue1(ssa.opSelect0, types.types[typ], v)
+		}
+	}
+
+	addF("internal/runtime/atomic", "Store",
+		makeAtomicStoreGuardedIntrinsicLoong64(ssa.opAtomicStore32, ssa.opAtomicStore32Variant, types.tuint8, atomicStoreEmitterLoong64),
+		sys.loong64)
+	addF("internal/runtime/atomic", "Store64",
+		makeAtomicStoreGuardedIntrinsicLoong64(ssa.opAtomicStore64, ssa.opAtomicStore64Variant, types.tuint8, atomicStoreEmitterLoong64),
+		sys.loong64)
+
+	addF("internal/runtime/atomic", "Xchg8",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			v := s.newValue3(ssa.opAtomicExchange8, types.newTuple(types.types[types.tuint8], types.typeMem), args[0], args[1], s.mem())
+			s.vars[memVar] = s.newValue1(ssa.opSelect1, types.typeMem, v)
+			return s.newValue1(ssa.opSelect0, types.types[types.tuint8], v)
+		},
+		sys.amd64, sys.ppc64)
+	addF("internal/runtime/atomic", "Xchg",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			v := s.newValue3(ssa.opAtomicExchange32, types.newTuple(types.types[types.tuint32], types.typeMem), args[0], args[1], s.mem())
+			s.vars[memVar] = s.newValue1(ssa.opSelect1, types.typeMem, v)
+			return s.newValue1(ssa.opSelect0, types.types[types.tuint32], v)
+		},
+		sys.amd64, sys.loong64, sys.mips, sys.mips64, sys.ppc64, sys.riscv64, sys.s390X)
+	addF("internal/runtime/atomic", "Xchg64",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			v := s.newValue3(ssa.opAtomicExchange64, types.newTuple(types.types[types.tuint64], types.typeMem), args[0], args[1], s.mem())
+			s.vars[memVar] = s.newValue1(ssa.opSelect1, types.typeMem, v)
+			return s.newValue1(ssa.opSelect0, types.types[types.tuint64], v)
+		},
+		sys.amd64, sys.loong64, sys.mips64, sys.ppc64, sys.riscv64, sys.s390X)
+
+	makeAtomicGuardedIntrinsicARM64common := fn(op0, op1 ssa.Op, typ types.Kind, emit AtomicOpEmitter, needReturn bool) IntrinsicBuilder {
+
+		return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			if cfg_.goarm64.LSE {
+				emit(s, n, args, op1, typ, needReturn)
+			} else {
+				// Target Atomic feature is identified by dynamic detection
+				addr := s.entryNewValue1A(ssa.opAddr, types.types[types.tbool].ptrTo(), ir.syms.arm64HasATOMICS, s.sb)
+				v := s.load(types.types[types.tbool], addr)
+				b := s.endBlock()
+				b.kind = ssa.blockIf
+				b.setControl(v)
+				bTrue := s.f.newBlock(ssa.blockPlain)
+				bFalse := s.f.newBlock(ssa.blockPlain)
+				bEnd := s.f.newBlock(ssa.blockPlain)
+				b.addEdgeTo(bTrue)
+				b.addEdgeTo(bFalse)
+				b.likely = ssa.branchLikely
+
+				// We have atomic instructions - use it directly.
+				s.startBlock(bTrue)
+				emit(s, n, args, op1, typ, needReturn)
+				s.endBlock().addEdgeTo(bEnd)
+
+				// Use original instruction sequence.
+				s.startBlock(bFalse)
+				emit(s, n, args, op0, typ, needReturn)
+				s.endBlock().addEdgeTo(bEnd)
+
+				// Merge results.
+				s.startBlock(bEnd)
+			}
+			if needReturn {
+				return s.variable(n, types.types[typ])
+			} else {
+				return nil
+			}
+		}
+	}
+	makeAtomicGuardedIntrinsicARM64 := fn(op0, op1 ssa.Op, typ types.Kind, emit AtomicOpEmitter) IntrinsicBuilder {
+		return makeAtomicGuardedIntrinsicARM64common(op0, op1, typ, emit, true)
+	}
+	makeAtomicGuardedIntrinsicARM64old := fn(op0, op1 ssa.Op, typ types.Kind, emit AtomicOpEmitter) IntrinsicBuilder {
+		return makeAtomicGuardedIntrinsicARM64common(op0, op1, typ, emit, false)
+	}
+
+	atomicEmitterARM64 := fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value, op ssa.Op, typ types.Kind, needReturn bool) {
+		v := s.newValue3(op, types.newTuple(types.types[typ], types.typeMem), args[0], args[1], s.mem())
+		s.vars[memVar] = s.newValue1(ssa.opSelect1, types.typeMem, v)
+		if needReturn {
+			s.vars[n] = s.newValue1(ssa.opSelect0, types.types[typ], v)
+		}
+	}
+	addF("internal/runtime/atomic", "Xchg8",
+		makeAtomicGuardedIntrinsicARM64(ssa.opAtomicExchange8, ssa.opAtomicExchange8Variant, types.tuint8, atomicEmitterARM64),
+		sys.arm64)
+	addF("internal/runtime/atomic", "Xchg",
+		makeAtomicGuardedIntrinsicARM64(ssa.opAtomicExchange32, ssa.opAtomicExchange32Variant, types.tuint32, atomicEmitterARM64),
+		sys.arm64)
+	addF("internal/runtime/atomic", "Xchg64",
+		makeAtomicGuardedIntrinsicARM64(ssa.opAtomicExchange64, ssa.opAtomicExchange64Variant, types.tuint64, atomicEmitterARM64),
+		sys.arm64)
+
+	makeAtomicXchg8GuardedIntrinsicLoong64 := fn(op ssa.Op) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			addr := s.entryNewValue1A(ssa.opAddr, types.types[types.tbool].ptrTo(), ir.syms.loong64HasLAM_BH, s.sb)
+			v := s.load(types.types[types.tbool], addr)
+			b := s.endBlock()
+			b.kind = ssa.blockIf
+			b.setControl(v)
+			bTrue := s.f.newBlock(ssa.blockPlain)
+			bFalse := s.f.newBlock(ssa.blockPlain)
+			bEnd := s.f.newBlock(ssa.blockPlain)
+			b.addEdgeTo(bTrue)
+			b.addEdgeTo(bFalse)
+			b.likely = ssa.branchLikely // most loong64 machines support the amswapdb.b
+
+			// We have the intrinsic - use it directly.
+			s.startBlock(bTrue)
+			s.vars[n] = s.newValue3(op, types.newTuple(types.types[types.tuint8], types.typeMem), args[0], args[1], s.mem())
+			s.vars[memVar] = s.newValue1(ssa.opSelect1, types.typeMem, s.vars[n])
+			s.vars[n] = s.newValue1(ssa.opSelect0, types.types[types.tuint8], s.vars[n])
+			s.endBlock().addEdgeTo(bEnd)
+
+			// Call the pure Go version.
+			s.startBlock(bFalse)
+			s.vars[n] = s.callResult(n, callNormal) // types.Types[TUINT8]
+			s.endBlock().addEdgeTo(bEnd)
+
+			// Merge results.
+			s.startBlock(bEnd)
+			return s.variable(n, types.types[types.tuint8])
+		}
+	}
+	addF("internal/runtime/atomic", "Xchg8",
+		makeAtomicXchg8GuardedIntrinsicLoong64(ssa.opAtomicExchange8Variant),
+		sys.loong64)
+
+	addF("internal/runtime/atomic", "Xadd",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			v := s.newValue3(ssa.opAtomicAdd32, types.newTuple(types.types[types.tuint32], types.typeMem), args[0], args[1], s.mem())
+			s.vars[memVar] = s.newValue1(ssa.opSelect1, types.typeMem, v)
+			return s.newValue1(ssa.opSelect0, types.types[types.tuint32], v)
+		},
+		sys.amd64, sys.loong64, sys.mips, sys.mips64, sys.ppc64, sys.riscv64, sys.s390X)
+	addF("internal/runtime/atomic", "Xadd64",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			v := s.newValue3(ssa.opAtomicAdd64, types.newTuple(types.types[types.tuint64], types.typeMem), args[0], args[1], s.mem())
+			s.vars[memVar] = s.newValue1(ssa.opSelect1, types.typeMem, v)
+			return s.newValue1(ssa.opSelect0, types.types[types.tuint64], v)
+		},
+		sys.amd64, sys.loong64, sys.mips64, sys.ppc64, sys.riscv64, sys.s390X)
+
+	addF("internal/runtime/atomic", "Xadd",
+		makeAtomicGuardedIntrinsicARM64(ssa.opAtomicAdd32, ssa.opAtomicAdd32Variant, types.tuint32, atomicEmitterARM64),
+		sys.arm64)
+	addF("internal/runtime/atomic", "Xadd64",
+		makeAtomicGuardedIntrinsicARM64(ssa.opAtomicAdd64, ssa.opAtomicAdd64Variant, types.tuint64, atomicEmitterARM64),
+		sys.arm64)
+
+	addF("internal/runtime/atomic", "Cas",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			v := s.newValue4(ssa.opAtomicCompareAndSwap32, types.newTuple(types.types[types.tbool], types.typeMem), args[0], args[1], args[2], s.mem())
+			s.vars[memVar] = s.newValue1(ssa.opSelect1, types.typeMem, v)
+			return s.newValue1(ssa.opSelect0, types.types[types.tbool], v)
+		},
+		sys.amd64, sys.mips, sys.mips64, sys.ppc64, sys.riscv64, sys.s390X)
+	addF("internal/runtime/atomic", "Cas64",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			v := s.newValue4(ssa.opAtomicCompareAndSwap64, types.newTuple(types.types[types.tbool], types.typeMem), args[0], args[1], args[2], s.mem())
+			s.vars[memVar] = s.newValue1(ssa.opSelect1, types.typeMem, v)
+			return s.newValue1(ssa.opSelect0, types.types[types.tbool], v)
+		},
+		sys.amd64, sys.mips64, sys.ppc64, sys.riscv64, sys.s390X)
+	addF("internal/runtime/atomic", "CasRel",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			v := s.newValue4(ssa.opAtomicCompareAndSwap32, types.newTuple(types.types[types.tbool], types.typeMem), args[0], args[1], args[2], s.mem())
+			s.vars[memVar] = s.newValue1(ssa.opSelect1, types.typeMem, v)
+			return s.newValue1(ssa.opSelect0, types.types[types.tbool], v)
+		},
+		sys.ppc64)
+
+	atomicCasEmitterARM64 := fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value, op ssa.Op, typ types.Kind, needReturn bool) {
+		v := s.newValue4(op, types.newTuple(types.types[types.tbool], types.typeMem), args[0], args[1], args[2], s.mem())
+		s.vars[memVar] = s.newValue1(ssa.opSelect1, types.typeMem, v)
+		if needReturn {
+			s.vars[n] = s.newValue1(ssa.opSelect0, types.types[typ], v)
+		}
+	}
+
+	addF("internal/runtime/atomic", "Cas",
+		makeAtomicGuardedIntrinsicARM64(ssa.opAtomicCompareAndSwap32, ssa.opAtomicCompareAndSwap32Variant, types.tbool, atomicCasEmitterARM64),
+		sys.arm64)
+	addF("internal/runtime/atomic", "Cas64",
+		makeAtomicGuardedIntrinsicARM64(ssa.opAtomicCompareAndSwap64, ssa.opAtomicCompareAndSwap64Variant, types.tbool, atomicCasEmitterARM64),
+		sys.arm64)
+
+	atomicCasEmitterLoong64 := fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value, op ssa.Op, typ types.Kind, needReturn bool) {
+		v := s.newValue4(op, types.newTuple(types.types[types.tbool], types.typeMem), args[0], args[1], args[2], s.mem())
+		s.vars[memVar] = s.newValue1(ssa.opSelect1, types.typeMem, v)
+		if needReturn {
+			s.vars[n] = s.newValue1(ssa.opSelect0, types.types[typ], v)
+		}
+	}
+
+	makeAtomicCasGuardedIntrinsicLoong64 := fn(op0, op1 ssa.Op, emit AtomicOpEmitter) IntrinsicBuilder {
+		return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			// Target Atomic feature is identified by dynamic detection
+			addr := s.entryNewValue1A(ssa.opAddr, types.types[types.tbool].ptrTo(), ir.syms.loong64HasLAMCAS, s.sb)
+			v := s.load(types.types[types.tbool], addr)
+			b := s.endBlock()
+			b.kind = ssa.blockIf
+			b.setControl(v)
+			bTrue := s.f.newBlock(ssa.blockPlain)
+			bFalse := s.f.newBlock(ssa.blockPlain)
+			bEnd := s.f.newBlock(ssa.blockPlain)
+			b.addEdgeTo(bTrue)
+			b.addEdgeTo(bFalse)
+			b.likely = ssa.branchLikely
+
+			// We have atomic instructions - use it directly.
+			s.startBlock(bTrue)
+			emit(s, n, args, op1, types.tbool, true)
+			s.endBlock().addEdgeTo(bEnd)
+
+			// Use original instruction sequence.
+			s.startBlock(bFalse)
+			emit(s, n, args, op0, types.tbool, true)
+			s.endBlock().addEdgeTo(bEnd)
+
+			// Merge results.
+			s.startBlock(bEnd)
+
+			return s.variable(n, types.types[types.tbool])
+		}
+	}
+
+	addF("internal/runtime/atomic", "Cas",
+		makeAtomicCasGuardedIntrinsicLoong64(ssa.opAtomicCompareAndSwap32, ssa.opAtomicCompareAndSwap32Variant, atomicCasEmitterLoong64),
+		sys.loong64)
+	addF("internal/runtime/atomic", "Cas64",
+		makeAtomicCasGuardedIntrinsicLoong64(ssa.opAtomicCompareAndSwap64, ssa.opAtomicCompareAndSwap64Variant, atomicCasEmitterLoong64),
+		sys.loong64)
+
+	// Old-style atomic logical operation API (all supported archs except arm64).
+	addF("internal/runtime/atomic", "And8",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			s.vars[memVar] = s.newValue3(ssa.opAtomicAnd8, types.typeMem, args[0], args[1], s.mem())
+			return nil
+		},
+		sys.amd64, sys.loong64, sys.mips, sys.mips64, sys.ppc64, sys.riscv64, sys.s390X)
+	addF("internal/runtime/atomic", "And",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			s.vars[memVar] = s.newValue3(ssa.opAtomicAnd32, types.typeMem, args[0], args[1], s.mem())
+			return nil
+		},
+		sys.amd64, sys.loong64, sys.mips, sys.mips64, sys.ppc64, sys.riscv64, sys.s390X)
+	addF("internal/runtime/atomic", "Or8",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			s.vars[memVar] = s.newValue3(ssa.opAtomicOr8, types.typeMem, args[0], args[1], s.mem())
+			return nil
+		},
+		sys.amd64, sys.loong64, sys.mips, sys.mips64, sys.ppc64, sys.riscv64, sys.s390X)
+	addF("internal/runtime/atomic", "Or",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			s.vars[memVar] = s.newValue3(ssa.opAtomicOr32, types.typeMem, args[0], args[1], s.mem())
+			return nil
+		},
+		sys.amd64, sys.loong64, sys.mips, sys.mips64, sys.ppc64, sys.riscv64, sys.s390X)
+
+	// arm64 always uses the new-style atomic logical operations, for both the
+	// old and new style API.
+	addF("internal/runtime/atomic", "And8",
+		makeAtomicGuardedIntrinsicARM64old(ssa.opAtomicAnd8value, ssa.opAtomicAnd8valueVariant, types.tuint8, atomicEmitterARM64),
+		sys.arm64)
+	addF("internal/runtime/atomic", "Or8",
+		makeAtomicGuardedIntrinsicARM64old(ssa.opAtomicOr8value, ssa.opAtomicOr8valueVariant, types.tuint8, atomicEmitterARM64),
+		sys.arm64)
+	addF("internal/runtime/atomic", "And64",
+		makeAtomicGuardedIntrinsicARM64(ssa.opAtomicAnd64value, ssa.opAtomicAnd64valueVariant, types.tuint64, atomicEmitterARM64),
+		sys.arm64)
+	addF("internal/runtime/atomic", "And32",
+		makeAtomicGuardedIntrinsicARM64(ssa.opAtomicAnd32value, ssa.opAtomicAnd32valueVariant, types.tuint32, atomicEmitterARM64),
+		sys.arm64)
+	addF("internal/runtime/atomic", "And",
+		makeAtomicGuardedIntrinsicARM64old(ssa.opAtomicAnd32value, ssa.opAtomicAnd32valueVariant, types.tuint32, atomicEmitterARM64),
+		sys.arm64)
+	addF("internal/runtime/atomic", "Or64",
+		makeAtomicGuardedIntrinsicARM64(ssa.opAtomicOr64value, ssa.opAtomicOr64valueVariant, types.tuint64, atomicEmitterARM64),
+		sys.arm64)
+	addF("internal/runtime/atomic", "Or32",
+		makeAtomicGuardedIntrinsicARM64(ssa.opAtomicOr32value, ssa.opAtomicOr32valueVariant, types.tuint32, atomicEmitterARM64),
+		sys.arm64)
+	addF("internal/runtime/atomic", "Or",
+		makeAtomicGuardedIntrinsicARM64old(ssa.opAtomicOr32value, ssa.opAtomicOr32valueVariant, types.tuint32, atomicEmitterARM64),
+		sys.arm64)
+
+	// New-style atomic logical operations, which return the old memory value.
+	addF("internal/runtime/atomic", "And64",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			v := s.newValue3(ssa.opAtomicAnd64value, types.newTuple(types.types[types.tuint64], types.typeMem), args[0], args[1], s.mem())
+			p0, p1 := s.split(v)
+			s.vars[memVar] = p1
+			return p0
+		},
+		sys.amd64, sys.loong64)
+	addF("internal/runtime/atomic", "And32",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			v := s.newValue3(ssa.opAtomicAnd32value, types.newTuple(types.types[types.tuint32], types.typeMem), args[0], args[1], s.mem())
+			p0, p1 := s.split(v)
+			s.vars[memVar] = p1
+			return p0
+		},
+		sys.amd64, sys.loong64)
+	addF("internal/runtime/atomic", "Or64",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			v := s.newValue3(ssa.opAtomicOr64value, types.newTuple(types.types[types.tuint64], types.typeMem), args[0], args[1], s.mem())
+			p0, p1 := s.split(v)
+			s.vars[memVar] = p1
+			return p0
+		},
+		sys.amd64, sys.loong64)
+	addF("internal/runtime/atomic", "Or32",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			v := s.newValue3(ssa.opAtomicOr32value, types.newTuple(types.types[types.tuint32], types.typeMem), args[0], args[1], s.mem())
+			p0, p1 := s.split(v)
+			s.vars[memVar] = p1
+			return p0
+		},
+		sys.amd64, sys.loong64)
+
+	// Aliases for atomic load operations
+	alias("internal/runtime/atomic", "Loadint32", "internal/runtime/atomic", "Load", all...)
+	alias("internal/runtime/atomic", "Loadint64", "internal/runtime/atomic", "Load64", all...)
+	alias("internal/runtime/atomic", "Loaduintptr", "internal/runtime/atomic", "Load", p4...)
+	alias("internal/runtime/atomic", "Loaduintptr", "internal/runtime/atomic", "Load64", p8...)
+	alias("internal/runtime/atomic", "Loaduint", "internal/runtime/atomic", "Load", p4...)
+	alias("internal/runtime/atomic", "Loaduint", "internal/runtime/atomic", "Load64", p8...)
+	alias("internal/runtime/atomic", "LoadAcq", "internal/runtime/atomic", "Load", lwatomics...)
+	alias("internal/runtime/atomic", "LoadAcq64", "internal/runtime/atomic", "Load64", lwatomics...)
+	alias("internal/runtime/atomic", "LoadAcquintptr", "internal/runtime/atomic", "LoadAcq", p4...)
+	alias("internal/runtime/atomic", "LoadAcquintptr", "internal/runtime/atomic", "LoadAcq64", p8...)
+
+	// Aliases for atomic store operations
+	alias("internal/runtime/atomic", "Storeint32", "internal/runtime/atomic", "Store", all...)
+	alias("internal/runtime/atomic", "Storeint64", "internal/runtime/atomic", "Store64", all...)
+	alias("internal/runtime/atomic", "Storeuintptr", "internal/runtime/atomic", "Store", p4...)
+	alias("internal/runtime/atomic", "Storeuintptr", "internal/runtime/atomic", "Store64", p8...)
+	alias("internal/runtime/atomic", "StoreRel", "internal/runtime/atomic", "Store", lwatomics...)
+	alias("internal/runtime/atomic", "StoreRel64", "internal/runtime/atomic", "Store64", lwatomics...)
+	alias("internal/runtime/atomic", "StoreReluintptr", "internal/runtime/atomic", "StoreRel", p4...)
+	alias("internal/runtime/atomic", "StoreReluintptr", "internal/runtime/atomic", "StoreRel64", p8...)
+
+	// Aliases for atomic swap operations
+	alias("internal/runtime/atomic", "Xchgint32", "internal/runtime/atomic", "Xchg", all...)
+	alias("internal/runtime/atomic", "Xchgint64", "internal/runtime/atomic", "Xchg64", all...)
+	alias("internal/runtime/atomic", "Xchguintptr", "internal/runtime/atomic", "Xchg", p4...)
+	alias("internal/runtime/atomic", "Xchguintptr", "internal/runtime/atomic", "Xchg64", p8...)
+
+	// Aliases for atomic add operations
+	alias("internal/runtime/atomic", "Xaddint32", "internal/runtime/atomic", "Xadd", all...)
+	alias("internal/runtime/atomic", "Xaddint64", "internal/runtime/atomic", "Xadd64", all...)
+	alias("internal/runtime/atomic", "Xadduintptr", "internal/runtime/atomic", "Xadd", p4...)
+	alias("internal/runtime/atomic", "Xadduintptr", "internal/runtime/atomic", "Xadd64", p8...)
+
+	// Aliases for atomic CAS operations
+	alias("internal/runtime/atomic", "Casint32", "internal/runtime/atomic", "Cas", all...)
+	alias("internal/runtime/atomic", "Casint64", "internal/runtime/atomic", "Cas64", all...)
+	alias("internal/runtime/atomic", "Casuintptr", "internal/runtime/atomic", "Cas", p4...)
+	alias("internal/runtime/atomic", "Casuintptr", "internal/runtime/atomic", "Cas64", p8...)
+	alias("internal/runtime/atomic", "Casp1", "internal/runtime/atomic", "Cas", p4...)
+	alias("internal/runtime/atomic", "Casp1", "internal/runtime/atomic", "Cas64", p8...)
+	alias("internal/runtime/atomic", "CasRel", "internal/runtime/atomic", "Cas", lwatomics...)
+
+	// Aliases for atomic And/Or operations
+	alias("internal/runtime/atomic", "Anduintptr", "internal/runtime/atomic", "And64", sys.archARM64, sys.archLoong64)
+	alias("internal/runtime/atomic", "Oruintptr", "internal/runtime/atomic", "Or64", sys.archARM64, sys.archLoong64)
+
+	/******** math ********/
+	addF("math", "sqrt",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opSqrt, types.types[types.tfloat64], args[0])
+		},
+		sys.i386, sys.amd64, sys.arm, sys.arm64, sys.loong64, sys.mips, sys.mips64, sys.ppc64, sys.riscv64, sys.s390X, sys.wasm)
+	addF("math", "Trunc",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opTrunc, types.types[types.tfloat64], args[0])
+		},
+		sys.arm64, sys.ppc64, sys.s390X, sys.wasm)
+	addF("math", "Ceil",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opCeil, types.types[types.tfloat64], args[0])
+		},
+		sys.arm64, sys.ppc64, sys.s390X, sys.wasm)
+	addF("math", "Floor",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opFloor, types.types[types.tfloat64], args[0])
+		},
+		sys.arm64, sys.ppc64, sys.s390X, sys.wasm)
+	addF("math", "Round",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opRound, types.types[types.tfloat64], args[0])
+		},
+		sys.arm64, sys.ppc64, sys.s390X)
+	addF("math", "RoundToEven",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opRoundToEven, types.types[types.tfloat64], args[0])
+		},
+		sys.arm64, sys.s390X, sys.wasm)
+	addF("math", "Abs",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opAbs, types.types[types.tfloat64], args[0])
+		},
+		sys.arm64, sys.arm, sys.loong64, sys.ppc64, sys.riscv64, sys.wasm, sys.mips, sys.mips64)
+	addF("math", "Copysign",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue2(ssa.opCopysign, types.types[types.tfloat64], args[0], args[1])
+		},
+		sys.loong64, sys.ppc64, sys.riscv64, sys.wasm)
+	addF("math", "FMA",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue3(ssa.opFMA, types.types[types.tfloat64], args[0], args[1], args[2])
+		},
+		sys.arm64, sys.loong64, sys.ppc64, sys.riscv64, sys.s390X)
+	addF("math", "FMA",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			if cfg_.goamd64 >= 3 {
+				return s.newValue3(ssa.opFMA, types.types[types.tfloat64], args[0], args[1], args[2])
+			}
+
+			v := s.entryNewValue0A(ssa.opHasCPUFeature, types.types[types.tbool], ir.syms.x86HasFMA)
+			b := s.endBlock()
+			b.kind = ssa.blockIf
+			b.setControl(v)
+			bTrue := s.f.newBlock(ssa.blockPlain)
+			bFalse := s.f.newBlock(ssa.blockPlain)
+			bEnd := s.f.newBlock(ssa.blockPlain)
+			b.addEdgeTo(bTrue)
+			b.addEdgeTo(bFalse)
+			b.likely = ssa.branchLikely // >= haswell cpus are common
+
+			// We have the intrinsic - use it directly.
+			s.startBlock(bTrue)
+			s.vars[n] = s.newValue3(ssa.opFMA, types.types[types.tfloat64], args[0], args[1], args[2])
+			s.endBlock().addEdgeTo(bEnd)
+
+			// Call the pure Go version.
+			s.startBlock(bFalse)
+			s.vars[n] = s.callResult(n, callNormal) // types.Types[TFLOAT64]
+			s.endBlock().addEdgeTo(bEnd)
+
+			// Merge results.
+			s.startBlock(bEnd)
+			return s.variable(n, types.types[types.tfloat64])
+		},
+		sys.amd64)
+	addF("math", "FMA",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			addr := s.entryNewValue1A(ssa.opAddr, types.types[types.tbool].ptrTo(), ir.syms.armHasVFPv4, s.sb)
+			v := s.load(types.types[types.tbool], addr)
+			b := s.endBlock()
+			b.kind = ssa.blockIf
+			b.setControl(v)
+			bTrue := s.f.newBlock(ssa.blockPlain)
+			bFalse := s.f.newBlock(ssa.blockPlain)
+			bEnd := s.f.newBlock(ssa.blockPlain)
+			b.addEdgeTo(bTrue)
+			b.addEdgeTo(bFalse)
+			b.likely = ssa.branchLikely
+
+			// We have the intrinsic - use it directly.
+			s.startBlock(bTrue)
+			s.vars[n] = s.newValue3(ssa.opFMA, types.types[types.tfloat64], args[0], args[1], args[2])
+			s.endBlock().addEdgeTo(bEnd)
+
+			// Call the pure Go version.
+			s.startBlock(bFalse)
+			s.vars[n] = s.callResult(n, callNormal) // types.Types[TFLOAT64]
+			s.endBlock().addEdgeTo(bEnd)
+
+			// Merge results.
+			s.startBlock(bEnd)
+			return s.variable(n, types.types[types.tfloat64])
+		},
+		sys.arm)
+
+	makeRoundAMD64 := fn(op ssa.Op) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			if cfg_.goamd64 >= 2 {
+				return s.newValue1(op, types.types[types.tfloat64], args[0])
+			}
+
+			v := s.entryNewValue0A(ssa.opHasCPUFeature, types.types[types.tbool], ir.syms.x86HasSSE41)
+			b := s.endBlock()
+			b.kind = ssa.blockIf
+			b.setControl(v)
+			bTrue := s.f.newBlock(ssa.blockPlain)
+			bFalse := s.f.newBlock(ssa.blockPlain)
+			bEnd := s.f.newBlock(ssa.blockPlain)
+			b.addEdgeTo(bTrue)
+			b.addEdgeTo(bFalse)
+			b.likely = ssa.branchLikely // most machines have sse4.1 nowadays
+
+			// We have the intrinsic - use it directly.
+			s.startBlock(bTrue)
+			s.vars[n] = s.newValue1(op, types.types[types.tfloat64], args[0])
+			s.endBlock().addEdgeTo(bEnd)
+
+			// Call the pure Go version.
+			s.startBlock(bFalse)
+			s.vars[n] = s.callResult(n, callNormal) // types.Types[TFLOAT64]
+			s.endBlock().addEdgeTo(bEnd)
+
+			// Merge results.
+			s.startBlock(bEnd)
+			return s.variable(n, types.types[types.tfloat64])
+		}
+	}
+	addF("math", "RoundToEven",
+		makeRoundAMD64(ssa.opRoundToEven),
+		sys.amd64)
+	addF("math", "Floor",
+		makeRoundAMD64(ssa.opFloor),
+		sys.amd64)
+	addF("math", "Ceil",
+		makeRoundAMD64(ssa.opCeil),
+		sys.amd64)
+	addF("math", "Trunc",
+		makeRoundAMD64(ssa.opTrunc),
+		sys.amd64)
+
+	makeRoundLoong64 := fn(op ssa.Op) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			addr := s.entryNewValue1A(ssa.opAddr, types.types[types.tbool].ptrTo(), ir.syms.loong64HasLSX, s.sb)
+			v := s.load(types.types[types.tbool], addr)
+			b := s.endBlock()
+			b.kind = ssa.blockIf
+			b.setControl(v)
+			bTrue := s.f.newBlock(ssa.blockPlain)
+			bFalse := s.f.newBlock(ssa.blockPlain)
+			bEnd := s.f.newBlock(ssa.blockPlain)
+			b.addEdgeTo(bTrue)
+			b.addEdgeTo(bFalse)
+			b.likely = ssa.branchLikely // most loong64 machines support the LSX
+
+			// We have the intrinsic - use it directly.
+			s.startBlock(bTrue)
+			s.vars[n] = s.newValue1(op, types.types[types.tfloat64], args[0])
+			s.endBlock().addEdgeTo(bEnd)
+
+			// Call the pure Go version.
+			s.startBlock(bFalse)
+			s.vars[n] = s.callResult(n, callNormal) // types.Types[TFLOAT64]
+			s.endBlock().addEdgeTo(bEnd)
+
+			// Merge results.
+			s.startBlock(bEnd)
+			return s.variable(n, types.types[types.tfloat64])
+		}
+	}
+	addF("math", "RoundToEven",
+		makeRoundLoong64(ssa.opRoundToEven),
+		sys.loong64)
+	addF("math", "Floor",
+		makeRoundLoong64(ssa.opFloor),
+		sys.loong64)
+	addF("math", "Ceil",
+		makeRoundLoong64(ssa.opCeil),
+		sys.loong64)
+	addF("math", "Trunc",
+		makeRoundLoong64(ssa.opTrunc),
+		sys.loong64)
+
+	/******** math/bits ********/
+	addF("math/bits", "TrailingZeros64",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opCtz64, types.types[types.tint], args[0])
+		},
+		sys.amd64, sys.arm64, sys.arm, sys.loong64, sys.s390X, sys.mips, sys.ppc64, sys.wasm)
+	addF("math/bits", "TrailingZeros64",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			lo := s.newValue1(ssa.opInt64Lo, types.types[types.tuint32], args[0])
+			hi := s.newValue1(ssa.opInt64Hi, types.types[types.tuint32], args[0])
+			return s.newValue2(ssa.opCtz64On32, types.types[types.tint], lo, hi)
+		},
+		sys.i386)
+	addF("math/bits", "TrailingZeros32",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opCtz32, types.types[types.tint], args[0])
+		},
+		sys.amd64, sys.i386, sys.arm64, sys.arm, sys.loong64, sys.s390X, sys.mips, sys.ppc64, sys.wasm)
+	addF("math/bits", "TrailingZeros16",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opCtz16, types.types[types.tint], args[0])
+		},
+		sys.amd64, sys.arm, sys.arm64, sys.i386, sys.mips, sys.loong64, sys.ppc64, sys.s390X, sys.wasm)
+	addF("math/bits", "TrailingZeros8",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opCtz8, types.types[types.tint], args[0])
+		},
+		sys.amd64, sys.arm, sys.arm64, sys.i386, sys.mips, sys.loong64, sys.ppc64, sys.s390X, sys.wasm)
+
+	if cfg_.goriscv64 >= 22 {
+		addF("math/bits", "TrailingZeros64",
+			fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+				return s.newValue1(ssa.opCtz64, types.types[types.tint], args[0])
+			},
+			sys.riscv64)
+		addF("math/bits", "TrailingZeros32",
+			fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+				return s.newValue1(ssa.opCtz32, types.types[types.tint], args[0])
+			},
+			sys.riscv64)
+		addF("math/bits", "TrailingZeros16",
+			fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+				return s.newValue1(ssa.opCtz16, types.types[types.tint], args[0])
+			},
+			sys.riscv64)
+		addF("math/bits", "TrailingZeros8",
+			fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+				return s.newValue1(ssa.opCtz8, types.types[types.tint], args[0])
+			},
+			sys.riscv64)
+	}
+
+	// ReverseBytes inlines correctly, no need to intrinsify it.
+	alias("math/bits", "ReverseBytes64", "internal/runtime/sys", "Bswap64", all...)
+	alias("math/bits", "ReverseBytes32", "internal/runtime/sys", "Bswap32", all...)
+	// Nothing special is needed for targets where ReverseBytes16 lowers to a rotate
+	addF("math/bits", "ReverseBytes16",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opBswap16, types.types[types.tuint16], args[0])
+		},
+		sys.loong64)
+	if cfg_.goppc64 >= 10 {
+		// On Power10, 16-bit rotate is not available so use BRH instruction
+		addF("math/bits", "ReverseBytes16",
+			fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+				return s.newValue1(ssa.opBswap16, types.types[types.tuint], args[0])
+			},
+			sys.ppc64)
+	}
+	if cfg_.goriscv64 >= 22 {
+		addF("math/bits", "ReverseBytes16",
+			fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+				return s.newValue1(ssa.opBswap16, types.types[types.tuint16], args[0])
+			},
+			sys.riscv64)
+	}
+
+	addF("math/bits", "Len64",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opBitLen64, types.types[types.tint], args[0])
+		},
+		sys.amd64, sys.arm, sys.arm64, sys.loong64, sys.mips, sys.ppc64, sys.s390X, sys.wasm)
+	addF("math/bits", "Len32",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opBitLen32, types.types[types.tint], args[0])
+		},
+		sys.amd64, sys.arm, sys.arm64, sys.loong64, sys.mips, sys.ppc64, sys.s390X, sys.wasm)
+	addF("math/bits", "Len16",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opBitLen16, types.types[types.tint], args[0])
+		},
+		sys.amd64, sys.arm, sys.arm64, sys.loong64, sys.mips, sys.ppc64, sys.s390X, sys.wasm)
+	addF("math/bits", "Len8",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opBitLen8, types.types[types.tint], args[0])
+		},
+		sys.amd64, sys.arm, sys.arm64, sys.loong64, sys.mips, sys.ppc64, sys.s390X, sys.wasm)
+
+	if cfg_.goriscv64 >= 22 {
+		addF("math/bits", "Len64",
+			fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+				return s.newValue1(ssa.opBitLen64, types.types[types.tint], args[0])
+			},
+			sys.riscv64)
+		addF("math/bits", "Len32",
+			fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+				return s.newValue1(ssa.opBitLen32, types.types[types.tint], args[0])
+			},
+			sys.riscv64)
+		addF("math/bits", "Len16",
+			fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+				return s.newValue1(ssa.opBitLen16, types.types[types.tint], args[0])
+			},
+			sys.riscv64)
+		addF("math/bits", "Len8",
+			fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+				return s.newValue1(ssa.opBitLen8, types.types[types.tint], args[0])
+			},
+			sys.riscv64)
+	}
+
+	alias("math/bits", "Len", "math/bits", "Len64", p8...)
+	alias("math/bits", "Len", "math/bits", "Len32", p4...)
+
+	// LeadingZeros is handled because it trivially calls Len.
+	addF("math/bits", "Reverse64",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opBitRev64, types.types[types.tuint64], args[0])
+		},
+		sys.arm64, sys.loong64)
+	addF("math/bits", "Reverse32",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opBitRev32, types.types[types.tuint32], args[0])
+		},
+		sys.arm64, sys.loong64)
+	addF("math/bits", "Reverse16",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opBitRev16, types.types[types.tuint16], args[0])
+		},
+		sys.arm64, sys.loong64)
+	addF("math/bits", "Reverse8",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opBitRev8, types.types[types.tuint8], args[0])
+		},
+		sys.arm64, sys.loong64)
+	addF("math/bits", "Reverse",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opBitRev64, types.types[types.tuint], args[0])
+		},
+		sys.arm64, sys.loong64)
+	addF("math/bits", "RotateLeft8",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue2(ssa.opRotateLeft8, types.types[types.tuint8], args[0], args[1])
+		},
+		sys.amd64, sys.riscv64)
+	addF("math/bits", "RotateLeft16",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue2(ssa.opRotateLeft16, types.types[types.tuint16], args[0], args[1])
+		},
+		sys.amd64, sys.riscv64)
+	addF("math/bits", "RotateLeft32",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue2(ssa.opRotateLeft32, types.types[types.tuint32], args[0], args[1])
+		},
+		sys.amd64, sys.arm, sys.arm64, sys.loong64, sys.ppc64, sys.riscv64, sys.s390X, sys.wasm)
+	addF("math/bits", "RotateLeft64",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue2(ssa.opRotateLeft64, types.types[types.tuint64], args[0], args[1])
+		},
+		sys.amd64, sys.arm64, sys.loong64, sys.ppc64, sys.riscv64, sys.s390X, sys.wasm)
+	alias("math/bits", "RotateLeft", "math/bits", "RotateLeft64", p8...)
+
+	makeOnesCountAMD64 := fn(op ssa.Op) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			if cfg_.goamd64 >= 2 {
+				return s.newValue1(op, types.types[types.tint], args[0])
+			}
+
+			v := s.entryNewValue0A(ssa.opHasCPUFeature, types.types[types.tbool], ir.syms.x86HasPOPCNT)
+			b := s.endBlock()
+			b.kind = ssa.blockIf
+			b.setControl(v)
+			bTrue := s.f.newBlock(ssa.blockPlain)
+			bFalse := s.f.newBlock(ssa.blockPlain)
+			bEnd := s.f.newBlock(ssa.blockPlain)
+			b.addEdgeTo(bTrue)
+			b.addEdgeTo(bFalse)
+			b.likely = ssa.branchLikely // most machines have popcnt nowadays
+
+			// We have the intrinsic - use it directly.
+			s.startBlock(bTrue)
+			s.vars[n] = s.newValue1(op, types.types[types.tint], args[0])
+			s.endBlock().addEdgeTo(bEnd)
+
+			// Call the pure Go version.
+			s.startBlock(bFalse)
+			s.vars[n] = s.callResult(n, callNormal) // types.Types[TINT]
+			s.endBlock().addEdgeTo(bEnd)
+
+			// Merge results.
+			s.startBlock(bEnd)
+			return s.variable(n, types.types[types.tint])
+		}
+	}
+
+	makeOnesCountLoong64 := fn(op ssa.Op) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			addr := s.entryNewValue1A(ssa.opAddr, types.types[types.tbool].ptrTo(), ir.syms.loong64HasLSX, s.sb)
+			v := s.load(types.types[types.tbool], addr)
+			b := s.endBlock()
+			b.kind = ssa.blockIf
+			b.setControl(v)
+			bTrue := s.f.newBlock(ssa.blockPlain)
+			bFalse := s.f.newBlock(ssa.blockPlain)
+			bEnd := s.f.newBlock(ssa.blockPlain)
+			b.addEdgeTo(bTrue)
+			b.addEdgeTo(bFalse)
+			b.likely = ssa.branchLikely // most loong64 machines support the LSX
+
+			// We have the intrinsic - use it directly.
+			s.startBlock(bTrue)
+			s.vars[n] = s.newValue1(op, types.types[types.tint], args[0])
+			s.endBlock().addEdgeTo(bEnd)
+
+			// Call the pure Go version.
+			s.startBlock(bFalse)
+			s.vars[n] = s.callResult(n, callNormal) // types.Types[TINT]
+			s.endBlock().addEdgeTo(bEnd)
+
+			// Merge results.
+			s.startBlock(bEnd)
+			return s.variable(n, types.types[types.tint])
+		}
+	}
+
+	makeOnesCountRISCV64 := fn(op ssa.Op) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			if cfg_.goriscv64 >= 22 {
+				return s.newValue1(op, types.types[types.tint], args[0])
+			}
+
+			addr := s.entryNewValue1A(ssa.opAddr, types.types[types.tbool].ptrTo(), ir.syms.riscv64HasZbb, s.sb)
+			v := s.load(types.types[types.tbool], addr)
+			b := s.endBlock()
+			b.kind = ssa.blockIf
+			b.setControl(v)
+			bTrue := s.f.newBlock(ssa.blockPlain)
+			bFalse := s.f.newBlock(ssa.blockPlain)
+			bEnd := s.f.newBlock(ssa.blockPlain)
+			b.addEdgeTo(bTrue)
+			b.addEdgeTo(bFalse)
+			b.likely = ssa.branchLikely // Majority of RISC-V support Zbb.
+
+			// We have the intrinsic - use it directly.
+			s.startBlock(bTrue)
+			s.vars[n] = s.newValue1(op, types.types[types.tint], args[0])
+			s.endBlock().addEdgeTo(bEnd)
+
+			// Call the pure Go version.
+			s.startBlock(bFalse)
+			s.vars[n] = s.callResult(n, callNormal) // types.Types[TINT]
+			s.endBlock().addEdgeTo(bEnd)
+
+			// Merge results.
+			s.startBlock(bEnd)
+			return s.variable(n, types.types[types.tint])
+		}
+	}
+
+	addF("math/bits", "OnesCount64",
+		makeOnesCountAMD64(ssa.opPopCount64),
+		sys.amd64)
+	addF("math/bits", "OnesCount64",
+		makeOnesCountLoong64(ssa.opPopCount64),
+		sys.loong64)
+	addF("math/bits", "OnesCount64",
+		makeOnesCountRISCV64(ssa.opPopCount64),
+		sys.riscv64)
+	addF("math/bits", "OnesCount64",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opPopCount64, types.types[types.tint], args[0])
+		},
+		sys.ppc64, sys.arm64, sys.s390X, sys.wasm)
+	addF("math/bits", "OnesCount32",
+		makeOnesCountAMD64(ssa.opPopCount32),
+		sys.amd64)
+	addF("math/bits", "OnesCount32",
+		makeOnesCountLoong64(ssa.opPopCount32),
+		sys.loong64)
+	addF("math/bits", "OnesCount32",
+		makeOnesCountRISCV64(ssa.opPopCount32),
+		sys.riscv64)
+	addF("math/bits", "OnesCount32",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opPopCount32, types.types[types.tint], args[0])
+		},
+		sys.ppc64, sys.arm64, sys.s390X, sys.wasm)
+	addF("math/bits", "OnesCount16",
+		makeOnesCountAMD64(ssa.opPopCount16),
+		sys.amd64)
+	addF("math/bits", "OnesCount16",
+		makeOnesCountLoong64(ssa.opPopCount16),
+		sys.loong64)
+	addF("math/bits", "OnesCount16",
+		makeOnesCountRISCV64(ssa.opPopCount16),
+		sys.riscv64)
+	addF("math/bits", "OnesCount16",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opPopCount16, types.types[types.tint], args[0])
+		},
+		sys.arm64, sys.s390X, sys.ppc64, sys.wasm)
+	addF("math/bits", "OnesCount8",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opPopCount8, types.types[types.tint], args[0])
+		},
+		sys.s390X, sys.ppc64, sys.wasm)
+
+	if cfg_.goriscv64 >= 22 {
+		addF("math/bits", "OnesCount8",
+			makeOnesCountRISCV64(ssa.opPopCount8),
+			sys.riscv64)
+	}
+
+	alias("math/bits", "OnesCount", "math/bits", "OnesCount64", p8...)
+
+	add("math/bits", "Mul64",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue2(ssa.opMul64uhilo, types.newTuple(types.types[types.tuint64], types.types[types.tuint64]), args[0], args[1])
+		},
+		all...)
+	alias("math/bits", "Mul", "math/bits", "Mul64", p8...)
+	addF("math/bits", "Add64",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue3(ssa.opAdd64carry, types.newTuple(types.types[types.tuint64], types.types[types.tuint64]), args[0], args[1], args[2])
+		},
+		sys.amd64, sys.arm64, sys.ppc64, sys.s390X, sys.riscv64, sys.loong64, sys.mips64)
+	alias("math/bits", "Add", "math/bits", "Add64", p8...)
+	alias("internal/runtime/math", "Add64", "math/bits", "Add64", all...)
+	addF("math/bits", "Sub64",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue3(ssa.opSub64borrow, types.newTuple(types.types[types.tuint64], types.types[types.tuint64]), args[0], args[1], args[2])
+		},
+		sys.amd64, sys.arm64, sys.ppc64, sys.s390X, sys.riscv64, sys.loong64, sys.mips64)
+	alias("math/bits", "Sub", "math/bits", "Sub64", p8...)
+	addF("math/bits", "Div64",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			// check for divide-by-zero/overflow and panic with appropriate message
+			cmpZero := s.newValue2(s.ssaOp(ir.one, types.types[types.tuint64]), types.types[types.tbool], args[2], s.zeroVal(types.types[types.tuint64]))
+			s.check(cmpZero, ir.syms.panicdivide)
+			cmpOverflow := s.newValue2(s.ssaOp(ir.olt, types.types[types.tuint64]), types.types[types.tbool], args[0], args[2])
+			s.check(cmpOverflow, ir.syms.panicoverflow)
+			return s.newValue3(ssa.opDiv128u, types.newTuple(types.types[types.tuint64], types.types[types.tuint64]), args[0], args[1], args[2])
+		},
+		sys.amd64)
+	alias("math/bits", "Div", "math/bits", "Div64", sys.archAMD64)
+
+	alias("internal/runtime/sys", "TrailingZeros8", "math/bits", "TrailingZeros8", all...)
+	alias("internal/runtime/sys", "TrailingZeros32", "math/bits", "TrailingZeros32", all...)
+	alias("internal/runtime/sys", "TrailingZeros64", "math/bits", "TrailingZeros64", all...)
+	alias("internal/runtime/sys", "Len8", "math/bits", "Len8", all...)
+	alias("internal/runtime/sys", "Len64", "math/bits", "Len64", all...)
+	alias("internal/runtime/sys", "OnesCount64", "math/bits", "OnesCount64", all...)
+
+	/******** sync/atomic ********/
+
+	// Note: these are disabled by flag_race in findIntrinsic below.
+	alias("sync/atomic", "LoadInt32", "internal/runtime/atomic", "Load", all...)
+	alias("sync/atomic", "LoadInt64", "internal/runtime/atomic", "Load64", all...)
+	alias("sync/atomic", "LoadPointer", "internal/runtime/atomic", "Loadp", all...)
+	alias("sync/atomic", "LoadUint32", "internal/runtime/atomic", "Load", all...)
+	alias("sync/atomic", "LoadUint64", "internal/runtime/atomic", "Load64", all...)
+	alias("sync/atomic", "LoadUintptr", "internal/runtime/atomic", "Load", p4...)
+	alias("sync/atomic", "LoadUintptr", "internal/runtime/atomic", "Load64", p8...)
+
+	alias("sync/atomic", "StoreInt32", "internal/runtime/atomic", "Store", all...)
+	alias("sync/atomic", "StoreInt64", "internal/runtime/atomic", "Store64", all...)
+	// Note: not StorePointer, that needs a write barrier.  Same below for {CompareAnd}Swap.
+	alias("sync/atomic", "StoreUint32", "internal/runtime/atomic", "Store", all...)
+	alias("sync/atomic", "StoreUint64", "internal/runtime/atomic", "Store64", all...)
+	alias("sync/atomic", "StoreUintptr", "internal/runtime/atomic", "Store", p4...)
+	alias("sync/atomic", "StoreUintptr", "internal/runtime/atomic", "Store64", p8...)
+
+	alias("sync/atomic", "SwapInt32", "internal/runtime/atomic", "Xchg", all...)
+	alias("sync/atomic", "SwapInt64", "internal/runtime/atomic", "Xchg64", all...)
+	alias("sync/atomic", "SwapUint32", "internal/runtime/atomic", "Xchg", all...)
+	alias("sync/atomic", "SwapUint64", "internal/runtime/atomic", "Xchg64", all...)
+	alias("sync/atomic", "SwapUintptr", "internal/runtime/atomic", "Xchg", p4...)
+	alias("sync/atomic", "SwapUintptr", "internal/runtime/atomic", "Xchg64", p8...)
+
+	alias("sync/atomic", "CompareAndSwapInt32", "internal/runtime/atomic", "Cas", all...)
+	alias("sync/atomic", "CompareAndSwapInt64", "internal/runtime/atomic", "Cas64", all...)
+	alias("sync/atomic", "CompareAndSwapUint32", "internal/runtime/atomic", "Cas", all...)
+	alias("sync/atomic", "CompareAndSwapUint64", "internal/runtime/atomic", "Cas64", all...)
+	alias("sync/atomic", "CompareAndSwapUintptr", "internal/runtime/atomic", "Cas", p4...)
+	alias("sync/atomic", "CompareAndSwapUintptr", "internal/runtime/atomic", "Cas64", p8...)
+
+	alias("sync/atomic", "AddInt32", "internal/runtime/atomic", "Xadd", all...)
+	alias("sync/atomic", "AddInt64", "internal/runtime/atomic", "Xadd64", all...)
+	alias("sync/atomic", "AddUint32", "internal/runtime/atomic", "Xadd", all...)
+	alias("sync/atomic", "AddUint64", "internal/runtime/atomic", "Xadd64", all...)
+	alias("sync/atomic", "AddUintptr", "internal/runtime/atomic", "Xadd", p4...)
+	alias("sync/atomic", "AddUintptr", "internal/runtime/atomic", "Xadd64", p8...)
+
+	alias("sync/atomic", "AndInt32", "internal/runtime/atomic", "And32", sys.archARM64, sys.archAMD64, sys.archLoong64)
+	alias("sync/atomic", "AndUint32", "internal/runtime/atomic", "And32", sys.archARM64, sys.archAMD64, sys.archLoong64)
+	alias("sync/atomic", "AndInt64", "internal/runtime/atomic", "And64", sys.archARM64, sys.archAMD64, sys.archLoong64)
+	alias("sync/atomic", "AndUint64", "internal/runtime/atomic", "And64", sys.archARM64, sys.archAMD64, sys.archLoong64)
+	alias("sync/atomic", "AndUintptr", "internal/runtime/atomic", "And64", sys.archARM64, sys.archAMD64, sys.archLoong64)
+	alias("sync/atomic", "OrInt32", "internal/runtime/atomic", "Or32", sys.archARM64, sys.archAMD64, sys.archLoong64)
+	alias("sync/atomic", "OrUint32", "internal/runtime/atomic", "Or32", sys.archARM64, sys.archAMD64, sys.archLoong64)
+	alias("sync/atomic", "OrInt64", "internal/runtime/atomic", "Or64", sys.archARM64, sys.archAMD64, sys.archLoong64)
+	alias("sync/atomic", "OrUint64", "internal/runtime/atomic", "Or64", sys.archARM64, sys.archAMD64, sys.archLoong64)
+	alias("sync/atomic", "OrUintptr", "internal/runtime/atomic", "Or64", sys.archARM64, sys.archAMD64, sys.archLoong64)
+
+	/******** math/big ********/
+	alias("math/big", "mulWW", "math/bits", "Mul64", p8...)
+
+	/******** internal/runtime/maps ********/
+
+	// Important: The intrinsic implementations below return a packed
+	// bitset, while the portable Go implementation uses an unpacked
+	// representation (one bit set in each byte).
+	//
+	// Thus we must replace most bitset methods with implementations that
+	// work with the packed representation.
+	//
+	// TODO(prattmic): The bitset implementations don't use SIMD, so they
+	// could be handled with build tags (though that would break
+	// -d=ssa/intrinsics/off=1).
+
+	// With a packed representation we no longer need to shift the result
+	// of TrailingZeros64.
+	alias("internal/runtime/maps", "bitsetFirst", "internal/runtime/sys", "TrailingZeros64", sys.archAMD64)
+
+	addF("internal/runtime/maps", "bitsetRemoveBelow",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			b := args[0]
+			i := args[1]
+
+			// Clear the lower i bits in b.
+			//
+			// out = b &^ ((1 << i) - 1)
+
+			one := s.constInt64(types.types[types.tuint64], 1)
+
+			mask := s.newValue2(ssa.opLsh8x8, types.types[types.tuint64], one, i)
+			mask = s.newValue2(ssa.opSub64, types.types[types.tuint64], mask, one)
+			mask = s.newValue1(ssa.opCom64, types.types[types.tuint64], mask)
+
+			return s.newValue2(ssa.opAnd64, types.types[types.tuint64], b, mask)
+		},
+		sys.amd64)
+
+	addF("internal/runtime/maps", "bitsetLowestSet",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			b := args[0]
+
+			// Test the lowest bit in b.
+			//
+			// out = (b & 1) == 1
+
+			one := s.constInt64(types.types[types.tuint64], 1)
+			and := s.newValue2(ssa.opAnd64, types.types[types.tuint64], b, one)
+			return s.newValue2(ssa.opEq64, types.types[types.tbool], and, one)
+		},
+		sys.amd64)
+
+	addF("internal/runtime/maps", "bitsetShiftOutLowest",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			b := args[0]
+
+			// Right shift out the lowest bit in b.
+			//
+			// out = b >> 1
+
+			one := s.constInt64(types.types[types.tuint64], 1)
+			return s.newValue2(ssa.opRsh64Ux64, types.types[types.tuint64], b, one)
+		},
+		sys.amd64)
+
+	addF("internal/runtime/maps", "ctrlGroupMatchH2",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			g := args[0]
+			h := args[1]
+
+			// Explicit copies to fp registers. See
+			// https://go.dev/issue/70451.
+			gfp := s.newValue1(ssa.opAMD64MOVQi2f, types.typeInt128, g)
+			hfp := s.newValue1(ssa.opAMD64MOVQi2f, types.typeInt128, h)
+
+			// Broadcast h2 into each byte of a word.
+			var broadcast *ssa.Value
+			if buildcfg.goamd64 >= 4 {
+				// VPBROADCASTB saves 1 instruction vs PSHUFB
+				// because the input can come from a GP
+				// register, while PSHUFB requires moving into
+				// an FP register first.
+				//
+				// Nominally PSHUFB would require a second
+				// additional instruction to load the control
+				// mask into a FP register. But broadcast uses
+				// a control mask of 0, and the register ABI
+				// already defines X15 as a zero register.
+				broadcast = s.newValue1(ssa.opAMD64VPBROADCASTB, types.typeInt128, h) // use gp copy of h
+			} else if buildcfg.goamd64 >= 2 {
+				// PSHUFB performs a byte broadcast when given
+				// a control input of 0.
+				broadcast = s.newValue1(ssa.opAMD64PSHUFBbroadcast, types.typeInt128, hfp)
+			} else {
+				// No direct byte broadcast. First we must
+				// duplicate the lower byte and then do a
+				// 16-bit broadcast.
+
+				// "Unpack" h2 with itself. This duplicates the
+				// input, resulting in h2 in the lower two
+				// bytes.
+				unpack := s.newValue2(ssa.opAMD64PUNPCKLBW, types.typeInt128, hfp, hfp)
+
+				// Copy the lower 16-bits of unpack into every
+				// 16-bit slot in the lower 64-bits of the
+				// output register. Note that immediate 0
+				// selects the low word as the source for every
+				// destination slot.
+				broadcast = s.newValue1I(ssa.opAMD64PSHUFLW, types.typeInt128, 0, unpack)
+
+				// No need to broadcast into the upper 64-bits,
+				// as we don't use those.
+			}
+
+			// Compare each byte of the control word with h2. Each
+			// matching byte has every bit set.
+			eq := s.newValue2(ssa.opAMD64PCMPEQB, types.typeInt128, broadcast, gfp)
+
+			// Construct a "byte mask": each output bit is equal to
+			// the sign bit each input byte.
+			//
+			// This results in a packed output (bit N set means
+			// byte N matched).
+			//
+			// NOTE: See comment above on bitsetFirst.
+			out := s.newValue1(ssa.opAMD64PMOVMSKB, types.types[types.tuint8], eq)
+
+			// g is only 64-bits so the upper 64-bits of the
+			// 128-bit register will be zero. If h2 is also zero,
+			// then we'll get matches on those bytes. Truncate the
+			// upper bits to ignore such matches.
+			ret := s.newValue1(ssa.opZeroExt8to64, types.types[types.tuint64], out)
+
+			return ret
+		},
+		sys.amd64)
+
+	addF("internal/runtime/maps", "ctrlGroupMatchEmpty",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			// An empty slot is   1000 0000
+			// A deleted slot is  1111 1110
+			// A full slot is     0??? ????
+
+			g := args[0]
+
+			// Explicit copy to fp register. See
+			// https://go.dev/issue/70451.
+			gfp := s.newValue1(ssa.opAMD64MOVQi2f, types.typeInt128, g)
+
+			if buildcfg.goamd64 >= 2 {
+				// "PSIGNB negates each data element of the
+				// destination operand (the first operand) if
+				// the signed integer value of the
+				// corresponding data element in the source
+				// operand (the second operand) is less than
+				// zero. If the signed integer value of a data
+				// element in the source operand is positive,
+				// the corresponding data element in the
+				// destination operand is unchanged. If a data
+				// element in the source operand is zero, the
+				// corresponding data element in the
+				// destination operand is set to zero" - Intel SDM
+				//
+				// If we pass the group control word as both
+				// arguments:
+				// - Full slots are unchanged.
+				// - Deleted slots are negated, becoming
+				//   0000 0010.
+				// - Empty slots are negated, becoming
+				//   1000 0000 (unchanged!).
+				//
+				// The result is that only empty slots have the
+				// sign bit set. We then use PMOVMSKB to
+				// extract the sign bits.
+				sign := s.newValue2(ssa.opAMD64PSIGNB, types.typeInt128, gfp, gfp)
+
+				// Construct a "byte mask": each output bit is
+				// equal to the sign bit each input byte. The
+				// sign bit is only set for empty or deleted
+				// slots.
+				//
+				// This results in a packed output (bit N set
+				// means byte N matched).
+				//
+				// NOTE: See comment above on bitsetFirst.
+				ret := s.newValue1(ssa.opAMD64PMOVMSKB, types.types[types.tuint64], sign)
+
+				// g is only 64-bits so the upper 64-bits of
+				// the 128-bit register will be zero. PSIGNB
+				// will keep all of these bytes zero, so no
+				// need to truncate.
+
+				return ret
+			}
+
+			// No PSIGNB, simply do byte equality with ctrlEmpty.
+
+			// Load ctrlEmpty into each byte of a control word.
+			var ctrlsEmpty u64 = abi.mapCtrlEmpty
+			e := s.constInt64(types.types[types.tuint64], i64(ctrlsEmpty))
+			// Explicit copy to fp register. See
+			// https://go.dev/issue/70451.
+			efp := s.newValue1(ssa.opAMD64MOVQi2f, types.typeInt128, e)
+
+			// Compare each byte of the control word with ctrlEmpty. Each
+			// matching byte has every bit set.
+			eq := s.newValue2(ssa.opAMD64PCMPEQB, types.typeInt128, efp, gfp)
+
+			// Construct a "byte mask": each output bit is equal to
+			// the sign bit each input byte.
+			//
+			// This results in a packed output (bit N set means
+			// byte N matched).
+			//
+			// NOTE: See comment above on bitsetFirst.
+			out := s.newValue1(ssa.opAMD64PMOVMSKB, types.types[types.tuint8], eq)
+
+			// g is only 64-bits so the upper 64-bits of the
+			// 128-bit register will be zero. The upper 64-bits of
+			// efp are also zero, so we'll get matches on those
+			// bytes. Truncate the upper bits to ignore such
+			// matches.
+			return s.newValue1(ssa.opZeroExt8to64, types.types[types.tuint64], out)
+		},
+		sys.amd64)
+
+	addF("internal/runtime/maps", "ctrlGroupMatchEmptyOrDeleted",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			// An empty slot is   1000 0000
+			// A deleted slot is  1111 1110
+			// A full slot is     0??? ????
+			//
+			// A slot is empty or deleted iff bit 7 (sign bit) is
+			// set.
+
+			g := args[0]
+
+			// Explicit copy to fp register. See
+			// https://go.dev/issue/70451.
+			gfp := s.newValue1(ssa.opAMD64MOVQi2f, types.typeInt128, g)
+
+			// Construct a "byte mask": each output bit is equal to
+			// the sign bit each input byte. The sign bit is only
+			// set for empty or deleted slots.
+			//
+			// This results in a packed output (bit N set means
+			// byte N matched).
+			//
+			// NOTE: See comment above on bitsetFirst.
+			ret := s.newValue1(ssa.opAMD64PMOVMSKB, types.types[types.tuint64], gfp)
+
+			// g is only 64-bits so the upper 64-bits of the
+			// 128-bit register will be zero. Zero will never match
+			// ctrlEmpty or ctrlDeleted, so no need to truncate.
+
+			return ret
+		},
+		sys.amd64)
+
+	addF("internal/runtime/maps", "ctrlGroupMatchFull",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			// An empty slot is   1000 0000
+			// A deleted slot is  1111 1110
+			// A full slot is     0??? ????
+			//
+			// A slot is full iff bit 7 (sign bit) is unset.
+
+			g := args[0]
+
+			// Explicit copy to fp register. See
+			// https://go.dev/issue/70451.
+			gfp := s.newValue1(ssa.opAMD64MOVQi2f, types.typeInt128, g)
+
+			// Construct a "byte mask": each output bit is equal to
+			// the sign bit each input byte. The sign bit is only
+			// set for empty or deleted slots.
+			//
+			// This results in a packed output (bit N set means
+			// byte N matched).
+			//
+			// NOTE: See comment above on bitsetFirst.
+			mask := s.newValue1(ssa.opAMD64PMOVMSKB, types.types[types.tuint8], gfp)
+
+			// Invert the mask to set the bits for the full slots.
+			out := s.newValue1(ssa.opCom8, types.types[types.tuint8], mask)
+
+			// g is only 64-bits so the upper 64-bits of the
+			// 128-bit register will be zero, with bit 7 unset.
+			// Truncate the upper bits to ignore these.
+			return s.newValue1(ssa.opZeroExt8to64, types.types[types.tuint64], out)
+		},
+		sys.amd64)
+
+	/******** crypto/internal/constanttime ********/
+	// We implement a superset of the Select promise:
+	// Select returns x if v != 0 and y if v == 0.
+	hasCMOV := []*sys.Arch([sys.archAMD64, sys.archARM64, sys.archLoong64, sys.archPPC64, sys.archPPC64LE, sys.archWasm])
+	if cfg_.goriscv64 >= 23 {
+		hasCMOV = append(hasCMOV, sys.archRISCV64)
+	}
+	add("crypto/internal/constanttime", "Select",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			v, x, y := args[0], args[1], args[2]
+
+			var checkOp ssa.Op
+			var zero *ssa.Value
+			switch s.config.ptrSize {
+			case 8:
+				checkOp = ssa.opNeq64
+				zero = s.constInt64(types.types[types.tint], 0)
+			case 4:
+				checkOp = ssa.opNeq32
+				zero = s.constInt32(types.types[types.tint], 0)
+			default:
+				panic("unreachable")
+			}
+			check := s.newValue2(checkOp, types.types[types.tbool], zero, v)
+
+			return s.newValue3(ssa.opCondSelect, types.types[types.tint], x, y, check)
+		}, hasCMOV...) // all with CMOV support.
+	add("crypto/internal/constanttime", "boolToUint8",
+		fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+			return s.newValue1(ssa.opCvtBoolToUint8, types.types[types.tuint8], args[0])
+		},
+		all...)
+
+	glossStdIntrinsics()
+
+	if buildcfg.experiment.simd {
+		// Only enable intrinsics, if SIMD experiment.
+		simdAMD64Intrinsics(addF)
+		simdARM64Intrinsics(addF)
+		initWasmSIMD()
+
+		addF(simdPackage, "ClearAVXUpperBits",
+			fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+				s.vars[memVar] = s.newValue1(ssa.opAMD64VZEROUPPER, types.typeMem, s.mem())
+				return nil
+			},
+			sys.amd64)
+
+		addF(simdPackage, "Int8x16.IsZero", opLen1(ssa.opIsZeroVec, types.types[types.tbool]), sys.amd64)
+		addF(simdPackage, "Int16x8.IsZero", opLen1(ssa.opIsZeroVec, types.types[types.tbool]), sys.amd64)
+		addF(simdPackage, "Int32x4.IsZero", opLen1(ssa.opIsZeroVec, types.types[types.tbool]), sys.amd64)
+		addF(simdPackage, "Int64x2.IsZero", opLen1(ssa.opIsZeroVec, types.types[types.tbool]), sys.amd64)
+		addF(simdPackage, "Uint8x16.IsZero", opLen1(ssa.opIsZeroVec, types.types[types.tbool]), sys.amd64)
+		addF(simdPackage, "Uint16x8.IsZero", opLen1(ssa.opIsZeroVec, types.types[types.tbool]), sys.amd64)
+		addF(simdPackage, "Uint32x4.IsZero", opLen1(ssa.opIsZeroVec, types.types[types.tbool]), sys.amd64)
+		addF(simdPackage, "Uint64x2.IsZero", opLen1(ssa.opIsZeroVec, types.types[types.tbool]), sys.amd64)
+		addF(simdPackage, "Int8x32.IsZero", opLen1(ssa.opIsZeroVec, types.types[types.tbool]), sys.amd64)
+		addF(simdPackage, "Int16x16.IsZero", opLen1(ssa.opIsZeroVec, types.types[types.tbool]), sys.amd64)
+		addF(simdPackage, "Int32x8.IsZero", opLen1(ssa.opIsZeroVec, types.types[types.tbool]), sys.amd64)
+		addF(simdPackage, "Int64x4.IsZero", opLen1(ssa.opIsZeroVec, types.types[types.tbool]), sys.amd64)
+		addF(simdPackage, "Uint8x32.IsZero", opLen1(ssa.opIsZeroVec, types.types[types.tbool]), sys.amd64)
+		addF(simdPackage, "Uint16x16.IsZero", opLen1(ssa.opIsZeroVec, types.types[types.tbool]), sys.amd64)
+		addF(simdPackage, "Uint32x8.IsZero", opLen1(ssa.opIsZeroVec, types.types[types.tbool]), sys.amd64)
+		addF(simdPackage, "Uint64x4.IsZero", opLen1(ssa.opIsZeroVec, types.types[types.tbool]), sys.amd64)
+		addF(simdPackage, "Float32x4.IsNaN", opLen1(ssa.opIsNaNFloat32x4, types.typeVec128), sys.amd64)
+		addF(simdPackage, "Float32x8.IsNaN", opLen1(ssa.opIsNaNFloat32x8, types.typeVec256), sys.amd64)
+		addF(simdPackage, "Float32x16.IsNaN", opLen1(ssa.opIsNaNFloat32x16, types.typeVec512), sys.amd64)
+		addF(simdPackage, "Float64x2.IsNaN", opLen1(ssa.opIsNaNFloat64x2, types.typeVec128), sys.amd64)
+		addF(simdPackage, "Float64x4.IsNaN", opLen1(ssa.opIsNaNFloat64x4, types.typeVec256), sys.amd64)
+		addF(simdPackage, "Float64x8.IsNaN", opLen1(ssa.opIsNaNFloat64x8, types.typeVec512), sys.amd64)
+
+		// sfp4 is intrinsic-if-constant, but otherwise it's complicated enough to just implement in Go.
+		sfp4 := fn(method string, hwop ssa.Op, vectype *types.Type) {
+			addF(simdPackage, method,
+				fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+					x, a, b, c, d, y := args[0], args[1], args[2], args[3], args[4], args[5]
+					if a.op == ssa.opConst8 && b.op == ssa.opConst8 && c.op == ssa.opConst8 && d.op == ssa.opConst8 {
+						z := select4FromPair(x, a, b, c, d, y, s, hwop, vectype)
+						if z != nil {
+							return z
+						}
+					}
+					return s.callResult(n, callNormal)
+				},
+				sys.amd64)
+		}
+
+		sfp4("Int32x4.ConcatPermuteScalars", ssa.opconcatSelectedConstantInt32x4, types.typeVec128)
+		sfp4("Uint32x4.ConcatPermuteScalars", ssa.opconcatSelectedConstantUint32x4, types.typeVec128)
+		sfp4("Float32x4.ConcatPermuteScalars", ssa.opconcatSelectedConstantFloat32x4, types.typeVec128)
+
+		sfp4("Int32x8.ConcatPermuteScalarsGrouped", ssa.opconcatSelectedConstantGroupedInt32x8, types.typeVec256)
+		sfp4("Uint32x8.ConcatPermuteScalarsGrouped", ssa.opconcatSelectedConstantGroupedUint32x8, types.typeVec256)
+		sfp4("Float32x8.ConcatPermuteScalarsGrouped", ssa.opconcatSelectedConstantGroupedFloat32x8, types.typeVec256)
+
+		sfp4("Int32x16.ConcatPermuteScalarsGrouped", ssa.opconcatSelectedConstantGroupedInt32x16, types.typeVec512)
+		sfp4("Uint32x16.ConcatPermuteScalarsGrouped", ssa.opconcatSelectedConstantGroupedUint32x16, types.typeVec512)
+		sfp4("Float32x16.ConcatPermuteScalarsGrouped", ssa.opconcatSelectedConstantGroupedFloat32x16, types.typeVec512)
+
+		// sfp2 is intrinsic-if-constant, but otherwise it's complicated enough to just implement in Go.
+		sfp2 := fn(method string, hwop ssa.Op, vectype *types.Type, cscimm fn(i, j u8) i64) {
+			addF(simdPackage, method,
+				fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+					x, a, b, y := args[0], args[1], args[2], args[3]
+					if a.op == ssa.opConst8 && b.op == ssa.opConst8 {
+						z := select2FromPair(x, a, b, y, s, hwop, vectype, cscimm)
+						if z != nil {
+							return z
+						}
+					}
+					return s.callResult(n, callNormal)
+				},
+				sys.amd64)
+		}
+
+		sfp2("Uint64x2.ConcatPermuteScalars", ssa.opconcatSelectedConstantUint64x2, types.typeVec128, cscimm2)
+		sfp2("Int64x2.ConcatPermuteScalars", ssa.opconcatSelectedConstantInt64x2, types.typeVec128, cscimm2)
+		sfp2("Float64x2.ConcatPermuteScalars", ssa.opconcatSelectedConstantFloat64x2, types.typeVec128, cscimm2)
+
+		sfp2("Uint64x4.ConcatPermuteScalarsGrouped", ssa.opconcatSelectedConstantGroupedUint64x4, types.typeVec256, cscimm2g2)
+		sfp2("Int64x4.ConcatPermuteScalarsGrouped", ssa.opconcatSelectedConstantGroupedInt64x4, types.typeVec256, cscimm2g2)
+		sfp2("Float64x4.ConcatPermuteScalarsGrouped", ssa.opconcatSelectedConstantGroupedFloat64x4, types.typeVec256, cscimm2g2)
+
+		sfp2("Uint64x8.ConcatPermuteScalarsGrouped", ssa.opconcatSelectedConstantGroupedUint64x8, types.typeVec512, cscimm2g4)
+		sfp2("Int64x8.ConcatPermuteScalarsGrouped", ssa.opconcatSelectedConstantGroupedInt64x8, types.typeVec512, cscimm2g4)
+		sfp2("Float64x8.ConcatPermuteScalarsGrouped", ssa.opconcatSelectedConstantGroupedFloat64x8, types.typeVec512, cscimm2g4)
+
+	}
+}
+
+const simdPackage = "simd/archsimd"
+
+// glossStdPkgs are the packages whose intrinsics their Gloss versions
+// (gloss/std/P) get too.
+var glossStdPkgs = []string(["math", "math/bits", "sync/atomic"])
+
+// glossStdIntrinsics makes the functions of the Gloss versions of
+// glossStdPkgs intrinsics like Go's. A Gloss function's Go name is
+// capitalized (pub fn sqrt is Sqrt), so Go's unexported intrinsics, like
+// math.sqrt, are matched by their capitalized names, and by the name of
+// the ported unexported function (sqrt_).
+fn glossStdIntrinsics() {
+	var keys []IntrinsicKey
+	for k := range intrinsics {
+		if slices.contains(glossStdPkgs, k.pkg) {
+			keys = append(keys, k)
+		}
+	}
+	for _, k := range keys {
+		fn_ := strings.toUpper(k.fn_[:1]) + k.fn_[1:]
+		if fn_ != k.fn_ {
+			if _, found := intrinsics[IntrinsicKey(k.arch, k.pkg, fn_)]; found {
+				continue // Go's exported function wins
+			}
+		}
+		intrinsics[IntrinsicKey(k.arch, "gloss/std/" + k.pkg, fn_)] = intrinsics[k]
+		if fn_ != k.fn_ {
+			// glosstool port renames Go's unexported sqrt, which gives way
+			// to Sqrt's Gloss name, sqrt_.
+			intrinsics[IntrinsicKey(k.arch, "gloss/std/" + k.pkg, k.fn_ + "_")] = intrinsics[k]
+		}
+	}
+}
+
+fn cscimm4(a, b, c, d u8) i64 {
+	return se(a + b<<2 + c<<4 + d<<6)
+}
+
+fn cscimm2(a, b u8) i64 {
+	return se(a + b<<1)
+}
+
+fn cscimm2g2(a, b u8) i64 {
+	g := cscimm2(a, b)
+	return i64(i8(g + g<<2))
+}
+
+fn cscimm2g4(a, b u8) i64 {
+	g := cscimm2g2(a, b)
+	return i64(i8(g + g<<4))
+}
+
+const (
+	_LLLL = 0
+	_HLLL = 1
+	_LHLL = 2
+	_HHLL = 3
+	_LLHL = 4
+	_HLHL = 5
+	_LHHL = 6
+	_HHHL = 7
+	_LLLH = 8
+	_HLLH = 9
+	_LHLH = 10
+	_HHLH = 11
+	_LLHH = 12
+	_HLHH = 13
+	_LHHH = 14
+	_HHHH = 15
+)
+
+const (
+	_LL = 0
+	_HL = 1
+	_LH = 2
+	_HH = 3
+)
+
+fn select2FromPair(x, _a, _b, y *ssa.Value, s *StateImpl, op ssa.Op, t *types.Type, csc fn(a, b u8) i64) *ssa.Value {
+	a, b := u8(_a.auxInt8()), u8(_b.auxInt8())
+	if a > 3 || b > 3 {
+		return nil
+	}
+	pattern := (a&2)>>1 + (b & 2)
+	a, b = a&1, b&1
+
+	switch pattern {
+	case _LL:
+		return s.newValue2I(op, t, csc(a, b), x, x)
+	case _HH:
+		return s.newValue2I(op, t, csc(a, b), y, y)
+	case _LH:
+		return s.newValue2I(op, t, csc(a, b), x, y)
+	case _HL:
+		return s.newValue2I(op, t, csc(a, b), y, x)
+	}
+	panic("The preceding switch should have been exhaustive")
+}
+
+fn select4FromPair(x, _a, _b, _c, _d, y *ssa.Value, s *StateImpl, op ssa.Op, t *types.Type) *ssa.Value {
+	a, b, c, d := u8(_a.auxInt8()), u8(_b.auxInt8()), u8(_c.auxInt8()), u8(_d.auxInt8())
+	if a > 7 || b > 7 || c > 7 || d > 7 {
+		return nil
+	}
+	pattern := a>>2 + (b&4)>>1 + (c & 4) + (d&4)<<1
+
+	a, b, c, d = a&3, b&3, c&3, d&3
+
+	switch pattern {
+	case _LLLL:
+		// TODO DETECT 0,1,2,3, 0,0,0,0
+		return s.newValue2I(op, t, cscimm4(a, b, c, d), x, x)
+	case _HHHH:
+		// TODO DETECT 0,1,2,3, 0,0,0,0
+		return s.newValue2I(op, t, cscimm4(a, b, c, d), y, y)
+	case _LLHH:
+		return s.newValue2I(op, t, cscimm4(a, b, c, d), x, y)
+	case _HHLL:
+		return s.newValue2I(op, t, cscimm4(a, b, c, d), y, x)
+
+	case _HLLL:
+		z := s.newValue2I(op, t, cscimm4(a, a, b, b), y, x)
+		return s.newValue2I(op, t, cscimm4(0, 2, c, d), z, x)
+	case _LHLL:
+		z := s.newValue2I(op, t, cscimm4(a, a, b, b), x, y)
+		return s.newValue2I(op, t, cscimm4(0, 2, c, d), z, x)
+	case _HLHH:
+		z := s.newValue2I(op, t, cscimm4(a, a, b, b), y, x)
+		return s.newValue2I(op, t, cscimm4(0, 2, c, d), z, y)
+	case _LHHH:
+		z := s.newValue2I(op, t, cscimm4(a, a, b, b), x, y)
+		return s.newValue2I(op, t, cscimm4(0, 2, c, d), z, y)
+
+	case _LLLH:
+		z := s.newValue2I(op, t, cscimm4(c, c, d, d), x, y)
+		return s.newValue2I(op, t, cscimm4(a, b, 0, 2), x, z)
+	case _LLHL:
+		z := s.newValue2I(op, t, cscimm4(c, c, d, d), y, x)
+		return s.newValue2I(op, t, cscimm4(a, b, 0, 2), x, z)
+
+	case _HHLH:
+		z := s.newValue2I(op, t, cscimm4(c, c, d, d), x, y)
+		return s.newValue2I(op, t, cscimm4(a, b, 0, 2), y, z)
+
+	case _HHHL:
+		z := s.newValue2I(op, t, cscimm4(c, c, d, d), y, x)
+		return s.newValue2I(op, t, cscimm4(a, b, 0, 2), y, z)
+
+	case _LHLH:
+		z := s.newValue2I(op, t, cscimm4(a, c, b, d), x, y)
+		return s.newValue2I(op, t, se(0b11_01_10_00), z, z)
+	case _HLHL:
+		z := s.newValue2I(op, t, cscimm4(b, d, a, c), x, y)
+		return s.newValue2I(op, t, se(0b01_11_00_10), z, z)
+	case _HLLH:
+		z := s.newValue2I(op, t, cscimm4(b, c, a, d), x, y)
+		return s.newValue2I(op, t, se(0b11_01_00_10), z, z)
+	case _LHHL:
+		z := s.newValue2I(op, t, cscimm4(a, d, b, c), x, y)
+		return s.newValue2I(op, t, se(0b01_11_10_00), z, z)
+	}
+	panic("The preceding switch should have been exhaustive")
+}
+
+// se smears the not-really-a-sign bit of a uint8 to conform to the conventions
+// for representing AuxInt in ssa.
+fn se(x u8) i64 {
+	return i64(i8(x))
+}
+
+fn opLen1(op ssa.Op, t *types.Type) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		return s.newValue1(op, t, args[0])
+	}
+}
+
+fn opLen2(op ssa.Op, t *types.Type) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		return s.newValue2(op, t, args[0], args[1])
+	}
+}
+
+fn opLen2_21(op ssa.Op, t *types.Type) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		return s.newValue2(op, t, args[1], args[0])
+	}
+}
+
+fn opLen3(op ssa.Op, t *types.Type) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		return s.newValue3(op, t, args[0], args[1], args[2])
+	}
+}
+
+var ssaVecBySize = map<i64, *types.Type>({
+	16: types.typeVec128,
+	32: types.typeVec256,
+	64: types.typeVec512,
+})
+
+fn opLen3_31Zero3(op ssa.Op, t *types.Type) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		if t, ok := ssaVecBySize[args[1].Type.size()]; !ok {
+			panic("unknown simd vector size")
+		} else {
+			return s.newValue3(op, t, s.newValue0(ssa.opZeroSIMD, t), args[1], args[0])
+		}
+	}
+}
+
+fn opLen3_21(op ssa.Op, t *types.Type) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		return s.newValue3(op, t, args[1], args[0], args[2])
+	}
+}
+
+fn opLen3_231(op ssa.Op, t *types.Type) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		return s.newValue3(op, t, args[2], args[0], args[1])
+	}
+}
+
+fn opLen4(op ssa.Op, t *types.Type) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		return s.newValue4(op, t, args[0], args[1], args[2], args[3])
+	}
+}
+
+fn opLen4_231(op ssa.Op, t *types.Type) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		return s.newValue4(op, t, args[2], args[0], args[1], args[3])
+	}
+}
+
+fn opLen4_31(op ssa.Op, t *types.Type) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		return s.newValue4(op, t, args[2], args[1], args[0], args[3])
+	}
+}
+
+fn immJumpTable(s *StateImpl, idx *ssa.Value, intrinsicCall *ir.CallExpr, genOp fn(*StateImpl, int)) *ssa.Value {
+	idx_ := idx
+	if !idx_.Type.isKind(types.tuint8) && !idx_.Type.isKind(types.tuint64) {
+		panic("immJumpTable expects uint8 or uint64 value")
+	}
+	if idx_.Type.isKind(types.tuint64) {
+		// Match the constant path and keep the jump table index in range.
+		idx_ = s.conv(nil, idx_, idx_.Type, types.types[types.tuint8])
+	}
+
+	if base.ctxt.retpoline {
+		// Note spectre=all implies retpoline which requires binary search instead of table switch.
+		return branchTableImm8(s, idx_, intrinsicCall, genOp)
+	}
+
+	// Make blocks we'll need.
+	bEnd := s.f.newBlock(ssa.blockPlain)
+
+	// We will exhaust 0-255, so no need to check the bounds.
+	t := types.types[types.tuintptr]
+	idx_ = s.conv(nil, idx_, idx_.Type, t)
+
+	b := s.curBlock
+	b.kind = ssa.blockJumpTable
+	b.pos = intrinsicCall.miniExpr.miniNode.pos()
+
+	b.setControl(idx_)
+	targets := [256]*ssa.Block([])
+	for i := range 256 {
+		t := s.f.newBlock(ssa.blockPlain)
+		targets[i] = t
+		b.addEdgeTo(t)
+	}
+	s.endBlock()
+
+	for i, t := range targets {
+		s.startBlock(t)
+		genOp(s, i)
+		if t.kind != ssa.blockExit {
+			t.addEdgeTo(bEnd)
+		}
+		s.endBlock()
+	}
+
+	s.startBlock(bEnd)
+	ret := s.variable(intrinsicCall, intrinsicCall.miniExpr.Type())
+	return ret
+}
+
+fn branchTableImm8(s *StateImpl, idx *ssa.Value, intrinsicCall *ir.CallExpr, genOp fn(*StateImpl, int)) *ssa.Value {
+	return branchTableN(s, idx, intrinsicCall, genOp, 256, true)
+}
+
+fn branchTableN(s *StateImpl, idx *ssa.Value, intrinsicCall *ir.CallExpr, genOp fn(*StateImpl, int), immLimit u64, preChecked bool) *ssa.Value {
+	idx_ := idx
+	// Make blocks we'll need.
+	bEnd := s.f.newBlock(ssa.blockPlain)
+	bPanic := s.f.newBlock(ssa.blockPlain)
+
+	jt := s.f.newBlock(ssa.blockPlain)
+
+	t := types.types[types.tuintptr]
+	idx_ = s.conv(nil, idx_, idx_.Type, t)
+
+	if !preChecked {
+		// Begin with a bounds check
+		width := s.uintptrConstant(immLimit)
+		cmp := s.newValue2(s.ssaOp(ir.olt, t), types.types[types.tbool], idx_, width)
+		bb := s.endBlock()
+		bb.kind = ssa.blockIf
+		bb.setControl(cmp)
+		bb.addEdgeTo(jt)             // in range - use jump table
+		bb.addEdgeTo(bPanic)         // out of range - panic
+		bb.likely = ssa.branchLikely // panic is unlikely
+
+		s.startBlock(bPanic)
+		s.rtcall(ir.syms.panicSimdImm, false, nil)
+	}
+	if s.curBlock != nil {
+		bb := s.endBlock()
+		bb.addEdgeTo(jt)
+	}
+
+	s.startBlock(jt)
+	jt.kind = ssa.blockPlain
+	jt.pos = intrinsicCall.miniExpr.miniNode.pos()
+
+	branchTableNInner(s, idx_, 0, immLimit, genOp, bEnd)
+
+	s.startBlock(bEnd)
+	ret := s.variable(intrinsicCall, intrinsicCall.miniExpr.Type())
+	return ret
+}
+
+fn branchTableNInner(s *StateImpl, idx *ssa.Value, lowInclusive, len u64, genOp fn(*StateImpl, int), bEnd *ssa.Block) {
+	t := types.types[types.tuintptr]
+	if len == 0 {
+		panic("empty branch table")
+	}
+	if len == 1 {
+		genOp(s, int(lowInclusive+len-1))
+		if s.curBlock != nil { // if genOp was "panic" then curBlock is already ended and nil
+			if s.curBlock.kind != ssa.blockExit {
+				s.curBlock.addEdgeTo(bEnd)
+			}
+			s.endBlock()
+		}
+		return
+	}
+
+	s.curBlock.kind = ssa.blockIf
+	cmp := s.newValue2(s.ssaOp(ir.olt, t), types.types[types.tbool], idx, s.uintptrConstant(lowInclusive+len/2))
+	bb := s.endBlock()
+	bb.kind = ssa.blockIf
+	bb.setControl(cmp)
+	bMatch := s.f.newBlock(ssa.blockPlain)
+	bNext := s.f.newBlock(ssa.blockPlain)
+	bb.addEdgeTo(bMatch)
+	bb.addEdgeTo(bNext)
+	s.startBlock(bMatch)
+	branchTableNInner(s, idx, lowInclusive, len/2, genOp, bEnd)
+	s.startBlock(bNext)
+	branchTableNInner(s, idx, lowInclusive+len/2, len-len/2, genOp, bEnd)
+}
+
+// immJumpTableN emits a jump table to one of a number of indexed cases, from zero to n-1.
+// an index of n or larger will panic
+fn immJumpTableN(s *StateImpl, idx *ssa.Value, intrinsicCall *ir.CallExpr, immLimit u64, genOp fn(*StateImpl, int)) *ssa.Value {
+	idx_ := idx
+
+	if !idx_.Type.isKind(types.tuint8) && !idx_.Type.isKind(types.tuint64) {
+		s.fatalf("immJumpTable expects uint8 or uint64 value, saw %v instead, val=%s", idx_.Type.string(), idx_.longString())
+	}
+
+	if base.flag.n != 0 || !arch.linkArch.arch.canJumpTable || base.ctxt.retpoline {
+		return branchTableN(s, idx_, intrinsicCall, genOp, immLimit, false)
+	}
+
+	// Make blocks we'll need.
+	bEnd := s.f.newBlock(ssa.blockPlain)
+	bPanic := s.f.newBlock(ssa.blockPlain)
+
+	jt := s.f.newBlock(ssa.blockJumpTable)
+
+	t := types.types[types.tuintptr]
+	idx_ = s.conv(nil, idx_, idx_.Type, t)
+	width := s.uintptrConstant(immLimit)
+
+	// Begin with a bounds check
+	cmp := s.newValue2(s.ssaOp(ir.olt, t), types.types[types.tbool], idx_, width)
+	bb := s.endBlock()
+	bb.kind = ssa.blockIf
+	bb.setControl(cmp)
+	bb.addEdgeTo(jt)             // in range - use jump table
+	bb.addEdgeTo(bPanic)         // out of range - panic
+	bb.likely = ssa.branchLikely // panic is unlikely
+
+	s.startBlock(bPanic)
+	s.rtcall(ir.syms.panicSimdImm, false, nil)
+	s.endBlock()
+
+	s.startBlock(jt)
+	jt.kind = ssa.blockJumpTable
+	jt.pos = intrinsicCall.miniExpr.miniNode.pos()
+	if base.flag.cfg.spectreIndex {
+		// Potential Spectre vulnerability hardening?
+		idx_ = s.newValue2(ssa.opSpectreSliceIndex, t, idx_, s.uintptrConstant(immLimit-1))
+	}
+	jt.setControl(idx_)
+	targets := make([]*ssa.Block, immLimit, immLimit)
+	for i := range immLimit {
+		t := s.f.newBlock(ssa.blockPlain)
+		targets[i] = t
+		jt.addEdgeTo(t)
+	}
+	s.endBlock()
+
+	for i, t := range targets {
+		s.startBlock(t)
+		genOp(s, i)
+		if t.kind != ssa.blockExit {
+			t.addEdgeTo(bEnd)
+		}
+		s.endBlock()
+	}
+
+	s.startBlock(bEnd)
+	ret := s.variable(intrinsicCall, intrinsicCall.miniExpr.Type())
+	return ret
+}
+
+fn opLen1Imm8(op ssa.Op, t *types.Type, offset int) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		if args[1].op == ssa.opConst8 || args[1].op == ssa.opConst64 {
+			return s.newValue1I(op, t, i64(i8(args[1].auxInt<<i64(offset))), args[0])
+		}
+		return immJumpTable(s, args[1], n, fn(sNew *StateImpl, idx int) {
+			// Encode as int8 due to requirement of AuxInt, check its comment for details.
+			s.vars[n] = sNew.newValue1I(op, t, i64(i8(idx<<offset)), args[0])
+		})
+	}
+}
+
+fn opLen2Imm8(op ssa.Op, t *types.Type, offset int) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		if args[1].op == ssa.opConst8 || args[1].op == ssa.opConst64 {
+			return s.newValue2I(op, t, i64(i8(args[1].auxInt<<i64(offset))), args[0], args[2])
+		}
+		return immJumpTable(s, args[1], n, fn(sNew *StateImpl, idx int) {
+			// Encode as int8 due to requirement of AuxInt, check its comment for details.
+			s.vars[n] = sNew.newValue2I(op, t, i64(i8(idx<<offset)), args[0], args[2])
+		})
+	}
+}
+
+fn opLen3Imm8(op ssa.Op, t *types.Type, offset int) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		if args[1].op == ssa.opConst8 || args[1].op == ssa.opConst64 {
+			return s.newValue3I(op, t, i64(i8(args[1].auxInt<<i64(offset))), args[0], args[2], args[3])
+		}
+		return immJumpTable(s, args[1], n, fn(sNew *StateImpl, idx int) {
+			// Encode as int8 due to requirement of AuxInt, check its comment for details.
+			s.vars[n] = sNew.newValue3I(op, t, i64(i8(idx<<offset)), args[0], args[2], args[3])
+		})
+	}
+}
+
+fn opLen2Imm8_2I(op ssa.Op, t *types.Type, offset int) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		if args[2].op == ssa.opConst8 || args[2].op == ssa.opConst64 {
+			return s.newValue2I(op, t, i64(i8(args[2].auxInt<<i64(offset))), args[0], args[1])
+		}
+		return immJumpTable(s, args[2], n, fn(sNew *StateImpl, idx int) {
+			// Encode as int8 due to requirement of AuxInt, check its comment for details.
+			s.vars[n] = sNew.newValue2I(op, t, i64(i8(idx<<offset)), args[0], args[1])
+		})
+	}
+}
+
+// Two immediates instead of just 1.  Offset is ignored, so it is a _ parameter instead.
+fn opLen2Imm8_II(op ssa.Op, t *types.Type, _ int) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		if (args[1].op == ssa.opConst8 || args[1].op == ssa.opConst64) && (args[2].op == ssa.opConst8 || args[2].op == ssa.opConst64) && args[1].auxInt & ^3 == 0 && args[2].auxInt & ^3 == 0 {
+			i1, i2 := args[1].auxInt, args[2].auxInt
+			return s.newValue2I(op, t, i64(i8(i1+i2<<4)), args[0], args[3])
+		}
+		four := s.constInt64(types.types[types.tuint8], 4)
+		shifted := s.newValue2(ssa.opLsh8x8, types.types[types.tuint8], args[2], four)
+		combined := s.newValue2(ssa.opAdd8, types.types[types.tuint8], args[1], shifted)
+		return immJumpTable(s, combined, n, fn(sNew *StateImpl, idx int) {
+			// Encode as int8 due to requirement of AuxInt, check its comment for details.
+			// TODO for "zeroing" values, panic instead.
+			if idx & ^(3+3<<4) == 0 {
+				s.vars[n] = sNew.newValue2I(op, t, i64(i8(idx)), args[0], args[3])
+			} else {
+				sNew.rtcall(ir.syms.panicSimdImm, false, nil)
+			}
+		})
+	}
+}
+
+// The assembler requires the imm value of a SHA1RNDS4 instruction to be one of 0,1,2,3...
+fn opLen2Imm8_SHA1RNDS4(op ssa.Op, t *types.Type, offset int) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		if args[1].op == ssa.opConst8 || args[1].op == ssa.opConst64 {
+			return s.newValue2I(op, t, i64(i8((args[1].auxInt<<i64(offset))&0b11)), args[0], args[2])
+		}
+		return immJumpTable(s, args[1], n, fn(sNew *StateImpl, idx int) {
+			// Encode as int8 due to requirement of AuxInt, check its comment for details.
+			s.vars[n] = sNew.newValue2I(op, t, i64(i8(idx<<offset))&0b11, args[0], args[2])
+		})
+	}
+}
+
+fn opLen1Imm(op ssa.Op, t *types.Type, offset int, immMax u64) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		if (args[1].op == ssa.opConst8 || args[1].op == ssa.opConst64) && u64(args[1].auxInt) <= immMax {
+			return s.newValue1I(op, t, i64(i8(args[1].auxInt<<i64(offset))), args[0])
+		}
+		return immJumpTableN(s, args[1], n, immMax+1, fn(sNew *StateImpl, idx int) {
+			// Encode as int8 due to requirement of AuxInt, check its comment for details.
+			s.vars[n] = sNew.newValue1I(op, t, i64(i8(idx<<offset)), args[0])
+		})
+	}
+}
+
+fn opLen2Imm(op ssa.Op, t *types.Type, offset int, immMax u64) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		if (args[1].op == ssa.opConst8 || args[1].op == ssa.opConst64) && u64(args[1].auxInt) <= immMax {
+			return s.newValue2I(op, t, i64(i8(args[1].auxInt<<i64(offset))), args[0], args[2])
+		}
+		return immJumpTableN(s, args[1], n, immMax+1, fn(sNew *StateImpl, idx int) {
+			// Encode as int8 due to requirement of AuxInt, check its comment for details.
+			s.vars[n] = sNew.newValue2I(op, t, i64(i8(idx<<offset)), args[0], args[2])
+		})
+	}
+}
+
+fn opLen3Imm(op ssa.Op, t *types.Type, offset int, immMax u64) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		if (args[1].op == ssa.opConst8 || args[1].op == ssa.opConst64) && u64(args[1].auxInt) <= immMax {
+			return s.newValue3I(op, t, i64(i8(args[1].auxInt<<i64(offset))), args[0], args[2], args[3])
+		}
+		return immJumpTableN(s, args[1], n, immMax+1, fn(sNew *StateImpl, idx int) {
+			// Encode as int8 due to requirement of AuxInt, check its comment for details.
+			s.vars[n] = sNew.newValue3I(op, t, i64(i8(idx<<offset)), args[0], args[2], args[3])
+		})
+	}
+}
+
+fn opLen2Imm_2I(op ssa.Op, t *types.Type, offset int, immMax u64) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		if (args[2].op == ssa.opConst8 || args[2].op == ssa.opConst64) && u64(args[2].auxInt) <= immMax {
+			return s.newValue2I(op, t, i64(i8(args[2].auxInt<<i64(offset))), args[0], args[1])
+		}
+		return immJumpTableN(s, args[2], n, immMax+1, fn(sNew *StateImpl, idx int) {
+			// Encode as int8 due to requirement of AuxInt, check its comment for details.
+			s.vars[n] = sNew.newValue2I(op, t, i64(i8(idx<<offset)), args[0], args[1])
+		})
+	}
+}
+
+fn opLen3Imm8_2I(op ssa.Op, t *types.Type, offset int) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		if args[2].op == ssa.opConst8 || args[2].op == ssa.opConst64 {
+			return s.newValue3I(op, t, i64(i8(args[2].auxInt<<i64(offset))), args[0], args[1], args[3])
+		}
+		return immJumpTable(s, args[2], n, fn(sNew *StateImpl, idx int) {
+			// Encode as int8 due to requirement of AuxInt, check its comment for details.
+			s.vars[n] = sNew.newValue3I(op, t, i64(i8(idx<<offset)), args[0], args[1], args[3])
+		})
+	}
+}
+
+fn opLen4Imm8(op ssa.Op, t *types.Type, offset int) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		if args[1].op == ssa.opConst8 || args[1].op == ssa.opConst64 {
+			return s.newValue4I(op, t, i64(i8(args[1].auxInt<<i64(offset))), args[0], args[2], args[3], args[4])
+		}
+		return immJumpTable(s, args[1], n, fn(sNew *StateImpl, idx int) {
+			// Encode as int8 due to requirement of AuxInt, check its comment for details.
+			s.vars[n] = sNew.newValue4I(op, t, i64(i8(idx<<offset)), args[0], args[2], args[3], args[4])
+		})
+	}
+}
+
+fn simdBroadcast(op ssa.Op) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		return s.newValue2(op, n.miniExpr.Type(), args[0], s.mem())
+	}
+}
+
+fn simdLoad() fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		return s.newValue2(ssa.opLoad, n.miniExpr.Type(), args[0], s.mem())
+	}
+}
+
+fn simdStore() fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		s.store(args[0].Type, args[1], args[0])
+		return nil
+	}
+}
+
+var cvtVToMaskOpcodes = map<int, map<int, ssa.Op>>({
+	8:  {16: ssa.opCvt16toMask8x16, 32: ssa.opCvt32toMask8x32, 64: ssa.opCvt64toMask8x64},
+	16: {8: ssa.opCvt8toMask16x8, 16: ssa.opCvt16toMask16x16, 32: ssa.opCvt32toMask16x32},
+	32: {4: ssa.opCvt8toMask32x4, 8: ssa.opCvt8toMask32x8, 16: ssa.opCvt16toMask32x16},
+	64: {2: ssa.opCvt8toMask64x2, 4: ssa.opCvt8toMask64x4, 8: ssa.opCvt8toMask64x8},
+})
+
+var cvtMaskToVOpcodes = map<int, map<int, ssa.Op>>({
+	8:  {16: ssa.opCvtMask8x16to16, 32: ssa.opCvtMask8x32to32, 64: ssa.opCvtMask8x64to64},
+	16: {8: ssa.opCvtMask16x8to8, 16: ssa.opCvtMask16x16to16, 32: ssa.opCvtMask16x32to32},
+	32: {4: ssa.opCvtMask32x4to8, 8: ssa.opCvtMask32x8to8, 16: ssa.opCvtMask32x16to16},
+	64: {2: ssa.opCvtMask64x2to8, 4: ssa.opCvtMask64x4to8, 8: ssa.opCvtMask64x8to8},
+})
+
+fn simdCvtVToMask(elemBits, lanes int) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		op := cvtVToMaskOpcodes[elemBits][lanes]
+		if op == 0 {
+			panic(fmt.sprintf("Unknown mask shape: Mask%dx%d", elemBits, lanes))
+		}
+		return s.newValue1(op, types.typeMask, args[0])
+	}
+}
+
+fn simdCvtMaskToV(elemBits, lanes int) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		op := cvtMaskToVOpcodes[elemBits][lanes]
+		if op == 0 {
+			panic(fmt.sprintf("Unknown mask shape: Mask%dx%d", elemBits, lanes))
+		}
+		return s.newValue1(op, n.miniExpr.Type(), args[0])
+	}
+}
+
+fn simdMaskedLoad(op ssa.Op) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		return s.newValue3(op, n.miniExpr.Type(), args[0], args[1], s.mem())
+	}
+}
+
+fn simdMaskedStore(op ssa.Op) fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+	return fn(s *StateImpl, n *ir.CallExpr, args []*ssa.Value) *ssa.Value {
+		s.vars[memVar] = s.newValue4A(op, types.typeMem, args[0].Type, args[1], args[2], args[0], s.mem())
+		return nil
+	}
+}
+
+// findIntrinsic returns a function which builds the SSA equivalent of the
+// function identified by the symbol sym.  If sym is not an intrinsic call, returns nil.
+fn findIntrinsic(sym *types.Sym) IntrinsicBuilder {
+	if sym == nil || sym.pkg == nil {
+		return nil
+	}
+	pkg := sym.pkg.path
+	if sym.pkg == ir.pkgs.runtime {
+		pkg = "runtime"
+	}
+	if base.flag.race && pkg == "sync/atomic" {
+		// The race detector needs to be able to intercept these calls.
+		// We can't intrinsify them.
+		return nil
+	}
+	// Skip intrinsifying math functions (which may contain hard-float
+	// instructions) when soft-float
+	if arch.softFloat && pkg == "math" {
+		return nil
+	}
+
+	fn_ := sym.name
+	if ssa.intrinsicsDisable {
+		if pkg == "internal/runtime/sys" && (fn_ == "GetCallerPC" || fn_ == "GetCallerSP" || fn_ == "GetClosurePtr") ||
+			pkg == simdPackage {
+			// These runtime functions don't have definitions, must be intrinsics.
+		} else {
+			return nil
+		}
+	}
+	return intrinsics.lookup(arch.linkArch.arch, pkg, fn_)
+}
+
+pub fn isIntrinsicCall(n *ir.CallExpr) bool {
+	if n == nil {
+		return false
+	}
+	name, ok := n.fun.(*ir.Name)
+	if !ok {
+		if n.fun.op() == ir.omethexpr {
+			if meth := ir.methodExprName(n.fun); meth != nil {
+				if fn_ := meth.Func; fn_ != nil {
+					return isIntrinsicSym(fn_.sym())
+				}
+			}
+		}
+		return false
+	}
+	return isIntrinsicSym(name.sym())
+}
+
+pub fn isIntrinsicSym(sym *types.Sym) bool {
+	return findIntrinsic(sym) != nil
+}
+
+// GenIntrinsicBody generates the function body for a bodyless intrinsic.
+// This is used when the intrinsic is used in a non-call context, e.g.
+// as a function pointer, or (for a method) being referenced from the type
+// descriptor.
+//
+// The compiler already recognizes a call to fn as an intrinsic and can
+// directly generate code for it. So we just fill in the body with a call
+// to fn.
+pub fn genIntrinsicBody(fn_ *ir.Func) {
+	if ir.curFunc != nil {
+		base.fatalfAt(fn_.miniNode.pos(), "enqueueFunc %v inside %v", fn_, ir.curFunc)
+	}
+
+	if base.flag.lowerR != 0 {
+		fmt.println("generate intrinsic for", ir.funcName(fn_))
+	}
+
+	pos := fn_.miniNode.pos()
+	ft := fn_.Type()
+	var ret ir.Node
+
+	// For a method, it usually starts with an ODOTMETH (pre-typecheck) or
+	// OMETHEXPR (post-typecheck) referencing the method symbol without the
+	// receiver type, and Walk rewrites it to a call directly to the
+	// type-qualified method symbol, moving the receiver to an argument.
+	// Here fn has already the type-qualified method symbol, and it is hard
+	// to get the unqualified symbol. So we just generate the post-Walk form
+	// and mark it typechecked and Walked.
+	call := ir.newCallExpr(pos, ir.ocallfunc, fn_.nname, nil)
+	call.args = ir.recvParamNames(ft)
+	call.isDDD = ft.isVariadic()
+	typecheck.exprs(call.args)
+	call.miniExpr.miniNode.setTypecheck(1)
+	call.miniExpr.miniNode.setWalked(true)
+	ret = call
+	if ft.numResults() > 0 {
+		if ft.numResults() == 1 {
+			call.miniExpr.setType(ft.result(0).Type)
+		} else {
+			call.miniExpr.setType(ft.resultsTuple())
+		}
+		n := ir.newReturnStmt(base.pos, nil)
+		n.results = []ir.Node([call])
+		ret = n
+	}
+	fn_.body.append(ret)
+
+	if base.flag.lowerR != 0 {
+		ir.dumpList("generate intrinsic body", fn_.body)
+	}
+
+	ir.curFunc = fn_
+	typecheck.stmts(fn_.body)
+	ir.curFunc = nil // we know CurFunc is nil at entry
+}

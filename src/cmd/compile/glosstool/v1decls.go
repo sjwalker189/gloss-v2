@@ -244,8 +244,13 @@ func v1MethodText(p *idiomPkg, f *idiomFile, fd *syntax.FuncDecl, t *v1Type, tpa
 				return true
 			}
 			if obj := p.info.Defs[nm]; obj != nil && nm.Value == "self" && fd.Recv.Name != nil && nm != fd.Recv.Name {
-				fmt.Fprintf(os.Stderr, "%s:%d: method %s declares its own self: rename it by hand\n", f.name, nm.Pos().Line(), fd.Name.Value)
-				ok = false
+				// The method's own self (noder's pkgInit) is self_.
+				renames[obj] = "self_"
+				o := x.off(nm.Pos())
+				if o >= declStart && o+len("self") <= end {
+					edits = append(edits, rename{o - declStart, o + len("self") - declStart, "self_"})
+				}
+				return true
 			}
 			if obj := p.info.Defs[nm]; obj != nil && recvName != "" && nm.Value == recvName && nm != fd.Recv.Name {
 				fmt.Fprintf(os.Stderr, "%s:%d: method %s declares another %s: check the renames by hand\n", f.name, nm.Pos().Line(), fd.Name.Value, recvName)

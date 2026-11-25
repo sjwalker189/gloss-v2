@@ -1,0 +1,721 @@
+// Copyright 2021 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// package importer implements package reading for gc-generated object files.
+package importer
+
+import "go/constant"
+
+import (
+	"cmd/glossc/goport/base"
+	"cmd/glossc/goport/syntax"
+	"cmd/glossc/goport/types2"
+	"cmd/glossc/goport/internal/src"
+	"internal/pkgbits"
+	"strings"
+)
+
+struct PkgReader {
+	pub pkgDecoder pkgbits.PkgDecoder
+
+	ctxt        *types2.Context
+	imports     map<string, *types2.Package>
+	enableAlias bool // whether to use aliases
+
+	posBases []*syntax.PosBase
+	pkgs     []*types2.Package
+	typs     []types2.Type
+
+	pub mut fn pkgPath() string { return self.pkgDecoder.pkgPath() }
+
+	pub mut fn syncMarkers() bool { return self.pkgDecoder.syncMarkers() }
+
+	pub mut fn numElems(a0 pkgbits.SectionKind) int { return self.pkgDecoder.numElems(a0) }
+
+	pub mut fn totalElems() int { return self.pkgDecoder.totalElems() }
+
+	pub mut fn fingerprint() [8]byte { return self.pkgDecoder.fingerprint() }
+
+	pub mut fn absIdx(a0 pkgbits.SectionKind, a1 pkgbits.RelElemIdx) int { return self.pkgDecoder.absIdx(a0, a1) }
+
+	pub mut fn dataIdx(a0 pkgbits.SectionKind, a1 pkgbits.RelElemIdx) string { return self.pkgDecoder.dataIdx(a0, a1) }
+
+	pub mut fn stringIdx(a0 pkgbits.RelElemIdx) string { return self.pkgDecoder.stringIdx(a0) }
+
+	pub mut fn newDecoder(a0 pkgbits.SectionKind, a1 pkgbits.RelElemIdx, a2 pkgbits.SyncMarker) pkgbits.Decoder { return self.pkgDecoder.newDecoder(a0, a1, a2) }
+
+	pub mut fn tempDecoder(a0 pkgbits.SectionKind, a1 pkgbits.RelElemIdx, a2 pkgbits.SyncMarker) pkgbits.Decoder { return self.pkgDecoder.tempDecoder(a0, a1, a2) }
+
+	pub mut fn retireDecoder(a0 *pkgbits.Decoder) { self.pkgDecoder.retireDecoder(a0) }
+
+	pub mut fn newDecoderRaw(a0 pkgbits.SectionKind, a1 pkgbits.RelElemIdx) pkgbits.Decoder { return self.pkgDecoder.newDecoderRaw(a0, a1) }
+
+	pub mut fn tempDecoderRaw(a0 pkgbits.SectionKind, a1 pkgbits.RelElemIdx) pkgbits.Decoder { return self.pkgDecoder.tempDecoderRaw(a0, a1) }
+
+	pub mut fn peekPkgPath(a0 pkgbits.RelElemIdx) string { return self.pkgDecoder.peekPkgPath(a0) }
+
+	pub mut fn peekObj(a0 pkgbits.RelElemIdx) (string, string, pkgbits.CodeObj) { return self.pkgDecoder.peekObj(a0) }
+
+	mut fn newReader(k pkgbits.SectionKind, idx pkgbits.Index, marker pkgbits.SyncMarker) *Reader {
+		return &Reader(
+			decoder: self.pkgDecoder.newDecoder(k, idx, marker),
+			p:       self,
+		)
+	}
+
+	mut fn tempReader(k pkgbits.SectionKind, idx pkgbits.Index, marker pkgbits.SyncMarker) *Reader {
+		return &Reader(
+			decoder: self.pkgDecoder.tempDecoder(k, idx, marker),
+			p:       self,
+		)
+	}
+
+	mut fn retireReader(r *Reader) {
+		self.pkgDecoder.retireDecoder(&r.decoder)
+	}
+
+	mut fn posBaseIdx(idx pkgbits.Index) *syntax.PosBase {
+		if b := self.posBases[idx]; b != nil {
+			return b
+		}
+		var b *syntax.PosBase
+		{
+			r := self.tempReader(pkgbits.sectionPosBase, idx, pkgbits.syncPosBase)
+
+			filename := r.decoder.string()
+
+			if r.decoder.bool() {
+				b = syntax.newTrimmedFileBase(filename, true)
+			} else {
+				pos := r.pos()
+				line := r.decoder.uint()
+				col := r.decoder.uint()
+				b = syntax.newLineBase(pos, filename, true, line, col)
+			}
+			self.retireReader(r)
+		}
+
+		self.posBases[idx] = b
+		return b
+	}
+
+	mut fn pkgIdx(idx pkgbits.Index) *types2.Package {
+		// TODO(mdempsky): Consider using some non-nil pointer to indicate
+		// the universe scope, so we don't need to keep re-reading it.
+		if pkg := self.pkgs[idx]; pkg != nil {
+			return pkg
+		}
+
+		pkg := self.newReader(pkgbits.sectionPkg, idx, pkgbits.syncPkgDef).doPkg()
+		self.pkgs[idx] = pkg
+		return pkg
+	}
+
+	mut fn typIdx(info TypeInfo, dict *ReaderDict) types2.Type {
+		idx := info.idx
+		var where *types2.Type
+		if info.derived {
+			where = &dict.derivedTypes[idx]
+			idx = dict.derived[idx].idx
+		} else {
+			where = &self.typs[idx]
+		}
+
+		if typ := *where; typ != nil {
+			return typ
+		}
+
+		var typ types2.Type
+		{
+			r := self.tempReader(pkgbits.sectionType, idx, pkgbits.syncTypeIdx)
+			r.dict = dict
+
+			typ = r.doTyp()
+			assert(typ != nil)
+			self.retireReader(r)
+		}
+
+		// See comment in pkgReader.typIdx explaining how this happens.
+		if prev := *where; prev != nil {
+			return prev
+		}
+
+		*where = typ
+		return typ
+	}
+
+	mut fn objIdx(idx pkgbits.Index) (*types2.Package, string) {
+		var objPkg *types2.Package
+		var objName string
+		var tag pkgbits.CodeObj
+		{
+			rname := self.tempReader(pkgbits.sectionName, idx, pkgbits.syncObject1)
+
+			objPkg, objName = rname.qualifiedIdent()
+			assert(objName != "")
+
+			tag = pkgbits.CodeObj(rname.decoder.code(pkgbits.syncCodeObj))
+			self.retireReader(rname)
+		}
+
+		if tag == pkgbits.objStub {
+			base.assertf(objPkg == nil || objPkg == types2.unsafe, "unexpected stub package: %v", objPkg)
+			return objPkg, objName
+		}
+
+		if strings.contains(objName, ".") {
+			// Gloss: a generic method of the prelude (List.Map), listed with
+			// the package's objects for the compiler. The importer reads it
+			// with its type; it isn't a name of the package's scope.
+			return objPkg, objName
+		}
+
+		objPkg.scope().insertLazy(objName, fn() types2.Object {
+			dict := self.objDictIdx(idx)
+
+			r := self.newReader(pkgbits.sectionObj, idx, pkgbits.syncObject1)
+			r.dict = dict
+
+			switch tag {
+			default:
+				panic("weird")
+
+			case pkgbits.objAlias:
+				pos := r.pos()
+				var tparams []*types2.TypeParam
+				if r.decoder.version().has(pkgbits.aliasTypeParamNames) {
+					tparams = r.typeParamNames(false, false)
+				}
+				typ := r.typ()
+				return newAliasTypeName(self.enableAlias, pos, objPkg, objName, typ, tparams)
+
+			case pkgbits.objConst:
+				pos := r.pos()
+				typ := r.typ()
+				val := r.decoder.value()
+				return types2.newConst(pos, objPkg, objName, typ, val)
+
+			case pkgbits.objOverload:
+				pos := r.pos()
+				funcs := make([]*types2.Func, r.decoder.len())
+				for i := range funcs {
+					obj, _ := r.obj()
+					funcs[i] = obj.(*types2.Func)
+				}
+				return types2.newOverloadSet(pos, objPkg, objName, funcs)
+
+			case pkgbits.objFunc:
+				pos := r.pos()
+				if r.decoder.version().has(pkgbits.genericMethods) {
+					assert(!r.decoder.bool()) // generic methods are read in their defining type
+				}
+				tparams := r.typeParamNames(false, false)
+				sig := r.signature(nil, nil, tparams)
+				return types2.newFunc(pos, objPkg, objName, sig)
+
+			case pkgbits.objType:
+				pos := r.pos()
+
+				return types2.newTypeNameLazy(pos, objPkg, objName, fn(_ *types2.Named) ([]*types2.TypeParam, types2.Type, []*types2.Func, []fn()) {
+					tparams := r.typeParamNames(true, false)
+
+					// TODO(mdempsky): Rewrite receiver types to underlying is an
+					// Interface? The go/types importer does this (I think because
+					// unit tests expected that), but cmd/compile doesn't care
+					// about it, so maybe we can avoid worrying about that here.
+					underlying := r.typ().underlying()
+
+					methods := make([]*types2.Func, r.decoder.len())
+					for i := range methods {
+						methods[i] = r.method(true)
+					}
+
+					if r.decoder.version().has(pkgbits.genericMethods) {
+						for range r.decoder.len() {
+							// Careful: objIdx is used to read in package-scoped declarations, which
+							// methods are not. Instead, decode it here. This makes it easier to
+							// associate it with the type and avoids the main objIdx loop.
+							idx := r.decoder.reloc(pkgbits.sectionObj)
+
+							t := self.tempReader(pkgbits.sectionObj, idx, pkgbits.syncObject1)
+							t.dict = self.objDictIdx(idx)
+
+							pos := t.pos()
+							assert(t.decoder.bool()) // generic method
+							pkg, name := t.selector()
+							rtparams := t.typeParamNames(true, true)
+							recv := t.param()
+							tparams := t.typeParamNames(true, false)
+							sig := t.signature(recv, rtparams, tparams)
+
+							r.delayed = append(r.delayed, t.delayed...) // propagate before retiring
+
+							self.retireReader(t)
+							methods = append(methods, types2.newFunc(pos, pkg, name, sig))
+						}
+					}
+
+					return tparams, underlying, methods, r.delayed
+				})
+
+			case pkgbits.objVar:
+				pos := r.pos()
+				typ := r.typ()
+				return types2.newVar(pos, objPkg, objName, typ)
+			}
+		})
+
+		return objPkg, objName
+	}
+
+	mut fn objDictIdx(idx pkgbits.Index) *ReaderDict {
+		var dict ReaderDict
+		{
+			r := self.tempReader(pkgbits.sectionObjDict, idx, pkgbits.syncObject1)
+
+			if implicits := r.decoder.len(); implicits != 0 {
+				base.fatalf("unexpected object with %v implicit type parameter(s)", implicits)
+			}
+
+			nreceivers := 0
+			if r.decoder.version().has(pkgbits.genericMethods) {
+				nreceivers = r.decoder.len()
+			}
+			nexplicits := r.decoder.len()
+
+			dict.rtbounds = make([]TypeInfo, nreceivers)
+			for i := range dict.rtbounds {
+				dict.rtbounds[i] = r.typInfo()
+			}
+
+			dict.tbounds = make([]TypeInfo, nexplicits)
+			for i := range dict.tbounds {
+				dict.tbounds[i] = r.typInfo()
+			}
+
+			dict.derived = make([]DerivedInfo, r.decoder.len())
+			dict.derivedTypes = make([]types2.Type, len(dict.derived))
+			for i := range dict.derived {
+				dict.derived[i] = DerivedInfo(idx: r.decoder.reloc(pkgbits.sectionType))
+				if r.decoder.version().has(pkgbits.derivedInfoNeeded) {
+					assert(!r.decoder.bool())
+				}
+			}
+
+			self.retireReader(r)
+		}
+		// function references follow, but reader doesn't need those
+
+		return &dict
+	}
+}
+
+pub fn readPackage(ctxt *types2.Context, imports map<string, *types2.Package>, input pkgbits.PkgDecoder) *types2.Package {
+	input_ := input
+	pr := PkgReader(
+		pkgDecoder: input_,
+
+		ctxt:        ctxt,
+		imports:     imports,
+		enableAlias: true,
+
+		posBases: make([]*syntax.PosBase, input_.numElems(pkgbits.sectionPosBase)),
+		pkgs:     make([]*types2.Package, input_.numElems(pkgbits.sectionPkg)),
+		typs:     make([]types2.Type, input_.numElems(pkgbits.sectionType)),
+	)
+
+	r := pr.newReader(pkgbits.sectionMeta, pkgbits.publicRootIdx, pkgbits.syncPublic)
+	pkg := r.pkg()
+
+	if r.decoder.version().has(pkgbits.hasInit) {
+		r.decoder.bool()
+	}
+
+	for i, n := 0, r.decoder.len(); i < n; i++ {
+		// As if r.obj(), but avoiding the Scope.Lookup call,
+		// to avoid eager loading of imports.
+		r.decoder.sync(pkgbits.syncObject)
+		if r.decoder.version().has(pkgbits.derivedFuncInstance) {
+			assert(!r.decoder.bool())
+		}
+		r.p.objIdx(r.decoder.reloc(pkgbits.sectionObj))
+		assert(r.decoder.len() == 0)
+	}
+
+	r.decoder.sync(pkgbits.syncEOF)
+
+	pkg.markComplete()
+	return pkg
+}
+
+struct Reader {
+	pub decoder pkgbits.Decoder
+
+	p *PkgReader
+
+	dict    *ReaderDict
+	delayed []fn()
+
+	pub mut fn sync(a0 pkgbits.SyncMarker) { self.decoder.sync(a0) }
+
+	pub mut fn bool() bool { return self.decoder.bool() }
+
+	pub mut fn int64() i64 { return self.decoder.int64() }
+
+	pub mut fn uint64() u64 { return self.decoder.uint64() }
+
+	pub mut fn len() int { return self.decoder.len() }
+
+	pub mut fn int() int { return self.decoder.int() }
+
+	pub mut fn uint() uint { return self.decoder.uint() }
+
+	pub mut fn code(a0 pkgbits.SyncMarker) int { return self.decoder.code(a0) }
+
+	pub mut fn reloc(a0 pkgbits.SectionKind) pkgbits.RelElemIdx { return self.decoder.reloc(a0) }
+
+	pub mut fn string() string { return self.decoder.string() }
+
+	pub mut fn strings() []string { return self.decoder.strings() }
+
+	pub mut fn value() constant.Value { return self.decoder.value() }
+
+	pub mut fn version() pkgbits.Version { return self.decoder.version() }
+
+	mut fn pos() syntax.Pos {
+		self.decoder.sync(pkgbits.syncPos)
+		if !self.decoder.bool() {
+			return syntax.Pos()
+		}
+
+		// TODO(mdempsky): Delta encoding.
+		posBase := self.posBase()
+		line := self.decoder.uint()
+		col := self.decoder.uint()
+		return syntax.makePos(posBase, line, col)
+	}
+
+	mut fn posBase() *syntax.PosBase {
+		return self.p.posBaseIdx(self.decoder.reloc(pkgbits.sectionPosBase))
+	}
+
+	mut fn pkg() *types2.Package {
+		self.decoder.sync(pkgbits.syncPkg)
+		return self.p.pkgIdx(self.decoder.reloc(pkgbits.sectionPkg))
+	}
+
+	mut fn doPkg() *types2.Package {
+		path := self.decoder.string()
+		switch path {
+		case "":
+			path = self.p.pkgDecoder.pkgPath()
+		case "builtin":
+			return nil // universe
+		case "unsafe":
+			return types2.unsafe
+		}
+
+		if pkg := self.p.imports[path]; pkg != nil {
+			return pkg
+		}
+
+		name := self.decoder.string()
+		pkg := types2.newPackage(path, name)
+		self.p.imports[path] = pkg
+
+		// TODO(mdempsky): The list of imported packages is important for
+		// go/types, but we could probably skip populating it for types2.
+		imports := make([]*types2.Package, self.decoder.len())
+		for i := range imports {
+			imports[i] = self.pkg()
+		}
+		pkg.setImports(imports)
+
+		return pkg
+	}
+
+	mut fn typ() types2.Type {
+		return self.p.typIdx(self.typInfo(), self.dict)
+	}
+
+	mut fn typInfo() TypeInfo {
+		self.decoder.sync(pkgbits.syncType)
+		if self.decoder.bool() {
+			return TypeInfo(idx: pkgbits.Index(self.decoder.len()), derived: true)
+		}
+		return TypeInfo(idx: self.decoder.reloc(pkgbits.sectionType), derived: false)
+	}
+
+	mut fn doTyp() (res types2.Type) {
+		switch tag := pkgbits.CodeType(self.decoder.code(pkgbits.syncType)); tag {
+		default:
+			base.fatalfAt(src.noXPos, "unhandled type tag: %v", tag)
+			panic("unreachable")
+
+		case pkgbits.typeBasic:
+			return types2.typ[self.decoder.len()]
+
+		case pkgbits.typeNamed:
+			obj, targs := self.obj()
+			name := obj.(*types2.TypeName)
+			if len(targs) != 0 {
+				t, _ := types2.instantiate(self.p.ctxt, name.object.Type(), targs, false)
+				return t
+			}
+			return name.object.Type()
+
+		case pkgbits.typeTypeParam:
+			n := self.decoder.len()
+			if n < len(self.dict.rtbounds) {
+				return self.dict.rtparams[n]
+			}
+			return self.dict.tparams[n-len(self.dict.rtbounds)]
+
+		case pkgbits.typeArray:
+			len := i64(self.decoder.uint64())
+			return types2.newArray(self.typ(), len)
+		case pkgbits.typeChan:
+			dir := types2.ChanDir(self.decoder.len())
+			return types2.newChan(dir, self.typ())
+		case pkgbits.typeMap:
+			return types2.newMap(self.typ(), self.typ())
+		case pkgbits.typePointer:
+			return types2.newPointer(self.typ())
+		case pkgbits.typeSignature:
+			return self.signature(nil, nil, nil)
+		case pkgbits.typeSlice:
+			return types2.newSlice(self.typ())
+		case pkgbits.typeStruct:
+			return self.structType()
+		case pkgbits.typeInterface:
+			return self.interfaceType()
+		case pkgbits.typeUnion:
+			return self.unionType()
+		}
+	}
+
+	mut fn structType() *types2.Struct {
+		fields := make([]*types2.Var, self.decoder.len())
+		var tags []string
+		for i := range fields {
+			pos := self.pos()
+			pkg, name := self.selector()
+			ftyp := self.typ()
+			tag := self.decoder.string()
+			embedded := self.decoder.bool()
+
+			fields[i] = types2.newField(pos, pkg, name, ftyp, embedded)
+			if tag != "" {
+				for len(tags) < i {
+					tags = append(tags, "")
+				}
+				tags = append(tags, tag)
+			}
+		}
+		return types2.newStruct(fields, tags)
+	}
+
+	mut fn unionType() *types2.Union {
+		terms := make([]*types2.Term, self.decoder.len())
+		for i := range terms {
+			terms[i] = types2.newTerm(self.decoder.bool(), self.typ())
+		}
+		return types2.newUnion(terms)
+	}
+
+	mut fn interfaceType() *types2.Interface {
+		methods := make([]*types2.Func, self.decoder.len())
+		embeddeds := make([]types2.Type, self.decoder.len())
+		implicit := len(methods) == 0 && len(embeddeds) == 1 && self.decoder.bool()
+
+		for i := range methods {
+			pos := self.pos()
+			pkg, name := self.selector()
+			mtyp := self.signature(nil, nil, nil)
+			methods[i] = types2.newFunc(pos, pkg, name, mtyp)
+		}
+
+		for i := range embeddeds {
+			embeddeds[i] = self.typ()
+		}
+
+		iface := types2.newInterfaceType(methods, embeddeds)
+		if implicit {
+			iface.markImplicit()
+		}
+		return iface
+	}
+
+	mut fn signature(recv *types2.Var, rtparams, tparams []*types2.TypeParam) *types2.Signature {
+		self.decoder.sync(pkgbits.syncSignature)
+
+		params := self.params()
+		results := self.params()
+		variadic := self.decoder.bool()
+
+		return types2.newSignatureType(recv, rtparams, tparams, params, results, variadic)
+	}
+
+	mut fn params() *types2.Tuple {
+		self.decoder.sync(pkgbits.syncParams)
+		params := make([]*types2.Var, self.decoder.len())
+		for i := range params {
+			params[i] = self.param()
+		}
+		return types2.newTuple(params...)
+	}
+
+	mut fn param() *types2.Var {
+		self.decoder.sync(pkgbits.syncParam)
+
+		pos := self.pos()
+		pkg, name := self.localIdent()
+		typ := self.typ()
+
+		return types2.newParam(pos, pkg, name, typ)
+	}
+
+	mut fn obj() (types2.Object, []types2.Type) {
+		self.decoder.sync(pkgbits.syncObject)
+
+		if self.decoder.version().has(pkgbits.derivedFuncInstance) {
+			assert(!self.decoder.bool())
+		}
+
+		pkg, name := self.p.objIdx(self.decoder.reloc(pkgbits.sectionObj))
+		obj := pkg.scope().lookup(name)
+
+		targs := make([]types2.Type, self.decoder.len())
+		for i := range targs {
+			targs[i] = self.typ()
+		}
+
+		return obj, targs
+	}
+
+	mut fn typeParamNames(isLazy bool, isGenMeth bool) []*types2.TypeParam {
+		self.decoder.sync(pkgbits.syncTypeParamNames)
+
+		// Note: This code assumes there are no implicit type parameters.
+		// This is fine since it only reads exported declarations, which
+		// never have implicits.
+
+		var in []TypeInfo
+		var out *[]*types2.TypeParam
+		if isGenMeth {
+			in = self.dict.rtbounds
+			out = &self.dict.rtparams
+		} else {
+			in = self.dict.tbounds
+			out = &self.dict.tparams
+		}
+
+		if len(in) == 0 {
+			return nil
+		}
+
+		// Careful: Type parameter lists may have cycles. To allow for this,
+		// we construct the type parameter list in two passes: first we
+		// create all the TypeNames and TypeParams, then we construct and
+		// set the bound type.
+
+		// We have to save tparams outside of the closure, because typeParamNames
+		// can be called multiple times with the same dictionary instance.
+		tparams := make([]*types2.TypeParam, len(in))
+		*out = tparams
+
+		for i := range in {
+			pos := self.pos()
+			pkg, name := self.localIdent()
+
+			tname := types2.newTypeName(pos, pkg, name, nil)
+			tparams[i] = types2.newTypeParam(tname, nil)
+		}
+
+		// Type parameters that are read by lazy loaders cannot have their
+		// constraints set eagerly; do them after loading (go.dev/issue/63285).
+		if isLazy {
+			// The reader dictionary will continue mutating before we have time
+			// to call delayed functions; make a local copy of the constraints.
+			types := make([]types2.Type, len(in))
+			for i, info := range in {
+				types[i] = self.p.typIdx(info, self.dict)
+			}
+
+			self.delayed = append(self.delayed, fn() {
+				for i, typ := range types {
+					tparams[i].setConstraint(typ)
+				}
+			})
+		} else {
+			for i, info := range in {
+				tparams[i].setConstraint(self.p.typIdx(info, self.dict))
+			}
+		}
+
+		return tparams
+	}
+
+	mut fn method(isLazy bool) *types2.Func {
+		self.decoder.sync(pkgbits.syncMethod)
+		pos := self.pos()
+		pkg, name := self.selector()
+
+		rtparams := self.typeParamNames(isLazy, false)
+		sig := self.signature(self.param(), rtparams, nil)
+
+		_ = self.pos() // TODO(mdempsky): Remove; this is a hacker for linker.go.
+		return types2.newFunc(pos, pkg, name, sig)
+	}
+
+	mut fn qualifiedIdent() (*types2.Package, string) { return self.ident(pkgbits.syncSym) }
+
+	mut fn localIdent() (*types2.Package, string)     { return self.ident(pkgbits.syncLocalIdent) }
+
+	mut fn selector() (*types2.Package, string)       { return self.ident(pkgbits.syncSelector) }
+
+	mut fn ident(marker pkgbits.SyncMarker) (*types2.Package, string) {
+		self.decoder.sync(marker)
+		return self.pkg(), self.decoder.string()
+	}
+}
+
+struct ReaderDict {
+	rtbounds []TypeInfo
+	rtparams []*types2.TypeParam
+
+	tbounds []TypeInfo
+	tparams []*types2.TypeParam
+
+	derived      []DerivedInfo
+	derivedTypes []types2.Type
+}
+
+struct ReaderTypeBound {
+	derived  bool
+	boundIdx int
+}
+
+// @@@ Positions
+
+// @@@ Packages
+
+// @@@ Types
+
+// @@@ Objects
+
+
+// newAliasTypeName returns a new TypeName, with a materialized *types2.Alias if supported.
+fn newAliasTypeName(aliases bool, pos syntax.Pos, pkg *types2.Package, name string, rhs types2.Type, tparams []*types2.TypeParam) *types2.TypeName {
+	// Copied from x/tools/internal/aliases.NewAlias via
+	// GOROOT/src/go/internal/gcimporter/ureader.go.
+	if aliases {
+		tname := types2.newTypeName(pos, pkg, name, nil)
+		a := types2.newAlias(tname, rhs) // form TypeName -> Alias cycle
+		a.setTypeParams(tparams)
+		return tname
+	}
+	assert(len(tparams) == 0)
+	return types2.newTypeName(pos, pkg, name, rhs)
+}

@@ -1,0 +1,192 @@
+// Copyright 2011 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package gc
+
+import (
+	"cmp"
+	"internal/race"
+	"math/rand"
+	"slices"
+	"sync"
+
+	"cmd/glossc/goport/base"
+	"cmd/glossc/goport/ir"
+	"cmd/glossc/goport/liveness"
+	"cmd/glossc/goport/objw"
+	"cmd/glossc/goport/pgoir"
+	"cmd/glossc/goport/ssagen"
+	"cmd/glossc/goport/staticinit"
+	"cmd/glossc/goport/types"
+	"cmd/glossc/goport/walk"
+	"cmd/glossc/goport/internal/obj"
+)
+
+// "Portable" code generation.
+
+var (
+	compilequeue []*ir.Func // functions waiting to be compiled
+)
+
+fn enqueueFunc(fn_ *ir.Func, symABIs *ssagen.SymABIs) {
+	if ir.curFunc != nil {
+		base.fatalfAt(fn_.miniNode.pos(), "enqueueFunc %v inside %v", fn_, ir.curFunc)
+	}
+
+	if ir.funcName(fn_) == "_" {
+		// Skip compiling blank functions.
+		// Frontend already reported any spec-mandated errors (#29870).
+		return
+	}
+
+	if fn_.isClosure() {
+		return // we'll get this as part of its enclosing function
+	}
+
+	if ssagen.createWasmImportWrapper(fn_) {
+		return
+	}
+
+	if len(fn_.body) == 0 {
+		if ir.isIntrinsicSym(fn_.sym()) && fn_.sym().linkname == "" && !symABIs.hasDef(fn_.sym()) {
+			// Generate the function body for a bodyless intrinsic, in case it
+			// is used in a non-call context (e.g. as a function pointer).
+			// We skip functions defined in assembly, or has a linkname (which
+			// could be defined in another package).
+			ssagen.genIntrinsicBody(fn_)
+		} else {
+			// Initialize ABI wrappers if necessary.
+			ir.initLSym(fn_, false)
+			types.calcSize(fn_.Type())
+			a := ssagen.abiForBodylessFuncStackMap(fn_)
+			abiInfo := a.abiAnalyzeFuncType(fn_.Type()) // abiInfo has spill/home locations for wrapper
+			if fn_.abi == obj.abi0 {
+				// The current args_stackmap generation assumes the function
+				// is ABI0, and only ABI0 assembly function can have a FUNCDATA
+				// reference to args_stackmap (see cmd/internal/obj/plist.go:Flushplist).
+				// So avoid introducing an args_stackmap if the func is not ABI0.
+				liveness.writeFuncMap(fn_, abiInfo)
+
+				x := ssagen.emitArgInfo(fn_, abiInfo)
+				objw.global(x, i32(len(x.p)), obj.rodata|obj.local)
+			}
+			return
+		}
+	}
+
+	errorsBefore := base.errors()
+
+	todo_ := []*ir.Func([fn_])
+	for len(todo_) > 0 {
+		next := todo_[len(todo_)-1]
+		todo_ = todo_[:len(todo_)-1]
+
+		prepareFunc(next)
+		todo_ = append(todo_, next.closures...)
+	}
+
+	if base.errors() > errorsBefore {
+		return
+	}
+
+	// Enqueue just fn itself. compileFunctions will handle
+	// scheduling compilation of its closures after it's done.
+	compilequeue = append(compilequeue, fn_)
+}
+
+// prepareFunc handles any remaining frontend compilation tasks that
+// aren't yet safe to perform concurrently.
+fn prepareFunc(fn_ *ir.Func) {
+	// Set up the function's LSym early to avoid data races with the assemblers.
+	// Do this before walk, as walk needs the LSym to set attributes/relocations
+	// (e.g. in MarkTypeUsedInInterface).
+	ir.initLSym(fn_, true)
+
+	// If this function is a compiler-generated outlined global map
+	// initializer function, register its LSym for later processing.
+	if staticinit.mapInitToVar != nil {
+		if _, ok := staticinit.mapInitToVar[fn_]; ok {
+			ssagen.registerMapInitLsym(fn_.linksym())
+		}
+	}
+
+	// Calculate parameter offsets.
+	types.calcSize(fn_.Type())
+
+	// Generate wrappers between Go ABI and Wasm ABI, for a wasmexport
+	// function.
+	// Must be done after InitLSym and CalcSize.
+	ssagen.genWasmExportWrapper(fn_)
+
+	ir.curFunc = fn_
+	walk.walk(fn_)
+	if ir.matchAstDump(fn_, "walk") {
+		ir.astDump(fn_, "walk, "+ir.funcName(fn_))
+	}
+	ir.curFunc = nil // enforce no further uses of CurFunc
+
+	base.ctxt.dwTextCount++
+}
+
+// compileFunctions compiles all functions in compilequeue.
+// It fans out nBackendWorkers to do the work
+// and waits for them to complete.
+fn compileFunctions(profile *pgoir.Profile) {
+	if race.enabled {
+		// Randomize compilation order to try to shake out races.
+		tmp := make([]*ir.Func, len(compilequeue))
+		perm := rand.perm(len(compilequeue))
+		for i, v := range perm {
+			tmp[v] = compilequeue[i]
+		}
+		copy(compilequeue, tmp)
+	} else {
+		// Compile the longest functions first,
+		// since they're most likely to be the slowest.
+		// This helps avoid stragglers.
+		// Since we remove from the end of the slice queue,
+		// that means shortest to longest.
+		slices.sortFunc(compilequeue, fn(a, b *ir.Func) int {
+			return cmp.compare(len(a.body), len(b.body))
+		})
+	}
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	mu.lock()
+
+	for workerId := range base.flag.lowerC {
+		// TODO: replace with wg.Go when the oldest bootstrap has it.
+		// With the current policy, that'd be go1.27.
+		wg.add(1)
+		go fn() {
+			defer wg.done()
+			var closures []*ir.Func
+			for {
+				mu.lock()
+				compilequeue = append(compilequeue, closures...)
+				remaining := len(compilequeue)
+				if remaining == 0 {
+					mu.unlock()
+					return
+				}
+				fn_ := compilequeue[len(compilequeue)-1]
+				compilequeue = compilequeue[:len(compilequeue)-1]
+				mu.unlock()
+				ssagen.compile(fn_, workerId, profile)
+				closures = fn_.closures
+			}
+		}()
+	}
+
+	types.calcSizeDisabled = true // not safe to calculate sizes concurrently
+	base.ctxt.inParallel = true
+
+	mu.unlock()
+	wg.wait()
+	compilequeue = nil
+
+	base.ctxt.inParallel = false
+	types.calcSizeDisabled = false
+}

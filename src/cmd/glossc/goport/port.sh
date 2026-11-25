@@ -30,8 +30,9 @@ dst() {
 port() { # import path
 	local d
 	d="$GOROOT/src/$(dst "$1")"
-	rm -rf "$d"
+	# (Only the package's files: a package may hold others, inline/inlheur.)
 	mkdir -p "$d"
+	rm -f "$d"/*.gl
 	"$tool" port -tests -importmap cmd/compile/internal/=cmd/glossc/goport/ -importmap cmd/internal/=cmd/glossc/goport/internal/ -o "$d" "$GOROOT/src/$1" 2>&1 | grep -v 'is a keyword in Gloss; it keeps its Go name\|renamed .*Gloss name\|^typecheck: ' || true
 }
 
@@ -57,7 +58,7 @@ for name, nums in lines.items():
         if t.startswith("import") or t.startswith("\""):
             del src[n-1]
     open(path, "w").write("\n".join(src))
-' "$d"
+' "$d" || true
 }
 
 # fix file old new: replace a line's text in a translation.
@@ -73,16 +74,44 @@ open(path, "w").write(s.replace(old, new))
 PY
 }
 
+# The packages of the compiler for arm64 and amd64, in dependency order.
+all=(
+	cmd/internal/cov/covcmd cmd/internal/bio cmd/internal/src cmd/internal/sys
+	cmd/internal/hash cmd/internal/objabi cmd/internal/dwarf cmd/internal/goobj
+	cmd/internal/obj cmd/internal/obj/arm cmd/internal/obj/arm64
+	cmd/internal/obj/loong64 cmd/internal/obj/mips cmd/internal/obj/ppc64
+	cmd/internal/obj/riscv cmd/internal/obj/s390x cmd/internal/obj/wasm
+	cmd/internal/obj/x86 cmd/internal/pgo cmd/internal/archive
+	cmd/compile/internal/base cmd/compile/internal/types cmd/compile/internal/ir
+	cmd/compile/internal/logopt cmd/compile/internal/bitvec cmd/compile/internal/objw
+	cmd/compile/internal/abi cmd/compile/internal/abt cmd/compile/internal/typecheck
+	cmd/compile/internal/compare cmd/compile/internal/rttype cmd/compile/internal/staticdata
+	cmd/compile/internal/typebits cmd/compile/internal/reflectdata cmd/compile/internal/ssa
+	cmd/compile/internal/pgoir cmd/compile/internal/inline/inlheur cmd/compile/internal/inline
+	cmd/compile/internal/liveness cmd/compile/internal/ssagen cmd/compile/internal/amd64
+	cmd/compile/internal/arm64 cmd/compile/internal/bloop cmd/compile/internal/coverage
+	cmd/compile/internal/deadlocals cmd/compile/internal/dwarfgen cmd/compile/internal/escape
+	cmd/compile/internal/devirtualize cmd/compile/internal/inline/interleaved
+	cmd/compile/internal/loopvar cmd/compile/internal/syntax cmd/compile/internal/types2
+	cmd/compile/internal/importer cmd/compile/internal/midway cmd/compile/internal/rangefunc
+	cmd/compile/internal/staticinit cmd/compile/internal/noder cmd/compile/internal/pkginit
+	cmd/compile/internal/slice cmd/compile/internal/walk cmd/compile/internal/gc
+)
 pkgs=("$@")
-[ ${#pkgs[@]} -eq 0 ] && pkgs=(cmd/compile/internal/syntax)
+[ ${#pkgs[@]} -eq 0 ] && pkgs=("${all[@]}")
 for p in "${pkgs[@]}"; do
 	port "$p"
-	prune "$p"
 	case $p in
+	cmd/compile/internal/types2)
+		# Gloss has no complex numbers: a complex constant's map key
+		# (duplicate switch cases) is its parts.
+		fix types2/expr.gl '			return complex(r, i)' '			return [2]f64([r, i])'
+		;;
 	cmd/compile/internal/syntax)
 		# The tests read Go's sources and test files where they are.
 		fix syntax/parser_test.gl '"parser.go", "source file to parse"' '"../../../compile/internal/syntax/parser.go", "source file to parse"'
 		fix syntax/error_test.gl 'const testdata = "testdata"' 'const testdata = "../../../compile/internal/syntax/testdata"'
 		;;
 	esac
+	prune "$p"
 done

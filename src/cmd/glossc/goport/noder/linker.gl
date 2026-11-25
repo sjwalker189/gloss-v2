@@ -1,0 +1,366 @@
+// Copyright 2021 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package noder
+
+import (
+	"internal/buildcfg"
+	"internal/pkgbits"
+	"io"
+
+	"cmd/glossc/goport/base"
+	"cmd/glossc/goport/ir"
+	"cmd/glossc/goport/reflectdata"
+	"cmd/glossc/goport/types"
+	"cmd/glossc/goport/internal/goobj"
+	"cmd/glossc/goport/internal/obj"
+)
+
+// This file implements the unified IR linker, which combines the
+// local package's stub data with imported package data to produce a
+// complete export data file. It also rewrites the compiler's
+// extension data sections based on the results of compilation (e.g.,
+// the function inlining cost and linker symbol index assignments).
+//
+// TODO(mdempsky): Using the name "linker" here is confusing, because
+// readers are likely to mistake references to it for cmd/link. But
+// there's a shortage of good names for "something that combines
+// multiple parts into a cohesive whole"... e.g., "assembler" and
+// "compiler" are also already taken.
+
+// TODO(mdempsky): Should linker go into pkgbits? Probably the
+// low-level linking details can be moved there, but the logic for
+// handling extension data needs to stay in the compiler.
+
+// A linker combines a package's stub export data with any referenced
+// elements from imported packages into a single, self-contained
+// export data file.
+// glossUnit reports whether the package being compiled is written in
+// Gloss.
+var glossUnit bool
+
+struct Linker {
+	pw pkgbits.PkgEncoder
+
+	pkgs   map<string, Index>
+	decls  map<*types.Sym, Index>
+	bodies map<*types.Sym, Index>
+
+	// relocAll ensures that all elements specified by pr and relocs are
+	// copied into the output export data file, and returns the
+	// corresponding indices in the output.
+	mut fn relocAll(pr *PkgReader, relocs []pkgbits.RefTableEntry) []pkgbits.RefTableEntry {
+		res := make([]pkgbits.RefTableEntry, len(relocs))
+		for i, rent := range relocs {
+			rent.idx = self.relocIdx(pr, rent.kind, rent.idx)
+			res[i] = rent
+		}
+		return res
+	}
+
+	// relocIdx ensures a single element is copied into the output export
+	// data file, and returns the corresponding index in the output.
+	mut fn relocIdx(pr *PkgReader, k pkgbits.SectionKind, idx Index) Index {
+		assert(pr != nil)
+
+		absIdx := pr.pkgDecoder.absIdx(k, idx)
+
+		if newidx := pr.newindex[absIdx]; newidx != 0 {
+			return ^newidx
+		}
+
+		var newidx Index
+		switch k {
+		case pkgbits.sectionString:
+			newidx = self.relocString(pr, idx)
+		case pkgbits.sectionPkg:
+			newidx = self.relocPkg(pr, idx)
+		case pkgbits.sectionObj:
+			newidx = self.relocObj(pr, idx)
+
+		default:
+			// Generic relocations.
+			//
+			// TODO(mdempsky): Deduplicate more sections? In fact, I think
+			// every section could be deduplicated. This would also be easier
+			// if we do external relocations.
+
+			w := self.pw.newEncoderRaw(k)
+			self.relocCommon(pr, w, k, idx)
+			newidx = w.idx
+		}
+
+		pr.newindex[absIdx] = ^newidx
+
+		return newidx
+	}
+
+	// relocString copies the specified string from pr into the output
+	// export data file, deduplicating it against other strings.
+	mut fn relocString(pr *PkgReader, idx Index) Index {
+		return self.pw.stringIdx(pr.pkgDecoder.stringIdx(idx))
+	}
+
+	// relocPkg copies the specified package from pr into the output
+	// export data file, rewriting its import path to match how it was
+	// imported.
+	//
+	// TODO(mdempsky): Since CL 391014, we already have the compilation
+	// unit's import path, so there should be no need to rewrite packages
+	// anymore.
+	mut fn relocPkg(pr *PkgReader, idx Index) Index {
+		path := pr.pkgDecoder.peekPkgPath(idx)
+
+		if newidx, ok := self.pkgs[path]; ok {
+			return newidx
+		}
+
+		r := pr.pkgDecoder.newDecoder(pkgbits.sectionPkg, idx, pkgbits.syncPkgDef)
+		w := self.pw.newEncoder(pkgbits.sectionPkg, pkgbits.syncPkgDef)
+		self.pkgs[path] = w.idx
+
+		// TODO(mdempsky): We end up leaving an empty string reference here
+		// from when the package was originally written as "". Probably not
+		// a big deal, but a little annoying. Maybe relocating
+		// cross-references in place is the way to go after all.
+		w.relocs = self.relocAll(pr, r.relocs)
+
+		_ = r.string() // original path
+		w.string(path)
+
+		io.copy(&w.data, &r.data)
+
+		return w.flush()
+	}
+
+	// relocObj copies the specified object from pr into the output export
+	// data file, rewriting its compiler-private extension data (e.g.,
+	// adding inlining cost and escape analysis results for functions).
+	mut fn relocObj(pr *PkgReader, idx Index) Index {
+		pr_ := pr
+		idx_ := idx
+		path, name, tag := pr_.pkgDecoder.peekObj(idx_)
+		sym := types.newPkg(path, "").lookup(name)
+
+		if newidx, ok := self.decls[sym]; ok {
+			return newidx
+		}
+
+		if tag == pkgbits.objStub && path != "builtin" && path != "unsafe" {
+			pri, ok := objReader[sym]
+			if !ok {
+				base.fatalf("missing reader for %q.%v", path, name)
+			}
+			assert(ok)
+
+			pr_ = pri.pr
+			idx_ = pri.idx
+
+			path2, name2, tag2 := pr_.pkgDecoder.peekObj(idx_)
+			sym2 := types.newPkg(path2, "").lookup(name2)
+			assert(sym == sym2)
+			assert(tag2 != pkgbits.objStub)
+		}
+
+		w := self.pw.newEncoderRaw(pkgbits.sectionObj)
+		wext := self.pw.newEncoderRaw(pkgbits.sectionObjExt)
+		wname := self.pw.newEncoderRaw(pkgbits.sectionName)
+		wdict := self.pw.newEncoderRaw(pkgbits.sectionObjDict)
+
+		self.decls[sym] = w.idx
+		assert(wext.idx == w.idx)
+		assert(wname.idx == w.idx)
+		assert(wdict.idx == w.idx)
+
+		self.relocCommon(pr_, w, pkgbits.sectionObj, idx_)
+		self.relocCommon(pr_, wname, pkgbits.sectionName, idx_)
+		self.relocCommon(pr_, wdict, pkgbits.sectionObjDict, idx_)
+
+		// Generic types and functions won't have definitions, and imported
+		// objects may not either.
+		obj, _ := sym.def.(*ir.Name)
+		local := sym.pkg == types.localPkg
+
+		if local && obj != nil {
+			wext.sync(pkgbits.syncObject1)
+			switch tag {
+			case pkgbits.objFunc:
+				self.relocFuncExt(wext, obj)
+			case pkgbits.objType:
+				self.relocTypeExt(wext, obj)
+			case pkgbits.objVar:
+				self.relocVarExt(wext, obj)
+			}
+			wext.flush()
+		} else {
+			self.relocCommon(pr_, wext, pkgbits.sectionObjExt, idx_)
+		}
+
+		// Check if we need to export the inline bodies for functions and
+		// methods.
+		if obj != nil {
+			if obj.miniExpr.miniNode.op() == ir.oname && obj.class == ir.pfunc {
+				self.exportBody(obj, local)
+			}
+
+			// Gloss: an alias declared here re-exports the method bodies of
+			// the type it names, as Gloss's library aliases Go's types
+			// (type Mutex = sync.Mutex): its importers can then inline
+			// m.lock() without importing Go's sync themselves.
+			if obj.miniExpr.miniNode.op() == ir.otype && (!obj.alias() || glossUnit && local) {
+				if typ := obj.miniExpr.Type(); typ != nil && !typ.isInterface() {
+					for _, method := range typ.methods() {
+						self.exportBody(method.nname.(*ir.Name), local)
+					}
+				}
+			}
+		}
+
+		return w.idx
+	}
+
+	// exportBody exports the given function or method's body, if
+	// appropriate. local indicates whether it's a local function or
+	// method available on a locally declared type. (Due to cross-package
+	// type aliases, a method may be imported, but still available on a
+	// locally declared type.)
+	mut fn exportBody(obj *ir.Name, local bool) {
+		assert(obj.miniExpr.miniNode.op() == ir.oname && obj.class == ir.pfunc)
+
+		fn_ := obj.Func
+		if fn_.inl == nil {
+			return // not inlinable anyway
+		}
+
+		// As a simple heuristic, if the function was declared in this
+		// package or we inlined it somewhere in this package, then we'll
+		// (re)export the function body. This isn't perfect, but seems
+		// reasonable in practice. In particular, it has the nice property
+		// that in the worst case, adding a blank import ensures the
+		// function body is available for inlining.
+		//
+		// TODO(mdempsky): Reimplement the reachable method crawling logic
+		// from typecheck/crawler.go.
+		exportBody := local || fn_.inl.haveDcl
+		if !exportBody {
+			return
+		}
+
+		sym := obj.sym()
+		if _, ok := self.bodies[sym]; ok {
+			// Due to type aliases, we might visit methods multiple times.
+			base.assertfAt(obj.miniExpr.Type().recv() != nil, obj.miniExpr.miniNode.pos(), "expected method: %v", obj)
+			return
+		}
+
+		pri, ok := bodyReaderFor(fn_)
+		assert(ok)
+		self.bodies[sym] = self.relocIdx(pri.pr, pkgbits.sectionBody, pri.idx)
+	}
+
+	// relocCommon copies the specified element from pr into w,
+	// recursively relocating any referenced elements as well.
+	mut fn relocCommon(pr *PkgReader, w *pkgbits.Encoder, k pkgbits.SectionKind, idx Index) {
+		r := pr.pkgDecoder.newDecoderRaw(k, idx)
+		w.relocs = self.relocAll(pr, r.relocs)
+		io.copy(&w.data, &r.data)
+		w.flush()
+	}
+
+	mut fn pragmaFlag(w *pkgbits.Encoder, pragma ir.PragmaFlag) {
+		w.sync(pkgbits.syncPragma)
+		w.int(int(pragma))
+	}
+
+	mut fn relocFuncExt(w *pkgbits.Encoder, name *ir.Name) {
+		w.sync(pkgbits.syncFuncExt)
+
+		self.pragmaFlag(w, name.Func.pragma)
+		self.linkname(w, name)
+
+		if buildcfg.goarch == "wasm" {
+			if name.Func.wasmImport != nil {
+				w.string(name.Func.wasmImport.module)
+				w.string(name.Func.wasmImport.name)
+			} else {
+				w.string("")
+				w.string("")
+			}
+			if name.Func.wasmExport != nil {
+				w.string(name.Func.wasmExport.name)
+			} else {
+				w.string("")
+			}
+		}
+
+		// Relocated extension data.
+		w.bool(true)
+
+		// Record definition ABI so cross-ABI calls can be direct.
+		// This is important for the performance of calling some
+		// common functions implemented in assembly (e.g., bytealg).
+		w.uint64(u64(name.Func.abi))
+
+		// Escape analysis.
+		for _, f := range name.miniExpr.Type().recvParams() {
+			w.string(f.note)
+		}
+
+		if inl := name.Func.inl; w.bool(inl != nil) {
+			w.len(int(inl.cost))
+			w.bool(inl.canDelayResults)
+			if buildcfg.experiment.newInliner {
+				w.string(inl.properties)
+			}
+		}
+
+		w.sync(pkgbits.syncEOF)
+	}
+
+	mut fn relocTypeExt(w *pkgbits.Encoder, name *ir.Name) {
+		w.sync(pkgbits.syncTypeExt)
+
+		typ := name.miniExpr.Type()
+
+		self.pragmaFlag(w, name.pragma())
+
+		// For type T, export the index of type descriptor symbols of T and *T.
+		self.lsymIdx(w, "", reflectdata.typeLinksym(typ))
+		self.lsymIdx(w, "", reflectdata.typeLinksym(typ.ptrTo()))
+
+		if typ.kind() != types.tinter {
+			for _, method := range typ.methods() {
+				self.relocFuncExt(w, method.nname.(*ir.Name))
+			}
+		}
+	}
+
+	mut fn relocVarExt(w *pkgbits.Encoder, name *ir.Name) {
+		w.sync(pkgbits.syncVarExt)
+		self.linkname(w, name)
+	}
+
+	mut fn linkname(w *pkgbits.Encoder, name *ir.Name) {
+		w.sync(pkgbits.syncLinkname)
+
+		linkname := name.sym().linkname
+		if !self.lsymIdx(w, linkname, name.linksym()) {
+			w.string(linkname)
+			w.bool(name.linksym().attribute.isLinknameStd())
+		}
+	}
+
+	mut fn lsymIdx(w *pkgbits.Encoder, linkname string, lsym *obj.LSym) bool {
+		if lsym.pkgIdx > goobj.pkgIdxSelf || (lsym.pkgIdx == goobj.pkgIdxInvalid && !lsym.attribute.indexed()) || linkname != "" {
+			w.int64(-1)
+			return false
+		}
+
+		// For a defined symbol, export its index.
+		// For re-exporting an imported symbol, pass its index through.
+		w.int64(i64(lsym.symIdx))
+		return true
+	}
+}
+

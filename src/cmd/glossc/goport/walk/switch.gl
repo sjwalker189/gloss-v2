@@ -1,0 +1,1301 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package walk
+
+import (
+	"cmp"
+	"fmt"
+	"go/constant"
+	"go/token"
+	"math"
+	"math/bits"
+	"slices"
+	"sort"
+	"strings"
+
+	"cmd/glossc/goport/base"
+	"cmd/glossc/goport/ir"
+	"cmd/glossc/goport/objw"
+	"cmd/glossc/goport/reflectdata"
+	"cmd/glossc/goport/rttype"
+	"cmd/glossc/goport/ssagen"
+	"cmd/glossc/goport/staticdata"
+	"cmd/glossc/goport/typecheck"
+	"cmd/glossc/goport/types"
+	"cmd/glossc/goport/internal/obj"
+	"cmd/glossc/goport/internal/src"
+)
+
+// walkSwitch walks a switch statement.
+fn walkSwitch(sw *ir.SwitchStmt) {
+	// Guard against double walk, see #25776.
+	if sw.miniStmt.miniNode.walked() {
+		return // Was fatal, but eliminating every possible source of double-walking is hard
+	}
+	sw.miniStmt.miniNode.setWalked(true)
+
+	if sw.tag != nil && sw.tag.op() == ir.otypesw {
+		walkSwitchType(sw)
+	} else {
+		walkSwitchExpr(sw)
+	}
+}
+
+// walkSwitchExpr generates an AST implementing sw.  sw is an
+// expression switch.
+fn walkSwitchExpr(sw *ir.SwitchStmt) {
+	lno := ir.setPos(sw)
+
+	cond := sw.tag
+	sw.tag = nil
+
+	// convert switch {...} to switch true {...}
+	if cond == nil {
+		cond = ir.newBool(base.pos, true)
+		cond = typecheck.expr(cond)
+		cond = typecheck.defaultLit(cond, nil)
+	}
+
+	// Given "switch string(byteslice)",
+	// with all cases being side-effect free,
+	// use a zero-cost alias of the byte slice.
+	// Do this before calling walkExpr on cond,
+	// because walkExpr will lower the string
+	// conversion into a runtime call.
+	// See issue 24937 for more discussion.
+	if cond.op() == ir.obytes2STR && allCaseExprsAreSideEffectFree(sw) {
+		cond := cond.(*ir.ConvExpr)
+		cond.setOp(ir.obytes2STRTMP)
+	}
+
+	cond = walkExpr(cond, sw.miniStmt.ptrInit())
+	if cond.op() != ir.oliteral && cond.op() != ir.onil {
+		cond = copyExpr(cond, cond.Type(), &sw.compiled)
+	}
+
+	base.pos = lno
+
+	tryLookupTable(sw, cond)
+
+	s := ExprSwitch(
+		pos:      lno,
+		exprname: cond,
+	)
+
+	var defaultGoto ir.Node
+	var body ir.Nodes
+	for _, ncase := range sw.cases {
+		label := typecheck.autoLabel(".s")
+		jmp := ir.newBranchStmt(ncase.miniStmt.miniNode.pos(), ir.ogoto, label)
+
+		// Process case dispatch.
+		if len(ncase.list) == 0 {
+			if defaultGoto != nil {
+				base.fatalf("duplicate default case not detected during typechecking")
+			}
+			defaultGoto = jmp
+		}
+
+		for i, n1 := range ncase.list {
+			var rtype ir.Node
+			if i < len(ncase.rTypes) {
+				rtype = ncase.rTypes[i]
+			}
+			s.add(ncase.miniStmt.miniNode.pos(), n1, rtype, jmp)
+		}
+
+		// Process body.
+		body.append(ir.newLabelStmt(ncase.miniStmt.miniNode.pos(), label))
+		body.append(ncase.body...)
+		if fall, pos := endsInFallthrough(ncase.body); !fall {
+			br := ir.newBranchStmt(base.pos, ir.obreak, nil)
+			br.miniStmt.miniNode.setPos(pos)
+			body.append(br)
+		}
+	}
+	sw.cases = nil
+
+	if defaultGoto == nil {
+		br := ir.newBranchStmt(base.pos, ir.obreak, nil)
+		br.miniStmt.miniNode.setPos(br.miniStmt.miniNode.pos().withNotStmt())
+		defaultGoto = br
+	}
+
+	s.emit(&sw.compiled)
+	sw.compiled.append(defaultGoto)
+	sw.compiled.append(body.take()...)
+	walkStmtList(sw.compiled)
+}
+
+// An exprSwitch walks an expression switch.
+struct ExprSwitch {
+	pos      src.XPos
+	exprname ir.Node // value being switched on
+
+	done    ir.Nodes
+	clauses []ExprClause
+
+	pub mut fn add(pos src.XPos, expr, rtype, jmp ir.Node) {
+		c := ExprClause(pos: pos, lo: expr, hi: expr, rtype: rtype, jmp: jmp)
+		if types.isOrdered[self.exprname.Type().kind()] && expr.op() == ir.oliteral {
+			self.clauses = append(self.clauses, c)
+			return
+		}
+
+		self.flush()
+		self.clauses = append(self.clauses, c)
+		self.flush()
+	}
+
+	pub mut fn emit(out *ir.Nodes) {
+		self.flush()
+		out.append(self.done.take()...)
+	}
+
+	mut fn flush() {
+		cc := self.clauses
+		self.clauses = nil
+		if len(cc) == 0 {
+			return
+		}
+
+		// Caution: If len(cc) == 1, then cc[0] might not an OLITERAL.
+		// The code below is structured to implicitly handle this case
+		// (e.g., sort.Slice doesn't need to invoke the less function
+		// when there's only a single slice element).
+
+		if self.exprname.Type().isString() && len(cc) >= 2 {
+			// Sort strings by length and then by value. It is
+			// much cheaper to compare lengths than values, and
+			// all we need here is consistency. We respect this
+			// sorting below.
+			slices.sortFunc(cc, fn(a, b ExprClause) int {
+				si := ir.stringVal(a.lo)
+				sj := ir.stringVal(b.lo)
+				if len(si) != len(sj) {
+					return cmp.compare(len(si), len(sj))
+				}
+				return strings.compare(si, sj)
+			})
+
+			// runLen returns the string length associated with a
+			// particular run of exprClauses.
+			runLen := fn(run []ExprClause) i64 { return i64(len(ir.stringVal(run[0].lo))) }
+
+			// Collapse runs of consecutive strings with the same length.
+			var runs [][]ExprClause
+			start := 0
+			for i := 1; i < len(cc); i++ {
+				if runLen(cc[start:]) != runLen(cc[i:]) {
+					runs = append(runs, cc[start:i])
+					start = i
+				}
+			}
+			runs = append(runs, cc[start:])
+
+			// We have strings of more than one length. Generate an
+			// outer switch which switches on the length of the string
+			// and an inner switch in each case which resolves all the
+			// strings of the same length. The code looks something like this:
+
+			// goto outerLabel
+			// len5:
+			//   ... search among length 5 strings ...
+			//   goto endLabel
+			// len8:
+			//   ... search among length 8 strings ...
+			//   goto endLabel
+			// ... other lengths ...
+			// outerLabel:
+			// switch len(s) {
+			//   case 5: goto len5
+			//   case 8: goto len8
+			//   ... other lengths ...
+			// }
+			// endLabel:
+
+			outerLabel := typecheck.autoLabel(".s")
+			endLabel := typecheck.autoLabel(".s")
+
+			// Jump around all the individual switches for each length.
+			self.done.append(ir.newBranchStmt(self.pos, ir.ogoto, outerLabel))
+
+			var outer ExprSwitch
+			outer.exprname = ir.newUnaryExpr(self.pos, ir.olen, self.exprname)
+			outer.exprname.setType(types.types[types.tint])
+
+			for _, run := range runs {
+				// Target label to jump to when we match this length.
+				label := typecheck.autoLabel(".s")
+
+				// Search within this run of same-length strings.
+				pos := run[0].pos
+				self.done.append(ir.newLabelStmt(pos, label))
+				stringSearch(self.exprname, run, &self.done)
+				self.done.append(ir.newBranchStmt(pos, ir.ogoto, endLabel))
+
+				// Add length case to outer switch.
+				cas := ir.newInt(pos, runLen(run))
+				jmp := ir.newBranchStmt(pos, ir.ogoto, label)
+				outer.add(pos, cas, nil, jmp)
+			}
+			self.done.append(ir.newLabelStmt(self.pos, outerLabel))
+			outer.emit(&self.done)
+			self.done.append(ir.newLabelStmt(self.pos, endLabel))
+			return
+		}
+
+		sort.slice(cc, fn(i, j int) bool {
+			return constant.compare(cc[i].lo.val(), token.lss, cc[j].lo.val())
+		})
+
+		// Merge consecutive integer cases.
+		if self.exprname.Type().isInteger() {
+			consecutive := fn(last, next constant.Value) bool {
+				delta := constant.binaryOp(next, token.sub, last)
+				return constant.compare(delta, token.eql, constant.makeInt64(1))
+			}
+
+			merged := cc[:1]
+			for _, c := range cc[1:] {
+				last := &merged[len(merged)-1]
+				if last.jmp == c.jmp && consecutive(last.hi.val(), c.lo.val()) {
+					last.hi = c.lo
+				} else {
+					merged = append(merged, c)
+				}
+			}
+			cc = merged
+		}
+
+		self.search(cc, &self.done)
+	}
+
+	mut fn search(cc []ExprClause, out *ir.Nodes) {
+		if self.tryJumpTable(cc, out) {
+			return
+		}
+		binarySearch(len(cc), out,
+			fn(i int) ir.Node {
+				return ir.newBinaryExpr(base.pos, ir.ole, self.exprname, cc[i-1].hi)
+			},
+			fn(i int, nif *ir.IfStmt) {
+				c := &cc[i]
+				nif.cond = c.test(self.exprname)
+				nif.body = []ir.Node([c.jmp])
+			},
+		)
+	}
+
+	// Try to implement the clauses with a jump table. Returns true if successful.
+	mut fn tryJumpTable(cc []ExprClause, out *ir.Nodes) bool {
+		const minCases = 8   // have at least minCases cases in the switch
+		const minDensity = 4 // use at least 1 out of every minDensity entries
+
+		if base.flag.n != 0 || !ssagen.arch.linkArch.arch.canJumpTable || base.ctxt.retpoline {
+			return false
+		}
+		if len(cc) < minCases {
+			return false // not enough cases for it to be worth it
+		}
+		if cc[0].lo.val().kind() != constant.int {
+			return false // e.g. float
+		}
+		if self.exprname.Type().size() > i64(types.ptrSize) {
+			return false // 64-bit switches on 32-bit archs
+		}
+		min := cc[0].lo.val()
+		max := cc[len(cc)-1].hi.val()
+		width := constant.binaryOp(constant.binaryOp(max, token.sub, min), token.add, constant.makeInt64(1))
+		limit := constant.makeInt64(i64(len(cc)) * minDensity)
+		if constant.compare(width, token.gtr, limit) {
+			// We disable jump tables if we use less than a minimum fraction of the entries.
+			// i.e. for switch x {case 0: case 1000: case 2000:} we don't want to use a jump table.
+			return false
+		}
+		jt := ir.newJumpTableStmt(base.pos, self.exprname)
+		for _, c := range cc {
+			jmp := c.jmp.(*ir.BranchStmt)
+			if jmp.miniStmt.miniNode.op() != ir.ogoto || jmp.label == nil {
+				panic("bad switch case body")
+			}
+			for i := c.lo.val(); constant.compare(i, token.leq, c.hi.val()); i = constant.binaryOp(i, token.add, constant.makeInt64(1)) {
+				jt.cases = append(jt.cases, i)
+				jt.targets = append(jt.targets, jmp.label)
+			}
+		}
+		out.append(jt)
+		return true
+	}
+}
+
+struct ExprClause {
+	pos    src.XPos
+	lo, hi ir.Node
+	rtype  ir.Node // *runtime._type for OEQ node
+	jmp    ir.Node
+
+	mut fn test(exprname ir.Node) ir.Node {
+		// Integer range.
+		if self.hi != self.lo {
+			low := ir.newBinaryExpr(self.pos, ir.oge, exprname, self.lo)
+			high := ir.newBinaryExpr(self.pos, ir.ole, exprname, self.hi)
+			return ir.newLogicalExpr(self.pos, ir.oandand, low, high)
+		}
+
+		// Optimize "switch true { ...}" and "switch false { ... }".
+		if ir.isConst(exprname, constant.bool) && !self.lo.Type().isInterface() {
+			if ir.boolVal(exprname) {
+				return self.lo
+			} else {
+				return ir.newUnaryExpr(self.pos, ir.onot, self.lo)
+			}
+		}
+
+		n := ir.newBinaryExpr(self.pos, ir.oeq, exprname, self.lo)
+		n.rType = self.rtype
+		return n
+	}
+}
+
+// tryLookupTable attempts to replace constant-returning cases of an integer
+// switch with a static lookup table. Cases whose bodies are a single "return
+// <int constant>" are served from a read-only array, eliminating branching.
+// Remaining cases (non-constant bodies, default) are left in sw.Cases for
+// normal switch compilation.
+//
+// For example:
+//
+//	switch x {
+//	case 0: return 10
+//	case 1: return 20
+//	case 2, 3: return 30
+//	default: return -1
+//	}
+//
+// Becomes:
+//
+//	var table = [4]int{10, 20, 30, 30}
+//	if uint(x) < 4 { return table[x] }
+//	// remaining switch for default
+//
+// Partial optimization also works when some cases have non-constant bodies:
+//
+//	switch x {
+//	case 1: return 1
+//	case 2: return 4
+//	case 3: sideEffect(); return 9
+//	...
+//	default: return x * x
+//	}
+//
+// Becomes:
+//
+//	var table = [8]int{1, 4, 0, ...}
+//	var mask  = [8]uint8{1, 1, 0, ...}
+//	if uint(x-1) <= 7 && mask[x-1] != 0 { return table[x-1] }
+//	// remaining switch for case 3 + default
+fn tryLookupTable(sw *ir.SwitchStmt, cond ir.Node) {
+	const minCases = 4 // need enough cases to justify a table
+
+	if base.flag.n != 0 {
+		return // optimizations disabled
+	}
+	if !cond.Type().isInteger() {
+		return
+	}
+	if cond.Type().size() > i64(types.ptrSize) {
+		return // 64-bit switches on 32-bit archs
+	}
+
+	fn_ := ir.curFunc
+	if fn_ == nil || fn_.Type().numResults() != 1 {
+		return // only handle single return value
+	}
+	resultType := fn_.Type().results()[0].Type
+
+	// Classify each case as const-returning or not.
+	// TODO: support more complex bodies, like local variable assignments.
+	// For example:
+	//
+	//   var n int
+	//   switch x {
+	//   case 1: n = 1
+	//   case 2: n = 4
+	//   case 3: n = 9
+	//   case 4: n = 16
+	//   }
+	//   return n
+	//
+	// Could be optimized to:
+	//
+	//   var table = [4]int{1, 4, 9, 16}
+	//   var n int
+	//   if uint(x-1) < 4 { n = table[x-1] }
+	//   return n
+	constSet := make(map<i64, ir.Node>) // case value → return constant literal
+	constCaseSet := make(map<int, bool>)  // indices of const-returning non-default cases
+	excludeSet := make(map<i64, bool>)  // case values with non-const bodies
+	var defaultVal ir.Node              // non-nil if default returns a constant
+	minVal, maxVal := i64(math.maxInt64), i64(math.minInt64)
+	var excludeNextCase bool // true if the previous case ends in fallthrough
+
+	for i, ncase := range sw.cases {
+		// A case that is the target of a fallthrough must be excluded,
+		// since removing it would break the fallthrough chain.
+		isFallthroughTarget := excludeNextCase
+		excludeNextCase, _ = endsInFallthrough(ncase.body)
+
+		if len(ncase.list) == 0 {
+			// Default case: check if it returns a constant (for gap filling).
+			if isConstReturn(ncase) && !isFallthroughTarget {
+				defaultVal = ncase.body[0].(*ir.ReturnStmt).results[0]
+			}
+			continue
+		}
+
+		vals, ok := constIntCaseVals(ncase)
+		if !ok {
+			// Case has a non-constant case expression (e.g. a variable).
+			// Bail out: we can't determine overlap with the table range.
+			// For example:
+			//   case 1: return 1  // const → would go to table
+			//   case c: return 9  // c is a variable, not a constant
+			//   case 3: return 3  // const → would go to table
+			// At runtime, if c==3 then Go evaluates case c before case 3,
+			// returning 9. But if we put cases 1 and 3 in a table, n==3
+			// would return 3 from the table, skipping the case c check.
+			return
+		}
+
+		if !isConstReturn(ncase) || isFallthroughTarget || excludeNextCase {
+			// Non-const body, fallthrough source, or fallthrough target:
+			// exclude these values from the table so the mask redirects
+			// them to the normal switch, preserving Go's top-to-bottom
+			// case evaluation order.
+			for _, v := range vals {
+				excludeSet[v] = true
+			}
+			continue // will be handled by normal switch
+		}
+
+		retVal := ncase.body[0].(*ir.ReturnStmt).results[0]
+		for _, v := range vals {
+			constSet[v] = retVal
+			minVal = min(minVal, v)
+			maxVal = max(maxVal, v)
+		}
+		constCaseSet[i] = true
+	}
+
+	if len(constSet) < minCases {
+		return
+	}
+
+	tableSize := maxVal - minVal + 1
+	if tableSize <= 0 || !isSwitchDense(i64(len(constSet)), tableSize) {
+		return // too sparse
+	}
+
+	// Build static lookup table and determine which slots are valid.
+	// Also build the bitmask inline if the table is small enough.
+	tabType := types.newArray(resultType, tableSize)
+	tabName := readonlystaticname(tabType)
+	elemSize := int(resultType.size())
+	maxBitmaskSize := i64(types.ptrSize * 8) // 32 or 64
+
+	var needMask bool
+	var bitmask u64
+	validSlots := make([]bool, tableSize)
+	// Pre-size the symbol to cover the full table.
+	tabName.linksym().writeInt(base.ctxt, tableSize*i64(elemSize)-1, 1, 0)
+	for i := range tableSize {
+		caseVal := minVal + i
+		if excludeSet[caseVal] {
+			// Non-const case in range: must fall through to normal switch.
+			needMask = true
+		} else {
+			val := constSet[caseVal]
+			if val == nil {
+				if defaultVal == nil {
+					// Gap with no const default: must fall through to normal switch.
+					needMask = true
+					continue
+				}
+				val = defaultVal // gap filled with default constant value
+			}
+			staticdata.initConst(tabName, i*i64(elemSize), val, elemSize)
+			validSlots[i] = true
+			bitmask |= 1 << uint(i)
+		}
+	}
+
+	// Build mask if some slots must fall through to normal switch.
+	// When the table fits in a register-width bitmask (≤32 entries on 32-bit,
+	// ≤64 on 64-bit), use the bitmask computed above. For larger tables,
+	// fall back to a byte array.
+	var maskName *ir.Name
+	useBitmask := needMask && tableSize <= maxBitmaskSize
+	if needMask && !useBitmask {
+		maskType := types.newArray(types.types[types.tuint8], tableSize)
+		maskName = readonlystaticname(maskType)
+		maskSym := maskName.linksym()
+		for i := range tableSize {
+			var v u8
+			if validSlots[i] {
+				v = 1
+			}
+			maskSym.writeInt(base.ctxt, i, 1, i64(v))
+		}
+	}
+
+	// Generate code:
+	//   idx := uint(int(cond) - minVal)
+	//   if idx <= uint(maxVal-minVal) [&& bitmask>>idx&1 != 0] { return table[idx] }
+	pos := sw.miniStmt.miniNode.pos()
+
+	// Widen cond to int to avoid overflow in small integer types.
+	intType := types.types[types.tint]
+	wideCond := typecheck.conv(cond, intType)
+
+	// Compute idx = int(cond) - minVal.
+	var idx ir.Node
+	if minVal != 0 {
+		minLit := ir.newBasicLit(pos, intType, constant.makeInt64(minVal))
+		idx = typecheck.expr(ir.newBinaryExpr(pos, ir.osub, wideCond, minLit))
+	} else {
+		idx = wideCond
+	}
+
+	// Convert to uint for the one-sided bounds check and store in a temp
+	// so the index can be shared across the bounds check, table, and mask.
+	uintType := types.types[types.tuint]
+	uidx := typecheck.conv(idx, uintType)
+	uidx = copyExpr(uidx, uintType, &sw.compiled)
+
+	// Bounds check: uint(idx) <= uint(maxVal - minVal).
+	rangeLit := ir.newBasicLit(pos, uintType, constant.makeUint64(u64(maxVal-minVal)))
+	boundsCheck := typecheck.expr(ir.newBinaryExpr(pos, ir.ole, uidx, rangeLit))
+	boundsCheck = typecheck.defaultLit(boundsCheck, nil)
+
+	// Table lookup: table[idx] with bounds elided (already checked).
+	lookup := ir.newIndexExpr(pos, tabName, uidx)
+	lookup.miniExpr.setBounded(true)
+	lookup = typecheck.expr(lookup).(*ir.IndexExpr)
+
+	retStmt := ir.newReturnStmt(pos, []ir.Node([lookup]))
+
+	var ifBody []ir.Node
+	if needMask {
+		var maskCheck ir.Node
+		if useBitmask {
+			// Bitmask check: (bitmask >> idx) & 1 != 0.
+			// Use uintptr so the operation is register-width on all architectures.
+			bitmaskType := types.types[types.tuintptr]
+			bitmaskLit := ir.newBasicLit(pos, bitmaskType, constant.makeUint64(bitmask))
+			shifted := typecheck.expr(ir.newBinaryExpr(pos, ir.orsh, bitmaskLit, uidx))
+			one := ir.newBasicLit(pos, bitmaskType, constant.makeUint64(1))
+			masked := typecheck.expr(ir.newBinaryExpr(pos, ir.oand, shifted, one))
+			zero := ir.newBasicLit(pos, bitmaskType, constant.makeUint64(0))
+			maskCheck = typecheck.expr(ir.newBinaryExpr(pos, ir.one, masked, zero))
+		} else {
+			// Mask array check: mask[idx] != 0.
+			maskLookup := ir.newIndexExpr(pos, maskName, uidx)
+			maskLookup.miniExpr.setBounded(true)
+			maskLookup = typecheck.expr(maskLookup).(*ir.IndexExpr)
+			zero := ir.newBasicLit(pos, types.types[types.tuint8], constant.makeInt64(0))
+			maskCheck = typecheck.expr(ir.newBinaryExpr(pos, ir.one, maskLookup, zero))
+		}
+		maskCheck = typecheck.defaultLit(maskCheck, nil)
+
+		innerIf := ir.newIfStmt(pos, maskCheck, []ir.Node([retStmt]), nil)
+		ifBody = []ir.Node([innerIf])
+	} else {
+		ifBody = []ir.Node([retStmt])
+	}
+
+	outerIf := ir.newIfStmt(pos, boundsCheck, ifBody, nil)
+	sw.compiled.append(outerIf)
+
+	// Remove handled const cases from sw.Cases.
+	// Keep default and non-const cases for normal switch processing.
+	newCases := make([]*ir.CaseClause, 0, len(sw.cases)-len(constCaseSet))
+	for i, ncase := range sw.cases {
+		if !constCaseSet[i] {
+			newCases = append(newCases, ncase)
+		}
+	}
+	sw.cases = newCases
+}
+
+// isSwitchDense reports whether a lookup table with tableSize entries
+// for numCases cases is dense enough to be worth building.
+// It requires at least 40% of table slots to be used, matching the
+// density threshold used by LLVM's SimplifyCFG.
+fn isSwitchDense(numCases, tableSize i64) bool {
+	const minDensity = 40
+	if tableSize >= math.maxInt64/100 {
+		return false // avoid multiplication overflow below
+	}
+	return numCases*100 >= tableSize*minDensity
+}
+
+// isConstReturn reports whether ncase has a body that is a single
+// return statement returning one constant.
+fn isConstReturn(ncase *ir.CaseClause) bool {
+	if len(ncase.body) != 1 {
+		return false
+	}
+	ret, ok := ncase.body[0].(*ir.ReturnStmt)
+	if !ok || len(ret.results) != 1 {
+		return false
+	}
+	return ret.results[0].op() == ir.oliteral
+}
+
+// constIntCaseVals returns the int64 values of all case expressions in
+// ncase, if they are all integer constants. Returns ok=false if any
+// case expression is not a constant integer.
+fn constIntCaseVals(ncase *ir.CaseClause) (vals []i64, ok bool) {
+	for _, n1 := range ncase.list {
+		if n1.op() != ir.oliteral || n1.val().kind() != constant.int {
+			return nil, false
+		}
+		v, fit := constant.int64Val(n1.val())
+		if !fit {
+			return nil, false
+		}
+		vals = append(vals, v)
+	}
+	return vals, true
+}
+
+fn allCaseExprsAreSideEffectFree(sw *ir.SwitchStmt) bool {
+	// In theory, we could be more aggressive, allowing any
+	// side-effect-free expressions in cases, but it's a bit
+	// tricky because some of that information is unavailable due
+	// to the introduction of temporaries during order.
+	// Restricting to constants is simple and probably powerful
+	// enough.
+
+	for _, ncase := range sw.cases {
+		for _, v := range ncase.list {
+			if v.op() != ir.oliteral {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// endsInFallthrough reports whether stmts ends with a "fallthrough" statement.
+fn endsInFallthrough(stmts []ir.Node) (bool, src.XPos) {
+	if len(stmts) == 0 {
+		return false, src.noXPos
+	}
+	i := len(stmts) - 1
+	return stmts[i].op() == ir.ofall, stmts[i].pos()
+}
+
+// walkSwitchType generates an AST that implements sw, where sw is a
+// type switch.
+fn walkSwitchType(sw *ir.SwitchStmt) {
+	var s TypeSwitch
+	origSrc := sw.tag.(*ir.TypeSwitchGuard).x
+	s.srcName = origSrc
+	s.srcName = walkExpr(s.srcName, sw.miniStmt.ptrInit())
+	s.srcName = copyExpr(s.srcName, s.srcName.Type(), &sw.compiled)
+	s.okName = typecheck.tempAt(base.pos, ir.curFunc, types.types[types.tbool])
+	s.itabName = typecheck.tempAt(base.pos, ir.curFunc, types.types[types.tuint8].ptrTo())
+
+	// Get interface descriptor word.
+	// For empty interfaces this will be the type.
+	// For non-empty interfaces this will be the itab.
+	srcItab := ir.newUnaryExpr(base.pos, ir.oitab, s.srcName)
+	srcData := ir.newUnaryExpr(base.pos, ir.oidata, s.srcName)
+	srcData.miniExpr.setType(types.types[types.tuint8].ptrTo())
+	srcData.miniExpr.miniNode.setTypecheck(1)
+
+	// For empty interfaces, do:
+	//     if e._type == nil {
+	//         do nil case if it exists, otherwise default
+	//     }
+	//     h := e._type.hash
+	// Use a similar strategy for non-empty interfaces.
+	ifNil := ir.newIfStmt(base.pos, nil, nil, nil)
+	ifNil.cond = ir.newBinaryExpr(base.pos, ir.oeq, srcItab, typecheck.nodNil())
+	base.pos = base.pos.withNotStmt() // disable statement marks after the first check.
+	ifNil.cond = typecheck.expr(ifNil.cond)
+	ifNil.cond = typecheck.defaultLit(ifNil.cond, nil)
+	// ifNil.Nbody assigned later.
+	sw.compiled.append(ifNil)
+
+	// Load hash from type or itab.
+	dotHash := typeHashFieldOf(base.pos, srcItab)
+	s.hashName = copyExpr(dotHash, dotHash.miniExpr.Type(), &sw.compiled)
+
+	// Make a label for each case body.
+	labels := make([]*types.Sym, len(sw.cases))
+	for i := range sw.cases {
+		labels[i] = typecheck.autoLabel(".s")
+	}
+
+	// "jump" to execute if no case matches.
+	br := ir.newBranchStmt(base.pos, ir.obreak, nil)
+
+	// Assemble a list of all the types we're looking for.
+	// This pass flattens the case lists, as well as handles
+	// some unusual cases, like default and nil cases.
+	struct OneCase {
+		pos src.XPos
+		jmp ir.Node // jump to body of selected case
+
+		// The case we're matching. Normally the type we're looking for
+		// is typ.Type(), but when typ is ODYNAMICTYPE the actual type
+		// we're looking for is not a compile-time constant (typ.Type()
+		// will be its shape).
+		typ ir.Node
+
+		// For a single runtime known type with a case var, create a
+		// temporary variable to hold the value returned by the dynamic
+		// type assert expr, so that we do not need one more dynamic
+		// type assert expr later.
+		val ir.Node
+		idx int // index of the single runtime known type in sw.Cases
+	}
+	var cases []OneCase
+	var defaultGoto, nilGoto ir.Node
+	for i, ncase := range sw.cases {
+		jmp := ir.newBranchStmt(ncase.miniStmt.miniNode.pos(), ir.ogoto, labels[i])
+		if len(ncase.list) == 0 { // default:
+			if defaultGoto != nil {
+				base.fatalf("duplicate default case not detected during typechecking")
+			}
+			defaultGoto = jmp
+		}
+		for _, n1 := range ncase.list {
+			if ir.isNil(n1) { // case nil:
+				if nilGoto != nil {
+					base.fatalf("duplicate nil case not detected during typechecking")
+				}
+				nilGoto = jmp
+				continue
+			}
+			idx := -1
+			var val ir.Node
+			// for a single runtime known type with a case var, create the tmpVar
+			if len(ncase.list) == 1 && ncase.list[0].op() == ir.odynamictype && ncase.Var != nil {
+				val = typecheck.tempAt(ncase.miniStmt.miniNode.pos(), ir.curFunc, ncase.Var.miniExpr.Type())
+				idx = i
+			}
+			cases = append(cases, OneCase(
+				pos: ncase.miniStmt.miniNode.pos(),
+				typ: n1,
+				jmp: jmp,
+				val: val,
+				idx: idx,
+			))
+		}
+	}
+	if defaultGoto == nil {
+		defaultGoto = br
+	}
+	if nilGoto == nil {
+		nilGoto = defaultGoto
+	}
+	ifNil.body = []ir.Node([nilGoto])
+
+	// Now go through the list of cases, processing groups as we find them.
+	var concreteCases []OneCase
+	var interfaceCases []OneCase
+	flush := fn() {
+		// Process all the concrete types first. Because we handle shadowing
+		// below, it is correct to do all the concrete types before all of
+		// the interface types.
+		// The concrete cases can all be handled without a runtime call.
+		if len(concreteCases) > 0 {
+			var clauses []TypeClause
+			for _, c := range concreteCases {
+				as := ir.newAssignListStmt(c.pos, ir.oas2,
+					[]ir.Node([ir.blankNode, s.okName]),                               // _, ok =
+					[]ir.Node([ir.newTypeAssertExpr(c.pos, s.srcName, c.typ.Type())])) // iface.(type)
+				nif := ir.newIfStmt(c.pos, s.okName, []ir.Node([c.jmp]), nil)
+				clauses = append(clauses, TypeClause(
+					hash: types.typeHash(c.typ.Type()),
+					body: []ir.Node([typecheck.stmt(as), typecheck.stmt(nif)]),
+				))
+			}
+			s.flush(clauses, &sw.compiled)
+			concreteCases = concreteCases[:0]
+		}
+
+		// The "any" case, if it exists, must be the last interface case, because
+		// it would shadow all subsequent cases. Strip it off here so the runtime
+		// call only needs to handle non-empty interfaces.
+		var anyGoto ir.Node
+		if len(interfaceCases) > 0 && interfaceCases[len(interfaceCases)-1].typ.Type().isEmptyInterface() {
+			anyGoto = interfaceCases[len(interfaceCases)-1].jmp
+			interfaceCases = interfaceCases[:len(interfaceCases)-1]
+		}
+
+		// Next, process all the interface types with a single call to the runtime.
+		if len(interfaceCases) > 0 {
+
+			// Build an internal/abi.InterfaceSwitch descriptor to pass to the runtime.
+			lsym := types.localPkg.lookup(fmt.sprintf(".interfaceSwitch.%d", interfaceSwitchGen)).linksymABI(obj.abi0)
+			interfaceSwitchGen++
+			c := rttype.newCursor(lsym, 0, rttype.interfaceSwitch)
+			c.field("Cache").writePtr(typecheck.lookupRuntimeVar("emptyInterfaceSwitchCache"))
+			c.field("NCases").writeInt(i64(len(interfaceCases)))
+			array, sizeDelta := c.field("Cases").modifyArray(len(interfaceCases))
+			for i, c := range interfaceCases {
+				array.elem(i).writePtr(reflectdata.typeLinksym(c.typ.Type()))
+			}
+			objw.global(lsym, i32(rttype.interfaceSwitch.size()+sizeDelta), obj.local)
+			// The GC only needs to see the first pointer in the structure (all the others
+			// are to static locations). So the InterfaceSwitch type itself is fine, even
+			// though it might not cover the whole array we wrote above.
+			lsym.gotype = reflectdata.typeLinksym(rttype.interfaceSwitch)
+
+			// Call runtime to do switch
+			// case, itab = runtime.interfaceSwitch(&descriptor, typeof(arg))
+			var typeArg ir.Node
+			if s.srcName.Type().isEmptyInterface() {
+				typeArg = ir.newConvExpr(base.pos, ir.oconvnop, types.types[types.tuint8].ptrTo(), srcItab)
+			} else {
+				typeArg = itabType(srcItab)
+			}
+			caseVar := typecheck.tempAt(base.pos, ir.curFunc, types.types[types.tint])
+			isw := ir.newInterfaceSwitchStmt(base.pos, caseVar, s.itabName, typeArg, dotHash, lsym)
+			sw.compiled.append(isw)
+
+			// Switch on the result of the call (or cache lookup).
+			var newCases []*ir.CaseClause
+			for i, c := range interfaceCases {
+				newCases = append(newCases, &ir.CaseClause(
+					list: []ir.Node([ir.newInt(base.pos, i64(i))]),
+					body: []ir.Node([c.jmp]),
+				))
+			}
+			// TODO: add len(newCases) case, mark switch as bounded
+			sw2 := ir.newSwitchStmt(base.pos, caseVar, newCases)
+			sw.compiled.append(typecheck.stmt(sw2))
+			interfaceCases = interfaceCases[:0]
+		}
+
+		if anyGoto != nil {
+			// We've already handled the nil case, so everything
+			// that reaches here matches the "any" case.
+			sw.compiled.append(anyGoto)
+		}
+	}
+caseLoop:
+	for _, c := range cases {
+		if c.typ.op() == ir.odynamictype {
+			flush() // process all previous cases
+			dt := c.typ.(*ir.DynamicType)
+			dot := ir.newDynamicTypeAssertExpr(c.pos, ir.odynamicdottype, s.srcName, dt.rType)
+			dot.iTab = dt.iTab
+			dot.miniExpr.setType(c.typ.Type())
+			dot.miniExpr.miniNode.setTypecheck(1)
+
+			as := ir.newAssignListStmt(c.pos, ir.oas2, nil, nil)
+			as.lhs = []ir.Node([ir.blankNode, s.okName]) // _, ok =
+			if c.val != nil {
+				as.lhs[0] = c.val // tmpVar, ok =
+			}
+			as.rhs = []ir.Node([dot])
+			typecheck.stmt(as)
+
+			nif := ir.newIfStmt(c.pos, s.okName, []ir.Node([c.jmp]), nil)
+			sw.compiled.append(as, nif)
+			continue
+		}
+
+		// Check for shadowing (a case that will never fire because
+		// a previous case would have always fired first). This check
+		// allows us to reorder concrete and interface cases.
+		// (TODO: these should be vet failures, maybe?)
+		for _, ic := range interfaceCases {
+			// An interface type case will shadow all
+			// subsequent types that implement that interface.
+			if typecheck.implements(c.typ.Type(), ic.typ.Type()) {
+				continue caseLoop
+			}
+			// Note that we don't need to worry about:
+			// 1. Two concrete types shadowing each other. That's
+			//    disallowed by the spec.
+			// 2. A concrete type shadowing an interface type.
+			//    That can never happen, as interface types can
+			//    be satisfied by an infinite set of concrete types.
+			// The correctness of this step also depends on handling
+			// the dynamic type cases separately, as we do above.
+		}
+
+		if shapeTypeAssertImpossible(origSrc, c.typ.Type()) {
+			continue
+		}
+
+		if c.typ.Type().isInterface() {
+			interfaceCases = append(interfaceCases, c)
+		} else {
+			concreteCases = append(concreteCases, c)
+		}
+	}
+	flush()
+
+	sw.compiled.append(defaultGoto) // if none of the cases matched
+
+	// Now generate all the case bodies
+	for i, ncase := range sw.cases {
+		sw.compiled.append(ir.newLabelStmt(ncase.miniStmt.miniNode.pos(), labels[i]))
+		if caseVar := ncase.Var; caseVar != nil {
+			val := s.srcName
+			if len(ncase.list) == 1 {
+				// single type. We have to downcast the input value to the target type.
+				if ncase.list[0].op() == ir.otype { // single compile-time known type
+					t := ncase.list[0].Type()
+					if t.isInterface() {
+						// This case is an interface. Build case value from input interface.
+						// The data word will always be the same, but the itab/type changes.
+						if t.isEmptyInterface() {
+							var typ ir.Node
+							if s.srcName.Type().isEmptyInterface() {
+								// E->E, nothing to do, type is already correct.
+								typ = srcItab
+							} else {
+								// I->E, load type out of itab
+								typ = itabType(srcItab)
+								typ.setPos(ncase.miniStmt.miniNode.pos())
+							}
+							val = ir.newBinaryExpr(ncase.miniStmt.miniNode.pos(), ir.omakeface, typ, srcData)
+						} else {
+							// The itab we need was returned by a runtime.interfaceSwitch call.
+							val = ir.newBinaryExpr(ncase.miniStmt.miniNode.pos(), ir.omakeface, s.itabName, srcData)
+						}
+					} else {
+						// This case is a concrete type, just read its value out of the interface.
+						val = ifaceData(ncase.miniStmt.miniNode.pos(), s.srcName, t)
+					}
+				} else if ncase.list[0].op() == ir.odynamictype { // single runtime known type
+					var found bool
+					for _, c := range cases {
+						if c.idx == i {
+							val = c.val
+							found = val != nil
+							break
+						}
+					}
+					// the tmpVar must always be found
+					if !found {
+						base.fatalf("an error occurred when processing type switch case %v", ncase.list[0])
+					}
+				} else if ir.isNil(ncase.list[0]) {
+				} else {
+					base.fatalf("unhandled type switch case %v", ncase.list[0])
+				}
+				val.setType(caseVar.miniExpr.Type())
+				val.setTypecheck(1)
+			}
+			l := []ir.Node([
+				ir.newDecl(ncase.miniStmt.miniNode.pos(), ir.odcl, caseVar),
+				ir.newAssignStmt(ncase.miniStmt.miniNode.pos(), caseVar, val),
+			])
+			typecheck.stmts(l)
+			sw.compiled.append(l...)
+		}
+		sw.compiled.append(ncase.body...)
+		sw.compiled.append(br)
+	}
+
+	walkStmtList(sw.compiled)
+	sw.tag = nil
+	sw.cases = nil
+}
+
+var interfaceSwitchGen int
+
+// typeHashFieldOf returns an expression to select the type hash field
+// from an interface's descriptor word (whether a *runtime._type or
+// *runtime.itab pointer).
+fn typeHashFieldOf(pos src.XPos, itab *ir.UnaryExpr) *ir.SelectorExpr {
+	if itab.miniExpr.miniNode.op() != ir.oitab {
+		base.fatalf("expected OITAB, got %v", itab.miniExpr.miniNode.op())
+	}
+	var hashField *types.Field
+	if itab.x.Type().isEmptyInterface() {
+		// runtime._type's hash field
+		if rtypeHashField == nil {
+			rtypeHashField = runtimeField("hash", rttype.Type.offsetOf("Hash"), types.types[types.tuint32])
+		}
+		hashField = rtypeHashField
+	} else {
+		// runtime.itab's hash field
+		if itabHashField == nil {
+			itabHashField = runtimeField("hash", rttype.iTab.offsetOf("Hash"), types.types[types.tuint32])
+		}
+		hashField = itabHashField
+	}
+	return boundedDotPtr(pos, itab, hashField)
+}
+
+var rtypeHashField, itabHashField *types.Field
+
+// A typeSwitch walks a type switch.
+struct TypeSwitch {
+	// Temporary variables (i.e., ONAMEs) used by type switch dispatch logic:
+	srcName  ir.Node // value being type-switched on
+	hashName ir.Node // type hash of the value being type-switched on
+	okName   ir.Node // boolean used for comma-ok type assertions
+	itabName ir.Node // itab value to use for first word of non-empty interface
+
+	mut fn flush(cc []TypeClause, compiled *ir.Nodes) {
+		cc_ := cc
+		if len(cc_) == 0 {
+			return
+		}
+
+		slices.sortFunc(cc_, fn(a, b TypeClause) int { return cmp.compare(a.hash, b.hash) })
+
+		// Combine adjacent cases with the same hash.
+		merged := cc_[:1]
+		for _, c := range cc_[1:] {
+			last := &merged[len(merged)-1]
+			if last.hash == c.hash {
+				last.body.append(c.body.take()...)
+			} else {
+				merged = append(merged, c)
+			}
+		}
+		cc_ = merged
+
+		if self.tryJumpTable(cc_, compiled) {
+			return
+		}
+		binarySearch(len(cc_), compiled,
+			fn(i int) ir.Node {
+				return ir.newBinaryExpr(base.pos, ir.ole, self.hashName, ir.newInt(base.pos, i64(cc_[i-1].hash)))
+			},
+			fn(i int, nif *ir.IfStmt) {
+				// TODO(mdempsky): Omit hash equality check if
+				// there's only one type.
+				c := cc_[i]
+				nif.cond = ir.newBinaryExpr(base.pos, ir.oeq, self.hashName, ir.newInt(base.pos, i64(c.hash)))
+				nif.body.append(c.body.take()...)
+			},
+		)
+	}
+
+	// Try to implement the clauses with a jump table. Returns true if successful.
+	mut fn tryJumpTable(cc []TypeClause, out *ir.Nodes) bool {
+		const minCases = 5 // have at least minCases cases in the switch
+		if base.flag.n != 0 || !ssagen.arch.linkArch.arch.canJumpTable || base.ctxt.retpoline {
+			return false
+		}
+		if len(cc) < minCases {
+			return false // not enough cases for it to be worth it
+		}
+		hashes := make([]u32, len(cc))
+		// b = # of bits to use. Start with the minimum number of
+		// bits possible, but try a few larger sizes if needed.
+		b0 := bits.len(uint(len(cc) - 1))
+		for b := b0; b < b0+3; b++ {
+		pickI:
+			for i := 0; i <= 32-b; i++ { // starting bit position
+				// Compute the hash we'd get from all the cases,
+				// selecting b bits starting at bit i.
+				hashes = hashes[:0]
+				for _, c := range cc {
+					h := c.hash >> i & (1<<b - 1)
+					hashes = append(hashes, h)
+				}
+				// Order by increasing hash.
+				slices.sort(hashes)
+				for j := 1; j < len(hashes); j++ {
+					if hashes[j] == hashes[j-1] {
+						// There is a duplicate hash; try a different b/i pair.
+						continue pickI
+					}
+				}
+
+				// All hashes are distinct. Use these values of b and i.
+				h := self.hashName
+				if i != 0 {
+					h = ir.newBinaryExpr(base.pos, ir.orsh, h, ir.newInt(base.pos, i64(i)))
+				}
+				h = ir.newBinaryExpr(base.pos, ir.oand, h, ir.newInt(base.pos, i64(1<<b-1)))
+				h = typecheck.expr(h)
+
+				// Build jump table.
+				jt := ir.newJumpTableStmt(base.pos, h)
+				jt.cases = make([]constant.Value, 1<<b)
+				jt.targets = make([]*types.Sym, 1<<b)
+				out.append(jt)
+
+				// Start with all hashes going to the didn't-match target.
+				noMatch := typecheck.autoLabel(".s")
+				for j := 0; j < 1<<b; j++ {
+					jt.cases[j] = constant.makeInt64(i64(j))
+					jt.targets[j] = noMatch
+				}
+				// This statement is not reachable, but it will make it obvious that we don't
+				// fall through to the first case.
+				out.append(ir.newBranchStmt(base.pos, ir.ogoto, noMatch))
+
+				// Emit each of the actual cases.
+				for _, c := range cc {
+					h := c.hash >> i & (1<<b - 1)
+					label := typecheck.autoLabel(".s")
+					jt.targets[h] = label
+					out.append(ir.newLabelStmt(base.pos, label))
+					out.append(c.body...)
+					// We reach here if the hash matches but the type equality test fails.
+					out.append(ir.newBranchStmt(base.pos, ir.ogoto, noMatch))
+				}
+				// Emit point to go to if type doesn't match any case.
+				out.append(ir.newLabelStmt(base.pos, noMatch))
+				return true
+			}
+		}
+		// Couldn't find a perfect hash. Fall back to binary search.
+		return false
+	}
+}
+
+struct TypeClause {
+	hash u32
+	body ir.Nodes
+}
+
+// binarySearch constructs a binary search tree for handling n cases,
+// and appends it to out. It's used for efficiently implementing
+// switch statements.
+//
+// less(i) should return a boolean expression. If it evaluates true,
+// then cases before i will be tested; otherwise, cases i and later.
+//
+// leaf(i, nif) should setup nif (an OIF node) to test case i. In
+// particular, it should set nif.Cond and nif.Body.
+fn binarySearch(n int, out *ir.Nodes, less fn(i int) ir.Node, leaf fn(i int, nif *ir.IfStmt)) {
+	const binarySearchMin = 4 // minimum number of cases for binary search
+
+	var do fn(lo, hi int, out *ir.Nodes)
+	do = fn(lo, hi int, out *ir.Nodes) {
+	out_ := out
+		n := hi - lo
+		if n < binarySearchMin {
+			for i := lo; i < hi; i++ {
+				nif := ir.newIfStmt(base.pos, nil, nil, nil)
+				leaf(i, nif)
+				base.pos = base.pos.withNotStmt()
+				nif.cond = typecheck.expr(nif.cond)
+				nif.cond = typecheck.defaultLit(nif.cond, nil)
+				out_.append(nif)
+				out_ = &nif.Else
+			}
+			return
+		}
+
+		half := lo + n/2
+		nif := ir.newIfStmt(base.pos, nil, nil, nil)
+		nif.cond = less(half)
+		base.pos = base.pos.withNotStmt()
+		nif.cond = typecheck.expr(nif.cond)
+		nif.cond = typecheck.defaultLit(nif.cond, nil)
+		do(lo, half, &nif.body)
+		do(half, hi, &nif.Else)
+		out_.append(nif)
+	}
+
+	do(0, n, out)
+}
+
+fn stringSearch(expr ir.Node, cc []ExprClause, out *ir.Nodes) {
+	out_ := out
+	if len(cc) < 4 {
+		// Short list, just do brute force equality checks.
+		for _, c := range cc {
+			nif := ir.newIfStmt(base.pos.withNotStmt(), typecheck.defaultLit(typecheck.expr(c.test(expr)), nil), []ir.Node([c.jmp]), nil)
+			out_.append(nif)
+			out_ = &nif.Else
+		}
+		return
+	}
+
+	// The strategy here is to find a simple test to divide the set of possible strings
+	// that might match expr approximately in half.
+	// The test we're going to use is to do an ordered comparison of a single byte
+	// of expr to a constant. We will pick the index of that byte and the value we're
+	// comparing against to make the split as even as possible.
+	//   if expr[3] <= 'd' { ... search strings with expr[3] at 'd' or lower  ... }
+	//   else              { ... search strings with expr[3] at 'e' or higher ... }
+	//
+	// To add complication, we will do the ordered comparison in the signed domain.
+	// The reason for this is to prevent CSE from merging the load used for the
+	// ordered comparison with the load used for the later equality check.
+	//   if expr[3] <= 'd' { ... if expr[0] == 'f' && expr[1] == 'o' && expr[2] == 'o' && expr[3] == 'd' { ... } }
+	// If we did both expr[3] loads in the unsigned domain, they would be CSEd, and that
+	// would in turn defeat the combining of expr[0]...expr[3] into a single 4-byte load.
+	// See issue 48222.
+	// By using signed loads for the ordered comparison and unsigned loads for the
+	// equality comparison, they don't get CSEd and the equality comparisons will be
+	// done using wider loads.
+
+	n := len(ir.stringVal(cc[0].lo)) // Length of the constant strings.
+	bestScore := i64(0)            // measure of how good the split is.
+	bestIdx := 0                     // split using expr[bestIdx]
+	bestByte := i8(0)              // compare expr[bestIdx] against bestByte
+	for idx := 0; idx < n; idx++ {
+		for b := i8(-128); b < 127; b++ {
+			le := 0
+			for _, c := range cc {
+				s := ir.stringVal(c.lo)
+				if i8(s[idx]) <= b {
+					le++
+				}
+			}
+			score := i64(le) * i64(len(cc)-le)
+			if score > bestScore {
+				bestScore = score
+				bestIdx = idx
+				bestByte = b
+			}
+		}
+	}
+
+	// The split must be at least 1:n-1 because we have at least 2 distinct strings; they
+	// have to be different somewhere.
+	// TODO: what if the best split is still pretty bad?
+	if bestScore == 0 {
+		base.fatalf("unable to split string set")
+	}
+
+	// Convert expr to a []int8
+	slice := ir.newConvExpr(base.pos, ir.ostr2BYTESTMP, types.newSlice(types.types[types.tint8]), expr)
+	slice.miniExpr.miniNode.setTypecheck(1) // legacy typechecker doesn't handle this op
+	slice.miniExpr.markNonNil()
+	// Load the byte we're splitting on.
+	load := ir.newIndexExpr(base.pos, slice, ir.newInt(base.pos, i64(bestIdx)))
+	// Compare with the value we're splitting on.
+	cmp := ir.Node(ir.newBinaryExpr(base.pos, ir.ole, load, ir.newInt(base.pos, i64(bestByte))))
+	cmp = typecheck.defaultLit(typecheck.expr(cmp), nil)
+	nif := ir.newIfStmt(base.pos, cmp, nil, nil)
+
+	var le []ExprClause
+	var gt []ExprClause
+	for _, c := range cc {
+		s := ir.stringVal(c.lo)
+		if i8(s[bestIdx]) <= bestByte {
+			le = append(le, c)
+		} else {
+			gt = append(gt, c)
+		}
+	}
+	stringSearch(expr, le, &nif.body)
+	stringSearch(expr, gt, &nif.Else)
+	out_.append(nif)
+
+	// TODO: if expr[bestIdx] has enough different possible values, use a jump table.
+}

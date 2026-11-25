@@ -49,6 +49,7 @@ func runPort(args []string) int {
 	goarch := fs.String("goarch", "mips64le", "choose the files as for this GOARCH (one without assembly gives the portable versions)")
 	goos := fs.String("goos", "", "choose the files as for this GOOS (default: the host's); files that depend on the GOOS keep their build constraints")
 	tags := fs.String("tags", "", "comma-separated build tags to choose the files with (purego: the portable versions of crypto)")
+	portKeepLitTypes = true
 	fs.Var(&portImportMap, "importmap", "from=to: the packages whose paths start with from are ported to the paths starting with to (repeatable); imports of ported ones use the ported paths")
 	fs.Parse(args)
 	// The translation writes the syntax of Gloss before v1 (type T struct,
@@ -391,6 +392,67 @@ func expandFallthrough(name string, src []byte) ([]byte, error) {
 					// In a block: the next case has its own scope, where
 					// it may declare the names this case declared.
 					text = "{\n" + string(src[start:end]) + "\n}"
+					// Names this case declares that the copy uses would
+					// capture the copy's uses (n := n.(*T) in each case):
+					// this case's are renamed name_ft.
+					free := map[string]bool{}
+					for _, st := range next.Body {
+						syntax.Inspect(st, func(n syntax.Node) bool {
+							if nm, ok := n.(*syntax.Name); ok {
+								free[nm.Value] = true
+							}
+							return true
+						})
+					}
+					declared := map[string]bool{}
+					for _, st := range c.Body {
+						if as, ok := st.(*syntax.AssignStmt); ok && as.Op == syntax.Def {
+							for _, l := range syntax.UnpackListExpr(as.Lhs) {
+								if nm, ok := l.(*syntax.Name); ok && nm.Value != "_" && free[nm.Value] {
+									declared[nm.Value] = true
+								}
+							}
+						}
+					}
+					if len(declared) > 0 {
+						// Selections' names and keys are other names.
+						skip := map[*syntax.Name]bool{}
+						for _, st := range c.Body {
+							syntax.Inspect(st, func(n syntax.Node) bool {
+								switch n := n.(type) {
+								case *syntax.SelectorExpr:
+									skip[n.Sel] = true
+								case *syntax.KeyValueExpr:
+									if nm, ok := n.Key.(*syntax.Name); ok {
+										skip[nm] = true
+									}
+								}
+								return true
+							})
+						}
+						// The right side of the declaration refers to the
+						// outer name: n_ft := n.(*T).
+						for _, st := range c.Body {
+							if as, ok := st.(*syntax.AssignStmt); ok && as.Op == syntax.Def && as.Rhs != nil {
+								syntax.Inspect(as.Rhs, func(n syntax.Node) bool {
+									if nm, ok := n.(*syntax.Name); ok && declared[nm.Value] {
+										skip[nm] = true
+									}
+									return true
+								})
+								break
+							}
+						}
+						for _, st := range c.Body[:len(c.Body)-1] {
+							syntax.Inspect(st, func(n syntax.Node) bool {
+								if nm, ok := n.(*syntax.Name); ok && declared[nm.Value] && !skip[nm] {
+									o := x.off(nm.Pos())
+									x.replace(o, o+len(nm.Value), nm.Value+"_ft")
+								}
+								return true
+							})
+						}
+					}
 				}
 				o := x.off(br.Pos())
 				x.replace(o, o+len("fallthrough"), text)
@@ -970,6 +1032,11 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 					}
 				}
 				if tv := p.info.Types[n.ArgList[0]]; tv.IsType() {
+					if _, isPtr := tv.Type.(*types2.Pointer); isPtr {
+						// new(*T) is a pointer to a nil *T: &(*T)(nil).
+						x.replace(x.off(id.Pos()), x.end(n), "&("+p.typeText(tv.Type)+")(nil)")
+						return false
+					}
 					// new(T) of an unnamed type is Ref[T](zero).
 					zero := p.zeroText(tv.Type)
 					if _, array := tv.Type.(*types2.Array); array {

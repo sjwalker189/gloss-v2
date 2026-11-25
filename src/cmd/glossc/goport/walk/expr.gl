@@ -1,0 +1,1190 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package walk
+
+import (
+	"fmt"
+	"go/constant"
+	"internal/abi"
+	"internal/buildcfg"
+	"strings"
+
+	"cmd/glossc/goport/base"
+	"cmd/glossc/goport/ir"
+	"cmd/glossc/goport/noder"
+	"cmd/glossc/goport/objw"
+	"cmd/glossc/goport/reflectdata"
+	"cmd/glossc/goport/rttype"
+	"cmd/glossc/goport/staticdata"
+	"cmd/glossc/goport/typecheck"
+	"cmd/glossc/goport/types"
+	"cmd/glossc/goport/internal/obj"
+	"cmd/glossc/goport/internal/objabi"
+)
+
+// The result of walkExpr MUST be assigned back to n, e.g.
+//
+//	n.Left = walkExpr(n.Left, init)
+fn walkExpr(n ir.Node, init *ir.Nodes) ir.Node {
+	n_ := n
+	if n_ == nil {
+		return n_
+	}
+
+	if n, ok := n_.(ir.InitNode); ok && init == n.ptrInit() {
+		// not okay to use n->ninit when walking n,
+		// because we might replace n with some other node
+		// and would lose the init list.
+		base.fatalf("walkExpr init == &n->ninit")
+	}
+
+	if len(n_.init()) != 0 {
+		walkStmtList(n_.init())
+		init.append(ir.takeInit(n_)...)
+	}
+
+	lno := ir.setPos(n_)
+
+	if base.flag.lowerW > 1 {
+		ir.dump("before walk expr", n_)
+	}
+
+	if n_.typecheck() != 1 {
+		base.fatalf("missed typecheck: %+v", n_)
+	}
+
+	if n_.Type().isUntyped() {
+		base.fatalf("expression has untyped type: %+v", n_)
+	}
+
+	n_ = walkExpr1(n_, init)
+
+	// Eagerly compute sizes of all expressions for the back end.
+	if typ := n_.Type(); typ != nil && typ.kind() != types.tblank && !typ.isFuncArgStruct() {
+		types.checkSize(typ)
+	}
+	if n, ok := n_.(*ir.Name); ok && n.heapaddr != nil {
+		types.checkSize(n.heapaddr.miniExpr.Type())
+	}
+	if ir.isConst(n_, constant.string) {
+		// Emit string symbol now to avoid emitting
+		// any concurrently during the backend.
+		_ = staticdata.stringSym(n_.pos(), constant.stringVal(n_.val()))
+	}
+
+	if base.flag.lowerW != 0 && n_ != nil {
+		ir.dump("after walk expr", n_)
+	}
+
+	base.pos = lno
+	return n_
+}
+
+fn walkExpr1(n ir.Node, init *ir.Nodes) ir.Node {
+	switch n.op() {
+	default:
+		ir.dump("walk", n)
+		base.fatalf("walkExpr: switch 1 unknown op %+v", n.op())
+		panic("unreachable")
+
+	case ir.ogetg, ir.ogetcallersp:
+		return n
+
+	case ir.otype, ir.oname, ir.oliteral, ir.onil, ir.olinksymoffset:
+		// TODO(mdempsky): Just return n; see discussion on CL 38655.
+		// Perhaps refactor to use Node.mayBeShared for these instead.
+		// If these return early, make sure to still call
+		// StringSym for constant strings.
+		return n
+
+	case ir.omethexpr:
+		// TODO(mdempsky): Do this right after type checking.
+		n := n.(*ir.SelectorExpr)
+		return n.funcName()
+
+	case ir.omin, ir.omax:
+		n := n.(*ir.CallExpr)
+		return walkMinMax(n, init)
+
+	case ir.onot, ir.oneg, ir.oplus, ir.obitnot, ir.oreal, ir.oimag, ir.osptr, ir.oitab, ir.oidata:
+		n := n.(*ir.UnaryExpr)
+		n.x = walkExpr(n.x, init)
+		return n
+
+	case ir.odotmeth, ir.odotinter:
+		n := n.(*ir.SelectorExpr)
+		n.x = walkExpr(n.x, init)
+		return n
+
+	case ir.oaddr:
+		n := n.(*ir.AddrExpr)
+		n.x = walkExpr(n.x, init)
+		return n
+
+	case ir.oderef:
+		n := n.(*ir.StarExpr)
+		n.x = walkExpr(n.x, init)
+		return n
+
+	case ir.omakeface, ir.oand, ir.oandnot, ir.osub, ir.omul, ir.oadd, ir.oor, ir.oxor, ir.olsh, ir.orsh,
+		ir.ounsafeadd:
+		n := n.(*ir.BinaryExpr)
+		n.x = walkExpr(n.x, init)
+		n.y = walkExpr(n.y, init)
+		if n.miniExpr.miniNode.op() == ir.ounsafeadd && ir.shouldCheckPtr(ir.curFunc, 1) {
+			// For unsafe.Add(p, n), just walk "unsafe.Pointer(uintptr(p)+uintptr(n))"
+			// for the side effects of validating unsafe.Pointer rules.
+			x := typecheck.convNop(n.x, types.types[types.tuintptr])
+			y := typecheck.conv(n.y, types.types[types.tuintptr])
+			conv := typecheck.convNop(ir.newBinaryExpr(n.miniExpr.miniNode.pos(), ir.oadd, x, y), types.types[types.tunsafeptr])
+			walkExpr(conv, init)
+		}
+		return n
+
+	case ir.ounsafeslice:
+		n := n.(*ir.BinaryExpr)
+		return walkUnsafeSlice(n, init)
+
+	case ir.ounsafestring:
+		n := n.(*ir.BinaryExpr)
+		return walkUnsafeString(n, init)
+
+	case ir.ounsafestringdata, ir.ounsafeslicedata:
+		n := n.(*ir.UnaryExpr)
+		return walkUnsafeData(n, init)
+
+	case ir.odot, ir.odotptr:
+		n := n.(*ir.SelectorExpr)
+		return walkDot(n, init)
+
+	case ir.odottype, ir.odottype2:
+		n := n.(*ir.TypeAssertExpr)
+		return walkDotType(n, init)
+
+	case ir.odynamicdottype, ir.odynamicdottype2:
+		n := n.(*ir.DynamicTypeAssertExpr)
+		return walkDynamicDotType(n, init)
+
+	case ir.olen, ir.ocap:
+		n := n.(*ir.UnaryExpr)
+		return walkLenCap(n, init)
+
+	case ir.ocomplex:
+		n := n.(*ir.BinaryExpr)
+		n.x = walkExpr(n.x, init)
+		n.y = walkExpr(n.y, init)
+		return n
+
+	case ir.oeq, ir.one, ir.olt, ir.ole, ir.ogt, ir.oge:
+		n := n.(*ir.BinaryExpr)
+		return walkCompare(n, init)
+
+	case ir.oandand, ir.ooror:
+		n := n.(*ir.LogicalExpr)
+		return walkLogical(n, init)
+
+	case ir.oprint, ir.oprintln:
+		return walkPrint(n.(*ir.CallExpr), init)
+
+	case ir.opanic:
+		n := n.(*ir.UnaryExpr)
+		return mkcall("gopanic", nil, init, n.x)
+
+	case ir.orecover:
+		return walkRecover(n.(*ir.CallExpr), init)
+
+	case ir.ocfunc:
+		return n
+
+	case ir.ocallinter, ir.ocallfunc:
+		n := n.(*ir.CallExpr)
+		return walkCall(n, init)
+
+	case ir.oas, ir.oasop:
+		return walkAssign(init, n)
+
+	case ir.oas2:
+		n := n.(*ir.AssignListStmt)
+		return walkAssignList(init, n)
+
+	// a,b,... = fn()
+	case ir.oas2FUNC:
+		n := n.(*ir.AssignListStmt)
+		return walkAssignFunc(init, n)
+
+	// x, y = <-c
+	// order.stmt made sure x is addressable or blank.
+	case ir.oas2RECV:
+		n := n.(*ir.AssignListStmt)
+		return walkAssignRecv(init, n)
+
+	// a,b = m[i]
+	case ir.oas2MAPR:
+		n := n.(*ir.AssignListStmt)
+		return walkAssignMapRead(init, n)
+
+	case ir.odelete:
+		n := n.(*ir.CallExpr)
+		return walkDelete(init, n)
+
+	case ir.oas2DOTTYPE:
+		n := n.(*ir.AssignListStmt)
+		return walkAssignDotType(n, init)
+
+	case ir.oconviface:
+		n := n.(*ir.ConvExpr)
+		return walkConvInterface(n, init)
+
+	case ir.oconv, ir.oconvnop:
+		n := n.(*ir.ConvExpr)
+		return walkConv(n, init)
+
+	case ir.oslice2ARR:
+		n := n.(*ir.ConvExpr)
+		return walkSliceToArray(n, init)
+
+	case ir.oslice2ARRPTR:
+		n := n.(*ir.ConvExpr)
+		n.x = walkExpr(n.x, init)
+		return n
+
+	case ir.odiv, ir.omod:
+		n := n.(*ir.BinaryExpr)
+		return walkDivMod(n, init)
+
+	case ir.oindex:
+		n := n.(*ir.IndexExpr)
+		return walkIndex(n, init)
+
+	case ir.oindexmap:
+		n := n.(*ir.IndexExpr)
+		return walkIndexMap(n, init)
+
+	case ir.orecv:
+		base.fatalf("walkExpr ORECV") // should see inside OAS only
+		panic("unreachable")
+
+	case ir.osliceheader:
+		n := n.(*ir.SliceHeaderExpr)
+		return walkSliceHeader(n, init)
+
+	case ir.ostringheader:
+		n := n.(*ir.StringHeaderExpr)
+		return walkStringHeader(n, init)
+
+	case ir.oslice, ir.oslicearr, ir.oslicestr, ir.oslice3, ir.oslice3ARR:
+		n := n.(*ir.SliceExpr)
+		return walkSlice(n, init)
+
+	case ir.onew:
+		n := n.(*ir.UnaryExpr)
+		return walkNew(n, init)
+
+	case ir.oaddstr:
+		return walkAddString(n.(*ir.AddStringExpr), init, nil)
+
+	case ir.oappend:
+		// order should make sure we only see OAS(node, OAPPEND), which we handle above.
+		base.fatalf("append outside assignment")
+		panic("unreachable")
+
+	case ir.ocopy:
+		return walkCopy(n.(*ir.BinaryExpr), init, base.flag.cfg.instrumenting && !base.flag.compilingRuntime)
+
+	case ir.oclear:
+		n := n.(*ir.UnaryExpr)
+		return walkClear(n, init)
+
+	case ir.oclose:
+		n := n.(*ir.UnaryExpr)
+		return walkClose(n, init)
+
+	case ir.omakechan:
+		n := n.(*ir.MakeExpr)
+		return walkMakeChan(n, init)
+
+	case ir.omakemap:
+		n := n.(*ir.MakeExpr)
+		return walkMakeMap(n, init)
+
+	case ir.omakeslice:
+		n := n.(*ir.MakeExpr)
+		return walkMakeSlice(n, init)
+
+	case ir.omakeslicecopy:
+		n := n.(*ir.MakeExpr)
+		return walkMakeSliceCopy(n, init)
+
+	case ir.orunestr:
+		n := n.(*ir.ConvExpr)
+		return walkRuneToString(n, init)
+
+	case ir.obytes2STR, ir.orunes2STR:
+		n := n.(*ir.ConvExpr)
+		return walkBytesRunesToString(n, init)
+
+	case ir.obytes2STRTMP:
+		n := n.(*ir.ConvExpr)
+		return walkBytesToStringTemp(n, init)
+
+	case ir.ostr2BYTES:
+		n := n.(*ir.ConvExpr)
+		return walkStringToBytes(n, init)
+
+	case ir.ostr2BYTESTMP:
+		n := n.(*ir.ConvExpr)
+		return walkStringToBytesTemp(n, init)
+
+	case ir.ostr2RUNES:
+		n := n.(*ir.ConvExpr)
+		return walkStringToRunes(n, init)
+
+	case ir.oarraylit, ir.oslicelit, ir.omaplit, ir.ostructlit, ir.optrlit:
+		return walkCompLit(n, init)
+
+	case ir.osend:
+		n := n.(*ir.SendStmt)
+		return walkSend(n, init)
+
+	case ir.oclosure:
+		return walkClosure(n.(*ir.ClosureExpr), init)
+
+	case ir.omethvalue:
+		return walkMethodValue(n.(*ir.SelectorExpr), init)
+
+	case ir.omove2HEAP:
+		n := n.(*ir.MoveToHeapExpr)
+		n.slice = walkExpr(n.slice, init)
+		return n
+	}
+
+	// No return! Each case must return (or panic),
+	// to avoid confusion about what gets returned
+	// in the presence of type assertions.
+}
+
+// walk the whole tree of the body of an
+// expression or simple statement.
+// the types expressions are calculated.
+// compile-time constants are evaluated.
+// complex side effects like statements are appended to init.
+fn walkExprList(s []ir.Node, init *ir.Nodes) {
+	for i := range s {
+		s[i] = walkExpr(s[i], init)
+	}
+}
+
+fn walkExprListCheap(s []ir.Node, init *ir.Nodes) {
+	for i, n := range s {
+		s[i] = cheapExpr(n, init)
+		s[i] = walkExpr(s[i], init)
+	}
+}
+
+fn walkExprListSafe(s []ir.Node, init *ir.Nodes) {
+	for i, n := range s {
+		s[i] = safeExpr(n, init)
+		s[i] = walkExpr(s[i], init)
+	}
+}
+
+// return side-effect free and cheap n, appending side effects to init.
+// result may not be assignable.
+fn cheapExpr(n ir.Node, init *ir.Nodes) ir.Node {
+	switch n.op() {
+	case ir.oname, ir.oliteral, ir.onil:
+		return n
+	}
+
+	return copyExpr(n, n.Type(), init)
+}
+
+// return side effect-free n, appending side effects to init.
+// result is assignable if n is.
+fn safeExpr(n ir.Node, init *ir.Nodes) ir.Node {
+	if n == nil {
+		return nil
+	}
+
+	if len(n.init()) != 0 {
+		walkStmtList(n.init())
+		init.append(ir.takeInit(n)...)
+	}
+
+	switch n.op() {
+	case ir.oname, ir.oliteral, ir.onil, ir.olinksymoffset:
+		return n
+
+	case ir.olen, ir.ocap:
+		n := n.(*ir.UnaryExpr)
+		l := safeExpr(n.x, init)
+		if l == n.x {
+			return n
+		}
+		a := ir.copy(n).(*ir.UnaryExpr)
+		a.x = l
+		return walkExpr(typecheck.expr(a), init)
+
+	case ir.odot, ir.odotptr:
+		n := n.(*ir.SelectorExpr)
+		l := safeExpr(n.x, init)
+		if l == n.x {
+			return n
+		}
+		a := ir.copy(n).(*ir.SelectorExpr)
+		a.x = l
+		return walkExpr(typecheck.expr(a), init)
+
+	case ir.oderef:
+		n := n.(*ir.StarExpr)
+		l := safeExpr(n.x, init)
+		if l == n.x {
+			return n
+		}
+		a := ir.copy(n).(*ir.StarExpr)
+		a.x = l
+		return walkExpr(typecheck.expr(a), init)
+
+	case ir.oindex, ir.oindexmap:
+		n := n.(*ir.IndexExpr)
+		l := safeExpr(n.x, init)
+		r := safeExpr(n.index, init)
+		if l == n.x && r == n.index {
+			return n
+		}
+		a := ir.copy(n).(*ir.IndexExpr)
+		a.x = l
+		a.index = r
+		return walkExpr(typecheck.expr(a), init)
+
+	case ir.ostructlit, ir.oarraylit, ir.oslicelit:
+		n := n.(*ir.CompLitExpr)
+		if isStaticCompositeLiteral(n) {
+			return n
+		}
+	}
+
+	// make a copy; must not be used as an lvalue
+	if ir.isAddressable(n) {
+		base.fatalf("missing lvalue case in safeExpr: %v", n)
+	}
+	return cheapExpr(n, init)
+}
+
+fn copyExpr(n ir.Node, t *types.Type, init *ir.Nodes) ir.Node {
+	l := typecheck.tempAt(base.pos, ir.curFunc, t)
+	appendWalkStmt(init, ir.newAssignStmt(base.pos, l, n))
+	return l
+}
+
+// walkAddString walks a string concatenation expression x.
+// If conv is non nil, x is the conv.X field.
+fn walkAddString(x *ir.AddStringExpr, init *ir.Nodes, conv *ir.ConvExpr) ir.Node {
+	c := len(x.list)
+	if c < 2 {
+		base.fatalf("walkAddString count %d too small", c)
+	}
+
+	typ := x.miniExpr.Type()
+	if conv != nil {
+		typ = conv.miniExpr.Type()
+	}
+
+	// list of string arguments
+	var args []ir.Node
+
+	var fn_, fnsmall, fnbig string
+
+	buf := typecheck.nodNil()
+	switch {
+	default:
+		base.fatalfAt(x.miniExpr.miniNode.pos(), "unexpected type: %v", typ)
+	case typ.isString():
+		if x.miniExpr.miniNode.esc() == ir.escNone {
+			sz := i64(0)
+			for _, n1 := range x.list {
+				if n1.op() == ir.oliteral {
+					sz += i64(len(ir.stringVal(n1)))
+				}
+			}
+
+			// Don't allocate the buffer if the result won't fit.
+			if sz < tmpstringbufsize {
+				// Create temporary buffer for result string on stack.
+				buf = stackBufAddr(tmpstringbufsize, types.types[types.tuint8])
+			}
+		}
+
+		args = []ir.Node([buf])
+		fnsmall, fnbig = "concatstring%d", "concatstrings"
+	case typ.isSlice() && typ.elem().isKind(types.tuint8): // Optimize []byte(str1+str2+...)
+		if conv != nil && conv.miniExpr.miniNode.esc() == ir.escNone {
+			buf = stackBufAddr(tmpstringbufsize, types.types[types.tuint8])
+		}
+		args = []ir.Node([buf])
+		fnsmall, fnbig = "concatbyte%d", "concatbytes"
+	}
+
+	if c <= 5 {
+		// small numbers of strings use direct runtime helpers.
+		// note: order.expr knows this cutoff too.
+		fn_ = fmt.sprintf(fnsmall, c)
+
+		for _, n2 := range x.list {
+			args = append(args, typecheck.conv(n2, types.types[types.tstring]))
+		}
+	} else {
+		// large numbers of strings are passed to the runtime as a slice.
+		fn_ = fnbig
+		t := types.newSlice(types.types[types.tstring])
+
+		slargs := make([]ir.Node, len(x.list))
+		for i, n2 := range x.list {
+			slargs[i] = typecheck.conv(n2, types.types[types.tstring])
+		}
+		slice := ir.newCompLitExpr(base.pos, ir.ocomplit, t, slargs)
+		slice.prealloc = x.prealloc
+		args = append(args, slice)
+		slice.miniExpr.miniNode.setEsc(ir.escNone)
+	}
+
+	cat := typecheck.lookupRuntime(fn_)
+	r := ir.newCallExpr(base.pos, ir.ocall, cat, nil)
+	r.args = args
+	r1 := typecheck.expr(r)
+	r1 = walkExpr(r1, init)
+	r1.setType(typ)
+
+	return r1
+}
+
+struct HookInfo {
+	paramType   types.Kind
+	argsNum     int
+	runtimeFunc string
+}
+
+var hooks = map<string, HookInfo>({
+	"strings.EqualFold": {paramType: types.tstring, argsNum: 2, runtimeFunc: "libfuzzerHookEqualFold"},
+})
+
+// walkCall walks an OCALLFUNC or OCALLINTER node.
+fn walkCall(n *ir.CallExpr, init *ir.Nodes) ir.Node {
+	if n.miniExpr.miniNode.op() == ir.ocallmeth {
+		base.fatalfAt(n.miniExpr.miniNode.pos(), "OCALLMETH missed by typecheck")
+	}
+	if n.miniExpr.miniNode.op() == ir.ocallinter || n.fun.op() == ir.omethexpr {
+		// We expect both interface call reflect.Type.Method and concrete
+		// call reflect.(*rtype).Method.
+		usemethod(n)
+	}
+	if n.miniExpr.miniNode.op() == ir.ocallinter {
+		reflectdata.markUsedIfaceMethod(n)
+	}
+
+	if n.miniExpr.miniNode.op() == ir.ocallfunc && n.fun.op() == ir.oclosure {
+		directClosureCall(n)
+	}
+
+	if ir.isFuncPCIntrinsic(n) {
+		// For internal/abi.FuncPCABIxxx(fn), if fn is a defined function, rewrite
+		// it to the address of the function of the ABI fn is defined.
+		name := n.fun.(*ir.Name).sym().name
+		arg := n.args[0]
+		var wantABI obj.ABI
+		switch name {
+		case "FuncPCABI0":
+			wantABI = obj.abi0
+		case "FuncPCABIInternal":
+			wantABI = obj.abiInternal
+		}
+		if n.miniExpr.Type() != types.types[types.tuintptr] {
+			base.fatalfAt(n.miniExpr.miniNode.pos(), "FuncPC intrinsic should return uintptr, got %v", n.miniExpr.Type()) // as expected by typecheck.FuncPC.
+		}
+		n := ir.funcPC(n.miniExpr.miniNode.pos(), arg, wantABI)
+		return walkExpr(n, init)
+	}
+
+	if n.miniExpr.miniNode.op() == ir.ocallfunc {
+		fn_ := ir.staticCalleeName(n.fun)
+		if fn_ != nil && fn_.sym().pkg.path == "internal/abi" && strings.hasPrefix(fn_.sym().name, "EscapeNonString[") {
+			// internal/abi.EscapeNonString[T] is a compiler intrinsic
+			// for the escape analysis to escape its argument based on
+			// the type. The call itself is no-op. Just walk the
+			// argument.
+			ps := fn_.miniExpr.Type().params()
+			if len(ps) == 2 && ps[1].Type.isShape() {
+				return walkExpr(n.args[1], init)
+			}
+		}
+	}
+
+	if name, ok := n.fun.(*ir.Name); ok {
+		sym := name.sym()
+		if sym.pkg.path == "go.runtime" && sym.name == "deferrangefunc" {
+			// Call to runtime.deferrangefunc is being shared with a range-over-func
+			// body that might add defers to this frame, so we cannot use open-coded defers
+			// and we need to call deferreturn even if we don't see any other explicit defers.
+			ir.curFunc.setHasDefer(true)
+			ir.curFunc.setOpenCodedDeferDisallowed(true)
+		}
+	}
+
+	walkCall1(n, init)
+	return n
+}
+
+fn walkCall1(n *ir.CallExpr, init *ir.Nodes) {
+	if n.miniExpr.miniNode.walked() {
+		return // already walked
+	}
+	n.miniExpr.miniNode.setWalked(true)
+
+	if n.miniExpr.miniNode.op() == ir.ocallmeth {
+		base.fatalfAt(n.miniExpr.miniNode.pos(), "OCALLMETH missed by typecheck")
+	}
+
+	args := n.args
+	params := n.fun.Type().params()
+
+	n.fun = walkExpr(n.fun, init)
+	walkExprList(args, init)
+
+	for i, arg := range args {
+		// Validate argument and parameter types match.
+		param := params[i]
+		if !types.identical(arg.Type(), param.Type) {
+			base.fatalfAt(n.miniExpr.miniNode.pos(), "assigning %L to parameter %v (type %v)", arg, param.sym, param.Type)
+		}
+
+		// For any argument whose evaluation might require a function call,
+		// store that argument into a temporary variable,
+		// to prevent that calls from clobbering arguments already on the stack.
+		if mayCall(arg) {
+			// assignment of arg to Temp
+			tmp := typecheck.tempAt(base.pos, ir.curFunc, param.Type)
+			init.append(convas(typecheck.stmt(ir.newAssignStmt(base.pos, tmp, arg)).(*ir.AssignStmt), init))
+			// replace arg with temp
+			args[i] = tmp
+		}
+	}
+
+	funSym := n.fun.sym()
+	if base.debug.libfuzzer != 0 && funSym != nil {
+		if hook, found := hooks[funSym.pkg.path+"."+funSym.name]; found {
+			if len(args) != hook.argsNum {
+				panic(fmt.sprintf("%s.%s expects %d arguments, but received %d", funSym.pkg.path, funSym.name, hook.argsNum, len(args)))
+			}
+			var hookArgs []ir.Node
+			for _, arg := range args {
+				hookArgs = append(hookArgs, tracecmpArg(arg, types.types[hook.paramType], init))
+			}
+			hookArgs = append(hookArgs, fakePC(n))
+			init.append(mkcall(hook.runtimeFunc, nil, init, hookArgs...))
+		}
+	}
+}
+
+// walkDivMod walks an ODIV or OMOD node.
+fn walkDivMod(n *ir.BinaryExpr, init *ir.Nodes) ir.Node {
+	n.x = walkExpr(n.x, init)
+	n.y = walkExpr(n.y, init)
+
+	// rewrite complex div into function call.
+	et := n.x.Type().kind()
+
+	if types.isComplex[et] && n.miniExpr.miniNode.op() == ir.odiv {
+		t := n.miniExpr.Type()
+		call := mkcall("complex128div", types.types[types.tcomplex128], init, typecheck.conv(n.x, types.types[types.tcomplex128]), typecheck.conv(n.y, types.types[types.tcomplex128]))
+		return typecheck.conv(call, t)
+	}
+
+	// Nothing to do for float divisions.
+	if types.isFloat[et] {
+		return n
+	}
+
+	// rewrite 64-bit div and mod on 32-bit architectures.
+	// TODO: Remove this code once we can introduce
+	// runtime calls late in SSA processing.
+	if types.regSize < 8 && (et == types.tint64 || et == types.tuint64) {
+		if n.y.op() == ir.oliteral {
+			// Leave div/mod by non-zero uint64 constants.
+			// The SSA backend will handle those.
+			// (Zero constants should have been rejected already, but we check just in case.)
+			switch et {
+			case types.tint64:
+				if ir.int64Val(n.y) != 0 {
+					return n
+				}
+			case types.tuint64:
+				if ir.uint64Val(n.y) != 0 {
+					return n
+				}
+			}
+		}
+		// Build call to uint64div, uint64mod, int64div, or int64mod.
+		var fn_ string
+		if et == types.tint64 {
+			fn_ = "int64"
+		} else {
+			fn_ = "uint64"
+		}
+		if n.miniExpr.miniNode.op() == ir.odiv {
+			fn_ += "div"
+		} else {
+			fn_ += "mod"
+		}
+		return mkcall(fn_, n.miniExpr.Type(), init, typecheck.conv(n.x, types.types[et]), typecheck.conv(n.y, types.types[et]))
+	}
+	return n
+}
+
+// walkDot walks an ODOT or ODOTPTR node.
+fn walkDot(n *ir.SelectorExpr, init *ir.Nodes) ir.Node {
+	usefield(n)
+	n.x = walkExpr(n.x, init)
+	return n
+}
+
+// walkDotType walks an ODOTTYPE or ODOTTYPE2 node.
+fn walkDotType(n *ir.TypeAssertExpr, init *ir.Nodes) ir.Node {
+	n.x = walkExpr(n.x, init)
+	// Set up interface type addresses for back end.
+	if !n.miniExpr.Type().isInterface() && !n.x.Type().isEmptyInterface() {
+		n.iTab = reflectdata.iTabAddrAt(base.pos, n.miniExpr.Type(), n.x.Type())
+	}
+	if n.x.Type().isInterface() && n.miniExpr.Type().isInterface() && !n.miniExpr.Type().isEmptyInterface() {
+		// This kind of conversion needs a runtime call. Allocate
+		// a descriptor for that call.
+		n.descriptor = makeTypeAssertDescriptor(n.miniExpr.Type(), n.miniExpr.miniNode.op() == ir.odottype2)
+	}
+	return n
+}
+
+// shapeTypeAssertImpossible reports whether a type assertion from src
+// to concrete type dst can never succeed because they have
+// incompatible shape types.
+fn shapeTypeAssertImpossible(src ir.Node, dst *types.Type) bool {
+	if dst.isInterface() {
+		return false
+	}
+	srcShape := convIfaceShapeType(src)
+	if srcShape == nil {
+		return false
+	}
+	return !types.identical(srcShape, noder.shapify(dst, false)) &&
+		!types.identical(srcShape, noder.shapify(dst, true))
+}
+
+// convIfaceShapeType returns the shape type from which src was
+// created via OCONVIFACE, or nil.
+fn convIfaceShapeType(src ir.Node) *types.Type {
+	src_ := src
+	for {
+		switch s := src_; typeof(s) {
+		case *ir.ParenExpr:
+			src_ = s.x
+			continue
+		case *ir.ConvExpr:
+			if s.miniExpr.miniNode.op() == ir.oconvnop {
+				src_ = s.x
+				continue
+			}
+			if s.miniExpr.miniNode.op() == ir.oconviface {
+				srcType := s.x.Type()
+				if srcType != nil && !srcType.isInterface() && srcType.isShape() {
+					return srcType
+				}
+				return nil
+			}
+		}
+		break
+	}
+
+	if name, ok := src_.(*ir.Name); ok && shapeConvSources != nil {
+		return shapeConvSources[name.canonical()]
+	}
+	return nil
+}
+
+fn makeTypeAssertDescriptor(target *types.Type, canFail bool) *obj.LSym {
+	// When converting from an interface to a non-empty interface. Needs a runtime call.
+	// Allocate an internal/abi.TypeAssert descriptor for that call.
+	lsym := types.localPkg.lookup(fmt.sprintf(".typeAssert.%d", typeAssertGen)).linksymABI(obj.abi0)
+	typeAssertGen++
+	c := rttype.newCursor(lsym, 0, rttype.typeAssert)
+	c.field("Cache").writePtr(typecheck.lookupRuntimeVar("emptyTypeAssertCache"))
+	c.field("Inter").writePtr(reflectdata.typeLinksym(target))
+	c.field("CanFail").writeBool(canFail)
+	objw.global(lsym, i32(rttype.typeAssert.size()), obj.local)
+	lsym.gotype = reflectdata.typeLinksym(rttype.typeAssert)
+	return lsym
+}
+
+var typeAssertGen int
+
+// walkDynamicDotType walks an ODYNAMICDOTTYPE or ODYNAMICDOTTYPE2 node.
+fn walkDynamicDotType(n *ir.DynamicTypeAssertExpr, init *ir.Nodes) ir.Node {
+	n.x = walkExpr(n.x, init)
+	n.rType = walkExpr(n.rType, init)
+	n.iTab = walkExpr(n.iTab, init)
+	// Convert to non-dynamic if we can.
+	if n.rType != nil && n.rType.op() == ir.oaddr {
+		addr := n.rType.(*ir.AddrExpr)
+		if addr.x.op() == ir.olinksymoffset {
+			r := ir.newTypeAssertExpr(n.miniExpr.miniNode.pos(), n.x, n.miniExpr.Type())
+			if n.miniExpr.miniNode.op() == ir.odynamicdottype2 {
+				r.setOp(ir.odottype2)
+			}
+			r.miniExpr.setType(n.miniExpr.Type())
+			r.miniExpr.miniNode.setTypecheck(1)
+			return walkExpr(r, init)
+		}
+	}
+	return n
+}
+
+// walkIndex walks an OINDEX node.
+fn walkIndex(n *ir.IndexExpr, init *ir.Nodes) ir.Node {
+	n.x = walkExpr(n.x, init)
+
+	// save the original node for bounds checking elision.
+	// If it was a ODIV/OMOD walk might rewrite it.
+	r := n.index
+
+	n.index = walkExpr(n.index, init)
+
+	// if range of type cannot exceed static array bound,
+	// disable bounds check.
+	if n.miniExpr.bounded() {
+		return n
+	}
+	t := n.x.Type()
+	if t != nil && t.isPtr() {
+		t = t.elem()
+	}
+	if t.isArray() {
+		n.miniExpr.setBounded(bounded(r, t.numElem()))
+		if base.flag.lowerM != 0 && n.miniExpr.bounded() && !ir.isConst(n.index, constant.int) {
+			base.warn("index bounds check elided")
+		}
+	} else if ir.isConst(n.x, constant.string) {
+		n.miniExpr.setBounded(bounded(r, i64(len(ir.stringVal(n.x)))))
+		if base.flag.lowerM != 0 && n.miniExpr.bounded() && !ir.isConst(n.index, constant.int) {
+			base.warn("index bounds check elided")
+		}
+	}
+	return n
+}
+
+// mapKeyArg returns an expression for key that is suitable to be passed
+// as the key argument for runtime map* functions.
+// n is the map indexing or delete Node (to provide Pos).
+fn mapKeyArg(fast int, n, key ir.Node, assigned bool) ir.Node {
+	if fast == mapslow {
+		// standard version takes key by reference.
+		// orderState.expr made sure key is addressable.
+		return typecheck.nodAddr(key)
+	}
+	if assigned {
+		// mapassign does distinguish pointer vs. integer key.
+		return key
+	}
+	// mapaccess and mapdelete don't distinguish pointer vs. integer key.
+	switch fast {
+	case mapfast32ptr:
+		return ir.newConvExpr(n.pos(), ir.oconvnop, types.types[types.tuint32], key)
+	case mapfast64ptr:
+		return ir.newConvExpr(n.pos(), ir.oconvnop, types.types[types.tuint64], key)
+	default:
+		// fast version takes key by value.
+		return key
+	}
+}
+
+// walkIndexMap walks an OINDEXMAP node.
+// It replaces m[k] with *map{access1,assign}(maptype, m, &k)
+fn walkIndexMap(n *ir.IndexExpr, init *ir.Nodes) ir.Node {
+	n.x = walkExpr(n.x, init)
+	n.index = walkExpr(n.index, init)
+	map_ := n.x
+	t := map_.Type()
+	fast := mapfast(t)
+	key := mapKeyArg(fast, n, n.index, n.assigned)
+	args := []ir.Node([reflectdata.indexMapRType(base.pos, n), map_, key])
+
+	var mapFn ir.Node
+	switch {
+	case n.assigned:
+		mapFn = mapfn(mapassign[fast], t, false)
+	case t.elem().size() > abi.zeroValSize:
+		args = append(args, reflectdata.zeroAddr(t.elem().size()))
+		mapFn = mapfn("mapaccess1_fat", t, true)
+	default:
+		mapFn = mapfn(mapaccess1[fast], t, false)
+	}
+	call := mkcall1(mapFn, nil, init, args...)
+	call.miniExpr.setType(types.newPtr(t.elem()))
+	call.miniExpr.markNonNil() // mapaccess1* and mapassign always return non-nil pointers.
+	star := ir.newStarExpr(base.pos, call)
+	star.miniExpr.setType(t.elem())
+	star.miniExpr.miniNode.setTypecheck(1)
+	return star
+}
+
+// walkLogical walks an OANDAND or OOROR node.
+fn walkLogical(n *ir.LogicalExpr, init *ir.Nodes) ir.Node {
+	n.x = walkExpr(n.x, init)
+
+	// cannot put side effects from n.Right on init,
+	// because they cannot run before n.Left is checked.
+	// save elsewhere and store on the eventual n.Right.
+	var ll ir.Nodes
+
+	n.y = walkExpr(n.y, &ll)
+	n.y = ir.initExpr(ll, n.y)
+	return n
+}
+
+// walkSend walks an OSEND node.
+fn walkSend(n *ir.SendStmt, init *ir.Nodes) ir.Node {
+	n1 := n.value
+	n1 = typecheck.assignConv(n1, n.Chan.Type().elem(), "chan send")
+	n1 = walkExpr(n1, init)
+	n1 = typecheck.nodAddr(n1)
+	return mkcall1(chanfn("chansend1", 2, n.Chan.Type()), nil, init, n.Chan, n1)
+}
+
+// walkSlice walks an OSLICE, OSLICEARR, OSLICESTR, OSLICE3, or OSLICE3ARR node.
+fn walkSlice(n *ir.SliceExpr, init *ir.Nodes) ir.Node {
+	n.x = walkExpr(n.x, init)
+	n.low = walkExpr(n.low, init)
+	if n.low != nil && ir.isZero(n.low) {
+		// Reduce x[0:j] to x[:j] and x[0:j:k] to x[:j:k].
+		n.low = nil
+	}
+	n.high = walkExpr(n.high, init)
+	n.max = walkExpr(n.max, init)
+
+	if (n.miniExpr.miniNode.op() == ir.oslice || n.miniExpr.miniNode.op() == ir.oslicestr) && n.low == nil && n.high == nil {
+		// Reduce x[:] to x.
+		if base.debug.slice > 0 {
+			base.warn("slice: omit slice operation")
+		}
+		return n.x
+	}
+	return n
+}
+
+// walkSliceHeader walks an OSLICEHEADER node.
+fn walkSliceHeader(n *ir.SliceHeaderExpr, init *ir.Nodes) ir.Node {
+	n.ptr = walkExpr(n.ptr, init)
+	n.len = walkExpr(n.len, init)
+	n.cap = walkExpr(n.cap, init)
+	return n
+}
+
+// walkStringHeader walks an OSTRINGHEADER node.
+fn walkStringHeader(n *ir.StringHeaderExpr, init *ir.Nodes) ir.Node {
+	n.ptr = walkExpr(n.ptr, init)
+	n.len = walkExpr(n.len, init)
+	return n
+}
+
+// bounded reports whether integer n must be in range [0, max).
+fn bounded(n ir.Node, max i64) bool {
+	if n.Type() == nil || !n.Type().isInteger() {
+		return false
+	}
+
+	sign := n.Type().isSigned()
+	bits := i32(8 * n.Type().size())
+
+	if ir.isSmallIntConst(n) {
+		v := ir.int64Val(n)
+		return 0 <= v && v < max
+	}
+
+	switch n.op() {
+	case ir.oand, ir.oandnot:
+		n := n.(*ir.BinaryExpr)
+		v := i64(-1)
+		switch {
+		case ir.isSmallIntConst(n.x):
+			v = ir.int64Val(n.x)
+		case ir.isSmallIntConst(n.y):
+			v = ir.int64Val(n.y)
+			if n.miniExpr.miniNode.op() == ir.oandnot {
+				v = ^v
+				if !sign {
+					v &= 1<<uint(bits) - 1
+				}
+			}
+		}
+		if 0 <= v && v < max {
+			return true
+		}
+
+	case ir.omod:
+		n := n.(*ir.BinaryExpr)
+		if !sign && ir.isSmallIntConst(n.y) {
+			v := ir.int64Val(n.y)
+			if 0 <= v && v <= max {
+				return true
+			}
+		}
+
+	case ir.odiv:
+		n := n.(*ir.BinaryExpr)
+		if !sign && ir.isSmallIntConst(n.y) {
+			v := ir.int64Val(n.y)
+			for bits > 0 && v >= 2 {
+				bits--
+				v >>= 1
+			}
+		}
+
+	case ir.orsh:
+		n := n.(*ir.BinaryExpr)
+		if !sign && ir.isSmallIntConst(n.y) {
+			v := ir.int64Val(n.y)
+			if v > i64(bits) {
+				return max > 0
+			}
+			bits -= i32(v)
+		}
+	}
+
+	if !sign && bits <= 62 && 1<<uint(bits) <= max {
+		return true
+	}
+
+	return false
+}
+
+// usemethod checks calls for uses of Method and MethodByName of reflect.Value,
+// reflect.Type, reflect.(*rtype), and reflect.(*interfaceType).
+fn usemethod(n *ir.CallExpr) {
+	// Don't mark reflect.(*rtype).Method, etc. themselves in the reflect package.
+	// Those functions may be alive via the itab, which should not cause all methods
+	// alive. We only want to mark their callers.
+	if base.ctxt.pkgpath == "reflect" {
+		// TODO: is there a better way than hardcoding the names?
+		switch fn_ := ir.curFunc.nname.sym().name; {
+		case fn_ == "(*rtype).Method", fn_ == "(*rtype).MethodByName":
+			return
+		case fn_ == "(*interfaceType).Method", fn_ == "(*interfaceType).MethodByName":
+			return
+		case fn_ == "Value.Method", fn_ == "Value.MethodByName":
+			return
+		}
+	}
+
+	dot, ok := n.fun.(*ir.SelectorExpr)
+	if !ok {
+		return
+	}
+
+	// looking for either direct method calls and interface method calls of:
+	//	reflect.Type.Method        - func(int) reflect.Method
+	//	reflect.Type.MethodByName  - func(string) (reflect.Method, bool)
+	//
+	//	reflect.Value.Method       - func(int) reflect.Value
+	//	reflect.Value.MethodByName - func(string) reflect.Value
+	methodName := dot.sel.name
+	t := dot.selection.Type
+
+	// Check the number of arguments and return values.
+	if t.numParams() != 1 || (t.numResults() != 1 && t.numResults() != 2) {
+		return
+	}
+
+	// Check the type of the argument.
+	switch pKind := t.param(0).Type.kind(); {
+	case methodName == "Method" && pKind == types.tint,
+		methodName == "MethodByName" && pKind == types.tstring:
+
+	default:
+		// not a call to Method or MethodByName of reflect.{Type,Value}.
+		return
+	}
+
+	// Check that first result type is "reflect.Method" or "reflect.Value".
+	// Note that we have to check sym name and sym package separately, as
+	// we can't check for exact string "reflect.Method" reliably
+	// (e.g., see #19028 and #38515).
+	switch s := t.result(0).Type.sym(); {
+	case s != nil && types.reflectSymName(s) == "Method",
+		s != nil && types.reflectSymName(s) == "Value":
+
+	default:
+		// not a call to Method or MethodByName of reflect.{Type,Value}.
+		return
+	}
+
+	var targetName ir.Node
+	switch dot.miniExpr.miniNode.op() {
+	case ir.odotinter:
+		if methodName == "MethodByName" {
+			targetName = n.args[0]
+		}
+	case ir.omethexpr:
+		if methodName == "MethodByName" {
+			targetName = n.args[1]
+		}
+	default:
+		base.fatalfAt(dot.miniExpr.miniNode.pos(), "usemethod: unexpected dot.Op() %s", dot.miniExpr.miniNode.op())
+	}
+
+	if ir.isConst(targetName, constant.string) {
+		name := constant.stringVal(targetName.val())
+		ir.curFunc.lSym.addRel(base.ctxt, obj.Reloc(
+			Type: objabi.r_USENAMEDMETHOD,
+			sym:  staticdata.stringSymNoCommon(name),
+		))
+	} else {
+		ir.curFunc.lSym.attribute.set(obj.attrReflectMethod, true)
+	}
+}
+
+fn usefield(n *ir.SelectorExpr) {
+	if !buildcfg.experiment.fieldTrack {
+		return
+	}
+
+	switch n.miniExpr.miniNode.op() {
+	default:
+		base.fatalf("usefield %v", n.miniExpr.miniNode.op())
+
+	case ir.odot, ir.odotptr:
+		break
+	}
+
+	field := n.selection
+	if field == nil {
+		base.fatalf("usefield %v %v without paramfld", n.x.Type(), n.sel)
+	}
+	if field.sym != n.sel {
+		base.fatalf("field inconsistency: %v != %v", field.sym, n.sel)
+	}
+	if !strings.contains(field.note, "go:\"track\"") {
+		return
+	}
+
+	outer := n.x.Type()
+	if outer.isPtr() {
+		outer = outer.elem()
+	}
+	if outer.sym() == nil {
+		base.errorf("tracked field must be in named struct type")
+	}
+
+	sym := reflectdata.trackSym(outer, field)
+	if ir.curFunc.fieldTrack == nil {
+		ir.curFunc.fieldTrack = make(map<*obj.LSym, struct{}>)
+	}
+	ir.curFunc.fieldTrack[sym] = struct{}()
+}

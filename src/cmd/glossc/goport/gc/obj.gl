@@ -1,0 +1,296 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package gc
+
+import (
+	"cmd/glossc/goport/base"
+	"cmd/glossc/goport/ir"
+	"cmd/glossc/goport/noder"
+	"cmd/glossc/goport/objw"
+	"cmd/glossc/goport/pkginit"
+	"cmd/glossc/goport/reflectdata"
+	"cmd/glossc/goport/staticdata"
+	"cmd/glossc/goport/typecheck"
+	"cmd/glossc/goport/types"
+	"cmd/glossc/goport/internal/archive"
+	"cmd/glossc/goport/internal/bio"
+	"cmd/glossc/goport/internal/obj"
+	"cmd/glossc/goport/internal/objabi"
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+// These modes say which kind of object file to generate.
+// The default use of the toolchain is to set both bits,
+// generating a combined compiler+linker object, one that
+// serves to describe the package to both the compiler and the linker.
+// In fact the compiler and linker read nearly disjoint sections of
+// that file, though, so in a distributed build setting it can be more
+// efficient to split the output into two files, supplying the compiler
+// object only to future compilations and the linker object only to
+// future links.
+//
+// By default a combined object is written, but if -linkobj is specified
+// on the command line then the default -o output is a compiler object
+// and the -linkobj output is a linker object.
+const (
+	modeCompilerObj = 1
+	modeLinkerObj = 2
+)
+
+fn dumpobj() {
+	if base.flag.linkObj == "" {
+		dumpobj1(base.flag.lowerO, modeCompilerObj|modeLinkerObj)
+		return
+	}
+	dumpobj1(base.flag.lowerO, modeCompilerObj)
+	dumpobj1(base.flag.linkObj, modeLinkerObj)
+}
+
+fn dumpobj1(outfile string, mode int) {
+	bout, err := bio.create(outfile)
+	if err != nil {
+		base.flushErrors()
+		fmt.printf("can't create %s: %v\n", outfile, err)
+		base.errorExit()
+	}
+
+	bout.writer.writeString("!<arch>\n")
+
+	if mode&modeCompilerObj != 0 {
+		start := startArchiveEntry(bout)
+		dumpCompilerObj(bout)
+		finishArchiveEntry(bout, start, "__.PKGDEF")
+	}
+	if mode&modeLinkerObj != 0 {
+		start := startArchiveEntry(bout)
+		dumpLinkerObj(bout)
+		finishArchiveEntry(bout, start, "_go_.o")
+	}
+
+	if err := bout.close(); err != nil {
+		base.flushErrors()
+		fmt.printf("error while writing to file %s: %v\n", outfile, err)
+		base.errorExit()
+	}
+}
+
+fn printObjHeader(bout *bio.Writer) {
+	bout.writer.writeString(objabi.headerString())
+	if base.flag.buildID != "" {
+		fmt.fprintf(bout, "build id %q\n", base.flag.buildID)
+	}
+	if types.localPkg.name == "main" {
+		fmt.fprintf(bout, "main\n")
+	}
+	fmt.fprintf(bout, "\n") // header ends with blank line
+}
+
+fn startArchiveEntry(bout *bio.Writer) i64 {
+	var arhdr [archive.headerSize]byte
+	bout.writer.write(arhdr[:])
+	return bout.offset()
+}
+
+fn finishArchiveEntry(bout *bio.Writer, start i64, name string) {
+	bout.writer.flush()
+	size := bout.offset() - start
+	if size&1 != 0 {
+		bout.writer.writeByte(0)
+	}
+	bout.mustSeek(start-archive.headerSize, 0)
+
+	var arhdr [archive.headerSize]byte
+	archive.formatHeader(arhdr[:], name, size)
+	bout.writer.write(arhdr[:])
+	bout.writer.flush()
+	bout.mustSeek(start+size+(size&1), 0)
+}
+
+fn dumpCompilerObj(bout *bio.Writer) {
+	printObjHeader(bout)
+	noder.writeExports(bout)
+}
+
+fn dumpdata() {
+	reflectdata.writeGCSymbols()
+	reflectdata.writePluginTable()
+	dumpembeds()
+
+	if reflectdata.zeroSize > 0 {
+		zero := base.pkgLinksym("go:map", "zero", obj.abi0)
+		objw.global(zero, i32(reflectdata.zeroSize), obj.dupok|obj.rodata)
+		zero.attribute.set(obj.attrStatic, true)
+	}
+
+	staticdata.writeFuncSyms()
+	addGCLocals()
+}
+
+fn dumpLinkerObj(bout *bio.Writer) {
+	printObjHeader(bout)
+
+	if len(typecheck.target.cgoPragmas) != 0 {
+		// write empty export section; must be before cgo section
+		fmt.fprintf(bout, "\n$$\n\n$$\n\n")
+		fmt.fprintf(bout, "\n$$  // cgo\n")
+		if err := json.newEncoder(bout).encode(typecheck.target.cgoPragmas); err != nil {
+			base.fatalf("serializing pragcgobuf: %v", err)
+		}
+		fmt.fprintf(bout, "\n$$\n\n")
+	}
+
+	fmt.fprintf(bout, "\n!\n")
+
+	obj.writeObjFile(base.ctxt, bout)
+}
+
+fn dumpGlobal(n *ir.Name) {
+	if n.miniExpr.Type() == nil {
+		base.fatalf("external %v nil type\n", n)
+	}
+	if n.class == ir.pfunc {
+		return
+	}
+	if n.sym().pkg != types.localPkg {
+		return
+	}
+	types.calcSize(n.miniExpr.Type())
+	ggloblnod(n)
+	if n.coverageAuxVar() || n.linksym().attribute.static() {
+		return
+	}
+	base.ctxt.dwarfGlobal(types.typeSymName(n.miniExpr.Type()), n.linksym())
+}
+
+fn dumpGlobalConst(n *ir.Name) {
+	// only export typed constants
+	t := n.miniExpr.Type()
+	if t == nil {
+		return
+	}
+	if n.sym().pkg != types.localPkg {
+		return
+	}
+	// only export integer constants for now
+	if !t.isInteger() {
+		return
+	}
+	v := n.val()
+	if t.isUntyped() {
+		// Export untyped integers as int (if they fit).
+		t = types.types[types.tint]
+		if ir.constOverflow(v, t) {
+			return
+		}
+	} else {
+		// If the type of the constant is an instantiated generic, we need to emit
+		// that type so the linker knows about it. See issue 51245.
+		_ = reflectdata.typeLinksym(t)
+	}
+	base.ctxt.dwarfIntConst(n.sym().name, types.typeSymName(t), ir.intVal(t, v))
+}
+
+// addGCLocals adds gcargs, gclocals, gcregs, and stack object symbols to Ctxt.Data.
+//
+// This is done during the sequential phase after compilation, since
+// global symbols can't be declared during parallel compilation.
+fn addGCLocals() {
+	for _, s := range base.ctxt.text {
+		fn_ := s.Func()
+		if fn_ == nil {
+			continue
+		}
+		for _, gcsym := range []*obj.LSym([fn_.gcArgs, fn_.gcLocals]) {
+			if gcsym != nil && !gcsym.attribute.onList() {
+				objw.global(gcsym, i32(len(gcsym.p)), obj.rodata|obj.dupok)
+			}
+		}
+		if x := fn_.stackObjects; x != nil {
+			objw.global(x, i32(len(x.p)), obj.rodata)
+			x.attribute.set(obj.attrStatic, true)
+		}
+		if x := fn_.openCodedDeferInfo; x != nil {
+			objw.global(x, i32(len(x.p)), obj.rodata|obj.dupok)
+		}
+		if x := fn_.argInfo; x != nil {
+			objw.global(x, i32(len(x.p)), obj.rodata|obj.dupok)
+			x.attribute.set(obj.attrStatic, true)
+		}
+		if x := fn_.argLiveInfo; x != nil {
+			objw.global(x, i32(len(x.p)), obj.rodata|obj.dupok)
+			x.attribute.set(obj.attrStatic, true)
+		}
+		if x := fn_.wrapInfo; x != nil && !x.attribute.onList() {
+			objw.global(x, i32(len(x.p)), obj.rodata|obj.dupok)
+			x.attribute.set(obj.attrStatic, true)
+		}
+		for _, jt := range fn_.jumpTables {
+			objw.global(jt.sym, i32(len(jt.targets)*base.ctxt.arch.arch.ptrSize), obj.rodata)
+		}
+	}
+}
+
+fn ggloblnod(nam *ir.Name) {
+	s := nam.linksym()
+
+	// main_inittask and runtime_inittask in package runtime (and in
+	// test/initempty.go) aren't real variable declarations, but
+	// linknamed variables pointing to the compiler's generated
+	// .inittask symbol. The real symbol was already written out in
+	// pkginit.Task, so we need to avoid writing them out a second time
+	// here, otherwise base.Ctxt.Globl will fail.
+	if strings.hasSuffix(s.name, "..inittask") && s.attribute.onList() {
+		return
+	}
+
+	s.gotype = reflectdata.typeLinksym(nam.miniExpr.Type())
+	flags := 0
+	if nam.readonly() {
+		flags = obj.rodata
+	}
+	if nam.miniExpr.Type() != nil && !nam.miniExpr.Type().hasPointers() {
+		flags |= obj.noptr
+	}
+	size := nam.miniExpr.Type().size()
+	linkname := nam.sym().linkname
+	name := nam.sym().name
+
+	var saveType objabi.SymKind
+	if nam.coverageAuxVar() {
+		saveType = s.Type
+	}
+
+	// We've skipped linkname'd globals's instrument, so we can skip them here as well.
+	if base.flag.aSan && linkname == "" && pkginit.instrumentGlobalsMap[name] != nil {
+		// Write the new size of instrumented global variables that have
+		// trailing redzones into object file.
+		rzSize := pkginit.getRedzoneSizeForGlobal(size)
+		sizeWithRZ := rzSize + size
+		base.ctxt.globl(s, sizeWithRZ, flags)
+	} else {
+		base.ctxt.globl(s, size, flags)
+	}
+	if nam.libfuzzer8BitCounter() {
+		s.Type = objabi.slibfuzzer_8BIT_COUNTER
+	}
+	if nam.coverageAuxVar() && saveType == objabi.scoverage_COUNTER {
+		// restore specialized counter type (which Globl call above overwrote)
+		s.Type = saveType
+	}
+	if nam.sym().linkname != "" {
+		// Make sure linkname'd symbol is non-package. When a symbol is
+		// both imported and linkname'd, s.Pkg may not set to "_" in
+		// types.Sym.Linksym because LSym already exists. Set it here.
+		s.pkg = "_"
+	}
+}
+
+fn dumpembeds() {
+	for _, v := range typecheck.target.embeds {
+		staticdata.writeEmbed(v)
+	}
+}

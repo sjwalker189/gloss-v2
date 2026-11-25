@@ -1,0 +1,436 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package gc
+
+import (
+	"bufio"
+	"bytes"
+	"cmd/glossc/goport/base"
+	"cmd/glossc/goport/bloop"
+	"cmd/glossc/goport/coverage"
+	"cmd/glossc/goport/deadlocals"
+	"cmd/glossc/goport/dwarfgen"
+	"cmd/glossc/goport/escape"
+	"cmd/glossc/goport/inline"
+	"cmd/glossc/goport/inline/interleaved"
+	"cmd/glossc/goport/ir"
+	"cmd/glossc/goport/logopt"
+	"cmd/glossc/goport/loopvar"
+	"cmd/glossc/goport/noder"
+	"cmd/glossc/goport/pgoir"
+	"cmd/glossc/goport/pkginit"
+	"cmd/glossc/goport/reflectdata"
+	"cmd/glossc/goport/rttype"
+	"cmd/glossc/goport/slice"
+	"cmd/glossc/goport/ssa"
+	"cmd/glossc/goport/ssagen"
+	"cmd/glossc/goport/staticinit"
+	"cmd/glossc/goport/typecheck"
+	"cmd/glossc/goport/types"
+	"cmd/glossc/goport/internal/dwarf"
+	"cmd/glossc/goport/internal/obj"
+	"cmd/glossc/goport/internal/objabi"
+	"cmd/glossc/goport/internal/src"
+	"cmd/internal/telemetry/counter"
+	"flag"
+	"fmt"
+	"internal/buildcfg"
+	"log"
+	"os"
+	"runtime"
+)
+
+// handlePanic ensures that we print out an "internal compiler error" for any panic
+// or runtime exception during front-end compiler processing (unless there have
+// already been some compiler errors). It may also be invoked from the explicit panic in
+// hcrash(), in which case, we pass the panic on through.
+fn handlePanic() {
+	ir.closeHTMLWriters()
+	noder.closeHTMLWriters()
+	if err := recover(); err != nil {
+		if err == "-h" {
+			// Force real panic now with -h option (hcrash) - the error
+			// information will have already been printed.
+			panic(err)
+		}
+		base.fatalf("panic: %v", err)
+	}
+}
+
+// Main parses flags and Go source files specified in the command-line
+// arguments, type-checks the parsed Go package, compiles functions to machine
+// code, and finally writes the compiled package definition to disk.
+pub fn Main(archInit fn(*ssagen.ArchInfo)) {
+	base.timer.start("fe", "init")
+	counter.open()
+	counter.inc("compile/invocations")
+
+	defer handlePanic()
+
+	archInit(&ssagen.arch)
+
+	base.ctxt = obj.linknew(ssagen.arch.linkArch)
+	base.ctxt.diagFunc = base.errorf
+	base.ctxt.diagFlush = base.flushErrors
+	base.ctxt.bso = bufio.newWriter(os.stdout)
+
+	// UseBASEntries is preferred because it shaves about 2% off build time, but LLDB, dsymutil, and dwarfdump
+	// on Darwin don't support it properly, especially since macOS 10.14 (Mojave).  This is exposed as a flag
+	// to allow testing with LLVM tools on Linux, and to help with reporting this bug to the LLVM project.
+	// See bugs 31188 and 21945 (CLs 170638, 98075, 72371).
+	base.ctxt.useBASEntries = base.ctxt.headtype != objabi.hdarwin
+
+	base.debugSSA = ssa.phaseOption
+	base.parseFlags()
+
+	if flagGCStart := base.debug.gcStart; flagGCStart > 0 || // explicit flags overrides environment variable disable of GC boost
+		os.getenv("GOGC") == "" && os.getenv("GOMEMLIMIT") == "" && base.flag.lowerC != 1 { // explicit GC knobs or no concurrency implies default heap
+		startHeapMB := i64(128)
+		if flagGCStart > 0 {
+			startHeapMB = i64(flagGCStart)
+		}
+		base.adjustStartingHeap(u64(startHeapMB)<<20, 0, 0, 0, base.debug.gcAdjust == 1)
+	}
+
+	types.localPkg = types.newPkg(base.ctxt.pkgpath, "")
+
+	// pseudo-package, for scoping
+	types.builtinPkg = types.newPkg("go.builtin", "") // TODO(gri) name this package go.builtin?
+	types.builtinPkg.prefix = "go:builtin"
+
+	// pseudo-package, accessed by import "unsafe"
+	types.unsafePkg = types.newPkg("unsafe", "unsafe")
+
+	// Pseudo-package that contains the compiler's builtin
+	// declarations for package runtime. These are declared in a
+	// separate package to avoid conflicts with package runtime's
+	// actual declarations, which may differ intentionally but
+	// insignificantly.
+	ir.pkgs.runtime = types.newPkg("go.runtime", "runtime")
+	ir.pkgs.runtime.prefix = "runtime"
+
+	// Pseudo-package that contains the compiler's builtin
+	// declarations for maps.
+	ir.pkgs.internalMaps = types.newPkg("go.internal/runtime/maps", "internal/runtime/maps")
+	ir.pkgs.internalMaps.prefix = "internal/runtime/maps"
+
+	// pseudo-packages used in symbol tables
+	ir.pkgs.itab = types.newPkg("go.itab", "go.itab")
+	ir.pkgs.itab.prefix = "go:itab"
+
+	// pseudo-package used for methods with anonymous receivers
+	ir.pkgs.Go = types.newPkg("go", "")
+
+	// pseudo-package for use with code coverage instrumentation.
+	ir.pkgs.coverage = types.newPkg("go.coverage", "runtime/coverage")
+	ir.pkgs.coverage.prefix = "runtime/coverage"
+
+	// Record flags that affect the build result. (And don't
+	// record flags that don't, since that would cause spurious
+	// changes in the binary.)
+	dwarfgen.recordFlags("B", "N", "l", "msan", "race", "asan", "shared", "dynlink", "dwarf", "dwarflocationlists", "dwarfbasentries", "smallframes", "spectre")
+
+	if !base.enableTrace && base.flag.lowerT {
+		log.fatalf("compiler not built with support for -t")
+	}
+
+	// Enable inlining (after RecordFlags, to avoid recording the rewritten -l).  For now:
+	//	default: inlining on.  (Flag.LowerL == 1)
+	//	-l: inlining off  (Flag.LowerL == 0)
+	//	-l=2, -l=3: inlining on again, with extra debugging (Flag.LowerL > 1)
+	if base.flag.lowerL <= 1 {
+		base.flag.lowerL = 1 - base.flag.lowerL
+	}
+
+	if base.flag.smallFrames {
+		ir.maxStackVarSize = 64 * 1024
+		ir.maxImplicitStackVarSize = 16 * 1024
+	}
+
+	if base.flag.dwarf {
+		base.ctxt.debugInfo = dwarfgen.info
+		base.ctxt.genAbstractFunc = dwarfgen.abstractFunc
+		base.ctxt.dwFixups = obj.newDwarfFixupTable(base.ctxt)
+	} else {
+		// turn off inline generation if no dwarf at all
+		base.flag.genDwarfInl = 0
+		base.ctxt.flag_locationlists = false
+	}
+	if base.ctxt.flag_locationlists && len(base.ctxt.arch.dwarfRegisters) == 0 {
+		log.fatalf("location lists requested but register mapping not available on %v", base.ctxt.arch.arch.name)
+	}
+
+	types.parseLangFlag()
+
+	symABIs := ssagen.newSymABIs()
+	if base.flag.symABIs != "" {
+		symABIs.readSymABIs(base.flag.symABIs)
+	}
+
+	if objabi.lookupPkgSpecial(base.ctxt.pkgpath).noInstrument {
+		base.flag.race = false
+		base.flag.mSan = false
+		base.flag.aSan = false
+	}
+
+	ssagen.arch.linkArch.init(base.ctxt)
+	startProfile()
+	if base.flag.race || base.flag.mSan || base.flag.aSan {
+		base.flag.cfg.instrumenting = true
+	}
+	if base.flag.dwarf {
+		dwarf.enableLogging(base.debug.dwarfInl != 0)
+	}
+	if base.debug.softFloat != 0 {
+		ssagen.arch.softFloat = true
+	}
+
+	if base.flag.json != "" { // parse version,destination from json logging optimization.
+		logopt.logJsonOption(base.flag.json)
+	}
+
+	ir.escFmt = escape.fmt
+	ir.isIntrinsicCall = ssagen.isIntrinsicCall
+	ir.isIntrinsicSym = ssagen.isIntrinsicSym
+	inline.ssaDumpInline = ssagen.dumpInline
+	ssagen.initEnv()
+
+	types.ptrSize = ssagen.arch.linkArch.arch.ptrSize
+	types.regSize = ssagen.arch.linkArch.arch.regSize
+	types.maxWidth = ssagen.arch.maxwidth
+
+	typecheck.target = &ir.Package()
+
+	base.autogeneratedPos = makePos(src.newFileBase("<autogenerated>", "<autogenerated>"), 1, 0)
+
+	typecheck.initUniverse()
+	typecheck.initRuntime()
+	rttype.init()
+
+	// Some intrinsics (notably, the simd intrinsics) mention
+	// types "eagerly", thus ssagen must be initialized AFTER
+	// the type system is ready.
+	ssagen.initTables()
+
+	// Parse and typecheck input.
+	noder.loadPackage(flag.args())
+
+	// As a convenience to users (toolchain maintainers, in particular),
+	// when compiling a package named "main", we default the package
+	// path to "main" if the -p flag was not specified.
+	if base.ctxt.pkgpath == obj.unlinkablePkg && types.localPkg.name == "main" {
+		base.ctxt.pkgpath = "main"
+		types.localPkg.path = "main"
+		types.localPkg.prefix = "main"
+	}
+
+	dwarfgen.recordPackageName()
+
+	// Prepare for backend processing.
+	ssagen.initConfig()
+
+	// Apply coverage fixups, if applicable.
+	coverage.fixup()
+
+	// Read profile file and build profile-graph and weighted-call-graph.
+	base.timer.start("fe", "pgo-load-profile")
+	var profile *pgoir.Profile
+	if base.flag.pgoProfile != "" {
+		var err error
+		profile, err = pgoir.new(base.flag.pgoProfile)
+		if err != nil {
+			log.fatalf("%s: PGO error: %v", base.flag.pgoProfile, err)
+		}
+	}
+
+	for _, fn_ := range typecheck.target.funcs {
+		if ir.matchAstDump(fn_, "start") {
+			ir.astDump(fn_, "start, "+ir.funcName(fn_))
+		}
+	}
+
+	// Apply bloop markings.
+	bloop.walk(typecheck.target)
+
+	// Interleaved devirtualization and inlining.
+	base.timer.start("fe", "devirtualize-and-inline")
+	interleaved.devirtualizeAndInlinePackage(typecheck.target, profile)
+
+	for _, fn_ := range typecheck.target.funcs {
+		if ir.matchAstDump(fn_, "devirtualize-and-inline") {
+			ir.astDump(fn_, "devirtualize-and-inline, "+ir.funcName(fn_))
+		}
+	}
+
+	// Gloss: replace clone and cmp of known types by generated functions.
+	// This must happen after inlining, which copies function bodies from
+	// the export data rather than from the IR.
+	reflectdata.glossDeepCalls(typecheck.target)
+
+	noder.makeWrappers(typecheck.target) // must happen after inlining
+
+	// Get variable capture right in for loops.
+	var transformed []loopvar.VarAndLoop
+	for _, fn_ := range typecheck.target.funcs {
+		transformed = append(transformed, loopvar.forCapture(fn_)...)
+	}
+	ir.curFunc = nil
+
+	// Build init task, if needed.
+	pkginit.makeTask()
+
+	// Generate ABI wrappers. Must happen before escape analysis
+	// and doesn't benefit from dead-coding or inlining.
+	symABIs.genABIWrappers()
+
+	deadlocals.funcs(typecheck.target.funcs)
+
+	// Escape analysis.
+	// Required for moving heap allocations onto stack,
+	// which in turn is required by the closure implementation,
+	// which stores the addresses of stack variables into the closure.
+	// If the closure does not escape, it needs to be on the stack
+	// or else the stack copier will not update it.
+	// Large values are also moved off stack in escape analysis;
+	// because large values may contain pointers, it must happen early.
+	base.timer.start("fe", "escapes")
+	escape.funcs(typecheck.target.funcs)
+
+	slice.funcs(typecheck.target.funcs)
+
+	loopvar.logTransformations(transformed)
+
+	// Collect information for go:nowritebarrierrec
+	// checking. This must happen before transforming closures during Walk
+	// We'll do the final check after write barriers are
+	// inserted.
+	if base.flag.compilingRuntime {
+		ssagen.enableNoWriteBarrierRecCheck()
+	}
+
+	ir.curFunc = nil
+
+	reflectdata.writeBasicTypes()
+
+	// Compile top-level declarations.
+	//
+	// There are cyclic dependencies between all of these phases, so we
+	// need to iterate all of them until we reach a fixed point.
+	base.timer.start("be", "compilefuncs")
+	for nextFunc, nextExtern := 0, 0; ; {
+		reflectdata.writeRuntimeTypes()
+
+		if nextExtern < len(typecheck.target.externs) {
+			switch n := typecheck.target.externs[nextExtern]; n.miniExpr.miniNode.op() {
+			case ir.oname:
+				dumpGlobal(n)
+			case ir.oliteral:
+				dumpGlobalConst(n)
+			case ir.otype:
+				reflectdata.needRuntimeType(n.miniExpr.Type())
+			}
+			nextExtern++
+			continue
+		}
+
+		if nextFunc < len(typecheck.target.funcs) {
+			enqueueFunc(typecheck.target.funcs[nextFunc], symABIs)
+			nextFunc++
+			continue
+		}
+
+		// The SSA backend supports using multiple goroutines, so keep it
+		// as late as possible to maximize how much work we can batch and
+		// process concurrently.
+		if len(compilequeue) != 0 {
+			compileFunctions(profile)
+			continue
+		}
+
+		// Finalize DWARF inline routine DIEs, then explicitly turn off
+		// further DWARF inlining generation to avoid problems with
+		// generated method wrappers.
+		//
+		// Note: The DWARF fixup code for inlined calls currently doesn't
+		// allow multiple invocations, so we intentionally run it just
+		// once after everything else. Worst case, some generated
+		// functions have slightly larger DWARF DIEs.
+		if base.ctxt.dwFixups != nil {
+			base.ctxt.dwFixups.finalize(base.ctxt.pkgpath, base.debug.dwarfInl != 0)
+			base.ctxt.dwFixups = nil
+			base.flag.genDwarfInl = 0
+			continue // may have called reflectdata.TypeLinksym (#62156)
+		}
+
+		break
+	}
+
+	base.timer.addEvent(i64(len(typecheck.target.funcs)), "funcs")
+
+	if base.flag.compilingRuntime {
+		// Write barriers are now known. Check the call graph.
+		ssagen.noWriteBarrierRecCheck()
+	}
+
+	// Add keep relocations for global maps.
+	if base.debug.wrapGlobalMapCtl != 1 {
+		staticinit.addKeepRelocations()
+	}
+
+	// Write object data to disk.
+	base.timer.start("be", "dumpobj")
+	dumpdata()
+	base.ctxt.numberSyms()
+	dumpobj()
+	if base.flag.asmHdr != "" {
+		dumpasmhdr()
+	}
+
+	ssagen.checkLargeStacks()
+	typecheck.checkFuncStack()
+
+	if len(compilequeue) != 0 {
+		base.fatalf("%d uncompiled functions", len(compilequeue))
+	}
+
+	logopt.flushLoggedOpts(base.ctxt, base.ctxt.pkgpath)
+	base.exitIfErrors()
+
+	base.flushErrors()
+	base.timer.stop()
+
+	if base.flag.bench != "" {
+		if err := writebench(base.flag.bench); err != nil {
+			log.fatalf("cannot write benchmark data: %v", err)
+		}
+	}
+}
+
+fn writebench(filename string) error {
+	f, err := os.openFile(filename, os.o_WRONLY|os.o_CREATE|os.o_APPEND, 0666).get()
+	if err != nil {
+		return err
+	}
+
+	var buf bytes.Buffer
+	fmt.fprintln(&buf, "commit:", buildcfg.version)
+	fmt.fprintln(&buf, "goos:", runtime.goos)
+	fmt.fprintln(&buf, "goarch:", runtime.goarch)
+	base.timer.write(&buf, "BenchmarkCompile:"+base.ctxt.pkgpath+":")
+
+	n, err := f.write(buf.bytes())
+	if err != nil {
+		return err
+	}
+	if n != buf.len() {
+		panic("bad writer")
+	}
+
+	return f.close()
+}
+
+fn makePos(b *src.PosBase, line, col uint) src.XPos {
+	return base.ctxt.posTable.xPos(src.makePos(b, line, col))
+}

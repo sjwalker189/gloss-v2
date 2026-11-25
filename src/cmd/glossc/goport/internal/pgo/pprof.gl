@@ -1,0 +1,146 @@
+// Copyright 2024 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package pgo contains the compiler-agnostic portions of PGO profile handling.
+// Notably, parsing pprof profiles and serializing/deserializing from a custom
+// intermediate representation.
+package pgo
+
+import (
+	"errors"
+	"fmt"
+	"internal/profile"
+	"io"
+	"sort"
+)
+
+// FromPProf parses Profile from a pprof profile.
+pub fn fromPProf(r io.Reader) (*Profile, error) {
+	p, err := profile.parse(r)
+	if errors.Is(err, profile.errNoData) {
+		// Treat a completely empty file the same as a profile with no
+		// samples: nothing to do.
+		return emptyProfile(), nil
+	} else if err != nil {
+		return nil, fmt.errorf("error parsing profile: %w", err)
+	}
+
+	if len(p.sample) == 0 {
+		// We accept empty profiles, but there is nothing to do.
+		return emptyProfile(), nil
+	}
+
+	valueIndex := -1
+	for i, s := range p.sampleType {
+		// Samples count is the raw data collected, and CPU nanoseconds is just
+		// a scaled version of it, so either one we can find is fine.
+		if (s.Type == "samples" && s.unit == "count") ||
+			(s.Type == "cpu" && s.unit == "nanoseconds") {
+			valueIndex = i
+			break
+		}
+	}
+
+	if valueIndex == -1 {
+		return nil, fmt.errorf(`profile does not contain a sample index with value/type "samples/count" or cpu/nanoseconds"`)
+	}
+
+	g := profile.newGraph(p, &profile.Options(
+		sampleValue: fn(v []i64) i64 { return v[valueIndex] },
+	))
+
+	if len(g.nodes) == 0 {
+		// If all sample values are 0, the graph will have no nodes.
+		// In this case, treat it as an empty profile.
+		return emptyProfile(), nil
+	}
+
+	namedEdgeMap, totalWeight, err := createNamedEdgeMap(g)
+	if err != nil {
+		return nil, err
+	}
+
+	if totalWeight == 0 {
+		return emptyProfile(), nil // accept but ignore profile with no samples.
+	}
+
+	return &Profile(
+		totalWeight:  totalWeight,
+		namedEdgeMap: namedEdgeMap,
+	), nil
+}
+
+// createNamedEdgeMap builds a map of callsite-callee edge weights from the
+// profile-graph.
+//
+// Caller should ignore the profile if totalWeight == 0.
+fn createNamedEdgeMap(g *profile.Graph) (edgeMap NamedEdgeMap, totalWeight i64, err error) {
+	seenStartLine := false
+
+	// Process graph and build various node and edge maps which will
+	// be consumed by AST walk.
+	weight := make(map<NamedCallEdge, i64>)
+	for _, n := range g.nodes {
+		seenStartLine = seenStartLine || n.info.startLine != 0
+
+		canonicalName := n.info.name
+		// Create the key to the nodeMapKey.
+		namedEdge := NamedCallEdge(
+			callerName:     canonicalName,
+			callSiteOffset: n.info.lineno - n.info.startLine,
+		)
+
+		for _, e := range n.out {
+			totalWeight += e.weightValue()
+			namedEdge.calleeName = e.dest.info.name
+			// Create new entry or increment existing entry.
+			weight[namedEdge] += e.weightValue()
+		}
+	}
+
+	if !seenStartLine {
+		// TODO(prattmic): If Function.start_line is missing we could
+		// fall back to using absolute line numbers, which is better
+		// than nothing.
+		return NamedEdgeMap(), 0, fmt.errorf("profile missing Function.start_line data (Go version of profiled application too old? Go 1.20+ automatically adds this to profiles)")
+	}
+	return postProcessNamedEdgeMap(weight, totalWeight)
+}
+
+fn sortByWeight(edges []NamedCallEdge, weight map<NamedCallEdge, i64>) {
+	sort.slice(edges, fn(i, j int) bool {
+		ei, ej := edges[i], edges[j]
+		if wi, wj := weight[ei], weight[ej]; wi != wj {
+			return wi > wj // want larger weight first
+		}
+		// same weight, order by name/line number
+		if ei.callerName != ej.callerName {
+			return ei.callerName < ej.callerName
+		}
+		if ei.calleeName != ej.calleeName {
+			return ei.calleeName < ej.calleeName
+		}
+		return ei.callSiteOffset < ej.callSiteOffset
+	})
+}
+
+fn postProcessNamedEdgeMap(weight map<NamedCallEdge, i64>, weightVal i64) (edgeMap NamedEdgeMap, totalWeight i64, err error) {
+	if weightVal == 0 {
+		return NamedEdgeMap(), 0, nil // accept but ignore profile with no samples.
+	}
+	byWeight := make([]NamedCallEdge, 0, len(weight))
+	for namedEdge := range weight {
+		byWeight = append(byWeight, namedEdge)
+	}
+	sortByWeight(byWeight, weight)
+
+	edgeMap = NamedEdgeMap(
+		weight:   weight,
+		byWeight: byWeight,
+	)
+
+	totalWeight = weightVal
+
+	return edgeMap, totalWeight, nil
+}

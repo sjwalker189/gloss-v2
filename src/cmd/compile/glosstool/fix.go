@@ -635,7 +635,7 @@ func (x *fixer) compositeLit(lit *syntax.CompositeLit, parent syntax.Node) {
 			}
 		}
 		short := lit.Type == nil ||
-			typ == under && !constArg && (expectsType(lit, parent) || len(lit.ElemList) > 0 && inferred)
+			!portKeepLitTypes && typ == under && !constArg && (expectsType(lit, parent) || len(lit.ElemList) > 0 && inferred)
 		if short {
 			if lit.Type != nil {
 				x.replace(x.off(syntax.StartPos(lit.Type)), lb+1, "["+body)
@@ -797,3 +797,8 @@ func (x *fixer) elidedType(lit *syntax.CompositeLit, parent syntax.Node) syntax.
 	}
 	return t
 }
+
+// portKeepLitTypes keeps the types of composite literals that give one
+// (glosstool port): []byte{c} passed as an any is []byte([c]), not the
+// list [c], whose type would be []int.
+var portKeepLitTypes bool
