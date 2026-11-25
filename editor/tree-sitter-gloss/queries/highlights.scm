@@ -119,6 +119,7 @@
   "type"
   "struct"
   "interface"
+  "extend"
 ] @keyword.type
 
 "fn" @keyword.function
@@ -284,6 +285,9 @@
 
 (interface_declaration
   name: (type_identifier) @type.definition)
+
+(extend_declaration
+  name: (type_identifier) @type)
 
 (import_names
   (identifier) @function)

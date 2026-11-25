@@ -109,6 +109,7 @@ module.exports = grammar(Go, {
       $.struct_declaration,
       $.enum_declaration,
       $.interface_declaration,
+      $.extend_declaration,
     ),
 
     // import "fmt" as format, import "fmt" as { printf, println },
@@ -187,6 +188,15 @@ module.exports = grammar(Go, {
         optional(terminator),
       )),
       '}',
+    ),
+
+    // extend File { fn readdir() ... }: methods of a type of the package
+    // declared in another file
+    extend_declaration: $ => seq(
+      'extend',
+      field('name', alias($.identifier, $.type_identifier)),
+      field('type_parameters', optional($.type_parameter_list)),
+      field('body', $.method_block),
     ),
 
     // type Celsius float { fn fahrenheit() float { ... } }
