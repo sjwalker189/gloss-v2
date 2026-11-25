@@ -1,0 +1,432 @@
+// Based on cmd/internal/obj/ppc64/obj9.go.
+//
+//	Copyright © 1994-1999 Lucent Technologies Inc.  All rights reserved.
+//	Portions Copyright © 1995-1997 C H Forsyth (forsyth@terzarima.net)
+//	Portions Copyright © 1997-1999 Vita Nuova Limited
+//	Portions Copyright © 2000-2008 Vita Nuova Holdings Limited (www.vitanuova.com)
+//	Portions Copyright © 2004,2006 Bruce Ellis
+//	Portions Copyright © 2005-2007 C H Forsyth (forsyth@terzarima.net)
+//	Revisions Copyright © 2000-2008 Lucent Technologies Inc. and others
+//	Portions Copyright © 2009 The Go Authors. All rights reserved.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+package s390x
+
+import (
+	"cmd/glossc/internal/obj"
+	"cmd/glossc/internal/sys"
+	"internal/abi"
+	"log"
+	"math"
+)
+
+fn progedit(ctxt *obj.Link, p *obj.Prog, newprog obj.ProgAlloc) {
+	p.from.class = 0
+	p.to.class = 0
+
+	c := Ctxtz(ctxt: ctxt, newprog: newprog)
+
+	// Rewrite BR/BL to symbol as TYPE_BRANCH.
+	switch p.as {
+	case ABR, ABL, obj.aret, obj.aduffzero, obj.aduffcopy:
+		if p.to.sym != nil {
+			p.to.Type = obj.type_BRANCH
+		}
+	}
+
+	// Rewrite float constants to values stored in memory unless they are +0.
+	switch p.as {
+	case AFMOVS:
+		if p.from.Type == obj.type_FCONST {
+			f32_ := f32(p.from.val.(f64))
+			if math.float32bits(f32_) == 0 { // +0
+				break
+			}
+			p.from.Type = obj.type_MEM
+			p.from.sym = ctxt.float32Sym(f32_)
+			p.from.name = obj.name_EXTERN
+			p.from.offset = 0
+		}
+
+	case AFMOVD:
+		if p.from.Type == obj.type_FCONST {
+			f64_ := p.from.val.(f64)
+			if math.float64bits(f64_) == 0 { // +0
+				break
+			}
+			p.from.Type = obj.type_MEM
+			p.from.sym = ctxt.float64Sym(f64_)
+			p.from.name = obj.name_EXTERN
+			p.from.offset = 0
+		}
+
+		// put constants not loadable by LOAD IMMEDIATE into memory
+	case AMOVD:
+		if p.from.Type == obj.type_CONST {
+			val := p.from.offset
+			if i64(i32(val)) != val &&
+				i64(u32(val)) != val &&
+				i64(u64(val)&(0xffffffff<<32)) != val {
+				p.from.Type = obj.type_MEM
+				p.from.sym = ctxt.int64Sym(p.from.offset)
+				p.from.name = obj.name_EXTERN
+				p.from.offset = 0
+			}
+		}
+	}
+
+	// Rewrite SUB constants into ADD.
+	switch p.as {
+	case ASUBC:
+		if p.from.Type == obj.type_CONST && isint32(-p.from.offset) {
+			p.from.offset = -p.from.offset
+			p.as = AADDC
+		}
+
+	case ASUB:
+		if p.from.Type == obj.type_CONST && isint32(-p.from.offset) {
+			p.from.offset = -p.from.offset
+			p.as = AADD
+		}
+	}
+
+	if c.ctxt.flag_dynlink {
+		c.rewriteToUseGot(p)
+	}
+}
+
+fn preprocess(ctxt *obj.Link, cursym *obj.LSym, newprog obj.ProgAlloc) {
+	// TODO(minux): add morestack short-cuts with small fixed frame-size.
+	if cursym.Func().text == nil || cursym.Func().text.link == nil {
+		return
+	}
+
+	c := Ctxtz(ctxt: ctxt, cursym: cursym, newprog: newprog)
+
+	p := c.cursym.Func().text
+	textstksiz := p.to.offset
+	if textstksiz == -8 {
+		// Compatibility hack.
+		p.from.sym.attribute.set(obj.attrNoFrame, true)
+		textstksiz = 0
+	}
+	if textstksiz%8 != 0 {
+		c.ctxt.diag("frame size %d not a multiple of 8", textstksiz)
+	}
+	if p.from.sym.attribute.noFrame() {
+		if textstksiz != 0 {
+			c.ctxt.diag("NOFRAME functions must have a frame size of 0, not %d", textstksiz)
+		}
+	}
+
+	c.cursym.Func().args = p.to.val.(i32)
+	c.cursym.Func().locals = i32(textstksiz)
+
+	/*
+	 * find leaf subroutines
+	 * strip NOPs
+	 * expand RET
+	 */
+
+	var q *obj.Prog
+	for p := c.cursym.Func().text; p != nil; p = p.link {
+		switch p.as {
+		case obj.atext:
+			q = p
+			p.mark |= LEAF
+
+		case ABL, ABCL:
+			q = p
+			c.cursym.Func().text.mark &^= LEAF
+			{
+q = p
+			p.mark |= BRANCH
+}
+
+		case ABC,
+			ABRC,
+			ABEQ,
+			ABGE,
+			ABGT,
+			ABLE,
+			ABLT,
+			ABLEU,
+			ABLTU,
+			ABNE,
+			ABR,
+			ABVC,
+			ABVS,
+			ACRJ,
+			ACGRJ,
+			ACLRJ,
+			ACLGRJ,
+			ACIJ,
+			ACGIJ,
+			ACLIJ,
+			ACLGIJ,
+			ACMPBEQ,
+			ACMPBGE,
+			ACMPBGT,
+			ACMPBLE,
+			ACMPBLT,
+			ACMPBNE,
+			ACMPUBEQ,
+			ACMPUBGE,
+			ACMPUBGT,
+			ACMPUBLE,
+			ACMPUBLT,
+			ACMPUBNE:
+			q = p
+			p.mark |= BRANCH
+
+		default:
+			q = p
+		}
+	}
+
+	autosize := i32(0)
+	var pLast *obj.Prog
+	var pPre *obj.Prog
+	var pPreempt *obj.Prog
+	var pCheck *obj.Prog
+	wasSplit := false
+	for p := c.cursym.Func().text; p != nil; p = p.link {
+		pLast = p
+		switch p.as {
+		case obj.atext:
+			autosize = i32(textstksiz)
+
+			if p.mark&LEAF != 0 && autosize == 0 {
+				// A leaf function with no locals has no frame.
+				p.from.sym.attribute.set(obj.attrNoFrame, true)
+			}
+
+			if !p.from.sym.attribute.noFrame() {
+				// If there is a stack frame at all, it includes
+				// space to save the LR.
+				autosize += i32(c.ctxt.arch.arch.fixedFrameSize)
+			}
+
+			if p.mark&LEAF != 0 && autosize < abi.stackSmall {
+				// A leaf function with a small stack can be marked
+				// NOSPLIT, avoiding a stack check.
+				p.from.sym.attribute.set(obj.attrNoSplit, true)
+			}
+
+			p.to.offset = i64(autosize)
+
+			q := p
+
+			if !p.from.sym.attribute.noSplit() {
+				p, pPreempt, pCheck = c.stacksplitPre(p, autosize) // emit pre part of split check
+				pPre = p
+				p = c.ctxt.endUnsafePoint(p, c.newprog, -1)
+				wasSplit = true //need post part of split
+			}
+
+			if autosize != 0 {
+				// Make sure to save link register for non-empty frame, even if
+				// it is a leaf function, so that traceback works.
+				// Store link register before decrementing SP, so if a signal comes
+				// during the execution of the function prologue, the traceback
+				// code will not see a half-updated stack frame.
+				// This sequence is not async preemptible, as if we open a frame
+				// at the current SP, it will clobber the saved LR.
+				q = c.ctxt.startUnsafePoint(p, c.newprog)
+
+				q = obj.appendp(q, c.newprog)
+				q.as = AMOVD
+				q.from.Type = obj.type_REG
+				q.from.reg = REG_LR
+				q.to.Type = obj.type_MEM
+				q.to.reg = REGSP
+				q.to.offset = i64(-autosize)
+
+				q = obj.appendp(q, c.newprog)
+				q.as = AMOVD
+				q.from.Type = obj.type_ADDR
+				q.from.offset = i64(-autosize)
+				q.from.reg = REGSP // not actually needed - REGSP is assumed if no reg is provided
+				q.to.Type = obj.type_REG
+				q.to.reg = REGSP
+				q.spadj = autosize
+
+				q = c.ctxt.endUnsafePoint(q, c.newprog, -1)
+
+				// On Linux, in a cgo binary we may get a SIGSETXID signal early on
+				// before the signal stack is set, as glibc doesn't allow us to block
+				// SIGSETXID. So a signal may land on the current stack and clobber
+				// the content below the SP. We store the LR again after the SP is
+				// decremented.
+				q = obj.appendp(q, c.newprog)
+				q.as = AMOVD
+				q.from.Type = obj.type_REG
+				q.from.reg = REG_LR
+				q.to.Type = obj.type_MEM
+				q.to.reg = REGSP
+				q.to.offset = 0
+			} else if c.cursym.Func().text.mark&LEAF == 0 {
+				// A very few functions that do not return to their caller
+				// (e.g. gogo) are not identified as leaves but still have
+				// no frame.
+				c.cursym.Func().text.mark |= LEAF
+			}
+
+			if c.cursym.Func().text.mark&LEAF != 0 {
+				c.cursym.attribute.set(obj.attrLeaf, true)
+				break
+			}
+
+		case obj.aret:
+			retTarget, retReg := p.to.sym, p.to.reg
+			if retReg == obj.reg_NONE {
+				retReg = REG_LR
+			}
+
+			if c.cursym.Func().text.mark&LEAF != 0 {
+				if autosize == 0 {
+					p.as = ABR
+					p.from = obj.Addr()
+					if retTarget == nil {
+						p.to.Type = obj.type_REG
+						p.to.reg = retReg
+					} else {
+						p.to.Type = obj.type_BRANCH
+						p.to.sym = retTarget
+					}
+					p.mark |= BRANCH
+					break
+				}
+
+				p.as = AADD
+				p.from.Type = obj.type_CONST
+				p.from.offset = i64(autosize)
+				p.to.Type = obj.type_REG
+				p.to.reg = REGSP
+				p.spadj = -autosize
+
+				q = obj.appendp(p, c.newprog)
+				q.as = ABR
+				q.from = obj.Addr()
+				if retTarget == nil {
+					q.to.Type = obj.type_REG
+					q.to.reg = retReg
+				} else {
+					q.to.Type = obj.type_BRANCH
+					q.to.sym = retTarget
+				}
+				q.mark |= BRANCH
+				q.spadj = autosize
+				break
+			}
+
+			p.as = AMOVD
+			p.from.Type = obj.type_MEM
+			p.from.reg = REGSP
+			p.from.offset = 0
+			p.to = obj.Addr(
+				Type: obj.type_REG,
+				reg:  REG_LR,
+			)
+
+			q = p
+
+			if autosize != 0 {
+				q = obj.appendp(q, c.newprog)
+				q.as = AADD
+				q.from.Type = obj.type_CONST
+				q.from.offset = i64(autosize)
+				q.to.Type = obj.type_REG
+				q.to.reg = REGSP
+				q.spadj = -autosize
+			}
+
+			q = obj.appendp(q, c.newprog)
+			q.as = ABR
+			q.from = obj.Addr()
+			if retTarget == nil {
+				q.to.Type = obj.type_REG
+				q.to.reg = retReg
+			} else {
+				q.to.Type = obj.type_BRANCH
+				q.to.sym = retTarget
+			}
+			q.mark |= BRANCH
+			q.spadj = autosize
+
+		case AADD:
+			if p.to.Type == obj.type_REG && p.to.reg == REGSP && p.from.Type == obj.type_CONST {
+				p.spadj = i32(-p.from.offset)
+			}
+
+		case obj.agetcallerpc:
+			if cursym.attribute.leaf() {
+				/* MOVD LR, Rd */
+				p.as = AMOVD
+				p.from.Type = obj.type_REG
+				p.from.reg = REG_LR
+			} else {
+				/* MOVD (RSP), Rd */
+				p.as = AMOVD
+				p.from.Type = obj.type_MEM
+				p.from.reg = REGSP
+			}
+		}
+
+		if p.to.Type == obj.type_REG && p.to.reg == REGSP && p.spadj == 0 {
+			f := c.cursym.Func()
+			if f.funcFlag&abi.funcFlagSPWrite == 0 {
+				c.cursym.Func().funcFlag |= abi.funcFlagSPWrite
+				if ctxt.debugvlog || !ctxt.isAsm {
+					ctxt.logf("auto-SPWRITE: %s\n", c.cursym.name)
+					if !ctxt.isAsm {
+						ctxt.diag("invalid auto-SPWRITE in non-assembly")
+						ctxt.diagFlush()
+						log.fatalf("bad SPWRITE")
+					}
+				}
+			}
+		}
+	}
+	if wasSplit {
+		c.stacksplitPost(pLast, pPre, pPreempt, pCheck, autosize) // emit post part of split check
+	}
+}
+
+var unaryDst = map<obj.As, bool>({
+	ASTCK:  true,
+	ASTCKC: true,
+	ASTCKE: true,
+	ASTCKF: true,
+	ANEG:   true,
+	ANEGW:  true,
+	AVONE:  true,
+	AVZERO: true,
+})
+
+pub var links390x = obj.LinkArch(
+	arch:           sys.archS390X,
+	init:           buildop,
+	preprocess:     preprocess,
+	assemble:       spanz,
+	progedit:       progedit,
+	unaryDst:       unaryDst,
+	dwarfRegisters: s390XDWARFRegisters,
+)

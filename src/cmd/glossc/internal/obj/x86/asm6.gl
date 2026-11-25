@@ -1,0 +1,5508 @@
+// Inferno utils/6l/span.c
+// https://bitbucket.org/inferno-os/inferno-os/src/master/utils/6l/span.c
+//
+//	Copyright © 1994-1999 Lucent Technologies Inc.  All rights reserved.
+//	Portions Copyright © 1995-1997 C H Forsyth (forsyth@terzarima.net)
+//	Portions Copyright © 1997-1999 Vita Nuova Limited
+//	Portions Copyright © 2000-2007 Vita Nuova Holdings Limited (www.vitanuova.com)
+//	Portions Copyright © 2004,2006 Bruce Ellis
+//	Portions Copyright © 2005-2007 C H Forsyth (forsyth@terzarima.net)
+//	Revisions Copyright © 2000-2007 Lucent Technologies Inc. and others
+//	Portions Copyright © 2009 The Go Authors. All rights reserved.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+package x86
+
+import (
+	"cmd/glossc/internal/obj"
+	"cmd/glossc/internal/objabi"
+	"cmd/glossc/internal/sys"
+	"encoding/binary"
+	"fmt"
+	"internal/buildcfg"
+	"log"
+	"strings"
+)
+
+var (
+	plan9privates *obj.LSym
+)
+
+// Instruction layout.
+
+// Loop alignment constants:
+// want to align loop entry to loopAlign-byte boundary,
+// and willing to insert at most maxLoopPad bytes of NOP to do so.
+// We define a loop entry as the target of a backward jump.
+//
+// gcc uses maxLoopPad = 10 for its 'generic x86-64' config,
+// and it aligns all jump targets, not just backward jump targets.
+//
+// As of 6/1/2012, the effect of setting maxLoopPad = 10 here
+// is very slight but negative, so the alignment is disabled by
+// setting MaxLoopPad = 0. The code is here for reference and
+// for future experiments.
+const (
+	loopAlign  = 16
+	maxLoopPad = 0
+)
+
+// Bit flags that are used to express jump target properties.
+const (
+	// branchBackwards marks targets that are located behind.
+	// Used to express jumps to loop headers.
+	branchBackwards = 1
+	// branchShort marks branches those target is close,
+	// with offset is in -128..127 range.
+	branchShort = 2
+	// branchLoopHead marks loop entry.
+	// Used to insert padding for misaligned loops.
+	branchLoopHead = 4
+)
+
+// opBytes holds optab encoding bytes.
+// Each ytab reserves fixed amount of bytes in this array.
+//
+// The size should be the minimal number of bytes that
+// are enough to hold biggest optab op lines.
+type OpBytes [31]u8
+
+pub struct Optab {
+	as     obj.As
+	ytab   []Ytab
+	prefix u8
+	op     OpBytes
+}
+
+struct Movtab {
+	as   obj.As
+	ft   u8
+	f3t  u8
+	tt   u8
+	code u8
+	op   [4]u8
+}
+
+pub const (
+	yxxx = 0
+	ynone = 1
+	yi0 = 2 // $0
+	yi1 = 3 // $1
+	yu2 = 4 // $x, x fits in uint2
+	yi8 = 5 // $x, x fits in int8
+	yu8 = 6 // $x, x fits in uint8
+	yu7 = 7 // $x, x in 0..127 (fits in both int8 and uint8)
+	ys32 = 8
+	yi32 = 9
+	yi64 = 10
+	yiauto = 11
+	yal = 12
+	ycl = 13
+	yax = 14
+	ycx = 15
+	yrb = 16
+	yrl = 17
+	yrl32 = 18 // Yrl on 32-bit system
+	yrf = 19
+	yf0 = 20
+	yrx = 21
+	ymb = 22
+	yml = 23
+	ym = 24
+	ybr = 25
+	ycs = 26
+	yss = 27
+	yds = 28
+	yes = 29
+	yfs = 30
+	ygs = 31
+	ygdtr = 32
+	yidtr = 33
+	yldtr = 34
+	ymsw = 35
+	ytask = 36
+	ycr0 = 37
+	ycr1 = 38
+	ycr2 = 39
+	ycr3 = 40
+	ycr4 = 41
+	ycr5 = 42
+	ycr6 = 43
+	ycr7 = 44
+	ycr8 = 45
+	ydr0 = 46
+	ydr1 = 47
+	ydr2 = 48
+	ydr3 = 49
+	ydr4 = 50
+	ydr5 = 51
+	ydr6 = 52
+	ydr7 = 53
+	ytr0 = 54
+	ytr1 = 55
+	ytr2 = 56
+	ytr3 = 57
+	ytr4 = 58
+	ytr5 = 59
+	ytr6 = 60
+	ytr7 = 61
+	ymr = 62
+	ymm = 63
+	yxr0 = 64          // X0 only. "<XMM0>" notation in Intel manual.
+	yxrEvexMulti4 = 65 // [ X<n> - X<n+3> ]; multisource YxrEvex
+	yxr = 66           // X0..X15
+	yxrEvex = 67       // X0..X31
+	yxm = 68
+	yxmEvex = 69       // YxrEvex+Ym
+	yxvm = 70          // VSIB vector array; vm32x/vm64x
+	yxvmEvex = 71      // Yxvm which permits High-16 X register as index.
+	yyrEvexMulti4 = 72 // [ Y<n> - Y<n+3> ]; multisource YyrEvex
+	yyr = 73           // Y0..Y15
+	yyrEvex = 74       // Y0..Y31
+	yym = 75
+	yymEvex = 76   // YyrEvex+Ym
+	yyvm = 77      // VSIB vector array; vm32y/vm64y
+	yyvmEvex = 78  // Yyvm which permits High-16 Y register as index.
+	yzrMulti4 = 79 // [ Z<n> - Z<n+3> ]; multisource YzrEvex
+	yzr = 80       // Z0..Z31
+	yzm = 81       // Yzr+Ym
+	yzvm = 82      // VSIB vector array; vm32z/vm64z
+	yk0 = 83       // K0
+	yknot0 = 84    // K1..K7; write mask
+	yk = 85        // K0..K7; used for KOP
+	ykm = 86       // Yk+Ym; used for KOP
+	ytls = 87
+	ytextsize = 88
+	yindir = 89
+	ymax = 90
+)
+
+pub const (
+	zxxx = 0
+	zlit = 1
+	zlitm_r = 2
+	zlitr_m = 3
+	zlit_m_r = 4
+	z_rp = 5
+	zbr = 6
+	zcall = 7
+	zcallcon = 8
+	zcallduff = 9
+	zcallind = 10
+	zcallindreg = 11
+	zib_ = 12
+	zib_rp = 13
+	zibo_m = 14
+	zibo_m_xm = 15
+	zil_ = 16
+	zil_rp = 17
+	ziq_rp = 18
+	zilo_m = 19
+	zjmp = 20
+	zjmpcon = 21
+	zloop = 22
+	zo_iw = 23
+	zm_o = 24
+	zm_r = 25
+	z_m_r = 26
+	zm2_r = 27
+	zm_r_xm = 28
+	zm_r_i_xm = 29
+	zm_r_xm_nr = 30
+	zr_m_xm_nr = 31
+	zibm_r = 32 // mmx1,mmx2/mem64,imm8
+	zibr_m = 33
+	zmb_r = 34
+	zaut_r = 35
+	zo_m = 36
+	zo_m64 = 37
+	zpseudo = 38
+	zr_m = 39
+	zr_m_xm = 40
+	zrp_ = 41
+	z_ib = 42
+	z_il = 43
+	zm_ibo = 44
+	zm_ilo = 45
+	zib_rr = 46
+	zil_rr = 47
+	zbyte = 48
+
+	zvex_rm_v_r = 49
+	zvex_rm_v_ro = 50
+	zvex_r_v_rm = 51
+	zvex_i_rm_vo = 52
+	zvex_v_rm_r = 53
+	zvex_i_rm_r = 54
+	zvex_i_r_v = 55
+	zvex_i_rm_v_r = 56
+	zvex = 57
+	zvex_rm_r_vo = 58
+	zvex_i_r_rm = 59
+	zvex_hr_rm_v_r = 60
+
+	zevex_first = 61
+	zevex_i_r_k_rm = 62
+	zevex_i_r_rm = 63
+	zevex_i_rm_k_r = 64
+	zevex_i_rm_k_vo = 65
+	zevex_i_rm_r = 66
+	zevex_i_rm_v_k_r = 67
+	zevex_i_rm_v_r = 68
+	zevex_i_rm_vo = 69
+	zevex_k_rmo = 70
+	zevex_r_k_rm = 71
+	zevex_r_v_k_rm = 72
+	zevex_r_v_rm = 73
+	zevex_rm_k_r = 74
+	zevex_rm_v_k_r = 75
+	zevex_rm_v_r = 76
+	zevex_last = 77
+
+	zmax = 78
+)
+
+pub const (
+	px   = 0
+	px1  = 1    // symbolic; exact value doesn't matter
+	p32  = 0x32 // 32-bit only
+	pe   = 0x66 // operand escape
+	pm   = 0x0f // 2byte opcode escape
+	pq   = 0xff // both escapes: 66 0f
+	pb   = 0xfe // byte operands
+	pf2  = 0xf2 // xmm escape 1: f2 0f
+	pf3  = 0xf3 // xmm escape 2: f3 0f
+	pef3 = 0xf5 // xmm escape 2 with 16-bit prefix: 66 f3 0f
+	pq3  = 0x67 // xmm escape 3: 66 48 0f
+	pq4  = 0x68 // xmm escape 4: 66 0F 38
+	pq4w = 0x69 // Pq4 with Rex.w 66 0F 38
+	pq5  = 0x6a // xmm escape 5: F3 0F 38
+	pq5w = 0x6b // Pq5 with Rex.w F3 0F 38
+	pfw  = 0xf4 // Pf3 with Rex.w: f3 48 0f
+	pw   = 0x48 // Rex.w
+	pw8  = 0x90 // symbolic; exact value doesn't matter
+	py   = 0x80 // defaults to 64-bit mode
+	py1  = 0x81 // symbolic; exact value doesn't matter
+	py3  = 0x83 // symbolic; exact value doesn't matter
+	pavx = 0x84 // symbolic; exact value doesn't matter
+
+	rxrEvex = 1 << 4 // AVX512 extension to REX.R/VEX.R
+	rxw     = 1 << 3 // =1, 64-bit operand size
+	rxr     = 1 << 2 // extend modrm reg
+	rxx     = 1 << 1 // extend sib index
+	rxb     = 1 << 0 // extend modrm r/m, sib base, or opcode reg
+)
+
+const (
+	// Encoding for VEX prefix in tables.
+	// The P, L, and W fields are chosen to match
+	// their eventual locations in the VEX prefix bytes.
+
+	// Encoding for VEX prefix in tables.
+	// The P, L, and W fields are chosen to match
+	// their eventual locations in the VEX prefix bytes.
+
+	// Using spare bit to make leading [E]VEX encoding byte different from
+	// 0x0f even if all other VEX fields are 0.
+	avxEscape = 1 << 6
+
+	// P field - 2 bits
+	vex66 = 1 << 0
+	vexF3 = 2 << 0
+	vexF2 = 3 << 0
+	// L field - 1 bit
+	vexLZ  = 0 << 2
+	vexLIG = 0 << 2
+	vex128 = 0 << 2
+	vex256 = 1 << 2
+	// W field - 1 bit
+	vexWIG = 0 << 7
+	vexW0  = 0 << 7
+	vexW1  = 1 << 7
+	// M field - 5 bits, but mostly reserved; we can store up to 3
+	vex0F   = 1 << 3
+	vex0F38 = 2 << 3
+	vex0F3A = 3 << 3
+)
+
+var ycover [ymax * ymax]u8
+
+var reg [MAXREG]int
+
+var regrex [MAXREG + 1]int
+
+var ynone_ = []Ytab([
+	(zlit, 1, ArgList([])),
+])
+
+var ytext = []Ytab([
+	(zpseudo, 0, ArgList([ymb, ytextsize])),
+	(zpseudo, 1, ArgList([ymb, yi32, ytextsize])),
+])
+
+var ynop = []Ytab([
+	(zpseudo, 0, ArgList([])),
+	(zpseudo, 0, ArgList([yiauto])),
+	(zpseudo, 0, ArgList([yml])),
+	(zpseudo, 0, ArgList([yrf])),
+	(zpseudo, 0, ArgList([yxr])),
+	(zpseudo, 0, ArgList([yiauto])),
+	(zpseudo, 0, ArgList([yml])),
+	(zpseudo, 0, ArgList([yrf])),
+	(zpseudo, 1, ArgList([yxr])),
+])
+
+var yfuncdata = []Ytab([
+	(zpseudo, 0, ArgList([yi32, ym])),
+])
+
+var ypcdata = []Ytab([
+	(zpseudo, 0, ArgList([yi32, yi32])),
+])
+
+var yxorb = []Ytab([
+	(zib_, 1, ArgList([yi32, yal])),
+	(zibo_m, 2, ArgList([yi32, ymb])),
+	(zr_m, 1, ArgList([yrb, ymb])),
+	(zm_r, 1, ArgList([ymb, yrb])),
+])
+
+var yaddl = []Ytab([
+	(zibo_m, 2, ArgList([yi8, yml])),
+	(zil_, 1, ArgList([yi32, yax])),
+	(zilo_m, 2, ArgList([yi32, yml])),
+	(zr_m, 1, ArgList([yrl, yml])),
+	(zm_r, 1, ArgList([yml, yrl])),
+])
+
+var yincl = []Ytab([
+	(z_rp, 1, ArgList([yrl])),
+	(zo_m, 2, ArgList([yml])),
+])
+
+var yincq = []Ytab([
+	(zo_m, 2, ArgList([yml])),
+])
+
+var ycmpb = []Ytab([
+	(z_ib, 1, ArgList([yal, yi32])),
+	(zm_ibo, 2, ArgList([ymb, yi32])),
+	(zm_r, 1, ArgList([ymb, yrb])),
+	(zr_m, 1, ArgList([yrb, ymb])),
+])
+
+var ycmpl = []Ytab([
+	(zm_ibo, 2, ArgList([yml, yi8])),
+	(z_il, 1, ArgList([yax, yi32])),
+	(zm_ilo, 2, ArgList([yml, yi32])),
+	(zm_r, 1, ArgList([yml, yrl])),
+	(zr_m, 1, ArgList([yrl, yml])),
+])
+
+var yshb = []Ytab([
+	(zo_m, 2, ArgList([yi1, ymb])),
+	(zibo_m, 2, ArgList([yu8, ymb])),
+	(zo_m, 2, ArgList([ycx, ymb])),
+])
+
+var yshl = []Ytab([
+	(zo_m, 2, ArgList([yi1, yml])),
+	(zibo_m, 2, ArgList([yu8, yml])),
+	(zo_m, 2, ArgList([ycl, yml])),
+	(zo_m, 2, ArgList([ycx, yml])),
+])
+
+var ytestl = []Ytab([
+	(zil_, 1, ArgList([yi32, yax])),
+	(zilo_m, 2, ArgList([yi32, yml])),
+	(zr_m, 1, ArgList([yrl, yml])),
+	(zm_r, 1, ArgList([yml, yrl])),
+])
+
+var ymovb = []Ytab([
+	(zr_m, 1, ArgList([yrb, ymb])),
+	(zm_r, 1, ArgList([ymb, yrb])),
+	(zib_rp, 1, ArgList([yi32, yrb])),
+	(zibo_m, 2, ArgList([yi32, ymb])),
+])
+
+var ybtl = []Ytab([
+	(zibo_m, 2, ArgList([yi8, yml])),
+	(zr_m, 1, ArgList([yrl, yml])),
+])
+
+var ymovw = []Ytab([
+	(zr_m, 1, ArgList([yrl, yml])),
+	(zm_r, 1, ArgList([yml, yrl])),
+	(zil_rp, 1, ArgList([yi32, yrl])),
+	(zilo_m, 2, ArgList([yi32, yml])),
+	(zaut_r, 2, ArgList([yiauto, yrl])),
+])
+
+var ymovl = []Ytab([
+	(zr_m, 1, ArgList([yrl, yml])),
+	(zm_r, 1, ArgList([yml, yrl])),
+	(zil_rp, 1, ArgList([yi32, yrl])),
+	(zilo_m, 2, ArgList([yi32, yml])),
+	(zm_r_xm, 1, ArgList([yml, ymr])), // MMX MOVD
+	(zr_m_xm, 1, ArgList([ymr, yml])), // MMX MOVD
+	(zm_r_xm, 2, ArgList([yml, yxr])), // XMM MOVD (32 bit)
+	(zr_m_xm, 2, ArgList([yxr, yml])), // XMM MOVD (32 bit)
+	(zaut_r, 2, ArgList([yiauto, yrl])),
+])
+
+var yret = []Ytab([
+	(zo_iw, 1, ArgList([])),
+	(zo_iw, 1, ArgList([yi32])),
+])
+
+var ymovq = []Ytab([
+	// valid in 32-bit mode
+	(zm_r_xm_nr, 1, ArgList([ym, ymr])),  // 0x6f MMX MOVQ (shorter encoding)
+	(zr_m_xm_nr, 1, ArgList([ymr, ym])),  // 0x7f MMX MOVQ
+	(zm_r_xm_nr, 2, ArgList([yxr, ymr])), // Pf2, 0xd6 MOVDQ2Q
+	(zm_r_xm_nr, 2, ArgList([yxm, yxr])), // Pf3, 0x7e MOVQ xmm1/m64 -> xmm2
+	(zr_m_xm_nr, 2, ArgList([yxr, yxm])), // Pe, 0xd6 MOVQ xmm1 -> xmm2/m64
+
+	// valid only in 64-bit mode, usually with 64-bit prefix
+	(zr_m, 1, ArgList([yrl, yml])),      // 0x89
+	(zm_r, 1, ArgList([yml, yrl])),      // 0x8b
+	(ziq_rp, 1, ArgList([yi64, yrl])),   // 0xb8 -- 32/64 bit immediate (Ziq_rp picks 5/7/10-byte form)
+	(zilo_m, 2, ArgList([yi32, yml])),   // 0xc7,(0)
+	(zm_r_xm, 1, ArgList([ymm, ymr])),   // 0x6e MMX MOVD
+	(zr_m_xm, 1, ArgList([ymr, ymm])),   // 0x7e MMX MOVD
+	(zm_r_xm, 2, ArgList([yml, yxr])),   // Pe, 0x6e MOVD xmm load
+	(zr_m_xm, 2, ArgList([yxr, yml])),   // Pe, 0x7e MOVD xmm store
+	(zaut_r, 1, ArgList([yiauto, yrl])), // 0 built-in LEAQ
+])
+
+var ymovbe = []Ytab([
+	(zlitm_r, 3, ArgList([ym, yrl])),
+	(zlitr_m, 3, ArgList([yrl, ym])),
+])
+
+var ym_rl = []Ytab([
+	(zm_r, 1, ArgList([ym, yrl])),
+])
+
+var yrl_m = []Ytab([
+	(zr_m, 1, ArgList([yrl, ym])),
+])
+
+var ymb_rl = []Ytab([
+	(zmb_r, 1, ArgList([ymb, yrl])),
+])
+
+var yml_rl = []Ytab([
+	(zm_r, 1, ArgList([yml, yrl])),
+])
+
+var yrl_ml = []Ytab([
+	(zr_m, 1, ArgList([yrl, yml])),
+])
+
+var yml_mb = []Ytab([
+	(zr_m, 1, ArgList([yrb, ymb])),
+	(zm_r, 1, ArgList([ymb, yrb])),
+])
+
+var yrb_mb = []Ytab([
+	(zr_m, 1, ArgList([yrb, ymb])),
+])
+
+var yxchg = []Ytab([
+	(z_rp, 1, ArgList([yax, yrl])),
+	(zrp_, 1, ArgList([yrl, yax])),
+	(zr_m, 1, ArgList([yrl, yml])),
+	(zm_r, 1, ArgList([yml, yrl])),
+])
+
+var ydivl = []Ytab([
+	(zm_o, 2, ArgList([yml])),
+])
+
+var ydivb = []Ytab([
+	(zm_o, 2, ArgList([ymb])),
+])
+
+var yimul = []Ytab([
+	(zm_o, 2, ArgList([yml])),
+	(zib_rr, 1, ArgList([yi8, yrl])),
+	(zil_rr, 1, ArgList([yi32, yrl])),
+	(zm_r, 2, ArgList([yml, yrl])),
+])
+
+var yimul3 = []Ytab([
+	(zibm_r, 2, ArgList([yi8, yml, yrl])),
+	(zibm_r, 2, ArgList([yi32, yml, yrl])),
+])
+
+var ybyte = []Ytab([
+	(zbyte, 1, ArgList([yi64])),
+])
+
+var yin = []Ytab([
+	(zib_, 1, ArgList([yi32])),
+	(zlit, 1, ArgList([])),
+])
+
+var yint = []Ytab([
+	(zib_, 1, ArgList([yi32])),
+])
+
+var ypushl = []Ytab([
+	(zrp_, 1, ArgList([yrl])),
+	(zm_o, 2, ArgList([ym])),
+	(zib_, 1, ArgList([yi8])),
+	(zil_, 1, ArgList([yi32])),
+])
+
+var ypopl = []Ytab([
+	(z_rp, 1, ArgList([yrl])),
+	(zo_m, 2, ArgList([ym])),
+])
+
+var ywrfsbase = []Ytab([
+	(zm_o, 2, ArgList([yrl])),
+])
+
+var yrdrand = []Ytab([
+	(zo_m, 2, ArgList([yrl])),
+])
+
+var yclflush = []Ytab([
+	(zo_m, 2, ArgList([ym])),
+])
+
+var ybswap = []Ytab([
+	(z_rp, 2, ArgList([yrl])),
+])
+
+var yscond = []Ytab([
+	(zo_m, 2, ArgList([ymb])),
+])
+
+var yjcond = []Ytab([
+	(zbr, 0, ArgList([ybr])),
+	(zbr, 0, ArgList([yi0, ybr])),
+	(zbr, 1, ArgList([yi1, ybr])),
+])
+
+var yloop = []Ytab([
+	(zloop, 1, ArgList([ybr])),
+])
+
+var ycall = []Ytab([
+	(zcallindreg, 0, ArgList([yml])),
+	(zcallindreg, 2, ArgList([yrx, yrx])),
+	(zcallind, 2, ArgList([yindir])),
+	(zcall, 0, ArgList([ybr])),
+	(zcallcon, 1, ArgList([yi32])),
+])
+
+var yduff = []Ytab([
+	(zcallduff, 1, ArgList([yi32])),
+])
+
+var yjmp = []Ytab([
+	(zo_m64, 2, ArgList([yml])),
+	(zjmp, 0, ArgList([ybr])),
+	(zjmpcon, 1, ArgList([yi32])),
+])
+
+var yfmvd = []Ytab([
+	(zm_o, 2, ArgList([ym, yf0])),
+	(zo_m, 2, ArgList([yf0, ym])),
+	(zm_o, 2, ArgList([yrf, yf0])),
+	(zo_m, 2, ArgList([yf0, yrf])),
+])
+
+var yfmvdp = []Ytab([
+	(zo_m, 2, ArgList([yf0, ym])),
+	(zo_m, 2, ArgList([yf0, yrf])),
+])
+
+var yfmvf = []Ytab([
+	(zm_o, 2, ArgList([ym, yf0])),
+	(zo_m, 2, ArgList([yf0, ym])),
+])
+
+var yfmvx = []Ytab([
+	(zm_o, 2, ArgList([ym, yf0])),
+])
+
+var yfmvp = []Ytab([
+	(zo_m, 2, ArgList([yf0, ym])),
+])
+
+var yfcmv = []Ytab([
+	(zm_o, 2, ArgList([yrf, yf0])),
+])
+
+var yfadd = []Ytab([
+	(zm_o, 2, ArgList([ym, yf0])),
+	(zm_o, 2, ArgList([yrf, yf0])),
+	(zo_m, 2, ArgList([yf0, yrf])),
+])
+
+var yfxch = []Ytab([
+	(zo_m, 2, ArgList([yf0, yrf])),
+	(zm_o, 2, ArgList([yrf, yf0])),
+])
+
+var ycompp = []Ytab([
+	(zo_m, 2, ArgList([yf0, yrf])), // botch is really f0,f1
+])
+
+var ystsw = []Ytab([
+	(zo_m, 2, ArgList([ym])),
+	(zlit, 1, ArgList([yax])),
+])
+
+var ysvrs_mo = []Ytab([
+	(zm_o, 2, ArgList([ym])),
+])
+
+// unaryDst version of "ysvrs_mo".
+var ysvrs_om = []Ytab([
+	(zo_m, 2, ArgList([ym])),
+])
+
+var ymm_ = []Ytab([
+	(zm_r_xm, 1, ArgList([ymm, ymr])),
+	(zm_r_xm, 2, ArgList([yxm, yxr])),
+])
+
+var yxm_ = []Ytab([
+	(zm_r_xm, 1, ArgList([yxm, yxr])),
+])
+
+var yxm_q4 = []Ytab([
+	(zm_r, 1, ArgList([yxm, yxr])),
+])
+
+var yxcvm1 = []Ytab([
+	(zm_r_xm, 2, ArgList([yxm, yxr])),
+	(zm_r_xm, 2, ArgList([yxm, ymr])),
+])
+
+var yxcvm2 = []Ytab([
+	(zm_r_xm, 2, ArgList([yxm, yxr])),
+	(zm_r_xm, 2, ArgList([ymm, yxr])),
+])
+
+var yxr_ = []Ytab([
+	(zm_r_xm, 1, ArgList([yxr, yxr])),
+])
+
+var yxr_ml = []Ytab([
+	(zr_m_xm, 1, ArgList([yxr, yml])),
+])
+
+var ymr_ = []Ytab([
+	(zm_r, 1, ArgList([ymr, ymr])),
+])
+
+var ymr_ml = []Ytab([
+	(zr_m_xm, 1, ArgList([ymr, yml])),
+])
+
+var yxcmpi = []Ytab([
+	(zm_r_i_xm, 2, ArgList([yxm, yxr, yi8])),
+])
+
+var yxmov = []Ytab([
+	(zm_r_xm, 1, ArgList([yxm, yxr])),
+	(zr_m_xm, 1, ArgList([yxr, yxm])),
+])
+
+var yxcvfl = []Ytab([
+	(zm_r_xm, 1, ArgList([yxm, yrl])),
+])
+
+var yxcvlf = []Ytab([
+	(zm_r_xm, 1, ArgList([yml, yxr])),
+])
+
+var yxcvfq = []Ytab([
+	(zm_r_xm, 2, ArgList([yxm, yrl])),
+])
+
+var yxcvqf = []Ytab([
+	(zm_r_xm, 2, ArgList([yml, yxr])),
+])
+
+var yps = []Ytab([
+	(zm_r_xm, 1, ArgList([ymm, ymr])),
+	(zibo_m_xm, 2, ArgList([yi8, ymr])),
+	(zm_r_xm, 2, ArgList([yxm, yxr])),
+	(zibo_m_xm, 3, ArgList([yi8, yxr])),
+])
+
+var yxrrl = []Ytab([
+	(zm_r, 1, ArgList([yxr, yrl])),
+])
+
+var ymrxr = []Ytab([
+	(zm_r, 1, ArgList([ymr, yxr])),
+	(zm_r_xm, 1, ArgList([yxm, yxr])),
+])
+
+var ymshuf = []Ytab([
+	(zibm_r, 2, ArgList([yi8, ymm, ymr])),
+])
+
+var ymshufb = []Ytab([
+	(zm2_r, 2, ArgList([yxm, yxr])),
+])
+
+// It should never have more than 1 entry,
+// because some optab entries have opcode sequences that
+// are longer than 2 bytes (zoffset=2 here),
+// ROUNDPD and ROUNDPS and recently added BLENDPD,
+// to name a few.
+var yxshuf = []Ytab([
+	(zibm_r, 2, ArgList([yu8, yxm, yxr])),
+])
+
+var yextrw = []Ytab([
+	(zibm_r, 2, ArgList([yu8, yxr, yrl])),
+	(zibr_m, 2, ArgList([yu8, yxr, yml])),
+])
+
+var yextr = []Ytab([
+	(zibr_m, 3, ArgList([yu8, yxr, ymm])),
+])
+
+var yinsrw = []Ytab([
+	(zibm_r, 2, ArgList([yu8, yml, yxr])),
+])
+
+var yinsr = []Ytab([
+	(zibm_r, 3, ArgList([yu8, ymm, yxr])),
+])
+
+var ypsdq = []Ytab([
+	(zibo_m, 2, ArgList([yi8, yxr])),
+])
+
+var ymskb = []Ytab([
+	(zm_r_xm, 2, ArgList([yxr, yrl])),
+	(zm_r_xm, 1, ArgList([ymr, yrl])),
+])
+
+var ycrc32l = []Ytab([
+	(zlitm_r, 0, ArgList([yml, yrl])),
+])
+
+var ycrc32b = []Ytab([
+	(zlitm_r, 0, ArgList([ymb, yrl])),
+])
+
+var yprefetch = []Ytab([
+	(zm_o, 2, ArgList([ym])),
+])
+
+var yaes = []Ytab([
+	(zlitm_r, 2, ArgList([yxm, yxr])),
+])
+
+var yxbegin = []Ytab([
+	(zjmp, 1, ArgList([ybr])),
+])
+
+var yxabort = []Ytab([
+	(zib_, 1, ArgList([yu8])),
+])
+
+var ylddqu = []Ytab([
+	(zm_r, 1, ArgList([ym, yxr])),
+])
+
+var ypalignr = []Ytab([
+	(zibm_r, 2, ArgList([yu8, yxm, yxr])),
+])
+
+var ysha256rnds2 = []Ytab([
+	(zlit_m_r, 0, ArgList([yxr0, yxm, yxr])),
+])
+
+var yblendvpd = []Ytab([
+	(z_m_r, 1, ArgList([yxr0, yxm, yxr])),
+])
+
+var ymmxmm0f38 = []Ytab([
+	(zlitm_r, 3, ArgList([ymm, ymr])),
+	(zlitm_r, 5, ArgList([yxm, yxr])),
+])
+
+var yextractps = []Ytab([
+	(zibr_m, 2, ArgList([yu2, yxr, yml])),
+])
+
+var ysha1rnds4 = []Ytab([
+	(zibm_r, 2, ArgList([yu2, yxm, yxr])),
+])
+
+// You are doasm, holding in your hand a *obj.Prog with p.As set to, say,
+// ACRC32, and p.From and p.To as operands (obj.Addr).  The linker scans optab
+// to find the entry with the given p.As and then looks through the ytable for
+// that instruction (the second field in the optab struct) for a line whose
+// first two values match the Ytypes of the p.From and p.To operands.  The
+// function oclass computes the specific Ytype of an operand and then the set
+// of more general Ytypes that it satisfies is implied by the ycover table, set
+// up in instinit.  For example, oclass distinguishes the constants 0 and 1
+// from the more general 8-bit constants, but instinit says
+//
+//	ycover[Yi0*Ymax+Ys32] = 1
+//	ycover[Yi1*Ymax+Ys32] = 1
+//	ycover[Yi8*Ymax+Ys32] = 1
+//
+// which means that Yi0, Yi1, and Yi8 all count as Ys32 (signed 32)
+// if that's what an instruction can handle.
+//
+// In parallel with the scan through the ytable for the appropriate line, there
+// is a z pointer that starts out pointing at the strange magic byte list in
+// the Optab struct.  With each step past a non-matching ytable line, z
+// advances by the 4th entry in the line.  When a matching line is found, that
+// z pointer has the extra data to use in laying down the instruction bytes.
+// The actual bytes laid down are a function of the 3rd entry in the line (that
+// is, the Ztype) and the z bytes.
+//
+// For example, let's look at AADDL.  The optab line says:
+//
+//	{AADDL, yaddl, Px, opBytes{0x83, 00, 0x05, 0x81, 00, 0x01, 0x03}},
+//
+// and yaddl says
+//
+//	var yaddl = []ytab{
+//	        {Yi8, Ynone, Yml, Zibo_m, 2},
+//	        {Yi32, Ynone, Yax, Zil_, 1},
+//	        {Yi32, Ynone, Yml, Zilo_m, 2},
+//	        {Yrl, Ynone, Yml, Zr_m, 1},
+//	        {Yml, Ynone, Yrl, Zm_r, 1},
+//	}
+//
+// so there are 5 possible types of ADDL instruction that can be laid down, and
+// possible states used to lay them down (Ztype and z pointer, assuming z
+// points at opBytes{0x83, 00, 0x05,0x81, 00, 0x01, 0x03}) are:
+//
+//	Yi8, Yml -> Zibo_m, z (0x83, 00)
+//	Yi32, Yax -> Zil_, z+2 (0x05)
+//	Yi32, Yml -> Zilo_m, z+2+1 (0x81, 0x00)
+//	Yrl, Yml -> Zr_m, z+2+1+2 (0x01)
+//	Yml, Yrl -> Zm_r, z+2+1+2+1 (0x03)
+//
+// The Pconstant in the optab line controls the prefix bytes to emit.  That's
+// relatively straightforward as this program goes.
+//
+// The switch on yt.zcase in doasm implements the various Z cases.  Zibo_m, for
+// example, is an opcode byte (z[0]) then an asmando (which is some kind of
+// encoded addressing mode for the Yml arg), and then a single immediate byte.
+// Zilo_m is the same but a long (32-bit) immediate.
+var optab =
+// as, ytab, andproto, opcode
+[870]Optab([
+	(obj.axxx, nil, 0, OpBytes([])),
+	(AAAA, ynone_, p32, OpBytes([0x37])),
+	(AAAD, ynone_, p32, OpBytes([0xd5, 0x0a])),
+	(AAAM, ynone_, p32, OpBytes([0xd4, 0x0a])),
+	(AAAS, ynone_, p32, OpBytes([0x3f])),
+	(AADCB, yxorb, pb, OpBytes([0x14, 0x80, 02, 0x10, 0x12])),
+	(AADCL, yaddl, px, OpBytes([0x83, 02, 0x15, 0x81, 02, 0x11, 0x13])),
+	(AADCQ, yaddl, pw, OpBytes([0x83, 02, 0x15, 0x81, 02, 0x11, 0x13])),
+	(AADCW, yaddl, pe, OpBytes([0x83, 02, 0x15, 0x81, 02, 0x11, 0x13])),
+	(AADCXL, yml_rl, pq4, OpBytes([0xf6])),
+	(AADCXQ, yml_rl, pq4w, OpBytes([0xf6])),
+	(AADDB, yxorb, pb, OpBytes([0x04, 0x80, 00, 0x00, 0x02])),
+	(AADDL, yaddl, px, OpBytes([0x83, 00, 0x05, 0x81, 00, 0x01, 0x03])),
+	(AADDPD, yxm_, pq, OpBytes([0x58])),
+	(AADDPS, yxm_, pm, OpBytes([0x58])),
+	(AADDQ, yaddl, pw, OpBytes([0x83, 00, 0x05, 0x81, 00, 0x01, 0x03])),
+	(AADDSD, yxm_, pf2, OpBytes([0x58])),
+	(AADDSS, yxm_, pf3, OpBytes([0x58])),
+	(AADDSUBPD, yxm_, pq, OpBytes([0xd0])),
+	(AADDSUBPS, yxm_, pf2, OpBytes([0xd0])),
+	(AADDW, yaddl, pe, OpBytes([0x83, 00, 0x05, 0x81, 00, 0x01, 0x03])),
+	(AADOXL, yml_rl, pq5, OpBytes([0xf6])),
+	(AADOXQ, yml_rl, pq5w, OpBytes([0xf6])),
+	(AADJSP, nil, 0, OpBytes([])),
+	(AANDB, yxorb, pb, OpBytes([0x24, 0x80, 04, 0x20, 0x22])),
+	(AANDL, yaddl, px, OpBytes([0x83, 04, 0x25, 0x81, 04, 0x21, 0x23])),
+	(AANDNPD, yxm_, pq, OpBytes([0x55])),
+	(AANDNPS, yxm_, pm, OpBytes([0x55])),
+	(AANDPD, yxm_, pq, OpBytes([0x54])),
+	(AANDPS, yxm_, pm, OpBytes([0x54])),
+	(AANDQ, yaddl, pw, OpBytes([0x83, 04, 0x25, 0x81, 04, 0x21, 0x23])),
+	(AANDW, yaddl, pe, OpBytes([0x83, 04, 0x25, 0x81, 04, 0x21, 0x23])),
+	(AARPL, yrl_ml, p32, OpBytes([0x63])),
+	(ABOUNDL, yrl_m, p32, OpBytes([0x62])),
+	(ABOUNDW, yrl_m, pe, OpBytes([0x62])),
+	(ABSFL, yml_rl, pm, OpBytes([0xbc])),
+	(ABSFQ, yml_rl, pw, OpBytes([0x0f, 0xbc])),
+	(ABSFW, yml_rl, pq, OpBytes([0xbc])),
+	(ABSRL, yml_rl, pm, OpBytes([0xbd])),
+	(ABSRQ, yml_rl, pw, OpBytes([0x0f, 0xbd])),
+	(ABSRW, yml_rl, pq, OpBytes([0xbd])),
+	(ABSWAPL, ybswap, px, OpBytes([0x0f, 0xc8])),
+	(ABSWAPQ, ybswap, pw, OpBytes([0x0f, 0xc8])),
+	(ABTCL, ybtl, pm, OpBytes([0xba, 07, 0xbb])),
+	(ABTCQ, ybtl, pw, OpBytes([0x0f, 0xba, 07, 0x0f, 0xbb])),
+	(ABTCW, ybtl, pq, OpBytes([0xba, 07, 0xbb])),
+	(ABTL, ybtl, pm, OpBytes([0xba, 04, 0xa3])),
+	(ABTQ, ybtl, pw, OpBytes([0x0f, 0xba, 04, 0x0f, 0xa3])),
+	(ABTRL, ybtl, pm, OpBytes([0xba, 06, 0xb3])),
+	(ABTRQ, ybtl, pw, OpBytes([0x0f, 0xba, 06, 0x0f, 0xb3])),
+	(ABTRW, ybtl, pq, OpBytes([0xba, 06, 0xb3])),
+	(ABTSL, ybtl, pm, OpBytes([0xba, 05, 0xab])),
+	(ABTSQ, ybtl, pw, OpBytes([0x0f, 0xba, 05, 0x0f, 0xab])),
+	(ABTSW, ybtl, pq, OpBytes([0xba, 05, 0xab])),
+	(ABTW, ybtl, pq, OpBytes([0xba, 04, 0xa3])),
+	(ABYTE, ybyte, px, OpBytes([1])),
+	(obj.acall, ycall, px, OpBytes([0xff, 02, 0xff, 0x15, 0xe8])),
+	(ACBW, ynone_, pe, OpBytes([0x98])),
+	(ACDQ, ynone_, px, OpBytes([0x99])),
+	(ACDQE, ynone_, pw, OpBytes([0x98])),
+	(ACLAC, ynone_, pm, OpBytes([01, 0xca])),
+	(ACLC, ynone_, px, OpBytes([0xf8])),
+	(ACLD, ynone_, px, OpBytes([0xfc])),
+	(ACLDEMOTE, yclflush, pm, OpBytes([0x1c, 00])),
+	(ACLFLUSH, yclflush, pm, OpBytes([0xae, 07])),
+	(ACLFLUSHOPT, yclflush, pq, OpBytes([0xae, 07])),
+	(ACLI, ynone_, px, OpBytes([0xfa])),
+	(ACLTS, ynone_, pm, OpBytes([0x06])),
+	(ACLWB, yclflush, pq, OpBytes([0xae, 06])),
+	(ACMC, ynone_, px, OpBytes([0xf5])),
+	(ACMOVLCC, yml_rl, pm, OpBytes([0x43])),
+	(ACMOVLCS, yml_rl, pm, OpBytes([0x42])),
+	(ACMOVLEQ, yml_rl, pm, OpBytes([0x44])),
+	(ACMOVLGE, yml_rl, pm, OpBytes([0x4d])),
+	(ACMOVLGT, yml_rl, pm, OpBytes([0x4f])),
+	(ACMOVLHI, yml_rl, pm, OpBytes([0x47])),
+	(ACMOVLLE, yml_rl, pm, OpBytes([0x4e])),
+	(ACMOVLLS, yml_rl, pm, OpBytes([0x46])),
+	(ACMOVLLT, yml_rl, pm, OpBytes([0x4c])),
+	(ACMOVLMI, yml_rl, pm, OpBytes([0x48])),
+	(ACMOVLNE, yml_rl, pm, OpBytes([0x45])),
+	(ACMOVLOC, yml_rl, pm, OpBytes([0x41])),
+	(ACMOVLOS, yml_rl, pm, OpBytes([0x40])),
+	(ACMOVLPC, yml_rl, pm, OpBytes([0x4b])),
+	(ACMOVLPL, yml_rl, pm, OpBytes([0x49])),
+	(ACMOVLPS, yml_rl, pm, OpBytes([0x4a])),
+	(ACMOVQCC, yml_rl, pw, OpBytes([0x0f, 0x43])),
+	(ACMOVQCS, yml_rl, pw, OpBytes([0x0f, 0x42])),
+	(ACMOVQEQ, yml_rl, pw, OpBytes([0x0f, 0x44])),
+	(ACMOVQGE, yml_rl, pw, OpBytes([0x0f, 0x4d])),
+	(ACMOVQGT, yml_rl, pw, OpBytes([0x0f, 0x4f])),
+	(ACMOVQHI, yml_rl, pw, OpBytes([0x0f, 0x47])),
+	(ACMOVQLE, yml_rl, pw, OpBytes([0x0f, 0x4e])),
+	(ACMOVQLS, yml_rl, pw, OpBytes([0x0f, 0x46])),
+	(ACMOVQLT, yml_rl, pw, OpBytes([0x0f, 0x4c])),
+	(ACMOVQMI, yml_rl, pw, OpBytes([0x0f, 0x48])),
+	(ACMOVQNE, yml_rl, pw, OpBytes([0x0f, 0x45])),
+	(ACMOVQOC, yml_rl, pw, OpBytes([0x0f, 0x41])),
+	(ACMOVQOS, yml_rl, pw, OpBytes([0x0f, 0x40])),
+	(ACMOVQPC, yml_rl, pw, OpBytes([0x0f, 0x4b])),
+	(ACMOVQPL, yml_rl, pw, OpBytes([0x0f, 0x49])),
+	(ACMOVQPS, yml_rl, pw, OpBytes([0x0f, 0x4a])),
+	(ACMOVWCC, yml_rl, pq, OpBytes([0x43])),
+	(ACMOVWCS, yml_rl, pq, OpBytes([0x42])),
+	(ACMOVWEQ, yml_rl, pq, OpBytes([0x44])),
+	(ACMOVWGE, yml_rl, pq, OpBytes([0x4d])),
+	(ACMOVWGT, yml_rl, pq, OpBytes([0x4f])),
+	(ACMOVWHI, yml_rl, pq, OpBytes([0x47])),
+	(ACMOVWLE, yml_rl, pq, OpBytes([0x4e])),
+	(ACMOVWLS, yml_rl, pq, OpBytes([0x46])),
+	(ACMOVWLT, yml_rl, pq, OpBytes([0x4c])),
+	(ACMOVWMI, yml_rl, pq, OpBytes([0x48])),
+	(ACMOVWNE, yml_rl, pq, OpBytes([0x45])),
+	(ACMOVWOC, yml_rl, pq, OpBytes([0x41])),
+	(ACMOVWOS, yml_rl, pq, OpBytes([0x40])),
+	(ACMOVWPC, yml_rl, pq, OpBytes([0x4b])),
+	(ACMOVWPL, yml_rl, pq, OpBytes([0x49])),
+	(ACMOVWPS, yml_rl, pq, OpBytes([0x4a])),
+	(ACMPB, ycmpb, pb, OpBytes([0x3c, 0x80, 07, 0x38, 0x3a])),
+	(ACMPL, ycmpl, px, OpBytes([0x83, 07, 0x3d, 0x81, 07, 0x39, 0x3b])),
+	(ACMPPD, yxcmpi, px, OpBytes([pe, 0xc2])),
+	(ACMPPS, yxcmpi, pm, OpBytes([0xc2, 0])),
+	(ACMPQ, ycmpl, pw, OpBytes([0x83, 07, 0x3d, 0x81, 07, 0x39, 0x3b])),
+	(ACMPSB, ynone_, pb, OpBytes([0xa6])),
+	(ACMPSD, yxcmpi, px, OpBytes([pf2, 0xc2])),
+	(ACMPSL, ynone_, px, OpBytes([0xa7])),
+	(ACMPSQ, ynone_, pw, OpBytes([0xa7])),
+	(ACMPSS, yxcmpi, px, OpBytes([pf3, 0xc2])),
+	(ACMPSW, ynone_, pe, OpBytes([0xa7])),
+	(ACMPW, ycmpl, pe, OpBytes([0x83, 07, 0x3d, 0x81, 07, 0x39, 0x3b])),
+	(ACOMISD, yxm_, pe, OpBytes([0x2f])),
+	(ACOMISS, yxm_, pm, OpBytes([0x2f])),
+	(ACPUID, ynone_, pm, OpBytes([0xa2])),
+	(ACVTPL2PD, yxcvm2, px, OpBytes([pf3, 0xe6, pe, 0x2a])),
+	(ACVTPL2PS, yxcvm2, pm, OpBytes([0x5b, 0, 0x2a, 0])),
+	(ACVTPD2PL, yxcvm1, px, OpBytes([pf2, 0xe6, pe, 0x2d])),
+	(ACVTPD2PS, yxm_, pe, OpBytes([0x5a])),
+	(ACVTPS2PL, yxcvm1, px, OpBytes([pe, 0x5b, pm, 0x2d])),
+	(ACVTPS2PD, yxm_, pm, OpBytes([0x5a])),
+	(ACVTSD2SL, yxcvfl, pf2, OpBytes([0x2d])),
+	(ACVTSD2SQ, yxcvfq, pw, OpBytes([pf2, 0x2d])),
+	(ACVTSD2SS, yxm_, pf2, OpBytes([0x5a])),
+	(ACVTSL2SD, yxcvlf, pf2, OpBytes([0x2a])),
+	(ACVTSQ2SD, yxcvqf, pw, OpBytes([pf2, 0x2a])),
+	(ACVTSL2SS, yxcvlf, pf3, OpBytes([0x2a])),
+	(ACVTSQ2SS, yxcvqf, pw, OpBytes([pf3, 0x2a])),
+	(ACVTSS2SD, yxm_, pf3, OpBytes([0x5a])),
+	(ACVTSS2SL, yxcvfl, pf3, OpBytes([0x2d])),
+	(ACVTSS2SQ, yxcvfq, pw, OpBytes([pf3, 0x2d])),
+	(ACVTTPD2PL, yxcvm1, px, OpBytes([pe, 0xe6, pe, 0x2c])),
+	(ACVTTPS2PL, yxcvm1, px, OpBytes([pf3, 0x5b, pm, 0x2c])),
+	(ACVTTSD2SL, yxcvfl, pf2, OpBytes([0x2c])),
+	(ACVTTSD2SQ, yxcvfq, pw, OpBytes([pf2, 0x2c])),
+	(ACVTTSS2SL, yxcvfl, pf3, OpBytes([0x2c])),
+	(ACVTTSS2SQ, yxcvfq, pw, OpBytes([pf3, 0x2c])),
+	(ACWD, ynone_, pe, OpBytes([0x99])),
+	(ACWDE, ynone_, px, OpBytes([0x98])),
+	(ACQO, ynone_, pw, OpBytes([0x99])),
+	(ADAA, ynone_, p32, OpBytes([0x27])),
+	(ADAS, ynone_, p32, OpBytes([0x2f])),
+	(ADECB, yscond, pb, OpBytes([0xfe, 01])),
+	(ADECL, yincl, px1, OpBytes([0x48, 0xff, 01])),
+	(ADECQ, yincq, pw, OpBytes([0xff, 01])),
+	(ADECW, yincq, pe, OpBytes([0xff, 01])),
+	(ADIVB, ydivb, pb, OpBytes([0xf6, 06])),
+	(ADIVL, ydivl, px, OpBytes([0xf7, 06])),
+	(ADIVPD, yxm_, pe, OpBytes([0x5e])),
+	(ADIVPS, yxm_, pm, OpBytes([0x5e])),
+	(ADIVQ, ydivl, pw, OpBytes([0xf7, 06])),
+	(ADIVSD, yxm_, pf2, OpBytes([0x5e])),
+	(ADIVSS, yxm_, pf3, OpBytes([0x5e])),
+	(ADIVW, ydivl, pe, OpBytes([0xf7, 06])),
+	(ADPPD, yxshuf, pq, OpBytes([0x3a, 0x41, 0])),
+	(ADPPS, yxshuf, pq, OpBytes([0x3a, 0x40, 0])),
+	(AEMMS, ynone_, pm, OpBytes([0x77])),
+	(AENDBR64, ynone_, pf3, OpBytes([0x1e, 0xfa])),
+	(AEXTRACTPS, yextractps, pq, OpBytes([0x3a, 0x17, 0])),
+	(AENTER, nil, 0, OpBytes([])), // botch
+	(AFXRSTOR, ysvrs_mo, pm, OpBytes([0xae, 01, 0xae, 01])),
+	(AFXSAVE, ysvrs_om, pm, OpBytes([0xae, 00, 0xae, 00])),
+	(AFXRSTOR64, ysvrs_mo, pw, OpBytes([0x0f, 0xae, 01, 0x0f, 0xae, 01])),
+	(AFXSAVE64, ysvrs_om, pw, OpBytes([0x0f, 0xae, 00, 0x0f, 0xae, 00])),
+	(AHLT, ynone_, px, OpBytes([0xf4])),
+	(AIDIVB, ydivb, pb, OpBytes([0xf6, 07])),
+	(AIDIVL, ydivl, px, OpBytes([0xf7, 07])),
+	(AIDIVQ, ydivl, pw, OpBytes([0xf7, 07])),
+	(AIDIVW, ydivl, pe, OpBytes([0xf7, 07])),
+	(AIMULB, ydivb, pb, OpBytes([0xf6, 05])),
+	(AIMULL, yimul, px, OpBytes([0xf7, 05, 0x6b, 0x69, pm, 0xaf])),
+	(AIMULQ, yimul, pw, OpBytes([0xf7, 05, 0x6b, 0x69, pm, 0xaf])),
+	(AIMULW, yimul, pe, OpBytes([0xf7, 05, 0x6b, 0x69, pm, 0xaf])),
+	(AIMUL3W, yimul3, pe, OpBytes([0x6b, 00, 0x69, 00])),
+	(AIMUL3L, yimul3, px, OpBytes([0x6b, 00, 0x69, 00])),
+	(AIMUL3Q, yimul3, pw, OpBytes([0x6b, 00, 0x69, 00])),
+	(AINB, yin, pb, OpBytes([0xe4, 0xec])),
+	(AINW, yin, pe, OpBytes([0xe5, 0xed])),
+	(AINL, yin, px, OpBytes([0xe5, 0xed])),
+	(AINCB, yscond, pb, OpBytes([0xfe, 00])),
+	(AINCL, yincl, px1, OpBytes([0x40, 0xff, 00])),
+	(AINCQ, yincq, pw, OpBytes([0xff, 00])),
+	(AINCW, yincq, pe, OpBytes([0xff, 00])),
+	(AINSB, ynone_, pb, OpBytes([0x6c])),
+	(AINSL, ynone_, px, OpBytes([0x6d])),
+	(AINSERTPS, yxshuf, pq, OpBytes([0x3a, 0x21, 0])),
+	(AINSW, ynone_, pe, OpBytes([0x6d])),
+	(AICEBP, ynone_, px, OpBytes([0xf1])),
+	(AINT, yint, px, OpBytes([0xcd])),
+	(AINTO, ynone_, p32, OpBytes([0xce])),
+	(AIRETL, ynone_, px, OpBytes([0xcf])),
+	(AIRETQ, ynone_, pw, OpBytes([0xcf])),
+	(AIRETW, ynone_, pe, OpBytes([0xcf])),
+	(AJCC, yjcond, px, OpBytes([0x73, 0x83, 00])),
+	(AJCS, yjcond, px, OpBytes([0x72, 0x82])),
+	(AJCXZL, yloop, px, OpBytes([0xe3])),
+	(AJCXZW, yloop, px, OpBytes([0xe3])),
+	(AJCXZQ, yloop, px, OpBytes([0xe3])),
+	(AJEQ, yjcond, px, OpBytes([0x74, 0x84])),
+	(AJGE, yjcond, px, OpBytes([0x7d, 0x8d])),
+	(AJGT, yjcond, px, OpBytes([0x7f, 0x8f])),
+	(AJHI, yjcond, px, OpBytes([0x77, 0x87])),
+	(AJLE, yjcond, px, OpBytes([0x7e, 0x8e])),
+	(AJLS, yjcond, px, OpBytes([0x76, 0x86])),
+	(AJLT, yjcond, px, OpBytes([0x7c, 0x8c])),
+	(AJMI, yjcond, px, OpBytes([0x78, 0x88])),
+	(obj.ajmp, yjmp, px, OpBytes([0xff, 04, 0xeb, 0xe9])),
+	(AJNE, yjcond, px, OpBytes([0x75, 0x85])),
+	(AJOC, yjcond, px, OpBytes([0x71, 0x81, 00])),
+	(AJOS, yjcond, px, OpBytes([0x70, 0x80, 00])),
+	(AJPC, yjcond, px, OpBytes([0x7b, 0x8b])),
+	(AJPL, yjcond, px, OpBytes([0x79, 0x89])),
+	(AJPS, yjcond, px, OpBytes([0x7a, 0x8a])),
+	(AHADDPD, yxm_, pq, OpBytes([0x7c])),
+	(AHADDPS, yxm_, pf2, OpBytes([0x7c])),
+	(AHSUBPD, yxm_, pq, OpBytes([0x7d])),
+	(AHSUBPS, yxm_, pf2, OpBytes([0x7d])),
+	(ALAHF, ynone_, px, OpBytes([0x9f])),
+	(ALARL, yml_rl, pm, OpBytes([0x02])),
+	(ALARQ, yml_rl, pw, OpBytes([0x0f, 0x02])),
+	(ALARW, yml_rl, pq, OpBytes([0x02])),
+	(ALDDQU, ylddqu, pf2, OpBytes([0xf0])),
+	(ALDMXCSR, ysvrs_mo, pm, OpBytes([0xae, 02, 0xae, 02])),
+	(ALEAL, ym_rl, px, OpBytes([0x8d])),
+	(ALEAQ, ym_rl, pw, OpBytes([0x8d])),
+	(ALEAVEL, ynone_, p32, OpBytes([0xc9])),
+	(ALEAVEQ, ynone_, py, OpBytes([0xc9])),
+	(ALEAVEW, ynone_, pe, OpBytes([0xc9])),
+	(ALEAW, ym_rl, pe, OpBytes([0x8d])),
+	(ALOCK, ynone_, px, OpBytes([0xf0])),
+	(ALODSB, ynone_, pb, OpBytes([0xac])),
+	(ALODSL, ynone_, px, OpBytes([0xad])),
+	(ALODSQ, ynone_, pw, OpBytes([0xad])),
+	(ALODSW, ynone_, pe, OpBytes([0xad])),
+	(ALONG, ybyte, px, OpBytes([4])),
+	(ALOOP, yloop, px, OpBytes([0xe2])),
+	(ALOOPEQ, yloop, px, OpBytes([0xe1])),
+	(ALOOPNE, yloop, px, OpBytes([0xe0])),
+	(ALTR, ydivl, pm, OpBytes([0x00, 03])),
+	(ALZCNTL, yml_rl, pf3, OpBytes([0xbd])),
+	(ALZCNTQ, yml_rl, pfw, OpBytes([0xbd])),
+	(ALZCNTW, yml_rl, pef3, OpBytes([0xbd])),
+	(ALSLL, yml_rl, pm, OpBytes([0x03])),
+	(ALSLW, yml_rl, pq, OpBytes([0x03])),
+	(ALSLQ, yml_rl, pw, OpBytes([0x0f, 0x03])),
+	(AMASKMOVOU, yxr_, pe, OpBytes([0xf7])),
+	(AMASKMOVQ, ymr_, pm, OpBytes([0xf7])),
+	(AMAXPD, yxm_, pe, OpBytes([0x5f])),
+	(AMAXPS, yxm_, pm, OpBytes([0x5f])),
+	(AMAXSD, yxm_, pf2, OpBytes([0x5f])),
+	(AMAXSS, yxm_, pf3, OpBytes([0x5f])),
+	(AMINPD, yxm_, pe, OpBytes([0x5d])),
+	(AMINPS, yxm_, pm, OpBytes([0x5d])),
+	(AMINSD, yxm_, pf2, OpBytes([0x5d])),
+	(AMINSS, yxm_, pf3, OpBytes([0x5d])),
+	(AMONITOR, ynone_, px, OpBytes([0x0f, 0x01, 0xc8, 0])),
+	(AMWAIT, ynone_, px, OpBytes([0x0f, 0x01, 0xc9, 0])),
+	(AMOVAPD, yxmov, pe, OpBytes([0x28, 0x29])),
+	(AMOVAPS, yxmov, pm, OpBytes([0x28, 0x29])),
+	(AMOVB, ymovb, pb, OpBytes([0x88, 0x8a, 0xb0, 0xc6, 00])),
+	(AMOVBLSX, ymb_rl, pm, OpBytes([0xbe])),
+	(AMOVBLZX, ymb_rl, pm, OpBytes([0xb6])),
+	(AMOVBQSX, ymb_rl, pw, OpBytes([0x0f, 0xbe])),
+	(AMOVBQZX, ymb_rl, pw, OpBytes([0x0f, 0xb6])),
+	(AMOVBWSX, ymb_rl, pq, OpBytes([0xbe])),
+	(AMOVSWW, ymb_rl, pe, OpBytes([0x0f, 0xbf])),
+	(AMOVBWZX, ymb_rl, pq, OpBytes([0xb6])),
+	(AMOVZWW, ymb_rl, pe, OpBytes([0x0f, 0xb7])),
+	(AMOVO, yxmov, pe, OpBytes([0x6f, 0x7f])),
+	(AMOVOU, yxmov, pf3, OpBytes([0x6f, 0x7f])),
+	(AMOVHLPS, yxr_, pm, OpBytes([0x12])),
+	(AMOVHPD, yxmov, pe, OpBytes([0x16, 0x17])),
+	(AMOVHPS, yxmov, pm, OpBytes([0x16, 0x17])),
+	(AMOVL, ymovl, px, OpBytes([0x89, 0x8b, 0xb8, 0xc7, 00, 0x6e, 0x7e, pe, 0x6e, pe, 0x7e, 0])),
+	(AMOVLHPS, yxr_, pm, OpBytes([0x16])),
+	(AMOVLPD, yxmov, pe, OpBytes([0x12, 0x13])),
+	(AMOVLPS, yxmov, pm, OpBytes([0x12, 0x13])),
+	(AMOVLQSX, yml_rl, pw, OpBytes([0x63])),
+	(AMOVLQZX, yml_rl, px, OpBytes([0x8b])),
+	(AMOVMSKPD, yxrrl, pq, OpBytes([0x50])),
+	(AMOVMSKPS, yxrrl, pm, OpBytes([0x50])),
+	(AMOVNTO, yxr_ml, pe, OpBytes([0xe7])),
+	(AMOVNTDQA, ylddqu, pq4, OpBytes([0x2a])),
+	(AMOVNTPD, yxr_ml, pe, OpBytes([0x2b])),
+	(AMOVNTPS, yxr_ml, pm, OpBytes([0x2b])),
+	(AMOVNTQ, ymr_ml, pm, OpBytes([0xe7])),
+	(AMOVQ, ymovq, pw8, OpBytes([0x6f, 0x7f, pf2, 0xd6, pf3, 0x7e, pe, 0xd6, 0x89, 0x8b, 0xb8, 0xc7, 00, 0x6e, 0x7e, pe, 0x6e, pe, 0x7e, 0])),
+	(AMOVQOZX, ymrxr, pf3, OpBytes([0xd6, 0x7e])),
+	(AMOVSB, ynone_, pb, OpBytes([0xa4])),
+	(AMOVSD, yxmov, pf2, OpBytes([0x10, 0x11])),
+	(AMOVSL, ynone_, px, OpBytes([0xa5])),
+	(AMOVSQ, ynone_, pw, OpBytes([0xa5])),
+	(AMOVSS, yxmov, pf3, OpBytes([0x10, 0x11])),
+	(AMOVSW, ynone_, pe, OpBytes([0xa5])),
+	(AMOVUPD, yxmov, pe, OpBytes([0x10, 0x11])),
+	(AMOVUPS, yxmov, pm, OpBytes([0x10, 0x11])),
+	(AMOVW, ymovw, pe, OpBytes([0x89, 0x8b, 0xb8, 0xc7, 00, 0])),
+	(AMOVWLSX, yml_rl, pm, OpBytes([0xbf])),
+	(AMOVWLZX, yml_rl, pm, OpBytes([0xb7])),
+	(AMOVWQSX, yml_rl, pw, OpBytes([0x0f, 0xbf])),
+	(AMOVWQZX, yml_rl, pw, OpBytes([0x0f, 0xb7])),
+	(AMPSADBW, yxshuf, pq, OpBytes([0x3a, 0x42, 0])),
+	(AMULB, ydivb, pb, OpBytes([0xf6, 04])),
+	(AMULL, ydivl, px, OpBytes([0xf7, 04])),
+	(AMULPD, yxm_, pe, OpBytes([0x59])),
+	(AMULPS, yxm_, ym, OpBytes([0x59])),
+	(AMULQ, ydivl, pw, OpBytes([0xf7, 04])),
+	(AMULSD, yxm_, pf2, OpBytes([0x59])),
+	(AMULSS, yxm_, pf3, OpBytes([0x59])),
+	(AMULW, ydivl, pe, OpBytes([0xf7, 04])),
+	(ANEGB, yscond, pb, OpBytes([0xf6, 03])),
+	(ANEGL, yscond, px, OpBytes([0xf7, 03])),
+	(ANEGQ, yscond, pw, OpBytes([0xf7, 03])),
+	(ANEGW, yscond, pe, OpBytes([0xf7, 03])),
+	(obj.anop, ynop, px, OpBytes([0, 0])),
+	(ANOTB, yscond, pb, OpBytes([0xf6, 02])),
+	(ANOTL, yscond, px, OpBytes([0xf7, 02])), // TODO(rsc): yscond is wrong here.
+	(ANOTQ, yscond, pw, OpBytes([0xf7, 02])),
+	(ANOTW, yscond, pe, OpBytes([0xf7, 02])),
+	(AORB, yxorb, pb, OpBytes([0x0c, 0x80, 01, 0x08, 0x0a])),
+	(AORL, yaddl, px, OpBytes([0x83, 01, 0x0d, 0x81, 01, 0x09, 0x0b])),
+	(AORPD, yxm_, pq, OpBytes([0x56])),
+	(AORPS, yxm_, pm, OpBytes([0x56])),
+	(AORQ, yaddl, pw, OpBytes([0x83, 01, 0x0d, 0x81, 01, 0x09, 0x0b])),
+	(AORW, yaddl, pe, OpBytes([0x83, 01, 0x0d, 0x81, 01, 0x09, 0x0b])),
+	(AOUTB, yin, pb, OpBytes([0xe6, 0xee])),
+	(AOUTL, yin, px, OpBytes([0xe7, 0xef])),
+	(AOUTW, yin, pe, OpBytes([0xe7, 0xef])),
+	(AOUTSB, ynone_, pb, OpBytes([0x6e])),
+	(AOUTSL, ynone_, px, OpBytes([0x6f])),
+	(AOUTSW, ynone_, pe, OpBytes([0x6f])),
+	(APABSB, yxm_q4, pq4, OpBytes([0x1c])),
+	(APABSD, yxm_q4, pq4, OpBytes([0x1e])),
+	(APABSW, yxm_q4, pq4, OpBytes([0x1d])),
+	(APACKSSLW, ymm_, py1, OpBytes([0x6b, pe, 0x6b])),
+	(APACKSSWB, ymm_, py1, OpBytes([0x63, pe, 0x63])),
+	(APACKUSDW, yxm_q4, pq4, OpBytes([0x2b])),
+	(APACKUSWB, ymm_, py1, OpBytes([0x67, pe, 0x67])),
+	(APADDB, ymm_, py1, OpBytes([0xfc, pe, 0xfc])),
+	(APADDL, ymm_, py1, OpBytes([0xfe, pe, 0xfe])),
+	(APADDQ, yxm_, pe, OpBytes([0xd4])),
+	(APADDSB, ymm_, py1, OpBytes([0xec, pe, 0xec])),
+	(APADDSW, ymm_, py1, OpBytes([0xed, pe, 0xed])),
+	(APADDUSB, ymm_, py1, OpBytes([0xdc, pe, 0xdc])),
+	(APADDUSW, ymm_, py1, OpBytes([0xdd, pe, 0xdd])),
+	(APADDW, ymm_, py1, OpBytes([0xfd, pe, 0xfd])),
+	(APALIGNR, ypalignr, pq, OpBytes([0x3a, 0x0f])),
+	(APAND, ymm_, py1, OpBytes([0xdb, pe, 0xdb])),
+	(APANDN, ymm_, py1, OpBytes([0xdf, pe, 0xdf])),
+	(APAUSE, ynone_, px, OpBytes([0xf3, 0x90])),
+	(APAVGB, ymm_, py1, OpBytes([0xe0, pe, 0xe0])),
+	(APAVGW, ymm_, py1, OpBytes([0xe3, pe, 0xe3])),
+	(APBLENDW, yxshuf, pq, OpBytes([0x3a, 0x0e, 0])),
+	(APCMPEQB, ymm_, py1, OpBytes([0x74, pe, 0x74])),
+	(APCMPEQL, ymm_, py1, OpBytes([0x76, pe, 0x76])),
+	(APCMPEQQ, yxm_q4, pq4, OpBytes([0x29])),
+	(APCMPEQW, ymm_, py1, OpBytes([0x75, pe, 0x75])),
+	(APCMPGTB, ymm_, py1, OpBytes([0x64, pe, 0x64])),
+	(APCMPGTL, ymm_, py1, OpBytes([0x66, pe, 0x66])),
+	(APCMPGTQ, yxm_q4, pq4, OpBytes([0x37])),
+	(APCMPGTW, ymm_, py1, OpBytes([0x65, pe, 0x65])),
+	(APCMPISTRI, yxshuf, pq, OpBytes([0x3a, 0x63, 0])),
+	(APCMPISTRM, yxshuf, pq, OpBytes([0x3a, 0x62, 0])),
+	(APEXTRW, yextrw, pq, OpBytes([0xc5, 0, 0x3a, 0x15, 0])),
+	(APEXTRB, yextr, pq, OpBytes([0x3a, 0x14, 00])),
+	(APEXTRD, yextr, pq, OpBytes([0x3a, 0x16, 00])),
+	(APEXTRQ, yextr, pq3, OpBytes([0x3a, 0x16, 00])),
+	(APHADDD, ymmxmm0f38, px, OpBytes([0x0F, 0x38, 0x02, 0, 0x66, 0x0F, 0x38, 0x02, 0])),
+	(APHADDSW, yxm_q4, pq4, OpBytes([0x03])),
+	(APHADDW, yxm_q4, pq4, OpBytes([0x01])),
+	(APHMINPOSUW, yxm_q4, pq4, OpBytes([0x41])),
+	(APHSUBD, yxm_q4, pq4, OpBytes([0x06])),
+	(APHSUBSW, yxm_q4, pq4, OpBytes([0x07])),
+	(APHSUBW, yxm_q4, pq4, OpBytes([0x05])),
+	(APINSRW, yinsrw, pq, OpBytes([0xc4, 00])),
+	(APINSRB, yinsr, pq, OpBytes([0x3a, 0x20, 00])),
+	(APINSRD, yinsr, pq, OpBytes([0x3a, 0x22, 00])),
+	(APINSRQ, yinsr, pq3, OpBytes([0x3a, 0x22, 00])),
+	(APMADDUBSW, yxm_q4, pq4, OpBytes([0x04])),
+	(APMADDWL, ymm_, py1, OpBytes([0xf5, pe, 0xf5])),
+	(APMAXSB, yxm_q4, pq4, OpBytes([0x3c])),
+	(APMAXSD, yxm_q4, pq4, OpBytes([0x3d])),
+	(APMAXSW, yxm_, pe, OpBytes([0xee])),
+	(APMAXUB, yxm_, pe, OpBytes([0xde])),
+	(APMAXUD, yxm_q4, pq4, OpBytes([0x3f])),
+	(APMAXUW, yxm_q4, pq4, OpBytes([0x3e])),
+	(APMINSB, yxm_q4, pq4, OpBytes([0x38])),
+	(APMINSD, yxm_q4, pq4, OpBytes([0x39])),
+	(APMINSW, yxm_, pe, OpBytes([0xea])),
+	(APMINUB, yxm_, pe, OpBytes([0xda])),
+	(APMINUD, yxm_q4, pq4, OpBytes([0x3b])),
+	(APMINUW, yxm_q4, pq4, OpBytes([0x3a])),
+	(APMOVMSKB, ymskb, px, OpBytes([pe, 0xd7, 0xd7])),
+	(APMOVSXBD, yxm_q4, pq4, OpBytes([0x21])),
+	(APMOVSXBQ, yxm_q4, pq4, OpBytes([0x22])),
+	(APMOVSXBW, yxm_q4, pq4, OpBytes([0x20])),
+	(APMOVSXDQ, yxm_q4, pq4, OpBytes([0x25])),
+	(APMOVSXWD, yxm_q4, pq4, OpBytes([0x23])),
+	(APMOVSXWQ, yxm_q4, pq4, OpBytes([0x24])),
+	(APMOVZXBD, yxm_q4, pq4, OpBytes([0x31])),
+	(APMOVZXBQ, yxm_q4, pq4, OpBytes([0x32])),
+	(APMOVZXBW, yxm_q4, pq4, OpBytes([0x30])),
+	(APMOVZXDQ, yxm_q4, pq4, OpBytes([0x35])),
+	(APMOVZXWD, yxm_q4, pq4, OpBytes([0x33])),
+	(APMOVZXWQ, yxm_q4, pq4, OpBytes([0x34])),
+	(APMULDQ, yxm_q4, pq4, OpBytes([0x28])),
+	(APMULHRSW, yxm_q4, pq4, OpBytes([0x0b])),
+	(APMULHUW, ymm_, py1, OpBytes([0xe4, pe, 0xe4])),
+	(APMULHW, ymm_, py1, OpBytes([0xe5, pe, 0xe5])),
+	(APMULLD, yxm_q4, pq4, OpBytes([0x40])),
+	(APMULLW, ymm_, py1, OpBytes([0xd5, pe, 0xd5])),
+	(APMULULQ, ymm_, py1, OpBytes([0xf4, pe, 0xf4])),
+	(APOPAL, ynone_, p32, OpBytes([0x61])),
+	(APOPAW, ynone_, pe, OpBytes([0x61])),
+	(APOPCNTW, yml_rl, pef3, OpBytes([0xb8])),
+	(APOPCNTL, yml_rl, pf3, OpBytes([0xb8])),
+	(APOPCNTQ, yml_rl, pfw, OpBytes([0xb8])),
+	(APOPFL, ynone_, p32, OpBytes([0x9d])),
+	(APOPFQ, ynone_, py, OpBytes([0x9d])),
+	(APOPFW, ynone_, pe, OpBytes([0x9d])),
+	(APOPL, ypopl, p32, OpBytes([0x58, 0x8f, 00])),
+	(APOPQ, ypopl, py, OpBytes([0x58, 0x8f, 00])),
+	(APOPW, ypopl, pe, OpBytes([0x58, 0x8f, 00])),
+	(APOR, ymm_, py1, OpBytes([0xeb, pe, 0xeb])),
+	(APSADBW, yxm_, pq, OpBytes([0xf6])),
+	(APSHUFHW, yxshuf, pf3, OpBytes([0x70, 00])),
+	(APSHUFL, yxshuf, pq, OpBytes([0x70, 00])),
+	(APSHUFLW, yxshuf, pf2, OpBytes([0x70, 00])),
+	(APSHUFW, ymshuf, pm, OpBytes([0x70, 00])),
+	(APSHUFB, ymshufb, pq, OpBytes([0x38, 0x00])),
+	(APSIGNB, yxm_q4, pq4, OpBytes([0x08])),
+	(APSIGND, yxm_q4, pq4, OpBytes([0x0a])),
+	(APSIGNW, yxm_q4, pq4, OpBytes([0x09])),
+	(APSLLO, ypsdq, pq, OpBytes([0x73, 07])),
+	(APSLLL, yps, py3, OpBytes([0xf2, 0x72, 06, pe, 0xf2, pe, 0x72, 06])),
+	(APSLLQ, yps, py3, OpBytes([0xf3, 0x73, 06, pe, 0xf3, pe, 0x73, 06])),
+	(APSLLW, yps, py3, OpBytes([0xf1, 0x71, 06, pe, 0xf1, pe, 0x71, 06])),
+	(APSRAL, yps, py3, OpBytes([0xe2, 0x72, 04, pe, 0xe2, pe, 0x72, 04])),
+	(APSRAW, yps, py3, OpBytes([0xe1, 0x71, 04, pe, 0xe1, pe, 0x71, 04])),
+	(APSRLO, ypsdq, pq, OpBytes([0x73, 03])),
+	(APSRLL, yps, py3, OpBytes([0xd2, 0x72, 02, pe, 0xd2, pe, 0x72, 02])),
+	(APSRLQ, yps, py3, OpBytes([0xd3, 0x73, 02, pe, 0xd3, pe, 0x73, 02])),
+	(APSRLW, yps, py3, OpBytes([0xd1, 0x71, 02, pe, 0xd1, pe, 0x71, 02])),
+	(APSUBB, yxm_, pe, OpBytes([0xf8])),
+	(APSUBL, yxm_, pe, OpBytes([0xfa])),
+	(APSUBQ, yxm_, pe, OpBytes([0xfb])),
+	(APSUBSB, yxm_, pe, OpBytes([0xe8])),
+	(APSUBSW, yxm_, pe, OpBytes([0xe9])),
+	(APSUBUSB, yxm_, pe, OpBytes([0xd8])),
+	(APSUBUSW, yxm_, pe, OpBytes([0xd9])),
+	(APSUBW, yxm_, pe, OpBytes([0xf9])),
+	(APTEST, yxm_q4, pq4, OpBytes([0x17])),
+	(APUNPCKHBW, ymm_, py1, OpBytes([0x68, pe, 0x68])),
+	(APUNPCKHLQ, ymm_, py1, OpBytes([0x6a, pe, 0x6a])),
+	(APUNPCKHQDQ, yxm_, pe, OpBytes([0x6d])),
+	(APUNPCKHWL, ymm_, py1, OpBytes([0x69, pe, 0x69])),
+	(APUNPCKLBW, ymm_, py1, OpBytes([0x60, pe, 0x60])),
+	(APUNPCKLLQ, ymm_, py1, OpBytes([0x62, pe, 0x62])),
+	(APUNPCKLQDQ, yxm_, pe, OpBytes([0x6c])),
+	(APUNPCKLWL, ymm_, py1, OpBytes([0x61, pe, 0x61])),
+	(APUSHAL, ynone_, p32, OpBytes([0x60])),
+	(APUSHAW, ynone_, pe, OpBytes([0x60])),
+	(APUSHFL, ynone_, p32, OpBytes([0x9c])),
+	(APUSHFQ, ynone_, py, OpBytes([0x9c])),
+	(APUSHFW, ynone_, pe, OpBytes([0x9c])),
+	(APUSHL, ypushl, p32, OpBytes([0x50, 0xff, 06, 0x6a, 0x68])),
+	(APUSHQ, ypushl, py, OpBytes([0x50, 0xff, 06, 0x6a, 0x68])),
+	(APUSHW, ypushl, pe, OpBytes([0x50, 0xff, 06, 0x6a, 0x68])),
+	(APXOR, ymm_, py1, OpBytes([0xef, pe, 0xef])),
+	(AQUAD, ybyte, px, OpBytes([8])),
+	(ARCLB, yshb, pb, OpBytes([0xd0, 02, 0xc0, 02, 0xd2, 02])),
+	(ARCLL, yshl, px, OpBytes([0xd1, 02, 0xc1, 02, 0xd3, 02, 0xd3, 02])),
+	(ARCLQ, yshl, pw, OpBytes([0xd1, 02, 0xc1, 02, 0xd3, 02, 0xd3, 02])),
+	(ARCLW, yshl, pe, OpBytes([0xd1, 02, 0xc1, 02, 0xd3, 02, 0xd3, 02])),
+	(ARCPPS, yxm_, pm, OpBytes([0x53])),
+	(ARCPSS, yxm_, pf3, OpBytes([0x53])),
+	(ARCRB, yshb, pb, OpBytes([0xd0, 03, 0xc0, 03, 0xd2, 03])),
+	(ARCRL, yshl, px, OpBytes([0xd1, 03, 0xc1, 03, 0xd3, 03, 0xd3, 03])),
+	(ARCRQ, yshl, pw, OpBytes([0xd1, 03, 0xc1, 03, 0xd3, 03, 0xd3, 03])),
+	(ARCRW, yshl, pe, OpBytes([0xd1, 03, 0xc1, 03, 0xd3, 03, 0xd3, 03])),
+	(AREP, ynone_, px, OpBytes([0xf3])),
+	(AREPN, ynone_, px, OpBytes([0xf2])),
+	(obj.aret, ynone_, px, OpBytes([0xc3])),
+	(ARETFW, yret, pe, OpBytes([0xcb, 0xca])),
+	(ARETFL, yret, px, OpBytes([0xcb, 0xca])),
+	(ARETFQ, yret, pw, OpBytes([0xcb, 0xca])),
+	(AROLB, yshb, pb, OpBytes([0xd0, 00, 0xc0, 00, 0xd2, 00])),
+	(AROLL, yshl, px, OpBytes([0xd1, 00, 0xc1, 00, 0xd3, 00, 0xd3, 00])),
+	(AROLQ, yshl, pw, OpBytes([0xd1, 00, 0xc1, 00, 0xd3, 00, 0xd3, 00])),
+	(AROLW, yshl, pe, OpBytes([0xd1, 00, 0xc1, 00, 0xd3, 00, 0xd3, 00])),
+	(ARORB, yshb, pb, OpBytes([0xd0, 01, 0xc0, 01, 0xd2, 01])),
+	(ARORL, yshl, px, OpBytes([0xd1, 01, 0xc1, 01, 0xd3, 01, 0xd3, 01])),
+	(ARORQ, yshl, pw, OpBytes([0xd1, 01, 0xc1, 01, 0xd3, 01, 0xd3, 01])),
+	(ARORW, yshl, pe, OpBytes([0xd1, 01, 0xc1, 01, 0xd3, 01, 0xd3, 01])),
+	(ARSQRTPS, yxm_, pm, OpBytes([0x52])),
+	(ARSQRTSS, yxm_, pf3, OpBytes([0x52])),
+	(ASAHF, ynone_, px, OpBytes([0x9e, 00, 0x86, 0xe0, 0x50, 0x9d])), // XCHGB AH,AL; PUSH AX; POPFL
+	(ASALB, yshb, pb, OpBytes([0xd0, 04, 0xc0, 04, 0xd2, 04])),
+	(ASALL, yshl, px, OpBytes([0xd1, 04, 0xc1, 04, 0xd3, 04, 0xd3, 04])),
+	(ASALQ, yshl, pw, OpBytes([0xd1, 04, 0xc1, 04, 0xd3, 04, 0xd3, 04])),
+	(ASALW, yshl, pe, OpBytes([0xd1, 04, 0xc1, 04, 0xd3, 04, 0xd3, 04])),
+	(ASARB, yshb, pb, OpBytes([0xd0, 07, 0xc0, 07, 0xd2, 07])),
+	(ASARL, yshl, px, OpBytes([0xd1, 07, 0xc1, 07, 0xd3, 07, 0xd3, 07])),
+	(ASARQ, yshl, pw, OpBytes([0xd1, 07, 0xc1, 07, 0xd3, 07, 0xd3, 07])),
+	(ASARW, yshl, pe, OpBytes([0xd1, 07, 0xc1, 07, 0xd3, 07, 0xd3, 07])),
+	(ASBBB, yxorb, pb, OpBytes([0x1c, 0x80, 03, 0x18, 0x1a])),
+	(ASBBL, yaddl, px, OpBytes([0x83, 03, 0x1d, 0x81, 03, 0x19, 0x1b])),
+	(ASBBQ, yaddl, pw, OpBytes([0x83, 03, 0x1d, 0x81, 03, 0x19, 0x1b])),
+	(ASBBW, yaddl, pe, OpBytes([0x83, 03, 0x1d, 0x81, 03, 0x19, 0x1b])),
+	(ASCASB, ynone_, pb, OpBytes([0xae])),
+	(ASCASL, ynone_, px, OpBytes([0xaf])),
+	(ASCASQ, ynone_, pw, OpBytes([0xaf])),
+	(ASCASW, ynone_, pe, OpBytes([0xaf])),
+	(ASETCC, yscond, pb, OpBytes([0x0f, 0x93, 00])),
+	(ASETCS, yscond, pb, OpBytes([0x0f, 0x92, 00])),
+	(ASETEQ, yscond, pb, OpBytes([0x0f, 0x94, 00])),
+	(ASETGE, yscond, pb, OpBytes([0x0f, 0x9d, 00])),
+	(ASETGT, yscond, pb, OpBytes([0x0f, 0x9f, 00])),
+	(ASETHI, yscond, pb, OpBytes([0x0f, 0x97, 00])),
+	(ASETLE, yscond, pb, OpBytes([0x0f, 0x9e, 00])),
+	(ASETLS, yscond, pb, OpBytes([0x0f, 0x96, 00])),
+	(ASETLT, yscond, pb, OpBytes([0x0f, 0x9c, 00])),
+	(ASETMI, yscond, pb, OpBytes([0x0f, 0x98, 00])),
+	(ASETNE, yscond, pb, OpBytes([0x0f, 0x95, 00])),
+	(ASETOC, yscond, pb, OpBytes([0x0f, 0x91, 00])),
+	(ASETOS, yscond, pb, OpBytes([0x0f, 0x90, 00])),
+	(ASETPC, yscond, pb, OpBytes([0x0f, 0x9b, 00])),
+	(ASETPL, yscond, pb, OpBytes([0x0f, 0x99, 00])),
+	(ASETPS, yscond, pb, OpBytes([0x0f, 0x9a, 00])),
+	(ASHLB, yshb, pb, OpBytes([0xd0, 04, 0xc0, 04, 0xd2, 04])),
+	(ASHLL, yshl, px, OpBytes([0xd1, 04, 0xc1, 04, 0xd3, 04, 0xd3, 04])),
+	(ASHLQ, yshl, pw, OpBytes([0xd1, 04, 0xc1, 04, 0xd3, 04, 0xd3, 04])),
+	(ASHLW, yshl, pe, OpBytes([0xd1, 04, 0xc1, 04, 0xd3, 04, 0xd3, 04])),
+	(ASHRB, yshb, pb, OpBytes([0xd0, 05, 0xc0, 05, 0xd2, 05])),
+	(ASHRL, yshl, px, OpBytes([0xd1, 05, 0xc1, 05, 0xd3, 05, 0xd3, 05])),
+	(ASHRQ, yshl, pw, OpBytes([0xd1, 05, 0xc1, 05, 0xd3, 05, 0xd3, 05])),
+	(ASHRW, yshl, pe, OpBytes([0xd1, 05, 0xc1, 05, 0xd3, 05, 0xd3, 05])),
+	(ASHUFPD, yxshuf, pq, OpBytes([0xc6, 00])),
+	(ASHUFPS, yxshuf, pm, OpBytes([0xc6, 00])),
+	(ASQRTPD, yxm_, pe, OpBytes([0x51])),
+	(ASQRTPS, yxm_, pm, OpBytes([0x51])),
+	(ASQRTSD, yxm_, pf2, OpBytes([0x51])),
+	(ASQRTSS, yxm_, pf3, OpBytes([0x51])),
+	(ASTC, ynone_, px, OpBytes([0xf9])),
+	(ASTD, ynone_, px, OpBytes([0xfd])),
+	(ASTI, ynone_, px, OpBytes([0xfb])),
+	(ASTMXCSR, ysvrs_om, pm, OpBytes([0xae, 03, 0xae, 03])),
+	(ASTOSB, ynone_, pb, OpBytes([0xaa])),
+	(ASTOSL, ynone_, px, OpBytes([0xab])),
+	(ASTOSQ, ynone_, pw, OpBytes([0xab])),
+	(ASTOSW, ynone_, pe, OpBytes([0xab])),
+	(ASUBB, yxorb, pb, OpBytes([0x2c, 0x80, 05, 0x28, 0x2a])),
+	(ASUBL, yaddl, px, OpBytes([0x83, 05, 0x2d, 0x81, 05, 0x29, 0x2b])),
+	(ASUBPD, yxm_, pe, OpBytes([0x5c])),
+	(ASUBPS, yxm_, pm, OpBytes([0x5c])),
+	(ASUBQ, yaddl, pw, OpBytes([0x83, 05, 0x2d, 0x81, 05, 0x29, 0x2b])),
+	(ASUBSD, yxm_, pf2, OpBytes([0x5c])),
+	(ASUBSS, yxm_, pf3, OpBytes([0x5c])),
+	(ASUBW, yaddl, pe, OpBytes([0x83, 05, 0x2d, 0x81, 05, 0x29, 0x2b])),
+	(ASWAPGS, ynone_, pm, OpBytes([0x01, 0xf8])),
+	(ASYSCALL, ynone_, px, OpBytes([0x0f, 0x05])), // fast syscall
+	(ATESTB, yxorb, pb, OpBytes([0xa8, 0xf6, 00, 0x84, 0x84])),
+	(ATESTL, ytestl, px, OpBytes([0xa9, 0xf7, 00, 0x85, 0x85])),
+	(ATESTQ, ytestl, pw, OpBytes([0xa9, 0xf7, 00, 0x85, 0x85])),
+	(ATESTW, ytestl, pe, OpBytes([0xa9, 0xf7, 00, 0x85, 0x85])),
+	(ATPAUSE, ywrfsbase, pq, OpBytes([0xae, 06])),
+	(obj.atext, ytext, px, OpBytes([])),
+	(AUCOMISD, yxm_, pe, OpBytes([0x2e])),
+	(AUCOMISS, yxm_, pm, OpBytes([0x2e])),
+	(AUNPCKHPD, yxm_, pe, OpBytes([0x15])),
+	(AUNPCKHPS, yxm_, pm, OpBytes([0x15])),
+	(AUNPCKLPD, yxm_, pe, OpBytes([0x14])),
+	(AUNPCKLPS, yxm_, pm, OpBytes([0x14])),
+	(AUMONITOR, ywrfsbase, pf3, OpBytes([0xae, 06])),
+	(AVERR, ydivl, pm, OpBytes([0x00, 04])),
+	(AVERW, ydivl, pm, OpBytes([0x00, 05])),
+	(AWAIT, ynone_, px, OpBytes([0x9b])),
+	(AWORD, ybyte, px, OpBytes([2])),
+	(AXCHGB, yml_mb, pb, OpBytes([0x86, 0x86])),
+	(AXCHGL, yxchg, px, OpBytes([0x90, 0x90, 0x87, 0x87])),
+	(AXCHGQ, yxchg, pw, OpBytes([0x90, 0x90, 0x87, 0x87])),
+	(AXCHGW, yxchg, pe, OpBytes([0x90, 0x90, 0x87, 0x87])),
+	(AXLAT, ynone_, px, OpBytes([0xd7])),
+	(AXORB, yxorb, pb, OpBytes([0x34, 0x80, 06, 0x30, 0x32])),
+	(AXORL, yaddl, px, OpBytes([0x83, 06, 0x35, 0x81, 06, 0x31, 0x33])),
+	(AXORPD, yxm_, pe, OpBytes([0x57])),
+	(AXORPS, yxm_, pm, OpBytes([0x57])),
+	(AXORQ, yaddl, pw, OpBytes([0x83, 06, 0x35, 0x81, 06, 0x31, 0x33])),
+	(AXORW, yaddl, pe, OpBytes([0x83, 06, 0x35, 0x81, 06, 0x31, 0x33])),
+	(AFMOVB, yfmvx, px, OpBytes([0xdf, 04])),
+	(AFMOVBP, yfmvp, px, OpBytes([0xdf, 06])),
+	(AFMOVD, yfmvd, px, OpBytes([0xdd, 00, 0xdd, 02, 0xd9, 00, 0xdd, 02])),
+	(AFMOVDP, yfmvdp, px, OpBytes([0xdd, 03, 0xdd, 03])),
+	(AFMOVF, yfmvf, px, OpBytes([0xd9, 00, 0xd9, 02])),
+	(AFMOVFP, yfmvp, px, OpBytes([0xd9, 03])),
+	(AFMOVL, yfmvf, px, OpBytes([0xdb, 00, 0xdb, 02])),
+	(AFMOVLP, yfmvp, px, OpBytes([0xdb, 03])),
+	(AFMOVV, yfmvx, px, OpBytes([0xdf, 05])),
+	(AFMOVVP, yfmvp, px, OpBytes([0xdf, 07])),
+	(AFMOVW, yfmvf, px, OpBytes([0xdf, 00, 0xdf, 02])),
+	(AFMOVWP, yfmvp, px, OpBytes([0xdf, 03])),
+	(AFMOVX, yfmvx, px, OpBytes([0xdb, 05])),
+	(AFMOVXP, yfmvp, px, OpBytes([0xdb, 07])),
+	(AFCMOVCC, yfcmv, px, OpBytes([0xdb, 00])),
+	(AFCMOVCS, yfcmv, px, OpBytes([0xda, 00])),
+	(AFCMOVEQ, yfcmv, px, OpBytes([0xda, 01])),
+	(AFCMOVHI, yfcmv, px, OpBytes([0xdb, 02])),
+	(AFCMOVLS, yfcmv, px, OpBytes([0xda, 02])),
+	(AFCMOVB, yfcmv, px, OpBytes([0xda, 00])),
+	(AFCMOVBE, yfcmv, px, OpBytes([0xda, 02])),
+	(AFCMOVNB, yfcmv, px, OpBytes([0xdb, 00])),
+	(AFCMOVNBE, yfcmv, px, OpBytes([0xdb, 02])),
+	(AFCMOVE, yfcmv, px, OpBytes([0xda, 01])),
+	(AFCMOVNE, yfcmv, px, OpBytes([0xdb, 01])),
+	(AFCMOVNU, yfcmv, px, OpBytes([0xdb, 03])),
+	(AFCMOVU, yfcmv, px, OpBytes([0xda, 03])),
+	(AFCMOVUN, yfcmv, px, OpBytes([0xda, 03])),
+	(AFCOMD, yfadd, px, OpBytes([0xdc, 02, 0xd8, 02, 0xdc, 02])),  // botch
+	(AFCOMDP, yfadd, px, OpBytes([0xdc, 03, 0xd8, 03, 0xdc, 03])), // botch
+	(AFCOMDPP, ycompp, px, OpBytes([0xde, 03])),
+	(AFCOMF, yfmvx, px, OpBytes([0xd8, 02])),
+	(AFCOMFP, yfmvx, px, OpBytes([0xd8, 03])),
+	(AFCOMI, yfcmv, px, OpBytes([0xdb, 06])),
+	(AFCOMIP, yfcmv, px, OpBytes([0xdf, 06])),
+	(AFCOML, yfmvx, px, OpBytes([0xda, 02])),
+	(AFCOMLP, yfmvx, px, OpBytes([0xda, 03])),
+	(AFCOMW, yfmvx, px, OpBytes([0xde, 02])),
+	(AFCOMWP, yfmvx, px, OpBytes([0xde, 03])),
+	(AFUCOM, ycompp, px, OpBytes([0xdd, 04])),
+	(AFUCOMI, ycompp, px, OpBytes([0xdb, 05])),
+	(AFUCOMIP, ycompp, px, OpBytes([0xdf, 05])),
+	(AFUCOMP, ycompp, px, OpBytes([0xdd, 05])),
+	(AFUCOMPP, ycompp, px, OpBytes([0xda, 13])),
+	(AFADDDP, ycompp, px, OpBytes([0xde, 00])),
+	(AFADDW, yfmvx, px, OpBytes([0xde, 00])),
+	(AFADDL, yfmvx, px, OpBytes([0xda, 00])),
+	(AFADDF, yfmvx, px, OpBytes([0xd8, 00])),
+	(AFADDD, yfadd, px, OpBytes([0xdc, 00, 0xd8, 00, 0xdc, 00])),
+	(AFMULDP, ycompp, px, OpBytes([0xde, 01])),
+	(AFMULW, yfmvx, px, OpBytes([0xde, 01])),
+	(AFMULL, yfmvx, px, OpBytes([0xda, 01])),
+	(AFMULF, yfmvx, px, OpBytes([0xd8, 01])),
+	(AFMULD, yfadd, px, OpBytes([0xdc, 01, 0xd8, 01, 0xdc, 01])),
+	(AFSUBDP, ycompp, px, OpBytes([0xde, 05])),
+	(AFSUBW, yfmvx, px, OpBytes([0xde, 04])),
+	(AFSUBL, yfmvx, px, OpBytes([0xda, 04])),
+	(AFSUBF, yfmvx, px, OpBytes([0xd8, 04])),
+	(AFSUBD, yfadd, px, OpBytes([0xdc, 04, 0xd8, 04, 0xdc, 05])),
+	(AFSUBRDP, ycompp, px, OpBytes([0xde, 04])),
+	(AFSUBRW, yfmvx, px, OpBytes([0xde, 05])),
+	(AFSUBRL, yfmvx, px, OpBytes([0xda, 05])),
+	(AFSUBRF, yfmvx, px, OpBytes([0xd8, 05])),
+	(AFSUBRD, yfadd, px, OpBytes([0xdc, 05, 0xd8, 05, 0xdc, 04])),
+	(AFDIVDP, ycompp, px, OpBytes([0xde, 07])),
+	(AFDIVW, yfmvx, px, OpBytes([0xde, 06])),
+	(AFDIVL, yfmvx, px, OpBytes([0xda, 06])),
+	(AFDIVF, yfmvx, px, OpBytes([0xd8, 06])),
+	(AFDIVD, yfadd, px, OpBytes([0xdc, 06, 0xd8, 06, 0xdc, 07])),
+	(AFDIVRDP, ycompp, px, OpBytes([0xde, 06])),
+	(AFDIVRW, yfmvx, px, OpBytes([0xde, 07])),
+	(AFDIVRL, yfmvx, px, OpBytes([0xda, 07])),
+	(AFDIVRF, yfmvx, px, OpBytes([0xd8, 07])),
+	(AFDIVRD, yfadd, px, OpBytes([0xdc, 07, 0xd8, 07, 0xdc, 06])),
+	(AFXCHD, yfxch, px, OpBytes([0xd9, 01, 0xd9, 01])),
+	(AFFREE, nil, 0, OpBytes([])),
+	(AFLDCW, ysvrs_mo, px, OpBytes([0xd9, 05, 0xd9, 05])),
+	(AFLDENV, ysvrs_mo, px, OpBytes([0xd9, 04, 0xd9, 04])),
+	(AFRSTOR, ysvrs_mo, px, OpBytes([0xdd, 04, 0xdd, 04])),
+	(AFSAVE, ysvrs_om, px, OpBytes([0xdd, 06, 0xdd, 06])),
+	(AFSTCW, ysvrs_om, px, OpBytes([0xd9, 07, 0xd9, 07])),
+	(AFSTENV, ysvrs_om, px, OpBytes([0xd9, 06, 0xd9, 06])),
+	(AFSTSW, ystsw, px, OpBytes([0xdd, 07, 0xdf, 0xe0])),
+	(AF2XM1, ynone_, px, OpBytes([0xd9, 0xf0])),
+	(AFABS, ynone_, px, OpBytes([0xd9, 0xe1])),
+	(AFBLD, ysvrs_mo, px, OpBytes([0xdf, 04])),
+	(AFBSTP, yclflush, px, OpBytes([0xdf, 06])),
+	(AFCHS, ynone_, px, OpBytes([0xd9, 0xe0])),
+	(AFCLEX, ynone_, px, OpBytes([0xdb, 0xe2])),
+	(AFCOS, ynone_, px, OpBytes([0xd9, 0xff])),
+	(AFDECSTP, ynone_, px, OpBytes([0xd9, 0xf6])),
+	(AFINCSTP, ynone_, px, OpBytes([0xd9, 0xf7])),
+	(AFINIT, ynone_, px, OpBytes([0xdb, 0xe3])),
+	(AFLD1, ynone_, px, OpBytes([0xd9, 0xe8])),
+	(AFLDL2E, ynone_, px, OpBytes([0xd9, 0xea])),
+	(AFLDL2T, ynone_, px, OpBytes([0xd9, 0xe9])),
+	(AFLDLG2, ynone_, px, OpBytes([0xd9, 0xec])),
+	(AFLDLN2, ynone_, px, OpBytes([0xd9, 0xed])),
+	(AFLDPI, ynone_, px, OpBytes([0xd9, 0xeb])),
+	(AFLDZ, ynone_, px, OpBytes([0xd9, 0xee])),
+	(AFNOP, ynone_, px, OpBytes([0xd9, 0xd0])),
+	(AFPATAN, ynone_, px, OpBytes([0xd9, 0xf3])),
+	(AFPREM, ynone_, px, OpBytes([0xd9, 0xf8])),
+	(AFPREM1, ynone_, px, OpBytes([0xd9, 0xf5])),
+	(AFPTAN, ynone_, px, OpBytes([0xd9, 0xf2])),
+	(AFRNDINT, ynone_, px, OpBytes([0xd9, 0xfc])),
+	(AFSCALE, ynone_, px, OpBytes([0xd9, 0xfd])),
+	(AFSIN, ynone_, px, OpBytes([0xd9, 0xfe])),
+	(AFSINCOS, ynone_, px, OpBytes([0xd9, 0xfb])),
+	(AFSQRT, ynone_, px, OpBytes([0xd9, 0xfa])),
+	(AFTST, ynone_, px, OpBytes([0xd9, 0xe4])),
+	(AFXAM, ynone_, px, OpBytes([0xd9, 0xe5])),
+	(AFXTRACT, ynone_, px, OpBytes([0xd9, 0xf4])),
+	(AFYL2X, ynone_, px, OpBytes([0xd9, 0xf1])),
+	(AFYL2XP1, ynone_, px, OpBytes([0xd9, 0xf9])),
+	(ACMPXCHGB, yrb_mb, pb, OpBytes([0x0f, 0xb0])),
+	(ACMPXCHGL, yrl_ml, px, OpBytes([0x0f, 0xb1])),
+	(ACMPXCHGW, yrl_ml, pe, OpBytes([0x0f, 0xb1])),
+	(ACMPXCHGQ, yrl_ml, pw, OpBytes([0x0f, 0xb1])),
+	(ACMPXCHG8B, yscond, pm, OpBytes([0xc7, 01])),
+	(ACMPXCHG16B, yscond, pw, OpBytes([0x0f, 0xc7, 01])),
+	(AINVD, ynone_, pm, OpBytes([0x08])),
+	(AINVLPG, ydivb, pm, OpBytes([0x01, 07])),
+	(AINVPCID, ycrc32l, pe, OpBytes([0x0f, 0x38, 0x82, 0])),
+	(ALFENCE, ynone_, pm, OpBytes([0xae, 0xe8])),
+	(AMFENCE, ynone_, pm, OpBytes([0xae, 0xf0])),
+	(AMOVNTIL, yrl_ml, pm, OpBytes([0xc3])),
+	(AMOVNTIQ, yrl_ml, pw, OpBytes([0x0f, 0xc3])),
+	(ARDPKRU, ynone_, pm, OpBytes([0x01, 0xee, 0])),
+	(ARDMSR, ynone_, pm, OpBytes([0x32])),
+	(ARDPMC, ynone_, pm, OpBytes([0x33])),
+	(ARDTSC, ynone_, pm, OpBytes([0x31])),
+	(ARSM, ynone_, pm, OpBytes([0xaa])),
+	(ASFENCE, ynone_, pm, OpBytes([0xae, 0xf8])),
+	(ASYSRET, ynone_, pm, OpBytes([0x07])),
+	(AWBINVD, ynone_, pm, OpBytes([0x09])),
+	(AWRMSR, ynone_, pm, OpBytes([0x30])),
+	(AWRPKRU, ynone_, pm, OpBytes([0x01, 0xef, 0])),
+	(AXADDB, yrb_mb, pb, OpBytes([0x0f, 0xc0])),
+	(AXADDL, yrl_ml, px, OpBytes([0x0f, 0xc1])),
+	(AXADDQ, yrl_ml, pw, OpBytes([0x0f, 0xc1])),
+	(AXADDW, yrl_ml, pe, OpBytes([0x0f, 0xc1])),
+	(ACRC32B, ycrc32b, px, OpBytes([0xf2, 0x0f, 0x38, 0xf0, 0])),
+	(ACRC32L, ycrc32l, px, OpBytes([0xf2, 0x0f, 0x38, 0xf1, 0])),
+	(ACRC32Q, ycrc32l, pw, OpBytes([0xf2, 0x0f, 0x38, 0xf1, 0])),
+	(ACRC32W, ycrc32l, pe, OpBytes([0xf2, 0x0f, 0x38, 0xf1, 0])),
+	(APREFETCHT0, yprefetch, pm, OpBytes([0x18, 01])),
+	(APREFETCHT1, yprefetch, pm, OpBytes([0x18, 02])),
+	(APREFETCHT2, yprefetch, pm, OpBytes([0x18, 03])),
+	(APREFETCHNTA, yprefetch, pm, OpBytes([0x18, 00])),
+	(AMOVQL, yrl_ml, px, OpBytes([0x89])),
+	(obj.aundef, ynone_, px, OpBytes([0x0f, 0x0b])),
+	(AAESENC, yaes, pq, OpBytes([0x38, 0xdc, 0])),
+	(AAESENCLAST, yaes, pq, OpBytes([0x38, 0xdd, 0])),
+	(AAESDEC, yaes, pq, OpBytes([0x38, 0xde, 0])),
+	(AAESDECLAST, yaes, pq, OpBytes([0x38, 0xdf, 0])),
+	(AAESIMC, yaes, pq, OpBytes([0x38, 0xdb, 0])),
+	(AAESKEYGENASSIST, yxshuf, pq, OpBytes([0x3a, 0xdf, 0])),
+	(AROUNDPD, yxshuf, pq, OpBytes([0x3a, 0x09, 0])),
+	(AROUNDPS, yxshuf, pq, OpBytes([0x3a, 0x08, 0])),
+	(AROUNDSD, yxshuf, pq, OpBytes([0x3a, 0x0b, 0])),
+	(AROUNDSS, yxshuf, pq, OpBytes([0x3a, 0x0a, 0])),
+	(APSHUFD, yxshuf, pq, OpBytes([0x70, 0])),
+	(APCLMULQDQ, yxshuf, pq, OpBytes([0x3a, 0x44, 0])),
+	(APCMPESTRI, yxshuf, pq, OpBytes([0x3a, 0x61, 0])),
+	(APCMPESTRM, yxshuf, pq, OpBytes([0x3a, 0x60, 0])),
+	(AMOVDDUP, yxm_, pf2, OpBytes([0x12])),
+	(AMOVSHDUP, yxm_, pf3, OpBytes([0x16])),
+	(AMOVSLDUP, yxm_, pf3, OpBytes([0x12])),
+	(ARDTSCP, ynone_, pm, OpBytes([0x01, 0xf9, 0])),
+	(ASTAC, ynone_, pm, OpBytes([0x01, 0xcb, 0])),
+	(AUD1, ynone_, pm, OpBytes([0xb9, 0])),
+	(AUD2, ynone_, pm, OpBytes([0x0b, 0])),
+	(AUMWAIT, ywrfsbase, pf2, OpBytes([0xae, 06])),
+	(ASYSENTER, ynone_, px, OpBytes([0x0f, 0x34, 0])),
+	(ASYSENTER64, ynone_, pw, OpBytes([0x0f, 0x34, 0])),
+	(ASYSEXIT, ynone_, px, OpBytes([0x0f, 0x35, 0])),
+	(ASYSEXIT64, ynone_, pw, OpBytes([0x0f, 0x35, 0])),
+	(ALMSW, ydivl, pm, OpBytes([0x01, 06])),
+	(ALLDT, ydivl, pm, OpBytes([0x00, 02])),
+	(ALIDT, ysvrs_mo, pm, OpBytes([0x01, 03])),
+	(ALGDT, ysvrs_mo, pm, OpBytes([0x01, 02])),
+	(ATZCNTW, ycrc32l, pe, OpBytes([0xf3, 0x0f, 0xbc, 0])),
+	(ATZCNTL, ycrc32l, px, OpBytes([0xf3, 0x0f, 0xbc, 0])),
+	(ATZCNTQ, ycrc32l, pw, OpBytes([0xf3, 0x0f, 0xbc, 0])),
+	(AXRSTOR, ydivl, px, OpBytes([0x0f, 0xae, 05])),
+	(AXRSTOR64, ydivl, pw, OpBytes([0x0f, 0xae, 05])),
+	(AXRSTORS, ydivl, px, OpBytes([0x0f, 0xc7, 03])),
+	(AXRSTORS64, ydivl, pw, OpBytes([0x0f, 0xc7, 03])),
+	(AXSAVE, yclflush, px, OpBytes([0x0f, 0xae, 04])),
+	(AXSAVE64, yclflush, pw, OpBytes([0x0f, 0xae, 04])),
+	(AXSAVEOPT, yclflush, px, OpBytes([0x0f, 0xae, 06])),
+	(AXSAVEOPT64, yclflush, pw, OpBytes([0x0f, 0xae, 06])),
+	(AXSAVEC, yclflush, px, OpBytes([0x0f, 0xc7, 04])),
+	(AXSAVEC64, yclflush, pw, OpBytes([0x0f, 0xc7, 04])),
+	(AXSAVES, yclflush, px, OpBytes([0x0f, 0xc7, 05])),
+	(AXSAVES64, yclflush, pw, OpBytes([0x0f, 0xc7, 05])),
+	(ASGDT, yclflush, pm, OpBytes([0x01, 00])),
+	(ASIDT, yclflush, pm, OpBytes([0x01, 01])),
+	(ARDRANDW, yrdrand, pe, OpBytes([0x0f, 0xc7, 06])),
+	(ARDRANDL, yrdrand, px, OpBytes([0x0f, 0xc7, 06])),
+	(ARDRANDQ, yrdrand, pw, OpBytes([0x0f, 0xc7, 06])),
+	(ARDSEEDW, yrdrand, pe, OpBytes([0x0f, 0xc7, 07])),
+	(ARDSEEDL, yrdrand, px, OpBytes([0x0f, 0xc7, 07])),
+	(ARDSEEDQ, yrdrand, pw, OpBytes([0x0f, 0xc7, 07])),
+	(ASTRW, yincq, pe, OpBytes([0x0f, 0x00, 01])),
+	(ASTRL, yincq, px, OpBytes([0x0f, 0x00, 01])),
+	(ASTRQ, yincq, pw, OpBytes([0x0f, 0x00, 01])),
+	(AXSETBV, ynone_, pm, OpBytes([0x01, 0xd1, 0])),
+	(AMOVBEW, ymovbe, pq, OpBytes([0x38, 0xf0, 0, 0x38, 0xf1, 0])),
+	(AMOVBEL, ymovbe, pm, OpBytes([0x38, 0xf0, 0, 0x38, 0xf1, 0])),
+	(AMOVBEQ, ymovbe, pw, OpBytes([0x0f, 0x38, 0xf0, 0, 0x0f, 0x38, 0xf1, 0])),
+	(ANOPW, ydivl, pe, OpBytes([0x0f, 0x1f, 00])),
+	(ANOPL, ydivl, px, OpBytes([0x0f, 0x1f, 00])),
+	(ASLDTW, yincq, pe, OpBytes([0x0f, 0x00, 00])),
+	(ASLDTL, yincq, px, OpBytes([0x0f, 0x00, 00])),
+	(ASLDTQ, yincq, pw, OpBytes([0x0f, 0x00, 00])),
+	(ASMSWW, yincq, pe, OpBytes([0x0f, 0x01, 04])),
+	(ASMSWL, yincq, px, OpBytes([0x0f, 0x01, 04])),
+	(ASMSWQ, yincq, pw, OpBytes([0x0f, 0x01, 04])),
+	(ABLENDVPS, yblendvpd, pq4, OpBytes([0x14])),
+	(ABLENDVPD, yblendvpd, pq4, OpBytes([0x15])),
+	(APBLENDVB, yblendvpd, pq4, OpBytes([0x10])),
+	(ASHA1MSG1, yaes, px, OpBytes([0x0f, 0x38, 0xc9, 0])),
+	(ASHA1MSG2, yaes, px, OpBytes([0x0f, 0x38, 0xca, 0])),
+	(ASHA1NEXTE, yaes, px, OpBytes([0x0f, 0x38, 0xc8, 0])),
+	(ASHA256MSG1, yaes, px, OpBytes([0x0f, 0x38, 0xcc, 0])),
+	(ASHA256MSG2, yaes, px, OpBytes([0x0f, 0x38, 0xcd, 0])),
+	(ASHA1RNDS4, ysha1rnds4, pm, OpBytes([0x3a, 0xcc, 0])),
+	(ASHA256RNDS2, ysha256rnds2, px, OpBytes([0x0f, 0x38, 0xcb, 0])),
+	(ARDFSBASEL, yrdrand, pf3, OpBytes([0xae, 00])),
+	(ARDFSBASEQ, yrdrand, pfw, OpBytes([0xae, 00])),
+	(ARDGSBASEL, yrdrand, pf3, OpBytes([0xae, 01])),
+	(ARDGSBASEQ, yrdrand, pfw, OpBytes([0xae, 01])),
+	(AWRFSBASEL, ywrfsbase, pf3, OpBytes([0xae, 02])),
+	(AWRFSBASEQ, ywrfsbase, pfw, OpBytes([0xae, 02])),
+	(AWRGSBASEL, ywrfsbase, pf3, OpBytes([0xae, 03])),
+	(AWRGSBASEQ, ywrfsbase, pfw, OpBytes([0xae, 03])),
+	(ALFSW, ym_rl, pe, OpBytes([0x0f, 0xb4])),
+	(ALFSL, ym_rl, px, OpBytes([0x0f, 0xb4])),
+	(ALFSQ, ym_rl, pw, OpBytes([0x0f, 0xb4])),
+	(ALGSW, ym_rl, pe, OpBytes([0x0f, 0xb5])),
+	(ALGSL, ym_rl, px, OpBytes([0x0f, 0xb5])),
+	(ALGSQ, ym_rl, pw, OpBytes([0x0f, 0xb5])),
+	(ALSSW, ym_rl, pe, OpBytes([0x0f, 0xb2])),
+	(ALSSL, ym_rl, px, OpBytes([0x0f, 0xb2])),
+	(ALSSQ, ym_rl, pw, OpBytes([0x0f, 0xb2])),
+	(ARDPID, yrdrand, pf3, OpBytes([0xc7, 07])),
+
+	(ABLENDPD, yxshuf, pq, OpBytes([0x3a, 0x0d, 0])),
+	(ABLENDPS, yxshuf, pq, OpBytes([0x3a, 0x0c, 0])),
+	(AXACQUIRE, ynone_, px, OpBytes([0xf2])),
+	(AXRELEASE, ynone_, px, OpBytes([0xf3])),
+	(AXBEGIN, yxbegin, px, OpBytes([0xc7, 0xf8])),
+	(AXABORT, yxabort, px, OpBytes([0xc6, 0xf8])),
+	(AXEND, ynone_, px, OpBytes([0x0f, 01, 0xd5])),
+	(AXTEST, ynone_, px, OpBytes([0x0f, 01, 0xd6])),
+	(AXGETBV, ynone_, pm, OpBytes([01, 0xd0])),
+	(obj.afuncdata, yfuncdata, px, OpBytes([0, 0])),
+	(obj.apcdata, ypcdata, px, OpBytes([0, 0])),
+	(obj.aduffcopy, yduff, px, OpBytes([0xe8])),
+	(obj.aduffzero, yduff, px, OpBytes([0xe8])),
+
+	(obj.aend, nil, 0, OpBytes([])),
+	(0, nil, 0, OpBytes([])),
+])
+
+var opindex [(ALAST + 1) & obj.aMask]*Optab
+
+// useAbs reports whether s describes a symbol that must avoid pc-relative addressing.
+// This happens on systems like Solaris that call .so functions instead of system calls.
+// It does not seem to be necessary for any other systems. This is probably working
+// around a Solaris-specific bug that should be fixed differently, but we don't know
+// what that bug is. And this does fix it.
+fn useAbs(ctxt *obj.Link, s *obj.LSym) bool {
+	if ctxt.headtype == objabi.hsolaris {
+		// All the Solaris dynamic imports from libc.so begin with "libc_".
+		return strings.hasPrefix(s.name, "libc_")
+	}
+	return ctxt.arch.arch.family == sys.i386 && !ctxt.flag_shared
+}
+
+// single-instruction no-ops of various lengths.
+// constructed by hand and disassembled with gdb to verify.
+// see http://www.agner.org/optimize/optimizing_assembly.pdf for discussion.
+var nop = [][16]u8([
+	[0x90],
+	[0x66, 0x90],
+	[0x0F, 0x1F, 0x00],
+	[0x0F, 0x1F, 0x40, 0x00],
+	[0x0F, 0x1F, 0x44, 0x00, 0x00],
+	[0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+	[0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00],
+	[0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+	[0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+])
+
+// Native Client rejects the repeated 0x66 prefix.
+// {0x66, 0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00},
+fn fillnop(p []byte, n int) {
+	p_ := p
+	n_ := n
+	var m int
+
+	for n_ > 0 {
+		m = n_
+		if m > len(nop) {
+			m = len(nop)
+		}
+		copy(p_[:m], nop[m-1][:m])
+		p_ = p_[m:]
+		n_ -= m
+	}
+}
+
+fn noppad(ctxt *obj.Link, s *obj.LSym, c i32, pad i32) i32 {
+	s.grow(i64(c) + i64(pad))
+	fillnop(s.p[c:], int(pad))
+	return c + pad
+}
+
+fn spadjop(ctxt *obj.Link, l, q obj.As) obj.As {
+	if ctxt.arch.arch.family != sys.amd64 || ctxt.arch.arch.ptrSize == 4 {
+		return l
+	}
+	return q
+}
+
+// isJump returns whether p is a jump instruction.
+// It is used to ensure that no standalone or macro-fused jump will straddle
+// or end on a 32 byte boundary by inserting NOPs before the jumps.
+fn isJump(p *obj.Prog) bool {
+	return p.to.target() != nil || p.as == obj.ajmp || p.as == obj.acall ||
+		p.as == obj.aret || p.as == obj.aduffcopy || p.as == obj.aduffzero
+}
+
+// lookForJCC returns the first real instruction starting from p, if that instruction is a conditional
+// jump. Otherwise, nil is returned.
+fn lookForJCC(p *obj.Prog) *obj.Prog {
+	// Skip any PCDATA, FUNCDATA or NOP instructions
+	var q *obj.Prog
+	for q = p.link; q != nil && (q.as == obj.apcdata || q.as == obj.afuncdata || q.as == obj.anop); q = q.link {
+	}
+
+	if q == nil || q.to.target() == nil || p.as == obj.ajmp || p.as == obj.acall {
+		return nil
+	}
+
+	switch q.as {
+	case AJOS, AJOC, AJCS, AJCC, AJEQ, AJNE, AJLS, AJHI,
+		AJMI, AJPL, AJPS, AJPC, AJLT, AJGE, AJLE, AJGT:
+	default:
+		return nil
+	}
+
+	return q
+}
+
+// fusedJump determines whether p can be fused with a subsequent conditional jump instruction.
+// If it can, we return true followed by the total size of the fused jump. If it can't, we return false.
+// Macro fusion rules are derived from the Intel Optimization Manual (April 2019) section 3.4.2.2.
+fn fusedJump(p *obj.Prog) (bool, u8) {
+	p_ := p
+	var fusedSize u8
+
+	// The first instruction in a macro fused pair may be preceded by the LOCK prefix,
+	// or possibly an XACQUIRE/XRELEASE prefix followed by a LOCK prefix. If it is, we
+	// need to be careful to insert any padding before the locks rather than directly after them.
+
+	if p_.as == AXRELEASE || p_.as == AXACQUIRE {
+		fusedSize += p_.isize
+		for p_ = p_.link; p_ != nil && (p_.as == obj.apcdata || p_.as == obj.afuncdata); p_ = p_.link {
+		}
+		if p_ == nil {
+			return false, 0
+		}
+	}
+	if p_.as == ALOCK {
+		fusedSize += p_.isize
+		for p_ = p_.link; p_ != nil && (p_.as == obj.apcdata || p_.as == obj.afuncdata); p_ = p_.link {
+		}
+		if p_ == nil {
+			return false, 0
+		}
+	}
+	cmp := p_.as == ACMPB || p_.as == ACMPL || p_.as == ACMPQ || p_.as == ACMPW
+
+	cmpAddSub := p_.as == AADDB || p_.as == AADDL || p_.as == AADDW || p_.as == AADDQ ||
+		p_.as == ASUBB || p_.as == ASUBL || p_.as == ASUBW || p_.as == ASUBQ || cmp
+
+	testAnd := p_.as == ATESTB || p_.as == ATESTL || p_.as == ATESTQ || p_.as == ATESTW ||
+		p_.as == AANDB || p_.as == AANDL || p_.as == AANDQ || p_.as == AANDW
+
+	incDec := p_.as == AINCB || p_.as == AINCL || p_.as == AINCQ || p_.as == AINCW ||
+		p_.as == ADECB || p_.as == ADECL || p_.as == ADECQ || p_.as == ADECW
+
+	if !cmpAddSub && !testAnd && !incDec {
+		return false, 0
+	}
+
+	if !incDec {
+		var argOne obj.AddrType
+		var argTwo obj.AddrType
+		if cmp {
+			argOne = p_.from.Type
+			argTwo = p_.to.Type
+		} else {
+			argOne = p_.to.Type
+			argTwo = p_.from.Type
+		}
+		if argOne == obj.type_REG {
+			if argTwo != obj.type_REG && argTwo != obj.type_CONST && argTwo != obj.type_MEM {
+				return false, 0
+			}
+		} else if argOne == obj.type_MEM {
+			if argTwo != obj.type_REG {
+				return false, 0
+			}
+		} else {
+			return false, 0
+		}
+	}
+
+	fusedSize += p_.isize
+	jmp := lookForJCC(p_)
+	if jmp == nil {
+		return false, 0
+	}
+
+	fusedSize += jmp.isize
+
+	if testAnd {
+		return true, fusedSize
+	}
+
+	if jmp.as == AJOC || jmp.as == AJOS || jmp.as == AJMI ||
+		jmp.as == AJPL || jmp.as == AJPS || jmp.as == AJPC {
+		return false, 0
+	}
+
+	if cmpAddSub {
+		return true, fusedSize
+	}
+
+	if jmp.as == AJCS || jmp.as == AJCC || jmp.as == AJHI || jmp.as == AJLS {
+		return false, 0
+	}
+
+	return true, fusedSize
+}
+
+type PadJumpsCtx i32 {
+	// padJump detects whether the instruction being assembled is a standalone or a macro-fused
+	// jump that needs to be padded. If it is, NOPs are inserted to ensure that the jump does
+	// not cross or end on a 32 byte boundary.
+	fn padJump(ctxt *obj.Link, s *obj.LSym, p *obj.Prog, c i32) i32 {
+		if self == 0 {
+			return c
+		}
+
+		var toPad i32
+		fj, fjSize := fusedJump(p)
+		mask := i32(self - 1)
+		if fj {
+			if (c&mask)+i32(fjSize) >= i32(self) {
+				toPad = i32(self) - (c & mask)
+			}
+		} else if isJump(p) {
+			if (c&mask)+i32(p.isize) >= i32(self) {
+				toPad = i32(self) - (c & mask)
+			}
+		}
+		if toPad <= 0 {
+			return c
+		}
+
+		return noppad(ctxt, s, c, toPad)
+	}
+
+	// reAssemble is called if an instruction's size changes during assembly. If
+	// it does and the instruction is a standalone or a macro-fused jump we need to
+	// reassemble.
+	fn reAssemble(p *obj.Prog) bool {
+		if self == 0 {
+			return false
+		}
+
+		fj, _ := fusedJump(p)
+		return fj || isJump(p)
+	}
+}
+
+fn makePjcCtx(ctxt *obj.Link) PadJumpsCtx {
+	// Disable jump padding on 32 bit builds by setting
+	// padJumps to 0.
+	if ctxt.arch.arch.family == sys.i386 {
+		return PadJumpsCtx(0)
+	}
+
+	// Disable jump padding for hand written assembly code.
+	if ctxt.isAsm {
+		return PadJumpsCtx(0)
+	}
+
+	return PadJumpsCtx(32)
+}
+
+struct NopPad {
+	p *obj.Prog // Instruction before the pad
+	n i32     // Size of the pad
+}
+
+fn span6(ctxt *obj.Link, s *obj.LSym, newprog obj.ProgAlloc) {
+	if ctxt.retpoline && ctxt.arch.arch.family == sys.i386 {
+		ctxt.diag("-spectre=ret not supported on 386")
+		ctxt.retpoline = false // don't keep printing
+	}
+
+	pjc := makePjcCtx(ctxt)
+
+	if s.p != nil {
+		return
+	}
+
+	if ycover[0] == 0 {
+		ctxt.diag("x86 tables not initialized, call x86.instinit first")
+	}
+
+	for p := s.Func().text; p != nil; p = p.link {
+		if p.to.Type == obj.type_BRANCH && p.to.target() == nil {
+			p.to.setTarget(p)
+		}
+		if p.as == AADJSP {
+			p.to.Type = obj.type_REG
+			p.to.reg = REG_SP
+			// Generate 'ADDQ $x, SP' or 'SUBQ $x, SP', with x positive.
+			// One exception: It is smaller to encode $-0x80 than $0x80.
+			// For that case, flip the sign and the op:
+			// Instead of 'ADDQ $0x80, SP', generate 'SUBQ $-0x80, SP'.
+			switch v := p.from.offset; {
+			case v == 0:
+				p.as = obj.anop
+			case v == 0x80 || (v < 0 && v != -0x80):
+				p.as = spadjop(ctxt, AADDL, AADDQ)
+				p.from.offset *= -1
+			default:
+				p.as = spadjop(ctxt, ASUBL, ASUBQ)
+			}
+		}
+		if ctxt.retpoline && (p.as == obj.acall || p.as == obj.ajmp) && (p.to.Type == obj.type_REG || p.to.Type == obj.type_MEM) {
+			if p.to.Type != obj.type_REG {
+				ctxt.diag("non-retpoline-compatible: %v", p)
+				continue
+			}
+			p.to.Type = obj.type_BRANCH
+			p.to.name = obj.name_EXTERN
+			p.to.sym = ctxt.lookup("runtime.retpoline" + obj.rconv(int(p.to.reg)))
+			p.to.reg = 0
+			p.to.offset = 0
+		}
+	}
+
+	var count i64 // rough count of number of instructions
+	for p := s.Func().text; p != nil; p = p.link {
+		count++
+		p.back = branchShort // use short branches first time through
+		if q := p.to.target(); q != nil && (q.back&branchShort != 0) {
+			p.back |= branchBackwards
+			q.back |= branchLoopHead
+		}
+	}
+	s.growCap(count * 5) // preallocate roughly 5 bytes per instruction
+
+	var ab AsmBuf
+	var n int
+	var c i32
+	errors := ctxt.errors
+	var nops []NopPad // Padding for a particular assembly (reuse slice storage if multiple assemblies)
+	nrelocs0 := len(s.r)
+	for {
+		// This loop continues while there are reasons to re-assemble
+		// whole block, like the presence of long forward jumps.
+		reAssemble := false
+		for i := range s.r[nrelocs0:] {
+			s.r[nrelocs0+i] = obj.Reloc()
+		}
+		s.r = s.r[:nrelocs0] // preserve marker relocations generated by the compiler
+		s.p = s.p[:0]
+		c = 0
+		var pPrev *obj.Prog
+		nops = nops[:0]
+		for p := s.Func().text; p != nil; p = p.link {
+			c0 := c
+			c = pjc.padJump(ctxt, s, p, c)
+
+			if maxLoopPad > 0 && p.back&branchLoopHead != 0 && c&(loopAlign-1) != 0 {
+				// pad with NOPs
+				v := -c & (loopAlign - 1)
+
+				if v <= maxLoopPad {
+					s.grow(i64(c) + i64(v))
+					fillnop(s.p[c:], int(v))
+					c += v
+				}
+			}
+
+			p.pc = i64(c)
+
+			// process forward jumps to p
+			for q := p.rel; q != nil; q = q.forwd {
+				v := i32(p.pc - (q.pc + i64(q.isize)))
+				if q.back&branchShort != 0 {
+					if v > 127 {
+						reAssemble = true
+						q.back ^= branchShort
+					}
+
+					if q.as == AJCXZL || q.as == AXBEGIN {
+						s.p[q.pc+2] = byte(v)
+					} else {
+						s.p[q.pc+1] = byte(v)
+					}
+				} else {
+					binary.littleEndian.putUint32(s.p[q.pc+i64(q.isize)-4:], u32(v))
+				}
+			}
+
+			if p.as == obj.apcalign || p.as == obj.apcalignmax {
+				v := obj.alignmentPadding(c, p, ctxt, s)
+				if v > 0 {
+					s.grow(i64(c) + i64(v))
+					fillnop(s.p[c:], v)
+				}
+				p.pc = i64(c)
+				c += i32(v)
+				pPrev = p
+				continue
+			}
+
+			p.rel = nil
+
+			p.pc = i64(c)
+			ab.asmins(ctxt, s, p)
+			m := ab.len()
+			if int(p.isize) != m {
+				p.isize = u8(m)
+				if pjc.reAssemble(p) {
+					// We need to re-assemble here to check for jumps and fused jumps
+					// that span or end on 32 byte boundaries.
+					reAssemble = true
+				}
+			}
+
+			s.grow(p.pc + i64(m))
+			copy(s.p[p.pc:], ab.bytes())
+			// If there was padding, remember it.
+			if pPrev != nil && !ctxt.isAsm && c > c0 {
+				nops = append(nops, NopPad(p: pPrev, n: c - c0))
+			}
+			c += i32(m)
+			pPrev = p
+		}
+
+		n++
+		if n > 1000 {
+			ctxt.diag("span must be looping")
+			log.fatalf("loop")
+		}
+		if !reAssemble {
+			break
+		}
+		if ctxt.errors > errors {
+			return
+		}
+	}
+	// splice padding nops into Progs
+	for _, n := range nops {
+		pp := n.p
+		np := &obj.Prog(link: pp.link, ctxt: pp.ctxt, as: obj.anop, pos: pp.pos.withNotStmt(), pc: pp.pc + i64(pp.isize), isize: u8(n.n))
+		pp.link = np
+	}
+
+	s.size = i64(c)
+
+	if false { /* debug['a'] > 1 */
+		fmt.printf("span1 %s %d (%d tries)\n %.6x", s.name, s.size, n, 0)
+		var i int
+		for i = 0; i < len(s.p); i++ {
+			fmt.printf(" %.2x", s.p[i])
+			if i%16 == 15 {
+				fmt.printf("\n  %.6x", uint(i+1))
+			}
+		}
+
+		if i%16 != 0 {
+			fmt.printf("\n")
+		}
+
+		for i := 0; i < len(s.r); i++ {
+			r := &s.r[i]
+			fmt.printf(" rel %#.4x/%d %s%+d\n", u32(r.off), r.siz, r.sym.name, r.add)
+		}
+	}
+
+	// Mark nonpreemptible instruction sequences.
+	// The 2-instruction TLS access sequence
+	//	MOVQ TLS, BX
+	//	MOVQ 0(BX)(TLS*1), BX
+	// is not async preemptible, as if it is preempted and resumed on
+	// a different thread, the TLS address may become invalid.
+	if !canUse1InsnTLS(ctxt) {
+		useTLS := fn(p *obj.Prog) bool {
+			// Only need to mark the second instruction, which has
+			// REG_TLS as Index. (It is okay to interrupt and restart
+			// the first instruction.)
+			return p.from.index == REG_TLS
+		}
+		obj.markUnsafePoints(ctxt, s.Func().text, newprog, useTLS, nil)
+	}
+
+	// Now that we know byte offsets, we can generate jump table entries.
+	// TODO: could this live in obj instead of obj/$ARCH?
+	for _, jt := range s.Func().jumpTables {
+		for i, p := range jt.targets {
+			// The ith jumptable entry points to the p.Pc'th
+			// byte in the function symbol s.
+			jt.sym.writeAddr(ctxt, i64(i)*8, 8, s, p.pc)
+		}
+	}
+}
+
+fn instinit(ctxt *obj.Link) {
+	if ycover[0] != 0 {
+		// Already initialized; stop now.
+		// This happens in the cmd/asm tests,
+		// each of which re-initializes the arch.
+		return
+	}
+
+	switch ctxt.headtype {
+	case objabi.hplan9:
+		// _privates is a special symbol on Plan 9 that
+		// points to per–process private data (like TLS area).
+		// See https://9p.io/magic/man2html/2/exec .
+		// The assembler inserts a reference to this symbol
+		// for accessing the G. Mark it as linkname so it is
+		// allowed to access from anywhere. (Would be nice to
+		// mark it external, but we don't have a mechanism for
+		// that.)
+		plan9privates = ctxt.lookup("_privates")
+		plan9privates.attribute.set(obj.attrLinkname, true)
+	}
+
+	for i := range avxOptab {
+		c := avxOptab[i].as
+		if opindex[c&obj.aMask] != nil {
+			ctxt.diag("phase error in avxOptab: %d (%v)", i, c)
+		}
+		opindex[c&obj.aMask] = &avxOptab[i]
+	}
+	for i := 1; optab[i].as != 0; i++ {
+		c := optab[i].as
+		if opindex[c&obj.aMask] != nil {
+			ctxt.diag("phase error in optab: %d (%v)", i, c)
+		}
+		opindex[c&obj.aMask] = &optab[i]
+	}
+
+	for i := 0; i < ymax; i++ {
+		ycover[i*ymax+i] = 1
+	}
+
+	ycover[yi0*ymax+yu2] = 1
+	ycover[yi1*ymax+yu2] = 1
+
+	ycover[yi0*ymax+yi8] = 1
+	ycover[yi1*ymax+yi8] = 1
+	ycover[yu2*ymax+yi8] = 1
+	ycover[yu7*ymax+yi8] = 1
+
+	ycover[yi0*ymax+yu7] = 1
+	ycover[yi1*ymax+yu7] = 1
+	ycover[yu2*ymax+yu7] = 1
+
+	ycover[yi0*ymax+yu8] = 1
+	ycover[yi1*ymax+yu8] = 1
+	ycover[yu2*ymax+yu8] = 1
+	ycover[yu7*ymax+yu8] = 1
+
+	ycover[yi0*ymax+ys32] = 1
+	ycover[yi1*ymax+ys32] = 1
+	ycover[yu2*ymax+ys32] = 1
+	ycover[yu7*ymax+ys32] = 1
+	ycover[yu8*ymax+ys32] = 1
+	ycover[yi8*ymax+ys32] = 1
+
+	ycover[yi0*ymax+yi32] = 1
+	ycover[yi1*ymax+yi32] = 1
+	ycover[yu2*ymax+yi32] = 1
+	ycover[yu7*ymax+yi32] = 1
+	ycover[yu8*ymax+yi32] = 1
+	ycover[yi8*ymax+yi32] = 1
+	ycover[ys32*ymax+yi32] = 1
+
+	ycover[yi0*ymax+yi64] = 1
+	ycover[yi1*ymax+yi64] = 1
+	ycover[yu7*ymax+yi64] = 1
+	ycover[yu2*ymax+yi64] = 1
+	ycover[yu8*ymax+yi64] = 1
+	ycover[yi8*ymax+yi64] = 1
+	ycover[ys32*ymax+yi64] = 1
+	ycover[yi32*ymax+yi64] = 1
+
+	ycover[yal*ymax+yrb] = 1
+	ycover[ycl*ymax+yrb] = 1
+	ycover[yax*ymax+yrb] = 1
+	ycover[ycx*ymax+yrb] = 1
+	ycover[yrx*ymax+yrb] = 1
+	ycover[yrl*ymax+yrb] = 1 // but not Yrl32
+
+	ycover[ycl*ymax+ycx] = 1
+
+	ycover[yax*ymax+yrx] = 1
+	ycover[ycx*ymax+yrx] = 1
+
+	ycover[yax*ymax+yrl] = 1
+	ycover[ycx*ymax+yrl] = 1
+	ycover[yrx*ymax+yrl] = 1
+	ycover[yrl32*ymax+yrl] = 1
+
+	ycover[yf0*ymax+yrf] = 1
+
+	ycover[yal*ymax+ymb] = 1
+	ycover[ycl*ymax+ymb] = 1
+	ycover[yax*ymax+ymb] = 1
+	ycover[ycx*ymax+ymb] = 1
+	ycover[yrx*ymax+ymb] = 1
+	ycover[yrb*ymax+ymb] = 1
+	ycover[yrl*ymax+ymb] = 1 // but not Yrl32
+	ycover[ym*ymax+ymb] = 1
+
+	ycover[yax*ymax+yml] = 1
+	ycover[ycx*ymax+yml] = 1
+	ycover[yrx*ymax+yml] = 1
+	ycover[yrl*ymax+yml] = 1
+	ycover[yrl32*ymax+yml] = 1
+	ycover[ym*ymax+yml] = 1
+
+	ycover[yax*ymax+ymm] = 1
+	ycover[ycx*ymax+ymm] = 1
+	ycover[yrx*ymax+ymm] = 1
+	ycover[yrl*ymax+ymm] = 1
+	ycover[yrl32*ymax+ymm] = 1
+	ycover[ym*ymax+ymm] = 1
+	ycover[ymr*ymax+ymm] = 1
+
+	ycover[yxr0*ymax+yxr] = 1
+
+	ycover[ym*ymax+yxm] = 1
+	ycover[yxr0*ymax+yxm] = 1
+	ycover[yxr*ymax+yxm] = 1
+
+	ycover[ym*ymax+yym] = 1
+	ycover[yyr*ymax+yym] = 1
+
+	ycover[yxr0*ymax+yxrEvex] = 1
+	ycover[yxr*ymax+yxrEvex] = 1
+
+	ycover[ym*ymax+yxmEvex] = 1
+	ycover[yxr0*ymax+yxmEvex] = 1
+	ycover[yxr*ymax+yxmEvex] = 1
+	ycover[yxrEvex*ymax+yxmEvex] = 1
+
+	ycover[yyr*ymax+yyrEvex] = 1
+
+	ycover[ym*ymax+yymEvex] = 1
+	ycover[yyr*ymax+yymEvex] = 1
+	ycover[yyrEvex*ymax+yymEvex] = 1
+
+	ycover[ym*ymax+yzm] = 1
+	ycover[yzr*ymax+yzm] = 1
+
+	ycover[yk0*ymax+yk] = 1
+	ycover[yknot0*ymax+yk] = 1
+
+	ycover[yk0*ymax+ykm] = 1
+	ycover[yknot0*ymax+ykm] = 1
+	ycover[yk*ymax+ykm] = 1
+	ycover[ym*ymax+ykm] = 1
+
+	ycover[yxvm*ymax+yxvmEvex] = 1
+
+	ycover[yyvm*ymax+yyvmEvex] = 1
+
+	for i := 0; i < MAXREG; i++ {
+		reg[i] = -1
+		if i >= REG_AL && i <= REG_R15B {
+			reg[i] = (i - REG_AL) & 7
+			if i >= REG_SPB && i <= REG_DIB {
+				regrex[i] = 0x40
+			}
+			if i >= REG_R8B && i <= REG_R15B {
+				regrex[i] = rxr | rxx | rxb
+			}
+		}
+
+		if i >= REG_AH && i <= REG_BH {
+			reg[i] = 4 + ((i - REG_AH) & 7)
+		}
+		if i >= REG_AX && i <= REG_R15 {
+			reg[i] = (i - REG_AX) & 7
+			if i >= REG_R8 {
+				regrex[i] = rxr | rxx | rxb
+			}
+		}
+
+		if i >= REG_F0 && i <= REG_F0+7 {
+			reg[i] = (i - REG_F0) & 7
+		}
+		if i >= REG_M0 && i <= REG_M0+7 {
+			reg[i] = (i - REG_M0) & 7
+		}
+		if i >= REG_K0 && i <= REG_K0+7 {
+			reg[i] = (i - REG_K0) & 7
+		}
+		if i >= REG_X0 && i <= REG_X0+15 {
+			reg[i] = (i - REG_X0) & 7
+			if i >= REG_X0+8 {
+				regrex[i] = rxr | rxx | rxb
+			}
+		}
+		if i >= REG_X16 && i <= REG_X16+15 {
+			reg[i] = (i - REG_X16) & 7
+			if i >= REG_X16+8 {
+				regrex[i] = rxr | rxx | rxb | rxrEvex
+			} else {
+				regrex[i] = rxrEvex
+			}
+		}
+		if i >= REG_Y0 && i <= REG_Y0+15 {
+			reg[i] = (i - REG_Y0) & 7
+			if i >= REG_Y0+8 {
+				regrex[i] = rxr | rxx | rxb
+			}
+		}
+		if i >= REG_Y16 && i <= REG_Y16+15 {
+			reg[i] = (i - REG_Y16) & 7
+			if i >= REG_Y16+8 {
+				regrex[i] = rxr | rxx | rxb | rxrEvex
+			} else {
+				regrex[i] = rxrEvex
+			}
+		}
+		if i >= REG_Z0 && i <= REG_Z0+15 {
+			reg[i] = (i - REG_Z0) & 7
+			if i > REG_Z0+7 {
+				regrex[i] = rxr | rxx | rxb
+			}
+		}
+		if i >= REG_Z16 && i <= REG_Z16+15 {
+			reg[i] = (i - REG_Z16) & 7
+			if i >= REG_Z16+8 {
+				regrex[i] = rxr | rxx | rxb | rxrEvex
+			} else {
+				regrex[i] = rxrEvex
+			}
+		}
+
+		if i >= REG_CR+8 && i <= REG_CR+15 {
+			regrex[i] = rxr
+		}
+	}
+}
+
+var isAndroid = buildcfg.goos == "android"
+
+fn prefixof(ctxt *obj.Link, a *obj.Addr) int {
+	if a.reg < REG_CS && a.index < REG_CS { // fast path
+		return 0
+	}
+	if a.Type == obj.type_MEM && a.name == obj.name_NONE {
+		switch a.reg {
+		case REG_CS:
+			return 0x2e
+
+		case REG_DS:
+			return 0x3e
+
+		case REG_ES:
+			return 0x26
+
+		case REG_FS:
+			return 0x64
+
+		case REG_GS:
+			return 0x65
+
+		case REG_TLS:
+			// NOTE: Systems listed here should be only systems that
+			// support direct TLS references like 8(TLS) implemented as
+			// direct references from FS or GS. Systems that require
+			// the initial-exec model, where you load the TLS base into
+			// a register and then index from that register, do not reach
+			// this code and should not be listed.
+			if ctxt.arch.arch.family == sys.i386 {
+				switch ctxt.headtype {
+				default:
+					if isAndroid {
+						return 0x65 // GS
+					}
+					log.fatalf("unknown TLS base register for %v", ctxt.headtype)
+
+				case objabi.hdarwin,
+					objabi.hdragonfly,
+					objabi.hfreebsd,
+					objabi.hnetbsd,
+					objabi.hopenbsd:
+					return 0x65 // GS
+				}
+			}
+
+			switch ctxt.headtype {
+			default:
+				log.fatalf("unknown TLS base register for %v", ctxt.headtype)
+
+			case objabi.hlinux:
+				if isAndroid {
+					return 0x64 // FS
+				}
+
+				if ctxt.flag_shared {
+					log.fatalf("unknown TLS base register for linux with -shared")
+				} else {
+					return 0x64 // FS
+				}
+
+			case objabi.hdragonfly,
+				objabi.hfreebsd,
+				objabi.hnetbsd,
+				objabi.hopenbsd,
+				objabi.hsolaris:
+				return 0x64 // FS
+
+			case objabi.hdarwin:
+				return 0x65 // GS
+			}
+		}
+	}
+
+	switch a.index {
+	case REG_CS:
+		return 0x2e
+
+	case REG_DS:
+		return 0x3e
+
+	case REG_ES:
+		return 0x26
+
+	case REG_TLS:
+		if ctxt.flag_shared && ctxt.headtype != objabi.hwindows {
+			// When building for inclusion into a shared library, an instruction of the form
+			//     MOV off(CX)(TLS*1), AX
+			// becomes
+			//     mov %gs:off(%ecx), %eax // on i386
+			//     mov %fs:off(%rcx), %rax // on amd64
+			// which assumes that the correct TLS offset has been loaded into CX (today
+			// there is only one TLS variable -- g -- so this is OK). When not building for
+			// a shared library the instruction it becomes
+			//     mov 0x0(%ecx), %eax // on i386
+			//     mov 0x0(%rcx), %rax // on amd64
+			// and a R_TLS_LE relocation, and so does not require a prefix.
+			if ctxt.arch.arch.family == sys.i386 {
+				return 0x65 // GS
+			}
+			return 0x64 // FS
+		}
+
+	case REG_FS:
+		return 0x64
+
+	case REG_GS:
+		return 0x65
+	}
+
+	return 0
+}
+
+// oclassRegList returns multisource operand class for addr.
+fn oclassRegList(ctxt *obj.Link, addr *obj.Addr) int {
+	// TODO(quasilyte): when oclass register case is refactored into
+	// lookup table, use it here to get register kind more easily.
+	// Helper functions like regIsXmm should go away too (they will become redundant).
+
+	regIsXmm := fn(r int) bool { return r >= REG_X0 && r <= REG_X31 }
+	regIsYmm := fn(r int) bool { return r >= REG_Y0 && r <= REG_Y31 }
+	regIsZmm := fn(r int) bool { return r >= REG_Z0 && r <= REG_Z31 }
+
+	reg0, reg1 := decodeRegisterRange(addr.offset)
+	low := regIndex(i16(reg0))
+	high := regIndex(i16(reg1))
+
+	if ctxt.arch.arch.family == sys.i386 {
+		if low >= 8 || high >= 8 {
+			return yxxx
+		}
+	}
+
+	switch high - low {
+	case 3:
+		switch {
+		case regIsXmm(reg0) && regIsXmm(reg1):
+			return yxrEvexMulti4
+		case regIsYmm(reg0) && regIsYmm(reg1):
+			return yyrEvexMulti4
+		case regIsZmm(reg0) && regIsZmm(reg1):
+			return yzrMulti4
+		default:
+			return yxxx
+		}
+	default:
+		return yxxx
+	}
+}
+
+// oclassVMem returns V-mem (vector memory with VSIB) operand class.
+// For addr that is not V-mem returns (Yxxx, false).
+fn oclassVMem(ctxt *obj.Link, addr *obj.Addr) (int, bool) {
+	switch addr.index {
+	case REG_X0 + 0,
+		REG_X0 + 1,
+		REG_X0 + 2,
+		REG_X0 + 3,
+		REG_X0 + 4,
+		REG_X0 + 5,
+		REG_X0 + 6,
+		REG_X0 + 7:
+		return yxvm, true
+	case REG_X8 + 0,
+		REG_X8 + 1,
+		REG_X8 + 2,
+		REG_X8 + 3,
+		REG_X8 + 4,
+		REG_X8 + 5,
+		REG_X8 + 6,
+		REG_X8 + 7:
+		if ctxt.arch.arch.family == sys.i386 {
+			return yxxx, true
+		}
+		return yxvm, true
+	case REG_X16 + 0,
+		REG_X16 + 1,
+		REG_X16 + 2,
+		REG_X16 + 3,
+		REG_X16 + 4,
+		REG_X16 + 5,
+		REG_X16 + 6,
+		REG_X16 + 7,
+		REG_X16 + 8,
+		REG_X16 + 9,
+		REG_X16 + 10,
+		REG_X16 + 11,
+		REG_X16 + 12,
+		REG_X16 + 13,
+		REG_X16 + 14,
+		REG_X16 + 15:
+		if ctxt.arch.arch.family == sys.i386 {
+			return yxxx, true
+		}
+		return yxvmEvex, true
+
+	case REG_Y0 + 0,
+		REG_Y0 + 1,
+		REG_Y0 + 2,
+		REG_Y0 + 3,
+		REG_Y0 + 4,
+		REG_Y0 + 5,
+		REG_Y0 + 6,
+		REG_Y0 + 7:
+		return yyvm, true
+	case REG_Y8 + 0,
+		REG_Y8 + 1,
+		REG_Y8 + 2,
+		REG_Y8 + 3,
+		REG_Y8 + 4,
+		REG_Y8 + 5,
+		REG_Y8 + 6,
+		REG_Y8 + 7:
+		if ctxt.arch.arch.family == sys.i386 {
+			return yxxx, true
+		}
+		return yyvm, true
+	case REG_Y16 + 0,
+		REG_Y16 + 1,
+		REG_Y16 + 2,
+		REG_Y16 + 3,
+		REG_Y16 + 4,
+		REG_Y16 + 5,
+		REG_Y16 + 6,
+		REG_Y16 + 7,
+		REG_Y16 + 8,
+		REG_Y16 + 9,
+		REG_Y16 + 10,
+		REG_Y16 + 11,
+		REG_Y16 + 12,
+		REG_Y16 + 13,
+		REG_Y16 + 14,
+		REG_Y16 + 15:
+		if ctxt.arch.arch.family == sys.i386 {
+			return yxxx, true
+		}
+		return yyvmEvex, true
+
+	case REG_Z0 + 0,
+		REG_Z0 + 1,
+		REG_Z0 + 2,
+		REG_Z0 + 3,
+		REG_Z0 + 4,
+		REG_Z0 + 5,
+		REG_Z0 + 6,
+		REG_Z0 + 7:
+		return yzvm, true
+	case REG_Z8 + 0,
+		REG_Z8 + 1,
+		REG_Z8 + 2,
+		REG_Z8 + 3,
+		REG_Z8 + 4,
+		REG_Z8 + 5,
+		REG_Z8 + 6,
+		REG_Z8 + 7,
+		REG_Z8 + 8,
+		REG_Z8 + 9,
+		REG_Z8 + 10,
+		REG_Z8 + 11,
+		REG_Z8 + 12,
+		REG_Z8 + 13,
+		REG_Z8 + 14,
+		REG_Z8 + 15,
+		REG_Z8 + 16,
+		REG_Z8 + 17,
+		REG_Z8 + 18,
+		REG_Z8 + 19,
+		REG_Z8 + 20,
+		REG_Z8 + 21,
+		REG_Z8 + 22,
+		REG_Z8 + 23:
+		if ctxt.arch.arch.family == sys.i386 {
+			return yxxx, true
+		}
+		return yzvm, true
+	}
+
+	return yxxx, false
+}
+
+fn oclass(ctxt *obj.Link, p *obj.Prog, a *obj.Addr) int {
+	switch a.Type {
+	case obj.type_REGLIST:
+		return oclassRegList(ctxt, a)
+
+	case obj.type_NONE:
+		return ynone
+
+	case obj.type_BRANCH:
+		return ybr
+
+	case obj.type_INDIR:
+		if a.name != obj.name_NONE && a.reg == REG_NONE && a.index == REG_NONE && a.scale == 0 {
+			return yindir
+		}
+		return yxxx
+
+	case obj.type_MEM:
+		// Pseudo registers have negative index, but SP is
+		// not pseudo on x86, hence REG_SP check is not redundant.
+		if a.index == REG_SP || a.index < 0 {
+			// Can't use FP/SB/PC/SP as the index register.
+			return yxxx
+		}
+
+		if vmem, ok := oclassVMem(ctxt, a); ok {
+			return vmem
+		}
+
+		if ctxt.arch.arch.family == sys.amd64 {
+			switch a.name {
+			case obj.name_EXTERN, obj.name_STATIC, obj.name_GOTREF:
+				// Global variables can't use index registers and their
+				// base register is %rip (%rip is encoded as REG_NONE).
+				if a.reg != REG_NONE || a.index != REG_NONE || a.scale != 0 {
+					return yxxx
+				}
+			case obj.name_AUTO, obj.name_PARAM:
+				// These names must have a base of SP.  The old compiler
+				// uses 0 for the base register. SSA uses REG_SP.
+				if a.reg != REG_SP && a.reg != 0 {
+					return yxxx
+				}
+			case obj.name_NONE:
+				// everything is ok
+			default:
+				// unknown name
+				return yxxx
+			}
+		}
+		return ym
+
+	case obj.type_ADDR:
+		switch a.name {
+		case obj.name_GOTREF:
+			ctxt.diag("unexpected TYPE_ADDR with NAME_GOTREF")
+			return yxxx
+
+		case obj.name_EXTERN,
+			obj.name_STATIC:
+			if a.sym != nil && useAbs(ctxt, a.sym) {
+				return yi32
+			}
+			return yiauto // use pc-relative addressing
+
+		case obj.name_AUTO,
+			obj.name_PARAM:
+			return yiauto
+		}
+
+		// TODO(rsc): DUFFZERO/DUFFCOPY encoding forgot to set a->index
+		// and got Yi32 in an earlier version of this code.
+		// Keep doing that until we fix yduff etc.
+		if a.sym != nil && strings.hasPrefix(a.sym.name, "runtime.duff") {
+			return yi32
+		}
+
+		if a.sym != nil || a.name != obj.name_NONE {
+			ctxt.diag("unexpected addr: %v", obj.dconv(p, a))
+		}
+		{
+			if a.sym != nil {
+				ctxt.diag("TYPE_CONST with symbol: %v", obj.dconv(p, a))
+			}
+
+			v := a.offset
+			if ctxt.arch.arch.family == sys.i386 {
+				v = i64(i32(v))
+			}
+			switch {
+			case v == 0:
+				return yi0
+			case v == 1:
+				return yi1
+			case v >= 0 && v <= 3:
+				return yu2
+			case v >= 0 && v <= 127:
+				return yu7
+			case v >= 0 && v <= 255:
+				return yu8
+			case v >= -128 && v <= 127:
+				return yi8
+			}
+			if ctxt.arch.arch.family == sys.i386 {
+				return yi32
+			}
+			l := i32(v)
+			if i64(l) == v {
+				return ys32 // can sign extend
+			}
+			if v>>32 == 0 {
+				return yi32 // unsigned
+			}
+			return yi64
+		}
+
+	case obj.type_CONST:
+		if a.sym != nil {
+			ctxt.diag("TYPE_CONST with symbol: %v", obj.dconv(p, a))
+		}
+
+		v := a.offset
+		if ctxt.arch.arch.family == sys.i386 {
+			v = i64(i32(v))
+		}
+		switch {
+		case v == 0:
+			return yi0
+		case v == 1:
+			return yi1
+		case v >= 0 && v <= 3:
+			return yu2
+		case v >= 0 && v <= 127:
+			return yu7
+		case v >= 0 && v <= 255:
+			return yu8
+		case v >= -128 && v <= 127:
+			return yi8
+		}
+		if ctxt.arch.arch.family == sys.i386 {
+			return yi32
+		}
+		l := i32(v)
+		if i64(l) == v {
+			return ys32 // can sign extend
+		}
+		if v>>32 == 0 {
+			return yi32 // unsigned
+		}
+		return yi64
+
+	case obj.type_TEXTSIZE:
+		return ytextsize
+	}
+
+	if a.Type != obj.type_REG {
+		ctxt.diag("unexpected addr1: type=%d %v", a.Type, obj.dconv(p, a))
+		return yxxx
+	}
+
+	switch a.reg {
+	case REG_AL:
+		return yal
+
+	case REG_AX:
+		return yax
+
+		/*
+			case REG_SPB:
+		*/
+	case REG_BPB,
+		REG_SIB,
+		REG_DIB,
+		REG_R8B,
+		REG_R9B,
+		REG_R10B,
+		REG_R11B,
+		REG_R12B,
+		REG_R13B,
+		REG_R14B,
+		REG_R15B:
+		if ctxt.arch.arch.family == sys.i386 {
+			return yxxx
+		}
+		{
+			return yrb
+		}
+
+	case REG_DL,
+		REG_BL,
+		REG_AH,
+		REG_CH,
+		REG_DH,
+		REG_BH:
+		return yrb
+
+	case REG_CL:
+		return ycl
+
+	case REG_CX:
+		return ycx
+
+	case REG_DX, REG_BX:
+		return yrx
+
+	case REG_R8, // not really Yrl
+		REG_R9,
+		REG_R10,
+		REG_R11,
+		REG_R12,
+		REG_R13,
+		REG_R14,
+		REG_R15:
+		if ctxt.arch.arch.family == sys.i386 {
+			return yxxx
+		}
+		{
+			if ctxt.arch.arch.family == sys.i386 {
+				return yrl32
+			}
+			return yrl
+		}
+
+	case REG_SP, REG_BP, REG_SI, REG_DI:
+		if ctxt.arch.arch.family == sys.i386 {
+			return yrl32
+		}
+		return yrl
+
+	case REG_F0 + 0:
+		return yf0
+
+	case REG_F0 + 1,
+		REG_F0 + 2,
+		REG_F0 + 3,
+		REG_F0 + 4,
+		REG_F0 + 5,
+		REG_F0 + 6,
+		REG_F0 + 7:
+		return yrf
+
+	case REG_M0 + 0,
+		REG_M0 + 1,
+		REG_M0 + 2,
+		REG_M0 + 3,
+		REG_M0 + 4,
+		REG_M0 + 5,
+		REG_M0 + 6,
+		REG_M0 + 7:
+		return ymr
+
+	case REG_X0:
+		return yxr0
+
+	case REG_X0 + 1,
+		REG_X0 + 2,
+		REG_X0 + 3,
+		REG_X0 + 4,
+		REG_X0 + 5,
+		REG_X0 + 6,
+		REG_X0 + 7,
+		REG_X0 + 8,
+		REG_X0 + 9,
+		REG_X0 + 10,
+		REG_X0 + 11,
+		REG_X0 + 12,
+		REG_X0 + 13,
+		REG_X0 + 14,
+		REG_X0 + 15:
+		return yxr
+
+	case REG_X0 + 16,
+		REG_X0 + 17,
+		REG_X0 + 18,
+		REG_X0 + 19,
+		REG_X0 + 20,
+		REG_X0 + 21,
+		REG_X0 + 22,
+		REG_X0 + 23,
+		REG_X0 + 24,
+		REG_X0 + 25,
+		REG_X0 + 26,
+		REG_X0 + 27,
+		REG_X0 + 28,
+		REG_X0 + 29,
+		REG_X0 + 30,
+		REG_X0 + 31:
+		return yxrEvex
+
+	case REG_Y0 + 0,
+		REG_Y0 + 1,
+		REG_Y0 + 2,
+		REG_Y0 + 3,
+		REG_Y0 + 4,
+		REG_Y0 + 5,
+		REG_Y0 + 6,
+		REG_Y0 + 7,
+		REG_Y0 + 8,
+		REG_Y0 + 9,
+		REG_Y0 + 10,
+		REG_Y0 + 11,
+		REG_Y0 + 12,
+		REG_Y0 + 13,
+		REG_Y0 + 14,
+		REG_Y0 + 15:
+		return yyr
+
+	case REG_Y0 + 16,
+		REG_Y0 + 17,
+		REG_Y0 + 18,
+		REG_Y0 + 19,
+		REG_Y0 + 20,
+		REG_Y0 + 21,
+		REG_Y0 + 22,
+		REG_Y0 + 23,
+		REG_Y0 + 24,
+		REG_Y0 + 25,
+		REG_Y0 + 26,
+		REG_Y0 + 27,
+		REG_Y0 + 28,
+		REG_Y0 + 29,
+		REG_Y0 + 30,
+		REG_Y0 + 31:
+		return yyrEvex
+
+	case REG_Z0 + 0,
+		REG_Z0 + 1,
+		REG_Z0 + 2,
+		REG_Z0 + 3,
+		REG_Z0 + 4,
+		REG_Z0 + 5,
+		REG_Z0 + 6,
+		REG_Z0 + 7:
+		return yzr
+
+	case REG_Z0 + 8,
+		REG_Z0 + 9,
+		REG_Z0 + 10,
+		REG_Z0 + 11,
+		REG_Z0 + 12,
+		REG_Z0 + 13,
+		REG_Z0 + 14,
+		REG_Z0 + 15,
+		REG_Z0 + 16,
+		REG_Z0 + 17,
+		REG_Z0 + 18,
+		REG_Z0 + 19,
+		REG_Z0 + 20,
+		REG_Z0 + 21,
+		REG_Z0 + 22,
+		REG_Z0 + 23,
+		REG_Z0 + 24,
+		REG_Z0 + 25,
+		REG_Z0 + 26,
+		REG_Z0 + 27,
+		REG_Z0 + 28,
+		REG_Z0 + 29,
+		REG_Z0 + 30,
+		REG_Z0 + 31:
+		if ctxt.arch.arch.family == sys.i386 {
+			return yxxx
+		}
+		return yzr
+
+	case REG_K0:
+		return yk0
+
+	case REG_K0 + 1,
+		REG_K0 + 2,
+		REG_K0 + 3,
+		REG_K0 + 4,
+		REG_K0 + 5,
+		REG_K0 + 6,
+		REG_K0 + 7:
+		return yknot0
+
+	case REG_CS:
+		return ycs
+	case REG_SS:
+		return yss
+	case REG_DS:
+		return yds
+	case REG_ES:
+		return yes
+	case REG_FS:
+		return yfs
+	case REG_GS:
+		return ygs
+	case REG_TLS:
+		return ytls
+
+	case REG_GDTR:
+		return ygdtr
+	case REG_IDTR:
+		return yidtr
+	case REG_LDTR:
+		return yldtr
+	case REG_MSW:
+		return ymsw
+	case REG_TASK:
+		return ytask
+
+	case REG_CR + 0:
+		return ycr0
+	case REG_CR + 1:
+		return ycr1
+	case REG_CR + 2:
+		return ycr2
+	case REG_CR + 3:
+		return ycr3
+	case REG_CR + 4:
+		return ycr4
+	case REG_CR + 5:
+		return ycr5
+	case REG_CR + 6:
+		return ycr6
+	case REG_CR + 7:
+		return ycr7
+	case REG_CR + 8:
+		return ycr8
+
+	case REG_DR + 0:
+		return ydr0
+	case REG_DR + 1:
+		return ydr1
+	case REG_DR + 2:
+		return ydr2
+	case REG_DR + 3:
+		return ydr3
+	case REG_DR + 4:
+		return ydr4
+	case REG_DR + 5:
+		return ydr5
+	case REG_DR + 6:
+		return ydr6
+	case REG_DR + 7:
+		return ydr7
+
+	case REG_TR + 0:
+		return ytr0
+	case REG_TR + 1:
+		return ytr1
+	case REG_TR + 2:
+		return ytr2
+	case REG_TR + 3:
+		return ytr3
+	case REG_TR + 4:
+		return ytr4
+	case REG_TR + 5:
+		return ytr5
+	case REG_TR + 6:
+		return ytr6
+	case REG_TR + 7:
+		return ytr7
+	}
+
+	return yxxx
+}
+
+// AsmBuf is a simple buffer to assemble variable-length x86 instructions into
+// and hold assembly state.
+pub struct AsmBuf {
+	buf      [100]byte
+	off      int
+	rexflag  int
+	vexflag  bool // Per inst: true for VEX-encoded
+	evexflag bool // Per inst: true for EVEX-encoded
+	rep      bool
+	repn     bool
+	lock     bool
+
+	evex EvexBits // Initialized when evexflag is true
+
+	// Put1 appends one byte to the end of the buffer.
+	pub mut fn put1(x byte) {
+		self.buf[self.off] = x
+		self.off++
+	}
+
+	// Put2 appends two bytes to the end of the buffer.
+	pub mut fn put2(x, y byte) {
+		self.buf[self.off+0] = x
+		self.buf[self.off+1] = y
+		self.off += 2
+	}
+
+	// Put3 appends three bytes to the end of the buffer.
+	pub mut fn put3(x, y, z byte) {
+		self.buf[self.off+0] = x
+		self.buf[self.off+1] = y
+		self.buf[self.off+2] = z
+		self.off += 3
+	}
+
+	// Put4 appends four bytes to the end of the buffer.
+	pub mut fn put4(x, y, z, w byte) {
+		self.buf[self.off+0] = x
+		self.buf[self.off+1] = y
+		self.buf[self.off+2] = z
+		self.buf[self.off+3] = w
+		self.off += 4
+	}
+
+	// PutInt16 writes v into the buffer using little-endian encoding.
+	pub mut fn putInt16(v i16) {
+		self.buf[self.off+0] = byte(v)
+		self.buf[self.off+1] = byte(v >> 8)
+		self.off += 2
+	}
+
+	// PutInt32 writes v into the buffer using little-endian encoding.
+	pub mut fn putInt32(v i32) {
+		self.buf[self.off+0] = byte(v)
+		self.buf[self.off+1] = byte(v >> 8)
+		self.buf[self.off+2] = byte(v >> 16)
+		self.buf[self.off+3] = byte(v >> 24)
+		self.off += 4
+	}
+
+	// PutInt64 writes v into the buffer using little-endian encoding.
+	pub mut fn putInt64(v i64) {
+		self.buf[self.off+0] = byte(v)
+		self.buf[self.off+1] = byte(v >> 8)
+		self.buf[self.off+2] = byte(v >> 16)
+		self.buf[self.off+3] = byte(v >> 24)
+		self.buf[self.off+4] = byte(v >> 32)
+		self.buf[self.off+5] = byte(v >> 40)
+		self.buf[self.off+6] = byte(v >> 48)
+		self.buf[self.off+7] = byte(v >> 56)
+		self.off += 8
+	}
+
+	// Put copies b into the buffer.
+	pub mut fn put(b []byte) {
+		copy(self.buf[self.off:], b)
+		self.off += len(b)
+	}
+
+	// PutOpBytesLit writes zero terminated sequence of bytes from op,
+	// starting at specified offset (e.g. z counter value).
+	// Trailing 0 is not written.
+	//
+	// Intended to be used for literal Z cases.
+	// Literal Z cases usually have "Zlit" in their name (Zlit, Zlitr_m, Zlitm_r).
+	pub mut fn putOpBytesLit(offset int, op *OpBytes) {
+		offset_ := offset
+		for int(op[offset_]) != 0 {
+			self.put1(op[offset_])
+			offset_++
+		}
+	}
+
+	// Insert inserts b at offset i.
+	pub mut fn insert(i int, b byte) {
+		self.off++
+		copy(self.buf[i+1:self.off], self.buf[i:self.off-1])
+		self.buf[i] = b
+	}
+
+	// Last returns the byte at the end of the buffer.
+	pub mut fn last() byte { return self.buf[self.off-1] }
+
+	// Len returns the length of the buffer.
+	pub mut fn len() int { return self.off }
+
+	// Bytes returns the contents of the buffer.
+	pub mut fn bytes() []byte { return self.buf[:self.off] }
+
+	// Reset empties the buffer.
+	pub mut fn reset() { self.off = 0 }
+
+	// At returns the byte at offset i.
+	pub mut fn at(i int) byte { return self.buf[i] }
+
+	// asmidx emits SIB byte.
+	mut fn asmidx(ctxt *obj.Link, scale int, index int, base int) {
+		var i int
+
+		// X/Y index register is used in VSIB.
+	bad:
+		switch {
+		default:
+		bas:
+			switch {
+			default:
+				switch index {
+				default:
+					break bad
+
+				case REG_NONE:
+					i = 4 << 3
+					break bas
+
+				case REG_R8,
+					REG_R9,
+					REG_R10,
+					REG_R11,
+					REG_R12,
+					REG_R13,
+					REG_R14,
+					REG_R15,
+					REG_X8,
+					REG_X9,
+					REG_X10,
+					REG_X11,
+					REG_X12,
+					REG_X13,
+					REG_X14,
+					REG_X15,
+					REG_X16,
+					REG_X17,
+					REG_X18,
+					REG_X19,
+					REG_X20,
+					REG_X21,
+					REG_X22,
+					REG_X23,
+					REG_X24,
+					REG_X25,
+					REG_X26,
+					REG_X27,
+					REG_X28,
+					REG_X29,
+					REG_X30,
+					REG_X31,
+					REG_Y8,
+					REG_Y9,
+					REG_Y10,
+					REG_Y11,
+					REG_Y12,
+					REG_Y13,
+					REG_Y14,
+					REG_Y15,
+					REG_Y16,
+					REG_Y17,
+					REG_Y18,
+					REG_Y19,
+					REG_Y20,
+					REG_Y21,
+					REG_Y22,
+					REG_Y23,
+					REG_Y24,
+					REG_Y25,
+					REG_Y26,
+					REG_Y27,
+					REG_Y28,
+					REG_Y29,
+					REG_Y30,
+					REG_Y31,
+					REG_Z8,
+					REG_Z9,
+					REG_Z10,
+					REG_Z11,
+					REG_Z12,
+					REG_Z13,
+					REG_Z14,
+					REG_Z15,
+					REG_Z16,
+					REG_Z17,
+					REG_Z18,
+					REG_Z19,
+					REG_Z20,
+					REG_Z21,
+					REG_Z22,
+					REG_Z23,
+					REG_Z24,
+					REG_Z25,
+					REG_Z26,
+					REG_Z27,
+					REG_Z28,
+					REG_Z29,
+					REG_Z30,
+					REG_Z31:
+					if ctxt.arch.arch.family == sys.i386 {
+						break bad
+					}
+					{
+						i = reg[index] << 3
+					}
+
+				case REG_AX,
+					REG_CX,
+					REG_DX,
+					REG_BX,
+					REG_BP,
+					REG_SI,
+					REG_DI,
+					REG_X0,
+					REG_X1,
+					REG_X2,
+					REG_X3,
+					REG_X4,
+					REG_X5,
+					REG_X6,
+					REG_X7,
+					REG_Y0,
+					REG_Y1,
+					REG_Y2,
+					REG_Y3,
+					REG_Y4,
+					REG_Y5,
+					REG_Y6,
+					REG_Y7,
+					REG_Z0,
+					REG_Z1,
+					REG_Z2,
+					REG_Z3,
+					REG_Z4,
+					REG_Z5,
+					REG_Z6,
+					REG_Z7:
+					i = reg[index] << 3
+				}
+
+				switch scale {
+				default:
+					break bad
+
+				case 1:
+					break
+
+				case 2:
+					i |= 1 << 6
+
+				case 4:
+					i |= 2 << 6
+
+				case 8:
+					i |= 3 << 6
+				}
+			}
+
+			switch base {
+			default:
+				break bad
+
+			case REG_NONE: // must be mod=00
+				i |= 5
+
+			case REG_R8,
+				REG_R9,
+				REG_R10,
+				REG_R11,
+				REG_R12,
+				REG_R13,
+				REG_R14,
+				REG_R15:
+				if ctxt.arch.arch.family == sys.i386 {
+					break bad
+				}
+				{
+					i |= reg[base]
+				}
+
+			case REG_AX,
+				REG_CX,
+				REG_DX,
+				REG_BX,
+				REG_SP,
+				REG_BP,
+				REG_SI,
+				REG_DI:
+				i |= reg[base]
+			}
+
+			self.put1(byte(i))
+			return
+		}
+
+		ctxt.diag("asmidx: bad address %d/%s/%s", scale, rconv(index), rconv(base))
+		self.put1(0)
+	}
+
+	mut fn relput4(ctxt *obj.Link, cursym *obj.LSym, p *obj.Prog, a *obj.Addr) {
+		var rel obj.Reloc
+
+		v := vaddr(ctxt, p, a, &rel)
+		if rel.siz != 0 {
+			if rel.siz != 4 {
+				ctxt.diag("bad reloc")
+			}
+			rel.off = i32(p.pc + i64(self.len()))
+			cursym.addRel(ctxt, rel)
+		}
+
+		self.putInt32(i32(v))
+	}
+
+	mut fn asmandsz(ctxt *obj.Link, cursym *obj.LSym, p *obj.Prog, a *obj.Addr, r int, rex int, m64 int) {
+		rex_ := rex
+		var base int
+		var rel obj.Reloc
+
+		rex_ &= 0x40 | rxr
+		if a.offset != i64(i32(a.offset)) {
+			// The rules are slightly different for 386 and AMD64,
+			// mostly for historical reasons. We may unify them later,
+			// but it must be discussed beforehand.
+			//
+			// For 64bit mode only LEAL is allowed to overflow.
+			// It's how https://golang.org/cl/59630 made it.
+			// crypto/sha1/sha1block_amd64.s depends on this feature.
+			//
+			// For 32bit mode rules are more permissive.
+			// If offset fits uint32, it's permitted.
+			// This is allowed for assembly that wants to use 32-bit hex
+			// constants, e.g. LEAL 0x99999999(AX), AX.
+			overflowOK := (ctxt.arch.arch.family == sys.amd64 && p.as == ALEAL) ||
+				(ctxt.arch.arch.family != sys.amd64 &&
+					i64(u32(a.offset)) == a.offset &&
+					self.rexflag&rxw == 0)
+			if !overflowOK {
+				ctxt.diag("offset too large in %s", p)
+			}
+		}
+		v := i32(a.offset)
+		rel.siz = 0
+
+	bad:
+		switch {
+		default:
+			switch a.Type {
+			case obj.type_ADDR:
+				if a.name == obj.name_NONE {
+					ctxt.diag("unexpected TYPE_ADDR with NAME_NONE")
+				}
+				if a.index == REG_TLS {
+					ctxt.diag("unexpected TYPE_ADDR with index==REG_TLS")
+				}
+				break bad
+
+			case obj.type_REG:
+				const regFirst = REG_AL
+				const regLast = REG_Z31
+				if a.reg < regFirst || regLast < a.reg {
+					break bad
+				}
+				if v != 0 {
+					break bad
+				}
+				self.put1(byte(3<<6 | reg[a.reg]<<0 | r<<3))
+				self.rexflag |= regrex[a.reg]&(0x40|rxb) | rex_
+				return
+			}
+
+			if a.Type != obj.type_MEM {
+				break bad
+			}
+
+		putrelv:
+			switch {
+			default:
+				if a.index != REG_NONE && a.index != REG_TLS && !(REG_CS <= a.index && a.index <= REG_GS) {
+					base := int(a.reg)
+					switch a.name {
+					case obj.name_EXTERN,
+						obj.name_GOTREF,
+						obj.name_STATIC:
+						if !useAbs(ctxt, a.sym) && ctxt.arch.arch.family == sys.amd64 {
+							break bad
+						}
+						if ctxt.arch.arch.family == sys.i386 && ctxt.flag_shared {
+							// The base register has already been set. It holds the PC
+							// of this instruction returned by a PC-reading thunk.
+							// See obj6.go:rewriteToPcrel.
+						} else {
+							base = REG_NONE
+						}
+						v = i32(vaddr(ctxt, p, a, &rel))
+
+					case obj.name_AUTO,
+						obj.name_PARAM:
+						base = REG_SP
+					}
+
+					self.rexflag |= regrex[int(a.index)]&rxx | regrex[base]&rxb | rex_
+					if base == REG_NONE {
+						self.put1(byte(0<<6 | 4<<0 | r<<3))
+						self.asmidx(ctxt, int(a.scale), int(a.index), base)
+						break putrelv
+					}
+
+					if v == 0 && rel.siz == 0 && base != REG_BP && base != REG_R13 {
+						self.put1(byte(0<<6 | 4<<0 | r<<3))
+						self.asmidx(ctxt, int(a.scale), int(a.index), base)
+						return
+					}
+
+					if disp8, ok := toDisp8(v, p, self); ok && rel.siz == 0 {
+						self.put1(byte(1<<6 | 4<<0 | r<<3))
+						self.asmidx(ctxt, int(a.scale), int(a.index), base)
+						self.put1(disp8)
+						return
+					}
+
+					self.put1(byte(2<<6 | 4<<0 | r<<3))
+					self.asmidx(ctxt, int(a.scale), int(a.index), base)
+					break putrelv
+				}
+
+				base = int(a.reg)
+				switch a.name {
+				case obj.name_STATIC,
+					obj.name_GOTREF,
+					obj.name_EXTERN:
+					if a.sym == nil {
+						ctxt.diag("bad addr: %v", p)
+					}
+					if ctxt.arch.arch.family == sys.i386 && ctxt.flag_shared {
+						// The base register has already been set. It holds the PC
+						// of this instruction returned by a PC-reading thunk.
+						// See obj6.go:rewriteToPcrel.
+					} else {
+						base = REG_NONE
+					}
+					v = i32(vaddr(ctxt, p, a, &rel))
+
+				case obj.name_AUTO,
+					obj.name_PARAM:
+					base = REG_SP
+				}
+
+				if base == REG_TLS {
+					v = i32(vaddr(ctxt, p, a, &rel))
+				}
+
+				self.rexflag |= regrex[base]&rxb | rex_
+				if base == REG_NONE || (REG_CS <= base && base <= REG_GS) || base == REG_TLS {
+					if (a.sym == nil || !useAbs(ctxt, a.sym)) && base == REG_NONE && (a.name == obj.name_STATIC || a.name == obj.name_EXTERN || a.name == obj.name_GOTREF) || ctxt.arch.arch.family != sys.amd64 {
+						if a.name == obj.name_GOTREF && (a.offset != 0 || a.index != 0 || a.scale != 0) {
+							ctxt.diag("%v has offset against gotref", p)
+						}
+						self.put1(byte(0<<6 | 5<<0 | r<<3))
+						break putrelv
+					}
+
+					// temporary
+					self.put2(
+						byte(0<<6|4<<0|r<<3), // sib present
+						0<<6|4<<3|5<<0,       // DS:d32
+					)
+					break putrelv
+				}
+
+				if base == REG_SP || base == REG_R12 {
+					if v == 0 {
+						self.put1(byte(0<<6 | reg[base]<<0 | r<<3))
+						self.asmidx(ctxt, int(a.scale), REG_NONE, base)
+						return
+					}
+
+					if disp8, ok := toDisp8(v, p, self); ok {
+						self.put1(byte(1<<6 | reg[base]<<0 | r<<3))
+						self.asmidx(ctxt, int(a.scale), REG_NONE, base)
+						self.put1(disp8)
+						return
+					}
+
+					self.put1(byte(2<<6 | reg[base]<<0 | r<<3))
+					self.asmidx(ctxt, int(a.scale), REG_NONE, base)
+					break putrelv
+				}
+
+				if REG_AX <= base && base <= REG_R15 {
+					if a.index == REG_TLS && !ctxt.flag_shared && !isAndroid &&
+						ctxt.headtype != objabi.hwindows {
+						rel = obj.Reloc()
+						rel.Type = objabi.r_TLS_LE
+						rel.siz = 4
+						rel.sym = nil
+						rel.add = i64(v)
+						v = 0
+					}
+
+					if v == 0 && rel.siz == 0 && base != REG_BP && base != REG_R13 {
+						self.put1(byte(0<<6 | reg[base]<<0 | r<<3))
+						return
+					}
+
+					if disp8, ok := toDisp8(v, p, self); ok && rel.siz == 0 {
+						self.put2(byte(1<<6|reg[base]<<0|r<<3), disp8)
+						return
+					}
+
+					self.put1(byte(2<<6 | reg[base]<<0 | r<<3))
+					break putrelv
+				}
+
+				break bad
+			}
+
+			if rel.siz != 0 {
+				if rel.siz != 4 {
+					ctxt.diag("bad rel")
+					break bad
+				}
+
+				rel.off = i32(p.pc + i64(self.len()))
+				cursym.addRel(ctxt, rel)
+			}
+
+			self.putInt32(v)
+			return
+		}
+
+		ctxt.diag("asmand: bad address %v", obj.dconv(p, a))
+	}
+
+	mut fn asmand(ctxt *obj.Link, cursym *obj.LSym, p *obj.Prog, a *obj.Addr, ra *obj.Addr) {
+		self.asmandsz(ctxt, cursym, p, a, reg[ra.reg], regrex[ra.reg], 0)
+	}
+
+	mut fn asmando(ctxt *obj.Link, cursym *obj.LSym, p *obj.Prog, a *obj.Addr, o int) {
+		self.asmandsz(ctxt, cursym, p, a, o, 0, 0)
+	}
+
+	mut fn mediaop(ctxt *obj.Link, o *Optab, op int, osize int, z int) int {
+		op_ := op
+		z_ := z
+		switch op_ {
+		case pm, pe, pf2, pf3:
+			if osize != 1 {
+				if op_ != pm {
+					self.put1(byte(op_))
+				}
+				self.put1(pm)
+				z_++
+				op_ = int(o.op[z_])
+				break
+			}
+			{
+				if self.len() == 0 || self.last() != pm {
+					self.put1(pm)
+				}
+			}
+
+		default:
+			if self.len() == 0 || self.last() != pm {
+				self.put1(pm)
+			}
+		}
+
+		self.put1(byte(op_))
+		return z_
+	}
+
+	// asmevex emits EVEX pregis and opcode byte.
+	// In addition to asmvex r/m, vvvv and reg fields also requires optional
+	// K-masking register.
+	//
+	// Expects asmbuf.evex to be properly initialized.
+	mut fn asmevex(ctxt *obj.Link, p *obj.Prog, rm, v, r, k *obj.Addr) {
+		self.evexflag = true
+		evex := self.evex
+
+		rexR := byte(1)
+		evexR := byte(1)
+		rexX := byte(1)
+		rexB := byte(1)
+		if r != nil {
+			if regrex[r.reg]&rxr != 0 {
+				rexR = 0 // "ModR/M.reg" selector 4th bit.
+			}
+			if regrex[r.reg]&rxrEvex != 0 {
+				evexR = 0 // "ModR/M.reg" selector 5th bit.
+			}
+		}
+		if rm != nil {
+			if rm.index == REG_NONE && regrex[rm.reg]&rxrEvex != 0 {
+				rexX = 0
+			} else if regrex[rm.index]&rxx != 0 {
+				rexX = 0
+			}
+			if regrex[rm.reg]&rxb != 0 {
+				rexB = 0
+			}
+		}
+		// P0 = [R][X][B][R'][00][mm]
+		p0 := (rexR << 7) |
+			(rexX << 6) |
+			(rexB << 5) |
+			(evexR << 4) |
+			(0 << 2) |
+			(evex.m() << 0)
+
+		vexV := byte(0)
+		if v != nil {
+			// 4bit-wide reg index.
+			vexV = byte(reg[v.reg]|(regrex[v.reg]&rxr)<<1) & 0xF
+		}
+		vexV ^= 0x0F
+		// P1 = [W][vvvv][1][pp]
+		p1 := (evex.w() << 7) |
+			(vexV << 3) |
+			(1 << 2) |
+			(evex.p() << 0)
+
+		suffix := evexSuffixMap[p.scond]
+		evexZ := byte(0)
+		evexLL := evex.l()
+		evexB := byte(0)
+		evexV := byte(1)
+		evexA := byte(0)
+		if suffix.zeroing {
+			if !evex.zeroingEnabled() {
+				ctxt.diag("unsupported zeroing: %v", p)
+			}
+			if k == nil {
+				// When you request zeroing you must specify a mask register.
+				// See issue 57952.
+				ctxt.diag("mask register must be specified for .Z instructions: %v", p)
+			} else if k.reg == REG_K0 {
+				// The mask register must not be K0. That restriction is already
+				// handled by the Yknot0 restriction in the opcode tables, so we
+				// won't ever reach here. But put something sensible here just in case.
+				ctxt.diag("mask register must not be K0 for .Z instructions: %v", p)
+			}
+			evexZ = 1
+		}
+		switch {
+		case suffix.rounding != rcUnset:
+			if rm != nil && rm.Type == obj.type_MEM {
+				ctxt.diag("illegal rounding with memory argument: %v", p)
+			} else if !evex.roundingEnabled() {
+				ctxt.diag("unsupported rounding: %v", p)
+			}
+			evexB = 1
+			evexLL = suffix.rounding
+		case suffix.broadcast:
+			if rm == nil || rm.Type != obj.type_MEM {
+				ctxt.diag("illegal broadcast without memory argument: %v", p)
+			} else if !evex.broadcastEnabled() {
+				ctxt.diag("unsupported broadcast: %v", p)
+			}
+			evexB = 1
+		case suffix.sae:
+			if rm != nil && rm.Type == obj.type_MEM {
+				ctxt.diag("illegal SAE with memory argument: %v", p)
+			} else if !evex.saeEnabled() {
+				ctxt.diag("unsupported SAE: %v", p)
+			}
+			evexB = 1
+		}
+		if rm != nil && regrex[rm.index]&rxrEvex != 0 {
+			evexV = 0
+		} else if v != nil && regrex[v.reg]&rxrEvex != 0 {
+			evexV = 0 // VSR selector 5th bit.
+		}
+		if k != nil {
+			evexA = byte(reg[k.reg])
+		}
+		// P2 = [z][L'L][b][V'][aaa]
+		p2 := (evexZ << 7) |
+			(evexLL << 5) |
+			(evexB << 4) |
+			(evexV << 3) |
+			(evexA << 0)
+
+		const evexEscapeByte = 0x62
+		self.put4(evexEscapeByte, p0, p1, p2)
+		self.put1(evex.opcode)
+	}
+
+	// Emit VEX prefix and opcode byte.
+	// The three addresses are the r/m, vvvv, and reg fields.
+	// The reg and rm arguments appear in the same order as the
+	// arguments to asmand, which typically follows the call to asmvex.
+	// The final two arguments are the VEX prefix (see encoding above)
+	// and the opcode byte.
+	// For details about vex prefix see:
+	// https://en.wikipedia.org/wiki/VEX_prefix#Technical_description
+	mut fn asmvex(ctxt *obj.Link, rm, v, r *obj.Addr, vex, opcode u8) {
+		self.vexflag = true
+		rexR := 0
+		if r != nil {
+			rexR = regrex[r.reg] & rxr
+		}
+		rexB := 0
+		rexX := 0
+		if rm != nil {
+			rexB = regrex[rm.reg] & rxb
+			rexX = regrex[rm.index] & rxx
+		}
+		vexM := (vex >> 3) & 0x7
+		vexWLP := vex & 0x87
+		vexV := byte(0)
+		if v != nil {
+			vexV = byte(reg[v.reg]|(regrex[v.reg]&rxr)<<1) & 0xF
+		}
+		vexV ^= 0xF
+		if vexM == 1 && (rexX|rexB) == 0 && vex&vexW1 == 0 {
+			// Can use 2-byte encoding.
+			self.put2(0xc5, byte(rexR<<5)^0x80|vexV<<3|vexWLP)
+		} else {
+			// Must use 3-byte encoding.
+			self.put3(0xc4,
+				(byte(rexR|rexX|rexB)<<5)^0xE0|vexM,
+				vexV<<3|vexWLP,
+			)
+		}
+		self.put1(opcode)
+	}
+
+	mut fn doasm(ctxt *obj.Link, cursym *obj.LSym, p *obj.Prog) {
+		o := opindex[p.as&obj.aMask]
+
+		if o == nil {
+			ctxt.diag("asmins: missing op %v", p)
+			return
+		}
+
+		if pre := prefixof(ctxt, &p.from); pre != 0 {
+			self.put1(byte(pre))
+		}
+		if pre := prefixof(ctxt, &p.to); pre != 0 {
+			self.put1(byte(pre))
+		}
+
+		// Checks to warn about instruction/arguments combinations that
+		// will unconditionally trigger illegal instruction trap (#UD).
+		switch p.as {
+		case AVGATHERDPD,
+			AVGATHERQPD,
+			AVGATHERDPS,
+			AVGATHERQPS,
+			AVPGATHERDD,
+			AVPGATHERQD,
+			AVPGATHERDQ,
+			AVPGATHERQQ:
+			if p.getFrom3() == nil {
+				// gathers need a 3rd arg. See issue 58822.
+				ctxt.diag("need a third arg for gather instruction: %v", p)
+				return
+			}
+			// AVX512 gather requires explicit K mask.
+			if p.getFrom3().reg >= REG_K0 && p.getFrom3().reg <= REG_K7 {
+				if !avx512gatherValid(ctxt, p) {
+					return
+				}
+			} else {
+				if !avx2gatherValid(ctxt, p) {
+					return
+				}
+			}
+		}
+
+		if p.ft == 0 {
+			p.ft = u8(oclass(ctxt, p, &p.from))
+		}
+		if p.tt == 0 {
+			p.tt = u8(oclass(ctxt, p, &p.to))
+		}
+
+		ft := int(p.ft) * ymax
+		tt := int(p.tt) * ymax
+
+		xo := obj.bool2int(o.op[0] == 0x0f)
+		z := 0
+
+		args := make([]int, 0, argListMax)
+		if ft != ynone*ymax {
+			args = append(args, ft)
+		}
+		for i := range p.restArgs {
+			args = append(args, oclass(ctxt, p, &p.restArgs[i].addr)*ymax)
+		}
+		if tt != ynone*ymax {
+			args = append(args, tt)
+		}
+
+		var f3t int
+	bad:
+		switch {
+		default:
+			for _, yt := range o.ytab {
+				// ytab matching is purely args-based,
+				// but AVX512 suffixes like "Z" or "RU_SAE" will
+				// add EVEX-only filter that will reject non-EVEX matches.
+				//
+				// Consider "VADDPD.BCST 2032(DX), X0, X0".
+				// Without this rule, operands will lead to VEX-encoded form
+				// and produce "c5b15813" encoding.
+				if !yt.match(args) {
+					// "xo" is always zero for VEX/EVEX encoded insts.
+					z += int(yt.zoffset) + xo
+				} else {
+					if p.scond != 0 && !evexZcase(yt.zcase) {
+						// Do not signal error and continue to search
+						// for matching EVEX-encoded form.
+						z += int(yt.zoffset)
+						continue
+					}
+
+					switch o.prefix {
+					case px1: // first option valid only in 32-bit mode
+						if ctxt.arch.arch.family == sys.amd64 && z == 0 {
+							z += int(yt.zoffset) + xo
+							continue
+						}
+					case pq: // 16 bit escape and opcode escape
+						self.put2(pe, pm)
+
+					case pq3: // 16 bit escape and opcode escape + REX.W
+						self.rexflag |= pw
+						self.put2(pe, pm)
+
+					case pq4: // 66 0F 38
+						self.put3(0x66, 0x0F, 0x38)
+
+					case pq4w: // 66 0F 38 + REX.W
+						self.rexflag |= pw
+						self.put3(0x66, 0x0F, 0x38)
+
+					case pq5: // F3 0F 38
+						self.put3(0xF3, 0x0F, 0x38)
+
+					case pq5w: //  F3 0F 38 + REX.W
+						self.rexflag |= pw
+						self.put3(0xF3, 0x0F, 0x38)
+
+					case pf2, // xmm opcode escape
+						pf3:
+						self.put2(o.prefix, pm)
+
+					case pef3:
+						self.put3(pe, pf3, pm)
+
+					case pfw: // xmm opcode escape + REX.W
+						self.rexflag |= pw
+						self.put2(pf3, pm)
+
+					case pm: // opcode escape
+						self.put1(pm)
+
+					case pe: // 16 bit escape
+						self.put1(pe)
+
+					case pw: // 64-bit escape
+						if ctxt.arch.arch.family != sys.amd64 {
+							ctxt.diag("asmins: illegal 64: %v", p)
+						}
+						self.rexflag |= pw
+
+					case pw8: // 64-bit escape if z >= 8
+						if z >= 8 {
+							if ctxt.arch.arch.family != sys.amd64 {
+								ctxt.diag("asmins: illegal 64: %v", p)
+							}
+							self.rexflag |= pw
+						}
+
+					case pb: // botch
+						if ctxt.arch.arch.family != sys.amd64 && (isbadbyte(&p.from) || isbadbyte(&p.to)) {
+							break bad
+						}
+						// NOTE(rsc): This is probably safe to do always,
+						// but when enabled it chooses different encodings
+						// than the old cmd/internal/obj/i386 code did,
+						// which breaks our "same bits out" checks.
+						// In particular, CMPB AX, $0 encodes as 80 f8 00
+						// in the original obj/i386, and it would encode
+						// (using a valid, shorter form) as 3c 00 if we enabled
+						// the call to bytereg here.
+						if ctxt.arch.arch.family == sys.amd64 {
+							bytereg(&p.from, &p.ft)
+							bytereg(&p.to, &p.tt)
+						}
+
+					case p32: // 32 bit but illegal if 64-bit mode
+						if ctxt.arch.arch.family == sys.amd64 {
+							ctxt.diag("asmins: illegal in 64-bit mode: %v", p)
+						}
+
+					case py: // 64-bit only, no prefix
+						if ctxt.arch.arch.family != sys.amd64 {
+							ctxt.diag("asmins: illegal in %d-bit mode: %v", ctxt.arch.arch.regSize*8, p)
+						}
+
+					case py1: // 64-bit only if z < 1, no prefix
+						if z < 1 && ctxt.arch.arch.family != sys.amd64 {
+							ctxt.diag("asmins: illegal in %d-bit mode: %v", ctxt.arch.arch.regSize*8, p)
+						}
+
+					case py3: // 64-bit only if z < 3, no prefix
+						if z < 3 && ctxt.arch.arch.family != sys.amd64 {
+							ctxt.diag("asmins: illegal in %d-bit mode: %v", ctxt.arch.arch.regSize*8, p)
+						}
+					}
+
+					if z >= len(o.op) {
+						log.fatalf("asmins bad table %v", p)
+					}
+					op := int(o.op[z])
+					if op == 0x0f {
+						self.put1(byte(op))
+						z++
+						op = int(o.op[z])
+					}
+
+					switch yt.zcase {
+					default:
+						ctxt.diag("asmins: unknown z %d %v", yt.zcase, p)
+						return
+
+					case zpseudo:
+						break
+
+					case zlit:
+						self.putOpBytesLit(z, &o.op)
+
+					case zlitr_m:
+						self.putOpBytesLit(z, &o.op)
+						self.asmand(ctxt, cursym, p, &p.to, &p.from)
+
+					case zlitm_r:
+						self.putOpBytesLit(z, &o.op)
+						self.asmand(ctxt, cursym, p, &p.from, &p.to)
+
+					case zlit_m_r:
+						self.putOpBytesLit(z, &o.op)
+						self.asmand(ctxt, cursym, p, p.getFrom3(), &p.to)
+
+					case zmb_r:
+						bytereg(&p.from, &p.ft)
+						{
+							self.put1(byte(op))
+							self.asmand(ctxt, cursym, p, &p.from, &p.to)
+						}
+
+					case zm_r:
+						self.put1(byte(op))
+						self.asmand(ctxt, cursym, p, &p.from, &p.to)
+
+					case z_m_r:
+						self.put1(byte(op))
+						self.asmand(ctxt, cursym, p, p.getFrom3(), &p.to)
+
+					case zm2_r:
+						self.put2(byte(op), o.op[z+1])
+						self.asmand(ctxt, cursym, p, &p.from, &p.to)
+
+					case zm_r_xm:
+						self.mediaop(ctxt, o, op, int(yt.zoffset), z)
+						self.asmand(ctxt, cursym, p, &p.from, &p.to)
+
+					case zm_r_xm_nr:
+						self.rexflag = 0
+						self.mediaop(ctxt, o, op, int(yt.zoffset), z)
+						self.asmand(ctxt, cursym, p, &p.from, &p.to)
+
+					case zm_r_i_xm:
+						self.mediaop(ctxt, o, op, int(yt.zoffset), z)
+						self.asmand(ctxt, cursym, p, &p.from, p.getFrom3())
+						self.put1(byte(p.to.offset))
+
+					case zibm_r, zibr_m:
+						self.putOpBytesLit(z, &o.op)
+						if yt.zcase == zibr_m {
+							self.asmand(ctxt, cursym, p, &p.to, p.getFrom3())
+						} else {
+							self.asmand(ctxt, cursym, p, p.getFrom3(), &p.to)
+						}
+						switch {
+						default:
+							self.put1(byte(p.from.offset))
+						case yt.args[0] == yi32 && o.prefix == pe:
+							self.putInt16(i16(p.from.offset))
+						case yt.args[0] == yi32:
+							self.putInt32(i32(p.from.offset))
+						}
+
+					case zaut_r:
+						self.put1(0x8d) // leal
+						if p.from.Type != obj.type_ADDR {
+							ctxt.diag("asmins: Zaut sb type ADDR")
+						}
+						p.from.Type = obj.type_MEM
+						self.asmand(ctxt, cursym, p, &p.from, &p.to)
+						p.from.Type = obj.type_ADDR
+
+					case zm_o:
+						self.put1(byte(op))
+						self.asmando(ctxt, cursym, p, &p.from, int(o.op[z+1]))
+
+					case zr_m:
+						self.put1(byte(op))
+						self.asmand(ctxt, cursym, p, &p.to, &p.from)
+
+					case zvex:
+						self.asmvex(ctxt, &p.from, p.getFrom3(), &p.to, o.op[z], o.op[z+1])
+
+					case zvex_rm_v_r:
+						self.asmvex(ctxt, &p.from, p.getFrom3(), &p.to, o.op[z], o.op[z+1])
+						self.asmand(ctxt, cursym, p, &p.from, &p.to)
+
+					case zvex_rm_v_ro:
+						self.asmvex(ctxt, &p.from, p.getFrom3(), &p.to, o.op[z], o.op[z+1])
+						self.asmando(ctxt, cursym, p, &p.from, int(o.op[z+2]))
+
+					case zvex_i_rm_vo:
+						self.asmvex(ctxt, p.getFrom3(), &p.to, nil, o.op[z], o.op[z+1])
+						self.asmando(ctxt, cursym, p, p.getFrom3(), int(o.op[z+2]))
+						self.put1(byte(p.from.offset))
+
+					case zvex_i_r_v:
+						self.asmvex(ctxt, p.getFrom3(), &p.to, nil, o.op[z], o.op[z+1])
+						regnum := byte(0x7)
+						if p.getFrom3().reg >= REG_X0 && p.getFrom3().reg <= REG_X15 {
+							regnum &= byte(p.getFrom3().reg - REG_X0)
+						} else {
+							regnum &= byte(p.getFrom3().reg - REG_Y0)
+						}
+						self.put1(o.op[z+2] | regnum)
+						self.put1(byte(p.from.offset))
+
+					case zvex_i_rm_v_r:
+						imm, from, from3, to := unpackOps4(p)
+						self.asmvex(ctxt, from, from3, to, o.op[z], o.op[z+1])
+						self.asmand(ctxt, cursym, p, from, to)
+						self.put1(byte(imm.offset))
+
+					case zvex_i_rm_r:
+						self.asmvex(ctxt, p.getFrom3(), nil, &p.to, o.op[z], o.op[z+1])
+						self.asmand(ctxt, cursym, p, p.getFrom3(), &p.to)
+						self.put1(byte(p.from.offset))
+
+					case zvex_v_rm_r:
+						self.asmvex(ctxt, p.getFrom3(), &p.from, &p.to, o.op[z], o.op[z+1])
+						self.asmand(ctxt, cursym, p, p.getFrom3(), &p.to)
+
+					case zvex_r_v_rm:
+						self.asmvex(ctxt, &p.to, p.getFrom3(), &p.from, o.op[z], o.op[z+1])
+						self.asmand(ctxt, cursym, p, &p.to, &p.from)
+
+					case zvex_rm_r_vo:
+						self.asmvex(ctxt, &p.from, &p.to, p.getFrom3(), o.op[z], o.op[z+1])
+						self.asmando(ctxt, cursym, p, &p.from, int(o.op[z+2]))
+
+					case zvex_i_r_rm:
+						self.asmvex(ctxt, &p.to, nil, p.getFrom3(), o.op[z], o.op[z+1])
+						self.asmand(ctxt, cursym, p, &p.to, p.getFrom3())
+						self.put1(byte(p.from.offset))
+
+					case zvex_hr_rm_v_r:
+						hr, from, from3, to := unpackOps4(p)
+						self.asmvex(ctxt, from, from3, to, o.op[z], o.op[z+1])
+						self.asmand(ctxt, cursym, p, from, to)
+						self.put1(byte(regIndex(hr.reg) << 4))
+
+					case zevex_k_rmo:
+						self.evex = newEVEXBits(z, &o.op)
+						self.asmevex(ctxt, p, &p.to, nil, nil, &p.from)
+						self.asmando(ctxt, cursym, p, &p.to, int(o.op[z+3]))
+
+					case zevex_i_rm_vo:
+						self.evex = newEVEXBits(z, &o.op)
+						self.asmevex(ctxt, p, p.getFrom3(), &p.to, nil, nil)
+						self.asmando(ctxt, cursym, p, p.getFrom3(), int(o.op[z+3]))
+						self.put1(byte(p.from.offset))
+
+					case zevex_i_rm_k_vo:
+						imm, from, kmask, to := unpackOps4(p)
+						self.evex = newEVEXBits(z, &o.op)
+						self.asmevex(ctxt, p, from, to, nil, kmask)
+						self.asmando(ctxt, cursym, p, from, int(o.op[z+3]))
+						self.put1(byte(imm.offset))
+
+					case zevex_i_r_rm:
+						self.evex = newEVEXBits(z, &o.op)
+						self.asmevex(ctxt, p, &p.to, nil, p.getFrom3(), nil)
+						self.asmand(ctxt, cursym, p, &p.to, p.getFrom3())
+						self.put1(byte(p.from.offset))
+
+					case zevex_i_r_k_rm:
+						imm, from, kmask, to := unpackOps4(p)
+						self.evex = newEVEXBits(z, &o.op)
+						self.asmevex(ctxt, p, to, nil, from, kmask)
+						self.asmand(ctxt, cursym, p, to, from)
+						self.put1(byte(imm.offset))
+
+					case zevex_i_rm_r:
+						self.evex = newEVEXBits(z, &o.op)
+						self.asmevex(ctxt, p, p.getFrom3(), nil, &p.to, nil)
+						self.asmand(ctxt, cursym, p, p.getFrom3(), &p.to)
+						self.put1(byte(p.from.offset))
+
+					case zevex_i_rm_k_r:
+						imm, from, kmask, to := unpackOps4(p)
+						self.evex = newEVEXBits(z, &o.op)
+						self.asmevex(ctxt, p, from, nil, to, kmask)
+						self.asmand(ctxt, cursym, p, from, to)
+						self.put1(byte(imm.offset))
+
+					case zevex_i_rm_v_r:
+						imm, from, from3, to := unpackOps4(p)
+						self.evex = newEVEXBits(z, &o.op)
+						self.asmevex(ctxt, p, from, from3, to, nil)
+						self.asmand(ctxt, cursym, p, from, to)
+						self.put1(byte(imm.offset))
+
+					case zevex_i_rm_v_k_r:
+						imm, from, from3, kmask, to := unpackOps5(p)
+						self.evex = newEVEXBits(z, &o.op)
+						self.asmevex(ctxt, p, from, from3, to, kmask)
+						self.asmand(ctxt, cursym, p, from, to)
+						self.put1(byte(imm.offset))
+
+					case zevex_r_v_rm:
+						self.evex = newEVEXBits(z, &o.op)
+						self.asmevex(ctxt, p, &p.to, p.getFrom3(), &p.from, nil)
+						self.asmand(ctxt, cursym, p, &p.to, &p.from)
+
+					case zevex_rm_v_r:
+						self.evex = newEVEXBits(z, &o.op)
+						self.asmevex(ctxt, p, &p.from, p.getFrom3(), &p.to, nil)
+						self.asmand(ctxt, cursym, p, &p.from, &p.to)
+
+					case zevex_rm_k_r:
+						self.evex = newEVEXBits(z, &o.op)
+						self.asmevex(ctxt, p, &p.from, nil, &p.to, p.getFrom3())
+						self.asmand(ctxt, cursym, p, &p.from, &p.to)
+
+					case zevex_r_k_rm:
+						self.evex = newEVEXBits(z, &o.op)
+						self.asmevex(ctxt, p, &p.to, nil, &p.from, p.getFrom3())
+						self.asmand(ctxt, cursym, p, &p.to, &p.from)
+
+					case zevex_rm_v_k_r:
+						from, from3, kmask, to := unpackOps4(p)
+						self.evex = newEVEXBits(z, &o.op)
+						self.asmevex(ctxt, p, from, from3, to, kmask)
+						self.asmand(ctxt, cursym, p, from, to)
+
+					case zevex_r_v_k_rm:
+						from, from3, kmask, to := unpackOps4(p)
+						self.evex = newEVEXBits(z, &o.op)
+						self.asmevex(ctxt, p, to, from3, from, kmask)
+						self.asmand(ctxt, cursym, p, to, from)
+
+					case zr_m_xm:
+						self.mediaop(ctxt, o, op, int(yt.zoffset), z)
+						self.asmand(ctxt, cursym, p, &p.to, &p.from)
+
+					case zr_m_xm_nr:
+						self.rexflag = 0
+						self.mediaop(ctxt, o, op, int(yt.zoffset), z)
+						self.asmand(ctxt, cursym, p, &p.to, &p.from)
+
+					case zo_m:
+						self.put1(byte(op))
+						self.asmando(ctxt, cursym, p, &p.to, int(o.op[z+1]))
+
+					case zcallindreg:
+						cursym.addRel(ctxt, obj.Reloc(
+							Type: objabi.r_CALLIND,
+							off:  i32(p.pc),
+						))
+						{
+							self.put1(byte(op))
+							self.asmandsz(ctxt, cursym, p, &p.to, int(o.op[z+1]), 0, 1)
+						}
+
+					case zo_m64:
+						self.put1(byte(op))
+						self.asmandsz(ctxt, cursym, p, &p.to, int(o.op[z+1]), 0, 1)
+
+					case zm_ibo:
+						self.put1(byte(op))
+						self.asmando(ctxt, cursym, p, &p.from, int(o.op[z+1]))
+						self.put1(byte(vaddr(ctxt, p, &p.to, nil)))
+
+					case zibo_m:
+						self.put1(byte(op))
+						self.asmando(ctxt, cursym, p, &p.to, int(o.op[z+1]))
+						self.put1(byte(vaddr(ctxt, p, &p.from, nil)))
+
+					case zibo_m_xm:
+						z = self.mediaop(ctxt, o, op, int(yt.zoffset), z)
+						self.asmando(ctxt, cursym, p, &p.to, int(o.op[z+1]))
+						self.put1(byte(vaddr(ctxt, p, &p.from, nil)))
+
+					case z_ib, zib_:
+						var a *obj.Addr
+						if yt.zcase == zib_ {
+							a = &p.from
+						} else {
+							a = &p.to
+						}
+						self.put1(byte(op))
+						if p.as == AXABORT {
+							self.put1(o.op[z+1])
+						}
+						self.put1(byte(vaddr(ctxt, p, a, nil)))
+
+					case zib_rp:
+						self.rexflag |= regrex[p.to.reg] & (rxb | 0x40)
+						self.put2(byte(op+reg[p.to.reg]), byte(vaddr(ctxt, p, &p.from, nil)))
+
+					case zil_rp:
+						self.rexflag |= regrex[p.to.reg] & rxb
+						self.put1(byte(op + reg[p.to.reg]))
+						if o.prefix == pe {
+							v := vaddr(ctxt, p, &p.from, nil)
+							self.putInt16(i16(v))
+						} else {
+							self.relput4(ctxt, cursym, p, &p.from)
+						}
+
+					case zo_iw:
+						self.put1(byte(op))
+						if p.from.Type != obj.type_NONE {
+							v := vaddr(ctxt, p, &p.from, nil)
+							self.putInt16(i16(v))
+						}
+
+					case ziq_rp:
+						var rel obj.Reloc
+						v := vaddr(ctxt, p, &p.from, &rel)
+						l := int(v >> 32)
+						if l == 0 && rel.siz != 8 {
+							self.rexflag &^= (0x40 | rxw)
+
+							self.rexflag |= regrex[p.to.reg] & rxb
+							self.put1(byte(0xb8 + reg[p.to.reg]))
+							if rel.Type != 0 {
+								rel.off = i32(p.pc + i64(self.len()))
+								cursym.addRel(ctxt, rel)
+							}
+
+							self.putInt32(i32(v))
+						} else if l == -1 && u64(v)&(u64(1)<<31) != 0 { // sign extend
+							self.put1(0xc7)
+							self.asmando(ctxt, cursym, p, &p.to, 0)
+
+							self.putInt32(i32(v)) // need all 8
+						} else {
+							self.rexflag |= regrex[p.to.reg] & rxb
+							self.put1(byte(op + reg[p.to.reg]))
+							if rel.Type != 0 {
+								rel.off = i32(p.pc + i64(self.len()))
+								cursym.addRel(ctxt, rel)
+							}
+
+							self.putInt64(v)
+						}
+
+					case zib_rr:
+						self.put1(byte(op))
+						self.asmand(ctxt, cursym, p, &p.to, &p.to)
+						self.put1(byte(vaddr(ctxt, p, &p.from, nil)))
+
+					case z_il, zil_:
+						var a *obj.Addr
+						if yt.zcase == zil_ {
+							a = &p.from
+						} else {
+							a = &p.to
+						}
+						self.put1(byte(op))
+						if o.prefix == pe {
+							v := vaddr(ctxt, p, a, nil)
+							self.putInt16(i16(v))
+						} else {
+							self.relput4(ctxt, cursym, p, a)
+						}
+
+					case zm_ilo, zilo_m:
+						var a *obj.Addr
+						self.put1(byte(op))
+						if yt.zcase == zilo_m {
+							a = &p.from
+							self.asmando(ctxt, cursym, p, &p.to, int(o.op[z+1]))
+						} else {
+							a = &p.to
+							self.asmando(ctxt, cursym, p, &p.from, int(o.op[z+1]))
+						}
+
+						if o.prefix == pe {
+							v := vaddr(ctxt, p, a, nil)
+							self.putInt16(i16(v))
+						} else {
+							self.relput4(ctxt, cursym, p, a)
+						}
+
+					case zil_rr:
+						self.put1(byte(op))
+						self.asmand(ctxt, cursym, p, &p.to, &p.to)
+						if o.prefix == pe {
+							v := vaddr(ctxt, p, &p.from, nil)
+							self.putInt16(i16(v))
+						} else {
+							self.relput4(ctxt, cursym, p, &p.from)
+						}
+
+					case z_rp:
+						self.rexflag |= regrex[p.to.reg] & (rxb | 0x40)
+						self.put1(byte(op + reg[p.to.reg]))
+
+					case zrp_:
+						self.rexflag |= regrex[p.from.reg] & (rxb | 0x40)
+						self.put1(byte(op + reg[p.from.reg]))
+
+					case zcallcon, zjmpcon:
+						if yt.zcase == zcallcon {
+							self.put1(byte(op))
+						} else {
+							self.put1(o.op[z+1])
+						}
+						cursym.addRel(ctxt, obj.Reloc(
+							Type: objabi.r_PCREL,
+							off:  i32(p.pc + i64(self.len())),
+							siz:  4,
+							add:  p.to.offset,
+						))
+						self.putInt32(0)
+
+					case zcallind:
+						self.put2(byte(op), o.op[z+1])
+						typ := objabi.r_ADDR
+						if ctxt.arch.arch.family == sys.amd64 {
+							typ = objabi.r_PCREL
+						}
+						cursym.addRel(ctxt, obj.Reloc(
+							Type: typ,
+							off:  i32(p.pc + i64(self.len())),
+							siz:  4,
+							sym:  p.to.sym,
+							add:  p.to.offset,
+						))
+						self.putInt32(0)
+
+					case zcall, zcallduff:
+						if p.to.sym == nil {
+							ctxt.diag("call without target")
+							ctxt.diagFlush()
+							log.fatalf("bad code")
+						}
+
+						if yt.zcase == zcallduff && ctxt.flag_dynlink {
+							ctxt.diag("directly calling duff when dynamically linking Go")
+						}
+
+						self.put1(byte(op))
+						cursym.addRel(ctxt, obj.Reloc(
+							Type: objabi.r_CALL,
+							off:  i32(p.pc + i64(self.len())),
+							siz:  4,
+							sym:  p.to.sym,
+							add:  p.to.offset,
+						))
+						self.putInt32(0)
+
+					// TODO: jump across functions needs reloc
+					case zbr, zjmp, zloop:
+						if p.as == AXBEGIN {
+							self.put1(byte(op))
+						}
+						if p.to.sym != nil {
+							if yt.zcase != zjmp {
+								ctxt.diag("branch to ATEXT")
+								ctxt.diagFlush()
+								log.fatalf("bad code")
+							}
+
+							self.put1(o.op[z+1])
+							cursym.addRel(ctxt, obj.Reloc(
+								// Note: R_CALL instead of R_PCREL. R_CALL is more permissive in that
+								// it can point to a trampoline instead of the destination itself.
+								Type: objabi.r_CALL,
+								off:  i32(p.pc + i64(self.len())),
+								siz:  4,
+								sym:  p.to.sym,
+							))
+							self.putInt32(0)
+							break
+						}
+
+						// Assumes q is in this function.
+						// TODO: Check in input, preserve in brchain.
+
+						// Fill in backward jump now.
+						q := p.to.target()
+
+						if q == nil {
+							ctxt.diag("jmp/branch/loop without target")
+							ctxt.diagFlush()
+							log.fatalf("bad code")
+						}
+
+						if p.back&branchBackwards != 0 {
+							v := q.pc - (p.pc + 2)
+							if v >= -128 && p.as != AXBEGIN {
+								if p.as == AJCXZL {
+									self.put1(0x67)
+								}
+								self.put2(byte(op), byte(v))
+							} else if yt.zcase == zloop {
+								ctxt.diag("loop too far: %v", p)
+							} else {
+								v -= 5 - 2
+								if p.as == AXBEGIN {
+									v--
+								}
+								if yt.zcase == zbr {
+									self.put1(0x0f)
+									v--
+								}
+
+								self.put1(o.op[z+1])
+								self.putInt32(i32(v))
+							}
+
+							break
+						}
+
+						// Annotate target; will fill in later.
+						p.forwd = q.rel
+
+						q.rel = p
+						if p.back&branchShort != 0 && p.as != AXBEGIN {
+							if p.as == AJCXZL {
+								self.put1(0x67)
+							}
+							self.put2(byte(op), 0)
+						} else if yt.zcase == zloop {
+							ctxt.diag("loop too far: %v", p)
+						} else {
+							if yt.zcase == zbr {
+								self.put1(0x0f)
+							}
+							self.put1(o.op[z+1])
+							self.putInt32(0)
+						}
+
+					case zbyte:
+						var rel obj.Reloc
+						v := vaddr(ctxt, p, &p.from, &rel)
+						if rel.siz != 0 {
+							rel.siz = u8(op)
+							rel.off = i32(p.pc + i64(self.len()))
+							cursym.addRel(ctxt, rel)
+						}
+
+						self.put1(byte(v))
+						if op > 1 {
+							self.put1(byte(v >> 8))
+							if op > 2 {
+								self.putInt16(i16(v >> 16))
+								if op > 4 {
+									self.putInt32(i32(v >> 32))
+								}
+							}
+						}
+					}
+
+					return
+				}
+			}
+			f3t = ynone * ymax
+			if p.getFrom3() != nil {
+				f3t = oclass(ctxt, p, p.getFrom3()) * ymax
+			}
+			for mo := ymovtab; mo[0].as != 0; mo = mo[1:] {
+				var pp obj.Prog
+				var t []byte
+				if p.as == mo[0].as {
+					if ycover[ft+int(mo[0].ft)] != 0 && ycover[f3t+int(mo[0].f3t)] != 0 && ycover[tt+int(mo[0].tt)] != 0 {
+						t = mo[0].op[:]
+						switch mo[0].code {
+						default:
+							ctxt.diag("asmins: unknown mov %d %v", mo[0].code, p)
+
+						case movLit:
+							for z = 0; t[z] != 0; z++ {
+								self.put1(t[z])
+							}
+
+						case movRegMem:
+							self.put1(t[0])
+							self.asmando(ctxt, cursym, p, &p.to, int(t[1]))
+
+						case movMemReg:
+							self.put1(t[0])
+							self.asmando(ctxt, cursym, p, &p.from, int(t[1]))
+
+						case movRegMem2op: // r,m - 2op
+							self.put2(t[0], t[1])
+							self.asmando(ctxt, cursym, p, &p.to, int(t[2]))
+							self.rexflag |= regrex[p.from.reg] & (rxr | 0x40)
+
+						case movMemReg2op:
+							self.put2(t[0], t[1])
+							self.asmando(ctxt, cursym, p, &p.from, int(t[2]))
+							self.rexflag |= regrex[p.to.reg] & (rxr | 0x40)
+
+						case movFullPtr:
+							if t[0] != 0 {
+								self.put1(t[0])
+							}
+							switch p.to.index {
+							default:
+								break bad
+
+							case REG_DS:
+								self.put1(0xc5)
+
+							case REG_SS:
+								self.put2(0x0f, 0xb2)
+
+							case REG_ES:
+								self.put1(0xc4)
+
+							case REG_FS:
+								self.put2(0x0f, 0xb4)
+
+							case REG_GS:
+								self.put2(0x0f, 0xb5)
+							}
+
+							self.asmand(ctxt, cursym, p, &p.from, &p.to)
+
+						case movDoubleShift:
+							if t[0] == pw {
+								if ctxt.arch.arch.family != sys.amd64 {
+									ctxt.diag("asmins: illegal 64: %v", p)
+								}
+								self.rexflag |= pw
+								t = t[1:]
+							} else if t[0] == pe {
+								self.put1(pe)
+								t = t[1:]
+							}
+
+							switch p.from.Type {
+							default:
+								break bad
+
+							case obj.type_CONST:
+								self.put2(0x0f, t[0])
+								self.asmandsz(ctxt, cursym, p, &p.to, reg[p.getFrom3().reg], regrex[p.getFrom3().reg], 0)
+								self.put1(byte(p.from.offset))
+
+							case obj.type_REG:
+								switch p.from.reg {
+								default:
+									break bad
+
+								case REG_CL, REG_CX:
+									self.put2(0x0f, t[1])
+									self.asmandsz(ctxt, cursym, p, &p.to, reg[p.getFrom3().reg], regrex[p.getFrom3().reg], 0)
+								}
+							}
+
+						// NOTE: The systems listed here are the ones that use the "TLS initial exec" model,
+						// where you load the TLS base register into a register and then index off that
+						// register to access the actual TLS variables. Systems that allow direct TLS access
+						// are handled in prefixof above and should not be listed here.
+						case movTLSReg:
+							if ctxt.arch.arch.family == sys.amd64 && p.as != AMOVQ || ctxt.arch.arch.family == sys.i386 && p.as != AMOVL {
+								ctxt.diag("invalid load of TLS: %v", p)
+							}
+
+							if ctxt.arch.arch.family == sys.i386 {
+								// NOTE: The systems listed here are the ones that use the "TLS initial exec" model,
+								// where you load the TLS base register into a register and then index off that
+								// register to access the actual TLS variables. Systems that allow direct TLS access
+								// are handled in prefixof above and should not be listed here.
+								switch ctxt.headtype {
+								default:
+									log.fatalf("unknown TLS base location for %v", ctxt.headtype)
+
+								case objabi.hlinux, objabi.hfreebsd:
+									if ctxt.flag_shared {
+										// Note that this is not generating the same insns as the other cases.
+										//     MOV TLS, dst
+										// becomes
+										//     call __x86.get_pc_thunk.dst
+										//     movl (gotpc + g@gotntpoff)(dst), dst
+										// which is encoded as
+										//     call __x86.get_pc_thunk.dst
+										//     movq 0(dst), dst
+										// and R_CALL & R_TLS_IE relocs. This all assumes the only tls variable we access
+										// is g, which we can't check here, but will when we assemble the second
+										// instruction.
+										dst := p.to.reg
+										self.put1(0xe8)
+										cursym.addRel(ctxt, obj.Reloc(
+											Type: objabi.r_CALL,
+											off:  i32(p.pc + i64(self.len())),
+											siz:  4,
+											sym:  ctxt.lookup("__x86.get_pc_thunk." + strings.toLower(rconv(int(dst)))),
+										))
+										self.putInt32(0)
+
+										self.put2(0x8B, byte(2<<6|reg[dst]|(reg[dst]<<3)))
+										cursym.addRel(ctxt, obj.Reloc(
+											Type: objabi.r_TLS_IE,
+											off:  i32(p.pc + i64(self.len())),
+											siz:  4,
+											add:  2,
+										))
+										self.putInt32(0)
+									} else {
+										// ELF TLS base is 0(GS).
+										pp.from = p.from
+
+										pp.from.Type = obj.type_MEM
+										pp.from.reg = REG_GS
+										pp.from.offset = 0
+										pp.from.index = REG_NONE
+										pp.from.scale = 0
+										self.put2(0x65, // GS
+											0x8B)
+										self.asmand(ctxt, cursym, p, &pp.from, &p.to)
+									}
+								case objabi.hplan9:
+									pp.from = obj.Addr()
+									pp.from.Type = obj.type_MEM
+									pp.from.name = obj.name_EXTERN
+									pp.from.sym = plan9privates
+									pp.from.offset = 0
+									pp.from.index = REG_NONE
+									self.put1(0x8B)
+									self.asmand(ctxt, cursym, p, &pp.from, &p.to)
+								}
+								break
+							}
+
+							switch ctxt.headtype {
+							default:
+								log.fatalf("unknown TLS base location for %v", ctxt.headtype)
+
+							case objabi.hlinux, objabi.hfreebsd:
+								if !ctxt.flag_shared {
+									log.fatalf("unknown TLS base location for linux/freebsd without -shared")
+								}
+								// Note that this is not generating the same insn as the other cases.
+								//     MOV TLS, R_to
+								// becomes
+								//     movq g@gottpoff(%rip), R_to
+								// which is encoded as
+								//     movq 0(%rip), R_to
+								// and a R_TLS_IE reloc. This all assumes the only tls variable we access
+								// is g, which we can't check here, but will when we assemble the second
+								// instruction.
+								self.rexflag = pw | (regrex[p.to.reg] & rxr)
+
+								self.put2(0x8B, byte(0x05|(reg[p.to.reg]<<3)))
+								cursym.addRel(ctxt, obj.Reloc(
+									Type: objabi.r_TLS_IE,
+									off:  i32(p.pc + i64(self.len())),
+									siz:  4,
+									add:  -4,
+								))
+								self.putInt32(0)
+
+							case objabi.hplan9:
+								pp.from = obj.Addr()
+								pp.from.Type = obj.type_MEM
+								pp.from.name = obj.name_EXTERN
+								pp.from.sym = plan9privates
+								pp.from.offset = 0
+								pp.from.index = REG_NONE
+								self.rexflag |= pw
+								self.put1(0x8B)
+								self.asmand(ctxt, cursym, p, &pp.from, &p.to)
+
+							case objabi.hsolaris: // TODO(rsc): Delete Hsolaris from list. Should not use this code. See progedit in obj6.c.
+								// TLS base is 0(FS).
+								pp.from = p.from
+
+								pp.from.Type = obj.type_MEM
+								pp.from.name = obj.name_NONE
+								pp.from.reg = REG_NONE
+								pp.from.offset = 0
+								pp.from.index = REG_NONE
+								pp.from.scale = 0
+								self.rexflag |= pw
+								self.put2(0x64, // FS
+									0x8B)
+								self.asmand(ctxt, cursym, p, &pp.from, &p.to)
+							}
+						}
+						return
+					}
+				}
+			}
+			break bad
+		}
+
+		if ctxt.arch.arch.family != sys.amd64 {
+			// here, the assembly has failed.
+			// if it's a byte instruction that has
+			// unaddressable registers, try to
+			// exchange registers and reissue the
+			// instruction with the operands renamed.
+			pp := *p
+
+			unbytereg(&pp.from, &pp.ft)
+			unbytereg(&pp.to, &pp.tt)
+
+			z := int(p.from.reg)
+			if p.from.Type == obj.type_REG && z >= REG_BP && z <= REG_DI {
+				// TODO(rsc): Use this code for x86-64 too. It has bug fixes not present in the amd64 code base.
+				// For now, different to keep bit-for-bit compatibility.
+				if ctxt.arch.arch.family == sys.i386 {
+					breg := byteswapreg(ctxt, &p.to)
+					if breg != REG_AX {
+						self.put1(0x87) // xchg lhs,bx
+						self.asmando(ctxt, cursym, p, &p.from, reg[breg])
+						subreg(&pp, z, breg)
+						self.doasm(ctxt, cursym, &pp)
+						self.put1(0x87) // xchg lhs,bx
+						self.asmando(ctxt, cursym, p, &p.from, reg[breg])
+					} else {
+						self.put1(byte(0x90 + reg[z])) // xchg lsh,ax
+						subreg(&pp, z, REG_AX)
+						self.doasm(ctxt, cursym, &pp)
+						self.put1(byte(0x90 + reg[z])) // xchg lsh,ax
+					}
+					return
+				}
+
+				if isax(&p.to) || p.to.Type == obj.type_NONE {
+					// We certainly don't want to exchange
+					// with AX if the op is MUL or DIV.
+					self.put1(0x87) // xchg lhs,bx
+					self.asmando(ctxt, cursym, p, &p.from, reg[REG_BX])
+					subreg(&pp, z, REG_BX)
+					self.doasm(ctxt, cursym, &pp)
+					self.put1(0x87) // xchg lhs,bx
+					self.asmando(ctxt, cursym, p, &p.from, reg[REG_BX])
+				} else {
+					self.put1(byte(0x90 + reg[z])) // xchg lsh,ax
+					subreg(&pp, z, REG_AX)
+					self.doasm(ctxt, cursym, &pp)
+					self.put1(byte(0x90 + reg[z])) // xchg lsh,ax
+				}
+				return
+			}
+
+			z = int(p.to.reg)
+			if p.to.Type == obj.type_REG && z >= REG_BP && z <= REG_DI {
+				// TODO(rsc): Use this code for x86-64 too. It has bug fixes not present in the amd64 code base.
+				// For now, different to keep bit-for-bit compatibility.
+				if ctxt.arch.arch.family == sys.i386 {
+					breg := byteswapreg(ctxt, &p.from)
+					if breg != REG_AX {
+						self.put1(0x87) //xchg rhs,bx
+						self.asmando(ctxt, cursym, p, &p.to, reg[breg])
+						subreg(&pp, z, breg)
+						self.doasm(ctxt, cursym, &pp)
+						self.put1(0x87) // xchg rhs,bx
+						self.asmando(ctxt, cursym, p, &p.to, reg[breg])
+					} else {
+						self.put1(byte(0x90 + reg[z])) // xchg rsh,ax
+						subreg(&pp, z, REG_AX)
+						self.doasm(ctxt, cursym, &pp)
+						self.put1(byte(0x90 + reg[z])) // xchg rsh,ax
+					}
+					return
+				}
+
+				if isax(&p.from) {
+					self.put1(0x87) // xchg rhs,bx
+					self.asmando(ctxt, cursym, p, &p.to, reg[REG_BX])
+					subreg(&pp, z, REG_BX)
+					self.doasm(ctxt, cursym, &pp)
+					self.put1(0x87) // xchg rhs,bx
+					self.asmando(ctxt, cursym, p, &p.to, reg[REG_BX])
+				} else {
+					self.put1(byte(0x90 + reg[z])) // xchg rsh,ax
+					subreg(&pp, z, REG_AX)
+					self.doasm(ctxt, cursym, &pp)
+					self.put1(byte(0x90 + reg[z])) // xchg rsh,ax
+				}
+				return
+			}
+		}
+
+		ctxt.diag("%s: invalid instruction: %v", cursym.name, p)
+	}
+
+	mut fn asmins(ctxt *obj.Link, cursym *obj.LSym, p *obj.Prog) {
+		self.reset()
+
+		self.rexflag = 0
+		self.vexflag = false
+		self.evexflag = false
+		mark := self.len()
+		self.doasm(ctxt, cursym, p)
+		if self.rexflag != 0 && !self.vexflag && !self.evexflag {
+			// as befits the whole approach of the architecture,
+			// the rex prefix must appear before the first opcode byte
+			// (and thus after any 66/67/f2/f3/26/2e/3e prefix bytes, but
+			// before the 0f opcode escape!), or it might be ignored.
+			// note that the handbook often misleadingly shows 66/f2/f3 in `opcode'.
+			if ctxt.arch.arch.family != sys.amd64 {
+				ctxt.diag("asmins: illegal in mode %d: %v (%d %d)", ctxt.arch.arch.regSize*8, p, p.ft, p.tt)
+			}
+			n := self.len()
+			var np int
+			for np = mark; np < n; np++ {
+				c := self.at(np)
+				if c != 0xf2 && c != 0xf3 && (c < 0x64 || c > 0x67) && c != 0x2e && c != 0x3e && c != 0x26 {
+					break
+				}
+			}
+			self.insert(np, byte(0x40|self.rexflag))
+		}
+
+		n := self.len()
+		for i := len(cursym.r) - 1; i >= 0; i-- {
+			r := &cursym.r[i]
+			if i64(r.off) < p.pc {
+				break
+			}
+			if self.rexflag != 0 && !self.vexflag && !self.evexflag {
+				r.off++
+			}
+			if r.Type == objabi.r_PCREL {
+				if ctxt.arch.arch.family == sys.amd64 || p.as == obj.ajmp || p.as == obj.acall {
+					// PC-relative addressing is relative to the end of the instruction,
+					// but the relocations applied by the linker are relative to the end
+					// of the relocation. Because immediate instruction
+					// arguments can follow the PC-relative memory reference in the
+					// instruction encoding, the two may not coincide. In this case,
+					// adjust addend so that linker can keep relocating relative to the
+					// end of the relocation.
+					r.add -= p.pc + i64(n) - (i64(r.off) + i64(r.siz))
+				} else if ctxt.arch.arch.family == sys.i386 {
+					// On 386 PC-relative addressing (for non-call/jmp instructions)
+					// assumes that the previous instruction loaded the PC of the end
+					// of that instruction into CX, so the adjustment is relative to
+					// that.
+					r.add += i64(r.off) - p.pc + i64(r.siz)
+				}
+			}
+			if r.Type == objabi.r_GOTPCREL && ctxt.arch.arch.family == sys.i386 {
+				// On 386, R_GOTPCREL makes the same assumptions as R_PCREL.
+				r.add += i64(r.off) - p.pc + i64(r.siz)
+			}
+
+		}
+	}
+}
+
+fn vaddr(ctxt *obj.Link, p *obj.Prog, a *obj.Addr, r *obj.Reloc) i64 {
+	if r != nil {
+		*r = obj.Reloc()
+	}
+
+	switch a.name {
+	case obj.name_STATIC,
+		obj.name_GOTREF,
+		obj.name_EXTERN:
+		s := a.sym
+		if r == nil {
+			ctxt.diag("need reloc for %v", obj.dconv(p, a))
+			log.fatalf("reloc")
+		}
+
+		if a.name == obj.name_GOTREF {
+			r.siz = 4
+			r.Type = objabi.r_GOTPCREL
+		} else if useAbs(ctxt, s) {
+			r.siz = 4
+			r.Type = objabi.r_ADDR
+		} else {
+			r.siz = 4
+			r.Type = objabi.r_PCREL
+		}
+
+		r.off = -1 // caller must fill in
+		r.sym = s
+		r.add = a.offset
+
+		return 0
+	}
+
+	if (a.Type == obj.type_MEM || a.Type == obj.type_ADDR) && a.reg == REG_TLS {
+		if r == nil {
+			ctxt.diag("need reloc for %v", obj.dconv(p, a))
+			log.fatalf("reloc")
+		}
+
+		if !ctxt.flag_shared || isAndroid || ctxt.headtype == objabi.hdarwin {
+			r.Type = objabi.r_TLS_LE
+			r.siz = 4
+			r.off = -1 // caller must fill in
+			r.add = a.offset
+		}
+		return 0
+	}
+
+	return a.offset
+}
+
+fn bytereg(a *obj.Addr, t *u8) {
+	if a.Type == obj.type_REG && a.index == REG_NONE && (REG_AX <= a.reg && a.reg <= REG_R15) {
+		a.reg += REG_AL - REG_AX
+		*t = 0
+	}
+}
+
+fn unbytereg(a *obj.Addr, t *u8) {
+	if a.Type == obj.type_REG && a.index == REG_NONE && (REG_AL <= a.reg && a.reg <= REG_R15B) {
+		a.reg += REG_AX - REG_AL
+		*t = 0
+	}
+}
+
+const (
+	movLit u8 = 0 // Like Zlit
+	movRegMem u8 = 1
+	movMemReg u8 = 2
+	movRegMem2op u8 = 3
+	movMemReg2op u8 = 4
+	movFullPtr u8 = 5 // Load full pointer, trash heap (unsupported)
+	movDoubleShift u8 = 6
+	movTLSReg u8 = 7
+)
+
+var ymovtab = []Movtab([
+	// push
+	(APUSHL, ycs, ynone, ynone, movLit, [4]u8([0x0e, 0])),
+	(APUSHL, yss, ynone, ynone, movLit, [4]u8([0x16, 0])),
+	(APUSHL, yds, ynone, ynone, movLit, [4]u8([0x1e, 0])),
+	(APUSHL, yes, ynone, ynone, movLit, [4]u8([0x06, 0])),
+	(APUSHL, yfs, ynone, ynone, movLit, [4]u8([0x0f, 0xa0, 0])),
+	(APUSHL, ygs, ynone, ynone, movLit, [4]u8([0x0f, 0xa8, 0])),
+	(APUSHQ, yfs, ynone, ynone, movLit, [4]u8([0x0f, 0xa0, 0])),
+	(APUSHQ, ygs, ynone, ynone, movLit, [4]u8([0x0f, 0xa8, 0])),
+	(APUSHW, ycs, ynone, ynone, movLit, [4]u8([pe, 0x0e, 0])),
+	(APUSHW, yss, ynone, ynone, movLit, [4]u8([pe, 0x16, 0])),
+	(APUSHW, yds, ynone, ynone, movLit, [4]u8([pe, 0x1e, 0])),
+	(APUSHW, yes, ynone, ynone, movLit, [4]u8([pe, 0x06, 0])),
+	(APUSHW, yfs, ynone, ynone, movLit, [4]u8([pe, 0x0f, 0xa0, 0])),
+	(APUSHW, ygs, ynone, ynone, movLit, [4]u8([pe, 0x0f, 0xa8, 0])),
+
+	// pop
+	(APOPL, ynone, ynone, yds, movLit, [4]u8([0x1f, 0])),
+	(APOPL, ynone, ynone, yes, movLit, [4]u8([0x07, 0])),
+	(APOPL, ynone, ynone, yss, movLit, [4]u8([0x17, 0])),
+	(APOPL, ynone, ynone, yfs, movLit, [4]u8([0x0f, 0xa1, 0])),
+	(APOPL, ynone, ynone, ygs, movLit, [4]u8([0x0f, 0xa9, 0])),
+	(APOPQ, ynone, ynone, yfs, movLit, [4]u8([0x0f, 0xa1, 0])),
+	(APOPQ, ynone, ynone, ygs, movLit, [4]u8([0x0f, 0xa9, 0])),
+	(APOPW, ynone, ynone, yds, movLit, [4]u8([pe, 0x1f, 0])),
+	(APOPW, ynone, ynone, yes, movLit, [4]u8([pe, 0x07, 0])),
+	(APOPW, ynone, ynone, yss, movLit, [4]u8([pe, 0x17, 0])),
+	(APOPW, ynone, ynone, yfs, movLit, [4]u8([pe, 0x0f, 0xa1, 0])),
+	(APOPW, ynone, ynone, ygs, movLit, [4]u8([pe, 0x0f, 0xa9, 0])),
+
+	// mov seg
+	(AMOVW, yes, ynone, yml, movRegMem, [4]u8([0x8c, 0, 0, 0])),
+	(AMOVW, ycs, ynone, yml, movRegMem, [4]u8([0x8c, 1, 0, 0])),
+	(AMOVW, yss, ynone, yml, movRegMem, [4]u8([0x8c, 2, 0, 0])),
+	(AMOVW, yds, ynone, yml, movRegMem, [4]u8([0x8c, 3, 0, 0])),
+	(AMOVW, yfs, ynone, yml, movRegMem, [4]u8([0x8c, 4, 0, 0])),
+	(AMOVW, ygs, ynone, yml, movRegMem, [4]u8([0x8c, 5, 0, 0])),
+	(AMOVW, yml, ynone, yes, movMemReg, [4]u8([0x8e, 0, 0, 0])),
+	(AMOVW, yml, ynone, ycs, movMemReg, [4]u8([0x8e, 1, 0, 0])),
+	(AMOVW, yml, ynone, yss, movMemReg, [4]u8([0x8e, 2, 0, 0])),
+	(AMOVW, yml, ynone, yds, movMemReg, [4]u8([0x8e, 3, 0, 0])),
+	(AMOVW, yml, ynone, yfs, movMemReg, [4]u8([0x8e, 4, 0, 0])),
+	(AMOVW, yml, ynone, ygs, movMemReg, [4]u8([0x8e, 5, 0, 0])),
+
+	// mov cr
+	(AMOVL, ycr0, ynone, yrl, movRegMem2op, [4]u8([0x0f, 0x20, 0, 0])),
+	(AMOVL, ycr2, ynone, yrl, movRegMem2op, [4]u8([0x0f, 0x20, 2, 0])),
+	(AMOVL, ycr3, ynone, yrl, movRegMem2op, [4]u8([0x0f, 0x20, 3, 0])),
+	(AMOVL, ycr4, ynone, yrl, movRegMem2op, [4]u8([0x0f, 0x20, 4, 0])),
+	(AMOVL, ycr8, ynone, yrl, movRegMem2op, [4]u8([0x0f, 0x20, 8, 0])),
+	(AMOVQ, ycr0, ynone, yrl, movRegMem2op, [4]u8([0x0f, 0x20, 0, 0])),
+	(AMOVQ, ycr2, ynone, yrl, movRegMem2op, [4]u8([0x0f, 0x20, 2, 0])),
+	(AMOVQ, ycr3, ynone, yrl, movRegMem2op, [4]u8([0x0f, 0x20, 3, 0])),
+	(AMOVQ, ycr4, ynone, yrl, movRegMem2op, [4]u8([0x0f, 0x20, 4, 0])),
+	(AMOVQ, ycr8, ynone, yrl, movRegMem2op, [4]u8([0x0f, 0x20, 8, 0])),
+	(AMOVL, yrl, ynone, ycr0, movMemReg2op, [4]u8([0x0f, 0x22, 0, 0])),
+	(AMOVL, yrl, ynone, ycr2, movMemReg2op, [4]u8([0x0f, 0x22, 2, 0])),
+	(AMOVL, yrl, ynone, ycr3, movMemReg2op, [4]u8([0x0f, 0x22, 3, 0])),
+	(AMOVL, yrl, ynone, ycr4, movMemReg2op, [4]u8([0x0f, 0x22, 4, 0])),
+	(AMOVL, yrl, ynone, ycr8, movMemReg2op, [4]u8([0x0f, 0x22, 8, 0])),
+	(AMOVQ, yrl, ynone, ycr0, movMemReg2op, [4]u8([0x0f, 0x22, 0, 0])),
+	(AMOVQ, yrl, ynone, ycr2, movMemReg2op, [4]u8([0x0f, 0x22, 2, 0])),
+	(AMOVQ, yrl, ynone, ycr3, movMemReg2op, [4]u8([0x0f, 0x22, 3, 0])),
+	(AMOVQ, yrl, ynone, ycr4, movMemReg2op, [4]u8([0x0f, 0x22, 4, 0])),
+	(AMOVQ, yrl, ynone, ycr8, movMemReg2op, [4]u8([0x0f, 0x22, 8, 0])),
+
+	// mov dr
+	(AMOVL, ydr0, ynone, yrl, movRegMem2op, [4]u8([0x0f, 0x21, 0, 0])),
+	(AMOVL, ydr6, ynone, yrl, movRegMem2op, [4]u8([0x0f, 0x21, 6, 0])),
+	(AMOVL, ydr7, ynone, yrl, movRegMem2op, [4]u8([0x0f, 0x21, 7, 0])),
+	(AMOVQ, ydr0, ynone, yrl, movRegMem2op, [4]u8([0x0f, 0x21, 0, 0])),
+	(AMOVQ, ydr2, ynone, yrl, movRegMem2op, [4]u8([0x0f, 0x21, 2, 0])),
+	(AMOVQ, ydr3, ynone, yrl, movRegMem2op, [4]u8([0x0f, 0x21, 3, 0])),
+	(AMOVQ, ydr6, ynone, yrl, movRegMem2op, [4]u8([0x0f, 0x21, 6, 0])),
+	(AMOVQ, ydr7, ynone, yrl, movRegMem2op, [4]u8([0x0f, 0x21, 7, 0])),
+	(AMOVL, yrl, ynone, ydr0, movMemReg2op, [4]u8([0x0f, 0x23, 0, 0])),
+	(AMOVL, yrl, ynone, ydr6, movMemReg2op, [4]u8([0x0f, 0x23, 6, 0])),
+	(AMOVL, yrl, ynone, ydr7, movMemReg2op, [4]u8([0x0f, 0x23, 7, 0])),
+	(AMOVQ, yrl, ynone, ydr0, movMemReg2op, [4]u8([0x0f, 0x23, 0, 0])),
+	(AMOVQ, yrl, ynone, ydr2, movMemReg2op, [4]u8([0x0f, 0x23, 2, 0])),
+	(AMOVQ, yrl, ynone, ydr3, movMemReg2op, [4]u8([0x0f, 0x23, 3, 0])),
+	(AMOVQ, yrl, ynone, ydr6, movMemReg2op, [4]u8([0x0f, 0x23, 6, 0])),
+	(AMOVQ, yrl, ynone, ydr7, movMemReg2op, [4]u8([0x0f, 0x23, 7, 0])),
+
+	// mov tr
+	(AMOVL, ytr6, ynone, yml, movRegMem2op, [4]u8([0x0f, 0x24, 6, 0])),
+	(AMOVL, ytr7, ynone, yml, movRegMem2op, [4]u8([0x0f, 0x24, 7, 0])),
+	(AMOVL, yml, ynone, ytr6, movMemReg2op, [4]u8([0x0f, 0x26, 6, 0xff])),
+	(AMOVL, yml, ynone, ytr7, movMemReg2op, [4]u8([0x0f, 0x26, 7, 0xff])),
+
+	// lgdt, sgdt, lidt, sidt
+	(AMOVL, ym, ynone, ygdtr, movMemReg2op, [4]u8([0x0f, 0x01, 2, 0])),
+	(AMOVL, ygdtr, ynone, ym, movRegMem2op, [4]u8([0x0f, 0x01, 0, 0])),
+	(AMOVL, ym, ynone, yidtr, movMemReg2op, [4]u8([0x0f, 0x01, 3, 0])),
+	(AMOVL, yidtr, ynone, ym, movRegMem2op, [4]u8([0x0f, 0x01, 1, 0])),
+	(AMOVQ, ym, ynone, ygdtr, movMemReg2op, [4]u8([0x0f, 0x01, 2, 0])),
+	(AMOVQ, ygdtr, ynone, ym, movRegMem2op, [4]u8([0x0f, 0x01, 0, 0])),
+	(AMOVQ, ym, ynone, yidtr, movMemReg2op, [4]u8([0x0f, 0x01, 3, 0])),
+	(AMOVQ, yidtr, ynone, ym, movRegMem2op, [4]u8([0x0f, 0x01, 1, 0])),
+
+	// lldt, sldt
+	(AMOVW, yml, ynone, yldtr, movMemReg2op, [4]u8([0x0f, 0x00, 2, 0])),
+	(AMOVW, yldtr, ynone, yml, movRegMem2op, [4]u8([0x0f, 0x00, 0, 0])),
+
+	// lmsw, smsw
+	(AMOVW, yml, ynone, ymsw, movMemReg2op, [4]u8([0x0f, 0x01, 6, 0])),
+	(AMOVW, ymsw, ynone, yml, movRegMem2op, [4]u8([0x0f, 0x01, 4, 0])),
+
+	// ltr, str
+	(AMOVW, yml, ynone, ytask, movMemReg2op, [4]u8([0x0f, 0x00, 3, 0])),
+	(AMOVW, ytask, ynone, yml, movRegMem2op, [4]u8([0x0f, 0x00, 1, 0])),
+
+	/* load full pointer - unsupported
+	{AMOVL, Yml, Ycol, movFullPtr, [4]uint8{0, 0, 0, 0}},
+	{AMOVW, Yml, Ycol, movFullPtr, [4]uint8{Pe, 0, 0, 0}},
+	*/
+
+	// double shift
+	(ASHLL, yi8, yrl, yml, movDoubleShift, [4]u8([0xa4, 0xa5, 0, 0])),
+	(ASHLL, ycl, yrl, yml, movDoubleShift, [4]u8([0xa4, 0xa5, 0, 0])),
+	(ASHLL, ycx, yrl, yml, movDoubleShift, [4]u8([0xa4, 0xa5, 0, 0])),
+	(ASHRL, yi8, yrl, yml, movDoubleShift, [4]u8([0xac, 0xad, 0, 0])),
+	(ASHRL, ycl, yrl, yml, movDoubleShift, [4]u8([0xac, 0xad, 0, 0])),
+	(ASHRL, ycx, yrl, yml, movDoubleShift, [4]u8([0xac, 0xad, 0, 0])),
+	(ASHLQ, yi8, yrl, yml, movDoubleShift, [4]u8([pw, 0xa4, 0xa5, 0])),
+	(ASHLQ, ycl, yrl, yml, movDoubleShift, [4]u8([pw, 0xa4, 0xa5, 0])),
+	(ASHLQ, ycx, yrl, yml, movDoubleShift, [4]u8([pw, 0xa4, 0xa5, 0])),
+	(ASHRQ, yi8, yrl, yml, movDoubleShift, [4]u8([pw, 0xac, 0xad, 0])),
+	(ASHRQ, ycl, yrl, yml, movDoubleShift, [4]u8([pw, 0xac, 0xad, 0])),
+	(ASHRQ, ycx, yrl, yml, movDoubleShift, [4]u8([pw, 0xac, 0xad, 0])),
+	(ASHLW, yi8, yrl, yml, movDoubleShift, [4]u8([pe, 0xa4, 0xa5, 0])),
+	(ASHLW, ycl, yrl, yml, movDoubleShift, [4]u8([pe, 0xa4, 0xa5, 0])),
+	(ASHLW, ycx, yrl, yml, movDoubleShift, [4]u8([pe, 0xa4, 0xa5, 0])),
+	(ASHRW, yi8, yrl, yml, movDoubleShift, [4]u8([pe, 0xac, 0xad, 0])),
+	(ASHRW, ycl, yrl, yml, movDoubleShift, [4]u8([pe, 0xac, 0xad, 0])),
+	(ASHRW, ycx, yrl, yml, movDoubleShift, [4]u8([pe, 0xac, 0xad, 0])),
+
+	// load TLS base
+	(AMOVL, ytls, ynone, yrl, movTLSReg, [4]u8([0, 0, 0, 0])),
+	(AMOVQ, ytls, ynone, yrl, movTLSReg, [4]u8([0, 0, 0, 0])),
+	(0, 0, 0, 0, 0, [4]u8([])),
+])
+
+fn isax(a *obj.Addr) bool {
+	switch a.reg {
+	case REG_AX, REG_AL, REG_AH:
+		return true
+	}
+
+	return a.index == REG_AX
+}
+
+fn subreg(p *obj.Prog, from int, to int) {
+	if false { /* debug['Q'] */
+		fmt.printf("\n%v\ts/%v/%v/\n", p, rconv(from), rconv(to))
+	}
+
+	if int(p.from.reg) == from {
+		p.from.reg = i16(to)
+		p.ft = 0
+	}
+
+	if int(p.to.reg) == from {
+		p.to.reg = i16(to)
+		p.tt = 0
+	}
+
+	if int(p.from.index) == from {
+		p.from.index = i16(to)
+		p.ft = 0
+	}
+
+	if int(p.to.index) == from {
+		p.to.index = i16(to)
+		p.tt = 0
+	}
+
+	if false { /* debug['Q'] */
+		fmt.printf("%v\n", p)
+	}
+}
+
+// regIndex returns register index that fits in 5 bits.
+//
+//	R         : 3 bit | legacy instructions     | N/A
+//	[R/V]EX.R : 1 bit | REX / VEX extension bit | Rxr
+//	EVEX.R    : 1 bit | EVEX extension bit      | RxrEvex
+//
+// Examples:
+//
+//	REG_Z30 => 30
+//	REG_X15 => 15
+//	REG_R9  => 9
+//	REG_AX  => 0
+fn regIndex(r i16) int {
+	lower3bits := reg[r]
+	high4bit := regrex[r] & rxr << 1
+	high5bit := regrex[r] & rxrEvex << 0
+	return lower3bits | high4bit | high5bit
+}
+
+// avx2gatherValid reports whether p satisfies AVX2 gather constraints.
+// Reports errors via ctxt.
+fn avx2gatherValid(ctxt *obj.Link, p *obj.Prog) bool {
+	// If any pair of the index, mask, or destination registers
+	// are the same, illegal instruction trap (#UD) is triggered.
+	index := regIndex(p.getFrom3().index)
+	mask := regIndex(p.from.reg)
+	dest := regIndex(p.to.reg)
+	if dest == mask || dest == index || mask == index {
+		ctxt.diag("mask, index, and destination registers should be distinct: %v", p)
+		return false
+	}
+
+	return true
+}
+
+// avx512gatherValid reports whether p satisfies AVX512 gather constraints.
+// Reports errors via ctxt.
+fn avx512gatherValid(ctxt *obj.Link, p *obj.Prog) bool {
+	// Illegal instruction trap (#UD) is triggered if the destination vector
+	// register is the same as index vector in VSIB.
+	index := regIndex(p.from.index)
+	dest := regIndex(p.to.reg)
+	if dest == index {
+		ctxt.diag("index and destination registers should be distinct: %v", p)
+		return false
+	}
+
+	return true
+}
+
+// byteswapreg returns a byte-addressable register (AX, BX, CX, DX)
+// which is not referenced in a.
+// If a is empty, it returns BX to account for MULB-like instructions
+// that might use DX and AX.
+fn byteswapreg(ctxt *obj.Link, a *obj.Addr) int {
+	cana, canb, canc, cand := true, true, true, true
+	if a.Type == obj.type_NONE {
+		cana, cand = false, false
+	}
+
+	if a.Type == obj.type_REG || ((a.Type == obj.type_MEM || a.Type == obj.type_ADDR) && a.name == obj.name_NONE) {
+		switch a.reg {
+		case REG_NONE:
+			cana, cand = false, false
+		case REG_AX, REG_AL, REG_AH:
+			cana = false
+		case REG_BX, REG_BL, REG_BH:
+			canb = false
+		case REG_CX, REG_CL, REG_CH:
+			canc = false
+		case REG_DX, REG_DL, REG_DH:
+			cand = false
+		}
+	}
+
+	if a.Type == obj.type_MEM || a.Type == obj.type_ADDR {
+		switch a.index {
+		case REG_AX:
+			cana = false
+		case REG_BX:
+			canb = false
+		case REG_CX:
+			canc = false
+		case REG_DX:
+			cand = false
+		}
+	}
+
+	switch {
+	case cana:
+		return REG_AX
+	case canb:
+		return REG_BX
+	case canc:
+		return REG_CX
+	case cand:
+		return REG_DX
+	default:
+		ctxt.diag("impossible byte register")
+		ctxt.diagFlush()
+		log.fatalf("bad code")
+		return 0
+	}
+}
+
+fn isbadbyte(a *obj.Addr) bool {
+	return a.Type == obj.type_REG && (REG_BP <= a.reg && a.reg <= REG_DI || REG_BPB <= a.reg && a.reg <= REG_DIB)
+}
+
+// unpackOps4 extracts 4 operands from p.
+fn unpackOps4(p *obj.Prog) (arg0, arg1, arg2, dst *obj.Addr) {
+	return &p.from, &p.restArgs[0].addr, &p.restArgs[1].addr, &p.to
+}
+
+// unpackOps5 extracts 5 operands from p.
+fn unpackOps5(p *obj.Prog) (arg0, arg1, arg2, arg3, dst *obj.Addr) {
+	return &p.from, &p.restArgs[0].addr, &p.restArgs[1].addr, &p.restArgs[2].addr, &p.to
+}

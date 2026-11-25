@@ -1,0 +1,195 @@
+// Copyright 2020 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package benchmark provides a Metrics object that enables memory and CPU
+// profiling for the linker. The Metrics objects can be used to mark stages
+// of the code, and name the measurements during that stage. There is also
+// optional GCs that can be performed at the end of each stage, so you
+// can get an accurate measurement of how each stage changes live memory.
+package benchmark
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"runtime"
+	"runtime/pprof"
+	"time"
+	"unicode"
+)
+
+pub type Flags int
+
+pub const (
+	GC = 1
+	noGC Flags = 0
+)
+
+pub struct Metrics {
+	gc        Flags
+	marks     []*Mark
+	curMark   *Mark
+	filebase  string
+	pprofFile *os.File
+
+	// Report reports the metrics.
+	// Closes the currently Start(ed) range, and writes the report to the given io.Writer.
+	pub mut fn report(w io.Writer) {
+		if self == nil {
+			return
+		}
+
+		self.closeMark()
+
+		gcString := ""
+		if self.gc == GC {
+			gcString = "_GC"
+		}
+
+		var totTime time.Duration
+		for _, curMark := range self.marks {
+			dur := curMark.endT.sub(curMark.startT)
+			totTime += dur
+			fmt.fprintf(w, "%s 1 %d ns/op", makeBenchString(curMark.name+gcString), dur.nanoseconds())
+			fmt.fprintf(w, "\t%d B/op", curMark.endM.totalAlloc-curMark.startM.totalAlloc)
+			fmt.fprintf(w, "\t%d allocs/op", curMark.endM.mallocs-curMark.startM.mallocs)
+			if self.gc == GC {
+				fmt.fprintf(w, "\t%d live-B", curMark.gcM.heapAlloc)
+			} else {
+				fmt.fprintf(w, "\t%d heap-B", curMark.endM.heapAlloc)
+			}
+			fmt.fprintf(w, "\n")
+		}
+		fmt.fprintf(w, "%s 1 %d ns/op\n", makeBenchString("total time"+gcString), totTime.nanoseconds())
+	}
+
+	// Start marks the beginning of a new measurement phase.
+	// Once a metric is started, it continues until either a Report is issued, or another Start is called.
+	pub mut fn start(name string) {
+		if self == nil {
+			return
+		}
+		self.closeMark()
+		self.curMark = &Mark(name: name)
+		// Unlikely we need to a GC here, as one was likely just done in closeMark.
+		if self.shouldPProf() {
+			f, err := os.create(makePProfFilename(self.filebase, name, "cpuprof")).get()
+			if err != nil {
+				panic(err)
+			}
+			self.pprofFile = f
+			if err = pprof.startCPUProfile(self.pprofFile); err != nil {
+				panic(err)
+			}
+		}
+		runtime.readMemStats(&self.curMark.startM)
+		self.curMark.startT = time.now()
+	}
+
+	mut fn closeMark() {
+		if self == nil || self.curMark == nil {
+			return
+		}
+		self.curMark.endT = time.now()
+		if self.shouldPProf() {
+			pprof.stopCPUProfile()
+			self.pprofFile.close()
+			self.pprofFile = nil
+		}
+		runtime.readMemStats(&self.curMark.endM)
+		if self.gc == GC {
+			runtime.gc()
+			runtime.readMemStats(&self.curMark.gcM)
+			if self.shouldPProf() {
+				// Collect a profile of the live heap. Do a
+				// second GC to force sweep completion so we
+				// get a complete snapshot of the live heap at
+				// the end of this phase.
+				runtime.gc()
+				f, err := os.create(makePProfFilename(self.filebase, self.curMark.name, "memprof")).get()
+				if err != nil {
+					panic(err)
+				}
+				err = pprof.writeHeapProfile(f)
+				if err != nil {
+					panic(err)
+				}
+				err = f.close()
+				if err != nil {
+					panic(err)
+				}
+			}
+		}
+		self.marks = append(self.marks, self.curMark)
+		self.curMark = nil
+	}
+
+	// shouldPProf returns true if we should be doing pprof runs.
+	mut fn shouldPProf() bool {
+		return self != nil && len(self.filebase) > 0
+	}
+}
+
+struct Mark {
+	name              string
+	startM, endM, gcM runtime.MemStats
+	startT, endT      time.Time
+}
+
+// New creates a new Metrics object.
+//
+// Typical usage should look like:
+//
+//	func main() {
+//	  filename := "" // Set to enable per-phase pprof file output.
+//	  bench := benchmark.New(benchmark.GC, filename)
+//	  defer bench.Report(os.Stdout)
+//	  // etc
+//	  bench.Start("foo")
+//	  foo()
+//	  bench.Start("bar")
+//	  bar()
+//	}
+//
+// Note that a nil Metrics object won't cause any errors, so one could write
+// code like:
+//
+//	func main() {
+//	  enableBenchmarking := flag.Bool("enable", true, "enables benchmarking")
+//	  flag.Parse()
+//	  var bench *benchmark.Metrics
+//	  if *enableBenchmarking {
+//	    bench = benchmark.New(benchmark.GC)
+//	  }
+//	  bench.Start("foo")
+//	  // etc.
+//	}
+pub fn new(gc Flags, filebase string) *Metrics {
+	if gc == GC {
+		runtime.gc()
+	}
+	return &Metrics(gc: gc, filebase: filebase)
+}
+
+// makeBenchString makes a benchmark string consumable by Go's benchmarking tools.
+fn makeBenchString(name string) string {
+	needCap := true
+	ret := []rune("Benchmark")
+	for _, r := range name {
+		if unicode.isSpace(r) {
+			needCap = true
+			continue
+		}
+		if needCap {
+			r = unicode.toUpper(r)
+			needCap = false
+		}
+		ret = append(ret, r)
+	}
+	return string(ret)
+}
+
+fn makePProfFilename(filebase, name, typ string) string {
+	return fmt.sprintf("%s_%s.%s", filebase, makeBenchString(name), typ)
+}

@@ -1,0 +1,1494 @@
+// Copyright 2009 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ld
+
+import (
+	"bytes"
+	"cmd/glossc/internal/codesign"
+	"cmd/glossc/internal/hash"
+	"cmd/glossc/internal/macho" as imacho
+	"cmd/glossc/internal/objabi"
+	"cmd/glossc/internal/sys"
+	"cmd/glossc/goport/link/loader"
+	"cmd/glossc/goport/link/sym"
+	"debug/macho"
+	"encoding/binary"
+	"fmt"
+	"internal/buildcfg"
+	"io"
+	"os"
+	"sort"
+	"strings"
+	"unsafe"
+)
+
+pub struct MachoHdr {
+	cpu    u32
+	subcpu u32
+}
+
+pub struct MachoSect {
+	name    string
+	segname string
+	addr    u64
+	size    u64
+	off     u32
+	align   u32
+	reloc   u32
+	nreloc  u32
+	flag    u32
+	res1    u32
+	res2    u32
+}
+
+pub struct MachoSeg {
+	name       string
+	vsize      u64
+	vaddr      u64
+	fileoffset u64
+	filesize   u64
+	prot1      u32
+	prot2      u32
+	nsect      u32
+	msect      u32
+	sect       []MachoSect
+	flag       u32
+}
+
+// MachoPlatformLoad represents a LC_VERSION_MIN_* or
+// LC_BUILD_VERSION load command.
+pub struct MachoPlatformLoad {
+	platform MachoPlatform // One of PLATFORM_* constants.
+	cmd      MachoLoad
+}
+
+pub struct MachoLoad {
+	type_ u32
+	data  []u32
+}
+
+pub type MachoPlatform int
+
+/*
+ * Total amount of space to reserve at the start of the file
+ * for Header, PHeaders, and SHeaders.
+ * May waste some.
+ */
+pub const (
+	INITIAL_MACHO_HEADR = 4 * 1024
+)
+
+pub const (
+	MACHO_CPU_AMD64                      = 1<<24 | 7
+	MACHO_CPU_386                        = 7
+	MACHO_SUBCPU_X86                     = 3
+	MACHO_CPU_ARM                        = 12
+	MACHO_SUBCPU_ARM                     = 0
+	MACHO_SUBCPU_ARMV7                   = 9
+	MACHO_CPU_ARM64                      = 1<<24 | 12
+	MACHO_SUBCPU_ARM64_ALL               = 0
+	MACHO_SUBCPU_ARM64_V8                = 1
+	MACHO_SUBCPU_ARM64E                  = 2
+	MACHO32SYMSIZE                       = 12
+	MACHO64SYMSIZE                       = 16
+	MACHO_X86_64_RELOC_UNSIGNED          = 0
+	MACHO_X86_64_RELOC_SIGNED            = 1
+	MACHO_X86_64_RELOC_BRANCH            = 2
+	MACHO_X86_64_RELOC_GOT_LOAD          = 3
+	MACHO_X86_64_RELOC_GOT               = 4
+	MACHO_X86_64_RELOC_SUBTRACTOR        = 5
+	MACHO_X86_64_RELOC_SIGNED_1          = 6
+	MACHO_X86_64_RELOC_SIGNED_2          = 7
+	MACHO_X86_64_RELOC_SIGNED_4          = 8
+	MACHO_ARM_RELOC_VANILLA              = 0
+	MACHO_ARM_RELOC_PAIR                 = 1
+	MACHO_ARM_RELOC_SECTDIFF             = 2
+	MACHO_ARM_RELOC_BR24                 = 5
+	MACHO_ARM64_RELOC_UNSIGNED           = 0
+	MACHO_ARM64_RELOC_SUBTRACTOR         = 1
+	MACHO_ARM64_RELOC_BRANCH26           = 2
+	MACHO_ARM64_RELOC_PAGE21             = 3
+	MACHO_ARM64_RELOC_PAGEOFF12          = 4
+	MACHO_ARM64_RELOC_GOT_LOAD_PAGE21    = 5
+	MACHO_ARM64_RELOC_GOT_LOAD_PAGEOFF12 = 6
+	MACHO_ARM64_RELOC_POINTER_TO_GOT     = 7
+	MACHO_ARM64_RELOC_ADDEND             = 10
+	MACHO_GENERIC_RELOC_VANILLA          = 0
+	MACHO_FAKE_GOTPCREL                  = 100
+)
+
+pub const (
+	MH_MAGIC    = 0xfeedface
+	MH_MAGIC_64 = 0xfeedfacf
+
+	MH_OBJECT  = 0x1
+	MH_EXECUTE = 0x2
+
+	MH_NOUNDEFS = 0x1
+	MH_DYLDLINK = 0x4
+	MH_PIE      = 0x200000
+)
+
+pub const (
+	s_REGULAR                  = 0x0
+	s_ZEROFILL                 = 0x1
+	s_NON_LAZY_SYMBOL_POINTERS = 0x6
+	s_SYMBOL_STUBS             = 0x8
+	s_MOD_INIT_FUNC_POINTERS   = 0x9
+	s_ATTR_PURE_INSTRUCTIONS   = 0x80000000
+	s_ATTR_DEBUG               = 0x02000000
+	s_ATTR_SOME_INSTRUCTIONS   = 0x00000400
+)
+
+pub const (
+	PLATFORM_MACOS       MachoPlatform = 1
+	PLATFORM_IOS         MachoPlatform = 2
+	PLATFORM_TVOS        MachoPlatform = 3
+	PLATFORM_WATCHOS     MachoPlatform = 4
+	PLATFORM_BRIDGEOS    MachoPlatform = 5
+	PLATFORM_MACCATALYST MachoPlatform = 6
+)
+
+// rebase table opcode
+pub const (
+	REBASE_TYPE_POINTER         = 1
+	REBASE_TYPE_TEXT_ABSOLUTE32 = 2
+	REBASE_TYPE_TEXT_PCREL32    = 3
+
+	REBASE_OPCODE_MASK                               = 0xF0
+	REBASE_IMMEDIATE_MASK                            = 0x0F
+	REBASE_OPCODE_DONE                               = 0x00
+	REBASE_OPCODE_SET_TYPE_IMM                       = 0x10
+	REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB        = 0x20
+	REBASE_OPCODE_ADD_ADDR_ULEB                      = 0x30
+	REBASE_OPCODE_ADD_ADDR_IMM_SCALED                = 0x40
+	REBASE_OPCODE_DO_REBASE_IMM_TIMES                = 0x50
+	REBASE_OPCODE_DO_REBASE_ULEB_TIMES               = 0x60
+	REBASE_OPCODE_DO_REBASE_ADD_ADDR_ULEB            = 0x70
+	REBASE_OPCODE_DO_REBASE_ULEB_TIMES_SKIPPING_ULEB = 0x80
+)
+
+// bind table opcode
+pub const (
+	BIND_TYPE_POINTER         = 1
+	BIND_TYPE_TEXT_ABSOLUTE32 = 2
+	BIND_TYPE_TEXT_PCREL32    = 3
+
+	BIND_SPECIAL_DYLIB_SELF            = 0
+	BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE = -1
+	BIND_SPECIAL_DYLIB_FLAT_LOOKUP     = -2
+	BIND_SPECIAL_DYLIB_WEAK_LOOKUP     = -3
+
+	BIND_SYMBOL_FLAGS_WEAK_IMPORT = 0x1
+
+	BIND_OPCODE_MASK                                         = 0xF0
+	BIND_IMMEDIATE_MASK                                      = 0x0F
+	BIND_OPCODE_DONE                                         = 0x00
+	BIND_OPCODE_SET_DYLIB_ORDINAL_IMM                        = 0x10
+	BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB                       = 0x20
+	BIND_OPCODE_SET_DYLIB_SPECIAL_IMM                        = 0x30
+	BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM                = 0x40
+	BIND_OPCODE_SET_TYPE_IMM                                 = 0x50
+	BIND_OPCODE_SET_ADDEND_SLEB                              = 0x60
+	BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB                  = 0x70
+	BIND_OPCODE_ADD_ADDR_ULEB                                = 0x80
+	BIND_OPCODE_DO_BIND                                      = 0x90
+	BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB                        = 0xA0
+	BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED                  = 0xB0
+	BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB             = 0xC0
+	BIND_OPCODE_THREADED                                     = 0xD0
+	BIND_SUBOPCODE_THREADED_SET_BIND_ORDINAL_TABLE_SIZE_ULEB = 0x00
+	BIND_SUBOPCODE_THREADED_APPLY                            = 0x01
+)
+
+const machoHeaderSize64 = 8 * 4 // size of 64-bit Mach-O header
+
+// Mach-O file writing
+// https://developer.apple.com/mac/library/DOCUMENTATION/DeveloperTools/Conceptual/MachORuntime/Reference/reference.html
+
+var machohdr MachoHdr
+
+var load []MachoLoad
+
+var machoPlatform MachoPlatform
+
+var seg [16]MachoSeg
+
+var nseg int
+
+var ndebug int
+
+var nsect int
+
+pub const (
+	symKindLocal = 0
+	symKindExtdef = 1
+	symKindUndef = 2
+	numSymKind = 3
+)
+
+var nkind [numSymKind]int
+
+var sortsym []loader.Sym
+
+var nsortsym int
+
+// Amount of space left for adding load commands
+// that refer to dynamic libraries. Because these have
+// to go in the Mach-O header, we can't just pick a
+// "big enough" header size. The initial header is
+// one page, the non-dynamic library stuff takes
+// up about 1300 bytes; we overestimate that as 2k.
+var loadBudget = INITIAL_MACHO_HEADR - 2*1024
+
+fn getMachoHdr() *MachoHdr {
+	return &machohdr
+}
+
+// Create a new Mach-O load command. ndata is the number of 32-bit words for
+// the data (not including the load command header).
+fn newMachoLoad(arch *sys.Arch, type_ u32, ndata u32) *MachoLoad {
+	ndata_ := ndata
+	if arch.ptrSize == 8 && (ndata_&1 != 0) {
+		ndata_++
+	}
+
+	load = append(load, MachoLoad())
+	l := &load[len(load)-1]
+	l.type_ = type_
+	l.data = make([]u32, ndata_)
+	return l
+}
+
+fn newMachoSeg(name string, msect int) *MachoSeg {
+	if nseg >= len(seg) {
+		exitf("too many segs")
+	}
+
+	s := &seg[nseg]
+	nseg++
+	s.name = name
+	s.msect = u32(msect)
+	s.sect = make([]MachoSect, msect)
+	return s
+}
+
+fn newMachoSect(seg *MachoSeg, name string, segname string) *MachoSect {
+	if seg.nsect >= seg.msect {
+		exitf("too many sects in segment %s", seg.name)
+	}
+
+	s := &seg.sect[seg.nsect]
+	seg.nsect++
+	s.name = name
+	s.segname = segname
+	nsect++
+	return s
+}
+
+// Generic linking code.
+
+var dylib []string
+
+var linkoff i64
+
+fn machowrite(ctxt *Link, arch *sys.Arch, out *OutBuf, linkmode LinkMode) int {
+	o1 := out.offset()
+
+	loadsize := 4 * 4 * ndebug
+	for i := range load {
+		loadsize += 4 * (len(load[i].data) + 2)
+	}
+	if arch.ptrSize == 8 {
+		loadsize += 18 * 4 * nseg
+		loadsize += 20 * 4 * nsect
+	} else {
+		loadsize += 14 * 4 * nseg
+		loadsize += 17 * 4 * nsect
+	}
+
+	if arch.ptrSize == 8 {
+		out.write32(MH_MAGIC_64)
+	} else {
+		out.write32(MH_MAGIC)
+	}
+	out.write32(machohdr.cpu)
+	out.write32(machohdr.subcpu)
+	if linkmode == linkExternal {
+		out.write32(MH_OBJECT) /* file type - mach object */
+	} else {
+		out.write32(MH_EXECUTE) /* file type - mach executable */
+	}
+	out.write32(u32(len(load)) + u32(nseg) + u32(ndebug))
+	out.write32(u32(loadsize))
+	flags := u32(0)
+	if nkind[symKindUndef] == 0 {
+		flags |= MH_NOUNDEFS
+	}
+	if ctxt.target.isPIE() && linkmode == linkInternal {
+		flags |= MH_PIE | MH_DYLDLINK
+	}
+	out.write32(flags) /* flags */
+	if arch.ptrSize == 8 {
+		out.write32(0) /* reserved */
+	}
+
+	for i := 0; i < nseg; i++ {
+		s := &seg[i]
+		if arch.ptrSize == 8 {
+			out.write32(imacho.lc_SEGMENT_64)
+			out.write32(72 + 80*s.nsect)
+			out.writeStringN(s.name, 16)
+			out.write64(s.vaddr)
+			out.write64(s.vsize)
+			out.write64(s.fileoffset)
+			out.write64(s.filesize)
+			out.write32(s.prot1)
+			out.write32(s.prot2)
+			out.write32(s.nsect)
+			out.write32(s.flag)
+		} else {
+			out.write32(imacho.lc_SEGMENT)
+			out.write32(56 + 68*s.nsect)
+			out.writeStringN(s.name, 16)
+			out.write32(u32(s.vaddr))
+			out.write32(u32(s.vsize))
+			out.write32(u32(s.fileoffset))
+			out.write32(u32(s.filesize))
+			out.write32(s.prot1)
+			out.write32(s.prot2)
+			out.write32(s.nsect)
+			out.write32(s.flag)
+		}
+
+		for j := u32(0); j < s.nsect; j++ {
+			t := &s.sect[j]
+			if arch.ptrSize == 8 {
+				out.writeStringN(t.name, 16)
+				out.writeStringN(t.segname, 16)
+				out.write64(t.addr)
+				out.write64(t.size)
+				out.write32(t.off)
+				out.write32(t.align)
+				out.write32(t.reloc)
+				out.write32(t.nreloc)
+				out.write32(t.flag)
+				out.write32(t.res1) /* reserved */
+				out.write32(t.res2) /* reserved */
+				out.write32(0)      /* reserved */
+			} else {
+				out.writeStringN(t.name, 16)
+				out.writeStringN(t.segname, 16)
+				out.write32(u32(t.addr))
+				out.write32(u32(t.size))
+				out.write32(t.off)
+				out.write32(t.align)
+				out.write32(t.reloc)
+				out.write32(t.nreloc)
+				out.write32(t.flag)
+				out.write32(t.res1) /* reserved */
+				out.write32(t.res2) /* reserved */
+			}
+		}
+	}
+
+	for i := range load {
+		l := &load[i]
+		out.write32(l.type_)
+		out.write32(4 * (u32(len(l.data)) + 2))
+		for j := 0; j < len(l.data); j++ {
+			out.write32(l.data[j])
+		}
+	}
+
+	return int(out.offset() - o1)
+}
+
+type MacVersionFlag [3]byte {
+	pub mut fn string() string {
+		return fmt.sprintf("%d.%d.%d", self[0], self[1], self[2])
+	}
+
+	pub mut fn set(s string) error {
+		var parsed MacVersionFlag
+		nums := strings.split(s, ".")
+	Error:
+		switch {
+		default:
+			if len(nums) > 3 {
+				break Error
+			}
+			for i, num := range nums {
+				n, err := strconvAtoi(num)
+				if err != nil || n < 0 || n > 0xFF {
+					break Error
+				}
+				parsed[i] = byte(n)
+			}
+			// success, now modify f
+			*self = parsed
+			return nil
+		}
+
+		return fmt.errorf("invalid version %q", s)
+	}
+
+	mut fn version() u32 {
+		return u32(self[0])<<16 | u32(self[1])<<8 | u32(self[2])
+	}
+}
+
+var (
+	// On advice from Apple engineers, we keep macOS set to the
+	// oldest supported macOS version but keep macSDK to the newest
+	// tested OS/SDK version. If these defaults are not good enough,
+	// the -macos and -macsdk linker flags can override them.
+	// For past problems involving these values, see
+	//	go.dev/issue/30488
+	//	go.dev/issue/56784
+	//	go.dev/issue/77917
+	macOS  = MacVersionFlag([13, 0, 0])
+	macSDK = MacVersionFlag([26, 2, 0])
+)
+
+fn machoadddynlib(lib string, linkmode LinkMode) {
+	if seenlib[lib] || linkmode == linkExternal {
+		return
+	}
+	seenlib[lib] = true
+
+	// Will need to store the library name rounded up
+	// and 24 bytes of header metadata. If not enough
+	// space, grab another page of initial space at the
+	// beginning of the output file.
+	loadBudget -= (len(lib)+7)/8*8 + 24
+
+	if loadBudget < 0 {
+		HEADR += 4096
+		*flagTextAddr = *FlagTextAddr + (4096)
+		loadBudget += 4096
+	}
+
+	dylib = append(dylib, lib)
+}
+
+fn machoshbits(ctxt *Link, mseg *MachoSeg, sect *sym.Section, segname string) {
+	buf := "__" + strings.replaceAll(sect.name[1:], ".", "_")
+
+	msect := newMachoSect(mseg, buf, segname)
+
+	if sect.rellen > 0 {
+		msect.reloc = u32(sect.reloff)
+		msect.nreloc = u32(sect.rellen / 8)
+	}
+
+	for 1<<msect.align < sect.align {
+		msect.align++
+	}
+	msect.addr = sect.vaddr
+	msect.size = sect.length
+
+	if sect.vaddr < sect.seg.vaddr+sect.seg.filelen {
+		// data in file
+		if sect.length > sect.seg.vaddr+sect.seg.filelen-sect.vaddr {
+			errorf("macho cannot represent section %s crossing data and bss", sect.name)
+		}
+		msect.off = u32(sect.seg.fileoff + sect.vaddr - sect.seg.vaddr)
+	} else {
+		msect.off = 0
+		msect.flag |= s_ZEROFILL
+	}
+
+	if sect.rwx&1 != 0 {
+		msect.flag |= s_ATTR_SOME_INSTRUCTIONS
+	}
+
+	if sect.name == ".text" {
+		msect.flag |= s_ATTR_PURE_INSTRUCTIONS
+	}
+
+	if sect.name == ".plt" {
+		msect.name = "__symbol_stub1"
+		msect.flag = s_ATTR_PURE_INSTRUCTIONS | s_ATTR_SOME_INSTRUCTIONS | s_SYMBOL_STUBS
+		msect.res1 = 0 //nkind[SymKindLocal];
+		msect.res2 = 6
+	}
+
+	if sect.name == ".got" {
+		msect.name = "__got"
+		msect.flag = s_NON_LAZY_SYMBOL_POINTERS
+		msect.res1 = u32(ctxt.loader.symSize(ctxt.archSyms.linkEditPLT) / 4) /* offset into indirect symbol table */
+	}
+
+	if sect.name == ".init_array" {
+		msect.name = "__mod_init_func"
+		msect.flag = s_MOD_INIT_FUNC_POINTERS
+	}
+
+	// Some platforms such as watchOS and tvOS require binaries with
+	// bitcode enabled. The Go toolchain can't output bitcode, so use
+	// a marker section in the __LLVM segment, "__asm", to tell the Apple
+	// toolchain that the Go text came from assembler and thus has no
+	// bitcode. This is not true, but Kotlin/Native, Rust and Flutter
+	// are also using this trick.
+	if sect.name == ".llvmasm" {
+		msect.name = "__asm"
+		msect.segname = "__LLVM"
+	}
+
+	if segname == "__DWARF" {
+		msect.flag |= s_ATTR_DEBUG
+	}
+}
+
+fn asmbMacho(ctxt *Link) {
+	machlink := doMachoLink(ctxt)
+	if ctxt.target.isExternal() {
+		symo := i64(segdwarf.fileoff + u64(rnd(i64(segdwarf.filelen), *flagRound)) + u64(machlink))
+		ctxt.out.seekSet(symo)
+		machoEmitReloc(ctxt)
+	}
+	ctxt.out.seekSet(0)
+
+	ldr := ctxt.loader
+
+	/* apple MACH */
+	va := *flagTextAddr - i64(HEADR)
+
+	mh := getMachoHdr()
+	switch ctxt.target.arch.family {
+	default:
+		exitf("unknown macho architecture: %v", ctxt.target.arch.family)
+
+	case sys.amd64:
+		mh.cpu = MACHO_CPU_AMD64
+		mh.subcpu = MACHO_SUBCPU_X86
+
+	case sys.arm64:
+		mh.cpu = MACHO_CPU_ARM64
+		mh.subcpu = MACHO_SUBCPU_ARM64_ALL
+	}
+
+	var ms *MachoSeg
+	if ctxt.target.linkMode == linkExternal {
+		/* segment for entire file */
+		ms = newMachoSeg("", 40)
+
+		ms.fileoffset = segtext.fileoff
+		ms.filesize = segdwarf.fileoff + segdwarf.filelen - segtext.fileoff
+		ms.vsize = segdwarf.vaddr + segdwarf.length - segtext.vaddr
+	}
+
+	/* segment for zero page */
+	if ctxt.target.linkMode != linkExternal {
+		ms = newMachoSeg("__PAGEZERO", 0)
+		ms.vsize = u64(va)
+	}
+
+	/* text */
+	v := rnd(i64(u64(HEADR)+segtext.length), *flagRound)
+
+	var mstext *MachoSeg
+	if ctxt.target.linkMode != linkExternal {
+		ms = newMachoSeg("__TEXT", 20)
+		ms.vaddr = u64(va)
+		ms.vsize = u64(v)
+		ms.fileoffset = 0
+		ms.filesize = u64(v)
+		ms.prot1 = 7
+		ms.prot2 = 5
+		mstext = ms
+	}
+
+	for _, sect := range segtext.sections {
+		machoshbits(ctxt, ms, sect, "__TEXT")
+	}
+
+	/* rodata */
+	if ctxt.target.linkMode != linkExternal && segrelrodata.length > 0 {
+		ms = newMachoSeg("__DATA_CONST", 20)
+		ms.vaddr = segrelrodata.vaddr
+		ms.vsize = segrelrodata.length
+		ms.fileoffset = segrelrodata.fileoff
+		ms.filesize = segrelrodata.filelen
+		ms.prot1 = 3
+		ms.prot2 = 3
+		ms.flag = 0x10 // SG_READ_ONLY
+	}
+
+	for _, sect := range segrelrodata.sections {
+		machoshbits(ctxt, ms, sect, "__DATA_CONST")
+	}
+
+	/* data */
+	if ctxt.target.linkMode != linkExternal {
+		ms = newMachoSeg("__DATA", 20)
+		ms.vaddr = segdata.vaddr
+		ms.vsize = segdata.length
+		ms.fileoffset = segdata.fileoff
+		ms.filesize = segdata.filelen
+		ms.prot1 = 3
+		ms.prot2 = 3
+	}
+
+	for _, sect := range segdata.sections {
+		machoshbits(ctxt, ms, sect, "__DATA")
+	}
+
+	/* dwarf */
+	if !*flagW {
+		if ctxt.target.linkMode != linkExternal {
+			ms = newMachoSeg("__DWARF", 20)
+			ms.vaddr = segdwarf.vaddr
+			ms.vsize = 0
+			ms.fileoffset = segdwarf.fileoff
+			ms.filesize = segdwarf.filelen
+		}
+		for _, sect := range segdwarf.sections {
+			machoshbits(ctxt, ms, sect, "__DWARF")
+		}
+	}
+
+	if ctxt.target.linkMode != linkExternal {
+		switch ctxt.target.arch.family {
+		default:
+			exitf("unknown macho architecture: %v", ctxt.target.arch.family)
+
+		case sys.amd64:
+			ml := newMachoLoad(ctxt.target.arch, imacho.lc_UNIXTHREAD, 42+2)
+			ml.data[0] = 4                           /* thread type */
+			ml.data[1] = 42                          /* word count */
+			ml.data[2+32] = u32(entryvalue(ctxt)) /* start pc */
+			ml.data[2+32+1] = u32(entryvalue(ctxt) >> 32)
+
+		case sys.arm64:
+			ml := newMachoLoad(ctxt.target.arch, imacho.lc_MAIN, 4)
+			ml.data[0] = u32(u64(entryvalue(ctxt)) - (segtext.vaddr - u64(HEADR)))
+			ml.data[1] = u32((u64(entryvalue(ctxt)) - (segtext.vaddr - u64(HEADR))) >> 32)
+		}
+	}
+
+	var codesigOff i64
+	if !*flagD {
+		// must match doMachoLink below
+		s1 := ldr.symSize(ldr.lookup(".machorebase", 0))
+		s2 := ldr.symSize(ldr.lookup(".machobind", 0))
+		s3 := ldr.symSize(ldr.lookup(".machosymtab", 0))
+		s4 := ldr.symSize(ctxt.archSyms.linkEditPLT)
+		s5 := ldr.symSize(ctxt.archSyms.linkEditGOT)
+		s6 := ldr.symSize(ldr.lookup(".machosymstr", 0))
+		s7 := ldr.symSize(ldr.lookup(".machocodesig", 0))
+
+		if ctxt.target.linkMode != linkExternal {
+			ms := newMachoSeg("__LINKEDIT", 0)
+			ms.vaddr = u64(rnd(i64(segdata.vaddr+segdata.length), *flagRound))
+			ms.vsize = u64(s1 + s2 + s3 + s4 + s5 + s6 + s7)
+			ms.fileoffset = u64(linkoff)
+			ms.filesize = ms.vsize
+			ms.prot1 = 1
+			ms.prot2 = 1
+
+			codesigOff = linkoff + s1 + s2 + s3 + s4 + s5 + s6
+		}
+
+		if ctxt.target.linkMode != linkExternal && ctxt.target.isPIE() {
+			ml := newMachoLoad(ctxt.target.arch, imacho.lc_DYLD_INFO_ONLY, 10)
+			ml.data[0] = u32(linkoff)      // rebase off
+			ml.data[1] = u32(s1)           // rebase size
+			ml.data[2] = u32(linkoff + s1) // bind off
+			ml.data[3] = u32(s2)           // bind size
+			ml.data[4] = 0                    // weak bind off
+			ml.data[5] = 0                    // weak bind size
+			ml.data[6] = 0                    // lazy bind off
+			ml.data[7] = 0                    // lazy bind size
+			ml.data[8] = 0                    // export
+			ml.data[9] = 0                    // export size
+		}
+
+		ml := newMachoLoad(ctxt.target.arch, imacho.lc_SYMTAB, 4)
+		ml.data[0] = u32(linkoff + s1 + s2)                /* symoff */
+		ml.data[1] = u32(nsortsym)                         /* nsyms */
+		ml.data[2] = u32(linkoff + s1 + s2 + s3 + s4 + s5) /* stroff */
+		ml.data[3] = u32(s6)                               /* strsize */
+
+		if ctxt.target.linkMode != linkExternal {
+			machodysymtab(ctxt, linkoff+s1+s2)
+
+			ml := newMachoLoad(ctxt.target.arch, imacho.lc_LOAD_DYLINKER, 6)
+			ml.data[0] = 12 /* offset to string */
+			stringtouint32(ml.data[1:], "/usr/lib/dyld")
+
+			for _, lib := range dylib {
+				ml = newMachoLoad(ctxt.target.arch, imacho.lc_LOAD_DYLIB, 4+(u32(len(lib))+1+7)/8*2)
+				ml.data[0] = 24 /* offset of string from beginning of load */
+				ml.data[1] = 0  /* time stamp */
+				ml.data[2] = 0  /* version */
+				ml.data[3] = 0  /* compatibility version */
+				stringtouint32(ml.data[4:], lib)
+			}
+		}
+
+		if ctxt.target.isInternal() && *flagHostBuildid != "none" {
+			ml := newMachoLoad(ctxt.target.arch, imacho.lc_UUID, 4)
+			var uuid [16]byte
+			if len(buildinfo) >= 16 {
+				copy(uuid[:], buildinfo)
+			} else {
+				// Note: When setting macSDK to 26.2, dyld refuses to run any
+				// binary without an LC_UUID, which makes bootstrap fail.
+				// To work around that situation, if buildinfo is missing we
+				// construct a hash of the binary written so far and use that.
+				// Using -B none will bypass this if desired,
+				// but the resulting binary may not be runnable.
+				copy(uuid[:], uuidFromHash(hash.sum32(ctxt.out.data())))
+			}
+			ml.data[0] = ctxt.target.arch.byteOrder.uint32(uuid[0:])
+			ml.data[1] = ctxt.target.arch.byteOrder.uint32(uuid[4:])
+			ml.data[2] = ctxt.target.arch.byteOrder.uint32(uuid[8:])
+			ml.data[3] = ctxt.target.arch.byteOrder.uint32(uuid[12:])
+		}
+
+		if ctxt.target.isInternal() && ctxt.needCodeSign() {
+			ml := newMachoLoad(ctxt.target.arch, imacho.lc_CODE_SIGNATURE, 2)
+			ml.data[0] = u32(codesigOff)
+			ml.data[1] = u32(s7)
+		}
+	}
+
+	a := machowrite(ctxt, ctxt.target.arch, ctxt.out, ctxt.target.linkMode)
+	if i32(a) > HEADR {
+		exitf("HEADR too small: %d > %d", a, HEADR)
+	}
+
+	// Now we have written everything. Compute the code signature (which
+	// is a hash of the file content, so it must be done at last.)
+	if ctxt.target.isInternal() && ctxt.needCodeSign() {
+		cs := ldr.lookup(".machocodesig", 0)
+		data := ctxt.out.data()
+		if i64(len(data)) != codesigOff {
+			panic("wrong size")
+		}
+		codesign.sign(ldr.data(cs), bytes.newBuffer(data), "a.out", codesigOff, i64(mstext.fileoffset), i64(mstext.filesize), ctxt.target.isExe() || ctxt.target.isPIE())
+		ctxt.out.seekSet(codesigOff)
+		ctxt.out.write(ldr.data(cs))
+	}
+}
+
+fn symkind(ldr *loader.Loader, s loader.Sym) int {
+	if t := ldr.symType(s); t == sym.sdynimport || t == sym.shostobj || t == sym.sundefext {
+		return symKindUndef
+	}
+	if ldr.attrCgoExport(s) {
+		return symKindExtdef
+	}
+	return symKindLocal
+}
+
+fn collectmachosyms(ctxt *Link) {
+	ldr := ctxt.loader
+
+	addsym := fn(s loader.Sym) {
+		sortsym = append(sortsym, s)
+		nkind[symkind(ldr, s)]++
+	}
+
+	// On Mach-O, even with -s, we still need to keep dynamically exported and
+	// referenced symbols. We can strip defined local text and data symbols.
+	// So *FlagS is applied based on symbol type.
+
+	// Add special runtime.text and runtime.etext symbols (which are local).
+	// We've already included this symbol in Textp on darwin if ctxt.DynlinkingGo().
+	// See data.go:/textaddress
+	// NOTE: runtime.text.N symbols (if we split text sections) are not added, though,
+	// so we handle them here.
+	if !*flagS {
+		if !ctxt.dynlinkingGo() {
+			s := ldr.lookup("runtime.text", 0)
+			if ldr.symType(s).isText() {
+				addsym(s)
+			}
+		}
+		for n := range segtext.sections[1:] {
+			s := ldr.lookup(fmt.sprintf("runtime.text.%d", n+1), 0)
+			if s != 0 {
+				addsym(s)
+			} else {
+				break
+			}
+		}
+		if !ctxt.dynlinkingGo() {
+			s := ldr.lookup("runtime.etext", 0)
+			if ldr.symType(s).isText() {
+				addsym(s)
+			}
+		}
+	}
+
+	// Add text symbols.
+	for _, s := range ctxt.textp {
+		if *flagS && !ldr.attrCgoExportDynamic(s) {
+			continue
+		}
+		addsym(s)
+	}
+
+	shouldBeInSymbolTable := fn(s loader.Sym) bool {
+		if ldr.attrNotInSymbolTable(s) {
+			return false
+		}
+		name := ldr.symName(s) // TODO: try not to read the name
+		if name == "" || name[0] == '.' {
+			return false
+		}
+		return true
+	}
+
+	// Add data symbols and external references.
+	for s := loader.Sym(1); s < loader.Sym(ldr.nSym()); s++ {
+		if !ldr.attrReachable(s) {
+			continue
+		}
+		t := ldr.symType(s)
+		if t >= sym.selfrxsect && t < sym.sFirstUnallocated { // data sections handled in dodata
+			if t == sym.stlsbss {
+				// TLSBSS is not used on darwin. See data.go:allocateDataSections
+				continue
+			}
+			if !shouldBeInSymbolTable(s) {
+				continue
+			}
+			if *flagS && !ldr.attrCgoExportDynamic(s) {
+				continue
+			}
+			addsym(s)
+			continue
+		}
+
+		switch t {
+		case sym.sdynimport, sym.shostobj, sym.sundefext:
+			// Keep dynamic symbol references even if *FlagS.
+			addsym(s)
+		}
+
+		// Some 64-bit functions have a "$INODE64" or "$INODE64$UNIX2003" suffix.
+		if t == sym.sdynimport && ldr.symDynimplib(s) == "/usr/lib/libSystem.B.dylib" {
+			// But only on macOS.
+			if machoPlatform == PLATFORM_MACOS || machoPlatform == PLATFORM_MACCATALYST {
+				switch n := ldr.symExtname(s); n {
+				case "fdopendir":
+					switch buildcfg.goarch {
+					case "amd64":
+						ldr.setSymExtname(s, n+"$INODE64")
+					}
+				case "readdir_r", "getfsstat":
+					switch buildcfg.goarch {
+					case "amd64":
+						ldr.setSymExtname(s, n+"$INODE64")
+					}
+				}
+			}
+		}
+	}
+
+	nsortsym = len(sortsym)
+}
+
+fn machosymorder(ctxt *Link) {
+	ldr := ctxt.loader
+
+	// On Mac OS X Mountain Lion, we must sort exported symbols
+	// So we sort them here and pre-allocate dynid for them
+	// See https://golang.org/issue/4029
+	for _, s := range ctxt.dynexp {
+		if !ldr.attrReachable(s) {
+			panic("dynexp symbol is not reachable")
+		}
+	}
+	collectmachosyms(ctxt)
+	sort.slice(sortsym[:nsortsym], fn(i, j int) bool {
+		s1 := sortsym[i]
+		s2 := sortsym[j]
+		k1 := symkind(ldr, s1)
+		k2 := symkind(ldr, s2)
+		if k1 != k2 {
+			return k1 < k2
+		}
+		return ldr.symExtname(s1) < ldr.symExtname(s2) // Note: unnamed symbols are not added in collectmachosyms
+	})
+	for i, s := range sortsym {
+		ldr.setSymDynid(s, i32(i))
+	}
+}
+
+// AddMachoSym adds s to Mach-O symbol table, used in GenSymLate.
+// Currently only used on ARM64 when external linking.
+pub fn addMachoSym(ldr *loader.Loader, s loader.Sym) {
+	ldr.setSymDynid(s, i32(nsortsym))
+	sortsym = append(sortsym, s)
+	nsortsym++
+	nkind[symkind(ldr, s)]++
+}
+
+// machoShouldExport reports whether a symbol needs to be exported.
+//
+// When dynamically linking, all non-local variables and plugin-exported
+// symbols need to be exported.
+fn machoShouldExport(ctxt *Link, ldr *loader.Loader, s loader.Sym) bool {
+	if !ctxt.dynlinkingGo() || ldr.attrLocal(s) || (ldr.isContentHashed(s) && ldr.symType(s).isText()) {
+		return false
+	}
+	if ctxt.target.buildMode == buildModePlugin && strings.hasPrefix(ldr.symExtname(s), objabi.pathToPrefix(*flagPluginPath)) {
+		return true
+	}
+	name := ldr.symName(s)
+	if strings.hasPrefix(name, "go:itab.") {
+		return true
+	}
+	if strings.hasPrefix(name, "type:") && !strings.hasPrefix(name, "type:.") {
+		// reduce runtime typemap pressure, but do not
+		// export alg functions (type:.*), as these
+		// appear in pclntable.
+		return true
+	}
+	if strings.hasPrefix(name, "go:link.pkghash") {
+		return true
+	}
+	return ldr.symType(s) >= sym.sFirstWritable // only writable sections
+}
+
+fn machosymtab(ctxt *Link) {
+	ldr := ctxt.loader
+	symtab := ldr.createSymForUpdate(".machosymtab", 0)
+	symstr := ldr.createSymForUpdate(".machosymstr", 0)
+
+	for _, s := range sortsym[:nsortsym] {
+		symtab.addUint32(ctxt.target.arch, u32(symstr.size()))
+
+		export := machoShouldExport(ctxt, ldr, s)
+
+		// Prefix symbol names with "_" to match the system toolchain.
+		// (We used to only prefix C symbols, which is all required for the build.
+		// But some tools don't recognize Go symbols as symbols, so we prefix them
+		// as well.)
+		symstr.addUint8('_')
+
+		// replace "·" as ".", because DTrace cannot handle it.
+		name := strings.replaceAll(ldr.symExtname(s), "·", ".")
+
+		name = mangleABIName(ctxt, ldr, s, name)
+		symstr.addstring(name)
+
+		if t := ldr.symType(s); t == sym.sdynimport || t == sym.shostobj || t == sym.sundefext {
+			symtab.addUint8(0x01)                             // type N_EXT, external symbol
+			symtab.addUint8(0)                                // no section
+			symtab.addUint16(ctxt.target.arch, 0)                    // desc
+			symtab.addUintXX(ctxt.target.arch, 0, ctxt.target.arch.ptrSize) // no value
+		} else {
+			if export || ldr.attrCgoExportDynamic(s) {
+				symtab.addUint8(0x0f) // N_SECT | N_EXT
+			} else if ldr.attrCgoExportStatic(s) {
+				// Only export statically, not dynamically. (N_PEXT is like hidden visibility)
+				symtab.addUint8(0x1f) // N_SECT | N_EXT | N_PEXT
+			} else {
+				symtab.addUint8(0x0e) // N_SECT
+			}
+			o := s
+			if outer := ldr.outerSym(o); outer != 0 {
+				o = outer
+			}
+			if ldr.symSect(o) == nil {
+				ldr.errorf(s, "missing section for symbol")
+				symtab.addUint8(0)
+			} else {
+				symtab.addUint8(u8(ldr.symSect(o).extnum))
+			}
+			symtab.addUint16(ctxt.target.arch, 0) // desc
+			symtab.addUintXX(ctxt.target.arch, u64(ldr.symAddr(s)), ctxt.target.arch.ptrSize)
+		}
+	}
+}
+
+fn machodysymtab(ctxt *Link, base i64) {
+	ml := newMachoLoad(ctxt.target.arch, imacho.lc_DYSYMTAB, 18)
+
+	n := 0
+	ml.data[0] = u32(n)                   /* ilocalsym */
+	ml.data[1] = u32(nkind[symKindLocal]) /* nlocalsym */
+	n += nkind[symKindLocal]
+
+	ml.data[2] = u32(n)                    /* iextdefsym */
+	ml.data[3] = u32(nkind[symKindExtdef]) /* nextdefsym */
+	n += nkind[symKindExtdef]
+
+	ml.data[4] = u32(n)                   /* iundefsym */
+	ml.data[5] = u32(nkind[symKindUndef]) /* nundefsym */
+
+	ml.data[6] = 0  /* tocoffset */
+	ml.data[7] = 0  /* ntoc */
+	ml.data[8] = 0  /* modtaboff */
+	ml.data[9] = 0  /* nmodtab */
+	ml.data[10] = 0 /* extrefsymoff */
+	ml.data[11] = 0 /* nextrefsyms */
+
+	ldr := ctxt.loader
+
+	// must match domacholink below
+	s1 := ldr.symSize(ldr.lookup(".machosymtab", 0))
+	s2 := ldr.symSize(ctxt.archSyms.linkEditPLT)
+	s3 := ldr.symSize(ctxt.archSyms.linkEditGOT)
+	ml.data[12] = u32(base + s1)     /* indirectsymoff */
+	ml.data[13] = u32((s2 + s3) / 4) /* nindirectsyms */
+
+	ml.data[14] = 0 /* extreloff */
+	ml.data[15] = 0 /* nextrel */
+	ml.data[16] = 0 /* locreloff */
+	ml.data[17] = 0 /* nlocrel */
+}
+
+fn doMachoLink(ctxt *Link) i64 {
+	machosymtab(ctxt)
+	machoDyldInfo(ctxt)
+
+	ldr := ctxt.loader
+
+	// write data that will be linkedit section
+	s1 := ldr.lookup(".machorebase", 0)
+	s2 := ldr.lookup(".machobind", 0)
+	s3 := ldr.lookup(".machosymtab", 0)
+	s4 := ctxt.archSyms.linkEditPLT
+	s5 := ctxt.archSyms.linkEditGOT
+	s6 := ldr.lookup(".machosymstr", 0)
+
+	size := ldr.symSize(s1) + ldr.symSize(s2) + ldr.symSize(s3) + ldr.symSize(s4) + ldr.symSize(s5) + ldr.symSize(s6)
+
+	// Force the linkedit section to end on a 16-byte
+	// boundary. This allows pure (non-cgo) Go binaries
+	// to be code signed correctly.
+	//
+	// Apple's codesign_allocate (a helper utility for
+	// the codesign utility) can do this fine itself if
+	// it is run on a dynamic Mach-O binary. However,
+	// when it is run on a pure (non-cgo) Go binary, where
+	// the linkedit section is mostly empty, it fails to
+	// account for the extra padding that it itself adds
+	// when adding the LC_CODE_SIGNATURE load command
+	// (which must be aligned on a 16-byte boundary).
+	//
+	// By forcing the linkedit section to end on a 16-byte
+	// boundary, codesign_allocate will not need to apply
+	// any alignment padding itself, working around the
+	// issue.
+	if size%16 != 0 {
+		n := 16 - size%16
+		s6b := ldr.makeSymbolUpdater(s6)
+		s6b.extSymPayload.grow(s6b.size() + n)
+		s6b.setSize(s6b.size() + n)
+		size += n
+	}
+
+	if size > 0 {
+		linkoff = rnd(i64(u64(HEADR)+segtext.length), *flagRound) + rnd(i64(segrelrodata.filelen), *flagRound) + rnd(i64(segdata.filelen), *flagRound) + rnd(i64(segdwarf.filelen), *flagRound)
+		ctxt.out.seekSet(linkoff)
+
+		ctxt.out.write(ldr.data(s1))
+		ctxt.out.write(ldr.data(s2))
+		ctxt.out.write(ldr.data(s3))
+		ctxt.out.write(ldr.data(s4))
+		ctxt.out.write(ldr.data(s5))
+		ctxt.out.write(ldr.data(s6))
+
+		// Add code signature if necessary. This must be the last.
+		s7 := machoCodeSigSym(ctxt, linkoff+size)
+		size += ldr.symSize(s7)
+	}
+
+	return rnd(size, *flagRound)
+}
+
+fn machorelocsect(ctxt *Link, out *OutBuf, sect *sym.Section, syms []loader.Sym) {
+	syms_ := syms
+	// If main section has no bits, nothing to relocate.
+	if sect.vaddr >= sect.seg.vaddr+sect.seg.filelen {
+		return
+	}
+	ldr := ctxt.loader
+
+	for i, s := range syms_ {
+		if !ldr.attrReachable(s) {
+			continue
+		}
+		if u64(ldr.symValue(s)) >= sect.vaddr {
+			syms_ = syms_[i:]
+			break
+		}
+	}
+
+	eaddr := sect.vaddr + sect.length
+	for _, s := range syms_ {
+		if !ldr.attrReachable(s) {
+			continue
+		}
+		if ldr.symValue(s) >= i64(eaddr) {
+			break
+		}
+
+		// Compute external relocations on the go, and pass to Machoreloc1
+		// to stream out.
+		relocs := ldr.relocs(s)
+		for ri := 0; ri < relocs.count(); ri++ {
+			r := relocs.at(ri)
+			rr, ok := extreloc(ctxt, ldr, s, r)
+			if !ok {
+				continue
+			}
+			if rr.xsym == 0 {
+				ldr.errorf(s, "missing xsym in relocation")
+				continue
+			}
+			if !ldr.attrReachable(rr.xsym) {
+				ldr.errorf(s, "unreachable reloc %d (%s) target %v", r.Type(), sym.relocName(ctxt.target.arch, r.Type()), ldr.symName(rr.xsym))
+			}
+			if !thearch.machoreloc1(ctxt.target.arch, out, ldr, s, rr, i64(u64(ldr.symValue(s)+i64(r.reloc.off()))-sect.vaddr)) {
+				ldr.errorf(s, "unsupported obj reloc %d (%s)/%d to %s", r.Type(), sym.relocName(ctxt.target.arch, r.Type()), r.reloc.siz(), ldr.symName(r.sym()))
+			}
+		}
+	}
+
+	// sanity check
+	if u64(out.offset()) != sect.reloff+sect.rellen {
+		panic("machorelocsect: size mismatch")
+	}
+}
+
+fn machoEmitReloc(ctxt *Link) {
+	for ctxt.out.offset()&7 != 0 {
+		ctxt.out.write8(0)
+	}
+
+	sizeExtRelocs(ctxt, thearch.machorelocSize)
+	relocSect, wg := relocSectFn(ctxt, machorelocsect)
+
+	relocSect(ctxt, segtext.sections[0], ctxt.textp)
+	for _, sect := range segtext.sections[1:] {
+		if sect.name == ".text" {
+			relocSect(ctxt, sect, ctxt.textp)
+		} else {
+			relocSect(ctxt, sect, ctxt.datap)
+		}
+	}
+	for _, sect := range segrelrodata.sections {
+		relocSect(ctxt, sect, ctxt.datap)
+	}
+	for _, sect := range segdata.sections {
+		relocSect(ctxt, sect, ctxt.datap)
+	}
+	for i := 0; i < len(segdwarf.sections); i++ {
+		sect := segdwarf.sections[i]
+		si := dwarfp[i]
+		if si.secSym() != sect.sym ||
+			ctxt.loader.symSect(si.secSym()) != sect {
+			panic("inconsistency between dwarfp and Segdwarf")
+		}
+		relocSect(ctxt, sect, si.syms)
+	}
+	wg.wait()
+}
+
+// hostobjMachoPlatform returns the first platform load command found
+// in the host object, if any.
+fn hostobjMachoPlatform(h *Hostobj) (*MachoPlatformLoad, error) {
+	f, err := os.open(h.file).get()
+	if err != nil {
+		return nil, fmt.errorf("%s: failed to open host object: %v\n", h.file, err)
+	}
+	defer f.close()
+	sr := io.newSectionReader(f, h.off, h.length)
+	m, err := macho.newFile(sr)
+	if err != nil {
+		// Not a valid Mach-O file.
+		return nil, nil
+	}
+	return peekMachoPlatform(m)
+}
+
+// peekMachoPlatform returns the first LC_VERSION_MIN_* or LC_BUILD_VERSION
+// load command found in the Mach-O file, if any.
+fn peekMachoPlatform(m *macho.File) (*MachoPlatformLoad, error) {
+	for _, cmd := range m.loads {
+		raw := cmd.raw()
+		ml := MachoLoad(
+			type_: m.byteOrder.uint32(raw),
+		)
+		// Skip the type and command length.
+		data := raw[8:]
+		var p MachoPlatform
+		switch ml.type_ {
+		case imacho.lc_VERSION_MIN_IPHONEOS:
+			p = PLATFORM_IOS
+		case imacho.lc_VERSION_MIN_MACOSX:
+			p = PLATFORM_MACOS
+		case imacho.lc_VERSION_MIN_WATCHOS:
+			p = PLATFORM_WATCHOS
+		case imacho.lc_VERSION_MIN_TVOS:
+			p = PLATFORM_TVOS
+		case imacho.lc_BUILD_VERSION:
+			p = MachoPlatform(m.byteOrder.uint32(data))
+		default:
+			continue
+		}
+		ml.data = make([]u32, len(data)/4)
+		r := bytes.newReader(data)
+		if err := binary.read(r, m.byteOrder, &ml.data); err != nil {
+			return nil, err
+		}
+		return &MachoPlatformLoad(
+			platform: p,
+			cmd:      ml,
+		), nil
+	}
+	return nil, nil
+}
+
+// A rebase entry tells the dynamic linker the data at sym+off needs to be
+// relocated when the in-memory image moves. (This is somewhat like, say,
+// ELF R_X86_64_RELATIVE).
+// For now, the only kind of entry we support is that the data is an absolute
+// address. That seems all we need.
+// In the binary it uses a compact stateful bytecode encoding. So we record
+// entries as we go and build the table at the end.
+struct MachoRebaseRecord {
+	sym loader.Sym
+	off i64
+}
+
+var machorebase []MachoRebaseRecord
+
+pub fn machoAddRebase(s loader.Sym, off i64) {
+	machorebase = append(machorebase, MachoRebaseRecord(s, off))
+}
+
+// A bind entry tells the dynamic linker the data at sym+off should be bound
+// to the address of the target symbol, which is a dynamic import.
+// sym is the symbol containing the pointer (e.g. the GOT or a data symbol),
+// off is the offset within that symbol, and targ is the dynamic import target.
+// For now, the only kind of entry we support is that the data is an absolute
+// address. That seems all we need.
+// In the binary it uses a compact stateful bytecode encoding. So we record
+// entries as we go and build the table at the end.
+struct MachoBindRecord {
+	sym  loader.Sym
+	off  i64
+	targ loader.Sym
+}
+
+var machobind []MachoBindRecord
+
+pub fn machoAddBind(sym loader.Sym, off i64, targ loader.Sym) {
+	machobind = append(machobind, MachoBindRecord(sym, off, targ))
+}
+
+// Generate data for the dynamic linker, used in LC_DYLD_INFO_ONLY load command.
+// See mach-o/loader.h, struct dyld_info_command, for the encoding.
+// e.g. https://opensource.apple.com/source/xnu/xnu-6153.81.5/EXTERNAL_HEADERS/mach-o/loader.h
+fn machoDyldInfo(ctxt *Link) {
+	ldr := ctxt.loader
+	rebase := ldr.createSymForUpdate(".machorebase", 0)
+	bind := ldr.createSymForUpdate(".machobind", 0)
+
+	if !(ctxt.target.isPIE() && ctxt.target.isInternal()) {
+		return
+	}
+
+	segId := fn(seg *sym.Segment) u8 {
+		switch seg {
+		case &segtext:
+			return 1
+		case &segrelrodata:
+			return 2
+		case &segdata:
+			if segrelrodata.length > 0 {
+				return 3
+			}
+			return 2
+		}
+		panic("unknown segment")
+	}
+
+	dylibId := fn(s loader.Sym) int {
+		slib := ldr.symDynimplib(s)
+		for i, lib := range dylib {
+			if lib == slib {
+				return i + 1
+			}
+		}
+		return BIND_SPECIAL_DYLIB_FLAT_LOOKUP // don't know where it is from
+	}
+
+	// Rebase table.
+	// TODO: use more compact encoding. The encoding is stateful, and
+	// we can use delta encoding.
+	rebase.addUint8(REBASE_OPCODE_SET_TYPE_IMM | REBASE_TYPE_POINTER)
+	for _, r := range machorebase {
+		seg := ldr.symSect(r.sym).seg
+		off := u64(ldr.symValue(r.sym)+r.off) - seg.vaddr
+		rebase.addUint8(REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB | segId(seg))
+		rebase.addUleb(off)
+
+		rebase.addUint8(REBASE_OPCODE_DO_REBASE_IMM_TIMES | 1)
+	}
+	rebase.addUint8(REBASE_OPCODE_DONE)
+	sz := rnd(rebase.size(), 8)
+	rebase.extSymPayload.grow(sz)
+	rebase.setSize(sz)
+
+	// Bind table.
+	// TODO: compact encoding, as above.
+	// TODO: lazy binding?
+	bind.addUint8(BIND_OPCODE_SET_TYPE_IMM | BIND_TYPE_POINTER)
+	for _, r := range machobind {
+		seg := ldr.symSect(r.sym).seg
+		off := u64(ldr.symValue(r.sym)+r.off) - seg.vaddr
+		bind.addUint8(BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB | segId(seg))
+		bind.addUleb(off)
+
+		d := dylibId(r.targ)
+		if d > 0 && d < 128 {
+			bind.addUint8(BIND_OPCODE_SET_DYLIB_ORDINAL_IMM | u8(d)&0xf)
+		} else if d >= 128 {
+			bind.addUint8(BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB)
+			bind.addUleb(u64(d))
+		} else { // d <= 0
+			bind.addUint8(BIND_OPCODE_SET_DYLIB_SPECIAL_IMM | u8(d)&0xf)
+		}
+
+		flags := u8(0)
+		if ldr.symWeakBinding(r.targ) {
+			flags |= BIND_SYMBOL_FLAGS_WEAK_IMPORT
+		}
+		bind.addUint8(BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM | flags)
+		// target symbol name as a C string, with _ prefix
+		bind.addUint8('_')
+		bind.addstring(ldr.symExtname(r.targ))
+
+		bind.addUint8(BIND_OPCODE_DO_BIND)
+	}
+	bind.addUint8(BIND_OPCODE_DONE)
+	sz = rnd(bind.size(), 16) // make it 16-byte aligned, see the comment in doMachoLink
+	bind.extSymPayload.grow(sz)
+	bind.setSize(sz)
+
+	// TODO: export table.
+	// The symbols names are encoded as a trie. I'm really too lazy to do that
+	// for now.
+	// Without it, the symbols are not dynamically exported, so they cannot be
+	// e.g. dlsym'd. But internal linking is not the default in that case, so
+	// it is fine.
+}
+
+// machoCodeSigSym creates and returns a symbol for code signature.
+// The symbol context is left as zeros, which will be generated at the end
+// (as it depends on the rest of the file).
+fn machoCodeSigSym(ctxt *Link, codeSize i64) loader.Sym {
+	ldr := ctxt.loader
+	cs := ldr.createSymForUpdate(".machocodesig", 0)
+	if !ctxt.needCodeSign() || ctxt.target.isExternal() {
+		return cs.sym()
+	}
+	sz := codesign.size(codeSize, "a.out")
+	cs.extSymPayload.grow(sz)
+	cs.setSize(sz)
+	return cs.sym()
+}
+
+// machoCodeSign code-signs Mach-O file fname with an ad-hoc signature.
+// This is used for updating an external linker generated binary.
+fn machoCodeSign(ctxt *Link, fname string) error {
+	f, err := os.openFile(fname, os.o_RDWR, 0).get()
+	if err != nil {
+		return err
+	}
+	defer f.close()
+
+	mf, err := macho.newFile(f)
+	if err != nil {
+		return err
+	}
+	if mf.magic != macho.magic64 {
+		exitf("not 64-bit Mach-O file: %s", fname)
+	}
+
+	// Find existing LC_CODE_SIGNATURE and __LINKEDIT segment
+	var sigOff, sigSz, csCmdOff, linkeditOff i64
+	var linkeditSeg, textSeg *macho.Segment
+	loadOff := i64(machoHeaderSize64)
+	get32 := mf.byteOrder.uint32
+	for _, l := range mf.loads {
+		data := l.raw()
+		cmd, sz := get32(data), get32(data[4:])
+		if cmd == imacho.lc_CODE_SIGNATURE {
+			sigOff = i64(get32(data[8:]))
+			sigSz = i64(get32(data[12:]))
+			csCmdOff = loadOff
+		}
+		if seg, ok := l.(*macho.Segment); ok {
+			switch seg.name {
+			case "__LINKEDIT":
+				linkeditSeg = seg
+				linkeditOff = loadOff
+			case "__TEXT":
+				textSeg = seg
+			}
+		}
+		loadOff += i64(sz)
+	}
+
+	if sigOff == 0 {
+		// The C linker doesn't generate a signed binary, for some reason.
+		// Skip.
+		return nil
+	}
+
+	fi, err := f.stat()
+	if err != nil {
+		return err
+	}
+	if sigOff+sigSz != fi.size() {
+		// We don't expect anything after the signature (this will invalidate
+		// the signature anyway.)
+		return fmt.errorf("unexpected content after code signature")
+	}
+
+	sz := codesign.size(sigOff, "a.out")
+	if sz != sigSz {
+		// Update the load command,
+		var tmp [8]byte
+		mf.byteOrder.putUint32(tmp[:4], u32(sz))
+		_, err = f.writeAt(tmp[:4], csCmdOff+12)
+		if err != nil {
+			return err
+		}
+
+		// Uodate the __LINKEDIT segment.
+		segSz := sigOff + sz - i64(linkeditSeg.offset)
+		mf.byteOrder.putUint64(tmp[:8], u64(segSz))
+		_, err = f.writeAt(tmp[:8], linkeditOff+i64(unsafe.Offsetof(macho.Segment64().memsz)))
+		if err != nil {
+			return err
+		}
+		_, err = f.writeAt(tmp[:8], linkeditOff+i64(unsafe.Offsetof(macho.Segment64().filesz)))
+		if err != nil {
+			return err
+		}
+	}
+
+	cs := make([]byte, sz)
+	codesign.sign(cs, f, "a.out", sigOff, i64(textSeg.offset), i64(textSeg.filesz), ctxt.target.isExe() || ctxt.target.isPIE())
+	_, err = f.writeAt(cs, sigOff)
+	if err != nil {
+		return err
+	}
+	err = f.truncate(sigOff + sz)
+	return err
+}

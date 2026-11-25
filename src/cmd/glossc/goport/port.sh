@@ -22,7 +22,11 @@ compile="$GOROOT/src/cmd/compile/internal"
 dst() {
 	case $1 in
 	cmd/compile/internal/*) echo "cmd/glossc/goport/${1#cmd/compile/internal/}" ;;
-	cmd/internal/*) echo "cmd/glossc/goport/internal/${1#cmd/internal/}" ;;
+	cmd/link/internal/*) echo "cmd/glossc/goport/link/${1#cmd/link/internal/}" ;;
+	cmd/asm/internal/*) echo "cmd/glossc/goport/asm/${1#cmd/asm/internal/}" ;;
+	cmd/link) echo "cmd/glossc/goport/linkmain" ;;
+	cmd/asm) echo "cmd/glossc/goport/asmmain" ;;
+	cmd/internal/*) echo "cmd/glossc/internal/${1#cmd/internal/}" ;;
 	*) echo "port.sh: no port path for $1" >&2; return 1 ;;
 	esac
 }
@@ -33,7 +37,7 @@ port() { # import path
 	# (Only the package's files: a package may hold others, inline/inlheur.)
 	mkdir -p "$d"
 	rm -f "$d"/*.gl
-	"$tool" port -tests -importmap cmd/compile/internal/=cmd/glossc/goport/ -importmap cmd/internal/=cmd/glossc/goport/internal/ -o "$d" "$GOROOT/src/$1" 2>&1 | grep -v 'is a keyword in Gloss; it keeps its Go name\|renamed .*Gloss name\|^typecheck: ' || true
+	"$tool" port -tests -importmap cmd/compile/internal/=cmd/glossc/goport/ -importmap cmd/internal/=cmd/glossc/internal/ -importmap cmd/link/internal/=cmd/glossc/goport/link/ -importmap cmd/asm/internal/=cmd/glossc/goport/asm/ -o "$d" "$GOROOT/src/$1" 2>&1 | grep -v 'is a keyword in Gloss; it keeps its Go name\|renamed .*Gloss name\|^typecheck: ' || true
 }
 
 # prune removes the imports that the compiler reports unused in the
@@ -53,12 +57,34 @@ for l in sys.stdin:
 for name, nums in lines.items():
     path = os.path.join(d, name)
     src = open(path).read().split("\n")
+    linkname = any("//go:linkname" in l for l in src)
     for n in sorted(nums, reverse=True):
         t = src[n-1].strip()
+        if linkname and "\"unsafe\"" in t:
+            # //go:linkname needs unsafe imported, for nothing else.
+            src[n-1] = src[n-1].replace("\"unsafe\"", "\"unsafe\" as _")
+            continue
         if t.startswith("import") or t.startswith("\""):
             del src[n-1]
     open(path, "w").write("\n".join(src))
 ' "$d" || true
+}
+
+# mainpkg makes the translation of a command a package of the name, whose
+# run is the command's main: glossc/glossasm and glossc/glosslink call it.
+# (A main package isn't exempt from the no-nil rules as ports are.)
+mainpkg() { # name
+	local f
+	for f in "$here/$1"/*.gl; do
+		python3 - "$f" "$1" <<'PY'
+import sys
+path, name = sys.argv[1:]
+s = open(path).read()
+s = s.replace("package main\n", "package " + name + "\n", 1)
+s = s.replace("\nfn main() {", "\n// run is the command's main.\npub fn run() {", 1)
+open(path, "w").write(s)
+PY
+	done
 }
 
 # fix file old new: replace a line's text in a translation.
@@ -96,6 +122,13 @@ all=(
 	cmd/compile/internal/importer cmd/compile/internal/midway cmd/compile/internal/rangefunc
 	cmd/compile/internal/staticinit cmd/compile/internal/noder cmd/compile/internal/pkginit
 	cmd/compile/internal/slice cmd/compile/internal/walk cmd/compile/internal/gc
+	# The assembler and the linker.
+	cmd/internal/codesign cmd/internal/gcprog cmd/internal/macho cmd/internal/quoted
+	cmd/asm/internal/flags cmd/asm/internal/lex cmd/asm/internal/arch cmd/asm/internal/asm
+	cmd/link/internal/benchmark cmd/link/internal/sym cmd/link/internal/loader
+	cmd/link/internal/loadelf cmd/link/internal/loadmacho cmd/link/internal/loadpe
+	cmd/link/internal/loadxcoff cmd/link/internal/ld cmd/link/internal/amd64
+	cmd/link/internal/arm64 cmd/asm cmd/link
 )
 pkgs=("$@")
 [ ${#pkgs[@]} -eq 0 ] && pkgs=("${all[@]}")
@@ -106,6 +139,24 @@ for p in "${pkgs[@]}"; do
 		# Gloss has no complex numbers: a complex constant's map key
 		# (duplicate switch cases) is its parts.
 		fix types2/expr.gl '			return complex(r, i)' '			return [2]f64([r, i])'
+		;;
+	cmd/asm)
+		mainpkg asmmain
+		;;
+	cmd/link)
+		# Only the ported architectures; the link tests drive go builds.
+		python3 - "$GOROOT/src/cmd/glossc/goport/linkmain/main.gl" <<'PY'
+import re, sys
+p = sys.argv[1]
+s = open(p).read()
+gone = ["arm", "loong64", "mips", "mips64", "ppc64", "riscv64", "s390x", "wasm", "x86"]
+for a in gone:
+    s = s.replace('\t"cmd/link/internal/%s"\n' % a, "")
+s = re.sub(r'\tcase "(386|arm|loong64|mips", "mipsle|mips64", "mips64le|ppc64", "ppc64le|riscv64|s390x|wasm)":\n\t\tarch, theArch = \w+\.init\(\)\n', "", s)
+open(p, "w").write(s)
+PY
+		rm -f "$GOROOT/src/cmd/glossc/goport/linkmain/"*_test.gl
+		mainpkg linkmain
 		;;
 	cmd/compile/internal/syntax)
 		# The tests read Go's sources and test files where they are.

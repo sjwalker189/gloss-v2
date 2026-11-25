@@ -1,0 +1,299 @@
+// Copyright 2012 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ld
+
+import (
+	"cmd/glossc/internal/sys"
+	"cmd/glossc/goport/link/loader"
+	"cmd/glossc/goport/link/sym"
+	"debug/elf"
+	"encoding/binary"
+	"internal/abi"
+	"log"
+)
+
+// Decoding the type.* symbols.	 This has to be in sync with
+// ../../runtime/type.go, or more specifically, with what
+// cmd/compile/internal/reflectdata/reflect.go stuffs in these.
+
+fn decodeInuxi(arch *sys.Arch, p []byte, sz int) u64 {
+	switch sz {
+	case 2:
+		return u64(arch.byteOrder.uint16(p))
+	case 4:
+		return u64(arch.byteOrder.uint32(p))
+	case 8:
+		return arch.byteOrder.uint64(p)
+	default:
+		exitf("dwarf: decode inuxi %d", sz)
+		panic("unreachable")
+	}
+}
+
+fn commonsize(arch *sys.Arch) int      { return abi.commonSize(arch.ptrSize) }      // runtime._type
+fn structfieldSize(arch *sys.Arch) int { return abi.structFieldSize(arch.ptrSize) } // runtime.structfield
+fn uncommonSize(arch *sys.Arch) int    { return int(abi.uncommonSize()) }           // runtime.uncommontype
+
+// Type.commonType.kind
+fn decodetypeKind(arch *sys.Arch, p []byte) abi.Kind {
+	return abi.Kind(p[2*arch.ptrSize+7]) //  0x13
+}
+
+// Type.commonType.size
+fn decodetypeSize(arch *sys.Arch, p []byte) i64 {
+	return i64(decodeInuxi(arch, p, arch.ptrSize)) // 0x8 / 0x10
+}
+
+// Type.commonType.ptrdata
+fn decodetypePtrdata(arch *sys.Arch, p []byte) i64 {
+	return i64(decodeInuxi(arch, p[arch.ptrSize:], arch.ptrSize)) // 0x8 / 0x10
+}
+
+// Type.commonType.tflag
+fn decodetypeHasUncommon(arch *sys.Arch, p []byte) bool {
+	return abi.TFlag(p[abi.tFlagOff(arch.ptrSize)])&abi.tFlagUncommon != 0
+}
+
+// Type.commonType.tflag
+fn decodetypeGCMaskOnDemand(arch *sys.Arch, p []byte) bool {
+	return abi.TFlag(p[abi.tFlagOff(arch.ptrSize)])&abi.tFlagGCMaskOnDemand != 0
+}
+
+// Type.FuncType.dotdotdot
+fn decodetypeFuncDotdotdot(arch *sys.Arch, p []byte) bool {
+	return u16(decodeInuxi(arch, p[commonsize(arch)+2:], 2))&(1<<15) != 0
+}
+
+// Type.FuncType.inCount
+fn decodetypeFuncInCount(arch *sys.Arch, p []byte) int {
+	return int(decodeInuxi(arch, p[commonsize(arch):], 2))
+}
+
+fn decodetypeFuncOutCount(arch *sys.Arch, p []byte) int {
+	return int(u16(decodeInuxi(arch, p[commonsize(arch)+2:], 2)) & (1<<15 - 1))
+}
+
+// InterfaceType.methods.length
+fn decodetypeIfaceMethodCount(arch *sys.Arch, p []byte) i64 {
+	return i64(decodeInuxi(arch, p[commonsize(arch)+2*arch.ptrSize:], arch.ptrSize))
+}
+
+fn decodeReloc(ldr *loader.Loader, symIdx loader.Sym, relocs *loader.Relocs, off i32) loader.Reloc {
+	for j := 0; j < relocs.count(); j++ {
+		rel := relocs.at(j)
+		if rel.reloc.off() == off {
+			return rel
+		}
+	}
+	return loader.Reloc()
+}
+
+fn decodeRelocSym(ldr *loader.Loader, symIdx loader.Sym, relocs *loader.Relocs, off i32) loader.Sym {
+	return decodeReloc(ldr, symIdx, relocs, off).sym()
+}
+
+// decodetypeName decodes the name from a reflect.name.
+fn decodetypeName(ldr *loader.Loader, symIdx loader.Sym, relocs *loader.Relocs, off int) string {
+	r := decodeRelocSym(ldr, symIdx, relocs, i32(off))
+	if r == 0 {
+		return ""
+	}
+
+	data := ldr.dataString(r)
+	n := 1 + binary.maxVarintLen64
+	if len(data) < n {
+		n = len(data)
+	}
+	nameLen, nameLenLen := binary.uvarint([]byte(data[1:n]))
+	return data[1+nameLenLen : 1+nameLenLen+int(nameLen)]
+}
+
+fn decodetypeNameEmbedded(ldr *loader.Loader, symIdx loader.Sym, relocs *loader.Relocs, off int) bool {
+	r := decodeRelocSym(ldr, symIdx, relocs, i32(off))
+	if r == 0 {
+		return false
+	}
+	data := ldr.data(r)
+	return data[0]&(1<<3) != 0
+}
+
+fn decodetypeFuncInType(ldr *loader.Loader, arch *sys.Arch, symIdx loader.Sym, relocs *loader.Relocs, i int) loader.Sym {
+	uadd := abi.rTypeSize(abi.Func, arch.ptrSize)
+	if decodetypeHasUncommon(arch, ldr.data(symIdx)) {
+		uadd += uncommonSize(arch)
+	}
+	return decodeRelocSym(ldr, symIdx, relocs, i32(uadd+i*arch.ptrSize))
+}
+
+fn decodetypeFuncOutType(ldr *loader.Loader, arch *sys.Arch, symIdx loader.Sym, relocs *loader.Relocs, i int) loader.Sym {
+	return decodetypeFuncInType(ldr, arch, symIdx, relocs, i+decodetypeFuncInCount(arch, ldr.data(symIdx)))
+}
+
+fn decodetypeArrayElem(ctxt *Link, arch *sys.Arch, symIdx loader.Sym) loader.Sym {
+	return decodeTargetSym(ctxt, arch, symIdx, i64(commonsize(arch))) // 0x1c / 0x30
+}
+
+fn decodetypeArrayLen(ldr *loader.Loader, arch *sys.Arch, symIdx loader.Sym) i64 {
+	data := ldr.data(symIdx)
+	return i64(decodeInuxi(arch, data[commonsize(arch)+2*arch.ptrSize:], arch.ptrSize))
+}
+
+fn decodetypeChanElem(ldr *loader.Loader, arch *sys.Arch, symIdx loader.Sym) loader.Sym {
+	relocs := ldr.relocs(symIdx)
+	return decodeRelocSym(ldr, symIdx, &relocs, i32(commonsize(arch))) // 0x1c / 0x30
+}
+
+fn decodetypeMapKey(ldr *loader.Loader, arch *sys.Arch, symIdx loader.Sym) loader.Sym {
+	relocs := ldr.relocs(symIdx)
+	return decodeRelocSym(ldr, symIdx, &relocs, i32(commonsize(arch))) // 0x1c / 0x30
+}
+
+fn decodetypeMapValue(ldr *loader.Loader, arch *sys.Arch, symIdx loader.Sym) loader.Sym {
+	relocs := ldr.relocs(symIdx)
+	return decodeRelocSym(ldr, symIdx, &relocs, i32(commonsize(arch))+i32(arch.ptrSize)) // 0x20 / 0x38
+}
+
+fn decodetypeMapGroup(ldr *loader.Loader, arch *sys.Arch, symIdx loader.Sym) loader.Sym {
+	relocs := ldr.relocs(symIdx)
+	return decodeRelocSym(ldr, symIdx, &relocs, i32(commonsize(arch))+2*i32(arch.ptrSize)) // 0x24 / 0x40
+}
+
+fn decodetypePtrElem(ldr *loader.Loader, arch *sys.Arch, symIdx loader.Sym) loader.Sym {
+	relocs := ldr.relocs(symIdx)
+	return decodeRelocSym(ldr, symIdx, &relocs, i32(commonsize(arch))) // 0x1c / 0x30
+}
+
+fn decodetypeStructFieldCount(ldr *loader.Loader, arch *sys.Arch, symIdx loader.Sym) int {
+	data := ldr.data(symIdx)
+	return int(decodeInuxi(arch, data[commonsize(arch)+2*arch.ptrSize:], arch.ptrSize))
+}
+
+fn decodetypeStructFieldArrayOff(ldr *loader.Loader, arch *sys.Arch, symIdx loader.Sym, i int) int {
+	data := ldr.data(symIdx)
+	off := abi.rTypeSize(abi.Struct, arch.ptrSize)
+	if decodetypeHasUncommon(arch, data) {
+		off += uncommonSize(arch)
+	}
+	off += i * structfieldSize(arch)
+	return off
+}
+
+fn decodetypeStructFieldName(ldr *loader.Loader, arch *sys.Arch, symIdx loader.Sym, i int) string {
+	off := decodetypeStructFieldArrayOff(ldr, arch, symIdx, i)
+	relocs := ldr.relocs(symIdx)
+	return decodetypeName(ldr, symIdx, &relocs, off)
+}
+
+fn decodetypeStructFieldType(ctxt *Link, arch *sys.Arch, symIdx loader.Sym, i int) loader.Sym {
+	ldr := ctxt.loader
+	off := decodetypeStructFieldArrayOff(ldr, arch, symIdx, i)
+	return decodeTargetSym(ctxt, arch, symIdx, i64(off+arch.ptrSize))
+}
+
+fn decodetypeStructFieldOffset(ldr *loader.Loader, arch *sys.Arch, symIdx loader.Sym, i int) i64 {
+	off := decodetypeStructFieldArrayOff(ldr, arch, symIdx, i)
+	data := ldr.data(symIdx)
+	return i64(decodeInuxi(arch, data[off+2*arch.ptrSize:], arch.ptrSize))
+}
+
+fn decodetypeStructFieldEmbedded(ldr *loader.Loader, arch *sys.Arch, symIdx loader.Sym, i int) bool {
+	off := decodetypeStructFieldArrayOff(ldr, arch, symIdx, i)
+	relocs := ldr.relocs(symIdx)
+	return decodetypeNameEmbedded(ldr, symIdx, &relocs, off)
+}
+
+// decodetypeStr returns the contents of an rtype's str field (a nameOff).
+fn decodetypeStr(ldr *loader.Loader, arch *sys.Arch, symIdx loader.Sym) string {
+	relocs := ldr.relocs(symIdx)
+	str := decodetypeName(ldr, symIdx, &relocs, 4*arch.ptrSize+8)
+	data := ldr.data(symIdx)
+	if data[abi.tFlagOff(arch.ptrSize)]&byte(abi.tFlagExtraStar) != 0 {
+		return str[1:]
+	}
+	return str
+}
+
+fn decodetypeGcmask(ctxt *Link, s loader.Sym) []byte {
+	if ctxt.loader.symType(s) == sym.sdynimport {
+		symData := ctxt.loader.data(s)
+		addr := decodetypeGcprogShlib(ctxt, symData)
+		ptrdata := decodetypePtrdata(ctxt.target.arch, symData)
+		sect := findShlibSection(ctxt, ctxt.loader.symPkg(s), addr)
+		if sect != nil {
+			bits := ptrdata / i64(ctxt.target.arch.ptrSize)
+			r := make([]byte, (bits+7)/8)
+			// ldshlibsyms avoids closing the ELF file so sect.ReadAt works.
+			// If we remove this read (and the ones in decodetypeGcprog), we
+			// can close the file.
+			_, err := sect.readAt(r, i64(addr-sect.addr))
+			if err != nil {
+				log.fatal(err)
+			}
+			return r
+		}
+		exitf("cannot find gcmask for %s", ctxt.loader.symName(s))
+		return nil
+	}
+	relocs := ctxt.loader.relocs(s)
+	mask := decodeRelocSym(ctxt.loader, s, &relocs, 2*i32(ctxt.target.arch.ptrSize)+8+1*i32(ctxt.target.arch.ptrSize))
+	return ctxt.loader.data(mask)
+}
+
+// Find the elf.Section of a given shared library that contains a given address.
+fn findShlibSection(ctxt *Link, path string, addr u64) *elf.Section {
+	for _, shlib := range ctxt.shlibs {
+		if shlib.path == path {
+			for _, sect := range shlib.file.sections[1:] { // skip the NULL section
+				if sect.addr <= addr && addr < sect.addr+sect.size {
+					return sect
+				}
+			}
+		}
+	}
+	return nil
+}
+
+fn decodetypeGcprogShlib(ctxt *Link, data []byte) u64 {
+	return decodeInuxi(ctxt.target.arch, data[2*i32(ctxt.target.arch.ptrSize)+8+1*i32(ctxt.target.arch.ptrSize):], ctxt.target.arch.ptrSize)
+}
+
+// decodeItabType returns the itab.Type field from an itab.
+fn decodeItabType(ldr *loader.Loader, arch *sys.Arch, symIdx loader.Sym) loader.Sym {
+	relocs := ldr.relocs(symIdx)
+	return decodeRelocSym(ldr, symIdx, &relocs, i32(abi.iTabTypeOff(arch.ptrSize)))
+}
+
+// decodeTargetSym finds the symbol pointed to by the pointer slot at offset off in s.
+fn decodeTargetSym(ctxt *Link, arch *sys.Arch, s loader.Sym, off i64) loader.Sym {
+	ldr := ctxt.loader
+	if ldr.symType(s) == sym.sdynimport {
+		// In this case, relocations are not associated with a
+		// particular symbol. Instead, they are all listed together
+		// in the containing shared library. Find the relocation
+		// in that shared library record.
+		name := ldr.symName(s)
+		for _, sh := range ctxt.shlibs {
+			addr, ok := sh.symAddr[name]
+			if !ok {
+				continue
+			}
+			addr += u64(off)
+			target := sh.relocTarget[addr]
+			if target == "" {
+				exitf("can't find relocation in %s at offset %d", name, off)
+			}
+			t := ldr.lookup(target, 0)
+			if t == 0 {
+				exitf("can't find target of relocation in %s at offset %d: %s", name, off, target)
+			}
+			return t
+		}
+	}
+
+	// For the normal case, just find the relocation within the symbol that
+	// lives at the requested offset.
+	relocs := ldr.relocs(s)
+	return decodeRelocSym(ldr, s, &relocs, i32(off))
+}

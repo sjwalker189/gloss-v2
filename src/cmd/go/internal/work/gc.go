@@ -42,17 +42,26 @@ func (gcToolchain) compiler() string {
 // compilerTool returns the name of the compiler: glossc, the self-hosted
 // Gloss compiler (doc/gloss/selfhost.md), if it is installed, unless
 // GLOSSBOOTSTRAP=1 asks for the bootstrap compiler, compile.
-func compilerTool() string {
+func compilerTool() string { return glossTool("glossc", "compile") }
+
+// linkerTool and assemblerTool are the same for the linker (glosslink)
+// and the assembler (glossasm).
+func linkerTool() string    { return glossTool("glosslink", "link") }
+func assemblerTool() string { return glossTool("glossasm", "asm") }
+
+// glossTool returns gloss, the name of a tool translated to Gloss, if it
+// is installed and GLOSSBOOTSTRAP isn't 1, or else boot, the Go tool's.
+func glossTool(gloss, boot string) string {
 	if os.Getenv("GLOSSBOOTSTRAP") != "1" {
-		if _, err := base.ToolPath("glossc"); err == nil {
-			return "glossc"
+		if _, err := base.ToolPath(gloss); err == nil {
+			return gloss
 		}
 	}
-	return "compile"
+	return boot
 }
 
 func (gcToolchain) linker() string {
-	return base.Tool("link")
+	return base.Tool(linkerTool())
 }
 
 func pkgPath(a *Action) string {
@@ -342,7 +351,7 @@ func asmArgs(a *Action, p *load.Package) []any {
 	// Add -I pkg/GOOS_GOARCH so #include "textflag.h" works in .s files.
 	inc := filepath.Join(cfg.GOROOT, "pkg", "include")
 	pkgpath := pkgPath(a)
-	args := []any{cfg.BuildToolexec, base.Tool("asm"), "-p", pkgpath, "-trimpath", a.trimpath(), "-I", a.Objdir, "-I", inc, "-D", "GOOS_" + cfg.Goos, "-D", "GOARCH_" + cfg.Goarch, forcedAsmflags, p.Internal.Asmflags}
+	args := []any{cfg.BuildToolexec, base.Tool(assemblerTool()), "-p", pkgpath, "-trimpath", a.trimpath(), "-I", a.Objdir, "-I", inc, "-D", "GOOS_" + cfg.Goos, "-D", "GOARCH_" + cfg.Goarch, forcedAsmflags, p.Internal.Asmflags}
 	if p.ImportPath == "runtime" && cfg.Goarch == "386" {
 		for _, arg := range forcedAsmflags {
 			if arg == "-dynlink" {
@@ -636,7 +645,7 @@ func (gcToolchain) ld(b *Builder, root *Action, targetPath, importcfg, mainpkg s
 			ldflags = append(ldflags, "-X=cmd/internal/objabi.buildID="+root.buildID)
 			// Gloss: the self-hosted compiler's objabi, translated from
 			// cmd/internal/objabi (ignored by other tools).
-			ldflags = append(ldflags, "-X=cmd/glossc/goport/internal/objabi.buildID="+root.buildID)
+			ldflags = append(ldflags, "-X=cmd/glossc/internal/objabi.buildID="+root.buildID)
 		}
 	}
 
@@ -689,7 +698,7 @@ func (gcToolchain) ld(b *Builder, root *Action, targetPath, importcfg, mainpkg s
 	} else {
 		env = append(env, "GOROOT="+cfg.GOROOT)
 	}
-	return b.Shell(root).run(dir, root.Package.ImportPath, env, cfg.BuildToolexec, base.Tool("link"), "-o", targetPath, "-importcfg", importcfg, ldflags, mainpkg)
+	return b.Shell(root).run(dir, root.Package.ImportPath, env, cfg.BuildToolexec, base.Tool(linkerTool()), "-o", targetPath, "-importcfg", importcfg, ldflags, mainpkg)
 }
 
 func (gcToolchain) ldShared(b *Builder, root *Action, toplevelactions []*Action, targetPath, importcfg string, allactions []*Action) error {
@@ -737,7 +746,7 @@ func (gcToolchain) ldShared(b *Builder, root *Action, toplevelactions []*Action,
 	// the output file path is recorded in the .gnu.version_d section.
 	dir, targetPath := filepath.Split(targetPath)
 
-	return b.Shell(root).run(dir, targetPath, cfgChangedEnv, cfg.BuildToolexec, base.Tool("link"), "-o", targetPath, "-importcfg", importcfg, ldflags)
+	return b.Shell(root).run(dir, targetPath, cfgChangedEnv, cfg.BuildToolexec, base.Tool(linkerTool()), "-o", targetPath, "-importcfg", importcfg, ldflags)
 }
 
 func (gcToolchain) cc(b *Builder, a *Action, ofile, cfile string) error {

@@ -1,0 +1,263 @@
+// Copyright 2018 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package loadxcoff implements a XCOFF file reader.
+package loadxcoff
+
+import "io"
+
+import (
+	"cmd/glossc/internal/bio"
+	"cmd/glossc/internal/objabi"
+	"cmd/glossc/internal/sys"
+	"cmd/glossc/goport/link/loader"
+	"cmd/glossc/goport/link/sym"
+	"errors"
+	"fmt"
+	"internal/xcoff"
+)
+
+// ldSection is an XCOFF section with its symbols.
+struct LdSection {
+	pub section xcoff.Section
+	sym loader.Sym
+
+	pub mut fn data() ([]byte, error) { return self.section.data() }
+
+	pub fn readAt(a0 []byte, a1 i64) (int, error) { return self.section.readerAt.readAt(a0, a1) }
+}
+
+// TODO(brainman): maybe just add ReadAt method to bio.Reader instead of creating xcoffBiobuf
+
+// xcoffBiobuf makes bio.Reader look like io.ReaderAt.
+type XcoffBiobuf bio.Reader {
+	pub mut fn readAt(p []byte, off i64) (int, error) {
+		ret := ((*bio.Reader)(self)).mustSeek(off, 0)
+		if ret < 0 {
+			return 0, errors.new("fail to seek")
+		}
+		n, err := self.reader.read(p)
+		if err != nil {
+			return 0, err
+		}
+		return n, nil
+	}
+
+	pub fn size() int { return self.reader.size() }
+
+	pub fn reset(a0 io.Reader) { self.reader.reset(a0) }
+
+	pub fn peek(a0 int) ([]byte, error) { return self.reader.peek(a0) }
+
+	pub fn discard(a0 int) (int, error) { return self.reader.discard(a0) }
+
+	pub fn read(a0 []byte) (int, error) { return self.reader.read(a0) }
+
+	pub fn readByte() (byte, error) { return self.reader.readByte() }
+
+	pub fn unreadByte() error { return self.reader.unreadByte() }
+
+	pub fn readRune() (rune, int, error) { return self.reader.readRune() }
+
+	pub fn unreadRune() error { return self.reader.unreadRune() }
+
+	pub fn buffered() int { return self.reader.buffered() }
+
+	pub fn readSlice(a0 byte) ([]byte, error) { return self.reader.readSlice(a0) }
+
+	pub fn readLine() ([]byte, bool, error) { return self.reader.readLine() }
+
+	pub fn readBytes(a0 byte) ([]byte, error) { return self.reader.readBytes(a0) }
+
+	pub fn readString(a0 byte) (string, error) { return self.reader.readString(a0) }
+
+	pub fn writeTo(a0 io.Writer) (i64, error) { return self.reader.writeTo(a0) }
+}
+
+// loads the Xcoff file pn from f.
+// Symbols are written into loader, and a slice of the text symbols is returned.
+pub fn load(l *loader.Loader, arch *sys.Arch, localSymVersion int, input *bio.Reader, pkg string, length i64, pn string) (textp []loader.Sym, err error) {
+	errorf := fn(str string, args ...any) ([]loader.Sym, error) {
+		return nil, fmt.errorf("loadxcoff: %v: %v", pn, fmt.sprintf(str, args...))
+	}
+
+	var ldSections []*LdSection
+
+	f, err := xcoff.newFile((*XcoffBiobuf)(input))
+	if err != nil {
+		return nil, err
+	}
+	defer f.close()
+
+	for _, sect := range f.sections {
+		//only text, data and bss section
+		if sect.Type < xcoff.styp_TEXT || sect.Type > xcoff.styp_BSS {
+			continue
+		}
+		lds := &LdSection()
+		lds.section = *sect
+		name := fmt.sprintf("%s(%s)", pkg, lds.section.name)
+		symbol := l.lookupOrCreateSym(name, localSymVersion)
+		s := l.makeSymbolUpdater(symbol)
+
+		switch lds.section.Type {
+		default:
+			return errorf("unrecognized section type 0x%x", lds.section.Type)
+		case xcoff.styp_TEXT:
+			s.setType(sym.stext)
+		case xcoff.styp_DATA:
+			s.setType(sym.snoptrdata)
+		case xcoff.styp_BSS:
+			s.setType(sym.snoptrbss)
+		}
+
+		s.setSize(i64(lds.section.size))
+		if s.Type() != sym.snoptrbss {
+			data, err := lds.section.data()
+			if err != nil {
+				return nil, err
+			}
+			s.setData(data)
+		}
+
+		lds.sym = symbol
+		ldSections = append(ldSections, lds)
+	}
+
+	// sx = symbol from file
+	// s = symbol for loader
+	for _, sx := range f.symbols {
+		// get symbol type
+		stype, errmsg := getSymbolType(f, sx)
+		if errmsg != "" {
+			return errorf("error reading symbol %s: %s", sx.name, errmsg)
+		}
+		if stype == sym.sxxx {
+			continue
+		}
+
+		s := l.lookupOrCreateSym(sx.name, 0)
+
+		// Text symbol
+		if l.symType(s).isText() {
+			if l.attrOnList(s) {
+				return errorf("symbol %s listed multiple times", l.symName(s))
+			}
+			l.setAttrOnList(s, true)
+			textp = append(textp, s)
+		}
+	}
+
+	// Read relocations
+	for _, sect := range ldSections {
+		// TODO(aix): Dwarf section relocation if needed
+		if sect.section.Type != xcoff.styp_TEXT && sect.section.Type != xcoff.styp_DATA {
+			continue
+		}
+		sb := l.makeSymbolUpdater(sect.sym)
+		for _, rx := range sect.section.relocs {
+			rSym := l.lookupOrCreateCgoExport(rx.symbol.name, 0)
+			if u64(i32(rx.virtualAddress)) != rx.virtualAddress {
+				return errorf("virtual address of a relocation is too big: 0x%x", rx.virtualAddress)
+			}
+			rOff := i32(rx.virtualAddress)
+			var rSize u8
+			var rType objabi.RelocType
+			var rAdd i64
+			switch rx.Type {
+			default:
+				return errorf("section %s: unknown relocation of type 0x%x", sect.section.name, rx.Type)
+			case xcoff.r_POS:
+				// Reloc the address of r.Sym
+				// Length should be 64
+				if rx.length != 64 {
+					return errorf("section %s: relocation R_POS has length different from 64: %d", sect.section.name, rx.length)
+				}
+				rSize = 8
+				rType = objabi.r_CONST
+				rAdd = i64(rx.symbol.value)
+
+			case xcoff.r_RBR:
+				rSize = 4
+				rType = objabi.r_CALLPOWER
+				rAdd = 0
+			}
+			r, _ := sb.addRel(rType)
+			r.reloc.setOff(rOff)
+			r.reloc.setSiz(rSize)
+			r.setSym(rSym)
+			r.reloc.setAdd(rAdd)
+		}
+	}
+	return textp, nil
+}
+
+// Convert symbol xcoff type to sym.SymKind
+// Returns nil if this shouldn't be added into loader (like .file or .dw symbols )
+fn getSymbolType(f *xcoff.File, s *xcoff.Symbol) (stype sym.SymKind, err string) {
+	// .file symbol
+	if s.sectionNumber == -2 {
+		if s.storageClass == xcoff.c_FILE {
+			return sym.sxxx, ""
+		}
+		return sym.sxxx, "unrecognised StorageClass for sectionNumber = -2"
+	}
+
+	// extern symbols
+	// TODO(aix)
+	if s.sectionNumber == 0 {
+		return sym.sxxx, ""
+	}
+
+	sectType := f.sections[s.sectionNumber-1].sectionHeader.Type
+	switch sectType {
+	default:
+		return sym.sxxx, fmt.sprintf("getSymbolType for Section type 0x%x not implemented", sectType)
+	case xcoff.styp_DWARF, xcoff.styp_DEBUG:
+		return sym.sxxx, ""
+	case xcoff.styp_DATA, xcoff.styp_BSS, xcoff.styp_TEXT:
+	}
+
+	switch s.storageClass {
+	default:
+		return sym.sxxx, fmt.sprintf("getSymbolType for Storage class 0x%x not implemented", s.storageClass)
+	case xcoff.c_HIDEXT, xcoff.c_EXT, xcoff.c_WEAKEXT:
+		switch s.auxCSect.storageMappingClass {
+		default:
+			return sym.sxxx, fmt.sprintf("getSymbolType for Storage class 0x%x and Storage Map 0x%x not implemented", s.storageClass, s.auxCSect.storageMappingClass)
+
+		// Program Code
+		case xcoff.xmc_PR:
+			if sectType == xcoff.styp_TEXT {
+				return sym.stext, ""
+			}
+			return sym.sxxx, fmt.sprintf("unrecognised Section Type 0x%x for Storage Class 0x%x with Storage Map XMC_PR", sectType, s.storageClass)
+
+		// Read/Write Data
+		case xcoff.xmc_RW:
+			if sectType == xcoff.styp_DATA {
+				return sym.sdata, ""
+			}
+			if sectType == xcoff.styp_BSS {
+				return sym.sbss, ""
+			}
+			return sym.sxxx, fmt.sprintf("unrecognised Section Type 0x%x for Storage Class 0x%x with Storage Map XMC_RW", sectType, s.storageClass)
+
+		// Function descriptor
+		case xcoff.xmc_DS:
+			if sectType == xcoff.styp_DATA {
+				return sym.sdata, ""
+			}
+			return sym.sxxx, fmt.sprintf("unrecognised Section Type 0x%x for Storage Class 0x%x with Storage Map XMC_DS", sectType, s.storageClass)
+
+		// TOC anchor and TOC entry
+		case xcoff.xmc_TC0, xcoff.xmc_TE:
+			if sectType == xcoff.styp_DATA {
+				return sym.sxcofftoc, ""
+			}
+			return sym.sxxx, fmt.sprintf("unrecognised Section Type 0x%x for Storage Class 0x%x with Storage Map XMC_DS", sectType, s.storageClass)
+
+		}
+	}
+}

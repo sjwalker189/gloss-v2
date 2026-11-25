@@ -1,0 +1,888 @@
+// Copyright 2013 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Writing Go object files.
+
+package obj
+
+import (
+	"bytes"
+	"cmd/glossc/internal/bio"
+	"cmd/glossc/internal/goobj"
+	"cmd/glossc/internal/hash"
+	"cmd/glossc/internal/objabi"
+	"cmp"
+	"encoding/base64"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+)
+
+pub const unlinkablePkg = "<unlinkable>" // invalid package path, used when compiled without -p flag
+
+// Entry point of writing new object file.
+pub fn writeObjFile(ctxt *Link, b *bio.Writer) {
+
+	debugAsmEmit(ctxt)
+
+	genFuncInfoSyms(ctxt)
+
+	w := Writer(
+		writer:  goobj.newWriter(b),
+		ctxt:    ctxt,
+		pkgpath: objabi.pathToPrefix(ctxt.pkgpath),
+	)
+
+	start := b.offset()
+	w.init()
+
+	// Header
+	// We just reserve the space. We'll fill in the offsets later.
+	flags := u32(0)
+	if ctxt.flag_shared {
+		flags |= goobj.objFlagShared
+	}
+	if w.pkgpath == unlinkablePkg {
+		flags |= goobj.objFlagUnlinkable
+	}
+	if w.pkgpath == "" {
+		log.fatal("empty package path")
+	}
+	if ctxt.isAsm {
+		flags |= goobj.objFlagFromAssembly
+	}
+	if ctxt.std {
+		flags |= goobj.objFlagStd
+	}
+	h := goobj.Header(
+		magic:       goobj.magic,
+		fingerprint: ctxt.fingerprint,
+		flags:       flags,
+	)
+	h.write(w.writer)
+
+	// String table
+	w.stringTable()
+
+	// Autolib
+	h.offsets[goobj.blkAutolib] = w.writer.offset()
+	for i := range ctxt.imports {
+		ctxt.imports[i].write(w.writer)
+	}
+
+	// Package references
+	h.offsets[goobj.blkPkgIdx] = w.writer.offset()
+	for _, pkg := range w.pkglist {
+		w.writer.stringRef(pkg)
+	}
+
+	// File table (for DWARF and pcln generation).
+	h.offsets[goobj.blkFile] = w.writer.offset()
+	for _, f := range ctxt.posTable.fileTable() {
+		w.writer.stringRef(filepath.toSlash(f))
+	}
+
+	// Symbol definitions
+	h.offsets[goobj.blkSymdef] = w.writer.offset()
+	for _, s := range ctxt.defs {
+		w.sym(s)
+	}
+
+	// Short hashed symbol definitions
+	h.offsets[goobj.blkHashed64def] = w.writer.offset()
+	for _, s := range ctxt.hashed64defs {
+		w.sym(s)
+	}
+
+	// Hashed symbol definitions
+	h.offsets[goobj.blkHasheddef] = w.writer.offset()
+	for _, s := range ctxt.hasheddefs {
+		w.sym(s)
+	}
+
+	// Non-pkg symbol definitions
+	h.offsets[goobj.blkNonpkgdef] = w.writer.offset()
+	for _, s := range ctxt.nonpkgdefs {
+		w.sym(s)
+	}
+
+	// Non-pkg symbol references
+	h.offsets[goobj.blkNonpkgref] = w.writer.offset()
+	for _, s := range ctxt.nonpkgrefs {
+		w.sym(s)
+	}
+
+	// Referenced package symbol flags
+	h.offsets[goobj.blkRefFlags] = w.writer.offset()
+	w.refFlags()
+
+	// Hashes
+	h.offsets[goobj.blkHash64] = w.writer.offset()
+	for _, s := range ctxt.hashed64defs {
+		w.hash64(s)
+	}
+	h.offsets[goobj.blkHash] = w.writer.offset()
+	for _, s := range ctxt.hasheddefs {
+		w.hash(s)
+	}
+	// TODO: hashedrefs unused/unsupported for now
+
+	// Reloc indexes
+	h.offsets[goobj.blkRelocIdx] = w.writer.offset()
+	nreloc := u32(0)
+	lists := [][]*LSym([ctxt.defs, ctxt.hashed64defs, ctxt.hasheddefs, ctxt.nonpkgdefs])
+	for _, list := range lists {
+		for _, s := range list {
+			w.writer.uint32(nreloc)
+			nreloc += u32(len(s.r))
+		}
+	}
+	w.writer.uint32(nreloc)
+
+	// Symbol Info indexes
+	h.offsets[goobj.blkAuxIdx] = w.writer.offset()
+	naux := u32(0)
+	for _, list := range lists {
+		for _, s := range list {
+			w.writer.uint32(naux)
+			naux += u32(nAuxSym(s))
+		}
+	}
+	w.writer.uint32(naux)
+
+	// Data indexes
+	h.offsets[goobj.blkDataIdx] = w.writer.offset()
+	dataOff := i64(0)
+	for _, list := range lists {
+		for _, s := range list {
+			w.writer.uint32(u32(dataOff))
+			dataOff += i64(len(s.p))
+			if file := s.file(); file != nil {
+				dataOff += file.size
+			}
+		}
+	}
+	if i64(u32(dataOff)) != dataOff {
+		log.fatalf("data too large")
+	}
+	w.writer.uint32(u32(dataOff))
+
+	// Relocs
+	h.offsets[goobj.blkReloc] = w.writer.offset()
+	for _, list := range lists {
+		for _, s := range list {
+			slices.sortFunc(s.r, relocByOffCmp) // some platforms (e.g. PE) requires relocations in address order
+			for i := range s.r {
+				w.reloc(&s.r[i])
+			}
+		}
+	}
+
+	// Aux symbol info
+	h.offsets[goobj.blkAux] = w.writer.offset()
+	for _, list := range lists {
+		for _, s := range list {
+			w.aux(s)
+		}
+	}
+
+	// Data
+	h.offsets[goobj.blkData] = w.writer.offset()
+	for _, list := range lists {
+		for _, s := range list {
+			w.writer.bytes(s.p)
+			if file := s.file(); file != nil {
+				w.writeFile(ctxt, file)
+			}
+		}
+	}
+
+	// Blocks used only by tools (objdump, nm).
+
+	// Referenced symbol names from other packages
+	h.offsets[goobj.blkRefName] = w.writer.offset()
+	w.refNames()
+
+	h.offsets[goobj.blkEnd] = w.writer.offset()
+
+	// Fix up block offsets in the header
+	end := start + i64(w.writer.offset())
+	b.mustSeek(start, 0)
+	h.write(w.writer)
+	b.mustSeek(end, 0)
+}
+
+struct Writer {
+	pub writer *goobj.Writer
+	filebuf []byte
+	ctxt    *Link
+	pkgpath string   // the package import path (escaped), "" if unknown
+	pkglist []string // list of packages referenced, indexed by ctxt.pkgIdx
+
+	// scratch space for writing (the Write methods escape
+	// as they are interface calls)
+	tmpSym      goobj.Sym
+	tmpReloc    goobj.Reloc
+	tmpAux      goobj.Aux
+	tmpHash64   goobj.Hash64Type
+	tmpHash     goobj.HashType
+	tmpRefFlags goobj.RefFlags
+	tmpRefName  goobj.RefName
+
+	pub fn addString(a0 string) { self.writer.addString(a0) }
+
+	pub fn stringRef(a0 string) { self.writer.stringRef(a0) }
+
+	pub fn rawString(a0 string) { self.writer.rawString(a0) }
+
+	pub fn bytes(a0 []byte) { self.writer.bytes(a0) }
+
+	pub fn uint64(a0 u64) { self.writer.uint64(a0) }
+
+	pub fn uint32(a0 u32) { self.writer.uint32(a0) }
+
+	pub fn uint16(a0 u16) { self.writer.uint16(a0) }
+
+	pub fn uint8(a0 u8) { self.writer.uint8(a0) }
+
+	pub fn offset() u32 { return self.writer.offset() }
+
+	// prepare package index list
+	mut fn init() {
+		self.pkglist = make([]string, len(self.ctxt.pkgIdx)+1)
+		self.pkglist[0] = "" // dummy invalid package for index 0
+		for pkg, i := range self.ctxt.pkgIdx {
+			self.pkglist[i] = pkg
+		}
+	}
+
+	mut fn writeFile(ctxt *Link, file *FileInfo) {
+		f, err := os.open(file.name).get()
+		if err != nil {
+			ctxt.diag("%v", err)
+			return
+		}
+		defer f.close()
+		if self.filebuf == nil {
+			self.filebuf = make([]byte, 1024)
+		}
+		buf := self.filebuf
+		written := i64(0)
+		for {
+			n, err := f.read(buf)
+			self.writer.bytes(buf[:n])
+			written += i64(n)
+			if err == io.eof {
+				break
+			}
+			if err != nil {
+				ctxt.diag("%v", err)
+				return
+			}
+		}
+		if written != file.size {
+			ctxt.diag("copy %s: unexpected length %d != %d", file.name, written, file.size)
+		}
+	}
+
+	pub mut fn stringTable() {
+		self.writer.addString("")
+		for _, p := range self.ctxt.imports {
+			self.writer.addString(p.pkg)
+		}
+		for _, pkg := range self.pkglist {
+			self.writer.addString(pkg)
+		}
+		self.ctxt.traverseSyms(traverseAll, fn(s *LSym) {
+			// Don't put names of builtins into the string table (to save
+			// space).
+			if s.pkgIdx == goobj.pkgIdxBuiltin {
+				return
+			}
+			// TODO: this includes references of indexed symbols from other packages,
+			// for which the linker doesn't need the name. Consider moving them to
+			// a separate block (for tools only).
+			if self.ctxt.flag_noRefName && s.pkgIdx < goobj.pkgIdxSpecial {
+				// Don't include them if Flag_noRefName
+				return
+			}
+			if strings.hasPrefix(s.name, `"".`) {
+				self.ctxt.diag("unqualified symbol name: %v", s.name)
+			}
+			self.writer.addString(trimInlineHash(s.name))
+		})
+
+		// All filenames are in the postable.
+		for _, f := range self.ctxt.posTable.fileTable() {
+			self.writer.addString(filepath.toSlash(f))
+		}
+	}
+
+	pub mut fn sym(s *LSym) {
+		name := s.name
+		abi := u16(s.attribute.ABI())
+		if s.attribute.static() {
+			abi = goobj.symABIstatic
+		}
+		flag := u8(0)
+		if s.attribute.duplicateOK() {
+			flag |= goobj.symFlagDupok
+		}
+		if s.attribute.local() {
+			flag |= goobj.symFlagLocal
+		}
+		if s.attribute.makeTypelink() {
+			flag |= goobj.symFlagTypelink
+		}
+		if s.attribute.leaf() {
+			flag |= goobj.symFlagLeaf
+		}
+		if s.attribute.noSplit() {
+			flag |= goobj.symFlagNoSplit
+		}
+		if s.attribute.reflectMethod() {
+			flag |= goobj.symFlagReflectMethod
+		}
+		if strings.hasPrefix(s.name, "type:") && s.name[5] != '.' && s.Type == objabi.srodata {
+			flag |= goobj.symFlagGoType
+		}
+		flag2 := u8(0)
+		if s.attribute.usedInIface() {
+			flag2 |= goobj.symFlagUsedInIface
+		}
+		if strings.hasPrefix(s.name, "go:itab.") && s.Type == objabi.srodata {
+			flag2 |= goobj.symFlagItab
+		}
+		if strings.hasPrefix(s.name, self.ctxt.pkgpath) && strings.hasPrefix(s.name[len(self.ctxt.pkgpath):], ".") && strings.hasPrefix(s.name[len(self.ctxt.pkgpath)+1:], objabi.globalDictPrefix) {
+			flag2 |= goobj.symFlagDict
+		}
+		if s.attribute.isPkgInit() {
+			flag2 |= goobj.symFlagPkgInit
+		}
+		if s.attribute.isLinkname() || name == "main.main" {
+			// The runtime linknames main.main.
+			flag2 |= goobj.symFlagLinkname
+		}
+		if s.attribute.isLinknameStd() {
+			flag2 |= goobj.symFlagLinknameStd
+		}
+		if s.attribute.ABIWrapper() {
+			flag2 |= goobj.symFlagABIWrapper
+		}
+		if s.Func() != nil && s.Func().wasmExport != nil {
+			flag2 |= goobj.symFlagWasmExport
+		}
+		if strings.hasPrefix(name, "gofile..") {
+			name = filepath.toSlash(name)
+		}
+		align := u32(s.align)
+		if s.attribute.contentAddressable() && s.size != 0 && align == 0 && s.Type != objabi.stext && s.Type != objabi.stextfips {
+			// The linker applies a default alignment for text symbols, so they are okay.
+			// TODO: Check that alignment is set for all symbols.
+			self.ctxt.diag("%s: is content-addressable but alignment is not set (size is %d)", s.name, s.size)
+		}
+		if s.size > maxSymSize {
+			self.ctxt.diag("%s: symbol too large (%d bytes > %d bytes)", s.name, s.size, maxSymSize)
+		}
+		o := &self.tmpSym
+		o.setName(trimInlineHash(name), self.writer)
+		o.setABI(abi)
+		o.setType(u8(s.Type))
+		o.setFlag(flag)
+		o.setFlag2(flag2)
+		o.setSiz(u32(s.size))
+		o.setAlign(align)
+		o.write(self.writer)
+	}
+
+	pub mut fn hash64(s *LSym) {
+		if !s.attribute.contentAddressable() || len(s.r) != 0 {
+			panic("Hash of non-content-addressable symbol")
+		}
+		self.tmpHash64 = contentHash64(s)
+		self.writer.bytes(self.tmpHash64[:])
+	}
+
+	pub mut fn hash(s *LSym) {
+		if !s.attribute.contentAddressable() {
+			panic("Hash of non-content-addressable symbol")
+		}
+		self.tmpHash = self.contentHash(s)
+		self.writer.bytes(self.tmpHash[:])
+	}
+
+	// Compute the content hash for a content-addressable symbol.
+	// We build a content hash based on its content and relocations.
+	// Depending on the category of the referenced symbol, we choose
+	// different hash algorithms such that the hash is globally
+	// consistent.
+	//   - For referenced content-addressable symbol, its content hash
+	//     is globally consistent.
+	//   - For package symbol and builtin symbol, its local index is
+	//     globally consistent.
+	//   - For non-package symbol, its fully-expanded name is globally
+	//     consistent. For now, we require we know the current package
+	//     path so we can always expand symbol names. (Otherwise,
+	//     symbols with relocations are not considered hashable.)
+	//
+	// For now, we assume there is no circular dependencies among
+	// hashed symbols.
+	mut fn contentHash(s *LSym) goobj.HashType {
+		h := hash.new32()
+		var tmp [14]byte
+
+		// Include the size of the symbol in the hash.
+		// This preserves the length of symbols, preventing the following two symbols
+		// from hashing the same:
+		//
+		//    [2]int{1,2} ≠ [10]int{1,2,0,0,0...}
+		//
+		// In this case, if the smaller symbol is alive, the larger is not kept unless
+		// needed.
+		binary.littleEndian.putUint64(tmp[:8], u64(s.size))
+		// Some symbols require being in separate sections.
+		tmp[8] = contentHashSection(s)
+		h.write(tmp[:9])
+
+		if s.Type == objabi.stext || s.Type == objabi.stextfips {
+			// We don't want to combine irrelevant functions.
+			// Include the name to distinguish, without the temporary
+			// inline hash, so different inlined copies do get a chance
+			// to be combined.
+			io.writeString(h, trimInlineHash(s.name))
+		}
+
+		// The compiler trims trailing zeros _sometimes_. We just do
+		// it always.
+		h.write(bytes.trimRight(s.p, "\x00"))
+		for i := range s.r {
+			r := &s.r[i]
+			binary.littleEndian.putUint32(tmp[:4], u32(r.off))
+			tmp[4] = r.siz
+			tmp[5] = u8(r.Type)
+			binary.littleEndian.putUint64(tmp[6:14], u64(r.add))
+			h.write(tmp[:])
+			rs := r.sym
+			if rs == nil {
+				// marker relocation
+				io.writeString(h, "nil symbol")
+				continue
+			}
+			if rs == s {
+				io.writeString(h, "self symbol")
+				continue
+				// TODO: mutual recursion?
+			}
+			switch rs.pkgIdx {
+			case goobj.pkgIdxHashed64:
+				h.write([]byte([0]))
+				t := contentHash64(rs)
+				h.write(t[:])
+			case goobj.pkgIdxHashed:
+				h.write([]byte([1]))
+				t := self.contentHash(rs)
+				h.write(t[:])
+			case goobj.pkgIdxNone:
+				h.write([]byte([2]))
+				io.writeString(h, rs.name) // name is already expanded at this point
+			case goobj.pkgIdxBuiltin:
+				h.write([]byte([3]))
+				binary.littleEndian.putUint32(tmp[:4], u32(rs.symIdx))
+				h.write(tmp[:4])
+			case goobj.pkgIdxSelf:
+				io.writeString(h, self.pkgpath)
+				binary.littleEndian.putUint32(tmp[:4], u32(rs.symIdx))
+				h.write(tmp[:4])
+			default:
+				io.writeString(h, rs.pkg)
+				binary.littleEndian.putUint32(tmp[:4], u32(rs.symIdx))
+				h.write(tmp[:4])
+			}
+		}
+		var b goobj.HashType
+		copy(b[:], h.sum(nil))
+		return b
+	}
+
+	pub mut fn reloc(r *Reloc) {
+		o := &self.tmpReloc
+		o.setOff(r.off)
+		o.setSiz(r.siz)
+		o.setType(u16(r.Type))
+		o.setAdd(r.add)
+		o.setSym(makeSymRef(r.sym))
+		o.write(self.writer)
+	}
+
+	mut fn aux1(typ u8, rs *LSym) {
+		o := &self.tmpAux
+		o.setType(typ)
+		o.setSym(makeSymRef(rs))
+		o.write(self.writer)
+	}
+
+	pub mut fn aux(s *LSym) {
+		if s.gotype != nil {
+			self.aux1(goobj.auxGotype, s.gotype)
+		}
+		if fn_ := s.Func(); fn_ != nil {
+			self.aux1(goobj.auxFuncInfo, fn_.funcInfoSym)
+
+			for _, d := range fn_.pcln.funcdata {
+				self.aux1(goobj.auxFuncdata, d)
+			}
+
+			if fn_.dwarfInfoSym != nil && fn_.dwarfInfoSym.size != 0 {
+				self.aux1(goobj.auxDwarfInfo, fn_.dwarfInfoSym)
+			}
+			if fn_.dwarfLocSym != nil && fn_.dwarfLocSym.size != 0 {
+				self.aux1(goobj.auxDwarfLoc, fn_.dwarfLocSym)
+			}
+			if fn_.dwarfRangesSym != nil && fn_.dwarfRangesSym.size != 0 {
+				self.aux1(goobj.auxDwarfRanges, fn_.dwarfRangesSym)
+			}
+			if fn_.dwarfDebugLinesSym != nil && fn_.dwarfDebugLinesSym.size != 0 {
+				self.aux1(goobj.auxDwarfLines, fn_.dwarfDebugLinesSym)
+			}
+			if fn_.pcln.pcsp != nil && fn_.pcln.pcsp.size != 0 {
+				self.aux1(goobj.auxPcsp, fn_.pcln.pcsp)
+			}
+			if fn_.pcln.pcfile != nil && fn_.pcln.pcfile.size != 0 {
+				self.aux1(goobj.auxPcfile, fn_.pcln.pcfile)
+			}
+			if fn_.pcln.pcline != nil && fn_.pcln.pcline.size != 0 {
+				self.aux1(goobj.auxPcline, fn_.pcln.pcline)
+			}
+			if fn_.pcln.pcinline != nil && fn_.pcln.pcinline.size != 0 {
+				self.aux1(goobj.auxPcinline, fn_.pcln.pcinline)
+			}
+			if fn_.sehUnwindInfoSym != nil && fn_.sehUnwindInfoSym.size != 0 {
+				self.aux1(goobj.auxSehUnwindInfo, fn_.sehUnwindInfoSym)
+			}
+			for _, pcSym := range fn_.pcln.pcdata {
+				self.aux1(goobj.auxPcdata, pcSym)
+			}
+			if fn_.wasmImport != nil {
+				if fn_.wasmImport.auxSym.size == 0 {
+					panic("wasmimport aux sym must have non-zero size")
+				}
+				self.aux1(goobj.auxWasmImport, fn_.wasmImport.auxSym)
+			}
+			if fn_.wasmExport != nil {
+				self.aux1(goobj.auxWasmType, fn_.wasmExport.auxSym)
+			}
+		} else if v := s.varInfo(); v != nil {
+			if v.dwarfInfoSym != nil && v.dwarfInfoSym.size != 0 {
+				self.aux1(goobj.auxDwarfInfo, v.dwarfInfoSym)
+			}
+		}
+	}
+
+	// Emits flags of referenced indexed symbols.
+	mut fn refFlags() {
+		seen := make(map<*LSym, bool>)
+		self.ctxt.traverseSyms(traverseRefs, fn(rs *LSym) { // only traverse refs, not auxs, as tools don't need auxs
+			switch rs.pkgIdx {
+			case goobj.pkgIdxNone, goobj.pkgIdxHashed64, goobj.pkgIdxHashed, goobj.pkgIdxBuiltin, goobj.pkgIdxSelf: // not an external indexed reference
+				return
+			case goobj.pkgIdxInvalid:
+				panic("unindexed symbol reference")
+			}
+			if seen[rs] {
+				return
+			}
+			seen[rs] = true
+			symref := makeSymRef(rs)
+			flag2 := u8(0)
+			if rs.attribute.usedInIface() {
+				flag2 |= goobj.symFlagUsedInIface
+			}
+			if flag2 == 0 {
+				return // no need to write zero flags
+			}
+			o := &self.tmpRefFlags
+			o.setSym(symref)
+			o.setFlag2(flag2)
+			o.write(self.writer)
+		})
+	}
+
+	// Emits names of referenced indexed symbols, used by tools (objdump, nm)
+	// only.
+	mut fn refNames() {
+		if self.ctxt.flag_noRefName {
+			return
+		}
+		seen := make(map<*LSym, bool>)
+		self.ctxt.traverseSyms(traverseRefs, fn(rs *LSym) { // only traverse refs, not auxs, as tools don't need auxs
+			switch rs.pkgIdx {
+			case goobj.pkgIdxNone, goobj.pkgIdxHashed64, goobj.pkgIdxHashed, goobj.pkgIdxBuiltin, goobj.pkgIdxSelf: // not an external indexed reference
+				return
+			case goobj.pkgIdxInvalid:
+				panic("unindexed symbol reference")
+			}
+			if seen[rs] {
+				return
+			}
+			seen[rs] = true
+			symref := makeSymRef(rs)
+			o := &self.tmpRefName
+			o.setSym(symref)
+			o.setName(rs.name, self.writer)
+			o.write(self.writer)
+		})
+		// TODO: output in sorted order?
+		// Currently tools (cmd/internal/goobj package) doesn't use mmap,
+		// and it just read it into a map in memory upfront. If it uses
+		// mmap, if the output is sorted, it probably could avoid reading
+		// into memory and just do lookups in the mmap'd object file.
+	}
+}
+
+var inlHashLen = base64.stdEncoding.encodedLen(8)
+
+// TrimInlineHash strips the content hash of inlined call stacks from a symbol name.
+pub fn trimInlineHash(name string) string {
+	// The inline hash is in the form of #NNNN#, where NNNN is
+	// the base64 encoding of a 8-byte hash value.
+	a, b, ok := stringsCut(name, "#")
+	if !ok {
+		return name
+	}
+	if len(b) < inlHashLen+1 || b[inlHashLen] != '#' {
+		return name
+	}
+	return a + b[inlHashLen+1:]
+}
+
+// MaxSymSize is the maximum data section size permitted by the linker
+// (see issue #9862).
+pub const maxSymSize = i64(2e9) // 2 GB (or so; looks better in errors than 2^31)
+
+// contentHashSection returns a mnemonic for s's section.
+// The goal is to prevent content-addressability from moving symbols between sections.
+// contentHashSection only distinguishes between sets of sections for which this matters.
+// Allowing flexibility increases the effectiveness of content-addressability.
+// But in some cases, such as doing addressing based on a base symbol,
+// we need to ensure that a symbol is always in a particular section.
+// Some of these conditions are duplicated in cmd/link/internal/ld.(*Link).symtab.
+// TODO: instead of duplicating them, have the compiler decide where symbols go.
+fn contentHashSection(s *LSym) byte {
+	if s.Type == objabi.stext {
+		return 't'
+	}
+	if s.Type == objabi.stextfips {
+		return 'f'
+	}
+	if s.attribute.isPcdata() {
+		return 'P'
+	}
+	name := s.name
+	if strings.hasPrefix(name, "gcargs.") ||
+		strings.hasPrefix(name, "gclocals.") ||
+		strings.hasPrefix(name, "gclocals·") ||
+		strings.hasSuffix(name, ".opendefer") ||
+		strings.hasSuffix(name, ".arginfo0") ||
+		strings.hasSuffix(name, ".arginfo1") ||
+		strings.hasSuffix(name, ".argliveinfo") ||
+		strings.hasSuffix(name, ".wrapinfo") ||
+		strings.hasSuffix(name, ".args_stackmap") ||
+		strings.hasSuffix(name, ".stkobj") {
+		return 'F' // go:func.* or go:funcrel.*
+	}
+	if strings.hasPrefix(name, "type:") {
+		return 'T'
+	}
+	return 0
+}
+
+fn contentHash64(s *LSym) goobj.Hash64Type {
+	if contentHashSection(s) != 0 {
+		panic("short hash of non-default-section sym " + s.name)
+	}
+	var b goobj.Hash64Type
+	copy(b[:], s.p)
+	return b
+}
+
+fn makeSymRef(s *LSym) goobj.SymRef {
+	if s == nil {
+		return goobj.SymRef()
+	}
+	if s.pkgIdx == 0 || !s.attribute.indexed() {
+		fmt.printf("unindexed symbol reference: %v\n", s)
+		panic("unindexed symbol reference")
+	}
+	return goobj.SymRef(pkgIdx: u32(s.pkgIdx), symIdx: u32(s.symIdx))
+}
+
+// return the number of aux symbols s have.
+fn nAuxSym(s *LSym) int {
+	n := 0
+	if s.gotype != nil {
+		n++
+	}
+	if fn_ := s.Func(); fn_ != nil {
+		// FuncInfo is an aux symbol, each Funcdata is an aux symbol
+		n += 1 + len(fn_.pcln.funcdata)
+		if fn_.dwarfInfoSym != nil && fn_.dwarfInfoSym.size != 0 {
+			n++
+		}
+		if fn_.dwarfLocSym != nil && fn_.dwarfLocSym.size != 0 {
+			n++
+		}
+		if fn_.dwarfRangesSym != nil && fn_.dwarfRangesSym.size != 0 {
+			n++
+		}
+		if fn_.dwarfDebugLinesSym != nil && fn_.dwarfDebugLinesSym.size != 0 {
+			n++
+		}
+		if fn_.pcln.pcsp != nil && fn_.pcln.pcsp.size != 0 {
+			n++
+		}
+		if fn_.pcln.pcfile != nil && fn_.pcln.pcfile.size != 0 {
+			n++
+		}
+		if fn_.pcln.pcline != nil && fn_.pcln.pcline.size != 0 {
+			n++
+		}
+		if fn_.pcln.pcinline != nil && fn_.pcln.pcinline.size != 0 {
+			n++
+		}
+		if fn_.sehUnwindInfoSym != nil && fn_.sehUnwindInfoSym.size != 0 {
+			n++
+		}
+		n += len(fn_.pcln.pcdata)
+		if fn_.wasmImport != nil {
+			if fn_.wasmImport.auxSym == nil || fn_.wasmImport.auxSym.size == 0 {
+				panic("wasmimport aux sym must exist and have non-zero size")
+			}
+			n++
+		}
+		if fn_.wasmExport != nil {
+			n++
+		}
+	} else if v := s.varInfo(); v != nil {
+		if v.dwarfInfoSym != nil && v.dwarfInfoSym.size != 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// generate symbols for FuncInfo.
+fn genFuncInfoSyms(ctxt *Link) {
+	infosyms := make([]*LSym, 0, len(ctxt.text))
+	var b bytes.Buffer
+	symidx := i32(len(ctxt.defs))
+	for _, s := range ctxt.text {
+		fn_ := s.Func()
+		if fn_ == nil {
+			continue
+		}
+		o := goobj.FuncInfo(
+			args:      u32(fn_.args),
+			locals:    u32(fn_.locals),
+			funcID:    fn_.funcID,
+			funcFlag:  fn_.funcFlag,
+			startLine: fn_.startLine,
+		)
+		pc := &fn_.pcln
+		i := 0
+		o.file = make([]goobj.CUFileIndex, len(pc.usedFiles))
+		for f := range pc.usedFiles {
+			o.file[i] = f
+			i++
+		}
+		sort.slice(o.file, fn(i, j int) bool { return o.file[i] < o.file[j] })
+		o.inlTree = make([]goobj.InlTreeNode, len(pc.inlTree.nodes))
+		for i, inl := range pc.inlTree.nodes {
+			f, l := ctxt.getFileIndexAndLine(inl.pos)
+			o.inlTree[i] = goobj.InlTreeNode(
+				parent:   i32(inl.parent),
+				file:     goobj.CUFileIndex(f),
+				line:     l,
+				Func:     makeSymRef(inl.Func),
+				parentPC: inl.parentPC,
+			)
+		}
+
+		o.write(&b)
+		p := b.bytes()
+		isym := &LSym(
+			Type:   objabi.sdata, // for now, I don't think it matters
+			pkgIdx: goobj.pkgIdxSelf,
+			symIdx: symidx,
+			p:      append([]byte(nil), p...),
+			size:   i64(len(p)),
+		)
+		isym.attribute.set(attrIndexed, true)
+		symidx++
+		infosyms = append(infosyms, isym)
+		fn_.funcInfoSym = isym
+		b.reset()
+
+		auxsyms := []*LSym([fn_.dwarfRangesSym, fn_.dwarfLocSym, fn_.dwarfDebugLinesSym, fn_.dwarfInfoSym])
+		if wi := fn_.wasmImport; wi != nil {
+			auxsyms = append(auxsyms, wi.auxSym)
+		}
+		if we := fn_.wasmExport; we != nil {
+			auxsyms = append(auxsyms, we.auxSym)
+		}
+		for _, s := range auxsyms {
+			if s == nil || s.size == 0 {
+				continue
+			}
+			if s.attribute.onList() {
+				panic("a symbol is added to defs multiple times")
+			}
+			s.pkgIdx = goobj.pkgIdxSelf
+			s.symIdx = symidx
+			s.attribute.set(attrIndexed, true)
+			s.attribute.set(attrOnList, true)
+			symidx++
+			infosyms = append(infosyms, s)
+		}
+	}
+	ctxt.defs = append(ctxt.defs, infosyms...)
+}
+
+fn writeAuxSymDebug(ctxt *Link, par *LSym, aux *LSym) {
+	// Most aux symbols (ex: funcdata) are not interesting--
+	// pick out just the DWARF ones for now.
+	switch aux.Type {
+	case objabi.sdwarfloc,
+		objabi.sdwarffcn,
+		objabi.sdwarfabsfcn,
+		objabi.sdwarflines,
+		objabi.sdwarfrange,
+		objabi.sdwarfvar:
+	default:
+		return
+	}
+	ctxt.writeSymDebugNamed(aux, "aux for "+par.name)
+}
+
+fn debugAsmEmit(ctxt *Link) {
+	if ctxt.debugasm > 0 {
+		ctxt.traverseSyms(traverseDefs, ctxt.writeSymDebug)
+		if ctxt.debugasm > 1 {
+			fn_ := fn(par *LSym, aux *LSym) {
+				writeAuxSymDebug(ctxt, par, aux)
+			}
+			ctxt.traverseAuxSyms(traverseAux, fn_)
+		}
+	}
+}
+
+// relocByOffCmp compare relocations by their offsets.
+fn relocByOffCmp(x, y Reloc) int {
+	return cmp.compare(x.off, y.off)
+}

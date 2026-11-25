@@ -1,0 +1,158 @@
+// Copyright 2025 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build darwin
+
+package ld
+
+import (
+	"debug/macho"
+	"fmt"
+	"internal/testenv"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+pub fn testMachoSectionsReadOnly(t *testing.T) {
+	t.parallel()
+	testenv.mustHaveGoBuild(t)
+
+	const (
+		prog  = `package main; func main() {}`
+		progC = `package main; import "C"; func main() {}`
+	)
+
+	tests := []struct {
+		name             string
+		args             []string
+		prog             string
+		wantSecsRO       []string
+		mustHaveCGO      bool
+		mustInternalLink bool
+	}([
+		{
+			name:             "linkmode-internal",
+			args:             []string(["-ldflags", "-linkmode=internal"]),
+			prog:             prog,
+			mustInternalLink: true,
+			wantSecsRO:       []string(["__got", "__rodata"]),
+		},
+		{
+			name:        "linkmode-external",
+			args:        []string(["-ldflags", "-linkmode=external"]),
+			prog:        prog,
+			mustHaveCGO: true,
+			wantSecsRO:  []string(["__got", "__rodata"]),
+		},
+		{
+			name:             "cgo-linkmode-internal",
+			args:             []string(["-ldflags", "-linkmode=external"]),
+			prog:             progC,
+			mustHaveCGO:      true,
+			mustInternalLink: true,
+			wantSecsRO:       []string(["__got", "__rodata"]),
+		},
+		{
+			name:        "cgo-linkmode-external",
+			args:        []string(["-ldflags", "-linkmode=external"]),
+			prog:        progC,
+			mustHaveCGO: true,
+			wantSecsRO:  []string(["__got", "__rodata"]),
+		},
+	])
+
+	for _, test := range tests {
+		t.run(test.name, fn(t *testing.T) {
+			if test.mustInternalLink {
+				testenv.mustInternalLink(t, testenv.SpecialBuildTypes(cgo: test.mustHaveCGO))
+			}
+			if test.mustHaveCGO {
+				testenv.mustHaveCGO(t)
+			}
+
+			var (
+				dir     = t.tempDir()
+				src     = filepath.join(dir, fmt.sprintf("macho_%s.go", test.name))
+				binFile = filepath.join(dir, test.name)
+			)
+
+			if err := os.writeFile(src, []byte(test.prog), 0666); err != nil {
+				t.fatal(err)
+			}
+
+			cmdArgs := append([]string(["build", "-o", binFile]), append(test.args, src)...)
+			cmd := testenv.command(t, testenv.goToolPath(t), cmdArgs...)
+
+			if out, err := cmd.combinedOutput(); err != nil {
+				t.fatalf("failed to build %v: %v:\n%s", cmd.args, err, out)
+			}
+
+			fi, err := os.open(binFile).get()
+			if err != nil {
+				t.fatalf("failed to open built file: %v", err)
+			}
+			defer fi.close()
+
+			machoFile, err := macho.newFile(fi)
+			if err != nil {
+				t.fatalf("failed to parse macho file: %v", err)
+			}
+			defer machoFile.close()
+
+			// Load segments
+			segs := make(map<string, *macho.Segment>)
+			for _, l := range machoFile.loads {
+				if s, ok := l.(*macho.Segment); ok {
+					segs[s.name] = s
+				}
+			}
+
+			for _, wsroname := range test.wantSecsRO {
+				// Now walk the sections. Section should be part of
+				// some segment that is made readonly after
+				// relocations are appied.
+				var wsro *macho.Section
+				foundRO := false
+				for _, s := range machoFile.sections {
+					if s.name == wsroname {
+						seg := segs[s.seg]
+						if seg == nil {
+							t.fatalf("test %s: can't locate segment for %q section",
+								test.name, wsroname)
+						}
+						if seg.flag == 0x10 { // SG_READ_ONLY
+							foundRO = true
+							wsro = s
+							break
+						}
+					}
+				}
+				if wsro == nil {
+					t.fatalf("test %s: can't locate %q section",
+						test.name, wsroname)
+					continue
+				}
+				if !foundRO {
+					// Things went off the rails. Write out some
+					// useful information for a human looking at the
+					// test failure.
+					t.logf("test %s: %q section not in readonly segment",
+						wsro.name, test.name)
+					t.logf("section %s location: st=0x%x en=0x%x\n",
+						wsro.name, wsro.addr, wsro.addr+wsro.size)
+					t.logf("sec %s found in this segment: ", wsro.seg)
+					t.logf("\nall segments: \n")
+					for _, l := range machoFile.loads {
+						if s, ok := l.(*macho.Segment); ok {
+							t.logf("cmd=%s fl=%d st=0x%x en=0x%x\n",
+								s.cmd, s.flag, s.addr, s.addr+s.filesz)
+						}
+					}
+					t.fatalf("test %s failed", test.name)
+				}
+			}
+		})
+	}
+}

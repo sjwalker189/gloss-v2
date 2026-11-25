@@ -1,0 +1,2752 @@
+// Derived from Inferno utils/6l/obj.c and utils/6l/span.c
+// https://bitbucket.org/inferno-os/inferno-os/src/master/utils/6l/obj.c
+// https://bitbucket.org/inferno-os/inferno-os/src/master/utils/6l/span.c
+//
+//	Copyright © 1994-1999 Lucent Technologies Inc.  All rights reserved.
+//	Portions Copyright © 1995-1997 C H Forsyth (forsyth@terzarima.net)
+//	Portions Copyright © 1997-1999 Vita Nuova Limited
+//	Portions Copyright © 2000-2007 Vita Nuova Holdings Limited (www.vitanuova.com)
+//	Portions Copyright © 2004,2006 Bruce Ellis
+//	Portions Copyright © 2005-2007 C H Forsyth (forsyth@terzarima.net)
+//	Revisions Copyright © 2000-2007 Lucent Technologies Inc. and others
+//	Portions Copyright © 2009 The Go Authors. All rights reserved.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+package ld
+
+import (
+	"bytes"
+	"cmd/glossc/internal/gcprog"
+	"cmd/glossc/internal/objabi"
+	"cmd/glossc/internal/sys"
+	"cmd/glossc/goport/link/loader"
+	"cmd/glossc/goport/link/loadpe"
+	"cmd/glossc/goport/link/sym"
+	"compress/zlib"
+	"debug/elf"
+	"encoding/binary"
+	"fmt"
+	"internal/abi"
+	"log"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+// isRuntimeDepPkg reports whether pkg is the runtime package or its dependency.
+fn isRuntimeDepPkg(pkg string) bool {
+	return objabi.lookupPkgSpecial(pkg).runtime
+}
+
+// Estimate the max size needed to hold any new trampolines created for this function. This
+// is used to determine when the section can be split if it becomes too large, to ensure that
+// the trampolines are in the same section as the function that uses them.
+fn maxSizeTrampolines(ctxt *Link, ldr *loader.Loader, s loader.Sym, isTramp bool) u64 {
+	// If thearch.Trampoline is nil, then trampoline support is not available on this arch.
+	// A trampoline does not need any dependent trampolines.
+	if thearch.trampoline == nil || isTramp {
+		return 0
+	}
+
+	n := u64(0)
+	relocs := ldr.relocs(s)
+	for ri := 0; ri < relocs.count(); ri++ {
+		r := relocs.at(ri)
+		if r.Type().isDirectCallOrJump() {
+			n++
+		}
+	}
+
+	switch {
+	case ctxt.target.isARM():
+		return n * 20 // Trampolines in ARM range from 3 to 5 instructions.
+	case ctxt.target.isARM64():
+		return n * 12 // Trampolines in ARM64 are 3 instructions.
+	case ctxt.target.isLOONG64():
+		return n * 12 // Trampolines in LOONG64 are 3 instructions.
+	case ctxt.target.isPPC64():
+		return n * 16 // Trampolines in PPC64 are 4 instructions.
+	case ctxt.target.isRISCV64():
+		return n * 8 // Trampolines in RISCV64 are 2 instructions.
+	}
+	panic("unreachable")
+}
+
+// Detect too-far jumps in function s, and add trampolines if necessary.
+// ARM, LOONG64, PPC64, PPC64LE and RISCV64 support trampoline insertion for internal
+// and external linking. On PPC64 and PPC64LE the text sections might be split
+// but will still insert trampolines where necessary.
+fn trampoline(ctxt *Link, s loader.Sym) {
+	if thearch.trampoline == nil {
+		return // no need or no support of trampolines on this arch
+	}
+
+	ldr := ctxt.loader
+	relocs := ldr.relocs(s)
+	for ri := 0; ri < relocs.count(); ri++ {
+		r := relocs.at(ri)
+		rt := r.Type()
+		if !rt.isDirectCallOrJump() && !isPLTCall(ctxt.target.arch, rt) {
+			continue
+		}
+		rs := r.sym()
+		if !ldr.attrReachable(rs) || ldr.symType(rs) == sym.sxxx {
+			continue // something is wrong. skip it here and we'll emit a better error later
+		}
+
+		if ldr.symValue(rs) == 0 && ldr.symType(rs) != sym.sdynimport && ldr.symType(rs) != sym.sundefext {
+			// Symbols in the same package are laid out together (if we
+			// don't randomize the function order).
+			// Except that if SymPkg(s) == "", it is a host object symbol
+			// which may call an external symbol via PLT.
+			if ldr.symPkg(s) != "" && ldr.symPkg(rs) == ldr.symPkg(s) && ldr.symType(rs) == ldr.symType(s) && *flagRandLayout == 0 {
+				// RISC-V is only able to reach +/-1MiB via a JAL instruction.
+				// We need to generate a trampoline when an address is
+				// currently unknown.
+				if !ctxt.target.isRISCV64() {
+					continue
+				}
+			}
+			// Runtime packages are laid out together.
+			if isRuntimeDepPkg(ldr.symPkg(s)) && isRuntimeDepPkg(ldr.symPkg(rs)) && *flagRandLayout == 0 {
+				continue
+			}
+		}
+		thearch.trampoline(ctxt, ldr, ri, rs, s)
+	}
+}
+
+// whether rt is a (host object) relocation that will be turned into
+// a call to PLT.
+fn isPLTCall(arch *sys.Arch, rt objabi.RelocType) bool {
+	const pcrel = 1
+	switch u32(arch.family) | u32(rt)<<8 {
+	// ARM64
+	case u32(sys.arm64) | u32(objabi.elfRelocOffset+objabi.RelocType(elf.r_AARCH64_CALL26))<<8,
+		u32(sys.arm64) | u32(objabi.elfRelocOffset+objabi.RelocType(elf.r_AARCH64_JUMP26))<<8,
+		u32(sys.arm64) | u32(objabi.machoRelocOffset+MACHO_ARM64_RELOC_BRANCH26*2+pcrel)<<8:
+		return true
+
+	// ARM
+	case u32(sys.arm) | u32(objabi.elfRelocOffset+objabi.RelocType(elf.r_ARM_CALL))<<8,
+		u32(sys.arm) | u32(objabi.elfRelocOffset+objabi.RelocType(elf.r_ARM_PC24))<<8,
+		u32(sys.arm) | u32(objabi.elfRelocOffset+objabi.RelocType(elf.r_ARM_JUMP24))<<8:
+		return true
+
+	// Loong64
+	case u32(sys.loong64) | u32(objabi.elfRelocOffset+objabi.RelocType(elf.r_LARCH_B26))<<8:
+		return true
+	}
+	// TODO: other architectures.
+	return false
+}
+
+// FoldSubSymbolOffset computes the offset of symbol s to its top-level outer
+// symbol. Returns the top-level symbol and the offset.
+// This is used in generating external relocations.
+pub fn foldSubSymbolOffset(ldr *loader.Loader, s loader.Sym) (loader.Sym, i64) {
+	s_ := s
+	outer := ldr.outerSym(s_)
+	off := i64(0)
+	if outer != 0 {
+		off += ldr.symValue(s_) - ldr.symValue(outer)
+		s_ = outer
+	}
+	return s_, off
+}
+
+// Convert a Go relocation to an external relocation.
+fn extreloc(ctxt *Link, ldr *loader.Loader, s loader.Sym, r loader.Reloc) (loader.ExtReloc, bool) {
+	r_ := r
+	var rr loader.ExtReloc
+	target := &ctxt.target
+	siz := i32(r_.reloc.siz())
+	if siz == 0 { // informational relocation - no work to do
+		return rr, false
+	}
+
+	rt := r_.Type()
+	if rt >= objabi.elfRelocOffset {
+		return rr, false
+	}
+	rr.Type = rt
+	rr.size = u8(siz)
+
+	// TODO(mundaym): remove this special case - see issue 14218.
+	if target.isS390X() {
+		switch rt {
+		case objabi.r_PCRELDBL:
+			rt = objabi.r_PCREL
+		}
+	}
+
+	switch rt {
+	default:
+		return thearch.extreloc(target, ldr, r_, s)
+
+	case objabi.r_TLS_LE, objabi.r_TLS_IE:
+		if target.isElf() {
+			rs := r_.sym()
+			rr.xsym = rs
+			if rr.xsym == 0 {
+				rr.xsym = ctxt.archSyms.tlsg
+			}
+			rr.xadd = r_.reloc.add()
+			break
+		}
+		return rr, false
+
+	case objabi.r_ADDR, objabi.r_PEIMAGEOFF:
+		// set up addend for eventual relocation via outer symbol.
+		rs := r_.sym()
+		if r_.weak() && !ldr.attrReachable(rs) {
+			rs = ctxt.archSyms.unreachableMethod
+		}
+		rs, off := foldSubSymbolOffset(ldr, rs)
+		rr.xadd = r_.reloc.add() + off
+		rr.xsym = rs
+
+	case objabi.r_DWARFSECREF:
+		// On most platforms, the external linker needs to adjust DWARF references
+		// as it combines DWARF sections. However, on Darwin, dsymutil does the
+		// DWARF linking, and it understands how to follow section offsets.
+		// Leaving in the relocation records confuses it (see
+		// https://golang.org/issue/22068) so drop them for Darwin.
+		if target.isDarwin() {
+			return rr, false
+		}
+		rs := r_.sym()
+		rr.xsym = ldr.symSect(rs).sym
+		rr.xadd = r_.reloc.add() + ldr.symValue(rs) - i64(ldr.symSect(rs).vaddr)
+
+	// r.Sym() can be 0 when CALL $(constant) is transformed from absolute PC to relative PC call.
+	case objabi.r_GOTPCREL, objabi.r_CALL, objabi.r_PCREL:
+		rs := r_.sym()
+		if rt == objabi.r_GOTPCREL && target.isDynlinkingGo() && target.isDarwin() && rs != 0 {
+			rr.xadd = r_.reloc.add()
+			rr.xadd -= i64(siz) // relative to address after the relocated chunk
+			rr.xsym = rs
+			break
+		}
+		if rs != 0 && ldr.symType(rs) == sym.sundefext {
+			// pass through to the external linker.
+			rr.xadd = 0
+			if target.isElf() {
+				rr.xadd -= i64(siz)
+			}
+			rr.xsym = rs
+			break
+		}
+		if rs != 0 && (ldr.symSect(rs) != ldr.symSect(s) || rt == objabi.r_GOTPCREL) {
+			// set up addend for eventual relocation via outer symbol.
+			rs := rs
+			rs, off := foldSubSymbolOffset(ldr, rs)
+			rr.xadd = r_.reloc.add() + off
+			rr.xadd -= i64(siz) // relative to address after the relocated chunk
+			rr.xsym = rs
+			break
+		}
+		return rr, false
+
+	case objabi.r_XCOFFREF:
+		return extrelocSimple(ldr, r_), true
+
+	// These reloc types don't need external relocations.
+	case objabi.r_ADDROFF, objabi.r_METHODOFF, objabi.r_ADDRCUOFF,
+		objabi.r_SIZE, objabi.r_CONST, objabi.r_GOTOFF,
+		objabi.r_DWTXTADDR_U1, objabi.r_DWTXTADDR_U2,
+		objabi.r_DWTXTADDR_U3, objabi.r_DWTXTADDR_U4:
+		return rr, false
+	}
+	return rr, true
+}
+
+// ExtrelocSimple creates a simple external relocation from r, with the same
+// symbol and addend.
+pub fn extrelocSimple(ldr *loader.Loader, r loader.Reloc) loader.ExtReloc {
+	r_ := r
+	var rr loader.ExtReloc
+	rs := r_.sym()
+	rr.xsym = rs
+	rr.xadd = r_.reloc.add()
+	rr.Type = r_.Type()
+	rr.size = r_.reloc.siz()
+	return rr
+}
+
+// ExtrelocViaOuterSym creates an external relocation from r targeting the
+// outer symbol and folding the subsymbol's offset into the addend.
+pub fn extrelocViaOuterSym(ldr *loader.Loader, r loader.Reloc, s loader.Sym) loader.ExtReloc {
+	r_ := r
+	// set up addend for eventual relocation via outer symbol.
+	var rr loader.ExtReloc
+	rs := r_.sym()
+	rs, off := foldSubSymbolOffset(ldr, rs)
+	rr.xadd = r_.reloc.add() + off
+	rst := ldr.symType(rs)
+	if rst != sym.shostobj && rst != sym.sdynimport && rst != sym.sundefext && ldr.symSect(rs) == nil {
+		ldr.errorf(s, "missing section for %s", ldr.symName(rs))
+	}
+	rr.xsym = rs
+	rr.Type = r_.Type()
+	rr.size = r_.reloc.siz()
+	return rr
+}
+
+// relocSymState hold state information needed when making a series of
+// successive calls to relocsym(). The items here are invariant
+// (meaning that they are set up once initially and then don't change
+// during the execution of relocsym), with the exception of a slice
+// used to facilitate batch allocation of external relocations. Calls
+// to relocsym happen in parallel; the assumption is that each
+// parallel thread will have its own state object.
+struct RelocSymState {
+	target *Target
+	ldr    *loader.Loader
+	err    *ErrorReporter
+	syms   *ArchSyms
+
+	// relocsym resolve relocations in "s", updating the symbol's content
+	// in "P".
+	// The main loop walks through the list of relocations attached to "s"
+	// and resolves them where applicable. Relocations are often
+	// architecture-specific, requiring calls into the 'archreloc' and/or
+	// 'archrelocvariant' functions for the architecture. When external
+	// linking is in effect, it may not be  possible to completely resolve
+	// the address/offset for a symbol, in which case the goal is to lay
+	// the groundwork for turning a given relocation into an external reloc
+	// (to be applied by the external linker). For more on how relocations
+	// work in general, see
+	//
+	//	"Linkers and Loaders", by John R. Levine (Morgan Kaufmann, 1999), ch. 7
+	//
+	// This is a performance-critical function for the linker; be careful
+	// to avoid introducing unnecessary allocations in the main loop.
+	mut fn relocsym(s loader.Sym, P []byte) {
+		ldr := self.ldr
+		relocs := ldr.relocs(s)
+		if relocs.count() == 0 {
+			return
+		}
+		target := self.target
+		syms := self.syms
+		nExtReloc := 0 // number of external relocations
+		for ri := 0; ri < relocs.count(); ri++ {
+			r := relocs.at(ri)
+			off := r.reloc.off()
+			siz := i32(r.reloc.siz())
+			rs := r.sym()
+			rt := r.Type()
+			weak := r.weak()
+			if off < 0 || off+siz > i32(len(P)) {
+				rname := ""
+				if rs != 0 {
+					rname = ldr.symName(rs)
+				}
+				self.err.errorReporter.errorf(s, "invalid relocation %s: %d+%d not in [%d,%d)", rname, off, siz, 0, len(P))
+				continue
+			}
+			if siz == 0 { // informational relocation - no work to do
+				continue
+			}
+
+			var rst sym.SymKind
+			if rs != 0 {
+				rst = ldr.symType(rs)
+			}
+
+			if rs != 0 && (rst == sym.sxxx || rst == sym.sxref) {
+				// When putting the runtime but not main into a shared library
+				// these symbols are undefined and that's OK.
+				if target.isShared() || target.isPlugin() {
+					if ldr.symName(rs) == "main.main" || (!target.isPlugin() && ldr.symName(rs) == "main..inittask") {
+						sb := ldr.makeSymbolUpdater(rs)
+						sb.setType(sym.sdynimport)
+					} else if strings.hasPrefix(ldr.symName(rs), "go:info.") {
+						// Skip go.info symbols. They are only needed to communicate
+						// DWARF info between the compiler and linker.
+						continue
+					}
+				} else if target.isPPC64() && ldr.symName(rs) == ".TOC." {
+					// TOC symbol doesn't have a type but we do assign a value
+					// (see the address pass) and we can resolve it.
+					// TODO: give it a type.
+				} else {
+					self.err.errorUnresolved(ldr, s, rs)
+					continue
+				}
+			}
+
+			if rt >= objabi.elfRelocOffset {
+				continue
+			}
+
+			// We need to be able to reference dynimport symbols when linking against
+			// shared libraries, and AIX, Darwin, OpenBSD and Solaris always need it.
+			if !target.isAIX() && !target.isDarwin() && !target.isSolaris() && !target.isOpenbsd() && rs != 0 && rst == sym.sdynimport && !target.isDynlinkingGo() && !ldr.attrSubSymbol(rs) {
+				if !(target.isPPC64() && target.isExternal() && ldr.symName(rs) == ".TOC.") {
+					self.err.errorReporter.errorf(s, "unhandled relocation for %s (type %d (%s) rtype %d (%s))", ldr.symName(rs), rst, rst, rt, sym.relocName(target.arch, rt))
+				}
+			}
+			if rs != 0 && rst != sym.stlsbss && !weak && rt != objabi.r_METHODOFF && !ldr.attrReachable(rs) {
+				self.err.errorReporter.errorf(s, "unreachable sym in relocation: %s", ldr.symName(rs))
+			}
+
+			var rv sym.RelocVariant
+			if target.isPPC64() || target.isS390X() {
+				rv = ldr.relocVariant(s, ri)
+			}
+
+			// TODO(mundaym): remove this special case - see issue 14218.
+			if target.isS390X() {
+				switch rt {
+				case objabi.r_PCRELDBL:
+					rt = objabi.r_PCREL
+					rv = sym.rv_390_DBL
+				case objabi.r_CALL:
+					rv = sym.rv_390_DBL
+				}
+			}
+
+			var o i64
+			switch rt {
+			default:
+				switch siz {
+				default:
+					self.err.errorReporter.errorf(s, "bad reloc size %#x for %s", u32(siz), ldr.symName(rs))
+				case 1:
+					o = i64(P[off])
+				case 2:
+					o = i64(target.arch.byteOrder.uint16(P[off:]))
+				case 4:
+					o = i64(target.arch.byteOrder.uint32(P[off:]))
+				case 8:
+					o = i64(target.arch.byteOrder.uint64(P[off:]))
+				}
+				out, n, ok := thearch.archreloc(target, ldr, syms, r, s, o)
+				if target.isExternal() {
+					nExtReloc += n
+				}
+				if ok {
+					o = out
+				} else {
+					self.err.errorReporter.errorf(s, "unknown reloc to %v: %d (%s)", ldr.symName(rs), rt, sym.relocName(target.arch, rt))
+				}
+			case objabi.r_TLS_LE:
+				if target.isExternal() && target.isElf() {
+					nExtReloc++
+					o = 0
+					if !target.isAMD64() {
+						o = r.reloc.add()
+					}
+					break
+				}
+
+				if target.isElf() && target.isARM() {
+					// On ELF ARM, the thread pointer is 8 bytes before
+					// the start of the thread-local data block, so add 8
+					// to the actual TLS offset (r->sym->value).
+					// This 8 seems to be a fundamental constant of
+					// ELF on ARM (or maybe Glibc on ARM); it is not
+					// related to the fact that our own TLS storage happens
+					// to take up 8 bytes.
+					o = 8 + ldr.symValue(rs)
+				} else if target.isElf() || target.isPlan9() || target.isDarwin() {
+					o = i64(syms.tlsoffset) + r.reloc.add()
+				} else if target.isWindows() {
+					o = r.reloc.add()
+				} else {
+					log.fatalf("unexpected R_TLS_LE relocation for %v", target.headType)
+				}
+			case objabi.r_TLS_IE:
+				if target.isExternal() && target.isElf() {
+					nExtReloc++
+					o = 0
+					if !target.isAMD64() {
+						o = r.reloc.add()
+					}
+					if target.is386() {
+						nExtReloc++ // need two ELF relocations on 386, see ../x86/asm.go:elfreloc1
+					}
+					break
+				}
+				if target.isPIE() && target.isElf() {
+					// We are linking the final executable, so we
+					// can optimize any TLS IE relocation to LE.
+					if thearch.TLSIEtoLE == nil {
+						log.fatalf("internal linking of TLS IE not supported on %v", target.arch.family)
+					}
+					thearch.TLSIEtoLE(P, int(off), int(siz))
+					o = i64(syms.tlsoffset)
+				} else {
+					log.fatalf("cannot handle R_TLS_IE (sym %s) when linking internally", ldr.symName(s))
+				}
+			case objabi.r_ADDR, objabi.r_PEIMAGEOFF:
+				if weak && !ldr.attrReachable(rs) {
+					// Redirect it to runtime.unreachableMethod, which will throw if called.
+					rs = syms.unreachableMethod
+				}
+				if target.isExternal() {
+					nExtReloc++
+
+					// set up addend for eventual relocation via outer symbol.
+					rs := rs
+					rs, off := foldSubSymbolOffset(ldr, rs)
+					xadd := r.reloc.add() + off
+					rst := ldr.symType(rs)
+					if rst != sym.shostobj && rst != sym.sdynimport && rst != sym.sundefext && ldr.symSect(rs) == nil {
+						self.err.errorReporter.errorf(s, "missing section for relocation target %s", ldr.symName(rs))
+					}
+
+					o = xadd
+					if target.isElf() {
+						if target.isAMD64() {
+							o = 0
+						}
+					} else if target.isDarwin() {
+						if ldr.symType(s).isDWARF() {
+							// We generally use symbol-targeted relocations.
+							// DWARF tools seem to only handle section-targeted relocations,
+							// so generate section-targeted relocations in DWARF sections.
+							// See also machoreloc1.
+							o += ldr.symValue(rs)
+						}
+					} else if target.isWindows() {
+						// nothing to do
+					} else if target.isAIX() {
+						o = ldr.symValue(rs) + xadd
+					} else {
+						self.err.errorReporter.errorf(s, "unhandled pcrel relocation to %s on %v", ldr.symName(rs), target.headType)
+					}
+
+					break
+				}
+
+				// On AIX, a second relocation must be done by the loader,
+				// as section addresses can change once loaded.
+				// The "default" symbol address is still needed by the loader so
+				// the current relocation can't be skipped.
+				if target.isAIX() && rst != sym.sdynimport {
+					// It's not possible to make a loader relocation in a
+					// symbol which is not inside .data section.
+					// FIXME: It should be forbidden to have R_ADDR from a
+					// symbol which isn't in .data. However, as .text has the
+					// same address once loaded, this is possible.
+					// TODO: .text (including rodata) to .data relocation
+					// doesn't work correctly, so we should really disallow it.
+					// See also aixStaticDataBase in symtab.go and in runtime.
+					if ldr.symSect(s).seg == &segdata {
+						xcoffadddynrel(target, ldr, syms, s, r, ri)
+					}
+				}
+
+				o = ldr.symValue(rs) + r.reloc.add()
+				if rt == objabi.r_PEIMAGEOFF {
+					// The R_PEIMAGEOFF offset is a RVA, so subtract
+					// the base address for the executable.
+					o -= PEBASE
+				}
+
+				// On amd64, 4-byte offsets will be sign-extended, so it is impossible to
+				// access more than 2GB of static data; fail at link time is better than
+				// fail at runtime. See https://golang.org/issue/7980.
+				// Instead of special casing only amd64, we treat this as an error on all
+				// 64-bit architectures so as to be future-proof.
+				if i32(o) < 0 && target.arch.ptrSize > 4 && siz == 4 {
+					self.err.errorReporter.errorf(s, "non-pc-relative relocation address for %s is too big: %#x (%#x + %#x)", ldr.symName(rs), u64(o), ldr.symValue(rs), r.reloc.add())
+					errorexit()
+				}
+			case objabi.r_DWTXTADDR_U1, objabi.r_DWTXTADDR_U2, objabi.r_DWTXTADDR_U3, objabi.r_DWTXTADDR_U4:
+				unit := ldr.symUnit(rs)
+				if idx, ok := unit.addrs[rs]; ok {
+					o = i64(idx)
+				} else {
+					self.err.errorReporter.errorf(s, "missing .debug_addr index relocation target %s", ldr.symName(rs))
+				}
+
+				// For these relocations we write a ULEB128, but using a
+				// cooked/hacked recipe that ensures the result has a
+				// fixed length. That is, if we're writing a value of 1
+				// with length requirement 3, we'll actually emit three
+				// bytes, 0x81 0x80 0x0.
+				_, leb128len := rt.dwTxtAddrRelocParams()
+				if err := writeUleb128FixedLength(P[off:], u64(o), leb128len); err != nil {
+					self.err.errorReporter.errorf(s, "internal error: %v applying %s to DWARF sym with reloc target %s", err, rt.string(), ldr.symName(rs))
+				}
+				continue
+
+			case objabi.r_DWARFSECREF:
+				if ldr.symSect(rs) == nil {
+					self.err.errorReporter.errorf(s, "missing DWARF section for relocation target %s", ldr.symName(rs))
+				}
+
+				if target.isExternal() {
+					// On most platforms, the external linker needs to adjust DWARF references
+					// as it combines DWARF sections. However, on Darwin, dsymutil does the
+					// DWARF linking, and it understands how to follow section offsets.
+					// Leaving in the relocation records confuses it (see
+					// https://golang.org/issue/22068) so drop them for Darwin.
+					if !target.isDarwin() {
+						nExtReloc++
+					}
+
+					xadd := r.reloc.add() + ldr.symValue(rs) - i64(ldr.symSect(rs).vaddr)
+
+					o = xadd
+					if target.isElf() && target.isAMD64() {
+						o = 0
+					}
+					break
+				}
+				o = ldr.symValue(rs) + r.reloc.add() - i64(ldr.symSect(rs).vaddr)
+			case objabi.r_METHODOFF:
+				if !ldr.attrReachable(rs) {
+					// Set it to a sentinel value. The runtime knows this is not pointing to
+					// anything valid.
+					o = -1
+					break
+				}
+				{
+	if weak && !ldr.attrReachable(rs) {
+					continue
+				}
+				sect := ldr.symSect(rs)
+				if sect == nil {
+					if rst == sym.sdynimport {
+						self.err.errorReporter.errorf(s, "cannot target DYNIMPORT sym in section-relative reloc: %s", ldr.symName(rs))
+					} else if rst == sym.sundefext {
+						self.err.errorReporter.errorf(s, "undefined symbol in relocation: %s", ldr.symName(rs))
+					} else {
+						self.err.errorReporter.errorf(s, "missing section for relocation target %s", ldr.symName(rs))
+					}
+					continue
+				}
+
+				// The method offset tables using this relocation expect the offset to be relative
+				// to the start of the first text section, even if there are multiple.
+				if sect.name == ".text" {
+					o = ldr.symValue(rs) - i64(segtext.sections[0].vaddr) + r.reloc.add()
+					if target.isWasm() {
+						// On Wasm, textoff (e.g. in the method table) is just the function index,
+						// whereas the "PC" (rs's Value) is function index << 16 + block index (see
+						// ../wasm/asm.go:assignAddress).
+						if o&(1<<16-1) != 0 {
+							self.err.errorReporter.errorf(s, "textoff relocation %s does not target function entry: %s %#x", rt, ldr.symName(rs), o)
+						}
+						o >>= 16
+					}
+				} else {
+					o = ldr.symValue(rs) - i64(ldr.symSect(rs).vaddr) + r.reloc.add()
+				}
+	}
+			case objabi.r_ADDROFF:
+				if weak && !ldr.attrReachable(rs) {
+					continue
+				}
+				sect := ldr.symSect(rs)
+				if sect == nil {
+					if rst == sym.sdynimport {
+						self.err.errorReporter.errorf(s, "cannot target DYNIMPORT sym in section-relative reloc: %s", ldr.symName(rs))
+					} else if rst == sym.sundefext {
+						self.err.errorReporter.errorf(s, "undefined symbol in relocation: %s", ldr.symName(rs))
+					} else {
+						self.err.errorReporter.errorf(s, "missing section for relocation target %s", ldr.symName(rs))
+					}
+					continue
+				}
+
+				// The method offset tables using this relocation expect the offset to be relative
+				// to the start of the first text section, even if there are multiple.
+				if sect.name == ".text" {
+					o = ldr.symValue(rs) - i64(segtext.sections[0].vaddr) + r.reloc.add()
+					if target.isWasm() {
+						// On Wasm, textoff (e.g. in the method table) is just the function index,
+						// whereas the "PC" (rs's Value) is function index << 16 + block index (see
+						// ../wasm/asm.go:assignAddress).
+						if o&(1<<16-1) != 0 {
+							self.err.errorReporter.errorf(s, "textoff relocation %s does not target function entry: %s %#x", rt, ldr.symName(rs), o)
+						}
+						o >>= 16
+					}
+				} else {
+					o = ldr.symValue(rs) - i64(ldr.symSect(rs).vaddr) + r.reloc.add()
+				}
+
+			case objabi.r_ADDRCUOFF:
+				// debug_range and debug_loc elements use this relocation type to get an
+				// offset from the start of the compile unit.
+				o = ldr.symValue(rs) + r.reloc.add() - ldr.symValue(ldr.symUnit(rs).textp[0])
+
+			// r.Sym() can be 0 when CALL $(constant) is transformed from absolute PC to relative PC call.
+			case objabi.r_GOTPCREL:
+				if target.isDynlinkingGo() && target.isDarwin() && rs != 0 {
+					nExtReloc++
+					o = r.reloc.add()
+					break
+				}
+				if target.is386() && target.isExternal() && target.isELF {
+					nExtReloc++ // need two ELF relocations on 386, see ../x86/asm.go:elfreloc1
+				}
+				{
+	if target.isExternal() && rs != 0 && rst == sym.sundefext {
+					// pass through to the external linker.
+					nExtReloc++
+					o = 0
+					break
+				}
+				if target.isExternal() && rs != 0 && (ldr.symSect(rs) != ldr.symSect(s) || rt == objabi.r_GOTPCREL) {
+					nExtReloc++
+
+					// set up addend for eventual relocation via outer symbol.
+					rs := rs
+					rs, off := foldSubSymbolOffset(ldr, rs)
+					xadd := r.reloc.add() + off - i64(siz) // relative to address after the relocated chunk
+					rst := ldr.symType(rs)
+					if rst != sym.shostobj && rst != sym.sdynimport && ldr.symSect(rs) == nil {
+						self.err.errorReporter.errorf(s, "missing section for relocation target %s", ldr.symName(rs))
+					}
+
+					o = xadd
+					if target.isElf() {
+						if target.isAMD64() {
+							o = 0
+						}
+					} else if target.isDarwin() {
+						if rt == objabi.r_CALL {
+							if target.isExternal() && rst == sym.sdynimport {
+								if target.isAMD64() {
+									// AMD64 dynamic relocations are relative to the end of the relocation.
+									o += i64(siz)
+								}
+							} else {
+								if rst != sym.shostobj {
+									o += i64(u64(ldr.symValue(rs)) - ldr.symSect(rs).vaddr)
+								}
+								o -= off // relative to section offset, not symbol
+							}
+						} else {
+							o += i64(siz)
+						}
+					} else if target.isWindows() && target.isAMD64() { // only amd64 needs PCREL
+						// PE/COFF's PC32 relocation uses the address after the relocated
+						// bytes as the base. Compensate by skewing the addend.
+						o += i64(siz)
+					} else {
+						self.err.errorReporter.errorf(s, "unhandled pcrel relocation to %s on %v", ldr.symName(rs), target.headType)
+					}
+
+					break
+				}
+
+				o = 0
+				if rs != 0 {
+					o = ldr.symValue(rs)
+				}
+
+				o += r.reloc.add() - (ldr.symValue(s) + i64(off) + i64(siz))
+	}
+			case objabi.r_CALL, objabi.r_PCREL:
+				if target.isExternal() && rs != 0 && rst == sym.sundefext {
+					// pass through to the external linker.
+					nExtReloc++
+					o = 0
+					break
+				}
+				if target.isExternal() && rs != 0 && (ldr.symSect(rs) != ldr.symSect(s) || rt == objabi.r_GOTPCREL) {
+					nExtReloc++
+
+					// set up addend for eventual relocation via outer symbol.
+					rs := rs
+					rs, off := foldSubSymbolOffset(ldr, rs)
+					xadd := r.reloc.add() + off - i64(siz) // relative to address after the relocated chunk
+					rst := ldr.symType(rs)
+					if rst != sym.shostobj && rst != sym.sdynimport && ldr.symSect(rs) == nil {
+						self.err.errorReporter.errorf(s, "missing section for relocation target %s", ldr.symName(rs))
+					}
+
+					o = xadd
+					if target.isElf() {
+						if target.isAMD64() {
+							o = 0
+						}
+					} else if target.isDarwin() {
+						if rt == objabi.r_CALL {
+							if target.isExternal() && rst == sym.sdynimport {
+								if target.isAMD64() {
+									// AMD64 dynamic relocations are relative to the end of the relocation.
+									o += i64(siz)
+								}
+							} else {
+								if rst != sym.shostobj {
+									o += i64(u64(ldr.symValue(rs)) - ldr.symSect(rs).vaddr)
+								}
+								o -= off // relative to section offset, not symbol
+							}
+						} else {
+							o += i64(siz)
+						}
+					} else if target.isWindows() && target.isAMD64() { // only amd64 needs PCREL
+						// PE/COFF's PC32 relocation uses the address after the relocated
+						// bytes as the base. Compensate by skewing the addend.
+						o += i64(siz)
+					} else {
+						self.err.errorReporter.errorf(s, "unhandled pcrel relocation to %s on %v", ldr.symName(rs), target.headType)
+					}
+
+					break
+				}
+
+				o = 0
+				if rs != 0 {
+					o = ldr.symValue(rs)
+				}
+
+				o += r.reloc.add() - (ldr.symValue(s) + i64(off) + i64(siz))
+			case objabi.r_SIZE:
+				o = ldr.symSize(rs) + r.reloc.add()
+
+			case objabi.r_XCOFFREF:
+				if !target.isAIX() {
+					self.err.errorReporter.errorf(s, "find XCOFF R_REF on non-XCOFF files")
+				}
+				if !target.isExternal() {
+					self.err.errorReporter.errorf(s, "find XCOFF R_REF with internal linking")
+				}
+				nExtReloc++
+				continue
+
+			case objabi.r_CONST:
+				o = r.reloc.add()
+
+			case objabi.r_GOTOFF:
+				o = ldr.symValue(rs) + r.reloc.add() - ldr.symValue(syms.GOT)
+			}
+
+			if target.isPPC64() || target.isS390X() {
+				if rv != sym.rv_NONE {
+					o = thearch.archrelocvariant(target, ldr, r, rv, s, o, P)
+				}
+			}
+
+			switch siz {
+			default:
+				self.err.errorReporter.errorf(s, "bad reloc size %#x for %s", u32(siz), ldr.symName(rs))
+			case 1:
+				P[off] = byte(i8(o))
+			case 2:
+				if (rt == objabi.r_PCREL || rt == objabi.r_CALL) && o != i64(i16(o)) {
+					self.err.errorReporter.errorf(s, "pc-relative relocation %s address for %s is too big: %#x", rt, ldr.symName(rs), o)
+				} else if o != i64(i16(o)) && o != i64(u16(o)) {
+					self.err.errorReporter.errorf(s, "non-pc-relative relocation %s address for %s is too big: %#x", rt, ldr.symName(rs), u64(o))
+				}
+				target.arch.byteOrder.putUint16(P[off:], u16(o))
+			case 4:
+				if (rt == objabi.r_PCREL || rt == objabi.r_CALL) && o != i64(i32(o)) {
+					self.err.errorReporter.errorf(s, "pc-relative relocation %s address for %s is too big: %#x", rt, ldr.symName(rs), o)
+				} else if o != i64(i32(o)) && o != i64(u32(o)) {
+					self.err.errorReporter.errorf(s, "non-pc-relative relocation %s address for %s is too big: %#x", rt, ldr.symName(rs), u64(o))
+				}
+				target.arch.byteOrder.putUint32(P[off:], u32(o))
+			case 8:
+				target.arch.byteOrder.putUint64(P[off:], u64(o))
+			}
+		}
+		if target.isExternal() {
+			// We'll stream out the external relocations in asmb2 (e.g. elfrelocsect)
+			// and we only need the count here.
+			atomic.addUint32(&ldr.symSect(s).relcount, u32(nExtReloc))
+		}
+	}
+}
+
+// windynrelocsym examines a text symbol 's' and looks for relocations
+// from it that correspond to references to symbols defined in DLLs,
+// then fixes up those relocations as needed. A reference to a symbol
+// XYZ from some DLL will fall into one of two categories: an indirect
+// ref via "__imp_XYZ", or a direct ref to "XYZ". Here's an example of
+// an indirect ref (this is an excerpt from objdump -ldr):
+//
+//	     1c1: 48 89 c6                     	movq	%rax, %rsi
+//	     1c4: ff 15 00 00 00 00            	callq	*(%rip)
+//			00000000000001c6:  IMAGE_REL_AMD64_REL32	__imp__errno
+//
+// In the assembly above, the code loads up the value of __imp_errno
+// and then does an indirect call to that value.
+//
+// Here is what a direct reference might look like:
+//
+//	     137: e9 20 06 00 00               	jmp	0x75c <pow+0x75c>
+//	     13c: e8 00 00 00 00               	callq	0x141 <pow+0x141>
+//			000000000000013d:  IMAGE_REL_AMD64_REL32	_errno
+//
+// The assembly below dispenses with the import symbol and just makes
+// a direct call to _errno.
+//
+// The code below handles indirect refs by redirecting the target of
+// the relocation from "__imp_XYZ" to "XYZ" (since the latter symbol
+// is what the Windows loader is expected to resolve). For direct refs
+// the call is redirected to a stub, where the stub first loads the
+// symbol and then direct an indirect call to that value.
+//
+// Note that for a given symbol (as above) it is perfectly legal to
+// have both direct and indirect references.
+fn windynrelocsym(ctxt *Link, rel *loader.SymbolBuilder, s loader.Sym) error {
+	var su *loader.SymbolBuilder
+	relocs := ctxt.loader.relocs(s)
+	for ri := 0; ri < relocs.count(); ri++ {
+		r := relocs.at(ri)
+		if r.isMarker() {
+			continue // skip marker relocations
+		}
+		targ := r.sym()
+		if targ == 0 {
+			continue
+		}
+		if !ctxt.loader.attrReachable(targ) {
+			if r.weak() {
+				continue
+			}
+			return fmt.errorf("dynamic relocation to unreachable symbol %s",
+				ctxt.loader.symName(targ))
+		}
+		tgot := ctxt.loader.symGot(targ)
+		if tgot == loadpe.redirectToDynImportGotToken {
+
+			// Consistency check: name should be __imp_X
+			sname := ctxt.loader.symName(targ)
+			if !strings.hasPrefix(sname, "__imp_") {
+				return fmt.errorf("internal error in windynrelocsym: redirect GOT token applied to non-import symbol %s", sname)
+			}
+
+			// Locate underlying symbol (which originally had type
+			// SDYNIMPORT but has since been retyped to SWINDOWS).
+			ds, err := loadpe.lookupBaseFromImport(targ, ctxt.loader, ctxt.target.arch)
+			if err != nil {
+				return err
+			}
+			dstyp := ctxt.loader.symType(ds)
+			if dstyp != sym.swindows {
+				return fmt.errorf("internal error in windynrelocsym: underlying sym for %q has wrong type %s", sname, dstyp.string())
+			}
+
+			// Redirect relocation to the dynimport.
+			r.setSym(ds)
+			continue
+		}
+
+		tplt := ctxt.loader.symPlt(targ)
+		if tplt == loadpe.createImportStubPltToken {
+
+			// Consistency check: don't want to see both PLT and GOT tokens.
+			if tgot != -1 {
+				return fmt.errorf("internal error in windynrelocsym: invalid GOT setting %d for reloc to %s", tgot, ctxt.loader.symName(targ))
+			}
+
+			// make dynimport JMP table for PE object files.
+			tplt := i32(rel.size())
+			ctxt.loader.setPlt(targ, tplt)
+
+			if su == nil {
+				su = ctxt.loader.makeSymbolUpdater(s)
+			}
+			r.setSym(rel.sym())
+			r.reloc.setAdd(i64(tplt))
+
+			// jmp *addr
+			switch ctxt.target.arch.family {
+			default:
+				return fmt.errorf("internal error in windynrelocsym: unsupported arch %v", ctxt.target.arch.family)
+			case sys.i386:
+				rel.addUint8(0xff)
+				rel.addUint8(0x25)
+				rel.addAddrPlus(ctxt.target.arch, targ, 0)
+				rel.addUint8(0x90)
+				rel.addUint8(0x90)
+			case sys.amd64:
+				// The relocation symbol might be at an absolute offset
+				// higher than 32 bits, but the jump instruction can't
+				// encode more than 32 bit offsets. We use a jump
+				// relative to the instruction pointer to get around this
+				// limitation.
+				rel.addUint8(0xff)
+				rel.addUint8(0x25)
+				rel.addPCRelPlus(ctxt.target.arch, targ, 0)
+				rel.addUint8(0x90)
+				rel.addUint8(0x90)
+			case sys.arm64:
+				// adrp x16, addr
+				rel.addUint32(ctxt.target.arch, 0x90000010)
+				r, _ := rel.addRel(objabi.r_ARM64_PCREL)
+				r.reloc.setOff(i32(rel.size() - 4))
+				r.reloc.setSiz(4)
+				r.setSym(targ)
+
+				// ldr x17, [x16, <offset>]
+				rel.addUint32(ctxt.target.arch, 0xf9400211)
+				r, _ = rel.addRel(objabi.r_ARM64_PCREL)
+				r.reloc.setOff(i32(rel.size() - 4))
+				r.reloc.setSiz(4)
+				r.setSym(targ)
+
+				// br x17
+				rel.addUint32(ctxt.target.arch, 0xd61f0220)
+			}
+		} else if tplt >= 0 {
+			if su == nil {
+				su = ctxt.loader.makeSymbolUpdater(s)
+			}
+			r.setSym(rel.sym())
+			r.reloc.setAdd(i64(tplt))
+		}
+	}
+	return nil
+}
+
+fn dynrelocsym(ctxt *Link, s loader.Sym) {
+	target := &ctxt.target
+	ldr := ctxt.loader
+	syms := &ctxt.archSyms
+	relocs := ldr.relocs(s)
+	for ri := 0; ri < relocs.count(); ri++ {
+		r := relocs.at(ri)
+		if r.isMarker() {
+			continue // skip marker relocations
+		}
+		rSym := r.sym()
+		if r.weak() && !ldr.attrReachable(rSym) {
+			continue
+		}
+		if ctxt.target.buildMode == buildModePIE && ctxt.target.linkMode == linkInternal {
+			// It's expected that some relocations will be done
+			// later by relocsym (R_TLS_LE, R_ADDROFF), so
+			// don't worry if Adddynrel returns false.
+			thearch.adddynrel(target, ldr, syms, s, r, ri)
+			continue
+		}
+
+		if rSym != 0 && ldr.symType(rSym) == sym.sdynimport || r.Type() >= objabi.elfRelocOffset {
+			if rSym != 0 && !ldr.attrReachable(rSym) {
+				ctxt.errorf(s, "dynamic relocation to unreachable symbol %s", ldr.symName(rSym))
+			}
+			if !thearch.adddynrel(target, ldr, syms, s, r, ri) {
+				ctxt.errorf(s, "unsupported dynamic relocation for symbol %s (type=%d (%s) stype=%d (%s))", ldr.symName(rSym), r.Type(), sym.relocName(ctxt.target.arch, r.Type()), ldr.symType(rSym), ldr.symType(rSym))
+			}
+		}
+	}
+}
+
+pub fn codeblkPad(ctxt *Link, out *OutBuf, addr i64, size i64, pad []byte) {
+	writeBlocks(ctxt, out, ctxt.outSem, ctxt.loader, ctxt.textp, addr, size, pad)
+}
+
+const blockSize = 1 << 20 // 1MB chunks written at a time.
+
+// writeBlocks writes a specified chunk of symbols to the output buffer. It
+// breaks the write up into ≥blockSize chunks to write them out, and schedules
+// as many goroutines as necessary to accomplish this task. This call then
+// blocks, waiting on the writes to complete. Note that we use the sem parameter
+// to limit the number of concurrent writes taking place.
+fn writeBlocks(ctxt *Link, out *OutBuf, sem chan int, ldr *loader.Loader, syms []loader.Sym, addr, size i64, pad []byte) {
+	syms_ := syms
+	addr_ := addr
+	for i, s := range syms_ {
+		if ldr.symValue(s) >= addr_ && !ldr.attrSubSymbol(s) {
+			syms_ = syms_[i:]
+			break
+		}
+	}
+
+	var wg sync.WaitGroup
+	max, lastAddr, written := i64(blockSize), addr_+size, i64(0)
+	for addr_ < lastAddr {
+		// Find the last symbol we'd write.
+		idx := -1
+		for i, s := range syms_ {
+			if ldr.attrSubSymbol(s) {
+				continue
+			}
+
+			// If the next symbol's size would put us out of bounds on the total length,
+			// stop looking.
+			end := ldr.symValue(s) + ldr.symSize(s)
+			if end > lastAddr {
+				break
+			}
+
+			// We're gonna write this symbol.
+			idx = i
+
+			// If we cross over the max size, we've got enough symbols.
+			if end > addr_+max {
+				break
+			}
+		}
+
+		// If we didn't find any symbols to write, we're done here.
+		if idx < 0 {
+			break
+		}
+
+		// Compute the length to write, including padding.
+		// We need to write to the end address (lastAddr), or the next symbol's
+		// start address, whichever comes first. If there is no more symbols,
+		// just write to lastAddr. This ensures we don't leave holes between the
+		// blocks or at the end.
+		length := i64(0)
+		if idx+1 < len(syms_) {
+			// Find the next top-level symbol.
+			// Skip over sub symbols so we won't split a container symbol
+			// into two blocks.
+			next := syms_[idx+1]
+			for ldr.attrSubSymbol(next) {
+				idx++
+				next = syms_[idx+1]
+			}
+			length = ldr.symValue(next) - addr_
+		}
+		if length == 0 || length > lastAddr-addr_ {
+			length = lastAddr - addr_
+		}
+
+		// Start the block output operator.
+		if ctxt.out.isMmapped() {
+			o := out.view(u64(out.offset() + written))
+			sem <- 1
+			wg.add(1)
+			go fn(o *OutBuf, ldr *loader.Loader, syms []loader.Sym, addr, size i64, pad []byte) {
+				writeBlock(ctxt, o, ldr, syms, addr, size, pad)
+				wg.done()
+				<-sem
+			}(o, ldr, syms_, addr_, length, pad)
+		} else { // output not mmaped, don't parallelize.
+			writeBlock(ctxt, out, ldr, syms_, addr_, length, pad)
+		}
+
+		// Prepare for the next loop.
+		if idx != -1 {
+			syms_ = syms_[idx+1:]
+		}
+		written += length
+		addr_ += length
+	}
+	wg.wait()
+}
+
+fn writeBlock(ctxt *Link, out *OutBuf, ldr *loader.Loader, syms []loader.Sym, addr, size i64, pad []byte) {
+	addr_ := addr
+
+	st := ctxt.makeRelocSymState()
+
+	// This doesn't distinguish the memory size from the file
+	// size, and it lays out the file based on Symbol.Value, which
+	// is the virtual address. DWARF compression changes file sizes,
+	// so dwarfcompress will fix this up later if necessary.
+	eaddr := addr_ + size
+	var prev loader.Sym
+	for _, s := range syms {
+		if ldr.attrSubSymbol(s) {
+			continue
+		}
+		val := ldr.symValue(s)
+		if val >= eaddr {
+			break
+		}
+		if val < addr_ {
+			ldr.errorf(s, "phase error: addr=%#x but val=%#x sym=%s type=%v sect=%v sect.addr=%#x prev=%s", addr_, val, ldr.symName(s), ldr.symType(s), ldr.symSect(s).name, ldr.symSect(s).vaddr, ldr.symName(prev))
+			errorexit()
+		}
+		prev = s
+		if addr_ < val {
+			out.writeStringPad("", int(val-addr_), pad)
+			addr_ = val
+		}
+		P := out.writeSym(ldr, s)
+		st.relocsym(s, P)
+		if ldr.isGeneratedSym(s) {
+			f := ctxt.generatorSyms[s]
+			f(ctxt, s)
+		}
+		addr_ += i64(len(P))
+		siz := ldr.symSize(s)
+		if addr_ < val+siz {
+			out.writeStringPad("", int(val+siz-addr_), pad)
+			addr_ = val + siz
+		}
+		if addr_ != val+siz {
+			ldr.errorf(s, "phase error: addr=%#x value+size=%#x", addr_, val+siz)
+			errorexit()
+		}
+		if val+siz >= eaddr {
+			break
+		}
+	}
+
+	if addr_ < eaddr {
+		out.writeStringPad("", int(eaddr-addr_), pad)
+	}
+}
+
+type WriteFn fn(*Link, *OutBuf, i64, i64)
+
+// writeParallel handles scheduling parallel execution of data write functions.
+fn writeParallel(wg *sync.WaitGroup, fn_ WriteFn, ctxt *Link, seek, vaddr, length u64) {
+	if ctxt.out.isMmapped() {
+		out := ctxt.out.view(seek)
+		wg.add(1)
+		go fn() {
+			defer wg.done()
+			fn_(ctxt, out, i64(vaddr), i64(length))
+		}()
+	} else {
+		ctxt.out.seekSet(i64(seek))
+		fn_(ctxt, ctxt.out, i64(vaddr), i64(length))
+	}
+}
+
+fn datblk(ctxt *Link, out *OutBuf, addr, size i64) {
+	writeDatblkToOutBuf(ctxt, out, addr, size)
+}
+
+// Used only on Wasm for now.
+pub fn datblkBytes(ctxt *Link, addr i64, size i64) []byte {
+	buf := make([]byte, size)
+	out := &OutBuf(heap: buf)
+	writeDatblkToOutBuf(ctxt, out, addr, size)
+	return buf
+}
+
+fn writeDatblkToOutBuf(ctxt *Link, out *OutBuf, addr i64, size i64) {
+	writeBlocks(ctxt, out, ctxt.outSem, ctxt.loader, ctxt.datap, addr, size, zeros[:])
+}
+
+fn dwarfblk(ctxt *Link, out *OutBuf, addr i64, size i64) {
+	// Concatenate the section symbol lists into a single list to pass
+	// to writeBlocks.
+	//
+	// NB: ideally we would do a separate writeBlocks call for each
+	// section, but this would run the risk of undoing any file offset
+	// adjustments made during layout.
+	n := 0
+	for i := range dwarfp {
+		n += len(dwarfp[i].syms)
+	}
+	syms := make([]loader.Sym, 0, n)
+	for i := range dwarfp {
+		syms = append(syms, dwarfp[i].syms...)
+	}
+	writeBlocks(ctxt, out, ctxt.outSem, ctxt.loader, syms, addr, size, zeros[:])
+}
+
+fn pdatablk(ctxt *Link, out *OutBuf, addr i64, size i64) {
+	writeBlocks(ctxt, out, ctxt.outSem, ctxt.loader, sehp.pdata, addr, size, zeros[:])
+}
+
+fn xdatablk(ctxt *Link, out *OutBuf, addr i64, size i64) {
+	writeBlocks(ctxt, out, ctxt.outSem, ctxt.loader, sehp.xdata, addr, size, zeros[:])
+}
+
+var covCounterDataStartOff, covCounterDataLen u64
+
+var zeros [512]byte
+
+var (
+	strdata  = make(map<string, string>)
+	strnames []string
+)
+
+fn addstrdata1(ctxt *Link, arg string) {
+	eq := stringsIndex(arg, "=")
+	dot := stringsLastIndex(arg[:eq+1], ".")
+	if eq < 0 || dot < 0 {
+		exitf("-X flag requires argument of the form importpath.name=value")
+	}
+	pkg := arg[:dot]
+	if ctxt.target.buildMode == buildModePlugin && pkg == "main" {
+		pkg = *flagPluginPath
+	}
+	pkg = objabi.pathToPrefix(pkg)
+	name := pkg + arg[dot:eq]
+	value := arg[eq+1:]
+	if _, ok := strdata[name]; !ok {
+		strnames = append(strnames, name)
+	}
+	strdata[name] = value
+}
+
+// addstrdata sets the initial value of the string variable name to value.
+fn addstrdata(arch *sys.Arch, l *loader.Loader, name, value string) {
+	s := l.lookup(name, 0)
+	if s == 0 {
+		return
+	}
+	if goType := l.symGoType(s); goType == 0 {
+		return
+	} else if typeName := l.symName(goType); typeName != "type:string" {
+		errorf("%s: cannot set with -X: not a var of type string (%s)", name, typeName)
+		return
+	}
+	if !l.attrReachable(s) {
+		return // don't bother setting unreachable variable
+	}
+	bld := l.makeSymbolUpdater(s)
+	if bld.Type() == sym.sbss {
+		bld.setType(sym.sdata)
+	}
+
+	p := fmt.sprintf("%s.str", name)
+	sbld := l.createSymForUpdate(p, 0)
+	sbld.addstring(value)
+	sbld.setType(sym.srodata)
+
+	// Don't reset the variable's size. String variable usually has size of
+	// 2*PtrSize, but in ASAN build it can be larger due to red zone.
+	// (See issue 56175.)
+	bld.setData(make([]byte, arch.ptrSize*2))
+	bld.setReadOnly(false)
+	bld.resetRelocs()
+	bld.setAddrPlus(arch, 0, sbld.sym(), 0)
+	bld.setUint(arch, i64(arch.ptrSize), u64(len(value)))
+}
+
+// addgostring adds str, as a Go string value, to s. symname is the name of the
+// symbol used to define the string data and must be unique per linked object.
+fn addgostring(ctxt *Link, ldr *loader.Loader, s *loader.SymbolBuilder, symname, str string) {
+	sdata := ldr.createSymForUpdate(symname, 0)
+	if sdata.Type() != sym.sxxx {
+		ctxt.errorf(s.sym(), "duplicate symname in addgostring: %s", symname)
+	}
+	sdata.setLocal(true)
+	sdata.setType(sym.srodata)
+	sdata.setSize(i64(len(str)))
+	sdata.setData([]byte(str))
+	s.addAddr(ctxt.target.arch, sdata.sym())
+	s.addUint(ctxt.target.arch, u64(len(str)))
+}
+
+fn addinitarrdata(ctxt *Link, ldr *loader.Loader, s loader.Sym) {
+	p := ldr.symName(s) + ".ptr"
+	sp := ldr.createSymForUpdate(p, 0)
+	sp.setType(sym.sinitarr)
+	sp.setSize(0)
+	sp.setDuplicateOK(true)
+	sp.addAddr(ctxt.target.arch, s)
+}
+
+// symalign returns the required alignment for the given symbol s.
+fn symalign(ldr *loader.Loader, s loader.Sym) i32 {
+	min := i32(thearch.minalign)
+	align := ldr.symAlign(s)
+	if align >= min {
+		return align
+	} else if align != 0 {
+		return min
+	}
+	align = i32(thearch.maxalign)
+	ssz := ldr.symSize(s)
+	for i64(align) > ssz && align > min {
+		align >>= 1
+	}
+	ldr.setSymAlign(s, align)
+	return align
+}
+
+fn aligndatsize(state *DodataState, datsize i64, s loader.Sym) i64 {
+	return rnd(datsize, i64(symalign(state.ctxt.loader, s)))
+}
+
+const debugGCProg = false
+
+pub struct GCProg {
+	ctxt *Link
+	sym  *loader.SymbolBuilder
+	w    gcprog.Writer
+
+	pub mut fn Init(ctxt *Link, name string) {
+		self.ctxt = ctxt
+		self.sym = ctxt.loader.createSymForUpdate(name, 0)
+		self.w.init(self.writeByte())
+		if debugGCProg {
+			fmt.fprintf(os.stderr, "ld: start GCProg %s\n", name)
+			self.w.debug(os.stderr)
+		}
+	}
+
+	mut fn writeByte() fn(x byte) {
+		return fn(x byte) {
+			self.sym.addUint8(x)
+		}
+	}
+
+	pub mut fn end(size i64) {
+		self.w.zeroUntil(size / i64(self.ctxt.target.arch.ptrSize))
+		self.w.end()
+		if debugGCProg {
+			fmt.fprintf(os.stderr, "ld: end GCProg\n")
+		}
+	}
+
+	pub mut fn addSym(s loader.Sym) {
+		ldr := self.ctxt.loader
+		typ := ldr.symGoType(s)
+
+		// Things without pointers should be in sym.SNOPTRDATA or sym.SNOPTRBSS;
+		// everything we see should have pointers and should therefore have a type.
+		if typ == 0 {
+			switch ldr.symName(s) {
+			case "runtime.data", "runtime.edata", "runtime.bss", "runtime.ebss", "runtime.gcdata", "runtime.gcbss":
+				// Ignore special symbols that are sometimes laid out
+				// as real symbols. See comment about dyld on darwin in
+				// the address function.
+				return
+			}
+			self.ctxt.errorf(self.sym.sym(), "missing Go type information for global symbol %s: size %d", ldr.symName(s), ldr.symSize(s))
+			return
+		}
+
+		if debugGCProg {
+			fmt.fprintf(os.stderr, "gcprog sym: %s at %d (ptr=%d)\n", ldr.symName(s), ldr.symValue(s), ldr.symValue(s)/i64(self.ctxt.target.arch.ptrSize))
+		}
+
+		sval := ldr.symValue(s)
+		self.addType(sval, typ)
+	}
+
+	// Add to the gc program the ptr bits for the type typ at
+	// byte offset off in the region being described.
+	// The type must have a pointer in it.
+	pub mut fn addType(off i64, typ loader.Sym) {
+		ldr := self.ctxt.loader
+		typData := ldr.data(typ)
+		ptrdata := decodetypePtrdata(self.ctxt.target.arch, typData)
+		if ptrdata == 0 {
+			self.ctxt.errorf(self.sym.sym(), "has no pointers but in data section")
+			// TODO: just skip these? They might occur in assembly
+			// that doesn't know to use NOPTR? But there must have been
+			// a Go declaration somewhere.
+		}
+		switch decodetypeKind(self.ctxt.target.arch, typData) {
+		default:
+			if decodetypeGCMaskOnDemand(self.ctxt.target.arch, typData) {
+				self.ctxt.errorf(self.sym.sym(), "GC mask not available")
+			}
+			// Copy pointers from mask into program.
+			ptrsize := i64(self.ctxt.target.arch.ptrSize)
+			mask := decodetypeGcmask(self.ctxt, typ)
+			for i := i64(0); i < ptrdata/ptrsize; i++ {
+				if (mask[i/8]>>uint(i%8))&1 != 0 {
+					self.w.ptr(off/ptrsize + i)
+				}
+			}
+		case abi.array:
+			elem := decodetypeArrayElem(self.ctxt, self.ctxt.target.arch, typ)
+			n := decodetypeArrayLen(ldr, self.ctxt.target.arch, typ)
+			self.addType(off, elem)
+			if n > 1 {
+				// Issue repeat for subsequent n-1 instances.
+				elemSize := decodetypeSize(self.ctxt.target.arch, ldr.data(elem))
+				ptrsize := i64(self.ctxt.target.arch.ptrSize)
+				self.w.zeroUntil((off + elemSize) / ptrsize)
+				self.w.repeat(elemSize/ptrsize, n-1)
+			}
+		case abi.Struct:
+			nField := decodetypeStructFieldCount(ldr, self.ctxt.target.arch, typ)
+			for i := 0; i < nField; i++ {
+				fTyp := decodetypeStructFieldType(self.ctxt, self.ctxt.target.arch, typ, i)
+				if decodetypePtrdata(self.ctxt.target.arch, ldr.data(fTyp)) == 0 {
+					continue
+				}
+				fOff := decodetypeStructFieldOffset(ldr, self.ctxt.target.arch, typ, i)
+				self.addType(off+fOff, fTyp)
+			}
+		}
+	}
+}
+
+// cutoff is the maximum data section size permitted by the linker
+// (see issue #9862).
+const cutoff = 2e9 // 2 GB (or so; looks better in errors than 2^31)
+
+fn checkSectSize(sect *sym.Section) {
+	// TODO: consider using 4 GB size limit for DWARF sections, and
+	// make sure we generate unsigned offset in relocations and check
+	// for overflow.
+	if sect.length > cutoff {
+		errorf("too much data in section %s (%d, over %v bytes)", sect.name, sect.length, cutoff)
+	}
+}
+
+// fixZeroSizedSymbols gives a few special symbols with zero size some space.
+fn fixZeroSizedSymbols(ctxt *Link) {
+	ldr := ctxt.loader
+
+	// The values in moduledata are filled out by relocations
+	// pointing to the addresses of these special symbols.
+	// Typically these symbols have no size and are not laid
+	// out with their matching section.
+	//
+	// However on darwin, dyld will find the special symbol
+	// in the first loaded module, even though it is local.
+	//
+	// (An hypothesis, formed without looking in the dyld sources:
+	// these special symbols have no size, so their address
+	// matches a real symbol. The dynamic linker assumes we
+	// want the normal symbol with the same address and finds
+	// it in the other module.)
+	//
+	// To work around this we lay out the symbls whose
+	// addresses are vital for multi-module programs to work
+	// as normal symbols, and give them a little size.
+	//
+	// On AIX, as all DATA sections are merged together, ld might not put
+	// these symbols at the beginning of their respective section if there
+	// aren't real symbols, their alignment might not match the
+	// first symbol alignment. Therefore, there are explicitly put at the
+	// beginning of their section with the same alignment.
+
+	defineRuntimeTypes := fn() {
+		types := ldr.createSymForUpdate("runtime.types", 0)
+		types.setType(sym.stype)
+		types.setSize(i64(ctxt.target.arch.ptrSize))
+		types.setAlign(i32(ctxt.target.arch.ptrSize))
+		ldr.setAttrSpecial(types.sym(), false)
+	}
+
+	if !(ctxt.dynlinkingGo() && ctxt.target.headType == objabi.hdarwin) && !(ctxt.target.headType == objabi.haix && ctxt.target.linkMode == linkExternal) {
+
+		// On AIX, below, we give runtime.types a size.
+		// That means that the type descriptors will actually
+		// follow runtime.types plus that size.
+		// To simplify matters for the runtime,
+		// always give runtime.types a size.
+		if ctxt.target.headType == objabi.haix {
+			defineRuntimeTypes()
+		}
+
+		return
+	}
+
+	bss := ldr.createSymForUpdate("runtime.bss", 0)
+	bss.setSize(8)
+	ldr.setAttrSpecial(bss.sym(), false)
+
+	ebss := ldr.createSymForUpdate("runtime.ebss", 0)
+	ldr.setAttrSpecial(ebss.sym(), false)
+
+	data := ldr.createSymForUpdate("runtime.data", 0)
+	data.setSize(8)
+	ldr.setAttrSpecial(data.sym(), false)
+
+	edata := ldr.createSymForUpdate("runtime.edata", 0)
+	ldr.setAttrSpecial(edata.sym(), false)
+
+	if ctxt.target.headType == objabi.haix {
+		// XCOFFTOC symbols are part of .data section.
+		edata.setType(sym.sxcofftoc)
+	}
+
+	noptrbss := ldr.createSymForUpdate("runtime.noptrbss", 0)
+	noptrbss.setSize(8)
+	ldr.setAttrSpecial(noptrbss.sym(), false)
+
+	enoptrbss := ldr.createSymForUpdate("runtime.enoptrbss", 0)
+	ldr.setAttrSpecial(enoptrbss.sym(), false)
+
+	noptrdata := ldr.createSymForUpdate("runtime.noptrdata", 0)
+	noptrdata.setSize(8)
+	ldr.setAttrSpecial(noptrdata.sym(), false)
+
+	enoptrdata := ldr.createSymForUpdate("runtime.enoptrdata", 0)
+	ldr.setAttrSpecial(enoptrdata.sym(), false)
+
+	defineRuntimeTypes()
+
+	etypes := ldr.createSymForUpdate("runtime.etypes", 0)
+	etypes.setType(sym.stype)
+	ldr.setAttrSpecial(etypes.sym(), false)
+
+	if ctxt.target.headType == objabi.haix {
+		rodata := ldr.createSymForUpdate("runtime.rodata", 0)
+		rodata.setType(sym.sstring)
+		rodata.setSize(8)
+		ldr.setAttrSpecial(rodata.sym(), false)
+
+		erodata := ldr.createSymForUpdate("runtime.erodata", 0)
+		ldr.setAttrSpecial(erodata.sym(), false)
+	}
+}
+
+// dodataState holds bits of state information needed by dodata() and the
+// various helpers it calls. The lifetime of these items should not extend
+// past the end of dodata().
+struct DodataState {
+	// Link context
+	ctxt *Link
+	// Data symbols bucketed by type.
+	data [sym.sFirstUnallocated][]loader.Sym
+	// Max alignment for each flavor of data symbol.
+	dataMaxAlign [sym.sFirstUnallocated]i32
+	// Overridden sym type
+	symGroupType []sym.SymKind
+	// Current data size so far.
+	datsize i64
+
+	mut fn dynreloc(ctxt *Link) {
+		if ctxt.target.headType == objabi.hwindows {
+			return
+		}
+		// -d suppresses dynamic loader format, so we may as well not
+		// compute these sections or mark their symbols as reachable.
+		if *flagD {
+			return
+		}
+
+		for _, s := range ctxt.textp {
+			dynrelocsym(ctxt, s)
+		}
+		for _, syms := range self.data {
+			for _, s := range syms {
+				dynrelocsym(ctxt, s)
+			}
+		}
+		if ctxt.target.isELF {
+			elfdynhash(ctxt)
+		}
+	}
+
+	// check accumulated size of data sections
+	mut fn checkdatsize(symn sym.SymKind) {
+		if self.datsize > cutoff {
+			errorf("too much data, last section %v (%d, over %v bytes)", symn, self.datsize, cutoff)
+		}
+	}
+
+	// makeRelroForSharedLib creates a section of readonly data if necessary.
+	mut fn makeRelroForSharedLib(target *Link) {
+		if !target.target.useRelro() {
+			return
+		}
+
+		// "read only" data with relocations needs to go in its own section
+		// when building a shared library. We do this by boosting objects of
+		// type SRODATA with relocations to type SRODATARELRO.
+		ldr := target.loader
+		ro := []loader.Sym([])
+		relro := self.data[sym.srodatarelro]
+		for _, s := range self.data[sym.srodata] {
+			relocs := ldr.relocs(s)
+			if relocs.count() == 0 {
+				ro = append(ro, s)
+			} else {
+				self.setSymType(s, sym.srodatarelro)
+				if outer := ldr.outerSym(s); outer != 0 {
+					self.setSymType(outer, sym.srodatarelro)
+				}
+				relro = append(relro, s)
+			}
+		}
+
+		// Check that we haven't made two symbols with the same .Outer into
+		// different types (because references two symbols with non-nil Outer
+		// become references to the outer symbol + offset it's vital that the
+		// symbol and the outer end up in the same section).
+		for _, s := range relro {
+			if outer := ldr.outerSym(s); outer != 0 {
+				st := self.symType(s)
+				ost := self.symType(outer)
+				if st != ost {
+					self.ctxt.errorf(s, "inconsistent types for symbol and its Outer %s (%v != %v)",
+						ldr.symName(outer), st, ost)
+				}
+			}
+		}
+
+		self.data[sym.srodata] = ro
+		self.data[sym.srodatarelro] = relro
+	}
+
+	// symType returns the (possibly overridden) type of 's'.
+	mut fn symType(s loader.Sym) sym.SymKind {
+		if int(s) < len(self.symGroupType) {
+			if override := self.symGroupType[s]; override != 0 {
+				return override
+			}
+		}
+		return self.ctxt.loader.symType(s)
+	}
+
+	// setSymType sets a new override type for 's'.
+	mut fn setSymType(s loader.Sym, kind sym.SymKind) {
+		if s == 0 {
+			panic("bad")
+		}
+		if int(s) < len(self.symGroupType) {
+			self.symGroupType[s] = kind
+		} else {
+			su := self.ctxt.loader.makeSymbolUpdater(s)
+			su.setType(kind)
+		}
+	}
+
+	// allocateDataSectionForSym creates a new sym.Section into which a
+	// single symbol will be placed. Here "seg" is the segment into which
+	// the section will go, "s" is the symbol to be placed into the new
+	// section, and "rwx" contains permissions for the section.
+	mut fn allocateDataSectionForSym(seg *sym.Segment, s loader.Sym, rwx int) *sym.Section {
+		ldr := self.ctxt.loader
+		sname := ldr.symName(s)
+		if strings.hasPrefix(sname, "go:") {
+			sname = ".go." + sname[len("go:"):]
+		}
+		sect := addsection(ldr, self.ctxt.target.arch, seg, sname, rwx)
+		sect.align = symalign(ldr, s)
+		self.datsize = rnd(self.datsize, i64(sect.align))
+		sect.vaddr = u64(self.datsize)
+		return sect
+	}
+
+	// allocateNamedDataSection creates a new sym.Section for a category
+	// of data symbols. Here "seg" is the segment into which the section
+	// will go, "sName" is the name to give to the section, "types" is a
+	// range of symbol types to be put into the section, and "rwx"
+	// contains permissions for the section.
+	mut fn allocateNamedDataSection(seg *sym.Segment, sName string, types []sym.SymKind, rwx int) *sym.Section {
+		sect := addsection(self.ctxt.loader, self.ctxt.target.arch, seg, sName, rwx)
+		if len(types) == 0 {
+			sect.align = 1
+		} else if len(types) == 1 {
+			sect.align = self.dataMaxAlign[types[0]]
+		} else {
+			for _, symn := range types {
+				align := self.dataMaxAlign[symn]
+				if sect.align < align {
+					sect.align = align
+				}
+			}
+		}
+		self.datsize = rnd(self.datsize, i64(sect.align))
+		sect.vaddr = u64(self.datsize)
+		return sect
+	}
+
+	// assignDsymsToSection assigns a collection of data symbols to a
+	// newly created section. "sect" is the section into which to place
+	// the symbols, "syms" holds the list of symbols to assign,
+	// "forceType" (if non-zero) contains a new sym type to apply to each
+	// sym during the assignment, and "aligner" is a hook to call to
+	// handle alignment during the assignment process.
+	mut fn assignDsymsToSection(sect *sym.Section, syms []loader.Sym, forceType sym.SymKind, aligner fn(state *DodataState, datsize i64, s loader.Sym) i64) {
+		ldr := self.ctxt.loader
+		for _, s := range syms {
+			self.datsize = aligner(self, self.datsize, s)
+			ldr.setSymSect(s, sect)
+			if forceType != sym.sxxx {
+				self.setSymType(s, forceType)
+			}
+			ldr.setSymValue(s, i64(u64(self.datsize)-sect.vaddr))
+			self.datsize += ldr.symSize(s)
+		}
+		sect.length = u64(self.datsize) - sect.vaddr
+	}
+
+	mut fn assignToSection(sect *sym.Section, symn sym.SymKind, forceType sym.SymKind) {
+		self.assignDsymsToSection(sect, self.data[symn], forceType, aligndatsize)
+		self.checkdatsize(symn)
+	}
+
+	// allocateSingleSymSections walks through the bucketed data symbols
+	// with type 'symn', creates a new section for each sym, and assigns
+	// the sym to a newly created section. Section name is set from the
+	// symbol name. "Seg" is the segment into which to place the new
+	// section, "forceType" is the new sym.SymKind to assign to the symbol
+	// within the section, and "rwx" holds section permissions.
+	mut fn allocateSingleSymSections(seg *sym.Segment, symn sym.SymKind, forceType sym.SymKind, rwx int) {
+		ldr := self.ctxt.loader
+		for _, s := range self.data[symn] {
+			sect := self.allocateDataSectionForSym(seg, s, rwx)
+			ldr.setSymSect(s, sect)
+			self.setSymType(s, forceType)
+			ldr.setSymValue(s, i64(u64(self.datsize)-sect.vaddr))
+			self.datsize += ldr.symSize(s)
+			sect.length = u64(self.datsize) - sect.vaddr
+		}
+		self.checkdatsize(symn)
+	}
+
+	// allocateNamedSectionAndAssignSyms creates a new section with the
+	// specified name, then walks through the bucketed data symbols with
+	// type 'symn' and assigns each of them to this new section. "Seg" is
+	// the segment into which to place the new section, "secName" is the
+	// name to give to the new section, "forceType" (if non-zero) contains
+	// a new sym type to apply to each sym during the assignment, and
+	// "rwx" holds section permissions.
+	mut fn allocateNamedSectionAndAssignSyms(seg *sym.Segment, secName string, symn sym.SymKind, forceType sym.SymKind, rwx int) *sym.Section {
+
+		sect := self.allocateNamedDataSection(seg, secName, []sym.SymKind([symn]), rwx)
+		self.assignDsymsToSection(sect, self.data[symn], forceType, aligndatsize)
+		return sect
+	}
+
+	// allocateDataSections allocates sym.Section objects for data/rodata
+	// (and related) symbols, and then assigns symbols to those sections.
+	mut fn allocateDataSections(ctxt *Link) {
+		// Allocate sections.
+		// Data is processed before segtext, because we need
+		// to see all symbols in the .data and .bss sections in order
+		// to generate garbage collection information.
+
+		// Writable data sections that do not need any specialized handling.
+		writable := []sym.SymKind([
+			sym.sbuildinfo,
+			sym.sfipsinfo,
+			sym.selfsect,
+			sym.smacho,
+			sym.swindows,
+		])
+		for _, symn := range writable {
+			self.allocateSingleSymSections(&segdata, symn, sym.sdata, 06)
+		}
+		ldr := ctxt.loader
+
+		// SMODULEDATA needs to be writable, but the GC doesn't need to
+		// look at it. We don't use allocateSingleSymSections because
+		// the name of the section is not the name of the symbol.
+		if len(self.data[sym.smoduledata]) > 0 {
+			if len(self.data[sym.smoduledata]) != 1 {
+				errorf("internal error: more than one SMODULEDATA symbol")
+			}
+			s := self.data[sym.smoduledata][0]
+			sect := addsection(ldr, ctxt.target.arch, &segdata, ".go.module", 06)
+			sect.align = symalign(ldr, s)
+			self.datsize = rnd(self.datsize, i64(sect.align))
+			sect.vaddr = u64(self.datsize)
+			ldr.setSymSect(s, sect)
+			self.setSymType(s, sym.sdata)
+			ldr.setSymValue(s, i64(u64(self.datsize)-sect.vaddr))
+			self.datsize += ldr.symSize(s)
+			sect.length = u64(self.datsize) - sect.vaddr
+			self.checkdatsize(sym.smoduledata)
+		}
+
+		// writable .got (note that for PIE binaries .got goes in relro)
+		if len(self.data[sym.selfgot]) > 0 {
+			self.allocateNamedSectionAndAssignSyms(&segdata, ".got", sym.selfgot, sym.sdata, 06)
+		}
+		if len(self.data[sym.smachogot]) > 0 {
+			self.allocateNamedSectionAndAssignSyms(&segdata, ".got", sym.smachogot, sym.sdata, 06)
+		}
+
+		/* pointer-free data */
+		sect := self.allocateNamedSectionAndAssignSyms(&segdata, ".noptrdata", sym.snoptrdata, sym.sdata, 06)
+		ldr.setSymSect(ldr.lookupOrCreateSym("runtime.noptrdata", 0), sect)
+		ldr.setSymSect(ldr.lookupOrCreateSym("runtime.enoptrdata", 0), sect)
+
+		self.assignToSection(sect, sym.snoptrdatafipsstart, sym.sdata)
+		self.assignToSection(sect, sym.snoptrdatafips, sym.sdata)
+		self.assignToSection(sect, sym.snoptrdatafipsend, sym.sdata)
+		self.assignToSection(sect, sym.snoptrdataend, sym.sdata)
+
+		hasinitarr := ctxt.target.linkShared
+
+		/* shared library initializer */
+		switch ctxt.target.buildMode {
+		case buildModeCArchive, buildModeCShared, buildModeShared, buildModePlugin:
+			hasinitarr = true
+		}
+
+		if ctxt.target.headType == objabi.haix {
+			if len(self.data[sym.sinitarr]) > 0 {
+				errorf("XCOFF format doesn't allow .init_array section")
+			}
+		}
+
+		if hasinitarr && len(self.data[sym.sinitarr]) > 0 {
+			self.allocateNamedSectionAndAssignSyms(&segdata, ".init_array", sym.sinitarr, sym.sxxx, 06)
+		}
+
+		/* data */
+		sect = self.allocateNamedSectionAndAssignSyms(&segdata, ".data", sym.sdata, sym.sdata, 06)
+		ldr.setSymSect(ldr.lookupOrCreateSym("runtime.data", 0), sect)
+		ldr.setSymSect(ldr.lookupOrCreateSym("runtime.edata", 0), sect)
+
+		self.assignToSection(sect, sym.sdatafipsstart, sym.sdata)
+		self.assignToSection(sect, sym.sdatafips, sym.sdata)
+		self.assignToSection(sect, sym.sdatafipsend, sym.sdata)
+		self.assignToSection(sect, sym.sdataend, sym.sdata)
+
+		dataGcEnd := self.datsize - i64(sect.vaddr)
+
+		// On AIX, TOC entries must be the last of .data
+		// These aren't part of gc as they won't change during the runtime.
+		self.assignToSection(sect, sym.sxcofftoc, sym.sdata)
+		self.checkdatsize(sym.sdata)
+		sect.length = u64(self.datsize) - sect.vaddr
+
+		/* bss */
+		sect = self.allocateNamedSectionAndAssignSyms(&segdata, ".bss", sym.sbss, sym.sxxx, 06)
+		ldr.setSymSect(ldr.lookupOrCreateSym("runtime.bss", 0), sect)
+		ldr.setSymSect(ldr.lookupOrCreateSym("runtime.ebss", 0), sect)
+		bssGcEnd := self.datsize - i64(sect.vaddr)
+
+		// Emit gcdata for bss symbols now that symbol values have been assigned.
+		gcsToEmit := []struct {
+			symName string
+			symKind sym.SymKind
+			gcEnd   i64
+		}([
+			("runtime.gcdata", sym.sdata, dataGcEnd),
+			("runtime.gcbss", sym.sbss, bssGcEnd),
+		])
+		for _, g := range gcsToEmit {
+			var gc GCProg
+			gc.Init(ctxt, g.symName)
+			for _, s := range self.data[g.symKind] {
+				gc.addSym(s)
+			}
+			gc.end(g.gcEnd)
+		}
+
+		/* pointer-free bss */
+		sect = self.allocateNamedSectionAndAssignSyms(&segdata, ".noptrbss", sym.snoptrbss, sym.sxxx, 06)
+		ldr.setSymSect(ldr.lookupOrCreateSym("runtime.noptrbss", 0), sect)
+		ldr.setSymSect(ldr.lookupOrCreateSym("runtime.enoptrbss", 0), sect)
+
+		// Put gcmask symbols together.
+		gcmaskSym := ldr.lookupOrCreateSym("runtime.gcmask.*", 0)
+		ldr.setSymValue(gcmaskSym, i64(sect.length))
+		ldr.setSymSect(gcmaskSym, sect)
+		self.assignToSection(sect, sym.sgcmask, sym.snoptrbss)
+		if ctxt.target.headType == objabi.haix {
+			xcoffUpdateOuterSize(ctxt, i64(sect.length)-ldr.symValue(gcmaskSym), sym.sgcmask)
+		}
+
+		// Code coverage counters are assigned to the .noptrbss section.
+		// We assign them in a separate pass so that they stay aggregated
+		// together in a single blob (coverage runtime depends on this).
+		covCounterDataStartOff = sect.length
+		self.assignToSection(sect, sym.scoverage_COUNTER, sym.snoptrbss)
+		covCounterDataLen = sect.length - covCounterDataStartOff
+		ldr.setSymSect(ldr.lookupOrCreateSym("runtime.covctrs", 0), sect)
+		ldr.setSymSect(ldr.lookupOrCreateSym("runtime.ecovctrs", 0), sect)
+
+		// If we started this blob at an odd alignment, then covctrs will
+		// not be correctly aligned. Each individual entry is aligned properly,
+		// but the start marker may be before any padding inserted to enforce
+		// that alignment. Fix that here. See issue 58936.
+		covCounterDataStartOff += covCounterDataLen % 4
+		covCounterDataLen -= covCounterDataLen % 4
+
+		// Coverage instrumentation counters for libfuzzer.
+		if len(self.data[sym.slibfuzzer_8BIT_COUNTER]) > 0 {
+			sect := self.allocateNamedSectionAndAssignSyms(&segdata, ".go.fuzzcntrs", sym.slibfuzzer_8BIT_COUNTER, sym.sxxx, 06)
+			ldr.setSymSect(ldr.lookupOrCreateSym("runtime.__start___sancov_cntrs", 0), sect)
+			ldr.setSymSect(ldr.lookupOrCreateSym("runtime.__stop___sancov_cntrs", 0), sect)
+			ldr.setSymSect(ldr.lookupOrCreateSym("internal/fuzz._counters", 0), sect)
+			ldr.setSymSect(ldr.lookupOrCreateSym("internal/fuzz._ecounters", 0), sect)
+		}
+
+		// Assign runtime.end to the last section of data segment.
+		ldr.setSymSect(ldr.lookupOrCreateSym("runtime.end", 0), segdata.sections[len(segdata.sections)-1])
+
+		if len(self.data[sym.stlsbss]) > 0 {
+			var sect *sym.Section
+			// FIXME: not clear why it is sometimes necessary to suppress .tbss section creation.
+			if (ctxt.target.isELF || ctxt.target.headType == objabi.haix) && (ctxt.target.linkMode == linkExternal || !*flagD) {
+				sect = addsection(ldr, ctxt.target.arch, &segdata, ".tbss", 06)
+				sect.align = i32(ctxt.target.arch.ptrSize)
+				// FIXME: why does this need to be set to zero?
+				sect.vaddr = 0
+			}
+			self.datsize = 0
+
+			for _, s := range self.data[sym.stlsbss] {
+				self.datsize = aligndatsize(self, self.datsize, s)
+				if sect != nil {
+					ldr.setSymSect(s, sect)
+				}
+				ldr.setSymValue(s, self.datsize)
+				self.datsize += ldr.symSize(s)
+			}
+			self.checkdatsize(sym.stlsbss)
+
+			if sect != nil {
+				sect.length = u64(self.datsize)
+			}
+		}
+
+		/*
+		 * We finished data, begin read-only data.
+		 * Not all systems support a separate read-only non-executable data section.
+		 * ELF and Windows PE systems do.
+		 * OS X and Plan 9 do not.
+		 * And if we're using external linking mode, the point is moot,
+		 * since it's not our decision; that code expects the sections in
+		 * segtext.
+		 */
+		var segro *sym.Segment
+		if ctxt.target.isELF && ctxt.target.linkMode == linkInternal {
+			segro = &segrodata
+		} else if ctxt.target.headType == objabi.hwindows {
+			segro = &segrodata
+		} else {
+			segro = &segtext
+		}
+
+		self.datsize = 0
+
+		/* read-only executable ELF, Mach-O sections */
+		if len(self.data[sym.stext]) != 0 {
+			culprit := ldr.symName(self.data[sym.stext][0])
+			errorf("dodata found an sym.STEXT symbol: %s", culprit)
+		}
+		self.allocateSingleSymSections(&segtext, sym.selfrxsect, sym.srodata, 05)
+		self.allocateSingleSymSections(&segtext, sym.smachoplt, sym.srodata, 05)
+
+		/* read-only data */
+		sect = self.allocateNamedDataSection(segro, ".rodata", sym.readOnly, 04)
+		ldr.setSymSect(ldr.lookupOrCreateSym("runtime.rodata", 0), sect)
+		ldr.setSymSect(ldr.lookupOrCreateSym("runtime.erodata", 0), sect)
+		for _, symn := range sym.readOnly {
+			symnStartValue := self.datsize
+			if len(self.data[symn]) != 0 {
+				symnStartValue = aligndatsize(self, symnStartValue, self.data[symn][0])
+			}
+			self.assignToSection(sect, symn, sym.srodata)
+			setCarrierSize(symn, self.datsize-symnStartValue)
+			if ctxt.target.headType == objabi.haix {
+				// Read-only symbols might be wrapped inside their outer
+				// symbol.
+				// XCOFF symbol table needs to know the size of
+				// these outer symbols.
+				xcoffUpdateOuterSize(ctxt, self.datsize-symnStartValue, symn)
+			}
+		}
+
+		/* gopclntab */
+		sect = self.allocateNamedSectionAndAssignSyms(segro, ".gopclntab", sym.spclntab, sym.srodata, 04)
+		ldr.setSymSect(ldr.lookupOrCreateSym("runtime.pclntab", 0), sect)
+		ldr.setSymSect(ldr.lookupOrCreateSym("runtime.pcheader", 0), sect)
+		ldr.setSymSect(ldr.lookupOrCreateSym("runtime.funcnametab", 0), sect)
+		ldr.setSymSect(ldr.lookupOrCreateSym("runtime.cutab", 0), sect)
+		ldr.setSymSect(ldr.lookupOrCreateSym("runtime.filetab", 0), sect)
+		ldr.setSymSect(ldr.lookupOrCreateSym("runtime.pctab", 0), sect)
+		ldr.setSymSect(ldr.lookupOrCreateSym("runtime.functab", 0), sect)
+		ldr.setSymSect(ldr.lookupOrCreateSym("go:func.*", 0), sect)
+		ldr.setSymSect(ldr.lookupOrCreateSym("runtime.epclntab", 0), sect)
+		setCarrierSize(sym.spclntab, i64(sect.length))
+		if ctxt.target.headType == objabi.haix {
+			xcoffUpdateOuterSize(ctxt, i64(sect.length), sym.spclntab)
+		}
+
+		/* read-only ELF, Mach-O sections */
+		self.allocateSingleSymSections(segro, sym.selfrosect, sym.srodata, 04)
+
+		// Read-only data that may require dynamic relocations at run time.
+		//
+		// On GNU systems, we can arrange for the dynamic linker to
+		// mprotect sections after relocations are applied by giving them write
+		// permissions in the object file and calling them ".data.rel.ro.FOO".
+
+		relroPerm := 04
+		genrelrosecname := fn(suffix string) string {
+			if suffix == "" {
+				return ".rodata"
+			}
+			return suffix
+		}
+		segRelro := segro
+
+		if ctxt.target.useRelro() {
+			if ctxt.target.linkMode == linkExternal && !ctxt.target.isAIX() && !ctxt.target.isDarwin() {
+				// Using a separate segment with an external
+				// linker results in some programs moving
+				// their data sections unexpectedly, which
+				// corrupts the moduledata. So we use the
+				// rodata segment and let the external linker
+				// sort out a rel.ro segment.
+			} else {
+				segRelro = &segrelrodata
+				// Reset datsize for new segment.
+				self.datsize = 0
+			}
+
+			relroPerm = 06
+
+			if !ctxt.target.isDarwin() { // We don't need the special names on darwin.
+				genrelrosecname = fn(suffix string) string {
+					return ".data.rel.ro" + suffix
+				}
+			}
+		}
+
+		// checkOuter is a sanity check that for all the symbols of some kind,
+		// which are in a given section, any carrier symbol is also in
+		// that section.
+		checkOuter := fn(sect *sym.Section, symn sym.SymKind) {
+			for _, s := range self.data[symn] {
+				outer := ldr.outerSym(s)
+				if s != 0 && ldr.symSect(outer) != nil && ldr.symSect(outer) != sect {
+					ctxt.errorf(s, "s.Outer (%s) in different section from s, %s != %s", ldr.symName(outer), ldr.symSect(outer).name, sect.name)
+				}
+			}
+		}
+
+		// createRelroSect will create a section that wil be a relro
+		// section if this link is using relro.
+		createRelroSect := fn(name string, symn sym.SymKind) *sym.Section {
+			sect := self.allocateNamedDataSection(segRelro, genrelrosecname(name), []sym.SymKind([symn]), relroPerm)
+
+			if symn == sym.stype {
+				// Increment state.datsize so that no type
+				// reference uses a zero offset.
+				// This is unlikely but possible in small
+				// programs with no other read-only data.
+				//
+				// But don't skip ahead if there is a runtime.types
+				// symbol with non-zero size. That can be created
+				// in fixZeroSizedSymbols. In that case the
+				// runtime.types symbol itself serves as the skip.
+				typesSym := ldr.lookup("runtime.types", 0)
+				if typesSym == 0 || ldr.symSize(typesSym) == 0 {
+					self.datsize += i64(ctxt.target.arch.ptrSize)
+				}
+			}
+
+			// Align to first symbol.
+			symnStartValue := self.datsize
+			if len(self.data[symn]) > 0 {
+				symnStartValue = aligndatsize(self, self.datsize, self.data[symn][0])
+			}
+
+			checkOuter(sect, symn)
+			self.assignToSection(sect, symn, sym.srodata)
+			setCarrierSize(symn, self.datsize-symnStartValue)
+			if ctxt.target.headType == objabi.haix {
+				// XCOFF symbol table needs to know the size
+				// of outer symbols.
+				xcoffUpdateOuterSize(ctxt, self.datsize-symnStartValue, symn)
+			}
+			sect.length = u64(self.datsize) - sect.vaddr
+			return sect
+		}
+
+		if len(self.data[sym.srodatarelro]) > 0 {
+			createRelroSect("", sym.srodatarelro)
+		}
+
+		sect = createRelroSect(".go.type", sym.stype)
+		ldr.setSymSect(ldr.lookupOrCreateSym("runtime.types", 0), sect)
+		ldr.setSymSect(ldr.lookupOrCreateSym("runtime.etypes", 0), sect)
+
+		sect = createRelroSect(".go.func", sym.sgofunc)
+
+		self.allocateSingleSymSections(segRelro, sym.selfrelrosect, sym.srodata, relroPerm)
+		self.allocateSingleSymSections(segRelro, sym.smachorelrosect, sym.srodata, relroPerm)
+
+		// 6g uses 4-byte relocation offsets, so the entire segment must fit in 32 bits.
+		if self.datsize != i64(u32(self.datsize)) {
+			errorf("read-only data segment too large: %d", self.datsize)
+		}
+
+		siz := 0
+		for symn := sym.selfrxsect; symn < sym.sFirstUnallocated; symn++ {
+			siz += len(self.data[symn])
+		}
+		ctxt.datap = make([]loader.Sym, 0, siz)
+		for symn := sym.selfrxsect; symn < sym.sFirstUnallocated; symn++ {
+			ctxt.datap = append(ctxt.datap, self.data[symn]...)
+		}
+	}
+
+	// allocateDwarfSections allocates sym.Section objects for DWARF
+	// symbols, and assigns symbols to sections.
+	mut fn allocateDwarfSections(ctxt *Link) {
+
+		alignOne := fn(state *DodataState, datsize i64, s loader.Sym) i64 { return datsize }
+
+		ldr := ctxt.loader
+		for i := 0; i < len(dwarfp); i++ {
+			// First the section symbol.
+			s := dwarfp[i].secSym()
+			sect := self.allocateNamedDataSection(&segdwarf, ldr.symName(s), []sym.SymKind([]), 04)
+			ldr.setSymSect(s, sect)
+			sect.sym = s
+			curType := ldr.symType(s)
+			self.setSymType(s, sym.srodata)
+			ldr.setSymValue(s, i64(u64(self.datsize)-sect.vaddr))
+			self.datsize += ldr.symSize(s)
+
+			// Then any sub-symbols for the section symbol.
+			subSyms := dwarfp[i].subSyms()
+			self.assignDsymsToSection(sect, subSyms, sym.srodata, alignOne)
+
+			for j := 0; j < len(subSyms); j++ {
+				s := subSyms[j]
+				if ctxt.target.headType == objabi.haix && curType == sym.sdwarfloc {
+					// Update the size of .debug_loc for this symbol's
+					// package.
+					addDwsectCUSize(".debug_loc", ldr.symPkg(s), u64(ldr.symSize(s)))
+				}
+			}
+			sect.length = u64(self.datsize) - sect.vaddr
+			checkSectSize(sect)
+		}
+	}
+
+	// allocateSEHSections allocate a sym.Section object for SEH
+	// symbols, and assigns symbols to sections.
+	mut fn allocateSEHSections(ctxt *Link) {
+		if len(sehp.pdata) > 0 {
+			sect := self.allocateNamedDataSection(&segpdata, ".pdata", []sym.SymKind([]), 04)
+			self.assignDsymsToSection(sect, sehp.pdata, sym.srodata, aligndatsize)
+			self.checkdatsize(sym.ssehsect)
+		}
+		if len(sehp.xdata) > 0 {
+			sect := self.allocateNamedDataSection(&segxdata, ".xdata", []sym.SymKind([]), 04)
+			self.assignDsymsToSection(sect, sehp.xdata, sym.srodata, aligndatsize)
+			self.checkdatsize(sym.ssehsect)
+		}
+	}
+
+	mut fn dodataSect(ctxt *Link, symn sym.SymKind, syms []loader.Sym) (result []loader.Sym, maxAlign i32) {
+		syms_ := syms
+		var head, tail, zerobase loader.Sym
+		ldr := ctxt.loader
+		sl := make([]SymNameSize, len(syms_))
+
+		// For ppc64, we want to interleave the .got and .toc sections
+		// from input files. Both are type sym.SELFGOT, so in that case
+		// we skip size comparison and do the name comparison instead
+		// (conveniently, .got sorts before .toc).
+		sortBySize := symn != sym.selfgot
+
+		for k, s := range syms_ {
+			ss := ldr.symSize(s)
+			sl[k] = SymNameSize(sz: ss, sym: s)
+			if !sortBySize {
+				sl[k].name = ldr.symName(s)
+			}
+			ds := i64(len(ldr.data(s)))
+			switch {
+			case ss < ds:
+				ctxt.errorf(s, "initialize bounds (%d < %d)", ss, ds)
+			case ss < 0:
+				ctxt.errorf(s, "negative size (%d bytes)", ss)
+			case ss > cutoff:
+				ctxt.errorf(s, "symbol too large (%d bytes)", ss)
+			}
+
+			// If the usually-special section-marker symbols are being laid
+			// out as regular symbols, put them either at the beginning or
+			// end of their section.
+			if (ctxt.dynlinkingGo() && ctxt.target.headType == objabi.hdarwin) || (ctxt.target.headType == objabi.haix && ctxt.target.linkMode == linkExternal) {
+				switch ldr.symName(s) {
+				case "runtime.text", "runtime.bss", "runtime.data", "runtime.types", "runtime.rodata",
+					"runtime.noptrdata", "runtime.noptrbss":
+					head = s
+					continue
+				case "runtime.etext", "runtime.ebss", "runtime.edata", "runtime.etypes", "runtime.erodata",
+					"runtime.enoptrdata", "runtime.enoptrbss":
+					tail = s
+					continue
+				}
+			} else if ctxt.target.headType == objabi.haix && ldr.symName(s) == "runtime.types" {
+				// We always use runtime.types on AIX.
+				// See the comment in fixZeroSizedSymbols.
+				head = s
+			}
+		}
+		zerobase = ldr.lookup("runtime.zerobase", 0)
+
+		sortHeadTail := fn(si, sj loader.Sym) (less bool, matched bool) {
+			switch {
+			case si == head, sj == tail:
+				return true, true
+			case sj == head, si == tail:
+				return false, true
+			}
+			return false, false
+		}
+
+		sortFn := fn(i, j int) bool {
+			si, sj := sl[i].sym, sl[j].sym
+			isz, jsz := sl[i].sz, sl[j].sz
+			if ret, matched := sortHeadTail(si, sj); matched {
+				return ret
+			}
+			if sortBySize {
+				switch {
+				// put zerobase right after all the zero-sized symbols,
+				// so zero-sized symbols have the same address as zerobase.
+				case si == zerobase:
+					return jsz != 0 // zerobase < nonzero-sized, zerobase > zero-sized
+				case sj == zerobase:
+					return isz == 0 // 0-sized < zerobase, nonzero-sized > zerobase
+				case isz != jsz:
+					return isz < jsz
+				}
+			} else {
+				iname := sl[i].name
+				jname := sl[j].name
+				if iname != jname {
+					return iname < jname
+				}
+			}
+			return si < sj // break ties by symbol number
+		}
+
+		// Perform the sort.
+		switch symn {
+		case sym.spclntab:
+			// PCLNTAB was built internally, and already has the proper order.
+
+		case sym.stype:
+			// Sort type descriptors with the typelink flag first,
+			// sorted by type string. The reflect package will use
+			// this to ensure that type descriptor pointers are unique.
+			// Sort itabs after type descriptors.
+
+			// We define type:* for some links.
+			typeStar := ldr.lookup("type:*", 0)
+
+			// Pre-compute per-symbol sort keys into sl so the comparison
+			// function does only field reads instead of map lookups and
+			// loader dispatches on every call.
+			for k := range sl {
+				s := sl[k].sym
+				sl[k].isItab = ldr.isItab(s)
+				if !sl[k].isItab {
+					sl[k].isTypelink = ldr.isTypelink(s)
+					if sl[k].isTypelink {
+						sl[k].typeStr = decodetypeStr(ldr, ctxt.target.arch, s)
+					}
+				}
+			}
+
+			sort.slice(sl, fn(i, j int) bool {
+				si, sj := sl[i].sym, sl[j].sym
+
+				// Sort head and tail regardless of typelink.
+				if ret, matched := sortHeadTail(si, sj); matched {
+					return ret
+				}
+				if typeStar != 0 {
+					// type:* comes first, after runtime.types
+					if si == typeStar {
+						return true
+					} else if sj == typeStar {
+						return false
+					}
+				}
+
+				iIsType := !sl[i].isItab
+				jIsType := !sl[j].isItab
+				if iIsType && jIsType {
+					iIsTypelink := sl[i].isTypelink
+					jIsTypelink := sl[j].isTypelink
+
+					if iIsTypelink && jIsTypelink {
+						// typelink symbols sort by type string
+						return sl[i].typeStr < sl[j].typeStr
+					} else if iIsTypelink {
+						// typelink < non-typelink
+						return true
+					} else if jIsTypelink {
+						// non-typelink > typelink
+						return false
+					}
+				} else if iIsType {
+					// type < itab
+					return true
+				} else if jIsType {
+					// itab > type
+					return false
+				}
+
+				// Otherwise, within non-typelink types and itabs,
+				// sort by size as usual.
+				return sortFn(i, j)
+			})
+
+			// Find the end of the typelink descriptors.
+			// The size starts at PtrSize to match the value in
+			// createRelroSect in allocateDataSections.
+			// Note that we skip runtime.types in the loop,
+			// so we don't need to worry about that case;
+			// there will be an increment either way.
+			// TODO: This wastes some space.
+			typeLinkSize := i64(ctxt.target.arch.ptrSize)
+			i := 0
+			for ; i < len(sl); i++ {
+				si := sl[i].sym
+				if si == head || si == typeStar {
+					continue
+				}
+				if !sl[i].isTypelink {
+					break
+				}
+				typeLinkSize = rnd(typeLinkSize, i64(symalign(ldr, si)))
+				typeLinkSize += sl[i].sz
+			}
+
+			// Store the length of the typelink descriptors
+			// in the typedesclen field of moduledata.
+			if ctxt.moduledataTypeDescOffset == 0 {
+				errorf("internal error: phase error: moduledataTypeDescOffset not set in dodataSect")
+			} else {
+				su := ldr.makeSymbolUpdater(ctxt.moduledata)
+				su.setUint(ctxt.target.arch, ctxt.moduledataTypeDescOffset, u64(typeLinkSize))
+			}
+
+			// Find the end of the type descriptors.
+			typeSize := typeLinkSize
+			for ; i < len(sl); i++ {
+				if sl[i].isItab {
+					break
+				}
+				typeSize = rnd(typeSize, i64(symalign(ldr, sl[i].sym)))
+				typeSize += sl[i].sz
+			}
+
+			if i < len(sl) {
+				typeSize = rnd(typeSize, i64(symalign(ldr, sl[i].sym)))
+			}
+
+			if ctxt.moduledataItabOffset == 0 {
+				errorf("internal error: phase error: moduledataItabOffset not set in dodataSect")
+			} else {
+				su := ldr.makeSymbolUpdater(ctxt.moduledata)
+				su.setUint(ctxt.target.arch, ctxt.moduledataItabOffset, u64(typeSize))
+			}
+
+			itabSize := i64(0)
+			for ; i < len(sl); i++ {
+				itabSize = rnd(itabSize, i64(symalign(ldr, sl[i].sym)))
+				itabSize += sl[i].sz
+			}
+
+			if ctxt.moduledataItabSizeOffset == 0 {
+				errorf("internal error: phase error: moduledataItabSizeOffset not set in dodataSect")
+			} else {
+				su := ldr.makeSymbolUpdater(ctxt.moduledata)
+				su.setUint(ctxt.target.arch, ctxt.moduledataItabSizeOffset, u64(itabSize))
+			}
+
+		default:
+			sort.slice(sl, sortFn)
+		}
+
+		// Set alignment, construct result
+		syms_ = syms_[:0]
+		for k := range sl {
+			s := sl[k].sym
+			if s != head && s != tail {
+				align := symalign(ldr, s)
+				if maxAlign < align {
+					maxAlign = align
+				}
+			}
+			syms_ = append(syms_, s)
+		}
+
+		return syms_, maxAlign
+	}
+}
+
+// A note on symType/setSymType below:
+//
+// In the legacy linker, the types of symbols (notably data symbols) are
+// changed during the symtab() phase so as to insure that similar symbols
+// are bucketed together, then their types are changed back again during
+// dodata. Symbol to section assignment also plays tricks along these lines
+// in the case where a relro segment is needed.
+//
+// The value returned from setType() below reflects the effects of
+// any overrides made by symtab and/or dodata.
+
+struct SymNameSize {
+	name       string
+	sz         i64
+	val        i64
+	sym        loader.Sym
+	isTypelink bool
+	isItab     bool
+	typeStr    string
+}
+
+// appendString appends s to data, prefixed by its varint-encoded length.
+fn appendString(data []byte, s string) []byte {
+	data_ := data
+	var v [binary.maxVarintLen64]byte
+	n := binary.putUvarint(v[:], u64(len(s)))
+	data_ = append(data_, v[:n]...)
+	data_ = append(data_, s...)
+	return data_
+}
+
+// assigns address for a text symbol, returns (possibly new) section, its number, and the address.
+fn assignAddress(ctxt *Link, sect *sym.Section, n int, s loader.Sym, va u64, isTramp, big bool) (*sym.Section, int, u64) {
+	sect_ := sect
+	n_ := n
+	va_ := va
+	ldr := ctxt.loader
+	if thearch.assignAddress != nil {
+		return thearch.assignAddress(ldr, sect_, n_, s, va_, isTramp)
+	}
+
+	ldr.setSymSect(s, sect_)
+	if ldr.attrSubSymbol(s) {
+		return sect_, n_, va_
+	}
+
+	align := ldr.symAlign(s)
+	align = max(align, i32(funcalign))
+	va_ = u64(rnd(i64(va_), i64(align)))
+	if sect_.align < align {
+		sect_.align = align
+	}
+
+	funcsize := u64(abi.minfunc) // spacing required for findfunctab
+	if ldr.symSize(s) > abi.minfunc {
+		funcsize = u64(ldr.symSize(s))
+	}
+
+	// If we need to split text sections, and this function doesn't fit in the current
+	// section, then create a new one.
+	//
+	// Only break at outermost syms.
+	if big && splitTextSections(ctxt) && ldr.outerSym(s) == 0 {
+		// For debugging purposes, allow text size limit to be cranked down,
+		// so as to stress test the code that handles multiple text sections.
+		var textSizelimit u64 = thearch.trampLimit
+		if *flagDebugTextSize != 0 {
+			textSizelimit = u64(*flagDebugTextSize)
+		}
+
+		// Sanity check: make sure the limit is larger than any
+		// individual text symbol.
+		if funcsize > textSizelimit {
+			panic(fmt.sprintf("error: text size limit %d less than text symbol %s size of %d", textSizelimit, ldr.symName(s), funcsize))
+		}
+
+		if va_-sect_.vaddr+funcsize+maxSizeTrampolines(ctxt, ldr, s, isTramp) > textSizelimit {
+			sectAlign := i32(thearch.funcalign)
+			if ctxt.target.isPPC64() {
+				// Align the next text section to the worst case function alignment likely
+				// to be encountered when processing function symbols. The start address
+				// is rounded against the final alignment of the text section later on in
+				// (*Link).address. This may happen due to usage of PCALIGN directives
+				// larger than Funcalign, or usage of ISA 3.1 prefixed instructions
+				// (see ISA 3.1 Book I 1.9).
+				const ppc64maxFuncalign = 64
+				sectAlign = ppc64maxFuncalign
+				va_ = u64(rnd(i64(va_), ppc64maxFuncalign))
+			}
+
+			// Set the length for the previous text section
+			sect_.length = va_ - sect_.vaddr
+
+			// Create new section, set the starting Vaddr
+			sect_ = addsection(ctxt.loader, ctxt.target.arch, &segtext, ".text", 05)
+
+			sect_.vaddr = va_
+			sect_.align = sectAlign
+			ldr.setSymSect(s, sect_)
+
+			// Create a symbol for the start of the secondary text sections
+			ntext := ldr.createSymForUpdate(fmt.sprintf("runtime.text.%d", n_), 0)
+			ntext.setSect(sect_)
+			if ctxt.target.isAIX() {
+				// runtime.text.X must be a real symbol on AIX.
+				// Assign its address directly in order to be the
+				// first symbol of this new section.
+				ntext.setType(sym.stext)
+				ntext.setSize(i64(abi.minfunc))
+				ntext.setOnList(true)
+				ntext.setAlign(sectAlign)
+				ctxt.tramps = append(ctxt.tramps, ntext.sym())
+
+				ntext.setValue(i64(va_))
+				va_ += u64(ntext.size())
+
+				if align := ldr.symAlign(s); align != 0 {
+					va_ = u64(rnd(i64(va_), i64(align)))
+				} else {
+					va_ = u64(rnd(i64(va_), i64(funcalign)))
+				}
+			}
+			n_++
+		}
+	}
+
+	ldr.setSymValue(s, 0)
+	for sub := s; sub != 0; sub = ldr.subSym(sub) {
+		ldr.setSymValue(sub, ldr.symValue(sub)+i64(va_))
+		if ctxt.debugvlog > 2 {
+			fmt.println("assign text address:", ldr.symName(sub), ldr.symValue(sub))
+		}
+	}
+
+	va_ += funcsize
+
+	return sect_, n_, va_
+}
+
+fn resetAddress(ctxt *Link, s loader.Sym) {
+	ldr := ctxt.loader
+	if ldr.outerSym(s) != 0 {
+		return
+	}
+	oldv := ldr.symValue(s)
+	for sub := s; sub != 0; sub = ldr.subSym(sub) {
+		ldr.setSymValue(sub, ldr.symValue(sub)-oldv)
+	}
+}
+
+// Return whether we may need to split text sections.
+//
+// On PPC64x, when external linking, a text section should not be
+// larger than 2^25 bytes due to the size of call target offset field
+// in the 'bl' instruction. Splitting into smaller text sections
+// smaller than this limit allows the system linker to modify the long
+// calls appropriately. The limit allows for the space needed for
+// tables inserted by the linker.
+//
+// The same applies to Darwin/ARM64, with 2^27 byte threshold.
+//
+// Similarly for ARM, we split sections (at 2^25 bytes) to avoid
+// inconsistencies between the Go linker's reachability calculations
+// (e.g. will direct call from X to Y need a trampoline) and similar
+// machinery in the external linker; see #58425 for more on the
+// history here.
+fn splitTextSections(ctxt *Link) bool {
+	return (ctxt.target.isARM() || ctxt.target.isPPC64() || (ctxt.target.isARM64() && ctxt.target.isDarwin())) && ctxt.target.isExternal()
+}
+
+// On Wasm, we reserve 4096 bytes for zero page, then 8192 bytes for wasm_exec.js
+// to store command line args and environment variables.
+// Data sections starts from at least address 12288.
+// Keep in sync with wasm_exec.js.
+const wasmMinDataAddr = 4096 + 8192
+
+// compressSyms compresses syms and returns the contents of the
+// compressed section. If the section would get larger, it returns nil.
+fn compressSyms(ctxt *Link, syms []loader.Sym) []byte {
+	ldr := ctxt.loader
+	var total i64
+	for _, sym := range syms {
+		total += ldr.symSize(sym)
+	}
+
+	var buf bytes.Buffer
+	if ctxt.target.isELF {
+		switch ctxt.target.arch.ptrSize {
+		case 8:
+			binary.write(&buf, ctxt.target.arch.byteOrder, elf.Chdr64(
+				Type:      u32(elf.compress_ZLIB),
+				size:      u64(total),
+				addralign: u64(ctxt.target.arch.alignment),
+			))
+		case 4:
+			binary.write(&buf, ctxt.target.arch.byteOrder, elf.Chdr32(
+				Type:      u32(elf.compress_ZLIB),
+				size:      u32(total),
+				addralign: u32(ctxt.target.arch.alignment),
+			))
+		default:
+			log.fatalf("can't compress header size:%d", ctxt.target.arch.ptrSize)
+		}
+	} else {
+		buf.write([]byte("ZLIB"))
+		var sizeBytes [8]byte
+		binary.bigEndian.putUint64(sizeBytes[:], u64(total))
+		buf.write(sizeBytes[:])
+	}
+
+	var relocbuf []byte // temporary buffer for applying relocations
+
+	// Using zlib.BestSpeed achieves very nearly the same
+	// compression levels of zlib.DefaultCompression, but takes
+	// substantially less time. This is important because DWARF
+	// compression can be a significant fraction of link time.
+	z, err := zlib.newWriterLevel(&buf, zlib.bestSpeed)
+	if err != nil {
+		log.fatalf("NewWriterLevel failed: %s", err)
+	}
+	st := ctxt.makeRelocSymState()
+	for _, s := range syms {
+		// Symbol data may be read-only. Apply relocations in a
+		// temporary buffer, and immediately write it out.
+		P := ldr.data(s)
+		relocs := ldr.relocs(s)
+		if relocs.count() != 0 {
+			relocbuf = append(relocbuf[:0], P...)
+			P = relocbuf
+			st.relocsym(s, P)
+		}
+		if _, err := z.write(P); err != nil {
+			log.fatalf("compression failed: %s", err)
+		}
+		for i := ldr.symSize(s) - i64(len(P)); i > 0; {
+			b := zeros[:]
+			if i < i64(len(b)) {
+				b = b[:i]
+			}
+			n, err := z.write(b)
+			if err != nil {
+				log.fatalf("compression failed: %s", err)
+			}
+			i -= i64(n)
+		}
+	}
+	if err := z.close(); err != nil {
+		log.fatalf("compression failed: %s", err)
+	}
+	if i64(buf.len()) >= total {
+		// Compression didn't save any space.
+		return nil
+	}
+	return buf.bytes()
+}
+
+// writeUleb128FixedLength writes out value v in LEB128 encoded
+// format, ensuring that the space written takes up length bytes. When
+// extra space is needed, we write initial bytes with just the
+// continuation bit set. For example, if val is 1 and length is 3,
+// we'll write 0x80 0x80 0x1 (first two bytes with zero val but
+// continuation bit set). NB: this function adapted from a similar
+// function in cmd/link/internal/wasm, they could be commoned up if
+// needed.
+fn writeUleb128FixedLength(b []byte, v u64, length int) error {
+	v_ := v
+	for i := 0; i < length; i++ {
+		c := u8(v_ & 0x7f)
+		v_ >>= 7
+		if i < length-1 {
+			c |= 0x80
+		}
+		b[i] = c
+	}
+	if v_ != 0 {
+		return fmt.errorf("writeUleb128FixedLength: length too small")
+	}
+	return nil
+}

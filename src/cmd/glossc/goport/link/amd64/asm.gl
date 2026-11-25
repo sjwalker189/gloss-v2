@@ -1,0 +1,760 @@
+// Inferno utils/6l/asm.c
+// https://bitbucket.org/inferno-os/inferno-os/src/master/utils/6l/asm.c
+//
+//	Copyright © 1994-1999 Lucent Technologies Inc.  All rights reserved.
+//	Portions Copyright © 1995-1997 C H Forsyth (forsyth@terzarima.net)
+//	Portions Copyright © 1997-1999 Vita Nuova Limited
+//	Portions Copyright © 2000-2007 Vita Nuova Holdings Limited (www.vitanuova.com)
+//	Portions Copyright © 2004,2006 Bruce Ellis
+//	Portions Copyright © 2005-2007 C H Forsyth (forsyth@terzarima.net)
+//	Revisions Copyright © 2000-2007 Lucent Technologies Inc. and others
+//	Portions Copyright © 2009 The Go Authors. All rights reserved.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+package amd64
+
+import (
+	"cmd/glossc/internal/objabi"
+	"cmd/glossc/internal/sys"
+	"cmd/glossc/goport/link/ld"
+	"cmd/glossc/goport/link/loader"
+	"cmd/glossc/goport/link/sym"
+	"debug/elf"
+	"log"
+)
+
+fn gentext(ctxt *ld.Link, ldr *loader.Loader) {
+	initfunc, addmoduledata := ld.prepareAddmoduledata(ctxt)
+	if initfunc == nil {
+		return
+	}
+
+	o := fn(op ...u8) {
+		for _, op1 := range op {
+			initfunc.addUint8(op1)
+		}
+	}
+
+	// 0000000000000000 <local.dso_init>:
+	//    0:	48 8d 3d 00 00 00 00 	lea    0x0(%rip),%rdi        # 7 <local.dso_init+0x7>
+	// 			3: R_X86_64_PC32	runtime.firstmoduledata-0x4
+	o(0x48, 0x8d, 0x3d)
+	initfunc.addPCRelPlus(ctxt.target.arch, ctxt.moduledata, 0)
+	//    7:	e8 00 00 00 00       	callq  c <local.dso_init+0xc>
+	// 			8: R_X86_64_PLT32	runtime.addmoduledata-0x4
+	o(0xe8)
+	initfunc.addSymRef(ctxt.target.arch, addmoduledata, 0, objabi.r_CALL, 4)
+	//    c:	c3                   	retq
+	o(0xc3)
+}
+
+fn adddynrel(target *ld.Target, ldr *loader.Loader, syms *ld.ArchSyms, s loader.Sym, r loader.Reloc, rIdx int) bool {
+	r_ := r
+	targ := r_.sym()
+	var targType sym.SymKind
+	if targ != 0 {
+		targType = ldr.symType(targ)
+	}
+
+	switch rt := r_.Type(); rt {
+	default:
+		if rt >= objabi.elfRelocOffset {
+			ldr.errorf(s, "unexpected relocation type %d (%s)", r_.Type(), sym.relocName(target.arch, r_.Type()))
+			return false
+		}
+
+		// Handle relocations found in ELF object files.
+	case objabi.elfRelocOffset + objabi.RelocType(elf.r_X86_64_PC32):
+		if targType == sym.sdynimport {
+			ldr.errorf(s, "unexpected R_X86_64_PC32 relocation for dynamic symbol %s", ldr.symName(targ))
+		}
+		if targType == 0 || targType == sym.sxref {
+			ldr.errorf(s, "unknown symbol %s in pcrel", ldr.symName(targ))
+		}
+		su := ldr.makeSymbolUpdater(s)
+		su.setRelocType(rIdx, objabi.r_PCREL)
+		su.setRelocAdd(rIdx, r_.reloc.add()+4)
+		return true
+
+	case objabi.elfRelocOffset + objabi.RelocType(elf.r_X86_64_PC64):
+		if targType == sym.sdynimport {
+			ldr.errorf(s, "unexpected R_X86_64_PC64 relocation for dynamic symbol %s", ldr.symName(targ))
+		}
+		if targType == 0 || targType == sym.sxref {
+			ldr.errorf(s, "unknown symbol %s in pcrel", ldr.symName(targ))
+		}
+		su := ldr.makeSymbolUpdater(s)
+		su.setRelocType(rIdx, objabi.r_PCREL)
+		su.setRelocAdd(rIdx, r_.reloc.add()+8)
+		return true
+
+	case objabi.elfRelocOffset + objabi.RelocType(elf.r_X86_64_PLT32):
+		su := ldr.makeSymbolUpdater(s)
+		su.setRelocType(rIdx, objabi.r_PCREL)
+		su.setRelocAdd(rIdx, r_.reloc.add()+4)
+		if targType == sym.sdynimport {
+			addpltsym(target, ldr, syms, targ)
+			su.setRelocSym(rIdx, syms.plt)
+			su.setRelocAdd(rIdx, r_.reloc.add()+i64(ldr.symPlt(targ)))
+		}
+
+		return true
+
+	case objabi.elfRelocOffset + objabi.RelocType(elf.r_X86_64_GOTPCREL),
+		objabi.elfRelocOffset + objabi.RelocType(elf.r_X86_64_GOTPCRELX),
+		objabi.elfRelocOffset + objabi.RelocType(elf.r_X86_64_REX_GOTPCRELX):
+		su := ldr.makeSymbolUpdater(s)
+		if targType != sym.sdynimport {
+			// have symbol
+			sData := ldr.data(s)
+			if r_.reloc.off() >= 2 && sData[r_.reloc.off()-2] == 0x8b {
+				su.makeWritable()
+				// turn MOVQ of GOT entry into LEAQ of symbol itself
+				writeableData := su.data()
+				writeableData[r_.reloc.off()-2] = 0x8d
+				su.setRelocType(rIdx, objabi.r_PCREL)
+				su.setRelocAdd(rIdx, r_.reloc.add()+4)
+				return true
+			}
+		}
+
+		// fall back to using GOT and hope for the best (CMOV*)
+		// TODO: just needs relocation, no need to put in .dynsym
+		ld.addGotSym(target, ldr, syms, targ, u32(elf.r_X86_64_GLOB_DAT))
+
+		su.setRelocType(rIdx, objabi.r_PCREL)
+		su.setRelocSym(rIdx, syms.got)
+		su.setRelocAdd(rIdx, r_.reloc.add()+4+i64(ldr.symGot(targ)))
+		return true
+
+	case objabi.elfRelocOffset + objabi.RelocType(elf.r_X86_64_64):
+		if targType == sym.sdynimport {
+			ldr.errorf(s, "unexpected R_X86_64_64 relocation for dynamic symbol %s", ldr.symName(targ))
+		}
+		su := ldr.makeSymbolUpdater(s)
+		su.setRelocType(rIdx, objabi.r_ADDR)
+		if target.isPIE() && target.isInternal() {
+			// For internal linking PIE, this R_ADDR relocation cannot
+			// be resolved statically. We need to generate a dynamic
+			// relocation. Let the code below handle it.
+			break
+		}
+		return true
+
+	// Handle relocations found in Mach-O object files.
+	case objabi.machoRelocOffset + ld.macho_X86_64_RELOC_UNSIGNED*2 + 0,
+		objabi.machoRelocOffset + ld.macho_X86_64_RELOC_SIGNED*2 + 0,
+		objabi.machoRelocOffset + ld.macho_X86_64_RELOC_BRANCH*2 + 0:
+		su := ldr.makeSymbolUpdater(s)
+		su.setRelocType(rIdx, objabi.r_ADDR)
+
+		if target.isPIE() && target.isInternal() {
+			// For internal linking PIE, this R_ADDR relocation cannot
+			// be resolved statically. We need to generate a dynamic
+			// relocation. Let the code below handle it.
+			if rt == objabi.machoRelocOffset+ld.macho_X86_64_RELOC_UNSIGNED*2 {
+				break
+			} else {
+				// MACHO_X86_64_RELOC_SIGNED or MACHO_X86_64_RELOC_BRANCH
+				// Can this happen? The object is expected to be PIC.
+				ldr.errorf(s, "unsupported relocation for PIE: %v", rt)
+			}
+		}
+		if targType == sym.sdynimport {
+			ldr.errorf(s, "unexpected reloc for dynamic symbol %s", ldr.symName(targ))
+		}
+		return true
+
+	case objabi.machoRelocOffset + ld.macho_X86_64_RELOC_SUBTRACTOR*2 + 0:
+		// X86_64_RELOC_SUBTRACTOR must be followed by X86_64_RELOC_UNSIGNED.
+		// The pair of relocations resolves to the difference between two
+		// symbol addresses (each relocation specifies a symbol).
+		// See Darwin's header file include/mach-o/x86_64/reloc.h.
+		// ".quad _foo - _bar" is expressed as
+		// r_type=X86_64_RELOC_SUBTRACTOR, r_length=3, r_extern=1, r_pcrel=0, r_symbolnum=_bar
+		// r_type=X86_64_RELOC_UNSIGNED, r_length=3, r_extern=1, r_pcrel=0, r_symbolnum=_foo
+		//
+		// For the cases we care (the race syso), the symbol being subtracted
+		// out is always in the current section, so we can just convert it to
+		// a PC-relative relocation, with the addend adjusted.
+		// If later we need the more general form, we can introduce objabi.R_DIFF
+		// that works like this Mach-O relocation.
+		su := ldr.makeSymbolUpdater(s)
+		outer, off := ld.foldSubSymbolOffset(ldr, targ)
+		if outer != s {
+			ldr.errorf(s, "unsupported X86_64_RELOC_SUBTRACTOR reloc: target %s, outer %s",
+				ldr.symName(targ), ldr.symName(outer))
+			break
+		}
+		relocs := su.relocs()
+		if rIdx+1 >= relocs.count() || relocs.at(rIdx+1).Type() != objabi.machoRelocOffset+ld.macho_X86_64_RELOC_UNSIGNED*2+0 || relocs.at(rIdx+1).reloc.off() != r_.reloc.off() {
+			ldr.errorf(s, "unexpected X86_64_RELOC_SUBTRACTOR reloc, must be followed by X86_64_RELOC_UNSIGNED at the same offset: %d %v %d", rIdx, relocs.at(rIdx+1).Type(), relocs.at(rIdx+1).reloc.off())
+		}
+		// The second relocation has the target symbol we want
+		su.setRelocType(rIdx+1, objabi.r_PCREL)
+		su.setRelocAdd(rIdx+1, r_.reloc.add()+i64(r_.reloc.off())+i64(r_.reloc.siz())-off)
+		// Remove the other relocation
+		su.setRelocSiz(rIdx, 0)
+		return true
+
+	case objabi.machoRelocOffset + ld.macho_X86_64_RELOC_BRANCH*2 + 1:
+		if targType == sym.sdynimport {
+			addpltsym(target, ldr, syms, targ)
+			su := ldr.makeSymbolUpdater(s)
+			su.setRelocSym(rIdx, syms.plt)
+			su.setRelocType(rIdx, objabi.r_PCREL)
+			su.setRelocAdd(rIdx, i64(ldr.symPlt(targ)))
+			return true
+		}
+		{
+su := ldr.makeSymbolUpdater(s)
+		su.setRelocType(rIdx, objabi.r_PCREL)
+
+		if targType == sym.sdynimport {
+			ldr.errorf(s, "unexpected pc-relative reloc for dynamic symbol %s", ldr.symName(targ))
+		}
+		return true
+}
+
+	case objabi.machoRelocOffset + ld.macho_X86_64_RELOC_UNSIGNED*2 + 1,
+		objabi.machoRelocOffset + ld.macho_X86_64_RELOC_SIGNED*2 + 1,
+		objabi.machoRelocOffset + ld.macho_X86_64_RELOC_SIGNED_1*2 + 1,
+		objabi.machoRelocOffset + ld.macho_X86_64_RELOC_SIGNED_2*2 + 1,
+		objabi.machoRelocOffset + ld.macho_X86_64_RELOC_SIGNED_4*2 + 1:
+		su := ldr.makeSymbolUpdater(s)
+		su.setRelocType(rIdx, objabi.r_PCREL)
+
+		if targType == sym.sdynimport {
+			ldr.errorf(s, "unexpected pc-relative reloc for dynamic symbol %s", ldr.symName(targ))
+		}
+		return true
+
+	case objabi.machoRelocOffset + ld.macho_X86_64_RELOC_GOT_LOAD*2 + 1:
+		if targType != sym.sdynimport {
+			// have symbol
+			// turn MOVQ of GOT entry into LEAQ of symbol itself
+			sdata := ldr.data(s)
+			if r_.reloc.off() < 2 || sdata[r_.reloc.off()-2] != 0x8b {
+				ldr.errorf(s, "unexpected GOT_LOAD reloc for non-dynamic symbol %s", ldr.symName(targ))
+				return false
+			}
+
+			su := ldr.makeSymbolUpdater(s)
+			su.makeWritable()
+			sdata = su.data()
+			sdata[r_.reloc.off()-2] = 0x8d
+			su.setRelocType(rIdx, objabi.r_PCREL)
+			return true
+		}
+		{
+if targType != sym.sdynimport {
+			ldr.errorf(s, "unexpected GOT reloc for non-dynamic symbol %s", ldr.symName(targ))
+		}
+		ld.addGotSym(target, ldr, syms, targ, 0)
+		su := ldr.makeSymbolUpdater(s)
+		su.setRelocType(rIdx, objabi.r_PCREL)
+		su.setRelocSym(rIdx, syms.got)
+		su.setRelocAdd(rIdx, r_.reloc.add()+i64(ldr.symGot(targ)))
+		return true
+}
+
+	case objabi.machoRelocOffset + ld.macho_X86_64_RELOC_GOT*2 + 1:
+		if targType != sym.sdynimport {
+			ldr.errorf(s, "unexpected GOT reloc for non-dynamic symbol %s", ldr.symName(targ))
+		}
+		ld.addGotSym(target, ldr, syms, targ, 0)
+		su := ldr.makeSymbolUpdater(s)
+		su.setRelocType(rIdx, objabi.r_PCREL)
+		su.setRelocSym(rIdx, syms.got)
+		su.setRelocAdd(rIdx, r_.reloc.add()+i64(ldr.symGot(targ)))
+		return true
+	}
+
+	// Reread the reloc to incorporate any changes in type above.
+	relocs := ldr.relocs(s)
+	r_ = relocs.at(rIdx)
+
+	switch r_.Type() {
+	case objabi.r_CALL:
+		if targType != sym.sdynimport {
+			// nothing to do, the relocation will be laid out in reloc
+			return true
+		}
+		if target.isExternal() {
+			// External linker will do this relocation.
+			return true
+		}
+		// Internal linking, for both ELF and Mach-O.
+		// Build a PLT entry and change the relocation target to that entry.
+		addpltsym(target, ldr, syms, targ)
+		su := ldr.makeSymbolUpdater(s)
+		su.setRelocSym(rIdx, syms.plt)
+		su.setRelocAdd(rIdx, i64(ldr.symPlt(targ)))
+		return true
+
+	case objabi.r_PCREL:
+		if targType == sym.sdynimport && ldr.symType(s).isText() && target.isDarwin() {
+			// Loading the address of a dynamic symbol. Rewrite to use GOT.
+			// turn LEAQ symbol address to MOVQ of GOT entry
+			if r_.reloc.add() != 0 {
+				ldr.errorf(s, "unexpected nonzero addend for dynamic symbol %s", ldr.symName(targ))
+				return false
+			}
+			su := ldr.makeSymbolUpdater(s)
+			if r_.reloc.off() >= 2 && su.data()[r_.reloc.off()-2] == 0x8d {
+				su.makeWritable()
+				su.data()[r_.reloc.off()-2] = 0x8b
+				if target.isInternal() {
+					ld.addGotSym(target, ldr, syms, targ, 0)
+					su.setRelocSym(rIdx, syms.got)
+					su.setRelocAdd(rIdx, i64(ldr.symGot(targ)))
+				} else {
+					su.setRelocType(rIdx, objabi.r_GOTPCREL)
+				}
+				return true
+			}
+			ldr.errorf(s, "unexpected R_PCREL reloc for dynamic symbol %s: not preceded by LEAQ instruction", ldr.symName(targ))
+		}
+
+	case objabi.r_ADDR:
+		if ldr.symType(s).isText() && target.isElf() {
+			su := ldr.makeSymbolUpdater(s)
+			if target.isSolaris() {
+				addpltsym(target, ldr, syms, targ)
+				su.setRelocSym(rIdx, syms.plt)
+				su.setRelocAdd(rIdx, r_.reloc.add()+i64(ldr.symPlt(targ)))
+				return true
+			}
+			// The code is asking for the address of an external
+			// function. We provide it with the address of the
+			// correspondent GOT symbol.
+			ld.addGotSym(target, ldr, syms, targ, u32(elf.r_X86_64_GLOB_DAT))
+
+			su.setRelocSym(rIdx, syms.got)
+			su.setRelocAdd(rIdx, r_.reloc.add()+i64(ldr.symGot(targ)))
+			return true
+		}
+
+		// Process dynamic relocations for the data sections.
+		if target.isPIE() && target.isInternal() {
+			// When internally linking, generate dynamic relocations
+			// for all typical R_ADDR relocations. The exception
+			// are those R_ADDR that are created as part of generating
+			// the dynamic relocations and must be resolved statically.
+			//
+			// There are three phases relevant to understanding this:
+			//
+			//	dodata()  // we are here
+			//	address() // symbol address assignment
+			//	reloc()   // resolution of static R_ADDR relocs
+			//
+			// At this point symbol addresses have not been
+			// assigned yet (as the final size of the .rela section
+			// will affect the addresses), and so we cannot write
+			// the Elf64_Rela.r_offset now. Instead we delay it
+			// until after the 'address' phase of the linker is
+			// complete. We do this via Addaddrplus, which creates
+			// a new R_ADDR relocation which will be resolved in
+			// the 'reloc' phase.
+			//
+			// These synthetic static R_ADDR relocs must be skipped
+			// now, or else we will be caught in an infinite loop
+			// of generating synthetic relocs for our synthetic
+			// relocs.
+			//
+			// Furthermore, the rela sections contain dynamic
+			// relocations with R_ADDR relocations on
+			// Elf64_Rela.r_offset. This field should contain the
+			// symbol offset as determined by reloc(), not the
+			// final dynamically linked address as a dynamic
+			// relocation would provide.
+			switch ldr.symName(s) {
+			case ".dynsym", ".rela", ".rela.plt", ".got.plt", ".dynamic":
+				return false
+			}
+		} else {
+			// Either internally linking a static executable,
+			// in which case we can resolve these relocations
+			// statically in the 'reloc' phase, or externally
+			// linking, in which case the relocation will be
+			// prepared in the 'reloc' phase and passed to the
+			// external linker in the 'asmb' phase.
+			if t := ldr.symType(s); !t.isDATA() && !t.isRODATA() {
+				break
+			}
+		}
+
+		if target.isElf() {
+			// Generate R_X86_64_RELATIVE relocations for best
+			// efficiency in the dynamic linker.
+			//
+			// As noted above, symbol addresses have not been
+			// assigned yet, so we can't generate the final reloc
+			// entry yet. We ultimately want:
+			//
+			// r_offset = s + r.Off
+			// r_info = R_X86_64_RELATIVE
+			// r_addend = targ + r.Add
+			//
+			// The dynamic linker will set *offset = base address +
+			// addend.
+			//
+			// AddAddrPlus is used for r_offset and r_addend to
+			// generate new R_ADDR relocations that will update
+			// these fields in the 'reloc' phase.
+			rela := ldr.makeSymbolUpdater(syms.rela)
+			rela.addAddrPlus(target.arch, s, i64(r_.reloc.off()))
+			if r_.reloc.siz() == 8 {
+				rela.addUint64(target.arch, elf.r_INFO(0, u32(elf.r_X86_64_RELATIVE)))
+			} else {
+				ldr.errorf(s, "unexpected relocation for dynamic symbol %s", ldr.symName(targ))
+			}
+			rela.addAddrPlus(target.arch, targ, r_.reloc.add())
+			// Not mark r done here. So we still apply it statically,
+			// so in the file content we'll also have the right offset
+			// to the relocation target. So it can be examined statically
+			// (e.g. go version).
+			return true
+		}
+
+		if target.isDarwin() {
+			// Mach-O relocations are a royal pain to lay out.
+			// They use a compact stateful bytecode representation.
+			// Here we record what are needed and encode them later.
+			if targType == sym.sdynimport {
+				// Dynamic import: the pointer must be bound by
+				// the dynamic linker at load time.
+				ld.machoAddBind(s, i64(r_.reloc.off()), targ)
+			} else {
+				ld.machoAddRebase(s, i64(r_.reloc.off()))
+			}
+			// Not mark r done here. So we still apply it statically,
+			// so in the file content we'll also have the right offset
+			// to the relocation target. So it can be examined statically
+			// (e.g. go version).
+			return true
+		}
+	case objabi.r_GOTPCREL:
+		if target.isExternal() {
+			// External linker will do this relocation.
+			return true
+		}
+		// We only need to handle external linking mode, as R_GOTPCREL can
+		// only occur in plugin or shared build modes.
+	}
+
+	return false
+}
+
+fn elfreloc1(ctxt *ld.Link, out *ld.OutBuf, ldr *loader.Loader, s loader.Sym, r loader.ExtReloc, ri int, sectoff i64) bool {
+	out.write64(u64(sectoff))
+
+	elfsym := ld.elfSymForReloc(ctxt, r.xsym)
+	siz := r.size
+	switch r.Type {
+	default:
+		return false
+	case objabi.r_ADDR, objabi.r_DWARFSECREF:
+		if siz == 4 {
+			out.write64(u64(elf.r_X86_64_32) | u64(elfsym)<<32)
+		} else if siz == 8 {
+			out.write64(u64(elf.r_X86_64_64) | u64(elfsym)<<32)
+		} else {
+			return false
+		}
+	case objabi.r_TLS_LE:
+		if siz == 4 {
+			out.write64(u64(elf.r_X86_64_TPOFF32) | u64(elfsym)<<32)
+		} else {
+			return false
+		}
+	case objabi.r_TLS_IE:
+		if siz == 4 {
+			out.write64(u64(elf.r_X86_64_GOTTPOFF) | u64(elfsym)<<32)
+		} else {
+			return false
+		}
+	case objabi.r_CALL:
+		if siz == 4 {
+			if ldr.symType(r.xsym) == sym.sdynimport {
+				out.write64(u64(elf.r_X86_64_PLT32) | u64(elfsym)<<32)
+			} else {
+				out.write64(u64(elf.r_X86_64_PC32) | u64(elfsym)<<32)
+			}
+		} else {
+			return false
+		}
+	case objabi.r_PCREL:
+		if siz == 4 {
+			if ldr.symType(r.xsym) == sym.sdynimport && ldr.symElfType(r.xsym) == elf.stt_FUNC {
+				out.write64(u64(elf.r_X86_64_PLT32) | u64(elfsym)<<32)
+			} else {
+				out.write64(u64(elf.r_X86_64_PC32) | u64(elfsym)<<32)
+			}
+		} else {
+			return false
+		}
+	case objabi.r_GOTPCREL:
+		if siz == 4 {
+			out.write64(u64(elf.r_X86_64_GOTPCREL) | u64(elfsym)<<32)
+		} else {
+			return false
+		}
+	}
+
+	out.write64(u64(r.xadd))
+	return true
+}
+
+fn machoreloc1(arch *sys.Arch, out *ld.OutBuf, ldr *loader.Loader, s loader.Sym, r loader.ExtReloc, sectoff i64) bool {
+	var v u32
+
+	rs := r.xsym
+	rt := r.Type
+
+	if !ldr.symType(s).isDWARF() {
+		if ldr.symDynid(rs) < 0 {
+			ldr.errorf(s, "reloc %d (%s) to non-macho symbol %s type=%d (%s)", rt, sym.relocName(arch, rt), ldr.symName(rs), ldr.symType(rs), ldr.symType(rs))
+			return false
+		}
+
+		v = u32(ldr.symDynid(rs))
+		v |= 1 << 27 // external relocation
+	} else {
+		v = u32(ldr.symSect(rs).extnum)
+		if v == 0 {
+			ldr.errorf(s, "reloc %d (%s) to symbol %s in non-macho section %s type=%d (%s)", rt, sym.relocName(arch, rt), ldr.symName(rs), ldr.symSect(rs).name, ldr.symType(rs), ldr.symType(rs))
+			return false
+		}
+	}
+
+	switch rt {
+	default:
+		return false
+
+	case objabi.r_ADDR:
+		v |= ld.macho_X86_64_RELOC_UNSIGNED << 28
+
+	case objabi.r_CALL:
+		v |= 1 << 24 // pc-relative bit
+		v |= ld.macho_X86_64_RELOC_BRANCH << 28
+
+		// NOTE: Only works with 'external' relocation. Forced above.
+	case objabi.r_PCREL:
+		v |= 1 << 24 // pc-relative bit
+		v |= ld.macho_X86_64_RELOC_SIGNED << 28
+	case objabi.r_GOTPCREL:
+		v |= 1 << 24 // pc-relative bit
+		v |= ld.macho_X86_64_RELOC_GOT_LOAD << 28
+	}
+
+	switch r.size {
+	default:
+		return false
+
+	case 1:
+		v |= 0 << 25
+
+	case 2:
+		v |= 1 << 25
+
+	case 4:
+		v |= 2 << 25
+
+	case 8:
+		v |= 3 << 25
+	}
+
+	out.write32(u32(sectoff))
+	out.write32(v)
+	return true
+}
+
+fn pereloc1(arch *sys.Arch, out *ld.OutBuf, ldr *loader.Loader, s loader.Sym, r loader.ExtReloc, sectoff i64) bool {
+	var v u32
+
+	rs := r.xsym
+	rt := r.Type
+
+	if ldr.symDynid(rs) < 0 {
+		ldr.errorf(s, "reloc %d (%s) to non-coff symbol %s type=%d (%s)", rt, sym.relocName(arch, rt), ldr.symName(rs), ldr.symType(rs), ldr.symType(rs))
+		return false
+	}
+
+	out.write32(u32(sectoff))
+	out.write32(u32(ldr.symDynid(rs)))
+
+	switch rt {
+	default:
+		return false
+
+	case objabi.r_DWARFSECREF:
+		v = ld.image_REL_AMD64_SECREL
+
+	case objabi.r_ADDR:
+		if r.size == 8 {
+			v = ld.image_REL_AMD64_ADDR64
+		} else {
+			v = ld.image_REL_AMD64_ADDR32
+		}
+
+	case objabi.r_PEIMAGEOFF:
+		v = ld.image_REL_AMD64_ADDR32NB
+
+	case objabi.r_CALL,
+		objabi.r_PCREL:
+		v = ld.image_REL_AMD64_REL32
+	}
+
+	out.write16(u16(v))
+
+	return true
+}
+
+fn archreloc(*ld.Target, *loader.Loader, *ld.ArchSyms, loader.Reloc, loader.Sym, i64) (i64, int, bool) {
+	return -1, 0, false
+}
+
+fn archrelocvariant(*ld.Target, *loader.Loader, loader.Reloc, sym.RelocVariant, loader.Sym, i64, []byte) i64 {
+	log.fatalf("unexpected relocation variant")
+	return -1
+}
+
+fn elfsetupplt(ctxt *ld.Link, ldr *loader.Loader, plt, got *loader.SymbolBuilder, dynamic loader.Sym) {
+	if plt.size() == 0 {
+		// pushq got+8(IP)
+		plt.addUint8(0xff)
+
+		plt.addUint8(0x35)
+		plt.addPCRelPlus(ctxt.target.arch, got.sym(), 8)
+
+		// jmpq got+16(IP)
+		plt.addUint8(0xff)
+
+		plt.addUint8(0x25)
+		plt.addPCRelPlus(ctxt.target.arch, got.sym(), 16)
+
+		// nopl 0(AX)
+		plt.addUint32(ctxt.target.arch, 0x00401f0f)
+
+		// assume got->size == 0 too
+		got.addAddrPlus(ctxt.target.arch, dynamic, 0)
+
+		got.addUint64(ctxt.target.arch, 0)
+		got.addUint64(ctxt.target.arch, 0)
+	}
+}
+
+fn addpltsym(target *ld.Target, ldr *loader.Loader, syms *ld.ArchSyms, s loader.Sym) {
+	if ldr.symPlt(s) >= 0 {
+		return
+	}
+
+	ld.adddynsym(ldr, target, syms, s)
+
+	if target.isElf() {
+		plt := ldr.makeSymbolUpdater(syms.plt)
+		got := ldr.makeSymbolUpdater(syms.gotplt)
+		rela := ldr.makeSymbolUpdater(syms.relaPLT)
+		if plt.size() == 0 {
+			panic("plt is not set up")
+		}
+
+		// jmpq *got+size(IP)
+		plt.addUint8(0xff)
+
+		plt.addUint8(0x25)
+		plt.addPCRelPlus(target.arch, got.sym(), got.size())
+
+		// add to got: pointer to current pos in plt
+		got.addAddrPlus(target.arch, plt.sym(), plt.size())
+
+		// pushq $x
+		plt.addUint8(0x68)
+
+		plt.addUint32(target.arch, u32((got.size()-24-8)/8))
+
+		// jmpq .plt
+		plt.addUint8(0xe9)
+
+		plt.addUint32(target.arch, u32(-(plt.size() + 4)))
+
+		// rela
+		rela.addAddrPlus(target.arch, got.sym(), got.size()-8)
+
+		sDynid := ldr.symDynid(s)
+		rela.addUint64(target.arch, elf.r_INFO(u32(sDynid), u32(elf.r_X86_64_JMP_SLOT)))
+		rela.addUint64(target.arch, 0)
+
+		ldr.setPlt(s, i32(plt.size()-16))
+	} else if target.isDarwin() {
+		ld.addGotSym(target, ldr, syms, s, 0)
+
+		sDynid := ldr.symDynid(s)
+		lep := ldr.makeSymbolUpdater(syms.linkEditPLT)
+		lep.addUint32(target.arch, u32(sDynid))
+
+		plt := ldr.makeSymbolUpdater(syms.plt)
+		ldr.setPlt(s, i32(plt.size()))
+
+		// jmpq *got+size(IP)
+		plt.addUint8(0xff)
+		plt.addUint8(0x25)
+		plt.addPCRelPlus(target.arch, syms.got, i64(ldr.symGot(s)))
+	} else {
+		ldr.errorf(s, "addpltsym: unsupported binary format")
+	}
+}
+
+fn tlsIEtoLE(P []byte, off, size int) {
+	// Transform the PC-relative instruction into a constant load.
+	// That is,
+	//
+	//	MOVQ X(IP), REG  ->  MOVQ $Y, REG
+	//
+	// To determine the instruction and register, we study the op codes.
+	// Consult an AMD64 instruction encoding guide to decipher this.
+	if off < 3 {
+		log.fatal("R_X86_64_GOTTPOFF reloc not preceded by MOVQ or ADDQ instruction")
+	}
+	op := P[off-3 : off]
+	reg := op[2] >> 3
+
+	if op[1] == 0x8b || reg == 4 {
+		// MOVQ
+		if op[0] == 0x4c {
+			op[0] = 0x49
+		} else if size == 4 && op[0] == 0x44 {
+			op[0] = 0x41
+		}
+		if op[1] == 0x8b {
+			op[1] = 0xc7
+		} else {
+			op[1] = 0x81 // special case for SP
+		}
+		op[2] = 0xc0 | reg
+	} else {
+		// An alternate op is ADDQ. This is handled by GNU gold,
+		// but right now is not generated by the Go compiler:
+		//	ADDQ X(IP), REG  ->  ADDQ $Y, REG
+		// Consider adding support for it here.
+		log.fatalf("expected TLS IE op to be MOVQ, got %v", op)
+	}
+}

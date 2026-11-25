@@ -1,0 +1,5181 @@
+// Copyright © 2015 The Go Authors.  All rights reserved.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+package riscv
+
+import (
+	"cmd/glossc/internal/obj"
+	"cmd/glossc/internal/objabi"
+	"cmd/glossc/internal/src"
+	"cmd/glossc/internal/sys"
+	"fmt"
+	"internal/abi"
+	"internal/buildcfg"
+	"log"
+	"math"
+	"math/bits"
+	"strings"
+)
+
+fn buildop(ctxt *obj.Link) {}
+
+fn jalToSym(ctxt *obj.Link, p *obj.Prog, lr i16) {
+	switch p.as {
+	case obj.acall, obj.ajmp, obj.aret:
+	default:
+		ctxt.diag("unexpected Prog in jalToSym: %v", p)
+		return
+	}
+
+	p.as = AJAL
+	p.mark |= NEED_JAL_RELOC
+	p.from.Type = obj.type_REG
+	p.from.reg = lr
+	p.reg = obj.reg_NONE
+}
+
+// progedit is called individually for each *obj.Prog. It normalizes instruction
+// formats and eliminates as many pseudo-instructions as possible.
+fn progedit(ctxt *obj.Link, p *obj.Prog, newprog obj.ProgAlloc) {
+	insData, err := instructionDataForAs(p.as)
+	if err != nil {
+		panic(fmt.sprintf("failed to lookup instruction data for %v: %v", p.as, err))
+	}
+
+	// Expand binary instructions to ternary ones.
+	if p.reg == obj.reg_NONE {
+		if insData.ternary {
+			p.reg = p.to.reg
+		}
+	}
+
+	// Rewrite instructions with constant operands to refer to the immediate
+	// form of the instruction.
+	if p.from.Type == obj.type_CONST {
+		switch p.as {
+		case ACSUB:
+			p.as, p.from.offset = ACADDI, -p.from.offset
+		case ACSUBW:
+			p.as, p.from.offset = ACADDIW, -p.from.offset
+		case ASUB:
+			p.as, p.from.offset = AADDI, -p.from.offset
+		case ASUBW:
+			p.as, p.from.offset = AADDIW, -p.from.offset
+		default:
+			if insData.immForm != obj.axxx {
+				p.as = insData.immForm
+			}
+		}
+	}
+
+	switch p.as {
+	case obj.ajmp:
+		// Turn JMP into JAL ZERO or JALR ZERO.
+		p.from.Type = obj.type_REG
+		p.from.reg = REG_ZERO
+
+		switch p.to.Type {
+		case obj.type_BRANCH:
+			p.as = AJAL
+		case obj.type_MEM:
+			switch p.to.name {
+			case obj.name_NONE:
+				p.as = AJALR
+			case obj.name_EXTERN, obj.name_STATIC:
+				// Handled in preprocess.
+			default:
+				ctxt.diag("unsupported name %d for %v", p.to.name, p)
+			}
+		default:
+			panic(fmt.sprintf("unhandled type %+v", p.to.Type))
+		}
+
+	case obj.acall:
+		switch p.to.Type {
+		case obj.type_MEM:
+			// Handled in preprocess.
+		case obj.type_REG:
+			p.as = AJALR
+			p.from.Type = obj.type_REG
+			p.from.reg = REG_LR
+		default:
+			ctxt.diag("unknown destination type %+v in CALL: %v", p.to.Type, p)
+		}
+
+	case obj.aundef:
+		p.as = AEBREAK
+
+	case AFMVXS:
+		// FMVXS is the old name for FMVXW.
+		p.as = AFMVXW
+
+	case AFMVSX:
+		// FMVSX is the old name for FMVWX.
+		p.as = AFMVWX
+
+	case ASCALL:
+		// SCALL is the old name for ECALL.
+		p.as = AECALL
+
+	case ASBREAK:
+		// SBREAK is the old name for EBREAK.
+		p.as = AEBREAK
+
+	case AMOV:
+		if p.from.Type == obj.type_CONST && p.from.name == obj.name_NONE && p.from.reg == obj.reg_NONE {
+			if isMaterialisableConst(p.from.offset) {
+				break
+			}
+			// Put non-materialisable constants in memory and load them.
+			p.from.Type = obj.type_MEM
+			p.from.sym = ctxt.int64Sym(p.from.offset)
+			p.from.name = obj.name_EXTERN
+			p.from.offset = 0
+		}
+
+	case AMOVF:
+		if p.from.Type == obj.type_FCONST && p.from.name == obj.name_NONE && p.from.reg == obj.reg_NONE {
+			f64_ := p.from.val.(f64)
+			f32_ := f32(f64_)
+			if math.float32bits(f32_) == 0 {
+				p.from.Type = obj.type_REG
+				p.from.reg = REG_ZERO
+				break
+			}
+			p.from.Type = obj.type_MEM
+			p.from.sym = ctxt.float32Sym(f32_)
+			p.from.name = obj.name_EXTERN
+			p.from.offset = 0
+		}
+
+	case AMOVD:
+		if p.from.Type == obj.type_FCONST && p.from.name == obj.name_NONE && p.from.reg == obj.reg_NONE {
+			f64_ := p.from.val.(f64)
+			if math.float64bits(f64_) == 0 {
+				p.from.Type = obj.type_REG
+				p.from.reg = REG_ZERO
+				break
+			}
+			p.from.Type = obj.type_MEM
+			p.from.sym = ctxt.float64Sym(f64_)
+			p.from.name = obj.name_EXTERN
+			p.from.offset = 0
+		}
+	}
+
+	if ctxt.flag_dynlink {
+		rewriteToUseGot(ctxt, p, newprog)
+	}
+}
+
+// Rewrite p, if necessary, to access global data via the global offset table.
+fn rewriteToUseGot(ctxt *obj.Link, p *obj.Prog, newprog obj.ProgAlloc) {
+	// We only care about global data: NAME_EXTERN means a global
+	// symbol in the Go sense and p.Sym.Local is true for a few internally
+	// defined symbols.
+	if p.from.Type == obj.type_ADDR && p.from.name == obj.name_EXTERN && !p.from.sym.attribute.local() {
+		// MOV $sym, Rx becomes MOV sym@GOT, Rx
+		// MOV $sym+<off>, Rx becomes MOV sym@GOT, Rx; ADD <off>, Rx
+		if p.as != AMOV {
+			ctxt.diag("don't know how to handle TYPE_ADDR in %v with -dynlink", p)
+		}
+		if p.to.Type != obj.type_REG {
+			ctxt.diag("don't know how to handle LD instruction to non-register in %v with -dynlink", p)
+		}
+		p.from.Type = obj.type_MEM
+		p.from.name = obj.name_GOTREF
+		if p.from.offset != 0 {
+			q := obj.appendp(p, newprog)
+			q.as = AADD
+			q.from.Type = obj.type_CONST
+			q.from.offset = p.from.offset
+			q.to = p.to
+			p.from.offset = 0
+		}
+
+	}
+
+	if p.getFrom3() != nil && p.getFrom3().name == obj.name_EXTERN {
+		ctxt.diag("don't know how to handle %v with -dynlink", p)
+	}
+
+	var source *obj.Addr
+	// MOVx sym, Ry becomes MOV sym@GOT, X31; MOVx (X31), Ry
+	// MOVx Ry, sym becomes MOV sym@GOT, X31; MOV Ry, (X31)
+	// An addition may be inserted between the two MOVs if there is an offset.
+	if p.from.name == obj.name_EXTERN && !p.from.sym.attribute.local() {
+		if p.to.name == obj.name_EXTERN && !p.to.sym.attribute.local() {
+			ctxt.diag("cannot handle NAME_EXTERN on both sides in %v with -dynlink", p)
+		}
+		source = &p.from
+	} else if p.to.name == obj.name_EXTERN && !p.to.sym.attribute.local() {
+		source = &p.to
+	} else {
+		return
+	}
+	if p.as == obj.atext || p.as == obj.afuncdata || p.as == obj.acall || p.as == obj.aret || p.as == obj.ajmp {
+		return
+	}
+	if source.sym.Type == objabi.stlsbss {
+		return
+	}
+	if source.Type != obj.type_MEM {
+		ctxt.diag("don't know how to handle %v with -dynlink", p)
+	}
+	p1 := obj.appendp(p, newprog)
+	p1.as = AMOV
+	p1.from.Type = obj.type_MEM
+	p1.from.sym = source.sym
+	p1.from.name = obj.name_GOTREF
+	p1.to.Type = obj.type_REG
+	p1.to.reg = REG_TMP
+
+	p2 := obj.appendp(p1, newprog)
+	p2.as = p.as
+	p2.from = p.from
+	p2.to = p.to
+	if p.from.name == obj.name_EXTERN {
+		p2.from.reg = REG_TMP
+		p2.from.name = obj.name_NONE
+		p2.from.sym = nil
+	} else if p.to.name == obj.name_EXTERN {
+		p2.to.reg = REG_TMP
+		p2.to.name = obj.name_NONE
+		p2.to.sym = nil
+	} else {
+		return
+	}
+	obj.nopout(p)
+
+}
+
+// addrToReg extracts the register from an Addr, handling special Addr.Names.
+fn addrToReg(a obj.Addr) i16 {
+	switch a.name {
+	case obj.name_PARAM, obj.name_AUTO:
+		return REG_SP
+	}
+	return a.reg
+}
+
+// movToLoad converts a MOV mnemonic into the corresponding load instruction.
+fn movToLoad(mnemonic obj.As) obj.As {
+	switch mnemonic {
+	case AMOV:
+		return ALD
+	case AMOVB:
+		return ALB
+	case AMOVH:
+		return ALH
+	case AMOVW:
+		return ALW
+	case AMOVBU:
+		return ALBU
+	case AMOVHU:
+		return ALHU
+	case AMOVWU:
+		return ALWU
+	case AMOVF:
+		return AFLW
+	case AMOVD:
+		return AFLD
+	default:
+		panic(fmt.sprintf("%+v is not a MOV", mnemonic))
+	}
+}
+
+// movToStore converts a MOV mnemonic into the corresponding store instruction.
+fn movToStore(mnemonic obj.As) obj.As {
+	switch mnemonic {
+	case AMOV:
+		return ASD
+	case AMOVB:
+		return ASB
+	case AMOVH:
+		return ASH
+	case AMOVW:
+		return ASW
+	case AMOVF:
+		return AFSW
+	case AMOVD:
+		return AFSD
+	default:
+		panic(fmt.sprintf("%+v is not a MOV", mnemonic))
+	}
+}
+
+// markRelocs marks an obj.Prog that specifies a MOV pseudo-instruction and
+// requires relocation.
+fn markRelocs(p *obj.Prog) {
+	switch p.as {
+	case AMOV, AMOVB, AMOVH, AMOVW, AMOVBU, AMOVHU, AMOVWU, AMOVF, AMOVD:
+		switch {
+		case p.from.Type == obj.type_ADDR && p.to.Type == obj.type_REG:
+			switch p.from.name {
+			case obj.name_EXTERN, obj.name_STATIC:
+				p.mark |= NEED_PCREL_ITYPE_RELOC
+			case obj.name_GOTREF:
+				p.mark |= NEED_GOT_PCREL_ITYPE_RELOC
+			}
+		case p.from.Type == obj.type_MEM && p.to.Type == obj.type_REG:
+			switch p.from.name {
+			case obj.name_EXTERN, obj.name_STATIC:
+				p.mark |= NEED_PCREL_ITYPE_RELOC
+			case obj.name_GOTREF:
+				p.mark |= NEED_GOT_PCREL_ITYPE_RELOC
+			}
+		case p.from.Type == obj.type_REG && p.to.Type == obj.type_MEM:
+			switch p.to.name {
+			case obj.name_EXTERN, obj.name_STATIC:
+				p.mark |= NEED_PCREL_STYPE_RELOC
+			}
+		}
+	}
+}
+
+// InvertBranch inverts the condition of a conditional branch.
+pub fn invertBranch(as obj.As) obj.As {
+	switch as {
+	case ABEQ:
+		return ABNE
+	case ABEQZ:
+		return ABNEZ
+	case ABGE:
+		return ABLT
+	case ABGEU:
+		return ABLTU
+	case ABGEZ:
+		return ABLTZ
+	case ABGT:
+		return ABLE
+	case ABGTU:
+		return ABLEU
+	case ABGTZ:
+		return ABLEZ
+	case ABLE:
+		return ABGT
+	case ABLEU:
+		return ABGTU
+	case ABLEZ:
+		return ABGTZ
+	case ABLT:
+		return ABGE
+	case ABLTU:
+		return ABGEU
+	case ABLTZ:
+		return ABGEZ
+	case ABNE:
+		return ABEQ
+	case ABNEZ:
+		return ABEQZ
+	case ACBEQZ:
+		return ACBNEZ
+	case ACBNEZ:
+		return ACBEQZ
+	default:
+		panic("InvertBranch: not a branch")
+	}
+}
+
+// containsCall reports whether the symbol contains a CALL (or equivalent)
+// instruction. Must be called after progedit.
+fn containsCall(sym *obj.LSym) bool {
+	// CALLs are CALL or JAL(R) with link register LR.
+	for p := sym.Func().text; p != nil; p = p.link {
+		switch p.as {
+		case obj.acall:
+			return true
+		case ACJALR, AJAL, AJALR:
+			if p.from.Type == obj.type_REG && p.from.reg == REG_LR {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+// setPCs sets the Pc field in all instructions reachable from p.
+// It uses pc as the initial value and returns the next available pc.
+fn setPCs(p *obj.Prog, pc i64, compress bool) i64 {
+	p_ := p
+	pc_ := pc
+	for ; p_ != nil; p_ = p_.link {
+		p_.pc = pc_
+		for _, ins := range instructionsForProg(p_, compress) {
+			pc_ += i64(ins.length())
+		}
+
+		if p_.as == obj.apcalign {
+			alignedValue := p_.from.offset
+			v := pcAlignPadLength(pc_, alignedValue)
+			pc_ += i64(v)
+		}
+	}
+	return pc_
+}
+
+// stackOffset updates Addr offsets based on the current stack size.
+//
+// The stack looks like:
+// -------------------
+// |                 |
+// |      PARAMs     |
+// |                 |
+// |                 |
+// -------------------
+// |    Parent RA    |   SP on function entry
+// -------------------
+// |                 |
+// |                 |
+// |       AUTOs     |
+// |                 |
+// |                 |
+// -------------------
+// |        RA       |   SP during function execution
+// -------------------
+//
+// FixedFrameSize makes other packages aware of the space allocated for RA.
+//
+// A nicer version of this diagram can be found on slide 21 of the presentation
+// attached to https://golang.org/issue/16922#issuecomment-243748180.
+fn stackOffset(a *obj.Addr, stacksize i64) {
+	switch a.name {
+	case obj.name_AUTO:
+		// Adjust to the top of AUTOs.
+		a.offset += stacksize
+	case obj.name_PARAM:
+		// Adjust to the bottom of PARAMs.
+		a.offset += stacksize + 8
+	}
+}
+
+// preprocess generates prologue and epilogue code, computes PC-relative branch
+// and jump offsets, and resolves pseudo-registers.
+//
+// preprocess is called once per linker symbol.
+//
+// When preprocess finishes, all instructions in the symbol are either
+// concrete, real RISC-V instructions or directive pseudo-ops like TEXT,
+// PCDATA, and FUNCDATA.
+fn preprocess(ctxt *obj.Link, cursym *obj.LSym, newprog obj.ProgAlloc) {
+	if cursym.Func().text == nil || cursym.Func().text.link == nil {
+		return
+	}
+
+	// Generate the prologue.
+	text := cursym.Func().text
+	if text.as != obj.atext {
+		ctxt.diag("preprocess: found symbol that does not start with TEXT directive")
+		return
+	}
+
+	stacksize := text.to.offset
+	if stacksize == -8 {
+		// Historical way to mark NOFRAME.
+		text.from.sym.attribute.set(obj.attrNoFrame, true)
+		stacksize = 0
+	}
+	if stacksize < 0 {
+		ctxt.diag("negative frame size %d - did you mean NOFRAME?", stacksize)
+	}
+	if text.from.sym.attribute.noFrame() {
+		if stacksize != 0 {
+			ctxt.diag("NOFRAME functions must have a frame size of 0, not %d", stacksize)
+		}
+	}
+
+	if !containsCall(cursym) {
+		text.from.sym.attribute.set(obj.attrLeaf, true)
+		if stacksize == 0 {
+			// A leaf function with no locals has no frame.
+			text.from.sym.attribute.set(obj.attrNoFrame, true)
+		}
+	}
+
+	// Save LR unless there is no frame.
+	if !text.from.sym.attribute.noFrame() {
+		stacksize += ctxt.arch.arch.fixedFrameSize
+	}
+
+	cursym.Func().args = text.to.val.(i32)
+	cursym.Func().locals = i32(stacksize)
+
+	prologue := text
+
+	if !cursym.Func().text.from.sym.attribute.noSplit() {
+		prologue = stacksplit(ctxt, prologue, cursym, newprog, stacksize) // emit split check
+	}
+
+	q := prologue
+
+	if stacksize != 0 {
+		prologue = ctxt.startUnsafePoint(prologue, newprog)
+
+		// Actually save LR.
+		prologue = obj.appendp(prologue, newprog)
+		prologue.as = AMOV
+		prologue.pos = q.pos
+		prologue.from = obj.Addr(Type: obj.type_REG, reg: REG_LR)
+		prologue.to = obj.Addr(Type: obj.type_MEM, reg: REG_SP, offset: -stacksize)
+
+		// Insert stack adjustment.
+		prologue = obj.appendp(prologue, newprog)
+		prologue.as = AADDI
+		prologue.pos = q.pos
+		prologue.pos = prologue.pos.withXlogue(src.posPrologueEnd)
+		prologue.from = obj.Addr(Type: obj.type_CONST, offset: -stacksize)
+		prologue.reg = REG_SP
+		prologue.to = obj.Addr(Type: obj.type_REG, reg: REG_SP)
+		prologue.spadj = i32(stacksize)
+
+		prologue = ctxt.endUnsafePoint(prologue, newprog, -1)
+
+		// On Linux, in a cgo binary we may get a SIGSETXID signal early on
+		// before the signal stack is set, as glibc doesn't allow us to block
+		// SIGSETXID. So a signal may land on the current stack and clobber
+		// the content below the SP. We store the LR again after the SP is
+		// decremented.
+		prologue = obj.appendp(prologue, newprog)
+		prologue.as = AMOV
+		prologue.from = obj.Addr(Type: obj.type_REG, reg: REG_LR)
+		prologue.to = obj.Addr(Type: obj.type_MEM, reg: REG_SP, offset: 0)
+	}
+
+	// Update stack-based offsets.
+	for p := cursym.Func().text; p != nil; p = p.link {
+		stackOffset(&p.from, stacksize)
+		stackOffset(&p.to, stacksize)
+	}
+
+	// Additional instruction rewriting.
+	for p := cursym.Func().text; p != nil; p = p.link {
+		switch p.as {
+		case obj.agetcallerpc:
+			if cursym.attribute.leaf() {
+				// MOV LR, Rd
+				p.as = AMOV
+				p.from.Type = obj.type_REG
+				p.from.reg = REG_LR
+			} else {
+				// MOV (RSP), Rd
+				p.as = AMOV
+				p.from.Type = obj.type_MEM
+				p.from.reg = REG_SP
+			}
+
+		case obj.acall:
+			switch p.to.Type {
+			case obj.type_MEM:
+				jalToSym(ctxt, p, REG_LR)
+			}
+
+		case obj.ajmp:
+			switch p.to.Type {
+			case obj.type_MEM:
+				switch p.to.name {
+				case obj.name_EXTERN, obj.name_STATIC:
+					jalToSym(ctxt, p, REG_ZERO)
+				}
+			}
+
+		case obj.aret:
+			// Replace RET with epilogue.
+			retJMP, retReg := p.to.sym, p.to.reg
+			if retReg == obj.reg_NONE {
+				retReg = REG_LR
+			}
+
+			if stacksize != 0 {
+				// Restore LR.
+				p.as = AMOV
+				p.from = obj.Addr(Type: obj.type_MEM, reg: REG_SP, offset: 0)
+				p.to = obj.Addr(Type: obj.type_REG, reg: REG_LR)
+				p = obj.appendp(p, newprog)
+
+				p.as = AADDI
+				p.from = obj.Addr(Type: obj.type_CONST, offset: stacksize)
+				p.reg = REG_SP
+				p.to = obj.Addr(Type: obj.type_REG, reg: REG_SP)
+				p.spadj = i32(-stacksize)
+				p = obj.appendp(p, newprog)
+			}
+
+			if retJMP != nil {
+				p.as = obj.aret
+				p.to.sym = retJMP
+				jalToSym(ctxt, p, REG_ZERO)
+			} else {
+				p.as = AJALR
+				p.from = obj.Addr(Type: obj.type_REG, reg: REG_ZERO)
+				p.reg = obj.reg_NONE
+				p.to = obj.Addr(Type: obj.type_REG, reg: retReg)
+			}
+
+			// "Add back" the stack removed in the previous instruction.
+			//
+			// This is to avoid confusing pctospadj, which sums
+			// Spadj from function entry to each PC, and shouldn't
+			// count adjustments from earlier epilogues, since they
+			// won't affect later PCs.
+			p.spadj = i32(stacksize)
+
+		case AADDI:
+			// Refine Spadjs account for adjustment via ADDI instruction.
+			if p.to.Type == obj.type_REG && p.to.reg == REG_SP && p.from.Type == obj.type_CONST {
+				p.spadj = i32(-p.from.offset)
+			}
+		}
+
+		if p.to.Type == obj.type_REG && p.to.reg == REGSP && p.spadj == 0 {
+			f := cursym.Func()
+			if f.funcFlag&abi.funcFlagSPWrite == 0 {
+				f.funcFlag |= abi.funcFlagSPWrite
+				if ctxt.debugvlog || !ctxt.isAsm {
+					ctxt.logf("auto-SPWRITE: %s %v\n", cursym.name, p)
+					if !ctxt.isAsm {
+						ctxt.diag("invalid auto-SPWRITE in non-assembly")
+						ctxt.diagFlush()
+						log.fatalf("bad SPWRITE")
+					}
+				}
+			}
+		}
+	}
+
+	var callCount int
+	for p := cursym.Func().text; p != nil; p = p.link {
+		markRelocs(p)
+		if p.mark&NEED_JAL_RELOC == NEED_JAL_RELOC {
+			callCount++
+		}
+	}
+	const callTrampSize = 8 // 2 machine instructions.
+	maxTrampSize := i64(callCount * callTrampSize)
+
+	// Compute instruction addresses.  Once we do that, we need to check for
+	// overextended jumps and branches.  Within each iteration, Pc differences
+	// are always lower bounds (since the program gets monotonically longer,
+	// a fixed point will be reached).  No attempt to handle functions > 2GiB.
+	for {
+		big, rescan := false, false
+		maxPC := setPCs(cursym.Func().text, 0, ctxt.compressInstructions)
+		if maxPC+maxTrampSize > (1 << 20) {
+			big = true
+		}
+
+		for p := cursym.Func().text; p != nil; p = p.link {
+			switch p.as {
+			case ABEQ, ABEQZ, ABGE, ABGEU, ABGEZ, ABGT, ABGTU, ABGTZ, ABLE, ABLEU, ABLEZ, ABLT, ABLTU, ABLTZ, ABNE, ABNEZ, ACBEQZ, ACBNEZ, ACJ:
+				if p.to.Type != obj.type_BRANCH {
+					ctxt.diag("%v: instruction with branch-like opcode lacks destination", p)
+					break
+				}
+				offset := p.to.target().pc - p.pc
+				if offset < -4096 || 4096 <= offset {
+					// Branch is long.  Replace it with a jump.
+					jmp := obj.appendp(p, newprog)
+					jmp.as = AJAL
+					jmp.from = obj.Addr(Type: obj.type_REG, reg: REG_ZERO)
+					jmp.to = obj.Addr(Type: obj.type_BRANCH)
+					jmp.to.setTarget(p.to.target())
+
+					p.as = invertBranch(p.as)
+					p.to.setTarget(jmp.link)
+
+					// We may have made previous branches too long,
+					// so recheck them.
+					rescan = true
+				}
+			case AJAL:
+				// Linker will handle the intersymbol case and trampolines.
+				if p.to.target() == nil {
+					if !big {
+						break
+					}
+					// This function is going to be too large for JALs
+					// to reach trampolines. Replace with AUIPC+JALR.
+					jmp := obj.appendp(p, newprog)
+					jmp.as = AJALR
+					jmp.from = p.from
+					jmp.to = obj.Addr(Type: obj.type_REG, reg: REG_TMP)
+
+					p.as = AAUIPC
+					p.mark = (p.mark &^ NEED_JAL_RELOC) | NEED_CALL_RELOC
+					p.addRestSource(obj.Addr(Type: obj.type_CONST, offset: p.to.offset, sym: p.to.sym))
+					p.from = obj.Addr(Type: obj.type_CONST, offset: 0)
+					p.reg = obj.reg_NONE
+					p.to = obj.Addr(Type: obj.type_REG, reg: REG_TMP)
+
+					rescan = true
+					break
+				}
+				offset := p.to.target().pc - p.pc
+				if offset < -(1<<20) || (1<<20) <= offset {
+					// Replace with 2-instruction sequence. This assumes
+					// that TMP is not live across J instructions, since
+					// it is reserved by SSA.
+					jmp := obj.appendp(p, newprog)
+					jmp.as = AJALR
+					jmp.from = p.from
+					jmp.to = obj.Addr(Type: obj.type_REG, reg: REG_TMP)
+
+					// p.From is not generally valid, however will be
+					// fixed up in the next loop.
+					p.as = AAUIPC
+					p.from = obj.Addr(Type: obj.type_BRANCH, sym: p.from.sym)
+					p.from.setTarget(p.to.target())
+					p.reg = obj.reg_NONE
+					p.to = obj.Addr(Type: obj.type_REG, reg: REG_TMP)
+
+					rescan = true
+				}
+			}
+		}
+
+		// Return if errors have been detected up to this point. Continuing
+		// may lead to duplicate errors being output.
+		if ctxt.errors > 0 {
+			return
+		}
+		if !rescan {
+			break
+		}
+	}
+
+	// Now that there are no long branches, resolve branch and jump targets.
+	// At this point, instruction rewriting which changes the number of
+	// instructions will break everything--don't do it!
+	for p := cursym.Func().text; p != nil; p = p.link {
+		switch p.as {
+		case ABEQ, ABEQZ, ABGE, ABGEU, ABGEZ, ABGT, ABGTU, ABGTZ, ABLE, ABLEU, ABLEZ, ABLT, ABLTU, ABLTZ, ABNE, ABNEZ, ACBEQZ, ACBNEZ, ACJ:
+			switch p.to.Type {
+			case obj.type_BRANCH:
+				p.to.Type, p.to.offset = obj.type_CONST, p.to.target().pc-p.pc
+			case obj.type_MEM:
+				if ctxt.errors == 0 {
+					// An error should have already been reported for this instruction
+					panic("unhandled type")
+				}
+			}
+
+		case AJAL:
+			// Linker will handle the intersymbol case and trampolines.
+			if p.to.target() != nil {
+				p.to.Type, p.to.offset = obj.type_CONST, p.to.target().pc-p.pc
+			}
+
+		case AAUIPC:
+			if p.from.Type == obj.type_BRANCH {
+				low, high, err := split32BitImmediate(p.from.target().pc - p.pc)
+				if err != nil {
+					ctxt.diag("%v: jump displacement %d too large", p, p.to.target().pc-p.pc)
+				}
+				p.from = obj.Addr(Type: obj.type_CONST, offset: high, sym: cursym)
+				p.link.to.offset = low
+			}
+
+		case obj.apcalign:
+			alignedValue := p.from.offset
+			if (alignedValue&(alignedValue-1) != 0) || 4 > alignedValue || alignedValue > 2048 {
+				ctxt.diag("alignment value of an instruction must be a power of two and in the range [4, 2048], got %d\n", alignedValue)
+			}
+			// Update the current text symbol alignment value.
+			if i16(alignedValue) > cursym.align {
+				cursym.align = i16(alignedValue)
+			}
+		}
+	}
+
+	// Validate all instructions - this provides nice error messages.
+	for p := cursym.Func().text; p != nil; p = p.link {
+		for _, ins := range instructionsForProg(p, ctxt.compressInstructions) {
+			ins.validate(ctxt)
+		}
+	}
+}
+
+fn pcAlignPadLength(pc i64, alignedValue i64) int {
+	return int(-pc & (alignedValue - 1))
+}
+
+fn stacksplit(ctxt *obj.Link, p *obj.Prog, cursym *obj.LSym, newprog obj.ProgAlloc, framesize i64) *obj.Prog {
+	p_ := p
+	// Leaf function with no frame is effectively NOSPLIT.
+	if framesize == 0 {
+		return p_
+	}
+
+	if ctxt.flag_maymorestack != "" {
+		// Save LR and REGCTXT
+		const frameSize = 16
+		p_ = ctxt.startUnsafePoint(p_, newprog)
+
+		// Spill Arguments. This has to happen before we open
+		// any more frame space.
+		p_ = cursym.Func().spillRegisterArgs(p_, newprog)
+
+		// MOV LR, -16(SP)
+		p_ = obj.appendp(p_, newprog)
+		p_.as = AMOV
+		p_.from = obj.Addr(Type: obj.type_REG, reg: REG_LR)
+		p_.to = obj.Addr(Type: obj.type_MEM, reg: REG_SP, offset: -frameSize)
+		// ADDI $-16, SP
+		p_ = obj.appendp(p_, newprog)
+		p_.as = AADDI
+		p_.from = obj.Addr(Type: obj.type_CONST, offset: -frameSize)
+		p_.reg = REG_SP
+		p_.to = obj.Addr(Type: obj.type_REG, reg: REG_SP)
+		p_.spadj = frameSize
+		// MOV REGCTXT, 8(SP)
+		p_ = obj.appendp(p_, newprog)
+		p_.as = AMOV
+		p_.from = obj.Addr(Type: obj.type_REG, reg: REG_CTXT)
+		p_.to = obj.Addr(Type: obj.type_MEM, reg: REG_SP, offset: 8)
+
+		// CALL maymorestack
+		p_ = obj.appendp(p_, newprog)
+		p_.as = obj.acall
+		p_.to.Type = obj.type_BRANCH
+		// See ../x86/obj6.go
+		p_.to.sym = ctxt.lookupABI(ctxt.flag_maymorestack, cursym.attribute.abi())
+		jalToSym(ctxt, p_, REG_X5)
+
+		// Restore LR and REGCTXT
+
+		// MOV 8(SP), REGCTXT
+		p_ = obj.appendp(p_, newprog)
+		p_.as = AMOV
+		p_.from = obj.Addr(Type: obj.type_MEM, reg: REG_SP, offset: 8)
+		p_.to = obj.Addr(Type: obj.type_REG, reg: REG_CTXT)
+		// MOV (SP), LR
+		p_ = obj.appendp(p_, newprog)
+		p_.as = AMOV
+		p_.from = obj.Addr(Type: obj.type_MEM, reg: REG_SP, offset: 0)
+		p_.to = obj.Addr(Type: obj.type_REG, reg: REG_LR)
+		// ADDI $16, SP
+		p_ = obj.appendp(p_, newprog)
+		p_.as = AADDI
+		p_.from = obj.Addr(Type: obj.type_CONST, offset: frameSize)
+		p_.reg = REG_SP
+		p_.to = obj.Addr(Type: obj.type_REG, reg: REG_SP)
+		p_.spadj = -frameSize
+
+		// Unspill arguments
+		p_ = cursym.Func().unspillRegisterArgs(p_, newprog)
+		p_ = ctxt.endUnsafePoint(p_, newprog, -1)
+	}
+
+	// Jump back to here after morestack returns.
+	startPred := p_
+
+	// MOV	g_stackguard(g), X6
+	p_ = obj.appendp(p_, newprog)
+	p_.as = AMOV
+	p_.from.Type = obj.type_MEM
+	p_.from.reg = REGG
+	p_.from.offset = 2 * i64(ctxt.arch.arch.ptrSize) // G.stackguard0
+	if cursym.attribute.cFunc() {
+		p_.from.offset = 3 * i64(ctxt.arch.arch.ptrSize) // G.stackguard1
+	}
+	p_.to.Type = obj.type_REG
+	p_.to.reg = REG_X6
+
+	// Mark the stack bound check and morestack call async nonpreemptible.
+	// If we get preempted here, when resumed the preemption request is
+	// cleared, but we'll still call morestack, which will double the stack
+	// unnecessarily. See issue #35470.
+	p_ = ctxt.startUnsafePoint(p_, newprog)
+
+	var to_done, to_more *obj.Prog
+
+	if framesize <= abi.stackSmall {
+		// small stack
+		//	// if SP > stackguard { goto done }
+		//	BLTU	stackguard, SP, done
+		p_ = obj.appendp(p_, newprog)
+		p_.as = ABLTU
+		p_.from.Type = obj.type_REG
+		p_.from.reg = REG_X6
+		p_.reg = REG_SP
+		p_.to.Type = obj.type_BRANCH
+		to_done = p_
+	} else {
+		// large stack: SP-framesize < stackguard-StackSmall
+		offset := framesize - abi.stackSmall
+		if framesize > abi.stackBig {
+			// Such a large stack we need to protect against underflow.
+			// The runtime guarantees SP > objabi.StackBig, but
+			// framesize is large enough that SP-framesize may
+			// underflow, causing a direct comparison with the
+			// stack guard to incorrectly succeed. We explicitly
+			// guard against underflow.
+			//
+			//	MOV	$(framesize-StackSmall), X7
+			//	BLTU	SP, X7, label-of-call-to-morestack
+
+			p_ = obj.appendp(p_, newprog)
+			p_.as = AMOV
+			p_.from.Type = obj.type_CONST
+			p_.from.offset = offset
+			p_.to.Type = obj.type_REG
+			p_.to.reg = REG_X7
+
+			p_ = obj.appendp(p_, newprog)
+			p_.as = ABLTU
+			p_.from.Type = obj.type_REG
+			p_.from.reg = REG_SP
+			p_.reg = REG_X7
+			p_.to.Type = obj.type_BRANCH
+			to_more = p_
+		}
+
+		// Check against the stack guard. We've ensured this won't underflow.
+		//	ADD	$-(framesize-StackSmall), SP, X7
+		//	// if X7 > stackguard { goto done }
+		//	BLTU	stackguard, X7, done
+		p_ = obj.appendp(p_, newprog)
+		p_.as = AADDI
+		p_.from.Type = obj.type_CONST
+		p_.from.offset = -offset
+		p_.reg = REG_SP
+		p_.to.Type = obj.type_REG
+		p_.to.reg = REG_X7
+
+		p_ = obj.appendp(p_, newprog)
+		p_.as = ABLTU
+		p_.from.Type = obj.type_REG
+		p_.from.reg = REG_X6
+		p_.reg = REG_X7
+		p_.to.Type = obj.type_BRANCH
+		to_done = p_
+	}
+
+	// Spill the register args that could be clobbered by the
+	// morestack code
+	p_ = ctxt.emitEntryStackMap(cursym, p_, newprog)
+	p_ = cursym.Func().spillRegisterArgs(p_, newprog)
+
+	// CALL runtime.morestack(SB)
+	p_ = obj.appendp(p_, newprog)
+	p_.as = obj.acall
+	p_.to.Type = obj.type_BRANCH
+
+	if cursym.attribute.cFunc() {
+		p_.to.sym = ctxt.lookup("runtime.morestackc")
+	} else if !cursym.Func().text.from.sym.attribute.needCtxt() {
+		p_.to.sym = ctxt.lookup("runtime.morestack_noctxt")
+	} else {
+		p_.to.sym = ctxt.lookup("runtime.morestack")
+	}
+	if to_more != nil {
+		to_more.to.setTarget(p_)
+	}
+	jalToSym(ctxt, p_, REG_X5)
+
+	// The instructions which unspill regs should be preemptible.
+	p_ = ctxt.endUnsafePoint(p_, newprog, -1)
+	p_ = cursym.Func().unspillRegisterArgs(p_, newprog)
+
+	// JMP start
+	p_ = obj.appendp(p_, newprog)
+	p_.as = AJAL
+	p_.to = obj.Addr(Type: obj.type_BRANCH)
+	p_.from = obj.Addr(Type: obj.type_REG, reg: REG_ZERO)
+	p_.to.setTarget(startPred.link)
+
+	// placeholder for to_done's jump target
+	p_ = obj.appendp(p_, newprog)
+	p_.as = obj.anop // zero-width place holder
+	to_done.to.setTarget(p_)
+
+	return p_
+}
+
+// signExtend sign extends val starting at bit bit.
+fn signExtend(val i64, bit uint) i64 {
+	return val << (64 - bit) >> (64 - bit)
+}
+
+// Split32BitImmediate splits a signed 32-bit immediate into a signed 20-bit
+// upper immediate and a signed 12-bit lower immediate to be added to the upper
+// result. For example, high may be used in LUI and low in a following ADDI to
+// generate a full 32-bit constant.
+pub fn split32BitImmediate(imm i64) (low, high i64, err error) {
+	if err := immIFits(imm, 32); err != nil {
+		return 0, 0, err
+	}
+
+	// Nothing special needs to be done if the immediate fits in 12 bits.
+	if err := immIFits(imm, 12); err == nil {
+		return imm, 0, nil
+	}
+
+	high = imm >> 12
+
+	// The bottom 12 bits will be treated as signed.
+	//
+	// If that will result in a negative 12 bit number, add 1 to
+	// our upper bits to adjust for the borrow.
+	//
+	// It is not possible for this increment to overflow. To
+	// overflow, the 20 top bits would be 1, and the sign bit for
+	// the low 12 bits would be set, in which case the entire 32
+	// bit pattern fits in a 12 bit signed value.
+	if imm&(1<<11) != 0 {
+		high++
+	}
+
+	low = signExtend(imm, 12)
+	high = signExtend(high, 20)
+
+	return low, high, nil
+}
+
+fn regVal(r, min, max u32) u32 {
+	if r < min || r > max {
+		panic(fmt.sprintf("register out of range, want %d <= %d <= %d", min, r, max))
+	}
+	return r - min
+}
+
+// regCI returns an integer register for use in a compressed instruction.
+fn regCI(r u32) u32 {
+	return regVal(r, REG_X8, REG_X15)
+}
+
+// regCF returns a float register for use in a compressed instruction.
+fn regCF(r u32) u32 {
+	return regVal(r, REG_F8, REG_F15)
+}
+
+// regI returns an integer register.
+fn regI(r u32) u32 {
+	return regVal(r, REG_X0, REG_X31)
+}
+
+// regF returns a float register.
+fn regF(r u32) u32 {
+	return regVal(r, REG_F0, REG_F31)
+}
+
+// regV returns a vector register.
+fn regV(r u32) u32 {
+	return regVal(r, REG_V0, REG_V31)
+}
+
+// immEven checks that the immediate is a multiple of two. If it
+// is not, an error is returned.
+fn immEven(x i64) error {
+	if x&1 != 0 {
+		return fmt.errorf("immediate %#x is not a multiple of two", x)
+	}
+	return nil
+}
+
+fn immFits(x i64, nbits uint, signed bool) error {
+	label := "unsigned"
+	min, max := i64(0), i64(1)<<nbits-1
+	if signed {
+		label = "signed"
+		sbits := nbits - 1
+		min, max = i64(-1)<<sbits, i64(1)<<sbits-1
+	}
+	if x < min || x > max {
+		if nbits <= 16 {
+			return fmt.errorf("%s immediate %d must be in range [%d, %d] (%d bits)", label, x, min, max, nbits)
+		}
+		return fmt.errorf("%s immediate %#x must be in range [%#x, %#x] (%d bits)", label, x, min, max, nbits)
+	}
+	return nil
+}
+
+// immIFits checks whether the immediate value x fits in nbits bits
+// as a signed integer. If it does not, an error is returned.
+fn immIFits(x i64, nbits uint) error {
+	return immFits(x, nbits, true)
+}
+
+// immI extracts the signed integer of the specified size from an immediate.
+fn immI(as obj.As, imm i64, nbits uint) u32 {
+	if err := immIFits(imm, nbits); err != nil {
+		panic(fmt.sprintf("%v: %v", as, err))
+	}
+	return u32(imm) & ((1 << nbits) - 1)
+}
+
+fn wantImmI(ctxt *obj.Link, ins *Instruction, imm i64, nbits uint) {
+	if err := immIFits(imm, nbits); err != nil {
+		ctxt.diag("%v: %v", ins, err)
+	}
+}
+
+// immUFits checks whether the immediate value x fits in nbits bits
+// as an unsigned integer. If it does not, an error is returned.
+fn immUFits(x i64, nbits uint) error {
+	return immFits(x, nbits, false)
+}
+
+// immU extracts the unsigned integer of the specified size from an immediate.
+fn immU(as obj.As, imm i64, nbits uint) u32 {
+	if err := immUFits(imm, nbits); err != nil {
+		panic(fmt.sprintf("%v: %v", as, err))
+	}
+	return u32(imm) & ((1 << nbits) - 1)
+}
+
+fn wantImmU(ctxt *obj.Link, ins *Instruction, imm i64, nbits uint) {
+	if err := immUFits(imm, nbits); err != nil {
+		ctxt.diag("%v: %v", ins, err)
+	}
+}
+
+fn isScaledImmI(imm i64, nbits uint, scale i64) bool {
+	return immFits(imm, nbits, true) == nil && imm%scale == 0
+}
+
+fn isScaledImmU(imm i64, nbits uint, scale i64) bool {
+	return immFits(imm, nbits, false) == nil && imm%scale == 0
+}
+
+fn wantScaledImm(ctxt *obj.Link, ins *Instruction, imm i64, nbits uint, scale i64, signed bool) {
+	if err := immFits(imm, nbits, signed); err != nil {
+		ctxt.diag("%v: %v", ins, err)
+		return
+	}
+	if imm%scale != 0 {
+		ctxt.diag("%v: unsigned immediate %d must be a multiple of %d", ins, imm, scale)
+	}
+}
+
+fn wantScaledImmI(ctxt *obj.Link, ins *Instruction, imm i64, nbits uint, scale i64) {
+	wantScaledImm(ctxt, ins, imm, nbits, scale, true)
+}
+
+fn wantScaledImmU(ctxt *obj.Link, ins *Instruction, imm i64, nbits uint, scale i64) {
+	wantScaledImm(ctxt, ins, imm, nbits, scale, false)
+}
+
+fn wantReg(ctxt *obj.Link, ins *Instruction, pos string, descr string, r, min, max u32) {
+	if r < min || r > max {
+		var suffix string
+		if r != obj.reg_NONE {
+			suffix = fmt.sprintf(" but got non-%s register %s", descr, regName(int(r)))
+		}
+		ctxt.diag("%v: expected %s register in %s position%s", ins, descr, pos, suffix)
+	}
+}
+
+fn wantNoneReg(ctxt *obj.Link, ins *Instruction, pos string, r u32) {
+	if r != obj.reg_NONE {
+		ctxt.diag("%v: expected no register in %s but got register %s", ins, pos, regName(int(r)))
+	}
+}
+
+// wantIntReg checks that r is an integer register.
+fn wantIntReg(ctxt *obj.Link, ins *Instruction, pos string, r u32) {
+	wantReg(ctxt, ins, pos, "integer", r, REG_X0, REG_X31)
+}
+
+fn isIntPrimeReg(r u32) bool {
+	return r >= REG_X8 && r <= REG_X15
+}
+
+// wantIntPrimeReg checks that r is an integer register that can be used
+// in a prime register field of a compressed instruction.
+fn wantIntPrimeReg(ctxt *obj.Link, ins *Instruction, pos string, r u32) {
+	wantReg(ctxt, ins, pos, "integer prime", r, REG_X8, REG_X15)
+}
+
+// wantFloatReg checks that r is a floating-point register.
+fn wantFloatReg(ctxt *obj.Link, ins *Instruction, pos string, r u32) {
+	wantReg(ctxt, ins, pos, "float", r, REG_F0, REG_F31)
+}
+
+fn isFloatPrimeReg(r u32) bool {
+	return r >= REG_F8 && r <= REG_F15
+}
+
+// wantFloatPrimeReg checks that r is an floating-point register that can
+// be used in a prime register field of a compressed instruction.
+fn wantFloatPrimeReg(ctxt *obj.Link, ins *Instruction, pos string, r u32) {
+	wantReg(ctxt, ins, pos, "float prime", r, REG_F8, REG_F15)
+}
+
+// wantVectorReg checks that r is a vector register.
+fn wantVectorReg(ctxt *obj.Link, ins *Instruction, pos string, r u32) {
+	wantReg(ctxt, ins, pos, "vector", r, REG_V0, REG_V31)
+}
+
+// wantEvenOffset checks that the offset is a multiple of two.
+fn wantEvenOffset(ctxt *obj.Link, ins *Instruction, offset i64) {
+	if err := immEven(offset); err != nil {
+		ctxt.diag("%v: %v", ins, err)
+	}
+}
+
+fn validateCA(ctxt *obj.Link, ins *Instruction) {
+	wantIntPrimeReg(ctxt, ins, "rd", ins.rd)
+	if ins.rd != ins.rs1 {
+		ctxt.diag("%v: rd must be the same as rs1", ins)
+	}
+	wantIntPrimeReg(ctxt, ins, "rs2", ins.rs2)
+}
+
+fn validateCB(ctxt *obj.Link, ins *Instruction) {
+	if (ins.as == ACSRAI || ins.as == ACSRLI) && ins.imm == 0 {
+		ctxt.diag("%v: immediate cannot be zero", ins)
+	} else if ins.as == ACSRAI || ins.as == ACSRLI {
+		wantImmU(ctxt, ins, ins.imm, 6)
+	} else if ins.as == ACBEQZ || ins.as == ACBNEZ {
+		wantImmI(ctxt, ins, ins.imm, 9)
+	} else {
+		wantImmI(ctxt, ins, ins.imm, 6)
+	}
+	if ins.as == ACBEQZ || ins.as == ACBNEZ {
+		wantNoneReg(ctxt, ins, "rd", ins.rd)
+		wantIntPrimeReg(ctxt, ins, "rs1", ins.rs1)
+	} else {
+		wantIntPrimeReg(ctxt, ins, "rd", ins.rd)
+		if ins.rd != ins.rs1 {
+			ctxt.diag("%v: rd must be the same as rs1", ins)
+		}
+	}
+	wantNoneReg(ctxt, ins, "rs2", ins.rs2)
+}
+
+fn validateCI(ctxt *obj.Link, ins *Instruction) {
+	if ins.as != ACNOP && ins.rd == REG_X0 {
+		ctxt.diag("%v: cannot use register X0 in rd", ins)
+	}
+	if ins.as == ACLUI && ins.rd == REG_X2 {
+		ctxt.diag("%v: cannot use register SP/X2 in rd", ins)
+	}
+	if ins.as != ACLI && ins.as != ACLUI && ins.as != ACLWSP && ins.as != ACLDSP && ins.as != ACFLDSP && ins.rd != ins.rs1 {
+		ctxt.diag("%v: rd must be the same as rs1", ins)
+	}
+	if ins.as == ACADDI16SP && ins.rd != REG_SP {
+		ctxt.diag("%v: rd must be SP/X2", ins)
+	}
+	if (ins.as == ACLWSP || ins.as == ACLDSP || ins.as == ACFLDSP) && ins.rs2 != REG_SP {
+		ctxt.diag("%v: rs2 must be SP/X2", ins)
+	}
+	if (ins.as == ACADDI || ins.as == ACADDI16SP || ins.as == ACLUI || ins.as == ACSLLI) && ins.imm == 0 {
+		ctxt.diag("%v: immediate cannot be zero", ins)
+	} else if ins.as == ACSLLI {
+		wantImmU(ctxt, ins, ins.imm, 6)
+	} else if ins.as == ACLWSP {
+		wantScaledImmU(ctxt, ins, ins.imm, 8, 4)
+	} else if ins.as == ACLDSP || ins.as == ACFLDSP {
+		wantScaledImmU(ctxt, ins, ins.imm, 9, 8)
+	} else if ins.as == ACADDI16SP {
+		wantScaledImmI(ctxt, ins, ins.imm, 10, 16)
+	} else {
+		wantImmI(ctxt, ins, ins.imm, 6)
+	}
+	switch ins.as {
+	case ACNOP, ACADDI, ACADDIW, ACSLLI:
+		wantIntReg(ctxt, ins, "rd", ins.rd)
+		wantIntReg(ctxt, ins, "rs1", ins.rs1)
+		wantNoneReg(ctxt, ins, "rs2", ins.rs2)
+	case ACLWSP, ACLDSP:
+		wantIntReg(ctxt, ins, "rd", ins.rd)
+		wantNoneReg(ctxt, ins, "rs1", ins.rs1)
+		wantIntReg(ctxt, ins, "rs2", ins.rs2)
+	case ACFLDSP:
+		wantFloatReg(ctxt, ins, "rd", ins.rd)
+		wantNoneReg(ctxt, ins, "rs1", ins.rs1)
+		wantIntReg(ctxt, ins, "rs2", ins.rs2)
+	case ACADDI16SP:
+		wantIntReg(ctxt, ins, "rd", ins.rd)
+		wantIntReg(ctxt, ins, "rs1", ins.rs1)
+		wantNoneReg(ctxt, ins, "rs2", ins.rs2)
+	default:
+		wantIntReg(ctxt, ins, "rd", ins.rd)
+		wantNoneReg(ctxt, ins, "rs1", ins.rs1)
+		wantNoneReg(ctxt, ins, "rs2", ins.rs2)
+	}
+}
+
+fn validateCIW(ctxt *obj.Link, ins *Instruction) {
+	wantScaledImmU(ctxt, ins, ins.imm, 10, 4)
+	wantIntPrimeReg(ctxt, ins, "rd", ins.rd)
+	wantIntReg(ctxt, ins, "rs1", ins.rs1)
+	wantNoneReg(ctxt, ins, "rs2", ins.rs2)
+	if ins.imm == 0 {
+		ctxt.diag("%v: immediate cannot be zero", ins)
+	}
+	if ins.rs1 != REG_SP {
+		ctxt.diag("%v: SP/X2 must be in rs1", ins)
+	}
+}
+
+fn validateCJ(ctxt *obj.Link, ins *Instruction) {
+	wantEvenOffset(ctxt, ins, ins.imm)
+	wantImmI(ctxt, ins, ins.imm, 12)
+	if ins.as != ACJ {
+		wantNoneReg(ctxt, ins, "rd", ins.rd)
+		wantIntReg(ctxt, ins, "rs1", ins.rs1)
+		wantIntReg(ctxt, ins, "rs2", ins.rs2)
+		if ins.rs1 == REG_X0 {
+			ctxt.diag("%v: cannot use register X0 in rs1", ins)
+		}
+	}
+}
+
+fn validateCL(ctxt *obj.Link, ins *Instruction) {
+	if ins.as == ACLW {
+		wantScaledImmU(ctxt, ins, ins.imm, 7, 4)
+	} else if ins.as == ACLD || ins.as == ACFLD {
+		wantScaledImmU(ctxt, ins, ins.imm, 8, 8)
+	} else {
+		wantImmI(ctxt, ins, ins.imm, 5)
+	}
+	if ins.as == ACFLD {
+		wantFloatPrimeReg(ctxt, ins, "rd", ins.rd)
+	} else {
+		wantIntPrimeReg(ctxt, ins, "rd", ins.rd)
+	}
+	wantIntPrimeReg(ctxt, ins, "rs1", ins.rs1)
+	wantNoneReg(ctxt, ins, "rs2", ins.rs2)
+}
+
+fn validateCR(ctxt *obj.Link, ins *Instruction) {
+	switch ins.as {
+	case ACJR, ACJALR:
+		wantNoneReg(ctxt, ins, "rd", ins.rd)
+		wantIntReg(ctxt, ins, "rs1", ins.rs1)
+		wantNoneReg(ctxt, ins, "rs2", ins.rs2)
+		if ins.rs1 == REG_X0 {
+			ctxt.diag("%v: cannot use register X0 in rs1", ins)
+		}
+	case ACMV:
+		wantIntReg(ctxt, ins, "rd", ins.rd)
+		wantNoneReg(ctxt, ins, "rs1", ins.rs1)
+		wantIntReg(ctxt, ins, "rs2", ins.rs2)
+		if ins.rd == REG_X0 {
+			ctxt.diag("%v: cannot use register X0 in rd", ins)
+		}
+		if ins.rs2 == REG_X0 {
+			ctxt.diag("%v: cannot use register X0 in rs2", ins)
+		}
+	case ACEBREAK:
+		wantNoneReg(ctxt, ins, "rd", ins.rd)
+		wantNoneReg(ctxt, ins, "rs1", ins.rs1)
+		wantNoneReg(ctxt, ins, "rs2", ins.rs2)
+	case ACADD:
+		wantIntReg(ctxt, ins, "rd", ins.rd)
+		if ins.rd == REG_X0 {
+			ctxt.diag("%v: cannot use register X0 in rd", ins)
+		}
+		if ins.rd != ins.rs1 {
+			ctxt.diag("%v: rd must be the same as rs1", ins)
+		}
+		wantIntReg(ctxt, ins, "rs2", ins.rs2)
+		if ins.rs2 == REG_X0 {
+			ctxt.diag("%v: cannot use register X0 in rs2", ins)
+		}
+	}
+}
+
+fn validateCS(ctxt *obj.Link, ins *Instruction) {
+	if ins.as == ACSW {
+		wantScaledImmU(ctxt, ins, ins.imm, 7, 4)
+	} else if ins.as == ACSD || ins.as == ACFSD {
+		wantScaledImmU(ctxt, ins, ins.imm, 8, 8)
+	} else {
+		wantImmI(ctxt, ins, ins.imm, 5)
+	}
+	wantNoneReg(ctxt, ins, "rd", ins.rd)
+	wantIntPrimeReg(ctxt, ins, "rs1", ins.rs1)
+	if ins.as == ACFSD {
+		wantFloatPrimeReg(ctxt, ins, "rs2", ins.rs2)
+	} else {
+		wantIntPrimeReg(ctxt, ins, "rs2", ins.rs2)
+	}
+}
+
+fn validateCSS(ctxt *obj.Link, ins *Instruction) {
+	if ins.rd != REG_SP {
+		ctxt.diag("%v: rd must be SP/X2", ins)
+	}
+	if ins.as == ACSWSP {
+		wantScaledImmU(ctxt, ins, ins.imm, 8, 4)
+	} else if ins.as == ACSDSP || ins.as == ACFSDSP {
+		wantScaledImmU(ctxt, ins, ins.imm, 9, 8)
+	} else {
+		wantImmI(ctxt, ins, ins.imm, 6)
+	}
+	wantNoneReg(ctxt, ins, "rs1", ins.rs1)
+	if ins.as == ACFSDSP {
+		wantFloatReg(ctxt, ins, "rs2", ins.rs2)
+	} else {
+		wantIntReg(ctxt, ins, "rs2", ins.rs2)
+	}
+}
+
+fn validateRII(ctxt *obj.Link, ins *Instruction) {
+	wantIntReg(ctxt, ins, "rd", ins.rd)
+	wantIntReg(ctxt, ins, "rs1", ins.rs1)
+	wantNoneReg(ctxt, ins, "rs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateRIII(ctxt *obj.Link, ins *Instruction) {
+	wantIntReg(ctxt, ins, "rd", ins.rd)
+	wantIntReg(ctxt, ins, "rs1", ins.rs1)
+	wantIntReg(ctxt, ins, "rs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateRFFF(ctxt *obj.Link, ins *Instruction) {
+	wantFloatReg(ctxt, ins, "rd", ins.rd)
+	wantFloatReg(ctxt, ins, "rs1", ins.rs1)
+	wantFloatReg(ctxt, ins, "rs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateRFFFF(ctxt *obj.Link, ins *Instruction) {
+	wantFloatReg(ctxt, ins, "rd", ins.rd)
+	wantFloatReg(ctxt, ins, "rs1", ins.rs1)
+	wantFloatReg(ctxt, ins, "rs2", ins.rs2)
+	wantFloatReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateRFFI(ctxt *obj.Link, ins *Instruction) {
+	wantIntReg(ctxt, ins, "rd", ins.rd)
+	wantFloatReg(ctxt, ins, "rs1", ins.rs1)
+	wantFloatReg(ctxt, ins, "rs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateRFI(ctxt *obj.Link, ins *Instruction) {
+	wantIntReg(ctxt, ins, "rd", ins.rd)
+	wantNoneReg(ctxt, ins, "rs1", ins.rs1)
+	wantFloatReg(ctxt, ins, "rs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateRFV(ctxt *obj.Link, ins *Instruction) {
+	wantVectorReg(ctxt, ins, "vd", ins.rd)
+	wantNoneReg(ctxt, ins, "rs1", ins.rs1)
+	wantFloatReg(ctxt, ins, "rs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateRFF(ctxt *obj.Link, ins *Instruction) {
+	wantFloatReg(ctxt, ins, "rd", ins.rd)
+	wantNoneReg(ctxt, ins, "rs1", ins.rs1)
+	wantFloatReg(ctxt, ins, "rs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateRIF(ctxt *obj.Link, ins *Instruction) {
+	wantFloatReg(ctxt, ins, "rd", ins.rd)
+	wantNoneReg(ctxt, ins, "rs1", ins.rs1)
+	wantIntReg(ctxt, ins, "rs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateRIV(ctxt *obj.Link, ins *Instruction) {
+	wantVectorReg(ctxt, ins, "vd", ins.rd)
+	wantNoneReg(ctxt, ins, "rs1", ins.rs1)
+	wantIntReg(ctxt, ins, "rs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateRVF(ctxt *obj.Link, ins *Instruction) {
+	wantFloatReg(ctxt, ins, "rd", ins.rd)
+	wantNoneReg(ctxt, ins, "rs1", ins.rs1)
+	wantVectorReg(ctxt, ins, "vs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateRVFV(ctxt *obj.Link, ins *Instruction) {
+	wantVectorReg(ctxt, ins, "vd", ins.rd)
+	wantFloatReg(ctxt, ins, "rs1", ins.rs1)
+	wantVectorReg(ctxt, ins, "vs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateRVI(ctxt *obj.Link, ins *Instruction) {
+	wantIntReg(ctxt, ins, "rd", ins.rd)
+	wantNoneReg(ctxt, ins, "rs1", ins.rs1)
+	wantVectorReg(ctxt, ins, "vs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateRVIV(ctxt *obj.Link, ins *Instruction) {
+	wantVectorReg(ctxt, ins, "vd", ins.rd)
+	wantIntReg(ctxt, ins, "rs1", ins.rs1)
+	wantVectorReg(ctxt, ins, "vs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateRVV(ctxt *obj.Link, ins *Instruction) {
+	wantVectorReg(ctxt, ins, "vd", ins.rd)
+	wantNoneReg(ctxt, ins, "rs1", ins.rs1)
+	wantVectorReg(ctxt, ins, "vs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateRVVi(ctxt *obj.Link, ins *Instruction) {
+	wantImmI(ctxt, ins, ins.imm, 5)
+	wantVectorReg(ctxt, ins, "vd", ins.rd)
+	wantNoneReg(ctxt, ins, "rs1", ins.rs1)
+	wantVectorReg(ctxt, ins, "vs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateRVVu(ctxt *obj.Link, ins *Instruction) {
+	wantImmU(ctxt, ins, ins.imm, 5)
+	wantVectorReg(ctxt, ins, "vd", ins.rd)
+	wantNoneReg(ctxt, ins, "rs1", ins.rs1)
+	wantVectorReg(ctxt, ins, "vs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateRVVV(ctxt *obj.Link, ins *Instruction) {
+	wantVectorReg(ctxt, ins, "vd", ins.rd)
+	wantVectorReg(ctxt, ins, "vs1", ins.rs1)
+	wantVectorReg(ctxt, ins, "vs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateIII(ctxt *obj.Link, ins *Instruction) {
+	wantImmI(ctxt, ins, ins.imm, 12)
+	wantIntReg(ctxt, ins, "rd", ins.rd)
+	wantIntReg(ctxt, ins, "rs1", ins.rs1)
+	wantNoneReg(ctxt, ins, "rs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateIF(ctxt *obj.Link, ins *Instruction) {
+	wantImmI(ctxt, ins, ins.imm, 12)
+	wantFloatReg(ctxt, ins, "rd", ins.rd)
+	wantIntReg(ctxt, ins, "rs1", ins.rs1)
+	wantNoneReg(ctxt, ins, "rs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateIV(ctxt *obj.Link, ins *Instruction) {
+	wantVectorReg(ctxt, ins, "vd", ins.rd)
+	wantIntReg(ctxt, ins, "rs1", ins.rs1)
+	wantNoneReg(ctxt, ins, "rs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateIIIV(ctxt *obj.Link, ins *Instruction) {
+	wantVectorReg(ctxt, ins, "vd", ins.rd)
+	wantIntReg(ctxt, ins, "rs1", ins.rs1)
+	wantIntReg(ctxt, ins, "rs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateIVIV(ctxt *obj.Link, ins *Instruction) {
+	wantVectorReg(ctxt, ins, "vd", ins.rd)
+	wantIntReg(ctxt, ins, "rs1", ins.rs1)
+	wantVectorReg(ctxt, ins, "vs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateSI(ctxt *obj.Link, ins *Instruction) {
+	wantImmI(ctxt, ins, ins.imm, 12)
+	wantIntReg(ctxt, ins, "rd", ins.rd)
+	wantIntReg(ctxt, ins, "rs1", ins.rs1)
+	wantNoneReg(ctxt, ins, "rs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateSF(ctxt *obj.Link, ins *Instruction) {
+	wantImmI(ctxt, ins, ins.imm, 12)
+	wantIntReg(ctxt, ins, "rd", ins.rd)
+	wantFloatReg(ctxt, ins, "rs1", ins.rs1)
+	wantNoneReg(ctxt, ins, "rs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateSV(ctxt *obj.Link, ins *Instruction) {
+	wantIntReg(ctxt, ins, "rd", ins.rd)
+	wantVectorReg(ctxt, ins, "vs1", ins.rs1)
+	wantNoneReg(ctxt, ins, "rs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateSVII(ctxt *obj.Link, ins *Instruction) {
+	wantVectorReg(ctxt, ins, "vd", ins.rd)
+	wantIntReg(ctxt, ins, "rs1", ins.rs1)
+	wantIntReg(ctxt, ins, "rs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateSVIV(ctxt *obj.Link, ins *Instruction) {
+	wantVectorReg(ctxt, ins, "vd", ins.rd)
+	wantIntReg(ctxt, ins, "rs1", ins.rs1)
+	wantVectorReg(ctxt, ins, "vs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateB(ctxt *obj.Link, ins *Instruction) {
+	// Offsets are multiples of two, so accept 13 bit immediates for the
+	// 12 bit slot. We implicitly drop the least significant bit in encodeB.
+	wantEvenOffset(ctxt, ins, ins.imm)
+	wantImmI(ctxt, ins, ins.imm, 13)
+	wantNoneReg(ctxt, ins, "rd", ins.rd)
+	wantIntReg(ctxt, ins, "rs1", ins.rs1)
+	wantIntReg(ctxt, ins, "rs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateU(ctxt *obj.Link, ins *Instruction) {
+	wantImmI(ctxt, ins, ins.imm, 20)
+	wantIntReg(ctxt, ins, "rd", ins.rd)
+	wantNoneReg(ctxt, ins, "rs1", ins.rs1)
+	wantNoneReg(ctxt, ins, "rs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateJ(ctxt *obj.Link, ins *Instruction) {
+	// Offsets are multiples of two, so accept 21 bit immediates for the
+	// 20 bit slot. We implicitly drop the least significant bit in encodeJ.
+	wantEvenOffset(ctxt, ins, ins.imm)
+	wantImmI(ctxt, ins, ins.imm, 21)
+	wantIntReg(ctxt, ins, "rd", ins.rd)
+	wantNoneReg(ctxt, ins, "rs1", ins.rs1)
+	wantNoneReg(ctxt, ins, "rs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateVsetvli(ctxt *obj.Link, ins *Instruction) {
+	wantImmU(ctxt, ins, ins.imm, 11)
+	wantIntReg(ctxt, ins, "rd", ins.rd)
+	wantIntReg(ctxt, ins, "rs1", ins.rs1)
+	wantNoneReg(ctxt, ins, "rs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateVsetivli(ctxt *obj.Link, ins *Instruction) {
+	wantImmU(ctxt, ins, ins.imm, 10)
+	wantIntReg(ctxt, ins, "rd", ins.rd)
+	wantImmU(ctxt, ins, i64(ins.rs1), 5)
+	wantNoneReg(ctxt, ins, "rs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateVsetvl(ctxt *obj.Link, ins *Instruction) {
+	wantIntReg(ctxt, ins, "rd", ins.rd)
+	wantIntReg(ctxt, ins, "rs1", ins.rs1)
+	wantIntReg(ctxt, ins, "rs2", ins.rs2)
+	wantNoneReg(ctxt, ins, "rs3", ins.rs3)
+}
+
+fn validateRaw(ctxt *obj.Link, ins *Instruction) {
+	// Treat the raw value specially as a 32-bit unsigned integer.
+	// Nobody wants to enter negative machine code.
+	wantImmU(ctxt, ins, ins.imm, 32)
+}
+
+// compressedEncoding returns the fixed instruction encoding for a compressed
+// instruction.
+fn compressedEncoding(as obj.As) u32 {
+	enc := encode(as)
+	if enc == nil {
+		panic("compressedEncoding: could not encode instruction")
+	}
+
+	// TODO: this can be removed once encode is reworked to return the
+	// necessary bits.
+	op := u32(0)
+	switch as {
+	case ACSUB:
+		op = 0b100011<<10 | 0b00<<5
+	case ACXOR:
+		op = 0b100011<<10 | 0b01<<5
+	case ACOR:
+		op = 0b100011<<10 | 0b10<<5
+	case ACAND:
+		op = 0b100011<<10 | 0b11<<5
+	case ACSUBW:
+		op = 0b100111<<10 | 0b00<<5
+	case ACADDW:
+		op = 0b100111<<10 | 0b01<<5
+	case ACBEQZ:
+		op = 0b110 << 13
+	case ACBNEZ:
+		op = 0b111 << 13
+	case ACANDI:
+		op = 0b100<<13 | 0b10<<10
+	case ACSRAI:
+		op = 0b100<<13 | 0b01<<10
+	case ACSRLI:
+		op = 0b100<<13 | 0b00<<10
+	case ACLI:
+		op = 0b010 << 13
+	case ACLUI:
+		op = 0b011 << 13
+	case ACLWSP:
+		op = 0b010 << 13
+	case ACLDSP:
+		op = 0b011 << 13
+	case ACFLDSP:
+		op = 0b001 << 13
+	case ACADDIW:
+		op = 0b001 << 13
+	case ACADDI16SP:
+		op = 0b011 << 13
+	case ACADDI4SPN:
+		op = 0b000 << 13
+	case ACJ:
+		op = 0b101 << 13
+	case ACLW:
+		op = 0b010 << 13
+	case ACLD:
+		op = 0b011 << 13
+	case ACFLD:
+		op = 0b001 << 13
+	case ACJR:
+		op = 0b1000 << 12
+	case ACMV:
+		op = 0b1000 << 12
+	case ACEBREAK:
+		op = 0b1001 << 12
+	case ACJALR:
+		op = 0b1001 << 12
+	case ACADD:
+		op = 0b1001 << 12
+	case ACSW:
+		op = 0b110 << 13
+	case ACSD:
+		op = 0b111 << 13
+	case ACFSD:
+		op = 0b101 << 13
+	case ACSWSP:
+		op = 0b110 << 13
+	case ACSDSP:
+		op = 0b111 << 13
+	case ACFSDSP:
+		op = 0b101 << 13
+	}
+
+	return op | enc.opcode
+}
+
+// encodeBitPattern encodes an immediate value by extracting the specified
+// bit pattern from the given immediate. Each value in the pattern specifies
+// the position of the bit to extract from the immediate, which are then
+// encoded in sequence.
+fn encodeBitPattern(imm u32, pattern []int) u32 {
+	outImm := u32(0)
+	for _, bit := range pattern {
+		outImm = outImm<<1 | (imm>>bit)&1
+	}
+	return outImm
+}
+
+// encodeCA encodes a compressed arithmetic (CA-type) instruction.
+fn encodeCA(ins *Instruction) u32 {
+	return compressedEncoding(ins.as) | regCI(ins.rd)<<7 | regCI(ins.rs2)<<2
+}
+
+// encodeCBImmediate encodes an immediate for a CB-type RISC-V instruction.
+fn encodeCBImmediate_(imm u32) u32 {
+	// Bit order - [8|4:3|7:6|2:1|5]
+	bits := encodeBitPattern(imm, []int([8, 4, 3, 7, 6, 2, 1, 5]))
+	return (bits>>5)<<10 | (bits&0x1f)<<2
+}
+
+// encodeCB encodes a compressed branch (CB-type) instruction.
+fn encodeCB(ins *Instruction) u32 {
+	imm := u32(0)
+	if ins.as == ACBEQZ || ins.as == ACBNEZ {
+		imm = immI(ins.as, ins.imm, 9)
+		imm = encodeBitPattern(imm, []int([8, 4, 3, 7, 6, 2, 1, 5]))
+	} else if ins.as == ACANDI {
+		imm = immI(ins.as, ins.imm, 6)
+		imm = (imm>>5)<<7 | imm&0x1f
+	} else if ins.as == ACSRAI || ins.as == ACSRLI {
+		imm = immU(ins.as, ins.imm, 6)
+		imm = (imm>>5)<<7 | imm&0x1f
+	}
+	return compressedEncoding(ins.as) | (imm>>5)<<10 | regCI(ins.rs1)<<7 | (imm&0x1f)<<2
+}
+
+// encodeCI encodes a compressed immediate (CI-type) instruction.
+fn encodeCI(ins *Instruction) u32 {
+	imm := u32(ins.imm)
+	if ins.as == ACLWSP {
+		// Bit order [5:2|7:6]
+		imm = encodeBitPattern(imm, []int([5, 4, 3, 2, 7, 6]))
+	} else if ins.as == ACLDSP || ins.as == ACFLDSP {
+		// Bit order [5:3|8:6]
+		imm = encodeBitPattern(imm, []int([5, 4, 3, 8, 7, 6]))
+	} else if ins.as == ACADDI16SP {
+		// Bit order [9|4|6|8:7|5]
+		imm = encodeBitPattern(imm, []int([9, 4, 6, 8, 7, 5]))
+	}
+	rd := u32(0)
+	if ins.as == ACFLDSP {
+		rd = regF(ins.rd)
+	} else {
+		rd = regI(ins.rd)
+	}
+	return compressedEncoding(ins.as) | ((imm>>5)&0x1)<<12 | rd<<7 | (imm&0x1f)<<2
+}
+
+// encodeCIW encodes a compressed immediate wide (CIW-type) instruction.
+fn encodeCIW(ins *Instruction) u32 {
+	imm := u32(ins.imm)
+	if ins.as == ACADDI4SPN {
+		// Bit order [5:4|9:6|2|3]
+		imm = encodeBitPattern(imm, []int([5, 4, 9, 8, 7, 6, 2, 3]))
+	}
+	return compressedEncoding(ins.as) | imm<<5 | regCI(ins.rd)<<2
+}
+
+// encodeCJImmediate encodes an immediate for a CJ-type RISC-V instruction.
+fn encodeCJImmediate_(imm u32) u32 {
+	// Bit order - [11|4|9:8|10|6|7|3:1|5]
+	bits := encodeBitPattern(imm, []int([11, 4, 9, 8, 10, 6, 7, 3, 2, 1, 5]))
+	return bits << 2
+}
+
+// encodeCJ encodes a compressed jump (CJ-type) instruction.
+fn encodeCJ(ins *Instruction) u32 {
+	return compressedEncoding(ins.as) | encodeCJImmediate_(u32(ins.imm))
+}
+
+// encodeCL encodes a compressed load (CL-type) instruction.
+fn encodeCL(ins *Instruction) u32 {
+	imm := u32(ins.imm)
+	if ins.as == ACLW {
+		// Bit order [5:2|6]
+		imm = encodeBitPattern(imm, []int([5, 4, 3, 2, 6]))
+	} else if ins.as == ACLD || ins.as == ACFLD {
+		// Bit order [5:3|7:6]
+		imm = encodeBitPattern(imm, []int([5, 4, 3, 7, 6]))
+	}
+	rd := u32(0)
+	if ins.as == ACFLD {
+		rd = regCF(ins.rd)
+	} else {
+		rd = regCI(ins.rd)
+	}
+	return compressedEncoding(ins.as) | (imm>>2)<<10 | regCI(ins.rs1)<<7 | (imm&0x3)<<5 | rd<<2
+}
+
+// encodeCR encodes a compressed register (CR-type) instruction.
+fn encodeCR(ins *Instruction) u32 {
+	rs1, rs2 := u32(0), u32(0)
+	switch ins.as {
+	case ACJR, ACJALR:
+		rs1 = regI(ins.rs1)
+	case ACMV:
+		rs1, rs2 = regI(ins.rd), regI(ins.rs2)
+	case ACADD:
+		rs1, rs2 = regI(ins.rs1), regI(ins.rs2)
+	}
+	return compressedEncoding(ins.as) | rs1<<7 | rs2<<2
+}
+
+// encodeCS encodes a compressed store (CS-type) instruction.
+fn encodeCS(ins *Instruction) u32 {
+	imm := u32(ins.imm)
+	if ins.as == ACSW {
+		// Bit order [5:3|2|6]
+		imm = encodeBitPattern(imm, []int([5, 4, 3, 2, 6]))
+	} else if ins.as == ACSD || ins.as == ACFSD {
+		// Bit order [5:3|7:6]
+		imm = encodeBitPattern(imm, []int([5, 4, 3, 7, 6]))
+	}
+	rs2 := u32(0)
+	if ins.as == ACFSD {
+		rs2 = regCF(ins.rs2)
+	} else {
+		rs2 = regCI(ins.rs2)
+	}
+	return compressedEncoding(ins.as) | ((imm>>2)&0x7)<<10 | regCI(ins.rs1)<<7 | (imm&3)<<5 | rs2<<2
+}
+
+// encodeCSS encodes a compressed stack-relative store (CSS-type) instruction.
+fn encodeCSS(ins *Instruction) u32 {
+	imm := u32(ins.imm)
+	if ins.as == ACSWSP {
+		// Bit order [5:2|7:6]
+		imm = encodeBitPattern(imm, []int([5, 4, 3, 2, 7, 6]))
+	} else if ins.as == ACSDSP || ins.as == ACFSDSP {
+		// Bit order [5:3|8:6]
+		imm = encodeBitPattern(imm, []int([5, 4, 3, 8, 7, 6]))
+	}
+	rs2 := u32(0)
+	if ins.as == ACFSDSP {
+		rs2 = regF(ins.rs2)
+	} else {
+		rs2 = regI(ins.rs2)
+	}
+	return compressedEncoding(ins.as) | imm<<7 | rs2<<2
+}
+
+// encodeR encodes an R-type RISC-V instruction.
+fn encodeR(as obj.As, rs1, rs2, rd, funct3, funct7 u32) u32 {
+	rs1_ := rs1
+	rs2_ := rs2
+	funct3_ := funct3
+	funct7_ := funct7
+	enc := encode(as)
+	if enc == nil {
+		panic("encodeR: could not encode instruction")
+	}
+	if enc.rs1 != 0 && rs1_ != 0 {
+		panic("encodeR: instruction uses rs1, but rs1 is nonzero")
+	}
+	if enc.rs2 != 0 && rs2_ != 0 {
+		panic("encodeR: instruction uses rs2, but rs2 is nonzero")
+	}
+	funct3_ |= enc.funct3
+	funct7_ |= enc.funct7
+	rs1_ |= enc.rs1
+	rs2_ |= enc.rs2
+	return funct7_<<25 | rs2_<<20 | rs1_<<15 | funct3_<<12 | rd<<7 | enc.opcode
+}
+
+// encodeR4 encodes an R4-type RISC-V instruction.
+fn encodeR4(as obj.As, rs1, rs2, rs3, rd, funct3, funct2 u32) u32 {
+	funct2_ := funct2
+	enc := encode(as)
+	if enc == nil {
+		panic("encodeR4: could not encode instruction")
+	}
+	if enc.rs2 != 0 {
+		panic("encodeR4: instruction uses rs2")
+	}
+	funct2_ |= enc.funct7
+	if funct2_&^3 != 0 {
+		panic("encodeR4: funct2 requires more than 2 bits")
+	}
+	return rs3<<27 | funct2_<<25 | rs2<<20 | rs1<<15 | enc.funct3<<12 | funct3<<12 | rd<<7 | enc.opcode
+}
+
+fn encodeRII(ins *Instruction) u32 {
+	return encodeR(ins.as, regI(ins.rs1), 0, regI(ins.rd), ins.funct3, ins.funct7)
+}
+
+fn encodeRIII(ins *Instruction) u32 {
+	return encodeR(ins.as, regI(ins.rs1), regI(ins.rs2), regI(ins.rd), ins.funct3, ins.funct7)
+}
+
+fn encodeRFFF(ins *Instruction) u32 {
+	return encodeR(ins.as, regF(ins.rs1), regF(ins.rs2), regF(ins.rd), ins.funct3, ins.funct7)
+}
+
+fn encodeRFFFF(ins *Instruction) u32 {
+	return encodeR4(ins.as, regF(ins.rs1), regF(ins.rs2), regF(ins.rs3), regF(ins.rd), ins.funct3, ins.funct7)
+}
+
+fn encodeRFFI(ins *Instruction) u32 {
+	return encodeR(ins.as, regF(ins.rs1), regF(ins.rs2), regI(ins.rd), ins.funct3, ins.funct7)
+}
+
+fn encodeRFI(ins *Instruction) u32 {
+	return encodeR(ins.as, regF(ins.rs2), 0, regI(ins.rd), ins.funct3, ins.funct7)
+}
+
+fn encodeRFF(ins *Instruction) u32 {
+	return encodeR(ins.as, regF(ins.rs2), 0, regF(ins.rd), ins.funct3, ins.funct7)
+}
+
+fn encodeRFV(ins *Instruction) u32 {
+	return encodeR(ins.as, regF(ins.rs2), 0, regV(ins.rd), ins.funct3, ins.funct7)
+}
+
+fn encodeRIF(ins *Instruction) u32 {
+	return encodeR(ins.as, regI(ins.rs2), 0, regF(ins.rd), ins.funct3, ins.funct7)
+}
+
+fn encodeRIV(ins *Instruction) u32 {
+	return encodeR(ins.as, regI(ins.rs2), 0, regV(ins.rd), ins.funct3, ins.funct7)
+}
+
+fn encodeRVF(ins *Instruction) u32 {
+	return encodeR(ins.as, 0, regV(ins.rs2), regF(ins.rd), ins.funct3, ins.funct7)
+}
+
+fn encodeRVFV(ins *Instruction) u32 {
+	return encodeR(ins.as, regF(ins.rs1), regV(ins.rs2), regV(ins.rd), ins.funct3, ins.funct7)
+}
+
+fn encodeRVI(ins *Instruction) u32 {
+	return encodeR(ins.as, 0, regV(ins.rs2), regI(ins.rd), ins.funct3, ins.funct7)
+}
+
+fn encodeRVIV(ins *Instruction) u32 {
+	return encodeR(ins.as, regI(ins.rs1), regV(ins.rs2), regV(ins.rd), ins.funct3, ins.funct7)
+}
+
+fn encodeRVV(ins *Instruction) u32 {
+	return encodeR(ins.as, 0, regV(ins.rs2), regV(ins.rd), ins.funct3, ins.funct7)
+}
+
+fn encodeRVVi(ins *Instruction) u32 {
+	return encodeR(ins.as, immI(ins.as, ins.imm, 5), regV(ins.rs2), regV(ins.rd), ins.funct3, ins.funct7)
+}
+
+fn encodeRVVu(ins *Instruction) u32 {
+	return encodeR(ins.as, immU(ins.as, ins.imm, 5), regV(ins.rs2), regV(ins.rd), ins.funct3, ins.funct7)
+}
+
+fn encodeRVVV(ins *Instruction) u32 {
+	return encodeR(ins.as, regV(ins.rs1), regV(ins.rs2), regV(ins.rd), ins.funct3, ins.funct7)
+}
+
+// encodeI encodes an I-type RISC-V instruction.
+fn encodeI(as obj.As, rs1, rd, imm, funct7 u32) u32 {
+	imm_ := imm
+	enc := encode(as)
+	if enc == nil {
+		panic("encodeI: could not encode instruction")
+	}
+	imm_ |= u32(enc.csr)
+	return funct7<<25 | imm_<<20 | rs1<<15 | enc.funct3<<12 | rd<<7 | enc.opcode
+}
+
+fn encodeIII(ins *Instruction) u32 {
+	return encodeI(ins.as, regI(ins.rs1), regI(ins.rd), u32(ins.imm), 0)
+}
+
+fn encodeIF(ins *Instruction) u32 {
+	return encodeI(ins.as, regI(ins.rs1), regF(ins.rd), u32(ins.imm), 0)
+}
+
+fn encodeIV(ins *Instruction) u32 {
+	return encodeI(ins.as, regI(ins.rs1), regV(ins.rd), u32(ins.imm), ins.funct7)
+}
+
+fn encodeIIIV(ins *Instruction) u32 {
+	return encodeI(ins.as, regI(ins.rs1), regV(ins.rd), regI(ins.rs2), ins.funct7)
+}
+
+fn encodeIVIV(ins *Instruction) u32 {
+	return encodeI(ins.as, regI(ins.rs1), regV(ins.rd), regV(ins.rs2), ins.funct7)
+}
+
+// encodeS encodes an S-type RISC-V instruction.
+fn encodeS(as obj.As, rs1, rs2, imm, funct7 u32) u32 {
+	rs2_ := rs2
+	imm_ := imm
+	enc := encode(as)
+	if enc == nil {
+		panic("encodeS: could not encode instruction")
+	}
+	if enc.rs2 != 0 && rs2_ != 0 {
+		panic("encodeS: instruction uses rs2, but rs2 was nonzero")
+	}
+	rs2_ |= enc.rs2
+	imm_ |= u32(enc.csr) &^ 0x1f
+	return funct7<<25 | (imm_>>5)<<25 | rs2_<<20 | rs1<<15 | enc.funct3<<12 | (imm_&0x1f)<<7 | enc.opcode
+}
+
+fn encodeSI(ins *Instruction) u32 {
+	return encodeS(ins.as, regI(ins.rd), regI(ins.rs1), u32(ins.imm), 0)
+}
+
+fn encodeSF(ins *Instruction) u32 {
+	return encodeS(ins.as, regI(ins.rd), regF(ins.rs1), u32(ins.imm), 0)
+}
+
+fn encodeSV(ins *Instruction) u32 {
+	return encodeS(ins.as, regI(ins.rd), 0, regV(ins.rs1), ins.funct7)
+}
+
+fn encodeSVII(ins *Instruction) u32 {
+	return encodeS(ins.as, regI(ins.rs1), regI(ins.rs2), regV(ins.rd), ins.funct7)
+}
+
+fn encodeSVIV(ins *Instruction) u32 {
+	return encodeS(ins.as, regI(ins.rs1), regV(ins.rs2), regV(ins.rd), ins.funct7)
+}
+
+// encodeBImmediate encodes an immediate for a B-type RISC-V instruction.
+fn encodeBImmediate_(imm u32) u32 {
+	return (imm>>12)<<31 | ((imm>>5)&0x3f)<<25 | ((imm>>1)&0xf)<<8 | ((imm>>11)&0x1)<<7
+}
+
+// encodeB encodes a B-type RISC-V instruction.
+fn encodeB(ins *Instruction) u32 {
+	imm := immI(ins.as, ins.imm, 13)
+	rs2 := regI(ins.rs1)
+	rs1 := regI(ins.rs2)
+	enc := encode(ins.as)
+	if enc == nil {
+		panic("encodeB: could not encode instruction")
+	}
+	return encodeBImmediate_(imm) | rs2<<20 | rs1<<15 | enc.funct3<<12 | enc.opcode
+}
+
+// encodeU encodes a U-type RISC-V instruction.
+fn encodeU(ins *Instruction) u32 {
+	// The immediates for encodeU are the upper 20 bits of a 32 bit value.
+	// Rather than have the user/compiler generate a 32 bit constant, the
+	// bottommost bits of which must all be zero, instead accept just the
+	// top bits.
+	imm := immI(ins.as, ins.imm, 20)
+	rd := regI(ins.rd)
+	enc := encode(ins.as)
+	if enc == nil {
+		panic("encodeU: could not encode instruction")
+	}
+	return imm<<12 | rd<<7 | enc.opcode
+}
+
+// encodeJImmediate encodes an immediate for a J-type RISC-V instruction.
+fn encodeJImmediate_(imm u32) u32 {
+	return (imm>>20)<<31 | ((imm>>1)&0x3ff)<<21 | ((imm>>11)&0x1)<<20 | ((imm>>12)&0xff)<<12
+}
+
+// encodeJ encodes a J-type RISC-V instruction.
+fn encodeJ(ins *Instruction) u32 {
+	imm := immI(ins.as, ins.imm, 21)
+	rd := regI(ins.rd)
+	enc := encode(ins.as)
+	if enc == nil {
+		panic("encodeJ: could not encode instruction")
+	}
+	return encodeJImmediate_(imm) | rd<<7 | enc.opcode
+}
+
+fn encodeVset(as obj.As, rs1, rs2, rd u32) u32 {
+	enc := encode(as)
+	if enc == nil {
+		panic("encodeVset: could not encode instruction")
+	}
+	return enc.funct7<<25 | rs2<<20 | rs1<<15 | enc.funct3<<12 | rd<<7 | enc.opcode
+}
+
+fn encodeVsetvli(ins *Instruction) u32 {
+	vtype := immU(ins.as, ins.imm, 11)
+	return encodeVset(ins.as, regI(ins.rs1), vtype, regI(ins.rd))
+}
+
+fn encodeVsetivli(ins *Instruction) u32 {
+	vtype := immU(ins.as, ins.imm, 10)
+	avl := immU(ins.as, i64(ins.rs1), 5)
+	return encodeVset(ins.as, avl, vtype, regI(ins.rd))
+}
+
+fn encodeVsetvl(ins *Instruction) u32 {
+	return encodeVset(ins.as, regI(ins.rs1), regI(ins.rs2), regI(ins.rd))
+}
+
+fn encodeRawIns(ins *Instruction) u32 {
+	// Treat the raw value specially as a 32-bit unsigned integer.
+	// Nobody wants to enter negative machine code.
+	return immU(ins.as, ins.imm, 32)
+}
+
+pub fn encodeBImmediate(imm i64) (i64, error) {
+	if err := immIFits(imm, 13); err != nil {
+		return 0, err
+	}
+	if err := immEven(imm); err != nil {
+		return 0, err
+	}
+	return i64(encodeBImmediate_(u32(imm))), nil
+}
+
+pub fn encodeCBImmediate(imm i64) (i64, error) {
+	if err := immIFits(imm, 9); err != nil {
+		return 0, err
+	}
+	if err := immEven(imm); err != nil {
+		return 0, err
+	}
+	return i64(encodeCBImmediate_(u32(imm))), nil
+}
+
+pub fn encodeCJImmediate(imm i64) (i64, error) {
+	if err := immIFits(imm, 12); err != nil {
+		return 0, err
+	}
+	if err := immEven(imm); err != nil {
+		return 0, err
+	}
+	return i64(encodeCJImmediate_(u32(imm))), nil
+}
+
+pub fn encodeIImmediate(imm i64) (i64, error) {
+	if err := immIFits(imm, 12); err != nil {
+		return 0, err
+	}
+	return imm << 20, nil
+}
+
+pub fn encodeJImmediate(imm i64) (i64, error) {
+	if err := immIFits(imm, 21); err != nil {
+		return 0, err
+	}
+	if err := immEven(imm); err != nil {
+		return 0, err
+	}
+	return i64(encodeJImmediate_(u32(imm))), nil
+}
+
+pub fn encodeSImmediate(imm i64) (i64, error) {
+	if err := immIFits(imm, 12); err != nil {
+		return 0, err
+	}
+	return ((imm >> 5) << 25) | ((imm & 0x1f) << 7), nil
+}
+
+pub fn encodeUImmediate(imm i64) (i64, error) {
+	if err := immIFits(imm, 20); err != nil {
+		return 0, err
+	}
+	return imm << 12, nil
+}
+
+pub fn encodeVectorType(vsew, vlmul, vtail, vmask i64) (i64, error) {
+	vsewSO := SpecialOperand(vsew)
+	if vsewSO < SPOP_E8 || vsewSO > SPOP_E64 {
+		return -1, fmt.errorf("invalid vector selected element width %q", vsewSO)
+	}
+	vlmulSO := SpecialOperand(vlmul)
+	if vlmulSO < SPOP_M1 || vlmulSO > SPOP_MF8 {
+		return -1, fmt.errorf("invalid vector register group multiplier %q", vlmulSO)
+	}
+	vtailSO := SpecialOperand(vtail)
+	if vtailSO != SPOP_TA && vtailSO != SPOP_TU {
+		return -1, fmt.errorf("invalid vector tail policy %q", vtailSO)
+	}
+	vmaskSO := SpecialOperand(vmask)
+	if vmaskSO != SPOP_MA && vmaskSO != SPOP_MU {
+		return -1, fmt.errorf("invalid vector mask policy %q", vmaskSO)
+	}
+	vtype := vmaskSO.encode()<<7 | vtailSO.encode()<<6 | vsewSO.encode()<<3 | vlmulSO.encode()
+	return i64(vtype), nil
+}
+
+struct Encoding {
+	encode   fn(*Instruction) u32     // encode returns the machine code for an instruction
+	validate fn(*obj.Link, *Instruction) // validate validates an instruction
+	length   int                           // length of encoded instruction; 0 for pseudo-ops, 2 for compressed instructions, 4 otherwise
+}
+
+var (
+	// Encodings have the following naming convention:
+	//
+	//  1. the instruction encoding (R/I/S/B/U/J), in lowercase
+	//  2. zero or more register operand identifiers (I = integer
+	//     register, F = float register, V = vector register), in uppercase
+	//  3. the word "Encoding"
+	//
+	// For example, rIIIEncoding indicates an R-type instruction with two
+	// integer register inputs and an integer register output; sFEncoding
+	// indicates an S-type instruction with rs2 being a float register.
+
+	rIIIEncoding  = Encoding(encode: encodeRIII, validate: validateRIII, length: 4)
+	rIIEncoding   = Encoding(encode: encodeRII, validate: validateRII, length: 4)
+	rFFFEncoding  = Encoding(encode: encodeRFFF, validate: validateRFFF, length: 4)
+	rFFFFEncoding = Encoding(encode: encodeRFFFF, validate: validateRFFFF, length: 4)
+	rFFIEncoding  = Encoding(encode: encodeRFFI, validate: validateRFFI, length: 4)
+	rFIEncoding   = Encoding(encode: encodeRFI, validate: validateRFI, length: 4)
+	rFVEncoding   = Encoding(encode: encodeRFV, validate: validateRFV, length: 4)
+	rIFEncoding   = Encoding(encode: encodeRIF, validate: validateRIF, length: 4)
+	rIVEncoding   = Encoding(encode: encodeRIV, validate: validateRIV, length: 4)
+	rFFEncoding   = Encoding(encode: encodeRFF, validate: validateRFF, length: 4)
+	rVFEncoding   = Encoding(encode: encodeRVF, validate: validateRVF, length: 4)
+	rVFVEncoding  = Encoding(encode: encodeRVFV, validate: validateRVFV, length: 4)
+	rVIEncoding   = Encoding(encode: encodeRVI, validate: validateRVI, length: 4)
+	rVIVEncoding  = Encoding(encode: encodeRVIV, validate: validateRVIV, length: 4)
+	rVVEncoding   = Encoding(encode: encodeRVV, validate: validateRVV, length: 4)
+	rVViEncoding  = Encoding(encode: encodeRVVi, validate: validateRVVi, length: 4)
+	rVVuEncoding  = Encoding(encode: encodeRVVu, validate: validateRVVu, length: 4)
+	rVVVEncoding  = Encoding(encode: encodeRVVV, validate: validateRVVV, length: 4)
+
+	iIIEncoding  = Encoding(encode: encodeIII, validate: validateIII, length: 4)
+	iFEncoding   = Encoding(encode: encodeIF, validate: validateIF, length: 4)
+	iVEncoding   = Encoding(encode: encodeIV, validate: validateIV, length: 4)
+	iIIVEncoding = Encoding(encode: encodeIIIV, validate: validateIIIV, length: 4)
+	iVIVEncoding = Encoding(encode: encodeIVIV, validate: validateIVIV, length: 4)
+
+	sIEncoding   = Encoding(encode: encodeSI, validate: validateSI, length: 4)
+	sFEncoding   = Encoding(encode: encodeSF, validate: validateSF, length: 4)
+	sVEncoding   = Encoding(encode: encodeSV, validate: validateSV, length: 4)
+	sVIIEncoding = Encoding(encode: encodeSVII, validate: validateSVII, length: 4)
+	sVIVEncoding = Encoding(encode: encodeSVIV, validate: validateSVIV, length: 4)
+
+	bEncoding = Encoding(encode: encodeB, validate: validateB, length: 4)
+	uEncoding = Encoding(encode: encodeU, validate: validateU, length: 4)
+	jEncoding = Encoding(encode: encodeJ, validate: validateJ, length: 4)
+
+	// Compressed encodings.
+	caEncoding  = Encoding(encode: encodeCA, validate: validateCA, length: 2)
+	cbEncoding  = Encoding(encode: encodeCB, validate: validateCB, length: 2)
+	ciEncoding  = Encoding(encode: encodeCI, validate: validateCI, length: 2)
+	ciwEncoding = Encoding(encode: encodeCIW, validate: validateCIW, length: 2)
+	cjEncoding  = Encoding(encode: encodeCJ, validate: validateCJ, length: 2)
+	clEncoding  = Encoding(encode: encodeCL, validate: validateCL, length: 2)
+	crEncoding  = Encoding(encode: encodeCR, validate: validateCR, length: 2)
+	csEncoding  = Encoding(encode: encodeCS, validate: validateCS, length: 2)
+	cssEncoding = Encoding(encode: encodeCSS, validate: validateCSS, length: 2)
+
+	// Encodings for vector configuration setting instruction.
+	vsetvliEncoding  = Encoding(encode: encodeVsetvli, validate: validateVsetvli, length: 4)
+	vsetivliEncoding = Encoding(encode: encodeVsetivli, validate: validateVsetivli, length: 4)
+	vsetvlEncoding   = Encoding(encode: encodeVsetvl, validate: validateVsetvl, length: 4)
+
+	// rawEncoding encodes a raw instruction byte sequence.
+	rawEncoding = Encoding(encode: encodeRawIns, validate: validateRaw, length: 4)
+
+	// pseudoOpEncoding panics if encoding is attempted, but does no validation.
+	pseudoOpEncoding = Encoding(encode: nil, validate: fn(*obj.Link, *Instruction) {}, length: 0)
+
+	// badEncoding is used when an invalid op is encountered.
+	// An error has already been generated, so let anything else through.
+	badEncoding = Encoding(encode: fn(*Instruction) u32 { return 0 }, validate: fn(*obj.Link, *Instruction) {}, length: 0)
+)
+
+// instructionData specifies details relating to a RISC-V instruction.
+struct InstructionData {
+	enc     Encoding
+	immForm obj.As // immediate form of this instruction
+	ternary bool
+}
+
+// instructions contains details of RISC-V instructions, including
+// their encoding type. Entries are masked with obj.AMask to keep
+// indices small.
+var instructions = fn() [1007]InstructionData {
+	var a_ [1007]InstructionData
+	
+	//
+	// Unprivileged ISA
+	//
+
+	// 2.4: Integer Computational Instructions
+	a_[AADDI & obj.aMask] =  {enc: iIIEncoding, ternary: true};
+	a_[ASLTI & obj.aMask] =  {enc: iIIEncoding, ternary: true};
+	a_[ASLTIU & obj.aMask] = {enc: iIIEncoding, ternary: true};
+	a_[AANDI & obj.aMask] =  {enc: iIIEncoding, ternary: true};
+	a_[AORI & obj.aMask] =   {enc: iIIEncoding, ternary: true};
+	a_[AXORI & obj.aMask] =  {enc: iIIEncoding, ternary: true};
+	a_[ASLLI & obj.aMask] =  {enc: iIIEncoding, ternary: true};
+	a_[ASRLI & obj.aMask] =  {enc: iIIEncoding, ternary: true};
+	a_[ASRAI & obj.aMask] =  {enc: iIIEncoding, ternary: true};
+	a_[ALUI & obj.aMask] =   {enc: uEncoding};
+	a_[AAUIPC & obj.aMask] = {enc: uEncoding};
+	a_[AADD & obj.aMask] =   {enc: rIIIEncoding, immForm: AADDI, ternary: true};
+	a_[ASLT & obj.aMask] =   {enc: rIIIEncoding, immForm: ASLTI, ternary: true};
+	a_[ASLTU & obj.aMask] =  {enc: rIIIEncoding, immForm: ASLTIU, ternary: true};
+	a_[AAND & obj.aMask] =   {enc: rIIIEncoding, immForm: AANDI, ternary: true};
+	a_[AOR & obj.aMask] =    {enc: rIIIEncoding, immForm: AORI, ternary: true};
+	a_[AXOR & obj.aMask] =   {enc: rIIIEncoding, immForm: AXORI, ternary: true};
+	a_[ASLL & obj.aMask] =   {enc: rIIIEncoding, immForm: ASLLI, ternary: true};
+	a_[ASRL & obj.aMask] =   {enc: rIIIEncoding, immForm: ASRLI, ternary: true};
+	a_[ASUB & obj.aMask] =   {enc: rIIIEncoding, ternary: true};
+	a_[ASRA & obj.aMask] =   {enc: rIIIEncoding, immForm: ASRAI, ternary: true};
+
+	// 2.5: Control Transfer Instructions
+	a_[AJAL & obj.aMask] =  {enc: jEncoding};
+	a_[AJALR & obj.aMask] = {enc: iIIEncoding};
+	a_[ABEQ & obj.aMask] =  {enc: bEncoding};
+	a_[ABNE & obj.aMask] =  {enc: bEncoding};
+	a_[ABLT & obj.aMask] =  {enc: bEncoding};
+	a_[ABLTU & obj.aMask] = {enc: bEncoding};
+	a_[ABGE & obj.aMask] =  {enc: bEncoding};
+	a_[ABGEU & obj.aMask] = {enc: bEncoding};
+
+	// 2.6: Load and Store Instructions
+	a_[ALW & obj.aMask] =  {enc: iIIEncoding};
+	a_[ALWU & obj.aMask] = {enc: iIIEncoding};
+	a_[ALH & obj.aMask] =  {enc: iIIEncoding};
+	a_[ALHU & obj.aMask] = {enc: iIIEncoding};
+	a_[ALB & obj.aMask] =  {enc: iIIEncoding};
+	a_[ALBU & obj.aMask] = {enc: iIIEncoding};
+	a_[ASW & obj.aMask] =  {enc: sIEncoding};
+	a_[ASH & obj.aMask] =  {enc: sIEncoding};
+	a_[ASB & obj.aMask] =  {enc: sIEncoding};
+
+	// 2.7: Memory Ordering
+	a_[AFENCE & obj.aMask] = {enc: iIIEncoding};
+
+	// 4.2: Integer Computational Instructions (RV64I)
+	a_[AADDIW & obj.aMask] = {enc: iIIEncoding, ternary: true};
+	a_[ASLLIW & obj.aMask] = {enc: iIIEncoding, ternary: true};
+	a_[ASRLIW & obj.aMask] = {enc: iIIEncoding, ternary: true};
+	a_[ASRAIW & obj.aMask] = {enc: iIIEncoding, ternary: true};
+	a_[AADDW & obj.aMask] =  {enc: rIIIEncoding, immForm: AADDIW, ternary: true};
+	a_[ASLLW & obj.aMask] =  {enc: rIIIEncoding, immForm: ASLLIW, ternary: true};
+	a_[ASRLW & obj.aMask] =  {enc: rIIIEncoding, immForm: ASRLIW, ternary: true};
+	a_[ASUBW & obj.aMask] =  {enc: rIIIEncoding, ternary: true};
+	a_[ASRAW & obj.aMask] =  {enc: rIIIEncoding, immForm: ASRAIW, ternary: true};
+
+	// 4.3: Load and Store Instructions (RV64I)
+	a_[ALD & obj.aMask] = {enc: iIIEncoding};
+	a_[ASD & obj.aMask] = {enc: sIEncoding};
+
+	// 6.1: CSR Instructions
+	a_[ACSRRC & obj.aMask] =  {enc: iIIEncoding, immForm: ACSRRCI};
+	a_[ACSRRCI & obj.aMask] = {enc: iIIEncoding};
+	a_[ACSRRS & obj.aMask] =  {enc: iIIEncoding, immForm: ACSRRSI};
+	a_[ACSRRSI & obj.aMask] = {enc: iIIEncoding};
+	a_[ACSRRW & obj.aMask] =  {enc: iIIEncoding, immForm: ACSRRWI};
+	a_[ACSRRWI & obj.aMask] = {enc: iIIEncoding};
+
+	// 11.1: Integer Conditional Operations (Zicond)
+	a_[ACZERONEZ & obj.aMask] = {enc: rIIIEncoding, ternary: true};
+	a_[ACZEROEQZ & obj.aMask] = {enc: rIIIEncoding, ternary: true};
+
+	// 12.1: Multiplication Operations
+	a_[AMUL & obj.aMask] =    {enc: rIIIEncoding, ternary: true};
+	a_[AMULH & obj.aMask] =   {enc: rIIIEncoding, ternary: true};
+	a_[AMULHU & obj.aMask] =  {enc: rIIIEncoding, ternary: true};
+	a_[AMULHSU & obj.aMask] = {enc: rIIIEncoding, ternary: true};
+	a_[AMULW & obj.aMask] =   {enc: rIIIEncoding, ternary: true};
+	a_[ADIV & obj.aMask] =    {enc: rIIIEncoding, ternary: true};
+	a_[ADIVU & obj.aMask] =   {enc: rIIIEncoding, ternary: true};
+	a_[AREM & obj.aMask] =    {enc: rIIIEncoding, ternary: true};
+	a_[AREMU & obj.aMask] =   {enc: rIIIEncoding, ternary: true};
+	a_[ADIVW & obj.aMask] =   {enc: rIIIEncoding, ternary: true};
+	a_[ADIVUW & obj.aMask] =  {enc: rIIIEncoding, ternary: true};
+	a_[AREMW & obj.aMask] =   {enc: rIIIEncoding, ternary: true};
+	a_[AREMUW & obj.aMask] =  {enc: rIIIEncoding, ternary: true};
+
+	// 13.2: Load-Reserved/Store-Conditional Instructions (Zalrsc)
+	a_[ALRW & obj.aMask] = {enc: rIIIEncoding};
+	a_[ALRD & obj.aMask] = {enc: rIIIEncoding};
+	a_[ASCW & obj.aMask] = {enc: rIIIEncoding};
+	a_[ASCD & obj.aMask] = {enc: rIIIEncoding};
+
+	// 13.4: Atomic Memory Operations (Zaamo)
+	a_[AAMOSWAPW & obj.aMask] = {enc: rIIIEncoding};
+	a_[AAMOSWAPD & obj.aMask] = {enc: rIIIEncoding};
+	a_[AAMOADDW & obj.aMask] =  {enc: rIIIEncoding};
+	a_[AAMOADDD & obj.aMask] =  {enc: rIIIEncoding};
+	a_[AAMOANDW & obj.aMask] =  {enc: rIIIEncoding};
+	a_[AAMOANDD & obj.aMask] =  {enc: rIIIEncoding};
+	a_[AAMOORW & obj.aMask] =   {enc: rIIIEncoding};
+	a_[AAMOORD & obj.aMask] =   {enc: rIIIEncoding};
+	a_[AAMOXORW & obj.aMask] =  {enc: rIIIEncoding};
+	a_[AAMOXORD & obj.aMask] =  {enc: rIIIEncoding};
+	a_[AAMOMAXW & obj.aMask] =  {enc: rIIIEncoding};
+	a_[AAMOMAXD & obj.aMask] =  {enc: rIIIEncoding};
+	a_[AAMOMAXUW & obj.aMask] = {enc: rIIIEncoding};
+	a_[AAMOMAXUD & obj.aMask] = {enc: rIIIEncoding};
+	a_[AAMOMINW & obj.aMask] =  {enc: rIIIEncoding};
+	a_[AAMOMIND & obj.aMask] =  {enc: rIIIEncoding};
+	a_[AAMOMINUW & obj.aMask] = {enc: rIIIEncoding};
+	a_[AAMOMINUD & obj.aMask] = {enc: rIIIEncoding};
+
+	// 21.5: Single-Precision Load and Store Instructions
+	a_[AFLW & obj.aMask] = {enc: iFEncoding};
+	a_[AFSW & obj.aMask] = {enc: sFEncoding};
+
+	// 21.6: Single-Precision Floating-Point Computational Instructions
+	a_[AFADDS & obj.aMask] =   {enc: rFFFEncoding};
+	a_[AFSUBS & obj.aMask] =   {enc: rFFFEncoding};
+	a_[AFMULS & obj.aMask] =   {enc: rFFFEncoding};
+	a_[AFDIVS & obj.aMask] =   {enc: rFFFEncoding};
+	a_[AFMINS & obj.aMask] =   {enc: rFFFEncoding};
+	a_[AFMAXS & obj.aMask] =   {enc: rFFFEncoding};
+	a_[AFSQRTS & obj.aMask] =  {enc: rFFFEncoding};
+	a_[AFMADDS & obj.aMask] =  {enc: rFFFFEncoding};
+	a_[AFMSUBS & obj.aMask] =  {enc: rFFFFEncoding};
+	a_[AFNMSUBS & obj.aMask] = {enc: rFFFFEncoding};
+	a_[AFNMADDS & obj.aMask] = {enc: rFFFFEncoding};
+
+	// 21.7: Single-Precision Floating-Point Conversion and Move Instructions
+	a_[AFCVTWS & obj.aMask] =  {enc: rFIEncoding};
+	a_[AFCVTLS & obj.aMask] =  {enc: rFIEncoding};
+	a_[AFCVTSW & obj.aMask] =  {enc: rIFEncoding};
+	a_[AFCVTSL & obj.aMask] =  {enc: rIFEncoding};
+	a_[AFCVTWUS & obj.aMask] = {enc: rFIEncoding};
+	a_[AFCVTLUS & obj.aMask] = {enc: rFIEncoding};
+	a_[AFCVTSWU & obj.aMask] = {enc: rIFEncoding};
+	a_[AFCVTSLU & obj.aMask] = {enc: rIFEncoding};
+	a_[AFSGNJS & obj.aMask] =  {enc: rFFFEncoding};
+	a_[AFSGNJNS & obj.aMask] = {enc: rFFFEncoding};
+	a_[AFSGNJXS & obj.aMask] = {enc: rFFFEncoding};
+	a_[AFMVXW & obj.aMask] =   {enc: rFIEncoding};
+	a_[AFMVWX & obj.aMask] =   {enc: rIFEncoding};
+
+	// 21.8: Single-Precision Floating-Point Compare Instructions
+	a_[AFEQS & obj.aMask] = {enc: rFFIEncoding};
+	a_[AFLTS & obj.aMask] = {enc: rFFIEncoding};
+	a_[AFLES & obj.aMask] = {enc: rFFIEncoding};
+
+	// 21.9: Single-Precision Floating-Point Classify Instruction
+	a_[AFCLASSS & obj.aMask] = {enc: rFIEncoding};
+
+	// 22.3: Double-Precision Load and Store Instructions
+	a_[AFLD & obj.aMask] = {enc: iFEncoding};
+	a_[AFSD & obj.aMask] = {enc: sFEncoding};
+
+	// 22.4: Double-Precision Floating-Point Computational Instructions
+	a_[AFADDD & obj.aMask] =   {enc: rFFFEncoding};
+	a_[AFSUBD & obj.aMask] =   {enc: rFFFEncoding};
+	a_[AFMULD & obj.aMask] =   {enc: rFFFEncoding};
+	a_[AFDIVD & obj.aMask] =   {enc: rFFFEncoding};
+	a_[AFMIND & obj.aMask] =   {enc: rFFFEncoding};
+	a_[AFMAXD & obj.aMask] =   {enc: rFFFEncoding};
+	a_[AFSQRTD & obj.aMask] =  {enc: rFFFEncoding};
+	a_[AFMADDD & obj.aMask] =  {enc: rFFFFEncoding};
+	a_[AFMSUBD & obj.aMask] =  {enc: rFFFFEncoding};
+	a_[AFNMSUBD & obj.aMask] = {enc: rFFFFEncoding};
+	a_[AFNMADDD & obj.aMask] = {enc: rFFFFEncoding};
+
+	// 22.5: Double-Precision Floating-Point Conversion and Move Instructions
+	a_[AFCVTWD & obj.aMask] =  {enc: rFIEncoding};
+	a_[AFCVTLD & obj.aMask] =  {enc: rFIEncoding};
+	a_[AFCVTDW & obj.aMask] =  {enc: rIFEncoding};
+	a_[AFCVTDL & obj.aMask] =  {enc: rIFEncoding};
+	a_[AFCVTWUD & obj.aMask] = {enc: rFIEncoding};
+	a_[AFCVTLUD & obj.aMask] = {enc: rFIEncoding};
+	a_[AFCVTDWU & obj.aMask] = {enc: rIFEncoding};
+	a_[AFCVTDLU & obj.aMask] = {enc: rIFEncoding};
+	a_[AFCVTSD & obj.aMask] =  {enc: rFFEncoding};
+	a_[AFCVTDS & obj.aMask] =  {enc: rFFEncoding};
+	a_[AFSGNJD & obj.aMask] =  {enc: rFFFEncoding};
+	a_[AFSGNJND & obj.aMask] = {enc: rFFFEncoding};
+	a_[AFSGNJXD & obj.aMask] = {enc: rFFFEncoding};
+	a_[AFMVXD & obj.aMask] =   {enc: rFIEncoding};
+	a_[AFMVDX & obj.aMask] =   {enc: rIFEncoding};
+
+	// 22.6: Double-Precision Floating-Point Compare Instructions
+	a_[AFEQD & obj.aMask] = {enc: rFFIEncoding};
+	a_[AFLTD & obj.aMask] = {enc: rFFIEncoding};
+	a_[AFLED & obj.aMask] = {enc: rFFIEncoding};
+
+	// 22.7: Double-Precision Floating-Point Classify Instruction
+	a_[AFCLASSD & obj.aMask] = {enc: rFIEncoding};
+
+	//
+	// "C" Extension for Compressed Instructions, Version 2.0
+	//
+
+	// 28.3.1: Compressed Stack-Pointer-Based Loads and Stores
+	a_[ACLWSP & obj.aMask] =  {enc: ciEncoding};
+	a_[ACLDSP & obj.aMask] =  {enc: ciEncoding};
+	a_[ACFLDSP & obj.aMask] = {enc: ciEncoding};
+	a_[ACSWSP & obj.aMask] =  {enc: cssEncoding};
+	a_[ACSDSP & obj.aMask] =  {enc: cssEncoding};
+	a_[ACFSDSP & obj.aMask] = {enc: cssEncoding};
+
+	// 28.3.2: Compressed Register-Based Loads and Stores
+	a_[ACLW & obj.aMask] =  {enc: clEncoding};
+	a_[ACLD & obj.aMask] =  {enc: clEncoding};
+	a_[ACFLD & obj.aMask] = {enc: clEncoding};
+	a_[ACSW & obj.aMask] =  {enc: csEncoding};
+	a_[ACSD & obj.aMask] =  {enc: csEncoding};
+	a_[ACFSD & obj.aMask] = {enc: csEncoding};
+
+	// 28.4: Compressed Control Transfer Instructions
+	a_[ACJ & obj.aMask] =    {enc: cjEncoding};
+	a_[ACJR & obj.aMask] =   {enc: crEncoding};
+	a_[ACJALR & obj.aMask] = {enc: crEncoding};
+	a_[ACBEQZ & obj.aMask] = {enc: cbEncoding};
+	a_[ACBNEZ & obj.aMask] = {enc: cbEncoding};
+
+	// 28.5.1: Compressed Integer Constant-Generation Instructions
+	a_[ACLI & obj.aMask] =  {enc: ciEncoding};
+	a_[ACLUI & obj.aMask] = {enc: ciEncoding};
+
+	// 28.5.2: Compressed Integer Register-Immediate Operations
+	a_[ACADDI & obj.aMask] =     {enc: ciEncoding, ternary: true};
+	a_[ACADDIW & obj.aMask] =    {enc: ciEncoding, ternary: true};
+	a_[ACADDI16SP & obj.aMask] = {enc: ciEncoding, ternary: true};
+	a_[ACADDI4SPN & obj.aMask] = {enc: ciwEncoding, ternary: true};
+	a_[ACSLLI & obj.aMask] =     {enc: ciEncoding, ternary: true};
+	a_[ACSRLI & obj.aMask] =     {enc: cbEncoding, ternary: true};
+	a_[ACSRAI & obj.aMask] =     {enc: cbEncoding, ternary: true};
+	a_[ACANDI & obj.aMask] =     {enc: cbEncoding, ternary: true};
+
+	// 28.5.3: Compressed Integer Register-Register Operations
+	a_[ACMV & obj.aMask] =   {enc: crEncoding};
+	a_[ACADD & obj.aMask] =  {enc: crEncoding, immForm: ACADDI, ternary: true};
+	a_[ACAND & obj.aMask] =  {enc: caEncoding, immForm: ACANDI, ternary: true};
+	a_[ACOR & obj.aMask] =   {enc: caEncoding, ternary: true};
+	a_[ACXOR & obj.aMask] =  {enc: caEncoding, ternary: true};
+	a_[ACSUB & obj.aMask] =  {enc: caEncoding, ternary: true};
+	a_[ACADDW & obj.aMask] = {enc: caEncoding, immForm: ACADDIW, ternary: true};
+	a_[ACSUBW & obj.aMask] = {enc: caEncoding, ternary: true};
+
+	// 28.5.5: Compressed NOP Instruction
+	a_[ACNOP & obj.aMask] = {enc: ciEncoding};
+
+	// 28.5.6: Compressed Breakpoint Instruction
+	a_[ACEBREAK & obj.aMask] = {enc: crEncoding};
+
+	//
+	// "B" Extension for Bit Manipulation, Version 1.0.0
+	//
+
+	// 30.2: Address Generation Instructions (Zba)
+	a_[AADDUW & obj.aMask] =    {enc: rIIIEncoding, ternary: true};
+	a_[ASH1ADD & obj.aMask] =   {enc: rIIIEncoding, ternary: true};
+	a_[ASH1ADDUW & obj.aMask] = {enc: rIIIEncoding, ternary: true};
+	a_[ASH2ADD & obj.aMask] =   {enc: rIIIEncoding, ternary: true};
+	a_[ASH2ADDUW & obj.aMask] = {enc: rIIIEncoding, ternary: true};
+	a_[ASH3ADD & obj.aMask] =   {enc: rIIIEncoding, ternary: true};
+	a_[ASH3ADDUW & obj.aMask] = {enc: rIIIEncoding, ternary: true};
+	a_[ASLLIUW & obj.aMask] =   {enc: iIIEncoding, ternary: true};
+
+	// 30.3: Basic Bit Manipulation (Zbb)
+	a_[AANDN & obj.aMask] =  {enc: rIIIEncoding, ternary: true};
+	a_[ACLZ & obj.aMask] =   {enc: rIIEncoding};
+	a_[ACLZW & obj.aMask] =  {enc: rIIEncoding};
+	a_[ACPOP & obj.aMask] =  {enc: rIIEncoding};
+	a_[ACPOPW & obj.aMask] = {enc: rIIEncoding};
+	a_[ACTZ & obj.aMask] =   {enc: rIIEncoding};
+	a_[ACTZW & obj.aMask] =  {enc: rIIEncoding};
+	a_[AMAX & obj.aMask] =   {enc: rIIIEncoding, ternary: true};
+	a_[AMAXU & obj.aMask] =  {enc: rIIIEncoding, ternary: true};
+	a_[AMIN & obj.aMask] =   {enc: rIIIEncoding, ternary: true};
+	a_[AMINU & obj.aMask] =  {enc: rIIIEncoding, ternary: true};
+	a_[AORN & obj.aMask] =   {enc: rIIIEncoding, ternary: true};
+	a_[ASEXTB & obj.aMask] = {enc: rIIEncoding};
+	a_[ASEXTH & obj.aMask] = {enc: rIIEncoding};
+	a_[AXNOR & obj.aMask] =  {enc: rIIIEncoding, ternary: true};
+	a_[AZEXTH & obj.aMask] = {enc: rIIEncoding};
+	a_[AROL & obj.aMask] =   {enc: rIIIEncoding, ternary: true};
+	a_[AROLW & obj.aMask] =  {enc: rIIIEncoding, ternary: true};
+	a_[AROR & obj.aMask] =   {enc: rIIIEncoding, immForm: ARORI, ternary: true};
+	a_[ARORI & obj.aMask] =  {enc: iIIEncoding, ternary: true};
+	a_[ARORIW & obj.aMask] = {enc: iIIEncoding, ternary: true};
+	a_[ARORW & obj.aMask] =  {enc: rIIIEncoding, immForm: ARORIW, ternary: true};
+	a_[AORCB & obj.aMask] =  {enc: rIIEncoding};
+	a_[AREV8 & obj.aMask] =  {enc: rIIEncoding};
+
+	// 30.4: Carry-less Multiplication (Zbc)
+	a_[ACLMUL & obj.aMask] =  {enc: rIIIEncoding, ternary: true};
+	a_[ACLMULH & obj.aMask] = {enc: rIIIEncoding, ternary: true};
+	a_[ACLMULR & obj.aMask] = {enc: rIIIEncoding, ternary: true};
+
+	// 30.5: Single-bit Instructions (Zbs)
+	a_[ABCLR & obj.aMask] =  {enc: rIIIEncoding, immForm: ABCLRI, ternary: true};
+	a_[ABCLRI & obj.aMask] = {enc: iIIEncoding, ternary: true};
+	a_[ABEXT & obj.aMask] =  {enc: rIIIEncoding, immForm: ABEXTI, ternary: true};
+	a_[ABEXTI & obj.aMask] = {enc: iIIEncoding, ternary: true};
+	a_[ABINV & obj.aMask] =  {enc: rIIIEncoding, immForm: ABINVI, ternary: true};
+	a_[ABINVI & obj.aMask] = {enc: iIIEncoding, ternary: true};
+	a_[ABSET & obj.aMask] =  {enc: rIIIEncoding, immForm: ABSETI, ternary: true};
+	a_[ABSETI & obj.aMask] = {enc: iIIEncoding, ternary: true};
+
+	//
+	// "V" Standard Extension for Vector Operations, Version 1.0
+	//
+
+	// 31.6: Vector Configuration-Setting Instructions
+	a_[AVSETVLI & obj.aMask] =  {enc: vsetvliEncoding, immForm: AVSETIVLI};
+	a_[AVSETIVLI & obj.aMask] = {enc: vsetivliEncoding};
+	a_[AVSETVL & obj.aMask] =   {enc: vsetvlEncoding};
+
+	// 31.7.4: Vector Unit-Stride Instructions
+	a_[AVLE8V & obj.aMask] =  {enc: iVEncoding};
+	a_[AVLE16V & obj.aMask] = {enc: iVEncoding};
+	a_[AVLE32V & obj.aMask] = {enc: iVEncoding};
+	a_[AVLE64V & obj.aMask] = {enc: iVEncoding};
+	a_[AVSE8V & obj.aMask] =  {enc: sVEncoding};
+	a_[AVSE16V & obj.aMask] = {enc: sVEncoding};
+	a_[AVSE32V & obj.aMask] = {enc: sVEncoding};
+	a_[AVSE64V & obj.aMask] = {enc: sVEncoding};
+	a_[AVLMV & obj.aMask] =   {enc: iVEncoding};
+	a_[AVSMV & obj.aMask] =   {enc: sVEncoding};
+
+	// 31.7.5: Vector Constant-Stride Instructions
+	a_[AVLSE8V & obj.aMask] =  {enc: iIIVEncoding};
+	a_[AVLSE16V & obj.aMask] = {enc: iIIVEncoding};
+	a_[AVLSE32V & obj.aMask] = {enc: iIIVEncoding};
+	a_[AVLSE64V & obj.aMask] = {enc: iIIVEncoding};
+	a_[AVSSE8V & obj.aMask] =  {enc: sVIIEncoding};
+	a_[AVSSE16V & obj.aMask] = {enc: sVIIEncoding};
+	a_[AVSSE32V & obj.aMask] = {enc: sVIIEncoding};
+	a_[AVSSE64V & obj.aMask] = {enc: sVIIEncoding};
+
+	// 31.7.6: Vector Indexed Instructions
+	a_[AVLUXEI8V & obj.aMask] =  {enc: iVIVEncoding};
+	a_[AVLUXEI16V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLUXEI32V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLUXEI64V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLOXEI8V & obj.aMask] =  {enc: iVIVEncoding};
+	a_[AVLOXEI16V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLOXEI32V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLOXEI64V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVSUXEI8V & obj.aMask] =  {enc: sVIVEncoding};
+	a_[AVSUXEI16V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSUXEI32V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSUXEI64V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSOXEI8V & obj.aMask] =  {enc: sVIVEncoding};
+	a_[AVSOXEI16V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSOXEI32V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSOXEI64V & obj.aMask] = {enc: sVIVEncoding};
+
+	// 31.7.7: Vector Unit-Stride Fault-Only-First Loads
+	a_[AVLE8FFV & obj.aMask] =  {enc: iVEncoding};
+	a_[AVLE16FFV & obj.aMask] = {enc: iVEncoding};
+	a_[AVLE32FFV & obj.aMask] = {enc: iVEncoding};
+	a_[AVLE64FFV & obj.aMask] = {enc: iVEncoding};
+
+	// 31.7.8.1: Vector Unit-Stride Segment Loads and Stores
+	a_[AVLSEG2E8V & obj.aMask] =    {enc: iVEncoding};
+	a_[AVLSEG3E8V & obj.aMask] =    {enc: iVEncoding};
+	a_[AVLSEG4E8V & obj.aMask] =    {enc: iVEncoding};
+	a_[AVLSEG5E8V & obj.aMask] =    {enc: iVEncoding};
+	a_[AVLSEG6E8V & obj.aMask] =    {enc: iVEncoding};
+	a_[AVLSEG7E8V & obj.aMask] =    {enc: iVEncoding};
+	a_[AVLSEG8E8V & obj.aMask] =    {enc: iVEncoding};
+	a_[AVLSEG2E16V & obj.aMask] =   {enc: iVEncoding};
+	a_[AVLSEG3E16V & obj.aMask] =   {enc: iVEncoding};
+	a_[AVLSEG4E16V & obj.aMask] =   {enc: iVEncoding};
+	a_[AVLSEG5E16V & obj.aMask] =   {enc: iVEncoding};
+	a_[AVLSEG6E16V & obj.aMask] =   {enc: iVEncoding};
+	a_[AVLSEG7E16V & obj.aMask] =   {enc: iVEncoding};
+	a_[AVLSEG8E16V & obj.aMask] =   {enc: iVEncoding};
+	a_[AVLSEG2E32V & obj.aMask] =   {enc: iVEncoding};
+	a_[AVLSEG3E32V & obj.aMask] =   {enc: iVEncoding};
+	a_[AVLSEG4E32V & obj.aMask] =   {enc: iVEncoding};
+	a_[AVLSEG5E32V & obj.aMask] =   {enc: iVEncoding};
+	a_[AVLSEG6E32V & obj.aMask] =   {enc: iVEncoding};
+	a_[AVLSEG7E32V & obj.aMask] =   {enc: iVEncoding};
+	a_[AVLSEG8E32V & obj.aMask] =   {enc: iVEncoding};
+	a_[AVLSEG2E64V & obj.aMask] =   {enc: iVEncoding};
+	a_[AVLSEG3E64V & obj.aMask] =   {enc: iVEncoding};
+	a_[AVLSEG4E64V & obj.aMask] =   {enc: iVEncoding};
+	a_[AVLSEG5E64V & obj.aMask] =   {enc: iVEncoding};
+	a_[AVLSEG6E64V & obj.aMask] =   {enc: iVEncoding};
+	a_[AVLSEG7E64V & obj.aMask] =   {enc: iVEncoding};
+	a_[AVLSEG8E64V & obj.aMask] =   {enc: iVEncoding};
+	a_[AVSSEG2E8V & obj.aMask] =    {enc: sVEncoding};
+	a_[AVSSEG3E8V & obj.aMask] =    {enc: sVEncoding};
+	a_[AVSSEG4E8V & obj.aMask] =    {enc: sVEncoding};
+	a_[AVSSEG5E8V & obj.aMask] =    {enc: sVEncoding};
+	a_[AVSSEG6E8V & obj.aMask] =    {enc: sVEncoding};
+	a_[AVSSEG7E8V & obj.aMask] =    {enc: sVEncoding};
+	a_[AVSSEG8E8V & obj.aMask] =    {enc: sVEncoding};
+	a_[AVSSEG2E16V & obj.aMask] =   {enc: sVEncoding};
+	a_[AVSSEG3E16V & obj.aMask] =   {enc: sVEncoding};
+	a_[AVSSEG4E16V & obj.aMask] =   {enc: sVEncoding};
+	a_[AVSSEG5E16V & obj.aMask] =   {enc: sVEncoding};
+	a_[AVSSEG6E16V & obj.aMask] =   {enc: sVEncoding};
+	a_[AVSSEG7E16V & obj.aMask] =   {enc: sVEncoding};
+	a_[AVSSEG8E16V & obj.aMask] =   {enc: sVEncoding};
+	a_[AVSSEG2E32V & obj.aMask] =   {enc: sVEncoding};
+	a_[AVSSEG3E32V & obj.aMask] =   {enc: sVEncoding};
+	a_[AVSSEG4E32V & obj.aMask] =   {enc: sVEncoding};
+	a_[AVSSEG5E32V & obj.aMask] =   {enc: sVEncoding};
+	a_[AVSSEG6E32V & obj.aMask] =   {enc: sVEncoding};
+	a_[AVSSEG7E32V & obj.aMask] =   {enc: sVEncoding};
+	a_[AVSSEG8E32V & obj.aMask] =   {enc: sVEncoding};
+	a_[AVSSEG2E64V & obj.aMask] =   {enc: sVEncoding};
+	a_[AVSSEG3E64V & obj.aMask] =   {enc: sVEncoding};
+	a_[AVSSEG4E64V & obj.aMask] =   {enc: sVEncoding};
+	a_[AVSSEG5E64V & obj.aMask] =   {enc: sVEncoding};
+	a_[AVSSEG6E64V & obj.aMask] =   {enc: sVEncoding};
+	a_[AVSSEG7E64V & obj.aMask] =   {enc: sVEncoding};
+	a_[AVSSEG8E64V & obj.aMask] =   {enc: sVEncoding};
+	a_[AVLSEG2E8FFV & obj.aMask] =  {enc: iVEncoding};
+	a_[AVLSEG3E8FFV & obj.aMask] =  {enc: iVEncoding};
+	a_[AVLSEG4E8FFV & obj.aMask] =  {enc: iVEncoding};
+	a_[AVLSEG5E8FFV & obj.aMask] =  {enc: iVEncoding};
+	a_[AVLSEG6E8FFV & obj.aMask] =  {enc: iVEncoding};
+	a_[AVLSEG7E8FFV & obj.aMask] =  {enc: iVEncoding};
+	a_[AVLSEG8E8FFV & obj.aMask] =  {enc: iVEncoding};
+	a_[AVLSEG2E16FFV & obj.aMask] = {enc: iVEncoding};
+	a_[AVLSEG3E16FFV & obj.aMask] = {enc: iVEncoding};
+	a_[AVLSEG4E16FFV & obj.aMask] = {enc: iVEncoding};
+	a_[AVLSEG5E16FFV & obj.aMask] = {enc: iVEncoding};
+	a_[AVLSEG6E16FFV & obj.aMask] = {enc: iVEncoding};
+	a_[AVLSEG7E16FFV & obj.aMask] = {enc: iVEncoding};
+	a_[AVLSEG8E16FFV & obj.aMask] = {enc: iVEncoding};
+	a_[AVLSEG2E32FFV & obj.aMask] = {enc: iVEncoding};
+	a_[AVLSEG3E32FFV & obj.aMask] = {enc: iVEncoding};
+	a_[AVLSEG4E32FFV & obj.aMask] = {enc: iVEncoding};
+	a_[AVLSEG5E32FFV & obj.aMask] = {enc: iVEncoding};
+	a_[AVLSEG6E32FFV & obj.aMask] = {enc: iVEncoding};
+	a_[AVLSEG7E32FFV & obj.aMask] = {enc: iVEncoding};
+	a_[AVLSEG8E32FFV & obj.aMask] = {enc: iVEncoding};
+	a_[AVLSEG2E64FFV & obj.aMask] = {enc: iVEncoding};
+	a_[AVLSEG3E64FFV & obj.aMask] = {enc: iVEncoding};
+	a_[AVLSEG4E64FFV & obj.aMask] = {enc: iVEncoding};
+	a_[AVLSEG5E64FFV & obj.aMask] = {enc: iVEncoding};
+	a_[AVLSEG6E64FFV & obj.aMask] = {enc: iVEncoding};
+	a_[AVLSEG7E64FFV & obj.aMask] = {enc: iVEncoding};
+	a_[AVLSEG8E64FFV & obj.aMask] = {enc: iVEncoding};
+
+	// 31.7.8.2: Vector Constant-Stride Segment Loads and Stores
+	a_[AVLSSEG2E8V & obj.aMask] =  {enc: iIIVEncoding};
+	a_[AVLSSEG3E8V & obj.aMask] =  {enc: iIIVEncoding};
+	a_[AVLSSEG4E8V & obj.aMask] =  {enc: iIIVEncoding};
+	a_[AVLSSEG5E8V & obj.aMask] =  {enc: iIIVEncoding};
+	a_[AVLSSEG6E8V & obj.aMask] =  {enc: iIIVEncoding};
+	a_[AVLSSEG7E8V & obj.aMask] =  {enc: iIIVEncoding};
+	a_[AVLSSEG8E8V & obj.aMask] =  {enc: iIIVEncoding};
+	a_[AVLSSEG2E16V & obj.aMask] = {enc: iIIVEncoding};
+	a_[AVLSSEG3E16V & obj.aMask] = {enc: iIIVEncoding};
+	a_[AVLSSEG4E16V & obj.aMask] = {enc: iIIVEncoding};
+	a_[AVLSSEG5E16V & obj.aMask] = {enc: iIIVEncoding};
+	a_[AVLSSEG6E16V & obj.aMask] = {enc: iIIVEncoding};
+	a_[AVLSSEG7E16V & obj.aMask] = {enc: iIIVEncoding};
+	a_[AVLSSEG8E16V & obj.aMask] = {enc: iIIVEncoding};
+	a_[AVLSSEG2E32V & obj.aMask] = {enc: iIIVEncoding};
+	a_[AVLSSEG3E32V & obj.aMask] = {enc: iIIVEncoding};
+	a_[AVLSSEG4E32V & obj.aMask] = {enc: iIIVEncoding};
+	a_[AVLSSEG5E32V & obj.aMask] = {enc: iIIVEncoding};
+	a_[AVLSSEG6E32V & obj.aMask] = {enc: iIIVEncoding};
+	a_[AVLSSEG7E32V & obj.aMask] = {enc: iIIVEncoding};
+	a_[AVLSSEG8E32V & obj.aMask] = {enc: iIIVEncoding};
+	a_[AVLSSEG2E64V & obj.aMask] = {enc: iIIVEncoding};
+	a_[AVLSSEG3E64V & obj.aMask] = {enc: iIIVEncoding};
+	a_[AVLSSEG4E64V & obj.aMask] = {enc: iIIVEncoding};
+	a_[AVLSSEG5E64V & obj.aMask] = {enc: iIIVEncoding};
+	a_[AVLSSEG6E64V & obj.aMask] = {enc: iIIVEncoding};
+	a_[AVLSSEG7E64V & obj.aMask] = {enc: iIIVEncoding};
+	a_[AVLSSEG8E64V & obj.aMask] = {enc: iIIVEncoding};
+	a_[AVSSSEG2E8V & obj.aMask] =  {enc: sVIIEncoding};
+	a_[AVSSSEG3E8V & obj.aMask] =  {enc: sVIIEncoding};
+	a_[AVSSSEG4E8V & obj.aMask] =  {enc: sVIIEncoding};
+	a_[AVSSSEG5E8V & obj.aMask] =  {enc: sVIIEncoding};
+	a_[AVSSSEG6E8V & obj.aMask] =  {enc: sVIIEncoding};
+	a_[AVSSSEG7E8V & obj.aMask] =  {enc: sVIIEncoding};
+	a_[AVSSSEG8E8V & obj.aMask] =  {enc: sVIIEncoding};
+	a_[AVSSSEG2E16V & obj.aMask] = {enc: sVIIEncoding};
+	a_[AVSSSEG3E16V & obj.aMask] = {enc: sVIIEncoding};
+	a_[AVSSSEG4E16V & obj.aMask] = {enc: sVIIEncoding};
+	a_[AVSSSEG5E16V & obj.aMask] = {enc: sVIIEncoding};
+	a_[AVSSSEG6E16V & obj.aMask] = {enc: sVIIEncoding};
+	a_[AVSSSEG7E16V & obj.aMask] = {enc: sVIIEncoding};
+	a_[AVSSSEG8E16V & obj.aMask] = {enc: sVIIEncoding};
+	a_[AVSSSEG2E32V & obj.aMask] = {enc: sVIIEncoding};
+	a_[AVSSSEG3E32V & obj.aMask] = {enc: sVIIEncoding};
+	a_[AVSSSEG4E32V & obj.aMask] = {enc: sVIIEncoding};
+	a_[AVSSSEG5E32V & obj.aMask] = {enc: sVIIEncoding};
+	a_[AVSSSEG6E32V & obj.aMask] = {enc: sVIIEncoding};
+	a_[AVSSSEG7E32V & obj.aMask] = {enc: sVIIEncoding};
+	a_[AVSSSEG8E32V & obj.aMask] = {enc: sVIIEncoding};
+	a_[AVSSSEG2E64V & obj.aMask] = {enc: sVIIEncoding};
+	a_[AVSSSEG3E64V & obj.aMask] = {enc: sVIIEncoding};
+	a_[AVSSSEG4E64V & obj.aMask] = {enc: sVIIEncoding};
+	a_[AVSSSEG5E64V & obj.aMask] = {enc: sVIIEncoding};
+	a_[AVSSSEG6E64V & obj.aMask] = {enc: sVIIEncoding};
+	a_[AVSSSEG7E64V & obj.aMask] = {enc: sVIIEncoding};
+	a_[AVSSSEG8E64V & obj.aMask] = {enc: sVIIEncoding};
+
+	// 31.7.8.3: Vector Indexed Segment Loads and Stores
+	a_[AVLOXSEG2EI8V & obj.aMask] =  {enc: iVIVEncoding};
+	a_[AVLOXSEG3EI8V & obj.aMask] =  {enc: iVIVEncoding};
+	a_[AVLOXSEG4EI8V & obj.aMask] =  {enc: iVIVEncoding};
+	a_[AVLOXSEG5EI8V & obj.aMask] =  {enc: iVIVEncoding};
+	a_[AVLOXSEG6EI8V & obj.aMask] =  {enc: iVIVEncoding};
+	a_[AVLOXSEG7EI8V & obj.aMask] =  {enc: iVIVEncoding};
+	a_[AVLOXSEG8EI8V & obj.aMask] =  {enc: iVIVEncoding};
+	a_[AVLOXSEG2EI16V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLOXSEG3EI16V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLOXSEG4EI16V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLOXSEG5EI16V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLOXSEG6EI16V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLOXSEG7EI16V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLOXSEG8EI16V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLOXSEG2EI32V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLOXSEG3EI32V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLOXSEG4EI32V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLOXSEG5EI32V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLOXSEG6EI32V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLOXSEG7EI32V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLOXSEG8EI32V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLOXSEG2EI64V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLOXSEG3EI64V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLOXSEG4EI64V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLOXSEG5EI64V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLOXSEG6EI64V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLOXSEG7EI64V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLOXSEG8EI64V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVSOXSEG2EI8V & obj.aMask] =  {enc: sVIVEncoding};
+	a_[AVSOXSEG3EI8V & obj.aMask] =  {enc: sVIVEncoding};
+	a_[AVSOXSEG4EI8V & obj.aMask] =  {enc: sVIVEncoding};
+	a_[AVSOXSEG5EI8V & obj.aMask] =  {enc: sVIVEncoding};
+	a_[AVSOXSEG6EI8V & obj.aMask] =  {enc: sVIVEncoding};
+	a_[AVSOXSEG7EI8V & obj.aMask] =  {enc: sVIVEncoding};
+	a_[AVSOXSEG8EI8V & obj.aMask] =  {enc: sVIVEncoding};
+	a_[AVSOXSEG2EI16V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSOXSEG3EI16V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSOXSEG4EI16V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSOXSEG5EI16V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSOXSEG6EI16V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSOXSEG7EI16V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSOXSEG8EI16V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSOXSEG2EI32V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSOXSEG3EI32V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSOXSEG4EI32V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSOXSEG5EI32V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSOXSEG6EI32V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSOXSEG7EI32V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSOXSEG8EI32V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSOXSEG2EI64V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSOXSEG3EI64V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSOXSEG4EI64V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSOXSEG5EI64V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSOXSEG6EI64V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSOXSEG7EI64V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSOXSEG8EI64V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVLUXSEG2EI8V & obj.aMask] =  {enc: iVIVEncoding};
+	a_[AVLUXSEG3EI8V & obj.aMask] =  {enc: iVIVEncoding};
+	a_[AVLUXSEG4EI8V & obj.aMask] =  {enc: iVIVEncoding};
+	a_[AVLUXSEG5EI8V & obj.aMask] =  {enc: iVIVEncoding};
+	a_[AVLUXSEG6EI8V & obj.aMask] =  {enc: iVIVEncoding};
+	a_[AVLUXSEG7EI8V & obj.aMask] =  {enc: iVIVEncoding};
+	a_[AVLUXSEG8EI8V & obj.aMask] =  {enc: iVIVEncoding};
+	a_[AVLUXSEG2EI16V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLUXSEG3EI16V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLUXSEG4EI16V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLUXSEG5EI16V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLUXSEG6EI16V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLUXSEG7EI16V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLUXSEG8EI16V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLUXSEG2EI32V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLUXSEG3EI32V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLUXSEG4EI32V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLUXSEG5EI32V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLUXSEG6EI32V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLUXSEG7EI32V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLUXSEG8EI32V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLUXSEG2EI64V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLUXSEG3EI64V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLUXSEG4EI64V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLUXSEG5EI64V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLUXSEG6EI64V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLUXSEG7EI64V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVLUXSEG8EI64V & obj.aMask] = {enc: iVIVEncoding};
+	a_[AVSUXSEG2EI8V & obj.aMask] =  {enc: sVIVEncoding};
+	a_[AVSUXSEG3EI8V & obj.aMask] =  {enc: sVIVEncoding};
+	a_[AVSUXSEG4EI8V & obj.aMask] =  {enc: sVIVEncoding};
+	a_[AVSUXSEG5EI8V & obj.aMask] =  {enc: sVIVEncoding};
+	a_[AVSUXSEG6EI8V & obj.aMask] =  {enc: sVIVEncoding};
+	a_[AVSUXSEG7EI8V & obj.aMask] =  {enc: sVIVEncoding};
+	a_[AVSUXSEG8EI8V & obj.aMask] =  {enc: sVIVEncoding};
+	a_[AVSUXSEG2EI16V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSUXSEG3EI16V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSUXSEG4EI16V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSUXSEG5EI16V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSUXSEG6EI16V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSUXSEG7EI16V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSUXSEG8EI16V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSUXSEG2EI32V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSUXSEG3EI32V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSUXSEG4EI32V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSUXSEG5EI32V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSUXSEG6EI32V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSUXSEG7EI32V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSUXSEG8EI32V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSUXSEG2EI64V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSUXSEG3EI64V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSUXSEG4EI64V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSUXSEG5EI64V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSUXSEG6EI64V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSUXSEG7EI64V & obj.aMask] = {enc: sVIVEncoding};
+	a_[AVSUXSEG8EI64V & obj.aMask] = {enc: sVIVEncoding};
+
+	// 31.7.9: Vector Load/Store Whole Register Instructions
+	a_[AVL1RE8V & obj.aMask] =  {enc: iVEncoding};
+	a_[AVL1RE16V & obj.aMask] = {enc: iVEncoding};
+	a_[AVL1RE32V & obj.aMask] = {enc: iVEncoding};
+	a_[AVL1RE64V & obj.aMask] = {enc: iVEncoding};
+	a_[AVL2RE8V & obj.aMask] =  {enc: iVEncoding};
+	a_[AVL2RE16V & obj.aMask] = {enc: iVEncoding};
+	a_[AVL2RE32V & obj.aMask] = {enc: iVEncoding};
+	a_[AVL2RE64V & obj.aMask] = {enc: iVEncoding};
+	a_[AVL4RE8V & obj.aMask] =  {enc: iVEncoding};
+	a_[AVL4RE16V & obj.aMask] = {enc: iVEncoding};
+	a_[AVL4RE32V & obj.aMask] = {enc: iVEncoding};
+	a_[AVL4RE64V & obj.aMask] = {enc: iVEncoding};
+	a_[AVL8RE8V & obj.aMask] =  {enc: iVEncoding};
+	a_[AVL8RE16V & obj.aMask] = {enc: iVEncoding};
+	a_[AVL8RE32V & obj.aMask] = {enc: iVEncoding};
+	a_[AVL8RE64V & obj.aMask] = {enc: iVEncoding};
+	a_[AVS1RV & obj.aMask] =    {enc: sVEncoding};
+	a_[AVS2RV & obj.aMask] =    {enc: sVEncoding};
+	a_[AVS4RV & obj.aMask] =    {enc: sVEncoding};
+	a_[AVS8RV & obj.aMask] =    {enc: sVEncoding};
+
+	// 31.11.1: Vector Single-Width Integer Add and Subtract
+	a_[AVADDVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVADDVX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVADDVI & obj.aMask] =  {enc: rVViEncoding};
+	a_[AVSUBVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVSUBVX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVRSUBVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVRSUBVI & obj.aMask] = {enc: rVViEncoding};
+
+	// 31.11.2: Vector Widening Integer Add/Subtract
+	a_[AVWADDUVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVWADDUVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVWSUBUVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVWSUBUVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVWADDVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVWADDVX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVWSUBVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVWSUBVX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVWADDUWV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVWADDUWX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVWSUBUWV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVWSUBUWX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVWADDWV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVWADDWX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVWSUBWV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVWSUBWX & obj.aMask] =  {enc: rVIVEncoding};
+
+	// 31.11.3: Vector Integer Extension
+	a_[AVZEXTVF2 & obj.aMask] = {enc: rVVEncoding};
+	a_[AVSEXTVF2 & obj.aMask] = {enc: rVVEncoding};
+	a_[AVZEXTVF4 & obj.aMask] = {enc: rVVEncoding};
+	a_[AVSEXTVF4 & obj.aMask] = {enc: rVVEncoding};
+	a_[AVZEXTVF8 & obj.aMask] = {enc: rVVEncoding};
+	a_[AVSEXTVF8 & obj.aMask] = {enc: rVVEncoding};
+
+	// 31.11.4: Vector Integer Add-with-Carry / Subtract-with-Borrow Instructions
+	a_[AVADCVVM & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVADCVXM & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVADCVIM & obj.aMask] =  {enc: rVViEncoding};
+	a_[AVMADCVVM & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVMADCVXM & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVMADCVIM & obj.aMask] = {enc: rVViEncoding};
+	a_[AVMADCVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVMADCVX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVMADCVI & obj.aMask] =  {enc: rVViEncoding};
+	a_[AVSBCVVM & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVSBCVXM & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVMSBCVVM & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVMSBCVXM & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVMSBCVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVMSBCVX & obj.aMask] =  {enc: rVIVEncoding};
+
+	// 31.11.5: Vector Bitwise Logical Instructions
+	a_[AVANDVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVANDVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVANDVI & obj.aMask] = {enc: rVViEncoding};
+	a_[AVORVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVORVX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVORVI & obj.aMask] =  {enc: rVViEncoding};
+	a_[AVXORVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVXORVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVXORVI & obj.aMask] = {enc: rVViEncoding};
+
+	// 31.11.6: Vector Single-Width Shift Instructions
+	a_[AVSLLVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVSLLVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVSLLVI & obj.aMask] = {enc: rVVuEncoding};
+	a_[AVSRLVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVSRLVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVSRLVI & obj.aMask] = {enc: rVVuEncoding};
+	a_[AVSRAVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVSRAVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVSRAVI & obj.aMask] = {enc: rVVuEncoding};
+
+	// 31.11.7: Vector Narrowing Integer Right Shift Instructions
+	a_[AVNSRLWV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVNSRLWX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVNSRLWI & obj.aMask] = {enc: rVVuEncoding};
+	a_[AVNSRAWV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVNSRAWX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVNSRAWI & obj.aMask] = {enc: rVVuEncoding};
+
+	// 31.11.8: Vector Integer Compare Instructions
+	a_[AVMSEQVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVMSEQVX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVMSEQVI & obj.aMask] =  {enc: rVViEncoding};
+	a_[AVMSNEVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVMSNEVX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVMSNEVI & obj.aMask] =  {enc: rVViEncoding};
+	a_[AVMSLTUVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVMSLTUVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVMSLTVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVMSLTVX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVMSLEUVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVMSLEUVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVMSLEUVI & obj.aMask] = {enc: rVViEncoding};
+	a_[AVMSLEVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVMSLEVX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVMSLEVI & obj.aMask] =  {enc: rVViEncoding};
+	a_[AVMSGTUVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVMSGTUVI & obj.aMask] = {enc: rVViEncoding};
+	a_[AVMSGTVX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVMSGTVI & obj.aMask] =  {enc: rVViEncoding};
+
+	// 31.11.9: Vector Integer Min/Max Instructions
+	a_[AVMINUVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVMINUVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVMINVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVMINVX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVMAXUVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVMAXUVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVMAXVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVMAXVX & obj.aMask] =  {enc: rVIVEncoding};
+
+	// 31.11.10: Vector Single-Width Integer Multiply Instructions
+	a_[AVMULVV & obj.aMask] =    {enc: rVVVEncoding};
+	a_[AVMULVX & obj.aMask] =    {enc: rVIVEncoding};
+	a_[AVMULHVV & obj.aMask] =   {enc: rVVVEncoding};
+	a_[AVMULHVX & obj.aMask] =   {enc: rVIVEncoding};
+	a_[AVMULHUVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVMULHUVX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVMULHSUVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVMULHSUVX & obj.aMask] = {enc: rVIVEncoding};
+
+	// 31.11.11: Vector Integer Divide Instructions
+	a_[AVDIVUVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVDIVUVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVDIVVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVDIVVX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVREMUVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVREMUVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVREMVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVREMVX & obj.aMask] =  {enc: rVIVEncoding};
+
+	// 31.11.12: Vector Widening Integer Multiply Instructions
+	a_[AVWMULVV & obj.aMask] =   {enc: rVVVEncoding};
+	a_[AVWMULVX & obj.aMask] =   {enc: rVIVEncoding};
+	a_[AVWMULUVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVWMULUVX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVWMULSUVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVWMULSUVX & obj.aMask] = {enc: rVIVEncoding};
+
+	// 31.11.13: Vector Single-Width Integer Multiply-Add Instructions
+	a_[AVMACCVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVMACCVX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVNMSACVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVNMSACVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVMADDVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVMADDVX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVNMSUBVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVNMSUBVX & obj.aMask] = {enc: rVIVEncoding};
+
+	// 31.11.14: Vector Widening Integer Multiply-Add Instructions
+	a_[AVWMACCUVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVWMACCUVX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVWMACCVV & obj.aMask] =   {enc: rVVVEncoding};
+	a_[AVWMACCVX & obj.aMask] =   {enc: rVIVEncoding};
+	a_[AVWMACCSUVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVWMACCSUVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVWMACCUSVX & obj.aMask] = {enc: rVIVEncoding};
+
+	// 31.11.15: Vector Integer Merge Instructions
+	a_[AVMERGEVVM & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVMERGEVXM & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVMERGEVIM & obj.aMask] = {enc: rVViEncoding};
+
+	// 31.11.16: Vector Integer Move Instructions
+	a_[AVMVVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVMVVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVMVVI & obj.aMask] = {enc: rVViEncoding};
+
+	// 31.12.1: Vector Single-Width Saturating Add and Subtract
+	a_[AVSADDUVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVSADDUVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVSADDUVI & obj.aMask] = {enc: rVViEncoding};
+	a_[AVSADDVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVSADDVX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVSADDVI & obj.aMask] =  {enc: rVViEncoding};
+	a_[AVSSUBUVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVSSUBUVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVSSUBVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVSSUBVX & obj.aMask] =  {enc: rVIVEncoding};
+
+	// 31.12.2: Vector Single-Width Averaging Add and Subtract
+	a_[AVAADDUVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVAADDUVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVAADDVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVAADDVX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVASUBUVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVASUBUVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVASUBVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVASUBVX & obj.aMask] =  {enc: rVIVEncoding};
+
+	// 31.12.3: Vector Single-Width Fractional Multiply with Rounding and Saturation
+	a_[AVSMULVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVSMULVX & obj.aMask] = {enc: rVIVEncoding};
+
+	// 31.12.4: Vector Single-Width Scaling Shift Instructions
+	a_[AVSSRLVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVSSRLVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVSSRLVI & obj.aMask] = {enc: rVVuEncoding};
+	a_[AVSSRAVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVSSRAVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVSSRAVI & obj.aMask] = {enc: rVVuEncoding};
+
+	// 31.12.5: Vector Narrowing Fixed-Point Clip Instructions
+	a_[AVNCLIPUWV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVNCLIPUWX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVNCLIPUWI & obj.aMask] = {enc: rVVuEncoding};
+	a_[AVNCLIPWV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVNCLIPWX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVNCLIPWI & obj.aMask] =  {enc: rVVuEncoding};
+
+	// 31.13.2: Vector Single-Width Floating-Point Add/Subtract Instructions
+	a_[AVFADDVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVFADDVF & obj.aMask] =  {enc: rVFVEncoding};
+	a_[AVFSUBVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVFSUBVF & obj.aMask] =  {enc: rVFVEncoding};
+	a_[AVFRSUBVF & obj.aMask] = {enc: rVFVEncoding};
+
+	// 31.13.3: Vector Widening Floating-Point Add/Subtract Instructions
+	a_[AVFWADDVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVFWADDVF & obj.aMask] = {enc: rVFVEncoding};
+	a_[AVFWSUBVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVFWSUBVF & obj.aMask] = {enc: rVFVEncoding};
+	a_[AVFWADDWV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVFWADDWF & obj.aMask] = {enc: rVFVEncoding};
+	a_[AVFWSUBWV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVFWSUBWF & obj.aMask] = {enc: rVFVEncoding};
+
+	// 31.13.4: Vector Single-Width Floating-Point Multiply/Divide Instructions
+	a_[AVFMULVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVFMULVF & obj.aMask] =  {enc: rVFVEncoding};
+	a_[AVFDIVVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVFDIVVF & obj.aMask] =  {enc: rVFVEncoding};
+	a_[AVFRDIVVF & obj.aMask] = {enc: rVFVEncoding};
+
+	// 31.13.5: Vector Widening Floating-Point Multiply
+	a_[AVFWMULVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVFWMULVF & obj.aMask] = {enc: rVFVEncoding};
+
+	// 31.13.6: Vector Single-Width Floating-Point Fused Multiply-Add Instructions
+	a_[AVFMACCVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVFMACCVF & obj.aMask] =  {enc: rVFVEncoding};
+	a_[AVFNMACCVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVFNMACCVF & obj.aMask] = {enc: rVFVEncoding};
+	a_[AVFMSACVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVFMSACVF & obj.aMask] =  {enc: rVFVEncoding};
+	a_[AVFNMSACVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVFNMSACVF & obj.aMask] = {enc: rVFVEncoding};
+	a_[AVFMADDVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVFMADDVF & obj.aMask] =  {enc: rVFVEncoding};
+	a_[AVFNMADDVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVFNMADDVF & obj.aMask] = {enc: rVFVEncoding};
+	a_[AVFMSUBVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVFMSUBVF & obj.aMask] =  {enc: rVFVEncoding};
+	a_[AVFNMSUBVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVFNMSUBVF & obj.aMask] = {enc: rVFVEncoding};
+
+	// 31.13.7: Vector Widening Floating-Point Fused Multiply-Add Instructions
+	a_[AVFWMACCVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVFWMACCVF & obj.aMask] =  {enc: rVFVEncoding};
+	a_[AVFWNMACCVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVFWNMACCVF & obj.aMask] = {enc: rVFVEncoding};
+	a_[AVFWMSACVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVFWMSACVF & obj.aMask] =  {enc: rVFVEncoding};
+	a_[AVFWNMSACVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVFWNMSACVF & obj.aMask] = {enc: rVFVEncoding};
+
+	// 31.13.8: Vector Floating-Point Square-Root Instruction
+	a_[AVFSQRTV & obj.aMask] = {enc: rVVEncoding};
+
+	// 31.13.9: Vector Floating-Point Reciprocal Square-Root Estimate Instruction
+	a_[AVFRSQRT7V & obj.aMask] = {enc: rVVEncoding};
+
+	// 31.13.10: Vector Floating-Point Reciprocal Estimate Instruction
+	a_[AVFREC7V & obj.aMask] = {enc: rVVEncoding};
+
+	// 31.13.11: Vector Floating-Point MIN/MAX Instructions
+	a_[AVFMINVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVFMINVF & obj.aMask] = {enc: rVFVEncoding};
+	a_[AVFMAXVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVFMAXVF & obj.aMask] = {enc: rVFVEncoding};
+
+	// 31.13.12: Vector Floating-Point Sign-Injection Instructions
+	a_[AVFSGNJVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVFSGNJVF & obj.aMask] =  {enc: rVFVEncoding};
+	a_[AVFSGNJNVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVFSGNJNVF & obj.aMask] = {enc: rVFVEncoding};
+	a_[AVFSGNJXVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVFSGNJXVF & obj.aMask] = {enc: rVFVEncoding};
+
+	// 31.13.13: Vector Floating-Point Compare Instructions
+	a_[AVMFEQVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVMFEQVF & obj.aMask] = {enc: rVFVEncoding};
+	a_[AVMFNEVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVMFNEVF & obj.aMask] = {enc: rVFVEncoding};
+	a_[AVMFLTVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVMFLTVF & obj.aMask] = {enc: rVFVEncoding};
+	a_[AVMFLEVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVMFLEVF & obj.aMask] = {enc: rVFVEncoding};
+	a_[AVMFGTVF & obj.aMask] = {enc: rVFVEncoding};
+	a_[AVMFGEVF & obj.aMask] = {enc: rVFVEncoding};
+
+	// 31.13.14: Vector Floating-Point Classify Instruction
+	a_[AVFCLASSV & obj.aMask] = {enc: rVVEncoding};
+
+	// 31.13.15: Vector Floating-Point Merge Instruction
+	a_[AVFMERGEVFM & obj.aMask] = {enc: rVFVEncoding};
+
+	// 31.13.16: Vector Floating-Point Move Instruction
+	a_[AVFMVVF & obj.aMask] = {enc: rVFVEncoding};
+
+	// 31.13.17: Single-Width Floating-Point/Integer Type-Convert Instructions
+	a_[AVFCVTXUFV & obj.aMask] =    {enc: rVVEncoding};
+	a_[AVFCVTXFV & obj.aMask] =     {enc: rVVEncoding};
+	a_[AVFCVTRTZXUFV & obj.aMask] = {enc: rVVEncoding};
+	a_[AVFCVTRTZXFV & obj.aMask] =  {enc: rVVEncoding};
+	a_[AVFCVTFXUV & obj.aMask] =    {enc: rVVEncoding};
+	a_[AVFCVTFXV & obj.aMask] =     {enc: rVVEncoding};
+
+	// 31.13.18: Widening Floating-Point/Integer Type-Convert Instructions
+	a_[AVFWCVTXUFV & obj.aMask] =    {enc: rVVEncoding};
+	a_[AVFWCVTXFV & obj.aMask] =     {enc: rVVEncoding};
+	a_[AVFWCVTRTZXUFV & obj.aMask] = {enc: rVVEncoding};
+	a_[AVFWCVTRTZXFV & obj.aMask] =  {enc: rVVEncoding};
+	a_[AVFWCVTFXUV & obj.aMask] =    {enc: rVVEncoding};
+	a_[AVFWCVTFXV & obj.aMask] =     {enc: rVVEncoding};
+	a_[AVFWCVTFFV & obj.aMask] =     {enc: rVVEncoding};
+
+	// 31.13.19: Narrowing Floating-Point/Integer Type-Convert Instructions
+	a_[AVFNCVTXUFW & obj.aMask] =    {enc: rVVEncoding};
+	a_[AVFNCVTXFW & obj.aMask] =     {enc: rVVEncoding};
+	a_[AVFNCVTRTZXUFW & obj.aMask] = {enc: rVVEncoding};
+	a_[AVFNCVTRTZXFW & obj.aMask] =  {enc: rVVEncoding};
+	a_[AVFNCVTFXUW & obj.aMask] =    {enc: rVVEncoding};
+	a_[AVFNCVTFXW & obj.aMask] =     {enc: rVVEncoding};
+	a_[AVFNCVTFFW & obj.aMask] =     {enc: rVVEncoding};
+	a_[AVFNCVTRODFFW & obj.aMask] =  {enc: rVVEncoding};
+
+	// 31.14.1: Vector Single-Width Integer Reduction Instructions
+	a_[AVREDSUMVS & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVREDMAXUVS & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVREDMAXVS & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVREDMINUVS & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVREDMINVS & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVREDANDVS & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVREDORVS & obj.aMask] =   {enc: rVVVEncoding};
+	a_[AVREDXORVS & obj.aMask] =  {enc: rVVVEncoding};
+
+	// 31.14.2: Vector Widening Integer Reduction Instructions
+	a_[AVWREDSUMUVS & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVWREDSUMVS & obj.aMask] =  {enc: rVVVEncoding};
+
+	// 31.14.3: Vector Single-Width Floating-Point Reduction Instructions
+	a_[AVFREDOSUMVS & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVFREDUSUMVS & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVFREDMAXVS & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVFREDMINVS & obj.aMask] =  {enc: rVVVEncoding};
+
+	// 31.14.4: Vector Widening Floating-Point Reduction Instructions
+	a_[AVFWREDOSUMVS & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVFWREDUSUMVS & obj.aMask] = {enc: rVVVEncoding};
+
+	// 31.15: Vector Mask Instructions
+	a_[AVMANDMM & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVMNANDMM & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVMANDNMM & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVMXORMM & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVMORMM & obj.aMask] =   {enc: rVVVEncoding};
+	a_[AVMNORMM & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVMORNMM & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVMXNORMM & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVCPOPM & obj.aMask] =   {enc: rVIEncoding};
+	a_[AVFIRSTM & obj.aMask] =  {enc: rVIEncoding};
+	a_[AVMSBFM & obj.aMask] =   {enc: rVVEncoding};
+	a_[AVMSIFM & obj.aMask] =   {enc: rVVEncoding};
+	a_[AVMSOFM & obj.aMask] =   {enc: rVVEncoding};
+	a_[AVIOTAM & obj.aMask] =   {enc: rVVEncoding};
+	a_[AVIDV & obj.aMask] =     {enc: rVVEncoding};
+
+	// 31.16.1: Integer Scalar Move Instructions
+	a_[AVMVXS & obj.aMask] = {enc: rVIEncoding};
+	a_[AVMVSX & obj.aMask] = {enc: rIVEncoding};
+
+	// 31.16.2: Floating-Point Scalar Move Instructions
+	a_[AVFMVFS & obj.aMask] = {enc: rVFEncoding};
+	a_[AVFMVSF & obj.aMask] = {enc: rFVEncoding};
+
+	// 31.16.3: Vector Slide Instructions
+	a_[AVSLIDEUPVX & obj.aMask] =     {enc: rVIVEncoding};
+	a_[AVSLIDEUPVI & obj.aMask] =     {enc: rVVuEncoding};
+	a_[AVSLIDEDOWNVX & obj.aMask] =   {enc: rVIVEncoding};
+	a_[AVSLIDEDOWNVI & obj.aMask] =   {enc: rVVuEncoding};
+	a_[AVSLIDE1UPVX & obj.aMask] =    {enc: rVIVEncoding};
+	a_[AVFSLIDE1UPVF & obj.aMask] =   {enc: rVFVEncoding};
+	a_[AVSLIDE1DOWNVX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVFSLIDE1DOWNVF & obj.aMask] = {enc: rVFVEncoding};
+
+	// 31.16.4: Vector Register Gather Instructions
+	a_[AVRGATHERVV & obj.aMask] =     {enc: rVVVEncoding};
+	a_[AVRGATHEREI16VV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVRGATHERVX & obj.aMask] =     {enc: rVIVEncoding};
+	a_[AVRGATHERVI & obj.aMask] =     {enc: rVVuEncoding};
+
+	// 31.16.5: Vector Compress Instruction
+	a_[AVCOMPRESSVM & obj.aMask] = {enc: rVVVEncoding};
+
+	// 31.16.6: Whole Vector Register Move
+	a_[AVMV1RV & obj.aMask] = {enc: rVVEncoding};
+	a_[AVMV2RV & obj.aMask] = {enc: rVVEncoding};
+	a_[AVMV4RV & obj.aMask] = {enc: rVVEncoding};
+	a_[AVMV8RV & obj.aMask] = {enc: rVVEncoding};
+
+	// 33.2.1: Vector Basic Bit-manipulation
+	a_[AVANDNVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVANDNVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVBREVV & obj.aMask] =  {enc: rVVEncoding};
+	a_[AVBREV8V & obj.aMask] = {enc: rVVEncoding};
+	a_[AVREV8V & obj.aMask] =  {enc: rVVEncoding};
+	a_[AVCLZV & obj.aMask] =   {enc: rVVEncoding};
+	a_[AVCTZV & obj.aMask] =   {enc: rVVEncoding};
+	a_[AVCPOPV & obj.aMask] =  {enc: rVVEncoding};
+	a_[AVROLVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVROLVX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVRORVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVRORVX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVRORVI & obj.aMask] =  {enc: rVVuEncoding};
+	a_[AVWSLLVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVWSLLVX & obj.aMask] = {enc: rVIVEncoding};
+	a_[AVWSLLVI & obj.aMask] = {enc: rVVuEncoding};
+
+	// 33.2.2: Vector Carryless Multiplication
+	a_[AVCLMULVV & obj.aMask] =  {enc: rVVVEncoding};
+	a_[AVCLMULVX & obj.aMask] =  {enc: rVIVEncoding};
+	a_[AVCLMULHVV & obj.aMask] = {enc: rVVVEncoding};
+	a_[AVCLMULHVX & obj.aMask] = {enc: rVIVEncoding};
+
+	//
+	// Privileged ISA
+	//
+
+	// 3.3.1: Environment Call and Breakpoint
+	a_[AECALL & obj.aMask] =  {enc: iIIEncoding};
+	a_[AEBREAK & obj.aMask] = {enc: iIIEncoding};
+
+	// Escape hatch
+	a_[AWORD & obj.aMask] = {enc: rawEncoding};
+
+	// Pseudo-operations
+	a_[obj.afuncdata] = {enc: pseudoOpEncoding};
+	a_[obj.apcdata] =   {enc: pseudoOpEncoding};
+	a_[obj.atext] =     {enc: pseudoOpEncoding};
+	a_[obj.anop] =      {enc: pseudoOpEncoding};
+	a_[obj.apcalign] =  {enc: pseudoOpEncoding};
+
+	return a_
+}()
+
+// instructionDataForAs returns the instruction data for an obj.As.
+fn instructionDataForAs(as obj.As) (*InstructionData, error) {
+	if base := as &^ obj.aMask; base != obj.aBaseRISCV && base != 0 {
+		return nil, fmt.errorf("%v is not a RISC-V instruction", as)
+	}
+	asi := as & obj.aMask
+	if int(asi) >= len(instructions) {
+		return nil, fmt.errorf("bad RISC-V instruction %v", as)
+	}
+	return &instructions[asi], nil
+}
+
+// encodingForAs returns the encoding for an obj.As.
+fn encodingForAs(as obj.As) (*Encoding, error) {
+	insData, err := instructionDataForAs(as)
+	if err != nil {
+		return &badEncoding, err
+	}
+	if insData.enc.validate == nil {
+		return &badEncoding, fmt.errorf("no encoding for instruction %s", as)
+	}
+	return &insData.enc, nil
+}
+
+// splitShiftConst attempts to split a constant into a signed 12 bit or
+// 32 bit integer, with corresponding logical right shift and/or left shift.
+fn splitShiftConst(v i64) (imm i64, lsh int, rsh int, ok bool) {
+	// See if we can reconstruct this value from a signed 32 bit integer.
+	lsh = bits.trailingZeros64(u64(v))
+	c := v >> lsh
+	if i64(i32(c)) == c {
+		return c, lsh, 0, true
+	}
+
+	// See if we can reconstruct this value from a small negative constant.
+	rsh = bits.leadingZeros64(u64(v))
+	ones := bits.onesCount64((u64(v) >> lsh) >> 11)
+	if rsh+ones+lsh+11 == 64 {
+		c = signExtend(1<<11|((v>>lsh)&0x7ff), 12)
+		if lsh > 0 || c != -1 {
+			lsh += rsh
+		}
+		return c, lsh, rsh, true
+	}
+
+	// See if we can reconstruct this value from a zero extended signed
+	// 32 bit integer. This will require four instructions on rva20u64
+	// and three instructions on rva22u64 or higher.
+	if i64(u32(c)) == c {
+		c = i64(i32(c))
+		lsh, rsh = 32, 32-lsh
+		return c, lsh, rsh, true
+	}
+
+	return 0, 0, 0, false
+}
+
+// isShiftConst indicates whether a constant can be represented as a signed
+// 32 bit integer that is left and/or right shifted.
+fn isShiftConst(v i64) bool {
+	_, lsh, rsh, ok := splitShiftConst(v)
+	return ok && (lsh > 0 || rsh > 0)
+}
+
+// isMaterialisableConst indicates whether a constant can be materialised
+// via a small sequence of instructions.
+fn isMaterialisableConst(v i64) bool {
+	// Signed 32 bit value that can be constructed with one or two instructions
+	// (ADDIW or LUI+ADDIW).
+	if i64(i32(v)) == v {
+		return true
+	}
+	return isShiftConst(v)
+}
+
+struct Instruction {
+	p      *obj.Prog // Prog that instruction is for
+	as     obj.As    // Assembler opcode
+	rd     u32    // Destination register
+	rs1    u32    // Source register 1
+	rs2    u32    // Source register 2
+	rs3    u32    // Source register 3
+	imm    i64     // Immediate
+	funct3 u32    // Function 3
+	funct7 u32    // Function 7 (or Function 2)
+
+	pub mut fn string() string {
+		if self.p == nil {
+			return self.as.string()
+		}
+		var suffix string
+		if self.p.as != self.as {
+			suffix = fmt.sprintf(" (%v)", self.as)
+		}
+		return fmt.sprintf("%v%v", self.p, suffix)
+	}
+
+	mut fn encode() (u32, error) {
+		enc, err := encodingForAs(self.as)
+		if err != nil {
+			return 0, err
+		}
+		if enc.length <= 0 {
+			return 0, fmt.errorf("%v: encoding called for a pseudo instruction", self.as)
+		}
+		return enc.encode(self), nil
+	}
+
+	mut fn length() int {
+		enc, err := encodingForAs(self.as)
+		if err != nil {
+			return 0
+		}
+		return enc.length
+	}
+
+	mut fn validate(ctxt *obj.Link) {
+		enc, err := encodingForAs(self.as)
+		if err != nil {
+			ctxt.diag("%v", err)
+			return
+		}
+		enc.validate(ctxt, self)
+	}
+
+	mut fn usesRegTmp() bool {
+		return self.rd == REG_TMP || self.rs1 == REG_TMP || self.rs2 == REG_TMP
+	}
+
+	mut fn compress() {
+		switch self.as {
+		case ALW:
+			if self.rd != REG_X0 && self.rs1 == REG_SP && isScaledImmU(self.imm, 8, 4) {
+				self.as, self.rs1, self.rs2 = ACLWSP, obj.reg_NONE, self.rs1
+			} else if isIntPrimeReg(self.rd) && isIntPrimeReg(self.rs1) && isScaledImmU(self.imm, 7, 4) {
+				self.as = ACLW
+			}
+
+		case ALD:
+			if self.rs1 == REG_SP && self.rd != REG_X0 && isScaledImmU(self.imm, 9, 8) {
+				self.as, self.rs1, self.rs2 = ACLDSP, obj.reg_NONE, self.rs1
+			} else if isIntPrimeReg(self.rd) && isIntPrimeReg(self.rs1) && isScaledImmU(self.imm, 8, 8) {
+				self.as = ACLD
+			}
+
+		case AFLD:
+			if self.rs1 == REG_SP && isScaledImmU(self.imm, 9, 8) {
+				self.as, self.rs1, self.rs2 = ACFLDSP, obj.reg_NONE, self.rs1
+			} else if isFloatPrimeReg(self.rd) && isIntPrimeReg(self.rs1) && isScaledImmU(self.imm, 8, 8) {
+				self.as = ACFLD
+			}
+
+		case ASW:
+			if self.rd == REG_SP && isScaledImmU(self.imm, 8, 4) {
+				self.as, self.rs1, self.rs2 = ACSWSP, obj.reg_NONE, self.rs1
+			} else if isIntPrimeReg(self.rd) && isIntPrimeReg(self.rs1) && isScaledImmU(self.imm, 7, 4) {
+				self.as, self.rd, self.rs1, self.rs2 = ACSW, obj.reg_NONE, self.rd, self.rs1
+			}
+
+		case ASD:
+			if self.rd == REG_SP && isScaledImmU(self.imm, 9, 8) {
+				self.as, self.rs1, self.rs2 = ACSDSP, obj.reg_NONE, self.rs1
+			} else if isIntPrimeReg(self.rd) && isIntPrimeReg(self.rs1) && isScaledImmU(self.imm, 8, 8) {
+				self.as, self.rd, self.rs1, self.rs2 = ACSD, obj.reg_NONE, self.rd, self.rs1
+			}
+
+		case AFSD:
+			if self.rd == REG_SP && isScaledImmU(self.imm, 9, 8) {
+				self.as, self.rs1, self.rs2 = ACFSDSP, obj.reg_NONE, self.rs1
+			} else if isIntPrimeReg(self.rd) && isFloatPrimeReg(self.rs1) && isScaledImmU(self.imm, 8, 8) {
+				self.as, self.rd, self.rs1, self.rs2 = ACFSD, obj.reg_NONE, self.rd, self.rs1
+			}
+
+		case AADDI:
+			if self.rd == REG_SP && self.rs1 == REG_SP && self.imm != 0 && isScaledImmI(self.imm, 10, 16) {
+				self.as = ACADDI16SP
+			} else if self.rd != REG_X0 && self.rd == self.rs1 && self.imm != 0 && immIFits(self.imm, 6) == nil {
+				self.as = ACADDI
+			} else if isIntPrimeReg(self.rd) && self.rs1 == REG_SP && self.imm != 0 && isScaledImmU(self.imm, 10, 4) {
+				self.as = ACADDI4SPN
+			} else if self.rd != REG_X0 && self.rs1 == REG_X0 && immIFits(self.imm, 6) == nil {
+				self.as, self.rs1 = ACLI, obj.reg_NONE
+			} else if self.rd != REG_X0 && self.rs1 != REG_X0 && self.imm == 0 {
+				self.as, self.rs1, self.rs2 = ACMV, obj.reg_NONE, self.rs1
+			} else if self.rd == REG_X0 && self.rs1 == REG_X0 && self.imm == 0 {
+				self.as, self.rs1 = ACNOP, self.rd
+			}
+
+		case AADDIW:
+			if self.rd == self.rs1 && immIFits(self.imm, 6) == nil {
+				self.as = ACADDIW
+			}
+
+		case ALUI:
+			if self.rd != REG_X0 && self.rd != REG_SP && self.imm != 0 && immIFits(self.imm, 6) == nil {
+				self.as = ACLUI
+			}
+
+		case ASLLI:
+			if self.rd != REG_X0 && self.rd == self.rs1 && self.imm != 0 {
+				self.as = ACSLLI
+			}
+
+		case ASRLI:
+			if isIntPrimeReg(self.rd) && self.rd == self.rs1 && self.imm != 0 {
+				self.as = ACSRLI
+			}
+
+		case ASRAI:
+			if isIntPrimeReg(self.rd) && self.rd == self.rs1 && self.imm != 0 {
+				self.as = ACSRAI
+			}
+
+		case AANDI:
+			if isIntPrimeReg(self.rd) && self.rd == self.rs1 && immIFits(self.imm, 6) == nil {
+				self.as = ACANDI
+			}
+
+		case AADD:
+			if self.rd != REG_X0 && self.rd == self.rs1 && self.rs2 != REG_X0 {
+				self.as = ACADD
+			} else if self.rd != REG_X0 && self.rd == self.rs2 && self.rs1 != REG_X0 {
+				self.as, self.rs1, self.rs2 = ACADD, self.rs2, self.rs1
+			} else if self.rd != REG_X0 && self.rs1 == REG_X0 && self.rs2 != REG_X0 {
+				self.as = ACMV
+			}
+
+		case AADDW:
+			if isIntPrimeReg(self.rd) && self.rd == self.rs1 && isIntPrimeReg(self.rs2) {
+				self.as = ACADDW
+			} else if isIntPrimeReg(self.rd) && isIntPrimeReg(self.rs1) && self.rd == self.rs2 {
+				self.as, self.rs1, self.rs2 = ACADDW, self.rs2, self.rs1
+			}
+
+		case ASUB:
+			if isIntPrimeReg(self.rd) && self.rd == self.rs1 && isIntPrimeReg(self.rs2) {
+				self.as = ACSUB
+			}
+
+		case ASUBW:
+			if isIntPrimeReg(self.rd) && self.rd == self.rs1 && isIntPrimeReg(self.rs2) {
+				self.as = ACSUBW
+			}
+
+		case AAND:
+			if isIntPrimeReg(self.rd) && self.rd == self.rs1 && isIntPrimeReg(self.rs2) {
+				self.as = ACAND
+			} else if isIntPrimeReg(self.rd) && isIntPrimeReg(self.rs1) && self.rd == self.rs2 {
+				self.as, self.rs1, self.rs2 = ACAND, self.rs2, self.rs1
+			}
+
+		case AOR:
+			if isIntPrimeReg(self.rd) && self.rd == self.rs1 && isIntPrimeReg(self.rs2) {
+				self.as = ACOR
+			} else if isIntPrimeReg(self.rd) && isIntPrimeReg(self.rs1) && self.rd == self.rs2 {
+				self.as, self.rs1, self.rs2 = ACOR, self.rs2, self.rs1
+			}
+
+		case AXOR:
+			if isIntPrimeReg(self.rd) && self.rd == self.rs1 && isIntPrimeReg(self.rs2) {
+				self.as = ACXOR
+			} else if isIntPrimeReg(self.rd) && isIntPrimeReg(self.rs1) && self.rd == self.rs2 {
+				self.as, self.rs1, self.rs2 = ACXOR, self.rs2, self.rs1
+			}
+
+		case AEBREAK:
+			self.as, self.rd, self.rs1 = ACEBREAK, obj.reg_NONE, obj.reg_NONE
+		}
+	}
+}
+
+fn encodeFenceOperand(a *obj.Addr) (u32, bool) {
+	if a.Type == obj.type_SPECIAL && a.offset > i64(SPOP_FENCE_BEGIN) && a.offset < i64(SPOP_FENCE_END) {
+		return SpecialOperand(a.offset).encode(), true
+	}
+	if a.Type == obj.type_NONE {
+		return SPOP_FENCE_IORW.encode(), true
+	}
+	return 0, false
+}
+
+// instructionForProg returns the default *obj.Prog to instruction mapping.
+fn instructionForProg(p *obj.Prog) *Instruction {
+	ins := &Instruction(
+		as:  p.as,
+		rd:  u32(p.to.reg),
+		rs1: u32(p.reg),
+		rs2: u32(p.from.reg),
+		imm: p.from.offset,
+	)
+	if len(p.restArgs) == 1 {
+		ins.rs3 = u32(p.restArgs[0].addr.reg)
+	}
+	return ins
+}
+
+// instructionsForOpImmediate returns the machine instructions for an immediate
+// operand. The instruction is specified by as and the source register is
+// specified by rs, instead of the obj.Prog.
+fn instructionsForOpImmediate(p *obj.Prog, as obj.As, rs i16) []*Instruction {
+	// <opi> $imm, REG, TO
+	ins := instructionForProg(p)
+	ins.as, ins.rs1, ins.rs2 = as, u32(rs), obj.reg_NONE
+
+	low, high, err := split32BitImmediate(ins.imm)
+	if err != nil {
+		p.ctxt.diag("%v: constant %d too large: %v", p, ins.imm, err)
+		return nil
+	}
+	if high == 0 {
+		return []*Instruction([ins])
+	}
+
+	// Split into two additions, if possible.
+	// Do not split SP-writing instructions, as otherwise the recorded SP delta may be wrong.
+	if p.spadj == 0 && ins.as == AADDI && ins.imm >= -(1<<12) && ins.imm < 1<<12-1 {
+		imm0 := ins.imm / 2
+		imm1 := ins.imm - imm0
+
+		// ADDI $(imm/2), REG, TO
+		// ADDI $(imm-imm/2), TO, TO
+		ins.imm = imm0
+		insADDI := &Instruction(as: AADDI, rd: ins.rd, rs1: ins.rd, imm: imm1)
+		return []*Instruction([ins, insADDI])
+	}
+
+	// LUI $high, TMP
+	// ADDIW $low, TMP, TMP
+	// <op> TMP, REG, TO
+	insLUI := &Instruction(as: ALUI, rd: REG_TMP, imm: high)
+	insADDIW := &Instruction(as: AADDIW, rd: REG_TMP, rs1: REG_TMP, imm: low)
+	switch ins.as {
+	case AADDI:
+		ins.as = AADD
+	case AANDI:
+		ins.as = AAND
+	case AORI:
+		ins.as = AOR
+	case AXORI:
+		ins.as = AXOR
+	default:
+		p.ctxt.diag("unsupported immediate instruction %v for splitting", p)
+		return nil
+	}
+	ins.rs2 = REG_TMP
+	if low == 0 {
+		return []*Instruction([insLUI, ins])
+	}
+	return []*Instruction([insLUI, insADDIW, ins])
+}
+
+// instructionsForLoad returns the machine instructions for a load. The load
+// instruction is specified by as and the base/source register is specified
+// by rs, instead of the obj.Prog.
+fn instructionsForLoad(p *obj.Prog, as obj.As, rs i16) []*Instruction {
+	if p.from.Type != obj.type_MEM {
+		p.ctxt.diag("%v requires memory for source", p)
+		return nil
+	}
+
+	switch as {
+	case ALD, ALB, ALH, ALW, ALBU, ALHU, ALWU, AFLW, AFLD:
+	default:
+		p.ctxt.diag("%v: unknown load instruction %v", p, as)
+		return nil
+	}
+
+	// <load> $imm, REG, TO (load $imm+(REG), TO)
+	ins := instructionForProg(p)
+	ins.as, ins.rs1, ins.rs2 = as, u32(rs), obj.reg_NONE
+	ins.imm = p.from.offset
+
+	low, high, err := split32BitImmediate(ins.imm)
+	if err != nil {
+		p.ctxt.diag("%v: constant %d too large", p, ins.imm)
+		return nil
+	}
+	if high == 0 {
+		return []*Instruction([ins])
+	}
+
+	// LUI $high, TMP
+	// ADD TMP, REG, TMP
+	// <load> $low, TMP, TO
+	insLUI := &Instruction(as: ALUI, rd: REG_TMP, imm: high)
+	insADD := &Instruction(as: AADD, rd: REG_TMP, rs1: REG_TMP, rs2: ins.rs1)
+	ins.rs1, ins.imm = REG_TMP, low
+
+	return []*Instruction([insLUI, insADD, ins])
+}
+
+// instructionsForStore returns the machine instructions for a store. The store
+// instruction is specified by as and the target/source register is specified
+// by rd, instead of the obj.Prog.
+fn instructionsForStore(p *obj.Prog, as obj.As, rd i16) []*Instruction {
+	if p.to.Type != obj.type_MEM {
+		p.ctxt.diag("%v requires memory for destination", p)
+		return nil
+	}
+
+	switch as {
+	case ASW, ASH, ASB, ASD, AFSW, AFSD:
+	default:
+		p.ctxt.diag("%v: unknown store instruction %v", p, as)
+		return nil
+	}
+
+	// <store> $imm, REG, TO (store $imm+(TO), REG)
+	ins := instructionForProg(p)
+	ins.as, ins.rd, ins.rs1, ins.rs2 = as, u32(rd), u32(p.from.reg), obj.reg_NONE
+	ins.imm = p.to.offset
+
+	low, high, err := split32BitImmediate(ins.imm)
+	if err != nil {
+		p.ctxt.diag("%v: constant %d too large", p, ins.imm)
+		return nil
+	}
+	if high == 0 {
+		return []*Instruction([ins])
+	}
+
+	// LUI $high, TMP
+	// ADD TMP, TO, TMP
+	// <store> $low, REG, TMP
+	insLUI := &Instruction(as: ALUI, rd: REG_TMP, imm: high)
+	insADD := &Instruction(as: AADD, rd: REG_TMP, rs1: REG_TMP, rs2: ins.rd)
+	ins.rd, ins.imm = REG_TMP, low
+
+	return []*Instruction([insLUI, insADD, ins])
+}
+
+fn instructionsForTLS(p *obj.Prog, ins *Instruction) []*Instruction {
+	insAddTP := &Instruction(as: AADD, rd: REG_TMP, rs1: REG_TMP, rs2: REG_TP)
+
+	var inss []*Instruction
+	if p.ctxt.flag_shared {
+		// TLS initial-exec mode - load TLS offset from GOT, add the thread pointer
+		// register, then load from or store to the resulting memory location.
+		insAUIPC := &Instruction(as: AAUIPC, rd: REG_TMP)
+		insLoadTLSOffset := &Instruction(as: ALD, rd: REG_TMP, rs1: REG_TMP)
+		inss = []*Instruction([insAUIPC, insLoadTLSOffset, insAddTP, ins])
+	} else {
+		// TLS local-exec mode - load upper TLS offset, add the lower TLS offset,
+		// add the thread pointer register, then load from or store to the resulting
+		// memory location. Note that this differs from the suggested three
+		// instruction sequence, as the Go linker does not currently have an
+		// easy way to handle relocation across 12 bytes of machine code.
+		insLUI := &Instruction(as: ALUI, rd: REG_TMP)
+		insADDIW := &Instruction(as: AADDIW, rd: REG_TMP, rs1: REG_TMP)
+		inss = []*Instruction([insLUI, insADDIW, insAddTP, ins])
+	}
+	return inss
+}
+
+fn instructionsForTLSLoad(p *obj.Prog) []*Instruction {
+	if p.from.sym.Type != objabi.stlsbss {
+		p.ctxt.diag("%v: %v is not a TLS symbol", p, p.from.sym)
+		return nil
+	}
+
+	ins := instructionForProg(p)
+	ins.as, ins.rs1, ins.rs2, ins.imm = movToLoad(p.as), REG_TMP, obj.reg_NONE, 0
+
+	return instructionsForTLS(p, ins)
+}
+
+fn instructionsForTLSStore(p *obj.Prog) []*Instruction {
+	if p.to.sym.Type != objabi.stlsbss {
+		p.ctxt.diag("%v: %v is not a TLS symbol", p, p.to.sym)
+		return nil
+	}
+
+	ins := instructionForProg(p)
+	ins.as, ins.rd, ins.rs1, ins.rs2, ins.imm = movToStore(p.as), REG_TMP, u32(p.from.reg), obj.reg_NONE, 0
+
+	return instructionsForTLS(p, ins)
+}
+
+fn instructionsForMOVConst(p *obj.Prog) []*Instruction {
+	ins := instructionForProg(p)
+	inss := []*Instruction([ins])
+
+	// For constants larger than 32 bits in size that have trailing zeros,
+	// use the value with the trailing zeros removed and then use a SLLI
+	// instruction to restore the original constant.
+	//
+	// For example:
+	//     MOV $0x8000000000000000, X10
+	// becomes
+	//     MOV $1, X10
+	//     SLLI $63, X10, X10
+	//
+	// Similarly, we can construct large constants that have a consecutive
+	// sequence of ones from a small negative constant, with a right and/or
+	// left shift.
+	//
+	// For example:
+	//     MOV $0x000fffffffffffda, X10
+	// becomes
+	//     MOV $-19, X10
+	//     SLLI $13, X10
+	//     SRLI $12, X10
+	//
+	var insSLLI, insSRLI, insMOVWU *Instruction
+	if err := immIFits(ins.imm, 32); err != nil {
+		if c, lsh, rsh, ok := splitShiftConst(ins.imm); ok {
+			ins.imm = c
+			if buildcfg.goriscv64 >= 22 && lsh == 32 && rsh == 32 {
+				insMOVWU = &Instruction(as: AADDUW, rd: ins.rd, rs1: ins.rd, rs2: REG_ZERO)
+				lsh, rsh = 0, 0
+			}
+			if lsh > 0 {
+				insSLLI = &Instruction(as: ASLLI, rd: ins.rd, rs1: ins.rd, imm: i64(lsh))
+			}
+			if rsh > 0 {
+				insSRLI = &Instruction(as: ASRLI, rd: ins.rd, rs1: ins.rd, imm: i64(rsh))
+			}
+		}
+	}
+
+	low, high, err := split32BitImmediate(ins.imm)
+	if err != nil {
+		p.ctxt.diag("%v: constant %d too large: %v", p, ins.imm, err)
+		return nil
+	}
+
+	// MOV $c, R -> ADD $c, ZERO, R
+	ins.as, ins.rs1, ins.rs2, ins.imm = AADDI, REG_ZERO, obj.reg_NONE, low
+
+	// LUI is only necessary if the constant does not fit in 12 bits.
+	if high != 0 {
+		// LUI top20bits(c), R
+		// ADD bottom12bits(c), R, R
+		insLUI := &Instruction(as: ALUI, rd: ins.rd, imm: high)
+		inss = []*Instruction([insLUI])
+		if low != 0 {
+			ins.as, ins.rs1 = AADDIW, ins.rd
+			inss = append(inss, ins)
+		}
+	}
+	if insMOVWU != nil {
+		inss = append(inss, insMOVWU)
+	}
+	if insSLLI != nil {
+		inss = append(inss, insSLLI)
+	}
+	if insSRLI != nil {
+		inss = append(inss, insSRLI)
+	}
+
+	return inss
+}
+
+// instructionsForMOV returns the machine instructions for an *obj.Prog that
+// uses a MOV pseudo-instruction.
+fn instructionsForMOV(p *obj.Prog) []*Instruction {
+	ins := instructionForProg(p)
+	inss := []*Instruction([ins])
+
+	if p.reg != 0 {
+		p.ctxt.diag("%v: illegal MOV instruction", p)
+		return nil
+	}
+
+	switch {
+	case p.from.Type == obj.type_CONST && p.to.Type == obj.type_REG:
+		// Handle constant to register moves.
+		if p.as != AMOV {
+			p.ctxt.diag("%v: unsupported constant load", p)
+			return nil
+		}
+		return instructionsForMOVConst(p)
+
+	case p.from.Type == obj.type_CONST && p.to.Type != obj.type_REG:
+		p.ctxt.diag("%v: constant load must target register", p)
+		return nil
+
+	case p.from.Type == obj.type_REG && p.to.Type == obj.type_REG:
+		// Handle register to register moves.
+		switch p.as {
+		case AMOV:
+			// MOV Ra, Rb -> ADDI $0, Ra, Rb
+			ins.as, ins.rs1, ins.rs2, ins.imm = AADDI, u32(p.from.reg), obj.reg_NONE, 0
+		case AMOVW:
+			// MOVW Ra, Rb -> ADDIW $0, Ra, Rb
+			ins.as, ins.rs1, ins.rs2, ins.imm = AADDIW, u32(p.from.reg), obj.reg_NONE, 0
+		case AMOVBU:
+			// MOVBU Ra, Rb -> ANDI $255, Ra, Rb
+			ins.as, ins.rs1, ins.rs2, ins.imm = AANDI, u32(p.from.reg), obj.reg_NONE, 255
+		case AMOVF:
+			// MOVF Ra, Rb -> FSGNJS Ra, Ra, Rb
+			//          or -> FMVWX  Ra, Rb
+			//          or -> FMVXW  Ra, Rb
+			if ins.rs2 >= REG_X0 && ins.rs2 <= REG_X31 && ins.rd >= REG_F0 && ins.rd <= REG_F31 {
+				ins.as = AFMVWX
+			} else if ins.rs2 >= REG_F0 && ins.rs2 <= REG_F31 && ins.rd >= REG_X0 && ins.rd <= REG_X31 {
+				ins.as = AFMVXW
+			} else {
+				ins.as, ins.rs1 = AFSGNJS, u32(p.from.reg)
+			}
+		case AMOVD:
+			// MOVD Ra, Rb -> FSGNJD Ra, Ra, Rb
+			//          or -> FMVDX  Ra, Rb
+			//          or -> FMVXD  Ra, Rb
+			if ins.rs2 >= REG_X0 && ins.rs2 <= REG_X31 && ins.rd >= REG_F0 && ins.rd <= REG_F31 {
+				ins.as = AFMVDX
+			} else if ins.rs2 >= REG_F0 && ins.rs2 <= REG_F31 && ins.rd >= REG_X0 && ins.rd <= REG_X31 {
+				ins.as = AFMVXD
+			} else {
+				ins.as, ins.rs1 = AFSGNJD, u32(p.from.reg)
+			}
+		case AMOVB, AMOVH:
+			if buildcfg.goriscv64 >= 22 {
+				// Use SEXTB or SEXTH to extend.
+				ins.as, ins.rs1, ins.rs2 = ASEXTB, u32(p.from.reg), obj.reg_NONE
+				if p.as == AMOVH {
+					ins.as = ASEXTH
+				}
+			} else {
+				// Use SLLI/SRAI sequence to extend.
+				ins.as, ins.rs1, ins.rs2 = ASLLI, u32(p.from.reg), obj.reg_NONE
+				if p.as == AMOVB {
+					ins.imm = 56
+				} else if p.as == AMOVH {
+					ins.imm = 48
+				}
+				ins2 := &Instruction(as: ASRAI, rd: ins.rd, rs1: ins.rd, imm: ins.imm)
+				inss = append(inss, ins2)
+			}
+		case AMOVHU, AMOVWU:
+			if buildcfg.goriscv64 >= 22 {
+				// Use ZEXTH or ADDUW to extend.
+				ins.as, ins.rs1, ins.rs2, ins.imm = AZEXTH, u32(p.from.reg), obj.reg_NONE, 0
+				if p.as == AMOVWU {
+					ins.as, ins.rs2 = AADDUW, REG_ZERO
+				}
+			} else {
+				// Use SLLI/SRLI sequence to extend.
+				ins.as, ins.rs1, ins.rs2 = ASLLI, u32(p.from.reg), obj.reg_NONE
+				if p.as == AMOVHU {
+					ins.imm = 48
+				} else if p.as == AMOVWU {
+					ins.imm = 32
+				}
+				ins2 := &Instruction(as: ASRLI, rd: ins.rd, rs1: ins.rd, imm: ins.imm)
+				inss = append(inss, ins2)
+			}
+		}
+
+	case p.from.Type == obj.type_MEM && p.to.Type == obj.type_REG:
+		// Memory to register loads.
+		switch p.from.name {
+		case obj.name_AUTO, obj.name_PARAM, obj.name_NONE:
+			// MOV c(Rs), Rd -> L $c, Rs, Rd
+			inss = instructionsForLoad(p, movToLoad(p.as), addrToReg(p.from))
+
+		case obj.name_EXTERN, obj.name_STATIC, obj.name_GOTREF:
+			if p.from.sym.Type == objabi.stlsbss {
+				return instructionsForTLSLoad(p)
+			}
+
+			// Note that the values for $off_hi and $off_lo are currently
+			// zero and will be assigned during relocation. If the destination
+			// is an integer register then we can use the same register for the
+			// address computation, otherwise we need to use the temporary register.
+			//
+			// AUIPC $off_hi, Rd
+			// L $off_lo, Rd, Rd
+			//
+			addrReg := ins.rd
+			if addrReg < REG_X0 || addrReg > REG_X31 {
+				addrReg = REG_TMP
+			}
+			insAUIPC := &Instruction(as: AAUIPC, rd: addrReg)
+			ins.as, ins.rs1, ins.rs2, ins.imm = movToLoad(p.as), addrReg, obj.reg_NONE, 0
+			inss = []*Instruction([insAUIPC, ins])
+
+		default:
+			p.ctxt.diag("unsupported name %d for %v", p.from.name, p)
+			return nil
+		}
+
+	case p.from.Type == obj.type_REG && p.to.Type == obj.type_MEM:
+		// Register to memory stores.
+		switch p.as {
+		case AMOVBU, AMOVHU, AMOVWU:
+			p.ctxt.diag("%v: unsupported unsigned store", p)
+			return nil
+		}
+		switch p.to.name {
+		case obj.name_AUTO, obj.name_PARAM, obj.name_NONE:
+			// MOV Rs, c(Rd) -> S $c, Rs, Rd
+			inss = instructionsForStore(p, movToStore(p.as), addrToReg(p.to))
+
+		case obj.name_EXTERN, obj.name_STATIC:
+			if p.to.sym.Type == objabi.stlsbss {
+				return instructionsForTLSStore(p)
+			}
+
+			// Note that the values for $off_hi and $off_lo are currently
+			// zero and will be assigned during relocation.
+			//
+			// AUIPC $off_hi, Rtmp
+			// S $off_lo, Rtmp, Rd
+			insAUIPC := &Instruction(as: AAUIPC, rd: REG_TMP)
+			ins.as, ins.rd, ins.rs1, ins.rs2, ins.imm = movToStore(p.as), REG_TMP, u32(p.from.reg), obj.reg_NONE, 0
+			inss = []*Instruction([insAUIPC, ins])
+
+		default:
+			p.ctxt.diag("unsupported name %d for %v", p.from.name, p)
+			return nil
+		}
+
+	case p.from.Type == obj.type_ADDR && p.to.Type == obj.type_REG:
+		// MOV $sym+off(SP/SB), R
+		if p.as != AMOV {
+			p.ctxt.diag("%v: unsupported address load", p)
+			return nil
+		}
+		switch p.from.name {
+		case obj.name_AUTO, obj.name_PARAM, obj.name_NONE:
+			inss = instructionsForOpImmediate(p, AADDI, addrToReg(p.from))
+
+		case obj.name_EXTERN, obj.name_STATIC:
+			// Note that the values for $off_hi and $off_lo are currently
+			// zero and will be assigned during relocation.
+			//
+			// AUIPC $off_hi, R
+			// ADDI $off_lo, R
+			insAUIPC := &Instruction(as: AAUIPC, rd: ins.rd)
+			ins.as, ins.rs1, ins.rs2, ins.imm = AADDI, ins.rd, obj.reg_NONE, 0
+			inss = []*Instruction([insAUIPC, ins])
+
+		default:
+			p.ctxt.diag("unsupported name %d for %v", p.from.name, p)
+			return nil
+		}
+
+	case p.from.Type == obj.type_ADDR && p.to.Type != obj.type_REG:
+		p.ctxt.diag("%v: address load must target register", p)
+		return nil
+
+	default:
+		p.ctxt.diag("%v: unsupported MOV", p)
+		return nil
+	}
+
+	return inss
+}
+
+// instructionsForRotate returns the machine instructions for a bitwise rotation.
+fn instructionsForRotate(p *obj.Prog, ins *Instruction) []*Instruction {
+	if buildcfg.goriscv64 >= 22 {
+		// Rotation instructions are supported natively.
+		return []*Instruction([ins])
+	}
+
+	switch ins.as {
+	case AROL, AROLW, AROR, ARORW:
+		// ROL -> OR (SLL x y) (SRL x (NEG y))
+		// ROR -> OR (SRL x y) (SLL x (NEG y))
+		sllOp, srlOp := ASLL, ASRL
+		if ins.as == AROLW || ins.as == ARORW {
+			sllOp, srlOp = ASLLW, ASRLW
+		}
+		shift1, shift2 := sllOp, srlOp
+		if ins.as == AROR || ins.as == ARORW {
+			shift1, shift2 = shift2, shift1
+		}
+		return []*Instruction([
+			&Instruction(as: ASUB, rs1: REG_ZERO, rs2: ins.rs2, rd: REG_TMP),
+			&Instruction(as: shift2, rs1: ins.rs1, rs2: REG_TMP, rd: REG_TMP),
+			&Instruction(as: shift1, rs1: ins.rs1, rs2: ins.rs2, rd: ins.rd),
+			&Instruction(as: AOR, rs1: REG_TMP, rs2: ins.rd, rd: ins.rd),
+		])
+
+	case ARORI, ARORIW:
+		// ROR -> OR (SLLI -x y) (SRLI x y)
+		sllOp, srlOp := ASLLI, ASRLI
+		sllImm := i64(i8(-ins.imm) & 63)
+		if ins.as == ARORIW {
+			sllOp, srlOp = ASLLIW, ASRLIW
+			sllImm = i64(i8(-ins.imm) & 31)
+		}
+		return []*Instruction([
+			&Instruction(as: srlOp, rs1: ins.rs1, rd: REG_TMP, imm: ins.imm),
+			&Instruction(as: sllOp, rs1: ins.rs1, rd: ins.rd, imm: sllImm),
+			&Instruction(as: AOR, rs1: REG_TMP, rs2: ins.rd, rd: ins.rd),
+		])
+
+	default:
+		p.ctxt.diag("%v: unknown rotation", p)
+		return nil
+	}
+}
+
+// instructionsForMinMax returns the machine instructions for an integer minimum or maximum.
+fn instructionsForMinMax(p *obj.Prog, ins *Instruction) []*Instruction {
+	if buildcfg.goriscv64 >= 22 {
+		// Minimum and maximum instructions are supported natively.
+		return []*Instruction([ins])
+	}
+
+	// Generate a move for identical inputs.
+	if ins.rs1 == ins.rs2 {
+		ins.as, ins.rs2, ins.imm = AADDI, obj.reg_NONE, 0
+		return []*Instruction([ins])
+	}
+
+	// Ensure that if one of the source registers is the same as the destination,
+	// it is processed first.
+	if ins.rs1 == ins.rd {
+		ins.rs1, ins.rs2 = ins.rs2, ins.rs1
+	}
+	sltReg1, sltReg2 := ins.rs2, ins.rs1
+
+	// MIN -> SLT/SUB/XOR/AND/XOR
+	// MAX -> SLT/SUB/XOR/AND/XOR with swapped inputs to SLT
+	switch ins.as {
+	case AMIN:
+		ins.as = ASLT
+	case AMAX:
+		ins.as, sltReg1, sltReg2 = ASLT, sltReg2, sltReg1
+	case AMINU:
+		ins.as = ASLTU
+	case AMAXU:
+		ins.as, sltReg1, sltReg2 = ASLTU, sltReg2, sltReg1
+	}
+	return []*Instruction([
+		&Instruction(as: ins.as, rs1: sltReg1, rs2: sltReg2, rd: REG_TMP),
+		&Instruction(as: ASUB, rs1: REG_ZERO, rs2: REG_TMP, rd: REG_TMP),
+		&Instruction(as: AXOR, rs1: ins.rs1, rs2: ins.rs2, rd: ins.rd),
+		&Instruction(as: AAND, rs1: REG_TMP, rs2: ins.rd, rd: ins.rd),
+		&Instruction(as: AXOR, rs1: ins.rs1, rs2: ins.rd, rd: ins.rd),
+	])
+}
+
+// instructionsForProg returns the machine instructions for an *obj.Prog.
+fn instructionsForProg(p *obj.Prog, compress bool) []*Instruction {
+	ins := instructionForProg(p)
+	inss := []*Instruction([ins])
+
+	if ins.as == AVSETVLI || ins.as == AVSETIVLI {
+		if len(p.restArgs) != 4 {
+			p.ctxt.diag("incorrect number of arguments for instruction")
+			return nil
+		}
+	} else if len(p.restArgs) > 1 {
+		p.ctxt.diag("too many source registers")
+		return nil
+	}
+
+	switch ins.as {
+	case ACJALR, AJAL, AJALR:
+		ins.rd, ins.rs1, ins.rs2 = u32(p.from.reg), u32(p.to.reg), obj.reg_NONE
+		ins.imm = p.to.offset
+
+	case ABEQ, ABEQZ, ABGE, ABGEU, ABGEZ, ABGT, ABGTU, ABGTZ, ABLE, ABLEU, ABLEZ, ABLT, ABLTU, ABLTZ, ABNE, ABNEZ:
+		switch ins.as {
+		case ABEQZ:
+			ins.as, ins.rs1, ins.rs2 = ABEQ, REG_ZERO, u32(p.from.reg)
+		case ABGEZ:
+			ins.as, ins.rs1, ins.rs2 = ABGE, REG_ZERO, u32(p.from.reg)
+		case ABGT:
+			ins.as, ins.rs1, ins.rs2 = ABLT, u32(p.from.reg), u32(p.reg)
+		case ABGTU:
+			ins.as, ins.rs1, ins.rs2 = ABLTU, u32(p.from.reg), u32(p.reg)
+		case ABGTZ:
+			ins.as, ins.rs1, ins.rs2 = ABLT, u32(p.from.reg), REG_ZERO
+		case ABLE:
+			ins.as, ins.rs1, ins.rs2 = ABGE, u32(p.from.reg), u32(p.reg)
+		case ABLEU:
+			ins.as, ins.rs1, ins.rs2 = ABGEU, u32(p.from.reg), u32(p.reg)
+		case ABLEZ:
+			ins.as, ins.rs1, ins.rs2 = ABGE, u32(p.from.reg), REG_ZERO
+		case ABLTZ:
+			ins.as, ins.rs1, ins.rs2 = ABLT, REG_ZERO, u32(p.from.reg)
+		case ABNEZ:
+			ins.as, ins.rs1, ins.rs2 = ABNE, REG_ZERO, u32(p.from.reg)
+		}
+		ins.imm = p.to.offset
+
+	case AMOV, AMOVB, AMOVH, AMOVW, AMOVBU, AMOVHU, AMOVWU, AMOVF, AMOVD:
+		inss = instructionsForMOV(p)
+
+	case ALW, ALWU, ALH, ALHU, ALB, ALBU, ALD, AFLW, AFLD:
+		inss = instructionsForLoad(p, ins.as, p.from.reg)
+
+	case ASW, ASH, ASB, ASD, AFSW, AFSD:
+		inss = instructionsForStore(p, ins.as, p.to.reg)
+
+	case ALRW, ALRD:
+		// Set aq to use acquire access ordering
+		ins.funct7 = 2
+		ins.rs1, ins.rs2 = u32(p.from.reg), REG_ZERO
+
+	case AADDI, AANDI, AORI, AXORI:
+		inss = instructionsForOpImmediate(p, ins.as, p.reg)
+
+	case ASCW, ASCD:
+		// Set release access ordering
+		ins.funct7 = 1
+		ins.rd, ins.rs1, ins.rs2 = u32(p.regTo2), u32(p.to.reg), u32(p.from.reg)
+
+	case AAMOSWAPW, AAMOSWAPD, AAMOADDW, AAMOADDD, AAMOANDW, AAMOANDD, AAMOORW, AAMOORD,
+		AAMOXORW, AAMOXORD, AAMOMINW, AAMOMIND, AAMOMINUW, AAMOMINUD, AAMOMAXW, AAMOMAXD, AAMOMAXUW, AAMOMAXUD:
+		// Set aqrl to use acquire & release access ordering
+		ins.funct7 = 3
+		ins.rd, ins.rs1, ins.rs2 = u32(p.regTo2), u32(p.to.reg), u32(p.from.reg)
+
+	case AECALL, AEBREAK:
+		insEnc := encode(p.as)
+		if p.to.Type == obj.type_NONE {
+			ins.rd = REG_ZERO
+		}
+		ins.rs1 = REG_ZERO
+		ins.imm = insEnc.csr
+
+	case ARDCYCLE, ARDTIME, ARDINSTRET:
+		ins.as = ACSRRS
+		if p.to.Type == obj.type_NONE {
+			ins.rd = REG_ZERO
+		}
+		ins.rs1 = REG_ZERO
+		switch p.as {
+		case ARDCYCLE:
+			ins.imm = -1024
+		case ARDTIME:
+			ins.imm = -1023
+		case ARDINSTRET:
+			ins.imm = -1022
+		}
+
+	case ACSRC, ACSRRC, ACSRCI, ACSRRCI, ACSRR, ACSRS, ACSRSI, ACSRRS, ACSRRSI, ACSRRW, ACSRRWI, ACSRW, ACSRWI:
+		switch {
+		case ins.as == ACSRCI || (ins.as == ACSRC && p.from.Type == obj.type_CONST):
+			ins.as = ACSRRCI
+			ins.rd = REG_ZERO
+		case ins.as == ACSRC:
+			ins.as = ACSRRC
+			ins.rd = REG_ZERO
+		case ins.as == ACSRSI || (ins.as == ACSRS && p.from.Type == obj.type_CONST):
+			ins.as = ACSRRSI
+			ins.rd = REG_ZERO
+		case ins.as == ACSRS:
+			ins.as = ACSRRS
+			ins.rd = REG_ZERO
+		case ins.as == ACSRWI || (ins.as == ACSRW && p.from.Type == obj.type_CONST):
+			ins.as = ACSRRWI
+			ins.rd = REG_ZERO
+		case ins.as == ACSRW:
+			ins.as = ACSRRW
+			ins.rd = REG_ZERO
+		default:
+			if p.to.Type != obj.type_REG {
+				p.ctxt.diag("%v: needs an integer register output", p)
+				return nil
+			}
+		}
+
+		if len(p.restArgs) == 0 || p.restArgs[0].addr.Type != obj.type_SPECIAL {
+			p.ctxt.diag("%v: missing CSR name", p)
+			return nil
+		}
+		if ins.as == ACSRR {
+			ins.as = ACSRRS
+			ins.rs1 = REG_ZERO
+		} else if p.from.Type == obj.type_CONST {
+			imm := p.from.offset
+			if imm < 0 || imm >= 32 {
+				p.ctxt.diag("%v: immediate out of range 0 to 31", p)
+				return nil
+			}
+			ins.rs1 = u32(imm) + REG_ZERO
+		} else if p.from.Type == obj.type_REG {
+			ins.rs1 = u32(p.from.reg)
+		} else {
+			p.ctxt.diag("%v: integer register or immediate expected for 1st operand", p)
+			return nil
+		}
+		csrNum := SpecialOperand(p.restArgs[0].addr.offset).encode()
+		if csrNum >= 1<<12 {
+			p.ctxt.diag("%v: unknown CSR", p)
+			return nil
+		}
+		if _, ok := CSRs[u16(csrNum)]; !ok {
+			p.ctxt.diag("%v: unknown CSR", p)
+			return nil
+		}
+		ins.imm = i64(csrNum)
+		if ins.imm > 2047 {
+			ins.imm -= 4096
+		}
+		ins.rs2 = obj.reg_NONE
+
+	case AFENCE:
+		ins.rd, ins.rs1, ins.rs2 = REG_ZERO, REG_ZERO, obj.reg_NONE
+		if p.scond == fenceTsoSuffixBit {
+			if p.from.Type != obj.type_NONE || p.to.Type != obj.type_NONE {
+				p.ctxt.diag("FENCE.TSO must not have operands: %v", p)
+			}
+			// FENCE.TSO is encoded as a FENCE instruction with fm=1000(8), pred=RW(3), succ=RW(3)
+			ins.imm = signExtend((8<<8)|(3<<4)|3, 12)
+		} else {
+			pred, ok := encodeFenceOperand(&p.from)
+			if !ok {
+				p.ctxt.diag("invalid FENCE predecessor operand: %v", p)
+			}
+			succ, ok := encodeFenceOperand(&p.to)
+			if !ok {
+				p.ctxt.diag("invalid FENCE successor operand: %v", p)
+			}
+			// FENCE pred, succ
+			// pred(4 bits), succ(4 bits)
+			ins.imm = i64((pred << 4) | succ)
+		}
+
+	case APAUSE:
+		ins.as, ins.rd, ins.rs1, ins.rs2 = AFENCE, REG_ZERO, REG_ZERO, obj.reg_NONE
+		ins.imm = 0x010
+
+	case AFCVTWS, AFCVTLS, AFCVTWUS, AFCVTLUS, AFCVTWD, AFCVTLD, AFCVTWUD, AFCVTLUD:
+		// Set the default rounding mode in funct3 to round to zero.
+		if p.scond&rmSuffixBit == 0 {
+			ins.funct3 = u32(RM_RTZ)
+		} else {
+			ins.funct3 = u32(p.scond &^ rmSuffixBit)
+		}
+
+	case AFNES, AFNED:
+		// Replace FNE[SD] with FEQ[SD] and NOT.
+		if p.to.Type != obj.type_REG {
+			p.ctxt.diag("%v needs an integer register output", p)
+			return nil
+		}
+		if ins.as == AFNES {
+			ins.as = AFEQS
+		} else {
+			ins.as = AFEQD
+		}
+		ins2 := &Instruction(
+			as:  AXORI, // [bit] xor 1 = not [bit]
+			rd:  ins.rd,
+			rs1: ins.rd,
+			imm: 1,
+		)
+		inss = append(inss, ins2)
+
+	case AFSQRTS, AFSQRTD:
+		// These instructions expect a zero (i.e. float register 0)
+		// to be the second input operand.
+		ins.rs1 = u32(p.from.reg)
+		ins.rs2 = REG_F0
+
+	case AFMADDS, AFMSUBS, AFNMADDS, AFNMSUBS,
+		AFMADDD, AFMSUBD, AFNMADDD, AFNMSUBD:
+		// Swap the first two operands so that the operands are in the same
+		// order as they are in the specification: RS1, RS2, RS3, RD.
+		ins.rs1, ins.rs2 = ins.rs2, ins.rs1
+
+	case ANEG, ANEGW:
+		// NEG rs, rd -> SUB rs, X0, rd
+		ins.as = ASUB
+		if p.as == ANEGW {
+			ins.as = ASUBW
+		}
+		ins.rs1 = REG_ZERO
+		if ins.rd == obj.reg_NONE {
+			ins.rd = ins.rs2
+		}
+
+	case ANOT:
+		// NOT rs, rd -> XORI $-1, rs, rd
+		ins.as = AXORI
+		ins.rs1, ins.rs2 = u32(p.from.reg), obj.reg_NONE
+		if ins.rd == obj.reg_NONE {
+			ins.rd = ins.rs1
+		}
+		ins.imm = -1
+
+	case ASEQZ:
+		// SEQZ rs, rd -> SLTIU $1, rs, rd
+		ins.as = ASLTIU
+		ins.rs1, ins.rs2 = u32(p.from.reg), obj.reg_NONE
+		ins.imm = 1
+
+	case ASNEZ:
+		// SNEZ rs, rd -> SLTU rs, x0, rd
+		ins.as = ASLTU
+		ins.rs1 = REG_ZERO
+
+	case AFABSS:
+		// FABSS rs, rd -> FSGNJXS rs, rs, rd
+		ins.as = AFSGNJXS
+		ins.rs1 = u32(p.from.reg)
+
+	case AFABSD:
+		// FABSD rs, rd -> FSGNJXD rs, rs, rd
+		ins.as = AFSGNJXD
+		ins.rs1 = u32(p.from.reg)
+
+	case AFNEGS:
+		// FNEGS rs, rd -> FSGNJNS rs, rs, rd
+		ins.as = AFSGNJNS
+		ins.rs1 = u32(p.from.reg)
+
+	case AFNEGD:
+		// FNEGD rs, rd -> FSGNJND rs, rs, rd
+		ins.as = AFSGNJND
+		ins.rs1 = u32(p.from.reg)
+
+	case ACLW, ACLD, ACFLD:
+		ins.rs1, ins.rs2 = ins.rs2, obj.reg_NONE
+
+	case ACSW, ACSD, ACFSD:
+		ins.rs1, ins.rd = ins.rd, obj.reg_NONE
+		ins.imm = p.to.offset
+
+	case ACSWSP, ACSDSP, ACFSDSP:
+		ins.imm = p.to.offset
+
+	case ACANDI, ACSRLI, ACSRAI:
+		ins.rs1, ins.rd = ins.rd, ins.rs1
+
+	case ACBEQZ, ACBNEZ:
+		ins.rd, ins.rs1, ins.rs2 = obj.reg_NONE, u32(p.from.reg), obj.reg_NONE
+		ins.imm = p.to.offset
+
+	case ACJR:
+		ins.rd, ins.rs1 = obj.reg_NONE, u32(p.to.reg)
+
+	case ACJ:
+		ins.imm = p.to.offset
+
+	case ACNOP:
+		ins.rd, ins.rs1 = REG_ZERO, REG_ZERO
+
+	case AROL, AROLW, AROR, ARORW:
+		inss = instructionsForRotate(p, ins)
+
+	case ARORI:
+		if ins.imm < 0 || ins.imm > 63 {
+			p.ctxt.diag("%v: immediate out of range 0 to 63", p)
+		}
+		inss = instructionsForRotate(p, ins)
+
+	case ARORIW:
+		if ins.imm < 0 || ins.imm > 31 {
+			p.ctxt.diag("%v: immediate out of range 0 to 31", p)
+		}
+		inss = instructionsForRotate(p, ins)
+
+	case ASLLI, ASRLI, ASRAI:
+		if ins.imm < 0 || ins.imm > 63 {
+			p.ctxt.diag("%v: immediate out of range 0 to 63", p)
+		}
+
+	case ASLLIW, ASRLIW, ASRAIW:
+		if ins.imm < 0 || ins.imm > 31 {
+			p.ctxt.diag("%v: immediate out of range 0 to 31", p)
+		}
+
+	case ACLZ, ACLZW, ACTZ, ACTZW, ACPOP, ACPOPW, ASEXTB, ASEXTH, AZEXTH:
+		ins.rs1, ins.rs2 = u32(p.from.reg), obj.reg_NONE
+
+	case AORCB, AREV8:
+		ins.rd, ins.rs1, ins.rs2 = u32(p.to.reg), u32(p.from.reg), obj.reg_NONE
+
+	case AANDN, AORN:
+		if buildcfg.goriscv64 >= 22 {
+			// ANDN and ORN instructions are supported natively.
+			break
+		}
+		// ANDN -> (AND (NOT x) y)
+		// ORN  -> (OR  (NOT x) y)
+		bitwiseOp, notReg := AAND, ins.rd
+		if ins.as == AORN {
+			bitwiseOp = AOR
+		}
+		if ins.rs1 == notReg {
+			notReg = REG_TMP
+		}
+		inss = []*Instruction([
+			&Instruction(as: AXORI, rs1: ins.rs2, rs2: obj.reg_NONE, rd: notReg, imm: -1),
+			&Instruction(as: bitwiseOp, rs1: ins.rs1, rs2: notReg, rd: ins.rd),
+		])
+
+	case AXNOR:
+		if buildcfg.goriscv64 >= 22 {
+			// XNOR instruction is supported natively.
+			break
+		}
+		// XNOR -> (NOT (XOR x y))
+		ins.as = AXOR
+		inss = append(inss, &Instruction(as: AXORI, rs1: ins.rd, rs2: obj.reg_NONE, rd: ins.rd, imm: -1))
+
+	case AMIN, AMAX, AMINU, AMAXU:
+		inss = instructionsForMinMax(p, ins)
+
+	case AVSETVLI, AVSETIVLI:
+		ins.rs1, ins.rs2 = ins.rs2, obj.reg_NONE
+		vtype, err := encodeVectorType(p.restArgs[0].addr.offset, p.restArgs[1].addr.offset, p.restArgs[2].addr.offset, p.restArgs[3].addr.offset)
+		if err != nil {
+			p.ctxt.diag("%v: %v", p, err)
+		}
+		ins.imm = vtype
+		if ins.as == AVSETIVLI {
+			if p.from.Type != obj.type_CONST {
+				p.ctxt.diag("%v: expected immediate value", p)
+			}
+			ins.rs1 = u32(p.from.offset)
+		}
+
+	case AVLE8V, AVLE16V, AVLE32V, AVLE64V, AVSE8V, AVSE16V, AVSE32V, AVSE64V, AVLE8FFV, AVLE16FFV, AVLE32FFV, AVLE64FFV, AVLMV, AVSMV,
+		AVLSEG2E8V, AVLSEG3E8V, AVLSEG4E8V, AVLSEG5E8V, AVLSEG6E8V, AVLSEG7E8V, AVLSEG8E8V,
+		AVLSEG2E16V, AVLSEG3E16V, AVLSEG4E16V, AVLSEG5E16V, AVLSEG6E16V, AVLSEG7E16V, AVLSEG8E16V,
+		AVLSEG2E32V, AVLSEG3E32V, AVLSEG4E32V, AVLSEG5E32V, AVLSEG6E32V, AVLSEG7E32V, AVLSEG8E32V,
+		AVLSEG2E64V, AVLSEG3E64V, AVLSEG4E64V, AVLSEG5E64V, AVLSEG6E64V, AVLSEG7E64V, AVLSEG8E64V,
+		AVSSEG2E8V, AVSSEG3E8V, AVSSEG4E8V, AVSSEG5E8V, AVSSEG6E8V, AVSSEG7E8V, AVSSEG8E8V,
+		AVSSEG2E16V, AVSSEG3E16V, AVSSEG4E16V, AVSSEG5E16V, AVSSEG6E16V, AVSSEG7E16V, AVSSEG8E16V,
+		AVSSEG2E32V, AVSSEG3E32V, AVSSEG4E32V, AVSSEG5E32V, AVSSEG6E32V, AVSSEG7E32V, AVSSEG8E32V,
+		AVSSEG2E64V, AVSSEG3E64V, AVSSEG4E64V, AVSSEG5E64V, AVSSEG6E64V, AVSSEG7E64V, AVSSEG8E64V,
+		AVLSEG2E8FFV, AVLSEG3E8FFV, AVLSEG4E8FFV, AVLSEG5E8FFV, AVLSEG6E8FFV, AVLSEG7E8FFV, AVLSEG8E8FFV,
+		AVLSEG2E16FFV, AVLSEG3E16FFV, AVLSEG4E16FFV, AVLSEG5E16FFV, AVLSEG6E16FFV, AVLSEG7E16FFV, AVLSEG8E16FFV,
+		AVLSEG2E32FFV, AVLSEG3E32FFV, AVLSEG4E32FFV, AVLSEG5E32FFV, AVLSEG6E32FFV, AVLSEG7E32FFV, AVLSEG8E32FFV,
+		AVLSEG2E64FFV, AVLSEG3E64FFV, AVLSEG4E64FFV, AVLSEG5E64FFV, AVLSEG6E64FFV, AVLSEG7E64FFV, AVLSEG8E64FFV:
+		// Set mask bit
+		switch {
+		case ins.rs1 == obj.reg_NONE:
+			ins.funct7 |= 1 // unmasked
+		case ins.rs1 != REG_V0:
+			p.ctxt.diag("%v: invalid vector mask register", p)
+		}
+		ins.rd, ins.rs1, ins.rs2 = u32(p.to.reg), u32(p.from.reg), obj.reg_NONE
+
+	case AVLSE8V, AVLSE16V, AVLSE32V, AVLSE64V,
+		AVLUXEI8V, AVLUXEI16V, AVLUXEI32V, AVLUXEI64V, AVLOXEI8V, AVLOXEI16V, AVLOXEI32V, AVLOXEI64V,
+		AVLSSEG2E8V, AVLSSEG3E8V, AVLSSEG4E8V, AVLSSEG5E8V, AVLSSEG6E8V, AVLSSEG7E8V, AVLSSEG8E8V,
+		AVLSSEG2E16V, AVLSSEG3E16V, AVLSSEG4E16V, AVLSSEG5E16V, AVLSSEG6E16V, AVLSSEG7E16V, AVLSSEG8E16V,
+		AVLSSEG2E32V, AVLSSEG3E32V, AVLSSEG4E32V, AVLSSEG5E32V, AVLSSEG6E32V, AVLSSEG7E32V, AVLSSEG8E32V,
+		AVLSSEG2E64V, AVLSSEG3E64V, AVLSSEG4E64V, AVLSSEG5E64V, AVLSSEG6E64V, AVLSSEG7E64V, AVLSSEG8E64V,
+		AVLOXSEG2EI8V, AVLOXSEG3EI8V, AVLOXSEG4EI8V, AVLOXSEG5EI8V, AVLOXSEG6EI8V, AVLOXSEG7EI8V, AVLOXSEG8EI8V,
+		AVLOXSEG2EI16V, AVLOXSEG3EI16V, AVLOXSEG4EI16V, AVLOXSEG5EI16V, AVLOXSEG6EI16V, AVLOXSEG7EI16V, AVLOXSEG8EI16V,
+		AVLOXSEG2EI32V, AVLOXSEG3EI32V, AVLOXSEG4EI32V, AVLOXSEG5EI32V, AVLOXSEG6EI32V, AVLOXSEG7EI32V, AVLOXSEG8EI32V,
+		AVLOXSEG2EI64V, AVLOXSEG3EI64V, AVLOXSEG4EI64V, AVLOXSEG5EI64V, AVLOXSEG6EI64V, AVLOXSEG7EI64V, AVLOXSEG8EI64V,
+		AVLUXSEG2EI8V, AVLUXSEG3EI8V, AVLUXSEG4EI8V, AVLUXSEG5EI8V, AVLUXSEG6EI8V, AVLUXSEG7EI8V, AVLUXSEG8EI8V,
+		AVLUXSEG2EI16V, AVLUXSEG3EI16V, AVLUXSEG4EI16V, AVLUXSEG5EI16V, AVLUXSEG6EI16V, AVLUXSEG7EI16V, AVLUXSEG8EI16V,
+		AVLUXSEG2EI32V, AVLUXSEG3EI32V, AVLUXSEG4EI32V, AVLUXSEG5EI32V, AVLUXSEG6EI32V, AVLUXSEG7EI32V, AVLUXSEG8EI32V,
+		AVLUXSEG2EI64V, AVLUXSEG3EI64V, AVLUXSEG4EI64V, AVLUXSEG5EI64V, AVLUXSEG6EI64V, AVLUXSEG7EI64V, AVLUXSEG8EI64V:
+		// Set mask bit
+		switch {
+		case ins.rs3 == obj.reg_NONE:
+			ins.funct7 |= 1 // unmasked
+		case ins.rs3 != REG_V0:
+			p.ctxt.diag("%v: invalid vector mask register", p)
+		}
+		ins.rs1, ins.rs2, ins.rs3 = ins.rs2, ins.rs1, obj.reg_NONE
+
+	case AVSSE8V, AVSSE16V, AVSSE32V, AVSSE64V,
+		AVSUXEI8V, AVSUXEI16V, AVSUXEI32V, AVSUXEI64V, AVSOXEI8V, AVSOXEI16V, AVSOXEI32V, AVSOXEI64V,
+		AVSSSEG2E8V, AVSSSEG3E8V, AVSSSEG4E8V, AVSSSEG5E8V, AVSSSEG6E8V, AVSSSEG7E8V, AVSSSEG8E8V,
+		AVSSSEG2E16V, AVSSSEG3E16V, AVSSSEG4E16V, AVSSSEG5E16V, AVSSSEG6E16V, AVSSSEG7E16V, AVSSSEG8E16V,
+		AVSSSEG2E32V, AVSSSEG3E32V, AVSSSEG4E32V, AVSSSEG5E32V, AVSSSEG6E32V, AVSSSEG7E32V, AVSSSEG8E32V,
+		AVSSSEG2E64V, AVSSSEG3E64V, AVSSSEG4E64V, AVSSSEG5E64V, AVSSSEG6E64V, AVSSSEG7E64V, AVSSSEG8E64V,
+		AVSOXSEG2EI8V, AVSOXSEG3EI8V, AVSOXSEG4EI8V, AVSOXSEG5EI8V, AVSOXSEG6EI8V, AVSOXSEG7EI8V, AVSOXSEG8EI8V,
+		AVSOXSEG2EI16V, AVSOXSEG3EI16V, AVSOXSEG4EI16V, AVSOXSEG5EI16V, AVSOXSEG6EI16V, AVSOXSEG7EI16V, AVSOXSEG8EI16V,
+		AVSOXSEG2EI32V, AVSOXSEG3EI32V, AVSOXSEG4EI32V, AVSOXSEG5EI32V, AVSOXSEG6EI32V, AVSOXSEG7EI32V, AVSOXSEG8EI32V,
+		AVSOXSEG2EI64V, AVSOXSEG3EI64V, AVSOXSEG4EI64V, AVSOXSEG5EI64V, AVSOXSEG6EI64V, AVSOXSEG7EI64V, AVSOXSEG8EI64V,
+		AVSUXSEG2EI8V, AVSUXSEG3EI8V, AVSUXSEG4EI8V, AVSUXSEG5EI8V, AVSUXSEG6EI8V, AVSUXSEG7EI8V, AVSUXSEG8EI8V,
+		AVSUXSEG2EI16V, AVSUXSEG3EI16V, AVSUXSEG4EI16V, AVSUXSEG5EI16V, AVSUXSEG6EI16V, AVSUXSEG7EI16V, AVSUXSEG8EI16V,
+		AVSUXSEG2EI32V, AVSUXSEG3EI32V, AVSUXSEG4EI32V, AVSUXSEG5EI32V, AVSUXSEG6EI32V, AVSUXSEG7EI32V, AVSUXSEG8EI32V,
+		AVSUXSEG2EI64V, AVSUXSEG3EI64V, AVSUXSEG4EI64V, AVSUXSEG5EI64V, AVSUXSEG6EI64V, AVSUXSEG7EI64V, AVSUXSEG8EI64V:
+		// Set mask bit
+		switch {
+		case ins.rs3 == obj.reg_NONE:
+			ins.funct7 |= 1 // unmasked
+		case ins.rs3 != REG_V0:
+			p.ctxt.diag("%v: invalid vector mask register", p)
+		}
+		ins.rd, ins.rs1, ins.rs2, ins.rs3 = ins.rs2, ins.rd, ins.rs1, obj.reg_NONE
+
+	case AVL1RV, AVL1RE8V, AVL1RE16V, AVL1RE32V, AVL1RE64V, AVL2RV, AVL2RE8V, AVL2RE16V, AVL2RE32V, AVL2RE64V,
+		AVL4RV, AVL4RE8V, AVL4RE16V, AVL4RE32V, AVL4RE64V, AVL8RV, AVL8RE8V, AVL8RE16V, AVL8RE32V, AVL8RE64V:
+		switch ins.as {
+		case AVL1RV:
+			ins.as = AVL1RE8V
+		case AVL2RV:
+			ins.as = AVL2RE8V
+		case AVL4RV:
+			ins.as = AVL4RE8V
+		case AVL8RV:
+			ins.as = AVL8RE8V
+		}
+		if ins.rs1 != obj.reg_NONE {
+			p.ctxt.diag("%v: too many operands for instruction", p)
+		}
+		ins.rd, ins.rs1, ins.rs2 = u32(p.to.reg), u32(p.from.reg), obj.reg_NONE
+
+	case AVS1RV, AVS2RV, AVS4RV, AVS8RV:
+		if ins.rs1 != obj.reg_NONE {
+			p.ctxt.diag("%v: too many operands for instruction", p)
+		}
+		ins.rd, ins.rs1, ins.rs2 = u32(p.to.reg), u32(p.from.reg), obj.reg_NONE
+
+	case AVADDVV, AVADDVX, AVSUBVV, AVSUBVX, AVRSUBVX, AVWADDUVV, AVWADDUVX, AVWSUBUVV, AVWSUBUVX,
+		AVWADDVV, AVWADDVX, AVWSUBVV, AVWSUBVX, AVWADDUWV, AVWADDUWX, AVWSUBUWV, AVWSUBUWX,
+		AVWADDWV, AVWADDWX, AVWSUBWV, AVWSUBWX, AVANDVV, AVANDVX, AVORVV, AVORVX, AVXORVV, AVXORVX,
+		AVSLLVV, AVSLLVX, AVSRLVV, AVSRLVX, AVSRAVV, AVSRAVX,
+		AVMSEQVV, AVMSEQVX, AVMSNEVV, AVMSNEVX, AVMSLTUVV, AVMSLTUVX, AVMSLTVV, AVMSLTVX,
+		AVMSLEUVV, AVMSLEUVX, AVMSLEVV, AVMSLEVX, AVMSGTUVX, AVMSGTVX,
+		AVMINUVV, AVMINUVX, AVMINVV, AVMINVX, AVMAXUVV, AVMAXUVX, AVMAXVV, AVMAXVX,
+		AVMULVV, AVMULVX, AVMULHVV, AVMULHVX, AVMULHUVV, AVMULHUVX, AVMULHSUVV, AVMULHSUVX,
+		AVDIVUVV, AVDIVUVX, AVDIVVV, AVDIVVX, AVREMUVV, AVREMUVX, AVREMVV, AVREMVX,
+		AVWMULVV, AVWMULVX, AVWMULUVV, AVWMULUVX, AVWMULSUVV, AVWMULSUVX, AVNSRLWV, AVNSRLWX, AVNSRAWV, AVNSRAWX,
+		AVSADDUVV, AVSADDUVX, AVSADDUVI, AVSADDVV, AVSADDVX, AVSADDVI, AVSSUBUVV, AVSSUBUVX, AVSSUBVV, AVSSUBVX,
+		AVAADDUVV, AVAADDUVX, AVAADDVV, AVAADDVX, AVASUBUVV, AVASUBUVX, AVASUBVV, AVASUBVX,
+		AVSMULVV, AVSMULVX, AVSSRLVV, AVSSRLVX, AVSSRLVI, AVSSRAVV, AVSSRAVX, AVSSRAVI,
+		AVNCLIPUWV, AVNCLIPUWX, AVNCLIPUWI, AVNCLIPWV, AVNCLIPWX, AVNCLIPWI,
+		AVFADDVV, AVFADDVF, AVFSUBVV, AVFSUBVF, AVFRSUBVF,
+		AVFWADDVV, AVFWADDVF, AVFWSUBVV, AVFWSUBVF, AVFWADDWV, AVFWADDWF, AVFWSUBWV, AVFWSUBWF,
+		AVFMULVV, AVFMULVF, AVFDIVVV, AVFDIVVF, AVFRDIVVF, AVFWMULVV, AVFWMULVF,
+		AVFMINVV, AVFMINVF, AVFMAXVV, AVFMAXVF,
+		AVFSGNJVV, AVFSGNJVF, AVFSGNJNVV, AVFSGNJNVF, AVFSGNJXVV, AVFSGNJXVF,
+		AVMFEQVV, AVMFEQVF, AVMFNEVV, AVMFNEVF, AVMFLTVV, AVMFLTVF, AVMFLEVV, AVMFLEVF, AVMFGTVF, AVMFGEVF,
+		AVREDSUMVS, AVREDMAXUVS, AVREDMAXVS, AVREDMINUVS, AVREDMINVS, AVREDANDVS, AVREDORVS, AVREDXORVS,
+		AVWREDSUMUVS, AVWREDSUMVS, AVFREDOSUMVS, AVFREDUSUMVS, AVFREDMAXVS, AVFREDMINVS, AVFWREDOSUMVS, AVFWREDUSUMVS,
+		AVSLIDEUPVX, AVSLIDEDOWNVX, AVSLIDE1UPVX, AVFSLIDE1UPVF, AVSLIDE1DOWNVX, AVFSLIDE1DOWNVF,
+		AVRGATHERVV, AVRGATHEREI16VV, AVRGATHERVX,
+		AVANDNVV, AVANDNVX, AVROLVV, AVROLVX, AVRORVV, AVRORVX,
+		AVWSLLVV, AVWSLLVX, AVCLMULVV, AVCLMULVX, AVCLMULHVV, AVCLMULHVX:
+		// Set mask bit
+		switch {
+		case ins.rs3 == obj.reg_NONE:
+			ins.funct7 |= 1 // unmasked
+		case ins.rs3 != REG_V0:
+			p.ctxt.diag("%v: invalid vector mask register", p)
+		}
+		ins.rd, ins.rs1, ins.rs2, ins.rs3 = u32(p.to.reg), u32(p.from.reg), u32(p.reg), obj.reg_NONE
+
+	case AVFMACCVV, AVFMACCVF, AVFNMACCVV, AVFNMACCVF, AVFMSACVV, AVFMSACVF, AVFNMSACVV, AVFNMSACVF,
+		AVFMADDVV, AVFMADDVF, AVFNMADDVV, AVFNMADDVF, AVFMSUBVV, AVFMSUBVF, AVFNMSUBVV, AVFNMSUBVF,
+		AVFWMACCVV, AVFWMACCVF, AVFWNMACCVV, AVFWNMACCVF, AVFWMSACVV, AVFWMSACVF, AVFWNMSACVV, AVFWNMSACVF,
+		AVMACCVV, AVMACCVX, AVNMSACVV, AVNMSACVX, AVMADDVV, AVMADDVX, AVNMSUBVV, AVNMSUBVX,
+		AVWMACCUVV, AVWMACCUVX, AVWMACCVV, AVWMACCVX, AVWMACCSUVV, AVWMACCSUVX, AVWMACCUSVX:
+		switch {
+		case ins.rs3 == obj.reg_NONE:
+			ins.funct7 |= 1 // unmasked
+		case ins.rs3 != REG_V0:
+			p.ctxt.diag("%v: invalid vector mask register", p)
+		}
+		ins.rd, ins.rs1, ins.rs2, ins.rs3 = u32(p.to.reg), u32(p.reg), u32(p.from.reg), obj.reg_NONE
+
+	case AVADDVI, AVRSUBVI, AVANDVI, AVORVI, AVXORVI, AVMSEQVI, AVMSNEVI, AVMSLEUVI, AVMSLEVI, AVMSGTUVI, AVMSGTVI,
+		AVSLLVI, AVSRLVI, AVSRAVI, AVNSRLWI, AVNSRAWI, AVRGATHERVI, AVSLIDEUPVI, AVSLIDEDOWNVI,
+		AVRORVI, AVWSLLVI:
+		// Set mask bit
+		switch {
+		case ins.rs3 == obj.reg_NONE:
+			ins.funct7 |= 1 // unmasked
+		case ins.rs3 != REG_V0:
+			p.ctxt.diag("%v: invalid vector mask register", p)
+		}
+		ins.rd, ins.rs1, ins.rs2, ins.rs3 = u32(p.to.reg), obj.reg_NONE, u32(p.reg), obj.reg_NONE
+
+	case AVZEXTVF2, AVSEXTVF2, AVZEXTVF4, AVSEXTVF4, AVZEXTVF8, AVSEXTVF8,
+		AVFSQRTV, AVFRSQRT7V, AVFREC7V, AVFCLASSV,
+		AVFCVTXUFV, AVFCVTXFV, AVFCVTRTZXUFV, AVFCVTRTZXFV, AVFCVTFXUV, AVFCVTFXV,
+		AVFWCVTXUFV, AVFWCVTXFV, AVFWCVTRTZXUFV, AVFWCVTRTZXFV, AVFWCVTFXUV, AVFWCVTFXV,
+		AVFWCVTFFV, AVFNCVTXUFW, AVFNCVTXFW, AVFNCVTRTZXUFW, AVFNCVTRTZXFW, AVFNCVTFXUW,
+		AVFNCVTFXW, AVFNCVTFFW, AVFNCVTRODFFW,
+		AVBREVV, AVBREV8V, AVREV8V, AVCLZV, AVCTZV, AVCPOPV:
+		// Set mask bit
+		switch {
+		case ins.rs1 == obj.reg_NONE:
+			ins.funct7 |= 1 // unmasked
+		case ins.rs1 != REG_V0:
+			p.ctxt.diag("%v: invalid vector mask register", p)
+		}
+		ins.rs1 = obj.reg_NONE
+
+	case AVMVVV, AVMVVX:
+		if ins.rs1 != obj.reg_NONE {
+			p.ctxt.diag("%v: too many operands for instruction", p)
+		}
+		ins.rd, ins.rs1, ins.rs2 = u32(p.to.reg), u32(p.from.reg), REG_V0
+
+	case AVMVVI:
+		if ins.rs1 != obj.reg_NONE {
+			p.ctxt.diag("%v: too many operands for instruction", p)
+		}
+		ins.rd, ins.rs1, ins.rs2 = u32(p.to.reg), obj.reg_NONE, REG_V0
+
+	case AVFMVVF:
+		ins.funct7 |= 1 // unmasked
+		ins.rd, ins.rs1, ins.rs2 = u32(p.to.reg), u32(p.from.reg), REG_V0
+
+	case AVADCVIM, AVADCVVM, AVADCVXM, AVSBCVVM, AVSBCVXM:
+		if ins.rd == REG_V0 {
+			p.ctxt.diag("%v: invalid destination register V0", p)
+		}
+		{
+if ins.rs3 != REG_V0 {
+			p.ctxt.diag("%v: invalid vector mask register", p)
+		}
+		ins.rd, ins.rs1, ins.rs2, ins.rs3 = u32(p.to.reg), u32(p.from.reg), u32(p.reg), obj.reg_NONE
+}
+
+	case AVMADCVVM, AVMADCVXM, AVMSBCVVM, AVMSBCVXM, AVMADCVIM, AVMERGEVVM, AVMERGEVXM, AVMERGEVIM, AVFMERGEVFM:
+		if ins.rs3 != REG_V0 {
+			p.ctxt.diag("%v: invalid vector mask register", p)
+		}
+		ins.rd, ins.rs1, ins.rs2, ins.rs3 = u32(p.to.reg), u32(p.from.reg), u32(p.reg), obj.reg_NONE
+
+	case AVMADCVV, AVMADCVX, AVMSBCVV, AVMSBCVX, AVMADCVI:
+		ins.rd, ins.rs1, ins.rs2 = u32(p.to.reg), u32(p.from.reg), u32(p.reg)
+
+	case AVNEGV, AVWCVTXXV, AVWCVTUXXV, AVNCVTXXW:
+		// Set mask bit
+		switch {
+		case ins.rs1 == obj.reg_NONE:
+			ins.funct7 |= 1 // unmasked
+		case ins.rs1 != REG_V0:
+			p.ctxt.diag("%v: invalid vector mask register", p)
+		}
+		switch ins.as {
+		case AVNEGV:
+			ins.as = AVRSUBVX
+		case AVWCVTXXV:
+			ins.as = AVWADDVX
+		case AVWCVTUXXV:
+			ins.as = AVWADDUVX
+		case AVNCVTXXW:
+			ins.as = AVNSRLWX
+		}
+		ins.rd, ins.rs1, ins.rs2 = u32(p.to.reg), REG_X0, u32(p.from.reg)
+
+	case AVNOTV:
+		// Set mask bit
+		switch {
+		case ins.rs1 == obj.reg_NONE:
+			ins.funct7 |= 1 // unmasked
+		case ins.rs1 != REG_V0:
+			p.ctxt.diag("%v: invalid vector mask register", p)
+		}
+		ins.as = AVXORVI
+		ins.rd, ins.rs1, ins.rs2, ins.imm = u32(p.to.reg), obj.reg_NONE, u32(p.from.reg), -1
+
+	case AVMSGTVV, AVMSGTUVV, AVMSGEVV, AVMSGEUVV, AVMFGTVV, AVMFGEVV:
+		// Set mask bit
+		switch {
+		case ins.rs3 == obj.reg_NONE:
+			ins.funct7 |= 1 // unmasked
+		case ins.rs3 != REG_V0:
+			p.ctxt.diag("%v: invalid vector mask register", p)
+		}
+		switch ins.as {
+		case AVMSGTVV:
+			ins.as = AVMSLTVV
+		case AVMSGTUVV:
+			ins.as = AVMSLTUVV
+		case AVMSGEVV:
+			ins.as = AVMSLEVV
+		case AVMSGEUVV:
+			ins.as = AVMSLEUVV
+		case AVMFGTVV:
+			ins.as = AVMFLTVV
+		case AVMFGEVV:
+			ins.as = AVMFLEVV
+		}
+		ins.rd, ins.rs1, ins.rs2, ins.rs3 = u32(p.to.reg), u32(p.reg), u32(p.from.reg), obj.reg_NONE
+
+	case AVMSLTVI, AVMSLTUVI, AVMSGEVI, AVMSGEUVI:
+		// Set mask bit
+		switch {
+		case ins.rs3 == obj.reg_NONE:
+			ins.funct7 |= 1 // unmasked
+		case ins.rs3 != REG_V0:
+			p.ctxt.diag("%v: invalid vector mask register", p)
+		}
+		switch ins.as {
+		case AVMSLTVI:
+			ins.as = AVMSLEVI
+		case AVMSLTUVI:
+			ins.as = AVMSLEUVI
+		case AVMSGEVI:
+			ins.as = AVMSGTVI
+		case AVMSGEUVI:
+			ins.as = AVMSGTUVI
+		}
+		ins.rd, ins.rs1, ins.rs2, ins.rs3, ins.imm = u32(p.to.reg), obj.reg_NONE, u32(p.reg), obj.reg_NONE, ins.imm-1
+
+	case AVFABSV, AVFNEGV:
+		// Set mask bit
+		switch {
+		case ins.rs1 == obj.reg_NONE:
+			ins.funct7 |= 1 // unmasked
+		case ins.rs1 != REG_V0:
+			p.ctxt.diag("%v: invalid vector mask register", p)
+		}
+		switch ins.as {
+		case AVFABSV:
+			ins.as = AVFSGNJXVV
+		case AVFNEGV:
+			ins.as = AVFSGNJNVV
+		}
+		ins.rd, ins.rs1, ins.rs2 = u32(p.to.reg), u32(p.from.reg), u32(p.from.reg)
+
+	case AVMANDMM, AVMNANDMM, AVMANDNMM, AVMXORMM, AVMORMM, AVMNORMM, AVMORNMM, AVMXNORMM, AVMMVM, AVMNOTM, AVCOMPRESSVM:
+		ins.rd, ins.rs1, ins.rs2 = u32(p.to.reg), u32(p.from.reg), u32(p.reg)
+		switch ins.as {
+		case AVMMVM:
+			ins.as, ins.rs2 = AVMANDMM, ins.rs1
+		case AVMNOTM:
+			ins.as, ins.rs2 = AVMNANDMM, ins.rs1
+		}
+
+	case AVMCLRM, AVMSETM:
+		ins.rd, ins.rs1, ins.rs2 = u32(p.from.reg), u32(p.from.reg), u32(p.from.reg)
+		switch ins.as {
+		case AVMCLRM:
+			ins.as = AVMXORMM
+		case AVMSETM:
+			ins.as = AVMXNORMM
+		}
+
+	case AVCPOPM, AVFIRSTM, AVMSBFM, AVMSIFM, AVMSOFM, AVIOTAM:
+		// Set mask bit
+		switch {
+		case ins.rs1 == obj.reg_NONE:
+			ins.funct7 |= 1 // unmasked
+		case ins.rs1 != REG_V0:
+			p.ctxt.diag("%v: invalid vector mask register", p)
+		}
+		ins.rs1 = obj.reg_NONE
+
+	case AVIDV:
+		// Set mask bit
+		switch {
+		case ins.rd == obj.reg_NONE:
+			ins.funct7 |= 1 // unmasked
+		case ins.rd != obj.reg_NONE && ins.rs2 != REG_V0:
+			p.ctxt.diag("%v: invalid vector mask register", p)
+		}
+		if ins.rd == obj.reg_NONE {
+			ins.rd = u32(p.from.reg)
+		}
+		ins.rs1, ins.rs2 = obj.reg_NONE, REG_V0
+	}
+
+	// Only compress instructions when there is no relocation, since
+	// relocation relies on knowledge about the exact instructions that
+	// are in use.
+	if compress && p.mark&NEED_RELOC == 0 {
+		for _, ins := range inss {
+			ins.compress()
+		}
+	}
+
+	for _, ins := range inss {
+		ins.p = p
+	}
+
+	return inss
+}
+
+// assemble emits machine code.
+// It is called at the very end of the assembly process.
+fn assemble(ctxt *obj.Link, cursym *obj.LSym, newprog obj.ProgAlloc) {
+	if ctxt.retpoline {
+		ctxt.diag("-spectre=ret not supported on riscv")
+		ctxt.retpoline = false // don't keep printing
+	}
+
+	// If errors were encountered during preprocess/validation, proceeding
+	// and attempting to encode said instructions will only lead to panics.
+	if ctxt.errors > 0 {
+		return
+	}
+
+	for p := cursym.Func().text; p != nil; p = p.link {
+		switch p.as {
+		case AJAL:
+			if p.mark&NEED_JAL_RELOC == NEED_JAL_RELOC {
+				cursym.addRel(ctxt, obj.Reloc(
+					Type: objabi.r_RISCV_JAL,
+					off:  i32(p.pc),
+					siz:  4,
+					sym:  p.to.sym,
+					add:  p.to.offset,
+				))
+			}
+
+		case ACJALR, AJALR:
+			if p.to.sym != nil {
+				ctxt.diag("%v: unexpected AJALR with to symbol", p)
+			}
+
+		case AAUIPC, AMOV, AMOVB, AMOVH, AMOVW, AMOVBU, AMOVHU, AMOVWU, AMOVF, AMOVD:
+			var addr *obj.Addr
+			var rt objabi.RelocType
+			if p.mark&NEED_CALL_RELOC == NEED_CALL_RELOC {
+				rt = objabi.r_RISCV_CALL
+				addr = &p.from
+			} else if p.mark&NEED_PCREL_ITYPE_RELOC == NEED_PCREL_ITYPE_RELOC {
+				rt = objabi.r_RISCV_PCREL_ITYPE
+				addr = &p.from
+			} else if p.mark&NEED_PCREL_STYPE_RELOC == NEED_PCREL_STYPE_RELOC {
+				rt = objabi.r_RISCV_PCREL_STYPE
+				addr = &p.to
+			} else if p.mark&NEED_GOT_PCREL_ITYPE_RELOC == NEED_GOT_PCREL_ITYPE_RELOC {
+				rt = objabi.r_RISCV_GOT_PCREL_ITYPE
+				addr = &p.from
+			} else {
+				break
+			}
+			if p.as == AAUIPC {
+				if p.link == nil {
+					ctxt.diag("AUIPC needing PC-relative reloc missing following instruction")
+					break
+				}
+				addr = &p.restArgs[0].addr
+			}
+			if addr.sym == nil {
+				ctxt.diag("PC-relative relocation missing symbol")
+				break
+			}
+			if addr.sym.Type == objabi.stlsbss {
+				if ctxt.flag_shared {
+					rt = objabi.r_RISCV_TLS_IE
+				} else {
+					rt = objabi.r_RISCV_TLS_LE
+				}
+			}
+
+			cursym.addRel(ctxt, obj.Reloc(
+				Type: rt,
+				off:  i32(p.pc),
+				siz:  8,
+				sym:  addr.sym,
+				add:  addr.offset,
+			))
+
+		case obj.apcalign:
+			alignedValue := p.from.offset
+			v := pcAlignPadLength(p.pc, alignedValue)
+			offset := p.pc
+			for ; v >= 4; v -= 4 {
+				// NOP (ADDI $0, X0, X0)
+				cursym.writeBytes(ctxt, offset, []byte([0x13, 0x00, 0x00, 0x00]))
+				offset += 4
+			}
+			if v == 2 {
+				// CNOP
+				cursym.writeBytes(ctxt, offset, []byte([0x01, 0x00]))
+				offset += 2
+			} else if v != 0 {
+				ctxt.diag("bad PCALIGN pad length")
+			}
+			continue
+		}
+
+		offset := p.pc
+		for _, ins := range instructionsForProg(p, ctxt.compressInstructions) {
+			if ic, err := ins.encode(); err == nil {
+				cursym.writeInt(ctxt, offset, ins.length(), i64(ic))
+				offset += i64(ins.length())
+			}
+			if ins.usesRegTmp() {
+				p.mark |= USES_REG_TMP
+			}
+		}
+	}
+
+	obj.markUnsafePoints(ctxt, cursym.Func().text, newprog, isUnsafePoint, nil)
+}
+
+fn isUnsafePoint(p *obj.Prog) bool {
+	return p.mark&USES_REG_TMP == USES_REG_TMP || p.from.reg == REG_TMP || p.to.reg == REG_TMP || p.reg == REG_TMP
+}
+
+pub fn parseSuffix(prog *obj.Prog, cond string) (err error) {
+	cond_ := cond
+	cond_ = strings.trimPrefix(cond_, ".")
+	switch prog.as {
+	case AFCVTWS, AFCVTLS, AFCVTWUS, AFCVTLUS, AFCVTWD, AFCVTLD, AFCVTWUD, AFCVTLUD:
+		prog.scond, err = rmSuffixEncode(cond_)
+	case AFENCE:
+		if cond_ == "TSO" {
+			prog.scond = fenceTsoSuffixBit
+		} else {
+			err = fmt.errorf("unrecognized suffix .%q", cond_)
+		}
+	default:
+		if cond_ != "" {
+			err = fmt.errorf("unrecognized suffix .%q", cond_)
+		}
+	}
+	return
+}
+
+pub var linkRISCV64 = obj.LinkArch(
+	arch:           sys.archRISCV64,
+	init:           buildop,
+	preprocess:     preprocess,
+	assemble:       assemble,
+	progedit:       progedit,
+	unaryDst:       unaryDst,
+	dwarfRegisters: RISCV64DWARFRegisters,
+)

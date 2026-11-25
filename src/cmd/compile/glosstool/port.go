@@ -37,6 +37,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -692,6 +693,27 @@ func (p *porter) planMethods(named *types2.Named) {
 		p.renamed[m] = c
 		p.pubMeths[p.baseName(named)+"."+c] = true
 	}
+	// So does one named like an exported method that embedding promotes
+	// (asm's Input.line and the Line of its Stack): the forwarder of the
+	// promoted method takes the name.
+	if st, ok := named.Underlying().(*types2.Struct); ok {
+		for _, cand := range promotedCandidates(st, 0) {
+			if !isExportedName(cand) || names[cand] {
+				continue
+			}
+			c := lowerCamel(cand)
+			if !names[c] {
+				continue
+			}
+			for i := range named.NumMethods() {
+				if other := named.Method(i); other.Name() == c {
+					if _, done := p.renamed[other]; !done && !names[c+"Impl"] {
+						p.renamed[other] = c + "Impl"
+					}
+				}
+			}
+		}
+	}
 }
 
 func (p *porter) planFields(st *types2.Struct, methodNames map[string]bool) {
@@ -845,10 +867,13 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 	p.needSys = false
 	// gloss/sys is sys, or glosssys if the file imports another sys
 	// (cmd/internal/sys).
+	// (In any file of the package: methods move between files.)
 	p.glossSys = "sys"
-	for _, d := range f.ast.DeclList {
-		if id, ok := d.(*syntax.ImportDecl); ok && id.Path != nil && id.Path.Value != `"gloss/sys"` && (strings.HasSuffix(id.Path.Value, `/sys"`) || id.LocalPkgName != nil && id.LocalPkgName.Value == "sys") {
-			p.glossSys = "glosssys"
+	for _, pf := range p.files {
+		for _, d := range pf.ast.DeclList {
+			if id, ok := d.(*syntax.ImportDecl); ok && id.Path != nil && id.Path.Value != `"gloss/sys"` && (strings.HasSuffix(id.Path.Value, `/sys"`) || id.LocalPkgName != nil && id.LocalPkgName.Value == "sys") {
+				p.glossSys = "glosssys"
+			}
 		}
 	}
 	p.closers = map[int]int{}
@@ -866,7 +891,7 @@ func (p *porter) renamePass(f *portFile) ([]byte, error) {
 	// dot imports import "path" as *.
 	for _, d := range f.ast.DeclList {
 		id, ok := d.(*syntax.ImportDecl)
-		if !ok || id.Path == nil || id.LocalPkgName == nil || id.LocalPkgName.Value == "_" {
+		if !ok || id.Path == nil || id.LocalPkgName == nil {
 			continue
 		}
 		name := id.LocalPkgName.Value
@@ -1223,6 +1248,10 @@ func (p *porter) copyChangedParams(x *fixer, recv *syntax.Field, ftype *syntax.F
 		fmt.Fprintf(&decls, "\n\t%s := %s", c, pname)
 	}
 	o := x.off(body.Pos()) + 1 // after {
+	if len(body.List) > 0 && body.List[0].Pos().Line() == body.Pos().Line() {
+		// { return f(p) } on one line: the copies end their statements.
+		decls.WriteString("\n\t")
+	}
 	x.replace(o, o, decls.String())
 }
 
@@ -1377,11 +1406,14 @@ func (p *porter) promoted(x *fixer, sel *syntax.SelectorExpr) {
 		f := st.Field(i)
 		if !f.Embedded() || f.Pkg() != nil && !p.ported(f.Pkg().Path()) {
 			// (A Go type keeps its embedding: the selection is promoted
-			// in Gloss too.)
-			return
+			// in Gloss too, from there.)
+			break
 		}
 		path = append(path, embeddedName(f))
 		t = f.Type()
+	}
+	if len(path) == 0 {
+		return
 	}
 	e := x.end(sel.X)
 	x.replace(e, e, "."+strings.Join(path, "."))
@@ -1442,6 +1474,10 @@ func (p *porter) forwardMethods(x *fixer, f *portFile) {
 		// The Gloss names the type's own methods and fields take.
 		for i := range named.NumMethods() {
 			m := named.Method(i)
+			if r, ok := p.renamed[m]; ok {
+				seen[r] = true // (line is lineImpl: Line is forwarded)
+				continue
+			}
 			seen[m.Name()], seen[lowerCamel(m.Name())] = true, true
 		}
 		st := named.Underlying().(*types2.Struct)
@@ -2789,6 +2825,7 @@ func portFixImports(dir string) {
 	}
 	var files []*fileImports
 	all := map[string]string{} // local name -> import path
+	aliasOf := map[string]bool{} // local names that rename their packages
 	declared := map[string]bool{}
 	for _, name := range names {
 		src, err := os.ReadFile(name)
@@ -2806,7 +2843,7 @@ func portFixImports(dir string) {
 		for _, d := range f.DeclList {
 			switch d := d.(type) {
 			case *syntax.ImportDecl:
-				if d.Path == nil || d.LocalPkgName != nil || len(d.Names) > 0 || d.All {
+				if d.Path == nil || len(d.Names) > 0 || d.All {
 					continue
 				}
 				path, err := strconv.Unquote(d.Path.Value)
@@ -2814,6 +2851,13 @@ func portFixImports(dir string) {
 					continue
 				}
 				local := path[strings.LastIndex(path, "/")+1:]
+				if d.LocalPkgName != nil {
+					if d.LocalPkgName.Value == "_" || d.LocalPkgName.Value == "." {
+						continue
+					}
+					local = d.LocalPkgName.Value // import "p" as name
+					aliasOf[local] = true
+				}
 				fi.names[local] = d
 				all[local] = path
 			case *syntax.TypeDecl:
@@ -2845,7 +2889,11 @@ func portFixImports(dir string) {
 	for _, fi := range files {
 		x := newFixer(fi.src)
 		changed := false
+		linkname := bytes.Contains(fi.src, []byte("//go:linkname"))
 		for local, d := range fi.names {
+			if linkname && local == "unsafe" {
+				continue // //go:linkname needs unsafe imported
+			}
 			if !fi.used[local] {
 				// import "p": the whole line.
 				start := x.off(d.Pos())
@@ -2867,7 +2915,7 @@ func portFixImports(dir string) {
 			if _, ok := fi.names[local]; ok || declared[local] {
 				continue
 			}
-			if path, ok := all[local]; ok {
+			if path, ok := all[local]; ok && !slices.Contains(add, path) {
 				add = append(add, path)
 			}
 		}
@@ -2880,6 +2928,12 @@ func portFixImports(dir string) {
 			var b strings.Builder
 			for _, path := range add {
 				b.WriteString("\nimport " + strconv.Quote(path))
+				for local, pth := range all {
+					if pth == path && aliasOf[local] && fi.used[local] {
+						b.WriteString(" as " + local)
+						break
+					}
+				}
 			}
 			if e == 0 {
 				x.replace(0, 0, strings.TrimPrefix(b.String(), "\n")+"\n")

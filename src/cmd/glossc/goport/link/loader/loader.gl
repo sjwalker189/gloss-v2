@@ -1,0 +1,3127 @@
+// Copyright 2019 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package loader
+
+import (
+	"bytes"
+	"cmd/glossc/internal/bio"
+	"cmd/glossc/internal/goobj"
+	"cmd/glossc/internal/obj"
+	"cmd/glossc/internal/objabi"
+	"cmd/glossc/internal/sys"
+	"cmd/glossc/goport/link/sym"
+	"debug/elf"
+	"fmt"
+	"internal/abi"
+	"internal/buildcfg"
+	"io"
+	"iter"
+	"log"
+	"math/bits"
+	"os"
+	"sort"
+	"strings"
+)
+
+var _ = fmt.print
+
+// Sym encapsulates a global symbol index, used to identify a specific
+// Go symbol. The 0-valued Sym is corresponds to an invalid symbol.
+pub type Sym = sym.LoaderSym
+
+// Relocs encapsulates the set of relocations on a given symbol; an
+// instance of this type is returned by the Loader Relocs() method.
+pub struct Relocs {
+	rs []goobj.Reloc
+
+	li u32   // local index of symbol whose relocs we're examining
+	r  *OReader // object reader for containing package
+	l  *Loader  // loader
+
+	pub mut fn count() int { return len(self.rs) }
+
+	// At returns the j-th reloc for a global symbol.
+	pub mut fn at(j int) Reloc {
+		if self.l.isExtReader(self.r) {
+			return Reloc(&self.rs[j], self.r, self.l)
+		}
+		return Reloc(&self.rs[j], self.r, self.l)
+	}
+}
+
+// ExtReloc contains the payload for an external relocation.
+pub struct ExtReloc {
+	pub xsym Sym
+	pub xadd i64
+	pub Type objabi.RelocType
+	pub size u8
+}
+
+// Reloc holds a "handle" to access a relocation record from an
+// object file.
+pub struct Reloc {
+	pub reloc *goobj.Reloc
+	r *OReader
+	l *Loader
+
+	pub fn off() i32 { return self.reloc.off() }
+
+	pub fn siz() u8 { return self.reloc.siz() }
+
+	pub fn add() i64 { return self.reloc.add() }
+
+	pub fn setOff(a0 i32) { self.reloc.setOff(a0) }
+
+	pub fn setSiz(a0 u8) { self.reloc.setSiz(a0) }
+
+	pub fn setAdd(a0 i64) { self.reloc.setAdd(a0) }
+
+	pub fn set(a0 i32, a1 u8, a2 u16, a3 i64, a4 goobj.SymRef) { self.reloc.set(a0, a1, a2, a3, a4) }
+
+	pub fn write(a0 *goobj.Writer) { self.reloc.write(a0) }
+
+	pub fn Type() objabi.RelocType     { return objabi.RelocType(self.reloc.Type()) &^ objabi.r_WEAK }
+
+	pub fn weak() bool                 { return objabi.RelocType(self.reloc.Type())&objabi.r_WEAK != 0 }
+
+	pub fn setType(t objabi.RelocType) { self.reloc.setType(u16(t)) }
+
+	pub fn sym() Sym                   { return self.l.resolve(self.r, self.reloc.sym()) }
+
+	pub fn setSym(s Sym)               { self.reloc.setSym(goobj.SymRef(pkgIdx: 0, symIdx: u32(s))) }
+
+	pub fn isMarker() bool             {
+		rel_ := self
+		 return rel_.reloc.siz() == 0 }
+}
+
+
+// Aux holds a "handle" to access an aux symbol record from an
+// object file.
+pub struct Aux {
+	pub aux *goobj.Aux
+	r *OReader
+	l *Loader
+
+	pub fn Type() u8 { return self.aux.Type() }
+
+	pub fn setType(a0 u8) { self.aux.setType(a0) }
+
+	pub fn setSym(a0 goobj.SymRef) { self.aux.setSym(a0) }
+
+	pub fn write(a0 *goobj.Writer) { self.aux.write(a0) }
+
+	pub fn sym() Sym { return self.l.resolve(self.r, self.aux.sym()) }
+}
+
+// oReader is a wrapper type of obj.Reader, along with some
+// extra information.
+struct OReader {
+	pub reader *goobj.Reader
+	unit         *sym.CompilationUnit
+	version      int // version of static symbol
+	pkgprefix    string
+	syms         []Sym    // Sym's global index, indexed by local index
+	pkg_          []u32 // indices of referenced package by PkgIdx (index into loader.objs array)
+	ndef         int      // cache goobj.Reader.NSym()
+	nhashed64def int      // cache goobj.Reader.NHashed64Def()
+	nhasheddef   int      // cache goobj.Reader.NHashedDef()
+	objidx       u32   // index of this reader in the objs slice
+
+	pub fn bytesAt(a0 u32, a1 int) []byte { return self.reader.bytesAt(a0, a1) }
+
+	pub fn stringAt(a0 u32, a1 u32) string { return self.reader.stringAt(a0, a1) }
+
+	pub fn stringRef(a0 u32) string { return self.reader.stringRef(a0) }
+
+	pub fn fingerprint() goobj.FingerprintType { return self.reader.fingerprint() }
+
+	pub fn autolib() []goobj.ImportedPkg { return self.reader.autolib() }
+
+	pub fn pkglist() []string { return self.reader.pkglist() }
+
+	pub fn nPkg() int { return self.reader.nPkg() }
+
+	pub fn pkg(a0 int) string { return self.reader.pkg(a0) }
+
+	pub fn nFile() int { return self.reader.nFile() }
+
+	pub fn file(a0 int) string { return self.reader.file(a0) }
+
+	pub fn nSym() int { return self.reader.nSym() }
+
+	pub fn nHashed64def() int { return self.reader.nHashed64def() }
+
+	pub fn nHasheddef() int { return self.reader.nHasheddef() }
+
+	pub fn nNonpkgdef() int { return self.reader.nNonpkgdef() }
+
+	pub fn nNonpkgref() int { return self.reader.nNonpkgref() }
+
+	pub fn symOff(a0 u32) u32 { return self.reader.symOff(a0) }
+
+	pub fn sym(a0 u32) *goobj.Sym { return self.reader.sym(a0) }
+
+	pub fn nRefFlags() int { return self.reader.nRefFlags() }
+
+	pub fn refFlags(a0 int) *goobj.RefFlags { return self.reader.refFlags(a0) }
+
+	pub fn hash64(a0 u32) u64 { return self.reader.hash64(a0) }
+
+	pub fn hash(a0 u32) *goobj.HashType { return self.reader.hash(a0) }
+
+	pub fn nReloc(a0 u32) int { return self.reader.nReloc(a0) }
+
+	pub fn relocOff(a0 u32, a1 int) u32 { return self.reader.relocOff(a0, a1) }
+
+	pub fn reloc(a0 u32, a1 int) *goobj.Reloc { return self.reader.reloc(a0, a1) }
+
+	pub fn relocs(a0 u32) []goobj.Reloc { return self.reader.relocs(a0) }
+
+	pub fn nAux(a0 u32) int { return self.reader.nAux(a0) }
+
+	pub fn auxOff(a0 u32, a1 int) u32 { return self.reader.auxOff(a0, a1) }
+
+	pub fn aux(a0 u32, a1 int) *goobj.Aux { return self.reader.aux(a0, a1) }
+
+	pub fn auxs(a0 u32) []goobj.Aux { return self.reader.auxs(a0) }
+
+	pub fn dataOff(a0 u32) u32 { return self.reader.dataOff(a0) }
+
+	pub fn dataSize(a0 u32) int { return self.reader.dataSize(a0) }
+
+	pub fn data(a0 u32) []byte { return self.reader.data(a0) }
+
+	pub fn dataString(a0 u32) string { return self.reader.dataString(a0) }
+
+	pub fn nRefName() int { return self.reader.nRefName() }
+
+	pub fn refName(a0 int) *goobj.RefName { return self.reader.refName(a0) }
+
+	pub fn readOnly() bool { return self.reader.readOnly() }
+
+	pub fn flags() u32 { return self.reader.flags() }
+
+	pub fn shared() bool { return self.reader.shared() }
+
+	pub fn fromAssembly() bool { return self.reader.fromAssembly() }
+
+	pub fn unlinkable() bool { return self.reader.unlinkable() }
+
+	pub fn std() bool { return self.reader.std() }
+
+	// Total number of defined symbols (package symbols, hashed symbols, and
+	// non-package symbols).
+	pub mut fn nAlldef() int { return self.ndef + self.nhashed64def + self.nhasheddef + self.reader.nNonpkgdef() }
+
+	// whether the symbol at local index li is a content hashed symbol
+	pub mut fn isContentHashed(li u32) bool {
+		start := u32(self.ndef + self.nhashed64def)
+		end := start + u32(self.nhasheddef)
+		return start <= li && li < end
+	}
+}
+
+// objSym represents a symbol in an object file. It is a tuple of
+// the object and the symbol's local index.
+// For external symbols, objidx is the index of l.extReader (extObj),
+// s is its index into the payload array.
+// {0, 0} represents the nil symbol.
+struct ObjSym {
+	objidx u32 // index of the object (in l.objs array)
+	s      u32 // local index
+}
+
+struct NameVer {
+	name string
+	v    int
+}
+
+pub type Bitmap []u32 {
+	// set the i-th bit.
+	pub fn set(i Sym) {
+		n, r := uint(i)/32, uint(i)%32
+		self[n] |= 1 << r
+	}
+
+	// unset the i-th bit.
+	pub fn unset(i Sym) {
+		n, r := uint(i)/32, uint(i)%32
+		self[n] &^= (1 << r)
+	}
+
+	// whether the i-th bit is set.
+	pub fn has(i Sym) bool {
+		n, r := uint(i)/32, uint(i)%32
+		return self[n]&(1<<r) != 0
+	}
+
+	// return current length of bitmap in bits.
+	pub fn len() int {
+		return len(self) * 32
+	}
+
+	// return the number of bits set.
+	pub fn count() int {
+		s := 0
+		for _, x := range self {
+			s += bits.onesCount32(x)
+		}
+		return s
+	}
+}
+
+pub fn makeBitmap(n int) Bitmap {
+	return make(Bitmap, (n+31)/32)
+}
+
+// growBitmap insures that the specified bitmap has enough capacity,
+// reallocating (doubling the size) if needed.
+fn growBitmap(reqLen int, b Bitmap) Bitmap {
+	b_ := b
+	curLen := b_.len()
+	if reqLen > curLen {
+		b_ = append(b_, makeBitmap(reqLen+1-curLen)...)
+	}
+	return b_
+}
+
+struct SymAndSize {
+	sym  Sym
+	size u32
+}
+
+// A Loader loads new object files and resolves indexed symbol references.
+//
+// Notes on the layout of global symbol index space:
+//
+//   - Go object files are read before host object files; each Go object
+//     read adds its defined package symbols to the global index space.
+//     Nonpackage symbols are not yet added.
+//
+//   - In loader.LoadNonpkgSyms, add non-package defined symbols and
+//     references in all object files to the global index space.
+//
+//   - Host object file loading happens; the host object loader does a
+//     name/version lookup for each symbol it finds; this can wind up
+//     extending the external symbol index space range. The host object
+//     loader stores symbol payloads in loader.payloads using SymbolBuilder.
+//
+//   - Each symbol gets a unique global index. For duplicated and
+//     overwriting/overwritten symbols, the second (or later) appearance
+//     of the symbol gets the same global index as the first appearance.
+pub struct Loader {
+	objs        []*OReader
+	extStart    Sym   // from this index on, the symbols are externally defined
+	builtinSyms []Sym // global index of builtin symbols
+
+	objSyms []ObjSym // global index mapping to local index
+
+	symsByName    [2]map<string, Sym> // map symbol name to index, two maps are for ABI0 and ABIInternal
+	extStaticSyms map<NameVer, Sym>   // externally defined static symbols, keyed by name
+
+	extReader    *OReader // a dummy oReader, for external symbols
+	payloadBatch []ExtSymPayload
+	payloads     []*ExtSymPayload // contents of linker-materialized external syms
+	values       []i64          // symbol values, indexed by global sym index
+
+	sects    []*sym.Section // sections
+	symSects []u16       // symbol's section, index to sects array
+
+	align []u8 // symbol 2^N alignment, indexed by global index
+
+	deferReturnTramp map<Sym, bool> // whether the symbol is a trampoline of a deferreturn call
+
+	objByPkg map<string, u32> // map package path to the index of its Go object reader
+
+	anonVersion int // most recently assigned ext static sym pseudo-version
+
+	// Bitmaps and other side structures used to store data used to store
+	// symbol flags/attributes; these are to be accessed via the
+	// corresponding loader "AttrXXX" and "SetAttrXXX" methods. Please
+	// visit the comments on these methods for more details on the
+	// semantics / interpretation of the specific flags or attribute.
+	attrReachable_        Bitmap // reachable symbols, indexed by global index
+	attrOnList_           Bitmap // "on list" symbols, indexed by global index
+	attrLocal_            Bitmap // "local" symbols, indexed by global index
+	attrNotInSymbolTable_ Bitmap // "not in symtab" symbols, indexed by global idx
+	attrUsedInIface_      Bitmap // "used in interface" symbols, indexed by global idx
+	attrSpecial_          Bitmap // "special" frame symbols, indexed by global idx
+	attrVisibilityHidden_ Bitmap // hidden symbols, indexed by ext sym index
+	attrDuplicateOK_      Bitmap // dupOK symbols, indexed by ext sym index
+	attrShared_           Bitmap // shared symbols, indexed by ext sym index
+	attrExternal_         Bitmap // external symbols, indexed by ext sym index
+	generatedSyms        Bitmap // symbols that generate their content, indexed by ext sym idx
+
+	attrReadOnly_         map<Sym, bool>     // readonly data for this sym
+	attrCgoExportDynamic_ map<Sym, struct{}> // "cgo_export_dynamic" symbols
+	attrCgoExportStatic_  map<Sym, struct{}> // "cgo_export_static" symbols
+
+	// Outer and Sub relations for symbols.
+	outer []Sym // indexed by global index
+	sub   map<Sym, Sym>
+
+	dynimplib     map<Sym, string>      // stores Dynimplib symbol attribute
+	dynimpvers    map<Sym, string>      // stores Dynimpvers symbol attribute
+	localentry    map<Sym, u8>       // stores Localentry symbol attribute
+	extname       map<Sym, string>      // stores Extname symbol attribute
+	elfType       map<Sym, elf.SymType> // stores elf type symbol property
+	elfSym        map<Sym, i32>       // stores elf sym symbol property
+	localElfSym   map<Sym, i32>       // stores "local" elf sym symbol property
+	symPkg_        map<Sym, string>      // stores package for symbol, or library for shlib-derived syms
+	plt           map<Sym, i32>       // stores dynimport for pe objects
+	got           map<Sym, i32>       // stores got for pe objects
+	dynid         map<Sym, i32>       // stores Dynid for symbol
+	weakBinding   map<Sym, bool>        // stores whether a symbol has a weak binding
+	contentHashed map<Sym, bool>        // whether a symbol is a content hashed symbol, for external symbol only
+
+	relocVariant_ map<RelocId, sym.RelocVariant> // stores variant relocs
+
+	// Used to implement field tracking; created during deadcode if
+	// field tracking is enabled. Reachparent[K] contains the index of
+	// the symbol that triggered the marking of symbol K as live.
+	pub reachparent []Sym
+
+	// CgoExports records cgo-exported symbols by SymName.
+	pub cgoExports map<string, Sym>
+
+	pub wasmExports []Sym
+
+	// sizeFixups records symbols that we need to fix up the size
+	// after loading. It is very rarely needed, only for a DATA symbol
+	// and a BSS symbol with the same name, and the BSS symbol has
+	// larger size.
+	sizeFixups []SymAndSize
+
+	flags u32
+
+	strictDupMsgs int // number of strict-dup warning/errors, when FlagStrictDups is enabled
+
+	errorReporter *ErrorReporter
+
+	npkgsyms    int // number of package symbols, for accounting
+	nhashedsyms int // number of hashed symbols, for accounting
+
+	// Add object file r
+	mut fn addObj(pkg string, r *OReader) {
+		pkg_ := pkg
+		pkg_ = objabi.pathToPrefix(pkg_) // the object file contains escaped package path
+		if _, ok := self.objByPkg[pkg_]; !ok {
+			self.objByPkg[pkg_] = r.objidx
+		}
+		self.objs = append(self.objs, r)
+	}
+
+	// newExtSym creates a new external sym with the specified
+	// name/version.
+	mut fn newExtSym(name string, ver int) Sym {
+		i := Sym(len(self.objSyms))
+		if int(i) != len(self.objSyms) { // overflow
+			panic("too many symbols")
+		}
+		if self.extStart == 0 {
+			self.extStart = i
+		}
+		self.growValues(int(i) + 1)
+		self.growOuter(int(i) + 1)
+		self.growAttrBitmaps(int(i) + 1)
+		pi := self.newPayload(name, ver)
+		self.objSyms = append(self.objSyms, ObjSym(self.extReader.objidx, u32(pi)))
+		self.extReader.syms = append(self.extReader.syms, i)
+		return i
+	}
+
+	// LookupOrCreateSym looks up the symbol with the specified name/version,
+	// returning its Sym index if found. If the lookup fails, a new external
+	// Sym will be created, entered into the lookup tables, and returned.
+	pub mut fn lookupOrCreateSym(name string, ver int) Sym {
+		i := self.lookup(name, ver)
+		if i != 0 {
+			return i
+		}
+		i = self.newExtSym(name, ver)
+		static := ver >= sym.symVerStatic || ver < 0
+		if static {
+			self.extStaticSyms[NameVer(name, ver)] = i
+		} else {
+			self.symsByName[ver][name] = i
+		}
+		return i
+	}
+
+	// AddCgoExport records a cgo-exported symbol in l.CgoExports.
+	// This table is used to identify the correct Go symbol ABI to use
+	// to resolve references from host objects (which don't have ABIs).
+	pub mut fn addCgoExport(s Sym) {
+		if self.cgoExports == nil {
+			self.cgoExports = make(map<string, Sym>)
+		}
+		self.cgoExports[self.symName(s)] = s
+	}
+
+	// LookupOrCreateCgoExport is like LookupOrCreateSym, but if ver
+	// indicates a global symbol, it uses the CgoExport table to determine
+	// the appropriate symbol version (ABI) to use. ver must be either 0
+	// or a static symbol version.
+	pub mut fn lookupOrCreateCgoExport(name string, ver int) Sym {
+		if ver >= sym.symVerStatic {
+			return self.lookupOrCreateSym(name, ver)
+		}
+		if ver != 0 {
+			panic("ver must be 0 or a static version")
+		}
+		// Look for a cgo-exported symbol from Go.
+		if s, ok := self.cgoExports[name]; ok {
+			return s
+		}
+		// Otherwise, this must just be a symbol in the host object.
+		// Create a version 0 symbol for it.
+		return self.lookupOrCreateSym(name, 0)
+	}
+
+	pub mut fn isExternal(i Sym) bool {
+		r, _ := self.toLocal(i)
+		return self.isExtReader(r)
+	}
+
+	mut fn isExtReader(r *OReader) bool {
+		return r == self.extReader
+	}
+
+	// For external symbol, return its index in the payloads array.
+	// XXX result is actually not a global index. We (ab)use the Sym type
+	// so we don't need conversion for accessing bitmaps.
+	mut fn extIndex(i Sym) Sym {
+		_, li := self.toLocal(i)
+		return Sym(li)
+	}
+
+	// Get a new payload for external symbol, return its index in
+	// the payloads array.
+	mut fn newPayload(name string, ver int) int {
+		pi := len(self.payloads)
+		pp := self.allocPayload()
+		pp.name = name
+		pp.ver = ver
+		self.payloads = append(self.payloads, pp)
+		self.growExtAttrBitmaps()
+		return pi
+	}
+
+	// getPayload returns a pointer to the extSymPayload struct for an
+	// external symbol if the symbol has a payload. Will panic if the
+	// symbol in question is bogus (zero or not an external sym).
+	mut fn getPayload(i Sym) *ExtSymPayload {
+		if !self.isExternal(i) {
+			panic(fmt.sprintf("bogus symbol index %d in getPayload", i))
+		}
+		pi := self.extIndex(i)
+		return self.payloads[pi]
+	}
+
+	// allocPayload allocates a new payload.
+	mut fn allocPayload() *ExtSymPayload {
+		batch := self.payloadBatch
+		if len(batch) == 0 {
+			batch = make([]ExtSymPayload, 1000)
+		}
+		p := &batch[0]
+		self.payloadBatch = batch[1:]
+		return p
+	}
+
+	// Convert a local index to a global index.
+	mut fn toGlobal(r *OReader, i u32) Sym {
+		return r.syms[i]
+	}
+
+	// Convert a global index to a local index.
+	mut fn toLocal(i Sym) (*OReader, u32) {
+		return self.objs[self.objSyms[i].objidx], self.objSyms[i].s
+	}
+
+	// Resolve a local symbol reference. Return global index.
+	mut fn resolve(r *OReader, s goobj.SymRef) Sym {
+		var rr *OReader
+		switch p := s.pkgIdx; p {
+		case goobj.pkgIdxInvalid:
+			// {0, X} with non-zero X is never a valid sym reference from a Go object.
+			// We steal this space for symbol references from external objects.
+			// In this case, X is just the global index.
+			if self.isExtReader(r) {
+				return Sym(s.symIdx)
+			}
+			if s.symIdx != 0 {
+				panic("bad sym ref")
+			}
+			return 0
+		case goobj.pkgIdxHashed64:
+			i := int(s.symIdx) + r.ndef
+			return r.syms[i]
+		case goobj.pkgIdxHashed:
+			i := int(s.symIdx) + r.ndef + r.nhashed64def
+			return r.syms[i]
+		case goobj.pkgIdxNone:
+			i := int(s.symIdx) + r.ndef + r.nhashed64def + r.nhasheddef
+			return r.syms[i]
+		case goobj.pkgIdxBuiltin:
+			if bi := self.builtinSyms[s.symIdx]; bi != 0 {
+				return bi
+			}
+			self.reportMissingBuiltin(int(s.symIdx), r.unit.lib.pkg)
+			return 0
+		case goobj.pkgIdxSelf:
+			rr = r
+		default:
+			rr = self.objs[r.pkg_[p]]
+		}
+		return self.toGlobal(rr, s.symIdx)
+	}
+
+	// reportMissingBuiltin issues an error in the case where we have a
+	// relocation against a runtime builtin whose definition is not found
+	// when the runtime package is built. The canonical example is
+	// "runtime.racefuncenter" -- currently if you do something like
+	//
+	//	go build -gcflags=-race myprogram.go
+	//
+	// the compiler will insert calls to the builtin runtime.racefuncenter,
+	// but the version of the runtime used for linkage won't actually contain
+	// definitions of that symbol. See issue #42396 for details.
+	//
+	// As currently implemented, this is a fatal error. This has drawbacks
+	// in that if there are multiple missing builtins, the error will only
+	// cite the first one. On the plus side, terminating the link here has
+	// advantages in that we won't run the risk of panics or crashes later
+	// on in the linker due to R_CALL relocations with 0-valued target
+	// symbols.
+	mut fn reportMissingBuiltin(bsym int, reflib string) {
+		bname, _ := goobj.builtinName(bsym)
+		log.fatalf("reference to undefined builtin %q from package %q",
+			bname, reflib)
+	}
+
+	// Look up a symbol by name, return global index, or 0 if not found.
+	// This is more like Syms.ROLookup than Lookup -- it doesn't create
+	// new symbol.
+	pub mut fn lookup(name string, ver int) Sym {
+		if ver >= sym.symVerStatic || ver < 0 {
+			return self.extStaticSyms[NameVer(name, ver)]
+		}
+		return self.symsByName[ver][name]
+	}
+
+	// Check that duplicate symbols have same contents.
+	mut fn checkdup(name string, r *OReader, li u32, dup Sym) {
+		p := r.reader.data(li)
+		rdup, ldup := self.toLocal(dup)
+		pdup := rdup.reader.data(ldup)
+		reason := "same length but different contents"
+		if len(p) != len(pdup) {
+			reason = fmt.sprintf("new length %d != old length %d", len(p), len(pdup))
+		} else if bytes.equal(p, pdup) {
+			// For BSS symbols, we need to check size as well, see issue 46653.
+			szdup := self.symSize(dup)
+			sz := i64(r.reader.sym(li).siz())
+			if szdup == sz {
+				return
+			}
+			reason = fmt.sprintf("different sizes: new size %d != old size %d",
+				sz, szdup)
+		}
+		fmt.fprintf(os.stderr, "cmd/link: while reading object for '%v': duplicate symbol '%s', previous def at '%v', with mismatched payload: %s\n", r.unit.lib, name, rdup.unit.lib, reason)
+
+		// For the moment, allow DWARF subprogram DIEs for
+		// auto-generated wrapper functions. What seems to happen
+		// here is that we get different line numbers on formal
+		// params; I am guessing that the pos is being inherited
+		// from the spot where the wrapper is needed.
+		allowed := strings.hasPrefix(name, "go:info.go.interface") ||
+			strings.hasPrefix(name, "go:info.go.builtin") ||
+			strings.hasPrefix(name, "go:debuglines")
+		if !allowed {
+			self.strictDupMsgs++
+		}
+	}
+
+	pub mut fn nStrictDupMsgs() int { return self.strictDupMsgs }
+
+	// Number of total symbols.
+	pub mut fn nSym() int {
+		return len(self.objSyms)
+	}
+
+	// Number of defined Go symbols.
+	pub mut fn nDef() int {
+		return int(self.extStart)
+	}
+
+	// Number of reachable symbols.
+	pub mut fn nReachableSym() int {
+		return self.attrReachable_.count()
+	}
+
+	// Returns the name of the i-th symbol.
+	pub mut fn symName(i Sym) string {
+		if self.isExternal(i) {
+			pp := self.getPayload(i)
+			return pp.name
+		}
+		r, li := self.toLocal(i)
+		if r == nil {
+			return "?"
+		}
+		return r.reader.sym(li).name(r.reader)
+	}
+
+	// Returns the version of the i-th symbol.
+	pub mut fn symVersion(i Sym) int {
+		if self.isExternal(i) {
+			pp := self.getPayload(i)
+			return pp.ver
+		}
+		r, li := self.toLocal(i)
+		return abiToVer(r.reader.sym(li).abi(), r.version)
+	}
+
+	pub mut fn isContentHashed(i Sym) bool {
+		if self.isExternal(i) {
+			return self.contentHashed[i]
+		}
+		r, li := self.toLocal(i)
+		return r.isContentHashed(li)
+	}
+
+	pub mut fn isFileLocal(i Sym) bool {
+		return self.symVersion(i) >= sym.symVerStatic
+	}
+
+	// IsFromAssembly returns true if this symbol is derived from an
+	// object file generated by the Go assembler.
+	pub mut fn isFromAssembly(i Sym) bool {
+		if self.isExternal(i) {
+			pp := self.getPayload(i)
+			if pp.objidx != 0 {
+				r := self.objs[pp.objidx]
+				return r.reader.fromAssembly()
+			}
+			return false
+		}
+		r, _ := self.toLocal(i)
+		return r.reader.fromAssembly()
+	}
+
+	// Returns the type of the i-th symbol.
+	pub mut fn symType(i Sym) sym.SymKind {
+		if self.isExternal(i) {
+			pp := self.getPayload(i)
+			if pp != nil {
+				return pp.kind
+			}
+			return 0
+		}
+		r, li := self.toLocal(i)
+		return sym.abiSymKindToSymKind[objabi.SymKind(r.reader.sym(li).Type())]
+	}
+
+	// Returns the attributes of the i-th symbol.
+	pub mut fn symAttr(i Sym) u8 {
+		if self.isExternal(i) {
+			// TODO: do something? External symbols have different representation of attributes.
+			// For now, ReflectMethod, NoSplit, GoType, and Typelink are used and they cannot be
+			// set by external symbol.
+			return 0
+		}
+		r, li := self.toLocal(i)
+		return r.reader.sym(li).flag()
+	}
+
+	// Returns the size of the i-th symbol.
+	pub mut fn symSize(i Sym) i64 {
+		if self.isExternal(i) {
+			pp := self.getPayload(i)
+			return pp.size
+		}
+		r, li := self.toLocal(i)
+		return i64(r.reader.sym(li).siz())
+	}
+
+	// AttrReachable returns true for symbols that are transitively
+	// referenced from the entry points. Unreachable symbols are not
+	// written to the output.
+	pub mut fn attrReachable(i Sym) bool {
+		return self.attrReachable_.has(i)
+	}
+
+	// SetAttrReachable sets the reachability property for a symbol (see
+	// AttrReachable).
+	pub mut fn setAttrReachable(i Sym, v bool) {
+		if v {
+			self.attrReachable_.set(i)
+		} else {
+			self.attrReachable_.unset(i)
+		}
+	}
+
+	// AttrOnList returns true for symbols that are on some list (such as
+	// the list of all text symbols, or one of the lists of data symbols)
+	// and is consulted to avoid bugs where a symbol is put on a list
+	// twice.
+	pub mut fn attrOnList(i Sym) bool {
+		return self.attrOnList_.has(i)
+	}
+
+	// SetAttrOnList sets the "on list" property for a symbol (see
+	// AttrOnList).
+	pub mut fn setAttrOnList(i Sym, v bool) {
+		if v {
+			self.attrOnList_.set(i)
+		} else {
+			self.attrOnList_.unset(i)
+		}
+	}
+
+	// AttrLocal returns true for symbols that are only visible within the
+	// module (executable or shared library) being linked. This attribute
+	// is applied to thunks and certain other linker-generated symbols.
+	pub mut fn attrLocal(i Sym) bool {
+		return self.attrLocal_.has(i)
+	}
+
+	// SetAttrLocal the "local" property for a symbol (see AttrLocal above).
+	pub mut fn setAttrLocal(i Sym, v bool) {
+		if v {
+			self.attrLocal_.set(i)
+		} else {
+			self.attrLocal_.unset(i)
+		}
+	}
+
+	// AttrUsedInIface returns true for a type symbol that is used in
+	// an interface.
+	pub mut fn attrUsedInIface(i Sym) bool {
+		return self.attrUsedInIface_.has(i)
+	}
+
+	pub mut fn setAttrUsedInIface(i Sym, v bool) {
+		if v {
+			self.attrUsedInIface_.set(i)
+		} else {
+			self.attrUsedInIface_.unset(i)
+		}
+	}
+
+	// SymAddr checks that a symbol is reachable, and returns its value.
+	pub mut fn symAddr(i Sym) i64 {
+		if !self.attrReachable(i) {
+			panic("unreachable symbol in symaddr")
+		}
+		return self.values[i]
+	}
+
+	// AttrNotInSymbolTable returns true for symbols that should not be
+	// added to the symbol table of the final generated load module.
+	pub mut fn attrNotInSymbolTable(i Sym) bool {
+		return self.attrNotInSymbolTable_.has(i)
+	}
+
+	// SetAttrNotInSymbolTable the "not in symtab" property for a symbol
+	// (see AttrNotInSymbolTable above).
+	pub mut fn setAttrNotInSymbolTable(i Sym, v bool) {
+		if v {
+			self.attrNotInSymbolTable_.set(i)
+		} else {
+			self.attrNotInSymbolTable_.unset(i)
+		}
+	}
+
+	// AttrVisibilityHidden symbols returns true for ELF symbols with
+	// visibility set to STV_HIDDEN. They become local symbols in
+	// the final executable. Only relevant when internally linking
+	// on an ELF platform.
+	pub mut fn attrVisibilityHidden(i Sym) bool {
+		if !self.isExternal(i) {
+			return false
+		}
+		return self.attrVisibilityHidden_.has(self.extIndex(i))
+	}
+
+	// SetAttrVisibilityHidden sets the "hidden visibility" property for a
+	// symbol (see AttrVisibilityHidden).
+	pub mut fn setAttrVisibilityHidden(i Sym, v bool) {
+		if !self.isExternal(i) {
+			panic("tried to set visibility attr on non-external symbol")
+		}
+		if v {
+			self.attrVisibilityHidden_.set(self.extIndex(i))
+		} else {
+			self.attrVisibilityHidden_.unset(self.extIndex(i))
+		}
+	}
+
+	// AttrDuplicateOK returns true for a symbol that can be present in
+	// multiple object files.
+	pub mut fn attrDuplicateOK(i Sym) bool {
+		if !self.isExternal(i) {
+			// TODO: if this path winds up being taken frequently, it
+			// might make more sense to copy the flag value out of the object
+			// into a larger bitmap during preload.
+			r, li := self.toLocal(i)
+			return r.reader.sym(li).dupok()
+		}
+		return self.attrDuplicateOK_.has(self.extIndex(i))
+	}
+
+	// SetAttrDuplicateOK sets the "duplicate OK" property for an external
+	// symbol (see AttrDuplicateOK).
+	pub mut fn setAttrDuplicateOK(i Sym, v bool) {
+		if !self.isExternal(i) {
+			panic("tried to set dupok attr on non-external symbol")
+		}
+		if v {
+			self.attrDuplicateOK_.set(self.extIndex(i))
+		} else {
+			self.attrDuplicateOK_.unset(self.extIndex(i))
+		}
+	}
+
+	// AttrShared returns true for symbols compiled with the -shared option.
+	pub mut fn attrShared(i Sym) bool {
+		if !self.isExternal(i) {
+			// TODO: if this path winds up being taken frequently, it
+			// might make more sense to copy the flag value out of the
+			// object into a larger bitmap during preload.
+			r, _ := self.toLocal(i)
+			return r.reader.shared()
+		}
+		return self.attrShared_.has(self.extIndex(i))
+	}
+
+	// SetAttrShared sets the "shared" property for an external
+	// symbol (see AttrShared).
+	pub mut fn setAttrShared(i Sym, v bool) {
+		if !self.isExternal(i) {
+			panic(fmt.sprintf("tried to set shared attr on non-external symbol %d %s", i, self.symName(i)))
+		}
+		if v {
+			self.attrShared_.set(self.extIndex(i))
+		} else {
+			self.attrShared_.unset(self.extIndex(i))
+		}
+	}
+
+	// AttrExternal returns true for function symbols loaded from host
+	// object files.
+	pub mut fn attrExternal(i Sym) bool {
+		if !self.isExternal(i) {
+			return false
+		}
+		return self.attrExternal_.has(self.extIndex(i))
+	}
+
+	// SetAttrExternal sets the "external" property for a host object
+	// symbol (see AttrExternal).
+	pub mut fn setAttrExternal(i Sym, v bool) {
+		if !self.isExternal(i) {
+			panic(fmt.sprintf("tried to set external attr on non-external symbol %q", self.symName(i)))
+		}
+		if v {
+			self.attrExternal_.set(self.extIndex(i))
+		} else {
+			self.attrExternal_.unset(self.extIndex(i))
+		}
+	}
+
+	// AttrSpecial returns true for a symbols that do not have their
+	// address (i.e. Value) computed by the usual mechanism of
+	// data.go:dodata() & data.go:address().
+	pub mut fn attrSpecial(i Sym) bool {
+		return self.attrSpecial_.has(i)
+	}
+
+	// SetAttrSpecial sets the "special" property for a symbol (see
+	// AttrSpecial).
+	pub mut fn setAttrSpecial(i Sym, v bool) {
+		if v {
+			self.attrSpecial_.set(i)
+		} else {
+			self.attrSpecial_.unset(i)
+		}
+	}
+
+	// AttrCgoExportDynamic returns true for a symbol that has been
+	// specially marked via the "cgo_export_dynamic" compiler directive
+	// written by cgo (in response to //export directives in the source).
+	pub mut fn attrCgoExportDynamic(i Sym) bool {
+		_, ok := self.attrCgoExportDynamic_[i]
+		return ok
+	}
+
+	// SetAttrCgoExportDynamic sets the "cgo_export_dynamic" for a symbol
+	// (see AttrCgoExportDynamic).
+	pub mut fn setAttrCgoExportDynamic(i Sym, v bool) {
+		if v {
+			self.attrCgoExportDynamic_[i] = struct{}()
+		} else {
+			delete(self.attrCgoExportDynamic_, i)
+		}
+	}
+
+	// ForAllCgoExportDynamic calls f for every symbol that has been
+	// marked with the "cgo_export_dynamic" compiler directive.
+	pub mut fn forAllCgoExportDynamic(f fn(Sym)) {
+		for s := range self.attrCgoExportDynamic_ {
+			f(s)
+		}
+	}
+
+	// AttrCgoExportStatic returns true for a symbol that has been
+	// specially marked via the "cgo_export_static" directive
+	// written by cgo.
+	pub mut fn attrCgoExportStatic(i Sym) bool {
+		_, ok := self.attrCgoExportStatic_[i]
+		return ok
+	}
+
+	// SetAttrCgoExportStatic sets the "cgo_export_static" for a symbol
+	// (see AttrCgoExportStatic).
+	pub mut fn setAttrCgoExportStatic(i Sym, v bool) {
+		if v {
+			self.attrCgoExportStatic_[i] = struct{}()
+		} else {
+			delete(self.attrCgoExportStatic_, i)
+		}
+	}
+
+	// ForAllCgoExportStatic returns an iterator over all symbols
+	// marked with the "cgo_export_static" compiler directive.
+	pub mut fn forAllCgoExportStatic() iter.Seq<Sym> {
+		return fn(yield_ fn(Sym) bool) {
+			for s := range self.attrCgoExportStatic_ {
+				if !yield_(s) {
+					break
+				}
+			}
+		}
+	}
+
+	// IsGeneratedSym returns true if a symbol's been previously marked as a
+	// generator symbol through the SetIsGeneratedSym. The functions for generator
+	// symbols are kept in the Link context.
+	pub mut fn isGeneratedSym(i Sym) bool {
+		if !self.isExternal(i) {
+			return false
+		}
+		return self.generatedSyms.has(self.extIndex(i))
+	}
+
+	// SetIsGeneratedSym marks symbols as generated symbols. Data shouldn't be
+	// stored in generated symbols, and a function is registered and called for
+	// each of these symbols.
+	pub mut fn setIsGeneratedSym(i Sym, v bool) {
+		if !self.isExternal(i) {
+			panic("only external symbols can be generated")
+		}
+		if v {
+			self.generatedSyms.set(self.extIndex(i))
+		} else {
+			self.generatedSyms.unset(self.extIndex(i))
+		}
+	}
+
+	pub mut fn attrCgoExport(i Sym) bool {
+		return self.attrCgoExportDynamic(i) || self.attrCgoExportStatic(i)
+	}
+
+	// AttrReadOnly returns true for a symbol whose underlying data
+	// is stored via a read-only mmap.
+	pub mut fn attrReadOnly(i Sym) bool {
+		if v, ok := self.attrReadOnly_[i]; ok {
+			return v
+		}
+		if self.isExternal(i) {
+			pp := self.getPayload(i)
+			if pp.objidx != 0 {
+				return self.objs[pp.objidx].reader.readOnly()
+			}
+			return false
+		}
+		r, _ := self.toLocal(i)
+		return r.reader.readOnly()
+	}
+
+	// SetAttrReadOnly sets the "data is read only" property for a symbol
+	// (see AttrReadOnly).
+	pub mut fn setAttrReadOnly(i Sym, v bool) {
+		self.attrReadOnly_[i] = v
+	}
+
+	pub mut fn attrSubSymbol(i Sym) bool {
+		// we don't explicitly store this attribute any more -- return
+		// a value based on the sub-symbol setting.
+		o := self.outerSym(i)
+		if o == 0 {
+			return false
+		}
+		return self.subSym(o) != 0
+	}
+
+	// Returns whether the i-th symbol has ReflectMethod attribute set.
+	pub mut fn isReflectMethod(i Sym) bool {
+		return self.symAttr(i)&goobj.symFlagReflectMethod != 0
+	}
+
+	// Returns whether the i-th symbol is nosplit.
+	pub mut fn isNoSplit(i Sym) bool {
+		return self.symAttr(i)&goobj.symFlagNoSplit != 0
+	}
+
+	// Returns whether this is a Go type symbol.
+	pub mut fn isGoType(i Sym) bool {
+		return self.symAttr(i)&goobj.symFlagGoType != 0
+	}
+
+	// Returns whether this symbol should be included in typelink.
+	pub mut fn isTypelink(i Sym) bool {
+		return self.symAttr(i)&goobj.symFlagTypelink != 0
+	}
+
+	// Returns whether this symbol is an itab symbol.
+	pub mut fn isItab(i Sym) bool {
+		if self.isExternal(i) {
+			return false
+		}
+		r, li := self.toLocal(i)
+		return r.reader.sym(li).isItab()
+	}
+
+	// Returns whether this symbol is a dictionary symbol.
+	pub mut fn isDict(i Sym) bool {
+		if self.isExternal(i) {
+			return false
+		}
+		r, li := self.toLocal(i)
+		return r.reader.sym(li).isDict()
+	}
+
+	// Returns whether this symbol is a compiler-generated package init func.
+	pub mut fn isPkgInit(i Sym) bool {
+		if self.isExternal(i) {
+			return false
+		}
+		r, li := self.toLocal(i)
+		return r.reader.sym(li).isPkgInit()
+	}
+
+	// Return whether this is a trampoline of a deferreturn call.
+	pub mut fn isDeferReturnTramp(i Sym) bool {
+		return self.deferReturnTramp[i]
+	}
+
+	// Set that i is a trampoline of a deferreturn call.
+	pub mut fn setIsDeferReturnTramp(i Sym, v bool) {
+		self.deferReturnTramp[i] = v
+	}
+
+	// growValues grows the slice used to store symbol values.
+	mut fn growValues(reqLen int) {
+		curLen := len(self.values)
+		if reqLen > curLen {
+			self.values = append(self.values, make([]i64, reqLen+1-curLen)...)
+		}
+	}
+
+	// SymValue returns the value of the i-th symbol. i is global index.
+	pub mut fn symValue(i Sym) i64 {
+		return self.values[i]
+	}
+
+	// SetSymValue sets the value of the i-th symbol. i is global index.
+	pub mut fn setSymValue(i Sym, val i64) {
+		self.values[i] = val
+	}
+
+	// AddToSymValue adds to the value of the i-th symbol. i is the global index.
+	pub mut fn addToSymValue(i Sym, val i64) {
+		self.values[i] += val
+	}
+
+	// Returns the symbol content of the i-th symbol. i is global index.
+	pub mut fn data(i Sym) []byte {
+		if self.isExternal(i) {
+			pp := self.getPayload(i)
+			if pp != nil {
+				return pp.data
+			}
+			return nil
+		}
+		r, li := self.toLocal(i)
+		return r.reader.data(li)
+	}
+
+	// Returns the symbol content of the i-th symbol as a string. i is global index.
+	pub mut fn dataString(i Sym) string {
+		if self.isExternal(i) {
+			pp := self.getPayload(i)
+			return string(pp.data)
+		}
+		r, li := self.toLocal(i)
+		return r.reader.dataString(li)
+	}
+
+	// FreeData clears the symbol data of an external symbol, allowing the memory
+	// to be freed earlier. No-op for non-external symbols.
+	// i is global index.
+	pub mut fn freeData(i Sym) {
+		if self.isExternal(i) {
+			pp := self.getPayload(i)
+			if pp != nil {
+				pp.data = nil
+			}
+		}
+	}
+
+	// SymAlign returns the alignment for a symbol.
+	pub mut fn symAlign(i Sym) i32 {
+		if int(i) >= len(self.align) {
+			// align is extended lazily -- it the sym in question is
+			// outside the range of the existing slice, then we assume its
+			// alignment has not yet been set.
+			return 0
+		}
+		// TODO: would it make sense to return an arch-specific
+		// alignment depending on section type? E.g. STEXT => 32,
+		// SDATA => 1, etc?
+		abits := self.align[i]
+		if abits == 0 {
+			return 0
+		}
+		return i32(1 << (abits - 1))
+	}
+
+	// SetSymAlign sets the alignment for a symbol.
+	pub mut fn setSymAlign(i Sym, align i32) {
+		// Reject nonsense alignments.
+		if align < 0 || align&(align-1) != 0 {
+			panic("bad alignment value")
+		}
+		if int(i) >= len(self.align) {
+			self.align = append(self.align, make([]u8, self.nSym()-len(self.align))...)
+		}
+		self.align[i] = u8(bits.len32(u32(align)))
+	}
+
+	// SymSect returns the section of the i-th symbol. i is global index.
+	pub mut fn symSect(i Sym) *sym.Section {
+		if int(i) >= len(self.symSects) {
+			// symSects is extended lazily -- it the sym in question is
+			// outside the range of the existing slice, then we assume its
+			// section has not yet been set.
+			return nil
+		}
+		return self.sects[self.symSects[i]]
+	}
+
+	// SetSymSect sets the section of the i-th symbol. i is global index.
+	pub mut fn setSymSect(i Sym, sect *sym.Section) {
+		if int(i) >= len(self.symSects) {
+			self.symSects = append(self.symSects, make([]u16, self.nSym()-len(self.symSects))...)
+		}
+		self.symSects[i] = sect.index
+	}
+
+	// NewSection creates a new (output) section.
+	pub mut fn newSection() *sym.Section {
+		sect := &sym.Section()
+		idx := len(self.sects)
+		if idx != int(u16(idx)) {
+			panic("too many sections created")
+		}
+		sect.index = u16(idx)
+		self.sects = append(self.sects, sect)
+		return sect
+	}
+
+	// SymDynimplib returns the "dynimplib" attribute for the specified
+	// symbol, making up a portion of the info for a symbol specified
+	// on a "cgo_import_dynamic" compiler directive.
+	pub mut fn symDynimplib(i Sym) string {
+		return self.dynimplib[i]
+	}
+
+	// SetSymDynimplib sets the "dynimplib" attribute for a symbol.
+	pub mut fn setSymDynimplib(i Sym, value string) {
+		// reject bad symbols
+		if i >= Sym(len(self.objSyms)) || i == 0 {
+			panic("bad symbol index in SetDynimplib")
+		}
+		if value == "" {
+			delete(self.dynimplib, i)
+		} else {
+			self.dynimplib[i] = value
+		}
+	}
+
+	// SymDynimpvers returns the "dynimpvers" attribute for the specified
+	// symbol, making up a portion of the info for a symbol specified
+	// on a "cgo_import_dynamic" compiler directive.
+	pub mut fn symDynimpvers(i Sym) string {
+		return self.dynimpvers[i]
+	}
+
+	// SetSymDynimpvers sets the "dynimpvers" attribute for a symbol.
+	pub mut fn setSymDynimpvers(i Sym, value string) {
+		// reject bad symbols
+		if i >= Sym(len(self.objSyms)) || i == 0 {
+			panic("bad symbol index in SetDynimpvers")
+		}
+		if value == "" {
+			delete(self.dynimpvers, i)
+		} else {
+			self.dynimpvers[i] = value
+		}
+	}
+
+	// SymExtname returns the "extname" value for the specified
+	// symbol.
+	pub mut fn symExtname(i Sym) string {
+		if s, ok := self.extname[i]; ok {
+			return s
+		}
+		return self.symName(i)
+	}
+
+	// SetSymExtname sets the  "extname" attribute for a symbol.
+	pub mut fn setSymExtname(i Sym, value string) {
+		// reject bad symbols
+		if i >= Sym(len(self.objSyms)) || i == 0 {
+			panic("bad symbol index in SetExtname")
+		}
+		if value == "" {
+			delete(self.extname, i)
+		} else {
+			self.extname[i] = value
+		}
+	}
+
+	pub mut fn symWeakBinding(i Sym) bool {
+		return self.weakBinding[i]
+	}
+
+	pub mut fn setSymWeakBinding(i Sym, v bool) {
+		// reject bad symbols
+		if i >= Sym(len(self.objSyms)) || i == 0 {
+			panic("bad symbol index in SetSymWeakBinding")
+		}
+		self.weakBinding[i] = v
+	}
+
+	// SymElfType returns the previously recorded ELF type for a symbol
+	// (used only for symbols read from shared libraries by ldshlibsyms).
+	// It is not set for symbols defined by the packages being linked or
+	// by symbols read by ldelf (and so is left as elf.STT_NOTYPE).
+	pub mut fn symElfType(i Sym) elf.SymType {
+		if et, ok := self.elfType[i]; ok {
+			return et
+		}
+		return elf.stt_NOTYPE
+	}
+
+	// SetSymElfType sets the elf type attribute for a symbol.
+	pub mut fn setSymElfType(i Sym, et elf.SymType) {
+		// reject bad symbols
+		if i >= Sym(len(self.objSyms)) || i == 0 {
+			panic("bad symbol index in SetSymElfType")
+		}
+		if et == elf.stt_NOTYPE {
+			delete(self.elfType, i)
+		} else {
+			self.elfType[i] = et
+		}
+	}
+
+	// SymElfSym returns the ELF symbol index for a given loader
+	// symbol, assigned during ELF symtab generation.
+	pub mut fn symElfSym(i Sym) i32 {
+		return self.elfSym[i]
+	}
+
+	// SetSymElfSym sets the elf symbol index for a symbol.
+	pub mut fn setSymElfSym(i Sym, es i32) {
+		if i == 0 {
+			panic("bad sym index")
+		}
+		if es == 0 {
+			delete(self.elfSym, i)
+		} else {
+			self.elfSym[i] = es
+		}
+	}
+
+	// SymLocalElfSym returns the "local" ELF symbol index for a given loader
+	// symbol, assigned during ELF symtab generation.
+	pub mut fn symLocalElfSym(i Sym) i32 {
+		return self.localElfSym[i]
+	}
+
+	// SetSymLocalElfSym sets the "local" elf symbol index for a symbol.
+	pub mut fn setSymLocalElfSym(i Sym, es i32) {
+		if i == 0 {
+			panic("bad sym index")
+		}
+		if es == 0 {
+			delete(self.localElfSym, i)
+		} else {
+			self.localElfSym[i] = es
+		}
+	}
+
+	// SymPlt returns the PLT offset of symbol s.
+	pub mut fn symPlt(s Sym) i32 {
+		if v, ok := self.plt[s]; ok {
+			return v
+		}
+		return -1
+	}
+
+	// SetPlt sets the PLT offset of symbol i.
+	pub mut fn setPlt(i Sym, v i32) {
+		if i >= Sym(len(self.objSyms)) || i == 0 {
+			panic("bad symbol for SetPlt")
+		}
+		if v == -1 {
+			delete(self.plt, i)
+		} else {
+			self.plt[i] = v
+		}
+	}
+
+	// SymGot returns the GOT offset of symbol s.
+	pub mut fn symGot(s Sym) i32 {
+		if v, ok := self.got[s]; ok {
+			return v
+		}
+		return -1
+	}
+
+	// SetGot sets the GOT offset of symbol i.
+	pub mut fn setGot(i Sym, v i32) {
+		if i >= Sym(len(self.objSyms)) || i == 0 {
+			panic("bad symbol for SetGot")
+		}
+		if v == -1 {
+			delete(self.got, i)
+		} else {
+			self.got[i] = v
+		}
+	}
+
+	// SymDynid returns the "dynid" property for the specified symbol.
+	pub mut fn symDynid(i Sym) i32 {
+		if s, ok := self.dynid[i]; ok {
+			return s
+		}
+		return -1
+	}
+
+	// SetSymDynid sets the "dynid" property for a symbol.
+	pub mut fn setSymDynid(i Sym, val i32) {
+		// reject bad symbols
+		if i >= Sym(len(self.objSyms)) || i == 0 {
+			panic("bad symbol index in SetSymDynid")
+		}
+		if val == -1 {
+			delete(self.dynid, i)
+		} else {
+			self.dynid[i] = val
+		}
+	}
+
+	// DynidSyms returns the set of symbols for which dynID is set to an
+	// interesting (non-default) value. This is expected to be a fairly
+	// small set.
+	pub mut fn dynidSyms() []Sym {
+		sl := make([]Sym, 0, len(self.dynid))
+		for s := range self.dynid {
+			sl = append(sl, s)
+		}
+		sort.slice(sl, fn(i, j int) bool { return sl[i] < sl[j] })
+		return sl
+	}
+
+	// SymGoType returns the 'Gotype' property for a given symbol (set by
+	// the Go compiler for variable symbols). This version relies on
+	// reading aux symbols for the target sym -- it could be that a faster
+	// approach would be to check for gotype during preload and copy the
+	// results in to a map (might want to try this at some point and see
+	// if it helps speed things up).
+	pub mut fn symGoType(i Sym) Sym { return self.aux1(i, goobj.auxGotype) }
+
+	// SymUnit returns the compilation unit for a given symbol (which will
+	// typically be nil for external or linker-manufactured symbols).
+	pub mut fn symUnit(i Sym) *sym.CompilationUnit {
+		if self.isExternal(i) {
+			pp := self.getPayload(i)
+			if pp.objidx != 0 {
+				r := self.objs[pp.objidx]
+				return r.unit
+			}
+			return nil
+		}
+		r, _ := self.toLocal(i)
+		return r.unit
+	}
+
+	// SymPkg returns the package where the symbol came from (for
+	// regular compiler-generated Go symbols), but in the case of
+	// building with "-linkshared" (when a symbol is read from a
+	// shared library), will hold the library name.
+	// NOTE: this corresponds to sym.Symbol.File field.
+	pub mut fn symPkg(i Sym) string {
+		if f, ok := self.symPkg_[i]; ok {
+			return f
+		}
+		if self.isExternal(i) {
+			pp := self.getPayload(i)
+			if pp.objidx != 0 {
+				r := self.objs[pp.objidx]
+				return r.unit.lib.pkg
+			}
+			return ""
+		}
+		r, _ := self.toLocal(i)
+		return r.unit.lib.pkg
+	}
+
+	// SetSymPkg sets the package/library for a symbol. This is
+	// needed mainly for external symbols, specifically those imported
+	// from shared libraries.
+	pub mut fn setSymPkg(i Sym, pkg string) {
+		// reject bad symbols
+		if i >= Sym(len(self.objSyms)) || i == 0 {
+			panic("bad symbol index in SetSymPkg")
+		}
+		self.symPkg_[i] = pkg
+	}
+
+	// SymLocalentry returns an offset in bytes of the "local entry" of a symbol.
+	//
+	// On PPC64, a value of 1 indicates the symbol does not use or preserve a TOC
+	// pointer in R2, nor does it have a distinct local entry.
+	pub mut fn symLocalentry(i Sym) u8 {
+		return self.localentry[i]
+	}
+
+	// SetSymLocalentry sets the "local entry" offset attribute for a symbol.
+	pub mut fn setSymLocalentry(i Sym, value u8) {
+		// reject bad symbols
+		if i >= Sym(len(self.objSyms)) || i == 0 {
+			panic("bad symbol index in SetSymLocalentry")
+		}
+		if value == 0 {
+			delete(self.localentry, i)
+		} else {
+			self.localentry[i] = value
+		}
+	}
+
+	// Returns the number of aux symbols given a global index.
+	pub mut fn nAux(i Sym) int {
+		if self.isExternal(i) {
+			return 0
+		}
+		r, li := self.toLocal(i)
+		return r.reader.nAux(li)
+	}
+
+	// Returns the "handle" to the j-th aux symbol of the i-th symbol.
+	pub mut fn aux(i Sym, j int) Aux {
+		if self.isExternal(i) {
+			return Aux()
+		}
+		r, li := self.toLocal(i)
+		if j >= r.reader.nAux(li) {
+			return Aux()
+		}
+		return Aux(r.reader.aux(li, j), r, self)
+	}
+
+	// WasmImportSym returns the auxiliary WebAssembly import symbol associated with
+	// a given function symbol. The aux sym only exists for Go function stubs that
+	// have been annotated with the //go:wasmimport directive.  The aux sym
+	// contains the information necessary for the linker to add a WebAssembly
+	// import statement.
+	// (https://webassembly.github.io/spec/core/syntax/modules.html#imports)
+	pub mut fn wasmImportSym(fnSymIdx Sym) Sym {
+		if !self.symType(fnSymIdx).isText() {
+			log.fatalf("error: non-function sym %d/%s t=%s passed to WasmImportSym", fnSymIdx, self.symName(fnSymIdx), self.symType(fnSymIdx).string())
+		}
+		return self.aux1(fnSymIdx, goobj.auxWasmImport)
+	}
+
+	pub mut fn wasmTypeSym(s Sym) Sym {
+		return self.aux1(s, goobj.auxWasmType)
+	}
+
+	// SEHUnwindSym returns the auxiliary SEH unwind symbol associated with
+	// a given function symbol.
+	pub mut fn SEHUnwindSym(fnSymIdx Sym) Sym {
+		if !self.symType(fnSymIdx).isText() {
+			log.fatalf("error: non-function sym %d/%s t=%s passed to SEHUnwindSym", fnSymIdx, self.symName(fnSymIdx), self.symType(fnSymIdx).string())
+		}
+
+		return self.aux1(fnSymIdx, goobj.auxSehUnwindInfo)
+	}
+
+	// GetFuncDwarfAuxSyms collects and returns the auxiliary DWARF
+	// symbols associated with a given function symbol.  Prior to the
+	// introduction of the loader, this was done purely using name
+	// lookups, e.f. for function with name XYZ we would then look up
+	// go.info.XYZ, etc.
+	pub mut fn getFuncDwarfAuxSyms(fnSymIdx Sym) (auxDwarfInfo, auxDwarfLoc, auxDwarfRanges, auxDwarfLines Sym) {
+		if !self.symType(fnSymIdx).isText() {
+			log.fatalf("error: non-function sym %d/%s t=%s passed to GetFuncDwarfAuxSyms", fnSymIdx, self.symName(fnSymIdx), self.symType(fnSymIdx).string())
+		}
+		r, auxs := self.auxs(fnSymIdx)
+
+		for i := range auxs {
+			a := &auxs[i]
+			switch a.Type() {
+			case goobj.auxDwarfInfo:
+				auxDwarfInfo = self.resolve(r, a.sym())
+				if self.symType(auxDwarfInfo) != sym.sdwarffcn {
+					panic("aux dwarf info sym with wrong type")
+				}
+			case goobj.auxDwarfLoc:
+				auxDwarfLoc = self.resolve(r, a.sym())
+				if self.symType(auxDwarfLoc) != sym.sdwarfloc {
+					panic("aux dwarf loc sym with wrong type")
+				}
+			case goobj.auxDwarfRanges:
+				auxDwarfRanges = self.resolve(r, a.sym())
+				if self.symType(auxDwarfRanges) != sym.sdwarfrange {
+					panic("aux dwarf ranges sym with wrong type")
+				}
+			case goobj.auxDwarfLines:
+				auxDwarfLines = self.resolve(r, a.sym())
+				if self.symType(auxDwarfLines) != sym.sdwarflines {
+					panic("aux dwarf lines sym with wrong type")
+				}
+			}
+		}
+		return
+	}
+
+	pub mut fn getVarDwarfAuxSym(i Sym) Sym {
+		aux := self.aux1(i, goobj.auxDwarfInfo)
+		if aux != 0 && self.symType(aux) != sym.sdwarfvar {
+			fmt.println(self.symName(i), self.symType(i), self.symType(aux), sym.sdwarfvar)
+			panic("aux dwarf info sym with wrong type")
+		}
+		return aux
+	}
+
+	// AddInteriorSym sets up 'interior' as an interior symbol of
+	// container/payload symbol 'container'. An interior symbol does not
+	// itself have data, but gives a name to a subrange of the data in its
+	// container symbol. The container itself may or may not have a name.
+	// This method is intended primarily for use in the host object
+	// loaders, to capture the semantics of symbols and sections in an
+	// object file. When reading a host object file, we'll typically
+	// encounter a static section symbol (ex: ".text") containing content
+	// for a collection of functions, then a series of ELF (or macho, etc)
+	// symbol table entries each of which points into a sub-section
+	// (offset and length) of its corresponding container symbol. Within
+	// the go linker we create a loader.Sym for the container (which is
+	// expected to have the actual content/payload) and then a set of
+	// interior loader.Sym's that point into a portion of the container.
+	pub mut fn addInteriorSym(container Sym, interior Sym) {
+		// The interior symbols for a container are not expected to have
+		// content/data or relocations.
+		if len(self.data(interior)) != 0 {
+			panic("unexpected non-empty interior symbol")
+		}
+		// Interior symbol is expected to be in the symbol table.
+		if self.attrNotInSymbolTable(interior) {
+			panic("interior symbol must be in symtab")
+		}
+		// Only a single level of containment is allowed.
+		if self.outerSym(container) != 0 {
+			panic("outer has outer itself")
+		}
+		// Interior sym should not already have a sibling.
+		if self.subSym(interior) != 0 {
+			panic("sub set for subsym")
+		}
+		// Interior sym should not already point at a container.
+		if self.outerSym(interior) != 0 {
+			panic("outer already set for subsym")
+		}
+		self.sub[interior] = self.sub[container]
+		self.sub[container] = interior
+		self.outer[interior] = container
+	}
+
+	// OuterSym gets the outer/container symbol.
+	pub mut fn outerSym(i Sym) Sym {
+		return self.outer[i]
+	}
+
+	// SubSym gets the subsymbol for host object loaded symbols.
+	pub mut fn subSym(i Sym) Sym {
+		return self.sub[i]
+	}
+
+	// growOuter grows the slice used to store outer symbol.
+	mut fn growOuter(reqLen int) {
+		curLen := len(self.outer)
+		if reqLen > curLen {
+			self.outer = append(self.outer, make([]Sym, reqLen-curLen)...)
+		}
+	}
+
+	// SetCarrierSym declares that 'c' is the carrier or container symbol
+	// for 's'. Carrier symbols are used in the linker to as a container
+	// for a collection of sub-symbols where the content of the
+	// sub-symbols is effectively concatenated to form the content of the
+	// carrier. The carrier is given a name in the output symbol table
+	// while the sub-symbol names are not. For example, the Go compiler
+	// emits named string symbols (type SGOSTRING) when compiling a
+	// package; after being deduplicated, these symbols are collected into
+	// a single unit by assigning them a new carrier symbol named
+	// "go:string.*" (which appears in the final symbol table for the
+	// output load module).
+	pub mut fn setCarrierSym(s Sym, c Sym) {
+		if c == 0 {
+			panic("invalid carrier in SetCarrierSym")
+		}
+		if s == 0 {
+			panic("invalid sub-symbol in SetCarrierSym")
+		}
+		// Carrier symbols are not expected to have content/data. It is
+		// ok for them to have non-zero size (to allow for use of generator
+		// symbols).
+		if len(self.data(c)) != 0 {
+			panic("unexpected non-empty carrier symbol")
+		}
+		self.outer[s] = c
+		// relocsym's foldSubSymbolOffset requires that we only
+		// have a single level of containment-- enforce here.
+		if self.outer[c] != 0 {
+			panic("invalid nested carrier sym")
+		}
+	}
+
+	// Initialize Reachable bitmap and its siblings for running deadcode pass.
+	pub mut fn initReachable() {
+		self.growAttrBitmaps(self.nSym() + 1)
+	}
+
+	// SortSub walks through the sub-symbols for 's' and sorts them
+	// in place by increasing value. Return value is the new
+	// sub symbol for the specified outer symbol.
+	pub mut fn sortSub(s Sym) Sym {
+
+		if s == 0 || self.sub[s] == 0 {
+			return s
+		}
+
+		// Sort symbols using a slice first. Use a stable sort on the off
+		// chance that there's more than once symbol with the same value,
+		// so as to preserve reproducible builds.
+		sl := []SymWithVal([])
+		for ss := self.sub[s]; ss != 0; ss = self.sub[ss] {
+			sl = append(sl, SymWithVal(s: ss, v: self.symValue(ss)))
+		}
+		sort.stable(BySymValue(sl))
+
+		// Then apply any changes needed to the sub map.
+		ns := Sym(0)
+		for i := len(sl) - 1; i >= 0; i-- {
+			s := sl[i].s
+			self.sub[s] = ns
+			ns = s
+		}
+
+		// Update sub for outer symbol, then return
+		self.sub[s] = sl[0].s
+		return sl[0].s
+	}
+
+	// SortSyms sorts a list of symbols by their value.
+	pub mut fn sortSyms(ss []Sym) {
+		sort.sliceStable(ss, fn(i, j int) bool { return self.symValue(ss[i]) < self.symValue(ss[j]) })
+	}
+
+	// Insure that reachable bitmap and its siblings have enough size.
+	mut fn growAttrBitmaps(reqLen int) {
+		if reqLen > self.attrReachable_.len() {
+			// These are indexed by global symbol
+			self.attrReachable_ = growBitmap(reqLen, self.attrReachable_)
+			self.attrOnList_ = growBitmap(reqLen, self.attrOnList_)
+			self.attrLocal_ = growBitmap(reqLen, self.attrLocal_)
+			self.attrNotInSymbolTable_ = growBitmap(reqLen, self.attrNotInSymbolTable_)
+			self.attrUsedInIface_ = growBitmap(reqLen, self.attrUsedInIface_)
+			self.attrSpecial_ = growBitmap(reqLen, self.attrSpecial_)
+		}
+		self.growExtAttrBitmaps()
+	}
+
+	mut fn growExtAttrBitmaps() {
+		// These are indexed by external symbol index (e.g. l.extIndex(i))
+		extReqLen := len(self.payloads)
+		if extReqLen > self.attrVisibilityHidden_.len() {
+			self.attrVisibilityHidden_ = growBitmap(extReqLen, self.attrVisibilityHidden_)
+			self.attrDuplicateOK_ = growBitmap(extReqLen, self.attrDuplicateOK_)
+			self.attrShared_ = growBitmap(extReqLen, self.attrShared_)
+			self.attrExternal_ = growBitmap(extReqLen, self.attrExternal_)
+			self.generatedSyms = growBitmap(extReqLen, self.generatedSyms)
+		}
+	}
+
+	// Relocs returns a Relocs object for the given global sym.
+	pub mut fn relocs(i Sym) Relocs {
+		r, li := self.toLocal(i)
+		if r == nil {
+			panic(fmt.sprintf("trying to get oreader for invalid sym %d\n\n", i))
+		}
+		return self.relocsImpl(r, li)
+	}
+
+	// relocs returns a Relocs object given a local sym index and reader.
+	mut fn relocsImpl(r *OReader, li u32) Relocs {
+		var rs []goobj.Reloc
+		if self.isExtReader(r) {
+			pp := self.payloads[li]
+			rs = pp.relocs
+		} else {
+			rs = r.reader.relocs(li)
+		}
+		return Relocs(
+			rs: rs,
+			li: li,
+			r:  r,
+			l:  self,
+		)
+	}
+
+	mut fn auxs(i Sym) (*OReader, []goobj.Aux) {
+		if self.isExternal(i) {
+			pp := self.getPayload(i)
+			return self.objs[pp.objidx], pp.auxs
+		} else {
+			r, li := self.toLocal(i)
+			return r, r.reader.auxs(li)
+		}
+	}
+
+	// Returns a specific aux symbol of type t for symbol i.
+	mut fn aux1(i Sym, t u8) Sym {
+		r, auxs := self.auxs(i)
+		for j := range auxs {
+			a := &auxs[j]
+			if a.Type() == t {
+				return self.resolve(r, a.sym())
+			}
+		}
+		return 0
+	}
+
+	pub mut fn pcsp(i Sym) Sym { return self.aux1(i, goobj.auxPcsp) }
+
+	// Returns all aux symbols of per-PC data for symbol i.
+	// tmp is a scratch space for the pcdata slice.
+	pub mut fn pcdataAuxs(i Sym, tmp []Sym) (pcsp, pcfile, pcline, pcinline Sym, pcdata []Sym) {
+		pcdata = tmp[:0]
+		r, auxs := self.auxs(i)
+		for j := range auxs {
+			a := &auxs[j]
+			switch a.Type() {
+			case goobj.auxPcsp:
+				pcsp = self.resolve(r, a.sym())
+			case goobj.auxPcline:
+				pcline = self.resolve(r, a.sym())
+			case goobj.auxPcfile:
+				pcfile = self.resolve(r, a.sym())
+			case goobj.auxPcinline:
+				pcinline = self.resolve(r, a.sym())
+			case goobj.auxPcdata:
+				pcdata = append(pcdata, self.resolve(r, a.sym()))
+			}
+		}
+		return
+	}
+
+	// Returns the number of pcdata for symbol i.
+	pub mut fn numPcdata(i Sym) int {
+		n := 0
+		_, auxs := self.auxs(i)
+		for j := range auxs {
+			a := &auxs[j]
+			if a.Type() == goobj.auxPcdata {
+				n++
+			}
+		}
+		return n
+	}
+
+	// Returns all funcdata symbols of symbol i.
+	// tmp is a scratch space.
+	pub mut fn funcdata(i Sym, tmp []Sym) []Sym {
+		fd := tmp[:0]
+		r, auxs := self.auxs(i)
+		for j := range auxs {
+			a := &auxs[j]
+			if a.Type() == goobj.auxFuncdata {
+				fd = append(fd, self.resolve(r, a.sym()))
+			}
+		}
+		return fd
+	}
+
+	// Returns the number of funcdata for symbol i.
+	pub mut fn numFuncdata(i Sym) int {
+		n := 0
+		_, auxs := self.auxs(i)
+		for j := range auxs {
+			a := &auxs[j]
+			if a.Type() == goobj.auxFuncdata {
+				n++
+			}
+		}
+		return n
+	}
+
+	pub mut fn funcInfo(i Sym) FuncInfo {
+		r, auxs := self.auxs(i)
+		for j := range auxs {
+			a := &auxs[j]
+			if a.Type() == goobj.auxFuncInfo {
+				b := r.reader.data(a.sym().symIdx)
+				return FuncInfo(self, r, b, goobj.FuncInfoLengths())
+			}
+		}
+		return FuncInfo()
+	}
+
+	// Preload a package: adds autolib.
+	// Does not add defined package or non-packaged symbols to the symbol table.
+	// These are done in LoadSyms.
+	// Does not read symbol data.
+	// Returns the fingerprint of the object.
+	pub mut fn preload(localSymVersion int, f *bio.Reader, lib *sym.Library, unit *sym.CompilationUnit, length i64) goobj.FingerprintType {
+		roObject, readonly, err := f.slice(u64(length)) // TODO: no need to map blocks that are for tools only (e.g. RefName)
+		if err != nil {
+			log.fatal("cannot read object file:", err)
+		}
+		r := goobj.newReaderFromBytes(roObject, readonly)
+		if r == nil {
+			if len(roObject) >= 8 && bytes.equal(roObject[:8], []byte("\x00go114ld")) {
+				log.fatalf("found object file %s in old format", f.file().name())
+			}
+			panic("cannot read object file")
+		}
+		pkgprefix := objabi.pathToPrefix(lib.pkg) + "."
+		ndef := r.nSym()
+		nhashed64def := r.nHashed64def()
+		nhasheddef := r.nHasheddef()
+		or := &OReader(
+			reader:       r,
+			unit:         unit,
+			version:      localSymVersion,
+			pkgprefix:    pkgprefix,
+			syms:         make([]Sym, ndef+nhashed64def+nhasheddef+r.nNonpkgdef()+r.nNonpkgref()),
+			ndef:         ndef,
+			nhasheddef:   nhasheddef,
+			nhashed64def: nhashed64def,
+			objidx:       u32(len(self.objs)),
+		)
+
+		if r.unlinkable() {
+			log.fatalf("link: unlinkable object (from package %s) - compiler requires -p flag", lib.pkg)
+		}
+
+		// Autolib
+		lib.autolib = append(lib.autolib, r.autolib()...)
+
+		// DWARF file table
+		nfile := r.nFile()
+		unit.fileTable = make([]string, nfile)
+		for i := range unit.fileTable {
+			unit.fileTable[i] = r.file(i)
+		}
+
+		self.addObj(lib.pkg, or)
+
+		// The caller expects us consuming all the data
+		f.mustSeek(length, io.seekCurrent)
+
+		return r.fingerprint()
+	}
+
+	// Add syms, hashed (content-addressable) symbols, non-package symbols, and
+	// references to external symbols (which are always named).
+	pub mut fn loadSyms(arch *sys.Arch) {
+		// Allocate space for symbols, making a guess as to how much space we need.
+		// This function was determined empirically by looking at the cmd/compile on
+		// Darwin, and picking factors for hashed and hashed64 syms.
+		var symSize, hashedSize, hashed64Size int
+		for _, r := range self.objs[goObjStart:] {
+			symSize += r.ndef + r.nhasheddef/2 + r.nhashed64def/2 + r.reader.nNonpkgdef()
+			hashedSize += r.nhasheddef / 2
+			hashed64Size += r.nhashed64def / 2
+		}
+		// Index 0 is invalid for symbols.
+		self.objSyms = make([]ObjSym, 1, symSize)
+
+		st := LoadState(
+			l:            self,
+			hashed64Syms: make(map<u64, SymAndSize>, hashed64Size),
+			hashedSyms:   make(map<goobj.HashType, SymAndSize>, hashedSize),
+		)
+
+		for _, r := range self.objs[goObjStart:] {
+			st.preloadSyms(r, pkgDef)
+		}
+		self.npkgsyms = self.nSym()
+		for _, r := range self.objs[goObjStart:] {
+			st.preloadSyms(r, hashed64Def)
+			st.preloadSyms(r, hashedDef)
+			st.preloadSyms(r, nonPkgDef)
+		}
+		for _, vr := range st.linknameVarRefs {
+			self.checkLinkname(vr.pkg, vr.name, vr.sym)
+		}
+		self.nhashedsyms = len(st.hashed64Syms) + len(st.hashedSyms)
+		for _, r := range self.objs[goObjStart:] {
+			loadObjRefs(self, r, arch)
+		}
+		for _, sf := range self.sizeFixups {
+			pp := self.cloneToExternal(sf.sym)
+			pp.size = i64(sf.size)
+		}
+		self.values = make([]i64, self.nSym(), self.nSym()+1000) // +1000 make some room for external symbols
+		self.outer = make([]Sym, self.nSym(), self.nSym()+1000)
+	}
+
+	// check if a linkname reference to symbol s from refpkg is allowed
+	mut fn checkLinkname(refpkg *OReader, name string, s Sym) {
+		if self.flags&flagCheckLinkname == 0 {
+			return
+		}
+
+		pkg := refpkg.unit.lib.pkg
+		error := fn() {
+			log.fatalf("%s: invalid reference to %s", pkg, name)
+		}
+		pkgs, ok := blockedLinknames[name]
+		if ok {
+			for _, p := range pkgs {
+				if pkg == p {
+					return // pkg is allowed
+				}
+				// crypto/internal/fips140/vX.Y.Z/... is the frozen version of
+				// crypto/internal/fips140/... and is similarly allowed.
+				if strings.hasPrefix(pkg, "crypto/internal/fips140/v") {
+					parts := strings.split(pkg, "/")
+					parts = append(parts[:3], parts[4:]...)
+					pkg := strings.join(parts, "/")
+					if pkg == p {
+						return
+					}
+				}
+			}
+			error()
+		}
+		r, li := self.toLocal(s)
+		if r == self.extReader { // referencing external symbol is okay
+			return
+		}
+		if !r.reader.std() { // For now, only check for symbols defined in std
+			return
+		}
+		if r.unit.lib.pkg == pkg { // assembly reference from same package
+			return
+		}
+		osym := r.reader.sym(li)
+		if r.reader.fromAssembly() && !osym.isLinknameStd() && !osym.isLinkname() {
+			if strings.hasPrefix(name, pkg) {
+				// Allow if by name it is pushed to pkg, e.g. in package a,
+				// an assembly function is defined as b.F, then it is allowed
+				// to be used in package b.
+				return
+			}
+			if !strings.contains(name, ".") {
+				// Symbol without "." in its name is meant to be accessed
+				// in non-Go code. Usually non-Go access is not checked, but
+				// it can also be from Go code via assembly or linkname.
+				// Notable member of the hall of shame is
+				// github.com/ebitengine/purego accessing crosscall2.
+				return
+			}
+			// For an assembly symbol, check if there is a linkname applied
+			// to its ABI wrapper.
+			if !buildcfg.experiment.regabiWrappers {
+				// If ABI wrapper is not enabled (i.e. non-regabi platform),
+				// permit for now, as there is no good way to check.
+				return
+			}
+			otherABI := 1 - abiToVer(osym.abi(), r.version) // for now, we only have ABI 0 and 1
+			w := self.lookup(name, otherABI)                   // TODO: use an aux symbol instead of name lookup?
+			if w != 0 {
+				r, li = self.toLocal(w)
+				osym = r.reader.sym(li)
+			}
+		}
+		if osym.isLinknameStd() {
+			// It is pushed with linknamestd. Allow only pulls from the
+			// standard library.
+			if refpkg.reader.std() {
+				return
+			}
+		}
+		if osym.isLinkname() {
+			// Allow if the def has a linkname (push).
+			return
+		}
+		error()
+	}
+
+	// TopLevelSym tests a symbol (by name and kind) to determine whether
+	// the symbol first class sym (participating in the link) or is an
+	// anonymous aux or sub-symbol containing some sub-part or payload of
+	// another symbol.
+	pub mut fn topLevelSym(s Sym) bool {
+		return topLevelSym(self.symName(s), self.symType(s))
+	}
+
+	// cloneToExternal takes the existing object file symbol (symIdx)
+	// and creates a new external symbol payload that is a clone with
+	// respect to name, version, type, relocations, etc. The idea here
+	// is that if the linker decides it wants to update the contents of
+	// a symbol originally discovered as part of an object file, it's
+	// easier to do this if we make the updates to an external symbol
+	// payload.
+	mut fn cloneToExternal(symIdx Sym) *ExtSymPayload {
+		if self.isExternal(symIdx) {
+			panic("sym is already external, no need for clone")
+		}
+
+		// Read the particulars from object.
+		r, li := self.toLocal(symIdx)
+		osym := r.reader.sym(li)
+		sname := osym.name(r.reader)
+		sver := abiToVer(osym.abi(), r.version)
+		skind := sym.abiSymKindToSymKind[objabi.SymKind(osym.Type())]
+
+		// Create new symbol, update version and kind.
+		pi := self.newPayload(sname, sver)
+		pp := self.payloads[pi]
+		pp.kind = skind
+		pp.ver = sver
+		pp.size = i64(osym.siz())
+		pp.objidx = r.objidx
+
+		// If this is a def, then copy the guts. We expect this case
+		// to be very rare (one case it may come up is with -X).
+		if li < u32(r.nAlldef()) {
+
+			// Copy relocations
+			relocs := self.relocs(symIdx)
+			pp.relocs = make([]goobj.Reloc, relocs.count())
+			for i := range pp.relocs {
+				// Copy the relocs slice.
+				// Convert local reference to global reference.
+				rel := relocs.at(i)
+				pp.relocs[i].set(rel.reloc.off(), rel.reloc.siz(), u16(rel.Type()), rel.reloc.add(), goobj.SymRef(pkgIdx: 0, symIdx: u32(rel.sym())))
+			}
+
+			// Copy data
+			pp.data = r.reader.data(li)
+		}
+
+		// If we're overriding a data symbol, collect the associated
+		// Gotype, so as to propagate it to the new symbol.
+		auxs := r.reader.auxs(li)
+		pp.auxs = auxs
+
+		// Install new payload to global index space.
+		// (This needs to happen at the end, as the accessors above
+		// need to access the old symbol content.)
+		self.objSyms[symIdx] = ObjSym(self.extReader.objidx, u32(pi))
+		self.extReader.syms = append(self.extReader.syms, symIdx)
+
+		// Some attributes were encoded in the object file. Copy them over.
+		self.setAttrDuplicateOK(symIdx, r.reader.sym(li).dupok())
+		self.setAttrShared(symIdx, r.reader.shared())
+		if r.isContentHashed(li) {
+			self.contentHashed[symIdx] = true
+		}
+
+		return pp
+	}
+
+	// Copy the payload of symbol src to dst. Both src and dst must be external
+	// symbols.
+	// The intended use case is that when building/linking against a shared library,
+	// where we do symbol name mangling, the Go object file may have reference to
+	// the original symbol name whereas the shared library provides a symbol with
+	// the mangled name. When we do mangling, we copy payload of mangled to original.
+	pub mut fn copySym(src, dst Sym) {
+		if !self.isExternal(dst) {
+			panic("dst is not external") //l.newExtSym(l.SymName(dst), l.SymVersion(dst))
+		}
+		if !self.isExternal(src) {
+			panic("src is not external") //l.cloneToExternal(src)
+		}
+		self.payloads[self.extIndex(dst)] = self.payloads[self.extIndex(src)]
+		self.setSymPkg(dst, self.symPkg(src))
+		// TODO: other attributes?
+	}
+
+	// CreateExtSym creates a new external symbol with the specified name
+	// without adding it to any lookup tables, returning a Sym index for it.
+	pub mut fn createExtSym(name string, ver int) Sym {
+		return self.newExtSym(name, ver)
+	}
+
+	// CreateStaticSym creates a new static symbol with the specified name
+	// without adding it to any lookup tables, returning a Sym index for it.
+	pub mut fn createStaticSym(name string) Sym {
+		// Assign a new unique negative version -- this is to mark the
+		// symbol so that it is not included in the name lookup table.
+		self.anonVersion--
+		return self.newExtSym(name, self.anonVersion)
+	}
+
+	pub mut fn freeSym(i Sym) {
+		if self.isExternal(i) {
+			pp := self.getPayload(i)
+			*pp = ExtSymPayload()
+		}
+	}
+
+	// SetRelocVariant sets the 'variant' property of a relocation on
+	// some specific symbol.
+	pub mut fn setRelocVariant(s Sym, ri int, v sym.RelocVariant) {
+		// sanity check
+		if relocs := self.relocs(s); ri >= relocs.count() {
+			panic("invalid relocation ID")
+		}
+		if self.relocVariant_ == nil {
+			self.relocVariant_ = make(map<RelocId, sym.RelocVariant>)
+		}
+		if v != 0 {
+			self.relocVariant_[RelocId(s, ri)] = v
+		} else {
+			delete(self.relocVariant_, RelocId(s, ri))
+		}
+	}
+
+	// RelocVariant returns the 'variant' property of a relocation on
+	// some specific symbol.
+	pub mut fn relocVariant(s Sym, ri int) sym.RelocVariant {
+		return self.relocVariant_[RelocId(s, ri)]
+	}
+
+	// UndefinedRelocTargets iterates through the global symbol index
+	// space, looking for symbols with relocations targeting undefined
+	// references. The linker's loadlib method uses this to determine if
+	// there are unresolved references to functions in system libraries
+	// (for example, libgcc.a), presumably due to CGO code. Return value
+	// is a pair of lists of loader.Sym's. First list corresponds to the
+	// corresponding to the undefined symbols themselves, the second list
+	// is the symbol that is making a reference to the undef. The "limit"
+	// param controls the maximum number of results returned; if "limit"
+	// is -1, then all undefs are returned.
+	pub mut fn undefinedRelocTargets(limit int) ([]Sym, []Sym) {
+		result, fromr := []Sym([]), []Sym([])
+	outerloop:
+		for si := Sym(1); si < Sym(len(self.objSyms)); si++ {
+			relocs := self.relocs(si)
+			for ri := 0; ri < relocs.count(); ri++ {
+				r := relocs.at(ri)
+				rs := r.sym()
+				if rs != 0 && self.symType(rs) == sym.sxref && self.symName(rs) != ".got" {
+					result = append(result, rs)
+					fromr = append(fromr, si)
+					if limit != -1 && len(result) >= limit {
+						break outerloop
+					}
+				}
+			}
+		}
+		return result, fromr
+	}
+
+	// AssignTextSymbolOrder populates the Textp slices within each
+	// library and compilation unit, insuring that packages are laid down
+	// in dependency order (internal first, then everything else). Return value
+	// is a slice of all text syms.
+	pub mut fn assignTextSymbolOrder(libs []*sym.Library, intlibs []bool, extsyms []Sym) []Sym {
+
+		// Library Textp lists should be empty at this point.
+		for _, lib := range libs {
+			if len(lib.textp) != 0 {
+				panic("expected empty Textp slice for library")
+			}
+			if len(lib.dupTextSyms) != 0 {
+				panic("expected empty DupTextSyms slice for library")
+			}
+		}
+
+		// Used to record which dupok symbol we've assigned to a unit.
+		// Can't use the onlist attribute here because it will need to
+		// clear for the later assignment of the sym.Symbol to a unit.
+		// NB: we can convert to using onList once we no longer have to
+		// call the regular addToTextp.
+		assignedToUnit := makeBitmap(self.nSym() + 1)
+
+		// Start off textp with reachable external syms.
+		textp := []Sym([])
+		for _, sym := range extsyms {
+			if !self.attrReachable_.has(sym) {
+				continue
+			}
+			textp = append(textp, sym)
+		}
+
+		// Walk through all text symbols from Go object files and append
+		// them to their corresponding library's textp list.
+		for _, r := range self.objs[goObjStart:] {
+			lib := r.unit.lib
+			for i, n := u32(0), u32(r.nAlldef()); i < n; i++ {
+				gi := self.toGlobal(r, i)
+				if !self.attrReachable_.has(gi) {
+					continue
+				}
+				osym := r.reader.sym(i)
+				st := sym.abiSymKindToSymKind[objabi.SymKind(osym.Type())]
+				if !st.isText() {
+					continue
+				}
+				dupok := osym.dupok()
+				if r2, i2 := self.toLocal(gi); r2 != r || i2 != i {
+					// A dupok text symbol is resolved to another package.
+					// We still need to record its presence in the current
+					// package, as the trampoline pass expects packages
+					// are laid out in dependency order.
+					lib.dupTextSyms = append(lib.dupTextSyms, gi)
+					continue // symbol in different object
+				}
+				if dupok {
+					lib.dupTextSyms = append(lib.dupTextSyms, gi)
+					continue
+				}
+
+				lib.textp = append(lib.textp, gi)
+			}
+		}
+
+		// Now assemble global textp, and assign text symbols to units.
+		for _, doInternal := range [2]bool([true, false]) {
+			for idx, lib := range libs {
+				if intlibs[idx] != doInternal {
+					continue
+				}
+				lists := [2][]sym.LoaderSym([lib.textp, lib.dupTextSyms])
+				for i, list := range lists {
+					for _, s := range list {
+						sym := s
+						if !assignedToUnit.has(sym) {
+							textp = append(textp, sym)
+							unit := self.symUnit(sym)
+							if unit != nil {
+								unit.textp = append(unit.textp, s)
+								assignedToUnit.set(sym)
+							}
+							// Dupok symbols may be defined in multiple packages; the
+							// associated package for a dupok sym is chosen sort of
+							// arbitrarily (the first containing package that the linker
+							// loads). Canonicalizes its Pkg to the package with which
+							// it will be laid down in text.
+							if i == 1 /* DupTextSyms2 */ && self.symPkg(sym) != lib.pkg {
+								self.setSymPkg(sym, lib.pkg)
+							}
+						}
+					}
+				}
+				lib.textp = nil
+				lib.dupTextSyms = nil
+			}
+		}
+
+		return textp
+	}
+
+	// GetErrorReporter returns the loader's associated error reporter.
+	pub mut fn getErrorReporter() *ErrorReporter {
+		return self.errorReporter
+	}
+
+	// Errorf method logs an error message. See ErrorReporter.Errorf for details.
+	pub mut fn errorf(s Sym, format string, args ...any) {
+		self.errorReporter.errorf(s, format, args...)
+	}
+
+	// Symbol statistics.
+	pub mut fn stat() string {
+		s := fmt.sprintf("%d symbols, %d reachable\n", self.nSym(), self.nReachableSym())
+		s += fmt.sprintf("\t%d package symbols, %d hashed symbols, %d non-package symbols, %d external symbols\n",
+			self.npkgsyms, self.nhashedsyms, int(self.extStart)-self.npkgsyms-self.nhashedsyms, self.nSym()-int(self.extStart))
+		return s
+	}
+
+	// For debugging.
+	pub mut fn dump() {
+		fmt.println("objs")
+		for _, r := range self.objs[goObjStart:] {
+			if r != nil {
+				fmt.println(r.unit.lib)
+			}
+		}
+		fmt.println("extStart:", self.extStart)
+		fmt.println("Nsyms:", len(self.objSyms))
+		fmt.println("syms")
+		for i := Sym(1); i < Sym(len(self.objSyms)); i++ {
+			pi := ""
+			if self.isExternal(i) {
+				pi = fmt.sprintf("<ext %d>", self.extIndex(i))
+			}
+			sect := ""
+			if self.symSect(i) != nil {
+				sect = self.symSect(i).name
+			}
+			fmt.printf("%v %v %v %v %x %v\n", i, self.symName(i), self.symType(i), pi, self.symValue(i), sect)
+		}
+		fmt.println("symsByName")
+		for name, i := range self.symsByName[0] {
+			fmt.println(i, name, 0)
+		}
+		for name, i := range self.symsByName[1] {
+			fmt.println(i, name, 1)
+		}
+		fmt.println("payloads:")
+		for i := range self.payloads {
+			pp := self.payloads[i]
+			fmt.println(i, pp.name, pp.ver, pp.kind)
+		}
+	}
+
+	// MakeSymbolBuilder creates a symbol builder for use in constructing
+	// an entirely new symbol.
+	pub mut fn makeSymbolBuilder(name string) *SymbolBuilder {
+		// for now assume that any new sym is intended to be static
+		symIdx := self.createStaticSym(name)
+		sb := &SymbolBuilder(l: self, symIdx: symIdx)
+		sb.extSymPayload = self.getPayload(symIdx)
+		return sb
+	}
+
+	// MakeSymbolUpdater creates a symbol builder helper for an existing
+	// symbol 'symIdx'. If 'symIdx' is not an external symbol, then create
+	// a clone of it (copy name, properties, etc) fix things up so that
+	// the lookup tables and caches point to the new version, not the old
+	// version.
+	pub mut fn makeSymbolUpdater(symIdx Sym) *SymbolBuilder {
+		if symIdx == 0 {
+			panic("can't update the null symbol")
+		}
+		if !self.isExternal(symIdx) {
+			// Create a clone with the same name/version/kind etc.
+			self.cloneToExternal(symIdx)
+		}
+
+		// Construct updater and return.
+		sb := &SymbolBuilder(l: self, symIdx: symIdx)
+		sb.extSymPayload = self.getPayload(symIdx)
+		return sb
+	}
+
+	// CreateSymForUpdate creates a symbol with given name and version,
+	// returns a CreateSymForUpdate for update. If the symbol already
+	// exists, it will update in-place.
+	pub mut fn createSymForUpdate(name string, version int) *SymbolBuilder {
+		s := self.lookupOrCreateSym(name, version)
+		self.setAttrReachable(s, true)
+		return self.makeSymbolUpdater(s)
+	}
+}
+
+const (
+	pkgDef = 0
+	hashed64Def = 1
+	hashedDef = 2
+	nonPkgDef = 3
+	nonPkgRef = 4
+)
+
+// objidx
+const (
+	nilObj = 0
+	extObj = 1
+	goObjStart = 2
+)
+
+// extSymPayload holds the payload (data + relocations) for linker-synthesized
+// external symbols (note that symbol value is stored in a separate slice).
+struct ExtSymPayload {
+	name   string // TODO: would this be better as offset into str table?
+	size   i64
+	ver    int
+	kind   sym.SymKind
+	objidx u32 // index of original object if sym made by cloneToExternal
+	relocs []goobj.Reloc
+	data   []byte
+	auxs   []goobj.Aux
+
+	pub mut fn grow(siz i64) {
+		if i64(int(siz)) != siz {
+			log.fatalf("symgrow size %d too long", siz)
+		}
+		if i64(len(self.data)) >= siz {
+			return
+		}
+		if cap(self.data) < int(siz) {
+			cl := len(self.data)
+			self.data = append(self.data, make([]byte, int(siz)+1-cl)...)
+			self.data = self.data[0:cl]
+		}
+		self.data = self.data[:siz]
+	}
+}
+
+pub const (
+	// Loader.flags
+	flagStrictDups = 1
+	flagCheckLinkname = 2
+)
+
+pub fn newLoader(flags u32, reporter *ErrorReporter) *Loader {
+	nbuiltin := goobj.nBuiltin()
+	extReader := &OReader(objidx: extObj)
+	ldr := &Loader(
+		objs:                 []*OReader([nil, extReader]), // reserve index 0 for nil symbol, 1 for external symbols
+		objSyms:              make([]ObjSym, 1, 1),       // This will get overwritten later.
+		extReader:            extReader,
+		symsByName:           [2]map<string, Sym>([make(map<string, Sym>, 80000), make(map<string, Sym>, 50000)]), // preallocate ~2MB for ABI0 and ~1MB for ABI1 symbols
+		objByPkg:             make(map<string, u32>),
+		sub:                  make(map<Sym, Sym>),
+		dynimplib:            make(map<Sym, string>),
+		dynimpvers:           make(map<Sym, string>),
+		localentry:           make(map<Sym, u8>),
+		extname:              make(map<Sym, string>),
+		attrReadOnly_:         make(map<Sym, bool>),
+		elfType:              make(map<Sym, elf.SymType>),
+		elfSym:               make(map<Sym, i32>),
+		localElfSym:          make(map<Sym, i32>),
+		symPkg_:               make(map<Sym, string>),
+		plt:                  make(map<Sym, i32>),
+		got:                  make(map<Sym, i32>),
+		dynid:                make(map<Sym, i32>),
+		weakBinding:          make(map<Sym, bool>),
+		attrCgoExportDynamic_: make(map<Sym, struct{}>),
+		attrCgoExportStatic_:  make(map<Sym, struct{}>),
+		deferReturnTramp:     make(map<Sym, bool>),
+		contentHashed:        make(map<Sym, bool>),
+		extStaticSyms:        make(map<NameVer, Sym>),
+		builtinSyms:          make([]Sym, nbuiltin),
+		flags:                flags,
+		errorReporter:        reporter,
+		sects:                []*sym.Section([nil]), // reserve index 0 for nil section
+	)
+	reporter.ldr = ldr
+	return ldr
+}
+
+// AttrSubSymbol returns true for symbols that are listed as a
+// sub-symbol of some other outer symbol. The sub/outer mechanism is
+// used when loading host objects (sections from the host object
+// become regular linker symbols and symbols go on the Sub list of
+// their section) and for constructing the global offset table when
+// internally linking a dynamic executable.
+//
+// Note that in later stages of the linker, we set Outer(S) to some
+// container symbol C, but don't set Sub(C). Thus we have two
+// distinct scenarios:
+//
+// - Outer symbol covers the address ranges of its sub-symbols.
+//   Outer.Sub is set in this case.
+// - Outer symbol doesn't cover the address ranges. It is zero-sized
+//   and doesn't have sub-symbols. In the case, the inner symbol is
+//   not actually a "SubSymbol". (Tricky!)
+//
+// This method returns TRUE only for sub-symbols in the first scenario.
+//
+// FIXME: would be better to do away with this and have a better way
+// to represent container symbols.
+
+// Note that we don't have a 'SetAttrSubSymbol' method in the loader;
+// clients should instead use the AddInteriorSym method to establish
+// containment relationships for host object symbols.
+
+struct SymWithVal {
+	s Sym
+	v i64
+}
+type BySymValue []SymWithVal {
+	pub fn len() int           { return len(self) }
+
+	pub fn swap(i, j int)      { self[i], self[j] = self[j], self[i] }
+
+	pub fn less(i, j int) bool { return self[i].v < self[j].v }
+}
+
+
+// FuncInfo provides hooks to access goobj.FuncInfo in the objects.
+pub struct FuncInfo {
+	l       *Loader
+	r       *OReader
+	data    []byte
+	lengths goobj.FuncInfoLengths
+
+	pub mut fn valid() bool { return self.r != nil }
+
+	pub mut fn args() int {
+		return int((*goobj.FuncInfo)(nil).readArgs(self.data))
+	}
+
+	pub mut fn locals() int {
+		return int((*goobj.FuncInfo)(nil).readLocals(self.data))
+	}
+
+	pub mut fn funcID() abi.FuncID {
+		return (*goobj.FuncInfo)(nil).readFuncID(self.data)
+	}
+
+	pub mut fn funcFlag() abi.FuncFlag {
+		return (*goobj.FuncInfo)(nil).readFuncFlag(self.data)
+	}
+
+	pub mut fn startLine() i32 {
+		return (*goobj.FuncInfo)(nil).readStartLine(self.data)
+	}
+
+	// Preload has to be called prior to invoking the various methods
+	// below related to pcdata, funcdataoff, files, and inltree nodes.
+	pub mut fn preload() {
+		self.lengths = (*goobj.FuncInfo)(nil).readFuncInfoLengths(self.data)
+	}
+
+	pub mut fn numFile() u32 {
+		if !self.lengths.initialized {
+			panic("need to call Preload first")
+		}
+		return self.lengths.numFile
+	}
+
+	pub mut fn file(k int) goobj.CUFileIndex {
+		if !self.lengths.initialized {
+			panic("need to call Preload first")
+		}
+		return (*goobj.FuncInfo)(nil).readFile(self.data, self.lengths.fileOff, u32(k))
+	}
+
+	// TopFrame returns true if the function associated with this FuncInfo
+	// is an entry point, meaning that unwinders should stop when they hit
+	// this function.
+	pub mut fn topFrame() bool {
+		return (self.funcFlag() & abi.funcFlagTopFrame) != 0
+	}
+
+	pub mut fn numInlTree() u32 {
+		if !self.lengths.initialized {
+			panic("need to call Preload first")
+		}
+		return self.lengths.numInlTree
+	}
+
+	pub mut fn inlTree(k int) InlTreeNode {
+		if !self.lengths.initialized {
+			panic("need to call Preload first")
+		}
+		node := (*goobj.FuncInfo)(nil).readInlTree(self.data, self.lengths.inlTreeOff, u32(k))
+		return InlTreeNode(
+			parent:   node.parent,
+			file:     node.file,
+			line:     node.line,
+			Func:     self.l.resolve(self.r, node.Func),
+			parentPC: node.parentPC,
+		)
+	}
+}
+
+pub struct InlTreeNode {
+	pub parent   i32
+	pub file     goobj.CUFileIndex
+	pub line     i32
+	pub Func     Sym
+	pub parentPC i32
+}
+
+// Holds the loader along with temporary states for loading symbols.
+struct LoadState {
+	l            *Loader
+	hashed64Syms map<u64, SymAndSize>         // short hashed (content-addressable) symbols, keyed by content hash
+	hashedSyms   map<goobj.HashType, SymAndSize> // hashed (content-addressable) symbols, keyed by content hash
+
+	linknameVarRefs []LinknameVarRef // linknamed var refererces
+
+	// Add a symbol from an object file, return the global index.
+	// If the symbol already exist, it returns the index of that symbol.
+	mut fn addSym(name string, ver int, r *OReader, li u32, kind int, osym *goobj.Sym) Sym {
+		l := self.l
+		if l.extStart != 0 {
+			panic("addSym called after external symbol is created")
+		}
+		i := Sym(len(l.objSyms))
+		if int(i) != len(l.objSyms) { // overflow
+			panic("too many symbols")
+		}
+		addToGlobal := fn() {
+			l.objSyms = append(l.objSyms, ObjSym(r.objidx, li))
+		}
+		if name == "" && kind != hashed64Def && kind != hashedDef {
+			addToGlobal()
+			return i // unnamed aux symbol
+		}
+		if ver == r.version {
+			// Static symbol. Add its global index but don't
+			// add to name lookup table, as it cannot be
+			// referenced by name.
+			addToGlobal()
+			return i
+		}
+		switch kind {
+		case pkgDef:
+			// Defined package symbols cannot be dup to each other.
+			// We load all the package symbols first, so we don't need
+			// to check dup here.
+			// We still add it to the lookup table, as it may still be
+			// referenced by name (e.g. through linkname).
+			l.symsByName[ver][name] = i
+			addToGlobal()
+			return i
+		case hashed64Def, hashedDef:
+			// Hashed (content-addressable) symbol. Check the hash
+			// but don't add to name lookup table, as they are not
+			// referenced by name. Also no need to do overwriting
+			// check, as same hash indicates same content.
+			var checkHash fn() (SymAndSize, bool)
+			var addToHashMap fn(SymAndSize)
+			var h64 u64        // only used for hashed64Def
+			var h *goobj.HashType // only used for hashedDef
+			if kind == hashed64Def {
+				checkHash = fn() (SymAndSize, bool) {
+					h64 = r.reader.hash64(li - u32(r.ndef))
+					s, existed := self.hashed64Syms[h64]
+					return s, existed
+				}
+				addToHashMap = fn(ss SymAndSize) { self.hashed64Syms[h64] = ss }
+			} else {
+				checkHash = fn() (SymAndSize, bool) {
+					h = r.reader.hash(li - u32(r.ndef+r.nhashed64def))
+					s, existed := self.hashedSyms[(*h)]
+					return s, existed
+				}
+				addToHashMap = fn(ss SymAndSize) { self.hashedSyms[(*h)] = ss }
+			}
+			siz := osym.siz()
+			if s, existed := checkHash(); existed {
+				// The content hash is built from symbol data and relocations. In the
+				// object file, the symbol data may not always contain trailing zeros,
+				// e.g. for [5]int{1,2,3} and [100]int{1,2,3}, the data is same
+				// (although the size is different).
+				// Also, for short symbols, the content hash is the identity function of
+				// the 8 bytes, and trailing zeros doesn't change the hash value, e.g.
+				// hash("A") == hash("A\0\0\0").
+				// So when two symbols have the same hash, we need to use the one with
+				// larger size.
+				if siz > s.size {
+					// New symbol has larger size, use the new one. Rewrite the index mapping.
+					l.objSyms[s.sym] = ObjSym(r.objidx, li)
+					addToHashMap(SymAndSize(s.sym, siz))
+				}
+				return s.sym
+			}
+			addToHashMap(SymAndSize(i, siz))
+			addToGlobal()
+			return i
+		}
+
+		// Non-package (named) symbol.
+		// Check if it already exists.
+		oldi, existed := l.symsByName[ver][name]
+		if !existed {
+			l.symsByName[ver][name] = i
+			addToGlobal()
+			return i
+		}
+		// symbol already exists
+		// Fix for issue #47185 -- given two dupok or BSS symbols with
+		// different sizes, favor symbol with larger size. See also
+		// issue #46653 and #72032.
+		oldsz := l.symSize(oldi)
+		sz := i64(r.reader.sym(li).siz())
+		oldr, oldli := l.toLocal(oldi)
+		oldsym := oldr.reader.sym(oldli)
+		if osym.dupok() {
+			if oldsym.dupok() {
+				if l.flags&flagStrictDups != 0 {
+					l.checkdup(name, r, li, oldi)
+				}
+				if oldsz < sz {
+					// new symbol overwrites old symbol.
+					l.objSyms[oldi] = ObjSym(r.objidx, li)
+				}
+			}
+			return oldi
+		}
+		if oldsym.dupok() {
+			// oldsym is Dupok, new is not.
+			// new symbol overwrites old symbol.
+			l.objSyms[oldi] = ObjSym(r.objidx, li)
+			return oldi
+		}
+		// If one is a DATA symbol (i.e. has content, DataSize != 0,
+		// including RODATA) and the other is BSS, the one with content wins.
+		// If both are BSS, the one with larger size wins.
+		//
+		// For a special case, we allow a TEXT symbol overwrites a BSS symbol
+		// even if the BSS symbol has larger size. This is because there is
+		// code like below to take the address of a function
+		//
+		//	//go:linkname fn
+		//	var fn uintptr
+		//	var fnAddr = uintptr(unsafe.Pointer(&fn))
+		//
+		// TODO: maybe limit this case to just pointer sized variable?
+		//
+		// In summary, the "overwrite" variable and the final result are
+		//
+		// new sym       old sym       result
+		// -------------------------------------------------------
+		// TEXT          BSS           new wins
+		// DATA          DATA          ERROR
+		// DATA lg/eq    BSS  sm/eq    new wins
+		// DATA small    BSS  large    merge: new with larger size
+		// BSS  large    DATA small    merge: old with larger size
+		// BSS  large    BSS  small    new wins
+		// BSS  sm/eq    D/B  lg/eq    old wins
+		// BSS           TEXT          old wins
+		oldtyp := sym.abiSymKindToSymKind[objabi.SymKind(oldsym.Type())]
+		newtyp := sym.abiSymKindToSymKind[objabi.SymKind(osym.Type())]
+		newIsText := newtyp.isText()
+		oldHasContent := oldr.reader.dataSize(oldli) != 0
+		newHasContent := r.reader.dataSize(li) != 0
+		oldIsBSS := oldtyp.isData() && !oldHasContent
+		newIsBSS := newtyp.isData() && !newHasContent
+		switch {
+		case newIsText && oldIsBSS,
+			newHasContent && oldIsBSS,
+			newIsBSS && oldIsBSS && sz > oldsz:
+			// new symbol overwrites old symbol.
+			l.objSyms[oldi] = ObjSym(r.objidx, li)
+			if oldsz > sz {
+				// If the BSS symbol has a larger size, expand the data
+				// symbol's size so access from the BSS side cannot overrun.
+				// It is hard to modify the symbol size until all Go objects
+				// (potentially read-only) are loaded, so we record it in
+				// a fixup table and apply them later. This is very rare.
+				// One case is a global variable with a Go declaration and an
+				// assembly definition, which typically have the same size,
+				// but in ASAN mode the Go declaration has a larger size due
+				// to the inserted red zone.
+				l.sizeFixups = append(l.sizeFixups, SymAndSize(oldi, u32(oldsz)))
+			}
+		case newIsBSS:
+			// old win, just ignore the new symbol.
+			if sz > oldsz {
+				// See the comment above for sizeFixups.
+				l.sizeFixups = append(l.sizeFixups, SymAndSize(oldi, u32(sz)))
+			}
+		default:
+			log.fatalf("duplicated definition of symbol %s, from %s (type %s size %d) and %s (type %s size %d)", name, r.unit.lib.pkg, newtyp, sz, oldr.unit.lib.pkg, oldtyp, oldsz)
+		}
+		return oldi
+	}
+
+	// Preload symbols of given kind from an object.
+	mut fn preloadSyms(r *OReader, kind int) {
+		l := self.l
+		var start, end u32
+		switch kind {
+		case pkgDef:
+			start = 0
+			end = u32(r.ndef)
+		case hashed64Def:
+			start = u32(r.ndef)
+			end = u32(r.ndef + r.nhashed64def)
+		case hashedDef:
+			start = u32(r.ndef + r.nhashed64def)
+			end = u32(r.ndef + r.nhashed64def + r.nhasheddef)
+		case nonPkgDef:
+			start = u32(r.ndef + r.nhashed64def + r.nhasheddef)
+			end = u32(r.ndef + r.nhashed64def + r.nhasheddef + r.reader.nNonpkgdef())
+		default:
+			panic("preloadSyms: bad kind")
+		}
+		l.growAttrBitmaps(len(l.objSyms) + int(end-start))
+		loadingRuntimePkg := r.unit.lib.pkg == "runtime"
+		for i := start; i < end; i++ {
+			osym := r.reader.sym(i)
+			var name string
+			var v int
+			if kind != hashed64Def && kind != hashedDef { // we don't need the name, etc. for hashed symbols
+				name = osym.name(r.reader)
+				v = abiToVer(osym.abi(), r.version)
+			}
+			gi := self.addSym(name, v, r, i, kind, osym)
+			r.syms[i] = gi
+			if kind == nonPkgDef && (osym.isLinkname() || osym.isLinknameStd()) && r.reader.dataSize(i) == 0 && strings.contains(name, ".") {
+				// This is a linknamed "var" "reference" (var x T with no data and //go:linkname x).
+				// We want to check if a linkname reference is allowed. Here we haven't loaded all
+				// symbol definitions, so we don't yet know all the push linknames. So we add to a
+				// list and check later after all symbol defs are loaded. Linknamed vars are rare,
+				// so this list won't be long.
+				// Only check references (pull), not definitions (push, with non-zero size),
+				// so push is always allowed.
+				// This use of linkname is usually for referencing C symbols, so allow symbols
+				// with no "." in its name (not a regular Go symbol).
+				// Linkname is always a non-package reference.
+				self.linknameVarRefs = append(self.linknameVarRefs, LinknameVarRef(r, name, gi))
+			}
+			if osym.local() {
+				l.setAttrLocal(gi, true)
+			}
+			if osym.usedInIface() {
+				l.setAttrUsedInIface(gi, true)
+			}
+			if strings.hasPrefix(name, "runtime.") ||
+				(loadingRuntimePkg && strings.hasPrefix(name, "type:")) {
+				if bi := goobj.builtinIdx(name, int(osym.abi())); bi != -1 {
+					// This is a definition of a builtin symbol. Record where it is.
+					l.builtinSyms[bi] = gi
+				}
+			}
+			if a := i32(osym.align()); a != 0 && a > l.symAlign(gi) {
+				l.setSymAlign(gi, a)
+			}
+			if osym.wasmExport() {
+				l.wasmExports = append(l.wasmExports, gi)
+			}
+		}
+	}
+}
+
+struct LinknameVarRef {
+	pkg  *OReader // package of reference (not definition)
+	name string
+	sym  Sym
+}
+
+fn loadObjRefs(l *Loader, r *OReader, arch *sys.Arch) {
+	// load non-package refs
+	ndef := u32(r.nAlldef())
+	for i, n := u32(0), u32(r.reader.nNonpkgref()); i < n; i++ {
+		osym := r.reader.sym(ndef + i)
+		name := osym.name(r.reader)
+		v := abiToVer(osym.abi(), r.version)
+		gi := l.lookupOrCreateSym(name, v)
+		r.syms[ndef+i] = gi
+		if osym.isLinkname() || osym.isLinknameStd() || r.reader.fromAssembly() {
+			// Check if a linkname reference is allowed.
+			// Only check references (pull), not definitions (push),
+			// so push is always allowed.
+			// Linkname is always a non-package reference.
+			l.checkLinkname(r, name, gi)
+		}
+		if osym.local() {
+			l.setAttrLocal(gi, true)
+		}
+		if osym.usedInIface() {
+			l.setAttrUsedInIface(gi, true)
+		}
+	}
+
+	// referenced packages
+	npkg := r.reader.nPkg()
+	r.pkg_ = make([]u32, npkg)
+	for i := 1; i < npkg; i++ { // PkgIdx 0 is a dummy invalid package
+		pkg := r.reader.pkg(i)
+		objidx, ok := l.objByPkg[pkg]
+		if !ok {
+			log.fatalf("%v: reference to nonexistent package %s", r.unit.lib, pkg)
+		}
+		r.pkg_[i] = objidx
+	}
+
+	// load flags of package refs
+	for i, n := 0, r.reader.nRefFlags(); i < n; i++ {
+		rf := r.reader.refFlags(i)
+		gi := l.resolve(r, rf.sym())
+		if rf.flag2()&goobj.symFlagUsedInIface != 0 {
+			l.setAttrUsedInIface(gi, true)
+		}
+	}
+}
+
+fn abiToVer(abi u16, localSymVersion int) int {
+	var v int
+	if abi == goobj.symABIstatic {
+		// Static
+		v = localSymVersion
+	} else if abiver := sym.abiToVersion(obj.ABI(abi)); abiver != -1 {
+		// Note that data symbols are "ABI0", which maps to version 0.
+		v = abiver
+	} else {
+		log.fatalf("invalid symbol ABI: %d", abi)
+	}
+	return v
+}
+
+// A list of blocked linknames. Some linknames are allowed only
+// in specific packages. This maps symbol names to allowed packages.
+// If a name is not in this map, it is allowed iff the definition
+// has a linkname (push).
+// If a name is in this map, it is allowed only in listed packages,
+// even if it has a linknamed definition.
+var blockedLinknames = map<string, []string>({
+	// fips info
+	"go:fipsinfo": ["crypto/internal/fips140/check"],
+	// New internal linknames in Go 1.24
+	// Pushed from runtime
+	"crypto/internal/fips140.fatal":         ["crypto/internal/fips140"],
+	"crypto/internal/fips140.getIndicator":  ["crypto/internal/fips140"],
+	"crypto/internal/fips140.setIndicator":  ["crypto/internal/fips140"],
+	"crypto/internal/sysrand.fatal":         ["crypto/internal/sysrand"],
+	"crypto/rand.fatal":                     ["crypto/rand"],
+	"internal/runtime/maps.errNilAssign":    ["internal/runtime/maps"],
+	"internal/runtime/maps.fatal":           ["internal/runtime/maps"],
+	"internal/runtime/maps.newarray":        ["internal/runtime/maps"],
+	"internal/runtime/maps.newobject":       ["internal/runtime/maps"],
+	"internal/runtime/maps.rand":            ["internal/runtime/maps"],
+	"internal/runtime/maps.typedmemclr":     ["internal/runtime/maps"],
+	"internal/runtime/maps.typedmemmove":    ["internal/runtime/maps"],
+	"internal/sync.fatal":                   ["internal/sync"],
+	"internal/sync.runtime_canSpin":         ["internal/sync"],
+	"internal/sync.runtime_doSpin":          ["internal/sync"],
+	"internal/sync.runtime_nanotime":        ["internal/sync"],
+	"internal/sync.runtime_Semrelease":      ["internal/sync"],
+	"internal/sync.runtime_SemacquireMutex": ["internal/sync"],
+	"internal/sync.throw":                   ["internal/sync"],
+	"internal/synctest.Run":                 ["internal/synctest"],
+	"internal/synctest.Wait":                ["internal/synctest"],
+	"internal/synctest.acquire":             ["internal/synctest"],
+	"internal/synctest.release":             ["internal/synctest"],
+	"internal/synctest.inBubble":            ["internal/synctest"],
+	"runtime.getStaticuint64s":              ["reflect"],
+	"sync.runtime_SemacquireWaitGroup":      ["sync"],
+	"time.runtimeNow":                       ["time"],
+	"time.runtimeNano":                      ["time"],
+	// Pushed to runtime from internal/runtime/maps
+	// (other map functions are already linknamed in Go 1.23)
+	"runtime.mapaccess1":         ["runtime"],
+	"runtime.mapaccess1_fast32":  ["runtime"],
+	"runtime.mapaccess1_fast64":  ["runtime"],
+	"runtime.mapaccess1_faststr": ["runtime"],
+	"runtime.mapdelete_fast32":   ["runtime"],
+	"runtime.mapdelete_fast64":   ["runtime"],
+	"runtime.mapdelete_faststr":  ["runtime"],
+	// New internal linknames in Go 1.25
+	// Pushed from runtime
+	"internal/cpu.riscvHWProbe":                      ["internal/cpu"],
+	"internal/runtime/cgroup.throw":                  ["internal/runtime/cgroup"],
+	"internal/runtime/maps.typeString":               ["internal/runtime/maps"],
+	"internal/synctest.IsInBubble":                   ["internal/synctest"],
+	"internal/synctest.associate":                    ["internal/synctest"],
+	"internal/synctest.disassociate":                 ["internal/synctest"],
+	"internal/synctest.isAssociated":                 ["internal/synctest"],
+	"runtime/trace.runtime_readTrace":                ["runtime/trace"],
+	"runtime/trace.runtime_traceClockUnitsPerSecond": ["runtime/trace"],
+	"sync_test.runtime_blockUntilEmptyCleanupQueue":  ["sync_test"],
+	"time.runtimeIsBubbled":                          ["time"],
+	"unique.runtime_blockUntilEmptyCleanupQueue":     ["unique"],
+	// Others
+	"net.newWindowsFile":                   ["net"],              // pushed from os
+	"testing/synctest.testingSynctestTest": ["testing/synctest"], // pushed from testing
+	// New internal linknames in Go 1.26
+	// Pushed from runtime
+	"crypto/fips140.isBypassed":                    ["crypto/fips140"],
+	"crypto/fips140.setBypass":                     ["crypto/fips140"],
+	"crypto/fips140.unsetBypass":                   ["crypto/fips140"],
+	"crypto/subtle.setDITEnabled":                  ["crypto/subtle"],
+	"crypto/subtle.setDITDisabled":                 ["crypto/subtle"],
+	"internal/cpu.sysctlbynameBytes":               ["internal/cpu"],
+	"internal/cpu.sysctlbynameInt32":               ["internal/cpu"],
+	"runtime.pprof_goroutineLeakProfileWithLabels": ["runtime/pprof"],
+	"runtime/pprof.runtime_goroutineLeakGC":        ["runtime/pprof"],
+	"runtime/pprof.runtime_goroutineleakcount":     ["runtime/pprof"],
+	"runtime/secret.appendSignalStacks":            ["runtime/secret"],
+	"runtime/secret.count":                         ["runtime/secret"],
+	"runtime/secret.dec":                           ["runtime/secret"],
+	"runtime/secret.eraseSecrets":                  ["runtime/secret"],
+	"runtime/secret.getStack":                      ["runtime/secret"],
+	"runtime/secret.inc":                           ["runtime/secret"],
+	"syscall.rawsyscalln":                          ["syscall"],
+	"syscall.runtimeClearenv":                      ["syscall"],
+	"syscall.syscalln":                             ["syscall"],
+	// Others
+	"crypto/internal/rand.SetTestingReader": ["testing/cryptotest"], // pushed from crypto/internal/rand
+	"testing.checkParallel":                 ["testing/cryptotest"], // pushed from testing
+	"runtime.addmoduledata":                 [],                     // assembly symbol, disallow all packages
+})
+
+// topLevelSym tests a symbol name and kind to determine whether
+// the symbol first class sym (participating in the link) or is an
+// anonymous aux or sub-symbol containing some sub-part or payload of
+// another symbol.
+fn topLevelSym(sname string, skind sym.SymKind) bool {
+	if sname != "" {
+		return true
+	}
+	switch skind {
+	case sym.sdwarffcn, sym.sdwarfabsfcn, sym.sdwarftype, sym.sdwarfconst, sym.sdwarfcuinfo, sym.sdwarfrange, sym.sdwarfloc, sym.sdwarflines, sym.sgofunc:
+		return true
+	default:
+		return false
+	}
+}
+
+// relocId is essentially a <S,R> tuple identifying the Rth
+// relocation of symbol S.
+struct RelocId {
+	sym  Sym
+	ridx int
+}
+
+// ErrorReporter is a helper class for reporting errors.
+pub struct ErrorReporter {
+	ldr              *Loader
+	pub afterErrorAction fn()
+
+	// Errorf method logs an error message.
+	//
+	// After each error, the error actions function will be invoked; this
+	// will either terminate the link immediately (if -h option given)
+	// or it will keep a count and exit if more than 20 errors have been printed.
+	//
+	// Logging an error means that on exit cmd/link will delete any
+	// output file and return a non-zero error code.
+	pub mut fn errorf(s Sym, format string, args ...any) {
+		format_ := format
+		if s != 0 && self.ldr.symName(s) != "" {
+			// Note: Replace is needed here because symbol names might have % in them,
+			// due to the use of LinkString for names of instantiating types.
+			format_ = strings.replaceAll(self.ldr.symName(s), "%", "%%") + ": " + format_
+		} else {
+			format_ = fmt.sprintf("sym %d: %s", s, format_)
+		}
+		format_ += "\n"
+		fmt.fprintf(os.stderr, format_, args...)
+		self.afterErrorAction()
+	}
+}
+

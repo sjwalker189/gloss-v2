@@ -1,0 +1,6090 @@
+// cmd/9l/optab.c, cmd/9l/asmout.c from Vita Nuova.
+//
+//	Copyright © 1994-1999 Lucent Technologies Inc.  All rights reserved.
+//	Portions Copyright © 1995-1997 C H Forsyth (forsyth@terzarima.net)
+//	Portions Copyright © 1997-1999 Vita Nuova Limited
+//	Portions Copyright © 2000-2008 Vita Nuova Holdings Limited (www.vitanuova.com)
+//	Portions Copyright © 2004,2006 Bruce Ellis
+//	Portions Copyright © 2005-2007 C H Forsyth (forsyth@terzarima.net)
+//	Revisions Copyright © 2000-2008 Lucent Technologies Inc. and others
+//	Portions Copyright © 2009 The Go Authors. All rights reserved.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+package ppc64
+
+import "internal/abi"
+
+import (
+	"cmd/glossc/internal/obj"
+	"cmd/glossc/internal/objabi"
+	"encoding/binary"
+	"fmt"
+	"internal/buildcfg"
+	"log"
+	"math"
+	"math/bits"
+	"sort"
+)
+
+// ctxt9 holds state while assembling a single function.
+// Each function gets a fresh ctxt9.
+// This allows for multiple functions to be safely concurrently assembled.
+struct Ctxt9 {
+	ctxt       *obj.Link
+	newprog    obj.ProgAlloc
+	cursym     *obj.LSym
+	autosize   i32
+	instoffset i64
+	pc         i64
+
+	mut fn aclassreg(reg i16) int {
+		if REG_R0 <= reg && reg <= REG_R31 {
+			return c_REGP + int(reg&1)
+		}
+		if REG_F0 <= reg && reg <= REG_F31 {
+			return c_FREGP + int(reg&1)
+		}
+		if REG_V0 <= reg && reg <= REG_V31 {
+			return c_VREG
+		}
+		if REG_VS0 <= reg && reg <= REG_VS63 {
+			return c_VSREGP + int(reg&1)
+		}
+		if REG_CR0 <= reg && reg <= REG_CR7 || reg == REG_CR {
+			return c_CREG
+		}
+		if REG_CR0LT <= reg && reg <= REG_CR7SO {
+			return c_CRBIT
+		}
+		if REG_SPR0 <= reg && reg <= REG_SPR0+1023 {
+			switch reg {
+			case REG_LR:
+				return c_LR
+
+			case REG_CTR:
+				return c_CTR
+			}
+
+			return c_SPR
+		}
+		if REG_A0 <= reg && reg <= REG_A7 {
+			return c_AREG
+		}
+		if reg == REG_FPSCR {
+			return c_FPSCR
+		}
+		return c_GOK
+	}
+
+	mut fn aclass(a *obj.Addr) int {
+		switch a.Type {
+		case obj.type_NONE:
+			return c_NONE
+
+		case obj.type_REG:
+			return self.aclassreg(a.reg)
+
+		case obj.type_MEM:
+			if a.index != 0 {
+				if a.name != obj.name_NONE || a.offset != 0 {
+					self.ctxt.logf("Unexpected Instruction operand index %d offset %d class %d \n", a.index, a.offset, a.class)
+
+				}
+				return c_XOREG
+			}
+			switch a.name {
+			case obj.name_GOTREF, obj.name_TOCREF:
+				return c_ADDR
+
+			case obj.name_EXTERN,
+				obj.name_STATIC:
+				self.instoffset = a.offset
+				if a.sym == nil {
+					break
+				} else if a.sym.Type == objabi.stlsbss {
+					// For PIC builds, use 12 byte got initial-exec TLS accesses.
+					if self.ctxt.flag_shared {
+						return c_TLS_IE
+					}
+					// Otherwise, use 8 byte local-exec TLS accesses.
+					return c_TLS_LE
+				} else {
+					return c_ADDR
+				}
+
+			case obj.name_AUTO:
+				a.reg = REGSP
+				self.instoffset = i64(self.autosize) + a.offset
+				if self.instoffset >= -BIG && self.instoffset < BIG {
+					return c_SOREG
+				}
+				return c_LOREG
+
+			case obj.name_PARAM:
+				a.reg = REGSP
+				self.instoffset = i64(self.autosize) + a.offset + self.ctxt.arch.arch.fixedFrameSize
+				if self.instoffset >= -BIG && self.instoffset < BIG {
+					return c_SOREG
+				}
+				return c_LOREG
+
+			case obj.name_NONE:
+				self.instoffset = a.offset
+				if a.offset == 0 && a.index == 0 {
+					return c_ZOREG
+				} else if self.instoffset >= -BIG && self.instoffset < BIG {
+					return c_SOREG
+				} else {
+					return c_LOREG
+				}
+			}
+
+			return c_GOK
+
+		case obj.type_TEXTSIZE:
+			return c_TEXTSIZE
+
+		case obj.type_FCONST:
+			// The only cases where FCONST will occur are with float64 +/- 0.
+			// All other float constants are generated in memory.
+			f64_ := a.val.(f64)
+			if f64_ == 0 {
+				if math.signbit(f64_) {
+					return c_S16CON
+				}
+				return c_ZCON
+			}
+			log.fatalf("Unexpected nonzero FCONST operand %v", a)
+
+		case obj.type_CONST,
+			obj.type_ADDR:
+			switch a.name {
+			case obj.name_NONE:
+				self.instoffset = a.offset
+				if a.reg != 0 {
+					if -BIG <= self.instoffset && self.instoffset < BIG {
+						return c_SACON
+					}
+					if isint32(self.instoffset) {
+						return c_LACON
+					}
+					return c_DACON
+				}
+
+			case obj.name_EXTERN,
+				obj.name_STATIC:
+				s := a.sym
+				if s == nil {
+					return c_GOK
+				}
+				self.instoffset = a.offset
+				return c_LACON
+
+			case obj.name_AUTO:
+				a.reg = REGSP
+				self.instoffset = i64(self.autosize) + a.offset
+				if self.instoffset >= -BIG && self.instoffset < BIG {
+					return c_SACON
+				}
+				return c_LACON
+
+			case obj.name_PARAM:
+				a.reg = REGSP
+				self.instoffset = i64(self.autosize) + a.offset + self.ctxt.arch.arch.fixedFrameSize
+				if self.instoffset >= -BIG && self.instoffset < BIG {
+					return c_SACON
+				}
+				return c_LACON
+
+			default:
+				return c_GOK
+			}
+
+			if self.instoffset >= 0 {
+				sbits := bits.len64(u64(self.instoffset))
+				switch {
+				case sbits <= 5:
+					return c_ZCON + sbits
+				case sbits <= 8:
+					return c_U8CON
+				case sbits <= 15:
+					return c_U15CON
+				case sbits <= 16:
+					return c_U16CON
+				case sbits <= 31:
+					return c_U31CON
+				case sbits <= 32:
+					return c_U32CON
+				case sbits <= 33:
+					return c_S34CON
+				default:
+					return c_64CON
+				}
+			} else {
+				sbits := bits.len64(u64(^self.instoffset))
+				switch {
+				case sbits <= 15:
+					return c_S16CON
+				case sbits <= 31:
+					return c_S32CON
+				case sbits <= 33:
+					return c_S34CON
+				default:
+					return c_64CON
+				}
+			}
+
+		case obj.type_BRANCH:
+			if a.sym != nil && self.ctxt.flag_dynlink && !pfxEnabled {
+				return c_BRAPIC
+			}
+			return c_BRA
+		}
+
+		return c_GOK
+	}
+
+	mut fn oplook(p *obj.Prog) *Optab {
+		a1 := int(p.optab)
+		if a1 != 0 {
+			return &optab[a1-1]
+		}
+		a1 = int(p.from.class)
+		if a1 == 0 {
+			a1 = self.aclass(&p.from) + 1
+			p.from.class = i8(a1)
+		}
+		a1--
+
+		argsv := [3]int([c_NONE + 1, c_NONE + 1, c_NONE + 1])
+		for i, ap := range p.restArgs {
+			argsv[i] = int(ap.addr.class)
+			if argsv[i] == 0 {
+				argsv[i] = self.aclass(&ap.addr) + 1
+				ap.addr.class = i8(argsv[i])
+			}
+
+		}
+		a3 := argsv[0] - 1
+		a4 := argsv[1] - 1
+		a5 := argsv[2] - 1
+
+		a6 := int(p.to.class)
+		if a6 == 0 {
+			a6 = self.aclass(&p.to) + 1
+			p.to.class = i8(a6)
+		}
+		a6--
+
+		a2 := c_NONE
+		if p.reg != 0 {
+			a2 = self.aclassreg(p.reg)
+		}
+
+		// c.ctxt.Logf("oplook %v %d %d %d %d\n", p, a1, a2, a3, a4, a5, a6)
+		ops := oprange[p.as&obj.aMask]
+		c1 := &xcmp[a1]
+		c2 := &xcmp[a2]
+		c3 := &xcmp[a3]
+		c4 := &xcmp[a4]
+		c5 := &xcmp[a5]
+		c6 := &xcmp[a6]
+		for i := range ops {
+			op := &ops[i]
+			if c1[op.a1] && c2[op.a2] && c3[op.a3] && c4[op.a4] && c5[op.a5] && c6[op.a6] {
+				p.optab = u16(cap(optab) - cap(ops) + i + 1)
+				return op
+			}
+		}
+
+		self.ctxt.diag("illegal combination %v %v %v %v %v %v %v", p.as, dRconv(a1), dRconv(a2), dRconv(a3), dRconv(a4), dRconv(a5), dRconv(a6))
+		prasm(p)
+		if ops == nil {
+			ops = optab
+		}
+		return &ops[0]
+	}
+
+	// This function determines when a non-indexed load or store is D or
+	// DS form for use in finding the size of the offset field in the instruction.
+	// The size is needed when setting the offset value in the instruction
+	// and when generating relocation for that field.
+	// DS form instructions include: ld, ldu, lwa, std, stdu.  All other
+	// loads and stores with an offset field are D form.  This function should
+	// only be called with the same opcodes as are handled by opstore and opload.
+	mut fn opform(insn u32) int {
+		switch insn {
+		default:
+			self.ctxt.diag("bad insn in loadform: %x", insn)
+		case OPVCC(58, 0, 0, 0), // ld
+			OPVCC(58, 0, 0, 1),        // ldu
+			OPVCC(58, 0, 0, 0) | 1<<1, // lwa
+			OPVCC(62, 0, 0, 0),        // std
+			OPVCC(62, 0, 0, 1):        //stdu
+			return DS_FORM
+		case OP_ADDI, // add
+			OPVCC(32, 0, 0, 0), // lwz
+			OPVCC(33, 0, 0, 0), // lwzu
+			OPVCC(34, 0, 0, 0), // lbz
+			OPVCC(35, 0, 0, 0), // lbzu
+			OPVCC(40, 0, 0, 0), // lhz
+			OPVCC(41, 0, 0, 0), // lhzu
+			OPVCC(42, 0, 0, 0), // lha
+			OPVCC(43, 0, 0, 0), // lhau
+			OPVCC(46, 0, 0, 0), // lmw
+			OPVCC(48, 0, 0, 0), // lfs
+			OPVCC(49, 0, 0, 0), // lfsu
+			OPVCC(50, 0, 0, 0), // lfd
+			OPVCC(51, 0, 0, 0), // lfdu
+			OPVCC(36, 0, 0, 0), // stw
+			OPVCC(37, 0, 0, 0), // stwu
+			OPVCC(38, 0, 0, 0), // stb
+			OPVCC(39, 0, 0, 0), // stbu
+			OPVCC(44, 0, 0, 0), // sth
+			OPVCC(45, 0, 0, 0), // sthu
+			OPVCC(47, 0, 0, 0), // stmw
+			OPVCC(52, 0, 0, 0), // stfs
+			OPVCC(53, 0, 0, 0), // stfsu
+			OPVCC(54, 0, 0, 0), // stfd
+			OPVCC(55, 0, 0, 0): // stfdu
+			return d_FORM
+		}
+		return 0
+	}
+
+	// Encode instructions and create relocation for accessing s+d according to the
+	// instruction op with source or destination (as appropriate) register reg.
+	// The caller must call c.cursym.AddRel(c.ctxt, rel) when finished editing rel.
+	mut fn symbolAccess(s *obj.LSym, d i64, reg i16, op u32, reuse bool) (o1, o2 u32, rel obj.Reloc) {
+		if self.ctxt.headtype == objabi.haix {
+			// Every symbol access must be made via a TOC anchor.
+			self.ctxt.diag("symbolAccess called for %s", s.name)
+		}
+		var base u32
+		form := self.opform(op)
+		if self.ctxt.flag_shared {
+			base = REG_R2
+		} else {
+			base = REG_R0
+		}
+		// If reg can be reused when computing the symbol address,
+		// use it instead of REGTMP.
+		if !reuse {
+			o1 = AOP_IRR(OP_ADDIS, REGTMP, base, 0)
+			o2 = AOP_IRR(op, u32(reg), REGTMP, 0)
+		} else {
+			o1 = AOP_IRR(OP_ADDIS, u32(reg), base, 0)
+			o2 = AOP_IRR(op, u32(reg), u32(reg), 0)
+		}
+		var typ objabi.RelocType
+		if self.ctxt.flag_shared {
+			switch form {
+			case d_FORM:
+				typ = objabi.r_ADDRPOWER_TOCREL
+			case DS_FORM:
+				typ = objabi.r_ADDRPOWER_TOCREL_DS
+			}
+		} else {
+			switch form {
+			case d_FORM:
+				typ = objabi.r_ADDRPOWER
+			case DS_FORM:
+				typ = objabi.r_ADDRPOWER_DS
+			}
+		}
+		rel = obj.Reloc(
+			Type: typ,
+			off:  i32(self.pc),
+			siz:  8,
+			sym:  s,
+			add:  d,
+		)
+		return
+	}
+
+	mut fn vregoff(a *obj.Addr) i64 {
+		self.instoffset = 0
+		if a != nil {
+			self.aclass(a)
+		}
+		return self.instoffset
+	}
+
+	mut fn regoff(a *obj.Addr) i32 {
+		return i32(self.vregoff(a))
+	}
+
+	mut fn oprrr(a obj.As) u32 {
+		switch a {
+		case AADD:
+			return OPVCC(31, 266, 0, 0)
+		case AADDCC:
+			return OPVCC(31, 266, 0, 1)
+		case AADDV:
+			return OPVCC(31, 266, 1, 0)
+		case AADDVCC:
+			return OPVCC(31, 266, 1, 1)
+		case AADDC:
+			return OPVCC(31, 10, 0, 0)
+		case AADDCCC:
+			return OPVCC(31, 10, 0, 1)
+		case AADDCV:
+			return OPVCC(31, 10, 1, 0)
+		case AADDCVCC:
+			return OPVCC(31, 10, 1, 1)
+		case AADDE:
+			return OPVCC(31, 138, 0, 0)
+		case AADDECC:
+			return OPVCC(31, 138, 0, 1)
+		case AADDEV:
+			return OPVCC(31, 138, 1, 0)
+		case AADDEVCC:
+			return OPVCC(31, 138, 1, 1)
+		case AADDME:
+			return OPVCC(31, 234, 0, 0)
+		case AADDMECC:
+			return OPVCC(31, 234, 0, 1)
+		case AADDMEV:
+			return OPVCC(31, 234, 1, 0)
+		case AADDMEVCC:
+			return OPVCC(31, 234, 1, 1)
+		case AADDZE:
+			return OPVCC(31, 202, 0, 0)
+		case AADDZECC:
+			return OPVCC(31, 202, 0, 1)
+		case AADDZEV:
+			return OPVCC(31, 202, 1, 0)
+		case AADDZEVCC:
+			return OPVCC(31, 202, 1, 1)
+		case AADDEX:
+			return OPVCC(31, 170, 0, 0) /* addex - v3.0b */
+
+		case AAND:
+			return OPVCC(31, 28, 0, 0)
+		case AANDCC:
+			return OPVCC(31, 28, 0, 1)
+		case AANDN:
+			return OPVCC(31, 60, 0, 0)
+		case AANDNCC:
+			return OPVCC(31, 60, 0, 1)
+
+		case ACMP:
+			return OPVCC(31, 0, 0, 0) | 1<<21 /* L=1 */
+		case ACMPU:
+			return OPVCC(31, 32, 0, 0) | 1<<21
+		case ACMPW:
+			return OPVCC(31, 0, 0, 0) /* L=0 */
+		case ACMPWU:
+			return OPVCC(31, 32, 0, 0)
+		case ACMPB:
+			return OPVCC(31, 508, 0, 0) /* cmpb - v2.05 */
+		case ACMPEQB:
+			return OPVCC(31, 224, 0, 0) /* cmpeqb - v3.00 */
+
+		case ACNTLZW:
+			return OPVCC(31, 26, 0, 0)
+		case ACNTLZWCC:
+			return OPVCC(31, 26, 0, 1)
+		case ACNTLZD:
+			return OPVCC(31, 58, 0, 0)
+		case ACNTLZDCC:
+			return OPVCC(31, 58, 0, 1)
+
+		case ACRAND:
+			return OPVCC(19, 257, 0, 0)
+		case ACRANDN:
+			return OPVCC(19, 129, 0, 0)
+		case ACREQV:
+			return OPVCC(19, 289, 0, 0)
+		case ACRNAND:
+			return OPVCC(19, 225, 0, 0)
+		case ACRNOR:
+			return OPVCC(19, 33, 0, 0)
+		case ACROR:
+			return OPVCC(19, 449, 0, 0)
+		case ACRORN:
+			return OPVCC(19, 417, 0, 0)
+		case ACRXOR:
+			return OPVCC(19, 193, 0, 0)
+
+		case ADADD:
+			return OPVCC(59, 2, 0, 0)
+		case ADDIV:
+			return OPVCC(59, 546, 0, 0)
+		case ADMUL:
+			return OPVCC(59, 34, 0, 0)
+		case ADSUB:
+			return OPVCC(59, 514, 0, 0)
+		case ADADDQ:
+			return OPVCC(63, 2, 0, 0)
+		case ADDIVQ:
+			return OPVCC(63, 546, 0, 0)
+		case ADMULQ:
+			return OPVCC(63, 34, 0, 0)
+		case ADSUBQ:
+			return OPVCC(63, 514, 0, 0)
+		case ADCMPU:
+			return OPVCC(59, 642, 0, 0)
+		case ADCMPUQ:
+			return OPVCC(63, 642, 0, 0)
+		case ADCMPO:
+			return OPVCC(59, 130, 0, 0)
+		case ADCMPOQ:
+			return OPVCC(63, 130, 0, 0)
+
+		case ADCBF:
+			return OPVCC(31, 86, 0, 0)
+		case ADCBI:
+			return OPVCC(31, 470, 0, 0)
+		case ADCBST:
+			return OPVCC(31, 54, 0, 0)
+		case ADCBT:
+			return OPVCC(31, 278, 0, 0)
+		case ADCBTST:
+			return OPVCC(31, 246, 0, 0)
+		case ADCBZ:
+			return OPVCC(31, 1014, 0, 0)
+
+		case AMODUD:
+			return OPVCC(31, 265, 0, 0) /* modud - v3.0 */
+		case AMODUW:
+			return OPVCC(31, 267, 0, 0) /* moduw - v3.0 */
+		case AMODSD:
+			return OPVCC(31, 777, 0, 0) /* modsd - v3.0 */
+		case AMODSW:
+			return OPVCC(31, 779, 0, 0) /* modsw - v3.0 */
+
+		case ADIVW, AREM:
+			return OPVCC(31, 491, 0, 0)
+
+		case ADIVWCC:
+			return OPVCC(31, 491, 0, 1)
+
+		case ADIVWV:
+			return OPVCC(31, 491, 1, 0)
+
+		case ADIVWVCC:
+			return OPVCC(31, 491, 1, 1)
+
+		case ADIVWU, AREMU:
+			return OPVCC(31, 459, 0, 0)
+
+		case ADIVWUCC:
+			return OPVCC(31, 459, 0, 1)
+
+		case ADIVWUV:
+			return OPVCC(31, 459, 1, 0)
+
+		case ADIVWUVCC:
+			return OPVCC(31, 459, 1, 1)
+
+		case ADIVD, AREMD:
+			return OPVCC(31, 489, 0, 0)
+
+		case ADIVDCC:
+			return OPVCC(31, 489, 0, 1)
+
+		case ADIVDE:
+			return OPVCC(31, 425, 0, 0)
+
+		case ADIVDECC:
+			return OPVCC(31, 425, 0, 1)
+
+		case ADIVDEU:
+			return OPVCC(31, 393, 0, 0)
+
+		case ADIVDEUCC:
+			return OPVCC(31, 393, 0, 1)
+
+		case ADIVDV:
+			return OPVCC(31, 489, 1, 0)
+
+		case ADIVDVCC:
+			return OPVCC(31, 489, 1, 1)
+
+		case ADIVDU, AREMDU:
+			return OPVCC(31, 457, 0, 0)
+
+		case ADIVDUCC:
+			return OPVCC(31, 457, 0, 1)
+
+		case ADIVDUV:
+			return OPVCC(31, 457, 1, 0)
+
+		case ADIVDUVCC:
+			return OPVCC(31, 457, 1, 1)
+
+		case AEIEIO:
+			return OPVCC(31, 854, 0, 0)
+
+		case AEQV:
+			return OPVCC(31, 284, 0, 0)
+		case AEQVCC:
+			return OPVCC(31, 284, 0, 1)
+
+		case AEXTSB:
+			return OPVCC(31, 954, 0, 0)
+		case AEXTSBCC:
+			return OPVCC(31, 954, 0, 1)
+		case AEXTSH:
+			return OPVCC(31, 922, 0, 0)
+		case AEXTSHCC:
+			return OPVCC(31, 922, 0, 1)
+		case AEXTSW:
+			return OPVCC(31, 986, 0, 0)
+		case AEXTSWCC:
+			return OPVCC(31, 986, 0, 1)
+
+		case AFABS:
+			return OPVCC(63, 264, 0, 0)
+		case AFABSCC:
+			return OPVCC(63, 264, 0, 1)
+		case AFADD:
+			return OPVCC(63, 21, 0, 0)
+		case AFADDCC:
+			return OPVCC(63, 21, 0, 1)
+		case AFADDS:
+			return OPVCC(59, 21, 0, 0)
+		case AFADDSCC:
+			return OPVCC(59, 21, 0, 1)
+		case AFCMPO:
+			return OPVCC(63, 32, 0, 0)
+		case AFCMPU:
+			return OPVCC(63, 0, 0, 0)
+		case AFCFID:
+			return OPVCC(63, 846, 0, 0)
+		case AFCFIDCC:
+			return OPVCC(63, 846, 0, 1)
+		case AFCFIDU:
+			return OPVCC(63, 974, 0, 0)
+		case AFCFIDUCC:
+			return OPVCC(63, 974, 0, 1)
+		case AFCFIDS:
+			return OPVCC(59, 846, 0, 0)
+		case AFCFIDSCC:
+			return OPVCC(59, 846, 0, 1)
+		case AFCTIW:
+			return OPVCC(63, 14, 0, 0)
+		case AFCTIWCC:
+			return OPVCC(63, 14, 0, 1)
+		case AFCTIWZ:
+			return OPVCC(63, 15, 0, 0)
+		case AFCTIWZCC:
+			return OPVCC(63, 15, 0, 1)
+		case AFCTID:
+			return OPVCC(63, 814, 0, 0)
+		case AFCTIDCC:
+			return OPVCC(63, 814, 0, 1)
+		case AFCTIDZ:
+			return OPVCC(63, 815, 0, 0)
+		case AFCTIDZCC:
+			return OPVCC(63, 815, 0, 1)
+		case AFDIV:
+			return OPVCC(63, 18, 0, 0)
+		case AFDIVCC:
+			return OPVCC(63, 18, 0, 1)
+		case AFDIVS:
+			return OPVCC(59, 18, 0, 0)
+		case AFDIVSCC:
+			return OPVCC(59, 18, 0, 1)
+		case AFMADD:
+			return OPVCC(63, 29, 0, 0)
+		case AFMADDCC:
+			return OPVCC(63, 29, 0, 1)
+		case AFMADDS:
+			return OPVCC(59, 29, 0, 0)
+		case AFMADDSCC:
+			return OPVCC(59, 29, 0, 1)
+
+		case AFMOVS, AFMOVD:
+			return OPVCC(63, 72, 0, 0) /* load */
+		case AFMOVDCC:
+			return OPVCC(63, 72, 0, 1)
+		case AFMSUB:
+			return OPVCC(63, 28, 0, 0)
+		case AFMSUBCC:
+			return OPVCC(63, 28, 0, 1)
+		case AFMSUBS:
+			return OPVCC(59, 28, 0, 0)
+		case AFMSUBSCC:
+			return OPVCC(59, 28, 0, 1)
+		case AFMUL:
+			return OPVCC(63, 25, 0, 0)
+		case AFMULCC:
+			return OPVCC(63, 25, 0, 1)
+		case AFMULS:
+			return OPVCC(59, 25, 0, 0)
+		case AFMULSCC:
+			return OPVCC(59, 25, 0, 1)
+		case AFNABS:
+			return OPVCC(63, 136, 0, 0)
+		case AFNABSCC:
+			return OPVCC(63, 136, 0, 1)
+		case AFNEG:
+			return OPVCC(63, 40, 0, 0)
+		case AFNEGCC:
+			return OPVCC(63, 40, 0, 1)
+		case AFNMADD:
+			return OPVCC(63, 31, 0, 0)
+		case AFNMADDCC:
+			return OPVCC(63, 31, 0, 1)
+		case AFNMADDS:
+			return OPVCC(59, 31, 0, 0)
+		case AFNMADDSCC:
+			return OPVCC(59, 31, 0, 1)
+		case AFNMSUB:
+			return OPVCC(63, 30, 0, 0)
+		case AFNMSUBCC:
+			return OPVCC(63, 30, 0, 1)
+		case AFNMSUBS:
+			return OPVCC(59, 30, 0, 0)
+		case AFNMSUBSCC:
+			return OPVCC(59, 30, 0, 1)
+		case AFCPSGN:
+			return OPVCC(63, 8, 0, 0)
+		case AFCPSGNCC:
+			return OPVCC(63, 8, 0, 1)
+		case AFRES:
+			return OPVCC(59, 24, 0, 0)
+		case AFRESCC:
+			return OPVCC(59, 24, 0, 1)
+		case AFRIM:
+			return OPVCC(63, 488, 0, 0)
+		case AFRIMCC:
+			return OPVCC(63, 488, 0, 1)
+		case AFRIP:
+			return OPVCC(63, 456, 0, 0)
+		case AFRIPCC:
+			return OPVCC(63, 456, 0, 1)
+		case AFRIZ:
+			return OPVCC(63, 424, 0, 0)
+		case AFRIZCC:
+			return OPVCC(63, 424, 0, 1)
+		case AFRIN:
+			return OPVCC(63, 392, 0, 0)
+		case AFRINCC:
+			return OPVCC(63, 392, 0, 1)
+		case AFRSP:
+			return OPVCC(63, 12, 0, 0)
+		case AFRSPCC:
+			return OPVCC(63, 12, 0, 1)
+		case AFRSQRTE:
+			return OPVCC(63, 26, 0, 0)
+		case AFRSQRTECC:
+			return OPVCC(63, 26, 0, 1)
+		case AFSEL:
+			return OPVCC(63, 23, 0, 0)
+		case AFSELCC:
+			return OPVCC(63, 23, 0, 1)
+		case AFSQRT:
+			return OPVCC(63, 22, 0, 0)
+		case AFSQRTCC:
+			return OPVCC(63, 22, 0, 1)
+		case AFSQRTS:
+			return OPVCC(59, 22, 0, 0)
+		case AFSQRTSCC:
+			return OPVCC(59, 22, 0, 1)
+		case AFSUB:
+			return OPVCC(63, 20, 0, 0)
+		case AFSUBCC:
+			return OPVCC(63, 20, 0, 1)
+		case AFSUBS:
+			return OPVCC(59, 20, 0, 0)
+		case AFSUBSCC:
+			return OPVCC(59, 20, 0, 1)
+
+		case AICBI:
+			return OPVCC(31, 982, 0, 0)
+		case AISYNC:
+			return OPVCC(19, 150, 0, 0)
+
+		case AMTFSB0:
+			return OPVCC(63, 70, 0, 0)
+		case AMTFSB0CC:
+			return OPVCC(63, 70, 0, 1)
+		case AMTFSB1:
+			return OPVCC(63, 38, 0, 0)
+		case AMTFSB1CC:
+			return OPVCC(63, 38, 0, 1)
+
+		case AMULHW:
+			return OPVCC(31, 75, 0, 0)
+		case AMULHWCC:
+			return OPVCC(31, 75, 0, 1)
+		case AMULHWU:
+			return OPVCC(31, 11, 0, 0)
+		case AMULHWUCC:
+			return OPVCC(31, 11, 0, 1)
+		case AMULLW:
+			return OPVCC(31, 235, 0, 0)
+		case AMULLWCC:
+			return OPVCC(31, 235, 0, 1)
+		case AMULLWV:
+			return OPVCC(31, 235, 1, 0)
+		case AMULLWVCC:
+			return OPVCC(31, 235, 1, 1)
+
+		case AMULHD:
+			return OPVCC(31, 73, 0, 0)
+		case AMULHDCC:
+			return OPVCC(31, 73, 0, 1)
+		case AMULHDU:
+			return OPVCC(31, 9, 0, 0)
+		case AMULHDUCC:
+			return OPVCC(31, 9, 0, 1)
+		case AMULLD:
+			return OPVCC(31, 233, 0, 0)
+		case AMULLDCC:
+			return OPVCC(31, 233, 0, 1)
+		case AMULLDV:
+			return OPVCC(31, 233, 1, 0)
+		case AMULLDVCC:
+			return OPVCC(31, 233, 1, 1)
+
+		case ANAND:
+			return OPVCC(31, 476, 0, 0)
+		case ANANDCC:
+			return OPVCC(31, 476, 0, 1)
+		case ANEG:
+			return OPVCC(31, 104, 0, 0)
+		case ANEGCC:
+			return OPVCC(31, 104, 0, 1)
+		case ANEGV:
+			return OPVCC(31, 104, 1, 0)
+		case ANEGVCC:
+			return OPVCC(31, 104, 1, 1)
+		case ANOR:
+			return OPVCC(31, 124, 0, 0)
+		case ANORCC:
+			return OPVCC(31, 124, 0, 1)
+		case AOR:
+			return OPVCC(31, 444, 0, 0)
+		case AORCC:
+			return OPVCC(31, 444, 0, 1)
+		case AORN:
+			return OPVCC(31, 412, 0, 0)
+		case AORNCC:
+			return OPVCC(31, 412, 0, 1)
+
+		case APOPCNTD:
+			return OPVCC(31, 506, 0, 0) /* popcntd - v2.06 */
+		case APOPCNTW:
+			return OPVCC(31, 378, 0, 0) /* popcntw - v2.06 */
+		case APOPCNTB:
+			return OPVCC(31, 122, 0, 0) /* popcntb - v2.02 */
+		case ACNTTZW:
+			return OPVCC(31, 538, 0, 0) /* cnttzw - v3.00 */
+		case ACNTTZWCC:
+			return OPVCC(31, 538, 0, 1) /* cnttzw. - v3.00 */
+		case ACNTTZD:
+			return OPVCC(31, 570, 0, 0) /* cnttzd - v3.00 */
+		case ACNTTZDCC:
+			return OPVCC(31, 570, 0, 1) /* cnttzd. - v3.00 */
+
+		case ARFI:
+			return OPVCC(19, 50, 0, 0)
+		case ARFCI:
+			return OPVCC(19, 51, 0, 0)
+		case ARFID:
+			return OPVCC(19, 18, 0, 0)
+		case AHRFID:
+			return OPVCC(19, 274, 0, 0)
+
+		case ARLWNM:
+			return OPVCC(23, 0, 0, 0)
+		case ARLWNMCC:
+			return OPVCC(23, 0, 0, 1)
+
+		case ARLDCL:
+			return OPVCC(30, 8, 0, 0)
+		case ARLDCLCC:
+			return OPVCC(30, 0, 0, 1)
+
+		case ARLDCR:
+			return OPVCC(30, 9, 0, 0)
+		case ARLDCRCC:
+			return OPVCC(30, 9, 0, 1)
+
+		case ARLDICL:
+			return OPVCC(30, 0, 0, 0)
+		case ARLDICLCC:
+			return OPVCC(30, 0, 0, 1)
+		case ARLDICR:
+			return OPMD(30, 1, 0) // rldicr
+		case ARLDICRCC:
+			return OPMD(30, 1, 1) // rldicr.
+
+		case ARLDIC:
+			return OPMD(30, 2, 0) // rldic
+		case ARLDICCC:
+			return OPMD(30, 2, 1) // rldic.
+
+		case ASYSCALL:
+			return OPVCC(17, 1, 0, 0)
+
+		case ASLW:
+			return OPVCC(31, 24, 0, 0)
+		case ASLWCC:
+			return OPVCC(31, 24, 0, 1)
+		case ASLD:
+			return OPVCC(31, 27, 0, 0)
+		case ASLDCC:
+			return OPVCC(31, 27, 0, 1)
+
+		case ASRAW:
+			return OPVCC(31, 792, 0, 0)
+		case ASRAWCC:
+			return OPVCC(31, 792, 0, 1)
+		case ASRAD:
+			return OPVCC(31, 794, 0, 0)
+		case ASRADCC:
+			return OPVCC(31, 794, 0, 1)
+
+		case AEXTSWSLI:
+			return OPVCC(31, 445, 0, 0)
+		case AEXTSWSLICC:
+			return OPVCC(31, 445, 0, 1)
+
+		case ASRW:
+			return OPVCC(31, 536, 0, 0)
+		case ASRWCC:
+			return OPVCC(31, 536, 0, 1)
+		case ASRD:
+			return OPVCC(31, 539, 0, 0)
+		case ASRDCC:
+			return OPVCC(31, 539, 0, 1)
+
+		case ASUB:
+			return OPVCC(31, 40, 0, 0)
+		case ASUBCC:
+			return OPVCC(31, 40, 0, 1)
+		case ASUBV:
+			return OPVCC(31, 40, 1, 0)
+		case ASUBVCC:
+			return OPVCC(31, 40, 1, 1)
+		case ASUBC:
+			return OPVCC(31, 8, 0, 0)
+		case ASUBCCC:
+			return OPVCC(31, 8, 0, 1)
+		case ASUBCV:
+			return OPVCC(31, 8, 1, 0)
+		case ASUBCVCC:
+			return OPVCC(31, 8, 1, 1)
+		case ASUBE:
+			return OPVCC(31, 136, 0, 0)
+		case ASUBECC:
+			return OPVCC(31, 136, 0, 1)
+		case ASUBEV:
+			return OPVCC(31, 136, 1, 0)
+		case ASUBEVCC:
+			return OPVCC(31, 136, 1, 1)
+		case ASUBME:
+			return OPVCC(31, 232, 0, 0)
+		case ASUBMECC:
+			return OPVCC(31, 232, 0, 1)
+		case ASUBMEV:
+			return OPVCC(31, 232, 1, 0)
+		case ASUBMEVCC:
+			return OPVCC(31, 232, 1, 1)
+		case ASUBZE:
+			return OPVCC(31, 200, 0, 0)
+		case ASUBZECC:
+			return OPVCC(31, 200, 0, 1)
+		case ASUBZEV:
+			return OPVCC(31, 200, 1, 0)
+		case ASUBZEVCC:
+			return OPVCC(31, 200, 1, 1)
+
+		case ASYNC:
+			return OPVCC(31, 598, 0, 0)
+		case ALWSYNC:
+			return OPVCC(31, 598, 0, 0) | 1<<21
+
+		case APTESYNC:
+			return OPVCC(31, 598, 0, 0) | 2<<21
+
+		case ATLBIE:
+			return OPVCC(31, 306, 0, 0)
+		case ATLBIEL:
+			return OPVCC(31, 274, 0, 0)
+		case ATLBSYNC:
+			return OPVCC(31, 566, 0, 0)
+		case ASLBIA:
+			return OPVCC(31, 498, 0, 0)
+		case ASLBIE:
+			return OPVCC(31, 434, 0, 0)
+		case ASLBMFEE:
+			return OPVCC(31, 915, 0, 0)
+		case ASLBMFEV:
+			return OPVCC(31, 851, 0, 0)
+		case ASLBMTE:
+			return OPVCC(31, 402, 0, 0)
+
+		case ATW:
+			return OPVCC(31, 4, 0, 0)
+		case ATD:
+			return OPVCC(31, 68, 0, 0)
+
+		/* Vector (VMX/Altivec) instructions */
+		/* ISA 2.03 enables these for PPC970. For POWERx processors, these */
+		/* are enabled starting at POWER6 (ISA 2.05). */
+		case AVAND:
+			return OPVX(4, 1028, 0, 0) /* vand - v2.03 */
+		case AVANDC:
+			return OPVX(4, 1092, 0, 0) /* vandc - v2.03 */
+		case AVNAND:
+			return OPVX(4, 1412, 0, 0) /* vnand - v2.07 */
+
+		case AVOR:
+			return OPVX(4, 1156, 0, 0) /* vor - v2.03 */
+		case AVORC:
+			return OPVX(4, 1348, 0, 0) /* vorc - v2.07 */
+		case AVNOR:
+			return OPVX(4, 1284, 0, 0) /* vnor - v2.03 */
+		case AVXOR:
+			return OPVX(4, 1220, 0, 0) /* vxor - v2.03 */
+		case AVEQV:
+			return OPVX(4, 1668, 0, 0) /* veqv - v2.07 */
+
+		case AVADDUBM:
+			return OPVX(4, 0, 0, 0) /* vaddubm - v2.03 */
+		case AVADDUHM:
+			return OPVX(4, 64, 0, 0) /* vadduhm - v2.03 */
+		case AVADDUWM:
+			return OPVX(4, 128, 0, 0) /* vadduwm - v2.03 */
+		case AVADDUDM:
+			return OPVX(4, 192, 0, 0) /* vaddudm - v2.07 */
+		case AVADDUQM:
+			return OPVX(4, 256, 0, 0) /* vadduqm - v2.07 */
+
+		case AVADDCUQ:
+			return OPVX(4, 320, 0, 0) /* vaddcuq - v2.07 */
+		case AVADDCUW:
+			return OPVX(4, 384, 0, 0) /* vaddcuw - v2.03 */
+
+		case AVADDUBS:
+			return OPVX(4, 512, 0, 0) /* vaddubs - v2.03 */
+		case AVADDUHS:
+			return OPVX(4, 576, 0, 0) /* vadduhs - v2.03 */
+		case AVADDUWS:
+			return OPVX(4, 640, 0, 0) /* vadduws - v2.03 */
+
+		case AVADDSBS:
+			return OPVX(4, 768, 0, 0) /* vaddsbs - v2.03 */
+		case AVADDSHS:
+			return OPVX(4, 832, 0, 0) /* vaddshs - v2.03 */
+		case AVADDSWS:
+			return OPVX(4, 896, 0, 0) /* vaddsws - v2.03 */
+
+		case AVADDEUQM:
+			return OPVX(4, 60, 0, 0) /* vaddeuqm - v2.07 */
+		case AVADDECUQ:
+			return OPVX(4, 61, 0, 0) /* vaddecuq - v2.07 */
+
+		case AVMULESB:
+			return OPVX(4, 776, 0, 0) /* vmulesb - v2.03 */
+		case AVMULOSB:
+			return OPVX(4, 264, 0, 0) /* vmulosb - v2.03 */
+		case AVMULEUB:
+			return OPVX(4, 520, 0, 0) /* vmuleub - v2.03 */
+		case AVMULOUB:
+			return OPVX(4, 8, 0, 0) /* vmuloub - v2.03 */
+		case AVMULESH:
+			return OPVX(4, 840, 0, 0) /* vmulesh - v2.03 */
+		case AVMULOSH:
+			return OPVX(4, 328, 0, 0) /* vmulosh - v2.03 */
+		case AVMULEUH:
+			return OPVX(4, 584, 0, 0) /* vmuleuh - v2.03 */
+		case AVMULOUH:
+			return OPVX(4, 72, 0, 0) /* vmulouh - v2.03 */
+		case AVMULESW:
+			return OPVX(4, 904, 0, 0) /* vmulesw - v2.07 */
+		case AVMULOSW:
+			return OPVX(4, 392, 0, 0) /* vmulosw - v2.07 */
+		case AVMULEUW:
+			return OPVX(4, 648, 0, 0) /* vmuleuw - v2.07 */
+		case AVMULOUW:
+			return OPVX(4, 136, 0, 0) /* vmulouw - v2.07 */
+		case AVMULUWM:
+			return OPVX(4, 137, 0, 0) /* vmuluwm - v2.07 */
+
+		case AVPMSUMB:
+			return OPVX(4, 1032, 0, 0) /* vpmsumb - v2.07 */
+		case AVPMSUMH:
+			return OPVX(4, 1096, 0, 0) /* vpmsumh - v2.07 */
+		case AVPMSUMW:
+			return OPVX(4, 1160, 0, 0) /* vpmsumw - v2.07 */
+		case AVPMSUMD:
+			return OPVX(4, 1224, 0, 0) /* vpmsumd - v2.07 */
+
+		case AVMSUMUDM:
+			return OPVX(4, 35, 0, 0) /* vmsumudm - v3.00b */
+
+		case AVSUBUBM:
+			return OPVX(4, 1024, 0, 0) /* vsububm - v2.03 */
+		case AVSUBUHM:
+			return OPVX(4, 1088, 0, 0) /* vsubuhm - v2.03 */
+		case AVSUBUWM:
+			return OPVX(4, 1152, 0, 0) /* vsubuwm - v2.03 */
+		case AVSUBUDM:
+			return OPVX(4, 1216, 0, 0) /* vsubudm - v2.07 */
+		case AVSUBUQM:
+			return OPVX(4, 1280, 0, 0) /* vsubuqm - v2.07 */
+
+		case AVSUBCUQ:
+			return OPVX(4, 1344, 0, 0) /* vsubcuq - v2.07 */
+		case AVSUBCUW:
+			return OPVX(4, 1408, 0, 0) /* vsubcuw - v2.03 */
+
+		case AVSUBUBS:
+			return OPVX(4, 1536, 0, 0) /* vsububs - v2.03 */
+		case AVSUBUHS:
+			return OPVX(4, 1600, 0, 0) /* vsubuhs - v2.03 */
+		case AVSUBUWS:
+			return OPVX(4, 1664, 0, 0) /* vsubuws - v2.03 */
+
+		case AVSUBSBS:
+			return OPVX(4, 1792, 0, 0) /* vsubsbs - v2.03 */
+		case AVSUBSHS:
+			return OPVX(4, 1856, 0, 0) /* vsubshs - v2.03 */
+		case AVSUBSWS:
+			return OPVX(4, 1920, 0, 0) /* vsubsws - v2.03 */
+
+		case AVSUBEUQM:
+			return OPVX(4, 62, 0, 0) /* vsubeuqm - v2.07 */
+		case AVSUBECUQ:
+			return OPVX(4, 63, 0, 0) /* vsubecuq - v2.07 */
+
+		case AVRLB:
+			return OPVX(4, 4, 0, 0) /* vrlb - v2.03 */
+		case AVRLH:
+			return OPVX(4, 68, 0, 0) /* vrlh - v2.03 */
+		case AVRLW:
+			return OPVX(4, 132, 0, 0) /* vrlw - v2.03 */
+		case AVRLD:
+			return OPVX(4, 196, 0, 0) /* vrld - v2.07 */
+
+		case AVMRGOW:
+			return OPVX(4, 1676, 0, 0) /* vmrgow - v2.07 */
+		case AVMRGEW:
+			return OPVX(4, 1932, 0, 0) /* vmrgew - v2.07 */
+
+		case AVSLB:
+			return OPVX(4, 260, 0, 0) /* vslh - v2.03 */
+		case AVSLH:
+			return OPVX(4, 324, 0, 0) /* vslh - v2.03 */
+		case AVSLW:
+			return OPVX(4, 388, 0, 0) /* vslw - v2.03 */
+		case AVSL:
+			return OPVX(4, 452, 0, 0) /* vsl - v2.03 */
+		case AVSLO:
+			return OPVX(4, 1036, 0, 0) /* vsl - v2.03 */
+		case AVSRB:
+			return OPVX(4, 516, 0, 0) /* vsrb - v2.03 */
+		case AVSRH:
+			return OPVX(4, 580, 0, 0) /* vsrh - v2.03 */
+		case AVSRW:
+			return OPVX(4, 644, 0, 0) /* vsrw - v2.03 */
+		case AVSR:
+			return OPVX(4, 708, 0, 0) /* vsr - v2.03 */
+		case AVSRO:
+			return OPVX(4, 1100, 0, 0) /* vsro - v2.03 */
+		case AVSLD:
+			return OPVX(4, 1476, 0, 0) /* vsld - v2.07 */
+		case AVSRD:
+			return OPVX(4, 1732, 0, 0) /* vsrd - v2.07 */
+
+		case AVSRAB:
+			return OPVX(4, 772, 0, 0) /* vsrab - v2.03 */
+		case AVSRAH:
+			return OPVX(4, 836, 0, 0) /* vsrah - v2.03 */
+		case AVSRAW:
+			return OPVX(4, 900, 0, 0) /* vsraw - v2.03 */
+		case AVSRAD:
+			return OPVX(4, 964, 0, 0) /* vsrad - v2.07 */
+
+		case AVBPERMQ:
+			return OPVC(4, 1356, 0, 0) /* vbpermq - v2.07 */
+		case AVBPERMD:
+			return OPVC(4, 1484, 0, 0) /* vbpermd - v3.00 */
+
+		case AVCLZB:
+			return OPVX(4, 1794, 0, 0) /* vclzb - v2.07 */
+		case AVCLZH:
+			return OPVX(4, 1858, 0, 0) /* vclzh - v2.07 */
+		case AVCLZW:
+			return OPVX(4, 1922, 0, 0) /* vclzw - v2.07 */
+		case AVCLZD:
+			return OPVX(4, 1986, 0, 0) /* vclzd - v2.07 */
+
+		case AVCLZLSBB:
+			return OPVX(4, 1538, 0, 0) /* vclzlsbb - v3.0 */
+		case AVCTZLSBB:
+			return OPVX(4, 1538, 0, 0) | 1<<16 /* vctzlsbb - v3.0 */
+
+		case AVPOPCNTB:
+			return OPVX(4, 1795, 0, 0) /* vpopcntb - v2.07 */
+		case AVPOPCNTH:
+			return OPVX(4, 1859, 0, 0) /* vpopcnth - v2.07 */
+		case AVPOPCNTW:
+			return OPVX(4, 1923, 0, 0) /* vpopcntw - v2.07 */
+		case AVPOPCNTD:
+			return OPVX(4, 1987, 0, 0) /* vpopcntd - v2.07 */
+
+		case AVCMPEQUB:
+			return OPVC(4, 6, 0, 0) /* vcmpequb - v2.03 */
+		case AVCMPEQUBCC:
+			return OPVC(4, 6, 0, 1) /* vcmpequb. - v2.03 */
+		case AVCMPEQUH:
+			return OPVC(4, 70, 0, 0) /* vcmpequh - v2.03 */
+		case AVCMPEQUHCC:
+			return OPVC(4, 70, 0, 1) /* vcmpequh. - v2.03 */
+		case AVCMPEQUW:
+			return OPVC(4, 134, 0, 0) /* vcmpequw - v2.03 */
+		case AVCMPEQUWCC:
+			return OPVC(4, 134, 0, 1) /* vcmpequw. - v2.03 */
+		case AVCMPEQUD:
+			return OPVC(4, 199, 0, 0) /* vcmpequd - v2.07 */
+		case AVCMPEQUDCC:
+			return OPVC(4, 199, 0, 1) /* vcmpequd. - v2.07 */
+
+		case AVCMPGTUB:
+			return OPVC(4, 518, 0, 0) /* vcmpgtub - v2.03 */
+		case AVCMPGTUBCC:
+			return OPVC(4, 518, 0, 1) /* vcmpgtub. - v2.03 */
+		case AVCMPGTUH:
+			return OPVC(4, 582, 0, 0) /* vcmpgtuh - v2.03 */
+		case AVCMPGTUHCC:
+			return OPVC(4, 582, 0, 1) /* vcmpgtuh. - v2.03 */
+		case AVCMPGTUW:
+			return OPVC(4, 646, 0, 0) /* vcmpgtuw - v2.03 */
+		case AVCMPGTUWCC:
+			return OPVC(4, 646, 0, 1) /* vcmpgtuw. - v2.03 */
+		case AVCMPGTUD:
+			return OPVC(4, 711, 0, 0) /* vcmpgtud - v2.07 */
+		case AVCMPGTUDCC:
+			return OPVC(4, 711, 0, 1) /* vcmpgtud. v2.07 */
+		case AVCMPGTSB:
+			return OPVC(4, 774, 0, 0) /* vcmpgtsb - v2.03 */
+		case AVCMPGTSBCC:
+			return OPVC(4, 774, 0, 1) /* vcmpgtsb. - v2.03 */
+		case AVCMPGTSH:
+			return OPVC(4, 838, 0, 0) /* vcmpgtsh - v2.03 */
+		case AVCMPGTSHCC:
+			return OPVC(4, 838, 0, 1) /* vcmpgtsh. - v2.03 */
+		case AVCMPGTSW:
+			return OPVC(4, 902, 0, 0) /* vcmpgtsw - v2.03 */
+		case AVCMPGTSWCC:
+			return OPVC(4, 902, 0, 1) /* vcmpgtsw. - v2.03 */
+		case AVCMPGTSD:
+			return OPVC(4, 967, 0, 0) /* vcmpgtsd - v2.07 */
+		case AVCMPGTSDCC:
+			return OPVC(4, 967, 0, 1) /* vcmpgtsd. - v2.07 */
+
+		case AVCMPNEZB:
+			return OPVC(4, 263, 0, 0) /* vcmpnezb - v3.00 */
+		case AVCMPNEZBCC:
+			return OPVC(4, 263, 0, 1) /* vcmpnezb. - v3.00 */
+		case AVCMPNEB:
+			return OPVC(4, 7, 0, 0) /* vcmpneb - v3.00 */
+		case AVCMPNEBCC:
+			return OPVC(4, 7, 0, 1) /* vcmpneb. - v3.00 */
+		case AVCMPNEH:
+			return OPVC(4, 71, 0, 0) /* vcmpneh - v3.00 */
+		case AVCMPNEHCC:
+			return OPVC(4, 71, 0, 1) /* vcmpneh. - v3.00 */
+		case AVCMPNEW:
+			return OPVC(4, 135, 0, 0) /* vcmpnew - v3.00 */
+		case AVCMPNEWCC:
+			return OPVC(4, 135, 0, 1) /* vcmpnew. - v3.00 */
+
+		case AVPERM:
+			return OPVX(4, 43, 0, 0) /* vperm - v2.03 */
+		case AVPERMXOR:
+			return OPVX(4, 45, 0, 0) /* vpermxor - v2.03 */
+		case AVPERMR:
+			return OPVX(4, 59, 0, 0) /* vpermr - v3.0 */
+
+		case AVSEL:
+			return OPVX(4, 42, 0, 0) /* vsel - v2.03 */
+
+		case AVCIPHER:
+			return OPVX(4, 1288, 0, 0) /* vcipher - v2.07 */
+		case AVCIPHERLAST:
+			return OPVX(4, 1289, 0, 0) /* vcipherlast - v2.07 */
+		case AVNCIPHER:
+			return OPVX(4, 1352, 0, 0) /* vncipher - v2.07 */
+		case AVNCIPHERLAST:
+			return OPVX(4, 1353, 0, 0) /* vncipherlast - v2.07 */
+		case AVSBOX:
+			return OPVX(4, 1480, 0, 0) /* vsbox - v2.07 */
+		/* End of vector instructions */
+
+		/* Vector scalar (VSX) instructions */
+		/* ISA 2.06 enables these for POWER7. */
+		case AMFVSRD, AMFVRD, AMFFPRD:
+			return OPVXX1(31, 51, 0) /* mfvsrd - v2.07 */
+		case AMFVSRWZ:
+			return OPVXX1(31, 115, 0) /* mfvsrwz - v2.07 */
+		case AMFVSRLD:
+			return OPVXX1(31, 307, 0) /* mfvsrld - v3.00 */
+
+		case AMTVSRD, AMTFPRD, AMTVRD:
+			return OPVXX1(31, 179, 0) /* mtvsrd - v2.07 */
+		case AMTVSRWA:
+			return OPVXX1(31, 211, 0) /* mtvsrwa - v2.07 */
+		case AMTVSRWZ:
+			return OPVXX1(31, 243, 0) /* mtvsrwz - v2.07 */
+		case AMTVSRDD:
+			return OPVXX1(31, 435, 0) /* mtvsrdd - v3.00 */
+		case AMTVSRWS:
+			return OPVXX1(31, 403, 0) /* mtvsrws - v3.00 */
+
+		case AXXLAND:
+			return OPVXX3(60, 130, 0) /* xxland - v2.06 */
+		case AXXLANDC:
+			return OPVXX3(60, 138, 0) /* xxlandc - v2.06 */
+		case AXXLEQV:
+			return OPVXX3(60, 186, 0) /* xxleqv - v2.07 */
+		case AXXLNAND:
+			return OPVXX3(60, 178, 0) /* xxlnand - v2.07 */
+
+		case AXXLORC:
+			return OPVXX3(60, 170, 0) /* xxlorc - v2.07 */
+		case AXXLNOR:
+			return OPVXX3(60, 162, 0) /* xxlnor - v2.06 */
+		case AXXLOR, AXXLORQ:
+			return OPVXX3(60, 146, 0) /* xxlor - v2.06 */
+		case AXXLXOR:
+			return OPVXX3(60, 154, 0) /* xxlxor - v2.06 */
+		case AXSMINJDP:
+			return OPVXX3(60, 152, 0) /* xsminjdp - v3.0 */
+		case AXSMAXJDP:
+			return OPVXX3(60, 144, 0) /* xsmaxjdp - v3.0 */
+
+		case AXXSEL:
+			return OPVXX4(60, 3, 0) /* xxsel - v2.06 */
+
+		case AXXMRGHW:
+			return OPVXX3(60, 18, 0) /* xxmrghw - v2.06 */
+		case AXXMRGLW:
+			return OPVXX3(60, 50, 0) /* xxmrglw - v2.06 */
+
+		case AXXSPLTW:
+			return OPVXX2(60, 164, 0) /* xxspltw - v2.06 */
+
+		case AXXSPLTIB:
+			return OPVCC(60, 360, 0, 0) /* xxspltib - v3.0 */
+
+		case AXXPERM:
+			return OPVXX3(60, 26, 0) /* xxperm - v2.06 */
+		case AXXPERMDI:
+			return OPVXX3(60, 10, 0) /* xxpermdi - v2.06 */
+
+		case AXXSLDWI:
+			return OPVXX3(60, 2, 0) /* xxsldwi - v2.06 */
+
+		case AXXBRQ:
+			return OPVXX2VA(60, 475, 31) /* xxbrq - v3.0 */
+		case AXXBRD:
+			return OPVXX2VA(60, 475, 23) /* xxbrd - v3.0 */
+		case AXXBRW:
+			return OPVXX2VA(60, 475, 15) /* xxbrw - v3.0 */
+		case AXXBRH:
+			return OPVXX2VA(60, 475, 7) /* xxbrh - v3.0 */
+
+		case AXSCVDPSP:
+			return OPVXX2(60, 265, 0) /* xscvdpsp - v2.06 */
+		case AXSCVSPDP:
+			return OPVXX2(60, 329, 0) /* xscvspdp - v2.06 */
+		case AXSCVDPSPN:
+			return OPVXX2(60, 267, 0) /* xscvdpspn - v2.07 */
+		case AXSCVSPDPN:
+			return OPVXX2(60, 331, 0) /* xscvspdpn - v2.07 */
+
+		case AXVCVDPSP:
+			return OPVXX2(60, 393, 0) /* xvcvdpsp - v2.06 */
+		case AXVCVSPDP:
+			return OPVXX2(60, 457, 0) /* xvcvspdp - v2.06 */
+
+		case AXSCVDPSXDS:
+			return OPVXX2(60, 344, 0) /* xscvdpsxds - v2.06 */
+		case AXSCVDPSXWS:
+			return OPVXX2(60, 88, 0) /* xscvdpsxws - v2.06 */
+		case AXSCVDPUXDS:
+			return OPVXX2(60, 328, 0) /* xscvdpuxds - v2.06 */
+		case AXSCVDPUXWS:
+			return OPVXX2(60, 72, 0) /* xscvdpuxws - v2.06 */
+
+		case AXSCVSXDDP:
+			return OPVXX2(60, 376, 0) /* xscvsxddp - v2.06 */
+		case AXSCVUXDDP:
+			return OPVXX2(60, 360, 0) /* xscvuxddp - v2.06 */
+		case AXSCVSXDSP:
+			return OPVXX2(60, 312, 0) /* xscvsxdsp - v2.06 */
+		case AXSCVUXDSP:
+			return OPVXX2(60, 296, 0) /* xscvuxdsp - v2.06 */
+
+		case AXVCVDPSXDS:
+			return OPVXX2(60, 472, 0) /* xvcvdpsxds - v2.06 */
+		case AXVCVDPSXWS:
+			return OPVXX2(60, 216, 0) /* xvcvdpsxws - v2.06 */
+		case AXVCVDPUXDS:
+			return OPVXX2(60, 456, 0) /* xvcvdpuxds - v2.06 */
+		case AXVCVDPUXWS:
+			return OPVXX2(60, 200, 0) /* xvcvdpuxws - v2.06 */
+		case AXVCVSPSXDS:
+			return OPVXX2(60, 408, 0) /* xvcvspsxds - v2.07 */
+		case AXVCVSPSXWS:
+			return OPVXX2(60, 152, 0) /* xvcvspsxws - v2.07 */
+		case AXVCVSPUXDS:
+			return OPVXX2(60, 392, 0) /* xvcvspuxds - v2.07 */
+		case AXVCVSPUXWS:
+			return OPVXX2(60, 136, 0) /* xvcvspuxws - v2.07 */
+
+		case AXVCVSXDDP:
+			return OPVXX2(60, 504, 0) /* xvcvsxddp - v2.06 */
+		case AXVCVSXWDP:
+			return OPVXX2(60, 248, 0) /* xvcvsxwdp - v2.06 */
+		case AXVCVUXDDP:
+			return OPVXX2(60, 488, 0) /* xvcvuxddp - v2.06 */
+		case AXVCVUXWDP:
+			return OPVXX2(60, 232, 0) /* xvcvuxwdp - v2.06 */
+		case AXVCVSXDSP:
+			return OPVXX2(60, 440, 0) /* xvcvsxdsp - v2.06 */
+		case AXVCVSXWSP:
+			return OPVXX2(60, 184, 0) /* xvcvsxwsp - v2.06 */
+		case AXVCVUXDSP:
+			return OPVXX2(60, 424, 0) /* xvcvuxdsp - v2.06 */
+		case AXVCVUXWSP:
+			return OPVXX2(60, 168, 0) /* xvcvuxwsp - v2.06 */
+		/* End of VSX instructions */
+
+		case AMADDHD:
+			return OPVX(4, 48, 0, 0) /* maddhd - v3.00 */
+		case AMADDHDU:
+			return OPVX(4, 49, 0, 0) /* maddhdu - v3.00 */
+		case AMADDLD:
+			return OPVX(4, 51, 0, 0) /* maddld - v3.00 */
+
+		case AXOR:
+			return OPVCC(31, 316, 0, 0)
+		case AXORCC:
+			return OPVCC(31, 316, 0, 1)
+		}
+
+		self.ctxt.diag("bad r/r, r/r/r or r/r/r/r opcode %v", a)
+		return 0
+	}
+
+	mut fn opirrr(a obj.As) u32 {
+		switch a {
+		/* Vector (VMX/Altivec) instructions */
+		/* ISA 2.03 enables these for PPC970. For POWERx processors, these */
+		/* are enabled starting at POWER6 (ISA 2.05). */
+		case AVSLDOI:
+			return OPVX(4, 44, 0, 0) /* vsldoi - v2.03 */
+		}
+
+		self.ctxt.diag("bad i/r/r/r opcode %v", a)
+		return 0
+	}
+
+	mut fn opiirr(a obj.As) u32 {
+		switch a {
+		/* Vector (VMX/Altivec) instructions */
+		/* ISA 2.07 enables these for POWER8 and beyond. */
+		case AVSHASIGMAW:
+			return OPVX(4, 1666, 0, 0) /* vshasigmaw - v2.07 */
+		case AVSHASIGMAD:
+			return OPVX(4, 1730, 0, 0) /* vshasigmad - v2.07 */
+		}
+
+		self.ctxt.diag("bad i/i/r/r opcode %v", a)
+		return 0
+	}
+
+	mut fn opirr(a obj.As) u32 {
+		switch a {
+		case AADD:
+			return OPVCC(14, 0, 0, 0)
+		case AADDC:
+			return OPVCC(12, 0, 0, 0)
+		case AADDCCC:
+			return OPVCC(13, 0, 0, 0)
+		case AADDIS:
+			return OPVCC(15, 0, 0, 0) /* ADDIS */
+
+		case AANDCC:
+			return OPVCC(28, 0, 0, 0)
+		case AANDISCC:
+			return OPVCC(29, 0, 0, 0) /* ANDIS. */
+
+		case ABR:
+			return OPVCC(18, 0, 0, 0)
+		case ABL:
+			return OPVCC(18, 0, 0, 0) | 1
+		case obj.aduffzero:
+			return OPVCC(18, 0, 0, 0) | 1
+		case obj.aduffcopy:
+			return OPVCC(18, 0, 0, 0) | 1
+		case ABC:
+			return OPVCC(16, 0, 0, 0)
+		case ABCL:
+			return OPVCC(16, 0, 0, 0) | 1
+
+		case ABEQ:
+			return AOP_RRR(16<<26, BO_BCR, BI_EQ, 0)
+		case ABGE:
+			return AOP_RRR(16<<26, BO_NOTBCR, BI_LT, 0)
+		case ABGT:
+			return AOP_RRR(16<<26, BO_BCR, BI_GT, 0)
+		case ABLE:
+			return AOP_RRR(16<<26, BO_NOTBCR, BI_GT, 0)
+		case ABLT:
+			return AOP_RRR(16<<26, BO_BCR, BI_LT, 0)
+		case ABNE:
+			return AOP_RRR(16<<26, BO_NOTBCR, BI_EQ, 0)
+		case ABVC:
+			return AOP_RRR(16<<26, BO_NOTBCR, BI_FU, 0)
+		case ABVS:
+			return AOP_RRR(16<<26, BO_BCR, BI_FU, 0)
+		case ABDZ:
+			return AOP_RRR(16<<26, BO_NOTBCTR, 0, 0)
+		case ABDNZ:
+			return AOP_RRR(16<<26, BO_BCTR, 0, 0)
+
+		case ACMP:
+			return OPVCC(11, 0, 0, 0) | 1<<21 /* L=1 */
+		case ACMPU:
+			return OPVCC(10, 0, 0, 0) | 1<<21
+		case ACMPW:
+			return OPVCC(11, 0, 0, 0) /* L=0 */
+		case ACMPWU:
+			return OPVCC(10, 0, 0, 0)
+		case ACMPEQB:
+			return OPVCC(31, 224, 0, 0) /* cmpeqb - v3.00 */
+
+		case ALSW:
+			return OPVCC(31, 597, 0, 0)
+
+		case ACOPY:
+			return OPVCC(31, 774, 0, 0) /* copy - v3.00 */
+		case APASTECC:
+			return OPVCC(31, 902, 0, 1) /* paste. - v3.00 */
+		case ADARN:
+			return OPVCC(31, 755, 0, 0) /* darn - v3.00 */
+
+		case AMULLW, AMULLD:
+			return OPVCC(7, 0, 0, 0) /* mulli works with MULLW or MULLD */
+
+		case AOR:
+			return OPVCC(24, 0, 0, 0)
+		case AORIS:
+			return OPVCC(25, 0, 0, 0) /* ORIS */
+
+		case ARLWMI:
+			return OPVCC(20, 0, 0, 0) /* rlwimi */
+		case ARLWMICC:
+			return OPVCC(20, 0, 0, 1)
+		case ARLDMI:
+			return OPMD(30, 3, 0) /* rldimi */
+		case ARLDMICC:
+			return OPMD(30, 3, 1) /* rldimi. */
+		case ARLDIMI:
+			return OPMD(30, 3, 0) /* rldimi */
+		case ARLDIMICC:
+			return OPMD(30, 3, 1) /* rldimi. */
+		case ARLWNM:
+			return OPVCC(21, 0, 0, 0) /* rlwinm */
+		case ARLWNMCC:
+			return OPVCC(21, 0, 0, 1)
+
+		case ARLDCL:
+			return OPMD(30, 0, 0) /* rldicl */
+		case ARLDCLCC:
+			return OPMD(30, 0, 1) /* rldicl. */
+		case ARLDCR:
+			return OPMD(30, 1, 0) /* rldicr */
+		case ARLDCRCC:
+			return OPMD(30, 1, 1) /* rldicr. */
+		case ARLDC:
+			return OPMD(30, 2, 0) /* rldic */
+		case ARLDCCC:
+			return OPMD(30, 2, 1) /* rldic. */
+
+		case ASRAW:
+			return OPVCC(31, 824, 0, 0)
+		case ASRAWCC:
+			return OPVCC(31, 824, 0, 1)
+		case ASRAD:
+			return OPVCC(31, (413 << 1), 0, 0)
+		case ASRADCC:
+			return OPVCC(31, (413 << 1), 0, 1)
+		case AEXTSWSLI:
+			return OPVCC(31, 445, 0, 0)
+		case AEXTSWSLICC:
+			return OPVCC(31, 445, 0, 1)
+
+		case ASTSW:
+			return OPVCC(31, 725, 0, 0)
+
+		case ASUBC:
+			return OPVCC(8, 0, 0, 0)
+
+		case ATW:
+			return OPVCC(3, 0, 0, 0)
+		case ATD:
+			return OPVCC(2, 0, 0, 0)
+
+		/* Vector (VMX/Altivec) instructions */
+		/* ISA 2.03 enables these for PPC970. For POWERx processors, these */
+		/* are enabled starting at POWER6 (ISA 2.05). */
+		case AVSPLTB:
+			return OPVX(4, 524, 0, 0) /* vspltb - v2.03 */
+		case AVSPLTH:
+			return OPVX(4, 588, 0, 0) /* vsplth - v2.03 */
+		case AVSPLTW:
+			return OPVX(4, 652, 0, 0) /* vspltw - v2.03 */
+
+		case AVSPLTISB:
+			return OPVX(4, 780, 0, 0) /* vspltisb - v2.03 */
+		case AVSPLTISH:
+			return OPVX(4, 844, 0, 0) /* vspltish - v2.03 */
+		case AVSPLTISW:
+			return OPVX(4, 908, 0, 0) /* vspltisw - v2.03 */
+		/* End of vector instructions */
+
+		case AFTDIV:
+			return OPVCC(63, 128, 0, 0) /* ftdiv - v2.06 */
+		case AFTSQRT:
+			return OPVCC(63, 160, 0, 0) /* ftsqrt - v2.06 */
+
+		case AXOR:
+			return OPVCC(26, 0, 0, 0) /* XORIL */
+		case AXORIS:
+			return OPVCC(27, 0, 0, 0) /* XORIS */
+		}
+
+		self.ctxt.diag("bad opcode i/r or i/r/r %v", a)
+		return 0
+	}
+
+	mut fn opload(a obj.As) u32 {
+		switch a {
+		case AMOVD:
+			return OPVCC(58, 0, 0, 0) /* ld */
+		case AMOVDU:
+			return OPVCC(58, 0, 0, 1) /* ldu */
+		case AMOVWZ:
+			return OPVCC(32, 0, 0, 0) /* lwz */
+		case AMOVWZU:
+			return OPVCC(33, 0, 0, 0) /* lwzu */
+		case AMOVW:
+			return OPVCC(58, 0, 0, 0) | 1<<1 /* lwa */
+		case ALXV:
+			return OPDQ(61, 1, 0) /* lxv - ISA v3.0 */
+		case ALXVL:
+			return OPVXX1(31, 269, 0) /* lxvl - ISA v3.0 */
+		case ALXVLL:
+			return OPVXX1(31, 301, 0) /* lxvll - ISA v3.0 */
+		case ALXVX:
+			return OPVXX1(31, 268, 0) /* lxvx - ISA v3.0 */
+
+			/* no AMOVWU */
+		case AMOVB, AMOVBZ:
+			return OPVCC(34, 0, 0, 0)
+			/* load */
+
+		case AMOVBU, AMOVBZU:
+			return OPVCC(35, 0, 0, 0)
+		case AFMOVD:
+			return OPVCC(50, 0, 0, 0)
+		case AFMOVDU:
+			return OPVCC(51, 0, 0, 0)
+		case AFMOVS:
+			return OPVCC(48, 0, 0, 0)
+		case AFMOVSU:
+			return OPVCC(49, 0, 0, 0)
+		case AMOVH:
+			return OPVCC(42, 0, 0, 0)
+		case AMOVHU:
+			return OPVCC(43, 0, 0, 0)
+		case AMOVHZ:
+			return OPVCC(40, 0, 0, 0)
+		case AMOVHZU:
+			return OPVCC(41, 0, 0, 0)
+		case AMOVMW:
+			return OPVCC(46, 0, 0, 0) /* lmw */
+		}
+
+		self.ctxt.diag("bad load opcode %v", a)
+		return 0
+	}
+
+	mut fn oploadx(a obj.As) u32 {
+		switch a {
+		case AMOVWZ:
+			return OPVCC(31, 23, 0, 0) /* lwzx */
+		case AMOVWZU:
+			return OPVCC(31, 55, 0, 0) /* lwzux */
+		case AMOVW:
+			return OPVCC(31, 341, 0, 0) /* lwax */
+		case AMOVWU:
+			return OPVCC(31, 373, 0, 0) /* lwaux */
+
+		case AMOVB, AMOVBZ:
+			return OPVCC(31, 87, 0, 0) /* lbzx */
+
+		case AMOVBU, AMOVBZU:
+			return OPVCC(31, 119, 0, 0) /* lbzux */
+		case AFMOVD:
+			return OPVCC(31, 599, 0, 0) /* lfdx */
+		case AFMOVDU:
+			return OPVCC(31, 631, 0, 0) /*  lfdux */
+		case AFMOVS:
+			return OPVCC(31, 535, 0, 0) /* lfsx */
+		case AFMOVSU:
+			return OPVCC(31, 567, 0, 0) /* lfsux */
+		case AFMOVSX:
+			return OPVCC(31, 855, 0, 0) /* lfiwax - power6, isa 2.05 */
+		case AFMOVSZ:
+			return OPVCC(31, 887, 0, 0) /* lfiwzx - power7, isa 2.06 */
+		case AMOVH:
+			return OPVCC(31, 343, 0, 0) /* lhax */
+		case AMOVHU:
+			return OPVCC(31, 375, 0, 0) /* lhaux */
+		case AMOVHBR:
+			return OPVCC(31, 790, 0, 0) /* lhbrx */
+		case AMOVWBR:
+			return OPVCC(31, 534, 0, 0) /* lwbrx */
+		case AMOVDBR:
+			return OPVCC(31, 532, 0, 0) /* ldbrx */
+		case AMOVHZ:
+			return OPVCC(31, 279, 0, 0) /* lhzx */
+		case AMOVHZU:
+			return OPVCC(31, 311, 0, 0) /* lhzux */
+		case ALBAR:
+			return OPVCC(31, 52, 0, 0) /* lbarx */
+		case ALHAR:
+			return OPVCC(31, 116, 0, 0) /* lharx */
+		case ALWAR:
+			return OPVCC(31, 20, 0, 0) /* lwarx */
+		case ALDAR:
+			return OPVCC(31, 84, 0, 0) /* ldarx */
+		case ALSW:
+			return OPVCC(31, 533, 0, 0) /* lswx */
+		case AMOVD:
+			return OPVCC(31, 21, 0, 0) /* ldx */
+		case AMOVDU:
+			return OPVCC(31, 53, 0, 0) /* ldux */
+
+		/* Vector (VMX/Altivec) instructions */
+		case ALVEBX:
+			return OPVCC(31, 7, 0, 0) /* lvebx - v2.03 */
+		case ALVEHX:
+			return OPVCC(31, 39, 0, 0) /* lvehx - v2.03 */
+		case ALVEWX:
+			return OPVCC(31, 71, 0, 0) /* lvewx - v2.03 */
+		case ALVX:
+			return OPVCC(31, 103, 0, 0) /* lvx - v2.03 */
+		case ALVXL:
+			return OPVCC(31, 359, 0, 0) /* lvxl - v2.03 */
+		case ALVSL:
+			return OPVCC(31, 6, 0, 0) /* lvsl - v2.03 */
+		case ALVSR:
+			return OPVCC(31, 38, 0, 0) /* lvsr - v2.03 */
+			/* End of vector instructions */
+
+		/* Vector scalar (VSX) instructions */
+		case ALXVX:
+			return OPVXX1(31, 268, 0) /* lxvx - ISA v3.0 */
+		case ALXVD2X:
+			return OPVXX1(31, 844, 0) /* lxvd2x - v2.06 */
+		case ALXVW4X:
+			return OPVXX1(31, 780, 0) /* lxvw4x - v2.06 */
+		case ALXVH8X:
+			return OPVXX1(31, 812, 0) /* lxvh8x - v3.00 */
+		case ALXVB16X:
+			return OPVXX1(31, 876, 0) /* lxvb16x - v3.00 */
+		case ALXVDSX:
+			return OPVXX1(31, 332, 0) /* lxvdsx - v2.06 */
+		case ALXSDX:
+			return OPVXX1(31, 588, 0) /* lxsdx - v2.06 */
+		case ALXSIWAX:
+			return OPVXX1(31, 76, 0) /* lxsiwax - v2.07 */
+		case ALXSIWZX:
+			return OPVXX1(31, 12, 0) /* lxsiwzx - v2.07 */
+		}
+
+		self.ctxt.diag("bad loadx opcode %v", a)
+		return 0
+	}
+
+	mut fn opstore(a obj.As) u32 {
+		switch a {
+		case AMOVB, AMOVBZ:
+			return OPVCC(38, 0, 0, 0) /* stb */
+
+		case AMOVBU, AMOVBZU:
+			return OPVCC(39, 0, 0, 0) /* stbu */
+		case AFMOVD:
+			return OPVCC(54, 0, 0, 0) /* stfd */
+		case AFMOVDU:
+			return OPVCC(55, 0, 0, 0) /* stfdu */
+		case AFMOVS:
+			return OPVCC(52, 0, 0, 0) /* stfs */
+		case AFMOVSU:
+			return OPVCC(53, 0, 0, 0) /* stfsu */
+
+		case AMOVHZ, AMOVH:
+			return OPVCC(44, 0, 0, 0) /* sth */
+
+		case AMOVHZU, AMOVHU:
+			return OPVCC(45, 0, 0, 0) /* sthu */
+		case AMOVMW:
+			return OPVCC(47, 0, 0, 0) /* stmw */
+		case ASTSW:
+			return OPVCC(31, 725, 0, 0) /* stswi */
+
+		case AMOVWZ, AMOVW:
+			return OPVCC(36, 0, 0, 0) /* stw */
+
+		case AMOVWZU, AMOVWU:
+			return OPVCC(37, 0, 0, 0) /* stwu */
+		case AMOVD:
+			return OPVCC(62, 0, 0, 0) /* std */
+		case AMOVDU:
+			return OPVCC(62, 0, 0, 1) /* stdu */
+		case ASTXV:
+			return OPDQ(61, 5, 0) /* stxv ISA 3.0 */
+		case ASTXVL:
+			return OPVXX1(31, 397, 0) /* stxvl ISA 3.0 */
+		case ASTXVLL:
+			return OPVXX1(31, 429, 0) /* stxvll ISA 3.0 */
+		case ASTXVX:
+			return OPVXX1(31, 396, 0) /* stxvx - ISA v3.0 */
+
+		}
+
+		self.ctxt.diag("unknown store opcode %v", a)
+		return 0
+	}
+
+	mut fn opstorex(a obj.As) u32 {
+		switch a {
+		case AMOVB, AMOVBZ:
+			return OPVCC(31, 215, 0, 0) /* stbx */
+
+		case AMOVBU, AMOVBZU:
+			return OPVCC(31, 247, 0, 0) /* stbux */
+		case AFMOVD:
+			return OPVCC(31, 727, 0, 0) /* stfdx */
+		case AFMOVDU:
+			return OPVCC(31, 759, 0, 0) /* stfdux */
+		case AFMOVS:
+			return OPVCC(31, 663, 0, 0) /* stfsx */
+		case AFMOVSU:
+			return OPVCC(31, 695, 0, 0) /* stfsux */
+		case AFMOVSX:
+			return OPVCC(31, 983, 0, 0) /* stfiwx */
+
+		case AMOVHZ, AMOVH:
+			return OPVCC(31, 407, 0, 0) /* sthx */
+		case AMOVHBR:
+			return OPVCC(31, 918, 0, 0) /* sthbrx */
+
+		case AMOVHZU, AMOVHU:
+			return OPVCC(31, 439, 0, 0) /* sthux */
+
+		case AMOVWZ, AMOVW:
+			return OPVCC(31, 151, 0, 0) /* stwx */
+
+		case AMOVWZU, AMOVWU:
+			return OPVCC(31, 183, 0, 0) /* stwux */
+		case ASTSW:
+			return OPVCC(31, 661, 0, 0) /* stswx */
+		case AMOVWBR:
+			return OPVCC(31, 662, 0, 0) /* stwbrx */
+		case AMOVDBR:
+			return OPVCC(31, 660, 0, 0) /* stdbrx */
+		case ASTBCCC:
+			return OPVCC(31, 694, 0, 1) /* stbcx. */
+		case ASTHCCC:
+			return OPVCC(31, 726, 0, 1) /* sthcx. */
+		case ASTWCCC:
+			return OPVCC(31, 150, 0, 1) /* stwcx. */
+		case ASTDCCC:
+			return OPVCC(31, 214, 0, 1) /* stwdx. */
+		case AMOVD:
+			return OPVCC(31, 149, 0, 0) /* stdx */
+		case AMOVDU:
+			return OPVCC(31, 181, 0, 0) /* stdux */
+
+		/* Vector (VMX/Altivec) instructions */
+		case ASTVEBX:
+			return OPVCC(31, 135, 0, 0) /* stvebx - v2.03 */
+		case ASTVEHX:
+			return OPVCC(31, 167, 0, 0) /* stvehx - v2.03 */
+		case ASTVEWX:
+			return OPVCC(31, 199, 0, 0) /* stvewx - v2.03 */
+		case ASTVX:
+			return OPVCC(31, 231, 0, 0) /* stvx - v2.03 */
+		case ASTVXL:
+			return OPVCC(31, 487, 0, 0) /* stvxl - v2.03 */
+			/* End of vector instructions */
+
+		/* Vector scalar (VSX) instructions */
+		case ASTXVX:
+			return OPVXX1(31, 396, 0) /* stxvx - v3.0 */
+		case ASTXVD2X:
+			return OPVXX1(31, 972, 0) /* stxvd2x - v2.06 */
+		case ASTXVW4X:
+			return OPVXX1(31, 908, 0) /* stxvw4x - v2.06 */
+		case ASTXVH8X:
+			return OPVXX1(31, 940, 0) /* stxvh8x - v3.0 */
+		case ASTXVB16X:
+			return OPVXX1(31, 1004, 0) /* stxvb16x - v3.0 */
+
+		case ASTXSDX:
+			return OPVXX1(31, 716, 0) /* stxsdx - v2.06 */
+
+		case ASTXSIWX:
+			return OPVXX1(31, 140, 0) /* stxsiwx - v2.07 */
+
+			/* End of vector scalar instructions */
+
+		}
+
+		self.ctxt.diag("unknown storex opcode %v", a)
+		return 0
+	}
+
+	// Rewrite p, if necessary, to access a symbol using its TOC anchor.
+	// This code is for AIX only.
+	mut fn rewriteToUseTOC(p *obj.Prog) {
+		if p.as == obj.atext || p.as == obj.afuncdata || p.as == obj.acall || p.as == obj.aret || p.as == obj.ajmp {
+			return
+		}
+
+		if p.as == obj.aduffcopy || p.as == obj.aduffzero {
+			// ADUFFZERO/ADUFFCOPY is considered as an ABL except in dynamic
+			// link where it should be an indirect call.
+			if !self.ctxt.flag_dynlink {
+				return
+			}
+			//     ADUFFxxx $offset
+			// becomes
+			//     MOVD runtime.duffxxx@TOC, R12
+			//     ADD $offset, R12
+			//     MOVD R12, LR
+			//     BL (LR)
+			var sym *obj.LSym
+			if p.as == obj.aduffzero {
+				sym = self.ctxt.lookup("runtime.duffzero")
+			} else {
+				sym = self.ctxt.lookup("runtime.duffcopy")
+			}
+			// Retrieve or create the TOC anchor.
+			symtoc := self.ctxt.lookupInit("TOC."+sym.name, fn(s *obj.LSym) {
+				s.Type = objabi.sdata
+				s.attribute.set(obj.attrDuplicateOK, true)
+				s.attribute.set(obj.attrStatic, true)
+				self.ctxt.data = append(self.ctxt.data, s)
+				s.writeAddr(self.ctxt, 0, 8, sym, 0)
+			})
+
+			offset := p.to.offset
+			p.as = AMOVD
+			p.from.Type = obj.type_MEM
+			p.from.name = obj.name_TOCREF
+			p.from.sym = symtoc
+			p.to.Type = obj.type_REG
+			p.to.reg = REG_R12
+			p.to.name = obj.name_NONE
+			p.to.offset = 0
+			p.to.sym = nil
+			p1 := obj.appendp(p, self.newprog)
+			p1.as = AADD
+			p1.from.Type = obj.type_CONST
+			p1.from.offset = offset
+			p1.to.Type = obj.type_REG
+			p1.to.reg = REG_R12
+			p2 := obj.appendp(p1, self.newprog)
+			p2.as = AMOVD
+			p2.from.Type = obj.type_REG
+			p2.from.reg = REG_R12
+			p2.to.Type = obj.type_REG
+			p2.to.reg = REG_LR
+			p3 := obj.appendp(p2, self.newprog)
+			p3.as = obj.acall
+			p3.to.Type = obj.type_REG
+			p3.to.reg = REG_LR
+		}
+
+		var source *obj.Addr
+		if p.from.name == obj.name_EXTERN || p.from.name == obj.name_STATIC {
+			if p.from.Type == obj.type_ADDR {
+				if p.as == ADWORD {
+					// ADWORD $sym doesn't need TOC anchor
+					return
+				}
+				if p.as != AMOVD {
+					self.ctxt.diag("do not know how to handle TYPE_ADDR in %v", p)
+					return
+				}
+				if p.to.Type != obj.type_REG {
+					self.ctxt.diag("do not know how to handle LEAQ-type insn to non-register in %v", p)
+					return
+				}
+			} else if p.from.Type != obj.type_MEM {
+				self.ctxt.diag("do not know how to handle %v without TYPE_MEM", p)
+				return
+			}
+			source = &p.from
+
+		} else if p.to.name == obj.name_EXTERN || p.to.name == obj.name_STATIC {
+			if p.to.Type != obj.type_MEM {
+				self.ctxt.diag("do not know how to handle %v without TYPE_MEM", p)
+				return
+			}
+			if source != nil {
+				self.ctxt.diag("cannot handle symbols on both sides in %v", p)
+				return
+			}
+			source = &p.to
+		} else {
+			return
+
+		}
+
+		if source.sym == nil {
+			self.ctxt.diag("do not know how to handle nil symbol in %v", p)
+			return
+		}
+
+		if source.sym.Type == objabi.stlsbss {
+			return
+		}
+
+		// Retrieve or create the TOC anchor.
+		symtoc := self.ctxt.lookupInit("TOC."+source.sym.name, fn(s *obj.LSym) {
+			s.Type = objabi.sdata
+			s.attribute.set(obj.attrDuplicateOK, true)
+			s.attribute.set(obj.attrStatic, true)
+			self.ctxt.data = append(self.ctxt.data, s)
+			s.writeAddr(self.ctxt, 0, 8, source.sym, 0)
+		})
+
+		if source.Type == obj.type_ADDR {
+			// MOVD $sym, Rx becomes MOVD symtoc, Rx
+			// MOVD $sym+<off>, Rx becomes MOVD symtoc, Rx; ADD <off>, Rx
+			p.from.Type = obj.type_MEM
+			p.from.sym = symtoc
+			p.from.name = obj.name_TOCREF
+
+			if p.from.offset != 0 {
+				q := obj.appendp(p, self.newprog)
+				q.as = AADD
+				q.from.Type = obj.type_CONST
+				q.from.offset = p.from.offset
+				p.from.offset = 0
+				q.to = p.to
+			}
+			return
+
+		}
+
+		// MOVx sym, Ry becomes MOVD symtoc, REGTMP; MOVx (REGTMP), Ry
+		// MOVx Ry, sym becomes MOVD symtoc, REGTMP; MOVx Ry, (REGTMP)
+		// An addition may be inserted between the two MOVs if there is an offset.
+
+		q := obj.appendp(p, self.newprog)
+		q.as = AMOVD
+		q.from.Type = obj.type_MEM
+		q.from.sym = symtoc
+		q.from.name = obj.name_TOCREF
+		q.to.Type = obj.type_REG
+		q.to.reg = REGTMP
+
+		q = obj.appendp(q, self.newprog)
+		q.as = p.as
+		q.from = p.from
+		q.to = p.to
+		if p.from.name != obj.name_NONE {
+			q.from.Type = obj.type_MEM
+			q.from.reg = REGTMP
+			q.from.name = obj.name_NONE
+			q.from.sym = nil
+		} else if p.to.name != obj.name_NONE {
+			q.to.Type = obj.type_MEM
+			q.to.reg = REGTMP
+			q.to.name = obj.name_NONE
+			q.to.sym = nil
+		} else {
+			self.ctxt.diag("unreachable case in rewriteToUseTOC with %v", p)
+		}
+
+		obj.nopout(p)
+	}
+
+	// Rewrite p, if necessary, to access global data via the global offset table.
+	mut fn rewriteToUseGot(p *obj.Prog) {
+		if p.as == obj.aduffcopy || p.as == obj.aduffzero {
+			//     ADUFFxxx $offset
+			// becomes
+			//     MOVD runtime.duffxxx@GOT, R12
+			//     ADD $offset, R12
+			//     MOVD R12, LR
+			//     BL (LR)
+			var sym *obj.LSym
+			if p.as == obj.aduffzero {
+				sym = self.ctxt.lookupABI("runtime.duffzero", obj.abiInternal)
+			} else {
+				sym = self.ctxt.lookupABI("runtime.duffcopy", obj.abiInternal)
+			}
+			offset := p.to.offset
+			p.as = AMOVD
+			p.from.Type = obj.type_MEM
+			p.from.name = obj.name_GOTREF
+			p.from.sym = sym
+			p.to.Type = obj.type_REG
+			p.to.reg = REG_R12
+			p.to.name = obj.name_NONE
+			p.to.offset = 0
+			p.to.sym = nil
+			p1 := obj.appendp(p, self.newprog)
+			p1.as = AADD
+			p1.from.Type = obj.type_CONST
+			p1.from.offset = offset
+			p1.to.Type = obj.type_REG
+			p1.to.reg = REG_R12
+			p2 := obj.appendp(p1, self.newprog)
+			p2.as = AMOVD
+			p2.from.Type = obj.type_REG
+			p2.from.reg = REG_R12
+			p2.to.Type = obj.type_REG
+			p2.to.reg = REG_LR
+			p3 := obj.appendp(p2, self.newprog)
+			p3.as = obj.acall
+			p3.to.Type = obj.type_REG
+			p3.to.reg = REG_LR
+		}
+
+		// We only care about global data: NAME_EXTERN means a global
+		// symbol in the Go sense, and p.Sym.Local is true for a few
+		// internally defined symbols.
+		if p.from.Type == obj.type_ADDR && p.from.name == obj.name_EXTERN && !p.from.sym.attribute.local() {
+			// MOVD $sym, Rx becomes MOVD sym@GOT, Rx
+			// MOVD $sym+<off>, Rx becomes MOVD sym@GOT, Rx; ADD <off>, Rx
+			if p.as != AMOVD {
+				self.ctxt.diag("do not know how to handle TYPE_ADDR in %v with -dynlink", p)
+			}
+			if p.to.Type != obj.type_REG {
+				self.ctxt.diag("do not know how to handle LEAQ-type insn to non-register in %v with -dynlink", p)
+			}
+			p.from.Type = obj.type_MEM
+			p.from.name = obj.name_GOTREF
+			if p.from.offset != 0 {
+				q := obj.appendp(p, self.newprog)
+				q.as = AADD
+				q.from.Type = obj.type_CONST
+				q.from.offset = p.from.offset
+				q.to = p.to
+				p.from.offset = 0
+			}
+		}
+		if p.getFrom3() != nil && p.getFrom3().name == obj.name_EXTERN {
+			self.ctxt.diag("don't know how to handle %v with -dynlink", p)
+		}
+		var source *obj.Addr
+		// MOVx sym, Ry becomes MOVD sym@GOT, REGTMP; MOVx (REGTMP), Ry
+		// MOVx Ry, sym becomes MOVD sym@GOT, REGTMP; MOVx Ry, (REGTMP)
+		// An addition may be inserted between the two MOVs if there is an offset.
+		if p.from.name == obj.name_EXTERN && !p.from.sym.attribute.local() {
+			if p.to.name == obj.name_EXTERN && !p.to.sym.attribute.local() {
+				self.ctxt.diag("cannot handle NAME_EXTERN on both sides in %v with -dynlink", p)
+			}
+			source = &p.from
+		} else if p.to.name == obj.name_EXTERN && !p.to.sym.attribute.local() {
+			source = &p.to
+		} else {
+			return
+		}
+		if p.as == obj.atext || p.as == obj.afuncdata || p.as == obj.acall || p.as == obj.aret || p.as == obj.ajmp {
+			return
+		}
+		if source.sym.Type == objabi.stlsbss {
+			return
+		}
+		if source.Type != obj.type_MEM {
+			self.ctxt.diag("don't know how to handle %v with -dynlink", p)
+		}
+		p1 := obj.appendp(p, self.newprog)
+		p2 := obj.appendp(p1, self.newprog)
+
+		p1.as = AMOVD
+		p1.from.Type = obj.type_MEM
+		p1.from.sym = source.sym
+		p1.from.name = obj.name_GOTREF
+		p1.to.Type = obj.type_REG
+		p1.to.reg = REGTMP
+
+		p2.as = p.as
+		p2.from = p.from
+		p2.to = p.to
+		if p.from.name == obj.name_EXTERN {
+			p2.from.reg = REGTMP
+			p2.from.name = obj.name_NONE
+			p2.from.sym = nil
+		} else if p.to.name == obj.name_EXTERN {
+			p2.to.reg = REGTMP
+			p2.to.name = obj.name_NONE
+			p2.to.sym = nil
+		} else {
+			return
+		}
+		obj.nopout(p)
+	}
+
+	mut fn stacksplit(p *obj.Prog, framesize i32) *obj.Prog {
+		p_ := p
+		if self.ctxt.flag_maymorestack != "" {
+			if self.ctxt.flag_shared || self.ctxt.flag_dynlink {
+				// See the call to morestack for why these are
+				// complicated to support.
+				self.ctxt.diag("maymorestack with -shared or -dynlink is not supported")
+			}
+
+			// Spill arguments. This has to happen before we open
+			// any more frame space.
+			p_ = self.cursym.Func().spillRegisterArgs(p_, self.newprog)
+
+			// Save LR and REGCTXT
+			frameSize := 8 + self.ctxt.arch.arch.fixedFrameSize
+
+			// MOVD LR, REGTMP
+			p_ = obj.appendp(p_, self.newprog)
+			p_.as = AMOVD
+			p_.from.Type = obj.type_REG
+			p_.from.reg = REG_LR
+			p_.to.Type = obj.type_REG
+			p_.to.reg = REGTMP
+			// MOVDU REGTMP, -16(SP)
+			p_ = obj.appendp(p_, self.newprog)
+			p_.as = AMOVDU
+			p_.from.Type = obj.type_REG
+			p_.from.reg = REGTMP
+			p_.to.Type = obj.type_MEM
+			p_.to.offset = -frameSize
+			p_.to.reg = REGSP
+			p_.spadj = i32(frameSize)
+
+			// MOVD REGCTXT, 8(SP)
+			p_ = obj.appendp(p_, self.newprog)
+			p_.as = AMOVD
+			p_.from.Type = obj.type_REG
+			p_.from.reg = REGCTXT
+			p_.to.Type = obj.type_MEM
+			p_.to.offset = 8
+			p_.to.reg = REGSP
+
+			// BL maymorestack
+			p_ = obj.appendp(p_, self.newprog)
+			p_.as = ABL
+			p_.to.Type = obj.type_BRANCH
+			// See ../x86/obj6.go
+			p_.to.sym = self.ctxt.lookupABI(self.ctxt.flag_maymorestack, self.cursym.attribute.abi())
+
+			// Restore LR and REGCTXT
+
+			// MOVD 8(SP), REGCTXT
+			p_ = obj.appendp(p_, self.newprog)
+			p_.as = AMOVD
+			p_.from.Type = obj.type_MEM
+			p_.from.offset = 8
+			p_.from.reg = REGSP
+			p_.to.Type = obj.type_REG
+			p_.to.reg = REGCTXT
+
+			// MOVD 0(SP), REGTMP
+			p_ = obj.appendp(p_, self.newprog)
+			p_.as = AMOVD
+			p_.from.Type = obj.type_MEM
+			p_.from.offset = 0
+			p_.from.reg = REGSP
+			p_.to.Type = obj.type_REG
+			p_.to.reg = REGTMP
+
+			// MOVD REGTMP, LR
+			p_ = obj.appendp(p_, self.newprog)
+			p_.as = AMOVD
+			p_.from.Type = obj.type_REG
+			p_.from.reg = REGTMP
+			p_.to.Type = obj.type_REG
+			p_.to.reg = REG_LR
+
+			// ADD $16, SP
+			p_ = obj.appendp(p_, self.newprog)
+			p_.as = AADD
+			p_.from.Type = obj.type_CONST
+			p_.from.offset = frameSize
+			p_.to.Type = obj.type_REG
+			p_.to.reg = REGSP
+			p_.spadj = -i32(frameSize)
+
+			// Unspill arguments.
+			p_ = self.cursym.Func().unspillRegisterArgs(p_, self.newprog)
+		}
+
+		// save entry point, but skipping the two instructions setting R2 in shared mode and maymorestack
+		startPred := p_
+
+		// MOVD	g_stackguard(g), R22
+		p_ = obj.appendp(p_, self.newprog)
+
+		p_.as = AMOVD
+		p_.from.Type = obj.type_MEM
+		p_.from.reg = REGG
+		p_.from.offset = 2 * i64(self.ctxt.arch.arch.ptrSize) // G.stackguard0
+		if self.cursym.attribute.cFunc() {
+			p_.from.offset = 3 * i64(self.ctxt.arch.arch.ptrSize) // G.stackguard1
+		}
+		p_.to.Type = obj.type_REG
+		p_.to.reg = REG_R22
+
+		// Mark the stack bound check and morestack call async nonpreemptible.
+		// If we get preempted here, when resumed the preemption request is
+		// cleared, but we'll still call morestack, which will double the stack
+		// unnecessarily. See issue #35470.
+		p_ = self.ctxt.startUnsafePoint(p_, self.newprog)
+
+		var q *obj.Prog
+		if framesize <= abi.stackSmall {
+			// small stack: SP < stackguard
+			//	CMP	stackguard, SP
+			p_ = obj.appendp(p_, self.newprog)
+
+			p_.as = ACMPU
+			p_.from.Type = obj.type_REG
+			p_.from.reg = REG_R22
+			p_.to.Type = obj.type_REG
+			p_.to.reg = REGSP
+		} else {
+			// large stack: SP-framesize < stackguard-StackSmall
+			offset := i64(framesize) - abi.stackSmall
+			if framesize > abi.stackBig {
+				// Such a large stack we need to protect against underflow.
+				// The runtime guarantees SP > objabi.StackBig, but
+				// framesize is large enough that SP-framesize may
+				// underflow, causing a direct comparison with the
+				// stack guard to incorrectly succeed. We explicitly
+				// guard against underflow.
+				//
+				//	CMPU	SP, $(framesize-StackSmall)
+				//	BLT	label-of-call-to-morestack
+				if offset <= 0xffff {
+					p_ = obj.appendp(p_, self.newprog)
+					p_.as = ACMPU
+					p_.from.Type = obj.type_REG
+					p_.from.reg = REGSP
+					p_.to.Type = obj.type_CONST
+					p_.to.offset = offset
+				} else {
+					// Constant is too big for CMPU.
+					p_ = obj.appendp(p_, self.newprog)
+					p_.as = AMOVD
+					p_.from.Type = obj.type_CONST
+					p_.from.offset = offset
+					p_.to.Type = obj.type_REG
+					p_.to.reg = REG_R23
+
+					p_ = obj.appendp(p_, self.newprog)
+					p_.as = ACMPU
+					p_.from.Type = obj.type_REG
+					p_.from.reg = REGSP
+					p_.to.Type = obj.type_REG
+					p_.to.reg = REG_R23
+				}
+
+				p_ = obj.appendp(p_, self.newprog)
+				q = p_
+				p_.as = ABLT
+				p_.to.Type = obj.type_BRANCH
+			}
+
+			// Check against the stack guard. We've ensured this won't underflow.
+			//	ADD  $-(framesize-StackSmall), SP, R4
+			//	CMPU stackguard, R4
+			p_ = obj.appendp(p_, self.newprog)
+
+			p_.as = AADD
+			p_.from.Type = obj.type_CONST
+			p_.from.offset = -offset
+			p_.reg = REGSP
+			p_.to.Type = obj.type_REG
+			p_.to.reg = REG_R23
+
+			p_ = obj.appendp(p_, self.newprog)
+			p_.as = ACMPU
+			p_.from.Type = obj.type_REG
+			p_.from.reg = REG_R22
+			p_.to.Type = obj.type_REG
+			p_.to.reg = REG_R23
+		}
+
+		// q1: BLT	done
+		p_ = obj.appendp(p_, self.newprog)
+		q1 := p_
+
+		p_.as = ABLT
+		p_.to.Type = obj.type_BRANCH
+
+		p_ = obj.appendp(p_, self.newprog)
+		p_.as = obj.anop // zero-width place holder
+
+		if q != nil {
+			q.to.setTarget(p_)
+		}
+
+		// Spill the register args that could be clobbered by the
+		// morestack code.
+
+		spill := self.cursym.Func().spillRegisterArgs(p_, self.newprog)
+
+		// MOVD LR, R5
+		p_ = obj.appendp(spill, self.newprog)
+		p_.as = AMOVD
+		p_.from.Type = obj.type_REG
+		p_.from.reg = REG_LR
+		p_.to.Type = obj.type_REG
+		p_.to.reg = REG_R5
+
+		p_ = self.ctxt.emitEntryStackMap(self.cursym, p_, self.newprog)
+
+		var morestacksym *obj.LSym
+		if self.cursym.attribute.cFunc() {
+			morestacksym = self.ctxt.lookup("runtime.morestackc")
+		} else if !self.cursym.Func().text.from.sym.attribute.needCtxt() {
+			morestacksym = self.ctxt.lookup("runtime.morestack_noctxt")
+		} else {
+			morestacksym = self.ctxt.lookup("runtime.morestack")
+		}
+
+		if needTOCpointer(self.ctxt) {
+			// In PPC64 PIC code, R2 is used as TOC pointer derived from R12
+			// which is the address of function entry point when entering
+			// the function. We need to preserve R2 across call to morestack.
+			// Fortunately, in shared mode, 8(SP) and 16(SP) are reserved in
+			// the caller's frame, but not used (0(SP) is caller's saved LR,
+			// 24(SP) is caller's saved R2). Use 8(SP) to save this function's R2.
+			// MOVD R2, 8(SP)
+			p_ = obj.appendp(p_, self.newprog)
+			p_.as = AMOVD
+			p_.from.Type = obj.type_REG
+			p_.from.reg = REG_R2
+			p_.to.Type = obj.type_MEM
+			p_.to.reg = REGSP
+			p_.to.offset = 8
+		}
+
+		if self.ctxt.flag_dynlink {
+			// Avoid calling morestack via a PLT when dynamically linking. The
+			// PLT stubs generated by the system linker on ppc64le when "std r2,
+			// 24(r1)" to save the TOC pointer in their callers stack
+			// frame. Unfortunately (and necessarily) morestack is called before
+			// the function that calls it sets up its frame and so the PLT ends
+			// up smashing the saved TOC pointer for its caller's caller.
+			//
+			// According to the ABI documentation there is a mechanism to avoid
+			// the TOC save that the PLT stub does (put a R_PPC64_TOCSAVE
+			// relocation on the nop after the call to morestack) but at the time
+			// of writing it is not supported at all by gold and my attempt to
+			// use it with ld.bfd caused an internal linker error. So this hack
+			// seems preferable.
+
+			// MOVD $runtime.morestack(SB), R12
+			p_ = obj.appendp(p_, self.newprog)
+			p_.as = AMOVD
+			p_.from.Type = obj.type_MEM
+			p_.from.sym = morestacksym
+			p_.from.name = obj.name_GOTREF
+			p_.to.Type = obj.type_REG
+			p_.to.reg = REG_R12
+
+			// MOVD R12, LR
+			p_ = obj.appendp(p_, self.newprog)
+			p_.as = AMOVD
+			p_.from.Type = obj.type_REG
+			p_.from.reg = REG_R12
+			p_.to.Type = obj.type_REG
+			p_.to.reg = REG_LR
+
+			// BL LR
+			p_ = obj.appendp(p_, self.newprog)
+			p_.as = obj.acall
+			p_.to.Type = obj.type_REG
+			p_.to.reg = REG_LR
+		} else {
+			// BL	runtime.morestack(SB)
+			p_ = obj.appendp(p_, self.newprog)
+
+			p_.as = ABL
+			p_.to.Type = obj.type_BRANCH
+			p_.to.sym = morestacksym
+		}
+
+		if needTOCpointer(self.ctxt) {
+			// MOVD 8(SP), R2
+			p_ = obj.appendp(p_, self.newprog)
+			p_.as = AMOVD
+			p_.from.Type = obj.type_MEM
+			p_.from.reg = REGSP
+			p_.from.offset = 8
+			p_.to.Type = obj.type_REG
+			p_.to.reg = REG_R2
+		}
+
+		// The instructions which unspill regs should be preemptible.
+		p_ = self.ctxt.endUnsafePoint(p_, self.newprog, -1)
+		unspill := self.cursym.Func().unspillRegisterArgs(p_, self.newprog)
+
+		// BR	start
+		p_ = obj.appendp(unspill, self.newprog)
+		p_.as = ABR
+		p_.to.Type = obj.type_BRANCH
+		p_.to.setTarget(startPred.link)
+
+		// placeholder for q1's jump target
+		p_ = obj.appendp(p_, self.newprog)
+
+		p_.as = obj.anop // zero-width place holder
+		q1.to.setTarget(p_)
+
+		return p_
+	}
+}
+
+// Instruction layout.
+
+const (
+	r0iszero = 1
+)
+
+pub const (
+	// R bit option in prefixed load/store/add D-form operations
+	PFX_R_ABS   = 0 // Offset is absolute
+	PFX_R_PCREL = 1 // Offset is relative to PC, RA should be 0
+)
+
+pub const (
+	// The preferred hardware nop instruction.
+	NOP = 0x60000000
+)
+
+pub struct Optab {
+	as    obj.As // Opcode
+	a1    u8  // p.From argument (obj.Addr). p is of type obj.Prog.
+	a2    u8  // p.Reg argument (int16 Register)
+	a3    u8  // p.RestArgs[0]  (obj.AddrPos)
+	a4    u8  // p.RestArgs[1]
+	a5    u8  // p.RestARgs[2]
+	a6    u8  // p.To (obj.Addr)
+	type_ i8   // cases in asmout below. E.g., 44 = st r,(ra+rb); 45 = ld (ra+rb), r
+	size  i8   // Text space in bytes to lay operation
+
+	// A prefixed instruction is generated by this opcode. This cannot be placed
+	// across a 64B PC address. Opcodes should not translate to more than one
+	// prefixed instruction. The prefixed instruction should be written first
+	// (e.g when Optab.size > 8).
+	ispfx bool
+
+	asmout fn(*Ctxt9, *obj.Prog, *Optab, *[5]u32)
+}
+
+// optab contains an array to be sliced of accepted operand combinations for an
+// instruction. Unused arguments and fields are not explicitly enumerated, and
+// should not be listed for clarity. Unused arguments and values should always
+// assume the default value for the given type.
+//
+// optab does not list every valid ppc64 opcode, it enumerates representative
+// operand combinations for a class of instruction.  The variable oprange indexes
+// all valid ppc64 opcodes.
+//
+// oprange is initialized to point a slice within optab which contains the valid
+// operand combinations for a given instruction.  This is initialized from buildop.
+//
+// Likewise, each slice of optab is dynamically sorted using the ocmp Sort interface
+// to arrange entries to minimize text size of each opcode.
+//
+// optab is the sorted result of combining optabBase, optabGen, and prefixableOptab.
+var optab []Optab
+
+var optabBase = []Optab([
+	{as: obj.atext, a1: c_LOREG, a6: c_TEXTSIZE, type_: 0, size: 0},
+	{as: obj.atext, a1: c_LOREG, a3: c_32CON, a6: c_TEXTSIZE, type_: 0, size: 0},
+	{as: obj.atext, a1: c_ADDR, a6: c_TEXTSIZE, type_: 0, size: 0},
+	{as: obj.atext, a1: c_ADDR, a3: c_32CON, a6: c_TEXTSIZE, type_: 0, size: 0},
+	/* move register */
+	{as: AADD, a1: c_REG, a2: c_REG, a6: c_REG, type_: 2, size: 4},
+	{as: AADD, a1: c_REG, a6: c_REG, type_: 2, size: 4},
+	{as: AADD, a1: c_S16CON, a2: c_REG, a6: c_REG, type_: 4, size: 4},
+	{as: AADD, a1: c_S16CON, a6: c_REG, type_: 4, size: 4},
+	{as: AADD, a1: c_U16CON, a2: c_REG, a6: c_REG, type_: 22, size: 8},
+	{as: AADD, a1: c_U16CON, a6: c_REG, type_: 22, size: 8},
+	{as: AADDIS, a1: c_S16CON, a2: c_REG, a6: c_REG, type_: 20, size: 4},
+	{as: AADDIS, a1: c_S16CON, a6: c_REG, type_: 20, size: 4},
+	{as: AADDC, a1: c_REG, a2: c_REG, a6: c_REG, type_: 2, size: 4},
+	{as: AADDC, a1: c_REG, a6: c_REG, type_: 2, size: 4},
+	{as: AADDC, a1: c_S16CON, a2: c_REG, a6: c_REG, type_: 4, size: 4},
+	{as: AADDC, a1: c_S16CON, a6: c_REG, type_: 4, size: 4},
+	{as: AADDC, a1: c_32CON, a2: c_REG, a6: c_REG, type_: 22, size: 12},
+	{as: AADDC, a1: c_32CON, a6: c_REG, type_: 22, size: 12},
+	{as: AAND, a1: c_REG, a2: c_REG, a6: c_REG, type_: 6, size: 4}, /* logical, no literal */
+	{as: AAND, a1: c_REG, a6: c_REG, type_: 6, size: 4},
+	{as: AANDCC, a1: c_REG, a2: c_REG, a6: c_REG, type_: 6, size: 4},
+	{as: AANDCC, a1: c_REG, a6: c_REG, type_: 6, size: 4},
+	{as: AANDCC, a1: c_U16CON, a6: c_REG, type_: 58, size: 4},
+	{as: AANDCC, a1: c_U16CON, a2: c_REG, a6: c_REG, type_: 58, size: 4},
+	{as: AANDCC, a1: c_S16CON, a6: c_REG, type_: 23, size: 8},
+	{as: AANDCC, a1: c_S16CON, a2: c_REG, a6: c_REG, type_: 23, size: 8},
+	{as: AANDCC, a1: c_32CON, a6: c_REG, type_: 23, size: 12},
+	{as: AANDCC, a1: c_32CON, a2: c_REG, a6: c_REG, type_: 23, size: 12},
+	{as: AANDISCC, a1: c_U16CON, a6: c_REG, type_: 58, size: 4},
+	{as: AANDISCC, a1: c_U16CON, a2: c_REG, a6: c_REG, type_: 58, size: 4},
+	{as: AMULLW, a1: c_REG, a2: c_REG, a6: c_REG, type_: 2, size: 4},
+	{as: AMULLW, a1: c_REG, a6: c_REG, type_: 2, size: 4},
+	{as: AMULLW, a1: c_S16CON, a2: c_REG, a6: c_REG, type_: 4, size: 4},
+	{as: AMULLW, a1: c_S16CON, a6: c_REG, type_: 4, size: 4},
+	{as: AMULLW, a1: c_32CON, a2: c_REG, a6: c_REG, type_: 22, size: 12},
+	{as: AMULLW, a1: c_32CON, a6: c_REG, type_: 22, size: 12},
+	{as: ASUBC, a1: c_REG, a2: c_REG, a6: c_REG, type_: 10, size: 4},
+	{as: ASUBC, a1: c_REG, a6: c_REG, type_: 10, size: 4},
+	{as: ASUBC, a1: c_REG, a3: c_S16CON, a6: c_REG, type_: 27, size: 4},
+	{as: ASUBC, a1: c_REG, a3: c_32CON, a6: c_REG, type_: 28, size: 12},
+	{as: AOR, a1: c_REG, a2: c_REG, a6: c_REG, type_: 6, size: 4}, /* logical, literal not cc (or/xor) */
+	{as: AOR, a1: c_REG, a6: c_REG, type_: 6, size: 4},
+	{as: AOR, a1: c_U16CON, a6: c_REG, type_: 58, size: 4},
+	{as: AOR, a1: c_U16CON, a2: c_REG, a6: c_REG, type_: 58, size: 4},
+	{as: AOR, a1: c_S16CON, a6: c_REG, type_: 23, size: 8},
+	{as: AOR, a1: c_S16CON, a2: c_REG, a6: c_REG, type_: 23, size: 8},
+	{as: AOR, a1: c_U32CON, a2: c_REG, a6: c_REG, type_: 21, size: 8},
+	{as: AOR, a1: c_U32CON, a6: c_REG, type_: 21, size: 8},
+	{as: AOR, a1: c_32CON, a6: c_REG, type_: 23, size: 12},
+	{as: AOR, a1: c_32CON, a2: c_REG, a6: c_REG, type_: 23, size: 12},
+	{as: AORIS, a1: c_U16CON, a6: c_REG, type_: 58, size: 4},
+	{as: AORIS, a1: c_U16CON, a2: c_REG, a6: c_REG, type_: 58, size: 4},
+	{as: ADIVW, a1: c_REG, a2: c_REG, a6: c_REG, type_: 2, size: 4}, /* op r1[,r2],r3 */
+	{as: ADIVW, a1: c_REG, a6: c_REG, type_: 2, size: 4},
+	{as: ASUB, a1: c_REG, a2: c_REG, a6: c_REG, type_: 10, size: 4}, /* op r2[,r1],r3 */
+	{as: ASUB, a1: c_REG, a6: c_REG, type_: 10, size: 4},
+	{as: ASLW, a1: c_REG, a6: c_REG, type_: 6, size: 4},
+	{as: ASLW, a1: c_REG, a2: c_REG, a6: c_REG, type_: 6, size: 4},
+	{as: ASLD, a1: c_REG, a6: c_REG, type_: 6, size: 4},
+	{as: ASLD, a1: c_REG, a2: c_REG, a6: c_REG, type_: 6, size: 4},
+	{as: ASLD, a1: c_U15CON, a2: c_REG, a6: c_REG, type_: 25, size: 4},
+	{as: ASLD, a1: c_U15CON, a6: c_REG, type_: 25, size: 4},
+	{as: AEXTSWSLI, a1: c_U15CON, a6: c_REG, type_: 25, size: 4},
+	{as: AEXTSWSLI, a1: c_U15CON, a2: c_REG, a6: c_REG, type_: 25, size: 4},
+	{as: ASLW, a1: c_U15CON, a2: c_REG, a6: c_REG, type_: 57, size: 4},
+	{as: ASLW, a1: c_U15CON, a6: c_REG, type_: 57, size: 4},
+	{as: ASRAW, a1: c_REG, a6: c_REG, type_: 6, size: 4},
+	{as: ASRAW, a1: c_REG, a2: c_REG, a6: c_REG, type_: 6, size: 4},
+	{as: ASRAW, a1: c_U15CON, a2: c_REG, a6: c_REG, type_: 56, size: 4},
+	{as: ASRAW, a1: c_U15CON, a6: c_REG, type_: 56, size: 4},
+	{as: ASRAD, a1: c_REG, a6: c_REG, type_: 6, size: 4},
+	{as: ASRAD, a1: c_REG, a2: c_REG, a6: c_REG, type_: 6, size: 4},
+	{as: ASRAD, a1: c_U15CON, a2: c_REG, a6: c_REG, type_: 56, size: 4},
+	{as: ASRAD, a1: c_U15CON, a6: c_REG, type_: 56, size: 4},
+	{as: ARLWNM, a1: c_U15CON, a2: c_REG, a3: c_32CON, a6: c_REG, type_: 63, size: 4},
+	{as: ARLWNM, a1: c_U15CON, a2: c_REG, a3: c_U15CON, a4: c_U15CON, a6: c_REG, type_: 63, size: 4},
+	{as: ARLWNM, a1: c_REG, a2: c_REG, a3: c_32CON, a6: c_REG, type_: 63, size: 4},
+	{as: ARLWNM, a1: c_REG, a2: c_REG, a3: c_U15CON, a4: c_U15CON, a6: c_REG, type_: 63, size: 4},
+	{as: ACLRLSLWI, a1: c_U15CON, a2: c_REG, a3: c_32CON, a6: c_REG, type_: 62, size: 4},
+	{as: ARLDMI, a1: c_U15CON, a2: c_REG, a3: c_32CON, a6: c_REG, type_: 30, size: 4},
+	{as: ARLDC, a1: c_U15CON, a2: c_REG, a3: c_32CON, a6: c_REG, type_: 29, size: 4},
+	{as: ARLDC, a1: c_REG, a3: c_U8CON, a4: c_U8CON, a6: c_REG, type_: 9, size: 4},
+	{as: ARLDCL, a1: c_U15CON, a2: c_REG, a3: c_32CON, a6: c_REG, type_: 29, size: 4},
+	{as: ARLDCL, a1: c_REG, a2: c_REG, a3: c_32CON, a6: c_REG, type_: 14, size: 4},
+	{as: ARLDICL, a1: c_REG, a2: c_REG, a3: c_32CON, a6: c_REG, type_: 14, size: 4},
+	{as: ARLDICL, a1: c_U15CON, a2: c_REG, a3: c_32CON, a6: c_REG, type_: 14, size: 4},
+	{as: ARLDCL, a1: c_REG, a3: c_32CON, a6: c_REG, type_: 14, size: 4},
+	{as: AFADD, a1: c_FREG, a6: c_FREG, type_: 2, size: 4},
+	{as: AFADD, a1: c_FREG, a2: c_FREG, a6: c_FREG, type_: 2, size: 4},
+	{as: ADADDQ, a1: c_FREGP, a6: c_FREGP, type_: 2, size: 4},
+	{as: ADADDQ, a1: c_FREGP, a2: c_FREGP, a6: c_FREGP, type_: 2, size: 4},
+	{as: AFABS, a1: c_FREG, a6: c_FREG, type_: 33, size: 4},
+	{as: AFABS, a6: c_FREG, type_: 33, size: 4},
+	{as: AFMADD, a1: c_FREG, a2: c_FREG, a3: c_FREG, a6: c_FREG, type_: 34, size: 4},
+	{as: AFMUL, a1: c_FREG, a6: c_FREG, type_: 32, size: 4},
+	{as: AFMUL, a1: c_FREG, a2: c_FREG, a6: c_FREG, type_: 32, size: 4},
+	{as: ADMULQ, a1: c_FREGP, a6: c_FREGP, type_: 32, size: 4},
+	{as: ADMULQ, a1: c_FREGP, a2: c_FREGP, a6: c_FREGP, type_: 32, size: 4},
+
+	{as: AMOVBU, a1: c_REG, a6: c_SOREG, type_: 7, size: 4},
+	{as: AMOVBU, a1: c_REG, a6: c_XOREG, type_: 108, size: 4},
+	{as: AMOVBU, a1: c_SOREG, a6: c_REG, type_: 8, size: 8},
+	{as: AMOVBU, a1: c_XOREG, a6: c_REG, type_: 109, size: 8},
+
+	{as: AMOVBZU, a1: c_REG, a6: c_SOREG, type_: 7, size: 4},
+	{as: AMOVBZU, a1: c_REG, a6: c_XOREG, type_: 108, size: 4},
+	{as: AMOVBZU, a1: c_SOREG, a6: c_REG, type_: 8, size: 4},
+	{as: AMOVBZU, a1: c_XOREG, a6: c_REG, type_: 109, size: 4},
+
+	{as: AMOVHBR, a1: c_REG, a6: c_XOREG, type_: 44, size: 4},
+	{as: AMOVHBR, a1: c_XOREG, a6: c_REG, type_: 45, size: 4},
+
+	{as: AMOVB, a1: c_SOREG, a6: c_REG, type_: 8, size: 8},
+	{as: AMOVB, a1: c_XOREG, a6: c_REG, type_: 109, size: 8},
+	{as: AMOVB, a1: c_REG, a6: c_SOREG, type_: 7, size: 4},
+	{as: AMOVB, a1: c_REG, a6: c_XOREG, type_: 108, size: 4},
+	{as: AMOVB, a1: c_REG, a6: c_REG, type_: 13, size: 4},
+
+	{as: AMOVBZ, a1: c_SOREG, a6: c_REG, type_: 8, size: 4},
+	{as: AMOVBZ, a1: c_XOREG, a6: c_REG, type_: 109, size: 4},
+	{as: AMOVBZ, a1: c_REG, a6: c_SOREG, type_: 7, size: 4},
+	{as: AMOVBZ, a1: c_REG, a6: c_XOREG, type_: 108, size: 4},
+	{as: AMOVBZ, a1: c_REG, a6: c_REG, type_: 13, size: 4},
+
+	{as: AMOVD, a1: c_16CON, a6: c_REG, type_: 3, size: 4},
+	{as: AMOVD, a1: c_SACON, a6: c_REG, type_: 3, size: 4},
+	{as: AMOVD, a1: c_SOREG, a6: c_REG, type_: 8, size: 4},
+	{as: AMOVD, a1: c_XOREG, a6: c_REG, type_: 109, size: 4},
+	{as: AMOVD, a1: c_SOREG, a6: c_SPR, type_: 107, size: 8},
+	{as: AMOVD, a1: c_SPR, a6: c_REG, type_: 66, size: 4},
+	{as: AMOVD, a1: c_REG, a6: c_SOREG, type_: 7, size: 4},
+	{as: AMOVD, a1: c_REG, a6: c_XOREG, type_: 108, size: 4},
+	{as: AMOVD, a1: c_SPR, a6: c_SOREG, type_: 106, size: 8},
+	{as: AMOVD, a1: c_REG, a6: c_SPR, type_: 66, size: 4},
+	{as: AMOVD, a1: c_REG, a6: c_REG, type_: 13, size: 4},
+
+	{as: AMOVW, a1: c_16CON, a6: c_REG, type_: 3, size: 4},
+	{as: AMOVW, a1: c_SACON, a6: c_REG, type_: 3, size: 4},
+	{as: AMOVW, a1: c_CREG, a6: c_REG, type_: 68, size: 4},
+	{as: AMOVW, a1: c_SOREG, a6: c_REG, type_: 8, size: 4},
+	{as: AMOVW, a1: c_XOREG, a6: c_REG, type_: 109, size: 4},
+	{as: AMOVW, a1: c_SPR, a6: c_REG, type_: 66, size: 4},
+	{as: AMOVW, a1: c_REG, a6: c_CREG, type_: 69, size: 4},
+	{as: AMOVW, a1: c_REG, a6: c_SOREG, type_: 7, size: 4},
+	{as: AMOVW, a1: c_REG, a6: c_XOREG, type_: 108, size: 4},
+	{as: AMOVW, a1: c_REG, a6: c_SPR, type_: 66, size: 4},
+	{as: AMOVW, a1: c_REG, a6: c_REG, type_: 13, size: 4},
+
+	{as: AFMOVD, a1: c_S16CON, a6: c_FREG, type_: 24, size: 8},
+	{as: AFMOVD, a1: c_SOREG, a6: c_FREG, type_: 8, size: 4},
+	{as: AFMOVD, a1: c_XOREG, a6: c_FREG, type_: 109, size: 4},
+	{as: AFMOVD, a1: c_ZCON, a6: c_FREG, type_: 24, size: 4},
+	{as: AFMOVD, a1: c_FREG, a6: c_FREG, type_: 33, size: 4},
+	{as: AFMOVD, a1: c_FREG, a6: c_SOREG, type_: 7, size: 4},
+	{as: AFMOVD, a1: c_FREG, a6: c_XOREG, type_: 108, size: 4},
+
+	{as: AFMOVSX, a1: c_XOREG, a6: c_FREG, type_: 45, size: 4},
+	{as: AFMOVSX, a1: c_FREG, a6: c_XOREG, type_: 44, size: 4},
+
+	{as: AFMOVSZ, a1: c_ZOREG, a6: c_FREG, type_: 45, size: 4},
+	{as: AFMOVSZ, a1: c_XOREG, a6: c_FREG, type_: 45, size: 4},
+
+	{as: AMOVFL, a1: c_CREG, a6: c_CREG, type_: 67, size: 4},
+	{as: AMOVFL, a1: c_FPSCR, a6: c_CREG, type_: 73, size: 4},
+	{as: AMOVFL, a1: c_FPSCR, a6: c_FREG, type_: 53, size: 4},
+	{as: AMOVFL, a1: c_FREG, a3: c_32CON, a6: c_FPSCR, type_: 64, size: 4},
+	{as: AMOVFL, a1: c_FREG, a6: c_FPSCR, type_: 64, size: 4},
+	{as: AMOVFL, a1: c_32CON, a6: c_FPSCR, type_: 65, size: 4},
+	{as: AMOVFL, a1: c_REG, a6: c_CREG, type_: 69, size: 4},
+	{as: AMOVFL, a1: c_REG, a6: c_32CON, type_: 69, size: 4},
+
+	{as: ASYSCALL, type_: 5, size: 4},
+	{as: ASYSCALL, a1: c_REG, type_: 77, size: 12},
+	{as: ASYSCALL, a1: c_U15CON, type_: 77, size: 12},
+	{as: ABEQ, a6: c_BRA, type_: 16, size: 4},
+	{as: ABEQ, a1: c_CREG, a6: c_BRA, type_: 16, size: 4},
+	{as: ABEQ, a1: c_CREG, a6: c_LR, type_: 17, size: 4},
+	{as: ABR, a6: c_BRA, type_: 11, size: 4},                                         // b label
+	{as: ABR, a6: c_BRAPIC, type_: 11, size: 8},                                      // b label; nop
+	{as: ABR, a6: c_LR, type_: 18, size: 4},                                          // blr
+	{as: ABR, a6: c_CTR, type_: 18, size: 4},                                         // bctr
+	{as: ABC, a1: c_U15CON, a2: c_CRBIT, a6: c_BRA, type_: 16, size: 4},              // bc bo, bi, label
+	{as: ABC, a1: c_U15CON, a2: c_CRBIT, a6: c_LR, type_: 18, size: 4},               // bclr bo, bi
+	{as: ABC, a1: c_U15CON, a2: c_CRBIT, a3: c_U15CON, a6: c_LR, type_: 18, size: 4}, // bclr bo, bi, bh
+	{as: ABC, a1: c_U15CON, a2: c_CRBIT, a6: c_CTR, type_: 18, size: 4},              // bcctr bo, bi
+	{as: ABDNZ, a6: c_BRA, type_: 16, size: 4},
+	{as: ASYNC, type_: 46, size: 4},
+	{as: AWORD, a1: c_32CON, type_: 40, size: 4},
+	{as: ADWORD, a1: c_64CON, type_: 31, size: 8},
+	{as: ADWORD, a1: c_LACON, type_: 31, size: 8},
+	{as: AADDME, a1: c_REG, a6: c_REG, type_: 47, size: 4},
+	{as: AEXTSB, a1: c_REG, a6: c_REG, type_: 48, size: 4},
+	{as: AEXTSB, a6: c_REG, type_: 48, size: 4},
+	{as: AISEL, a1: c_U5CON, a2: c_REG, a3: c_REG, a6: c_REG, type_: 84, size: 4},
+	{as: AISEL, a1: c_CRBIT, a2: c_REG, a3: c_REG, a6: c_REG, type_: 84, size: 4},
+	{as: ANEG, a1: c_REG, a6: c_REG, type_: 47, size: 4},
+	{as: ANEG, a6: c_REG, type_: 47, size: 4},
+	{as: AREM, a1: c_REG, a6: c_REG, type_: 50, size: 12},
+	{as: AREM, a1: c_REG, a2: c_REG, a6: c_REG, type_: 50, size: 12},
+	{as: AREMU, a1: c_REG, a6: c_REG, type_: 50, size: 16},
+	{as: AREMU, a1: c_REG, a2: c_REG, a6: c_REG, type_: 50, size: 16},
+	{as: AREMD, a1: c_REG, a6: c_REG, type_: 51, size: 12},
+	{as: AREMD, a1: c_REG, a2: c_REG, a6: c_REG, type_: 51, size: 12},
+	{as: AMTFSB0, a1: c_U15CON, type_: 52, size: 4},
+	/* Other ISA 2.05+ instructions */
+	{as: APOPCNTD, a1: c_REG, a6: c_REG, type_: 93, size: 4},            /* population count, x-form */
+	{as: ACMPB, a1: c_REG, a2: c_REG, a6: c_REG, type_: 92, size: 4},    /* compare byte, x-form */
+	{as: ACMPEQB, a1: c_REG, a2: c_REG, a6: c_CREG, type_: 92, size: 4}, /* compare equal byte, x-form, ISA 3.0 */
+	{as: ACMPEQB, a1: c_REG, a6: c_REG, type_: 70, size: 4},
+	{as: AFTDIV, a1: c_FREG, a2: c_FREG, a6: c_U15CON, type_: 92, size: 4},          /* floating test for sw divide, x-form */
+	{as: AFTSQRT, a1: c_FREG, a6: c_U15CON, type_: 93, size: 4},                     /* floating test for sw square root, x-form */
+	{as: ACOPY, a1: c_REG, a6: c_REG, type_: 92, size: 4},                           /* copy/paste facility, x-form */
+	{as: ADARN, a1: c_U15CON, a6: c_REG, type_: 92, size: 4},                        /* deliver random number, x-form */
+	{as: AMADDHD, a1: c_REG, a2: c_REG, a3: c_REG, a6: c_REG, type_: 83, size: 4},   /* multiply-add high/low doubleword, va-form */
+	{as: AADDEX, a1: c_REG, a2: c_REG, a3: c_U15CON, a6: c_REG, type_: 94, size: 4}, /* add extended using alternate carry, z23-form */
+	{as: ACRAND, a1: c_CRBIT, a2: c_CRBIT, a6: c_CRBIT, type_: 2, size: 4},          /* logical ops for condition register bits xl-form */
+
+	/* Misc ISA 3.0 instructions */
+	{as: ASETB, a1: c_CREG, a6: c_REG, type_: 110, size: 4},
+	{as: AVCLZLSBB, a1: c_VREG, a6: c_REG, type_: 85, size: 4},
+
+	/* Vector instructions */
+
+	/* Vector load */
+	{as: ALVEBX, a1: c_XOREG, a6: c_VREG, type_: 45, size: 4}, /* vector load, x-form */
+
+	/* Vector store */
+	{as: ASTVEBX, a1: c_VREG, a6: c_XOREG, type_: 44, size: 4}, /* vector store, x-form */
+
+	/* Vector logical */
+	{as: AVAND, a1: c_VREG, a2: c_VREG, a6: c_VREG, type_: 82, size: 4}, /* vector and, vx-form */
+	{as: AVOR, a1: c_VREG, a2: c_VREG, a6: c_VREG, type_: 82, size: 4},  /* vector or, vx-form */
+
+	/* Vector add */
+	{as: AVADDUM, a1: c_VREG, a2: c_VREG, a6: c_VREG, type_: 82, size: 4},            /* vector add unsigned modulo, vx-form */
+	{as: AVADDCU, a1: c_VREG, a2: c_VREG, a6: c_VREG, type_: 82, size: 4},            /* vector add & write carry unsigned, vx-form */
+	{as: AVADDUS, a1: c_VREG, a2: c_VREG, a6: c_VREG, type_: 82, size: 4},            /* vector add unsigned saturate, vx-form */
+	{as: AVADDSS, a1: c_VREG, a2: c_VREG, a6: c_VREG, type_: 82, size: 4},            /* vector add signed saturate, vx-form */
+	{as: AVADDE, a1: c_VREG, a2: c_VREG, a3: c_VREG, a6: c_VREG, type_: 83, size: 4}, /* vector add extended, va-form */
+
+	/* Vector subtract */
+	{as: AVSUBUM, a1: c_VREG, a2: c_VREG, a6: c_VREG, type_: 82, size: 4},            /* vector subtract unsigned modulo, vx-form */
+	{as: AVSUBCU, a1: c_VREG, a2: c_VREG, a6: c_VREG, type_: 82, size: 4},            /* vector subtract & write carry unsigned, vx-form */
+	{as: AVSUBUS, a1: c_VREG, a2: c_VREG, a6: c_VREG, type_: 82, size: 4},            /* vector subtract unsigned saturate, vx-form */
+	{as: AVSUBSS, a1: c_VREG, a2: c_VREG, a6: c_VREG, type_: 82, size: 4},            /* vector subtract signed saturate, vx-form */
+	{as: AVSUBE, a1: c_VREG, a2: c_VREG, a3: c_VREG, a6: c_VREG, type_: 83, size: 4}, /* vector subtract extended, va-form */
+
+	/* Vector multiply */
+	{as: AVMULESB, a1: c_VREG, a2: c_VREG, a6: c_VREG, type_: 82, size: 4},              /* vector multiply, vx-form */
+	{as: AVPMSUM, a1: c_VREG, a2: c_VREG, a6: c_VREG, type_: 82, size: 4},               /* vector polynomial multiply & sum, vx-form */
+	{as: AVMSUMUDM, a1: c_VREG, a2: c_VREG, a3: c_VREG, a6: c_VREG, type_: 83, size: 4}, /* vector multiply-sum, va-form */
+
+	/* Vector rotate */
+	{as: AVR, a1: c_VREG, a2: c_VREG, a6: c_VREG, type_: 82, size: 4}, /* vector rotate, vx-form */
+
+	/* Vector shift */
+	{as: AVS, a1: c_VREG, a2: c_VREG, a6: c_VREG, type_: 82, size: 4},                 /* vector shift, vx-form */
+	{as: AVSA, a1: c_VREG, a2: c_VREG, a6: c_VREG, type_: 82, size: 4},                /* vector shift algebraic, vx-form */
+	{as: AVSOI, a1: c_U16CON, a2: c_VREG, a3: c_VREG, a6: c_VREG, type_: 83, size: 4}, /* vector shift by octet immediate, va-form */
+
+	/* Vector count */
+	{as: AVCLZ, a1: c_VREG, a6: c_VREG, type_: 85, size: 4},    /* vector count leading zeros, vx-form */
+	{as: AVPOPCNT, a1: c_VREG, a6: c_VREG, type_: 85, size: 4}, /* vector population count, vx-form */
+
+	/* Vector compare */
+	{as: AVCMPEQ, a1: c_VREG, a2: c_VREG, a6: c_VREG, type_: 82, size: 4},   /* vector compare equal, vc-form */
+	{as: AVCMPGT, a1: c_VREG, a2: c_VREG, a6: c_VREG, type_: 82, size: 4},   /* vector compare greater than, vc-form */
+	{as: AVCMPNEZB, a1: c_VREG, a2: c_VREG, a6: c_VREG, type_: 82, size: 4}, /* vector compare not equal, vx-form */
+
+	/* Vector merge */
+	{as: AVMRGOW, a1: c_VREG, a2: c_VREG, a6: c_VREG, type_: 82, size: 4}, /* vector merge odd word, vx-form */
+
+	/* Vector permute */
+	{as: AVPERM, a1: c_VREG, a2: c_VREG, a3: c_VREG, a6: c_VREG, type_: 83, size: 4}, /* vector permute, va-form */
+
+	/* Vector bit permute */
+	{as: AVBPERMQ, a1: c_VREG, a2: c_VREG, a6: c_VREG, type_: 82, size: 4}, /* vector bit permute, vx-form */
+
+	/* Vector select */
+	{as: AVSEL, a1: c_VREG, a2: c_VREG, a3: c_VREG, a6: c_VREG, type_: 83, size: 4}, /* vector select, va-form */
+
+	/* Vector splat */
+	{as: AVSPLTB, a1: c_S16CON, a2: c_VREG, a6: c_VREG, type_: 82, size: 4},
+	{as: AVSPLTISB, a1: c_S16CON, a6: c_VREG, type_: 82, size: 4},
+
+	/* Vector AES */
+	{as: AVCIPH, a1: c_VREG, a2: c_VREG, a6: c_VREG, type_: 82, size: 4},  /* vector AES cipher, vx-form */
+	{as: AVNCIPH, a1: c_VREG, a2: c_VREG, a6: c_VREG, type_: 82, size: 4}, /* vector AES inverse cipher, vx-form */
+	{as: AVSBOX, a1: c_VREG, a6: c_VREG, type_: 82, size: 4},              /* vector AES subbytes, vx-form */
+
+	/* Vector SHA */
+	{as: AVSHASIGMA, a1: c_U16CON, a2: c_VREG, a3: c_U16CON, a6: c_VREG, type_: 82, size: 4}, /* vector SHA sigma, vx-form */
+
+	/* VSX vector load */
+	{as: ALXVD2X, a1: c_XOREG, a6: c_VSREG, type_: 87, size: 4},        /* vsx vector load, xx1-form */
+	{as: ALXV, a1: c_SOREG, a6: c_VSREG, type_: 96, size: 4},           /* vsx vector load, dq-form */
+	{as: ALXVL, a1: c_REG, a2: c_REG, a6: c_VSREG, type_: 98, size: 4}, /* vsx vector load length */
+
+	/* VSX vector store */
+	{as: ASTXVD2X, a1: c_VSREG, a6: c_XOREG, type_: 86, size: 4},        /* vsx vector store, xx1-form */
+	{as: ASTXV, a1: c_VSREG, a6: c_SOREG, type_: 97, size: 4},           /* vsx vector store, dq-form */
+	{as: ASTXVL, a1: c_VSREG, a2: c_REG, a6: c_REG, type_: 99, size: 4}, /* vsx vector store with length x-form */
+
+	/* VSX scalar load */
+	{as: ALXSDX, a1: c_XOREG, a6: c_VSREG, type_: 87, size: 4}, /* vsx scalar load, xx1-form */
+
+	/* VSX scalar store */
+	{as: ASTXSDX, a1: c_VSREG, a6: c_XOREG, type_: 86, size: 4}, /* vsx scalar store, xx1-form */
+
+	/* VSX scalar as integer load */
+	{as: ALXSIWAX, a1: c_XOREG, a6: c_VSREG, type_: 87, size: 4}, /* vsx scalar as integer load, xx1-form */
+
+	/* VSX scalar store as integer */
+	{as: ASTXSIWX, a1: c_VSREG, a6: c_XOREG, type_: 86, size: 4}, /* vsx scalar as integer store, xx1-form */
+
+	/* VSX move from VSR */
+	{as: AMFVSRD, a1: c_VSREG, a6: c_REG, type_: 88, size: 4},
+	{as: AMFVSRD, a1: c_FREG, a6: c_REG, type_: 88, size: 4},
+
+	/* VSX move to VSR */
+	{as: AMTVSRD, a1: c_REG, a6: c_VSREG, type_: 104, size: 4},
+	{as: AMTVSRD, a1: c_REG, a6: c_FREG, type_: 104, size: 4},
+	{as: AMTVSRDD, a1: c_REG, a2: c_REG, a6: c_VSREG, type_: 104, size: 4},
+
+	/* VSX xx3-form */
+	{as: AXXLAND, a1: c_FREG, a2: c_FREG, a6: c_FREG, type_: 90, size: 4},    /* vsx xx3-form (FPR usage) */
+	{as: AXXLAND, a1: c_VSREG, a2: c_VSREG, a6: c_VSREG, type_: 90, size: 4}, /* vsx xx3-form */
+
+	/* VSX select */
+	{as: AXXSEL, a1: c_VSREG, a2: c_VSREG, a3: c_VSREG, a6: c_VSREG, type_: 91, size: 4}, /* vsx select, xx4-form */
+
+	/* VSX merge */
+	{as: AXXMRGHW, a1: c_VSREG, a2: c_VSREG, a6: c_VSREG, type_: 90, size: 4}, /* vsx merge, xx3-form */
+
+	/* VSX splat */
+	{as: AXXSPLTW, a1: c_VSREG, a3: c_U15CON, a6: c_VSREG, type_: 89, size: 4}, /* vsx splat, xx2-form */
+	{as: AXXSPLTIB, a1: c_U15CON, a6: c_VSREG, type_: 100, size: 4},            /* vsx splat, xx2-form */
+
+	/* VSX permute */
+	{as: AXXPERM, a1: c_VSREG, a2: c_VSREG, a6: c_VSREG, type_: 90, size: 4}, /* vsx permute, xx3-form */
+
+	/* VSX shift */
+	{as: AXXSLDWI, a1: c_VSREG, a2: c_VSREG, a3: c_U15CON, a6: c_VSREG, type_: 90, size: 4}, /* vsx shift immediate, xx3-form */
+
+	/* VSX reverse bytes */
+	{as: AXXBRQ, a1: c_VSREG, a6: c_VSREG, type_: 101, size: 4}, /* vsx reverse bytes */
+
+	/* VSX scalar FP-FP conversion */
+	{as: AXSCVDPSP, a1: c_VSREG, a6: c_VSREG, type_: 89, size: 4}, /* vsx scalar fp-fp conversion, xx2-form */
+
+	/* VSX vector FP-FP conversion */
+	{as: AXVCVDPSP, a1: c_VSREG, a6: c_VSREG, type_: 89, size: 4}, /* vsx vector fp-fp conversion, xx2-form */
+
+	/* VSX scalar FP-integer conversion */
+	{as: AXSCVDPSXDS, a1: c_VSREG, a6: c_VSREG, type_: 89, size: 4}, /* vsx scalar fp-integer conversion, xx2-form */
+
+	/* VSX scalar integer-FP conversion */
+	{as: AXSCVSXDDP, a1: c_VSREG, a6: c_VSREG, type_: 89, size: 4}, /* vsx scalar integer-fp conversion, xx2-form */
+
+	/* VSX vector FP-integer conversion */
+	{as: AXVCVDPSXDS, a1: c_VSREG, a6: c_VSREG, type_: 89, size: 4}, /* vsx vector fp-integer conversion, xx2-form */
+
+	/* VSX vector integer-FP conversion */
+	{as: AXVCVSXDDP, a1: c_VSREG, a6: c_VSREG, type_: 89, size: 4}, /* vsx vector integer-fp conversion, xx2-form */
+
+	{as: ACMP, a1: c_REG, a6: c_REG, type_: 70, size: 4},
+	{as: ACMP, a1: c_REG, a2: c_CREG, a6: c_REG, type_: 70, size: 4},
+	{as: ACMP, a1: c_REG, a6: c_S16CON, type_: 70, size: 4},
+	{as: ACMP, a1: c_REG, a2: c_CREG, a6: c_S16CON, type_: 70, size: 4},
+	{as: ACMPU, a1: c_REG, a6: c_REG, type_: 70, size: 4},
+	{as: ACMPU, a1: c_REG, a2: c_CREG, a6: c_REG, type_: 70, size: 4},
+	{as: ACMPU, a1: c_REG, a6: c_U16CON, type_: 70, size: 4},
+	{as: ACMPU, a1: c_REG, a2: c_CREG, a6: c_U16CON, type_: 70, size: 4},
+	{as: AFCMPO, a1: c_FREG, a6: c_FREG, type_: 70, size: 4},
+	{as: AFCMPO, a1: c_FREG, a2: c_CREG, a6: c_FREG, type_: 70, size: 4},
+	{as: ADCMPOQ, a1: c_FREGP, a6: c_FREGP, type_: 70, size: 4},
+	{as: ADCMPOQ, a1: c_FREGP, a2: c_CREG, a6: c_FREGP, type_: 70, size: 4},
+	{as: ATW, a1: c_32CON, a2: c_REG, a6: c_REG, type_: 60, size: 4},
+	{as: ATW, a1: c_32CON, a2: c_REG, a6: c_S16CON, type_: 61, size: 4},
+	{as: ADCBF, a1: c_SOREG, type_: 43, size: 4},
+	{as: ADCBF, a1: c_XOREG, type_: 43, size: 4},
+	{as: ADCBF, a1: c_XOREG, a2: c_REG, a6: c_U15CON, type_: 43, size: 4},
+	{as: ADCBF, a1: c_SOREG, a6: c_U15CON, type_: 43, size: 4},
+	{as: ADCBF, a1: c_XOREG, a6: c_U15CON, type_: 43, size: 4},
+	{as: ASTDCCC, a1: c_REG, a2: c_REG, a6: c_XOREG, type_: 44, size: 4},
+	{as: ASTDCCC, a1: c_REG, a6: c_XOREG, type_: 44, size: 4},
+	{as: ALDAR, a1: c_XOREG, a6: c_REG, type_: 45, size: 4},
+	{as: ALDAR, a1: c_XOREG, a3: c_U16CON, a6: c_REG, type_: 45, size: 4},
+	{as: AEIEIO, type_: 46, size: 4},
+	{as: ATLBIE, a1: c_REG, type_: 49, size: 4},
+	{as: ATLBIE, a1: c_U15CON, a6: c_REG, type_: 49, size: 4},
+	{as: ASLBMFEE, a1: c_REG, a6: c_REG, type_: 55, size: 4},
+	{as: ASLBMTE, a1: c_REG, a6: c_REG, type_: 55, size: 4},
+	{as: ASTSW, a1: c_REG, a6: c_XOREG, type_: 44, size: 4},
+	{as: ASTSW, a1: c_REG, a3: c_32CON, a6: c_ZOREG, type_: 41, size: 4},
+	{as: ALSW, a1: c_XOREG, a6: c_REG, type_: 45, size: 4},
+	{as: ALSW, a1: c_ZOREG, a3: c_32CON, a6: c_REG, type_: 42, size: 4},
+
+	{as: obj.aundef, type_: 78, size: 4},
+	{as: obj.apcdata, a1: c_32CON, a6: c_32CON, type_: 0, size: 0},
+	{as: obj.afuncdata, a1: c_U15CON, a6: c_ADDR, type_: 0, size: 0},
+	{as: obj.anop, type_: 0, size: 0},
+	{as: obj.anop, a1: c_32CON, type_: 0, size: 0}, // NOP operand variations added for #40689
+	{as: obj.anop, a1: c_REG, type_: 0, size: 0},   // to preserve previous behavior
+	{as: obj.anop, a1: c_FREG, type_: 0, size: 0},
+	{as: obj.aduffzero, a6: c_BRA, type_: 11, size: 4}, // same as ABR/ABL
+	{as: obj.aduffcopy, a6: c_BRA, type_: 11, size: 4}, // same as ABR/ABL
+	{as: obj.apcalign, a1: c_32CON, type_: 0, size: 0}, // align code
+])
+
+// These are opcodes above which may generate different sequences depending on whether prefix opcode support
+// is available
+pub struct PrefixableOptab {
+	pub optab Optab
+	minGOPPC64 int  // Minimum GOPPC64 required to support this.
+	pfxsize    i8 // Instruction sequence size when prefixed opcodes are used
+}
+
+// The prefixable optab entry contains the pseudo-opcodes which generate relocations, or may generate
+// a more efficient sequence of instructions if a prefixed version exists (ex. paddi instead of oris/ori/add).
+//
+// This table is meant to transform all sequences which might be TOC-relative into an equivalent PC-relative
+// sequence. It also encompasses several transformations which do not involve relocations, those could be
+// separated and applied to AIX and other non-ELF targets. Likewise, the prefixed forms do not have encoding
+// restrictions on the offset, so they are also used for static binary to allow better code generation. e.x
+//
+//	MOVD something-byte-aligned(Rx), Ry
+//	MOVD 3(Rx), Ry
+//
+// is allowed when the prefixed forms are used.
+//
+// This requires an ISA 3.1 compatible cpu (e.g Power10), and when linking externally an ELFv2 1.5 compliant.
+var prefixableOptab = []PrefixableOptab([
+	{optab: Optab(as: AMOVD, a1: c_S34CON, a6: c_REG, type_: 19, size: 8), minGOPPC64: 10, pfxsize: 8},
+	{optab: Optab(as: AMOVD, a1: c_ADDR, a6: c_REG, type_: 75, size: 8), minGOPPC64: 10, pfxsize: 8},
+	{optab: Optab(as: AMOVD, a1: c_TLS_LE, a6: c_REG, type_: 79, size: 8), minGOPPC64: 10, pfxsize: 8},
+	{optab: Optab(as: AMOVD, a1: c_TLS_IE, a6: c_REG, type_: 80, size: 12), minGOPPC64: 10, pfxsize: 12},
+	{optab: Optab(as: AMOVD, a1: c_LACON, a6: c_REG, type_: 26, size: 8), minGOPPC64: 10, pfxsize: 8},
+	{optab: Optab(as: AMOVD, a1: c_LOREG, a6: c_REG, type_: 36, size: 8), minGOPPC64: 10, pfxsize: 8},
+	{optab: Optab(as: AMOVD, a1: c_REG, a6: c_LOREG, type_: 35, size: 8), minGOPPC64: 10, pfxsize: 8},
+	{optab: Optab(as: AMOVD, a1: c_REG, a6: c_ADDR, type_: 74, size: 8), minGOPPC64: 10, pfxsize: 8},
+
+	{optab: Optab(as: AMOVW, a1: c_32CON, a6: c_REG, type_: 19, size: 8), minGOPPC64: 10, pfxsize: 8},
+	{optab: Optab(as: AMOVW, a1: c_LACON, a6: c_REG, type_: 26, size: 8), minGOPPC64: 10, pfxsize: 8},
+	{optab: Optab(as: AMOVW, a1: c_LOREG, a6: c_REG, type_: 36, size: 8), minGOPPC64: 10, pfxsize: 8},
+	{optab: Optab(as: AMOVW, a1: c_ADDR, a6: c_REG, type_: 75, size: 8), minGOPPC64: 10, pfxsize: 8},
+	{optab: Optab(as: AMOVW, a1: c_REG, a6: c_LOREG, type_: 35, size: 8), minGOPPC64: 10, pfxsize: 8},
+	{optab: Optab(as: AMOVW, a1: c_REG, a6: c_ADDR, type_: 74, size: 8), minGOPPC64: 10, pfxsize: 8},
+
+	{optab: Optab(as: AMOVB, a1: c_REG, a6: c_LOREG, type_: 35, size: 8), minGOPPC64: 10, pfxsize: 8},
+	{optab: Optab(as: AMOVB, a1: c_LOREG, a6: c_REG, type_: 36, size: 12), minGOPPC64: 10, pfxsize: 12},
+	{optab: Optab(as: AMOVB, a1: c_ADDR, a6: c_REG, type_: 75, size: 12), minGOPPC64: 10, pfxsize: 12},
+	{optab: Optab(as: AMOVB, a1: c_REG, a6: c_ADDR, type_: 74, size: 8), minGOPPC64: 10, pfxsize: 8},
+
+	{optab: Optab(as: AMOVBZ, a1: c_LOREG, a6: c_REG, type_: 36, size: 8), minGOPPC64: 10, pfxsize: 8},
+	{optab: Optab(as: AMOVBZ, a1: c_ADDR, a6: c_REG, type_: 75, size: 8), minGOPPC64: 10, pfxsize: 8},
+	{optab: Optab(as: AMOVBZ, a1: c_REG, a6: c_LOREG, type_: 35, size: 8), minGOPPC64: 10, pfxsize: 8},
+	{optab: Optab(as: AMOVBZ, a1: c_REG, a6: c_ADDR, type_: 74, size: 8), minGOPPC64: 10, pfxsize: 8},
+
+	{optab: Optab(as: AFMOVD, a1: c_LOREG, a6: c_FREG, type_: 36, size: 8), minGOPPC64: 10, pfxsize: 8},
+	{optab: Optab(as: AFMOVD, a1: c_ADDR, a6: c_FREG, type_: 75, size: 8), minGOPPC64: 10, pfxsize: 8},
+	{optab: Optab(as: AFMOVD, a1: c_FREG, a6: c_LOREG, type_: 35, size: 8), minGOPPC64: 10, pfxsize: 8},
+	{optab: Optab(as: AFMOVD, a1: c_FREG, a6: c_ADDR, type_: 74, size: 8), minGOPPC64: 10, pfxsize: 8},
+
+	{optab: Optab(as: AADD, a1: c_32CON, a2: c_REG, a6: c_REG, type_: 22, size: 12), minGOPPC64: 10, pfxsize: 8},
+	{optab: Optab(as: AADD, a1: c_32CON, a6: c_REG, type_: 22, size: 12), minGOPPC64: 10, pfxsize: 8},
+	{optab: Optab(as: AADD, a1: c_S34CON, a2: c_REG, a6: c_REG, type_: 22, size: 20), minGOPPC64: 10, pfxsize: 8},
+	{optab: Optab(as: AADD, a1: c_S34CON, a6: c_REG, type_: 22, size: 20), minGOPPC64: 10, pfxsize: 8},
+])
+
+var oprange [ALAST & obj.aMask][]Optab
+
+var xcmp [c_NCLASS][c_NCLASS]bool
+
+var pfxEnabled = false // ISA 3.1 prefixed instructions are supported.
+var buildOpCfg = ""    // Save the os/cpu/arch tuple used to configure the assembler in buildop
+
+// padding bytes to add to align code as requested.
+fn addpad(pc, a i64, ctxt *obj.Link, cursym *obj.LSym) int {
+	switch a {
+	case 8, 16, 32, 64:
+		// By default function alignment is 16. If an alignment > 16 is
+		// requested then the function alignment must also be promoted.
+		// The function alignment is not promoted on AIX at this time.
+		// TODO: Investigate AIX function alignment.
+		if ctxt.headtype != objabi.haix && cursym.align < i16(a) {
+			cursym.align = i16(a)
+		}
+		if pc&(a-1) != 0 {
+			return int(a - (pc & (a - 1)))
+		}
+	default:
+		ctxt.diag("Unexpected alignment: %d for PCALIGN directive\n", a)
+	}
+	return 0
+}
+
+fn span9(ctxt *obj.Link, cursym *obj.LSym, newprog obj.ProgAlloc) {
+	p := cursym.Func().text
+	if p == nil || p.link == nil { // handle external functions and ELF section symbols
+		return
+	}
+
+	if oprange[AANDN&obj.aMask] == nil {
+		ctxt.diag("ppc64 ops not initialized, call ppc64.buildop first")
+	}
+
+	c := Ctxt9(ctxt: ctxt, newprog: newprog, cursym: cursym, autosize: i32(p.to.offset))
+
+	pc := i64(0)
+	p.pc = pc
+
+	var m int
+	var o *Optab
+	for p = p.link; p != nil; p = p.link {
+		p.pc = pc
+		o = c.oplook(p)
+		m = int(o.size)
+		if m == 0 {
+			if p.as == obj.apcalign {
+				a := c.vregoff(&p.from)
+				m = addpad(pc, a, ctxt, cursym)
+			} else {
+				if p.as != obj.anop && p.as != obj.afuncdata && p.as != obj.apcdata {
+					ctxt.diag("zero-width instruction\n%v", p)
+				}
+				continue
+			}
+		}
+		pc += i64(m)
+	}
+
+	c.cursym.size = pc
+
+	/*
+	 * if any procedure is large enough to
+	 * generate a large SBRA branch, then
+	 * generate extra passes putting branches
+	 * around jmps to fix. this is rare.
+	 */
+	bflag := 1
+
+	var otxt i64
+	var q *obj.Prog
+	var out [5]u32
+	var falign i32 // Track increased alignment requirements for prefix.
+	for bflag != 0 {
+		bflag = 0
+		pc = 0
+		falign = 0 // Note, linker bumps function symbols to funcAlign.
+		for p = c.cursym.Func().text.link; p != nil; p = p.link {
+			p.pc = pc
+			o = c.oplook(p)
+
+			// very large conditional branches
+			if (o.type_ == 16 || o.type_ == 17) && p.to.target() != nil {
+				otxt = p.to.target().pc - pc
+				if otxt < -(1<<15)+10 || otxt >= (1<<15)-10 {
+					// Assemble the instruction with a target not too far to figure out BI and BO fields.
+					// If only the CTR or BI (the CR bit) are tested, the conditional branch can be inverted,
+					// and only one extra branch is needed to reach the target.
+					tgt := p.to.target()
+					p.to.setTarget(p.link)
+					o.asmout(&c, p, o, &out)
+					p.to.setTarget(tgt)
+
+					bo := i64(out[0]>>21) & 31
+					bi := i16((out[0] >> 16) & 31)
+					invertible := false
+
+					if bo&0x14 == 0x14 {
+						// A conditional branch that is unconditionally taken. This cannot be inverted.
+					} else if bo&0x10 == 0x10 {
+						// A branch based on the value of CTR. Invert the CTR comparison against zero bit.
+						bo ^= 0x2
+						invertible = true
+					} else if bo&0x04 == 0x04 {
+						// A branch based on CR bit. Invert the BI comparison bit.
+						bo ^= 0x8
+						invertible = true
+					}
+
+					if invertible {
+						// Rewrite
+						//     BC bo,...,far_away_target
+						//     NEXT_INSN
+						// to:
+						//     BC invert(bo),next_insn
+						//     JMP far_away_target
+						//   next_insn:
+						//     NEXT_INSN
+						p.as = ABC
+						p.from = obj.Addr(Type: obj.type_CONST, name: obj.name_NONE, offset: bo)
+						q = c.newprog()
+						q.as = ABR
+						q.to.Type = obj.type_BRANCH
+						q.to.setTarget(p.to.target())
+						q.link = p.link
+						p.to.setTarget(p.link)
+						p.link = q
+						p.reg = REG_CRBIT0 + bi
+					} else {
+						// Rewrite
+						//     BC ...,far_away_target
+						//     NEXT_INSN
+						// to
+						//     BC ...,tmp
+						//     JMP next_insn
+						//   tmp:
+						//     JMP far_away_target
+						//   next_insn:
+						//     NEXT_INSN
+						q = c.newprog()
+						q.link = p.link
+						p.link = q
+						q.as = ABR
+						q.to.Type = obj.type_BRANCH
+						q.to.setTarget(p.to.target())
+						p.to.setTarget(q)
+						q = c.newprog()
+						q.link = p.link
+						p.link = q
+						q.as = ABR
+						q.to.Type = obj.type_BRANCH
+						q.to.setTarget(q.link.link)
+					}
+					bflag = 1
+				}
+			}
+
+			m = int(o.size)
+			if m == 0 {
+				if p.as == obj.apcalign {
+					a := c.vregoff(&p.from)
+					m = addpad(pc, a, ctxt, cursym)
+				} else {
+					if p.as != obj.anop && p.as != obj.afuncdata && p.as != obj.apcdata {
+						ctxt.diag("zero-width instruction\n%v", p)
+					}
+					continue
+				}
+			}
+
+			// Prefixed instructions cannot be placed across a 64B boundary.
+			// Mark and adjust the PC of those which do. A nop will be
+			// inserted during final assembly.
+			if o.ispfx {
+				mark := p.mark &^ PFX_X64B
+				if pc&63 == 60 {
+					p.pc += 4
+					m += 4
+					mark |= PFX_X64B
+				}
+
+				// Marks may be adjusted if a too-far conditional branch is
+				// fixed up above. Likewise, inserting a NOP may cause a
+				// branch target to become too far away.  We need to run
+				// another iteration and verify no additional changes
+				// are needed.
+				if mark != p.mark {
+					bflag = 1
+					p.mark = mark
+				}
+
+				// Check for 16 or 32B crossing of this prefixed insn.
+				// These do no require padding, but do require increasing
+				// the function alignment to prevent them from potentially
+				// crossing a 64B boundary when the linker assigns the final
+				// PC.
+				switch p.pc & 31 {
+				case 28: // 32B crossing
+					falign = 64
+				case 12: // 16B crossing
+					if falign < 64 {
+						falign = 32
+					}
+				}
+			}
+
+			pc += i64(m)
+		}
+
+		c.cursym.size = pc
+	}
+
+	c.cursym.size = pc
+	c.cursym.align = i16(falign)
+	c.cursym.grow(c.cursym.size)
+
+	// lay out the code, emitting code and data relocations.
+
+	bp := c.cursym.p
+	var i i32
+	for p := c.cursym.Func().text.link; p != nil; p = p.link {
+		c.pc = p.pc
+		o = c.oplook(p)
+		if int(o.size) > 4*len(out) {
+			log.fatalf("out array in span9 is too small, need at least %d for %v", o.size/4, p)
+		}
+		// asmout is not set up to add large amounts of padding
+		if o.type_ == 0 && p.as == obj.apcalign {
+			aln := c.vregoff(&p.from)
+			v := addpad(p.pc, aln, c.ctxt, c.cursym)
+			if v > 0 {
+				// Same padding instruction for all
+				for i = 0; i < i32(v/4); i++ {
+					c.ctxt.arch.arch.byteOrder.putUint32(bp, NOP)
+					bp = bp[4:]
+				}
+			}
+		} else {
+			if p.mark&PFX_X64B != 0 {
+				c.ctxt.arch.arch.byteOrder.putUint32(bp, NOP)
+				bp = bp[4:]
+			}
+			o.asmout(&c, p, o, &out)
+			for i = 0; i < i32(o.size/4); i++ {
+				c.ctxt.arch.arch.byteOrder.putUint32(bp, out[i])
+				bp = bp[4:]
+			}
+		}
+	}
+}
+
+fn isint32(v i64) bool {
+	return i64(i32(v)) == v
+}
+
+fn isuint32(v u64) bool {
+	return u64(u32(v)) == v
+}
+
+fn prasm(p *obj.Prog) {
+	fmt.printf("%v\n", p)
+}
+
+// Compare two operand types (ex C_REG, or C_U15CON)
+// and return true if b is compatible with a.
+//
+// Argument comparison isn't reflexitive, so care must be taken.
+// a is the argument type as found in optab, b is the argument as
+// fitted by aclass.
+fn cmp(a int, b int) bool {
+	if a == b {
+		return true
+	}
+	switch a {
+
+	case c_SPR:
+		if b == c_LR || b == c_CTR {
+			return true
+		}
+
+	case c_U1CON:
+		return cmp(c_ZCON, b)
+	case c_U2CON:
+		return cmp(c_U1CON, b)
+	case c_U3CON:
+		return cmp(c_U2CON, b)
+	case c_U4CON:
+		return cmp(c_U3CON, b)
+	case c_U5CON:
+		return cmp(c_U4CON, b)
+	case c_U8CON:
+		return cmp(c_U5CON, b)
+	case c_U15CON:
+		return cmp(c_U8CON, b)
+	case c_S16CON:
+		return cmp(c_U15CON, b)
+	case c_U16CON:
+		return cmp(c_U15CON, b)
+	case c_16CON:
+		return cmp(c_S16CON, b) || cmp(c_U16CON, b)
+	case c_U31CON:
+		return cmp(c_U16CON, b)
+	case c_U32CON:
+		return cmp(c_U31CON, b)
+	case c_S32CON:
+		return cmp(c_U31CON, b) || cmp(c_S16CON, b)
+	case c_32CON:
+		return cmp(c_S32CON, b) || cmp(c_U32CON, b)
+	case c_S34CON:
+		return cmp(c_32CON, b)
+	case c_64CON:
+		return cmp(c_S34CON, b)
+
+	case c_LACON:
+		return cmp(c_SACON, b)
+
+	case c_SOREG:
+		return cmp(c_ZOREG, b)
+
+	case c_LOREG:
+		return cmp(c_SOREG, b)
+
+	case c_XOREG:
+		return cmp(c_REG, b) || cmp(c_ZOREG, b)
+
+	// An even/odd register input always matches the regular register types.
+	case c_REG:
+		return cmp(c_REGP, b) || (b == c_ZCON && r0iszero != 0)
+	case c_FREG:
+		return cmp(c_FREGP, b)
+	case c_VSREG:
+		/* Allow any VR argument as a VSR operand. */
+		return cmp(c_VSREGP, b) || cmp(c_VREG, b)
+
+	case c_ANY:
+		return true
+	}
+
+	return false
+}
+
+// Used when sorting the optab. Sorting is
+// done in a way so that the best choice of
+// opcode/operand combination is considered first.
+fn optabLess(i, j int) bool {
+	p1 := &optab[i]
+	p2 := &optab[j]
+	n := int(p1.as) - int(p2.as)
+	// same opcode
+	if n != 0 {
+		return n < 0
+	}
+	// Consider those that generate fewer
+	// instructions first.
+	n = int(p1.size) - int(p2.size)
+	if n != 0 {
+		return n < 0
+	}
+	// operand order should match
+	// better choices first
+	n = int(p1.a1) - int(p2.a1)
+	if n != 0 {
+		return n < 0
+	}
+	n = int(p1.a2) - int(p2.a2)
+	if n != 0 {
+		return n < 0
+	}
+	n = int(p1.a3) - int(p2.a3)
+	if n != 0 {
+		return n < 0
+	}
+	n = int(p1.a4) - int(p2.a4)
+	if n != 0 {
+		return n < 0
+	}
+	n = int(p1.a5) - int(p2.a5)
+	if n != 0 {
+		return n < 0
+	}
+	n = int(p1.a6) - int(p2.a6)
+	if n != 0 {
+		return n < 0
+	}
+	return false
+}
+
+// Add an entry to the opcode table for
+// a new opcode b0 with the same operand combinations
+// as opcode a.
+fn opset(a, b0 obj.As) {
+	oprange[a&obj.aMask] = oprange[b0]
+}
+
+// Determine if the build configuration requires a TOC pointer.
+// It is assumed this always called after buildop.
+pub fn needTOCpointer(ctxt *obj.Link) bool {
+	return !pfxEnabled && ctxt.flag_shared
+}
+
+// Build the opcode table
+fn buildop(ctxt *obj.Link) {
+	// Limit PC-relative prefix instruction usage to supported and tested targets.
+	pfxEnabled = buildcfg.goppc64 >= 10 && buildcfg.goos == "linux"
+	cfg := fmt.sprintf("power%d/%s/%s", buildcfg.goppc64, buildcfg.goarch, buildcfg.goos)
+	if cfg == buildOpCfg {
+		// Already initialized to correct OS/cpu; stop now.
+		// This happens in the cmd/asm tests,
+		// each of which re-initializes the arch.
+		return
+	}
+	buildOpCfg = cfg
+
+	// Configure the optab entries which may generate prefix opcodes.
+	prefixOptab := make([]Optab, 0, len(prefixableOptab))
+	for _, entry := range prefixableOptab {
+		entry := entry
+		if pfxEnabled && buildcfg.goppc64 >= entry.minGOPPC64 {
+			// Enable prefix opcode generation and resize.
+			entry.optab.ispfx = true
+			entry.optab.size = entry.pfxsize
+		}
+		prefixOptab = append(prefixOptab, entry.optab)
+
+	}
+
+	for i := 0; i < c_NCLASS; i++ {
+		for n := 0; n < c_NCLASS; n++ {
+			if cmp(n, i) {
+				xcmp[i][n] = true
+			}
+		}
+	}
+
+	// Append the generated entries, sort, and fill out oprange.
+	optab = make([]Optab, 0, len(optabBase)+len(optabGen)+len(prefixOptab))
+	optab = append(optab, optabBase...)
+	optab = append(optab, optabGen...)
+	optab = append(optab, prefixOptab...)
+	sort.slice(optab, optabLess)
+
+	for i := range optab {
+		// Use the legacy assembler function if none provided.
+		if optab[i].asmout == nil {
+			optab[i].asmout = asmout
+		}
+	}
+
+	for i := 0; i < len(optab); {
+		r := optab[i].as
+		r0 := r & obj.aMask
+		start := i
+		for i < len(optab) && optab[i].as == r {
+			i++
+		}
+		oprange[r0] = optab[start:i]
+
+		switch r {
+		default:
+			if !opsetGen(r) {
+				ctxt.diag("unknown op in build: %v", r)
+				log.fatalf("instruction missing from switch in asm9.go:buildop: %v", r)
+			}
+
+		case ADCBF: /* unary indexed: op (b+a); op (b) */
+			opset(ADCBI, r0)
+
+			opset(ADCBST, r0)
+			opset(ADCBT, r0)
+			opset(ADCBTST, r0)
+			opset(ADCBZ, r0)
+			opset(AICBI, r0)
+
+		case ASTDCCC: /* indexed store: op s,(b+a); op s,(b) */
+			opset(ASTWCCC, r0)
+			opset(ASTHCCC, r0)
+			opset(ASTBCCC, r0)
+
+		case AREM: /* macro */
+			opset(AREM, r0)
+
+		case AREMU:
+			opset(AREMU, r0)
+
+		case AREMD:
+			opset(AREMDU, r0)
+
+		case AMULLW:
+			opset(AMULLD, r0)
+
+		case ADIVW: /* op Rb[,Ra],Rd */
+			opset(AMULHW, r0)
+
+			opset(AMULHWCC, r0)
+			opset(AMULHWU, r0)
+			opset(AMULHWUCC, r0)
+			opset(AMULLWCC, r0)
+			opset(AMULLWVCC, r0)
+			opset(AMULLWV, r0)
+			opset(ADIVWCC, r0)
+			opset(ADIVWV, r0)
+			opset(ADIVWVCC, r0)
+			opset(ADIVWU, r0)
+			opset(ADIVWUCC, r0)
+			opset(ADIVWUV, r0)
+			opset(ADIVWUVCC, r0)
+			opset(AMODUD, r0)
+			opset(AMODUW, r0)
+			opset(AMODSD, r0)
+			opset(AMODSW, r0)
+			opset(AADDCC, r0)
+			opset(AADDCV, r0)
+			opset(AADDCVCC, r0)
+			opset(AADDV, r0)
+			opset(AADDVCC, r0)
+			opset(AADDE, r0)
+			opset(AADDECC, r0)
+			opset(AADDEV, r0)
+			opset(AADDEVCC, r0)
+			opset(AMULHD, r0)
+			opset(AMULHDCC, r0)
+			opset(AMULHDU, r0)
+			opset(AMULHDUCC, r0)
+			opset(AMULLDCC, r0)
+			opset(AMULLDVCC, r0)
+			opset(AMULLDV, r0)
+			opset(ADIVD, r0)
+			opset(ADIVDCC, r0)
+			opset(ADIVDE, r0)
+			opset(ADIVDEU, r0)
+			opset(ADIVDECC, r0)
+			opset(ADIVDEUCC, r0)
+			opset(ADIVDVCC, r0)
+			opset(ADIVDV, r0)
+			opset(ADIVDU, r0)
+			opset(ADIVDUV, r0)
+			opset(ADIVDUVCC, r0)
+			opset(ADIVDUCC, r0)
+
+		case ACRAND:
+			opset(ACRANDN, r0)
+			opset(ACREQV, r0)
+			opset(ACRNAND, r0)
+			opset(ACRNOR, r0)
+			opset(ACROR, r0)
+			opset(ACRORN, r0)
+			opset(ACRXOR, r0)
+
+		case APOPCNTD: /* popcntd, popcntw, popcntb, cnttzw, cnttzd */
+			opset(APOPCNTW, r0)
+			opset(APOPCNTB, r0)
+			opset(ACNTTZW, r0)
+			opset(ACNTTZWCC, r0)
+			opset(ACNTTZD, r0)
+			opset(ACNTTZDCC, r0)
+
+		case ACOPY: /* copy, paste. */
+			opset(APASTECC, r0)
+
+		case AMADDHD: /* maddhd, maddhdu, maddld */
+			opset(AMADDHDU, r0)
+			opset(AMADDLD, r0)
+
+		case AMOVBZ: /* lbz, stz, rlwm(r/r), lhz, lha, stz, and x variants */
+			opset(AMOVH, r0)
+			opset(AMOVHZ, r0)
+
+		case AMOVBZU: /* lbz[x]u, stb[x]u, lhz[x]u, lha[x]u, sth[u]x, ld[x]u, std[u]x */
+			opset(AMOVHU, r0)
+
+			opset(AMOVHZU, r0)
+			opset(AMOVWU, r0)
+			opset(AMOVWZU, r0)
+			opset(AMOVDU, r0)
+			opset(AMOVMW, r0)
+
+		case ALVEBX: /* lvebx, lvehx, lvewx, lvx, lvxl, lvsl, lvsr */
+			opset(ALVEHX, r0)
+			opset(ALVEWX, r0)
+			opset(ALVX, r0)
+			opset(ALVXL, r0)
+			opset(ALVSL, r0)
+			opset(ALVSR, r0)
+
+		case ASTVEBX: /* stvebx, stvehx, stvewx, stvx, stvxl */
+			opset(ASTVEHX, r0)
+			opset(ASTVEWX, r0)
+			opset(ASTVX, r0)
+			opset(ASTVXL, r0)
+
+		case AVAND: /* vand, vandc, vnand */
+			opset(AVAND, r0)
+			opset(AVANDC, r0)
+			opset(AVNAND, r0)
+
+		case AVMRGOW: /* vmrgew, vmrgow */
+			opset(AVMRGEW, r0)
+
+		case AVOR: /* vor, vorc, vxor, vnor, veqv */
+			opset(AVOR, r0)
+			opset(AVORC, r0)
+			opset(AVXOR, r0)
+			opset(AVNOR, r0)
+			opset(AVEQV, r0)
+
+		case AVADDUM: /* vaddubm, vadduhm, vadduwm, vaddudm, vadduqm */
+			opset(AVADDUBM, r0)
+			opset(AVADDUHM, r0)
+			opset(AVADDUWM, r0)
+			opset(AVADDUDM, r0)
+			opset(AVADDUQM, r0)
+
+		case AVADDCU: /* vaddcuq, vaddcuw */
+			opset(AVADDCUQ, r0)
+			opset(AVADDCUW, r0)
+
+		case AVADDUS: /* vaddubs, vadduhs, vadduws */
+			opset(AVADDUBS, r0)
+			opset(AVADDUHS, r0)
+			opset(AVADDUWS, r0)
+
+		case AVADDSS: /* vaddsbs, vaddshs, vaddsws */
+			opset(AVADDSBS, r0)
+			opset(AVADDSHS, r0)
+			opset(AVADDSWS, r0)
+
+		case AVADDE: /* vaddeuqm, vaddecuq */
+			opset(AVADDEUQM, r0)
+			opset(AVADDECUQ, r0)
+
+		case AVSUBUM: /* vsububm, vsubuhm, vsubuwm, vsubudm, vsubuqm */
+			opset(AVSUBUBM, r0)
+			opset(AVSUBUHM, r0)
+			opset(AVSUBUWM, r0)
+			opset(AVSUBUDM, r0)
+			opset(AVSUBUQM, r0)
+
+		case AVSUBCU: /* vsubcuq, vsubcuw */
+			opset(AVSUBCUQ, r0)
+			opset(AVSUBCUW, r0)
+
+		case AVSUBUS: /* vsububs, vsubuhs, vsubuws */
+			opset(AVSUBUBS, r0)
+			opset(AVSUBUHS, r0)
+			opset(AVSUBUWS, r0)
+
+		case AVSUBSS: /* vsubsbs, vsubshs, vsubsws */
+			opset(AVSUBSBS, r0)
+			opset(AVSUBSHS, r0)
+			opset(AVSUBSWS, r0)
+
+		case AVSUBE: /* vsubeuqm, vsubecuq */
+			opset(AVSUBEUQM, r0)
+			opset(AVSUBECUQ, r0)
+
+		case AVMULESB: /* vmulesb, vmulosb, vmuleub, vmuloub, vmulosh, vmulouh, vmulesw, vmulosw, vmuleuw, vmulouw, vmuluwm */
+			opset(AVMULOSB, r0)
+			opset(AVMULEUB, r0)
+			opset(AVMULOUB, r0)
+			opset(AVMULESH, r0)
+			opset(AVMULOSH, r0)
+			opset(AVMULEUH, r0)
+			opset(AVMULOUH, r0)
+			opset(AVMULESW, r0)
+			opset(AVMULOSW, r0)
+			opset(AVMULEUW, r0)
+			opset(AVMULOUW, r0)
+			opset(AVMULUWM, r0)
+		case AVPMSUM: /* vpmsumb, vpmsumh, vpmsumw, vpmsumd */
+			opset(AVPMSUMB, r0)
+			opset(AVPMSUMH, r0)
+			opset(AVPMSUMW, r0)
+			opset(AVPMSUMD, r0)
+
+		case AVR: /* vrlb, vrlh, vrlw, vrld */
+			opset(AVRLB, r0)
+			opset(AVRLH, r0)
+			opset(AVRLW, r0)
+			opset(AVRLD, r0)
+
+		case AVS: /* vs[l,r], vs[l,r]o, vs[l,r]b, vs[l,r]h, vs[l,r]w, vs[l,r]d */
+			opset(AVSLB, r0)
+			opset(AVSLH, r0)
+			opset(AVSLW, r0)
+			opset(AVSL, r0)
+			opset(AVSLO, r0)
+			opset(AVSRB, r0)
+			opset(AVSRH, r0)
+			opset(AVSRW, r0)
+			opset(AVSR, r0)
+			opset(AVSRO, r0)
+			opset(AVSLD, r0)
+			opset(AVSRD, r0)
+
+		case AVSA: /* vsrab, vsrah, vsraw, vsrad */
+			opset(AVSRAB, r0)
+			opset(AVSRAH, r0)
+			opset(AVSRAW, r0)
+			opset(AVSRAD, r0)
+
+		case AVSOI: /* vsldoi */
+			opset(AVSLDOI, r0)
+
+		case AVCLZ: /* vclzb, vclzh, vclzw, vclzd */
+			opset(AVCLZB, r0)
+			opset(AVCLZH, r0)
+			opset(AVCLZW, r0)
+			opset(AVCLZD, r0)
+
+		case AVPOPCNT: /* vpopcntb, vpopcnth, vpopcntw, vpopcntd */
+			opset(AVPOPCNTB, r0)
+			opset(AVPOPCNTH, r0)
+			opset(AVPOPCNTW, r0)
+			opset(AVPOPCNTD, r0)
+
+		case AVCMPEQ: /* vcmpequb[.], vcmpequh[.], vcmpequw[.], vcmpequd[.] */
+			opset(AVCMPEQUB, r0)
+			opset(AVCMPEQUBCC, r0)
+			opset(AVCMPEQUH, r0)
+			opset(AVCMPEQUHCC, r0)
+			opset(AVCMPEQUW, r0)
+			opset(AVCMPEQUWCC, r0)
+			opset(AVCMPEQUD, r0)
+			opset(AVCMPEQUDCC, r0)
+
+		case AVCMPGT: /* vcmpgt[u,s]b[.], vcmpgt[u,s]h[.], vcmpgt[u,s]w[.], vcmpgt[u,s]d[.] */
+			opset(AVCMPGTUB, r0)
+			opset(AVCMPGTUBCC, r0)
+			opset(AVCMPGTUH, r0)
+			opset(AVCMPGTUHCC, r0)
+			opset(AVCMPGTUW, r0)
+			opset(AVCMPGTUWCC, r0)
+			opset(AVCMPGTUD, r0)
+			opset(AVCMPGTUDCC, r0)
+			opset(AVCMPGTSB, r0)
+			opset(AVCMPGTSBCC, r0)
+			opset(AVCMPGTSH, r0)
+			opset(AVCMPGTSHCC, r0)
+			opset(AVCMPGTSW, r0)
+			opset(AVCMPGTSWCC, r0)
+			opset(AVCMPGTSD, r0)
+			opset(AVCMPGTSDCC, r0)
+
+		case AVCMPNEZB: /* vcmpnezb[.] */
+			opset(AVCMPNEZBCC, r0)
+			opset(AVCMPNEB, r0)
+			opset(AVCMPNEBCC, r0)
+			opset(AVCMPNEH, r0)
+			opset(AVCMPNEHCC, r0)
+			opset(AVCMPNEW, r0)
+			opset(AVCMPNEWCC, r0)
+
+		case AVPERM: /* vperm */
+			opset(AVPERMXOR, r0)
+			opset(AVPERMR, r0)
+
+		case AVBPERMQ: /* vbpermq, vbpermd */
+			opset(AVBPERMD, r0)
+
+		case AVSEL: /* vsel */
+			opset(AVSEL, r0)
+
+		case AVSPLTB: /* vspltb, vsplth, vspltw */
+			opset(AVSPLTH, r0)
+			opset(AVSPLTW, r0)
+
+		case AVSPLTISB: /* vspltisb, vspltish, vspltisw */
+			opset(AVSPLTISH, r0)
+			opset(AVSPLTISW, r0)
+
+		case AVCIPH: /* vcipher, vcipherlast */
+			opset(AVCIPHER, r0)
+			opset(AVCIPHERLAST, r0)
+
+		case AVNCIPH: /* vncipher, vncipherlast */
+			opset(AVNCIPHER, r0)
+			opset(AVNCIPHERLAST, r0)
+
+		case AVSBOX: /* vsbox */
+			opset(AVSBOX, r0)
+
+		case AVSHASIGMA: /* vshasigmaw, vshasigmad */
+			opset(AVSHASIGMAW, r0)
+			opset(AVSHASIGMAD, r0)
+
+		case ALXVD2X: /* lxvd2x, lxvdsx, lxvw4x, lxvh8x, lxvb16x */
+			opset(ALXVDSX, r0)
+			opset(ALXVW4X, r0)
+			opset(ALXVH8X, r0)
+			opset(ALXVB16X, r0)
+
+		case ALXV: /* lxv */
+			opset(ALXV, r0)
+
+		case ALXVL: /* lxvl, lxvll, lxvx */
+			opset(ALXVLL, r0)
+			opset(ALXVX, r0)
+
+		case ASTXVD2X: /* stxvd2x, stxvdsx, stxvw4x, stxvh8x, stxvb16x */
+			opset(ASTXVW4X, r0)
+			opset(ASTXVH8X, r0)
+			opset(ASTXVB16X, r0)
+
+		case ASTXV: /* stxv */
+			opset(ASTXV, r0)
+
+		case ASTXVL: /* stxvl, stxvll, stvx */
+			opset(ASTXVLL, r0)
+			opset(ASTXVX, r0)
+
+		case ALXSDX: /* lxsdx  */
+			opset(ALXSDX, r0)
+
+		case ASTXSDX: /* stxsdx */
+			opset(ASTXSDX, r0)
+
+		case ALXSIWAX: /* lxsiwax, lxsiwzx  */
+			opset(ALXSIWZX, r0)
+
+		case ASTXSIWX: /* stxsiwx */
+			opset(ASTXSIWX, r0)
+
+		case AMFVSRD: /* mfvsrd, mfvsrwz (and extended mnemonics), mfvsrld */
+			opset(AMFFPRD, r0)
+			opset(AMFVRD, r0)
+			opset(AMFVSRWZ, r0)
+			opset(AMFVSRLD, r0)
+
+		case AMTVSRD: /* mtvsrd, mtvsrwa, mtvsrwz (and extended mnemonics), mtvsrdd, mtvsrws */
+			opset(AMTFPRD, r0)
+			opset(AMTVRD, r0)
+			opset(AMTVSRWA, r0)
+			opset(AMTVSRWZ, r0)
+			opset(AMTVSRWS, r0)
+
+		case AXXLAND:
+			opset(AXXLANDC, r0)
+			opset(AXXLEQV, r0)
+			opset(AXXLNAND, r0)
+			opset(AXXLORC, r0)
+			opset(AXXLNOR, r0)
+			opset(AXXLORQ, r0)
+			opset(AXXLXOR, r0)
+			opset(AXXLOR, r0)
+			opset(AXSMAXJDP, r0)
+			opset(AXSMINJDP, r0)
+
+		case AXXSEL: /* xxsel */
+			opset(AXXSEL, r0)
+
+		case AXXMRGHW: /* xxmrghw, xxmrglw */
+			opset(AXXMRGLW, r0)
+
+		case AXXSPLTW: /* xxspltw */
+			opset(AXXSPLTW, r0)
+
+		case AXXSPLTIB: /* xxspltib */
+			opset(AXXSPLTIB, r0)
+
+		case AXXPERM: /* xxpermdi */
+			opset(AXXPERM, r0)
+
+		case AXXSLDWI: /* xxsldwi */
+			opset(AXXPERMDI, r0)
+			opset(AXXSLDWI, r0)
+
+		case AXXBRQ: /* xxbrq, xxbrd, xxbrw, xxbrh */
+			opset(AXXBRD, r0)
+			opset(AXXBRW, r0)
+			opset(AXXBRH, r0)
+
+		case AXSCVDPSP: /* xscvdpsp, xscvspdp, xscvdpspn, xscvspdpn */
+			opset(AXSCVSPDP, r0)
+			opset(AXSCVDPSPN, r0)
+			opset(AXSCVSPDPN, r0)
+
+		case AXVCVDPSP: /* xvcvdpsp, xvcvspdp */
+			opset(AXVCVSPDP, r0)
+
+		case AXSCVDPSXDS: /* xscvdpsxds, xscvdpsxws, xscvdpuxds, xscvdpuxws */
+			opset(AXSCVDPSXWS, r0)
+			opset(AXSCVDPUXDS, r0)
+			opset(AXSCVDPUXWS, r0)
+
+		case AXSCVSXDDP: /* xscvsxddp, xscvuxddp, xscvsxdsp, xscvuxdsp */
+			opset(AXSCVUXDDP, r0)
+			opset(AXSCVSXDSP, r0)
+			opset(AXSCVUXDSP, r0)
+
+		case AXVCVDPSXDS: /* xvcvdpsxds, xvcvdpsxws, xvcvdpuxds, xvcvdpuxws, xvcvspsxds, xvcvspsxws, xvcvspuxds, xvcvspuxws */
+			opset(AXVCVDPSXDS, r0)
+			opset(AXVCVDPSXWS, r0)
+			opset(AXVCVDPUXDS, r0)
+			opset(AXVCVDPUXWS, r0)
+			opset(AXVCVSPSXDS, r0)
+			opset(AXVCVSPSXWS, r0)
+			opset(AXVCVSPUXDS, r0)
+			opset(AXVCVSPUXWS, r0)
+
+		case AXVCVSXDDP: /* xvcvsxddp, xvcvsxwdp, xvcvuxddp, xvcvuxwdp, xvcvsxdsp, xvcvsxwsp, xvcvuxdsp, xvcvuxwsp */
+			opset(AXVCVSXWDP, r0)
+			opset(AXVCVUXDDP, r0)
+			opset(AXVCVUXWDP, r0)
+			opset(AXVCVSXDSP, r0)
+			opset(AXVCVSXWSP, r0)
+			opset(AXVCVUXDSP, r0)
+			opset(AXVCVUXWSP, r0)
+
+		case AAND: /* logical op Rb,Rs,Ra; no literal */
+			opset(AANDN, r0)
+			opset(AANDNCC, r0)
+			opset(AEQV, r0)
+			opset(AEQVCC, r0)
+			opset(ANAND, r0)
+			opset(ANANDCC, r0)
+			opset(ANOR, r0)
+			opset(ANORCC, r0)
+			opset(AORCC, r0)
+			opset(AORN, r0)
+			opset(AORNCC, r0)
+			opset(AXORCC, r0)
+
+		case AADDME: /* op Ra, Rd */
+			opset(AADDMECC, r0)
+
+			opset(AADDMEV, r0)
+			opset(AADDMEVCC, r0)
+			opset(AADDZE, r0)
+			opset(AADDZECC, r0)
+			opset(AADDZEV, r0)
+			opset(AADDZEVCC, r0)
+			opset(ASUBME, r0)
+			opset(ASUBMECC, r0)
+			opset(ASUBMEV, r0)
+			opset(ASUBMEVCC, r0)
+			opset(ASUBZE, r0)
+			opset(ASUBZECC, r0)
+			opset(ASUBZEV, r0)
+			opset(ASUBZEVCC, r0)
+
+		case AADDC:
+			opset(AADDCCC, r0)
+
+		case ABEQ:
+			opset(ABGE, r0)
+			opset(ABGT, r0)
+			opset(ABLE, r0)
+			opset(ABLT, r0)
+			opset(ABNE, r0)
+			opset(ABVC, r0)
+			opset(ABVS, r0)
+
+		case ABR:
+			opset(ABL, r0)
+
+		case ABC:
+			opset(ABCL, r0)
+
+		case ABDNZ:
+			opset(ABDZ, r0)
+
+		case AEXTSB: /* op Rs, Ra */
+			opset(AEXTSBCC, r0)
+
+			opset(AEXTSH, r0)
+			opset(AEXTSHCC, r0)
+			opset(ACNTLZW, r0)
+			opset(ACNTLZWCC, r0)
+			opset(ACNTLZD, r0)
+			opset(AEXTSW, r0)
+			opset(AEXTSWCC, r0)
+			opset(ACNTLZDCC, r0)
+
+		case AFABS: /* fop [s,]d */
+			opset(AFABSCC, r0)
+
+			opset(AFNABS, r0)
+			opset(AFNABSCC, r0)
+			opset(AFNEG, r0)
+			opset(AFNEGCC, r0)
+			opset(AFRSP, r0)
+			opset(AFRSPCC, r0)
+			opset(AFCTIW, r0)
+			opset(AFCTIWCC, r0)
+			opset(AFCTIWZ, r0)
+			opset(AFCTIWZCC, r0)
+			opset(AFCTID, r0)
+			opset(AFCTIDCC, r0)
+			opset(AFCTIDZ, r0)
+			opset(AFCTIDZCC, r0)
+			opset(AFCFID, r0)
+			opset(AFCFIDCC, r0)
+			opset(AFCFIDU, r0)
+			opset(AFCFIDUCC, r0)
+			opset(AFCFIDS, r0)
+			opset(AFCFIDSCC, r0)
+			opset(AFRES, r0)
+			opset(AFRESCC, r0)
+			opset(AFRIM, r0)
+			opset(AFRIMCC, r0)
+			opset(AFRIP, r0)
+			opset(AFRIPCC, r0)
+			opset(AFRIZ, r0)
+			opset(AFRIZCC, r0)
+			opset(AFRIN, r0)
+			opset(AFRINCC, r0)
+			opset(AFRSQRTE, r0)
+			opset(AFRSQRTECC, r0)
+			opset(AFSQRT, r0)
+			opset(AFSQRTCC, r0)
+			opset(AFSQRTS, r0)
+			opset(AFSQRTSCC, r0)
+
+		case AFADD:
+			opset(AFADDS, r0)
+			opset(AFADDCC, r0)
+			opset(AFADDSCC, r0)
+			opset(AFCPSGN, r0)
+			opset(AFCPSGNCC, r0)
+			opset(AFDIV, r0)
+			opset(AFDIVS, r0)
+			opset(AFDIVCC, r0)
+			opset(AFDIVSCC, r0)
+			opset(AFSUB, r0)
+			opset(AFSUBS, r0)
+			opset(AFSUBCC, r0)
+			opset(AFSUBSCC, r0)
+			opset(ADADD, r0)
+			opset(ADDIV, r0)
+			opset(ADSUB, r0)
+
+		case ADADDQ:
+			opset(ADDIVQ, r0)
+			opset(ADSUBQ, r0)
+
+		case AFMADD:
+			opset(AFMADDCC, r0)
+			opset(AFMADDS, r0)
+			opset(AFMADDSCC, r0)
+			opset(AFMSUB, r0)
+			opset(AFMSUBCC, r0)
+			opset(AFMSUBS, r0)
+			opset(AFMSUBSCC, r0)
+			opset(AFNMADD, r0)
+			opset(AFNMADDCC, r0)
+			opset(AFNMADDS, r0)
+			opset(AFNMADDSCC, r0)
+			opset(AFNMSUB, r0)
+			opset(AFNMSUBCC, r0)
+			opset(AFNMSUBS, r0)
+			opset(AFNMSUBSCC, r0)
+			opset(AFSEL, r0)
+			opset(AFSELCC, r0)
+
+		case AFMUL:
+			opset(AFMULS, r0)
+			opset(AFMULCC, r0)
+			opset(AFMULSCC, r0)
+			opset(ADMUL, r0)
+
+		case ADMULQ:
+			opset(ADMULQ, r0)
+
+		case AFCMPO:
+			opset(AFCMPU, r0)
+			opset(ADCMPU, r0)
+			opset(ADCMPO, r0)
+
+		case ADCMPOQ:
+			opset(ADCMPUQ, r0)
+
+		case AMTFSB0:
+			opset(AMTFSB0CC, r0)
+			opset(AMTFSB1, r0)
+			opset(AMTFSB1CC, r0)
+
+		case ANEG: /* op [Ra,] Rd */
+			opset(ANEGCC, r0)
+
+			opset(ANEGV, r0)
+			opset(ANEGVCC, r0)
+
+		case AOR: /* or/xor Rb,Rs,Ra; ori/xori $uimm,Rs,R */
+			opset(AXOR, r0)
+
+		case AORIS: /* oris/xoris $uimm,Rs,Ra */
+			opset(AXORIS, r0)
+
+		case ASLW:
+			opset(ASLWCC, r0)
+			opset(ASRW, r0)
+			opset(ASRWCC, r0)
+			opset(AROTLW, r0)
+
+		case ASLD:
+			opset(ASLDCC, r0)
+			opset(ASRD, r0)
+			opset(ASRDCC, r0)
+			opset(AROTL, r0)
+
+		case ASRAW: /* sraw Rb,Rs,Ra; srawi sh,Rs,Ra */
+			opset(ASRAWCC, r0)
+
+		case AEXTSWSLI:
+			opset(AEXTSWSLICC, r0)
+
+		case ASRAD: /* sraw Rb,Rs,Ra; srawi sh,Rs,Ra */
+			opset(ASRADCC, r0)
+
+		case ASUB: /* SUB Ra,Rb,Rd => subf Rd,ra,rb */
+			opset(ASUB, r0)
+
+			opset(ASUBCC, r0)
+			opset(ASUBV, r0)
+			opset(ASUBVCC, r0)
+			opset(ASUBCCC, r0)
+			opset(ASUBCV, r0)
+			opset(ASUBCVCC, r0)
+			opset(ASUBE, r0)
+			opset(ASUBECC, r0)
+			opset(ASUBEV, r0)
+			opset(ASUBEVCC, r0)
+
+		case ASYNC:
+			opset(AISYNC, r0)
+			opset(ALWSYNC, r0)
+			opset(APTESYNC, r0)
+			opset(ATLBSYNC, r0)
+
+		case ARLWNM:
+			opset(ARLWNMCC, r0)
+			opset(ARLWMI, r0)
+			opset(ARLWMICC, r0)
+
+		case ARLDMI:
+			opset(ARLDMICC, r0)
+			opset(ARLDIMI, r0)
+			opset(ARLDIMICC, r0)
+
+		case ARLDC:
+			opset(ARLDCCC, r0)
+
+		case ARLDCL:
+			opset(ARLDCR, r0)
+			opset(ARLDCLCC, r0)
+			opset(ARLDCRCC, r0)
+
+		case ARLDICL:
+			opset(ARLDICLCC, r0)
+			opset(ARLDICR, r0)
+			opset(ARLDICRCC, r0)
+			opset(ARLDIC, r0)
+			opset(ARLDICCC, r0)
+			opset(ACLRLSLDI, r0)
+
+		case AFMOVD:
+			opset(AFMOVDCC, r0)
+			opset(AFMOVDU, r0)
+			opset(AFMOVS, r0)
+			opset(AFMOVSU, r0)
+
+		case ALDAR:
+			opset(ALBAR, r0)
+			opset(ALHAR, r0)
+			opset(ALWAR, r0)
+
+		case ASYSCALL: /* just the op; flow of control */
+			opset(ARFI, r0)
+
+			opset(ARFCI, r0)
+			opset(ARFID, r0)
+			opset(AHRFID, r0)
+
+		case AMOVHBR:
+			opset(AMOVWBR, r0)
+			opset(AMOVDBR, r0)
+
+		case ASLBMFEE:
+			opset(ASLBMFEV, r0)
+
+		case ATW:
+			opset(ATD, r0)
+
+		case ATLBIE:
+			opset(ASLBIE, r0)
+			opset(ATLBIEL, r0)
+
+		case AEIEIO:
+			opset(ASLBIA, r0)
+
+		case ACMP:
+			opset(ACMPW, r0)
+
+		case ACMPU:
+			opset(ACMPWU, r0)
+
+		case ACMPB:
+			opset(ACMPB, r0)
+
+		case AFTDIV:
+			opset(AFTDIV, r0)
+
+		case AFTSQRT:
+			opset(AFTSQRT, r0)
+
+		case AMOVW: /* load/store/move word with sign extension; move 32-bit literals  */
+			opset(AMOVWZ, r0) /* Same as above, but zero extended */
+
+		case AVCLZLSBB:
+			opset(AVCTZLSBB, r0)
+
+		case AADD,
+			AADDIS,
+			AANDCC, /* and. Rb,Rs,Ra; andi. $uimm,Rs,Ra */
+			AANDISCC,
+			AFMOVSX,
+			AFMOVSZ,
+			ALSW,
+			AMOVD,  /* load/store/move 64-bit values, including 32-bit literals with/without sign-extension */
+			AMOVB,  /* macro: move byte with sign extension */
+			AMOVBU, /* macro: move byte with sign extension & update */
+			AMOVFL,
+			/* op $s[,r2],r3; op r1[,r2],r3; no cc/v */
+			ASUBC, /* op r1,$s,r3; op r1[,r2],r3 */
+			ASTSW,
+			ASLBMTE,
+			AWORD,
+			ADWORD,
+			ADARN,
+			AVMSUMUDM,
+			AADDEX,
+			ACMPEQB,
+			ACLRLSLWI,
+			AMTVSRDD,
+			APNOP,
+			AISEL,
+			ASETB,
+			obj.anop,
+			obj.atext,
+			obj.aundef,
+			obj.afuncdata,
+			obj.apcalign,
+			obj.apcdata,
+			obj.aduffzero,
+			obj.aduffcopy:
+			break
+		}
+	}
+}
+
+pub fn OPVXX1(o u32, xo u32, oe u32) u32 {
+	return o<<26 | xo<<1 | oe<<11
+}
+
+pub fn OPVXX2(o u32, xo u32, oe u32) u32 {
+	return o<<26 | xo<<2 | oe<<11
+}
+
+pub fn OPVXX2VA(o u32, xo u32, oe u32) u32 {
+	return o<<26 | xo<<2 | oe<<16
+}
+
+pub fn OPVXX3(o u32, xo u32, oe u32) u32 {
+	return o<<26 | xo<<3 | oe<<11
+}
+
+pub fn OPVXX4(o u32, xo u32, oe u32) u32 {
+	return o<<26 | xo<<4 | oe<<11
+}
+
+pub fn OPDQ(o u32, xo u32, oe u32) u32 {
+	return o<<26 | xo | oe<<4
+}
+
+pub fn OPVX(o u32, xo u32, oe u32, rc u32) u32 {
+	return o<<26 | xo | oe<<11 | rc&1
+}
+
+pub fn OPVC(o u32, xo u32, oe u32, rc u32) u32 {
+	return o<<26 | xo | oe<<11 | (rc&1)<<10
+}
+
+pub fn OPVCC(o u32, xo u32, oe u32, rc u32) u32 {
+	return o<<26 | xo<<1 | oe<<10 | rc&1
+}
+
+/* Generate MD-form opcode */
+pub fn OPMD(o, xo, rc u32) u32 {
+	return o<<26 | xo<<2 | rc&1
+}
+
+/* the order is dest, a/s, b/imm for both arithmetic and logical operations. */
+pub fn AOP_RRR(op u32, d u32, a u32, b u32) u32 {
+	return op | (d&31)<<21 | (a&31)<<16 | (b&31)<<11
+}
+
+/* VX-form 2-register operands, r/none/r */
+pub fn AOP_RR(op u32, d u32, a u32) u32 {
+	return op | (d&31)<<21 | (a&31)<<11
+}
+
+/* VA-form 4-register operands */
+pub fn AOP_RRRR(op u32, d u32, a u32, b u32, c u32) u32 {
+	return op | (d&31)<<21 | (a&31)<<16 | (b&31)<<11 | (c&31)<<6
+}
+
+pub fn AOP_IRR(op u32, d u32, a u32, simm u32) u32 {
+	return op | (d&31)<<21 | (a&31)<<16 | simm&0xFFFF
+}
+
+/* VX-form 2-register + UIM operands */
+pub fn AOP_VIRR(op u32, d u32, a u32, simm u32) u32 {
+	return op | (d&31)<<21 | (simm&0xFFFF)<<16 | (a&31)<<11
+}
+
+/* VX-form 2-register + ST + SIX operands */
+pub fn AOP_IIRR(op u32, d u32, a u32, sbit u32, simm u32) u32 {
+	return op | (d&31)<<21 | (a&31)<<16 | (sbit&1)<<15 | (simm&0xF)<<11
+}
+
+/* VA-form 3-register + SHB operands */
+pub fn AOP_IRRR(op u32, d u32, a u32, b u32, simm u32) u32 {
+	return op | (d&31)<<21 | (a&31)<<16 | (b&31)<<11 | (simm&0xF)<<6
+}
+
+/* VX-form 1-register + SIM operands */
+pub fn AOP_IR(op u32, d u32, simm u32) u32 {
+	return op | (d&31)<<21 | (simm&31)<<16
+}
+
+/* XX1-form 3-register operands, 1 VSR operand */
+pub fn AOP_XX1(op u32, r u32, a u32, b u32) u32 {
+	return op | (r&31)<<21 | (a&31)<<16 | (b&31)<<11 | (r&32)>>5
+}
+
+/* XX2-form 3-register operands, 2 VSR operands */
+pub fn AOP_XX2(op u32, xt u32, a u32, xb u32) u32 {
+	return op | (xt&31)<<21 | (a&3)<<16 | (xb&31)<<11 | (xb&32)>>4 | (xt&32)>>5
+}
+
+/* XX3-form 3 VSR operands */
+pub fn AOP_XX3(op u32, xt u32, xa u32, xb u32) u32 {
+	return op | (xt&31)<<21 | (xa&31)<<16 | (xb&31)<<11 | (xa&32)>>3 | (xb&32)>>4 | (xt&32)>>5
+}
+
+/* XX3-form 3 VSR operands + immediate */
+pub fn AOP_XX3I(op u32, xt u32, xa u32, xb u32, c u32) u32 {
+	return op | (xt&31)<<21 | (xa&31)<<16 | (xb&31)<<11 | (c&3)<<8 | (xa&32)>>3 | (xb&32)>>4 | (xt&32)>>5
+}
+
+/* XX4-form, 4 VSR operands */
+pub fn AOP_XX4(op u32, xt u32, xa u32, xb u32, xc u32) u32 {
+	return op | (xt&31)<<21 | (xa&31)<<16 | (xb&31)<<11 | (xc&31)<<6 | (xc&32)>>2 | (xa&32)>>3 | (xb&32)>>4 | (xt&32)>>5
+}
+
+/* DQ-form, VSR register, register + offset operands */
+pub fn AOP_DQ(op u32, xt u32, a u32, b u32) u32 {
+	/* The EA for this instruction form is (RA) + DQ << 4, where DQ is a 12-bit signed integer. */
+	/* In order to match the output of the GNU objdump (and make the usage in Go asm easier), the */
+	/* instruction is called using the sign extended value (i.e. a valid offset would be -32752 or 32752, */
+	/* not -2047 or 2047), so 'b' needs to be adjusted to the expected 12-bit DQ value. Bear in mind that */
+	/* bits 0 to 3 in 'dq' need to be zero, otherwise this will generate an illegal instruction. */
+	/* If in doubt how this instruction form is encoded, refer to ISA 3.0b, pages 492 and 507. */
+	dq := b >> 4
+	return op | (xt&31)<<21 | (a&31)<<16 | (dq&4095)<<4 | (xt&32)>>2
+}
+
+/* Z23-form, 3-register operands + CY field */
+pub fn AOP_Z23I(op u32, d u32, a u32, b u32, c u32) u32 {
+	return op | (d&31)<<21 | (a&31)<<16 | (b&31)<<11 | (c&3)<<9
+}
+
+/* X-form, 3-register operands + EH field */
+pub fn AOP_RRRI(op u32, d u32, a u32, b u32, c u32) u32 {
+	return op | (d&31)<<21 | (a&31)<<16 | (b&31)<<11 | (c & 1)
+}
+
+pub fn LOP_RRR(op u32, a u32, s u32, b u32) u32 {
+	return op | (s&31)<<21 | (a&31)<<16 | (b&31)<<11
+}
+
+pub fn LOP_IRR(op u32, a u32, s u32, uimm u32) u32 {
+	return op | (s&31)<<21 | (a&31)<<16 | uimm&0xFFFF
+}
+
+pub fn OP_BR(op u32, li u32, aa u32) u32 {
+	return op | li&0x03FFFFFC | aa<<1
+}
+
+pub fn OP_BC(op u32, bo u32, bi u32, bd u32, aa u32) u32 {
+	return op | (bo&0x1F)<<21 | (bi&0x1F)<<16 | bd&0xFFFC | aa<<1
+}
+
+pub fn OP_BCR(op u32, bo u32, bi u32) u32 {
+	return op | (bo&0x1F)<<21 | (bi&0x1F)<<16
+}
+
+pub fn OP_RLW(op u32, a u32, s u32, sh u32, mb u32, me u32) u32 {
+	return op | (s&31)<<21 | (a&31)<<16 | (sh&31)<<11 | (mb&31)<<6 | (me&31)<<1
+}
+
+pub fn AOP_EXTSWSLI(op u32, a u32, s u32, sh u32) u32 {
+	return op | (a&31)<<21 | (s&31)<<16 | (sh&31)<<11 | ((sh&32)>>5)<<1
+}
+
+pub fn AOP_ISEL(op u32, t u32, a u32, b u32, bc u32) u32 {
+	return op | (t&31)<<21 | (a&31)<<16 | (b&31)<<11 | (bc&0x1F)<<6
+}
+
+/* MD-form 2-register, 2 6-bit immediate operands */
+pub fn AOP_MD(op u32, a u32, s u32, sh u32, m u32) u32 {
+	return op | (s&31)<<21 | (a&31)<<16 | (sh&31)<<11 | ((sh&32)>>5)<<1 | (m&31)<<6 | ((m&32)>>5)<<5
+}
+
+/* MDS-form 3-register, 1 6-bit immediate operands. rsh argument is a register. */
+pub fn AOP_MDS(op, to, from, rsh, m u32) u32 {
+	return AOP_MD(op, to, from, rsh&31, m)
+}
+
+pub fn AOP_PFX_00_8LS(r, ie u32) u32 {
+	return 1<<26 | 0<<24 | 0<<23 | (r&1)<<20 | (ie & 0x3FFFF)
+}
+pub fn AOP_PFX_10_MLS(r, ie u32) u32 {
+	return 1<<26 | 2<<24 | 0<<23 | (r&1)<<20 | (ie & 0x3FFFF)
+}
+
+pub const (
+	/* each rhs is OPVCC(_, _, _, _) */
+	OP_ADD      = 31<<26 | 266<<1 | 0<<10 | 0
+	OP_ADDI     = 14<<26 | 0<<1 | 0<<10 | 0
+	OP_ADDIS    = 15<<26 | 0<<1 | 0<<10 | 0
+	OP_ANDI     = 28<<26 | 0<<1 | 0<<10 | 0
+	OP_EXTSB    = 31<<26 | 954<<1 | 0<<10 | 0
+	OP_EXTSH    = 31<<26 | 922<<1 | 0<<10 | 0
+	OP_EXTSW    = 31<<26 | 986<<1 | 0<<10 | 0
+	OP_ISEL     = 31<<26 | 15<<1 | 0<<10 | 0
+	OP_MCRF     = 19<<26 | 0<<1 | 0<<10 | 0
+	OP_MCRFS    = 63<<26 | 64<<1 | 0<<10 | 0
+	OP_MCRXR    = 31<<26 | 512<<1 | 0<<10 | 0
+	OP_MFCR     = 31<<26 | 19<<1 | 0<<10 | 0
+	OP_MFFS     = 63<<26 | 583<<1 | 0<<10 | 0
+	OP_MFSPR    = 31<<26 | 339<<1 | 0<<10 | 0
+	OP_MFSR     = 31<<26 | 595<<1 | 0<<10 | 0
+	OP_MFSRIN   = 31<<26 | 659<<1 | 0<<10 | 0
+	OP_MTCRF    = 31<<26 | 144<<1 | 0<<10 | 0
+	OP_MTFSF    = 63<<26 | 711<<1 | 0<<10 | 0
+	OP_MTFSFI   = 63<<26 | 134<<1 | 0<<10 | 0
+	OP_MTSPR    = 31<<26 | 467<<1 | 0<<10 | 0
+	OP_MTSR     = 31<<26 | 210<<1 | 0<<10 | 0
+	OP_MTSRIN   = 31<<26 | 242<<1 | 0<<10 | 0
+	OP_MULLW    = 31<<26 | 235<<1 | 0<<10 | 0
+	OP_MULLD    = 31<<26 | 233<<1 | 0<<10 | 0
+	OP_OR       = 31<<26 | 444<<1 | 0<<10 | 0
+	OP_ORI      = 24<<26 | 0<<1 | 0<<10 | 0
+	OP_ORIS     = 25<<26 | 0<<1 | 0<<10 | 0
+	OP_XORI     = 26<<26 | 0<<1 | 0<<10 | 0
+	OP_XORIS    = 27<<26 | 0<<1 | 0<<10 | 0
+	OP_RLWINM   = 21<<26 | 0<<1 | 0<<10 | 0
+	OP_RLWNM    = 23<<26 | 0<<1 | 0<<10 | 0
+	OP_SUBF     = 31<<26 | 40<<1 | 0<<10 | 0
+	OP_RLDIC    = 30<<26 | 4<<1 | 0<<10 | 0
+	OP_RLDICR   = 30<<26 | 2<<1 | 0<<10 | 0
+	OP_RLDICL   = 30<<26 | 0<<1 | 0<<10 | 0
+	OP_RLDCL    = 30<<26 | 8<<1 | 0<<10 | 0
+	OP_EXTSWSLI = 31<<26 | 445<<2
+	OP_SETB     = 31<<26 | 128<<1
+)
+
+fn pfxadd(rt, ra i16, r u32, imm32 i64) (u32, u32) {
+	return AOP_PFX_10_MLS(r, u32(imm32>>16)), AOP_IRR(14<<26, u32(rt), u32(ra), u32(imm32))
+}
+
+fn pfxload(a obj.As, reg i16, base i16, r u32) (u32, u32) {
+	switch a {
+	case AMOVH:
+		return AOP_PFX_10_MLS(r, 0), AOP_IRR(42<<26, u32(reg), u32(base), 0)
+	case AMOVW:
+		return AOP_PFX_00_8LS(r, 0), AOP_IRR(41<<26, u32(reg), u32(base), 0)
+	case AMOVD:
+		return AOP_PFX_00_8LS(r, 0), AOP_IRR(57<<26, u32(reg), u32(base), 0)
+	case AMOVBZ, AMOVB:
+		return AOP_PFX_10_MLS(r, 0), AOP_IRR(34<<26, u32(reg), u32(base), 0)
+	case AMOVHZ:
+		return AOP_PFX_10_MLS(r, 0), AOP_IRR(40<<26, u32(reg), u32(base), 0)
+	case AMOVWZ:
+		return AOP_PFX_10_MLS(r, 0), AOP_IRR(32<<26, u32(reg), u32(base), 0)
+	case AFMOVS:
+		return AOP_PFX_10_MLS(r, 0), AOP_IRR(48<<26, u32(reg), u32(base), 0)
+	case AFMOVD:
+		return AOP_PFX_10_MLS(r, 0), AOP_IRR(50<<26, u32(reg), u32(base), 0)
+	}
+	log.fatalf("Error no pfxload for %v\n", a)
+	return 0, 0
+}
+
+fn pfxstore(a obj.As, reg i16, base i16, r u32) (u32, u32) {
+	switch a {
+	case AMOVD:
+		return AOP_PFX_00_8LS(r, 0), AOP_IRR(61<<26, u32(reg), u32(base), 0)
+	case AMOVBZ, AMOVB:
+		return AOP_PFX_10_MLS(r, 0), AOP_IRR(38<<26, u32(reg), u32(base), 0)
+	case AMOVHZ, AMOVH:
+		return AOP_PFX_10_MLS(r, 0), AOP_IRR(44<<26, u32(reg), u32(base), 0)
+	case AMOVWZ, AMOVW:
+		return AOP_PFX_10_MLS(r, 0), AOP_IRR(36<<26, u32(reg), u32(base), 0)
+	case AFMOVS:
+		return AOP_PFX_10_MLS(r, 0), AOP_IRR(52<<26, u32(reg), u32(base), 0)
+	case AFMOVD:
+		return AOP_PFX_10_MLS(r, 0), AOP_IRR(54<<26, u32(reg), u32(base), 0)
+	}
+	log.fatalf("Error no pfxstore for %v\n", a)
+	return 0, 0
+}
+
+fn oclass(a *obj.Addr) int {
+	return int(a.class) - 1
+}
+
+pub const (
+	d_FORM = 0
+	DS_FORM = 1
+)
+
+// Determine the mask begin (mb) and mask end (me) values
+// for a valid word rotate mask. A valid 32 bit mask is of
+// the form 1+0*1+ or 0*1+0*.
+//
+// Note, me is inclusive.
+fn decodeMask32(mask u32) (mb, me u32, valid bool) {
+	mb = u32(bits.leadingZeros32(mask))
+	me = u32(32 - bits.trailingZeros32(mask))
+	mbn := u32(bits.leadingZeros32(^mask))
+	men := u32(32 - bits.trailingZeros32(^mask))
+	// Check for a wrapping mask (e.g bits at 0 and 31)
+	if mb == 0 && me == 32 {
+		// swap the inverted values
+		mb, me = men, mbn
+	}
+
+	// Validate mask is of the binary form 1+0*1+ or 0*1+0*
+	// Isolate rightmost 1 (if none 0) and add.
+	v := mask
+	vp := (v & -v) + v
+	// Likewise, check for the wrapping (inverted) case.
+	vn := ^v
+	vpn := (vn & -vn) + vn
+	return mb, (me - 1) & 31, (v&vp == 0 || vn&vpn == 0) && v != 0
+}
+
+// Decompose a mask of contiguous bits into a begin (mb) and
+// end (me) value.
+//
+// 64b mask values cannot wrap on any valid PPC64 instruction.
+// Only masks of the form 0*1+0* are valid.
+//
+// Note, me is inclusive.
+fn decodeMask64(mask i64) (mb, me u32, valid bool) {
+	m := u64(mask)
+	mb = u32(bits.leadingZeros64(m))
+	me = u32(64 - bits.trailingZeros64(m))
+	valid = ((m&-m)+m)&m == 0 && m != 0
+	return mb, (me - 1) & 63, valid
+}
+
+// Load the lower 16 bits of a constant into register r.
+fn loadl16(r int, d i64) u32 {
+	v := u16(d)
+	if v == 0 {
+		// Avoid generating "ori r,r,0", r != 0. Instead, generate the architecturally preferred nop.
+		// For example, "ori r31,r31,0" is a special execution serializing nop on Power10 called "exser".
+		return NOP
+	}
+	return LOP_IRR(OP_ORI, u32(r), u32(r), u32(v))
+}
+
+// Load the upper 16 bits of a 32b constant into register r.
+fn loadu32(r int, d i64) u32 {
+	v := i32(d >> 16)
+	if isuint32(u64(d)) {
+		return LOP_IRR(OP_ORIS, u32(r), REGZERO, u32(v))
+	}
+	return AOP_IRR(OP_ADDIS, u32(r), REGZERO, u32(v))
+}
+
+fn high16adjusted(d i32) u16 {
+	if d&0x8000 != 0 {
+		return u16((d >> 16) + 1)
+	}
+	return u16(d >> 16)
+}
+
+fn asmout(c *Ctxt9, p *obj.Prog, o *Optab, out *[5]u32) {
+	o1 := u32(0)
+	o2 := u32(0)
+	o3 := u32(0)
+	o4 := u32(0)
+	o5 := u32(0)
+
+	//print("%v => case %d\n", p, o->type);
+	switch o.type_ {
+	default:
+		c.ctxt.diag("unknown type %d", o.type_)
+		prasm(p)
+
+	case 0: /* pseudo ops */
+		break
+
+	case 2: /* int/cr/fp op Rb,[Ra],Rd */
+		r := int(p.reg)
+
+		if r == 0 {
+			r = int(p.to.reg)
+		}
+		o1 = AOP_RRR(c.oprrr(p.as), u32(p.to.reg), u32(r), u32(p.from.reg))
+
+	case 3: /* mov $soreg/16con, r ==> addi/ori $i,reg',r */
+		d := c.vregoff(&p.from)
+
+		v := i32(d)
+		r := int(p.from.reg)
+
+		if r0iszero != 0 /*TypeKind(100016)*/ && p.to.reg == 0 && (r != 0 || v != 0) {
+			c.ctxt.diag("literal operation on R0\n%v", p)
+		}
+		if i64(i16(d)) == d {
+			// MOVD $int16, Ry  or  MOVD $offset(Rx), Ry
+			o1 = AOP_IRR(u32(OP_ADDI), u32(p.to.reg), u32(r), u32(v))
+		} else {
+			// MOVD $uint16, Ry
+			if i64(u16(d)) != d || (r != 0 && r != REGZERO) {
+				c.ctxt.diag("Rule expects a uint16 constant load. got:\n%v", p)
+			}
+			o1 = LOP_IRR(u32(OP_ORI), u32(p.to.reg), u32(0), u32(v))
+		}
+
+	case 4: /* add/mul $scon,[r1],r2 */
+		v := c.regoff(&p.from)
+
+		r := int(p.reg)
+		if r == 0 {
+			r = int(p.to.reg)
+		}
+		if r0iszero != 0 /*TypeKind(100016)*/ && p.to.reg == 0 {
+			c.ctxt.diag("literal operation on R0\n%v", p)
+		}
+		if i32(i16(v)) != v {
+			log.fatalf("mishandled instruction %v", p)
+		}
+		o1 = AOP_IRR(c.opirr(p.as), u32(p.to.reg), u32(r), u32(v))
+
+	case 5: /* syscall */
+		o1 = c.oprrr(p.as)
+
+	case 6: /* logical op Rb,[Rs,]Ra; no literal */
+		r := int(p.reg)
+
+		if r == 0 {
+			r = int(p.to.reg)
+		}
+		// AROTL and AROTLW are extended mnemonics, which map to RLDCL and RLWNM.
+		switch p.as {
+		case AROTL:
+			o1 = AOP_MD(OP_RLDCL, u32(p.to.reg), u32(r), u32(p.from.reg), u32(0))
+		case AROTLW:
+			o1 = OP_RLW(OP_RLWNM, u32(p.to.reg), u32(r), u32(p.from.reg), 0, 31)
+		default:
+			if p.as == AOR && p.from.Type == obj.type_CONST && p.from.offset == 0 {
+				// Compile "OR $0, Rx, Ry" into ori. If Rx == Ry == 0, this is the preferred
+				// hardware no-op. This happens because $0 matches C_REG before C_ZCON.
+				o1 = LOP_IRR(OP_ORI, u32(p.to.reg), u32(r), 0)
+			} else {
+				o1 = LOP_RRR(c.oprrr(p.as), u32(p.to.reg), u32(r), u32(p.from.reg))
+			}
+		}
+
+	case 7: /* mov r, soreg ==> stw o(r) */
+		r := int(p.to.reg)
+		v := c.regoff(&p.to)
+		if i32(i16(v)) != v {
+			log.fatalf("mishandled instruction %v", p)
+		}
+		// Offsets in DS form stores must be a multiple of 4
+		inst := c.opstore(p.as)
+		if c.opform(inst) == DS_FORM && v&0x3 != 0 {
+			log.fatalf("invalid offset for DS form load/store %v", p)
+		}
+		o1 = AOP_IRR(inst, u32(p.from.reg), u32(r), u32(v))
+
+	case 8: /* mov soreg, r ==> lbz/lhz/lwz o(r), lbz o(r) + extsb r,r */
+		r := int(p.from.reg)
+		v := c.regoff(&p.from)
+		if i32(i16(v)) != v {
+			log.fatalf("mishandled instruction %v", p)
+		}
+		// Offsets in DS form loads must be a multiple of 4
+		inst := c.opload(p.as)
+		if c.opform(inst) == DS_FORM && v&0x3 != 0 {
+			log.fatalf("invalid offset for DS form load/store %v", p)
+		}
+		o1 = AOP_IRR(inst, u32(p.to.reg), u32(r), u32(v))
+
+		// Sign extend MOVB operations. This is ignored for other cases (o.size == 4).
+		o2 = LOP_RRR(OP_EXTSB, u32(p.to.reg), u32(p.to.reg), 0)
+
+	case 9: /* RLDC Ra, $sh, $mb, Rb */
+		sh := u32(p.restArgs[0].addr.offset) & 0x3F
+		mb := u32(p.restArgs[1].addr.offset) & 0x3F
+		o1 = AOP_RRR(c.opirr(p.as), u32(p.from.reg), u32(p.to.reg), (sh & 0x1F))
+		o1 |= (sh & 0x20) >> 4 // sh[5] is placed in bit 1.
+		o1 |= (mb & 0x1F) << 6 // mb[0:4] is placed in bits 6-10.
+		o1 |= (mb & 0x20)      // mb[5] is placed in bit 5
+
+	case 10: /* sub Ra,[Rb],Rd => subf Rd,Ra,Rb */
+		r := int(p.reg)
+
+		if r == 0 {
+			r = int(p.to.reg)
+		}
+		o1 = AOP_RRR(c.oprrr(p.as), u32(p.to.reg), u32(p.from.reg), u32(r))
+
+	case 11: /* br/bl bra */
+		v := i32(0)
+
+		if p.to.target() != nil {
+			v = i32(p.to.target().pc - p.pc)
+			if v&03 != 0 {
+				c.ctxt.diag("odd branch target address\n%v", p)
+				v &^= 03
+			}
+
+			if v < -(1<<25) || v >= 1<<24 {
+				c.ctxt.diag("branch too far\n%v", p)
+			}
+		}
+
+		o1 = OP_BR(c.opirr(p.as), u32(v), 0)
+		if p.to.sym != nil {
+			v += i32(p.to.offset)
+			if v&03 != 0 {
+				c.ctxt.diag("odd branch target address\n%v", p)
+				v &^= 03
+			}
+			c.cursym.addRel(c.ctxt, obj.Reloc(
+				Type: objabi.r_CALLPOWER,
+				off:  i32(c.pc),
+				siz:  4,
+				sym:  p.to.sym,
+				add:  i64(v),
+			))
+		}
+		o2 = NOP // nop, sometimes overwritten by ld r2, 24(r1) when dynamic linking
+
+	case 13: /* mov[bhwd]{z,} r,r */
+		// This needs to handle "MOV* $0, Rx".  This shows up because $0 also
+		// matches C_REG if r0iszero. This happens because C_REG sorts before C_U16CON
+		// TODO: fix the above behavior and cleanup this exception.
+		if p.from.Type == obj.type_CONST {
+			o1 = LOP_IRR(OP_ADDI, REGZERO, u32(p.to.reg), 0)
+			break
+		}
+		if p.to.Type == obj.type_CONST {
+			c.ctxt.diag("cannot move into constant 0\n%v", p)
+		}
+
+		switch p.as {
+		case AMOVB:
+			o1 = LOP_RRR(OP_EXTSB, u32(p.to.reg), u32(p.from.reg), 0)
+		case AMOVBZ:
+			o1 = OP_RLW(OP_RLWINM, u32(p.to.reg), u32(p.from.reg), 0, 24, 31)
+		case AMOVH:
+			o1 = LOP_RRR(OP_EXTSH, u32(p.to.reg), u32(p.from.reg), 0)
+		case AMOVHZ:
+			o1 = OP_RLW(OP_RLWINM, u32(p.to.reg), u32(p.from.reg), 0, 16, 31)
+		case AMOVW:
+			o1 = LOP_RRR(OP_EXTSW, u32(p.to.reg), u32(p.from.reg), 0)
+		case AMOVWZ:
+			o1 = OP_RLW(OP_RLDIC, u32(p.to.reg), u32(p.from.reg), 0, 0, 0) | 1<<5 /* MB=32 */
+		case AMOVD:
+			o1 = LOP_RRR(OP_OR, u32(p.to.reg), u32(p.from.reg), u32(p.from.reg))
+		default:
+			c.ctxt.diag("internal: bad register move/truncation\n%v", p)
+		}
+
+	case 14: /* rldc[lr] Rb,Rs,$mask,Ra -- left, right give different masks */
+		r := u32(p.reg)
+
+		if r == 0 {
+			r = u32(p.to.reg)
+		}
+		d := c.vregoff(p.getFrom3())
+		switch p.as {
+
+		// These opcodes expect a mask operand that has to be converted into the
+		// appropriate operand.  The way these were defined, not all valid masks are possible.
+		// Left here for compatibility in case they were used or generated.
+		case ARLDCL, ARLDCLCC:
+			mb, me, valid := decodeMask64(d)
+			if me != 63 || !valid {
+				c.ctxt.diag("invalid mask for rotate: %x (end != bit 63)\n%v", u64(d), p)
+			}
+			o1 = AOP_MDS(c.oprrr(p.as), u32(p.to.reg), r, u32(p.from.reg), mb)
+
+		case ARLDCR, ARLDCRCC:
+			mb, me, valid := decodeMask64(d)
+			if mb != 0 || !valid {
+				c.ctxt.diag("invalid mask for rotate: %x (start != 0)\n%v", u64(d), p)
+			}
+			o1 = AOP_MDS(c.oprrr(p.as), u32(p.to.reg), r, u32(p.from.reg), me)
+
+		// These opcodes use a shift count like the ppc64 asm, no mask conversion done
+		case ARLDICR, ARLDICRCC:
+			me := u32(d)
+			sh := c.regoff(&p.from)
+			if me < 0 || me > 63 || sh > 63 {
+				c.ctxt.diag("Invalid me or sh for RLDICR: %x %x\n%v", int(d), sh, p)
+			}
+			o1 = AOP_MD(c.oprrr(p.as), u32(p.to.reg), r, u32(sh), me)
+
+		case ARLDICL, ARLDICLCC, ARLDIC, ARLDICCC:
+			mb := u32(d)
+			sh := c.regoff(&p.from)
+			if mb < 0 || mb > 63 || sh > 63 {
+				c.ctxt.diag("Invalid mb or sh for RLDIC, RLDICL: %x %x\n%v", mb, sh, p)
+			}
+			o1 = AOP_MD(c.oprrr(p.as), u32(p.to.reg), r, u32(sh), mb)
+
+		case ACLRLSLDI:
+			// This is an extended mnemonic defined in the ISA section C.8.1
+			// clrlsldi ra,rs,b,n --> rldic ra,rs,n,b-n
+			// It maps onto RLDIC so is directly generated here based on the operands from
+			// the clrlsldi.
+			n := i32(d)
+			b := c.regoff(&p.from)
+			if n > b || b > 63 {
+				c.ctxt.diag("Invalid n or b for CLRLSLDI: %x %x\n%v", n, b, p)
+			}
+			o1 = AOP_MD(OP_RLDIC, u32(p.to.reg), r, u32(n), u32(b)-u32(n))
+
+		default:
+			c.ctxt.diag("unexpected op in rldc case\n%v", p)
+		}
+
+	case 16: /* bc bo,bi,bra */
+		a := 0
+
+		r := int(p.reg)
+
+		if p.from.Type == obj.type_CONST {
+			a = int(c.regoff(&p.from))
+		} else if p.from.Type == obj.type_REG {
+			if r != 0 {
+				c.ctxt.diag("unexpected register setting for branch with CR: %d\n", r)
+			}
+			// BI values for the CR
+			switch p.from.reg {
+			case REG_CR0:
+				r = BI_CR0
+			case REG_CR1:
+				r = BI_CR1
+			case REG_CR2:
+				r = BI_CR2
+			case REG_CR3:
+				r = BI_CR3
+			case REG_CR4:
+				r = BI_CR4
+			case REG_CR5:
+				r = BI_CR5
+			case REG_CR6:
+				r = BI_CR6
+			case REG_CR7:
+				r = BI_CR7
+			default:
+				c.ctxt.diag("unrecognized register: expecting CR\n")
+			}
+		}
+		v := i32(0)
+		if p.to.target() != nil {
+			v = i32(p.to.target().pc - p.pc)
+		}
+		if v&03 != 0 {
+			c.ctxt.diag("odd branch target address\n%v", p)
+			v &^= 03
+		}
+
+		if v < -(1<<16) || v >= 1<<15 {
+			c.ctxt.diag("branch too far\n%v", p)
+		}
+		o1 = OP_BC(c.opirr(p.as), u32(a), u32(r), u32(v), 0)
+
+	case 17:
+		var bo i32
+		bi := int(p.reg)
+
+		if p.from.reg == REG_CR {
+			c.ctxt.diag("unrecognized register: expected CR0-CR7\n")
+		}
+		bi = int(p.from.reg&0x7) * 4
+
+		bo = BO_BCR
+
+		switch p.as {
+		case ABLT:
+			bi += BI_LT
+		case ABGT:
+			bi += BI_GT
+		case ABEQ:
+			bi += BI_EQ
+		case ABNE:
+			bo = BO_NOTBCR
+			bi += BI_EQ
+		case ABLE:
+			bo = BO_NOTBCR
+			bi += BI_GT
+		case ABGE:
+			bo = BO_NOTBCR
+			bi += BI_LT
+		case ABVS:
+			bi += BI_FU
+		case ABVC:
+			bo = BO_NOTBCR
+			bi += BI_FU
+		default:
+			c.ctxt.diag("unexpected instruction: expecting BGT, BEQ, BNE, BLE, BGE, BVS, BVC \n%v", p)
+
+		}
+		if oclass(&p.to) == c_LR {
+			o1 = OPVCC(19, 16, 0, 0)
+		} else {
+			c.ctxt.diag("bad optab entry (17): %d\n%v", p.to.class, p)
+		}
+
+		o1 = OP_BCR(o1, u32(bo), u32(bi))
+
+	case 18: /* br/bl (lr/ctr); bc/bcl bo,bi,(lr/ctr) */
+		var v i32
+		var bh u32 = 0
+		if p.as == ABC || p.as == ABCL {
+			v = c.regoff(&p.from) & 31
+		} else {
+			v = 20 /* unconditional */
+		}
+		r := int(p.reg)
+		if r == 0 {
+			r = 0
+		}
+		switch oclass(&p.to) {
+		case c_CTR:
+			o1 = OPVCC(19, 528, 0, 0)
+
+		case c_LR:
+			o1 = OPVCC(19, 16, 0, 0)
+
+		default:
+			c.ctxt.diag("bad optab entry (18): %d\n%v", p.to.class, p)
+			v = 0
+		}
+
+		// Insert optional branch hint for bclr[l]/bcctr[l]
+		if p.from3Type() != obj.type_NONE {
+			bh = u32(p.getFrom3().offset)
+			if bh == 2 || bh > 3 {
+				log.fatalf("BH must be 0,1,3 for %v", p)
+			}
+			o1 |= bh << 11
+		}
+
+		if p.as == ABL || p.as == ABCL {
+			o1 |= 1
+		}
+		o1 = OP_BCR(o1, u32(v), u32(r))
+
+	case 19: /* mov $lcon,r ==> cau+or */
+		d := c.vregoff(&p.from)
+		if o.ispfx {
+			o1, o2 = pfxadd(p.to.reg, REG_R0, PFX_R_ABS, d)
+		} else {
+			o1 = loadu32(int(p.to.reg), d)
+			o2 = LOP_IRR(OP_ORI, u32(p.to.reg), u32(p.to.reg), u32(i32(d)))
+		}
+
+	case 20: /* add $ucon,,r | addis $addcon,r,r */
+		v := c.regoff(&p.from)
+
+		r := int(p.reg)
+		if r == 0 {
+			r = int(p.to.reg)
+		}
+		o1 = AOP_IRR(c.opirr(p.as), u32(p.to.reg), u32(r), u32(v))
+
+	case 21: /* or $u32con,rx[,ry] => oris + ori (similar for xor) */
+		var opu, opl u32
+		r := u32(p.reg)
+		if r == 0 {
+			r = u32(p.to.reg)
+		}
+		switch p.as {
+		case AOR:
+			opu, opl = OP_ORIS, OP_ORI
+		case AXOR:
+			opu, opl = OP_XORIS, OP_XORI
+		default:
+			c.ctxt.diag("unhandled opcode.\n%v", p)
+		}
+		o1 = LOP_IRR(opu, u32(p.to.reg), r, u32(p.from.offset>>16))
+		o2 = LOP_IRR(opl, u32(p.to.reg), u32(p.to.reg), u32(p.from.offset)&0xFFFF)
+
+	case 22: /* add $lcon/$andcon,r1,r2 ==> oris+ori+add/ori+add, add $s34con,r1 ==> addis+ori+slw+ori+add */
+		if p.to.reg == REGTMP || p.reg == REGTMP {
+			c.ctxt.diag("can't synthesize large constant\n%v", p)
+		}
+		d := c.vregoff(&p.from)
+		r := int(p.reg)
+		if r == 0 {
+			r = int(p.to.reg)
+		}
+		if p.from.sym != nil {
+			c.ctxt.diag("%v is not supported", p)
+		}
+		if o.ispfx {
+			o1, o2 = pfxadd(p.to.reg, i16(r), PFX_R_ABS, d)
+		} else if o.size == 8 {
+			o1 = LOP_IRR(OP_ORI, REGTMP, REGZERO, u32(i32(d)))          // tmp = uint16(d)
+			o2 = AOP_RRR(c.oprrr(p.as), u32(p.to.reg), REGTMP, u32(r)) // to = tmp + from
+		} else if o.size == 12 {
+			// Note, o1 is ADDIS if d is negative, ORIS otherwise.
+			o1 = loadu32(REGTMP, d)                                          // tmp = d & 0xFFFF0000
+			o2 = loadl16(REGTMP, d)                                          // tmp |= d & 0xFFFF
+			o3 = AOP_RRR(c.oprrr(p.as), u32(p.to.reg), REGTMP, u32(r)) // to = from + tmp
+		} else {
+			// For backwards compatibility with GOPPC64 < 10, generate 34b constants in register.
+			o1 = LOP_IRR(OP_ADDIS, REGZERO, REGTMP, u32(d>>32)) // tmp = sign_extend((d>>32)&0xFFFF0000)
+			o2 = loadl16(REGTMP, d>>16)                            // tmp |= (d>>16)&0xFFFF
+			o3 = AOP_MD(OP_RLDICR, REGTMP, REGTMP, 16, 63-16)      // tmp <<= 16
+			o4 = loadl16(REGTMP, i64(u16(d)))                 // tmp |= d&0xFFFF
+			o5 = AOP_RRR(c.oprrr(p.as), u32(p.to.reg), REGTMP, u32(r))
+		}
+
+	case 23: /* and $lcon/$addcon,r1,r2 ==> oris+ori+and/addi+and */
+		if p.to.reg == REGTMP || p.reg == REGTMP {
+			c.ctxt.diag("can't synthesize large constant\n%v", p)
+		}
+		d := c.vregoff(&p.from)
+		r := int(p.reg)
+		if r == 0 {
+			r = int(p.to.reg)
+		}
+
+		// With S16CON operand, generate 2 instructions using ADDI for signed value,
+		// with 32CON operand generate 3 instructions.
+		if o.size == 8 {
+			o1 = LOP_IRR(OP_ADDI, REGZERO, REGTMP, u32(i32(d)))
+			o2 = LOP_RRR(c.oprrr(p.as), u32(p.to.reg), REGTMP, u32(r))
+		} else {
+			o1 = loadu32(REGTMP, d)
+			o2 = loadl16(REGTMP, d)
+			o3 = LOP_RRR(c.oprrr(p.as), u32(p.to.reg), REGTMP, u32(r))
+		}
+		if p.from.sym != nil {
+			c.ctxt.diag("%v is not supported", p)
+		}
+
+	case 24: /* lfd fA,float64(0) -> xxlxor xsA,xsaA,xsaA + fneg for -0 */
+		o1 = AOP_XX3I(c.oprrr(AXXLXOR), u32(p.to.reg), u32(p.to.reg), u32(p.to.reg), u32(0))
+		// This is needed for -0.
+		if o.size == 8 {
+			o2 = AOP_RRR(c.oprrr(AFNEG), u32(p.to.reg), 0, u32(p.to.reg))
+		}
+
+	case 25:
+		/* sld[.] $sh,rS,rA -> rldicr[.] $sh,rS,mask(0,63-sh),rA; srd[.] -> rldicl */
+		v := c.regoff(&p.from)
+
+		if v < 0 {
+			v = 0
+		} else if v > 63 {
+			v = 63
+		}
+		r := int(p.reg)
+		if r == 0 {
+			r = int(p.to.reg)
+		}
+		var a int
+		op := u32(0)
+		switch p.as {
+		case ASLD, ASLDCC:
+			a = int(63 - v)
+			op = OP_RLDICR
+
+		case ASRD, ASRDCC:
+			a = int(v)
+			v = 64 - v
+			op = OP_RLDICL
+		case AROTL:
+			a = int(0)
+			op = OP_RLDICL
+		case AEXTSWSLI, AEXTSWSLICC:
+			a = int(v)
+		default:
+			c.ctxt.diag("unexpected op in sldi case\n%v", p)
+			a = 0
+			o1 = 0
+		}
+
+		if p.as == AEXTSWSLI || p.as == AEXTSWSLICC {
+			o1 = AOP_EXTSWSLI(OP_EXTSWSLI, u32(r), u32(p.to.reg), u32(v))
+
+		} else {
+			o1 = AOP_MD(op, u32(p.to.reg), u32(r), u32(v), u32(a))
+		}
+		if p.as == ASLDCC || p.as == ASRDCC || p.as == AEXTSWSLICC {
+			o1 |= 1 // Set the condition code bit
+		}
+
+	case 26: /* mov $lsext/auto/oreg,,r2 ==> addis+addi */
+		v := c.vregoff(&p.from)
+		r := int(p.from.reg)
+		var rel *obj.Reloc
+
+		switch p.from.name {
+		case obj.name_EXTERN, obj.name_STATIC:
+			// Load a 32 bit constant, or relocation depending on if a symbol is attached
+			var rel1 obj.Reloc
+			o1, o2, rel1 = c.symbolAccess(p.from.sym, v, p.to.reg, OP_ADDI, true)
+			rel = &rel1
+		default:
+			// Add a 32 bit offset to a register.
+			o1 = AOP_IRR(OP_ADDIS, u32(p.to.reg), u32(r), u32(high16adjusted(i32(v))))
+			o2 = AOP_IRR(OP_ADDI, u32(p.to.reg), u32(p.to.reg), u32(v))
+		}
+
+		if o.ispfx {
+			if rel == nil {
+				o1, o2 = pfxadd(p.to.reg, i16(r), PFX_R_ABS, v)
+			} else {
+				o1, o2 = pfxadd(p.to.reg, REG_R0, PFX_R_PCREL, 0)
+				rel.Type = objabi.r_ADDRPOWER_PCREL34
+			}
+		}
+		if rel != nil {
+			c.cursym.addRel(c.ctxt, *rel)
+		}
+
+	case 27: /* subc ra,$simm,rd => subfic rd,ra,$simm */
+		v := c.regoff(p.getFrom3())
+
+		r := int(p.from.reg)
+		o1 = AOP_IRR(c.opirr(p.as), u32(p.to.reg), u32(r), u32(v))
+
+	case 28: /* subc r1,$lcon,r2 ==> cau+or+subfc */
+		if p.to.reg == REGTMP || p.from.reg == REGTMP {
+			c.ctxt.diag("can't synthesize large constant\n%v", p)
+		}
+		v := c.vregoff(p.getFrom3())
+		o1 = AOP_IRR(OP_ADDIS, REGTMP, REGZERO, u32(v)>>16)
+		o2 = loadl16(REGTMP, v)
+		o3 = AOP_RRR(c.oprrr(p.as), u32(p.to.reg), u32(p.from.reg), REGTMP)
+		if p.from.sym != nil {
+			c.ctxt.diag("%v is not supported", p)
+		}
+
+	case 29: /* rldic[lr]? $sh,s,$mask,a -- left, right, plain give different masks */
+		sh := u32(c.regoff(&p.from))
+		d := c.vregoff(p.getFrom3())
+		mb, me, valid := decodeMask64(d)
+		var a u32
+		switch p.as {
+		case ARLDC, ARLDCCC:
+			a = mb
+			if me != (63-sh) || !valid {
+				c.ctxt.diag("invalid mask for shift: %016x (mb=%d,me=%d) (shift %d)\n%v", u64(d), mb, me, sh, p)
+			}
+
+		case ARLDCL, ARLDCLCC:
+			a = mb
+			if mb != 63 || !valid {
+				c.ctxt.diag("invalid mask for shift: %016x (mb=%d,me=%d) (shift %d)\n%v", u64(d), mb, me, sh, p)
+			}
+
+		case ARLDCR, ARLDCRCC:
+			a = me
+			if mb != 0 || !valid {
+				c.ctxt.diag("invalid mask for shift: %016x (mb=%d,me=%d) (shift %d)\n%v", u64(d), mb, me, sh, p)
+			}
+
+		default:
+			c.ctxt.diag("unexpected op in rldic case\n%v", p)
+		}
+		o1 = AOP_MD(c.opirr(p.as), u32(p.to.reg), u32(p.reg), sh, a)
+
+	case 30: /* rldimi $sh,s,$mask,a */
+		sh := u32(c.regoff(&p.from))
+		d := c.vregoff(p.getFrom3())
+
+		// Original opcodes had mask operands which had to be converted to a shift count as expected by
+		// the ppc64 asm.
+		switch p.as {
+		case ARLDMI, ARLDMICC:
+			mb, me, valid := decodeMask64(d)
+			if me != (63-sh) || !valid {
+				c.ctxt.diag("invalid mask for shift: %x %x (shift %d)\n%v", u64(d), me, sh, p)
+			}
+			o1 = AOP_MD(c.opirr(p.as), u32(p.to.reg), u32(p.reg), sh, mb)
+
+		// Opcodes with shift count operands.
+		case ARLDIMI, ARLDIMICC:
+			o1 = AOP_MD(c.opirr(p.as), u32(p.to.reg), u32(p.reg), sh, u32(d))
+		}
+
+	case 31: /* dword */
+		d := c.vregoff(&p.from)
+
+		if c.ctxt.arch.arch.byteOrder == binary.bigEndian {
+			o1 = u32(d >> 32)
+			o2 = u32(d)
+		} else {
+			o1 = u32(d)
+			o2 = u32(d >> 32)
+		}
+
+		if p.from.sym != nil {
+			c.cursym.addRel(c.ctxt, obj.Reloc(
+				Type: objabi.r_ADDR,
+				off:  i32(c.pc),
+				siz:  8,
+				sym:  p.from.sym,
+				add:  p.from.offset,
+			))
+			o2 = 0
+			o1 = o2
+		}
+
+	case 32: /* fmul frc,fra,frd */
+		r := int(p.reg)
+
+		if r == 0 {
+			r = int(p.to.reg)
+		}
+		o1 = AOP_RRR(c.oprrr(p.as), u32(p.to.reg), u32(r), 0) | (u32(p.from.reg)&31)<<6
+
+	case 33: /* fabs [frb,]frd; fmr. frb,frd */
+		r := int(p.from.reg)
+
+		if oclass(&p.from) == c_NONE {
+			r = int(p.to.reg)
+		}
+		o1 = AOP_RRR(c.oprrr(p.as), u32(p.to.reg), 0, u32(r))
+
+	case 34: /* FMADDx fra,frb,frc,frt (t=a*c±b) */
+		o1 = AOP_RRR(c.oprrr(p.as), u32(p.to.reg), u32(p.from.reg), u32(p.reg)) | (u32(p.getFrom3().reg)&31)<<6
+
+	case 35: /* mov r,lext/lauto/loreg ==> cau $(v>>16),sb,r'; store o(r') */
+		v := c.regoff(&p.to)
+		r := int(p.to.reg)
+		// Offsets in DS form stores must be a multiple of 4
+		if o.ispfx {
+			o1, o2 = pfxstore(p.as, p.from.reg, i16(r), PFX_R_ABS)
+			o1 |= u32((v >> 16) & 0x3FFFF)
+			o2 |= u32(v & 0xFFFF)
+		} else {
+			inst := c.opstore(p.as)
+			if c.opform(inst) == DS_FORM && v&0x3 != 0 {
+				log.fatalf("invalid offset for DS form load/store %v", p)
+			}
+			o1 = AOP_IRR(OP_ADDIS, REGTMP, u32(r), u32(high16adjusted(v)))
+			o2 = AOP_IRR(inst, u32(p.from.reg), REGTMP, u32(v))
+		}
+
+	case 36: /* mov b/bz/h/hz lext/lauto/lreg,r ==> lbz+extsb/lbz/lha/lhz etc */
+		v := c.regoff(&p.from)
+		r := int(p.from.reg)
+
+		if o.ispfx {
+			o1, o2 = pfxload(p.as, p.to.reg, i16(r), PFX_R_ABS)
+			o1 |= u32((v >> 16) & 0x3FFFF)
+			o2 |= u32(v & 0xFFFF)
+		} else {
+			if o.a6 == c_REG {
+				// Reuse the base register when loading a GPR (C_REG) to avoid
+				// using REGTMP (R31) when possible.
+				o1 = AOP_IRR(OP_ADDIS, u32(p.to.reg), u32(r), u32(high16adjusted(v)))
+				o2 = AOP_IRR(c.opload(p.as), u32(p.to.reg), u32(p.to.reg), u32(v))
+			} else {
+				o1 = AOP_IRR(OP_ADDIS, u32(REGTMP), u32(r), u32(high16adjusted(v)))
+				o2 = AOP_IRR(c.opload(p.as), u32(p.to.reg), u32(REGTMP), u32(v))
+			}
+		}
+
+		// Sign extend MOVB if needed
+		o3 = LOP_RRR(OP_EXTSB, u32(p.to.reg), u32(p.to.reg), 0)
+
+	case 40: /* word */
+		o1 = u32(c.regoff(&p.from))
+
+	case 41: /* stswi */
+		if p.to.Type == obj.type_MEM && p.to.index == 0 && p.to.offset != 0 {
+			c.ctxt.diag("Invalid addressing mode used in index type instruction: %v", p.as)
+		}
+
+		o1 = AOP_RRR(c.opirr(p.as), u32(p.from.reg), u32(p.to.reg), 0) | (u32(c.regoff(p.getFrom3()))&0x7F)<<11
+
+	case 42: /* lswi */
+		if p.from.Type == obj.type_MEM && p.from.index == 0 && p.from.offset != 0 {
+			c.ctxt.diag("Invalid addressing mode used in index type instruction: %v", p.as)
+		}
+		o1 = AOP_RRR(c.opirr(p.as), u32(p.to.reg), u32(p.from.reg), 0) | (u32(c.regoff(p.getFrom3()))&0x7F)<<11
+
+	case 43: /* data cache instructions: op (Ra+[Rb]), [th|l] */
+		/* TH field for dcbt/dcbtst: */
+		/* 0 = Block access - program will soon access EA. */
+		/* 8-15 = Stream access - sequence of access (data stream). See section 4.3.2 of the ISA for details. */
+		/* 16 = Block access - program will soon make a transient access to EA. */
+		/* 17 = Block access - program will not access EA for a long time. */
+
+		/* L field for dcbf: */
+		/* 0 = invalidates the block containing EA in all processors. */
+		/* 1 = same as 0, but with limited scope (i.e. block in the current processor will not be reused soon). */
+		/* 3 = same as 1, but with even more limited scope (i.e. block in the current processor primary cache will not be reused soon). */
+		if p.to.Type == obj.type_NONE {
+			o1 = AOP_RRR(c.oprrr(p.as), 0, u32(p.from.index), u32(p.from.reg))
+		} else {
+			th := c.regoff(&p.to)
+			o1 = AOP_RRR(c.oprrr(p.as), u32(th), u32(p.from.index), u32(p.from.reg))
+		}
+
+	case 44: /* indexed store */
+		o1 = AOP_RRR(c.opstorex(p.as), u32(p.from.reg), u32(p.to.index), u32(p.to.reg))
+
+	case 45: /* indexed load */
+		switch p.as {
+		/* The assembler accepts a 4-operand l*arx instruction. The fourth operand is an Exclusive Access Hint (EH) */
+		/* The EH field can be used as a lock acquire/release hint as follows: */
+		/* 0 = Atomic Update (fetch-and-operate or similar algorithm) */
+		/* 1 = Exclusive Access (lock acquire and release) */
+		case ALBAR, ALHAR, ALWAR, ALDAR:
+			if p.from3Type() != obj.type_NONE {
+				eh := int(c.regoff(p.getFrom3()))
+				if eh > 1 {
+					c.ctxt.diag("illegal EH field\n%v", p)
+				}
+				o1 = AOP_RRRI(c.oploadx(p.as), u32(p.to.reg), u32(p.from.index), u32(p.from.reg), u32(eh))
+			} else {
+				o1 = AOP_RRR(c.oploadx(p.as), u32(p.to.reg), u32(p.from.index), u32(p.from.reg))
+			}
+		default:
+			o1 = AOP_RRR(c.oploadx(p.as), u32(p.to.reg), u32(p.from.index), u32(p.from.reg))
+		}
+	case 46: /* plain op */
+		o1 = c.oprrr(p.as)
+
+	case 47: /* op Ra, Rd; also op [Ra,] Rd */
+		r := int(p.from.reg)
+
+		if r == 0 {
+			r = int(p.to.reg)
+		}
+		o1 = AOP_RRR(c.oprrr(p.as), u32(p.to.reg), u32(r), 0)
+
+	case 48: /* op Rs, Ra */
+		r := int(p.from.reg)
+
+		if r == 0 {
+			r = int(p.to.reg)
+		}
+		o1 = LOP_RRR(c.oprrr(p.as), u32(p.to.reg), u32(r), 0)
+
+	case 49: /* op Rb; op $n, Rb */
+		if p.from.Type != obj.type_REG { /* tlbie $L, rB */
+			v := c.regoff(&p.from) & 1
+			o1 = AOP_RRR(c.oprrr(p.as), 0, 0, u32(p.to.reg)) | u32(v)<<21
+		} else {
+			o1 = AOP_RRR(c.oprrr(p.as), 0, 0, u32(p.from.reg))
+		}
+
+	case 50: /* rem[u] r1[,r2],r3 */
+		r := int(p.reg)
+
+		if r == 0 {
+			r = int(p.to.reg)
+		}
+		v := c.oprrr(p.as)
+		t := v & (1<<10 | 1) /* OE|Rc */
+		o1 = AOP_RRR(v&^t, REGTMP, u32(r), u32(p.from.reg))
+		o2 = AOP_RRR(OP_MULLW, REGTMP, REGTMP, u32(p.from.reg))
+		o3 = AOP_RRR(OP_SUBF|t, u32(p.to.reg), REGTMP, u32(r))
+		if p.as == AREMU {
+			o4 = o3
+
+			/* Clear top 32 bits */
+			o3 = OP_RLW(OP_RLDIC, REGTMP, REGTMP, 0, 0, 0) | 1<<5
+		}
+
+	case 51: /* remd[u] r1[,r2],r3 */
+		r := int(p.reg)
+
+		if r == 0 {
+			r = int(p.to.reg)
+		}
+		v := c.oprrr(p.as)
+		t := v & (1<<10 | 1) /* OE|Rc */
+		o1 = AOP_RRR(v&^t, REGTMP, u32(r), u32(p.from.reg))
+		o2 = AOP_RRR(OP_MULLD, REGTMP, REGTMP, u32(p.from.reg))
+		o3 = AOP_RRR(OP_SUBF|t, u32(p.to.reg), REGTMP, u32(r))
+		/* cases 50,51: removed; can be reused. */
+
+		/* cases 50,51: removed; can be reused. */
+
+	case 52: /* mtfsbNx cr(n) */
+		v := c.regoff(&p.from) & 31
+
+		o1 = AOP_RRR(c.oprrr(p.as), u32(v), 0, 0)
+
+	case 53: /* mffsX ,fr1 */
+		o1 = AOP_RRR(OP_MFFS, u32(p.to.reg), 0, 0)
+
+	case 55: /* op Rb, Rd */
+		o1 = AOP_RRR(c.oprrr(p.as), u32(p.to.reg), 0, u32(p.from.reg))
+
+	case 56: /* sra $sh,[s,]a; srd $sh,[s,]a */
+		v := c.regoff(&p.from)
+
+		r := int(p.reg)
+		if r == 0 {
+			r = int(p.to.reg)
+		}
+		o1 = AOP_RRR(c.opirr(p.as), u32(r), u32(p.to.reg), u32(v)&31)
+		if (p.as == ASRAD || p.as == ASRADCC) && (v&0x20 != 0) {
+			o1 |= 1 << 1 /* mb[5] */
+		}
+
+	case 57: /* slw $sh,[s,]a -> rlwinm ... */
+		v := c.regoff(&p.from)
+
+		r := int(p.reg)
+		if r == 0 {
+			r = int(p.to.reg)
+		}
+
+		/*
+			 * Let user (gs) shoot himself in the foot.
+			 * qc has already complained.
+			 *
+			if(v < 0 || v > 31)
+				ctxt->diag("illegal shift %ld\n%v", v, p);
+		*/
+		if v < 0 {
+			v = 0
+		} else if v > 32 {
+			v = 32
+		}
+		var mask [2]u8
+		switch p.as {
+		case AROTLW:
+			mask[0], mask[1] = 0, 31
+		case ASRW, ASRWCC:
+			mask[0], mask[1] = u8(v), 31
+			v = 32 - v
+		default:
+			mask[0], mask[1] = 0, u8(31-v)
+		}
+		o1 = OP_RLW(OP_RLWINM, u32(p.to.reg), u32(r), u32(v), u32(mask[0]), u32(mask[1]))
+		if p.as == ASLWCC || p.as == ASRWCC {
+			o1 |= 1 // set the condition code
+		}
+
+	case 58: /* logical $andcon,[s],a */
+		v := c.regoff(&p.from)
+
+		r := int(p.reg)
+		if r == 0 {
+			r = int(p.to.reg)
+		}
+		o1 = LOP_IRR(c.opirr(p.as), u32(p.to.reg), u32(r), u32(v))
+
+	case 60: /* tw to,a,b */
+		r := int(c.regoff(&p.from) & 31)
+
+		o1 = AOP_RRR(c.oprrr(p.as), u32(r), u32(p.reg), u32(p.to.reg))
+
+	case 61: /* tw to,a,$simm */
+		r := int(c.regoff(&p.from) & 31)
+
+		v := c.regoff(&p.to)
+		o1 = AOP_IRR(c.opirr(p.as), u32(r), u32(p.reg), u32(v))
+
+	case 62: /* clrlslwi $sh,s,$mask,a */
+		v := c.regoff(&p.from)
+		n := c.regoff(p.getFrom3())
+		// This is an extended mnemonic described in the ISA C.8.2
+		// clrlslwi ra,rs,b,n -> rlwinm ra,rs,n,b-n,31-n
+		// It maps onto rlwinm which is directly generated here.
+		if n > v || v >= 32 {
+			c.ctxt.diag("Invalid n or b for CLRLSLWI: %x %x\n%v", v, n, p)
+		}
+
+		o1 = OP_RLW(OP_RLWINM, u32(p.to.reg), u32(p.reg), u32(n), u32(v-n), u32(31-n))
+
+	case 63: /* rlwimi/rlwnm/rlwinm [$sh,b],s,[$mask or mb,me],a*/
+		var mb, me u32
+		if len(p.restArgs) == 1 { // Mask needs decomposed into mb and me.
+			var valid bool
+			// Note, optab rules ensure $mask is a 32b constant.
+			mb, me, valid = decodeMask32(u32(p.restArgs[0].addr.offset))
+			if !valid {
+				c.ctxt.diag("cannot generate mask #%x\n%v", u64(p.restArgs[0].addr.offset), p)
+			}
+		} else { // Otherwise, mask is already passed as mb and me in RestArgs.
+			mb, me = u32(p.restArgs[0].addr.offset), u32(p.restArgs[1].addr.offset)
+		}
+		if p.from.Type == obj.type_CONST {
+			o1 = OP_RLW(c.opirr(p.as), u32(p.to.reg), u32(p.reg), u32(p.from.offset), mb, me)
+		} else {
+			o1 = OP_RLW(c.oprrr(p.as), u32(p.to.reg), u32(p.reg), u32(p.from.reg), mb, me)
+		}
+
+	case 64: /* mtfsf fr[, $m] {,fpcsr} */
+		var v i32
+		if p.from3Type() != obj.type_NONE {
+			v = c.regoff(p.getFrom3()) & 255
+		} else {
+			v = 255
+		}
+		o1 = OP_MTFSF | u32(v)<<17 | u32(p.from.reg)<<11
+
+	case 65: /* MOVFL $imm,FPSCR(n) => mtfsfi crfd,imm */
+		if p.to.reg == 0 {
+			c.ctxt.diag("must specify FPSCR(n)\n%v", p)
+		}
+		o1 = OP_MTFSFI | (u32(p.to.reg)&15)<<23 | (u32(c.regoff(&p.from))&31)<<12
+
+	case 66: /* mov spr,r1; mov r1,spr */
+		var r int
+		var v i32
+		if REG_R0 <= p.from.reg && p.from.reg <= REG_R31 {
+			r = int(p.from.reg)
+			v = i32(p.to.reg)
+			o1 = OPVCC(31, 467, 0, 0) /* mtspr */
+		} else {
+			r = int(p.to.reg)
+			v = i32(p.from.reg)
+			o1 = OPVCC(31, 339, 0, 0) /* mfspr */
+		}
+
+		o1 = AOP_RRR(o1, u32(r), 0, 0) | (u32(v)&0x1f)<<16 | ((u32(v)>>5)&0x1f)<<11
+
+	case 67: /* mcrf crfD,crfS */
+		if p.from.reg == REG_CR || p.to.reg == REG_CR {
+			c.ctxt.diag("CR argument must be a conditional register field (CR0-CR7)\n%v", p)
+		}
+		o1 = AOP_RRR(OP_MCRF, ((u32(p.to.reg) & 7) << 2), ((u32(p.from.reg) & 7) << 2), 0)
+
+	case 68: /* mfcr rD; mfocrf CRM,rD */
+		o1 = AOP_RRR(OP_MFCR, u32(p.to.reg), 0, 0) /*  form, whole register */
+		if p.from.reg != REG_CR {
+			v := u32(1) << uint(7-(p.from.reg&7)) /* CR(n) */
+			o1 |= 1<<20 | v<<12                      /* new form, mfocrf */
+		}
+
+	case 69: /* mtcrf CRM,rS, mtocrf CRx,rS */
+		var v u32
+		if p.to.reg == REG_CR {
+			v = 0xff
+		} else if p.to.offset != 0 { // MOVFL gpr, constant
+			v = u32(p.to.offset)
+		} else { // p.To.Reg == REG_CRx
+			v = 1 << uint(7-(p.to.reg&7))
+		}
+		// Use mtocrf form if only one CR field moved.
+		if bits.onesCount32(v) == 1 {
+			v |= 1 << 8
+		}
+
+		o1 = AOP_RRR(OP_MTCRF, u32(p.from.reg), 0, 0) | v<<12
+
+	case 70: /* cmp* r,r,cr or cmp*i r,i,cr or fcmp f,f,cr or cmpeqb r,r */
+		r := u32(p.reg&7) << 2
+		if p.to.Type == obj.type_CONST {
+			o1 = AOP_IRR(c.opirr(p.as), r, u32(p.from.reg), u32(u16(p.to.offset)))
+		} else {
+			o1 = AOP_RRR(c.oprrr(p.as), r, u32(p.from.reg), u32(p.to.reg))
+		}
+
+	case 72: /* slbmte (Rb+Rs -> slb[Rb]) -> Rs, Rb */
+		o1 = AOP_RRR(c.oprrr(p.as), u32(p.from.reg), 0, u32(p.to.reg))
+
+	case 73: /* mcrfs crfD,crfS */
+		if p.from.Type != obj.type_REG || p.from.reg != REG_FPSCR || p.to.Type != obj.type_REG || p.to.reg < REG_CR0 || REG_CR7 < p.to.reg {
+			c.ctxt.diag("illegal FPSCR/CR field number\n%v", p)
+		}
+		o1 = AOP_RRR(OP_MCRFS, ((u32(p.to.reg) & 7) << 2), ((0 & 7) << 2), 0)
+
+	case 77: /* syscall $scon, syscall Rx */
+		if p.from.Type == obj.type_CONST {
+			if p.from.offset > BIG || p.from.offset < -BIG {
+				c.ctxt.diag("illegal syscall, sysnum too large: %v", p)
+			}
+			o1 = AOP_IRR(OP_ADDI, REGZERO, REGZERO, u32(p.from.offset))
+		} else if p.from.Type == obj.type_REG {
+			o1 = LOP_RRR(OP_OR, REGZERO, u32(p.from.reg), u32(p.from.reg))
+		} else {
+			c.ctxt.diag("illegal syscall: %v", p)
+			o1 = 0x7fe00008 // trap always
+		}
+
+		o2 = c.oprrr(p.as)
+		o3 = AOP_RRR(c.oprrr(AXOR), REGZERO, REGZERO, REGZERO) // XOR R0, R0
+
+	case 78: /* undef */
+		o1 = 0 /* "An instruction consisting entirely of binary 0s is guaranteed
+		   always to be an illegal instruction."  */
+
+	/* relocation operations */
+	case 74:
+		v := c.vregoff(&p.to)
+		// Offsets in DS form stores must be a multiple of 4
+		inst := c.opstore(p.as)
+
+		// Can't reuse base for store instructions.
+		var rel obj.Reloc
+		o1, o2, rel = c.symbolAccess(p.to.sym, v, p.from.reg, inst, false)
+
+		// Rewrite as a prefixed store if supported.
+		if o.ispfx {
+			o1, o2 = pfxstore(p.as, p.from.reg, REG_R0, PFX_R_PCREL)
+			rel.Type = objabi.r_ADDRPOWER_PCREL34
+		} else if c.opform(inst) == DS_FORM && v&0x3 != 0 {
+			log.fatalf("invalid offset for DS form load/store %v", p)
+		}
+		c.cursym.addRel(c.ctxt, rel)
+
+	case 75: // 32 bit offset symbol loads (got/toc/addr)
+		v := p.from.offset
+
+		// Offsets in DS form loads must be a multiple of 4
+		inst := c.opload(p.as)
+		var rel obj.Reloc
+		switch p.from.name {
+		case obj.name_GOTREF, obj.name_TOCREF:
+			if v != 0 {
+				c.ctxt.diag("invalid offset for GOT/TOC access %v", p)
+			}
+			o1 = AOP_IRR(OP_ADDIS, u32(p.to.reg), REG_R2, 0)
+			o2 = AOP_IRR(inst, u32(p.to.reg), u32(p.to.reg), 0)
+			rel.off = i32(c.pc)
+			rel.siz = 8
+			rel.sym = p.from.sym
+			switch p.from.name {
+			case obj.name_GOTREF:
+				rel.Type = objabi.r_ADDRPOWER_GOT
+			case obj.name_TOCREF:
+				rel.Type = objabi.r_ADDRPOWER_TOCREL_DS
+			}
+		default:
+			reuseBaseReg := o.a6 == c_REG
+			// Reuse To.Reg as base register if it is a GPR.
+			o1, o2, rel = c.symbolAccess(p.from.sym, v, p.to.reg, inst, reuseBaseReg)
+		}
+
+		// Convert to prefixed forms if supported.
+		if o.ispfx {
+			switch rel.Type {
+			case objabi.r_ADDRPOWER, objabi.r_ADDRPOWER_DS,
+				objabi.r_ADDRPOWER_TOCREL, objabi.r_ADDRPOWER_TOCREL_DS:
+				o1, o2 = pfxload(p.as, p.to.reg, REG_R0, PFX_R_PCREL)
+				rel.Type = objabi.r_ADDRPOWER_PCREL34
+			case objabi.r_POWER_TLS_IE:
+				o1, o2 = pfxload(p.as, p.to.reg, REG_R0, PFX_R_PCREL)
+				rel.Type = objabi.r_POWER_TLS_IE_PCREL34
+			case objabi.r_ADDRPOWER_GOT:
+				o1, o2 = pfxload(p.as, p.to.reg, REG_R0, PFX_R_PCREL)
+				rel.Type = objabi.r_ADDRPOWER_GOT_PCREL34
+			default:
+				// We've failed to convert a TOC-relative relocation to a PC-relative one.
+				log.fatalf("Unable convert TOC-relative relocation %v to PC-relative", rel.Type)
+			}
+		} else if c.opform(inst) == DS_FORM && v&0x3 != 0 {
+			log.fatalf("invalid offset for DS form load/store %v", p)
+		}
+		c.cursym.addRel(c.ctxt, rel)
+
+		o3 = LOP_RRR(OP_EXTSB, u32(p.to.reg), u32(p.to.reg), 0)
+
+	case 79:
+		if p.from.offset != 0 {
+			c.ctxt.diag("invalid offset against tls var %v", p)
+		}
+		var typ objabi.RelocType
+		if !o.ispfx {
+			o1 = AOP_IRR(OP_ADDIS, u32(p.to.reg), REG_R13, 0)
+			o2 = AOP_IRR(OP_ADDI, u32(p.to.reg), u32(p.to.reg), 0)
+			typ = objabi.r_POWER_TLS_LE
+		} else {
+			o1, o2 = pfxadd(p.to.reg, REG_R13, PFX_R_ABS, 0)
+			typ = objabi.r_POWER_TLS_LE_TPREL34
+		}
+		c.cursym.addRel(c.ctxt, obj.Reloc(
+			Type: typ,
+			off:  i32(c.pc),
+			siz:  8,
+			sym:  p.from.sym,
+		))
+
+	case 80:
+		if p.from.offset != 0 {
+			c.ctxt.diag("invalid offset against tls var %v", p)
+		}
+		typ := objabi.r_POWER_TLS_IE
+		if !o.ispfx {
+			o1 = AOP_IRR(OP_ADDIS, u32(p.to.reg), REG_R2, 0)
+			o2 = AOP_IRR(c.opload(AMOVD), u32(p.to.reg), u32(p.to.reg), 0)
+		} else {
+			o1, o2 = pfxload(p.as, p.to.reg, REG_R0, PFX_R_PCREL)
+			typ = objabi.r_POWER_TLS_IE_PCREL34
+		}
+		c.cursym.addRel(c.ctxt, obj.Reloc(
+			Type: typ,
+			off:  i32(c.pc),
+			siz:  8,
+			sym:  p.from.sym,
+		))
+		o3 = AOP_RRR(OP_ADD, u32(p.to.reg), u32(p.to.reg), REG_R13)
+		c.cursym.addRel(c.ctxt, obj.Reloc(
+			Type: objabi.r_POWER_TLS,
+			off:  i32(c.pc) + 8,
+			siz:  4,
+			sym:  p.from.sym,
+		))
+
+	case 82: /* vector instructions, VX-form and VC-form */
+		if p.from.Type == obj.type_REG {
+			/* reg reg none OR reg reg reg */
+			/* 3-register operand order: VRA, VRB, VRT */
+			/* 2-register operand order: VRA, VRT */
+			o1 = AOP_RRR(c.oprrr(p.as), u32(p.to.reg), u32(p.from.reg), u32(p.reg))
+		} else if p.from3Type() == obj.type_CONST {
+			/* imm imm reg reg */
+			/* operand order: SIX, VRA, ST, VRT */
+			six := int(c.regoff(&p.from))
+			st := int(c.regoff(p.getFrom3()))
+			o1 = AOP_IIRR(c.opiirr(p.as), u32(p.to.reg), u32(p.reg), u32(st), u32(six))
+		} else if p.from3Type() == obj.type_NONE && p.reg != 0 {
+			/* imm reg reg */
+			/* operand order: UIM, VRB, VRT */
+			uim := int(c.regoff(&p.from))
+			o1 = AOP_VIRR(c.opirr(p.as), u32(p.to.reg), u32(p.reg), u32(uim))
+		} else {
+			/* imm reg */
+			/* operand order: SIM, VRT */
+			sim := int(c.regoff(&p.from))
+			o1 = AOP_IR(c.opirr(p.as), u32(p.to.reg), u32(sim))
+		}
+
+	case 83: /* vector instructions, VA-form */
+		if p.from.Type == obj.type_REG {
+			/* reg reg reg reg */
+			/* 4-register operand order: VRA, VRB, VRC, VRT */
+			o1 = AOP_RRRR(c.oprrr(p.as), u32(p.to.reg), u32(p.from.reg), u32(p.reg), u32(p.getFrom3().reg))
+		} else if p.from.Type == obj.type_CONST {
+			/* imm reg reg reg */
+			/* operand order: SHB, VRA, VRB, VRT */
+			shb := int(c.regoff(&p.from))
+			o1 = AOP_IRRR(c.opirrr(p.as), u32(p.to.reg), u32(p.reg), u32(p.getFrom3().reg), u32(shb))
+		}
+
+	case 84: // ISEL BC,RA,RB,RT -> isel rt,ra,rb,bc
+		bc := c.vregoff(&p.from)
+		if o.a1 == c_CRBIT {
+			// CR bit is encoded as a register, not a constant.
+			bc = i64(p.from.reg)
+		}
+
+		// rt = To.Reg, ra = p.Reg, rb = p.From3.Reg
+		o1 = AOP_ISEL(OP_ISEL, u32(p.to.reg), u32(p.reg), u32(p.getFrom3().reg), u32(bc))
+
+	case 85: /* vector instructions, VX-form */
+		/* reg none reg */
+		/* 2-register operand order: VRB, VRT */
+		o1 = AOP_RR(c.oprrr(p.as), u32(p.to.reg), u32(p.from.reg))
+
+	case 86: /* VSX indexed store, XX1-form */
+		/* reg reg reg */
+		/* 3-register operand order: XT, (RB)(RA*1) */
+		o1 = AOP_XX1(c.opstorex(p.as), u32(p.from.reg), u32(p.to.index), u32(p.to.reg))
+
+	case 87: /* VSX indexed load, XX1-form */
+		/* reg reg reg */
+		/* 3-register operand order: (RB)(RA*1), XT */
+		o1 = AOP_XX1(c.oploadx(p.as), u32(p.to.reg), u32(p.from.index), u32(p.from.reg))
+
+	case 88: /* VSX mfvsr* instructions, XX1-form XS,RA */
+		o1 = AOP_XX1(c.oprrr(p.as), u32(p.from.reg), u32(p.to.reg), u32(p.reg))
+
+	case 89: /* VSX instructions, XX2-form */
+		/* reg none reg OR reg imm reg */
+		/* 2-register operand order: XB, XT or XB, UIM, XT*/
+		uim := int(c.regoff(p.getFrom3()))
+		o1 = AOP_XX2(c.oprrr(p.as), u32(p.to.reg), u32(uim), u32(p.from.reg))
+
+	case 90: /* VSX instructions, XX3-form */
+		if p.from3Type() == obj.type_NONE {
+			/* reg reg reg */
+			/* 3-register operand order: XA, XB, XT */
+			o1 = AOP_XX3(c.oprrr(p.as), u32(p.to.reg), u32(p.from.reg), u32(p.reg))
+		} else if p.from3Type() == obj.type_CONST {
+			/* reg reg reg imm */
+			/* operand order: XA, XB, DM, XT */
+			dm := int(c.regoff(p.getFrom3()))
+			o1 = AOP_XX3I(c.oprrr(p.as), u32(p.to.reg), u32(p.from.reg), u32(p.reg), u32(dm))
+		}
+
+	case 91: /* VSX instructions, XX4-form */
+		/* reg reg reg reg */
+		/* 3-register operand order: XA, XB, XC, XT */
+		o1 = AOP_XX4(c.oprrr(p.as), u32(p.to.reg), u32(p.from.reg), u32(p.reg), u32(p.getFrom3().reg))
+
+	case 92: /* X-form instructions, 3-operands */
+		if p.to.Type == obj.type_CONST {
+			/* imm reg reg */
+			xf := i32(p.from.reg)
+			if REG_F0 <= xf && xf <= REG_F31 {
+				/* operand order: FRA, FRB, BF */
+				bf := int(c.regoff(&p.to)) << 2
+				o1 = AOP_RRR(c.opirr(p.as), u32(bf), u32(p.from.reg), u32(p.reg))
+			} else {
+				/* operand order: RA, RB, L */
+				l := int(c.regoff(&p.to))
+				o1 = AOP_RRR(c.opirr(p.as), u32(l), u32(p.from.reg), u32(p.reg))
+			}
+		} else if p.from3Type() == obj.type_CONST {
+			/* reg reg imm */
+			/* operand order: RB, L, RA */
+			l := int(c.regoff(p.getFrom3()))
+			o1 = AOP_RRR(c.opirr(p.as), u32(l), u32(p.to.reg), u32(p.from.reg))
+		} else if p.to.Type == obj.type_REG {
+			cr := i32(p.to.reg)
+			if REG_CR0 <= cr && cr <= REG_CR7 {
+				/* cr reg reg */
+				/* operand order: RA, RB, BF */
+				bf := (int(p.to.reg) & 7) << 2
+				o1 = AOP_RRR(c.opirr(p.as), u32(bf), u32(p.from.reg), u32(p.reg))
+			} else if p.from.Type == obj.type_CONST {
+				/* reg imm */
+				/* operand order: L, RT */
+				l := int(c.regoff(&p.from))
+				o1 = AOP_RRR(c.opirr(p.as), u32(p.to.reg), u32(l), u32(p.reg))
+			} else {
+				switch p.as {
+				case ACOPY, APASTECC:
+					o1 = AOP_RRR(c.opirr(p.as), u32(1), u32(p.from.reg), u32(p.to.reg))
+				default:
+					/* reg reg reg */
+					/* operand order: RS, RB, RA */
+					o1 = AOP_RRR(c.oprrr(p.as), u32(p.from.reg), u32(p.to.reg), u32(p.reg))
+				}
+			}
+		}
+
+	case 93: /* X-form instructions, 2-operands */
+		if p.to.Type == obj.type_CONST {
+			/* imm reg */
+			/* operand order: FRB, BF */
+			bf := int(c.regoff(&p.to)) << 2
+			o1 = AOP_RR(c.opirr(p.as), u32(bf), u32(p.from.reg))
+		} else if p.reg == 0 {
+			/* popcnt* r,r, X-form */
+			/* operand order: RS, RA */
+			o1 = AOP_RRR(c.oprrr(p.as), u32(p.from.reg), u32(p.to.reg), u32(p.reg))
+		}
+
+	case 94: /* Z23-form instructions, 4-operands */
+		/* reg reg reg imm */
+		/* operand order: RA, RB, CY, RT */
+		cy := int(c.regoff(p.getFrom3()))
+		o1 = AOP_Z23I(c.oprrr(p.as), u32(p.to.reg), u32(p.from.reg), u32(p.reg), u32(cy))
+
+	case 96: /* VSX load, DQ-form */
+		/* reg imm reg */
+		/* operand order: (RA)(DQ), XT */
+		dq := i16(c.regoff(&p.from))
+		if (dq & 15) != 0 {
+			c.ctxt.diag("invalid offset for DQ form load/store %v", dq)
+		}
+		o1 = AOP_DQ(c.opload(p.as), u32(p.to.reg), u32(p.from.reg), u32(dq))
+
+	case 97: /* VSX store, DQ-form */
+		/* reg imm reg */
+		/* operand order: XT, (RA)(DQ) */
+		dq := i16(c.regoff(&p.to))
+		if (dq & 15) != 0 {
+			c.ctxt.diag("invalid offset for DQ form load/store %v", dq)
+		}
+		o1 = AOP_DQ(c.opstore(p.as), u32(p.from.reg), u32(p.to.reg), u32(dq))
+	case 98: /* VSX indexed load or load with length (also left-justified), x-form */
+		/* vsreg, reg, reg */
+		o1 = AOP_XX1(c.opload(p.as), u32(p.to.reg), u32(p.from.reg), u32(p.reg))
+	case 99: /* VSX store with length (also left-justified) x-form */
+		/* reg, reg, vsreg */
+		o1 = AOP_XX1(c.opstore(p.as), u32(p.from.reg), u32(p.reg), u32(p.to.reg))
+	case 100: /* VSX X-form XXSPLTIB */
+		if p.from.Type == obj.type_CONST {
+			/* imm reg */
+			uim := int(c.regoff(&p.from))
+			/* imm reg */
+			/* Use AOP_XX1 form with 0 for one of the registers. */
+			o1 = AOP_XX1(c.oprrr(p.as), u32(p.to.reg), u32(0), u32(uim))
+		} else {
+			c.ctxt.diag("invalid ops for %v", p.as)
+		}
+	case 101:
+		o1 = AOP_XX2(c.oprrr(p.as), u32(p.to.reg), u32(0), u32(p.from.reg))
+
+	case 104: /* VSX mtvsr* instructions, XX1-form RA,RB,XT */
+		o1 = AOP_XX1(c.oprrr(p.as), u32(p.to.reg), u32(p.from.reg), u32(p.reg))
+
+	case 106: /* MOVD spr, soreg */
+		v := i32(p.from.reg)
+		o1 = OPVCC(31, 339, 0, 0) /* mfspr */
+		o1 = AOP_RRR(o1, u32(REGTMP), 0, 0) | (u32(v)&0x1f)<<16 | ((u32(v)>>5)&0x1f)<<11
+		so := c.regoff(&p.to)
+		o2 = AOP_IRR(c.opstore(AMOVD), u32(REGTMP), u32(p.to.reg), u32(so))
+		if so&0x3 != 0 {
+			log.fatalf("invalid offset for DS form load/store %v", p)
+		}
+		if p.to.reg == REGTMP {
+			log.fatalf("SPR move to memory will clobber R31 %v", p)
+		}
+
+	case 107: /* MOVD soreg, spr */
+		v := i32(p.from.reg)
+		so := c.regoff(&p.from)
+		o1 = AOP_IRR(c.opload(AMOVD), u32(REGTMP), u32(v), u32(so))
+		o2 = OPVCC(31, 467, 0, 0) /* mtspr */
+		v = i32(p.to.reg)
+		o2 = AOP_RRR(o2, u32(REGTMP), 0, 0) | (u32(v)&0x1f)<<16 | ((u32(v)>>5)&0x1f)<<11
+		if so&0x3 != 0 {
+			log.fatalf("invalid offset for DS form load/store %v", p)
+		}
+
+	case 108: /* mov r, xoreg ==> stwx rx,ry */
+		r := int(p.to.reg)
+		o1 = AOP_RRR(c.opstorex(p.as), u32(p.from.reg), u32(p.to.index), u32(r))
+
+	case 109: /* mov xoreg, r ==> lbzx/lhzx/lwzx rx,ry, lbzx rx,ry + extsb r,r */
+		r := int(p.from.reg)
+
+		o1 = AOP_RRR(c.oploadx(p.as), u32(p.to.reg), u32(p.from.index), u32(r))
+		// Sign extend MOVB operations. This is ignored for other cases (o.size == 4).
+		o2 = LOP_RRR(OP_EXTSB, u32(p.to.reg), u32(p.to.reg), 0)
+
+	case 110: /* SETB creg, rt */
+		bfa := u32(p.from.reg) << 2
+		rt := u32(p.to.reg)
+		o1 = LOP_RRR(OP_SETB, bfa, rt, 0)
+	}
+
+	out[0] = o1
+	out[1] = o2
+	out[2] = o3
+	out[3] = o4
+	out[4] = o5
+}
+
+/*
+ * load o(a),d
+ */
+
+/*
+ * indexed load a(b),d
+ */
+
+/*
+ * store s,o(d)
+ */
+
+/*
+ * indexed store s,a(b)
+ */

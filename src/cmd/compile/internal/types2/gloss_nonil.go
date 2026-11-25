@@ -33,10 +33,10 @@ func (check *Checker) nonNil() bool {
 // isLegacyPkg reports whether the package path is one the no-nil rules
 // don't apply to: the standard library, the prelude and gloss/sys, and
 // the self-hosted compiler's packages translated from Go's compiler
-// (cmd/glossc/goport/...). All were ported from Go and still use nil
+// (cmd/glossc/goport/..., cmd/glossc/internal/...). All were ported from Go and still use nil
 // pointers, until they are rewritten with ?*T.
 func isLegacyPkg(path string) bool {
-	return path == "gloss" || strings.HasPrefix(path, "gloss/") || strings.HasPrefix(path, "cmd/glossc/goport/")
+	return path == "gloss" || strings.HasPrefix(path, "gloss/") || strings.HasPrefix(path, "cmd/glossc/goport/") || strings.HasPrefix(path, "cmd/glossc/internal/")
 }
 
 // isPointerType reports whether t is a pointer type (*T, or Ref[T]).

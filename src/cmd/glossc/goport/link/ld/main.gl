@@ -1,0 +1,546 @@
+// Inferno utils/6l/obj.c
+// https://bitbucket.org/inferno-os/inferno-os/src/master/utils/6l/obj.c
+//
+//	Copyright © 1994-1999 Lucent Technologies Inc.  All rights reserved.
+//	Portions Copyright © 1995-1997 C H Forsyth (forsyth@terzarima.net)
+//	Portions Copyright © 1997-1999 Vita Nuova Limited
+//	Portions Copyright © 2000-2007 Vita Nuova Holdings Limited (www.vitanuova.com)
+//	Portions Copyright © 2004,2006 Bruce Ellis
+//	Portions Copyright © 2005-2007 C H Forsyth (forsyth@terzarima.net)
+//	Revisions Copyright © 2000-2007 Lucent Technologies Inc. and others
+//	Portions Copyright © 2009 The Go Authors. All rights reserved.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+package ld
+
+import (
+	"bufio"
+	"cmd/glossc/internal/goobj"
+	"cmd/glossc/internal/objabi"
+	"cmd/glossc/internal/quoted"
+	"cmd/glossc/internal/sys"
+	"cmd/internal/telemetry/counter"
+	"cmd/glossc/goport/link/benchmark"
+	"flag"
+	"internal/buildcfg"
+	"log"
+	"os"
+	"runtime"
+	"runtime/pprof"
+	"strings"
+)
+
+var (
+	pkglistfornote []byte
+	windowsgui     bool // writes a "GUI binary" instead of a "console binary"
+	ownTmpDir      bool // set to true if tmp dir created by linker (e.g. no -tmpdir)
+)
+
+fn init() {
+	flag.Var(&flagExtld, "extld", "use `linker` when linking in external mode")
+	flag.Var(&flagExtldflags, "extldflags", "pass `flags` to external linker")
+	flag.Var(&macOS, "macos", "mac OS version to write in build info (only used in internal linking)")
+	flag.Var(&macSDK, "macsdk", "mac SDK version to write in build info (only used in internal linking)")
+	flag.Var(&rpath, "r", "set the ELF dynamic linker search `path` to dir1:dir2:...")
+	flag.Var(&flagW_, "w", "disable DWARF generation")
+}
+
+// Flags used by the linker. The exported flags are used by the architecture-specific packages.
+pub var (
+	flagC             = flag.bool("c", false, "dump call graph")
+	flagD             = flag.bool("d", false, "disable dynamic executable")
+	flagS             = flag.bool("s", false, "disable symbol table")
+	flagDebugTramp    = flag.int("debugtramp", 0, "debug trampolines")
+	flagDebugTextSize = flag.int("debugtextsize", 0, "debug text section max size")
+	flagStrictDups    = flag.int("strictdups", 0, "sanity check duplicate symbol contents during object file reading (1=warn 2=err).")
+	flagRound         = flag.int64("R", -1, "set address rounding `quantum`")
+	flagTextAddr      = flag.int64("T", -1, "set the start address of text symbols")
+	flagDataAddr      = flag.int64("D", -1, "set the start address of data symbols")
+	flagFuncAlign     = flag.int("funcalign", 0, "set function align to `N` bytes")
+	flagW = &bool(false) // the -w flag, computed in main from flagW
+)
+
+var (
+	flagBuildid = flag.string("buildid", "", "record `id` as Go toolchain build id")
+	flagBindNow = flag.bool("bindnow", false, "mark a dynamically linked ELF object for immediate function binding")
+	flagOutfile    = flag.string("o", "", "write output to `file`")
+	flagPluginPath = flag.string("pluginpath", "", "full path name for plugin")
+	flagFipso      = flag.string("fipso", "", "write fips module to `file`")
+	flagInstallSuffix = flag.string("installsuffix", "", "set package directory `suffix`")
+	flagDumpDep       = flag.bool("dumpdep", false, "dump symbol dependency graph")
+	flagRace          = flag.bool("race", false, "enable race detector")
+	flagMsan          = flag.bool("msan", false, "enable MSan interface")
+	flagAsan          = flag.bool("asan", false, "enable ASan interface")
+	flagAslr          = flag.bool("aslr", true, "enable ASLR for buildmode=c-shared on windows")
+	flagFieldTrack = flag.string("k", "", "set field tracking `symbol`")
+	flagLibGCC     = flag.string("libgcc", "", "compiler support lib for internal linking; use \"none\" to disable")
+	flagTmpdir     = flag.string("tmpdir", "", "use `directory` for temporary files")
+	flagExtld      quoted.Flag
+	flagExtldflags quoted.Flag
+	flagExtar      = flag.string("extar", "", "archive program for buildmode=c-archive")
+	flagCaptureHostObjs = flag.string("capturehostobjs", "", "capture host object files loaded during internal linking to specified dir")
+	flagA             = flag.bool("a", false, "no-op (deprecated)")
+	flagF             = flag.bool("f", false, "ignore version mismatch")
+	flagG             = flag.bool("g", false, "disable go package data checks")
+	flagH             = flag.bool("h", false, "halt on error")
+	flagN             = flag.bool("n", false, "no-op (deprecated)")
+	flag8             bool // use 64-bit addresses in symbol table
+	flagHostBuildid   = flag.string("B", "", "set ELF NT_GNU_BUILD_ID `note` or Mach-O UUID; use \"gobuildid\" to generate it from the Go build ID; \"none\" to disable")
+	flagInterpreter   = flag.string("I", "", "use `linker` as ELF dynamic linker")
+	flagCheckLinkname = flag.bool("checklinkname", true, "check linkname symbol references")
+	flagDebugNosplit  = flag.bool("debugnosplit", false, "dump nosplit call graph")
+	flagEntrySymbol   = flag.string("E", "", "set `entry` symbol name")
+	flagPruneWeakMap  = flag.bool("pruneweakmap", true, "prune weak mapinit refs")
+	flagRandLayout    = flag.int64("randlayout", 0, "randomize function layout")
+	flagAllErrors     = flag.bool("e", false, "no limit on number of errors reported")
+	cpuprofile        = flag.string("cpuprofile", "", "write cpu profile to `file`")
+	memprofile        = flag.string("memprofile", "", "write memory profile to `file`")
+	memprofilerate    = flag.int64("memprofilerate", 0, "set runtime.MemProfileRate to `rate`")
+	benchmarkFlag     = flag.string("benchmark", "", "set to 'mem' or 'cpu' to enable phase benchmarking")
+	benchmarkFileFlag = flag.string("benchmarkprofile", "", "emit phase profiles to `base`_phase.{cpu,mem}prof")
+	flagW_ TernaryFlag
+)
+
+// ternaryFlag is like a boolean flag, but has a default value that is
+// neither true nor false, allowing it to be set from context (e.g. from another
+// flag).
+// *ternaryFlag implements flag.Value.
+type TernaryFlag int {
+	pub mut fn set(s string) error {
+		v, err := strconvParseBool(s)
+		if err != nil {
+			return err
+		}
+		if v {
+			*self = ternaryFlagTrue
+		} else {
+			*self = ternaryFlagFalse
+		}
+		return nil
+	}
+
+	pub mut fn string() string {
+		switch *self {
+		case ternaryFlagFalse:
+			return "false"
+		case ternaryFlagTrue:
+			return "true"
+		}
+		return "unset"
+	}
+
+	pub mut fn isBoolFlag() bool { return true }
+}
+
+const (
+	ternaryFlagUnset TernaryFlag = 0
+	ternaryFlagFalse TernaryFlag = 1
+	ternaryFlagTrue TernaryFlag = 2
+)
+
+// Main is the main entry point for the linker code.
+pub fn Main(arch *sys.Arch, theArch Arch) {
+	log.setPrefix("link: ")
+	log.setFlags(0)
+	counter.open()
+	counter.inc("link/invocations")
+
+	thearch = theArch
+	ctxt := linknew(arch)
+	ctxt.bso = bufio.newWriter(os.stdout)
+
+	// For testing behavior of go command when tools crash silently.
+	// Undocumented, not in standard flag parser to avoid
+	// exposing in usage message.
+	for _, arg := range os.args {
+		if arg == "-crash_for_testing" {
+			os.exit(2)
+		}
+	}
+
+	if buildcfg.goroot == "" {
+		// cmd/go clears the GOROOT variable when -trimpath is set,
+		// so omit it from the binary even if cmd/link itself has an
+		// embedded GOROOT value reported by runtime.GOROOT.
+	} else {
+		addstrdata1(ctxt, "runtime.defaultGOROOT="+buildcfg.goroot)
+	}
+
+	buildVersion := buildcfg.version
+	if goexperiment := buildcfg.experiment.string(); goexperiment != "" {
+		sep := " "
+		if !strings.contains(buildVersion, "-") { // See go.dev/issue/75953.
+			sep = "-"
+		}
+		buildVersion += sep + "X:" + goexperiment
+	}
+	addstrdata1(ctxt, "runtime.buildVersion="+buildVersion)
+
+	// TODO(matloob): define these above and then check flag values here
+	if ctxt.target.arch.family == sys.amd64 && buildcfg.goos == "plan9" {
+		flag.boolVar(&flag8, "8", false, "use 64-bit addresses in symbol table")
+	}
+	flagHeadType := flag.string("H", "", "set header `type`")
+	flag.boolVar(&ctxt.target.linkShared, "linkshared", false, "link against installed Go shared libraries")
+	flag.Var(&ctxt.target.linkMode, "linkmode", "set link `mode`")
+	flag.Var(&ctxt.target.buildMode, "buildmode", "set build `mode`")
+	flag.boolVar(&ctxt.compressDWARF, "compressdwarf", true, "compress DWARF if possible")
+	objabi.flagfn1("L", "add specified `directory` to library path", fn(a string) { lflag(ctxt, a) })
+	objabi.addVersionFlag() // -V
+	objabi.flagfn1("X", "add string value `definition` of the form importpath.name=value", fn(s string) { addstrdata1(ctxt, s) })
+	objabi.flagcount("v", "print link trace", &ctxt.debugvlog)
+	objabi.flagfn1("importcfg", "read import configuration from `file`", ctxt.readImportCfg)
+
+	objabi.flagparse(usage)
+	counter.countFlags("link/flag:", *flag.commandLine)
+
+	if ctxt.debugvlog > 0 {
+		// dump symbol info on crash
+		defer fn() { ctxt.loader.dump() }()
+	}
+	if ctxt.debugvlog > 1 {
+		// dump symbol info on error
+		atExit(fn() {
+			if nerrors > 0 {
+				ctxt.loader.dump()
+			}
+		})
+	}
+
+	switch *flagHeadType {
+	case "":
+	case "windowsgui":
+		ctxt.target.headType = objabi.hwindows
+		windowsgui = true
+	default:
+		if err := ctxt.target.headType.set(*flagHeadType); err != nil {
+			errorf("%v", err)
+			usage()
+		}
+	}
+	if ctxt.target.headType == objabi.hunknown {
+		ctxt.target.headType.set(buildcfg.goos)
+	}
+
+	if !*flagAslr && ctxt.target.buildMode != buildModeCShared {
+		errorf("-aslr=false is only allowed for -buildmode=c-shared")
+		usage()
+	}
+
+	if *flagD && ctxt.target.usesLibc() {
+		exitf("dynamic linking required on %s; -d flag cannot be used", buildcfg.goos)
+	}
+
+	isPowerOfTwo := fn(n i64) bool {
+		return n > 0 && n&(n-1) == 0
+	}
+	if *flagRound != -1 && (*flagRound < 4096 || !isPowerOfTwo(*flagRound)) {
+		exitf("invalid -R value 0x%x", *flagRound)
+	}
+	if *flagFuncAlign != 0 && !isPowerOfTwo(i64(*flagFuncAlign)) {
+		exitf("invalid -funcalign value %d", *flagFuncAlign)
+	}
+
+	checkStrictDups = *flagStrictDups
+
+	switch flagW_ {
+	case ternaryFlagFalse:
+		*flagW = false
+	case ternaryFlagTrue:
+		*flagW = true
+	case ternaryFlagUnset:
+		*flagW = *flagS // -s implies -w if not explicitly set
+		if ctxt.target.isDarwin() && ctxt.target.buildMode == buildModeCShared {
+			*flagW = true // default to -w in c-shared mode on darwin, see #61229
+		}
+	}
+
+	if !buildcfg.experiment.regabiWrappers {
+		abiInternalVer = 0
+	}
+
+	startProfile()
+	if ctxt.target.buildMode == buildModeUnset {
+		ctxt.target.buildMode.set("exe")
+	}
+
+	if ctxt.target.buildMode != buildModeShared && flag.nArg() != 1 {
+		usage()
+	}
+
+	if *flagOutfile == "" {
+		*flagOutfile = "a.out"
+		if ctxt.target.headType == objabi.hwindows {
+			*flagOutfile = *flagOutfile + (".exe")
+		}
+	}
+
+	interpreter = *flagInterpreter
+
+	if *flagHostBuildid == "" && *flagBuildid != "" {
+		*flagHostBuildid = "gobuildid"
+	}
+	addbuildinfo(ctxt)
+
+	// enable benchmarking
+	var bench *benchmark.Metrics
+	if len(*benchmarkFlag) != 0 {
+		if *benchmarkFlag == "mem" {
+			bench = benchmark.new(benchmark.gc, *benchmarkFileFlag)
+		} else if *benchmarkFlag == "cpu" {
+			bench = benchmark.new(benchmark.noGC, *benchmarkFileFlag)
+		} else {
+			errorf("unknown benchmark flag: %q", *benchmarkFlag)
+			usage()
+		}
+	}
+
+	bench.start("libinit")
+	libinit(ctxt) // creates outfile
+	bench.start("computeTLSOffset")
+	ctxt.computeTLSOffset()
+	bench.start("Archinit")
+	thearch.archinit(ctxt)
+
+	if *flagDataAddr != -1 && *flagDataAddr%*flagRound != 0 {
+		exitf("invalid -D value 0x%x: not aligned to rounding quantum 0x%x", *flagDataAddr, *flagRound)
+	}
+
+	if ctxt.target.linkShared && !ctxt.target.isELF {
+		exitf("-linkshared can only be used on elf systems")
+	}
+
+	if ctxt.debugvlog != 0 {
+		onOff := fn(b bool) string {
+			if b {
+				return "on"
+			}
+			return "off"
+		}
+		ctxt.logf("build mode: %s, symbol table: %s, DWARF: %s\n", ctxt.target.buildMode, onOff(!*flagS), onOff(dwarfEnabled(ctxt)))
+		ctxt.logf("HEADER = -H%d -T0x%x -R0x%x\n", ctxt.target.headType, u64(*flagTextAddr), u32(*flagRound))
+	}
+
+	zerofp := goobj.FingerprintType([])
+	switch ctxt.target.buildMode {
+	case buildModeShared:
+		for i := 0; i < flag.nArg(); i++ {
+			arg := flag.arg(i)
+			parts := strings.splitN(arg, "=", 2)
+			var pkgpath, file string
+			if len(parts) == 1 {
+				pkgpath, file = "main", arg
+			} else {
+				pkgpath, file = parts[0], parts[1]
+			}
+			pkglistfornote = append(pkglistfornote, pkgpath...)
+			pkglistfornote = append(pkglistfornote, '\n')
+			addlibpath(ctxt, "command line", "command line", file, pkgpath, "", zerofp)
+		}
+	case buildModePlugin:
+		addlibpath(ctxt, "command line", "command line", flag.arg(0), *flagPluginPath, "", zerofp)
+	default:
+		addlibpath(ctxt, "command line", "command line", flag.arg(0), "main", "", zerofp)
+	}
+	bench.start("loadlib")
+	ctxt.loadlib()
+
+	bench.start("inittasks")
+	ctxt.inittasks()
+
+	bench.start("deadcode")
+	deadcode(ctxt)
+
+	bench.start("linksetup")
+	ctxt.linksetup()
+
+	bench.start("dostrdata")
+	ctxt.dostrdata()
+	if buildcfg.experiment.fieldTrack {
+		bench.start("fieldtrack")
+		fieldtrack(ctxt.target.arch, ctxt.loader)
+	}
+
+	bench.start("dwarfGenerateDebugInfo")
+	dwarfGenerateDebugInfo(ctxt)
+
+	bench.start("callgraph")
+	ctxt.callgraph()
+
+	bench.start("doStackCheck")
+	ctxt.doStackCheck()
+
+	bench.start("mangleTypeSym")
+	ctxt.mangleTypeSym()
+
+	if ctxt.target.isELF {
+		bench.start("doelf")
+		ctxt.doelf()
+	}
+	if ctxt.target.isDarwin() {
+		bench.start("domacho")
+		ctxt.domacho()
+	}
+	if ctxt.target.isWindows() {
+		bench.start("dope")
+		ctxt.dope()
+		bench.start("windynrelocsyms")
+		ctxt.windynrelocsyms()
+	}
+	if ctxt.target.isAIX() {
+		bench.start("doxcoff")
+		ctxt.doxcoff()
+	}
+
+	bench.start("textbuildid")
+	ctxt.textbuildid()
+	bench.start("addexport")
+	ctxt.setArchSyms()
+	ctxt.addexport()
+	bench.start("Gentext")
+	thearch.gentext(ctxt, ctxt.loader) // trampolines, call stubs, etc.
+
+	bench.start("textaddress")
+	ctxt.textaddress()
+	bench.start("buildinfo")
+	ctxt.buildinfo()
+	bench.start("pclntab")
+	containers := ctxt.findContainerSyms()
+	pclnState := ctxt.pclntab(containers)
+	bench.start("findfunctab")
+	ctxt.findfunctab(pclnState, containers)
+	bench.start("dwarfGenerateDebugSyms")
+	dwarfGenerateDebugSyms(ctxt)
+	bench.start("symtab")
+	symGroupType := ctxt.symtab(pclnState)
+	bench.start("dodata")
+	ctxt.dodata(symGroupType)
+	bench.start("address")
+	order := ctxt.address()
+	bench.start("dwarfcompress")
+	dwarfcompress(ctxt)
+	bench.start("layout")
+	filesize := ctxt.layout(order)
+
+	// Write out the output file.
+	// It is split into two parts (Asmb and Asmb2). The first
+	// part writes most of the content (sections and segments),
+	// for which we have computed the size and offset, in a
+	// mmap'd region. The second part writes more content, for
+	// which we don't know the size.
+	if ctxt.target.arch.family != sys.wasm {
+		// Don't mmap if we're building for Wasm. Wasm file
+		// layout is very different so filesize is meaningless.
+		if err := ctxt.out.mmap(filesize); err != nil {
+			exitf("mapping output file failed: %v", err)
+		}
+	}
+	// asmb will redirect symbols to the output file mmap, and relocations
+	// will be applied directly there.
+	bench.start("Asmb")
+	asmb(ctxt)
+	exitIfErrors()
+
+	// Generate additional symbols for the native symbol table just prior
+	// to code generation.
+	bench.start("GenSymsLate")
+	if thearch.genSymsLate != nil {
+		thearch.genSymsLate(ctxt, ctxt.loader)
+	}
+
+	asmbfips(ctxt, *flagFipso)
+
+	bench.start("Asmb2")
+	asmb2(ctxt)
+
+	bench.start("Munmap")
+	ctxt.out.close() // Close handles Munmapping if necessary.
+
+	bench.start("hostlink")
+	ctxt.hostlink()
+	if ctxt.debugvlog != 0 {
+		ctxt.logf("%s", ctxt.loader.stat())
+		ctxt.logf("%d liveness data\n", liveness)
+	}
+	bench.start("Flush")
+	ctxt.bso.flush()
+	bench.start("archive")
+	ctxt.archive()
+	bench.report(os.stdout)
+
+	errorexit()
+}
+
+pub struct Rpath {
+	set_ bool
+	val string
+
+	pub mut fn set(val string) error {
+		self.set_ = true
+		self.val = val
+		return nil
+	}
+
+	pub mut fn string() string {
+		return self.val
+	}
+}
+
+fn startProfile() {
+	if *cpuprofile != "" {
+		f, err := os.create(*cpuprofile).get()
+		if err != nil {
+			log.fatalf("%v", err)
+		}
+		if err := pprof.startCPUProfile(f); err != nil {
+			log.fatalf("%v", err)
+		}
+		atExit(fn() {
+			pprof.stopCPUProfile()
+			if err = f.close(); err != nil {
+				log.fatalf("error closing cpu profile: %v", err)
+			}
+		})
+	}
+	if *memprofile != "" {
+		if *memprofilerate != 0 {
+			runtime.memProfileRate = int(*memprofilerate)
+		}
+		f, err := os.create(*memprofile).get()
+		if err != nil {
+			log.fatalf("%v", err)
+		}
+		atExit(fn() {
+			// Profile all outstanding allocations.
+			runtime.gc()
+			// compilebench parses the memory profile to extract memstats,
+			// which are only written in the legacy pprof format.
+			// See golang.org/issue/18641 and runtime/pprof/pprof.go:writeHeap.
+			const writeLegacyFormat = 1
+			if err := pprof.lookup("heap").writeTo(f, writeLegacyFormat); err != nil {
+				log.fatalf("%v", err)
+			}
+			// Close the file after writing the profile.
+			if err := f.close(); err != nil {
+				log.fatalf("could not close %v: %v", *memprofile, err)
+			}
+		})
+	}
+}

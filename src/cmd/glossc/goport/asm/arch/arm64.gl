@@ -1,0 +1,271 @@
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// This file encapsulates some of the odd characteristics of the ARM64
+// instruction set, to minimize its interaction with the core of the
+// assembler.
+
+package arch
+
+import (
+	"cmd/glossc/internal/obj"
+	"cmd/glossc/internal/obj/arm64"
+	"errors"
+)
+
+var arm64LS = map<string, u8>({
+	"P": arm64.c_XPOST,
+	"W": arm64.c_XPRE,
+})
+
+var arm64Jump = map<string, bool>({
+	"B":     true,
+	"BL":    true,
+	"BEQ":   true,
+	"BNE":   true,
+	"BCS":   true,
+	"BHS":   true,
+	"BCC":   true,
+	"BLO":   true,
+	"BMI":   true,
+	"BPL":   true,
+	"BVS":   true,
+	"BVC":   true,
+	"BHI":   true,
+	"BLS":   true,
+	"BGE":   true,
+	"BLT":   true,
+	"BGT":   true,
+	"BLE":   true,
+	"CALL":  true,
+	"CBZ":   true,
+	"CBZW":  true,
+	"CBNZ":  true,
+	"CBNZW": true,
+	"JMP":   true,
+	"TBNZ":  true,
+	"TBZ":   true,
+
+	// ADR isn't really a jump, but it takes a PC or label reference,
+	// which needs to patched like a jump.
+	"ADR":  true,
+	"ADRP": true,
+})
+
+fn jumpArm64(word string) bool {
+	return arm64Jump[word]
+}
+
+var arm64SpecialOperand map<string, arm64.SpecialOperand>
+
+// ARM64SpecialOperand returns the internal representation of a special operand.
+pub fn ARM64SpecialOperand(name string) arm64.SpecialOperand {
+	if arm64SpecialOperand == nil {
+		// Generate mapping when function is first called.
+		arm64SpecialOperand = map<string, arm64.SpecialOperand>({})
+		for opd := arm64.spop_BEGIN; opd < arm64.spop_END; opd++ {
+			arm64SpecialOperand[opd.string()] = opd
+		}
+
+		// Handle some special cases.
+		specialMapping := map<string, arm64.SpecialOperand>({
+			// The internal representation of CS(CC) and HS(LO) are the same.
+			"CS": arm64.spop_HS,
+			"CC": arm64.spop_LO,
+		})
+		for s, opd := range specialMapping {
+			arm64SpecialOperand[s] = opd
+		}
+	}
+	if opd, ok := arm64SpecialOperand[name]; ok {
+		return opd
+	}
+	return arm64.spop_END
+}
+
+// IsARM64ADR reports whether the op (as defined by an arm64.A* constant) is
+// one of the comparison instructions that require special handling.
+pub fn isARM64ADR(op obj.As) bool {
+	switch op {
+	case arm64.aadr, arm64.aadrp:
+		return true
+	}
+	return false
+}
+
+// IsARM64CMP reports whether the op (as defined by an arm64.A* constant) is
+// one of the comparison instructions that require special handling.
+pub fn isARM64CMP(op obj.As) bool {
+	switch op {
+	case arm64.acmn, arm64.acmp, arm64.atst,
+		arm64.acmnw, arm64.acmpw, arm64.atstw,
+		arm64.afcmps, arm64.afcmpd,
+		arm64.afcmpes, arm64.afcmped:
+		return true
+	}
+	return false
+}
+
+// IsARM64STLXR reports whether the op (as defined by an arm64.A*
+// constant) is one of the STLXR-like instructions that require special
+// handling.
+pub fn isARM64STLXR(op obj.As) bool {
+	switch op {
+	case arm64.astlxrb, arm64.astlxrh, arm64.astlxrw, arm64.astlxr,
+		arm64.astxrb, arm64.astxrh, arm64.astxrw, arm64.astxr,
+		arm64.astxp, arm64.astxpw, arm64.astlxp, arm64.astlxpw:
+		return true
+	}
+	// LDADDx/SWPx/CASx atomic instructions
+	return arm64.isAtomicInstruction(op)
+}
+
+// IsARM64TBL reports whether the op (as defined by an arm64.A*
+// constant) is one of the TBL-like instructions and one of its
+// inputs does not fit into prog.Reg, so require special handling.
+pub fn isARM64TBL(op obj.As) bool {
+	switch op {
+	case arm64.avtbl, arm64.avtbx, arm64.avmovq:
+		return true
+	}
+	return false
+}
+
+// IsARM64CASP reports whether the op (as defined by an arm64.A*
+// constant) is one of the CASP-like instructions, and its 2nd
+// destination is a register pair that require special handling.
+pub fn isARM64CASP(op obj.As) bool {
+	switch op {
+	case arm64.acaspd, arm64.acaspw:
+		return true
+	}
+	return false
+}
+
+// ARM64Suffix handles the special suffix for the ARM64.
+// It returns a boolean to indicate success; failure means
+// cond was unrecognized.
+pub fn ARM64Suffix(prog *obj.Prog, cond string) bool {
+	if cond == "" {
+		return true
+	}
+	bits, ok := parseARM64Suffix(cond)
+	if !ok {
+		return false
+	}
+	prog.scond = bits
+	return true
+}
+
+// parseARM64Suffix parses the suffix attached to an ARM64 instruction.
+// The input is a single string consisting of period-separated condition
+// codes, such as ".P.W". An initial period is ignored.
+fn parseARM64Suffix(cond string) (u8, bool) {
+	if cond == "" {
+		return 0, true
+	}
+	return parseARMCondition_(cond, arm64LS, nil)
+}
+
+fn arm64RegisterNumber(name string, n i16) (i16, bool) {
+	switch name {
+	case "F":
+		if 0 <= n && n <= 31 {
+			return arm64.reg_F0 + n, true
+		}
+	case "R":
+		if 0 <= n && n <= 30 { // not 31
+			return arm64.reg_R0 + n, true
+		}
+	case "V":
+		if 0 <= n && n <= 31 {
+			return arm64.reg_V0 + n, true
+		}
+	case "Z":
+		if 0 <= n && n <= 31 {
+			return arm64.reg_Z0 + n, true
+		}
+	case "P":
+		if 0 <= n && n <= 15 {
+			return arm64.reg_P0 + n, true
+		}
+	case "PN":
+		if 0 <= n && n <= 15 {
+			return arm64.reg_PN0 + n, true
+		}
+	}
+	return 0, false
+}
+
+// ARM64RegisterShift constructs an ARM64 register with shift operation.
+pub fn ARM64RegisterShift(reg, op, count i16) (i64, error) {
+	// the base register of shift operations must be general register.
+	if reg > arm64.reg_R31 || reg < arm64.reg_R0 {
+		return 0, errors.new("invalid register for shift operation")
+	}
+	return i64(reg&31)<<16 | i64(op)<<22 | i64(u16(count)), nil
+}
+
+// ARM64RegisterArrangement constructs an ARM64 vector register arrangement.
+pub fn ARM64RegisterArrangement(reg i16, name, arng string) (i64, error) {
+	var curQ, curSize, prefix u16
+	if name[0] != 'V' && name[0] != 'Z' && name[0] != 'P' {
+		return 0, errors.new("expect V0-V31, Z0-Z31, or P0-P15; found: " + name)
+	}
+	switch name[0] {
+	case 'V':
+		prefix = 0
+	case 'Z':
+		prefix = 1
+	case 'P':
+		prefix = 2
+	}
+	if reg < 0 {
+		return 0, errors.new("invalid register number: " + name)
+	}
+	switch arng {
+	case "B8":
+		curSize = 0
+		curQ = 0
+	case "B16":
+		curSize = 0
+		curQ = 1
+	case "H4":
+		curSize = 1
+		curQ = 0
+	case "H8":
+		curSize = 1
+		curQ = 1
+	case "S2":
+		curSize = 2
+		curQ = 0
+	case "S4":
+		curSize = 2
+		curQ = 1
+	case "D1":
+		curSize = 3
+		curQ = 0
+	case "D2":
+		curSize = 3
+		curQ = 1
+	case "B":
+		curSize = 1
+		curQ = 2
+	case "H":
+		curSize = 2
+		curQ = 2
+	case "S":
+		curSize = 3
+		curQ = 2
+	case "D":
+		curSize = 1
+		curQ = 3
+	case "Q":
+		curSize = 2
+		curQ = 3
+	default:
+		return 0, errors.new("invalid arrangement in ARM64 register list")
+	}
+	return (i64(prefix) << 32) | (i64(curQ) & 3 << 30) | (i64(curSize&3) << 10), nil
+}

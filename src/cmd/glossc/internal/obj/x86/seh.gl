@@ -1,0 +1,166 @@
+// Copyright 2023 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package x86
+
+import (
+	"cmd/glossc/internal/obj"
+	"cmd/glossc/internal/objabi"
+	"cmd/glossc/internal/src"
+	"encoding/base64"
+	"fmt"
+	"math"
+)
+
+struct Sehbuf {
+	ctxt *obj.Link
+	data []byte
+	off  int
+
+	mut fn write8(v u8) {
+		self.data[self.off] = v
+		self.off++
+	}
+
+	mut fn write32(v u32) {
+		self.ctxt.arch.arch.byteOrder.putUint32(self.data[self.off:], v)
+		self.off += 4
+	}
+
+	mut fn writecode(op, value u8) {
+		self.write8(value<<4 | op)
+	}
+}
+
+fn newsehbuf(ctxt *obj.Link, nodes u8) Sehbuf {
+	// - 8 bytes for the header
+	// - 2 bytes for each node
+	// - 2 bytes in case nodes is not even
+	size := 8 + nodes*2
+	if nodes%2 != 0 {
+		size += 2
+	}
+	return Sehbuf(ctxt, make([]byte, size), 0)
+}
+
+// populateSeh generates the SEH unwind information for s.
+fn populateSeh(ctxt *obj.Link, s *obj.LSym) (sehsym *obj.LSym) {
+	if s.attribute.noFrame() {
+		return
+	}
+
+	// This implementation expects the following function prologue layout:
+	// - Stack split code (optional)
+	// - PUSHQ	BP
+	// - MOVQ	SP,	BP
+	//
+	// If the prologue layout change, the unwind information should be updated
+	// accordingly.
+
+	// Search for the PUSHQ BP instruction inside the prologue.
+	var pushbp *obj.Prog
+	for p := s.Func().text; p != nil; p = p.link {
+		if p.as == APUSHQ && p.from.Type == obj.type_REG && p.from.reg == REG_BP {
+			pushbp = p
+			break
+		}
+		if p.pos.lico.xlogue() == src.posPrologueEnd {
+			break
+		}
+	}
+	if pushbp == nil {
+		ctxt.diag("missing frame pointer instruction: PUSHQ BP")
+		return
+	}
+
+	// It must be followed by a MOVQ SP, BP.
+	movbp := pushbp.link
+	if movbp == nil {
+		ctxt.diag("missing frame pointer instruction: MOVQ SP, BP")
+		return
+	}
+	if !(movbp.as == AMOVQ && movbp.from.Type == obj.type_REG && movbp.from.reg == REG_SP &&
+		movbp.to.Type == obj.type_REG && movbp.to.reg == REG_BP && movbp.from.offset == 0) {
+		ctxt.diag("unexpected frame pointer instruction\n%v", movbp)
+		return
+	}
+	if movbp.link.pc > math.maxUint8 {
+		// SEH unwind information don't support prologues that are more than 255 bytes long.
+		// These are very rare, but still possible, e.g., when compiling functions with many
+		// parameters with -gcflags=-d=maymorestack=runtime.mayMoreStackPreempt.
+		// Return without reporting an error.
+		return
+	}
+
+	// Reference:
+	// https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64#struct-unwind_info
+
+	const (
+		UWOP_PUSH_NONVOL  = 0
+		UWOP_SET_FPREG    = 3
+		SEH_REG_BP        = 5
+		UNW_FLAG_EHANDLER = 1 << 3
+	)
+
+	var exceptionHandler *obj.LSym
+	var flags u8
+	if s.name == "runtime.asmcgocall_landingpad" {
+		// Most cgo calls go through runtime.asmcgocall_landingpad,
+		// we can use it to catch exceptions from C code.
+		// TODO: use a more generic approach to identify which calls need an exception handler.
+		exceptionHandler = ctxt.lookup("runtime.sehtramp")
+		if exceptionHandler == nil {
+			ctxt.diag("missing runtime.sehtramp\n")
+			return
+		}
+		flags = UNW_FLAG_EHANDLER
+	}
+
+	// Fow now we only support operations which are encoded
+	// using a single 2-byte node, so the number of nodes
+	// is the number of operations.
+	nodes := u8(2)
+	buf := newsehbuf(ctxt, nodes)
+	buf.write8(flags | 1)            // Flags + version
+	buf.write8(u8(movbp.link.pc)) // Size of prolog
+	buf.write8(nodes)                // Count of nodes
+	buf.write8(SEH_REG_BP)           // FP register
+
+	// Notes are written in reverse order of appearance.
+	buf.write8(u8(movbp.link.pc))
+	buf.writecode(UWOP_SET_FPREG, 0)
+
+	buf.write8(u8(pushbp.link.pc))
+	buf.writecode(UWOP_PUSH_NONVOL, SEH_REG_BP)
+
+	// The following 4 bytes reference the RVA of the exception handler.
+	// The value is set to 0 for now, if an exception handler is needed,
+	// it will be updated later with a R_PEIMAGEOFF relocation to the
+	// exception handler.
+	buf.write32(0)
+
+	// The list of unwind infos in a PE binary have very low cardinality
+	// as each info only contains frame pointer operations,
+	// which are very similar across functions.
+	// Dedup them when possible.
+	hash := base64.stdEncoding.encodeToString(buf.data)
+	symname := fmt.sprintf("%d.%s", len(buf.data), hash)
+	return ctxt.lookupInit("go:sehuw."+symname, fn(s *obj.LSym) {
+		s.writeBytes(ctxt, 0, buf.data)
+		s.align = 4
+		s.Type = objabi.ssehunwindinfo
+		s.attribute.set(obj.attrDuplicateOK, true)
+		s.attribute.set(obj.attrLocal, true)
+		s.attribute.set(obj.attrContentAddressable, true)
+		if exceptionHandler != nil {
+			s.addRel(ctxt, obj.Reloc(
+				Type: objabi.r_PEIMAGEOFF,
+				off:  i32(len(buf.data) - 4),
+				siz:  4,
+				sym:  exceptionHandler,
+			))
+		}
+		ctxt.sehSyms = append(ctxt.sehSyms, s)
+	})
+}

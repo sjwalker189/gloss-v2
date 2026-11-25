@@ -4,11 +4,12 @@
 # license that can be found in the LICENSE file.
 
 # stamp.sh prints a hash of what the translations in cmd/glossc/goport
-# are made from: the Go sources of the compiler's packages and glosstool.
+# are made from: the Go sources of the compiler, assembler and linker
+# packages and glosstool.
 # port.sh records it in SOURCES; install.sh installs glossc only if the
 # translations are current.
 set -euo pipefail
 : "${GOROOT:?set GOROOT to the Gloss tree}"
 cd "$GOROOT/src/cmd"
-find compile/internal internal compile/glosstool -name '*.go' ! -name '*_test.go' -print0 |
+find compile/internal internal compile/glosstool asm link -name '*.go' ! -name '*_test.go' -print0 |
 	sort -z | xargs -0 shasum -a 256 | shasum -a 256 | cut -d' ' -f1

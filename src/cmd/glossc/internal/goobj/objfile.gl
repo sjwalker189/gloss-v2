@@ -1,0 +1,934 @@
+// Copyright 2019 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// This package defines the Go object file format, and provide "low-level" functions
+// for reading and writing object files.
+
+// The object file is understood by the compiler, assembler, linker, and tools. They
+// have "high level" code that operates on object files, handling application-specific
+// logics, and use this package for the actual reading and writing. Specifically, the
+// code below:
+//
+// - cmd/internal/obj/objfile.go (used by cmd/asm and cmd/compile)
+// - cmd/internal/objfile/goobj.go (used cmd/nm, cmd/objdump)
+// - cmd/link/internal/loader package (used by cmd/link)
+//
+// If the object file format changes, they may (or may not) need to change.
+
+package goobj
+
+import (
+	"cmd/glossc/internal/bio"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"unsafe"
+)
+
+// New object file format.
+//
+//    Header struct {
+//       Magic       [...]byte   // "\x00go120ld"
+//       Fingerprint [8]byte
+//       Flags       uint32
+//       Offsets     [...]uint32 // byte offset of each block below
+//    }
+//
+//    Strings [...]struct {
+//       Data [...]byte
+//    }
+//
+//    Autolib  [...]struct { // imported packages (for file loading)
+//       Pkg         string
+//       Fingerprint [8]byte
+//    }
+//
+//    PkgIndex [...]string // referenced packages by index
+//
+//    Files [...]string
+//
+//    SymbolDefs [...]struct {
+//       Name  string
+//       ABI   uint16
+//       Type  uint8
+//       Flag  uint8
+//       Flag2 uint8
+//       Size  uint32
+//       Align uint32
+//    }
+//    Hashed64Defs [...]struct { // short hashed (content-addressable) symbol definitions
+//       ... // same as SymbolDefs
+//    }
+//    HashedDefs [...]struct { // hashed (content-addressable) symbol definitions
+//       ... // same as SymbolDefs
+//    }
+//    NonPkgDefs [...]struct { // non-pkg symbol definitions
+//       ... // same as SymbolDefs
+//    }
+//    NonPkgRefs [...]struct { // non-pkg symbol references
+//       ... // same as SymbolDefs
+//    }
+//
+//    RefFlags [...]struct { // referenced symbol flags
+//       Sym   symRef
+//       Flag  uint8
+//       Flag2 uint8
+//    }
+//
+//    Hash64 [...][8]byte
+//    Hash   [...][N]byte
+//
+//    RelocIndex [...]uint32 // index to Relocs
+//    AuxIndex   [...]uint32 // index to Aux
+//    DataIndex  [...]uint32 // offset to Data
+//
+//    Relocs [...]struct {
+//       Off  int32
+//       Size uint8
+//       Type uint16
+//       Add  int64
+//       Sym  symRef
+//    }
+//
+//    Aux [...]struct {
+//       Type uint8
+//       Sym  symRef
+//    }
+//
+//    Data   [...]byte
+//
+//    // blocks only used by tools (objdump, nm)
+//
+//    RefNames [...]struct { // referenced symbol names
+//       Sym  symRef
+//       Name string
+//       // TODO: include ABI version as well?
+//    }
+//
+// string is encoded as is a uint32 length followed by a uint32 offset
+// that points to the corresponding string bytes.
+//
+// symRef is struct { PkgIdx, SymIdx uint32 }.
+//
+// Slice type (e.g. []symRef) is encoded as a length prefix (uint32)
+// followed by that number of elements.
+//
+// The types below correspond to the encoded data structure in the
+// object file.
+
+// Symbol indexing.
+//
+// Each symbol is referenced with a pair of indices, { PkgIdx, SymIdx },
+// as the symRef struct above.
+//
+// PkgIdx is either a predeclared index (see PkgIdxNone below) or
+// an index of an imported package. For the latter case, PkgIdx is the
+// index of the package in the PkgIndex array. 0 is an invalid index.
+//
+// SymIdx is the index of the symbol in the given package.
+// - If PkgIdx is PkgIdxSelf, SymIdx is the index of the symbol in the
+//   SymbolDefs array.
+// - If PkgIdx is PkgIdxHashed64, SymIdx is the index of the symbol in the
+//   Hashed64Defs array.
+// - If PkgIdx is PkgIdxHashed, SymIdx is the index of the symbol in the
+//   HashedDefs array.
+// - If PkgIdx is PkgIdxNone, SymIdx is the index of the symbol in the
+//   NonPkgDefs array (could naturally overflow to NonPkgRefs array).
+// - Otherwise, SymIdx is the index of the symbol in some other package's
+//   SymbolDefs array.
+//
+// {0, 0} represents a nil symbol. Otherwise PkgIdx should not be 0.
+//
+// Hash contains the content hashes of content-addressable symbols, of
+// which PkgIdx is PkgIdxHashed, in the same order of HashedDefs array.
+// Hash64 is similar, for PkgIdxHashed64 symbols.
+//
+// RelocIndex, AuxIndex, and DataIndex contains indices/offsets to
+// Relocs/Aux/Data blocks, one element per symbol, first for all the
+// defined symbols, then all the defined hashed and non-package symbols,
+// in the same order of SymbolDefs/Hashed64Defs/HashedDefs/NonPkgDefs
+// arrays. For N total defined symbols, the array is of length N+1. The
+// last element is the total number of relocations (aux symbols, data
+// blocks, etc.).
+//
+// They can be accessed by index. For the i-th symbol, its relocations
+// are the RelocIndex[i]-th (inclusive) to RelocIndex[i+1]-th (exclusive)
+// elements in the Relocs array. Aux/Data are likewise. (The index is
+// 0-based.)
+
+// Auxiliary symbols.
+//
+// Each symbol may (or may not) be associated with a number of auxiliary
+// symbols. They are described in the Aux block. See Aux struct below.
+// Currently a symbol's Gotype, FuncInfo, and associated DWARF symbols
+// are auxiliary symbols.
+
+const stringRefSize = 8 // two uint32s
+
+pub type FingerprintType [8]byte {
+	pub fn isZero() bool { return self == FingerprintType([]) }
+}
+
+// Package Index.
+pub const (
+	pkgIdxNone = 2147483647 // Non-package symbols
+	pkgIdxHashed64 = 2147483646                      // Short hashed (content-addressable) symbols
+	pkgIdxHashed = 2147483645                        // Hashed (content-addressable) symbols
+	pkgIdxBuiltin = 2147483644                       // Predefined runtime symbols (ex: runtime.newobject)
+	pkgIdxSelf = 2147483643                          // Symbols defined in the current package
+	pkgIdxSpecial  = pkgIdxSelf         // Indices above it has special meanings
+	pkgIdxInvalid  = 0
+	// The index of other referenced packages starts from 1.
+)
+
+// Blocks
+pub const (
+	blkAutolib = 0
+	blkPkgIdx = 1
+	blkFile = 2
+	blkSymdef = 3
+	blkHashed64def = 4
+	blkHasheddef = 5
+	blkNonpkgdef = 6
+	blkNonpkgref = 7
+	blkRefFlags = 8
+	blkHash64 = 9
+	blkHash = 10
+	blkRelocIdx = 11
+	blkAuxIdx = 12
+	blkDataIdx = 13
+	blkReloc = 14
+	blkAux = 15
+	blkData = 16
+	blkRefName = 17
+	blkEnd = 18
+	nBlk = 19
+)
+
+// File header.
+// TODO: probably no need to export this.
+pub struct Header {
+	pub magic       string
+	pub fingerprint FingerprintType
+	pub flags       u32
+	pub offsets     [nBlk]u32
+
+	pub mut fn write(w *Writer) {
+		w.rawString(self.magic)
+		w.bytes(self.fingerprint[:])
+		w.uint32(self.flags)
+		for _, x := range self.offsets {
+			w.uint32(x)
+		}
+	}
+
+	pub mut fn read(r *Reader) error {
+		b := r.bytesAt(0, len(magic))
+		self.magic = string(b)
+		if self.magic != magic {
+			return errors.new("wrong magic, not a Go object file")
+		}
+		off := u32(len(self.magic))
+		copy(self.fingerprint[:], r.bytesAt(off, len(self.fingerprint)))
+		off += 8
+		self.flags = r.uint32At(off)
+		off += 4
+		for i := range self.offsets {
+			self.offsets[i] = r.uint32At(off)
+			off += 4
+		}
+		return nil
+	}
+
+	pub mut fn size() int {
+		return len(self.magic) + len(self.fingerprint) + 4 + 4*len(self.offsets)
+	}
+}
+
+pub const magic = "\x00go120ld"
+
+// Autolib
+pub struct ImportedPkg {
+	pub pkg         string
+	pub fingerprint FingerprintType
+
+	pub mut fn write(w *Writer) {
+		w.stringRef(self.pkg)
+		w.bytes(self.fingerprint[:])
+	}
+}
+
+const importedPkgSize = stringRefSize + 8
+
+// Symbol definition.
+//
+// Serialized format:
+//
+//	Sym struct {
+//	   Name  string
+//	   ABI   uint16
+//	   Type  uint8
+//	   Flag  uint8
+//	   Flag2 uint8
+//	   Siz   uint32
+//	   Align uint32
+//	}
+pub type Sym [symSize]byte {
+	// Returns the length of the name of the symbol.
+	pub mut fn nameLen(r *Reader) int {
+		return int(binary.littleEndian.uint32(self[:]))
+	}
+
+	pub mut fn name(r *Reader) string {
+		len := binary.littleEndian.uint32(self[:])
+		off := binary.littleEndian.uint32(self[4:])
+		return r.stringAt(off, len)
+	}
+
+	pub mut fn ABI() u16   { return binary.littleEndian.uint16(self[8:]) }
+
+	pub mut fn Type() u8   { return self[10] }
+
+	pub mut fn flag() u8   { return self[11] }
+
+	pub mut fn flag2() u8  { return self[12] }
+
+	pub mut fn siz() u32   { return binary.littleEndian.uint32(self[13:]) }
+
+	pub mut fn align() u32 { return binary.littleEndian.uint32(self[17:]) }
+
+	pub mut fn dupok() bool         { return self.flag()&symFlagDupok != 0 }
+
+	pub mut fn local() bool         { return self.flag()&symFlagLocal != 0 }
+
+	pub mut fn typelink() bool      { return self.flag()&symFlagTypelink != 0 }
+
+	pub mut fn leaf() bool          { return self.flag()&symFlagLeaf != 0 }
+
+	pub mut fn noSplit() bool       { return self.flag()&symFlagNoSplit != 0 }
+
+	pub mut fn reflectMethod() bool { return self.flag()&symFlagReflectMethod != 0 }
+
+	pub mut fn isGoType() bool      { return self.flag()&symFlagGoType != 0 }
+
+	pub mut fn usedInIface() bool   { return self.flag2()&symFlagUsedInIface != 0 }
+
+	pub mut fn isItab() bool        { return self.flag2()&symFlagItab != 0 }
+
+	pub mut fn isDict() bool        { return self.flag2()&symFlagDict != 0 }
+
+	pub mut fn isPkgInit() bool     { return self.flag2()&symFlagPkgInit != 0 }
+
+	pub mut fn isLinkname() bool    { return self.flag2()&symFlagLinkname != 0 }
+
+	pub mut fn isLinknameStd() bool { return self.flag2()&symFlagLinknameStd != 0 }
+
+	pub mut fn ABIWrapper() bool    { return self.flag2()&symFlagABIWrapper != 0 }
+
+	pub mut fn wasmExport() bool    { return self.flag2()&symFlagWasmExport != 0 }
+
+	pub mut fn setName(x string, w *Writer) {
+		binary.littleEndian.putUint32(self[:], u32(len(x)))
+		binary.littleEndian.putUint32(self[4:], w.stringOff(x))
+	}
+
+	pub mut fn setABI(x u16)   { binary.littleEndian.putUint16(self[8:], x) }
+
+	pub mut fn setType(x u8)   { self[10] = x }
+
+	pub mut fn setFlag(x u8)   { self[11] = x }
+
+	pub mut fn setFlag2(x u8)  { self[12] = x }
+
+	pub mut fn setSiz(x u32)   { binary.littleEndian.putUint32(self[13:], x) }
+
+	pub mut fn setAlign(x u32) { binary.littleEndian.putUint32(self[17:], x) }
+
+	pub mut fn write(w *Writer) { w.bytes(self[:]) }
+
+	// for testing
+	mut fn fromBytes(b []byte) { copy(self[:], b) }
+}
+
+pub const symSize = stringRefSize + 2 + 1 + 1 + 1 + 4 + 4
+
+pub const symABIstatic = ^u16(0)
+
+pub const (
+	objFlagShared = 1 // this object is built with -shared
+	objFlagFromAssembly = 4             // object is from asm src, not go
+	objFlagUnlinkable = 8               // unlinkable package (linker will emit an error)
+	objFlagStd = 16                      // standard library package
+)
+
+const (
+	_ = 2                               // was ObjFlagNeedNameExpansion
+)
+
+// Sym.Flag
+pub const (
+	symFlagDupok = 1
+	symFlagLocal = 2
+	symFlagTypelink = 4
+	symFlagLeaf = 8
+	symFlagNoSplit = 16
+	symFlagReflectMethod = 32
+	symFlagGoType = 64
+)
+
+// Sym.Flag2
+pub const (
+	symFlagUsedInIface = 1
+	symFlagItab = 2
+	symFlagDict = 4
+	symFlagPkgInit = 8
+	symFlagLinkname = 16
+	symFlagLinknameStd = 32
+	symFlagABIWrapper = 64
+	symFlagWasmExport = 128
+)
+
+
+
+
+// Symbol reference.
+pub struct SymRef {
+	pub pkgIdx u32
+	pub symIdx u32
+
+	pub fn isZero() bool { return self == SymRef() }
+}
+
+// Hash64
+pub type Hash64Type [hash64Size]byte
+
+pub const hash64Size = 8
+
+// Hash
+pub type HashType [hashSize]byte
+
+pub const hashSize = 16 // truncated SHA256
+
+// Relocation.
+//
+// Serialized format:
+//
+//	Reloc struct {
+//	   Off  int32
+//	   Siz  uint8
+//	   Type uint16
+//	   Add  int64
+//	   Sym  SymRef
+//	}
+pub type Reloc [relocSize]byte {
+	pub mut fn off() i32   { return i32(binary.littleEndian.uint32(self[:])) }
+
+	pub mut fn siz() u8   { return self[4] }
+
+	pub mut fn Type() u16 { return binary.littleEndian.uint16(self[5:]) }
+
+	pub mut fn add() i64   { return i64(binary.littleEndian.uint64(self[7:])) }
+
+	pub mut fn sym() SymRef {
+		return SymRef(binary.littleEndian.uint32(self[15:]), binary.littleEndian.uint32(self[19:]))
+	}
+
+	pub mut fn setOff(x i32)   { binary.littleEndian.putUint32(self[:], u32(x)) }
+
+	pub mut fn setSiz(x u8)   { self[4] = x }
+
+	pub mut fn setType(x u16) { binary.littleEndian.putUint16(self[5:], x) }
+
+	pub mut fn setAdd(x i64)   { binary.littleEndian.putUint64(self[7:], u64(x)) }
+
+	pub mut fn setSym(x SymRef) {
+		binary.littleEndian.putUint32(self[15:], x.pkgIdx)
+		binary.littleEndian.putUint32(self[19:], x.symIdx)
+	}
+
+	pub mut fn set(off i32, size u8, typ u16, add i64, sym SymRef) {
+		self.setOff(off)
+		self.setSiz(size)
+		self.setType(typ)
+		self.setAdd(add)
+		self.setSym(sym)
+	}
+
+	pub mut fn write(w *Writer) { w.bytes(self[:]) }
+
+	// for testing
+	mut fn fromBytes(b []byte) { copy(self[:], b) }
+}
+
+pub const relocSize = 4 + 1 + 2 + 8 + 8
+
+
+
+// Aux symbol info.
+//
+// Serialized format:
+//
+//	Aux struct {
+//	   Type uint8
+//	   Sym  SymRef
+//	}
+pub type Aux [auxSize]byte {
+	pub mut fn Type() u8 { return self[0] }
+
+	pub mut fn sym() SymRef {
+		return SymRef(binary.littleEndian.uint32(self[1:]), binary.littleEndian.uint32(self[5:]))
+	}
+
+	pub mut fn setType(x u8) { self[0] = x }
+
+	pub mut fn setSym(x SymRef) {
+		binary.littleEndian.putUint32(self[1:], x.pkgIdx)
+		binary.littleEndian.putUint32(self[5:], x.symIdx)
+	}
+
+	pub mut fn write(w *Writer) { w.bytes(self[:]) }
+
+	// for testing
+	mut fn fromBytes(b []byte) { copy(self[:], b) }
+}
+
+pub const auxSize = 1 + 8
+
+// Aux Type
+pub const (
+	auxGotype = 0
+	auxFuncInfo = 1
+	auxFuncdata = 2
+	auxDwarfInfo = 3
+	auxDwarfLoc = 4
+	auxDwarfRanges = 5
+	auxDwarfLines = 6
+	auxPcsp = 7
+	auxPcfile = 8
+	auxPcline = 9
+	auxPcinline = 10
+	auxPcdata = 11
+	auxWasmImport = 12
+	auxWasmType = 13
+	auxSehUnwindInfo = 14
+)
+
+
+
+// Referenced symbol flags.
+//
+// Serialized format:
+//
+//	RefFlags struct {
+//	   Sym   symRef
+//	   Flag  uint8
+//	   Flag2 uint8
+//	}
+pub type RefFlags [refFlagsSize]byte {
+	pub mut fn sym() SymRef {
+		return SymRef(binary.littleEndian.uint32(self[:]), binary.littleEndian.uint32(self[4:]))
+	}
+
+	pub mut fn flag() u8  { return self[8] }
+
+	pub mut fn flag2() u8 { return self[9] }
+
+	pub mut fn setSym(x SymRef) {
+		binary.littleEndian.putUint32(self[:], x.pkgIdx)
+		binary.littleEndian.putUint32(self[4:], x.symIdx)
+	}
+
+	pub mut fn setFlag(x u8)  { self[8] = x }
+
+	pub mut fn setFlag2(x u8) { self[9] = x }
+
+	pub mut fn write(w *Writer) { w.bytes(self[:]) }
+}
+
+pub const refFlagsSize = 8 + 1 + 1
+
+
+
+// Used to construct an artificially large array type when reading an
+// item from the object file relocs section or aux sym section (needs
+// to work on 32-bit as well as 64-bit). See issue 41621.
+const huge = (1<<31 - 1) / relocSize
+
+// Referenced symbol name.
+//
+// Serialized format:
+//
+//	RefName struct {
+//	   Sym  symRef
+//	   Name string
+//	}
+pub type RefName [refNameSize]byte {
+	pub mut fn sym() SymRef {
+		return SymRef(binary.littleEndian.uint32(self[:]), binary.littleEndian.uint32(self[4:]))
+	}
+
+	pub mut fn name(r *Reader) string {
+		len := binary.littleEndian.uint32(self[8:])
+		off := binary.littleEndian.uint32(self[12:])
+		return r.stringAt(off, len)
+	}
+
+	pub mut fn setSym(x SymRef) {
+		binary.littleEndian.putUint32(self[:], x.pkgIdx)
+		binary.littleEndian.putUint32(self[4:], x.symIdx)
+	}
+
+	pub mut fn setName(x string, w *Writer) {
+		binary.littleEndian.putUint32(self[8:], u32(len(x)))
+		binary.littleEndian.putUint32(self[12:], w.stringOff(x))
+	}
+
+	pub mut fn write(w *Writer) { w.bytes(self[:]) }
+}
+
+pub const refNameSize = 8 + stringRefSize
+
+
+
+pub struct Writer {
+	wr        *bio.Writer
+	stringMap map<string, u32>
+	off       u32 // running offset
+
+	b [8]byte // scratch space for writing bytes
+
+	pub mut fn addString(s string) {
+		if _, ok := self.stringMap[s]; ok {
+			return
+		}
+		self.stringMap[s] = self.off
+		self.rawString(s)
+	}
+
+	mut fn stringOff(s string) u32 {
+		off, ok := self.stringMap[s]
+		if !ok {
+			panic(fmt.sprintf("writeStringRef: string not added: %q", s))
+		}
+		return off
+	}
+
+	pub mut fn stringRef(s string) {
+		self.uint32(u32(len(s)))
+		self.uint32(self.stringOff(s))
+	}
+
+	pub mut fn rawString(s string) {
+		self.wr.writer.writeString(s)
+		self.off += u32(len(s))
+	}
+
+	pub mut fn bytes(s []byte) {
+		self.wr.writer.write(s)
+		self.off += u32(len(s))
+	}
+
+	pub mut fn uint64(x u64) {
+		binary.littleEndian.putUint64(self.b[:], x)
+		self.wr.writer.write(self.b[:])
+		self.off += 8
+	}
+
+	pub mut fn uint32(x u32) {
+		binary.littleEndian.putUint32(self.b[:4], x)
+		self.wr.writer.write(self.b[:4])
+		self.off += 4
+	}
+
+	pub mut fn uint16(x u16) {
+		binary.littleEndian.putUint16(self.b[:2], x)
+		self.wr.writer.write(self.b[:2])
+		self.off += 2
+	}
+
+	pub mut fn uint8(x u8) {
+		self.wr.writer.writeByte(x)
+		self.off++
+	}
+
+	pub mut fn offset() u32 {
+		return self.off
+	}
+}
+
+pub fn newWriter(wr *bio.Writer) *Writer {
+	return &Writer(wr: wr, stringMap: make(map<string, u32>))
+}
+
+pub struct Reader {
+	b        []byte // mmapped bytes, if not nil
+	readonly bool   // whether b is backed with read-only memory
+
+	start u32
+	h     Header // keep block offsets
+
+	pub mut fn bytesAt(off u32, len int) []byte {
+		if len == 0 {
+			return nil
+		}
+		end := int(off) + len
+		return self.b[int(off):end:end]
+	}
+
+	mut fn uint64At(off u32) u64 {
+		b := self.bytesAt(off, 8)
+		return binary.littleEndian.uint64(b)
+	}
+
+	mut fn uint32At(off u32) u32 {
+		b := self.bytesAt(off, 4)
+		return binary.littleEndian.uint32(b)
+	}
+
+	pub mut fn stringAt(off u32, len u32) string {
+		b := self.b[off : off+len]
+		if self.readonly {
+			return toString(b) // backed by RO memory, ok to make unsafe string
+		}
+		return string(b)
+	}
+
+	pub mut fn stringRef(off u32) string {
+		l := self.uint32At(off)
+		return self.stringAt(self.uint32At(off+4), l)
+	}
+
+	pub mut fn fingerprint() FingerprintType {
+		return self.h.fingerprint
+	}
+
+	pub mut fn autolib() []ImportedPkg {
+		n := (self.h.offsets[blkAutolib+1] - self.h.offsets[blkAutolib]) / importedPkgSize
+		s := make([]ImportedPkg, n)
+		off := self.h.offsets[blkAutolib]
+		for i := range s {
+			s[i].pkg = self.stringRef(off)
+			copy(s[i].fingerprint[:], self.bytesAt(off+stringRefSize, len(s[i].fingerprint)))
+			off += importedPkgSize
+		}
+		return s
+	}
+
+	pub mut fn pkglist() []string {
+		n := (self.h.offsets[blkPkgIdx+1] - self.h.offsets[blkPkgIdx]) / stringRefSize
+		s := make([]string, n)
+		off := self.h.offsets[blkPkgIdx]
+		for i := range s {
+			s[i] = self.stringRef(off)
+			off += stringRefSize
+		}
+		return s
+	}
+
+	pub mut fn nPkg() int {
+		return int(self.h.offsets[blkPkgIdx+1]-self.h.offsets[blkPkgIdx]) / stringRefSize
+	}
+
+	pub mut fn pkg(i int) string {
+		off := self.h.offsets[blkPkgIdx] + u32(i)*stringRefSize
+		return self.stringRef(off)
+	}
+
+	pub mut fn nFile() int {
+		return int(self.h.offsets[blkFile+1]-self.h.offsets[blkFile]) / stringRefSize
+	}
+
+	pub mut fn file(i int) string {
+		off := self.h.offsets[blkFile] + u32(i)*stringRefSize
+		return self.stringRef(off)
+	}
+
+	pub mut fn nSym() int {
+		return int(self.h.offsets[blkSymdef+1]-self.h.offsets[blkSymdef]) / symSize
+	}
+
+	pub mut fn nHashed64def() int {
+		return int(self.h.offsets[blkHashed64def+1]-self.h.offsets[blkHashed64def]) / symSize
+	}
+
+	pub mut fn nHasheddef() int {
+		return int(self.h.offsets[blkHasheddef+1]-self.h.offsets[blkHasheddef]) / symSize
+	}
+
+	pub mut fn nNonpkgdef() int {
+		return int(self.h.offsets[blkNonpkgdef+1]-self.h.offsets[blkNonpkgdef]) / symSize
+	}
+
+	pub mut fn nNonpkgref() int {
+		return int(self.h.offsets[blkNonpkgref+1]-self.h.offsets[blkNonpkgref]) / symSize
+	}
+
+	// SymOff returns the offset of the i-th symbol.
+	pub mut fn symOff(i u32) u32 {
+		return self.h.offsets[blkSymdef] + i*symSize
+	}
+
+	// Sym returns a pointer to the i-th symbol.
+	pub mut fn sym(i u32) *Sym {
+		off := self.symOff(i)
+		return (*Sym)(unsafe.Pointer(&self.b[off]))
+	}
+
+	// NRefFlags returns the number of referenced symbol flags.
+	pub mut fn nRefFlags() int {
+		return int(self.h.offsets[blkRefFlags+1]-self.h.offsets[blkRefFlags]) / refFlagsSize
+	}
+
+	// RefFlags returns a pointer to the i-th referenced symbol flags.
+	// Note: here i is not a local symbol index, just a counter.
+	pub mut fn refFlags(i int) *RefFlags {
+		off := self.h.offsets[blkRefFlags] + u32(i*refFlagsSize)
+		return (*RefFlags)(unsafe.Pointer(&self.b[off]))
+	}
+
+	// Hash64 returns the i-th short hashed symbol's hash.
+	// Note: here i is the index of short hashed symbols, not all symbols
+	// (unlike other accessors).
+	pub mut fn hash64(i u32) u64 {
+		off := self.h.offsets[blkHash64] + i*hash64Size
+		return self.uint64At(off)
+	}
+
+	// Hash returns a pointer to the i-th hashed symbol's hash.
+	// Note: here i is the index of hashed symbols, not all symbols
+	// (unlike other accessors).
+	pub mut fn hash(i u32) *HashType {
+		off := self.h.offsets[blkHash] + i*hashSize
+		return (*HashType)(unsafe.Pointer(&self.b[off]))
+	}
+
+	// NReloc returns the number of relocations of the i-th symbol.
+	pub mut fn nReloc(i u32) int {
+		relocIdxOff := self.h.offsets[blkRelocIdx] + i*4
+		return int(self.uint32At(relocIdxOff+4) - self.uint32At(relocIdxOff))
+	}
+
+	// RelocOff returns the offset of the j-th relocation of the i-th symbol.
+	pub mut fn relocOff(i u32, j int) u32 {
+		relocIdxOff := self.h.offsets[blkRelocIdx] + i*4
+		relocIdx := self.uint32At(relocIdxOff)
+		return self.h.offsets[blkReloc] + (relocIdx+u32(j))*u32(relocSize)
+	}
+
+	// Reloc returns a pointer to the j-th relocation of the i-th symbol.
+	pub mut fn reloc(i u32, j int) *Reloc {
+		off := self.relocOff(i, j)
+		return (*Reloc)(unsafe.Pointer(&self.b[off]))
+	}
+
+	// Relocs returns a pointer to the relocations of the i-th symbol.
+	pub mut fn relocs(i u32) []Reloc {
+		off := self.relocOff(i, 0)
+		n := self.nReloc(i)
+		return (*[huge]Reloc)(unsafe.Pointer(&self.b[off]))[:n:n]
+	}
+
+	// NAux returns the number of aux symbols of the i-th symbol.
+	pub mut fn nAux(i u32) int {
+		auxIdxOff := self.h.offsets[blkAuxIdx] + i*4
+		return int(self.uint32At(auxIdxOff+4) - self.uint32At(auxIdxOff))
+	}
+
+	// AuxOff returns the offset of the j-th aux symbol of the i-th symbol.
+	pub mut fn auxOff(i u32, j int) u32 {
+		auxIdxOff := self.h.offsets[blkAuxIdx] + i*4
+		auxIdx := self.uint32At(auxIdxOff)
+		return self.h.offsets[blkAux] + (auxIdx+u32(j))*u32(auxSize)
+	}
+
+	// Aux returns a pointer to the j-th aux symbol of the i-th symbol.
+	pub mut fn aux(i u32, j int) *Aux {
+		off := self.auxOff(i, j)
+		return (*Aux)(unsafe.Pointer(&self.b[off]))
+	}
+
+	// Auxs returns the aux symbols of the i-th symbol.
+	pub mut fn auxs(i u32) []Aux {
+		off := self.auxOff(i, 0)
+		n := self.nAux(i)
+		return (*[huge]Aux)(unsafe.Pointer(&self.b[off]))[:n:n]
+	}
+
+	// DataOff returns the offset of the i-th symbol's data.
+	pub mut fn dataOff(i u32) u32 {
+		dataIdxOff := self.h.offsets[blkDataIdx] + i*4
+		return self.h.offsets[blkData] + self.uint32At(dataIdxOff)
+	}
+
+	// DataSize returns the size of the i-th symbol's data.
+	pub mut fn dataSize(i u32) int {
+		dataIdxOff := self.h.offsets[blkDataIdx] + i*4
+		return int(self.uint32At(dataIdxOff+4) - self.uint32At(dataIdxOff))
+	}
+
+	// Data returns the i-th symbol's data.
+	pub mut fn data(i u32) []byte {
+		dataIdxOff := self.h.offsets[blkDataIdx] + i*4
+		base := self.h.offsets[blkData]
+		off := self.uint32At(dataIdxOff)
+		end := self.uint32At(dataIdxOff + 4)
+		return self.bytesAt(base+off, int(end-off))
+	}
+
+	// DataString returns the i-th symbol's data as a string.
+	pub mut fn dataString(i u32) string {
+		dataIdxOff := self.h.offsets[blkDataIdx] + i*4
+		base := self.h.offsets[blkData]
+		off := self.uint32At(dataIdxOff)
+		end := self.uint32At(dataIdxOff + 4)
+		return self.stringAt(base+off, end-off)
+	}
+
+	// NRefName returns the number of referenced symbol names.
+	pub mut fn nRefName() int {
+		return int(self.h.offsets[blkRefName+1]-self.h.offsets[blkRefName]) / refNameSize
+	}
+
+	// RefName returns a pointer to the i-th referenced symbol name.
+	// Note: here i is not a local symbol index, just a counter.
+	pub mut fn refName(i int) *RefName {
+		off := self.h.offsets[blkRefName] + u32(i*refNameSize)
+		return (*RefName)(unsafe.Pointer(&self.b[off]))
+	}
+
+	// ReadOnly returns whether r.BytesAt returns read-only bytes.
+	pub mut fn readOnly() bool {
+		return self.readonly
+	}
+
+	// Flags returns the flag bits read from the object file header.
+	pub mut fn flags() u32 {
+		return self.h.flags
+	}
+
+	pub mut fn shared() bool       { return self.flags()&objFlagShared != 0 }
+
+	pub mut fn fromAssembly() bool { return self.flags()&objFlagFromAssembly != 0 }
+
+	pub mut fn unlinkable() bool   { return self.flags()&objFlagUnlinkable != 0 }
+
+	pub mut fn std() bool          { return self.flags()&objFlagStd != 0 }
+}
+
+pub fn newReaderFromBytes(b []byte, readonly bool) *Reader {
+	r := &Reader(b: b, readonly: readonly, start: 0)
+	err := r.h.read(r)
+	if err != nil {
+		return nil
+	}
+	return r
+}
+
+fn toString(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	return unsafe.String(&b[0], len(b))
+}
+

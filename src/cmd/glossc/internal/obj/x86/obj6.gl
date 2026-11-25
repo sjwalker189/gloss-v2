@@ -1,0 +1,1453 @@
+// Inferno utils/6l/pass.c
+// https://bitbucket.org/inferno-os/inferno-os/src/master/utils/6l/pass.c
+//
+//	Copyright © 1994-1999 Lucent Technologies Inc.  All rights reserved.
+//	Portions Copyright © 1995-1997 C H Forsyth (forsyth@terzarima.net)
+//	Portions Copyright © 1997-1999 Vita Nuova Limited
+//	Portions Copyright © 2000-2007 Vita Nuova Holdings Limited (www.vitanuova.com)
+//	Portions Copyright © 2004,2006 Bruce Ellis
+//	Portions Copyright © 2005-2007 C H Forsyth (forsyth@terzarima.net)
+//	Revisions Copyright © 2000-2007 Lucent Technologies Inc. and others
+//	Portions Copyright © 2009 The Go Authors. All rights reserved.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in
+// all copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+// THE SOFTWARE.
+
+package x86
+
+import (
+	"cmd/glossc/internal/obj"
+	"cmd/glossc/internal/objabi"
+	"cmd/glossc/internal/src"
+	"cmd/glossc/internal/sys"
+	"internal/abi"
+	"log"
+	"math"
+	"path"
+	"strings"
+)
+
+pub fn canUse1InsnTLS(ctxt *obj.Link) bool {
+	if isAndroid {
+		// Android uses a global variable for the tls offset.
+		return false
+	}
+
+	if ctxt.arch.arch.family == sys.i386 {
+		switch ctxt.headtype {
+		case objabi.hlinux,
+			objabi.hplan9,
+			objabi.hwindows:
+			return false
+		}
+
+		return true
+	}
+
+	switch ctxt.headtype {
+	case objabi.hplan9, objabi.hwindows:
+		return false
+	case objabi.hlinux, objabi.hfreebsd:
+		return !ctxt.flag_shared
+	}
+
+	return true
+}
+
+fn progedit(ctxt *obj.Link, p *obj.Prog, newprog obj.ProgAlloc) {
+	// Thread-local storage references use the TLS pseudo-register.
+	// As a register, TLS refers to the thread-local storage base, and it
+	// can only be loaded into another register:
+	//
+	//         MOVQ TLS, AX
+	//
+	// An offset from the thread-local storage base is written off(reg)(TLS*1).
+	// Semantically it is off(reg), but the (TLS*1) annotation marks this as
+	// indexing from the loaded TLS base. This emits a relocation so that
+	// if the linker needs to adjust the offset, it can. For example:
+	//
+	//         MOVQ TLS, AX
+	//         MOVQ 0(AX)(TLS*1), CX // load g into CX
+	//
+	// On systems that support direct access to the TLS memory, this
+	// pair of instructions can be reduced to a direct TLS memory reference:
+	//
+	//         MOVQ 0(TLS), CX // load g into CX
+	//
+	// The 2-instruction and 1-instruction forms correspond to the two code
+	// sequences for loading a TLS variable in the local exec model given in "ELF
+	// Handling For Thread-Local Storage".
+	//
+	// We apply this rewrite on systems that support the 1-instruction form.
+	// The decision is made using only the operating system and the -shared flag,
+	// not the link mode. If some link modes on a particular operating system
+	// require the 2-instruction form, then all builds for that operating system
+	// will use the 2-instruction form, so that the link mode decision can be
+	// delayed to link time.
+	//
+	// In this way, all supported systems use identical instructions to
+	// access TLS, and they are rewritten appropriately first here in
+	// liblink and then finally using relocations in the linker.
+	//
+	// When -shared is passed, we leave the code in the 2-instruction form but
+	// assemble (and relocate) them in different ways to generate the initial
+	// exec code sequence. It's a bit of a fluke that this is possible without
+	// rewriting the instructions more comprehensively, and it only does because
+	// we only support a single TLS variable (g).
+
+	if canUse1InsnTLS(ctxt) {
+		// Reduce 2-instruction sequence to 1-instruction sequence.
+		// Sequences like
+		//	MOVQ TLS, BX
+		//	... off(BX)(TLS*1) ...
+		// become
+		//	NOP
+		//	... off(TLS) ...
+		//
+		// TODO(rsc): Remove the Hsolaris special case. It exists only to
+		// guarantee we are producing byte-identical binaries as before this code.
+		// But it should be unnecessary.
+		if (p.as == AMOVQ || p.as == AMOVL) && p.from.Type == obj.type_REG && p.from.reg == REG_TLS && p.to.Type == obj.type_REG && REG_AX <= p.to.reg && p.to.reg <= REG_R15 && ctxt.headtype != objabi.hsolaris {
+			obj.nopout(p)
+		}
+		if p.from.Type == obj.type_MEM && p.from.index == REG_TLS && REG_AX <= p.from.reg && p.from.reg <= REG_R15 {
+			p.from.reg = REG_TLS
+			p.from.scale = 0
+			p.from.index = REG_NONE
+		}
+
+		if p.to.Type == obj.type_MEM && p.to.index == REG_TLS && REG_AX <= p.to.reg && p.to.reg <= REG_R15 {
+			p.to.reg = REG_TLS
+			p.to.scale = 0
+			p.to.index = REG_NONE
+		}
+	} else {
+		// load_g, below, always inserts the 1-instruction sequence. Rewrite it
+		// as the 2-instruction sequence if necessary.
+		//	MOVQ 0(TLS), BX
+		// becomes
+		//	MOVQ TLS, BX
+		//	MOVQ 0(BX)(TLS*1), BX
+		if (p.as == AMOVQ || p.as == AMOVL) && p.from.Type == obj.type_MEM && p.from.reg == REG_TLS && p.to.Type == obj.type_REG && REG_AX <= p.to.reg && p.to.reg <= REG_R15 {
+			q := obj.appendp(p, newprog)
+			q.as = p.as
+			q.from = p.from
+			q.from.Type = obj.type_MEM
+			q.from.reg = p.to.reg
+			q.from.index = REG_TLS
+			q.from.scale = 2 // TODO: use 1
+			q.to = p.to
+			p.from.Type = obj.type_REG
+			p.from.reg = REG_TLS
+			p.from.index = REG_NONE
+			p.from.offset = 0
+		}
+	}
+
+	// Android and Windows use a tls offset determined at runtime. Rewrite
+	//	MOVQ TLS, BX
+	// to
+	//	MOVQ runtime.tls_g(SB), BX
+	if (isAndroid || ctxt.headtype == objabi.hwindows) &&
+		(p.as == AMOVQ || p.as == AMOVL) && p.from.Type == obj.type_REG && p.from.reg == REG_TLS && p.to.Type == obj.type_REG && REG_AX <= p.to.reg && p.to.reg <= REG_R15 {
+		p.from.Type = obj.type_MEM
+		p.from.name = obj.name_EXTERN
+		p.from.reg = REG_NONE
+		p.from.sym = ctxt.lookup("runtime.tls_g")
+		p.from.index = REG_NONE
+		if ctxt.headtype == objabi.hwindows {
+			// Windows requires an additional indirection
+			// to retrieve the TLS pointer,
+			// as runtime.tls_g contains the TLS offset from GS or FS.
+			// on AMD64 add
+			//	MOVQ 0(BX)(GS*1), BX
+			// on 386 add
+			//	MOVQ 0(BX)(FS*1), BX4
+			q := obj.appendp(p, newprog)
+			q.as = p.as
+			q.from = obj.Addr()
+			q.from.Type = obj.type_MEM
+			q.from.reg = p.to.reg
+			if ctxt.arch.arch.family == sys.amd64 {
+				q.from.index = REG_GS
+			} else {
+				q.from.index = REG_FS
+			}
+			q.from.scale = 1
+			q.from.offset = 0
+			q.to = p.to
+		}
+	}
+
+	// TODO: Remove.
+	if ctxt.headtype == objabi.hwindows && ctxt.arch.arch.family == sys.amd64 || ctxt.headtype == objabi.hplan9 {
+		if p.from.scale == 1 && p.from.index == REG_TLS {
+			p.from.scale = 2
+		}
+		if p.to.scale == 1 && p.to.index == REG_TLS {
+			p.to.scale = 2
+		}
+	}
+
+	// Rewrite 0 to $0 in 3rd argument to CMPPS etc.
+	// That's what the tables expect.
+	switch p.as {
+	case ACMPPD, ACMPPS, ACMPSD, ACMPSS:
+		if p.to.Type == obj.type_MEM && p.to.name == obj.name_NONE && p.to.reg == REG_NONE && p.to.index == REG_NONE && p.to.sym == nil {
+			p.to.Type = obj.type_CONST
+		}
+	}
+
+	// Rewrite CALL/JMP/RET to symbol as TYPE_BRANCH.
+	switch p.as {
+	case obj.acall, obj.ajmp, obj.aret:
+		if p.to.Type == obj.type_MEM && (p.to.name == obj.name_EXTERN || p.to.name == obj.name_STATIC) && p.to.sym != nil {
+			p.to.Type = obj.type_BRANCH
+		}
+	}
+
+	// Rewrite MOVL/MOVQ $XXX(FP/SP) as LEAL/LEAQ.
+	if p.from.Type == obj.type_ADDR && (ctxt.arch.arch.family == sys.amd64 || p.from.name != obj.name_EXTERN && p.from.name != obj.name_STATIC) {
+		switch p.as {
+		case AMOVL:
+			p.as = ALEAL
+			p.from.Type = obj.type_MEM
+		case AMOVQ:
+			p.as = ALEAQ
+			p.from.Type = obj.type_MEM
+		}
+	}
+
+	// Rewrite float constants to values stored in memory.
+	switch p.as {
+	// Convert AMOVSS $(0), Xx to AXORPS Xx, Xx
+	case AMOVSS, AVMOVSS:
+		if p.from.Type == obj.type_FCONST {
+			//  f == 0 can't be used here due to -0, so use Float64bits
+			if f := p.from.val.(f64); math.float64bits(f) == 0 {
+				if p.to.Type == obj.type_REG && REG_X0 <= p.to.reg && p.to.reg <= REG_X15 {
+					p.as = AXORPS
+					p.from = p.to
+					break
+				}
+			}
+		}
+		{
+if p.from.Type == obj.type_FCONST {
+			f32_ := f32(p.from.val.(f64))
+			p.from.Type = obj.type_MEM
+			p.from.name = obj.name_EXTERN
+			p.from.sym = ctxt.float32Sym(f32_)
+			p.from.offset = 0
+		}
+}
+
+	case AFMOVF,
+		AFADDF,
+		AFSUBF,
+		AFSUBRF,
+		AFMULF,
+		AFDIVF,
+		AFDIVRF,
+		AFCOMF,
+		AFCOMFP,
+		AADDSS,
+		ASUBSS,
+		AMULSS,
+		ADIVSS,
+		ACOMISS,
+		AUCOMISS:
+		if p.from.Type == obj.type_FCONST {
+			f32_ := f32(p.from.val.(f64))
+			p.from.Type = obj.type_MEM
+			p.from.name = obj.name_EXTERN
+			p.from.sym = ctxt.float32Sym(f32_)
+			p.from.offset = 0
+		}
+
+	case AMOVSD, AVMOVSD:
+		// Convert AMOVSD $(0), Xx to AXORPS Xx, Xx
+		if p.from.Type == obj.type_FCONST {
+			//  f == 0 can't be used here due to -0, so use Float64bits
+			if f := p.from.val.(f64); math.float64bits(f) == 0 {
+				if p.to.Type == obj.type_REG && REG_X0 <= p.to.reg && p.to.reg <= REG_X15 {
+					p.as = AXORPS
+					p.from = p.to
+					break
+				}
+			}
+		}
+		{
+if p.from.Type == obj.type_FCONST {
+			f64_ := p.from.val.(f64)
+			p.from.Type = obj.type_MEM
+			p.from.name = obj.name_EXTERN
+			p.from.sym = ctxt.float64Sym(f64_)
+			p.from.offset = 0
+		}
+}
+
+	case AFMOVD,
+		AFADDD,
+		AFSUBD,
+		AFSUBRD,
+		AFMULD,
+		AFDIVD,
+		AFDIVRD,
+		AFCOMD,
+		AFCOMDP,
+		AADDSD,
+		ASUBSD,
+		AMULSD,
+		ADIVSD,
+		ACOMISD,
+		AUCOMISD:
+		if p.from.Type == obj.type_FCONST {
+			f64_ := p.from.val.(f64)
+			p.from.Type = obj.type_MEM
+			p.from.name = obj.name_EXTERN
+			p.from.sym = ctxt.float64Sym(f64_)
+			p.from.offset = 0
+		}
+	}
+
+	if ctxt.flag_dynlink {
+		rewriteToUseGot(ctxt, p, newprog)
+	}
+
+	if ctxt.flag_shared && ctxt.arch.arch.family == sys.i386 {
+		rewriteToPcrel(ctxt, p, newprog)
+	}
+}
+
+// Rewrite p, if necessary, to access global data via the global offset table.
+fn rewriteToUseGot(ctxt *obj.Link, p *obj.Prog, newprog obj.ProgAlloc) {
+	var lea, mov obj.As
+	var reg i16
+	if ctxt.arch.arch.family == sys.amd64 {
+		lea = ALEAQ
+		mov = AMOVQ
+		reg = REG_R15
+	} else {
+		lea = ALEAL
+		mov = AMOVL
+		reg = REG_CX
+		if p.as == ALEAL && p.to.reg != p.from.reg && p.to.reg != p.from.index {
+			// Special case: clobber the destination register with
+			// the PC so we don't have to clobber CX.
+			// The SSA backend depends on CX not being clobbered across LEAL.
+			// See cmd/compile/internal/ssa/gen/386.rules (search for Flag_shared).
+			reg = p.to.reg
+		}
+	}
+
+	if p.as == obj.aduffcopy || p.as == obj.aduffzero {
+		//     ADUFFxxx $offset
+		// becomes
+		//     $MOV runtime.duffxxx@GOT, $reg
+		//     $LEA $offset($reg), $reg
+		//     CALL $reg
+		// (we use LEAx rather than ADDx because ADDx clobbers
+		// flags and duffzero on 386 does not otherwise do so).
+		var sym *obj.LSym
+		if p.as == obj.aduffzero {
+			sym = ctxt.lookupABI("runtime.duffzero", obj.abiInternal)
+		} else {
+			sym = ctxt.lookupABI("runtime.duffcopy", obj.abiInternal)
+		}
+		offset := p.to.offset
+		p.as = mov
+		p.from.Type = obj.type_MEM
+		p.from.name = obj.name_GOTREF
+		p.from.sym = sym
+		p.to.Type = obj.type_REG
+		p.to.reg = reg
+		p.to.offset = 0
+		p.to.sym = nil
+		p1 := obj.appendp(p, newprog)
+		p1.as = lea
+		p1.from.Type = obj.type_MEM
+		p1.from.offset = offset
+		p1.from.reg = reg
+		p1.to.Type = obj.type_REG
+		p1.to.reg = reg
+		p2 := obj.appendp(p1, newprog)
+		p2.as = obj.acall
+		p2.to.Type = obj.type_REG
+		p2.to.reg = reg
+	}
+
+	// We only care about global data: NAME_EXTERN means a global
+	// symbol in the Go sense, and p.Sym.Local is true for a few
+	// internally defined symbols.
+	if p.as == lea && p.from.Type == obj.type_MEM && p.from.name == obj.name_EXTERN && !p.from.sym.attribute.local() {
+		// $LEA sym, Rx becomes $MOV $sym, Rx which will be rewritten below
+		p.as = mov
+		p.from.Type = obj.type_ADDR
+	}
+	if p.from.Type == obj.type_ADDR && p.from.name == obj.name_EXTERN && !p.from.sym.attribute.local() {
+		// $MOV $sym, Rx becomes $MOV sym@GOT, Rx
+		// $MOV $sym+<off>, Rx becomes $MOV sym@GOT, Rx; $LEA <off>(Rx), Rx
+		// On 386 only, more complicated things like PUSHL $sym become $MOV sym@GOT, CX; PUSHL CX
+		cmplxdest := false
+		pAs := p.as
+		var dest obj.Addr
+		if p.to.Type != obj.type_REG || pAs != mov {
+			if ctxt.arch.arch.family == sys.amd64 {
+				ctxt.diag("do not know how to handle LEA-type insn to non-register in %v with -dynlink", p)
+			}
+			cmplxdest = true
+			dest = p.to
+			p.as = mov
+			p.to.Type = obj.type_REG
+			p.to.reg = reg
+			p.to.sym = nil
+			p.to.name = obj.name_NONE
+		}
+		p.from.Type = obj.type_MEM
+		p.from.name = obj.name_GOTREF
+		q := p
+		if p.from.offset != 0 {
+			q = obj.appendp(p, newprog)
+			q.as = lea
+			q.from.Type = obj.type_MEM
+			q.from.reg = p.to.reg
+			q.from.offset = p.from.offset
+			q.to = p.to
+			p.from.offset = 0
+		}
+		if cmplxdest {
+			q = obj.appendp(q, newprog)
+			q.as = pAs
+			q.to = dest
+			q.from.Type = obj.type_REG
+			q.from.reg = reg
+		}
+	}
+	from3 := p.getFrom3()
+	for i := range p.restArgs {
+		a := &p.restArgs[i].addr
+		if a != from3 && a.name == obj.name_EXTERN && !a.sym.attribute.local() {
+			ctxt.diag("don't know how to handle %v with -dynlink", p)
+		}
+	}
+	var source *obj.Addr
+	// MOVx sym, Ry becomes $MOV sym@GOT, R15; MOVx (R15), Ry
+	// MOVx Ry, sym becomes $MOV sym@GOT, R15; MOVx Ry, (R15)
+	// An addition may be inserted between the two MOVs if there is an offset.
+	if p.from.name == obj.name_EXTERN && !p.from.sym.attribute.local() {
+		if p.to.name == obj.name_EXTERN && !p.to.sym.attribute.local() {
+			ctxt.diag("cannot handle NAME_EXTERN on both sides in %v with -dynlink", p)
+		}
+		if from3 != nil && from3.name == obj.name_EXTERN && !from3.sym.attribute.local() {
+			ctxt.diag("cannot handle NAME_EXTERN on multiple operands in %v with -dynlink", p)
+		}
+		source = &p.from
+	} else if p.to.name == obj.name_EXTERN && !p.to.sym.attribute.local() {
+		if from3 != nil && from3.name == obj.name_EXTERN && !from3.sym.attribute.local() {
+			ctxt.diag("cannot handle NAME_EXTERN on multiple operands in %v with -dynlink", p)
+		}
+		source = &p.to
+	} else if from3 != nil && from3.name == obj.name_EXTERN && !from3.sym.attribute.local() {
+		source = from3
+	} else {
+		return
+	}
+	if p.as == obj.acall {
+		// When dynlinking on 386, almost any call might end up being a call
+		// to a PLT, so make sure the GOT pointer is loaded into BX.
+		// RegTo2 is set on the replacement call insn to stop it being
+		// processed when it is in turn passed to progedit.
+		//
+		// We disable open-coded defers in buildssa() on 386 ONLY with shared
+		// libraries because of this extra code added before deferreturn calls.
+		//
+		// computeDeferReturn in cmd/link/internal/ld/pcln.go depends
+		// on the size of these instructions.
+		if ctxt.arch.arch.family == sys.amd64 || (p.to.sym != nil && p.to.sym.attribute.local()) || p.regTo2 != 0 {
+			return
+		}
+		p1 := obj.appendp(p, newprog)
+		p2 := obj.appendp(p1, newprog)
+
+		p1.as = ALEAL
+		p1.from.Type = obj.type_MEM
+		p1.from.name = obj.name_STATIC
+		p1.from.sym = ctxt.lookup("_GLOBAL_OFFSET_TABLE_")
+		p1.to.Type = obj.type_REG
+		p1.to.reg = REG_BX
+
+		p2.as = p.as
+		p2.scond = p.scond
+		p2.from = p.from
+		if p.restArgs != nil {
+			p2.restArgs = append(p2.restArgs, p.restArgs...)
+		}
+		p2.reg = p.reg
+		p2.to = p.to
+		// p.To.Type was set to TYPE_BRANCH above, but that makes checkaddr
+		// in ../pass.go complain, so set it back to TYPE_MEM here, until p2
+		// itself gets passed to progedit.
+		p2.to.Type = obj.type_MEM
+		p2.regTo2 = 1
+
+		obj.nopout(p)
+		return
+
+	}
+	if p.as == obj.atext || p.as == obj.afuncdata || p.as == obj.aret || p.as == obj.ajmp {
+		return
+	}
+	if source.Type != obj.type_MEM {
+		ctxt.diag("don't know how to handle %v with -dynlink", p)
+	}
+	p1 := obj.appendp(p, newprog)
+	p2 := obj.appendp(p1, newprog)
+
+	p1.as = mov
+	p1.from.Type = obj.type_MEM
+	p1.from.sym = source.sym
+	p1.from.name = obj.name_GOTREF
+	p1.to.Type = obj.type_REG
+	p1.to.reg = reg
+
+	p2.as = p.as
+	p2.from = p.from
+	p2.to = p.to
+	p2.restArgs = p.restArgs
+	if p.from.name == obj.name_EXTERN {
+		p2.from.reg = reg
+		p2.from.name = obj.name_NONE
+		p2.from.sym = nil
+	} else if p.to.name == obj.name_EXTERN {
+		p2.to.reg = reg
+		p2.to.name = obj.name_NONE
+		p2.to.sym = nil
+	} else if p.getFrom3() != nil && p.getFrom3().name == obj.name_EXTERN {
+		from3 = p2.getFrom3()
+		from3.reg = reg
+		from3.name = obj.name_NONE
+		from3.sym = nil
+	} else {
+		return
+	}
+	obj.nopout(p)
+}
+
+fn rewriteToPcrel(ctxt *obj.Link, p *obj.Prog, newprog obj.ProgAlloc) {
+	// RegTo2 is set on the instructions we insert here so they don't get
+	// processed twice.
+	if p.regTo2 != 0 {
+		return
+	}
+	if p.as == obj.atext || p.as == obj.afuncdata || p.as == obj.acall || p.as == obj.aret || p.as == obj.ajmp {
+		return
+	}
+	// Any Prog (aside from the above special cases) with an Addr with Name ==
+	// NAME_EXTERN, NAME_STATIC or NAME_GOTREF has a CALL __x86.get_pc_thunk.XX
+	// inserted before it.
+	isName := fn(a *obj.Addr) bool {
+		if a.sym == nil || (a.Type != obj.type_MEM && a.Type != obj.type_ADDR) || a.reg != 0 {
+			return false
+		}
+		if a.sym.Type == objabi.stlsbss {
+			return false
+		}
+		return a.name == obj.name_EXTERN || a.name == obj.name_STATIC || a.name == obj.name_GOTREF
+	}
+
+	if isName(&p.from) && p.from.Type == obj.type_ADDR {
+		// Handle things like "MOVL $sym, (SP)" or "PUSHL $sym" by rewriting
+		// to "MOVL $sym, CX; MOVL CX, (SP)" or "MOVL $sym, CX; PUSHL CX"
+		// respectively.
+		if p.to.Type != obj.type_REG {
+			q := obj.appendp(p, newprog)
+			q.as = p.as
+			q.from.Type = obj.type_REG
+			q.from.reg = REG_CX
+			q.to = p.to
+			p.as = AMOVL
+			p.to.Type = obj.type_REG
+			p.to.reg = REG_CX
+			p.to.sym = nil
+			p.to.name = obj.name_NONE
+		}
+	}
+
+	if !isName(&p.from) && !isName(&p.to) && (p.getFrom3() == nil || !isName(p.getFrom3())) {
+		return
+	}
+	var dst i16 = REG_CX
+	if (p.as == ALEAL || p.as == AMOVL) && p.to.reg != p.from.reg && p.to.reg != p.from.index {
+		dst = p.to.reg
+		// Why? See the comment near the top of rewriteToUseGot above.
+		// AMOVLs might be introduced by the GOT rewrites.
+	}
+	q := obj.appendp(p, newprog)
+	q.regTo2 = 1
+	r := obj.appendp(q, newprog)
+	r.regTo2 = 1
+	q.as = obj.acall
+	thunkname := "__x86.get_pc_thunk." + strings.toLower(rconv(int(dst)))
+	q.to.sym = ctxt.lookupInit(thunkname, fn(s *obj.LSym) { s.attribute.set(obj.attrLocal, true) })
+	q.to.Type = obj.type_MEM
+	q.to.name = obj.name_EXTERN
+	r.as = p.as
+	r.scond = p.scond
+	r.from = p.from
+	r.restArgs = p.restArgs
+	r.reg = p.reg
+	r.to = p.to
+	if isName(&p.from) {
+		r.from.reg = dst
+	}
+	if isName(&p.to) {
+		r.to.reg = dst
+	}
+	if p.getFrom3() != nil && isName(p.getFrom3()) {
+		r.getFrom3().reg = dst
+	}
+	obj.nopout(p)
+}
+
+// Prog.mark
+const (
+	markBit = 1 << 0 // used in errorCheck to avoid duplicate work
+)
+
+fn preprocess(ctxt *obj.Link, cursym *obj.LSym, newprog obj.ProgAlloc) {
+	if cursym.Func().text == nil || cursym.Func().text.link == nil {
+		return
+	}
+
+	p := cursym.Func().text
+	autoffset := i32(p.to.offset)
+	if autoffset < 0 {
+		autoffset = 0
+	}
+
+	hasCall := false
+	for q := p; q != nil; q = q.link {
+		if q.as == obj.acall || q.as == obj.aduffcopy || q.as == obj.aduffzero {
+			hasCall = true
+			break
+		}
+	}
+
+	var bpsize int
+	if ctxt.arch.arch.family == sys.amd64 &&
+		!p.from.sym.attribute.noFrame() && // (1) below
+		!(autoffset == 0 && !hasCall) { // (2) below
+		// Make room to save a base pointer.
+		// There are 2 cases we must avoid:
+		// 1) If noframe is set (which we do for functions which tail call).
+		// For performance, we also want to avoid:
+		// 2) Frameless leaf functions
+		bpsize = ctxt.arch.arch.ptrSize
+		autoffset += i32(bpsize)
+		p.to.offset += i64(bpsize)
+	} else {
+		bpsize = 0
+		p.from.sym.attribute.set(obj.attrNoFrame, true)
+	}
+
+	textarg := i64(p.to.val.(i32))
+	cursym.Func().args = i32(textarg)
+	cursym.Func().locals = i32(p.to.offset)
+
+	// TODO(rsc): Remove.
+	if ctxt.arch.arch.family == sys.i386 && cursym.Func().locals < 0 {
+		cursym.Func().locals = 0
+	}
+
+	// TODO(rsc): Remove 'ctxt.Arch.Family == sys.AMD64 &&'.
+	if ctxt.arch.arch.family == sys.amd64 && autoffset < abi.stackSmall && !p.from.sym.attribute.noSplit() {
+		leaf := true
+	LeafSearch:
+		for q := p; q != nil; q = q.link {
+			switch q.as {
+			case obj.acall:
+				// Treat common runtime calls that take no arguments
+				// the same as duffcopy and duffzero.
+
+				// Note that of these functions, panicBounds does
+				// use some stack, but its stack together with the
+				// < StackSmall used by this function is still
+				// less than stackNosplit. See issue 31219.
+				if !isZeroArgRuntimeCall(q.to.sym) {
+					leaf = false
+					break LeafSearch
+				}
+				{
+if autoffset >= abi.stackSmall-8 {
+					leaf = false
+					break LeafSearch
+				}
+}
+			case obj.aduffcopy, obj.aduffzero:
+				if autoffset >= abi.stackSmall-8 {
+					leaf = false
+					break LeafSearch
+				}
+			}
+		}
+
+		if leaf {
+			p.from.sym.attribute.set(obj.attrNoSplit, true)
+		}
+	}
+
+	if !p.from.sym.attribute.noSplit() {
+		// Emit split check.
+		p = stacksplit(ctxt, cursym, p, newprog, autoffset, i32(textarg))
+	}
+
+	if bpsize > 0 {
+		// Save caller's BP
+		p = obj.appendp(p, newprog)
+
+		p.as = APUSHQ
+		p.from.Type = obj.type_REG
+		p.from.reg = REG_BP
+
+		// Move current frame to BP
+		p = obj.appendp(p, newprog)
+
+		p.as = AMOVQ
+		p.from.Type = obj.type_REG
+		p.from.reg = REG_SP
+		p.to.Type = obj.type_REG
+		p.to.reg = REG_BP
+	}
+
+	if autoffset%i32(ctxt.arch.arch.regSize) != 0 {
+		ctxt.diag("unaligned stack size %d", autoffset)
+	}
+
+	// localoffset is autoffset discounting the frame pointer,
+	// which has already been allocated in the stack.
+	localoffset := autoffset - i32(bpsize)
+	if localoffset != 0 {
+		p = obj.appendp(p, newprog)
+		p.as = AADJSP
+		p.from.Type = obj.type_CONST
+		p.from.offset = i64(localoffset)
+		p.spadj = localoffset
+	}
+
+	// Delve debugger would like the next instruction to be noted as the end of the function prologue.
+	// TODO: are there other cases (e.g., wrapper functions) that need marking?
+	if autoffset != 0 {
+		p.pos = p.pos.withXlogue(src.posPrologueEnd)
+	}
+
+	var deltasp i32
+	for p = cursym.Func().text; p != nil; p = p.link {
+		pcsize := ctxt.arch.arch.regSize
+		switch p.from.name {
+		case obj.name_AUTO:
+			p.from.offset += i64(deltasp) - i64(bpsize)
+		case obj.name_PARAM:
+			p.from.offset += i64(deltasp) + i64(pcsize)
+		}
+		if p.getFrom3() != nil {
+			switch p.getFrom3().name {
+			case obj.name_AUTO:
+				p.getFrom3().offset += i64(deltasp) - i64(bpsize)
+			case obj.name_PARAM:
+				p.getFrom3().offset += i64(deltasp) + i64(pcsize)
+			}
+		}
+		switch p.to.name {
+		case obj.name_AUTO:
+			p.to.offset += i64(deltasp) - i64(bpsize)
+		case obj.name_PARAM:
+			p.to.offset += i64(deltasp) + i64(pcsize)
+		}
+
+		switch p.as {
+		default:
+			if p.to.Type == obj.type_REG && p.to.reg == REG_SP && p.as != ACMPL && p.as != ACMPQ {
+				f := cursym.Func()
+				if f.funcFlag&abi.funcFlagSPWrite == 0 {
+					f.funcFlag |= abi.funcFlagSPWrite
+					if ctxt.debugvlog || !ctxt.isAsm {
+						ctxt.logf("auto-SPWRITE: %s %v\n", cursym.name, p)
+						if !ctxt.isAsm {
+							ctxt.diag("invalid auto-SPWRITE in non-assembly")
+							ctxt.diagFlush()
+							log.fatalf("bad SPWRITE")
+						}
+					}
+				}
+			}
+			continue
+
+		case APUSHL, APUSHFL:
+			deltasp += 4
+			p.spadj = 4
+			continue
+
+		case APUSHQ, APUSHFQ:
+			deltasp += 8
+			p.spadj = 8
+			continue
+
+		case APUSHW, APUSHFW:
+			deltasp += 2
+			p.spadj = 2
+			continue
+
+		case APOPL, APOPFL:
+			deltasp -= 4
+			p.spadj = -4
+			continue
+
+		case APOPQ, APOPFQ:
+			deltasp -= 8
+			p.spadj = -8
+			continue
+
+		case APOPW, APOPFW:
+			deltasp -= 2
+			p.spadj = -2
+			continue
+
+		case AADJSP:
+			p.spadj = i32(p.from.offset)
+			deltasp += i32(p.from.offset)
+			continue
+
+		case obj.aret:
+			// do nothing
+		}
+
+		if autoffset != deltasp {
+			ctxt.diag("%s: unbalanced PUSH/POP", cursym)
+		}
+
+		if autoffset != 0 {
+			to := p.to // Keep To attached to RET for retjmp below
+			p.to = obj.Addr()
+			if localoffset != 0 {
+				p.as = AADJSP
+				p.from.Type = obj.type_CONST
+				p.from.offset = i64(-localoffset)
+				p.spadj = -localoffset
+				p = obj.appendp(p, newprog)
+			}
+
+			if bpsize > 0 {
+				// Restore caller's BP
+				p.as = APOPQ
+				p.to.Type = obj.type_REG
+				p.to.reg = REG_BP
+				p.spadj = -i32(bpsize)
+				p = obj.appendp(p, newprog)
+			}
+
+			p.as = obj.aret
+			p.to = to
+
+			// If there are instructions following
+			// this ARET, they come from a branch
+			// with the same stackframe, so undo
+			// the cleanup.
+			p.spadj = +autoffset
+		}
+
+		if p.as == obj.aret && (p.to.sym != nil || p.to.Type == obj.type_REG) { // retjmp
+			p.as = obj.ajmp
+		}
+	}
+}
+
+fn isZeroArgRuntimeCall(s *obj.LSym) bool {
+	if s == nil {
+		return false
+	}
+	switch s.name {
+	case "runtime.panicdivide", "runtime.panicwrap", "runtime.panicshift", "runtime.panicBounds", "runtime.panicExtend":
+		return true
+	}
+	return false
+}
+
+// loadG ensures the G is loaded into a register (either CX or REGG),
+// appending instructions to p if necessary. It returns the new last
+// instruction and the G register.
+fn loadG(ctxt *obj.Link, cursym *obj.LSym, p *obj.Prog, newprog obj.ProgAlloc) (*obj.Prog, i16) {
+	p_ := p
+	if ctxt.arch.arch.family == sys.amd64 && cursym.attribute.abi() == obj.abiInternal {
+		// Use the G register directly in ABIInternal
+		return p_, REGG
+	}
+
+	var regg i16 = REG_CX
+	if ctxt.arch.arch.family == sys.amd64 {
+		regg = REGG // == REG_R14
+	}
+
+	p_ = obj.appendp(p_, newprog)
+	p_.as = AMOVQ
+	if ctxt.arch.arch.ptrSize == 4 {
+		p_.as = AMOVL
+	}
+	p_.from.Type = obj.type_MEM
+	p_.from.reg = REG_TLS
+	p_.from.offset = 0
+	p_.to.Type = obj.type_REG
+	p_.to.reg = regg
+
+	// Rewrite TLS instruction if necessary.
+	next := p_.link
+	progedit(ctxt, p_, newprog)
+	for p_.link != next {
+		p_ = p_.link
+		progedit(ctxt, p_, newprog)
+	}
+
+	if p_.from.index == REG_TLS {
+		p_.from.scale = 2
+	}
+
+	return p_, regg
+}
+
+// Append code to p to check for stack split.
+// Appends to (does not overwrite) p.
+// Assumes g is in rg.
+// Returns last new instruction.
+fn stacksplit(ctxt *obj.Link, cursym *obj.LSym, p *obj.Prog, newprog obj.ProgAlloc, framesize i32, textarg i32) *obj.Prog {
+	p_ := p
+	cmp := ACMPQ
+	lea := ALEAQ
+	mov := AMOVQ
+	sub := ASUBQ
+	push, pop := APUSHQ, APOPQ
+
+	if ctxt.arch.arch.family == sys.i386 {
+		cmp = ACMPL
+		lea = ALEAL
+		mov = AMOVL
+		sub = ASUBL
+		push, pop = APUSHL, APOPL
+	}
+
+	tmp := i16(REG_AX) // use AX for 32-bit
+	if ctxt.arch.arch.family == sys.amd64 {
+		// Avoid register parameters.
+		tmp = i16(REGENTRYTMP0)
+	}
+
+	if ctxt.flag_maymorestack != "" {
+		p_ = cursym.Func().spillRegisterArgs(p_, newprog)
+
+		if cursym.Func().text.from.sym.attribute.needCtxt() {
+			p_ = obj.appendp(p_, newprog)
+			p_.as = push
+			p_.from.Type = obj.type_REG
+			p_.from.reg = REGCTXT
+		}
+
+		// We call maymorestack with an ABI matching the
+		// caller's ABI. Since this is the first thing that
+		// happens in the function, we have to be consistent
+		// with the caller about CPU state (notably,
+		// fixed-meaning registers).
+
+		p_ = obj.appendp(p_, newprog)
+		p_.as = obj.acall
+		p_.to.Type = obj.type_BRANCH
+		p_.to.name = obj.name_EXTERN
+		p_.to.sym = ctxt.lookupABI(ctxt.flag_maymorestack, cursym.attribute.abi())
+
+		if cursym.Func().text.from.sym.attribute.needCtxt() {
+			p_ = obj.appendp(p_, newprog)
+			p_.as = pop
+			p_.to.Type = obj.type_REG
+			p_.to.reg = REGCTXT
+		}
+
+		p_ = cursym.Func().unspillRegisterArgs(p_, newprog)
+	}
+
+	// Jump back to here after morestack returns.
+	startPred := p_
+
+	// Load G register
+	var rg i16
+	p_, rg = loadG(ctxt, cursym, p_, newprog)
+
+	var q1 *obj.Prog
+	if framesize <= abi.stackSmall {
+		// small stack: SP <= stackguard
+		//	CMPQ SP, stackguard
+		p_ = obj.appendp(p_, newprog)
+
+		p_.as = cmp
+		p_.from.Type = obj.type_REG
+		p_.from.reg = REG_SP
+		p_.to.Type = obj.type_MEM
+		p_.to.reg = rg
+		p_.to.offset = 2 * i64(ctxt.arch.arch.ptrSize) // G.stackguard0
+		if cursym.attribute.cFunc() {
+			p_.to.offset = 3 * i64(ctxt.arch.arch.ptrSize) // G.stackguard1
+		}
+
+		// Mark the stack bound check and morestack call async nonpreemptible.
+		// If we get preempted here, when resumed the preemption request is
+		// cleared, but we'll still call morestack, which will double the stack
+		// unnecessarily. See issue #35470.
+		p_ = ctxt.startUnsafePoint(p_, newprog)
+	} else if framesize <= abi.stackBig {
+		// large stack: SP-framesize <= stackguard-StackSmall
+		//	LEAQ -xxx(SP), tmp
+		//	CMPQ tmp, stackguard
+		p_ = obj.appendp(p_, newprog)
+
+		p_.as = lea
+		p_.from.Type = obj.type_MEM
+		p_.from.reg = REG_SP
+		p_.from.offset = -(i64(framesize) - abi.stackSmall)
+		p_.to.Type = obj.type_REG
+		p_.to.reg = tmp
+
+		p_ = obj.appendp(p_, newprog)
+		p_.as = cmp
+		p_.from.Type = obj.type_REG
+		p_.from.reg = tmp
+		p_.to.Type = obj.type_MEM
+		p_.to.reg = rg
+		p_.to.offset = 2 * i64(ctxt.arch.arch.ptrSize) // G.stackguard0
+		if cursym.attribute.cFunc() {
+			p_.to.offset = 3 * i64(ctxt.arch.arch.ptrSize) // G.stackguard1
+		}
+
+		p_ = ctxt.startUnsafePoint(p_, newprog) // see the comment above
+	} else {
+		// Such a large stack we need to protect against underflow.
+		// The runtime guarantees SP > objabi.StackBig, but
+		// framesize is large enough that SP-framesize may
+		// underflow, causing a direct comparison with the
+		// stack guard to incorrectly succeed. We explicitly
+		// guard against underflow.
+		//
+		//	MOVQ	SP, tmp
+		//	SUBQ	$(framesize - StackSmall), tmp
+		//	// If subtraction wrapped (carry set), morestack.
+		//	JCS	label-of-call-to-morestack
+		//	CMPQ	tmp, stackguard
+
+		p_ = obj.appendp(p_, newprog)
+
+		p_.as = mov
+		p_.from.Type = obj.type_REG
+		p_.from.reg = REG_SP
+		p_.to.Type = obj.type_REG
+		p_.to.reg = tmp
+
+		p_ = ctxt.startUnsafePoint(p_, newprog) // see the comment above
+
+		p_ = obj.appendp(p_, newprog)
+		p_.as = sub
+		p_.from.Type = obj.type_CONST
+		p_.from.offset = i64(framesize) - abi.stackSmall
+		p_.to.Type = obj.type_REG
+		p_.to.reg = tmp
+
+		p_ = obj.appendp(p_, newprog)
+		p_.as = AJCS
+		p_.to.Type = obj.type_BRANCH
+		q1 = p_
+
+		p_ = obj.appendp(p_, newprog)
+		p_.as = cmp
+		p_.from.Type = obj.type_REG
+		p_.from.reg = tmp
+		p_.to.Type = obj.type_MEM
+		p_.to.reg = rg
+		p_.to.offset = 2 * i64(ctxt.arch.arch.ptrSize) // G.stackguard0
+		if cursym.attribute.cFunc() {
+			p_.to.offset = 3 * i64(ctxt.arch.arch.ptrSize) // G.stackguard1
+		}
+	}
+
+	// common
+	jls := obj.appendp(p_, newprog)
+	jls.as = AJLS
+	jls.to.Type = obj.type_BRANCH
+
+	end := ctxt.endUnsafePoint(jls, newprog, -1)
+
+	var last *obj.Prog
+	for last = cursym.Func().text; last.link != nil; last = last.link {
+	}
+
+	// Now we are at the end of the function, but logically
+	// we are still in function prologue. We need to fix the
+	// SP data and PCDATA.
+	spfix := obj.appendp(last, newprog)
+	spfix.as = obj.anop
+	spfix.spadj = -framesize
+
+	pcdata := ctxt.emitEntryStackMap(cursym, spfix, newprog)
+	spill := ctxt.startUnsafePoint(pcdata, newprog)
+	pcdata = cursym.Func().spillRegisterArgs(spill, newprog)
+
+	call := obj.appendp(pcdata, newprog)
+	call.pos = cursym.Func().text.pos
+	call.as = obj.acall
+	call.to.Type = obj.type_BRANCH
+	call.to.name = obj.name_EXTERN
+	morestack := "runtime.morestack"
+	switch {
+	case cursym.attribute.cFunc():
+		morestack = "runtime.morestackc"
+	case !cursym.Func().text.from.sym.attribute.needCtxt():
+		morestack = "runtime.morestack_noctxt"
+	}
+	call.to.sym = ctxt.lookup(morestack)
+	// When compiling 386 code for dynamic linking, the call needs to be adjusted
+	// to follow PIC rules. This in turn can insert more instructions, so we need
+	// to keep track of the start of the call (where the jump will be to) and the
+	// end (which following instructions are appended to).
+	callend := call
+	progedit(ctxt, callend, newprog)
+	for ; callend.link != nil; callend = callend.link {
+		progedit(ctxt, callend.link, newprog)
+	}
+
+	// The instructions which unspill regs should be preemptible.
+	pcdata = ctxt.endUnsafePoint(callend, newprog, -1)
+	unspill := cursym.Func().unspillRegisterArgs(pcdata, newprog)
+
+	jmp := obj.appendp(unspill, newprog)
+	jmp.as = obj.ajmp
+	jmp.to.Type = obj.type_BRANCH
+	jmp.to.setTarget(startPred.link)
+	jmp.spadj = +framesize
+
+	jls.to.setTarget(spill)
+	if q1 != nil {
+		q1.to.setTarget(spill)
+	}
+
+	return end
+}
+
+fn isR15(r i16) bool {
+	return r == REG_R15 || r == REG_R15B
+}
+fn addrMentionsR15(a *obj.Addr) bool {
+	if a == nil {
+		return false
+	}
+	return isR15(a.reg) || isR15(a.index)
+}
+fn progMentionsR15(p *obj.Prog) bool {
+	return addrMentionsR15(&p.from) || addrMentionsR15(&p.to) || isR15(p.reg) || addrMentionsR15(p.getFrom3())
+}
+
+fn addrUsesGlobal(a *obj.Addr) bool {
+	if a == nil {
+		return false
+	}
+	return a.name == obj.name_EXTERN && !a.sym.attribute.local()
+}
+fn progUsesGlobal(p *obj.Prog) bool {
+	if p.as == obj.acall || p.as == obj.atext || p.as == obj.afuncdata || p.as == obj.aret || p.as == obj.ajmp {
+		// These opcodes don't use a GOT to access their argument (see rewriteToUseGot),
+		// or R15 would be dead at them anyway.
+		return false
+	}
+	if p.as == ALEAQ {
+		// The GOT entry is placed directly in the destination register; R15 is not used.
+		return false
+	}
+	return addrUsesGlobal(&p.from) || addrUsesGlobal(&p.to) || addrUsesGlobal(p.getFrom3())
+}
+
+type RwMask int
+
+const (
+	readFrom RwMask = 1
+	readTo RwMask = 2
+	readReg RwMask = 4
+	readFrom3 RwMask = 8
+	writeFrom RwMask = 16
+	writeTo RwMask = 32
+	writeReg RwMask = 64
+	writeFrom3 RwMask = 128
+)
+
+// progRW returns a mask describing the effects of the instruction p.
+// Note: this isn't exhaustively accurate. It is only currently used for detecting
+// reads/writes to R15, so SSE register behavior isn't fully correct, and
+// other weird cases (e.g. writes to DX by CLD) also aren't captured.
+fn progRW(p *obj.Prog) RwMask {
+	var m RwMask
+	// Default for most instructions
+	if p.from.Type != obj.type_NONE {
+		m |= readFrom
+	}
+	if p.to.Type != obj.type_NONE {
+		// Most x86 instructions update the To value
+		m |= readTo | writeTo
+	}
+	if p.reg != 0 {
+		m |= readReg
+	}
+	if p.getFrom3() != nil {
+		m |= readFrom3
+	}
+
+	// Lots of exceptions to the above defaults.
+	name := p.as.string()
+	if strings.hasPrefix(name, "MOV") || strings.hasPrefix(name, "PMOV") {
+		// MOV instructions don't read To.
+		m &^= readTo
+	}
+	switch p.as {
+	case APOPW, APOPL, APOPQ,
+		ALEAL, ALEAQ,
+		AIMUL3W, AIMUL3L, AIMUL3Q,
+		APEXTRB, APEXTRW, APEXTRD, APEXTRQ, AVPEXTRB, AVPEXTRW, AVPEXTRD, AVPEXTRQ, AEXTRACTPS,
+		ABSFW, ABSFL, ABSFQ, ABSRW, ABSRL, ABSRQ, APOPCNTW, APOPCNTL, APOPCNTQ, ALZCNTW, ALZCNTL, ALZCNTQ,
+		ASHLXL, ASHLXQ, ASHRXL, ASHRXQ, ASARXL, ASARXQ:
+		// These instructions are pure writes to To. They don't use its old value.
+		m &^= readTo
+	case AXORL, AXORQ:
+		// Register-clearing idiom doesn't read previous value.
+		if p.from.Type == obj.type_REG && p.to.Type == obj.type_REG && p.from.reg == p.to.reg {
+			m &^= readFrom | readTo
+		}
+	case AMULXL, AMULXQ:
+		// These are write-only to both To and From3.
+		m &^= readTo | readFrom3
+		m |= writeFrom3
+	}
+	return m
+}
+
+// progReadsR15 reports whether p reads the register R15.
+fn progReadsR15(p *obj.Prog) bool {
+	m := progRW(p)
+	if m&readFrom != 0 && p.from.Type == obj.type_REG && isR15(p.from.reg) {
+		return true
+	}
+	if m&readTo != 0 && p.to.Type == obj.type_REG && isR15(p.to.reg) {
+		return true
+	}
+	if m&readReg != 0 && isR15(p.reg) {
+		return true
+	}
+	if m&readFrom3 != 0 && p.getFrom3().Type == obj.type_REG && isR15(p.getFrom3().reg) {
+		return true
+	}
+	// reads of the index registers
+	if p.from.Type == obj.type_MEM && (isR15(p.from.reg) || isR15(p.from.index)) {
+		return true
+	}
+	if p.to.Type == obj.type_MEM && (isR15(p.to.reg) || isR15(p.to.index)) {
+		return true
+	}
+	if f3 := p.getFrom3(); f3 != nil && f3.Type == obj.type_MEM && (isR15(f3.reg) || isR15(f3.index)) {
+		return true
+	}
+	return false
+}
+
+// progWritesR15 reports whether p writes the register R15.
+fn progWritesR15(p *obj.Prog) bool {
+	m := progRW(p)
+	if m&writeFrom != 0 && p.from.Type == obj.type_REG && isR15(p.from.reg) {
+		return true
+	}
+	if m&writeTo != 0 && p.to.Type == obj.type_REG && isR15(p.to.reg) {
+		return true
+	}
+	if m&writeReg != 0 && isR15(p.reg) {
+		return true
+	}
+	if m&writeFrom3 != 0 && p.getFrom3().Type == obj.type_REG && isR15(p.getFrom3().reg) {
+		return true
+	}
+	return false
+}
+
+fn errorCheck(ctxt *obj.Link, s *obj.LSym) {
+	// When dynamic linking, R15 is used to access globals. Reject code that
+	// uses R15 after a global variable access.
+	if !ctxt.flag_dynlink {
+		return
+	}
+
+	// Flood fill all the instructions where R15's value is junk.
+	// If there are any uses of R15 in that set, report an error.
+	var work []*obj.Prog
+	var mentionsR15 bool
+	for p := s.Func().text; p != nil; p = p.link {
+		if progUsesGlobal(p) {
+			work = append(work, p)
+			p.mark |= markBit
+		}
+		if progMentionsR15(p) {
+			mentionsR15 = true
+		}
+	}
+	if mentionsR15 {
+		for len(work) > 0 {
+			p := work[len(work)-1]
+			work = work[:len(work)-1]
+			if progReadsR15(p) {
+				pos := ctxt.posTable.pos(p.pos)
+				ctxt.diag("%s:%s: when dynamic linking, R15 is clobbered by a global variable access and is used here: %v", path.base(pos.filename()), pos.lineNumber(), p)
+				break // only report one error
+			}
+			if progWritesR15(p) {
+				// R15 is overwritten by this instruction. Its value is not junk any more.
+				continue
+			}
+			if q := p.to.target(); q != nil && q.mark&markBit == 0 {
+				q.mark |= markBit
+				work = append(work, q)
+			}
+			if p.as == obj.ajmp || p.as == obj.aret {
+				continue // no fallthrough
+			}
+			if q := p.link; q != nil && q.mark&markBit == 0 {
+				q.mark |= markBit
+				work = append(work, q)
+			}
+		}
+	}
+
+	// Clean up.
+	for p := s.Func().text; p != nil; p = p.link {
+		p.mark &^= markBit
+	}
+}
+
+var unaryDst = map<obj.As, bool>({
+	ABSWAPL:     true,
+	ABSWAPQ:     true,
+	ACLDEMOTE:   true,
+	ACLFLUSH:    true,
+	ACLFLUSHOPT: true,
+	ACLWB:       true,
+	ACMPXCHG16B: true,
+	ACMPXCHG8B:  true,
+	ADECB:       true,
+	ADECL:       true,
+	ADECQ:       true,
+	ADECW:       true,
+	AFBSTP:      true,
+	AFFREE:      true,
+	AFLDENV:     true,
+	AFSAVE:      true,
+	AFSTCW:      true,
+	AFSTENV:     true,
+	AFSTSW:      true,
+	AFXSAVE64:   true,
+	AFXSAVE:     true,
+	AINCB:       true,
+	AINCL:       true,
+	AINCQ:       true,
+	AINCW:       true,
+	ANEGB:       true,
+	ANEGL:       true,
+	ANEGQ:       true,
+	ANEGW:       true,
+	ANOTB:       true,
+	ANOTL:       true,
+	ANOTQ:       true,
+	ANOTW:       true,
+	APOPL:       true,
+	APOPQ:       true,
+	APOPW:       true,
+	ARDFSBASEL:  true,
+	ARDFSBASEQ:  true,
+	ARDGSBASEL:  true,
+	ARDGSBASEQ:  true,
+	ARDPID:      true,
+	ARDRANDL:    true,
+	ARDRANDQ:    true,
+	ARDRANDW:    true,
+	ARDSEEDL:    true,
+	ARDSEEDQ:    true,
+	ARDSEEDW:    true,
+	ASETCC:      true,
+	ASETCS:      true,
+	ASETEQ:      true,
+	ASETGE:      true,
+	ASETGT:      true,
+	ASETHI:      true,
+	ASETLE:      true,
+	ASETLS:      true,
+	ASETLT:      true,
+	ASETMI:      true,
+	ASETNE:      true,
+	ASETOC:      true,
+	ASETOS:      true,
+	ASETPC:      true,
+	ASETPL:      true,
+	ASETPS:      true,
+	ASGDT:       true,
+	ASIDT:       true,
+	ASLDTL:      true,
+	ASLDTQ:      true,
+	ASLDTW:      true,
+	ASMSWL:      true,
+	ASMSWQ:      true,
+	ASMSWW:      true,
+	ASTMXCSR:    true,
+	ASTRL:       true,
+	ASTRQ:       true,
+	ASTRW:       true,
+	AXSAVE64:    true,
+	AXSAVE:      true,
+	AXSAVEC64:   true,
+	AXSAVEC:     true,
+	AXSAVEOPT64: true,
+	AXSAVEOPT:   true,
+	AXSAVES64:   true,
+	AXSAVES:     true,
+})
+
+pub var linkamd64 = obj.LinkArch(
+	arch:           sys.archAMD64,
+	init:           instinit,
+	errorCheck:     errorCheck,
+	preprocess:     preprocess,
+	assemble:       span6,
+	progedit:       progedit,
+	seh:            populateSeh,
+	unaryDst:       unaryDst,
+	dwarfRegisters: AMD64DWARFRegisters,
+)
+
+pub var link386 = obj.LinkArch(
+	arch:           sys.arch386,
+	init:           instinit,
+	preprocess:     preprocess,
+	assemble:       span6,
+	progedit:       progedit,
+	unaryDst:       unaryDst,
+	dwarfRegisters: x86DWARFRegisters,
+)

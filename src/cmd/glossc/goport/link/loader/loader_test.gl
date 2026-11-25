@@ -1,0 +1,465 @@
+// Copyright 2019 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package loader
+
+import (
+	"bytes"
+	"cmd/glossc/internal/goobj"
+	"cmd/glossc/internal/objabi"
+	"cmd/glossc/internal/sys"
+	"cmd/glossc/goport/link/sym"
+	"fmt"
+	"testing"
+)
+
+// addDummyObjSym adds the named symbol to the loader as if it had been
+// read from a Go object file. Note that it allocates a global
+// index without creating an associated object reader, so one can't
+// do anything interesting with this symbol (such as look at its
+// data or relocations).
+fn addDummyObjSym(t *testing.T, ldr *Loader, or *OReader, name string) Sym {
+	idx := u32(len(ldr.objSyms))
+	st := LoadState(l: ldr)
+	return st.addSym(name, 0, or, idx, nonPkgDef, &goobj.Sym([]))
+}
+
+fn mkLoader() *Loader {
+	er := ErrorReporter()
+	ldr := newLoader(0, &er)
+	er.ldr = ldr
+	return ldr
+}
+
+pub fn testAddMaterializedSymbol(t *testing.T) {
+	ldr := mkLoader()
+	dummyOreader := OReader(version: -1, syms: make([]Sym, 100))
+	or := &dummyOreader
+
+	// Create some syms from a dummy object file symbol to get things going.
+	ts1 := addDummyObjSym(t, ldr, or, "type:uint8")
+	ts2 := addDummyObjSym(t, ldr, or, "mumble")
+	ts3 := addDummyObjSym(t, ldr, or, "type:string")
+
+	// Create some external symbols.
+	es1 := ldr.lookupOrCreateSym("extnew1", 0)
+	if es1 == 0 {
+		t.fatalf("LookupOrCreateSym failed for extnew1")
+	}
+	es1x := ldr.lookupOrCreateSym("extnew1", 0)
+	if es1x != es1 {
+		t.fatalf("LookupOrCreateSym lookup: expected %d got %d for second lookup", es1, es1x)
+	}
+	es2 := ldr.lookupOrCreateSym("go:info.type.uint8", 0)
+	if es2 == 0 {
+		t.fatalf("LookupOrCreateSym failed for go.info.type.uint8")
+	}
+	// Create a nameless symbol
+	es3 := ldr.createStaticSym("")
+	if es3 == 0 {
+		t.fatalf("CreateStaticSym failed for nameless sym")
+	}
+
+	// Grab symbol builder pointers
+	sb1 := ldr.makeSymbolUpdater(es1)
+	sb2 := ldr.makeSymbolUpdater(es2)
+	sb3 := ldr.makeSymbolUpdater(es3)
+
+	// Suppose we create some more symbols, which triggers a grow.
+	// Make sure the symbol builder's payload pointer is valid,
+	// even across a grow.
+	for i := 0; i < 9999; i++ {
+		ldr.createStaticSym("dummy")
+	}
+
+	// Check get/set symbol type
+	es3typ := sb3.Type()
+	if es3typ != sym.sxxx {
+		t.errorf("SymType(es3): expected %v, got %v", sym.sxxx, es3typ)
+	}
+	sb3.setType(sym.srodata)
+	es3typ = sb3.Type()
+	if es3typ != sym.srodata {
+		t.errorf("SymType(es3): expected %v, got %v", sym.srodata, es3typ)
+	}
+	es3typ = ldr.symType(es3)
+	if es3typ != sym.srodata {
+		t.errorf("SymType(es3): expected %v, got %v", sym.srodata, es3typ)
+	}
+
+	// New symbols should not initially be reachable.
+	if ldr.attrReachable(es1) || ldr.attrReachable(es2) || ldr.attrReachable(es3) {
+		t.errorf("newly materialized symbols should not be reachable")
+	}
+
+	// ... however it should be possible to set/unset their reachability.
+	ldr.setAttrReachable(es3, true)
+	if !ldr.attrReachable(es3) {
+		t.errorf("expected reachable symbol after update")
+	}
+	ldr.setAttrReachable(es3, false)
+	if ldr.attrReachable(es3) {
+		t.errorf("expected unreachable symbol after update")
+	}
+
+	// Test expansion of attr bitmaps
+	for idx := 0; idx < 36; idx++ {
+		es := ldr.lookupOrCreateSym(fmt.sprintf("zext%d", idx), 0)
+		if ldr.attrOnList(es) {
+			t.errorf("expected OnList after creation")
+		}
+		ldr.setAttrOnList(es, true)
+		if !ldr.attrOnList(es) {
+			t.errorf("expected !OnList after update")
+		}
+		if ldr.attrDuplicateOK(es) {
+			t.errorf("expected DupOK after creation")
+		}
+		ldr.setAttrDuplicateOK(es, true)
+		if !ldr.attrDuplicateOK(es) {
+			t.errorf("expected !DupOK after update")
+		}
+	}
+
+	sb1 = ldr.makeSymbolUpdater(es1)
+	sb2 = ldr.makeSymbolUpdater(es2)
+
+	// Get/set a few other attributes
+	if ldr.attrVisibilityHidden(es3) {
+		t.errorf("expected initially not hidden")
+	}
+	ldr.setAttrVisibilityHidden(es3, true)
+	if !ldr.attrVisibilityHidden(es3) {
+		t.errorf("expected hidden after update")
+	}
+
+	// Test get/set symbol value.
+	toTest := []Sym([ts2, es3])
+	for i, s := range toTest {
+		if v := ldr.symValue(s); v != 0 {
+			t.errorf("ldr.Value(%d): expected 0 got %d\n", s, v)
+		}
+		nv := i64(i + 101)
+		ldr.setSymValue(s, nv)
+		if v := ldr.symValue(s); v != nv {
+			t.errorf("ldr.SetValue(%d,%d): expected %d got %d\n", s, nv, nv, v)
+		}
+	}
+
+	// Check/set alignment
+	es3al := ldr.symAlign(es3)
+	if es3al != 0 {
+		t.errorf("SymAlign(es3): expected 0, got %d", es3al)
+	}
+	ldr.setSymAlign(es3, 128)
+	es3al = ldr.symAlign(es3)
+	if es3al != 128 {
+		t.errorf("SymAlign(es3): expected 128, got %d", es3al)
+	}
+
+	// Add some relocations to the new symbols.
+	r1, _ := sb1.addRel(objabi.r_ADDR)
+	r1.reloc.setOff(0)
+	r1.reloc.setSiz(1)
+	r1.setSym(ts1)
+	r2, _ := sb1.addRel(objabi.r_CALL)
+	r2.reloc.setOff(3)
+	r2.reloc.setSiz(8)
+	r2.setSym(ts2)
+	r3, _ := sb2.addRel(objabi.r_USETYPE)
+	r3.reloc.setOff(7)
+	r3.reloc.setSiz(1)
+	r3.setSym(ts3)
+
+	// Add some data to the symbols.
+	d1 := []byte([1, 2, 3])
+	d2 := []byte([4, 5, 6, 7])
+	sb1.addBytes(d1)
+	sb2.addBytes(d2)
+
+	// Now invoke the usual loader interfaces to make sure
+	// we're getting the right things back for these symbols.
+	// First relocations...
+	expRel := [][]Reloc([[r1, r2], [r3]])
+	for k, sb := range []*SymbolBuilder([sb1, sb2]) {
+		rsl := sb.relocs()
+		exp := expRel[k]
+		if !sameRelocSlice(&rsl, exp) {
+			t.errorf("expected relocs %v, got %v", exp, rsl)
+		}
+	}
+
+	// ... then data.
+	dat := sb2.data()
+	if !bytes.equal(dat, d2) {
+		t.errorf("expected es2 data %v, got %v", d2, dat)
+	}
+
+	// Nameless symbol should still be nameless.
+	es3name := ldr.symName(es3)
+	if "" != es3name {
+		t.errorf("expected es3 name of '', got '%s'", es3name)
+	}
+
+	// Read value of materialized symbol.
+	es1val := sb1.value()
+	if 0 != es1val {
+		t.errorf("expected es1 value of 0, got %v", es1val)
+	}
+
+	// Test other misc methods
+	irm := ldr.isReflectMethod(es1)
+	if 0 != es1val {
+		t.errorf("expected IsReflectMethod(es1) value of 0, got %v", irm)
+	}
+}
+
+fn sameRelocSlice(s1 *Relocs, s2 []Reloc) bool {
+	if s1.count() != len(s2) {
+		return false
+	}
+	for i := 0; i < s1.count(); i++ {
+		r1 := s1.at(i)
+		r2 := &s2[i]
+		if r1.sym() != r2.sym() ||
+			r1.Type() != r2.Type() ||
+			r1.reloc.off() != r2.reloc.off() ||
+			r1.reloc.add() != r2.reloc.add() ||
+			r1.reloc.siz() != r2.reloc.siz() {
+			return false
+		}
+	}
+	return true
+}
+
+type AddFunc fn(l *Loader, s Sym, s2 Sym) Sym
+
+fn mkReloc(l *Loader, typ objabi.RelocType, off i32, siz u8, add i64, sym Sym) Reloc {
+	r := Reloc(&goobj.Reloc([]), l.extReader, l)
+	r.setType(typ)
+	r.reloc.setOff(off)
+	r.reloc.setSiz(siz)
+	r.reloc.setAdd(add)
+	r.setSym(sym)
+	return r
+}
+
+pub fn testAddDataMethods(t *testing.T) {
+	ldr := mkLoader()
+	dummyOreader := OReader(version: -1, syms: make([]Sym, 100))
+	or := &dummyOreader
+
+	// Populate loader with some symbols.
+	addDummyObjSym(t, ldr, or, "type:uint8")
+	ldr.lookupOrCreateSym("hello", 0)
+
+	arch := sys.archAMD64
+	var testpoints = []struct {
+		which       string
+		addDataFunc AddFunc
+		expData     []byte
+		expKind     sym.SymKind
+		expRel      []Reloc
+	}([
+		{
+			which: "AddUint8",
+			addDataFunc: fn(l *Loader, s Sym, _ Sym) Sym {
+				sb := l.makeSymbolUpdater(s)
+				sb.addUint8('a')
+				return s
+			},
+			expData: []byte(['a']),
+			expKind: sym.sdata,
+		},
+		{
+			which: "AddUintXX",
+			addDataFunc: fn(l *Loader, s Sym, _ Sym) Sym {
+				sb := l.makeSymbolUpdater(s)
+				sb.addUintXX(arch, 25185, 2)
+				return s
+			},
+			expData: []byte(['a', 'b']),
+			expKind: sym.sdata,
+		},
+		{
+			which: "SetUint8",
+			addDataFunc: fn(l *Loader, s Sym, _ Sym) Sym {
+				sb := l.makeSymbolUpdater(s)
+				sb.addUint8('a')
+				sb.addUint8('b')
+				sb.setUint8(arch, 1, 'c')
+				return s
+			},
+			expData: []byte(['a', 'c']),
+			expKind: sym.sdata,
+		},
+		{
+			which: "AddString",
+			addDataFunc: fn(l *Loader, s Sym, _ Sym) Sym {
+				sb := l.makeSymbolUpdater(s)
+				sb.addstring("hello")
+				return s
+			},
+			expData: []byte(['h', 'e', 'l', 'l', 'o', 0]),
+			expKind: sym.snoptrdata,
+		},
+		{
+			which: "AddAddrPlus",
+			addDataFunc: fn(l *Loader, s Sym, s2 Sym) Sym {
+				sb := l.makeSymbolUpdater(s)
+				sb.addAddrPlus(arch, s2, 3)
+				return s
+			},
+			expData: []byte([0, 0, 0, 0, 0, 0, 0, 0]),
+			expKind: sym.sdata,
+			expRel:  []Reloc([mkReloc(ldr, objabi.r_ADDR, 0, 8, 3, 6)]),
+		},
+		{
+			which: "AddAddrPlus4",
+			addDataFunc: fn(l *Loader, s Sym, s2 Sym) Sym {
+				sb := l.makeSymbolUpdater(s)
+				sb.addAddrPlus4(arch, s2, 3)
+				return s
+			},
+			expData: []byte([0, 0, 0, 0]),
+			expKind: sym.sdata,
+			expRel:  []Reloc([mkReloc(ldr, objabi.r_ADDR, 0, 4, 3, 7)]),
+		},
+		{
+			which: "AddCURelativeAddrPlus",
+			addDataFunc: fn(l *Loader, s Sym, s2 Sym) Sym {
+				sb := l.makeSymbolUpdater(s)
+				sb.addCURelativeAddrPlus(arch, s2, 7)
+				return s
+			},
+			expData: []byte([0, 0, 0, 0, 0, 0, 0, 0]),
+			expKind: sym.sdata,
+			expRel:  []Reloc([mkReloc(ldr, objabi.r_ADDRCUOFF, 0, 8, 7, 8)]),
+		},
+		{
+			which: "AddPEImageRelativeAddrPlus",
+			addDataFunc: fn(l *Loader, s Sym, s2 Sym) Sym {
+				sb := l.makeSymbolUpdater(s)
+				sb.addPEImageRelativeAddrPlus(arch, s2, 3)
+				return s
+			},
+			expData: []byte([0, 0, 0, 0]),
+			expKind: sym.sdata,
+			expRel:  []Reloc([mkReloc(ldr, objabi.r_PEIMAGEOFF, 0, 4, 3, 9)]),
+		},
+	])
+
+	var pmi Sym
+	for k, tp := range testpoints {
+		name := fmt.sprintf("new%d", k+1)
+		mi := ldr.lookupOrCreateSym(name, 0)
+		if mi == 0 {
+			t.fatalf("LookupOrCreateSym failed for %q", name)
+		}
+		mi = tp.addDataFunc(ldr, mi, pmi)
+		if ldr.symType(mi) != tp.expKind {
+			t.errorf("testing Loader.%s: expected kind %s got %s",
+				tp.which, tp.expKind, ldr.symType(mi))
+		}
+		if !bytes.equal(ldr.data(mi), tp.expData) {
+			t.errorf("testing Loader.%s: expected data %v got %v",
+				tp.which, tp.expData, ldr.data(mi))
+		}
+		relocs := ldr.relocs(mi)
+		if !sameRelocSlice(&relocs, tp.expRel) {
+			t.fatalf("testing Loader.%s: got relocslice %+v wanted %+v",
+				tp.which, relocs, tp.expRel)
+		}
+		pmi = mi
+	}
+}
+
+pub fn testOuterSub(t *testing.T) {
+	ldr := mkLoader()
+	dummyOreader := OReader(version: -1, syms: make([]Sym, 100))
+	or := &dummyOreader
+
+	// Populate loader with some symbols.
+	addDummyObjSym(t, ldr, or, "type:uint8")
+	es1 := ldr.lookupOrCreateSym("outer", 0)
+	ldr.makeSymbolUpdater(es1).setSize(101)
+	es2 := ldr.lookupOrCreateSym("sub1", 0)
+	es3 := ldr.lookupOrCreateSym("sub2", 0)
+	es4 := ldr.lookupOrCreateSym("sub3", 0)
+	es5 := ldr.lookupOrCreateSym("sub4", 0)
+	es6 := ldr.lookupOrCreateSym("sub5", 0)
+
+	// Should not have an outer sym initially
+	if ldr.outerSym(es1) != 0 {
+		t.errorf("es1 outer sym set ")
+	}
+	if ldr.subSym(es2) != 0 {
+		t.errorf("es2 outer sym set ")
+	}
+
+	// Establish first outer/sub relationship
+	ldr.addInteriorSym(es1, es2)
+	if ldr.outerSym(es1) != 0 {
+		t.errorf("ldr.OuterSym(es1) got %d wanted %d", ldr.outerSym(es1), 0)
+	}
+	if ldr.outerSym(es2) != es1 {
+		t.errorf("ldr.OuterSym(es2) got %d wanted %d", ldr.outerSym(es2), es1)
+	}
+	if ldr.subSym(es1) != es2 {
+		t.errorf("ldr.SubSym(es1) got %d wanted %d", ldr.subSym(es1), es2)
+	}
+	if ldr.subSym(es2) != 0 {
+		t.errorf("ldr.SubSym(es2) got %d wanted %d", ldr.subSym(es2), 0)
+	}
+
+	// Establish second outer/sub relationship
+	ldr.addInteriorSym(es1, es3)
+	if ldr.outerSym(es1) != 0 {
+		t.errorf("ldr.OuterSym(es1) got %d wanted %d", ldr.outerSym(es1), 0)
+	}
+	if ldr.outerSym(es2) != es1 {
+		t.errorf("ldr.OuterSym(es2) got %d wanted %d", ldr.outerSym(es2), es1)
+	}
+	if ldr.outerSym(es3) != es1 {
+		t.errorf("ldr.OuterSym(es3) got %d wanted %d", ldr.outerSym(es3), es1)
+	}
+	if ldr.subSym(es1) != es3 {
+		t.errorf("ldr.SubSym(es1) got %d wanted %d", ldr.subSym(es1), es3)
+	}
+	if ldr.subSym(es3) != es2 {
+		t.errorf("ldr.SubSym(es3) got %d wanted %d", ldr.subSym(es3), es2)
+	}
+
+	// Some more
+	ldr.addInteriorSym(es1, es4)
+	ldr.addInteriorSym(es1, es5)
+	ldr.addInteriorSym(es1, es6)
+
+	// Set values.
+	ldr.setSymValue(es2, 7)
+	ldr.setSymValue(es3, 1)
+	ldr.setSymValue(es4, 13)
+	ldr.setSymValue(es5, 101)
+	ldr.setSymValue(es6, 3)
+
+	// Sort
+	news := ldr.sortSub(es1)
+	if news != es3 {
+		t.errorf("ldr.SortSub leader got %d wanted %d", news, es3)
+	}
+	pv := i64(-1)
+	count := 0
+	for ss := ldr.subSym(es1); ss != 0; ss = ldr.subSym(ss) {
+		v := ldr.symValue(ss)
+		if v <= pv {
+			t.errorf("ldr.SortSub sortfail at %d: val %d >= prev val %d",
+				ss, v, pv)
+		}
+		pv = v
+		count++
+	}
+	if count != 5 {
+		t.errorf("expected %d in sub list got %d", 5, count)
+	}
+}

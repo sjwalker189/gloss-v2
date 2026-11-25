@@ -367,7 +367,7 @@ func (b *Builder) buildActionID(a *Action) cache.ActionID {
 	case "gc":
 		fmt.Fprintf(h, "compile %s %q %q\n", b.toolID(compilerTool()), forcedGcflags, p.Internal.Gcflags)
 		if len(p.SFiles) > 0 {
-			fmt.Fprintf(h, "asm %q %q %q\n", b.toolID("asm"), forcedAsmflags, p.Internal.Asmflags)
+			fmt.Fprintf(h, "asm %q %q %q\n", b.toolID(assemblerTool()), forcedAsmflags, p.Internal.Asmflags)
 		}
 
 		// GOARM, GOMIPS, etc.
@@ -1594,7 +1594,7 @@ func (b *Builder) printLinkerConfig(h io.Writer, p *load.Package) {
 		base.Fatalf("linkActionID: unknown toolchain %q", cfg.BuildToolchainName)
 
 	case "gc":
-		fmt.Fprintf(h, "link %s %q %s\n", b.toolID("link"), forcedLdflags, ldBuildmode)
+		fmt.Fprintf(h, "link %s %q %s\n", b.toolID(linkerTool()), forcedLdflags, ldBuildmode)
 		if p != nil {
 			fmt.Fprintf(h, "linkflags %q\n", p.Internal.Ldflags)
 		}
@@ -3692,7 +3692,7 @@ func useResponseFile(path string, argLen int) bool {
 	// TODO: Note that other toolchains like CC are missing here for now.
 	prog := strings.TrimSuffix(filepath.Base(path), ".exe")
 	switch prog {
-	case "compile", "glossc", "link", "cgo", "asm", "cover", "pack":
+	case "compile", "glossc", "link", "glosslink", "cgo", "asm", "glossasm", "cover", "pack":
 	default:
 		return false
 	}
