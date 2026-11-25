@@ -35,6 +35,14 @@ func (check *Checker) nonNil() bool {
 // the self-hosted compiler's packages translated from Go's compiler
 // (cmd/glossc/goport/..., cmd/glossc/internal/...). All were ported from Go and still use nil
 // pointers, until they are rewritten with ?*T.
+// isToolchainPort reports whether the package path is one of the
+// toolchain's packages translated from Go (glossc, glossasm, glosslink,
+// gloss), which keep Go's struct embedding too: the go command's
+// templates read fields promoted through it ({{.ImportPath}}).
+func isToolchainPort(path string) bool {
+	return strings.HasPrefix(path, "cmd/glossc/goport/") || strings.HasPrefix(path, "cmd/glossc/internal/")
+}
+
 func isLegacyPkg(path string) bool {
 	return path == "gloss" || strings.HasPrefix(path, "gloss/") || strings.HasPrefix(path, "cmd/glossc/goport/") || strings.HasPrefix(path, "cmd/glossc/internal/")
 }

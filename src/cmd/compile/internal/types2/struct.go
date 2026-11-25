@@ -130,7 +130,7 @@ func (check *Checker) structType(styp *Struct, e *syntax.StructType) {
 			add(f.Name, false, f.Pub)
 		} else {
 			// embedded field
-			if check.shrunk() {
+			if check.shrunk() && !isToolchainPort(check.pkg.path) {
 				check.error(f.Type, UnsupportedFeature, "Gloss has no struct embedding: name the field, and use spread ({...x}) to copy fields")
 			}
 			// spec: "An embedded type must be specified as a type name T or as a

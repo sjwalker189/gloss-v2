@@ -1,0 +1,682 @@
+// Copyright 2011 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package work
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"cmd/glossc/goport/gocmd/base"
+	"cmd/glossc/goport/gocmd/cfg"
+	"cmd/glossc/goport/gocmd/fsys"
+	"cmd/glossc/goport/gocmd/load"
+	"cmd/glossc/goport/gocmd/str"
+	"cmd/glossc/internal/pathcache"
+	"cmd/glossc/internal/pkgpath"
+)
+
+// The Gccgo toolchain.
+
+struct GccgoToolchain {
+	fn compiler() string {
+		checkGccgoBin()
+		return gccgoBin
+	}
+
+	fn linker() string {
+		checkGccgoBin()
+		return gccgoBin
+	}
+
+	fn ar() []string {
+		return envList("AR", "ar")
+	}
+
+	fn gc(b *Builder, a *Action, archive string, importcfg, embedcfg []byte, symabis string, asmhdr bool, pgoProfile string, gofiles []string) (ofile string, output []byte, err error) {
+		p := a.Package
+		sh := b.shell(a)
+		objdir := a.objdir
+		out := "_go_.o"
+		ofile = objdir + out
+		gcargs := []string(["-g"])
+		gcargs = append(gcargs, b.gccArchArgs()...)
+		gcargs = append(gcargs, "-fdebug-prefix-map="+b.workDir+"=/tmp/go-build")
+		gcargs = append(gcargs, "-gno-record-gcc-switches")
+		if pkgpath := gccgoPkgpath(p); pkgpath != "" {
+			gcargs = append(gcargs, "-fgo-pkgpath="+pkgpath)
+		}
+		if p.internal.localPrefix != "" {
+			gcargs = append(gcargs, "-fgo-relative-import-path="+p.internal.localPrefix)
+		}
+
+		args := str.stringList(self.compiler(), "-c", gcargs, "-o", ofile, forcedGccgoflags)
+		if importcfg != nil {
+			if b.gccSupportsFlag(args[:1], "-fgo-importcfg=/dev/null") {
+				if err := sh.writeFile(objdir+"importcfg", importcfg); err != nil {
+					return "", nil, err
+				}
+				args = append(args, "-fgo-importcfg="+objdir+"importcfg")
+			} else {
+				root := objdir + "_importcfgroot_"
+				if err := buildImportcfgSymlinks(sh, root, importcfg); err != nil {
+					return "", nil, err
+				}
+				args = append(args, "-I", root)
+			}
+		}
+		if embedcfg != nil && b.gccSupportsFlag(args[:1], "-fgo-embedcfg=/dev/null") {
+			if err := sh.writeFile(objdir+"embedcfg", embedcfg); err != nil {
+				return "", nil, err
+			}
+			args = append(args, "-fgo-embedcfg="+objdir+"embedcfg")
+		}
+
+		if b.gccSupportsFlag(args[:1], "-ffile-prefix-map=a=b") {
+			if cfg.buildTrimpath {
+				args = append(args, "-ffile-prefix-map="+base.cwd()+"=.")
+				args = append(args, "-ffile-prefix-map="+b.workDir+"=/tmp/go-build")
+			}
+			if fsys.overlayFile != "" {
+				for _, name := range gofiles {
+					absPath := mkAbs(p.dir, name)
+					if !fsys.replaced(absPath) {
+						continue
+					}
+					toPath := absPath
+					// gccgo only applies the last matching rule, so also handle the case where
+					// BuildTrimpath is true and the path is relative to base.Cwd().
+					if cfg.buildTrimpath && str.hasFilePathPrefix(toPath, base.cwd()) {
+						toPath = "." + toPath[len(base.cwd()):]
+					}
+					args = append(args, "-ffile-prefix-map="+fsys.actual(absPath)+"="+toPath)
+				}
+			}
+		}
+
+		args = append(args, a.Package.internal.gccgoflags...)
+		for _, f := range gofiles {
+			f := mkAbs(p.dir, f)
+			// Overlay files if necessary.
+			// See comment on gctoolchain.gc about overlay TODOs
+			args = append(args, fsys.actual(f))
+		}
+
+		output, err = sh.runOut(p.dir, nil, args)
+		return ofile, output, err
+	}
+
+	fn asm(b *Builder, a *Action, sfiles []string) ([]string, error) {
+		p := a.Package
+		var ofiles []string
+		for _, sfile := range sfiles {
+			base := filepath.base(sfile)
+			ofile := a.objdir + base[:len(base)-len(".s")] + ".o"
+			ofiles = append(ofiles, ofile)
+			sfile = fsys.actual(mkAbs(p.dir, sfile))
+			defs := []string(["-D", "GOOS_" + cfg.goos, "-D", "GOARCH_" + cfg.goarch])
+			if pkgpath := self.gccgoCleanPkgpath(b, p); pkgpath != "" {
+				defs = append(defs, `-D`, `GOPKGPATH=`+pkgpath)
+			}
+			defs = self.maybePIC(defs)
+			defs = append(defs, b.gccArchArgs()...)
+			err := b.shell(a).run(p.dir, p.importPath, nil, self.compiler(), "-xassembler-with-cpp", "-I", a.objdir, "-c", "-o", ofile, defs, sfile)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return ofiles, nil
+	}
+
+	fn symabis(b *Builder, a *Action, sfiles []string) (string, error) {
+		return "", nil
+	}
+
+	fn pack(b *Builder, a *Action, afile string, ofiles []string) error {
+		p := a.Package
+		sh := b.shell(a)
+		objdir := a.objdir
+		absOfiles := make([]string, 0, len(ofiles))
+		for _, f := range ofiles {
+			absOfiles = append(absOfiles, mkAbs(objdir, f))
+		}
+		var arArgs []string
+		if cfg.goos == "aix" && cfg.goarch == "ppc64" {
+			// AIX puts both 32-bit and 64-bit objects in the same archive.
+			// Tell the AIX "ar" command to only care about 64-bit objects.
+			arArgs = []string(["-X64"])
+		}
+		absAfile := mkAbs(objdir, afile)
+		// Try with D modifier first, then without if that fails.
+		output, err := sh.runOut(p.dir, nil, self.ar(), arArgs, "rcD", absAfile, absOfiles)
+		if err != nil {
+			return sh.run(p.dir, p.importPath, nil, self.ar(), arArgs, "rc", absAfile, absOfiles)
+		}
+
+		// Show the output if there is any even without errors.
+		return sh.reportCmd("", "", output, nil)
+	}
+
+	fn link(b *Builder, root *Action, out, importcfg string, allactions []*Action, buildmode, desc string) error {
+		out_ := out
+		sh := b.shell(root)
+
+		// gccgo needs explicit linking with all package dependencies,
+		// and all LDFLAGS from cgo dependencies.
+		afiles := []string([])
+		shlibs := []string([])
+		ldflags := b.gccArchArgs()
+		cgoldflags := []string([])
+		usesCgo := false
+		cxx := false
+		objc := false
+		fortran := false
+		if root.Package != nil {
+			cxx = len(root.Package.cxxFiles) > 0 || len(root.Package.swigCXXFiles) > 0
+			objc = len(root.Package.mFiles) > 0
+			fortran = len(root.Package.fFiles) > 0
+		}
+
+		readCgoFlags := fn(flagsFile string) error {
+			flags, err := os.readFile(flagsFile).get()
+			if err != nil {
+				return err
+			}
+			const ldflagsPrefix = "_CGO_LDFLAGS="
+			for line := range strings.splitSeq(string(flags), "\n") {
+				if strings.hasPrefix(line, ldflagsPrefix) {
+					flag := line[len(ldflagsPrefix):]
+					// Every _cgo_flags file has -g and -O2 in _CGO_LDFLAGS
+					// but they don't mean anything to the linker so filter
+					// them out.
+					if flag != "-g" && !strings.hasPrefix(flag, "-O") {
+						cgoldflags = append(cgoldflags, flag)
+					}
+				}
+			}
+			return nil
+		}
+
+		var arArgs []string
+		if cfg.goos == "aix" && cfg.goarch == "ppc64" {
+			// AIX puts both 32-bit and 64-bit objects in the same archive.
+			// Tell the AIX "ar" command to only care about 64-bit objects.
+			arArgs = []string(["-X64"])
+		}
+
+		newID := 0
+		readAndRemoveCgoFlags := fn(archive string) (string, error) {
+			newID++
+			newArchive := root.objdir + fmt.sprintf("_pkg%d_.a", newID)
+			if err := sh.copyFile(newArchive, archive, 0666, false); err != nil {
+				return "", err
+			}
+			if cfg.buildN || cfg.buildX {
+				sh.showCmd("", "ar d %s _cgo_flags", newArchive)
+				if cfg.buildN {
+					// TODO(rsc): We could do better about showing the right _cgo_flags even in -n mode.
+					// Either the archive is already built and we can read them out,
+					// or we're printing commands to build the archive and can
+					// forward the _cgo_flags directly to this step.
+					return "", nil
+				}
+			}
+			err := sh.run(root.objdir, desc, nil, self.ar(), arArgs, "x", newArchive, "_cgo_flags")
+			if err != nil {
+				return "", err
+			}
+			err = sh.run(".", desc, nil, self.ar(), arArgs, "d", newArchive, "_cgo_flags")
+			if err != nil {
+				return "", err
+			}
+			err = readCgoFlags(filepath.join(root.objdir, "_cgo_flags"))
+			if err != nil {
+				return "", err
+			}
+			return newArchive, nil
+		}
+
+		// If using -linkshared, find the shared library deps.
+		haveShlib := make(map<string, bool>)
+		targetBase := filepath.base(root.target)
+		if cfg.buildLinkshared {
+			for _, a := range root.deps {
+				p := a.Package
+				if p == nil || p.shlib == "" {
+					continue
+				}
+
+				// The .a we are linking into this .so
+				// will have its Shlib set to this .so.
+				// Don't start thinking we want to link
+				// this .so into itself.
+				base := filepath.base(p.shlib)
+				if base != targetBase {
+					haveShlib[base] = true
+				}
+			}
+		}
+
+		// Arrange the deps into afiles and shlibs.
+		addedShlib := make(map<string, bool>)
+		for _, a := range root.deps {
+			p := a.Package
+			if p != nil && p.shlib != "" && haveShlib[filepath.base(p.shlib)] {
+				// This is a package linked into a shared
+				// library that we will put into shlibs.
+				continue
+			}
+
+			if haveShlib[filepath.base(a.target)] {
+				// This is a shared library we want to link against.
+				if !addedShlib[a.target] {
+					shlibs = append(shlibs, a.target)
+					addedShlib[a.target] = true
+				}
+				continue
+			}
+
+			if p != nil {
+				target := a.built
+				if p.usesCgo() || p.usesSwig() {
+					var err error
+					target, err = readAndRemoveCgoFlags(target)
+					if err != nil {
+						continue
+					}
+				}
+
+				afiles = append(afiles, target)
+			}
+		}
+
+		for _, a := range allactions {
+			if a.Package == nil {
+				continue
+			}
+			if len(a.Package.cgoFiles) > 0 {
+				usesCgo = true
+			}
+			if a.Package.usesSwig() {
+				usesCgo = true
+			}
+			if len(a.Package.cxxFiles) > 0 || len(a.Package.swigCXXFiles) > 0 {
+				cxx = true
+			}
+			if len(a.Package.mFiles) > 0 {
+				objc = true
+			}
+			if len(a.Package.fFiles) > 0 {
+				fortran = true
+			}
+		}
+
+		wholeArchive := []string(["-Wl,--whole-archive"])
+		noWholeArchive := []string(["-Wl,--no-whole-archive"])
+		if cfg.goos == "aix" {
+			wholeArchive = nil
+			noWholeArchive = nil
+		}
+		ldflags = append(ldflags, wholeArchive...)
+		ldflags = append(ldflags, afiles...)
+		ldflags = append(ldflags, noWholeArchive...)
+
+		ldflags = append(ldflags, cgoldflags...)
+		ldflags = append(ldflags, envList("CGO_LDFLAGS", "")...)
+		if cfg.goos != "aix" {
+			ldflags = str.stringList("-Wl,-(", ldflags, "-Wl,-)")
+		}
+
+		if root.buildID_ != "" {
+			// On systems that normally use gold or the GNU linker,
+			// use the --build-id option to write a GNU build ID note.
+			switch cfg.goos {
+			case "android", "dragonfly", "linux", "netbsd":
+				ldflags = append(ldflags, fmt.sprintf("-Wl,--build-id=0x%x", root.buildID_))
+			}
+		}
+
+		var rLibPath string
+		if cfg.goos == "aix" {
+			rLibPath = "-Wl,-blibpath="
+		} else {
+			rLibPath = "-Wl,-rpath="
+		}
+		for _, shlib := range shlibs {
+			ldflags = append(
+				ldflags,
+				"-L"+filepath.dir(shlib),
+				rLibPath+filepath.dir(shlib),
+				"-l"+strings.trimSuffix(
+					strings.trimPrefix(filepath.base(shlib), "lib"),
+					".so"))
+		}
+
+		var realOut string
+		goLibBegin := str.stringList(wholeArchive, "-lgolibbegin", noWholeArchive)
+		switch buildmode {
+		case "exe":
+			if usesCgo && cfg.goos == "linux" {
+				ldflags = append(ldflags, "-Wl,-E")
+			}
+
+		case "c-archive":
+			// Link the Go files into a single .o, and also link
+			// in -lgolibbegin.
+			//
+			// We need to use --whole-archive with -lgolibbegin
+			// because it doesn't define any symbols that will
+			// cause the contents to be pulled in; it's just
+			// initialization code.
+			//
+			// The user remains responsible for linking against
+			// -lgo -lpthread -lm in the final link. We can't use
+			// -r to pick them up because we can't combine
+			// split-stack and non-split-stack code in a single -r
+			// link, and libgo picks up non-split-stack code from
+			// libffi.
+			ldflags = append(ldflags, "-Wl,-r", "-nostdlib")
+			ldflags = append(ldflags, goLibBegin...)
+
+			if nopie := b.gccNoPie([]string([self.linker()])); nopie != "" {
+				ldflags = append(ldflags, nopie)
+			}
+
+			// We are creating an object file, so we don't want a build ID.
+			if root.buildID_ == "" {
+				ldflags = b.disableBuildID(ldflags)
+			}
+
+			realOut = out_
+			out_ = out_ + ".o"
+
+		case "c-shared":
+			ldflags = append(ldflags, "-shared", "-nostdlib")
+			if cfg.goos != "windows" {
+				ldflags = append(ldflags, "-Wl,-z,nodelete")
+			}
+			ldflags = append(ldflags, goLibBegin...)
+			ldflags = append(ldflags, "-lgo", "-lgcc_s", "-lgcc", "-lc", "-lgcc")
+
+		case "shared":
+			if cfg.goos != "aix" {
+				ldflags = append(ldflags, "-zdefs")
+			}
+			ldflags = append(ldflags, "-shared", "-nostdlib", "-lgo", "-lgcc_s", "-lgcc", "-lc")
+
+		default:
+			base.fatalf("-buildmode=%s not supported for gccgo", buildmode)
+		}
+
+		switch buildmode {
+		case "exe", "c-shared":
+			if cxx {
+				ldflags = append(ldflags, "-lstdc++")
+			}
+			if objc {
+				ldflags = append(ldflags, "-lobjc")
+			}
+			if fortran {
+				fc := cfg.getenv("FC")
+				if fc == "" {
+					fc = "gfortran"
+				}
+				// support gfortran out of the box and let others pass the correct link options
+				// via CGO_LDFLAGS
+				if strings.contains(fc, "gfortran") {
+					ldflags = append(ldflags, "-lgfortran")
+				}
+			}
+		}
+
+		if err := sh.run(".", desc, nil, self.linker(), "-o", out_, ldflags, forcedGccgoflags, root.Package.internal.gccgoflags); err != nil {
+			return err
+		}
+
+		switch buildmode {
+		case "c-archive":
+			if err := sh.run(".", desc, nil, self.ar(), arArgs, "rc", realOut, out_); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	fn ld(b *Builder, root *Action, targetPath, importcfg, mainpkg string) error {
+		return self.link(b, root, targetPath, importcfg, root.deps, ldBuildmode, root.Package.importPath)
+	}
+
+	fn ldShared(b *Builder, root *Action, toplevelactions []*Action, targetPath, importcfg string, allactions []*Action) error {
+		return self.link(b, root, targetPath, importcfg, allactions, "shared", targetPath)
+	}
+
+	fn cc(b *Builder, a *Action, ofile, cfile string) error {
+		cfile_ := cfile
+		p := a.Package
+		inc := filepath.join(cfg.goroot, "pkg", "include")
+		cfile_ = mkAbs(p.dir, cfile_)
+		defs := []string(["-D", "GOOS_" + cfg.goos, "-D", "GOARCH_" + cfg.goarch])
+		defs = append(defs, b.gccArchArgs()...)
+		if pkgpath := self.gccgoCleanPkgpath(b, p); pkgpath != "" {
+			defs = append(defs, `-D`, `GOPKGPATH="`+pkgpath+`"`)
+		}
+		compiler := envList("CC", cfg.defaultCC(cfg.goos, cfg.goarch))
+		if b.gccSupportsFlag(compiler, "-fsplit-stack") {
+			defs = append(defs, "-fsplit-stack")
+		}
+		defs = self.maybePIC(defs)
+		if b.gccSupportsFlag(compiler, "-ffile-prefix-map=a=b") {
+			defs = append(defs, "-ffile-prefix-map="+base.cwd()+"=.")
+			defs = append(defs, "-ffile-prefix-map="+b.workDir+"=/tmp/go-build")
+		} else if b.gccSupportsFlag(compiler, "-fdebug-prefix-map=a=b") {
+			defs = append(defs, "-fdebug-prefix-map="+b.workDir+"=/tmp/go-build")
+		}
+		if b.gccSupportsFlag(compiler, "-gno-record-gcc-switches") {
+			defs = append(defs, "-gno-record-gcc-switches")
+		}
+		return b.shell(a).run(p.dir, p.importPath, nil, compiler, "-Wall", "-g",
+			"-I", a.objdir, "-I", inc, "-o", ofile, defs, "-c", cfile_)
+	}
+
+	// maybePIC adds -fPIC to the list of arguments if needed.
+	fn maybePIC(args []string) []string {
+		args_ := args
+		switch cfg.buildBuildmode {
+		case "c-shared", "shared", "plugin":
+			args_ = append(args_, "-fPIC")
+		}
+		return args_
+	}
+
+	fn gccgoCleanPkgpath(b *Builder, p *load.Package) string {
+		gccgoToSymbolFuncOnce.do(fn() {
+			tmpdir := b.workDir
+			if cfg.buildN {
+				tmpdir = os.tempDir()
+			}
+			fn_, err := pkgpath.toSymbolFunc(self.compiler(), tmpdir)
+			if err != nil {
+				fmt.fprintf(os.stderr, "cmd/go: %v\n", err)
+				base.setExitStatus(2)
+				base.exit()
+			}
+			gccgoToSymbolFunc = fn_
+		})
+
+		return gccgoToSymbolFunc(gccgoPkgpath(p))
+	}
+
+	// supportsCgoIncomplete reports whether the gccgo/GoLLVM compiler
+	// being used supports cgo.Incomplete, which was added in GCC 13.
+	//
+	// This takes an Action only for output reporting purposes.
+	// The result value is unrelated to the Action.
+	fn supportsCgoIncomplete(b *Builder, a *Action) bool {
+		gccgoSupportsCgoIncompleteOnce.do(fn() {
+			sh := b.shell(a)
+
+			fail := fn(err error) {
+				fmt.fprintf(os.stderr, "cmd/go: %v\n", err)
+				base.setExitStatus(2)
+				base.exit()
+			}
+
+			tmpdir := b.workDir
+			if cfg.buildN {
+				tmpdir = os.tempDir()
+			}
+			f, err := os.createTemp(tmpdir, "*_gccgo_cgoincomplete.go").get()
+			if err != nil {
+				fail(err)
+			}
+			fn_ := f.name()
+			f.close()
+			defer os.remove(fn_)
+
+			if err := os.writeFile(fn_, []byte(gccgoSupportsCgoIncompleteCode), 0644); err != nil {
+				fail(err)
+			}
+
+			on := strings.trimSuffix(fn_, ".go") + ".o"
+			if cfg.buildN || cfg.buildX {
+				sh.showCmd(tmpdir, "%s -c -o %s %s || true", self.compiler(), on, fn_)
+				// Since this function affects later builds,
+				// and only generates temporary files,
+				// we run the command even with -n.
+			}
+			cmd := exec.command(self.compiler(), "-c", "-o", on, fn_)
+			cmd.dir = tmpdir
+			var buf bytes.Buffer
+			cmd.stdout = &buf
+			cmd.stderr = &buf
+			err = cmd.run()
+			gccgoSupportsCgoIncomplete = err == nil
+			if cfg.buildN || cfg.buildX {
+				// Show output. We always pass a nil err because errors are an
+				// expected outcome in this case.
+				desc := sh.fmtCmd(tmpdir, "%s -c -o %s %s", self.compiler(), on, fn_)
+				sh.reportCmd(desc, tmpdir, buf.bytes(), nil)
+			}
+		})
+		return gccgoSupportsCgoIncomplete
+	}
+}
+
+pub var gccgoName, gccgoBin string
+pub var gccgoChanged bool
+var gccgoErr error
+
+fn init() {
+	gccgoName = cfg.getenv("GCCGO")
+	if gccgoName == "" {
+		gccgoName = "gccgo"
+	}
+	if gccgoName != "gccgo" {
+		gccgoChanged = true
+	}
+	gccgoBin, gccgoErr = pathcache.lookPath(gccgoName)
+}
+
+fn checkGccgoBin() {
+	if gccgoErr == nil {
+		return
+	}
+	fmt.fprintf(os.stderr, "cmd/go: gccgo: %s\n", gccgoErr)
+	base.setExitStatus(2)
+	base.exit()
+}
+
+// buildImportcfgSymlinks builds in root a tree of symlinks
+// implementing the directives from importcfg.
+// This serves as a temporary transition mechanism until
+// we can depend on gccgo reading an importcfg directly.
+// (The Go 1.9 and later gc compilers already do.)
+fn buildImportcfgSymlinks(sh *Shell, root string, importcfg []byte) error {
+	for lineNum, line := range strings.split(string(importcfg), "\n") {
+		lineNum++ // 1-based
+		line = strings.trimSpace(line)
+		if line == "" {
+			continue
+		}
+		if line == "" || strings.hasPrefix(line, "#") {
+			continue
+		}
+		var verb, args string
+		if i := stringsIndex(line, " "); i < 0 {
+			verb = line
+		} else {
+			verb, args = line[:i], strings.trimSpace(line[i+1:])
+		}
+		before, after, _ := stringsCut(args, "=")
+		switch verb {
+		default:
+			base.fatalf("importcfg:%d: unknown directive %q", lineNum, verb)
+		case "packagefile":
+			if before == "" || after == "" {
+				return fmt.errorf(`importcfg:%d: invalid packagefile: syntax is "packagefile path=filename": %s`, lineNum, line)
+			}
+			archive := gccgoArchive(root, before)
+			if err := sh.mkdir(filepath.dir(archive)); err != nil {
+				return err
+			}
+			if err := sh.symlink(after, archive); err != nil {
+				return err
+			}
+		case "importmap":
+			if before == "" || after == "" {
+				return fmt.errorf(`importcfg:%d: invalid importmap: syntax is "importmap old=new": %s`, lineNum, line)
+			}
+			beforeA := gccgoArchive(root, before)
+			afterA := gccgoArchive(root, after)
+			if err := sh.mkdir(filepath.dir(beforeA)); err != nil {
+				return err
+			}
+			if err := sh.mkdir(filepath.dir(afterA)); err != nil {
+				return err
+			}
+			if err := sh.symlink(afterA, beforeA); err != nil {
+				return err
+			}
+		case "packageshlib":
+			return fmt.errorf("gccgo -importcfg does not support shared libraries")
+		}
+	}
+	return nil
+}
+
+fn gccgoArchive(basedir, imp string) string {
+	end := filepath.fromSlash(imp + ".a")
+	afile := filepath.join(basedir, end)
+	// add "lib" to the final element
+	return filepath.join(filepath.dir(afile), "lib"+filepath.base(afile))
+}
+
+fn gccgoPkgpath(p *load.Package) string {
+	if p.internal.build.isCommand() && !p.internal.forceLibrary {
+		return ""
+	}
+	return p.importPath
+}
+
+var gccgoToSymbolFuncOnce sync.Once
+var gccgoToSymbolFunc fn(string) string
+
+var (
+	gccgoSupportsCgoIncompleteOnce sync.Once
+	gccgoSupportsCgoIncomplete     bool
+)
+
+const gccgoSupportsCgoIncompleteCode = `
+package p
+
+import "runtime/cgo"
+
+type I cgo.Incomplete
+`
+

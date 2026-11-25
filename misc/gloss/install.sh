@@ -15,20 +15,23 @@ export PATH
 cd "$GOROOT/src"
 # The toolchain is built by the bootstrap compiler, cmd/compile.
 GLOSSBOOTSTRAP=1 go install cmd/go cmd/compile cmd/link cmd/asm cmd/compile/glosstool
-# glossc, the self-hosted compiler: the go command uses it when it is
-# installed (GLOSSBOOTSTRAP=1 uses cmd/compile). It is installed only if
-# its translation (cmd/glossc/goport) is of the current compiler.
+# The toolchain written in Gloss (doc/gloss/selfhost.md): glossc, glossasm
+# and glosslink, which the go command uses in place of compile, asm and
+# link when they are installed (GLOSSBOOTSTRAP=1 uses Go's), and gloss,
+# the go command in Gloss, which bin/gloss is. They are installed only if
+# their translation (cmd/glossc/goport) is of the current Go sources;
+# otherwise bin/gloss is bin/go under the name the toolchain looks for.
 goport=$GOROOT/src/cmd/glossc/goport
-# So are glossasm and glosslink, the assembler and linker in Gloss.
+tools=$GOROOT/pkg/tool/$(go env GOHOSTOS)_$(go env GOHOSTARCH)
 if [ "$(cat "$goport/SOURCES" 2>/dev/null)" = "$("$goport/stamp.sh")" ]; then
-	GLOSSBOOTSTRAP=1 go install cmd/glossc cmd/glossc/glossasm cmd/glossc/glosslink
+	GLOSSBOOTSTRAP=1 go install cmd/glossc cmd/glossc/glossasm cmd/glossc/glosslink cmd/glossc/gloss
+	rm -f "$GOROOT/bin/gloss"
+	cp "$tools/gloss" "$GOROOT/bin/gloss"
 else
-	tools=$GOROOT/pkg/tool/$(go env GOHOSTOS)_$(go env GOHOSTARCH)
-	rm -f "$tools/glossc" "$tools/glossasm" "$tools/glosslink"
-	echo "gloss: glossc is out of date with Go's compiler: run src/cmd/glossc/goport/port.sh (using compile, asm and link until then)"
+	rm -f "$tools/glossc" "$tools/glossasm" "$tools/glosslink" "$tools/gloss" "$GOROOT/bin/gloss"
+	ln -sf go "$GOROOT/bin/gloss"
+	echo "gloss: the Gloss toolchain is out of date with Go's: run src/cmd/glossc/goport/port.sh (using Go's tools until then)"
 fi
-# bin/gloss is bin/go under the name the toolchain looks for.
-[ -L "$GOROOT/bin/gloss" ] || ln -sf go "$GOROOT/bin/gloss"
 echo "gloss: $("$GOROOT/bin/gloss" version)"
 
 if [ "$1" = "-parser" ] && command -v nvim >/dev/null 2>&1; then

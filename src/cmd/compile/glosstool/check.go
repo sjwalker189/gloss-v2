@@ -119,6 +119,24 @@ func resolveExports(dir string, paths []string) {
 		return
 	}
 	out, _ := goList(dir, append([]string{"-e", "-deps", "-export", "-f", "{{.ImportPath}}\t{{.Export}}"}, missing...)...)
+	// Vendored packages, which go list finds by their vendor paths only
+	// (golang.org/x/mod in cmd is cmd/vendor/golang.org/x/mod).
+	found := map[string]bool{}
+	for _, line := range strings.Split(out, "\n") {
+		if path, file, ok := strings.Cut(line, "\t"); ok && file != "" {
+			found[path] = true
+		}
+	}
+	var vendored []string
+	for _, p := range missing {
+		if !found[p] {
+			vendored = append(vendored, "cmd/vendor/"+p, "vendor/"+p)
+		}
+	}
+	if len(vendored) > 0 {
+		more, _ := goList(dir, append([]string{"-e", "-deps", "-export", "-f", "{{.ImportPath}}\t{{.Export}}"}, vendored...)...)
+		out += "\n" + more
+	}
 	exportMu.Lock()
 	defer exportMu.Unlock()
 	now := time.Now()
@@ -129,6 +147,11 @@ func resolveExports(dir string, paths []string) {
 		path, file, ok := strings.Cut(line, "\t")
 		if ok && file != "" {
 			exports[path] = exportEntry{file, now}
+			// A vendored package is imported by its own path
+			// (cmd/vendor/golang.org/x/mod is golang.org/x/mod).
+			if _, after, ok := strings.Cut(path, "vendor/"); ok && (strings.HasPrefix(path, "vendor/") || strings.Contains(path, "/vendor/")) {
+				exports[after] = exportEntry{file, now}
+			}
 		}
 	}
 }

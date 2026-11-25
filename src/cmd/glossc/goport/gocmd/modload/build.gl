@@ -1,0 +1,478 @@
+// Copyright 2018 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package modload
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+
+	"cmd/glossc/goport/gocmd/base"
+	"cmd/glossc/goport/gocmd/cfg"
+	"cmd/glossc/goport/gocmd/gover"
+	"cmd/glossc/goport/gocmd/modfetch"
+	"cmd/glossc/goport/gocmd/modfetch/codehost"
+	"cmd/glossc/goport/gocmd/modindex"
+	"cmd/glossc/goport/gocmd/modinfo"
+	"cmd/glossc/goport/gocmd/search"
+
+	"golang.org/x/mod/module"
+)
+
+var (
+	infoStart, _ = hex.decodeString("3077af0c9274080241e1c107e6d618e6")
+	infoEnd, _   = hex.decodeString("f932433186182072008242104116d8f2")
+)
+
+fn isStandardImportPath(path string) bool {
+	return findStandardImportPath(path) != ""
+}
+
+fn findStandardImportPath(path string) string {
+	if path == "" {
+		panic("findStandardImportPath called with empty path")
+	}
+	if search.isStandardImportPath(path) {
+		if modindex.isStandardPackage(cfg.goroot, cfg.buildContext.compiler, path) {
+			return filepath.join(cfg.goroot, "src", path)
+		}
+	}
+	return ""
+}
+
+// PackageModuleInfo returns information about the module that provides
+// a given package. If modules are not enabled or if the package is in the
+// standard library or if the package was not successfully loaded with
+// LoadPackages or ImportFromFiles, nil is returned.
+pub fn packageModuleInfo(ld *Loader, ctx context.Context, pkgpath string) *modinfo.ModulePublic {
+	if isStandardImportPath(pkgpath) || !ld.enabled() {
+		return nil
+	}
+	m, ok := findModule(ld.pkgLoader, pkgpath)
+	if !ok {
+		return nil
+	}
+
+	rs := loadModFile(ld, ctx)
+	return moduleInfo_(ld, ctx, rs, m, 0, nil)
+}
+
+// PackageModRoot returns the module root directory for the module that provides
+// a given package. If modules are not enabled or if the package is in the
+// standard library or if the package was not successfully loaded with
+// LoadPackages or ImportFromFiles, the empty string is returned.
+pub fn packageModRoot(ld *Loader, ctx context.Context, pkgpath string) string {
+	if isStandardImportPath(pkgpath) || !ld.enabled() || cfg.buildMod == "vendor" {
+		return ""
+	}
+	m, ok := findModule(ld.pkgLoader, pkgpath)
+	if !ok {
+		return ""
+	}
+	root, _, err := fetch(ld, ctx, m)
+	if err != nil {
+		return ""
+	}
+	return root
+}
+
+pub fn moduleInfo(ld *Loader, ctx context.Context, path string) *modinfo.ModulePublic {
+	if !ld.enabled() {
+		return nil
+	}
+
+	path, vers, found, err := parsePathVersion(path)
+	if err != nil {
+		return &modinfo.ModulePublic(
+			path: path,
+			error: &modinfo.ModuleError(
+				err: err.Error(),
+			),
+		)
+	}
+	if found {
+		m := module.Version(path: path, version: vers)
+		return moduleInfo_(ld, ctx, nil, m, 0, nil)
+	}
+
+	rs := loadModFile(ld, ctx)
+
+	var (
+		v  string
+		ok bool
+	)
+	if rs.pruning == pruned {
+		v, ok = rs.rootSelected(ld, path)
+	}
+	if !ok {
+		mg, err := rs.graph(ld, ctx)
+		if err != nil {
+			base.fatal(err)
+		}
+		v = mg.selected(path)
+	}
+
+	if v == "none" {
+		return &modinfo.ModulePublic(
+			path: path,
+			error: &modinfo.ModuleError(
+				err: "module not in current build",
+			),
+		)
+	}
+
+	return moduleInfo_(ld, ctx, rs, module.Version(path: path, version: v), 0, nil)
+}
+
+// addUpdate fills in m.Update if an updated version is available.
+fn addUpdate(ld *Loader, ctx context.Context, m *modinfo.ModulePublic) {
+	if m.version == "" {
+		return
+	}
+
+	info, err := query(ld, ctx, m.path, "upgrade", m.version, ld.checkAllowed)
+	if _, ok := errorsAsType<*NoMatchingVersionError>(err); ok ||
+		errors.Is(err, fs.errNotExist) ||
+		errors.Is(err, errDisallowed) {
+		// Ignore "no matching version" and "not found" errors.
+		// This means the proxy has no matching version or no versions at all.
+		//
+		// Ignore "disallowed" errors. This means the current version is
+		// excluded or retracted and there are no higher allowed versions.
+		//
+		// We should report other errors though. An attacker that controls the
+		// network shouldn't be able to hide versions by interfering with
+		// the HTTPS connection. An attacker that controls the proxy may still
+		// hide versions, since the "list" and "latest" endpoints are not
+		// authenticated.
+		return
+	} else if err != nil {
+		if m.error == nil {
+			m.error = &modinfo.ModuleError(err: err.Error())
+		}
+		return
+	}
+
+	if gover.modCompare(m.path, info.version, m.version) > 0 {
+		m.update = &modinfo.ModulePublic(
+			path:    m.path,
+			version: info.version,
+			time:    &info.time,
+		)
+	}
+}
+
+// mergeOrigin returns the union of data from two origins,
+// returning either a new origin or one of its unmodified arguments.
+// If the two origins conflict including if either is nil,
+// mergeOrigin returns nil.
+fn mergeOrigin(m1, m2 *codehost.Origin) *codehost.Origin {
+	if m1 == nil || m2 == nil {
+		return nil
+	}
+
+	if m2.vcs != m1.vcs ||
+		m2.url != m1.url ||
+		m2.subdir != m1.subdir {
+		return nil
+	}
+
+	merged := *m1
+	if m2.hash != "" {
+		if m1.hash != "" && m1.hash != m2.hash {
+			return nil
+		}
+		merged.hash = m2.hash
+	}
+	if m2.tagSum != "" {
+		if m1.tagSum != "" && (m1.tagSum != m2.tagSum || m1.tagPrefix != m2.tagPrefix) {
+			return nil
+		}
+		merged.tagSum = m2.tagSum
+		merged.tagPrefix = m2.tagPrefix
+	}
+	if m2.repoSum != "" {
+		if m1.repoSum != "" && m1.repoSum != m2.repoSum {
+			return nil
+		}
+		merged.repoSum = m2.repoSum
+	}
+	if m2.ref != "" {
+		if m1.ref != "" && m1.ref != m2.ref {
+			return nil
+		}
+		merged.ref = m2.ref
+	}
+
+	switch {
+	case merged == *m1:
+		return m1
+	case merged == *m2:
+		return m2
+	default:
+		// Clone the result to avoid an alloc for merged
+		// if the result is equal to one of the arguments.
+		clone_ := merged
+		return &clone_
+	}
+}
+
+// addVersions fills in m.Versions with the list of known versions.
+// Excluded versions will be omitted. If listRetracted is false, retracted
+// versions will also be omitted.
+fn addVersions(ld *Loader, ctx context.Context, m *modinfo.ModulePublic, listRetracted bool) {
+	// TODO(bcmills): Would it make sense to check for reuse here too?
+	// Perhaps that doesn't buy us much, though: we would always have to fetch
+	// all of the version tags to list the available versions anyway.
+
+	allowed := ld.checkAllowed
+	if listRetracted {
+		allowed = ld.checkExclusions
+	}
+	v, origin, err := versions(ld, ctx, m.path, allowed)
+	if err != nil && m.error == nil {
+		m.error = &modinfo.ModuleError(err: err.Error())
+	}
+	m.versions = v
+	m.origin = mergeOrigin(m.origin, origin)
+}
+
+// addRetraction fills in m.Retracted if the module was retracted by its author.
+// m.Error is set if there's an error loading retraction information.
+fn addRetraction(ld *Loader, ctx context.Context, m *modinfo.ModulePublic) {
+	if m.version == "" {
+		return
+	}
+
+	err := ld.checkRetractions(ctx, module.Version(path: m.path, version: m.version))
+	if err == nil {
+		return
+	} else if _, ok := errorsAsType<*NoMatchingVersionError>(err); ok || errors.Is(err, fs.errNotExist) {
+		// Ignore "no matching version" and "not found" errors.
+		// This means the proxy has no matching version or no versions at all.
+		//
+		// We should report other errors though. An attacker that controls the
+		// network shouldn't be able to hide versions by interfering with
+		// the HTTPS connection. An attacker that controls the proxy may still
+		// hide versions, since the "list" and "latest" endpoints are not
+		// authenticated.
+		return
+	} else if retractErr, ok := errorsAsType<*ModuleRetractedError>(err); ok {
+		if len(retractErr.rationale) == 0 {
+			m.retracted = []string(["retracted by module author"])
+		} else {
+			m.retracted = retractErr.rationale
+		}
+	} else if m.error == nil {
+		m.error = &modinfo.ModuleError(err: err.Error())
+	}
+}
+
+// addDeprecation fills in m.Deprecated if the module was deprecated by its
+// author. m.Error is set if there's an error loading deprecation information.
+fn addDeprecation(ld *Loader, ctx context.Context, m *modinfo.ModulePublic) {
+	deprecation, err := checkDeprecation(ld, ctx, module.Version(path: m.path, version: m.version))
+	if _, ok := errorsAsType<*NoMatchingVersionError>(err); ok || errors.Is(err, fs.errNotExist) {
+		// Ignore "no matching version" and "not found" errors.
+		// This means the proxy has no matching version or no versions at all.
+		//
+		// We should report other errors though. An attacker that controls the
+		// network shouldn't be able to hide versions by interfering with
+		// the HTTPS connection. An attacker that controls the proxy may still
+		// hide versions, since the "list" and "latest" endpoints are not
+		// authenticated.
+		return
+	}
+	if err != nil {
+		if m.error == nil {
+			m.error = &modinfo.ModuleError(err: err.Error())
+		}
+		return
+	}
+	m.deprecated = deprecation
+}
+
+// moduleInfo returns information about module m, loaded from the requirements
+// in rs (which may be nil to indicate that m was not loaded from a requirement
+// graph).
+fn moduleInfo_(ld *Loader, ctx context.Context, rs *Requirements, m module.Version, mode ListMode, reuse map<module.Version, *modinfo.ModulePublic>) *modinfo.ModulePublic {
+	if m.version == "" && ld.mainModules.contains(m.path) {
+		info := &modinfo.ModulePublic(
+			path:    m.path,
+			version: m.version,
+			main:    true,
+		)
+		if v, ok := rawGoVersion.load(m); ok {
+			info.goVersion = v.(string)
+		} else {
+			panic("internal error: GoVersion not set for main module")
+		}
+		if modRoot := ld.mainModules.modRoot(m); modRoot != "" {
+			info.dir = modRoot
+			info.goMod = modFilePath(modRoot)
+		}
+		return info
+	}
+
+	info := &modinfo.ModulePublic(
+		path:     m.path,
+		version:  m.version,
+		indirect: rs != nil && !rs.direct[m.path],
+	)
+	if v, ok := rawGoVersion.load(m); ok {
+		info.goVersion = v.(string)
+	}
+
+	// completeFromModCache fills in the extra fields in m using the module cache.
+	completeFromModCache := fn(m *modinfo.ModulePublic) {
+		if gover.isToolchain(m.path) {
+			return
+		}
+
+		checksumOk := fn(suffix string) bool {
+			return rs == nil || m.version == "" || !mustHaveSums(ld) ||
+				modfetch.haveSum(ld.fetcher(), module.Version(path: m.path, version: m.version + suffix))
+		}
+
+		mod := module.Version(path: m.path, version: m.version)
+
+		if m.version != "" {
+			if old := reuse[mod]; old != nil {
+				if err := checkReuse(ld, ctx, mod, old.origin); err == nil {
+					*m = *old
+					m.query = ""
+					m.dir = ""
+					return
+				}
+			}
+
+			if q, err := query(ld, ctx, m.path, m.version, "", nil); err != nil {
+				m.error = &modinfo.ModuleError(err: err.Error())
+			} else {
+				m.version = q.version
+				m.time = &q.time
+			}
+		}
+
+		if m.goVersion == "" && checksumOk("/go.mod") {
+			// Load the go.mod file to determine the Go version, since it hasn't
+			// already been populated from rawGoVersion.
+			if summary, err := rawGoModSummary(ld, mod); err == nil && summary.goVersion != "" {
+				m.goVersion = summary.goVersion
+			}
+		}
+
+		if m.version != "" {
+			if checksumOk("/go.mod") {
+				gomod, err := modfetch.cachePath(ctx, mod, "mod")
+				if err == nil {
+					if info, err := os.stat(gomod); err == nil && info.mode().isRegular() {
+						m.goMod = gomod
+					}
+				}
+				if gomodsum, ok := ld.fetcher_.recordedSum(modkey(mod)); ok {
+					m.goModSum = gomodsum
+				}
+			}
+			if checksumOk("") {
+				dir, err := modfetch.downloadDir(ctx, mod)
+				if err == nil {
+					m.dir = dir
+				}
+				if sum, ok := ld.fetcher_.recordedSum(mod); ok {
+					m.sum = sum
+				}
+			}
+
+			if mode&listRetracted != 0 {
+				addRetraction(ld, ctx, m)
+			}
+		}
+	}
+
+	if rs == nil {
+		// If this was an explicitly-versioned argument to 'go mod download' or
+		// 'go list -m', report the actual requested version, not its replacement.
+		completeFromModCache(info) // Will set m.Error in vendor mode.
+		return info
+	}
+
+	r := replacement(ld, m)
+	if r.path == "" {
+		if cfg.buildMod == "vendor" {
+			// It's tempting to fill in the "Dir" field to point within the vendor
+			// directory, but that would be misleading: the vendor directory contains
+			// a flattened package tree, not complete modules, and it can even
+			// interleave packages from different modules if one module path is a
+			// prefix of the other.
+		} else {
+			completeFromModCache(info)
+		}
+		return info
+	}
+
+	// Don't hit the network to fill in extra data for replaced modules.
+	// The original resolved Version and Time don't matter enough to be
+	// worth the cost, and we're going to overwrite the GoMod and Dir from the
+	// replacement anyway. See https://golang.org/issue/27859.
+	info.replace = &modinfo.ModulePublic(
+		path:    r.path,
+		version: r.version,
+	)
+	if v, ok := rawGoVersion.load(m); ok {
+		info.replace.goVersion = v.(string)
+	}
+	if r.version == "" {
+		if filepath.isAbs(r.path) {
+			info.replace.dir = r.path
+		} else {
+			info.replace.dir = filepath.join(replaceRelativeTo(ld), r.path)
+		}
+		info.replace.goMod = cfg.modFileIn(info.replace.dir)
+	}
+	if cfg.buildMod != "vendor" {
+		completeFromModCache(info.replace)
+		info.dir = info.replace.dir
+		info.goMod = info.replace.goMod
+		info.retracted = info.replace.retracted
+	}
+	info.goVersion = info.replace.goVersion
+	return info
+}
+
+// findModule searches for the module that contains the package at path.
+// If the package was loaded, its containing module and true are returned.
+// Otherwise, module.Version{} and false are returned.
+fn findModule(pld *PackageLoader, path string) (module.Version, bool) {
+	if pkg, ok := pld.pkgCache.get(path); ok {
+		return pkg.mod, pkg.mod != module.Version()
+	}
+	return module.Version(), false
+}
+
+pub fn modInfoProg(info string, isgccgo bool) []byte {
+	// Inject an init function to set runtime.modinfo.
+	// This is only used for gccgo - with gc we hand the info directly to the linker.
+	// The init function has the drawback that packages may want to
+	// look at the module info in their init functions (see issue 29628),
+	// which won't work. See also issue 30344.
+	if isgccgo {
+		return fmt.appendf(nil, `package main
+import _ "unsafe"
+//go:linkname __set_debug_modinfo__ runtime.setmodinfo
+func __set_debug_modinfo__(string)
+func init() { __set_debug_modinfo__(%q) }
+`, modInfoData(info))
+	}
+	return nil
+}
+
+pub fn modInfoData(info string) []byte {
+	return []byte(string(infoStart) + info + string(infoEnd))
+}

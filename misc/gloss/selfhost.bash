@@ -5,11 +5,12 @@
 
 # selfhost.bash checks that Gloss builds itself (doc/gloss/selfhost.md).
 # The toolchain written in Gloss is glossc (compiler), glossasm
-# (assembler) and glosslink (linker):
+# (assembler), glosslink (linker) and gloss (the go command):
 #
-#   stage 1: the three, built by the bootstrap toolchain (Go's compile,
-#            asm and link)
-#   stage 2: the three, built by stage 1
+#   stage 1: the four, built by the bootstrap toolchain (Go's go command,
+#            compile, asm and link)
+#   stage 2: the four, built by stage 1: its gloss running its glossc,
+#            glossasm and glosslink
 #
 # with everything rebuilt (-a) and build IDs left out. Stage 1 and stage 2
 # must be the same bytes, and so must a program built by either.
@@ -42,18 +43,20 @@ flags=(-a -trimpath -ldflags=-buildid=)
 # linker, link or glosslink) and no Mach-O UUID (a hash of what the linker
 # wrote, tool build ID included).
 cmpflags=(-a -trimpath "-ldflags=-buildid= -B none -X=cmd/internal/objabi.buildID= -X=cmd/glossc/internal/objabi.buildID=")
-tools=(glossc glossc/glossasm glossc/glosslink)
+tools=(glossc glossc/glossasm glossc/glosslink glossc/gloss)
+# The bootstrap go command, as gloss (in Gloss's mode, as stage 1's is).
+boot() { (exec -a gloss "$GOROOT/bin/go" "$@"); }
 mkdir "$work/stage1cmp"
 
 cd "$GOROOT/src/cmd"
 echo "stage 1: built by the bootstrap toolchain"
 for t in "${tools[@]}"; do
-	gloss build "${flags[@]}" -o "$work/stage1/$(basename "$t")" "./$t"
-	gloss build "${cmpflags[@]}" -o "$work/stage1cmp/$(basename "$t")" "./$t"
+	boot build "${flags[@]}" -o "$work/stage1/$(basename "$t")" "./$t"
+	boot build "${cmpflags[@]}" -o "$work/stage1cmp/$(basename "$t")" "./$t"
 done
 echo "stage 2: built by stage 1"
 for t in "${tools[@]}"; do
-	gloss build "${cmpflags[@]}" -toolexec="$work/exec.sh" -o "$work/stage2/$(basename "$t")" "./$t"
+	"$work/stage1/gloss" build "${cmpflags[@]}" -toolexec="$work/exec.sh" -o "$work/stage2/$(basename "$t")" "./$t"
 done
 for t in "${tools[@]}"; do
 	b=$(basename "$t")
@@ -62,7 +65,7 @@ for t in "${tools[@]}"; do
 done
 
 cd "$GOROOT/doc/byexample/examples/hello-world"
-gloss build "${flags[@]}" -o "$work/hello.boot" .
-gloss build "${flags[@]}" -toolexec="$work/exec.sh" -o "$work/hello.gloss" .
+boot build "${flags[@]}" -o "$work/hello.boot" .
+"$work/stage1/gloss" build "${flags[@]}" -toolexec="$work/exec.sh" -o "$work/hello.gloss" .
 cmp "$work/hello.boot" "$work/hello.gloss"
 echo "ok: hello world is the same built by either toolchain"

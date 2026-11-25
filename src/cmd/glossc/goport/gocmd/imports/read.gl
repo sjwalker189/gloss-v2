@@ -1,0 +1,288 @@
+// Copyright 2012 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Copied from Go distribution src/go/build/read.go.
+
+package imports
+
+import (
+	"bufio"
+	"bytes"
+	"errors"
+	"io"
+	"unicode/utf8"
+)
+
+struct ImportReader {
+	b    *bufio.Reader
+	buf  []byte
+	peek byte
+	err  error
+	eof  bool
+	nerr int
+
+	// syntaxError records a syntax error, but only if an I/O error has not already been recorded.
+	mut fn syntaxError() {
+		if self.err == nil {
+			self.err = errSyntax
+		}
+	}
+
+	// readByte reads the next byte from the input, saves it in buf, and returns it.
+	// If an error occurs, readByte records the error in r.err and returns 0.
+	mut fn readByte() byte {
+		c, err := self.b.readByte()
+		if err == nil {
+			self.buf = append(self.buf, c)
+			if c == 0 {
+				err = errNUL
+			}
+		}
+		if err != nil {
+			if err == io.eof {
+				self.eof = true
+			} else if self.err == nil {
+				self.err = err
+			}
+			c = 0
+		}
+		return c
+	}
+
+	// peekByte returns the next byte from the input reader but does not advance beyond it.
+	// If skipSpace is set, peekByte skips leading spaces and comments.
+	mut fn peekByte(skipSpace bool) byte {
+		if self.err != nil {
+			if self.nerr++; self.nerr > 10000 {
+				panic("go/build: import reader looping")
+			}
+			return 0
+		}
+
+		// Use r.peek as first input byte.
+		// Don't just return r.peek here: it might have been left by peekByte(false)
+		// and this might be peekByte(true).
+		c := self.peek
+		if c == 0 {
+			c = self.readByte()
+		}
+		for self.err == nil && !self.eof {
+			if skipSpace {
+				// For the purposes of this reader, semicolons are never necessary to
+				// understand the input and are treated as spaces.
+				switch c {
+				case ' ', '\f', '\t', '\r', '\n', ';':
+					c = self.readByte()
+					continue
+
+				case '/':
+					c = self.readByte()
+					if c == '/' {
+						for c != '\n' && self.err == nil && !self.eof {
+							c = self.readByte()
+						}
+					} else if c == '*' {
+						var c1 byte
+						for (c != '*' || c1 != '/') && self.err == nil {
+							if self.eof {
+								self.syntaxError()
+							}
+							c, c1 = c1, self.readByte()
+						}
+					} else {
+						self.syntaxError()
+					}
+					c = self.readByte()
+					continue
+				}
+			}
+			break
+		}
+		self.peek = c
+		return self.peek
+	}
+
+	// nextByte is like peekByte but advances beyond the returned byte.
+	mut fn nextByte(skipSpace bool) byte {
+		c := self.peekByte(skipSpace)
+		self.peek = 0
+		return c
+	}
+
+	// readKeyword reads the given keyword from the input.
+	// If the keyword is not present, readKeyword records a syntax error.
+	mut fn readKeyword(kw string) {
+		self.peekByte(true)
+		for i := 0; i < len(kw); i++ {
+			if self.nextByte(false) != kw[i] {
+				self.syntaxError()
+				return
+			}
+		}
+		if isIdent(self.peekByte(false)) {
+			self.syntaxError()
+		}
+	}
+
+	// readIdent reads an identifier from the input.
+	// If an identifier is not present, readIdent records a syntax error.
+	mut fn readIdent() {
+		c := self.peekByte(true)
+		if !isIdent(c) {
+			self.syntaxError()
+			return
+		}
+		for isIdent(self.peekByte(false)) {
+			self.peek = 0
+		}
+	}
+
+	// readString reads a quoted string literal from the input.
+	// If an identifier is not present, readString records a syntax error.
+	mut fn readString(save *[]string) {
+		switch self.nextByte(true) {
+		case '`':
+			start := len(self.buf) - 1
+			for self.err == nil {
+				if self.nextByte(false) == '`' {
+					if save != nil {
+						*save = append(*save, string(self.buf[start:]))
+					}
+					break
+				}
+				if self.eof {
+					self.syntaxError()
+				}
+			}
+		case '"':
+			start := len(self.buf) - 1
+			for self.err == nil {
+				c := self.nextByte(false)
+				if c == '"' {
+					if save != nil {
+						*save = append(*save, string(self.buf[start:]))
+					}
+					break
+				}
+				if self.eof || c == '\n' {
+					self.syntaxError()
+				}
+				if c == '\\' {
+					self.nextByte(false)
+				}
+			}
+		default:
+			self.syntaxError()
+		}
+	}
+
+	// readImport reads an import clause - optional identifier followed by quoted string -
+	// from the input.
+	mut fn readImport(imports *[]string) {
+		c := self.peekByte(true)
+		if c == '.' {
+			self.peek = 0
+		} else if isIdent(c) {
+			self.readIdent()
+		}
+		self.readString(imports)
+	}
+
+	// importAhead reports whether the input, at the byte r.peek ('i'), is the
+	// keyword import, rather than another word starting with i (a Gloss
+	// declaration interface T {...}).
+	mut fn importAhead() bool {
+		b, err := self.b.peek(len("mport") + 1)
+		if len(b) < len("mport") || string(b[:len("mport")]) != "mport" {
+			return false
+		}
+		return err != nil || len(b) == len("mport") || !isIdent(b[len("mport")])
+	}
+
+	// packageAhead reports whether the input, at the byte r.peek ('p'), is
+	// the keyword package, rather than a Gloss declaration (pub fn f() ...)
+	// in a file without a package clause.
+	mut fn packageAhead() bool {
+		b, err := self.b.peek(len("ackage") + 1)
+		if len(b) < len("ackage") || string(b[:len("ackage")]) != "ackage" {
+			return false
+		}
+		return err != nil || len(b) == len("ackage") || !isIdent(b[len("ackage")])
+	}
+}
+
+var bom = []byte([0xef, 0xbb, 0xbf])
+
+fn newImportReader(b *bufio.Reader) *ImportReader {
+	// Remove leading UTF-8 BOM.
+	// Per https://golang.org/ref/spec#Source_code_representation:
+	// a compiler may ignore a UTF-8-encoded byte order mark (U+FEFF)
+	// if it is the first Unicode code point in the source text.
+	if leadingBytes, err := b.peek(3); err == nil && bytes.equal(leadingBytes, bom) {
+		b.discard(3)
+	}
+	return &ImportReader(b: b)
+}
+
+fn isIdent(c byte) bool {
+	return 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' || '0' <= c && c <= '9' || c == '_' || c >= utf8.runeSelf
+}
+
+var (
+	errSyntax = errors.new("syntax error")
+	errNUL    = errors.new("unexpected NUL in input")
+)
+
+// ReadComments is like io.ReadAll, except that it only reads the leading
+// block of comments in the file.
+pub fn readComments(f io.Reader) ([]byte, error) {
+	r := newImportReader(bufio.newReader(f))
+	r.peekByte(true)
+	if r.err == nil && !r.eof {
+		// Didn't reach EOF, so must have found a non-space byte. Remove it.
+		r.buf = r.buf[:len(r.buf)-1]
+	}
+	return r.buf, r.err
+}
+
+// ReadImports is like io.ReadAll, except that it expects a Go file as input
+// and stops reading the input once the imports have completed.
+pub fn readImports(f io.Reader, reportSyntaxError bool, imports *[]string) ([]byte, error) {
+	r := newImportReader(bufio.newReader(f))
+
+	if r.peekByte(true) == 'p' && r.packageAhead() {
+		r.readKeyword("package")
+		r.readIdent()
+	} // else Gloss: a file without a package clause
+	for r.peekByte(true) == 'i' && r.importAhead() {
+		r.readKeyword("import")
+		if r.peekByte(true) == '(' {
+			r.nextByte(false)
+			for r.peekByte(true) != ')' && r.err == nil {
+				r.readImport(imports)
+			}
+			r.nextByte(false)
+		} else {
+			r.readImport(imports)
+		}
+	}
+
+	// If we stopped successfully before EOF, we read a byte that told us we were done.
+	// Return all but that last byte, which would cause a syntax error if we let it through.
+	if r.err == nil && !r.eof {
+		return r.buf[:len(r.buf)-1], nil
+	}
+
+	// If we stopped for a syntax error, consume the whole file so that
+	// we are sure we don't change the errors that go/parser returns.
+	if r.err == errSyntax && !reportSyntaxError {
+		r.err = nil
+		for r.err == nil && !r.eof {
+			r.readByte()
+		}
+	}
+
+	return r.buf, r.err
+}
+

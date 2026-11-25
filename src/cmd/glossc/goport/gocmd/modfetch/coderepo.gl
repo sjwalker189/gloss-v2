@@ -1,0 +1,1243 @@
+// Copyright 2018 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package modfetch
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"cmd/glossc/goport/gocmd/gover"
+	"cmd/glossc/goport/gocmd/modfetch/codehost"
+
+	"golang.org/x/mod/modfile"
+	"golang.org/x/mod/module"
+	"golang.org/x/mod/semver"
+	"golang.org/x/mod/zip" as modzip
+)
+
+// A codeRepo implements modfetch.Repo using an underlying codehost.Repo.
+struct CodeRepo {
+	modPath string
+
+	// code is the repository containing this module.
+	code codehost.Repo
+	// codeRoot is the import path at the root of code.
+	codeRoot string
+	// codeDir is the directory (relative to root) at which we expect to find the module.
+	// If pathMajor is non-empty and codeRoot is not the full modPath,
+	// then we look in both codeDir and codeDir/pathMajor[1:].
+	codeDir string
+
+	// pathMajor is the suffix of modPath that indicates its major version,
+	// or the empty string if modPath is at major version 0 or 1.
+	//
+	// pathMajor is typically of the form "/vN", but possibly ".vN", or
+	// ".vN-unstable" for modules resolved using gopkg.in.
+	pathMajor string
+	// pathPrefix is the prefix of modPath that excludes pathMajor.
+	// It is used only for logging.
+	pathPrefix string
+
+	// pseudoMajor is the major version prefix to require when generating
+	// pseudo-versions for this module, derived from the module path. pseudoMajor
+	// is empty if the module path does not include a version suffix (that is,
+	// accepts either v0 or v1).
+	pseudoMajor string
+
+	pub mut fn modulePath() string {
+		return self.modPath
+	}
+
+	pub mut fn checkReuse(ctx context.Context, old *codehost.Origin) error {
+		return self.code.checkReuse(ctx, old, self.codeDir)
+	}
+
+	pub mut fn versions(ctx context.Context, prefix string) (*Versions, error) {
+		// Special case: gopkg.in/macaroon-bakery.v2-unstable
+		// does not use the v2 tags (those are for macaroon-bakery.v2).
+		// It has no possible tags at all.
+		if strings.hasPrefix(self.modPath, "gopkg.in/") && strings.hasSuffix(self.modPath, "-unstable") {
+			return &Versions(), nil
+		}
+
+		p := prefix
+		if self.codeDir != "" {
+			p = self.codeDir + "/" + p
+		}
+		tags, err := self.code.tags(ctx, p)
+		if err != nil {
+			return nil, &module.ModuleError(
+				path: self.modPath,
+				err:  err,
+			)
+		}
+		if tags.origin != nil {
+			tags.origin.subdir = self.codeDir
+		}
+
+		var list, incompatible []string
+		for _, tag := range tags.list {
+			if !strings.hasPrefix(tag.name, p) {
+				continue
+			}
+			v := tag.name
+			if self.codeDir != "" {
+				v = v[len(self.codeDir)+1:]
+			}
+			// Note: ./codehost/codehost.go's isOriginTag knows about these conditions too.
+			// If these are relaxed, isOriginTag will need to be relaxed as well.
+			if v == "" || v != semver.canonical(v) {
+				// Ignore non-canonical tags: Stat rewrites those to canonical
+				// pseudo-versions. Note that we compare against semver.Canonical here
+				// instead of module.CanonicalVersion: revToRev strips "+incompatible"
+				// suffixes before looking up tags, so a tag like "v2.0.0+incompatible"
+				// would not resolve at all. (The Go version string "v2.0.0+incompatible"
+				// refers to the "v2.0.0" version tag, which we handle below.)
+				continue
+			}
+			if module.isPseudoVersion(v) {
+				// Ignore tags that look like pseudo-versions: Stat rewrites those
+				// unambiguously to the underlying commit, and tagToVersion drops them.
+				continue
+			}
+
+			if err := module.checkPathMajor(v, self.pathMajor); err != nil {
+				if self.codeDir == "" && self.pathMajor == "" && semver.major(v) > "v1" {
+					incompatible = append(incompatible, v)
+				}
+				continue
+			}
+
+			list = append(list, v)
+		}
+		semver.sort(list)
+		semver.sort(incompatible)
+
+		return self.appendIncompatibleVersions(ctx, tags.origin, list, incompatible)
+	}
+
+	// appendIncompatibleVersions appends "+incompatible" versions to list if
+	// appropriate, returning the final list.
+	//
+	// The incompatible list contains candidate versions without the '+incompatible'
+	// prefix.
+	//
+	// Both list and incompatible must be sorted in semantic order.
+	mut fn appendIncompatibleVersions(ctx context.Context, origin *codehost.Origin, list, incompatible []string) (*Versions, error) {
+		versions := &Versions(
+			origin: origin,
+			list:   list,
+		)
+		if len(incompatible) == 0 || self.pathMajor != "" {
+			// No +incompatible versions are possible, so no need to check them.
+			return versions, nil
+		}
+
+		versionHasGoMod := fn(v string) (bool, error) {
+			_, err := self.code.readFile(ctx, v, "go.mod", codehost.maxGoMod)
+			if err == nil {
+				return true, nil
+			}
+			if !os.isNotExist(err) {
+				return false, &module.ModuleError(
+					path: self.modPath,
+					err:  err,
+				)
+			}
+			return false, nil
+		}
+
+		if len(list) > 0 {
+			ok, err := versionHasGoMod(list[len(list)-1])
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				// The latest compatible version has a go.mod file, so assume that all
+				// subsequent versions do as well, and do not include any +incompatible
+				// versions. Even if we are wrong, the author clearly intends module
+				// consumers to be on the v0/v1 line instead of a higher +incompatible
+				// version. (See https://golang.org/issue/34189.)
+				//
+				// We know of at least two examples where this behavior is desired
+				// (github.com/russross/blackfriday@v2.0.0 and
+				// github.com/libp2p/go-libp2p@v6.0.23), and (as of 2019-10-29) have no
+				// concrete examples for which it is undesired.
+				return versions, nil
+			}
+		}
+
+		var (
+			lastMajor         string
+			lastMajorHasGoMod bool
+		)
+		for i, v := range incompatible {
+			major := semver.major(v)
+
+			if major != lastMajor {
+				rem := incompatible[i:]
+				j := sort.search(len(rem), fn(j int) bool {
+					return semver.major(rem[j]) != major
+				})
+				latestAtMajor := rem[j-1]
+
+				var err error
+				lastMajor = major
+				lastMajorHasGoMod, err = versionHasGoMod(latestAtMajor)
+				if err != nil {
+					return nil, err
+				}
+			}
+
+			if lastMajorHasGoMod {
+				// The latest release of this major version has a go.mod file, so it is
+				// not allowed as +incompatible. It would be confusing to include some
+				// minor versions of this major version as +incompatible but require
+				// semantic import versioning for others, so drop all +incompatible
+				// versions for this major version.
+				//
+				// If we're wrong about a minor version in the middle, users will still be
+				// able to 'go get' specific tags for that version explicitly — they just
+				// won't appear in 'go list' or as the results for queries with inequality
+				// bounds.
+				continue
+			}
+			versions.list = append(versions.list, v+"+incompatible")
+		}
+
+		return versions, nil
+	}
+
+	pub mut fn stat(ctx context.Context, rev string) (*RevInfo, error) {
+		if rev == "latest" {
+			return self.latest(ctx)
+		}
+		codeRev := self.revToRev(rev)
+		info, err := self.code.stat(ctx, codeRev)
+		if err != nil {
+			// Note: info may be non-nil to supply Origin for caching error.
+			var revInfo *RevInfo
+			if info != nil {
+				revInfo = &RevInfo(
+					origin:  info.origin,
+					version: rev,
+				)
+			}
+			return revInfo, &module.ModuleError(
+				path: self.modPath,
+				err: &module.InvalidVersionError(
+					version: rev,
+					err:     err,
+				),
+			)
+		}
+		return self.convert(ctx, info, rev)
+	}
+
+	pub mut fn latest(ctx context.Context) (*RevInfo, error) {
+		info, err := self.code.latest(ctx)
+		if err != nil {
+			if info != nil {
+				return &RevInfo(origin: info.origin), err
+			}
+			return nil, err
+		}
+		return self.convert(ctx, info, "")
+	}
+
+	// convert converts a version as reported by the code host to a version as
+	// interpreted by the module system.
+	//
+	// If statVers is a valid module version, it is used for the Version field.
+	// Otherwise, the Version is derived from the passed-in info and recent tags.
+	mut fn convert(ctx context.Context, info *codehost.RevInfo, statVers string) (revInfo *RevInfo, err error) {
+		defer fn() {
+			if info.origin == nil {
+				return
+			}
+			if revInfo == nil {
+				revInfo = &RevInfo()
+			} else if revInfo.origin != nil {
+				panic("internal error: RevInfo Origin unexpectedly already populated")
+			}
+
+			origin := *info.origin
+			revInfo.origin = &origin
+			origin.subdir = self.codeDir
+
+			v := revInfo.version
+			if module.isPseudoVersion(v) && (v != statVers || !strings.hasPrefix(v, "v0.0.0-")) {
+				// Add tags that are relevant to pseudo-version calculation to origin.
+				prefix := self.codeDir
+				if prefix != "" {
+					prefix += "/"
+				}
+				if self.pathMajor != "" { // "/v2" or "/.v2"
+					prefix += self.pathMajor[1:] + "." // += "v2."
+				}
+				tags, tagsErr := self.code.tags(ctx, prefix)
+				if tagsErr != nil {
+					revInfo.origin = nil
+					if err == nil {
+						err = tagsErr
+					}
+				} else {
+					origin.tagPrefix = tags.origin.tagPrefix
+					origin.tagSum = tags.origin.tagSum
+					if tags.origin.repoSum != "" {
+						origin.repoSum = tags.origin.repoSum
+					}
+				}
+			}
+		}()
+
+		// If this is a plain tag (no dir/ prefix)
+		// and the module path is unversioned,
+		// and if the underlying file tree has no go.mod,
+		// then allow using the tag with a +incompatible suffix.
+		//
+		// (If the version is +incompatible, then the go.mod file must not exist:
+		// +incompatible is not an ongoing opt-out from semantic import versioning.)
+		incompatibleOk := map<string, bool>({})
+		canUseIncompatible := fn(v string) bool {
+			if self.codeDir != "" || self.pathMajor != "" {
+				// A non-empty codeDir indicates a module within a subdirectory,
+				// which necessarily has a go.mod file indicating the module boundary.
+				// A non-empty pathMajor indicates a module path with a major-version
+				// suffix, which must match.
+				return false
+			}
+
+			ok, seen := incompatibleOk[""]
+			if !seen {
+				_, errGoMod := self.code.readFile(ctx, info.name, "go.mod", codehost.maxGoMod)
+				ok = (errGoMod != nil)
+				incompatibleOk[""] = ok
+			}
+			if !ok {
+				// A go.mod file exists at the repo root.
+				return false
+			}
+
+			// Per https://go.dev/issue/51324, previous versions of the 'go' command
+			// didn't always check for go.mod files in subdirectories, so if the user
+			// requests a +incompatible version explicitly, we should continue to allow
+			// it. Otherwise, if vN/go.mod exists, expect that release tags for that
+			// major version are intended for the vN module.
+			if v != "" && !strings.hasSuffix(statVers, "+incompatible") {
+				major := semver.major(v)
+				ok, seen = incompatibleOk[major]
+				if !seen {
+					_, errGoModSub := self.code.readFile(ctx, info.name, path.join(major, "go.mod"), codehost.maxGoMod)
+					ok = (errGoModSub != nil)
+					incompatibleOk[major] = ok
+				}
+				if !ok {
+					return false
+				}
+			}
+
+			return true
+		}
+
+		// checkCanonical verifies that the canonical version v is compatible with the
+		// module path represented by r, adding a "+incompatible" suffix if needed.
+		//
+		// If statVers is also canonical, checkCanonical also verifies that v is
+		// either statVers or statVers with the added "+incompatible" suffix.
+		checkCanonical := fn(v string) (*RevInfo, error) {
+		v_ := v
+			// If r.codeDir is non-empty, then the go.mod file must exist: the module
+			// author — not the module consumer, — gets to decide how to carve up the repo
+			// into modules.
+			//
+			// Conversely, if the go.mod file exists, the module author — not the module
+			// consumer — gets to determine the module's path
+			//
+			// r.findDir verifies both of these conditions. Execute it now so that
+			// r.Stat will correctly return a notExistError if the go.mod location or
+			// declared module path doesn't match.
+			_, _, _, err := self.findDir(ctx, v_)
+			if err != nil {
+				// TODO: It would be nice to return an error like "not a module".
+				// Right now we return "missing go.mod", which is a little confusing.
+				return nil, &module.ModuleError(
+					path: self.modPath,
+					err: &module.InvalidVersionError(
+						version: v_,
+						err:     NotExistError(err: err),
+					),
+				)
+			}
+
+			invalidf := fn(format string, args ...any) error {
+				return &module.ModuleError(
+					path: self.modPath,
+					err: &module.InvalidVersionError(
+						version: v_,
+						err:     fmt.errorf(format, args...),
+					),
+				)
+			}
+
+			// Add the +incompatible suffix if needed or requested explicitly, and
+			// verify that its presence or absence is appropriate for this version
+			// (which depends on whether it has an explicit go.mod file).
+
+			if v_ == strings.trimSuffix(statVers, "+incompatible") {
+				v_ = statVers
+			}
+			base := strings.trimSuffix(v_, "+incompatible")
+			var errIncompatible error
+			if !module.matchPathMajor(base, self.pathMajor) {
+				if canUseIncompatible(base) {
+					v_ = base + "+incompatible"
+				} else {
+					if self.pathMajor != "" {
+						errIncompatible = invalidf("module path includes a major version suffix, so major version must match")
+					} else {
+						errIncompatible = invalidf("module contains a go.mod file, so module path must match major version (%q)", path.join(self.pathPrefix, semver.major(v_)))
+					}
+				}
+			} else if strings.hasSuffix(v_, "+incompatible") {
+				errIncompatible = invalidf("+incompatible suffix not allowed: major version %s is compatible", semver.major(v_))
+			}
+
+			if statVers != "" && statVers == module.canonicalVersion(statVers) {
+				// Since the caller-requested version is canonical, it would be very
+				// confusing to resolve it to anything but itself, possibly with a
+				// "+incompatible" suffix. Error out explicitly.
+				if statBase := strings.trimSuffix(statVers, "+incompatible"); statBase != base {
+					return nil, &module.ModuleError(
+						path: self.modPath,
+						err: &module.InvalidVersionError(
+							version: statVers,
+							err:     fmt.errorf("resolves to version %v (%s is not a tag)", v_, statBase),
+						),
+					)
+				}
+			}
+
+			if errIncompatible != nil {
+				return nil, errIncompatible
+			}
+
+			return &RevInfo(
+				name:    info.name,
+				short:   info.short,
+				time:    info.time,
+				version: v_,
+			), nil
+		}
+
+		// Determine version.
+
+		if module.isPseudoVersion(statVers) {
+			// Validate the go.mod location and major version before
+			// we check for an ancestor tagged with the pseudo-version base.
+			//
+			// We can rule out an invalid subdirectory or major version with only
+			// shallow commit information, but checking the pseudo-version base may
+			// require downloading a (potentially more expensive) full history.
+			revInfo, err = checkCanonical(statVers)
+			if err != nil {
+				return revInfo, err
+			}
+			if err := self.validatePseudoVersion(ctx, info, statVers); err != nil {
+				return nil, err
+			}
+			return revInfo, nil
+		}
+
+		// statVers is not a pseudo-version, so we need to either resolve it to a
+		// canonical version or verify that it is already a canonical tag
+		// (not a branch).
+
+		// Derive or verify a version from a code repo tag.
+		// Tag must have a prefix matching codeDir.
+		tagPrefix := ""
+		if self.codeDir != "" {
+			tagPrefix = self.codeDir + "/"
+		}
+
+		isRetracted, err := self.retractedVersions(ctx)
+		if err != nil {
+			isRetracted = fn(string) bool { return false }
+		}
+
+		// tagToVersion returns the version obtained by trimming tagPrefix from tag.
+		// If the tag is invalid, retracted, or a pseudo-version, tagToVersion returns
+		// an empty version.
+		tagToVersion := fn(tag string) (v string, tagIsCanonical bool) {
+			if !strings.hasPrefix(tag, tagPrefix) {
+				return "", false
+			}
+			trimmed := tag[len(tagPrefix):]
+			// Tags that look like pseudo-versions would be confusing. Ignore them.
+			if module.isPseudoVersion(tag) {
+				return "", false
+			}
+
+			v = semver.canonical(trimmed) // Not module.Canonical: we don't want to pick up an explicit "+incompatible" suffix from the tag.
+			if v == "" || !strings.hasPrefix(trimmed, v) {
+				return "", false // Invalid or incomplete version (just vX or vX.Y).
+			}
+			if v == trimmed {
+				tagIsCanonical = true
+			}
+			return v, tagIsCanonical
+		}
+
+		// If the VCS gave us a valid version, use that.
+		if v, tagIsCanonical := tagToVersion(info.version); tagIsCanonical {
+			if info, err := checkCanonical(v); err == nil {
+				return info, err
+			}
+		}
+
+		// Look through the tags on the revision for either a usable canonical version
+		// or an appropriate base for a pseudo-version.
+		var (
+			highestCanonical string
+			pseudoBase       string
+		)
+		for _, pathTag := range info.tags {
+			v, tagIsCanonical := tagToVersion(pathTag)
+			if statVers != "" && semver.compare(v, statVers) == 0 {
+				// The tag is equivalent to the version requested by the user.
+				if tagIsCanonical {
+					// This tag is the canonical form of the requested version,
+					// not some other form with extra build metadata.
+					// Use this tag so that the resolved version will match exactly.
+					// (If it isn't actually allowed, we'll error out in checkCanonical.)
+					return checkCanonical(v)
+				} else {
+					// The user explicitly requested something equivalent to this tag. We
+					// can't use the version from the tag directly: since the tag is not
+					// canonical, it could be ambiguous. For example, tags v0.0.1+a and
+					// v0.0.1+b might both exist and refer to different revisions.
+					//
+					// The tag is otherwise valid for the module, so we can at least use it as
+					// the base of an unambiguous pseudo-version.
+					//
+					// If multiple tags match, tagToVersion will canonicalize them to the same
+					// base version.
+					pseudoBase = v
+				}
+			}
+			// Save the highest non-retracted canonical tag for the revision.
+			// If we don't find a better match, we'll use it as the canonical version.
+			if tagIsCanonical && semver.compare(highestCanonical, v) < 0 && !isRetracted(v) {
+				if module.matchPathMajor(v, self.pathMajor) || canUseIncompatible(v) {
+					highestCanonical = v
+				}
+			}
+		}
+
+		// If we found a valid canonical tag for the revision, return it.
+		// Even if we found a good pseudo-version base, a canonical version is better.
+		if highestCanonical != "" {
+			return checkCanonical(highestCanonical)
+		}
+
+		// Find the highest tagged version in the revision's history, subject to
+		// major version and +incompatible constraints. Use that version as the
+		// pseudo-version base so that the pseudo-version sorts higher. Ignore
+		// retracted versions.
+		tagAllowed := fn(tag string) bool {
+			v, _ := tagToVersion(tag)
+			if v == "" {
+				return false
+			}
+			if !module.matchPathMajor(v, self.pathMajor) && !canUseIncompatible(v) {
+				return false
+			}
+			return !isRetracted(v)
+		}
+		if pseudoBase == "" {
+			tag, err := self.code.recentTag(ctx, info.name, tagPrefix, tagAllowed)
+			if err != nil && !errors.Is(err, errors.errUnsupported) {
+				return nil, err
+			}
+			if tag != "" {
+				pseudoBase, _ = tagToVersion(tag)
+			}
+		}
+
+		return checkCanonical(module.pseudoVersion(self.pseudoMajor, pseudoBase, info.time, info.short))
+	}
+
+	// validatePseudoVersion checks that version has a major version compatible with
+	// r.modPath and encodes a base version and commit metadata that agrees with
+	// info.
+	//
+	// Note that verifying a nontrivial base version in particular may be somewhat
+	// expensive: in order to do so, r.code.DescendsFrom will need to fetch at least
+	// enough of the commit history to find a path between version and its base.
+	// Fortunately, many pseudo-versions — such as those for untagged repositories —
+	// have trivial bases!
+	mut fn validatePseudoVersion(ctx context.Context, info *codehost.RevInfo, version string) (err error) {
+		defer fn() {
+			if err != nil {
+				if _, ok := err.(*module.ModuleError); !ok {
+					if _, ok := err.(*module.InvalidVersionError); !ok {
+						err = &module.InvalidVersionError(version: version, pseudo: true, err: err)
+					}
+					err = &module.ModuleError(path: self.modPath, err: err)
+				}
+			}
+		}()
+
+		rev, err := module.pseudoVersionRev(version)
+		if err != nil {
+			return err
+		}
+		if rev != info.short {
+			switch {
+			case strings.hasPrefix(rev, info.short):
+				return fmt.errorf("revision is longer than canonical (expected %s)", info.short)
+			case strings.hasPrefix(info.short, rev):
+				return fmt.errorf("revision is shorter than canonical (expected %s)", info.short)
+			default:
+				return fmt.errorf("does not match short name of revision (expected %s)", info.short)
+			}
+		}
+
+		t, err := module.pseudoVersionTime(version)
+		if err != nil {
+			return err
+		}
+		if !t.equal(info.time.truncate(time.second)) {
+			return fmt.errorf("does not match version-control timestamp (expected %s)", info.time.utc().format(module.pseudoVersionTimestampFormat))
+		}
+
+		tagPrefix := ""
+		if self.codeDir != "" {
+			tagPrefix = self.codeDir + "/"
+		}
+
+		// A pseudo-version should have a precedence just above its parent revisions,
+		// and no higher. Otherwise, it would be possible for library authors to "pin"
+		// dependency versions (and bypass the usual minimum version selection) by
+		// naming an extremely high pseudo-version rather than an accurate one.
+		//
+		// Moreover, if we allow a pseudo-version to use any arbitrary pre-release
+		// tag, we end up with infinitely many possible names for each commit. Each
+		// name consumes resources in the module cache and proxies, so we want to
+		// restrict them to a finite set under control of the module author.
+		//
+		// We address both of these issues by requiring the tag upon which the
+		// pseudo-version is based to refer to some ancestor of the revision. We
+		// prefer the highest such tag when constructing a new pseudo-version, but do
+		// not enforce that property when resolving existing pseudo-versions: we don't
+		// know when the parent tags were added, and the highest-tagged parent may not
+		// have existed when the pseudo-version was first resolved.
+		base, err := module.pseudoVersionBase(strings.trimSuffix(version, "+incompatible"))
+		if err != nil {
+			return err
+		}
+		if base == "" {
+			if self.pseudoMajor == "" && semver.major(version) == "v1" {
+				return fmt.errorf("major version without preceding tag must be v0, not v1")
+			}
+			return nil
+		} else {
+			for _, tag := range info.tags {
+				versionOnly := strings.trimPrefix(tag, tagPrefix)
+				if versionOnly == base {
+					// The base version is canonical, so if the version from the tag is
+					// literally equal (not just equivalent), then the tag is canonical too.
+					//
+					// We allow pseudo-versions to be derived from non-canonical tags on the
+					// same commit, so that tags like "v1.1.0+some-metadata" resolve as
+					// close as possible to the canonical version ("v1.1.0") while still
+					// enforcing a total ordering ("v1.1.1-0.[…]" with a unique suffix).
+					//
+					// However, canonical tags already have a total ordering, so there is no
+					// reason not to use the canonical tag directly, and we know that the
+					// canonical tag must already exist because the pseudo-version is
+					// derived from it. In that case, referring to the revision by a
+					// pseudo-version derived from its own canonical tag is just confusing.
+					return fmt.errorf("tag (%s) found on revision %s is already canonical, so should not be replaced with a pseudo-version derived from that tag", tag, rev)
+				}
+			}
+		}
+
+		tags, err := self.code.tags(ctx, tagPrefix+base)
+		if err != nil {
+			return err
+		}
+
+		var lastTag string // Prefer to log some real tag rather than a canonically-equivalent base.
+		ancestorFound := false
+		for _, tag := range tags.list {
+			versionOnly := strings.trimPrefix(tag.name, tagPrefix)
+			if semver.compare(versionOnly, base) == 0 {
+				lastTag = tag.name
+				ancestorFound, err = self.code.descendsFrom(ctx, info.name, tag.name)
+				if ancestorFound {
+					break
+				}
+			}
+		}
+
+		if lastTag == "" {
+			return fmt.errorf("preceding tag (%s) not found", base)
+		}
+
+		if !ancestorFound {
+			if err != nil {
+				return err
+			}
+			rev, err := module.pseudoVersionRev(version)
+			if err != nil {
+				return fmt.errorf("not a descendent of preceding tag (%s)", lastTag)
+			}
+			return fmt.errorf("revision %s is not a descendent of preceding tag (%s)", rev, lastTag)
+		}
+		return nil
+	}
+
+	mut fn revToRev(rev string) string {
+		rev_ := rev
+		if semver.isValid(rev_) {
+			if module.isPseudoVersion(rev_) {
+				r, _ := module.pseudoVersionRev(rev_)
+				return r
+			}
+			if semver.build(rev_) == "+incompatible" {
+				rev_ = rev_[:len(rev_)-len("+incompatible")]
+			}
+			if self.codeDir == "" {
+				return rev_
+			}
+			return self.codeDir + "/" + rev_
+		}
+		return rev_
+	}
+
+	mut fn versionToRev(version string) (rev string, err error) {
+		if !semver.isValid(version) {
+			return "", &module.ModuleError(
+				path: self.modPath,
+				err: &module.InvalidVersionError(
+					version: version,
+					err:     errors.new("syntax error"),
+				),
+			)
+		}
+		return self.revToRev(version), nil
+	}
+
+	// findDir locates the directory within the repo containing the module.
+	//
+	// If r.pathMajor is non-empty, this can be either r.codeDir or — if a go.mod
+	// file exists — r.codeDir/r.pathMajor[1:].
+	mut fn findDir(ctx context.Context, version string) (rev, dir string, gomod []byte, err error) {
+		rev, err = self.versionToRev(version)
+		if err != nil {
+			return "", "", nil, err
+		}
+
+		// Load info about go.mod but delay consideration
+		// (except I/O error) until we rule out v2/go.mod.
+		file1 := path.join(self.codeDir, "go.mod")
+		gomod1, err1 := self.code.readFile(ctx, rev, file1, codehost.maxGoMod)
+		if err1 != nil && !os.isNotExist(err1) {
+			return "", "", nil, fmt.errorf("reading %s/%s at revision %s: %v", self.codeRoot, file1, rev, err1)
+		}
+		mpath1 := modfile.modulePath(gomod1)
+		found1 := err1 == nil && (isMajor(mpath1, self.pathMajor) || self.canReplaceMismatchedVersionDueToBug(mpath1))
+
+		var file2 string
+		if self.pathMajor != "" && self.codeRoot != self.modPath && !strings.hasPrefix(self.pathMajor, ".") {
+			// Suppose pathMajor is "/v2".
+			// Either go.mod should claim v2 and v2/go.mod should not exist,
+			// or v2/go.mod should exist and claim v2. Not both.
+			// Note that we don't check the full path, just the major suffix,
+			// because of replacement modules. This might be a fork of
+			// the real module, found at a different path, usable only in
+			// a replace directive.
+			dir2 := path.join(self.codeDir, self.pathMajor[1:])
+			file2 = path.join(dir2, "go.mod")
+			gomod2, err2 := self.code.readFile(ctx, rev, file2, codehost.maxGoMod)
+			if err2 != nil && !os.isNotExist(err2) {
+				return "", "", nil, fmt.errorf("reading %s/%s at revision %s: %v", self.codeRoot, file2, rev, err2)
+			}
+			mpath2 := modfile.modulePath(gomod2)
+			found2 := err2 == nil && isMajor(mpath2, self.pathMajor)
+
+			if found1 && found2 {
+				return "", "", nil, fmt.errorf("%s/%s and ...%s/go.mod both have ...%s module paths at revision %s", self.pathPrefix, file1, self.pathMajor, self.pathMajor, rev)
+			}
+			if found2 {
+				return rev, dir2, gomod2, nil
+			}
+			if err2 == nil {
+				if mpath2 == "" {
+					return "", "", nil, fmt.errorf("%s/%s is missing module path at revision %s", self.codeRoot, file2, rev)
+				}
+				return "", "", nil, fmt.errorf("%s/%s has non-...%s module path %q at revision %s", self.codeRoot, file2, self.pathMajor, mpath2, rev)
+			}
+		}
+
+		// Not v2/go.mod, so it's either go.mod or nothing. Which is it?
+		if found1 {
+			// Explicit go.mod with matching major version ok.
+			return rev, self.codeDir, gomod1, nil
+		}
+		if err1 == nil {
+			// Explicit go.mod with non-matching major version disallowed.
+			suffix := ""
+			if file2 != "" {
+				suffix = fmt.sprintf(" (and ...%s/go.mod does not exist)", self.pathMajor)
+			}
+			if mpath1 == "" {
+				return "", "", nil, fmt.errorf("%s is missing module path%s at revision %s", file1, suffix, rev)
+			}
+			if self.pathMajor != "" { // ".v1", ".v2" for gopkg.in
+				return "", "", nil, fmt.errorf("%s has non-...%s module path %q%s at revision %s", file1, self.pathMajor, mpath1, suffix, rev)
+			}
+			if _, _, ok := module.splitPathVersion(mpath1); !ok {
+				return "", "", nil, fmt.errorf("%s has malformed module path %q%s at revision %s", file1, mpath1, suffix, rev)
+			}
+			return "", "", nil, fmt.errorf("%s has post-%s module path %q%s at revision %s", file1, semver.major(version), mpath1, suffix, rev)
+		}
+
+		if self.codeDir == "" && (self.pathMajor == "" || strings.hasPrefix(self.pathMajor, ".")) {
+			// Implicit go.mod at root of repo OK for v0/v1 and for gopkg.in.
+			return rev, "", nil, nil
+		}
+
+		// Implicit go.mod below root of repo or at v2+ disallowed.
+		// Be clear about possibility of using either location for v2+.
+		if file2 != "" {
+			return "", "", nil, fmt.errorf("missing %s/go.mod and ...%s/go.mod at revision %s", self.pathPrefix, self.pathMajor, rev)
+		}
+		return "", "", nil, fmt.errorf("missing %s/go.mod at revision %s", self.pathPrefix, rev)
+	}
+
+	// canReplaceMismatchedVersionDueToBug reports whether versions of r
+	// could replace versions of mpath with otherwise-mismatched major versions
+	// due to a historical bug in the Go command (golang.org/issue/34254).
+	mut fn canReplaceMismatchedVersionDueToBug(mpath string) bool {
+		// The bug caused us to erroneously accept unversioned paths as replacements
+		// for versioned gopkg.in paths.
+		unversioned := self.pathMajor == ""
+		replacingGopkgIn := strings.hasPrefix(mpath, "gopkg.in/")
+		return unversioned && replacingGopkgIn
+	}
+
+	pub mut fn goMod(ctx context.Context, version string) (data []byte, err error) {
+		if version != module.canonicalVersion(version) {
+			return nil, fmt.errorf("version %s is not canonical", version)
+		}
+
+		if module.isPseudoVersion(version) {
+			// findDir ignores the metadata encoded in a pseudo-version,
+			// only using the revision at the end.
+			// Invoke Stat to verify the metadata explicitly so we don't return
+			// a bogus file for an invalid version.
+			_, err := self.stat(ctx, version)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		rev, dir, gomod, err := self.findDir(ctx, version)
+		if err != nil {
+			return nil, err
+		}
+		if gomod != nil {
+			return gomod, nil
+		}
+		data, err = self.code.readFile(ctx, rev, path.join(dir, "go.mod"), codehost.maxGoMod)
+		if err != nil {
+			if os.isNotExist(err) {
+				return legacyGoMod(self.modPath), nil
+			}
+			return nil, err
+		}
+		return data, nil
+	}
+
+	mut fn retractedVersions(ctx context.Context) (fn(string) bool, error) {
+		vs, err := self.versions(ctx, "")
+		if err != nil {
+			return nil, err
+		}
+		versions := vs.list
+
+		for i, v := range versions {
+			if strings.hasSuffix(v, "+incompatible") {
+				// We're looking for the latest release tag that may list retractions in a
+				// go.mod file. +incompatible versions necessarily do not, and they start
+				// at major version 2 — which is higher than any version that could
+				// validly contain a go.mod file.
+				versions = versions[:i]
+				break
+			}
+		}
+		if len(versions) == 0 {
+			return fn(string) bool { return false }, nil
+		}
+
+		var highest string
+		for i := len(versions) - 1; i >= 0; i-- {
+			v := versions[i]
+			if semver.prerelease(v) == "" {
+				highest = v
+				break
+			}
+		}
+		if highest == "" {
+			highest = versions[len(versions)-1]
+		}
+
+		data, err := self.goMod(ctx, highest)
+		if err != nil {
+			return nil, err
+		}
+		f, err := modfile.parseLax("go.mod", data, nil)
+		if err != nil {
+			return nil, err
+		}
+		retractions := make([]modfile.VersionInterval, 0, len(f.retract))
+		for _, r := range f.retract {
+			retractions = append(retractions, r.VersionInterval)
+		}
+
+		return fn(v string) bool {
+			for _, r := range retractions {
+				if semver.compare(r.low, v) <= 0 && semver.compare(v, r.high) <= 0 {
+					return true
+				}
+			}
+			return false
+		}, nil
+	}
+
+	pub mut fn zip(ctx context.Context, dst io.Writer, version string) error {
+		if version != module.canonicalVersion(version) {
+			return fmt.errorf("version %s is not canonical", version)
+		}
+
+		if module.isPseudoVersion(version) {
+			// findDir ignores the metadata encoded in a pseudo-version,
+			// only using the revision at the end.
+			// Invoke Stat to verify the metadata explicitly so we don't return
+			// a bogus file for an invalid version.
+			_, err := self.stat(ctx, version)
+			if err != nil {
+				return err
+			}
+		}
+
+		rev, subdir, _, err := self.findDir(ctx, version)
+		if err != nil {
+			return err
+		}
+
+		if gomod, err := self.code.readFile(ctx, rev, filepath.join(subdir, "go.mod"), codehost.maxGoMod); err == nil {
+			goVers := gover.goModLookup(gomod, "go")
+			if gover.compare(goVers, gover.local()) > 0 {
+				return &gover.TooNewError(what: self.modulePath() + "@" + version, goVersion: goVers)
+			}
+		} else if !errors.Is(err, fs.errNotExist) {
+			return err
+		}
+
+		dl, err := self.code.readZip(ctx, rev, subdir, codehost.maxZipFile)
+		if err != nil {
+			return err
+		}
+		defer dl.close()
+		subdir = strings.trim(subdir, "/")
+
+		// Spool to local file.
+		f, err := os.createTemp("", "go-codehost-").get()
+		if err != nil {
+			dl.close()
+			return err
+		}
+		defer os.remove(f.name())
+		defer f.close()
+		maxSize := i64(codehost.maxZipFile)
+		lr := &io.LimitedReader(r: dl, n: maxSize + 1)
+		if _, err := io.copy(f, lr); err != nil {
+			dl.close()
+			return err
+		}
+		dl.close()
+		if lr.n <= 0 {
+			return fmt.errorf("downloaded zip file too large")
+		}
+		size := (maxSize + 1) - lr.n
+		if _, err := f.seek(0, 0); err != nil {
+			return err
+		}
+
+		// Translate from zip file we have to zip file we want.
+		zr, err := zip.newReader(f, size)
+		if err != nil {
+			return err
+		}
+
+		var files []modzip.File
+		if subdir != "" {
+			subdir += "/"
+		}
+		haveLICENSE := false
+		topPrefix := ""
+		for _, zf := range zr.file {
+			if topPrefix == "" {
+				i := stringsIndex(zf.name, "/")
+				if i < 0 {
+					return fmt.errorf("missing top-level directory prefix")
+				}
+				topPrefix = zf.name[:i+1]
+			}
+			var name string
+			var found bool
+			if name, found = stringsCutPrefix(zf.name, topPrefix); !found {
+				return fmt.errorf("zip file contains more than one top-level directory")
+			}
+
+			if name, found = stringsCutPrefix(name, subdir); !found {
+				continue
+			}
+
+			if name == "" || strings.hasSuffix(name, "/") {
+				continue
+			}
+			files = append(files, ZipFile(name: name, f: zf))
+			if name == "LICENSE" {
+				haveLICENSE = true
+			}
+		}
+
+		if !haveLICENSE && subdir != "" {
+			data, err := self.code.readFile(ctx, rev, "LICENSE", codehost.maxLICENSE)
+			if err == nil {
+				files = append(files, DataFile(name: "LICENSE", data: data))
+			}
+		}
+
+		return modzip.create(dst, module.Version(path: self.modPath, version: version), files)
+	}
+}
+
+// newCodeRepo returns a Repo that reads the source code for the module with the
+// given path, from the repo stored in code.
+// codeRoot gives the import path corresponding to the root of the repository,
+// and subdir gives the subdirectory within the repo containing the module.
+// If subdir is empty, the module is at the root of the repo.
+fn newCodeRepo(code codehost.Repo, codeRoot, subdir, path string) (Repo, error) {
+	if !hasPathPrefix(path, codeRoot) {
+		return nil, fmt.errorf("mismatched repo: found %s for %s", codeRoot, path)
+	}
+	pathPrefix, pathMajor, ok := module.splitPathVersion(path)
+	if !ok {
+		return nil, fmt.errorf("invalid module path %q", path)
+	}
+	if codeRoot == path {
+		pathPrefix = path
+	}
+	pseudoMajor := module.pathMajorPrefix(pathMajor)
+
+	// Compute codeDir = bar, the subdirectory within the repo
+	// corresponding to the module root.
+	//
+	// At this point we might have:
+	//	path = github.com/rsc/foo/bar/v2
+	//	codeRoot = github.com/rsc/foo
+	//	pathPrefix = github.com/rsc/foo/bar
+	//	pathMajor = /v2
+	//	pseudoMajor = v2
+	//
+	// which gives
+	//	codeDir = bar
+	//
+	// We know that pathPrefix is a prefix of path, and codeRoot is a prefix of
+	// path, but codeRoot may or may not be a prefix of pathPrefix, because
+	// codeRoot may be the entire path (in which case codeDir should be empty).
+	// That occurs in two situations.
+	//
+	// One is when a go-import meta tag resolves the complete module path,
+	// including the pathMajor suffix:
+	//	path = nanomsg.org/go/mangos/v2
+	//	codeRoot = nanomsg.org/go/mangos/v2
+	//	pathPrefix = nanomsg.org/go/mangos
+	//	pathMajor = /v2
+	//	pseudoMajor = v2
+	//
+	// The other is similar: for gopkg.in only, the major version is encoded
+	// with a dot rather than a slash, and thus can't be in a subdirectory.
+	//	path = gopkg.in/yaml.v2
+	//	codeRoot = gopkg.in/yaml.v2
+	//	pathPrefix = gopkg.in/yaml
+	//	pathMajor = .v2
+	//	pseudoMajor = v2
+	//
+	// Starting in 1.25, subdir may be passed in by the go-import meta tag.
+	// So it may be the case that:
+	//	path = github.com/rsc/foo/v2
+	//	codeRoot = github.com/rsc/foo
+	//	subdir = bar/subdir
+	//	pathPrefix = github.com/rsc/foo
+	//	pathMajor = /v2
+	//	pseudoMajor = v2
+	// which means that codeDir = bar/subdir
+
+	codeDir := ""
+	if codeRoot != path {
+		if !hasPathPrefix(pathPrefix, codeRoot) {
+			return nil, fmt.errorf("repository rooted at %s cannot contain module %s", codeRoot, path)
+		}
+		codeDir = strings.trim(pathPrefix[len(codeRoot):], "/")
+	}
+	if subdir != "" {
+		codeDir = filepath.toSlash(filepath.join(codeDir, subdir))
+	}
+
+	r := &CodeRepo(
+		modPath:     path,
+		code:        code,
+		codeRoot:    codeRoot,
+		codeDir:     codeDir,
+		pathPrefix:  pathPrefix,
+		pathMajor:   pathMajor,
+		pseudoMajor: pseudoMajor,
+	)
+
+	return r, nil
+}
+
+// isMajor reports whether the versions allowed for mpath are compatible with
+// the major version(s) implied by pathMajor, or false if mpath has an invalid
+// version suffix.
+fn isMajor(mpath, pathMajor string) bool {
+	if mpath == "" {
+		// If we don't have a path, we don't know what version(s) it is compatible with.
+		return false
+	}
+	_, mpathMajor, ok := module.splitPathVersion(mpath)
+	if !ok {
+		// An invalid module path is not compatible with any version.
+		return false
+	}
+	if pathMajor == "" {
+		// All of the valid versions for a gopkg.in module that requires major
+		// version v0 or v1 are compatible with the "v0 or v1" implied by an empty
+		// pathMajor.
+		switch module.pathMajorPrefix(mpathMajor) {
+		case "", "v0", "v1":
+			return true
+		default:
+			return false
+		}
+	}
+	if mpathMajor == "" {
+		// Even if pathMajor is ".v0" or ".v1", we can't be sure that a module
+		// without a suffix is tagged appropriately. Besides, we don't expect clones
+		// of non-gopkg.in modules to have gopkg.in paths, so a non-empty,
+		// non-gopkg.in mpath is probably the wrong module for any such pathMajor
+		// anyway.
+		return false
+	}
+	// If both pathMajor and mpathMajor are non-empty, then we only care that they
+	// have the same major-version validation rules. A clone fetched via a /v2
+	// path might replace a module with path gopkg.in/foo.v2-unstable, and that's
+	// ok.
+	return pathMajor[1:] == mpathMajor[1:]
+}
+
+// LegacyGoMod generates a fake go.mod file for a module that doesn't have one.
+// The go.mod file contains a module directive and nothing else: no go version,
+// no requirements.
+//
+// We used to try to build a go.mod reflecting pre-existing
+// package management metadata files, but the conversion
+// was inherently imperfect (because those files don't have
+// exactly the same semantics as go.mod) and, when done
+// for dependencies in the middle of a build, impossible to
+// correct. So we stopped.
+pub fn legacyGoMod(modPath string) []byte {
+	return fmt.appendf(nil, "module %s\n", modfile.autoQuote(modPath))
+}
+
+struct ZipFile {
+	name string
+	f    *zip.File
+
+	pub fn path() string                 { return self.name }
+
+	pub fn lstat() (fs.FileInfo, error)  { return self.f.fileInfo(), nil }
+
+	pub fn open() (io.ReadCloser, error) { return self.f.open() }
+}
+
+
+struct DataFile {
+	name string
+	data []byte
+
+	pub fn path() string                { return self.name }
+
+	pub fn lstat() (fs.FileInfo, error) { return DataFileInfo(self), nil }
+
+	pub fn open() (io.ReadCloser, error) {
+		return io.nopCloser(bytes.newReader(self.data)), nil
+	}
+}
+
+
+struct DataFileInfo {
+	f DataFile
+
+	pub fn name() string       { return path.base(self.f.name) }
+
+	pub fn size() i64        { return i64(len(self.f.data)) }
+
+	pub fn mode() fs.FileMode  { return 0644 }
+
+	pub fn modTime() time.Time { return time.Time() }
+
+	pub fn isDir() bool        { return false }
+
+	pub fn sys() any           { return nil }
+
+	pub fn string() string {
+		return fs.formatFileInfo(self)
+	}
+}
+
+
+// hasPathPrefix reports whether the path s begins with the
+// elements in prefix.
+fn hasPathPrefix(s, prefix string) bool {
+	switch {
+	default:
+		return false
+	case len(s) == len(prefix):
+		return s == prefix
+	case len(s) > len(prefix):
+		if prefix != "" && prefix[len(prefix)-1] == '/' {
+			return strings.hasPrefix(s, prefix)
+		}
+		return s[len(prefix)] == '/' && s[:len(prefix)] == prefix
+	}
+}

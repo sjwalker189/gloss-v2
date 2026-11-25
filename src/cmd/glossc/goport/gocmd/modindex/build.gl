@@ -1,0 +1,760 @@
+// Copyright 2011 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// This file is a lightly modified copy go/build/build.go with unused parts
+// removed.
+
+package modindex
+
+import (
+	"bytes"
+	"cmd/glossc/goport/gocmd/fsys"
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/build"
+	"go/build/constraint"
+	"go/token"
+	"internal/gloss"
+	"internal/syslist"
+	"io"
+	"io/fs"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// A Context specifies the supporting context for a build.
+pub struct Context {
+	pub GOARCH string // target architecture
+	pub GOOS   string // target operating system
+	pub GOROOT string // Go root
+	pub GOPATH string // Go paths
+
+	// Dir is the caller's working directory, or the empty string to use
+	// the current directory of the running process. In module mode, this is used
+	// to locate the main module.
+	//
+	// If Dir is non-empty, directories passed to Import and ImportDir must
+	// be absolute.
+	pub dir string
+
+	pub cgoEnabled  bool   // whether cgo files are included
+	pub useAllFiles bool   // use files regardless of //go:build lines, file names
+	pub compiler    string // compiler to assume when computing target paths
+
+	// The build, tool, and release tags specify build constraints
+	// that should be considered satisfied when processing +build lines.
+	// Clients creating a new context may customize BuildTags, which
+	// defaults to empty, but it is usually an error to customize ToolTags or ReleaseTags.
+	// ToolTags defaults to build tags appropriate to the current Go toolchain configuration.
+	// ReleaseTags defaults to the list of Go releases the current release is compatible with.
+	// BuildTags is not set for the Default build Context.
+	// In addition to the BuildTags, ToolTags, and ReleaseTags, build constraints
+	// consider the values of GOARCH and GOOS as satisfied tags.
+	// The last element in ReleaseTags is assumed to be the current release.
+	pub buildTags   []string
+	pub toolTags    []string
+	pub releaseTags []string
+
+	// The install suffix specifies a suffix to use in the name of the installation
+	// directory. By default it is empty, but custom builds that need to keep
+	// their outputs separate can set InstallSuffix to do so. For example, when
+	// using the race detector, the go command uses InstallSuffix = "race", so
+	// that on a Linux/386 system, packages are written to a directory named
+	// "linux_386_race" instead of the usual "linux_386".
+	pub installSuffix string
+
+	// By default, Import uses the operating system's file system calls
+	// to read directories and files. To read from other sources,
+	// callers can set the following functions. They all have default
+	// behaviors that use the local file system, so clients need only set
+	// the functions whose behaviors they wish to change.
+
+	// JoinPath joins the sequence of path fragments into a single path.
+	// If JoinPath is nil, Import uses filepath.Join.
+	pub JoinPath fn(elem ...string) string
+
+	// SplitPathList splits the path list into a slice of individual paths.
+	// If SplitPathList is nil, Import uses filepath.SplitList.
+	pub splitPathList fn(list string) []string
+
+	// IsAbsPath reports whether path is an absolute path.
+	// If IsAbsPath is nil, Import uses filepath.IsAbs.
+	pub isAbsPath fn(path string) bool
+
+	// IsDir reports whether the path names a directory.
+	// If IsDir is nil, Import calls os.Stat and uses the result's IsDir method.
+	pub isDir fn(path string) bool
+
+	// HasSubdir reports whether dir is lexically a subdirectory of
+	// root, perhaps multiple levels below. It does not try to check
+	// whether dir exists.
+	// If so, HasSubdir sets rel to a slash-separated path that
+	// can be joined to root to produce a path equivalent to dir.
+	// If HasSubdir is nil, Import uses an implementation built on
+	// filepath.EvalSymlinks.
+	pub hasSubdir fn(root, dir string) (rel string, ok bool)
+
+	// ReadDir returns a slice of fs.FileInfo, sorted by Name,
+	// describing the content of the named directory.
+	// If ReadDir is nil, Import uses ioutil.ReadDir.
+	pub readDir fn(dir string) ([]fs.FileInfo, error)
+
+	// OpenFile opens a file (not a directory) for reading.
+	// If OpenFile is nil, Import uses os.Open.
+	pub openFile fn(path string) (io.ReadCloser, error)
+
+	// joinPath calls ctxt.JoinPath (if not nil) or else filepath.Join.
+	mut fn joinPath(elem ...string) string {
+		if f := self.JoinPath; f != nil {
+			return f(elem...)
+		}
+		return filepath.join(elem...)
+	}
+
+	// saveCgo saves the information from the #cgo lines in the import "C" comment.
+	// These lines set CFLAGS, CPPFLAGS, CXXFLAGS and LDFLAGS and pkg-config directives
+	// that affect the way cgo's C code is built.
+	mut fn saveCgo(filename string, di *build.Package, text string) error {
+		for line := range strings.splitSeq(text, "\n") {
+			orig := line
+
+			// Line is
+			//	#cgo [GOOS/GOARCH...] LDFLAGS: stuff
+			//
+			line = strings.trimSpace(line)
+			if len(line) < 5 || line[:4] != "#cgo" || (line[4] != ' ' && line[4] != '\t') {
+				continue
+			}
+
+			// #cgo (nocallback|noescape) <function name>
+			if fields := strings.fields(line); len(fields) == 3 && (fields[1] == "nocallback" || fields[1] == "noescape") {
+				continue
+			}
+
+			// Split at colon.
+			line, argstr, ok := stringsCut(strings.trimSpace(line[4:]), ":")
+			if !ok {
+				return fmt.errorf("%s: invalid #cgo line: %s", filename, orig)
+			}
+
+			// Parse GOOS/GOARCH stuff.
+			f := strings.fields(line)
+			if len(f) < 1 {
+				return fmt.errorf("%s: invalid #cgo line: %s", filename, orig)
+			}
+
+			cond, verb := f[:len(f)-1], f[len(f)-1]
+			if len(cond) > 0 {
+				ok := false
+				for _, c := range cond {
+					if self.matchAuto(c, nil) {
+						ok = true
+						break
+					}
+				}
+				if !ok {
+					continue
+				}
+			}
+
+			args, err := splitQuoted(argstr)
+			if err != nil {
+				return fmt.errorf("%s: invalid #cgo line: %s", filename, orig)
+			}
+			for i, arg := range args {
+				if arg, ok = expandSrcDir(arg, di.dir); !ok {
+					return fmt.errorf("%s: malformed #cgo argument: %s", filename, arg)
+				}
+				args[i] = arg
+			}
+
+			switch verb {
+			case "CFLAGS", "CPPFLAGS", "CXXFLAGS", "FFLAGS", "LDFLAGS":
+				// Change relative paths to absolute.
+				self.makePathsAbsolute(args, di.dir)
+			}
+
+			switch verb {
+			case "CFLAGS":
+				di.cgoCFLAGS = append(di.cgoCFLAGS, args...)
+			case "CPPFLAGS":
+				di.cgoCPPFLAGS = append(di.cgoCPPFLAGS, args...)
+			case "CXXFLAGS":
+				di.cgoCXXFLAGS = append(di.cgoCXXFLAGS, args...)
+			case "FFLAGS":
+				di.cgoFFLAGS = append(di.cgoFFLAGS, args...)
+			case "LDFLAGS":
+				di.cgoLDFLAGS = append(di.cgoLDFLAGS, args...)
+			case "pkg-config":
+				di.cgoPkgConfig = append(di.cgoPkgConfig, args...)
+			default:
+				return fmt.errorf("%s: invalid #cgo verb: %s", filename, orig)
+			}
+		}
+		return nil
+	}
+
+	// makePathsAbsolute looks for compiler options that take paths and
+	// makes them absolute. We do this because through the 1.8 release we
+	// ran the compiler in the package directory, so any relative -I or -L
+	// options would be relative to that directory. In 1.9 we changed to
+	// running the compiler in the build directory, to get consistent
+	// build results (issue #19964). To keep builds working, we change any
+	// relative -I or -L options to be absolute.
+	//
+	// Using filepath.IsAbs and filepath.Join here means the results will be
+	// different on different systems, but that's OK: -I and -L options are
+	// inherently system-dependent.
+	mut fn makePathsAbsolute(args []string, srcDir string) {
+		nextPath := false
+		for i, arg := range args {
+			if nextPath {
+				if !filepath.isAbs(arg) {
+					args[i] = filepath.join(srcDir, arg)
+				}
+				nextPath = false
+			} else if strings.hasPrefix(arg, "-I") || strings.hasPrefix(arg, "-L") {
+				if len(arg) == 2 {
+					nextPath = true
+				} else {
+					if !filepath.isAbs(arg[2:]) {
+						args[i] = arg[:2] + filepath.join(srcDir, arg[2:])
+					}
+				}
+			}
+		}
+	}
+
+	// matchAuto interprets text as either a +build or //go:build expression (whichever works),
+	// reporting whether the expression matches the build context.
+	//
+	// matchAuto is only used for testing of tag evaluation
+	// and in #cgo lines, which accept either syntax.
+	mut fn matchAuto(text string, allTags map<string, bool>) bool {
+		text_ := text
+		if strings.containsAny(text_, "&|()") {
+			text_ = "//go:build " + text_
+		} else {
+			text_ = "// +build " + text_
+		}
+		x, err := constraint.parse(text_)
+		if err != nil {
+			return false
+		}
+		return self.eval(x, allTags)
+	}
+
+	mut fn eval(x constraint.Expr, allTags map<string, bool>) bool {
+		return x.eval(fn(tag string) bool { return self.matchTag(tag, allTags) })
+	}
+
+	// matchTag reports whether the name is one of:
+	//
+	//	cgo (if cgo is enabled)
+	//	$GOOS
+	//	$GOARCH
+	//	boringcrypto
+	//	ctxt.Compiler
+	//	linux (if GOOS == android)
+	//	solaris (if GOOS == illumos)
+	//	tag (if tag is listed in ctxt.BuildTags or ctxt.ReleaseTags)
+	//
+	// It records all consulted tags in allTags.
+	mut fn matchTag(name string, allTags map<string, bool>) bool {
+		name_ := name
+		if allTags != nil {
+			allTags[name_] = true
+		}
+
+		// special tags
+		if self.cgoEnabled && name_ == "cgo" {
+			return true
+		}
+		if name_ == self.GOOS || name_ == self.GOARCH || name_ == self.compiler {
+			return true
+		}
+		if self.GOOS == "android" && name_ == "linux" {
+			return true
+		}
+		if self.GOOS == "illumos" && name_ == "solaris" {
+			return true
+		}
+		if self.GOOS == "ios" && name_ == "darwin" {
+			return true
+		}
+		if name_ == "unix" && syslist.unixOS[self.GOOS] {
+			return true
+		}
+		if name_ == "boringcrypto" {
+			name_ = "goexperiment.boringcrypto" // boringcrypto is an old name for goexperiment.boringcrypto
+		}
+
+		// other tags
+		return slices.contains(self.buildTags, name_) || slices.contains(self.toolTags, name_) ||
+			slices.contains(self.releaseTags, name_)
+	}
+
+	// goodOSArchFile returns false if the name contains a $GOOS or $GOARCH
+	// suffix which does not match the current system.
+	// The recognized name formats are:
+	//
+	//	name_$(GOOS).*
+	//	name_$(GOARCH).*
+	//	name_$(GOOS)_$(GOARCH).*
+	//	name_$(GOOS)_test.*
+	//	name_$(GOARCH)_test.*
+	//	name_$(GOOS)_$(GOARCH)_test.*
+	//
+	// Exceptions:
+	// if GOOS=android, then files with GOOS=linux are also matched.
+	// if GOOS=illumos, then files with GOOS=solaris are also matched.
+	// if GOOS=ios, then files with GOOS=darwin are also matched.
+	mut fn goodOSArchFile(name string, allTags map<string, bool>) bool {
+		name_ := name
+		name_, _, _ = stringsCut(name_, ".")
+
+		// Before Go 1.4, a file called "linux.go" would be equivalent to having a
+		// build tag "linux" in that file. For Go 1.4 and beyond, we require this
+		// auto-tagging to apply only to files with a non-empty prefix, so
+		// "foo_linux.go" is tagged but "linux.go" is not. This allows new operating
+		// systems, such as android, to arrive without breaking existing code with
+		// innocuous source code in "android.go". The easiest fix: cut everything
+		// in the name before the initial _.
+		i := stringsIndex(name_, "_")
+		if i < 0 {
+			return true
+		}
+		name_ = name_[i:] // ignore everything before first _
+
+		l := strings.split(name_, "_")
+		if n := len(l); n > 0 && l[n-1] == "test" {
+			l = l[:n-1]
+		}
+		n := len(l)
+		if n >= 2 && syslist.knownOS[l[n-2]] && syslist.knownArch[l[n-1]] {
+			if allTags != nil {
+				// In case we short-circuit on l[n-1].
+				allTags[l[n-2]] = true
+			}
+			return self.matchTag(l[n-1], allTags) && self.matchTag(l[n-2], allTags)
+		}
+		if n >= 1 && (syslist.knownOS[l[n-1]] || syslist.knownArch[l[n-1]]) {
+			return self.matchTag(l[n-1], allTags)
+		}
+		return true
+	}
+}
+
+// isDir reports whether path is a directory.
+fn isDir(path string) bool {
+	fi, err := fsys.stat(path)
+	return err == nil && fi.isDir()
+}
+
+var defaultToolTags, defaultReleaseTags []string
+
+// NoGoError is the error used by Import to describe a directory
+// containing no buildable Go source files. (It may still contain
+// test files, files hidden by build tags, and so on.)
+pub struct NoGoError {
+	pub dir string
+
+	pub mut fn error() string {
+		return "no buildable Go source files in " + self.dir
+	}
+}
+
+// MultiplePackageError describes a directory containing
+// multiple buildable Go source files for multiple packages.
+pub struct MultiplePackageError {
+	pub dir      string   // directory containing files
+	pub packages []string // package names found
+	pub files    []string // corresponding files: Files[i] declares package Packages[i]
+
+	pub mut fn error() string {
+		// Error string limited to two entries for compatibility.
+		return fmt.sprintf("found packages %s (%s) and %s (%s) in %s", self.packages[0], self.files[0], self.packages[1], self.files[1], self.dir)
+	}
+}
+
+fn nameExt(name string) string {
+	i := stringsLastIndex(name, ".")
+	if i < 0 {
+		return ""
+	}
+	return name[i:]
+}
+
+fn fileListForExt(p *build.Package, ext string) *[]string {
+	switch ext {
+	case ".c":
+		return &p.cFiles
+	case ".cc", ".cpp", ".cxx":
+		return &p.cxxFiles
+	case ".m":
+		return &p.mFiles
+	case ".h", ".hh", ".hpp", ".hxx":
+		return &p.hFiles
+	case ".f", ".F", ".for", ".f90":
+		return &p.fFiles
+	case ".s", ".S", ".sx":
+		return &p.sFiles
+	case ".swig":
+		return &p.swigFiles
+	case ".swigcxx":
+		return &p.swigCXXFiles
+	case ".syso":
+		return &p.sysoFiles
+	}
+	return nil
+}
+
+var (
+	bSlashSlash = []byte("//")
+	bSlashStar  = []byte("/*")
+	bStarSlash  = []byte("*/")
+	bPlusBuild  = []byte("+build")
+)
+
+var dummyPkg build.Package
+
+// fileInfo records information learned about a file included in a build.
+struct FileInfo {
+	name   string // full name including dir
+	header []byte
+
+	glossImplicit bool // Gloss: the file has no package clause
+	fset          *token.FileSet
+	parsed        *ast.File
+	parseErr      error
+	imports       []FileImport
+	embeds        []FileEmbed
+	directives    []build.Directive
+
+	// Additional fields added to go/build's fileinfo for the purposes of the modindex package.
+	binaryOnly           bool
+	goBuildConstraint    string
+	plusBuildConstraints []string
+}
+
+struct FileImport {
+	path string
+	pos  token.Pos
+	doc  *ast.CommentGroup
+}
+
+struct FileEmbed {
+	pattern string
+	pos     token.Position
+}
+
+var errNonSource = errors.new("non source file")
+
+// getFileInfo extracts the information needed from each go file for the module
+// index.
+//
+// If Name denotes a Go program, matchFile reads until the end of the
+// Imports and returns that section of the file in the FileInfo's Header field,
+// even though it only considers text until the first non-comment
+// for +build lines.
+//
+// getFileInfo will return errNonSource if the file is not a source or object
+// file and shouldn't even be added to IgnoredFiles.
+fn getFileInfo(dir, name string, fset *token.FileSet) (*FileInfo, error) {
+	if strings.hasPrefix(name, "_") ||
+		strings.hasPrefix(name, ".") {
+		return nil, nil
+	}
+
+	i := stringsLastIndex(name, ".")
+	if i < 0 {
+		i = len(name)
+	}
+	ext := name[i:]
+
+	if !gloss.isSourceExt(ext) && fileListForExt(&dummyPkg, ext) == nil {
+		// skip
+		return nil, errNonSource
+	}
+
+	info := &FileInfo(name: filepath.join(dir, name), fset: fset)
+	if ext == ".syso" {
+		// binary, no reading
+		return info, nil
+	}
+
+	f, err := fsys.open(info.name)
+	if err != nil {
+		return nil, err
+	}
+
+	// TODO(matloob) should we decide whether to ignore binary only here or earlier
+	// when we create the index file?
+	var ignoreBinaryOnly bool
+	if gloss.isSourceFile(name) {
+		err = readGoInfo(f, info)
+		if gloss.isTestFile(name) {
+			ignoreBinaryOnly = true // ignore //go:binary-only-package comments in _test.go files
+		}
+	} else {
+		info.header, err = readComments(f)
+	}
+	f.close()
+	if err != nil {
+		return nil, fmt.errorf("read %s: %v", info.name, err)
+	}
+
+	// Look for +build comments to accept or reject the file.
+	info.goBuildConstraint, info.plusBuildConstraints, info.binaryOnly, err = getConstraints(info.header)
+	if err != nil {
+		return nil, fmt.errorf("%s: %v", name, err)
+	}
+
+	if ignoreBinaryOnly && info.binaryOnly {
+		info.binaryOnly = false // override info.binaryOnly
+	}
+
+	return info, nil
+}
+
+fn cleanDecls(m map<string, []token.Position>) ([]string, map<string, []token.Position>) {
+	all := make([]string, 0, len(m))
+	for path := range m {
+		all = append(all, path)
+	}
+	sort.strings(all)
+	return all, m
+}
+
+var (
+	goBuildComment = []byte("//go:build")
+
+	errMultipleGoBuild = errors.new("multiple //go:build comments")
+)
+
+fn isGoBuildComment(line []byte) bool {
+	line_ := line
+	if !bytes.hasPrefix(line_, goBuildComment) {
+		return false
+	}
+	line_ = bytes.trimSpace(line_)
+	rest := line_[len(goBuildComment):]
+	return len(rest) == 0 || len(bytes.trimSpace(rest)) < len(rest)
+}
+
+// Special comment denoting a binary-only package.
+// See https://golang.org/design/2775-binary-only-packages
+// for more about the design of binary-only packages.
+var binaryOnlyComment = []byte("//go:binary-only-package")
+
+fn getConstraints(content []byte) (goBuild string, plusBuild []string, binaryOnly bool, err error) {
+	// Identify leading run of // comments and blank lines,
+	// which must be followed by a blank line.
+	// Also identify any //go:build comments.
+	content, goBuildBytes, sawBinaryOnly, err := parseFileHeader(content)
+	if err != nil {
+		return "", nil, false, err
+	}
+
+	// If //go:build line is present, it controls, so no need to look for +build .
+	// Otherwise, get plusBuild constraints.
+	if goBuildBytes == nil {
+		p := content
+		for len(p) > 0 {
+			line := p
+			if i := bytes.indexByte(line, '\n'); i >= 0 {
+				line, p = line[:i], p[i+1:]
+			} else {
+				p = p[len(p):]
+			}
+			line = bytes.trimSpace(line)
+			if !bytes.hasPrefix(line, bSlashSlash) || !bytes.contains(line, bPlusBuild) {
+				continue
+			}
+			text := string(line)
+			if !constraint.isPlusBuild(text) {
+				continue
+			}
+			plusBuild = append(plusBuild, text)
+		}
+	}
+
+	return string(goBuildBytes), plusBuild, sawBinaryOnly, nil
+}
+
+fn parseFileHeader(content []byte) (trimmed, goBuild []byte, sawBinaryOnly bool, err error) {
+	end := 0
+	p := content
+	ended := false       // found non-blank, non-// line, so stopped accepting // +build lines
+	inSlashStar := false // in /* */ comment
+
+Lines:
+	for len(p) > 0 {
+		line := p
+		if i := bytes.indexByte(line, '\n'); i >= 0 {
+			line, p = line[:i], p[i+1:]
+		} else {
+			p = p[len(p):]
+		}
+		line = bytes.trimSpace(line)
+		if len(line) == 0 && !ended { // Blank line
+			// Remember position of most recent blank line.
+			// When we find the first non-blank, non-// line,
+			// this "end" position marks the latest file position
+			// where a // +build line can appear.
+			// (It must appear _before_ a blank line before the non-blank, non-// line.
+			// Yes, that's confusing, which is part of why we moved to //go:build lines.)
+			// Note that ended==false here means that inSlashStar==false,
+			// since seeing a /* would have set ended==true.
+			end = len(content) - len(p)
+			continue Lines
+		}
+		if !bytes.hasPrefix(line, bSlashSlash) { // Not comment line
+			ended = true
+		}
+
+		if !inSlashStar && isGoBuildComment(line) {
+			if goBuild != nil {
+				return nil, nil, false, errMultipleGoBuild
+			}
+			goBuild = line
+		}
+		if !inSlashStar && bytes.equal(line, binaryOnlyComment) {
+			sawBinaryOnly = true
+		}
+
+	Comments:
+		for len(line) > 0 {
+			if inSlashStar {
+				if i := bytes.index(line, bStarSlash); i >= 0 {
+					inSlashStar = false
+					line = bytes.trimSpace(line[i+len(bStarSlash):])
+					continue Comments
+				}
+				continue Lines
+			}
+			if bytes.hasPrefix(line, bSlashSlash) {
+				continue Lines
+			}
+			if bytes.hasPrefix(line, bSlashStar) {
+				inSlashStar = true
+				line = bytes.trimSpace(line[len(bSlashStar):])
+				continue Comments
+			}
+			// Found non-comment text.
+			break Lines
+		}
+	}
+
+	return content[:end], goBuild, sawBinaryOnly, nil
+}
+
+// expandSrcDir expands any occurrence of ${SRCDIR}, making sure
+// the result is safe for the shell.
+fn expandSrcDir(str string, srcdir string) (string, bool) {
+	srcdir_ := srcdir
+	// "\" delimited paths cause safeCgoName to fail
+	// so convert native paths with a different delimiter
+	// to "/" before starting (eg: on windows).
+	srcdir_ = filepath.toSlash(srcdir_)
+
+	chunks := strings.split(str, "${SRCDIR}")
+	if len(chunks) < 2 {
+		return str, safeCgoName(str)
+	}
+	ok := true
+	for _, chunk := range chunks {
+		ok = ok && (chunk == "" || safeCgoName(chunk))
+	}
+	ok = ok && (srcdir_ == "" || safeCgoName(srcdir_))
+	res := strings.join(chunks, srcdir_)
+	return res, ok && res != ""
+}
+
+// NOTE: $ is not safe for the shell, but it is allowed here because of linker options like -Wl,$ORIGIN.
+// We never pass these arguments to a shell (just to programs we construct argv for), so this should be okay.
+// See golang.org/issue/6038.
+// The @ is for OS X. See golang.org/issue/13720.
+// The % is for Jenkins. See golang.org/issue/16959.
+// The ! is because module paths may use them. See golang.org/issue/26716.
+// The ~ and ^ are for sr.ht. See golang.org/issue/32260.
+const safeString = "+-.,/0123456789=ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz:$@%! ~^"
+
+fn safeCgoName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c < utf8.runeSelf && stringsIndexByte(safeString, c) < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// splitQuoted splits the string s around each instance of one or more consecutive
+// white space characters while taking into account quotes and escaping, and
+// returns an array of substrings of s or an empty list if s contains only white space.
+// Single quotes and double quotes are recognized to prevent splitting within the
+// quoted region, and are removed from the resulting substrings. If a quote in s
+// isn't closed err will be set and r will have the unclosed argument as the
+// last element. The backslash is used for escaping.
+//
+// For example, the following string:
+//
+//	a b:"c d" 'e''f'  "g\""
+//
+// Would be parsed as:
+//
+//	[]string{"a", "b:c d", "ef", `g"`}
+fn splitQuoted(s string) (r []string, err error) {
+	var args []string
+	arg := make([]rune, len(s))
+	escaped := false
+	quoted := false
+	quote := '\x00'
+	i := 0
+	for _, rune := range s {
+		switch {
+		case escaped:
+			escaped = false
+		case rune == '\\':
+			escaped = true
+			continue
+		case quote != '\x00':
+			if rune == quote {
+				quote = '\x00'
+				continue
+			}
+		case rune == '"' || rune == '\'':
+			quoted = true
+			quote = rune
+			continue
+		case unicode.isSpace(rune):
+			if quoted || i > 0 {
+				quoted = false
+				args = append(args, string(arg[:i]))
+				i = 0
+			}
+			continue
+		}
+		arg[i] = rune
+		i++
+	}
+	if quoted || i > 0 {
+		args = append(args, string(arg[:i]))
+	}
+	if quote != 0 {
+		err = errors.new("unclosed quote")
+	} else if escaped {
+		err = errors.new("unfinished escaping")
+	}
+	return args, err
+}
+

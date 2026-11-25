@@ -1,0 +1,425 @@
+// Copyright 2011 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package test
+
+import (
+	"cmd/glossc/goport/gocmd/base"
+	"cmd/glossc/goport/gocmd/cfg"
+	"cmd/glossc/goport/gocmd/cmdflag"
+	"cmd/glossc/goport/gocmd/work"
+	"errors"
+	"flag"
+	"fmt"
+	"internal/godebug"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+//go:generate go run ./genflags.go
+
+// The flag handling part of go test is large and distracting.
+// We can't use (*flag.FlagSet).Parse because some of the flags from
+// our command line are for us, and some are for the test binary, and
+// some are for both.
+
+var gotestjsonbuildtext = godebug.new("gotestjsonbuildtext")
+
+fn init() {
+	work.addBuildFlags(cmdTest, work.omitVFlag|work.omitJSONFlag)
+
+	cf := cmdTest.flag
+	cf.boolVar(&testC, "c", false, "")
+	cf.stringVar(&testO, "o", "", "")
+	work.addCoverFlags(cmdTest, &testCoverProfile)
+	cf.Var((*base.StringsFlag)(&work.execCmd), "exec", "")
+	cf.boolVar(&testJSON, "json", false, "")
+	cf.Var(&testVet, "vet", "")
+
+	// Register flags to be forwarded to the test binary. We retain variables for
+	// some of them so that cmd/go knows what to do with the test output, or knows
+	// to build the test in a way that supports the use of the flag.
+
+	cf.boolVar(&testArtifacts, "artifacts", false, "")
+	cf.stringVar(&testBench, "bench", "", "")
+	cf.bool("benchmem", false, "")
+	cf.string("benchtime", "", "")
+	cf.stringVar(&testBlockProfile, "blockprofile", "", "")
+	cf.string("blockprofilerate", "", "")
+	cf.int("count", 0, "")
+	cf.string("cpu", "", "")
+	cf.stringVar(&testCPUProfile, "cpuprofile", "", "")
+	cf.boolVar(&testFailFast, "failfast", false, "")
+	cf.stringVar(&testFuzz, "fuzz", "", "")
+	cf.bool("fullpath", false, "")
+	cf.stringVar(&testList, "list", "", "")
+	cf.stringVar(&testMemProfile, "memprofile", "", "")
+	cf.string("memprofilerate", "", "")
+	cf.stringVar(&testMutexProfile, "mutexprofile", "", "")
+	cf.string("mutexprofilefraction", "", "")
+	cf.Var(&testOutputDir, "outputdir", "")
+	cf.int("parallel", 0, "")
+	cf.string("run", "", "")
+	cf.bool("short", false, "")
+	cf.string("skip", "", "")
+	cf.durationVar(&testTimeout, "timeout", 10*time.minute, "") // known to cmd/dist
+	cf.string("fuzztime", "", "")
+	cf.string("fuzzminimizetime", "", "")
+	cf.stringVar(&testTrace, "trace", "", "")
+	cf.Var(&testV, "v", "")
+	cf.Var(&testShuffle, "shuffle", "")
+
+	for name, ok := range passFlagToTest {
+		if ok {
+			cf.Var(cf.lookup(name).value, "test."+name, "")
+		}
+	}
+}
+
+// outputdirFlag implements the -outputdir flag.
+// It interprets an empty value as the working directory of the 'go' command.
+struct OutputdirFlag {
+	abs string
+
+	pub mut fn string() string {
+		return self.abs
+	}
+
+	pub mut fn set(value string) (err error) {
+		if value == "" {
+			self.abs = ""
+		} else {
+			self.abs, err = filepath.abs(value)
+		}
+		return err
+	}
+
+	mut fn getAbs() string {
+		if self.abs == "" {
+			return base.cwd()
+		}
+		return self.abs
+	}
+}
+
+// vetFlag implements the special parsing logic for the -vet flag:
+// a comma-separated list, with distinguished values "all" and
+// "off", plus a boolean tracking whether it was set explicitly.
+//
+// "all" is encoded as vetFlag{true, false, nil}, since it will
+// pass no flags to the vet binary, and by default, it runs all
+// analyzers.
+struct VetFlag {
+	explicit bool
+	off      bool
+	flags    []string // passed to vet when invoked automatically during 'go test'
+
+	pub mut fn string() string {
+		switch {
+		case !self.off && !self.explicit && len(self.flags) == 0:
+			return "all"
+		case self.off:
+			return "off"
+		}
+
+		var buf strings.Builder
+		for i, f := range self.flags {
+			if i > 0 {
+				buf.writeByte(',')
+			}
+			buf.writeString(f)
+		}
+		return buf.string()
+	}
+
+	pub mut fn set(value string) error {
+		switch {
+		case value == "":
+			*self = VetFlag(flags: defaultVetFlags)
+			return nil
+		case strings.contains(value, "="):
+			return fmt.errorf("-vet argument cannot contain equal signs")
+		case strings.contains(value, " "):
+			return fmt.errorf("-vet argument is comma-separated list, cannot contain spaces")
+		}
+
+		*self = VetFlag(explicit: true)
+		var single string
+		for arg := range strings.splitSeq(value, ",") {
+			switch arg {
+			case "":
+				return fmt.errorf("-vet argument contains empty list element")
+			case "all":
+				single = arg
+				*self = VetFlag(explicit: true)
+				continue
+			case "off":
+				single = arg
+				*self = VetFlag(
+					explicit: true,
+					off:      true,
+				)
+				continue
+			default:
+				if _, ok := passAnalyzersToVet[arg]; !ok {
+					return fmt.errorf("-vet argument must be a supported analyzer or a distinguished value; found %s", arg)
+				}
+				self.flags = append(self.flags, "-"+arg)
+			}
+		}
+		if len(self.flags) > 1 && single != "" {
+			return fmt.errorf("-vet does not accept %q in a list with other analyzers", single)
+		}
+		return nil
+	}
+}
+
+struct ShuffleFlag {
+	on   bool
+	seed *i64
+
+	pub mut fn string() string {
+		if !self.on {
+			return "off"
+		}
+		if self.seed == nil {
+			return "on"
+		}
+		return fmt.sprintf("%d", *self.seed)
+	}
+
+	pub mut fn set(value string) error {
+		if value == "off" {
+			*self = ShuffleFlag(on: false)
+			return nil
+		}
+
+		if value == "on" {
+			*self = ShuffleFlag(on: true)
+			return nil
+		}
+
+		seed, err := strconvParseInt(value, 10, 64)
+		if err != nil {
+			return fmt.errorf(`-shuffle argument must be "on", "off", or an int64: %v`, err)
+		}
+
+		*self = ShuffleFlag(on: true, seed: &seed)
+		return nil
+	}
+}
+
+// testFlags processes the command line, grabbing -x and -c, rewriting known flags
+// to have "test" before them, and reading the command line for the test binary.
+// Unfortunately for us, we need to do our own flag processing because go test
+// grabs some flags but otherwise its command line is just a holding place for
+// pkg.test's arguments.
+// We allow known flags both before and after the package name list,
+// to allow both
+//
+//	go test fmt -custom-flag-for-fmt-test
+//	go test -x math
+fn testFlags(args []string) (packageNames, passToTest []string) {
+	args_ := args
+	base.setFromGOFLAGS(&cmdTest.flag)
+	addFromGOFLAGS := map<string, bool>({})
+	cmdTest.flag.visit(fn(f *flag.Flag) {
+		if short := strings.trimPrefix(f.name, "test."); passFlagToTest[short] {
+			addFromGOFLAGS[f.name] = true
+		}
+	})
+
+	// firstUnknownFlag helps us report an error when flags not known to 'go
+	// test' are used along with -i or -c.
+	firstUnknownFlag := ""
+
+	explicitArgs := make([]string, 0, len(args_))
+	inPkgList := false
+	afterFlagWithoutValue := false
+	for len(args_) > 0 {
+		f, remainingArgs, err := cmdflag.parseOne(&cmdTest.flag, args_)
+
+		wasAfterFlagWithoutValue := afterFlagWithoutValue
+		afterFlagWithoutValue = false // provisionally
+
+		if errors.Is(err, flag.errHelp) {
+			exitWithUsage()
+		}
+
+		if errors.Is(err, cmdflag.errFlagTerminator) {
+			// 'go list' allows package arguments to be named either before or after
+			// the terminator, but 'go test' has historically allowed them only
+			// before. Preserve that behavior and treat all remaining arguments —
+			// including the terminator itself! — as arguments to the test.
+			explicitArgs = append(explicitArgs, args_...)
+			break
+		}
+
+		if nf, ok := errorsAsType<cmdflag.NonFlagError>(err); ok {
+			if !inPkgList && packageNames != nil {
+				// We already saw the package list previously, and this argument is not
+				// a flag, so it — and everything after it — must be either a value for
+				// a preceding flag or a literal argument to the test binary.
+				if wasAfterFlagWithoutValue {
+					// This argument could syntactically be a flag value, so
+					// optimistically assume that it is and keep looking for go command
+					// flags after it.
+					//
+					// (If we're wrong, we'll at least be consistent with historical
+					// behavior; see https://golang.org/issue/40763.)
+					explicitArgs = append(explicitArgs, nf.rawArg)
+					args_ = remainingArgs
+					continue
+				} else {
+					// This argument syntactically cannot be a flag value, so it must be a
+					// positional argument, and so must everything after it.
+					explicitArgs = append(explicitArgs, args_...)
+					break
+				}
+			}
+
+			inPkgList = true
+			packageNames = append(packageNames, nf.rawArg)
+			args_ = remainingArgs // Consume the package name.
+			continue
+		}
+
+		if inPkgList {
+			// This argument is syntactically a flag, so if we were in the package
+			// list we're not anymore.
+			inPkgList = false
+		}
+
+		if nd, ok := errorsAsType<cmdflag.FlagNotDefinedError>(err); ok {
+			// This is a flag we do not know. We must assume that any args we see
+			// after this might be flag arguments, not package names, so make
+			// packageNames non-nil to indicate that the package list is complete.
+			//
+			// (Actually, we only strictly need to assume that if the flag is not of
+			// the form -x=value, but making this more precise would be a breaking
+			// change in the command line API.)
+			if packageNames == nil {
+				packageNames = []string([])
+			}
+
+			if nd.rawArg == "-args" || nd.rawArg == "--args" {
+				// -args or --args signals that everything that follows
+				// should be passed to the test.
+				explicitArgs = append(explicitArgs, remainingArgs...)
+				break
+			}
+
+			if firstUnknownFlag == "" {
+				firstUnknownFlag = nd.rawArg
+			}
+
+			explicitArgs = append(explicitArgs, nd.rawArg)
+			args_ = remainingArgs
+			if !nd.hasValue {
+				afterFlagWithoutValue = true
+			}
+			continue
+		}
+
+		if err != nil {
+			fmt.fprintln(os.stderr, err)
+			exitWithUsage()
+		}
+
+		if short := strings.trimPrefix(f.name, "test."); passFlagToTest[short] {
+			explicitArgs = append(explicitArgs, fmt.sprintf("-test.%s=%v", short, f.value))
+
+			// This flag has been overridden explicitly, so don't forward its implicit
+			// value from GOFLAGS.
+			delete(addFromGOFLAGS, short)
+			delete(addFromGOFLAGS, "test."+short)
+		}
+
+		args_ = remainingArgs
+	}
+	if firstUnknownFlag != "" && testC {
+		fmt.fprintf(os.stderr, "go: unknown flag %s cannot be used with -c\n", firstUnknownFlag)
+		exitWithUsage()
+	}
+
+	var injectedFlags []string
+	if testJSON {
+		// If converting to JSON, we need the full output in order to pipe it to test2json.
+		// The -test.v=test2json flag is like -test.v=true but causes the test to add
+		// extra ^V characters before testing output lines and other framing,
+		// which helps test2json do a better job creating the JSON events.
+		injectedFlags = append(injectedFlags, "-test.v=test2json")
+		delete(addFromGOFLAGS, "v")
+		delete(addFromGOFLAGS, "test.v")
+
+		if gotestjsonbuildtext.value() == "1" {
+			gotestjsonbuildtext.incNonDefault()
+		} else {
+			cfg.buildJSON = true
+		}
+	}
+
+	// Inject flags from GOFLAGS before the explicit command-line arguments.
+	// (They must appear before the flag terminator or first non-flag argument.)
+	// Also determine whether flags with awkward defaults have already been set.
+	var timeoutSet, outputDirSet bool
+	cmdTest.flag.visit(fn(f *flag.Flag) {
+		short := strings.trimPrefix(f.name, "test.")
+		if addFromGOFLAGS[f.name] {
+			injectedFlags = append(injectedFlags, fmt.sprintf("-test.%s=%v", short, f.value))
+		}
+		switch short {
+		case "timeout":
+			timeoutSet = true
+		case "outputdir":
+			outputDirSet = true
+		}
+	})
+
+	// 'go test' has a default timeout, but the test binary itself does not.
+	// If the timeout wasn't set (and forwarded) explicitly, add the default
+	// timeout to the command line.
+	if testTimeout > 0 && !timeoutSet {
+		injectedFlags = append(injectedFlags, fmt.sprintf("-test.timeout=%v", testTimeout))
+	}
+
+	// Similarly, the test binary defaults -test.outputdir to its own working
+	// directory, but 'go test' defaults it to the working directory of the 'go'
+	// command. Set it explicitly if it is needed due to some other flag that
+	// requests output.
+	needOutputDir := testProfile() != "" || testArtifacts
+	if needOutputDir && !outputDirSet {
+		injectedFlags = append(injectedFlags, "-test.outputdir="+testOutputDir.getAbs())
+	}
+
+	// If the user is explicitly passing -help or -h, show output
+	// of the test binary so that the help output is displayed
+	// even though the test will exit with success.
+	// This loop is imperfect: it will do the wrong thing for a case
+	// like -args -test.outputdir -help. Such cases are probably rare,
+	// and getting this wrong doesn't do too much harm.
+helpLoop:
+	for _, arg := range explicitArgs {
+		switch arg {
+		case "--":
+			break helpLoop
+		case "-h", "-help", "--help":
+			testHelp = true
+			break helpLoop
+		}
+	}
+
+	// Forward any unparsed arguments (following --args) to the test binary.
+	return packageNames, append(injectedFlags, explicitArgs...)
+}
+
+fn exitWithUsage() {
+	fmt.fprintf(os.stderr, "usage: %s\n", cmdTest.usageLine)
+	fmt.fprintf(os.stderr, "Run 'go help %s' and 'go help %s' for details.\n", cmdTest.longName(), helpTestflag.longName())
+
+	base.setExitStatus(2)
+	base.exit()
+}

@@ -1,0 +1,246 @@
+// Copyright 2017 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package web defines minimal helper routines for accessing HTTP/HTTPS
+// resources without requiring external dependencies on the net package.
+//
+// If the cmd_go_bootstrap build tag is present, web avoids the use of the net
+// package and returns errors for all network operations.
+package web
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/url"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// SecurityMode specifies whether a function should make network
+// calls using insecure transports (eg, plain text HTTP).
+// The zero value is "secure".
+pub type SecurityMode int
+
+pub const (
+	secureOnly SecurityMode = 0 // Reject plain HTTP; validate HTTPS.
+	defaultSecurity SecurityMode = 1                     // Allow plain HTTP if explicit; validate HTTPS.
+	insecure SecurityMode = 2                            // Allow plain HTTP if not explicitly HTTPS; skip HTTPS validation.
+)
+
+// An HTTPError describes an HTTP error response (non-200 result).
+pub struct HTTPError {
+	pub URL        string // redacted
+	pub status     string
+	pub statusCode int
+	pub err        error  // underlying error, if known
+	pub detail     string // limited to maxErrorDetailLines and maxErrorDetailBytes
+
+	pub mut fn error() string {
+		if self.detail != "" {
+			detailSep := " "
+			if strings.containsRune(self.detail, '\n') {
+				detailSep = "\n\t"
+			}
+			return fmt.sprintf("reading %s: %v\n\tserver response:%s%s", self.URL, self.status, detailSep, self.detail)
+		}
+
+		if eErr := self.err; eErr != nil {
+			if pErr, ok := self.err.(*fs.PathError); ok {
+				if u, err := url.parse(self.URL); err == nil {
+					if fp, err := urlToFilePath(u); err == nil && pErr.path == fp {
+						// Remove the redundant copy of the path.
+						eErr = pErr.err
+					}
+				}
+			}
+			return fmt.sprintf("reading %s: %v", self.URL, eErr)
+		}
+
+		return fmt.sprintf("reading %s: %v", self.URL, self.status)
+	}
+
+	pub mut fn Is(target error) bool {
+		return target == fs.errNotExist && (self.statusCode == 404 || self.statusCode == 410)
+	}
+
+	pub mut fn unwrap() error {
+		return self.err
+	}
+}
+
+const (
+	maxErrorDetailLines = 8
+	maxErrorDetailBytes = maxErrorDetailLines * 81
+)
+
+// GetBytes returns the body of the requested resource, or an error if the
+// response status was not http.StatusOK.
+//
+// GetBytes is a convenience wrapper around Get and Response.Err.
+pub fn getBytes(u *url.URL) ([]byte, error) {
+	resp, err := get(defaultSecurity, u)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.body.close()
+	if err := resp.err(); err != nil {
+		return nil, err
+	}
+	b, err := io.readAll(resp.body)
+	if err != nil {
+		return nil, fmt.errorf("reading %s: %v", u.redacted(), err)
+	}
+	return b, nil
+}
+
+pub struct Response {
+	pub URL        string // redacted
+	pub status     string
+	pub statusCode int
+	pub header     map<string, []string>
+	pub body       io.ReadCloser // Either the original body or &errorDetail.
+
+	fileErr     error
+	errorDetail ErrorDetailBuffer
+
+	// Err returns an *HTTPError corresponding to the response r.
+	// If the response r has StatusCode 200 or 0 (unset), Err returns nil.
+	// Otherwise, Err may read from r.Body in order to extract relevant error detail.
+	pub mut fn err() error {
+		if self.statusCode == 200 || self.statusCode == 0 {
+			return nil
+		}
+
+		return &HTTPError(
+			URL:        self.URL,
+			status:     self.status,
+			statusCode: self.statusCode,
+			err:        self.fileErr,
+			detail:     self.formatErrorDetail(),
+		)
+	}
+
+	// formatErrorDetail converts r.errorDetail (a prefix of the output of r.Body)
+	// into a short, tab-indented summary.
+	mut fn formatErrorDetail() string {
+		if self.body != &self.errorDetail {
+			return "" // Error detail collection not enabled.
+		}
+
+		// Ensure that r.errorDetail has been populated.
+		_, _ = io.copy(io.discard, self.body)
+
+		s := self.errorDetail.buf.string()
+		if !utf8.validString(s) {
+			return "" // Don't try to recover non-UTF-8 error messages.
+		}
+		for _, r := range s {
+			if !unicode.isGraphic(r) && !unicode.isSpace(r) {
+				return "" // Don't let the server do any funny business with the user's terminal.
+			}
+		}
+
+		var detail strings.Builder
+		for i, line := range strings.split(s, "\n") {
+			if strings.trimSpace(line) == "" {
+				break // Stop at the first blank line.
+			}
+			if i > 0 {
+				detail.writeString("\n\t")
+			}
+			if i >= maxErrorDetailLines {
+				detail.writeString("[Truncated: too many lines.]")
+				break
+			}
+			if detail.len()+len(line) > maxErrorDetailBytes {
+				detail.writeString("[Truncated: too long.]")
+				break
+			}
+			detail.writeString(line)
+		}
+
+		return detail.string()
+	}
+}
+
+// Get returns the body of the HTTP or HTTPS resource specified at the given URL.
+//
+// If the URL does not include an explicit scheme, Get first tries "https".
+// If the server does not respond under that scheme and the security mode is
+// Insecure, Get then tries "http".
+// The URL included in the response indicates which scheme was actually used,
+// and it is a redacted URL suitable for use in error messages.
+//
+// For the "https" scheme only, credentials are attached using the
+// cmd/go/internal/auth package. If the URL itself includes a username and
+// password, it will not be attempted under the "http" scheme unless the
+// security mode is Insecure.
+//
+// Get returns a non-nil error only if the request did not receive a response
+// under any applicable scheme. (A non-2xx response does not cause an error.)
+pub fn get(security SecurityMode, u *url.URL) (*Response, error) {
+	return get_(security, u)
+}
+
+// OpenBrowser attempts to open the requested URL in a web browser.
+pub fn openBrowser(url string) (opened bool) {
+	return openBrowser_(url)
+}
+
+// Join returns the result of adding the slash-separated
+// path elements to the end of u's path.
+pub fn join(u *url.URL, path string) *url.URL {
+	j := *u
+	if path == "" {
+		return &j
+	}
+	j.path = strings.trimSuffix(u.path, "/") + "/" + strings.trimPrefix(path, "/")
+	j.rawPath = strings.trimSuffix(u.rawPath, "/") + "/" + strings.trimPrefix(path, "/")
+	return &j
+}
+
+// An errorDetailBuffer is an io.ReadCloser that copies up to
+// maxErrorDetailLines into a buffer for later inspection.
+struct ErrorDetailBuffer {
+	r        io.ReadCloser
+	buf      strings.Builder
+	bufLines int
+
+	pub mut fn close() error {
+		return self.r.close()
+	}
+
+	pub mut fn read(p []byte) (n int, err error) {
+		n, err = self.r.read(p)
+
+		// Copy the first maxErrorDetailLines+1 lines into b.buf,
+		// discarding any further lines.
+		//
+		// Note that the read may begin or end in the middle of a UTF-8 character,
+		// so don't try to do anything fancy with characters that encode to larger
+		// than one byte.
+		if self.bufLines <= maxErrorDetailLines {
+			for _, line := range bytes.splitAfterN(p[:n], []byte("\n"), maxErrorDetailLines-self.bufLines) {
+				self.buf.write(line)
+				if len(line) > 0 && line[len(line)-1] == '\n' {
+					self.bufLines++
+					if self.bufLines > maxErrorDetailLines {
+						break
+					}
+				}
+			}
+		}
+
+		return n, err
+	}
+}
+
+// IsLocalHost reports whether the given URL refers to a local
+// (loopback) host, such as "localhost" or "127.0.0.1:8080".
+pub fn isLocalHost(u *url.URL) bool {
+	return isLocalHost_(u)
+}

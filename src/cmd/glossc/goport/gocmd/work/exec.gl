@@ -1,0 +1,823 @@
+// Copyright 2011 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Action graph execution.
+
+package work
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"internal/gloss"
+	"internal/lazyregexp"
+	"io"
+	"io/fs"
+	"log"
+	"math/rand"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"cmd/glossc/goport/gocmd/base"
+	"cmd/glossc/goport/gocmd/cfg"
+	"cmd/glossc/goport/gocmd/fsys"
+	"cmd/glossc/goport/gocmd/gover"
+	"cmd/glossc/goport/gocmd/load"
+	"cmd/glossc/goport/gocmd/modinfo"
+	"cmd/glossc/goport/gocmd/str"
+	"cmd/glossc/internal/quoted"
+	"cmd/glossc/internal/sys"
+
+	"golang.org/x/tools/go/analysis"
+)
+
+pub const defaultCFlags = "-O2 -g"
+
+// actionList returns the list of actions in the dag rooted at root
+// as visited in a depth-first post-order traversal.
+fn actionList(root *Action) []*Action {
+	seen := map<*Action, bool>({})
+	all := []*Action([])
+	var walk fn(*Action)
+	walk = fn(a *Action) {
+		if seen[a] {
+			return
+		}
+		seen[a] = true
+		for _, a1 := range a.deps {
+			walk(a1)
+		}
+		all = append(all, a)
+	}
+	walk(root)
+	return all
+}
+
+// allowedVersion reports whether the version v is an allowed version of go
+// (one that we can compile).
+// v is known to be of the form "1.23".
+fn allowedVersion(v string) bool {
+	// Special case: no requirement.
+	if v == "" {
+		return true
+	}
+	return gover.compare(gover.local(), v) >= 0
+}
+
+const (
+	needBuild u32 = 1
+	needCgoHdr u32 = 2
+	needVet u32 = 4
+	needCompiledGoFiles u32 = 8
+	needCovMetaFile u32 = 16
+	needStale u32 = 32
+)
+
+var cgoTypeSigRe = lazyregexp.new(`\b_C2?(type|func|var|macro)_\B`)
+
+// vetConfig is the configuration passed to vet describing a single package.
+struct VetConfig {
+	pub ID           string   // package ID (example: "fmt [fmt.test]")
+	pub compiler     string   // compiler name (gc, gccgo)
+	pub dir          string   // directory containing package
+	pub importPath   string   // canonical import path ("package path")
+	pub goFiles      []string // absolute paths to package source files
+	pub nonGoFiles   []string // absolute paths to package non-Go files
+	pub ignoredFiles []string // absolute paths to ignored source files
+
+	pub module      *analysis.Module  // module information, if any
+	pub importMap   map<string, string> // map import path in source code to package path
+	pub packageFile map<string, string> // map package path to .a file with export data
+	pub standard    map<string, bool>   // map package path to whether it's in the standard library
+	pub packageVetx map<string, string> // map package path to vetx data from earlier vet run
+	pub vetxOnly    bool              // only compute vetx data; don't report detected problems
+	pub vetxOutput  string            // write vetx data to this output file
+	pub stdout      string            // write stdout (JSON, unified diff) to this output file
+	pub goVersion   string            // Go version for package
+	pub fixArchive  string            // write fixed files to this zip archive, if non-empty
+
+	pub succeedOnTypecheckFailure bool // awful hack; see #18395 and below
+}
+
+// analysisModuleFromModulePublic converts a modinfo.ModulePublic to a analysis.Module.
+fn analysisModuleFromModulePublic(m *modinfo.ModulePublic) *analysis.Module {
+	if m == nil {
+		return nil
+	}
+	vm := &analysis.Module(
+		path:      m.path,
+		version:   m.version,
+		replace:   analysisModuleFromModulePublic(m.replace),
+		time:      m.time,
+		main:      m.main,
+		indirect:  m.indirect,
+		dir:       m.dir,
+		goMod:     m.goMod,
+		goVersion: m.goVersion,
+	)
+	if m.error != nil {
+		vm.error = &analysis.ModuleError(err: m.error.err)
+	}
+	return vm
+}
+
+fn buildVetConfig(a *Action, srcfiles []string, vetDeps []*Action) {
+	// Classify files based on .go extension.
+	// srcfiles does not include raw cgo files.
+	var gofiles, nongofiles []string
+	for _, name := range srcfiles {
+		if strings.hasSuffix(name, ".go") {
+			gofiles = append(gofiles, name)
+		} else {
+			nongofiles = append(nongofiles, name)
+		}
+	}
+
+	ignored := str.stringList(a.Package.ignoredGoFiles, a.Package.ignoredOtherFiles)
+
+	// Pass list of absolute paths to vet,
+	// so that vet's error messages will use absolute paths,
+	// so that we can reformat them relative to the directory
+	// in which the go command is invoked.
+	vcfg := &VetConfig(
+		ID:           a.Package.importPath,
+		compiler:     cfg.buildToolchainName,
+		dir:          a.Package.dir,
+		goFiles:      actualFiles(mkAbsFiles(a.Package.dir, gofiles)),
+		nonGoFiles:   actualFiles(mkAbsFiles(a.Package.dir, nongofiles)),
+		ignoredFiles: actualFiles(mkAbsFiles(a.Package.dir, ignored)),
+		importPath:   a.Package.importPath,
+		importMap:    make(map<string, string>),
+		packageFile:  make(map<string, string>),
+		standard:     make(map<string, bool>),
+	)
+	vcfg.goVersion = "go" + gover.local()
+	if a.Package.module != nil {
+		v := a.Package.module.goVersion
+		if v == "" {
+			v = gover.defaultGoModVersion
+		}
+		vcfg.goVersion = "go" + v
+		vcfg.module = analysisModuleFromModulePublic(a.Package.module)
+	}
+	a.vetCfg = vcfg
+	for i, raw := range a.Package.internal.rawImports {
+		final := a.Package.imports[i]
+		vcfg.importMap[raw] = final
+	}
+
+	// Compute the list of mapped imports in the vet config
+	// so that we can add any missing mappings below.
+	vcfgMapped := make(map<string, bool>)
+	for _, p := range vcfg.importMap {
+		vcfgMapped[p] = true
+	}
+
+	for _, a1 := range vetDeps {
+		p1 := a1.Package
+		if p1 == nil || p1.importPath == "" || p1 == a.Package {
+			continue
+		}
+		// Add import mapping if needed
+		// (for imports like "runtime/cgo" that appear only in generated code).
+		if !vcfgMapped[p1.importPath] {
+			vcfg.importMap[p1.importPath] = p1.importPath
+		}
+		if a1.built != "" {
+			vcfg.packageFile[p1.importPath] = a1.built
+		}
+		if p1.standard {
+			vcfg.standard[p1.importPath] = true
+		}
+	}
+}
+
+// VetTool is the path to the effective vet or fix tool binary.
+// The user may specify a non-default value using -{vet,fix}tool.
+// The caller is expected to set it (if needed) before executing any vet actions.
+pub var vetTool string
+
+// VetFlags are the default flags to pass to vet.
+// The caller is expected to set them before executing any vet actions.
+pub var vetFlags []string
+
+// VetHandleStdout determines how the stdout output of each vet tool
+// invocation should be handled. The default behavior is to copy it to
+// the go command's stdout, atomically.
+pub var vetHandleStdout = copyToStdout
+
+// VetExplicit records whether the vet flags (which may include
+// -{vet,fix}tool) were set explicitly on the command line.
+pub var vetExplicit bool
+
+var stdoutMu sync.Mutex // serializes concurrent writes (of e.g. JSON values) to stdout
+
+// copyToStdout copies the stream to stdout while holding the lock.
+fn copyToStdout(r io.Reader) error {
+	stdoutMu.lock()
+	defer stdoutMu.unlock()
+	if _, err := io.copy(os.stdout, r); err != nil {
+		return fmt.errorf("copying vet tool stdout: %w", err)
+	}
+	return nil
+}
+
+// splitPkgConfigOutput parses the pkg-config output into a slice of flags.
+// This implements the shell quoting semantics described in
+// https://pubs.opengroup.org/onlinepubs/9699919799/utilities/V3_chap02.html#tag_18_02,
+// except that it does not support parameter or arithmetic expansion or command
+// substitution and hard-codes the <blank> delimiters instead of reading them
+// from LC_LOCALE.
+fn splitPkgConfigOutput(out []byte) ([]string, error) {
+	if len(out) == 0 {
+		return nil, nil
+	}
+	var flags []string
+	flag := make([]byte, 0, len(out))
+	didQuote := false // was the current flag parsed from a quoted string?
+	escaped := false  // did we just read `\` in a non-single-quoted context?
+	quote := byte(0)  // what is the quote character around the current string?
+
+	for _, c := range out {
+		if escaped {
+			if quote == '"' {
+				// “The <backslash> shall retain its special meaning as an escape
+				// character … only when followed by one of the following characters
+				// when considered special:”
+				switch c {
+				case '$', '`', '"', '\\', '\n':
+					// Handle the escaped character normally.
+				default:
+					// Not an escape character after all.
+					flag = append(flag, '\\', c)
+					escaped = false
+					continue
+				}
+			}
+
+			if c == '\n' {
+				// “If a <newline> follows the <backslash>, the shell shall interpret
+				// this as line continuation.”
+			} else {
+				flag = append(flag, c)
+			}
+			escaped = false
+			continue
+		}
+
+		if quote != 0 && c == quote {
+			quote = 0
+			continue
+		}
+		switch quote {
+		case '\'':
+			// “preserve the literal value of each character”
+			flag = append(flag, c)
+			continue
+		case '"':
+			// “preserve the literal value of all characters within the double-quotes,
+			// with the exception of …”
+			switch c {
+			case '`', '$', '\\':
+			default:
+				flag = append(flag, c)
+				continue
+			}
+		}
+
+		// “The application shall quote the following characters if they are to
+		// represent themselves:”
+		switch c {
+		case '|', '&', ';', '<', '>', '(', ')', '$', '`':
+			return nil, fmt.errorf("unexpected shell character %q in pkgconf output", c)
+
+		case '\\':
+			// “A <backslash> that is not quoted shall preserve the literal value of
+			// the following character, with the exception of a <newline>.”
+			escaped = true
+			continue
+
+		case '"', '\'':
+			quote = c
+			didQuote = true
+			continue
+
+		case ' ', '\t', '\n':
+			if len(flag) > 0 || didQuote {
+				flags = append(flags, string(flag))
+			}
+			flag, didQuote = flag[:0], false
+			continue
+		}
+
+		flag = append(flag, c)
+	}
+
+	// Prefer to report a missing quote instead of a missing escape. If the string
+	// is something like `"foo\`, it's ambiguous as to whether the trailing
+	// backslash is really an escape at all.
+	if quote != 0 {
+		return nil, errors.new("unterminated quoted string in pkgconf output")
+	}
+	if escaped {
+		return nil, errors.new("broken character escaping in pkgconf output")
+	}
+
+	if len(flag) > 0 || didQuote {
+		flags = append(flags, string(flag))
+	}
+	return flags, nil
+}
+
+// BuildInstallFunc is the action for installing a single package or executable.
+pub fn buildInstallFunc(b *Builder, ctx context.Context, a *Action) (err error) {
+	defer fn() {
+		if err != nil {
+			// a.Package == nil is possible for the go install -buildmode=shared
+			// action that installs libmangledname.so, which corresponds to
+			// a list of packages, not just one.
+			sep, path := "", ""
+			if a.Package != nil {
+				sep, path = " ", a.Package.importPath
+			}
+			err = fmt.errorf("go %s%s%s: %v", cfg.cmdName, sep, path, err)
+		}
+	}()
+	sh := b.shell(a)
+
+	a1 := a.deps[0]
+	a.buildID_ = a1.buildID_
+	if a.json != nil {
+		a.json.buildID = a.buildID_
+	}
+
+	// If we are using the eventual install target as an up-to-date
+	// cached copy of the thing we built, then there's no need to
+	// copy it into itself (and that would probably fail anyway).
+	// In this case a1.built == a.Target because a1.built == p.Target,
+	// so the built target is not in the a1.Objdir tree that b.cleanup(a1) removes.
+	if a1.built == a.target {
+		a.built = a.target
+		if !a.buggyInstall {
+			b.cleanup(a1)
+		}
+		// Whether we're smart enough to avoid a complete rebuild
+		// depends on exactly what the staleness and rebuild algorithms
+		// are, as well as potentially the state of the Go build cache.
+		// We don't really want users to be able to infer (or worse start depending on)
+		// those details from whether the modification time changes during
+		// "go install", so do a best-effort update of the file times to make it
+		// look like we rewrote a.Target even if we did not. Updating the mtime
+		// may also help other mtime-based systems that depend on our
+		// previous mtime updates that happened more often.
+		// This is still not perfect - we ignore the error result, and if the file was
+		// unwritable for some reason then pretending to have written it is also
+		// confusing - but it's probably better than not doing the mtime update.
+		//
+		// But don't do that for the special case where building an executable
+		// with -linkshared implicitly installs all its dependent libraries.
+		// We want to hide that awful detail as much as possible, so don't
+		// advertise it by touching the mtimes (usually the libraries are up
+		// to date).
+		if !a.buggyInstall && !b.isCmdList {
+			if cfg.buildN {
+				sh.showCmd("", "touch %s", a.target)
+			} else if err := allowInstall(a); err == nil {
+				now := time.now()
+				os.chtimes(a.target, now, now)
+			}
+		}
+		return nil
+	}
+
+	// If we're building for go list -export,
+	// never install anything; just keep the cache reference.
+	if b.isCmdList {
+		a.built = a1.built
+		return nil
+	}
+	if err := allowInstall(a); err != nil {
+		return err
+	}
+
+	if err := sh.mkdir(a.objdir); err != nil {
+		return err
+	}
+
+	perm := fs.FileMode(0666)
+	if a1.mode == "link" {
+		switch cfg.buildBuildmode {
+		case "c-archive", "c-shared", "plugin":
+		default:
+			perm = 0777
+		}
+	}
+
+	// make target directory
+	dir, _ := filepath.split(a.target)
+	if dir != "" {
+		if err := sh.mkdir(dir); err != nil {
+			return err
+		}
+	}
+
+	if !a.buggyInstall {
+		defer b.cleanup(a1)
+	}
+
+	return sh.moveOrCopyFile(a.target, a1.built, perm, false)
+}
+
+// AllowInstall returns a non-nil error if this invocation of the go command is
+// allowed to install a.Target.
+//
+// The build of cmd/go running under its own test is forbidden from installing
+// to its original GOROOT. The var is exported so it can be set by TestMain.
+pub var allowInstall = fn(*Action) error { return nil }
+
+var objectMagic = [][]byte([
+	['!', '<', 'a', 'r', 'c', 'h', '>', '\n'], // Package archive
+	['<', 'b', 'i', 'g', 'a', 'f', '>', '\n'], // Package AIX big archive
+	['\x7F', 'E', 'L', 'F'],                   // ELF
+	[0xFE, 0xED, 0xFA, 0xCE],                  // Mach-O big-endian 32-bit
+	[0xFE, 0xED, 0xFA, 0xCF],                  // Mach-O big-endian 64-bit
+	[0xCE, 0xFA, 0xED, 0xFE],                  // Mach-O little-endian 32-bit
+	[0xCF, 0xFA, 0xED, 0xFE],                  // Mach-O little-endian 64-bit
+	[0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00],      // PE (Windows) as generated by 6l/8l and gcc
+	[0x4d, 0x5a, 0x78, 0x00, 0x01, 0x00],      // PE (Windows) as generated by llvm for dll
+	[0x00, 0x00, 0x01, 0xEB],                  // Plan 9 i386
+	[0x00, 0x00, 0x8a, 0x97],                  // Plan 9 amd64
+	[0x00, 0x00, 0x06, 0x47],                  // Plan 9 arm
+	[0x00, 0x61, 0x73, 0x6D],                  // WASM
+	[0x01, 0xDF],                              // XCOFF 32bit
+	[0x01, 0xF7],                              // XCOFF 64bit
+])
+
+fn isObject(s string) bool {
+	f, err := os.open(s).get()
+	if err != nil {
+		return false
+	}
+	defer f.close()
+	buf := make([]byte, 64)
+	io.readFull(f, buf)
+	for _, magic := range objectMagic {
+		if bytes.hasPrefix(buf, magic) {
+			return true
+		}
+	}
+	return false
+}
+
+// mkAbs returns an absolute path corresponding to
+// evaluating f in the directory dir.
+// We always pass absolute paths of source files so that
+// the error messages will include the full path to a file
+// in need of attention.
+fn mkAbs(dir, f string) string {
+	// Leave absolute paths alone.
+	// Also, during -n mode we use the pseudo-directory $WORK
+	// instead of creating an actual work directory that won't be used.
+	// Leave paths beginning with $WORK alone too.
+	if filepath.isAbs(f) || strings.hasPrefix(f, "$WORK") {
+		return f
+	}
+	return filepath.join(dir, f)
+}
+
+interface Toolchain {
+	// gc runs the compiler in a specific directory on a set of files
+	// and returns the name of the generated output file.
+	gc(b *Builder, a *Action, archive string, importcfg, embedcfg []byte, symabis string, asmhdr bool, pgoProfile string, gofiles []string) (ofile string, out []byte, err error)
+	// cc runs the toolchain's C compiler in a directory on a C file
+	// to produce an output file.
+	cc(b *Builder, a *Action, ofile, cfile string) error
+	// asm runs the assembler in a specific directory on specific files
+	// and returns a list of named output files.
+	asm(b *Builder, a *Action, sfiles []string) ([]string, error)
+	// symabis scans the symbol ABIs from sfiles and returns the
+	// path to the output symbol ABIs file, or "" if none.
+	symabis(b *Builder, a *Action, sfiles []string) (string, error)
+	// pack runs the archive packer in a specific directory to create
+	// an archive from a set of object files.
+	// typically it is run in the object directory.
+	pack(b *Builder, a *Action, afile string, ofiles []string) error
+	// ld runs the linker to create an executable starting at mainpkg.
+	ld(b *Builder, root *Action, targetPath, importcfg, mainpkg string) error
+	// ldShared runs the linker to create a shared library containing the pkgs built by toplevelactions
+	ldShared(b *Builder, root *Action, toplevelactions []*Action, targetPath, importcfg string, allactions []*Action) error
+
+	compiler() string
+	linker() string
+}
+
+struct NoToolchain {
+	fn compiler() string {
+		noCompiler()
+		return ""
+	}
+
+	fn linker() string {
+		noCompiler()
+		return ""
+	}
+
+	fn gc(b *Builder, a *Action, archive string, importcfg, embedcfg []byte, symabis string, asmhdr bool, pgoProfile string, gofiles []string) (ofile string, out []byte, err error) {
+		return "", nil, noCompiler()
+	}
+
+	fn asm(b *Builder, a *Action, sfiles []string) ([]string, error) {
+		return nil, noCompiler()
+	}
+
+	fn symabis(b *Builder, a *Action, sfiles []string) (string, error) {
+		return "", noCompiler()
+	}
+
+	fn pack(b *Builder, a *Action, afile string, ofiles []string) error {
+		return noCompiler()
+	}
+
+	fn ld(b *Builder, root *Action, targetPath, importcfg, mainpkg string) error {
+		return noCompiler()
+	}
+
+	fn ldShared(b *Builder, root *Action, toplevelactions []*Action, targetPath, importcfg string, allactions []*Action) error {
+		return noCompiler()
+	}
+
+	fn cc(b *Builder, a *Action, ofile, cfile string) error {
+		return noCompiler()
+	}
+}
+
+fn noCompiler() error {
+	log.fatalf("unknown compiler %q", cfg.buildContext.compiler)
+	return nil
+}
+
+// statString returns a string form of an os.FileInfo, for serializing and comparison.
+fn statString(info os.FileInfo) string {
+	return fmt.sprintf("stat %d %x %v %v\n", info.size(), u64(info.mode()), info.modTime(), info.isDir())
+}
+
+// envList returns the value of the given environment variable broken
+// into fields, using the default value when the variable is empty.
+//
+// The environment variable must be quoted correctly for
+// quoted.Split. This should be done before building
+// anything, for example, in BuildInit.
+fn envList(key, def string) []string {
+	v := cfg.getenv(key)
+	if v == "" {
+		v = def
+	}
+	args, err := quoted.split(v)
+	if err != nil {
+		panic(fmt.sprintf("could not parse environment variable %s with value %q: %v", key, v, err))
+	}
+	return args
+}
+
+fn buildFlags(name, defaults string, fromPackage []string, check fn(string, string, []string) error) ([]string, error) {
+	if err := check(name, "#cgo "+name, fromPackage); err != nil {
+		return nil, err
+	}
+	return str.stringList(envList("CGO_"+name, defaults), fromPackage), nil
+}
+
+var cgoRe = lazyregexp.new(`[/\\:]`)
+
+struct RunCgoProvider {
+	pub CFLAGS, CXXFLAGS, FFLAGS, LDFLAGS []string
+	notCompatibleForInternalLinking   bool
+	nonGoOverlay                      map<string, string>
+	goFiles                           []string // processed cgo files for the compiler
+
+	mut fn cflags() []string {
+		return self.CFLAGS
+	}
+
+	mut fn cxxflags() []string {
+		return self.CXXFLAGS
+	}
+
+	mut fn fflags() []string {
+		return self.FFLAGS
+	}
+
+	mut fn ldflags() []string {
+		return self.LDFLAGS
+	}
+}
+
+fn mustGetCoverInfo(a *Action) *CoverProvider {
+	for _, dep := range a.deps {
+		if dep.mode == "cover" {
+			return dep.provider.(*CoverProvider)
+		}
+	}
+	base.fatalf("internal error: cover provider not found")
+	panic("unreachable")
+}
+
+// flagsNotCompatibleWithInternalLinking scans the list of cgo
+// compiler flags (C/C++/Fortran) looking for flags that might cause
+// problems if the build in question uses internal linking. The
+// primary culprits are use of plugins or use of LTO, but we err on
+// the side of caution, supporting only those flags that are on the
+// allow-list for safe flags from security perspective. Return is TRUE
+// if a sensitive flag is found, FALSE otherwise.
+fn flagsNotCompatibleWithInternalLinking(sourceList []string, flagListList [][]string) bool {
+	for i := range sourceList {
+		sn := sourceList[i]
+		fll := flagListList[i]
+		if err := checkCompilerFlagsForInternalLink(sn, sn, fll); err != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// Make sure SWIG is new enough.
+var (
+	swigCheckOnce sync.Once
+	swigCheck     error
+)
+
+// Find the value to pass for the -intgosize option to swig.
+var (
+	swigIntSizeOnce  sync.Once
+	swigIntSize      string
+	swigIntSizeError error
+)
+
+// This code fails to build if sizeof(int) <= 32
+const swigIntSizeCode = `
+package main
+const i int = 1 << 32
+`
+
+fn swigBase(file string, cxx bool) string {
+	n := 5 // length of ".swig"
+	if cxx {
+		n = 8 // length of ".swigcxx"
+	}
+	return file[:len(file)-n]
+}
+
+fn swigOneOutputs(file, objdir string, cxx bool) (outGo, outC string) {
+	base := swigBase(file, cxx)
+	gccBase := base + "_wrap."
+	gccExt := "c"
+	if cxx {
+		gccExt = "cxx"
+	}
+
+	newGoFile := objdir + "_" + base + "_swig.go"
+	cFile := objdir + gccBase + gccExt
+	return newGoFile, cFile
+}
+
+// mkAbsFiles converts files into a list of absolute files,
+// assuming they were originally relative to dir,
+// and returns that new list.
+fn mkAbsFiles(dir string, files []string) []string {
+	abs := make([]string, len(files))
+	for i, f := range files {
+		if !filepath.isAbs(f) {
+			f = filepath.join(dir, f)
+		}
+		abs[i] = f
+	}
+	return abs
+}
+
+// actualFiles applies fsys.Actual to the list of files.
+fn actualFiles(files []string) []string {
+	a := make([]string, len(files))
+	for i, f := range files {
+		a[i] = fsys.actual(f)
+	}
+	return a
+}
+
+// passLongArgsInResponseFiles modifies cmd such that, for
+// certain programs, long arguments are passed in "response files", a
+// file on disk with the arguments, with one arg per line. An actual
+// argument starting with '@' means that the rest of the argument is
+// a filename of arguments to expand.
+//
+// See issues 18468 (Windows) and 37768 (Darwin).
+fn passLongArgsInResponseFiles(cmd *exec.Cmd) (cleanup fn()) {
+	cleanup = fn() {} // no cleanup by default
+
+	var argLen int
+	for _, arg := range cmd.args {
+		argLen += len(arg)
+	}
+
+	// If we're not approaching 32KB of args, just pass args normally.
+	// (use 30KB instead to be conservative; not sure how accounting is done)
+	if !useResponseFile(cmd.path, argLen) {
+		return
+	}
+
+	tf, err := os.createTemp("", "args").get()
+	if err != nil {
+		log.fatalf("error writing long arguments to response file: %v", err)
+	}
+	cleanup = fn() { os.remove(tf.name()) }
+	var buf bytes.Buffer
+	for _, arg := range cmd.args[1:] {
+		fmt.fprintf(&buf, "%s\n", encodeArg(arg))
+	}
+	if _, err := tf.write(buf.bytes()); err != nil {
+		tf.close()
+		cleanup()
+		log.fatalf("error writing long arguments to response file: %v", err)
+	}
+	if err := tf.close(); err != nil {
+		cleanup()
+		log.fatalf("error writing long arguments to response file: %v", err)
+	}
+	cmd.args = []string([cmd.args[0], "@" + tf.name()])
+	return cleanup
+}
+
+fn useResponseFile(path string, argLen int) bool {
+	// Unless the program uses objabi.Flagparse, which understands
+	// response files, don't use response files.
+	// TODO: Note that other toolchains like CC are missing here for now.
+	prog := strings.trimSuffix(filepath.base(path), ".exe")
+	switch prog {
+	case "compile", "glossc", "link", "glosslink", "cgo", "asm", "glossasm", "cover", "pack":
+	default:
+		return false
+	}
+
+	if argLen > sys.execArgLengthLimit {
+		return true
+	}
+
+	// On the Go build system, use response files about 10% of the
+	// time, just to exercise this codepath.
+	isBuilder := os.getenv("GO_BUILDER_NAME") != ""
+	if isBuilder && rand.intn(10) == 0 {
+		return true
+	}
+
+	return false
+}
+
+// encodeArg encodes an argument for response file writing using GCC-compatible format.
+// Arguments containing special characters are wrapped in double quotes with escapes.
+fn encodeArg(arg string) string {
+	// Empty string must be quoted to preserve it.
+	if arg == "" {
+		return `""`
+	}
+	// If no special characters, return as-is.
+	if !strings.containsAny(arg, " \t\n\r'\"\\$`") {
+		return arg
+	}
+
+	// Use double quotes and escape special chars.
+	var b strings.Builder
+	b.writeByte('"')
+	for _, r := range arg {
+		switch r {
+		case '\\':
+			b.writeString(`\\`)
+		case '"':
+			b.writeString(`\"`)
+		case '$':
+			b.writeString(`\$`)
+		case '`':
+			b.writeString("\\`")
+		default:
+			b.writeRune(r)
+		}
+	}
+	b.writeByte('"')
+	return b.string()
+}
+
+// isGlossPackage reports whether p is a Gloss package: one made of .gl
+// files rather than .go files.
+fn isGlossPackage(p *load.Package) bool {
+	for _, files := range [][]string([p.goFiles, p.testGoFiles, p.xTestGoFiles]) {
+		for _, f := range files {
+			if gloss.isGlossFile(f) {
+				return true
+			}
+		}
+	}
+	return false
+}

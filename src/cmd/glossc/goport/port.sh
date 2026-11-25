@@ -24,6 +24,8 @@ dst() {
 	cmd/compile/internal/*) echo "cmd/glossc/goport/${1#cmd/compile/internal/}" ;;
 	cmd/link/internal/*) echo "cmd/glossc/goport/link/${1#cmd/link/internal/}" ;;
 	cmd/asm/internal/*) echo "cmd/glossc/goport/asm/${1#cmd/asm/internal/}" ;;
+	cmd/go/internal/*) echo "cmd/glossc/goport/gocmd/${1#cmd/go/internal/}" ;;
+	cmd/go) echo "cmd/glossc/goport/gomain" ;;
 	cmd/link) echo "cmd/glossc/goport/linkmain" ;;
 	cmd/asm) echo "cmd/glossc/goport/asmmain" ;;
 	cmd/internal/*) echo "cmd/glossc/internal/${1#cmd/internal/}" ;;
@@ -37,7 +39,7 @@ port() { # import path
 	# (Only the package's files: a package may hold others, inline/inlheur.)
 	mkdir -p "$d"
 	rm -f "$d"/*.gl
-	"$tool" port -tests -importmap cmd/compile/internal/=cmd/glossc/goport/ -importmap cmd/internal/=cmd/glossc/internal/ -importmap cmd/link/internal/=cmd/glossc/goport/link/ -importmap cmd/asm/internal/=cmd/glossc/goport/asm/ -o "$d" "$GOROOT/src/$1" 2>&1 | grep -v 'is a keyword in Gloss; it keeps its Go name\|renamed .*Gloss name\|^typecheck: ' || true
+	"$tool" port -tests -importmap cmd/compile/internal/=cmd/glossc/goport/ -importmap cmd/internal/=cmd/glossc/internal/ -importmap cmd/link/internal/=cmd/glossc/goport/link/ -importmap cmd/asm/internal/=cmd/glossc/goport/asm/ -importmap cmd/go/internal/=cmd/glossc/goport/gocmd/ -o "$d" "$GOROOT/src/$1" 2>&1 | grep -v 'is a keyword in Gloss; it keeps its Go name\|renamed .*Gloss name\|^typecheck: ' || true
 }
 
 # prune removes the imports that the compiler reports unused in the
@@ -129,6 +131,26 @@ all=(
 	cmd/link/internal/loadelf cmd/link/internal/loadmacho cmd/link/internal/loadpe
 	cmd/link/internal/loadxcoff cmd/link/internal/ld cmd/link/internal/amd64
 	cmd/link/internal/arm64 cmd/asm cmd/link
+	# The go command (gloss).
+	cmd/go/internal/str cmd/go/internal/fsys cmd/internal/par cmd/internal/pathcache
+	cmd/go/internal/cfg cmd/go/internal/base cmd/go/internal/cacheprog
+	cmd/go/internal/lockedfile/internal/filelock cmd/go/internal/lockedfile
+	cmd/go/internal/mmap cmd/go/internal/cache cmd/go/internal/gover
+	cmd/go/internal/web/intercept cmd/go/internal/auth cmd/internal/browser
+	cmd/go/internal/web cmd/go/internal/modfetch/codehost cmd/go/internal/trace
+	cmd/internal/pkgpattern cmd/go/internal/search cmd/go/internal/vcs
+	cmd/internal/robustio cmd/go/internal/modfetch cmd/go/internal/fips140
+	cmd/go/internal/imports cmd/go/internal/modindex cmd/go/internal/modinfo
+	cmd/go/internal/mvs cmd/go/internal/modload cmd/go/internal/load
+	cmd/internal/buildid cmd/internal/pkgpath cmd/go/internal/work
+	cmd/go/internal/envcmd cmd/go/internal/bug cmd/go/internal/clean
+	cmd/go/internal/doc cmd/go/internal/fmtcmd cmd/go/internal/generate
+	cmd/go/internal/help cmd/go/internal/list cmd/go/internal/lspcmd
+	cmd/go/internal/run cmd/go/internal/toolchain cmd/go/internal/modcmd
+	cmd/go/internal/modget cmd/go/internal/telemetrycmd cmd/go/internal/telemetrystats
+	cmd/go/internal/cmdflag cmd/internal/test2json cmd/go/internal/test
+	cmd/go/internal/tool cmd/go/internal/version cmd/go/internal/vet
+	cmd/go/internal/workcmd cmd/go
 )
 pkgs=("$@")
 [ ${#pkgs[@]} -eq 0 ] && pkgs=("${all[@]}")
@@ -142,6 +164,36 @@ for p in "${pkgs[@]}"; do
 		;;
 	cmd/asm)
 		mainpkg asmmain
+		;;
+	cmd/go)
+		# The go command's tests drive whole builds and scripts.
+		rm -f "$GOROOT/src/cmd/glossc/goport/gomain/"*_test.gl
+		mainpkg gomain
+		;;
+	cmd/go/internal/fsys)
+		# Gloss has no goto: goto Loop, which skips the search, is a
+		# continue that skips it.
+		fix gocmd/fsys/fsys.gl '			for {
+				// Search for next child: first entry in overlay >= target.
+				j, _ := slices.binarySearchFunc(' '			var j int
+			again := false // (goto Loop in Go: skip the search)
+			for {
+				// Search for next child: first entry in overlay >= target.
+				if !again {
+					j, _ = slices.binarySearchFunc('
+		fix gocmd/fsys/fsys.gl '					return cmp(r.from, t)
+				})
+
+			Loop:
+' '					return cmp(r.from, t)
+				})
+				}
+				again = false
+'
+		fix gocmd/fsys/fsys.gl '					j++
+					goto Loop' '					j++
+					again = true
+					continue'
 		;;
 	cmd/link)
 		# Only the ported architectures; the link tests drive go builds.

@@ -195,6 +195,7 @@ type porter struct {
 	late       []edit                     // closing insertions, after the others at the same offset
 	needSys    bool                       // the file being ported needs gloss/sys
 	glossSys   string                     // the file's name of gloss/sys
+	promotedClash map[*syntax.Name]bool // selections that keep their Go names (see newName)
 
 	exportedIfaces map[*syntax.InterfaceType]bool // the interface types of exported type declarations
 	handled        map[syntax.Node]bool           // pointer operations already rewritten
@@ -720,6 +721,20 @@ func (p *porter) planFields(st *types2.Struct, methodNames map[string]bool) {
 	for i := range st.NumFields() {
 		f := st.Field(i)
 		if f.Embedded() {
+			if portKeepEmbedding() {
+				// Still embedded: named by its type, which may be renamed
+				// (stmt is StmtImpl).
+				t := f.Type()
+				if ptr, ok := t.(*types2.Pointer); ok {
+					t = ptr.Elem()
+				}
+				if named, ok := types2.Unalias(t).(*types2.Named); ok {
+					if c, ok := p.renamed[named.Obj()]; ok && c != f.Name() {
+						p.renamed[f] = c
+					}
+				}
+				continue
+			}
 			// Named by embeddedFields; its uses (keys, selections) follow.
 			if n := embeddedName(f); n != f.Name() {
 				p.renamed[f] = n
@@ -748,13 +763,49 @@ func (p *porter) planFields(st *types2.Struct, methodNames map[string]bool) {
 
 // newName returns the Gloss spelling of the name n referring to obj.
 func (p *porter) newName(n *syntax.Name, obj types2.Object) (string, bool) {
+	if p.promotedClash[n] {
+		// An exported member promoted through embedding whose Gloss name
+		// is the struct's own member's (ElfShdr's link and Section64's
+		// Link) keeps its Go name.
+		return "", false
+	}
 	if c, ok := p.renamed[obj]; ok {
 		return c, true
+	}
+	if v, ok := obj.(*types2.Var); ok && v.Embedded() && portKeepEmbedding() {
+		// A kept embedded field is named by its type, which may be
+		// renamed (object is ObjectImpl).
+		t := v.Type()
+		if ptr, ok := t.(*types2.Pointer); ok {
+			t = ptr.Elem()
+		}
+		if named, ok := types2.Unalias(t).(*types2.Named); ok {
+			if c, ok := p.renamed[named.Obj()]; ok {
+				return c, true
+			}
+		}
+		return "", false
+	}
+
+	// A field or method of an instance of a generic type is its
+	// origin's: w.todo of a *Work[T] is renamed as Work's field is.
+	switch o := obj.(type) {
+	case *types2.Var:
+		if c, ok := p.renamed[o.Origin()]; ok {
+			return c, true
+		}
+	case *types2.Func:
+		if c, ok := p.renamed[o.Origin()]; ok {
+			return c, true
+		}
 	}
 	if obj.Pkg() == nil || obj.Pkg() == p.pkg || !obj.Exported() {
 		return "", false
 	}
 	if v, ok := obj.(*types2.Var); ok && v.Embedded() {
+		if portKeepEmbedding() {
+			return "", false // named by its type, as written
+		}
 		return embeddedName(v), true // as embeddedFields names it
 	}
 	// Another package's name is spelled lowerCamel even if initialism-led
@@ -865,6 +916,31 @@ func dropBuildConstraints(src []byte) []byte {
 // values.
 func (p *porter) renamePass(f *portFile) ([]byte, error) {
 	p.needSys = false
+	p.promotedClash = map[*syntax.Name]bool{}
+	if portKeepEmbedding() {
+		syntax.Inspect(f.ast, func(n syntax.Node) bool {
+			sel, ok := n.(*syntax.SelectorExpr)
+			if !ok {
+				return true
+			}
+			s := p.info.Selections[sel]
+			if s == nil || len(s.Index()) < 2 || !s.Obj().Exported() {
+				return true
+			}
+			c := lowerCamel(s.Obj().Name())
+			t := s.Recv()
+			if ptr, ok := t.Underlying().(*types2.Pointer); ok {
+				t = ptr.Elem()
+			}
+			// The struct's own members (depth 0) named c.
+			if obj, index, _ := types2.LookupFieldOrMethod(t, true, s.Obj().Pkg(), c); obj != nil && len(index) == 1 {
+				p.promotedClash[sel.Sel] = true
+			} else if obj, index, _ := types2.LookupFieldOrMethod(t, true, p.pkg, c); obj != nil && len(index) == 1 {
+				p.promotedClash[sel.Sel] = true
+			}
+			return true
+		})
+	}
 	// gloss/sys is sys, or glosssys if the file imports another sys
 	// (cmd/internal/sys).
 	// (In any file of the package: methods move between files.)
@@ -1336,6 +1412,9 @@ func safeFieldName(name string) string {
 // embeddedFields names the embedded fields of the struct: Gloss has no
 // embedding. Selections promoted through them name them (promoted).
 func (p *porter) embeddedFields(x *fixer, st *syntax.StructType) {
+	if portKeepEmbedding() {
+		return
+	}
 	for _, f := range st.FieldList {
 		if f.Name != nil {
 			continue
@@ -1389,6 +1468,9 @@ func (p *porter) embeddedFields(x *fixer, st *syntax.StructType) {
 // them: x.plus is x.fmtFlags.plus when plus is a field of the embedded
 // fmtFlags.
 func (p *porter) promoted(x *fixer, sel *syntax.SelectorExpr) {
+	if portKeepEmbedding() {
+		return
+	}
 	s := p.info.Selections[sel]
 	if s == nil || len(s.Index()) < 2 {
 		return
@@ -1449,6 +1531,9 @@ func (p *porter) ported(path string) bool {
 // fields: Gloss has no embedding, and the methods may implement
 // interfaces.
 func (p *porter) forwardMethods(x *fixer, f *portFile) {
+	if portKeepEmbedding() {
+		return
+	}
 	added := map[string]bool{} // imports added
 	for _, d := range f.ast.DeclList {
 		td, ok := d.(*syntax.TypeDecl)
@@ -1737,6 +1822,11 @@ var sysPackages = map[string]string{
 // sysName rewrites the selector pkg.Name of a package that Gloss reaches
 // through gloss/sys, reporting whether it did.
 func (p *porter) sysName(x *fixer, sel *syntax.SelectorExpr) bool {
+	if len(portImportMap) > 0 {
+		// The toolchain's translations (-importmap) use Go's internal
+		// packages as they are.
+		return false
+	}
 	id, ok := sel.X.(*syntax.Name)
 	if !ok {
 		return false
@@ -2271,24 +2361,11 @@ func (p *porter) exprText(x *fixer, e syntax.Expr) string {
 // p.set(p.get() op v).
 func (p *porter) derefAssign(x *fixer, n *syntax.AssignStmt) {
 	if l, ok := n.Lhs.(*syntax.ListExpr); ok && n.Op == 0 {
-		// *p, err = f() is var tmp T; tmp, err = f(); p.set(tmp)
-		var decls, sets strings.Builder
-		for i, e := range l.ElemList {
-			d, ok := p.isDeref(e)
-			if !ok {
-				continue
+		// *p, err = f() stays: Gloss v1 has Go's pointers.
+		for _, e := range l.ElemList {
+			if d, ok := p.isDeref(e); ok {
+				p.handled[d] = true
 			}
-			p.handled[d] = true
-			tmp := fmt.Sprintf("deref%d_", i)
-			fmt.Fprintf(&decls, "var %s %s\n\t", tmp, p.typeText(p.info.Types[d].Type))
-			fmt.Fprintf(&sets, "\n\t%s.set(%s)", p.exprText(x, d.X), tmp)
-			x.replace(x.off(d.Pos()), x.end(d), tmp)
-		}
-		if decls.Len() > 0 {
-			start := x.off(stmtStart(n))
-			x.replace(start, start, decls.String())
-			e := x.end(n)
-			p.late = append(p.late, edit{e, e, sets.String()})
 		}
 		return
 	}
@@ -2555,8 +2632,22 @@ func (p *porter) pubPass(name string, src []byte) ([]byte, error) {
 				npub++
 			}
 		}
-		open := kwOffset(x.off(decls[0].Pos()), "(")
-		kw := kwOffset(open, keyword(decls[0]))
+		// The group's keyword is the last one before the declarations
+		// that a ( follows whose ) is after them (a ( in a comment isn't).
+		first := x.off(decls[0].Pos())
+		kw, open := -1, -1
+		for k := kwOffset(first, keyword(decls[0])); k >= 0; k = kwOffset(k, keyword(decls[0])) {
+			o := x.nextTok(k + len(keyword(decls[0])))
+			if o < len(x.src) && x.src[o] == '(' {
+				if c, ok := x.match[o]; ok && c > first {
+					kw, open = k, o
+					break
+				}
+			}
+		}
+		if kw < 0 {
+			return nil, fmt.Errorf("%s: can't find the group of %s", name, keyword(decls[0]))
+		}
 		switch npub {
 		case 0:
 		case len(decls):
@@ -2910,12 +3001,21 @@ func portFixImports(dir string) {
 				}
 			}
 		}
+		imported := map[string]bool{} // paths the file imports, by any name
+		for _, d := range fi.names {
+			if path, err := strconv.Unquote(d.Path.Value); err == nil {
+				imported[path] = true
+			}
+		}
 		var add []string
 		for local := range fi.used {
 			if _, ok := fi.names[local]; ok || declared[local] {
 				continue
 			}
-			if path, ok := all[local]; ok && !slices.Contains(add, path) {
+			// (A plain name that the file imports under another may be
+			// a variable, url beside net/url as urlpkg; an alias is a
+			// package's.)
+			if path, ok := all[local]; ok && (!imported[path] || aliasOf[local]) && !slices.Contains(add, path) {
 				add = append(add, path)
 			}
 		}
@@ -3036,3 +3136,8 @@ var glossPredeclaredName = map[string]bool{
 	"u8": true, "u16": true, "u32": true, "u64": true,
 	"f32": true, "f64": true, "isize": true, "usize": true,
 }
+
+// portKeepEmbedding reports whether the translation keeps Go's struct
+// embedding: the toolchain's (-importmap), whose packages Gloss lets
+// embed (types2's isToolchainPort).
+func portKeepEmbedding() bool { return len(portImportMap) > 0 }
