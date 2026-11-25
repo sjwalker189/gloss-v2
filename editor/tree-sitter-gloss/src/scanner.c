@@ -1,0 +1,84 @@
+// The external scanner of tree-sitter-gloss: the keyword val.
+//
+// val is contextual in Gloss, as in the compiler's parser: it declares
+// only when a name follows it (val x = v, val Some(x) = v), or a space and
+// then . ( or [ (val .Circle(r) = s, val (a, b) = t). Otherwise, as in
+// val = 1, val.f(), val, ok = m[k] and for val in xs, it is a name.
+
+#include "tree_sitter/parser.h"
+
+#include <stdbool.h>
+
+enum TokenType { VAL };
+
+void *tree_sitter_gloss_external_scanner_create(void) { return NULL; }
+void tree_sitter_gloss_external_scanner_destroy(void *payload) {}
+unsigned tree_sitter_gloss_external_scanner_serialize(void *payload, char *buffer) { return 0; }
+void tree_sitter_gloss_external_scanner_deserialize(void *payload, const char *buffer, unsigned length) {}
+
+static bool is_ident(int32_t c, bool start) {
+  return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80 ||
+         (!start && c >= '0' && c <= '9');
+}
+
+bool tree_sitter_gloss_external_scanner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols) {
+  if (!valid_symbols[VAL]) {
+    return false;
+  }
+  while (lexer->lookahead == ' ' || lexer->lookahead == '\t' || lexer->lookahead == '\r' || lexer->lookahead == '\n') {
+    lexer->advance(lexer, true);
+  }
+  const char *kw = "val";
+  for (int i = 0; kw[i]; i++) {
+    if (lexer->lookahead != kw[i]) {
+      return false;
+    }
+    lexer->advance(lexer, false);
+  }
+  if (is_ident(lexer->lookahead, false)) {
+    return false; // a longer name: value, vals
+  }
+  lexer->mark_end(lexer);
+  bool space = false;
+  while (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
+    lexer->advance(lexer, false);
+    space = true;
+  }
+  int32_t c = lexer->lookahead;
+  if (is_ident(c, true)) {
+    // The name after val; in is the loop of for val in xs.
+    char word[3] = {0};
+    int n = 0;
+    while (is_ident(lexer->lookahead, false)) {
+      if (n < 3) {
+        word[n] = (char)lexer->lookahead;
+      }
+      n++;
+      lexer->advance(lexer, false);
+    }
+    if (n == 2 && word[0] == 'i' && word[1] == 'n') {
+      // for val in xs, unless in is declared: val in = v, val in, x = t
+      while (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
+        lexer->advance(lexer, false);
+      }
+      if (lexer->lookahead == ',') {
+        lexer->result_symbol = VAL;
+        return true;
+      }
+      if (lexer->lookahead != '=') {
+        return false;
+      }
+      lexer->advance(lexer, false);
+      if (lexer->lookahead == '=') {
+        return false; // val in == x
+      }
+    }
+    lexer->result_symbol = VAL;
+    return true;
+  }
+  if (space && (c == '.' || c == '(' || c == '[')) {
+    lexer->result_symbol = VAL;
+    return true;
+  }
+  return false;
+}

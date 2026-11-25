@@ -47,9 +47,10 @@ require('nvim-treesitter.parsers').gloss = {
 }
 ```
 
-`val` is a keyword wherever a statement can start, so a variable named
-`val` at the start of a statement (`val = 1`, `for val in xs`) is a parse
-error here, although the compiler, which looks ahead, accepts it.
+`val` is contextual, as in the compiler: the external scanner
+(`src/scanner.c`) makes it a keyword only where a name follows it, or a
+space and `.`, `(` or `[` (a pattern), so `val = 1`, `val.f()`,
+`val, ok = m[k]` and `for val in xs` use a variable named `val`.
 
 `echo` and `todo` are keywords in this grammar, although Gloss lets them
 be shadowed, so code using a package or variable named `echo` (such as

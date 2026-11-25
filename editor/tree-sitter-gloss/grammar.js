@@ -25,6 +25,9 @@ const PREC = {
 module.exports = grammar(Go, {
   name: 'gloss',
 
+  // val is a keyword only where a name follows it (src/scanner.c).
+  externals: $ => [$._val],
+
   reserved: {
     // Go's keywords, with `fn` for `func`.
     global: $ => [
@@ -98,6 +101,8 @@ module.exports = grammar(Go, {
     [$.var_spec, $.parameter_declaration],
     [$.var_spec, $.parameter_declaration, $._simple_type, $.arrow_parameters],
     [$.parameter_declaration, $.expression_list],
+    [$.special_argument_list, $.tuple_type],
+    [$.parenthesized_type, $.special_argument_list],
   ]),
 
   rules: {
@@ -222,10 +227,23 @@ module.exports = grammar(Go, {
     // pub const (...), pub type T ..., pub var x = 1
     const_declaration: ($, original) => seq(optional('pub'), original),
     type_declaration: ($, original) => seq(optional('pub'), original),
+    // var x T: the names may be new and make (which Go's grammar keeps
+    // for calls) and send and recv (channel directions)
+    var_spec: $ => seq(
+      commaSep1(field('name', choice($.identifier, alias(choice('new', 'make', 'send', 'recv'), $.identifier)))),
+      choice(
+        seq(
+          field('type', $._type),
+          optional(seq('=', field('value', $.expression_list))),
+        ),
+        seq('=', field('value', $.expression_list)),
+      ),
+    ),
+
     // var x T, var x T = v; val x T = v in a function
     var_declaration: $ => seq(
       optional('pub'),
-      choice('var', 'val'),
+      choice('var', alias($._val, 'val')),
       choice($.var_spec, $.var_spec_list),
     ),
     // pub name T: a struct field visible to other packages
@@ -698,7 +716,7 @@ module.exports = grammar(Go, {
           field('condition', $._expression),
         ),
         seq(
-          'val',
+          alias($._val, 'val'),
           field('pattern', $._expression),
           '=',
           field('value', $._expression),
@@ -719,7 +737,7 @@ module.exports = grammar(Go, {
         $.for_clause,
         $.range_clause,
         seq(
-          'val',
+          alias($._val, 'val'),
           field('pattern', $._expression),
           '=',
           field('value', $._expression),
@@ -737,7 +755,7 @@ module.exports = grammar(Go, {
 
     // val x = v, var x = v (also in statement headers)
     short_var_declaration: $ => seq(
-      field('keyword', choice('val', 'var')),
+      field('keyword', choice(alias($._val, 'val'), 'var')),
       field('left', $.expression_list),
       '=',
       field('right', $.expression_list),
@@ -746,7 +764,7 @@ module.exports = grammar(Go, {
     // select { case val v = <-ch: ... }
     receive_statement: $ => seq(
       optional(seq(
-        choice('val', 'var'),
+        choice(alias($._val, 'val'), 'var'),
         field('left', $.expression_list),
         '=',
       )),
@@ -759,7 +777,7 @@ module.exports = grammar(Go, {
         field('initializer', $._simple_statement),
         ';',
       )),
-      optional(seq('val', field('alias', $.expression_list), '=')),
+      optional(seq(alias($._val, 'val'), field('alias', $.expression_list), '=')),
       field('value', $._expression),
       '.',
       '(',
