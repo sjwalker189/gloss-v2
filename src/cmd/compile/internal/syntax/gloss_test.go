@@ -117,6 +117,20 @@ func TestGlossExprs(t *testing.T) {
 		{`a |> f + 1`, `a |> f + 1`},
 		{`x |> f == y`, `x |> f == y`},
 
+		// ?T, optional chaining and ??
+		{`(u ?*User) => u`, `(u ?*User) => u`},
+		{`(n ??int) => n`, `(n ??int) => n`},
+		{`u?.name`, `u?.name`},
+		{`u?.address?.city`, `u?.address?.city`},
+		{`u?.greet(1).x[0]`, `u?.greet(1).x[0]`},
+		{`t?.0`, `t?.0`},
+		{`f()?.x`, `f()?.x`},
+		{`f()? .x`, `(f()?).x`},
+		{`(x?).f`, `(x?).f`},
+		{`u?.name ?? "anon"`, `u?.name ?? "anon"`},
+		{`a ?? b ?? c`, `a ?? b ?? c`},
+		{`a ?? b == c`, `a ?? b == c`},
+
 		// soft keywords are ordinary names elsewhere
 		{`cast`, `cast`},
 		{`auto_cast`, `auto_cast`},

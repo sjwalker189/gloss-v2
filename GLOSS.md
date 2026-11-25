@@ -133,7 +133,7 @@ fn handle(r Request) {
 }
 
 // Pointers are Go's, but never nil; parameters are immutable
-var next Option<*Counter>                // an absent pointer is explicit
+var next ?*Counter                       // an absent pointer is explicit: ?T is Option<T>
 c := &Counter()
 c.inc()
 
@@ -162,7 +162,7 @@ fn validate(o Order) Result<Order, error> { todo "check stock levels" }
 | Sized numbers | written as in Odin: `i8` `i16` `i32` `i64`, `u8` `u16` `u32` `u64`, `f32` `f64` (Go's `int32`, `uint8`, `float64`, ...); `int`, `uint`, `uintptr`, `byte` (`u8`), `rune` (`i32`) and `complex64`/`complex128` keep their names. There is no `char`: a string's bytes are `u8`, its code points `rune`. Messages and `%T` use the short names; `reflect`'s kinds are `reflect.i32` and so on. Predeclared in Gloss code only |
 | `void` | the unit type, Go's `struct{}` (and printed `void`); its value is `void()`, and a variant whose payload is `void` is constructed and matched without arguments: `Result<void, error>`, `Ok()` and the pattern `Ok()`. A predeclared name in Gloss code only |
 | Enums | `enum T { ... }`: unit `V`, tuple `V(T, U)` and struct `V(f T, g U)` variants, constructed `V(a, b)` or `V(f: a, g: b)`; generic enums; methods in the braces; `T.V`, or `V` alone where the type is expected (including arguments and `==` operands; `.V` also works); recursive enums hold pointers (`Add(&l, &r)`); the zero value is the first variant (`None` for `Option`) |
-| Pointers | Go's `*T`, `&x` (of any variable, field or element), `*p` and `mut fn` methods; `&T(...)` makes a new value (there is no `new`). A pointer is never nil in Gloss code: `nil` is not a pointer, an absent one is `Option<*T>`, and a type holding a pointer has no zero value, so `var x T` needs a value, a constructor must give pointer fields, `make([]*T, n)` must be empty (`make([]*T, 0, n)`), and a map of pointers is read with `Map(m).get(k)`. The standard library (`gloss/...`) is exempt: ported from Go, it still uses nil pointers, so a pointer it returns may be nil, and its types keep Go's zero values. `&` of a value that isn't a variable boxes a copy (`&f(x)`, `&0`, `&int(0)`). There is no `Ref` |
+| Pointers | Go's `*T`, `&x` (of any variable, field or element), `*p` and `mut fn` methods; `&T(...)` makes a new value (there is no `new`). A pointer is never nil in Gloss code: `nil` is not a pointer, an absent one is `?*T` (`Option<*T>`, stored as the bare pointer with nil for `None`), and a type holding a pointer has no zero value, so `var x T` needs a value, a constructor must give pointer fields, `make([]*T, n)` must be empty (`make([]*T, 0, n)`), and a map of pointers is read with `Map(m).get(k)`. The standard library (`gloss/...`) is exempt: ported from Go, it still uses nil pointers, so a pointer it returns may be nil, and its types keep Go's zero values. `&` of a value that isn't a variable boxes a copy (`&f(x)`, `&0`, `&int(0)`). There is no `Ref` |
 | Immutable parameters | parameters and `self` can't be assigned or changed in place (`p.x = 1`, `n++`); local variables can. What a parameter points to can change: the value of a `*T`, and the elements of slices and maps, so a `mut fn` changes the value through `self`. A `mut fn` can be called on a local variable (it takes its address) |
 | Shadowing `:=` | when no name on the left of `:=` is new, it declares new variables that shadow the old ones for the rest of the block, possibly of other types: `srv := connect(srv)`; when some name is new, the others are assigned, as in Go |
 | Patterns in `if` and `for` | `if pattern := x { ... } else ...`: the block runs if the enum, tuple or union value `x` matches the pattern (a pattern rather than plain names on the left of `:=`), with its bindings in scope; need not be exhaustive. `for pattern := x { ... }` loops while `x` matches |
@@ -172,6 +172,7 @@ fn validate(o Order) Result<Order, error> { todo "check stock levels" }
 | Union constraints | a union type used as a constraint is the set of its members: `type State = Pending \| Connected`; `type Server<T State> struct { state T }` |
 | Match | `match x { p => v, p if guard => v, a \| b => v, _ => v }` takes enums, tuples and unions apart by patterns; `V(a, b)` binds payloads in order, `V(f: p)` by field name, bare `V` matches any payload; nested patterns, guards, exhaustiveness checking. An expression; as a statement an arm is a statement or a block (`Quit => return`, `Move(x, y) => { ... }`), and a statement arm ends at the newline (or a comma ending the line). `default =>` is an error: the catch-all is `_ =>`. `match (a, b)` matches a tuple (`match(a, b)` is a call), and `match` is still an ordinary name elsewhere. A match without `_` must be exhaustive, so one whose arms all return ends a function like a `return`. A `switch` with patterns works the same way |
 | Switch expressions | `switch x { case v: e ... }` as an expression, for values and conditions |
+| `?T`, `?.`, `??` | `?T` is `Option<T>` (`??T` is `Option<Option<T>>`). `x?.f...` is `None` when the Option `x` is, and otherwise `Some` of the rest of the chain (fields, methods, indexes) applied to its value; a chain whose value is itself an Option doesn't nest, and one whose method has no result is a statement. `x ?? y` is `x`'s value or else `y`, evaluated only when needed; with `y` an Option like `x`, it is the first with a value. `(x?).f` returns early, as `?` does. An enum with an empty first variant and a second holding one pointer (`Option<*T>`) is stored as the pointer |
 | `?` | on `Result`/`Option` (any enum with `Ok`/`Err` or `Some`/`None`) and on `error` values; works in functions returning `Result`, `Option` or `(..., error)` |
 | Unions | `A \| B \| nil`; implicit membership and widening; `x is T`; `u == nil`; narrowing in switches, `if` and `&&` chains; `[T A \| B]` is still a Go type-set constraint |
 | Collection methods | iteration is lazy: a List's `map`, `filter`, `flatMap` and `reverse`, and a Map's `keys`, `values` and `entries`, return a `Seq`, whose `map`, `filter`, `flatMap`, `take` and `skip` add steps; nothing runs until it is consumed by `collect()` (a List), `reduce`, `forEach`, `find`, `any`, `all`, `count`, `first` or a `for` loop. Lists also have `reduce`, `forEach` (with the index), `find`, `findIndex`, `any`, `all`, `count`, `first`, `last`, `get(i)` (an Option), `isEmpty`, `contains(x)` and `indexOf(x)` (an Option; elements compare as `matches` does), `take` and `skip` (a Seq), `concat`, `sorted(cmp)` (a sorted copy), `groupBy` (a plain `map[K, []T]`) and `iter()`, and Maps `get`. `mut fn` methods change a List in place: `push(xs...)`, `pop()` (an Option), `insert(i, xs...)`, `removeAt(i)` (an Option), `remove(x)`, `retain(f)`, `clear()` and `sort(cmp)` (stable). A slice has all of a List's methods: on a slice variable a `mut fn` changes the variable, `xs.push(3)`; on a parameter, a map element or a call's result it is an error. Chains with arrow-function literals are expanded by the compiler into a single loop, so they compile like hand-written loops |
@@ -197,7 +198,7 @@ layer between Gloss and Go):
 | Removed | Instead |
 |---|---|
 | `new` | `&T(...)` |
-| `nil` as a pointer | `Option<*T>`; pointers are never nil |
+| `nil` as a pointer | `?*T` (`Option<*T>`); pointers are never nil |
 | Changing parameters and receivers | a local copy, a new value returned, a pointer, or a `mut fn` |
 | `type T struct {...}`, methods `fn (r T) m()` | `struct T { ... fn m() ... }` with `self` |
 | Renamed and dot imports, `import f "fmt"` | `import "fmt" as f`, `import "fmt" as { names }`, `import "fmt" as *` |
@@ -399,7 +400,7 @@ STOCK_GOROOT=/path/to/go1.27 misc/gloss/goequiv.bash  # Go code compiles exactly
 | Parser (`GlossMode`, new nodes) | `src/cmd/compile/internal/syntax` (`gloss_test.go`) |
 | Type checking | `src/cmd/compile/internal/types2/gloss*.go`, hooks marked `Gloss` |
 | Keyword type declarations, methods in braces | `syntax/gloss_decls.go` |
-| Lowering to Go syntax (patterns, `?`, switch expressions, context) | `types2/gloss_lower.go`, `gloss_flatten.go`, `gloss_context.go` |
+| Lowering to Go syntax (patterns, `?`, `?.`, `??`, switch expressions, context) | `types2/gloss_lower.go`, `gloss_flatten.go`, `gloss_chain.go`, `gloss_context.go` |
 | Migration to v1 | `glosstool v1` (`src/cmd/compile/glosstool/v1*.go`) |
 | Lowering to IR (spread, tuples, enums, unions, casts) | `src/cmd/compile/internal/noder` (`exprGloss*` codes) |
 | Implicit context storage | `src/runtime/gloss.go`, `g.glossctx` |

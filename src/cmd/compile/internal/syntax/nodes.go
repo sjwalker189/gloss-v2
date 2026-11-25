@@ -328,6 +328,24 @@ type (
 		expr
 	}
 
+	// Gloss: X?.Sel..., optional chaining. X is an Option. Body is
+	// the rest of the chain (.Sel and the selectors, indexes and calls
+	// after it), applied to Var, which stands for X's Some value. If X
+	// is None, so is the chain; otherwise the chain is Body's value,
+	// wrapped in Some unless it is an Option itself.
+	ChainExpr struct {
+		X    Expr
+		Var  *Name // named "?"
+		Body Expr
+		expr
+	}
+
+	// Gloss: ?Elem, short for Option<Elem>.
+	OptionType struct {
+		Elem Expr
+		expr
+	}
+
 	// Gloss: `text${x}text...`
 	// A template literal: Parts are the texts between the
 	// expressions (len(Parts) == len(Exprs)+1), with \${ replaced by ${.

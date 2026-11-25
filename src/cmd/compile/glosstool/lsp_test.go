@@ -703,3 +703,38 @@ func TestLSPMemberCompletionMidEdit(t *testing.T) {
 		}
 	}
 }
+
+func TestLSPOptionalChainCompletion(t *testing.T) {
+	if _, err := os.Stat(filepath.Join(goroot(), "bin", "gloss")); err != nil {
+		t.Skip("needs the built gloss toolchain")
+	}
+	for _, line := range []string{"\tu?.", "\tu?.na", "\t_ = u?.address?."} {
+		src := "struct Address { city string }\n\nstruct User {\n\tname string\n\taddress ?*Address\n\n\tfn greet() string { return self.name }\n}\n\nfn f(u ?*User) {\n" + line + "\n}\n"
+		dir := t.TempDir()
+		os.Mkdir(filepath.Join(dir, ".git"), 0o777)
+		path := filepath.Join(dir, "main.gl")
+		os.WriteFile(path, []byte(src), 0o666)
+		uri := pathToURI(path)
+		c := startLSP(t)
+		c.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{"uri": uri, "languageId": "gloss", "version": 1, "text": src}})
+		res := c.call("textDocument/completion", map[string]any{"textDocument": map[string]any{"uri": uri}, "position": map[string]any{"line": 10, "character": len(line)}})
+		var items []struct{ Label string }
+		json.Unmarshal(res, &items)
+		got := map[string]bool{}
+		for _, it := range items {
+			got[it.Label] = true
+		}
+		want := []string{"name", "address", "greet"}
+		switch {
+		case strings.Contains(line, "address?."):
+			want = []string{"city"}
+		case strings.HasSuffix(line, "na"):
+			want = []string{"name"}
+		}
+		for _, w := range want {
+			if !got[w] {
+				t.Errorf("completion after %q: no %s in %v", line, w, items)
+			}
+		}
+	}
+}

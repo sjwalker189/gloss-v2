@@ -1218,6 +1218,13 @@ func (check *Checker) exprInternal(T *target, x *operand, e syntax.Expr, hint Ty
 		x.expr = e
 		return statement // like a call, x? may be used as a statement
 
+	case *syntax.ChainExpr:
+		check.chainExpr(x, e)
+		if !x.isValid() {
+			goto Error
+		}
+		return statement // like a call, x?.f() may be used as a statement
+
 	case *syntax.SpreadExpr:
 		check.use(e.X)
 		check.error(e, InvalidSyntaxTree, "spread element outside of composite literal")
@@ -1411,6 +1418,13 @@ func (check *Checker) exprInternal(T *target, x *operand, e syntax.Expr, hint Ty
 		}
 
 		// binary expression
+		if e.Op == syntax.Coalesce {
+			check.coalesce(x, e)
+			if !x.isValid() {
+				goto Error
+			}
+			break
+		}
 		check.binary(x, e, e.X, e.Y, e.Op)
 		if !x.isValid() {
 			goto Error

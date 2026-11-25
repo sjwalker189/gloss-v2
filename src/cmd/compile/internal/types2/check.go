@@ -153,6 +153,8 @@ type Checker struct {
 	reported       bool                          // an error was reported (see variantPattern)
 	switchExprs    map[*syntax.SwitchExpr]*switchExprInfo
 	tries          map[*syntax.TryExpr]*tryInfo
+	chains         map[*syntax.ChainExpr]*chainInfo   // Gloss: checked x?.f... chains
+	coalesces      map[*syntax.Operation]*coalesceInfo // Gloss: checked x ?? y
 	goResults      map[*syntax.CallExpr]Type      // calls whose (..., error) results are a Result
 	variantExprs   map[syntax.Expr]bool           // Gloss: expressions constructing enum values
 	sliceSpread    *syntax.SpreadExpr             // Gloss: last argument ...s spreading a slice (see glossArgList)

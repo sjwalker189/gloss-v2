@@ -310,7 +310,16 @@
 [
   "=>"
   "?"
+  "?."
+  "??"
 ] @operator
+
+(option_type
+  "?" @type)
+
+(call_expression
+  function: (optional_chain_expression
+    field: (field_identifier) @function.method.call))
 
 (spread_element
   "..." @operator)

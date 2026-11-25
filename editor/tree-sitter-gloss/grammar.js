@@ -228,7 +228,10 @@ module.exports = grammar(Go, {
 
     _type: ($, original) => choice(original, $.union_type),
 
-    _simple_type: ($, original) => choice(original, $.enum_type, $.tuple_type),
+    _simple_type: ($, original) => choice(original, $.enum_type, $.tuple_type, $.option_type),
+
+    // ?T, short for Option<T>
+    option_type: $ => prec(PREC.unary, seq('?', field('element', $._type))),
 
     // int | string | nil
     union_type: $ => prec.left(seq(
@@ -308,6 +311,8 @@ module.exports = grammar(Go, {
       $.tuple_index_expression,
       $.implicit_selector,
       $.try_expression,
+      $.optional_chain_expression,
+      $.coalesce_expression,
       $.switch_expression,
       $.is_expression,
       $.cast_expression,
@@ -564,6 +569,23 @@ module.exports = grammar(Go, {
     try_expression: $ => prec(PREC.primary, seq(
       field('operand', $._expression),
       '?',
+    )),
+
+    // user?.address: None if user is None
+    optional_chain_expression: $ => prec(PREC.primary, seq(
+      field('operand', $._expression),
+      '?.',
+      field('field', choice(
+        alias(reserved('properties', $.identifier), $.field_identifier),
+        $.int_literal,
+      )),
+    )),
+
+    // name ?? "anon": the Option's value, or else the default
+    coalesce_expression: $ => prec.left(1, seq(
+      field('left', $._expression),
+      '??',
+      field('right', $._expression),
     )),
 
     // x is string

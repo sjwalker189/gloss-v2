@@ -601,8 +601,13 @@ func (s *server) completion(path string, p position) any {
 
 	rest := strings.TrimSuffix(before, prefix)
 	if strings.HasSuffix(rest, ".") {
-		// x.prefix: find the operand before the dot.
+		// x.prefix: find the operand before the dot. In x?.prefix, an
+		// optional chain, the members are those of x's Some value.
 		col := len(rest) - 1
+		chain := strings.HasSuffix(rest, "?.")
+		if chain {
+			col--
+		}
 		n := ps.nameAt(path, position{p.Line, col - 1})
 		if n == nil {
 			return items
@@ -633,6 +638,13 @@ func (s *server) completion(path string, p position) any {
 		}
 		if typ == nil {
 			return items
+		}
+		if chain {
+			elem, ok := types2.GlossOptionElem(typ)
+			if !ok {
+				return items
+			}
+			typ = elem
 		}
 		for _, o := range members(typ) {
 			add(glossName(o), objectKind(o), glossDetail(o, qual))

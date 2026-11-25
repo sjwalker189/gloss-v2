@@ -1549,6 +1549,32 @@ loop:
 			p.next()
 			x = t
 
+		case _QDot:
+			// Gloss: x?.f..., optional chaining: the rest of the chain
+			// applies to x's Some value.
+			c := new(ChainExpr)
+			c.pos = pos
+			c.X = x
+			c.Var = NewName(pos, "?")
+			p.next()
+			t := new(SelectorExpr)
+			t.pos = pos
+			t.X = c.Var
+			switch {
+			case p.tok == _Name:
+				t.Sel = p.name()
+			case p.tok == _Literal && p.kind == IntLit:
+				// x?.0, a tuple element
+				t.Sel = NewName(p.pos(), p.lit)
+				p.next()
+			default:
+				p.syntaxError("expected name after ?.")
+				t.Sel = NewName(p.pos(), "_")
+			}
+			c.Body = p.pexpr(t, keep_parens)
+			x = c
+			break loop
+
 		case _Literal:
 			// Gloss: x.0 is scanned as x followed by the literal .0.
 			if !p.gloss || !isTupleIndexLit(p.lit, p.kind) {
@@ -1862,6 +1888,29 @@ func (p *parser) typeOrNil1() Expr {
 		// ptrtype
 		p.next()
 		return newIndirect(pos, p.type_())
+
+	case _Question:
+		// Gloss: ?T, an Option
+		if p.gloss {
+			p.next()
+			t := new(OptionType)
+			t.pos = pos
+			t.Elem = p.type_()
+			return t
+		}
+
+	case _Operator:
+		// Gloss: ??T, scanned as the operator ??
+		if p.gloss && p.op == Coalesce {
+			p.next()
+			inner := new(OptionType)
+			inner.pos = MakePos(pos.Base(), pos.Line(), pos.Col()+1)
+			inner.Elem = p.type_()
+			t := new(OptionType)
+			t.pos = pos
+			t.Elem = inner
+			return t
+		}
 
 	case _Arrow:
 		// recvchantype
@@ -4051,7 +4100,8 @@ func (p *parser) arrowAhead() bool {
 			return false
 		case _Operator:
 			// Gloss: the < and > of type arguments, (m Map<K, V>) => ...
-			if op := p.ahead[i].op; depth == 0 && op != Lss && op != Gtr && op != Shr {
+			// and ??T, an Option of an Option.
+			if op := p.ahead[i].op; depth == 0 && op != Lss && op != Gtr && op != Shr && op != Coalesce {
 				return false
 			}
 		case _Literal, _AssignOp, _IncOp, _Assign, _Define, _Semi, _Colon, _FatArrow:

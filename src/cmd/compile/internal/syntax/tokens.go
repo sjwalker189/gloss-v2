@@ -72,6 +72,7 @@ const (
 	_FatArrow // =>
 	_Question // ?
 	_Rangle   // > (closing a type parameter or argument list; see parser.rangle)
+	_QDot     // ?.
 
 	// empty line comment to exclude it from .String
 	tokenCount //
@@ -160,6 +161,9 @@ const (
 
 	// precPipe (Gloss: between comparisons and additions, as in Gleam)
 	Pipe // |>
+
+	// precOrOr (Gloss: x ?? y, the value of the Option x or else y)
+	Coalesce // ??
 )
 
 // Operator precedences

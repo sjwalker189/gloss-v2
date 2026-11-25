@@ -73,7 +73,7 @@ func (s *server) semanticTokens(path string) any {
 			}
 		}
 		name, ok := n.(*syntax.Name)
-		if !ok || name.Value == "_" {
+		if !ok || name.Value == "_" || name.Value == "?" { // ?: x's value in x?.f
 			return true
 		}
 		obj := ps.objectOf(name)

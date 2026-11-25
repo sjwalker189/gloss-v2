@@ -201,6 +201,20 @@ redo:
 			goto redo
 		}
 		s.nextch()
+		switch s.ch {
+		case '?':
+			// x ?? y
+			s.nextch()
+			s.op, s.prec = Coalesce, precOrOr
+			s.tok = _Operator
+			return
+		case '.':
+			// x?.f: the . isn't the start of a number (x?.0 is the
+			// chained tuple index, scanned as ?. and 0).
+			s.nextch()
+			s.tok = _QDot
+			return
+		}
 		s.nlsemi = true
 		s.tok = _Question
 

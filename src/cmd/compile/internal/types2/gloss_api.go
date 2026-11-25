@@ -128,6 +128,13 @@ func (check *Checker) preludeConstructor(call *syntax.CallExpr, typ Type) {
 	}
 }
 
+// GlossOptionElem returns T if t is an Option<T> (an enum with variants
+// Some(T) and None).
+func GlossOptionElem(t Type) (Type, bool) {
+	_, elem, ok := optionSome(t)
+	return elem, ok
+}
+
 // GlossLongType returns Gloss's name of the sized numeric type Go names
 // name (i32 for int32), or "" if name isn't one.
 func GlossLongType(name string) string { return glossLongTypes[name] }

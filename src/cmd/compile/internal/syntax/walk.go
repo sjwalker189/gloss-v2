@@ -162,6 +162,13 @@ func (w walker) node(n Node) {
 	case *TryExpr:
 		w.node(n.X)
 
+	case *ChainExpr:
+		w.node(n.X)
+		w.node(n.Body)
+
+	case *OptionType:
+		w.node(n.Elem)
+
 	case *TemplateLit:
 		w.exprList(n.Exprs)
 

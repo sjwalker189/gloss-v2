@@ -313,6 +313,11 @@ func (check *Checker) typInternal(e0 syntax.Expr, def *TypeName) (T Type) {
 			return check.enumType(e)
 		}
 
+	case *syntax.OptionType:
+		if check.gloss() {
+			return check.optionTypeExpr(e)
+		}
+
 	case *syntax.UnionType:
 		if check.gloss() {
 			return check.unionTypeExpr(e.ElemList)

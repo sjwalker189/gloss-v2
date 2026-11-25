@@ -419,6 +419,16 @@ func (p *printer) printRawNode(n Node) {
 		p.print(_Lparen, n.X, _Rparen)
 
 	case *SelectorExpr:
+		if x, ok := n.X.(*Name); ok && x.Value == "?" {
+			// Gloss: the start of the body of x?.f (see ChainExpr)
+			p.print(_QDot, n.Sel)
+			break
+		}
+		if _, ok := n.X.(*TryExpr); ok {
+			// Gloss: (x?).f, not the optional chain x?.f
+			p.print(_Lparen, n.X, _Rparen, _Dot, n.Sel)
+			break
+		}
 		p.print(n.X, _Dot, n.Sel)
 
 	case *IndexExpr:
@@ -560,6 +570,13 @@ func (p *printer) printRawNode(n Node) {
 
 	case *TryExpr:
 		p.print(n.X, _Question)
+
+	case *ChainExpr:
+		// Body starts with a selector of Var, printed as ?.Sel.
+		p.print(n.X, n.Body)
+
+	case *OptionType:
+		p.print(_Question, n.Elem)
 
 	case *TemplateLit:
 		for i, part := range n.Parts {

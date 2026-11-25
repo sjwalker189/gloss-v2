@@ -42,6 +42,8 @@ func StartPos(n Node) Pos {
 			m = n.ElemList[0]
 		case *IsExpr:
 			m = n.X
+		case *ChainExpr:
+			m = n.X
 		// case *SpreadExpr:
 		// case *AutoCastExpr:
 		// case *TransmuteExpr:
@@ -217,6 +219,10 @@ func EndPos(n Node) Pos {
 		case *TryExpr:
 			p := EndPos(n.X)
 			return MakePos(p.Base(), p.Line(), p.Col()+1)
+		case *ChainExpr:
+			m = n.Body
+		case *OptionType:
+			m = n.Elem
 		case *SwitchExpr:
 			return n.Rbrace
 		case *TupleType:
