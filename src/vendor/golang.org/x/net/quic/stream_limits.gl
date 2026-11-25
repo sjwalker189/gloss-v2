@@ -1,0 +1,139 @@
+// Copyright 2023 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package quic
+
+import (
+	"context"
+)
+
+// Limits on the number of open streams.
+// Every connection has separate limits for bidirectional and unidirectional streams.
+//
+// Note that the MAX_STREAMS limit includes closed as well as open streams.
+// Closing a stream doesn't enable an endpoint to open a new one;
+// only an increase in the MAX_STREAMS limit does.
+
+// localStreamLimits are limits on the number of open streams created by us.
+struct localStreamLimits {
+	gate   gate
+	max    i64 // peer-provided MAX_STREAMS
+	opened i64 // number of streams opened by us, -1 when conn is closed
+
+	mut fn init() {
+		self.gate = newGate()
+	}
+
+	// open creates a new local stream, blocking until MAX_STREAMS quota is available.
+	mut fn open(ctx context.Context, c *Conn) (num i64, err error) {
+		// TODO: Send a STREAMS_BLOCKED when blocked.
+		if err := self.gate.waitAndLock(ctx); err != nil {
+			return 0, err
+		}
+		defer self.unlock()
+		if self.opened < 0 {
+			return 0, errConnClosed
+		}
+		num = self.opened
+		self.opened++
+		return num, nil
+	}
+
+	// unlock is a wrapper around lim.gate.unlock. This should be used in lieu of
+	// lim.gate.unlock directly so that out gate-state-setting logic is consistent
+	// across multiple calls.
+	mut fn unlock() {
+		self.gate.unlock(self.opened < self.max)
+	}
+
+	// wasOpened reports whether the given stream was opened by us.
+	mut fn wasOpened(num i64) bool {
+		self.gate.lock()
+		defer self.unlock()
+		return num < self.opened
+	}
+
+	// connHasClosed indicates the connection has been closed, locally or by the peer.
+	mut fn connHasClosed() {
+		self.gate.lock()
+		self.opened = -1
+		self.unlock()
+	}
+
+	// setMax sets the MAX_STREAMS provided by the peer.
+	mut fn setMax(maxStreams i64) {
+		self.gate.lock()
+		self.max = max(self.max, maxStreams)
+		self.unlock()
+	}
+}
+
+// remoteStreamLimits are limits on the number of open streams created by the peer.
+struct remoteStreamLimits {
+	max     i64   // last MAX_STREAMS sent to the peer
+	opened  i64   // number of streams opened by the peer (including subsequently closed ones)
+	closed  i64   // number of peer streams in the "closed" state
+	maxOpen i64   // how many streams we want to let the peer simultaneously open
+	sendMax sentVal // set when we should send MAX_STREAMS
+
+	mut fn init(maxOpen i64) {
+		self.maxOpen = maxOpen
+		self.max = min(maxOpen, implicitStreamLimit) // initial limit sent in transport parameters
+		self.opened = 0
+	}
+
+	// open handles the peer opening a new stream.
+	mut fn open(id streamID) error {
+		num := id.num()
+		if num >= self.max {
+			return localTransportError{
+				code:   errStreamLimit,
+				reason: "stream limit exceeded",
+			}
+		}
+		if num >= self.opened {
+			self.opened = num + 1
+			self.maybeUpdateMax()
+		}
+		return nil
+	}
+
+	// close handles the peer closing an open stream.
+	mut fn close() {
+		self.closed++
+		self.maybeUpdateMax()
+	}
+
+	// maybeUpdateMax updates the MAX_STREAMS value we will send to the peer.
+	mut fn maybeUpdateMax() {
+		newMax := min(
+			// Max streams the peer can have open at once.
+			self.closed+self.maxOpen,
+			// Max streams the peer can open with a single frame.
+			self.opened+implicitStreamLimit,
+		)
+		avail := self.max - self.opened
+		if newMax > self.max && (avail < 8 || newMax-self.max >= 2*avail) {
+			// If the peer has less than 8 streams, or if increasing the peer's
+			// stream limit would double it, then send a MAX_STREAMS.
+			self.max = newMax
+			self.sendMax.setUnsent()
+		}
+	}
+
+	// appendFrame appends a MAX_STREAMS frame to the current packet, if necessary.
+	//
+	// It returns true if no more frames need appending,
+	// false if not everything fit in the current packet.
+	mut fn appendFrame(w *packetWriter, typ streamType, pnum packetNumber, pto bool) bool {
+		if self.sendMax.shouldSendPTO(pto) {
+			if !w.appendMaxStreamsFrame(typ, self.max) {
+				return false
+			}
+			self.sendMax.setSent(pnum)
+		}
+		return true
+	}
+}
+

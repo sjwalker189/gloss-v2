@@ -1,0 +1,634 @@
+// Copyright 2023 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package quic
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"time"
+)
+
+extend Conn {
+	mut fn handleDatagram(now time.Time, dgram *datagram) (handled bool) {
+		if !self.localAddr.IsValid() {
+			// We don't have any way to tell in the general case what address we're
+			// sending packets from. Set our address from the destination address of
+			// the first packet received from the peer.
+			self.localAddr = dgram.localAddr
+		}
+		if dgram.peerAddr.IsValid() && dgram.peerAddr != self.peerAddr {
+			if self.side == clientSide {
+				// "If a client receives packets from an unknown server address,
+				// the client MUST discard these packets."
+				// https://www.rfc-editor.org/rfc/rfc9000#section-9-6
+				return false
+			}
+			// We currently don't support connection migration,
+			// so for now the server also drops packets from an unknown address.
+			return false
+		}
+		buf := dgram.b
+		self.loss.datagramReceived(now, len(buf))
+		if self.isDraining() {
+			return false
+		}
+		for len(buf) > 0 {
+			var n int
+			ptype := getPacketType(buf)
+			switch ptype {
+			case packetTypeInitial:
+				if self.side == serverSide && len(dgram.b) < paddedInitialDatagramSize {
+					// Discard client-sent Initial packets in too-short datagrams.
+					// https://www.rfc-editor.org/rfc/rfc9000#section-14.1-4
+					return false
+				}
+				n = self.handleLongHeader(now, dgram, ptype, initialSpace, self.keysInitial.r, buf)
+			case packetTypeHandshake:
+				n = self.handleLongHeader(now, dgram, ptype, handshakeSpace, self.keysHandshake.r, buf)
+			case packetType1RTT:
+				n = self.handle1RTT(now, dgram, buf)
+			case packetTypeRetry:
+				self.handleRetry(now, buf)
+				return true
+			case packetTypeVersionNegotiation:
+				self.handleVersionNegotiation(now, buf)
+				return true
+			default:
+				n = -1
+			}
+			if n <= 0 {
+				// We don't expect to get a stateless reset with a valid
+				// destination connection ID, since the sender of a stateless
+				// reset doesn't know what the connection ID is.
+				//
+				// We're required to perform this check anyway.
+				//
+				// "[...] the comparison MUST be performed when the first packet
+				// in an incoming datagram [...] cannot be decrypted."
+				// https://www.rfc-editor.org/rfc/rfc9000#section-10.3.1-2
+				if len(buf) == len(dgram.b) && len(buf) > statelessResetTokenLen {
+					var token statelessResetToken
+					copy(token[:], buf[len(buf)-len(token):])
+					if self.handleStatelessReset(now, token) {
+						return true
+					}
+				}
+				// Invalid data at the end of a datagram is ignored.
+				return false
+			}
+			self.idleHandlePacketReceived(now)
+			buf = buf[n:]
+		}
+		return true
+	}
+
+	mut fn handleLongHeader(now time.Time, dgram *datagram, ptype packetType, space numberSpace, k fixedKeys, buf []byte) int {
+		if !k.isSet() {
+			return skipLongHeaderPacket(buf)
+		}
+
+		pnumMax := self.acks[space].largestSeen()
+		p, n := parseLongHeaderPacket(buf, k, pnumMax)
+		if n < 0 {
+			return -1
+		}
+		if buf[0]&reservedLongBits != 0 {
+			// Reserved header bits must be 0.
+			// https://www.rfc-editor.org/rfc/rfc9000#section-17.2-8.2.1
+			self.abort(now, localTransportError{
+				code:   errProtocolViolation,
+				reason: "reserved header bits are not zero",
+			})
+			return -1
+		}
+		if p.version != quicVersion1 {
+			// The peer has changed versions on us mid-handshake?
+			self.abort(now, localTransportError{
+				code:   errProtocolViolation,
+				reason: "protocol version changed during handshake",
+			})
+			return -1
+		}
+
+		if !self.acks[space].shouldProcess(p.num) {
+			return n
+		}
+
+		if logPackets {
+			logInboundLongPacket(self, p)
+		}
+		if self.logEnabled(QLogLevelPacket) {
+			self.logLongPacketReceived(p, buf[:n])
+		}
+		self.connIDState.handlePacket(self, p.ptype, p.srcConnID)
+		ackEliciting := self.handleFrames(now, dgram, ptype, space, p.payload)
+		self.acks[space].receive(now, space, p.num, ackEliciting, dgram.ecn)
+		if p.ptype == packetTypeHandshake && self.side == serverSide {
+			self.loss.validateClientAddress()
+
+			// "[...] a server MUST discard Initial keys when it first successfully
+			// processes a Handshake packet [...]"
+			// https://www.rfc-editor.org/rfc/rfc9001#section-4.9.1-2
+			self.discardKeys(now, initialSpace)
+		}
+		return n
+	}
+
+	mut fn handle1RTT(now time.Time, dgram *datagram, buf []byte) int {
+		if !self.keysAppData.canRead() {
+			// 1-RTT packets extend to the end of the datagram,
+			// so skip the remainder of the datagram if we can't parse this.
+			return len(buf)
+		}
+
+		pnumMax := self.acks[appDataSpace].largestSeen()
+		p, err := parse1RTTPacket(buf, &self.keysAppData, connIDLen, pnumMax)
+		if err != nil {
+			// A localTransportError terminates the connection.
+			// Other errors indicate an unparsable packet, but otherwise may be ignored.
+			if _, ok := err.(localTransportError); ok {
+				self.abort(now, err)
+			}
+			return -1
+		}
+		if buf[0]&reserved1RTTBits != 0 {
+			// Reserved header bits must be 0.
+			// https://www.rfc-editor.org/rfc/rfc9000#section-17.3.1-4.8.1
+			self.abort(now, localTransportError{
+				code:   errProtocolViolation,
+				reason: "reserved header bits are not zero",
+			})
+			return -1
+		}
+
+		if !self.acks[appDataSpace].shouldProcess(p.num) {
+			return len(buf)
+		}
+
+		if logPackets {
+			logInboundShortPacket(self, p)
+		}
+		if self.logEnabled(QLogLevelPacket) {
+			self.log1RTTPacketReceived(p, buf)
+		}
+		ackEliciting := self.handleFrames(now, dgram, packetType1RTT, appDataSpace, p.payload)
+		self.acks[appDataSpace].receive(now, appDataSpace, p.num, ackEliciting, dgram.ecn)
+		return len(buf)
+	}
+
+	mut fn handleRetry(now time.Time, pkt []byte) {
+		if self.side != clientSide {
+			return // clients don't send Retry packets
+		}
+		// "After the client has received and processed an Initial or Retry packet
+		// from the server, it MUST discard any subsequent Retry packets that it receives."
+		// https://www.rfc-editor.org/rfc/rfc9000#section-17.2.5.2-1
+		if !self.keysInitial.canRead() {
+			return // discarded Initial keys, connection is already established
+		}
+		if self.acks[initialSpace].seen.numRanges() != 0 {
+			return // processed at least one packet
+		}
+		if self.retryToken != nil {
+			return // received a Retry already
+		}
+		// "Clients MUST discard Retry packets that have a Retry Integrity Tag
+		// that cannot be validated."
+		// https://www.rfc-editor.org/rfc/rfc9000#section-17.2.5.2-2
+		p, ok := parseRetryPacket(pkt, self.connIDState.originalDstConnID)
+		if !ok {
+			return
+		}
+		// "A client MUST discard a Retry packet with a zero-length Retry Token field."
+		// https://www.rfc-editor.org/rfc/rfc9000#section-17.2.5.2-2
+		if len(p.token) == 0 {
+			return
+		}
+		self.retryToken = cloneBytes(p.token)
+		self.connIDState.handleRetryPacket(p.srcConnID)
+		self.keysInitial = initialKeys(p.srcConnID, self.side)
+		// We need to resend any data we've already sent in Initial packets.
+		// We must not reuse already sent packet numbers.
+		self.loss.discardPackets(initialSpace, self.log, self.handleAckOrLoss)
+		// TODO: Discard 0-RTT packets as well, once we support 0-RTT.
+		if self.testHooks != nil {
+			self.testHooks.init(false)
+		}
+	}
+
+	mut fn handleVersionNegotiation(now time.Time, pkt []byte) {
+		if self.side != clientSide {
+			return // servers don't handle Version Negotiation packets
+		}
+		// "A client MUST discard any Version Negotiation packet if it has
+		// received and successfully processed any other packet [...]"
+		// https://www.rfc-editor.org/rfc/rfc9000#section-6.2-2
+		if !self.keysInitial.canRead() {
+			return // discarded Initial keys, connection is already established
+		}
+		if self.acks[initialSpace].seen.numRanges() != 0 {
+			return // processed at least one packet
+		}
+		_, srcConnID, versions := parseVersionNegotiation(pkt)
+		if len(self.connIDState.remote) < 1 || !bytes.Equal(self.connIDState.remote[0].cid, srcConnID) {
+			return // Source Connection ID doesn't match what we sent
+		}
+		for len(versions) >= 4 {
+			ver := binary.BigEndian.Uint32(versions)
+			if ver == 1 {
+				// "A client MUST discard a Version Negotiation packet that lists
+				// the QUIC version selected by the client."
+				// https://www.rfc-editor.org/rfc/rfc9000#section-6.2-2
+				return
+			}
+			versions = versions[4:]
+		}
+		// "A client that supports only this version of QUIC MUST
+		// abandon the current connection attempt if it receives
+		// a Version Negotiation packet, [with the two exceptions handled above]."
+		// https://www.rfc-editor.org/rfc/rfc9000#section-6.2-2
+		self.abortImmediately(now, errVersionNegotiation)
+	}
+
+	mut fn handleFrames(now time.Time, dgram *datagram, ptype packetType, space numberSpace, payload []byte) (ackEliciting bool) {
+		if len(payload) == 0 {
+			// "An endpoint MUST treat receipt of a packet containing no frames
+			// as a connection error of type PROTOCOL_VIOLATION."
+			// https://www.rfc-editor.org/rfc/rfc9000#section-12.4-3
+			self.abort(now, localTransportError{
+				code:   errProtocolViolation,
+				reason: "packet contains no frames",
+			})
+			return false
+		}
+		// frameOK verifies that ptype is one of the packets in mask.
+		frameOK := fn(c *Conn, ptype, mask packetType) (ok bool) {
+			if ptype&mask == 0 {
+				// "An endpoint MUST treat receipt of a frame in a packet type
+				// that is not permitted as a connection error of type
+				// PROTOCOL_VIOLATION."
+				// https://www.rfc-editor.org/rfc/rfc9000#section-12.4-3
+				c.abort(now, localTransportError{
+					code:   errProtocolViolation,
+					reason: "frame not allowed in packet",
+				})
+				return false
+			}
+			return true
+		}
+		// Packet masks from RFC 9000 Table 3.
+		// https://www.rfc-editor.org/rfc/rfc9000#table-3
+		const (
+			IH_1 = packetTypeInitial | packetTypeHandshake | packetType1RTT
+			__01 = packetType0RTT | packetType1RTT
+			___1 = packetType1RTT
+		)
+		hasCrypto := false
+		for len(payload) > 0 {
+			switch payload[0] {
+			case frameTypePadding, frameTypeAck, frameTypeAckECN,
+				frameTypeConnectionCloseTransport, frameTypeConnectionCloseApplication:
+			default:
+				ackEliciting = true
+			}
+			n := -1
+			switch payload[0] {
+			case frameTypePadding:
+				// PADDING is OK in all spaces.
+				n = 1
+			case frameTypePing:
+				// PING is OK in all spaces.
+				//
+				// A PING frame causes us to respond with an ACK by virtue of being
+				// an ack-eliciting frame, but requires no other action.
+				n = 1
+			case frameTypeAck, frameTypeAckECN:
+				if !frameOK(self, ptype, IH_1) {
+					return
+				}
+				n = self.handleAckFrame(now, space, payload)
+			case frameTypeResetStream:
+				if !frameOK(self, ptype, __01) {
+					return
+				}
+				n = self.handleResetStreamFrame(now, space, payload)
+			case frameTypeStopSending:
+				if !frameOK(self, ptype, __01) {
+					return
+				}
+				n = self.handleStopSendingFrame(now, space, payload)
+			case frameTypeCrypto:
+				if !frameOK(self, ptype, IH_1) {
+					return
+				}
+				hasCrypto = true
+				n = self.handleCryptoFrame(now, space, payload)
+			case frameTypeNewToken:
+				if !frameOK(self, ptype, ___1) {
+					return
+				}
+				_, n = consumeNewTokenFrame(payload)
+			case 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f: // STREAM
+				if !frameOK(self, ptype, __01) {
+					return
+				}
+				n = self.handleStreamFrame(now, space, payload)
+			case frameTypeMaxData:
+				if !frameOK(self, ptype, __01) {
+					return
+				}
+				n = self.handleMaxDataFrame(now, payload)
+			case frameTypeMaxStreamData:
+				if !frameOK(self, ptype, __01) {
+					return
+				}
+				n = self.handleMaxStreamDataFrame(now, payload)
+			case frameTypeMaxStreamsBidi, frameTypeMaxStreamsUni:
+				if !frameOK(self, ptype, __01) {
+					return
+				}
+				n = self.handleMaxStreamsFrame(now, payload)
+			case frameTypeDataBlocked:
+				if !frameOK(self, ptype, __01) {
+					return
+				}
+				_, n = consumeDataBlockedFrame(payload)
+			case frameTypeStreamsBlockedBidi, frameTypeStreamsBlockedUni:
+				if !frameOK(self, ptype, __01) {
+					return
+				}
+				_, _, n = consumeStreamsBlockedFrame(payload)
+			case frameTypeStreamDataBlocked:
+				if !frameOK(self, ptype, __01) {
+					return
+				}
+				_, _, n = consumeStreamDataBlockedFrame(payload)
+			case frameTypeNewConnectionID:
+				if !frameOK(self, ptype, __01) {
+					return
+				}
+				n = self.handleNewConnectionIDFrame(now, space, payload)
+			case frameTypeRetireConnectionID:
+				if !frameOK(self, ptype, __01) {
+					return
+				}
+				n = self.handleRetireConnectionIDFrame(now, space, payload)
+			case frameTypePathChallenge:
+				if !frameOK(self, ptype, __01) {
+					return
+				}
+				n = self.handlePathChallengeFrame(now, dgram, space, payload)
+			case frameTypePathResponse:
+				if !frameOK(self, ptype, ___1) {
+					return
+				}
+				n = self.handlePathResponseFrame(now, space, payload)
+			case frameTypeConnectionCloseTransport:
+				// Transport CONNECTION_CLOSE is OK in all spaces.
+				n = self.handleConnectionCloseTransportFrame(now, payload)
+			case frameTypeConnectionCloseApplication:
+				if !frameOK(self, ptype, __01) {
+					return
+				}
+				n = self.handleConnectionCloseApplicationFrame(now, payload)
+			case frameTypeHandshakeDone:
+				if !frameOK(self, ptype, ___1) {
+					return
+				}
+				n = self.handleHandshakeDoneFrame(now, space, payload)
+			}
+			if n < 0 {
+				self.abort(now, localTransportError{
+					code:   errFrameEncoding,
+					reason: "frame encoding error",
+				})
+				return false
+			}
+			payload = payload[n:]
+		}
+		if hasCrypto {
+			// Process TLS events after handling all frames in a packet.
+			// TLS events can cause us to drop state for a number space,
+			// so do that last, to avoid handling frames differently
+			// depending on whether they come before or after a CRYPTO frame.
+			if err := self.handleTLSEvents(now); err != nil {
+				self.abort(now, err)
+			}
+		}
+		return ackEliciting
+	}
+
+	mut fn handleAckFrame(now time.Time, space numberSpace, payload []byte) int {
+		self.loss.receiveAckStart()
+		largest, ackDelay, ecn, n := consumeAckFrame(payload, fn(rangeIndex int, start, end packetNumber) {
+			if err := self.loss.receiveAckRange(now, space, rangeIndex, start, end, self.handleAckOrLoss); err != nil {
+				self.abort(now, err)
+				return
+			}
+		})
+		// TODO: Make use of ECN feedback.
+		// https://www.rfc-editor.org/rfc/rfc9000.html#section-19.3.2
+		_ = ecn
+		// Prior to receiving the peer's transport parameters, we cannot
+		// interpret the ACK Delay field because we don't know the ack_delay_exponent
+		// to apply.
+		//
+		// For servers, we should always know the ack_delay_exponent because the
+		// client's transport parameters are carried in its Initial packets and we
+		// won't send an ack-eliciting Initial packet until after receiving the last
+		// client Initial packet.
+		//
+		// For clients, we won't receive the server's transport parameters until handling
+		// its Handshake flight, which will probably happen after reading its ACK for our
+		// Initial packet(s). However, the peer's acknowledgement delay cannot reduce our
+		// adjusted RTT sample below min_rtt, and min_rtt is generally going to be set
+		// by the packet containing the ACK for our Initial flight. Therefore, the
+		// ACK Delay for an ACK in the Initial space is likely to be ignored anyway.
+		//
+		// Long story short, setting the delay to 0 prior to reading transport parameters
+		// is usually going to have no effect, will have only a minor effect in the rare
+		// cases when it happens, and there aren't any good alternatives anyway since we
+		// can't interpret the ACK Delay field without knowing the exponent.
+		var delay time.Duration
+		if self.peerAckDelayExponent >= 0 {
+			delay = ackDelay.Duration(u8(self.peerAckDelayExponent))
+		}
+		self.loss.receiveAckEnd(now, self.log, space, delay, self.handleAckOrLoss)
+		if space == appDataSpace {
+			self.keysAppData.handleAckFor(largest)
+		}
+		return n
+	}
+
+	mut fn handleMaxDataFrame(now time.Time, payload []byte) int {
+		maxData, n := consumeMaxDataFrame(payload)
+		if n < 0 {
+			return -1
+		}
+		self.streams.outflow.setMaxData(maxData)
+		return n
+	}
+
+	mut fn handleMaxStreamDataFrame(now time.Time, payload []byte) int {
+		id, maxStreamData, n := consumeMaxStreamDataFrame(payload)
+		if n < 0 {
+			return -1
+		}
+		if s := self.streamForFrame(now, id, sendStream); s != nil {
+			if err := s.handleMaxStreamData(maxStreamData); err != nil {
+				self.abort(now, err)
+				return -1
+			}
+		}
+		return n
+	}
+
+	mut fn handleMaxStreamsFrame(now time.Time, payload []byte) int {
+		styp, max, n := consumeMaxStreamsFrame(payload)
+		if n < 0 {
+			return -1
+		}
+		self.streams.localLimit[styp].setMax(max)
+		return n
+	}
+
+	mut fn handleResetStreamFrame(now time.Time, space numberSpace, payload []byte) int {
+		id, code, finalSize, n := consumeResetStreamFrame(payload)
+		if n < 0 {
+			return -1
+		}
+		if s := self.streamForFrame(now, id, recvStream); s != nil {
+			if err := s.handleReset(code, finalSize); err != nil {
+				self.abort(now, err)
+			}
+		}
+		return n
+	}
+
+	mut fn handleStopSendingFrame(now time.Time, space numberSpace, payload []byte) int {
+		id, code, n := consumeStopSendingFrame(payload)
+		if n < 0 {
+			return -1
+		}
+		if s := self.streamForFrame(now, id, sendStream); s != nil {
+			if err := s.handleStopSending(code); err != nil {
+				self.abort(now, err)
+			}
+		}
+		return n
+	}
+
+	mut fn handleCryptoFrame(now time.Time, space numberSpace, payload []byte) int {
+		off, data, n := consumeCryptoFrame(payload)
+		err := self.handleCrypto(now, space, off, data)
+		if err != nil {
+			self.abort(now, err)
+			return -1
+		}
+		return n
+	}
+
+	mut fn handleStreamFrame(now time.Time, space numberSpace, payload []byte) int {
+		id, off, fin, b, n := consumeStreamFrame(payload)
+		if n < 0 {
+			return -1
+		}
+		if s := self.streamForFrame(now, id, recvStream); s != nil {
+			if err := s.handleData(off, b, fin); err != nil {
+				self.abort(now, err)
+			}
+		}
+		return n
+	}
+
+	mut fn handleNewConnectionIDFrame(now time.Time, space numberSpace, payload []byte) int {
+		seq, retire, connID, resetToken, n := consumeNewConnectionIDFrame(payload)
+		if n < 0 {
+			return -1
+		}
+		if err := self.connIDState.handleNewConnID(self, seq, retire, connID, resetToken); err != nil {
+			self.abort(now, err)
+		}
+		return n
+	}
+
+	mut fn handleRetireConnectionIDFrame(now time.Time, space numberSpace, payload []byte) int {
+		seq, n := consumeRetireConnectionIDFrame(payload)
+		if n < 0 {
+			return -1
+		}
+		if err := self.connIDState.handleRetireConnID(self, seq); err != nil {
+			self.abort(now, err)
+		}
+		return n
+	}
+
+	mut fn handlePathChallengeFrame(now time.Time, dgram *datagram, space numberSpace, payload []byte) int {
+		data, n := consumePathChallengeFrame(payload)
+		if n < 0 {
+			return -1
+		}
+		self.handlePathChallenge(now, dgram, data)
+		return n
+	}
+
+	mut fn handlePathResponseFrame(now time.Time, space numberSpace, payload []byte) int {
+		data, n := consumePathResponseFrame(payload)
+		if n < 0 {
+			return -1
+		}
+		self.handlePathResponse(now, data)
+		return n
+	}
+
+	mut fn handleConnectionCloseTransportFrame(now time.Time, payload []byte) int {
+		code, _, reason, n := consumeConnectionCloseTransportFrame(payload)
+		if n < 0 {
+			return -1
+		}
+		self.handlePeerConnectionClose(now, peerTransportError{code: code, reason: reason})
+		return n
+	}
+
+	mut fn handleConnectionCloseApplicationFrame(now time.Time, payload []byte) int {
+		code, reason, n := consumeConnectionCloseApplicationFrame(payload)
+		if n < 0 {
+			return -1
+		}
+		self.handlePeerConnectionClose(now, &ApplicationError{Code: code, Reason: reason})
+		return n
+	}
+
+	mut fn handleHandshakeDoneFrame(now time.Time, space numberSpace, payload []byte) int {
+		if self.side == serverSide {
+			// Clients should never send HANDSHAKE_DONE.
+			// https://www.rfc-editor.org/rfc/rfc9000#section-19.20-4
+			self.abort(now, localTransportError{
+				code:   errProtocolViolation,
+				reason: "client sent HANDSHAKE_DONE",
+			})
+			return -1
+		}
+		if self.isAlive() {
+			self.confirmHandshake(now)
+		}
+		return 1
+	}
+
+	mut fn handleStatelessReset(now time.Time, resetToken statelessResetToken) (valid bool) {
+		if !self.connIDState.isValidStatelessResetToken(resetToken) {
+			return false
+		}
+		self.setFinalError(errStatelessReset)
+		self.enterDraining(now)
+		return true
+	}
+}
+
+var errVersionNegotiation = errors.New("server does not support QUIC version 1")
+
+var errStatelessReset = errors.New("received stateless reset")
+

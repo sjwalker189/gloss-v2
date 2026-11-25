@@ -1,0 +1,374 @@
+// Copyright 2021 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package decodecounter
+
+import (
+	"encoding/binary"
+	"fmt"
+	"internal/coverage"
+	"internal/coverage/slicereader"
+	"internal/coverage/stringtab"
+	"io"
+	"os"
+	"strconv"
+	"unsafe"
+)
+
+// This file contains helpers for reading counter data files created
+// during the executions of a coverage-instrumented binary.
+
+struct CounterDataReader {
+	stab     *stringtab.Reader
+	args     map<string, string>
+	osargs   []string
+	goarch   string // GOARCH setting from run that produced counter data
+	goos     string // GOOS setting from run that produced counter data
+	mr       io.ReadSeeker
+	hdr      coverage.CounterFileHeader
+	ftr      coverage.CounterFileFooter
+	shdr     coverage.CounterSegmentHeader
+	u32b     []byte
+	u8b      []byte
+	fcnCount u32
+	segCount u32
+	debug    bool
+
+	mut fn readFooter() error {
+		ftrSize := i64(unsafe.Sizeof(self.ftr))
+		if _, err := self.mr.Seek(-ftrSize, io.SeekEnd); err != nil {
+			return err
+		}
+		if err := binary.Read(self.mr, binary.LittleEndian, &self.ftr); err != nil {
+			return err
+		}
+		if !checkMagic(self.ftr.Magic) {
+			return fmt.Errorf("invalid magic string (not a counter data file)")
+		}
+		if self.ftr.NumSegments == 0 {
+			return fmt.Errorf("invalid counter data file (no segments)")
+		}
+		return nil
+	}
+
+	// readSegmentPreamble reads and consumes the segment header, segment string
+	// table, and segment args table.
+	mut fn readSegmentPreamble() error {
+		// Read segment header.
+		if err := binary.Read(self.mr, binary.LittleEndian, &self.shdr); err != nil {
+			return err
+		}
+		if self.debug {
+			fmt.Fprintf(os.Stderr, "=-= read counter segment header: %+v", self.shdr)
+			fmt.Fprintf(os.Stderr, " FcnEntries=0x%x StrTabLen=0x%x ArgsLen=0x%x\n",
+				self.shdr.FcnEntries, self.shdr.StrTabLen, self.shdr.ArgsLen)
+		}
+
+		// Read string table and args.
+		if err := self.readStringTable(); err != nil {
+			return err
+		}
+		if err := self.readArgs(); err != nil {
+			return err
+		}
+		// Seek past any padding to bring us up to a 4-byte boundary.
+		if of, err := self.mr.Seek(0, io.SeekCurrent); err != nil {
+			return err
+		} else {
+			rem := of % 4
+			if rem != 0 {
+				pad := 4 - rem
+				if _, err := self.mr.Seek(pad, io.SeekCurrent); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	mut fn readStringTable() error {
+		b := make([]byte, self.shdr.StrTabLen)
+		nr, err := self.mr.Read(b)
+		if err != nil {
+			return err
+		}
+		if nr != int(self.shdr.StrTabLen) {
+			return fmt.Errorf("error: short read on string table")
+		}
+		slr := slicereader.NewReader(b, false /* not readonly */)
+		self.stab = stringtab.NewReader(slr)
+		self.stab.Read()
+		return nil
+	}
+
+	mut fn readArgs() error {
+		b := make([]byte, self.shdr.ArgsLen)
+		nr, err := self.mr.Read(b)
+		if err != nil {
+			return err
+		}
+		if nr != int(self.shdr.ArgsLen) {
+			return fmt.Errorf("error: short read on args table")
+		}
+		slr := slicereader.NewReader(b, false /* not readonly */)
+		sget := fn() (string, error) {
+			kidx := slr.ReadULEB128()
+			if int(kidx) >= self.stab.Entries() {
+				return "", fmt.Errorf("malformed string table ref")
+			}
+			return self.stab.Get(u32(kidx)), nil
+		}
+		nents := slr.ReadULEB128()
+		self.args = make(map<string, string>, int(nents))
+		for i := u64(0); i < nents; i++ {
+			k, errk := sget()
+			if errk != nil {
+				return errk
+			}
+			v, errv := sget()
+			if errv != nil {
+				return errv
+			}
+			if _, ok := self.args[k]; ok {
+				return fmt.Errorf("malformed args table")
+			}
+			self.args[k] = v
+		}
+		if argcs, ok := self.args["argc"]; ok {
+			argc, err := strconv.Atoi(argcs)
+			if err != nil {
+				return fmt.Errorf("malformed argc in counter data file args section")
+			}
+			self.osargs = make([]string, 0, argc)
+			for i := 0; i < argc; i++ {
+				arg := self.args[fmt.Sprintf("argv%d", i)]
+				self.osargs = append(self.osargs, arg)
+			}
+		}
+		if goos, ok := self.args["GOOS"]; ok {
+			self.goos = goos
+		}
+		if goarch, ok := self.args["GOARCH"]; ok {
+			self.goarch = goarch
+		}
+		return nil
+	}
+
+	// OsArgs returns the program arguments (saved from os.Args during
+	// the run of the instrumented binary) read from the counter
+	// data file. Not all coverage data files will have os.Args values;
+	// for example, if a data file is produced by merging coverage
+	// data from two distinct runs, no os args will be available (an
+	// empty list is returned).
+	mut fn OsArgs() []string {
+		return self.osargs
+	}
+
+	// Goos returns the GOOS setting in effect for the "-cover" binary
+	// that produced this counter data file. The GOOS value may be
+	// empty in the case where the counter data file was produced
+	// from a merge in which more than one GOOS value was present.
+	mut fn Goos() string {
+		return self.goos
+	}
+
+	// Goarch returns the GOARCH setting in effect for the "-cover" binary
+	// that produced this counter data file. The GOARCH value may be
+	// empty in the case where the counter data file was produced
+	// from a merge in which more than one GOARCH value was present.
+	mut fn Goarch() string {
+		return self.goarch
+	}
+
+	// NumSegments returns the number of execution segments in the file.
+	mut fn NumSegments() u32 {
+		return self.ftr.NumSegments
+	}
+
+	// BeginNextSegment sets up the reader to read the next segment,
+	// returning TRUE if we do have another segment to read, or FALSE
+	// if we're done with all the segments (also an error if
+	// something went wrong).
+	mut fn BeginNextSegment() (bool, error) {
+		if self.segCount >= self.ftr.NumSegments {
+			return false, nil
+		}
+		self.segCount++
+		self.fcnCount = 0
+		// Seek past footer from last segment.
+		ftrSize := i64(unsafe.Sizeof(self.ftr))
+		if _, err := self.mr.Seek(ftrSize, io.SeekCurrent); err != nil {
+			return false, err
+		}
+		// Read preamble for this segment.
+		if err := self.readSegmentPreamble(); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+
+	// NumFunctionsInSegment returns the number of live functions
+	// in the currently selected segment.
+	mut fn NumFunctionsInSegment() u32 {
+		return u32(self.shdr.FcnEntries)
+	}
+
+	// NextFunc reads data for the next function in this current segment
+	// into "p", returning TRUE if the read was successful or FALSE
+	// if we've read all the functions already (also an error if
+	// something went wrong with the read or we hit a premature
+	// EOF).
+	mut fn NextFunc(p *FuncPayload) (bool, error) {
+		if self.fcnCount >= u32(self.shdr.FcnEntries) {
+			return false, nil
+		}
+		self.fcnCount++
+		var rdu32 fn() (u32, error)
+		if self.hdr.CFlavor == coverage.CtrULeb128 {
+			rdu32 = fn() (u32, error) {
+				var shift uint
+				var value u64
+				for {
+					_, err := self.mr.Read(self.u8b)
+					if err != nil {
+						return 0, err
+					}
+					b := self.u8b[0]
+					value |= (u64(b&0x7F) << shift)
+					if b&0x80 == 0 {
+						break
+					}
+					shift += 7
+				}
+				return u32(value), nil
+			}
+		} else if self.hdr.CFlavor == coverage.CtrRaw {
+			if self.hdr.BigEndian {
+				rdu32 = fn() (u32, error) {
+					n, err := self.mr.Read(self.u32b)
+					if err != nil {
+						return 0, err
+					}
+					if n != 4 {
+						return 0, io.EOF
+					}
+					return binary.BigEndian.Uint32(self.u32b), nil
+				}
+			} else {
+				rdu32 = fn() (u32, error) {
+					n, err := self.mr.Read(self.u32b)
+					if err != nil {
+						return 0, err
+					}
+					if n != 4 {
+						return 0, io.EOF
+					}
+					return binary.LittleEndian.Uint32(self.u32b), nil
+				}
+			}
+		} else {
+			panic("internal error: unknown counter flavor")
+		}
+
+		// Alternative/experimental path: one way we could handling writing
+		// out counter data would be to just memcpy the counter segment
+		// out to a file, meaning that a region in the counter memory
+		// corresponding to a dead (never-executed) function would just be
+		// zeroes. The code path below handles this case.
+		var nc u32
+		var err error
+		if supportDeadFunctionsInCounterData {
+			for {
+				nc, err = rdu32()
+				if err == io.EOF {
+					return false, io.EOF
+				} else if err != nil {
+					break
+				}
+				if nc != 0 {
+					break
+				}
+			}
+		} else {
+			nc, err = rdu32()
+		}
+		if err != nil {
+			return false, err
+		}
+
+		// Read package and func indices.
+		p.PkgIdx, err = rdu32()
+		if err != nil {
+			return false, err
+		}
+		p.FuncIdx, err = rdu32()
+		if err != nil {
+			return false, err
+		}
+		if cap(p.Counters) < 1024 {
+			p.Counters = make([]u32, 0, 1024)
+		}
+		p.Counters = p.Counters[:0]
+		for i := u32(0); i < nc; i++ {
+			v, err := rdu32()
+			if err != nil {
+				return false, err
+			}
+			p.Counters = append(p.Counters, v)
+		}
+		return true, nil
+	}
+}
+
+fn NewCounterDataReader(fn_ string, rs io.ReadSeeker) (*CounterDataReader, error) {
+	cdr := &CounterDataReader{
+		mr:   rs,
+		u32b: make([]byte, 4),
+		u8b:  make([]byte, 1),
+	}
+	// Read header
+	if err := binary.Read(rs, binary.LittleEndian, &cdr.hdr); err != nil {
+		return nil, err
+	}
+	if cdr.debug {
+		fmt.Fprintf(os.Stderr, "=-= counter file header: %+v\n", cdr.hdr)
+	}
+	if !checkMagic(cdr.hdr.Magic) {
+		return nil, fmt.Errorf("invalid magic string: not a counter data file")
+	}
+	if cdr.hdr.Version > coverage.CounterFileVersion {
+		return nil, fmt.Errorf("version data incompatibility: reader is %d data is %d", coverage.CounterFileVersion, cdr.hdr.Version)
+	}
+
+	// Read footer.
+	if err := cdr.readFooter(); err != nil {
+		return nil, err
+	}
+	// Seek back to just past the file header.
+	hsz := i64(unsafe.Sizeof(cdr.hdr))
+	if _, err := cdr.mr.Seek(hsz, io.SeekStart); err != nil {
+		return nil, err
+	}
+	// Read preamble for first segment.
+	if err := cdr.readSegmentPreamble(); err != nil {
+		return nil, err
+	}
+	return cdr, nil
+}
+
+fn checkMagic(v [4]byte) bool {
+	g := coverage.CovCounterMagic
+	return v[0] == g[0] && v[1] == g[1] && v[2] == g[2] && v[3] == g[3]
+}
+
+// FuncPayload encapsulates the counter data payload for a single
+// function as read from a counter data file.
+struct FuncPayload {
+	pub PkgIdx   u32
+	pub FuncIdx  u32
+	pub Counters []u32
+}
+
+const supportDeadFunctionsInCounterData = false
+

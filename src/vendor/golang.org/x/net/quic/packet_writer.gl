@@ -1,0 +1,567 @@
+// Copyright 2023 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package quic
+
+import (
+	"encoding/binary"
+
+	"golang.org/x/net/internal/quic/quicwire"
+)
+
+// A packetWriter constructs QUIC datagrams.
+//
+// A datagram consists of one or more packets.
+// A packet consists of a header followed by one or more frames.
+//
+// Packets are written in three steps:
+// - startProtectedLongHeaderPacket or start1RTT packet prepare the packet;
+// - append*Frame appends frames to the payload; and
+// - finishProtectedLongHeaderPacket or finish1RTT finalize the packet.
+//
+// The start functions are efficient, so we can start speculatively
+// writing a packet before we know whether we have any frames to
+// put in it. The finish functions will abandon the packet if the
+// payload contains no data.
+struct packetWriter {
+	dgramLim int // max datagram size
+	pktLim   int // max packet size
+	pktOff   int // offset of the start of the current packet
+	payOff   int // offset of the payload of the current packet
+	b        []byte
+	sent     *sentPacket
+
+	// reset prepares to write a datagram of at most lim bytes.
+	mut fn reset(lim int) {
+		if cap(self.b) < lim {
+			self.b = make([]byte, 0, lim)
+		}
+		self.dgramLim = lim
+		self.b = self.b[:0]
+	}
+
+	// datagram returns the current datagram.
+	mut fn datagram() []byte {
+		return self.b
+	}
+
+	// packetLen returns the size of the current packet.
+	mut fn packetLen() int {
+		return len(self.b[self.pktOff:]) + aeadOverhead
+	}
+
+	// payload returns the payload of the current packet.
+	mut fn payload() []byte {
+		return self.b[self.payOff:]
+	}
+
+	mut fn abandonPacket() {
+		self.b = self.b[:self.payOff]
+		self.sent.reset()
+	}
+
+	// startProtectedLongHeaderPacket starts writing an Initial, 0-RTT, or Handshake packet.
+	mut fn startProtectedLongHeaderPacket(pnumMaxAcked packetNumber, p longPacket) {
+		if self.sent == nil {
+			self.sent = newSentPacket()
+		}
+		self.pktOff = len(self.b)
+		hdrSize := 1 // packet type
+		hdrSize += 4 // version
+		hdrSize += 1 + len(p.dstConnID)
+		hdrSize += 1 + len(p.srcConnID)
+		switch p.ptype {
+		case packetTypeInitial:
+			hdrSize += quicwire.SizeVarint(u64(len(p.extra))) + len(p.extra)
+		}
+		hdrSize += 2 // length, hardcoded to a 2-byte varint
+		pnumOff := len(self.b) + hdrSize
+		hdrSize += packetNumberLength(p.num, pnumMaxAcked)
+		payOff := len(self.b) + hdrSize
+		// Check if we have enough space to hold the packet, including the header,
+		// header protection sample (RFC 9001, section 5.4.2), and encryption overhead.
+		if pnumOff+4+headerProtectionSampleSize+aeadOverhead >= self.dgramLim {
+			// Set the limit on the packet size to be the current write buffer length,
+			// ensuring that any writes to the payload fail.
+			self.payOff = len(self.b)
+			self.pktLim = len(self.b)
+			return
+		}
+		self.payOff = payOff
+		self.pktLim = self.dgramLim - aeadOverhead
+		// We hardcode the payload length field to be 2 bytes, which limits the payload
+		// (including the packet number) to 16383 bytes (the largest 2-byte QUIC varint).
+		//
+		// Most networks don't support datagrams over 1472 bytes, and even Ethernet
+		// jumbo frames are generally only about 9000 bytes.
+		if lim := pnumOff + 16383 - aeadOverhead; lim < self.pktLim {
+			self.pktLim = lim
+		}
+		self.b = self.b[:payOff]
+	}
+
+	// finishProtectedLongHeaderPacket finishes writing an Initial, 0-RTT, or Handshake packet,
+	// canceling the packet if it contains no payload.
+	// It returns a sentPacket describing the packet, or nil if no packet was written.
+	mut fn finishProtectedLongHeaderPacket(pnumMaxAcked packetNumber, k fixedKeys, p longPacket) *sentPacket {
+		if len(self.b) == self.payOff {
+			// The payload is empty, so just abandon the packet.
+			self.b = self.b[:self.pktOff]
+			return nil
+		}
+		pnumLen := packetNumberLength(p.num, pnumMaxAcked)
+		plen := self.padPacketLength(pnumLen)
+		hdr := self.b[:self.pktOff]
+		var typeBits byte
+		switch p.ptype {
+		case packetTypeInitial:
+			typeBits = longPacketTypeInitial
+		case packetType0RTT:
+			typeBits = longPacketType0RTT
+		case packetTypeHandshake:
+			typeBits = longPacketTypeHandshake
+		case packetTypeRetry:
+			typeBits = longPacketTypeRetry
+		}
+		hdr = append(hdr, headerFormLong|fixedBit|typeBits|byte(pnumLen-1))
+		hdr = binary.BigEndian.AppendUint32(hdr, p.version)
+		hdr = quicwire.AppendUint8Bytes(hdr, p.dstConnID)
+		hdr = quicwire.AppendUint8Bytes(hdr, p.srcConnID)
+		switch p.ptype {
+		case packetTypeInitial:
+			hdr = quicwire.AppendVarintBytes(hdr, p.extra) // token
+		}
+
+		// Packet length, always encoded as a 2-byte varint.
+		hdr = append(hdr, 0x40|byte(plen>>8), byte(plen))
+
+		pnumOff := len(hdr)
+		hdr = appendPacketNumber(hdr, p.num, pnumMaxAcked)
+
+		k.protect(hdr[self.pktOff:], self.b[len(hdr):], pnumOff-self.pktOff, p.num)
+		return self.finish(p.ptype, p.num)
+	}
+
+	// start1RTTPacket starts writing a 1-RTT (short header) packet.
+	mut fn start1RTTPacket(pnum, pnumMaxAcked packetNumber, dstConnID []byte) {
+		if self.sent == nil {
+			self.sent = newSentPacket()
+		}
+		self.pktOff = len(self.b)
+		hdrSize := 1 // packet type
+		hdrSize += len(dstConnID)
+		// Ensure we have enough space to hold the packet, including the header,
+		// header protection sample (RFC 9001, section 5.4.2), and encryption overhead.
+		if len(self.b)+hdrSize+4+headerProtectionSampleSize+aeadOverhead >= self.dgramLim {
+			self.payOff = len(self.b)
+			self.pktLim = len(self.b)
+			return
+		}
+		hdrSize += packetNumberLength(pnum, pnumMaxAcked)
+		self.payOff = len(self.b) + hdrSize
+		self.pktLim = self.dgramLim - aeadOverhead
+		self.b = self.b[:self.payOff]
+	}
+
+	// finish1RTTPacket finishes writing a 1-RTT packet,
+	// canceling the packet if it contains no payload.
+	// It returns a sentPacket describing the packet, or nil if no packet was written.
+	mut fn finish1RTTPacket(pnum, pnumMaxAcked packetNumber, dstConnID []byte, k *updatingKeyPair) *sentPacket {
+		if len(self.b) == self.payOff {
+			// The payload is empty, so just abandon the packet.
+			self.b = self.b[:self.pktOff]
+			return nil
+		}
+		// TODO: Spin
+		pnumLen := packetNumberLength(pnum, pnumMaxAcked)
+		hdr := self.b[:self.pktOff]
+		hdr = append(hdr, 0x40|byte(pnumLen-1))
+		hdr = append(hdr, dstConnID...)
+		pnumOff := len(hdr)
+		hdr = appendPacketNumber(hdr, pnum, pnumMaxAcked)
+		self.padPacketLength(pnumLen)
+		k.protect(hdr[self.pktOff:], self.b[len(hdr):], pnumOff-self.pktOff, pnum)
+		return self.finish(packetType1RTT, pnum)
+	}
+
+	// padPacketLength pads out the payload of the current packet to the minimum size,
+	// and returns the combined length of the packet number and payload (used for the Length
+	// field of long header packets).
+	mut fn padPacketLength(pnumLen int) int {
+		plen := len(self.b) - self.payOff + pnumLen + aeadOverhead
+		// "To ensure that sufficient data is available for sampling, packets are
+		// padded so that the combined lengths of the encoded packet number and
+		// protected payload is at least 4 bytes longer than the sample required
+		// for header protection."
+		// https://www.rfc-editor.org/rfc/rfc9001.html#section-5.4.2
+		for plen < 4+headerProtectionSampleSize {
+			self.b = append(self.b, 0)
+			plen++
+		}
+		return plen
+	}
+
+	// finish finishes the current packet after protection is applied.
+	mut fn finish(ptype packetType, pnum packetNumber) *sentPacket {
+		self.b = self.b[:len(self.b)+aeadOverhead]
+		self.sent.size = len(self.b) - self.pktOff
+		self.sent.ptype = ptype
+		self.sent.num = pnum
+		sent := self.sent
+		self.sent = nil
+		return sent
+	}
+
+	// avail reports how many more bytes may be written to the current packet.
+	mut fn avail() int {
+		return self.pktLim - len(self.b)
+	}
+
+	// appendPaddingTo appends PADDING frames until the total datagram size
+	// (including AEAD overhead of the current packet) is n.
+	mut fn appendPaddingTo(n int) {
+		n -= aeadOverhead
+		lim := self.pktLim
+		if n < lim {
+			lim = n
+		}
+		if len(self.b) >= lim {
+			return
+		}
+		for len(self.b) < lim {
+			self.b = append(self.b, frameTypePadding)
+		}
+		// Packets are considered in flight when they contain a PADDING frame.
+		// https://www.rfc-editor.org/rfc/rfc9002.html#section-2-3.6.1
+		self.sent.inFlight = true
+	}
+
+	mut fn appendPingFrame() (added bool) {
+		if len(self.b) >= self.pktLim {
+			return false
+		}
+		self.b = append(self.b, frameTypePing)
+		self.sent.markAckEliciting() // no need to record the frame itself
+		return true
+	}
+
+	// appendAckFrame appends an ACK frame to the payload.
+	// It includes at least the most recent range in the rangeset
+	// (the range with the largest packet numbers),
+	// followed by as many additional ranges as fit within the packet.
+	//
+	// We always place ACK frames at the start of packets,
+	// we limit the number of ack ranges retained, and
+	// we set a minimum packet payload size.
+	// As a result, appendAckFrame will rarely if ever drop ranges
+	// in practice.
+	//
+	// In the event that ranges are dropped, the impact is limited
+	// to the peer potentially failing to receive an acknowledgement
+	// for an older packet during a period of high packet loss or
+	// reordering. This may result in unnecessary retransmissions.
+	mut fn appendAckFrame(seen rangeset<packetNumber>, delay unscaledAckDelay, ecn ecnCounts) (added bool) {
+		if len(seen) == 0 {
+			return false
+		}
+		var (
+			largest    = u64(seen.max())
+			firstRange = u64(seen[len(seen)-1].size() - 1)
+		)
+		var ecnLen int
+		ackType := byte(frameTypeAck)
+		if (ecn != ecnCounts{}) {
+			// "Even if an endpoint does not set an ECT field in packets it sends,
+			// the endpoint MUST provide feedback about ECN markings it receives, if
+			// these are accessible."
+			// https://www.rfc-editor.org/rfc/rfc9000.html#section-13.4.1-2
+			ecnLen = quicwire.SizeVarint(u64(ecn.ce)) + quicwire.SizeVarint(u64(ecn.t0)) + quicwire.SizeVarint(u64(ecn.t1))
+			ackType = frameTypeAckECN
+		}
+		if self.avail() < 1+quicwire.SizeVarint(largest)+quicwire.SizeVarint(u64(delay))+1+quicwire.SizeVarint(firstRange)+ecnLen {
+			return false
+		}
+		self.b = append(self.b, ackType)
+		self.b = quicwire.AppendVarint(self.b, largest)
+		self.b = quicwire.AppendVarint(self.b, u64(delay))
+		// The range count is technically a varint, but we'll reserve a single byte for it
+		// and never add more than 62 ranges (the maximum varint that fits in a byte).
+		rangeCountOff := len(self.b)
+		self.b = append(self.b, 0)
+		self.b = quicwire.AppendVarint(self.b, firstRange)
+		rangeCount := byte(0)
+		for i := len(seen) - 2; i >= 0; i-- {
+			gap := u64(seen[i+1].start - seen[i].end - 1)
+			size := u64(seen[i].size() - 1)
+			if self.avail() < quicwire.SizeVarint(gap)+quicwire.SizeVarint(size)+ecnLen || rangeCount > 62 {
+				break
+			}
+			self.b = quicwire.AppendVarint(self.b, gap)
+			self.b = quicwire.AppendVarint(self.b, size)
+			rangeCount++
+		}
+		self.b[rangeCountOff] = rangeCount
+		if ackType == frameTypeAckECN {
+			self.b = quicwire.AppendVarint(self.b, u64(ecn.t0))
+			self.b = quicwire.AppendVarint(self.b, u64(ecn.t1))
+			self.b = quicwire.AppendVarint(self.b, u64(ecn.ce))
+		}
+		self.sent.appendNonAckElicitingFrame(ackType)
+		self.sent.appendInt(u64(seen.max()))
+		return true
+	}
+
+	mut fn appendNewTokenFrame(token []byte) (added bool) {
+		if self.avail() < 1+quicwire.SizeVarint(u64(len(token)))+len(token) {
+			return false
+		}
+		self.b = append(self.b, frameTypeNewToken)
+		self.b = quicwire.AppendVarintBytes(self.b, token)
+		return true
+	}
+
+	mut fn appendResetStreamFrame(id streamID, code u64, finalSize i64) (added bool) {
+		if self.avail() < 1+quicwire.SizeVarint(u64(id))+quicwire.SizeVarint(code)+quicwire.SizeVarint(u64(finalSize)) {
+			return false
+		}
+		self.b = append(self.b, frameTypeResetStream)
+		self.b = quicwire.AppendVarint(self.b, u64(id))
+		self.b = quicwire.AppendVarint(self.b, code)
+		self.b = quicwire.AppendVarint(self.b, u64(finalSize))
+		self.sent.appendAckElicitingFrame(frameTypeResetStream)
+		self.sent.appendInt(u64(id))
+		return true
+	}
+
+	mut fn appendStopSendingFrame(id streamID, code u64) (added bool) {
+		if self.avail() < 1+quicwire.SizeVarint(u64(id))+quicwire.SizeVarint(code) {
+			return false
+		}
+		self.b = append(self.b, frameTypeStopSending)
+		self.b = quicwire.AppendVarint(self.b, u64(id))
+		self.b = quicwire.AppendVarint(self.b, code)
+		self.sent.appendAckElicitingFrame(frameTypeStopSending)
+		self.sent.appendInt(u64(id))
+		return true
+	}
+
+	// appendCryptoFrame appends a CRYPTO frame.
+	// It returns a []byte into which the data should be written and whether a frame was added.
+	// The returned []byte may be smaller than size if the packet cannot hold all the data.
+	mut fn appendCryptoFrame(off i64, size int) (_ []byte, added bool) {
+		max := self.avail()
+		max -= 1                                 // frame type
+		max -= quicwire.SizeVarint(u64(off))  // offset
+		max -= quicwire.SizeVarint(u64(size)) // maximum length
+		if max <= 0 {
+			return nil, false
+		}
+		if max < size {
+			size = max
+		}
+		self.b = append(self.b, frameTypeCrypto)
+		self.b = quicwire.AppendVarint(self.b, u64(off))
+		self.b = quicwire.AppendVarint(self.b, u64(size))
+		start := len(self.b)
+		self.b = self.b[:start+size]
+		self.sent.appendAckElicitingFrame(frameTypeCrypto)
+		self.sent.appendOffAndSize(off, size)
+		return self.b[start:][:size], true
+	}
+
+	// appendStreamFrame appends a STREAM frame.
+	// It returns a []byte into which the data should be written and whether a frame was added.
+	// The returned []byte may be smaller than size if the packet cannot hold all the data.
+	mut fn appendStreamFrame(id streamID, off i64, size int, fin bool) (_ []byte, added bool) {
+		typ := u8(frameTypeStreamBase | streamLenBit)
+		max := self.avail()
+		max -= 1 // frame type
+		max -= quicwire.SizeVarint(u64(id))
+		if off != 0 {
+			max -= quicwire.SizeVarint(u64(off))
+			typ |= streamOffBit
+		}
+		max -= quicwire.SizeVarint(u64(size)) // maximum length
+		if max < 0 || (max == 0 && size > 0) {
+			return nil, false
+		}
+		if max < size {
+			size = max
+		} else if fin {
+			typ |= streamFinBit
+		}
+		self.b = append(self.b, typ)
+		self.b = quicwire.AppendVarint(self.b, u64(id))
+		if off != 0 {
+			self.b = quicwire.AppendVarint(self.b, u64(off))
+		}
+		self.b = quicwire.AppendVarint(self.b, u64(size))
+		start := len(self.b)
+		self.b = self.b[:start+size]
+		self.sent.appendAckElicitingFrame(typ & (frameTypeStreamBase | streamFinBit))
+		self.sent.appendInt(u64(id))
+		self.sent.appendOffAndSize(off, size)
+		return self.b[start:][:size], true
+	}
+
+	mut fn appendMaxDataFrame(max i64) (added bool) {
+		if self.avail() < 1+quicwire.SizeVarint(u64(max)) {
+			return false
+		}
+		self.b = append(self.b, frameTypeMaxData)
+		self.b = quicwire.AppendVarint(self.b, u64(max))
+		self.sent.appendAckElicitingFrame(frameTypeMaxData)
+		return true
+	}
+
+	mut fn appendMaxStreamDataFrame(id streamID, max i64) (added bool) {
+		if self.avail() < 1+quicwire.SizeVarint(u64(id))+quicwire.SizeVarint(u64(max)) {
+			return false
+		}
+		self.b = append(self.b, frameTypeMaxStreamData)
+		self.b = quicwire.AppendVarint(self.b, u64(id))
+		self.b = quicwire.AppendVarint(self.b, u64(max))
+		self.sent.appendAckElicitingFrame(frameTypeMaxStreamData)
+		self.sent.appendInt(u64(id))
+		return true
+	}
+
+	mut fn appendMaxStreamsFrame(streamType streamType, max i64) (added bool) {
+		if self.avail() < 1+quicwire.SizeVarint(u64(max)) {
+			return false
+		}
+		var typ byte
+		if streamType == bidiStream {
+			typ = frameTypeMaxStreamsBidi
+		} else {
+			typ = frameTypeMaxStreamsUni
+		}
+		self.b = append(self.b, typ)
+		self.b = quicwire.AppendVarint(self.b, u64(max))
+		self.sent.appendAckElicitingFrame(typ)
+		return true
+	}
+
+	mut fn appendDataBlockedFrame(max i64) (added bool) {
+		if self.avail() < 1+quicwire.SizeVarint(u64(max)) {
+			return false
+		}
+		self.b = append(self.b, frameTypeDataBlocked)
+		self.b = quicwire.AppendVarint(self.b, u64(max))
+		self.sent.appendAckElicitingFrame(frameTypeDataBlocked)
+		return true
+	}
+
+	mut fn appendStreamDataBlockedFrame(id streamID, max i64) (added bool) {
+		if self.avail() < 1+quicwire.SizeVarint(u64(id))+quicwire.SizeVarint(u64(max)) {
+			return false
+		}
+		self.b = append(self.b, frameTypeStreamDataBlocked)
+		self.b = quicwire.AppendVarint(self.b, u64(id))
+		self.b = quicwire.AppendVarint(self.b, u64(max))
+		self.sent.appendAckElicitingFrame(frameTypeStreamDataBlocked)
+		self.sent.appendInt(u64(id))
+		return true
+	}
+
+	mut fn appendStreamsBlockedFrame(typ streamType, max i64) (added bool) {
+		if self.avail() < 1+quicwire.SizeVarint(u64(max)) {
+			return false
+		}
+		var ftype byte
+		if typ == bidiStream {
+			ftype = frameTypeStreamsBlockedBidi
+		} else {
+			ftype = frameTypeStreamsBlockedUni
+		}
+		self.b = append(self.b, ftype)
+		self.b = quicwire.AppendVarint(self.b, u64(max))
+		self.sent.appendAckElicitingFrame(ftype)
+		return true
+	}
+
+	mut fn appendNewConnectionIDFrame(seq, retirePriorTo i64, connID []byte, token [16]byte) (added bool) {
+		if self.avail() < 1+quicwire.SizeVarint(u64(seq))+quicwire.SizeVarint(u64(retirePriorTo))+1+len(connID)+len(token) {
+			return false
+		}
+		self.b = append(self.b, frameTypeNewConnectionID)
+		self.b = quicwire.AppendVarint(self.b, u64(seq))
+		self.b = quicwire.AppendVarint(self.b, u64(retirePriorTo))
+		self.b = quicwire.AppendUint8Bytes(self.b, connID)
+		self.b = append(self.b, token[:]...)
+		self.sent.appendAckElicitingFrame(frameTypeNewConnectionID)
+		self.sent.appendInt(u64(seq))
+		return true
+	}
+
+	mut fn appendRetireConnectionIDFrame(seq i64) (added bool) {
+		if self.avail() < 1+quicwire.SizeVarint(u64(seq)) {
+			return false
+		}
+		self.b = append(self.b, frameTypeRetireConnectionID)
+		self.b = quicwire.AppendVarint(self.b, u64(seq))
+		self.sent.appendAckElicitingFrame(frameTypeRetireConnectionID)
+		self.sent.appendInt(u64(seq))
+		return true
+	}
+
+	mut fn appendPathChallengeFrame(data pathChallengeData) (added bool) {
+		if self.avail() < 1+8 {
+			return false
+		}
+		self.b = append(self.b, frameTypePathChallenge)
+		self.b = append(self.b, data[:]...)
+		self.sent.markAckEliciting() // no need to record the frame itself
+		return true
+	}
+
+	mut fn appendPathResponseFrame(data pathChallengeData) (added bool) {
+		if self.avail() < 1+8 {
+			return false
+		}
+		self.b = append(self.b, frameTypePathResponse)
+		self.b = append(self.b, data[:]...)
+		self.sent.markAckEliciting() // no need to record the frame itself
+		return true
+	}
+
+	// appendConnectionCloseTransportFrame appends a CONNECTION_CLOSE frame
+	// carrying a transport error code.
+	mut fn appendConnectionCloseTransportFrame(code transportError, frameType u64, reason string) (added bool) {
+		if self.avail() < 1+quicwire.SizeVarint(u64(code))+quicwire.SizeVarint(frameType)+quicwire.SizeVarint(u64(len(reason)))+len(reason) {
+			return false
+		}
+		self.b = append(self.b, frameTypeConnectionCloseTransport)
+		self.b = quicwire.AppendVarint(self.b, u64(code))
+		self.b = quicwire.AppendVarint(self.b, frameType)
+		self.b = quicwire.AppendVarintBytes(self.b, []byte(reason))
+		// We don't record CONNECTION_CLOSE frames in w.sent, since they are never acked or
+		// detected as lost.
+		return true
+	}
+
+	// appendConnectionCloseApplicationFrame appends a CONNECTION_CLOSE frame
+	// carrying an application protocol error code.
+	mut fn appendConnectionCloseApplicationFrame(code u64, reason string) (added bool) {
+		if self.avail() < 1+quicwire.SizeVarint(code)+quicwire.SizeVarint(u64(len(reason)))+len(reason) {
+			return false
+		}
+		self.b = append(self.b, frameTypeConnectionCloseApplication)
+		self.b = quicwire.AppendVarint(self.b, code)
+		self.b = quicwire.AppendVarintBytes(self.b, []byte(reason))
+		// We don't record CONNECTION_CLOSE frames in w.sent, since they are never acked or
+		// detected as lost.
+		return true
+	}
+
+	mut fn appendHandshakeDoneFrame() (added bool) {
+		if self.avail() < 1 {
+			return false
+		}
+		self.b = append(self.b, frameTypeHandshakeDone)
+		self.sent.appendAckElicitingFrame(frameTypeHandshakeDone)
+		return true
+	}
+}
+

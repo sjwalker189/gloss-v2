@@ -1,0 +1,504 @@
+// Copyright 2023 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package quic
+
+import (
+	"bytes"
+	"crypto/rand"
+	"slices"
+)
+
+// connIDState is a conn's connection IDs.
+struct connIDState {
+	// The destination connection IDs of packets we receive are local.
+	// The destination connection IDs of packets we send are remote.
+	//
+	// Local IDs are usually issued by us, and remote IDs by the peer.
+	// The exception is the transient destination connection ID sent in
+	// a client's Initial packets, which is chosen by the client.
+	//
+	// These are []connID rather than []*connID to minimize allocations.
+	local  []connID
+	remote []remoteConnID
+
+	nextLocalSeq          i64
+	peerActiveConnIDLimit i64 // peer's active_connection_id_limit
+
+	// Handling of retirement of remote connection IDs.
+	// The rangesets track ID sequence numbers.
+	// IDs in need of retirement are added to remoteRetiring,
+	// moved to remoteRetiringSent once we send a RETIRE_CONECTION_ID frame,
+	// and removed from the set once retirement completes.
+	retireRemotePriorTo i64           // largest Retire Prior To value sent by the peer
+	remoteRetiring      rangeset<i64> // remote IDs in need of retirement
+	remoteRetiringSent  rangeset<i64> // remote IDs waiting for ack of retirement
+
+	originalDstConnID []byte // expected original_destination_connection_id param
+	retrySrcConnID    []byte // expected retry_source_connection_id param
+
+	needSend bool
+
+	mut fn initClient(c *Conn) error {
+		// Client chooses its initial connection ID, and sends it
+		// in the Source Connection ID field of the first Initial packet.
+		locid, err := c.newConnID(0)
+		if err != nil {
+			return err
+		}
+		self.local = append(self.local, connID{
+			seq: 0,
+			cid: locid,
+		})
+		self.nextLocalSeq = 1
+		c.endpoint.connsMap.updateConnIDs(fn(conns *connsMap) {
+			conns.addConnID(c, locid)
+		})
+
+		// Client chooses an initial, transient connection ID for the server,
+		// and sends it in the Destination Connection ID field of the first Initial packet.
+		remid, err := c.newConnID(-1)
+		if err != nil {
+			return err
+		}
+		self.remote = append(self.remote, remoteConnID{
+			connID: connID{
+				seq: -1,
+				cid: remid,
+			},
+		})
+		self.originalDstConnID = remid
+		return nil
+	}
+
+	mut fn initServer(c *Conn, cids newServerConnIDs) error {
+		dstConnID := cloneBytes(cids.dstConnID)
+		// Client-chosen, transient connection ID received in the first Initial packet.
+		// The server will not use this as the Source Connection ID of packets it sends,
+		// but remembers it because it may receive packets sent to this destination.
+		self.local = append(self.local, connID{
+			seq: -1,
+			cid: dstConnID,
+		})
+
+		// Server chooses a connection ID, and sends it in the Source Connection ID of
+		// the response to the clent.
+		locid, err := c.newConnID(0)
+		if err != nil {
+			return err
+		}
+		self.local = append(self.local, connID{
+			seq: 0,
+			cid: locid,
+		})
+		self.nextLocalSeq = 1
+		c.endpoint.connsMap.updateConnIDs(fn(conns *connsMap) {
+			conns.addConnID(c, dstConnID)
+			conns.addConnID(c, locid)
+		})
+
+		// Client chose its own connection ID.
+		self.remote = append(self.remote, remoteConnID{
+			connID: connID{
+				seq: 0,
+				cid: cloneBytes(cids.srcConnID),
+			},
+		})
+		return nil
+	}
+
+	// srcConnID is the Source Connection ID to use in a sent packet.
+	mut fn srcConnID() []byte {
+		if self.local[0].seq == -1 && len(self.local) > 1 {
+			// Don't use the transient connection ID if another is available.
+			return self.local[1].cid
+		}
+		return self.local[0].cid
+	}
+
+	// dstConnID is the Destination Connection ID to use in a sent packet.
+	mut fn dstConnID() (cid []byte, ok bool) {
+		for i := range self.remote {
+			return self.remote[i].cid, true
+		}
+		return nil, false
+	}
+
+	// isValidStatelessResetToken reports whether the given reset token is
+	// associated with a non-retired connection ID which we have used.
+	mut fn isValidStatelessResetToken(resetToken statelessResetToken) bool {
+		if len(self.remote) == 0 {
+			return false
+		}
+		// We currently only use the first available remote connection ID,
+		// so any other reset token is not valid.
+		return self.remote[0].resetToken == resetToken
+	}
+
+	// setPeerActiveConnIDLimit sets the active_connection_id_limit
+	// transport parameter received from the peer.
+	mut fn setPeerActiveConnIDLimit(c *Conn, lim i64) error {
+		self.peerActiveConnIDLimit = lim
+		return self.issueLocalIDs(c)
+	}
+
+	mut fn issueLocalIDs(c *Conn) error {
+		toIssue := min(int(self.peerActiveConnIDLimit), maxPeerActiveConnIDLimit)
+		for i := range self.local {
+			if self.local[i].seq != -1 {
+				toIssue--
+			}
+		}
+		var newIDs [][]byte
+		for toIssue > 0 {
+			cid, err := c.newConnID(self.nextLocalSeq)
+			if err != nil {
+				return err
+			}
+			newIDs = append(newIDs, cid)
+			self.local = append(self.local, connID{
+				seq: self.nextLocalSeq,
+				cid: cid,
+			})
+			self.local[len(self.local)-1].send.setUnsent()
+			self.nextLocalSeq++
+			self.needSend = true
+			toIssue--
+		}
+		c.endpoint.connsMap.updateConnIDs(fn(conns *connsMap) {
+			for _, cid := range newIDs {
+				conns.addConnID(c, cid)
+			}
+		})
+		return nil
+	}
+
+	// validateTransportParameters verifies the original_destination_connection_id and
+	// initial_source_connection_id transport parameters match the expected values.
+	mut fn validateTransportParameters(c *Conn, isRetry bool, p transportParameters) error {
+		// TODO: Consider returning more detailed errors, for debugging.
+		// Verify original_destination_connection_id matches
+		// the transient remote connection ID we chose (client)
+		// or is empty (server).
+		if !bytes.Equal(self.originalDstConnID, p.originalDstConnID) {
+			return localTransportError{
+				code:   errTransportParameter,
+				reason: "original_destination_connection_id mismatch",
+			}
+		}
+		self.originalDstConnID = nil // we have no further need for this
+		// Verify retry_source_connection_id matches the value from
+		// the server's Retry packet (when one was sent), or is empty.
+		if !bytes.Equal(p.retrySrcConnID, self.retrySrcConnID) {
+			return localTransportError{
+				code:   errTransportParameter,
+				reason: "retry_source_connection_id mismatch",
+			}
+		}
+		self.retrySrcConnID = nil // we have no further need for this
+		// Verify initial_source_connection_id matches the first remote connection ID.
+		if len(self.remote) == 0 || self.remote[0].seq != 0 {
+			return localTransportError{
+				code:   errInternal,
+				reason: "remote connection id missing",
+			}
+		}
+		if !bytes.Equal(p.initialSrcConnID, self.remote[0].cid) {
+			return localTransportError{
+				code:   errTransportParameter,
+				reason: "initial_source_connection_id mismatch",
+			}
+		}
+		if len(p.statelessResetToken) > 0 {
+			if c.side == serverSide {
+				return localTransportError{
+					code:   errTransportParameter,
+					reason: "client sent stateless_reset_token",
+				}
+			}
+			token := statelessResetToken(p.statelessResetToken)
+			self.remote[0].resetToken = token
+			c.endpoint.connsMap.updateConnIDs(fn(conns *connsMap) {
+				conns.addResetToken(c, token)
+			})
+		}
+		return nil
+	}
+
+	// handlePacket updates the connection ID state during the handshake
+	// (Initial and Handshake packets).
+	mut fn handlePacket(c *Conn, ptype packetType, srcConnID []byte) {
+		switch {
+		case ptype == packetTypeInitial && c.side == clientSide:
+			if len(self.remote) == 1 && self.remote[0].seq == -1 {
+				// We're a client connection processing the first Initial packet
+				// from the server. Replace the transient remote connection ID
+				// with the Source Connection ID from the packet.
+				self.remote[0] = remoteConnID{
+					connID: connID{
+						seq: 0,
+						cid: cloneBytes(srcConnID),
+					},
+				}
+			}
+		case ptype == packetTypeHandshake && c.side == serverSide:
+			if len(self.local) > 0 && self.local[0].seq == -1 {
+				// We're a server connection processing the first Handshake packet from
+				// the client. Discard the transient, client-chosen connection ID used
+				// for Initial packets; the client will never send it again.
+				cid := self.local[0].cid
+				c.endpoint.connsMap.updateConnIDs(fn(conns *connsMap) {
+					conns.retireConnID(c, cid)
+				})
+				self.local = append(self.local[:0], self.local[1:]...)
+			}
+		}
+	}
+
+	mut fn handleRetryPacket(srcConnID []byte) {
+		if len(self.remote) != 1 || self.remote[0].seq != -1 {
+			panic("BUG: handling retry with non-transient remote conn id")
+		}
+		self.retrySrcConnID = cloneBytes(srcConnID)
+		self.remote[0].cid = self.retrySrcConnID
+	}
+
+	mut fn handleNewConnID(c *Conn, seq, retire i64, cid []byte, resetToken statelessResetToken) error {
+		if len(self.remote[0].cid) == 0 {
+			// "An endpoint that is sending packets with a zero-length
+			// Destination Connection ID MUST treat receipt of a NEW_CONNECTION_ID
+			// frame as a connection error of type PROTOCOL_VIOLATION."
+			// https://www.rfc-editor.org/rfc/rfc9000.html#section-19.15-6
+			return localTransportError{
+				code:   errProtocolViolation,
+				reason: "NEW_CONNECTION_ID from peer with zero-length DCID",
+			}
+		}
+
+		if seq < self.retireRemotePriorTo {
+			// This ID was already retired by a previous NEW_CONNECTION_ID frame.
+			// Nothing to do.
+			return nil
+		}
+
+		if retire > self.retireRemotePriorTo {
+			// Add newly-retired connection IDs to the set we need to send
+			// RETIRE_CONNECTION_ID frames for, and remove them from s.remote.
+			//
+			// (This might cause us to send a RETIRE_CONNECTION_ID for an ID we've
+			// never seen. That's fine.)
+			self.remoteRetiring.add(self.retireRemotePriorTo, retire)
+			self.retireRemotePriorTo = retire
+			self.needSend = true
+			self.remote = slices.DeleteFunc(self.remote, fn(rcid remoteConnID) bool {
+				return rcid.seq < self.retireRemotePriorTo
+			})
+		}
+
+		have := false // do we already have this connection ID?
+		for i := range self.remote {
+			rcid := &self.remote[i]
+			if rcid.seq == seq {
+				if !bytes.Equal(rcid.cid, cid) {
+					return localTransportError{
+						code:   errProtocolViolation,
+						reason: "NEW_CONNECTION_ID does not match prior id",
+					}
+				}
+				have = true // yes, we've seen this sequence number
+				break
+			}
+		}
+
+		if !have {
+			// This is a new connection ID that we have not seen before.
+			//
+			// We could take steps to keep the list of remote connection IDs
+			// sorted by sequence number, but there's no particular need
+			// so we don't bother.
+			self.remote = append(self.remote, remoteConnID{
+				connID: connID{
+					seq: seq,
+					cid: cloneBytes(cid),
+				},
+				resetToken: resetToken,
+			})
+			c.endpoint.connsMap.updateConnIDs(fn(conns *connsMap) {
+				conns.addResetToken(c, resetToken)
+			})
+		}
+
+		if len(self.remote) > activeConnIDLimit {
+			// Retired connection IDs (including newly-retired ones) do not count
+			// against the limit.
+			// https://www.rfc-editor.org/rfc/rfc9000.html#section-5.1.1-5
+			return localTransportError{
+				code:   errConnectionIDLimit,
+				reason: "active_connection_id_limit exceeded",
+			}
+		}
+
+		// "An endpoint SHOULD limit the number of connection IDs it has retired locally
+		// for which RETIRE_CONNECTION_ID frames have not yet been acknowledged."
+		// https://www.rfc-editor.org/rfc/rfc9000#section-5.1.2-6
+		//
+		// Set a limit of three times the active_connection_id_limit for
+		// the total number of remote connection IDs we keep retirement state for.
+		if self.remoteRetiring.size()+self.remoteRetiringSent.size() > 3*activeConnIDLimit {
+			return localTransportError{
+				code:   errConnectionIDLimit,
+				reason: "too many unacknowledged retired connection ids",
+			}
+		}
+
+		return nil
+	}
+
+	mut fn handleRetireConnID(c *Conn, seq i64) error {
+		if seq >= self.nextLocalSeq {
+			return localTransportError{
+				code:   errProtocolViolation,
+				reason: "RETIRE_CONNECTION_ID for unissued sequence number",
+			}
+		}
+		for i := range self.local {
+			if self.local[i].seq == seq {
+				cid := self.local[i].cid
+				c.endpoint.connsMap.updateConnIDs(fn(conns *connsMap) {
+					conns.retireConnID(c, cid)
+				})
+				self.local = append(self.local[:i], self.local[i+1:]...)
+				break
+			}
+		}
+		self.issueLocalIDs(c)
+		return nil
+	}
+
+	mut fn ackOrLossNewConnectionID(pnum packetNumber, seq i64, fate packetFate) {
+		for i := range self.local {
+			if self.local[i].seq != seq {
+				continue
+			}
+			self.local[i].send.ackOrLoss(pnum, fate)
+			if fate != packetAcked {
+				self.needSend = true
+			}
+			return
+		}
+	}
+
+	mut fn ackOrLossRetireConnectionID(pnum packetNumber, seq i64, fate packetFate) {
+		self.remoteRetiringSent.sub(seq, seq+1)
+		if fate == packetLost {
+			// RETIRE_CONNECTION_ID frame was lost, mark for retransmission.
+			self.remoteRetiring.add(seq, seq+1)
+			self.needSend = true
+		}
+	}
+
+	// appendFrames appends NEW_CONNECTION_ID and RETIRE_CONNECTION_ID frames
+	// to the current packet.
+	//
+	// It returns true if no more frames need appending,
+	// false if not everything fit in the current packet.
+	mut fn appendFrames(c *Conn, pnum packetNumber, pto bool) bool {
+		if !self.needSend && !pto {
+			// Fast path: We don't need to send anything.
+			return true
+		}
+		retireBefore := i64(0)
+		if self.local[0].seq != -1 {
+			retireBefore = self.local[0].seq
+		}
+		for i := range self.local {
+			if !self.local[i].send.shouldSendPTO(pto) {
+				continue
+			}
+			if !c.w.appendNewConnectionIDFrame(
+				self.local[i].seq,
+				retireBefore,
+				self.local[i].cid,
+				c.endpoint.resetGen.tokenForConnID(self.local[i].cid),
+			) {
+				return false
+			}
+			self.local[i].send.setSent(pnum)
+		}
+		if pto {
+			for _, r := range self.remoteRetiringSent {
+				for cid := r.start; cid < r.end; cid++ {
+					if !c.w.appendRetireConnectionIDFrame(cid) {
+						return false
+					}
+				}
+			}
+		}
+		for self.remoteRetiring.numRanges() > 0 {
+			cid := self.remoteRetiring.min()
+			if !c.w.appendRetireConnectionIDFrame(cid) {
+				return false
+			}
+			self.remoteRetiring.sub(cid, cid+1)
+			self.remoteRetiringSent.add(cid, cid+1)
+		}
+		self.needSend = false
+		return true
+	}
+}
+
+// A connID is a connection ID and associated metadata.
+struct connID {
+	// cid is the connection ID itself.
+	cid []byte
+
+	// seq is the connection ID's sequence number:
+	// https://www.rfc-editor.org/rfc/rfc9000.html#section-5.1.1-1
+	//
+	// For the transient destination ID in a client's Initial packet, this is -1.
+	seq i64
+
+	// send is set when the connection ID's state needs to be sent to the peer.
+	//
+	// For local IDs, this indicates a new ID that should be sent
+	// in a NEW_CONNECTION_ID frame.
+	//
+	// For remote IDs, this indicates a retired ID that should be sent
+	// in a RETIRE_CONNECTION_ID frame.
+	send sentVal
+}
+
+// A remoteConnID is a connection ID and stateless reset token.
+struct remoteConnID {
+	connID
+	resetToken statelessResetToken
+}
+
+fn cloneBytes(b []byte) []byte {
+	n := make([]byte, len(b))
+	copy(n, b)
+	return n
+}
+
+extend Conn {
+	mut fn newConnID(seq i64) ([]byte, error) {
+		if self.testHooks != nil {
+			return self.testHooks.newConnID(seq)
+		}
+		return newRandomConnID(seq)
+	}
+}
+
+fn newRandomConnID(_ i64) ([]byte, error) {
+	// It is not necessary for connection IDs to be cryptographically secure,
+	// but it doesn't hurt.
+	id := make([]byte, connIDLen)
+	if _, err := rand.Read(id); err != nil {
+		// TODO: Surface this error as a metric or log event or something.
+		// rand.Read really shouldn't ever fail, but if it does, we should
+		// have a way to inform the user.
+		return nil, err
+	}
+	return id, nil
+}

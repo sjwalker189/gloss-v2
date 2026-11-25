@@ -10,6 +10,7 @@
 #	GOROOT=$PWD misc/gloss/base/apply.sh outdir
 #	GOROOT=$PWD misc/gloss/base/apply.sh -undo outdir
 set -euo pipefail
+shopt -s nullglob
 : "${GOROOT:?set GOROOT to the Gloss tree}"
 undo=false
 if [ "$1" = -undo ]; then

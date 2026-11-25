@@ -14,7 +14,7 @@ cd "$GOROOT/src"
 all=$(mktemp)
 for target in darwin/arm64 linux/arm64 linux/amd64; do
 	for i in 1 2 3 4 5 6 7 8 9 10; do
-		(GOOS=${target%/*} GOARCH=${target#*/} GLOSSBOOTSTRAP=1 exec -a gloss "$GOROOT/bin/go" build -gcflags=all=-e "$@" ./cmd/glossc/... ./gloss/...) >"$log" 2>&1
+		(GOOS=${target%/*} GOARCH=${target#*/} GLOSSBOOTSTRAP=1 exec -a gloss "$GOROOT/bin/go" build -gcflags=all=-e "$@" std ./cmd/glossc/... ./gloss/...) >"$log" 2>&1
 		n=$(python3 "$here/prune.py" <"$log")
 		[ "$n" = 0 ] && break
 	done

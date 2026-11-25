@@ -1,0 +1,233 @@
+// Copyright 2022 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package slog
+
+import (
+	"runtime"
+	"slices"
+	"time"
+)
+
+const nAttrsInline = 5
+
+// A Record holds information about a log event.
+// Copies of a Record share state.
+// Do not modify a Record after handing out a copy to it.
+// Call [NewRecord] to create a new Record.
+// Use [Record.Clone] to create a copy with no shared state.
+struct Record {
+	// The time at which the output method (Log, Info, etc.) was called.
+	pub Time time.Time
+
+	// The log message.
+	pub Message string
+
+	// The level of the event.
+	pub Level Level
+
+	// The program counter at the time the record was constructed, as determined
+	// by runtime.Callers. If zero, no program counter is available.
+	//
+	// The only valid use for this value is as an argument to
+	// [runtime.CallersFrames]. In particular, it must not be passed to
+	// [runtime.FuncForPC].
+	pub PC uintptr
+
+	// Allocation optimization: an inline array sized to hold
+	// the majority of log calls (based on examination of open-source
+	// code). It holds the start of the list of Attrs.
+	front [nAttrsInline]Attr
+
+	// The number of Attrs in front.
+	nFront int
+
+	// The list of Attrs except for those in front.
+	// Invariants:
+	//   - len(back) > 0 iff nFront == len(front)
+	//   - Unused array elements are zero. Used to detect mistakes.
+	back []Attr
+
+	// Clone returns a copy of the record with no shared state.
+	// The original record and the clone can both be modified
+	// without interfering with each other.
+	fn Clone() Record {
+		self.back = slices.Clip(self.back) // prevent append from mutating shared array
+		return self
+	}
+
+	// NumAttrs returns the number of attributes in the [Record].
+	fn NumAttrs() int {
+		return self.nFront + len(self.back)
+	}
+
+	// Attrs calls f on each Attr in the [Record].
+	// Iteration stops if f returns false.
+	fn Attrs(f fn(Attr) bool) {
+		for i := 0; i < self.nFront; i++ {
+			if !f(self.front[i]) {
+				return
+			}
+		}
+		for _, a := range self.back {
+			if !f(a) {
+				return
+			}
+		}
+	}
+
+	// AddAttrs appends the given Attrs to the [Record]'s list of Attrs.
+	// It omits empty groups.
+	mut fn AddAttrs(attrs ...Attr) {
+		var i int
+		for i = 0; i < len(attrs) && self.nFront < len(self.front); i++ {
+			a := attrs[i]
+			if a.Value.isEmptyGroup() {
+				continue
+			}
+			self.front[self.nFront] = a
+			self.nFront++
+		}
+		// Check if a copy was modified by slicing past the end
+		// and seeing if the Attr there is non-zero.
+		if cap(self.back) > len(self.back) {
+			end := self.back[:len(self.back)+1][len(self.back)]
+			if !end.isEmpty() {
+				// Don't panic; copy and muddle through.
+				self.back = slices.Clip(self.back)
+				self.back = append(self.back, String("!BUG", "AddAttrs unsafely called on copy of Record made without using Record.Clone"))
+			}
+		}
+		ne := countEmptyGroups(attrs[i:])
+		self.back = slices.Grow(self.back, len(attrs[i:])-ne)
+		for _, a := range attrs[i:] {
+			if !a.Value.isEmptyGroup() {
+				self.back = append(self.back, a)
+			}
+		}
+	}
+
+	// Add converts the args to Attrs as described in [Logger.Log],
+	// then appends the Attrs to the [Record]'s list of Attrs.
+	// It omits empty groups.
+	mut fn Add(args ...any) {
+		var a Attr
+		for len(args) > 0 {
+			a, args = argsToAttr(args)
+			if a.Value.isEmptyGroup() {
+				continue
+			}
+			if self.nFront < len(self.front) {
+				self.front[self.nFront] = a
+				self.nFront++
+			} else {
+				if self.back == nil {
+					self.back = make([]Attr, 0, countAttrs(args)+1)
+				}
+				self.back = append(self.back, a)
+			}
+		}
+	}
+
+	// Source returns a new Source for the log event using r's PC.
+	// If the PC field is zero, meaning the Record was created without the necessary information
+	// or the location is unavailable, then nil is returned.
+	fn Source() *Source {
+		if self.PC == 0 {
+			return nil
+		}
+
+		fs := runtime.CallersFrames([]uintptr{self.PC})
+		f, _ := fs.Next()
+		return &Source{
+			Function: f.Function,
+			File:     f.File,
+			Line:     f.Line,
+		}
+	}
+}
+
+// NewRecord creates a [Record] from the given arguments.
+// Use [Record.AddAttrs] to add attributes to the Record.
+//
+// NewRecord is intended for logging APIs that want to support a [Handler] as
+// a backend.
+fn NewRecord(t time.Time, level Level, msg string, pc uintptr) Record {
+	return Record{
+		Time:    t,
+		Message: msg,
+		Level:   level,
+		PC:      pc,
+	}
+}
+
+// countAttrs returns the number of Attrs that would be created from args.
+fn countAttrs(args []any) int {
+	n := 0
+	for i := 0; i < len(args); i++ {
+		n++
+		if _, ok := args[i].(string); ok {
+			i++
+		}
+	}
+	return n
+}
+
+const badKey = "!BADKEY"
+
+// argsToAttr turns a prefix of the nonempty args slice into an Attr
+// and returns the unconsumed portion of the slice.
+// If args[0] is an Attr, it returns it.
+// If args[0] is a string, it treats the first two elements as
+// a key-value pair.
+// Otherwise, it treats args[0] as a value with a missing key.
+fn argsToAttr(args []any) (Attr, []any) {
+	switch x := args[0].(type) {
+	case string:
+		if len(args) == 1 {
+			return String(badKey, x), nil
+		}
+		return Any(x, args[1]), args[2:]
+
+	case Attr:
+		return x, args[1:]
+
+	default:
+		return Any(badKey, x), args[1:]
+	}
+}
+
+// Source describes the location of a line of source code.
+struct Source {
+	// Function is the package path-qualified function name containing the
+	// source line. If non-empty, this string uniquely identifies a single
+	// function in the program. This may be the empty string if not known.
+	pub Function string `json:"function"`
+	// File and Line are the file name and line number (1-based) of the source
+	// line. These may be the empty string and zero, respectively, if not known.
+	pub File string `json:"file"`
+	pub Line int    `json:"line"`
+
+	// group returns the non-zero fields of s as a slice of attrs.
+	// It is similar to a LogValue method, but we don't want Source
+	// to implement LogValuer because it would be resolved before
+	// the ReplaceAttr function was called.
+	mut fn group() Value {
+		var as []Attr
+		if self.Function != "" {
+			as = append(as, String("function", self.Function))
+		}
+		if self.File != "" {
+			as = append(as, String("file", self.File))
+		}
+		if self.Line != 0 {
+			as = append(as, Int("line", self.Line))
+		}
+		return GroupValue(as...)
+	}
+
+	// isEmpty returns whether the Source struct is nil or only contains zero fields.
+	mut fn isEmpty() bool { return self == nil || *self == Source{} }
+}
+

@@ -3001,9 +3001,22 @@ func ungroupTypeDecls(dir string) {
 			if !done[td.Group] {
 				done[td.Group] = true
 				// "type (" ... ")": drop both.
-				open := x.off(td.Pos())
-				for open > 0 && x.src[open] != '(' {
-					open--
+				// The ( ends the last line above the first specification
+				// that isn't a comment (its doc comment may hold some).
+				open := x.lineStartOf(x.off(td.Pos()))
+				for open > 0 {
+					prev := x.lineStartOf(open - 1)
+					line := strings.TrimSpace(string(x.src[prev : open-1]))
+					open = prev
+					if line != "" && !strings.HasPrefix(line, "//") {
+						break
+					}
+				}
+				for end := x.lineEnd(open) - 1; end >= open; end-- {
+					if x.src[end] == '(' {
+						open = end
+						break
+					}
 				}
 				kw := open
 				for kw > 0 && !bytes.HasPrefix(x.src[kw:], []byte("type")) {

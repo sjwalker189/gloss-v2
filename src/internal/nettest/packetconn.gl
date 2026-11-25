@@ -1,0 +1,251 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package nettest
+
+import (
+	"context"
+	"errors"
+	"internal/gate"
+	"net"
+	"os"
+	"slices"
+	"sync"
+	"time"
+)
+
+// A PacketNet is a group of communicating [PacketConn]s.
+struct PacketNet {
+	mu    sync.Mutex
+	conns map<netAddr, *PacketConn>
+
+	// NewConn returns a new [PacketConn] listening on the given address.
+	// It returns an error if there is an existing listener on this address.
+	mut fn NewConn(a net.Addr) (*PacketConn, error) {
+		self.mu.Lock()
+		defer self.mu.Unlock()
+		addrKey := netAddr{a.Network(), a.String()}
+		if _, ok := self.conns[addrKey]; ok {
+			return nil, &net.OpError{
+				Op:   "listen",
+				Net:  "udp",
+				Addr: a,
+				Err:  errors.New("address is in use"),
+			}
+		}
+		p := &PacketConn{
+			gate: gate.New(false),
+			addr: a,
+			net:  self,
+		}
+		self.conns[addrKey] = p
+		return p, nil
+	}
+}
+
+struct netAddr {
+	network string
+	addr    string
+}
+
+// NewPacketNet returns a new PacketNet.
+fn NewPacketNet() *PacketNet {
+	return &PacketNet{
+		conns: make(map<netAddr, *PacketConn>),
+	}
+}
+
+struct PacketConn {
+	gate         gate.Gate
+	queue        queue<*packet>
+	closed       bool
+	readErr      error
+	writeErr     error
+	closeErr     error
+	readDeadline connDeadline
+
+	net  *PacketNet
+	addr net.Addr
+
+	// ReadFrom reads a packet from the connection, copying the payload into b.
+	mut fn ReadFrom(b []byte) (n int, addr net.Addr, err error) {
+		self.gate.WaitAndLock(context.Background())
+		defer self.unlock()
+
+		switch {
+		case self.closed:
+			err = net.ErrClosed
+		case self.readDeadline.expired:
+			err = os.ErrDeadlineExceeded
+		case self.queue.len() == 0 && self.readErr != nil:
+			err = self.readErr
+		}
+		if err != nil {
+			return 0, nil, &net.OpError{
+				Op:   "read",
+				Net:  "udp",
+				Addr: self.addr,
+				Err:  err,
+			}
+		}
+		pkt := self.queue.pop()
+		n = copy(b, pkt.b)
+		return n, pkt.src, nil
+	}
+
+	// WriteTo writes a packet with payload b to addr.
+	// addr must be a [*net.UDPAddr].
+	//
+	// WriteTo appends the packet to the recipient's receive buffer.
+	// If no recipient is listening on addr or if the recipient's
+	// receive buffer is full, the packet is silently discarded.
+	mut fn WriteTo(b []byte, addr net.Addr) (n int, err error) {
+		self.gate.Lock()
+		switch {
+		case self.closed:
+			err = net.ErrClosed
+		case self.writeErr != nil:
+			err = self.writeErr
+		}
+		self.unlock()
+		if err != nil {
+			return 0, &net.OpError{
+				Op:     "write",
+				Net:    "udp",
+				Source: self.addr,
+				Addr:   addr,
+				Err:    err,
+			}
+		}
+
+		self.net.mu.Lock()
+		dst := self.net.conns[netAddr{addr.Network(), addr.String()}]
+		self.net.mu.Unlock()
+
+		if dst == nil {
+			// There is no PacketConn listening on the destination address,
+			// and the packet falls silently into the void.
+			return len(b), nil
+		}
+
+		dst.lock()
+		if !dst.closed {
+			dst.queue.push(&packet{b: slices.Clone(b), src: self.addr})
+		}
+		dst.unlock()
+		return len(b), nil
+	}
+
+	// Close closes the connection.
+	mut fn Close() error {
+		self.net.mu.Lock()
+		delete(self.net.conns, netAddr{self.addr.Network(), self.addr.String()})
+		self.net.mu.Unlock()
+
+		self.lock()
+		defer self.unlock()
+		err := self.closeErr
+		self.closed = true
+		self.readErr = net.ErrClosed
+		self.writeErr = net.ErrClosed
+		self.closeErr = net.ErrClosed
+		if err != nil {
+			return &net.OpError{
+				Op:   "close",
+				Net:  "udp",
+				Addr: self.addr,
+				Err:  err,
+			}
+		}
+		return err
+	}
+
+	// LocalAddr returns the (fake) local network address.
+	mut fn LocalAddr() net.Addr {
+		self.lock()
+		defer self.unlock()
+		return self.addr
+	}
+
+	// SetReadDeadline sets the read deadline for the connection.
+	// PacketConns have no write deadline.
+	mut fn SetDeadline(t time.Time) error {
+		return self.SetReadDeadline(t)
+	}
+
+	// SetReadDeadline sets the read deadline for the connection.
+	mut fn SetReadDeadline(t time.Time) error {
+		self.readDeadline.setDeadline(self, t)
+		return nil
+	}
+
+	// SetWriteDeadline has no effect.
+	// Writes to PacketConns never block.
+	mut fn SetWriteDeadline(t time.Time) error {
+		return nil
+	}
+
+	// SetReadError causes any currently blocked and future ReadFrom calls to return
+	// a net.OpError wrapping err. It does not affect the other half of the connection.
+	// Reads will return any buffered data before returning the error,
+	// including data written after the error is set.
+	// A nil error restores the usual behavior.
+	mut fn SetReadError(err error) {
+		self.lock()
+		defer self.unlock()
+		self.readErr = err
+	}
+
+	// SetWriteError causes any currently blocked and future WriteTo calls to return
+	// a net.OpError wrapping err. It does not affect the other half of the connection.
+	// Writes will not write data while an error is set.
+	// A nil error restores the usual behavior.
+	mut fn SetWriteError(err error) {
+		self.lock()
+		defer self.unlock()
+		self.writeErr = err
+	}
+
+	// SetCloseError sets the error returned by Close.
+	// Close still closes the connection.
+	// A nil error restores the usual behavior.
+	mut fn SetCloseError(err error) {
+		self.lock()
+		defer self.unlock()
+		self.closeErr = err
+	}
+
+	// CanRead reports whether [ReadFrom] can return at least one byte or an error.
+	// If [ReadFrom] would block, CanRead returns false.
+	mut fn CanRead() bool {
+		self.lock()
+		defer self.unlock()
+		return self.canReadLocked()
+	}
+
+	mut fn canReadLocked() bool {
+		return self.queue.len() > 0 || self.readDeadline.expired || self.closed || self.readErr != nil
+	}
+
+	// IsClosed reports whether the connection has been closed.
+	mut fn IsClosed() bool {
+		self.lock()
+		defer self.unlock()
+		return self.closed
+	}
+
+	mut fn lock() {
+		self.gate.Lock()
+	}
+
+	mut fn unlock() {
+		self.gate.Unlock(self.canReadLocked())
+	}
+}
+
+struct packet {
+	b   []byte
+	src net.Addr
+}
+

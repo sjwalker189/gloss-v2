@@ -1,0 +1,647 @@
+// Copyright 2022 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package slog
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog/internal/buffer"
+	"reflect"
+	"slices"
+	"strconv"
+	"sync"
+	"time"
+)
+
+// A Handler handles log records produced by a Logger.
+//
+// A typical handler may print log records to standard error,
+// or write them to a file or database, or perhaps augment them
+// with additional attributes and pass them on to another handler.
+//
+// Any of the Handler's methods may be called concurrently with itself
+// or with other methods. It is the responsibility of the Handler to
+// manage this concurrency.
+//
+// Users of the slog package should not invoke Handler methods directly.
+// They should use the methods of [Logger] instead.
+//
+// Before implementing your own handler, consult https://go.dev/s/slog-handler-guide.
+interface Handler {
+	// Enabled reports whether the handler handles records at the given level.
+	// The handler ignores records whose level is lower.
+	// It is called early, before any arguments are processed,
+	// to save effort if the log event should be discarded.
+	// If called from a Logger method, the first argument is the context
+	// passed to that method, or context.Background() if nil was passed
+	// or the method does not take a context.
+	// The context is passed so Enabled can use its values
+	// to make a decision.
+	Enabled(context.Context, Level) bool
+
+	// Handle handles the Record.
+	// It will only be called when Enabled returns true.
+	// The Context argument is as for Enabled.
+	// It is present solely to provide Handlers access to the context's values.
+	// Canceling the context should not affect record processing.
+	// (Among other things, log messages may be necessary to debug a
+	// cancellation-related problem.)
+	//
+	// Handle methods that produce output should observe the following rules:
+	//   - If r.Time is the zero time, ignore the time.
+	//   - If r.PC is zero, ignore it.
+	//   - Attr's values should be resolved.
+	//   - If an Attr's key and value are both the zero value, ignore the Attr.
+	//     This can be tested with attr.Equal(Attr{}).
+	//   - If a group's key is empty, inline the group's Attrs.
+	//   - If a group has no Attrs (even if it has a non-empty key),
+	//     ignore it.
+	//
+	// [Logger] discards any errors from Handle. Wrap the Handle method to
+	// process any errors from Handlers.
+	Handle(context.Context, Record) error
+
+	// WithAttrs returns a new Handler whose attributes consist of
+	// both the receiver's attributes and the arguments.
+	// The Handler owns the slice: it may retain, modify or discard it.
+	WithAttrs(attrs []Attr) Handler
+
+	// WithGroup returns a new Handler with the given group appended to
+	// the receiver's existing groups.
+	// The keys of all subsequent attributes, whether added by With or in a
+	// Record, should be qualified by the sequence of group names.
+	//
+	// How this qualification happens is up to the Handler, so long as
+	// this Handler's attribute keys differ from those of another Handler
+	// with a different sequence of group names.
+	//
+	// A Handler should treat WithGroup as starting a Group of Attrs that ends
+	// at the end of the log event. That is,
+	//
+	//     logger.WithGroup("s").LogAttrs(ctx, level, msg, slog.Int("a", 1), slog.Int("b", 2))
+	//
+	// should behave like
+	//
+	//     logger.LogAttrs(ctx, level, msg, slog.Group("s", slog.Int("a", 1), slog.Int("b", 2)))
+	//
+	// If the name is empty, WithGroup returns the receiver.
+	WithGroup(name string) Handler
+}
+
+struct defaultHandler {
+	ch *commonHandler
+	// internal.DefaultOutput, except for testing
+	output fn(pc uintptr, data []byte) error
+
+	mut fn Enabled(_ context.Context, l Level) bool {
+		return l >= logLoggerLevel.Level()
+	}
+
+	// Collect the level, attributes and message in a string and
+	// write it with the default log.Logger.
+	// Let the log.Logger handle time and file/line.
+	mut fn Handle(ctx context.Context, r Record) error {
+		buf := buffer.New()
+		buf.WriteString(r.Level.String())
+		buf.WriteByte(' ')
+		buf.WriteString(r.Message)
+		state := self.ch.newHandleState(buf, true, " ")
+		defer state.free()
+		state.appendNonBuiltIns(r)
+		return self.output(r.PC, *buf)
+	}
+
+	mut fn WithAttrs(as []Attr) Handler {
+		return &defaultHandler{self.ch.withAttrs(as), self.output}
+	}
+
+	mut fn WithGroup(name string) Handler {
+		return &defaultHandler{self.ch.withGroup(name), self.output}
+	}
+}
+
+fn newDefaultHandler(output fn(uintptr, []byte) error) *defaultHandler {
+	return &defaultHandler{
+		ch:     &commonHandler{json: false},
+		output: output,
+	}
+}
+
+// HandlerOptions are options for a [TextHandler] or [JSONHandler].
+// A zero HandlerOptions consists entirely of default values.
+struct HandlerOptions {
+	// AddSource causes the handler to compute the source code position
+	// of the log statement and add a SourceKey attribute to the output.
+	pub AddSource bool
+
+	// Level reports the minimum record level that will be logged.
+	// The handler discards records with lower levels.
+	// If Level is nil, the handler assumes LevelInfo.
+	// The handler calls Level.Level for each record processed;
+	// to adjust the minimum level dynamically, use a LevelVar.
+	pub Level Leveler
+
+	// ReplaceAttr is called to rewrite each non-group attribute before it is logged.
+	// The attribute's value has been resolved (see [Value.Resolve]).
+	// If ReplaceAttr returns a zero Attr, the attribute is discarded.
+	//
+	// The built-in attributes with keys "time", "level", "source", and "msg"
+	// are passed to this function, except that time is omitted
+	// if zero, and source is omitted if AddSource is false.
+	//
+	// The first argument is a list of currently open groups that contain the
+	// Attr. It must not be retained or modified. ReplaceAttr is never called
+	// for Group attributes, only their contents. For example, the attribute
+	// list
+	//
+	//     Int("a", 1), Group("g", Int("b", 2)), Int("c", 3)
+	//
+	// results in consecutive calls to ReplaceAttr with the following arguments:
+	//
+	//     nil, Int("a", 1)
+	//     []string{"g"}, Int("b", 2)
+	//     nil, Int("c", 3)
+	//
+	// ReplaceAttr can be used to change the default keys of the built-in
+	// attributes, convert types (for example, to replace a `time.Time` with the
+	// integer seconds since the Unix epoch), sanitize personal information, or
+	// remove attributes from the output.
+	pub ReplaceAttr fn(groups []string, a Attr) Attr
+}
+
+// Keys for "built-in" attributes.
+const (
+	// TimeKey is the key used by the built-in handlers for the time
+	// when the log method is called. The associated Value is a [time.Time].
+	TimeKey = "time"
+	// LevelKey is the key used by the built-in handlers for the level
+	// of the log call. The associated value is a [Level].
+	LevelKey = "level"
+	// MessageKey is the key used by the built-in handlers for the
+	// message of the log call. The associated value is a string.
+	MessageKey = "msg"
+	// SourceKey is the key used by the built-in handlers for the source file
+	// and line of the log call. The associated value is a *[Source].
+	SourceKey = "source"
+)
+
+struct commonHandler {
+	json              bool // true => output JSON; false => output text
+	opts              HandlerOptions
+	preformattedAttrs []byte
+	// groupPrefix is for the text handler only.
+	// It holds the prefix for groups that were already pre-formatted.
+	// A group will appear here when a call to WithGroup is followed by
+	// a call to WithAttrs.
+	groupPrefix string
+	groups      []string // all groups started from WithGroup
+	nOpenGroups int      // the number of groups opened in preformattedAttrs
+	mu          *sync.Mutex
+	w           io.Writer
+
+	mut fn clone_() *commonHandler {
+		return &commonHandler{
+			json:              self.json,
+			opts:              self.opts,
+			preformattedAttrs: slices.Clip(self.preformattedAttrs),
+			groupPrefix:       self.groupPrefix,
+			groups:            slices.Clip(self.groups),
+			nOpenGroups:       self.nOpenGroups,
+			w:                 self.w,
+			mu:                self.mu, // mutex shared among all clones of this handler
+		}
+	}
+
+	// enabled reports whether l is greater than or equal to the
+	// minimum level.
+	mut fn enabled(l Level) bool {
+		minLevel := LevelInfo
+		if self.opts.Level != nil {
+			minLevel = self.opts.Level.Level()
+		}
+		return l >= minLevel
+	}
+
+	mut fn withAttrs(as []Attr) *commonHandler {
+		// We are going to ignore empty groups, so if the entire slice consists of
+		// them, there is nothing to do.
+		if countEmptyGroups(as) == len(as) {
+			return self
+		}
+		h2 := self.clone_()
+		// Pre-format the attributes as an optimization.
+		state := h2.newHandleState((*buffer.Buffer)(&h2.preformattedAttrs), false, "")
+		defer state.free()
+		state.prefix.WriteString(self.groupPrefix)
+		if pfa := h2.preformattedAttrs; len(pfa) > 0 {
+			state.sep = self.attrSep()
+			if h2.json && pfa[len(pfa)-1] == '{' {
+				state.sep = ""
+			}
+		}
+		// Remember the position in the buffer, in case all attrs are empty.
+		pos := state.buf.Len()
+		state.openGroups()
+		if !state.appendAttrs(as) {
+			state.buf.SetLen(pos)
+		} else {
+			// Remember the new prefix for later keys.
+			h2.groupPrefix = state.prefix.String()
+			// Remember how many opened groups are in preformattedAttrs,
+			// so we don't open them again when we handle a Record.
+			h2.nOpenGroups = len(h2.groups)
+		}
+		return h2
+	}
+
+	mut fn withGroup(name string) *commonHandler {
+		h2 := self.clone_()
+		h2.groups = append(h2.groups, name)
+		return h2
+	}
+
+	// handle is the internal implementation of Handler.Handle
+	// used by TextHandler and JSONHandler.
+	mut fn handle(r Record) error {
+		state := self.newHandleState(buffer.New(), true, "")
+		defer state.free()
+		if self.json {
+			state.buf.WriteByte('{')
+		}
+		// Built-in attributes. They are not in a group.
+		stateGroups := state.groups
+		state.groups = nil // So ReplaceAttrs sees no groups instead of the pre groups.
+		rep := self.opts.ReplaceAttr
+		// time
+		if !r.Time.IsZero() {
+			key := TimeKey
+			val := r.Time.Round(0) // strip monotonic to match Attr behavior
+			if rep == nil {
+				state.appendKey(key)
+				state.appendTime(val)
+			} else {
+				state.appendAttr(Time(key, val))
+			}
+		}
+		// level
+		key := LevelKey
+		val := r.Level
+		if rep == nil {
+			state.appendKey(key)
+			state.appendString(val.String())
+		} else {
+			state.appendAttr(Any(key, val))
+		}
+		// source
+		if self.opts.AddSource {
+			src := r.Source()
+			if src == nil {
+				src = &Source{}
+			}
+			state.appendAttr(Any(SourceKey, src))
+		}
+		key = MessageKey
+		msg := r.Message
+		if rep == nil {
+			state.appendKey(key)
+			state.appendString(msg)
+		} else {
+			state.appendAttr(String(key, msg))
+		}
+		state.groups = stateGroups // Restore groups passed to ReplaceAttrs.
+		state.appendNonBuiltIns(r)
+		state.buf.WriteByte('\n')
+
+		self.mu.Lock()
+		defer self.mu.Unlock()
+		_, err := self.w.Write(*state.buf)
+		return err
+	}
+
+	// attrSep returns the separator between attributes.
+	mut fn attrSep() string {
+		if self.json {
+			return ","
+		}
+		return " "
+	}
+
+	mut fn newHandleState(buf *buffer.Buffer, freeBuf bool, sep string) handleState {
+		s := handleState{
+			h:       self,
+			buf:     buf,
+			freeBuf: freeBuf,
+			sep:     sep,
+			prefix:  buffer.New(),
+		}
+		if self.opts.ReplaceAttr != nil {
+			s.groups = groupPool.Get().(*[]string)
+			*s.groups = append(*s.groups, self.groups[:self.nOpenGroups]...)
+		}
+		return s
+	}
+}
+
+// handleState holds state for a single call to commonHandler.handle.
+// The initial value of sep determines whether to emit a separator
+// before the next key, after which it stays true.
+struct handleState {
+	h       *commonHandler
+	buf     *buffer.Buffer
+	freeBuf bool           // should buf be freed?
+	sep     string         // separator to write before next key
+	prefix  *buffer.Buffer // for text: key prefix
+	groups  *[]string      // pool-allocated slice of active groups, for ReplaceAttr
+
+	mut fn appendNonBuiltIns(r Record) {
+		// preformatted Attrs
+		if pfa := self.h.preformattedAttrs; len(pfa) > 0 {
+			self.buf.WriteString(self.sep)
+			self.buf.Write(pfa)
+			self.sep = self.h.attrSep()
+			if self.h.json && pfa[len(pfa)-1] == '{' {
+				self.sep = ""
+			}
+		}
+		// Attrs in Record -- unlike the built-in ones, they are in groups started
+		// from WithGroup.
+		// If the record has no Attrs, don't output any groups.
+		nOpenGroups := self.h.nOpenGroups
+		if r.NumAttrs() > 0 {
+			self.prefix.WriteString(self.h.groupPrefix)
+			// The group may turn out to be empty even though it has attrs (for
+			// example, ReplaceAttr may delete all the attrs).
+			// So remember where we are in the buffer, to restore the position
+			// later if necessary.
+			pos := self.buf.Len()
+			self.openGroups()
+			nOpenGroups = len(self.h.groups)
+			empty := true
+			r.Attrs(fn(a Attr) bool {
+				if self.appendAttr(a) {
+					empty = false
+				}
+				return true
+			})
+			if empty {
+				self.buf.SetLen(pos)
+				nOpenGroups = self.h.nOpenGroups
+			}
+		}
+		if self.h.json {
+			// Close all open groups.
+			for range self.h.groups[:nOpenGroups] {
+				self.buf.WriteByte('}')
+			}
+			// Close the top-level object.
+			self.buf.WriteByte('}')
+		}
+	}
+
+	mut fn free() {
+		if self.freeBuf {
+			self.buf.Free()
+		}
+		if gs := self.groups; gs != nil {
+			*gs = (*gs)[:0]
+			groupPool.Put(gs)
+		}
+		self.prefix.Free()
+	}
+
+	mut fn openGroups() {
+		for _, n := range self.h.groups[self.h.nOpenGroups:] {
+			self.openGroup(n)
+		}
+	}
+
+	// openGroup starts a new group of attributes
+	// with the given name.
+	mut fn openGroup(name string) {
+		if self.h.json {
+			self.appendKey(name)
+			self.buf.WriteByte('{')
+			self.sep = ""
+		} else {
+			self.prefix.WriteString(name)
+			self.prefix.WriteByte(keyComponentSep)
+		}
+		// Collect group names for ReplaceAttr.
+		if self.groups != nil {
+			*self.groups = append(*self.groups, name)
+		}
+	}
+
+	// closeGroup ends the group with the given name.
+	mut fn closeGroup(name string) {
+		if self.h.json {
+			self.buf.WriteByte('}')
+		} else {
+			(*self.prefix) = (*self.prefix)[:len(*self.prefix)-len(name)-1 /* for keyComponentSep */]
+		}
+		self.sep = self.h.attrSep()
+		if self.groups != nil {
+			*self.groups = (*self.groups)[:len(*self.groups)-1]
+		}
+	}
+
+	// appendAttrs appends the slice of Attrs.
+	// It reports whether something was appended.
+	mut fn appendAttrs(as []Attr) bool {
+		nonEmpty := false
+		for _, a := range as {
+			if self.appendAttr(a) {
+				nonEmpty = true
+			}
+		}
+		return nonEmpty
+	}
+
+	// appendAttr appends the Attr's key and value.
+	// It handles replacement and checking for an empty key.
+	// It reports whether something was appended.
+	mut fn appendAttr(a Attr) bool {
+		a.Value = a.Value.Resolve()
+		if rep := self.h.opts.ReplaceAttr; rep != nil && a.Value.Kind() != KindGroup {
+			var gs []string
+			if self.groups != nil {
+				gs = *self.groups
+			}
+			// a.Value is resolved before calling ReplaceAttr, so the user doesn't have to.
+			a = rep(gs, a)
+			// The ReplaceAttr function may return an unresolved Attr.
+			a.Value = a.Value.Resolve()
+		}
+		// Elide empty Attrs.
+		if a.isEmpty() {
+			return false
+		}
+		// Special case: Source.
+		if v := a.Value; v.Kind() == KindAny {
+			if src, ok := v.Any().(*Source); ok {
+				if src.isEmpty() {
+					return false
+				}
+				if self.h.json {
+					a.Value = src.group()
+				} else {
+					a.Value = StringValue(fmt.Sprintf("%s:%d", src.File, src.Line))
+				}
+			}
+		}
+		if a.Value.Kind() == KindGroup {
+			attrs := a.Value.Group()
+			// Output only non-empty groups.
+			if len(attrs) > 0 {
+				// The group may turn out to be empty even though it has attrs (for
+				// example, ReplaceAttr may delete all the attrs).
+				// So remember where we are in the buffer, to restore the position
+				// later if necessary.
+				pos := self.buf.Len()
+				// Inline a group with an empty key.
+				if a.Key != "" {
+					self.openGroup(a.Key)
+				}
+				if !self.appendAttrs(attrs) {
+					self.buf.SetLen(pos)
+					return false
+				}
+				if a.Key != "" {
+					self.closeGroup(a.Key)
+				}
+			}
+		} else {
+			self.appendKey(a.Key)
+			self.appendValue(a.Value)
+		}
+		return true
+	}
+
+	mut fn appendError(err error) {
+		self.appendString(fmt.Sprintf("!ERROR:%v", err))
+	}
+
+	mut fn appendKey(key string) {
+		self.buf.WriteString(self.sep)
+		if self.prefix != nil && len(*self.prefix) > 0 {
+			self.appendTwoStrings(string(*self.prefix), key)
+		} else {
+			self.appendString(key)
+		}
+		if self.h.json {
+			self.buf.WriteByte(':')
+		} else {
+			self.buf.WriteByte('=')
+		}
+		self.sep = self.h.attrSep()
+	}
+
+	// appendTwoStrings implements appendString(prefix + key), but faster.
+	mut fn appendTwoStrings(x, y string) {
+		buf := *self.buf
+		switch {
+		case self.h.json:
+			buf.WriteByte('"')
+			buf = appendEscapedJSONString(buf, x)
+			buf = appendEscapedJSONString(buf, y)
+			buf.WriteByte('"')
+		case !needsQuoting(x) && !needsQuoting(y):
+			buf.WriteString(x)
+			buf.WriteString(y)
+		default:
+			buf = strconv.AppendQuote(buf, x+y)
+		}
+		*self.buf = buf
+	}
+
+	mut fn appendString(str string) {
+		if self.h.json {
+			self.buf.WriteByte('"')
+			*self.buf = appendEscapedJSONString(*self.buf, str)
+			self.buf.WriteByte('"')
+		} else {
+			// text
+			if needsQuoting(str) {
+				*self.buf = strconv.AppendQuote(*self.buf, str)
+			} else {
+				self.buf.WriteString(str)
+			}
+		}
+	}
+
+	mut fn appendValue(v Value) {
+		defer fn() {
+			if r := recover(); r != nil {
+				// If it panics with a nil pointer, the most likely cases are
+				// an encoding.TextMarshaler or error fails to guard against nil,
+				// in which case "<nil>" seems to be the feasible choice.
+				//
+				// Adapted from the code in fmt/print.go.
+				if v := reflect.ValueOf(v.any); v.Kind() == reflect.Pointer && v.IsNil() {
+					self.appendString("<nil>")
+					return
+				}
+
+				// Otherwise just print the original panic message.
+				self.appendString(fmt.Sprintf("!PANIC: %v", r))
+			}
+		}()
+
+		var err error
+		if self.h.json {
+			err = appendJSONValue(self, v)
+		} else {
+			err = appendTextValue(self, v)
+		}
+		if err != nil {
+			self.appendError(err)
+		}
+	}
+
+	mut fn appendTime(t time.Time) {
+		if self.h.json {
+			appendJSONTime(self, t)
+		} else {
+			*self.buf = appendRFC3339Millis(*self.buf, t)
+		}
+	}
+}
+
+var groupPool = sync.Pool{New: fn() any {
+	s := make([]string, 0, 10)
+	return &s
+}}
+
+// Separator for group names and keys.
+const keyComponentSep = '.'
+
+fn appendRFC3339Millis(b []byte, t time.Time) []byte {
+	// Format according to time.RFC3339Nano since it is highly optimized,
+	// but truncate it to use millisecond resolution.
+	// Unfortunately, that format trims trailing 0s, so add 1/10 millisecond
+	// to guarantee that there are exactly 4 digits after the period.
+	const prefixLen = len("2006-01-02T15:04:05.000")
+	n := len(b)
+	t = t.Truncate(time.Millisecond).Add(time.Millisecond / 10)
+	b = t.AppendFormat(b, time.RFC3339Nano)
+	b = append(b[:n+prefixLen], b[n+prefixLen+1:]...) // drop the 4th digit
+	return b
+}
+
+// DiscardHandler discards all log output.
+// DiscardHandler.Enabled returns false for all Levels.
+var DiscardHandler Handler = discardHandler{}
+
+struct discardHandler {
+	fn Enabled(context.Context, Level) bool  { return false }
+
+	fn Handle(context.Context, Record) error { return nil }
+
+	fn WithAttrs(attrs []Attr) Handler       { return self }
+
+	fn WithGroup(name string) Handler        { return self }
+}
+

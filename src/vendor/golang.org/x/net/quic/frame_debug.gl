@@ -1,0 +1,731 @@
+// Copyright 2023 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package quic
+
+import (
+	"fmt"
+	"log/slog"
+	"strconv"
+	"time"
+)
+
+// A debugFrame is a representation of the contents of a QUIC frame,
+// used for debug logs and testing but not the primary serving path.
+interface debugFrame {
+	String() string
+	write(w *packetWriter) bool
+	LogValue() slog.Value
+}
+
+fn parseDebugFrame(b []byte) (f debugFrame, n int) {
+	if len(b) == 0 {
+		return nil, -1
+	}
+	switch b[0] {
+	case frameTypePadding:
+		f, n = parseDebugFramePadding(b)
+	case frameTypePing:
+		f, n = parseDebugFramePing(b)
+	case frameTypeAck, frameTypeAckECN:
+		f, n = parseDebugFrameAck(b)
+	case frameTypeResetStream:
+		f, n = parseDebugFrameResetStream(b)
+	case frameTypeStopSending:
+		f, n = parseDebugFrameStopSending(b)
+	case frameTypeCrypto:
+		f, n = parseDebugFrameCrypto(b)
+	case frameTypeNewToken:
+		f, n = parseDebugFrameNewToken(b)
+	case frameTypeStreamBase, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f:
+		f, n = parseDebugFrameStream(b)
+	case frameTypeMaxData:
+		f, n = parseDebugFrameMaxData(b)
+	case frameTypeMaxStreamData:
+		f, n = parseDebugFrameMaxStreamData(b)
+	case frameTypeMaxStreamsBidi, frameTypeMaxStreamsUni:
+		f, n = parseDebugFrameMaxStreams(b)
+	case frameTypeDataBlocked:
+		f, n = parseDebugFrameDataBlocked(b)
+	case frameTypeStreamDataBlocked:
+		f, n = parseDebugFrameStreamDataBlocked(b)
+	case frameTypeStreamsBlockedBidi, frameTypeStreamsBlockedUni:
+		f, n = parseDebugFrameStreamsBlocked(b)
+	case frameTypeNewConnectionID:
+		f, n = parseDebugFrameNewConnectionID(b)
+	case frameTypeRetireConnectionID:
+		f, n = parseDebugFrameRetireConnectionID(b)
+	case frameTypePathChallenge:
+		f, n = parseDebugFramePathChallenge(b)
+	case frameTypePathResponse:
+		f, n = parseDebugFramePathResponse(b)
+	case frameTypeConnectionCloseTransport:
+		f, n = parseDebugFrameConnectionCloseTransport(b)
+	case frameTypeConnectionCloseApplication:
+		f, n = parseDebugFrameConnectionCloseApplication(b)
+	case frameTypeHandshakeDone:
+		f, n = parseDebugFrameHandshakeDone(b)
+	default:
+		return nil, -1
+	}
+	return f, n
+}
+
+// debugFramePadding is a sequence of PADDING frames.
+struct debugFramePadding {
+	size int
+	to   int // alternate for writing packets: pad to
+
+	fn String() string {
+		return fmt.Sprintf("PADDING*%v", self.size)
+	}
+
+	fn write(w *packetWriter) bool {
+		if w.avail() == 0 {
+			return false
+		}
+		if self.to > 0 {
+			w.appendPaddingTo(self.to)
+			return true
+		}
+		for i := 0; i < self.size && w.avail() > 0; i++ {
+			w.b = append(w.b, frameTypePadding)
+		}
+		return true
+	}
+
+	fn LogValue() slog.Value {
+		return slog.GroupValue(
+			slog.String("frame_type", "padding"),
+			slog.Int("length", self.size),
+		)
+	}
+}
+
+fn parseDebugFramePadding(b []byte) (f debugFramePadding, n int) {
+	for n < len(b) && b[n] == frameTypePadding {
+		n++
+	}
+	f.size = n
+	return f, n
+}
+
+// debugFramePing is a PING frame.
+struct debugFramePing {
+	fn String() string {
+		return "PING"
+	}
+
+	fn write(w *packetWriter) bool {
+		return w.appendPingFrame()
+	}
+
+	fn LogValue() slog.Value {
+		return slog.GroupValue(
+			slog.String("frame_type", "ping"),
+		)
+	}
+}
+
+fn parseDebugFramePing(b []byte) (f debugFramePing, n int) {
+	return f, 1
+}
+
+// debugFrameAck is an ACK frame.
+struct debugFrameAck {
+	ackDelay unscaledAckDelay
+	ranges   []i64range<packetNumber>
+	ecn      ecnCounts
+
+	fn String() string {
+		s := fmt.Sprintf("ACK Delay=%v", self.ackDelay)
+		for _, r := range self.ranges {
+			s += fmt.Sprintf(" [%v,%v)", r.start, r.end)
+		}
+
+		if (self.ecn != ecnCounts{}) {
+			s += fmt.Sprintf(" ECN=[%d,%d,%d]", self.ecn.t0, self.ecn.t1, self.ecn.ce)
+		}
+		return s
+	}
+
+	fn write(w *packetWriter) bool {
+		return w.appendAckFrame(rangeset<packetNumber>(self.ranges), self.ackDelay, self.ecn)
+	}
+
+	fn LogValue() slog.Value {
+		return slog.StringValue("error: debugFrameAck should not appear as a slog Value")
+	}
+}
+
+fn parseDebugFrameAck(b []byte) (f debugFrameAck, n int) {
+	f.ranges = nil
+	_, f.ackDelay, f.ecn, n = consumeAckFrame(b, fn(_ int, start, end packetNumber) {
+		f.ranges = append(f.ranges, i64range<packetNumber>{
+			start: start,
+			end:   end,
+		})
+	})
+	// Ranges are parsed high to low; reverse ranges slice to order them low to high.
+	for i := 0; i < len(f.ranges)/2; i++ {
+		j := len(f.ranges) - 1
+		f.ranges[i], f.ranges[j] = f.ranges[j], f.ranges[i]
+	}
+	return f, n
+}
+
+// debugFrameScaledAck is an ACK frame with scaled ACK Delay.
+//
+// This type is used in qlog events, which need access to the delay as a duration.
+struct debugFrameScaledAck {
+	ackDelay time.Duration
+	ranges   []i64range<packetNumber>
+
+	fn LogValue() slog.Value {
+		var ackDelay slog.Attr
+		if self.ackDelay >= 0 {
+			ackDelay = slog.Duration("ack_delay", self.ackDelay)
+		}
+		return slog.GroupValue(
+			slog.String("frame_type", "ack"),
+			// Rather than trying to convert the ack ranges into the slog data model,
+			// pass a value that can JSON-encode itself.
+			slog.Any("acked_ranges", debugAckRanges(self.ranges)),
+			ackDelay,
+		)
+	}
+}
+
+type debugAckRanges []i64range<packetNumber> {
+	// AppendJSON appends a JSON encoding of the ack ranges to b, and returns it.
+	// This is different than the standard json.Marshaler, but more efficient.
+	// Since we only use this in cooperation with the qlog package,
+	// encoding/json compatibility is irrelevant.
+	fn AppendJSON(b []byte) []byte {
+		b = append(b, '[')
+		for i, ar := range self {
+			start, end := ar.start, ar.end-1 // qlog ranges are closed-closed
+			if i != 0 {
+				b = append(b, ',')
+			}
+			b = append(b, '[')
+			b = strconv.AppendInt(b, i64(start), 10)
+			if start != end {
+				b = append(b, ',')
+				b = strconv.AppendInt(b, i64(end), 10)
+			}
+			b = append(b, ']')
+		}
+		b = append(b, ']')
+		return b
+	}
+
+	fn String() string {
+		return string(self.AppendJSON(nil))
+	}
+}
+
+// debugFrameResetStream is a RESET_STREAM frame.
+struct debugFrameResetStream {
+	id        streamID
+	code      u64
+	finalSize i64
+
+	fn String() string {
+		return fmt.Sprintf("RESET_STREAM ID=%v Code=%v FinalSize=%v", self.id, self.code, self.finalSize)
+	}
+
+	fn write(w *packetWriter) bool {
+		return w.appendResetStreamFrame(self.id, self.code, self.finalSize)
+	}
+
+	fn LogValue() slog.Value {
+		return slog.GroupValue(
+			slog.String("frame_type", "reset_stream"),
+			slog.Uint64("stream_id", u64(self.id)),
+			slog.Uint64("final_size", u64(self.finalSize)),
+		)
+	}
+}
+
+fn parseDebugFrameResetStream(b []byte) (f debugFrameResetStream, n int) {
+	f.id, f.code, f.finalSize, n = consumeResetStreamFrame(b)
+	return f, n
+}
+
+// debugFrameStopSending is a STOP_SENDING frame.
+struct debugFrameStopSending {
+	id   streamID
+	code u64
+
+	fn String() string {
+		return fmt.Sprintf("STOP_SENDING ID=%v Code=%v", self.id, self.code)
+	}
+
+	fn write(w *packetWriter) bool {
+		return w.appendStopSendingFrame(self.id, self.code)
+	}
+
+	fn LogValue() slog.Value {
+		return slog.GroupValue(
+			slog.String("frame_type", "stop_sending"),
+			slog.Uint64("stream_id", u64(self.id)),
+			slog.Uint64("error_code", u64(self.code)),
+		)
+	}
+}
+
+fn parseDebugFrameStopSending(b []byte) (f debugFrameStopSending, n int) {
+	f.id, f.code, n = consumeStopSendingFrame(b)
+	return f, n
+}
+
+// debugFrameCrypto is a CRYPTO frame.
+struct debugFrameCrypto {
+	off  i64
+	data []byte
+
+	fn String() string {
+		return fmt.Sprintf("CRYPTO Offset=%v Length=%v", self.off, len(self.data))
+	}
+
+	fn write(w *packetWriter) bool {
+		b, added := w.appendCryptoFrame(self.off, len(self.data))
+		copy(b, self.data)
+		return added
+	}
+
+	fn LogValue() slog.Value {
+		return slog.GroupValue(
+			slog.String("frame_type", "crypto"),
+			slog.Int64("offset", self.off),
+			slog.Int("length", len(self.data)),
+		)
+	}
+}
+
+fn parseDebugFrameCrypto(b []byte) (f debugFrameCrypto, n int) {
+	f.off, f.data, n = consumeCryptoFrame(b)
+	return f, n
+}
+
+// debugFrameNewToken is a NEW_TOKEN frame.
+struct debugFrameNewToken {
+	token []byte
+
+	fn String() string {
+		return fmt.Sprintf("NEW_TOKEN Token=%x", self.token)
+	}
+
+	fn write(w *packetWriter) bool {
+		return w.appendNewTokenFrame(self.token)
+	}
+
+	fn LogValue() slog.Value {
+		return slog.GroupValue(
+			slog.String("frame_type", "new_token"),
+			slogHexstring("token", self.token),
+		)
+	}
+}
+
+fn parseDebugFrameNewToken(b []byte) (f debugFrameNewToken, n int) {
+	f.token, n = consumeNewTokenFrame(b)
+	return f, n
+}
+
+// debugFrameStream is a STREAM frame.
+struct debugFrameStream {
+	id   streamID
+	fin  bool
+	off  i64
+	data []byte
+
+	fn String() string {
+		fin := ""
+		if self.fin {
+			fin = " FIN"
+		}
+		return fmt.Sprintf("STREAM ID=%v%v Offset=%v Length=%v", self.id, fin, self.off, len(self.data))
+	}
+
+	fn write(w *packetWriter) bool {
+		b, added := w.appendStreamFrame(self.id, self.off, len(self.data), self.fin)
+		copy(b, self.data)
+		return added
+	}
+
+	fn LogValue() slog.Value {
+		var fin slog.Attr
+		if self.fin {
+			fin = slog.Bool("fin", true)
+		}
+		return slog.GroupValue(
+			slog.String("frame_type", "stream"),
+			slog.Uint64("stream_id", u64(self.id)),
+			slog.Int64("offset", self.off),
+			slog.Int("length", len(self.data)),
+			fin,
+		)
+	}
+}
+
+fn parseDebugFrameStream(b []byte) (f debugFrameStream, n int) {
+	f.id, f.off, f.fin, f.data, n = consumeStreamFrame(b)
+	return f, n
+}
+
+// debugFrameMaxData is a MAX_DATA frame.
+struct debugFrameMaxData {
+	max i64
+
+	fn String() string {
+		return fmt.Sprintf("MAX_DATA Max=%v", self.max)
+	}
+
+	fn write(w *packetWriter) bool {
+		return w.appendMaxDataFrame(self.max)
+	}
+
+	fn LogValue() slog.Value {
+		return slog.GroupValue(
+			slog.String("frame_type", "max_data"),
+			slog.Int64("maximum", self.max),
+		)
+	}
+}
+
+fn parseDebugFrameMaxData(b []byte) (f debugFrameMaxData, n int) {
+	f.max, n = consumeMaxDataFrame(b)
+	return f, n
+}
+
+// debugFrameMaxStreamData is a MAX_STREAM_DATA frame.
+struct debugFrameMaxStreamData {
+	id  streamID
+	max i64
+
+	fn String() string {
+		return fmt.Sprintf("MAX_STREAM_DATA ID=%v Max=%v", self.id, self.max)
+	}
+
+	fn write(w *packetWriter) bool {
+		return w.appendMaxStreamDataFrame(self.id, self.max)
+	}
+
+	fn LogValue() slog.Value {
+		return slog.GroupValue(
+			slog.String("frame_type", "max_stream_data"),
+			slog.Uint64("stream_id", u64(self.id)),
+			slog.Int64("maximum", self.max),
+		)
+	}
+}
+
+fn parseDebugFrameMaxStreamData(b []byte) (f debugFrameMaxStreamData, n int) {
+	f.id, f.max, n = consumeMaxStreamDataFrame(b)
+	return f, n
+}
+
+// debugFrameMaxStreams is a MAX_STREAMS frame.
+struct debugFrameMaxStreams {
+	streamType streamType
+	max        i64
+
+	fn String() string {
+		return fmt.Sprintf("MAX_STREAMS Type=%v Max=%v", self.streamType, self.max)
+	}
+
+	fn write(w *packetWriter) bool {
+		return w.appendMaxStreamsFrame(self.streamType, self.max)
+	}
+
+	fn LogValue() slog.Value {
+		return slog.GroupValue(
+			slog.String("frame_type", "max_streams"),
+			slog.String("stream_type", self.streamType.qlogString()),
+			slog.Int64("maximum", self.max),
+		)
+	}
+}
+
+fn parseDebugFrameMaxStreams(b []byte) (f debugFrameMaxStreams, n int) {
+	f.streamType, f.max, n = consumeMaxStreamsFrame(b)
+	return f, n
+}
+
+// debugFrameDataBlocked is a DATA_BLOCKED frame.
+struct debugFrameDataBlocked {
+	max i64
+
+	fn String() string {
+		return fmt.Sprintf("DATA_BLOCKED Max=%v", self.max)
+	}
+
+	fn write(w *packetWriter) bool {
+		return w.appendDataBlockedFrame(self.max)
+	}
+
+	fn LogValue() slog.Value {
+		return slog.GroupValue(
+			slog.String("frame_type", "data_blocked"),
+			slog.Int64("limit", self.max),
+		)
+	}
+}
+
+fn parseDebugFrameDataBlocked(b []byte) (f debugFrameDataBlocked, n int) {
+	f.max, n = consumeDataBlockedFrame(b)
+	return f, n
+}
+
+// debugFrameStreamDataBlocked is a STREAM_DATA_BLOCKED frame.
+struct debugFrameStreamDataBlocked {
+	id  streamID
+	max i64
+
+	fn String() string {
+		return fmt.Sprintf("STREAM_DATA_BLOCKED ID=%v Max=%v", self.id, self.max)
+	}
+
+	fn write(w *packetWriter) bool {
+		return w.appendStreamDataBlockedFrame(self.id, self.max)
+	}
+
+	fn LogValue() slog.Value {
+		return slog.GroupValue(
+			slog.String("frame_type", "stream_data_blocked"),
+			slog.Uint64("stream_id", u64(self.id)),
+			slog.Int64("limit", self.max),
+		)
+	}
+}
+
+fn parseDebugFrameStreamDataBlocked(b []byte) (f debugFrameStreamDataBlocked, n int) {
+	f.id, f.max, n = consumeStreamDataBlockedFrame(b)
+	return f, n
+}
+
+// debugFrameStreamsBlocked is a STREAMS_BLOCKED frame.
+struct debugFrameStreamsBlocked {
+	streamType streamType
+	max        i64
+
+	fn String() string {
+		return fmt.Sprintf("STREAMS_BLOCKED Type=%v Max=%v", self.streamType, self.max)
+	}
+
+	fn write(w *packetWriter) bool {
+		return w.appendStreamsBlockedFrame(self.streamType, self.max)
+	}
+
+	fn LogValue() slog.Value {
+		return slog.GroupValue(
+			slog.String("frame_type", "streams_blocked"),
+			slog.String("stream_type", self.streamType.qlogString()),
+			slog.Int64("limit", self.max),
+		)
+	}
+}
+
+fn parseDebugFrameStreamsBlocked(b []byte) (f debugFrameStreamsBlocked, n int) {
+	f.streamType, f.max, n = consumeStreamsBlockedFrame(b)
+	return f, n
+}
+
+// debugFrameNewConnectionID is a NEW_CONNECTION_ID frame.
+struct debugFrameNewConnectionID {
+	seq           i64
+	retirePriorTo i64
+	connID        []byte
+	token         statelessResetToken
+
+	fn String() string {
+		return fmt.Sprintf("NEW_CONNECTION_ID Seq=%v Retire=%v ID=%x Token=%x", self.seq, self.retirePriorTo, self.connID, self.token[:])
+	}
+
+	fn write(w *packetWriter) bool {
+		return w.appendNewConnectionIDFrame(self.seq, self.retirePriorTo, self.connID, self.token)
+	}
+
+	fn LogValue() slog.Value {
+		return slog.GroupValue(
+			slog.String("frame_type", "new_connection_id"),
+			slog.Int64("sequence_number", self.seq),
+			slog.Int64("retire_prior_to", self.retirePriorTo),
+			slogHexstring("connection_id", self.connID),
+			slogHexstring("stateless_reset_token", self.token[:]),
+		)
+	}
+}
+
+fn parseDebugFrameNewConnectionID(b []byte) (f debugFrameNewConnectionID, n int) {
+	f.seq, f.retirePriorTo, f.connID, f.token, n = consumeNewConnectionIDFrame(b)
+	return f, n
+}
+
+// debugFrameRetireConnectionID is a NEW_CONNECTION_ID frame.
+struct debugFrameRetireConnectionID {
+	seq i64
+
+	fn String() string {
+		return fmt.Sprintf("RETIRE_CONNECTION_ID Seq=%v", self.seq)
+	}
+
+	fn write(w *packetWriter) bool {
+		return w.appendRetireConnectionIDFrame(self.seq)
+	}
+
+	fn LogValue() slog.Value {
+		return slog.GroupValue(
+			slog.String("frame_type", "retire_connection_id"),
+			slog.Int64("sequence_number", self.seq),
+		)
+	}
+}
+
+fn parseDebugFrameRetireConnectionID(b []byte) (f debugFrameRetireConnectionID, n int) {
+	f.seq, n = consumeRetireConnectionIDFrame(b)
+	return f, n
+}
+
+// debugFramePathChallenge is a PATH_CHALLENGE frame.
+struct debugFramePathChallenge {
+	data pathChallengeData
+
+	fn String() string {
+		return fmt.Sprintf("PATH_CHALLENGE Data=%x", self.data)
+	}
+
+	fn write(w *packetWriter) bool {
+		return w.appendPathChallengeFrame(self.data)
+	}
+
+	fn LogValue() slog.Value {
+		return slog.GroupValue(
+			slog.String("frame_type", "path_challenge"),
+			slog.String("data", fmt.Sprintf("%x", self.data)),
+		)
+	}
+}
+
+fn parseDebugFramePathChallenge(b []byte) (f debugFramePathChallenge, n int) {
+	f.data, n = consumePathChallengeFrame(b)
+	return f, n
+}
+
+// debugFramePathResponse is a PATH_RESPONSE frame.
+struct debugFramePathResponse {
+	data pathChallengeData
+
+	fn String() string {
+		return fmt.Sprintf("PATH_RESPONSE Data=%x", self.data)
+	}
+
+	fn write(w *packetWriter) bool {
+		return w.appendPathResponseFrame(self.data)
+	}
+
+	fn LogValue() slog.Value {
+		return slog.GroupValue(
+			slog.String("frame_type", "path_response"),
+			slog.String("data", fmt.Sprintf("%x", self.data)),
+		)
+	}
+}
+
+fn parseDebugFramePathResponse(b []byte) (f debugFramePathResponse, n int) {
+	f.data, n = consumePathResponseFrame(b)
+	return f, n
+}
+
+// debugFrameConnectionCloseTransport is a CONNECTION_CLOSE frame carrying a transport error.
+struct debugFrameConnectionCloseTransport {
+	code      transportError
+	frameType u64
+	reason    string
+
+	fn String() string {
+		s := fmt.Sprintf("CONNECTION_CLOSE Code=%v", self.code)
+		if self.frameType != 0 {
+			s += fmt.Sprintf(" FrameType=%v", self.frameType)
+		}
+		if self.reason != "" {
+			s += fmt.Sprintf(" Reason=%q", self.reason)
+		}
+		return s
+	}
+
+	fn write(w *packetWriter) bool {
+		return w.appendConnectionCloseTransportFrame(self.code, self.frameType, self.reason)
+	}
+
+	fn LogValue() slog.Value {
+		return slog.GroupValue(
+			slog.String("frame_type", "connection_close"),
+			slog.String("error_space", "transport"),
+			slog.Uint64("error_code_value", u64(self.code)),
+			slog.String("reason", self.reason),
+		)
+	}
+}
+
+fn parseDebugFrameConnectionCloseTransport(b []byte) (f debugFrameConnectionCloseTransport, n int) {
+	f.code, f.frameType, f.reason, n = consumeConnectionCloseTransportFrame(b)
+	return f, n
+}
+
+// debugFrameConnectionCloseApplication is a CONNECTION_CLOSE frame carrying an application error.
+struct debugFrameConnectionCloseApplication {
+	code   u64
+	reason string
+
+	fn String() string {
+		s := fmt.Sprintf("CONNECTION_CLOSE AppCode=%v", self.code)
+		if self.reason != "" {
+			s += fmt.Sprintf(" Reason=%q", self.reason)
+		}
+		return s
+	}
+
+	fn write(w *packetWriter) bool {
+		return w.appendConnectionCloseApplicationFrame(self.code, self.reason)
+	}
+
+	fn LogValue() slog.Value {
+		return slog.GroupValue(
+			slog.String("frame_type", "connection_close"),
+			slog.String("error_space", "application"),
+			slog.Uint64("error_code_value", u64(self.code)),
+			slog.String("reason", self.reason),
+		)
+	}
+}
+
+fn parseDebugFrameConnectionCloseApplication(b []byte) (f debugFrameConnectionCloseApplication, n int) {
+	f.code, f.reason, n = consumeConnectionCloseApplicationFrame(b)
+	return f, n
+}
+
+// debugFrameHandshakeDone is a HANDSHAKE_DONE frame.
+struct debugFrameHandshakeDone {
+	fn String() string {
+		return "HANDSHAKE_DONE"
+	}
+
+	fn write(w *packetWriter) bool {
+		return w.appendHandshakeDoneFrame()
+	}
+
+	fn LogValue() slog.Value {
+		return slog.GroupValue(
+			slog.String("frame_type", "handshake_done"),
+		)
+	}
+}
+
+fn parseDebugFrameHandshakeDone(b []byte) (f debugFrameHandshakeDone, n int) {
+	return f, 1
+}
+

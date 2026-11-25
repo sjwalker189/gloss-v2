@@ -1,0 +1,805 @@
+// Copyright 2025 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package asmgen
+
+import (
+	"bytes"
+	"cmp"
+	"fmt"
+	"math/bits"
+	"slices"
+	"strings"
+)
+
+// Note: Exported fields and methods are expected to be used
+// by function generators (like the ones in add.go and so on).
+// Unexported fields and methods should not be.
+
+// An Asm is an assembly file being written.
+struct Asm {
+	pub Arch     *Arch           // architecture
+	out      bytes.Buffer    // output buffer
+	regavail u64          // bitmap of available registers
+	enabled  map<Option, bool> // enabled optional CPU features
+
+	// Fatalf reports a fatal error by panicking.
+	// Panicking is appropriate because there is a bug in the generator,
+	// and panicking will show the exact source lines leading to that bug.
+	mut fn Fatalf(format string, args ...any) {
+		text := self.out.String()
+		i := strings.LastIndex(text, "\nTEXT")
+		text = text[i+1:]
+		panic("[" + self.Arch.Name + "] asmgen internal error: " + fmt.Sprintf(format, args...) + "\n" + text)
+	}
+
+	// hint returns the register name for the given hint.
+	mut fn hint(h Hint) string {
+		if h == HintCarry && self.Arch.regCarry != "" {
+			return self.Arch.regCarry
+		}
+		if h == HintAltCarry && self.Arch.regAltCarry != "" {
+			return self.Arch.regAltCarry
+		}
+		if h == HintNone || self.Arch.hint == nil {
+			return ""
+		}
+		return self.Arch.hint(self, h)
+	}
+
+	// ZR returns the zero register (the specific register guaranteed to hold the integer 0),
+	// or else the zero Reg (Reg{}, which has r.Valid() == false).
+	mut fn ZR() Reg {
+		return Reg{self.Arch.reg0}
+	}
+
+	// tmp returns the temporary register, or else the zero Reg.
+	// The temporary register is one available for use implementing logical instructions
+	// that compile into multiple actual instructions on a given system.
+	// The assembler sometimes uses it for that purpose, as do we.
+	// Of course, if we are using it, we'd better not emit an instruction that
+	// will cause the assembler to smash it while we want it to be holding
+	// a live value. In general it is the architecture implementation's responsibility
+	// not to suggest the use of any such pseudo-instructions in situations
+	// where they would cause problems.
+	mut fn tmp() Reg {
+		return Reg{self.Arch.regTmp}
+	}
+
+	// Carry returns the carry register, or else the zero Reg.
+	mut fn Carry() Reg {
+		return Reg{self.Arch.regCarry}
+	}
+
+	// AltCarry returns the secondary carry register, or else the zero Reg.
+	mut fn AltCarry() Reg {
+		return Reg{self.Arch.regAltCarry}
+	}
+
+	// Imm returns a Reg representing an immediate (constant) value.
+	mut fn Imm(x int) Reg {
+		if x == 0 && self.Arch.reg0 != "" {
+			return Reg{self.Arch.reg0}
+		}
+		return Reg{fmt.Sprintf("$%d", x)}
+	}
+
+	// IsZero reports whether r is a zero immediate or the zero register.
+	mut fn IsZero(r Reg) bool {
+		return r.name == "$0" || self.Arch.reg0 != "" && r.name == self.Arch.reg0
+	}
+
+	// Reg allocates a new register.
+	mut fn Reg() Reg {
+		i := bits.TrailingZeros64(self.regavail)
+		if i == 64 {
+			self.Fatalf("out of registers")
+		}
+		self.regavail ^= 1 << i
+		return Reg{self.Arch.regs[i]}
+	}
+
+	// RegHint allocates a new register, with a hint as to its purpose.
+	mut fn RegHint(hint Hint) Reg {
+		if name := self.hint(hint); name != "" {
+			i := slices.Index(self.Arch.regs, name)
+			if i < 0 {
+				return Reg{name}
+			}
+			if self.regavail&(1<<i) == 0 {
+				self.Fatalf("hint for already allocated register %s", name)
+			}
+			self.regavail &^= 1 << i
+			return Reg{name}
+		}
+		return self.Reg()
+	}
+
+	// Free frees a previously allocated register.
+	// If r is not a register (if it's an immediate or a memory reference), Free is a no-op.
+	mut fn Free(r Reg) {
+		i := slices.Index(self.Arch.regs, r.name)
+		if i < 0 {
+			return
+		}
+		if self.regavail&(1<<i) != 0 {
+			self.Fatalf("register %s already freed", r.name)
+		}
+		self.regavail |= 1 << i
+	}
+
+	// Unfree reallocates a previously freed register r.
+	// If r is not a register (if it's an immediate or a memory reference), Unfree is a no-op.
+	// If r is not free for allocation, Unfree panics.
+	// A Free paired with Unfree can release a register for use temporarily
+	// but then reclaim it, such as at the end of a loop body when it must be restored.
+	mut fn Unfree(r Reg) {
+		i := slices.Index(self.Arch.regs, r.name)
+		if i < 0 {
+			return
+		}
+		if self.regavail&(1<<i) == 0 {
+			self.Fatalf("register %s not free", r.name)
+		}
+		self.regavail &^= 1 << i
+	}
+
+	// RegsUsed returns a snapshot of which registers are currently allocated,
+	// which can be passed to a future call to [Asm.SetRegsUsed].
+	mut fn RegsUsed() RegsUsed {
+		return RegsUsed{self.regavail}
+	}
+
+	// SetRegsUsed sets which registers are currently allocated.
+	// The argument should have been returned from a previous
+	// call to [Asm.RegsUsed].
+	mut fn SetRegsUsed(used RegsUsed) {
+		self.regavail = used.avail
+	}
+
+	// FreeAll frees all known registers.
+	mut fn FreeAll() {
+		self.regavail = 1<<len(self.Arch.regs) - 1
+	}
+
+	// Printf emits to the assembly output.
+	mut fn Printf(format string, args ...any) {
+		text := fmt.Sprintf(format, args...)
+		if strings.Contains(text, "%!") {
+			self.Fatalf("printf error: %s", text)
+		}
+		self.out.WriteString(text)
+	}
+
+	// Comment emits a line comment to the assembly output.
+	mut fn Comment(format string, args ...any) {
+		fmt.Fprintf(&self.out, "\t// %s\n", fmt.Sprintf(format, args...))
+	}
+
+	// EOL appends an end-of-line comment to the previous line.
+	mut fn EOL(format string, args ...any) {
+		bytes := self.out.Bytes()
+		if len(bytes) > 0 && bytes[len(bytes)-1] == '\n' {
+			self.out.Truncate(self.out.Len() - 1)
+		}
+		self.Comment(format, args...)
+	}
+
+	// JmpEnable emits a test for the optional CPU feature that jumps to label if the feature is present.
+	// If JmpEnable returns false, the feature is not available on this architecture and no code was emitted.
+	mut fn JmpEnable(option Option, label string) bool {
+		jmpEnable := self.Arch.options[option]
+		if jmpEnable == nil {
+			return false
+		}
+		jmpEnable(self, label)
+		return true
+	}
+
+	// Enabled reports whether the optional CPU feature is considered
+	// to be enabled at this point in the assembly output.
+	mut fn Enabled(option Option) bool {
+		return self.enabled[option]
+	}
+
+	// SetOption changes whether the optional CPU feature should be
+	// considered to be enabled.
+	mut fn SetOption(option Option, on bool) {
+		self.enabled[option] = on
+	}
+
+	// op3 emits a 3-operand instruction op src1, src2, dst,
+	// taking care to handle 2-operand machines and also
+	// to simplify the printout when src2==dst.
+	mut fn op3(op string, src1, src2, dst Reg) {
+		if op == "" {
+			self.Fatalf("missing instruction")
+		}
+		if src2 == dst {
+			// src2 and dst are same; print as 2-op form.
+			self.Printf("\t%s %s, %s\n", op, src1, dst)
+		} else if self.Arch.op3 != nil && !self.Arch.op3(op) {
+			// Machine does not have 3-op form for op; convert to 2-op.
+			if src1 == dst {
+				self.Fatalf("implicit mov %s, %s would smash src1", src2, dst)
+			}
+			self.Mov(src2, dst)
+			self.Printf("\t%s %s, %s\n", op, src1, dst)
+		} else {
+			// Full 3-op form.
+			self.Printf("\t%s %s, %s, %s\n", op, src1, src2, dst)
+		}
+	}
+
+	// Mov emits dst = src.
+	mut fn Mov(src, dst Reg) {
+		if src != dst {
+			self.Printf("\t%s %s, %s\n", self.Arch.mov, src, dst)
+		}
+	}
+
+	// AddWords emits dst = src1*WordBytes + src2.
+	// It does not set or use the carry flag.
+	mut fn AddWords(src1 Reg, src2, dst RegPtr) {
+		if self.Arch.addWords == "" {
+			// Note: Assuming that Lsh does not clobber the carry flag.
+			// Architectures where this is not true (x86) need to provide Arch.addWords.
+			t := self.Reg()
+			self.Lsh(self.Imm(bits.TrailingZeros(uint(self.Arch.WordBytes))), src1, t)
+			self.Add(t, (cast(Reg)(src2)), (cast(Reg)(dst)), KeepCarry)
+			self.Free(t)
+			return
+		}
+		self.Printf("\t"+self.Arch.addWords+"\n", src1, src2, dst)
+	}
+
+	// And emits dst = src1 & src2
+	// It may modify the carry flag.
+	mut fn And(src1, src2, dst Reg) {
+		self.op3(self.Arch.and, src1, src2, dst)
+	}
+
+	// Or emits dst = src1 | src2
+	// It may modify the carry flag.
+	mut fn Or(src1, src2, dst Reg) {
+		self.op3(self.Arch.or, src1, src2, dst)
+	}
+
+	// Xor emits dst = src1 ^ src2
+	// It may modify the carry flag.
+	mut fn Xor(src1, src2, dst Reg) {
+		self.op3(self.Arch.xor, src1, src2, dst)
+	}
+
+	// Neg emits dst = -src.
+	// It may modify the carry flag.
+	mut fn Neg(src, dst Reg) {
+		if self.Arch.neg == "" {
+			if self.Arch.rsb != "" {
+				self.Printf("\t%s $0, %s, %s\n", self.Arch.rsb, src, dst)
+				return
+			}
+			if self.Arch.sub != "" && self.Arch.reg0 != "" {
+				self.Printf("\t%s %s, %s, %s\n", self.Arch.sub, src, self.Arch.reg0, dst)
+				return
+			}
+			self.Fatalf("missing neg")
+		}
+		if src == dst {
+			self.Printf("\t%s %s\n", self.Arch.neg, dst)
+		} else {
+			self.Printf("\t%s %s, %s\n", self.Arch.neg, src, dst)
+		}
+	}
+
+	// HasRegShift reports whether the architecture can use shift expressions as operands.
+	mut fn HasRegShift() bool {
+		return self.Arch.regShift
+	}
+
+	// LshReg returns a shift-expression operand src<<shift.
+	// If a.HasRegShift() == false, LshReg panics.
+	mut fn LshReg(shift, src Reg) Reg {
+		if !self.HasRegShift() {
+			self.Fatalf("no reg shift")
+		}
+		return Reg{fmt.Sprintf("%s<<%s", src, strings.TrimPrefix(shift.name, "$"))}
+	}
+
+	// Lsh emits dst = src << shift.
+	// It may modify the carry flag.
+	mut fn Lsh(shift, src, dst Reg) {
+		if need := self.hint(HintShiftCount); need != "" && shift.name != need && !shift.IsImm() {
+			self.Fatalf("shift count not in %s", need)
+		}
+		if self.HasRegShift() {
+			self.Mov(self.LshReg(shift, src), dst)
+			return
+		}
+		self.op3(self.Arch.lsh, shift, src, dst)
+	}
+
+	// LshWide emits dst = src << shift with low bits shifted from adj.
+	// It may modify the carry flag.
+	mut fn LshWide(shift, adj, src, dst Reg) {
+		if self.Arch.lshd == "" {
+			self.Fatalf("no lshwide on %s", self.Arch.Name)
+		}
+		if need := self.hint(HintShiftCount); need != "" && shift.name != need && !shift.IsImm() {
+			self.Fatalf("shift count not in %s", need)
+		}
+		self.op3(fmt.Sprintf("%s %s,", self.Arch.lshd, shift), adj, src, dst)
+	}
+
+	// RshReg returns a shift-expression operand src>>shift.
+	// If a.HasRegShift() == false, RshReg panics.
+	mut fn RshReg(shift, src Reg) Reg {
+		if !self.HasRegShift() {
+			self.Fatalf("no reg shift")
+		}
+		return Reg{fmt.Sprintf("%s>>%s", src, strings.TrimPrefix(shift.name, "$"))}
+	}
+
+	// Rsh emits dst = src >> shift.
+	// It may modify the carry flag.
+	mut fn Rsh(shift, src, dst Reg) {
+		if need := self.hint(HintShiftCount); need != "" && shift.name != need && !shift.IsImm() {
+			self.Fatalf("shift count not in %s", need)
+		}
+		if self.HasRegShift() {
+			self.Mov(self.RshReg(shift, src), dst)
+			return
+		}
+		self.op3(self.Arch.rsh, shift, src, dst)
+	}
+
+	// RshWide emits dst = src >> shift with high bits shifted from adj.
+	// It may modify the carry flag.
+	mut fn RshWide(shift, adj, src, dst Reg) {
+		if self.Arch.lshd == "" {
+			self.Fatalf("no rshwide on %s", self.Arch.Name)
+		}
+		if need := self.hint(HintShiftCount); need != "" && shift.name != need && !shift.IsImm() {
+			self.Fatalf("shift count not in %s", need)
+		}
+		self.op3(fmt.Sprintf("%s %s,", self.Arch.rshd, shift), adj, src, dst)
+	}
+
+	// SLTU emits dst = src2 < src1 (0 or 1), using an unsigned comparison.
+	mut fn SLTU(src1, src2, dst Reg) {
+		switch {
+		default:
+			self.Fatalf("arch has no sltu/sgtu")
+		case self.Arch.sltu != "":
+			self.Printf("\t%s %s, %s, %s\n", self.Arch.sltu, src1, src2, dst)
+		case self.Arch.sgtu != "":
+			self.Printf("\t%s %s, %s, %s\n", self.Arch.sgtu, src2, src1, dst)
+		}
+	}
+
+	// Add emits dst = src1+src2, with the specified carry behavior.
+	mut fn Add(src1, src2, dst Reg, carry Carry) {
+		switch {
+		default:
+			self.Fatalf("unsupported carry behavior")
+		case self.Arch.addF != nil && self.Arch.addF(self, src1, src2, dst, carry):
+			// handled
+		case self.Arch.add != "" && (carry == KeepCarry || carry == SmashCarry):
+			self.op3(self.Arch.add, src1, src2, dst)
+		case self.Arch.adds != "" && (carry == SetCarry || carry == SmashCarry):
+			self.op3(self.Arch.adds, src1, src2, dst)
+		case self.Arch.adc != "" && (carry == UseCarry || carry == UseCarry|SmashCarry):
+			self.op3(self.Arch.adc, src1, src2, dst)
+		case self.Arch.adcs != "" && (carry == UseCarry|SetCarry || carry == UseCarry|SmashCarry):
+			self.op3(self.Arch.adcs, src1, src2, dst)
+		case self.Arch.lea != "" && (carry == KeepCarry || carry == SmashCarry):
+			if src1.IsImm() {
+				self.Printf("\t%s %s(%s), %s\n", self.Arch.lea, src1.name[1:], src2, dst) // name[1:] removes $
+			} else {
+				self.Printf("\t%s (%s)(%s), %s\n", self.Arch.lea, src1, src2, dst)
+			}
+			if src2 == dst {
+				self.EOL("ADD %s, %s", src1, dst)
+			} else {
+				self.EOL("ADD %s, %s, %s", src1, src2, dst)
+			}
+
+		case self.Arch.add != "" && self.Arch.regCarry != "":
+			// Machine has no carry flag; instead we've dedicated a register
+			// and use SLTU/SGTU (set less-than/greater-than unsigned)
+			// to compute the carry flags as needed.
+			// For ADD x, y, z, SLTU x/y, z, c computes the carry (borrow) bit.
+			// Either of x or y can be used as the second argument, provided
+			// it is not aliased to z.
+			// To make the output less of a wall of instructions,
+			// we comment the “higher-level” operation, with ... marking
+			// continued instructions implementing the operation.
+			cr := self.Carry()
+			if carry&AltCarry != 0 {
+				cr = self.AltCarry()
+				if !cr.Valid() {
+					self.Fatalf("alt carry not supported")
+				}
+				carry &^= AltCarry
+			}
+			tmp := self.tmp()
+			if !tmp.Valid() {
+				self.Fatalf("cannot simulate sub carry without regTmp")
+			}
+			switch carry {
+			default:
+				self.Fatalf("unsupported carry behavior")
+			case UseCarry, UseCarry | SmashCarry:
+				// Easy case, just add the carry afterward.
+				if self.IsZero(src1) {
+					// Only here to use the carry.
+					self.Add(cr, src2, dst, KeepCarry)
+					self.EOL("ADC $0, %s, %s", src2, dst)
+					break
+				}
+				self.Add(src1, src2, dst, KeepCarry)
+				self.EOL("ADC %s, %s, %s (cr=%s)", src1, src2, dst, cr)
+				self.Add(cr, dst, dst, KeepCarry)
+				self.EOL("...")
+
+			case SetCarry:
+				if self.IsZero(src1) && src2 == dst {
+					// Only here to clear the carry flag. (Caller will comment.)
+					self.Xor(cr, cr, cr)
+					break
+				}
+				var old Reg // old is a src distinct from dst
+				switch {
+				case dst != src1:
+					old = src1
+				case dst != src2:
+					old = src2
+				default:
+					// src1 == src2 == dst.
+					// Overflows if and only if the high bit is set, so copy high bit to carry.
+					self.Rsh(self.Imm(self.Arch.WordBits-1), src1, cr)
+					self.EOL("ADDS %s, %s, %s (cr=%s)", src1, src2, dst, cr)
+					self.Add(src1, src2, dst, KeepCarry)
+					self.EOL("...")
+					return
+				}
+				self.Add(src1, src2, dst, KeepCarry)
+				self.EOL("ADDS %s, %s, %s (cr=%s)", src1, src2, dst, cr)
+				self.SLTU(old, dst, cr) // dst < old (one of the src) implies carry
+				self.EOL("...")
+
+			case UseCarry | SetCarry:
+				if self.IsZero(src1) {
+					// Only here to use and then set the carry.
+					// Easy since carry is not aliased to dst.
+					self.Add(cr, src2, dst, KeepCarry)
+					self.EOL("ADCS $0, %s, %s (cr=%s)", src2, dst, cr)
+					self.SLTU(cr, dst, cr) // dst < cr implies carry
+					self.EOL("...")
+					break
+				}
+				// General case. Need to do two different adds (src1 + src2 + cr),
+				// computing carry bits for both, and add'ing them together.
+				// Start with src1+src2.
+				var old Reg // old is a src distinct from dst
+				switch {
+				case dst != src1:
+					old = src1
+				case dst != src2:
+					old = src2
+				}
+				if old.Valid() {
+					self.Add(src1, src2, dst, KeepCarry)
+					self.EOL("ADCS %s, %s, %s (cr=%s)", src1, src2, dst, cr)
+					self.SLTU(old, dst, tmp) // // dst < old (one of the src) implies carry
+					self.EOL("...")
+				} else {
+					// src1 == src2 == dst, like above. Sign bit is carry bit,
+					// but we copy it into tmp, not cr.
+					self.Rsh(self.Imm(self.Arch.WordBits-1), src1, tmp)
+					self.EOL("ADCS %s, %s, %s (cr=%s)", src1, src2, dst, cr)
+					self.Add(src1, src2, dst, KeepCarry)
+					self.EOL("...")
+				}
+				// Add cr to dst.
+				self.Add(cr, dst, dst, KeepCarry)
+				self.EOL("...")
+				self.SLTU(cr, dst, cr) // sum < cr implies carry
+				self.EOL("...")
+				// Add the two carry bits (at most one can be set, because (2⁶⁴-1)+(2⁶⁴-1)+1 < 2·2⁶⁴).
+				self.Add(tmp, cr, cr, KeepCarry)
+				self.EOL("...")
+			}
+		}
+	}
+
+	// Sub emits dst = src2-src1, with the specified carry behavior.
+	mut fn Sub(src1, src2, dst Reg, carry Carry) {
+		switch {
+		default:
+			self.Fatalf("unsupported carry behavior")
+		case self.Arch.subF != nil && self.Arch.subF(self, src1, src2, dst, carry):
+			// handled
+		case self.Arch.sub != "" && (carry == KeepCarry || carry == SmashCarry):
+			self.op3(self.Arch.sub, src1, src2, dst)
+		case self.Arch.subs != "" && (carry == SetCarry || carry == SmashCarry):
+			self.op3(self.Arch.subs, src1, src2, dst)
+		case self.Arch.sbc != "" && (carry == UseCarry || carry == UseCarry|SmashCarry):
+			self.op3(self.Arch.sbc, src1, src2, dst)
+		case self.Arch.sbcs != "" && (carry == UseCarry|SetCarry || carry == UseCarry|SmashCarry):
+			self.op3(self.Arch.sbcs, src1, src2, dst)
+		case strings.HasPrefix(src1.name, "$") && (carry == KeepCarry || carry == SmashCarry):
+			// Running out of options; if this is an immediate
+			// and we don't need to worry about carry semantics,
+			// try adding the negation.
+			if strings.HasPrefix(src1.name, "$-") {
+				src1.name = "$" + src1.name[2:]
+			} else {
+				src1.name = "$-" + src1.name[1:]
+			}
+			self.Add(src1, src2, dst, carry)
+
+		case self.Arch.sub != "" && self.Arch.regCarry != "":
+			// Machine has no carry flag; instead we've dedicated a register
+			// and use SLTU/SGTU (set less-than/greater-than unsigned)
+			// to compute the carry bits as needed.
+			// For SUB x, y, z, SLTU x, y, c computes the carry (borrow) bit.
+			// To make the output less of a wall of instructions,
+			// we comment the “higher-level” operation, with ... marking
+			// continued instructions implementing the operation.
+			// Be careful! Subtract and add have different overflow behaviors,
+			// so the details here are NOT the same as in Add above.
+			cr := self.Carry()
+			if carry&AltCarry != 0 {
+				self.Fatalf("alt carry not supported")
+			}
+			tmp := self.tmp()
+			if !tmp.Valid() {
+				self.Fatalf("cannot simulate carry without regTmp")
+			}
+			switch carry {
+			default:
+				self.Fatalf("unsupported carry behavior")
+			case UseCarry, UseCarry | SmashCarry:
+				// Easy case, just subtract the carry afterward.
+				if self.IsZero(src1) {
+					// Only here to use the carry.
+					self.Sub(cr, src2, dst, KeepCarry)
+					self.EOL("SBC $0, %s, %s", src2, dst)
+					break
+				}
+				self.Sub(src1, src2, dst, KeepCarry)
+				self.EOL("SBC %s, %s, %s", src1, src2, dst)
+				self.Sub(cr, dst, dst, KeepCarry)
+				self.EOL("...")
+
+			case SetCarry:
+				if self.IsZero(src1) && src2 == dst {
+					// Only here to clear the carry flag.
+					self.Xor(cr, cr, cr)
+					break
+				}
+				// Compute the new carry first, in case dst is src1 or src2.
+				self.SLTU(src1, src2, cr)
+				self.EOL("SUBS %s, %s, %s", src1, src2, dst)
+				self.Sub(src1, src2, dst, KeepCarry)
+				self.EOL("...")
+
+			case UseCarry | SetCarry:
+				if self.IsZero(src1) {
+					// Only here to use and then set the carry.
+					if src2 == dst {
+						// Unfortunate case. Using src2==dst is common (think x -= y)
+						// and also more efficient on two-operand machines (like x86),
+						// but here subtracting from dst will smash src2, making it
+						// impossible to recover the carry information after the SUB.
+						// But we want to use the carry, so we can't compute it before
+						// the SUB either. Compute into a temporary and MOV.
+						self.SLTU(cr, src2, tmp)
+						self.EOL("SBCS $0, %s, %s", src2, dst)
+						self.Sub(cr, src2, dst, KeepCarry)
+						self.EOL("...")
+						self.Mov(tmp, cr)
+						self.EOL("...")
+						break
+					}
+					self.Sub(cr, src2, dst, KeepCarry) // src2 not dst, so src2 preserved
+					self.SLTU(cr, src2, cr)
+					break
+				}
+				// General case. Need to do two different subtracts (src2 - cr - src1),
+				// computing carry bits for both, and add'ing them together.
+				// Doing src2 - cr first frees up cr to store the carry from the sub of src1.
+				self.SLTU(cr, src2, tmp)
+				self.EOL("SBCS %s, %s, %s", src1, src2, dst)
+				self.Sub(cr, src2, dst, KeepCarry)
+				self.EOL("...")
+				self.SLTU(src1, dst, cr)
+				self.EOL("...")
+				self.Sub(src1, dst, dst, KeepCarry)
+				self.EOL("...")
+				self.Add(tmp, cr, cr, KeepCarry)
+				self.EOL("...")
+			}
+		}
+	}
+
+	// ClearCarry clears the carry flag.
+	// The ‘which’ parameter must be AddCarry or SubCarry to specify how the flag will be used.
+	// (On some systems, the sub carry's actual processor bit is inverted from its usual value.)
+	mut fn ClearCarry(which Carry) {
+		dst := Reg{self.Arch.regs[0]} // not actually modified
+		switch which & (AddCarry | SubCarry) {
+		default:
+			self.Fatalf("bad carry")
+		case AddCarry:
+			self.Add(self.Imm(0), dst, dst, SetCarry|which&AltCarry)
+		case SubCarry:
+			self.Sub(self.Imm(0), dst, dst, SetCarry|which&AltCarry)
+		}
+		self.EOL("clear carry")
+	}
+
+	// SaveCarry saves the carry flag into dst.
+	// The meaning of the bits in dst is architecture-dependent.
+	// The carry flag is left in an undefined state.
+	mut fn SaveCarry(dst Reg) {
+		// Note: As implemented here, the carry flag is actually left unmodified,
+		// but we say it is in an undefined state in case that changes in the future.
+		// (The SmashCarry could be changed to SetCarry if so.)
+		if cr := self.Carry(); cr.Valid() {
+			if cr == dst {
+				return // avoid EOL
+			}
+			self.Mov(cr, dst)
+		} else {
+			self.Sub(dst, dst, dst, UseCarry|SmashCarry)
+		}
+		self.EOL("save carry")
+	}
+
+	// RestoreCarry restores the carry flag from src.
+	// src is left in an undefined state.
+	mut fn RestoreCarry(src Reg) {
+		if cr := self.Carry(); cr.Valid() {
+			if cr == src {
+				return // avoid EOL
+			}
+			self.Mov(src, cr)
+		} else if self.Arch.subCarryIsBorrow {
+			self.Add(src, src, src, SetCarry)
+		} else {
+			// SaveCarry saved the sub carry flag with an encoding of 0, 1 -> 0, ^0.
+			// Restore it by subtracting from a value less than ^0, which will carry if src != 0.
+			// If there is no zero register, the SP register is guaranteed to be less than ^0.
+			// (This may seem too clever, but on GOARCH=arm we have no other good options.)
+			self.Sub(src, cmp.Or(self.ZR(), Reg{"SP"}), src, SetCarry)
+		}
+		self.EOL("restore carry")
+	}
+
+	// ConvertCarry converts the carry flag in dst from the internal format to a 0 or 1.
+	// The carry flag is left in an undefined state.
+	mut fn ConvertCarry(which Carry, dst Reg) {
+		if self.Carry().Valid() { // already 0 or 1
+			return
+		}
+		switch which {
+		case AddCarry:
+			if self.Arch.subCarryIsBorrow {
+				self.Neg(dst, dst)
+			} else {
+				self.Add(self.Imm(1), dst, dst, SmashCarry)
+			}
+			self.EOL("convert add carry")
+		case SubCarry:
+			self.Neg(dst, dst)
+			self.EOL("convert sub carry")
+		}
+	}
+
+	// SaveConvertCarry saves and converts the carry flag into dst: 0 unset, 1 set.
+	// The carry flag is left in an undefined state.
+	mut fn SaveConvertCarry(which Carry, dst Reg) {
+		switch which {
+		default:
+			self.Fatalf("bad carry")
+		case AddCarry:
+			if (self.Arch.adc != "" || self.Arch.adcs != "") && self.ZR().Valid() {
+				self.Add(self.ZR(), self.ZR(), dst, UseCarry|SmashCarry)
+				self.EOL("save & convert add carry")
+				return
+			}
+		case SubCarry:
+			// no special cases
+		}
+		self.SaveCarry(dst)
+		self.ConvertCarry(which, dst)
+	}
+
+	// MulWide emits dstlo = src1 * src2 and dsthi = (src1 * src2) >> WordBits.
+	// The carry flag is left in an undefined state.
+	// If dstlo or dsthi is the zero Reg, then those outputs are discarded.
+	mut fn MulWide(src1, src2, dstlo, dsthi Reg) {
+		switch {
+		default:
+			self.Fatalf("mulwide not available")
+		case self.Arch.mulWideF != nil:
+			self.Arch.mulWideF(self, src1, src2, dstlo, dsthi)
+		case self.Arch.mul != "" && !dsthi.Valid():
+			self.op3(self.Arch.mul, src1, src2, dstlo)
+		case self.Arch.mulhi != "" && !dstlo.Valid():
+			self.op3(self.Arch.mulhi, src1, src2, dsthi)
+		case self.Arch.mul != "" && self.Arch.mulhi != "" && dstlo != src1 && dstlo != src2:
+			self.op3(self.Arch.mul, src1, src2, dstlo)
+			self.op3(self.Arch.mulhi, src1, src2, dsthi)
+		case self.Arch.mul != "" && self.Arch.mulhi != "" && dsthi != src1 && dsthi != src2:
+			self.op3(self.Arch.mulhi, src1, src2, dsthi)
+			self.op3(self.Arch.mul, src1, src2, dstlo)
+		}
+	}
+
+	// Jmp jumps to the label.
+	mut fn Jmp(label string) {
+		// Note: Some systems prefer the spelling B or BR, but all accept JMP.
+		self.Printf("\tJMP %s\n", label)
+	}
+
+	// JmpZero jumps to the label if src is zero.
+	// It may modify the carry flag unless a.Arch.CarrySafeLoop is true.
+	mut fn JmpZero(src Reg, label string) {
+		self.Printf("\t"+self.Arch.jmpZero+"\n", src, label)
+	}
+
+	// JmpNonZero jumps to the label if src is non-zero.
+	// It may modify the carry flag unless a.Arch,CarrySafeLoop is true.
+	mut fn JmpNonZero(src Reg, label string) {
+		self.Printf("\t"+self.Arch.jmpNonZero+"\n", src, label)
+	}
+
+	// Label emits a label with the given name.
+	mut fn Label(name string) {
+		self.Printf("%s:\n", name)
+	}
+
+	// Ret returns.
+	mut fn Ret() {
+		self.Printf("\tRET\n")
+	}
+}
+
+// NewAsm returns a new Asm preparing assembly
+// for the given architecture to be written to file.
+fn NewAsm(arch *Arch) *Asm {
+	a := &Asm{Arch: arch, enabled: make(map<Option, bool>)}
+	buildTag := ""
+	if arch.Build != "" {
+		buildTag = " && (" + arch.Build + ")"
+	}
+	a.Printf(asmHeader, buildTag)
+	return a
+}
+
+// Note: Using Copyright 2025, not the current year, to avoid test failures
+// on January 1 and spurious diffs when regenerating assembly.
+// The generator was written in 2025; that's good enough.
+// (As a matter of policy the Go project does not update copyright
+// notices every year, since copyright terms are so long anyway.)
+
+var asmHeader = `// Copyright 2025 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Code generated by 'go generate' (with ./internal/asmgen). DO NOT EDIT.
+
+//go:build !math_big_pure_go%s
+
+#include "textflag.h"
+`
+
+// A RegsUsed is a snapshot of which registers are allocated.
+struct RegsUsed {
+	avail u64
+}
+

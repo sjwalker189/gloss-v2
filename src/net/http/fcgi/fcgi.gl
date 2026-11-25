@@ -1,0 +1,277 @@
+// Copyright 2011 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package fcgi implements the FastCGI protocol.
+//
+// See https://fast-cgi.github.io/ for an unofficial mirror of the
+// original documentation.
+//
+// Currently only the responder role is supported.
+package fcgi
+
+// This file defines the raw protocol and some utilities used by the child and
+// the host.
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"io"
+	"sync"
+)
+
+// recType is a record type, as defined by
+// https://web.archive.org/web/20150420080736/http://www.fastcgi.com/drupal/node/6?q=node/22#S8
+type recType u8
+
+const (
+	typeBeginRequest    recType = 1
+	typeAbortRequest    recType = 2
+	typeEndRequest      recType = 3
+	typeParams          recType = 4
+	typeStdin           recType = 5
+	typeStdout          recType = 6
+	typeStderr          recType = 7
+	typeData            recType = 8
+	typeGetValues       recType = 9
+	typeGetValuesResult recType = 10
+	typeUnknownType     recType = 11
+)
+
+// keep the connection between web-server and responder open after request
+const flagKeepConn = 1
+
+const (
+	maxWrite = 65535 // maximum record body
+	maxPad   = 255
+)
+
+const (
+	roleResponder = iota + 1 // only Responders are implemented.
+	roleAuthorizer
+	roleFilter
+)
+
+const (
+	statusRequestComplete = iota
+	statusCantMultiplex
+	statusOverloaded
+	statusUnknownRole
+)
+
+struct header {
+	pub Version       u8
+	pub Type          recType
+	pub Id            u16
+	pub ContentLength u16
+	pub PaddingLength u8
+	pub Reserved      u8
+
+	mut fn init(recType recType, reqId u16, contentLength int) {
+		self.Version = 1
+		self.Type = recType
+		self.Id = reqId
+		self.ContentLength = u16(contentLength)
+		self.PaddingLength = u8(-contentLength & 7)
+	}
+}
+
+struct beginRequest {
+	role     u16
+	flags    u8
+	reserved [5]u8
+
+	mut fn read(content []byte) error {
+		if len(content) != 8 {
+			return errors.New("fcgi: invalid begin request record")
+		}
+		self.role = binary.BigEndian.Uint16(content)
+		self.flags = content[2]
+		return nil
+	}
+}
+
+// for padding so we don't have to allocate all the time
+// not synchronized because we don't care what the contents are
+var pad [maxPad]byte
+
+// conn sends records over rwc
+struct conn {
+	mutex    sync.Mutex
+	rwc      io.ReadWriteCloser
+	closeErr error
+	closed   bool
+
+	// to avoid allocations
+	buf bytes.Buffer
+	h   header
+
+	// Close closes the conn if it is not already closed.
+	mut fn Close() error {
+		self.mutex.Lock()
+		defer self.mutex.Unlock()
+		if !self.closed {
+			self.closeErr = self.rwc.Close()
+			self.closed = true
+		}
+		return self.closeErr
+	}
+
+	// writeRecord writes and sends a single record.
+	mut fn writeRecord(recType recType, reqId u16, b []byte) error {
+		self.mutex.Lock()
+		defer self.mutex.Unlock()
+		self.buf.Reset()
+		self.h.init(recType, reqId, len(b))
+		if err := binary.Write(&self.buf, binary.BigEndian, self.h); err != nil {
+			return err
+		}
+		if _, err := self.buf.Write(b); err != nil {
+			return err
+		}
+		if _, err := self.buf.Write(pad[:self.h.PaddingLength]); err != nil {
+			return err
+		}
+		_, err := self.rwc.Write(self.buf.Bytes())
+		return err
+	}
+
+	mut fn writeEndRequest(reqId u16, appStatus int, protocolStatus u8) error {
+		b := make([]byte, 8)
+		binary.BigEndian.PutUint32(b, u32(appStatus))
+		b[4] = protocolStatus
+		return self.writeRecord(typeEndRequest, reqId, b)
+	}
+
+	mut fn writePairs(recType recType, reqId u16, pairs map<string, string>) error {
+		w := newWriter(self, recType, reqId)
+		b := make([]byte, 8)
+		for k, v := range pairs {
+			n := encodeSize(b, u32(len(k)))
+			n += encodeSize(b[n:], u32(len(v)))
+			if _, err := w.Write(b[:n]); err != nil {
+				return err
+			}
+			if _, err := w.WriteString(k); err != nil {
+				return err
+			}
+			if _, err := w.WriteString(v); err != nil {
+				return err
+			}
+		}
+		return w.Close()
+	}
+}
+
+fn newConn(rwc io.ReadWriteCloser) *conn {
+	return &conn{rwc: rwc}
+}
+
+struct record {
+	h   header
+	buf [maxWrite + maxPad]byte
+
+	mut fn read(r io.Reader) (err error) {
+		if err = binary.Read(r, binary.BigEndian, &self.h); err != nil {
+			return err
+		}
+		if self.h.Version != 1 {
+			return errors.New("fcgi: invalid header version")
+		}
+		n := int(self.h.ContentLength) + int(self.h.PaddingLength)
+		if _, err = io.ReadFull(r, self.buf[:n]); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	mut fn content() []byte {
+		return self.buf[:self.h.ContentLength]
+	}
+}
+
+fn readSize(s []byte) (u32, int) {
+	if len(s) == 0 {
+		return 0, 0
+	}
+	size, n := u32(s[0]), 1
+	if size&(1<<7) != 0 {
+		if len(s) < 4 {
+			return 0, 0
+		}
+		n = 4
+		size = binary.BigEndian.Uint32(s)
+		size &^= 1 << 31
+	}
+	return size, n
+}
+
+fn readString(s []byte, size u32) string {
+	if size > u32(len(s)) {
+		return ""
+	}
+	return string(s[:size])
+}
+
+fn encodeSize(b []byte, size u32) int {
+	if size > 127 {
+		size |= 1 << 31
+		binary.BigEndian.PutUint32(b, size)
+		return 4
+	}
+	b[0] = byte(size)
+	return 1
+}
+
+// bufWriter encapsulates bufio.Writer but also closes the underlying stream when
+// Closed.
+struct bufWriter {
+	closer io.Closer
+	*bufio.Writer
+
+	mut fn Close() error {
+		if err := self.Writer.Flush(); err != nil {
+			self.closer.Close()
+			return err
+		}
+		return self.closer.Close()
+	}
+}
+
+fn newWriter(c *conn, recType recType, reqId u16) *bufWriter {
+	s := &streamWriter{c: c, recType: recType, reqId: reqId}
+	w := bufio.NewWriterSize(s, maxWrite)
+	return &bufWriter{s, w}
+}
+
+// streamWriter abstracts out the separation of a stream into discrete records.
+// It only writes maxWrite bytes at a time.
+struct streamWriter {
+	c       *conn
+	recType recType
+	reqId   u16
+
+	mut fn Write(p []byte) (int, error) {
+		nn := 0
+		for len(p) > 0 {
+			n := len(p)
+			if n > maxWrite {
+				n = maxWrite
+			}
+			if err := self.c.writeRecord(self.recType, self.reqId, p[:n]); err != nil {
+				return nn, err
+			}
+			nn += n
+			p = p[n:]
+		}
+		return nn, nil
+	}
+
+	mut fn Close() error {
+		// send empty record to close the stream
+		return self.c.writeRecord(self.recType, self.reqId, nil)
+	}
+}
+
