@@ -12,7 +12,7 @@
 // cmd/glossc/importer, the inverse, reads back the package written.
 //
 // Not yet: function bodies, the compiler's private sections (ObjExt,
-// the private root), positions, and the payload slots of enums, which
+// the private root), and the payload slots of enums, which
 // v1's back end needs to lay their values out.
 package unified
 
@@ -20,6 +20,7 @@ import (
 	"../types"
 	"go/constant"
 	"internal/pkgbits"
+	"path/filepath"
 	"strings"
 )
 
@@ -34,6 +35,8 @@ pub struct Exporter {
 	objs   Map<types.Object, pkgbits.Index>
 	typs   Map<types.Type, pkgbits.Index>
 	strs   Map<string, pkgbits.Index>
+	bases  Map<string, pkgbits.Index>
+	dir    string // the package's directory: where its files are
 	builtin bool // the universe's package has been written
 
 	mut fn w(k pkgbits.SectionKind, m pkgbits.SyncMarker, dict *Dict) *W {
@@ -87,6 +90,23 @@ pub struct Exporter {
 		return w.e.Idx
 	}
 
+	// posBaseIdx writes a file's position base, once: its path, in the
+	// package's directory when a relative name.
+	mut fn posBaseIdx(file string) pkgbits.Index {
+		if val Some(i) = self.bases.get(file) {
+			return i
+		}
+		val w = self.w(pkgbits.sectionPosBase, pkgbits.syncPosBase, &Dict(derivedIdx: {}))
+		w.e.string(switch {
+			case self.dir == "" || filepath.isAbs(file): file
+			default: filepath.join(self.dir, file)
+		})
+		w.e.bool(true) // a file's base
+		val i = w.e.flush()
+		self.bases[file] = i
+		return i
+	}
+
 	// typIdx writes a type's definition, once (per dictionary for one
 	// that refers to type parameters: a derived type).
 	mut fn typIdx(t types.Type, dict *Dict) TypeRef {
@@ -128,8 +148,8 @@ struct Dict {
 
 // exportData returns the export data of the package: what importers
 // read of it.
-pub fn exportData(pkg *types.Package) string {
-	val x = &Exporter(pw: pkgbits.newPkgEncoder(version, -1), cur: pkg, pkgs: {}, objs: {}, typs: {}, strs: {}, builtin: false)
+pub fn exportData(pkg *types.Package, dir string = "") string {
+	val x = &Exporter(pw: pkgbits.newPkgEncoder(version, -1), cur: pkg, pkgs: {}, objs: {}, typs: {}, strs: {}, bases: {}, dir: dir, builtin: false)
 	val pub_ = x.w(pkgbits.sectionMeta, pkgbits.syncPublic, &Dict(derivedIdx: {}))
 	val priv = x.w(pkgbits.sectionMeta, pkgbits.syncPrivate, &Dict(derivedIdx: {}))
 	pub_.pkg(Some(pkg))
@@ -164,9 +184,15 @@ struct W {
 	dict    *Dict
 	derived bool
 
-	mut fn pos() {
+	// pos writes a position: its file's base, line and column.
+	mut fn pos(p types.Pos) {
 		self.e.sync(pkgbits.syncPos)
-		self.e.bool(false) // positions: not yet
+		if !self.e.bool(p.file != "") {
+			return
+		}
+		self.e.reloc(pkgbits.sectionPosBase, self.x.posBaseIdx(p.file))
+		self.e.uint(uint(p.line))
+		self.e.uint(uint(p.col))
 	}
 
 	mut fn pkg(p ?*types.Package) {
@@ -250,7 +276,7 @@ struct W {
 			self.typ(t.elem)
 		case *types.Struct:
 			self.e.code(pkgbits.typeStruct)
-			self.fields(t.fields.map(f => Field(name: fieldName(f), typ: f.typ, tag: "")).collect())
+			self.fields(t.fields.map(f => Field(name: fieldName(f), typ: f.typ, tag: "", pos: f.pos)).collect())
 		case *types.Tuple:
 			// v1's tuple: a struct of fields tagged gloss:"tuple".
 			self.e.code(pkgbits.typeStruct)
@@ -293,7 +319,7 @@ struct W {
 	mut fn fields(fs List<Field>) {
 		self.e.len(len(fs))
 		for f in fs {
-			self.pos()
+			self.pos(f.pos)
 			self.ident(pkgbits.syncSelector, Some(self.x.cur), f.name)
 			self.typ(f.typ)
 			self.e.string(f.tag)
@@ -317,7 +343,7 @@ struct W {
 			self.e.bool(false) // implicit
 		}
 		for m in t.methods {
-			self.pos()
+			self.pos(m.pos)
 			self.ident(pkgbits.syncSelector, m.pkg, goName(m.name, true))
 			self.signature(m.sig)
 		}
@@ -350,7 +376,7 @@ struct W {
 
 	mut fn param(v *types.Var) {
 		self.e.sync(pkgbits.syncParam)
-		self.pos()
+		self.pos(v.pos)
 		self.ident(pkgbits.syncLocalIdent, v.pkg, v.name)
 		self.typ(v.typ)
 	}
@@ -358,7 +384,7 @@ struct W {
 	mut fn typeParamNames(tps List<*types.TypeParam>) {
 		self.e.sync(pkgbits.syncTypeParamNames)
 		for tp in tps {
-			self.pos()
+			self.pos(tp.obj.pos)
 			self.ident(pkgbits.syncLocalIdent, tp.obj.pkg, tp.obj.name)
 		}
 	}
@@ -374,27 +400,27 @@ struct W {
 		}
 		switch typeof(o) {
 		case *types.Const:
-			self.pos()
+			self.pos(o.objPos())
 			self.typ(o.typ)
 			// A constant whose declaration didn't check has no value.
 			self.e.value(switch { case o.value == nil: constant.makeInt64(0); default: o.value })
 			return pkgbits.objConst
 		case *types.Var:
-			self.pos()
+			self.pos(o.objPos())
 			self.typ(o.typ)
 			return pkgbits.objVar
 		case *types.Func:
 			self.dict.tparams = o.sig.tparams
-			self.pos()
+			self.pos(o.objPos())
 			if version.has(pkgbits.genericMethods) {
 				self.e.bool(false) // a function, not a generic method
 			}
 			self.typeParamNames(o.sig.tparams)
 			self.signature(o.sig)
-			self.pos()
+			self.pos(o.objPos())
 			return pkgbits.objFunc
 		case *types.OverloadSet:
-			self.pos()
+			self.pos(o.objPos())
 			self.e.len(len(o.funcs))
 			for f in o.funcs {
 				self.obj(f, nil)
@@ -403,7 +429,7 @@ struct W {
 		case *types.TypeName:
 			if val a, ok = o.objType().(*types.Alias); ok {
 				self.dict.tparams = a.tparams
-				self.pos()
+				self.pos(o.objPos())
 				if version.has(pkgbits.aliasTypeParamNames) {
 					self.typeParamNames(a.tparams)
 				}
@@ -412,7 +438,7 @@ struct W {
 			}
 			val named = o.objType().(*types.Named)
 			self.dict.tparams = named.tparams
-			self.pos()
+			self.pos(o.objPos())
 			self.typeParamNames(named.tparams)
 			self.typ(named.underlying())
 			self.e.len(len(named.methods))
@@ -429,14 +455,14 @@ struct W {
 
 	mut fn method(named *types.Named, m *types.Func) {
 		self.e.sync(pkgbits.syncMethod)
-		self.pos()
+		self.pos(m.pos)
 		self.ident(pkgbits.syncSelector, m.pkg, goName(m.name, m.pub_))
 		// The receiver's type parameters are the type's.
 		self.typeParamNames(named.tparams)
 		var recv = m.sig.recv ?? &types.Var(name: "self", typ: named, pkg: m.pkg)
 		self.param(recv)
 		self.signature(m.sig)
-		self.pos()
+		self.pos(m.pos)
 	}
 
 	mut fn objDict(dict *Dict) {
@@ -480,6 +506,7 @@ struct Field {
 	name string
 	typ  types.Type
 	tag  string
+	pos  types.Pos
 }
 
 // enumFields returns the fields of v1's struct for an enum: the variants'
