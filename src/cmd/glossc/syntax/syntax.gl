@@ -14,12 +14,13 @@ struct Lexer {
 	pos    int
 	tokens List<Token>
 
-	// Kind of the last non-trivia token, and how many generic `<` are open.
-	prev         TokenKind
-	genericDepth int
+	// Kind of the last non-trivia token.
+	prev TokenKind
 
 	braceDepth int
 	elements   List<Element>
+	// For each open `${` of a template literal, the brace depth inside it.
+	templates List<int>
 
 	pub mut fn tokenize() []Token {
 		for self.pos < len(self.src) {
@@ -45,45 +46,95 @@ struct Lexer {
 			switch {
 			case isWhitespace(ch): self.readWhitespace()
 			case isUpperCase(ch): self.readTypeIdent()
-			case isLowerCase(ch) || ch == '_': self.readIdent()
+			case isLowerCase(ch) || ch == '_' || ch >= 0x80: self.readIdent()
 			case isDigit(ch): self.readNumber()
+			case ch == '.' && isDigit(self.peek()) && !endsOperand(self.prev): self.readNumber()
 			default: {
 					switch ch {
 					case '"': self.readString('"')
-					case '`': self.readString('`')
-					case '\'': self.readChar()
-					case '.': self.consume(Period)
-					case ',': self.consume(Comma)
-					case ';': {
-							self.genericDepth = 0
-							self.consume(SemiColon)
+					case '`': {
+							val start = self.pos
+							self.pos += 1
+							self.readTemplatePart(start, false)
 						}
+					case '\'': self.readChar()
+					case '.': {
+							if self.peek() == '.' && self.at(self.pos + 2) == '.' {
+								self.consumeN(Ellipsis, 3)
+							} else {
+								self.consume(Period)
+							}
+						}
+					case ',': self.consume(Comma)
+					case ';': self.consume(SemiColon)
 					case '(': self.consume(LParen)
 					case ')': self.consume(RParen)
 					case '{': {
-							self.genericDepth = 0
 							self.braceDepth += 1
 							self.consume(LBrace)
 						}
 					case '}': {
-							self.genericDepth = 0
-							if self.braceDepth > 0 {
+							val n = len(self.templates)
+							if n > 0 && self.templates[n - 1] == self.braceDepth {
+								// The `}` ending a template literal's `${`.
+								self.templates = self.templates[:n - 1]
 								self.braceDepth -= 1
+								val start = self.pos
+								self.pos += 1
+								self.readTemplatePart(start, true)
+							} else {
+								if self.braceDepth > 0 {
+									self.braceDepth -= 1
+								}
+								self.consume(RBrace)
 							}
-							self.consume(RBrace)
 						}
 					case '[': self.consume(LBracket)
 					case ']': self.consume(RBracket)
-					case '^': self.consume(Caret)
+					case '^': self.consumeOr('=', XorAssign, Caret)
 					case '~': self.consume(BitwiseNot)
 					case ':': self.consumeOr('=', Declare, Colon)
 					case '!': self.consumeOr('=', NotEq, Bang)
-					case '+': self.consumeOr('=', PlusAssign, Plus)
-					case '-': self.consumeOr('=', MinusAssign, Minus)
+					case '+': {
+							switch self.peek() {
+							case '+': self.consumeN(Inc, 2)
+							case '=': self.consumeN(PlusAssign, 2)
+							default: self.consume(Plus)
+							}
+						}
+					case '-': {
+							switch self.peek() {
+							case '-': self.consumeN(Dec, 2)
+							case '=': self.consumeN(MinusAssign, 2)
+							default: self.consume(Minus)
+							}
+						}
 					case '*': self.consumeOr('=', MulAssign, Mul)
 					case '%': self.consumeOr('=', ModAssign, Mod)
-					case '&': self.consumeOr('&', And, BitwiseAnd)
-					case '|': self.consumeOr('|', Or, BitwiseOr)
+					case '&': {
+							switch {
+							case self.peek() == '&': self.consumeN(And, 2)
+							case self.peek() == '^' && self.at(self.pos + 2) == '=': self.consumeN(AndNotAssign, 3)
+							case self.peek() == '^': self.consumeN(AndNot, 2)
+							case self.peek() == '=': self.consumeN(AndAssign, 2)
+							default: self.consume(BitwiseAnd)
+							}
+						}
+					case '|': {
+							switch self.peek() {
+							case '|': self.consumeN(Or, 2)
+							case '>': self.consumeN(Pipe, 2)
+							case '=': self.consumeN(OrAssign, 2)
+							default: self.consume(BitwiseOr)
+							}
+						}
+					case '?': {
+							switch self.peek() {
+							case '?': self.consumeN(Coalesce, 2)
+							case '.': self.consumeN(QDot, 2)
+							default: self.consume(Question)
+							}
+						}
 					case '=': {
 							switch self.peek() {
 							case '=': self.consumeN(Eq, 2)
@@ -92,27 +143,25 @@ struct Lexer {
 							}
 						}
 					case '<': {
+							// Whether `<` is generic is the parser's call; the
+							// lexer only tells elements from operators.
 							switch {
 							case !endsOperand(self.prev) && isLetter(self.peek()): self.readOpenTag()
-							case maybeExpectingGenericParameters(self.prev): {
-									self.genericDepth += 1
-									self.consume(LAngle)
-								}
-							case self.peek() == '=': self.consumeN(LtEq, 2)
+							case !endsOperand(self.prev) && self.peek() == '>': self.readFragmentOpen()
+							case self.peek() == '<' && self.at(self.pos + 2) == '=': self.consumeN(ShlAssign, 3)
 							case self.peek() == '<': self.consumeN(BitshiftL, 2)
+							case self.peek() == '=': self.consumeN(LtEq, 2)
+							case self.peek() == '-': self.consumeN(Arrow, 2)
 							default: self.consume(Lt)
 							}
 						}
 					case '>': {
-							// Inside generic args each `>` closes one level, so
-							// `List<List<int>>` ends in two RAngles, not BitshiftR.
+							// `>>` and `>=` closing generic arguments are split by
+							// the parser.
 							switch {
-							case self.genericDepth > 0: {
-									self.genericDepth -= 1
-									self.consume(RAngle)
-								}
-							case self.peek() == '=': self.consumeN(GtEq, 2)
+							case self.peek() == '>' && self.at(self.pos + 2) == '=': self.consumeN(ShrAssign, 3)
 							case self.peek() == '>': self.consumeN(BitshiftR, 2)
+							case self.peek() == '=': self.consumeN(GtEq, 2)
 							default: self.consume(Gt)
 							}
 						}
@@ -158,11 +207,22 @@ struct Lexer {
 		self.elements.push(Element(braceDepth: self.braceDepth, inOpenTag: true))
 	}
 
+	// `<>`, opening a fragment: its content starts at once.
+	mut fn readFragmentOpen() {
+		self.consumeN(FragmentOpen, 2)
+		self.elements.push(Element(braceDepth: self.braceDepth, inOpenTag: false))
+	}
+
 	// `<` seen between tags: a child element or this element's closing tag.
 	mut fn readTagInContent() {
 		val next = self.peek()
 		switch {
+		case next == '/' && self.at(self.pos + 2) == '>': {
+				self.consumeN(FragmentClose, 3)
+				self.popElement()
+			}
 		case next == '/': self.readCloseTag()
+		case next == '>': self.readFragmentOpen()
 		case isLetter(next): self.readOpenTag()
 		default: self.consume(Error)
 		}
@@ -330,9 +390,23 @@ struct Lexer {
 				self.advanceWhile(ch => ch == '_' || isHexDigit(ch))
 				if self.pos == digits {
 					self.push(Error, start, self.pos - start)
-				} else {
-					self.push(Int, start, self.pos - start)
+					return
 				}
+				var kind = TokenKind.Int
+				// A hexadecimal float: 0x1.8p3, 0x1p-2.
+				if radix == 'x' && self.at(self.pos) == '.' && isHexDigit(self.peek()) {
+					self.pos += 1
+					self.advanceWhile(ch => ch == '_' || isHexDigit(ch))
+				}
+				if radix == 'x' && (self.at(self.pos) == 'p' || self.at(self.pos) == 'P') {
+					kind = TokenKind.Float
+					self.pos += 1
+					if self.at(self.pos) == '+' || self.at(self.pos) == '-' {
+						self.pos += 1
+					}
+					self.advanceWhile(isDigit)
+				}
+				self.push(kind, start, self.pos - start)
 				return
 			}
 		}
@@ -364,8 +438,8 @@ struct Lexer {
 		self.push(kind, start, self.pos - start)
 	}
 
-	// Double-quoted strings support backslash escapes and end at a newline;
-	// backtick strings are raw and may span lines.
+	// Double-quoted strings support backslash escapes; both kinds may span
+	// lines.
 	mut fn readString(quote byte) {
 		val start = self.pos
 		self.pos += 1
@@ -376,9 +450,6 @@ struct Lexer {
 				self.push(String, start, self.pos - start)
 				return
 			}
-			if quote == '"' && ch == '\n' {
-				break
-			}
 			if quote == '"' && ch == '\\' {
 				self.pos += 1
 			}
@@ -388,6 +459,45 @@ struct Lexer {
 		if self.pos > len(self.src) {
 			self.pos = len(self.src)
 		}
+		self.push(Error, start, self.pos - start)
+	}
+
+	// The text of a backtick string from `pos` (just past its opening
+	// backtick, or past the `}` ending an interpolation when `continuing`)
+	// to its closing backtick or next `${`. A string without `${` is a
+	// String; one with them is a TemplateHead, TemplateMiddles and a
+	// TemplateTail around the interpolated expressions. `\${` is a
+	// literal `${`.
+	mut fn readTemplatePart(start int, continuing bool) {
+		for self.pos < len(self.src) {
+			val ch = self.src[self.pos]
+			if ch == '`' {
+				self.pos += 1
+				if continuing {
+					self.push(TemplateTail, start, self.pos - start)
+				} else {
+					self.push(String, start, self.pos - start)
+				}
+				return
+			}
+			if ch == '\\' && self.peek() == '$' {
+				self.pos += 2
+				continue
+			}
+			if ch == '$' && self.peek() == '{' {
+				self.pos += 2
+				if continuing {
+					self.push(TemplateMiddle, start, self.pos - start)
+				} else {
+					self.push(TemplateHead, start, self.pos - start)
+				}
+				self.braceDepth += 1
+				self.templates.push(self.braceDepth)
+				return
+			}
+			self.pos += 1
+		}
+		// Unterminated string.
 		self.push(Error, start, self.pos - start)
 	}
 
@@ -460,16 +570,10 @@ fn endsOperand(prev TokenKind) bool {
 	return prev == Ident || prev == TypeIdent || prev == True || prev == False ||
 		prev == Nil || prev == Int || prev == Float || prev == String || prev == Char ||
 		prev == RParen || prev == RBracket || prev == RAngle ||
-		prev == ElementCloseEnd || prev == ElementVoidEnd
-}
-
-// A `<` directly after a type name (`List<`, `Option<`) opens generic
-// arguments; anywhere else it is a comparison or shift.
-fn maybeExpectingGenericParameters(prev TokenKind) bool {
-	return match prev {
-		TypeIdent => true,
-		_         => false,
-	}
+		prev == ElementCloseEnd || prev == ElementVoidEnd || prev == FragmentClose ||
+		prev == TemplateTail ||
+		// keywords that are also names: errors.as<E>(err), x.type < 3
+		prev == As || prev == Is || prev == Unsafe || prev == Matches || prev == Type || prev == In || prev == Val
 }
 
 fn isWhitespace(c byte) bool {
@@ -484,8 +588,9 @@ fn isHexDigit(c byte) bool {
 	return isDigit(c) || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
 }
 
+// Bytes of non-ASCII characters count as letters: `δ`.
 fn isIdentChar(c byte) bool {
-	return c == '_' || isLetter(c) || isDigit(c)
+	return c == '_' || isLetter(c) || isDigit(c) || c >= 0x80
 }
 
 fn isUpperCase(c byte) bool {
