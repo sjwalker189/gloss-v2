@@ -286,6 +286,8 @@ struct B {
 	// Expressions written as something else: the base of x?.f in the
 	// branch where x has a value, written as that value.
 	over    Map<check.NodeKey, Access>
+	// The type an untyped expression being written has in its context.
+	ctxType ?types.Type
 	// The last scope position written: hoisted statements' scopes
 	// (written before theirs) are kept after it, as the back end wants.
 	scopePos u32
@@ -808,20 +810,35 @@ struct B {
 		self.openScope(st.syntax().start())
 		self.posOf(st.syntax())
 		self.optStmt(ifInit(st))
-		self.expr(must(st.condition()))
-		self.w.e.int(0) // not statically known
-		val then = must(st.then())
-		self.w.e.sync(pkgbits.syncBlockStmt)
-		self.openScope(then.syntax().start())
-		self.w.e.sync(pkgbits.syncStmts)
-		self.isBinds(st)
-		for s in then.stmts() {
-			self.stmtHoisted(s)
+		val c = must(st.condition())
+		self.expr(c)
+		// A constant condition: the dead branch isn't written (the back
+		// end wants none of its variables).
+		var static = 0
+		if val Some(v) = self.tv(c).val {
+			if v.kind() == constant.Bool {
+				static = switch { case constant.boolVal(v): 1; default: -1 }
+			}
 		}
-		self.w.e.code(stmtEnd)
-		self.w.e.sync(pkgbits.syncStmtsEnd)
-		self.closeScope(then.syntax().end() - 1)
-		self.elseOf(st)
+		self.w.e.int(static)
+		val then = must(st.then())
+		if static >= 0 {
+			self.w.e.sync(pkgbits.syncBlockStmt)
+			self.openScope(then.syntax().start())
+			self.w.e.sync(pkgbits.syncStmts)
+			self.isBinds(st)
+			for s in then.stmts() {
+				self.stmtHoisted(s)
+			}
+			self.w.e.code(stmtEnd)
+			self.w.e.sync(pkgbits.syncStmtsEnd)
+			self.closeScope(then.syntax().end() - 1)
+		} else {
+			self.pos(then.syntax().end() - 1)
+		}
+		if static <= 0 {
+			self.elseOf(st)
+		}
 		self.closeAnotherScope()
 	}
 
@@ -1070,6 +1087,42 @@ struct B {
 					self.posOf(e.syntax())
 					self.funcInst(f, targs)
 					return
+				}
+			}
+		}
+		if val Some(d0) = dst {
+			if types.isUntyped(self.tv(e).typ) && self.tv(e).val.isNone() && !types.isUntyped(d0) {
+				val ctx = switch { case types.isInterface(d0): Option<types.Type>.None; default: Some(d0) }
+				self.withCtx(ctx, () => self.convExprIn(dst, e, implicit))
+				return
+			}
+		}
+		self.convExprIn(dst, e, implicit)
+	}
+
+	mut fn convExprIn(dst ?types.Type, e ast.Expr, implicit bool) {
+		// An untyped constant where a basic type is wanted: the constant
+		// of that type (1 << 129 as a float64 isn't a uint first).
+		if val Some(d) = dst {
+			if val Some(v) = self.tv(e).val {
+				if types.isUntyped(self.tv(e).typ) && self.lowered.get(self.key(e.syntax())).isNone() {
+					if val b, ok = d.underlying().(*types.Basic); ok && !types.isUntyped(b) && b.kind != types.BasicKind.UnsafePointer {
+						var cv = v
+						if b.isFloat() {
+							cv = constant.toFloat(v)
+						} else if b.isInteger() {
+							cv = constant.toInt(v)
+						} else if b.kind == types.BasicKind.Complex64 || b.kind == types.BasicKind.Complex128 {
+							cv = constant.toComplex(v)
+						}
+						if cv.kind() != constant.Unknown {
+							self.w.e.code(exprConst)
+							self.posOf(e.syntax())
+							self.w.typ(d)
+							self.w.e.value(cv)
+							return
+						}
+					}
 				}
 			}
 		}
@@ -1444,15 +1497,34 @@ struct B {
 				}
 			}
 		}
+		// An untyped expression that isn't constant (1 << n - 1) has the
+		// type its context gives it.
+		val isCmp = opText == "==" || opText == "!=" || opText == "<" || opText == "<=" || opText == ">" || opText == ">="
+		var resultT = self.typeOf(ast.Expr.Binary(b))
+		if types.isUntyped(resultT) && !isCmp {
+			if val Some(c) = self.ctxType {
+				resultT = c
+			}
+		}
 		var common = Option<types.Type>.None
+		var shiftCount = false
 		if opText != "<<" && opText != ">>" {
 			val xt = self.typeOf(x)
 			val yt = self.typeOf(y)
 			common = Some(switch { case types.isUntyped(xt): yt; default: xt })
+			if types.isUntyped(must(common)) && !isCmp && !types.isUntyped(resultT) {
+				common = Some(resultT)
+			}
+		} else {
+			// x << n: an untyped x is of the shift's type.
+			if types.isUntyped(self.typeOf(x)) && !types.isUntyped(resultT) {
+				common = Some(resultT)
+			}
+			shiftCount = true
 		}
 		self.w.e.code(exprBinaryOp)
 		self.op(op)
-		self.convExpr(common, x, true)
+		self.withCtx(common, () => self.convExpr(common, x, true))
 		self.posOf(b.syntax())
 		// x is T && y: x narrowed in y.
 		var narrowed List<*types.Var>
@@ -1474,10 +1546,23 @@ struct B {
 				}
 			}
 		}
-		self.convExpr(common, y, true)
+		if shiftCount {
+			self.withCtx(None, () => self.convExpr(None, y, true))
+		} else {
+			self.withCtx(common, () => self.convExpr(common, y, true))
+		}
 		for v in narrowed {
 			delete(self.subst, v)
 		}
+	}
+
+	// withCtx writes with ctxType set to t: the type of the untyped
+	// expressions written (when not constant).
+	mut fn withCtx(t ?types.Type, write fn()) {
+		val saved = self.ctxType
+		self.ctxType = t
+		write()
+		self.ctxType = saved
 	}
 }
 
@@ -1535,11 +1620,11 @@ fn defaultType(t types.Type) types.Type {
 fn idealType(t types.Type, v constant.Value) types.Type {
 	if val b, ok = t.(*types.Basic); ok {
 		return match b.kind {
-			UntypedInt | UntypedFloat => switch {
-				case constant.toInt(v).kind() != constant.Int: types.F64
-				case constant.sign(constant.toInt(v)) < 0: types.Int
+			UntypedInt => switch {
+				case constant.sign(v) < 0: types.Int
 				default: types.Uint
 			},
+			UntypedFloat => types.F64,
 			UntypedBool => types.Bool,
 			UntypedString => types.String,
 			UntypedRune => types.I32,
