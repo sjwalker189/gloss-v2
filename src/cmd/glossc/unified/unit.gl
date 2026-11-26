@@ -216,7 +216,7 @@ extend Exporter {
 	mut fn bodyIdx(u *Unit, f *types.Func, dict *Dict) pkgbits.Index {
 		val w = self.w(pkgbits.sectionBody, pkgbits.syncFuncBody, dict)
 		w.fallback = f.pos
-		val b = &B(w: w, u: u, file: 0, sig: f.sig, locals: {})
+		val b = &B(w: w, u: u, file: 0, sig: f.sig, locals: {}, closureVars: nil, temps: 0, subst: {}, lowered: {}, packing: None)
 		b.declareParams(f.sig)
 		match u.decls.get(f) {
 			Some((d, file)) => {
@@ -246,6 +246,13 @@ struct B {
 	// A closure's variables of the functions around it, in the order it
 	// first uses them.
 	closureVars List<*types.Var>
+	temps   int // temporaries made so far
+	// Variables a guard reads as parts of the matched value.
+	subst   Map<*types.Var, Access>
+	// Expressions written as statements before theirs (match, switch),
+	// and the variables holding their values.
+	lowered Map<check.NodeKey, *types.Var>
+	packing ?check.NodeKey // the call whose results are being packed
 
 	mut fn fail(n cst.Node, what string) {
 		val f = self.u.info.files[self.file]
@@ -375,7 +382,7 @@ struct B {
 	mut fn stmts(ss List<ast.Stmt>) {
 		self.w.e.sync(pkgbits.syncStmts)
 		for s in ss {
-			self.stmt1(s)
+			self.stmtHoisted(s)
 		}
 		self.w.e.code(stmtEnd)
 		self.w.e.sync(pkgbits.syncStmtsEnd)
@@ -391,8 +398,7 @@ struct B {
 	mut fn stmt1(s ast.Stmt) {
 		match s {
 			Expr(es) => if val Some(e) = es.expr() {
-				self.w.e.code(stmtExpr)
-				self.expr(e)
+				self.exprStatement(e)
 			},
 			Block(bl) => {
 				self.w.e.code(stmtBlock)
@@ -410,7 +416,7 @@ struct B {
 				self.w.e.code(stmtReturn)
 				self.posOf(r.syntax())
 				val results = self.sig.results
-				self.multiExpr(r.syntax(), i => Some(results[i].typ), r.values())
+				self.multiExpr(r.syntax(), i => Some(results[i].typ), r.values(), len(results))
 			},
 			If(st) => {
 				self.w.e.code(stmtIf)
@@ -421,6 +427,12 @@ struct B {
 				self.forStmt(st)
 			},
 			Switch(sw) => {
+				if val Some(subj) = sw.subject() {
+					if self.isPatternSubject(self.typeOf(subj)) {
+						self.enumSwitch(sw)
+						return
+					}
+				}
 				self.w.e.code(stmtSwitch)
 				self.switchStmt(sw)
 			},
@@ -515,7 +527,7 @@ struct B {
 			self.w.e.len(0)
 			return
 		}
-		self.multiExpr(at, i => switch { case vars[i].name == "_": Option<types.Type>.None; default: Some(vars[i].typ) }, values)
+		self.multiExpr(at, i => switch { case vars[i].name == "_": Option<types.Type>.None; default: Some(vars[i].typ) }, values, len(vars))
 	}
 
 	mut fn assignStmt(a ast.AssignStmt) {
@@ -548,12 +560,13 @@ struct B {
 			self.expr(t)
 			dsts.push(Some(self.typeOf(t)))
 		}
-		self.multiExpr(a.syntax(), i => dsts[i], values)
+		self.multiExpr(a.syntax(), i => dsts[i], values, len(dsts))
 	}
 
 	mut fn ifStmt(st ast.IfStmt) {
-		if val Some(_) = st.binding() {
-			self.fail(st.syntax(), "if val")
+		if val Some(d) = st.binding() {
+			self.ifVal(st, d)
+			return
 		}
 		self.w.e.sync(pkgbits.syncIfStmt)
 		self.openScope(st.syntax().start())
@@ -562,9 +575,17 @@ struct B {
 		self.expr(must(st.condition()))
 		self.w.e.int(0) // not statically known
 		self.block(must(st.then()))
+		self.elseOf(st)
+		self.closeAnotherScope()
+	}
+
+	mut fn elseOf(st ast.IfStmt) {
 		match st.elseIf() {
 			Some(ei) => {
 				self.w.e.sync(pkgbits.syncStmts)
+				if val Some(c) = ei.condition() {
+					self.hoistIn(c)
+				}
 				self.w.e.code(stmtIf)
 				self.ifStmt(ei)
 				self.w.e.code(stmtEnd)
@@ -581,7 +602,6 @@ struct B {
 				None => self.stmts(nil),
 			},
 		}
-		self.closeAnotherScope()
 	}
 
 	mut fn forStmt(st ast.ForStmt) {
@@ -620,11 +640,60 @@ struct B {
 
 	// multiExpr writes the values of an assignment, return or call, each
 	// converted to the type dst gives (None: as it is).
-	mut fn multiExpr(at cst.Node, dst fn(int) ?types.Type, values List<ast.Expr>) {
+	mut fn multiExpr(at cst.Node, dst fn(int) ?types.Type, values List<ast.Expr>, n int) {
 		self.w.e.sync(pkgbits.syncMultiExpr)
-		if len(values) == 1 {
-			if val _, ok = self.tv(values[0]).typ.(*types.Tuple); ok && self.tv(values[0]).mode != check.Mode.Value {
-				self.fail(at, "a multi-valued call's values")
+		if len(values) == 1 && n > 1 {
+			val v = values[0]
+			if val Some(rs) = self.multiResults(v) {
+				// f() of several results, to as many destinations.
+				self.w.e.bool(true)
+				self.posOf(at)
+				self.packing = Some(self.key(v.syntax()))
+				self.expr(v)
+				self.packing = None
+				self.w.e.len(len(rs))
+				for i, r in rs {
+					self.w.typ(r)
+					val d = dst(i)
+					if val Some(dt) = d {
+						if self.w.e.bool(!types.identical(r, dt)) {
+							self.w.typ(dt)
+							self.convRTTI(r, dt)
+						}
+					} else {
+						self.w.e.bool(false)
+					}
+				}
+				return
+			}
+			if val tt, ok = self.typeOf(v).underlying().(*types.Tuple); ok {
+				// A tuple's elements, to as many destinations: the tuple in
+				// a temporary, its elements selected from it.
+				self.w.e.bool(false)
+				self.w.e.len(len(tt.elems))
+				val k = self.w.x.glossTemps
+				self.w.x.glossTemps++
+				for j, et in tt.elems {
+					val d = dst(j)
+					if val Some(dt) = d {
+						if !types.identical(et, dt) {
+							self.convHeader(v.syntax(), et, dt)
+						}
+					}
+					self.w.e.code(exprFieldVal)
+					if j == 0 {
+						self.w.e.code(exprGlossTemp)
+						self.w.e.len(k)
+						self.posOf(v.syntax())
+						self.expr(v)
+					} else {
+						self.w.e.code(exprGlossTempRef)
+						self.w.e.len(k)
+					}
+					self.posOf(v.syntax())
+					self.w.ident(pkgbits.syncSelector, Some(self.w.x.cur), `F${j}`)
+				}
+				return
 			}
 		}
 		self.w.e.bool(false) // N:N
@@ -632,6 +701,35 @@ struct B {
 		for i, v in values {
 			self.convExpr(dst(i), v, true)
 		}
+	}
+
+	// multiResults returns the result types of a call of a function with
+	// several results (Go's), which a tuple holds when used as one value.
+	mut fn multiResults(e ast.Expr) ?List<types.Type> {
+		if val Call(c) = e {
+			val ctv = self.tv(must(c.callee()))
+			if ctv.mode == check.Mode.TypeExpr || ctv.mode == check.Mode.BuiltinMode {
+				return None
+			}
+			if val sig, ok = ctv.typ.underlying().(*types.Signature); ok && len(sig.results) > 1 {
+				if val tt, ok = self.typeOf(e).underlying().(*types.Tuple); ok {
+					return Some(tt.elems)
+				}
+			}
+		}
+		return None
+	}
+
+	// convHeader writes the header of an implicit conversion from src to
+	// dst: the value follows.
+	mut fn convHeader(at cst.Node, src, dst types.Type) {
+		self.w.e.code(exprConvert)
+		self.w.e.bool(true)
+		self.w.typ(dst)
+		self.posOf(at)
+		self.convRTTI(src, dst)
+		self.w.e.bool(false)
+		self.w.e.bool(false)
 	}
 
 	// convExpr writes e converted to dst: implicitly (an assignment's
@@ -687,11 +785,40 @@ struct B {
 			return
 		}
 		val tv = self.tv(e)
+		// unsafe.Sizeof and Alignof: the back end knows the layouts (an
+		// enum's slots).
+		if val Call(c) = e {
+			val ct = must(c.callee()).syntax().text()
+			if (ct == "unsafe.Sizeof" || ct == "unsafe.Alignof" || ct == "unsafe.sizeof" || ct == "unsafe.alignof") && len(c.args()) == 1 {
+				self.w.e.code(switch { case strings.hasSuffix(strings.toLower(ct), "sizeof"): exprSizeof; default: exprAlignof })
+				self.posOf(e.syntax())
+				self.w.typ(self.typeOf(must(c.args()[0].value())))
+				return
+			}
+		}
 		if val Some(v) = tv.val {
 			self.w.e.code(exprConst)
 			self.posOf(e.syntax())
 			self.w.typ(idealType(self.typeOf(e), v))
 			self.w.e.value(v)
+			return
+		}
+		if val Some(_) = self.multiResults(e) {
+			if self.packing != Some(self.key(e.syntax())) {
+				// f() of several results as one value: a tuple of them.
+				self.w.e.code(exprGlossPack)
+				self.posOf(e.syntax())
+				self.w.typ(self.typeOf(e))
+				val saved = self.packing
+				self.packing = Some(self.key(e.syntax()))
+				self.expr(e)
+				self.packing = saved
+				return
+			}
+		}
+		if val Some(v) = self.lowered.get(self.key(e.syntax())) {
+			self.w.e.code(exprLocal)
+			self.useLocal(v)
 			return
 		}
 		// Shaped generic code may need a value's type restored.
@@ -755,6 +882,12 @@ struct B {
 
 	// objExpr writes a name denoting o.
 	mut fn objExpr(o types.Object, e ast.Expr) {
+		if val v, ok = o.(*types.Var); ok {
+			if val Some(a) = self.subst.get(v) {
+				a.write()
+				return
+			}
+		}
 		if val v, ok = o.(*types.Var); ok && !isGlobal(v) {
 			self.w.e.code(exprLocal)
 			self.useLocal(v)
@@ -1000,7 +1133,7 @@ extend W {
 			for v in in.vars {
 				self.obj(v, nil)
 			}
-			val b = &B(w: self, u: u, file: in.file, sig: &types.Signature(), locals: {}, closureVars: nil)
+			val b = &B(w: self, u: u, file: in.file, sig: &types.Signature(), locals: {}, closureVars: nil, temps: 0, subst: {}, lowered: {}, packing: None)
 			if len(in.values) != 1 {
 				b.fail(in.node, "a package variable of several values")
 			}

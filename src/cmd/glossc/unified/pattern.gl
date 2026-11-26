@@ -1,0 +1,772 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package unified
+
+// Patterns: switch statements and expressions on enums and tuples,
+// match, and if val. Each is written as Go's: the subject in a temporary,
+// a switch of conditions (each pattern's tests: an enum's tag, a
+// literal's value) and, at the start of each case, the pattern's names
+// declared with the parts of the subject they stand for. A guard reads
+// those parts directly.
+
+import (
+	"../ast"
+	"../check"
+	"../cst"
+	"../types"
+	"go/constant"
+	"internal/pkgbits"
+	"strings"
+)
+
+// An Access is a part of a matched value: its type, and how to write it.
+struct Access {
+	typ   types.Type
+	write fn()
+}
+
+// A Bind is a name a pattern declares and the part it stands for.
+struct Bind {
+	v *types.Var
+	a Access
+}
+
+// A PatMatch is what a pattern tests and declares.
+struct PatMatch {
+	conds List<fn()>
+	binds List<Bind>
+}
+
+// A Case is a case of a lowered switch: its conditions (any of them
+// matching; none for the default), what it declares, and its body.
+struct Case {
+	at    cst.Node
+	conds List<fn()> // empty: the default case
+	binds List<Bind>
+	body  fn()       // writes the case's statements
+}
+
+extend B {
+	// newTemp returns a new variable of the function for a lowered value.
+	mut fn newTemp(t types.Type, at cst.Node) *types.Var {
+		self.temps++
+		return &types.Var(name: `.t${self.temps}`, typ: t, pkg: Some(self.w.x.cur), pos: self.u.info.files[self.file].pos(at.start()))
+	}
+
+	// defineStmt writes the statement v := value.
+	mut fn defineStmt(v *types.Var, value fn()) {
+		self.w.e.code(stmtAssign)
+		self.w.pos(v.pos)
+		self.w.e.len(1)
+		self.w.e.code(assignDef)
+		self.w.pos(v.pos)
+		self.w.ident(pkgbits.syncLocalIdent, v.pkg, v.name)
+		self.w.typ(v.typ)
+		self.addLocal(v)
+		self.w.e.sync(pkgbits.syncMultiExpr)
+		self.w.e.bool(false)
+		self.w.e.len(1)
+		value()
+	}
+
+	// declareStmt writes var v T.
+	mut fn declareStmt(v *types.Var) {
+		self.w.e.code(stmtAssign)
+		self.w.pos(v.pos)
+		self.w.e.len(1)
+		self.w.e.code(assignDef)
+		self.w.pos(v.pos)
+		self.w.ident(pkgbits.syncLocalIdent, v.pkg, v.name)
+		self.w.typ(v.typ)
+		self.addLocal(v)
+		self.w.e.sync(pkgbits.syncMultiExpr)
+		self.w.e.bool(false)
+		self.w.e.len(0)
+	}
+
+	// assignLocal writes the statement v = value (value already of v's
+	// type).
+	mut fn assignLocal(v *types.Var, at cst.Node, value fn()) {
+		self.w.e.code(stmtAssign)
+		self.posOf(at)
+		self.w.e.len(1)
+		self.w.e.code(assignExpr)
+		self.w.e.code(exprLocal)
+		self.useLocal(v)
+		self.w.e.sync(pkgbits.syncMultiExpr)
+		self.w.e.bool(false)
+		self.w.e.len(1)
+		value()
+	}
+
+	mut fn localAccess(v *types.Var) Access {
+		return Access(typ: v.typ, write: () => {
+			self.w.e.code(exprLocal)
+			self.useLocal(v)
+		})
+	}
+
+	// fieldAccess is a.name, a field of a's struct (through a pointer).
+	mut fn fieldAccess(a Access, pkg ?*types.Package, name string, t types.Type, at cst.Node) Access {
+		return Access(typ: t, write: () => {
+			self.w.e.code(exprFieldVal)
+			a.write()
+			self.posOf(at)
+			self.w.ident(pkgbits.syncSelector, pkg, name)
+		})
+	}
+
+	// derefAccess is *a.
+	mut fn derefAccess(a Access, at cst.Node) Access {
+		val elem = a.typ.underlying().(*types.Pointer).elem
+		return Access(typ: elem, write: () => {
+			self.w.e.code(exprUnaryOp)
+			self.op(opDeref)
+			self.posOf(at)
+			a.write()
+		})
+	}
+
+	// enumAccess returns a with pointers to an enum dereferenced.
+	mut fn enumAccess(a Access, at cst.Node) Access {
+		var x = a
+		for {
+			if val Some(_) = enumOf(x.typ) {
+				return x
+			}
+			if val _, ok = x.typ.underlying().(*types.Pointer); ok {
+				x = self.derefAccess(x, at)
+				continue
+			}
+			return x
+		}
+	}
+
+	// tagCond is the condition that the enum value a is variant i.
+	mut fn tagCond(a Access, i int, at cst.Node) fn() {
+		val pkg = typePkg(a.typ)
+		val tag = self.fieldAccess(a, pkg, "_tag", types.U8, at)
+		return () => {
+			self.w.e.code(exprBinaryOp)
+			self.op(opEq)
+			tag.write()
+			self.posOf(at)
+			self.w.e.code(exprConst)
+			self.posOf(at)
+			self.w.typ(types.U8)
+			self.w.e.value(constant.makeInt64(i64(i)))
+		}
+	}
+
+	// payloadAccess is field k of the payload of variant i of the enum
+	// value a: its slot, converted to the field's type.
+	mut fn payloadAccess(a Access, i int, k int, at cst.Node) Access {
+		val l = layoutOf(a.typ)
+		val en = must(enumOf(a.typ))
+		val ft = en.variants[i].fields[k].typ
+		val atoms = l.atoms[i][k]
+		if len(atoms) != 1 {
+			self.fail(at, "a pattern of a split string")
+		}
+		val st = l.slots[atoms[0] - 1]
+		val slot = self.fieldAccess(a, typePkg(a.typ), `_${atoms[0] - 1}`, st, at)
+		if types.identical(st, ft) {
+			return Access(typ: ft, write: slot.write)
+		}
+		return Access(typ: ft, write: () => {
+			self.w.e.code(exprConvert)
+			self.w.e.bool(false)
+			self.w.typ(ft)
+			self.posOf(at)
+			self.convRTTI(st, ft)
+			self.w.e.bool(false)
+			self.w.e.bool(false)
+			slot.write()
+		})
+	}
+
+	// tupleAccess is element i of the tuple a.
+	mut fn tupleAccess(a Access, i int, at cst.Node) Access {
+		val tt = a.typ.underlying().(*types.Tuple)
+		return self.fieldAccess(a, Some(self.w.x.cur), `F${i}`, tt.elems[i], at)
+	}
+
+	// eqCond is the condition a == v.
+	mut fn eqCond(a Access, v ast.Expr) fn() {
+		return () => {
+			self.w.e.code(exprBinaryOp)
+			self.op(opEq)
+			a.write()
+			self.posOf(v.syntax())
+			self.convExpr(Some(a.typ), v, true)
+		}
+	}
+
+	mut fn variantIndex(t types.Type, name string, at cst.Node) int {
+		if val Some(en) = enumOf(t) {
+			for i, v in en.variants {
+				if v.name == name {
+					return i
+				}
+			}
+		}
+		self.fail(at, `the variant ${name}`)
+		return -1
+	}
+
+	// exprPattern adds what a pattern written as an expression (a case of
+	// a switch, if val's) tests and declares, matched against a.
+	mut fn exprPattern(p ast.Expr, a Access, m *PatMatch) {
+		match p {
+			Paren(pe) => self.exprPattern(must(pe.inner()), a, m),
+			Name(n) => {
+				val tok = must(n.name())
+				if tok.text() == "_" {
+					return
+				}
+				if val Some(o) = self.def(tok) {
+					m.binds.push(Bind(v: o.(*types.Var), a: a))
+					return
+				}
+				val ea = self.enumAccess(a, p.syntax())
+				if val Some(_) = enumOf(ea.typ) {
+					if val None = self.use(tok) {
+						m.conds.push(self.tagCond(ea, self.variantIndex(ea.typ, tok.text(), p.syntax()), p.syntax()))
+						return
+					}
+				}
+				m.conds.push(self.eqCond(a, p))
+			},
+			Field(f) => {
+				val ea = self.enumAccess(a, p.syntax())
+				if val Some(_) = enumOf(ea.typ) {
+					m.conds.push(self.tagCond(ea, self.variantIndex(ea.typ, must(f.field()).text(), p.syntax()), p.syntax()))
+					return
+				}
+				m.conds.push(self.eqCond(a, p))
+			},
+			Call(c) => {
+				val ea = self.enumAccess(a, p.syntax())
+				if val None = enumOf(ea.typ) {
+					m.conds.push(self.eqCond(a, p))
+					return
+				}
+				val text = must(c.callee()).syntax().text()
+				val name = text[strings.lastIndex(text, ".").unwrap(-1) + 1:]
+				val vi = self.variantIndex(ea.typ, name, p.syntax())
+				m.conds.push(self.tagCond(ea, vi, p.syntax()))
+				val fields = must(enumOf(ea.typ)).variants[vi].fields
+				for i, arg in c.args() {
+					var k = i
+					if val Some(l) = arg.label() {
+						k = fields.findIndex(f => f.name == l.text())
+					}
+					if k < 0 || k >= len(fields) {
+						self.fail(arg.syntax(), "a payload pattern")
+					}
+					self.exprPattern(must(arg.value()), self.payloadAccess(ea, vi, k, p.syntax()), m)
+				}
+			},
+			Tuple(t) => {
+				for i, e in t.elements() {
+					self.exprPattern(e, self.tupleAccess(a, i, p.syntax()), m)
+				}
+			},
+			_ => m.conds.push(self.eqCond(a, p)),
+		}
+	}
+
+	// pattern adds what a match arm's pattern tests and declares.
+	mut fn pattern(p ast.Pattern, a Access, m *PatMatch) {
+		match p {
+			Wildcard(_) => {},
+			Bind(b) => {
+				val tok = must(b.name())
+				if val Some(o) = self.def(tok) {
+					m.binds.push(Bind(v: o.(*types.Var), a: a))
+					return
+				}
+				val ea = self.enumAccess(a, p.syntax())
+				m.conds.push(self.tagCond(ea, self.variantIndex(ea.typ, tok.text(), p.syntax()), p.syntax()))
+			},
+			Variant(vp) => {
+				val ea = self.enumAccess(a, p.syntax())
+				val vi = self.variantIndex(ea.typ, must(vp.name()).text(), p.syntax())
+				m.conds.push(self.tagCond(ea, vi, p.syntax()))
+				val fields = must(enumOf(ea.typ)).variants[vi].fields
+				for i, sp in vp.args() {
+					self.pattern(sp, self.payloadAccess(ea, vi, i, p.syntax()), m)
+				}
+				for fp in vp.fields() {
+					val k = fields.findIndex(f => f.name == must(fp.name()).text())
+					if k < 0 {
+						self.fail(fp.syntax(), "a payload field pattern")
+					}
+					val fa = self.payloadAccess(ea, vi, k, p.syntax())
+					match fp.pattern() {
+						Some(sp) => self.pattern(sp, fa, m),
+						None => {
+							// Circle(r): r is the field.
+							if val Some(o) = self.def(must(fp.name())) {
+								m.binds.push(Bind(v: o.(*types.Var), a: fa))
+							}
+						},
+					}
+				}
+			},
+			Tuple(tp) => {
+				for i, e in tp.elements() {
+					self.pattern(e, self.tupleAccess(a, i, p.syntax()), m)
+				}
+			},
+			Literal(lp) => {
+				val tv = self.u.info.types.get(self.key(p.syntax()))
+				match tv {
+					Some(t) => {
+						val v = must(t.val)
+						m.conds.push(() => {
+							self.w.e.code(exprBinaryOp)
+							self.op(opEq)
+							a.write()
+							self.posOf(lp.syntax())
+							self.w.e.code(exprConst)
+							self.posOf(lp.syntax())
+							self.w.typ(a.typ)
+							self.w.e.value(v)
+						})
+					},
+					None => self.fail(p.syntax(), "a literal pattern checking recorded no value for"),
+				}
+			},
+			Or(op) => {
+				var alts List<fn()> = nil
+				for alt in op.alternatives() {
+					var am = PatMatch()
+					self.pattern(alt, a, &am)
+					if len(am.binds) > 0 {
+						self.fail(p.syntax(), "an or-pattern with names")
+					}
+					val conds = am.conds
+					alts.push(() => self.writeAnd(conds, alt.syntax()))
+				}
+				m.conds.push(() => self.writeOr(alts, p.syntax()))
+			},
+			_ => self.fail(p.syntax(), "a pattern"),
+		}
+	}
+
+	mut fn writeAnd(conds List<fn()>, at cst.Node) {
+		if len(conds) == 0 {
+			self.w.e.code(exprConst)
+			self.posOf(at)
+			self.w.typ(types.Bool)
+			self.w.e.value(constant.makeBool(true))
+			return
+		}
+		if len(conds) == 1 {
+			conds[0]()
+			return
+		}
+		self.w.e.code(exprBinaryOp)
+		self.op(opAndAnd)
+		conds[0]()
+		self.posOf(at)
+		self.writeAnd(conds[1:].concat(), at)
+	}
+
+	mut fn writeOr(conds List<fn()>, at cst.Node) {
+		if len(conds) == 1 {
+			conds[0]()
+			return
+		}
+		self.w.e.code(exprBinaryOp)
+		self.op(opOrOr)
+		conds[0]()
+		self.posOf(at)
+		self.writeOr(conds[1:].concat(), at)
+	}
+
+	// guardCond is a guard written with the pattern's names standing for
+	// the parts of the subject (they are declared in the case's body).
+	mut fn guardCond(g ast.Expr, binds List<Bind>) fn() {
+		return () => {
+			val saved = self.subst
+			var s Map<*types.Var, Access> = {}
+			for k, v in saved {
+				s[k] = v
+			}
+			for b in binds {
+				s[b.v] = b.a
+			}
+			self.subst = s
+			self.convExpr(Some<types.Type>(types.Bool), g, true)
+			self.subst = saved
+		}
+	}
+
+	// lowSwitch writes a switch of conditions: init declares the
+	// subject's temporary.
+	mut fn lowSwitch(at cst.Node, init fn(), cases List<Case>) {
+		self.w.e.code(stmtSwitch)
+		self.w.e.sync(pkgbits.syncSwitchStmt)
+		self.openScope(at.start())
+		self.posOf(at)
+		self.w.e.sync(pkgbits.syncStmts)
+		init()
+		self.w.e.code(stmtEnd)
+		self.w.e.sync(pkgbits.syncStmtsEnd)
+		self.w.e.bool(false) // not a type switch
+		self.w.e.bool(false) // no tag: conditions
+		self.w.e.len(len(cases))
+		for i, c in cases {
+			if i > 0 {
+				self.closeScope(c.at.start())
+			}
+			self.openScope(c.at.start())
+			self.posOf(c.at)
+			self.w.e.sync(pkgbits.syncExprList)
+			self.w.e.sync(pkgbits.syncExprs)
+			if len(c.conds) == 0 {
+				self.w.e.len(0)
+			} else {
+				self.w.e.len(1)
+				self.writeOr(c.conds, c.at)
+			}
+			self.w.e.sync(pkgbits.syncStmts)
+			for b in c.binds {
+				val a = b.a
+				self.defineStmt(b.v, () => self.convAccess(a, b.v.typ))
+			}
+			c.body()
+			self.w.e.code(stmtEnd)
+			self.w.e.sync(pkgbits.syncStmtsEnd)
+		}
+		if len(cases) > 0 {
+			self.closeScope(at.end() - 1)
+		}
+		self.closeScope(at.end() - 1)
+	}
+
+	// convAccess writes a as a value of type t.
+	mut fn convAccess(a Access, t types.Type) {
+		if types.identical(a.typ, t) {
+			a.write()
+			return
+		}
+		self.w.e.code(exprConvert)
+		self.w.e.bool(true)
+		self.w.typ(t)
+		self.pos(0)
+		self.convRTTI(a.typ, t)
+		self.w.e.bool(false)
+		self.w.e.bool(false)
+		a.write()
+	}
+
+	// patternSwitch writes switch s { case P: ... } of an enum or tuple
+	// subject (a statement), each case's body written by body.
+	mut fn patternCases(subject Access, clauses List<ast.CaseClause>, body fn(ast.CaseClause)) List<Case> {
+		var cases List<Case>
+		for cl in clauses {
+			var conds List<fn()>
+			var binds List<Bind>
+			for v in cl.values() {
+				var m = PatMatch()
+				self.exprPattern(v, subject, &m)
+				binds.push(...m.binds)
+				val mc = m.conds
+				conds.push(() => self.writeAnd(mc, v.syntax()))
+			}
+			if val Some(g) = cl.guard() {
+				val pc = conds
+				val gc = self.guardCond(g, binds)
+				conds = [() => {
+					self.w.e.code(exprBinaryOp)
+					self.op(opAndAnd)
+					self.writeOr(pc, cl.syntax())
+					self.posOf(g.syntax())
+					gc()
+				}]
+			}
+			if cl.isDefault() {
+				conds = nil
+			}
+			cases.push(Case(at: cl.syntax(), conds: conds, binds: binds, body: () => body(cl)))
+		}
+		return cases
+	}
+
+	// isPatternSubject reports whether a switch on a value of type t is
+	// written with patterns: of an enum (or a pointer to one), or a
+	// tuple.
+	mut fn isPatternSubject(t types.Type) bool {
+		var x = t
+		if val p, ok = x.underlying().(*types.Pointer); ok {
+			x = p.elem
+		}
+		if val Some(_) = enumOf(x) {
+			return true
+		}
+		if val _, ok = x.underlying().(*types.Tuple); ok {
+			return true
+		}
+		return false
+	}
+
+	// enumSwitch writes a switch statement with patterns.
+	mut fn enumSwitch(sw ast.SwitchStmt) {
+		val s = must(sw.subject())
+		val t = self.typeOf(s)
+		val tmp = self.newTemp(t, s.syntax())
+		val cases = self.patternCases(self.localAccess(tmp), sw.cases(), cl => {
+			for st in cl.body() {
+				self.stmtHoisted(st)
+			}
+		})
+		if val Some(init) = ast.switchInit(sw) {
+			// switch init; s { }: in a block of its own.
+			self.w.e.code(stmtBlock)
+			self.w.e.sync(pkgbits.syncBlockStmt)
+			self.openScope(sw.syntax().start())
+			self.w.e.sync(pkgbits.syncStmts)
+			self.stmtHoisted(init)
+			self.lowSwitch(sw.syntax(), () => self.defineStmt(tmp, () => self.convExpr(None, s, true)), cases)
+			self.w.e.code(stmtEnd)
+			self.w.e.sync(pkgbits.syncStmtsEnd)
+			self.closeScope(sw.syntax().end() - 1)
+			return
+		}
+		self.lowSwitch(sw.syntax(), () => self.defineStmt(tmp, () => self.convExpr(None, s, true)), cases)
+	}
+
+	// matchStmt writes match s { P => ... } whose value isn't used, or
+	// whose value goes to result.
+	mut fn matchLowered(m ast.MatchExpr, result ?*types.Var) {
+		val s = must(m.subject())
+		val t = self.typeOf(s)
+		val tmp = self.newTemp(t, s.syntax())
+		val subject = self.localAccess(tmp)
+		var cases List<Case>
+		for arm in m.arms() {
+			var pm = PatMatch()
+			self.pattern(must(arm.pattern()), subject, &pm)
+			val pc = pm.conds
+			var conds List<fn()> = [() => self.writeAnd(pc, arm.syntax())]
+			if val Some(g) = arm.guard() {
+				val gc = self.guardCond(g, pm.binds)
+				conds = [() => {
+					self.w.e.code(exprBinaryOp)
+					self.op(opAndAnd)
+					self.writeAnd(pc, arm.syntax())
+					self.posOf(g.syntax())
+					gc()
+				}]
+			}
+			val body = must(arm.body())
+			cases.push(Case(at: arm.syntax(), conds: conds, binds: pm.binds, body: () => self.armBody(body, result)))
+		}
+		self.lowSwitch(m.syntax(), () => self.defineStmt(tmp, () => self.convExpr(None, s, true)), cases)
+	}
+
+	// armBody writes an arm's body: its value to result, or its
+	// statement.
+	mut fn armBody(body ast.ArmBody, result ?*types.Var) {
+		match body {
+			Value(e) => match result {
+				Some(r) => {
+					if self.tv(e).mode == check.Mode.NoValue {
+						self.exprStatement(e)
+					} else {
+						self.hoistIn(e)
+						self.assignLocal(r, e.syntax(), () => self.convExpr(Some(r.typ), e, true))
+					}
+				},
+				None => self.exprStatement(e),
+			},
+			Statement(st) => self.stmtHoisted(st),
+		}
+	}
+
+	// switchLowered writes a switch expression: its value goes to result
+	// (None: a statement).
+	mut fn switchExprLowered(sw ast.SwitchExpr, result ?*types.Var) {
+		val subj = sw.subject()
+		var cases List<Case>
+		val caseBody = (cl ast.CaseClause) => {
+			match cl.value() {
+				Some(v) => self.armBody(ast.ArmBody.Value(v), result),
+				None => for st in cl.body() {
+					self.stmtHoisted(st)
+				},
+			}
+		}
+		match subj {
+			Some(s) => {
+				val t = self.typeOf(s)
+				val tmp = self.newTemp(t, s.syntax())
+				val access = self.localAccess(tmp)
+				if self.isPatternSubject(t) {
+					cases = self.patternCases(access, sw.cases(), caseBody)
+				} else {
+					for cl in sw.cases() {
+						var conds List<fn()>
+						for v in cl.values() {
+							conds.push(self.eqCond(access, v))
+						}
+						if val Some(g) = cl.guard() {
+							self.fail(g.syntax(), "a guard of a value switch")
+						}
+						cases.push(Case(at: cl.syntax(), conds: conds, binds: nil, body: () => caseBody(cl)))
+					}
+				}
+				self.lowSwitch(sw.syntax(), () => self.defineStmt(tmp, () => self.convExpr(None, s, true)), cases)
+			},
+			None => {
+				for cl in sw.cases() {
+					var conds List<fn()>
+					for v in cl.values() {
+						conds.push(() => self.convExpr(Some<types.Type>(types.Bool), v, true))
+					}
+					cases.push(Case(at: cl.syntax(), conds: conds, binds: nil, body: () => caseBody(cl)))
+				}
+				self.lowSwitch(sw.syntax(), () => {}, cases)
+			},
+		}
+	}
+
+	// ifVal writes if val P = v { ... } else { ... }.
+	mut fn ifVal(st ast.IfStmt, d ast.DeclareStmt) {
+		val value = d.values()[0]
+		val target = d.targets()[0]
+		val t = self.typeOf(value)
+		val tmp = self.newTemp(t, value.syntax())
+		var m = PatMatch()
+		self.exprPattern(target, self.localAccess(tmp), &m)
+		self.w.e.sync(pkgbits.syncIfStmt)
+		self.openScope(st.syntax().start())
+		self.posOf(st.syntax())
+		self.w.e.sync(pkgbits.syncStmts)
+		self.hoistIn(value)
+		self.defineStmt(tmp, () => self.convExpr(None, value, true))
+		self.w.e.code(stmtEnd)
+		self.w.e.sync(pkgbits.syncStmtsEnd)
+		self.writeAnd(m.conds, st.syntax())
+		self.w.e.int(0)
+		val then = must(st.then())
+		self.w.e.sync(pkgbits.syncBlockStmt)
+		self.openScope(then.syntax().start())
+		self.w.e.sync(pkgbits.syncStmts)
+		for b in m.binds {
+			val a = b.a
+			self.defineStmt(b.v, () => self.convAccess(a, b.v.typ))
+		}
+		for s in then.stmts() {
+			self.stmtHoisted(s)
+		}
+		self.w.e.code(stmtEnd)
+		self.w.e.sync(pkgbits.syncStmtsEnd)
+		self.closeScope(then.syntax().end() - 1)
+		self.elseOf(st)
+		self.closeAnotherScope()
+	}
+}
+
+// typePkg returns the package whose names a type's fields have.
+fn typePkg(t types.Type) ?*types.Package {
+	if val n, ok = types.unalias(t).(*types.Named); ok {
+		return (n.origin ?? n).obj.pkg
+	}
+	return None
+}
+
+var _ check.Mode
+
+extend B {
+	// stmtHoisted writes a statement after the statements computing the
+	// match and switch expressions in it.
+	mut fn stmtHoisted(s ast.Stmt) {
+		match s {
+			Expr(_) => {}, // exprStatement hoists
+			If(st) => if val Some(c) = st.condition() {
+				self.hoistIn(c)
+			},
+			For(_) | Block(_) | Labeled(_) | Decl(_) => {},
+			Switch(sw) => if val Some(subj) = sw.subject() {
+				self.hoistIn(subj)
+			},
+			_ => self.hoistNode(s.syntax()),
+		}
+		self.stmt1(s)
+	}
+
+	// exprStatement writes an expression statement: a match or switch
+	// expression as a statement of its own.
+	mut fn exprStatement(e ast.Expr) {
+		match e {
+			Match(m) => {
+				self.matchLowered(m, None)
+				return
+			},
+			Switch(sw) => {
+				self.switchExprLowered(sw, None)
+				return
+			},
+			_ => {},
+		}
+		self.hoistIn(e)
+		self.w.e.code(stmtExpr)
+		// A call's results are dropped, not packed.
+		val saved = self.packing
+		self.packing = Some(self.key(e.syntax()))
+		self.expr(e)
+		self.packing = saved
+	}
+
+	mut fn isLowered(e ast.Expr) bool {
+		if val Some(_) = self.lowered.get(self.key(e.syntax())) {
+			return true
+		}
+		return false
+	}
+
+	mut fn hoistIn(e ast.Expr) {
+		self.hoistNode(e.syntax())
+	}
+
+	// hoistNode writes the match and switch expressions within n (not
+	// within its functions or blocks) as statements, each to a variable.
+	mut fn hoistNode(n cst.Node) {
+		match n.kind() {
+			MatchExpr | SwitchExpr => {
+				val k = self.key(n)
+				if val Some(_) = self.lowered.get(k) {
+					return
+				}
+				val e = must(ast.expr(n))
+				val tv = self.tv(e)
+				if tv.mode == check.Mode.NoValue {
+					return
+				}
+				val r = self.newTemp(tv.typ, n)
+				self.declareStmt(r)
+				if val Match(m) = e {
+					self.matchLowered(m, Some(r))
+				} else if val Switch(sw) = e {
+					self.switchExprLowered(sw, Some(r))
+				}
+				self.lowered[k] = r
+				return
+			},
+			_ => {},
+		}
+		val kind = n.kind()
+		if kind == cst.NodeKind.ArrowFn || kind == cst.NodeKind.FnLit || kind == cst.NodeKind.Block {
+			return
+		}
+		for c in n.children() {
+			self.hoistNode(c)
+		}
+	}
+}
