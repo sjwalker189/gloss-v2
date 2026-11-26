@@ -523,6 +523,42 @@ struct B {
 			},
 			Echo(k) => self.echoStmt(k),
 			Yield(k) => self.yieldStmt(k),
+			Select(sel) => {
+				// Go's select (the base layer's and std's).
+				self.w.e.code(stmtSelect)
+				self.w.e.sync(pkgbits.syncSelectStmt)
+				self.posOf(sel.syntax())
+				val cases = sel.cases()
+				self.w.e.len(len(cases))
+				for i, cl in cases {
+					if i > 0 {
+						self.closeScope(cl.syntax().start())
+					}
+					self.openScope(cl.syntax().start())
+					self.posOf(cl.syntax())
+					self.optStmt(cl.comm())
+					self.stmts(cl.body())
+				}
+				if len(cases) > 0 {
+					self.closeScope(sel.syntax().end() - 1)
+				}
+			},
+			Send(ss) => {
+				// ch <- v
+				val ch = must(ss.channel())
+				val ct = self.typeOf(ch)
+				val elem = match ct.underlying() {
+					_ => ct.underlying(),
+				}
+				self.w.e.code(stmtSend)
+				self.posOf(ss.syntax())
+				self.expr(ch)
+				if val c, ok = elem.(*types.Chan); ok {
+					self.convExpr(Some(c.elem), must(ss.value()), true)
+				} else {
+					self.expr(must(ss.value()))
+				}
+			},
 			Labeled(l) => {
 				self.w.e.code(stmtLabel)
 				self.posOf(l.syntax())
@@ -537,14 +573,26 @@ struct B {
 	mut fn switchStmt1(sw ast.SwitchStmt) {
 				if val Some(subj) = sw.subject() {
 					if val Some(x) = self.narrowSubject(subj) {
-						if val Some(init) = ast.switchInit(sw) {
-							self.fail(init.syntax(), "a type switch with an init statement")
-						}
-						self.typeSwitchLowered(sw.syntax(), x, sw.cases(), cl => {
+						val lower = () => self.typeSwitchLowered(sw.syntax(), x, sw.cases(), cl => {
 							for st in cl.body() {
 								self.stmtHoisted(st)
 							}
 						})
+						// switch val x = e; typeof(x): in a block after its
+						// init statement.
+						if val Some(init) = ast.switchInit(sw) {
+							self.w.e.code(stmtBlock)
+							self.w.e.sync(pkgbits.syncBlockStmt)
+							self.openScope(sw.syntax().start())
+							self.w.e.sync(pkgbits.syncStmts)
+							self.stmtHoisted(init)
+							lower()
+							self.w.e.code(stmtEnd)
+							self.w.e.sync(pkgbits.syncStmtsEnd)
+							self.closeScope(sw.syntax().end() - 1)
+							return
+						}
+						lower()
 						return
 					}
 					if self.isPatternSubject(self.typeOf(subj)) || sliceElemOf(self.typeOf(subj)).isSome() && sw.cases().any(c => c.values().any(v => isListExpr(v))) {
@@ -1181,6 +1229,29 @@ struct B {
 			Call(c) => self.call(c),
 			Binary(b) => self.binary(b),
 			Element(el) => self.elementExpr(el, self.typeOf(e)),
+			Instantiate(inst) => {
+				// f<T> as a value: the function's instance.
+				var gobj = Option<types.Object>.None
+				if val Some(Name(bn)) = inst.base() {
+					gobj = self.use(must(bn.name()))
+				} else if val Some(Field(bf)) = inst.base() {
+					if bf.base().isSome() {
+						gobj = self.fieldObj(bf)
+					}
+				}
+				if val Some(o) = gobj {
+					if val g, ok = o.(*types.Func); ok && len(g.sig.tparams) > 0 {
+						val targs = self.u.info.instances.get(self.key(inst.syntax())).unwrap(nil)
+						if len(targs) == len(g.sig.tparams) {
+							self.w.e.code(exprFuncInst)
+							self.posOf(e.syntax())
+							self.funcInst(g, targs)
+							return
+						}
+					}
+				}
+				self.fail(e.syntax(), "an instance")
+			},
 			Cast(c) => {
 				if must(c.keyword()).text() != "transmute" {
 					self.fail(e.syntax(), "a cast")
@@ -1426,10 +1497,22 @@ fn isGlobalObj(o types.Object) bool {
 }
 
 fn sliceElemOf(t types.Type) ?types.Type {
-	if val s, ok = t.underlying().(*types.Slice); ok {
+	if val s, ok = coreOf(t).(*types.Slice); ok {
 		return Some(s.elem)
 	}
 	return None
+}
+
+// coreOf returns t's underlying type, or a type parameter's core type
+// (S ~[]E: []E).
+fn coreOf(t types.Type) types.Type {
+	if val tp, ok = types.unalias(t).(*types.TypeParam); ok {
+		val ms = types.typeSetMembers(tp.constraint)
+		if len(ms) == 1 {
+			return ms[0].underlying()
+		}
+	}
+	return t.underlying()
 }
 
 // defaultType returns the default type of an untyped type.
@@ -1535,7 +1618,23 @@ extend W {
 						continue
 					}
 					var vars List<*types.Var>
-					for tok in vd.names() {
+					for j, tok in vd.names() {
+						if tok.text() == "_" {
+							// var _ I = v: a blank of v's type (or I).
+							var t = types.Invalid
+							if val Some(tr) = vd.typ() {
+								if val Some(tm) = u.info.types.get(check.NodeKey(file: i, start: tr.syntax().start(), end: tr.syntax().end(), kind: tr.syntax().kind())) {
+									t = tm.typ
+								}
+							}
+							if t == types.Invalid && j < len(vd.values()) {
+								if val Some(tm) = u.info.types.get(check.NodeKey(file: i, start: vd.values()[j].syntax().start(), end: vd.values()[j].syntax().end(), kind: vd.values()[j].syntax().kind())) {
+									t = defaultType(tm.typ)
+								}
+							}
+							vars.push(&types.Var(name: "_", typ: t, pkg: Some(self.x.cur), pos: u.info.files[i].pos(tok.start())))
+							continue
+						}
 						if val Some(o) = self.x.cur.scope.lookup(tok.text()) {
 							if val v, ok = o.(*types.Var); ok {
 								vars.push(v)
