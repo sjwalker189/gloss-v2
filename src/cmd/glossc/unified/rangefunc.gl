@@ -1,0 +1,412 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package unified
+
+// Ranges over functions (iter.Seq and its kin). Go's front end rewrites
+// these before writing the unit; this writer writes the rewrite itself:
+//
+//	for x in seq { body }
+//
+// becomes
+//
+//	{
+//		var .r0 R0; ...; var .ret bool // when body returns
+//		seq(func(x T) bool { body'; return true })
+//		if .ret { return .r0, ... }
+//	}
+//
+// where body' is body with continue (of this loop) as return true, break
+// as return false, and return v as .r0 = v; .ret = true; return false.
+// Labeled jumps and defer in the body are not written yet.
+
+import (
+	"../ast"
+	"../cst"
+	"../types"
+	"go/constant"
+	"internal/pkgbits"
+)
+
+// A RangeFunc is a range-over-func loop whose body is being written as a
+// closure.
+struct RangeFunc {
+	// loops counts the loops and switches around the statement being
+	// written, inside the body: a break or continue in one is its own.
+	loops   int
+	results List<*types.Var> // the function's results, set by return
+	ret     ?*types.Var      // set by return
+	outer   List<*types.Var> // the results of the function returned from
+}
+
+extend B {
+	// isRangeFunc reports whether st ranges over a function.
+	mut fn isRangeFunc(st ast.ForStmt) bool {
+		if !st.isRange() {
+			return false
+		}
+		if val Some(ast.Stmt.Declare(d)) = ast.forInit(st) {
+			val over = rangeValue(d)
+			if val _, ok = self.typeOf(over).underlying().(*types.Signature); ok {
+				return true
+			}
+		}
+		return false
+	}
+
+	// rangeFunc writes a range over a function as a statement.
+	mut fn rangeFunc(st ast.ForStmt) {
+		var dd = Option<ast.DeclareStmt>.None
+		if val Some(ast.Stmt.Declare(x)) = ast.forInit(st) {
+			dd = Some(x)
+		}
+		val d = must(dd)
+		val over = rangeValue(d)
+		val seqSig = self.typeOf(over).underlying().(*types.Signature)
+		val at = st.syntax()
+		if len(seqSig.params) != 1 {
+			self.fail(at, "a range over a function of another signature")
+		}
+		val yieldSig, ok = seqSig.params[0].typ.underlying().(*types.Signature)
+		if !ok {
+			self.fail(at, "a range over a function of another signature")
+		}
+		var params List<*types.Var>
+		val targets = d.targets()
+		for i, p in yieldSig.params {
+			var v = Option<*types.Var>.None
+			if i < len(targets) {
+				match targets[i] {
+					Name(n) => if val Some(o) = self.def(must(n.name())) {
+						val x = o.(*types.Var)
+						if !types.identical(x.typ, p.typ) {
+							self.fail(targets[i].syntax(), "a range variable of another type")
+						}
+						v = Some(x)
+					},
+					_ => self.fail(targets[i].syntax(), "a pattern in a range over a function"),
+				}
+			}
+			params.push(v ?? self.newTemp(p.typ, at))
+		}
+		val body = must(st.body())
+		val outer = self.returnResults()
+
+		self.w.e.code(stmtBlock)
+		self.w.e.sync(pkgbits.syncBlockStmt)
+		self.openScope(at.start())
+		self.w.e.sync(pkgbits.syncStmts)
+
+		var rf = RangeFunc(loops: 0, results: [], ret: None, outer: outer)
+		if returnsIn(body.syntax()) {
+			for r in outer {
+				val v = self.newTemp(r.typ, at)
+				self.declareStmt(v)
+				rf.results.push(v)
+			}
+			val ret = self.newTemp(types.Bool, at)
+			self.declareStmt(ret)
+			rf.ret = Some(ret)
+		}
+
+		// seq(func(...) bool { body; return true })
+		self.w.e.code(stmtExpr)
+		self.w.e.code(exprCall)
+		self.w.e.bool(false)
+		self.w.e.bool(false)
+		self.expr(over)
+		self.posOf(at)
+		self.w.e.sync(pkgbits.syncMultiExpr)
+		self.w.e.bool(false)
+		self.w.e.len(1)
+		self.rangeBody(at, body, params, &rf)
+		self.w.e.bool(false)
+
+		// if .ret { return .r0, ... }
+		if val Some(ret) = rf.ret {
+			self.w.e.code(stmtIf)
+			self.w.e.sync(pkgbits.syncIfStmt)
+			self.openScope(at.start())
+			self.posOf(at)
+			self.stmts(nil)
+			self.w.e.code(exprLocal)
+			self.useLocal(ret)
+			self.w.e.int(0)
+			self.w.e.sync(pkgbits.syncBlockStmt)
+			self.openScope(at.start())
+			self.w.e.sync(pkgbits.syncStmts)
+			val results = rf.results
+			self.writeReturn(at, len(results), i => {
+				self.w.e.code(exprLocal)
+				self.useLocal(results[i])
+			})
+			self.w.e.code(stmtEnd)
+			self.w.e.sync(pkgbits.syncStmtsEnd)
+			self.closeScope(at.end() - 1)
+			self.stmts(nil)
+			self.closeAnotherScope()
+		}
+
+		self.w.e.code(stmtEnd)
+		self.w.e.sync(pkgbits.syncStmtsEnd)
+		self.closeScope(at.end() - 1)
+	}
+
+	// returnResults returns the results of the function a return
+	// statement here returns from.
+	mut fn returnResults() List<*types.Var> {
+		if val Some(rf) = self.rf {
+			return rf.outer
+		}
+		return self.sig.results
+	}
+
+	// rangeBody writes the closure a range over a function calls.
+	mut fn rangeBody(at cst.Node, body ast.Block, params List<*types.Var>, rf *RangeFunc) {
+		val sig = &types.Signature(tparams: [], params: params, results: [&types.Var(name: "", typ: types.Bool, pkg: Some(self.w.x.cur), pos: self.u.info.files[self.file].pos(at.start()))], variadic: false, recv: None)
+		val w = self.w.x.w(pkgbits.sectionBody, pkgbits.syncFuncBody, self.w.dict)
+		w.fallback = self.u.info.files[self.file].pos(at.start())
+		val b = &B(w: w, u: self.u, file: self.file, sig: sig, locals: {}, closureVars: nil, temps: self.temps, subst: self.subst, lowered: {}, packing: None, pipe: None, ctxCopy: None, rf: Some(rf), gen: self.gen)
+		b.declareParams(sig)
+		w.e.bool(true)
+		w.e.sync(pkgbits.syncStmts)
+		w.e.code(stmtBlock)
+		b.block(body)
+		b.boolReturn(at, true)
+		w.e.code(stmtEnd)
+		w.e.sync(pkgbits.syncStmtsEnd)
+		b.pos(body.syntax().end() - 1)
+		val idx = w.e.flush()
+		self.temps = b.temps
+
+		self.w.e.code(exprFuncLit)
+		self.w.e.sync(pkgbits.syncFuncLit)
+		self.posOf(at)
+		self.w.signature(sig)
+		self.w.e.bool(false) // written as a plain closure
+		self.w.e.len(len(b.closureVars))
+		for v in b.closureVars {
+			self.pos(at.start())
+			self.useLocal(v)
+		}
+		self.w.e.reloc(pkgbits.sectionBody, idx)
+	}
+
+	// boolReturn writes return true (or false).
+	mut fn boolReturn(at cst.Node, v bool) {
+		self.w.e.code(stmtReturn)
+		self.posOf(at)
+		self.w.e.sync(pkgbits.syncMultiExpr)
+		self.w.e.bool(false)
+		self.w.e.len(1)
+		self.w.e.code(exprConst)
+		self.posOf(at)
+		self.w.typ(types.Bool)
+		self.w.e.value(constant.makeBool(v))
+	}
+
+	// writeReturn writes return with n values, each written by value(i)
+	// (already of its result's type): in the body of a range over a
+	// function, the values saved and false returned.
+	mut fn writeReturn(at cst.Node, n int, value fn(int)) {
+		match self.rf {
+			Some(rf) => {
+				if val None = rf.ret {
+					self.fail(at, "a return in a range body")
+				}
+				self.w.e.code(stmtBlock)
+				self.w.e.sync(pkgbits.syncBlockStmt)
+				self.openScope(at.start())
+				self.w.e.sync(pkgbits.syncStmts)
+				for i, r in rf.results {
+					self.assignLocal(r, at, () => value(i))
+				}
+				self.assignLocal(must(rf.ret), at, () => {
+					self.w.e.code(exprConst)
+					self.posOf(at)
+					self.w.typ(types.Bool)
+					self.w.e.value(constant.makeBool(true))
+				})
+				self.boolReturn(at, false)
+				self.w.e.code(stmtEnd)
+				self.w.e.sync(pkgbits.syncStmtsEnd)
+				self.closeScope(at.end() - 1)
+			},
+			None => {
+				self.w.e.code(stmtReturn)
+				self.posOf(at)
+				self.w.e.sync(pkgbits.syncMultiExpr)
+				self.w.e.bool(false)
+				self.w.e.len(n)
+				for var i = 0; i < n; i++ {
+					value(i)
+				}
+			},
+		}
+	}
+
+	// rangeJump writes break or continue in a range body (when it is
+	// the loop's own), reporting whether it did.
+	mut fn rangeJump(j ast.JumpStmt, op int) bool {
+		match self.rf {
+			Some(rf) => {
+				if val Some(_) = j.label() {
+					self.fail(j.syntax(), "a labeled jump in a range body")
+				}
+				if rf.loops > 0 {
+					return false
+				}
+				self.boolReturn(j.syntax(), op == opContinue)
+				return true
+			},
+			None => return false,
+		}
+	}
+}
+
+// returnsIn reports whether n (not the functions in it) has a return
+// statement.
+fn returnsIn(n cst.Node) bool {
+	if n.kind() == cst.NodeKind.ReturnStmt || n.kind() == cst.NodeKind.YieldStmt {
+		return true
+	}
+	for c in n.children() {
+		if c.kind() == cst.NodeKind.FnLit || c.kind() == cst.NodeKind.ArrowFn || c.kind() == cst.NodeKind.FnDecl {
+			continue
+		}
+		if returnsIn(c) {
+			return true
+		}
+	}
+	return false
+}
+
+// rangeValue returns what for ... in ranges over.
+fn rangeValue(d ast.DeclareStmt) ast.Expr {
+	val v = d.values()[0]
+	if val ast.Expr.Range(r) = v {
+		return must(r.value())
+	}
+	return v
+}
+
+// yieldsIn reports whether n (not the functions in it) has a yield
+// statement.
+fn yieldsIn(n cst.Node) bool {
+	if n.kind() == cst.NodeKind.YieldStmt {
+		return true
+	}
+	for c in n.children() {
+		if c.kind() == cst.NodeKind.FnLit || c.kind() == cst.NodeKind.ArrowFn || c.kind() == cst.NodeKind.FnDecl {
+			continue
+		}
+		if yieldsIn(c) {
+			return true
+		}
+	}
+	return false
+}
+
+// Generators: a function whose body yields returns the iterator its body
+// stands for,
+//
+//	return func(yield func(T) bool) { body' }
+//
+// where body' is body with yield v as if !yield(v) { return }.
+extend B {
+	mut fn generator(body ast.Block) {
+		val at = body.syntax()
+		if len(self.sig.results) != 1 {
+			self.fail(at, "a generator of another signature")
+		}
+		val seqT = self.sig.results[0].typ
+		val seqSig, ok = seqT.underlying().(*types.Signature)
+		if !ok || len(seqSig.params) != 1 {
+			self.fail(at, "a generator of another signature")
+		}
+		val pos = self.u.info.files[self.file].pos(at.start())
+		val yv = &types.Var(name: "yield", typ: seqSig.params[0].typ, pkg: Some(self.w.x.cur), pos: pos)
+		val sig = &types.Signature(tparams: [], params: [yv], results: [], variadic: false, recv: None)
+		val w = self.w.x.w(pkgbits.sectionBody, pkgbits.syncFuncBody, self.w.dict)
+		w.fallback = pos
+		val b = &B(w: w, u: self.u, file: self.file, sig: sig, locals: {}, closureVars: nil, temps: self.temps, subst: self.subst, lowered: {}, packing: None, pipe: None, ctxCopy: None, rf: None, gen: Some(yv))
+		b.declareParams(sig)
+		w.e.bool(true)
+		b.bodyStmts(body)
+		b.pos(at.end() - 1)
+		val idx = w.e.flush()
+		self.temps = b.temps
+
+		self.w.e.sync(pkgbits.syncStmts)
+		self.w.e.code(stmtReturn)
+		self.posOf(at)
+		self.w.e.sync(pkgbits.syncMultiExpr)
+		self.w.e.bool(false)
+		self.w.e.len(1)
+		// The literal's type is the iterator's signature; converted to
+		// the result's type implicitly.
+		val needConv = !types.identical(seqT, seqSig)
+		if needConv {
+			self.convHeader(at, seqSig, seqT)
+		}
+		self.w.e.code(exprFuncLit)
+		self.w.e.sync(pkgbits.syncFuncLit)
+		self.posOf(at)
+		self.w.signature(sig)
+		self.w.e.bool(false)
+		self.w.e.len(len(b.closureVars))
+		for v in b.closureVars {
+			self.pos(at.start())
+			self.useLocal(v)
+		}
+		self.w.e.reloc(pkgbits.sectionBody, idx)
+		self.w.e.code(stmtEnd)
+		self.w.e.sync(pkgbits.syncStmtsEnd)
+	}
+
+	// yieldStmt writes yield v as if !yield(v) { return }.
+	mut fn yieldStmt(k ast.KeywordStmt) {
+		val at = k.syntax()
+		if self.gen.isNone() {
+			self.fail(at, "a yield outside a generator")
+		}
+		val yv = must(self.gen)
+		val ysig = yv.typ.underlying().(*types.Signature)
+		val vs = k.values()
+		if len(vs) != len(ysig.params) {
+			self.fail(at, "a yield of another arity")
+		}
+		self.w.e.code(stmtIf)
+		self.w.e.sync(pkgbits.syncIfStmt)
+		self.openScope(at.start())
+		self.posOf(at)
+		self.stmts(nil)
+		self.w.e.code(exprUnaryOp)
+		self.op(opNot)
+		self.posOf(at)
+		self.w.e.code(exprCall)
+		self.w.e.bool(false)
+		self.w.e.bool(false)
+		self.w.e.code(exprLocal)
+		self.useLocal(yv)
+		self.posOf(at)
+		self.w.e.sync(pkgbits.syncMultiExpr)
+		self.w.e.bool(false)
+		self.w.e.len(len(vs))
+		for i, v in vs {
+			self.convExpr(Some(ysig.params[i].typ), v, true)
+		}
+		self.w.e.bool(false)
+		self.w.e.int(0)
+		self.w.e.sync(pkgbits.syncBlockStmt)
+		self.openScope(at.start())
+		self.w.e.sync(pkgbits.syncStmts)
+		self.writeReturn(at, 0, i => {})
+		self.w.e.code(stmtEnd)
+		self.w.e.sync(pkgbits.syncStmtsEnd)
+		self.closeScope(at.end() - 1)
+		self.stmts(nil)
+		self.closeAnotherScope()
+	}
+}
