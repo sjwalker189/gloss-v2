@@ -25,10 +25,22 @@ pub enum Selection {
 // lookup returns what x.name selects for x of type t: a field of a struct
 // (through one pointer), or a method of t, *t, or an interface.
 pub fn lookup(t Type, name string) Selection {
-	return lookupDepth(t, name, 0)
+	// Names as written first, anywhere (promoted ones included); then by
+	// their other spellings (Go's capitals, pub_ read back as pub).
+	val sel = lookupDepth(t, name, 0, true)
+	if val NoSel = sel {
+		return lookupDepth(t, name, 0, false)
+	}
+	return sel
 }
 
-fn lookupDepth(t Type, name string, depth int) Selection {
+// sameFold reports whether a and b differ only in their first letter's
+// case.
+fn sameFold(a, b string) bool {
+	return len(a) == len(b) && len(a) > 0 && strings.equalFold(a[:1], b[:1]) && a[1:] == b[1:]
+}
+
+fn lookupDepth(t Type, name string, depth int, exact bool) Selection {
 	if depth > 8 {
 		return Selection.NoSel
 	}
@@ -44,60 +56,50 @@ fn lookupDepth(t Type, name string, depth int) Selection {
 	// takes the address of an addressable value for a mut fn).
 	if val n, ok = base.(*Named); ok {
 		val ms = n.allMethods()
-		// A private field and a pub method of one name (Tree's errors and
-		// errors()): v1 names the method Errors, so the name is the
-		// field's.
-		if val st, isStruct = n.underlying().(*Struct); isStruct {
-			for f in st.fields {
-				if f.name == name && !f.pub_ && ms.any(m => m.name == name && m.pub_) {
-					return Selection.FieldSel(f, viaPointer)
+		if exact {
+			// A private field and a pub method of one name (Tree's errors
+			// and errors()): v1 names the method Errors, so the name is
+			// the field's.
+			if val st, isStruct = n.underlying().(*Struct); isStruct {
+				for f in st.fields {
+					if f.name == name && !f.pub_ && ms.any(m => m.name == name && m.pub_) {
+						return Selection.FieldSel(f, viaPointer)
+					}
 				}
 			}
-		}
-		// A pub method first: Go's reflect.Value has Pointer and pointer,
-		// both pointer to Gloss.
-		for m in ms {
-			if m.name == name && m.pub_ {
+			// A pub method first: Go's reflect.Value has Pointer and
+			// pointer, both pointer to Gloss.
+			if val Some(m) = ms.find(m => m.name == name && m.pub_) ?? ms.find(m => m.name == name) {
 				return Selection.MethodSel(m, viaPointer)
 			}
-		}
-		for m in ms {
-			if m.name == name {
+		} else {
+			// A method written with its Go name (xs.Map(f) for xs.map(f)),
+			// or declared with one (fn Get, called get).
+			if val Some(m) = ms.find(m => m.pub_ && sameFold(m.name, name)) ?? ms.find(m => sameFold(m.name, name)) {
 				return Selection.MethodSel(m, viaPointer)
-			}
-		}
-		// A method written with its Go name (xs.Map(f) for xs.map(f)), or
-		// declared with one (fn Get, called get).
-		if len(name) > 0 {
-			for m in ms {
-				if m.pub_ && len(m.name) == len(name) && strings.equalFold(m.name[:1], name[:1]) && m.name[1:] == name[1:] {
-					return Selection.MethodSel(m, viaPointer)
-				}
-			}
-			for m in ms {
-				if len(m.name) == len(name) && strings.equalFold(m.name[:1], name[:1]) && m.name[1:] == name[1:] {
-					return Selection.MethodSel(m, viaPointer)
-				}
 			}
 		}
 	}
 	if val tp, ok = base.(*TypeParam); ok {
-		return lookupDepth(tp.constraint, name, depth + 1)
+		return lookupDepth(tp.constraint, name, depth + 1, exact)
 	}
 	switch val u = base.underlying(); typeof(u) {
 	case *Struct:
-		if val Some(f) = u.field(name) {
-			return Selection.FieldSel(f, viaPointer)
-		}
-		// A pub field of a Gloss package written with its Go name, or a
-		// Go field written in lowerCamelCase.
-		if val Some(f) = u.fields.find(f => len(f.name) > 0 && len(name) > 0 && strings.equalFold(f.name[:1], name[:1]) && f.name[1:] == name[1:]) {
-			return Selection.FieldSel(f, viaPointer)
+		if exact {
+			if val Some(f) = u.fields.find(f => f.name == name) {
+				return Selection.FieldSel(f, viaPointer)
+			}
+		} else {
+			// A pub field of a Gloss package written with its Go name, a
+			// Go field written in lowerCamelCase, pub_ read back as pub.
+			if val Some(f) = u.field(name) {
+				return Selection.FieldSel(f, viaPointer)
+			}
 		}
 		// The fields and methods of embedded fields (Go structs).
 		for f in u.fields {
 			if f.embedded {
-				val sel = lookupDepth(f.typ, name, depth + 1)
+				val sel = lookupDepth(f.typ, name, depth + 1, exact)
 				if val NoSel = sel {
 					continue
 				}
@@ -106,19 +108,22 @@ fn lookupDepth(t Type, name string, depth int) Selection {
 		}
 	case *Interface:
 		val ms = methodSet(u)
-		if val Some(m) = ms.find(m => m.name == name) {
-			return Selection.MethodSel(m, viaPointer)
-		}
-		if val Some(m) = ms.find(m => len(m.name) == len(name) && len(name) > 0 && strings.equalFold(m.name[:1], name[:1]) && m.name[1:] == name[1:]) {
+		if exact {
+			if val Some(m) = ms.find(m => m.name == name) {
+				return Selection.MethodSel(m, viaPointer)
+			}
+		} else if val Some(m) = ms.find(m => sameFold(m.name, name) || normName(m.name) == normName(name)) {
 			return Selection.MethodSel(m, viaPointer)
 		}
 	}
 	// Last: a method by its normalized name (pub_ read back as pub).
-	if val n, ok = base.(*Named); ok {
-		val nn = normName(name)
-		for m in n.allMethods() {
-			if normName(m.name) == nn {
-				return Selection.MethodSel(m, viaPointer)
+	if !exact {
+		if val n, ok = base.(*Named); ok {
+			val nn = normName(name)
+			for m in n.allMethods() {
+				if normName(m.name) == nn {
+					return Selection.MethodSel(m, viaPointer)
+				}
 			}
 		}
 	}
