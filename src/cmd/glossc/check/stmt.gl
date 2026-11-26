@@ -172,6 +172,11 @@ extend Checker {
 			}
 		}
 		val saved = self.fctx
+		val savedLocals = self.locals
+		val topLevel = isNone(saved)
+		if topLevel {
+			self.locals = nil
+		}
 		self.fctx = Some(&FuncCtx(results: sig.results, infer: false, inferred: None))
 		self.scope = sc
 		if val Some(b) = body {
@@ -180,6 +185,15 @@ extend Checker {
 			if len(sig.results) > 0 && !terminates(b.stmts()) && !strings.contains(b.syntax().text(), "yield") {
 				self.errorAt(self.file.unwrap(self.files[0]), b.syntax().end() - 1, "missing return")
 			}
+		}
+		if topLevel {
+			for l in self.locals {
+				val v, tok = l
+				if !self.used[v] {
+					self.errorTok(tok, `declared and not used: ${v.name}`)
+				}
+			}
+			self.locals = savedLocals
 		}
 		self.fctx = saved
 		self.scope = outer
@@ -299,6 +313,7 @@ extend Checker {
 				val lv = &types.Var(name: n.text(), typ: vt, pkg: Some(self.pkg), pos: self.posOf(n), isVal: isConst)
 				self.scope.insert(lv)
 				self.recordDef(n, lv)
+				self.locals.push((lv, n))
 			}
 			return
 		}
@@ -318,6 +333,7 @@ extend Checker {
 			val lv = &types.Var(name: n.text(), typ: t, pkg: Some(self.pkg), pos: self.posOf(n), isVal: isConst)
 			self.scope.insert(lv)
 			self.recordDef(n, lv)
+			self.locals.push((lv, n))
 		}
 	}
 
@@ -388,6 +404,14 @@ extend Checker {
 		for i, t in targets {
 			if val ast.Expr.Name(n) = t {
 				if val Some(tok) = n.name() {
+					// if val Circle = s: a test for a unit variant.
+					if i < len(declared) {
+						if val e, ok = derefEnum(declared[i]).underlying().(*types.Enum); ok {
+							if val Some(_) = e.variant(tok.text()) {
+								continue
+							}
+						}
+					}
 					var typ = types.Invalid
 					if i < len(declared) {
 						typ = declared[i]
@@ -405,6 +429,7 @@ extend Checker {
 						val dv = &types.Var(name: tok.text(), typ: typ, pkg: Some(self.pkg), pos: self.posOf(tok), isVal: isVal)
 						self.scope.elems[tok.text()] = dv
 						self.recordDef(tok, dv)
+						self.locals.push((dv, tok))
 					}
 				}
 			} else {
@@ -430,7 +455,14 @@ extend Checker {
 					}
 				}
 			}
+			// x = v doesn't use x (x.f = v and x[i] = v do).
+			var isName = false
+			if val ast.Expr.Name(_) = t {
+				isName = true
+			}
+			self.assigning = isName
 			val x = self.expr(t, None)
+			self.assigning = false
 			if x.isValid() {
 				if x.mode != Mode.Variable {
 					self.error(t.syntax(), `cannot assign to ${t.syntax().text()}`)
@@ -461,7 +493,7 @@ extend Checker {
 			val x = self.valueExpr(v, hint)
 			if val Some(h) = hint {
 				if op == "=" {
-					self.assign(x, h, v.syntax(), "assignment")
+					self.assign(x, h, v.syntax(), switch { case len(targets) > 1: "multiple assignment"; default: "assignment" })
 				}
 			}
 		}
@@ -470,8 +502,31 @@ extend Checker {
 		}
 	}
 
-	fn readonlyReason(t ast.Expr) string {
-		return "it is a val, a parameter, or part of one (declare it with var to change it)"
+	// readonlyReason says why the variable at the root of e can't
+	// change: a val, a parameter, the receiver of a method that isn't a
+	// mut fn.
+	mut fn readonlyReason(e ast.Expr) string {
+		val root = rootName(e)
+		if root == "" {
+			return "it can't change"
+		}
+		if val Some((_, o)) = self.scope.lookupParent(root) {
+			if val v, ok = o.(*types.Var); ok {
+				if self.params[v] {
+					if root == "self" {
+						return "receiver self is immutable: make the method a mut fn to change it"
+					}
+					return `parameter ${root} is immutable`
+				}
+				if v.isVal {
+					return "it is declared with val"
+				}
+			}
+			if val _, ok = o.(*types.Const); ok {
+				return "it is declared with val"
+			}
+		}
+		return "it can't change"
 	}
 
 	mut fn ifStmt(i ast.IfStmt) {
@@ -839,6 +894,29 @@ extend Checker {
 		return out
 	}
 
+	// cannotUse returns the error for assigning x (at) to a variable of
+	// type t, as v1 words it: cannot use x (untyped string constant) as
+	// int value in return statement.
+	mut fn cannotUse(x Operand, t types.Type, at cst.Node, why string, context string) string {
+		if isNilType(x.typ) && types.isPointer(t) {
+			return `nil is not a pointer: a pointer that may be absent is Option<${t.string()}>`
+		}
+		val text = strings.trimSpace(at.text())
+		var desc = "value of type " + x.typ.string()
+		if types.isUntyped(x.typ) {
+			desc = x.typ.string() + " constant"
+		} else if x.mode == Mode.Constant {
+			desc = "constant of type " + x.typ.string()
+		} else if x.mode == Mode.Variable {
+			desc = "variable of type " + x.typ.string()
+		}
+		var msg = `cannot use ${text} (${desc}) as ${t.string()} value in ${context}`
+		if !strings.hasPrefix(why, "cannot use") {
+			msg += ": " + why
+		}
+		return msg
+	}
+
 	// isOpen reports whether t is a type parameter not in scope: one
 	// being inferred for a call, whose type isn't known yet.
 	mut fn isOpen(t types.Type) bool {
@@ -906,7 +984,7 @@ extend Checker {
 			}
 		}
 		if val Err(msg) = types.assignable(x.typ, t) {
-			self.error(at, `${msg} in ${context}`)
+			self.error(at, self.cannotUse(x, t, at, msg, context))
 			return
 		}
 		self.recordAssignConversion(at, x, t)
@@ -1021,6 +1099,21 @@ extend Checker {
 		var subject = types.Invalid
 		if val Some(s) = m.subject() {
 			subject = self.valueExpr(s, None).typ
+			// match typeof(x): the arms are x's type's members.
+			if isTypeofCall(s) {
+				if val ast.Expr.Call(c) = s {
+					if len(c.args()) == 1 {
+						if val Some(a) = c.args()[0].value() {
+							if val Some(t) = self.typeOf_(a) {
+								subject = t
+							}
+						}
+					}
+				}
+			}
+		}
+		if val Some(missing) = self.missingCase(subject, m.arms()) {
+			self.error(m.syntax(), `match on ${subject.string()} is not exhaustive: missing case ${missing}`)
 		}
 		var result = hint
 		var any = false
@@ -1187,6 +1280,166 @@ extend Checker {
 		}
 	}
 
+	// missingCase returns a case the arms of a match on a value of type t
+	// don't cover: a variant of an enum, a member of a union. Arms with
+	// guards cover nothing.
+	mut fn missingCase(t types.Type, arms List<ast.MatchArm>) ?string {
+		var pats List<ast.Pattern>
+		for arm in arms {
+			if val Some(_) = arm.guard() {
+				continue
+			}
+			if val Some(p) = arm.pattern() {
+				pats.push(p)
+			}
+		}
+		return self.missingOf(t, pats)
+	}
+
+	// missingOf returns a value of type t none of the patterns matches,
+	// written as a pattern (Neg(Neg(_))), if there is one. It looks into
+	// one-field payloads, and takes a variant with several fields as
+	// covered by any arm for it whose parts it can't tell apart.
+	mut fn missingOf(t types.Type, pats List<ast.Pattern>) ?string {
+		if t == types.Invalid {
+			return None
+		}
+		// Patterns that match anything.
+		for p in pats {
+			if self.matchesAll(p, t) {
+				return None
+			}
+		}
+		val target = derefEnum(t)
+		switch val u = target.underlying(); typeof(u) {
+		case *types.Enum:
+			for v in u.variants {
+				var subs List<ast.Pattern>
+				var any = false
+				for p in flattenOr(pats) {
+					if val ast.Pattern.Variant(vp) = p {
+						val path = vp.path()
+						if len(path) > 0 && path[len(path) - 1].text() == v.name {
+							any = true
+							val args = vp.args()
+							if len(args) == 1 {
+								subs.push(args[0])
+							} else if len(args) == 0 && len(vp.fields()) == 0 || args.all(a => irrefutable(a)) && vp.fields().all(f => isNone(f.pattern()) || irrefutable(must(f.pattern()))) {
+								subs.push(ast.wildcardOf(p))
+							}
+						}
+					}
+				}
+				if !any {
+					return Some(v.name)
+				}
+				if len(v.fields) == 1 && len(subs) > 0 {
+					if val Some(m) = self.missingOf(v.fields[0].typ, subs) {
+						return Some(`${v.name}(${m})`)
+					}
+				} else if len(v.fields) == 1 && len(subs) == 0 {
+					return Some(`${v.name}(_)`)
+				}
+			}
+		case *types.Union:
+			var covered Map<string, bool> = {}
+			for p in flattenOr(pats) {
+				for name in self.coveredBy(p, t) {
+					covered[name] = true
+				}
+			}
+			for m in u.members {
+				if !covered[m.string()] {
+					return Some(m.string())
+				}
+			}
+			if u.hasNil && !covered["nil"] {
+				return Some("nil")
+			}
+		}
+		return None
+	}
+
+	// matchesAll reports whether a pattern matches every value of type t.
+	mut fn matchesAll(p ast.Pattern, t types.Type) bool {
+		match p {
+			Wildcard(_) => return true,
+			Bind(_) => {
+				if val Some(_) = self.armType(p, t) {
+					return false
+				}
+				// A bare name that is a unit variant tests for it.
+				if val e, ok = derefEnum(t).underlying().(*types.Enum); ok {
+					if val Some(n) = ast.patternName(p) {
+						if val Some(_) = e.variant(n) {
+							return false
+						}
+					}
+				}
+				return true
+			},
+			Or(op) => return op.alternatives().any(a => self.matchesAll(a, t)),
+			_ => return false,
+		}
+	}
+
+	// coveredBy returns the variants (or union members) a pattern covers
+	// entirely, or "*" for all.
+	mut fn coveredBy(p ast.Pattern, t types.Type) List<string> {
+		match p {
+			Wildcard(_) => return ["*"],
+			Bind(b) => {
+				if val Some(at) = self.armType(p, t) {
+					return [at.string()]
+				}
+				return ["*"]
+			},
+			Literal(l) => {
+				if strings.trimSpace(l.syntax().text()) == "nil" {
+					return ["nil"]
+				}
+				return []
+			},
+			Or(op) => {
+				var out List<string>
+				for alt in op.alternatives() {
+					out.push(...self.coveredBy(alt, t))
+				}
+				return out
+			},
+			Type(tp) => {
+				if val Some(tr) = tp.typ() {
+					return [self.typeOf(tr, self.scope).string()]
+				}
+				return []
+			},
+			Variant(vp) => {
+				if val Some(at) = self.armType(p, t) {
+					return [at.string()]
+				}
+				val path = vp.path()
+				if len(path) == 0 {
+					return []
+				}
+				// A variant whose parts are all irrefutable covers it.
+				for a in vp.args() {
+					if !irrefutable(a) {
+						return []
+					}
+				}
+				for fp in vp.fields() {
+					if val Some(sub) = fp.pattern() {
+						if !irrefutable(sub) {
+							return []
+						}
+					}
+				}
+				return [path[len(path) - 1].text()]
+			},
+			_ => return [],
+		}
+	}
+
 	// armType returns the type a match arm on a union names: int,
 	// List<JSON> (the union's member of that generic type).
 	mut fn armType(p ast.Pattern, subject types.Type) ?types.Type {
@@ -1273,6 +1526,52 @@ fn coreType(t types.Type) types.Type {
 		}
 	}
 	return t.underlying()
+}
+
+// flattenOr returns the patterns with or-patterns' alternatives in
+// their place.
+fn flattenOr(ps List<ast.Pattern>) List<ast.Pattern> {
+	var out List<ast.Pattern>
+	for p in ps {
+		if val ast.Pattern.Or(op) = p {
+			out.push(...flattenOr(op.alternatives()))
+		} else {
+			out.push(p)
+		}
+	}
+	return out
+}
+
+// irrefutable reports whether a pattern matches every value: _ or a name.
+fn irrefutable(p ast.Pattern) bool {
+	return match p {
+		Wildcard(_) | Bind(_) => true,
+		Tuple(t) => t.elements().all(e => irrefutable(e)),
+		_ => false,
+	}
+}
+
+// rootName returns the variable at the root of x, x.f, x[i], (x): x.
+fn rootName(e ast.Expr) string {
+	return match e {
+		Name(n) => switch val t = n.name(); t {
+			case Some(tok): tok.text()
+			default: ""
+		},
+		Field(f) => switch val b = f.base(); b {
+			case Some(x): rootName(x)
+			default: ""
+		},
+		Index(i) => switch val b = i.base(); b {
+			case Some(x): rootName(x)
+			default: ""
+		},
+		Paren(p) => switch val b = p.inner(); b {
+			case Some(x): rootName(x)
+			default: ""
+		},
+		_ => "",
+	}
 }
 
 // isCallLike reports whether an expression is a call whose result a
