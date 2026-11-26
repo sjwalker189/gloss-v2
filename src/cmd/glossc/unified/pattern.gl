@@ -863,6 +863,9 @@ extend B {
 			_ => {},
 		}
 		self.hoistIn(e)
+		if self.isLowered(e) {
+			return // written, to a temporary not used
+		}
 		self.w.e.code(stmtExpr)
 		// A call's results are dropped, not packed.
 		val saved = self.packing
@@ -892,6 +895,16 @@ extend B {
 		if val Some(c) = self.u.info.implicit.get(rk) {
 			if c.kind == check.ConversionKind.ToResult {
 				return true
+			}
+		}
+		if optionalChain(n).isSome() {
+			return true
+		}
+		if n.kind() == cst.NodeKind.BinaryExpr {
+			if val Some(ast.Expr.Binary(b)) = ast.expr(n) {
+				if must(b.op()).text() == "??" {
+					return true
+				}
 			}
 		}
 		match n.kind() {
@@ -931,6 +944,45 @@ extend B {
 		}, () => {
 			self.hoistIn(y)
 			self.assignLocal(r, n, () => self.convExpr(Some(t), y, true))
+		})
+		self.lowered[self.key(n)] = r
+	}
+
+	// orElse writes x ?? y to a temporary: x's value, or else y
+	// (evaluated only then).
+	mut fn orElse(b ast.BinaryExpr) {
+		val n = b.syntax()
+		val x = must(b.lhs())
+		val y = must(b.rhs())
+		self.hoistIn(x)
+		val xt = self.typeOf(x)
+		val rt = defaultType(self.tv(ast.Expr.Binary(b)).typ)
+		val tmp = self.newTemp(xt, n)
+		self.defineStmt(tmp, () => self.convExpr(Some(xt), x, true))
+		val r = self.newTemp(rt, n)
+		self.declareStmt(r)
+		val ea = self.enumAccess(self.localAccess(tmp), n)
+		val some = self.variantIndex(ea.typ, "Some", n)
+		val payload = self.payloadAccess(ea, some, 0, n)
+		val isSome = self.tagCond(ea, some, n)
+		self.writeIf(n, isSome, () => {
+			if types.identical(xt, rt) {
+				self.assignLocal(r, n, () => {
+					self.w.e.code(exprLocal)
+					self.useLocal(tmp)
+				})
+			} else {
+				self.assignLocal(r, n, () => self.convAccess(payload, rt))
+			}
+		})
+		self.writeIf(n, () => {
+			self.w.e.code(exprUnaryOp)
+			self.op(opNot)
+			self.posOf(n)
+			isSome()
+		}, () => {
+			self.hoistIn(y)
+			self.assignLocal(r, n, () => self.convExpr(Some(rt), y, true))
 		})
 		self.lowered[self.key(n)] = r
 	}
@@ -990,11 +1042,23 @@ extend B {
 				self.lowered[k] = r
 				return
 			},
+			FieldExpr | CallExpr | IndexExpr | SliceExpr => {
+				if val Some(fe) = optionalChain(n) {
+					if self.lowered.get(self.key(n)).isNone() {
+						self.optChain(n, fe)
+						return
+					}
+				}
+			},
 			BinaryExpr => {
 				if val Some(ast.Expr.Binary(b)) = ast.expr(n) {
 					val opText = must(b.op()).text()
 					if (opText == "&&" || opText == "||") && self.lowered.get(self.key(n)).isNone() && self.needsHoist(must(b.rhs()).syntax()) {
 						self.shortCircuit(b, opText == "&&")
+						return
+					}
+					if opText == "??" && self.lowered.get(self.key(n)).isNone() {
+						self.orElse(b)
 						return
 					}
 				}
@@ -1146,6 +1210,199 @@ fn hasCall(n cst.Node) bool {
 		if hasCall(c) {
 			return true
 		}
+	}
+	return false
+}
+
+// optionalChain returns the x?.f a chain of postfix expressions n
+// starts with (x?.f, x?.m(...), x?.f.g[i]...): the outermost ?. of it.
+fn optionalChain(n cst.Node) ?ast.FieldExpr {
+	var e = ast.expr(n)
+	for {
+		if val Some(Field(fe)) = e {
+			if fe.isOptional() {
+				return Some(fe)
+			}
+			e = fe.base()
+		} else if val Some(x) = e {
+			e = postfixBase(x)
+		} else {
+			return None
+		}
+	}
+}
+
+// postfixBase returns the expression a call, index or slice applies to.
+fn postfixBase(x ast.Expr) ?ast.Expr {
+	if val Call(c) = x {
+		return c.callee()
+	}
+	if val Index(ix) = x {
+		return ix.base()
+	}
+	if val Slice(sl) = x {
+		return sl.base()
+	}
+	if val Field(f) = x {
+		return f.base()
+	}
+	return None
+}
+
+// chainPath returns the expressions from n down to fe, the ?. in it.
+fn chainPath(n cst.Node, fe ast.FieldExpr) List<ast.Expr> {
+	var out List<ast.Expr>
+	var e = ast.expr(n)
+	for {
+		val x = must(e)
+		out.push(x)
+		if x.syntax().start() == fe.syntax().start() && x.syntax().end() == fe.syntax().end() {
+			return out
+		}
+		e = postfixBase(x)
+		if e.isNone() {
+			return out
+		}
+	}
+}
+
+extend B {
+	// optChain writes the chain n starting with x?.f (fe) to a
+	// temporary: None, or, when x has a value, the chain of it (in Some
+	// unless an Option).
+	mut fn optChain(n cst.Node, fe ast.FieldExpr) {
+		val base = must(fe.base())
+		self.hoistIn(base)
+		val e = must(ast.expr(n))
+		val tv = self.tv(e)
+		val bt = self.typeOf(base)
+		val tmp = self.newTemp(bt, n)
+		self.defineStmt(tmp, () => self.convExpr(Some(bt), base, true))
+		val ea = self.enumAccess(self.localAccess(tmp), n)
+		val some = self.variantIndex(ea.typ, "Some", n)
+		val payload = self.payloadAccess(ea, some, 0, n)
+		var r = Option<*types.Var>.None
+		if tv.mode != check.Mode.NoValue {
+			val v = self.newTemp(tv.typ, n)
+			self.declareStmt(v)
+			r = Some(v)
+		}
+		val bk = self.key(base.syntax())
+		val path = chainPath(n, fe)
+		self.writeIf(n, self.tagCond(ea, some, n), () => {
+			self.over[bk] = payload
+			// The chain's types of x's value, bottom up.
+			var saved List<(check.NodeKey, ?check.TypeAndMode)>
+			for var i = len(path) - 1; i >= 0; i-- {
+				val x = path[i]
+				val k = self.key(x.syntax())
+				saved.push((k, self.u.info.types.get(k)))
+				val isCallee = i > 0 && isCallExpr(path[i - 1])
+				val t = self.chainType(x, isCallee)
+				self.u.info.types[k] = check.TypeAndMode(typ: t, mode: switch { case isVoid(t): check.Mode.NoValue; default: check.Mode.Value }, val: None)
+			}
+			for x in path {
+				if val Call(c) = x {
+					for a in c.args() {
+						if val Some(v) = a.value() {
+							self.hoistIn(v)
+						}
+					}
+				}
+			}
+			match r {
+				Some(v) => {
+					val inner = self.typeOf(e)
+					self.assignLocal(v, n, () => {
+						if types.identical(inner, v.typ) {
+							self.expr(e)
+						} else {
+							self.variantValue(n, VariantUse(enumType: v.typ, index: self.variantIndex(v.typ, "Some", n)), {0: (_ types.Type) => self.expr(e)})
+						}
+					})
+				},
+				None => {
+					self.w.e.code(stmtExpr)
+					self.expr(e)
+				},
+			}
+			for sv in saved {
+				val k, t = sv
+				if val Some(x) = t {
+					self.u.info.types[k] = x
+				}
+			}
+			delete(self.over, bk)
+		})
+		// written: the value, or (a statement) nothing left to write
+		self.lowered[self.key(n)] = r ?? tmp
+	}
+
+	// chainType returns the type of x, a part of a chain, of x?'s value
+	// (the parts below it typed so already).
+	mut fn chainType(x ast.Expr, isCallee bool) types.Type {
+		match x {
+			Field(f) => {
+				if isCallee {
+					return self.methodSig(f)
+				}
+				val bt = self.typeOf(must(f.base()))
+				if val FieldSel(fld, _) = types.lookup(bt, must(f.field()).text()) {
+					return fld.typ
+				}
+			},
+			Call(c) => {
+				val sig = self.typeOf(must(c.callee())).underlying().(*types.Signature)
+				return switch len(sig.results) {
+					case 0: types.VoidType
+					case 1: sig.results[0].typ
+					default: &types.Tuple(elems: sig.results.map(r => r.typ).collect())
+				}
+			},
+			Slice(sl) => {
+				val bt = self.typeOf(must(sl.base()))
+				if val a, ok = bt.underlying().(*types.Array); ok {
+					return &types.Slice(elem: a.elem)
+				}
+				return bt
+			},
+			Index(ix) => {
+				val bt = self.typeOf(must(ix.base()))
+				switch typeof(bt.underlying()) {
+				case *types.Slice: return bt.underlying().(*types.Slice).elem
+				case *types.Array: return bt.underlying().(*types.Array).elem
+				case *types.MapType: return bt.underlying().(*types.MapType).elem
+				case *types.Basic: return types.U8
+				}
+			},
+			_ => {},
+		}
+		self.fail(x.syntax(), "a part of an optional chain")
+		panic("unreachable")
+	}
+
+	// methodSig returns the signature of the method x.m of x?.m(...), of
+	// x's value (whose type tv reports in the chain's branch).
+	mut fn methodSig(f ast.FieldExpr) *types.Signature {
+		val bt = self.typeOf(must(f.base()))
+		if val MethodSel(m, _) = types.lookup(bt, must(f.field()).text()) {
+			var t = bt
+			if val p, ok = t.(*types.Pointer); ok {
+				t = p.elem
+			}
+			if val nn, ok = types.unalias(t).(*types.Named); ok {
+				return types.substOf(nn).signature(m.sig)
+			}
+			return m.sig
+		}
+		self.fail(f.syntax(), "an optional chain's method")
+		panic("unreachable")
+	}
+}
+
+fn isCallExpr(e ast.Expr) bool {
+	if val Call(_) = e {
+		return true
 	}
 	return false
 }
