@@ -677,6 +677,13 @@ extend B {
 				return
 			}
 		}
+		// match u { int => ..., string => ... } of a union: its tag.
+		if val _, ok = self.typeOf(s).underlying().(*types.Union); ok {
+			if m.arms().any(arm => self.isTypeArm(must(arm.pattern()))) {
+				self.matchUnion(m, s, result)
+				return
+			}
+		}
 		val t = defaultType(self.typeOf(s))
 		val tmp = self.newTemp(t, s.syntax())
 		val subject = self.localAccess(tmp)
@@ -700,6 +707,84 @@ extend B {
 			cases.push(Case(at: arm.syntax(), conds: conds, binds: pm.binds, body: () => self.armBody(body, result)))
 		}
 		self.lowSwitch(m.syntax(), () => self.defineStmt(tmp, () => self.convExpr(Some(t), s, true)), cases)
+	}
+
+	// isTypeArm reports whether p names a type (int, []string, nil).
+	mut fn isTypeArm(p ast.Pattern) bool {
+		if val Type(_) = p {
+			return true
+		}
+		if val Or(op) = p {
+			return op.alternatives().all(a => self.isTypeArm(a))
+		}
+		val name = strings.trimSpace(p.syntax().text())
+		if name == "nil" {
+			return true
+		}
+		var o = self.w.x.cur.scope.lookup(name)
+		if o.isNone() {
+			o = types.universeScope().lookup(name)
+		}
+		if val Some(x) = o {
+			if val _, ok = x.(*types.TypeName); ok {
+				return true
+			}
+		}
+		return false
+	}
+
+	// unionArmTypes adds the member types of the union u an arm's pattern
+	// names: List<JSON> by its generic type's name.
+	mut fn unionArmTypes(p ast.Pattern, u *types.Union, ts *List<?types.Type>) {
+		if val Or(op) = p {
+			for alt in op.alternatives() {
+				self.unionArmTypes(alt, u, ts)
+			}
+			return
+		}
+		val text = strings.trimSpace(p.syntax().text())
+		if strings.contains(text, "<") {
+			val base = strings.split(text, "<")[0]
+			for m in u.members {
+				if val n, ok = types.unalias(m).(*types.Named); ok && (n.origin ?? n).obj.name == base {
+					ts.push(Some(m))
+					return
+				}
+			}
+		}
+		self.armTypes(p, ts)
+	}
+
+	// matchUnion writes match u { T => ... } of a union u: each arm a test
+	// of u's tag, u narrowed in it.
+	mut fn matchUnion(m ast.MatchExpr, s ast.Expr, result ?*types.Var) {
+		val st = self.typeOf(s)
+		val tmp = self.newTemp(st, s.syntax())
+		val a = self.localAccess(tmp)
+		var cases List<Case>
+		for arm in m.arms() {
+			val p = must(arm.pattern())
+			var conds List<fn()>
+			var ts List<?types.Type>
+			if val Wildcard(_) = p {
+			} else {
+				self.unionArmTypes(p, st.underlying().(*types.Union), &ts)
+				for t in ts {
+					conds.push(self.typeCond(a, t, arm.syntax()))
+				}
+			}
+			var binds List<Bind>
+			for v in self.implicitsOf(arm.syntax()) {
+				val only = switch { case len(ts) == 1 && ts[0].isSome(): must(ts[0]); default: v.typ }
+				binds.push(Bind(v: v, a: self.narrowAccess(a, only, arm.syntax())))
+			}
+			if val Some(g) = arm.guard() {
+				self.fail(g.syntax(), "a guard in a match of a union's types")
+			}
+			val body = must(arm.body())
+			cases.push(Case(at: arm.syntax(), conds: conds, binds: binds, body: () => self.armBody(body, result)))
+		}
+		self.lowSwitch(m.syntax(), () => self.defineStmt(tmp, () => self.convExpr(Some(st), s, true)), cases)
 	}
 
 	// armBody writes an arm's body: its value to result, or its
@@ -832,7 +917,12 @@ extend B {
 			If(st) => if val Some(c) = st.condition() {
 				self.hoistIn(c)
 			},
-			For(_) | Block(_) | Labeled(_) | Decl(_) => {},
+			For(_) | Block(_) | Labeled(_) => {},
+			Decl(d) => if val Var(vd) = d {
+				for v in vd.values() {
+					self.hoistIn(v)
+				}
+			},
 			Switch(sw) => if val Some(subj) = sw.subject() {
 				self.hoistIn(subj)
 			},
