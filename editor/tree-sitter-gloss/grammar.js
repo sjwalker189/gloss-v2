@@ -26,7 +26,7 @@ module.exports = grammar(Go, {
   name: 'gloss',
 
   // val is a keyword only where a name follows it (src/scanner.c).
-  externals: $ => [$._val],
+  externals: $ => [$._val, $._pipe_newline],
 
   reserved: {
     // Go's keywords, with `fn` for `func`.
@@ -543,10 +543,13 @@ module.exports = grammar(Go, {
     // yield v, yield k, v
     yield_statement: $ => seq('yield', field('value', $.expression_list)),
 
-    // xs |> map(f) |> strings.Join(_, ", ")
+    // xs |> map(f) |> strings.Join(_, ", "), and a pipeline continued
+    // on the next lines, each step starting with |> (the newline before
+    // it, and any blank or comment lines, belong to the operator, so they
+    // don't end the statement).
     pipe_expression: $ => prec.left(PREC.comparative, seq(
       field('left', $._expression),
-      field('operator', '|>'),
+      field('operator', choice('|>', alias($._pipe_newline, '|>'))),
       field('right', $._expression),
     )),
 

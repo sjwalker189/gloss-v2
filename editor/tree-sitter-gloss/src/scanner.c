@@ -1,4 +1,5 @@
-// The external scanner of tree-sitter-gloss: the keyword val.
+// The external scanner of tree-sitter-gloss: the keyword val, and |> at
+// the start of a line.
 //
 // val is contextual in Gloss, as in the compiler's parser: it declares
 // only when a name follows it (val x = v, val Some(x) = v), or a space and
@@ -9,7 +10,7 @@
 
 #include <stdbool.h>
 
-enum TokenType { VAL };
+enum TokenType { VAL, PIPE_NEWLINE };
 
 void *tree_sitter_gloss_external_scanner_create(void) { return NULL; }
 void tree_sitter_gloss_external_scanner_destroy(void *payload) {}
@@ -21,7 +22,49 @@ static bool is_ident(int32_t c, bool start) {
          (!start && c >= '0' && c <= '9');
 }
 
+// scan_pipe_newline scans a |> that starts a line, with the newline
+// before it and any blank or // comment lines between: a pipeline
+// continued on the next lines, as the compiler's scanner reads it, where a
+// newline would otherwise end the statement.
+static bool scan_pipe_newline(TSLexer *lexer) {
+  while (lexer->lookahead == ' ' || lexer->lookahead == '\t' || lexer->lookahead == '\r') {
+    lexer->advance(lexer, true);
+  }
+  if (lexer->lookahead != '\n') {
+    return false;
+  }
+  for (;;) {
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t' || lexer->lookahead == '\r' || lexer->lookahead == '\n') {
+      lexer->advance(lexer, false);
+    }
+    if (lexer->lookahead != '/') {
+      break;
+    }
+    lexer->advance(lexer, false);
+    if (lexer->lookahead != '/') {
+      return false;
+    }
+    while (lexer->lookahead != '\n' && !lexer->eof(lexer)) {
+      lexer->advance(lexer, false);
+    }
+  }
+  if (lexer->lookahead != '|') {
+    return false;
+  }
+  lexer->advance(lexer, false);
+  if (lexer->lookahead != '>') {
+    return false;
+  }
+  lexer->advance(lexer, false);
+  lexer->mark_end(lexer);
+  lexer->result_symbol = PIPE_NEWLINE;
+  return true;
+}
+
 bool tree_sitter_gloss_external_scanner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols) {
+  if (valid_symbols[PIPE_NEWLINE] && !valid_symbols[VAL] && scan_pipe_newline(lexer)) {
+    return true;
+  }
   if (!valid_symbols[VAL]) {
     return false;
   }
