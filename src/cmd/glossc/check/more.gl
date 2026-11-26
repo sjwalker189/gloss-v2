@@ -1,0 +1,496 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package check
+
+// The rest of Gloss's syntax: union, option, channel, interface and
+// struct types; switch expressions, casts, todo, ?, ?., ??, |>, explicit
+// instantiation, function literals, object literals and templates;
+// ++ and --, labels; or- and type patterns.
+
+import (
+	"../ast"
+	"../cst"
+	"../syntax"
+	"../types"
+	"strings"
+)
+
+extend Checker {
+	// moreType resolves the type syntax typeOf leaves to it.
+	mut fn moreType(t ast.TypeRef, scope *types.Scope) types.Type {
+		match t {
+			Union(u) => {
+				val un = &types.Union()
+				var terms List<types.Term>
+				for m in u.members() {
+					if val ast.TypeRef.Tilde(td) = m {
+						terms.push(types.Term(tilde: true, typ: self.typeOrInvalid(td.elem(), scope)))
+						continue
+					}
+					if strings.trimSpace(m.syntax().text()) == "nil" {
+						un.hasNil = true
+						continue
+					}
+					val mt = self.typeOf(m, scope)
+					un.members.push(mt)
+					terms.push(types.Term(tilde: false, typ: mt))
+				}
+				// A union with ~T terms is a type set: a constraint.
+				if len(terms) > len(un.members) {
+					return &types.Interface(terms: terms)
+				}
+				return un
+			},
+			Option(o) => return self.optionOf(self.typeOrInvalid(o.elem(), scope)),
+			Tilde(td) => return &types.Interface(terms: [types.Term(tilde: true, typ: self.typeOrInvalid(td.elem(), scope))]),
+			Chan(c) => {
+				val dir = switch {
+					case c.isSendOnly(): types.ChanDir.SendOnly
+					case c.isReceiveOnly(): types.ChanDir.RecvOnly
+					default: types.ChanDir.Both
+				}
+				return &types.Chan(dir: dir, elem: self.typeOrInvalid(c.elem(), scope))
+			},
+			Interface(it) => {
+				val iface = &types.Interface()
+				for m in it.methods() {
+					if val Some(n) = m.name() {
+						iface.methods.push(&types.Func(name: n.text(), sig: self.signature(m, scope, None), pkg: Some(self.pkg), pub_: true))
+					}
+				}
+				for e in it.embeds() {
+					iface.embeddeds.push(self.typeOf(e, scope))
+				}
+				return iface
+			},
+			Struct(st) => {
+				val s = &types.Struct()
+				for fd in st.fields() {
+					val typ = self.typeOrInvalid(fd.typ(), scope)
+					for n in fd.names() {
+						s.fields.push(&types.Var(name: n.text(), typ: typ, pkg: Some(self.pkg), pub_: fd.isPub(), isField: true))
+					}
+				}
+				return s
+			},
+			_ => {
+				self.error(t.syntax(), "glossc does not resolve this type yet")
+				return types.Invalid
+			},
+		}
+	}
+
+	// optionOf returns the prelude's Option<t>.
+	mut fn optionOf(t types.Type) types.Type {
+		if val Some(p) = self.prelude {
+			if val Some(o) = p.scope.lookup("Option") {
+				return types.instantiate(o.objType(), [t])
+			}
+		}
+		return types.Invalid
+	}
+
+	// optionElem returns T of Option<T>.
+	fn optionElem(t types.Type) ?types.Type {
+		if types.isOption(t) {
+			if val n, ok = types.unalias(t).(*types.Named); ok && len(n.targs) == 1 {
+				return Some(n.targs[0])
+			}
+		}
+		return None
+	}
+
+	// moreExpr checks the expressions expr leaves to it.
+	mut fn moreExpr(e ast.Expr, hint ?types.Type) Operand {
+		match e {
+			Switch(sw) => return self.switchExpr(sw, hint),
+			Cast(c) => {
+				val t = self.typeOrInvalid(c.typ(), self.scope)
+				if val Some(v) = c.value() {
+					self.valueExpr(v, None)
+				}
+				return value(t)
+			},
+			Todo(td) => {
+				if val Some(m) = td.message() {
+					self.valueExpr(m, None)
+				}
+				// todo has any type: the one expected of it.
+				if val Some(h) = hint {
+					return value(h)
+				}
+				return noValue()
+			},
+			Assert(a) => {
+				if val Some(v) = a.value() {
+					self.valueExpr(v, None)
+				}
+				return value(self.typeOrInvalid(a.typ(), self.scope))
+			},
+			Try(t) => return self.tryExpr(t),
+			Instantiate(inst) => {
+				val base = inst.base()
+				if val None = base {
+					return invalid()
+				}
+				val x = self.expr(must(base), None)
+				val targs = inst.typeArgs().map(a => self.typeOf(a, self.scope)).collect()
+				if val sig, ok = x.typ.(*types.Signature); ok && len(sig.tparams) > 0 {
+					val s = types.Subst(params: sig.tparams, args: targs).signature(sig)
+					s.tparams = nil
+					return Operand(mode: Mode.Value, typ: s, val: None, obj: x.obj, readonly: true, inParam: false)
+				}
+				if x.mode == Mode.TypeExpr {
+					return typeOperand(types.instantiate(x.typ, targs))
+				}
+				self.error(inst.syntax(), `${x.typ.string()} is not generic`)
+				return invalid()
+			},
+			FnLit(f) => return self.fnLit(f),
+			Object(o) => return self.object(o, hint),
+			Template(t) => {
+				for v in t.values() {
+					self.valueExpr(v, None)
+				}
+				return value(types.String)
+			},
+			Spread(sp) => {
+				if val Some(v) = sp.value() {
+					return self.valueExpr(v, hint)
+				}
+				return invalid()
+			},
+			_ => return self.unsupported(e.syntax(), "this expression"),
+		}
+	}
+
+	mut fn switchExpr(sw ast.SwitchExpr, hint ?types.Type) Operand {
+		val outer = self.scope
+		self.scope = types.newScope(Some(outer))
+		if val Some(init) = ast.switchExprInit(sw) {
+			self.stmt(init)
+		}
+		var subject = Option<types.Type>.None
+		if val Some(s) = sw.subject() {
+			subject = Some(types.defaultType(self.valueExpr(s, None).typ))
+		}
+		var result = hint
+		for c in sw.cases() {
+			val caseScope = self.scope
+			self.scope = types.newScope(Some(caseScope))
+			for v in c.values() {
+				if val Some(t) = subject {
+					if isPatternSyntax(v, t) {
+						self.bindPattern(v, t)
+						continue
+					}
+				}
+				match subject {
+					Some(t) => self.valueExpr(v, Some(t)),
+					None => self.valueExpr(v, Some<types.Type>(types.Bool)),
+				}
+			}
+			if val Some(g) = c.guard() {
+				self.valueExpr(g, Some<types.Type>(types.Bool))
+			}
+			if val Some(v) = c.value() {
+				val x = self.valueExpr(v, result)
+				if x.isValid() {
+					if val Some(r) = result {
+						self.assign(x, r, v.syntax(), "switch expression")
+					} else {
+						result = Some(types.defaultType(x.typ))
+					}
+				}
+			}
+			self.scope = caseScope
+		}
+		self.scope = outer
+		return value(result ?? types.Invalid)
+	}
+
+	// tryExpr checks x?: the value of an Option or Result, returning early
+	// with its absence or error.
+	mut fn tryExpr(t ast.TryExpr) Operand {
+		val v = t.value()
+		if val None = v {
+			return invalid()
+		}
+		val x = self.valueExpr(must(v), None)
+		if !x.isValid() {
+			return x
+		}
+		if val Some(elem) = self.optionElem(x.typ) {
+			return value(elem)
+		}
+		if val n, ok = types.unalias(x.typ).(*types.Named); ok && n.obj.name == "Result" && len(n.targs) == 2 {
+			return value(n.targs[0])
+		}
+		// A (v, err) call: its value.
+		if val tt, ok = x.typ.(*types.Tuple); ok && len(tt.elems) == 2 {
+			return value(tt.elems[0])
+		}
+		if types.identical(x.typ, types.ErrorType) {
+			return noValue()
+		}
+		self.error(t.syntax(), `? needs an Option, a Result or an error, not ${x.typ.string()}`)
+		return invalid()
+	}
+
+	mut fn fnLit(f ast.FnLit) Operand {
+		val sig = &types.Signature()
+		val sc = types.newScope(Some(self.scope))
+		for p in f.params() {
+			val t = self.typeOrInvalid(p.typ(), self.scope)
+			var name = ""
+			if val Some(n) = p.name() {
+				name = n.text()
+			}
+			val v = &types.Var(name: name, typ: t, pkg: Some(self.pkg))
+			sig.params.push(v)
+			if name != "" && name != "_" {
+				sc.insert(v)
+				self.params[v] = true
+			}
+		}
+		if val Some(ft) = f.typ() {
+			if val Some(r) = ft.result() {
+				match r {
+					Tuple(tt) => for e in tt.elements() {
+						sig.results.push(&types.Var(name: "", typ: self.typeOf(e, self.scope)))
+					},
+					_ => sig.results.push(&types.Var(name: "", typ: self.typeOf(r, self.scope))),
+				}
+			}
+		}
+		val saved = self.fctx
+		val outer = self.scope
+		self.fctx = Some(&FuncCtx(results: sig.results, infer: false, inferred: None))
+		self.scope = sc
+		if val Some(b) = f.body() {
+			self.stmts(b.stmts())
+		}
+		self.fctx = saved
+		self.scope = outer
+		return value(sig)
+	}
+
+	// object checks {f: v, ...}: a struct value or a map, of the expected
+	// type.
+	mut fn object(o ast.ObjectExpr, hint ?types.Type) Operand {
+		if val None = hint {
+			for en in o.entries() {
+				if val Some(v) = en.value() {
+					self.valueExpr(v, None)
+				}
+			}
+			if len(o.entries()) == 0 {
+				self.error(o.syntax(), "{} needs an expected type")
+			} else {
+				self.error(o.syntax(), "an object literal needs an expected type")
+			}
+			return invalid()
+		}
+		val t = must(hint)
+		switch val u = t.underlying(); typeof(u) {
+		case *types.Struct:
+			for i, en in o.entries() {
+				if en.isSpread() {
+					if val Some(v) = en.value() {
+						self.valueExpr(v, None)
+					}
+					continue
+				}
+				var ft = types.Invalid
+				if val Some(l) = en.label() {
+					if val Some(f) = u.field(l.text()) {
+						ft = f.typ
+					} else {
+						self.errorTok(l, `${t.string()} has no field ${l.text()}`)
+					}
+				} else if i < len(u.fields) {
+					ft = u.fields[i].typ
+				}
+				if val Some(v) = en.value() {
+					val x = self.valueExpr(v, optType(ft))
+					self.assign(x, ft, v.syntax(), "struct value")
+				}
+			}
+			return value(t)
+		case *types.MapType:
+			for en in o.entries() {
+				if val Some(k) = en.key() {
+					val kx = self.valueExpr(k, Some(u.key))
+					self.assign(kx, u.key, k.syntax(), "map key")
+				} else if val Some(l) = en.label() {
+					// {name: v} in a map of strings: a string key.
+					_ = l
+				}
+				if val Some(v) = en.value() {
+					val x = self.valueExpr(v, Some(u.elem))
+					self.assign(x, u.elem, v.syntax(), "map value")
+				}
+			}
+			return value(t)
+		}
+		self.error(o.syntax(), `an object literal can't be a ${t.string()}`)
+		return invalid()
+	}
+
+	// pipeline checks x |> f, x |> f(a), x |> f(a, _) and x |> _.m(a).
+	mut fn pipeline(lhs ast.Expr, rhs ast.Expr, hint ?types.Type) Operand {
+		val x = self.valueExpr(lhs, None)
+		if !x.isValid() {
+			self.expr(rhs, None)
+			return invalid()
+		}
+		val text = strings.trimSpace(rhs.syntax().text())
+		if strings.hasPrefix(text, "_.") {
+			// x |> _.m(a): a method of x.
+			if val ast.Expr.Call(c) = rhs {
+				if val Some(ast.Expr.Field(fe)) = c.callee() {
+					if val Some(n) = fe.field() {
+						if val MethodSel(m, _) = self.selectOn(x.typ, n.text()) {
+							return self.callSig(c, m.sig, c.args(), hint)
+						}
+						self.errorTok(n, `${x.typ.string()} has no method ${n.text()}`)
+						return invalid()
+					}
+				}
+			}
+		}
+		// x |> f: f(x); x |> f(a): f(x, a).
+		var callee = rhs
+		var extra List<ast.Arg>
+		if val ast.Expr.Call(c) = rhs {
+			if val Some(ce) = c.callee() {
+				callee = ce
+				extra = c.args()
+			}
+		}
+		val f = self.expr(callee, None)
+		if f.mode == Mode.TypeExpr {
+			return value(f.typ) // x |> List: a conversion
+		}
+		if val sig, ok = f.typ.underlying().(*types.Signature); ok {
+			var s = sig
+			if len(sig.tparams) > 0 && len(sig.params) > 0 {
+				var m Map<*types.TypeParam, types.Type> = {}
+				unify(sig.params[0].typ, x.typ, m)
+				s = types.Subst(params: sig.tparams, args: knownArgs(sig.tparams, m)).signature(sig)
+				s.tparams = nil
+			}
+			// x goes where the placeholder _ is, or first.
+			var at = 0
+			for i, a in extra {
+				if val Some(ast.Expr.Name(n)) = a.value() {
+					if val Some(t) = n.name() {
+						if t.text() == "_" {
+							at = i
+						}
+					}
+				}
+			}
+			val hasPlaceholder = extra.any(a => strings.trimSpace(a.syntax().text()) == "_")
+			var pi = 0
+			if !hasPlaceholder {
+				pi = 1
+			}
+			if at < len(s.params) {
+				if val Err(msg) = types.assignable(x.typ, s.params[at].typ) {
+					self.error(lhs.syntax(), msg + " in pipeline")
+				}
+			}
+			for a in extra {
+				if strings.trimSpace(a.syntax().text()) == "_" {
+					pi++
+					continue
+				}
+				if pi < len(s.params) {
+					self.argAgainst(a, s.params[pi].typ)
+				} else if val Some(v) = a.value() {
+					self.expr(v, None)
+				}
+				pi++
+			}
+			return self.results(s)
+		}
+		if f.isValid() {
+			self.error(rhs.syntax(), `cannot pipe into ${f.typ.string()}: not a function`)
+		}
+		return invalid()
+	}
+
+	// selectOn is lookup with slices and maps having List's and Map's
+	// methods.
+	mut fn selectOn(t types.Type, name string) types.Selection {
+		val sel = types.lookup(t, name)
+		if val NoSel = sel {
+			if val Some(lt) = self.preludeCollection(t) {
+				return types.lookup(lt, name)
+			}
+		}
+		return sel
+	}
+
+	// coalesce checks x ?? y: x's value, or y.
+	mut fn coalesce(lhs ast.Expr, rhs ast.Expr, hint ?types.Type) Operand {
+		val x = self.valueExpr(lhs, None)
+		if !x.isValid() {
+			self.expr(rhs, None)
+			return invalid()
+		}
+		if val Some(elem) = self.optionElem(x.typ) {
+			val y = self.valueExpr(rhs, Some(elem))
+			if y.isValid() && types.isOption(y.typ) {
+				return value(x.typ)
+			}
+			self.assign(y, elem, rhs.syntax(), "?? operand")
+			return value(elem)
+		}
+		self.error(lhs.syntax(), `?? needs an Option, not ${x.typ.string()}`)
+		self.expr(rhs, None)
+		return invalid()
+	}
+
+	mut fn moreStmt(s ast.Stmt) {
+		match s {
+			IncDec(i) => {
+				if val Some(t) = i.target() {
+					val x = self.expr(t, None)
+					if x.isValid() {
+						if x.mode != Mode.Variable || x.readonly {
+							self.error(t.syntax(), `cannot change ${t.syntax().text()}`)
+						} else if !isNumeric(x.typ) {
+							self.error(t.syntax(), `${t.syntax().text()} is not a number`)
+						}
+					}
+				}
+			},
+			Labeled(l) => if val Some(inner) = l.stmt() {
+				self.stmt(inner)
+			},
+			Send(_) | Go(_) | Select(_) | Goto(_) | Fallthrough(_) => {},
+			_ => {
+				self.unsupported(s.syntax(), "this statement")
+			},
+		}
+	}
+
+	mut fn morePattern(p ast.Pattern, t types.Type) {
+		match p {
+			Or(op) => for alt in op.alternatives() {
+				self.pattern(alt, t)
+			},
+			Type(_) => {},
+			_ => {
+				self.unsupported(p.syntax(), "this pattern")
+			},
+		}
+	}
+}
+
+var _ cst.Node
+var _ syntax.TokenKind

@@ -29,6 +29,26 @@ extend Checker {
 				self.resolveType(name, info)
 			}
 		}
+		for ext in self.extends {
+			val f, ed = ext
+			self.file = Some(f)
+			if val Some(tr) = ed.typ() {
+				val t = self.typeOf(tr, f.scope)
+				var base = t
+				if val n, ok = types.unalias(t).(*types.Named); ok {
+					val origin = n.origin ?? n
+					val sc = types.newScope(Some(f.scope))
+					for tp in origin.tparams {
+						sc.insert(tp.obj)
+					}
+					for m in ed.methods() {
+						self.method(origin, m, sc)
+					}
+				} else if t != types.Invalid {
+					self.error(tr.syntax(), `cannot extend ${base.string()}: not a defined type`)
+				}
+			}
+		}
 		for name in self.pkg.scope.names() {
 			if val Some(info) = self.decls.get(name) {
 				self.resolveValue(name, info)
@@ -117,8 +137,14 @@ extend Checker {
 				Enum(ed) => self.declare(ed.name(), DeclInfo.EnumInfo(f, ed)),
 				Interface(id) => self.declare(id.name(), DeclInfo.InterfaceInfo(f, id)),
 				Type(td) => self.declare(td.name(), DeclInfo.TypeInfo(f, td)),
-				Const(vd) => self.declare(vd.name(), DeclInfo.ValueInfo(f, vd, true)),
-				Var(vd) => self.declare(vd.name(), DeclInfo.ValueInfo(f, vd, false)),
+				Const(vd) => for n in vd.names() {
+					self.declare(Some(n), DeclInfo.ValueInfo(f, vd, true))
+				},
+				Var(vd) => for n in vd.names() {
+					self.declare(Some(n), DeclInfo.ValueInfo(f, vd, false))
+				},
+				Extend(ed) => self.extends.push((f, ed)),
+				Overload(od) => self.declare(od.name(), DeclInfo.OverloadInfo(f, od)),
 				_ => {},
 			}
 		}
@@ -154,6 +180,8 @@ extend Checker {
 			return self.newTypeName(name, pos, d.isPub())
 		case .TypeInfo(_, d):
 			return self.newTypeName(name, pos, d.isPub())
+		case .OverloadInfo(_, d):
+			return &types.OverloadSet(name: name, funcs: nil, pkg: Some(self.pkg), pos: pos)
 		case .ValueInfo(_, d, isConst):
 			if isConst {
 				return &types.Const(name: name, typ: types.Invalid, pkg: Some(self.pkg), pos: pos, pub_: d.isPub())
@@ -188,17 +216,17 @@ extend Checker {
 				// In a group x, y int the type is the last name's.
 				var pending List<*types.Var>
 				for fd in d.fields() {
-					if val Some(n) = fd.name() {
+					for n in fd.names() {
 						val v = &types.Var(name: n.text(), typ: types.Invalid, pkg: Some(self.pkg), pos: self.posOf(n), pub_: fd.isPub(), isField: true)
 						s.fields.push(v)
 						pending.push(v)
-						if val Some(t) = fd.typ() {
-							val typ = self.typeOf(t, sc)
-							for p in pending {
-								p.typ = typ
-							}
-							pending = nil
+					}
+					if val Some(t) = fd.typ() {
+						val typ = self.typeOf(t, sc)
+						for p in pending {
+							p.typ = typ
 						}
+						pending = nil
 					}
 				}
 				named.under = Some<types.Type>(s)
@@ -277,6 +305,21 @@ extend Checker {
 				self.file = Some(f)
 				if val fn_, ok = o.(*types.Func); ok {
 					fn_.sig = self.signature(d, f.scope, None)
+				}
+			},
+			OverloadInfo(f, d) => {
+				self.file = Some(f)
+				if val set, ok = o.(*types.OverloadSet); ok {
+					for m in d.members() {
+						val text = strings.trimSpace(m.syntax().text())
+						if val Some(fo) = self.pkg.scope.lookup(text) {
+							if val fn_, ok = fo.(*types.Func); ok {
+								set.funcs.push(fn_)
+								continue
+							}
+						}
+						self.error(m.syntax(), `${text} is not a function of this package`)
+					}
 				}
 			},
 			ValueInfo(f, d, _) => {
@@ -387,7 +430,11 @@ extend Checker {
 			val v = &types.Var(name: name, typ: types.Invalid, pkg: Some(self.pkg))
 			pending.push(v)
 			if val Some(t) = p.typ() {
-				val typ = self.typeOf(t, sc)
+				var typ = self.typeOf(t, sc)
+				if p.isVariadic() {
+					typ = &types.Slice(elem: typ)
+					sig.variadic = true
+				}
 				for q in pending {
 					q.typ = typ
 				}
@@ -398,8 +445,33 @@ extend Checker {
 		sig.params.push(...pending)
 		if val Some(r) = d.returnType() {
 			match r {
-				Tuple(t) => for e in t.elements() {
-					sig.results.push(&types.Var(name: "", typ: self.typeOf(e, sc)))
+				Tuple(t) => {
+					val named = t.params()
+					if len(named) > 0 {
+						// (r1, r2 u64): named results, grouped.
+						var pend List<*types.Var>
+						for p in named {
+							var pname = ""
+							if val Some(n) = p.name() {
+								pname = n.text()
+							}
+							val v = &types.Var(name: pname, typ: types.Invalid, pkg: Some(self.pkg))
+							pend.push(v)
+							if val Some(pt) = p.typ() {
+								val typ = self.typeOf(pt, sc)
+								for q in pend {
+									q.typ = typ
+								}
+								sig.results.push(...pend)
+								pend = nil
+							}
+						}
+						sig.results.push(...pend)
+					} else {
+						for e in t.elements() {
+							sig.results.push(&types.Var(name: "", typ: self.typeOf(e, sc)))
+						}
+					}
 				},
 				_ => sig.results.push(&types.Var(name: "", typ: self.typeOf(r, sc))),
 			}
@@ -437,10 +509,7 @@ extend Checker {
 				return sig
 			},
 			Tuple(tt) => return &types.Tuple(elems: tt.elements().map(e => self.typeOf(e, scope)).collect()),
-			_ => {
-				self.error(t.syntax(), "glossc does not resolve this type yet")
-				return types.Invalid
-			},
+			_ => return self.moreType(t, scope),
 		}
 	}
 
