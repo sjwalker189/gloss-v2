@@ -453,6 +453,10 @@ extend B {
 				None => {},
 			}
 		}
+		if name == "make" {
+			self.makeCall(c)
+			return
+		}
 		switch name {
 		case "len", "cap", "panic", "print", "println", "delete", "copy", "append", "clear", "max", "min", "recover":
 		default:
@@ -906,4 +910,186 @@ fn isPointerType(t types.Type) bool {
 		return true
 	}
 	return false
+}
+
+extend B {
+	// makeCall writes make(T, args...).
+	mut fn makeCall(c ast.CallExpr) {
+		val args = c.args()
+		val t = self.typeOf(ast.Expr.Call(c))
+		self.w.e.code(exprMake)
+		self.posOf(c.syntax())
+		self.exprType(t, must(args[0].value()).syntax())
+		self.w.e.sync(pkgbits.syncExprs)
+		self.w.e.len(len(args) - 1)
+		for a in args[1:] {
+			self.convExpr(Some<types.Type>(types.Int), must(a.value()), true)
+		}
+		switch val u = t.underlying(); typeof(u) {
+		case *types.Slice:
+			self.rtype(u.elem)
+		default:
+			self.rtype(t)
+		}
+	}
+
+	// exprType writes a type operand (of make, of an assertion to a
+	// concrete type).
+	mut fn exprType(t types.Type, at cst.Node) {
+		self.w.e.sync(pkgbits.syncExprType)
+		self.posOf(at)
+		self.w.e.bool(false) // not to a non-empty interface's itab
+		val r = self.w.x.typIdx(t, self.w.dict)
+		self.rtypeInfo(r)
+		self.w.e.bool(r.derived)
+	}
+
+	// assertExpr writes x.(T).
+	mut fn assertExpr(a ast.AssertExpr) {
+		val x = must(a.value())
+		val iface = self.typeOf(x)
+		val t = self.typeOf(ast.Expr.Assert(a))
+		self.w.e.code(exprAssert)
+		self.expr(x)
+		self.posOf(a.syntax())
+		self.w.e.sync(pkgbits.syncExprType)
+		self.posOf(a.syntax())
+		var nonEmpty = false
+		if val i, ok = iface.underlying().(*types.Interface); ok {
+			nonEmpty = len(types.methodSet(i)) > 0
+		}
+		if self.w.e.bool(nonEmpty && !types.isInterface(t)) {
+			val tr = self.w.x.typIdx(t, self.w.dict)
+			val ir = self.w.x.typIdx(iface, self.w.dict)
+			self.rtypeInfo(tr)
+			self.rtypeInfo(ir)
+			if self.w.e.bool(tr.derived || ir.derived) {
+				self.w.e.len(self.w.dict.itabIdx(tr, ir))
+			}
+		} else {
+			val r = self.w.x.typIdx(t, self.w.dict)
+			self.rtypeInfo(r)
+			self.w.e.bool(r.derived)
+		}
+		self.rtype(iface)
+	}
+
+	// sliceExpr writes x[lo:hi].
+	mut fn sliceExpr(s ast.SliceExpr) {
+		self.w.e.code(exprSlice)
+		self.expr(must(s.base()))
+		self.posOf(s.syntax())
+		self.optConv(s.low())
+		self.optConv(s.high())
+		self.w.e.bool(false) // no max
+	}
+
+	mut fn optConv(e ?ast.Expr) {
+		match e {
+			Some(x) => {
+				self.w.e.bool(true)
+				self.convExpr(Some(defaultType(self.typeOf(x))), x, true)
+			},
+			None => self.w.e.bool(false),
+		}
+	}
+
+	// callStmt writes defer f(x), go f(x), defer { ... }.
+	mut fn callStmt(k ast.KeywordStmt, op int) {
+		self.w.e.code(stmtCall)
+		self.posOf(k.syntax())
+		self.op(op)
+		match k.block() {
+			Some(bl) => {
+				// defer { ... }: the call of a function of the block.
+				self.w.e.code(exprCall)
+				self.w.e.bool(false)
+				self.w.e.bool(false)
+				self.blockFuncLit(bl)
+				self.posOf(k.syntax())
+				self.w.e.sync(pkgbits.syncMultiExpr)
+				self.w.e.bool(false)
+				self.w.e.len(0)
+				self.w.e.bool(false)
+			},
+			None => {
+				val vs = k.values()
+				if len(vs) != 1 {
+					self.fail(k.syntax(), "a defer or go of this")
+				}
+				val saved = self.packing
+				self.packing = Some(self.key(vs[0].syntax()))
+				self.expr(vs[0])
+				self.packing = saved
+			},
+		}
+		if op == opDefer {
+			self.w.e.bool(false) // no deferAt
+		}
+	}
+
+	// blockFuncLit writes fn() { block }.
+	mut fn blockFuncLit(bl ast.Block) {
+		val sig = &types.Signature()
+		val w = self.w.x.w(pkgbits.sectionBody, pkgbits.syncFuncBody, self.w.dict)
+		w.fallback = self.u.info.files[self.file].pos(bl.syntax().start())
+		val b = &B(w: w, u: self.u, file: self.file, sig: sig, locals: {}, closureVars: nil, temps: self.temps, subst: self.subst, lowered: {}, packing: None)
+		w.e.bool(true)
+		b.stmts(bl.stmts())
+		b.pos(bl.syntax().end() - 1)
+		val body = w.e.flush()
+		self.w.e.code(exprFuncLit)
+		self.w.e.sync(pkgbits.syncFuncLit)
+		self.posOf(bl.syntax())
+		self.w.signature(sig)
+		self.w.e.bool(false)
+		self.w.e.len(len(b.closureVars))
+		for v in b.closureVars {
+			self.pos(bl.syntax().start())
+			self.useLocal(v)
+		}
+		self.w.e.reloc(pkgbits.sectionBody, body)
+	}
+
+	// todoLowered writes todo "msg": a call of the prelude's Gloss_todo,
+	// which panics; its value (result) is its type's zero value.
+	mut fn todoLowered(t ast.TodoExpr) {
+		val f = must(self.preludeObj("Gloss_todo"))
+		self.w.e.code(stmtExpr)
+		self.w.e.code(exprCall)
+		self.w.e.bool(false)
+		self.w.e.bool(false)
+		self.w.e.code(exprGlobal)
+		self.w.obj(f, nil)
+		self.posOf(t.syntax())
+		self.w.e.sync(pkgbits.syncMultiExpr)
+		self.w.e.bool(false)
+		self.w.e.len(1)
+		match t.message() {
+			Some(m) => self.convExpr(Some<types.Type>(types.String), m, true),
+			None => {
+				self.w.e.code(exprConst)
+				self.posOf(t.syntax())
+				self.w.typ(types.String)
+				self.w.e.value(constant.makeString(""))
+			},
+		}
+		self.w.e.bool(false)
+	}
+
+	// preludeObj returns an object of the prelude, gloss/core.
+	mut fn preludeObj(name string) ?types.Object {
+		var s = self.w.x.cur.scope.parent
+		for {
+			match s {
+				Some(sc) => {
+					if val Some(o) = sc.lookup(name) {
+						return Some(o)
+					}
+					s = sc.parent
+				},
+				None => return None,
+			}
+		}
+	}
 }
