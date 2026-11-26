@@ -167,8 +167,20 @@ extend B {
 		val en = must(enumOf(a.typ))
 		val ft = en.variants[i].fields[k].typ
 		val atoms = l.atoms[i][k]
+		if len(atoms) == 2 {
+			// A string in two slots, its data and length.
+			val data = self.fieldAccess(a, typePkg(a.typ), `_${atoms[0] - 1}`, l.slots[atoms[0] - 1], at)
+			val n = self.fieldAccess(a, typePkg(a.typ), `_${atoms[1] - 1}`, l.slots[atoms[1] - 1], at)
+			return Access(typ: ft, write: () => {
+				self.w.e.code(exprGlossStrHeader)
+				self.posOf(at)
+				data.write()
+				self.convHeader(at, types.U64, types.Int)
+				n.write()
+			})
+		}
 		if len(atoms) != 1 {
-			self.fail(at, "a pattern of a split string")
+			self.fail(at, "a pattern of a payload in several slots")
 		}
 		val st = l.slots[atoms[0] - 1]
 		val slot = self.fieldAccess(a, typePkg(a.typ), `_${atoms[0] - 1}`, st, at)
@@ -221,6 +233,11 @@ extend B {
 	mut fn exprPattern(p ast.Expr, a Access, m *PatMatch) {
 		match p {
 			Paren(pe) => self.exprPattern(must(pe.inner()), a, m),
+			List(le) => if val Some(_) = sliceElemOf(a.typ) {
+				self.exprListPattern(le, a, m)
+			} else {
+				m.conds.push(self.eqCond(a, p))
+			},
 			Name(n) => {
 				val tok = must(n.name())
 				if tok.text() == "_" {
@@ -353,7 +370,115 @@ extend B {
 				}
 				m.conds.push(() => self.writeOr(alts, p.syntax()))
 			},
+			List(lp) => self.listPattern(lp, a, m),
 			_ => self.fail(p.syntax(), "a pattern"),
+		}
+	}
+
+	// listPattern adds what [p0, p1, ...rest, pn] tests (the length) and
+	// declares (elements by index from either end, the rest a slice).
+	mut fn listPattern(lp ast.ListPat, a Access, m *PatMatch) {
+		val elems = lp.elements()
+		var restAt = -1
+		var restTok = Option<cst.SyntaxToken>.None
+		for i, e in elems {
+			if val Rest(rp) = e {
+				restAt = i
+				restTok = rp.name()
+			}
+		}
+		self.listMatch(lp.syntax(), len(elems), restAt, restTok, a, m, (i, ea) => self.pattern(elems[i], ea, m))
+	}
+
+	// exprListPattern is listPattern of a pattern written as a list
+	// expression ([_, "y"], [x, ...rest]).
+	mut fn exprListPattern(le ast.ListExpr, a Access, m *PatMatch) {
+		val elems = le.elements()
+		var restAt = -1
+		var restTok = Option<cst.SyntaxToken>.None
+		for i, e in elems {
+			if val Spread(sp) = e {
+				restAt = i
+				if val Some(Name(n)) = sp.value() {
+					restTok = n.name()
+				}
+			}
+		}
+		self.listMatch(le.syntax(), len(elems), restAt, restTok, a, m, (i, ea) => self.exprPattern(elems[i], ea, m))
+	}
+
+	mut fn listMatch(at cst.Node, count int, restAt int, restTok ?cst.SyntaxToken, a Access, m *PatMatch, sub fn(int, Access)) {
+		val n = switch { case restAt >= 0: count - 1; default: count }
+		val after = switch { case restAt >= 0: count - 1 - restAt; default: 0 }
+		val elem = must(sliceElemOf(a.typ))
+		val lenOf = () => {
+			self.w.e.code(exprCall)
+			self.w.e.bool(false)
+			self.w.e.bool(false)
+			self.w.e.code(exprGlobal)
+			self.w.obj(must(types.universeScope().lookup("len")), nil)
+			self.posOf(at)
+			self.w.e.sync(pkgbits.syncMultiExpr)
+			self.w.e.bool(false)
+			self.w.e.len(1)
+			a.write()
+			self.w.e.bool(false)
+		}
+		val intConst = (k int) => {
+			self.w.e.code(exprConst)
+			self.posOf(at)
+			self.w.typ(types.Int)
+			self.w.e.value(constant.makeInt64(i64(k)))
+		}
+		// len(a) == n, or >= n with a rest.
+		m.conds.push(() => {
+			self.w.e.code(exprBinaryOp)
+			self.op(switch { case restAt >= 0: opGe; default: opEq })
+			lenOf()
+			self.posOf(at)
+			intConst(n)
+		})
+		// len(a) - k
+		val fromEnd = (k int) => {
+			self.w.e.code(exprBinaryOp)
+			self.op(opSub)
+			lenOf()
+			self.posOf(at)
+			intConst(k)
+		}
+		for var i = 0; i < count; i++ {
+			if i == restAt {
+				if true {
+					if val Some(tok) = restTok {
+						if val Some(o) = self.def(tok) {
+							val rest = Access(typ: a.typ, write: () => {
+								self.w.e.code(exprSlice)
+								a.write()
+								self.posOf(at)
+								self.w.e.bool(true)
+								intConst(restAt)
+								self.w.e.bool(true)
+								fromEnd(after)
+								self.w.e.bool(false)
+							})
+							m.binds.push(Bind(v: o.(*types.Var), a: rest))
+						}
+					}
+				}
+				continue
+			}
+			val idx = switch { case restAt >= 0 && i > restAt: -(count - i); default: i }
+			val ea = Access(typ: elem, write: () => {
+				self.w.e.code(exprIndex)
+				a.write()
+				self.posOf(at)
+				if idx >= 0 {
+					intConst(idx)
+				} else {
+					fromEnd(-idx)
+				}
+			})
+			sub(i, ea)
 		}
 	}
 
@@ -651,11 +776,13 @@ extend B {
 	// ifVal writes if val P = v { ... } else { ... }.
 	mut fn ifVal(st ast.IfStmt, d ast.DeclareStmt) {
 		val value = d.values()[0]
-		val target = d.targets()[0]
-		val t = self.typeOf(value)
+		val t = defaultType(self.typeOf(value))
 		val tmp = self.newTemp(t, value.syntax())
 		var m = PatMatch()
-		self.exprPattern(target, self.localAccess(tmp), &m)
+		match d.listPattern() {
+			Some(lp) => self.pattern(lp, self.localAccess(tmp), &m),
+			None => self.exprPattern(d.targets()[0], self.localAccess(tmp), &m),
+		}
 		self.w.e.sync(pkgbits.syncIfStmt)
 		self.openScope(st.syntax().start())
 		self.posOf(st.syntax())
