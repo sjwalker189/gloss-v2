@@ -18,6 +18,14 @@ extend Checker {
 	// expr checks an expression, with the type the context expects of it
 	// (hint) if any, and returns what it is.
 	mut fn expr(e ast.Expr, hint ?types.Type) Operand {
+		val savedHint = self.hintOf
+		self.hintOf = hint
+		val x = self.expr0(e, hint)
+		self.hintOf = savedHint
+		return x
+	}
+
+	mut fn expr0(e ast.Expr, hint ?types.Type) Operand {
 		return match e {
 			Literal(l) => self.literal(l),
 			Name(n) => self.name(n),
@@ -37,6 +45,7 @@ extend Checker {
 			Range(r) => self.unsupported(r.syntax(), "range expressions"),
 			TypeValue(t) => typeOperand(self.typeOrInvalid(t.typ(), self.scope)),
 			Element(el) => self.unsupported(el.syntax(), "elements"),
+			_ => self.unsupported(e.syntax(), "this expression"),
 		}
 	}
 
@@ -103,7 +112,7 @@ extend Checker {
 		case syntax.TokenKind.False:
 			return constantOf(types.UntypedBool, constant.makeBool(false))
 		case syntax.TokenKind.Nil:
-			return Operand(mode: Mode.Value, typ: types.UntypedNil, val: None, obj: None, readonly: true)
+			return Operand(mode: Mode.Value, typ: types.UntypedNil, val: None, obj: None, readonly: true, inParam: false)
 		default:
 		}
 		return self.unsupported(l.syntax(), "this literal")
@@ -132,6 +141,15 @@ extend Checker {
 		if val Some((_, o)) = self.scope.lookupParent(name) {
 			return self.objOperand(o, t)
 		}
+		// A variant of the expected enum type: None where an Option is
+		// expected.
+		if val Some(h) = self.hintOf {
+			if val e, ok = h.underlying().(*types.Enum); ok {
+				if val Some(v) = e.variant(name) {
+					return self.variantValue(h, v)
+				}
+			}
+		}
 		self.errorTok(t, `undefined: ${name}`)
 		return invalid()
 	}
@@ -140,26 +158,39 @@ extend Checker {
 		self.uses[o] = true
 		switch typeof(o) {
 		case *types.Var:
-			return variable(o.typ, o.isVal || self.params[o])
+			if self.params[o] {
+				return paramVariable(o.typ, true)
+			}
+			return variable(o.typ, o.isVal)
 		case *types.Const:
-			return Operand(mode: Mode.Constant, typ: o.typ, val: Some(o.value), obj: Some<types.Object>(o), readonly: true)
+			return Operand(mode: Mode.Constant, typ: o.typ, val: Some(o.value), obj: Some<types.Object>(o), readonly: true, inParam: false)
 		case *types.TypeName:
 			return typeOperand(o.objType())
 		case *types.Func:
-			return Operand(mode: Mode.Value, typ: o.sig, val: None, obj: Some<types.Object>(o), readonly: true)
+			return Operand(mode: Mode.Value, typ: o.sig, val: None, obj: Some<types.Object>(o), readonly: true, inParam: false)
 		case *types.Builtin:
-			return Operand(mode: Mode.BuiltinMode, typ: types.Invalid, val: None, obj: Some<types.Object>(o), readonly: true)
+			return Operand(mode: Mode.BuiltinMode, typ: types.Invalid, val: None, obj: Some<types.Object>(o), readonly: true, inParam: false)
 		case *types.PkgName:
 			o.used = true
-			return Operand(mode: Mode.PkgMode, typ: types.Invalid, val: None, obj: Some<types.Object>(o), readonly: true)
+			return Operand(mode: Mode.PkgMode, typ: types.Invalid, val: None, obj: Some<types.Object>(o), readonly: true, inParam: false)
 		case *types.OverloadSet:
-			return Operand(mode: Mode.Value, typ: types.Invalid, val: None, obj: Some<types.Object>(o), readonly: true)
+			return Operand(mode: Mode.Value, typ: types.Invalid, val: None, obj: Some<types.Object>(o), readonly: true, inParam: false)
 		}
 		self.errorTok(at, `${at.text()} is not a value`)
 		return invalid()
 	}
 
 	mut fn tuple(t ast.TupleExpr, hint ?types.Type) Operand {
+		// (a, b) where a struct is expected constructs it.
+		if val Some(h) = hint {
+			if val st, ok = h.underlying().(*types.Struct); ok && len(st.fields) == len(t.elements()) {
+				for i, e in t.elements() {
+					val x = self.valueExpr(e, Some(st.fields[i].typ))
+					self.assign(x, st.fields[i].typ, e.syntax(), "struct value")
+				}
+				return value(h)
+			}
+		}
 		var want List<types.Type>
 		if val Some(h) = hint {
 			if val tt, ok = h.underlying().(*types.Tuple); ok {
@@ -616,26 +647,54 @@ extend Checker {
 			self.errorTok(t, `${x.typ.string()} has no variant or method ${name}`)
 			return invalid()
 		}
-		match types.lookup(x.typ, name) {
+		var sel = types.lookup(x.typ, name)
+		if val NoSel = sel {
+			// A slice or map value has the methods of the prelude's List
+			// and Map: [1, 2].map(f).
+			if val Some(lt) = self.preludeCollection(x.typ) {
+				sel = types.lookup(lt, name)
+			}
+		}
+		match sel {
 			FieldSel(fld, viaPointer) => {
 				if val Some(p) = fld.pkg {
 					if p != self.pkg && !fld.pub_ && p.gloss {
 						self.errorTok(t, `${name} is a private field of ${x.typ.string()}`)
 					}
 				}
-				return variable(fld.typ, x.readonly && !viaPointer)
+				// A field of a val can change; one of a parameter can't,
+				// unless it is reached through a pointer.
+				return paramVariable(fld.typ, x.inParam && !viaPointer)
 			},
 			MethodSel(m, _) => {
-				if m.mut_ && x.readonly && !types.isPointer(x.typ) {
+				if m.mut_ && x.inParam && !types.isPointer(x.typ) {
 					self.errorTok(t, `cannot call mut fn ${name} on ${must(base).syntax().text()}, which can't change`)
 				}
-				return Operand(mode: Mode.Value, typ: m.sig, val: None, obj: Some<types.Object>(m), readonly: true)
+				return Operand(mode: Mode.Value, typ: m.sig, val: None, obj: Some<types.Object>(m), readonly: true, inParam: false)
 			},
 			NoSel => {
 				self.errorTok(t, `${x.typ.string()} has no field or method ${name}`)
 				return invalid()
 			},
 		}
+	}
+
+	// preludeCollection returns List<T> for a []T, and Map<K, V> for a
+	// map<K, V>.
+	mut fn preludeCollection(t types.Type) ?types.Type {
+		if val Some(p) = self.prelude {
+			switch val u = t.underlying(); typeof(u) {
+			case *types.Slice:
+				if val Some(o) = p.scope.lookup("List") {
+					return Some(types.instantiate(o.objType(), [u.elem]))
+				}
+			case *types.MapType:
+				if val Some(o) = p.scope.lookup("Map") {
+					return Some(types.instantiate(o.objType(), [u.key, u.elem]))
+				}
+			}
+		}
+		return None
 	}
 
 	// variantValue is the operand T.V: a value of a unit variant, or the
@@ -645,7 +704,7 @@ extend Checker {
 			return value(enumType)
 		}
 		val sig = &types.Signature(params: v.fields, results: [&types.Var(name: "", typ: enumType)])
-		return Operand(mode: Mode.Value, typ: sig, val: None, obj: None, readonly: true)
+		return Operand(mode: Mode.Value, typ: sig, val: None, obj: None, readonly: true, inParam: false)
 	}
 }
 
