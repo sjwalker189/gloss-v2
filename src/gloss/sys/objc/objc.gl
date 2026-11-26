@@ -1,0 +1,313 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build darwin && arm64
+
+// Package objc calls Objective-C methods and C functions of macOS's
+// frameworks (AppKit, CoreGraphics) without cgo, for gloss/ui/gui. Calls
+// run on the system stack through the runtime (gloss_ffiCall), with
+// integer and pointer arguments in x0-x7 and floating-point ones (and
+// structs of them: points, sizes, rectangles) in d0-d7, as the arm64
+// C calling convention passes them.
+//
+// Importing objc locks the main goroutine to the main thread, where
+// AppKit must run.
+package objc
+
+import (
+	"internal/abi"
+	"runtime"
+	"unsafe"
+)
+
+//go:cgo_ldflag "-framework"
+//go:cgo_ldflag "AppKit"
+//go:cgo_ldflag "-framework"
+//go:cgo_ldflag "CoreGraphics"
+
+fn init() {
+	runtime.LockOSThread()
+}
+
+// An Id is an Objective-C object, or a CoreFoundation or CoreGraphics
+// reference: memory the garbage collector doesn't see.
+pub type Id uintptr
+
+// Nil is the nil object.
+pub const Nil Id = 0
+
+// A Sel is a method's selector.
+pub type Sel uintptr
+
+// Call is the struct the runtime's gloss_ffi_trampoline reads and writes.
+struct Call {
+	fn_ uintptr
+	x   [8]uintptr
+	d   [8]f64
+	r   [2]uintptr
+	f   [4]f64
+}
+
+// ffiCall is provided by the runtime (gloss_ffiCall).
+fn ffiCall(c unsafe.Pointer)
+
+// An Arg is an argument of a call.
+pub struct Arg {
+	float bool
+	x     uintptr
+	d     f64
+}
+
+// obj, num, flag and double make arguments.
+pub fn obj(o Id) Arg {
+	return Arg(float: false, x: uintptr(o), d: 0)
+}
+
+pub fn num(n int) Arg {
+	return Arg(float: false, x: uintptr(n), d: 0)
+}
+
+pub fn flag(b bool) Arg {
+	if b {
+		return num(1)
+	}
+	return num(0)
+}
+
+pub fn double(f f64) Arg {
+	return Arg(float: true, x: 0, d: f)
+}
+
+// bytes returns an argument pointing at the first byte of b, which must
+// stay alive and unmoved while C uses it (Gloss's collector moves
+// nothing).
+pub fn bytes(b []byte) Arg {
+	if len(b) == 0 {
+		return num(0)
+	}
+	return Arg(float: false, x: uintptr(unsafe.Pointer(&b[0])), d: 0)
+}
+
+// A Rect is a CGRect (NSRect): a point and a size, in points.
+pub struct Rect {
+	pub x f64
+	pub y f64
+	pub w f64
+	pub h f64
+}
+
+// rect returns the four arguments of a CGRect.
+pub fn rect(r Rect) []Arg {
+	return []Arg{double(r.x), double(r.y), double(r.w), double(r.h)}
+}
+
+// A Ret is what a call returned.
+pub struct Ret {
+	x0 uintptr
+	x1 uintptr
+	f  [4]f64
+
+	pub fn id() Id {
+		return Id(self.x0)
+	}
+
+	pub fn int() int {
+		return int(self.x0)
+	}
+
+	pub fn bool() bool {
+		return self.x0 & 0xff != 0
+	}
+
+	pub fn float() f64 {
+		return self.f[0]
+	}
+
+	// size returns a returned CGSize or CGPoint.
+	pub fn size() (f64, f64) {
+		return self.f[0], self.f[1]
+	}
+
+	pub fn rect() Rect {
+		return Rect{x: self.f[0], y: self.f[1], w: self.f[2], h: self.f[3]}
+	}
+}
+
+fn call(fn_ uintptr, args []Arg) Ret {
+	val c = &Call{}
+	c.fn_ = fn_
+	var nx = 0
+	var nd = 0
+	for a in args {
+		if a.float {
+			if nd == 8 {
+				panic("objc: more than 8 floating-point arguments")
+			}
+			c.d[nd] = a.d
+			nd++
+		} else {
+			if nx == 8 {
+				panic("objc: more than 8 integer arguments")
+			}
+			c.x[nx] = a.x
+			nx++
+		}
+	}
+	ffiCall(unsafe.Pointer(c))
+	return Ret{x0: c.r[0], x1: c.r[1], f: c.f}
+}
+
+var classes = map<string, Id>{}
+var sels = map<string, Sel>{}
+
+fn cstring(s string) []byte {
+	val b = make([]byte, len(s) + 1)
+	copy(b, s)
+	return b
+}
+
+// class returns the class with the name.
+pub fn class(name string) Id {
+	if val c, ok = classes[name]; ok {
+		return c
+	}
+	val b = cstring(name)
+	val c = call(abi.FuncPCABI0(objc_objc_getClass_trampoline), []Arg{bytes(b)}).id()
+	runtime.KeepAlive(b)
+	if c == Nil {
+		panic("objc: no class " + name)
+	}
+	classes[name] = c
+	return c
+}
+
+// sel returns the selector with the name.
+pub fn sel(name string) Sel {
+	if val s, ok = sels[name]; ok {
+		return s
+	}
+	val b = cstring(name)
+	val s = Sel(call(abi.FuncPCABI0(objc_sel_registerName_trampoline), []Arg{bytes(b)}).x0)
+	runtime.KeepAlive(b)
+	sels[name] = s
+	return s
+}
+
+// send sends the message sel, with the arguments, to recv.
+pub fn send(recv Id, sel_ string, args ...Arg) Ret {
+	var all = make([]Arg, 0, len(args) + 2)
+	all = append(all, obj(recv), Arg{float: false, x: uintptr(sel(sel_)), d: 0})
+	all = append(all, args...)
+	return call(abi.FuncPCABI0(objc_objc_msgSend_trampoline), all)
+}
+
+// sendClass sends the message sel to the class with the name.
+pub fn sendClass(name, sel_ string, args ...Arg) Ret {
+	return send(class(name), sel_, args...)
+}
+
+// str returns a new, autoreleased NSString of s.
+pub fn str(s string) Id {
+	val b = []byte(s)
+	val o = send(sendClass("NSString", "alloc").id(), "initWithBytes:length:encoding:", bytes(b), num(len(b)), num(4))
+	runtime.KeepAlive(b)
+	return send(o.id(), "autorelease").id()
+}
+
+// goString returns the text of the NSString o.
+pub fn goString(o Id) string {
+	if o == Nil {
+		return ""
+	}
+	val p = send(o, "UTF8String").x0
+	if p == 0 {
+		return ""
+	}
+	var n = 0
+	for *(*byte)(unsafe.Pointer(p + uintptr(n))) != 0 {
+		n++
+	}
+	return string(unsafe.Slice((*byte)(unsafe.Pointer(p)), n))
+}
+
+// retain and release retain and release an object.
+pub fn retain(o Id) Id {
+	return send(o, "retain").id()
+}
+
+pub fn release(o Id) {
+	if o != Nil {
+		send(o, "release")
+	}
+}
+
+// poolPush starts an autorelease pool; poolPop releases what was
+// autoreleased since.
+pub fn poolPush() Id {
+	return call(abi.FuncPCABI0(objc_objc_autoreleasePoolPush_trampoline), nil).id()
+}
+
+pub fn poolPop(p Id) {
+	call(abi.FuncPCABI0(objc_objc_autoreleasePoolPop_trampoline), []Arg{obj(p)})
+}
+
+// loadAppKit makes AppKit ready for use without an application bundle.
+pub fn loadAppKit() {
+	call(abi.FuncPCABI0(objc_NSApplicationLoad_trampoline), nil)
+}
+
+// ---- CoreGraphics ----
+
+// bitmapContext returns a CGBitmapContext drawing into pix, w×h pixels of
+// premultiplied RGBA, rows top to bottom. pix must stay alive while the
+// context does.
+pub fn bitmapContext(pix []byte, w, h int) Id {
+	val space = call(abi.FuncPCABI0(objc_CGColorSpaceCreateDeviceRGB_trampoline), nil).id()
+	// kCGImageAlphaPremultipliedLast, bytes in order R G B A.
+	val ctx = call(abi.FuncPCABI0(objc_CGBitmapContextCreate_trampoline), []Arg{
+		bytes(pix), num(w), num(h), num(8), num(4 * w), obj(space), num(1),
+	}).id()
+	call(abi.FuncPCABI0(objc_CGColorSpaceRelease_trampoline), []Arg{obj(space)})
+	return ctx
+}
+
+// contextRelease releases a CGContext.
+pub fn contextRelease(ctx Id) {
+	if ctx != Nil {
+		call(abi.FuncPCABI0(objc_CGContextRelease_trampoline), []Arg{obj(ctx)})
+	}
+}
+
+// contextImage returns a CGImage of the bitmap context's pixels now, to
+// release with imageRelease.
+pub fn contextImage(ctx Id) Id {
+	return call(abi.FuncPCABI0(objc_CGBitmapContextCreateImage_trampoline), []Arg{obj(ctx)}).id()
+}
+
+pub fn imageRelease(img Id) {
+	if img != Nil {
+		call(abi.FuncPCABI0(objc_CGImageRelease_trampoline), []Arg{obj(img)})
+	}
+}
+
+pub fn translate(ctx Id, x, y f64) {
+	call(abi.FuncPCABI0(objc_CGContextTranslateCTM_trampoline), []Arg{obj(ctx), double(x), double(y)})
+}
+
+pub fn scale(ctx Id, sx, sy f64) {
+	call(abi.FuncPCABI0(objc_CGContextScaleCTM_trampoline), []Arg{obj(ctx), double(sx), double(sy)})
+}
+
+pub fn saveState(ctx Id) {
+	call(abi.FuncPCABI0(objc_CGContextSaveGState_trampoline), []Arg{obj(ctx)})
+}
+
+pub fn restoreState(ctx Id) {
+	call(abi.FuncPCABI0(objc_CGContextRestoreGState_trampoline), []Arg{obj(ctx)})
+}
+
+pub fn clip(ctx Id, r Rect) {
+	val args = []Arg{obj(ctx)}
+	call(abi.FuncPCABI0(objc_CGContextClipToRect_trampoline), append(args, rect(r)...))
+}
