@@ -1,0 +1,214 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package check is glossc's type checker (doc/gloss/selfhost.md, M1): it
+// resolves a package's names and checks its declarations, over the
+// lossless syntax tree of cmd/glossc/cst, with the types of
+// cmd/glossc/types and imported packages read by cmd/glossc/importer.
+//
+// It is being built in steps. This file and resolve.gl are the resolver:
+// imports, package-level declarations, and the types of declarations
+// (struct fields, enum variants, interface methods, signatures).
+// Function bodies come next.
+package check
+
+import (
+	"../ast"
+	"../cst"
+	"../importer"
+	"../types"
+	"fmt"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+// A Diagnostic is an error found in a package.
+pub struct Diagnostic {
+	pub pos types.Pos
+	pub msg string
+
+	pub fn string() string {
+		return `${self.pos.string()}: ${self.msg}`
+	}
+}
+
+// A File is a source file of the package being checked.
+pub struct File {
+	pub name  string
+	pub src   string
+	pub tree  cst.Tree
+	pub root  ast.SourceFile
+	lines     List<u32> // offsets at which lines start
+	pub scope *types.Scope
+
+	// pos returns the position of a byte offset.
+	pub fn pos(off u32) types.Pos {
+		var lo = 0
+		var hi = len(self.lines)
+		for hi - lo > 1 {
+			val mid = (lo + hi) / 2
+			if self.lines[mid] <= off {
+				lo = mid
+			} else {
+				hi = mid
+			}
+		}
+		return types.Pos(file: self.name, line: lo + 1, col: int(off - self.lines[lo]) + 1)
+	}
+}
+
+// parseFile parses the source of a file.
+pub fn parseFile(name, src string) *File {
+	var lines List<u32> = [0]
+	for i, c in src {
+		if c == '\n' {
+			lines.push(u32(i + 1))
+		}
+	}
+	val tree = cst.parse(src)
+	return &File(name: name, src: src, tree: tree, root: ast.sourceFile(tree), lines: lines, scope: types.newScope(None))
+}
+
+// A Checker checks one package.
+pub struct Checker {
+	pub pkg   *types.Package
+	imp       *importer.Importer
+	prelude   ?*types.Package
+	files     List<*File>
+	pub diags List<Diagnostic>
+	// file is the file being checked.
+	file ?*File
+	// decls records the syntax of each package-level object.
+	decls Map<string, DeclInfo>
+
+	mut fn errorAt(f *File, off u32, msg string) {
+		self.diags.push(Diagnostic(pos: f.pos(off), msg: msg))
+	}
+
+	mut fn error(node cst.Node, msg string) {
+		if val Some(f) = self.file {
+			self.errorAt(f, node.start(), msg)
+		}
+	}
+
+	mut fn errorTok(t cst.SyntaxToken, msg string) {
+		if val Some(f) = self.file {
+			self.errorAt(f, t.start(), msg)
+		}
+	}
+
+	mut fn posOf(t cst.SyntaxToken) types.Pos {
+		if val Some(f) = self.file {
+			return f.pos(t.start())
+		}
+		return types.Pos()
+	}
+}
+
+// What the syntax of a package-level object is, to resolve it later.
+enum DeclInfo {
+	FnInfo(file *File, d ast.FnDecl)
+	StructInfo(file *File, d ast.StructDecl)
+	EnumInfo(file *File, d ast.EnumDecl)
+	InterfaceInfo(file *File, d ast.InterfaceDecl)
+	TypeInfo(file *File, d ast.TypeDecl)
+	ValueInfo(file *File, d ast.ValueDecl, isConst bool)
+}
+
+// checkFiles checks the files of the package with the import path. Its
+// name is its files' package clause, or else main if it declares fn
+// main, or else its directory's name.
+pub fn checkFiles(path string, files List<*File>, imp *importer.Importer) (*types.Package, List<Diagnostic>) {
+	val pkg = types.newPackage(path, packageName(path, files))
+	val c = &Checker(pkg: pkg, imp: imp, prelude: None, files: files, decls: {})
+	for f in files {
+		for e in f.tree.errors() {
+			c.errorAt(f, e.start, e.message)
+		}
+	}
+	match imp.importPkg("gloss/core") {
+		Ok(p) => {
+			c.prelude = Some(p)
+			pkg.scope.parent = Some(p.scope)
+		},
+		Err(e) => c.diags.push(Diagnostic(pos: types.Pos(), msg: `can't import the prelude: ${e}`)),
+	}
+	c.resolve()
+	c.diags.sort((a, b) => {
+		if a.pos.file != b.pos.file {
+			return strings.compare(a.pos.file, b.pos.file)
+		}
+		if a.pos.line != b.pos.line {
+			return a.pos.line - b.pos.line
+		}
+		return a.pos.col - b.pos.col
+	})
+	return pkg, c.diags
+}
+
+fn packageName(path string, files List<*File>) string {
+	for f in files {
+		if val Some(t) = f.root.packageName() {
+			return t.text()
+		}
+	}
+	for f in files {
+		for d in f.root.decls() {
+			if val ast.Decl.Fn(fd) = d {
+				if val Some(n) = fd.name() {
+					if n.text() == "main" {
+						return "main"
+					}
+				}
+			}
+		}
+	}
+	return strings.replaceAll(filepath.base(path), "-", "_")
+}
+
+// apiOf describes the pub API of a package, one object per line, sorted:
+// the form glossc's view of a package checked from source is compared
+// with its view of the same package read from export data.
+pub fn apiOf(pkg *types.Package) string {
+	var lines List<string>
+	for name in pkg.scope.names() {
+		if val Some(o) = pkg.scope.lookup(name) {
+			if !o.isPub() {
+				continue
+			}
+			lines.push(describe(o))
+		}
+	}
+	sort.strings(lines)
+	return strings.join(lines, "\n")
+}
+
+fn describe(o types.Object) string {
+	switch typeof(o) {
+	case *types.Func:
+		return "fn " + o.name + strings.trimPrefix(o.sig.string(), "fn")
+	case *types.TypeName:
+		val t = o.objType()
+		var s = "type " + o.name + " " + t.underlying().string()
+		if val n, ok = t.(*types.Named); ok {
+			var ms List<string>
+			for m in n.methods {
+				if m.pub_ {
+					ms.push(m.name + strings.trimPrefix(m.sig.string(), "fn"))
+				}
+			}
+			sort.strings(ms)
+			for m in ms {
+				s += "\n\tmethod " + m
+			}
+		}
+		return s
+	case *types.Const:
+		return "const " + o.name + " " + o.typ.string()
+	case *types.Var:
+		return "var " + o.name + " " + o.typ.string()
+	}
+	return fmt.sprintf("%T %s", o, o.objName())
+}

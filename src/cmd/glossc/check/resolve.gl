@@ -1,0 +1,494 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package check
+
+import (
+	"../ast"
+	"../cst"
+	"../importer"
+	"../types"
+	"strconv"
+	"strings"
+)
+
+extend Checker {
+	// resolve declares the package's imports and objects and resolves the
+	// types of its declarations.
+	mut fn resolve() {
+		for f in self.files {
+			self.file = Some(f)
+			f.scope.parent = Some(self.pkg.scope)
+			self.imports(f)
+			self.collect(f)
+		}
+		// Types first, then what refers to them.
+		for name in self.pkg.scope.names() {
+			if val Some(info) = self.decls.get(name) {
+				self.resolveType(name, info)
+			}
+		}
+		for name in self.pkg.scope.names() {
+			if val Some(info) = self.decls.get(name) {
+				self.resolveValue(name, info)
+			}
+		}
+		self.file = None
+	}
+
+	// imports declares the names a file's imports declare in its scope.
+	mut fn imports(f *File) {
+		for d in f.root.imports() {
+			val tok = d.path()
+			if val None = tok {
+				continue
+			}
+			var pathTok = cst.SyntaxToken()
+			if val Some(t) = tok {
+				pathTok = t
+			}
+			val path = strconv.unquote(pathTok.text()).unwrap("")
+			val pkg = self.importPath(path)
+			if val None = pkg {
+				self.errorTok(pathTok, `could not import ${path}`)
+				continue
+			}
+			val p = pkg.unwrap(self.pkg)
+			if d.wildcard() {
+				// import "p" as *: all of p's pub names.
+				for n in p.scope.names() {
+					if val Some(o) = p.scope.lookup(n) {
+						if o.isPub() {
+							f.scope.insert(o)
+						}
+					}
+				}
+				continue
+			}
+			val names = d.names()
+			if len(names) > 0 {
+				// import "p" as { a, b }
+				for n in names {
+					match p.scope.lookup(n.text()) {
+						Some(o) => {
+							if !o.isPub() {
+								self.errorTok(n, `${n.text()} is not pub in ${path}`)
+							}
+							f.scope.insert(o)
+						},
+						None => self.errorTok(n, `${path} has no ${n.text()}`),
+					}
+				}
+				continue
+			}
+			var name = p.name
+			if val Some(a) = d.alias() {
+				name = a.text()
+			}
+			val pn = &types.PkgName(name: name, imported: p, pos: self.posOf(pathTok))
+			if val Some(_) = f.scope.insert(pn) {
+				self.errorTok(pathTok, `${name} imported twice`)
+			}
+		}
+	}
+
+	// importPath imports a package: "strings" is Gloss's standard
+	// package if there is one, and Go's otherwise; "golang/p" is always
+	// Go's.
+	mut fn importPath(path string) ?*types.Package {
+		if val Some(rest) = strings.cutPrefix(path, "golang/") {
+			return okOf(self.imp.importPkg(rest))
+		}
+		if !strings.contains(path, ".") && !strings.hasPrefix(path, "gloss/") && !strings.hasPrefix(path, "cmd/") {
+			if val Some(p) = okOf(self.imp.importPkg("gloss/std/" + path)) {
+				return Some(p)
+			}
+		}
+		return okOf(self.imp.importPkg(path))
+	}
+
+	// collect declares a file's package-level objects.
+	mut fn collect(f *File) {
+		for d in f.root.decls() {
+			match d {
+				Fn(fd) => self.declare(fd.name(), DeclInfo.FnInfo(f, fd)),
+				Struct(sd) => self.declare(sd.name(), DeclInfo.StructInfo(f, sd)),
+				Enum(ed) => self.declare(ed.name(), DeclInfo.EnumInfo(f, ed)),
+				Interface(id) => self.declare(id.name(), DeclInfo.InterfaceInfo(f, id)),
+				Type(td) => self.declare(td.name(), DeclInfo.TypeInfo(f, td)),
+				Const(vd) => self.declare(vd.name(), DeclInfo.ValueInfo(f, vd, true)),
+				Var(vd) => self.declare(vd.name(), DeclInfo.ValueInfo(f, vd, false)),
+				Import(_) => {},
+			}
+		}
+	}
+
+	mut fn declare(nameTok ?cst.SyntaxToken, info DeclInfo) {
+		if val None = nameTok {
+			return
+		}
+		val tok = nameTok.unwrap(cst.SyntaxToken())
+		val name = tok.text()
+		if name == "" || name == "_" {
+			return
+		}
+		val pos = self.posOf(tok)
+		val o = self.newObject(name, pos, info)
+		if val Some(old) = self.pkg.scope.insert(o) {
+			self.errorTok(tok, `${name} redeclared in this package (other declaration at ${old.objPos().string()})`)
+			return
+		}
+		self.decls[name] = info
+	}
+
+	mut fn newObject(name string, pos types.Pos, info DeclInfo) types.Object {
+		switch info {
+		case .FnInfo(_, d):
+			return &types.Func(name: name, sig: &types.Signature(), pkg: Some(self.pkg), pos: pos, pub_: d.isPub())
+		case .StructInfo(_, d):
+			return self.newTypeName(name, pos, d.isPub())
+		case .EnumInfo(_, d):
+			return self.newTypeName(name, pos, d.isPub())
+		case .InterfaceInfo(_, d):
+			return self.newTypeName(name, pos, d.isPub())
+		case .TypeInfo(_, d):
+			return self.newTypeName(name, pos, d.isPub())
+		case .ValueInfo(_, d, isConst):
+			if isConst {
+				return &types.Const(name: name, typ: types.Invalid, pkg: Some(self.pkg), pos: pos, pub_: d.isPub())
+			}
+			return &types.Var(name: name, typ: types.Invalid, pkg: Some(self.pkg), pos: pos, pub_: d.isPub())
+		}
+		return &types.Var(name: name, typ: types.Invalid)
+	}
+
+	mut fn newTypeName(name string, pos types.Pos, pub_ bool) types.Object {
+		val tn = &types.TypeName(name: name, pkg: Some(self.pkg), pos: pos, pub_: pub_)
+		tn.typ = Some<types.Type>(&types.Named(obj: tn))
+		return tn
+	}
+
+	// resolveType resolves the type a type declaration declares.
+	mut fn resolveType(name string, info DeclInfo) {
+		val found = self.pkg.scope.lookup(name)
+		if val None = found {
+			return
+		}
+		val tn, ok = found.unwrap(nil).(*types.TypeName)
+		if !ok {
+			return
+		}
+		match info {
+			StructInfo(f, d) => {
+				self.file = Some(f)
+				val named = tn.objType().(*types.Named)
+				val sc = self.genericScope(f.scope, d.genericParams(), Some(named))
+				val s = &types.Struct()
+				for fd in d.fields() {
+					if val Some(n) = fd.name() {
+						s.fields.push(&types.Var(name: n.text(), typ: self.typeOrInvalid(fd.typ(), sc), pkg: Some(self.pkg), pos: self.posOf(n), pub_: fd.isPub(), isField: true))
+					}
+				}
+				named.under = Some<types.Type>(s)
+				self.methods(named, d.syntax(), sc)
+			},
+			EnumInfo(f, d) => {
+				self.file = Some(f)
+				val named = tn.objType().(*types.Named)
+				val sc = self.genericScope(f.scope, d.genericParams(), Some(named))
+				val e = &types.Enum()
+				for v in d.variants() {
+					val vn = v.name()
+					if val None = vn {
+						continue
+					}
+					var vname = ""
+					if val Some(t) = vn {
+						vname = t.text()
+					}
+					val variant = &types.Variant(name: vname, kind: types.VariantKind.Unit)
+					for pf in v.payload() {
+						var fname = ""
+						variant.kind = types.VariantKind.TupleVariant
+						if val Some(t) = pf.name {
+							fname = t.text()
+							variant.kind = types.VariantKind.StructVariant
+						}
+						variant.fields.push(&types.Var(name: fname, typ: self.typeOrInvalid(pf.typ, sc)))
+					}
+					e.variants.push(variant)
+				}
+				named.under = Some<types.Type>(e)
+				self.methods(named, d.syntax(), sc)
+			},
+			InterfaceInfo(f, d) => {
+				self.file = Some(f)
+				val named = tn.objType().(*types.Named)
+				val sc = self.genericScope(f.scope, d.genericParams(), Some(named))
+				val iface = &types.Interface()
+				for m in d.methods() {
+					if val Some(n) = m.name() {
+						iface.methods.push(&types.Func(name: n.text(), sig: self.signature(m, sc, None), pkg: Some(self.pkg), pos: self.posOf(n), pub_: d.isPub() || m.isPub()))
+					}
+				}
+				for e in d.embeds() {
+					iface.embeddeds.push(self.typeOf(e, sc))
+				}
+				named.under = Some<types.Type>(iface)
+			},
+			TypeInfo(f, d) => {
+				self.file = Some(f)
+				if d.isAlias() {
+					val a = &types.Alias(obj: tn, rhs: types.Invalid)
+					tn.typ = Some<types.Type>(a)
+					a.rhs = self.typeOrInvalid(d.typ(), f.scope)
+					return
+				}
+				val named = tn.objType().(*types.Named)
+				val sc = self.genericScope(f.scope, d.genericParams(), Some(named))
+				named.under = Some(self.typeOrInvalid(d.typ(), sc).underlying())
+			},
+			_ => {},
+		}
+	}
+
+	// resolveValue resolves the type of a function, or of a constant or
+	// variable declared with one.
+	mut fn resolveValue(name string, info DeclInfo) {
+		val found = self.pkg.scope.lookup(name)
+		if val None = found {
+			return
+		}
+		val o = found.unwrap(nil)
+		match info {
+			FnInfo(f, d) => {
+				self.file = Some(f)
+				if val fn_, ok = o.(*types.Func); ok {
+					fn_.sig = self.signature(d, f.scope, None)
+				}
+			},
+			ValueInfo(f, d, _) => {
+				self.file = Some(f)
+				if val Some(t) = d.typ() {
+					val typ = self.typeOf(t, f.scope)
+					switch typeof(o) {
+					case *types.Var:
+						o.typ = typ
+					case *types.Const:
+						o.typ = typ
+					}
+				}
+			},
+			_ => {},
+		}
+	}
+
+	// genericScope returns a scope declaring the type parameters, and
+	// records them as the generic type's.
+	mut fn genericScope(parent *types.Scope, params List<ast.GenericParam>, named ?*types.Named) *types.Scope {
+		if len(params) == 0 {
+			return parent
+		}
+		val sc = types.newScope(Some(parent))
+		var tps List<*types.TypeParam>
+		for i, p in params {
+			if val Some(n) = p.name() {
+				val tn = &types.TypeName(name: n.text(), pkg: Some(self.pkg), pos: self.posOf(n))
+				val tp = &types.TypeParam(obj: tn, index: i, constraint: types.AnyType)
+				tn.typ = Some<types.Type>(tp)
+				sc.insert(tn)
+				tps.push(tp)
+			}
+		}
+		for i, p in params {
+			if val Some(c) = p.constraint() {
+				if i < len(tps) {
+					tps[i].constraint = self.typeOf(c, sc)
+				}
+			}
+		}
+		if val Some(n) = named {
+			n.tparams = tps
+		}
+		return sc
+	}
+
+	// methods declares the methods written in a type's braces.
+	mut fn methods(named *types.Named, node cst.Node, sc *types.Scope) {
+		for m in node.childrenOf(cst.NodeKind.FnDecl) {
+			val d = ast.decl(m)
+			if val Some(ast.Decl.Fn(fd)) = d {
+				self.method(named, fd, sc)
+			}
+		}
+	}
+
+	mut fn method(named *types.Named, fd ast.FnDecl, sc *types.Scope) {
+		{
+			if val Some(n) = fd.name() {
+				var recvType types.Type = named
+				if len(named.tparams) > 0 {
+					var targs List<types.Type>
+					for tp in named.tparams {
+						targs.push(tp)
+					}
+					recvType = types.instantiate(named, targs)
+				}
+				if fd.isMut() {
+					recvType = &types.Pointer(elem: recvType)
+				}
+				val recv = &types.Var(name: "self", typ: recvType, pkg: Some(self.pkg))
+				val f = &types.Func(name: n.text(), sig: self.signature(fd, sc, Some(recv)), pkg: Some(self.pkg), pos: self.posOf(n), pub_: fd.isPub(), mut_: fd.isMut())
+				if val Some(_) = named.method(f.name) {
+					self.errorTok(n, `${named.obj.name} has two methods named ${f.name}`)
+					return
+				}
+				named.methods.push(f)
+			}
+		}
+	}
+
+	// signature resolves a function's signature.
+	mut fn signature(d ast.FnDecl, scope *types.Scope, recv ?*types.Var) *types.Signature {
+		val sc = self.genericScope(scope, d.genericParams(), None)
+		val sig = &types.Signature(recv: recv)
+		if sc != scope {
+			for name in sc.names() {
+				if val Some(o) = sc.lookup(name) {
+					if val tn, ok = o.(*types.TypeName); ok {
+						if val tp, ok = tn.objType().(*types.TypeParam); ok {
+							sig.tparams.push(tp)
+						}
+					}
+				}
+			}
+			sig.tparams.sort((a, b) => a.index - b.index)
+		}
+		// In a group a, b int, the type is the last one's.
+		val params = d.params()
+		var pending List<*types.Var>
+		for p in params {
+			var name = ""
+			if val Some(t) = p.name() {
+				name = t.text()
+			}
+			val v = &types.Var(name: name, typ: types.Invalid, pkg: Some(self.pkg))
+			pending.push(v)
+			if val Some(t) = p.typ() {
+				val typ = self.typeOf(t, sc)
+				for q in pending {
+					q.typ = typ
+				}
+				sig.params.push(...pending)
+				pending = nil
+			}
+		}
+		sig.params.push(...pending)
+		if val Some(r) = d.returnType() {
+			match r {
+				Tuple(t) => for e in t.elements() {
+					sig.results.push(&types.Var(name: "", typ: self.typeOf(e, sc)))
+				},
+				_ => sig.results.push(&types.Var(name: "", typ: self.typeOf(r, sc))),
+			}
+		}
+		return sig
+	}
+
+	mut fn typeOrInvalid(t ?ast.TypeRef, scope *types.Scope) types.Type {
+		if val Some(r) = t {
+			return self.typeOf(r, scope)
+		}
+		return types.Invalid
+	}
+
+	// typeOf resolves a type written in the scope.
+	mut fn typeOf(t ast.TypeRef, scope *types.Scope) types.Type {
+		match t {
+			Name(n) => return self.namedType(n, scope),
+			Slice(s) => {
+				val elem = self.typeOrInvalid(s.elem(), scope)
+				if val Some(len) = s.length() {
+					return &types.Array(len: self.constLen(len), elem: elem)
+				}
+				return &types.Slice(elem: elem)
+			},
+			Pointer(p) => return &types.Pointer(elem: self.typeOrInvalid(p.elem(), scope)),
+			Fn(f) => {
+				val sig = &types.Signature()
+				for p in f.params() {
+					sig.params.push(&types.Var(name: "", typ: self.typeOf(p, scope)))
+				}
+				if val Some(r) = f.result() {
+					sig.results.push(&types.Var(name: "", typ: self.typeOf(r, scope)))
+				}
+				return sig
+			},
+			Tuple(tt) => return &types.Tuple(elems: tt.elements().map(e => self.typeOf(e, scope)).collect()),
+		}
+	}
+
+	// namedType resolves a type name: T, pkg.T, T<A, B>, map<K, V>.
+	mut fn namedType(n ast.NameType, scope *types.Scope) types.Type {
+		val path = n.path()
+		val args = n.args().map(a => self.typeOf(a, scope)).collect()
+		if len(path) == 0 {
+			self.error(n.syntax(), "missing type name")
+			return types.Invalid
+		}
+		var obj ?types.Object = None
+		if len(path) == 1 {
+			val name = path[0].text()
+			if name == "map" && len(args) == 2 {
+				return &types.MapType(key: args[0], elem: args[1])
+			}
+			if val Some((_, o)) = scope.lookupParent(name) {
+				obj = Some(o)
+			}
+		} else {
+			if val Some((_, o)) = scope.lookupParent(path[0].text()) {
+				if val pn, ok = o.(*types.PkgName); ok {
+					pn.used = true
+					obj = pn.imported.scope.lookup(path[1].text())
+				}
+			}
+		}
+		val last = path[len(path) - 1]
+		if val None = obj {
+			self.errorTok(last, `undefined: ${strings.join(path.map(t => t.text()).collect(), ".")}`)
+			return types.Invalid
+		}
+		val o = obj.unwrap(nil)
+		if val tn, ok = o.(*types.TypeName); ok {
+			val t = tn.objType()
+			if len(args) > 0 {
+				return types.instantiate(t, args)
+			}
+			return t
+		}
+		self.errorTok(last, `${last.text()} is not a type`)
+		return types.Invalid
+	}
+
+	// constLen returns the length of an array type: a constant integer.
+	mut fn constLen(e ast.Expr) i64 {
+		val text = strings.trimSpace(e.syntax().text())
+		val r = strconv.parseInt(text, 0, 64)
+		if val Err(_) = r {
+			self.error(e.syntax(), `array length ${text} is not a constant integer (not yet supported)`)
+			return 0
+		}
+		return r.unwrap(0)
+	}
+}
+
+var _ = importer.glossName
+
+// okOf returns the value of r, or None if it is an error.
+fn okOf<T any>(r Result<T, error>) ?T {
+	if val Ok(v) = r {
+		return Some(v)
+	}
+	return None
+}
