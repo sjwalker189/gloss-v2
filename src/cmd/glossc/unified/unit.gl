@@ -29,12 +29,14 @@ pub struct Unit {
 	info  check.Info
 	// The declaration of each function and method, and its file's index.
 	decls Map<*types.Func, (ast.FnDecl, int)>
+	// The default values of struct fields, and their files' indices.
+	fieldDefaults Map<*types.Var, (ast.Expr, int)>
 }
 
 // writeUnit returns the unit of the checked package, whose files are in
 // dir.
 pub fn writeUnit(pkg *types.Package, info check.Info, dir string) string {
-	val u = &Unit(info: info, decls: {})
+	val u = &Unit(info: info, decls: {}, fieldDefaults: {})
 	for i, f in info.files {
 		for d in f.root.decls() {
 			u.collect(pkg, d, i)
@@ -81,10 +83,31 @@ extend Unit {
 					}
 				}
 			},
-			Struct(sd) => self.methods(pkg, sd.name(), sd.methods(), file),
+			Struct(sd) => {
+				self.methods(pkg, sd.name(), sd.methods(), file)
+				self.defaults(pkg, sd, file)
+			},
 			Enum(ed) => self.methods(pkg, ed.name(), ed.methods(), file),
 			Type(td) => self.methods(pkg, td.name(), td.methods(), file),
 			_ => {},
+		}
+	}
+
+	mut fn defaults(pkg *types.Package, sd ast.StructDecl, file int) {
+		if val Some(n) = sd.name() {
+			if val Some(o) = pkg.scope.lookup(n.text()) {
+				if val st, ok = o.objType().underlying().(*types.Struct); ok {
+					for fd in sd.fields() {
+						if val Some(dv) = fd.defaultValue() {
+							for name in fd.names() {
+								if val Some(f) = st.field(name.text()) {
+									self.fieldDefaults[f] = (dv, file)
+								}
+							}
+						}
+					}
+				}
+			}
 		}
 	}
 
@@ -295,7 +318,7 @@ struct B {
 		// varDictIndex: not a derived type
 		val r = self.w.x.typIdx(v.typ, self.w.dict)
 		if self.w.e.bool(r.derived) {
-			self.fail(cst.Node(), "a local of a derived type")
+			panic(`unified: ${v.name}, a local of a generic type, not written yet`)
 		}
 		self.locals[v] = idx
 	}
@@ -376,6 +399,11 @@ struct B {
 				self.w.e.code(stmtFor)
 				self.forStmt(st)
 			},
+			Switch(sw) => {
+				self.w.e.code(stmtSwitch)
+				self.switchStmt(sw)
+			},
+			Decl(d) => self.localDecl(d),
 			Break(j) => self.branch(j, opBreak),
 			Continue(j) => self.branch(j, opContinue),
 			_ => self.fail(s.syntax(), "a statement"),
@@ -439,8 +467,14 @@ struct B {
 		if consts {
 			return // val n = 4: a constant, nothing to run
 		}
+		self.defineVars(d.syntax(), vars, values)
+	}
+
+	// defineVars writes the declaration of vars with values (none: their
+	// zero values).
+	mut fn defineVars(at cst.Node, vars List<*types.Var>, values List<ast.Expr>) {
 		self.w.e.code(stmtAssign)
-		self.posOf(d.syntax())
+		self.posOf(at)
 		self.w.e.len(len(vars))
 		for v in vars {
 			if v.name == "_" {
@@ -460,12 +494,12 @@ struct B {
 			self.w.e.len(len(vars))
 			for v in vars {
 				self.w.e.code(exprZero)
-				self.posOf(d.syntax())
+				self.posOf(at)
 				self.w.typ(v.typ)
 			}
 			return
 		}
-		self.multiExpr(d.syntax(), i => switch { case vars[i].name == "_": Option<types.Type>.None; default: Some(vars[i].typ) }, values)
+		self.multiExpr(at, i => switch { case vars[i].name == "_": Option<types.Type>.None; default: Some(vars[i].typ) }, values)
 	}
 
 	mut fn assignStmt(a ast.AssignStmt) {
@@ -536,7 +570,8 @@ struct B {
 
 	mut fn forStmt(st ast.ForStmt) {
 		if st.isRange() {
-			self.fail(st.syntax(), "a range loop")
+			self.rangeFor(st)
+			return
 		}
 		self.w.e.sync(pkgbits.syncForStmt)
 		self.openScope(st.syntax().start())
@@ -646,6 +681,7 @@ struct B {
 				}
 			},
 			Field(f) => self.fieldExpr(f),
+			List(l) => self.listLit(l),
 			Call(c) => self.call(c),
 			Binary(b) => self.binary(b),
 			Prefix(p) => {
@@ -737,72 +773,6 @@ struct B {
 		self.convExpr(common, x, true)
 		self.posOf(b.syntax())
 		self.convExpr(common, y, true)
-	}
-
-	mut fn call(c ast.CallExpr) {
-		val callee = must(c.callee())
-		val ctv = self.tv(callee)
-		val args = c.args()
-		if ctv.mode == check.Mode.TypeExpr {
-			// A conversion: T(x).
-			if len(args) != 1 {
-				self.fail(c.syntax(), "a constructor")
-			}
-			self.convExpr(Some(ctv.typ), must(args[0].value()), false)
-			return
-		}
-		if ctv.mode == check.Mode.BuiltinMode {
-			self.fail(c.syntax(), "a builtin's call")
-		}
-		val sig, isSig = ctv.typ.underlying().(*types.Signature)
-		if !isSig {
-			self.fail(c.syntax(), "a call of a non-function")
-		}
-		self.w.e.code(exprCall)
-		// Method calls: x.m(...)
-		if val Field(f) = callee {
-			val base = must(f.base())
-			var isPkg = false
-			if val Name(n) = base {
-				if val Some(o) = self.use(must(n.name())) {
-					if val _, ok = o.(*types.PkgName); ok {
-						isPkg = true
-					}
-				}
-			}
-			if !isPkg {
-				if val MethodSel(_, _) = types.lookup(self.typeOf(base), must(f.field()).text()) {
-					self.fail(c.syntax(), "a method call")
-				}
-			}
-		}
-		self.w.e.bool(false) // not a method call
-		self.w.e.bool(false) // not an instance
-		self.expr(callee)
-		self.posOf(c.syntax())
-		var hasDots = false
-		var values List<ast.Expr>
-		for a in args {
-			if val Some(_) = a.label() {
-				self.fail(c.syntax(), "a labeled argument")
-			}
-			match a.value() {
-				Some(Spread(s)) => {
-					hasDots = true
-					values.push(must(s.value()))
-				},
-				Some(v) => values.push(v),
-				None => {},
-			}
-		}
-		val params = sig.params
-		self.multiExpr(c.syntax(), i => {
-			if sig.variadic && !hasDots && i >= len(params) - 1 {
-				return Some(must(sliceElemOf(params[len(params) - 1].typ)))
-			}
-			return Some(params[i].typ)
-		}, values)
-		self.w.e.bool(hasDots)
 	}
 }
 

@@ -1,0 +1,621 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package unified
+
+// Calls, constructions, literals, range loops and switches.
+
+import (
+	"../ast"
+	"../check"
+	"../cst"
+	"../types"
+	"go/constant"
+	"internal/pkgbits"
+)
+
+extend B {
+	// localDecl writes a declaration in a function: var x T = v.
+	mut fn localDecl(d ast.Decl) {
+		match d {
+			Var(vd) => {
+				var vars List<*types.Var>
+				for tok in vd.names() {
+					match self.def(tok) {
+						Some(o) => {
+							if val v, ok = o.(*types.Var); ok {
+								vars.push(v)
+							}
+						},
+						None => vars.push(&types.Var(name: "_", typ: types.Invalid)),
+					}
+				}
+				self.defineVars(vd.syntax(), vars, vd.values())
+			},
+			Const(_) => {}, // constants: nothing to run
+			_ => self.fail(d.syntax(), "a local declaration"),
+		}
+	}
+
+	// listLit writes [a, b, c]: a slice (or array) of its values.
+	mut fn listLit(l ast.ListExpr) {
+		val t = self.typeOf(ast.Expr.List(l))
+		val elem = switch val u = t.underlying(); typeof(u) {
+			case *types.Slice: u.elem
+			case *types.Array: u.elem
+			default: types.Invalid
+		}
+		if elem == types.Invalid {
+			self.fail(l.syntax(), "a list of another type")
+		}
+		val elems = l.elements()
+		for e in elems {
+			if val Spread(_) = e {
+				self.fail(l.syntax(), "a list with a spread")
+			}
+		}
+		self.w.e.code(exprCompLit)
+		self.w.e.sync(pkgbits.syncCompLit)
+		self.posOf(l.syntax())
+		self.w.typ(t)
+		self.w.e.int(len(elems))
+		for e in elems {
+			self.convExpr(Some(elem), e, true)
+		}
+	}
+
+	// construct writes T(f: v, ...) or T(v, ...): a struct value. Fields
+	// left out have their default values, or their zero values.
+	mut fn construct(c ast.CallExpr, t types.Type, st *types.Struct) {
+		val args = c.args()
+		var labeled = false
+		for a in args {
+			if val Some(_) = a.label() {
+				labeled = true
+			}
+			if val Some(Spread(_)) = a.value() {
+				self.fail(c.syntax(), "a construction with a spread")
+			}
+		}
+		self.w.e.code(exprCompLit)
+		self.w.e.sync(pkgbits.syncCompLit)
+		self.posOf(c.syntax())
+		self.w.typ(t)
+		if !labeled && len(args) == len(st.fields) && len(args) > 0 {
+			self.w.e.int(len(args))
+			for i, a in args {
+				self.posOf(a.syntax())
+				self.convExpr(Some(st.fields[i].typ), must(a.value()), true)
+			}
+			return
+		}
+		// By field: those given, then the defaults of those left out.
+		var given Map<string, ast.Arg> = {}
+		for a in args {
+			if val Some(l) = a.label() {
+				given[l.text()] = a
+			}
+		}
+		var n = len(given)
+		for f in st.fields {
+			if val None = given.get(f.name) {
+				if val Some(_) = self.u.fieldDefaults.get(origField(t, f)) {
+					n++
+				}
+			}
+		}
+		self.w.e.int(-n)
+		for i, f in st.fields {
+			match given.get(f.name) {
+				Some(a) => {
+					self.posOf(a.syntax())
+					self.w.e.int(i)
+					self.convExpr(Some(f.typ), must(a.value()), true)
+				},
+				None => if val Some((dv, file)) = self.u.fieldDefaults.get(origField(t, f)) {
+					self.posOf(c.syntax())
+					self.w.e.int(i)
+					val saved = self.file
+					self.file = file
+					self.convExpr(Some(f.typ), dv, true)
+					self.file = saved
+				},
+			}
+		}
+	}
+
+	mut fn call(c ast.CallExpr) {
+		val callee = must(c.callee())
+		val ctv = self.tv(callee)
+		val args = c.args()
+		if ctv.mode == check.Mode.TypeExpr {
+			val t = self.typeOf(ast.Expr.Call(c))
+			if val st, ok = t.underlying().(*types.Struct); ok {
+				if len(args) != 1 || isLabeledArg(args[0]) || !types.identical(t, self.typeOf(must(args[0].value()))) && !convertibleStruct(self.typeOf(must(args[0].value())), st) {
+					self.construct(c, t, st)
+					return
+				}
+			}
+			if len(args) == 0 {
+				self.w.e.code(exprZero)
+				self.posOf(c.syntax())
+				self.w.typ(t)
+				return
+			}
+			if len(args) != 1 {
+				self.fail(c.syntax(), "a conversion of several values")
+			}
+			self.convExpr(Some(t), must(args[0].value()), false)
+			return
+		}
+		if ctv.mode == check.Mode.BuiltinMode {
+			self.builtinCall(c)
+			return
+		}
+		val sig, isSig = ctv.typ.underlying().(*types.Signature)
+		if !isSig {
+			self.fail(c.syntax(), "a call of a non-function")
+		}
+		self.w.e.code(exprCall)
+		var decl = Option<Callee>.None
+		var written = false
+		if val Field(f) = callee {
+			val base = must(f.base())
+			if !self.isPkgName(base) {
+				if val MethodSel(m, _) = types.lookup(self.typeOf(base), must(f.field()).text()) {
+					self.w.e.bool(true) // a method call
+					self.methodCallee(f, base, m)
+					decl = Some(Callee(f: m, decl: self.declOf(m)))
+					written = true
+				}
+			} else if val Some(o) = self.fieldObj(f) {
+				if val fn_, ok = o.(*types.Func); ok {
+					decl = Some(Callee(f: fn_, decl: self.declOf(fn_)))
+				}
+			}
+		}
+		if !written {
+			if val Name(n) = callee {
+				if val Some(o) = self.use(must(n.name())) {
+					if val fn_, ok = o.(*types.Func); ok {
+						decl = Some(Callee(f: fn_, decl: self.declOf(fn_)))
+					}
+				}
+			}
+			self.w.e.bool(false) // not a method call
+			self.w.e.bool(false) // not an instance
+			self.expr(callee)
+		}
+		self.posOf(c.syntax())
+		self.args(c, sig, decl)
+	}
+
+	// args writes a call's arguments in its parameters' order: labeled
+	// ones by their labels, left out ones by their defaults.
+	mut fn args(c ast.CallExpr, sig *types.Signature, decl ?Callee) {
+		val params = sig.params
+		var hasDots = false
+		var positional List<ast.Expr>
+		var labeled Map<string, ast.Expr> = {}
+		for a in c.args() {
+			match a.value() {
+				Some(Spread(s)) => {
+					hasDots = true
+					positional.push(must(s.value()))
+				},
+				Some(v) => match a.label() {
+					Some(l) => {
+						labeled[l.text()] = v
+					},
+					None => positional.push(v),
+				},
+				None => {},
+			}
+		}
+		if len(labeled) == 0 && !params.any(p => p.hasDefault) {
+			self.multiExpr(c.syntax(), i => {
+				if sig.variadic && !hasDots && i >= len(params) - 1 {
+					return Some(must(sliceElemOf(params[len(params) - 1].typ)))
+				}
+				return Some(params[i].typ)
+			}, positional)
+			self.w.e.bool(hasDots)
+			return
+		}
+		// Each parameter's value, in order.
+		self.w.e.sync(pkgbits.syncMultiExpr)
+		self.w.e.bool(false)
+		var n = len(params)
+		if sig.variadic && !hasDots {
+			n = len(params) - 1 + max(0, len(positional) - (len(params) - 1))
+		}
+		self.w.e.len(n)
+		var next = 0
+		for i, p in params {
+			if sig.variadic && !hasDots && i == len(params) - 1 {
+				val elem = must(sliceElemOf(p.typ))
+				for next < len(positional) {
+					self.convExpr(Some(elem), positional[next], true)
+					next++
+				}
+				break
+			}
+			if next < len(positional) {
+				self.convExpr(Some(p.typ), positional[next], true)
+				next++
+				continue
+			}
+			val label = switch { case len(p.name) > 0 && p.name[len(p.name) - 1] == '_': p.name[:len(p.name) - 1]; default: p.name }
+			if val Some(v) = labeled.get(label) ?? labeled.get(p.name) {
+				self.convExpr(Some(p.typ), v, true)
+				continue
+			}
+			self.defaultArg(c, i, p, decl)
+		}
+		self.w.e.bool(hasDots)
+	}
+
+	// defaultArg writes the default value of parameter i.
+	mut fn defaultArg(c ast.CallExpr, i int, p *types.Var, decl ?Callee) {
+		if val Some(cal) = decl {
+			val f = cal.f
+			val d = cal.decl
+			// A function of this package: its declaration's default.
+			if val Some(fd) = d {
+				val ps = fd.params()
+				if i < len(ps) {
+					if val Some(dv) = ps[i].defaultValue() {
+						val _, file = must(self.u.decls.get(f))
+						val saved = self.file
+						self.file = file
+						self.convExpr(Some(p.typ), dv, true)
+						self.file = saved
+						return
+					}
+				}
+			}
+			// Another package's: its constant GlossDefault_f_p.
+			if val Some(pkg) = f.pkg {
+				var name = "GlossDefault_" + exportName(f) + "_" + p.name
+				if val Some(r) = f.sig.recv {
+					name = "GlossDefault_" + recvTypeName(r.typ) + "_" + goName(f.name, f.pub_) + "_" + p.name
+				}
+				if val Some(o) = pkg.scope.lookup(name) {
+					if val k, ok = o.(*types.Const); ok {
+						self.w.e.code(exprConst)
+						self.posOf(c.syntax())
+						self.w.typ(p.typ)
+						self.w.e.value(k.value)
+						return
+					}
+				}
+			}
+		}
+		self.fail(c.syntax(), `the default of ${p.name}`)
+	}
+
+	mut fn declOf(f *types.Func) ?ast.FnDecl {
+		if val Some((d, _)) = self.u.decls.get(f) {
+			return Some(d)
+		}
+		return None
+	}
+
+	mut fn isPkgName(e ast.Expr) bool {
+		if val Name(n) = e {
+			if val Some(o) = self.use(must(n.name())) {
+				if val _, ok = o.(*types.PkgName); ok {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	// fieldObj returns the object pkg.Name denotes.
+	mut fn fieldObj(f ast.FieldExpr) ?types.Object {
+		if val Name(n) = must(f.base()) {
+			if val Some(o) = self.use(must(n.name())) {
+				if val pn, ok = o.(*types.PkgName); ok {
+					return pn.imported.scope.lookup(must(f.field()).text())
+				}
+			}
+		}
+		return None
+	}
+
+	// methodCallee writes x.m of a call x.m(...): the receiver, adjusted
+	// to the method's (&x for a mut fn, *x for a value method of a
+	// pointer), and the method.
+	mut fn methodCallee(f ast.FieldExpr, base ast.Expr, m *types.Func) {
+		val bt = self.typeOf(base)
+		val recv = must(m.sig.recv).typ
+		var generic = len(m.sig.tparams) > 0
+		if val Some(n) = recvNamed(recv) {
+			generic = generic || len(n.tparams) > 0
+		}
+		if generic {
+			self.fail(f.syntax(), "a generic method's call")
+		}
+		self.w.e.code(exprRecv)
+		self.expr(base)
+		self.posOf(f.syntax())
+		self.w.e.len(0) // no embedded fields
+		var typ = bt
+		if self.w.e.bool(isPtrTo(bt, recv)) {
+			typ = recv // dereference
+		} else if self.w.e.bool(isPtrTo(recv, bt)) {
+			typ = recv // address
+		}
+		self.w.typ(typ)
+		self.w.e.bool(false) // not a generic method
+		self.w.typ(m.sig)
+		self.posOf(f.syntax())
+		self.w.ident(pkgbits.syncSelector, m.pkg, goName(m.name, m.pub_ || types.isInterface(typ)))
+		self.w.e.bool(false) // not a type parameter's
+		self.w.e.bool(false) // no dynamic subdictionary
+		self.w.e.bool(false) // no static dictionary
+	}
+
+	// builtinCall writes len(x), append(xs, ...), ...
+	mut fn builtinCall(c ast.CallExpr) {
+		val callee = must(c.callee())
+		val name = callee.syntax().text()
+		var values List<ast.Expr>
+		var hasDots = false
+		for a in c.args() {
+			match a.value() {
+				Some(Spread(s)) => {
+					hasDots = true
+					values.push(must(s.value()))
+				},
+				Some(v) => values.push(v),
+				None => {},
+			}
+		}
+		switch name {
+		case "len", "cap", "panic", "print", "println", "delete", "copy", "append", "clear", "max", "min", "recover":
+		default:
+			self.fail(c.syntax(), `the builtin ${name}`)
+		}
+		self.w.e.code(exprCall)
+		self.w.e.bool(false)
+		self.w.e.bool(false)
+		self.w.e.code(exprGlobal)
+		self.w.obj(must(types.universeScope().lookup(name)), nil)
+		self.posOf(c.syntax())
+		val result = self.typeOf(ast.Expr.Call(c))
+		self.multiExpr(c.syntax(), i => {
+			switch name {
+			case "append":
+				if i > 0 && !hasDots {
+					return sliceElemOf(result)
+				}
+			case "panic", "print", "println":
+				val t = self.typeOf(values[i])
+				if name == "panic" {
+					return Some<types.Type>(types.AnyType)
+				}
+				return Some(defaultType(t))
+			case "max", "min":
+				return Some(result)
+			}
+			return None
+		}, values)
+		self.w.e.bool(hasDots)
+		switch name {
+		case "append":
+			self.rtype(must(sliceElemOf(result)))
+		case "copy":
+			self.rtype(must(sliceElemOf(self.typeOf(values[0]))))
+		case "delete":
+			self.rtype(self.typeOf(values[0]))
+		}
+	}
+
+	// rangeFor writes for x in xs, for i, x in xs, for i in n.
+	mut fn rangeFor(st ast.ForStmt) {
+		var dd = Option<ast.DeclareStmt>.None
+		if val Some(Declare(x)) = ast.forInit(st) {
+			dd = Some(x)
+		}
+		if val None = dd {
+			self.fail(st.syntax(), "a range loop without val")
+		}
+		val d = must(dd)
+		var over = d.values()[0]
+		if val Range(r) = over {
+			over = must(r.value())
+		}
+		val xt = self.typeOf(over)
+		var vars List<?*types.Var>
+		for t in d.targets() {
+			if val Name(n) = t {
+				match self.def(must(n.name())) {
+					Some(o) => vars.push(Some(o.(*types.Var))),
+					None => vars.push(None),
+				}
+			}
+		}
+		val u = xt.underlying()
+		var keyT = types.Invalid
+		var valT = Option<types.Type>.None
+		var two = false // Go's range has a key and a value
+		switch typeof(u) {
+		case *types.Slice:
+			keyT = types.Int
+			valT = Some(u.elem)
+			two = true
+		case *types.Array:
+			keyT = types.Int
+			valT = Some(u.elem)
+			two = true
+		case *types.MapType:
+			keyT = u.key
+			valT = Some(u.elem)
+			two = true
+		case *types.Basic:
+			if u.kind == types.BasicKind.String {
+				keyT = types.Int
+				valT = Some<types.Type>(types.I32)
+				two = true
+			} else {
+				keyT = defaultType(xt)
+			}
+		default:
+			self.fail(st.syntax(), "a range over this")
+		}
+		// for x in xs: Go's for _, x := range xs.
+		if two && len(vars) == 1 {
+			vars = [None, vars[0]]
+		}
+		self.w.e.sync(pkgbits.syncForStmt)
+		self.openScope(st.syntax().start())
+		self.w.e.bool(true) // a range
+		self.posOf(d.syntax())
+		self.w.e.len(len(vars))
+		for v in vars {
+			match v {
+				Some(x) => {
+					self.w.e.code(assignDef)
+					self.w.pos(x.pos)
+					self.w.ident(pkgbits.syncLocalIdent, x.pkg, x.name)
+					self.w.typ(x.typ)
+					self.addLocal(x)
+				},
+				None => self.w.e.code(assignBlank),
+			}
+		}
+		self.expr(over)
+		if val _, ok = u.(*types.MapType); ok {
+			self.rtype(xt)
+		}
+		for i, v in vars {
+			if val Some(x) = v {
+				val src = switch { case i == 0: keyT; default: valT ?? keyT }
+				self.convRTTI(src, x.typ)
+			}
+		}
+		self.block(must(st.body()))
+		self.w.e.bool(true) // a variable per iteration
+		self.closeAnotherScope()
+	}
+
+	// switchStmt writes a switch of values (or of conditions).
+	mut fn switchStmt(sw ast.SwitchStmt) {
+		self.w.e.sync(pkgbits.syncSwitchStmt)
+		self.openScope(sw.syntax().start())
+		self.posOf(sw.syntax())
+		self.optStmt(ast.switchInit(sw))
+		self.w.e.bool(false) // not a type switch
+		var tagT types.Type = types.Bool
+		match sw.subject() {
+			Some(s) => {
+				tagT = defaultType(self.typeOf(s))
+				if val _, ok = tagT.underlying().(*types.Enum); ok {
+					self.fail(sw.syntax(), "a switch of an enum")
+				}
+				if val _, ok = tagT.underlying().(*types.Union); ok {
+					self.fail(sw.syntax(), "a switch of a union")
+				}
+				self.w.e.bool(true)
+				self.convExpr(Some(tagT), s, true)
+			},
+			None => self.w.e.bool(false),
+		}
+		val cases = sw.cases()
+		self.w.e.len(len(cases))
+		for i, cl in cases {
+			if i > 0 {
+				self.closeScope(cl.syntax().start())
+			}
+			self.openScope(cl.syntax().start())
+			self.posOf(cl.syntax())
+			if val Some(g) = cl.guard() {
+				self.fail(g.syntax(), "a case guard")
+			}
+			val vals = cl.values()
+			self.w.e.sync(pkgbits.syncExprList)
+			self.w.e.sync(pkgbits.syncExprs)
+			self.w.e.len(len(vals))
+			for v in vals {
+				self.convExpr(Some(tagT), v, true)
+			}
+			self.stmts(cl.body())
+		}
+		if len(cases) > 0 {
+			self.closeScope(sw.syntax().end() - 1)
+		}
+		self.closeScope(sw.syntax().end() - 1)
+	}
+}
+
+// A Callee is the function a call calls, and its declaration if in this
+// package.
+struct Callee {
+	f    *types.Func
+	decl ?ast.FnDecl
+}
+
+fn isLabeledArg(a ast.Arg) bool {
+	if val Some(_) = a.label() {
+		return true
+	}
+	return false
+}
+
+// convertibleStruct reports whether a struct value of type t converts
+// to st: T(x) of another struct type with the same fields.
+fn convertibleStruct(t types.Type, st *types.Struct) bool {
+	if val s, ok = t.underlying().(*types.Struct); ok {
+		return types.identical(s, st)
+	}
+	return false
+}
+
+// origField returns the field of t's generic type that f, a field of
+// t's instance, is: defaults are recorded for those.
+fn origField(t types.Type, f *types.Var) *types.Var {
+	if val n, ok = t.(*types.Named); ok {
+		if val Some(o) = n.origin {
+			if val s, ok = o.underlying().(*types.Struct); ok {
+				if val Some(g) = s.field(f.name) {
+					return g
+				}
+			}
+		}
+	}
+	return f
+}
+
+fn recvNamed(t types.Type) ?*types.Named {
+	var x = t
+	if val p, ok = x.(*types.Pointer); ok {
+		x = p.elem
+	}
+	if val n, ok = x.(*types.Named); ok {
+		return Some(n.origin ?? n)
+	}
+	return None
+}
+
+fn recvTypeName(t types.Type) string {
+	if val Some(n) = recvNamed(t) {
+		return n.obj.name
+	}
+	return ""
+}
+
+// isPtrTo reports whether from is a pointer to to.
+fn isPtrTo(from, to types.Type) bool {
+	if val p, ok = from.underlying().(*types.Pointer); ok {
+		if val _, isNamed = from.(*types.Named); !isNamed {
+			return types.identical(p.elem, to)
+		}
+	}
+	return false
+}
+
+var _ constant.Value
+var _ cst.Node
