@@ -13,6 +13,7 @@ import (
 	"../types"
 	"go/constant"
 	"internal/pkgbits"
+	"path/filepath"
 	"strings"
 )
 
@@ -199,6 +200,44 @@ extend B {
 			} else if val Some(o) = self.fieldObj(f) {
 				if val fn_, ok = o.(*types.Func); ok {
 					decl = Some(Callee(f: fn_, decl: self.declOf(fn_)))
+				}
+			}
+		}
+		// f<T>(...) written f<T>: an Instantiate of the function's name.
+		if val Instantiate(inst) = callee {
+			if val Some(Name(bn)) = inst.base() {
+				if val Some(o) = self.use(must(bn.name())) {
+					if val g, ok = o.(*types.Func); ok && len(g.sig.tparams) > 0 {
+						var targs = self.u.info.instances.get(self.key(inst.syntax())).unwrap(nil)
+						if len(targs) < len(g.sig.tparams) {
+							targs = targs.concat(self.u.info.instances.get(self.key(c.syntax())).unwrap(nil))
+						}
+						self.w.e.bool(false) // not a method call
+						self.w.e.bool(true) // an instance
+						self.posOf(callee.syntax())
+						self.funcInst(g, targs)
+						decl = Some(Callee(f: g, decl: self.declOf(g)))
+						written = true
+					}
+				}
+			}
+		}
+		// f<T>(...): a generic function instantiated explicitly (zero<int>()).
+		if val TypeValue(te) = callee {
+			if val Some(ast.TypeRef.Name(nt)) = te.typ() {
+				if val Some(o) = self.use(nt.path()[0]) {
+					if val g, ok = o.(*types.Func); ok && len(g.sig.tparams) > 0 {
+						var targs = self.u.info.instances.get(self.key(te.syntax())).unwrap(nil)
+						if len(targs) < len(g.sig.tparams) {
+							targs = targs.concat(self.u.info.instances.get(self.key(c.syntax())).unwrap(nil))
+						}
+						self.w.e.bool(false) // not a method call
+						self.w.e.bool(true) // an instance
+						self.posOf(callee.syntax())
+						self.funcInst(g, targs)
+						decl = Some(Callee(f: g, decl: self.declOf(g)))
+						written = true
+					}
 				}
 			}
 		}
@@ -490,7 +529,8 @@ extend B {
 	// builtinCall writes len(x), append(xs, ...), ...
 	mut fn builtinCall(c ast.CallExpr) {
 		val callee = must(c.callee())
-		val name = callee.syntax().text()
+		// matches<any>: the builtin's name, without its type arguments.
+		val name = strings.split(callee.syntax().text(), "<")[0]
 		var values List<ast.Expr>
 		var hasDots = false
 		for a in c.args() {
@@ -505,6 +545,22 @@ extend B {
 		}
 		if name == "make" {
 			self.makeCall(c)
+			return
+		}
+		// matches(a, b): deep equality, Gloss_cmp<T>(a, b).
+		if name == "matches" && len(values) == 2 {
+			// matches<any>(a, b) compares as any.
+			var t = defaultType(self.typeOf(values[0]))
+			if strings.contains(callee.syntax().text(), "<any>") {
+				t = types.AnyType
+			}
+			val cmp = must(self.preludeObj("Gloss_cmp")).(*types.Func)
+			self.callGeneric(cmp, [t], c.syntax(), [() => self.convExpr(Some(t), values[0], true), () => self.convExpr(Some(t), values[1], true)])
+			return
+		}
+		// zero<T>(): T's zero value.
+		if strings.hasPrefix(name, "zero") && len(values) == 0 {
+			self.zeroValue(self.typeOf(ast.Expr.Call(c)), c.syntax())
 			return
 		}
 		switch name {
@@ -1278,6 +1334,18 @@ extend B {
 	// zeroValue writes the zero value of t: T{} for a struct, an array
 	// (enums, unions and tuples are structs), or the zero of another type.
 	mut fn zeroValue(t types.Type, at cst.Node) {
+		// A type parameter's: *new(T), as v1 lowers T() (a shape's
+		// composite literal isn't type-checked by the back end).
+		if types.isTypeParam(t) {
+			self.w.e.code(exprUnaryOp)
+			self.op(opDeref)
+			self.posOf(at)
+			self.w.e.code(exprNew)
+			self.posOf(at)
+			self.w.e.bool(false) // new(T), of a type
+			self.exprType(t, at)
+			return
+		}
 		switch typeof(t.underlying()) {
 		case *types.Struct, *types.Array, *types.Enum, *types.Union, *types.Tuple:
 			self.w.e.code(exprCompLit)
@@ -1469,5 +1537,55 @@ extend B {
 				self.w.e.bool(false)
 			}
 		}
+	}
+}
+
+extend B {
+	// callGeneric writes a call of the generic function f's instance of
+	// targs with the arguments args.
+	mut fn callGeneric(f *types.Func, targs List<types.Type>, at cst.Node, args List<fn()>) {
+		self.w.e.code(exprCall)
+		self.w.e.bool(false) // not a method call
+		self.w.e.bool(true) // an instance
+		self.posOf(at)
+		self.funcInst(f, targs)
+		self.posOf(at)
+		self.w.e.sync(pkgbits.syncMultiExpr)
+		self.w.e.bool(false)
+		self.w.e.len(len(args))
+		for a in args {
+			a()
+		}
+		self.w.e.bool(false) // no ...
+	}
+
+	// echoStmt writes echo x: Gloss_echo("file:line", x).
+	mut fn echoStmt(k ast.KeywordStmt) {
+		val vs = k.values()
+		if len(vs) != 1 {
+			self.fail(k.syntax(), "an echo of other than one value")
+		}
+		val x = vs[0]
+		self.hoistIn(x)
+		val f = self.u.info.files[self.file]
+		val p = f.pos(k.syntax().start())
+		val loc = `${filepath.base(p.file)}:${p.line}`
+		val echo = must(self.preludeObj("Gloss_echo")).(*types.Func)
+		self.w.e.code(stmtExpr)
+		self.w.e.code(exprCall)
+		self.w.e.bool(false)
+		self.w.e.bool(false)
+		self.w.e.code(exprGlobal)
+		self.w.obj(echo, nil)
+		self.posOf(k.syntax())
+		self.w.e.sync(pkgbits.syncMultiExpr)
+		self.w.e.bool(false)
+		self.w.e.len(2)
+		self.w.e.code(exprConst)
+		self.posOf(k.syntax())
+		self.w.typ(types.String)
+		self.w.e.value(constant.makeString(loc))
+		self.convExpr(Some<types.Type>(types.AnyType), x, true)
+		self.w.e.bool(false)
 	}
 }
