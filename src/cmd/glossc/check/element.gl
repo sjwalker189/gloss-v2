@@ -1,0 +1,196 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package check
+
+// Elements: <Tag attr="text" attr={x} attr>children</Tag>. As in v1
+// (types2's gloss_element.gl), a tag that is a struct type constructs it,
+// each attribute setting the field of its name by the field's type:
+// a reactive property (variants Static(T) and Reactive(fn() T)) takes a T,
+// an Option field its element, other fields their type; an unknown
+// attribute goes to an attrs map; children go to children, a list of
+// Node<I>. A tag that is a function is a component, called with its
+// attributes as labeled arguments.
+
+import (
+	"../ast"
+	"../cst"
+	"../types"
+	"strings"
+)
+
+extend Checker {
+	mut fn element(e ast.ElementExpr, hint ?types.Type) Operand {
+		if e.isFragment() {
+			if val None = hint {
+				self.error(e.syntax(), "a fragment needs an expected node type, such as html.Node")
+				return invalid()
+			}
+			self.elementChildren(e, must(hint))
+			return value(must(hint))
+		}
+		val tagTok = e.tag()
+		if val None = tagTok {
+			return invalid()
+		}
+		val tag = must(tagTok)
+		val obj = self.resolveTagName(tag.text())
+		if val None = obj {
+			self.errorTok(tag, `undefined: ${tag.text()}`)
+			return invalid()
+		}
+		val o = must(obj)
+		if val tn, ok = o.(*types.TypeName); ok {
+			val t = tn.objType()
+			if val st, ok = t.underlying().(*types.Struct); ok {
+				self.elementAttrs(e, t, st)
+				if len(e.children()) > 0 {
+					match st.field("children") {
+						Some(f) => if val Some(n) = sliceElemOf(f.typ) {
+							self.elementChildren(e, n)
+						},
+						None => self.error(e.syntax(), `${tag.text()} has no children`),
+					}
+				}
+				return value(t)
+			}
+			self.errorTok(tag, `${tag.text()} is not a struct type: it can't be an element's tag`)
+			return invalid()
+		}
+		if val f, ok = o.(*types.Func); ok {
+			for a in e.attributes() {
+				if val Some(n) = a.name() {
+					match f.sig.params.find(p => p.name == n.text() || p.name == n.text() + "_") {
+						Some(p) => self.attrValue(a, p.typ),
+						None => self.errorTok(n, `${f.name} has no parameter ${n.text()}`),
+					}
+				}
+			}
+			if len(e.children()) > 0 {
+				if val Some(p) = f.sig.params.find(p => p.name == "children") {
+					if val Some(n) = sliceElemOf(p.typ) {
+						self.elementChildren(e, n)
+					}
+				}
+			}
+			if len(f.sig.results) == 1 {
+				return value(f.sig.results[0].typ)
+			}
+			self.errorTok(tag, `${f.name} must return a node to be an element's tag`)
+			return invalid()
+		}
+		self.errorTok(tag, `${tag.text()} is not a type or a function: it can't be an element's tag`)
+		return invalid()
+	}
+
+	// resolveTagName resolves Name or pkg.Name.
+	mut fn resolveTagName(text string) ?types.Object {
+		if val Some((pkgName, name)) = strings.cut(text, ".") {
+			if val Some((_, o)) = self.scope.lookupParent(pkgName) {
+				if val pn, ok = o.(*types.PkgName); ok {
+					pn.used = true
+					return pn.imported.scope.lookup(name)
+				}
+			}
+			return None
+		}
+		if val Some((_, o)) = self.scope.lookupParent(text) {
+			return Some(o)
+		}
+		return None
+	}
+
+	mut fn elementAttrs(e ast.ElementExpr, t types.Type, st *types.Struct) {
+		for a in e.attributes() {
+			if val Some(n) = a.name() {
+				val name = n.text()
+				var f = st.field(name) ?? st.field(name + "_")
+				if val None = f {
+					if val Some(x) = types.lookup(t, name).fieldOf() {
+						f = Some(x)
+					}
+				}
+				match f {
+					Some(fld) => self.attrValue(a, fld.typ),
+					None => {
+						// data-id and other names: the attrs map.
+						if val Some(attrs) = st.field("attrs") {
+							if val m, ok = attrs.typ.underlying().(*types.MapType); ok {
+								self.attrValue(a, m.elem)
+								continue
+							}
+						}
+						self.errorTok(n, `${t.string()} has no attribute ${name}`)
+					},
+				}
+			}
+		}
+	}
+
+	// attrValue checks an attribute's value against a field of type t.
+	mut fn attrValue(a ast.Attribute, t types.Type) {
+		var want = t
+		if val Some(p) = propElem(t) {
+			want = p
+		} else if val Some(o) = self.optionElem(t) {
+			want = o
+		}
+		match a.value() {
+			None => {
+				if !isBoolean(want) {
+					self.error(a.syntax(), `attribute ${a.syntax().text()} needs a value: it is a ${want.string()}`)
+				}
+			},
+			Some(v) => match v {
+				Text(_) => if val Err(msg) = types.assignable(types.UntypedString, want) {
+					self.error(a.syntax(), msg + " in attribute")
+				},
+				Embedded(x) => {
+					val op = self.valueExpr(x, Some(want))
+					self.assign(op, want, x.syntax(), "attribute")
+				},
+			},
+		}
+	}
+
+	mut fn elementChildren(e ast.ElementExpr, node types.Type) {
+		for c in e.children() {
+			match c {
+				Text(_) => {},
+				Embedded(x) => {
+					self.valueExpr(x, None)
+				},
+				Child(ce) => {
+					val op = self.element(ce, Some(node))
+					self.assign(op, node, ce.syntax(), "element child")
+				},
+			}
+		}
+	}
+}
+
+// propElem returns T of a reactive property type: an enum with variants
+// Static(T) and Reactive(fn() T).
+fn propElem(t types.Type) ?types.Type {
+	if val e, ok = t.underlying().(*types.Enum); ok {
+		if val Some(s) = e.variant("Static") {
+			if val Some(_) = e.variant("Reactive") {
+				if len(s.fields) == 1 {
+					return Some(s.fields[0].typ)
+				}
+			}
+		}
+	}
+	return None
+}
+
+// sliceElemOf returns the element type of a slice or List.
+fn sliceElemOf(t types.Type) ?types.Type {
+	if val s, ok = t.underlying().(*types.Slice); ok {
+		return Some(s.elem)
+	}
+	return None
+}
+
+var _ cst.Node
