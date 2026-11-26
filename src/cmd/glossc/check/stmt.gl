@@ -5,6 +5,7 @@
 package check
 
 import (
+	"go/constant"
 	"../ast"
 	"../cst"
 	"../syntax"
@@ -149,6 +150,11 @@ extend Checker {
 				self.params[p] = true
 			}
 		}
+		for r in sig.results {
+			if r.name != "" && r.name != "_" {
+				sc.insert(r)
+			}
+		}
 		val saved = self.fctx
 		self.fctx = Some(&FuncCtx(results: sig.results, infer: false, inferred: None))
 		self.scope = sc
@@ -256,6 +262,27 @@ extend Checker {
 	}
 
 	mut fn localValue(vd ast.ValueDecl, isConst bool) {
+		val names = vd.names()
+		if len(names) > 1 {
+			var t = types.Invalid
+			if val Some(tr) = vd.typ() {
+				t = self.typeOf(tr, self.scope)
+			}
+			val values = vd.values()
+			for i, n in names {
+				var vt = t
+				if i < len(values) {
+					val x = self.valueExpr(values[i], optType(t))
+					if t == types.Invalid {
+						vt = types.defaultType(x.typ)
+					} else {
+						self.assign(x, t, values[i].syntax(), "declaration")
+					}
+				}
+				self.scope.insert(&types.Var(name: n.text(), typ: vt, pkg: Some(self.pkg), pos: self.posOf(n), isVal: isConst))
+			}
+			return
+		}
 		if val Some(n) = vd.name() {
 			var t = types.Invalid
 			if val Some(tr) = vd.typ() {
@@ -279,6 +306,13 @@ extend Checker {
 		val targets = d.targets()
 		val values = d.values()
 		val isVal = !d.isVar()
+		if val Some(lp) = d.listPattern() {
+			if len(values) == 1 {
+				val x = self.valueExpr(values[0], None)
+				self.pattern(lp, types.defaultType(x.typ))
+			}
+			return
+		}
 		if len(targets) == 1 && len(values) == 1 {
 			var isName = false
 			if val ast.Expr.Name(_) = targets[0] {
@@ -291,6 +325,7 @@ extend Checker {
 			}
 		}
 		var declared List<types.Type>
+		var constVals List<?constant.Value>
 		if len(values) == 1 && len(targets) > 1 {
 			// val a, b = f(): a tuple, or a call with several results.
 			val x = self.valueExpr(values[0], None)
@@ -305,6 +340,7 @@ extend Checker {
 		} else {
 			for i, v in values {
 				val x = self.valueExpr(v, None)
+				constVals.push(x.val)
 				if x.mode == Mode.NoValue {
 					self.error(v.syntax(), `${v.syntax().text()} has no value`)
 				}
@@ -331,6 +367,13 @@ extend Checker {
 						typ = declared[i]
 					}
 					if tok.text() != "_" {
+						if isVal && i < len(constVals) {
+							if val Some(cv) = constVals[i] {
+								// A val of a constant is a constant.
+								self.scope.elems[tok.text()] = &types.Const(name: tok.text(), typ: typ, pkg: Some(self.pkg), pos: self.posOf(tok), value: cv)
+								continue
+							}
+						}
 						self.scope.elems[tok.text()] = &types.Var(name: tok.text(), typ: typ, pkg: Some(self.pkg), pos: self.posOf(tok), isVal: isVal)
 					}
 				}
@@ -430,12 +473,13 @@ extend Checker {
 			self.block(t)
 			self.scope = outerThen
 		}
-		self.scope = outer
+		// The header's names are in scope in the else branches too.
 		if val Some(e) = i.elseIf() {
 			self.ifStmt(e)
 		} else if val Some(e) = i.elseBlock() {
 			self.block(e)
 		}
+		self.scope = outer
 	}
 
 	mut fn forStmt(f ast.ForStmt) {
@@ -846,6 +890,16 @@ extend Checker {
 			self.scope = types.newScope(Some(outer))
 			if val Some(p) = arm.pattern() {
 				self.pattern(p, subject)
+				// int => ...: the subject has the arm's type in it.
+				if val ast.Pattern.Type(tp) = p {
+					if val Some(ast.Expr.Name(n)) = m.subject() {
+						if val Some(tok) = n.name() {
+							if val Some(tr) = tp.typ() {
+								self.scope.elems[tok.text()] = &types.Var(name: tok.text(), typ: self.typeOf(tr, self.scope), pkg: Some(self.pkg), isVal: true)
+							}
+						}
+					}
+				}
 			}
 			if val Some(g) = arm.guard() {
 				self.valueExpr(g, Some<types.Type>(types.Bool))
@@ -917,6 +971,22 @@ extend Checker {
 			Paren(pe) => if val Some(inner) = pe.inner() {
 				self.bindPattern(inner, t)
 			},
+			List(lp) => {
+				// val [a, b] = xs, val [x, ...rest] = xs
+				var elem = types.Invalid
+				if val sl, ok = coreType(t).(*types.Slice); ok {
+					elem = sl.elem
+				}
+				for e in lp.elements() {
+					if val ast.Expr.Spread(sp) = e {
+						if val Some(ast.Expr.Name(_)) = sp.value() {
+							self.bindPattern(must(sp.value()), t)
+						}
+						continue
+					}
+					self.bindPattern(e, elem)
+				}
+			},
 			Tuple(tp) => {
 				var elems List<types.Type>
 				if val tt, ok = t.underlying().(*types.Tuple); ok {
@@ -933,9 +1003,9 @@ extend Checker {
 					name = text[strings.lastIndex(text, ".").unwrap(-1) + 1:]
 				}
 				var fields List<*types.Var>
-				if val e, ok = t.underlying().(*types.Enum); ok {
+				if val e, ok = derefEnum(t).underlying().(*types.Enum); ok {
 					if val Some(v) = e.variant(name) {
-						fields = v.fields
+						fields = v.fields.map(f => &types.Var(name: f.name, typ: derefField(f.typ))).collect()
 					} else {
 						self.error(c.syntax(), `${t.string()} has no variant ${name}`)
 					}
@@ -1041,10 +1111,26 @@ fn typeofSubject(s ast.Expr) ?string {
 	return None
 }
 
+// derefField returns the enum a recursive variant's pointer field
+// points to (patterns match through it), or the field's type.
+fn derefField(t types.Type) types.Type {
+	return derefEnum(t)
+}
+
+// derefEnum returns the enum a pointer points to, or t.
+fn derefEnum(t types.Type) types.Type {
+	if val p, ok = t.underlying().(*types.Pointer); ok {
+		if val _, isEnum = p.elem.underlying().(*types.Enum); isEnum {
+			return p.elem
+		}
+	}
+	return t
+}
+
 // isPatternSyntax reports whether a case value matches a variant or a
 // tuple by its parts, binding names: .Circle(r), Rect(w, h), (0, y).
 fn isPatternSyntax(v ast.Expr, t types.Type) bool {
-	switch val u = t.underlying(); typeof(u) {
+	switch val u = derefEnum(t).underlying(); typeof(u) {
 	case *types.Enum:
 		if val ast.Expr.Call(_) = v {
 			return true
