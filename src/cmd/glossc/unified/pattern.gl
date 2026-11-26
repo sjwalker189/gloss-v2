@@ -755,6 +755,84 @@ extend B {
 		self.hoistNode(e.syntax())
 	}
 
+	// needsHoist reports whether n (not its functions or blocks) has an
+	// expression hoistNode writes as statements.
+	mut fn needsHoist(n cst.Node) bool {
+		val rk = self.key(n)
+		if self.lowered.get(rk).isSome() {
+			return false
+		}
+		if val Some(c) = self.u.info.implicit.get(rk) {
+			if c.kind == check.ConversionKind.ToResult {
+				return true
+			}
+		}
+		match n.kind() {
+			TodoExpr | MatchExpr | SwitchExpr | TryExpr => return true,
+			ArrowFn | FnLit | Block => return false,
+			_ => {},
+		}
+		for c in n.children() {
+			if self.needsHoist(c) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// shortCircuit writes x && y (x || y), y with expressions to hoist, as
+	// t := x; if t { t = y } (if !t), to a temporary.
+	mut fn shortCircuit(b ast.BinaryExpr, and bool) {
+		val n = b.syntax()
+		val x = must(b.lhs())
+		val y = must(b.rhs())
+		self.hoistIn(x)
+		val t = defaultType(self.tv(ast.Expr.Binary(b)).typ)
+		val r = self.newTemp(t, n)
+		self.defineStmt(r, () => self.convExpr(Some(t), x, true))
+		self.writeIf(n, () => {
+			if and {
+				self.w.e.code(exprLocal)
+				self.useLocal(r)
+			} else {
+				self.w.e.code(exprUnaryOp)
+				self.op(opNot)
+				self.posOf(n)
+				self.w.e.code(exprLocal)
+				self.useLocal(r)
+			}
+		}, () => {
+			self.hoistIn(y)
+			self.assignLocal(r, n, () => self.convExpr(Some(t), y, true))
+		})
+		self.lowered[self.key(n)] = r
+	}
+
+	// writeIf writes if cond { then } (then writes statements).
+	mut fn writeIf(at cst.Node, cond fn(), then fn()) {
+		self.writeIfIn(at, at.start(), at.end() - 1, cond, then)
+	}
+
+	// writeIfIn is writeIf with its scopes at open and close.
+	mut fn writeIfIn(at cst.Node, open, close u32, cond fn(), then fn()) {
+		self.w.e.code(stmtIf)
+		self.w.e.sync(pkgbits.syncIfStmt)
+		self.openScope(open)
+		self.posOf(at)
+		self.stmts(nil)
+		cond()
+		self.w.e.int(0)
+		self.w.e.sync(pkgbits.syncBlockStmt)
+		self.openScope(open)
+		self.w.e.sync(pkgbits.syncStmts)
+		then()
+		self.w.e.code(stmtEnd)
+		self.w.e.sync(pkgbits.syncStmtsEnd)
+		self.closeScope(close)
+		self.stmts(nil)
+		self.closeAnotherScope()
+	}
+
 	// hoistNode writes the match and switch expressions within n (not
 	// within its functions or blocks) as statements, each to a variable.
 	mut fn hoistNode(n cst.Node) {
@@ -785,6 +863,15 @@ extend B {
 				self.lowered[k] = r
 				return
 			},
+			BinaryExpr => {
+				if val Some(ast.Expr.Binary(b)) = ast.expr(n) {
+					val opText = must(b.op()).text()
+					if (opText == "&&" || opText == "||") && self.lowered.get(self.key(n)).isNone() && self.needsHoist(must(b.rhs()).syntax()) {
+						self.shortCircuit(b, opText == "&&")
+						return
+					}
+				}
+			},
 			MatchExpr | SwitchExpr | TryExpr => {
 				val k = self.key(n)
 				if val Some(_) = self.lowered.get(k) {
@@ -813,9 +900,43 @@ extend B {
 		if kind == cst.NodeKind.ArrowFn || kind == cst.NodeKind.FnLit || kind == cst.NodeKind.Block {
 			return
 		}
-		for c in n.children() {
-			self.hoistNode(c)
+		val cs = n.children()
+		// Operands before one hoisted are evaluated first: those with
+		// calls are written to temporaries, in order.
+		var last = -1
+		for i, c in cs {
+			if self.needsHoist(c) {
+				last = i
+			}
 		}
+		for i, c in cs {
+			if i < last && !(i == 0 && kind == cst.NodeKind.CallExpr) && hasCall(c) {
+				self.spill(c)
+			} else {
+				self.hoistNode(c)
+			}
+		}
+	}
+
+	// spill writes the value of the expression n to a temporary, which
+	// stands for it (when it is a value).
+	mut fn spill(n cst.Node) {
+		val oe = ast.expr(n)
+		if oe.isNone() {
+			self.hoistNode(n)
+			return
+		}
+		val e = must(oe)
+		val tv = self.tv(e)
+		if tv.mode != check.Mode.Value || self.multiResults(e).isSome() || self.lowered.get(self.key(n)).isSome() {
+			self.hoistNode(n)
+			return
+		}
+		self.hoistNode(n)
+		val t = defaultType(tv.typ)
+		val r = self.newTemp(t, n)
+		self.defineStmt(r, () => self.convExpr(Some(t), e, true))
+		self.lowered[self.key(n)] = r
 	}
 }
 
@@ -883,4 +1004,21 @@ extend B {
 		self.w.e.bool(true) // a variable per iteration
 		self.closeAnotherScope()
 	}
+}
+
+// hasCall reports whether n (not its functions) has a call.
+fn hasCall(n cst.Node) bool {
+	val k = n.kind()
+	if k == cst.NodeKind.CallExpr {
+		return true
+	}
+	if k == cst.NodeKind.ArrowFn || k == cst.NodeKind.FnLit || k == cst.NodeKind.Block {
+		return false
+	}
+	for c in n.children() {
+		if hasCall(c) {
+			return true
+		}
+	}
+	return false
 }

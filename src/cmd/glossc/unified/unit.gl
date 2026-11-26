@@ -273,6 +273,9 @@ struct B {
 	pipe    ?ast.Expr      // the value _ stands for in x |> _.m()
 	rf      ?*RangeFunc    // the range over a function whose body this is
 	gen     ?*types.Var    // in a generator's body, its yield function
+	// The last scope position written: hoisted statements' scopes
+	// (written before theirs) are kept after it, as the back end wants.
+	scopePos u32
 
 	mut fn fail(n cst.Node, what string) {
 		val f = self.u.info.files[self.file]
@@ -390,12 +393,20 @@ struct B {
 
 	mut fn openScope(off u32) {
 		self.w.e.sync(pkgbits.syncOpenScope)
-		self.pos(off)
+		self.pos(self.scopeAt(off))
+	}
+
+	mut fn scopeAt(off u32) u32 {
+		if off < self.scopePos {
+			return self.scopePos
+		}
+		self.scopePos = off
+		return off
 	}
 
 	mut fn closeScope(off u32) {
 		self.w.e.sync(pkgbits.syncCloseScope)
-		self.pos(off)
+		self.pos(self.scopeAt(off))
 		self.closeAnotherScope()
 	}
 
@@ -747,6 +758,40 @@ struct B {
 		self.w.e.bool(false) // not a range
 		self.posOf(st.syntax())
 		self.optStmt(forInit(st))
+		// A condition with expressions to hoist: for { ...; if !c { break } }.
+		if val Some(c) = st.condition() {
+			if self.needsHoist(c.syntax()) {
+				self.w.e.bool(false)
+				self.optStmt(st.post())
+				val body = must(st.body())
+				self.w.e.sync(pkgbits.syncBlockStmt)
+				self.openScope(body.syntax().start())
+				self.w.e.sync(pkgbits.syncStmts)
+				self.hoistIn(c)
+				val bs = body.syntax().start()
+				self.writeIfIn(c.syntax(), bs, bs, () => {
+					self.w.e.code(exprUnaryOp)
+					self.op(opNot)
+					self.posOf(c.syntax())
+					self.expr(c)
+				}, () => {
+					self.w.e.code(stmtBranch)
+					self.posOf(c.syntax())
+					self.op(opBreak)
+					self.w.e.sync(pkgbits.syncOptLabel)
+					self.w.e.bool(false)
+				})
+				for s in body.stmts() {
+					self.stmtHoisted(s)
+				}
+				self.w.e.code(stmtEnd)
+				self.w.e.sync(pkgbits.syncStmtsEnd)
+				self.closeScope(body.syntax().end() - 1)
+				self.w.e.bool(true)
+				self.closeAnotherScope()
+				return
+			}
+		}
 		self.optExpr(st.condition())
 		self.optStmt(st.post())
 		self.block(must(st.body()))
@@ -801,33 +846,9 @@ struct B {
 				}
 				return
 			}
-			if val tt, ok = self.typeOf(v).underlying().(*types.Tuple); ok {
-				// A tuple's elements, to as many destinations: the tuple in
-				// a temporary, its elements selected from it.
-				self.w.e.bool(false)
-				self.w.e.len(len(tt.elems))
-				val k = self.w.x.glossTemps
-				self.w.x.glossTemps++
-				for j, et in tt.elems {
-					val d = dst(j)
-					if val Some(dt) = d {
-						if !types.identical(et, dt) {
-							self.convHeader(v.syntax(), et, dt)
-						}
-					}
-					self.w.e.code(exprFieldVal)
-					if j == 0 {
-						self.w.e.code(exprGlossTemp)
-						self.w.e.len(k)
-						self.posOf(v.syntax())
-						self.expr(v)
-					} else {
-						self.w.e.code(exprGlossTempRef)
-						self.w.e.len(k)
-					}
-					self.posOf(v.syntax())
-					self.w.ident(pkgbits.syncSelector, Some(self.w.x.cur), `F${j}`)
-				}
+			if val _, ok = self.typeOf(v).underlying().(*types.Tuple); ok {
+				// A tuple's elements, to as many destinations.
+				self.spreadExprs(at, dst, values, [true])
 				return
 			}
 		}
@@ -835,6 +856,53 @@ struct B {
 		self.w.e.len(len(values))
 		for i, v in values {
 			self.convExpr(dst(i), v, true)
+		}
+	}
+
+	// spreadExprs writes values N:N, those marked in spread (tuples)
+	// as their elements: the tuple in a temporary, its elements selected
+	// from it.
+	mut fn spreadExprs(at cst.Node, dst fn(int) ?types.Type, values List<ast.Expr>, spread List<bool>) {
+		var n = 0
+		for i, v in values {
+			if spread[i] {
+				n += len(self.typeOf(v).underlying().(*types.Tuple).elems)
+			} else {
+				n++
+			}
+		}
+		self.w.e.bool(false)
+		self.w.e.len(n)
+		var di = 0
+		for i, v in values {
+			if !spread[i] {
+				self.convExpr(dst(di), v, true)
+				di++
+				continue
+			}
+			val tt = self.typeOf(v).underlying().(*types.Tuple)
+			val k = self.w.x.glossTemps
+			self.w.x.glossTemps++
+			for j, et in tt.elems {
+				if val Some(dt) = dst(di) {
+					if !types.identical(et, dt) {
+						self.convHeader(v.syntax(), et, dt)
+					}
+				}
+				self.w.e.code(exprFieldVal)
+				if j == 0 {
+					self.w.e.code(exprGlossTemp)
+					self.w.e.len(k)
+					self.posOf(v.syntax())
+					self.expr(v)
+				} else {
+					self.w.e.code(exprGlossTempRef)
+					self.w.e.len(k)
+				}
+				self.posOf(v.syntax())
+				self.w.ident(pkgbits.syncSelector, Some(self.w.x.cur), `F${j}`)
+				di++
+			}
 		}
 	}
 
@@ -890,7 +958,7 @@ struct B {
 			self.expr(e)
 			return
 		}
-		if val u, ok = d.underlying().(*types.Union); ok && !identical {
+		if val u, ok = d.underlying().(*types.Union); ok && !identical && !isTypeParam(d) {
 			self.unionValue(e, src, d, u)
 			return
 		}
@@ -899,7 +967,7 @@ struct B {
 		self.w.typ(d)
 		self.posOf(e.syntax())
 		self.convRTTI(src, d)
-		self.w.e.bool(false) // not to a type parameter
+		self.w.e.bool(isTypeParam(d))
 		self.w.e.bool(identical)
 		self.expr(e)
 	}
@@ -1022,6 +1090,15 @@ struct B {
 			FnLit(f) => self.funcLit(e, f.syntax(), f.body(), None),
 			Call(c) => self.call(c),
 			Binary(b) => self.binary(b),
+			Cast(c) => {
+				if must(c.keyword()).text() != "transmute" {
+					self.fail(e.syntax(), "a cast")
+				}
+				self.w.e.code(exprGlossTransmute)
+				self.posOf(e.syntax())
+				self.w.typ(self.typeOf(e))
+				self.expr(must(c.value()))
+			},
 			Prefix(p) => {
 				val opTok = must(p.op())
 				// clone x: Gloss_clone<T>(x), a deep copy.
@@ -1524,4 +1601,11 @@ extend B {
 		}
 		return false
 	}
+}
+
+fn isTypeParam(t types.Type) bool {
+	if val _, ok = t.(*types.TypeParam); ok {
+		return true
+	}
+	return false
 }
