@@ -567,6 +567,16 @@ module.exports = grammar(Go, {
       ']',
     )),
 
+    // "text": as Go's, but it may span lines.
+    interpreted_string_literal: $ => seq(
+      '"',
+      repeat(choice(
+        alias(token.immediate(prec(1, /[^"\\]+/)), $.interpreted_string_literal_content),
+        $.escape_sequence,
+      )),
+      token.immediate('"'),
+    ),
+
     // `text ${expr} text`: a raw string with substitutions. As in the
     // compiler, \ escapes only $ (\${ is a literal ${); elsewhere a
     // backslash is itself, also just before the closing `.
