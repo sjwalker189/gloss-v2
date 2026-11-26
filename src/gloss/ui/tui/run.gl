@@ -1,0 +1,100 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build darwin || linux
+
+package tui
+
+import (
+	"errors"
+	"gloss/sys/os" as ossys
+	"gloss/ui"
+	"os"
+	"strings"
+	"sync"
+)
+
+// run runs app in the terminal until it calls quit (see quit) or Ctrl-C
+// is pressed, in a runtime of its own.
+pub fn run(app fn() Node) error {
+	return ui.withRuntime(ui.newRuntime(), () => runTerminal(app))
+}
+
+fn runTerminal(app fn() Node) error {
+	val fd = int(os.stdin.fd())
+	val old, err = ossys.termMakeRaw(fd)
+	if err != nil {
+		return errors.join(errors.new("tui: not a terminal"), err)
+	}
+	defer ossys.termRestore(fd, old)
+	val out = os.stdout
+	out.writeString("\x1b[?1049h\x1b[?25l") // the alternate screen; no cursor
+	defer out.writeString("\x1b[0m\x1b[?25h\x1b[?1049l")
+
+	val size = () => {
+		val w, h, err = ossys.termSize(fd)
+		if err != nil || w == 0 {
+			return (80, 24)
+		}
+		return (w, h)
+	}
+	val w, h = size()
+	val a = mount(app, w, h)
+	defer a.close()
+
+	val rt = ui.current()
+	val stop = ossys.termOnResize(() => rt.post(() => {
+		val w, h = size()
+		a.resize(w, h)
+	}))
+	defer stop()
+
+	val keys = sync.Channel<List<Key>>(buffer: 16)
+	sync.spawnVoid(() => {
+		val buf = make([]byte, 256)
+		for {
+			val n, err = os.stdin.read(buf)
+			if err != nil {
+				keys.close()
+				return
+			}
+			keys.send(parseKeys(buf[:n]))
+		}
+	})
+
+	var shown = newBuffer(0, 0)
+	val redraw = () => {
+		val f = a.frame()
+		var b strings.Builder
+		diff(shown, f, &b)
+		out.writeString(b.string())
+		shown = f
+		a.root.screen.dirty = false
+	}
+	redraw()
+	for !a.done {
+		sync.select(
+			keys.onReceive(ks => {
+				if val Some(ks) = ks {
+					for k in ks {
+						a.key(k)
+					}
+				} else {
+					a.done = true
+				}
+				return 0
+			}),
+			rt.posted().onReceive(f => {
+				if val Some(f) = f {
+					rt.batch(f)
+				}
+				return 0
+			}),
+		)
+		if a.root.screen.dirty {
+			redraw()
+		}
+	}
+	return nil
+}
