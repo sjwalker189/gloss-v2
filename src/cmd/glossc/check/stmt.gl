@@ -591,6 +591,10 @@ extend Checker {
 				self.typeSwitch(sw, s, name)
 				return
 			}
+			if isTypeofCall(s) {
+				self.typeSwitch(sw, s, "")
+				return
+			}
 		}
 		var subject = Option<types.Type>.None
 		if val Some(s) = sw.subject() {
@@ -663,7 +667,9 @@ extend Checker {
 				}
 			}
 			if val Some(t) = only {
-				self.scope.elems[name] = &types.Var(name: name, typ: t, pkg: Some(self.pkg), isVal: true)
+				if name != "" {
+					self.scope.elems[name] = &types.Var(name: name, typ: t, pkg: Some(self.pkg), isVal: true)
+				}
 			}
 			self.stmts(c.body())
 			self.scope = outer
@@ -825,10 +831,21 @@ extend Checker {
 		}
 		val sc = types.newScope(Some(self.scope))
 		val sig = &types.Signature()
-		for i, p in a.params() {
+		val aps = a.params()
+		for i, p in aps {
 			var t = types.Invalid
-			if val Some(tr) = p.typ() {
-				t = self.typeOf(tr, self.scope)
+			// In a group (a, b int), a has the type written after b.
+			var tr = p.typ()
+			if val None = tr {
+				for var j = i + 1; j < len(aps); j++ {
+					if val Some(later) = aps[j].typ() {
+						tr = Some(later)
+						break
+					}
+				}
+			}
+			if val Some(tr2) = tr {
+				t = self.typeOf(tr2, self.scope)
 			} else if val Some(w) = want {
 				if i < len(w.params) {
 					t = w.params[i].typ
@@ -910,6 +927,14 @@ extend Checker {
 			self.scope = types.newScope(Some(outer))
 			if val Some(p) = arm.pattern() {
 				self.pattern(p, subject)
+				// int => ..., List<JSON> => ...: a type arm, on a union.
+				if val Some(at) = self.armType(p, subject) {
+					if val Some(ast.Expr.Name(n)) = m.subject() {
+						if val Some(tok) = n.name() {
+							self.scope.elems[tok.text()] = &types.Var(name: tok.text(), typ: at, pkg: Some(self.pkg), isVal: true)
+						}
+					}
+				}
 				// int => ...: the subject has the arm's type in it.
 				if val ast.Pattern.Type(tp) = p {
 					if val Some(ast.Expr.Name(n)) = m.subject() {
@@ -956,6 +981,14 @@ extend Checker {
 			Literal(_) => {},
 			Bind(b) => {
 				if val Some(n) = b.name() {
+					// A type's name on a union is a type arm, not a name.
+					if val _, isUnion = t.underlying().(*types.Union); isUnion {
+						if val Some((_, o)) = self.scope.lookupParent(n.text()) {
+							if val _, ok = o.(*types.TypeName); ok {
+								return
+							}
+						}
+					}
 					self.scope.elems[n.text()] = &types.Var(name: n.text(), typ: t, pkg: Some(self.pkg), pos: self.posOf(n), isVal: true)
 				}
 			},
@@ -1025,7 +1058,7 @@ extend Checker {
 				var fields List<*types.Var>
 				if val e, ok = derefEnum(t).underlying().(*types.Enum); ok {
 					if val Some(v) = e.variant(name) {
-						fields = v.fields.map(f => &types.Var(name: f.name, typ: derefField(f.typ))).collect()
+						fields = v.fields
 					} else {
 						self.error(c.syntax(), `${t.string()} has no variant ${name}`)
 					}
@@ -1048,10 +1081,55 @@ extend Checker {
 		}
 	}
 
+	// armType returns the type a match arm on a union names: int,
+	// List<JSON> (the union's member of that generic type).
+	mut fn armType(p ast.Pattern, subject types.Type) ?types.Type {
+		val u, ok = subject.underlying().(*types.Union)
+		if !ok {
+			return None
+		}
+		var name = ""
+		match p {
+			Bind(b) => if val Some(n) = b.name() {
+				name = n.text()
+			},
+			Variant(vp) => {
+				val path = vp.path()
+				if len(path) == 1 {
+					name = path[0].text()
+				}
+			},
+			_ => {},
+		}
+		if name == "" {
+			return None
+		}
+		if val Some((_, o)) = self.scope.lookupParent(name) {
+			if val tn, ok = o.(*types.TypeName); ok {
+				val t = tn.objType()
+				for m in u.members {
+					if types.identical(m, t) {
+						return Some(m)
+					}
+					if val mn, ok = types.unalias(m).(*types.Named); ok {
+						if val tnn, ok2 = types.unalias(t).(*types.Named); ok2 && (mn.origin ?? mn) == (tnn.origin ?? tnn) {
+							return Some(m)
+						}
+					}
+				}
+				return Some(t)
+			}
+		}
+		return None
+	}
+
 	mut fn variantPattern(vp ast.VariantPat, t types.Type) {
 		val path = vp.path()
 		if len(path) == 0 {
 			return
+		}
+		if val _, isUnion = t.underlying().(*types.Union); isUnion {
+			return // a type arm (see armType)
 		}
 		val name = path[len(path) - 1].text()
 		var fields List<*types.Var>
@@ -1115,6 +1193,10 @@ fn commaOk(e ast.Expr) bool {
 	}
 }
 
+fn isTypeofCall(s ast.Expr) bool {
+	return strings.hasPrefix(strings.trimSpace(s.syntax().text()), "typeof(")
+}
+
 // typeofSubject returns x of a switch on typeof(x), if it is one.
 fn typeofSubject(s ast.Expr) ?string {
 	if val ast.Expr.Call(c) = s {
@@ -1157,6 +1239,10 @@ fn isPatternSyntax(v ast.Expr, t types.Type) bool {
 		}
 	case *types.Tuple:
 		if val ast.Expr.Tuple(_) = v {
+			return true
+		}
+	case *types.Slice:
+		if val ast.Expr.List(_) = v {
 			return true
 		}
 	}

@@ -156,6 +156,7 @@ pub struct Checker {
 	// default values (see defaultArg)
 	defaultArgs    map<*syntax.Name, *Const>
 	ifLets         []IfLetStmt                   // Gloss: checked if let statements, for lowering
+	listDecls      map<*syntax.AssignStmt, IfLetStmt> // Gloss: checked val [a, b] = v statements, for flattening (stmt nil)
 	zeros          map<*syntax.CallExpr, Type>     // Gloss: T() of type parameters T
 	chanCalls      map<*syntax.CallExpr, ChanCall> // Gloss: ch.send(v), ch.receive() and ch.close() calls
 	calling        *syntax.CallExpr              // Gloss: the call whose function is being checked
@@ -932,6 +933,85 @@ pub struct Checker {
 		}
 		for obj in newVars {
 			self.declare(scope, nil, obj, scopePos)
+		}
+	}
+
+	// listDecl checks the Gloss declaration val [a, ...rest, z] = v, which
+	// takes the list v apart, panicking if it doesn't have as many
+	// elements as the pattern. The elements' patterns are names or _.
+	mut fn listDecl(s *syntax.AssignStmt, lit *syntax.CompositeLit) {
+		val top = len(self.delayed)
+		var x Operand
+		if val l, ok = s.rhs.(*syntax.ListExpr); ok {
+			self.errorf(l.elemList[1], wrongAssignCount, "val [...] = v takes one value, not %d", len(l.elemList))
+			self.use(l.elemList...)
+		} else {
+			self.expr(nil, &x, s.rhs)
+			if x.isValid() && listElemType(x.typ()) == nil {
+				self.errorf(&x, invalidLit, "val [...] = v takes a list apart, not %s", &x)
+				x.invalidate()
+			}
+		}
+		self.processDelayed(top)
+		var p *Pattern
+		var binds []*Var
+		if x.isValid() {
+			p = self.pattern(lit, x.typ(), true, &binds)
+		}
+		if p != nil {
+			var els = append(append([]PatElem(nil), p.elems...), p.suffix...)
+			for el in els {
+				if !isWild(el.pat) {
+					self.errorf(el.pat.expr, invalidLit, "val [...] = v binds names (or _) to elements; to test %s, use match or if val", syntax.string(el.pat.expr))
+					p = nil
+					break
+				}
+			}
+		}
+		if p == nil {
+			for v in binds {
+				self.usedVars[v] = true // no follow-on errors
+			}
+		}
+		if !x.isValid() {
+			// Declare the names, to avoid follow-on errors.
+			binds = nil
+			syntax.inspect(lit, fn(n syntax.Node) bool {
+				if val n, ok = n.(*syntax.Name); ok && n.value != "_" {
+					val v = newVar(n.pos(), self.pkg, n.value, typ[invalid])
+					self.recordDef(n, v)
+					self.usedVars[v] = true
+					binds = append(binds, v)
+				}
+				return true
+			})
+		}
+		val scopePos = endPos(s.rhs)
+		var scope = self.scope
+		val seen = make(map<string, bool>)
+		for v in binds {
+			if scope.lookup(v.name_) != nil {
+				// val shadows the names already declared in the block, for
+				// the rest of it (see shortVarDecl)
+				self.scope = newScope(scope, scopePos, scope.end, "shadow")
+				scope = self.scope
+				break
+			}
+		}
+		for v in binds {
+			if seen[v.name_] {
+				self.errorf(v, duplicateDecl, "%s bound more than once in pattern", v.name_)
+				continue
+			}
+			seen[v.name_] = true
+			v.val_ = s.decl != syntax.DeclVar
+			self.declare(scope, nil, v, scopePos)
+		}
+		if p != nil {
+			if self.listDecls == nil {
+				self.listDecls = make(map<*syntax.AssignStmt, IfLetStmt>)
+			}
+			self.listDecls[s] = IfLetStmt(nil, p, x.typ())
 		}
 	}
 
@@ -8087,6 +8167,16 @@ pub struct Checker {
 	// elements: a list of the elements' type, or a map of the keys' and values'
 	// types. It reports whether e was handled.
 	mut fn collectionLit(x *Operand, e *syntax.CompositeLit, hint Type) {
+		if e.form == syntax.listLit {
+			for el in e.elemList {
+				if val s, ok = el.(*syntax.SpreadExpr); ok {
+					self.error(s, invalidLit, "a list literal cannot spread a list yet: ... is only for the rest of a list pattern")
+					self.useElems(e.elemList, false)
+					x.invalidate()
+					return
+				}
+			}
+		}
 		var hint_ = hint
 		if val u = asUnionType(hint_); u != nil {
 			// The expected type is the union's only list (or map) member.
@@ -9321,7 +9411,7 @@ pub struct Checker {
 	// flattenGloss lowers the switch expressions and x? expressions in the
 	// function bodies of files.
 	mut fn flattenGloss(files []*syntax.File) {
-		if len(self.tries) == 0 && len(self.chains) == 0 && len(self.coalesces) == 0 && len(self.switchExprs) == 0 && len(self.goResults) == 0 && len(self.todos) == 0 && len(self.echos) == 0 && len(self.loopCalls) == 0 {
+		if len(self.tries) == 0 && len(self.chains) == 0 && len(self.coalesces) == 0 && len(self.switchExprs) == 0 && len(self.goResults) == 0 && len(self.todos) == 0 && len(self.echos) == 0 && len(self.loopCalls) == 0 && len(self.listDecls) == 0 {
 			return
 		}
 		var bodies []*syntax.BlockStmt
@@ -9364,6 +9454,10 @@ pub struct Checker {
 				}
 			case *syntax.Name:
 				if val _, ok = self.todos[n]; ok {
+					found = true
+				}
+			case *syntax.AssignStmt:
+				if val _, ok = self.listDecls[n]; ok {
 					found = true
 				}
 			case *syntax.CallExpr:
@@ -9450,6 +9544,30 @@ pub struct Checker {
 			s.x = x
 
 		case *syntax.AssignStmt:
+			if val ld, ok = self.listDecls[s]; ok {
+				// val [a, ...rest, z] = v becomes
+				//
+				//	tmp := v
+				//	if !(len(tmp) matches) { panic(...) }
+				//	a := tmp[0]; rest := tmp[1:len(tmp)-1]; z := tmp[len(tmp)-1]
+				var rhs = s.rhs
+				if self.containsFlattened(rhs) {
+					rhs = f.expr(rhs)
+				}
+				val l = f.l
+				val tmp, tmpName = l.newVar(".list", ld.subject)
+				var out = append(f.out, l.define(tmpName, rhs))
+				if val test = l.patternTest(ld.pat, Path(v: tmp)); test != nil {
+					var want = "exactly"
+					if ld.pat.rest != nil {
+						want = "at least"
+					}
+					val msg = self.sprintf("val %s = v: the list doesn't have %s %d elements", listPatternString(s.lhs.(*syntax.CompositeLit)), want, ld.pat.index+ld.pat.nsuf)
+					out = append(out, l.ifStmt(l.not(test), []syntax.Stmt([l.panicStmt(s.pos(), msg)])))
+				}
+				out = append(out, l.patternBinds(ld.pat, Path(v: tmp))...)
+				return out
+			}
 			if !self.containsFlattened(s.lhs) && !self.containsFlattened(s.rhs) {
 				break
 			}
@@ -10814,6 +10932,15 @@ pub struct Checker {
 			}
 
 		case *syntax.CompositeLit:
+			if e.Type == nil && e.form == syntax.listLit {
+				if val elem = listElemType(typ); elem != nil {
+					return self.listPattern(p, e, elem, binds)
+				}
+				if val _, isArray = typ.underlying().(*Array); !isArray {
+					self.errorf(e, invalidLit, "a list pattern matches lists, not %s", typ)
+					return nil
+				}
+			}
 			if e.Type != nil {
 				if val ref, ok = self.variantPattern(e.Type, typ); ok {
 					self.recordVariantPattern(e.Type, ref)
@@ -10895,6 +11022,60 @@ pub struct Checker {
 		return p
 	}
 
+	// listPattern type-checks the list pattern e, [p, ..., ...rest, ..., q],
+	// matching lists of elements of type elem, into p.
+	mut fn listPattern(p *Pattern, e *syntax.CompositeLit, elem Type, binds *[]*Var) *Pattern {
+		p.kind = patList
+		var restAt = -1
+		for i, el in e.elemList {
+			if val s, ok = el.(*syntax.SpreadExpr); ok {
+				if restAt >= 0 {
+					self.error(s, invalidLit, "a list pattern can have only one ...")
+					return nil
+				}
+				restAt = i
+			}
+		}
+		p.index = len(e.elemList)
+		if restAt >= 0 {
+			p.index = restAt
+			p.nsuf = len(e.elemList) - restAt - 1
+		}
+		for i, el in e.elemList {
+			if i == restAt {
+				val s = el.(*syntax.SpreadExpr)
+				if s.x == nil {
+					p.rest = &Pattern(kind: patWild, typ: p.typ, expr: s)
+					continue
+				}
+				val n, ok = syntax.unparen(s.x).(*syntax.Name)
+				if !ok {
+					self.errorf(s.x, invalidLit, "... in a list pattern takes a name for the rest of the list, or nothing: ...rest or ..., not ...%s", syntax.string(s.x))
+					return nil
+				}
+				if n.value == "_" {
+					p.rest = &Pattern(kind: patWild, typ: p.typ, expr: s)
+					continue
+				}
+				val v = newVar_(localVar, n.pos(), self.pkg, n.value, p.typ)
+				self.recordDef(n, v)
+				*binds = append(*binds, v)
+				p.rest = &Pattern(kind: patBind, typ: p.typ, v: v, expr: s)
+				continue
+			}
+			val sp = self.pattern(el, elem, false, binds)
+			if sp == nil {
+				continue
+			}
+			if restAt < 0 || i < restAt {
+				p.elems = append(p.elems, PatElem(i, sp))
+			} else {
+				p.suffix = append(p.suffix, PatElem(i - restAt - 1, sp))
+			}
+		}
+		return p
+	}
+
 	// variantPattern resolves e as a variant of the enum type typ. If it
 	// reports an error, it sets check.reported.
 	mut fn variantPattern(e syntax.Expr, typ Type) (VariantRef, bool) {
@@ -10946,6 +11127,18 @@ pub struct Checker {
 			return nil
 		}
 		val t = types[0]
+		if val elem = listElemType(t); elem != nil && hasListPattern(rows) {
+			for c in listCtors(rows) {
+				val sub = make([]Type, c.n)
+				for i, _ in sub {
+					sub[i] = elem
+				}
+				if val w = self.uncovered(specializeList(rows, c), append(sub, types[1:]...)); w != nil {
+					return append([]string([showList(c, w[:c.n])]), w[c.n:]...)
+				}
+			}
+			return nil
+		}
 		val seen = make(map<Ctor, bool>)
 		for row in rows {
 			if !isWild(row[0]) {
@@ -11078,7 +11271,7 @@ pub struct Checker {
 		var x Operand
 		self.expr(nil, &x, s.cond)
 		if x.isValid() && !isPatternSubject(x.typ()) {
-			self.errorf(s.cond, invalidCond, "if val pattern = value needs a value of an enum, tuple or union type, not %s", &x)
+			self.errorf(s.cond, invalidCond, "if val pattern = value needs a value of an enum, tuple, union or list type, not %s", &x)
 			x.invalidate()
 		}
 		self.openScope(s.then, "block")
@@ -16916,6 +17109,10 @@ switch  val utyp = u; typeof(utyp) {
 				self.assignVars(lhs, rhs)
 				return
 			case syntax.def:
+				if val lit, ok = s.lhs.(*syntax.CompositeLit); ok && self.gloss() && lit.Type == nil && lit.form == syntax.listLit {
+					self.listDecl(s, lit)
+					return
+				}
 				self.shortVarDecl(s.pos(), lhs, rhs, s.decl)
 				return
 			}
@@ -17184,7 +17381,7 @@ switch  val utyp = u; typeof(utyp) {
 			// By checking assignment of x to an invisible temporary
 			// (as a compiler would), we get all the relevant checks.
 			self.assignment(&x, nil, "switch expression")
-			if self.gloss() && x.isValid() && isPatternSubject(x.typ()) {
+			if self.gloss() && x.isValid() && isPatternSubject(x.typ()) && !(self.base() && listElemType(x.typ()) != nil) {
 				// Gloss: a pattern switch
 				if val r = self.refGetSubject(s.tag, &x, s.body); r != nil {
 					s.tag = r
