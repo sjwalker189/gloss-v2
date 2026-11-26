@@ -72,8 +72,97 @@ struct Actions {
 			}
 		case strings.hasPrefix(d.msg, "undefined: ") && !strings.contains(d.msg, "."):
 			return self.addImport(d, strings.trimPrefix(d.msg, "undefined: "))
+		case strings.contains(d.msg, "a Seq is lazy; collect it"):
+			if val ca, ok = self.collectSeq(d); ok {
+				return []CodeAction([ca])
+			}
 		}
 		return nil
+	}
+
+	// collectSeq collects the lazy Seq indexed or sliced at d into a List:
+	// it adds |> _.collect() to the value of the val or var holding the
+	// Seq, so that each use sees the List, or else .collect() to the
+	// operand.
+	mut fn collectSeq(d Diag) (CodeAction, bool) {
+		val d_ = d
+		val f = self.ps.asts[self.path]
+		if f == nil {
+			return CodeAction(), false
+		}
+		val at = fn(p syntax.Pos) bool {
+			return int(p.line())-1 == d.line && int(p.col())-1 == d.col
+		}
+		var x syntax.Expr
+		var bracket syntax.Pos // the [ after x
+		syntax.inspect(f, fn(n syntax.Node) bool {
+			if x != nil || n == nil {
+				return false
+			}
+			var op syntax.Expr
+			switch typeof(n) {
+			case *syntax.IndexExpr:
+				op = n.x
+			case *syntax.SliceExpr:
+				op = n.x
+			default:
+				return true
+			}
+			if at(n.pos()) || at(syntax.startPos(op)) {
+				x = op
+				bracket = n.pos()
+			}
+			return true
+		})
+		if x == nil {
+			return CodeAction(), false
+		}
+		val title = "Collect the Seq into a List"
+		if val name, ok = x.(*syntax.Name); ok {
+			if val v, ok = self.ps.objectOf(name).(*types2.Var); ok {
+				if val e, ok = self.collectAtDecl(f, v); ok {
+					val ca = self.action(title, "quickfix", &d_, e)
+					ca.isPreferred = true
+					return ca, true
+				}
+			}
+		}
+		val p = Position(int(bracket.line()) - 1, int(bracket.col()) - 1)
+		val ca = self.action(title, "quickfix", &d_, TextEdit(LspRange(p, p), ".collect()"))
+		ca.isPreferred = true
+		return ca, true
+	}
+
+	// collectAtDecl returns the edit adding |> _.collect() to the value of
+	// the val or var declaring v alone in the file: on a line of its own if
+	// the value is a pipeline whose last step starts a line.
+	mut fn collectAtDecl(f *syntax.File, v *types2.Var) (TextEdit, bool) {
+		var assign *syntax.AssignStmt
+		syntax.inspect(f, fn(n syntax.Node) bool {
+			if assign != nil || n == nil {
+				return false
+			}
+			if val a, ok = n.(*syntax.AssignStmt); ok && a.decl != 0 {
+				if val name, ok = a.lhs.(*syntax.Name); ok && name.pos() == v.pos() {
+					if val _, list = a.rhs.(*syntax.ListExpr); !list {
+						assign = a
+					}
+				}
+			}
+			return true
+		})
+		if assign == nil {
+			return TextEdit(), false
+		}
+		// The value starts after the =, which is the statement's position.
+		val end, lastLine = exprEnd(self.lines, int(assign.pos().line()) - 1, int(assign.pos().col()))
+		if end.line < 0 {
+			return TextEdit(), false
+		}
+		if lastLine != int(assign.pos().line())-1 && strings.hasPrefix(strings.trimSpace(self.lines[lastLine]), "|>") {
+			return TextEdit(LspRange(end, end), "\n" + leadingSpace(self.lines[lastLine]) + "|> _.collect()"), true
+		}
+		return TextEdit(LspRange(end, end), " |> _.collect()"), true
 	}
 
 	// addMissingCases adds a case with a todo body for each variant of the
@@ -415,6 +504,93 @@ fn isNil(p syntax.Expr) bool {
 // deleteLine is the edit deleting line n.
 fn deleteLine(n int) TextEdit {
 	return TextEdit(LspRange(Position(n, 0), Position(n + 1, 0)), "")
+}
+
+// exprEnd returns the position just after the expression that starts at
+// the 0-based line and col of lines, and the line of its last character:
+// the expression ends at a newline outside brackets that no line starting
+// with |> continues, or at a ; or closing bracket of its own. The position
+// is (-1, 0) if it isn't found.
+fn exprEnd(lines []string, line, col int) (Position, int) {
+	var depth = 0
+	var end = Position(-1, 0)
+	var last = line
+	var l = line
+	var c = col
+	for l < len(lines) {
+	scan:
+		for c < len(lines[l]) {
+			val s = lines[l]
+			val ch = s[c]
+			switch ch {
+			case ' ', '\t', '\r':
+				c++
+				continue
+			case '"', '\'':
+				// a string or rune on this line
+				var i = c + 1
+				for i < len(s) && s[i] != ch {
+					if s[i] == '\\' {
+						i++
+					}
+					i++
+				}
+				c = i
+			case '`':
+				// a raw string or template, which may span lines
+				var i = c + 1
+				for {
+					for i < len(lines[l]) && lines[l][i] != '`' {
+						i++
+					}
+					if i < len(lines[l]) || l+1 >= len(lines) {
+						break
+					}
+					l++
+					i = 0
+				}
+				c = i
+			case '/':
+				if c+1 < len(s) && s[c+1] == '/' {
+					break scan
+				}
+			case '(', '[', '{':
+				depth++
+			case ')', ']', '}':
+				if depth == 0 {
+					return end, last
+				}
+				depth--
+			case ';':
+				if depth == 0 {
+					return end, last
+				}
+			}
+			end = Position(l, c + 1)
+			last = l
+			c++
+		}
+		if depth == 0 {
+			// Continued by a line starting with |>, past blank and
+			// comment lines?
+			var j = l + 1
+			for j < len(lines) {
+				val t = strings.trimSpace(lines[j])
+				if t != "" && !strings.hasPrefix(t, "//") {
+					break
+				}
+				j++
+			}
+			if j >= len(lines) || !strings.hasPrefix(strings.trimSpace(lines[j]), "|>") {
+				return end, last
+			}
+			l = j
+		} else {
+			l++
+		}
+		c = 0
+	}
+	return end, last
 }
 
 fn leadingSpace(s string) string {
