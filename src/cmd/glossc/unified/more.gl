@@ -153,6 +153,12 @@ extend B {
 			self.builtinCall(c)
 			return
 		}
+		if val Some(vu) = self.variantOf(callee) {
+			// The variant's type is the call's: its type arguments are
+			// inferred.
+			self.variantLit(c.syntax(), VariantUse(enumType: self.typeOf(ast.Expr.Call(c)), index: vu.index), args)
+			return
+		}
 		val sig, isSig = ctv.typ.underlying().(*types.Signature)
 		if !isSig {
 			self.fail(c.syntax(), "a call of a non-function")
@@ -165,7 +171,7 @@ extend B {
 			if !self.isPkgName(base) {
 				if val MethodSel(m, _) = types.lookup(self.typeOf(base), must(f.field()).text()) {
 					self.w.e.bool(true) // a method call
-					self.methodCallee(f, base, m)
+					self.methodCallee(f, base, m, c.syntax())
 					decl = Some(Callee(f: m, decl: self.declOf(m)))
 					written = true
 				}
@@ -184,11 +190,51 @@ extend B {
 				}
 			}
 			self.w.e.bool(false) // not a method call
-			self.w.e.bool(false) // not an instance
-			self.expr(callee)
+			var generic = Option<*types.Func>.None
+			if val Some(cal) = decl {
+				if len(cal.f.sig.tparams) > 0 {
+					generic = Some(cal.f)
+				}
+			}
+			match generic {
+				Some(g) => {
+					self.w.e.bool(true) // an instance
+					self.posOf(callee.syntax())
+					self.funcInst(g, self.instanceOf(c.syntax()))
+				},
+				None => {
+					self.w.e.bool(false)
+					self.expr(callee)
+				},
+			}
 		}
 		self.posOf(c.syntax())
-		self.args(c, sig, decl)
+		var callSig = sig
+		if len(sig.tparams) > 0 {
+			callSig = types.Subst(params: sig.tparams, args: self.instanceOf(c.syntax())).signature(sig)
+		}
+		self.args(c, callSig, decl)
+	}
+
+	// instanceOf returns the type arguments checking inferred at n.
+	mut fn instanceOf(n cst.Node) List<types.Type> {
+		match self.u.info.instances.get(self.key(n)) {
+			Some(targs) => return targs,
+			None => {
+				self.fail(n, "an instance checking recorded no type arguments for")
+				panic("unreachable")
+			},
+		}
+	}
+
+	// funcInst writes a generic function's instance.
+	mut fn funcInst(f *types.Func, targs List<types.Type>) {
+		val info = self.w.objInstIdx(f, targs)
+		if self.w.e.bool(info.anyDerived()) {
+			self.w.e.len(self.w.dict.subdictIdx(info))
+			return
+		}
+		self.w.objInfo(info)
 	}
 
 	// args writes a call's arguments in its parameters' order: labeled
@@ -328,32 +374,65 @@ extend B {
 	// methodCallee writes x.m of a call x.m(...): the receiver, adjusted
 	// to the method's (&x for a mut fn, *x for a value method of a
 	// pointer), and the method.
-	mut fn methodCallee(f ast.FieldExpr, base ast.Expr, m *types.Func) {
+	mut fn methodCallee(f ast.FieldExpr, base ast.Expr, m *types.Func, call cst.Node) {
 		val bt = self.typeOf(base)
 		val recv = must(m.sig.recv).typ
-		var generic = len(m.sig.tparams) > 0
-		if val Some(n) = recvNamed(recv) {
-			generic = generic || len(n.tparams) > 0
-		}
-		if generic {
-			self.fail(f.syntax(), "a generic method's call")
-		}
 		self.w.e.code(exprRecv)
 		self.expr(base)
 		self.posOf(f.syntax())
 		self.w.e.len(0) // no embedded fields
+		// The receiver's type may be a generic type's: compare shapes.
 		var typ = bt
-		if self.w.e.bool(isPtrTo(bt, recv)) {
-			typ = recv // dereference
-		} else if self.w.e.bool(isPtrTo(recv, bt)) {
-			typ = recv // address
+		val bp = isPointerType(bt)
+		val rp = isPointerType(recv)
+		if self.w.e.bool(bp && !rp && !types.isInterface(bt)) {
+			typ = bt.underlying().(*types.Pointer).elem // dereference
+		} else if self.w.e.bool(rp && !bp) {
+			typ = &types.Pointer(elem: bt) // address
 		}
 		self.w.typ(typ)
-		self.w.e.bool(false) // not a generic method
-		self.w.typ(m.sig)
+		val lazy = isLazyMethod(m)
+		if !self.w.e.bool(lazy) {
+			self.w.typ(m.sig)
+		}
 		self.posOf(f.syntax())
 		self.w.ident(pkgbits.syncSelector, m.pkg, goName(m.name, m.pub_ || types.isInterface(typ)))
+		if val _, ok = typ.(*types.TypeParam); ok {
+			self.fail(f.syntax(), "a method of a type parameter")
+		}
 		self.w.e.bool(false) // not a type parameter's
+		if !types.isInterface(typ) {
+			var targs List<types.Type>
+			var named = Option<*types.Named>.None
+			var t = typ
+			if val p, ok = t.(*types.Pointer); ok {
+				t = p.elem
+			}
+			if val n, ok = t.(*types.Named); ok {
+				targs.push(...n.targs)
+				named = Some(n.origin ?? n)
+			}
+			var info = Option<ObjInfo>.None
+			if lazy {
+				if len(m.sig.tparams) > 0 {
+					targs.push(...self.instanceOf(call))
+				}
+				info = Some(self.w.objInstIdx(self.w.x.lazyMethod(m, must(named)), targs))
+			} else if len(targs) > 0 {
+				info = Some(self.w.objInstIdx(must(named).obj, targs))
+			}
+			if val Some(in) = info {
+				if in.anyDerived() {
+					self.w.e.bool(true) // a dynamic subdictionary
+					self.w.e.len(self.w.dict.subdictIdx(in))
+					return
+				}
+				self.w.e.bool(false)
+				self.w.e.bool(true) // a static dictionary
+				self.w.objInfo(in)
+				return
+			}
+		}
 		self.w.e.bool(false) // no dynamic subdictionary
 		self.w.e.bool(false) // no static dictionary
 	}
@@ -619,3 +698,212 @@ fn isPtrTo(from, to types.Type) bool {
 
 var _ constant.Value
 var _ cst.Node
+
+// isLazyMethod reports whether m is one of the prelude's methods v1 writes
+// as functions of their own (types2.IsGlossStaticMethod): the methods of
+// List, Map, Seq, Option and Result, and of sync's Channel and Task.
+fn isLazyMethod(m *types.Func) bool {
+	val p = match m.pkg {
+		Some(p) => p.path,
+		None => "",
+	}
+	if p != "gloss/core" && p != "gloss/std/sync" {
+		return false
+	}
+	if val None = m.sig.recv {
+		return false
+	}
+	if val Some(n) = recvNamed(must(m.sig.recv).typ) {
+		val name = n.obj.name
+		if p == "gloss/std/sync" {
+			return name == "Channel" || name == "Task"
+		}
+		return name == "List" || name == "Map" || name == "Seq" || name == "Option" || name == "Result"
+	}
+	return false
+}
+
+// A LazyMethod stands for a prelude method written as a function of its
+// own, named T.m (or (*T).m).
+struct LazyMethod {
+	m     *types.Func
+	named *types.Named
+
+	pub mut fn objName() string {
+		val name = goName(self.m.name, true)
+		if val Some(r) = self.m.sig.recv {
+			if val _, ok = r.typ.(*types.Pointer); ok {
+				return `(*${self.named.obj.name}).${name}`
+			}
+		}
+		return `${self.named.obj.name}.${name}`
+	}
+	pub mut fn objType() types.Type { return self.m.sig }
+	pub mut fn objPkg() ?*types.Package { return self.m.pkg }
+	pub mut fn objPos() types.Pos { return self.m.pos }
+	pub mut fn isPub() bool { return true }
+}
+
+extend Exporter {
+	mut fn lazyMethod(m *types.Func, named *types.Named) types.Object {
+		if val Some(o) = self.lazy.get(m) {
+			return o
+		}
+		val o = &LazyMethod(m: m, named: named)
+		self.lazy[m] = o
+		return o
+	}
+}
+
+extend B {
+	// tupleLit writes (a, b): v1's tuple struct of the values.
+	mut fn tupleLit(t ast.TupleExpr) {
+		val typ = self.typeOf(ast.Expr.Tuple(t))
+		val tt = match typ.underlying() {
+			_ => typ.underlying(),
+		}
+		var elems List<types.Type>
+		if val tu, ok = tt.(*types.Tuple); ok {
+			elems = tu.elems
+		} else {
+			self.fail(t.syntax(), "a tuple of another type")
+		}
+		val values = t.elements()
+		self.w.e.code(exprCompLit)
+		self.w.e.sync(pkgbits.syncCompLit)
+		self.posOf(t.syntax())
+		self.w.typ(typ)
+		self.w.e.int(len(values))
+		for i, v in values {
+			self.posOf(v.syntax())
+			self.convExpr(Some(elems[i]), v, true)
+		}
+	}
+
+	// objectLit writes {f: v}, {a, b}, {k: v} and {}: a struct or map of
+	// the type its context expects.
+	mut fn objectLit(o ast.ObjectExpr) {
+		val typ = self.typeOf(ast.Expr.Object(o))
+		val entries = o.entries()
+		for en in entries {
+			if en.isSpread() {
+				self.fail(o.syntax(), "an object with a spread")
+			}
+		}
+		self.w.e.code(exprCompLit)
+		self.w.e.sync(pkgbits.syncCompLit)
+		self.posOf(o.syntax())
+		self.w.typ(typ)
+		switch val u = typ.underlying(); typeof(u) {
+		case *types.MapType:
+			self.rtype(typ)
+			self.w.e.int(-len(entries))
+			for en in entries {
+				val v = must(en.value())
+				match en.key() {
+					Some(k) => {
+						self.posOf(k.syntax())
+						self.convExpr(Some(u.key), k, true)
+					},
+					None => self.fail(en.syntax(), "a map entry keyed by a name"),
+				}
+				self.convExpr(Some(u.elem), v, true)
+			}
+		case *types.Struct:
+			var labeled = entries.any(en => en.label().isSome())
+			if !labeled {
+				self.w.e.int(len(entries))
+				for i, en in entries {
+					val v = must(en.value())
+					self.posOf(v.syntax())
+					self.convExpr(Some(u.fields[i].typ), v, true)
+				}
+				return
+			}
+			self.w.e.int(-len(entries))
+			for en in entries {
+				val name = must(en.label()).text()
+				var idx = -1
+				for i, f in u.fields {
+					if f.name == name {
+						idx = i
+					}
+				}
+				if idx < 0 {
+					self.fail(en.syntax(), "an object field")
+				}
+				self.posOf(en.syntax())
+				self.w.e.int(idx)
+				self.convExpr(Some(u.fields[idx].typ), must(en.value()), true)
+			}
+		case *types.Slice:
+			self.w.e.int(len(entries))
+			for en in entries {
+				self.convExpr(Some(u.elem), must(en.value()), true)
+			}
+		default:
+			self.fail(o.syntax(), "an object of another type")
+		}
+	}
+
+	// funcLit writes an arrow function or a fn literal: its body, and the
+	// variables of the functions around it it uses.
+	mut fn funcLit(e ast.Expr, at cst.Node, block ?ast.Block, value ?ast.Expr) {
+		val sig, ok = self.tv(e).typ.(*types.Signature)
+		if !ok {
+			self.fail(at, "a function literal of another type")
+		}
+		val w = self.w.x.w(pkgbits.sectionBody, pkgbits.syncFuncBody, self.w.dict)
+		w.fallback = self.u.info.files[self.file].pos(at.start())
+		val b = &B(w: w, u: self.u, file: self.file, sig: sig, locals: {}, closureVars: nil)
+		b.declareParams(sig)
+		w.e.bool(true)
+		match block {
+			Some(bl) => {
+				b.stmts(bl.stmts())
+				b.pos(bl.syntax().end() - 1)
+			},
+			None => {
+				val v = must(value)
+				w.e.sync(pkgbits.syncStmts)
+				if len(sig.results) > 0 {
+					w.e.code(stmtReturn)
+					b.posOf(v.syntax())
+					b.multiExpr(v.syntax(), i => Some(sig.results[i].typ), [v])
+				} else {
+					w.e.code(stmtExpr)
+					b.expr(v)
+				}
+				w.e.code(stmtEnd)
+				w.e.sync(pkgbits.syncStmtsEnd)
+				b.pos(at.end() - 1)
+			},
+		}
+		val body = w.e.flush()
+
+		self.w.e.code(exprFuncLit)
+		self.w.e.sync(pkgbits.syncFuncLit)
+		self.posOf(at)
+		self.w.signature(sig)
+		self.w.e.bool(false) // not a range-over-func body
+		self.w.e.len(len(b.closureVars))
+		for v in b.closureVars {
+			self.pos(at.start())
+			self.useLocal(v)
+		}
+		self.w.e.reloc(pkgbits.sectionBody, body)
+	}
+}
+
+fn isPointerType(t types.Type) bool {
+	if val _, ok = t.(*types.Pointer); ok {
+		return true
+	}
+	if val _, ok = types.unalias(t).(*types.Named); ok {
+		return false
+	}
+	if val _, ok = t.underlying().(*types.Pointer); ok {
+		return true
+	}
+	return false
+}

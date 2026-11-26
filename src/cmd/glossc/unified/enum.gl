@@ -1,0 +1,291 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package unified
+
+// Enums are written as v1 lays them out (types2's gloss_enum.gl): a
+// struct of a zero-size field describing the variants, the slots that
+// hold the variants' payloads, and the tag. Payload fields share slots
+// with other variants': pointers share unsafe.Pointer slots, 8-byte
+// integers u64 slots, a string may be split into a data pointer and a
+// length, and other fields have slots of their own type.
+
+import (
+	"../ast"
+	"../check"
+	"../cst"
+	"../types"
+	"go/constant"
+	"internal/pkgbits"
+	"strings"
+)
+
+// A Layout is where an enum's payloads are stored.
+struct Layout {
+	slots List<types.Type>
+	// For each variant, for each payload field, the indices of its slots
+	// (among the enum struct's fields: the variants' description is 0).
+	atoms List<List<List<int>>>
+	tags  List<string>
+}
+
+fn payloadAtoms(t types.Type, split bool) List<types.Type> {
+	switch val u = t.underlying(); typeof(u) {
+	case *types.Pointer:
+		return [types.UnsafePointer]
+	case *types.Basic:
+		switch u.kind {
+		case types.BasicKind.UnsafePointer:
+			return [types.UnsafePointer]
+		case types.BasicKind.Int, types.BasicKind.Uint, types.BasicKind.I64, types.BasicKind.U64, types.BasicKind.Uintptr:
+			return [types.U64]
+		case types.BasicKind.String:
+			if split {
+				return [types.UnsafePointer, types.U64]
+			}
+		default:
+		}
+	}
+	return [t]
+}
+
+fn enumLayout(e *types.Enum) Layout {
+	var maxPtr = 0
+	var maxWord = 0
+	val count = (v *types.Variant) => {
+		var np = 0
+		var nw = 0
+		for f in v.fields {
+			for a in payloadAtoms(f.typ, false) {
+				if a == types.UnsafePointer {
+					np++
+				} else if a == types.U64 {
+					nw++
+				}
+			}
+		}
+		return (np, nw)
+	}
+	for v in e.variants {
+		val np, nw = count(v)
+		maxPtr = max(maxPtr, np)
+		maxWord = max(maxWord, nw)
+	}
+	var l = Layout()
+	for v in e.variants {
+		var np, nw = count(v)
+		var tag = `gloss:"variant`
+		var used Map<int, bool> = {}
+		var fieldAtoms List<List<int>>
+		for f in v.fields {
+			var atoms = payloadAtoms(f.typ, false)
+			val split = payloadAtoms(f.typ, true)
+			if len(split) == 2 && np < maxPtr && nw < maxWord {
+				atoms = split
+				np++
+				nw++
+			}
+			tag += ","
+			var idx List<int>
+			for j, a in atoms {
+				var k = -1
+				for i, sl in l.slots {
+					if !used[i] && types.identical(sl, a) {
+						k = i
+						break
+					}
+				}
+				if k < 0 {
+					k = len(l.slots)
+					l.slots.push(a)
+				}
+				used[k] = true
+				if j > 0 {
+					tag += "+"
+				}
+				tag += `${1 + k}`
+				idx.push(1 + k)
+			}
+			fieldAtoms.push(idx)
+		}
+		l.tags.push(tag + `"`)
+		l.atoms.push(fieldAtoms)
+	}
+	return l
+}
+
+// enumFields returns the fields of v1's struct for an enum.
+fn enumFields(e *types.Enum) List<Field> {
+	val l = enumLayout(e)
+	var vs List<Field>
+	for i, v in e.variants {
+		vs.push(Field(name: v.name, typ: variantPayload(v), tag: l.tags[i]))
+	}
+	val desc = &VariantsDesc(fields: vs)
+	var fs List<Field> = [Field(name: "_", typ: &types.Array(len: 0, elem: desc), tag: `gloss:"variants"`)]
+	for k, s in l.slots {
+		fs.push(Field(name: `_${k}`, typ: s, tag: ""))
+	}
+	fs.push(Field(name: "_tag", typ: types.U8, tag: `gloss:"enum"`))
+	return fs
+}
+
+// variantPayload returns the type of a variant's payload: a tuple, a
+// struct, or struct{} for a unit variant.
+fn variantPayload(v *types.Variant) types.Type {
+	return match v.kind {
+		Unit => types.VoidType,
+		TupleVariant => &types.Tuple(elems: v.fields.map(f => f.typ).collect()),
+		StructVariant => &types.Struct(fields: v.fields),
+	}
+}
+
+// tagIndex returns the index of an enum struct's tag field.
+fn tagIndex(e *types.Enum) int {
+	return len(enumLayout(e).slots) + 1
+}
+
+// isNiche reports whether v1 stores the enum as a bare pointer (as
+// Option<*T>): two variants, a unit one and one of a single pointer.
+fn isNiche(e *types.Enum) bool {
+	if len(e.variants) != 2 || len(e.variants[0].fields) != 0 || len(e.variants[1].fields) != 1 {
+		return false
+	}
+	val a = payloadAtoms(e.variants[1].fields[0].typ, false)
+	return len(a) == 1 && a[0] == types.UnsafePointer
+}
+
+var _ = strings.join
+
+// layoutOf returns the layout of an enum type: of a generic enum's
+// instance, its generic type's, with the slots' types substituted.
+fn layoutOf(t types.Type) Layout {
+	if val n, ok = types.unalias(t).(*types.Named); ok {
+		if val Some(o) = n.origin {
+			if val e, ok = o.underlying().(*types.Enum); ok {
+				var l = enumLayout(e)
+				val s = types.substOf(n)
+				l.slots = l.slots.map(x => s.apply(x)).collect()
+				return l
+			}
+		}
+	}
+	return enumLayout(t.underlying().(*types.Enum))
+}
+
+fn enumOf(t types.Type) ?*types.Enum {
+	if val e, ok = t.underlying().(*types.Enum); ok {
+		return Some(e)
+	}
+	return None
+}
+
+// A VariantUse is a variant written in a body: a unit variant's value or
+// a variant's constructor.
+struct VariantUse {
+	enumType types.Type
+	index    int
+}
+
+extend B {
+	// variantOf returns the variant an expression denotes: None, .Some,
+	// Shape.Circle. Checking records them as values of their enum (unit
+	// variants) or as functions returning it, denoting no object.
+	mut fn variantOf(e ast.Expr) ?VariantUse {
+		var name = ""
+		match e {
+			Name(n) => {
+				val tok = must(n.name())
+				if val Some(_) = self.use(tok) {
+					return None
+				}
+				name = tok.text()
+			},
+			Field(f) => {
+				if val Some(b) = f.base() {
+					if self.tv(b).mode != check.Mode.TypeExpr {
+						return None
+					}
+				}
+				name = must(f.field()).text()
+			},
+			_ => return None,
+		}
+		var t = self.tv(e).typ
+		if val sig, ok = t.(*types.Signature); ok && len(sig.results) == 1 {
+			t = sig.results[0].typ
+		}
+		if val Some(en) = enumOf(t) {
+			for i, v in en.variants {
+				if v.name == name {
+					return Some(VariantUse(enumType: t, index: i))
+				}
+			}
+		}
+		return None
+	}
+
+	// variantLit writes a variant's value: a struct of the enum's type
+	// with the tag set to the variant's index and the payload's fields in
+	// their slots.
+	mut fn variantLit(at cst.Node, vu VariantUse, args List<ast.Arg>) {
+		val t = vu.enumType
+		val en = must(enumOf(t))
+		val v = en.variants[vu.index]
+		val l = layoutOf(t)
+		// The payload's values, by field.
+		var values Map<int, ast.Expr> = {}
+		for i, a in args {
+			var k = i
+			if val Some(lab) = a.label() {
+				k = -1
+				for j, f in v.fields {
+					if f.name == lab.text() {
+						k = j
+					}
+				}
+			}
+			if k >= 0 {
+				values[k] = must(a.value())
+			}
+		}
+		var n = 0
+		for k, _ in values {
+			n += len(l.atoms[vu.index][k])
+		}
+		self.w.e.code(exprCompLit)
+		self.w.e.sync(pkgbits.syncCompLit)
+		self.pos(at.start())
+		self.w.typ(t)
+		self.w.e.int(-(1 + n))
+		val tag = len(l.slots) + 1
+		self.pos(at.start())
+		self.w.e.int(tag)
+		self.w.e.code(exprConst)
+		self.pos(at.start())
+		self.w.typ(types.U8)
+		self.w.e.value(constant.makeInt64(i64(vu.index)))
+		for k, f in v.fields {
+			if val Some(x) = values.get(k) {
+				val atoms = l.atoms[vu.index][k]
+				if len(atoms) == 2 {
+					self.fail(at, "a variant with a split string")
+				}
+				val st = l.slots[atoms[0] - 1]
+				self.posOf(x.syntax())
+				self.w.e.int(atoms[0])
+				if !types.identical(st, f.typ) {
+					self.w.e.code(exprConvert)
+					self.w.e.bool(false)
+					self.w.typ(st)
+					self.posOf(x.syntax())
+					self.convRTTI(f.typ, st)
+					self.w.e.bool(false)
+					self.w.e.bool(false)
+				}
+				self.convExpr(Some(f.typ), x, true)
+			}
+		}
+	}
+}

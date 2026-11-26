@@ -42,7 +42,7 @@ pub fn writeUnit(pkg *types.Package, info check.Info, dir string) string {
 			u.collect(pkg, d, i)
 		}
 	}
-	val x = &Exporter(pw: pkgbits.newPkgEncoder(version, -1), cur: pkg, pkgs: {}, objs: {}, typs: {}, strs: {}, bases: {}, dir: dir, builtin: false, unit: Some(u))
+	val x = &Exporter(pw: pkgbits.newPkgEncoder(version, -1), cur: pkg, pkgs: {}, objs: {}, typs: {}, strs: {}, bases: {}, dir: dir, builtin: false, unit: Some(u), lazy: {})
 	val pub_ = x.w(pkgbits.sectionMeta, pkgbits.syncPublic, &Dict(derivedIdx: {}))
 	val priv = x.w(pkgbits.sectionMeta, pkgbits.syncPrivate, &Dict(derivedIdx: {}))
 	pub_.pkg(Some(pkg))
@@ -167,7 +167,7 @@ extend W {
 	// are initialized in, and the package's declarations.
 	mut fn pkgInit(u *Unit, names List<string>) {
 		self.e.len(0) // cgo pragmas
-		self.e.len(0) // initialization: not yet
+		self.initOrder(u)
 		self.e.sync(pkgbits.syncDecls)
 		for n in names {
 			val o = self.x.cur.scope.lookup(n).unwrap(nil)
@@ -243,6 +243,9 @@ struct B {
 	file   int
 	sig    *types.Signature
 	locals Map<*types.Var, int>
+	// A closure's variables of the functions around it, in the order it
+	// first uses them.
+	closureVars List<*types.Var>
 
 	mut fn fail(n cst.Node, what string) {
 		val f = self.u.info.files[self.file]
@@ -281,6 +284,11 @@ struct B {
 		val t = self.tv(e)
 		if val Some(c) = self.u.info.implicit.get(self.key(e.syntax())) {
 			if c.kind == check.ConversionKind.FromUntyped {
+				// An untyped constant becomes a value of an interface
+				// with its default type.
+				if types.isInterface(c.to) {
+					return defaultType(t.typ)
+				}
 				return c.to
 			}
 		}
@@ -318,7 +326,7 @@ struct B {
 		// varDictIndex: not a derived type
 		val r = self.w.x.typIdx(v.typ, self.w.dict)
 		if self.w.e.bool(r.derived) {
-			panic(`unified: ${v.name}, a local of a generic type, not written yet`)
+			self.w.e.len(self.w.dict.rtypeIdx(r))
 		}
 		self.locals[v] = idx
 	}
@@ -330,7 +338,20 @@ struct B {
 				self.w.e.bool(true)
 				self.w.e.len(idx)
 			},
-			None => panic(`unified: closure variable ${v.name} not written yet`),
+			None => {
+				self.w.e.bool(false)
+				var idx = -1
+				for i, c in self.closureVars {
+					if c == v {
+						idx = i
+					}
+				}
+				if idx < 0 {
+					idx = len(self.closureVars)
+					self.closureVars.push(v)
+				}
+				self.w.e.len(idx)
+			},
 		}
 	}
 
@@ -491,12 +512,7 @@ struct B {
 			// var x T: its zero value.
 			self.w.e.sync(pkgbits.syncMultiExpr)
 			self.w.e.bool(false)
-			self.w.e.len(len(vars))
-			for v in vars {
-				self.w.e.code(exprZero)
-				self.posOf(at)
-				self.w.typ(v.typ)
-			}
+			self.w.e.len(0)
 			return
 		}
 		self.multiExpr(at, i => switch { case vars[i].name == "_": Option<types.Type>.None; default: Some(vars[i].typ) }, values)
@@ -643,20 +659,26 @@ struct B {
 
 	mut fn convRTTI(src, dst types.Type) {
 		self.w.e.sync(pkgbits.syncConvRTTI)
-		self.rtype(src)
-		self.rtype(dst)
-		self.w.e.bool(false) // no derived itab
+		val s = self.w.x.typIdx(defaultType(src), self.w.dict)
+		val d = self.w.x.typIdx(defaultType(dst), self.w.dict)
+		self.rtypeInfo(s)
+		self.rtypeInfo(d)
+		if self.w.e.bool(s.derived || d.derived) {
+			self.w.e.len(self.w.dict.itabIdx(s, d))
+		}
 	}
 
 	mut fn rtype(t types.Type) {
-		val r = self.w.x.typIdx(defaultType(t), self.w.dict)
+		self.rtypeInfo(self.w.x.typIdx(defaultType(t), self.w.dict))
+	}
+
+	mut fn rtypeInfo(r TypeRef) {
 		self.w.e.sync(pkgbits.syncRType)
 		if self.w.e.bool(r.derived) {
-			panic("unified: a derived runtime type not written yet")
+			self.w.e.len(self.w.dict.rtypeIdx(r))
+		} else {
+			self.w.typInfo(r)
 		}
-		self.w.e.sync(pkgbits.syncType)
-		self.w.e.bool(false)
-		self.w.e.reloc(pkgbits.sectionType, r.idx)
 	}
 
 	mut fn expr(e ast.Expr) {
@@ -672,6 +694,25 @@ struct B {
 			self.w.e.value(v)
 			return
 		}
+		// Shaped generic code may need a value's type restored.
+		if tv.mode != check.Mode.BuiltinMode && tv.mode != check.Mode.NoValue && !types.isUntyped(tv.typ) {
+			if val _, isTuple = tv.typ.(*types.Tuple); !isTuple {
+				self.w.e.code(exprReshape)
+				self.w.typ(tv.typ)
+			}
+		}
+		if val Some(vu) = self.variantOf(e) {
+			self.variantLit(e.syntax(), vu, nil)
+			return
+		}
+		if e.syntax().text() == "nil" {
+			// nil of a slice, map, function, interface or union: its zero
+			// value.
+			self.w.e.code(exprZero)
+			self.posOf(e.syntax())
+			self.w.typ(self.typeOf(e))
+			return
+		}
 		match e {
 			Name(n) => {
 				val tok = must(n.name())
@@ -682,6 +723,10 @@ struct B {
 			},
 			Field(f) => self.fieldExpr(f),
 			List(l) => self.listLit(l),
+			Tuple(t) => self.tupleLit(t),
+			Object(o) => self.objectLit(o),
+			Arrow(a) => self.funcLit(e, a.syntax(), a.block(), a.value()),
+			FnLit(f) => self.funcLit(e, f.syntax(), f.body(), None),
 			Call(c) => self.call(c),
 			Binary(b) => self.binary(b),
 			Prefix(p) => {
@@ -876,4 +921,111 @@ fn forInit(st ast.ForStmt) ?ast.Stmt {
 		}
 	}
 	return None
+}
+
+// A VarInit is the initialization of package variables: val a = v, or
+// val a, b = f().
+struct VarInit {
+	vars   List<*types.Var>
+	values List<ast.Expr>
+	file   int
+	node   cst.Node
+}
+
+extend W {
+	// initOrder writes the package variables' initialization, each after
+	// the variables its value refers to (directly, or through the
+	// package's functions it calls), as Go orders them.
+	mut fn initOrder(u *Unit) {
+		var inits List<VarInit>
+		for i, f in u.info.files {
+			for d in f.root.decls() {
+				if val Var(vd) = d {
+					if len(vd.values()) == 0 {
+						continue
+					}
+					var vars List<*types.Var>
+					for tok in vd.names() {
+						if val Some(o) = self.x.cur.scope.lookup(tok.text()) {
+							if val v, ok = o.(*types.Var); ok {
+								vars.push(v)
+							}
+						}
+					}
+					inits.push(VarInit(vars: vars, values: vd.values(), file: i, node: vd.syntax()))
+				}
+			}
+		}
+		// The variables each initialization depends on.
+		var initOf Map<*types.Var, int> = {}
+		for i, in in inits {
+			for v in in.vars {
+				initOf[v] = i
+			}
+		}
+		var deps List<List<int>>
+		for in in inits {
+			var seen Map<types.Object, bool> = {}
+			var ds List<int>
+			u.refs(in.file, in.node, seen, o => {
+				if val v, ok = o.(*types.Var); ok {
+					if val Some(j) = initOf.get(v) {
+						ds.push(j)
+					}
+				}
+			})
+			deps.push(ds)
+		}
+		// Depth first, in declaration order.
+		var done Map<int, bool> = {}
+		var order List<int>
+		var visit fn(int)
+		visit = i => {
+			if done[i] {
+				return
+			}
+			done[i] = true
+			for j in deps[i] {
+				visit(j)
+			}
+			order.push(i)
+		}
+		for i, _ in inits {
+			visit(i)
+		}
+		self.e.len(len(order))
+		for i in order {
+			val in = inits[i]
+			self.e.len(len(in.vars))
+			for v in in.vars {
+				self.obj(v, nil)
+			}
+			val b = &B(w: self, u: u, file: in.file, sig: &types.Signature(), locals: {}, closureVars: nil)
+			if len(in.values) != 1 {
+				b.fail(in.node, "a package variable of several values")
+			}
+			b.convExpr(Some(in.vars[0].typ), in.values[0], true)
+		}
+	}
+}
+
+extend Unit {
+	// refs calls f with the objects the names within n refer to, and
+	// those the bodies of this package's functions they call refer to.
+	mut fn refs(file int, n cst.Node, seen Map<types.Object, bool>, f fn(types.Object)) {
+		for k, o in self.info.uses {
+			if k.file != file || k.start < n.start() || k.end > n.end() || seen[o] {
+				continue
+			}
+			seen[o] = true
+			f(o)
+			if val fn_, ok = o.(*types.Func); ok {
+				if val Some((d, dfile)) = self.decls.get(fn_) {
+					if val Some(body) = d.body() {
+						self.refs(dfile, body.syntax(), seen, f)
+					}
+				}
+			}
+		}
+	}
 }

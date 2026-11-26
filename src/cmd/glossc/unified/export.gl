@@ -37,6 +37,7 @@ pub struct Exporter {
 	strs   Map<string, pkgbits.Index>
 	bases  Map<string, pkgbits.Index>
 	unit   ?*Unit // writing a unit for the back end, not export data
+	lazy   Map<*types.Func, types.Object> // see LazyMethod
 	dir    string // the package's directory: where its files are
 	builtin bool // the universe's package has been written
 
@@ -145,12 +146,75 @@ struct Dict {
 	tparams    List<*types.TypeParam>
 	derived    List<pkgbits.Index>
 	derivedIdx Map<types.Type, pkgbits.Index>
+	// What a generic body needs at run time: the dictionaries of the
+	// instances it uses, runtime types and itabs.
+	subdicts List<ObjInfo>
+	rtypes   List<TypeRef>
+	itabs    List<ItabInfo>
+
+	mut fn subdictIdx(info ObjInfo) int {
+		for i, d in self.subdicts {
+			if d.idx == info.idx && sameRefs(d.explicits, info.explicits) {
+				return i
+			}
+		}
+		self.subdicts.push(info)
+		return len(self.subdicts) - 1
+	}
+
+	mut fn rtypeIdx(r TypeRef) int {
+		for i, x in self.rtypes {
+			if x == r {
+				return i
+			}
+		}
+		self.rtypes.push(r)
+		return len(self.rtypes) - 1
+	}
+
+	mut fn itabIdx(t, iface TypeRef) int {
+		for i, x in self.itabs {
+			if x.typ == t && x.iface == iface {
+				return i
+			}
+		}
+		self.itabs.push(ItabInfo(typ: t, iface: iface))
+		return len(self.itabs) - 1
+	}
+}
+
+fn sameRefs(a, b List<TypeRef>) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i, x in a {
+		if x != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+struct ItabInfo {
+	typ   TypeRef
+	iface TypeRef
+}
+
+// An ObjInfo is a use of an object: with its type arguments, an
+// instance.
+struct ObjInfo {
+	idx       pkgbits.Index
+	explicits List<TypeRef>
+
+	fn anyDerived() bool {
+		return self.explicits.any(e => e.derived)
+	}
 }
 
 // exportData returns the export data of the package: what importers
 // read of it.
 pub fn exportData(pkg *types.Package, dir string = "") string {
-	val x = &Exporter(pw: pkgbits.newPkgEncoder(version, -1), cur: pkg, pkgs: {}, objs: {}, typs: {}, strs: {}, bases: {}, dir: dir, builtin: false)
+	val x = &Exporter(pw: pkgbits.newPkgEncoder(version, -1), cur: pkg, pkgs: {}, objs: {}, typs: {}, strs: {}, bases: {}, dir: dir, builtin: false, lazy: {})
 	val pub_ = x.w(pkgbits.sectionMeta, pkgbits.syncPublic, &Dict(derivedIdx: {}))
 	val priv = x.w(pkgbits.sectionMeta, pkgbits.syncPrivate, &Dict(derivedIdx: {}))
 	pub_.pkg(Some(pkg))
@@ -217,14 +281,33 @@ struct W {
 	}
 
 	mut fn obj(o types.Object, targs List<types.Type>) {
+		self.objInfo(self.objInstIdx(o, targs))
+	}
+
+	mut fn objInstIdx(o types.Object, targs List<types.Type>) ObjInfo {
+		val explicits = targs.map(t => self.x.typIdx(t, self.dict)).collect()
+		return ObjInfo(idx: self.x.objIdx(o), explicits: explicits)
+	}
+
+	mut fn objInfo(info ObjInfo) {
 		self.e.sync(pkgbits.syncObject)
 		if version.has(pkgbits.derivedFuncInstance) {
 			self.e.bool(false)
 		}
-		self.e.reloc(pkgbits.sectionObj, self.x.objIdx(o))
-		self.e.len(len(targs))
-		for t in targs {
-			self.typ(t)
+		self.e.reloc(pkgbits.sectionObj, info.idx)
+		self.e.len(len(info.explicits))
+		for r in info.explicits {
+			self.typInfo(r)
+		}
+	}
+
+	mut fn typInfo(r TypeRef) {
+		self.e.sync(pkgbits.syncType)
+		if self.e.bool(r.derived) {
+			self.e.len(int(r.idx))
+			self.derived = true
+		} else {
+			self.e.reloc(pkgbits.sectionType, r.idx)
 		}
 	}
 
@@ -506,9 +589,19 @@ struct W {
 			self.e.bool(isMethodSet(tp.constraint))
 		}
 		self.e.len(0) // type parameter method expressions
-		self.e.len(0) // subdictionaries
-		self.e.len(0) // runtime types
-		self.e.len(0) // itabs
+		self.e.len(len(dict.subdicts))
+		for info in dict.subdicts {
+			self.objInfo(info)
+		}
+		self.e.len(len(dict.rtypes))
+		for r in dict.rtypes {
+			self.typInfo(r)
+		}
+		self.e.len(len(dict.itabs))
+		for it in dict.itabs {
+			self.typInfo(it.typ)
+			self.typInfo(it.iface)
+		}
 	}
 }
 
@@ -528,27 +621,6 @@ struct Field {
 	typ  types.Type
 	tag  string
 	pos  types.Pos
-}
-
-// enumFields returns the fields of v1's struct for an enum: the variants'
-// description (a zero-length array of a struct whose fields are the
-// variants, their payloads as types) and the tag. The payload slots
-// between them are not written yet.
-fn enumFields(e *types.Enum) List<Field> {
-	var vs List<Field>
-	for v in e.variants {
-		val payload types.Type = match v.kind {
-			Unit => types.VoidType,
-			TupleVariant => &types.Tuple(elems: v.fields.map(f => f.typ).collect()),
-			StructVariant => &types.Struct(fields: v.fields),
-		}
-		vs.push(Field(name: v.name, typ: payload, tag: `gloss:"variant"`))
-	}
-	val desc = &VariantsDesc(fields: vs)
-	return [
-		Field(name: "_", typ: &types.Array(len: 0, elem: desc), tag: `gloss:"variants"`),
-		Field(name: "_tag", typ: types.U8, tag: `gloss:"enum"`),
-	]
 }
 
 // A VariantsDesc is the struct describing an enum's variants, written
