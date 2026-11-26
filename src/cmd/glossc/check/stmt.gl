@@ -25,6 +25,22 @@ struct FuncCtx {
 extend Checker {
 	// bodies checks the bodies of the package's functions and methods.
 	mut fn bodies() {
+		for b in self.blanks {
+			if val ValueInfo(f, d, _) = b {
+				self.file = Some(f)
+				self.scope = f.scope
+				var t = types.Invalid
+				if val Some(tr) = d.typ() {
+					t = self.typeOf(tr, f.scope)
+				}
+				for v in d.values() {
+					val x = self.valueExpr(v, optType(t))
+					if t != types.Invalid {
+						self.assign(x, t, v.syntax(), "variable declaration")
+					}
+				}
+			}
+		}
 		for ext in self.extends {
 			val f, ed = ext
 			self.file = Some(f)
@@ -676,10 +692,12 @@ extend Checker {
 		if val Some(s) = sw.subject() {
 			if val Some(name) = typeofSubject(s) {
 				self.typeSwitch(sw, s, name)
+				self.noteExhaustive(sw)
 				return
 			}
 			if isTypeofCall(s) {
 				self.typeSwitch(sw, s, "")
+				self.noteExhaustive(sw)
 				return
 			}
 		}
@@ -693,6 +711,7 @@ extend Checker {
 					if val ast.Expr.Name(n) = s {
 						if val Some(tok) = n.name() {
 							self.typeSwitch(sw, s, tok.text())
+							self.noteExhaustive(sw)
 							return
 						}
 					}
@@ -715,7 +734,11 @@ extend Checker {
 						val x = self.valueExpr(v, Some(t))
 						if x.isValid() && x.mode != Mode.TypeExpr {
 							if val Err(_) = types.assignable(x.typ, t) {
-								self.error(v.syntax(), `invalid case ${v.syntax().text()}: mismatched types ${x.typ.string()} and ${t.string()}`)
+								if isBoolean(x.typ) && !isBoolean(t) {
+									self.error(v.syntax(), `invalid case ${v.syntax().text()}: a condition; to switch on conditions, write switch { case ${v.syntax().text()}: ... }`)
+								} else {
+									self.error(v.syntax(), `invalid case ${v.syntax().text()}: mismatched types ${x.typ.string()} and ${t.string()}`)
+								}
 							}
 						}
 					},
@@ -733,6 +756,73 @@ extend Checker {
 			self.stmts(c.body())
 			self.scope = outer
 		}
+		self.noteExhaustive(sw)
+	}
+
+	// noteExhaustive records whether a switch statement's cases cover
+	// every value of its subject: every variant of an enum or member of a
+	// union (a case with a guard covers nothing), or a tuple matched by
+	// patterns.
+	mut fn noteExhaustive(sw ast.SwitchStmt) {
+		var subject = types.Invalid
+		if val Some(s) = sw.subject() {
+			if val Some(t) = self.typeOf_(s) {
+				subject = t
+			}
+			if isTypeofCall(s) {
+				if val ast.Expr.Call(c) = s {
+					if len(c.args()) == 1 {
+						if val Some(a) = c.args()[0].value() {
+							if val Some(t) = self.typeOf_(a) {
+								subject = t
+							}
+						}
+					}
+				}
+			}
+		}
+		var covered Map<string, bool> = {}
+		var all = false
+		for c in sw.cases() {
+			if isSome(c.guard()) {
+				continue
+			}
+			for v in c.values() {
+				val text = strings.trimSpace(v.syntax().text())
+				if val ast.Expr.Tuple(tp) = v {
+					// A tuple of names covers everything; one with bool
+					// literals is counted by the literals.
+					if tp.elements().all(e => isIrrefutableExpr(e)) {
+						all = true
+					}
+					covered[text] = true
+					continue
+				}
+				var name = text
+				if val Some((head, _)) = strings.cut(text, "(") {
+					name = head
+				}
+				name = strings.trimPrefix(name, ".")
+				if val Some(i) = strings.lastIndex(name, ".") {
+					name = name[i + 1:]
+				}
+				covered[name] = true
+			}
+		}
+		var ok = all
+		switch val u = derefEnum(subject).underlying(); typeof(u) {
+		case *types.Enum:
+			ok = ok || u.variants.all(v => covered[v.name])
+		case *types.Union:
+			ok = ok || u.members.all(m => covered[m.string()] || covered[shortName(m.string())]) && (!u.hasNil || covered["nil"])
+		case *types.Interface:
+			// A type parameter's constraint: every term's type.
+			ok = ok || len(u.terms) > 0 && u.terms.all(t => covered[shortName(t.typ.string())])
+		case *types.Tuple:
+			// (true, _) and (false, n): every bool for the first element.
+			ok = ok || covered.keys().any(k => strings.hasPrefix(k, "(true")) && covered.keys().any(k => strings.hasPrefix(k, "(false"))
+		}
+		exhaustiveSwitches[switchKey(sw)] = ok
 	}
 
 	// typeSwitch checks switch typeof(x) { case T: ... }: in each case
@@ -1542,6 +1632,15 @@ fn flattenOr(ps List<ast.Pattern>) List<ast.Pattern> {
 	return out
 }
 
+// isIrrefutableExpr reports whether a case's tuple element is a name or
+// _, matching anything.
+fn isIrrefutableExpr(e ast.Expr) bool {
+	if val ast.Expr.Name(_) = e {
+		return true
+	}
+	return false
+}
+
 // irrefutable reports whether a pattern matches every value: _ or a name.
 fn irrefutable(p ast.Pattern) bool {
 	return match p {
@@ -1679,8 +1778,8 @@ fn terminates(list List<ast.Stmt>) bool {
 		return ifTerminates(i)
 	case .For(f):
 		return !f.isRange() && isNone(f.condition()) && isNone(ast.forInit(f))
-	case .Switch(_):
-		return true // TODO: check the cases
+	case .Switch(sw):
+		return switchTerminates(sw)
 	case .Expr(e):
 		val text = e.syntax().text()
 		return strings.hasPrefix(text, "panic(") || strings.hasPrefix(text, "todo") || strings.hasPrefix(text, "os.exit(")
@@ -1694,6 +1793,69 @@ fn isNone<T any>(o ?T) bool {
 		return false
 	}
 	return true
+}
+
+// switchTerminates reports whether a switch statement ends its
+// function: it has a default case or switches on an enum's variants, each
+// case ends in a terminating statement, and nothing breaks out of it.
+fn switchTerminates(sw ast.SwitchStmt) bool {
+	val cases = sw.cases()
+	var hasDefault = false
+	for c in cases {
+		if c.isDefault() {
+			hasDefault = true
+		}
+		if !terminates(c.body()) || breaksOut(c.body()) {
+			return false
+		}
+	}
+	return hasDefault || exhaustiveSwitches[switchKey(sw)]
+}
+
+// exhaustiveSwitches holds the switch statements (by switchKey) whose
+// cases cover every value of their subject, found while checking. It is
+// only read while the function holding them is checked.
+var exhaustiveSwitches = Map<string, bool>({})
+
+fn switchKey(sw ast.SwitchStmt) string {
+	val n = sw.syntax()
+	return `${n.start()}:${n.end()}:${len(n.text())}`
+}
+
+// breaksOut reports whether a statement list has an unlabeled break
+// that leaves the enclosing switch (not one inside a nested for or
+// switch).
+fn breaksOut(list List<ast.Stmt>) bool {
+	for s in list {
+		match s {
+			Break(j) => if isNone(j.label()) {
+				return true
+			},
+			Block(b) => if breaksOut(b.stmts()) {
+				return true
+			},
+			If(i) => if ifBreaks(i) {
+				return true
+			},
+			_ => {},
+		}
+	}
+	return false
+}
+
+fn ifBreaks(i ast.IfStmt) bool {
+	if val Some(t) = i.then() {
+		if breaksOut(t.stmts()) {
+			return true
+		}
+	}
+	if val Some(e) = i.elseIf() {
+		return ifBreaks(e)
+	}
+	if val Some(e) = i.elseBlock() {
+		return breaksOut(e.stmts())
+	}
+	return false
 }
 
 fn ifTerminates(i ast.IfStmt) bool {
@@ -1726,4 +1888,16 @@ fn optType(t types.Type) ?types.Type {
 		return None
 	}
 	return Some(t)
+}
+
+// shortName is a type's name without its package or type arguments.
+fn shortName(s string) string {
+	var name = s
+	if val Some((head, _)) = strings.cut(name, "<") {
+		name = head
+	}
+	if val Some(i) = strings.lastIndex(name, ".") {
+		name = name[i + 1:]
+	}
+	return name
 }
