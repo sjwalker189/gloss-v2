@@ -141,12 +141,19 @@ doesn't yet.
   (`misc/gloss/frontend-test.sh`). It runs glossc with `GLOSSFRONT`, which
   makes glossc check the named packages itself and hand the unit to v1's
   back end with `-glossunit`.
-- Speed, over gloss/std (`GLOSSFRONTTIME`, compared with v1's `-bench`
-  fe:parse): glossc's front end takes about 670ms, and reading its units
-  about 140ms. v1's syntax + types2 + writer + reader take 155ms, so
-  glossc is about 5× slower. The writer is about 60% of that time, the
-  checker about 30%. `GLOSSFRONTPROF` and `TestWriteBench` (UNITBENCH)
-  profile it.
+- Speed, over gloss/std (2026-11-27, after a profiling pass). The gate
+  compares glossc's front end with v1's syntax + types2 + writer; v1's
+  `-bench` now splits its old fe:parse into parse, typecheck, write and
+  read.
+  - glossc's front end takes 149ms against v1's 91ms (1.63×; it was
+    6.4×). By phase: parse 16 vs 9ms, check 58 vs 56ms, write 75 vs 26ms.
+  - Reading the units takes 70ms, against v1's 60ms for its own.
+  - What's left is the writer's per-node overhead. Its units are no
+    bigger than v1's (math: 150KB vs 172KB). Every Expr is 456 bytes,
+    one 16-byte slot per variant, because the wrapper types differ.
+    Making them share a slot is the enum-layout decision.
+  - Tools: `GLOSSFRONTTIME`, `GLOSSFRONTPROF`, TestFrontBench
+    (FRONTBENCH=path,path) and TestWriteBench.
 - Decisions still open: generics and enum layout. The writer keeps v1's
   enum layout and Go's shaped generics.
 
