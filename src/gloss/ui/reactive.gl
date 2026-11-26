@@ -1,0 +1,552 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ui
+
+import "sync"
+
+// The reactive core: signals hold values, memos derive values from them,
+// and effects run code that reads them. Reading a signal or memo while an
+// effect or memo runs subscribes it, so it runs again (and only it) when
+// the value changes.
+//
+//	val count = ui.signal(0)
+//	val double = ui.memo(() => count.get() * 2)
+//	ui.effect(() => fmt.println(double.get()))  // prints 0
+//	count.set(1)                                // prints 2
+//
+// Updates are glitch-free: a change marks what depends on it, and effects
+// run once the change has spread, each seeing consistent values; memos
+// are recomputed only when something reads them and a source changed.
+
+// States of a computation.
+const (
+	clean = 0 // up to date
+	check = 1 // a memo it reads may have changed
+	dirty = 2 // a value it reads has changed
+)
+
+// A Runtime holds one reactive graph. It is used from one goroutine at a
+// time: that goroutine's implicit context names it (withRuntime), and other
+// goroutines hand it work with post. Code that never calls withRuntime
+// uses a default runtime.
+pub struct Runtime {
+	listener ?*Computation // the computation tracking reads, if any
+	owner    *Owner        // the owner of new computations and cleanups
+	depth    int           // batch nesting
+	flushing bool
+	queue    List<*Computation> // effects to bring up to date
+	seq      u64
+	inbox    sync.Channel<fn()>
+
+	// post queues f to run on the runtime's goroutine. It may be called
+	// from any goroutine; the runtime's event loop runs posted functions
+	// (see posted).
+	pub fn post(f fn()) {
+		self.inbox.send(f)
+	}
+
+	// posted is the channel of functions given to post. An event loop
+	// receives from it and calls each function, in a batch.
+	pub fn posted() sync.Channel<fn()> {
+		return self.inbox
+	}
+
+	// batch runs f, then the effects of the signals it set, once.
+	pub mut fn batch(f fn()) {
+		self.depth++
+		f()
+		self.depth--
+		if self.depth == 0 {
+			self.flush()
+		}
+	}
+
+	mut fn track(s Source) {
+		if val Some(c) = self.listener {
+			c.addSource(s)
+		}
+	}
+
+	// changed marks the observers of a changed value and, outside a
+	// batch, brings the effects up to date.
+	mut fn changed(observers List<*Computation>) {
+		self.depth++
+		for o in observers {
+			o.mark(dirty)
+		}
+		self.depth--
+		if self.depth == 0 {
+			self.flush()
+		}
+	}
+
+	mut fn flush() {
+		if self.flushing {
+			return
+		}
+		self.flushing = true
+		var rounds = 0
+		for len(self.queue) > 0 {
+			rounds++
+			if rounds > 100000 {
+				self.flushing = false
+				panic("ui: effects keep changing the signals they read")
+			}
+			val q = self.queue
+			self.queue = nil
+			// Owners before what they own: an effect disposed by its
+			// owner's run is then skipped.
+			q.sort((a, b) => cmpU64(a.id, b.id))
+			for c in q {
+				c.refresh()
+			}
+		}
+		self.flushing = false
+	}
+
+	// scope runs f with a new owner, a child of the current one, and
+	// without tracking reads. It returns the owner, to dispose of what f
+	// made.
+	mut fn scope(f fn(o *Owner)) *Owner {
+		return self.scopeUnder(self.owner, f)
+	}
+
+	// scopeUnder is scope with the new owner a child of parent.
+	mut fn scopeUnder(parent *Owner, f fn(o *Owner)) *Owner {
+		val o = newOwner(Some(parent))
+		self.runIn(o, () => f(o))
+		return o
+	}
+
+	// runIn runs f with owner o and without tracking reads.
+	mut fn runIn(o *Owner, f fn()) {
+		val prevL = self.listener
+		val prevO = self.owner
+		self.listener = None
+		self.owner = o
+		f()
+		self.listener = prevL
+		self.owner = prevO
+	}
+}
+
+fn cmpU64(a, b u64) int {
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+// newRuntime returns a new, empty reactive graph.
+pub fn newRuntime() *Runtime {
+	return &Runtime(owner: newOwner(None), inbox: sync.Channel<fn()>(buffer: 256))
+}
+
+struct RuntimeKey {}
+
+var defaultRuntime = newRuntime()
+
+// current returns the runtime of the calling goroutine's context.
+pub fn current() *Runtime {
+	if val Some(v) = context.value(RuntimeKey()) {
+		return v.(*Runtime)
+	}
+	return defaultRuntime
+}
+
+// withRuntime runs f with rt as the current runtime: signals, memos and
+// effects made by f and the functions it calls belong to rt.
+pub fn withRuntime<T any>(rt *Runtime, f fn() T) T {
+	context.values = context.withValue(RuntimeKey(), rt)
+	return f()
+}
+
+// A Source is something a computation reads: a signal or a memo.
+interface Source {
+	observe(c *Computation)
+	unobserve(c *Computation)
+	refresh()
+}
+
+// An Owner owns the computations and cleanups made while it is current,
+// and disposes of them together: when an effect runs again, or a part of
+// the interface is removed.
+pub struct Owner {
+	parent   ?*Owner
+	children List<*Owner>
+	cleanups List<fn()>
+	values   Map<any, any> // provided context values
+	comp     ?*Computation
+	disposed bool
+
+	// dispose stops what the owner owns and runs its cleanups.
+	pub mut fn dispose() {
+		if self.disposed {
+			return
+		}
+		self.disposed = true
+		self.reset()
+		if val Some(c) = self.comp {
+			c.unsubscribe()
+		}
+		if val Some(p) = self.parent {
+			p.children.retain(o => o != self)
+		}
+	}
+
+	// reset disposes the owner's children and runs its cleanups, newest
+	// first.
+	mut fn reset() {
+		val kids = self.children
+		self.children = nil
+		for var i = len(kids) - 1; i >= 0; i-- {
+			kids[i].parent = None // already detached
+			kids[i].dispose()
+		}
+		val cs = self.cleanups
+		self.cleanups = nil
+		for var i = len(cs) - 1; i >= 0; i-- {
+			cs[i]()
+		}
+	}
+}
+
+fn newOwner(parent ?*Owner) *Owner {
+	val o = &Owner(parent: parent)
+	if val Some(p) = parent {
+		p.children.push(o)
+	}
+	return o
+}
+
+// A Computation is an effect or the computation of a memo.
+struct Computation {
+	rt           *Runtime
+	owner        *Owner
+	body      fn () bool // runs; reports whether a memo's value changed
+	sources      List<Source>
+	observers    List<*Computation> // of a memo
+	state        int
+	effect       bool
+	id           u64
+
+	mut fn addSource(s Source) {
+		for x in self.sources {
+			if x == s {
+				return
+			}
+		}
+		self.sources.push(s)
+		s.observe(self)
+	}
+
+	mut fn unsubscribe() {
+		for s in self.sources {
+			s.unobserve(self)
+		}
+		self.sources = nil
+	}
+
+	mut fn observe(c *Computation) {
+		self.observers.push(c)
+	}
+
+	mut fn unobserve(c *Computation) {
+		removeComputation(&self.observers, c)
+	}
+
+	mut fn mark(state int) {
+		if self.state >= state {
+			return
+		}
+		val was = self.state
+		self.state = state
+		if was != clean {
+			return
+		}
+		if self.effect {
+			self.rt.queue.push(self)
+		} else {
+			for o in self.observers {
+				o.mark(check)
+			}
+		}
+	}
+
+	// refresh brings the computation up to date, running it if a value it
+	// read has changed.
+	mut fn refresh() {
+		if self.owner.disposed {
+			return
+		}
+		if self.state == check {
+			for s in self.sources {
+				s.refresh()
+				if self.state == dirty {
+					break
+				}
+			}
+		}
+		if self.state == dirty {
+			self.run() // clean before its body runs, which may mark it again
+			return
+		}
+		self.state = clean
+	}
+
+	mut fn run() {
+		self.owner.reset()
+		self.unsubscribe()
+		val rt = self.rt
+		if current() != rt {
+			withRuntime(rt, () => {
+				self.runTracked()
+				return 0
+			})
+			return
+		}
+		self.runTracked()
+	}
+
+	mut fn runTracked() {
+		val rt = self.rt
+		val prevL = rt.listener
+		val prevO = rt.owner
+		rt.listener = Some(self)
+		rt.owner = self.owner
+		self.state = clean
+		val changed = self.body()
+		rt.listener = prevL
+		rt.owner = prevO
+		if changed {
+			for o in self.observers {
+				o.mark(dirty)
+			}
+		}
+	}
+}
+
+fn removeComputation(xs *List<*Computation>, c *Computation) {
+	val s = *xs
+	for i, x in s {
+		if x == c {
+			s[i] = s[len(s) - 1]
+			*xs = s[:len(s) - 1]
+			return
+		}
+	}
+}
+
+fn newComputation(rt *Runtime, body fn() bool, effect bool) *Computation {
+	val o = newOwner(Some(rt.owner))
+	rt.seq++
+	val c = &Computation(rt: rt, owner: o, body: body, state: dirty, effect: effect, id: rt.seq)
+	o.comp = Some(c)
+	return c
+}
+
+struct SignalState<T any> {
+	rt           *Runtime
+	value        T
+	eq        fn (T, T) bool
+	observers    List<*Computation>
+
+	mut fn observe(c *Computation) {
+		self.observers.push(c)
+	}
+
+	mut fn unobserve(c *Computation) {
+		removeComputation(&self.observers, c)
+	}
+
+	fn refresh() {}
+}
+
+// A Signal holds a value that effects and memos can depend on.
+pub struct Signal<T any> {
+	st *SignalState<T>
+
+	// get returns the value, subscribing the running effect or memo.
+	pub fn get() T {
+		self.st.rt.track(self.st)
+		return self.st.value
+	}
+
+	// peek returns the value without subscribing anything.
+	pub fn peek() T {
+		return self.st.value
+	}
+
+	// set changes the value. If it differs from the old one, what depends
+	// on it is brought up to date (at the end of the batch, in one).
+	pub fn set(v T) {
+		val st = self.st
+		if st.eq(st.value, v) {
+			return
+		}
+		st.value = v
+		st.rt.changed(st.observers)
+	}
+
+	// update sets the value to f of the current one.
+	pub fn update(f fn(T) T) {
+		self.set(f(self.st.value))
+	}
+}
+
+fn equal<T comparable>(a, b T) bool {
+	return a == b
+}
+
+fn never<T any>(a, b T) bool {
+	return false
+}
+
+// signal returns a new signal holding v; setting an equal value does
+// nothing.
+pub fn signal<T comparable>(v T) Signal<T> {
+	return signalWith(v, equal<T>)
+}
+
+// signalWith returns a new signal holding v, with eq deciding whether a
+// new value is the same as the old one.
+pub fn signalWith<T any>(v T, eq fn(T, T) bool) Signal<T> {
+	val rt = current()
+	return Signal<T>(&SignalState<T>(rt: rt, value: v, eq: eq))
+}
+
+// signalOf returns a new signal holding v whose every set is a change, for
+// values that can't be compared, such as lists.
+pub fn signalOf<T any>(v T) Signal<T> {
+	return signalWith(v, never<T>)
+}
+
+struct MemoValue<T any> {
+	value    T
+	set      bool
+	eq    fn (T, T) bool
+}
+
+// A Memo is a value computed from signals and other memos, recomputed
+// when they change and something reads it.
+pub struct Memo<T any> {
+	comp *Computation
+	box  *MemoValue<T>
+
+	// get returns the value, subscribing the running effect or memo.
+	pub fn get() T {
+		self.comp.refresh()
+		self.comp.rt.track(self.comp)
+		return self.box.value
+	}
+
+	// peek returns the value without subscribing anything.
+	pub fn peek() T {
+		self.comp.refresh()
+		return self.box.value
+	}
+}
+
+// memo returns a memo of f, which runs now and again when a value it read
+// changes; an equal result doesn't count as a change.
+pub fn memo<T comparable>(f fn() T) Memo<T> {
+	return memoWith(f, equal<T>)
+}
+
+// memoWith is memo with eq deciding whether a new result is a change.
+pub fn memoWith<T any>(f fn() T, eq fn(T, T) bool) Memo<T> {
+	val box = &MemoValue<T>(eq: eq)
+	val c = newComputation(current(), () => {
+		val v = f()
+		if box.set && box.eq(box.value, v) {
+			return false
+		}
+		box.value = v
+		box.set = true
+		return true
+		}, false)
+	c.run()
+	return Memo<T>(comp: c, box: box)
+}
+
+// effect runs f now, and again whenever a signal or memo it read changes.
+// What f makes (effects, cleanups) is disposed of before it runs again.
+pub fn effect(f fn()) {
+	val c = newComputation(current(), () => {
+		f()
+		return false
+		}, true)
+	c.run()
+}
+
+// batch runs f; effects of the signals it sets run once, after it.
+pub fn batch(f fn()) {
+	current().batch(f)
+}
+
+// untrack returns f(), without subscribing the running effect or memo to
+// what f reads.
+pub fn untrack<T any>(f fn() T) T {
+	val rt = current()
+	val prev = rt.listener
+	rt.listener = None
+	val v = f()
+	rt.listener = prev
+	return v
+}
+
+// onCleanup registers f to run when the current owner is disposed of or
+// runs again: when the effect running now runs again, or the part of the
+// interface being built is removed.
+pub fn onCleanup(f fn()) {
+	current().owner.cleanups.push(f)
+}
+
+// root runs f with a new owner of its own, not disposed of with the
+// current one; f is given the function that disposes of it.
+pub fn root<T any>(f fn(dispose fn()) T) T {
+	val rt = current()
+	val o = newOwner(None)
+	var v T
+	rt.runIn(o, () => {
+		v = f(() => o.dispose())
+	})
+	return v
+}
+
+// A Key names a value provided to a part of the interface (see provide):
+// a theme, a router, a renderer's services.
+pub struct Key<T any> {
+	id       *KeyId
+	fallback T
+}
+
+struct KeyId {
+	name string
+}
+
+// key returns a new key; use returns fallback where nothing provides it.
+pub fn key<T any>(name string, fallback T) Key<T> {
+	return Key<T>(id: &KeyId(name: name), fallback: fallback)
+}
+
+// use returns the value the nearest enclosing provide gives k, or k's
+// fallback. It is called while building the interface, as components
+// run.
+pub fn use<T any>(k Key<T>) T {
+	var o = Some(current().owner)
+	for val Some(p) = o {
+		if p.values != nil {
+			if val v, ok = p.values[k.id]; ok {
+				return v.(T)
+			}
+		}
+		o = p.parent
+	}
+	return k.fallback
+}
