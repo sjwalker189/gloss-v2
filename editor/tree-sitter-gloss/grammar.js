@@ -366,7 +366,33 @@ module.exports = grammar(Go, {
       $.clone_expression,
       $.match_expression,
       $.spawn_expression,
+      $.element,
+      $.fragment,
     ),
+
+    // Field names may be keywords: struct { type string; for string }
+    _field_identifier: $ => alias(reserved('properties', $.identifier), $.field_identifier),
+
+    // Elements, as in JSX: <Div class="x" onClick={f}>text {x}</Div>
+    element: $ => choice(
+      seq($.element_open, repeat($._element_child), $.element_close),
+      $.element_self_closing,
+    ),
+    fragment: $ => seq('<', '>', repeat($._element_child), '<', '/', '>'),
+    element_open: $ => seq('<', field('name', $._element_name), repeat($.element_attribute), '>'),
+    element_close: $ => seq('<', '/', field('name', $._element_name), '>'),
+    element_self_closing: $ => seq('<', field('name', $._element_name), repeat($.element_attribute), '/', '>'),
+    _element_name: $ => choice($.identifier, $.qualified_element_name),
+    qualified_element_name: $ => seq(field('package', $.identifier), '.', field('name', $.identifier)),
+    // Attribute names may be keywords and hold dashes: type, data-id
+    element_attribute: $ => seq(
+      field('name', $.attribute_name),
+      optional(seq('=', field('value', choice($.interpreted_string_literal, $.element_expression)))),
+    ),
+    attribute_name: _ => /[A-Za-z_][A-Za-z0-9_]*(-[A-Za-z0-9_]+)*/,
+    element_expression: $ => seq('{', optional($._expression), '}'),
+    element_text: _ => token(prec(-1, /[^{}<>]+/)),
+    _element_child: $ => choice($.element_text, $.element_expression, $.element, $.fragment),
 
     // Type parameters and arguments are written in angle brackets:
     // fn f<T any>, List<int>, map<K, V>.
@@ -527,7 +553,7 @@ module.exports = grammar(Go, {
     keyed_argument: $ => choice(
       seq(
         // Predeclared words are names here: sync.Pool(new: f), Node(true: x)
-        field('label', alias(choice($.identifier, 'new', 'make', 'true', 'false', 'iota', 'nil', 'send', 'recv'), $.field_identifier)),
+        field('label', alias(choice(reserved('properties', $.identifier), 'new', 'make', 'true', 'false', 'iota', 'nil', 'send', 'recv'), $.field_identifier)),
         ':',
         field('value', $._expression),
       ),

@@ -444,3 +444,15 @@
 ; self as a method's result type, mut fn set() self
 ((type_identifier) @type.builtin
   (#eq? @type.builtin "self"))
+
+; Elements
+(element_open name: (_) @tag)
+(element_close name: (_) @tag)
+(element_self_closing name: (_) @tag)
+(qualified_element_name package: (identifier) @module)
+(attribute_name) @tag.attribute
+(element_open ["<" ">"] @tag.delimiter)
+(element_close ["<" "/" ">"] @tag.delimiter)
+(element_self_closing ["<" "/" ">"] @tag.delimiter)
+(fragment ["<" "/" ">"] @tag.delimiter)
+(element_expression ["{" "}"] @punctuation.special)
