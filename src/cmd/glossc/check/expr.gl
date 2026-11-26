@@ -1,0 +1,727 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package check
+
+import (
+	"../ast"
+	"../cst"
+	"../syntax"
+	"../types"
+	"go/constant"
+	"go/token"
+	"strings"
+)
+
+extend Checker {
+	// expr checks an expression, with the type the context expects of it
+	// (hint) if any, and returns what it is.
+	mut fn expr(e ast.Expr, hint ?types.Type) Operand {
+		return match e {
+			Literal(l) => self.literal(l),
+			Name(n) => self.name(n),
+			Paren(p) => self.optExpr(p.inner(), hint, p.syntax()),
+			Tuple(t) => self.tuple(t, hint),
+			List(l) => self.list(l, hint),
+			Prefix(p) => self.prefix(p, hint),
+			Binary(b) => self.binary(b, hint),
+			Is(i) => self.isExpr(i),
+			Matches(m) => self.matchesExpr(m),
+			Call(c) => self.call(c, hint),
+			Index(i) => self.index(i, hint),
+			Slice(s) => self.sliceExpr(s),
+			Field(f) => self.field(f, hint),
+			Arrow(a) => self.arrow(a, hint),
+			Match(m) => self.matchExpr(m, hint),
+			Range(r) => self.unsupported(r.syntax(), "range expressions"),
+			TypeValue(t) => typeOperand(self.typeOrInvalid(t.typ(), self.scope)),
+			Element(el) => self.unsupported(el.syntax(), "elements"),
+		}
+	}
+
+	mut fn optExpr(e ?ast.Expr, hint ?types.Type, at cst.Node) Operand {
+		if val Some(x) = e {
+			return self.expr(x, hint)
+		}
+		self.error(at, "missing expression")
+		return invalid()
+	}
+
+	mut fn unsupported(at cst.Node, what string) Operand {
+		self.error(at, `glossc does not check ${what} yet`)
+		return invalid()
+	}
+
+	// valueExpr checks an expression that must be a value.
+	mut fn valueExpr(e ast.Expr, hint ?types.Type) Operand {
+		val x = self.expr(e, hint)
+		match x.mode {
+			TypeExpr => {
+				self.error(e.syntax(), `${x.typ.string()} is a type, not a value`)
+				return invalid()
+			},
+			PkgMode => {
+				self.error(e.syntax(), `use of package ${e.syntax().text()} without a selector`)
+				return invalid()
+			},
+			BuiltinMode => {
+				self.error(e.syntax(), `${e.syntax().text()} must be called`)
+				return invalid()
+			},
+			NoValue => {
+				self.error(e.syntax(), `${e.syntax().text()} has no value`)
+				return invalid()
+			},
+			_ => return x,
+		}
+	}
+
+	mut fn literal(l ast.LiteralExpr) Operand {
+		val tok = l.token()
+		if val None = tok {
+			return invalid()
+		}
+		val t = tok.unwrap(cst.SyntaxToken())
+		val text = t.text()
+		switch t.kind() {
+		case syntax.TokenKind.Int:
+			return constantOf(types.UntypedInt, constant.makeFromLiteral(strings.replaceAll(text, "_", ""), token.INT, 0))
+		case syntax.TokenKind.Float:
+			return constantOf(types.UntypedFloat, constant.makeFromLiteral(strings.replaceAll(text, "_", ""), token.FLOAT, 0))
+		case syntax.TokenKind.String:
+			if strings.hasPrefix(text, "`") && strings.contains(text, "${") {
+				// A template literal: a string value.
+				self.templateExprs(l)
+				return value(types.String)
+			}
+			return constantOf(types.UntypedString, constant.makeFromLiteral(text, token.STRING, 0))
+		case syntax.TokenKind.Char:
+			return constantOf(types.UntypedRune, constant.makeFromLiteral(text, token.CHAR, 0))
+		case syntax.TokenKind.True:
+			return constantOf(types.UntypedBool, constant.makeBool(true))
+		case syntax.TokenKind.False:
+			return constantOf(types.UntypedBool, constant.makeBool(false))
+		case syntax.TokenKind.Nil:
+			return Operand(mode: Mode.Value, typ: types.UntypedNil, val: None, obj: None, readonly: true)
+		default:
+		}
+		return self.unsupported(l.syntax(), "this literal")
+	}
+
+	// templateExprs checks the ${...} expressions of a template literal.
+	mut fn templateExprs(l ast.LiteralExpr) {
+		for n in l.syntax().children() {
+			if val Some(x) = ast.expr(n) {
+				self.valueExpr(x, None)
+			}
+		}
+	}
+
+	mut fn name(n ast.NameExpr) Operand {
+		val tok = n.name()
+		if val None = tok {
+			return invalid()
+		}
+		val t = tok.unwrap(cst.SyntaxToken())
+		val name = t.text()
+		if name == "_" {
+			self.errorTok(t, "cannot use _ as a value")
+			return invalid()
+		}
+		if val Some((_, o)) = self.scope.lookupParent(name) {
+			return self.objOperand(o, t)
+		}
+		self.errorTok(t, `undefined: ${name}`)
+		return invalid()
+	}
+
+	mut fn objOperand(o types.Object, at cst.SyntaxToken) Operand {
+		self.uses[o] = true
+		switch typeof(o) {
+		case *types.Var:
+			return variable(o.typ, o.isVal || self.params[o])
+		case *types.Const:
+			return Operand(mode: Mode.Constant, typ: o.typ, val: Some(o.value), obj: Some<types.Object>(o), readonly: true)
+		case *types.TypeName:
+			return typeOperand(o.objType())
+		case *types.Func:
+			return Operand(mode: Mode.Value, typ: o.sig, val: None, obj: Some<types.Object>(o), readonly: true)
+		case *types.Builtin:
+			return Operand(mode: Mode.BuiltinMode, typ: types.Invalid, val: None, obj: Some<types.Object>(o), readonly: true)
+		case *types.PkgName:
+			o.used = true
+			return Operand(mode: Mode.PkgMode, typ: types.Invalid, val: None, obj: Some<types.Object>(o), readonly: true)
+		case *types.OverloadSet:
+			return Operand(mode: Mode.Value, typ: types.Invalid, val: None, obj: Some<types.Object>(o), readonly: true)
+		}
+		self.errorTok(at, `${at.text()} is not a value`)
+		return invalid()
+	}
+
+	mut fn tuple(t ast.TupleExpr, hint ?types.Type) Operand {
+		var want List<types.Type>
+		if val Some(h) = hint {
+			if val tt, ok = h.underlying().(*types.Tuple); ok {
+				want = tt.elems
+			}
+		}
+		var elems List<types.Type>
+		for i, e in t.elements() {
+			var h = Option<types.Type>.None
+			if i < len(want) {
+				h = Some(want[i])
+			}
+			val x = self.valueExpr(e, h)
+			elems.push(types.defaultType(x.typ))
+		}
+		return value(&types.Tuple(elems: elems))
+	}
+
+	// list checks a list literal: [a, b] is a List<T> or []T where one is
+	// expected, and else a []T of its first typed element's type.
+	mut fn list(l ast.ListExpr, hint ?types.Type) Operand {
+		var elem = Option<types.Type>.None
+		var result = Option<types.Type>.None
+		if val Some(h) = hint {
+			switch val u = h.underlying(); typeof(u) {
+			case *types.Slice:
+				elem = Some(u.elem)
+				result = Some(h)
+			case *types.Array:
+				elem = Some(u.elem)
+				result = Some(h)
+			}
+		}
+		var first = Option<types.Type>.None
+		for e in l.elements() {
+			val x = self.valueExpr(e, elem)
+			if !x.isValid() {
+				continue
+			}
+			match elem {
+				Some(t) => self.assign(x, t, e.syntax(), "list element"),
+				None => if val None = first {
+					if !types.isUntyped(x.typ) {
+						first = Some(x.typ)
+					}
+				},
+			}
+		}
+		if val Some(r) = result {
+			return value(r)
+		}
+		if len(l.elements()) == 0 {
+			self.error(l.syntax(), "[] needs an expected type")
+			return invalid()
+		}
+		val et = first ?? self.defaultOfFirst(l)
+		return value(&types.Slice(elem: et))
+	}
+
+	mut fn defaultOfFirst(l ast.ListExpr) types.Type {
+		for e in l.elements() {
+			if val Some(t) = self.typeOf_(e) {
+				return types.defaultType(t)
+			}
+		}
+		return types.Invalid
+	}
+
+	// typeOf_ returns the recorded type of an expression already checked.
+	mut fn typeOf_(e ast.Expr) ?types.Type {
+		return self.types.get(e.syntax().start())
+	}
+
+	mut fn prefix(p ast.PrefixExpr, hint ?types.Type) Operand {
+		val op = p.op()
+		if val None = op {
+			return invalid()
+		}
+		val o = op.unwrap(cst.SyntaxToken())
+		val operand = p.operand()
+		if val None = operand {
+			return invalid()
+		}
+		val e = must(operand)
+		switch o.kind() {
+		case syntax.TokenKind.BitwiseAnd:
+			// &x: x addressable, or a construction &T(...).
+			val x = self.expr(e, None)
+			if x.mode == Mode.TypeExpr {
+				self.errorTok(o, "& of a type")
+				return invalid()
+			}
+			if !x.isValid() {
+				return x
+			}
+			return value(&types.Pointer(elem: types.defaultType(x.typ)))
+		case syntax.TokenKind.Mul:
+			val x = self.expr(e, None)
+			if x.mode == Mode.TypeExpr {
+				return typeOperand(&types.Pointer(elem: x.typ))
+			}
+			if !x.isValid() {
+				return x
+			}
+			if val p, ok = x.typ.underlying().(*types.Pointer); ok {
+				return variable(p.elem, false)
+			}
+			self.errorTok(o, `cannot dereference ${x.typ.string()}: not a pointer`)
+			return invalid()
+		case syntax.TokenKind.Bang:
+			val x = self.valueExpr(e, Some<types.Type>(types.Bool))
+			if !x.isValid() {
+				return x
+			}
+			if !isBoolean(x.typ) {
+				self.errorTok(o, `operator ! needs a bool, not ${x.typ.string()}`)
+				return invalid()
+			}
+			if val Some(v) = x.val {
+				return constantOf(x.typ, constant.unaryOp(token.NOT, v, 0))
+			}
+			return value(x.typ)
+		case syntax.TokenKind.Minus, syntax.TokenKind.Plus, syntax.TokenKind.BitwiseXor, syntax.TokenKind.BitwiseNot:
+			val x = self.valueExpr(e, hint)
+			if !x.isValid() {
+				return x
+			}
+			if !isNumeric(x.typ) {
+				self.errorTok(o, `operator ${o.text()} needs a number, not ${x.typ.string()}`)
+				return invalid()
+			}
+			if val Some(v) = x.val {
+				val tok = switch o.kind() {
+					case syntax.TokenKind.Minus: token.SUB
+					case syntax.TokenKind.Plus: token.ADD
+					default: token.XOR
+				}
+				return constantOf(x.typ, constant.unaryOp(tok, v, 0))
+			}
+			return value(x.typ)
+		default:
+		}
+		return self.unsupported(p.syntax(), `the prefix operator ${o.text()}`)
+	}
+
+	mut fn binary(b ast.BinaryExpr, hint ?types.Type) Operand {
+		val op = b.op()
+		val lhs = b.lhs()
+		val rhs = b.rhs()
+		if val None = op {
+			return invalid()
+		}
+		if val None = lhs {
+			return invalid()
+		}
+		if val None = rhs {
+			return invalid()
+		}
+		val o = op.unwrap(cst.SyntaxToken())
+		val l = must(lhs)
+		val r = must(rhs)
+		val kind = o.kind()
+		switch kind {
+		case syntax.TokenKind.And, syntax.TokenKind.Or:
+			val x = self.valueExpr(l, Some<types.Type>(types.Bool))
+			val y = self.valueExpr(r, Some<types.Type>(types.Bool))
+			if !x.isValid() || !y.isValid() {
+				return invalid()
+			}
+			if !isBoolean(x.typ) || !isBoolean(y.typ) {
+				self.errorTok(o, `operator ${o.text()} needs bool operands, not ${x.typ.string()} and ${y.typ.string()}`)
+				return invalid()
+			}
+			if val (Some(a), Some(c)) = (x.val, y.val) {
+				val t = switch { case kind == syntax.TokenKind.And: token.LAND; default: token.LOR }
+				return constantOf(types.UntypedBool, constant.makeBool(constant.boolVal(constant.binaryOp(a, t, c))))
+			}
+			return value(self.combine(x.typ, y.typ))
+		default:
+		}
+		val comparison = isComparison(kind)
+		var lh = hint
+		if comparison {
+			lh = None
+		}
+		val x = self.valueExpr(l, lh)
+		// The right operand is expected to have the left's type.
+		var rh = hint
+		if !types.isUntyped(x.typ) && x.isValid() {
+			rh = Some(x.typ)
+		}
+		val y = self.valueExpr(r, rh)
+		if !x.isValid() || !y.isValid() {
+			return invalid()
+		}
+		if kind == syntax.TokenKind.BitshiftL || kind == syntax.TokenKind.BitshiftR {
+			if !isInteger(x.typ) || !isInteger(y.typ) {
+				self.errorTok(o, `shift of ${x.typ.string()} by ${y.typ.string()}: both must be integers`)
+				return invalid()
+			}
+			if val (Some(a), Some(c)) = (x.val, y.val) {
+				val n = constant.uint64Val(c).0
+				val t = switch { case kind == syntax.TokenKind.BitshiftL: token.SHL; default: token.SHR }
+				return constantOf(x.typ, constant.shift(a, t, uint(n)))
+			}
+			return value(types.defaultType(x.typ))
+		}
+		// The operands must have the same type, or one must be an untyped
+		// constant of the other's.
+		val t = self.matchTypes(x, y, o)
+		if t == types.Invalid {
+			return invalid()
+		}
+		if comparison {
+			val okCompare = switch kind {
+				case syntax.TokenKind.Eq, syntax.TokenKind.NotEq: types.isComparable(t) || types.isUntyped(t)
+				default: isOrdered(t)
+			}
+			if !okCompare {
+				self.errorTok(o, `operator ${o.text()} not defined on ${t.string()}`)
+				return invalid()
+			}
+			if val (Some(a), Some(c)) = (x.val, y.val) {
+				return constantOf(types.UntypedBool, constant.makeBool(constant.compare(a, goToken(kind), c)))
+			}
+			return value(types.Bool)
+		}
+		val gt = goToken(kind)
+		if gt == token.ILLEGAL {
+			return self.unsupported(b.syntax(), `the operator ${o.text()}`)
+		}
+		val allowed = switch kind {
+			case syntax.TokenKind.Plus: isNumeric(t) || isString(t)
+			case syntax.TokenKind.Mod, syntax.TokenKind.BitwiseAnd, syntax.TokenKind.BitwiseOr, syntax.TokenKind.BitwiseXor: isInteger(t)
+			default: isNumeric(t)
+		}
+		if !allowed {
+			self.errorTok(o, `operator ${o.text()} not defined on ${t.string()}`)
+			return invalid()
+		}
+		if val (Some(a), Some(c)) = (x.val, y.val) {
+			if (kind == syntax.TokenKind.Div || kind == syntax.TokenKind.Mod) && constant.sign(c) == 0 {
+				self.errorTok(o, "division by zero")
+				return invalid()
+			}
+			var op = gt
+			if kind == syntax.TokenKind.Div && isInteger(t) {
+				op = token.QUO_ASSIGN // integer division
+			}
+			return constantOf(t, constant.binaryOp(a, op, c))
+		}
+		return value(t)
+	}
+
+	// matchTypes returns the type both operands have: their type, or the
+	// typed one's if the other is an untyped constant.
+	mut fn matchTypes(x, y Operand, o cst.SyntaxToken) types.Type {
+		val ux = types.isUntyped(x.typ)
+		val uy = types.isUntyped(y.typ)
+		switch {
+		case ux && uy:
+			return self.combine(x.typ, y.typ)
+		case ux:
+			if val Err(msg) = types.assignable(x.typ, y.typ) {
+				self.errorTok(o, `mismatched types ${x.typ.string()} and ${y.typ.string()}: ${msg}`)
+				return types.Invalid
+			}
+			return y.typ
+		case uy:
+			if val Err(msg) = types.assignable(y.typ, x.typ) {
+				self.errorTok(o, `mismatched types ${x.typ.string()} and ${y.typ.string()}: ${msg}`)
+				return types.Invalid
+			}
+			return x.typ
+		}
+		if !types.identical(x.typ, y.typ) {
+			// Comparing a value with a member type of its union, or nil.
+			if val Ok(_) = types.assignable(y.typ, x.typ) {
+				return x.typ
+			}
+			if val Ok(_) = types.assignable(x.typ, y.typ) {
+				return y.typ
+			}
+			self.errorTok(o, `mismatched types ${x.typ.string()} and ${y.typ.string()}`)
+			return types.Invalid
+		}
+		return x.typ
+	}
+
+	// combine returns the type of an operation on two untyped constants:
+	// the "larger" kind (int < rune < float).
+	fn combine(a, b types.Type) types.Type {
+		val rank = (t types.Type) => {
+			if val bt, ok = t.(*types.Basic); ok {
+				return match bt.kind {
+					UntypedInt => 1,
+					UntypedRune => 2,
+					UntypedFloat => 3,
+					_ => 0,
+				}
+			}
+			return 0
+		}
+		if rank(b) > rank(a) {
+			return b
+		}
+		return a
+	}
+
+	mut fn isExpr(i ast.IsExpr) Operand {
+		if val Some(v) = i.value() {
+			self.valueExpr(v, None)
+		}
+		self.typeOrInvalid(i.typ(), self.scope)
+		return value(types.Bool)
+	}
+
+	mut fn matchesExpr(m ast.MatchesExpr) Operand {
+		if val Some(v) = m.value() {
+			self.valueExpr(v, None)
+		}
+		return value(types.Bool)
+	}
+
+	mut fn index(i ast.IndexExpr, hint ?types.Type) Operand {
+		val base = i.base()
+		val idx = i.index()
+		if val None = base {
+			return invalid()
+		}
+		val x = self.expr(must(base), None)
+		if !x.isValid() {
+			return x
+		}
+		if x.mode == Mode.TypeExpr {
+			self.error(i.syntax(), "Gloss writes type arguments in <>")
+			return invalid()
+		}
+		if val None = idx {
+			self.error(i.syntax(), "missing index")
+			return invalid()
+		}
+		val keyExpr = must(idx)
+		switch val u = x.typ.underlying(); typeof(u) {
+		case *types.Slice:
+			self.intIndex(keyExpr)
+			return variable(u.elem, false)
+		case *types.Array:
+			self.intIndex(keyExpr)
+			return variable(u.elem, x.readonly)
+		case *types.Pointer:
+			if val a, ok = u.elem.underlying().(*types.Array); ok {
+				self.intIndex(keyExpr)
+				return variable(a.elem, false)
+			}
+		case *types.Basic:
+			if u.kind == types.BasicKind.String || u.kind == types.BasicKind.UntypedString {
+				self.intIndex(keyExpr)
+				return value(types.U8)
+			}
+		case *types.MapType:
+			val k = self.valueExpr(keyExpr, Some(u.key))
+			self.assign(k, u.key, keyExpr.syntax(), "map key")
+			return value(u.elem)
+		}
+		self.error(i.syntax(), `cannot index ${x.typ.string()}`)
+		return invalid()
+	}
+
+	mut fn intIndex(e ast.Expr) {
+		val k = self.valueExpr(e, Some<types.Type>(types.Int))
+		if k.isValid() && !isInteger(k.typ) {
+			self.error(e.syntax(), `index must be an integer, not ${k.typ.string()}`)
+		}
+	}
+
+	mut fn sliceExpr(s ast.SliceExpr) Operand {
+		val base = s.base()
+		if val None = base {
+			return invalid()
+		}
+		val x = self.valueExpr(must(base), None)
+		if val Some(lo) = s.low() {
+			self.intIndex(lo)
+		}
+		if val Some(hi) = s.high() {
+			self.intIndex(hi)
+		}
+		if !x.isValid() {
+			return x
+		}
+		switch val u = x.typ.underlying(); typeof(u) {
+		case *types.Slice:
+			return value(x.typ)
+		case *types.Array:
+			return value(&types.Slice(elem: u.elem))
+		case *types.Basic:
+			if u.kind == types.BasicKind.String || u.kind == types.BasicKind.UntypedString {
+				return value(types.String)
+			}
+		}
+		self.error(s.syntax(), `cannot slice ${x.typ.string()}`)
+		return invalid()
+	}
+
+	// field checks x.name: a package's member, a field, a method, or an
+	// enum's variant.
+	mut fn field(f ast.FieldExpr, hint ?types.Type) Operand {
+		val base = f.base()
+		val nameTok = f.field()
+		if val None = base {
+			return invalid()
+		}
+		if val None = nameTok {
+			return invalid()
+		}
+		val t = nameTok.unwrap(cst.SyntaxToken())
+		val name = t.text()
+		val x = self.expr(must(base), None)
+		if !x.isValid() {
+			return x
+		}
+		if x.mode == Mode.PkgMode {
+			if val Some(pn) = x.obj {
+				if val p, ok = pn.(*types.PkgName); ok {
+					match p.imported.scope.lookup(name) {
+						Some(o) => {
+							if !o.isPub() && p.imported.gloss {
+								self.errorTok(t, `${name} is not pub in package ${p.imported.name}`)
+							}
+							return self.objOperand(o, t)
+						},
+						None => {
+							self.errorTok(t, `undefined: ${p.name}.${name}`)
+							return invalid()
+						},
+					}
+				}
+			}
+		}
+		if x.mode == Mode.TypeExpr {
+			// T.V: a variant of the enum T.
+			if val e, ok = x.typ.underlying().(*types.Enum); ok {
+				if val Some(v) = e.variant(name) {
+					return self.variantValue(x.typ, v)
+				}
+				self.errorTok(t, `${x.typ.string()} has no variant ${name}`)
+				return invalid()
+			}
+			// T.m: a method expression.
+			if val MethodSel(m, _) = types.lookup(x.typ, name) {
+				return value(m.sig)
+			}
+			self.errorTok(t, `${x.typ.string()} has no variant or method ${name}`)
+			return invalid()
+		}
+		match types.lookup(x.typ, name) {
+			FieldSel(fld, viaPointer) => {
+				if val Some(p) = fld.pkg {
+					if p != self.pkg && !fld.pub_ && p.gloss {
+						self.errorTok(t, `${name} is a private field of ${x.typ.string()}`)
+					}
+				}
+				return variable(fld.typ, x.readonly && !viaPointer)
+			},
+			MethodSel(m, _) => {
+				if m.mut_ && x.readonly && !types.isPointer(x.typ) {
+					self.errorTok(t, `cannot call mut fn ${name} on ${must(base).syntax().text()}, which can't change`)
+				}
+				return Operand(mode: Mode.Value, typ: m.sig, val: None, obj: Some<types.Object>(m), readonly: true)
+			},
+			NoSel => {
+				self.errorTok(t, `${x.typ.string()} has no field or method ${name}`)
+				return invalid()
+			},
+		}
+	}
+
+	// variantValue is the operand T.V: a value of a unit variant, or the
+	// constructor of a variant with a payload.
+	mut fn variantValue(enumType types.Type, v *types.Variant) Operand {
+		if v.kind == types.VariantKind.Unit {
+			return value(enumType)
+		}
+		val sig = &types.Signature(params: v.fields, results: [&types.Var(name: "", typ: enumType)])
+		return Operand(mode: Mode.Value, typ: sig, val: None, obj: None, readonly: true)
+	}
+}
+
+fn basicOf(t types.Type) ?*types.Basic {
+	if val b, ok = t.underlying().(*types.Basic); ok {
+		return Some(b)
+	}
+	return None
+}
+
+fn isBoolean(t types.Type) bool {
+	if val Some(b) = basicOf(t) {
+		return b.kind == types.BasicKind.Bool || b.kind == types.BasicKind.UntypedBool
+	}
+	return false
+}
+
+fn isNumeric(t types.Type) bool {
+	if val Some(b) = basicOf(t) {
+		return b.isNumeric()
+	}
+	return false
+}
+
+fn isInteger(t types.Type) bool {
+	if val Some(b) = basicOf(t) {
+		return b.isInteger()
+	}
+	return false
+}
+
+fn isString(t types.Type) bool {
+	if val Some(b) = basicOf(t) {
+		return b.kind == types.BasicKind.String || b.kind == types.BasicKind.UntypedString
+	}
+	return false
+}
+
+fn isOrdered(t types.Type) bool {
+	if val Some(b) = basicOf(t) {
+		return b.isInteger() || b.isFloat() || b.kind == types.BasicKind.String || b.kind == types.BasicKind.UntypedString
+	}
+	return false
+}
+
+fn isComparison(k syntax.TokenKind) bool {
+	return match k {
+		Eq | NotEq | Lt | LtEq | Gt | GtEq => true,
+		_ => false,
+	}
+}
+
+fn goToken(k syntax.TokenKind) token.Token {
+	return match k {
+		Plus => token.ADD,
+		Minus => token.SUB,
+		Mul => token.MUL,
+		Div => token.QUO,
+		Mod => token.REM,
+		BitwiseAnd => token.AND,
+		BitwiseOr => token.OR,
+		BitwiseXor => token.XOR,
+		Eq => token.EQL,
+		NotEq => token.NEQ,
+		Lt => token.LSS,
+		LtEq => token.LEQ,
+		Gt => token.GTR,
+		GtEq => token.GEQ,
+		_ => token.ILLEGAL,
+	}
+}
+
+// must returns the value of o, which the caller knows is there.
+fn must<T any>(o ?T) T {
+	if val Some(v) = o {
+		return v
+	}
+	panic("check: missing syntax")
+}

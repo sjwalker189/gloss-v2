@@ -1,0 +1,514 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package check
+
+import (
+	"../ast"
+	"../cst"
+	"../types"
+	"strings"
+)
+
+extend Checker {
+	// call checks a call: of a function, a builtin, a type (a
+	// construction T(f: v) or a conversion T(x)) or a variant's
+	// constructor.
+	mut fn call(c ast.CallExpr, hint ?types.Type) Operand {
+		val callee = c.callee()
+		if val None = callee {
+			return invalid()
+		}
+		var f = invalid()
+		if val Some(ce) = callee {
+			f = self.expr(ce, None)
+		}
+		val args = c.args()
+		match f.mode {
+			Invalid => {
+				for a in args {
+					if val Some(v) = a.value() {
+						self.expr(v, None)
+					}
+				}
+				return invalid()
+			},
+			TypeExpr => return self.construct(c, f.typ, args),
+			BuiltinMode => {
+				var name = ""
+				if val Some(o) = f.obj {
+					name = o.objName()
+				}
+				return self.builtin(c, name, args, hint)
+			},
+			_ => {},
+		}
+		if val Some(o) = f.obj {
+			if val set, ok = o.(*types.OverloadSet); ok {
+				return self.overloadCall(c, set, args)
+			}
+		}
+		if val sig, ok = f.typ.underlying().(*types.Signature); ok {
+			return self.callSig(c, sig, args, hint)
+		}
+		self.error(c.syntax(), `cannot call ${f.typ.string()}: not a function`)
+		return invalid()
+	}
+
+	// callSig checks the arguments of a call of a function of type sig
+	// and returns its result.
+	mut fn callSig(c ast.CallExpr, sigIn *types.Signature, args List<ast.Arg>, hint ?types.Type) Operand {
+		var sig = sigIn
+		val labeled = args.any(a => isLabeled(a))
+		if labeled && !args.all(a => isLabeled(a)) {
+			self.error(c.syntax(), "a call is all positional or all labeled")
+			return invalid()
+		}
+		// Generic functions: infer the type arguments from the arguments
+		// (checked first without expectations) and the expected result.
+		if len(sig.tparams) > 0 {
+			val inferred = self.infer(sig, args, hint)
+			sig = types.Subst(params: sig.tparams, args: inferred).signature(sig)
+			sig.tparams = nil
+		}
+		val params = sig.params
+		val n = len(params)
+		if labeled {
+			for a in args {
+				var label = ""
+				if val Some(t) = a.label() {
+					label = t.text()
+				}
+				val p = params.find(p => p.name == label)
+				match p {
+					Some(p) => self.argAgainst(a, p.typ),
+					None => {
+						self.error(a.syntax(), `${label} is not a parameter of ${c.syntax().text()}`)
+						if val Some(v) = a.value() {
+							self.expr(v, None)
+						}
+					},
+				}
+			}
+			return self.results(sig)
+		}
+		// One multi-valued call as the arguments: f(g()).
+		if len(args) == 1 && n > 1 {
+			if val Some(v) = args[0].value() {
+				if val Call(_) = v {
+					val x = self.valueExpr(v, None)
+					if val t, ok = x.typ.(*types.Tuple); ok && len(t.elems) == n {
+						for i, et in t.elems {
+							if val Err(msg) = types.assignable(et, params[i].typ) {
+								self.error(v.syntax(), `${msg} in argument`)
+							}
+						}
+						return self.results(sig)
+					}
+					self.error(c.syntax(), `not enough arguments in call: want ${n}`)
+					return self.results(sig)
+				}
+			}
+		}
+		for i, a in args {
+			if i < n - 1 || i == n - 1 && !sig.variadic {
+				self.argAgainst(a, params[i].typ)
+				continue
+			}
+			if sig.variadic && n > 0 {
+				val last = params[n - 1].typ
+				if val s, ok = last.underlying().(*types.Slice); ok {
+					if hasDots(c) && i == len(args) - 1 {
+						self.argAgainst(a, last)
+					} else {
+						self.argAgainst(a, s.elem)
+					}
+					continue
+				}
+			}
+			self.error(a.syntax(), `too many arguments in call: want ${n}`)
+			if val Some(v) = a.value() {
+				self.expr(v, None)
+			}
+		}
+		val needed = switch { case sig.variadic: n - 1; default: n }
+		if len(args) < needed {
+			self.error(c.syntax(), `not enough arguments in call: have ${len(args)}, want ${needed}`)
+		}
+		return self.results(sig)
+	}
+
+	mut fn argAgainst(a ast.Arg, t types.Type) {
+		if val Some(v) = a.value() {
+			val x = self.valueExpr(v, Some(t))
+			self.assign(x, t, v.syntax(), "argument")
+		}
+	}
+
+	fn results(sig *types.Signature) Operand {
+		return match len(sig.results) {
+			0 => noValue(),
+			1 => value(sig.results[0].typ),
+			_ => value(&types.Tuple(elems: sig.results.map(r => r.typ).collect())),
+		}
+	}
+
+	// infer infers the type arguments of a call of a generic function:
+	// each parameter's type is matched against its argument's.
+	mut fn infer(sig *types.Signature, args List<ast.Arg>, hint ?types.Type) List<types.Type> {
+		var m Map<*types.TypeParam, types.Type> = {}
+		if val Some(h) = hint {
+			if len(sig.results) == 1 {
+				unify(sig.results[0].typ, h, m)
+			}
+		}
+		for i, a in args {
+			if i >= len(sig.params) {
+				break
+			}
+			var pt = sig.params[i].typ
+			if sig.variadic && i >= len(sig.params) - 1 {
+				if val s, ok = pt.underlying().(*types.Slice); ok {
+					pt = s.elem
+				}
+			}
+			// Arrow functions are checked once their parameters' types are
+			// known: after the other arguments.
+			if val Some(ast.Expr.Arrow(_)) = a.value() {
+				continue
+			}
+			if val Some(v) = a.value() {
+				val t = self.peekType(v)
+				if val Some(t) = t {
+					unify(pt, types.defaultType(t), m)
+				}
+			}
+		}
+		var out List<types.Type>
+		for tp in sig.tparams {
+			match m.get(tp) {
+				Some(t) => out.push(t),
+				None => out.push(tp),
+			}
+		}
+		return out
+	}
+
+	// peekType returns the type of an expression without reporting errors
+	// or recording anything: for inference, before it is checked.
+	mut fn peekType(e ast.Expr) ?types.Type {
+		val saved = len(self.diags)
+		val savedTypes = self.recording
+		self.recording = false
+		val x = self.expr(e, None)
+		self.recording = savedTypes
+		self.diags = self.diags.take(saved).collect()
+		if x.isValid() && x.isValue() {
+			return Some(x.typ)
+		}
+		return None
+	}
+
+	mut fn overloadCall(c ast.CallExpr, set *types.OverloadSet, args List<ast.Arg>) Operand {
+		var argTypes List<?types.Type>
+		for a in args {
+			match a.value() {
+				Some(v) => argTypes.push(self.peekType(v)),
+				None => argTypes.push(None),
+			}
+		}
+		for f in set.funcs {
+			if len(f.sig.params) != len(args) {
+				continue
+			}
+			var fits = true
+			for i, p in f.sig.params {
+				if val Some(t) = argTypes[i] {
+					if val Err(_) = types.assignable(t, p.typ) {
+						fits = false
+					}
+				}
+			}
+			if fits {
+				return self.callSig(c, f.sig, args, None)
+			}
+		}
+		self.error(c.syntax(), `no function of ${set.name} takes these arguments`)
+		return invalid()
+	}
+
+	// construct checks T(...): a construction of a struct, or a
+	// conversion to T.
+	mut fn construct(c ast.CallExpr, t types.Type, args List<ast.Arg>) Operand {
+		if val s, ok = t.underlying().(*types.Struct); ok {
+			val labeled = args.any(a => isLabeled(a))
+			if labeled {
+				for a in args {
+					var label = ""
+					if val Some(tok) = a.label() {
+						label = tok.text()
+					}
+					match s.field(label) {
+						Some(f) => self.argAgainst(a, f.typ),
+						None => {
+							self.error(a.syntax(), `${t.string()} has no field ${label}`)
+							if val Some(v) = a.value() {
+								self.expr(v, None)
+							}
+						},
+					}
+				}
+				return value(t)
+			}
+			if len(args) == 0 {
+				return value(t)
+			}
+			if len(args) != len(s.fields) {
+				// One argument of another struct type: a conversion.
+				if len(args) == 1 {
+					return self.conversion(c, t, args[0])
+				}
+				self.error(c.syntax(), `${t.string()}(...) needs all ${len(s.fields)} fields in order, or labels`)
+				return invalid()
+			}
+			for i, a in args {
+				self.argAgainst(a, s.fields[i].typ)
+			}
+			return value(t)
+		}
+		if len(args) != 1 {
+			if len(args) == 0 {
+				return value(t) // T(): the zero value
+			}
+			self.error(c.syntax(), `conversion to ${t.string()} takes one value`)
+			return invalid()
+		}
+		return self.conversion(c, t, args[0])
+	}
+
+	mut fn conversion(c ast.CallExpr, t types.Type, a ast.Arg) Operand {
+		val v = a.value()
+		if val None = v {
+			return invalid()
+		}
+		var x = invalid()
+		if val Some(e) = v {
+			x = self.valueExpr(e, Some(t))
+		}
+		if !x.isValid() {
+			return value(t)
+		}
+		if !convertible(x.typ, t) {
+			self.error(c.syntax(), `cannot convert ${x.typ.string()} to ${t.string()}`)
+		}
+		if val Some(cv) = x.val {
+			if val Some(b) = basicOf(t) {
+				if !b.isUntyped() {
+					return constantOf(t, cv)
+				}
+			}
+		}
+		return value(t)
+	}
+
+	// builtin checks a call of a predeclared function.
+	mut fn builtin(c ast.CallExpr, name string, args List<ast.Arg>, hint ?types.Type) Operand {
+		val vals = (h ?types.Type) => {
+			var out List<Operand>
+			for a in args {
+				if val Some(v) = a.value() {
+					out.push(self.valueExpr(v, h))
+				}
+			}
+			return out
+		}
+		switch name {
+		case "len", "cap":
+			vals(None)
+			return value(types.Int)
+		case "append":
+			var xs = List<Operand>()
+			var elem = Option<types.Type>.None
+			for i, a in args {
+				if val Some(v) = a.value() {
+					if i == 0 {
+						val s = self.valueExpr(v, hint)
+						xs.push(s)
+						if val sl, ok = s.typ.underlying().(*types.Slice); ok {
+							elem = Some(sl.elem)
+						}
+						continue
+					}
+					var h = elem
+					if hasDots(c) {
+						h = None
+					}
+					val x = self.valueExpr(v, h)
+					if val Some(et) = elem {
+						if !hasDots(c) {
+							self.assign(x, et, v.syntax(), "append element")
+						}
+					}
+				}
+			}
+			if len(xs) > 0 {
+				return value(xs[0].typ)
+			}
+			return invalid()
+		case "make":
+			var t = types.Invalid
+			for i, a in args {
+				if val Some(v) = a.value() {
+					if i == 0 {
+						t = self.expr(v, None).typ
+					} else {
+						self.intIndex(v)
+					}
+				}
+			}
+			return value(t)
+		case "delete", "panic", "print", "println", "clear", "copy":
+			vals(None)
+			if name == "copy" {
+				return value(types.Int)
+			}
+			return noValue()
+		case "recover":
+			return value(types.AnyType)
+		case "min", "max":
+			val xs = vals(hint)
+			if len(xs) == 0 {
+				return invalid()
+			}
+			return value(xs[0].typ)
+		case "inspect":
+			vals(None)
+			return value(types.String)
+		case "matches":
+			vals(None)
+			return value(types.Bool)
+		case "clone":
+			val xs = vals(hint)
+			if len(xs) == 1 {
+				return value(xs[0].typ)
+			}
+			return invalid()
+		}
+		vals(None)
+		return self.unsupported(c.syntax(), `the builtin ${name}`)
+	}
+}
+
+// convertible reports whether a value of type v converts to t: if it is
+// assignable, of the same underlying type, or numeric or string
+// conversions.
+fn convertible(v, t types.Type) bool {
+	if val Ok(_) = types.assignable(v, t) {
+		return true
+	}
+	if types.identical(v.underlying(), t.underlying()) {
+		return true
+	}
+	if isNumeric(v) && isNumeric(t) {
+		return true
+	}
+	if isString(t) && (isInteger(v) || isBytesOrRunes(v)) {
+		return true
+	}
+	if isString(v) && isBytesOrRunes(t) {
+		return true
+	}
+	if val p, ok = v.underlying().(*types.Pointer); ok {
+		if val q, ok2 = t.underlying().(*types.Pointer); ok2 {
+			return types.identical(p.elem.underlying(), q.elem.underlying())
+		}
+	}
+	if types.isTypeParam(v) || types.isTypeParam(t) {
+		return true
+	}
+	return false
+}
+
+fn isBytesOrRunes(t types.Type) bool {
+	if val s, ok = t.underlying().(*types.Slice); ok {
+		if val Some(b) = basicOf(s.elem) {
+			return b.kind == types.BasicKind.U8 || b.kind == types.BasicKind.I32
+		}
+	}
+	return false
+}
+
+// unify matches a parameter's type against an argument's, recording the
+// types of the type parameters it finds.
+fn unify(p types.Type, a types.Type, m Map<*types.TypeParam, types.Type>) {
+	switch typeof(p) {
+	case *types.TypeParam:
+		if val None = m.get(p) {
+			m[p] = a
+		}
+	case *types.Pointer:
+		if val q, ok = a.underlying().(*types.Pointer); ok {
+			unify(p.elem, q.elem, m)
+		}
+	case *types.Slice:
+		if val q, ok = a.underlying().(*types.Slice); ok {
+			unify(p.elem, q.elem, m)
+		}
+	case *types.MapType:
+		if val q, ok = a.underlying().(*types.MapType); ok {
+			unify(p.key, q.key, m)
+			unify(p.elem, q.elem, m)
+		}
+	case *types.Signature:
+		if val q, ok = a.underlying().(*types.Signature); ok {
+			for i, x in p.params {
+				if i < len(q.params) {
+					unify(x.typ, q.params[i].typ, m)
+				}
+			}
+			for i, x in p.results {
+				if i < len(q.results) {
+					unify(x.typ, q.results[i].typ, m)
+				}
+			}
+		}
+	case *types.Tuple:
+		if val q, ok = a.(*types.Tuple); ok {
+			for i, x in p.elems {
+				if i < len(q.elems) {
+					unify(x, q.elems[i], m)
+				}
+			}
+		}
+	case *types.Named:
+		if val q, ok = types.unalias(a).(*types.Named); ok {
+			if (p.origin ?? p) == (q.origin ?? q) {
+				for i, x in p.targs {
+					if i < len(q.targs) {
+						unify(x, q.targs[i], m)
+					}
+				}
+				return
+			}
+		}
+		// A List<T> parameter takes a []T argument.
+		if len(p.targs) == 1 {
+			unify(p.underlying(), a.underlying(), m)
+		}
+	}
+}
+
+var _ cst.Node
+
+fn isLabeled(a ast.Arg) bool {
+	if val Some(_) = a.label() {
+		return true
+	}
+	return a.isShorthand()
+}
+
+// hasDots reports whether the call's last argument is spread: f(xs...).
+fn hasDots(c ast.CallExpr) bool {
+	return strings.hasSuffix(c.syntax().text(), "...)")
+}

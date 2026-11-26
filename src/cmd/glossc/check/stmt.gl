@@ -1,0 +1,797 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package check
+
+import (
+	"../ast"
+	"../cst"
+	"../syntax"
+	"../types"
+	"strings"
+)
+
+// A FuncCtx is what a function body being checked returns.
+struct FuncCtx {
+	results List<*types.Var>
+	// infer is set for an arrow function whose result type comes from
+	// its body: the first return's type.
+	infer    bool
+	inferred ?types.Type
+}
+
+extend Checker {
+	// bodies checks the bodies of the package's functions and methods.
+	mut fn bodies() {
+		for name in self.pkg.scope.names() {
+			if val Some(info) = self.decls.get(name) {
+				val o = self.pkg.scope.lookup(name)
+				match info {
+					FnInfo(f, d) => {
+						if val Some(obj) = o {
+							if val fn_, ok = obj.(*types.Func); ok {
+								self.file = Some(f)
+								self.funcBody(fn_.sig, d, f.scope)
+							}
+						}
+					},
+					StructInfo(f, d) => self.methodBodies(o, f, d.syntax()),
+					EnumInfo(f, d) => self.methodBodies(o, f, d.syntax()),
+					ValueInfo(f, d, _) => {
+						self.file = Some(f)
+						self.scope = f.scope
+						if val Some(v) = d.value() {
+							if val Some(obj) = o {
+								self.packageValue(obj, v)
+							}
+						}
+					},
+					_ => {},
+				}
+			}
+		}
+	}
+
+	mut fn methodBodies(o ?types.Object, f *File, node cst.Node) {
+		if val Some(obj) = o {
+			if val tn, ok = obj.(*types.TypeName); ok {
+				if val named, ok = tn.objType().(*types.Named); ok {
+					self.file = Some(f)
+					for m in node.childrenOf(cst.NodeKind.FnDecl) {
+						if val Some(ast.Decl.Fn(fd)) = ast.decl(m) {
+							if val Some(n) = fd.name() {
+								if val Some(fn_) = named.method(n.text()) {
+									var sc = f.scope
+									if len(named.tparams) > 0 {
+										sc = types.newScope(Some(f.scope))
+										for tp in named.tparams {
+											sc.insert(tp.obj)
+										}
+									}
+									self.funcBody(fn_.sig, fd, sc)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// packageValue checks the value of a package-level val, var or const.
+	mut fn packageValue(o types.Object, e ast.Expr) {
+		switch typeof(o) {
+		case *types.Var:
+			val hint = optType(o.typ)
+			val x = self.valueExpr(e, hint)
+			if o.typ == types.Invalid {
+				o.typ = types.defaultType(x.typ)
+			} else {
+				self.assign(x, o.typ, e.syntax(), "variable declaration")
+			}
+		case *types.Const:
+			val hint = optType(o.typ)
+			val x = self.valueExpr(e, hint)
+			if x.isValid() && x.mode != Mode.Constant {
+				self.error(e.syntax(), `${e.syntax().text()} is not constant`)
+				return
+			}
+			if o.typ == types.Invalid {
+				o.typ = x.typ
+			} else {
+				self.assign(x, o.typ, e.syntax(), "constant declaration")
+			}
+			if val Some(v) = x.val {
+				o.value = v
+			}
+		}
+	}
+
+	// funcBody checks a function's body in a scope of its own, holding
+	// its parameters (and self).
+	mut fn funcBody(sig *types.Signature, d ast.FnDecl, outer *types.Scope) {
+		val body = d.body()
+		if val None = body {
+			return
+		}
+		val sc = types.newScope(Some(outer))
+		for tp in sig.tparams {
+			sc.insert(tp.obj)
+		}
+		if val Some(r) = sig.recv {
+			sc.insert(r)
+			self.params[r] = true
+		}
+		for p in sig.params {
+			if p.name != "" && p.name != "_" {
+				sc.insert(p)
+				self.params[p] = true
+			}
+		}
+		val saved = self.fctx
+		self.fctx = Some(&FuncCtx(results: sig.results, infer: false, inferred: None))
+		self.scope = sc
+		if val Some(b) = body {
+			self.stmts(b.stmts())
+			if len(sig.results) > 0 && !terminates(b.stmts()) {
+				self.errorAt(self.file.unwrap(self.files[0]), b.syntax().end() - 1, "missing return")
+			}
+		}
+		self.fctx = saved
+		self.scope = outer
+	}
+
+	mut fn block(b ast.Block) {
+		val outer = self.scope
+		self.scope = types.newScope(Some(outer))
+		self.stmts(b.stmts())
+		self.scope = outer
+	}
+
+	mut fn stmts(list List<ast.Stmt>) {
+		for s in list {
+			self.stmt(s)
+		}
+	}
+
+	mut fn stmt(s ast.Stmt) {
+		match s {
+			Block(b) => self.block(b),
+			Expr(e) => {
+				if val Some(x) = e.expr() {
+					val op = self.expr(x, None)
+					if op.isValid() && op.mode != Mode.NoValue {
+						if val ast.Expr.Call(_) = x {
+							// A call's result may be dropped.
+						} else {
+							self.error(x.syntax(), `${x.syntax().text()} is not used`)
+						}
+					}
+				}
+			},
+			Declare(d) => self.declareStmt(d),
+			Assign(a) => self.assignStmt(a),
+			If(i) => self.ifStmt(i),
+			For(f) => self.forStmt(f),
+			Switch(sw) => self.switchStmt(sw),
+			Return(r) => self.returnStmt(r),
+			Break(_) => {},
+			Continue(_) => {},
+			Defer(k) => self.keywordStmt(k),
+			Yield(k) => self.keywordStmt(k),
+			Echo(k) => self.keywordStmt(k),
+			Unsafe(u) => if val Some(b) = u.body() {
+				self.block(b)
+			},
+			Decl(d) => self.localDecl(d),
+		}
+	}
+
+	mut fn keywordStmt(k ast.KeywordStmt) {
+		for v in k.values() {
+			self.expr(v, None)
+		}
+		if val Some(b) = k.block() {
+			self.block(b)
+		}
+	}
+
+	mut fn localDecl(d ast.Decl) {
+		match d {
+			Fn(fd) => {
+				if val Some(n) = fd.name() {
+					val sig = self.signature(fd, self.scope, None)
+					val f = &types.Func(name: n.text(), sig: sig, pkg: Some(self.pkg), pos: self.posOf(n))
+					self.scope.insert(f)
+					self.funcBody(sig, fd, self.scope)
+				}
+			},
+			Const(vd) => self.localValue(vd, true),
+			Var(vd) => self.localValue(vd, false),
+			_ => self.error(d.syntax(), "glossc does not check local type declarations yet"),
+		}
+	}
+
+	mut fn localValue(vd ast.ValueDecl, isConst bool) {
+		if val Some(n) = vd.name() {
+			var t = types.Invalid
+			if val Some(tr) = vd.typ() {
+				t = self.typeOf(tr, self.scope)
+			}
+			if val Some(e) = vd.value() {
+				val x = self.valueExpr(e, optType(t))
+				if t == types.Invalid {
+					t = types.defaultType(x.typ)
+				} else {
+					self.assign(x, t, e.syntax(), "declaration")
+				}
+			}
+			self.scope.insert(&types.Var(name: n.text(), typ: t, pkg: Some(self.pkg), pos: self.posOf(n), isVal: isConst))
+		}
+	}
+
+	// declareStmt checks val a, b = e and var x T = e.
+	mut fn declareStmt(d ast.DeclareStmt) {
+		val targets = d.targets()
+		val values = d.values()
+		val isVal = !d.isVar()
+		var declared List<types.Type>
+		if len(values) == 1 && len(targets) > 1 {
+			// val a, b = f(): a tuple, or a call with several results.
+			val x = self.valueExpr(values[0], None)
+			if val t, ok = x.typ.(*types.Tuple); ok && len(t.elems) == len(targets) {
+				declared = t.elems
+			} else if x.isValid() {
+				self.error(values[0].syntax(), `assignment mismatch: ${len(targets)} variables but ${values[0].syntax().text()} is one value`)
+			}
+		} else {
+			for i, v in values {
+				val x = self.valueExpr(v, None)
+				if x.mode == Mode.NoValue {
+					self.error(v.syntax(), `${v.syntax().text()} has no value`)
+				}
+				if i < len(targets) {
+					if val Some(b) = basicOf(x.typ) {
+						if b.kind == types.BasicKind.UntypedNil {
+							self.error(v.syntax(), "use of untyped nil in declaration: write the variable's type")
+						}
+					}
+					declared.push(types.defaultType(x.typ))
+				}
+			}
+			if len(values) > 0 && len(values) != len(targets) {
+				self.error(d.syntax(), `assignment mismatch: ${len(targets)} variables but ${len(values)} values`)
+			}
+		}
+		// Names are declared after the values are checked: val x = x + 1
+		// refers to the outer x.
+		for i, t in targets {
+			if val ast.Expr.Name(n) = t {
+				if val Some(tok) = n.name() {
+					var typ = types.Invalid
+					if i < len(declared) {
+						typ = declared[i]
+					}
+					if tok.text() != "_" {
+						self.scope.elems[tok.text()] = &types.Var(name: tok.text(), typ: typ, pkg: Some(self.pkg), pos: self.posOf(tok), isVal: isVal)
+					}
+				}
+			} else {
+				self.error(t.syntax(), `cannot declare ${t.syntax().text()}`)
+			}
+		}
+	}
+
+	mut fn assignStmt(a ast.AssignStmt) {
+		val targets = a.targets()
+		val values = a.values()
+		var op = ""
+		if val Some(o) = a.op() {
+			op = o.text()
+		}
+		var lhs List<Operand>
+		for t in targets {
+			if val ast.Expr.Name(n) = t {
+				if val Some(tok) = n.name() {
+					if tok.text() == "_" {
+						lhs.push(invalid())
+						continue
+					}
+				}
+			}
+			val x = self.expr(t, None)
+			if x.isValid() {
+				if x.mode != Mode.Variable {
+					self.error(t.syntax(), `cannot assign to ${t.syntax().text()}`)
+				} else if x.readonly {
+					self.error(t.syntax(), `cannot assign to ${t.syntax().text()}: ${self.readonlyReason(t)}`)
+				}
+			}
+			lhs.push(x)
+		}
+		if len(values) == 1 && len(targets) > 1 {
+			val x = self.valueExpr(values[0], None)
+			if val t, ok = x.typ.(*types.Tuple); ok && len(t.elems) == len(targets) {
+				for i, l in lhs {
+					if l.isValid() {
+						if val Err(msg) = types.assignable(t.elems[i], l.typ) {
+							self.error(values[0].syntax(), msg + " in assignment")
+						}
+					}
+				}
+			}
+			return
+		}
+		for i, v in values {
+			var hint = Option<types.Type>.None
+			if i < len(lhs) && lhs[i].isValid() {
+				hint = Some(lhs[i].typ)
+			}
+			val x = self.valueExpr(v, hint)
+			if val Some(h) = hint {
+				if op == "=" {
+					self.assign(x, h, v.syntax(), "assignment")
+				}
+			}
+		}
+		if len(values) != len(targets) {
+			self.error(a.syntax(), `assignment mismatch: ${len(targets)} variables but ${len(values)} values`)
+		}
+	}
+
+	fn readonlyReason(t ast.Expr) string {
+		return "it is a val, a parameter, or part of one (declare it with var to change it)"
+	}
+
+	mut fn ifStmt(i ast.IfStmt) {
+		val outer = self.scope
+		self.scope = types.newScope(Some(outer))
+		if val Some(init) = ast.ifInit(i) {
+			self.stmt(init)
+		}
+		if val Some(b) = i.binding() {
+			// if val P = v: the pattern's names are in scope in the block.
+			self.declareStmt(b)
+		} else if val Some(c) = i.condition() {
+			val x = self.valueExpr(c, Some<types.Type>(types.Bool))
+			if x.isValid() && !isBoolean(x.typ) {
+				self.error(c.syntax(), `non-bool ${c.syntax().text()} (type ${x.typ.string()}) used as condition`)
+			}
+		}
+		if val Some(t) = i.then() {
+			self.block(t)
+		}
+		self.scope = outer
+		if val Some(e) = i.elseIf() {
+			self.ifStmt(e)
+		} else if val Some(e) = i.elseBlock() {
+			self.block(e)
+		}
+	}
+
+	mut fn forStmt(f ast.ForStmt) {
+		val outer = self.scope
+		self.scope = types.newScope(Some(outer))
+		if f.isRange() {
+			self.rangeClause(f)
+		} else {
+			if val Some(init) = ast.forInit(f) {
+				self.stmt(init)
+			}
+			if val Some(c) = f.condition() {
+				val x = self.valueExpr(c, Some<types.Type>(types.Bool))
+				if x.isValid() && !isBoolean(x.typ) {
+					self.error(c.syntax(), `non-bool ${c.syntax().text()} used as condition`)
+				}
+			}
+			if val Some(p) = f.post() {
+				self.stmt(p)
+			}
+		}
+		if val Some(b) = f.body() {
+			self.block(b)
+		}
+		self.scope = outer
+	}
+
+	// rangeClause declares the variables of for x in xs, for i, x in xs.
+	mut fn rangeClause(f ast.ForStmt) {
+		if val Some(ast.Stmt.Declare(d)) = ast.forInit(f) {
+			val targets = d.targets()
+			val values = d.values()
+			if len(values) != 1 {
+				return
+			}
+			// The value is `in e`.
+			var over = values[0]
+			if val ast.Expr.Range(r) = over {
+				if val Some(v) = r.value() {
+					over = v
+				}
+			}
+			val x = self.valueExpr(over, None)
+			var key = types.Invalid
+			var elem = types.Invalid
+			switch val u = x.typ.underlying(); typeof(u) {
+			case *types.Slice:
+				key = types.Int
+				elem = u.elem
+			case *types.Array:
+				key = types.Int
+				elem = u.elem
+			case *types.MapType:
+				key = u.key
+				elem = u.elem
+			case *types.Basic:
+				if u.isInteger() {
+					key = types.defaultType(x.typ)
+					elem = key
+				} else if u.kind == types.BasicKind.String || u.kind == types.BasicKind.UntypedString {
+					key = types.Int
+					elem = types.I32
+				}
+			case *types.Signature:
+				// An iterator: fn(yield fn(T) bool) or fn(yield fn(K, V) bool).
+				if len(u.params) == 1 {
+					if val y, ok = u.params[0].typ.underlying().(*types.Signature); ok {
+						if len(y.params) == 1 {
+							key = y.params[0].typ
+							elem = key
+						} else if len(y.params) == 2 {
+							key = y.params[0].typ
+							elem = y.params[1].typ
+						}
+					}
+				}
+			case *types.Chan:
+				key = u.elem
+				elem = u.elem
+			}
+			if key == types.Invalid && x.isValid() {
+				self.error(over.syntax(), `cannot range over ${x.typ.string()}`)
+			}
+			val one = len(targets) == 1
+			for i, t in targets {
+				if val ast.Expr.Name(n) = t {
+					if val Some(tok) = n.name() {
+						val typ = switch { case one: elem; case i == 0: key; default: elem }
+						if tok.text() != "_" {
+							self.scope.elems[tok.text()] = &types.Var(name: tok.text(), typ: typ, pkg: Some(self.pkg), pos: self.posOf(tok), isVal: true)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	mut fn switchStmt(sw ast.SwitchStmt) {
+		var subject = Option<types.Type>.None
+		if val Some(s) = sw.subject() {
+			val x = self.valueExpr(s, None)
+			if x.isValid() {
+				subject = Some(types.defaultType(x.typ))
+			}
+		}
+		for c in sw.cases() {
+			val outer = self.scope
+			self.scope = types.newScope(Some(outer))
+			for v in c.values() {
+				match subject {
+					Some(t) => {
+						val x = self.valueExpr(v, Some(t))
+						if x.isValid() && x.mode != Mode.TypeExpr {
+							if val Err(_) = types.assignable(x.typ, t) {
+								self.error(v.syntax(), `invalid case ${v.syntax().text()}: mismatched types ${x.typ.string()} and ${t.string()}`)
+							}
+						}
+					},
+					None => {
+						val x = self.valueExpr(v, Some<types.Type>(types.Bool))
+						if x.isValid() && !isBoolean(x.typ) {
+							self.error(v.syntax(), `invalid case ${v.syntax().text()}: not a condition (to switch on conditions, write switch without a value)`)
+						}
+					},
+				}
+			}
+			if val Some(g) = c.guard() {
+				self.valueExpr(g, Some<types.Type>(types.Bool))
+			}
+			self.stmts(c.body())
+			self.scope = outer
+		}
+	}
+
+	mut fn returnStmt(r ast.ReturnStmt) {
+		val values = r.values()
+		if val Some(ctx) = self.fctx {
+			if ctx.infer {
+				for v in values {
+					val x = self.valueExpr(v, ctx.inferred)
+					if val None = ctx.inferred {
+						ctx.inferred = Some(types.defaultType(x.typ))
+					}
+				}
+				return
+			}
+			val want = ctx.results
+			if len(values) == 1 && len(want) > 1 {
+				val x = self.valueExpr(values[0], None)
+				if val t, ok = x.typ.(*types.Tuple); ok && len(t.elems) == len(want) {
+					return
+				}
+				if x.isValid() {
+					self.error(r.syntax(), `not enough return values: have 1, want ${len(want)}`)
+				}
+				return
+			}
+			for i, v in values {
+				if i >= len(want) {
+					self.error(v.syntax(), `too many return values: want ${len(want)}`)
+					self.expr(v, None)
+					continue
+				}
+				val x = self.valueExpr(v, Some(want[i].typ))
+				self.assign(x, want[i].typ, v.syntax(), "return statement")
+			}
+			if len(values) < len(want) && len(values) > 0 {
+				self.error(r.syntax(), `not enough return values: have ${len(values)}, want ${len(want)}`)
+			} else if len(values) == 0 && len(want) > 0 {
+				self.error(r.syntax(), `not enough return values: want ${len(want)}`)
+			}
+		}
+	}
+
+	// assign checks that x can be assigned to a variable of type t.
+	mut fn assign(x Operand, t types.Type, at cst.Node, context string) {
+		if !x.isValid() || t == types.Invalid {
+			return
+		}
+		if x.mode == Mode.NoValue {
+			self.error(at, `${at.text()} has no value`)
+			return
+		}
+		if val Err(msg) = types.assignable(x.typ, t) {
+			self.error(at, `${msg} in ${context}`)
+			return
+		}
+		// An untyped constant must fit its type.
+		if val Some(v) = x.val {
+			if types.isUntyped(x.typ) {
+				if val Some(b) = basicOf(t) {
+					if val Err(msg) = fits(v, b) {
+						self.error(at, `cannot use ${at.text()} (${msg}) as ${t.string()} value in ${context}`)
+					}
+				}
+			}
+		}
+	}
+
+	// arrow checks an arrow function: its parameters' types come from the
+	// function type expected of it, and its result type from its body.
+	mut fn arrow(a ast.ArrowFn, hint ?types.Type) Operand {
+		var want = Option<*types.Signature>.None
+		if val Some(h) = hint {
+			if val s, ok = h.underlying().(*types.Signature); ok {
+				want = Some(s)
+			}
+		}
+		val sc = types.newScope(Some(self.scope))
+		val sig = &types.Signature()
+		for i, p in a.params() {
+			var t = types.Invalid
+			if val Some(tr) = p.typ() {
+				t = self.typeOf(tr, self.scope)
+			} else if val Some(w) = want {
+				if i < len(w.params) {
+					t = w.params[i].typ
+				}
+			} else {
+				self.error(p.syntax(), "cannot infer the type of the arrow function's parameter: write it")
+			}
+			var name = ""
+			if val Some(n) = p.name() {
+				name = n.text()
+			}
+			val v = &types.Var(name: name, typ: t, pkg: Some(self.pkg))
+			sig.params.push(v)
+			if name != "" && name != "_" {
+				sc.insert(v)
+				self.params[v] = true
+			}
+		}
+		val saved = self.fctx
+		val outer = self.scope
+		self.scope = sc
+		var wantResult = Option<types.Type>.None
+		if val Some(w) = want {
+			if len(w.results) == 1 && !types.isTypeParam(w.results[0].typ) {
+				wantResult = Some(w.results[0].typ)
+			}
+		}
+		if val Some(e) = a.value() {
+			// x => e
+			val x = self.expr(e, wantResult)
+			if x.isValid() && x.mode != Mode.NoValue {
+				sig.results.push(&types.Var(name: "", typ: wantResult ?? types.defaultType(x.typ)))
+				if val Some(w) = wantResult {
+					self.assign(x, w, e.syntax(), "arrow function result")
+				}
+			}
+		} else if val Some(b) = a.block() {
+			val ctx = &FuncCtx(results: nil, infer: true, inferred: wantResult)
+			if val Some(w) = want {
+				ctx.results = w.results
+				ctx.infer = false
+			}
+			self.fctx = Some(ctx)
+			self.stmts(b.stmts())
+			if ctx.infer {
+				if val Some(t) = ctx.inferred {
+					sig.results.push(&types.Var(name: "", typ: t))
+				}
+			} else {
+				sig.results = ctx.results
+			}
+		}
+		self.fctx = saved
+		self.scope = outer
+		return value(sig)
+	}
+
+	// matchExpr checks match x { pattern => value, ... }.
+	mut fn matchExpr(m ast.MatchExpr, hint ?types.Type) Operand {
+		var subject = types.Invalid
+		if val Some(s) = m.subject() {
+			subject = self.valueExpr(s, None).typ
+		}
+		var result = hint
+		var any = false
+		for arm in m.arms() {
+			val outer = self.scope
+			self.scope = types.newScope(Some(outer))
+			if val Some(p) = arm.pattern() {
+				self.pattern(p, subject)
+			}
+			if val Some(g) = arm.guard() {
+				self.valueExpr(g, Some<types.Type>(types.Bool))
+			}
+			if val Some(body) = arm.body() {
+				match body {
+					Value(e) => {
+						val x = self.expr(e, result)
+						if x.isValid() && x.mode != Mode.NoValue {
+							any = true
+							if val Some(t) = result {
+								self.assign(x, t, e.syntax(), "match arm")
+							} else {
+								result = Some(types.defaultType(x.typ))
+							}
+						}
+					},
+					Statement(s) => self.stmt(s),
+				}
+			}
+			self.scope = outer
+		}
+		if any {
+			return value(result ?? types.Invalid)
+		}
+		return noValue()
+	}
+
+	// pattern checks a pattern against a value of type t, declaring its
+	// names.
+	mut fn pattern(p ast.Pattern, t types.Type) {
+		match p {
+			Wildcard(_) => {},
+			Literal(_) => {},
+			Bind(b) => {
+				if val Some(n) = b.name() {
+					self.scope.elems[n.text()] = &types.Var(name: n.text(), typ: t, pkg: Some(self.pkg), pos: self.posOf(n), isVal: true)
+				}
+			},
+			Tuple(tp) => {
+				val elems = tp.elements()
+				if val tt, ok = t.underlying().(*types.Tuple); ok {
+					for i, e in elems {
+						self.pattern(e, switch { case i < len(tt.elems): tt.elems[i]; default: types.Invalid })
+					}
+				} else {
+					for e in elems {
+						self.pattern(e, types.Invalid)
+					}
+				}
+			},
+			Variant(vp) => self.variantPattern(vp, t),
+		}
+	}
+
+	mut fn variantPattern(vp ast.VariantPat, t types.Type) {
+		val path = vp.path()
+		if len(path) == 0 {
+			return
+		}
+		val name = path[len(path) - 1].text()
+		var fields List<*types.Var>
+		if val e, ok = t.underlying().(*types.Enum); ok {
+			if val Some(v) = e.variant(name) {
+				fields = v.fields
+			} else {
+				self.errorTok(path[len(path) - 1], `${t.string()} has no variant ${name}`)
+			}
+		}
+		for i, sub in vp.args() {
+			self.pattern(sub, switch { case i < len(fields): fields[i].typ; default: types.Invalid })
+		}
+		for fp in vp.fields() {
+			var ft = types.Invalid
+			if val Some(n) = fp.name() {
+				if val Some(f) = fields.find(f => f.name == n.text()) {
+					ft = f.typ
+				}
+			}
+			if val Some(sub) = fp.pattern() {
+				self.pattern(sub, ft)
+			}
+		}
+	}
+}
+
+// terminates reports whether a statement list ends in a statement that
+// doesn't fall through: a return, a panic, an infinite for, an if whose
+// branches all terminate, a todo.
+fn terminates(list List<ast.Stmt>) bool {
+	if len(list) == 0 {
+		return false
+	}
+	switch val last = list[len(list) - 1]; last {
+	case .Return(_):
+		return true
+	case .Block(b):
+		return terminates(b.stmts())
+	case .If(i):
+		return ifTerminates(i)
+	case .For(f):
+		return !f.isRange() && isNone(f.condition()) && isNone(ast.forInit(f))
+	case .Switch(_):
+		return true // TODO: check the cases
+	case .Expr(e):
+		val text = e.syntax().text()
+		return strings.hasPrefix(text, "panic(") || strings.hasPrefix(text, "todo") || strings.hasPrefix(text, "os.exit(")
+	default:
+	}
+	return false
+}
+
+fn isNone<T any>(o ?T) bool {
+	if val Some(_) = o {
+		return false
+	}
+	return true
+}
+
+fn ifTerminates(i ast.IfStmt) bool {
+	var thenOk = false
+	if val Some(t) = i.then() {
+		thenOk = terminates(t.stmts())
+	}
+	if val Some(e) = i.elseIf() {
+		return thenOk && ifTerminates(e)
+	}
+	if val Some(e) = i.elseBlock() {
+		return thenOk && terminates(e.stmts())
+	}
+	return false
+}
+
+var _ syntax.TokenKind
+
+// optType returns Some(t), or None for the invalid type: the type a
+// declaration expects of its value, if it has one.
+fn optType(t types.Type) ?types.Type {
+	if t == types.Invalid {
+		return None
+	}
+	return Some(t)
+}
