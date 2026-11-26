@@ -59,6 +59,7 @@ done
 stage() {
 	mkdir -p "$tooldir" "$work/$2"
 	for t in glossc glossasm glosslink; do
+		rm -f "$tooldir/$t"
 		cp "$work/$1/$t" "$tooldir/$t"
 	done
 	for t in glossc glossc/glossasm glossc/glosslink glossc/glosstool glossc/gloss; do
@@ -67,7 +68,10 @@ stage() {
 }
 stage s0 s1
 stage s1 s2
+# Each tool is removed before it is copied: macOS kills a signed binary
+# overwritten in place, as the kernel still holds the old file's signature.
 for t in glossc glossasm glosslink glosstool; do
+	rm -f "$tooldir/$t"
 	cp "$work/s2/$t" "$tooldir/$t"
 done
 mkdir -p "$GOROOT/bin"
