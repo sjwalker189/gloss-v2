@@ -1,0 +1,267 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build darwin && arm64
+
+// Package gui renders gloss/ui nodes in a native macOS window.
+//
+//	fn main() {
+//		gui.run(app: () => {
+//			val n = ui.signal(0)
+//			return gui.Box(padding: Static(16), gap: Static(8), children: [
+//				gui.Text(size: Static(24), children: [gui.textOf(() => `count: ${n.get()}`)]),
+//				gui.Button(onPress: Some(() => n.update(x => x + 1)), children: [gui.text("+1")]),
+//			])
+//		}, title: "Counter")
+//	}
+//
+// Layout is in points, flexbox-like, as in gloss/ui/tui; drawing is done
+// by a rasteriser written in Gloss, with text from AppKit (CoreText),
+// into a pixel buffer shown as the window's layer contents. The event
+// loop polls AppKit for events, so no code runs as a callback from C.
+// Tab moves the focus; clicks press buttons, toggle checkboxes and focus
+// inputs.
+package gui
+
+import "gloss/ui"
+
+// Node is a node of a window's interface.
+pub type Node = ui.Node<*Elem>
+
+enum Role {
+	Box
+	Text   // a text node
+	Inline // a Text element: its texts on one line
+	Marker
+	Button
+	Input
+	Checkbox
+}
+
+pub enum Direction {
+	Column
+	Row
+}
+
+// Align is how a box places its children across its direction.
+pub enum Align {
+	Stretch
+	Start
+	Center
+	End
+}
+
+// A Color is a color in sRGB, not premultiplied. The zero Color is
+// transparent: no background, or the inherited text color.
+pub struct Color {
+	pub r u8
+	pub g u8
+	pub b u8
+	pub a u8
+}
+
+// rgb returns an opaque color.
+pub fn rgb(r, g, b int) Color {
+	return Color(r: u8(r), g: u8(g), b: u8(b), a: 255)
+}
+
+// hex returns the opaque color 0xRRGGBB.
+pub fn hex(c int) Color {
+	return rgb((c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff)
+}
+
+pub var black = rgb(0, 0, 0)
+pub var white = rgb(255, 255, 255)
+pub var gray = hex(0x6b7280)
+pub var lightGray = hex(0xe5e7eb)
+pub var blue = hex(0x2563eb)
+pub var red = hex(0xdc2626)
+pub var green = hex(0x16a34a)
+
+var accent = blue
+var fieldBorder = hex(0xc4c4c8)
+var buttonFill = hex(0xe8e8ec)
+
+// A Style is how an element looks and is laid out, in points.
+struct Style {
+	direction   Direction
+	align       Align
+	gap         int
+	padding     int
+	border      int
+	borderColor Color
+	radius      int
+	width       int // 0: as its content (or stretched)
+	height      int
+	grow        int
+	fg          Color
+	bg          Color
+	size        int // font size; 0: inherited
+	bold        bool
+}
+
+// A Screen is shared by the elements of a tree.
+struct Screen {
+	dirty bool
+	focus ?*Elem
+}
+
+// An Elem is a node of a window's interface: a box, a text, a widget.
+pub struct Elem {
+	role        Role
+	text        string // a text's text, an input's value
+	placeholder string
+	checked     bool
+	style       Style
+	children    List<*Elem>
+	parent      ?*Elem
+	screen      *Screen
+	onPress     ?fn()
+	onInput     ?fn(string)
+	onSubmit    ?fn(string)
+	onToggle    ?fn(bool)
+	onKey       ?fn(Key) bool
+	// Layout, in points.
+	x int
+	y int
+	w int
+	h int
+
+	pub fn newText(s string) *Elem {
+		val t = self.make(Role.Text)
+		t.text = s
+		return t
+	}
+
+	pub fn newMarker() *Elem {
+		return self.make(Role.Marker)
+	}
+
+	fn make(role Role) *Elem {
+		return &Elem(role: role, screen: self.screen)
+	}
+
+	pub mut fn setText(s string) {
+		if self.text != s {
+			self.text = s
+			self.screen.dirty = true
+		}
+	}
+
+	pub mut fn insert(child *Elem, before ?*Elem) {
+		if val Some(p) = child.parent {
+			p.detach(child)
+		}
+		child.parent = Some(self)
+		var at = len(self.children)
+		if val Some(b) = before {
+			for i, c in self.children {
+				if c == b {
+					at = i
+					break
+				}
+			}
+		}
+		self.children.insert(at, child)
+		self.screen.dirty = true
+	}
+
+	pub mut fn remove(child *Elem) {
+		self.detach(child)
+		child.parent = None
+		self.screen.dirty = true
+	}
+
+	mut fn detach(child *Elem) {
+		for i, c in self.children {
+			if c == child {
+				self.children.removeAt(i)
+				return
+			}
+		}
+	}
+
+	// changed applies f to the element and marks the screen for drawing.
+	mut fn changed(f fn(e *Elem)) {
+		f(self)
+		self.screen.dirty = true
+	}
+
+	fn focusable() bool {
+		return self.role == Role.Button || self.role == Role.Input || self.role == Role.Checkbox
+	}
+
+	mut fn focused() bool {
+		if val Some(f) = self.screen.focus {
+			return f == self
+		}
+		return false
+	}
+
+	// attachedTo reports whether the element is in the tree under root.
+	mut fn attachedTo(root *Elem) bool {
+		var e = self
+		for {
+			if e == root {
+				return true
+			}
+			if val Some(p) = e.parent {
+				e = p
+			} else {
+				return false
+			}
+		}
+	}
+
+	// inlineText returns the text of the element's text descendants.
+	fn inlineText() string {
+		if self.role == Role.Text {
+			return self.text
+		}
+		var s = ""
+		for c in self.children {
+			s += c.inlineText()
+		}
+		return s
+	}
+
+	// font returns the font the element's text is drawn with: the
+	// nearest size and color set on it or its ancestors.
+	mut fn font() Font {
+		var f = Font(size: 0, bold: false, color: Color())
+		var e = self
+		for {
+			if f.size == 0 && e.style.size > 0 {
+				f.size = e.style.size
+			}
+			if e.style.bold {
+				f.bold = true
+			}
+			if f.color.a == 0 && e.style.fg.a != 0 {
+				f.color = e.style.fg
+			}
+			if val Some(p) = e.parent {
+				e = p
+			} else {
+				break
+			}
+		}
+		if f.size == 0 {
+			f.size = 14
+		}
+		if f.color.a == 0 {
+			f.color = hex(0x111827)
+		}
+		return f
+	}
+}
+
+// bindStyle binds a property to the element's style.
+fn bindStyle<T any>(e *Elem, p ui.Prop<T>, set fn(s *Style, v T)) {
+	ui.bind(p, v => e.changed(e => set(&e.style, v)))
+}
+
+fn newRoot() *Elem {
+	return &Elem(role: Role.Box, screen: &Screen())
+}

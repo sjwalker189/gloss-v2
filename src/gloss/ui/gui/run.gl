@@ -1,0 +1,160 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build darwin && arm64
+
+package gui
+
+import (
+	"fmt"
+	"gloss/sys/objc"
+	"gloss/ui"
+	"math"
+	"os"
+	"sync"
+)
+
+const (
+	eventLeftMouseDown = 1
+	eventKeyDown       = 10
+	modShift           = 1 << 17
+	modCommand         = 1 << 20
+)
+
+// run opens a window of width×height points showing app, in a runtime of
+// its own, and runs until the window is closed, the interface calls quit
+// (see quit), or Cmd-Q or Cmd-W is pressed. It must be called from the
+// main goroutine.
+pub fn run(app fn() Node, title string = "", width int = 640, height int = 480) error {
+	return ui.withRuntime(ui.newRuntime(), () => runWindow(app, title, width, height))
+}
+
+fn runWindow(app fn() Node, title string, width, height int) error {
+	objc.loadAppKit()
+	var pool = objc.poolPush()
+	val nsApp = objc.sendClass("NSApplication", "sharedApplication").id()
+	objc.send(nsApp, "setActivationPolicy:", objc.num(0)) // regular: a Dock icon, focusable
+	// Titled, closable, miniaturizable, resizable; buffered.
+	val alloc = objc.sendClass("NSWindow", "alloc").id()
+	val win = objc.send(alloc, "initWithContentRect:styleMask:backing:defer:",
+		objc.double(0), objc.double(0), objc.double(f64(width)), objc.double(f64(height)),
+		objc.num(15), objc.num(2), objc.flag(false),
+	).id()
+	objc.send(win, "setReleasedWhenClosed:", objc.flag(false))
+	objc.send(win, "setTitle:", objc.obj(objc.str(title)))
+	objc.send(win, "center")
+	objc.send(win, "makeKeyAndOrderFront:", objc.obj(objc.Nil))
+	objc.send(nsApp, "activateIgnoringOtherApps:", objc.flag(true))
+	objc.send(nsApp, "finishLaunching")
+	val view = objc.send(win, "contentView").id()
+	objc.send(view, "setWantsLayer:", objc.flag(true))
+	val layer = objc.send(view, "layer").id()
+	val mode = objc.retain(objc.str("kCFRunLoopDefaultMode"))
+	if os.getenv("GLOSS_GUI_DEBUG") != "" {
+		fmt.fprintf(os.stderr, "gui: window %d\n", objc.send(win, "windowNumber").int())
+	}
+	objc.poolPop(pool)
+
+	val size = () => {
+		val b = objc.send(view, "bounds").rect()
+		val s = objc.send(win, "backingScaleFactor").float()
+		return (int(b.w), int(b.h), max(1, int(math.round(s))))
+	}
+	val w, h, scale = size()
+	if os.getenv("GLOSS_GUI_DEBUG") != "" {
+		fmt.fprintf(os.stderr, "gui: %d×%d points, scale %d\n", w, h, scale)
+	}
+	val a = mount(app, w, h, scale)
+	val rt = ui.current()
+
+	for !a.done {
+		pool = objc.poolPush()
+		val until = objc.sendClass("NSDate", "dateWithTimeIntervalSinceNow:", objc.double(0.016)).id()
+		val ev = objc.send(nsApp, "nextEventMatchingMask:untilDate:inMode:dequeue:",
+			objc.num(-1), objc.obj(until), objc.obj(mode), objc.flag(true),
+		).id()
+		if ev != objc.Nil {
+			match objc.send(ev, "type").int() {
+				eventKeyDown => {
+					for k in keysOf(ev) {
+						a.key(k)
+					}
+				},
+				eventLeftMouseDown => {
+					val x, y = objc.send(ev, "locationInWindow").size()
+					objc.send(nsApp, "sendEvent:", objc.obj(ev))
+					a.click(int(x), a.h - int(y))
+				},
+				_ => objc.send(nsApp, "sendEvent:", objc.obj(ev)),
+			}
+		}
+		// Functions posted by other goroutines.
+		for sync.select(
+			rt.posted().onReceive(f => {
+				if val Some(f) = f {
+					rt.batch(f)
+				}
+				return true
+			}),
+			sync.otherwise(() => false),
+		) {}
+		if !objc.send(win, "isVisible").bool() {
+			a.done = true
+		}
+		val nw, nh, ns = size()
+		if nw != a.w || nh != a.h || ns != a.scale {
+			if os.getenv("GLOSS_GUI_DEBUG") != "" {
+				fmt.fprintf(os.stderr, "gui: resized to %d×%d points, scale %d\n", nw, nh, ns)
+			}
+			a.resize(nw, nh, ns)
+		}
+		if a.root.screen.dirty && !a.done {
+			val c = a.frame()
+			val img = objc.contextImage(c.ctx)
+			objc.send(layer, "setContents:", objc.obj(img))
+			objc.imageRelease(img)
+		}
+		objc.poolPop(pool)
+	}
+	pool = objc.poolPush()
+	objc.send(win, "close")
+	objc.release(win)
+	objc.release(mode)
+	objc.poolPop(pool)
+	a.close()
+	return nil
+}
+
+// keysOf returns the keys of a key-down event.
+fn keysOf(ev objc.Id) List<Key> {
+	val code = objc.send(ev, "keyCode").int() & 0xffff
+	val flags = objc.send(ev, "modifierFlags").int()
+	val chars = objc.goString(objc.send(ev, "charactersIgnoringModifiers").id())
+	if flags & modCommand != 0 {
+		return [Key(name: "cmd+" + chars, ch: 0)]
+	}
+	val named = switch code {
+	case 36, 76: "enter"
+	case 48: switch { case flags & modShift != 0: "backtab"; default: "tab" }
+	case 51: "backspace"
+	case 53: "esc"
+	case 49: "space"
+	case 123: "left"
+	case 124: "right"
+	case 125: "down"
+	case 126: "up"
+	default: ""
+	}
+	if named != "" {
+		return [Key(name: named, ch: switch { case named == "space": ' '; default: 0 })]
+	}
+	var out List<Key>
+	for r in objc.goString(objc.send(ev, "characters").id()) {
+		// Function keys are in the private use area.
+		if r >= 0x20 && r != 0x7f && !(r >= 0xf700 && r <= 0xf8ff) {
+			out.push(Key(name: "", ch: r))
+		}
+	}
+	return out
+}
