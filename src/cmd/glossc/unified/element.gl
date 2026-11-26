@@ -1,0 +1,409 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package unified
+
+// Elements, written as v1 lowers them (types2's gloss_element.gl):
+//
+//	<T a="x" b={y}>text {z} <U/></T>
+//
+// is T(a: .Static("x"), b: .Reactive(() => y), children: [text<I>("text "),
+// child<I>(() => z), U()]) for a struct type T (an Option field takes
+// Some(y), other fields y; attributes naming no field go to the map
+// attrs); <F a={x}/> of a function F is component<I>(() => F(a: x)); <>c</>
+// is fragment<I>(c...). text, child, component and fragment are the
+// functions of the package of the children's node type, Node<I>.
+
+import (
+	"../ast"
+	"../check"
+	"../cst"
+	"../types"
+	"go/constant"
+	"internal/pkgbits"
+	"strconv"
+	"strings"
+)
+
+extend B {
+	// elementExpr writes the element e, of the node type want where it
+	// is a child (or its own type).
+	mut fn elementExpr(e ast.ElementExpr, want types.Type) {
+		val at = e.syntax()
+		if e.isFragment() {
+			val kids = self.elementKids(e, want)
+			self.kitCall(at, want, "fragment", kids)
+			return
+		}
+		val tag = must(e.tag())
+		val o = self.tagObject(tag, at)
+		if val tn, ok = o.(*types.TypeName); ok {
+			val t = tn.objType()
+			val st = t.underlying().(*types.Struct)
+			self.elementConstruct(e, t, st)
+			return
+		}
+		if val f, ok = o.(*types.Func); ok {
+			self.elementComponent(e, f)
+			return
+		}
+		self.fail(at, "an element's tag")
+	}
+
+	// tagObject returns what a tag (Name or pkg.Name) denotes.
+	mut fn tagObject(tag cst.SyntaxToken, at cst.Node) types.Object {
+		match self.use(tag) {
+			Some(o) => return o,
+			None => {
+				self.fail(at, "a tag checking didn't resolve")
+				panic("unreachable")
+			},
+		}
+	}
+
+	// elementConstruct writes T(fields...) of a struct tag.
+	mut fn elementConstruct(e ast.ElementExpr, t types.Type, st *types.Struct) {
+		val at = e.syntax()
+		var given Map<int, fn()> = {}
+		var attrs List<(string, ast.Attribute)>
+		var attrsField = -1
+		var attrsElem = types.Invalid
+		for i, f in st.fields {
+			if f.name == "attrs" {
+				if val m, ok = f.typ.underlying().(*types.MapType); ok {
+					attrsField = i
+					attrsElem = m.elem
+				}
+			}
+		}
+		for a in e.attributes() {
+			val name = must(a.name()).text()
+			var idx = st.fields.findIndex(f => f.name == name)
+			if idx < 0 {
+				idx = st.fields.findIndex(f => f.name == name + "_")
+			}
+			if idx < 0 {
+				if attrsField < 0 {
+					self.fail(a.syntax(), "an attribute naming no field")
+				}
+				attrs.push((name, a))
+				continue
+			}
+			val ft = st.fields[idx].typ
+			val attr = a
+			given[idx] = () => self.attrValue(attr, ft)
+		}
+		if len(attrs) > 0 {
+			val mt = st.fields[attrsField].typ
+			val elem = attrsElem
+			given[attrsField] = () => {
+				self.w.e.code(exprCompLit)
+				self.w.e.sync(pkgbits.syncCompLit)
+				self.posOf(at)
+				self.w.typ(mt)
+				self.rtype(mt)
+				self.w.e.int(-len(attrs))
+				for kv in attrs {
+					val name, a = kv
+					self.posOf(a.syntax())
+					self.stringConst(a.syntax(), types.String, name)
+					self.attrValue(a, elem)
+				}
+			}
+		}
+		val kids = e.children()
+		if len(kids) > 0 {
+			val ci = st.fields.findIndex(f => f.name == "children")
+			if ci < 0 {
+				self.fail(at, "an element with children of a struct without children")
+			}
+			val lt = st.fields[ci].typ
+			val node = must(sliceElemOf(lt))
+			val ks = self.elementKids(e, node)
+			given[ci] = () => self.listOfWriters(at, lt, ks)
+		}
+		self.w.e.code(exprCompLit)
+		self.w.e.sync(pkgbits.syncCompLit)
+		self.posOf(at)
+		self.w.typ(t)
+		self.w.e.int(-len(given))
+		for i, _ in st.fields {
+			if val Some(w) = given.get(i) {
+				self.posOf(at)
+				self.w.e.int(i)
+				w()
+			}
+		}
+	}
+
+	// elementComponent writes component<I>(() => F(args...)) of a
+	// function tag F.
+	mut fn elementComponent(e ast.ElementExpr, f *types.Func) {
+		val at = e.syntax()
+		if len(f.sig.results) != 1 {
+			self.fail(at, "a component of another signature")
+		}
+		val node = f.sig.results[0].typ
+		self.kitCall(at, node, "component", [() => self.closureOf(at, node, b => b.elementComponentCall(e, f))])
+	}
+
+	// elementComponentCall writes F(args...) of a component's element.
+	mut fn elementComponentCall(e ast.ElementExpr, f *types.Func) {
+		val at = e.syntax()
+		val sig = f.sig
+		val attrs = e.attributes()
+		self.w.e.code(exprCall)
+		self.w.e.bool(false)
+		self.w.e.bool(false)
+		self.w.e.code(exprGlobal)
+		self.w.obj(f, nil)
+		self.posOf(at)
+		self.w.e.sync(pkgbits.syncMultiExpr)
+		self.w.e.bool(false)
+		self.w.e.len(len(sig.params))
+		for p in sig.params {
+			var found = Option<ast.Attribute>.None
+			for a in attrs {
+				val n = must(a.name()).text()
+				if p.name == n || p.name == n + "_" {
+					found = Some(a)
+				}
+			}
+			if val Some(a) = found {
+				self.attrValue(a, p.typ)
+				continue
+			}
+			if p.name == "children" {
+				val kn = must(sliceElemOf(p.typ))
+				val ks = self.elementKids(e, kn)
+				self.listOfWriters(at, p.typ, ks)
+				continue
+			}
+			self.zeroValue(p.typ, at)
+		}
+		self.w.e.bool(false)
+	}
+
+	// attrValue writes the value an attribute sets a field of type t to.
+	mut fn attrValue(a ast.Attribute, t types.Type) {
+		val at = a.syntax()
+		var x = Option<ast.Expr>.None
+		var text = Option<string>.None
+		if val Some(Text(tok)) = a.value() {
+			text = Some(strconv.unquote(tok.text()).unwrap(""))
+		} else if val Some(Embedded(v)) = a.value() {
+			x = Some(v)
+		}
+		val constValue = (vt types.Type) => {
+			match text {
+				Some(s) => self.stringConst(at, vt, s),
+				None => {
+					self.w.e.code(exprConst)
+					self.posOf(at)
+					self.w.typ(vt)
+					self.w.e.value(constant.makeBool(true))
+				},
+			}
+		}
+		if val Some(en) = enumOf(t) {
+			val si = en.variants.findIndex(v => v.name == "Static")
+			val ri = en.variants.findIndex(v => v.name == "Reactive")
+			if si >= 0 && ri >= 0 {
+				val vt = en.variants[si].fields[0].typ
+				val pt = must(propType(t, si))
+				match x {
+					None => self.variantValue(at, VariantUse(enumType: t, index: si), {0: (_ types.Type) => constValue(pt)}),
+					Some(v) => {
+						val rt = must(propType(t, ri))
+						self.variantValue(at, VariantUse(enumType: t, index: ri), {0: (_ types.Type) => self.closureOf(at, pt, b => b.convExpr(Some(pt), v, true))})
+						var _ = rt
+					},
+				}
+				var _ = vt
+				return
+			}
+			val somei = en.variants.findIndex(v => v.name == "Some")
+			val nonei = en.variants.findIndex(v => v.name == "None")
+			if somei >= 0 && nonei >= 0 {
+				if val Some(v) = x {
+					if types.identical(self.typeOf(v), t) {
+						self.convExpr(Some(t), v, true)
+						return
+					}
+				}
+				val et = must(propType(t, somei))
+				self.variantValue(at, VariantUse(enumType: t, index: somei), {0: (_ types.Type) => {
+					match x {
+						Some(v) => self.convExpr(Some(et), v, true),
+						None => constValue(et),
+					}
+				}})
+				return
+			}
+		}
+		match x {
+			Some(v) => self.convExpr(Some(t), v, true),
+			None => constValue(t),
+		}
+	}
+
+	// elementKids returns writers of the children of e, each a value of
+	// the node type node.
+	mut fn elementKids(e ast.ElementExpr, node types.Type) List<fn()> {
+		var out List<fn()>
+		for c in e.children() {
+			match c {
+				Text(tok) => {
+					val s = elementText(tok.text())
+					if s == "" {
+						continue
+					}
+					val at = e.syntax()
+					out.push(() => self.kitCall(at, node, "text", [() => self.stringConst(at, types.String, s)]))
+				},
+				Embedded(x) => {
+					val at = x.syntax()
+					out.push(() => self.kitCall(at, node, "child", [() => self.closureOf(at, types.AnyType, b => b.convExpr(Some<types.Type>(types.AnyType), x, true))]))
+				},
+				Child(ce) => {
+					out.push(() => {
+						val ct = self.elementType(ce, node)
+						if !types.identical(ct, node) {
+							self.convHeader(ce.syntax(), ct, node)
+						}
+						self.elementExpr(ce, node)
+					})
+				},
+			}
+		}
+		return out
+	}
+
+	// elementType returns the type of the element e, a child of type node.
+	mut fn elementType(e ast.ElementExpr, node types.Type) types.Type {
+		if e.isFragment() {
+			return node
+		}
+		val o = self.tagObject(must(e.tag()), e.syntax())
+		if val tn, ok = o.(*types.TypeName); ok {
+			return tn.objType()
+		}
+		if val f, ok = o.(*types.Func); ok && len(f.sig.results) == 1 {
+			return f.sig.results[0].typ
+		}
+		return node
+	}
+
+	// kitCall writes name<I>(args...) of the package of the node type
+	// node (Node<I>).
+	mut fn kitCall(at cst.Node, node types.Type, name string, args List<fn()>) {
+		val n, ok = types.unalias(node).(*types.Named)
+		if !ok || len(n.targs) != 1 {
+			self.fail(at, `an element of a node type other than Node<I> (${node.string()})`)
+		}
+		val pkg = must((n.origin ?? n).obj.pkg)
+		val o = pkg.scope.lookup(name)
+		if val Some(x) = o {
+			if val f, ok2 = x.(*types.Func); ok2 {
+				self.callGeneric(f, n.targs, at, args)
+				return
+			}
+		}
+		self.fail(at, `the function ${name} for elements in ${pkg.path}`)
+	}
+
+	// listOfWriters writes the list literal of type lt of the values the
+	// writers write.
+	mut fn listOfWriters(at cst.Node, lt types.Type, xs List<fn()>) {
+		self.w.e.code(exprCompLit)
+		self.w.e.sync(pkgbits.syncCompLit)
+		self.posOf(at)
+		self.w.typ(lt)
+		self.w.e.int(len(xs))
+		for x in xs {
+			x()
+		}
+	}
+
+	// stringConst writes the constant s, of type t.
+	mut fn stringConst(at cst.Node, t types.Type, s string) {
+		self.w.e.code(exprConst)
+		self.posOf(at)
+		self.w.typ(t)
+		self.w.e.value(constant.makeString(s))
+	}
+
+	// closureOf writes a function literal of no parameters returning a
+	// value of type rt, written by value (with the literal's B).
+	mut fn closureOf(at cst.Node, rt types.Type, value fn(*B)) {
+		val pos = self.u.info.files[self.file].pos(at.start())
+		val sig = &types.Signature(tparams: [], params: [], results: [&types.Var(name: "", typ: rt, pkg: Some(self.w.x.cur), pos: pos)], variadic: false, recv: None)
+		val w = self.w.x.w(pkgbits.sectionBody, pkgbits.syncFuncBody, self.w.dict)
+		w.fallback = pos
+		val b = &B(over: self.over, w: w, u: self.u, file: self.file, sig: sig, locals: {}, closureVars: nil, temps: self.temps, subst: self.subst, lowered: {}, packing: None, pipe: None, ctxCopy: None, rf: None, gen: None)
+		b.declareParams(sig)
+		w.e.bool(true)
+		w.e.sync(pkgbits.syncStmts)
+		w.e.code(stmtReturn)
+		b.posOf(at)
+		w.e.sync(pkgbits.syncMultiExpr)
+		w.e.bool(false)
+		w.e.len(1)
+		value(b)
+		w.e.code(stmtEnd)
+		w.e.sync(pkgbits.syncStmtsEnd)
+		b.pos(at.end() - 1)
+		val idx = w.e.flush()
+		self.temps = b.temps
+
+		self.w.e.code(exprFuncLit)
+		self.w.e.sync(pkgbits.syncFuncLit)
+		self.posOf(at)
+		self.w.signature(sig)
+		self.w.e.bool(false)
+		self.w.e.len(len(b.closureVars))
+		for v in b.closureVars {
+			self.pos(at.start())
+			self.useLocal(v)
+		}
+		self.w.e.reloc(pkgbits.sectionBody, idx)
+	}
+}
+
+// propType returns the type of the payload of variant i of the enum t.
+fn propType(t types.Type, i int) ?types.Type {
+	if val Some(en) = enumOf(t) {
+		if len(en.variants[i].fields) == 1 {
+			return Some(en.variants[i].fields[0].typ)
+		}
+	}
+	return None
+}
+
+// elementText trims the white space of text between tags as JSX does
+// (and v1): lines of only white space are dropped, the white space at the
+// start of each line but the first and at the end of each line but the
+// last is trimmed, and the lines left are joined by spaces.
+fn elementText(s string) string {
+	if !strings.contains(s, "\n") {
+		return s
+	}
+	val lines = strings.split(s, "\n")
+	var out List<string>
+	for i, l in lines {
+		var t = l
+		if i > 0 {
+			t = strings.trimLeft(t, " \t\r")
+		}
+		if i < len(lines) - 1 {
+			t = strings.trimRight(t, " \t\r")
+		}
+		if t != "" {
+			out.push(t)
+		}
+	}
+	return strings.join(out, " ")
+}
+
+var _ check.NodeKey
