@@ -29,6 +29,8 @@ pub struct Unit {
 	info  check.Info
 	// The declaration of each function and method, and its file's index.
 	decls Map<*types.Func, (ast.FnDecl, int)>
+	// The package's init functions, in source order.
+	inits List<*types.Func>
 	// The default values of struct fields, and their files' indices.
 	fieldDefaults Map<*types.Var, (ast.Expr, int)>
 }
@@ -36,7 +38,7 @@ pub struct Unit {
 // writeUnit returns the unit of the checked package, whose files are in
 // dir.
 pub fn writeUnit(pkg *types.Package, info check.Info, dir string) string {
-	val u = &Unit(info: info, decls: {}, fieldDefaults: {})
+	val u = &Unit(info: info, decls: {}, inits: [], fieldDefaults: {})
 	for i, f in info.files {
 		for d in f.root.decls() {
 			u.collect(pkg, d, i)
@@ -77,7 +79,15 @@ extend Unit {
 	mut fn collect(pkg *types.Package, d ast.Decl, file int) {
 		match d {
 			Fn(fd) => if val Some(name) = fd.name() {
-				if val Some(o) = pkg.scope.lookup(name.text()) {
+				if name.text() == "init" {
+					val k = check.NodeKey(file: file, start: name.start(), end: name.end(), kind: cst.NodeKind.Error)
+					if val Some(o) = self.info.defs.get(k) {
+						if val f, ok = o.(*types.Func); ok {
+							self.decls[f] = (fd, file)
+							self.inits.push(f)
+						}
+					}
+				} else if val Some(o) = pkg.scope.lookup(name.text()) {
 					if val f, ok = o.(*types.Func); ok {
 						self.decls[f] = (fd, file)
 					}
@@ -169,6 +179,10 @@ extend W {
 		self.e.len(0) // cgo pragmas
 		self.initOrder(u)
 		self.e.sync(pkgbits.syncDecls)
+		for f in u.inits {
+			self.e.code(declFunc)
+			self.declNames(f)
+		}
 		for n in names {
 			val o = self.x.cur.scope.lookup(n).unwrap(nil)
 			switch typeof(o) {
@@ -216,7 +230,7 @@ extend Exporter {
 	mut fn bodyIdx(u *Unit, f *types.Func, dict *Dict) pkgbits.Index {
 		val w = self.w(pkgbits.sectionBody, pkgbits.syncFuncBody, dict)
 		w.fallback = f.pos
-		val b = &B(w: w, u: u, file: 0, sig: f.sig, locals: {}, closureVars: nil, temps: 0, subst: {}, lowered: {}, packing: None, pipe: None)
+		val b = &B(w: w, u: u, file: 0, sig: f.sig, locals: {}, closureVars: nil, temps: 0, subst: {}, lowered: {}, packing: None, pipe: None, ctxCopy: None)
 		b.declareParams(f.sig)
 		match u.decls.get(f) {
 			Some((d, file)) => {
@@ -224,7 +238,7 @@ extend Exporter {
 				match d.body() {
 					Some(body) => {
 						w.e.bool(true)
-						b.stmts(body.stmts())
+						b.bodyStmts(body)
 						b.pos(body.syntax().end() - 1)
 					},
 					None => w.e.bool(false),
@@ -253,6 +267,9 @@ struct B {
 	// and the variables holding their values.
 	lowered Map<check.NodeKey, *types.Var>
 	packing ?check.NodeKey // the call whose results are being packed
+	// The copy of the context an assignment to it changes, written for
+	// context in that assignment.
+	ctxCopy ?*types.Var
 	pipe    ?ast.Expr      // the value _ stands for in x |> _.m()
 
 	mut fn fail(n cst.Node, what string) {
@@ -572,6 +589,13 @@ struct B {
 	}
 
 	mut fn assignStmt(a ast.AssignStmt) {
+		// context.f = v: { c := *current(); c.f = v; setContext(&c) }.
+		if self.ctxCopy.isNone() && len(a.targets()) == 1 {
+			if val Some(cv) = self.contextRootVar(a.targets()[0]) {
+				self.contextAssign(a, cv)
+				return
+			}
+		}
 		val opTok = must(a.op())
 		val targets = a.targets()
 		val values = a.values()
@@ -1003,6 +1027,12 @@ struct B {
 		}
 		if val v, ok = o.(*types.Var); ok && v.name == "context" && !isGlobal(v) {
 			if val Some(p) = v.pkg {
+				if p.path == "gloss/core" && self.ctxCopy.isSome() {
+					// In an assignment to the context: its copy.
+					self.w.e.code(exprLocal)
+					self.useLocal(must(self.ctxCopy))
+					return
+				}
 				if p.path == "gloss/core" {
 					// The implicit context: *Gloss_current().
 					val cur = must(self.preludeObj("Gloss_current")).(*types.Func)
@@ -1307,5 +1337,138 @@ extend Unit {
 				}
 			}
 		}
+	}
+}
+
+extend B {
+	// contextRootVar returns the implicit context variable if e is it or
+	// a part of it (context.f.g, not a map's element).
+	mut fn contextRootVar(e ast.Expr) ?*types.Var {
+		var x = e
+		for {
+			if val Name(n) = x {
+				if val Some(o) = self.use(must(n.name())) {
+					if val v, ok = o.(*types.Var); ok && v.name == "context" && !isGlobal(v) {
+						if val Some(p) = v.pkg {
+							if p.path == "gloss/core" {
+								return Some(v)
+							}
+						}
+					}
+				}
+				return None
+			} else if val Field(f) = x {
+				x = must(f.base())
+			} else if val Paren(p) = x {
+				x = must(p.inner())
+			} else if val Index(ix) = x {
+				if val _, isMap = self.typeOf(must(ix.base())).underlying().(*types.MapType); isMap {
+					return None
+				}
+				x = must(ix.base())
+			} else {
+				return None
+			}
+		}
+	}
+
+	// contextAssign writes the assignment a to the context (cv) or a part
+	// of it on a copy, then makes the copy the context.
+	mut fn contextAssign(a ast.AssignStmt, cv *types.Var) {
+		val at = a.syntax()
+		self.w.e.code(stmtBlock)
+		self.w.e.sync(pkgbits.syncBlockStmt)
+		self.openScope(at.start())
+		self.w.e.sync(pkgbits.syncStmts)
+		val c = self.newTemp(cv.typ, at)
+		self.defineStmt(c, () => self.currentContext(at))
+		self.ctxCopy = Some(c)
+		self.stmtHoisted(ast.Stmt.Assign(a))
+		self.ctxCopy = None
+		// Gloss_setContext(&c)
+		val set = must(self.preludeObj("Gloss_setContext")).(*types.Func)
+		self.w.e.code(stmtExpr)
+		self.callFunc(set, at, () => {
+			self.w.e.code(exprUnaryOp)
+			self.op(opAddr)
+			self.posOf(at)
+			self.w.e.code(exprLocal)
+			self.useLocal(c)
+		})
+		self.w.e.code(stmtEnd)
+		self.w.e.sync(pkgbits.syncStmtsEnd)
+		self.closeScope(at.end() - 1)
+	}
+
+	// currentContext writes *Gloss_current().
+	mut fn currentContext(at cst.Node) {
+		val cur = must(self.preludeObj("Gloss_current")).(*types.Func)
+		self.w.e.code(exprUnaryOp)
+		self.op(opDeref)
+		self.posOf(at)
+		self.callFunc0(cur, at)
+	}
+
+	mut fn callFunc0(f *types.Func, at cst.Node) {
+		self.w.e.code(exprCall)
+		self.w.e.bool(false)
+		self.w.e.bool(false)
+		self.w.e.code(exprGlobal)
+		self.w.obj(f, nil)
+		self.posOf(at)
+		self.w.e.sync(pkgbits.syncMultiExpr)
+		self.w.e.bool(false)
+		self.w.e.len(0)
+		self.w.e.bool(false)
+	}
+
+	// bodyStmts writes a function body's statements, first saving the
+	// context and restoring it on return if the body assigns to it:
+	// saved := Gloss_current(); defer Gloss_setContext(saved).
+	mut fn bodyStmts(body ast.Block) {
+		if !self.assignsContext(body.syntax()) {
+			self.stmts(body.stmts())
+			return
+		}
+		val at = body.syntax()
+		self.w.e.sync(pkgbits.syncStmts)
+		val cur = must(self.preludeObj("Gloss_current")).(*types.Func)
+		val set = must(self.preludeObj("Gloss_setContext")).(*types.Func)
+		val saved = self.newTemp(cur.sig.results[0].typ, at)
+		self.defineStmt(saved, () => self.callFunc0(cur, at))
+		self.w.e.code(stmtCall)
+		self.posOf(at)
+		self.op(opDefer)
+		self.callFunc(set, at, () => {
+			self.w.e.code(exprLocal)
+			self.useLocal(saved)
+		})
+		self.w.e.bool(false) // no deferAt
+		for s in body.stmts() {
+			self.stmtHoisted(s)
+		}
+		self.w.e.code(stmtEnd)
+		self.w.e.sync(pkgbits.syncStmtsEnd)
+	}
+
+	// assignsContext reports whether n (not the functions in it) assigns
+	// to the context or a part of it.
+	mut fn assignsContext(n cst.Node) bool {
+		if n.kind() == cst.NodeKind.AssignStmt {
+			if val Some(ast.Stmt.Assign(a)) = ast.stmt(n) {
+				if len(a.targets()) == 1 && self.contextRootVar(a.targets()[0]).isSome() {
+					return true
+				}
+			}
+		}
+		for c in n.children() {
+			if c.kind() == cst.NodeKind.FnLit || c.kind() == cst.NodeKind.ArrowFn || c.kind() == cst.NodeKind.FnDecl {
+				continue
+			}
+			if self.assignsContext(c) {
+				return true
+			}
+		}
+		return false
 	}
 }
