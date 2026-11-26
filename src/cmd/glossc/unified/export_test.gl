@@ -1,0 +1,156 @@
+package unified
+
+import (
+	"../check"
+	"../importer"
+	"bytes"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// archive wraps export data as the compiler's archives hold it.
+fn archive(data string) []byte {
+	val def = "go object glossc\n$$B\nu" + data + "\n$$\n"
+	var b bytes.Buffer
+	b.writeString("!<arch>\n")
+	b.writeString(fmt.sprintf("%-16s%-12s%-6s%-6s%-8s%-10d`\n", "__.PKGDEF", "0", "0", "0", "644", len(def)))
+	b.writeString(def)
+	if len(def) % 2 == 1 {
+		b.writeByte('\n')
+	}
+	return b.bytes()
+}
+
+// exportFile finds a package's export data with the gloss command.
+fn exportFile(path string) Result<string, error> {
+	val out, err = exec.command("gloss", "list", "-export", "-f", "{{.Export}}", path).output()
+	if err != nil {
+		return Err(err)
+	}
+	return Ok(strings.trimSpace(string(out)))
+}
+
+// The API of a package checked from source, written as export data and
+// read back, is the API checked.
+fn roundTrip(t *testing.T, path string) {
+	val root = os.getenv("GLOSSTREE")
+	if root == "" {
+		t.skip("GLOSSTREE not set")
+	}
+	val dir = filepath.join(root, "src", path)
+	var files List<*check.File>
+	for e in os.readDir(dir).unwrap(nil) {
+		val name = e.name()
+		if !strings.hasSuffix(name, ".gl") || strings.hasSuffix(name, "_test.gl") {
+			continue
+		}
+		val src = string(os.readFile(filepath.join(dir, name)).unwrap([]byte("")))
+		if strings.contains(src, "//go:build") && !strings.contains(src, "darwin") {
+			continue
+		}
+		files.push(check.parseFile(name, src))
+	}
+	val imp = importer.newImporter()
+	val pkg, diags = check.checkFiles(path, files, imp)
+	if len(diags) > 0 {
+		// Library code the checker doesn't accept yet: logged, as the
+		// export data is still written.
+		for d in diags {
+			t.logf("checking %s: %s", path, d)
+		}
+	}
+	val data = exportData(pkg)
+	val reader = importer.newImporterWith(p => {
+		if p == path {
+			return Ok<io.ReadCloser, error>(io.nopCloser(bytes.newReader(archive(data))))
+		}
+		match exportFile(p) {
+			Ok(f) => match os.open(f) {
+				Ok(file) => return Ok<io.ReadCloser, error>(file),
+				Err(e) => return Err(e),
+			},
+			Err(e) => return Err(e),
+		}
+	})
+	// Objects of other packages are written as stubs, which refer to
+	// those packages' objects: read them first.
+	reader.importPkg("gloss/core")
+	var seen = Map<string, bool>({})
+	var paths List<string>
+	for f in files {
+		for d in f.root.imports() {
+			if val Some(tok) = d.path() {
+				// As the checker imports: Gloss's std shadows Go's.
+				val p = strconv.unquote(tok.text()).unwrap("")
+				paths.push(p, "gloss/std/" + p)
+			}
+		}
+	}
+	for val Some(p) = paths.pop() {
+		if seen[p] || p == "" || strings.hasPrefix(p, ".") {
+			continue
+		}
+		seen[p] = true
+		if val Ok(dep) = reader.importPkg(p) {
+			for d in dep.imports {
+				paths.push(d.path)
+			}
+		}
+	}
+	match reader.importPkg(path) {
+		Ok(back) => {
+			val want = Map<string, bool>({})
+			for l in strings.split(check.apiOf(pkg), "\n") {
+				want[l] = true
+			}
+			// v1 exports a type by its capitalized name whether pub or
+			// not: of the types read back, only the pub ones count.
+			val got = Map<string, bool>({})
+			var keep = true
+			for l in strings.split(check.apiOf(back), "\n") {
+				if !strings.hasPrefix(l, "\t") {
+					keep = true
+					val words = strings.fields(l)
+					if len(words) >= 2 {
+						val name = strings.fieldsFunc(words[1], r => r == '<' || r == '(')[0]
+						match pkg.scope.lookup(name) {
+							Some(o) => { keep = o.isPub() },
+							None => t.logf("only read back: %s", l),
+						}
+					}
+				}
+				if keep {
+					got[l] = true
+				}
+			}
+			var shown = 0
+			for l, _ in want {
+				if !got[l] && shown < 40 {
+					t.errorf("lost: %s", l)
+					shown++
+				}
+			}
+			for l, _ in got {
+				if !want[l] && shown < 80 {
+					t.errorf("gained: %s", l)
+					shown++
+				}
+			}
+		},
+		Err(e) => t.fatalf("reading back %s: %v", path, e),
+	}
+}
+
+pub fn testRoundTripUI(t *testing.T) {
+	roundTrip(t, "gloss/ui")
+}
+
+pub fn testRoundTripStrings(t *testing.T) {
+	roundTrip(t, "gloss/std/strings")
+}

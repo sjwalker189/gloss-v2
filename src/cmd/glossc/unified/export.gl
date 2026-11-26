@@ -1,0 +1,639 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package unified writes packages checked by glossc as unified IR, the
+// form v1's back end reads (doc/gloss/selfhost.md, M2).
+//
+// This file writes export data: a package's objects and their types,
+// what importers read. It encodes Gloss's types as v1 does (enums,
+// unions and tuples as tagged structs) and its names as v1 exports them
+// (a pub function, method or field capitalized), so that
+// cmd/glossc/importer, the inverse, reads back the package written.
+//
+// Not yet: function bodies, the compiler's private sections (ObjExt,
+// the private root), positions, and the payload slots of enums, which
+// v1's back end needs to lay their values out.
+package unified
+
+import (
+	"../types"
+	"go/constant"
+	"internal/pkgbits"
+	"strings"
+)
+
+// version is the unified IR version v1 writes.
+const version = pkgbits.v4
+
+// An Exporter writes one package's export data.
+pub struct Exporter {
+	pw     pkgbits.PkgEncoder
+	cur    *types.Package
+	pkgs   Map<*types.Package, pkgbits.Index>
+	objs   Map<types.Object, pkgbits.Index>
+	typs   Map<types.Type, pkgbits.Index>
+	strs   Map<string, pkgbits.Index>
+	builtin bool // the universe's package has been written
+
+	mut fn w(k pkgbits.SectionKind, m pkgbits.SyncMarker, dict *Dict) *W {
+		return &W(e: self.pw.newEncoder(k, m), x: self, dict: dict, derived: false)
+	}
+
+	// pkgIdx writes a package reference's definition, once. None is the
+	// universe ("builtin").
+	mut fn pkgIdx(p ?*types.Package) pkgbits.Index {
+		val key = p ?? universePkg
+		if val Some(i) = self.pkgs.get(key) {
+			return i
+		}
+		val w = self.w(pkgbits.sectionPkg, pkgbits.syncPkgDef, &Dict(derivedIdx: {}))
+		self.pkgs[key] = w.e.Idx
+		if key == universePkg {
+			w.e.string("builtin")
+		} else if key.path == "unsafe" {
+			w.e.string("unsafe")
+		} else {
+			w.e.string(switch { case key == self.cur: ""; default: key.path })
+			w.e.string(key.name)
+			w.e.len(len(key.imports))
+			for imp in key.imports {
+				w.pkg(Some(imp))
+			}
+		}
+		return w.e.flush()
+	}
+
+	// objIdx writes an object's definition, once: its name and kind, its
+	// details, and its dictionary.
+	mut fn objIdx(o types.Object) pkgbits.Index {
+		if val Some(i) = self.objs.get(o) {
+			return i
+		}
+		val dict = &Dict(derivedIdx: {})
+		val w = self.w(pkgbits.sectionObj, pkgbits.syncObject1, dict)
+		val wext = self.w(pkgbits.sectionObjExt, pkgbits.syncObject1, dict)
+		val wname = self.w(pkgbits.sectionName, pkgbits.syncObject1, dict)
+		val wdict = self.w(pkgbits.sectionObjDict, pkgbits.syncObject1, dict)
+		self.objs[o] = w.e.Idx // break cycles
+		val code = w.doObj(o)
+		w.e.flush()
+		wext.e.flush()
+		wname.qualifiedIdent(o)
+		wname.e.code(code)
+		wname.e.flush()
+		wdict.objDict(dict)
+		wdict.e.flush()
+		return w.e.Idx
+	}
+
+	// typIdx writes a type's definition, once (per dictionary for one
+	// that refers to type parameters: a derived type).
+	mut fn typIdx(t types.Type, dict *Dict) TypeRef {
+		if val Some(i) = self.typs.get(t) {
+			return TypeRef(idx: i, derived: false)
+		}
+		if val Some(i) = dict.derivedIdx.get(t) {
+			return TypeRef(idx: i, derived: true)
+		}
+		val w = self.w(pkgbits.sectionType, pkgbits.syncTypeIdx, dict)
+		w.doTyp(t)
+		if w.derived {
+			val i = pkgbits.Index(len(dict.derived))
+			dict.derived.push(w.e.flush())
+			dict.derivedIdx[t] = i
+			return TypeRef(idx: i, derived: true)
+		}
+		val i = w.e.flush()
+		self.typs[t] = i
+		return TypeRef(idx: i, derived: false)
+	}
+}
+
+// universePkg stands for the universe in the package table.
+var universePkg = &types.Package(path: "builtin", name: "", scope: types.universeScope(), gloss: true)
+
+struct TypeRef {
+	idx     pkgbits.Index
+	derived bool
+}
+
+// A Dict is an object's dictionary: its type parameters and the derived
+// types it refers to.
+struct Dict {
+	tparams    List<*types.TypeParam>
+	derived    List<pkgbits.Index>
+	derivedIdx Map<types.Type, pkgbits.Index>
+}
+
+// exportData returns the export data of the package: what importers
+// read of it.
+pub fn exportData(pkg *types.Package) string {
+	val x = &Exporter(pw: pkgbits.newPkgEncoder(version, -1), cur: pkg, pkgs: {}, objs: {}, typs: {}, strs: {}, builtin: false)
+	val pub_ = x.w(pkgbits.sectionMeta, pkgbits.syncPublic, &Dict(derivedIdx: {}))
+	val priv = x.w(pkgbits.sectionMeta, pkgbits.syncPrivate, &Dict(derivedIdx: {}))
+	pub_.pkg(Some(pkg))
+	if version.has(pkgbits.hasInit) {
+		pub_.e.bool(false)
+	}
+	var names List<string>
+	for n in pkg.scope.names() {
+		if val Some(o) = pkg.scope.lookup(n) {
+			// Each object once, by its own name (scopes may hold aliases).
+			if o.objName() == n {
+				names.push(n)
+			}
+		}
+	}
+	pub_.e.len(len(names))
+	for n in names {
+		pub_.obj(pkg.scope.lookup(n).unwrap(nil), nil)
+	}
+	pub_.e.sync(pkgbits.syncEOF)
+	pub_.e.flush()
+	priv.e.flush()
+	var b strings.Builder
+	x.pw.dumpTo(&b)
+	return b.string()
+}
+
+// A W writes one element.
+struct W {
+	e       *pkgbits.Encoder
+	x       *Exporter
+	dict    *Dict
+	derived bool
+
+	mut fn pos() {
+		self.e.sync(pkgbits.syncPos)
+		self.e.bool(false) // positions: not yet
+	}
+
+	mut fn pkg(p ?*types.Package) {
+		self.e.sync(pkgbits.syncPkg)
+		self.e.reloc(pkgbits.sectionPkg, self.x.pkgIdx(p))
+	}
+
+	mut fn typ(t types.Type) {
+		val r = self.x.typIdx(t, self.dict)
+		self.e.sync(pkgbits.syncType)
+		if self.e.bool(r.derived) {
+			self.e.len(int(r.idx))
+			self.derived = true
+		} else {
+			self.e.reloc(pkgbits.sectionType, r.idx)
+		}
+	}
+
+	mut fn obj(o types.Object, targs List<types.Type>) {
+		self.e.sync(pkgbits.syncObject)
+		if version.has(pkgbits.derivedFuncInstance) {
+			self.e.bool(false)
+		}
+		self.e.reloc(pkgbits.sectionObj, self.x.objIdx(o))
+		self.e.len(len(targs))
+		for t in targs {
+			self.typ(t)
+		}
+	}
+
+	mut fn ident(marker pkgbits.SyncMarker, p ?*types.Package, name string) {
+		self.e.sync(marker)
+		self.pkg(p)
+		self.e.string(name)
+	}
+
+	mut fn qualifiedIdent(o types.Object) {
+		self.ident(pkgbits.syncSym, o.objPkg(), exportName(o))
+	}
+
+	mut fn doTyp(t types.Type) {
+		switch typeof(t) {
+		case *types.Basic:
+			self.e.code(pkgbits.typeBasic)
+			self.e.len(basicKind(t))
+		case *types.Named:
+			self.e.code(pkgbits.typeNamed)
+			val origin = t.origin ?? t
+			self.obj(origin.obj, t.targs)
+		case *types.Alias:
+			self.e.code(pkgbits.typeNamed)
+			self.obj(t.obj, nil)
+		case *types.TypeParam:
+			self.derived = true
+			self.e.code(pkgbits.typeTypeParam)
+			self.e.len(self.dict.tparamIndex(t))
+		case *types.Array:
+			self.e.code(pkgbits.typeArray)
+			self.e.uint64(u64(t.len))
+			self.typ(t.elem)
+		case *types.Chan:
+			self.e.code(pkgbits.typeChan)
+			self.e.len(match t.dir {
+				SendOnly => 1,
+				RecvOnly => 2,
+				Both => 3,
+			})
+			self.typ(t.elem)
+		case *types.MapType:
+			self.e.code(pkgbits.typeMap)
+			self.typ(t.key)
+			self.typ(t.elem)
+		case *types.Pointer:
+			self.e.code(pkgbits.typePointer)
+			self.typ(t.elem)
+		case *types.Signature:
+			self.e.code(pkgbits.typeSignature)
+			self.signature(t)
+		case *types.Slice:
+			self.e.code(pkgbits.typeSlice)
+			self.typ(t.elem)
+		case *types.Struct:
+			self.e.code(pkgbits.typeStruct)
+			self.fields(t.fields.map(f => Field(name: fieldName(f), typ: f.typ, tag: "")).collect())
+		case *types.Tuple:
+			// v1's tuple: a struct of fields tagged gloss:"tuple".
+			self.e.code(pkgbits.typeStruct)
+			var fs List<Field>
+			for i, e in t.elems {
+				fs.push(Field(name: `F${i}`, typ: e, tag: `gloss:"tuple"`))
+			}
+			self.fields(fs)
+		case *types.Enum:
+			self.e.code(pkgbits.typeStruct)
+			self.fields(enumFields(t))
+		case *types.Union:
+			// v1's union: a tag field, then the members.
+			self.e.code(pkgbits.typeStruct)
+			var fs List<Field> = [Field(name: "_tag", typ: types.U8, tag: `gloss:"union"`)]
+			if t.hasNil {
+				fs.push(Field(name: "Nil", typ: types.VoidType, tag: `gloss:"variant"`))
+			}
+			for i, m in t.members {
+				fs.push(Field(name: `V${i + 1}`, typ: m, tag: `gloss:"variant"`))
+			}
+			self.fields(fs)
+		case *types.Interface:
+			// any and comparable are the universe's names.
+			if t == types.AnyType || t == types.ComparableType {
+				val name = switch { case t == types.AnyType: "any"; default: "comparable" }
+				self.e.code(pkgbits.typeNamed)
+				self.obj(types.universeScope().lookup(name).unwrap(nil), nil)
+				return
+			}
+			self.e.code(pkgbits.typeInterface)
+			self.interfaceType(t)
+		default:
+			if !self.doTypMore(t) {
+				panic("unified: unexpected type " + t.string())
+			}
+		}
+	}
+
+	mut fn fields(fs List<Field>) {
+		self.e.len(len(fs))
+		for f in fs {
+			self.pos()
+			self.ident(pkgbits.syncSelector, Some(self.x.cur), f.name)
+			self.typ(f.typ)
+			self.e.string(f.tag)
+			self.e.bool(false) // embedded
+		}
+	}
+
+	mut fn interfaceType(t *types.Interface) {
+		val embeds = t.embeddeds.concat()
+		val hasTerms = len(t.terms) > 0
+		var n = len(embeds)
+		if hasTerms {
+			n++
+		}
+		if t.comparable {
+			n++
+		}
+		self.e.len(len(t.methods))
+		self.e.len(n)
+		if len(t.methods) == 0 && n == 1 {
+			self.e.bool(false) // implicit
+		}
+		for m in t.methods {
+			self.pos()
+			self.ident(pkgbits.syncSelector, m.pkg, goName(m.name, true))
+			self.signature(m.sig)
+		}
+		for e in embeds {
+			self.typ(e)
+		}
+		if hasTerms {
+			// The type set, as an embedded union.
+			self.typ(&TermUnion(terms: t.terms))
+		}
+		if t.comparable {
+			self.typ(types.ComparableType)
+		}
+	}
+
+	mut fn signature(s *types.Signature) {
+		self.e.sync(pkgbits.syncSignature)
+		self.params(s.params)
+		self.params(s.results)
+		self.e.bool(s.variadic)
+	}
+
+	mut fn params(vs List<*types.Var>) {
+		self.e.sync(pkgbits.syncParams)
+		self.e.len(len(vs))
+		for v in vs {
+			self.param(v)
+		}
+	}
+
+	mut fn param(v *types.Var) {
+		self.e.sync(pkgbits.syncParam)
+		self.pos()
+		self.ident(pkgbits.syncLocalIdent, v.pkg, v.name)
+		self.typ(v.typ)
+	}
+
+	mut fn typeParamNames(tps List<*types.TypeParam>) {
+		self.e.sync(pkgbits.syncTypeParamNames)
+		for tp in tps {
+			self.pos()
+			self.ident(pkgbits.syncLocalIdent, tp.obj.pkg, tp.obj.name)
+		}
+	}
+
+	// doObj writes an object's details and returns its kind.
+	mut fn doObj(o types.Object) pkgbits.CodeObj {
+		if val Some(p) = o.objPkg() {
+			if p != self.x.cur {
+				return pkgbits.objStub
+			}
+		} else {
+			return pkgbits.objStub // predeclared
+		}
+		switch typeof(o) {
+		case *types.Const:
+			self.pos()
+			self.typ(o.typ)
+			// A constant whose declaration didn't check has no value.
+			self.e.value(switch { case o.value == nil: constant.makeInt64(0); default: o.value })
+			return pkgbits.objConst
+		case *types.Var:
+			self.pos()
+			self.typ(o.typ)
+			return pkgbits.objVar
+		case *types.Func:
+			self.dict.tparams = o.sig.tparams
+			self.pos()
+			if version.has(pkgbits.genericMethods) {
+				self.e.bool(false) // a function, not a generic method
+			}
+			self.typeParamNames(o.sig.tparams)
+			self.signature(o.sig)
+			self.pos()
+			return pkgbits.objFunc
+		case *types.OverloadSet:
+			self.pos()
+			self.e.len(len(o.funcs))
+			for f in o.funcs {
+				self.obj(f, nil)
+			}
+			return pkgbits.objOverload
+		case *types.TypeName:
+			if val a, ok = o.objType().(*types.Alias); ok {
+				self.dict.tparams = a.tparams
+				self.pos()
+				if version.has(pkgbits.aliasTypeParamNames) {
+					self.typeParamNames(a.tparams)
+				}
+				self.typ(a.rhs)
+				return pkgbits.objAlias
+			}
+			val named = o.objType().(*types.Named)
+			self.dict.tparams = named.tparams
+			self.pos()
+			self.typeParamNames(named.tparams)
+			self.typ(named.underlying())
+			self.e.len(len(named.methods))
+			for m in named.methods {
+				self.method(named, m)
+			}
+			if version.has(pkgbits.genericMethods) {
+				self.e.len(0) // generic methods: none in Gloss
+			}
+			return pkgbits.objType
+		}
+		panic("unified: unexpected object")
+	}
+
+	mut fn method(named *types.Named, m *types.Func) {
+		self.e.sync(pkgbits.syncMethod)
+		self.pos()
+		self.ident(pkgbits.syncSelector, m.pkg, goName(m.name, m.pub_))
+		// The receiver's type parameters are the type's.
+		self.typeParamNames(named.tparams)
+		var recv = m.sig.recv ?? &types.Var(name: "self", typ: named, pkg: m.pkg)
+		self.param(recv)
+		self.signature(m.sig)
+		self.pos()
+	}
+
+	mut fn objDict(dict *Dict) {
+		self.e.len(0) // implicits
+		if version.has(pkgbits.genericMethods) {
+			self.e.len(0) // receiver type parameters
+		}
+		self.e.len(len(dict.tparams))
+		for tp in dict.tparams {
+			self.typ(tp.constraint)
+		}
+		self.e.len(len(dict.derived))
+		for d in dict.derived {
+			self.e.reloc(pkgbits.sectionType, d)
+			if version.has(pkgbits.derivedInfoNeeded) {
+				self.e.bool(false)
+			}
+		}
+		for tp in dict.tparams {
+			self.e.bool(isMethodSet(tp.constraint))
+		}
+		self.e.len(0) // type parameter method expressions
+		self.e.len(0) // subdictionaries
+		self.e.len(0) // runtime types
+		self.e.len(0) // itabs
+	}
+}
+
+extend Dict {
+	fn tparamIndex(tp *types.TypeParam) int {
+		for i, t in self.tparams {
+			if t == tp {
+				return i
+			}
+		}
+		return tp.index
+	}
+}
+
+struct Field {
+	name string
+	typ  types.Type
+	tag  string
+}
+
+// enumFields returns the fields of v1's struct for an enum: the variants'
+// description (a zero-length array of a struct whose fields are the
+// variants, their payloads as types) and the tag. The payload slots
+// between them are not written yet.
+fn enumFields(e *types.Enum) List<Field> {
+	var vs List<Field>
+	for v in e.variants {
+		val payload types.Type = match v.kind {
+			Unit => types.VoidType,
+			TupleVariant => &types.Tuple(elems: v.fields.map(f => f.typ).collect()),
+			StructVariant => &types.Struct(fields: v.fields),
+		}
+		vs.push(Field(name: v.name, typ: payload, tag: `gloss:"variant"`))
+	}
+	val desc = &VariantsDesc(fields: vs)
+	return [
+		Field(name: "_", typ: &types.Array(len: 0, elem: desc), tag: `gloss:"variants"`),
+		Field(name: "_tag", typ: types.U8, tag: `gloss:"enum"`),
+	]
+}
+
+// A VariantsDesc is the struct describing an enum's variants, written
+// with each variant's tag.
+struct VariantsDesc {
+	fields List<Field>
+
+	pub mut fn underlying() types.Type {
+		return self
+	}
+
+	pub mut fn string() string {
+		return "variants"
+	}
+}
+
+// A TermUnion is a constraint's type set, written as an embedded union.
+struct TermUnion {
+	terms List<types.Term>
+
+	pub mut fn underlying() types.Type {
+		return self
+	}
+
+	pub mut fn string() string {
+		return "union"
+	}
+}
+
+extend W {
+	// doTypMore writes the types only the writer makes.
+	mut fn doTypMore(t types.Type) bool {
+		switch typeof(t) {
+		case *VariantsDesc:
+			self.e.code(pkgbits.typeStruct)
+			self.fields(t.fields)
+			return true
+		case *TermUnion:
+			self.e.code(pkgbits.typeUnion)
+			self.e.len(len(t.terms))
+			for term in t.terms {
+				self.e.bool(term.tilde)
+				self.typ(term.typ)
+			}
+			return true
+		}
+		return false
+	}
+}
+
+fn isMethodSet(t types.Type) bool {
+	if val i, ok = t.underlying().(*types.Interface); ok {
+		return len(i.terms) == 0 && !i.comparable
+	}
+	return true
+}
+
+// basicKind returns v1's kind number of a basic type (types2's order).
+fn basicKind(b *types.Basic) int {
+	return match b.kind {
+		Invalid => 0,
+		Bool => 1,
+		Int => 2,
+		I8 => 3,
+		I16 => 4,
+		I32 => 5,
+		I64 => 6,
+		Uint => 7,
+		U8 => 8,
+		U16 => 9,
+		U32 => 10,
+		U64 => 11,
+		Uintptr => 12,
+		F32 => 13,
+		F64 => 14,
+		Complex64 => 15,
+		Complex128 => 16,
+		String => 17,
+		UnsafePointer => 18,
+		UntypedBool => 19,
+		UntypedInt => 20,
+		UntypedRune => 21,
+		UntypedFloat => 22,
+		UntypedString => 24,
+		UntypedNil => 25,
+	}
+}
+
+// exportName returns the name v1 exports an object under: a pub
+// function capitalized.
+fn exportName(o types.Object) string {
+	var name = o.objName()
+	switch typeof(o) {
+	case *types.Func:
+		name = goName(o.name, o.pub_)
+	case *types.Var:
+		name = goName(o.name, o.pub_)
+	case *types.Const:
+		name = goName(o.name, o.pub_)
+	default:
+		return name
+	}
+	// A pub value named like a type of its package (pub fn lexer beside
+	// struct Lexer) is Lexer_: Go can't tell them apart by case.
+	if name != o.objName() {
+		if val Some(p) = o.objPkg() {
+			if val Some(other) = p.scope.lookup(name) {
+				if val _, ok = other.(*types.TypeName); ok {
+					name += "_"
+				}
+			}
+		}
+	}
+	return name
+}
+
+// fieldName returns a field's exported name: a pub field of a Gloss
+// package capitalized.
+fn fieldName(f *types.Var) string {
+	if val Some(p) = f.pkg {
+		if !p.gloss {
+			return f.name
+		}
+	}
+	return goName(f.name, f.pub_)
+}
+
+// goName returns the Go name of a Gloss name: capitalized if pub.
+fn goName(name string, pub_ bool) string {
+	if !pub_ || name == "" || 'A' <= name[0] && name[0] <= 'Z' || name == "main" || name == "init" {
+		return name
+	}
+	return strings.toUpper(name[:1]) + name[1:]
+}
+
+var _ = constant.makeBool
