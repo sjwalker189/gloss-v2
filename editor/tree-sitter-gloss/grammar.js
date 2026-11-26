@@ -53,6 +53,7 @@ module.exports = grammar(Go, {
     [$.parameter_declaration, $._simple_type, $._expression],
     [$._expression, $.arrow_parameters],
     [$.literal_value, $.block],
+    [$.implicit_length_array_type, $.rest_pattern],
     [$._simple_type, $.union_type],
     [$.type_elem, $.union_type],
     [$.parenthesized_expression, $.tuple_expression],
@@ -560,12 +561,15 @@ module.exports = grammar(Go, {
       seq(':', field('label', alias($.identifier, $.field_identifier))),
     ),
 
-    // [1, 2, 3], []
+    // [1, 2, 3], []; as a pattern, [first, ...rest], [a, ..., z]
     list_literal: $ => prec(-1, seq(
       '[',
-      optional(seq(commaSep1($._expression), optional(','))),
+      optional(seq(commaSep1(choice($._expression, $.rest_pattern)), optional(','))),
       ']',
     )),
+
+    // ...rest or ... in a list pattern
+    rest_pattern: $ => seq('...', optional(field('name', $.identifier))),
 
     // "text": as Go's, but it may span lines.
     interpreted_string_literal: $ => seq(

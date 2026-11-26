@@ -328,6 +328,9 @@
 (spread_element
   "..." @operator)
 
+(rest_pattern
+  "..." @operator)
+
 (variant_identifier) @constructor
 
 (implicit_selector
