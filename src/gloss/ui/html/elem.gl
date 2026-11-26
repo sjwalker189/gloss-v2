@@ -1,0 +1,349 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package html renders gloss/ui nodes as HTML: to a string
+// (renderToString), or live, in the browser, driven by the server (serve).
+//
+//	fn counter() html.Node {
+//		return html.component(() => {
+//			val n = ui.signal(0)
+//			return html.Button(
+//				onClick: Some(_ => n.update(x => x + 1)),
+//				children: [html.textOf(() => fmt.sprint(n.get()))],
+//			)
+//		})
+//	}
+//
+// Its elements (Div, Button, Input, ...) are structs whose fields are the
+// element's attributes, as ui.Props, its event handlers and its children.
+package html
+
+import (
+	"gloss/ui"
+	"sort"
+	"strings"
+)
+
+// Node is a node of an HTML interface.
+pub type Node = ui.Node<*Elem>
+
+enum Kind {
+	Element
+	Text
+	Marker
+	Raw
+}
+
+// An Event is an event in the browser, passed to a handler.
+pub struct Event {
+	// kind is the event's type: "click", "input", ...
+	pub kind string
+	// value and checked are the target's value and checked state, for
+	// form fields.
+	pub value   string
+	pub checked bool
+	// key is the key of a keyboard event.
+	pub key string
+}
+
+// A Document is a tree of Elems. A live document records the changes
+// made to it as operations, for the browser to apply.
+pub struct Document {
+	live bool
+	next int
+	ops  List<List<any>>
+	byId Map<int, *Elem>
+
+	// element returns a new element with the tag.
+	pub mut fn element(tag string) *Elem {
+		val e = self.node(Kind.Element)
+		e.tag = tag
+		self.op("c", e.id, tag)
+		return e
+	}
+
+	mut fn node(kind Kind) *Elem {
+		self.next++
+		val e = &Elem(kind: kind, id: self.next, doc: self)
+		if self.live {
+			self.byId[e.id] = e
+		}
+		return e
+	}
+
+	mut fn op(xs ...any) {
+		if self.live {
+			self.ops.push(xs)
+		}
+	}
+
+	// takeOps returns the operations recorded since the last call.
+	mut fn takeOps() List<List<any>> {
+		val ops = self.ops
+		self.ops = nil
+		return ops
+	}
+
+	// dispatch calls the handler of the event on the element with the id.
+	mut fn dispatch(id int, e Event) {
+		if val Some(el) = Map(self.byId).get(id) {
+			if val Some(h) = Map(el.handlers).get(e.kind) {
+				h(e)
+			}
+		}
+	}
+
+	mut fn forget(e *Elem) {
+		delete(self.byId, e.id)
+		for c in e.children {
+			self.forget(c)
+		}
+	}
+}
+
+// newRoot returns the root of a new document, standing for the element
+// the interface is rendered into.
+fn newRoot(live bool) *Elem {
+	val d = &Document(live: live, byId: {})
+	return &Elem(kind: Kind.Element, tag: "root", id: 0, doc: d)
+}
+
+struct Attr {
+	name  string
+	value string
+}
+
+// An Elem is a node of a Document: an element, a text, or a marker.
+pub struct Elem {
+	kind     Kind
+	tag      string
+	text     string
+	attrs    List<Attr>
+	handlers Map<string, fn(Event)>
+	children List<*Elem>
+	parent   ?*Elem
+	id       int
+	pub doc      *Document
+
+	pub fn newText(s string) *Elem {
+		val t = self.doc.node(Kind.Text)
+		t.text = s
+		self.doc.op("t", t.id, s)
+		return t
+	}
+
+	pub fn newMarker() *Elem {
+		val m = self.doc.node(Kind.Marker)
+		self.doc.op("m", m.id)
+		return m
+	}
+
+	pub mut fn setText(s string) {
+		if self.text == s {
+			return
+		}
+		self.text = s
+		self.doc.op("s", self.id, s)
+	}
+
+	// setAttr sets an attribute. value, checked and selected are set as
+	// properties in the browser, where they are the state of the field.
+	pub mut fn setAttr(name, value string) {
+		var found = false
+		for i, a in self.attrs {
+			if a.name == name {
+				if a.value == value {
+					return
+				}
+				self.attrs[i].value = value
+				found = true
+				break
+			}
+		}
+		if !found {
+			self.attrs.push(Attr(name, value))
+		}
+		switch name {
+		case "value":
+			self.doc.op("p", self.id, name, value)
+		case "checked", "selected":
+			self.doc.op("p", self.id, name, true)
+		default:
+			self.doc.op("a", self.id, name, value)
+		}
+	}
+
+	// removeAttr removes an attribute.
+	pub mut fn removeAttr(name string) {
+		for i, a in self.attrs {
+			if a.name == name {
+				self.attrs.removeAt(i)
+				switch name {
+				case "checked", "selected":
+					self.doc.op("p", self.id, name, false)
+				default:
+					self.doc.op("r", self.id, name)
+				}
+				return
+			}
+		}
+	}
+
+	// attr returns the value of an attribute.
+	pub fn attr(name string) Option<string> {
+		for a in self.attrs {
+			if a.name == name {
+				return Some(a.value)
+			}
+		}
+		return None
+	}
+
+	// bindAttr binds an attribute to a property.
+	pub mut fn bindAttr(name string, p ui.Prop<string>) {
+		ui.bind(p, v => self.setAttr(name, v))
+	}
+
+	// bindFlag binds a boolean attribute to a property: present when true.
+	pub mut fn bindFlag(name string, p ui.Prop<bool>) {
+		ui.bind(p, on => {
+			if on {
+				self.setAttr(name, "")
+			} else {
+				self.removeAttr(name)
+			}
+		})
+	}
+
+	// bindAttrs binds attributes to properties, in name order.
+	pub mut fn bindAttrs(attrs Map<string, ui.Prop<string>>) {
+		if len(attrs) == 0 {
+			return
+		}
+		val names = attrs.keys().collect()
+		sort.strings(names)
+		for k in names {
+			self.bindAttr(k, attrs[k])
+		}
+	}
+
+	// handle sets the handler of an event, if there is one.
+	pub mut fn handle(event string, h ?fn(Event)) {
+		if val Some(f) = h {
+			if self.handlers == nil {
+				self.handlers = {}
+			}
+			self.handlers[event] = f
+			self.doc.op("l", self.id, event)
+		}
+	}
+
+	pub mut fn insert(child *Elem, before ?*Elem) {
+		if val Some(p) = child.parent {
+			p.detach(child)
+		}
+		child.parent = Some(self)
+		var at = len(self.children)
+		var beforeId = 0
+		if val Some(b) = before {
+			for i, c in self.children {
+				if c == b {
+					at = i
+					break
+				}
+			}
+			beforeId = b.id
+		}
+		self.children.insert(at, child)
+		self.doc.op("i", self.id, child.id, beforeId)
+	}
+
+	pub mut fn remove(child *Elem) {
+		self.detach(child)
+		child.parent = None
+		self.doc.op("x", self.id, child.id)
+		if self.doc.live {
+			self.doc.forget(child)
+		}
+	}
+
+	mut fn detach(child *Elem) {
+		for i, c in self.children {
+			if c == child {
+				self.children.removeAt(i)
+				return
+			}
+		}
+	}
+
+	// html returns the element's children as HTML.
+	pub fn html() string {
+		var b strings.Builder
+		for c in self.children {
+			c.write(&b)
+		}
+		return b.string()
+	}
+
+	fn write(b *strings.Builder) {
+		match self.kind {
+			Text => b.writeString(escape(self.text, false)),
+			Raw => b.writeString(self.text),
+			Marker => {},
+			Element => {
+				b.writeString("<" + self.tag)
+				for a in self.attrs {
+					if self.tag == "textarea" && a.name == "value" {
+						continue
+					}
+					b.writeString(" " + a.name)
+					if a.value != "" {
+						b.writeString(`="` + escape(a.value, true) + `"`)
+					}
+				}
+				b.writeString(">")
+				if voidElements[self.tag] {
+					return
+				}
+				if self.tag == "textarea" {
+					b.writeString(escape(self.attr("value").unwrap(""), false))
+				}
+				for c in self.children {
+					c.write(b)
+				}
+				b.writeString("</" + self.tag + ">")
+			},
+		}
+	}
+}
+
+var voidElements = map<string, bool>({
+	"br": true, "hr": true, "img": true, "input": true, "link": true, "meta": true,
+})
+
+fn escape(s string, attr bool) string {
+	if !strings.containsAny(s, `&<>"`) {
+		return s
+	}
+	var b strings.Builder
+	for c in s {
+		switch c {
+		case '&':
+			b.writeString("&amp;")
+		case '<':
+			b.writeString("&lt;")
+		case '>':
+			b.writeString("&gt;")
+		case '"':
+			if attr {
+				b.writeString("&quot;")
+			} else {
+				b.writeRune(c)
+			}
+		default:
+			b.writeRune(c)
+		}
+	}
+	return b.string()
+}

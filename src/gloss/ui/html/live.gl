@@ -1,0 +1,231 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package html
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"gloss/ui"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+)
+
+// location is provided to a live interface: the path and query of the
+// page, such as "/todos?filter=done".
+pub var location = ui.key("html.location", "/")
+
+// serve returns a handler serving app live: each page view is a session
+// whose interface runs on the server, in a goroutine of its own, and is
+// shown in the browser by a small script applying the changes the server
+// sends, as Server-Sent Events; events in the browser are posted back.
+// The handler serves every path, and app can read the page's with
+// ui.use(html.location). Mount it at the root of a server: its own
+// requests are under /_gloss/.
+//
+//	http.listenAndServe(":8080", html.serve(app: app, title: "Todos"))
+pub fn serve(app fn() Node, title string = "", head string = "") http.Handler {
+	return &Live(app: app, title: title, head: head, sessions: {})
+}
+
+struct Session {
+	events sync.Channel<EventMsg>
+}
+
+// An EventMsg is an event posted by the browser.
+struct EventMsg {
+	pub id      int
+	pub kind    string
+	pub value   string
+	pub checked bool
+	pub key     string
+}
+
+struct Live {
+	app      fn () Node
+	title       string
+	head        string
+	mu          sync.Mutex
+	sessions    Map<string, *Session>
+
+	pub mut fn serveHTTP(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/_gloss/events":
+			self.stream(w, r)
+		case "/_gloss/event":
+			self.post(w, r)
+		default:
+			self.page(w, r)
+		}
+	}
+
+	mut fn page(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" {
+			http.error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.header().set("Content-Type", "text/html; charset=utf-8")
+		fmt.fprintf(w, `<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>%s</title>%s</head>
+<body><div id="gloss-root"></div><script data-session="%s">%s</script></body></html>
+`, escape(self.title, false), self.head, newSessionId(), client)
+	}
+
+	mut fn post(w http.ResponseWriter, r *http.Request) {
+		var msg EventMsg
+		if val err = json.newDecoder(r.Body).decode(&msg); err != nil {
+			http.error(w, "bad event", http.StatusBadRequest)
+			return
+		}
+		self.mu.lock()
+		val s = Map(self.sessions).get(r.URL.query().get("s"))
+		self.mu.unlock()
+		match s {
+			Some(s) => {
+				s.events.send(msg)
+				w.writeHeader(http.StatusNoContent)
+			},
+			None => http.error(w, "no such session", http.StatusGone),
+		}
+	}
+
+	// stream runs a session for as long as the browser is connected.
+	mut fn stream(w http.ResponseWriter, r *http.Request) {
+		val q = r.URL.query()
+		val id = q.get("s")
+		if id == "" {
+			http.error(w, "no session", http.StatusBadRequest)
+			return
+		}
+		val s = &Session(events: sync.Channel<EventMsg>(buffer: 64))
+		self.mu.lock()
+		self.sessions[id] = s
+		self.mu.unlock()
+		w.header().set("Content-Type", "text/event-stream")
+		w.header().set("Cache-Control", "no-cache")
+		val rc = http.newResponseController(w)
+		val send = (ops List<List<any>>) => {
+			if len(ops) == 0 {
+				return true
+			}
+			val data, err = json.marshal(ops)
+			if err != nil {
+				panic(err)
+			}
+			if val _, err = fmt.fprintf(w, "data: %s\n\n", data); err != nil {
+				return false
+			}
+			return rc.flush() == nil
+		}
+		// The request's context is done when the browser goes away.
+		val gone = sync.Channel<void>()
+		val done = r.Context().Done()
+		sync.spawnVoid(() => {
+			for _ in done {}
+			gone.close()
+		})
+		ui.withRuntime(ui.newRuntime(), () => {
+			self.run(s, gone, q.get("u"), send)
+			return 0
+		})
+		self.mu.lock()
+		delete(self.sessions, id)
+		self.mu.unlock()
+	}
+
+	// run mounts the app and handles the session's events until the
+	// browser goes away.
+	fn run(s *Session, gone sync.Channel<void>, path string, send fn(List<List<any>>) bool) {
+		val rt = ui.current()
+		val root = newRoot(true)
+		root.doc.op("z")
+		val dispose = ui.render(provide(location, path, component(self.app)), root)
+		defer dispose()
+		if !send(root.doc.takeOps()) {
+			return
+		}
+		for {
+			val alive = sync.select(
+				s.events.onReceive(e => {
+					if val Some(e) = e {
+						rt.batch(() => root.doc.dispatch(e.id, Event(kind: e.kind, value: e.value, checked: e.checked, key: e.key)))
+					}
+					return true
+				}),
+				rt.posted().onReceive(f => {
+					if val Some(f) = f {
+						rt.batch(f)
+					}
+					return true
+				}),
+				gone.onReceive(_ => false),
+				sync.after(15 * time.Second).onReceive(_ => {
+					root.doc.op("k") // keep-alive; finds a closed connection
+					return true
+				}),
+			)
+			if !alive || !send(root.doc.takeOps()) {
+				return
+			}
+		}
+	}
+}
+
+fn newSessionId() string {
+	val b = make([]byte, 16)
+	rand.read(b)
+	return hex.encodeToString(b)
+}
+
+// client is the script applying operations in the browser. An operation
+// is an array: [kind, id, ...].
+//
+//	c id tag        create an element      t id text    create a text
+//	m id            create a marker        h id html    create raw HTML
+//	s id text       set a text             a id k v     set an attribute
+//	r id k          remove an attribute    p id k v     set a property
+//	l id event      listen for an event    i p c b      insert c into p before b (0: last)
+//	x p c           remove c from p        z            reset    k   keep-alive
+var client = strings.trimSpace(`
+(() => {
+  const script = document.currentScript, session = script.dataset.session;
+  const root = document.getElementById("gloss-root");
+  let nodes = new Map([[0, root]]);
+  const make = (id, n) => { n.__gid = id; nodes.set(id, n); };
+  const drop = (n) => { nodes.delete(n.__gid); n.childNodes.forEach(drop); };
+  const post = (id, kind, e) => {
+    const t = e.target || {};
+    fetch("/_gloss/event?s=" + session, {method: "POST", body: JSON.stringify({
+      id, kind, value: t.value === undefined ? "" : String(t.value), checked: !!t.checked, key: e.key || ""})});
+  };
+  const apply = (o) => {
+    switch (o[0]) {
+    case "c": make(o[1], document.createElement(o[2])); break;
+    case "t": make(o[1], document.createTextNode(o[2])); break;
+    case "m": make(o[1], document.createComment("")); break;
+    case "h": { const t = document.createElement("template"); t.innerHTML = o[2];
+                make(o[1], t.content.childNodes.length === 1 ? t.content.firstChild : document.createElement("span")); break; }
+    case "s": nodes.get(o[1]).data = o[2]; break;
+    case "a": nodes.get(o[1]).setAttribute(o[2], o[3]); break;
+    case "r": nodes.get(o[1]).removeAttribute(o[2]); break;
+    case "p": { const n = nodes.get(o[1]); if (n[o[2]] !== o[3]) n[o[2]] = o[3]; break; }
+    case "l": { const id = o[1], kind = o[2];
+                nodes.get(id).addEventListener(kind, (e) => {
+                  if (kind === "submit" || (kind === "click" && e.currentTarget.tagName === "A")) e.preventDefault();
+                  post(id, kind, e);
+                }); break; }
+    case "i": nodes.get(o[1]).insertBefore(nodes.get(o[2]), o[3] ? nodes.get(o[3]) : null); break;
+    case "x": { const c = nodes.get(o[2]); c.remove(); drop(c); break; }
+    case "z": root.replaceChildren(); nodes = new Map([[0, root]]); break;
+    }
+  };
+  const es = new EventSource("/_gloss/events?s=" + session + "&u=" + encodeURIComponent(location.pathname + location.search));
+  es.onmessage = (m) => JSON.parse(m.data).forEach(apply);
+})();
+`)
