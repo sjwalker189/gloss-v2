@@ -1,0 +1,909 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package unified
+
+// This file writes a unit: a checked package as the unified IR v1's back
+// end compiles (glossc -glossunit=file), its export data and what only
+// the compiler reads: the objects' extensions (a function's body), the
+// package's declarations and its variables' initialization.
+//
+// Bodies are written from the syntax with what checking found
+// (check.Info), as v1's noder writes them from syntax and types2.
+
+import (
+	"../ast"
+	"../check"
+	"../cst"
+	"../syntax"
+	"../types"
+	"go/constant"
+	"internal/pkgbits"
+	"strings"
+)
+
+// A Unit is what writing a unit needs beyond the package: the syntax of
+// its functions and what checking found.
+pub struct Unit {
+	info  check.Info
+	// The declaration of each function and method, and its file's index.
+	decls Map<*types.Func, (ast.FnDecl, int)>
+}
+
+// writeUnit returns the unit of the checked package, whose files are in
+// dir.
+pub fn writeUnit(pkg *types.Package, info check.Info, dir string) string {
+	val u = &Unit(info: info, decls: {})
+	for i, f in info.files {
+		for d in f.root.decls() {
+			u.collect(pkg, d, i)
+		}
+	}
+	val x = &Exporter(pw: pkgbits.newPkgEncoder(version, -1), cur: pkg, pkgs: {}, objs: {}, typs: {}, strs: {}, bases: {}, dir: dir, builtin: false, unit: Some(u))
+	val pub_ = x.w(pkgbits.sectionMeta, pkgbits.syncPublic, &Dict(derivedIdx: {}))
+	val priv = x.w(pkgbits.sectionMeta, pkgbits.syncPrivate, &Dict(derivedIdx: {}))
+	pub_.pkg(Some(pkg))
+	if version.has(pkgbits.hasInit) {
+		pub_.e.bool(false)
+	}
+	var names List<string>
+	for n in pkg.scope.names() {
+		if val Some(o) = pkg.scope.lookup(n) {
+			if o.objName() == n {
+				names.push(n)
+			}
+		}
+	}
+	pub_.e.len(len(names))
+	for n in names {
+		pub_.obj(pkg.scope.lookup(n).unwrap(nil), nil)
+	}
+	pub_.e.sync(pkgbits.syncEOF)
+	pub_.e.flush()
+
+	priv.pkgInit(u, names)
+	priv.e.flush()
+
+	var b strings.Builder
+	x.pw.dumpTo(&b)
+	return b.string()
+}
+
+extend Unit {
+	// collect records the functions a declaration declares.
+	mut fn collect(pkg *types.Package, d ast.Decl, file int) {
+		match d {
+			Fn(fd) => if val Some(name) = fd.name() {
+				if val Some(o) = pkg.scope.lookup(name.text()) {
+					if val f, ok = o.(*types.Func); ok {
+						self.decls[f] = (fd, file)
+					}
+				}
+			},
+			Struct(sd) => self.methods(pkg, sd.name(), sd.methods(), file),
+			Enum(ed) => self.methods(pkg, ed.name(), ed.methods(), file),
+			Type(td) => self.methods(pkg, td.name(), td.methods(), file),
+			_ => {},
+		}
+	}
+
+	mut fn methods(pkg *types.Package, name ?cst.SyntaxToken, ms List<ast.FnDecl>, file int) {
+		if val Some(n) = name {
+			if val Some(o) = pkg.scope.lookup(n.text()) {
+				if val named, ok = o.objType().(*types.Named); ok {
+					for m in ms {
+						if val Some(mn) = m.name() {
+							if val Some(f) = named.method(mn.text()) {
+								self.decls[f] = (m, file)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+extend W {
+	mut fn funcExt(f *types.Func) {
+		val u = must(self.x.unit)
+		self.e.sync(pkgbits.syncFuncExt)
+		self.pragmaFlag(0)
+		self.linkname()
+		self.e.bool(false) // not a stub: the body follows
+		self.e.reloc(pkgbits.sectionBody, self.x.bodyIdx(u, f, self.dict))
+		self.e.sync(pkgbits.syncEOF)
+	}
+
+	mut fn typeExt() {
+		self.e.sync(pkgbits.syncTypeExt)
+		self.pragmaFlag(0)
+		self.e.int64(-1)
+		self.e.int64(-1)
+	}
+
+	mut fn varExt() {
+		self.e.sync(pkgbits.syncVarExt)
+		self.linkname()
+	}
+
+	mut fn linkname() {
+		self.e.sync(pkgbits.syncLinkname)
+		self.e.int64(-1)
+		self.e.string("")
+		self.e.bool(false)
+	}
+
+	mut fn pragmaFlag(p int) {
+		self.e.sync(pkgbits.syncPragma)
+		self.e.int(p)
+	}
+
+	// pkgInit writes the private root: cgo pragmas, the order variables
+	// are initialized in, and the package's declarations.
+	mut fn pkgInit(u *Unit, names List<string>) {
+		self.e.len(0) // cgo pragmas
+		self.e.len(0) // initialization: not yet
+		self.e.sync(pkgbits.syncDecls)
+		for n in names {
+			val o = self.x.cur.scope.lookup(n).unwrap(nil)
+			switch typeof(o) {
+			case *types.Func:
+				if len(o.sig.tparams) == 0 {
+					self.e.code(declFunc)
+					self.declNames(o)
+				}
+			case *types.Var:
+				self.e.code(declVar)
+				self.declNames(o)
+				self.e.len(0) // embeds
+			case *types.Const:
+				self.e.code(declOther)
+				self.declNames(o)
+			case *types.TypeName:
+				if val named, ok = o.objType().(*types.Named); ok && len(named.tparams) == 0 {
+					if val i, ok = named.underlying().(*types.Interface); ok && !isMethodSet(i) {
+						continue // a constraint
+					}
+					self.e.code(declOther)
+					self.declNames(o)
+					for m in named.methods {
+						self.e.code(declMethod)
+						self.typ(named)
+						self.ident(pkgbits.syncSelector, m.pkg, goName(m.name, m.pub_))
+					}
+				}
+			}
+		}
+		self.e.code(declEnd)
+		self.e.sync(pkgbits.syncEOF)
+	}
+
+	mut fn declNames(o types.Object) {
+		self.e.sync(pkgbits.syncDeclNames)
+		self.e.len(1)
+		self.e.sync(pkgbits.syncDeclName)
+		self.obj(o, nil)
+	}
+}
+
+extend Exporter {
+	// bodyIdx writes a function's body.
+	mut fn bodyIdx(u *Unit, f *types.Func, dict *Dict) pkgbits.Index {
+		val w = self.w(pkgbits.sectionBody, pkgbits.syncFuncBody, dict)
+		w.fallback = f.pos
+		val b = &B(w: w, u: u, file: 0, sig: f.sig, locals: {})
+		b.declareParams(f.sig)
+		match u.decls.get(f) {
+			Some((d, file)) => {
+				b.file = file
+				match d.body() {
+					Some(body) => {
+						w.e.bool(true)
+						b.stmts(body.stmts())
+						b.pos(body.syntax().end() - 1)
+					},
+					None => w.e.bool(false),
+				}
+			},
+			None => w.e.bool(false),
+		}
+		return w.e.flush()
+	}
+}
+
+// A B writes a function body.
+struct B {
+	w      *W
+	u      *Unit
+	file   int
+	sig    *types.Signature
+	locals Map<*types.Var, int>
+
+	mut fn fail(n cst.Node, what string) {
+		val f = self.u.info.files[self.file]
+		panic(`${f.pos(n.start())}: unified: ${what} not written yet: ${n.text()}`)
+	}
+
+	// pos writes the position of a byte offset of the file.
+	mut fn pos(off u32) {
+		self.w.pos(self.u.info.files[self.file].pos(off))
+	}
+
+	mut fn posOf(n cst.Node) {
+		self.pos(n.start())
+	}
+
+	mut fn key(n cst.Node) check.NodeKey {
+		return check.NodeKey(file: self.file, start: n.start(), end: n.end(), kind: n.kind())
+	}
+
+	mut fn tokKey(t cst.SyntaxToken) check.NodeKey {
+		return check.NodeKey(file: self.file, start: t.start(), end: t.end(), kind: cst.NodeKind.Error)
+	}
+
+	// tv returns what checking found an expression is.
+	mut fn tv(e ast.Expr) check.TypeAndMode {
+		match self.u.info.types.get(self.key(e.syntax())) {
+			Some(t) => return t,
+			None => {
+				self.fail(e.syntax(), "an expression checking recorded no type for")
+				panic("unreachable")
+			},
+		}
+	}
+
+	mut fn typeOf(e ast.Expr) types.Type {
+		val t = self.tv(e)
+		if val Some(c) = self.u.info.implicit.get(self.key(e.syntax())) {
+			if c.kind == check.ConversionKind.FromUntyped {
+				return c.to
+			}
+		}
+		return t.typ
+	}
+
+	mut fn use(t cst.SyntaxToken) ?types.Object {
+		return self.u.info.uses.get(self.tokKey(t))
+	}
+
+	mut fn def(t cst.SyntaxToken) ?types.Object {
+		return self.u.info.defs.get(self.tokKey(t))
+	}
+
+	// Locals.
+
+	mut fn declareParams(sig *types.Signature) {
+		if val Some(r) = sig.recv {
+			self.addLocal(r)
+		}
+		for p in sig.params {
+			self.addLocal(p)
+		}
+		for r in sig.results {
+			self.addLocal(r)
+		}
+	}
+
+	mut fn addLocal(v *types.Var) {
+		val idx = len(self.locals)
+		self.w.e.sync(pkgbits.syncAddLocal)
+		if self.w.x.pw.syncMarkers() {
+			self.w.e.int(idx)
+		}
+		// varDictIndex: not a derived type
+		val r = self.w.x.typIdx(v.typ, self.w.dict)
+		if self.w.e.bool(r.derived) {
+			self.fail(cst.Node(), "a local of a derived type")
+		}
+		self.locals[v] = idx
+	}
+
+	mut fn useLocal(v *types.Var) {
+		self.w.e.sync(pkgbits.syncUseObjLocal)
+		match self.locals.get(v) {
+			Some(idx) => {
+				self.w.e.bool(true)
+				self.w.e.len(idx)
+			},
+			None => panic(`unified: closure variable ${v.name} not written yet`),
+		}
+	}
+
+	mut fn openScope(off u32) {
+		self.w.e.sync(pkgbits.syncOpenScope)
+		self.pos(off)
+	}
+
+	mut fn closeScope(off u32) {
+		self.w.e.sync(pkgbits.syncCloseScope)
+		self.pos(off)
+		self.closeAnotherScope()
+	}
+
+	mut fn closeAnotherScope() {
+		self.w.e.sync(pkgbits.syncCloseAnotherScope)
+	}
+
+	// Statements.
+
+	mut fn stmts(ss List<ast.Stmt>) {
+		self.w.e.sync(pkgbits.syncStmts)
+		for s in ss {
+			self.stmt1(s)
+		}
+		self.w.e.code(stmtEnd)
+		self.w.e.sync(pkgbits.syncStmtsEnd)
+	}
+
+	mut fn optStmt(s ?ast.Stmt) {
+		match s {
+			Some(st) => self.stmts([st]),
+			None => self.stmts(nil),
+		}
+	}
+
+	mut fn stmt1(s ast.Stmt) {
+		match s {
+			Expr(es) => if val Some(e) = es.expr() {
+				self.w.e.code(stmtExpr)
+				self.expr(e)
+			},
+			Block(bl) => {
+				self.w.e.code(stmtBlock)
+				self.block(bl)
+			},
+			Declare(d) => self.declare(d),
+			Assign(a) => self.assignStmt(a),
+			IncDec(st) => {
+				self.w.e.code(stmtIncDec)
+				self.op(switch { case must(st.op()).text() == "++": opAdd; default: opSub })
+				self.expr(must(st.target()))
+				self.posOf(st.syntax())
+			},
+			Return(r) => {
+				self.w.e.code(stmtReturn)
+				self.posOf(r.syntax())
+				val results = self.sig.results
+				self.multiExpr(r.syntax(), i => Some(results[i].typ), r.values())
+			},
+			If(st) => {
+				self.w.e.code(stmtIf)
+				self.ifStmt(st)
+			},
+			For(st) => {
+				self.w.e.code(stmtFor)
+				self.forStmt(st)
+			},
+			Break(j) => self.branch(j, opBreak),
+			Continue(j) => self.branch(j, opContinue),
+			_ => self.fail(s.syntax(), "a statement"),
+		}
+	}
+
+	mut fn branch(j ast.JumpStmt, op int) {
+		self.w.e.code(stmtBranch)
+		self.posOf(j.syntax())
+		self.op(op)
+		self.w.e.sync(pkgbits.syncOptLabel)
+		match j.label() {
+			Some(l) => {
+				self.w.e.bool(true)
+				self.w.e.sync(pkgbits.syncLabel)
+				self.w.e.string(l.text())
+			},
+			None => self.w.e.bool(false),
+		}
+	}
+
+	mut fn block(bl ast.Block) {
+		self.w.e.sync(pkgbits.syncBlockStmt)
+		self.openScope(bl.syntax().start())
+		self.stmts(bl.stmts())
+		self.closeScope(bl.syntax().end() - 1)
+	}
+
+	// declare writes val x = e and var x T = e.
+	mut fn declare(d ast.DeclareStmt) {
+		if val Some(_) = d.listPattern() {
+			self.fail(d.syntax(), "a pattern declaration")
+		}
+		val targets = d.targets()
+		val values = d.values()
+		var vars List<*types.Var>
+		var consts = true
+		for t in targets {
+			if val Name(n) = t {
+				if val Some(tok) = n.name() {
+					match self.def(tok) {
+						Some(o) => {
+							if val v, ok = o.(*types.Var); ok {
+								vars.push(v)
+								consts = false
+							}
+						},
+						None => {
+							if tok.text() != "_" {
+								self.fail(d.syntax(), "a declaration whose name checking didn't record")
+							}
+							vars.push(&types.Var(name: "_", typ: types.Invalid))
+							consts = false
+						},
+					}
+				}
+			} else {
+				self.fail(d.syntax(), "a declaration of a target other than a name")
+			}
+		}
+		if consts {
+			return // val n = 4: a constant, nothing to run
+		}
+		self.w.e.code(stmtAssign)
+		self.posOf(d.syntax())
+		self.w.e.len(len(vars))
+		for v in vars {
+			if v.name == "_" {
+				self.w.e.code(assignBlank)
+				continue
+			}
+			self.w.e.code(assignDef)
+			self.w.pos(v.pos)
+			self.w.ident(pkgbits.syncLocalIdent, v.pkg, v.name)
+			self.w.typ(v.typ)
+			self.addLocal(v)
+		}
+		if len(values) == 0 {
+			// var x T: its zero value.
+			self.w.e.sync(pkgbits.syncMultiExpr)
+			self.w.e.bool(false)
+			self.w.e.len(len(vars))
+			for v in vars {
+				self.w.e.code(exprZero)
+				self.posOf(d.syntax())
+				self.w.typ(v.typ)
+			}
+			return
+		}
+		self.multiExpr(d.syntax(), i => switch { case vars[i].name == "_": Option<types.Type>.None; default: Some(vars[i].typ) }, values)
+	}
+
+	mut fn assignStmt(a ast.AssignStmt) {
+		val opTok = must(a.op())
+		val targets = a.targets()
+		val values = a.values()
+		if opTok.text() != "=" {
+			self.w.e.code(stmtAssignOp)
+			self.op(binaryOp(strings.trimSuffix(opTok.text(), "=")))
+			self.expr(targets[0])
+			self.posOf(a.syntax())
+			val t = self.typeOf(targets[0])
+			val shift = opTok.text() == "<<=" || opTok.text() == ">>="
+			self.convExpr(switch { case shift: Option<types.Type>.None; default: Some(t) }, values[0], true)
+			return
+		}
+		self.w.e.code(stmtAssign)
+		self.posOf(a.syntax())
+		self.w.e.len(len(targets))
+		var dsts List<?types.Type>
+		for t in targets {
+			if val Name(n) = t {
+				if must(n.name()).text() == "_" {
+					self.w.e.code(assignBlank)
+					dsts.push(None)
+					continue
+				}
+			}
+			self.w.e.code(assignExpr)
+			self.expr(t)
+			dsts.push(Some(self.typeOf(t)))
+		}
+		self.multiExpr(a.syntax(), i => dsts[i], values)
+	}
+
+	mut fn ifStmt(st ast.IfStmt) {
+		if val Some(_) = st.binding() {
+			self.fail(st.syntax(), "if val")
+		}
+		self.w.e.sync(pkgbits.syncIfStmt)
+		self.openScope(st.syntax().start())
+		self.posOf(st.syntax())
+		self.optStmt(ifInit(st))
+		self.expr(must(st.condition()))
+		self.w.e.int(0) // not statically known
+		self.block(must(st.then()))
+		match st.elseIf() {
+			Some(ei) => {
+				self.w.e.sync(pkgbits.syncStmts)
+				self.w.e.code(stmtIf)
+				self.ifStmt(ei)
+				self.w.e.code(stmtEnd)
+				self.w.e.sync(pkgbits.syncStmtsEnd)
+			},
+			None => match st.elseBlock() {
+				Some(eb) => {
+					self.w.e.sync(pkgbits.syncStmts)
+					self.w.e.code(stmtBlock)
+					self.block(eb)
+					self.w.e.code(stmtEnd)
+					self.w.e.sync(pkgbits.syncStmtsEnd)
+				},
+				None => self.stmts(nil),
+			},
+		}
+		self.closeAnotherScope()
+	}
+
+	mut fn forStmt(st ast.ForStmt) {
+		if st.isRange() {
+			self.fail(st.syntax(), "a range loop")
+		}
+		self.w.e.sync(pkgbits.syncForStmt)
+		self.openScope(st.syntax().start())
+		self.w.e.bool(false) // not a range
+		self.posOf(st.syntax())
+		self.optStmt(forInit(st))
+		self.optExpr(st.condition())
+		self.optStmt(st.post())
+		self.block(must(st.body()))
+		self.w.e.bool(true) // a variable per iteration
+		self.closeAnotherScope()
+	}
+
+	mut fn op(op int) {
+		self.w.e.sync(pkgbits.syncOp)
+		self.w.e.len(op)
+	}
+
+	// Expressions.
+
+	mut fn optExpr(e ?ast.Expr) {
+		match e {
+			Some(x) => {
+				self.w.e.bool(true)
+				self.expr(x)
+			},
+			None => self.w.e.bool(false),
+		}
+	}
+
+	// multiExpr writes the values of an assignment, return or call, each
+	// converted to the type dst gives (None: as it is).
+	mut fn multiExpr(at cst.Node, dst fn(int) ?types.Type, values List<ast.Expr>) {
+		self.w.e.sync(pkgbits.syncMultiExpr)
+		if len(values) == 1 {
+			if val _, ok = self.tv(values[0]).typ.(*types.Tuple); ok && self.tv(values[0]).mode != check.Mode.Value {
+				self.fail(at, "a multi-valued call's values")
+			}
+		}
+		self.w.e.bool(false) // N:N
+		self.w.e.len(len(values))
+		for i, v in values {
+			self.convExpr(dst(i), v, true)
+		}
+	}
+
+	// convExpr writes e converted to dst: implicitly (an assignment's
+	// conversion) or explicitly.
+	mut fn convExpr(dst ?types.Type, e ast.Expr, implicit bool) {
+		val src = self.typeOf(e)
+		val d = dst ?? src
+		val identical = types.identical(src, d)
+		if implicit && identical {
+			self.expr(e)
+			return
+		}
+		if val _, ok = d.underlying().(*types.Union); ok {
+			self.fail(e.syntax(), "a union value")
+		}
+		self.w.e.code(exprConvert)
+		self.w.e.bool(implicit)
+		self.w.typ(d)
+		self.posOf(e.syntax())
+		self.convRTTI(src, d)
+		self.w.e.bool(false) // not to a type parameter
+		self.w.e.bool(identical)
+		self.expr(e)
+	}
+
+	mut fn convRTTI(src, dst types.Type) {
+		self.w.e.sync(pkgbits.syncConvRTTI)
+		self.rtype(src)
+		self.rtype(dst)
+		self.w.e.bool(false) // no derived itab
+	}
+
+	mut fn rtype(t types.Type) {
+		val r = self.w.x.typIdx(defaultType(t), self.w.dict)
+		self.w.e.sync(pkgbits.syncRType)
+		if self.w.e.bool(r.derived) {
+			panic("unified: a derived runtime type not written yet")
+		}
+		self.w.e.sync(pkgbits.syncType)
+		self.w.e.bool(false)
+		self.w.e.reloc(pkgbits.sectionType, r.idx)
+	}
+
+	mut fn expr(e ast.Expr) {
+		if val Paren(p) = e {
+			self.expr(must(p.inner()))
+			return
+		}
+		val tv = self.tv(e)
+		if val Some(v) = tv.val {
+			self.w.e.code(exprConst)
+			self.posOf(e.syntax())
+			self.w.typ(idealType(self.typeOf(e), v))
+			self.w.e.value(v)
+			return
+		}
+		match e {
+			Name(n) => {
+				val tok = must(n.name())
+				match self.use(tok) {
+					Some(o) => self.objExpr(o, e),
+					None => self.fail(e.syntax(), "a name checking didn't resolve"),
+				}
+			},
+			Field(f) => self.fieldExpr(f),
+			Call(c) => self.call(c),
+			Binary(b) => self.binary(b),
+			Prefix(p) => {
+				val opTok = must(p.op())
+				self.w.e.code(exprUnaryOp)
+				self.op(unaryOp(opTok.text()))
+				self.posOf(e.syntax())
+				self.expr(must(p.operand()))
+			},
+			Index(ix) => {
+				val base = must(ix.base())
+				val bt = self.typeOf(base)
+				self.w.e.code(exprIndex)
+				self.expr(base)
+				self.posOf(e.syntax())
+				if val m, ok = bt.underlying().(*types.MapType); ok {
+					self.convExpr(Some(m.key), must(ix.index()), true)
+					self.rtype(bt)
+				} else {
+					self.convExpr(None, must(ix.index()), true)
+				}
+			},
+			_ => self.fail(e.syntax(), "an expression"),
+		}
+	}
+
+	// objExpr writes a name denoting o.
+	mut fn objExpr(o types.Object, e ast.Expr) {
+		if val v, ok = o.(*types.Var); ok && !isGlobal(v) {
+			self.w.e.code(exprLocal)
+			self.useLocal(v)
+			return
+		}
+		if val _, ok = o.(*types.Func); ok || isGlobalObj(o) {
+			if val f, ok = o.(*types.Func); ok && len(f.sig.tparams) > 0 {
+				self.fail(e.syntax(), "a generic function's instance")
+			}
+			self.w.e.code(exprGlobal)
+			self.w.obj(o, nil)
+			return
+		}
+		self.fail(e.syntax(), "a name")
+	}
+
+	mut fn fieldExpr(f ast.FieldExpr) {
+		val base = must(f.base())
+		val name = must(f.field())
+		// pkg.Name
+		if val Name(n) = base {
+			if val Some(o) = self.use(must(n.name())) {
+				if val pn, ok = o.(*types.PkgName); ok {
+					match pn.imported.scope.lookup(name.text()) {
+						Some(m) => self.objExpr(m, ast.Expr.Field(f)),
+						None => self.fail(f.syntax(), "a package member"),
+					}
+					return
+				}
+			}
+		}
+		val bt = self.typeOf(base)
+		match types.lookup(bt, name.text()) {
+			FieldSel(fld, _) => {
+				self.w.e.code(exprFieldVal)
+				self.expr(base)
+				self.posOf(f.syntax())
+				self.w.ident(pkgbits.syncSelector, fld.pkg, fieldName(fld))
+			},
+			MethodSel(_, _) => self.fail(f.syntax(), "a method value"),
+			NoSel => self.fail(f.syntax(), "a selector checking didn't resolve"),
+		}
+	}
+
+	mut fn binary(b ast.BinaryExpr) {
+		val x = must(b.lhs())
+		val y = must(b.rhs())
+		val opText = must(b.op()).text()
+		val op = binaryOp(opText)
+		if op == 0 {
+			self.fail(b.syntax(), `the operator ${opText}`)
+		}
+		var common = Option<types.Type>.None
+		if opText != "<<" && opText != ">>" {
+			val xt = self.typeOf(x)
+			val yt = self.typeOf(y)
+			common = Some(switch { case types.isUntyped(xt): yt; default: xt })
+		}
+		self.w.e.code(exprBinaryOp)
+		self.op(op)
+		self.convExpr(common, x, true)
+		self.posOf(b.syntax())
+		self.convExpr(common, y, true)
+	}
+
+	mut fn call(c ast.CallExpr) {
+		val callee = must(c.callee())
+		val ctv = self.tv(callee)
+		val args = c.args()
+		if ctv.mode == check.Mode.TypeExpr {
+			// A conversion: T(x).
+			if len(args) != 1 {
+				self.fail(c.syntax(), "a constructor")
+			}
+			self.convExpr(Some(ctv.typ), must(args[0].value()), false)
+			return
+		}
+		if ctv.mode == check.Mode.BuiltinMode {
+			self.fail(c.syntax(), "a builtin's call")
+		}
+		val sig, isSig = ctv.typ.underlying().(*types.Signature)
+		if !isSig {
+			self.fail(c.syntax(), "a call of a non-function")
+		}
+		self.w.e.code(exprCall)
+		// Method calls: x.m(...)
+		if val Field(f) = callee {
+			val base = must(f.base())
+			var isPkg = false
+			if val Name(n) = base {
+				if val Some(o) = self.use(must(n.name())) {
+					if val _, ok = o.(*types.PkgName); ok {
+						isPkg = true
+					}
+				}
+			}
+			if !isPkg {
+				if val MethodSel(_, _) = types.lookup(self.typeOf(base), must(f.field()).text()) {
+					self.fail(c.syntax(), "a method call")
+				}
+			}
+		}
+		self.w.e.bool(false) // not a method call
+		self.w.e.bool(false) // not an instance
+		self.expr(callee)
+		self.posOf(c.syntax())
+		var hasDots = false
+		var values List<ast.Expr>
+		for a in args {
+			if val Some(_) = a.label() {
+				self.fail(c.syntax(), "a labeled argument")
+			}
+			match a.value() {
+				Some(Spread(s)) => {
+					hasDots = true
+					values.push(must(s.value()))
+				},
+				Some(v) => values.push(v),
+				None => {},
+			}
+		}
+		val params = sig.params
+		self.multiExpr(c.syntax(), i => {
+			if sig.variadic && !hasDots && i >= len(params) - 1 {
+				return Some(must(sliceElemOf(params[len(params) - 1].typ)))
+			}
+			return Some(params[i].typ)
+		}, values)
+		self.w.e.bool(hasDots)
+	}
+}
+
+// isGlobal reports whether a variable is a package's.
+fn isGlobal(v *types.Var) bool {
+	if val Some(p) = v.pkg {
+		return p.scope.lookup(v.name) == Some<types.Object>(v)
+	}
+	return false
+}
+
+fn isGlobalObj(o types.Object) bool {
+	if val v, ok = o.(*types.Var); ok {
+		return isGlobal(v)
+	}
+	return true
+}
+
+fn sliceElemOf(t types.Type) ?types.Type {
+	if val s, ok = t.underlying().(*types.Slice); ok {
+		return Some(s.elem)
+	}
+	return None
+}
+
+// defaultType returns the default type of an untyped type.
+fn defaultType(t types.Type) types.Type {
+	if val b, ok = t.(*types.Basic); ok {
+		return match b.kind {
+			UntypedBool => types.Bool,
+			UntypedInt => types.Int,
+			UntypedRune => types.I32,
+			UntypedFloat => types.F64,
+			UntypedString => types.String,
+			_ => t,
+		}
+	}
+	return t
+}
+
+// idealType returns the type a constant is written with: an untyped one
+// gets a typed one, as v1's noder does.
+fn idealType(t types.Type, v constant.Value) types.Type {
+	if val b, ok = t.(*types.Basic); ok {
+		return match b.kind {
+			UntypedInt | UntypedFloat => switch {
+				case constant.sign(constant.toInt(v)) < 0: types.Int
+				default: types.Uint
+			},
+			UntypedBool => types.Bool,
+			UntypedString => types.String,
+			UntypedRune => types.I32,
+			_ => t,
+		}
+	}
+	return t
+}
+
+fn must<T any>(o ?T) T {
+	match o {
+		Some(v) => return v,
+		None => panic("unified: missing syntax"),
+	}
+}
+
+// ifInit and forInit are IfStmt.init and ForStmt.init, which v1 doesn't
+// export (a method named init).
+fn ifInit(st ast.IfStmt) ?ast.Stmt {
+	val n = st.syntax()
+	if !n.hasToken(syntax.TokenKind.SemiColon) {
+		return None
+	}
+	for c in n.children() {
+		if c.kind() == cst.NodeKind.Block {
+			break
+		}
+		return ast.stmt(c)
+	}
+	return None
+}
+
+fn forInit(st ast.ForStmt) ?ast.Stmt {
+	val n = st.syntax()
+	if !n.hasToken(syntax.TokenKind.SemiColon) {
+		for c in n.children() {
+			if c.kind() == cst.NodeKind.Block {
+				break
+			}
+			if c.kind() == cst.NodeKind.DeclareStmt || c.kind() == cst.NodeKind.AssignStmt {
+				return ast.stmt(c)
+			}
+		}
+		return None
+	}
+	for el in n.elements() {
+		match el {
+			ChildToken(t) => if t.kind() == syntax.TokenKind.SemiColon {
+				return None
+			},
+			ChildNode(c) => return ast.stmt(c),
+		}
+	}
+	return None
+}
