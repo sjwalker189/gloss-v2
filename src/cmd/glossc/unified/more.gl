@@ -13,6 +13,7 @@ import (
 	"../types"
 	"go/constant"
 	"internal/pkgbits"
+	"strings"
 )
 
 extend B {
@@ -137,10 +138,21 @@ extend B {
 					return
 				}
 			}
-			if len(args) == 0 {
-				self.w.e.code(exprZero)
+			if val _, ok = t.underlying().(*types.Chan); ok {
+				// Channel<T>(n): a new channel.
+				self.w.e.code(exprMake)
 				self.posOf(c.syntax())
-				self.w.typ(t)
+				self.exprType(t, c.syntax())
+				self.w.e.sync(pkgbits.syncExprs)
+				self.w.e.len(len(args))
+				for a in args {
+					self.convExpr(Some<types.Type>(types.Int), must(a.value()), true)
+				}
+				self.rtype(t)
+				return
+			}
+			if len(args) == 0 {
+				self.zeroValue(t, c.syntax())
 				return
 			}
 			if len(args) != 1 {
@@ -259,7 +271,8 @@ extend B {
 				None => {},
 			}
 		}
-		if len(labeled) == 0 && !params.any(p => p.hasDefault) {
+		val missingVoid = !sig.variadic && len(positional) < len(params) && params[len(positional):].concat().all(p => isVoid(p.typ))
+		if len(labeled) == 0 && !params.any(p => p.hasDefault) && !missingVoid {
 			self.multiExpr(c.syntax(), i => {
 				if sig.variadic && !hasDots && i >= len(params) - 1 {
 					return Some(must(sliceElemOf(params[len(params) - 1].typ)))
@@ -295,6 +308,11 @@ extend B {
 			val label = switch { case len(p.name) > 0 && p.name[len(p.name) - 1] == '_': p.name[:len(p.name) - 1]; default: p.name }
 			if val Some(v) = labeled.get(label) ?? labeled.get(p.name) {
 				self.convExpr(Some(p.typ), v, true)
+				continue
+			}
+			if isVoid(p.typ) {
+				// Ok(): a void value.
+				self.zeroValue(p.typ, c.syntax())
 				continue
 			}
 			self.defaultArg(c, i, p, decl)
@@ -1102,5 +1120,141 @@ extend B {
 				None => return None,
 			}
 		}
+	}
+}
+
+extend B {
+	// templateLit writes `a${x}b`: "a" + str(x) + "b", each value
+	// formatted as v1 does (strings as they are, basic values with the
+	// prelude's Gloss_strInt and the like, others with Gloss_str).
+	mut fn templateLit(t cst.Node, parts List<cst.SyntaxToken>, values List<ast.Expr>) {
+		var pieces List<fn()> = nil
+		for i, p in parts {
+			var text = p.text()
+			text = strings.trimPrefix(text, "`")
+			text = strings.trimPrefix(text, "}")
+			text = strings.trimSuffix(text, "`")
+			text = strings.trimSuffix(text, "${")
+			if text != "" || len(values) == 0 {
+				val s = text
+				pieces.push(() => {
+					self.w.e.code(exprConst)
+					self.posOf(t)
+					self.w.typ(types.String)
+					self.w.e.value(constant.makeString(s))
+				})
+			}
+			if i < len(values) {
+				val x = values[i]
+				pieces.push(() => self.templateString(x))
+			}
+		}
+		self.writeConcat(pieces, t)
+	}
+
+	mut fn writeConcat(pieces List<fn()>, at cst.Node) {
+		if len(pieces) == 1 {
+			pieces[0]()
+			return
+		}
+		// Left to right: ((a + b) + c).
+		self.w.e.code(exprBinaryOp)
+		self.op(opAdd)
+		self.writeConcat(pieces[:len(pieces) - 1].concat(), at)
+		self.posOf(at)
+		pieces[len(pieces) - 1]()
+	}
+
+	mut fn templateString(x ast.Expr) {
+		val t = defaultType(self.typeOf(x))
+		if types.identical(t, types.String) {
+			self.convExpr(Some(t), x, true)
+			return
+		}
+		var helper = "Gloss_str"
+		var to = Option<types.Type>.None
+		var hasMethods = false
+		if val n, ok = types.unalias(t).(*types.Named); ok {
+			hasMethods = len(n.allMethods()) > 0
+		}
+		if val b, ok = t.underlying().(*types.Basic); ok && !hasMethods {
+			switch b.kind {
+			case types.BasicKind.String:
+				self.convExpr(Some<types.Type>(types.String), x, false)
+				return
+			case types.BasicKind.Bool:
+				helper = "Gloss_strBool"
+				to = Some<types.Type>(types.Bool)
+			case types.BasicKind.Uint, types.BasicKind.U8, types.BasicKind.U16, types.BasicKind.U32, types.BasicKind.U64, types.BasicKind.Uintptr:
+				helper = "Gloss_strUint"
+				to = Some<types.Type>(types.U64)
+			case types.BasicKind.Int, types.BasicKind.I8, types.BasicKind.I16, types.BasicKind.I32, types.BasicKind.I64:
+				helper = "Gloss_strInt"
+				to = Some<types.Type>(types.I64)
+			case types.BasicKind.F32:
+				helper = "Gloss_strFloat32"
+				to = Some<types.Type>(types.F32)
+			case types.BasicKind.F64:
+				helper = "Gloss_strFloat64"
+				to = Some<types.Type>(types.F64)
+			default:
+			}
+		}
+		val f = must(self.preludeObj(helper)).(*types.Func)
+		val pt = f.sig.params[0].typ
+		self.callFunc(f, x.syntax(), () => {
+			match to {
+				Some(tt) => {
+					if types.identical(t, tt) {
+						self.convExpr(Some(pt), x, true)
+					} else {
+						self.convExpr(Some(tt), x, false)
+					}
+				},
+				None => self.convExpr(Some(pt), x, true),
+			}
+		})
+	}
+
+	// callFunc writes f(arg).
+	mut fn callFunc(f *types.Func, at cst.Node, arg fn()) {
+		self.w.e.code(exprCall)
+		self.w.e.bool(false)
+		self.w.e.bool(false)
+		self.w.e.code(exprGlobal)
+		self.w.obj(f, nil)
+		self.posOf(at)
+		self.w.e.sync(pkgbits.syncMultiExpr)
+		self.w.e.bool(false)
+		self.w.e.len(1)
+		arg()
+		self.w.e.bool(false)
+	}
+}
+
+// isVoid reports whether t is void, the unit type.
+fn isVoid(t types.Type) bool {
+	if val s, ok = t.underlying().(*types.Struct); ok {
+		return len(s.fields) == 0
+	}
+	return false
+}
+
+extend B {
+	// zeroValue writes the zero value of t: T{} for a struct, an array
+	// (enums, unions and tuples are structs), or the zero of another type.
+	mut fn zeroValue(t types.Type, at cst.Node) {
+		switch typeof(t.underlying()) {
+		case *types.Struct, *types.Array, *types.Enum, *types.Union, *types.Tuple:
+			self.w.e.code(exprCompLit)
+			self.w.e.sync(pkgbits.syncCompLit)
+			self.posOf(at)
+			self.w.typ(t)
+			self.w.e.int(0)
+			return
+		}
+		self.w.e.code(exprZero)
+		self.posOf(at)
+		self.w.typ(t)
 	}
 }
