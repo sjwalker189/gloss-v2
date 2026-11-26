@@ -131,6 +131,25 @@ Fuzz the parser against v1's, as glosstool already does.
 - glossc's front end is no slower than syntax + types2 + writer for the
   same packages.
 
+**Status (2026-11-27):** the correctness gates pass; the speed gate
+doesn't yet.
+- test/gloss: 59 of 59 run programs match (`GLOSSSURVEY=1 gloss test -run
+  UnitSurvey ./unified` in cmd/glossc).
+- byexample: 80 of 80 runnable examples match v1's output
+  (`GLOSSBYEXAMPLE=1 gloss test -run ByExample ./unified`).
+- gloss/std: 18 of 18 packages' tests pass compiled by glossc's front end
+  (`misc/gloss/frontend-test.sh`). It runs glossc with `GLOSSFRONT`, which
+  makes glossc check the named packages itself and hand the unit to v1's
+  back end with `-glossunit`.
+- Speed, over gloss/std (`GLOSSFRONTTIME`, compared with v1's `-bench`
+  fe:parse): glossc's front end takes about 670ms, and reading its units
+  about 140ms. v1's syntax + types2 + writer + reader take 155ms, so
+  glossc is about 5× slower. The writer is about 60% of that time, the
+  checker about 30%. `GLOSSFRONTPROF` and `TestWriteBench` (UNITBENCH)
+  profile it.
+- Decisions still open: generics and enum layout. The writer keeps v1's
+  enum layout and Go's shaped generics.
+
 ### M3: Translate the back end
 
 Run `glosstool port` over the back-end packages, in dependency order:
