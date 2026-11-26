@@ -33,8 +33,20 @@ pub fn serve(app fn() Node, title string = "", head string = "") http.Handler {
 	return &Live(app: app, title: title, head: head, sessions: {})
 }
 
+// A Session is one page view: its interface runs in a goroutine of its
+// own, from the request for the page until the browser goes away.
 struct Session {
-	events sync.Channel<EventMsg>
+	events sync.Channel<EventMsg>           // posted by the browser
+	out    sync.Channel<List<List<any>>>    // batches of operations, for the stream
+	attach sync.Channel<sync.Channel<void>> // a stream connecting, with what closes when it goes
+}
+
+fn newSession() *Session {
+	return &Session(
+		events: sync.Channel<EventMsg>(buffer: 64),
+		out: sync.Channel<List<List<any>>>(buffer: 256),
+		attach: sync.Channel<sync.Channel<void>>(buffer: 1),
+	)
 }
 
 // An EventMsg is an event posted by the browser.
@@ -64,17 +76,26 @@ struct Live {
 		}
 	}
 
+	// page starts a session and serves the page as its interface is
+	// first rendered; the script then attaches to it (hydration).
 	mut fn page(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" {
 			http.error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		val id = newSessionId()
+		val s = self.start(id, r.URL.requestURI(), true)
+		val body = s.out.receive().unwrap([]) // the first batch: the HTML
+		var html = ""
+		if len(body) > 0 && len(body[0]) > 1 {
+			html = body[0][1].(string)
+		}
 		w.header().set("Content-Type", "text/html; charset=utf-8")
 		fmt.fprintf(w, `<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>%s</title>%s</head>
-<body><div id="gloss-root"></div><script data-session="%s">%s</script></body></html>
-`, escape(self.title, false), self.head, newSessionId(), client)
+<body><div id="gloss-root">%s</div><script data-session="%s">%s</script></body></html>
+`, escape(self.title, false), self.head, html, id, client)
 	}
 
 	mut fn post(w http.ResponseWriter, r *http.Request) {
@@ -83,10 +104,7 @@ struct Live {
 			http.error(w, "bad event", http.StatusBadRequest)
 			return
 		}
-		self.mu.lock()
-		val s = Map(self.sessions).get(r.URL.query().get("s"))
-		self.mu.unlock()
-		match s {
+		match self.session(r.URL.query().get("s")) {
 			Some(s) => {
 				s.events.send(msg)
 				w.writeHeader(http.StatusNoContent)
@@ -95,7 +113,40 @@ struct Live {
 		}
 	}
 
-	// stream runs a session for as long as the browser is connected.
+	mut fn session(id string) Option<*Session> {
+		self.mu.lock()
+		val s = Map(self.sessions).get(id)
+		self.mu.unlock()
+		return s
+	}
+
+	// start starts a session running the app for the page at path.
+	mut fn start(id, path string, hydrate bool) *Session {
+		val s = newSession()
+		self.mu.lock()
+		self.sessions[id] = s
+		self.mu.unlock()
+		sync.spawnVoid(() => {
+			ui.withRuntime(ui.newRuntime(), () => {
+				self.run(s, path, hydrate)
+				return 0
+			})
+			self.mu.lock()
+			if val Some(t) = Map(self.sessions).get(id) {
+				if t == s {
+					delete(self.sessions, id)
+				}
+			}
+			self.mu.unlock()
+			s.out.close()
+		})
+		return s
+	}
+
+	// stream sends a session's operations to the browser as Server-Sent
+	// Events. A session that no longer exists (the server restarted, or
+	// the browser reconnected late) starts again, building the page
+	// afresh.
 	mut fn stream(w http.ResponseWriter, r *http.Request) {
 		val q = r.URL.query()
 		val id = q.get("s")
@@ -103,22 +154,12 @@ struct Live {
 			http.error(w, "no session", http.StatusBadRequest)
 			return
 		}
-		val s = &Session(events: sync.Channel<EventMsg>(buffer: 64))
-		self.mu.lock()
-		self.sessions[id] = s
-		self.mu.unlock()
+		var s = self.session(id) ?? self.start(id, q.get("u"), false)
 		w.header().set("Content-Type", "text/event-stream")
 		w.header().set("Cache-Control", "no-cache")
 		val rc = http.newResponseController(w)
-		val send = (ops List<List<any>>) => {
-			if len(ops) == 0 {
-				return true
-			}
-			val data, err = json.marshal(ops)
-			if err != nil {
-				panic(err)
-			}
-			if val _, err = fmt.fprintf(w, "data: %s\n\n", data); err != nil {
+		val write = (text string) => {
+			if val _, err = fmt.fprint(w, text); err != nil {
 				return false
 			}
 			return rc.flush() == nil
@@ -130,48 +171,77 @@ struct Live {
 			for _ in done {}
 			gone.close()
 		})
-		ui.withRuntime(ui.newRuntime(), () => {
-			self.run(s, gone, q.get("u"), send)
-			return 0
-		})
-		self.mu.lock()
-		delete(self.sessions, id)
-		self.mu.unlock()
-	}
-
-	// run mounts the app and handles the session's events until the
-	// browser goes away.
-	fn run(s *Session, gone sync.Channel<void>, path string, send fn(List<List<any>>) bool) {
-		val rt = ui.current()
-		val root = newRoot(true)
-		root.doc.op("z")
-		val dispose = ui.render(provide(location, path, component(self.app)), root)
-		defer dispose()
-		if !send(root.doc.takeOps()) {
-			return
-		}
+		s.attach.send(gone)
 		for {
-			val alive = sync.select(
-				s.events.onReceive(e => {
-					if val Some(e) = e {
-						rt.batch(() => root.doc.dispatch(e.id, Event(kind: e.kind, value: e.value, checked: e.checked, key: e.key)))
+			val ok = sync.select(
+				s.out.onReceive(ops => {
+					if val Some(ops) = ops {
+						val data, err = json.marshal(ops)
+						if err != nil {
+							panic(err)
+						}
+						return write("data: " + string(data) + "\n\n")
 					}
-					return true
-				}),
-				rt.posted().onReceive(f => {
-					if val Some(f) = f {
-						rt.batch(f)
-					}
-					return true
+					return false
 				}),
 				gone.onReceive(_ => false),
-				sync.after(15 * time.Second).onReceive(_ => {
-					root.doc.op("k") // keep-alive; finds a closed connection
-					return true
-				}),
+				sync.after(15 * time.Second).onReceive(_ => write(": keep-alive\n\n")),
 			)
-			if !alive || !send(root.doc.takeOps()) {
+			if !ok {
 				return
+			}
+		}
+	}
+
+	// run mounts the app and handles the session's events until its
+	// stream goes away (or none comes).
+	fn run(s *Session, path string, hydrate bool) {
+		val rt = ui.current()
+		val root = newRoot(true)
+		val dispose = ui.render(provide(location, path, component(self.app)), root)
+		defer dispose()
+		val ops = root.doc.takeOps()
+		if hydrate {
+			// The page's HTML, then the ids of its nodes in document order
+			// and the events to listen for.
+			s.out.send([["html", root.hydrationHTML()]])
+			var first = List<List<any>>([["y", root.preorderIds()]])
+			for o in ops {
+				if o[0] == "l" {
+					first.push(o)
+				}
+			}
+			s.out.send(first)
+		} else {
+			s.out.send(List<List<any>>([["z"]]).concat(ops))
+		}
+		val gone = sync.select(
+			s.attach.onReceive(g => g),
+			sync.after(30 * time.Second).onReceive(_ => None),
+		)
+		if val Some(gone) = gone {
+			for {
+				val alive = sync.select(
+					s.events.onReceive(e => {
+						if val Some(e) = e {
+							rt.batch(() => root.doc.dispatch(e.id, Event(kind: e.kind, value: e.value, checked: e.checked, key: e.key)))
+						}
+						return true
+					}),
+					rt.posted().onReceive(f => {
+						if val Some(f) = f {
+							rt.batch(f)
+						}
+						return true
+					}),
+					gone.onReceive(_ => false),
+				)
+				if !alive {
+					return
+				}
+				if val ops = root.doc.takeOps(); len(ops) > 0 {
+					s.out.send(ops)
+				}
 			}
 		}
 	}
@@ -191,7 +261,8 @@ fn newSessionId() string {
 //	s id text       set a text             a id k v     set an attribute
 //	r id k          remove an attribute    p id k v     set a property
 //	l id event      listen for an event    i p c b      insert c into p before b (0: last)
-//	x p c           remove c from p        z            reset    k   keep-alive
+//	x p c           remove c from p        z            reset
+//	y ids           hydrate: give the page's nodes, in document order, the ids
 var client = strings.trimSpace(`
 (() => {
   const script = document.currentScript, session = script.dataset.session;
@@ -209,8 +280,7 @@ var client = strings.trimSpace(`
     case "c": make(o[1], document.createElement(o[2])); break;
     case "t": make(o[1], document.createTextNode(o[2])); break;
     case "m": make(o[1], document.createComment("")); break;
-    case "h": { const t = document.createElement("template"); t.innerHTML = o[2];
-                make(o[1], t.content.childNodes.length === 1 ? t.content.firstChild : document.createElement("span")); break; }
+    case "h": { const n = document.createElement("span"); n.setAttribute("data-graw", ""); n.innerHTML = o[2]; make(o[1], n); break; }
     case "s": nodes.get(o[1]).data = o[2]; break;
     case "a": nodes.get(o[1]).setAttribute(o[2], o[3]); break;
     case "r": nodes.get(o[1]).removeAttribute(o[2]); break;
@@ -223,6 +293,20 @@ var client = strings.trimSpace(`
     case "i": nodes.get(o[1]).insertBefore(nodes.get(o[2]), o[3] ? nodes.get(o[3]) : null); break;
     case "x": { const c = nodes.get(o[2]); c.remove(); drop(c); break; }
     case "z": root.replaceChildren(); nodes = new Map([[0, root]]); break;
+    case "y": {
+      const ids = o[1]; let i = 0;
+      const walk = (n) => {
+        for (const c of Array.from(n.childNodes)) {
+          if (c.nodeType === 8 && c.data === "|") continue;
+          if (i >= ids.length) return;
+          let node = c;
+          if (c.nodeType === 8 && c.data === "t") { node = document.createTextNode(""); c.replaceWith(node); }
+          make(ids[i++], node);
+          if (node.nodeType === 1 && !node.hasAttribute("data-graw") && node.tagName !== "TEXTAREA") walk(node);
+        }
+      };
+      walk(root); break;
+    }
     }
   };
   const es = new EventSource("/_gloss/events?s=" + session + "&u=" + encodeURIComponent(location.pathname + location.search));
