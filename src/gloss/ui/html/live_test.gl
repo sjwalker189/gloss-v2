@@ -1,13 +1,12 @@
 package html
 
 import (
-	"bufio"
 	"fmt"
 	"gloss/ui"
+	"http"
 	"io"
-	"net/http"
-	"net/http/httptest"
-	"regexp"
+	"net"
+	"regex"
 	"strings"
 	"testing"
 )
@@ -21,40 +20,45 @@ fn liveCounter() Node {
 }
 
 pub fn testLive(t *testing.T) {
-	val srv = httptest.newServer(serve(app: liveCounter, title: "Counter"))
+	val srv = http.testServer(serve(app: liveCounter, title: "Counter"))
 	defer srv.close()
 
-	val page = get(t, srv.URL + "/start?x=1")
+	val page = get(t, srv.url + "/start?x=1")
 	if !strings.contains(page, "<title>Counter</title>") || !strings.contains(page, "EventSource") {
 		t.fatalf("page:\n%s", page)
 	}
-	val session = regexp.mustCompile(`data-session="([0-9a-f]+)"`).findStringSubmatch(page)[1]
+	val session = regex.must(`data-session="([0-9a-f]+)"`).find(page).andThen(m => m.groupAt(1)).unwrap("")
+	if session == "" {
+		t.fatalf("no session in the page:\n%s", page)
+	}
 
 	// The page holds the interface, rendered on the server.
 	if !strings.contains(page, `<div id="gloss-root"><div><p>at <!--|-->/start?x=1</p><button>0</button></div></div>`) {
 		t.fatalf("page lacks the rendered interface:\n%s", page)
 	}
 
-	val resp = http.get(srv.URL + "/_gloss/events?s=" + session).unwrap(nil)
-	defer resp.Body.close()
-	val events = bufio.newReader(resp.Body)
+	val events = openEvents(t, srv, "/_gloss/events?s=" + session)
+	defer events.close()
 	expect(t, next(t, events), `[["y",[1,2,3,4,5,6]],["l",5,"click"]]`)
 
-	val post = http.post(srv.URL + "/_gloss/event?s=" + session, "application/json",
-		strings.newReader(`{"id": 5, "kind": "click"}`)).unwrap(nil)
-	post.Body.close()
-	if post.StatusCode != 204 {
-		t.fatalf("post: %s", post.Status)
+	val post = http.post(srv.url + "/_gloss/event?s=" + session, `{"id": 5, "kind": "click"}`, "application/json")
+	if val Err(e) = post {
+		t.fatalf("post: %v", e)
+	}
+	if val Ok(r) = post {
+		if r.status != 204 {
+			t.fatalf("post: %d %s", r.status, r.text())
+		}
 	}
 	expect(t, next(t, events), `[["s",6,"1"]]`)
 }
 
 pub fn testLiveUnknownSessionRebuilds(t *testing.T) {
-	val srv = httptest.newServer(serve(app: liveCounter))
+	val srv = http.testServer(serve(app: liveCounter))
 	defer srv.close()
-	val resp = http.get(srv.URL + "/_gloss/events?s=gone&u=%2Fx").unwrap(nil)
-	defer resp.Body.close()
-	val first = next(t, bufio.newReader(resp.Body))
+	val events = openEvents(t, srv, "/_gloss/events?s=gone&u=%2Fx")
+	defer events.close()
+	val first = next(t, events)
 	for want in ["[\"z\"]", "[\"t\",4,\"/x\"]", "[\"l\",5,\"click\"]"] {
 		if !strings.contains(first, want) {
 			t.fatalf("first batch lacks %s:\n%s", want, first)
@@ -63,21 +67,52 @@ pub fn testLiveUnknownSessionRebuilds(t *testing.T) {
 }
 
 fn get(t *testing.T, url string) string {
-	val resp = http.get(url).unwrap(nil)
-	defer resp.Body.close()
-	val b = io.readAll(io.fromGoReader(resp.Body)).unwrap(Bytes(""))
-	return string(b)
+	match http.get(url) {
+		Ok(r) => return r.text(),
+		Err(e) => {
+			t.fatalf("get %s: %v", url, e)
+			return ""
+		},
+	}
+}
+
+// An event stream, read as it arrives.
+struct Events {
+	conn net.Conn
+	r *io.BufferedReader
+
+	fn close() { self.conn.close() }
+}
+
+// openEvents requests path and returns its body as it arrives.
+fn openEvents(t *testing.T, srv http.TestServer, path string) Events {
+	val addr = net.parseAddress(strings.trimPrefix(srv.url, "http://")).unwrap(net.Address("", 0))
+	val connected = net.connect(addr.host, addr.port)
+	if val Err(e) = connected {
+		t.fatalf("connect: %v", e)
+	}
+	val conn = connected.expect("connect")
+	_ = conn.write([]u8("GET " + path + " HTTP/1.1\r\nHost: test\r\n\r\n"))
+	return Events(conn: conn, r: io.bufferedReader(conn))
 }
 
 // next returns the data of the next server-sent event.
-fn next(t *testing.T, r *bufio.Reader) string {
+fn next(t *testing.T, e Events) string {
 	for {
-		val line, err = r.readString('\n')
-		if err != nil {
-			t.fatalf("reading events: %v", err)
-		}
-		if val Some(data) = strings.cutPrefix(line, "data: ") {
-			return strings.trimSpace(data)
+		match e.r.readLine() {
+			Ok(Some(line)) => {
+				if val Some(data) = strings.cutPrefix(line, "data: ") {
+					return strings.trimSpace(data)
+				}
+			},
+			Ok(None) => {
+				t.fatalf("reading events: the stream ended")
+				return ""
+			},
+			Err(err) => {
+				t.fatalf("reading events: %v", err)
+				return ""
+			},
 		}
 	}
 }

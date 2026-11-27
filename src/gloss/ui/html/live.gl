@@ -5,36 +5,27 @@
 package html
 
 import (
-	"crypto/rand"
-	"encoding/hex"
-	"encoding/json"
-	"fmt"
 	"gloss/ui"
-	"net/http"
-	"strings"
+	"http"
+	"json"
+	"random"
 	"sync"
+	"text" as txt
 	"time"
 )
 
-// location is provided to a live interface: the path and query of the
-// page, such as "/todos?filter=done".
 pub var location = ui.key("html.location", "/")
 
-// serve returns a handler serving app live: each page view is a session
-// whose interface runs on the server, in a goroutine of its own, and is
-// shown in the browser by a small script applying the changes the server
-// sends, as Server-Sent Events; events in the browser are posted back.
-// The handler serves every path, and app can read the page's with
-// ui.use(html.location). Mount it at the root of a server: its own
-// requests are under /_gloss/.
+// serve returns a handler serving app live: the page renders on the
+// server, then a stream of operations keeps it current as the browser
+// posts its events.
 //
-//	http.listenAndServe(":8080", html.serve(app: app, title: "Todos"))
+//	http.serve(html.serve(app: app, title: "Todos"), port: 8080)
 pub fn serve(app fn() Node, title string = "", head string = "") http.Handler {
-	return &Live(app: app, title: title, head: head, sessions: sync.guard(make(Map<string, *Session>)))
+	val live = &Live(app: app, title: title, head: head, sessions: sync.guard(make(Map<string, *Session>)))
+	return (req http.Request) => live.handle(req)
 }
 
-// A Session is one page view: its interface runs in a goroutine of its
-// own, from the request for the page until the browser goes away.
 struct Session {
 	events sync.Channel<EventMsg>           // posted by the browser
 	out    sync.Channel<List<List<any>>>    // batches of operations, for the stream
@@ -49,13 +40,12 @@ fn newSession() *Session {
 	)
 }
 
-// An EventMsg is an event posted by the browser.
-struct EventMsg {
+pub struct EventMsg {
 	pub id      int
 	pub kind    string
-	pub value   string
-	pub checked bool
-	pub key     string
+	pub value   string `default:""`
+	pub checked bool   `default:"false"`
+	pub key     string `default:""`
 }
 
 struct Live {
@@ -64,51 +54,40 @@ struct Live {
 	head        string
 	sessions    sync.Guarded<Map<string, *Session>>
 
-	pub mut fn serveHTTP(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/_gloss/events":
-			self.stream(w, r)
-		case "/_gloss/event":
-			self.post(w, r)
-		default:
-			self.page(w, r)
+	mut fn handle(req http.Request) Result<http.Response, http.Error> {
+		return switch req.url.path {
+		case "/_gloss/events": self.stream(req)
+		case "/_gloss/event": self.post(req)
+		default: self.page(req)
 		}
 	}
 
-	// page starts a session and serves the page as its interface is
-	// first rendered; the script then attaches to it (hydration).
-	mut fn page(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "GET" {
-			http.error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
+	mut fn page(req http.Request) Result<http.Response, http.Error> {
+		if req.method != "GET" && req.method != "HEAD" {
+			return Err(http.failure(405, "method not allowed"))
 		}
 		val id = newSessionId()
-		val s = self.start(id, r.URL.requestURI(), true)
+		val s = self.start(id, req.url.requestTarget(), true)
 		val body = s.out.receive().unwrap([]) // the first batch: the HTML
 		var html = ""
 		if len(body) > 0 && len(body[0]) > 1 {
 			html = body[0][1].(string)
 		}
-		w.header().set("Content-Type", "text/html; charset=utf-8")
-		fmt.fprintf(w, `<!doctype html>
+		return Ok(http.html(`<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>%s</title>%s</head>
-<body><div id="gloss-root">%s</div><script data-session="%s">%s</script></body></html>
-`, escape(self.title, false), self.head, html, id, client)
+<title>${escape(self.title, false)}</title>${self.head}</head>
+<body><div id="gloss-root">${html}</div><script data-session="${id}">${client}</script></body></html>
+`))
 	}
 
-	mut fn post(w http.ResponseWriter, r *http.Request) {
-		var msg EventMsg
-		if val err = json.newDecoder(r.Body).decode(&msg); err != nil {
-			http.error(w, "bad event", http.StatusBadRequest)
-			return
-		}
-		match self.session(r.URL.query().get("s")) {
+	mut fn post(req http.Request) Result<http.Response, http.Error> {
+		val msg = req.json<EventMsg>().mapErr(_ => http.badRequest("bad event"))?
+		match self.session(req.url.param("s").unwrap("")) {
 			Some(s) => {
 				s.events.send(msg)
-				w.writeHeader(http.StatusNoContent)
+				return Ok(http.noContent())
 			},
-			None => http.error(w, "no such session", http.StatusGone),
+			None => return Err(http.failure(410, "no such session")),
 		}
 	}
 
@@ -116,7 +95,6 @@ struct Live {
 		return self.sessions.read(m => m.get(id))
 	}
 
-	// start starts a session running the app for the page at path.
 	mut fn start(id, path string, hydrate bool) *Session {
 		val s = newSession()
 		self.sessions.change(m => { (*m)[id] = s })
@@ -137,58 +115,38 @@ struct Live {
 		return s
 	}
 
-	// stream sends a session's operations to the browser as Server-Sent
-	// Events. A session that no longer exists (the server restarted, or
-	// the browser reconnected late) starts again, building the page
-	// afresh.
-	mut fn stream(w http.ResponseWriter, r *http.Request) {
-		val q = r.URL.query()
-		val id = q.get("s")
+	// stream sends the session's operations as server-sent events, until
+	// the browser goes away.
+	mut fn stream(req http.Request) Result<http.Response, http.Error> {
+		val id = req.url.param("s").unwrap("")
 		if id == "" {
-			http.error(w, "no session", http.StatusBadRequest)
-			return
+			return Err(http.badRequest("no session"))
 		}
-		var s = self.session(id) ?? self.start(id, q.get("u"), false)
-		w.header().set("Content-Type", "text/event-stream")
-		w.header().set("Cache-Control", "no-cache")
-		val rc = http.newResponseController(w)
-		val write = (text string) => {
-			if val _, err = fmt.fprint(w, text); err != nil {
-				return false
-			}
-			return rc.flush() == nil
-		}
-		// The request's context is done when the browser goes away.
-		val gone = sync.Channel<void>()
-		val done = r.Context().Done()
-		sync.spawnVoid(() => {
-			for _ in done {}
-			gone.close()
-		})
-		s.attach.send(gone)
-		for {
-			val ok = sync.select(
-				s.out.onReceive(ops => {
-					if val Some(ops) = ops {
-						val data, err = json.marshal(ops)
-						if err != nil {
-							panic(err)
+		val s = self.session(id) ?? self.start(id, req.url.param("u").unwrap(""), false)
+		val events = stream<http.Event, http.Error>(yield => {
+			val gone = sync.Channel<void>()
+			s.attach.send(gone)
+			defer { gone.close() }
+			for {
+				val ok = sync.select(
+					s.out.onReceive(ops => {
+						if val Some(o) = ops {
+							return yield(http.event(json.encodeAny(o)))
 						}
-						return write("data: " + string(data) + "\n\n")
-					}
-					return false
-				}),
-				gone.onReceive(_ => false),
-				sync.after(15 * time.Second).onReceive(_ => write(": keep-alive\n\n")),
-			)
-			if !ok {
-				return
+						return false
+					}),
+					// A named event the page doesn't listen to keeps the
+					// connection open.
+					sync.after(15 * time.Second).onReceive(_ => yield(http.event("").named("ping"))),
+				)
+				if !ok {
+					return None
+				}
 			}
-		}
+		})
+		return Ok(http.events(events))
 	}
 
-	// run mounts the app and handles the session's events until its
-	// stream goes away (or none comes).
 	fn run(s *Session, path string, hydrate bool) {
 		val rt = ui.current()
 		val root = newRoot(true)
@@ -241,11 +199,7 @@ struct Live {
 	}
 }
 
-fn newSessionId() string {
-	val b = make([]byte, 16)
-	rand.read(b)
-	return hex.encodeToString(b)
-}
+fn newSessionId() string { return random.bytesOf(16).toHex() }
 
 // client is the script applying operations in the browser. An operation
 // is an array: [kind, id, ...].
@@ -257,7 +211,7 @@ fn newSessionId() string {
 //	l id event      listen for an event    i p c b      insert c into p before b (0: last)
 //	x p c           remove c from p        z            reset
 //	y ids           hydrate: give the page's nodes, in document order, the ids
-var client = strings.trimSpace(`
+var client = txt.trim(`
 (() => {
   const script = document.currentScript, session = script.dataset.session;
   const root = document.getElementById("gloss-root");
