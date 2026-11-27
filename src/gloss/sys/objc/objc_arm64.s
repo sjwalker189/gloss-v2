@@ -58,3 +58,7 @@ TEXT ·objc_sel_getName_trampoline(SB),NOSPLIT,$0-0
 	JMP	objc_sel_getName(SB)
 TEXT ·objc_object_getClass_trampoline(SB),NOSPLIT,$0-0
 	JMP	objc_object_getClass(SB)
+TEXT ·objc_CFRunLoopGetCurrent_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_CFRunLoopGetCurrent(SB)
+TEXT ·objc_CFRunLoopStop_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_CFRunLoopStop(SB)

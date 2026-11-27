@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"gloss/sys/objc"
 	"math"
+	"os"
 	"runtime"
+	"sync"
 )
 
 // The Metal renderer draws a scene's primitives as instanced quads, each
@@ -546,4 +548,202 @@ fn newMetalRenderer() Result<*MetalRenderer, error> {
 		device: device, queue: objc.send(device, "newCommandQueue").id(), pipeline: pipeline,
 		layer: layer, atlas: atlas, slots: {}, shelves: [], data: nil, last: objc.Nil, gpu: 0,
 	))
+}
+
+// The compositor: the render thread. It has a run loop of its own, with
+// a CAMetalDisplayLink calling it at each of the display's refreshes with
+// a drawable and the time the frame will be shown. It draws the latest
+// frame the main thread published, resolved for that time (effects and
+// layers move), and pauses the link when the frame no longer changes.
+// The main thread publishes frames and wakes it; neither waits for the
+// other.
+
+var linkDelegateClass = objc.Nil
+
+// The running compositor, for the link's delegate (called on its thread).
+var compositor = Option<*Compositor>.None
+
+// A Compositor draws a window's frames on a thread of its own.
+struct Compositor {
+	renderer *MetalRenderer
+	frames   sync.Channel<Frame> // the latest frame published, if not yet taken
+	latest   ?Frame
+	fresh    bool // latest isn't drawn yet
+	link     objc.Id
+	loop     objc.Id // the render thread's CFRunLoop
+	base     f64     // uptime of the window's time 0
+	paused   bool
+	ready    sync.Channel<bool>
+	done     sync.Channel<bool>
+	resolved List<Prim>
+	debug    bool
+	stats    List<f64> // when frames were drawn, for -debug
+	gpuSum   f64
+	since    f64
+
+	// publish hands a frame to the render thread, replacing one it hasn't
+	// taken, and wakes it. Called on the main thread.
+	mut fn publish(f Frame) {
+		for !sync.select(self.frames.onSend(f, () => true), sync.otherwise(() => false)) {
+			sync.select(self.frames.onReceive(_ => true), sync.otherwise(() => false))
+		}
+		if self.loop != objc.Nil {
+			objc.runLoopStop(self.loop)
+		}
+	}
+
+	// take takes the frame published, if there is one; it reports false
+	// once the channel is closed.
+	mut fn take() bool {
+		var open = true
+		for sync.select(
+			self.frames.onReceive(f => {
+				match f {
+					Some(fr) => {
+						if val Some(old) = self.latest {
+							if old.w != fr.w || old.h != fr.h || old.scale != fr.scale {
+								self.resize(fr)
+							}
+						} else {
+							self.resize(fr)
+						}
+						self.latest = Some(fr)
+						self.fresh = true
+					},
+					None => {
+						open = false
+					},
+				}
+				return open
+			}),
+			sync.otherwise(() => false),
+		) {}
+		return open
+	}
+
+	mut fn resize(f Frame) {
+		objc.send(self.renderer.layer, "setContentsScale:", objc.double(f.scale))
+		objc.send(self.renderer.layer, "setDrawableSize:", objc.double(math.ceil(f.w * f.scale)), objc.double(math.ceil(f.h * f.scale)))
+	}
+
+	mut fn setPaused(p bool) {
+		if self.paused != p && self.link != objc.Nil {
+			self.paused = p
+			objc.send(self.link, "setPaused:", objc.flag(p))
+		}
+	}
+
+	// stop ends the render thread, waiting for it.
+	mut fn stop() {
+		self.frames.close()
+		objc.runLoopStop(self.loop)
+		self.done.receive()
+	}
+
+	// update draws a frame into the drawable for the uptime target.
+	mut fn update(drawable objc.Id, target f64) {
+		self.take()
+		if val Some(f) = self.latest {
+			val t = target - self.base
+			self.resolved = f.resolve(t, self.resolved)
+			self.renderer.render(drawable, self.resolved, f.scale, f.bg, t, 0)
+			self.fresh = false
+			if self.debug {
+				self.note(t)
+			}
+			if !f.animating(t) {
+				self.setPaused(true)
+			}
+		} else {
+			self.setPaused(true)
+		}
+	}
+
+	mut fn note(t f64) {
+		self.stats.push(t)
+		self.gpuSum += self.renderer.gpu
+		if t - self.since < 2 || len(self.stats) < 2 {
+			return
+		}
+		var worst = 0.0
+		var long = 0
+		for var i = 1; i < len(self.stats); i++ {
+			val g = (self.stats[i] - self.stats[i - 1]) * 1000
+			worst = math.max(worst, g)
+			if g > 12 {
+				long++
+			}
+		}
+		fmt.fprintf(os.stderr, "gui: render thread: %d frames in %.1fs, %d gaps over 12ms (max %.1fms), gpu avg %.2fms\n",
+			len(self.stats), t - self.since, long, worst, self.gpuSum / f64(len(self.stats)) * 1000)
+		self.stats = []
+		self.gpuSum = 0
+		self.since = t
+	}
+}
+
+fn defineLinkDelegate() {
+	if linkDelegateClass != objc.Nil {
+		return
+	}
+	linkDelegateClass = objc.defineClass("GlossLinkDelegate", "NSObject", ["CAMetalDisplayLinkDelegate"], [
+		objc.Method(sel: "metalDisplayLink:needsUpdate:", types: "v@:@@", imp: f => {
+			val u = f.id(3)
+			if val Some(c) = compositor {
+				c.update(objc.send(u, "drawable").id(), objc.send(u, "targetTimestamp").float())
+			}
+		}),
+	])
+}
+
+// compose runs the compositor's thread until its frames channel closes.
+fn compose(c *Compositor) {
+	runtime.LockOSThread()
+	defineLinkDelegate()
+	var pool = objc.poolPush()
+	c.loop = objc.runLoopCurrent()
+	val rl = objc.sendClass("NSRunLoop", "currentRunLoop").id()
+	val mode = objc.retain(objc.str("kCFRunLoopDefaultMode"))
+	// A port keeps the run loop running while the link is paused.
+	objc.send(rl, "addPort:forMode:", objc.obj(objc.sendClass("NSMachPort", "port").id()), objc.obj(mode))
+	val delegate = objc.send(objc.send(linkDelegateClass, "alloc").id(), "init").id()
+	val link = objc.send(objc.sendClass("CAMetalDisplayLink", "alloc").id(), "initWithMetalLayer:", objc.obj(c.renderer.layer)).id()
+	objc.send(link, "setDelegate:", objc.obj(delegate))
+	objc.send(link, "addToRunLoop:forMode:", objc.obj(rl), objc.obj(mode))
+	objc.send(link, "setPaused:", objc.flag(true))
+	c.link = link
+	c.paused = true
+	compositor = Some(c)
+	objc.poolPop(pool)
+	c.ready.send(true)
+	for {
+		pool = objc.poolPush()
+		val until = objc.sendClass("NSDate", "dateWithTimeIntervalSinceNow:", objc.double(1)).id()
+		objc.send(rl, "runMode:beforeDate:", objc.obj(mode), objc.obj(until))
+		val open = c.take()
+		if c.fresh {
+			c.setPaused(false)
+		}
+		objc.poolPop(pool)
+		if !open {
+			break
+		}
+	}
+	compositor = None
+	objc.send(link, "invalidate")
+	objc.release(link)
+	objc.release(delegate)
+	c.done.send(true)
+}
+
+// startCompositor starts the render thread drawing with the renderer.
+fn startCompositor(m *MetalRenderer, base f64, debug bool) *Compositor {
+	val c = &Compositor(
+		renderer: m, frames: sync.Channel<Frame>(1), latest: None, fresh: false, link: objc.Nil, loop: objc.Nil,
+		base: base, paused: true, ready: sync.Channel<bool>(1), done: sync.Channel<bool>(1), resolved: [],
+		debug: debug, stats: [], gpuSum: 0, since: 0,
+	)
+	sync.spawnVoid(() => compose(c))
+	c.ready.receive()
+	return c
 }

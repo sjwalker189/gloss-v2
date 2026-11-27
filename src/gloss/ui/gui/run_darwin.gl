@@ -12,7 +12,6 @@ import (
 	"gloss/ui"
 	"math"
 	"os"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -57,8 +56,7 @@ struct Window {
 	keyEvent objc.Id // the key event being interpreted, for doCommandBySelector:
 	stats    List<FrameStat>
 	frames   int
-	jobs     sync.Channel<Job> // frames for the render thread
-	skipped  int
+	comp     ?*Compositor
 
 	// now returns the clock's time, in seconds: the system's uptime (the
 	// display link's time base) since the window opened.
@@ -74,33 +72,25 @@ struct Window {
 	}
 
 	// draw draws a frame of the interface for time t, the display link's
-	// target (0: now). With Metal, the render thread draws it: draw hands
-	// it the scene and returns, unless wait is set (live resizing, the
-	// first frame); if the render thread is still busy with two frames,
-	// this one is skipped and the screen stays dirty.
-	mut fn draw(t f64, wait bool = false) {
+	// target (0: now). With Metal it publishes the frame to the
+	// compositor, which draws it (and animates it) on its own thread.
+	mut fn draw(t f64) {
 		val a = self.app
 		val t0 = time.now()
 		val w, h, scale = a.size()
 		a.tick(switch { case t > 0: t; default: self.now() })
-		val prims = a.scene()
+		val frame = a.scene()
 		val t1 = time.now()
-		if self.metal.isSome() {
-			val presentAt = switch { case t > 0: t + self.base; default: 0.0 }
-			var job = Job(prims: prims, w: w, h: h, scale: scale, bg: a.background(), t: a.now(), presentAt: presentAt, done: None)
-			if wait {
-				val done = sync.Channel<bool>(1)
-				job.done = Some(done)
-				self.jobs.send(job)
-				done.receive()
-			} else if !sync.select(self.jobs.onSend(job, () => true), sync.otherwise(() => false)) {
-				self.skipped++
-				a.screen.dirty = true
-			}
+		if val Some(c) = self.comp {
+			c.publish(frame)
 		} else {
 			val c = newCanvas(int(math.ceil(w)), int(math.ceil(h)), scale)
-			c.clear(a.background())
-			c.draw(prims, a.now())
+			c.clear(frame.bg)
+			c.draw(frame.resolve(a.now(), []), a.now())
+			if frame.animating(a.now()) {
+				// No compositor: the main thread draws every frame.
+				a.screen.dirty = true
+			}
 			val pool = objc.poolPush()
 			val ctx = objc.bitmapContext(c.pix, c.pw, c.ph)
 			val img = objc.contextImage(ctx)
@@ -117,7 +107,7 @@ struct Window {
 				gpu = m.gpu
 			}
 			val _ = t1
-			self.stats.push(FrameStat(at: t0, scene: t1.sub(t0).seconds(), render: t2.sub(t1).seconds(), prims: len(prims), gpu: gpu))
+			self.stats.push(FrameStat(at: t0, scene: t1.sub(t0).seconds(), render: t2.sub(t1).seconds(), prims: len(frame.prims), gpu: gpu))
 		}
 	}
 
@@ -156,9 +146,7 @@ struct Window {
 				long++
 			}
 		}
-		fmt.fprintf(os.stderr, "gui: %d skipped; ", self.skipped)
-		self.skipped = 0
-		fmt.fprintf(os.stderr, "%d frames; gap ms p50 %.1f p90 %.1f max %.1f, %d over 12ms; scene avg %.2fms max %.2fms; render avg %.2fms max %.2fms; gpu avg %.2fms max %.2fms; %d prims\n",
+		fmt.fprintf(os.stderr, "gui: main thread: %d frames; gap ms p50 %.1f p90 %.1f max %.1f, %d over 12ms; scene avg %.2fms max %.2fms; render avg %.2fms max %.2fms; gpu avg %.2fms max %.2fms; %d prims\n",
 			len(st), gaps[len(gaps) / 2], gaps[len(gaps) * 9 / 10], gaps[len(gaps) - 1], long, scene / n * 1000, maxScene * 1000, render / n * 1000, maxRender * 1000, gpu / n * 1000, maxGpu * 1000, prims)
 	}
 
@@ -269,34 +257,6 @@ struct Window {
 
 var window = Option<*Window>.None
 
-// A Job is a frame for the render thread to draw.
-struct Job {
-	prims     List<Prim>
-	w         f64
-	h         f64
-	scale     f64
-	bg        Color
-	t         f64
-	presentAt f64
-	done      ?sync.Channel<bool>
-}
-
-// renderLoop draws the jobs' frames with Metal, on a thread of its own:
-// waiting for a drawable there doesn't hold up the main thread.
-fn renderLoop(m *MetalRenderer, jobs sync.Channel<Job>, finished sync.Channel<bool>) {
-	runtime.LockOSThread()
-	for j in jobs {
-		val pool = objc.poolPush()
-		val d = m.begin(j.w, j.h, j.scale)
-		m.render(d, j.prims, j.scale, j.bg, j.t, j.presentAt)
-		objc.poolPop(pool)
-		if val Some(c) = j.done {
-			c.send(true)
-		}
-	}
-	finished.send(true)
-}
-
 struct FrameStat {
 	at     time.Time
 	scene  f64
@@ -391,7 +351,7 @@ fn defineView() {
 			withWindow(w => {
 				w.resized()
 				if objc.send(f.receiver(), "inLiveResize").bool() {
-					ui.current().batch(() => w.draw(0, true))
+					ui.current().batch(() => w.draw(0))
 				}
 			})
 		}),
@@ -610,7 +570,7 @@ fn runWindow(app fn() Node, title string, width, height int) error {
 
 	val b = objc.send(view, "bounds").rect()
 	val a = mountWith(app, b.w, b.h, math.max(1, objc.send(win, "backingScaleFactor").float()), Options(theme: light, fonts: None, clipboard: Some(Clipboard(&MacClipboard()))))
-	val w = &Window(app: a, win: win, view: view, metal: metal, layer: layer, start: time.now(), base: uptime(), link: objc.Nil, linked: false, frames: 0, jobs: sync.Channel<Job>(1), skipped: 0, debug: debug, cursor: "", ax: newAXBridge(view), keyEvent: objc.Nil, stats: [])
+	val w = &Window(app: a, win: win, view: view, metal: metal, layer: layer, start: time.now(), base: uptime(), link: objc.Nil, linked: false, frames: 0, comp: None, debug: debug, cursor: "", ax: newAXBridge(view), keyEvent: objc.Nil, stats: [])
 	w.ax.window = Some(w)
 	window = Some(w)
 	val rt = ui.current()
@@ -618,9 +578,8 @@ fn runWindow(app fn() Node, title string, width, height int) error {
 	var dumped = os.getenv("GLOSS_GUI_AXDUMP") == ""
 	var first = true
 	startLink(w)
-	val finished = sync.Channel<bool>(1)
 	if val Some(m) = metal {
-		sync.spawnVoid(() => renderLoop(m, w.jobs, finished))
+		w.comp = Some(startCompositor(m, w.base, debug))
 	}
 
 	for !a.done {
@@ -666,7 +625,7 @@ fn runWindow(app fn() Node, title string, width, height int) error {
 			if os.getenv("GLOSS_GUI_AXDUMP") == "act" {
 				// Act as a screen reader would, then show the tree again.
 				axAct(view)
-				rt.batch(() => w.draw(0, true))
+				rt.batch(() => w.draw(0))
 				fmt.fprintln(os.stderr, "--- after acting")
 				axDump(view, 0)
 			}
@@ -675,7 +634,7 @@ fn runWindow(app fn() Node, title string, width, height int) error {
 			if w.link != objc.Nil && !first {
 				w.resume()
 			} else {
-				rt.batch(() => w.draw(0, true))
+				rt.batch(() => w.draw(0))
 				w.frames++
 				if debug && first {
 					fmt.fprintf(os.stderr, "gui: first frame after %v\n", time.since(w.start))
@@ -694,9 +653,8 @@ fn runWindow(app fn() Node, title string, width, height int) error {
 		objc.poolPop(pool)
 	}
 	w.pause()
-	w.jobs.close()
-	if metal.isSome() {
-		finished.receive()
+	if val Some(c) = w.comp {
+		c.stop()
 	}
 	if w.link != objc.Nil {
 		objc.send(w.link, "invalidate")
