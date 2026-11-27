@@ -528,6 +528,201 @@ fn entryOf(path string, d gofs.DirEntry) Entry {
 	return Entry(path: path, name: d.name(), kind: kindOf(d.type()))
 }
 
+// Changes and watching
+
+// A change to a watched path.
+pub enum Change {
+	Created(path string)
+	Modified(path string)
+	Removed(path string)
+}
+
+// watch returns the changes to the files under path (or to the file at
+// path), found by looking every interval, until the context is cancelled.
+pub fn watch(path string, interval time.Duration = 500 * time.Millisecond) Stream<Change, Error> {
+	return stream<Change, Error>(yield => {
+		var seen = snapshot(path)
+		for {
+			if val Err(_) = time.sleep(interval) {
+				return None
+			}
+			val now = snapshot(path)
+			var changes []Change
+			for p, m in now {
+				switch seen.get(p) {
+				case Some(old):
+					if old != m {
+						changes = append(changes, Change.Modified(p))
+					}
+				case None:
+					changes = append(changes, Change.Created(p))
+				}
+			}
+			for p, _ in seen {
+				if !now.get(p).isSome() {
+					changes = append(changes, Change.Removed(p))
+				}
+			}
+			sortChanges(changes)
+			for c in changes {
+				if !yield(c) {
+					return None
+				}
+			}
+			seen = now
+		}
+	})
+}
+
+fn sortChanges(cs []Change) {
+	for var i = 1; i < len(cs); i++ {
+		for var j = i; j > 0 && changePath(cs[j]) < changePath(cs[j-1]); j-- {
+			val t = cs[j]
+			cs[j] = cs[j-1]
+			cs[j-1] = t
+		}
+	}
+}
+
+fn changePath(c Change) string {
+	return match c {
+		Created(p) => p,
+		Modified(p) => p,
+		Removed(p) => p,
+	}
+}
+
+fn compareText(a string, b string) int { return switch { case a < b: -1; case a > b: 1; default: 0 } }
+
+// snapshot returns the modification times and sizes of the files under p.
+fn snapshot(p string) Map<string, (i64, i64)> {
+	val out = make(Map<string, (i64, i64)>)
+	_ = filepath.walkDir(p, (path string, d gofs.DirEntry, err error) => {
+		if err != nil || d.isDir() {
+			return nil
+		}
+		val fi, err2 = d.info()
+		if err2 == nil {
+			out[path] = (fi.modTime().unixNano(), fi.size())
+		}
+		return nil
+	})
+	return out
+}
+
+// Virtual trees
+
+// An Fs is a tree of files: the machine's, an in-memory one for tests, or
+// files compiled into the program.
+pub interface Fs {
+	readBytes(path string) Result<Bytes, Error>
+	list(dir string) Stream<Entry, Error>
+	exists(path string) bool
+}
+
+// host returns the machine's files, paths relative to the working
+// directory.
+pub fn host() Fs { return HostFs() }
+
+struct HostFs {
+	pub fn readBytes(path string) Result<Bytes, Error> { return readBytes(path) }
+	pub fn list(dir string) Stream<Entry, Error> { return list(dir) }
+	pub fn exists(path string) bool { return exists(path) }
+}
+
+// memory returns a tree of the files given, by path ("a/b.txt") and text.
+pub fn memory(files Map<string, string>) Fs {
+	val m = make(Map<string, string>)
+	for p, t in files {
+		m[clean(p)] = t
+	}
+	return MemoryFs(m)
+}
+
+struct MemoryFs {
+	files Map<string, string>
+
+	pub fn readBytes(path string) Result<Bytes, Error> {
+		return switch self.files.get(clean(path)) {
+		case Some(t): Ok<Bytes, Error>(Bytes(t))
+		case None: Err<Bytes, Error>(NotFound(path))
+		}
+	}
+
+	pub fn exists(path string) bool {
+		val p = clean(path)
+		return self.files.get(p).isSome() || self.files.keys().any(k => text.startsWith(k, p + "/"))
+	}
+
+	pub fn list(dir string) Stream<Entry, Error> {
+		val d = clean(dir)
+		val files = self.files
+		return stream<Entry, Error>(yield => {
+			val prefix = switch { case d == ".": ""; default: d + "/" }
+			var names = make(Map<string, Kind>)
+			for p in files.keys() {
+				if !text.startsWith(p, prefix) {
+					continue
+				}
+				val rest = p[len(prefix):]
+				switch text.cut(rest, "/") {
+				case Some((first, _)):
+					names[first] = Directory
+				case None:
+					names[rest] = RegularFile
+				}
+			}
+			if len(names) == 0 {
+				return Some(NotFound(dir))
+			}
+			var sorted = names.keys().collect()
+			sorted.sort((a, b) => compareText(a, b))
+			for n in sorted {
+				if !yield(Entry(path: join(d, n), name: n, kind: names[n])) {
+					break
+				}
+			}
+			return None
+		})
+	}
+}
+
+// fromGo returns a base-layer file system (such as an embed.FS) as an Fs.
+pub fn fromGo(fsys gofs.FS) Fs { return GoFs(fsys) }
+
+struct GoFs {
+	fsys gofs.FS
+
+	pub fn readBytes(path string) Result<Bytes, Error> {
+		val b, err = gofs.readFile(self.fsys, path)
+		if err != nil {
+			return Err(fromGo(path, Reading, err))
+		}
+		return Ok(Bytes(b))
+	}
+
+	pub fn exists(path string) bool {
+		val _, err = gofs.stat(self.fsys, path)
+		return err == nil
+	}
+
+	pub fn list(dir string) Stream<Entry, Error> {
+		val fsys = self.fsys
+		return stream<Entry, Error>(yield => {
+			val entries, err = gofs.readDir(fsys, dir)
+			if err != nil {
+				return Some(fromGo(dir, Listing, err))
+			}
+			for e in entries {
+				if !yield(entryOf(join(dir, e.name()), e)) {
+					break
+				}
+			}
+			return None
+		})
+	}
+}
+
 // Paths
 
 // join joins parts with the separator, and cleans the result.

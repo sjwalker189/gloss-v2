@@ -134,8 +134,8 @@ val bits = transmute(uint32) f
 
 // Implicit context: scoped to the function and its callees
 fn handle(r Request) {
-	context.Deadline = time.now().add(time.Second)
-	fetch(r)                      // sees the deadline
+	context.values = context.withValue(UserKey(), r.user)
+	sync.withTimeout(time.Second, () => fetch(r)) // fetch sees the user and the deadline
 }
 
 // Pointers are Go's, but never nil; parameters are immutable
@@ -235,15 +235,36 @@ its own standard library is small.
 
 ### The standard library
 
-Gloss's standard library is written in Gloss (`src/gloss/std`, plan and
-conventions in [doc/gloss/stdlib.md](doc/gloss/stdlib.md)). For v1 it is
-the smallest core: `fmt`, `strings`, `strconv`, `math`, `errors`, `io`,
-`os` and `testing`, with the packages they are built on; a package is
-added when something needs it. In a Gloss package, `import "P"` imports
-the Gloss version of the standard package `P` if there is one, and Go's
-otherwise; `import "golang/P"` always imports Go's. `glosstool port`
-translates a Go package to a first draft (in the earlier syntax:
-`glosstool v1` then brings it up to date).
+Gloss's standard library is written for Gloss (`src/gloss/std`; design
+and status in [doc/gloss/stdlib-v2.md](doc/gloss/stdlib-v2.md)): fallible
+calls return `Result`s with each package's own error enum, absence is an
+`Option`, many values are a `Seq` or, when the source can fail partway, a
+`Stream`, the common case is one call, and the context carries deadlines,
+cancellation, the clock, randomness and the logger.
+
+| Tier | Packages |
+|---|---|
+| Prelude | `Option`, `Result`, `List`, `Map`, `Set`, `Seq`, `Stream`, `Bytes`, `ParseError`; `enumerate`, `zip`, `chunks`, `sliding`, `rangeOf`, `sum` |
+| Foundation | `text`, `fs`, `io`, `os`, `process`, `time`, `sync`, `math`, `random`, `regex`, `log`, `test` |
+| Data and network | `codec`, `json`, `toml`, `csv`, `url`, `net`, `http` |
+| Application | `cli`, `config`, `sql`, `crypto`, `id` |
+| Go-shaped (kept) | `fmt`, `strings`, `strconv`, `errors`, `cmp`, `slices`, `iter`, `unicode`, `reflect`, `testing` |
+
+```gloss
+val cfg = config.load<Settings>(file: "app.toml", envPrefix: "APP")?
+val users = json.decode<List<User>>(fs.readText("users.json")?)?
+val counts = fs.lines("access.log").flatMap(l => text.words(l).collect().slice()).countBy(w => w)?
+val pages = urls |> sync.mapAll(fetch, 8)?
+val head = text.trim((process.run("git", "rev-parse", "HEAD")?).stdout)
+http.serve(http.Router().get("/users/:id", getUser), port: os.envInt("PORT") ?? 8080)
+```
+
+In a Gloss package, `import "P"` imports `gloss/std/P` if there is one,
+and the base layer's package (Go's library, translated) otherwise;
+`import "golang/P"` always imports the base layer's, whose Go-shaped
+`os`, `io`, `time`, `sync`, `log` and `net` the translated compiler still
+uses. `glosstool port` translates a Go package to a first draft (in the
+earlier syntax: `glosstool v1` then brings it up to date).
 
 ### Tools
 
