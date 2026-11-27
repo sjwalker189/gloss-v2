@@ -81,8 +81,9 @@ struct Ctx {
 	a       Affine
 	opacity f64
 	clip    ?ClipBox
-	layer   int // the layer drawing goes into (1 + its index; 0: none)
-	blend   int // a BlendMode's index
+	clip2   ?ClipBox // an outer clip in another frame (turned, or another layer's)
+	layer   int      // the layer drawing goes into (1 + its index; 0: none)
+	blend   int      // a BlendMode's index
 	// The transform as things are now, layers' included: where things are
 	// for the pointer and screen readers.
 	h Affine
@@ -108,13 +109,7 @@ struct Builder {
 		val sw = w * c.a.s
 		val sh = h * c.a.s
 		var p = Prim(kind: kind, x: cx - sw / 2, y: cy - sh / 2, w: sw, h: sh, m: c.a.r, opacity: c.opacity, layer: c.layer, blend: c.blend)
-		if val Some(cl) = c.clip {
-			p.hasClip = true
-			p.clip = [cl.x, cl.y, cl.w, cl.h]
-			p.clipRadii = cl.radii
-			p.clipM = cl.m
-			p.clipLayer = cl.layer
-		}
+		p.clipBy(c)
 		return p
 	}
 
@@ -387,13 +382,8 @@ struct Builder {
 			var p = self.prim(c, PrimKind.InsetShadow, x + s.x + s.spread, y + s.y + s.spread, w - 2 * s.spread, h - 2 * s.spread)
 			val shrink = (v f64) => math.max(0, v - s.spread) * c.a.s
 			p.radii = [shrink(r.tl), shrink(r.tr), shrink(r.br), shrink(r.bl)]
-			// Clipped to the box (and its ancestors' clip, roughly).
-			val b = self.boxOf(c, x, y, w, h, r)
-			p.hasClip = true
-			p.clip = [b.x, b.y, b.w, b.h]
-			p.clipRadii = b.radii
-			p.clipM = b.m
-			p.clipLayer = b.layer
+			// Clipped to the box, and its ancestors' clips.
+			p.clipBy(self.clipTo(c, x, y, w, h, r))
 			p.fill = paintOf(Fill.Solid(s.color), 1)
 			p.blur = s.blur * c.a.s
 			self.prims.push(p)
@@ -435,13 +425,7 @@ struct Builder {
 				val gi = cache.glyph(g.font, g.id, sub, k)
 				if val Some(img) = gi.image {
 					var p = Prim(kind: PrimKind.Text, x: (ix + gi.ox) / k, y: by + gi.oy / k, w: f64(img.w) / k, h: f64(img.h) / k, m: c.a.r, opacity: c.opacity, layer: c.layer, blend: c.blend)
-					if val Some(cl) = c.clip {
-						p.hasClip = true
-						p.clip = [cl.x, cl.y, cl.w, cl.h]
-						p.clipRadii = cl.radii
-						p.clipM = cl.m
-						p.clipLayer = cl.layer
-					}
+					p.clipBy(c)
 					p.fill = tint
 					p.image = Some(img)
 					self.prims.push(p)
@@ -461,21 +445,27 @@ struct Builder {
 		}
 	}
 
-	// clipTo returns c clipped to the box, in layout points.
+	// clipTo returns c clipped to the box, in layout points. A clip in the
+	// frame (matrix and layer) of the one it is inside is intersected with
+	// it; one in another frame (inside a turned element) is kept beside it,
+	// as a second clip. A third clip in yet another frame drops the
+	// outermost.
 	fn clipTo(c Ctx, x, y, w, h f64, r Corners) Ctx {
-		var b = self.boxOf(c, x, y, w, h, r)
-		if val Some(o) = c.clip {
-			if !(c.a.plain() && mat(o.m) == [1.0, 0.0, 0.0, 1.0]) {
-				// Turned: the inner box only (an approximation).
-				return Ctx(...c, clip: Some(b))
-			}
-			val x0 = math.max(b.x, o.x)
-			val y0 = math.max(b.y, o.y)
-			val x1 = math.min(b.x + b.w, o.x + o.w)
-			val y1 = math.min(b.y + b.h, o.y + o.h)
-			b = ClipBox(x: x0, y: y0, w: math.max(0, x1 - x0), h: math.max(0, y1 - y0), radii: b.radii, m: b.m, layer: b.layer)
+		val b = self.boxOf(c, x, y, w, h, r)
+		match c.clip {
+			None => return Ctx(...c, clip: Some(b)),
+			Some(o) => {
+				if val Some(i) = intersectClips(b, o) {
+					return Ctx(...c, clip: Some(i))
+				}
+				if val Some(o2) = c.clip2 {
+					if val Some(i) = intersectClips(b, o2) {
+						return Ctx(...c, clip: Some(i), clip2: Some(o))
+					}
+				}
+				return Ctx(...c, clip: Some(b), clip2: Some(o))
+			},
 		}
-		return Ctx(...c, clip: Some(b))
 	}
 
 	// element adds the element and its children.
@@ -1172,4 +1162,34 @@ fn groupMargin(e *Elem) f64 {
 // positioned elements over those in the flow.
 fn layer(e *Elem) f64 {
 	return e.style.z * 4 + switch { case e.style.position == Position.Relative: 0.0; default: 1.0 }
+}
+
+// intersectClips returns the intersection of two clips in the same frame
+// (matrix and layer): a box in that frame, with the inner one's corners.
+fn intersectClips(b, o ClipBox) ?ClipBox {
+	if b.layer != o.layer {
+		return None
+	}
+	for i in 4 {
+		if math.abs(b.m[i] - o.m[i]) > 1e-9 {
+			return None
+		}
+	}
+	// o's center in b's frame, around b's center.
+	val bcx = b.x + b.w / 2
+	val bcy = b.y + b.h / 2
+	val dx, dy = toLocal(o.x + o.w / 2 - bcx, o.y + o.h / 2 - bcy, mat(b.m))
+	val x0 = math.max(-b.w / 2, dx - o.w / 2)
+	val y0 = math.max(-b.h / 2, dy - o.h / 2)
+	val x1 = math.min(b.w / 2, dx + o.w / 2)
+	val y1 = math.min(b.h / 2, dy + o.h / 2)
+	val w = math.max(0, x1 - x0)
+	val h = math.max(0, y1 - y0)
+	// The new center, back on the screen.
+	val m = mat(b.m)
+	val lx = (x0 + x1) / 2
+	val ly = (y0 + y1) / 2
+	val cx = bcx + m[0] * lx + m[2] * ly
+	val cy = bcy + m[1] * lx + m[3] * ly
+	return Some(ClipBox(x: cx - w / 2, y: cy - h / 2, w: w, h: h, radii: b.radii, m: b.m, layer: b.layer))
 }
