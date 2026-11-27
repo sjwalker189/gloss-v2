@@ -1,0 +1,243 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"golang/bufio"
+	"golang/crypto/sha1"
+	"golang/encoding/base64"
+	"golang/encoding/binary"
+	"golang/io" as goio
+	"golang/net" as gonet
+	"golang/net/http" as gohttp
+	"golang/sync" as gosync
+	"random"
+	"text" as txt
+)
+
+// A WebSocket message.
+pub enum Message {
+	TextMessage(string)
+	BinaryMessage(Bytes)
+}
+
+// A WebSocket connection (RFC 6455).
+pub struct Socket {
+	st *SocketState
+
+	// messages returns the messages the other end sends, until it closes
+	// the connection. Pings are answered as they arrive.
+	pub fn messages() Stream<Message, Error> {
+		val s = self
+		return stream<Message, Error>(yield => {
+			for {
+				switch s.readMessage() {
+				case Ok(Some(m)):
+					if !yield(m) {
+						return None
+					}
+				case Ok(None):
+					return None
+				case Err(e):
+					return Some(e)
+				}
+			}
+		})
+	}
+
+	// send sends a text message (a string) or a binary one (Bytes).
+	pub fn send(m string | Bytes) Result<void, Error> {
+		return switch typeof(m) {
+		case string: self.writeFrame(1, []u8(m))
+		case Bytes: self.writeFrame(2, []u8(m))
+		}
+	}
+
+	// close closes the connection.
+	pub fn close() {
+		_ = self.writeFrame(8, []u8([0x03, 0xe8]))
+		_ = self.st.conn.close()
+	}
+
+	fn writeFrame(op u8, payload []u8) Result<void, Error> {
+		self.st.wmu.lock()
+		defer self.st.wmu.unlock()
+		var head = []u8([0x80 | op])
+		val maskBit = switch { case self.st.client: u8(0x80); default: u8(0) }
+		val n = len(payload)
+		switch {
+		case n < 126:
+			head = append(head, maskBit | u8(n))
+		case n < 65536:
+			head = append(head, maskBit | 126, u8(n >> 8), u8(n))
+		default:
+			head = append(head, maskBit | 127)
+			head = binary.BigEndian.appendUint64(head, u64(n))
+		}
+		var body = payload
+		if self.st.client {
+			val key = random.bytesOf(4)
+			head = append(head, key...)
+			body = make([]u8, n)
+			for i, c in payload {
+				body[i] = c ^ key[i % 4]
+			}
+		}
+		if val _, err = self.st.w.write(append(head, body...)); err != nil {
+			return Err(Io(err))
+		}
+		if val err = self.st.w.flush(); err != nil {
+			return Err(Io(err))
+		}
+		return Ok()
+	}
+
+	fn readMessage() Result<Option<Message>, Error> {
+		var data []u8
+		var kind u8 = 0
+		for {
+			val hdr = make([]u8, 2)
+			if val _, err = goio.readFull(self.st.r, hdr); err != nil {
+				if err == goio.EOF {
+					return Ok(None)
+				}
+				return Err(Io(err))
+			}
+			val fin = hdr[0] & 0x80 != 0
+			val op = hdr[0] & 0x0f
+			val masked = hdr[1] & 0x80 != 0
+			var n = u64(hdr[1] & 0x7f)
+			if n == 126 {
+				val b = make([]u8, 2)
+				if val _, err = goio.readFull(self.st.r, b); err != nil {
+					return Err(Io(err))
+				}
+				n = u64(binary.BigEndian.uint16(b))
+			} else if n == 127 {
+				val b = make([]u8, 8)
+				if val _, err = goio.readFull(self.st.r, b); err != nil {
+					return Err(Io(err))
+				}
+				n = binary.BigEndian.uint64(b)
+			}
+			if n > 64 << 20 {
+				return Err(Status(1009, "message too big"))
+			}
+			var key = make([]u8, 4)
+			if masked {
+				if val _, err = goio.readFull(self.st.r, key); err != nil {
+					return Err(Io(err))
+				}
+			}
+			val payload = make([]u8, n)
+			if val _, err = goio.readFull(self.st.r, payload); err != nil {
+				return Err(Io(err))
+			}
+			if masked {
+				for i in len(payload) {
+					payload[i] ^= key[i % 4]
+				}
+			}
+			switch op {
+			case 8: // close
+				_ = self.writeFrame(8, payload)
+				return Ok(None)
+			case 9: // ping
+				if val Err(e) = self.writeFrame(10, payload) {
+					return Err(e)
+				}
+				continue
+			case 10: // pong
+				continue
+			case 1, 2:
+				kind = op
+				data = payload
+			case 0:
+				data = append(data, payload...)
+			}
+			if fin {
+				if kind == 1 {
+					return Ok(Some(Message.TextMessage(string(data))))
+				}
+				return Ok(Some(Message.BinaryMessage(Bytes(data))))
+			}
+		}
+	}
+}
+
+struct SocketState {
+	conn gonet.Conn
+	r *bufio.Reader
+	w *bufio.Writer
+	wmu gosync.Mutex
+	client bool
+}
+
+const wsGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+fn acceptKey(key string) string {
+	val h = sha1.sum([]u8(key + wsGuid))
+	return base64.StdEncoding.encodeToString(h[:])
+}
+
+// upgrade answers a WebSocket handshake and runs f with the connection,
+// in the request's task; the connection closes when f returns.
+//
+//	router.get("/chat", req => Ok(http.upgrade(req, s => {
+//		for m in s.messages().iter() { s.send(m) }
+//	})))
+pub fn upgrade(req Request, f fn(s Socket)) Response {
+	val key = req.header("Sec-WebSocket-Key").unwrap("")
+	if key == "" || !txt.contains(txt.toLower(req.header("Upgrade").unwrap("")), "websocket") {
+		return text("expected a WebSocket handshake").withStatus(400)
+	}
+	return raw((w gohttp.ResponseWriter, r *gohttp.Request) => {
+		val conn, rw, err = gohttp.newResponseController(w).hijack()
+		if err != nil {
+			gohttp.error(w, "can't take over the connection", 500)
+			return
+		}
+		_, _ = rw.writeString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + acceptKey(key) + "\r\n\r\n")
+		_ = rw.flush()
+		val s = Socket(&SocketState(conn: conn, r: rw.Reader, w: rw.Writer, client: false))
+		defer s.close()
+		f(s)
+	})
+}
+
+// connectWebSocket opens a WebSocket connection to url ("ws://..." or
+// "http://...").
+pub fn connectWebSocket(url string) Result<Socket, Error> {
+	val u = txt.replaceFirst(txt.replaceFirst(url, "ws://", "http://"), "wss://", "https://")
+	val key = random.bytesOf(16).toBase64()
+	val req, err = gohttp.newRequest("GET", u, nil)
+	if err != nil {
+		return Err(Status(400, err.error()))
+	}
+	val host = req.URL.Host
+	var addr = host
+	if !txt.contains(host, ":") {
+		addr = host + ":80"
+	}
+	val conn, err2 = gonet.dial("tcp", addr)
+	if err2 != nil {
+		return Err(Io(err2))
+	}
+	val path = switch { case req.URL.RequestURI() == "": "/"; default: req.URL.RequestURI() }
+	val hs = "GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	if val _, err3 = conn.write([]u8(hs)); err3 != nil {
+		return Err(Io(err3))
+	}
+	val br = bufio.newReader(conn)
+	val resp, err4 = gohttp.readResponse(br, req)
+	if err4 != nil {
+		return Err(Io(err4))
+	}
+	if resp.StatusCode != 101 || resp.Header.get("Sec-WebSocket-Accept") != acceptKey(key) {
+		_ = conn.close()
+		return Err(Status(resp.StatusCode, "WebSocket handshake refused"))
+	}
+	return Ok(Socket(&SocketState(conn: conn, r: br, w: bufio.newWriter(conn), client: true)))
+}

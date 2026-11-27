@@ -1,0 +1,148 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"fs"
+	"log"
+	"sync"
+	"test"
+	"testing"
+	"time"
+)
+
+pub struct UserPath {
+	pub id int
+}
+
+pub struct NewUser {
+	pub name string
+	pub admin bool `default:"false"`
+}
+
+pub struct User {
+	pub id int
+	pub name string
+}
+
+fn app() Router {
+	return Router().
+		get("/users/:id", req => {
+			val p = req.params<UserPath>()?
+			if p.id != 1 {
+				return Err(notFound("no user " + Gloss_str(p.id)))
+			}
+			return Ok(json(User(1, "ada")))
+		}).
+		post("/users", req => {
+			val u = req.json<NewUser>()?
+			return Ok(json(User(2, u.name)).withStatus(201))
+		}).
+		get("/search", req => {
+			val q = req.url.param("q").unwrap("")
+			return Ok(text("searched " + q).header("X-Count", "3"))
+		}).
+		get("/files/*path", req => Ok(text("file " + req.param("path").unwrap("")))).
+		get("/boom", req => {
+			panic("kaboom")
+		}).
+		get("/slow", req => {
+			time.sleep(time.Second).mapErr(_ => Error.Timeout)?
+			return Ok(text("slept"))
+		}).
+		get("/events", req => {
+			val s = streamOf<Event, Error>(List([event("one"), event("two").named("tick").withId("2")]).iter())
+			return Ok(events(s))
+		}).
+		get("/ws", req => Ok(upgrade(req, s => {
+			for m in s.messages().iter() {
+				if val TextMessage(t) = m {
+					_ = s.send("echo " + t)
+				}
+			}
+		}))).
+		mount("/api", Router().get("/ping", req => Ok(text("pong"))).use(requestIdHeader)).
+		use(Recover)
+}
+
+pub fn testServing(t *testing.T) {
+	val srv = log.withSink(log.discard(), () => testServer(app()))
+	defer srv.close()
+	val c = clientFor(srv.url)
+
+	val r1 = test.ok(t, c.get("/users/1"))
+	test.eq(t, r1.status, 200)
+	test.eqOk(t, r1.json<User>(), User(1, "ada"))
+	test.eq(t, r1.header("Content-Type"), Some("application/json"))
+
+	val r2 = test.ok(t, c.get("/users/7"))
+	test.eq(t, (r2.status, r2.text()), (404, "no user 7\n"))
+	test.eqErr(t, r2.ensureOk(), Status(404, "no user 7"))
+
+	val r3 = test.ok(t, c.get("/users/x"))
+	test.eq(t, (r3.status, r3.text()), (400, "field id: expected an integer, found \"x\"\n"))
+
+	val r4 = test.ok(t, c.postJson("/users", NewUser(name: "grace", admin: false)))
+	test.eq(t, r4.status, 201)
+	test.eqOk(t, r4.json<User>(), User(2, "grace"))
+	test.eq(t, test.ok(t, c.post("/users", "{\"admin\": true}", "application/json")).status, 400)
+
+	val r5 = test.ok(t, c.get("/search?q=gloss"))
+	test.eq(t, (r5.text(), r5.header("X-Count")), ("searched gloss", Some("3")))
+	test.eq(t, test.ok(t, c.get("/files/a/b.txt")).text(), "file a/b.txt")
+	test.eq(t, test.ok(t, c.get("/nope")).status, 404)
+	test.eq(t, test.ok(t, c.send(newRequest("DELETE", "/search"))).status, 405)
+	test.eq(t, test.ok(t, c.get("/boom")).status, 500)
+
+	val r6 = test.ok(t, c.get("/api/ping"))
+	test.eq(t, r6.text(), "pong")
+	test.isTrue(t, r6.header("X-Request-Id").isSome())
+
+	val accept = newRequest("GET", "/users/7").header("Accept", "application/json")
+	test.eq(t, test.ok(t, c.send(accept)).text(), "{\"error\":\"no user 7\"}\n")
+
+	test.eq(t, test.ok(t, c.get("/events")).text(), "data: one\n\nid: 2\nevent: tick\ndata: two\n\n")
+}
+
+pub fn testTimeouts(t *testing.T) {
+	val srv = testServer(app())
+	defer srv.close()
+	val r = sync.withTimeout(50 * time.Millisecond, () => clientFor(srv.url).get("/slow"))
+	test.eqErr(t, r, Timeout)
+}
+
+pub fn testWebSocket(t *testing.T) {
+	val srv = testServer(app())
+	defer srv.close()
+	val s = test.ok(t, connectWebSocket(srv.url + "/ws"))
+	test.ok(t, s.send("hi"))
+	test.eqOk(t, s.messages().first(), Some(Message.TextMessage("echo hi")))
+	test.ok(t, s.send("again"))
+	test.eqOk(t, s.messages().first(), Some(Message.TextMessage("echo again")))
+	s.close()
+}
+
+pub fn testStaticAndMiddleware(t *testing.T) {
+	val dir = test.ok(t, fs.tempDir())
+	defer fs.remove(dir, true)
+	test.ok(t, fs.write(fs.join(dir, "index.html"), "<h1>home</h1>"))
+	test.ok(t, fs.write(fs.join(dir, "app.js"), "let x = 1"))
+	test.ok(t, fs.mkdir(fs.join(dir, "empty")))
+	val r = Router().
+		static("/", dir, "index.html", time.Hour).
+		use(cors("https://example.com"), rateLimit(100))
+	val srv = testServer(r)
+	defer srv.close()
+	val c = clientFor(srv.url)
+	val js = test.ok(t, c.get("/app.js"))
+	test.eq(t, (js.status, js.text()), (200, "let x = 1"))
+	test.eq(t, js.header("Cache-Control"), Some("public, max-age=3600"))
+	test.eq(t, test.ok(t, c.get("/some/route")).text(), "<h1>home</h1>")
+	test.eq(t, test.ok(t, c.get("/empty/")).status, 404)
+	val pre = test.ok(t, c.send(newRequest("OPTIONS", "/app.js").header("Origin", "https://example.com")))
+	test.eq(t, (pre.status, pre.header("Access-Control-Allow-Origin")), (204, Some("https://example.com")))
+	val cross = test.ok(t, c.send(newRequest("GET", "/app.js").header("Origin", "https://example.com")))
+	test.eq(t, cross.header("Access-Control-Allow-Origin"), Some("https://example.com"))
+}

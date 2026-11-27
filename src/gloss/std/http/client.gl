@@ -1,0 +1,190 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"golang/bytes"
+	"golang/errors"
+	"golang/net/http" as gohttp
+	"golang/os" as goos
+	"golang/strconv"
+	"io"
+	"json" as jsonfmt
+	"sync"
+	"text" as txt
+	"time"
+)
+
+// A request for the client to send.
+pub struct ClientRequest {
+	pub method string
+	pub url string
+	pub headers Map<string, string>
+	pub body Bytes
+
+	// withBody returns the request with a body.
+	pub fn withBody(body string | Bytes) ClientRequest {
+		var r = self
+		r.body = switch typeof(body) { case string: Bytes(body); case Bytes: body }
+		return r
+	}
+
+	// header returns the request with the header field name set.
+	pub fn header(name string, value string) ClientRequest {
+		var r = self
+		val h = make(Map<string, string>)
+		for k, v in self.headers {
+			h[k] = v
+		}
+		h[name] = value
+		r.headers = h
+		return r
+	}
+}
+
+// newRequest returns a ClientRequest for method and url, without a body.
+pub fn newRequest(method string, url string) ClientRequest {
+	return ClientRequest(method: method, url: url, headers: make(Map<string, string>), body: Bytes(""))
+}
+
+// A response to the client.
+pub struct ClientResponse {
+	pub status int
+	pub headers Headers
+	body Bytes
+
+	// text returns the body as text.
+	pub fn text() string { return string(self.body) }
+
+	// bytes returns the body.
+	pub fn bytes() Bytes { return self.body }
+
+	// json decodes the body as JSON into a T.
+	pub fn json<T any>() Result<T, Error> { return jsonfmt.decode<T>(self.body).mapErr(e => Error.Decode(e)) }
+
+	// header returns the first value of the header field name.
+	pub fn header(name string) Option<string> { return self.headers.get(name) }
+
+	// isOk reports whether the status is 2xx.
+	pub fn isOk() bool { return self.status >= 200 && self.status < 300 }
+
+	// ensureOk returns the response, or a Status error if the status
+	// isn't 2xx (its message is the start of the body).
+	pub fn ensureOk() Result<ClientResponse, Error> {
+		if self.isOk() {
+			return Ok(self)
+		}
+		return Err(Status(self.status, txt.truncate(txt.trim(string(self.body)), 200)))
+	}
+}
+
+// A Client sends requests, resolving paths against baseUrl and retrying
+// failed connections and 502, 503 and 504 responses.
+pub struct Client {
+	pub baseUrl string
+	pub retries int
+	pub timeout time.Duration
+	pub headers Map<string, string>
+
+	// get sends a GET request for path.
+	pub fn get(path string) Result<ClientResponse, Error> { return self.send(newRequest("GET", path)) }
+
+	// post sends a POST request with body.
+	pub fn post(path string, body string | Bytes, contentType string = "application/octet-stream") Result<ClientResponse, Error> {
+		return self.send(newRequest("POST", path).withBody(body).header("Content-Type", contentType))
+	}
+
+	// postJson sends a POST request with v as JSON.
+	pub fn postJson<T any>(path string, v T) Result<ClientResponse, Error> {
+		return self.send(newRequest("POST", path).withBody(jsonfmt.encode(v)).header("Content-Type", "application/json"))
+	}
+
+	// send sends r.
+	pub fn send(r ClientRequest) Result<ClientResponse, Error> {
+		var target = r.url
+		if self.baseUrl != "" && !txt.contains(target, "://") {
+			target = txt.trimSuffix(self.baseUrl, "/") + "/" + txt.trimPrefix(target, "/")
+		}
+		var last Result<ClientResponse, Error> = Err(Timeout)
+		for attempt in self.retries + 1 {
+			if attempt > 0 {
+				if val Err(_) = time.sleep(time.millis(i64(100 << (attempt - 1)))) {
+					return Err(Timeout)
+				}
+			}
+			last = self.once(r, target)
+			switch last {
+			case Ok(res):
+				if res.status != 502 && res.status != 503 && res.status != 504 {
+					return last
+				}
+			case Err(Io(_)):
+			case Err(_):
+				return last
+			}
+		}
+		return last
+	}
+
+	fn once(r ClientRequest, target string) Result<ClientResponse, Error> {
+		val run = () => {
+			val ctx, cancel = sync.toGoContext()
+			defer cancel()
+			val req, err = gohttp.newRequestWithContext(ctx, r.method, target, bytes.newReader(r.body))
+			if err != nil {
+				return Err<ClientResponse, Error>(Status(400, "invalid request: " + err.error()))
+			}
+			for k, v in self.headers {
+				req.Header.set(k, v)
+			}
+			for k, v in r.headers {
+				req.Header.set(k, v)
+			}
+			if val Some(id) = requestId() {
+				req.Header.set("X-Request-Id", id)
+			}
+			val resp, err2 = gohttp.DefaultClient.do(req)
+			if err2 != nil {
+				if errors.is(err2, goos.ErrDeadlineExceeded) || ctx.err() != nil {
+					return Err<ClientResponse, Error>(Timeout)
+				}
+				return Err<ClientResponse, Error>(Io(err2))
+			}
+			defer resp.Body.close()
+			switch io.readAll(io.fromGoReader(resp.Body)) {
+			case Ok(b):
+				return Ok<ClientResponse, Error>(ClientResponse(status: resp.StatusCode, headers: Headers(resp.Header), body: b))
+			case Err(e):
+				return Err<ClientResponse, Error>(Io(e))
+			}
+			panic("unreachable")
+		}
+		if self.timeout > 0 {
+			return sync.withTimeout(self.timeout, run)
+		}
+		return run()
+	}
+}
+
+// clientFor returns a Client for baseUrl.
+pub fn clientFor(baseUrl string = "", retries int = 0, timeout time.Duration = 0) Client {
+	return Client(baseUrl: baseUrl, retries: retries, timeout: timeout, headers: make(Map<string, string>))
+}
+
+// get sends a GET request.
+pub fn get(url string) Result<ClientResponse, Error> { return clientFor().get(url) }
+
+// post sends a POST request with body.
+pub fn post(url string, body string | Bytes, contentType string = "application/octet-stream") Result<ClientResponse, Error> {
+	return clientFor().post(url, body, contentType)
+}
+
+// postJson sends a POST request with v as JSON.
+pub fn postJson<T any>(url string, v T) Result<ClientResponse, Error> { return clientFor().postJson(url, v) }
+
+// send sends r.
+pub fn send(r ClientRequest) Result<ClientResponse, Error> { return clientFor().send(r) }
+
+fn statusText(code int) string { return strconv.itoa(code) + " " + gohttp.statusText(code) }

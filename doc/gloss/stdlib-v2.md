@@ -47,7 +47,7 @@ by types, and safe defaults.
 | test | first version: eq, eqOk, eqErr, eqSome, ok, err, some, none, isTrue, contains, panics |
 | regex | done (captures<T> fills a struct from named groups) |
 | codec, json, toml, csv | done (reflection; struct tags for names, default:"..." for defaults) |
-| url, net, http | |
+| url, net, http | done: Router (:name, *rest), typed params/query/json/form, middleware (logRequests, recover, cors, rateLimit, compress, requestIdHeader), static files, SSE, WebSocket (native RFC 6455), Client with retries; testServer |
 | cli, config | |
 | sql | |
 | crypto, id | |

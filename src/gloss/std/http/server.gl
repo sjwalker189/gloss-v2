@@ -1,0 +1,563 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package http serves and requests HTTP.
+//
+// A handler takes a Request and returns a Response or an Error, which
+// becomes its status code:
+//
+//	struct UserPath { pub id int }
+//
+//	fn getUser(req http.Request) Result<http.Response, http.Error> {
+//		val p = req.params<UserPath>()?          // a bad id is a 400
+//		val user = users.find(p.id).okOr(http.notFound())?
+//		return Ok(http.json(user))
+//	}
+//
+//	fn main() {
+//		val app = http.Router()
+//			.get("/users/:id", getUser)
+//			.post("/users", createUser)
+//			.use(http.logRequests, http.recover)
+//		os.untilInterrupted(() => http.serve(app, port: os.envInt("PORT") ?? 8080))
+//	}
+//
+// Each request runs with a deadline (serve's timeout) and a request ID
+// in its context, so sql, http's client and time.sleep stop with it.
+// serve stops, finishing the requests in flight, when its context is
+// cancelled.
+package http
+
+import (
+	"codec"
+	"golang/context" as gocontext
+	"golang/errors"
+	"golang/net/http" as gohttp
+	"golang/strconv"
+	"io"
+	"json" as jsonfmt
+	"log"
+	"net"
+	"sync"
+	"text" as txt
+	"time"
+	"url"
+)
+
+// An Error is a failed request: its status code and a message for the
+// client. Handlers return them; client calls return them for failures.
+pub enum Error {
+	// Status: a response with the code and message.
+	Status(code int, message string)
+	// Decode: the request's input didn't fit its type (a 400).
+	Decode(cause codec.Error)
+	// Timeout: the deadline passed (a 504).
+	Timeout
+	// Io: the connection failed (a 502 for a client, 500 for a server).
+	Io(cause error)
+
+	// status returns the error's status code.
+	pub fn status() int {
+		return match self {
+			Status(code, _) => code,
+			Decode(_) => 400,
+			Timeout => 504,
+			Io(_) => 500,
+		}
+	}
+
+	pub fn error() string {
+		return match self {
+			Status(code, message) => strconv.itoa(code) + " " + message,
+			Decode(cause) => "400 " + cause.error(),
+			Timeout => "504 timed out",
+			Io(cause) => cause.error(),
+		}
+	}
+
+	fn message() string {
+		return match self {
+			Status(_, message) => message,
+			Decode(cause) => cause.error(),
+			Timeout => "timed out",
+			Io(_) => "internal error",
+		}
+	}
+}
+
+// error returns an Error with code and message.
+pub fn failure(code int, message string) Error { return Status(code, message) }
+
+// notFound returns a 404 Error.
+pub fn notFound(message string = "not found") Error { return Status(404, message) }
+
+// badRequest returns a 400 Error.
+pub fn badRequest(message string) Error { return Status(400, message) }
+
+// unauthorized returns a 401 Error.
+pub fn unauthorized(message string = "unauthorized") Error { return Status(401, message) }
+
+// forbidden returns a 403 Error.
+pub fn forbidden(message string = "forbidden") Error { return Status(403, message) }
+
+// conflict returns a 409 Error.
+pub fn conflict(message string) Error { return Status(409, message) }
+
+// A Handler answers a request.
+pub type Handler = fn(Request) Result<Response, Error>
+
+// A Middleware wraps a Handler: logging, recovery, authentication.
+pub type Middleware = fn(Handler) Handler
+
+// Headers are a request's or response's header fields, by canonical
+// name.
+pub struct Headers {
+	h gohttp.Header
+
+	// get returns the first value of the field name.
+	pub fn get(name string) Option<string> {
+		val vs = self.h.values(name)
+		if len(vs) == 0 {
+			return None
+		}
+		return Some(vs[0])
+	}
+
+	// all returns every value of the field name.
+	pub fn all(name string) List<string> { return List(self.h.values(name)) }
+
+	// names returns the names of the fields, sorted.
+	pub fn names() List<string> {
+		var out List<string> = []
+		for k in self.h {
+			out.push(k)
+		}
+		out.sort((a, b) => compareText(a, b))
+		return out
+	}
+}
+
+fn compareText(a string, b string) int {
+	return switch { case a < b: -1; case a > b: 1; default: 0 }
+}
+
+fn copyHeader(h gohttp.Header) gohttp.Header {
+	if h == nil {
+		return make(gohttp.Header)
+	}
+	return h.clone()
+}
+
+// Requests
+
+// A request to a handler.
+pub struct Request {
+	pub method string
+	pub url url.Url
+	pub headers Headers
+	// remote is the client's address.
+	pub remote string
+	r *gohttp.Request
+	vars Map<string, string>
+
+	// param returns the path parameter name (":name" or "*name" in the
+	// route's pattern).
+	pub fn param(name string) Option<string> { return self.vars.get(name) }
+
+	// params decodes the path parameters into a T, by field name.
+	pub fn params<T any>() Result<T, Error> {
+		var entries List<(string, codec.Value)> = []
+		for k, v in self.vars {
+			entries.push((k, codec.Value.String(v)))
+		}
+		return codec.decode<T>(codec.Value.Object(entries), codec.Options(format: "params", strict: false, fromText: true)).mapErr(e => Error.Decode(e))
+	}
+
+	// query decodes the query parameters into a T, by field name.
+	pub fn query<T any>() Result<T, Error> {
+		return url.decodeQuery<T>(self.url.query).mapErr(e => Error.Decode(e))
+	}
+
+	// json decodes the body as JSON into a T.
+	pub fn json<T any>() Result<T, Error> {
+		val body = self.text()?
+		return jsonfmt.decode<T>(body).mapErr(e => Error.Decode(e))
+	}
+
+	// form decodes the body as a form (urlencoded or multipart) into a T.
+	pub fn form<T any>() Result<T, Error> {
+		val ct = self.headers.get("Content-Type").unwrap("")
+		var err error = nil
+		if txt.startsWith(ct, "multipart/") {
+			err = self.r.parseMultipartForm(32 << 20)
+		} else {
+			err = self.r.parseForm()
+		}
+		if err != nil {
+			return Err(badRequest("invalid form: " + err.error()))
+		}
+		val q = make(Map<string, List<string>>)
+		for k, vs in self.r.PostForm {
+			q[k] = List(vs)
+		}
+		return url.decodeQuery<T>(q).mapErr(e => Error.Decode(e))
+	}
+
+	// text reads the body as text (at most 10 MB).
+	pub fn text() Result<string, Error> { return self.bytes().map(b => string(b)) }
+
+	// bytes reads the body (at most 10 MB).
+	pub fn bytes() Result<Bytes, Error> {
+		switch io.readAll(io.limit(io.fromGoReader(self.r.Body), 10 << 20)) {
+		case Ok(b):
+			return Ok(b)
+		case Err(e):
+			return Err(Io(e))
+		}
+		panic("unreachable")
+	}
+
+	// body returns the body as it arrives, for large uploads.
+	pub fn body() Stream<Bytes, Error> { return io.chunks(io.fromGoReader(self.r.Body)).mapErr(e => Error.Io(e)) }
+
+	// header returns the first value of the header field name.
+	pub fn header(name string) Option<string> { return self.headers.get(name) }
+
+	// cookie returns the value of the cookie name.
+	pub fn cookie(name string) Option<string> {
+		val c, err = self.r.cookie(name)
+		if err != nil {
+			return None
+		}
+		return Some(c.Value)
+	}
+
+	// toGo returns the base layer's *http.Request.
+	pub fn toGo() *gohttp.Request { return self.r }
+}
+
+fn requestOf(r *gohttp.Request, vars Map<string, string>) Request {
+	var u = url.fromGo(r.URL)
+	u.host = r.Host
+	return Request(method: r.Method, url: u, headers: Headers(r.Header), remote: r.RemoteAddr, r: r, vars: vars)
+}
+
+// Responses
+
+// What a response's body is.
+pub enum Body {
+	Empty
+	Text(string)
+	Data(Bytes)
+	File(path string, download bool)
+	Events(stream Stream<Event, Error>)
+	Raw(write fn(w gohttp.ResponseWriter, r *gohttp.Request))
+}
+
+// A server-sent event.
+pub struct Event {
+	pub name string
+	pub data string
+	pub id string
+
+	// named returns the event with a name (the event field).
+	pub fn named(name string) Event {
+		var e = self
+		e.name = name
+		return e
+	}
+
+	// withId returns the event with an id.
+	pub fn withId(id string) Event {
+		var e = self
+		e.id = id
+		return e
+	}
+}
+
+// event returns an Event with data.
+pub fn event(data string) Event { return Event(name: "", data: data, id: "") }
+
+// A cookie to set.
+pub struct Cookie {
+	pub name string
+	pub value string
+	pub path string
+	pub maxAge time.Duration
+	pub httpOnly bool
+	pub secure bool
+}
+
+// cookie returns a Cookie for the whole site, readable only by the server
+// (httpOnly) and only over HTTPS (secure).
+pub fn cookie(name string, value string, maxAge time.Duration = 0) Cookie {
+	return Cookie(name: name, value: value, path: "/", maxAge: maxAge, httpOnly: true, secure: true)
+}
+
+// A response.
+pub struct Response {
+	pub status int
+	pub headers gohttp.Header
+	pub body Body
+
+	// header returns the response with the header field name set.
+	pub fn header(name string, value string) Response {
+		var r = self
+		r.headers = copyHeader(self.headers)
+		r.headers.set(name, value)
+		return r
+	}
+
+	// withStatus returns the response with another status code.
+	pub fn withStatus(code int) Response {
+		var r = self
+		r.status = code
+		return r
+	}
+
+	// cookie returns the response setting the cookie c.
+	pub fn cookie(c Cookie) Response {
+		var r = self
+		r.headers = copyHeader(self.headers)
+		val gc = &gohttp.Cookie(Name: c.name, Value: c.value, Path: c.path, MaxAge: int(c.maxAge / time.Second), HttpOnly: c.httpOnly, Secure: c.secure, SameSite: gohttp.SameSiteLaxMode)
+		r.headers.add("Set-Cookie", gc.string())
+		return r
+	}
+}
+
+fn response(status int, contentType string, body Body) Response {
+	val h = make(gohttp.Header)
+	if contentType != "" {
+		h.set("Content-Type", contentType)
+	}
+	return Response(status: status, headers: h, body: body)
+}
+
+// json returns a 200 response of v as JSON.
+pub fn json<T any>(v T) Response { return response(200, "application/json", Body.Text(jsonfmt.encode(v))) }
+
+// text returns a 200 response of plain text.
+pub fn text(s string) Response { return response(200, "text/plain; charset=utf-8", Body.Text(s)) }
+
+// html returns a 200 response of an HTML page (ui/html's renderToString
+// makes one from elements).
+pub fn html(page string) Response { return response(200, "text/html; charset=utf-8", Body.Text(page)) }
+
+// binary returns a 200 response of data with a content type.
+pub fn binary(data Bytes, contentType string = "application/octet-stream") Response {
+	return response(200, contentType, Body.Data(data))
+}
+
+// file returns a 200 response of the file at path (with its content type,
+// Range requests and Last-Modified); with download, as an attachment.
+pub fn file(path string, download bool = false) Response { return response(200, "", Body.File(path, download)) }
+
+// redirect returns a response sending the client to another URL: a 302,
+// or a 301 if permanent.
+pub fn redirect(to string, permanent bool = false) Response {
+	val r = response(switch { case permanent: 301; default: 302 }, "", Body.Empty)
+	return r.header("Location", to)
+}
+
+// noContent returns a 204 response.
+pub fn noContent() Response { return response(204, "", Body.Empty) }
+
+// events returns a response streaming server-sent events from s until it
+// ends or the client goes away.
+pub fn events(s Stream<Event, Error>) Response { return response(200, "text/event-stream", Body.Events(s)) }
+
+// raw returns a response written by the base layer's handler style, for
+// what the others don't cover.
+pub fn raw(write fn(w gohttp.ResponseWriter, r *gohttp.Request)) Response { return response(200, "", Body.Raw(write)) }
+
+fn writeResponse(w gohttp.ResponseWriter, r *gohttp.Request, res Response) {
+	val h = w.header()
+	for k, vs in res.headers {
+		for v in vs {
+			h.add(k, v)
+		}
+	}
+	match res.body {
+		Empty => { w.writeHeader(res.status) },
+		Text(s) => {
+			w.writeHeader(res.status)
+			_, _ = w.write([]u8(s))
+		},
+		Data(b) => {
+			w.writeHeader(res.status)
+			_, _ = w.write(b)
+		},
+		File(path, download) => {
+			if download {
+				h.set("Content-Disposition", "attachment; filename=" + strconv.quote(basename(path)))
+			}
+			gohttp.serveFile(w, r, path)
+		},
+		Events(s) => { writeEvents(w, r, s) },
+		Raw(write) => { write(w, r) },
+	}
+}
+
+fn basename(p string) string {
+	if val Some(i) = txt.lastIndexOf(p, "/") {
+		return p[i+1:]
+	}
+	return p
+}
+
+fn writeEvents(w gohttp.ResponseWriter, r *gohttp.Request, s Stream<Event, Error>) {
+	val h = w.header()
+	h.set("Cache-Control", "no-cache")
+	h.set("Connection", "keep-alive")
+	w.writeHeader(200)
+	val rc = gohttp.newResponseController(w)
+	_ = rc.flush()
+	val gone = r.context().done()
+	_ = s.feed(e => {
+		select {
+		case <-gone:
+			return false
+		default:
+		}
+		var b = txt.Builder()
+		if e.id != "" {
+			b.add("id: " + e.id + "\n")
+		}
+		if e.name != "" {
+			b.add("event: " + e.name + "\n")
+		}
+		for line in txt.lines(e.data) {
+			b.add("data: " + line + "\n")
+		}
+		b.add("\n")
+		if val _, err = w.write([]u8(b.string())); err != nil {
+			return false
+		}
+		return rc.flush() == nil
+	})
+}
+
+// Serving
+
+struct Adapter {
+	h Handler
+	timeout time.Duration
+
+	pub fn serveHTTP(w gohttp.ResponseWriter, r *gohttp.Request) {
+		if self.timeout > 0 {
+			context.deadline = time.now().add(self.timeout).toGo()
+		}
+		// The request's own context ends when the client goes away or the
+		// response is written.
+		context.done = r.context().done()
+		val id = r.Header.get("X-Request-Id")
+		val reqID = switch { case id != "": id; default: newRequestID() }
+		context.values = context.withValue(RequestIdKey(), reqID)
+		val res = runHandler(self.h, requestOf(r, make(Map<string, string>)))
+		switch res {
+		case Ok(resp):
+			writeResponse(w, r, resp)
+		case Err(e):
+			writeError(w, r, e)
+		}
+	}
+}
+
+fn runHandler(h Handler, req Request) Result<Response, Error> {
+	return h(req)
+}
+
+fn writeError(w gohttp.ResponseWriter, r *gohttp.Request, e Error) {
+	val code = e.status()
+	if val Io(cause) = e {
+		log.error("request failed", "path", r.URL.Path, "error", cause.error())
+	}
+	if txt.contains(r.Header.get("Accept"), "application/json") {
+		w.header().set("Content-Type", "application/json")
+		w.writeHeader(code)
+		_, _ = w.write([]u8(jsonfmt.encodeAny(Map<string, any>({"error": e.message()})) + "\n"))
+		return
+	}
+	w.header().set("Content-Type", "text/plain; charset=utf-8")
+	w.writeHeader(code)
+	_, _ = w.write([]u8(e.message() + "\n"))
+}
+
+var requestCounter sync.AtomicInt
+
+fn newRequestID() string {
+	return txt.fromInt(time.now().unixMillis(), 36) + "-" + txt.fromInt(requestCounter.add(1), 36)
+}
+
+// The key of the request ID in the context's values.
+pub struct RequestIdKey {}
+
+// requestId returns the ID of the request being handled, if any.
+pub fn requestId() Option<string> {
+	if val Some(v) = context.value(RequestIdKey()) {
+		switch typeof(v) {
+		case string:
+			return Some(v)
+		}
+	}
+	return None
+}
+
+// toGoHandler returns app as the base layer's http.Handler.
+pub fn toGoHandler(app Handler | Router, timeout time.Duration = 0) gohttp.Handler {
+	return &Adapter(h: handlerOf(app), timeout: timeout)
+}
+
+fn handlerOf(app Handler | Router) Handler {
+	return switch typeof(app) {
+	case Handler: app
+	case Router: app.handler()
+	}
+}
+
+// serve answers HTTP requests on port with app until the context is
+// cancelled, then finishes the requests in flight. Each request may take
+// at most timeout.
+pub fn serve(app Handler | Router, port int = 8080, host string = "", timeout time.Duration = 30 * time.Second) Result<void, net.Error> {
+	val l = net.listen(port, host)?
+	return serveOn(l, app, timeout)
+}
+
+// serveOn answers HTTP requests from listener l, as serve does.
+pub fn serveOn(l net.Listener, app Handler | Router, timeout time.Duration = 30 * time.Second) Result<void, net.Error> {
+	val srv = &gohttp.Server(Handler: toGoHandler(app, timeout), ReadHeaderTimeout: 10 * 1_000_000_000)
+	val c = Gloss_current()
+	if c.done != nil {
+		val done = c.done
+		go fn() {
+			<-done
+			val ctx, cancel = gocontext.withTimeout(gocontext.background(), 30 * 1_000_000_000)
+			defer cancel()
+			_ = srv.shutdown(ctx)
+		}()
+	}
+	val err = srv.serve(l.toGo())
+	if err != nil && !errors.is(err, gohttp.ErrServerClosed) {
+		return Err(net.Error.Io(l.address().string(), err))
+	}
+	return Ok()
+}
+
+// A TestServer serves a handler on a free local port, for tests.
+pub struct TestServer {
+	// url is the server's base URL: "http://127.0.0.1:54321".
+	pub url string
+	srv *gohttp.Server
+
+	// close stops the server.
+	pub fn close() { _ = self.srv.close() }
+}
+
+// testServer starts serving app on a free local port.
+pub fn testServer(app Handler | Router) TestServer {
+	val l = net.listen(0, "127.0.0.1").expect("listen on a local port")
+	val srv = &gohttp.Server(Handler: toGoHandler(app, 0))
+	go fn() { _ = srv.serve(l.toGo()) }()
+	return TestServer(url: "http://" + l.address().string(), srv: srv)
+}
