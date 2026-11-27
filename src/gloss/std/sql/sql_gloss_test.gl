@@ -1,0 +1,174 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package sql
+
+import (
+	"fs"
+	"golang/database/sql" as gosql
+	"golang/database/sql/driver"
+	"golang/errors"
+	"golang/io" as goio
+	"golang/sync" as gosync
+	"test"
+	"testing"
+	"text"
+)
+
+// A fake driver: one table of users (id, name, team_id) and the
+// migrations table, understood by the queries the tests send.
+struct FakeDriver {
+	pub fn open(name string) (driver.Conn, error) { return &FakeConn(), nil }
+}
+
+struct UserRow {
+	id i64
+	name string
+	team ?i64
+}
+
+var store = &Store(users: [], migrations: [], execs: [])
+
+struct Store {
+	mu gosync.Mutex
+	users List<UserRow>
+	migrations List<string>
+	execs List<string>
+}
+
+struct FakeConn {
+	pub fn prepare(q string) (driver.Stmt, error) { return &FakeStmt(q), nil }
+	pub fn close() error { return nil }
+	pub fn begin() (driver.Tx, error) { return &FakeTx(), nil }
+}
+
+struct FakeTx {
+	pub fn commit() error { return nil }
+	pub fn rollback() error { return nil }
+}
+
+struct FakeStmt {
+	q string
+
+	pub fn close() error { return nil }
+	pub fn numInput() int { return -1 }
+
+	pub fn exec(args []driver.Value) (driver.Result, error) {
+		store.mu.lock()
+		defer store.mu.unlock()
+		store.execs.push(self.q)
+		switch {
+		case text.startsWith(self.q, "insert into users"):
+			val id = args[0].(i64)
+			if store.users.any(u => u.id == id) {
+				return nil, errors.new("UNIQUE constraint failed: users.id")
+			}
+			store.users.push(UserRow(id, args[1].(string), None))
+			return driver.RowsAffected(1), nil
+		case text.startsWith(self.q, "insert into gloss_migrations"):
+			store.migrations.push(args[0].(string))
+			return driver.RowsAffected(1), nil
+		case text.contains(self.q, "oops"):
+			return nil, errors.new(`near "oops": syntax error`)
+		}
+		return driver.RowsAffected(0), nil
+	}
+
+	pub fn query(args []driver.Value) (driver.Rows, error) {
+		store.mu.lock()
+		defer store.mu.unlock()
+		switch {
+		case self.q == "select name from gloss_migrations":
+			var rows [][]driver.Value
+			for m in store.migrations {
+				rows = append(rows, []driver.Value([m]))
+			}
+			return &FakeRows(cols: ["name"], rows: rows), nil
+		case text.startsWith(self.q, "select id, name, team_id from users"):
+			var rows [][]driver.Value
+			for u in store.users {
+				var team driver.Value = nil
+				if val Some(t) = u.team {
+					team = t
+				}
+				rows = append(rows, []driver.Value([u.id, []u8(u.name), team]))
+			}
+			return &FakeRows(cols: ["id", "name", "team_id"], rows: rows), nil
+		case text.startsWith(self.q, "select count(*)"):
+			return &FakeRows(cols: ["count"], rows: [[i64(len(store.users))]]), nil
+		case text.startsWith(self.q, "select bad"):
+			return &FakeRows(cols: ["id", "name"], rows: [["x", "y"]]), nil
+		}
+		return nil, errors.new(`near "oops": syntax error`)
+	}
+}
+
+struct FakeRows {
+	cols []string
+	rows [][]driver.Value
+	i int
+
+	pub fn columns() []string { return self.cols }
+	pub fn close() error { return nil }
+
+	pub mut fn next(dest []driver.Value) error {
+		if self.i >= len(self.rows) {
+			return goio.EOF
+		}
+		copy(dest, self.rows[self.i])
+		self.i++
+		return nil
+	}
+}
+
+pub struct User {
+	pub id int
+	pub name string
+	pub teamId ?int
+}
+
+fn registerOnce() {
+	once.do(() => { gosql.register("glossfake", &FakeDriver()) })
+}
+
+var once gosync.Once
+
+pub fn testQueries(t *testing.T) {
+	registerOnce()
+	val db = test.ok(t, open("glossfake", ""))
+	defer db.close()
+	test.eqOk(t, db.exec("insert into users values (?, ?)", 1, "ada"), i64(1))
+	test.eqOk(t, db.exec("insert into users values (?, ?)", 2, "grace"), i64(1))
+	test.eqErr(t, db.exec("insert into users values (?, ?)", 1, "again"), Constraint("UNIQUE constraint failed: users.id"))
+	test.eqOk(t, db.query<User>("select id, name, team_id from users"), [User(1, "ada", None), User(2, "grace", None)])
+	test.eqOk(t, db.queryOne<int>("select count(*) from users"), Some(2))
+	test.eqOk(t, db.stream<User>("select id, name, team_id from users").map(u => u.name).take(1).collect(), ["ada"])
+	test.eqErr(t, db.exec("oops"), Syntax(`near "oops": syntax error`))
+	test.isTrue(t, db.query<User>("select bad").isErr())
+
+	val n = test.ok(t, db.transaction<Option<int>>(tx => {
+		tx.exec("insert into users values (?, ?)", 3, "linus")?
+		return tx.queryOne<int>("select count(*) from users")
+	}))
+	test.eq(t, n, Some(3))
+	val failed = db.transaction<int>(tx => {
+		tx.exec("insert into users values (?, ?)", 1, "dup")?
+		return Ok(0)
+	})
+	test.isTrue(t, failed.isErr())
+}
+
+pub fn testMigrate(t *testing.T) {
+	registerOnce()
+	val db = test.ok(t, open("glossfake", ""))
+	defer db.close()
+	val dir = test.ok(t, fs.tempDir())
+	defer fs.remove(dir, true)
+	test.ok(t, fs.write(fs.join(dir, "002_b.sql"), "create table b (x int)"))
+	test.ok(t, fs.write(fs.join(dir, "001_a.sql"), "create table a (x int)"))
+	test.ok(t, fs.write(fs.join(dir, "notes.txt"), "not sql"))
+	test.eqOk(t, db.migrate(dir), 2)
+	test.eqOk(t, db.migrate(dir), 0)
+	test.eq(t, store.migrations, ["001_a.sql", "002_b.sql"])
+}

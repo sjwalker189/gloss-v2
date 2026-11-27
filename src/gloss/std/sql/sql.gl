@@ -1,0 +1,322 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package sql runs SQL against a database, reading rows into types.
+//
+//	struct Order { pub id int; pub total math.Decimal; pub placed time.Instant }
+//
+//	val db = sql.open("postgres", env("DATABASE_URL"))?
+//	val orders = db.query<Order>("select id, total, placed from orders where user_id = $1", user.id)?
+//	val n = db.exec("update orders set paid = true where id = $1", id)?
+//	val total = db.transaction(tx => {
+//		tx.exec("insert into ledger (order_id) values ($1)", id)?
+//		return tx.queryOne<int>("select count(*) from ledger")
+//	})?
+//
+// Arguments are always bound parameters ($1 or ?, as the driver writes
+// them), never pasted into the SQL. Columns match fields by name; a query
+// into a type that isn't a struct reads the first column. Calls stop at
+// the context's deadline. A driver is registered by importing its
+// package, as in Go.
+//
+// (When template literals can be passed as values, db.query<Order>(`...
+// where user_id = ${user.id}`) will bind the values by itself.)
+package sql
+
+import (
+	"codec"
+	"fs"
+	"golang/context" as gocontext
+	"golang/database/sql" as gosql
+	"golang/errors"
+	"golang/time" as gotime
+	"sync"
+	"text"
+)
+
+// Why a database call failed.
+pub enum Error {
+	// Connect: the database couldn't be reached or opened.
+	Connect(message string)
+	// Syntax: the SQL isn't valid.
+	Syntax(message string)
+	// Constraint: a unique, foreign key or check constraint was violated.
+	Constraint(message string)
+	// Conflict: a serialization failure or deadlock; retrying may work
+	// (transaction retries these).
+	Conflict(message string)
+	// Decode: a row didn't fit the type it was read into.
+	Decode(cause codec.Error)
+	// Timeout: the context's deadline passed.
+	Timeout
+	// Other: any other failure.
+	Other(message string)
+
+	pub fn error() string {
+		return match self {
+			Connect(m) => "connect: " + m,
+			Syntax(m) => "syntax: " + m,
+			Constraint(m) => "constraint: " + m,
+			Conflict(m) => "conflict: " + m,
+			Decode(cause) => "decoding a row: " + cause.error(),
+			Timeout => "timed out",
+			Other(m) => m,
+		}
+	}
+}
+
+fn classify(err error) Error {
+	if errors.is(err, gocontext.DeadlineExceeded) || errors.is(err, gocontext.Canceled) {
+		return Timeout
+	}
+	val m = err.error()
+	val lower = text.toLower(m)
+	switch {
+	case text.contains(lower, "syntax"):
+		return Syntax(m)
+	case text.contains(lower, "unique") || text.contains(lower, "constraint") || text.contains(lower, "violates"):
+		return Constraint(m)
+	case text.contains(lower, "serializ") || text.contains(lower, "deadlock") || text.contains(lower, "database is locked"):
+		return Conflict(m)
+	}
+	return Other(m)
+}
+
+// A connection pool to a database.
+pub struct Db {
+	db *gosql.DB
+
+	// query runs q with args and reads each row into a T.
+	pub fn query<T any>(q string, args ...any) Result<List<T>, Error> { return queryOn<T>(self.db, q, args) }
+
+	// queryOne reads the first row of q, if there is one.
+	pub fn queryOne<T any>(q string, args ...any) Result<Option<T>, Error> { return queryOneOn<T>(self.db, q, args) }
+
+	// stream returns the rows of q as they arrive.
+	pub fn stream<T any>(q string, args ...any) Stream<T, Error> { return streamOn<T>(self.db, q, args) }
+
+	// exec runs a statement and returns the number of rows it changed.
+	pub fn exec(q string, args ...any) Result<i64, Error> { return execOn(self.db, q, args) }
+
+	// transaction runs f in a transaction: committed if f succeeds, rolled
+	// back if it fails. A Conflict is retried, up to three times.
+	pub fn transaction<T any>(f fn(tx Tx) Result<T, Error>) Result<T, Error> {
+		var last Result<T, Error> = Err(Conflict("not run"))
+		for attempt in 3 {
+			_ = attempt
+			last = self.once(f)
+			if val Err(Conflict(_)) = last {
+				continue
+			}
+			return last
+		}
+		return last
+	}
+
+	fn once<T any>(f fn(tx Tx) Result<T, Error>) Result<T, Error> {
+		val ctx, cancel = sync.toGoContext()
+		defer cancel()
+		val tx, err = self.db.beginTx(ctx, nil)
+		if err != nil {
+			return Err(classify(err))
+		}
+		val r = f(Tx(tx))
+		if r.isErr() {
+			_ = tx.rollback()
+			return r
+		}
+		if val err2 = tx.commit(); err2 != nil {
+			return Err(classify(err2))
+		}
+		return r
+	}
+
+	// migrate applies the .sql files of dir not applied before, in name
+	// order (001_users.sql, 002_orders.sql), each in a transaction, and
+	// returns how many it applied. It records them in the table
+	// gloss_migrations.
+	pub fn migrate(dir string) Result<int, Error> {
+		self.exec("create table if not exists gloss_migrations (name varchar(255) primary key)")?
+		val done = self.query<string>("select name from gloss_migrations")?
+		val files = fs.list(dir).filter(e => text.endsWith(e.name, ".sql")).collect().mapErr(e => Error.Other(e.error()))?
+		var applied = 0
+		for e in files.sorted((a, b) => compareText(a.name, b.name)) {
+			if done.contains(e.name) {
+				continue
+			}
+			val body = fs.readText(e.path).mapErr(err => Error.Other(err.error()))?
+			self.transaction<void>(tx => {
+				tx.exec(body)?
+				tx.exec("insert into gloss_migrations (name) values ($1)", e.name)?
+				return Ok()
+			})?
+			applied++
+		}
+		return Ok(applied)
+	}
+
+	// close closes the pool.
+	pub fn close() { _ = self.db.close() }
+
+	// toGo returns the base layer's *sql.DB.
+	pub fn toGo() *gosql.DB { return self.db }
+}
+
+fn compareText(a string, b string) int { return switch { case a < b: -1; case a > b: 1; default: 0 } }
+
+// A transaction.
+pub struct Tx {
+	tx *gosql.Tx
+
+	pub fn query<T any>(q string, args ...any) Result<List<T>, Error> { return queryOn<T>(self.tx, q, args) }
+	pub fn queryOne<T any>(q string, args ...any) Result<Option<T>, Error> { return queryOneOn<T>(self.tx, q, args) }
+	pub fn stream<T any>(q string, args ...any) Stream<T, Error> { return streamOn<T>(self.tx, q, args) }
+	pub fn exec(q string, args ...any) Result<i64, Error> { return execOn(self.tx, q, args) }
+}
+
+// open opens a pool of at most maxConnections connections to the database
+// at dsn through the registered driver.
+pub fn open(driver string, dsn string, maxConnections int = 10) Result<Db, Error> {
+	val db, err = gosql.open(driver, dsn)
+	if err != nil {
+		return Err(Connect(err.error()))
+	}
+	db.setMaxOpenConns(maxConnections)
+	db.setConnMaxIdleTime(5 * gotime.Minute)
+	val ctx, cancel = sync.toGoContext()
+	defer cancel()
+	if val err2 = db.pingContext(ctx); err2 != nil {
+		_ = db.close()
+		return Err(Connect(err2.error()))
+	}
+	return Ok(Db(db))
+}
+
+// What Db and Tx have in common.
+interface Querier {
+	QueryContext(ctx gocontext.Context, q string, args ...any) (*gosql.Rows, error)
+	ExecContext(ctx gocontext.Context, q string, args ...any) (gosql.Result, error)
+}
+
+fn queryOn<T any>(on Querier, q string, args []any) Result<List<T>, Error> {
+	return streamOn<T>(on, q, args).collect()
+}
+
+fn queryOneOn<T any>(on Querier, q string, args []any) Result<Option<T>, Error> {
+	return streamOn<T>(on, q, args).first()
+}
+
+fn streamOn<T any>(on Querier, q string, args []any) Stream<T, Error> {
+	return stream<T, Error>(yield => {
+		val ctx, cancel = sync.toGoContext()
+		defer cancel()
+		val rows, err = on.QueryContext(ctx, q, args...)
+		if err != nil {
+			return Some(classify(err))
+		}
+		defer rows.close()
+		val cols, err2 = rows.columns()
+		if err2 != nil {
+			return Some(classify(err2))
+		}
+		var index = 0
+		for rows.next() {
+			val raw = make([]any, len(cols))
+			val ptrs = make([]any, len(cols))
+			for i in len(cols) {
+				ptrs[i] = &raw[i]
+			}
+			if val err3 = rows.scan(ptrs...); err3 != nil {
+				return Some(classify(err3))
+			}
+			switch decodeRow<T>(cols, raw) {
+			case Ok(v):
+				if !yield(v) {
+					return None
+				}
+			case Err(e):
+				return Some(Decode(codec.prefixPath(e, Gloss_str(index))))
+			}
+			index++
+		}
+		if val err4 = rows.err(); err4 != nil {
+			return Some(classify(err4))
+		}
+		return None
+	})
+}
+
+fn execOn(on Querier, q string, args []any) Result<i64, Error> {
+	val ctx, cancel = sync.toGoContext()
+	defer cancel()
+	val res, err = on.ExecContext(ctx, q, args...)
+	if err != nil {
+		return Err(classify(err))
+	}
+	val n, err2 = res.rowsAffected()
+	if err2 != nil {
+		return Ok(0)
+	}
+	return Ok(n)
+}
+
+fn decodeRow<T any>(cols []string, raw []any) Result<T, codec.Error> {
+	val opts = codec.Options(format: "sql", strict: false, fromText: true)
+	val names = codec.fieldNames<T>(opts)
+	if len(names) == 0 && len(raw) > 0 {
+		return codec.decode<T>(cellValue(raw[0]), opts)
+	}
+	var entries List<(string, codec.Value)> = []
+	for i, c in cols {
+		val v = cellValue(raw[i])
+		if val codec.Value.Null = v {
+			continue // absent: None for an Option field
+		}
+		entries.push((columnName(c, names), v))
+	}
+	return codec.decode<T>(codec.Value.Object(entries), opts)
+}
+
+// columnName matches a column to a field: exactly, or snake_case to
+// camelCase (user_id to userId).
+fn columnName(c string, names List<string>) string {
+	if names.contains(c) {
+		return c
+	}
+	var b = text.Builder()
+	var up = false
+	for r in c {
+		if r == '_' {
+			up = true
+			continue
+		}
+		if up {
+			b.add(text.toUpper(string(r)))
+			up = false
+		} else {
+			b.addRune(r)
+		}
+	}
+	return b.string()
+}
+
+fn cellValue(x any) codec.Value {
+	switch typeof(x) {
+	case nil:
+		return codec.Value.Null
+	case i64:
+		return codec.Value.Int(x)
+	case f64:
+		return codec.Value.Float(x)
+	case bool:
+		return codec.Value.Bool(x)
+	case []u8:
+		return codec.Value.String(string(x))
+	case string:
+		return codec.Value.String(x)
+	case gotime.Time:
+		return codec.Value.String(x.format(gotime.RFC3339Nano))
+	}
+	return codec.Value.String(Gloss_str(x))
+}

@@ -49,5 +49,5 @@ by types, and safe defaults.
 | codec, json, toml, csv | done (reflection; struct tags for names, default:"..." for defaults) |
 | url, net, http | done: Router (:name, *rest), typed params/query/json/form, middleware (logRequests, recover, cors, rateLimit, compress, requestIdHeader), static files, SSE, WebSocket (native RFC 6455), Client with retries; testServer |
 | cli, config | done: cli clap-style (struct flags, enum subcommands, tags short/env/positional/hidden, help, did-you-mean); config layers defaults, file, env, flags with the source in errors |
-| sql | |
-| crypto, id | |
+| sql | done over the base layer's database/sql (drivers registered by the program; none bundled); typed rows, stream, transaction with retry, migrate |
+| crypto, id | done: hashPassword (PBKDF2-SHA256, versioned), seal/open (AES-256-GCM), sign/verify (Ed25519), checksum, mac, token; uuid, uuidV7, ulid, short |

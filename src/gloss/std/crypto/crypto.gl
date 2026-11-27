@@ -1,0 +1,229 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package crypto does the cryptographic tasks applications need, with the
+// choices of algorithm and parameters made for them:
+//
+//	val stored = crypto.hashPassword(pw)          // to keep in the database
+//	val ok = crypto.verifyPassword(attempt, stored)
+//	val key = crypto.newKey()
+//	val box = crypto.seal(key, "secret")          // encrypted and authenticated
+//	val plain = crypto.open(key, box)?
+//	val session = crypto.token()                  // 32 random bytes, URL-safe
+//
+// Outputs name their algorithm where one is stored ("$pbkdf2-sha256$..."),
+// so a later version can change it and still read old ones. The base
+// layer's crypto/* packages have the primitives, for protocols that
+// dictate them.
+package crypto
+
+import (
+	"golang/crypto/aes"
+	"golang/crypto/cipher"
+	"golang/crypto/ed25519"
+	"golang/crypto/hmac"
+	"golang/crypto/pbkdf2"
+	"golang/crypto/rand"
+	"golang/crypto/sha256"
+	"golang/crypto/subtle"
+	"golang/encoding/base64"
+	"golang/strconv"
+	"text"
+)
+
+// Why a cryptographic operation failed.
+pub enum Error {
+	// Tampered: sealed data was changed, or opened with the wrong key.
+	Tampered
+	// Malformed: the input isn't what the operation reads.
+	Malformed(message string)
+
+	pub fn error() string {
+		return match self {
+			Tampered => "the data was changed or the key is wrong",
+			Malformed(m) => "malformed: " + m,
+		}
+	}
+}
+
+fn randomBytes(n int) []u8 {
+	val b = make([]u8, n)
+	_, _ = rand.read(b)
+	return b
+}
+
+fn data(x string | Bytes) []u8 {
+	return switch typeof(x) { case string: []u8(x); case Bytes: []u8(x) }
+}
+
+// token returns bytes random bytes as URL-safe text: for session IDs,
+// reset links and API keys.
+pub fn token(bytes int = 32) string {
+	return base64.RawURLEncoding.encodeToString(randomBytes(bytes))
+}
+
+// Passwords
+
+const passwordIterations = 600_000
+
+// hashPassword returns password stretched with PBKDF2-HMAC-SHA256 and a
+// random salt, as text to store: "$pbkdf2-sha256$600000$salt$hash".
+pub fn hashPassword(password string) string {
+	return hashWith(password, randomBytes(16), passwordIterations)
+}
+
+fn hashWith(password string, salt []u8, iterations int) string {
+	val key, _ = pbkdf2.key(sha256.new, password, salt, iterations, 32)
+	return "$pbkdf2-sha256$" + strconv.itoa(iterations) + "$" + base64.RawStdEncoding.encodeToString(salt) + "$" + base64.RawStdEncoding.encodeToString(key)
+}
+
+// verifyPassword reports whether password is the one stored was made
+// from, in time that doesn't depend on where they differ.
+pub fn verifyPassword(password string, stored string) bool {
+	val parts = text.split(stored, "$").collect()
+	if len(parts) != 5 || parts[1] != "pbkdf2-sha256" {
+		return false
+	}
+	val iterations = text.toInt(parts[2]).unwrap(0)
+	val salt, err = base64.RawStdEncoding.decodeString(parts[3])
+	if err != nil || iterations <= 0 {
+		return false
+	}
+	return subtle.constantTimeCompare([]u8(hashWith(password, salt, iterations)), []u8(stored)) == 1
+}
+
+// needsRehash reports whether stored was made with weaker parameters
+// than hashPassword uses now: rehash the password at the next login.
+pub fn needsRehash(stored string) bool {
+	val parts = text.split(stored, "$").collect()
+	return len(parts) != 5 || parts[1] != "pbkdf2-sha256" || text.toInt(parts[2]).unwrap(0) < passwordIterations
+}
+
+// Sealing
+
+// A secret key for seal and mac.
+pub struct Key {
+	k []u8
+
+	// bytes returns the key's 32 bytes, to store.
+	pub fn bytes() Bytes { return Bytes(self.k) }
+
+	pub fn string() string { return "Key(…)" }
+}
+
+// newKey returns a random key.
+pub fn newKey() Key { return Key(randomBytes(32)) }
+
+// keyFrom returns the key with bytes b (32 of them), from bytes().
+pub fn keyFrom(b Bytes) Result<Key, Error> {
+	if len(b) != 32 {
+		return Err(Malformed("a key is 32 bytes, not " + strconv.itoa(len(b))))
+	}
+	return Ok(Key(b.mutable()))
+}
+
+// seal encrypts and authenticates plaintext with key (AES-256-GCM, with a
+// random nonce at the front of the result).
+pub fn seal(key Key, plaintext string | Bytes) Bytes {
+	val gcm = aead(key)
+	val nonce = randomBytes(gcm.nonceSize())
+	return Bytes(gcm.seal(nonce, nonce, data(plaintext), nil))
+}
+
+// open decrypts what seal made with key, or fails if it was changed or
+// the key is wrong.
+pub fn open(key Key, sealed Bytes) Result<Bytes, Error> {
+	val gcm = aead(key)
+	val n = gcm.nonceSize()
+	if len(sealed) < n {
+		return Err(Malformed("too short to be sealed data"))
+	}
+	val plain, err = gcm.open(nil, sealed[:n], sealed[n:], nil)
+	if err != nil {
+		return Err(Tampered)
+	}
+	return Ok(Bytes(plain))
+}
+
+fn aead(key Key) cipher.AEAD {
+	val block, _ = aes.newCipher(key.k)
+	val gcm, _ = cipher.newGCM(block)
+	return gcm
+}
+
+// Signing
+
+// A private key for signing (Ed25519).
+pub struct SigningKey {
+	k ed25519.PrivateKey
+
+	// public returns the key that verifies this key's signatures.
+	pub fn public() PublicKey { return PublicKey(self.k.public().(ed25519.PublicKey)) }
+
+	// bytes returns the key's seed, to store.
+	pub fn bytes() Bytes { return Bytes(self.k.seed()) }
+
+	pub fn string() string { return "SigningKey(…)" }
+}
+
+// A public key that verifies signatures.
+pub struct PublicKey {
+	k ed25519.PublicKey
+
+	// bytes returns the key, to share.
+	pub fn bytes() Bytes { return Bytes([]u8(self.k)) }
+}
+
+// newSigningKey returns a random signing key.
+pub fn newSigningKey() SigningKey {
+	val _, priv, _ = ed25519.generateKey(nil)
+	return SigningKey(priv)
+}
+
+// signingKeyFrom returns the signing key with seed b (from bytes()).
+pub fn signingKeyFrom(b Bytes) Result<SigningKey, Error> {
+	if len(b) != ed25519.SeedSize {
+		return Err(Malformed("a signing key's seed is 32 bytes"))
+	}
+	return Ok(SigningKey(ed25519.newKeyFromSeed(b)))
+}
+
+// publicKeyFrom returns the public key with bytes b.
+pub fn publicKeyFrom(b Bytes) Result<PublicKey, Error> {
+	if len(b) != ed25519.PublicKeySize {
+		return Err(Malformed("a public key is 32 bytes"))
+	}
+	return Ok(PublicKey(ed25519.PublicKey(b.mutable())))
+}
+
+// sign returns the signature of message by key.
+pub fn sign(key SigningKey, message string | Bytes) Bytes {
+	return Bytes(ed25519.sign(key.k, data(message)))
+}
+
+// verify reports whether signature is key's signature of message.
+pub fn verify(key PublicKey, message string | Bytes, signature Bytes) bool {
+	return ed25519.verify(key.k, data(message), signature)
+}
+
+// Hashes
+
+// checksum returns the SHA-256 hash of data, in hexadecimal: for
+// detecting changes, not for passwords.
+pub fn checksum(d string | Bytes) string {
+	val h = sha256.sum256(data(d))
+	return Bytes(h[:]).toHex()
+}
+
+// mac returns the HMAC-SHA-256 of message with key: a tag that proves it
+// came from someone with the key.
+pub fn mac(key Key, message string | Bytes) Bytes {
+	val m = hmac.new(sha256.new, key.k)
+	_, _ = m.write(data(message))
+	return Bytes(m.sum(nil))
+}
+
+// equal reports whether a and b are the same, in time that doesn't depend
+// on where they differ: for comparing tags and tokens.
+pub fn equal(a Bytes, b Bytes) bool { return subtle.constantTimeCompare(a, b) == 1 }
