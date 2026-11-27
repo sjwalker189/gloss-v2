@@ -36,3 +36,17 @@ TEXT ·objc_CGContextRestoreGState_trampoline(SB),NOSPLIT,$0-0
 	JMP	objc_CGContextRestoreGState(SB)
 TEXT ·objc_CGContextClipToRect_trampoline(SB),NOSPLIT,$0-0
 	JMP	objc_CGContextClipToRect(SB)
+TEXT ·objc_objc_allocateClassPair_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_objc_allocateClassPair(SB)
+TEXT ·objc_objc_registerClassPair_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_objc_registerClassPair(SB)
+TEXT ·objc_class_addMethod_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_class_addMethod(SB)
+TEXT ·objc_class_addProtocol_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_class_addProtocol(SB)
+TEXT ·objc_objc_getProtocol_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_objc_getProtocol(SB)
+TEXT ·objc_class_getSuperclass_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_class_getSuperclass(SB)
+TEXT ·objc_objc_msgSendSuper_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_objc_msgSendSuper(SB)

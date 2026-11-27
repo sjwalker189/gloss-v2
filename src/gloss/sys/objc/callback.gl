@@ -1,0 +1,210 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build darwin && arm64
+
+package objc
+
+import (
+	"internal/abi"
+	"runtime"
+	"unsafe"
+)
+
+// Calls from C into Gloss. The runtime has a table of C function
+// pointers (callbackEntry); a call of one runs its Gloss function on the
+// goroutine whose call into C is under it, as cgo's callbacks do. So C
+// may call back only while Gloss is calling C on that thread (AppKit
+// calls a view's methods from inside nextEventMatchingMask:, say), never
+// from a thread of its own.
+
+// setCallbackHandler and callbackEntry are provided by the runtime.
+fn setCallbackHandler(h fn(index int, frame unsafe.Pointer))
+fn callbackEntry(i int) uintptr
+
+// A Frame is the registers of a call from C: the arguments, and what the
+// call returns.
+pub struct Frame {
+	x [8]uintptr
+	d [8]f64
+	r [2]uintptr
+	f [4]f64
+
+	// arg returns integer or pointer argument i (for a method, 0 is the
+	// receiver and 1 the selector).
+	pub fn arg(i int) uintptr {
+		return self.x[i]
+	}
+
+	pub fn id(i int) Id {
+		return Id(self.x[i])
+	}
+
+	pub fn int(i int) int {
+		return int(self.x[i])
+	}
+
+	pub fn bool(i int) bool {
+		return self.x[i] & 0xff != 0
+	}
+
+	// float returns floating-point argument i (counting only those).
+	pub fn float(i int) f64 {
+		return self.d[i]
+	}
+
+	// receiver returns a method's receiver.
+	pub fn receiver() Id {
+		return Id(self.x[0])
+	}
+
+	pub mut fn ret(x uintptr) {
+		self.r[0] = x
+	}
+
+	pub mut fn retId(o Id) {
+		self.r[0] = uintptr(o)
+	}
+
+	pub mut fn retInt(n int) {
+		self.r[0] = uintptr(n)
+	}
+
+	pub mut fn retBool(b bool) {
+		self.r[0] = switch { case b: 1; default: 0 }
+	}
+
+	pub mut fn retFloat(f f64) {
+		self.f[0] = f
+	}
+
+	// retRect returns a CGRect, retSize a CGSize or CGPoint, retRange an
+	// NSRange.
+	pub mut fn retRect(r Rect) {
+		self.f[0] = r.x
+		self.f[1] = r.y
+		self.f[2] = r.w
+		self.f[3] = r.h
+	}
+
+	pub mut fn retSize(w, h f64) {
+		self.f[0] = w
+		self.f[1] = h
+	}
+
+	pub mut fn retRange(loc, n int) {
+		self.r[0] = uintptr(loc)
+		self.r[1] = uintptr(n)
+	}
+}
+
+var callbacks []fn(f *Frame)
+
+// panicked holds a panic of a callback until the call into C under it
+// returns, to panic again there: a panic must not unwind C's frames.
+var panicked any = nil
+var didPanic = false
+
+fn handle(index int, frame unsafe.Pointer) {
+	defer fn() {
+		if val p = recover(); p != nil {
+			if !didPanic {
+				didPanic = true
+				panicked = p
+			}
+		}
+	}()
+	callbacks[index]((*Frame)(frame))
+}
+
+// callback returns a C function pointer whose calls run f, for as long as
+// the program runs. There are 256 of them.
+pub fn callback(f fn(f *Frame)) uintptr {
+	if len(callbacks) == 0 {
+		setCallbackHandler(handle)
+	}
+	val p = callbackEntry(len(callbacks))
+	if p == 0 {
+		panic("objc: out of callbacks")
+	}
+	callbacks = append(callbacks, f)
+	return p
+}
+
+// repanic panics with what a callback panicked with during a call.
+fn repanic() {
+	if didPanic {
+		val p = panicked
+		didPanic = false
+		panicked = nil
+		panic(p)
+	}
+}
+
+// A Method is a method of a class defineClass makes: its selector, its
+// type encoding ("v@:" for a method with no arguments and no result,
+// "B@:@" for one taking an object and returning a BOOL, ...) and what it
+// does.
+pub struct Method {
+	pub sel   string
+	pub types string
+	pub imp   fn(f *Frame)
+}
+
+// defineClass makes and registers a class named name, a subclass of the
+// class super, adopting the protocols, with the methods. Messages its
+// methods don't handle go to super's.
+pub fn defineClass(name, super string, protocols []string, methods []Method) Id {
+	val n = cstring(name)
+	val cls = call(abi.FuncPCABI0(objc_objc_allocateClassPair_trampoline), []Arg([obj(class(super)), bytes(n), num(0)])).id()
+	runtime.KeepAlive(n)
+	if cls == Nil {
+		panic("objc: can't make class " + name)
+	}
+	for p in protocols {
+		val pn = cstring(p)
+		val proto = call(abi.FuncPCABI0(objc_objc_getProtocol_trampoline), []Arg([bytes(pn)])).id()
+		runtime.KeepAlive(pn)
+		if proto != Nil {
+			call(abi.FuncPCABI0(objc_class_addProtocol_trampoline), []Arg([obj(cls), obj(proto)]))
+		}
+	}
+	for m in methods {
+		val t = cstring(m.types)
+		val imp = callback(m.imp)
+		call(abi.FuncPCABI0(objc_class_addMethod_trampoline), []Arg([obj(cls), Arg(float: false, x: uintptr(sel(m.sel)), d: 0), num(int(imp)), bytes(t)]))
+		// The runtime keeps the pointer: the encoding must outlive the class.
+		keep = append(keep, t)
+	}
+	call(abi.FuncPCABI0(objc_objc_registerClassPair_trampoline), []Arg([obj(cls)]))
+	classes[name] = cls
+	return cls
+}
+
+var keep [][]byte
+
+// An Super is the struct objc_msgSendSuper takes.
+struct Super {
+	receiver   Id
+	superClass Id
+}
+
+// sendSuper sends the message to recv as an instance of the superclass
+// of cls: a method of cls calls its superclass's method so.
+pub fn sendSuper(cls Id, recv Id, sel_ string, args ...Arg) Ret {
+	val sup = call(abi.FuncPCABI0(objc_class_getSuperclass_trampoline), []Arg([obj(cls)])).id()
+	val s = &Super(receiver: recv, superClass: sup)
+	var all = make([]Arg, 0, len(args) + 2)
+	all = append(all, Arg(float: false, x: uintptr(unsafe.Pointer(s)), d: 0), Arg(float: false, x: uintptr(sel(sel_)), d: 0))
+	all = append(all, args...)
+	val r = call(abi.FuncPCABI0(objc_objc_msgSendSuper_trampoline), all)
+	runtime.KeepAlive(s)
+	return r
+}
+
+// cfunc calls a C function of the frameworks by its trampoline, for the
+// packages of gloss/sys that declare their own imports.
+pub fn cfunc(trampoline uintptr, args ...Arg) Ret {
+	return call(trampoline, args)
+}
