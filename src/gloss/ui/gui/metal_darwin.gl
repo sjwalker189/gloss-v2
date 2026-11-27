@@ -215,7 +215,7 @@ float borderMask(int style, float d, float s, float per, float bw, float aa) {
 float quadRadius(float2 p, float4 r) { return (p.x < 0 && p.y < 0) ? r.x : (p.x >= 0 && p.y < 0) ? r.y : (p.x >= 0) ? r.z : r.w; }
 
 fragment float4 fmain(VOut in [[stage_in]], const device Inst* insts [[buffer(0)]], constant Uniforms& u [[buffer(1)]],
-		texture2d<float> atlas [[texture(0)]]) {
+		texture2d<float> atlas [[texture(0)]], texture2d<float> colors [[texture(1)]]) {
 	const device Inst& I = insts[in.inst];
 	float2 pt = in.pt;
 	float aa = 1.0 / u.scale;
@@ -271,7 +271,9 @@ fragment float4 fmain(VOut in [[stage_in]], const device Inst* insts [[buffer(0)
 		constexpr sampler smp(filter::linear, address::clamp_to_zero);
 		float2 f = (l + h) / max(rect.zw, float2(1e-6));
 		float4 uv = I.v[21];
-		col = I.v[10] * atlas.sample(smp, uv.xy + f * (uv.zw - uv.xy)).r;
+		float2 at = uv.xy + f * (uv.zw - uv.xy);
+		if (I.v[22].x > 0.5) col = colors.sample(smp, at) * I.v[10].a;
+		else col = I.v[10] * atlas.sample(smp, at).r;
 	}
 	return col * (clipCov * opacity);
 }
@@ -291,18 +293,13 @@ struct AtlasSlot {
 	h int
 }
 
-// MetalRenderer draws scenes into a CAMetalLayer.
-struct MetalRenderer {
-	device   objc.Id
-	queue    objc.Id
-	pipeline objc.Id
-	layer    objc.Id
-	atlas    objc.Id
-	slots    Map<int, AtlasSlot> // by TextImage id
-	shelves  List<Shelf>
-	data     []f32
-	last     objc.Id // the last command buffer, retained, for its GPU time
-	gpu      f64     // the GPU time of the last finished frame, in seconds
+// An Atlas is a texture of glyph images: one byte a pixel (coverage), or
+// four (color glyphs, premultiplied RGBA).
+struct Atlas {
+	tex     objc.Id
+	bpp     int
+	slots   Map<int, AtlasSlot> // by TextImage id
+	shelves List<Shelf>
 
 	// place returns where the image is in the atlas, uploading it if it
 	// isn't; it reports false when the atlas is full.
@@ -334,15 +331,32 @@ struct MetalRenderer {
 		}
 		val s = slot.unwrap(AtlasSlot())
 		val region = []int([s.x, s.y, 0, s.w, s.h, 1])
-		objc.send(self.atlas, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", objc.ints(region), objc.num(0), objc.bytes(img.alpha), objc.num(img.w))
+		objc.send(self.tex, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", objc.ints(region), objc.num(0), objc.bytes(img.alpha), objc.num(img.w * self.bpp))
 		runtime.KeepAlive(region)
 		self.slots[img.id] = s
 		return Some(s)
 	}
 
-	mut fn clearAtlas() {
+	mut fn clear() {
 		self.slots = {}
 		self.shelves = []
+	}
+}
+
+// MetalRenderer draws scenes into a CAMetalLayer.
+struct MetalRenderer {
+	device   objc.Id
+	queue    objc.Id
+	pipeline objc.Id
+	layer    objc.Id
+	mono     *Atlas
+	color    *Atlas
+	data     []f32
+	last     objc.Id // the last command buffer, retained, for its GPU time
+	gpu      f64     // the GPU time of the last finished frame, in seconds
+
+	fn atlasOf(img *TextImage) *Atlas {
+		return switch { case img.color: self.color; default: self.mono }
 	}
 
 	// begin returns the next drawable of a w×h-point layer at the scale
@@ -374,17 +388,18 @@ struct MetalRenderer {
 		var full = false
 		for i in len(prims) {
 			if val Some(img) = prims[i].image {
-				if self.place(img).isNone() {
+				if self.atlasOf(img).place(img).isNone() {
 					full = true
 					break
 				}
 			}
 		}
 		if full {
-			self.clearAtlas()
+			self.mono.clear()
+			self.color.clear()
 			for i in len(prims) {
 				if val Some(img) = prims[i].image {
-					self.place(img)
+					self.atlasOf(img).place(img)
 				}
 			}
 		}
@@ -413,7 +428,8 @@ struct MetalRenderer {
 			objc.send(enc, "setFragmentBuffer:offset:atIndex:", objc.obj(buf), objc.num(0), objc.num(0))
 			objc.send(enc, "setVertexBytes:length:atIndex:", objc.f32s(uni), objc.num(16), objc.num(1))
 			objc.send(enc, "setFragmentBytes:length:atIndex:", objc.f32s(uni), objc.num(16), objc.num(1))
-			objc.send(enc, "setFragmentTexture:atIndex:", objc.obj(self.atlas), objc.num(0))
+			objc.send(enc, "setFragmentTexture:atIndex:", objc.obj(self.mono.tex), objc.num(0))
+			objc.send(enc, "setFragmentTexture:atIndex:", objc.obj(self.color.tex), objc.num(1))
 			// MTLPrimitiveTypeTriangleStrip.
 			objc.send(enc, "drawPrimitives:vertexStart:vertexCount:instanceCount:", objc.num(4), objc.num(0), objc.num(4), objc.num(n))
 			runtime.KeepAlive(uni)
@@ -472,7 +488,8 @@ struct MetalRenderer {
 			d[i] = 0
 		}
 		if val Some(img) = p.image {
-			if val Some(s) = self.slots.get(img.id) {
+			d[88] = switch { case img.color: 1.0; default: 0.0 }
+			if val Some(s) = self.atlasOf(img).slots.get(img.id) {
 				d[84] = f32(f64(s.x) / atlasSize)
 				d[85] = f32(f64(s.y) / atlasSize)
 				d[86] = f32(f64(s.x + s.w) / atlasSize)
@@ -541,12 +558,16 @@ fn newMetalRenderer() Result<*MetalRenderer, error> {
 	objc.send(layer, "setPixelFormat:", objc.num(80))
 	objc.send(layer, "setFramebufferOnly:", objc.flag(true))
 	objc.send(layer, "setOpaque:", objc.flag(true))
-	// The atlas: R8Unorm, atlasSize square.
-	val td = objc.sendClass("MTLTextureDescriptor", "texture2DDescriptorWithPixelFormat:width:height:mipmapped:", objc.num(10), objc.num(atlasSize), objc.num(atlasSize), objc.flag(false)).id()
-	val atlas = objc.send(device, "newTextureWithDescriptor:", objc.obj(td)).id()
+	// The atlases: R8Unorm and RGBA8Unorm, atlasSize square.
+	val texture = (format int) => {
+		val td = objc.sendClass("MTLTextureDescriptor", "texture2DDescriptorWithPixelFormat:width:height:mipmapped:", objc.num(format), objc.num(atlasSize), objc.num(atlasSize), objc.flag(false)).id()
+		return objc.send(device, "newTextureWithDescriptor:", objc.obj(td)).id()
+	}
+	val mono = &Atlas(tex: texture(10), bpp: 1, slots: {}, shelves: [])
+	val color = &Atlas(tex: texture(70), bpp: 4, slots: {}, shelves: [])
 	return Ok(&MetalRenderer(
 		device: device, queue: objc.send(device, "newCommandQueue").id(), pipeline: pipeline,
-		layer: layer, atlas: atlas, slots: {}, shelves: [], data: nil, last: objc.Nil, gpu: 0,
+		layer: layer, mono: mono, color: color, data: nil, last: objc.Nil, gpu: 0,
 	))
 }
 
