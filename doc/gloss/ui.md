@@ -207,8 +207,64 @@ Renderers use keys to offer services, such as `html.location` and
       window's frame, the theme and values given to `gui.persist` are
       kept.
 
-  `misc/gloss/ui/todo-gui` is a stress test of all of it. `-demo` plays a
-  scripted session.
+  `misc/gloss/ui/gallery` shows every control, layout, style and
+  animation, each sample live beside its source. `misc/gloss/ui/todo-gui`
+  is a stress test of all of it. `-demo` plays a scripted session.
+
+## A first GUI app
+
+A window is a function returning a node. Signals hold the state; an
+attribute or `{...}` that reads one follows it:
+
+```gloss
+import (
+	"gloss/ui"
+	"gloss/ui/gui" as *
+	"os"
+)
+
+fn app() Node {
+	val th = useTheme()
+	val count = ui.signal(0)
+	return <Box grow={1} padding={24} gap={12} align={Align.Center} justify={Justify.Center} bg={th.get().bg}>
+		<Text heading={1} size={28} weight={Weight.Bold}>Clicked {count.get()} times</Text>
+		<Button onPress={() => count.update(n => n + 1)} fill={linear(135, blue, violet)} color={white}
+			hover={Sheet(scale: Some(1.05))} transition={transition(0.15)}>Click me</Button>
+		<Switch checked={th.get().dark} onToggle={d => th.set(switch { case d: dark; default: light })}>Dark</Switch>
+	</Box>
+}
+
+fn main() {
+	if val err = run(app: app, title: "Counter", width: 420, height: 300); err != nil {
+		os.stderr.writeString(err.error() + "\n")
+		os.exit(1)
+	}
+}
+```
+
+- **Run it** with `gloss run .` in its directory. Run it with
+  `gloss run ./misc/gloss/ui/guidev <dir>` to rebuild and restart it as
+  you save. Cmd-Option-I opens the inspector.
+- **Test it** without a window. `mount` runs the interface, and
+  `guitest.golden` compares its pixels with `testdata/<name>-<os>.png`
+  (`GLOSS_GUI_UPDATE=1` writes them):
+
+  ```gloss
+  pub fn testCounter(t *testing.T) {
+  	val a = mount(app, 420, 300)
+  	a.settle()
+  	a.clickText("Click me")
+  	a.settle()
+  	if val None = a.find("Clicked 1 times") {
+  		t.fatalf("the count didn't change")
+  	}
+  	guitest.golden(t, "testdata", "counter", app, 420, 300)
+  }
+  ```
+
+- **Find what to use** in `misc/gloss/ui/gallery` (`gloss run .`; toggle
+  a sample's Source to see its code), and in the CSS table below.
+  `-render dir` writes each of its sections as a PNG.
 
 ## Styling the GUI, as CSS does
 
