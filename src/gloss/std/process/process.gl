@@ -1,0 +1,329 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package process runs other programs.
+//
+// run runs a program to its end and returns its output as text; a
+// program that exits with a status other than 0 is a Failed error, which
+// carries what it wrote to standard error:
+//
+//	val head = process.run("git", "rev-parse", "HEAD")?.stdout |> text.trim
+//
+// command builds a run with a working directory, environment variables,
+// input, or a pipe to another program:
+//
+//	val out = process.command("sort").input(names).dir(tmp).run()?
+//
+// The arguments are passed to the program as they are, with no shell in
+// between: spaces and quotes in them have no special meaning. The context's
+// deadline and cancellation kill a program that is still running.
+package process
+
+import (
+	"golang/bytes"
+	"golang/errors"
+	"golang/os" as goos
+	"golang/os/exec"
+	"golang/syscall"
+	"golang/time" as gotime
+	"io"
+	"text"
+)
+
+// An Error says why running a program failed.
+pub enum Error {
+	// NotFound: no program has the name, on the PATH or at the path.
+	NotFound(program string)
+	// Failed: the program exited with a status other than 0.
+	Failed(program string, code int, stderr string)
+	// Killed: a signal ended the program (or the context cancelled it).
+	Killed(program string, signal string)
+	// Io: the program couldn't be started or its output read.
+	Io(program string, cause error)
+
+	pub fn error() string {
+		return match self {
+			NotFound(p) => p + ": program not found",
+			Failed(p, code, stderr) => failedText(p, code, stderr),
+			Killed(p, sig) => p + ": killed by " + sig,
+			Io(p, cause) => p + ": " + cause.error(),
+		}
+	}
+}
+
+fn failedText(p string, code int, stderr string) string {
+	val first = text.lines(text.trim(stderr)).first().unwrap("")
+	if first == "" {
+		return p + ": exit status " + text.fromInt(i64(code))
+	}
+	return p + ": exit status " + text.fromInt(i64(code)) + ": " + first
+}
+
+// What a program wrote, and how it exited.
+pub struct Output {
+	pub stdout string
+	pub stderr string
+	pub code int
+}
+
+// run runs program with args to its end.
+pub fn run(program string, args ...string) Result<Output, Error> {
+	return command(program, args...).run()
+}
+
+// command returns a Command that runs program with args.
+pub fn command(program string, args ...string) Command {
+	return Command(program: program, args: List(args), dir: "", env: [], stdin: None, failOk: false, next: None)
+}
+
+// A Command is a program to run, and how. Its methods return a changed
+// copy, so they chain.
+pub struct Command {
+	program string
+	args List<string>
+	dir string
+	env List<string>
+	stdin Option<Bytes>
+	failOk bool
+	next Option<*Command>
+
+	// arg adds an argument.
+	pub fn arg(a string) Command {
+		var c = self
+		c.args = List(append(c.args.slice()[:len(c.args):len(c.args)], a))
+		return c
+	}
+
+	// withArgs adds arguments.
+	pub fn withArgs(xs ...string) Command {
+		var c = self
+		c.args = List(append(c.args.slice()[:len(c.args):len(c.args)], xs...))
+		return c
+	}
+
+	// dir sets the working directory.
+	pub fn dir(path string) Command {
+		var c = self
+		c.dir = path
+		return c
+	}
+
+	// env sets an environment variable, in addition to the program's own.
+	pub fn env(name string, value string) Command {
+		var c = self
+		c.env = List(append(c.env.slice()[:len(c.env):len(c.env)], name + "=" + value))
+		return c
+	}
+
+	// input gives data to the program on its standard input.
+	pub fn input(data string | Bytes) Command {
+		var c = self
+		c.stdin = Some(switch typeof(data) { case string: Bytes(data); case Bytes: data })
+		return c
+	}
+
+	// allowFailure makes an exit status other than 0 part of the Output
+	// instead of a Failed error.
+	pub fn allowFailure() Command {
+		var c = self
+		c.failOk = true
+		return c
+	}
+
+	// pipe returns a command that runs c with its standard output going
+	// to next's standard input; its Output is next's.
+	pub fn pipe(next Command) Command {
+		val first = self
+		return Command(program: next.program, args: next.args, dir: next.dir, env: next.env, stdin: None, failOk: next.failOk, next: Some(&first))
+	}
+
+	// run runs the command to its end.
+	pub fn run() Result<Output, Error> {
+		var input = self.stdin
+		if val Some(prev) = self.next {
+			switch prev.run() {
+			case Ok(out):
+				input = Some(Bytes(out.stdout))
+			case Err(e):
+				return Err(e)
+			}
+		}
+		val cmd = self.goCmd()
+		if val Some(b) = input {
+			cmd.Stdin = bytes.newReader(b)
+		}
+		var stdout bytes.Buffer
+		var stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if val err0 = cmd.start(); err0 != nil {
+			return Err(startError(self.program, err0))
+		}
+		val stop = killOnCancel(cmd)
+		val err = cmd.wait()
+		stop()
+		val out = Output(stdout: stdout.string(), stderr: stderr.string(), code: 0)
+		if err == nil {
+			return Ok(out)
+		}
+		return self.failure(err, out)
+	}
+
+	// lines returns the lines the program writes to standard output, as it
+	// writes them. A failure ends the stream.
+	pub fn lines() Stream<string, Error> {
+		val c = self
+		return stream<string, Error>(yield => {
+			val cmd = c.goCmd()
+			if val Some(b) = c.stdin {
+				cmd.Stdin = bytes.newReader(b)
+			}
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			val pipe, err = cmd.stdoutPipe()
+			if err != nil {
+				return Some(Io(c.program, err))
+			}
+			if val err2 = cmd.start(); err2 != nil {
+				return Some(startError(c.program, err2))
+			}
+			var stopped = false
+			val readErr = io.lines(io.fromGoReader(pipe)).feed(l => {
+				if !yield(l) {
+					stopped = true
+					return false
+				}
+				return true
+			})
+			if stopped {
+				_ = cmd.Process.kill()
+				_ = cmd.wait()
+				return None
+			}
+			val werr = cmd.wait()
+			if val Some(e) = readErr {
+				return Some(Io(c.program, e))
+			}
+			if werr != nil {
+				if val Err(e) = c.failure(werr, Output(stdout: "", stderr: stderr.string(), code: 0)) {
+					return Some(e)
+				}
+			}
+			return None
+		})
+	}
+
+	// spawn starts the command and returns at once.
+	pub fn spawn() Result<Child, Error> {
+		val cmd = self.goCmd()
+		if val Some(b) = self.stdin {
+			cmd.Stdin = bytes.newReader(b)
+		}
+		val st = &ChildState(cmd: cmd, program: self.program)
+		cmd.Stdout = &st.stdout
+		cmd.Stderr = &st.stderr
+		if val err = cmd.start(); err != nil {
+			return Err(startError(self.program, err))
+		}
+		return Ok(Child(st))
+	}
+
+	fn goCmd() *exec.Cmd {
+		val ctx = Gloss_current()
+		val cmd = exec.command(self.program, self.args.slice()...)
+		cmd.Dir = self.dir
+		if len(self.env) > 0 {
+			cmd.Env = append(goos.environ(), self.env.slice()...)
+		}
+		_ = ctx
+		return cmd
+	}
+
+	fn failure(err error, out Output) Result<Output, Error> {
+		var exitErr *exec.ExitError = nil
+		if errors.as(err, &exitErr) {
+			if val ws = exitErr.Sys().(syscall.WaitStatus); ws.signaled() {
+				return Err(Killed(self.program, ws.signal().string()))
+			}
+			val code = exitErr.exitCode()
+			if self.failOk {
+				return Ok(Output(stdout: out.stdout, stderr: out.stderr, code: code))
+			}
+			return Err(Failed(self.program, code, out.stderr))
+		}
+		return Err(startError(self.program, err))
+	}
+}
+
+// killOnCancel kills cmd's process if the context is cancelled or its
+// deadline passes before the returned function is called.
+fn killOnCancel(cmd *exec.Cmd) fn() {
+	val ctx = Gloss_current()
+	if ctx.done == nil && ctx.deadline.isZero() {
+		return () => {}
+	}
+	val quit = make(chan void)
+	val done = ctx.done
+	val deadline = ctx.deadline
+	go fn() {
+		var timeout <-chan gotime.Time = nil
+		if !deadline.isZero() {
+			val t = gotime.newTimer(gotime.until(deadline))
+			defer t.stop()
+			timeout = t.C
+		}
+		select {
+		case <-quit:
+		case <-done:
+			_ = cmd.Process.kill()
+		case <-timeout:
+			_ = cmd.Process.kill()
+		}
+	}()
+	return () => { close(quit) }
+}
+
+fn startError(program string, err error) Error {
+	if errors.is(err, exec.ErrNotFound) || errors.is(err, goos.ErrNotExist) {
+		return NotFound(program)
+	}
+	return Io(program, err)
+}
+
+// A program started by spawn.
+pub struct Child {
+	st *ChildState
+
+	// pid returns the program's process ID.
+	pub fn pid() int { return self.st.cmd.Process.Pid }
+
+	// wait waits for the program to end.
+	pub fn wait() Result<Output, Error> {
+		val err = self.st.cmd.wait()
+		val out = Output(stdout: self.st.stdout.string(), stderr: self.st.stderr.string(), code: 0)
+		if err == nil {
+			return Ok(out)
+		}
+		return command(self.st.program).failure(err, out)
+	}
+
+	// kill ends the program at once.
+	pub fn kill() { _ = self.st.cmd.Process.kill() }
+}
+
+struct ChildState {
+	cmd *exec.Cmd
+	program string
+	stdout bytes.Buffer
+	stderr bytes.Buffer
+}
+
+// which returns the path of the program name on the PATH, if there is one.
+pub fn which(name string) Option<string> {
+	val p, err = exec.lookPath(name)
+	if err != nil {
+		return None
+	}
+	return Some(p)
+}

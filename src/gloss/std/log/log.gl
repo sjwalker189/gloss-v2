@@ -1,0 +1,288 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package log writes structured log records: a message and named values.
+//
+//	log.info("saved order", "id", order.id, "user", user.email)
+//	// 2026-11-27T09:30:00.123Z INFO saved order id=8812 user=ada@example.com
+//
+// Values follow the message as name, value pairs. Where records go, and
+// the least level written, come from the context, so a request handler
+// can add fields for everything it calls:
+//
+//	log.with(["request", id], () => handle(req))
+//	log.withSink(log.json(io.stdout), () => serve())
+//
+// (When template literals can be passed as values, log.info(`saved order
+// ${order.id}`) will record the values as fields by itself.)
+package log
+
+import (
+	"golang/encoding/json" as gojson
+	"golang/os" as goos
+	"golang/sync" as gosync
+	"io"
+	"text" as txt
+	"time"
+)
+
+// The importance of a record.
+pub enum Level {
+	Debug
+	Info
+	Warn
+	Error
+
+	pub fn string() string {
+		return match self {
+			Debug => "DEBUG",
+			Info => "INFO",
+			Warn => "WARN",
+			Error => "ERROR",
+		}
+	}
+
+	fn rank() int {
+		return match self {
+			Debug => 0,
+			Info => 1,
+			Warn => 2,
+			Error => 3,
+		}
+	}
+}
+
+// A log record.
+pub struct Record {
+	pub level Level
+	pub time time.Instant
+	pub message string
+	pub fields List<(string, any)>
+
+	// get returns the value of the field name, if the record has it.
+	pub fn get(name string) Option<any> {
+		for f in self.fields {
+			if f.0 == name {
+				return Some(f.1)
+			}
+		}
+		return None
+	}
+}
+
+// A Sink writes records somewhere.
+pub interface Sink {
+	write(r Record)
+}
+
+// debug logs a message at the Debug level, with name, value pairs.
+pub fn debug(message string, fields ...any) { emit(Level.Debug, message, fields) }
+
+// info logs a message at the Info level, with name, value pairs.
+pub fn info(message string, fields ...any) { emit(Level.Info, message, fields) }
+
+// warn logs a message at the Warn level, with name, value pairs.
+pub fn warn(message string, fields ...any) { emit(Level.Warn, message, fields) }
+
+// error logs a message at the Error level, with name, value pairs.
+pub fn error(message string, fields ...any) { emit(Level.Error, message, fields) }
+
+fn emit(level Level, message string, fields []any) {
+	val cfg = config()
+	if level.rank() < cfg.min.rank() {
+		return
+	}
+	var fs List<(string, any)> = []
+	fs.push(cfg.fields...)
+	for var i = 0; i < len(fields); i += 2 {
+		if i + 1 < len(fields) {
+			fs.push((txt.fromAny(fields[i]), fields[i+1]))
+		} else {
+			fs.push(("!extra", fields[i]))
+		}
+	}
+	cfg.sink.write(Record(level: level, time: time.now(), message: message, fields: fs))
+}
+
+// The context's logging settings.
+struct Config {
+	sink Sink
+	min Level
+	fields List<(string, any)>
+}
+
+// The key of the settings in the context's values.
+pub struct ConfigKey {}
+
+var defaultSink Sink = text(io.stderr)
+
+fn config() Config {
+	if val Some(c) = context.value(ConfigKey()) {
+		switch typeof(c) {
+		case Config:
+			return c
+		}
+	}
+	return Config(sink: defaultSink, min: Level.Info, fields: [])
+}
+
+fn withConfig<T any>(c Config, f fn() T) T {
+	context.values = context.withValue(ConfigKey(), c)
+	return f()
+}
+
+// with runs f with fields (name, value pairs) added to every record it
+// and its callees log, and returns what f returns.
+pub fn with<T any>(fields List<any>, f fn() T) T {
+	var c = config()
+	var fs List<(string, any)> = []
+	fs.push(c.fields...)
+	for var i = 0; i + 1 < len(fields); i += 2 {
+		fs.push((txt.fromAny(fields[i]), fields[i+1]))
+	}
+	c.fields = fs
+	return withConfig(c, f)
+}
+
+// withSink runs f with records going to sink, and returns what f returns.
+pub fn withSink<T any>(sink Sink, f fn() T) T {
+	var c = config()
+	c.sink = sink
+	return withConfig(c, f)
+}
+
+// withLevel runs f writing only records at level or above, and returns
+// what f returns.
+pub fn withLevel<T any>(level Level, f fn() T) T {
+	var c = config()
+	c.min = level
+	return withConfig(c, f)
+}
+
+// setDefault makes sink where records go when the context names no sink.
+pub fn setDefault(sink Sink) { defaultSink = sink }
+
+// Sinks
+
+// text returns a Sink writing a line of text per record to w:
+// "2026-11-27T09:30:00.123Z INFO saved order id=8812".
+pub fn text(w io.Writer) Sink { return &TextSink(w, &gosync.Mutex()) }
+
+struct TextSink {
+	w io.Writer
+	mu *gosync.Mutex
+
+	pub fn write(r Record) {
+		var b = txt.Builder()
+		b.add(r.time.inUtc().format("yyyy-MM-dd'T'HH:mm:ss.SSSX"))
+		b.add(" ")
+		b.add(r.level.string())
+		b.add(" ")
+		b.add(r.message)
+		for f in r.fields {
+			b.add(" ")
+			b.add(f.0)
+			b.add("=")
+			b.add(textValue(f.1))
+		}
+		b.add("\n")
+		self.mu.lock()
+		defer self.mu.unlock()
+		_ = io.write(self.w, b.string())
+	}
+}
+
+fn textValue(v any) string {
+	val s = txt.fromAny(v)
+	if s == "" || txt.contains(s, " ") || txt.contains(s, "=") || txt.contains(s, "\"") || txt.contains(s, "\n") {
+		return txt.quote(s)
+	}
+	return s
+}
+
+// json returns a Sink writing a JSON object per record to w, one per line:
+// {"time":"...","level":"INFO","msg":"saved order","id":8812}.
+pub fn json(w io.Writer) Sink { return &JsonSink(w, &gosync.Mutex()) }
+
+struct JsonSink {
+	w io.Writer
+	mu *gosync.Mutex
+
+	pub fn write(r Record) {
+		var b = txt.Builder()
+		b.add(`{"time":`)
+		b.add(jsonValue(r.time.string()))
+		b.add(`,"level":`)
+		b.add(jsonValue(r.level.string()))
+		b.add(`,"msg":`)
+		b.add(jsonValue(r.message))
+		for f in r.fields {
+			b.add(",")
+			b.add(jsonValue(f.0))
+			b.add(":")
+			b.add(jsonValue(f.1))
+		}
+		b.add("}\n")
+		self.mu.lock()
+		defer self.mu.unlock()
+		_ = io.write(self.w, b.string())
+	}
+}
+
+fn jsonValue(v any) string {
+	switch typeof(v) {
+	case error:
+		return jsonValue(v.error())
+	case string, bool, int, i64, i32, u64, f64, f32:
+		val b, err = gojson.marshal(v)
+		if err == nil {
+			return string(b)
+		}
+	}
+	val b, _ = gojson.marshal(txt.fromAny(v))
+	return string(b)
+}
+
+// A Memory sink keeps records, for tests.
+pub struct Memory {
+	st *MemoryState
+
+	pub fn write(r Record) {
+		self.st.mu.lock()
+		defer self.st.mu.unlock()
+		self.st.records.push(r)
+	}
+
+	// records returns the records written so far.
+	pub fn records() List<Record> {
+		self.st.mu.lock()
+		defer self.st.mu.unlock()
+		return List(self.st.records.slice()[:len(self.st.records):len(self.st.records)])
+	}
+
+	// messages returns the messages of the records written so far.
+	pub fn messages() List<string> { return self.records().map(r => r.message).collect() }
+}
+
+struct MemoryState {
+	mu gosync.Mutex
+	records List<Record>
+}
+
+// memory returns a sink that keeps records, for tests.
+pub fn memory() Memory { return Memory(&MemoryState(records: [])) }
+
+// discard returns a sink that drops records.
+pub fn discard() Sink { return &Discard() }
+
+struct Discard {
+	pub fn write(r Record) {}
+}
+
+// fatal logs a message at the Error level and ends the program with
+// status 1.
+pub fn fatal(message string, fields ...any) {
+	emit(Level.Error, message, fields)
+	goos.exit(1)
+}
