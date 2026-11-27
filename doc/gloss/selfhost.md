@@ -159,39 +159,42 @@ doesn't yet.
   free conversion. Gloss's enums, unions and tuples keep slots of their
   own types. The overlapping layout in plan.md §1 isn't adopted.
 - Decision still open: generics. The writer keeps Go's shaped generics.
-  enum layout and Go's shaped generics.
 
-### M3: Translate the back end
+### M3: glossc's front end is the only front end (redefined 2026-11-27)
 
-Run `glosstool port` over the back-end packages, in dependency order:
+The original M3, translating the back end with `glosstool port`, was
+done by the translation-first order (see "Status and order"): the whole
+toolchain is translated Gloss under `cmd/glossc/backend/`, and
+`selfhost.bash` checks the bootstrap. What remains of the front-end
+plan is to make glossc's own front end (`cst`, `ast`, `check`,
+`unified`) compile everything, and delete the translated `syntax` and
+`types2`.
 
-| Packages | Go lines |
-|---|---|
-| base, types, ir, typecheck (what remains after the front end) | ≈ 23k |
-| noder/reader.go and linker (the unified IR reader) | ≈ 5k |
-| inline, devirtualize, escape, staticinit, walk | ≈ 17k |
-| ssagen, ssa, liveness, abi | ≈ 53k |
-| reflectdata, staticdata, dwarfgen, objw | ≈ 6k |
-| arm64, amd64 | ≈ 10k |
-| cmd/internal/obj, obj/arm64, obj/x86 | ≈ 58k, much of it tables |
+1. **Survey.** Build the toolchain, the base layer and every test with
+   `GLOSSFRONT` naming everything, and sort the failures by package and
+   cause, as M2's survey did.
+2. **Close the gaps** the survey finds. Known so far: a method called
+   through a type parameter (gloss/ui's `parent.newMarker`); the base
+   layer's Go forms (`goto`, embedding, nil pointers, `iota`) through
+   the writer.
+3. **Make it the default**: glossc runs its front end for every
+   package; `GLOSSFRONT` goes.
+4. **Delete** `backend/syntax`, `backend/types2` and the parts of
+   `backend/noder` that read syntax trees. The tools that use them
+   (gofmt, vet, the LSP) move onto `cst` and `check`.
 
-Generated code is not translated. Its generators are ported to emit
-Gloss instead:
-
-- ssa/_gen (rulegen), which emits the rewrite rules (≈ 307k lines) and
-  opGen (≈ 117k lines);
-- ir's mknode;
-- typecheck's mkbuiltin;
-- the stringers.
-
-Start with a **spike**: port `ssa` alone (33k lines), and record what the
-port tool cannot handle and what is slow. The spike decides the order and
-the prerequisites below.
+The decision on generics (shapes or monomorphisation) is taken here.
 
 **Gate:**
-- glossc, built by v1, compiles and runs every test without v1's back
-  end, using Go's linker and runtime.
-- The output binaries match v1's in run time and size, within noise.
+- glossc builds itself with only its own front end, and `selfhost.bash`
+  still finds stage 1 and stage 2 the same bytes;
+- test/gloss, Gloss by Example, gloss/std, gloss/ui, the base layer's
+  and the toolchain's tests pass;
+- compile time is within 1.15x of the translated front end's;
+- `backend/syntax` and `backend/types2` are gone.
+
+Then the translated back end is rewritten idiomatically (`?*T` for nil,
+no embedding, no `goto`), package by package.
 
 ### M4: Self-hosting
 
