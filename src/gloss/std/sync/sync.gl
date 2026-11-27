@@ -1,98 +1,438 @@
-// Copyright 2009 The Go Authors. All rights reserved.
 // Copyright 2026 The Gloss Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-// Package sync provides basic synchronization primitives such as mutual
-// exclusion locks. Other than the Once and WaitGroup types, most are
-// intended for use by low-level library routines. Higher-level
-// synchronization is better done via channels and communication.
+// Package sync runs work concurrently and shares state between tasks.
 //
-// Values containing the types defined in this package should not be
-// copied: use them through a pointer, or as fields of a value used
-// through a pointer.
+// spawn runs a function in a new task; Channels carry values between
+// tasks, and select waits for the first of several (tasks.gl).
 //
-// The types are Go's: they rest on the runtime's semaphores and
-// scheduler, and Gloss and Go code share them.
+// Structured concurrency keeps tasks from outliving the work that
+// started them: a scope waits for its tasks and cancels them on failure,
+// and mapAll runs a function over a list concurrently, with a limit,
+// stopping at the first error:
+//
+//	val pages = urls |> sync.mapAll(fetch, 8)?
+//
+// Shared state lives in a Guarded value, reachable only under its lock:
+//
+//	val hits = sync.guard(Map<string, int>())
+//	hits.change(m => { (*m)[path] += 1 })
+//
+// Cancellation and deadlines are the context's: a cancelled scope closes
+// its tasks' context.done, and time.sleep, http and sql calls stop.
 package sync
 
-import "gloss/sys"
+import (
+	"golang/sync" as gosync
+	"golang/sync/atomic"
+	"time"
+)
 
-// A Mutex is a mutual exclusion lock. The zero value is an unlocked mutex.
-pub type Mutex = sys.Mutex
+// Shared state
 
-// A RWMutex is a reader/writer mutual exclusion lock. The lock can be held
-// by an arbitrary number of readers or a single writer. The zero value is
-// an unlocked mutex.
-pub type RWMutex = sys.RWMutex
+// A Guarded holds a value that tasks share, and a lock: the value is
+// reachable only inside with and read, so it can't be used unlocked.
+// Copies of a Guarded share the value.
+pub struct Guarded<T any> {
+	st *GuardState<T>
 
-// A WaitGroup waits for a collection of goroutines to finish:
-//
-//	var wg sync.WaitGroup
-//	for _, x := range xs {
-//		wg.spawn(() => process(x))
-//	}
-//	wg.wait()
-//
-// A WaitGroup must not be copied after first use.
-pub struct WaitGroup {
-	wg sys.WaitGroup
-
-	// spawn runs f in a new goroutine, which wait waits for: like
-	// sync.spawn, without a Task.
-	pub mut fn spawn(f fn()) {
-		self.wg.go(f)
+	// with calls f with the value, locked for this task alone, and returns
+	// what f returns. f may change the value through the pointer.
+	pub fn with<R any>(f fn(value *T) R) R {
+		self.st.mu.lock()
+		defer self.st.mu.unlock()
+		return f(&self.st.value)
 	}
 
-	// wait waits until the goroutines of spawn have returned and the
-	// counter of add and done is zero.
-	pub mut fn wait() {
-		self.wg.wait()
+	// change calls f with the value, locked for this task alone: f changes
+	// it through the pointer.
+	pub fn change(f fn(value *T)) {
+		self.st.mu.lock()
+		defer self.st.mu.unlock()
+		f(&self.st.value)
 	}
 
-	// add adds n, which may be negative, to the counter of goroutines
-	// started some other way, such as by sync.spawn; each calls done when
-	// it finishes.
-	pub mut fn add(n int) {
-		self.wg.add(n)
+	// read calls f with a copy of the value, locked against changes but
+	// not against other readers, and returns what f returns.
+	pub fn read<R any>(f fn(value T) R) R {
+		self.st.mu.rLock()
+		defer self.st.mu.rUnlock()
+		return f(self.st.value)
 	}
 
-	// done decrements the counter of add by one.
-	pub mut fn done() {
-		self.wg.done()
+	// get returns a copy of the value.
+	pub fn get() T {
+		self.st.mu.rLock()
+		defer self.st.mu.rUnlock()
+		return self.st.value
+	}
+
+	// set replaces the value.
+	pub fn set(v T) {
+		self.st.mu.lock()
+		defer self.st.mu.unlock()
+		self.st.value = v
+	}
+
+	// update replaces the value with f of it.
+	pub fn update(f fn(T) T) {
+		self.st.mu.lock()
+		defer self.st.mu.unlock()
+		self.st.value = f(self.st.value)
 	}
 }
 
-// Once is an object that will perform exactly one action.
-pub type Once = sys.Once
+struct GuardState<T any> {
+	mu gosync.RWMutex
+	value T
+}
 
-// Cond implements a condition variable, a rendezvous point for goroutines
-// waiting for or announcing the occurrence of an event.
-pub type Cond = sys.Cond
+// guard returns a Guarded holding v.
+pub fn guard<T any>(v T) Guarded<T> {
+	return Guarded<T>(&GuardState<T>(value: v))
+}
 
-// A Pool is a set of temporary objects that may be individually saved and
-// retrieved.
-pub type Pool = sys.Pool
+// An Atomic holds a value that tasks read and replace without a lock.
+// Its zero value holds T's zero value.
+pub struct Atomic<T any> {
+	p atomic.Pointer<T>
 
-// Map is like a Go map[any]any but is safe for concurrent use by multiple
-// goroutines without additional locking or coordination.
-pub type Map = sys.SyncMap
+	// load returns the value.
+	pub mut fn load() T {
+		val p = self.p.load()
+		if p == nil {
+			var zero T
+			return zero
+		}
+		return *p
+	}
 
-// A Locker represents an object that can be locked and unlocked.
-pub type Locker = sys.Locker
+	// store replaces the value.
+	pub mut fn store(v T) { self.p.store(&v) }
 
-// newCond returns a new Cond with Locker l.
-pub fn newCond(l Locker) *Cond { return sys.newCond(l) }
+	// swap replaces the value and returns the old one.
+	pub mut fn swap(v T) T {
+		val old = self.p.swap(&v)
+		if old == nil {
+			var zero T
+			return zero
+		}
+		return *old
+	}
 
-// onceFunc returns a function that invokes f only once. The returned
-// function may be called concurrently. If f panics, the returned function
-// will panic with the same value on every call.
-pub fn onceFunc(f fn()) fn() { return sys.onceFunc(f) }
+	// update replaces the value with f of it, retrying if another task
+	// changed it meanwhile; f may run more than once.
+	pub mut fn update(f fn(T) T) T {
+		for {
+			val old = self.p.load()
+			var cur T
+			if old != nil {
+				cur = *old
+			}
+			val next = f(cur)
+			if self.p.compareAndSwap(old, &next) {
+				return next
+			}
+		}
+	}
+}
 
-// onceValue returns a function that invokes f only once and returns the
-// value returned by f. The returned function may be called concurrently.
-pub fn onceValue<T any>(f fn() T) fn() T { return sys.onceValue(f) }
+// An AtomicInt is an integer that tasks change without a lock. Its zero
+// value is 0.
+pub struct AtomicInt {
+	v atomic.Int64
 
-// onceValues returns a function that invokes f only once and returns the
-// values returned by f. The returned function may be called concurrently.
-pub fn onceValues<T1, T2 any>(f fn() (T1, T2)) fn() (T1, T2) { return sys.onceValues(f) }
+	// load returns the value.
+	pub mut fn load() i64 { return self.v.load() }
+
+	// store replaces the value.
+	pub mut fn store(n i64) { self.v.store(n) }
+
+	// add adds delta and returns the new value.
+	pub mut fn add(delta i64) i64 { return self.v.add(delta) }
+
+	// swap replaces the value and returns the old one.
+	pub mut fn swap(n i64) i64 { return self.v.swap(n) }
+
+	// compareAndSwap replaces the value with new if it is old, and reports
+	// whether it did.
+	pub mut fn compareAndSwap(old i64, new i64) bool { return self.v.compareAndSwap(old, new) }
+}
+
+// A Lazy computes a value once, when it is first asked for, even if many
+// tasks ask at once.
+pub struct Lazy<T any> {
+	f fn() T
+
+	// get returns the value, computing it the first time.
+	pub fn get() T { return self.f() }
+}
+
+// lazy returns a Lazy of what f returns.
+pub fn lazy<T any>(f fn() T) Lazy<T> {
+	return Lazy<T>(gosync.onceValue(f))
+}
+
+// A Limit lets at most n tasks run a section at once: a counting
+// semaphore.
+pub struct Limit {
+	slots chan void
+
+	// run calls f when a slot is free and returns what it returns, or
+	// Cancelled if the context is cancelled first.
+	pub fn run<T any>(f fn() T) Result<T, Cancelled> {
+		val c = Gloss_current()
+		if c.done == nil {
+			self.slots <- void()
+		} else {
+			select {
+			case self.slots <- void():
+			case <-c.done:
+				return Err(Cancelled(byDeadline: false))
+			}
+		}
+		defer { <-self.slots }
+		return Ok(f())
+	}
+}
+
+// limit returns a Limit of n tasks at once.
+pub fn limit(n int) Limit {
+	if n <= 0 {
+		panic("sync.limit: n must be positive")
+	}
+	return Limit(make(chan void, n))
+}
+
+// Cancellation and deadlines
+
+// isCancelled reports whether the context has been cancelled or its deadline
+// has passed: long loops check it to stop early.
+pub fn isCancelled() bool { return Gloss_current().expired() }
+
+// checkCancelled returns Cancelled if the context has been cancelled or
+// its deadline has passed: return checkCancelled()? at safe points.
+pub fn checkCancelled() Result<void, Cancelled> {
+	val c = Gloss_current()
+	if !c.deadline.isZero() && !time.now().toGo().before(c.deadline) {
+		return Err(Cancelled(byDeadline: true))
+	}
+	if c.done != nil {
+		select {
+		case <-c.done:
+			return Err(Cancelled(byDeadline: false))
+		default:
+		}
+	}
+	return Ok()
+}
+
+// withTimeout runs f with a deadline d from now (or the context's own, if
+// sooner), and returns what f returns.
+pub fn withTimeout<T any>(d time.Duration, f fn() T) T {
+	return withDeadline(time.now().add(d), f)
+}
+
+// withDeadline runs f with the deadline at (or the context's own, if
+// sooner), and returns what f returns.
+pub fn withDeadline<T any>(at time.Instant, f fn() T) T {
+	val c = Gloss_current()
+	if c.deadline.isZero() || at.toGo().before(c.deadline) {
+		context.deadline = at.toGo()
+	}
+	return f()
+}
+
+// withCancel runs f with a context that cancel cancels, and returns what
+// f returns. Tasks f spawns see the cancellation.
+pub fn withCancel<T any>(f fn(cancel fn()) T) T {
+	val ch = make(chan void)
+	val once = &gosync.Once()
+	val cancel = () => { once.do(() => { close(ch) }) }
+	val stop = linkDone(ch)
+	defer stop()
+	return f(cancel)
+}
+
+// linkDone makes the context's done channel one that closes when ch or
+// the old done channel closes, and returns a function that ends the
+// link.
+fn linkDone(ch chan void) fn() {
+	val parent = Gloss_current().done
+	if parent == nil {
+		context.done = ch
+		return () => {}
+	}
+	val merged = make(chan void)
+	val quit = make(chan void)
+	go fn() {
+		select {
+		case <-ch:
+			close(merged)
+		case <-parent:
+			close(merged)
+		case <-quit:
+		}
+	}()
+	context.done = merged
+	return () => { close(quit) }
+}
+
+// Structured concurrency
+
+// A Scope starts tasks that end with it: scope waits for them, and
+// cancels them when its function fails.
+pub struct Scope {
+	st *ScopeState
+
+	// spawn runs f in a new task of the scope, with the scope's context.
+	pub fn spawn<T any>(f fn() T) Task<T> {
+		self.st.wg.add(1)
+		val done = self.st.done
+		return spawn(() => {
+			defer self.st.wg.done()
+			context.done = done
+			return f()
+		})
+	}
+
+	// spawnVoid runs f, which has no result, in a new task of the scope.
+	pub fn spawnVoid(f fn()) Task<void> {
+		return self.spawn<void>(() => {
+			f()
+			return void()
+		})
+	}
+
+	// cancel cancels the scope's tasks: their context.done closes.
+	pub fn cancel() { self.st.cancel() }
+}
+
+struct ScopeState {
+	wg gosync.WaitGroup
+	done chan void
+	once gosync.Once
+
+	mut fn cancel() { self.once.do(() => { close(self.done) }) }
+}
+
+// scope runs f with a Scope for starting tasks, waits for the tasks to
+// end, and returns what f returns. If f fails, the tasks are cancelled
+// (their context.done closes) before the wait.
+//
+//	val (user, orders) = sync.scope(s => {
+//		val u = s.spawn(() => loadUser(id))
+//		val o = s.spawn(() => loadOrders(id))
+//		return Ok((u.wait()?, o.wait()?))
+//	})?
+pub fn scope<T, E any>(f fn(s Scope) Result<T, E>) Result<T, E> {
+	val st = &ScopeState(done: make(chan void))
+	val stop = linkDone(st.done)
+	val s = Scope(st)
+	val r = f(s)
+	if r.isErr() {
+		st.cancel()
+	}
+	st.wg.wait()
+	st.cancel()
+	stop()
+	return r
+}
+
+// mapAll calls f on each element of xs concurrently, at most limit at
+// once (no limit if 0), and returns the results in order; at the first
+// error it cancels the calls still running and returns that error.
+pub fn mapAll<T, U, E any>(xs List<T>, f fn(T) Result<U, E>, limit int = 0) Result<List<U>, E> {
+	val out = make(List<U>, len(xs))
+	var first Option<E> = None
+	val mu = &gosync.Mutex()
+	val r = scope<void, E>(s => {
+		var slots chan void = nil
+		if limit > 0 {
+			slots = make(chan void, limit)
+		}
+		for i, x in xs {
+			if slots != nil {
+				select {
+				case slots <- void():
+				case <-s.st.done:
+				}
+			}
+			if cancelledScope(s) {
+				break
+			}
+			s.spawnVoid(() => {
+				defer {
+					if slots != nil {
+						<-slots
+					}
+				}
+				switch f(x) {
+				case Ok(v):
+					out[i] = v
+				case Err(e):
+					mu.lock()
+					if first.isNone() {
+						first = Some(e)
+					}
+					mu.unlock()
+					s.cancel()
+				}
+			})
+		}
+		return Ok()
+	})
+	if val Some(e) = first {
+		return Err(e)
+	}
+	if val Err(e) = r {
+		return Err(e)
+	}
+	return Ok(out)
+}
+
+fn cancelledScope(s Scope) bool {
+	select {
+	case <-s.st.done:
+		return true
+	default:
+	}
+	return false
+}
+
+// race runs each of fs concurrently and returns the first success,
+// cancelling the others; if all fail, it returns the first failure.
+pub fn race<T, E any>(fs List<fn() Result<T, E>>) Result<T, E> {
+	if len(fs) == 0 {
+		panic("sync.race: no functions")
+	}
+	val results = make(chan Result<T, E>, len(fs))
+	return withCancel(cancel => {
+		for f in fs {
+			spawn(() => { results <- f() })
+		}
+		var firstErr Option<Result<T, E>> = None
+		for _ in fs {
+			val r = <-results
+			if r.isOk() {
+				cancel()
+				return r
+			}
+			if firstErr.isNone() {
+				firstErr = Some(r)
+			}
+		}
+		return firstErr.expect("race: a result")
+	})
+}
+
+// after returns a channel that receives the time once, after d.
+pub fn after(d time.Duration) Channel<time.Instant> {
+	val ch = make(Channel<time.Instant>, 1)
+	go fn() {
+		_ = time.sleep(d)
+		ch <- time.now()
+	}()
+	return ch
+}

@@ -1,0 +1,608 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package fs reads and writes files and directories, and works with
+// paths.
+//
+// The common cases are one call each:
+//
+//	val config = fs.readText("app.toml")?
+//	fs.write("out.txt", report)?
+//	val n = fs.lines("access.log").filter(l => text.contains(l, "500")).count()?
+//
+// Failures are an Error that names the path and what went wrong, so
+// callers match on it instead of testing for sentinel values:
+//
+//	match fs.readText(path) {
+//		Ok(text) => use(text),
+//		Err(NotFound(_)) => useDefaults(),
+//		Err(e) => return Err(e),
+//	}
+//
+// Paths are strings, using the host's separator.
+package fs
+
+import (
+	"golang/errors"
+	"golang/io" as goio
+	"golang/io/fs" as gofs
+	"golang/os" as goos
+	"golang/path/filepath"
+	"golang/syscall"
+	"io"
+	"text"
+	"time"
+)
+
+// An Error says which path an operation failed on, and why.
+pub enum Error {
+	NotFound(path string)
+	PermissionDenied(path string, op Op)
+	AlreadyExists(path string)
+	NotADirectory(path string)
+	IsADirectory(path string)
+	NotEmpty(path string)
+	Io(path string, op Op, cause error)
+
+	pub fn error() string {
+		return match self {
+			NotFound(path) => path + ": not found",
+			PermissionDenied(path, op) => path + ": permission denied (" + op.string() + ")",
+			AlreadyExists(path) => path + ": already exists",
+			NotADirectory(path) => path + ": not a directory",
+			IsADirectory(path) => path + ": is a directory",
+			NotEmpty(path) => path + ": directory not empty",
+			Io(path, op, cause) => path + ": " + op.string() + ": " + causeText(cause),
+		}
+	}
+
+	// path returns the path the operation failed on.
+	pub fn path() string {
+		return match self {
+			NotFound(p) => p,
+			PermissionDenied(p, _) => p,
+			AlreadyExists(p) => p,
+			NotADirectory(p) => p,
+			IsADirectory(p) => p,
+			NotEmpty(p) => p,
+			Io(p, _, _) => p,
+		}
+	}
+}
+
+// An Op is the kind of operation that failed.
+pub enum Op {
+	Reading
+	Writing
+	Creating
+	Removing
+	Renaming
+	Listing
+	Inspecting
+	Opening
+
+	pub fn string() string {
+		return match self {
+			Reading => "reading",
+			Writing => "writing",
+			Creating => "creating",
+			Removing => "removing",
+			Renaming => "renaming",
+			Listing => "listing",
+			Inspecting => "inspecting",
+			Opening => "opening",
+		}
+	}
+}
+
+// A Kind is what a path names.
+pub enum Kind {
+	RegularFile
+	Directory
+	Symlink
+	Other
+}
+
+fn causeText(err error) string {
+	switch typeof(err) {
+	case *gofs.PathError:
+		return err.Err.error()
+	case *goos.LinkError:
+		return err.Err.error()
+	}
+	return err.error()
+}
+
+// fromGo turns an error of Go's os into an Error.
+fn fromGo(path string, op Op, err error) Error {
+	switch {
+	case errors.is(err, gofs.ErrNotExist):
+		return NotFound(path)
+	case errors.is(err, gofs.ErrPermission):
+		return PermissionDenied(path, op)
+	case errors.is(err, gofs.ErrExist):
+		return AlreadyExists(path)
+	case errors.is(err, syscall.ENOTDIR):
+		return NotADirectory(path)
+	case errors.is(err, syscall.EISDIR):
+		return IsADirectory(path)
+	case errors.is(err, syscall.ENOTEMPTY):
+		return NotEmpty(path)
+	}
+	return Io(path, op, err)
+}
+
+fn check(path string, op Op, err error) Result<void, Error> {
+	if err != nil {
+		return Err(fromGo(path, op, err))
+	}
+	return Ok()
+}
+
+fn dataBytes(data string | Bytes) []u8 {
+	return switch typeof(data) { case string: []u8(data); case Bytes: []u8(data) }
+}
+
+// Whole files
+
+// readText reads the file at path as text.
+pub fn readText(path string) Result<string, Error> {
+	return readBytes(path).map(b => string(b))
+}
+
+// readBytes reads the file at path.
+pub fn readBytes(path string) Result<Bytes, Error> {
+	val b, err = goos.readFile(path)
+	if err != nil {
+		return Err(fromGo(path, Reading, err))
+	}
+	return Ok(Bytes(b))
+}
+
+// lines returns the lines of the file at path, without their line
+// endings. The file is opened when the stream is consumed, and closed when
+// it ends.
+pub fn lines(path string) Stream<string, Error> {
+	return stream<string, Error>(yield => {
+		val f, err = goos.open(path)
+		if err != nil {
+			return Some(fromGo(path, Opening, err))
+		}
+		defer f.close()
+		return io.lines(io.fromGoReader(f)).mapErr(e => ioError(path, Reading, e)).feed(yield)
+	})
+}
+
+fn ioError(path string, op Op, e io.Error) Error {
+	if val io.Error.Other(cause) = e {
+		return fromGo(path, op, cause)
+	}
+	return Io(path, op, e)
+}
+
+// write replaces the file at path with data, creating it if needed.
+pub fn write(path string, data string | Bytes) Result<void, Error> {
+	return check(path, Writing, goos.writeFile(path, dataBytes(data), 0o644))
+}
+
+// writeAtomic replaces the file at path with data so that readers see
+// either the old file or the new one, never a part: it writes a temporary
+// file beside it and renames it over the old one.
+pub fn writeAtomic(path string, data string | Bytes) Result<void, Error> {
+	val dir = filepath.dir(path)
+	val tmp, err = goos.createTemp(dir, "." + filepath.base(path) + ".*")
+	if err != nil {
+		return Err(fromGo(path, Creating, err))
+	}
+	val name = tmp.name()
+	if val _, err2 = tmp.write(dataBytes(data)); err2 != nil {
+		tmp.close()
+		goos.remove(name)
+		return Err(fromGo(path, Writing, err2))
+	}
+	if val err3 = tmp.sync(); err3 != nil {
+		tmp.close()
+		goos.remove(name)
+		return Err(fromGo(path, Writing, err3))
+	}
+	if val err4 = tmp.close(); err4 != nil {
+		goos.remove(name)
+		return Err(fromGo(path, Writing, err4))
+	}
+	if val err5 = goos.rename(name, path); err5 != nil {
+		goos.remove(name)
+		return Err(fromGo(path, Renaming, err5))
+	}
+	return Ok()
+}
+
+// append adds data to the end of the file at path, creating it if needed.
+pub fn append(path string, data string | Bytes) Result<void, Error> {
+	val f, err = goos.openFile(path, goos.O_APPEND | goos.O_CREATE | goos.O_WRONLY, 0o644)
+	if err != nil {
+		return Err(fromGo(path, Opening, err))
+	}
+	if val _, err2 = f.write(dataBytes(data)); err2 != nil {
+		f.close()
+		return Err(fromGo(path, Writing, err2))
+	}
+	return check(path, Writing, f.close())
+}
+
+// Handles
+
+// A File is an open file: an io.Reader and io.Writer.
+pub struct File {
+	pub path string
+	f *goos.File
+
+	// read reads into buf: the number of bytes read, or None at the end.
+	pub fn read(buf []u8) Result<Option<int>, io.Error> {
+		return io.fromGoReader(self.f).read(buf)
+	}
+
+	// write writes data at the file's offset.
+	pub fn write(data []u8) Result<int, io.Error> {
+		return io.fromGoWriter(self.f).write(data)
+	}
+
+	// writeText writes s.
+	pub fn writeText(s string) Result<void, Error> {
+		if val _, err = self.f.writeString(s); err != nil {
+			return Err(fromGo(self.path, Writing, err))
+		}
+		return Ok()
+	}
+
+	// lines returns the lines of the rest of the file.
+	pub fn lines() Stream<string, Error> {
+		val path = self.path
+		return io.lines(io.fromGoReader(self.f)).mapErr(e => ioError(path, Reading, e))
+	}
+
+	// readText reads the rest of the file as text.
+	pub fn readText() Result<string, Error> {
+		val path = self.path
+		return io.readText(io.fromGoReader(self.f)).mapErr(e => ioError(path, Reading, e))
+	}
+
+	// info returns the file's metadata.
+	pub fn info() Result<Info, Error> {
+		val fi, err = self.f.stat()
+		if err != nil {
+			return Err(fromGo(self.path, Inspecting, err))
+		}
+		return Ok(infoOf(self.path, fi))
+	}
+
+	// seek moves the offset for the next read or write to offset from the
+	// start (or, negative, from the end).
+	pub fn seek(offset i64) Result<void, Error> {
+		var whence = goio.SeekStart
+		if offset < 0 {
+			whence = goio.SeekEnd
+		}
+		val _, err = self.f.seek(offset, whence)
+		return check(self.path, Reading, err)
+	}
+
+	// sync writes the file's data to the disk.
+	pub fn sync() Result<void, Error> { return check(self.path, Writing, self.f.sync()) }
+
+	// close closes the file.
+	pub fn close() Result<void, Error> { return check(self.path, Writing, self.f.close()) }
+
+	// toGo returns the base layer's *os.File, for code that needs it.
+	pub fn toGo() *goos.File { return self.f }
+}
+
+// open opens the file at path for reading.
+pub fn open(path string) Result<File, Error> {
+	val f, err = goos.open(path)
+	if err != nil {
+		return Err(fromGo(path, Opening, err))
+	}
+	return Ok(File(path, f))
+}
+
+// create opens the file at path for writing, creating it, and emptying it
+// if it exists; without overwrite an existing file is an AlreadyExists
+// error.
+pub fn create(path string, overwrite bool = true) Result<File, Error> {
+	var flags = goos.O_RDWR | goos.O_CREATE | goos.O_TRUNC
+	if !overwrite {
+		flags = goos.O_RDWR | goos.O_CREATE | goos.O_EXCL
+	}
+	val f, err = goos.openFile(path, flags, 0o644)
+	if err != nil {
+		return Err(fromGo(path, Creating, err))
+	}
+	return Ok(File(path, f))
+}
+
+// openAppend opens the file at path for adding to its end, creating it if
+// needed.
+pub fn openAppend(path string) Result<File, Error> {
+	val f, err = goos.openFile(path, goos.O_APPEND | goos.O_CREATE | goos.O_WRONLY, 0o644)
+	if err != nil {
+		return Err(fromGo(path, Opening, err))
+	}
+	return Ok(File(path, f))
+}
+
+// Directories
+
+// list returns the entries of the directory dir, sorted by name.
+pub fn list(dir string) Stream<Entry, Error> {
+	return stream<Entry, Error>(yield => {
+		val entries, err = goos.readDir(dir)
+		if err != nil {
+			return Some(fromGo(dir, Listing, err))
+		}
+		for e in entries {
+			if !yield(entryOf(filepath.join(dir, e.name()), e)) {
+				break
+			}
+		}
+		return None
+	})
+}
+
+// walk returns the files and directories under dir (not dir itself), in
+// lexical order, whose paths relative to dir match glob ("**" matches
+// any number of directories).
+pub fn walk(dir string, glob string = "**") Stream<Entry, Error> {
+	return stream<Entry, Error>(yield => {
+		var failed Option<Error> = None
+		var stopped = false
+		val err = filepath.walkDir(dir, (path string, d gofs.DirEntry, err error) => {
+			if err != nil {
+				failed = Some(fromGo(path, Listing, err))
+				return filepath.SkipAll
+			}
+			if path == dir {
+				return nil
+			}
+			val rel, _ = filepath.rel(dir, path)
+			if glob == "**" || matchGlob(glob, filepath.toSlash(rel)) {
+				if !yield(entryOf(path, d)) {
+					stopped = true
+					return filepath.SkipAll
+				}
+			}
+			return nil
+		})
+		if failed.isSome() {
+			return failed
+		}
+		if err != nil && !stopped {
+			return Some(fromGo(dir, Listing, err))
+		}
+		return None
+	})
+}
+
+// mkdir makes the directory path, and with parents (the default) the
+// directories above it that don't exist; an existing directory is fine.
+pub fn mkdir(path string, parents bool = true) Result<void, Error> {
+	if parents {
+		return check(path, Creating, goos.mkdirAll(path, 0o755))
+	}
+	return check(path, Creating, goos.mkdir(path, 0o755))
+}
+
+// copy copies the file at from to to, replacing it.
+pub fn copy(from string, to string) Result<void, Error> {
+	val src, err = goos.open(from)
+	if err != nil {
+		return Err(fromGo(from, Opening, err))
+	}
+	defer src.close()
+	val fi, _ = src.stat()
+	if fi != nil && fi.isDir() {
+		return Err(IsADirectory(from))
+	}
+	val dst, err2 = goos.create(to)
+	if err2 != nil {
+		return Err(fromGo(to, Creating, err2))
+	}
+	if val _, err3 = goio.copy(dst, src); err3 != nil {
+		dst.close()
+		return Err(fromGo(to, Writing, err3))
+	}
+	return check(to, Writing, dst.close())
+}
+
+// move renames from to to, moving it between directories if needed.
+pub fn move(from string, to string) Result<void, Error> {
+	return check(from, Renaming, goos.rename(from, to))
+}
+
+// remove deletes the file or empty directory at path; with recursive,
+// a directory and everything in it. A path that doesn't exist is a
+// NotFound error unless recursive.
+pub fn remove(path string, recursive bool = false) Result<void, Error> {
+	if recursive {
+		return check(path, Removing, goos.removeAll(path))
+	}
+	return check(path, Removing, goos.remove(path))
+}
+
+// tempDir makes a new, empty directory for temporary files and returns
+// its path.
+pub fn tempDir(prefix string = "gloss") Result<string, Error> {
+	val d, err = goos.mkdirTemp("", prefix + "-*")
+	if err != nil {
+		return Err(fromGo(goos.tempDir(), Creating, err))
+	}
+	return Ok(d)
+}
+
+// withTempDir calls f with a new temporary directory, and removes the
+// directory after it.
+pub fn withTempDir<T any>(f fn(dir string) T) Result<T, Error> {
+	val d = tempDir()?
+	defer goos.removeAll(d)
+	return Ok(f(d))
+}
+
+// Metadata
+
+// exists reports whether path names something.
+pub fn exists(path string) bool {
+	val _, err = goos.lstat(path)
+	return err == nil
+}
+
+// isDir reports whether path names a directory.
+pub fn isDir(path string) bool {
+	val fi, err = goos.stat(path)
+	return err == nil && fi.isDir()
+}
+
+// info returns the metadata of what path names (following symbolic links).
+pub fn info(path string) Result<Info, Error> {
+	val fi, err = goos.stat(path)
+	if err != nil {
+		return Err(fromGo(path, Inspecting, err))
+	}
+	return Ok(infoOf(path, fi))
+}
+
+// The metadata of a file or directory.
+pub struct Info {
+	pub path string
+	pub kind Kind
+	pub size i64
+	pub modified time.Instant
+	pub mode u32
+
+	// isDir reports whether the path is a directory.
+	pub fn isDir() bool { return self.kind == Directory }
+}
+
+fn kindOf(m gofs.FileMode) Kind {
+	switch {
+	case m.isDir():
+		return Directory
+	case m & gofs.ModeSymlink != 0:
+		return Symlink
+	case m.isRegular():
+		return RegularFile
+	}
+	return Other
+}
+
+fn infoOf(path string, fi gofs.FileInfo) Info {
+	return Info(
+		path: path,
+		kind: kindOf(fi.mode()),
+		size: fi.size(),
+		modified: time.fromGo(fi.modTime()),
+		mode: u32(fi.mode().perm()),
+	)
+}
+
+// An entry of a directory.
+pub struct Entry {
+	pub path string
+	pub name string
+	pub kind Kind
+
+	// info returns the entry's metadata.
+	pub fn info() Result<Info, Error> {
+		val fi, err = goos.lstat(self.path)
+		if err != nil {
+			return Err(fromGo(self.path, Inspecting, err))
+		}
+		return Ok(infoOf(self.path, fi))
+	}
+
+	// isDir reports whether the entry is a directory.
+	pub fn isDir() bool { return self.kind == Directory }
+}
+
+fn entryOf(path string, d gofs.DirEntry) Entry {
+	return Entry(path: path, name: d.name(), kind: kindOf(d.type()))
+}
+
+// Paths
+
+// join joins parts with the separator, and cleans the result.
+pub fn join(parts ...string) string { return filepath.join(parts...) }
+
+// dir returns path without its last element.
+pub fn dir(path string) string { return filepath.dir(path) }
+
+// base returns the last element of path.
+pub fn base(path string) string { return filepath.base(path) }
+
+// ext returns the extension of path's last element, with its dot, if it
+// has one.
+pub fn ext(path string) Option<string> {
+	val e = filepath.ext(path)
+	if e == "" {
+		return None
+	}
+	return Some(e)
+}
+
+// stem returns the last element of path without its extension.
+pub fn stem(path string) string {
+	val b = filepath.base(path)
+	return b[:len(b) - len(filepath.ext(b))]
+}
+
+// clean returns the shortest path naming the same file as path.
+pub fn clean(path string) string { return filepath.clean(path) }
+
+// absolute returns path made absolute, from the working directory.
+pub fn absolute(path string) Result<string, Error> {
+	val a, err = filepath.abs(path)
+	if err != nil {
+		return Err(fromGo(path, Inspecting, err))
+	}
+	return Ok(a)
+}
+
+// relative returns the path of to relative to from, if there is one.
+pub fn relative(from string, to string) Option<string> {
+	val r, err = filepath.rel(from, to)
+	if err != nil {
+		return None
+	}
+	return Some(r)
+}
+
+// isAbsolute reports whether path is absolute.
+pub fn isAbsolute(path string) bool { return filepath.isAbs(path) }
+
+// separator is the host's path separator.
+pub const separator = string(filepath.Separator)
+
+// matchGlob reports whether path, with / separators, matches pattern:
+// * matches within one element, ** any number of elements, ? one
+// character, and [...] a class.
+pub fn matchGlob(pattern string, path string) bool {
+	return matchParts(text.split(pattern, "/").collect().slice(), text.split(path, "/").collect().slice())
+}
+
+fn matchParts(pat []string, parts []string) bool {
+	if len(pat) == 0 {
+		return len(parts) == 0
+	}
+	if pat[0] == "**" {
+		for var i = 0; i <= len(parts); i++ {
+			if matchParts(pat[1:], parts[i:]) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(parts) == 0 {
+		return false
+	}
+	val ok, err = filepath.match(pat[0], parts[0])
+	return err == nil && ok && matchParts(pat[1:], parts[1:])
+}
