@@ -1,0 +1,633 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package cli reads command lines into types, in the manner of Rust's
+// clap: a struct's fields are the flags, and an enum's variants are
+// subcommands.
+//
+//	struct Serve {
+//		pub dir string `cli:"positional" default:"." help:"directory to serve"`
+//		pub port int `cli:"short=p,env=PORT" default:"8080" help:"port to listen on"`
+//		pub open bool `help:"open a browser"`
+//	}
+//	enum Command { Serve(Serve), Version }
+//
+//	fn main() {
+//		match cli.parse<Command>() {      // --help, usage errors, exit codes
+//			Serve(s) => serve(s),
+//			Version => println(os.build().version),
+//		}
+//	}
+//	// $ site serve ./public -p 9000 --open
+//
+// A field is a flag named like the field in kebab case (displayName is
+// --display-name); bool fields are switches; an Option field is optional,
+// and any other needs a value unless it has a default; a list takes the
+// flag several times or a comma-separated value. Tags change a field:
+// short=p adds -p, env=NAME reads a variable when the flag is absent,
+// positional takes it from the arguments in order, and hidden leaves it out
+// of the help. A struct with a field of an enum type takes that enum's
+// subcommands after its own flags.
+//
+// (The tags stand in for attributes, @cli(short: "p"), field defaults,
+// port int = 8080, and doc comments as help.)
+package cli
+
+import (
+	"codec"
+	"golang/bufio"
+	"golang/os" as goos
+	"golang/reflect"
+	"golang/strings"
+	"golang/unicode"
+	"io"
+	"os"
+	"text"
+)
+
+// Why a command line didn't fit.
+pub enum Error {
+	// Unknown: an argument the program doesn't take.
+	Unknown(arg string)
+	// Missing: a required flag, argument or subcommand is absent.
+	Missing(name string)
+	// Invalid: a value doesn't fit its flag's type.
+	Invalid(name string, message string)
+	// Help: --help was given; the text is the help.
+	Help(text string)
+
+	pub fn error() string {
+		return match self {
+			Unknown(arg) => "unexpected argument " + text.quote(arg),
+			Missing(name) => "missing " + name,
+			Invalid(name, message) => name + ": " + message,
+			Help(t) => t,
+		}
+	}
+}
+
+// parse reads the program's arguments into a T. On --help it prints the
+// help and exits; on an error it prints the error and the usage to
+// standard error and exits with status 2.
+pub fn parse<T any>() T {
+	switch tryParse<T>(os.args()) {
+	case Ok(v):
+		return v
+	case Err(Help(h)):
+		_ = io.write(io.stdout, h)
+		os.exit(0)
+	case Err(e):
+		_ = io.write(io.stderr, "error: " + e.error() + "\n\n" + usage<T>() + "\nRun with --help for more.\n")
+		os.exit(2)
+	}
+	panic("unreachable")
+}
+
+// tryParse reads args into a T.
+pub fn tryParse<T any>(args List<string>) Result<T, Error> {
+	var zero T
+	val t = reflect.typeOf(&zero).elem()
+	val v = parseType(t, args, [os.program() |> baseName])?
+	switch codec.decode<T>(v, codec.Options(format: "args", strict: false, fromText: true)) {
+	case Ok(x):
+		return Ok(x)
+	case Err(e):
+		return Err(fromCodec(e))
+	}
+	panic("unreachable")
+}
+
+fn baseName(p string) string {
+	if val Some(i) = text.lastIndexOf(p, "/") {
+		return p[i+1:]
+	}
+	return p
+}
+
+fn fromCodec(e codec.Error) Error {
+	return match e {
+		Missing(path) => Error.Missing("--" + kebab(lastPart(path))),
+		WrongType(path, expected, found) => Error.Invalid("--" + kebab(lastPart(path)), "expected " + expected + ", found " + found),
+		Invalid(path, message) => Error.Invalid("--" + kebab(lastPart(path)), message),
+		_ => Error.Invalid("arguments", e.error()),
+	}
+}
+
+fn lastPart(path string) string {
+	val parts = text.split(path, ".").collect()
+	for var i = len(parts) - 1; i >= 0; i-- {
+		if text.toInt(parts[i]).isErr() {
+			return parts[i]
+		}
+	}
+	return path
+}
+
+// kebab returns a field name in kebab case: displayName is display-name.
+pub fn kebab(name string) string {
+	var b = text.Builder()
+	for i, r in name {
+		if unicode.isUpper(r) {
+			if i > 0 {
+				b.add("-")
+			}
+			b.addRune(unicode.toLower(r))
+		} else {
+			b.addRune(r)
+		}
+	}
+	return b.string()
+}
+
+// A flag or argument, from a struct field.
+struct Spec {
+	field string     // the codec name
+	flag string      // --flag
+	short string     // -s, or ""
+	env string
+	positional bool
+	hidden bool
+	isBool bool
+	isList bool
+	isCommand bool   // a field of an enum type: subcommands
+	required bool
+	defaultText string
+	help string
+	t reflect.Type
+}
+
+fn isOptionType(t reflect.Type) bool {
+	return t.pkgPath() == "gloss/core" && strings.hasPrefix(t.name(), "Option[")
+}
+
+fn specsOf(t reflect.Type) List<Spec> {
+	var out List<Spec> = []
+	for i in t.numField() {
+		val f = t.field(i)
+		if !f.isExported() {
+			continue
+		}
+		val name = codec.lowerFirst(f.Name)
+		var s = Spec(field: name, flag: kebab(name), short: "", env: "", positional: false, hidden: false,
+			isBool: false, isList: false, isCommand: false, required: false, defaultText: "", help: f.Tag.get("help"), t: f.Type)
+		for opt in strings.split(f.Tag.get("cli"), ",") {
+			val k, v, _ = strings.cut(text.trim(opt), "=")
+			switch k {
+			case "short":
+				s.short = v
+			case "env":
+				s.env = v
+			case "positional":
+				s.positional = true
+			case "hidden":
+				s.hidden = true
+			case "name":
+				s.flag = v
+			}
+		}
+		var ft = f.Type
+		val optional = isOptionType(ft)
+		if optional {
+			ft = Gloss_enumVariants(ft)[1].types[0]
+		}
+		s.isBool = ft.kind() == reflect.Bool
+		s.isList = ft.kind() == reflect.Slice && ft != reflect.typeOf(Bytes(""))
+		s.isCommand = Gloss_kind(ft) == "enum"
+		val d, hasDefault = f.Tag.lookup("default")
+		s.defaultText = d
+		s.required = !optional && !hasDefault && !s.isBool && !s.isList
+		out.push(s)
+	}
+	return out
+}
+
+// parseType reads args for type t: a struct's flags, or an enum's
+// subcommand.
+fn parseType(t reflect.Type, args List<string>, path List<string>) Result<codec.Value, Error> {
+	if Gloss_kind(t) == "enum" {
+		return parseCommand(t, args, path)
+	}
+	if t.kind() != reflect.Struct {
+		panic("cli.parse: T must be a struct or an enum")
+	}
+	return parseStruct(t, args, path)
+}
+
+fn parseCommand(t reflect.Type, args List<string>, path List<string>) Result<codec.Value, Error> {
+	val variants = Gloss_enumVariants(t)
+	if len(args) == 0 {
+		return Err(Missing("a command (" + text.join(variants.map(v => kebab(codec.lowerFirst(v.name))), ", ") + ")"))
+	}
+	val first = args[0]
+	if first == "--help" || first == "-h" || first == "help" {
+		return Err(Help(helpText(t, path)))
+	}
+	for v in variants {
+		val name = kebab(codec.lowerFirst(v.name))
+		if name != first {
+			continue
+		}
+		val sub = List(path.slice()).concat([name])
+		val rest = List(args.slice()[1:])
+		if len(v.types) == 0 {
+			if len(rest) > 0 {
+				if rest[0] == "--help" || rest[0] == "-h" {
+					return Err(Help("Usage: " + text.join(sub.iter(), " ") + "\n"))
+				}
+				return Err(Unknown(rest[0]))
+			}
+			return Ok(codec.Value.String(codec.lowerFirst(v.name)))
+		}
+		if v.fields == nil && len(v.types) == 1 {
+			// Serve(Serve): the payload struct's flags.
+			val payload = parseType(v.types[0], rest, sub)?
+			return Ok(codec.Value.Object([("type", codec.Value.String(codec.lowerFirst(v.name))), ("values", codec.Value.Array([payload]))]))
+		}
+		return Err(Invalid(name, "a variant's payload must be one struct"))
+	}
+	val names = variants.map(v => kebab(codec.lowerFirst(v.name)))
+	return Err(Unknown(first + suggestion(first, names.collect())))
+}
+
+fn suggestion(arg string, names List<string>) string {
+	if val Some(c) = text.closest(arg, names.iter()) {
+		return " (did you mean " + text.quote(c) + "?)"
+	}
+	return ""
+}
+
+fn parseStruct(t reflect.Type, args List<string>, path List<string>) Result<codec.Value, Error> {
+	val specs = specsOf(t)
+	var values = make(Map<string, List<string>>)
+	var bools = make(Map<string, bool>)
+	var positional List<string> = []
+	var command Option<codec.Value> = None
+	var i = 0
+	for i < len(args) {
+		val a = args[i]
+		i++
+		if a == "--help" || a == "-h" {
+			return Err(Help(helpText(t, path)))
+		}
+		if a == "--" {
+			positional.push(args.slice()[i:]...)
+			break
+		}
+		if text.startsWith(a, "-") && a != "-" {
+			var name = a
+			var value Option<string> = None
+			if val Some((n, v)) = text.cut(a, "=") {
+				name = n
+				value = Some(v)
+			}
+			var found Option<Spec> = None
+			var negate = false
+			for s in specs {
+				if !s.positional && !s.isCommand && (name == "--" + s.flag || (s.short != "" && name == "-" + s.short)) {
+					found = Some(s)
+				}
+				if s.isBool && name == "--no-" + s.flag {
+					found = Some(s)
+					negate = true
+				}
+			}
+			if found.isNone() {
+				val flags = specs.filter(s => !s.positional).map(s => "--" + s.flag).collect()
+				return Err(Unknown(a + suggestion(a, flags)))
+			}
+			val s = found.expect("a flag")
+			if s.isBool {
+				switch value {
+				case Some(v):
+					switch text.toBool(v) {
+					case Ok(b):
+						bools[s.field] = b
+					case Err(_):
+						return Err(Invalid("--" + s.flag, "expected true or false, found " + text.quote(v)))
+					}
+				case None:
+					bools[s.field] = !negate
+				}
+				continue
+			}
+			var v = ""
+			switch value {
+			case Some(x):
+				v = x
+			case None:
+				if i >= len(args) {
+					return Err(Invalid("--" + s.flag, "needs a value"))
+				}
+				v = args[i]
+				i++
+			}
+			val prev = values.get(s.field).unwrap([])
+			values[s.field] = prev.concat([v])
+			continue
+		}
+		// A positional argument, or a subcommand.
+		if val Some(cmd) = specs.find(s => s.isCommand) {
+			if positional.count(_ => true) >= specs.count(s => s.positional) {
+				var ct = cmd.t
+				if isOptionType(ct) {
+					ct = Gloss_enumVariants(ct)[1].types[0]
+				}
+				command = Some(parseType(ct, List(args.slice()[i-1:]), path)?)
+				break
+			}
+		}
+		positional.push(a)
+	}
+	var entries List<(string, codec.Value)> = []
+	var posIndex = 0
+	for s in specs {
+		if s.isCommand {
+			switch command {
+			case Some(c):
+				entries.push((s.field, c))
+			case None:
+				if s.required {
+					return Err(Missing("a command"))
+				}
+			}
+			continue
+		}
+		if s.positional {
+			if s.isList {
+				val rest = positional.skip(posIndex).collect()
+				posIndex = len(positional)
+				val items = rest.map(x => codec.Value.String(x)).collect()
+				entries.push((s.field, codec.Value.Array(items)))
+				continue
+			}
+			if posIndex < len(positional) {
+				entries.push((s.field, codec.Value.String(positional[posIndex])))
+				posIndex++
+			} else if s.required {
+				return Err(Missing("<" + s.flag + ">"))
+			}
+			continue
+		}
+		if s.isBool {
+			if val Some(b) = bools.get(s.field) {
+				entries.push((s.field, codec.Value.Bool(b)))
+			} else if val Some(e) = envValue(s) {
+				entries.push((s.field, codec.Value.String(e)))
+			} else if s.defaultText == "" {
+				entries.push((s.field, codec.Value.Bool(false)))
+			}
+			continue
+		}
+		switch values.get(s.field) {
+		case Some(vs):
+			if s.isList {
+				var items List<codec.Value> = []
+				for v in vs {
+					for part in text.split(v, ",") {
+						items.push(codec.Value.String(part))
+					}
+				}
+				entries.push((s.field, codec.Value.Array(items)))
+			} else {
+				entries.push((s.field, codec.Value.String(vs[len(vs) - 1])))
+			}
+		case None:
+			if val Some(e) = envValue(s) {
+				entries.push((s.field, codec.Value.String(e)))
+			} else if s.isList && s.defaultText == "" {
+				entries.push((s.field, codec.Value.Array([])))
+			} else if s.required {
+				return Err(Missing("--" + s.flag))
+			}
+		}
+	}
+	if posIndex < len(positional) {
+		return Err(Unknown(positional[posIndex]))
+	}
+	return Ok(codec.Value.Object(entries))
+}
+
+fn envValue(s Spec) Option<string> {
+	if s.env == "" {
+		return None
+	}
+	return os.env(s.env)
+}
+
+// usage returns the usage line of T.
+pub fn usage<T any>() string {
+	var zero T
+	val t = reflect.typeOf(&zero).elem()
+	return usageOf(t, [os.program() |> baseName])
+}
+
+fn usageOf(t reflect.Type, path List<string>) string {
+	if Gloss_kind(t) == "enum" {
+		return "Usage: " + text.join(path.iter(), " ") + " <command> [options]\n"
+	}
+	var b = text.Builder()
+	b.add("Usage: " + text.join(path.iter(), " "))
+	if specsOf(t).any(s => !s.positional && !s.isCommand) {
+		b.add(" [options]")
+	}
+	for s in specsOf(t) {
+		if s.positional {
+			b.add(switch { case s.required: " <" + s.flag + ">"; default: " [" + s.flag + "]" })
+		}
+		if s.isCommand {
+			b.add(" <command>")
+		}
+	}
+	return b.string() + "\n"
+}
+
+fn helpText(t reflect.Type, path List<string>) string {
+	var b = text.Builder()
+	b.add(usageOf(t, path))
+	if Gloss_kind(t) == "enum" {
+		b.add("\nCommands:\n")
+		var rows List<List<string>> = []
+		for v in Gloss_enumVariants(t) {
+			rows.push(["  " + kebab(codec.lowerFirst(v.name)), ""])
+		}
+		b.add(text.table(rows, false))
+		return b.string()
+	}
+	val specs = specsOf(t)
+	if specs.any(s => s.positional && !s.hidden) {
+		b.add("\nArguments:\n")
+		var rows List<List<string>> = []
+		for s in specs {
+			if s.positional && !s.hidden {
+				rows.push(["  <" + s.flag + ">", describe(s)])
+			}
+		}
+		b.add(text.table(rows, false))
+	}
+	b.add("\nOptions:\n")
+	var rows List<List<string>> = []
+	for s in specs {
+		if s.positional || s.hidden || s.isCommand {
+			continue
+		}
+		var name = "      --" + s.flag
+		if s.short != "" {
+			name = "  -" + s.short + ", --" + s.flag
+		}
+		if !s.isBool {
+			name += " <" + valueName(s) + ">"
+		}
+		rows.push([name, describe(s)])
+	}
+	rows.push(["  -h, --help", "show this help"])
+	b.add(text.table(rows, false))
+	if val Some(cmd) = specs.find(s => s.isCommand) {
+		var ct = cmd.t
+		if isOptionType(ct) {
+			ct = Gloss_enumVariants(ct)[1].types[0]
+		}
+		b.add("\nCommands:\n")
+		var crows List<List<string>> = []
+		for v in Gloss_enumVariants(ct) {
+			crows.push(["  " + kebab(codec.lowerFirst(v.name)), ""])
+		}
+		b.add(text.table(crows, false))
+	}
+	return b.string()
+}
+
+fn valueName(s Spec) string {
+	return switch s.t.kind() {
+	case reflect.Int, reflect.Int64, reflect.Int32, reflect.Uint, reflect.Uint64: "n"
+	case reflect.Float64, reflect.Float32: "x"
+	default: s.flag
+	}
+}
+
+fn describe(s Spec) string {
+	var parts List<string> = []
+	if s.help != "" {
+		parts.push(s.help)
+	}
+	if s.defaultText != "" {
+		parts.push("[default: " + s.defaultText + "]")
+	}
+	if s.env != "" {
+		parts.push("[env: " + s.env + "]")
+	}
+	return text.join(parts.iter(), " ")
+}
+
+// Terminal helpers
+
+// isTerminal reports whether standard output is a terminal.
+pub fn isTerminal() bool {
+	val fi, err = goos.Stdout.stat()
+	return err == nil && fi.mode() & 0o20000000 != 0 // os.ModeCharDevice
+}
+
+// A text color.
+pub enum Color {
+	Default
+	Red
+	Green
+	Yellow
+	Blue
+	Magenta
+	Cyan
+	Gray
+}
+
+// style returns s with a color and weight for a terminal, or s itself if
+// standard output isn't one (or NO_COLOR is set).
+pub fn style(s string, color Color, bold bool = false, dim bool = false) string {
+	if !isTerminal() || os.env("NO_COLOR").isSome() {
+		return s
+	}
+	var codes List<string> = []
+	if bold {
+		codes.push("1")
+	}
+	if dim {
+		codes.push("2")
+	}
+	val c = match color {
+		Default => "",
+		Red => "31",
+		Green => "32",
+		Yellow => "33",
+		Blue => "34",
+		Magenta => "35",
+		Cyan => "36",
+		Gray => "90",
+	}
+	if c != "" {
+		codes.push(c)
+	}
+	if len(codes) == 0 {
+		return s
+	}
+	return "\x1b[" + text.join(codes.iter(), ";") + "m" + s + "\x1b[0m"
+}
+
+var stdin = bufio.newReader(goos.Stdin)
+
+// prompt asks a question on standard output and returns the line typed
+// (or fallback, for an empty line).
+pub fn prompt(question string, fallback string = "") Result<string, io.Error> {
+	var q = question
+	if fallback != "" {
+		q += " [" + fallback + "]"
+	}
+	io.write(io.stdout, q + ": ")?
+	val line, err = stdin.readString('\n')
+	if err != nil && line == "" {
+		return Err(io.fromGoError(err))
+	}
+	val answer = text.trim(line)
+	if answer == "" {
+		return Ok(fallback)
+	}
+	return Ok(answer)
+}
+
+// confirm asks a yes-or-no question.
+pub fn confirm(question string, fallback bool = false) Result<bool, io.Error> {
+	val hint = switch { case fallback: "Y/n"; default: "y/N" }
+	val answer = text.toLower(prompt(question + " (" + hint + ")")?)
+	return Ok(switch {
+	case answer == "": fallback
+	default: answer == "y" || answer == "yes"
+	})
+}
+
+// A progress bar for a task of a known size, drawn on standard error.
+pub struct Progress {
+	total int
+	done int
+	label string
+
+	// advance moves the bar n steps on.
+	pub mut fn advance(n int = 1) {
+		self.done = min(self.total, self.done + n)
+		self.draw()
+	}
+
+	// finish completes the bar and ends its line.
+	pub mut fn finish() {
+		self.done = self.total
+		self.draw()
+		_ = io.write(io.stderr, "\n")
+	}
+
+	fn draw() {
+		val width = 30
+		val filled = switch { case self.total == 0: width; default: self.done * width / self.total }
+		val bar = text.repeat("█", filled) + text.repeat("░", width - filled)
+		_ = io.write(io.stderr, "\r" + self.label + " " + bar + " " + text.fromInt(i64(self.done)) + "/" + text.fromInt(i64(self.total)))
+	}
+}
+
+// progress returns a progress bar of total steps.
+pub fn progress(total int, label string = "") Progress { return Progress(total: total, done: 0, label: label) }

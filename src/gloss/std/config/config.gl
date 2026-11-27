@@ -1,0 +1,257 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package config fills one settings struct from layers of sources: the
+// fields' defaults, then a file, then environment variables, then
+// command-line flags, each overriding the one before.
+//
+//	struct Database { pub url string; pub pool int `default:"10"` }
+//	struct Settings {
+//		pub port int `default:"8080"`
+//		pub database Database
+//	}
+//	val s = config.load<Settings>(file: "app.toml", envPrefix: "APP")?
+//	// APP_PORT=9000 overrides the file; --database.pool=20 overrides both.
+//
+// An error names where the bad value came from:
+// "env APP_PORT: expected an integer, found \"eighty\"".
+package config
+
+import (
+	"codec"
+	"fs"
+	"golang/reflect"
+	"golang/strings"
+	"json"
+	"os"
+	"text"
+	"toml"
+)
+
+// Why the settings couldn't be loaded.
+pub enum Error {
+	// File: the file couldn't be read, or didn't fit.
+	File(path string, message string)
+	// Env: an environment variable didn't fit its field.
+	Env(name string, message string)
+	// Arg: a command-line flag was unknown or didn't fit.
+	Arg(flag string, message string)
+	// Missing: a required field had no value from any source.
+	Missing(field string, tried List<string>)
+
+	pub fn error() string {
+		return match self {
+			File(path, message) => path + ": " + message,
+			Env(name, message) => "env " + name + ": " + message,
+			Arg(flag, message) => flag + ": " + message,
+			Missing(field, tried) => "missing " + field + " (set " + text.join(tried.iter(), " or ") + ")",
+		}
+	}
+}
+
+// A field the settings can take, and where each source spells it.
+struct Leaf {
+	path List<string>  // codec names, outermost first
+	env string
+	flag string
+}
+
+fn leaves(t reflect.Type, prefix List<string>, envPrefix string) List<Leaf> {
+	var out List<Leaf> = []
+	for i in t.numField() {
+		val f = t.field(i)
+		if !f.isExported() {
+			continue
+		}
+		var name = codec.lowerFirst(f.Name)
+		val tag = strings.split(f.Tag.get("codec"), ",")[0]
+		if tag == "-" {
+			continue
+		}
+		if tag != "" {
+			name = tag
+		}
+		val path = prefix.concat([name])
+		val ft = f.Type
+		if ft.kind() == reflect.Struct && Gloss_kind(ft) == "" && ft.pkgPath() != "gloss/std/time" && ft.pkgPath() != "gloss/std/math" && ft.numField() > 0 {
+			out.push(leaves(ft, path, envPrefix)...)
+			continue
+		}
+		val snake = text.join(path.map(p => upperSnake(p)), "_")
+		val env = switch { case envPrefix == "": snake; default: envPrefix + "_" + snake }
+		out.push(Leaf(path: path, env: env, flag: "--" + text.join(path.map(p => kebab(p)), ".")))
+	}
+	return out
+}
+
+fn upperSnake(s string) string {
+	var b = text.Builder()
+	for i, r in s {
+		if r >= 'A' && r <= 'Z' && i > 0 {
+			b.add("_")
+		}
+		b.add(text.toUpper(string(r)))
+	}
+	return b.string()
+}
+
+fn kebab(s string) string {
+	var b = text.Builder()
+	for i, r in s {
+		if r >= 'A' && r <= 'Z' {
+			if i > 0 {
+				b.add("-")
+			}
+			b.add(text.toLower(string(r)))
+		} else {
+			b.addRune(r)
+		}
+	}
+	return b.string()
+}
+
+// set returns obj with the value at path set to v, making objects on the
+// way.
+fn set(obj codec.Value, path List<string>, v codec.Value) codec.Value {
+	if len(path) == 0 {
+		return v
+	}
+	var entries List<(string, codec.Value)> = []
+	if val codec.Value.Object(es) = obj {
+		entries = List(es.slice()[:len(es):len(es)])
+	}
+	for i, e in entries {
+		if e.0 == path[0] {
+			entries[i] = (e.0, set(e.1, List(path.slice()[1:]), v))
+			return codec.Value.Object(entries)
+		}
+	}
+	entries.push((path[0], set(codec.Value.Null, List(path.slice()[1:]), v)))
+	return codec.Value.Object(entries)
+}
+
+// merge returns base with the values of over laid on it.
+fn merge(base codec.Value, over codec.Value) codec.Value {
+	if val codec.Value.Object(es) = over {
+		var out = base
+		for e in es {
+			val inner = base.field(e.0).unwrap(codec.Value.Null)
+			out = set(out, [e.0], merge(inner, e.1))
+		}
+		return out
+	}
+	return over
+}
+
+// load fills a T from its defaults, file (TOML, or JSON for a .json file;
+// none if ""), the environment variables named envPrefix_FIELD
+// (envPrefix_DATABASE_URL for database.url), and, with flags, the
+// program's --field and --database.url=... flags.
+pub fn load<T any>(file string = "", envPrefix string = "", flags bool = true) Result<T, Error> {
+	val args = switch { case flags: os.args(); default: List<string>([]) }
+	return loadFrom<T>(file, envPrefix, args)
+}
+
+// loadFrom is load with the flags given as args.
+pub fn loadFrom<T any>(file string, envPrefix string, args List<string>) Result<T, Error> {
+	var zero T
+	val t = reflect.typeOf(&zero).elem()
+	val ls = leaves(t, [], envPrefix)
+	var tree = codec.Value.Object([])
+	val source = make(Map<string, string>) // dotted path -> where its value came from
+	if file != "" {
+		val content = fs.readText(file).mapErr(e => Error.File(file, e.error()))?
+		val parsed = switch text.endsWith(file, ".json") {
+		case true: json.parse(content)
+		default: toml.parse(content)
+		}
+		switch parsed {
+		case Ok(v):
+			tree = v
+			for l in ls {
+				if v.get(text.join(l.path.iter(), ".")).isSome() {
+					source[text.join(l.path.iter(), ".")] = "file"
+				}
+			}
+		case Err(e):
+			return Err(File(file, e.error()))
+		}
+	}
+	for l in ls {
+		if val Some(v) = os.env(l.env) {
+			tree = set(tree, l.path, codec.Value.String(v))
+			source[text.join(l.path.iter(), ".")] = "env"
+		}
+	}
+	var i = 0
+	while_: for i < len(args) {
+		val a = args[i]
+		i++
+		var name = a
+		var value Option<string> = None
+		if val Some((n, v)) = text.cut(a, "=") {
+			name = n
+			value = Some(v)
+		}
+		for l in ls {
+			if name == l.flag {
+				val v = switch value {
+				case Some(v): v
+				default: switch { case i < len(args): args[i]; default: "" }
+				}
+				if value.isNone() {
+					if i >= len(args) {
+						return Err(Arg(name, "needs a value"))
+					}
+					i++
+				}
+				tree = set(tree, l.path, codec.Value.String(v))
+				source[text.join(l.path.iter(), ".")] = "flag"
+				continue while_
+			}
+		}
+		if text.startsWith(a, "--") {
+			return Err(Arg(name, "unknown flag"))
+		}
+	}
+	switch codec.decode<T>(tree, codec.Options(format: "config", strict: false, fromText: true)) {
+	case Ok(v):
+		return Ok(v)
+	case Err(e):
+		return Err(attribute(e, ls, source, file))
+	}
+	panic("unreachable")
+}
+
+fn attribute(e codec.Error, ls List<Leaf>, source Map<string, string>, file string) Error {
+	val path = switch e {
+	case Missing(p): p
+	case WrongType(p, _, _): p
+	case Invalid(p, _): p
+	case Unknown(p): p
+	default: ""
+	}
+	val message = switch e {
+	case WrongType(_, expected, found): "expected " + expected + ", found " + found
+	case Invalid(_, m): m
+	default: e.error()
+	}
+	val leaf = ls.find(l => text.join(l.path.iter(), ".") == path)
+	if val Missing(_) = e {
+		var tried List<string> = []
+		if file != "" {
+			tried.push(path + " in " + file)
+		}
+		if val Some(l) = leaf {
+			tried.push(l.env)
+			tried.push(l.flag)
+		}
+		return Missing(path, tried)
+	}
+	return switch source.get(path).unwrap("file") {
+	case "env": Env(leaf.map(l => l.env).unwrap(path), message)
+	case "flag": Arg(leaf.map(l => l.flag).unwrap(path), message)
+	default: File(file, "field " + path + ": " + message)
+	}
+}
