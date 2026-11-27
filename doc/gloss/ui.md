@@ -129,14 +129,33 @@ Renderers use keys to offer services, such as `html.location` and
     squircle corners. Borders are solid, dashed, dotted or double, and
     painted by any fill. Fills are a color, linear, radial and conic
     gradients, or animated effects: swirl, ripple, aurora, plasma and
-    shimmer. Shadows drop or are inset. Text is rasterised by the
-    platform's fonts into alpha masks. `shade.gl` shades a primitive per
+    shimmer. Shadows drop or are inset. `shade.gl` shades a primitive per
     pixel; `metal_darwin.gl`'s MSL is the same functions, drawing
-    instanced quads with text in an atlas.
+    instanced quads. Layout snaps edges to the screen's pixels.
+  - **Text.** The platform shapes each line (on macOS, CTLine: kerning,
+    ligatures, fallback fonts for emoji and other scripts, carets).
+    Glyphs are rasterised one at a time and cached, by font, glyph, scale
+    and quarter-pixel offset. Each glyph is placed to a quarter of a pixel
+    on a whole-pixel baseline. Colour glyphs are RGBA, in a second atlas.
+  - **Compositing.** As in a browser, animation doesn't need the main
+    thread. The main thread publishes a `Frame` (`compose.gl`): the
+    scene's primitives, and its layers. A layer is an element whose
+    transition changes only its translation, scale and opacity; the frame
+    holds the transition itself. The render thread has its own run loop
+    and `CAMetalDisplayLink`. At each refresh it resolves the latest frame
+    for the time it will be shown and draws it:
+    - effects move;
+    - layers animate;
+    - it pauses when nothing changes.
+
+    Colour, size, shadow and the controls' own animations run on the main
+    thread, as in browsers. The todo app's `-jank 300ms` blocks the main
+    thread every second, to show the difference.
   - **Controls.** Box (with `onPress` it is a button), Text (wrapping,
     headings), Button, Input, Checkbox, Switch, RadioGroup and Radio,
     Slider, Select (with its menu), Segmented, Progress (determinate or
-    not), Scroll and Spacer. Input has:
+    not), Scroll, Spacer and TextArea (many lines: wrapping, line moves,
+    scrolling). Input has:
     - a caret and a selection;
     - word and line moves;
     - the clipboard;
@@ -145,7 +164,8 @@ Renderers use keys to offer services, such as `html.location` and
   - **Shared properties.** Every control takes those of:
     - looks: `fill`, `bg`, `border*`, `radius`, `corners`, `cornerShape`,
       `shadow(s)`, `opacity`, `dx`, `dy`, `scale`, `rotate`;
-    - layout: `width`, `height`, `minWidth`, `maxWidth`, `grow`;
+    - layout: `width`, `height`, `minWidth`, `maxWidth`, `grow`, `z`
+      (drawn above siblings of lower `z`);
     - animation: `transition`, `enter`, `exit`;
     - accessibility: `label`, `disabled`.
 
@@ -169,10 +189,10 @@ Renderers use keys to offer services, such as `html.location` and
     changes. `GLOSS_GUI_AXDUMP=1` prints the tree as NSAccessibility
     shows it (`=act` also presses, increments and sets through it).
   - **Running.** `gui.run(app:, title:, width:, height:)` opens a window.
-    It renders with Metal, or with the software renderer
-    (`GLOSS_GUI_SOFT=1`, or no GPU). It draws only when something changed,
-    an animation runs or the caret blinks. It also draws during live
-    resizing.
+    It renders with Metal on the render thread, or with the software
+    renderer on the main thread (`GLOSS_GUI_SOFT=1`, or no GPU). Frames
+    are timed by display links. With `GLOSS_GUI_DEBUG=1`, both threads
+    report their frame gaps every two seconds.
   - **Tests.** `gui.mount(app, w, h, scale)` runs an interface without a
     window: `click`, `press`, `typeText`, `wheel`, `advance`, `settle`,
     `frame` (the software renderer's pixels) and `accessibility` (the
@@ -211,8 +231,7 @@ Tags resolve by scope like any other name.
 - **GUI renderer.**
   - Windows are macOS's only, on arm64. Other platforms compile the core,
     with plain fonts, and `run` returns an error.
-  - Text is one alpha mask per line: emoji draw as silhouettes. Inputs
-    are one line.
+  - A TextArea scrolls to follow the caret, not with the wheel.
   - A rotation applies to an element's own drawing, not its children.
   - Group opacity is per primitive, so overlapping children show
     through.
