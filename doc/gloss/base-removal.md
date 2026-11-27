@@ -55,7 +55,7 @@ layer that `gloss/...` and `cmd/...` still depend on: 234 at the start.
 | Stage | State |
 |---|---|
 | 1 | done: gloss/sys/host (args, env, files, directories, processes, signals, clocks, build info) over syscall and runtime hooks; io, fs, os, process and time native on it (time with its own TZif and POSIX TZ zones); context deadlines are monotonic (Mono). Bridges left for stage 3: io/io_go.gl, sync.toGoContext. glossc fixes found on the way: match as a switch-expression arm, conversions of switch/match values, importcfg packagefile before importmap, struct field tags |
-| 2 | |
+| 2 | done: gloss/std/testing is native (T, B, F, M, subtests, examples, benchmarks with b.loop, the -test.* flags, the test log for the cache, the timeout); the program gloss test writes imports it and gives it fmt and regex (Deps), since their tests import testing; examples are found in .gl files; gloss/sys/testing is deleted. Not supported: coverage, fuzzing beyond the seed corpus, parallel tests (they run one at a time) |
 | 3 | |
 | 4 | |
 | 5 | |

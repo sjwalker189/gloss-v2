@@ -33,11 +33,11 @@ import (
 )
 
 pub var testMainDeps = []string([
-	// Dependencies for testmain.
-	"os",
-	"reflect",
-	"testing",
-	"testing/internal/testdeps",
+	// Dependencies for testmain: Gloss's own testing package, and the
+	// formatting and regular expressions it is given.
+	"gloss/std/fmt",
+	"gloss/std/regex",
+	"gloss/std/testing",
 ])
 
 pub struct TestCover {
@@ -307,7 +307,7 @@ pub fn testPackagesAndErrors(ld *modload.Loader, ctx context.Context, done fn(),
 	}
 
 	// Arrange for testing.Testing to report true.
-	val ldflags = append(p.internal.ldflags, "-X", "testing.testBinary=1")
+	val ldflags = append(p.internal.ldflags, "-X", "gloss/std/testing.testBinary=1")
 	val gccgoflags = append(p.internal.gccgoflags, "-Wl,--defsym,testing.gccgoTestBinary=1")
 
 	// Build main package.
@@ -342,9 +342,6 @@ pub fn testPackagesAndErrors(ld *modload.Loader, ctx context.Context, done fn(),
 	var deps = testMainDeps // cap==len, so safe for append
 	// (The generated main is Gloss: it imports the prelude.)
 	deps = append(deps, GlossPrelude)
-	if cover != nil {
-		deps = append(deps, "internal/coverage/cfile")
-	}
 	val ldDeps, err = linkerDeps(ld, p)
 	if err != nil && pmain.error == nil {
 		pmain.error = &PackageError(err: err)
@@ -804,14 +801,24 @@ struct TestFuncs {
 
 	// loadGloss is like load for a Gloss (.gl) test file, which go/parser
 	// cannot parse: it finds the test functions by their declarations, which
-	// must be at the start of a line. Examples are not supported.
+	// must be at the start of a line. An example is a pub fn exampleName()
+	// whose body ends with an // Output: (or // Unordered output:) comment.
 	mut fn loadGloss(src io.Reader, pkg string, doImport, seen *bool) error {
 		val data, err = io.readAll(src)
 		if err != nil {
 			return err
 		}
 		*doImport = true // the test file is imported anyway
-		for line in strings.splitSeq(string(data), "\n") {
+		val lines = strings.split(string(data), "\n")
+		for i, line in lines {
+			if val e = glossExample.findStringSubmatch(line); e != nil {
+				if val output, unordered, ok = glossExampleOutput(lines[i + 1:]); ok {
+					val name = "Example" + e[1]
+					self.examples = append(self.examples, TestFunc(pkg, name, output, unordered))
+					*seen = true
+				}
+				continue
+			}
 			val m = glossTestFunc.findStringSubmatch(line)
 			if m == nil {
 				continue
@@ -871,16 +878,9 @@ var testmainTmpl = lazytemplate.new("main", `
 package main
 
 import (
-	"os"
-{{if .TestMain}}
-	"reflect"
-{{end}}
-	"testing"
-	"testing/internal/testdeps"
-{{if .Cover}}
-	"internal/coverage/cfile"
-{{end}}
-
+	"gloss/std/fmt" as fmt
+	"gloss/std/regex" as regex
+	"gloss/std/testing" as testing
 {{if .ImportTest}}
 	{{.Package.ImportPath | printf "%q"}} as {{if .NeedTest}}_test{{else}}_{{end}}
 {{end}}
@@ -891,53 +891,93 @@ import (
 
 var tests = []testing.InternalTest([
 {{range .Tests}}
-	testing.InternalTest("{{.Name}}", {{.Package}}.{{.Name}}),
+	testing.InternalTest(name: "{{.Name}}", f: {{.Package}}.{{.Name}}),
 {{end}}
 ])
 
 var benchmarks = []testing.InternalBenchmark([
 {{range .Benchmarks}}
-	testing.InternalBenchmark("{{.Name}}", {{.Package}}.{{.Name}}),
+	testing.InternalBenchmark(name: "{{.Name}}", f: {{.Package}}.{{.Name}}),
 {{end}}
 ])
 
 var fuzzTargets = []testing.InternalFuzzTarget([
 {{range .FuzzTargets}}
-	testing.InternalFuzzTarget("{{.Name}}", {{.Package}}.{{.Name}}),
+	testing.InternalFuzzTarget(name: "{{.Name}}", f: {{.Package}}.{{.Name}}),
 {{end}}
 ])
 
 var examples = []testing.InternalExample([
 {{range .Examples}}
-	testing.InternalExample("{{.Name}}", {{.Package}}.{{.Name}}, {{.Output | printf "%q"}}, {{.Unordered}}),
+	testing.InternalExample(name: "{{.Name}}", f: {{.Package}}.{{.Name}}, output: {{.Output | printf "%q"}}, unordered: {{.Unordered}}),
 {{end}}
 ])
 
-fn init() {
-{{if .Cover}}
-	testdeps.CoverMode = {{printf "%q" .Cover.Mode}}
-	testdeps.Covered = {{printf "%q" .Covered}}
-	testdeps.CoverSelectedPackages = {{printf "%s" .CoverSelectedPackages}}
-	testdeps.CoverSnapshotFunc = cfile.Snapshot
-	testdeps.CoverProcessTestDirFunc = cfile.ProcessCoverTestDir
-	testdeps.CoverMarkProfileEmittedFunc = cfile.MarkProfileEmitted
-
-{{end}}
-	testdeps.ModulePath = {{.ModulePath | printf "%q"}}
-	testdeps.ImportPath = {{.ImportPath | printf "%q"}}
+fn compilePattern(pattern string) Result<fn(s string) bool, string> {
+	return match regex.compile(pattern) {
+		Ok(r) => Ok<fn(s string) bool, string>((s string) => r.matches(s)),
+		Err(e) => Err<fn(s string) bool, string>(e.error()),
+	}
 }
 
 fn main() {
-	val m = testing.MainStart(testdeps.TestDeps(), tests, benchmarks, fuzzTargets, examples)
+	val deps = testing.Deps(sprintf: fmt.sprintf, sprintln: fmt.sprintln, compile: compilePattern)
+	val m = testing.mainStart(deps, {{.ImportPath | printf "%q"}}, tests, benchmarks, fuzzTargets, examples)
 {{with .TestMain}}
 	{{.Package}}.{{.Name}}(m)
-	os.Exit(int(reflect.ValueOf(m).Elem().FieldByName("exitCode").Int()))
 {{else}}
-	os.Exit(m.Run())
+	_ = m.run()
 {{end}}
+	testing.exit(m)
 }
 
 `)
+
+// glossExample matches the declaration of an example in a Gloss file:
+// pub fn exampleName(), whose Go name is ExampleName.
+var glossExample = lazyregexp.new(`^pub\s+fn example([A-Za-z0-9_]*)\(\s*\)`)
+
+// glossExampleOutput returns the output an example's body (the lines
+// after its declaration, to the } that ends it) says it prints: the
+// comment lines from // Output: or // Unordered output: to the end.
+fn glossExampleOutput(body []string) (string, bool, bool) {
+	var out []string
+	var found = false
+	var unordered = false
+	for line in body {
+		if strings.hasPrefix(line, "}") {
+			break
+		}
+		val l = strings.trimSpace(line)
+		if !strings.hasPrefix(l, "//") {
+			if found {
+				// Code after the comment: it isn't the output.
+				found = false
+				out = nil
+			}
+			continue
+		}
+		val c = strings.trimSpace(strings.trimPrefix(l, "//"))
+		val lower = strings.toLower(c)
+		if strings.hasPrefix(lower, "output:") || strings.hasPrefix(lower, "unordered output:") {
+			found = true
+			unordered = strings.hasPrefix(lower, "unordered")
+			val rest = c[strings.index(c, ":").unwrap(-1) + 1:]
+			out = nil
+			if val r = strings.trimSpace(rest); r != "" {
+				out = append(out, r)
+			}
+			continue
+		}
+		if found {
+			out = append(out, strings.trimPrefix(strings.trimPrefix(l, "//"), " "))
+		}
+	}
+	if !found {
+		return "", false, false
+	}
+	return strings.join(out, "\n") + "\n", unordered, true
+}
 
 // glossTestFunc matches the declaration of a test function in a Gloss
 // file: pub fn name(param Ref[testing.Kind]), or func Name(param
