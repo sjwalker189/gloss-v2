@@ -48,36 +48,219 @@ pub struct Canvas {
 		}
 	}
 
-	// draw draws the primitives over the canvas, at time t.
+	// draw draws the primitives over the canvas, at time t: groups into
+	// canvases of their own, composited back at their ends.
 	pub mut fn draw(prims List<Prim>, t f64) {
-		val aa = 1 / self.scale
+		var stack List<*Canvas> = [self]
+		var starts List<Prim>
 		for i in len(prims) {
 			val p = &prims[i]
-			val x0, y0, x1, y1 = p.bounds()
-			val px0 = max(0, int(math.floor(x0 * self.scale)))
-			val py0 = max(0, int(math.floor(y0 * self.scale)))
-			val px1 = min(self.pw, int(math.ceil(x1 * self.scale)))
-			val py1 = min(self.ph, int(math.ceil(y1 * self.scale)))
-			for var py = py0; py < py1; py++ {
-				val cy = (f64(py) + 0.5) * aa
-				for var px = px0; px < px1; px++ {
-					val c = shade(p, (f64(px) + 0.5) * aa, cy, aa, t)
-					if c.a <= 0.001 {
-						continue
+			val cur = stack[len(stack) - 1]
+			switch p.group {
+			case groupStart:
+				stack.push(newCanvas(self.w, self.h, self.scale))
+				starts.push(*p)
+			case groupEnd:
+				if len(starts) == 0 {
+					continue
+				}
+				val g = stack.pop().unwrap(self)
+				val st = starts.pop().unwrap(*p)
+				stack[len(stack) - 1].composite(g, &st, t)
+			case groupBackdrop:
+				cur.backdrop(p)
+			default:
+				cur.drawPrim(p, t)
+			}
+		}
+	}
+
+	mut fn drawPrim(p *Prim, t f64) {
+		val aa = 1 / self.scale
+		val x0, y0, x1, y1 = p.bounds()
+		val px0 = max(0, int(math.floor(x0 * self.scale)))
+		val py0 = max(0, int(math.floor(y0 * self.scale)))
+		val px1 = min(self.pw, int(math.ceil(x1 * self.scale)))
+		val py1 = min(self.ph, int(math.ceil(y1 * self.scale)))
+		for var py = py0; py < py1; py++ {
+			val cy = (f64(py) + 0.5) * aa
+			for var px = px0; px < px1; px++ {
+				val c = shade(p, (f64(px) + 0.5) * aa, cy, aa, t)
+				if c.a <= 0.001 && p.blend == blendNormal {
+					continue
+				}
+				self.blend(4 * (py * self.pw + px), c, p.blend)
+			}
+		}
+	}
+
+	// pixels returns a primitive's region in pixels.
+	fn pixels(r [4]f64) (int, int, int, int) {
+		return max(0, int(math.floor(r[0] * self.scale))), max(0, int(math.floor(r[1] * self.scale))),
+		min(self.pw, int(math.ceil(r[2] * self.scale))), min(self.ph, int(math.ceil(r[3] * self.scale)))
+	}
+
+	fn get(x, y int) V4 {
+		if x < 0 || y < 0 || x >= self.pw || y >= self.ph {
+			return V4()
+		}
+		val i = 4 * (y * self.pw + x)
+		return V4(r: f64(self.pix[i]) / 255, g: f64(self.pix[i + 1]) / 255, b: f64(self.pix[i + 2]) / 255, a: f64(self.pix[i + 3]) / 255)
+	}
+
+	mut fn put(x, y int, c V4) {
+		val i = 4 * (y * self.pw + x)
+		val ch = (v f64) => u8(clamp(v * 255 + 0.5, 0, 255))
+		self.pix[i] = ch(c.r)
+		self.pix[i + 1] = ch(c.g)
+		self.pix[i + 2] = ch(c.b)
+		self.pix[i + 3] = ch(c.a)
+	}
+
+	// blurRegion blurs the region (pixels) by a gaussian of sigma pixels,
+	// reading beyond it as needed.
+	mut fn blurRegion(x0, y0, x1, y1 int, sigma f64) {
+		if sigma < 0.3 || x1 <= x0 || y1 <= y0 {
+			return
+		}
+		val r = int(math.ceil(sigma * 3))
+		var ws List<f64>
+		var sum = 0.0
+		for k in 2 * r + 1 {
+			val d = f64(k - r)
+			val w = math.exp(-d * d / (2 * sigma * sigma))
+			ws.push(w)
+			sum += w
+		}
+		for k in 2 * r + 1 {
+			ws[k] /= sum
+		}
+		val pass = (horizontal bool) => {
+			var out = make([]V4, (x1 - x0) * (y1 - y0))
+			for y in y1 - y0 {
+				for x in x1 - x0 {
+					var c = V4()
+					for k in 2 * r + 1 {
+						val sx = switch { case horizontal: x0 + x + k - r; default: x0 + x }
+						val sy = switch { case horizontal: y0 + y; default: y0 + y + k - r }
+						c = c.add(self.get(max(0, min(self.pw - 1, sx)), max(0, min(self.ph - 1, sy))).scale(ws[k]))
 					}
-					self.blend(4 * (py * self.pw + px), c)
+					out[y * (x1 - x0) + x] = c
+				}
+			}
+			for y in y1 - y0 {
+				for x in x1 - x0 {
+					self.put(x0 + x, y0 + y, out[y * (x1 - x0) + x])
+				}
+			}
+		}
+		pass(true)
+		pass(false)
+	}
+
+	// coverage returns how much of the pixel at (x, y), in points, a
+	// group's box (if shaped) and mask, and its clip, cover.
+	fn maskAt(p *Prim, x, y f64, t f64) f64 {
+		val aa = 1 / self.scale
+		var cov = 1.0
+		if p.hasClip {
+			val chx = p.clip[2] / 2
+			val chy = p.clip[3] / 2
+			val qx, qy = toLocal(x - (p.clip[0] + chx), y - (p.clip[1] + chy), mat(p.clipM))
+			cov = clamp01(0.5 - sdBox(qx, qy, chx, chy, cornerRadii(p.clipRadii, chx, chy), 0) / aa)
+		}
+		if p.shaped || p.group == groupBackdrop {
+			val hx = p.w / 2
+			val hy = p.h / 2
+			val lx, ly = toLocal(x - (p.x + hx), y - (p.y + hy), mat(p.m))
+			if p.group == groupBackdrop || p.fill.kind == paintNone {
+				cov *= clamp01(0.5 - sdBox(lx, ly, hx, hy, cornerRadii(p.radii, hx, hy), p.corner) / aa)
+			}
+			if p.group != groupBackdrop && p.fill.kind != paintNone {
+				cov *= shadePaint(&p.fill, lx, ly, hx, hy, t).a
+			}
+		}
+		return cov
+	}
+
+	// composite draws a group's canvas over this one, with its effects.
+	mut fn composite(g *Canvas, st *Prim, t f64) {
+		val x0, y0, x1, y1 = self.pixels(st.region)
+		val fx = st.effects
+		val k = self.scale
+		g.blurRegion(x0, y0, x1, y1, fx.blur * k)
+		if fx.hasShadow {
+			// A drop shadow: the group's alpha, blurred, moved, tinted.
+			val sh = newCanvas(self.w, self.h, self.scale)
+			val ox = int(math.round(fx.shadow.x * k))
+			val oy = int(math.round(fx.shadow.y * k))
+			val tint = premul(fx.shadow.color)
+			for var y = y0; y < y1; y++ {
+				for var x = x0; x < x1; x++ {
+					sh.put(x, y, tint.scale(g.get(x - ox, y - oy).a))
+				}
+			}
+			sh.blurRegion(x0, y0, x1, y1, fx.shadow.blur / 2 * k)
+			for var y = y0; y < y1; y++ {
+				for var x = x0; x < x1; x++ {
+					val c = sh.get(x, y).scale(st.opacity)
+					if c.a > 0 {
+						self.put(x, y, blendPix(st.blend, c, self.get(x, y)))
+					}
+				}
+			}
+		}
+		for var y = y0; y < y1; y++ {
+			for var x = x0; x < x1; x++ {
+				var c = g.get(x, y)
+				if fx.hasMatrix {
+					c = applyMatrix(fx.matrix, c)
+				}
+				c = c.scale(st.opacity * self.maskAt(st, (f64(x) + 0.5) / k, (f64(y) + 0.5) / k, t))
+				if c.a > 0 || st.blend != blendNormal {
+					self.put(x, y, blendPix(st.blend, c, self.get(x, y)))
 				}
 			}
 		}
 	}
 
-	mut fn blend(i int, c V4) {
-		val keep = 1 - math.min(1, c.a)
-		val ch = (v f64, old u8) => u8(clamp(v * 255 + f64(old) * keep + 0.5, 0, 255))
-		self.pix[i] = ch(c.r, self.pix[i])
-		self.pix[i + 1] = ch(c.g, self.pix[i + 1])
-		self.pix[i + 2] = ch(c.b, self.pix[i + 2])
-		self.pix[i + 3] = ch(c.a, self.pix[i + 3])
+	// backdrop blurs and filters what is under a backdrop's box.
+	mut fn backdrop(p *Prim) {
+		val x0, y0, x1, y1 = self.pixels(p.region)
+		if x1 <= x0 || y1 <= y0 {
+			return
+		}
+		val b = newCanvas(self.w, self.h, self.scale)
+		for var y = y0; y < y1; y++ {
+			for var x = x0; x < x1; x++ {
+				b.put(x, y, self.get(x, y))
+			}
+		}
+		b.blurRegion(x0, y0, x1, y1, p.effects.blur * self.scale)
+		val k = self.scale
+		for var y = y0; y < y1; y++ {
+			for var x = x0; x < x1; x++ {
+				val cov = self.maskAt(p, (f64(x) + 0.5) / k, (f64(y) + 0.5) / k, 0)
+				if cov <= 0 {
+					continue
+				}
+				var c = b.get(x, y)
+				if p.effects.hasMatrix {
+					c = applyMatrix(p.effects.matrix, c)
+				}
+				self.put(x, y, c.mix(self.get(x, y), 1 - cov))
+			}
+		}
+	}
+
+	mut fn blend(i int, c V4, mode int) {
+		val d = V4(r: f64(self.pix[i]) / 255, g: f64(self.pix[i + 1]) / 255, b: f64(self.pix[i + 2]) / 255, a: f64(self.pix[i + 3]) / 255)
+		val o = blendPix(mode, c, d)
+		val ch = (v f64) => u8(clamp(v * 255 + 0.5, 0, 255))
+		self.pix[i] = ch(o.r)
+		self.pix[i + 1] = ch(o.g)
+		self.pix[i + 2] = ch(o.b)
+		self.pix[i + 3] = ch(o.a)
 	}
 }
 

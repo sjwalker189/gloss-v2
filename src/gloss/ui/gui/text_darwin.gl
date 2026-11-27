@@ -16,7 +16,10 @@ import (
 // NSString's sizeWithAttributes: and drawn into a bitmap context in
 // white, whose alpha is the coverage.
 struct MacFonts {
-	attrs Map<Font, objc.Id> // NSDictionary of the NSFont
+	attrs  Map<Font, objc.Id> // NSDictionary of the NSFont
+	fonts  List<objc.Id>      // the CTFonts glyphs are of, by index
+	index  Map<objc.Id, int>
+	images Map<string, objc.Id> // NSImages by file
 
 	mut fn attrsOf(f Font) objc.Id {
 		if val Some(a) = self.attrs.get(f) {
@@ -31,12 +34,18 @@ struct MacFonts {
 			Bold => 0.4,
 		}
 		var font = objc.sendClass("NSFont", "systemFontOfSize:weight:", objc.double(f.size), objc.double(weight)).id()
-		val design = match f.family {
+		if f.name != "" {
+			val named = objc.sendClass("NSFont", "fontWithName:size:", objc.obj(objc.str(f.name)), objc.double(f.size)).id()
+			if named != objc.Nil {
+				font = named
+			}
+		}
+		val design = switch { case f.name != "": ""; default: match f.family {
 			System => "",
 			Rounded => "NSCTFontUIFontDesignRounded",
 			Serif => "NSCTFontUIFontDesignSerif",
 			Mono => "NSCTFontUIFontDesignMonospaced",
-		}
+		} }
 		var desc = objc.send(font, "fontDescriptor").id()
 		if design != "" {
 			val d = objc.send(desc, "fontDescriptorWithDesign:", objc.obj(objc.str(design))).id()
@@ -44,12 +53,22 @@ struct MacFonts {
 				desc = d
 			}
 		}
+		var traits = objc.send(desc, "symbolicTraits").int()
 		if f.italic {
 			// NSFontDescriptorTraitItalic.
-			val traits = objc.send(desc, "symbolicTraits").int()
-			desc = objc.send(desc, "fontDescriptorWithSymbolicTraits:", objc.num(traits | 1)).id()
+			traits = traits | 1
 		}
-		if design != "" || f.italic {
+		if f.name != "" && (f.weight == Weight.Bold || f.weight == Weight.Semibold) {
+			// NSFontDescriptorTraitBold.
+			traits = traits | 2
+		}
+		if traits != objc.send(desc, "symbolicTraits").int() {
+			val d = objc.send(desc, "fontDescriptorWithSymbolicTraits:", objc.num(traits)).id()
+			if d != objc.Nil {
+				desc = d
+			}
+		}
+		if design != "" || f.italic || f.name != "" {
 			val withDesc = objc.sendClass("NSFont", "fontWithDescriptor:size:", objc.obj(desc), objc.double(f.size)).id()
 			if withDesc != objc.Nil {
 				font = withDesc
@@ -59,20 +78,124 @@ struct MacFonts {
 		val d = objc.sendClass("NSMutableDictionary", "dictionary").id()
 		objc.send(d, "setObject:forKey:", objc.obj(font), objc.obj(objc.str("NSFont")))
 		objc.send(d, "setObject:forKey:", objc.obj(white), objc.obj(objc.str("NSColor")))
+		if f.tracking != 0 {
+			objc.send(d, "setObject:forKey:", objc.obj(objc.sendClass("NSNumber", "numberWithDouble:", objc.double(f.tracking)).id()), objc.obj(objc.str("NSKern")))
+		}
 		objc.retain(d)
 		objc.poolPop(pool)
 		self.attrs[f] = d
 		return d
 	}
 
-	pub mut fn width(s string, f Font) f64 {
+	// fontIndex returns the index of a CTFont in the table, keeping it.
+	mut fn fontIndex(font objc.Id) int {
+		if val Some(i) = self.index.get(font) {
+			return i
+		}
+		objc.retain(font)
+		self.fonts.push(font)
+		self.index[font] = len(self.fonts) - 1
+		return len(self.fonts) - 1
+	}
+
+	// shape lays out s with CoreText: its glyph runs (in fallback fonts
+	// where the font has no glyph), and the carets at its runes' edges.
+	pub mut fn shape(s string, f Font) Shaped {
 		if s == "" {
-			return 0
+			return Shaped(glyphs: [], width: 0, carets: [0.0])
+		}
+		val line = objc.lineOf(s, self.attrsOf(f))
+		var gs List<Glyph>
+		for r in line.runs {
+			val fi = self.fontIndex(r.font)
+			for j in len(r.glyphs) {
+				gs.push(Glyph(font: fi, id: int(r.glyphs[j]), x: r.x[j]))
+			}
+		}
+		// Carets, by UTF-16 index: a rune beyond the BMP takes two.
+		var cs List<f64> = [0.0]
+		var u = 0
+		for r in s {
+			u += switch { case r >= 0x10000: 2; default: 1 }
+			cs.push(line.offset(u))
+		}
+		val w = line.width
+		objc.cfRelease(line.ref)
+		return Shaped(glyphs: gs, width: w, carets: cs)
+	}
+
+	// glyph rasterizes a glyph of a font of the table into a bitmap
+	// context: white, its alpha the coverage, or a color glyph's colors.
+	pub mut fn glyph(font, id, sub int, scale f64) GlyphImage {
+		val ct = self.fonts[font]
+		val r = objc.glyphBounds(ct, u16(id))
+		if r.w <= 0 || r.h <= 0 {
+			return GlyphImage(image: None, ox: 0, oy: 0)
+		}
+		val pad = 2.0
+		val x0 = math.floor(r.x * scale) - pad
+		val y0 = math.floor(r.y * scale) - pad
+		val x1 = math.ceil((r.x + r.w) * scale) + pad + 1
+		val y1 = math.ceil((r.y + r.h) * scale) + pad
+		val w = int(x1 - x0)
+		val h = int(y1 - y0)
+		val pix = make([]byte, 4 * w * h)
+		val pool = objc.poolPush()
+		val ctx = objc.bitmapContext(pix, w, h)
+		objc.scale(ctx, scale, scale)
+		objc.drawGlyph(ctx, ct, u16(id), (-x0 + f64(sub) / 4) / scale, -y0 / scale)
+		objc.poolPop(pool)
+		objc.contextRelease(ctx)
+		val color = objc.fontHasColor(ct)
+		var data = pix
+		if !color {
+			data = make([]byte, w * h)
+			for i in w * h {
+				data[i] = pix[4 * i + 3]
+			}
+		}
+		runtime.KeepAlive(pix)
+		val img = &TextImage(w: w, h: h, scale: scale, alpha: data, color: color, id: nextImageId())
+		// The bitmap's top row is y1 pixels above the baseline.
+		return GlyphImage(image: Some(img), ox: x0, oy: -y1)
+	}
+
+	// imageOf returns the NSImage of a file, kept.
+	mut fn imageOf(src string) objc.Id {
+		if val Some(i) = self.images.get(src) {
+			return i
 		}
 		val pool = objc.poolPush()
-		val w, _ = objc.send(objc.str(s), "sizeWithAttributes:", objc.obj(self.attrsOf(f))).size()
+		val img = objc.send(objc.sendClass("NSImage", "alloc").id(), "initWithContentsOfFile:", objc.obj(objc.str(src))).id()
 		objc.poolPop(pool)
-		return w
+		self.images[src] = img
+		return img
+	}
+
+	pub mut fn pictureSize(src string) (f64, f64) {
+		val img = self.imageOf(src)
+		if img == objc.Nil {
+			return 0, 0
+		}
+		return objc.send(img, "size").size()
+	}
+
+	pub mut fn picture(src string, w, h int) ?*TextImage {
+		val img = self.imageOf(src)
+		if img == objc.Nil || w <= 0 || h <= 0 {
+			return None
+		}
+		val pix = make([]byte, 4 * w * h)
+		val pool = objc.poolPush()
+		val ctx = objc.bitmapContext(pix, w, h)
+		val g = objc.sendClass("NSGraphicsContext", "graphicsContextWithCGContext:flipped:", objc.obj(ctx), objc.flag(false)).id()
+		objc.sendClass("NSGraphicsContext", "saveGraphicsState")
+		objc.sendClass("NSGraphicsContext", "setCurrentContext:", objc.obj(g))
+		objc.send(img, "drawInRect:", objc.double(0), objc.double(0), objc.double(f64(w)), objc.double(f64(h)))
+		objc.sendClass("NSGraphicsContext", "restoreGraphicsState")
+		objc.poolPop(pool)
+		objc.contextRelease(ctx)
+		return Some(&TextImage(w: w, h: h, scale: 1, alpha: pix, color: true, id: nextImageId()))
 	}
 
 	pub mut fn lineHeight(f Font) (f64, f64) {
@@ -84,33 +207,9 @@ struct MacFonts {
 		objc.poolPop(pool)
 		return math.ceil(asc - desc + lead), math.ceil(asc)
 	}
-
-	pub mut fn raster(s string, f Font, scale f64) *TextImage {
-		val lh, _ = self.lineHeight(f)
-		val w = max(1, int(math.ceil((self.width(s, f) + 1) * scale)))
-		val h = max(1, int(math.ceil(lh * scale)))
-		val pix = make([]byte, 4 * w * h)
-		val pool = objc.poolPush()
-		val ctx = objc.bitmapContext(pix, w, h)
-		objc.translate(ctx, 0, f64(h))
-		objc.scale(ctx, scale, -scale)
-		val g = objc.sendClass("NSGraphicsContext", "graphicsContextWithCGContext:flipped:", objc.obj(ctx), objc.flag(true)).id()
-		objc.sendClass("NSGraphicsContext", "setCurrentContext:", objc.obj(g))
-		objc.send(objc.str(s), "drawAtPoint:withAttributes:", objc.double(0), objc.double(0), objc.obj(self.attrsOf(f)))
-		objc.sendClass("NSGraphicsContext", "setCurrentContext:", objc.obj(objc.Nil))
-		// The graphics context (autoreleased) holds ctx: release ctx after.
-		objc.poolPop(pool)
-		objc.contextRelease(ctx)
-		runtime.KeepAlive(pix)
-		val alpha = make([]byte, w * h)
-		for i in w * h {
-			alpha[i] = pix[4 * i + 3]
-		}
-		return &TextImage(w: w, h: h, scale: scale, alpha: alpha, id: nextImageId())
-	}
 }
 
 fn platformFonts() Fonts {
 	objc.loadAppKit()
-	return Fonts(&MacFonts(attrs: {}))
+	return Fonts(&MacFonts(attrs: {}, fonts: [], index: {}, images: {}))
 }

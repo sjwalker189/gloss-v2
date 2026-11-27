@@ -90,7 +90,10 @@ struct Screen {
 	animating  List<*Elem>
 	clipboard  Clipboard
 	axEvents   List<(*Elem, AXEvent)>
-	wake       f64 // when a frame is next wanted, without input; 0: never
+	wake       f64         // when a frame is next wanted, without input; 0: never
+	settling   List<*Elem> // scrolls snapping or springing back
+	lastTick   f64
+	scale      f64 // pixels to the point
 
 	// wakeAt asks for a frame at time t, in seconds.
 	mut fn wakeAt(t f64) {
@@ -181,11 +184,66 @@ struct Screen {
 		self.relayout()
 	}
 
+	// settleScroll makes a scroll settle once its wheel stops: back within
+	// its ends, and onto a child's start if it snaps.
+	mut fn settleScroll(e *Elem) {
+		if !self.settling.any(x => x == e) {
+			self.settling.push(e)
+		}
+		self.wakeAt(self.now + 0.13)
+	}
+
+	// scrollGoal returns where a scroll settles.
+	fn scrollGoal(e *Elem) f64 {
+		val most = math.max(0, e.contentH - e.h)
+		var goal = clamp(e.scrollY, 0, most)
+		if e.style.snap {
+			val top = e.y + e.style.pad.top + e.style.border
+			var best = goal
+			var bestD = 1e18
+			for c in e.children {
+				if !laidOut(c) {
+					continue
+				}
+				val at = clamp(c.y - top + e.laidY, 0, most)
+				if math.abs(at - goal) < bestD {
+					bestD = math.abs(at - goal)
+					best = at
+				}
+			}
+			goal = best
+		}
+		return goal
+	}
+
 	// tick advances the animations to time now, in seconds; it reports
 	// whether any is still running.
 	mut fn tick(now f64) bool {
+		val dt = clamp(now - self.lastTick, 0, 0.1)
+		self.lastTick = now
 		self.now = now
 		var running = false
+		// Scrolls settling: a spring toward their goal, once the wheel
+		// has stopped for a moment.
+		var still List<*Elem>
+		for e in self.settling {
+			if now - e.scrollT < 0.12 {
+				still.push(e)
+				running = true
+				continue
+			}
+			val goal = self.scrollGoal(e)
+			val d = goal - e.scrollY
+			if math.abs(d) < 0.3 {
+				e.scrollY = goal
+			} else {
+				e.scrollY += d * (1 - math.exp(-dt * 14))
+				still.push(e)
+				running = true
+			}
+			self.relayout()
+		}
+		self.settling = still
 		if self.themeAnim {
 			val k = ease(Easing.EaseInOut, (now - self.themeT0) / 0.35)
 			self.theme = self.themeFrom.mix(self.themeTo, k)
@@ -201,10 +259,11 @@ struct Screen {
 		}
 		var keep List<*Elem>
 		for e in self.animating {
-			if self.step(e, now) {
+			val more, drawn = self.step(e, now)
+			if more {
 				keep.push(e)
-				running = true
 			}
+			running = running || drawn
 		}
 		self.animating = keep
 		if running {
@@ -213,19 +272,33 @@ struct Screen {
 		return running
 	}
 
-	// step advances e's animations; it reports whether any is running.
-	mut fn step(e *Elem, now f64) bool {
+	// step advances e's animations; it reports whether any is running,
+	// and whether one needs the main thread to draw frames (one that is a
+	// layer of the frame doesn't: the renderer animates it).
+	mut fn step(e *Elem, now f64) (bool, bool) {
 		var more = false
+		var drawn = false
 		if e.animating {
-			val tr = e.style.transition ?? transition(0.25)
-			val k = switch {
-			case tr.duration <= 0: 1.0
-			default: (now - e.t0 - tr.delay) / tr.duration
+			var any = false
+			for ch in channels {
+				if !e.chans[ch].active {
+					continue
+				}
+				val k, done = e.chans[ch].at(now)
+				if done {
+					copyChannel(&e.vis, e.to, ch)
+					e.chans[ch].active = false
+				} else {
+					mixChannel(&e.vis, e.from, e.to, k, ch)
+					any = true
+					// The layer animates transform and opacity itself.
+					drawn = drawn || !(e.composited && (ch == 3 || ch == 4))
+				}
+				if ch == 6 {
+					self.needLayout = true
+				}
 			}
-			e.vis = mixVisual(e.from, e.to, ease(tr.easing, clamp01(k)))
-			self.needLayout = self.needLayout || e.from.size != e.to.size
-			if k >= 1 {
-				e.vis = e.to
+			if !any {
 				e.animating = false
 				if e.leaving {
 					e.leaving = false
@@ -247,6 +320,7 @@ struct Screen {
 				e.knob = target
 			} else {
 				more = true
+				drawn = true
 			}
 		}
 		if len(e.ripples) > 0 {
@@ -258,8 +332,9 @@ struct Screen {
 			}
 			e.ripples = live
 			more = more || len(live) > 0
+			drawn = drawn || len(live) > 0
 		}
-		return more
+		return more, drawn
 	}
 }
 

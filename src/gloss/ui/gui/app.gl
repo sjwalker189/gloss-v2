@@ -26,6 +26,10 @@ pub struct App {
 	lastX      f64
 	lastY      f64
 	hovering   List<*Elem>
+	builder    *Builder
+	pressing   List<*Elem>
+	systemDark ui.Signal<bool>
+	follow     bool // the theme follows the system's appearance
 
 	// size returns the screen's size, in points, and its scale.
 	pub fn size() (f64, f64, f64) {
@@ -63,7 +67,7 @@ pub struct App {
 			if val Some(f) = self.screen.focus {
 				if f.role == Role.Input {
 					f.marked = ""
-					edit(f, singleLine(s))
+					edit(f, switch { case f.multiline: s; default: singleLine(s) })
 					return
 				}
 			}
@@ -100,6 +104,12 @@ pub struct App {
 	// the screen, for an input method's candidate window.
 	pub fn caretRect() (f64, f64, f64, f64) {
 		if val Some(f) = self.screen.focus {
+			if f.multiline {
+				val cx, cy = areaCaret(f)
+				val k = f.vw / math.max(1, f.w)
+				val lh, _ = lineOf(f)
+				return f.vx + cx * k, f.vy + cy * k, 1, lh * k
+			}
 			val offs = self.screen.text.offsets(shownText(f), f.font())
 			val x = f.vx + (fieldPadX - f.scrollX + offs[min(f.caret + caretShift(f), len(offs) - 1)]) * f.vw / math.max(1, f.w)
 			return x, f.vy, 1, f.vh
@@ -123,7 +133,7 @@ pub struct App {
 				}
 			}
 			if val Some(d) = s.drag {
-				self.dragTo(d, x)
+				self.dragTo(d, x, y)
 				return
 			}
 			val h = hit(self.root, x, y)
@@ -137,6 +147,8 @@ pub struct App {
 			hoverTargets(self.root, x, y, &now)
 			for e in self.hovering {
 				if !now.any(n => n == e) {
+					e.hoverOn = false
+					e.stateChanged()
 					if val Some(f) = e.onHover {
 						f(false)
 					}
@@ -144,6 +156,8 @@ pub struct App {
 			}
 			for e in now {
 				if !self.hovering.any(n => n == e) {
+					e.hoverOn = true
+					e.stateChanged()
 					if val Some(f) = e.onHover {
 						f(true)
 					}
@@ -153,13 +167,17 @@ pub struct App {
 		})
 	}
 
-	mut fn dragTo(d *Elem, x f64) {
+	mut fn dragTo(d *Elem, x, y f64) {
 		match d.role {
 			Slider => {
 				val f = clamp01((x - d.vx - 9 * d.vw / d.w) / math.max(1, d.vw - 18 * d.vw / d.w))
 				changeNumber(d, d.min + f * (d.max - d.min))
 			},
-			Input => moveCaret(d, caretAt(d, x), true),
+			Input => moveCaret(d, switch { case d.multiline: areaCaretAt(d, x, y); default: caretAt(d, x) }, true),
+			Label => {
+				d.caret = labelIndexAt(d, x, y)
+				d.screen.dirty = true
+			},
 			_ => {},
 		}
 	}
@@ -186,6 +204,17 @@ pub struct App {
 				return
 			}
 			val target = hit(self.root, x, y)
+			// :active: the pressed element and its ancestors with a
+			// pressed sheet.
+			var up = deepest(self.root, x, y)
+			for val Some(x) = up {
+				if x.pressSheet.isSome() {
+					x.pressOn = true
+					x.stateChanged()
+					self.pressing.push(x)
+				}
+				up = x.parent
+			}
 			if val Some(e) = target {
 				if e.disabled {
 					return
@@ -204,10 +233,10 @@ pub struct App {
 					},
 					Slider => {
 						s.drag = Some(e)
-						self.dragTo(e, x)
+						self.dragTo(e, x, y)
 					},
 					Input => {
-						val at = caretAt(e, x)
+						val at = switch { case e.multiline: areaCaretAt(e, x, y); default: caretAt(e, x) }
 						match self.clicks {
 							1 => {
 								moveCaret(e, at, shift)
@@ -223,6 +252,21 @@ pub struct App {
 								moveCaret(e, runeLen(e.text), true)
 							},
 						}
+					},
+					Label => {
+						val at = labelIndexAt(e, x, y)
+						if self.clicks >= 2 {
+							e.anchor = 0
+							e.caret = runeLen(e.inlineText())
+						} else {
+							e.anchor = at
+							e.caret = at
+							s.drag = Some(e)
+						}
+						s.dirty = true
+					},
+					Span => {
+						s.pressed = Some(e)
 					},
 					Select => openMenu(e),
 					Segmented => {
@@ -247,6 +291,11 @@ pub struct App {
 		ui.current().batch(() => {
 			val s = self.screen
 			s.drag = None
+			for x in self.pressing {
+				x.pressOn = false
+				x.stateChanged()
+			}
+			self.pressing = []
 			if val Some(p) = s.pressed {
 				s.pressed = None
 				knobChanged(p)
@@ -270,8 +319,30 @@ pub struct App {
 	pub mut fn wheel(x, y, dx, dy f64) {
 		ui.current().batch(() => {
 			if val Some(sc) = scrollAt(self.root, x, y) {
+				if sc.style.scrollX {
+					// Sideways: the wheel's dx (or its dy, if it has none
+					// and the scroll doesn't go down).
+					val d = switch { case dx == 0 && !scrollsDown(sc): dy; default: dx }
+					val nx = clamp(sc.scrollXOff + d, 0, math.max(0, sc.contentW - sc.w))
+					if nx != sc.scrollXOff {
+						sc.scrollXOff = nx
+						sc.scrollT = self.screen.now
+						self.screen.relayout()
+					}
+					if !scrollsDown(sc) {
+						return
+					}
+				}
 				val max_ = math.max(0, sc.contentH - sc.h)
-				val next = clamp(sc.scrollY + dy, 0, max_)
+				var next = clamp(sc.scrollY + dy, 0, max_)
+				if sc.style.bounce {
+					// Past the ends, it stretches, resisting.
+					val raw = sc.scrollY + dy * switch { case sc.scrollY < 0 || sc.scrollY > max_: 0.35; default: 1.0 }
+					next = clamp(raw, -80, max_ + 80)
+				}
+				if sc.style.snap || sc.style.bounce {
+					self.screen.settleScroll(sc)
+				}
 				if next != sc.scrollY {
 					sc.scrollY = next
 					sc.scrollT = self.screen.now
@@ -336,10 +407,43 @@ pub struct App {
 	pub mut fn settle() {
 		for _ in 600 {
 			self.layoutNow()
-			if !self.screen.tick(self.screen.now + 1.0 / 60) {
+			self.screen.tick(self.screen.now + 1.0 / 60)
+			if len(self.screen.animating) == 0 && !self.screen.themeAnim {
 				return
 			}
 		}
+	}
+
+	// setSystemDark tells the interface the system's appearance changed
+	// (or is, at first); the theme follows it if it does.
+	pub mut fn setSystemDark(d bool) {
+		ui.current().batch(() => {
+			self.systemDark.set(d)
+			if self.follow {
+				self.theme.set(switch { case d: dark; default: light })
+			}
+		})
+	}
+
+	// cursor returns the pointer's shape where it is.
+	pub fn cursor() Cursor {
+		for var i = len(self.hovering) - 1; i >= 0; i-- {
+			if val Some(c) = self.hovering[i].style.cursor {
+				return c
+			}
+		}
+		if val Some(x) = self.screen.hover {
+			if x.disabled {
+				return Cursor.Default
+			}
+			return match x.role {
+				Input => Cursor.Text,
+				Label => switch { case x.style.selectable: Cursor.Text; default: Cursor.Default },
+				Scroll => Cursor.Default,
+				_ => switch { case x.focusable(): Cursor.Pointer; default: Cursor.Default },
+			}
+		}
+		return Cursor.Default
 	}
 
 	// dirty reports whether the screen needs drawing.
@@ -359,34 +463,42 @@ pub struct App {
 	}
 
 	mut fn layoutNow() {
+		self.screen.scale = self.scale
 		layout(self.root, 0, 0, self.w, self.h)
 		self.screen.needLayout = false
 		// Positions on the screen come from drawing: build the scene.
-		val b = &Builder(screen: self.screen, scale: self.scale, prims: [])
-		b.element(self.root, Ctx(s: 1, tx: 0, ty: 0, opacity: 1, clip: None))
+		val b = &Builder(screen: self.screen, scale: self.scale, prims: [], layers: [])
+		b.element(self.root, rootCtx())
 	}
 
-	// scene lays out the screen and returns what to draw.
-	pub mut fn scene() List<Prim> {
+	// scene lays out the screen and returns the frame to draw.
+	pub mut fn scene() Frame {
 		val s = self.screen
+		s.scale = self.scale
 		layout(self.root, 0, 0, self.w, self.h)
 		s.needLayout = false
 		s.wake = 0
-		val b = &Builder(screen: s, scale: self.scale, prims: [])
-		b.element(self.root, Ctx(s: 1, tx: 0, ty: 0, opacity: 1, clip: None))
+		var b = self.builder
+		b.scale = self.scale
+		b.prims = []
+		b.layers = []
+		b.effects = false
+		b.until = 0
+		b.element(self.root, rootCtx())
 		if val Some(m) = s.open {
 			b.menu(m, s.theme)
 		}
 		s.dirty = false
 		s.text.sweep()
-		return b.prims
+		return Frame(prims: b.prims, layers: b.layers, w: self.w, h: self.h, scale: self.scale, bg: s.theme.bg, effects: b.effects, until: b.until)
 	}
 
 	// frame draws the screen with the software renderer.
 	pub mut fn frame() *Canvas {
+		val f = self.scene()
 		val c = newCanvas(int(math.ceil(self.w)), int(math.ceil(self.h)), self.scale)
-		c.clear(self.screen.theme.bg)
-		c.draw(self.scene(), self.screen.now)
+		c.clear(f.bg)
+		c.draw(f.resolve(self.screen.now, []), self.screen.now)
 		return c
 	}
 
@@ -561,29 +673,30 @@ fn findText(e *Elem, s string) ?*Elem {
 
 // An Options is how mount sets up a screen.
 pub struct Options {
-	pub theme     Theme
-	pub fonts     ?Fonts
-	pub clipboard ?Clipboard
+	pub theme        Theme
+	pub fonts        ?Fonts
+	pub clipboard    ?Clipboard
+	pub followSystem bool // the theme follows the system's light or dark appearance
 }
 
 // mount mounts app in a new screen of w×h points at the scale, in the
 // current runtime, providing quit and the theme to it. It opens no
 // window.
 pub fn mount(app fn() Node, w, h f64, scale f64 = 1) *App {
-	return mountWith(app, w, h, scale, Options(theme: light, fonts: None, clipboard: None))
+	return mountWith(app, w, h, scale, Options(theme: light, fonts: None, clipboard: None, followSystem: false))
 }
 
 // mountWith is mount with options.
 pub fn mountWith(app fn() Node, w, h, scale f64, o Options) *App {
 	val fonts = o.fonts ?? platformFonts()
 	val clip = o.clipboard ?? Clipboard(&MemoryClipboard(text: ""))
-	val s = &Screen(text: newTextCache(fonts), clipboard: clip, theme: o.theme, themeFrom: o.theme, themeTo: o.theme, animating: [], axEvents: [])
-	val root = &Elem(id: 0, role: Role.Box, screen: s, style: newStyle(), options: [], children: [], ripples: [])
+	val s = &Screen(text: newTextCache(fonts), clipboard: clip, theme: o.theme, themeFrom: o.theme, themeTo: o.theme, animating: [], axEvents: [], focusT0: -10, openT0: -10)
+	val root = &Elem(id: 0, role: Role.Box, screen: s, style: newStyle(), base: newStyle(), options: [], children: [], ripples: [])
 	root.vis = visualOf(root.style)
 	root.to = root.vis
 	s.root = Some(root)
 	val theme = ui.signalWith<Theme>(o.theme, (a, b) => false)
-	val a = &App(root: root, screen: s, w: w, h: h, scale: scale, dispose: () => {}, theme: theme, hovering: [])
+	val a = &App(root: root, screen: s, w: w, h: h, scale: scale, dispose: () => {}, theme: theme, hovering: [], builder: &Builder(screen: s, scale: scale, prims: [], layers: []), pressing: [], systemDark: ui.signal(false), follow: o.followSystem)
 	ui.effect(() => {
 		val t = theme.get()
 		ui.untrack(() => {
@@ -596,7 +709,7 @@ pub fn mountWith(app fn() Node, w, h, scale f64, o Options) *App {
 			return 0
 		})
 	})
-	a.dispose = ui.render(provide(quit, () => { a.done = true }, provide(themeKey, Some(theme), component(app))), root)
+	a.dispose = ui.render(provide(quit, () => { a.done = true }, provide(themeKey, Some(theme), provide(darkKey, Some(a.systemDark), component(app)))), root)
 	return a
 }
 
@@ -609,10 +722,41 @@ fn hoverTargets(e *Elem, x, y f64, out *List<*Elem>) {
 	if (e.role == Role.Scroll || e.style.clip) && !inside {
 		return
 	}
-	if inside && e.onHover.isSome() {
+	if e.style.noPointer {
+		return
+	}
+	if inside && (e.onHover.isSome() || e.hoverSheet.isSome() || e.style.cursor.isSome()) {
 		out.push(e)
 	}
 	for c in e.children {
 		hoverTargets(c, x, y, out)
 	}
+}
+
+// labelIndexAt returns the rune index nearest (x, y), on the screen, in a
+// text element.
+fn labelIndexAt(e *Elem, x, y f64) int {
+	val k = e.w / math.max(1, e.vw)
+	return richIndexAt(e, e.x + (x - e.vx) * k, e.y + (y - e.vy) * k)
+}
+
+// deepest returns the innermost element at (x, y) that takes the pointer.
+fn deepest(e *Elem, x, y f64) ?*Elem {
+	if e.leaving || !laidOut(e) || e.style.noPointer {
+		return None
+	}
+	val inside = x >= e.vx && y >= e.vy && x < e.vx + e.vw && y < e.vy + e.vh
+	if (e.role == Role.Scroll || e.style.clip) && !inside {
+		return None
+	}
+	val kids = drawOrder(e)
+	for var i = len(kids) - 1; i >= 0; i-- {
+		if val Some(d) = deepest(kids[i], x, y) {
+			return Some(d)
+		}
+	}
+	if inside {
+		return Some(e)
+	}
+	return None
 }

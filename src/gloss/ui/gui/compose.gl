@@ -1,0 +1,187 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package gui
+
+import "math"
+
+// Compositing: what lets animations run without the main thread, as a
+// browser's compositor does. A Frame is a scene the main thread built:
+// its primitives, and the layers some of them are in. A layer is an
+// element whose transition is changing only its transform and opacity:
+// the frame holds the transition itself (from, to, when, how), and the
+// renderer works out where the layer is at the moment it draws. Effects
+// are functions of that moment too. So a renderer can draw a frame again
+// and again, at each refresh of the display, with the effects moving and
+// the layers animating, while the main thread is busy or idle; the main
+// thread builds a new frame only when something else changes.
+
+// A LayerLook is what of a layer animates: its translation (in screen
+// points), scale and opacity.
+struct LayerLook {
+	dx      f64
+	dy      f64
+	scale   f64
+	rotate  f64 // degrees
+	opacity f64
+}
+
+fn mixLook(a, b LayerLook, t f64) LayerLook {
+	return LayerLook(dx: lerp(a.dx, b.dx, t), dy: lerp(a.dy, b.dy, t), scale: lerp(a.scale, b.scale, t), rotate: lerp(a.rotate, b.rotate, t), opacity: lerp(a.opacity, b.opacity, t))
+}
+
+// A Layer is an animating element's subtree in a frame: its transform's
+// transition, its opacity's, and its keyframe animation.
+struct Layer {
+	parent  int // -1: the screen
+	cx      f64 // the element's transform's origin, in its parent layer's space
+	cy      f64
+	skew    [2]f64
+	pv      [4]f64 // the parent's linear transform, for the animation's moves
+	grouped bool   // its opacity is its group's, not its primitives'
+	from    LayerLook
+	to      LayerLook
+	move    Chan // the transform's transition
+	fade    Chan // the opacity's
+	anim    ?Animation
+	animT0  f64
+
+	// lookAt returns the layer's look at time t.
+	fn lookAt(t f64) LayerLook {
+		val km, _ = self.move.at(t)
+		val ko, _ = self.fade.at(t)
+		var v = mixLook(self.from, self.to, km)
+		v.opacity = lerp(self.from.opacity, self.to.opacity, ko)
+		if val Some(a) = self.anim {
+			val l = a.lookAt(t - self.animT0)
+			v.dx += self.pv[0] * l.dx + self.pv[2] * l.dy
+			v.dy += self.pv[1] * l.dx + self.pv[3] * l.dy
+			v.scale *= l.scale
+			v.rotate += l.rotate
+			v.opacity *= l.opacity
+		}
+		return v
+	}
+
+	// end returns when the layer stops animating.
+	fn end() f64 {
+		var e = math.max(self.move.t0 + self.move.delay + self.move.dur, self.fade.t0 + self.fade.delay + self.fade.dur)
+		if val Some(a) = self.anim {
+			e = math.max(e, self.animT0 + a.end())
+		}
+		return e
+	}
+}
+
+// A Frame is a scene to draw: its primitives, in order, and its layers.
+pub struct Frame {
+	pub prims   List<Prim>
+	layers  List<Layer>
+	pub w       f64
+	pub h       f64
+	pub scale   f64
+	pub bg      Color
+	effects bool // some primitive's paint changes with the time
+	until   f64  // when its last layer stops animating
+
+	// animating reports whether the frame looks different at time t than
+	// it will later: an effect, or a layer still animating.
+	pub fn animating(t f64) bool {
+		return self.effects || t < self.until
+	}
+
+	// resolve returns the primitives as they are at time t, with their
+	// layers' transforms and opacity applied; into is reused.
+	pub fn resolve(t f64, into List<Prim>) List<Prim> {
+		if len(self.layers) == 0 {
+			return self.prims
+		}
+		// Each layer's transform and opacity, composed with its parent's.
+		var af = make([]Affine, len(self.layers))
+		var op = make([]f64, len(self.layers))
+		var own = make([]f64, len(self.layers))
+		for i, l in self.layers {
+			val v = l.lookAt(t)
+			var pa = identity()
+			var pop = 1.0
+			if l.parent >= 0 {
+				pa = af[l.parent]
+				pop = op[l.parent]
+			}
+			// In screen space: around the origin, then moved.
+			af[i] = pa.then(l.cx, l.cy, v.dx, v.dy, v.scale, turn(v.rotate, l.skew[0], l.skew[1]))
+			own[i] = clamp01(v.opacity)
+			op[i] = pop * switch { case l.grouped: 1.0; default: own[i] }
+		}
+		var out = into
+		out.clear()
+		for p in self.prims {
+			var q = p
+			if p.layer > 0 {
+				val a = af[p.layer - 1]
+				val cx, cy = a.pt(p.x + p.w / 2, p.y + p.h / 2)
+				val k = a.s
+				q.w = p.w * k
+				q.h = p.h * k
+				q.x = cx - q.w / 2
+				q.y = cy - q.h / 2
+				q.m = matMul(a.r, mat(p.m))
+				for i in 4 {
+					q.radii[i] = p.radii[i] * k
+					q.borders[i] = p.borders[i] * k
+				}
+				q.border = p.border * k
+				q.blur = p.blur * k
+				q.opacity = p.opacity * op[p.layer - 1]
+				if p.layerOwn {
+					q.opacity *= own[p.layer - 1]
+				}
+				if p.group != 0 {
+					val x0, y0, x1, y1 = boxBounds(p.region[0], p.region[1], p.region[2], p.region[3], [1, 0, 0, 1])
+					val ax, ay = a.pt(x0, y0)
+					val bx, by = a.pt(x1, y1)
+					val cx2, cy2 = a.pt(x0, y1)
+					val dx2, dy2 = a.pt(x1, y0)
+					q.region = [math.floor(math.min(math.min(ax, bx), math.min(cx2, dx2))), math.floor(math.min(math.min(ay, by), math.min(cy2, dy2))),
+						math.ceil(math.max(math.max(ax, bx), math.max(cx2, dx2))), math.ceil(math.max(math.max(ay, by), math.max(cy2, dy2)))]
+					q.effects.blur = p.effects.blur * k
+				}
+			}
+			if p.hasClip && p.clipLayer > 0 {
+				val a = af[p.clipLayer - 1]
+				val cx, cy = a.pt(p.clip[0] + p.clip[2] / 2, p.clip[1] + p.clip[3] / 2)
+				val k = a.s
+				q.clip = [cx - p.clip[2] * k / 2, cy - p.clip[3] * k / 2, p.clip[2] * k, p.clip[3] * k]
+				q.clipM = matMul(a.r, mat(p.clipM))
+				for i in 4 {
+					q.clipRadii[i] = p.clipRadii[i] * k
+				}
+			}
+			if q.opacity > 0.002 || p.group != 0 {
+				out.push(q)
+			}
+		}
+		return out
+	}
+}
+
+// composable reports whether going from a to b changes only what a layer
+// can animate: the translation, scale and opacity.
+// composable reports whether an element's transitions running are only
+// of what a layer can animate: its transform (but skew) and opacity.
+fn composable(e *Elem) bool {
+	for ch in channels {
+		if e.chans[ch].active && ch != 3 && ch != 4 {
+			return false
+		}
+	}
+	return e.from.skewX == e.to.skewX && e.from.skewY == e.to.skewY
+}
+
+// lookOf returns a visual's layer look, its translation in screen space
+// through the parent's transform.
+fn lookOf(v Visual, parent Affine) LayerLook {
+	val dx, dy = parent.vec(v.dx, v.dy)
+	return LayerLook(dx: dx, dy: dy, scale: v.scale, rotate: v.rotate, opacity: v.opacity)
+}

@@ -129,14 +129,33 @@ Renderers use keys to offer services, such as `html.location` and
     squircle corners. Borders are solid, dashed, dotted or double, and
     painted by any fill. Fills are a color, linear, radial and conic
     gradients, or animated effects: swirl, ripple, aurora, plasma and
-    shimmer. Shadows drop or are inset. Text is rasterised by the
-    platform's fonts into alpha masks. `shade.gl` shades a primitive per
+    shimmer. Shadows drop or are inset. `shade.gl` shades a primitive per
     pixel; `metal_darwin.gl`'s MSL is the same functions, drawing
-    instanced quads with text in an atlas.
+    instanced quads. Layout snaps edges to the screen's pixels.
+  - **Text.** The platform shapes each line (on macOS, CTLine: kerning,
+    ligatures, fallback fonts for emoji and other scripts, carets).
+    Glyphs are rasterised one at a time and cached, by font, glyph, scale
+    and quarter-pixel offset. Each glyph is placed to a quarter of a pixel
+    on a whole-pixel baseline. Colour glyphs are RGBA, in a second atlas.
+  - **Compositing.** As in a browser, animation doesn't need the main
+    thread. The main thread publishes a `Frame` (`compose.gl`): the
+    scene's primitives, and its layers. A layer is an element whose
+    transition changes only its translation, scale and opacity; the frame
+    holds the transition itself. The render thread has its own run loop
+    and `CAMetalDisplayLink`. At each refresh it resolves the latest frame
+    for the time it will be shown and draws it:
+    - effects move;
+    - layers animate;
+    - it pauses when nothing changes.
+
+    Colour, size, shadow and the controls' own animations run on the main
+    thread, as in browsers. The todo app's `-jank 300ms` blocks the main
+    thread every second, to show the difference.
   - **Controls.** Box (with `onPress` it is a button), Text (wrapping,
     headings), Button, Input, Checkbox, Switch, RadioGroup and Radio,
     Slider, Select (with its menu), Segmented, Progress (determinate or
-    not), Scroll and Spacer. Input has:
+    not), Scroll, Spacer and TextArea (many lines: wrapping, line moves,
+    scrolling). Input has:
     - a caret and a selection;
     - word and line moves;
     - the clipboard;
@@ -145,7 +164,8 @@ Renderers use keys to offer services, such as `html.location` and
   - **Shared properties.** Every control takes those of:
     - looks: `fill`, `bg`, `border*`, `radius`, `corners`, `cornerShape`,
       `shadow(s)`, `opacity`, `dx`, `dy`, `scale`, `rotate`;
-    - layout: `width`, `height`, `minWidth`, `maxWidth`, `grow`;
+    - layout: `width`, `height`, `minWidth`, `maxWidth`, `grow`, `z`
+      (drawn above siblings of lower `z`);
     - animation: `transition`, `enter`, `exit`;
     - accessibility: `label`, `disabled`.
 
@@ -169,10 +189,10 @@ Renderers use keys to offer services, such as `html.location` and
     changes. `GLOSS_GUI_AXDUMP=1` prints the tree as NSAccessibility
     shows it (`=act` also presses, increments and sets through it).
   - **Running.** `gui.run(app:, title:, width:, height:)` opens a window.
-    It renders with Metal, or with the software renderer
-    (`GLOSS_GUI_SOFT=1`, or no GPU). It draws only when something changed,
-    an animation runs or the caret blinks. It also draws during live
-    resizing.
+    It renders with Metal on the render thread, or with the software
+    renderer on the main thread (`GLOSS_GUI_SOFT=1`, or no GPU). Frames
+    are timed by display links. With `GLOSS_GUI_DEBUG=1`, both threads
+    report their frame gaps every two seconds.
   - **Tests.** `gui.mount(app, w, h, scale)` runs an interface without a
     window: `click`, `press`, `typeText`, `wheel`, `advance`, `settle`,
     `frame` (the software renderer's pixels) and `accessibility` (the
@@ -180,6 +200,44 @@ Renderers use keys to offer services, such as `html.location` and
 
   `misc/gloss/ui/todo-gui` is a stress test of all of it. `-demo` plays a
   scripted session.
+
+## Styling the GUI, as CSS does
+
+gloss/ui/gui's elements take properties that match CSS's. They are
+plain properties and values, not selectors and cascades: a `Sheet` is a
+reusable set of them.
+
+| CSS | gloss/ui/gui |
+|---|---|
+| `background` | `bg`, `fill`: colors, `linear`, `radial`, `conic` (8 stops; `repeating()`, `oklab()`), animated `effect`s |
+| `border`, per side | `border`, `borderColor`, `borderFill`, `borderStyle` (solid, dashed, dotted, double); `borders`, `borderColors` |
+| `border-radius`, `corner-shape` | `radius`, `corners`; `cornerShape` (round, cut, squircle) |
+| `outline` | `outline` (width, color, offset, style) |
+| `box-shadow` | `shadow`, `shadows` (inset or not) |
+| `opacity`, `isolation` | `opacity` (a group's: children don't show through each other), `isolate` |
+| `mix-blend-mode` | `blend` (multiply, screen, overlay, darken, lighten, dodge, burn, hard and soft light, difference, exclusion, plus) |
+| `filter` | `filter`: `Blur`, `Brightness`, `Contrast`, `Saturate`, `Grayscale`, `Sepia`, `Invert`, `HueRotate`, `DropShadow` |
+| `backdrop-filter` | `backdrop`: the same filters on what is behind (frosted glass) |
+| `mask` | `mask`: a fill whose alpha masks the element |
+| `transform`, `transform-origin` | `dx`, `dy`, `scale`, `rotate`, `skewX`, `skewY` (children inherit them); `origin` |
+| `transition` | `transition`; `transitions` per channel (`on(Channel.Opacity, …)`); easings `Bezier` (cubic-bezier), `SpringOf` (physical, keeping velocity) |
+| `@keyframes`, `animation` | `animation`: keyframes of transform and opacity, iterations or forever, alternating (`spin`, `pulse`); played on the render thread |
+| `@starting-style`, exits | `enter`, `exit` (`rise`, `pop`, `fade`, `collapse`) |
+| `:hover`, `:focus`, `:active` | `hover`, `focusStyle`, `pressed`: Sheets applied in the state, animated |
+| classes | `sheet`: a Sheet applied before the element's own properties |
+| `display: flex` | Box: `direction`, `wrap`, `justify` (start, center, end, between, around, evenly), `align`, `gap`; items: `grow`, `shrink`, `basis`, `alignSelf`, `order` |
+| `display: grid` | Box `columns` (`Px`, `Fr`, `Auto`); items `span` |
+| sizes | `width`, `height`, `widthPct`, `heightPct`, `minWidth`, `maxWidth`, `minHeight`, `maxHeight`, `aspectRatio`; `margin`, `margins`; `padding`, `padX`, `padY`, `pad` |
+| `position` | `position` (relative, absolute, fixed, sticky) with `top`, `right`, `bottom`, `left`; `z` |
+| `overflow` | `clip`; Scroll (`horizontal`, `both`, `snap`, `bounce`) |
+| fonts and text | `size`, `weight`, `bold`, `italic`, `family`, `font` (by name), `tracking`, `color`; Text `wrap`, `align` (start, center, end, justify), `lineHeight`, `maxLines` (ellipsis), `underline`, `strike`, `textShadow`, `selectable`; `Span`s within a Text (styled runs; with `onPress`, links) |
+| `cursor`, `pointer-events` | `cursor`, `pointerEvents` |
+| `prefers-color-scheme` | windows follow the system's appearance (`useSystemDark()`); `useTheme()` sets the theme |
+| `<img>` | `Image` (`src`, `fit`: cover, contain, stretch) |
+
+The `gpu_darwin_test.gl` tests draw scenes of all of these with Metal
+offscreen and with the software renderer, and compare them pixel by
+pixel. The todo app's `-render file.png` draws it without a window.
 
 ## Element syntax
 
@@ -211,11 +269,12 @@ Tags resolve by scope like any other name.
 - **GUI renderer.**
   - Windows are macOS's only, on arm64. Other platforms compile the core,
     with plain fonts, and `run` returns an error.
-  - Text is one alpha mask per line: emoji draw as silhouettes. Inputs
-    are one line.
-  - A rotation applies to an element's own drawing, not its children.
-  - Group opacity is per primitive, so overlapping children show
-    through.
+  - A TextArea scrolls to follow the caret, not with the wheel.
+  - A clip inside a turned (rotated or skewed) element is its own box
+    only, not intersected with its ancestors' clips.
+  - Keyframes animate transform and opacity only. There is no `:hover`
+    on selectors (no selectors): state sheets are per element.
+  - Text is laid out left to right: no bidirectional wrapping or carets.
   - Calls from C into Gloss must come from a thread inside a call into C,
     as AppKit's do.
 - **Hydration.** The HTML parser must build the tree the server has:
