@@ -1,5 +1,13 @@
 # The Gloss standard library
 
+**Superseded in part (2026-11-27):** [stdlib-v2.md](stdlib-v2.md) is the
+library's design now. Its packages replace this port's `io`, `io/fs`,
+`os`, `time` and `sync`, and add `text`, `fs`, `process`, `log`, `test`,
+`regex`, `codec`, `json`, `toml`, `csv`, `url`, `net`, `http`, `cli`,
+`config`, `sql`, `crypto`, `id` and `random`. The ported `fmt`,
+`strings`, `strconv`, `errors`, `cmp`, `slices`, `iter`, `unicode`,
+`reflect` and `testing` stay, as described below.
+
 Gloss's standard library is a rewrite of Go's in idiomatic Gloss. The v1
 compiler is this fork of Go's toolchain; the next compiler will be written
 in Gloss itself. So the library must not depend on Go's packages, and it
