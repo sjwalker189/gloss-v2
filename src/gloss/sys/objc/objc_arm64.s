@@ -50,3 +50,11 @@ TEXT ·objc_class_getSuperclass_trampoline(SB),NOSPLIT,$0-0
 	JMP	objc_class_getSuperclass(SB)
 TEXT ·objc_objc_msgSendSuper_trampoline(SB),NOSPLIT,$0-0
 	JMP	objc_objc_msgSendSuper(SB)
+TEXT ·objc_MTLCreateSystemDefaultDevice_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_MTLCreateSystemDefaultDevice(SB)
+TEXT ·objc_NSAccessibilityPostNotification_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_NSAccessibilityPostNotification(SB)
+TEXT ·objc_sel_getName_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_sel_getName(SB)
+TEXT ·objc_object_getClass_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_object_getClass(SB)

@@ -2,141 +2,442 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build darwin && arm64
-
 package gui
 
-import "gloss/ui"
+import (
+	"gloss/ui"
+	"math"
+)
 
-// A Key is a key pressed: a named key ("enter", "tab", "backtab",
-// "backspace", "esc", "up", "down", "left", "right", "space", "cmd+q",
-// ...) or a character, with name "".
-pub struct Key {
-	pub name string
-	pub ch   rune
-
-	pub fn string() string {
-		if self.name != "" {
-			return self.name
-		}
-		return string(self.ch)
-	}
-}
-
-// An App is an interface mounted in a window-sized screen, driven by keys
-// and clicks. run drives one in a window; tests drive one directly,
-// without a window.
+// An App is an interface mounted in a screen of a size, driven by keys,
+// the pointer and the clock. A platform's run drives one in a window;
+// tests drive one directly, with the software renderer.
 pub struct App {
-	root        *Elem
-	w           int
-	h           int
-	scale       int
-	pub done        bool
-	dispose  fn ()
-	canvas      ?*Canvas
+	root    *Elem
+	screen  *Screen
+	w       f64 // in points
+	h       f64
+	scale   f64
+	pub done    bool
+	dispose fn()
+	theme   ui.Signal<Theme>
+	clicks  int // clicks in a row, for double clicks
+	lastClick f64
+	lastX     f64
+	lastY     f64
+
+	// size returns the screen's size, in points, and its scale.
+	pub fn size() (f64, f64, f64) {
+		return self.w, self.h, self.scale
+	}
+
+	// now returns the clock's time, in seconds.
+	pub fn now() f64 {
+		return self.screen.now
+	}
 
 	// key handles a key.
 	pub mut fn key(k Key) {
 		ui.current().batch(() => self.handle(k))
 	}
 
-	// press handles keys by name: press("tab", "enter").
+	// press handles keys by name, with modifiers: press("tab",
+	// "shift+tab", "cmd+a").
 	pub mut fn press(names ...string) {
 		for n in names {
-			self.key(Key(name: n, ch: switch { case n == "space": ' '; default: 0 }))
+			self.key(parseKey(n))
 		}
 	}
 
-	// typeText handles the keys of the characters of s.
+	// typeText types s into the focused input, as an input method does.
 	pub mut fn typeText(s string) {
-		for r in s {
-			self.key(Key(name: "", ch: r))
+		self.insertText(s)
+	}
+
+	// insertText inserts text where the caret is, replacing the selection
+	// and what an input method was composing; elsewhere, its characters
+	// are keys.
+	pub mut fn insertText(s string) {
+		ui.current().batch(() => {
+			if val Some(f) = self.screen.focus {
+				if f.role == Role.Input {
+					f.marked = ""
+					edit(f, singleLine(s))
+					return
+				}
+			}
+			for r in s {
+				self.handle(Key(name: switch { case r == ' ': "space"; default: "" }, ch: r))
+			}
+		})
+	}
+
+	// setMarked sets the text an input method is composing at the caret
+	// of the focused input ("" when it is done or canceled).
+	pub mut fn setMarked(s string) {
+		if val Some(f) = self.screen.focus {
+			if f.role == Role.Input {
+				if f.marked == "" && f.caret != f.anchor {
+					edit(f, "")
+				}
+				f.marked = s
+				f.blinkT0 = self.screen.now
+				self.screen.dirty = true
+			}
 		}
 	}
 
-	// click handles a click at (x, y), in points from the top left.
-	pub mut fn click(x, y int) {
-		layout(self.root, 0, 0, self.w, self.h)
+	// focusedInput returns the focused element if it is a text field.
+	pub fn focusedInput() bool {
+		if val Some(f) = self.screen.focus {
+			return f.role == Role.Input
+		}
+		return false
+	}
+
+	// caretRect returns where the focused input's caret is, in points on
+	// the screen, for an input method's candidate window.
+	pub fn caretRect() (f64, f64, f64, f64) {
+		if val Some(f) = self.screen.focus {
+			val offs = self.screen.text.offsets(shownText(f), f.font())
+			val x = f.vx + (fieldPadX - f.scrollX + offs[min(f.caret + caretShift(f), len(offs) - 1)]) * f.vw / math.max(1, f.w)
+			return x, f.vy, 1, f.vh
+		}
+		return 0, 0, 0, 0
+	}
+
+	// pointerMove handles the pointer moving to (x, y), in points from
+	// the top left.
+	pub mut fn pointerMove(x, y f64) {
 		ui.current().batch(() => {
-			if val Some(e) = hit(self.root, x, y) {
-				self.root.screen.focus = Some(e)
-				self.root.screen.dirty = true
-				activate(e)
+			val s = self.screen
+			if val Some(m) = s.open {
+				val mx, my, mw, mh = menuRect(m)
+				if x >= mx && x < mx + mw && y >= my + 4 && y < my + mh - 4 {
+					val i = int((y - my - 4) / menuRow(m))
+					if i != s.menuHover && i >= 0 && i < len(m.options) {
+						s.menuHover = i
+						s.dirty = true
+					}
+				}
+			}
+			if val Some(d) = s.drag {
+				self.dragTo(d, x)
+				return
+			}
+			val h = hit(self.root, x, y)
+			if h != s.hover {
+				if val Some(old) = s.hover {
+					if val Some(f) = old.onHover {
+						f(false)
+					}
+				}
+				s.hover = h
+				if val Some(n) = h {
+					if val Some(f) = n.onHover {
+						f(true)
+					}
+				}
+				s.dirty = true
+			}
+		})
+	}
+
+	mut fn dragTo(d *Elem, x f64) {
+		match d.role {
+			Slider => {
+				val f = clamp01((x - d.vx - 9 * d.vw / d.w) / math.max(1, d.vw - 18 * d.vw / d.w))
+				changeNumber(d, d.min + f * (d.max - d.min))
+			},
+			Input => moveCaret(d, caretAt(d, x), true),
+			_ => {},
+		}
+	}
+
+	// pointerDown handles a press of the pointer's button at (x, y).
+	pub mut fn pointerDown(x, y f64, shift bool = false) {
+		ui.current().batch(() => {
+			val s = self.screen
+			if s.now - self.lastClick < 0.4 && math.abs(x - self.lastX) < 4 && math.abs(y - self.lastY) < 4 {
+				self.clicks++
+			} else {
+				self.clicks = 1
+			}
+			self.lastClick = s.now
+			self.lastX = x
+			self.lastY = y
+			if val Some(m) = s.open {
+				val mx, my, mw, mh = menuRect(m)
+				closeMenu(s)
+				if x >= mx && x < mx + mw && y >= my && y < my + mh {
+					val i = int((y - my - 4) / menuRow(m))
+					choose(m, i)
+				}
+				return
+			}
+			val target = hit(self.root, x, y)
+			if val Some(e) = target {
+				if e.disabled {
+					return
+				}
+				if e.focusable() {
+					setFocus(s, Some(e), false)
+				}
+				match e.role {
+					Button | Box => if e.onPress.isSome() {
+						s.pressed = Some(e)
+						knobChanged(e)
+						rippleAt(e, x, y)
+					},
+					Checkbox | Switch | Radio => {
+						s.pressed = Some(e)
+					},
+					Slider => {
+						s.drag = Some(e)
+						self.dragTo(e, x)
+					},
+					Input => {
+						val at = caretAt(e, x)
+						match self.clicks {
+							1 => {
+								moveCaret(e, at, shift)
+								s.drag = Some(e)
+							},
+							2 => {
+								val rs = runesOf(e)
+								e.anchor = wordLeft(rs, at)
+								moveCaret(e, wordRight(rs, at), true)
+							},
+							_ => {
+								e.anchor = 0
+								moveCaret(e, runeLen(e.text), true)
+							},
+						}
+					},
+					Select => openMenu(e),
+					Segmented => {
+						val xs = segmentEdges(e)
+						val lx = e.x + (x - e.vx) * e.w / math.max(1, e.vw)
+						for i in len(e.options) {
+							if lx >= xs[i] && lx < xs[i + 1] {
+								choose(e, i)
+							}
+						}
+					},
+					_ => {},
+				}
+			} else {
+				setFocus(s, None, false)
+			}
+		})
+	}
+
+	// pointerUp handles the release of the pointer's button at (x, y).
+	pub mut fn pointerUp(x, y f64) {
+		ui.current().batch(() => {
+			val s = self.screen
+			s.drag = None
+			if val Some(p) = s.pressed {
+				s.pressed = None
+				knobChanged(p)
+				if hit(self.root, x, y) == Some(p) {
+					activate(p)
+				}
+				s.dirty = true
+			}
+		})
+	}
+
+	// click presses and releases the pointer at (x, y).
+	pub mut fn click(x, y f64) {
+		self.layoutNow()
+		self.pointerMove(x, y)
+		self.pointerDown(x, y)
+		self.pointerUp(x, y)
+	}
+
+	// wheel scrolls what is under (x, y) by (dx, dy) points.
+	pub mut fn wheel(x, y, dx, dy f64) {
+		ui.current().batch(() => {
+			if val Some(sc) = scrollAt(self.root, x, y) {
+				val max_ = math.max(0, sc.contentH - sc.h)
+				val next = clamp(sc.scrollY + dy, 0, max_)
+				if next != sc.scrollY {
+					sc.scrollY = next
+					sc.scrollT = self.screen.now
+					self.screen.relayout()
+					self.screen.wakeAt(self.screen.now + 0.8)
+				}
 			}
 		})
 	}
 
 	// clickText clicks the middle of the first element whose text is s.
 	pub mut fn clickText(s string) bool {
-		if val Some(r) = self.find(s) {
-			self.click(r.x + r.w / 2, r.y + r.h / 2)
+		if val Some((x, y, w, h)) = self.find(s) {
+			self.click(x + w / 2, y + h / 2)
 			return true
 		}
 		return false
 	}
 
-	// find returns where the first element whose text is s is.
-	pub mut fn find(s string) Option<Rect> {
-		layout(self.root, 0, 0, self.w, self.h)
-		return findText(self.root, s)
+	// find returns where the first element whose text (or accessible
+	// name) is s is drawn.
+	pub mut fn find(s string) Option<(f64, f64, f64, f64)> {
+		self.layoutNow()
+		if val Some(e) = findText(self.root, s) {
+			if e.role == Role.Segmented {
+				for i, o in e.options {
+					if o == s {
+						val x, y, w, h = AXNode(elem: e, part: i).frame()
+						return Some((x, y, w, h))
+					}
+				}
+			}
+			return Some((e.vx, e.vy, e.vw, e.vh))
+		}
+		return None
 	}
 
 	// resize changes the screen's size, in points, and scale.
-	pub mut fn resize(w, h, scale int) {
+	pub mut fn resize(w, h, scale f64) {
 		self.w = w
 		self.h = h
 		self.scale = scale
-		self.root.screen.dirty = true
+		self.screen.relayout()
 	}
 
-	// frame lays out and draws the screen.
-	pub mut fn frame() *Canvas {
-		var c = newCanvas(self.w, self.h, self.scale)
-		if val Some(old) = self.canvas {
-			if old.w == self.w && old.h == self.h && old.scale == self.scale {
-				c.free()
-				c = old
-			} else {
-				old.free()
+	// tick advances the animations to time now, in seconds; it reports
+	// whether another frame is wanted soon.
+	pub mut fn tick(now f64) bool {
+		var running = false
+		ui.current().batch(() => {
+			running = self.screen.tick(now)
+		})
+		return running || self.screen.dirty
+	}
+
+	// advance moves the clock on by dt seconds.
+	pub mut fn advance(dt f64) {
+		self.tick(self.screen.now + dt)
+	}
+
+	// settle advances the clock until the animations are done.
+	pub mut fn settle() {
+		for _ in 600 {
+			self.layoutNow()
+			if !self.screen.tick(self.screen.now + 1.0 / 60) {
+				return
 			}
 		}
-		self.canvas = Some(c)
-		c.clear(white)
+	}
+
+	// dirty reports whether the screen needs drawing.
+	pub fn dirty() bool {
+		return self.screen.dirty
+	}
+
+	// wake returns when the screen next wants drawing without input (a
+	// caret blinking), or 0.
+	pub fn wake() f64 {
+		return self.screen.wake
+	}
+
+	// background returns the window's color.
+	pub fn background() Color {
+		return self.screen.theme.bg
+	}
+
+	mut fn layoutNow() {
 		layout(self.root, 0, 0, self.w, self.h)
-		paint(self.root, c, Rect(x: 0, y: 0, w: self.w, h: self.h))
-		self.root.screen.dirty = false
+		self.screen.needLayout = false
+		// Positions on the screen come from drawing: build the scene.
+		val b = &Builder(screen: self.screen, scale: self.scale, prims: [])
+		b.element(self.root, Ctx(s: 1, tx: 0, ty: 0, opacity: 1, clip: None))
+	}
+
+	// scene lays out the screen and returns what to draw.
+	pub mut fn scene() List<Prim> {
+		val s = self.screen
+		layout(self.root, 0, 0, self.w, self.h)
+		s.needLayout = false
+		s.wake = 0
+		val b = &Builder(screen: s, scale: self.scale, prims: [])
+		b.element(self.root, Ctx(s: 1, tx: 0, ty: 0, opacity: 1, clip: None))
+		if val Some(m) = s.open {
+			b.menu(m, s.theme)
+		}
+		s.dirty = false
+		s.text.sweep()
+		return b.prims
+	}
+
+	// frame draws the screen with the software renderer.
+	pub mut fn frame() *Canvas {
+		val c = newCanvas(int(math.ceil(self.w)), int(math.ceil(self.h)), self.scale)
+		c.clear(self.screen.theme.bg)
+		c.draw(self.scene(), self.screen.now)
 		return c
 	}
 
 	// close disposes of the interface.
 	pub mut fn close() {
 		self.dispose()
-		if val Some(c) = self.canvas {
-			c.free()
+	}
+
+	// takeEvents returns what changed for screen readers since the last
+	// call.
+	pub mut fn takeEvents() List<(*Elem, AXEvent)> {
+		val out = self.screen.axEvents
+		self.screen.axEvents = []
+		return out
+	}
+
+	// accessibility returns a snapshot of the screen's accessibility
+	// tree.
+	pub mut fn accessibility() AXTree {
+		self.layoutNow()
+		var kids List<AXTree>
+		for n in axRoots(self.root) {
+			kids.push(snapshot(n))
 		}
-		self.canvas = None
+		return AXTree(role: AXRole.Group, name: "window", value: "", children: kids)
+	}
+
+	// axRoots returns the nodes at the top of the accessibility tree.
+	pub fn axRoots() List<AXNode> {
+		return axRoots(self.root)
 	}
 
 	mut fn handle(k Key) {
-		val s = self.root.screen
+		val s = self.screen
 		if val Some(f) = s.focus {
-			if !f.attachedTo(self.root) {
+			if !s.attached(f) {
 				s.focus = None
 			}
 		}
-		if s.focus == None && (k.name == "tab" || k.name == "backtab") {
-			self.moveFocus(switch { case k.name == "tab": 1; default: -1 })
+		if val Some(m) = s.open {
+			menuKey(s, m, k)
 			return
 		}
 		if val Some(f) = s.focus {
-			if widgetKey(f, k) {
+			if f.role == Role.Input {
+				if val Some(h) = f.onKey {
+					if h(k) {
+						return
+					}
+				}
+				if editKey(f, k) {
+					return
+				}
+			} else if controlKey(f, k) {
 				return
 			}
 		}
 		var e = s.focus ?? self.root
 		for {
 			if val Some(h) = e.onKey {
-				if h(k) {
+				if e.role != Role.Input && h(k) {
 					return
 				}
 			}
@@ -146,23 +447,24 @@ pub struct App {
 				break
 			}
 		}
-		switch k.name {
-		case "tab":
+		switch {
+		case k.name == "tab" && !k.shift:
 			self.moveFocus(1)
-		case "backtab":
+		case k.name == "backtab" || (k.name == "tab" && k.shift):
 			self.moveFocus(-1)
-		case "cmd+q", "cmd+w":
+		case k.cmd && (k.ch == 'q' || k.ch == 'w' || k.name == "q" || k.name == "w"):
 			self.done = true
+		case k.name == "esc":
+			setFocus(s, None, true)
 		}
 	}
 
 	mut fn moveFocus(step int) {
 		var all List<*Elem>
 		collectFocusable(self.root, &all)
-		val s = self.root.screen
-		s.dirty = true
+		val s = self.screen
 		if len(all) == 0 {
-			s.focus = None
+			setFocus(s, None, true)
 			return
 		}
 		var at = -1
@@ -180,98 +482,64 @@ pub struct App {
 		} else if step < 0 {
 			next = len(all) - 1
 		}
-		s.focus = Some(all[next])
+		setFocus(s, Some(all[next]), true)
 	}
 }
 
-// activate does what a click on a widget does.
-fn activate(e *Elem) {
-	match e.role {
-		Button => if val Some(p) = e.onPress {
-			p()
-		},
-		Checkbox => toggle(e),
-		_ => {},
-	}
-}
-
-fn toggle(e *Elem) {
-	val next = !e.checked
-	e.changed(e => { e.checked = next })
-	if val Some(t) = e.onToggle {
-		t(next)
-	}
-}
-
-// widgetKey lets the focused widget handle the key.
-fn widgetKey(f *Elem, k Key) bool {
-	match f.role {
-		Button => if k.name == "enter" || k.name == "space" {
-			activate(f)
-			return true
-		},
-		Checkbox => if k.name == "enter" || k.name == "space" {
-			toggle(f)
-			return true
-		},
-		Input => {
-			var text = f.text
-			switch {
-			case k.name == "enter":
-				if val Some(s) = f.onSubmit {
-					s(text)
+// parseKey parses a key's name with its modifiers: "shift+tab", "cmd+a",
+// "x".
+pub fn parseKey(n string) Key {
+	var k = Key()
+	var rest = n
+	for {
+		var found = false
+		for m in ["shift+", "alt+", "cmd+", "ctrl+"] {
+			if len(rest) > len(m) && rest[:len(m)] == m {
+				match m {
+					"shift+" => {
+						k.shift = true
+					},
+					"alt+" => {
+						k.alt = true
+					},
+					"cmd+" => {
+						k.cmd = true
+					},
+					_ => {
+						k.ctrl = true
+					},
 				}
-				return true
-			case k.name == "backspace":
-				val rs = []rune(text)
-				if len(rs) == 0 {
-					return true
-				}
-				text = string(rs[:len(rs) - 1])
-			case k.name == "" || k.name == "space":
-				text += string(k.ch)
-			default:
-				return false
+				rest = rest[len(m):]
+				found = true
 			}
-			f.changed(e => { e.text = text })
-			if val Some(i) = f.onInput {
-				i(text)
-			}
-			return true
-		},
-		_ => {},
-	}
-	return false
-}
-
-fn collectFocusable(e *Elem, out *List<*Elem>) {
-	if e.focusable() {
-		out.push(e)
-	}
-	for c in e.children {
-		collectFocusable(c, out)
-	}
-}
-
-// hit returns the innermost focusable element at (x, y), if any.
-fn hit(e *Elem, x, y int) Option<*Elem> {
-	if !rectOf(e).contains(x, y) || !visible(e) {
-		return None
-	}
-	for var i = len(e.children) - 1; i >= 0; i-- {
-		if val Some(h) = hit(e.children[i], x, y) {
-			return Some(h)
+		}
+		if !found {
+			break
 		}
 	}
-	if e.focusable() {
-		return Some(e)
+	if runeLen(rest) == 1 {
+		k.ch = []rune(rest)[0]
+	} else {
+		k.name = rest
+		if rest == "space" {
+			k.ch = ' '
+		}
 	}
-	return None
+	return k
 }
 
-fn findText(e *Elem, s string) Option<Rect> {
-	if e.role != Role.Text && e.role != Role.Marker && e.role != Role.Box && e.inlineText() == s {
-		return Some(rectOf(e))
+fn findText(e *Elem, s string) ?*Elem {
+	if e.leaving {
+		return None
+	}
+	if e.role != Role.Text && e.role != Role.Marker && (e.inlineText() == s || e.label == s) && (e.role != Role.Box || e.label == s) {
+		return Some(e)
+	}
+	if e.role == Role.Input && e.placeholder == s {
+		return Some(e)
+	}
+	if e.role == Role.Segmented && e.options.any(o => o == s) {
+		return Some(e)
 	}
 	for c in e.children {
 		if val Some(r) = findText(c, s) {
@@ -281,11 +549,43 @@ fn findText(e *Elem, s string) Option<Rect> {
 	return None
 }
 
+// An Options is how mount sets up a screen.
+pub struct Options {
+	pub theme     Theme
+	pub fonts     ?Fonts
+	pub clipboard ?Clipboard
+}
+
 // mount mounts app in a new screen of w×h points at the scale, in the
-// current runtime, providing quit to it. It opens no window.
-pub fn mount(app fn() Node, w, h int, scale int = 1) *App {
-	val root = newRoot()
-	val a = &App(root: root, w: w, h: h, scale: scale, dispose: () => {}, canvas: None)
-	a.dispose = ui.render(provide(quit, () => { a.done = true }, component(app)), root)
+// current runtime, providing quit and the theme to it. It opens no
+// window.
+pub fn mount(app fn() Node, w, h f64, scale f64 = 1) *App {
+	return mountWith(app, w, h, scale, Options(theme: light, fonts: None, clipboard: None))
+}
+
+// mountWith is mount with options.
+pub fn mountWith(app fn() Node, w, h, scale f64, o Options) *App {
+	val fonts = o.fonts ?? platformFonts()
+	val clip = o.clipboard ?? Clipboard(&MemoryClipboard(text: ""))
+	val s = &Screen(text: newTextCache(fonts), clipboard: clip, theme: o.theme, themeFrom: o.theme, themeTo: o.theme, animating: [], axEvents: [])
+	val root = &Elem(id: 0, role: Role.Box, screen: s, style: newStyle(), options: [], children: [], ripples: [])
+	root.vis = visualOf(root.style)
+	root.to = root.vis
+	s.root = Some(root)
+	val theme = ui.signalWith<Theme>(o.theme, (a, b) => false)
+	val a = &App(root: root, screen: s, w: w, h: h, scale: scale, dispose: () => {}, theme: theme)
+	ui.effect(() => {
+		val t = theme.get()
+		ui.untrack(() => {
+			if s.shownOnce() {
+				s.setTheme(t)
+			} else {
+				s.theme = t
+				s.themeTo = t
+			}
+			return 0
+		})
+	})
+	a.dispose = ui.render(provide(quit, () => { a.done = true }, provide(themeKey, Some(theme), component(app))), root)
 	return a
 }

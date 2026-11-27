@@ -1,0 +1,304 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package gui
+
+import "math"
+
+// A Key is a key pressed: a named key ("enter", "tab", "backtab",
+// "backspace", "delete", "esc", "up", "down", "left", "right", "home",
+// "end", "space", "pageup", "pagedown") or a character, with name "", and
+// the modifiers held. Shortcuts are named with their modifiers:
+// "cmd+q", "shift+left", "alt+backspace".
+pub struct Key {
+	pub name  string
+	pub ch    rune
+	pub shift bool
+	pub alt   bool
+	pub cmd   bool
+	pub ctrl  bool
+
+	pub fn string() string {
+		var s = ""
+		if self.ctrl {
+			s += "ctrl+"
+		}
+		if self.alt {
+			s += "alt+"
+		}
+		if self.shift && self.name != "" {
+			s += "shift+"
+		}
+		if self.cmd {
+			s += "cmd+"
+		}
+		if self.name != "" {
+			return s + self.name
+		}
+		return s + string(self.ch)
+	}
+}
+
+// Clipboard is the platform's pasteboard.
+pub interface Clipboard {
+	read() string
+	write(s string)
+}
+
+struct MemoryClipboard {
+	text string
+
+	pub fn read() string {
+		return self.text
+	}
+
+	pub mut fn write(s string) {
+		self.text = s
+	}
+}
+
+// What changed, for screen readers.
+pub enum AXEvent {
+	Focus
+	Value
+	Children
+	Selection
+}
+
+// A Screen is shared by the elements of a window's tree.
+struct Screen {
+	ids        int
+	dirty      bool // needs drawing
+	needLayout bool
+	root       ?*Elem
+	focus      ?*Elem
+	focusT0    f64
+	hover      ?*Elem
+	pressed    ?*Elem
+	drag       ?*Elem
+	open       ?*Elem // a select whose menu is open
+	openT0     f64
+	menuHover  int
+	now        f64
+	theme      Theme // as shown
+	themeFrom  Theme
+	themeTo    Theme
+	themeT0    f64
+	themeAnim  bool
+	text       *TextCache
+	animating  List<*Elem>
+	clipboard  Clipboard
+	axEvents   List<(*Elem, AXEvent)>
+	wake       f64 // when a frame is next wanted, without input; 0: never
+
+	// wakeAt asks for a frame at time t, in seconds.
+	mut fn wakeAt(t f64) {
+		if self.wake == 0 || t < self.wake {
+			self.wake = t
+		}
+	}
+
+	fn shownOnce() bool {
+		if val Some(r) = self.root {
+			return r.shown
+		}
+		return false
+	}
+
+	mut fn relayout() {
+		self.dirty = true
+		self.needLayout = true
+	}
+
+	// animate adds e to the elements animating.
+	mut fn animate(e *Elem) {
+		for a in self.animating {
+			if a == e {
+				return
+			}
+		}
+		self.animating.push(e)
+		self.dirty = true
+	}
+
+	// attached reports whether e is in the tree.
+	fn attached(e *Elem) bool {
+		val root = self.root ?? e
+		var x = e
+		for {
+			if x == root {
+				return true
+			}
+			if x.leaving {
+				return false
+			}
+			if val Some(p) = x.parent {
+				x = p
+			} else {
+				return false
+			}
+		}
+	}
+
+	// forget drops the screen's references into e's subtree.
+	mut fn forget(e *Elem) {
+		val inside = (o ?*Elem) => {
+			if val Some(x) = o {
+				return within(x, e)
+			}
+			return false
+		}
+		if inside(self.focus) {
+			self.focus = None
+			self.axChanged(e, AXEvent.Focus)
+		}
+		if inside(self.hover) {
+			self.hover = None
+		}
+		if inside(self.pressed) {
+			self.pressed = None
+		}
+		if inside(self.drag) {
+			self.drag = None
+		}
+		if inside(self.open) {
+			self.open = None
+		}
+	}
+
+	mut fn axChanged(e *Elem, ev AXEvent) {
+		if len(self.axEvents) < 256 {
+			self.axEvents.push((e, ev))
+		}
+	}
+
+	mut fn setTheme(t Theme) {
+		self.themeFrom = self.theme
+		self.themeTo = t
+		self.themeT0 = self.now
+		self.themeAnim = true
+		self.relayout()
+	}
+
+	// tick advances the animations to time now, in seconds; it reports
+	// whether any is still running.
+	mut fn tick(now f64) bool {
+		self.now = now
+		var running = false
+		if self.themeAnim {
+			val k = ease(Easing.EaseInOut, (now - self.themeT0) / 0.35)
+			self.theme = self.themeFrom.mix(self.themeTo, k)
+			if k >= 1 {
+				self.themeAnim = false
+			}
+			running = true
+			self.relayout()
+		}
+		if now - self.focusT0 < 0.25 || now - self.openT0 < 0.2 {
+			running = true
+			self.dirty = true
+		}
+		var keep List<*Elem>
+		for e in self.animating {
+			if self.step(e, now) {
+				keep.push(e)
+				running = true
+			}
+		}
+		self.animating = keep
+		if running {
+			self.dirty = true
+		}
+		return running
+	}
+
+	// step advances e's animations; it reports whether any is running.
+	mut fn step(e *Elem, now f64) bool {
+		var more = false
+		if e.animating {
+			val tr = e.style.transition ?? transition(0.25)
+			val k = switch {
+			case tr.duration <= 0: 1.0
+			default: (now - e.t0 - tr.delay) / tr.duration
+			}
+			e.vis = mixVisual(e.from, e.to, ease(tr.easing, clamp01(k)))
+			self.needLayout = self.needLayout || e.from.size != e.to.size
+			if k >= 1 {
+				e.vis = e.to
+				e.animating = false
+				if e.leaving {
+					e.leaving = false
+					if val Some(p) = e.parent {
+						p.detach(e)
+						e.parent = None
+						self.relayout()
+					}
+				}
+			} else {
+				more = true
+			}
+		}
+		val target = e.knobTarget()
+		if e.knob != target {
+			val k = clamp01((now - e.knobT0) / 0.2)
+			e.knob = lerp(e.knobFrom, target, ease(Easing.EaseOut, k))
+			if k >= 1 {
+				e.knob = target
+			} else {
+				more = true
+			}
+		}
+		if len(e.ripples) > 0 {
+			var live List<Ripple>
+			for r in e.ripples {
+				if now - r.t0 < 0.6 {
+					live.push(r)
+				}
+			}
+			e.ripples = live
+			more = more || len(live) > 0
+		}
+		return more
+	}
+}
+
+// within reports whether x is e or under it.
+fn within(x, e *Elem) bool {
+	var y = x
+	for {
+		if y == e {
+			return true
+		}
+		if val Some(p) = y.parent {
+			y = p
+		} else {
+			return false
+		}
+	}
+}
+
+// knobChanged starts animating the control's state to its new target.
+fn knobChanged(e *Elem) {
+	e.knobFrom = e.knob
+	e.knobT0 = e.screen.now
+	if !e.shown {
+		e.knob = e.knobTarget()
+		return
+	}
+	e.screen.animate(e)
+}
+
+fn rippleAt(e *Elem, x, y f64) {
+	e.ripples.push(Ripple(x: x - e.vx, y: y - e.vy, t0: e.screen.now))
+	e.screen.animate(e)
+}
+
+fn sq(x f64) f64 {
+	return x * x
+}
+
+// rippleRadius returns the radius a ripple reaches in a w×h element.
+fn rippleRadius(r Ripple, w, h f64) f64 {
+	return math.sqrt(math.max(sq(r.x), sq(w - r.x)) + math.max(sq(r.y), sq(h - r.y)))
+}

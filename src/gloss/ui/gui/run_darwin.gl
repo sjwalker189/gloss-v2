@@ -1,0 +1,520 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build darwin && arm64
+
+package gui
+
+import (
+	"fmt"
+	"gloss/sys/objc"
+	"gloss/ui"
+	"math"
+	"os"
+	"sync"
+	"time"
+)
+
+// macOS's windows. The content view is a GlossView, an NSView subclass
+// whose methods are Gloss functions (gloss/sys/objc's defineClass): it
+// renders while the window is resized live, takes text from the input
+// methods (NSTextInputClient) and answers screen readers (ax_darwin.gl).
+// The event loop polls AppKit for events and draws a frame when the
+// screen changed, an animation runs or the caret blinks: with Metal, or
+// the software renderer if there is no GPU (or GLOSS_GUI_SOFT is set).
+
+const (
+	evLeftDown    = 1
+	evLeftUp      = 2
+	evRightDown   = 3
+	evMouseMoved  = 5
+	evLeftDragged = 6
+	evKeyDown     = 10
+	evScroll      = 22
+	modShift      = 1 << 17
+	modCtrl       = 1 << 18
+	modAlt        = 1 << 19
+	modCommand    = 1 << 20
+)
+
+// A Window is a window running an interface.
+struct Window {
+	app      *App
+	win      objc.Id
+	view     objc.Id
+	metal    ?*MetalRenderer
+	layer    objc.Id // the software renderer's
+	start    time.Time
+	debug    bool
+	cursor   string
+	ax       *AXBridge
+	keyEvent objc.Id // the key event being interpreted, for doCommandBySelector:
+
+	fn now() f64 {
+		return time.since(self.start).seconds()
+	}
+
+	// size returns the view's size in points and the screen's scale.
+	fn size() (f64, f64, f64) {
+		val b = objc.send(self.view, "bounds").rect()
+		val s = objc.send(self.win, "backingScaleFactor").float()
+		return b.w, b.h, math.max(1, s)
+	}
+
+	// draw draws a frame of the interface.
+	mut fn draw() {
+		val a = self.app
+		a.tick(self.now())
+		val prims = a.scene()
+		val w, h, scale = a.size()
+		if val Some(m) = self.metal {
+			m.render(prims, w, h, scale, a.background(), a.now())
+		} else {
+			val c = newCanvas(int(math.ceil(w)), int(math.ceil(h)), scale)
+			c.clear(a.background())
+			c.draw(prims, a.now())
+			val pool = objc.poolPush()
+			val ctx = objc.bitmapContext(c.pix, c.pw, c.ph)
+			val img = objc.contextImage(ctx)
+			objc.send(self.layer, "setContents:", objc.obj(img))
+			objc.imageRelease(img)
+			objc.contextRelease(ctx)
+			objc.poolPop(pool)
+		}
+		self.ax.update()
+	}
+
+	// resized brings the interface's size up to date with the view's.
+	mut fn resized() {
+		val w, h, s = self.size()
+		val aw, ah, as_ = self.app.size()
+		if w != aw || h != ah || s != as_ {
+			self.app.resize(w, h, s)
+			if self.debug {
+				fmt.fprintf(os.stderr, "gui: %v×%v points, scale %v\n", w, h, s)
+			}
+		}
+	}
+
+	// event handles an event from AppKit.
+	mut fn event(nsApp objc.Id, ev objc.Id) {
+		val a = self.app
+		val t = objc.send(ev, "type").int()
+		val flags = objc.send(ev, "modifierFlags").int()
+		val point = () => {
+			val wx, wy = objc.send(ev, "locationInWindow").size()
+			return objc.send(self.view, "convertPoint:fromView:", objc.double(wx), objc.double(wy), objc.obj(objc.Nil)).size()
+		}
+		switch t {
+		case evKeyDown:
+			if flags & (modCommand | modCtrl) != 0 || !a.focusedInput() {
+				for k in keysOf(ev) {
+					a.key(k)
+				}
+			} else {
+				// Text goes through the input methods: insertText:,
+				// setMarkedText: and doCommandBySelector: (GlossView).
+				val arr = objc.sendClass("NSArray", "arrayWithObject:", objc.obj(ev)).id()
+				objc.send(self.view, "interpretKeyEvents:", objc.obj(arr))
+			}
+		case evLeftDown:
+			val x, y = point()
+			a.pointerDown(x, y, flags & modShift != 0)
+			objc.send(nsApp, "sendEvent:", objc.obj(ev))
+		case evLeftUp:
+			val x, y = point()
+			a.pointerUp(x, y)
+			objc.send(nsApp, "sendEvent:", objc.obj(ev))
+		case evMouseMoved, evLeftDragged:
+			val x, y = point()
+			a.pointerMove(x, y)
+			self.setCursor(cursorFor(a.screen.hover))
+			objc.send(nsApp, "sendEvent:", objc.obj(ev))
+		case evScroll:
+			val x, y = point()
+			var dx = objc.send(ev, "scrollingDeltaX").float()
+			var dy = objc.send(ev, "scrollingDeltaY").float()
+			if !objc.send(ev, "hasPreciseScrollingDeltas").bool() {
+				dx *= 12
+				dy *= 12
+			}
+			a.wheel(x, y, -dx, -dy)
+			objc.send(nsApp, "sendEvent:", objc.obj(ev))
+		default:
+			objc.send(nsApp, "sendEvent:", objc.obj(ev))
+		}
+	}
+
+	mut fn setCursor(name string) {
+		if name == self.cursor {
+			return
+		}
+		self.cursor = name
+		objc.send(objc.sendClass("NSCursor", name).id(), "set")
+	}
+}
+
+var window = Option<*Window>.None
+
+fn cursorFor(e ?*Elem) string {
+	if val Some(x) = e {
+		if x.disabled {
+			return "arrowCursor"
+		}
+		return match x.role {
+			Input => "IBeamCursor",
+			Scroll => "arrowCursor",
+			_ => switch { case x.focusable(): "pointingHandCursor"; default: "arrowCursor" },
+		}
+	}
+	return "arrowCursor"
+}
+
+var viewClass = objc.Nil
+
+// MacClipboard is the general pasteboard.
+struct MacClipboard {
+	pub fn read() string {
+		val pool = objc.poolPush()
+		defer objc.poolPop(pool)
+		val pb = objc.sendClass("NSPasteboard", "generalPasteboard").id()
+		return objc.goString(objc.send(pb, "stringForType:", objc.obj(objc.str("public.utf8-plain-text"))).id())
+	}
+
+	pub fn write(s string) {
+		val pool = objc.poolPush()
+		defer objc.poolPop(pool)
+		val pb = objc.sendClass("NSPasteboard", "generalPasteboard").id()
+		objc.send(pb, "clearContents")
+		objc.send(pb, "setString:forType:", objc.obj(objc.str(s)), objc.obj(objc.str("public.utf8-plain-text")))
+	}
+}
+
+// withWindow runs f with the running window, if there is one.
+fn withWindow(f fn(w *Window)) {
+	if val Some(w) = window {
+		f(w)
+	}
+}
+
+// stringOf returns the text of an NSString or NSAttributedString.
+fn stringOf(o objc.Id) string {
+	if objc.send(o, "isKindOfClass:", objc.obj(objc.class("NSAttributedString"))).bool() {
+		return objc.goString(objc.send(o, "string").id())
+	}
+	return objc.goString(o)
+}
+
+// commandKeys are the keys of the commands the input methods send
+// (doCommandBySelector:).
+var commandKeys = Map<string, string>({
+	"moveLeft:": "left", "moveRight:": "right", "moveUp:": "up", "moveDown:": "down",
+	"moveLeftAndModifySelection:": "shift+left", "moveRightAndModifySelection:": "shift+right",
+	"moveUpAndModifySelection:": "shift+up", "moveDownAndModifySelection:": "shift+down",
+	"moveWordLeft:": "alt+left", "moveWordRight:": "alt+right",
+	"moveWordLeftAndModifySelection:": "shift+alt+left", "moveWordRightAndModifySelection:": "shift+alt+right",
+	"moveToBeginningOfLine:": "home", "moveToEndOfLine:": "end",
+	"moveToLeftEndOfLine:": "home", "moveToRightEndOfLine:": "end",
+	"moveToLeftEndOfLineAndModifySelection:": "shift+home", "moveToRightEndOfLineAndModifySelection:": "shift+end",
+	"moveToBeginningOfDocument:": "home", "moveToEndOfDocument:": "end",
+	"moveToBeginningOfDocumentAndModifySelection:": "shift+home", "moveToEndOfDocumentAndModifySelection:": "shift+end",
+	"deleteBackward:": "backspace", "deleteForward:": "delete",
+	"deleteWordBackward:": "alt+backspace", "deleteWordForward:": "alt+delete",
+	"deleteToBeginningOfLine:": "cmd+backspace", "deleteBackwardByDecomposingPreviousCharacter:": "backspace",
+	"insertNewline:": "enter", "insertTab:": "tab", "insertBacktab:": "backtab",
+	"cancelOperation:": "esc", "selectAll:": "cmd+a",
+	"scrollPageUp:": "pageup", "scrollPageDown:": "pagedown",
+})
+
+// defineView makes the GlossView class.
+fn defineView() {
+	if viewClass != objc.Nil {
+		return
+	}
+	val yes = (f *objc.Frame) => f.retBool(true)
+	viewClass = objc.defineClass("GlossView", "NSView", ["NSTextInputClient"], traced([
+		objc.Method(sel: "isFlipped", types: "B@:", imp: yes),
+		objc.Method(sel: "acceptsFirstResponder", types: "B@:", imp: yes),
+		objc.Method(sel: "acceptsFirstMouse:", types: "B@:@", imp: yes),
+		// Live resizing runs AppKit's own event loop: draw from here.
+		objc.Method(sel: "setFrameSize:", types: "v@:{CGSize=dd}", imp: f => {
+			objc.sendSuper(viewClass, f.receiver(), "setFrameSize:", objc.double(f.float(0)), objc.double(f.float(1)))
+			withWindow(w => {
+				w.resized()
+				if objc.send(f.receiver(), "inLiveResize").bool() {
+					ui.current().batch(() => w.draw())
+				}
+			})
+		}),
+		objc.Method(sel: "viewDidChangeBackingProperties", types: "v@:", imp: f => {
+			// NSView's sets up the layer's scale: call it first.
+			objc.sendSuper(viewClass, f.receiver(), "viewDidChangeBackingProperties")
+			withWindow(w => w.resized())
+		}),
+		// Keys reach the loop first; these keep AppKit from beeping.
+		objc.Method(sel: "keyDown:", types: "v@:@", imp: _ => {}),
+		// NSTextInputClient.
+		objc.Method(sel: "insertText:replacementRange:", types: "v@:@{_NSRange=QQ}", imp: f => {
+			val s = stringOf(f.id(2))
+			withWindow(w => w.app.insertText(s))
+		}),
+		objc.Method(sel: "setMarkedText:selectedRange:replacementRange:", types: "v@:@{_NSRange=QQ}{_NSRange=QQ}", imp: f => {
+			val s = stringOf(f.id(2))
+			withWindow(w => w.app.setMarked(s))
+		}),
+		objc.Method(sel: "unmarkText", types: "v@:", imp: _ => withWindow(w => w.app.setMarked(""))),
+		objc.Method(sel: "hasMarkedText", types: "B@:", imp: f => {
+			var has = false
+			withWindow(w => {
+				if val Some(e) = w.app.screen.focus {
+					has = e.marked != ""
+				}
+			})
+			f.retBool(has)
+		}),
+		objc.Method(sel: "markedRange", types: "{_NSRange=QQ}@:", imp: f => {
+			// NSNotFound when there is none.
+			f.retRange(0x7fffffffffffffff, 0)
+			withWindow(w => {
+				if val Some(e) = w.app.screen.focus {
+					if e.marked != "" {
+						f.retRange(e.caret, runeLen(e.marked))
+					}
+				}
+			})
+		}),
+		objc.Method(sel: "selectedRange", types: "{_NSRange=QQ}@:", imp: f => {
+			f.retRange(0, 0)
+			withWindow(w => {
+				if val Some(e) = w.app.screen.focus {
+					val a, b = selection(e)
+					f.retRange(a, b - a)
+				}
+			})
+		}),
+		objc.Method(sel: "validAttributesForMarkedText", types: "@@:", imp: f => f.retId(objc.sendClass("NSArray", "array").id())),
+		objc.Method(sel: "attributedSubstringForProposedRange:actualRange:", types: "@@:{_NSRange=QQ}^{_NSRange=QQ}", imp: f => f.retId(objc.Nil)),
+		objc.Method(sel: "characterIndexForPoint:", types: "Q@:{CGPoint=dd}", imp: f => f.retInt(0)),
+		objc.Method(sel: "firstRectForCharacterRange:actualRange:", types: "{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}", imp: f => {
+			withWindow(w => {
+				val x, y, cw, ch = w.app.caretRect()
+				f.retRect(screenRect(w, x, y, cw, ch))
+			})
+		}),
+		objc.Method(sel: "doCommandBySelector:", types: "v@::", imp: f => {
+			val name = objc.selName(f.arg(2))
+			if val Some(k) = commandKeys.get(name) {
+				withWindow(w => w.app.key(parseKey(k)))
+			}
+		}),
+		// Accessibility: the view is a group of the interface's nodes.
+		objc.Method(sel: "isAccessibilityElement", types: "B@:", imp: f => f.retBool(false)),
+		objc.Method(sel: "accessibilityChildren", types: "@@:", imp: f => {
+			f.retId(objc.Nil)
+			withWindow(w => f.retId(w.ax.array(w.app.axRoots())))
+		}),
+		objc.Method(sel: "accessibilityFocusedUIElement", types: "@@:", imp: f => {
+			f.retId(f.receiver())
+			withWindow(w => {
+				if val Some(e) = w.app.screen.focus {
+					f.retId(w.ax.object(AXNode(elem: e, part: -1)))
+				}
+			})
+		}),
+		objc.Method(sel: "accessibilityHitTest:", types: "@@:{CGPoint=dd}", imp: f => {
+			f.retId(f.receiver())
+			val sx = f.float(0)
+			val sy = f.float(1)
+			withWindow(w => {
+				if val Some(n) = w.ax.hitTest(sx, sy) {
+					f.retId(w.ax.object(n))
+				}
+			})
+		}),
+	]))
+}
+
+// traced makes the methods print their selectors as they are called,
+// when GLOSS_GUI_TRACE is set.
+fn traced(ms []objc.Method) []objc.Method {
+	if os.getenv("GLOSS_GUI_TRACE") == "" {
+		return ms
+	}
+	var out []objc.Method
+	for m in ms {
+		val imp = m.imp
+		val name = m.sel
+		out = append(out, objc.Method(sel: name, types: m.types, imp: f => {
+			fmt.fprintln(os.stderr, "gui: ->", name)
+			imp(f)
+			fmt.fprintln(os.stderr, "gui: <-", name)
+		}))
+	}
+	return out
+}
+
+// screenRect converts a rectangle in points from the view's top left to
+// the screen's coordinates (from its bottom left).
+fn screenRect(w *Window, x, y, rw, rh f64) objc.Rect {
+	val inWin = objc.send(w.view, "convertRect:toView:", objc.double(x), objc.double(y), objc.double(rw), objc.double(rh), objc.obj(objc.Nil)).rect()
+	return objc.send(w.win, "convertRectToScreen:", objc.double(inWin.x), objc.double(inWin.y), objc.double(inWin.w), objc.double(inWin.h)).rect()
+}
+
+// run opens a window of width×height points showing app, in a runtime of
+// its own, and runs until the window is closed, the interface calls quit,
+// or Cmd-Q or Cmd-W is pressed. It must be called from the main
+// goroutine.
+pub fn run(app fn() Node, title string = "", width int = 640, height int = 480) error {
+	return ui.withRuntime(ui.newRuntime(), () => runWindow(app, title, width, height))
+}
+
+fn runWindow(app fn() Node, title string, width, height int) error {
+	objc.loadAppKit()
+	defineView()
+	var pool = objc.poolPush()
+	val nsApp = objc.sendClass("NSApplication", "sharedApplication").id()
+	objc.send(nsApp, "setActivationPolicy:", objc.num(0)) // regular: a Dock icon, focusable
+	// Titled, closable, miniaturizable, resizable; buffered.
+	val win = objc.send(objc.sendClass("NSWindow", "alloc").id(), "initWithContentRect:styleMask:backing:defer:",
+		objc.double(0), objc.double(0), objc.double(f64(width)), objc.double(f64(height)),
+		objc.num(15), objc.num(2), objc.flag(false),
+	).id()
+	objc.send(win, "setReleasedWhenClosed:", objc.flag(false))
+	objc.send(win, "setTitle:", objc.obj(objc.str(title)))
+	objc.send(win, "setAcceptsMouseMovedEvents:", objc.flag(true))
+	val view = objc.send(objc.send(viewClass, "alloc").id(), "initWithFrame:", objc.double(0), objc.double(0), objc.double(f64(width)), objc.double(f64(height))).id()
+	objc.send(win, "setContentView:", objc.obj(view))
+	val debug = os.getenv("GLOSS_GUI_DEBUG") != ""
+	var metal = Option<*MetalRenderer>.None
+	var layer = objc.Nil
+	if os.getenv("GLOSS_GUI_SOFT") == "" {
+		match newMetalRenderer() {
+			Ok(m) => {
+				metal = Some(m)
+			},
+			Err(err) => fmt.fprintln(os.stderr, err),
+		}
+	}
+	if val Some(m) = metal {
+		// A layer-hosting view: the Metal layer is the view's.
+		objc.send(view, "setLayer:", objc.obj(m.layer))
+		objc.send(view, "setWantsLayer:", objc.flag(true))
+	} else {
+		objc.send(view, "setWantsLayer:", objc.flag(true))
+		layer = objc.send(view, "layer").id()
+	}
+	objc.send(win, "center")
+	objc.send(win, "makeKeyAndOrderFront:", objc.obj(objc.Nil))
+	objc.send(win, "makeFirstResponder:", objc.obj(view))
+	objc.send(nsApp, "activateIgnoringOtherApps:", objc.flag(true))
+	objc.send(nsApp, "finishLaunching")
+	val mode = objc.retain(objc.str("kCFRunLoopDefaultMode"))
+	if debug {
+		fmt.fprintf(os.stderr, "gui: window %d, %s\n", objc.send(win, "windowNumber").int(), switch { case metal.isSome(): "Metal"; default: "software" })
+	}
+	objc.poolPop(pool)
+
+	val b = objc.send(view, "bounds").rect()
+	val a = mountWith(app, b.w, b.h, math.max(1, objc.send(win, "backingScaleFactor").float()), Options(theme: light, fonts: None, clipboard: Some(Clipboard(&MacClipboard()))))
+	val w = &Window(app: a, win: win, view: view, metal: metal, layer: layer, start: time.now(), debug: debug, cursor: "", ax: newAXBridge(view), keyEvent: objc.Nil)
+	w.ax.window = Some(w)
+	window = Some(w)
+	val rt = ui.current()
+	var frames = 0
+	var since = time.now()
+
+	for !a.done {
+		pool = objc.poolPush()
+		// Wait for an event: briefly while something animates, until the
+		// next caret blink otherwise (or a while: other goroutines may post).
+		val busy = a.dirty() || a.tick(w.now())
+		var wait = 0.25
+		if busy {
+			wait = 0
+		} else if a.wake() > 0 {
+			wait = math.max(0, math.min(wait, a.wake() - w.now()))
+		}
+		val until = objc.sendClass("NSDate", "dateWithTimeIntervalSinceNow:", objc.double(wait)).id()
+		var ev = objc.send(nsApp, "nextEventMatchingMask:untilDate:inMode:dequeue:", objc.num(-1), objc.obj(until), objc.obj(mode), objc.flag(true)).id()
+		for ev != objc.Nil {
+			w.event(nsApp, ev)
+			ev = objc.send(nsApp, "nextEventMatchingMask:untilDate:inMode:dequeue:", objc.num(-1), objc.obj(objc.Nil), objc.obj(mode), objc.flag(true)).id()
+		}
+		// Functions posted by other goroutines.
+		for sync.select(
+			rt.posted().onReceive(f => {
+				if val Some(f) = f {
+					rt.batch(f)
+				}
+				return true
+			}),
+			sync.otherwise(() => false),
+		) {}
+		if !objc.send(win, "isVisible").bool() {
+			a.done = true
+		}
+		w.resized()
+		if a.wake() > 0 && w.now() >= a.wake() {
+			a.screen.dirty = true
+		}
+		if a.dirty() && !a.done {
+			rt.batch(() => w.draw())
+			frames++
+			if debug && time.since(since).seconds() >= 2 {
+				fmt.fprintf(os.stderr, "gui: %.1f frames a second\n", f64(frames) / time.since(since).seconds())
+				frames = 0
+				since = time.now()
+			}
+		}
+		objc.poolPop(pool)
+	}
+	window = None
+	pool = objc.poolPush()
+	w.ax.close()
+	objc.send(win, "close")
+	objc.release(win)
+	objc.release(mode)
+	objc.poolPop(pool)
+	a.close()
+	return nil
+}
+
+// keysOf returns the keys of a key-down event.
+fn keysOf(ev objc.Id) List<Key> {
+	val code = objc.send(ev, "keyCode").int() & 0xffff
+	val flags = objc.send(ev, "modifierFlags").int()
+	val mods = Key(shift: flags & modShift != 0, alt: flags & modAlt != 0, cmd: flags & modCommand != 0, ctrl: flags & modCtrl != 0)
+	val named = switch code {
+	case 36, 76: "enter"
+	case 48: switch { case flags & modShift != 0: "backtab"; default: "tab" }
+	case 51: "backspace"
+	case 117: "delete"
+	case 53: "esc"
+	case 49: "space"
+	case 123: "left"
+	case 124: "right"
+	case 125: "down"
+	case 126: "up"
+	case 115: "home"
+	case 119: "end"
+	case 116: "pageup"
+	case 121: "pagedown"
+	default: ""
+	}
+	if named != "" {
+		return [Key(...mods, name: named, ch: switch { case named == "space": ' '; default: 0 })]
+	}
+	var out List<Key>
+	val chars = switch {
+	case mods.cmd || mods.ctrl: objc.goString(objc.send(ev, "charactersIgnoringModifiers").id())
+	default: objc.goString(objc.send(ev, "characters").id())
+	}
+	for r in chars {
+		// Function keys are in the private use area.
+		if r >= 0x20 && r != 0x7f && !(r >= 0xf700 && r <= 0xf8ff) {
+			out.push(Key(...mods, name: "", ch: r))
+		}
+	}
+	return out
+}

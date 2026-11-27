@@ -1,0 +1,344 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build darwin && arm64
+
+package gui
+
+import (
+	"gloss/sys/objc"
+	"gloss/ui"
+)
+
+// The bridge from the accessibility tree (access.gl) to macOS's screen
+// readers (NSAccessibility). Each node gets a GlossAXElement, an
+// NSAccessibilityElement subclass whose getters and actions are Gloss
+// functions asking the node; the content view lists the top nodes. Its
+// methods run when VoiceOver asks, from inside the event loop's calls
+// into AppKit. Changes (focus, values, children) are posted as
+// notifications after each frame.
+
+var axClass = objc.Nil
+
+// The bridge of the running window, for the class's methods.
+var bridge = Option<*AXBridge>.None
+
+// An AXBridge holds a window's accessibility elements.
+struct AXBridge {
+	view    objc.Id
+	window  ?*Window
+	objects Map<int, objc.Id> // by node id
+	nodes   Map<objc.Id, AXNode>
+
+	// object returns the node's element, making it if need be.
+	mut fn object(n AXNode) objc.Id {
+		val id = n.id()
+		if val Some(o) = self.objects.get(id) {
+			self.nodes[o] = n
+			return o
+		}
+		val o = objc.send(objc.send(axClass, "alloc").id(), "init").id()
+		self.objects[id] = o
+		self.nodes[o] = n
+		return o
+	}
+
+	// array returns an NSArray of the nodes' elements.
+	mut fn array(ns List<AXNode>) objc.Id {
+		val arr = objc.sendClass("NSMutableArray", "array").id()
+		for n in ns {
+			objc.send(arr, "addObject:", objc.obj(self.object(n)))
+		}
+		return arr
+	}
+
+	fn node(o objc.Id) ?AXNode {
+		return self.nodes.get(o)
+	}
+
+	// hitTest returns the deepest node at the point, in the screen's
+	// coordinates.
+	mut fn hitTest(sx, sy f64) ?AXNode {
+		var best = Option<AXNode>.None
+		if val Some(w) = self.window {
+			var level = w.app.axRoots()
+			for {
+				var next = Option<AXNode>.None
+				for n in level {
+					val x, y, rw, rh = n.frame()
+					val r = screenRect(w, x, y, rw, rh)
+					if sx >= r.x && sx < r.x + r.w && sy >= r.y && sy < r.y + r.h {
+						next = Some(n)
+					}
+				}
+				if val Some(n) = next {
+					best = Some(n)
+					level = n.children()
+				} else {
+					break
+				}
+			}
+		}
+		return best
+	}
+
+	// update posts the notifications of what changed, and drops the
+	// elements of nodes that are gone.
+	mut fn update() {
+		if val Some(w) = self.window {
+			self.post(w)
+		}
+	}
+
+	mut fn post(w *Window) {
+		var layout = false
+		for ev in w.app.takeEvents() {
+			val e, what = ev
+			match what {
+				AXEvent.Focus => {
+					if val Some(f) = w.app.screen.focus {
+						objc.axPost(self.object(AXNode(elem: f, part: -1)), "AXFocusedUIElementChanged")
+					}
+				},
+				AXEvent.Value => if val Some(o) = self.objects.get(AXNode(elem: e, part: -1).id()) {
+					objc.axPost(o, "AXValueChanged")
+				},
+				AXEvent.Selection => if val Some(o) = self.objects.get(AXNode(elem: e, part: -1).id()) {
+					objc.axPost(o, "AXSelectedTextChanged")
+				},
+				AXEvent.Children => {
+					layout = true
+				},
+			}
+		}
+		if layout {
+			var gone List<objc.Id>
+			for o, n in self.nodes {
+				if !n.elem.screen.attached(n.elem) || (n.part == -2 && !n.expanded()) {
+					gone.push(o)
+				}
+			}
+			for o in gone {
+				val n = self.nodes[o]
+				objc.axPost(o, "AXUIElementDestroyed")
+				delete(self.nodes, o)
+				delete(self.objects, n.id())
+				objc.release(o)
+			}
+			objc.axPost(self.view, "AXLayoutChanged")
+		}
+	}
+
+	mut fn close() {
+		for o, _ in self.nodes {
+			objc.release(o)
+		}
+		self.nodes = {}
+		self.objects = {}
+		bridge = None
+	}
+}
+
+fn newAXBridge(view objc.Id) *AXBridge {
+	defineAXClass()
+	val b = &AXBridge(view: view, window: None, objects: {}, nodes: {})
+	bridge = Some(b)
+	return b
+}
+
+// axRole returns NSAccessibility's role (and subrole) of a node.
+fn axRole(r AXRole) (string, string) {
+	return match r {
+		Group => ("AXGroup", ""),
+		Button => ("AXButton", ""),
+		CheckBox => ("AXCheckBox", ""),
+		Switch => ("AXCheckBox", "AXSwitch"),
+		RadioGroup => ("AXRadioGroup", ""),
+		RadioButton => ("AXRadioButton", ""),
+		TextField => ("AXTextField", ""),
+		StaticText => ("AXStaticText", ""),
+		Heading => ("AXHeading", ""),
+		Slider => ("AXSlider", ""),
+		PopUpButton => ("AXPopUpButton", ""),
+		Menu => ("AXMenu", ""),
+		MenuItem => ("AXMenuItem", ""),
+		ScrollArea => ("AXScrollArea", ""),
+		ProgressIndicator => ("AXProgressIndicator", ""),
+		SegmentedControl => ("AXRadioGroup", "AXSegmentedControl"),
+		Segment => ("AXRadioButton", ""),
+	}
+}
+
+// withNode runs f with the node of a callback's receiver.
+fn withNode(f *objc.Frame, g fn(b *AXBridge, n AXNode)) {
+	if val Some(b) = bridge {
+		if val Some(n) = b.node(f.receiver()) {
+			if n.elem.screen.attached(n.elem) {
+				ui.current().batch(() => g(b, n))
+			}
+		}
+	}
+}
+
+fn number(v f64) objc.Id {
+	return objc.sendClass("NSNumber", "numberWithDouble:", objc.double(v)).id()
+}
+
+fn defineAXClass() {
+	if axClass != objc.Nil {
+		return
+	}
+	val str = (f *objc.Frame, g fn(n AXNode) string) => {
+		f.retId(objc.Nil)
+		withNode(f, (_, n) => {
+			val s = g(n)
+			if s != "" {
+				f.retId(objc.str(s))
+			}
+		})
+	}
+	val action = (f *objc.Frame, g fn(n AXNode)) => {
+		f.retBool(false)
+		withNode(f, (b, n) => {
+			g(n)
+			f.retBool(true)
+			if val Some(w) = b.window {
+				w.app.screen.dirty = true
+			}
+		})
+	}
+	axClass = objc.defineClass("GlossAXElement", "NSAccessibilityElement", [], [
+		objc.Method(sel: "isAccessibilityElement", types: "B@:", imp: f => f.retBool(true)),
+		objc.Method(sel: "accessibilityRole", types: "@@:", imp: f => str(f, n => axRole(n.role()).0)),
+		objc.Method(sel: "accessibilitySubrole", types: "@@:", imp: f => str(f, n => axRole(n.role()).1)),
+		objc.Method(sel: "accessibilityLabel", types: "@@:", imp: f => str(f, n => n.name())),
+		objc.Method(sel: "accessibilityTitle", types: "@@:", imp: f => str(f, n => switch {
+			case n.role() == AXRole.Button || n.role() == AXRole.MenuItem || n.role() == AXRole.Segment: n.name()
+			default: ""
+		})),
+		objc.Method(sel: "accessibilityPlaceholderValue", types: "@@:", imp: f => str(f, n => switch {
+			case n.role() == AXRole.TextField: n.elem.placeholder
+			default: ""
+		})),
+		objc.Method(sel: "accessibilityIdentifier", types: "@@:", imp: f => str(f, n => `gloss-${n.id()}`)),
+		objc.Method(sel: "accessibilityValue", types: "@@:", imp: f => {
+			f.retId(objc.Nil)
+			withNode(f, (_, n) => {
+				match n.role() {
+					CheckBox | Switch | RadioButton | Segment => if val Some(c) = n.checked() {
+						f.retId(number(switch { case c: 1.0; default: 0.0 }))
+					},
+					Slider | ProgressIndicator => {
+						val v, _, _ = n.number()
+						f.retId(number(v))
+					},
+					Heading => f.retId(number(f64(n.heading()))),
+					_ => {
+						val v = n.value()
+						if v != "" || n.role() == AXRole.TextField {
+							f.retId(objc.str(v))
+						}
+					},
+				}
+			})
+		}),
+		objc.Method(sel: "accessibilityMinValue", types: "@@:", imp: f => {
+			f.retId(objc.Nil)
+			withNode(f, (_, n) => {
+				val _, lo, _ = n.number()
+				f.retId(number(lo))
+			})
+		}),
+		objc.Method(sel: "accessibilityMaxValue", types: "@@:", imp: f => {
+			f.retId(objc.Nil)
+			withNode(f, (_, n) => {
+				val _, _, hi = n.number()
+				f.retId(number(hi))
+			})
+		}),
+		objc.Method(sel: "accessibilityFrame", types: "{CGRect={CGPoint=dd}{CGSize=dd}}@:", imp: f => withNode(f, (b, n) => {
+			if val Some(w) = b.window {
+				val x, y, rw, rh = n.frame()
+				f.retRect(screenRect(w, x, y, rw, rh))
+			}
+		})),
+		objc.Method(sel: "accessibilityParent", types: "@@:", imp: f => {
+			f.retId(objc.Nil)
+			withNode(f, (b, n) => {
+				if val Some(p) = n.parent() {
+					f.retId(b.object(p))
+				} else {
+					f.retId(b.view)
+				}
+			})
+		}),
+		objc.Method(sel: "accessibilityChildren", types: "@@:", imp: f => {
+			f.retId(objc.Nil)
+			withNode(f, (b, n) => f.retId(b.array(n.children())))
+		}),
+		objc.Method(sel: "accessibilityWindow", types: "@@:", imp: f => {
+			f.retId(objc.Nil)
+			withNode(f, (b, _) => {
+				if val Some(w) = b.window {
+					f.retId(w.win)
+				}
+			})
+		}),
+		objc.Method(sel: "accessibilityTopLevelUIElement", types: "@@:", imp: f => {
+			f.retId(objc.Nil)
+			withNode(f, (b, _) => {
+				if val Some(w) = b.window {
+					f.retId(w.win)
+				}
+			})
+		}),
+		objc.Method(sel: "isAccessibilityEnabled", types: "B@:", imp: f => {
+			f.retBool(true)
+			withNode(f, (_, n) => f.retBool(n.enabled()))
+		}),
+		objc.Method(sel: "isAccessibilityFocused", types: "B@:", imp: f => {
+			f.retBool(false)
+			withNode(f, (_, n) => f.retBool(n.focused()))
+		}),
+		objc.Method(sel: "setAccessibilityFocused:", types: "v@:B", imp: f => {
+			if f.bool(2) {
+				withNode(f, (_, n) => n.focus())
+			}
+		}),
+		objc.Method(sel: "isAccessibilitySelected", types: "B@:", imp: f => {
+			f.retBool(false)
+			withNode(f, (_, n) => f.retBool(n.checked() == Some(true)))
+		}),
+		objc.Method(sel: "isAccessibilityExpanded", types: "B@:", imp: f => {
+			f.retBool(false)
+			withNode(f, (_, n) => f.retBool(n.expanded()))
+		}),
+		objc.Method(sel: "accessibilityNumberOfCharacters", types: "q@:", imp: f => {
+			f.retInt(0)
+			withNode(f, (_, n) => f.retInt(runeLen(n.value())))
+		}),
+		objc.Method(sel: "accessibilitySelectedTextRange", types: "{_NSRange=QQ}@:", imp: f => {
+			f.retRange(0, 0)
+			withNode(f, (_, n) => {
+				val a, b = n.selection()
+				f.retRange(a, b - a)
+			})
+		}),
+		objc.Method(sel: "accessibilityPerformPress", types: "B@:", imp: f => action(f, n => n.press())),
+		objc.Method(sel: "accessibilityPerformShowMenu", types: "B@:", imp: f => action(f, n => n.press())),
+		objc.Method(sel: "accessibilityPerformCancel", types: "B@:", imp: f => action(f, n => n.cancel())),
+		objc.Method(sel: "accessibilityPerformIncrement", types: "B@:", imp: f => action(f, n => n.increment())),
+		objc.Method(sel: "accessibilityPerformDecrement", types: "B@:", imp: f => action(f, n => n.decrement())),
+		objc.Method(sel: "setAccessibilityValue:", types: "v@:@", imp: f => {
+			val v = f.id(2)
+			withNode(f, (_, n) => {
+				if objc.send(v, "isKindOfClass:", objc.obj(objc.class("NSString"))).bool() {
+					n.setValue(objc.goString(v))
+				} else if objc.send(v, "isKindOfClass:", objc.obj(objc.class("NSNumber"))).bool() {
+					n.setValue(trimNumber(objc.send(v, "doubleValue").float()))
+				}
+			})
+		}),
+	])
+}

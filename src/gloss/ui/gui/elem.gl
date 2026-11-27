@@ -2,26 +2,26 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build darwin && arm64
-
-// Package gui renders gloss/ui nodes in a native macOS window.
+// Package gui renders gloss/ui nodes in native windows, drawing
+// everything itself: on the GPU (Metal on macOS) where there is one, and
+// with the software renderer of this package otherwise and in tests.
 //
 //	fn main() {
 //		gui.run(app: () => {
 //			val n = ui.signal(0)
-//			return gui.Box(padding: Static(16), gap: Static(8), children: [
-//				gui.Text(size: Static(24), children: [gui.textOf(() => `count: ${n.get()}`)]),
-//				gui.Button(onPress: Some(() => n.update(x => x + 1)), children: [gui.text("+1")]),
-//			])
+//			return <Box padding={16} gap={8}>
+//				<Text size={24}>count: {n.get()}</Text>
+//				<Button onPress={() => n.update(x => x + 1)}>+1</Button>
+//			</Box>
 //		}, title: "Counter")
 //	}
 //
-// Layout is in points, flexbox-like, as in gloss/ui/tui; drawing is done
-// by a rasteriser written in Gloss, with text from AppKit (CoreText),
-// into a pixel buffer shown as the window's layer contents. The event
-// loop polls AppKit for events, so no code runs as a callback from C.
-// Tab moves the focus; clicks press buttons, toggle checkboxes and focus
-// inputs.
+// The package is in two parts. The core (elements, layout, styles,
+// animation, input, accessibility, the scene and the software renderer)
+// is the same on every platform. A platform provides the window, its
+// events, fonts, a GPU renderer of scenes and the bridge from the
+// accessibility tree to its screen readers: macOS's are in the _darwin
+// files.
 package gui
 
 import "gloss/ui"
@@ -32,87 +32,237 @@ pub type Node = ui.Node<*Elem>
 enum Role {
 	Box
 	Text   // a text node
-	Inline // a Text element: its texts on one line
+	Label  // a Text element: its texts, on one line or wrapped
 	Marker
+	Spacer
 	Button
 	Input
 	Checkbox
+	Switch
+	Radio
+	Slider
+	Select
+	Scroll
+	Progress
+	Segmented
 }
 
-pub enum Direction {
-	Column
-	Row
+// Edges are sizes at a box's four sides, in points.
+pub struct Edges {
+	pub top    f64
+	pub right  f64
+	pub bottom f64
+	pub left   f64
 }
 
-// Align is how a box places its children across its direction.
-pub enum Align {
-	Stretch
-	Start
-	Center
-	End
+// edges returns edges of size v on every side.
+pub fn edges(v f64) Edges {
+	return Edges(top: v, right: v, bottom: v, left: v)
 }
 
-// A Color is a color in sRGB, not premultiplied. The zero Color is
-// transparent: no background, or the inherited text color.
-pub struct Color {
-	pub r u8
-	pub g u8
-	pub b u8
-	pub a u8
-}
-
-// rgb returns an opaque color.
-pub fn rgb(r, g, b int) Color {
-	return Color(r: u8(r), g: u8(g), b: u8(b), a: 255)
-}
-
-// hex returns the opaque color 0xRRGGBB.
-pub fn hex(c int) Color {
-	return rgb((c >> 16) & 0xff, (c >> 8) & 0xff, c & 0xff)
-}
-
-pub var black = rgb(0, 0, 0)
-pub var white = rgb(255, 255, 255)
-pub var gray = hex(0x6b7280)
-pub var lightGray = hex(0xe5e7eb)
-pub var blue = hex(0x2563eb)
-pub var red = hex(0xdc2626)
-pub var green = hex(0x16a34a)
-
-var accent = blue
-var fieldBorder = hex(0xc4c4c8)
-var buttonFill = hex(0xe8e8ec)
-
-// A Style is how an element looks and is laid out, in points.
+// A Style is how an element is laid out and looks, in points, as set.
 struct Style {
 	direction   Direction
 	align       Align
-	gap         int
-	padding     int
-	border      int
-	borderColor Color
-	radius      int
-	width       int // 0: as its content (or stretched)
-	height      int
-	grow        int
-	fg          Color
-	bg          Color
-	size        int // font size; 0: inherited
-	bold        bool
+	justify     Justify
+	gap         f64
+	pad         Edges
+	width       f64 // 0: as its content (or stretched)
+	height      f64
+	minWidth    f64
+	maxWidth    f64
+	grow        f64
+	fill        Fill
+	border      f64
+	borderStyle BorderStyle
+	borderFill  Fill
+	radii       Corners
+	corner      CornerShape
+	shadows     List<Shadow>
+	opacity     f64
+	dx          f64
+	dy          f64
+	scale       f64
+	rotate      f64 // degrees
+	clip        bool
+	// Text; unset (0, None) is inherited.
+	fg     Color
+	size   f64
+	weight ?Weight
+	italic ?bool
+	family ?Family
+	wrap   bool
+	center bool // text centered
+	// Animation.
+	transition ?Transition
+	enter      ?Look
+	exit       ?Look
 }
 
-// A Screen is shared by the elements of a tree.
-struct Screen {
-	dirty bool
-	focus ?*Elem
+fn newStyle() Style {
+	return Style(opacity: 1, scale: 1, shadows: [], fill: Fill.None, borderFill: Fill.None)
 }
 
-// An Elem is a node of a window's interface: a box, a text, a widget.
+// A Visual is what of an element's looks animates: its style's looks, as
+// shown at a moment.
+struct Visual {
+	fill       Fill
+	borderFill Fill
+	border     f64
+	radii      Corners
+	shadows    List<Shadow>
+	opacity    f64
+	dx         f64
+	dy         f64
+	scale      f64
+	rotate     f64
+	fg         Color
+	size       f64 // the fraction of its laid-out size it takes: 0 collapsed
+}
+
+fn visualOf(s Style) Visual {
+	return Visual(
+		fill: s.fill, borderFill: s.borderFill, border: s.border, radii: s.radii,
+		shadows: s.shadows, opacity: s.opacity, dx: s.dx, dy: s.dy, scale: s.scale,
+		rotate: s.rotate, fg: s.fg, size: 1,
+	)
+}
+
+// looked returns v changed by the look.
+fn looked(v Visual, l Look) Visual {
+	val size = switch { case l.collapse: 0.0; default: v.size }
+	return Visual(...v,
+		opacity: v.opacity * l.opacity, dx: v.dx + l.dx, dy: v.dy + l.dy,
+		scale: v.scale * l.scale, rotate: v.rotate + l.rotate,
+		size: size,
+	)
+}
+
+fn mixVisual(a, b Visual, t f64) Visual {
+	return Visual(
+		fill: mixFill(a.fill, b.fill, t),
+		borderFill: mixFill(a.borderFill, b.borderFill, t),
+		border: lerp(a.border, b.border, t),
+		radii: Corners(tl: lerp(a.radii.tl, b.radii.tl, t), tr: lerp(a.radii.tr, b.radii.tr, t), br: lerp(a.radii.br, b.radii.br, t), bl: lerp(a.radii.bl, b.radii.bl, t)),
+		shadows: mixShadows(a.shadows, b.shadows, t),
+		opacity: lerp(a.opacity, b.opacity, t),
+		dx: lerp(a.dx, b.dx, t),
+		dy: lerp(a.dy, b.dy, t),
+		scale: lerp(a.scale, b.scale, t),
+		rotate: lerp(a.rotate, b.rotate, t),
+		fg: mixColor(a.fg, b.fg, t),
+		size: lerp(a.size, b.size, t),
+	)
+}
+
+// mixColor mixes colors, a transparent one taking the other's hue.
+fn mixColor(a, b Color, t f64) Color {
+	if a.a == 0 && b.a == 0 {
+		return b
+	}
+	if a.a == 0 {
+		return b.alpha(0).mix(b, t)
+	}
+	if b.a == 0 {
+		return a.mix(a.alpha(0), t)
+	}
+	return a.mix(b, t)
+}
+
+fn mixStops(a, b List<Stop>, t f64) Option<List<Stop>> {
+	if len(a) != len(b) {
+		return None
+	}
+	var out List<Stop>
+	for i in len(a) {
+		out.push(Stop(at: lerp(a[i].at, b[i].at, t), color: mixColor(a[i].color, b[i].color, t)))
+	}
+	return Some(out)
+}
+
+// mixFill mixes fills of the same kind; others change halfway.
+fn mixFill(a, b Fill, t f64) Fill {
+	if t >= 1 {
+		return b
+	}
+	if t <= 0 {
+		return a
+	}
+	val half = switch { case t < 0.5: a; default: b }
+	return match (a, b) {
+		(None, None) => b,
+		(None, Solid(y)) => Fill.Solid(mixColor(transparent, y, t)),
+		(Solid(x), None) => Fill.Solid(mixColor(x, transparent, t)),
+		(Solid(x), Solid(y)) => Fill.Solid(mixColor(x, y, t)),
+		(Linear(a1, s1), Linear(a2, s2)) => match mixStops(s1, s2, t) {
+			Some(s) => Fill.Linear(lerp(a1, a2, t), s),
+			None => half,
+		},
+		(Radial(x1, y1, s1), Radial(x2, y2, s2)) => match mixStops(s1, s2, t) {
+			Some(s) => Fill.Radial(lerp(x1, x2, t), lerp(y1, y2, t), s),
+			None => half,
+		},
+		(Conic(x1, y1, a1, s1), Conic(x2, y2, a2, s2)) => match mixStops(s1, s2, t) {
+			Some(s) => Fill.Conic(lerp(x1, x2, t), lerp(y1, y2, t), lerp(a1, a2, t), s),
+			None => half,
+		},
+		_ => half,
+	}
+}
+
+fn mixShadows(a, b List<Shadow>, t f64) List<Shadow> {
+	if len(a) != len(b) {
+		// Missing shadows fade from (or to) their color made transparent.
+		var out List<Shadow>
+		for i in max(len(a), len(b)) {
+			val x = switch { case i < len(a): a[i]; default: Shadow(...b[i], color: b[i].color.alpha(0)) }
+			val y = switch { case i < len(b): b[i]; default: Shadow(...a[i], color: a[i].color.alpha(0)) }
+			out.push(mixShadow(x, y, t))
+		}
+		return out
+	}
+	var out List<Shadow>
+	for i in len(a) {
+		out.push(mixShadow(a[i], b[i], t))
+	}
+	return out
+}
+
+fn mixShadow(a, b Shadow, t f64) Shadow {
+	val inset = switch { case t < 0.5: a.inset; default: b.inset }
+	return Shadow(
+		x: lerp(a.x, b.x, t), y: lerp(a.y, b.y, t), blur: lerp(a.blur, b.blur, t),
+		spread: lerp(a.spread, b.spread, t), color: mixColor(a.color, b.color, t),
+		inset: inset,
+	)
+}
+
+// A Ripple is the ink of a press spreading from where it was.
+struct Ripple {
+	x  f64 // relative to the element
+	y  f64
+	t0 f64
+}
+
+// An Elem is a node of a window's interface: a box, a text, a control.
 pub struct Elem {
+	id          int
 	role        Role
 	text        string // a text's text, an input's value
 	placeholder string
+	label       string // the accessible name, if not its text
+	heading     int
+	disabled    bool
 	checked     bool
+	value       f64 // a slider's or progress bar's
+	min         f64
+	max         f64
+	step        f64
+	selected    int // a select's or segmented control's option
+	options     List<string>
+	key         string // a radio button's value
+	radioGroup  bool   // a box of radio buttons, whose text is the chosen value
+	onPick      ?fn(string)
 	style       Style
 	children    List<*Elem>
 	parent      ?*Elem
@@ -121,12 +271,44 @@ pub struct Elem {
 	onInput     ?fn(string)
 	onSubmit    ?fn(string)
 	onToggle    ?fn(bool)
+	onChange    ?fn(f64)
+	onSelect    ?fn(int)
 	onKey       ?fn(Key) bool
-	// Layout, in points.
-	x int
-	y int
-	w int
-	h int
+	onHover     ?fn(bool)
+	// Layout, in points, before transforms.
+	x f64
+	y f64
+	w f64
+	h f64
+	// Where the element was drawn, after transforms: for hit testing and
+	// screen readers.
+	vx f64
+	vy f64
+	vw f64
+	vh f64
+	// Animation.
+	vis       Visual
+	from      Visual
+	to        Visual
+	t0        f64
+	animating bool
+	shown     bool // drawn at least once
+	leaving   bool
+	knob      f64 // a control's animated state: 0 to 1
+	knobFrom  f64
+	knobT0    f64
+	ripples   List<Ripple>
+	// Text editing: rune indexes.
+	caret   int
+	anchor  int
+	scrollX f64
+	marked  string // text being composed by an input method
+	blinkT0 f64
+	// Scrolling.
+	scrollY  f64
+	laidY    f64 // scrollY at the last layout
+	contentH f64
+	scrollT  f64 // when it last scrolled, for the bar's fading
 
 	pub fn newText(s string) *Elem {
 		val t = self.make(Role.Text)
@@ -139,13 +321,20 @@ pub struct Elem {
 	}
 
 	fn make(role Role) *Elem {
-		return &Elem(role: role, screen: self.screen)
+		val s = self.screen
+		s.ids++
+		val e = &Elem(id: s.ids, role: role, screen: s, style: newStyle(), options: [], children: [], ripples: [])
+		e.vis = visualOf(e.style)
+		e.to = e.vis
+		e.from = e.vis
+		return e
 	}
 
 	pub mut fn setText(s string) {
 		if self.text != s {
 			self.text = s
-			self.screen.dirty = true
+			self.screen.relayout()
+			self.screen.axChanged(self, AXEvent.Value)
 		}
 	}
 
@@ -154,6 +343,7 @@ pub struct Elem {
 			p.detach(child)
 		}
 		child.parent = Some(self)
+		child.leaving = false
 		var at = len(self.children)
 		if val Some(b) = before {
 			for i, c in self.children {
@@ -164,13 +354,36 @@ pub struct Elem {
 			}
 		}
 		self.children.insert(at, child)
-		self.screen.dirty = true
+		if val Some(l) = child.style.enter {
+			if child.style.transition.isSome() && !child.shown {
+				child.vis = looked(child.to, l)
+				child.startAnim()
+			}
+		}
+		self.screen.relayout()
+		self.screen.axChanged(self, AXEvent.Children)
 	}
 
 	pub mut fn remove(child *Elem) {
+		if val Some(l) = child.style.exit {
+			if child.style.transition.isSome() && child.shown && self.screen.attached(self) {
+				// Animate to the exit look, then detach (Screen.tick).
+				child.leaving = true
+				child.from = child.vis
+				child.to = looked(visualOf(child.style), l)
+				child.t0 = self.screen.now
+				child.animating = true
+				self.screen.animate(child)
+				self.screen.forget(child)
+				self.screen.axChanged(self, AXEvent.Children)
+				return
+			}
+		}
 		self.detach(child)
 		child.parent = None
-		self.screen.dirty = true
+		self.screen.forget(child)
+		self.screen.relayout()
+		self.screen.axChanged(self, AXEvent.Children)
 	}
 
 	mut fn detach(child *Elem) {
@@ -182,14 +395,55 @@ pub struct Elem {
 		}
 	}
 
+	// restyle applies f to the element's style, animating what changed if
+	// it has a transition.
+	mut fn restyle(f fn(s *Style)) {
+		f(&self.style)
+		val to = visualOf(self.style)
+		if self.leaving {
+			return
+		}
+		self.to = to
+		if self.style.transition.isSome() && self.shown {
+			self.startAnim()
+		} else {
+			self.vis = to
+		}
+		self.screen.relayout()
+	}
+
+	mut fn startAnim() {
+		self.from = self.vis
+		self.t0 = self.screen.now
+		self.animating = true
+		self.screen.animate(self)
+	}
+
 	// changed applies f to the element and marks the screen for drawing.
 	mut fn changed(f fn(e *Elem)) {
 		f(self)
-		self.screen.dirty = true
+		self.screen.relayout()
 	}
 
-	fn focusable() bool {
-		return self.role == Role.Button || self.role == Role.Input || self.role == Role.Checkbox
+	mut fn knobTarget() f64 {
+		return match self.role {
+			Checkbox | Switch | Radio => switch { case self.checked: 1.0; default: 0.0 },
+			Button | Box => switch { case self.pressed(): 1.0; default: 0.0 },
+			Slider | Progress => self.value,
+			Segmented => f64(self.selected),
+			_ => self.knob,
+		}
+	}
+
+	mut fn focusable() bool {
+		if self.disabled || self.leaving {
+			return false
+		}
+		return match self.role {
+			Button | Input | Checkbox | Switch | Radio | Slider | Select | Segmented => true,
+			Box => self.onPress.isSome(),
+			_ => false,
+		}
 	}
 
 	mut fn focused() bool {
@@ -199,19 +453,18 @@ pub struct Elem {
 		return false
 	}
 
-	// attachedTo reports whether the element is in the tree under root.
-	mut fn attachedTo(root *Elem) bool {
-		var e = self
-		for {
-			if e == root {
-				return true
-			}
-			if val Some(p) = e.parent {
-				e = p
-			} else {
-				return false
-			}
+	mut fn hovered() bool {
+		if val Some(h) = self.screen.hover {
+			return h == self
 		}
+		return false
+	}
+
+	mut fn pressed() bool {
+		if val Some(p) = self.screen.pressed {
+			return p == self
+		}
+		return false
 	}
 
 	// inlineText returns the text of the element's text descendants.
@@ -221,25 +474,42 @@ pub struct Elem {
 		}
 		var s = ""
 		for c in self.children {
-			s += c.inlineText()
+			if !c.leaving {
+				s += c.inlineText()
+			}
 		}
 		return s
 	}
 
-	// font returns the font the element's text is drawn with: the
-	// nearest size and color set on it or its ancestors.
+	// font returns the font the element's text is drawn with: the nearest
+	// set on it or its ancestors, and the theme's.
 	mut fn font() Font {
-		var f = Font(size: 0, bold: false, color: Color())
+		var f = Font(size: 0, weight: Weight.Regular, italic: false, family: Family.System)
+		var gotW = false
+		var gotI = false
+		var gotF = false
 		var e = self
 		for {
 			if f.size == 0 && e.style.size > 0 {
 				f.size = e.style.size
 			}
-			if e.style.bold {
-				f.bold = true
+			if !gotW {
+				if val Some(w) = e.style.weight {
+					f.weight = w
+					gotW = true
+				}
 			}
-			if f.color.a == 0 && e.style.fg.a != 0 {
-				f.color = e.style.fg
+			if !gotI {
+				if val Some(i) = e.style.italic {
+					f.italic = i
+					gotI = true
+				}
+			}
+			if !gotF {
+				if val Some(fam) = e.style.family {
+					f.family = fam
+					gotF = true
+				}
 			}
 			if val Some(p) = e.parent {
 				e = p
@@ -248,20 +518,110 @@ pub struct Elem {
 			}
 		}
 		if f.size == 0 {
-			f.size = 14
-		}
-		if f.color.a == 0 {
-			f.color = hex(0x111827)
+			f.size = self.screen.theme.font
 		}
 		return f
+	}
+
+	// color returns the color the element's text is drawn in.
+	mut fn color() Color {
+		var e = self
+		for {
+			if e.vis.fg.a != 0 {
+				return e.vis.fg
+			}
+			if val Some(p) = e.parent {
+				e = p
+			} else {
+				break
+			}
+		}
+		return self.screen.theme.text
+	}
+
+	// name returns the element's accessible name: its label, or its text.
+	mut fn name() string {
+		if self.label != "" {
+			return self.label
+		}
+		return self.inlineText()
 	}
 }
 
 // bindStyle binds a property to the element's style.
 fn bindStyle<T any>(e *Elem, p ui.Prop<T>, set fn(s *Style, v T)) {
-	ui.bind(p, v => e.changed(e => set(&e.style, v)))
+	ui.bind(p, v => e.restyle(s => set(s, v)))
 }
 
-fn newRoot() *Elem {
-	return &Elem(role: Role.Box, screen: &Screen())
+// bindLooks binds the properties every element has: its looks, its
+// animations and its accessible name.
+fn bindLooks(e *Elem, l Looks) {
+	bindStyle(e, l.fill, (s, v) => { s.fill = v })
+	bindStyle(e, l.bg, (s, v) => { s.fill = Fill.Solid(v) })
+	bindStyle(e, l.border, (s, v) => { s.border = v })
+	bindStyle(e, l.borderColor, (s, v) => { s.borderFill = Fill.Solid(v) })
+	bindStyle(e, l.borderFill, (s, v) => { s.borderFill = v })
+	bindStyle(e, l.borderStyle, (s, v) => { s.borderStyle = v })
+	bindStyle(e, l.radius, (s, v) => { s.radii = corners(v) })
+	bindStyle(e, l.corners, (s, v) => { s.radii = v })
+	bindStyle(e, l.cornerShape, (s, v) => { s.corner = v })
+	bindStyle(e, l.shadow, (s, v) => { s.shadows = [v] })
+	bindStyle(e, l.shadows, (s, v) => { s.shadows = v })
+	bindStyle(e, l.opacity, (s, v) => { s.opacity = v })
+	bindStyle(e, l.dx, (s, v) => { s.dx = v })
+	bindStyle(e, l.dy, (s, v) => { s.dy = v })
+	bindStyle(e, l.scale, (s, v) => { s.scale = v })
+	bindStyle(e, l.rotate, (s, v) => { s.rotate = v })
+	bindStyle(e, l.transition, (s, v) => { s.transition = Some(v) })
+	bindStyle(e, l.enter, (s, v) => { s.enter = Some(v) })
+	bindStyle(e, l.exit, (s, v) => { s.exit = Some(v) })
+	bindStyle(e, l.width, (s, v) => { s.width = v })
+	bindStyle(e, l.height, (s, v) => { s.height = v })
+	bindStyle(e, l.minWidth, (s, v) => { s.minWidth = v })
+	bindStyle(e, l.maxWidth, (s, v) => { s.maxWidth = v })
+	bindStyle(e, l.grow, (s, v) => { s.grow = v })
+	ui.bind(l.label, v => e.changed(e => { e.label = v }))
+	ui.bind(l.disabled, v => e.changed(e => { e.disabled = v }))
+	if !isSet(l.transition) && (isSet(l.enter) || isSet(l.exit)) {
+		e.style.transition = Some(transition(0.25))
+	}
+}
+
+// Looks are the properties of looks, animation and accessibility that
+// every element takes (as fields of the same names).
+struct Looks {
+	pub fill        ui.Prop<Fill>
+	pub bg          ui.Prop<Color>
+	pub border      ui.Prop<f64>
+	pub borderColor ui.Prop<Color>
+	pub borderFill  ui.Prop<Fill>
+	pub borderStyle ui.Prop<BorderStyle>
+	pub radius      ui.Prop<f64>
+	pub corners     ui.Prop<Corners>
+	pub cornerShape ui.Prop<CornerShape>
+	pub shadow      ui.Prop<Shadow>
+	pub shadows     ui.Prop<List<Shadow>>
+	pub opacity     ui.Prop<f64>
+	pub dx          ui.Prop<f64>
+	pub dy          ui.Prop<f64>
+	pub scale       ui.Prop<f64>
+	pub rotate      ui.Prop<f64>
+	pub transition  ui.Prop<Transition>
+	pub enter       ui.Prop<Look>
+	pub exit        ui.Prop<Look>
+	pub width       ui.Prop<f64>
+	pub height      ui.Prop<f64>
+	pub minWidth    ui.Prop<f64>
+	pub maxWidth    ui.Prop<f64>
+	pub grow        ui.Prop<f64>
+	pub label       ui.Prop<string>
+	pub disabled    ui.Prop<bool>
+}
+
+// isSet reports whether a property is set.
+fn isSet<T any>(p ui.Prop<T>) bool {
+	return match p {
+		Unset => false,
+		_ => true,
+	}
 }
