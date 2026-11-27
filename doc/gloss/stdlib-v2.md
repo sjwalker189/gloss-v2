@@ -36,11 +36,11 @@ by types, and safe defaults.
 |---|---|
 | prelude: Option/Result helpers, Seq steps, Set, Stream, Bytes | done (test/gloss/prelude2.gl) |
 | text | done |
-| fs | |
-| os | |
-| io | |
-| time | |
-| sync | |
+| fs | done |
+| os | done (files in fs, commands in process) |
+| io | done (Reader returns Result<Option<int>, Error>; fromGoReader/toGoWriter bridge the base layer) |
+| time | done |
+| sync | done: Guarded, Atomic, AtomicInt, Lazy, Limit, scope, mapAll, race, withTimeout; Mutex and WaitGroup gone (golang/sync has them) |
 | math, random | |
 | process | |
 | log | |
