@@ -1,0 +1,759 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package toml reads and writes TOML, decoding into and encoding from
+// Gloss types as package codec describes.
+//
+//	struct Config {
+//		pub name string
+//		pub port int `default:"8080"`
+//		pub database Database
+//	}
+//	val cfg = toml.decode<Config>(fs.readText("app.toml")?)?
+//
+// Dates and times are read as text, which time's types decode.
+package toml
+
+import (
+	"codec"
+	"golang/math" as gomath
+	"golang/strconv"
+	"golang/unicode/utf8"
+	"text"
+)
+
+// A TOML value.
+pub type Value = codec.Value
+
+// Where TOML didn't fit, or wasn't TOML.
+pub type Error = codec.Error
+
+// decode reads s as TOML and decodes it into a T; with strict, a key T
+// doesn't have is an error.
+pub fn decode<T any>(s string, strict bool = false) Result<T, Error> {
+	val v = parse(s)?
+	var opts = codec.options("toml")
+	opts.strict = strict
+	return codec.decode<T>(v, opts)
+}
+
+// encode returns v, which must encode as an object, as TOML.
+pub fn encode<T any>(v T) string { return render(codec.encode(v, codec.options("toml"))) }
+
+// The tables a document is built into while it is parsed.
+struct Table {
+	keys List<string>
+	items Map<string, *Item>
+	defined bool // by a [header] or key/value, so a second header is an error
+	inline bool  // an inline table, closed to additions
+}
+
+struct Item {
+	value Option<Value>
+	table Option<*Table>
+	tables Option<List<*Table>> // an array of tables
+}
+
+fn newTable() *Table { return &Table(keys: [], items: make(Map<string, *Item>), defined: false, inline: false) }
+
+fn toValue(t *Table) Value {
+	var entries List<(string, Value)> = []
+	for k in t.keys {
+		val it = t.items[k]
+		if val Some(v) = it.value {
+			entries.push((k, v))
+		} else if val Some(sub) = it.table {
+			entries.push((k, toValue(sub)))
+		} else if val Some(ts) = it.tables {
+			var xs List<Value> = []
+			for x in ts {
+				xs.push(toValue(x))
+			}
+			entries.push((k, Value.Array(xs)))
+		}
+	}
+	return Value.Object(entries)
+}
+
+// parse reads s as a TOML document.
+pub fn parse(s string) Result<Value, Error> {
+	var p = Parser(s: s, i: 0, line: 1, lineStart: 0)
+	val root = newTable()
+	var cur = root
+	for {
+		p.skipBlank()
+		if p.i >= len(p.s) {
+			break
+		}
+		if p.peek() == '[' {
+			val array = p.i + 1 < len(p.s) && p.s[p.i+1] == '['
+			p.i += switch { case array: 2; default: 1 }
+			p.spaces()
+			val keys = p.key()?
+			p.spaces()
+			val close = switch { case array: "]]"; default: "]" }
+			if !text.startsWith(p.s[p.i:], close) {
+				return Err(p.fail("expected " + close + " after the table name"))
+			}
+			p.i += len(close)
+			cur = switch {
+			case array: p.arrayTable(root, keys)?
+			default: p.headerTable(root, keys)?
+			}
+			p.endOfLine()?
+			continue
+		}
+		val keys = p.key()?
+		p.spaces()
+		if p.peek() != '=' {
+			return Err(p.fail("expected = after the key"))
+		}
+		p.i++
+		p.spaces()
+		val v = p.value()?
+		p.assign(cur, keys, v)?
+		p.endOfLine()?
+	}
+	return Ok(toValue(root))
+}
+
+struct Parser {
+	s string
+	i int
+	line int
+	lineStart int
+
+	fn peek() u8 {
+		if self.i >= len(self.s) {
+			return 0
+		}
+		return self.s[self.i]
+	}
+
+	fn fail(message string) Error {
+		return Error.Syntax(self.line, self.i - self.lineStart + 1, message)
+	}
+
+	mut fn spaces() {
+		for self.i < len(self.s) && (self.s[self.i] == ' ' || self.s[self.i] == '\t') {
+			self.i++
+		}
+	}
+
+	mut fn newline() {
+		self.i++
+		self.line++
+		self.lineStart = self.i
+	}
+
+	// skipBlank skips white space, comments and line breaks.
+	mut fn skipBlank() {
+		for self.i < len(self.s) {
+			val c = self.s[self.i]
+			switch {
+			case c == ' ' || c == '\t' || c == '\r':
+				self.i++
+			case c == '\n':
+				self.newline()
+			case c == '#':
+				for self.i < len(self.s) && self.s[self.i] != '\n' {
+					self.i++
+				}
+			default:
+				return
+			}
+		}
+	}
+
+	mut fn endOfLine() Result<void, Error> {
+		self.spaces()
+		if self.peek() == '#' {
+			for self.i < len(self.s) && self.s[self.i] != '\n' {
+				self.i++
+			}
+		}
+		if self.peek() == '\r' {
+			self.i++
+		}
+		if self.i < len(self.s) && self.s[self.i] != '\n' {
+			return Err(self.fail("expected the end of the line"))
+		}
+		if self.i < len(self.s) {
+			self.newline()
+		}
+		return Ok()
+	}
+
+	// key reads a dotted key.
+	mut fn key() Result<List<string>, Error> {
+		var parts List<string> = []
+		for {
+			self.spaces()
+			val c = self.peek()
+			switch {
+			case c == '"':
+				parts.push(self.basicString()?)
+			case c == '\'':
+				parts.push(self.literalString()?)
+			case isBare(c):
+				val start = self.i
+				for self.i < len(self.s) && isBare(self.s[self.i]) {
+					self.i++
+				}
+				parts.push(self.s[start:self.i])
+			default:
+				return Err(self.fail("expected a key"))
+			}
+			self.spaces()
+			if self.peek() != '.' {
+				return Ok(parts)
+			}
+			self.i++
+		}
+	}
+
+	fn headerTable(root *Table, keys List<string>) Result<*Table, Error> {
+		var t = root
+		for i, k in keys {
+			var it = t.items.get(k).unwrap(nil)
+			if it == nil {
+				it = &Item(value: None, table: Some(newTable()), tables: None)
+				t.items[k] = it
+				t.keys.push(k)
+			}
+			if val Some(sub) = it.table {
+				if sub.inline {
+					return Err(self.fail("can't add to the inline table " + k))
+				}
+				if i == len(keys) - 1 {
+					if sub.defined {
+						return Err(self.fail("table " + text.join(keys.iter(), ".") + " defined twice"))
+					}
+					sub.defined = true
+				}
+				t = sub
+			} else if val Some(ts) = it.tables {
+				t = ts[len(ts) - 1]
+			} else {
+				return Err(self.fail("key " + k + " is already a value"))
+			}
+		}
+		return Ok(t)
+	}
+
+	fn arrayTable(root *Table, keys List<string>) Result<*Table, Error> {
+		val parent = self.headerTable(root, keys[:len(keys) - 1]).map(t => t)?
+		val k = keys[len(keys) - 1]
+		var it = parent.items.get(k).unwrap(nil)
+		if it == nil {
+			it = &Item(value: None, table: None, tables: Some(List<*Table>([])))
+			parent.items[k] = it
+			parent.keys.push(k)
+		}
+		if val Some(ts) = it.tables {
+			val t = newTable()
+			t.defined = true
+			var list = ts
+			list.push(t)
+			it.tables = Some(list)
+			return Ok(t)
+		}
+		return Err(self.fail("key " + k + " is already a table or value"))
+	}
+
+	// assign sets the dotted key keys to v in t.
+	fn assign(t *Table, keys List<string>, v Value) Result<void, Error> {
+		var cur = t
+		for i, k in keys {
+			val last = i == len(keys) - 1
+			var it = cur.items.get(k).unwrap(nil)
+			if last {
+				if it != nil {
+					return Err(self.fail("key " + text.join(keys.iter(), ".") + " defined twice"))
+				}
+				cur.items[k] = &Item(value: Some(v), table: None, tables: None)
+				cur.keys.push(k)
+				return Ok()
+			}
+			if it == nil {
+				val sub = newTable()
+				sub.defined = true
+				it = &Item(value: None, table: Some(sub), tables: None)
+				cur.items[k] = it
+				cur.keys.push(k)
+			}
+			if val Some(sub) = it.table {
+				if sub.inline {
+					return Err(self.fail("can't add to the inline table " + k))
+				}
+				cur = sub
+			} else {
+				return Err(self.fail("key " + k + " is already a value"))
+			}
+		}
+		return Ok()
+	}
+
+	mut fn value() Result<Value, Error> {
+		val c = self.peek()
+		val rest = self.s[self.i:]
+		switch {
+		case text.startsWith(rest, "\"\"\""):
+			return self.multiBasic().map(s => Value.String(s))
+		case text.startsWith(rest, "'''"):
+			return self.multiLiteral().map(s => Value.String(s))
+		case c == '"':
+			return self.basicString().map(s => Value.String(s))
+		case c == '\'':
+			return self.literalString().map(s => Value.String(s))
+		case text.startsWith(rest, "true") && !isBare(at(rest, 4)):
+			self.i += 4
+			return Ok(Value.Bool(true))
+		case text.startsWith(rest, "false") && !isBare(at(rest, 5)):
+			self.i += 5
+			return Ok(Value.Bool(false))
+		case c == '[':
+			return self.array()
+		case c == '{':
+			return self.inlineTable()
+		}
+		return self.scalar()
+	}
+
+	mut fn array() Result<Value, Error> {
+		self.i++
+		var xs List<Value> = []
+		for {
+			self.skipBlank()
+			if self.peek() == ']' {
+				self.i++
+				return Ok(Value.Array(xs))
+			}
+			xs.push(self.value()?)
+			self.skipBlank()
+			if self.peek() == ',' {
+				self.i++
+				continue
+			}
+			if self.peek() == ']' {
+				self.i++
+				return Ok(Value.Array(xs))
+			}
+			return Err(self.fail("expected , or ] in an array"))
+		}
+	}
+
+	mut fn inlineTable() Result<Value, Error> {
+		self.i++
+		val t = newTable()
+		self.spaces()
+		if self.peek() == '}' {
+			self.i++
+			t.inline = true
+			return Ok(toValue(t))
+		}
+		for {
+			self.spaces()
+			val keys = self.key()?
+			self.spaces()
+			if self.peek() != '=' {
+				return Err(self.fail("expected = in an inline table"))
+			}
+			self.i++
+			self.spaces()
+			val v = self.value()?
+			self.assign(t, keys, v)?
+			self.spaces()
+			if self.peek() == ',' {
+				self.i++
+				continue
+			}
+			if self.peek() == '}' {
+				self.i++
+				t.inline = true
+				return Ok(toValue(t))
+			}
+			return Err(self.fail("expected , or } in an inline table"))
+		}
+	}
+
+	// scalar reads a number, or a date or time (kept as text).
+	mut fn scalar() Result<Value, Error> {
+		val start = self.i
+		for self.i < len(self.s) {
+			val c = self.s[self.i]
+			if c == ',' || c == ']' || c == '}' || c == '\n' || c == '\r' || c == '#' || c == '\t' {
+				break
+			}
+			if c == ' ' {
+				// A date and time may have a space between them.
+				if self.i + 1 < len(self.s) && self.s[self.i+1] >= '0' && self.s[self.i+1] <= '9' && looksLikeDate(self.s[start:self.i]) {
+					self.i++
+					continue
+				}
+				break
+			}
+			self.i++
+		}
+		val lit = self.s[start:self.i]
+		if lit == "" {
+			return Err(self.fail("expected a value"))
+		}
+		if looksLikeDate(lit) || looksLikeTime(lit) {
+			return Ok(Value.String(lit))
+		}
+		switch lit {
+		case "inf", "+inf":
+			return Ok(Value.Float(gomath.inf(1)))
+		case "-inf":
+			return Ok(Value.Float(gomath.inf(-1)))
+		case "nan", "+nan", "-nan":
+			return Ok(Value.Float(gomath.naN()))
+		}
+		val clean = text.replace(lit, "_", "")
+		if text.startsWith(clean, "0x") || text.startsWith(clean, "0o") || text.startsWith(clean, "0b") {
+			val n, err = strconv.parseInt(clean, 0, 64)
+			if err == nil {
+				return Ok(Value.Int(n))
+			}
+		} else if !text.contains(clean, ".") && !text.contains(clean, "e") && !text.contains(clean, "E") {
+			val n, err = strconv.parseInt(clean, 10, 64)
+			if err == nil {
+				return Ok(Value.Int(n))
+			}
+		} else {
+			val f, err = strconv.parseFloat(clean, 64)
+			if err == nil {
+				return Ok(Value.Float(f))
+			}
+		}
+		self.i = start
+		return Err(self.fail("invalid value " + text.quote(lit)))
+	}
+
+	mut fn basicString() Result<string, Error> {
+		self.i++ // "
+		var b = text.Builder()
+		for self.i < len(self.s) {
+			val c = self.s[self.i]
+			switch {
+			case c == '"':
+				self.i++
+				return Ok(b.string())
+			case c == '\n':
+				return Err(self.fail("line break in a string"))
+			case c == '\\':
+				self.escape(&b)?
+			default:
+				b.add(self.s[self.i:self.i+1])
+				self.i++
+			}
+		}
+		return Err(self.fail("unterminated string"))
+	}
+
+	mut fn escape(b *text.Builder) Result<void, Error> {
+		self.i++
+		if self.i >= len(self.s) {
+			return Err(self.fail("unterminated string"))
+		}
+		val e = self.s[self.i]
+		self.i++
+		switch e {
+		case 'b':
+			b.add("\b")
+		case 't':
+			b.add("\t")
+		case 'n':
+			b.add("\n")
+		case 'f':
+			b.add("\f")
+		case 'r':
+			b.add("\r")
+		case 'e':
+			b.add("\x1b")
+		case '"':
+			b.add("\"")
+		case '\\':
+			b.add("\\")
+		case 'u', 'U':
+			val n = switch { case e == 'u': 4; default: 8 }
+			if self.i + n > len(self.s) {
+				return Err(self.fail("short unicode escape"))
+			}
+			val v, err = strconv.parseUint(self.s[self.i:self.i+n], 16, 32)
+			if err != nil || !utf8.validRune(rune(v)) {
+				return Err(self.fail("invalid unicode escape"))
+			}
+			b.addRune(rune(v))
+			self.i += n
+		default:
+			self.i--
+			return Err(self.fail("invalid escape \\" + string(rune(e))))
+		}
+		return Ok()
+	}
+
+	mut fn literalString() Result<string, Error> {
+		self.i++
+		val start = self.i
+		for self.i < len(self.s) {
+			switch self.s[self.i] {
+			case '\'':
+				val s = self.s[start:self.i]
+				self.i++
+				return Ok(s)
+			case '\n':
+				return Err(self.fail("line break in a string"))
+			}
+			self.i++
+		}
+		return Err(self.fail("unterminated string"))
+	}
+
+	mut fn multiBasic() Result<string, Error> {
+		self.i += 3
+		if self.peek() == '\n' {
+			self.newline()
+		} else if text.startsWith(self.s[self.i:], "\r\n") {
+			self.i++
+			self.newline()
+		}
+		var b = text.Builder()
+		for self.i < len(self.s) {
+			if text.startsWith(self.s[self.i:], "\"\"\"") {
+				// Up to two quotes may end the content.
+				var extra = 0
+				for extra < 2 && self.i + 3 + extra < len(self.s) && self.s[self.i+3+extra] == '"' {
+					extra++
+				}
+				b.add(text.repeat("\"", extra))
+				self.i += 3 + extra
+				return Ok(b.string())
+			}
+			val c = self.s[self.i]
+			if c == '\\' {
+				// A backslash at the end of a line trims the line break and
+				// the white space after it.
+				var j = self.i + 1
+				for j < len(self.s) && (self.s[j] == ' ' || self.s[j] == '\t' || self.s[j] == '\r') {
+					j++
+				}
+				if j < len(self.s) && self.s[j] == '\n' {
+					self.i = j
+					for self.i < len(self.s) && (self.s[self.i] == '\n' || self.s[self.i] == ' ' || self.s[self.i] == '\t' || self.s[self.i] == '\r') {
+						if self.s[self.i] == '\n' {
+							self.newline()
+						} else {
+							self.i++
+						}
+					}
+					continue
+				}
+				self.escape(&b)?
+				continue
+			}
+			if c == '\n' {
+				b.add("\n")
+				self.newline()
+				continue
+			}
+			b.add(self.s[self.i:self.i+1])
+			self.i++
+		}
+		return Err(self.fail("unterminated string"))
+	}
+
+	mut fn multiLiteral() Result<string, Error> {
+		self.i += 3
+		if self.peek() == '\n' {
+			self.newline()
+		}
+		val start = self.i
+		for self.i < len(self.s) {
+			if text.startsWith(self.s[self.i:], "'''") {
+				var extra = 0
+				for extra < 2 && self.i + 3 + extra < len(self.s) && self.s[self.i+3+extra] == '\'' {
+					extra++
+				}
+				val s = self.s[start:self.i + extra]
+				self.i += 3 + extra
+				return Ok(s)
+			}
+			if self.s[self.i] == '\n' {
+				self.newline()
+			} else {
+				self.i++
+			}
+		}
+		return Err(self.fail("unterminated string"))
+	}
+}
+
+fn at(s string, i int) u8 {
+	if i < len(s) {
+		return s[i]
+	}
+	return 0
+}
+
+fn isBare(c u8) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-'
+}
+
+fn looksLikeDate(s string) bool {
+	return len(s) >= 10 && s[4] == '-' && s[7] == '-' && isDigits(s[:4])
+}
+
+fn looksLikeTime(s string) bool {
+	return len(s) >= 5 && s[2] == ':' && isDigits(s[:2])
+}
+
+fn isDigits(s string) bool {
+	for c in []u8(s) {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// Rendering
+
+// render returns v, an object, as a TOML document.
+pub fn render(v Value) string {
+	var b = text.Builder()
+	if val Value.Object(entries) = v {
+		writeTable(&b, entries, "")
+	}
+	return b.string()
+}
+
+fn isTableArray(v Value) bool {
+	if val Value.Array(xs) = v {
+		return len(xs) > 0 && xs.all(x => x.kind() == "object")
+	}
+	return false
+}
+
+fn writeTable(b *text.Builder, entries List<(string, Value)>, path string) {
+	// Plain keys first, then tables, then arrays of tables.
+	for e in entries {
+		if e.1.kind() == "object" || e.1.kind() == "null" || isTableArray(e.1) {
+			continue
+		}
+		b.add(keyText(e.0))
+		b.add(" = ")
+		writeValue(b, e.1)
+		b.add("\n")
+	}
+	for e in entries {
+		if val Value.Object(sub) = e.1 {
+			val p = joinKey(path, e.0)
+			b.add("\n[" + p + "]\n")
+			writeTable(b, sub, p)
+		}
+	}
+	for e in entries {
+		if isTableArray(e.1) {
+			val p = joinKey(path, e.0)
+			if val Value.Array(xs) = e.1 {
+				for x in xs {
+					if val Value.Object(sub) = x {
+						b.add("\n[[" + p + "]]\n")
+						writeTable(b, sub, p)
+					}
+				}
+			}
+		}
+	}
+}
+
+fn joinKey(path string, k string) string {
+	if path == "" {
+		return keyText(k)
+	}
+	return path + "." + keyText(k)
+}
+
+fn keyText(k string) string {
+	if k != "" && []u8(k).all(c => isBare(c)) {
+		return k
+	}
+	return quoted(k)
+}
+
+fn quoted(s string) string {
+	var b = text.Builder()
+	b.add("\"")
+	for r in s {
+		switch r {
+		case '"':
+			b.add("\\\"")
+		case '\\':
+			b.add("\\\\")
+		case '\n':
+			b.add("\\n")
+		case '\t':
+			b.add("\\t")
+		case '\r':
+			b.add("\\r")
+		default:
+			if r < 0x20 {
+				b.add("\\u" + text.padStart(strconv.formatInt(i64(r), 16), 4, '0'))
+			} else {
+				b.addRune(r)
+			}
+		}
+	}
+	b.add("\"")
+	return b.string()
+}
+
+fn writeValue(b *text.Builder, v Value) {
+	match v {
+		Null => { b.add("\"\"") },
+		Bool(x) => { b.add(switch { case x: "true"; default: "false" }) },
+		Int(n) => { b.add(strconv.formatInt(n, 10)) },
+		Float(f) => { b.add(floatText(f)) },
+		String(s) => { b.add(quoted(s)) },
+		Array(xs) => {
+			b.add("[")
+			for i, x in xs {
+				if i > 0 {
+					b.add(", ")
+				}
+				writeValue(b, x)
+			}
+			b.add("]")
+		},
+		Object(entries) => {
+			b.add("{")
+			for i, e in entries {
+				if i > 0 {
+					b.add(", ")
+				}
+				b.add(keyText(e.0) + " = ")
+				writeValue(b, e.1)
+			}
+			b.add("}")
+		},
+	}
+}
+
+fn floatText(f f64) string {
+	switch {
+	case gomath.isNaN(f):
+		return "nan"
+	case gomath.isInf(f, 1):
+		return "inf"
+	case gomath.isInf(f, -1):
+		return "-inf"
+	}
+	val s = strconv.formatFloat(f, 'g', -1, 64)
+	if !text.contains(s, ".") && !text.contains(s, "e") {
+		return s + ".0"
+	}
+	return s
+}
