@@ -109,13 +109,77 @@ Renderers use keys to offer services, such as `html.location` and
   alternate screen, and only changed cells redrawn. East Asian wide
   characters and emoji take two cells. `mount(app, w, h)` runs an
   interface without a terminal, for tests.
-- **gui.** A native macOS window, without cgo: `gloss/sys/objc` calls
-  Objective-C and C through the runtime (`runtime.gloss_ffiCall`, whose
-  trampoline passes integer and floating-point registers). It takes no
-  callbacks: it pumps AppKit's events itself. Layout is in points,
-  drawn by a rasteriser in Gloss with AppKit drawing the text, at the
-  screen's scale. `gui.run(app:, title:, width:, height:)`;
-  `gui.mount(app, w, h, scale)` for tests.
+- **gui.** Native windows, drawing everything itself, in two parts.
+  The core is the same on every platform:
+  - elements and their flexbox-like layout, in points;
+  - styles;
+  - animation;
+  - input and focus;
+  - the accessibility tree;
+  - the scene, a list of primitives;
+  - the software renderer.
+
+  A platform provides the window and its events, fonts, a GPU renderer
+  of scenes and the bridge to its screen readers. macOS's (the `_darwin`
+  files) has no cgo: `gloss/sys/objc` calls Objective-C through
+  `runtime.gloss_ffiCall`, and Objective-C calls back into Gloss through
+  the runtime's callback entries (`objc.defineClass` makes classes whose
+  methods are Gloss functions).
+  - **Primitives.** Boxes have per-corner radii and round, cut or
+    squircle corners. Borders are solid, dashed, dotted or double, and
+    painted by any fill. Fills are a color, linear, radial and conic
+    gradients, or animated effects: swirl, ripple, aurora, plasma and
+    shimmer. Shadows drop or are inset. Text is rasterised by the
+    platform's fonts into alpha masks. `shade.gl` shades a primitive per
+    pixel; `metal_darwin.gl`'s MSL is the same functions, drawing
+    instanced quads with text in an atlas.
+  - **Controls.** Box (with `onPress` it is a button), Text (wrapping,
+    headings), Button, Input, Checkbox, Switch, RadioGroup and Radio,
+    Slider, Select (with its menu), Segmented, Progress (determinate or
+    not), Scroll and Spacer. Input has:
+    - a caret and a selection;
+    - word and line moves;
+    - the clipboard;
+    - double and triple clicks;
+    - the platform's input methods (`NSTextInputClient`).
+  - **Shared properties.** Every control takes those of:
+    - looks: `fill`, `bg`, `border*`, `radius`, `corners`, `cornerShape`,
+      `shadow(s)`, `opacity`, `dx`, `dy`, `scale`, `rotate`;
+    - layout: `width`, `height`, `minWidth`, `maxWidth`, `grow`;
+    - animation: `transition`, `enter`, `exit`;
+    - accessibility: `label`, `disabled`.
+
+    The controls are drawn in a `Theme` (`light`, `dark`), set through
+    `useTheme()`, and changing it animates every color.
+  - **Animation.** A `transition` animates changes of an element's looks
+    with an easing (ease, spring, bounce). `enter` and `exit` looks
+    (`rise`, `pop`, `fade`, `collapse`) animate elements as they mount,
+    and before they are removed. Collapsing shrinks the element's place in
+    the layout. Presses ripple, and the controls animate their own states:
+    the tick, the switch's knob, the segment's highlight, the progress bar,
+    the focus ring and the menu.
+  - **Accessibility.** `access.gl` makes a tree of roles, names, values,
+    states and actions from the elements:
+    - controls, and texts and headings;
+    - boxes that mean something: a `label`, a press, a radio group;
+    - parts: segments, menu items.
+
+    `ax_darwin.gl` shows it to VoiceOver through `GlossAXElement`, an
+    `NSAccessibilityElement` subclass, and posts focus, value and layout
+    changes. `GLOSS_GUI_AXDUMP=1` prints the tree as NSAccessibility
+    shows it (`=act` also presses, increments and sets through it).
+  - **Running.** `gui.run(app:, title:, width:, height:)` opens a window.
+    It renders with Metal, or with the software renderer
+    (`GLOSS_GUI_SOFT=1`, or no GPU). It draws only when something changed,
+    an animation runs or the caret blinks. It also draws during live
+    resizing.
+  - **Tests.** `gui.mount(app, w, h, scale)` runs an interface without a
+    window: `click`, `press`, `typeText`, `wheel`, `advance`, `settle`,
+    `frame` (the software renderer's pixels) and `accessibility` (the
+    tree).
+
+  `misc/gloss/ui/todo-gui` is a stress test of all of it. `-demo` plays a
+  scripted session.
 
 ## Element syntax
 
@@ -144,9 +208,16 @@ Tags resolve by scope like any other name.
 
 ## Limits
 
-- **GUI renderer.** macOS on arm64 only. The input's cursor is at its
-  end, with no selection or IME; no hover; no text wrapping; no
-  redrawing while the window is being resized.
+- **GUI renderer.**
+  - Windows are macOS's only, on arm64. Other platforms compile the core,
+    with plain fonts, and `run` returns an error.
+  - Text is one alpha mask per line: emoji draw as silhouettes. Inputs
+    are one line.
+  - A rotation applies to an element's own drawing, not its children.
+  - Group opacity is per primitive, so overlapping children show
+    through.
+  - Calls from C into Gloss must come from a thread inside a call into C,
+    as AppKit's do.
 - **Hydration.** The HTML parser must build the tree the server has:
   markup it rearranges (a `<div>` inside a `<p>`, text directly in a
   `<table>`) won't attach.
