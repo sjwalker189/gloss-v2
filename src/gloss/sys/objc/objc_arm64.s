@@ -62,3 +62,39 @@ TEXT ·objc_CFRunLoopGetCurrent_trampoline(SB),NOSPLIT,$0-0
 	JMP	objc_CFRunLoopGetCurrent(SB)
 TEXT ·objc_CFRunLoopStop_trampoline(SB),NOSPLIT,$0-0
 	JMP	objc_CFRunLoopStop(SB)
+TEXT ·objc_CTLineCreateWithAttributedString_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_CTLineCreateWithAttributedString(SB)
+TEXT ·objc_CTLineGetGlyphRuns_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_CTLineGetGlyphRuns(SB)
+TEXT ·objc_CTLineGetTypographicBounds_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_CTLineGetTypographicBounds(SB)
+TEXT ·objc_CTLineGetOffsetForStringIndex_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_CTLineGetOffsetForStringIndex(SB)
+TEXT ·objc_CTRunGetGlyphCount_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_CTRunGetGlyphCount(SB)
+TEXT ·objc_CTRunGetGlyphs_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_CTRunGetGlyphs(SB)
+TEXT ·objc_CTRunGetPositions_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_CTRunGetPositions(SB)
+TEXT ·objc_CTRunGetStringIndices_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_CTRunGetStringIndices(SB)
+TEXT ·objc_CTRunGetAttributes_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_CTRunGetAttributes(SB)
+TEXT ·objc_CTFontGetBoundingRectsForGlyphs_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_CTFontGetBoundingRectsForGlyphs(SB)
+TEXT ·objc_CTFontDrawGlyphs_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_CTFontDrawGlyphs(SB)
+TEXT ·objc_CTFontGetSymbolicTraits_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_CTFontGetSymbolicTraits(SB)
+TEXT ·objc_CGContextSetRGBFillColor_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_CGContextSetRGBFillColor(SB)
+TEXT ·objc_CGContextSetShouldSubpixelPositionFonts_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_CGContextSetShouldSubpixelPositionFonts(SB)
+TEXT ·objc_CGContextSetAllowsFontSubpixelPositioning_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_CGContextSetAllowsFontSubpixelPositioning(SB)
+TEXT ·objc_CGContextSetShouldSubpixelQuantizeFonts_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_CGContextSetShouldSubpixelQuantizeFonts(SB)
+TEXT ·objc_CGContextSetShouldSmoothFonts_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_CGContextSetShouldSmoothFonts(SB)
+TEXT ·objc_CFRelease_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_CFRelease(SB)
