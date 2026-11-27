@@ -47,13 +47,20 @@ struct Window {
 	metal    ?*MetalRenderer
 	layer    objc.Id // the software renderer's
 	start    time.Time
+	base     f64     // the uptime when the window opened
+	link     objc.Id // the display link, if there is one
+	linked   bool    // the link is running
 	debug    bool
 	cursor   string
 	ax       *AXBridge
 	keyEvent objc.Id // the key event being interpreted, for doCommandBySelector:
+	stats    List<FrameStat>
+	frames   int
 
+	// now returns the clock's time, in seconds: the system's uptime (the
+	// display link's time base) since the window opened.
 	fn now() f64 {
-		return time.since(self.start).seconds()
+		return uptime() - self.base
 	}
 
 	// size returns the view's size in points and the screen's scale.
@@ -64,13 +71,22 @@ struct Window {
 	}
 
 	// draw draws a frame of the interface.
-	mut fn draw() {
+	// draw draws a frame of the interface for time t (0: now).
+	mut fn draw(t f64) {
 		val a = self.app
-		a.tick(self.now())
-		val prims = a.scene()
+		val t0 = time.now()
 		val w, h, scale = a.size()
+		var drawable = objc.Nil
 		if val Some(m) = self.metal {
-			m.render(prims, w, h, scale, a.background(), a.now())
+			// Wait for a drawable first, then read the clock: frames'
+			// times then follow the display's refreshes evenly.
+			drawable = m.begin(w, h, scale)
+		}
+		a.tick(switch { case t > 0: t; default: self.now() })
+		val prims = a.scene()
+		val t1 = time.now()
+		if val Some(m) = self.metal {
+			m.render(drawable, prims, scale, a.background(), a.now(), switch { case t > 0: t + self.base; default: 0.0 })
 		} else {
 			val c = newCanvas(int(math.ceil(w)), int(math.ceil(h)), scale)
 			c.clear(a.background())
@@ -84,6 +100,53 @@ struct Window {
 			objc.poolPop(pool)
 		}
 		self.ax.update()
+		if self.debug {
+			val t2 = time.now()
+			var gpu = 0.0
+			if val Some(m) = self.metal {
+				gpu = m.gpu
+			}
+			self.stats.push(FrameStat(at: t0, scene: t1.sub(t0).seconds(), render: t2.sub(t1).seconds(), prims: len(prims), gpu: gpu))
+		}
+	}
+
+	// report prints the frames' timings since the last report.
+	mut fn report() {
+		val st = self.stats
+		self.stats = []
+		if len(st) < 2 {
+			return
+		}
+		var gaps List<f64>
+		for var i = 1; i < len(st); i++ {
+			gaps.push(st[i].at.sub(st[i - 1].at).seconds() * 1000)
+		}
+		gaps.sort((a, b) => switch { case a < b: -1; case a > b: 1; default: 0 })
+		var scene = 0.0
+		var render = 0.0
+		var maxScene = 0.0
+		var maxRender = 0.0
+		var prims = 0
+		var gpu = 0.0
+		var maxGpu = 0.0
+		for f in st {
+			gpu += f.gpu
+			maxGpu = math.max(maxGpu, f.gpu)
+			scene += f.scene
+			render += f.render
+			maxScene = math.max(maxScene, f.scene)
+			maxRender = math.max(maxRender, f.render)
+			prims = max(prims, f.prims)
+		}
+		val n = f64(len(st))
+		var long = 0
+		for g in gaps {
+			if g > 12 {
+				long++
+			}
+		}
+		fmt.fprintf(os.stderr, "gui: %d frames; gap ms p50 %.1f p90 %.1f max %.1f, %d over 12ms; scene avg %.2fms max %.2fms; render avg %.2fms max %.2fms; gpu avg %.2fms max %.2fms; %d prims\n",
+			len(st), gaps[len(gaps) / 2], gaps[len(gaps) * 9 / 10], gaps[len(gaps) - 1], long, scene / n * 1000, maxScene * 1000, render / n * 1000, maxRender * 1000, gpu / n * 1000, maxGpu * 1000, prims)
 	}
 
 	// resized brings the interface's size up to date with the view's.
@@ -147,6 +210,41 @@ struct Window {
 		}
 	}
 
+	// onLink draws a frame, if one is needed, for when the display will
+	// show it: at target, its uptime.
+	mut fn onLink(target f64) {
+		val a = self.app
+		val rt = ui.current()
+		rt.batch(() => {
+			runPosted(rt)
+			val t = target - self.base
+			if a.wake() > 0 && t >= a.wake() {
+				a.screen.dirty = true
+			}
+			val running = a.tick(t)
+			if a.dirty() && !a.done {
+				self.draw(t)
+				self.frames++
+			} else if !running {
+				self.pause()
+			}
+		})
+	}
+
+	mut fn resume() {
+		if self.link != objc.Nil && !self.linked {
+			self.linked = true
+			objc.send(self.link, "setPaused:", objc.flag(false))
+		}
+	}
+
+	mut fn pause() {
+		if self.link != objc.Nil && self.linked {
+			self.linked = false
+			objc.send(self.link, "setPaused:", objc.flag(true))
+		}
+	}
+
 	mut fn setCursor(name string) {
 		if name == self.cursor {
 			return
@@ -157,6 +255,14 @@ struct Window {
 }
 
 var window = Option<*Window>.None
+
+struct FrameStat {
+	at     time.Time
+	scene  f64
+	render f64
+	prims  int
+	gpu    f64
+}
 
 fn cursorFor(e ?*Elem) string {
 	if val Some(x) = e {
@@ -244,7 +350,7 @@ fn defineView() {
 			withWindow(w => {
 				w.resized()
 				if objc.send(f.receiver(), "inLiveResize").bool() {
-					ui.current().batch(() => w.draw())
+					ui.current().batch(() => w.draw(0))
 				}
 			})
 		}),
@@ -356,6 +462,50 @@ fn traced(ms []objc.Method) []objc.Method {
 	return out
 }
 
+var targetClass = objc.Nil
+
+fn uptime() f64 {
+	return objc.send(objc.sendClass("NSProcessInfo", "processInfo").id(), "systemUptime").float()
+}
+
+// startLink makes a display link calling the window's onLink at each of
+// the display's refreshes, also while AppKit tracks events (so during
+// live resizing too). It does nothing where there are no display links.
+fn startLink(w *Window) {
+	if !objc.send(w.view, "respondsToSelector:", objc.selArg("displayLinkWithTarget:selector:")).bool() {
+		return
+	}
+	if targetClass == objc.Nil {
+		targetClass = objc.defineClass("GlossFrameTarget", "NSObject", [], [
+			objc.Method(sel: "frame:", types: "v@:@", imp: f => {
+				val link = f.id(2)
+				if os.getenv("GLOSS_GUI_TRACE") != "" {
+					fmt.fprintln(os.stderr, "gui: link", objc.send(link, "targetTimestamp").float())
+				}
+				withWindow(w => w.onLink(objc.send(link, "targetTimestamp").float()))
+			}),
+		])
+	}
+	val target = objc.send(objc.send(targetClass, "alloc").id(), "init").id()
+	val link = objc.send(w.view, "displayLinkWithTarget:selector:", objc.obj(target), objc.selArg("frame:")).id()
+	if link == objc.Nil {
+		return
+	}
+	objc.retain(link)
+	// The modes by name: the default one, and event tracking (live
+	// resizing, menus). The common modes' pseudo-mode is recognised by
+	// the constant's identity, which a string of its name isn't.
+	val loop = objc.sendClass("NSRunLoop", "mainRunLoop").id()
+	for m in ["kCFRunLoopDefaultMode", "NSEventTrackingRunLoopMode", "NSModalPanelRunLoopMode"] {
+		objc.send(link, "addToRunLoop:forMode:", objc.obj(loop), objc.obj(objc.str(m)))
+	}
+	objc.send(link, "setPaused:", objc.flag(true))
+	w.link = link
+	if w.debug {
+		fmt.fprintln(os.stderr, "gui: display link", objc.goString(objc.send(link, "description").id()))
+	}
+}
+
 // screenRect converts a rectangle in points from the view's top left to
 // the screen's coordinates (from its bottom left).
 fn screenRect(w *Window, x, y, rw, rh f64) objc.Rect {
@@ -419,41 +569,41 @@ fn runWindow(app fn() Node, title string, width, height int) error {
 
 	val b = objc.send(view, "bounds").rect()
 	val a = mountWith(app, b.w, b.h, math.max(1, objc.send(win, "backingScaleFactor").float()), Options(theme: light, fonts: None, clipboard: Some(Clipboard(&MacClipboard()))))
-	val w = &Window(app: a, win: win, view: view, metal: metal, layer: layer, start: time.now(), debug: debug, cursor: "", ax: newAXBridge(view), keyEvent: objc.Nil)
+	val w = &Window(app: a, win: win, view: view, metal: metal, layer: layer, start: time.now(), base: uptime(), link: objc.Nil, linked: false, frames: 0, debug: debug, cursor: "", ax: newAXBridge(view), keyEvent: objc.Nil, stats: [])
 	w.ax.window = Some(w)
 	window = Some(w)
 	val rt = ui.current()
-	var frames = 0
 	var since = time.now()
 	var dumped = os.getenv("GLOSS_GUI_AXDUMP") == ""
+	var first = true
+	startLink(w)
 
 	for !a.done {
 		pool = objc.poolPush()
-		// Wait for an event: briefly while something animates, until the
-		// next caret blink otherwise (or a while: other goroutines may post).
+		// Wait for an event. The display link draws the frames while it
+		// runs (from inside the wait); without one, the loop does, and
+		// waits only briefly while something animates. Otherwise wait
+		// until the next caret blink, or a while: other goroutines may
+		// post.
 		val busy = a.dirty() || a.tick(w.now())
-		var wait = 0.25
-		if busy {
+		var wait = switch { case w.link != objc.Nil: 0.1; default: 0.25 }
+		if busy && w.link == objc.Nil {
 			wait = 0
+		} else if busy {
+			w.resume()
 		} else if a.wake() > 0 {
 			wait = math.max(0, math.min(wait, a.wake() - w.now()))
 		}
 		val until = objc.sendClass("NSDate", "dateWithTimeIntervalSinceNow:", objc.double(wait)).id()
 		var ev = objc.send(nsApp, "nextEventMatchingMask:untilDate:inMode:dequeue:", objc.num(-1), objc.obj(until), objc.obj(mode), objc.flag(true)).id()
+		// The clock now, before the events: animations they start start
+		// now, not when the wait began.
+		a.tick(w.now())
 		for ev != objc.Nil {
 			w.event(nsApp, ev)
 			ev = objc.send(nsApp, "nextEventMatchingMask:untilDate:inMode:dequeue:", objc.num(-1), objc.obj(objc.Nil), objc.obj(mode), objc.flag(true)).id()
 		}
-		// Functions posted by other goroutines.
-		for sync.select(
-			rt.posted().onReceive(f => {
-				if val Some(f) = f {
-					rt.batch(f)
-				}
-				return true
-			}),
-			sync.otherwise(() => false),
-		) {}
+		runPosted(rt)
 		if !objc.send(win, "isVisible").bool() {
 			a.done = true
 		}
@@ -469,24 +619,37 @@ fn runWindow(app fn() Node, title string, width, height int) error {
 			if os.getenv("GLOSS_GUI_AXDUMP") == "act" {
 				// Act as a screen reader would, then show the tree again.
 				axAct(view)
-				rt.batch(() => w.draw())
+				rt.batch(() => w.draw(0))
 				fmt.fprintln(os.stderr, "--- after acting")
 				axDump(view, 0)
 			}
 		}
 		if a.dirty() && !a.done {
-			rt.batch(() => w.draw())
-			if debug && frames == 0 {
-				fmt.fprintf(os.stderr, "gui: first frame after %v\n", time.since(w.start))
-			}
-			frames++
-			if debug && time.since(since).seconds() >= 2 {
-				fmt.fprintf(os.stderr, "gui: %.1f frames a second\n", f64(frames) / time.since(since).seconds())
-				frames = 0
-				since = time.now()
+			if w.link != objc.Nil && !first {
+				w.resume()
+			} else {
+				rt.batch(() => w.draw(0))
+				w.frames++
+				if debug && first {
+					fmt.fprintf(os.stderr, "gui: first frame after %v\n", time.since(w.start))
+				}
+				first = false
 			}
 		}
+		if debug && time.since(since).seconds() >= 2 {
+			if w.frames > 0 {
+				fmt.fprintf(os.stderr, "gui: %.1f frames a second%s\n", f64(w.frames) / time.since(since).seconds(), switch { case w.link != objc.Nil: " (display link)"; default: "" })
+				w.report()
+			}
+			w.frames = 0
+			since = time.now()
+		}
 		objc.poolPop(pool)
+	}
+	w.pause()
+	if w.link != objc.Nil {
+		objc.send(w.link, "invalidate")
+		objc.release(w.link)
 	}
 	window = None
 	pool = objc.poolPush()
@@ -497,6 +660,19 @@ fn runWindow(app fn() Node, title string, width, height int) error {
 	objc.poolPop(pool)
 	a.close()
 	return nil
+}
+
+// runPosted runs the functions other goroutines posted to the runtime.
+fn runPosted(rt *ui.Runtime) {
+	for sync.select(
+		rt.posted().onReceive(f => {
+			if val Some(f) = f {
+				rt.batch(f)
+			}
+			return true
+		}),
+		sync.otherwise(() => false),
+	) {}
 }
 
 // keysOf returns the keys of a key-down event.
