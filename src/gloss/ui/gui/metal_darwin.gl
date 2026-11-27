@@ -20,17 +20,23 @@ import (
 // shade (shade.gl) does: the MSL below mirrors that file function by
 // function. Text images go into an atlas texture.
 
-const instFloats = 96 // floats per primitive: 24 float4s
+const instFloats = 144 // floats per primitive: 36 float4s
 
 const atlasSize = 2048
 
+// The instance layout (float4s): 0 kind, corner, border style, has clip;
+// 1 rect; 2 radii; 3 bounds; 4 clip; 5 clip radii; 6 matrix; 7 clip
+// matrix; 8 border, blur, opacity, blend; 9 borders per side; 10 sides,
+// color image; 11 atlas rect; 12-23 fill; 24-35 border paint. A paint:
+// kind, n, a, b; c, d, repeat, oklab; stops 0-3; stops 4-7; colors 0-7.
 const shaderSource = `
 #include <metal_stdlib>
 using namespace metal;
 
-struct Inst { float4 v[24]; };
+struct Inst { float4 v[36]; };
 struct Uniforms { float2 size; float scale; float time; };
 struct VOut { float4 pos [[position]]; float2 pt; uint inst [[flat]]; };
+struct FOut { float4 c [[color(0), raster_order_group(0)]]; };
 
 vertex VOut vmain(uint vid [[vertex_id]], uint iid [[instance_id]],
 		const device Inst* insts [[buffer(0)]], constant Uniforms& u [[buffer(1)]]) {
@@ -44,6 +50,15 @@ vertex VOut vmain(uint vid [[vertex_id]], uint iid [[instance_id]],
 }
 
 float clamp01(float x) { return clamp(x, 0.0, 1.0); }
+
+float4 mat(float4 m) { return (m.x == 0 && m.y == 0 && m.z == 0 && m.w == 0) ? float4(1, 0, 0, 1) : m; }
+
+float2 toLocal(float2 p, float4 m) {
+	if (m.x == 1 && m.y == 0 && m.z == 0 && m.w == 1) return p;
+	float det = m.x * m.w - m.y * m.z;
+	if (abs(det) < 1e-12) return float2(1e9);
+	return float2(m.w * p.x - m.z * p.y, -m.y * p.x + m.x * p.y) / det;
+}
 
 float sdBox(float2 p, float2 h, float4 r, int corner) {
 	float rad = (p.x < 0 && p.y < 0) ? r.x : (p.x >= 0 && p.y < 0) ? r.y : (p.x >= 0) ? r.z : r.w;
@@ -83,34 +98,60 @@ float perimPos(float2 p, float2 h, float4 r) {
 
 float smooth1(float x) { float t = clamp01(x); return t * t * (3.0 - 2.0 * t); }
 
-// A paint: v[o] = kind, n, a, b; v[o+1] = c, d, s0, s1; v[o+2] = s2, s3; v[o+3..6] = colors.
-float4 stopColor(const device Inst& I, int o, float t) {
+float toLin(float c) { return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
+float fromLin(float c) { return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(max(c, 0.0), 1.0 / 2.4) - 0.055; }
+float cbrt1(float x) { return sign(x) * pow(abs(x), 1.0 / 3.0); }
+float3 toOklab(float3 c) {
+	float r = toLin(c.r), g = toLin(c.g), b = toLin(c.b);
+	float l = cbrt1(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+	float m = cbrt1(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+	float s = cbrt1(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+	return float3(0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s, 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s, 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s);
+}
+float3 fromOklab(float3 o) {
+	float l_ = o.x + 0.3963377774 * o.y + 0.2158037573 * o.z, m_ = o.x - 0.1055613458 * o.y - 0.0638541728 * o.z, s_ = o.x - 0.0894841775 * o.y - 1.2914855480 * o.z;
+	float l3 = l_ * l_ * l_, m3 = m_ * m_ * m_, s3 = s_ * s_ * s_;
+	return float3(fromLin(4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3), fromLin(-1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3), fromLin(-0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3));
+}
+float4 mixOklab(float4 x, float4 y, float t) {
+	float3 a = x.a > 0 ? x.rgb / x.a : float3(0), b = y.a > 0 ? y.rgb / y.a : float3(0);
+	float al = mix(x.a, y.a, t);
+	return float4(clamp(fromOklab(mix(toOklab(a), toOklab(b), t)), 0.0, 1.0) * al, al);
+}
+
+float4 stopColor(const device Inst& I, int o, float tt) {
 	int n = int(I.v[o].y);
-	float s[4] = { I.v[o+1].z, I.v[o+1].w, I.v[o+2].x, I.v[o+2].y };
-	if (n == 1 || t <= s[0]) return I.v[o+3];
+	float s[8] = { I.v[o+2].x, I.v[o+2].y, I.v[o+2].z, I.v[o+2].w, I.v[o+3].x, I.v[o+3].y, I.v[o+3].z, I.v[o+3].w };
+	float t = tt;
+	if (I.v[o+1].z > 0.5 && n > 1) {
+		float span = s[n-1] - s[0];
+		if (span > 0) t = s[0] + fract((t - s[0]) / span) * span;
+	}
+	if (n == 1 || t <= s[0]) return I.v[o+4];
 	for (int i = 1; i < n; i++) {
 		if (t <= s[i]) {
 			float span = s[i] - s[i-1];
 			float f = span <= 0 ? 1.0 : (t - s[i-1]) / span;
-			return mix(I.v[o+3+i-1], I.v[o+3+i], f);
+			if (I.v[o+1].w > 0.5) return mixOklab(I.v[o+4+i-1], I.v[o+4+i], f);
+			return mix(I.v[o+4+i-1], I.v[o+4+i], f);
 		}
 	}
-	return I.v[o+3+n-1];
+	return I.v[o+4+n-1];
 }
 
 float4 palette(const device Inst& I, int o, float v, int from) {
 	int n = int(I.v[o].y) - from;
-	if (n <= 1) return I.v[o+3+min(from, int(I.v[o].y) - 1)];
+	if (n <= 1) return I.v[o+4+min(from, int(I.v[o].y) - 1)];
 	float x = fract(v) * float(n);
 	int i = int(floor(x));
-	return mix(I.v[o+3+from+i%n], I.v[o+3+from+(i+1)%n], smooth1(fract(x)));
+	return mix(I.v[o+4+from+i%n], I.v[o+4+from+(i+1)%n], smooth1(fract(x)));
 }
 
 float4 shadePaint(const device Inst& I, int o, float2 p, float2 h, float t) {
 	int kind = int(I.v[o].x);
 	float a = I.v[o].z, b = I.v[o].w, c = I.v[o+1].x;
 	if (kind == 0) return float4(0);
-	if (kind == 1) return I.v[o+3];
+	if (kind == 1) return I.v[o+4];
 	if (kind == 2) {
 		float2 d = float2(sin(a), -cos(a));
 		float l = max(1e-6, abs(h.x * d.x) + abs(h.y * d.y));
@@ -144,15 +185,15 @@ float4 shadePaint(const device Inst& I, int o, float2 p, float2 h, float t) {
 		float r = length(u);
 		float w = 0.5 + 0.5 * sin(r * 14.0 - t * sp * 4.0);
 		float fade = exp(-r * 1.2);
-		float4 col = mix(I.v[o+3], I.v[o+3+min(1, n-1)], w * fade);
-		if (n > 2) col = mix(col, I.v[o+5], pow(w, 8.0) * fade);
+		float4 col = mix(I.v[o+4], I.v[o+4+min(1, n-1)], w * fade);
+		if (n > 2) col = mix(col, I.v[o+6], pow(w, 8.0) * fade);
 		return col;
 	}
 	if (kind == 7) {
 		float tt = t * sp * 0.3;
 		float band = sin(u.x * 2.5 + sin(u.y * 1.5 + tt * 1.3) * 1.2 + tt);
 		float glow = exp(-abs(u.y + 0.3 * sin(u.x * 1.7 + tt)) * 2.2);
-		return mix(I.v[o+3], palette(I, o, 0.5 + 0.5 * band, 1), glow);
+		return mix(I.v[o+4], palette(I, o, 0.5 + 0.5 * band, 1), glow);
 	}
 	if (kind == 8) {
 		float tt = t * sp;
@@ -163,7 +204,7 @@ float4 shadePaint(const device Inst& I, int o, float2 p, float2 h, float t) {
 		float uu = (p.x + h.x) / max(2.0 * h.x, 1e-6);
 		float pos = fract(t * sp * 0.5) * 3.0 - 1.0;
 		float d = uu - pos;
-		return mix(I.v[o+3], I.v[o+3+min(1, n-1)], exp(-d * d * 40.0));
+		return mix(I.v[o+4], I.v[o+4+min(1, n-1)], exp(-d * d * 40.0));
 	}
 	return float4(0);
 }
@@ -214,9 +255,65 @@ float borderMask(int style, float d, float s, float per, float bw, float aa) {
 
 float quadRadius(float2 p, float4 r) { return (p.x < 0 && p.y < 0) ? r.x : (p.x >= 0 && p.y < 0) ? r.y : (p.x >= 0) ? r.z : r.w; }
 
-fragment float4 fmain(VOut in [[stage_in]], const device Inst* insts [[buffer(0)]], constant Uniforms& u [[buffer(1)]],
-		texture2d<float> atlas [[texture(0)]], texture2d<float> colors [[texture(1)]]) {
+float4 sideBorders(const device Inst& I, float4 col, float2 l, float2 h, float4 r, float cov, float aa, int corner) {
+	float4 b = I.v[9];
+	float bt = b.x, br = b.y, bb = b.z, bl = b.w;
+	float2 ih = max(float2(0), h - float2(bl + br, bt + bb) / 2.0);
+	float2 ic = float2(bl - br, bt - bb) / 2.0;
+	float4 ir = max(float4(0), r - float4(max(bt, bl), max(bt, br), max(bb, br), max(bb, bl)));
+	float di = sdBox(l - ic, ih, ir, corner);
+	float bm = cov * clamp01(0.5 + di / aa);
+	if (bm <= 0) return col;
+	float ds[4] = {
+		bt <= 0 ? -1e9 : ((ic.y - ih.y) - l.y) / bt, br <= 0 ? -1e9 : (l.x - (ic.x + ih.x)) / br,
+		bb <= 0 ? -1e9 : (l.y - (ic.y + ih.y)) / bb, bl <= 0 ? -1e9 : ((ic.x - ih.x) - l.x) / bl,
+	};
+	int side = 0;
+	for (int i = 1; i < 4; i++) if (ds[i] > ds[side]) side = i;
+	float4 bc = I.v[28 + min(side, int(I.v[24].y) - 1)] * bm;
+	return bc + col * (1.0 - bc.a);
+}
+
+float blendOne(int mode, float cs, float cb) {
+	if (mode == 1) return cs * cb;
+	if (mode == 2) return cs + cb - cs * cb;
+	if (mode == 4) return min(cs, cb);
+	if (mode == 5) return max(cs, cb);
+	if (mode == 6) return cb <= 0 ? 0.0 : (cs >= 1 ? 1.0 : min(1.0, cb / (1.0 - cs)));
+	if (mode == 7) return cb >= 1 ? 1.0 : (cs <= 0 ? 0.0 : 1.0 - min(1.0, (1.0 - cb) / cs));
+	if (mode == 9) {
+		if (cs <= 0.5) return cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb);
+		float d = cb <= 0.25 ? ((16.0 * cb - 12.0) * cb + 4.0) * cb : sqrt(cb);
+		return cb + (2.0 * cs - 1.0) * (d - cb);
+	}
+	if (mode == 10) return abs(cs - cb);
+	if (mode == 11) return cs + cb - 2.0 * cs * cb;
+	return cs;
+}
+
+float hardLight(float cs, float cb) { return cs <= 0.5 ? cb * 2.0 * cs : (2.0 * cs - 1.0) + cb - (2.0 * cs - 1.0) * cb; }
+
+float blendCh(int mode, float cs, float cb) {
+	if (mode == 3) return hardLight(cb, cs);
+	if (mode == 8) return hardLight(cs, cb);
+	return blendOne(mode, cs, cb);
+}
+
+float4 blendPix(int mode, float4 s, float4 d) {
+	if (mode == 0) return s + d * (1.0 - s.a);
+	if (mode == 12) return min(s + d, float4(1));
+	if (s.a <= 0) return d;
+	float3 us = s.rgb / s.a, ud = d.a > 0 ? d.rgb / d.a : float3(0);
+	float3 b = float3(blendCh(mode, us.r, ud.r), blendCh(mode, us.g, ud.g), blendCh(mode, us.b, ud.b));
+	return float4((1.0 - d.a) * s.rgb + (1.0 - s.a) * d.rgb + s.a * d.a * b, s.a + d.a * (1.0 - s.a));
+}
+
+fragment FOut fmain(VOut in [[stage_in]], const device Inst* insts [[buffer(0)]], constant Uniforms& u [[buffer(1)]],
+		texture2d<float> atlas [[texture(0)]], texture2d<float> colors [[texture(1)]],
+		float4 dst [[color(0), raster_order_group(0)]]) {
 	const device Inst& I = insts[in.inst];
+	FOut out;
+	out.c = dst;
 	float2 pt = in.pt;
 	float aa = 1.0 / u.scale;
 	int kind = int(I.v[0].x), corner = int(I.v[0].y), bstyle = int(I.v[0].z);
@@ -224,26 +321,25 @@ fragment float4 fmain(VOut in [[stage_in]], const device Inst* insts [[buffer(0)
 	if (I.v[0].w > 0.5) {
 		float4 cl = I.v[4];
 		float2 ch = cl.zw / 2.0;
-		float dc = sdBox(pt - (cl.xy + ch), ch, cornerRadii(I.v[5], ch), 0);
+		float2 q = toLocal(pt - (cl.xy + ch), mat(I.v[7]));
+		float dc = sdBox(q, ch, cornerRadii(I.v[5], ch), 0);
 		clipCov = clamp01(0.5 - dc / aa);
-		if (clipCov <= 0.0) discard_fragment();
+		if (clipCov <= 0.0) return out;
 	}
 	float4 rect = I.v[1];
 	float2 h = rect.zw / 2.0;
-	float2 l = pt - (rect.xy + h);
-	float rot = I.v[6].x;
-	if (rot != 0.0) {
-		float c = cos(-rot), s = sin(-rot);
-		l = float2(l.x * c - l.y * s, l.x * s + l.y * c);
-	}
+	float2 l = toLocal(pt - (rect.xy + h), mat(I.v[6]));
 	float4 r = cornerRadii(I.v[2], h);
-	float border = I.v[6].y, blur = I.v[6].z, opacity = I.v[6].w;
+	float border = I.v[8].x, blur = I.v[8].y, opacity = I.v[8].z;
+	int blend = int(I.v[8].w);
 	float4 col = float4(0);
 	if (kind == 0) {
 		float d = sdBox(l, h, r, corner);
 		float cov = clamp01(0.5 - d / aa);
-		col = shadePaint(I, 7, l, h, u.time) * cov;
-		if (border > 0.0 && I.v[14].x > 0.5) {
+		col = shadePaint(I, 12, l, h, u.time) * cov;
+		if (I.v[10].x > 0.5) {
+			col = sideBorders(I, col, l, h, r, cov, aa, corner);
+		} else if (border > 0.0 && I.v[24].x > 0.5) {
 			float bm;
 			if (bstyle == 2) {
 				bm = borderMask(2, d, perimPos(l, h, r), perimeterOf(h, r), border, aa);
@@ -252,7 +348,7 @@ fragment float4 fmain(VOut in [[stage_in]], const device Inst* insts [[buffer(0)
 				if (bstyle != 0) bm *= borderMask(bstyle, d, perimPos(l, h, r), perimeterOf(h, r), border, aa);
 			}
 			if (bm > 0.0) {
-				float4 bc = shadePaint(I, 14, l, h, u.time) * bm;
+				float4 bc = shadePaint(I, 24, l, h, u.time) * bm;
 				col = bc + col * (1.0 - bc.a);
 			}
 		}
@@ -260,22 +356,24 @@ fragment float4 fmain(VOut in [[stage_in]], const device Inst* insts [[buffer(0)
 		float sigma = blur / 2.0, a;
 		if (sigma < 0.25) a = clamp01(0.5 - sdBox(l, h, r, corner) / aa);
 		else a = clamp01(shadowAt(l, h, quadRadius(l, r), sigma));
-		col = I.v[10] * a;
+		col = I.v[16] * a;
 	} else if (kind == 2) {
 		float sigma = blur / 2.0, a;
 		if (h.x <= 0.0 || h.y <= 0.0) a = 1.0;
 		else if (sigma < 0.25) a = 1.0 - clamp01(0.5 - sdBox(l, h, r, 0) / aa);
 		else a = 1.0 - clamp01(shadowAt(l, h, quadRadius(l, r), sigma));
-		col = I.v[10] * a;
+		col = I.v[16] * a;
 	} else {
 		constexpr sampler smp(filter::linear, address::clamp_to_zero);
 		float2 f = (l + h) / max(rect.zw, float2(1e-6));
-		float4 uv = I.v[21];
+		float4 uv = I.v[11];
 		float2 at = uv.xy + f * (uv.zw - uv.xy);
-		if (I.v[22].x > 0.5) col = colors.sample(smp, at) * I.v[10].a;
-		else col = I.v[10] * atlas.sample(smp, at).r;
+		if (I.v[10].y > 0.5) col = colors.sample(smp, at) * I.v[16].a;
+		else col = I.v[16] * atlas.sample(smp, at).r;
 	}
-	return col * (clipCov * opacity);
+	col *= clipCov * opacity;
+	out.c = blendPix(blend, col, dst);
+	return out;
 }
 `
 
@@ -381,6 +479,25 @@ struct MetalRenderer {
 		val pool = objc.poolPush()
 		defer objc.poolPop(pool)
 		val tex = objc.send(drawable, "texture").id()
+		val cmd = self.encodeTo(tex, prims, scale, bg, t)
+		if presentAt > 0 {
+			objc.send(cmd, "presentDrawable:atTime:", objc.obj(drawable), objc.double(presentAt))
+		} else {
+			objc.send(cmd, "presentDrawable:", objc.obj(drawable))
+		}
+		objc.send(cmd, "commit")
+		if self.last != objc.Nil {
+			if objc.send(self.last, "status").int() == 4 {
+				self.gpu = objc.send(self.last, "GPUEndTime").float() - objc.send(self.last, "GPUStartTime").float()
+			}
+			objc.release(self.last)
+		}
+		self.last = objc.retain(cmd)
+	}
+
+	// encodeTo encodes drawing the primitives into the texture, and
+	// returns the command buffer, not committed.
+	mut fn encodeTo(tex objc.Id, prims List<Prim>, scale f64, bg Color, t f64) objc.Id {
 		val w = f64(objc.send(tex, "width").int()) / scale
 		val h = f64(objc.send(tex, "height").int()) / scale
 		// Text first: if the atlas fills up, start it again with this
@@ -413,7 +530,7 @@ struct MetalRenderer {
 		}
 		val pass = objc.sendClass("MTLRenderPassDescriptor", "renderPassDescriptor").id()
 		val att = objc.send(objc.send(pass, "colorAttachments").id(), "objectAtIndexedSubscript:", objc.num(0)).id()
-		objc.send(att, "setTexture:", objc.obj(objc.send(drawable, "texture").id()))
+		objc.send(att, "setTexture:", objc.obj(tex))
 		objc.send(att, "setLoadAction:", objc.num(2))
 		objc.send(att, "setStoreAction:", objc.num(1))
 		val p = premul(bg)
@@ -436,20 +553,8 @@ struct MetalRenderer {
 			objc.release(buf)
 		}
 		objc.send(enc, "endEncoding")
-		if presentAt > 0 {
-			objc.send(cmd, "presentDrawable:atTime:", objc.obj(drawable), objc.double(presentAt))
-		} else {
-			objc.send(cmd, "presentDrawable:", objc.obj(drawable))
-		}
-		objc.send(cmd, "commit")
-		if self.last != objc.Nil {
-			if objc.send(self.last, "status").int() == 4 {
-				self.gpu = objc.send(self.last, "GPUEndTime").float() - objc.send(self.last, "GPUStartTime").float()
-			}
-			objc.release(self.last)
-		}
-		self.last = objc.retain(cmd)
 		runtime.KeepAlive(d)
+		return cmd
 	}
 
 	// encode writes a primitive as the shader's Inst.
@@ -460,6 +565,9 @@ struct MetalRenderer {
 			InsetShadow => 2,
 			Text => 3,
 		}
+		for i in instFloats {
+			d[i] = 0
+		}
 		d[0] = f32(kind)
 		d[1] = f32(p.corner)
 		d[2] = f32(p.borderStyle)
@@ -468,32 +576,35 @@ struct MetalRenderer {
 		d[5] = f32(p.y)
 		d[6] = f32(p.w)
 		d[7] = f32(p.h)
+		val m = mat(p.m)
+		val cm = mat(p.clipM)
 		for i in 4 {
 			d[8 + i] = f32(p.radii[i])
 			d[16 + i] = f32(p.clip[i])
 			d[20 + i] = f32(p.clipRadii[i])
+			d[24 + i] = f32(m[i])
+			d[28 + i] = f32(cm[i])
+			d[36 + i] = f32(p.borders[i])
 		}
 		val x0, y0, x1, y1 = p.bounds()
 		d[12] = f32(x0)
 		d[13] = f32(y0)
 		d[14] = f32(x1)
 		d[15] = f32(y1)
-		d[24] = f32(p.rotate)
-		d[25] = f32(p.border)
-		d[26] = f32(p.blur)
-		d[27] = f32(p.opacity)
-		encodePaint(d[28:56], &p.fill)
-		encodePaint(d[56:84], &p.borderPaint)
-		for var i = 84; i < 96; i++ {
-			d[i] = 0
-		}
+		d[32] = f32(p.border)
+		d[33] = f32(p.blur)
+		d[34] = f32(p.opacity)
+		d[35] = f32(p.blend)
+		d[40] = switch { case p.sides: 1.0; default: 0.0 }
+		encodePaint(d[48:96], &p.fill)
+		encodePaint(d[96:144], &p.borderPaint)
 		if val Some(img) = p.image {
-			d[88] = switch { case img.color: 1.0; default: 0.0 }
+			d[41] = switch { case img.color: 1.0; default: 0.0 }
 			if val Some(s) = self.atlasOf(img).slots.get(img.id) {
-				d[84] = f32(f64(s.x) / atlasSize)
-				d[85] = f32(f64(s.y) / atlasSize)
-				d[86] = f32(f64(s.x + s.w) / atlasSize)
-				d[87] = f32(f64(s.y + s.h) / atlasSize)
+				d[44] = f32(f64(s.x) / atlasSize)
+				d[45] = f32(f64(s.y) / atlasSize)
+				d[46] = f32(f64(s.x + s.w) / atlasSize)
+				d[47] = f32(f64(s.y + s.h) / atlasSize)
 			}
 		}
 	}
@@ -506,19 +617,44 @@ fn encodePaint(d []f32, p *Paint) {
 	d[3] = f32(p.b)
 	d[4] = f32(p.c)
 	d[5] = f32(p.d)
-	d[6] = f32(p.stops[0])
-	d[7] = f32(p.stops[1])
-	d[8] = f32(p.stops[2])
-	d[9] = f32(p.stops[3])
-	d[10] = 0
-	d[11] = 0
-	for i in 4 {
+	d[6] = switch { case p.repeat: 1.0; default: 0.0 }
+	d[7] = switch { case p.oklab: 1.0; default: 0.0 }
+	for i in 8 {
+		d[8 + i] = f32(p.stops[i])
 		val c = p.colors[i]
-		d[12 + 4 * i] = f32(c.r)
-		d[13 + 4 * i] = f32(c.g)
-		d[14 + 4 * i] = f32(c.b)
-		d[15 + 4 * i] = f32(c.a)
+		d[16 + 4 * i] = f32(c.r)
+		d[17 + 4 * i] = f32(c.g)
+		d[18 + 4 * i] = f32(c.b)
+		d[19 + 4 * i] = f32(c.a)
 	}
+}
+
+// renderOffscreen draws the primitives into a new w×h-pixel texture and
+// returns its pixels, premultiplied RGBA: for tests comparing the GPU's
+// drawing with the software renderer's.
+fn renderOffscreen(m *MetalRenderer, prims List<Prim>, w, h int, scale f64, bg Color, t f64) []byte {
+	val pool = objc.poolPush()
+	defer objc.poolPop(pool)
+	val td = objc.sendClass("MTLTextureDescriptor", "texture2DDescriptorWithPixelFormat:width:height:mipmapped:", objc.num(80), objc.num(w), objc.num(h), objc.flag(false)).id()
+	// Shared storage; render target and shader read.
+	objc.send(td, "setStorageMode:", objc.num(0))
+	objc.send(td, "setUsage:", objc.num(5))
+	val tex = objc.send(m.device, "newTextureWithDescriptor:", objc.obj(td)).id()
+	val cmd = m.encodeTo(tex, prims, scale, bg, t)
+	objc.send(cmd, "commit")
+	objc.send(cmd, "waitUntilCompleted")
+	val pix = make([]byte, 4 * w * h)
+	val region = []int([0, 0, 0, w, h, 1])
+	objc.send(tex, "getBytes:bytesPerRow:fromRegion:mipmapLevel:", objc.bytes(pix), objc.num(4 * w), objc.ints(region), objc.num(0))
+	runtime.KeepAlive(region)
+	objc.release(tex)
+	// BGRA to RGBA.
+	for i in w * h {
+		val b = pix[4 * i]
+		pix[4 * i] = pix[4 * i + 2]
+		pix[4 * i + 2] = b
+	}
+	return pix
 }
 
 // newMetalRenderer returns a renderer drawing into a new CAMetalLayer,
@@ -542,11 +678,9 @@ fn newMetalRenderer() Result<*MetalRenderer, error> {
 	// BGRA8Unorm, blending premultiplied colors: one, one minus source
 	// alpha.
 	objc.send(att, "setPixelFormat:", objc.num(80))
-	objc.send(att, "setBlendingEnabled:", objc.flag(true))
-	objc.send(att, "setSourceRGBBlendFactor:", objc.num(1))
-	objc.send(att, "setSourceAlphaBlendFactor:", objc.num(1))
-	objc.send(att, "setDestinationRGBBlendFactor:", objc.num(5))
-	objc.send(att, "setDestinationAlphaBlendFactor:", objc.num(5))
+	// Blending is the shader's (programmable, reading the destination in
+	// raster order): blend modes need it.
+	objc.send(att, "setBlendingEnabled:", objc.flag(false))
 	errObj = objc.Nil
 	val pipeline = objc.send(device, "newRenderPipelineStateWithDescriptor:error:", objc.obj(desc), objc.idPtr(&errObj)).id()
 	objc.release(desc)

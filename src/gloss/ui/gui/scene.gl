@@ -6,32 +6,87 @@ package gui
 
 import "math"
 
-// A ClipBox is a rounded rectangle drawing is clipped to, in points on
-// the screen.
+// An Affine is a 2D transform: a point p goes to s·r·p + (tx, ty), with r
+// a 2×2 matrix (a, b, c, d: x' = a x + c y, y' = b x + d y) of rotation and
+// skew, and s a scale.
+struct Affine {
+	s  f64
+	r  [4]f64
+	tx f64
+	ty f64
+
+	fn pt(x, y f64) (f64, f64) {
+		return self.s * (self.r[0] * x + self.r[2] * y) + self.tx, self.s * (self.r[1] * x + self.r[3] * y) + self.ty
+	}
+
+	// vec transforms a vector (no translation).
+	fn vec(x, y f64) (f64, f64) {
+		return self.s * (self.r[0] * x + self.r[2] * y), self.s * (self.r[1] * x + self.r[3] * y)
+	}
+
+	// then returns the transform of an element's own transform within
+	// this one: scaled by sc and turned by ro around the origin (ox, oy),
+	// then moved by (dx, dy), in the element's parent's layout points.
+	fn then(ox, oy, dx, dy, sc f64, ro [4]f64) Affine {
+		val r = matMul(self.r, ro)
+		// p ↦ O + d + sc·ro·(p − O), then self.
+		val qx = ox + dx - sc * (ro[0] * ox + ro[2] * oy)
+		val qy = oy + dy - sc * (ro[1] * ox + ro[3] * oy)
+		val tx, ty = self.pt(qx, qy)
+		return Affine(s: self.s * sc, r: r, tx: tx, ty: ty)
+	}
+
+	fn plain() bool {
+		return self.r[0] == 1 && self.r[1] == 0 && self.r[2] == 0 && self.r[3] == 1
+	}
+}
+
+fn identity() Affine {
+	return Affine(s: 1, r: [1, 0, 0, 1], tx: 0, ty: 0)
+}
+
+fn matMul(a, b [4]f64) [4]f64 {
+	return [a[0] * b[0] + a[2] * b[1], a[1] * b[0] + a[3] * b[1], a[0] * b[2] + a[2] * b[3], a[1] * b[2] + a[3] * b[3]]
+}
+
+// turn returns the matrix of a rotation by deg degrees (clockwise, y
+// down) and a skew by kx, ky degrees.
+fn turn(deg, kx, ky f64) [4]f64 {
+	val t = deg * math.pi / 180
+	val rot [4]f64 = [math.cos(t), math.sin(t), -math.sin(t), math.cos(t)]
+	if kx == 0 && ky == 0 {
+		return rot
+	}
+	return matMul(rot, [1, math.tan(ky * math.pi / 180), math.tan(kx * math.pi / 180), 1])
+}
+
+// A ClipBox is a rounded rectangle drawing is clipped to: x, y, w, h on
+// the screen when m is the identity; m turns it around its center.
 struct ClipBox {
 	x     f64
 	y     f64
 	w     f64
 	h     f64
 	radii [4]f64
+	m     [4]f64
 	layer int // the layer it was made in (1 + its index; 0: none)
 }
 
 // A Ctx is how an element is drawn: the transform from layout points to
-// the screen (scaled by s, then moved by tx, ty), the opacity and the
-// clip of its ancestors.
+// the screen, the opacity and the clip of its ancestors.
 struct Ctx {
-	s       f64
-	tx      f64
-	ty      f64
+	a       Affine
 	opacity f64
 	clip    ?ClipBox
 	layer   int // the layer drawing goes into (1 + its index; 0: none)
+	blend   int // a BlendMode's index
 	// The transform as things are now, layers' included: where things are
 	// for the pointer and screen readers.
-	hs  f64
-	htx f64
-	hty f64
+	h Affine
+}
+
+fn rootCtx() Ctx {
+	return Ctx(a: identity(), opacity: 1, clip: None, layer: 0, h: identity())
 }
 
 // A Builder makes the scene of a screen.
@@ -43,25 +98,28 @@ struct Builder {
 	effects bool
 	until   f64
 
-	fn px(c Ctx, x f64) f64 {
-		return x * c.s + c.tx
-	}
-
-	fn py(c Ctx, y f64) f64 {
-		return y * c.s + c.ty
-	}
-
 	// prim returns a primitive of the kind over the rectangle (in layout
 	// points), transformed and clipped by c.
 	fn prim(c Ctx, kind PrimKind, x, y, w, h f64) Prim {
-		var p = Prim(kind: kind, x: self.px(c, x), y: self.py(c, y), w: w * c.s, h: h * c.s, opacity: c.opacity, layer: c.layer)
+		val cx, cy = c.a.pt(x + w / 2, y + h / 2)
+		val sw = w * c.a.s
+		val sh = h * c.a.s
+		var p = Prim(kind: kind, x: cx - sw / 2, y: cy - sh / 2, w: sw, h: sh, m: c.a.r, opacity: c.opacity, layer: c.layer, blend: c.blend)
 		if val Some(cl) = c.clip {
 			p.hasClip = true
 			p.clip = [cl.x, cl.y, cl.w, cl.h]
 			p.clipRadii = cl.radii
+			p.clipM = cl.m
 			p.clipLayer = cl.layer
 		}
 		return p
+	}
+
+	// box returns the clip box of a rectangle in layout points.
+	fn boxOf(c Ctx, x, y, w, h f64, r Corners) ClipBox {
+		val cx, cy = c.a.pt(x + w / 2, y + h / 2)
+		val s = c.a.s
+		return ClipBox(x: cx - w * s / 2, y: cy - h * s / 2, w: w * s, h: h * s, radii: [r.tl * s, r.tr * s, r.br * s, r.bl * s], m: c.a.r, layer: c.layer)
 	}
 
 	// shape adds a box.
@@ -77,12 +135,16 @@ struct Builder {
 		if fp.kind == paintNone && (border <= 0 || bp.kind == paintNone) {
 			return
 		}
-		var p = self.prim(c, PrimKind.Shape, x, y, w, h)
-		p.radii = [r.tl * c.s, r.tr * c.s, r.br * c.s, r.bl * c.s]
+		var cc = c
+		if rotate != 0 {
+			cc = Ctx(...c, a: c.a.then(x + w / 2, y + h / 2, 0, 0, 1, turn(rotate, 0, 0)))
+		}
+		var p = self.prim(cc, PrimKind.Shape, x, y, w, h)
+		val k = c.a.s
+		p.radii = [r.tl * k, r.tr * k, r.br * k, r.bl * k]
 		p.corner = cornerIndex(corner)
-		p.rotate = rotate * math.pi / 180
 		p.fill = fp
-		p.border = border * c.s
+		p.border = border * k
 		p.borderPaint = bp
 		p.borderStyle = styleIndex(style)
 		self.prims.push(p)
@@ -90,6 +152,35 @@ struct Builder {
 			// An effect changes with the time: the frame animates.
 			self.effects = true
 		}
+	}
+
+	// sides adds a box's border of a width (and color) per side.
+	mut fn sides(c Ctx, e *Elem, bs Edges) {
+		if c.opacity <= 0.002 {
+			return
+		}
+		var cols List<Color>
+		if val Some(cs) = e.style.sideColors {
+			cols = cs
+		}
+		if len(cols) == 0 {
+			cols = [match e.vis.borderFill {
+				Solid(x) => x,
+				_ => self.screen.theme.border,
+			}]
+		}
+		var p = self.prim(c, PrimKind.Shape, e.x, e.y, e.w, e.h)
+		val k = c.a.s
+		val r = e.vis.radii
+		p.radii = [r.tl * k, r.tr * k, r.br * k, r.bl * k]
+		p.corner = cornerIndex(e.style.corner)
+		p.sides = true
+		p.borders = [bs.top * k, bs.right * k, bs.bottom * k, bs.left * k]
+		p.borderPaint = Paint(kind: paintSolid, n: 4)
+		for i in 4 {
+			p.borderPaint.colors[i] = premul(cols[min(i, len(cols) - 1)])
+		}
+		self.prims.push(p)
 	}
 
 	// rect adds a plain box of a color.
@@ -112,23 +203,26 @@ struct Builder {
 		}
 		if s.inset {
 			var p = self.prim(c, PrimKind.InsetShadow, x + s.x + s.spread, y + s.y + s.spread, w - 2 * s.spread, h - 2 * s.spread)
-			val shrink = (v f64) => math.max(0, v - s.spread) * c.s
+			val shrink = (v f64) => math.max(0, v - s.spread) * c.a.s
 			p.radii = [shrink(r.tl), shrink(r.tr), shrink(r.br), shrink(r.bl)]
 			// Clipped to the box (and its ancestors' clip, roughly).
+			val b = self.boxOf(c, x, y, w, h, r)
 			p.hasClip = true
-			p.clip = [self.px(c, x), self.py(c, y), w * c.s, h * c.s]
-			p.clipRadii = [r.tl * c.s, r.tr * c.s, r.br * c.s, r.bl * c.s]
+			p.clip = [b.x, b.y, b.w, b.h]
+			p.clipRadii = b.radii
+			p.clipM = b.m
+			p.clipLayer = b.layer
 			p.fill = paintOf(Fill.Solid(s.color), 1)
-			p.blur = s.blur * c.s
+			p.blur = s.blur * c.a.s
 			self.prims.push(p)
 			return
 		}
 		var p = self.prim(c, PrimKind.Shadow, x + s.x - s.spread, y + s.y - s.spread, w + 2 * s.spread, h + 2 * s.spread)
-		val grow = (v f64) => (v + s.spread) * c.s
+		val grow = (v f64) => (v + s.spread) * c.a.s
 		p.radii = [grow(r.tl), grow(r.tr), grow(r.br), grow(r.bl)]
 		p.corner = cornerIndex(corner)
 		p.fill = paintOf(Fill.Solid(s.color), 1)
-		p.blur = s.blur * c.s
+		p.blur = s.blur * c.a.s
 		self.prims.push(p)
 	}
 
@@ -146,34 +240,38 @@ struct Builder {
 		val sh = cache.shape(s, f)
 		val _, base = cache.lineHeight(f)
 		val k = self.scale
-		val unscaled = math.abs(c.s - 1) < 1e-6
-		val bx = self.px(c, x)
-		var by = self.py(c, y + base)
-		if unscaled {
-			by = math.round(by * k) / k
-		}
 		val tint = paintOf(Fill.Solid(color), 1)
-		for g in sh.glyphs {
-			val gx = (bx + g.x * c.s) * k
-			var sub = 0
-			var ix = gx
-			if unscaled {
-				ix = math.floor(gx)
-				sub = min(3, int((gx - ix) * 4))
-			}
-			val gi = cache.glyph(g.font, g.id, sub, k)
-			if val Some(img) = gi.image {
-				var p = Prim(kind: PrimKind.Text, opacity: c.opacity, layer: c.layer)
-				p.x = (ix + gi.ox * c.s) / k
-				p.y = by + gi.oy * c.s / k
-				p.w = f64(img.w) / k * c.s
-				p.h = f64(img.h) / k * c.s
-				if val Some(cl) = c.clip {
-					p.hasClip = true
-					p.clip = [cl.x, cl.y, cl.w, cl.h]
-					p.clipRadii = cl.radii
-					p.clipLayer = cl.layer
+		if c.a.plain() && math.abs(c.a.s - 1) < 1e-6 {
+			// Unscaled: each glyph to a quarter pixel, on a whole-pixel
+			// baseline.
+			val bx, by0 = c.a.pt(x, y + base)
+			val by = math.round(by0 * k) / k
+			for g in sh.glyphs {
+				val gx = (bx + g.x) * k
+				val ix = math.floor(gx)
+				val sub = min(3, int((gx - ix) * 4))
+				val gi = cache.glyph(g.font, g.id, sub, k)
+				if val Some(img) = gi.image {
+					var p = Prim(kind: PrimKind.Text, x: (ix + gi.ox) / k, y: by + gi.oy / k, w: f64(img.w) / k, h: f64(img.h) / k, m: c.a.r, opacity: c.opacity, layer: c.layer, blend: c.blend)
+					if val Some(cl) = c.clip {
+						p.hasClip = true
+						p.clip = [cl.x, cl.y, cl.w, cl.h]
+						p.clipRadii = cl.radii
+						p.clipM = cl.m
+						p.clipLayer = cl.layer
+					}
+					p.fill = tint
+					p.image = Some(img)
+					self.prims.push(p)
 				}
+			}
+			return
+		}
+		// Scaled or turned: glyphs in layout points, transformed.
+		for g in sh.glyphs {
+			val gi = cache.glyph(g.font, g.id, 0, k)
+			if val Some(img) = gi.image {
+				var p = self.prim(c, PrimKind.Text, x + g.x + gi.ox / k, y + base + gi.oy / k, f64(img.w) / k, f64(img.h) / k)
 				p.fill = tint
 				p.image = Some(img)
 				self.prims.push(p)
@@ -183,13 +281,17 @@ struct Builder {
 
 	// clipTo returns c clipped to the box, in layout points.
 	fn clipTo(c Ctx, x, y, w, h f64, r Corners) Ctx {
-		var b = ClipBox(x: self.px(c, x), y: self.py(c, y), w: w * c.s, h: h * c.s, radii: [r.tl * c.s, r.tr * c.s, r.br * c.s, r.bl * c.s], layer: c.layer)
+		var b = self.boxOf(c, x, y, w, h, r)
 		if val Some(o) = c.clip {
+			if !(c.a.plain() && mat(o.m) == [1.0, 0.0, 0.0, 1.0]) {
+				// Turned: the inner box only (an approximation).
+				return Ctx(...c, clip: Some(b))
+			}
 			val x0 = math.max(b.x, o.x)
 			val y0 = math.max(b.y, o.y)
 			val x1 = math.min(b.x + b.w, o.x + o.w)
 			val y1 = math.min(b.y + b.h, o.y + o.h)
-			b = ClipBox(x: x0, y: y0, w: math.max(0, x1 - x0), h: math.max(0, y1 - y0), radii: b.radii, layer: b.layer)
+			b = ClipBox(x: x0, y: y0, w: math.max(0, x1 - x0), h: math.max(0, y1 - y0), radii: b.radii, m: b.m, layer: b.layer)
 		}
 		return Ctx(...c, clip: Some(b))
 	}
@@ -201,44 +303,42 @@ struct Builder {
 		}
 		e.shown = true
 		val v = e.vis
-		// The element's own transform: scaled around its center, moved.
-		val cx = e.x + e.w / 2
-		val cy = e.y + e.h / 2
+		// The element's own transform: scaled and turned around its
+		// origin (its center, unless set), then moved.
+		val ox = e.x + e.w * e.style.originX
+		val oy = e.y + e.h * e.style.originY
 		var sc = v.scale
 		if e.role == Role.Button || (e.role == Role.Box && e.onPress.isSome()) {
 			sc *= 1 - 0.035 * e.knob
 		}
+		val ro = turn(v.rotate, v.skewX, v.skewY)
 		val dim = switch { case e.disabled: 0.45; default: 1.0 }
-		val now = Ctx(...parent,
-			s: parent.s * sc,
-			tx: parent.tx + parent.s * (cx * (1 - sc) + v.dx),
-			ty: parent.ty + parent.s * (cy * (1 - sc) + v.dy),
-			opacity: parent.opacity * clamp01(v.opacity) * dim,
-		)
-		// Where it is now, for the pointer and screen readers.
-		val hs = parent.hs * sc
-		val htx = parent.htx + parent.hs * (cx * (1 - sc) + v.dx)
-		val hty = parent.hty + parent.hs * (cy * (1 - sc) + v.dy)
-		e.vx = e.x * hs + htx
-		e.vy = e.y * hs + hty
-		e.vw = e.w * hs
-		e.vh = e.h * hs
-		var c = Ctx(...now, hs: hs, htx: htx, hty: hty)
+		val ha = parent.h.then(ox, oy, v.dx, v.dy, sc, ro)
+		// Where it is now, for the pointer and screen readers: the box
+		// around its corners.
+		val x0, y0, x1, y1 = cornersBox(ha, e.x, e.y, e.w, e.h)
+		e.vx = x0
+		e.vy = y0
+		e.vw = x1 - x0
+		e.vh = y1 - y0
+		val blend = switch { case e.style.blend == BlendMode.Normal: parent.blend; default: blendIndex(e.style.blend) }
+		var c = Ctx(...parent, a: parent.a.then(ox, oy, v.dx, v.dy, sc, ro), opacity: parent.opacity * clamp01(v.opacity) * dim, h: ha, blend: blend)
 		e.composited = false
 		if e.animating && composable(e.from, e.to) {
 			// A layer: the renderer animates its transform and opacity
 			// from the transition itself, without the main thread.
 			val tr = e.style.transition ?? transition(0.25)
 			val press = sc / v.scale
-			val from = lookOf(e.from, parent.s)
-			val to = lookOf(e.to, parent.s)
+			val from = lookOf(e.from, parent.a)
+			val to = lookOf(e.to, parent.a)
+			val lx, ly = parent.a.pt(ox, oy)
 			self.layers.push(Layer(
-				parent: parent.layer - 1, cx: self.px(parent, cx), cy: self.py(parent, cy),
+				parent: parent.layer - 1, cx: lx, cy: ly, skew: [v.skewX, v.skewY],
 				from: LayerLook(...from, scale: from.scale * press), to: LayerLook(...to, scale: to.scale * press),
 				t0: e.t0, delay: tr.delay, dur: tr.duration, easing: tr.easing,
 			))
 			self.until = math.max(self.until, e.t0 + tr.delay + tr.duration)
-			c = Ctx(...parent, opacity: parent.opacity * dim, layer: len(self.layers), hs: hs, htx: htx, hty: hty)
+			c = Ctx(...parent, opacity: parent.opacity * dim, layer: len(self.layers), h: ha, blend: blend)
 			e.composited = true
 		}
 		val th = self.screen.theme
@@ -267,6 +367,11 @@ struct Builder {
 			Progress => self.progress(e, c, th),
 			Select => self.select(e, c, th),
 			Segmented => self.segmented(e, c, th),
+		}
+		if val Some(o) = e.style.outline {
+			val g = o.offset + o.width
+			val r = e.vis.radii
+			self.shape(c, e.x - g, e.y - g, e.w + 2 * g, e.h + 2 * g, Corners(tl: r.tl + g, tr: r.tr + g, br: r.br + g, bl: r.bl + g), Fill.None, o.width, Fill.Solid(o.color), o.style, e.style.corner, 0)
 		}
 		if e.focused() && e.role != Role.Input {
 			self.focusRing(e, c, th)
@@ -310,7 +415,7 @@ struct Builder {
 		if e.onPress.isSome() && e.hovered() {
 			fill = brighten(fill, 0.04)
 		}
-		self.shape(c, e.x, e.y, e.w, e.h, v.radii, fill, 0, Fill.None, BorderStyle.Solid, e.style.corner, v.rotate)
+		self.shape(c, e.x, e.y, e.w, e.h, v.radii, fill, 0, Fill.None, BorderStyle.Solid, e.style.corner, 0)
 		self.insetShadows(e, c)
 		self.ripples(e, c, e.color())
 		var inner = c
@@ -325,8 +430,10 @@ struct Builder {
 			self.element(k, inner)
 		}
 		// The border goes over the children (as a clip's edge).
-		if v.border > 0 {
-			self.shape(c, e.x, e.y, e.w, e.h, v.radii, Fill.None, v.border, v.borderFill, e.style.borderStyle, e.style.corner, v.rotate)
+		if val Some(bs) = e.style.borders {
+			self.sides(c, e, bs)
+		} else if v.border > 0 {
+			self.shape(c, e.x, e.y, e.w, e.h, v.radii, Fill.None, v.border, v.borderFill, e.style.borderStyle, e.style.corner, 0)
 		}
 		if e.role == Role.Scroll && e.contentH > e.h {
 			// The scroll bar, fading out after scrolling.
@@ -410,7 +517,7 @@ struct Builder {
 		if isNoFill(border) {
 			border = Fill.Solid(th.border.alpha(0.5))
 		}
-		self.shape(c, e.x, e.y, e.w, e.h, r, self.controlFill(e, th.control), math.max(e.vis.border, 0.5), border, e.style.borderStyle, e.style.corner, e.vis.rotate)
+		self.shape(c, e.x, e.y, e.w, e.h, r, self.controlFill(e, th.control), math.max(e.vis.border, 0.5), border, e.style.borderStyle, e.style.corner, 0)
 		self.ripples(e, c, e.color())
 		val f = e.font()
 		val label = e.inlineText()
@@ -629,7 +736,8 @@ struct Builder {
 		val k = ease(Easing.EaseOut, clamp01((self.screen.now - self.screen.openT0) / 0.15))
 		val x, y, w, h = menuRect(e)
 		val s = 0.96 + 0.04 * k
-		val c = Ctx(s: s, tx: (x + w / 2) * (1 - s), ty: y * (1 - s), opacity: k, clip: None, layer: 0, hs: s, htx: (x + w / 2) * (1 - s), hty: y * (1 - s))
+		val af = identity().then(x + w / 2, y, 0, 0, s, [1, 0, 0, 1])
+		val c = Ctx(a: af, opacity: k, clip: None, layer: 0, h: af)
 		val r = corners(9)
 		self.shadow(c, x, y, w, h, r, Shadow(x: 0, y: 8, blur: 24, spread: 0, color: th.shadow.alpha(1.4), inset: false), CornerShape.Round)
 		self.shape(c, x, y, w, h, r, Fill.Solid(th.surface), 0.5, Fill.Solid(th.border), BorderStyle.Solid, CornerShape.Round, 0)
@@ -766,4 +874,20 @@ fn drawOrder(e *Elem) List<*Elem> {
 		out[j + 1] = x
 	}
 	return out
+}
+
+// cornersBox returns the box around a rectangle's corners, transformed.
+fn cornersBox(a Affine, x, y, w, h f64) (f64, f64, f64, f64) {
+	var x0 = 1e18
+	var y0 = 1e18
+	var x1 = -1e18
+	var y1 = -1e18
+	for i in 4 {
+		val px, py = a.pt(x + w * f64(i % 2), y + h * f64(i / 2))
+		x0 = math.min(x0, px)
+		y0 = math.min(y0, py)
+		x1 = math.max(x1, px)
+		y1 = math.max(y1, py)
+	}
+	return x0, y0, x1, y1
 }
