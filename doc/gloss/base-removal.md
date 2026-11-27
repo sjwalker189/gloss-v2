@@ -1,0 +1,62 @@
+# Removing the base layer
+
+The base layer is Go's standard library translated to Gloss with Go's rules
+(src/archive, src/bytes, ..., src/vendor). The decision (2026-11-27): delete
+it, except the runtime, replacing what Gloss uses with Gloss.
+
+## What stays: the runtime layer
+
+The runtime and what it is built on (`gloss list -deps runtime reflect
+syscall`): runtime and runtime/*, reflect, syscall, sync, sync/atomic,
+errors, iter, math, math/bits, strconv, unicode, unicode/utf8, unsafe and
+the internal/* packages they import (abi, bytealg, cpu, goarch, ...): 43
+packages. Gloss's own packages reach the operating system through syscall
+and the runtime's hooks (os.runtime_args, syscall.runtime_envs, time.Sleep,
+os/signal.signal_enable, internal/poll.runtime_poll*), never through the
+rest of the base layer.
+
+## What goes: 294 packages, 234 of them in use
+
+`gloss list -deps -test gloss/... cmd/...` minus the runtime layer: 188 are
+used by the library (`gloss/...`, mostly through facades: http over
+net/http, json over encoding/base64, testing, gloss/sys over os, time,
+io/fs and os/signal) and 46 more only by the toolchain.
+
+| Group | Packages | Replacement |
+|---|---|---|
+| Operating system | os, os/exec, os/signal, io/fs, path/filepath, internal/poll, internal/syscall/unix, time | a native OS layer in gloss/sys over syscall and the runtime's hooks; fs, os, process, time and io on it |
+| Tests | testing, testing/internal/testdeps, internal/testlog | a native testing package, and the test main `gloss test` writes |
+| Network | net, net/netip, net/url, net/textproto, net/http (+ http2, httptrace, ...), x/net | native sockets on the OS layer and the runtime's poller; native HTTP/1.1; DNS; TLS from the ported crypto |
+| Libraries | bufio, bytes, strings, sort, slices, maps, container/*, compress/*, hash/*, encoding/*, regexp, math/big, math/rand, text/*, html, image/*, mime/*, uuid, crypto/*, x/crypto, x/text | the Gloss ports of the `stdlib` branch (glosstool port + idiom pass), brought up to date, under gloss/std (internal where the v2 API covers them) |
+| Toolchain only | go/*, debug/*, archive/zip, flag, internal/buildcfg, pkgbits, exportdata, platform, gover, goversion, txtar, diff, profile, xcoff, zstd, ... | moved into cmd/glossc/internal as part of the compiler's own translated code; the go command's module download (net/http, crypto/tls, x509, zip) removed, as Gloss has no modules |
+
+Then the compiler and tools import the v2 library (fs, os, process, text,
+cli, json, regex, ...) or their own internal packages instead of
+`golang/P`; the Go-shaped gloss/std ports (fmt, strings, strconv, ...) go
+once nothing uses them; `golang/` imports and the base layer's
+directories are deleted.
+
+## Stages
+
+1. Native OS layer in gloss/sys; fs, os, process, io, time on it.
+2. Native testing.
+3. Network: sockets, DNS, HTTP/1.1; TLS with ported crypto.
+4. Libraries from the `stdlib` branch ports.
+5. Toolchain: internal copies, module download removed, call sites moved
+   to the v2 library.
+6. Delete the base layer outside the runtime layer, and the `golang/`
+   import prefix.
+
+Progress is measured by the number of base packages outside the runtime
+layer that `gloss/...` and `cmd/...` still depend on: 234 at the start.
+
+## Status
+
+| Stage | State |
+|---|---|
+| 1 | done: gloss/sys/host (args, env, files, directories, processes, signals, clocks, build info) over syscall and runtime hooks; io, fs, os, process and time native on it (time with its own TZif and POSIX TZ zones); context deadlines are monotonic (Mono). Bridges left for stage 3: io/io_go.gl, sync.toGoContext. glossc fixes found on the way: match as a switch-expression arm, conversions of switch/match values, importcfg packagefile before importmap, struct field tags |
+| 2 | |
+| 3 | |
+| 4 | |
+| 5 | |
+| 6 | |

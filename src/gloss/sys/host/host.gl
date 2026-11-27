@@ -1,0 +1,466 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package host is the operating system as the standard library sees it:
+// files, directories, processes, the environment, signals and clocks,
+// through syscall and the runtime's hooks only (doc/gloss/base-removal.md).
+// Its calls return the system's error number, which fs, os and process
+// turn into their own errors.
+package host
+
+import (
+	"syscall"
+	"unsafe"
+)
+
+// An Errno is a system error number; 0 is success.
+pub type Errno = syscall.Errno
+
+pub const (
+	ENOENT = syscall.ENOENT
+	EEXIST = syscall.EEXIST
+	EACCES = syscall.EACCES
+	EPERM = syscall.EPERM
+	ENOTDIR = syscall.ENOTDIR
+	EISDIR = syscall.EISDIR
+	ENOTEMPTY = syscall.ENOTEMPTY
+	EINTR = syscall.EINTR
+	EAGAIN = syscall.EAGAIN
+	EXDEV = syscall.EXDEV
+	EINVAL = syscall.EINVAL
+	EBADF = syscall.EBADF
+	EPIPE = syscall.EPIPE
+)
+
+fn errnoOf(err error) Errno {
+	if err == nil {
+		return 0
+	}
+	if val e, ok = err.(syscall.Errno); ok {
+		return e
+	}
+	return syscall.EINVAL
+}
+
+// The program
+
+//gloss:linkname runtimeArgs os.runtime_args
+fn runtimeArgs() []string
+
+//gloss:linkname beforeExit os.runtime_beforeExit
+fn beforeExit(code int)
+
+var argsCache []string = runtimeArgs()
+
+// args returns the program's command line, its name first.
+pub fn args() []string { return argsCache }
+
+// exit ends the program with the status code, as os.Exit does.
+pub fn exit(code int) {
+	beforeExit(code)
+	syscall.Exit(code)
+}
+
+// getenv returns the environment variable key, and whether it is set.
+pub fn getenv(key string) (string, bool) { return syscall.Getenv(key) }
+
+// setenv sets the environment variable key.
+pub fn setenv(key string, value string) Errno { return errnoOf(syscall.Setenv(key, value)) }
+
+// unsetenv removes the environment variable key.
+pub fn unsetenv(key string) Errno { return errnoOf(syscall.Unsetenv(key)) }
+
+// environ returns the environment as key=value strings.
+pub fn environ() []string { return syscall.Environ() }
+
+// getpid returns the process ID.
+pub fn getpid() int { return syscall.Getpid() }
+
+// getwd returns the working directory.
+pub fn getwd() (string, Errno) {
+	if val pwd, ok = getenv("PWD"); ok && len(pwd) > 0 && pwd[0] == '/' {
+		// $PWD names the working directory if it is the same file as ".".
+		val a, e1 = stat(pwd)
+		val b, e2 = stat(".")
+		if e1 == 0 && e2 == 0 && a.dev == b.dev && a.ino == b.ino {
+			return pwd, 0
+		}
+	}
+	val wd, err = syscall.Getwd()
+	return wd, errnoOf(err)
+}
+
+// chdir changes the working directory.
+pub fn chdir(dir string) Errno { return errnoOf(syscall.Chdir(dir)) }
+
+// Files
+
+pub const (
+	O_RDONLY = syscall.O_RDONLY
+	O_WRONLY = syscall.O_WRONLY
+	O_RDWR = syscall.O_RDWR
+	O_APPEND = syscall.O_APPEND
+	O_CREATE = syscall.O_CREAT
+	O_EXCL = syscall.O_EXCL
+	O_TRUNC = syscall.O_TRUNC
+)
+
+// open opens the file at path, retrying when a signal interrupts it.
+pub fn open(path string, flags int, perm u32) (int, Errno) {
+	for {
+		val fd, err = syscall.Open(path, flags | syscall.O_CLOEXEC, perm)
+		if err == syscall.EINTR {
+			continue
+		}
+		return fd, errnoOf(err)
+	}
+}
+
+// read reads into buf: the number of bytes (0 at the end), retrying when
+// a signal interrupts it.
+pub fn read(fd int, buf []u8) (int, Errno) {
+	for {
+		val n, err = syscall.Read(fd, buf)
+		if err == syscall.EINTR {
+			continue
+		}
+		if n < 0 {
+			return 0, errnoOf(err)
+		}
+		return n, errnoOf(err)
+	}
+}
+
+// write writes all of data.
+pub fn write(fd int, data []u8) (int, Errno) {
+	var done = 0
+	for done < len(data) {
+		val n, err = syscall.Write(fd, data[done:])
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return done, errnoOf(err)
+		}
+		done += n
+	}
+	return done, 0
+}
+
+// close closes fd.
+pub fn close(fd int) Errno { return errnoOf(syscall.Close(fd)) }
+
+// seek sets fd's offset: from the start (whence 0), the current offset
+// (1) or the end (2).
+pub fn seek(fd int, offset i64, whence int) (i64, Errno) {
+	val off, err = syscall.Seek(fd, offset, whence)
+	return off, errnoOf(err)
+}
+
+// fsync flushes fd's data to the disk.
+pub fn fsync(fd int) Errno { return errnoOf(syscall.Fsync(fd)) }
+
+// truncate sets the size of the open file fd.
+pub fn truncate(fd int, size i64) Errno { return errnoOf(syscall.Ftruncate(fd, size)) }
+
+// pipe returns the reading and writing ends of a new pipe.
+pub fn pipe() (int, int, Errno) {
+	var p [2]int
+	if val err = syscall.Pipe(p[:]); err != nil {
+		return -1, -1, errnoOf(err)
+	}
+	syscall.CloseOnExec(p[0])
+	syscall.CloseOnExec(p[1])
+	return p[0], p[1], 0
+}
+
+// The kinds of file a Stat describes.
+pub const (
+	KindFile = 0
+	KindDir = 1
+	KindSymlink = 2
+	KindOther = 3
+)
+
+// What stat says about a file.
+pub struct Stat {
+	pub kind int
+	pub perm u32
+	pub size i64
+	pub modNanos i64 // since 1970-01-01T00:00:00Z
+	pub dev u64
+	pub ino u64
+}
+
+fn kindOf(mode u32) int {
+	return switch mode & syscall.S_IFMT {
+	case syscall.S_IFREG: KindFile
+	case syscall.S_IFDIR: KindDir
+	case syscall.S_IFLNK: KindSymlink
+	default: KindOther
+	}
+}
+
+// stat describes the file at path, following symbolic links.
+pub fn stat(path string) (Stat, Errno) {
+	var st syscall.Stat_t
+	for {
+		val err = syscall.Stat(path, &st)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return Stat(), errnoOf(err)
+		}
+		return statOf(&st), 0
+	}
+}
+
+// lstat describes the file at path, not following a symbolic link.
+pub fn lstat(path string) (Stat, Errno) {
+	var st syscall.Stat_t
+	for {
+		val err = syscall.Lstat(path, &st)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return Stat(), errnoOf(err)
+		}
+		return statOf(&st), 0
+	}
+}
+
+// fstat describes the open file fd.
+pub fn fstat(fd int) (Stat, Errno) {
+	var st syscall.Stat_t
+	if val err = syscall.Fstat(fd, &st); err != nil {
+		return Stat(), errnoOf(err)
+	}
+	return statOf(&st), 0
+}
+
+// readDir returns the names in the directory at path (not . and ..).
+pub fn readDir(path string) ([]string, Errno) {
+	val fd, e = open(path, O_RDONLY | syscall.O_DIRECTORY, 0)
+	if e != 0 {
+		return nil, e
+	}
+	defer Close(fd)
+	var names []string
+	val buf = make([]u8, 8192)
+	for {
+		val n, err = syscall.ReadDirent(fd, buf)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return names, errnoOf(err)
+		}
+		if n <= 0 {
+			break
+		}
+		_, _, names = syscall.ParseDirent(buf[:n], -1, names)
+	}
+	return names, 0
+}
+
+// mkdir makes a directory.
+pub fn mkdir(path string, perm u32) Errno { return errnoOf(syscall.Mkdir(path, perm)) }
+
+// rmdir removes an empty directory.
+pub fn rmdir(path string) Errno { return errnoOf(syscall.Rmdir(path)) }
+
+// unlink removes a file.
+pub fn unlink(path string) Errno { return errnoOf(syscall.Unlink(path)) }
+
+// rename renames from to to.
+pub fn rename(from string, to string) Errno { return errnoOf(syscall.Rename(from, to)) }
+
+// readlink returns the target of the symbolic link at path.
+pub fn readlink(path string) (string, Errno) {
+	var size = 128
+	for {
+		val buf = make([]u8, size)
+		val n, err = syscall.Readlink(path, buf)
+		if err != nil {
+			return "", errnoOf(err)
+		}
+		if n < size {
+			return string(buf[:n]), 0
+		}
+		size *= 2
+	}
+}
+
+// symlink makes a symbolic link at link to target.
+pub fn symlink(target string, link string) Errno { return errnoOf(syscall.Symlink(target, link)) }
+
+// chmod sets the permissions of the file at path.
+pub fn chmod(path string, perm u32) Errno { return errnoOf(syscall.Chmod(path, perm)) }
+
+// tempDir returns the directory for temporary files.
+pub fn tempDir() string {
+	if val d, ok = getenv("TMPDIR"); ok && d != "" {
+		return d
+	}
+	return "/tmp"
+}
+
+// Processes
+
+// What a process's end was.
+pub struct Exit {
+	// code is the exit status, or -1 if a signal ended it.
+	pub code int
+	// signal is the signal that ended it, or 0.
+	pub signal int
+}
+
+// spawn starts the program at path with argv (its name first), env
+// (key=value) and the working directory dir ("" for this one), and with
+// fds as its standard input, output and error.
+pub fn spawn(path string, argv []string, env []string, dir string, fds [3]int) (int, Errno) {
+	val attr = &syscall.ProcAttr(Dir: dir, Env: env, Files: []uintptr([uintptr(fds[0]), uintptr(fds[1]), uintptr(fds[2])]), Sys: nil)
+	val pid, err = syscall.ForkExec(path, argv, attr)
+	return pid, errnoOf(err)
+}
+
+// wait waits for the process pid to end.
+pub fn wait(pid int) (Exit, Errno) {
+	var status syscall.WaitStatus
+	for {
+		val _, err = syscall.Wait4(pid, &status, 0, nil)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return Exit(code: -1, signal: 0), errnoOf(err)
+		}
+		if status.Signaled() {
+			return Exit(code: -1, signal: int(status.Signal())), 0
+		}
+		return Exit(code: status.ExitStatus(), signal: 0), 0
+	}
+}
+
+// kill sends the signal sig to the process pid.
+pub fn kill(pid int, sig int) Errno { return errnoOf(syscall.Kill(pid, syscall.Signal(sig))) }
+
+// lookPath returns the path of the program name: name itself if it holds a
+// slash, else the first executable file of that name on $PATH.
+pub fn lookPath(name string) (string, Errno) {
+	if hasSlash(name) {
+		return name, executable(name)
+	}
+	val path, _ = getenv("PATH")
+	var start = 0
+	for var i = 0; i <= len(path); i++ {
+		if i == len(path) || path[i] == ':' {
+			var dir = path[start:i]
+			if dir == "" {
+				dir = "."
+			}
+			val p = dir + "/" + name
+			if executable(p) == 0 {
+				return p, 0
+			}
+			start = i + 1
+		}
+	}
+	return "", ENOENT
+}
+
+fn hasSlash(s string) bool {
+	for i in len(s) {
+		if s[i] == '/' {
+			return true
+		}
+	}
+	return false
+}
+
+fn executable(path string) Errno {
+	val st, e = stat(path)
+	if e != 0 {
+		return e
+	}
+	if st.kind == KindDir || st.perm & 0o111 == 0 {
+		return EACCES
+	}
+	return 0
+}
+
+// Signals
+
+//gloss:linkname signalEnable os/signal.signal_enable
+fn signalEnable(sig u32)
+
+//gloss:linkname signalDisable os/signal.signal_disable
+fn signalDisable(sig u32)
+
+//gloss:linkname signalRecv os/signal.signal_recv
+fn signalRecv() u32
+
+pub const (
+	SIGHUP = int(syscall.SIGHUP)
+	SIGINT = int(syscall.SIGINT)
+	SIGKILL = int(syscall.SIGKILL)
+	SIGTERM = int(syscall.SIGTERM)
+	SIGUSR1 = int(syscall.SIGUSR1)
+	SIGUSR2 = int(syscall.SIGUSR2)
+	SIGWINCH = int(syscall.SIGWINCH)
+	SIGPIPE = int(syscall.SIGPIPE)
+)
+
+// notify asks for the signal sig to be delivered to recvSignal instead of
+// taking its default action.
+pub fn notify(sig int) { signalEnable(u32(sig)) }
+
+// stopNotify gives the signal sig its default action back.
+pub fn stopNotify(sig int) { signalDisable(u32(sig)) }
+
+// recvSignal waits for a signal asked for with notify, and returns it.
+// One task at a time may call it.
+pub fn recvSignal() int { return int(signalRecv()) }
+
+// Clocks
+
+//gloss:linkname timeNow time.now
+fn timeNow() (sec i64, nsec i32, mono i64)
+
+//gloss:linkname timeSleep time.Sleep
+fn timeSleep(ns i64)
+
+// wallNanos returns the time since 1970-01-01T00:00:00Z in nanoseconds.
+pub fn wallNanos() i64 {
+	val s, n, _ = timeNow()
+	return s * 1_000_000_000 + i64(n)
+}
+
+// monoNanos returns a monotonic clock in nanoseconds, for measuring.
+pub fn monoNanos() i64 {
+	val _, _, mono = timeNow()
+	return mono
+}
+
+// sleep pauses the calling task for ns nanoseconds.
+pub fn sleep(ns i64) { timeSleep(ns) }
+
+// Build information
+
+//gloss:linkname debugModinfo runtime/debug.modinfo
+fn debugModinfo() string
+
+// buildInfo returns the build information the linker recorded: lines of
+// path, mod, dep and build key=value (runtime/debug's format), or "".
+pub fn buildInfo() string {
+	val s = debugModinfo()
+	if len(s) < 32 {
+		return ""
+	}
+	return s[16:len(s) - 16]
+}
+
+var _ = unsafe.Sizeof(0)

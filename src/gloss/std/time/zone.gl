@@ -1,0 +1,502 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package time
+
+import (
+	"gloss/sys/host"
+	"text"
+)
+
+// A Zone is a time zone: the rules for turning instants into local dates
+// and times. Zones are values; zone(name) reads a zone's rules once.
+pub struct Zone {
+	data *ZoneData
+
+	// name returns the zone's name: "Pacific/Auckland", "UTC", "Local".
+	pub fn name() string { return self.data.name }
+
+	pub fn string() string { return self.data.name }
+
+	// offsetAt returns the zone's offset from UTC, in seconds, at the
+	// instant sec seconds after 1970-01-01T00:00:00Z.
+	fn offsetAt(sec i64) int { return self.data.lookup(sec).offset }
+
+	fn abbrevAt(sec i64) string { return self.data.lookup(sec).abbrev }
+}
+
+// A zone's rules: a fixed offset, or the transitions of a TZif file and
+// the POSIX rule (TZ string) for instants after the last of them.
+struct ZoneData {
+	name string
+	types []ZoneType
+	// transitions[i] starts zone type typeIdx[i].
+	transitions []i64
+	typeIdx []u8
+	rule Option<Rule>
+	fixed ZoneType
+
+	fn lookup(sec i64) ZoneType {
+		if len(self.transitions) == 0 {
+			if val Some(r) = self.rule {
+				return r.lookup(sec)
+			}
+			return self.fixed
+		}
+		if sec < self.transitions[0] {
+			return self.firstStandard()
+		}
+		val last = len(self.transitions) - 1
+		if sec >= self.transitions[last] {
+			if val Some(r) = self.rule {
+				return r.lookup(sec)
+			}
+			return self.types[self.typeIdx[last]]
+		}
+		// The last transition at or before sec.
+		var lo = 0
+		var hi = last
+		for lo < hi {
+			val mid = (lo + hi + 1) / 2
+			if self.transitions[mid] <= sec {
+				lo = mid
+			} else {
+				hi = mid - 1
+			}
+		}
+		return self.types[self.typeIdx[lo]]
+	}
+
+	fn firstStandard() ZoneType {
+		for t in self.types {
+			if !t.dst {
+				return t
+			}
+		}
+		if len(self.types) > 0 {
+			return self.types[0]
+		}
+		return self.fixed
+	}
+}
+
+struct ZoneType {
+	offset int
+	dst bool
+	abbrev string
+}
+
+var utcData = &ZoneData(name: "UTC", types: nil, transitions: nil, typeIdx: nil, rule: None, fixed: ZoneType(0, false, "UTC"))
+
+// utc returns the UTC zone.
+pub fn utc() Zone { return Zone(utcData) }
+
+// fixedZone returns a zone with a fixed offset from UTC, and name.
+pub fn fixedZone(name string, offset Duration) Zone {
+	return Zone(&ZoneData(name: name, types: nil, transitions: nil, typeIdx: nil, rule: None, fixed: ZoneType(int(offset / Second), false, name)))
+}
+
+var zoneCache = make(Map<string, *ZoneData>)
+var localZone Option<Zone> = None
+
+// zone returns the zone with an IANA name, such as "Europe/Paris", read
+// from the system's zone database.
+pub fn zone(name string) Result<Zone, ParseError> {
+	if name == "UTC" || name == "" {
+		return Ok(utc())
+	}
+	if name == "Local" {
+		return Ok(local())
+	}
+	if val Some(d) = zoneCache.get(name) {
+		return Ok(Zone(d))
+	}
+	if text.contains(name, "..") || text.startsWith(name, "/") {
+		return Err(UnknownZone(name))
+	}
+	for dir in zoneDirs() {
+		if val Some(data) = readFile(dir + "/" + name) {
+			if val Some(z) = parseTzif(name, data) {
+				zoneCache[name] = z
+				return Ok(Zone(z))
+			}
+		}
+	}
+	return Err(UnknownZone(name))
+}
+
+fn zoneDirs() List<string> {
+	var dirs List<string> = []
+	if val d, ok = host.getenv("ZONEINFO"); ok && d != "" {
+		dirs.push(d)
+	}
+	dirs.push("/usr/share/zoneinfo", "/usr/share/lib/zoneinfo", "/usr/lib/locale/TZ", "/etc/zoneinfo")
+	return dirs
+}
+
+// local returns the system's zone: $TZ, or /etc/localtime.
+pub fn local() Zone {
+	if val Some(z) = localZone {
+		return z
+	}
+	var z = utc()
+	if val tz, ok = host.getenv("TZ"); ok {
+		val name = text.trimPrefix(tz, ":")
+		if name != "" {
+			if val Ok(found) = zone(name) {
+				z = found
+			} else if val Some(r) = parseRule(name) {
+				z = Zone(&ZoneData(name: name, types: nil, transitions: nil, typeIdx: nil, rule: Some(r), fixed: ZoneType(0, false, "UTC")))
+			}
+		}
+	} else if val Some(data) = readFile("/etc/localtime") {
+		var name = "Local"
+		val target, e = host.readlink("/etc/localtime")
+		if e == 0 {
+			if val Some((_, after)) = text.cutLast(target, "zoneinfo/") {
+				name = after
+			}
+		}
+		if val Some(d) = parseTzif(name, data) {
+			z = Zone(d)
+		}
+	}
+	localZone = Some(z)
+	return z
+}
+
+fn readFile(path string) Option<[]u8> {
+	val fd, e = host.open(path, host.O_RDONLY, 0)
+	if e != 0 {
+		return None
+	}
+	defer host.Close(fd)
+	var out []u8
+	val buf = make([]u8, 8192)
+	for {
+		val n, e2 = host.read(fd, buf)
+		if e2 != 0 {
+			return None
+		}
+		if n == 0 {
+			return Some(out)
+		}
+		out = append(out, buf[:n]...)
+	}
+}
+
+// TZif files (RFC 8536)
+
+struct Tzif {
+	data []u8
+	pos int
+	ok bool
+
+	mut fn bytes(n int) []u8 {
+		if !self.ok || self.pos + n > len(self.data) {
+			self.ok = false
+			return nil
+		}
+		val b = self.data[self.pos:self.pos + n]
+		self.pos += n
+		return b
+	}
+
+	mut fn u32_() u32 {
+		val b = self.bytes(4)
+		if len(b) < 4 {
+			return 0
+		}
+		return u32(b[0]) << 24 | u32(b[1]) << 16 | u32(b[2]) << 8 | u32(b[3])
+	}
+
+	mut fn i64_(wide bool) i64 {
+		if !wide {
+			return i64(i32(self.u32_()))
+		}
+		val hi = u64(self.u32_())
+		val lo = u64(self.u32_())
+		return i64(hi << 32 | lo)
+	}
+}
+
+fn parseTzif(name string, data []u8) Option<*ZoneData> {
+	var r = Tzif(data: data, pos: 0, ok: true)
+	if string(r.bytes(4)) != "TZif" {
+		return None
+	}
+	val version = r.bytes(1)
+	r.bytes(15)
+	var counts [6]int
+	for i in 6 {
+		counts[i] = int(r.u32_())
+	}
+	var wide = false
+	if len(version) == 1 && version[0] >= '2' {
+		// Skip the version 1 data, and read the version 2 header and data
+		// (64-bit times).
+		r.bytes(counts[3] * 5 + counts[4] * 6 + counts[5] + counts[2] * 8 + counts[1] + counts[0])
+		if string(r.bytes(4)) != "TZif" {
+			return None
+		}
+		r.bytes(16)
+		for i in 6 {
+			counts[i] = int(r.u32_())
+		}
+		wide = true
+	}
+	// isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt
+	val leapcnt = counts[2]
+	val timecnt = counts[3]
+	val typecnt = counts[4]
+	val charcnt = counts[5]
+	var transitions = make([]i64, timecnt)
+	for i in timecnt {
+		transitions[i] = r.i64_(wide)
+	}
+	val idx = make([]u8, timecnt)
+	copy(idx, r.bytes(timecnt))
+	var rawTypes [](int, bool, int)
+	for _ in typecnt {
+		val off = int(i32(r.u32_()))
+		val dst = r.bytes(1)
+		val ai = r.bytes(1)
+		if len(dst) < 1 || len(ai) < 1 {
+			return None
+		}
+		rawTypes = append(rawTypes, (off, dst[0] != 0, int(ai[0])))
+	}
+	val chars = r.bytes(charcnt)
+	val leapSize = switch { case wide: 12; default: 8 }
+	r.bytes(leapcnt * leapSize + counts[1] + counts[0])
+	if !r.ok {
+		return None
+	}
+	var types []ZoneType
+	for t in rawTypes {
+		var end = t.2
+		for end < len(chars) && chars[end] != 0 {
+			end++
+		}
+		val abbrev = switch { case t.2 < len(chars): string(chars[t.2:end]); default: "" }
+		types = append(types, ZoneType(offset: t.0, dst: t.1, abbrev: abbrev))
+	}
+	for i in idx {
+		if int(i) >= len(types) {
+			return None
+		}
+	}
+	var rule Option<Rule> = None
+	if wide {
+		// The footer: \nTZ string\n.
+		val rest = data[r.pos:]
+		if len(rest) > 2 && rest[0] == '\n' {
+			var end = 1
+			for end < len(rest) && rest[end] != '\n' {
+				end++
+			}
+			rule = parseRule(string(rest[1:end]))
+		}
+	}
+	var fixed = ZoneType(0, false, "UTC")
+	if len(types) > 0 {
+		fixed = types[0]
+	}
+	return Some(&ZoneData(name: name, types: types, transitions: transitions, typeIdx: idx, rule: rule, fixed: fixed))
+}
+
+// POSIX TZ rules: "NZST-12NZDT,M9.5.0,M4.1.0/3"
+
+struct Rule {
+	std ZoneType
+	dst Option<ZoneType>
+	start RuleDate
+	end RuleDate
+
+	fn lookup(sec i64) ZoneType {
+		if self.dst.isNone() {
+			return self.std
+		}
+		val d = self.dst.expect("a daylight zone")
+		val year = dateOfDays(floorDiv64(sec + i64(self.std.offset), 86400)).year
+		// Transition instants this year, in UTC: start is in standard time,
+		// end in daylight time.
+		val startAt = self.start.at(year) - i64(self.std.offset)
+		val endAt = self.end.at(year) - i64(d.offset)
+		val inDst = switch {
+		case startAt < endAt: sec >= startAt && sec < endAt
+		default: !(sec >= endAt && sec < startAt) // southern hemisphere
+		}
+		return switch { case inDst: d; default: self.std }
+	}
+}
+
+// A day of the year and time of day a rule changes offset at.
+struct RuleDate {
+	kind int // 'J': Julian day 1-365 without Feb 29; 'D': 0-365; 'M': month.week.weekday
+	day int
+	week int
+	month int
+	secs int // seconds after local midnight
+
+	// at returns the local time of the change in year, as seconds since
+	// 1970-01-01T00:00:00 local.
+	fn at(year int) i64 {
+		var days i64 = 0
+		switch self.kind {
+		case 'J':
+			var d = self.day - 1
+			if isLeap(year) && self.day >= 60 {
+				d++
+			}
+			days = daysFromCivil(year, 1, 1) + i64(d)
+		case 'D':
+			days = daysFromCivil(year, 1, 1) + i64(self.day)
+		default:
+			// The week'th weekday day of month (week 5: the last).
+			val first = daysFromCivil(year, self.month, 1)
+			val firstWeekday = int(((first % 7) + 7 + 4) % 7) // 0 = Sunday
+			var d = (self.day - firstWeekday + 7) % 7 + (self.week - 1) * 7
+			val dim = months[self.month - 1].days(year)
+			for d >= dim {
+				d -= 7
+			}
+			days = first + i64(d)
+		}
+		return days * 86400 + i64(self.secs)
+	}
+}
+
+fn parseRule(s string) Option<Rule> {
+	var p = RuleParser(s: s, i: 0)
+	val stdName = p.name()?
+	val stdOff = -(p.offset()?)
+	val std = ZoneType(stdOff, false, stdName)
+	if p.i >= len(s) {
+		return Some(Rule(std: std, dst: None, start: RuleDate(0, 0, 0, 0, 0), end: RuleDate(0, 0, 0, 0, 0)))
+	}
+	val dstName = p.name()?
+	var dstOff = stdOff + 3600
+	if p.i < len(s) && s[p.i] != ',' {
+		dstOff = -(p.offset()?)
+	}
+	val dst = ZoneType(dstOff, true, dstName)
+	if p.i >= len(s) || s[p.i] != ',' {
+		// No rule: the US rules, as POSIX says.
+		return Some(Rule(std: std, dst: Some(dst), start: RuleDate('M', 0, 2, 3, 7200), end: RuleDate('M', 0, 1, 11, 7200)))
+	}
+	p.i++
+	val start = p.date()?
+	if p.i >= len(s) || s[p.i] != ',' {
+		return None
+	}
+	p.i++
+	val end = p.date()?
+	return Some(Rule(std: std, dst: Some(dst), start: start, end: end))
+}
+
+struct RuleParser {
+	s string
+	i int
+
+	mut fn name() Option<string> {
+		val s = self.s
+		if self.i < len(s) && s[self.i] == '<' {
+			val start = self.i + 1
+			var j = start
+			for j < len(s) && s[j] != '>' {
+				j++
+			}
+			if j >= len(s) {
+				return None
+			}
+			self.i = j + 1
+			return Some(s[start:j])
+		}
+		val start = self.i
+		for self.i < len(s) && (s[self.i] >= 'a' && s[self.i] <= 'z' || s[self.i] >= 'A' && s[self.i] <= 'Z') {
+			self.i++
+		}
+		if self.i - start < 3 {
+			return None
+		}
+		return Some(s[start:self.i])
+	}
+
+	// offset reads [+-]hh[:mm[:ss]], in seconds.
+	mut fn offset() Option<int> {
+		var sign = 1
+		if self.i < len(self.s) && (self.s[self.i] == '+' || self.s[self.i] == '-') {
+			if self.s[self.i] == '-' {
+				sign = -1
+			}
+			self.i++
+		}
+		return self.clock().map(t => sign * t)
+	}
+
+	mut fn num() Option<int> {
+		val start = self.i
+		var v = 0
+		for self.i < len(self.s) && self.s[self.i] >= '0' && self.s[self.i] <= '9' {
+			v = v * 10 + int(self.s[self.i] - '0')
+			self.i++
+		}
+		if self.i == start {
+			return None
+		}
+		return Some(v)
+	}
+
+	mut fn clock() Option<int> {
+		var secs = self.num()? * 3600
+		for part in 2 {
+			if self.i < len(self.s) && self.s[self.i] == ':' {
+				self.i++
+				val v = self.num()?
+				secs += switch { case part == 0: v * 60; default: v }
+			}
+		}
+		return Some(secs)
+	}
+
+	mut fn date() Option<RuleDate> {
+		val s = self.s
+		var d = RuleDate(0, 0, 0, 0, 7200)
+		if self.i < len(s) && s[self.i] == 'M' {
+			self.i++
+			d.kind = 'M'
+			d.month = self.num()?
+			if self.i >= len(s) || s[self.i] != '.' {
+				return None
+			}
+			self.i++
+			d.week = self.num()?
+			if self.i >= len(s) || s[self.i] != '.' {
+				return None
+			}
+			self.i++
+			d.day = self.num()?
+		} else if self.i < len(s) && s[self.i] == 'J' {
+			self.i++
+			d.kind = 'J'
+			d.day = self.num()?
+		} else {
+			d.kind = 'D'
+			d.day = self.num()?
+		}
+		if self.i < len(s) && s[self.i] == '/' {
+			self.i++
+			var sign = 1
+			if self.i < len(s) && (s[self.i] == '-' || s[self.i] == '+') {
+				if s[self.i] == '-' {
+					sign = -1
+				}
+				self.i++
+			}
+			d.secs = sign * self.clock()?
+		}
+		return Some(d)
+	}
+}

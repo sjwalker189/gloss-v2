@@ -11,10 +11,8 @@
 package io
 
 import (
-	"golang/bufio"
-	"golang/errors"
-	"golang/io" as goio
-	"golang/os" as goos
+	"gloss/sys/host"
+	"sync"
 )
 
 // An Error says why a read or write failed.
@@ -62,10 +60,52 @@ pub interface Closer {
 	close() Result<void, Error>
 }
 
+// A file descriptor of the operating system, read and written directly.
+pub struct Fd {
+	pub fd int
+
+	pub fn read(buf []u8) Result<Option<int>, Error> {
+		if len(buf) == 0 {
+			return Ok(Some(0))
+		}
+		val n, e = host.read(self.fd, buf)
+		if e != 0 {
+			return Err(errnoError(e))
+		}
+		if n == 0 {
+			return Ok(None)
+		}
+		return Ok(Some(n))
+	}
+
+	pub fn write(data []u8) Result<int, Error> {
+		val n, e = host.write(self.fd, data)
+		if e != 0 {
+			return Err(errnoError(e))
+		}
+		return Ok(n)
+	}
+
+	pub fn close() Result<void, Error> {
+		if val e = host.Close(self.fd); e != 0 {
+			return Err(errnoError(e))
+		}
+		return Ok()
+	}
+}
+
+// errnoError returns the system error e as an Error.
+pub fn errnoError(e host.Errno) Error {
+	if e == host.EBADF {
+		return Closed
+	}
+	return Other(e)
+}
+
 // The process's standard streams.
-pub var stdin Reader = fromGoReader(goos.Stdin)
-pub var stdout Writer = fromGoWriter(goos.Stdout)
-pub var stderr Writer = fromGoWriter(goos.Stderr)
+pub var stdin Reader = Fd(0)
+pub var stdout Writer = Fd(1)
+pub var stderr Writer = Fd(2)
 
 // readAll reads r to its end.
 pub fn readAll(r Reader) Result<Bytes, Error> {
@@ -90,24 +130,48 @@ pub fn readText(r Reader) Result<string, Error> {
 	return readAll(r).map(b => string(b))
 }
 
-// lines returns the lines of r, without their line endings.
+// lines returns the lines of r, without their line endings ("\n", or
+// "\r\n").
 pub fn lines(r Reader) Stream<string, Error> {
 	return stream<string, Error>(yield => {
-		val sc = bufio.newScanner(toGoReader(r))
-		sc.buffer(make([]u8, 64 * 1024), 64 * 1024 * 1024)
-		for sc.scan() {
-			var line = sc.text()
-			if len(line) > 0 && line[len(line)-1] == '\r' {
-				line = line[:len(line)-1]
-			}
-			if !yield(line) {
+		val buf = make([]u8, 32 * 1024)
+		var pending []u8
+		for {
+			switch r.read(buf) {
+			case Ok(Some(n)):
+				var start = 0
+				for i in n {
+					if buf[i] == '\n' {
+						var line []u8
+						if len(pending) > 0 {
+							line = append(pending, buf[start:i]...)
+							pending = nil
+						} else {
+							line = buf[start:i]
+						}
+						if len(line) > 0 && line[len(line)-1] == '\r' {
+							line = line[:len(line)-1]
+						}
+						if !yield(string(line)) {
+							return None
+						}
+						start = i + 1
+					}
+				}
+				pending = append(pending, buf[start:n]...)
+			case Ok(None):
+				if len(pending) > 0 {
+					var line = pending
+					if line[len(line)-1] == '\r' {
+						line = line[:len(line)-1]
+					}
+					yield(string(line))
+				}
 				return None
+			case Err(e):
+				return Some(e)
 			}
 		}
-		if val err = sc.err(); err != nil {
-			return Some(fromGoError(err))
-		}
-		return None
 	})
 }
 
@@ -322,149 +386,91 @@ pub fn fromBytes(b Bytes) Reader {
 // A BufferedWriter gathers small writes into larger ones; flush writes
 // what is gathered.
 pub struct BufferedWriter {
-	w *bufio.Writer
+	st *BufState
 
 	pub fn write(data []u8) Result<int, Error> {
-		return fromGo(self.w.write(data))
+		val s = self.st
+		if len(s.buf) + len(data) > s.size {
+			self.flush()?
+			if len(data) >= s.size {
+				return s.w.write(data)
+			}
+		}
+		s.buf = append(s.buf, data...)
+		return Ok(len(data))
 	}
 
 	// flush writes what is gathered.
 	pub fn flush() Result<void, Error> {
-		if val err = self.w.flush(); err != nil {
-			return Err(fromGoError(err))
+		val s = self.st
+		if len(s.buf) == 0 {
+			return Ok()
 		}
-		return Ok()
+		val r = s.w.write(s.buf)
+		s.buf = s.buf[:0]
+		return r.map(_ => void())
 	}
+}
+
+struct BufState {
+	w Writer
+	size int
+	buf []u8
 }
 
 // buffered returns a BufferedWriter writing to w in pieces of size bytes.
 pub fn buffered(w Writer, size int = 4096) BufferedWriter {
-	return BufferedWriter(bufio.newWriterSize(toGoWriter(w), size))
+	return BufferedWriter(&BufState(w: w, size: size, buf: make([]u8, 0, size)))
 }
 
 // pipe returns the two ends of an in-memory pipe: what is written to the
 // Writer is read from the Reader. Closing the Writer ends the Reader's
 // data.
 pub fn pipe() (Reader, PipeWriter) {
-	val r, w = goio.pipe()
-	return (fromGoReader(r), PipeWriter(w))
+	val st = &PipeState(ch: sync.Channel<Bytes>(), done: sync.Channel<void>())
+	return (&PipeReader(st, nil), PipeWriter(st))
 }
 
-// A PipeWriter is the writing end of a pipe.
-pub struct PipeWriter {
-	w *goio.PipeWriter
-
-	pub fn write(data []u8) Result<int, Error> { return fromGo(self.w.write(data)) }
-
-	pub fn close() Result<void, Error> {
-		if val err = self.w.close(); err != nil {
-			return Err(fromGoError(err))
-		}
-		return Ok()
-	}
+struct PipeState {
+	ch sync.Channel<Bytes>
+	done sync.Channel<void>
 }
 
-// Interop with the base layer's (Go's) io.
+struct PipeReader {
+	st *PipeState
+	left []u8
 
-// fromGoReader returns r as a Reader.
-pub fn fromGoReader(r goio.Reader) Reader { return &GoReader(r) }
-
-// fromGoWriter returns w as a Writer.
-pub fn fromGoWriter(w goio.Writer) Writer { return &GoWriter(w) }
-
-// toGoReader returns r as a Go io.Reader.
-pub fn toGoReader(r Reader) goio.Reader {
-	switch typeof(r) {
-	case *GoReader:
-		return r.r
-	}
-	return &ToGoReader(r)
-}
-
-// toGoWriter returns w as a Go io.Writer.
-pub fn toGoWriter(w Writer) goio.Writer {
-	switch typeof(w) {
-	case *GoWriter:
-		return w.w
-	}
-	return &ToGoWriter(w)
-}
-
-// fromGoError returns err as an Error.
-pub fn fromGoError(err error) Error {
-	if errors.is(err, goio.ErrUnexpectedEOF) {
-		return UnexpectedEnd
-	}
-	if errors.is(err, goio.ErrClosedPipe) || errors.is(err, goos.ErrClosed) {
-		return Closed
-	}
-	if errors.is(err, goos.ErrDeadlineExceeded) {
-		return Timeout
-	}
-	switch typeof(err) {
-	case Error:
-		return err
-	}
-	return Other(err)
-}
-
-fn fromGo(n int, err error) Result<int, Error> {
-	if err != nil {
-		return Err(fromGoError(err))
-	}
-	return Ok(n)
-}
-
-struct GoReader {
-	r goio.Reader
-
-	pub fn read(buf []u8) Result<Option<int>, Error> {
-		val n, err = self.r.read(buf)
-		if err == goio.EOF {
-			if n > 0 {
-				return Ok(Some(n))
+	pub mut fn read(buf []u8) Result<Option<int>, Error> {
+		if len(self.left) == 0 {
+			switch self.st.ch.receive() {
+			case Some(b):
+				self.left = b
+			case None:
+				return Ok(None)
 			}
-			return Ok(None)
 		}
-		if err != nil {
-			return Err(fromGoError(err))
-		}
+		val n = copy(buf, self.left)
+		self.left = self.left[n:]
 		return Ok(Some(n))
 	}
 }
 
-struct GoWriter {
-	w goio.Writer
+// A PipeWriter is the writing end of a pipe.
+pub struct PipeWriter {
+	st *PipeState
 
-	pub fn write(data []u8) Result<int, Error> { return fromGo(self.w.write(data)) }
-}
-
-struct ToGoReader {
-	r Reader
-
-	pub fn Read(buf []u8) (int, error) {
-		switch self.r.read(buf) {
-		case Ok(Some(n)):
-			return n, nil
-		case Ok(None):
-			return 0, goio.EOF
-		case Err(e):
-			return 0, e
+	pub fn write(data []u8) Result<int, Error> {
+		if len(data) == 0 {
+			return Ok(0)
 		}
-		return 0, nil
+		val b = make([]u8, len(data))
+		copy(b, data)
+		self.st.ch.send(Bytes(b))
+		return Ok(len(data))
 	}
-}
 
-struct ToGoWriter {
-	w Writer
-
-	pub fn Write(data []u8) (int, error) {
-		switch self.w.write(data) {
-		case Ok(n):
-			return n, nil
-		case Err(e):
-			return 0, e
-		}
-		return 0, nil
+	pub fn close() Result<void, Error> {
+		self.st.ch.close()
+		return Ok()
 	}
 }
