@@ -35,7 +35,7 @@ by types, and safe defaults.
 | Package | State |
 |---|---|
 | prelude: Option/Result helpers, Seq steps, Set, Stream, Bytes | done (test/gloss/prelude2.gl) |
-| text | |
+| text | done |
 | fs | |
 | os | |
 | io | |
@@ -44,7 +44,7 @@ by types, and safe defaults.
 | math, random | |
 | process | |
 | log | |
-| test | |
+| test | first version: eq, eqOk, eqErr, eqSome, ok, err, some, none, isTrue, contains, panics |
 | regex | |
 | codec, json, toml, csv | |
 | url, net, http | |
