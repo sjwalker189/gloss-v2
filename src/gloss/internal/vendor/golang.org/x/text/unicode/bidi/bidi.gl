@@ -1,0 +1,359 @@
+// Copyright 2015 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:generate go run gen.go gen_trieval.go gen_ranges.go
+
+// Package bidi contains functionality for bidirectional text support.
+//
+// See https://www.unicode.org/reports/tr9.
+//
+// NOTE: UNDER CONSTRUCTION. This API may change in backwards incompatible ways
+// and without notice.
+package bidi
+
+// TODO
+// - Transformer for reordering?
+// - Transformer (validator, really) for Bidi Rule.
+
+import (
+	"bytes"
+)
+
+// This API tries to avoid dealing with embedding levels for now. Under the hood
+// these will be computed, but the question is to which extent the user should
+// know they exist. We should at some point allow the user to specify an
+// embedding hierarchy, though.
+
+// A Direction indicates the overall flow of text.
+type Direction int
+
+const (
+	// LeftToRight indicates the text contains no right-to-left characters and
+	// that either there are some left-to-right characters or the option
+	// DefaultDirection(LeftToRight) was passed.
+	LeftToRight Direction = iota
+
+	// RightToLeft indicates the text contains no left-to-right characters and
+	// that either there are some right-to-left characters or the option
+	// DefaultDirection(RightToLeft) was passed.
+	RightToLeft
+
+	// Mixed indicates text contains both left-to-right and right-to-left
+	// characters.
+	Mixed
+
+	// Neutral means that text contains no left-to-right and right-to-left
+	// characters and that no default direction has been set.
+	Neutral
+)
+
+struct options {
+	defaultDirection Direction
+}
+
+// An Option is an option for Bidi processing.
+type Option fn(*options)
+
+// ICU allows the user to define embedding levels. This may be used, for example,
+// to use hierarchical structure of markup languages to define embeddings.
+// The following option may be a way to expose this functionality in this API.
+// // LevelFunc sets a function that associates nesting levels with the given text.
+// // The levels function will be called with monotonically increasing values for p.
+// func LevelFunc(levels func(p int) int) Option {
+// 	panic("unimplemented")
+// }
+
+// DefaultDirection sets the default direction for a Paragraph. The direction is
+// overridden if the text contains directional characters.
+fn DefaultDirection(d Direction) Option {
+	return fn(opts *options) {
+		opts.defaultDirection = d
+	}
+}
+
+// A Paragraph holds a single Paragraph for Bidi processing.
+struct Paragraph {
+	p          []byte
+	o          Ordering
+	opts       []Option
+	types      []Class
+	pairTypes  []bracketType
+	pairValues []rune
+	runes      []rune
+	options    options
+
+	// Initialize the p.pairTypes, p.pairValues and p.types from the input previously
+	// set by p.SetBytes() or p.SetString(). Also limit the input up to (and including) a paragraph
+	// separator (bidi class B).
+	//
+	// The function p.Order() needs these values to be set, so this preparation could be postponed.
+	// But since the SetBytes and SetStrings functions return the length of the input up to the paragraph
+	// separator, the whole input needs to be processed anyway and should not be done twice.
+	//
+	// The function has the same return values as SetBytes() / SetString()
+	mut fn prepareInput() (n int, err error) {
+		self.runes = bytes.Runes(self.p)
+		var bytecount = 0
+		// clear slices from previous SetString or SetBytes
+		self.pairTypes = nil
+		self.pairValues = nil
+		self.types = nil
+
+		for r in self.runes {
+			val props, i = LookupRune(r)
+			bytecount += i
+			val cls = props.Class()
+			if cls == B {
+				return bytecount, nil
+			}
+			self.types = append(self.types, cls)
+			if props.IsOpeningBracket() {
+				self.pairTypes = append(self.pairTypes, bpOpen)
+				self.pairValues = append(self.pairValues, r)
+			} else if props.IsBracket() {
+				// this must be a closing bracket,
+				// since IsOpeningBracket is not true
+				self.pairTypes = append(self.pairTypes, bpClose)
+				self.pairValues = append(self.pairValues, r)
+			} else {
+				self.pairTypes = append(self.pairTypes, bpNone)
+				self.pairValues = append(self.pairValues, 0)
+			}
+		}
+		return bytecount, nil
+	}
+
+	// SetBytes configures p for the given paragraph text. It replaces text
+	// previously set by SetBytes or SetString. If b contains a paragraph separator
+	// it will only process the first paragraph and report the number of bytes
+	// consumed from b including this separator. Error may be non-nil if options are
+	// given.
+	mut fn SetBytes(b []byte, opts ...Option) (n int, err error) {
+		self.p = b
+		self.opts = opts
+		return self.prepareInput()
+	}
+
+	// SetString configures s for the given paragraph text. It replaces text
+	// previously set by SetBytes or SetString. If s contains a paragraph separator
+	// it will only process the first paragraph and report the number of bytes
+	// consumed from s including this separator. Error may be non-nil if options are
+	// given.
+	mut fn SetString(s string, opts ...Option) (n int, err error) {
+		self.p = []byte(s)
+		self.opts = opts
+		return self.prepareInput()
+	}
+
+	// IsLeftToRight reports whether the principle direction of rendering for this
+	// paragraphs is left-to-right. If this returns false, the principle direction
+	// of rendering is right-to-left.
+	mut fn IsLeftToRight() bool {
+		return self.Direction() == LeftToRight
+	}
+
+	// Direction returns the direction of the text of this paragraph.
+	//
+	// The direction may be LeftToRight, RightToLeft, Mixed, or Neutral.
+	mut fn Direction() Direction {
+		return self.o.Direction()
+	}
+
+	// RunAt reports the Run at the given position of the input text.
+	//
+	// This method can be used for computing line breaks on paragraphs.
+	mut fn RunAt(pos int) Run {
+		var c = 0
+		var runNumber = 0
+		for i, r in self.o.runes {
+			c += len(r)
+			if pos < c {
+				runNumber = i
+			}
+		}
+		return self.o.Run(runNumber)
+	}
+
+	// Order computes the visual ordering of all the runs in a Paragraph.
+	mut fn Order() (Ordering, error) {
+		if len(self.types) == 0 {
+			return Ordering{}, nil
+		}
+
+		for fn_ in self.opts {
+			fn_(&self.options)
+		}
+		var lvl = level(-1)
+		if self.options.defaultDirection == RightToLeft {
+			lvl = 1
+		}
+		val para, err = newParagraph(self.types, self.pairTypes, self.pairValues, lvl)
+		if err != nil {
+			return Ordering{}, err
+		}
+
+		val levels = para.getLevels([]int{len(self.types)})
+
+		self.o = calculateOrdering(levels, self.runes)
+		return self.o, nil
+	}
+
+	// Line computes the visual ordering of runs for a single line starting and
+	// ending at the given positions in the original text.
+	mut fn Line(start, end int) (Ordering, error) {
+		val lineTypes = self.types[start:end]
+		val para, err = newParagraph(lineTypes, self.pairTypes[start:end], self.pairValues[start:end], -1)
+		if err != nil {
+			return Ordering{}, err
+		}
+		val levels = para.getLevels([]int{len(lineTypes)})
+		val o = calculateOrdering(levels, self.runes[start:end])
+		return o, nil
+	}
+}
+
+// TODO: what happens if the position is > len(input)? This should return an error.
+
+fn calculateOrdering(levels []level, runes []rune) Ordering {
+	var curDir Direction
+
+	var prevDir = Neutral
+	var prevI = 0
+
+	val o = Ordering{}
+	// lvl = 0,2,4,...: left to right
+	// lvl = 1,3,5,...: right to left
+	for i, lvl in levels {
+		if lvl%2 == 0 {
+			curDir = LeftToRight
+		} else {
+			curDir = RightToLeft
+		}
+		if curDir != prevDir {
+			if i > 0 {
+				o.runes = append(o.runes, runes[prevI:i])
+				o.directions = append(o.directions, prevDir)
+				o.startpos = append(o.startpos, prevI)
+			}
+			prevI = i
+			prevDir = curDir
+		}
+	}
+	o.runes = append(o.runes, runes[prevI:])
+	o.directions = append(o.directions, prevDir)
+	o.startpos = append(o.startpos, prevI)
+	return o
+}
+
+// An Ordering holds the computed visual order of runs of a Paragraph. Calling
+// SetBytes or SetString on the originating Paragraph invalidates an Ordering.
+// The methods of an Ordering should only be called by one goroutine at a time.
+struct Ordering {
+	runes      [][]rune
+	directions []Direction
+	startpos   []int
+
+	// Direction reports the directionality of the runs.
+	//
+	// The direction may be LeftToRight, RightToLeft, Mixed, or Neutral.
+	mut fn Direction() Direction {
+		return self.directions[0]
+	}
+
+	// NumRuns returns the number of runs.
+	mut fn NumRuns() int {
+		return len(self.runes)
+	}
+
+	// Run returns the ith run within the ordering.
+	mut fn Run(i int) Run {
+		val r = Run{
+			runes:     self.runes[i],
+			direction: self.directions[i],
+			startpos:  self.startpos[i],
+		}
+		return r
+	}
+}
+
+// TODO: perhaps with options.
+// // Reorder creates a reader that reads the runes in visual order per character.
+// // Modifiers remain after the runes they modify.
+// func (l *Runs) Reorder() io.Reader {
+// 	panic("unimplemented")
+// }
+
+// A Run is a continuous sequence of characters of a single direction.
+struct Run {
+	runes     []rune
+	direction Direction
+	startpos  int
+
+	// String returns the text of the run in its original order.
+	mut fn String() string {
+		return string(self.runes)
+	}
+
+	// Bytes returns the text of the run in its original order.
+	mut fn Bytes() []byte {
+		return []byte(self.String())
+	}
+
+	// Direction reports the direction of the run.
+	mut fn Direction() Direction {
+		return self.direction
+	}
+
+	// Pos returns the position of the Run within the text passed to SetBytes or SetString of the
+	// originating Paragraph value.
+	mut fn Pos() (start, end int) {
+		return self.startpos, self.startpos + len(self.runes) - 1
+	}
+}
+
+// TODO: methods for
+// - Display order
+// - headers and footers
+// - bracket replacement.
+
+// AppendReverse reverses the order of characters of in, appends them to out,
+// and returns the result. Modifiers will still follow the runes they modify.
+// Brackets are replaced with their counterparts.
+fn AppendReverse(out, in []byte) []byte {
+	val ret = make([]byte, len(in)+len(out))
+	copy(ret, out)
+	val inRunes = bytes.Runes(in)
+
+	for i, r in inRunes {
+		val prop, _ = LookupRune(r)
+		if prop.IsBracket() {
+			inRunes[i] = prop.reverseBracket(r)
+		}
+	}
+
+	for var i, j = 0, len(inRunes)-1; i < j; i, j = i+1, j-1 {
+		inRunes[i], inRunes[j] = inRunes[j], inRunes[i]
+	}
+	copy(ret[len(out):], string(inRunes))
+
+	return ret
+}
+
+// ReverseString reverses the order of characters in s and returns a new string.
+// Modifiers will still follow the runes they modify. Brackets are replaced with
+// their counterparts.
+fn ReverseString(s string) string {
+	val input = []rune(s)
+	val li = len(input)
+	val ret = make([]rune, li)
+	for i, r in input {
+		val prop, _ = LookupRune(r)
+		if prop.IsBracket() {
+			ret[li-i-1] = prop.reverseBracket(r)
+		} else {
+			ret[li-i-1] = r
+		}
+	}
+	return string(ret)
+}
