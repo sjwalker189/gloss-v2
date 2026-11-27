@@ -198,6 +198,15 @@ Renderers use keys to offer services, such as `html.location` and
     `frame` (the software renderer's pixels) and `accessibility` (the
     tree).
 
+  - **Tooling.**
+    - `gloss/ui/gui/guitest` compares an interface with golden PNGs, one
+      per platform. `GLOSS_GUI_UPDATE=1` writes them anew.
+    - The inspector (Cmd-Option-I in any window) highlights elements and
+      shows the tree, layout, style and frame timing.
+    - `misc/gloss/ui/guidev` reloads an app when its sources change. The
+      window's frame, the theme and values given to `gui.persist` are
+      kept.
+
   `misc/gloss/ui/todo-gui` is a stress test of all of it. `-demo` plays a
   scripted session.
 

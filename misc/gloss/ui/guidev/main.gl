@@ -1,0 +1,123 @@
+// Guidev runs a gloss/ui/gui app and reloads it when its sources change:
+//
+//	gloss run ./misc/gloss/ui/guidev path/to/app
+//
+// It builds the app and runs it. When a .gl file under the app's
+// directory changes, it builds it again: if the build fails, it prints
+// the errors and leaves the app running; if it succeeds, it asks the
+// app to quit (the app keeps its window's frame, its theme and the
+// values given to gui.persist) and runs the new build, which takes them
+// back. Closing the app's window ends guidev.
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+fn main() {
+	val dir = switch { case len(os.args) > 1: os.args[1]; default: "." }
+	val abs = filepath.Abs(dir).unwrap(dir)
+	val tmp = os.tempDir()
+	val bin = filepath.join(tmp, fmt.sprintf("guidev-%d", os.getpid()))
+	val state = bin + ".json"
+	os.remove(state)
+	defer os.remove(state)
+	defer os.remove(bin)
+
+	var app = Option<*exec.Cmd>.None
+	val exited = sync.Channel<bool>(1)
+	val start = () => {
+		val cmd = exec.Command(bin)
+		cmd.Env = append(os.Environ(), "GLOSS_GUI_STATE=" + state)
+		cmd.Stdout = os.stdout
+		cmd.Stderr = os.stderr
+		if val err = cmd.Start(); err != nil {
+			fmt.fprintln(os.stderr, "guidev:", err)
+			return
+		}
+		app = Some(cmd)
+		sync.spawnVoid(() => {
+			cmd.Wait()
+			exited.send(true)
+		})
+	}
+	val build = () => {
+		val t0 = time.now()
+		val cmd = exec.Command("gloss", "build", "-o", bin, ".")
+		cmd.Dir = abs
+		var buf strings.Builder
+		cmd.Stdout = &buf
+		cmd.Stderr = &buf
+		if val err = cmd.Run(); err != nil {
+			fmt.fprintf(os.stderr, "guidev: build failed; the app keeps running:\n%s", buf.string())
+			return false
+		}
+		fmt.fprintf(os.stderr, "guidev: built in %v\n", time.since(t0).Round(time.Millisecond))
+		return true
+	}
+	if !build() {
+		os.exit(1)
+	}
+	start()
+	var seen = scan(abs)
+	for {
+		val ev = sync.select(
+			exited.onReceive(_ => 1),
+			sync.after(300 * time.millisecond).onReceive(_ => 0),
+		)
+		if ev == 1 {
+			// The window was closed (not for a reload): done.
+			return
+		}
+		val now = scan(abs)
+		if same(seen, now) {
+			continue
+		}
+		seen = now
+		fmt.fprintln(os.stderr, "guidev: sources changed, rebuilding")
+		if !build() {
+			continue
+		}
+		// Ask the app to quit, keeping its state, then run the new one.
+		if val Some(cmd) = app {
+			os.writeFile(state + ".reload", []byte("1"), 0o644)
+			val done = sync.select(
+				exited.onReceive(_ => true),
+				sync.after(3 * time.second).onReceive(_ => false),
+			)
+			if !done {
+				cmd.Process.Kill()
+				exited.receive()
+			}
+		}
+		start()
+	}
+}
+
+// scan returns the modification times of the .gl files under dir.
+fn scan(dir string) Map<string, i64> {
+	var out Map<string, i64> = {}
+	filepath.Walk(dir, (path string, info os.FileInfo, err error) => {
+		if err == nil && !info.IsDir() && strings.hasSuffix(path, ".gl") {
+			out[path] = info.ModTime().UnixNano()
+		}
+		return nil
+	})
+	return out
+}
+
+fn same(a, b Map<string, i64>) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v in a {
+		if b.get(k) != Some(v) {
+			return false
+		}
+	}
+	return true
+}
