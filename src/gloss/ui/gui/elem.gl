@@ -24,7 +24,10 @@
 // files.
 package gui
 
-import "gloss/ui"
+import (
+	"gloss/ui"
+	"math"
+)
 
 // Node is a node of a window's interface.
 pub type Node = ui.Node<*Elem>
@@ -109,12 +112,14 @@ struct Style {
 	center bool // text centered
 	// Animation.
 	transition ?Transition
+	timings    List<Timing>
+	animation  ?Animation
 	enter      ?Look
 	exit       ?Look
 }
 
 fn newStyle() Style {
-	return Style(opacity: 1, scale: 1, shadows: [], fill: Fill.None, borderFill: Fill.None, originX: 0.5, originY: 0.5, filters: [], backdrop: [])
+	return Style(opacity: 1, scale: 1, shadows: [], fill: Fill.None, borderFill: Fill.None, originX: 0.5, originY: 0.5, filters: [], backdrop: [], timings: [])
 }
 
 // A Visual is what of an element's looks animates: its style's looks, as
@@ -255,6 +260,83 @@ fn mixShadow(a, b Shadow, t f64) Shadow {
 	)
 }
 
+// A Chan is the state of a channel's transition.
+struct Chan {
+	t0     f64
+	dur    f64
+	delay  f64
+	easing Easing
+	v0     f64 // the eased fraction's velocity at the start
+	active bool
+
+	// at returns the eased fraction at time now, and whether it's done.
+	fn at(now f64) (f64, bool) {
+		if self.dur <= 0 {
+			return 1, now >= self.t0 + self.delay
+		}
+		val f = (now - self.t0 - self.delay) / self.dur
+		if f >= 1 {
+			return 1, true
+		}
+		return easeAt(self.easing, math.max(0, f), self.dur, self.v0), false
+	}
+}
+
+fn channelDiffers(a, b Visual, ch int) bool {
+	return match ch {
+		0 => !matches(a.fill, b.fill) || !matches(a.borderFill, b.borderFill),
+		1 => a.border != b.border || a.radii != b.radii,
+		2 => !matches(a.shadows, b.shadows),
+		3 => a.opacity != b.opacity,
+		4 => a.dx != b.dx || a.dy != b.dy || a.scale != b.scale || a.rotate != b.rotate || a.skewX != b.skewX || a.skewY != b.skewY,
+		5 => a.fg != b.fg,
+		_ => a.size != b.size,
+	}
+}
+
+fn copyChannel(dst *Visual, src Visual, ch int) {
+	switch ch {
+	case 0:
+		dst.fill = src.fill
+		dst.borderFill = src.borderFill
+	case 1:
+		dst.border = src.border
+		dst.radii = src.radii
+	case 2:
+		dst.shadows = src.shadows
+	case 3:
+		dst.opacity = src.opacity
+	case 4:
+		dst.dx = src.dx
+		dst.dy = src.dy
+		dst.scale = src.scale
+		dst.rotate = src.rotate
+		dst.skewX = src.skewX
+		dst.skewY = src.skewY
+	case 5:
+		dst.fg = src.fg
+	default:
+		dst.size = src.size
+	}
+}
+
+// mixChannel sets a channel of dst to a's mixed with b's.
+fn mixChannel(dst *Visual, a, b Visual, t f64, ch int) {
+	copyChannel(dst, mixVisual(a, b, t), ch)
+}
+
+// channelSpan returns how far apart two visuals are in a channel, for
+// carrying a spring's velocity over.
+fn channelSpan(a, b Visual, ch int) f64 {
+	return match ch {
+		1 => math.abs(a.border - b.border) + math.abs(a.radii.tl - b.radii.tl),
+		3 => math.abs(a.opacity - b.opacity),
+		4 => math.hypot(a.dx - b.dx, a.dy - b.dy) + 100 * math.abs(a.scale - b.scale) + math.abs(a.rotate - b.rotate),
+		6 => math.abs(a.size - b.size),
+		_ => 1,
+	}
+}
+
 // A Ripple is the ink of a press spreading from where it was.
 struct Ripple {
 	x  f64 // relative to the element
@@ -312,7 +394,8 @@ pub struct Elem {
 	vis        Visual
 	from       Visual
 	to         Visual
-	t0         f64
+	chans      [7]Chan
+	animT0     f64 // when its animation started
 	animating  bool
 	composited bool // its animation is a layer of the last frame
 	shown      bool // drawn at least once
@@ -392,11 +475,7 @@ pub struct Elem {
 			if child.style.transition.isSome() && child.shown && self.screen.attached(self) {
 				// Animate to the exit look, then detach (Screen.tick).
 				child.leaving = true
-				child.from = child.vis
-				child.to = looked(visualOf(child.style), l)
-				child.t0 = self.screen.now
-				child.animating = true
-				self.screen.animate(child)
+				child.retarget(looked(visualOf(child.style), l), true)
 				self.screen.forget(child)
 				self.screen.axChanged(self, AXEvent.Children)
 				return
@@ -419,27 +498,91 @@ pub struct Elem {
 	}
 
 	// restyle applies f to the element's style, animating what changed if
-	// it has a transition.
+	// it has a transition for it.
 	mut fn restyle(f fn(s *Style)) {
+		val hadAnim = self.style.animation.isSome()
 		f(&self.style)
-		val to = visualOf(self.style)
+		if self.style.animation.isSome() && !hadAnim {
+			self.animT0 = self.screen.now
+		}
 		if self.leaving {
 			return
 		}
-		self.to = to
-		if self.style.transition.isSome() && self.shown {
-			self.startAnim()
-		} else {
-			self.vis = to
-		}
+		self.retarget(visualOf(self.style), self.shown)
 		self.screen.relayout()
 	}
 
+	// retarget makes to the looks to show, animating each channel that
+	// changes and has a transition (when animate is set).
+	mut fn retarget(to Visual, animate bool) {
+		for ch in channels {
+			if !channelDiffers(self.to, to, ch) {
+				continue
+			}
+			if val Some(tr) = self.transitionFor(ch) {
+				if animate {
+					self.startChannel(ch, tr, to)
+					continue
+				}
+			}
+			copyChannel(&self.vis, to, ch)
+			self.chans[ch].active = false
+		}
+		self.to = to
+		self.animating = false
+		for c in self.chans {
+			self.animating = self.animating || c.active
+		}
+		if self.animating {
+			self.screen.animate(self)
+		}
+	}
+
+	// transitionFor returns the element's transition of a channel.
+	fn transitionFor(ch int) ?Transition {
+		for t in self.style.timings {
+			if channelIndex(t.channel) == ch {
+				return Some(t.transition)
+			}
+		}
+		if self.leaving || self.style.enter.isSome() || self.style.exit.isSome() {
+			return Some(self.style.transition ?? transition(0.25))
+		}
+		return self.style.transition
+	}
+
+	// startChannel animates a channel from what it shows to to; a spring
+	// interrupted keeps its velocity.
+	mut fn startChannel(ch int, tr Transition, to Visual) {
+		val now = self.screen.now
+		var v0 = 0.0
+		val old = self.chans[ch]
+		if old.active && old.dur > 0 {
+			if val SpringOf(_, _) = old.easing {
+				val f = (now - old.t0 - old.delay) / old.dur
+				val h = 0.004
+				val vk = (easeAt(old.easing, f + h / old.dur, old.dur, old.v0) - easeAt(old.easing, f, old.dur, old.v0)) / h
+				val oldSpan = channelSpan(self.from, self.to, ch)
+				val newSpan = channelSpan(self.vis, to, ch)
+				if newSpan > 1e-9 {
+					v0 = vk * oldSpan / newSpan
+				}
+			}
+		}
+		copyChannel(&self.from, self.vis, ch)
+		var dur = tr.duration
+		if val SpringOf(k, c) = tr.easing {
+			dur = springDuration(k, c, -v0)
+		}
+		self.chans[ch] = Chan(t0: now, dur: dur, delay: tr.delay, easing: tr.easing, v0: v0, active: true)
+	}
+
+	// startAnim animates every channel from what it shows (an enter look)
+	// to its style.
 	mut fn startAnim() {
-		self.from = self.vis
-		self.t0 = self.screen.now
-		self.animating = true
-		self.screen.animate(self)
+		val to = self.to
+		self.to = self.vis
+		self.retarget(to, true)
 	}
 
 	// changed applies f to the element and marks the screen for drawing.
@@ -610,6 +753,8 @@ fn bindLooks(e *Elem, l Looks) {
 	bindStyle(e, l.mask, (s, v) => { s.mask = Some(v) })
 	bindStyle(e, l.isolate, (s, v) => { s.isolate = v })
 	bindStyle(e, l.transition, (s, v) => { s.transition = Some(v) })
+	bindStyle(e, l.transitions, (s, v) => { s.timings = v })
+	bindStyle(e, l.animation, (s, v) => { s.animation = Some(v) })
 	bindStyle(e, l.enter, (s, v) => { s.enter = Some(v) })
 	bindStyle(e, l.exit, (s, v) => { s.exit = Some(v) })
 	bindStyle(e, l.width, (s, v) => { s.width = v })
@@ -666,6 +811,8 @@ struct Looks {
 	pub backdrop     ui.Prop<List<Filter>>
 	pub mask         ui.Prop<Fill>
 	pub isolate      ui.Prop<bool>
+	pub transitions  ui.Prop<List<Timing>>
+	pub animation    ui.Prop<Animation>
 }
 
 // isSet reports whether a property is set.
