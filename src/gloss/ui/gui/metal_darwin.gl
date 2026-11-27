@@ -375,6 +375,89 @@ fragment FOut fmain(VOut in [[stage_in]], const device Inst* insts [[buffer(0)]]
 	out.c = blendPix(blend, col, dst);
 	return out;
 }
+// Groups.
+
+struct FxU { float m[20]; float4 params; float4 shadow; };
+struct BlurU { float2 dir; float sigma; float radius; };
+
+float4 applyMatrix(constant float* m, float4 c) {
+	float4 u = c.a > 0 ? float4(c.rgb / c.a, c.a) : float4(0);
+	float r = clamp01(m[0] * u.r + m[1] * u.g + m[2] * u.b + m[3] * u.a + m[4]);
+	float g = clamp01(m[5] * u.r + m[6] * u.g + m[7] * u.b + m[8] * u.a + m[9]);
+	float b = clamp01(m[10] * u.r + m[11] * u.g + m[12] * u.b + m[13] * u.a + m[14]);
+	float a = clamp01(m[15] * u.r + m[16] * u.g + m[17] * u.b + m[18] * u.a + m[19]);
+	return float4(float3(r, g, b) * a, a);
+}
+
+// maskAt: how much of the pixel a group's box (if shaped) and mask, and
+// its clip, cover.
+float maskAt(const device Inst& I, float2 pt, float aa, float t) {
+	float cov = 1.0;
+	if (I.v[0].w > 0.5) {
+		float4 cl = I.v[4];
+		float2 ch = cl.zw / 2.0;
+		float2 q = toLocal(pt - (cl.xy + ch), mat(I.v[7]));
+		cov = clamp01(0.5 - sdBox(q, ch, cornerRadii(I.v[5], ch), 0) / aa);
+	}
+	bool backdrop = I.v[10].w > 2.5;
+	if (I.v[10].z > 0.5 || backdrop) {
+		float4 rect = I.v[1];
+		float2 h = rect.zw / 2.0;
+		float2 l = toLocal(pt - (rect.xy + h), mat(I.v[6]));
+		bool paint = I.v[12].x > 0.5;
+		if (backdrop || !paint) cov *= clamp01(0.5 - sdBox(l, h, cornerRadii(I.v[2], h), int(I.v[0].y)) / aa);
+		if (!backdrop && paint) cov *= shadePaint(I, 12, l, h, t).a;
+	}
+	return cov;
+}
+
+fragment FOut fcomposite(VOut in [[stage_in]], const device Inst* insts [[buffer(0)]], constant Uniforms& u [[buffer(1)]],
+		texture2d<float> g [[texture(2)]], constant FxU& fx [[buffer(2)]], float4 dst [[color(0), raster_order_group(0)]]) {
+	const device Inst& I = insts[in.inst];
+	FOut out;
+	int2 px = int2(in.pos.xy);
+	int2 size = int2(g.get_width(), g.get_height());
+	float4 col;
+	if (fx.params.y > 0.5) {
+		int2 at = px - int2(fx.params.zw);
+		float a = (at.x < 0 || at.y < 0 || at.x >= size.x || at.y >= size.y) ? 0.0 : g.read(uint2(at)).a;
+		col = fx.shadow * a;
+	} else {
+		col = g.read(uint2(px));
+		if (fx.params.x > 0.5) col = applyMatrix(fx.m, col);
+		col *= maskAt(I, in.pt, 1.0 / u.scale, u.time);
+	}
+	col *= I.v[8].z;
+	out.c = blendPix(int(I.v[8].w), col, dst);
+	return out;
+}
+
+fragment FOut fbackdrop(VOut in [[stage_in]], const device Inst* insts [[buffer(0)]], constant Uniforms& u [[buffer(1)]],
+		texture2d<float> b [[texture(2)]], constant FxU& fx [[buffer(2)]], float4 dst [[color(0), raster_order_group(0)]]) {
+	const device Inst& I = insts[in.inst];
+	FOut out;
+	float4 col = b.read(uint2(in.pos.xy));
+	if (fx.params.x > 0.5) col = applyMatrix(fx.m, col);
+	float cov = maskAt(I, in.pt, 1.0 / u.scale, u.time);
+	out.c = col * cov + dst * (1.0 - cov);
+	return out;
+}
+
+fragment float4 fblur(VOut in [[stage_in]], texture2d<float> src [[texture(2)]], constant BlurU& bu [[buffer(2)]]) {
+	int2 size = int2(src.get_width(), src.get_height());
+	int2 p = int2(in.pos.xy);
+	int r = int(bu.radius);
+	if (r <= 0) return src.read(uint2(p));
+	float4 acc = float4(0);
+	float ws = 0.0;
+	for (int k = -r; k <= r; k++) {
+		float w = exp(-float(k * k) / (2.0 * bu.sigma * bu.sigma));
+		int2 q = clamp(p + int2(bu.dir * float(k)), int2(0), size - 1);
+		acc += src.read(uint2(q)) * w;
+		ws += w;
+	}
+	return acc / ws;
+}
 `
 
 // A Shelf is a row of the atlas being filled.
@@ -443,15 +526,49 @@ struct Atlas {
 
 // MetalRenderer draws scenes into a CAMetalLayer.
 struct MetalRenderer {
-	device   objc.Id
-	queue    objc.Id
-	pipeline objc.Id
-	layer    objc.Id
-	mono     *Atlas
-	color    *Atlas
-	data     []f32
-	last     objc.Id // the last command buffer, retained, for its GPU time
-	gpu      f64     // the GPU time of the last finished frame, in seconds
+	device       objc.Id
+	queue        objc.Id
+	pipeline     objc.Id
+	layer        objc.Id
+	mono         *Atlas
+	color        *Atlas
+	composite    objc.Id // pipelines of groups
+	backdropPipe objc.Id
+	blurPipe     objc.Id
+	pool         List<objc.Id> // offscreen textures
+	poolW        int
+	poolH        int
+	data         []f32
+	last         objc.Id // the last command buffer, retained, for its GPU time
+	gpu          f64     // the GPU time of the last finished frame, in seconds
+
+	// target returns an offscreen texture of w×h pixels, from the pool.
+	mut fn target(w, h int) objc.Id {
+		if self.poolW != w || self.poolH != h {
+			for t in self.pool {
+				objc.release(t)
+			}
+			self.pool = []
+			self.poolW = w
+			self.poolH = h
+		}
+		if val Some(t) = self.pool.pop() {
+			return t
+		}
+		val td = objc.sendClass("MTLTextureDescriptor", "texture2DDescriptorWithPixelFormat:width:height:mipmapped:", objc.num(80), objc.num(w), objc.num(h), objc.flag(false)).id()
+		objc.send(td, "setStorageMode:", objc.num(2))
+		objc.send(td, "setUsage:", objc.num(5))
+		return objc.send(self.device, "newTextureWithDescriptor:", objc.obj(td)).id()
+	}
+
+	// free returns a texture to the pool.
+	mut fn free(t objc.Id) {
+		if objc.send(t, "width").int() == self.poolW && objc.send(t, "height").int() == self.poolH {
+			self.pool.push(t)
+		} else {
+			objc.release(t)
+		}
+	}
 
 	fn atlasOf(img *TextImage) *Atlas {
 		return switch { case img.color: self.color; default: self.mono }
@@ -528,31 +645,70 @@ struct MetalRenderer {
 		for i in n {
 			self.encode(d[i * instFloats:(i + 1) * instFloats], &prims[i])
 		}
-		val pass = objc.sendClass("MTLRenderPassDescriptor", "renderPassDescriptor").id()
-		val att = objc.send(objc.send(pass, "colorAttachments").id(), "objectAtIndexedSubscript:", objc.num(0)).id()
-		objc.send(att, "setTexture:", objc.obj(tex))
-		objc.send(att, "setLoadAction:", objc.num(2))
-		objc.send(att, "setStoreAction:", objc.num(1))
-		val p = premul(bg)
-		objc.send(att, "setClearColor:", objc.double(p.r), objc.double(p.g), objc.double(p.b), objc.double(p.a))
 		val cmd = objc.send(self.queue, "commandBuffer").id()
-		val enc = objc.send(cmd, "renderCommandEncoderWithDescriptor:", objc.obj(pass)).id()
-		if n > 0 {
-			val buf = objc.send(self.device, "newBufferWithBytes:length:options:", objc.f32s(d), objc.num(4 * len(d)), objc.num(0)).id()
-			val uni = []f32([f32(w), f32(h), f32(scale), f32(t)])
-			objc.send(enc, "setRenderPipelineState:", objc.obj(self.pipeline))
-			objc.send(enc, "setVertexBuffer:offset:atIndex:", objc.obj(buf), objc.num(0), objc.num(0))
-			objc.send(enc, "setFragmentBuffer:offset:atIndex:", objc.obj(buf), objc.num(0), objc.num(0))
-			objc.send(enc, "setVertexBytes:length:atIndex:", objc.f32s(uni), objc.num(16), objc.num(1))
-			objc.send(enc, "setFragmentBytes:length:atIndex:", objc.f32s(uni), objc.num(16), objc.num(1))
-			objc.send(enc, "setFragmentTexture:atIndex:", objc.obj(self.mono.tex), objc.num(0))
-			objc.send(enc, "setFragmentTexture:atIndex:", objc.obj(self.color.tex), objc.num(1))
-			// MTLPrimitiveTypeTriangleStrip.
-			objc.send(enc, "drawPrimitives:vertexStart:vertexCount:instanceCount:", objc.num(4), objc.num(0), objc.num(4), objc.num(n))
-			runtime.KeepAlive(uni)
-			objc.release(buf)
+		val buf = objc.send(self.device, "newBufferWithBytes:length:options:", objc.f32s(d), objc.num(4 * max(1, len(d))), objc.num(0)).id()
+		val uni = []f32([f32(w), f32(h), f32(scale), f32(t)])
+		val pw = objc.send(tex, "width").int()
+		val ph = objc.send(tex, "height").int()
+		val rp = &Passes(m: self, cmd: cmd, buf: buf, uni: uni, w: pw, h: ph, enc: objc.Nil)
+		// Runs of primitives between groups' marks draw in one call each.
+		var stack List<objc.Id> = [tex]
+		var starts List<int>
+		rp.begin(tex, Some(premul(bg)))
+		var run = 0
+		for i in n {
+			val g = prims[i].group
+			if g == 0 {
+				continue
+			}
+			rp.draw(run, i)
+			run = i + 1
+			val cur = stack[len(stack) - 1]
+			match g {
+				groupStart => {
+					val rt = self.target(pw, ph)
+					stack.push(rt)
+					starts.push(i)
+					rp.begin(rt, Some(V4()))
+				},
+				groupEnd => if len(starts) > 0 {
+					val gt = stack.pop().unwrap(tex)
+					val si = starts.pop().unwrap(i)
+					val st = &prims[si]
+					val fx = st.effects
+					if fx.blur > 0 {
+						rp.blur(gt, gt, si, fx.blur * scale)
+					}
+					var shadowTex = objc.Nil
+					if fx.hasShadow {
+						shadowTex = self.target(pw, ph)
+						rp.blur(gt, shadowTex, si, fx.shadow.blur / 2 * scale)
+					}
+					val parent = stack[len(stack) - 1]
+					rp.begin(parent, None)
+					if shadowTex != objc.Nil {
+						rp.fx(self.composite, si, shadowTex, fx, 1, fx.shadow.x * scale, fx.shadow.y * scale, fx.shadow.color)
+						self.free(shadowTex)
+					}
+					rp.fx(self.composite, si, gt, fx, 0, 0, 0, transparent)
+					self.free(gt)
+					rp.normal()
+				},
+				groupBackdrop => {
+					val bt = self.target(pw, ph)
+					rp.blur(cur, bt, i, prims[i].effects.blur * scale)
+					rp.begin(cur, None)
+					rp.fx(self.backdropPipe, i, bt, prims[i].effects, 2, 0, 0, transparent)
+					self.free(bt)
+					rp.normal()
+				},
+				_ => {},
+			}
 		}
-		objc.send(enc, "endEncoding")
+		rp.draw(run, n)
+		rp.end()
+		objc.release(buf)
+		runtime.KeepAlive(uni)
 		runtime.KeepAlive(d)
 		return cmd
 	}
@@ -586,11 +742,16 @@ struct MetalRenderer {
 			d[28 + i] = f32(cm[i])
 			d[36 + i] = f32(p.borders[i])
 		}
-		val x0, y0, x1, y1 = p.bounds()
+		var x0, y0, x1, y1 = p.bounds()
+		if p.group != 0 {
+			x0, y0, x1, y1 = p.region[0], p.region[1], p.region[2], p.region[3]
+		}
 		d[12] = f32(x0)
 		d[13] = f32(y0)
 		d[14] = f32(x1)
 		d[15] = f32(y1)
+		d[42] = switch { case p.shaped: 1.0; default: 0.0 }
+		d[43] = f32(p.group)
 		d[32] = f32(p.border)
 		d[33] = f32(p.blur)
 		d[34] = f32(p.opacity)
@@ -626,6 +787,107 @@ fn encodePaint(d []f32, p *Paint) {
 		d[17 + 4 * i] = f32(c.g)
 		d[18 + 4 * i] = f32(c.b)
 		d[19 + 4 * i] = f32(c.a)
+	}
+}
+
+// Passes encodes a frame's render passes: the primitives' runs, and the
+// groups' and backdrops' passes between them.
+struct Passes {
+	m   *MetalRenderer
+	cmd objc.Id
+	buf objc.Id
+	uni []f32
+	w   int
+	h   int
+	enc objc.Id
+
+	// begin starts a pass on the texture, clearing it to the color or
+	// keeping what it has.
+	mut fn begin(tex objc.Id, clear ?V4) {
+		self.end()
+		val pass = objc.sendClass("MTLRenderPassDescriptor", "renderPassDescriptor").id()
+		val att = objc.send(objc.send(pass, "colorAttachments").id(), "objectAtIndexedSubscript:", objc.num(0)).id()
+		objc.send(att, "setTexture:", objc.obj(tex))
+		objc.send(att, "setStoreAction:", objc.num(1))
+		if val Some(c) = clear {
+			objc.send(att, "setLoadAction:", objc.num(2))
+			objc.send(att, "setClearColor:", objc.double(c.r), objc.double(c.g), objc.double(c.b), objc.double(c.a))
+		} else {
+			objc.send(att, "setLoadAction:", objc.num(1))
+		}
+		self.enc = objc.send(self.cmd, "renderCommandEncoderWithDescriptor:", objc.obj(pass)).id()
+		objc.send(self.enc, "setVertexBuffer:offset:atIndex:", objc.obj(self.buf), objc.num(0), objc.num(0))
+		objc.send(self.enc, "setFragmentBuffer:offset:atIndex:", objc.obj(self.buf), objc.num(0), objc.num(0))
+		objc.send(self.enc, "setVertexBytes:length:atIndex:", objc.f32s(self.uni), objc.num(16), objc.num(1))
+		objc.send(self.enc, "setFragmentBytes:length:atIndex:", objc.f32s(self.uni), objc.num(16), objc.num(1))
+		objc.send(self.enc, "setFragmentTexture:atIndex:", objc.obj(self.m.mono.tex), objc.num(0))
+		objc.send(self.enc, "setFragmentTexture:atIndex:", objc.obj(self.m.color.tex), objc.num(1))
+		self.normal()
+	}
+
+	mut fn normal() {
+		objc.send(self.enc, "setRenderPipelineState:", objc.obj(self.m.pipeline))
+	}
+
+	mut fn end() {
+		if self.enc != objc.Nil {
+			objc.send(self.enc, "endEncoding")
+			self.enc = objc.Nil
+		}
+	}
+
+	// draw draws the primitives [from, to).
+	mut fn draw(from, to int) {
+		if to > from {
+			// MTLPrimitiveTypeTriangleStrip.
+			objc.send(self.enc, "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:", objc.num(4), objc.num(0), objc.num(4), objc.num(to - from), objc.num(from))
+		}
+	}
+
+	// fx draws primitive i (a group's start or a backdrop) with a group
+	// pipeline, reading the texture.
+	mut fn fx(pipe objc.Id, i int, tex objc.Id, e Effects, mode int, ox, oy f64, shadow Color) {
+		objc.send(self.enc, "setRenderPipelineState:", objc.obj(pipe))
+		objc.send(self.enc, "setFragmentTexture:atIndex:", objc.obj(tex), objc.num(2))
+		var u = make([]f32, 28)
+		for k in 20 {
+			u[k] = f32(e.matrix[k])
+		}
+		u[20] = switch { case e.hasMatrix: 1.0; default: 0.0 }
+		u[21] = f32(mode)
+		u[22] = f32(math.round(ox))
+		u[23] = f32(math.round(oy))
+		val sc = premul(shadow)
+		u[24] = f32(sc.r)
+		u[25] = f32(sc.g)
+		u[26] = f32(sc.b)
+		u[27] = f32(sc.a)
+		objc.send(self.enc, "setFragmentBytes:length:atIndex:", objc.f32s(u), objc.num(4 * len(u)), objc.num(2))
+		self.draw(i, i + 1)
+		runtime.KeepAlive(u)
+	}
+
+	// blur blurs src into dst (they may be the same) by sigma pixels,
+	// over primitive i's region: two passes through a scratch texture.
+	mut fn blur(src, dst objc.Id, i int, sigma f64) {
+		val tmp = self.m.target(self.w, self.h)
+		val r = switch { case sigma < 0.3: 0.0; default: math.min(math.ceil(sigma * 3), 120) }
+		self.blurPass(src, tmp, i, 1, 0, sigma, r)
+		if r > 0 || src != dst {
+			self.blurPass(tmp, dst, i, 0, 1, sigma, r)
+		}
+		self.m.free(tmp)
+	}
+
+	mut fn blurPass(src, dst objc.Id, i int, dx, dy, sigma, r f64) {
+		self.begin(dst, None)
+		objc.send(self.enc, "setRenderPipelineState:", objc.obj(self.m.blurPipe))
+		objc.send(self.enc, "setFragmentTexture:atIndex:", objc.obj(src), objc.num(2))
+		val u = []f32([f32(dx), f32(dy), f32(math.max(sigma, 0.3)), f32(r)])
+		objc.send(self.enc, "setFragmentBytes:length:atIndex:", objc.f32s(u), objc.num(16), objc.num(2))
+		self.draw(i, i + 1)
+		runtime.KeepAlive(u)
+		self.end()
 	}
 }
 
@@ -671,6 +933,21 @@ fn newMetalRenderer() Result<*MetalRenderer, error> {
 	if lib == objc.Nil {
 		return Err(fmt.errorf("gui: Metal shaders: %s", objc.goString(objc.send(errObj, "localizedDescription").id())))
 	}
+	val pipe = (frag string) => {
+		val desc = objc.send(objc.sendClass("MTLRenderPipelineDescriptor", "alloc").id(), "init").id()
+		objc.send(desc, "setVertexFunction:", objc.obj(objc.send(lib, "newFunctionWithName:", objc.obj(objc.str("vmain"))).id()))
+		objc.send(desc, "setFragmentFunction:", objc.obj(objc.send(lib, "newFunctionWithName:", objc.obj(objc.str(frag))).id()))
+		val a = objc.send(objc.send(desc, "colorAttachments").id(), "objectAtIndexedSubscript:", objc.num(0)).id()
+		objc.send(a, "setPixelFormat:", objc.num(80))
+		objc.send(a, "setBlendingEnabled:", objc.flag(false))
+		var e = objc.Nil
+		val ps = objc.send(device, "newRenderPipelineStateWithDescriptor:error:", objc.obj(desc), objc.idPtr(&e)).id()
+		objc.release(desc)
+		if ps == objc.Nil {
+			fmt.fprintln(os.stderr, "gui: Metal pipeline", frag, ":", objc.goString(objc.send(e, "localizedDescription").id()))
+		}
+		return ps
+	}
 	val desc = objc.send(objc.sendClass("MTLRenderPipelineDescriptor", "alloc").id(), "init").id()
 	objc.send(desc, "setVertexFunction:", objc.obj(objc.send(lib, "newFunctionWithName:", objc.obj(objc.str("vmain"))).id()))
 	objc.send(desc, "setFragmentFunction:", objc.obj(objc.send(lib, "newFunctionWithName:", objc.obj(objc.str("fmain"))).id()))
@@ -690,7 +967,8 @@ fn newMetalRenderer() Result<*MetalRenderer, error> {
 	val layer = objc.retain(objc.sendClass("CAMetalLayer", "layer").id())
 	objc.send(layer, "setDevice:", objc.obj(device))
 	objc.send(layer, "setPixelFormat:", objc.num(80))
-	objc.send(layer, "setFramebufferOnly:", objc.flag(true))
+	// Not framebuffer only: backdrops read what is drawn.
+	objc.send(layer, "setFramebufferOnly:", objc.flag(false))
 	objc.send(layer, "setOpaque:", objc.flag(true))
 	// The atlases: R8Unorm and RGBA8Unorm, atlasSize square.
 	val texture = (format int) => {
@@ -701,7 +979,7 @@ fn newMetalRenderer() Result<*MetalRenderer, error> {
 	val color = &Atlas(tex: texture(70), bpp: 4, slots: {}, shelves: [])
 	return Ok(&MetalRenderer(
 		device: device, queue: objc.send(device, "newCommandQueue").id(), pipeline: pipeline,
-		layer: layer, mono: mono, color: color, data: nil, last: objc.Nil, gpu: 0,
+		layer: layer, mono: mono, color: color, composite: pipe("fcomposite"), backdropPipe: pipe("fbackdrop"), blurPipe: pipe("fblur"), pool: [], poolW: 0, poolH: 0, data: nil, last: objc.Nil, gpu: 0,
 	))
 }
 
