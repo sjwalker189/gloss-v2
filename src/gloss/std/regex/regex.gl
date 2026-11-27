@@ -1,0 +1,242 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package regex matches text against regular expressions (RE2 syntax),
+// in time linear in the length of the text.
+//
+//	val version = regex.must(`v(?P<major>\d+)\.(?P<minor>\d+)`)
+//	if val Some(m) = version.find(tag) {
+//		println(m.group("major"))
+//	}
+//
+// captures reads named groups straight into a struct's fields:
+//
+//	struct Version { pub major int; pub minor int }
+//	val v = version.captures<Version>("v1.27")   // Some(Version(1, 27))
+package regex
+
+import (
+	"golang/reflect"
+	"golang/regexp"
+	"text"
+)
+
+// An Error says why a pattern isn't valid.
+pub enum Error {
+	Syntax(pattern string, message string)
+
+	pub fn error() string {
+		return match self {
+			Syntax(pattern, message) => "regex " + text.quote(pattern) + ": " + message,
+		}
+	}
+}
+
+// compile reads pattern as a regular expression.
+pub fn compile(pattern string) Result<Regex, Error> {
+	val re, err = regexp.compile(pattern)
+	if err != nil {
+		var msg = err.error()
+		if val Some((_, after)) = text.cut(msg, ": ") {
+			msg = after
+		}
+		return Err(Syntax(pattern, msg))
+	}
+	return Ok(Regex(re))
+}
+
+// must reads pattern as a regular expression, and panics if it isn't
+// valid: for patterns written in the program, where a bad one is a bug.
+pub fn must(pattern string) Regex {
+	switch compile(pattern) {
+	case Ok(r):
+		return r
+	case Err(e):
+		panic(e.error())
+	}
+	panic("unreachable")
+}
+
+// quote returns s with the regular expression metacharacters escaped, to
+// match s literally.
+pub fn quote(s string) string { return regexp.quoteMeta(s) }
+
+// A compiled regular expression. It is safe to use from many tasks.
+pub struct Regex {
+	re *regexp.Regexp
+
+	// matches reports whether the pattern matches somewhere in s.
+	pub fn matches(s string) bool { return self.re.matchString(s) }
+
+	// matchesAll reports whether the pattern matches all of s.
+	pub fn matchesAll(s string) bool {
+		return self.wholeMatch(s)
+	}
+
+	fn wholeMatch(s string) bool {
+		val anchored = regexp.mustCompile(`^(?:` + self.re.string() + `)$`)
+		return anchored.matchString(s)
+	}
+
+	// find returns the first match in s.
+	pub fn find(s string) Option<Match> {
+		val loc = self.re.findStringSubmatchIndex(s)
+		if loc == nil {
+			return None
+		}
+		return Some(self.matchOf(s, loc))
+	}
+
+	// findAll returns the matches in s, left to right, not overlapping.
+	pub fn findAll(s string) Seq<Match> {
+		val r = self
+		return fn(yield fn(Match) bool) {
+			for loc in r.re.findAllStringSubmatchIndex(s, -1) {
+				if !yield(r.matchOf(s, loc)) {
+					return
+				}
+			}
+		}
+	}
+
+	// captures returns the named groups of the first match in s as the
+	// fields of a T of the same names (case aside): string, int, f64 and
+	// bool fields (a bool is whether its group matched something).
+	pub fn captures<T any>(s string) Option<T> {
+		val m = self.find(s)?
+		var out T
+		val v = reflect.valueOf(&out).elem()
+		if v.kind() != reflect.Struct {
+			panic("regex.captures: T must be a struct")
+		}
+		val t = v.type()
+		for i in t.numField() {
+			val f = t.field(i)
+			if !f.isExported() {
+				continue
+			}
+			val g = m.group(f.Name)
+			if !setField(v.field(i), g) {
+				return None
+			}
+		}
+		return Some(out)
+	}
+
+	// replace returns s with each match replaced by with, in which $name
+	// and ${name} (or $1) stand for groups.
+	pub fn replace(s string, with string) string { return self.re.replaceAllString(s, with) }
+
+	// replaceWith returns s with each match replaced by what f returns
+	// for it.
+	pub fn replaceWith(s string, f fn(Match) string) string {
+		var b = text.Builder()
+		var last = 0
+		for m in self.findAll(s) {
+			b.add(s[last:m.start])
+			b.add(f(m))
+			last = m.end
+		}
+		b.add(s[last:])
+		return b.string()
+	}
+
+	// split returns the parts of s between matches.
+	pub fn split(s string) Seq<string> {
+		val parts = self.re.split(s, -1)
+		return fn(yield fn(string) bool) {
+			for p in parts {
+				if !yield(p) {
+					return
+				}
+			}
+		}
+	}
+
+	// groupNames returns the names of the pattern's named groups.
+	pub fn groupNames() List<string> {
+		var out List<string> = []
+		for n in self.re.subexpNames() {
+			if n != "" {
+				out.push(n)
+			}
+		}
+		return out
+	}
+
+	// string returns the pattern.
+	pub fn string() string { return self.re.string() }
+
+	fn matchOf(s string, loc []int) Match {
+		return Match(text: s[loc[0]:loc[1]], start: loc[0], end: loc[1], src: s, loc: loc, names: self.re.subexpNames())
+	}
+}
+
+fn setField(f reflect.Value, g Option<string>) bool {
+	val kind = f.kind()
+	val target = f
+	val s = g.unwrap("")
+	switch kind {
+	case reflect.String:
+		target.setString(s)
+	case reflect.Int, reflect.Int64, reflect.Int32:
+		switch text.toI64(s) {
+		case Ok(n):
+			target.setInt(n)
+		case Err(_):
+			return false
+		}
+	case reflect.Float64, reflect.Float32:
+		switch text.toFloat(s) {
+		case Ok(x):
+			target.setFloat(x)
+		case Err(_):
+			return false
+		}
+	case reflect.Bool:
+		target.setBool(s != "")
+	}
+	return true
+}
+
+// A match of a pattern in a text.
+pub struct Match {
+	// text is the matched text.
+	pub text string
+	// start and end are its byte offsets in the text searched.
+	pub start int
+	pub end int
+	src string
+	loc []int
+	names []string
+
+	// group returns the text of the named group, if it took part.
+	pub fn group(name string) Option<string> {
+		for i, n in self.names {
+			if n != "" && text.equalFold(n, name) {
+				return self.groupAt(i)
+			}
+		}
+		return None
+	}
+
+	// groupAt returns the text of group i (0 is the whole match), if it
+	// took part.
+	pub fn groupAt(i int) Option<string> {
+		if i < 0 || 2*i+1 >= len(self.loc) || self.loc[2*i] < 0 {
+			return None
+		}
+		return Some(self.src[self.loc[2*i]:self.loc[2*i+1]])
+	}
+
+	// groups returns the texts of the numbered groups, "" for one that
+	// didn't take part.
+	pub fn groups() List<string> {
+		var out List<string> = []
+		for var i = 1; 2*i+1 < len(self.loc); i++ {
+			out.push(self.groupAt(i).unwrap(""))
+		}
+		return out
+	}
+}

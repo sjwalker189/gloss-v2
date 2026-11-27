@@ -1,0 +1,501 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package json reads and writes JSON, decoding into and encoding from
+// Gloss types as package codec describes.
+//
+//	struct User {
+//		pub id int
+//		pub name string `json:"display_name"`
+//		pub email ?string       // absent or null is None
+//		pub role Role           // an enum: "admin" | "viewer"
+//	}
+//	val u = json.decode<User>(body)?      // Err says where: "field users.3.email: ..."
+//	val out = json.encode(u)              // a string
+//
+// For JSON whose shape isn't known, parse returns a Value tree.
+package json
+
+import (
+	"codec"
+	"golang/math" as gomath
+	"golang/strconv"
+	"golang/unicode/utf16"
+	"golang/unicode/utf8"
+	"io"
+	"text"
+)
+
+// A JSON value.
+pub type Value = codec.Value
+
+// Where JSON didn't fit, or wasn't JSON.
+pub type Error = codec.Error
+
+// decode reads text as JSON and decodes it into a T; with strict, an
+// object field T doesn't have is an error.
+pub fn decode<T any>(data string | Bytes, strict bool = false) Result<T, Error> {
+	val s = switch typeof(data) { case string: data; case Bytes: string(data) }
+	val v = parse(s)?
+	var opts = codec.options("json")
+	opts.strict = strict
+	return codec.decode<T>(v, opts)
+}
+
+// encode returns v as JSON; with pretty, indented over lines.
+pub fn encode<T any>(v T, pretty bool = false) string {
+	return render(codec.encode(v, codec.options("json")), pretty)
+}
+
+// encodeAny returns v, of any type, as JSON.
+pub fn encodeAny(v any, pretty bool = false) string {
+	return render(codec.encodeAny(v, codec.options("json")), pretty)
+}
+
+// decodeStream decodes the values of r, one JSON value per line
+// (newline-delimited JSON), or the elements of one top-level array.
+pub fn decodeStream<T any>(r io.Reader) Stream<T, Error> {
+	return stream<T, Error>(yield => {
+		var buffered List<string> = []
+		var sawArray = false
+		var lineErr Option<Error> = None
+		val err = io.lines(r).feed(line => {
+			val l = text.trim(line)
+			if l == "" {
+				return true
+			}
+			if sawArray || (len(buffered) == 0 && text.startsWith(l, "[")) {
+				sawArray = true
+				buffered.push(line)
+				return true
+			}
+			switch decode<T>(l) {
+			case Ok(v):
+				return yield(v)
+			case Err(e):
+				lineErr = Some(e)
+				return false
+			}
+		})
+		if val Some(e) = err {
+			return Some(codec.Error.Invalid("", e.error()))
+		}
+		if lineErr.isSome() {
+			return lineErr
+		}
+		if sawArray {
+			val parsed = parse(text.join(buffered.iter(), "\n"))
+			if val Err(e) = parsed {
+				return Some(e)
+			}
+			if val Ok(codec.Value.Array(xs)) = parsed {
+				for i, x in xs {
+					switch codec.decode<T>(x, codec.options("json")) {
+					case Ok(v):
+						if !yield(v) {
+							return None
+						}
+					case Err(e):
+						return Some(prefix(e, i))
+					}
+				}
+			}
+		}
+		return None
+	})
+}
+
+fn prefix(e Error, i int) Error {
+	val p = strconv.itoa(i)
+	return match e {
+		Missing(path) => Error.Missing(joinPath(p, path)),
+		WrongType(path, a, b) => Error.WrongType(joinPath(p, path), a, b),
+		Invalid(path, m) => Error.Invalid(joinPath(p, path), m),
+		Unknown(path) => Error.Unknown(joinPath(p, path)),
+		_ => e,
+	}
+}
+
+fn joinPath(a string, b string) string {
+	if b == "" {
+		return a
+	}
+	return a + "." + b
+}
+
+// encodeStream writes each of values to w as a line of JSON.
+pub fn encodeStream<T any>(w io.Writer, values Seq<T>) Result<void, io.Error> {
+	for v in values {
+		io.write(w, encode(v) + "\n")?
+	}
+	return Ok()
+}
+
+// Parsing
+
+// parse reads text as a JSON Value.
+pub fn parse(s string) Result<Value, Error> {
+	var p = Parser(s: s, i: 0)
+	p.space()
+	val v = p.value(0)?
+	p.space()
+	if p.i < len(p.s) {
+		return Err(p.fail("unexpected " + p.what() + " after the value"))
+	}
+	return Ok(v)
+}
+
+struct Parser {
+	s string
+	i int
+
+	mut fn space() {
+		for self.i < len(self.s) {
+			switch self.s[self.i] {
+			case ' ', '\t', '\n', '\r':
+				self.i++
+			default:
+				return
+			}
+		}
+	}
+
+	fn fail(message string) Error {
+		var line = 1
+		var col = 1
+		for var j = 0; j < self.i && j < len(self.s); j++ {
+			if self.s[j] == '\n' {
+				line++
+				col = 1
+			} else {
+				col++
+			}
+		}
+		return Error.Syntax(line, col, message)
+	}
+
+	fn what() string {
+		if self.i >= len(self.s) {
+			return "end of input"
+		}
+		val r, _ = utf8.decodeRuneInString(self.s[self.i:])
+		return text.quote(string(r))
+	}
+
+	mut fn value(depth int) Result<Value, Error> {
+		if depth > 1000 {
+			return Err(self.fail("nested too deeply"))
+		}
+		if self.i >= len(self.s) {
+			return Err(self.fail("unexpected end of input"))
+		}
+		val c = self.s[self.i]
+		switch {
+		case c == '{':
+			return self.object(depth)
+		case c == '[':
+			return self.array(depth)
+		case c == '"':
+			return self.str().map(s => Value.String(s))
+		case c == 't':
+			return self.word("true", Value.Bool(true))
+		case c == 'f':
+			return self.word("false", Value.Bool(false))
+		case c == 'n':
+			return self.word("null", Value.Null)
+		case c == '-' || (c >= '0' && c <= '9'):
+			return self.number()
+		}
+		return Err(self.fail("unexpected " + self.what()))
+	}
+
+	mut fn word(w string, v Value) Result<Value, Error> {
+		if text.startsWith(self.s[self.i:], w) {
+			self.i += len(w)
+			return Ok(v)
+		}
+		return Err(self.fail("unexpected " + self.what()))
+	}
+
+	mut fn object(depth int) Result<Value, Error> {
+		self.i++ // {
+		var entries List<(string, Value)> = []
+		self.space()
+		if self.i < len(self.s) && self.s[self.i] == '}' {
+			self.i++
+			return Ok(Value.Object(entries))
+		}
+		for {
+			self.space()
+			if self.i >= len(self.s) || self.s[self.i] != '"' {
+				return Err(self.fail("expected a field name in quotes, found " + self.what()))
+			}
+			val key = self.str()?
+			self.space()
+			if self.i >= len(self.s) || self.s[self.i] != ':' {
+				return Err(self.fail("expected : after the field name, found " + self.what()))
+			}
+			self.i++
+			self.space()
+			val v = self.value(depth + 1)?
+			entries.push((key, v))
+			self.space()
+			if self.i < len(self.s) && self.s[self.i] == ',' {
+				self.i++
+				continue
+			}
+			if self.i < len(self.s) && self.s[self.i] == '}' {
+				self.i++
+				return Ok(Value.Object(entries))
+			}
+			return Err(self.fail("expected , or } in an object, found " + self.what()))
+		}
+	}
+
+	mut fn array(depth int) Result<Value, Error> {
+		self.i++ // [
+		var xs List<Value> = []
+		self.space()
+		if self.i < len(self.s) && self.s[self.i] == ']' {
+			self.i++
+			return Ok(Value.Array(xs))
+		}
+		for {
+			self.space()
+			xs.push(self.value(depth + 1)?)
+			self.space()
+			if self.i < len(self.s) && self.s[self.i] == ',' {
+				self.i++
+				continue
+			}
+			if self.i < len(self.s) && self.s[self.i] == ']' {
+				self.i++
+				return Ok(Value.Array(xs))
+			}
+			return Err(self.fail("expected , or ] in an array, found " + self.what()))
+		}
+	}
+
+	mut fn str() Result<string, Error> {
+		self.i++ // "
+		var b = text.Builder()
+		var start = self.i
+		for self.i < len(self.s) {
+			val c = self.s[self.i]
+			switch {
+			case c == '"':
+				b.add(self.s[start:self.i])
+				self.i++
+				return Ok(b.string())
+			case c == '\\':
+				b.add(self.s[start:self.i])
+				self.i++
+				if self.i >= len(self.s) {
+					return Err(self.fail("unterminated string"))
+				}
+				val e = self.s[self.i]
+				self.i++
+				switch e {
+				case '"', '\\', '/':
+					b.addRune(rune(e))
+				case 'b':
+					b.add("\b")
+				case 'f':
+					b.add("\f")
+				case 'n':
+					b.add("\n")
+				case 'r':
+					b.add("\r")
+				case 't':
+					b.add("\t")
+				case 'u':
+					var r = self.hex4()?
+					if utf16.isSurrogate(r) && self.i + 6 <= len(self.s) && self.s[self.i] == '\\' && self.s[self.i+1] == 'u' {
+						self.i += 2
+						val r2 = self.hex4()?
+						r = utf16.decodeRune(r, r2)
+					}
+					b.addRune(r)
+				default:
+					self.i--
+					return Err(self.fail("invalid escape \\" + string(rune(e))))
+				}
+				start = self.i
+			case c < 0x20:
+				return Err(self.fail("control character in a string"))
+			default:
+				self.i++
+			}
+		}
+		return Err(self.fail("unterminated string"))
+	}
+
+	mut fn hex4() Result<rune, Error> {
+		if self.i + 4 > len(self.s) {
+			return Err(self.fail("short \\u escape"))
+		}
+		val n, err = strconv.parseUint(self.s[self.i:self.i+4], 16, 32)
+		if err != nil {
+			return Err(self.fail("invalid \\u escape"))
+		}
+		self.i += 4
+		return Ok(rune(n))
+	}
+
+	mut fn number() Result<Value, Error> {
+		val start = self.i
+		if self.s[self.i] == '-' {
+			self.i++
+		}
+		var isFloat = false
+		for self.i < len(self.s) {
+			val c = self.s[self.i]
+			if c >= '0' && c <= '9' {
+				self.i++
+			} else if c == '.' || c == 'e' || c == 'E' || ((c == '+' || c == '-') && (self.s[self.i-1] == 'e' || self.s[self.i-1] == 'E')) {
+				isFloat = true
+				self.i++
+			} else {
+				break
+			}
+		}
+		val lit = self.s[start:self.i]
+		if !isFloat {
+			val n, err = strconv.parseInt(lit, 10, 64)
+			if err == nil {
+				return Ok(Value.Int(n))
+			}
+		}
+		val f, err = strconv.parseFloat(lit, 64)
+		if err != nil {
+			self.i = start
+			return Err(self.fail("invalid number " + text.quote(lit)))
+		}
+		return Ok(Value.Float(f))
+	}
+}
+
+// Printing
+
+// render returns v as JSON; with pretty, indented with two spaces.
+pub fn render(v Value, pretty bool = false) string {
+	var b = text.Builder()
+	write(&b, v, pretty, 0)
+	return b.string()
+}
+
+fn write(b *text.Builder, v Value, pretty bool, depth int) {
+	match v {
+		Null => { b.add("null") },
+		Bool(x) => { b.add(switch { case x: "true"; default: "false" }) },
+		Int(n) => { b.add(strconv.formatInt(n, 10)) },
+		Float(f) => { b.add(formatFloat(f)) },
+		String(s) => { quoteTo(b, s) },
+		Array(xs) => {
+			if len(xs) == 0 {
+				b.add("[]")
+				return
+			}
+			b.add("[")
+			for i, x in xs {
+				if i > 0 {
+					b.add(",")
+				}
+				newline(b, pretty, depth + 1)
+				write(b, x, pretty, depth + 1)
+			}
+			newline(b, pretty, depth)
+			b.add("]")
+		},
+		Object(entries) => {
+			if len(entries) == 0 {
+				b.add("{}")
+				return
+			}
+			b.add("{")
+			for i, e in entries {
+				if i > 0 {
+					b.add(",")
+				}
+				newline(b, pretty, depth + 1)
+				quoteTo(b, e.0)
+				b.add(":")
+				if pretty {
+					b.add(" ")
+				}
+				write(b, e.1, pretty, depth + 1)
+			}
+			newline(b, pretty, depth)
+			b.add("}")
+		},
+	}
+}
+
+fn newline(b *text.Builder, pretty bool, depth int) {
+	if pretty {
+		b.add("\n")
+		b.add(text.repeat("  ", depth))
+	}
+}
+
+fn formatFloat(f f64) string {
+	if gomath.isNaN(f) || gomath.isInf(f, 0) {
+		return "null"
+	}
+	val abs = gomath.abs(f)
+	var format = u8('f')
+	if abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+		format = 'e'
+	}
+	val s = strconv.formatFloat(f, format, -1, 64)
+	if format == 'f' && !text.contains(s, ".") {
+		return s + ".0"
+	}
+	return s
+}
+
+fn quoteTo(b *text.Builder, s string) {
+	b.add("\"")
+	var start = 0
+	for var i = 0; i < len(s); {
+		val c = s[i]
+		if c < 0x20 || c == '"' || c == '\\' {
+			b.add(s[start:i])
+			switch c {
+			case '"':
+				b.add("\\\"")
+			case '\\':
+				b.add("\\\\")
+			case '\n':
+				b.add("\\n")
+			case '\r':
+				b.add("\\r")
+			case '\t':
+				b.add("\\t")
+			default:
+				b.add("\\u00")
+				b.add("0123456789abcdef"[c>>4:c>>4+1])
+				b.add("0123456789abcdef"[c&15:c&15+1])
+			}
+			i++
+			start = i
+			continue
+		}
+		if c < utf8.RuneSelf {
+			i++
+			continue
+		}
+		val r, size = utf8.decodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			b.add(s[start:i])
+			b.add("\\ufffd")
+			i++
+			start = i
+			continue
+		}
+		i += size
+	}
+	b.add(s[start:])
+	b.add("\"")
+}

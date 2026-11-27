@@ -45,8 +45,8 @@ by types, and safe defaults.
 | process | done |
 | log | done: log.info("msg", "name", value, ...); sinks text, json, memory; with/withSink/withLevel |
 | test | first version: eq, eqOk, eqErr, eqSome, ok, err, some, none, isTrue, contains, panics |
-| regex | |
-| codec, json, toml, csv | |
+| regex | done (captures<T> fills a struct from named groups) |
+| codec, json, toml, csv | codec and json done (reflection; struct tags for names, default:"..." for defaults); toml, csv next |
 | url, net, http | |
 | cli, config | |
 | sql | |
