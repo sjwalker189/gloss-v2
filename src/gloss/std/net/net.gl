@@ -1,0 +1,291 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package net talks TCP and UDP, and works with IP addresses.
+//
+//	val conn = net.connect("example.com", 80)?
+//	io.write(conn, "GET / HTTP/1.0\r\n\r\n")?
+//
+//	val l = net.listen(9000)?
+//	for conn in l.connections().iter() { sync.spawn(() => serve(conn)) }
+//
+// connect and lookup stop at the context's deadline or cancellation.
+// Most programs use package http instead.
+package net
+
+import (
+	"golang/errors"
+	"golang/net" as gonet
+	"golang/net/netip"
+	"golang/os" as goos
+	"golang/strconv"
+	"golang/syscall"
+	"io"
+	"sync"
+	"text"
+)
+
+// An Error says why a network operation failed.
+pub enum Error {
+	// Refused: nothing listens at the address.
+	Refused(address string)
+	// Timeout: the deadline passed.
+	Timeout(address string)
+	// Unreachable: no route to the address.
+	Unreachable(address string)
+	// DnsFailed: the host name couldn't be looked up.
+	DnsFailed(host string)
+	// AddressInUse: another program listens on the port.
+	AddressInUse(address string)
+	// Closed: the connection or listener was closed.
+	Closed
+	// Io: any other failure.
+	Io(address string, cause error)
+
+	pub fn error() string {
+		return match self {
+			Refused(a) => a + ": connection refused",
+			Timeout(a) => a + ": timed out",
+			Unreachable(a) => a + ": unreachable",
+			DnsFailed(h) => h + ": no such host",
+			AddressInUse(a) => a + ": address in use",
+			Closed => "closed",
+			Io(a, cause) => a + ": " + cause.error(),
+		}
+	}
+}
+
+fn fromGo(address string, err error) Error {
+	var dnsErr *gonet.DNSError = nil
+	switch {
+	case errors.as(err, &dnsErr):
+		return DnsFailed(dnsErr.Name)
+	case errors.is(err, syscall.ECONNREFUSED):
+		return Refused(address)
+	case errors.is(err, syscall.EADDRINUSE):
+		return AddressInUse(address)
+	case errors.is(err, syscall.EHOSTUNREACH) || errors.is(err, syscall.ENETUNREACH):
+		return Unreachable(address)
+	case errors.is(err, goos.ErrDeadlineExceeded) || isTimeout(err):
+		return Timeout(address)
+	case errors.is(err, gonet.ErrClosed):
+		return Closed
+	}
+	return Io(address, err)
+}
+
+fn isTimeout(err error) bool {
+	var ne gonet.Error = nil
+	return errors.as(err, &ne) && ne.timeout()
+}
+
+// A host and port.
+pub struct Address {
+	pub host string
+	pub port int
+
+	// string formats the address as host:port ([host]:port for IPv6).
+	pub fn string() string { return gonet.joinHostPort(self.host, strconv.itoa(self.port)) }
+}
+
+fn addressOf(a gonet.Addr) Address {
+	if a == nil {
+		return Address("", 0)
+	}
+	val h, p, err = gonet.splitHostPort(a.string())
+	if err != nil {
+		return Address(a.string(), 0)
+	}
+	return Address(h, text.toInt(p).unwrap(0))
+}
+
+// parseAddress reads "host:port".
+pub fn parseAddress(s string) Result<Address, text.ParseError> {
+	val h, p, err = gonet.splitHostPort(s)
+	if err != nil {
+		return Err(text.ParseError.InvalidSyntax(s, 0, "host:port"))
+	}
+	val port = text.toInt(p)?
+	return Ok(Address(h, port))
+}
+
+// Connections
+
+// A TCP connection: an io.Reader and io.Writer.
+pub struct Conn {
+	c gonet.Conn
+
+	pub fn read(buf []u8) Result<Option<int>, io.Error> { return io.fromGoReader(self.c).read(buf) }
+
+	pub fn write(data []u8) Result<int, io.Error> { return io.fromGoWriter(self.c).write(data) }
+
+	// lines returns the lines the other end sends.
+	pub fn lines() Stream<string, io.Error> { return io.lines(io.fromGoReader(self.c)) }
+
+	// remote returns the other end's address.
+	pub fn remote() Address { return addressOf(self.c.remoteAddr()) }
+
+	// local returns this end's address.
+	pub fn local() Address { return addressOf(self.c.localAddr()) }
+
+	// close closes the connection.
+	pub fn close() { _ = self.c.close() }
+
+	// toGo returns the base layer's net.Conn.
+	pub fn toGo() gonet.Conn { return self.c }
+}
+
+// connect opens a TCP connection to host and port, stopping at the
+// context's deadline.
+pub fn connect(host string, port int) Result<Conn, Error> {
+	val address = gonet.joinHostPort(host, strconv.itoa(port))
+	val ctx, cancel = sync.toGoContext()
+	defer cancel()
+	var d gonet.Dialer
+	val c, err = d.dialContext(ctx, "tcp", address)
+	if err != nil {
+		return Err(fromGo(address, err))
+	}
+	return Ok(Conn(c))
+}
+
+// A TCP listener.
+pub struct Listener {
+	l gonet.Listener
+
+	// accept waits for the next connection.
+	pub fn accept() Result<Conn, Error> {
+		val c, err = self.l.accept()
+		if err != nil {
+			return Err(fromGo(self.l.addr().string(), err))
+		}
+		return Ok(Conn(c))
+	}
+
+	// connections returns the connections as they arrive, until the
+	// listener is closed.
+	pub fn connections() Stream<Conn, Error> {
+		val l = self
+		return stream<Conn, Error>(yield => {
+			for {
+				switch l.accept() {
+				case Ok(c):
+					if !yield(c) {
+						return None
+					}
+				case Err(Closed):
+					return None
+				case Err(e):
+					return Some(e)
+				}
+			}
+		})
+	}
+
+	// address returns the address it listens on (with the port chosen, if
+	// it listened on port 0).
+	pub fn address() Address { return addressOf(self.l.addr()) }
+
+	// close stops listening.
+	pub fn close() { _ = self.l.close() }
+
+	// toGo returns the base layer's net.Listener.
+	pub fn toGo() gonet.Listener { return self.l }
+}
+
+// listen listens for TCP connections on port (0 picks a free one) at
+// host ("" or "0.0.0.0" for every interface).
+pub fn listen(port int, host string = "") Result<Listener, Error> {
+	val address = gonet.joinHostPort(host, strconv.itoa(port))
+	val l, err = gonet.listen("tcp", address)
+	if err != nil {
+		return Err(fromGo(address, err))
+	}
+	return Ok(Listener(l))
+}
+
+// A UDP socket.
+pub struct UdpSocket {
+	c *gonet.UDPConn
+
+	// send sends data to address.
+	pub fn send(to Address, data Bytes) Result<void, Error> {
+		val a, err = gonet.resolveUDPAddr("udp", to.string())
+		if err != nil {
+			return Err(fromGo(to.string(), err))
+		}
+		val _, err2 = self.c.writeToUDP(data, a)
+		if err2 != nil {
+			return Err(fromGo(to.string(), err2))
+		}
+		return Ok()
+	}
+
+	// receive waits for a packet, and returns it and who sent it.
+	pub fn receive() Result<(Bytes, Address), Error> {
+		val buf = make([]u8, 65536)
+		val n, from, err = self.c.readFromUDP(buf)
+		if err != nil {
+			return Err(fromGo(self.c.localAddr().string(), err))
+		}
+		return Ok((Bytes(buf[:n]), addressOf(from)))
+	}
+
+	// address returns the address the socket is bound to.
+	pub fn address() Address { return addressOf(self.c.localAddr()) }
+
+	// close closes the socket.
+	pub fn close() { _ = self.c.close() }
+}
+
+// udp opens a UDP socket on port (0 picks a free one).
+pub fn udp(port int = 0, host string = "") Result<UdpSocket, Error> {
+	val a, err = gonet.resolveUDPAddr("udp", gonet.joinHostPort(host, strconv.itoa(port)))
+	if err != nil {
+		return Err(fromGo(host, err))
+	}
+	val c, err2 = gonet.listenUDP("udp", a)
+	if err2 != nil {
+		return Err(fromGo(a.string(), err2))
+	}
+	return Ok(UdpSocket(c))
+}
+
+// Addresses
+
+// An IP address, v4 or v6. Ips are values: compare them with ==.
+pub struct Ip {
+	a netip.Addr
+
+	pub fn isLoopback() bool { return self.a.isLoopback() }
+	pub fn isPrivate() bool { return self.a.isPrivate() }
+	pub fn is4() bool { return self.a.is4() || self.a.is4In6() }
+	pub fn is6() bool { return self.a.is6() && !self.a.is4In6() }
+	pub fn isUnspecified() bool { return self.a.isUnspecified() }
+	pub fn string() string { return self.a.string() }
+}
+
+// parseIp reads an IP address: "192.168.1.10", "::1".
+pub fn parseIp(s string) Result<Ip, text.ParseError> {
+	val a, err = netip.parseAddr(s)
+	if err != nil {
+		return Err(text.ParseError.InvalidSyntax(s, 0, "an IP address"))
+	}
+	return Ok(Ip(a))
+}
+
+// lookup returns the IP addresses of host.
+pub fn lookup(host string) Result<List<Ip>, Error> {
+	val ctx, cancel = sync.toGoContext()
+	defer cancel()
+	val addrs, err = gonet.DefaultResolver.lookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return Err(fromGo(host, err))
+	}
+	var out List<Ip> = []
+	for a in addrs {
+		out.push(Ip(a.unmap()))
+	}
+	return Ok(out)
+}
