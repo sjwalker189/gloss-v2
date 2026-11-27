@@ -141,20 +141,24 @@ doesn't yet.
   (`misc/gloss/frontend-test.sh`). It runs glossc with `GLOSSFRONT`, which
   makes glossc check the named packages itself and hand the unit to v1's
   back end with `-glossunit`.
-- Speed, over gloss/std (2026-11-27, after a profiling pass). The gate
-  compares glossc's front end with v1's syntax + types2 + writer; v1's
-  `-bench` now splits its old fe:parse into parse, typecheck, write and
-  read.
-  - glossc's front end takes 149ms against v1's 91ms (1.63×; it was
-    6.4×). By phase: parse 16 vs 9ms, check 58 vs 56ms, write 75 vs 26ms.
-  - Reading the units takes 70ms, against v1's 60ms for its own.
-  - What's left is the writer's per-node overhead. Its units are no
-    bigger than v1's (math: 150KB vs 172KB). Every Expr is 456 bytes,
-    one 16-byte slot per variant, because the wrapper types differ.
-    Making them share a slot is the enum-layout decision.
+- Speed, over gloss/std (2026-11-27). The gate compares glossc's front
+  end with v1's syntax + types2 + writer; v1's `-bench` now splits its old
+  fe:parse into parse, typecheck, write and read.
+  - glossc's front end takes 103ms against v1's 91ms (1.13×; it was 6.4×).
+    By phase: parse 14 vs 10ms, check 46 vs 60ms, write 46 vs 28ms.
+  - Reading the units takes 70ms, against v1's 59ms for its own.
+  - Most of the gain came from the enum layout (below), which shrank
+    ast.Expr from 456 bytes to 24. What's left is spread across the
+    writer and the parser.
   - Tools: `GLOSSFRONTTIME`, `GLOSSFRONTPROF`, TestFrontBench
     (FRONTBENCH=path,path) and TestWriteBench.
-- Decisions still open: generics and enum layout. The writer keeps v1's
+- Enum layout (decided 2026-11-27). v1's layout is kept, with one
+  change: a payload field of a named struct or array type gets a slot of
+  its underlying type. Payloads of different named types with the same
+  underlying type then share a slot, and reading or writing one is a
+  free conversion. Gloss's enums, unions and tuples keep slots of their
+  own types. The overlapping layout in plan.md §1 isn't adopted.
+- Decision still open: generics. The writer keeps Go's shaped generics.
   enum layout and Go's shaped generics.
 
 ### M3: Translate the back end
