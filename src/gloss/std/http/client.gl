@@ -5,16 +5,13 @@
 package http
 
 import (
-	"golang/bytes"
-	"golang/errors"
-	"golang/net/http" as gohttp
-	"golang/os" as goos
-	"golang/strconv"
 	"io"
 	"json" as jsonfmt
+	"net"
 	"sync"
 	"text" as txt
 	"time"
+	"url"
 )
 
 // A request for the client to send.
@@ -129,43 +126,60 @@ pub struct Client {
 	}
 
 	fn once(r ClientRequest, target string) Result<ClientResponse, Error> {
-		val run = () => {
-			val ctx, cancel = sync.toGoContext()
-			defer cancel()
-			val req, err = gohttp.newRequestWithContext(ctx, r.method, target, bytes.newReader(r.body))
-			if err != nil {
-				return Err<ClientResponse, Error>(Status(400, "invalid request: " + err.error()))
-			}
-			for k, v in self.headers {
-				req.Header.set(k, v)
-			}
-			for k, v in r.headers {
-				req.Header.set(k, v)
-			}
-			if val Some(id) = requestId() {
-				req.Header.set("X-Request-Id", id)
-			}
-			val resp, err2 = gohttp.DefaultClient.do(req)
-			if err2 != nil {
-				if errors.is(err2, goos.ErrDeadlineExceeded) || ctx.err() != nil {
-					return Err<ClientResponse, Error>(Timeout)
-				}
-				return Err<ClientResponse, Error>(Io(err2))
-			}
-			defer resp.Body.close()
-			switch io.readAll(io.fromGoReader(resp.Body)) {
-			case Ok(b):
-				return Ok<ClientResponse, Error>(ClientResponse(status: resp.StatusCode, headers: Headers(resp.Header), body: b))
-			case Err(e):
-				return Err<ClientResponse, Error>(Io(e))
-			}
-			panic("unreachable")
-		}
+		val c = self
+		val run = () => c.follow(r, target)
 		if self.timeout > 0 {
 			return sync.withTimeout(self.timeout, run)
 		}
 		return run()
 	}
+
+	// follow sends the request, following redirects (at most 10).
+	fn follow(r ClientRequest, target string) Result<ClientResponse, Error> {
+		var method = r.method
+		var body = r.body
+		var u = url.parse(target).mapErr(e => Error.Status(400, "invalid request: " + e.error()))?
+		var extra = r.headers
+		for _ in 10 {
+			var h = Headers([])
+			for k, v in self.headers {
+				h = h.with(k, v)
+			}
+			for k, v in extra {
+				h = h.with(k, v)
+			}
+			if val Some(id) = requestId() {
+				h = h.with("X-Request-Id", id)
+			}
+			val res = roundTrip(method, u, h, body)?
+			val location = res.headers.get("Location")
+			if !(res.status == 301 || res.status == 302 || res.status == 303 || res.status == 307 || res.status == 308) || location.isNone() {
+				return Ok(res)
+			}
+			val next = u.join(location.unwrap("")).mapErr(e => Error.Io(e))?
+			if res.status == 303 && method != "HEAD" || (res.status == 301 || res.status == 302) && method == "POST" {
+				method = "GET"
+				body = Bytes("")
+				extra = without(extra, "Content-Type")
+			}
+			if next.host != u.host {
+				// Credentials stay with the host they were for.
+				extra = without(without(extra, "Authorization"), "Cookie")
+			}
+			u = next
+		}
+		return Err(Status(310, "too many redirects"))
+	}
+}
+
+fn without(m Map<string, string>, name string) Map<string, string> {
+	val out = make(Map<string, string>)
+	for k, v in m {
+		if canonicalKey(k) != canonicalKey(name) {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 // clientFor returns a Client for baseUrl.
@@ -187,4 +201,164 @@ pub fn postJson<T any>(url string, v T) Result<ClientResponse, Error> { return c
 // send sends r.
 pub fn send(r ClientRequest) Result<ClientResponse, Error> { return clientFor().send(r) }
 
-fn statusText(code int) string { return strconv.itoa(code) + " " + gohttp.statusText(code) }
+// Connections
+
+// A Transport is a connection to a server: TCP, or TLS over it.
+pub interface Transport {
+	read(buf []u8) Result<Option<int>, io.Error>
+	write(data []u8) Result<int, io.Error>
+	close()
+}
+
+// A connection kept open for the next request to its server.
+struct PooledConn {
+	t Transport
+	br *io.BufferedReader
+}
+
+var pool = sync.guard(make(Map<string, List<PooledConn>>))
+
+fn poolKey(u url.Url) string { return u.scheme + "://" + u.hostPort() }
+
+fn takeConn(key string) Option<PooledConn> {
+	return pool.with(m => {
+		val conns = m.get(key).unwrap([])
+		if len(conns) == 0 {
+			return Option<PooledConn>.None
+		}
+		(*m)[key] = List(conns.slice()[:len(conns) - 1])
+		return Some(conns[len(conns) - 1])
+	})
+}
+
+fn putConn(key string, c PooledConn) {
+	val kept = pool.with(m => {
+		val conns = m.get(key).unwrap([])
+		if len(conns) >= 8 {
+			return false
+		}
+		(*m)[key] = conns.concat([c])
+		return true
+	})
+	if !kept {
+		c.t.close()
+	}
+}
+
+fn dial(u url.Url) Result<PooledConn, Error> {
+	val port = u.port.unwrap(switch { case u.scheme == "https" || u.scheme == "wss": 443; default: 80 })
+	val connected = net.connect(u.host, port)
+	if val Err(e) = connected {
+		return Err(switch e { case net.Error.Timeout(_): Error.Timeout; default: Error.Io(e) })
+	}
+	val conn = connected.expect("connected")
+	var t Transport = conn
+	if u.scheme == "https" || u.scheme == "wss" {
+		t = tlsClient(conn, u.host)?
+	}
+	return Ok(PooledConn(t: t, br: io.bufferedReader(t, 16 << 10)))
+}
+
+// roundTrip sends a request on a pooled connection or a new one, and
+// reads the response. A pooled connection the server has closed is
+// retried on a new one.
+fn roundTrip(method string, u url.Url, h Headers, body Bytes) Result<ClientResponse, Error> {
+	if u.scheme != "http" && u.scheme != "https" {
+		return Err(Status(400, "unsupported protocol scheme " + txt.quote(u.scheme)))
+	}
+	val key = poolKey(u)
+	if val Some(c) = takeConn(key) {
+		match exchange(c, method, u, h, body) {
+			Ok(res) => return Ok(res),
+			Err(Io(_)) => {}, // stale: try a new connection
+			Err(e) => return Err(e),
+		}
+	}
+	val c = dial(u)?
+	return exchange(c, method, u, h, body)
+}
+
+fn exchange(c PooledConn, method string, u url.Url, h Headers, body Bytes) Result<ClientResponse, Error> {
+	val b = txt.Builder()
+	b.add(method + " " + u.requestTarget() + " HTTP/1.1\r\n")
+	var hs = h
+	if !hs.has("Host") {
+		hs = hs.with("Host", u.hostPort())
+	}
+	if !hs.has("User-Agent") {
+		hs = hs.with("User-Agent", "Gloss-http")
+	}
+	if len(body) > 0 || method == "POST" || method == "PUT" || method == "PATCH" {
+		hs = hs.with("Content-Length", txt.fromInt(i64(len(body))))
+	}
+	hs.write(&b)
+	b.add("\r\n")
+	var out = []u8(b.string())
+	out = append(out, []u8(body)...)
+	if val Err(e) = c.t.write(out) {
+		c.t.close()
+		return Err(ioError(e))
+	}
+	// Informational responses (100 Continue) come before the answer.
+	var head = Head("", Headers([]))
+	for {
+		match readHead(c.br) {
+			Ok(Some(hd)) => {
+				head = hd
+			},
+			Ok(None) => {
+				c.t.close()
+				return Err(Io(io.Error.UnexpectedEnd))
+			},
+			Err(e) => {
+				c.t.close()
+				return Err(switch e.status { case 408: Error.Timeout; default: Error.Io(Malformed(e.message)) })
+			},
+		}
+		val parts = txt.split(head.line, " ").collect()
+		if len(parts) < 2 || !txt.startsWith(parts[0], "HTTP/1.") {
+			c.t.close()
+			return Err(Io(Malformed("malformed status line " + txt.quote(head.line))))
+		}
+		val code = txt.toInt(parts[1]).unwrap(0)
+		if code >= 100 && code < 200 && code != 101 {
+			continue
+		}
+		break
+	}
+	val parts = txt.split(head.line, " ").collect()
+	val status = txt.toInt(parts[1]).unwrap(0)
+	val noBody = method == "HEAD" || status == 204 || status == 304 || status < 200
+	var reader = &BodyReader(br: c.br, kind: BodyKind.NoBody, done: true)
+	if !noBody {
+		match bodyOf(c.br, head.headers, false) {
+			Ok(r) => {
+				reader = r
+			},
+			Err(e) => {
+				c.t.close()
+				return Err(Io(Malformed(e.message)))
+			},
+		}
+	}
+	val read = io.readAll(reader)
+	if val Err(e) = read {
+		c.t.close()
+		return Err(ioError(e))
+	}
+	val data = read.expect("read")
+	val closing = txt.contains(txt.toLower(head.headers.get("Connection").unwrap("")), "close") || reader.kind == BodyKind.UntilClose || parts[0] == "HTTP/1.0"
+	if closing {
+		c.t.close()
+	} else {
+		putConn(poolKey(u), c)
+	}
+	return Ok(ClientResponse(status: status, headers: head.headers, body: data))
+}
+
+fn ioError(e io.Error) Error {
+	return switch e {
+	case io.Error.Timeout: Timeout
+	default: Io(e)
+	}
+}

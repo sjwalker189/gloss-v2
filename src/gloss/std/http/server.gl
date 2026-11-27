@@ -31,10 +31,7 @@ package http
 
 import (
 	"codec"
-	"golang/context" as gocontext
-	"golang/errors"
-	"golang/net/http" as gohttp
-	"golang/strconv"
+	"fs"
 	"io"
 	"json" as jsonfmt
 	"log"
@@ -69,7 +66,7 @@ pub enum Error {
 
 	pub fn error() string {
 		return match self {
-			Status(code, message) => strconv.itoa(code) + " " + message,
+			Status(code, message) => txt.fromInt(i64(code)) + " " + message,
 			Decode(cause) => "400 " + cause.error(),
 			Timeout => "504 timed out",
 			Io(cause) => cause.error(),
@@ -110,45 +107,6 @@ pub type Handler = fn(Request) Result<Response, Error>
 // A Middleware wraps a Handler: logging, recovery, authentication.
 pub type Middleware = fn(Handler) Handler
 
-// Headers are a request's or response's header fields, by canonical
-// name.
-pub struct Headers {
-	h gohttp.Header
-
-	// get returns the first value of the field name.
-	pub fn get(name string) Option<string> {
-		val vs = self.h.values(name)
-		if len(vs) == 0 {
-			return None
-		}
-		return Some(vs[0])
-	}
-
-	// all returns every value of the field name.
-	pub fn all(name string) List<string> { return List(self.h.values(name)) }
-
-	// names returns the names of the fields, sorted.
-	pub fn names() List<string> {
-		var out List<string> = []
-		for k in self.h {
-			out.push(k)
-		}
-		out.sort((a, b) => compareText(a, b))
-		return out
-	}
-}
-
-fn compareText(a string, b string) int {
-	return switch { case a < b: -1; case a > b: 1; default: 0 }
-}
-
-fn copyHeader(h gohttp.Header) gohttp.Header {
-	if h == nil {
-		return make(gohttp.Header)
-	}
-	return h.clone()
-}
-
 // Requests
 
 // A request to a handler.
@@ -158,7 +116,7 @@ pub struct Request {
 	pub headers Headers
 	// remote is the client's address.
 	pub remote string
-	r *gohttp.Request
+	body *BodyReader
 	vars Map<string, string>
 
 	// param returns the path parameter name (":name" or "*name" in the
@@ -185,21 +143,21 @@ pub struct Request {
 		return jsonfmt.decode<T>(body).mapErr(e => Error.Decode(e))
 	}
 
-	// form decodes the body as a form (urlencoded or multipart) into a T.
+	// form decodes the body as a form (urlencoded or multipart) into a T;
+	// a multipart form's files are left out.
 	pub fn form<T any>() Result<T, Error> {
 		val ct = self.headers.get("Content-Type").unwrap("")
-		var err error = nil
-		if txt.startsWith(ct, "multipart/") {
-			err = self.r.parseMultipartForm(32 << 20)
+		val body = self.text()?
+		var q = make(Map<string, List<string>>)
+		if txt.startsWith(ct, "multipart/form-data") {
+			match boundaryOf(ct) {
+				Some(b) => {
+					q = parseMultipart(body, b)
+				},
+				None => return Err(badRequest("invalid form: no boundary")),
+			}
 		} else {
-			err = self.r.parseForm()
-		}
-		if err != nil {
-			return Err(badRequest("invalid form: " + err.error()))
-		}
-		val q = make(Map<string, List<string>>)
-		for k, vs in self.r.PostForm {
-			q[k] = List(vs)
+			q = url.parseQuery(body)
 		}
 		return url.decodeQuery<T>(q).mapErr(e => Error.Decode(e))
 	}
@@ -209,38 +167,86 @@ pub struct Request {
 
 	// bytes reads the body (at most 10 MB).
 	pub fn bytes() Result<Bytes, Error> {
-		switch io.readAll(io.limit(io.fromGoReader(self.r.Body), 10 << 20)) {
-		case Ok(b):
-			return Ok(b)
-		case Err(e):
-			return Err(Io(e))
-		}
-		panic("unreachable")
+		return io.readAll(io.limit(self.bodyReader(), 10 << 20)).mapErr(e => Error.Io(e))
 	}
 
 	// body returns the body as it arrives, for large uploads.
-	pub fn body() Stream<Bytes, Error> { return io.chunks(io.fromGoReader(self.r.Body)).mapErr(e => Error.Io(e)) }
+	pub fn body() Stream<Bytes, Error> { return io.chunks(self.bodyReader()).mapErr(e => Error.Io(e)) }
+
+	fn bodyReader() io.Reader {
+		if self.body == nil {
+			return &BodyReader(br: nil, kind: BodyKind.NoBody, done: true)
+		}
+		return self.body
+	}
 
 	// header returns the first value of the header field name.
 	pub fn header(name string) Option<string> { return self.headers.get(name) }
 
 	// cookie returns the value of the cookie name.
 	pub fn cookie(name string) Option<string> {
-		val c, err = self.r.cookie(name)
-		if err != nil {
-			return None
+		for h in self.headers.all("Cookie") {
+			for part in txt.split(h, ";") {
+				if val Some((k, v)) = txt.cut(txt.trim(part), "=") {
+					if k == name {
+						return Some(txt.trimPrefix(txt.trimSuffix(v, "\""), "\""))
+					}
+				}
+			}
 		}
-		return Some(c.Value)
+		return None
 	}
-
-	// toGo returns the base layer's *http.Request.
-	pub fn toGo() *gohttp.Request { return self.r }
 }
 
-fn requestOf(r *gohttp.Request, vars Map<string, string>) Request {
-	var u = url.fromGo(r.URL)
-	u.host = r.Host
-	return Request(method: r.Method, url: u, headers: Headers(r.Header), remote: r.RemoteAddr, r: r, vars: vars)
+// boundaryOf returns the boundary parameter of a multipart content type.
+fn boundaryOf(ct string) Option<string> {
+	for part in txt.split(ct, ";") {
+		if val Some((k, v)) = txt.cut(txt.trim(part), "=") {
+			if txt.toLower(k) == "boundary" {
+				return Some(txt.trimPrefix(txt.trimSuffix(v, "\""), "\""))
+			}
+		}
+	}
+	return None
+}
+
+// parseMultipart returns the fields of a multipart/form-data body, but
+// not its files.
+fn parseMultipart(body string, boundary string) Map<string, List<string>> {
+	val out = make(Map<string, List<string>>)
+	val delim = "--" + boundary
+	for part in txt.split(body, delim) {
+		if part == "" || txt.startsWith(part, "--") {
+			continue
+		}
+		val p = txt.trimPrefix(part, "\r\n")
+		match txt.cut(p, "\r\n\r\n") {
+			Some((head, content)) => {
+				var name = ""
+				var isFile = false
+				for line in txt.lines(head) {
+					val l = txt.toLower(line)
+					if txt.startsWith(l, "content-disposition:") {
+						for param in txt.split(line, ";") {
+							if val Some((k, v)) = txt.cut(txt.trim(param), "=") {
+								val key = txt.toLower(k)
+								if key == "name" {
+									name = txt.trimPrefix(txt.trimSuffix(v, "\""), "\"")
+								} else if key == "filename" {
+									isFile = true
+								}
+							}
+						}
+					}
+				}
+				if name != "" && !isFile {
+					out[name] = out.get(name).unwrap([]).concat([txt.trimSuffix(content, "\r\n")])
+				}
+			},
+			None => {},
+		}
+	}
+	return out
 }
 
 // Responses
@@ -252,7 +258,11 @@ pub enum Body {
 	Data(Bytes)
 	File(path string, download bool)
 	Events(stream Stream<Event, Error>)
-	Raw(write fn(w gohttp.ResponseWriter, r *gohttp.Request))
+	// Chunks: the body as it is made, for long or slow responses.
+	Chunks(stream Stream<Bytes, Error>)
+	// Upgrade: the connection, taken over by another protocol after the
+	// response's header (a WebSocket).
+	Upgrade(run fn(conn net.Conn, reader *io.BufferedReader))
 }
 
 // A server-sent event.
@@ -287,6 +297,26 @@ pub struct Cookie {
 	pub maxAge time.Duration
 	pub httpOnly bool
 	pub secure bool
+
+	// string formats the cookie as a Set-Cookie field's value.
+	pub fn string() string {
+		var s = self.name + "=" + self.value
+		if self.path != "" {
+			s += "; Path=" + self.path
+		}
+		if self.maxAge > 0 {
+			s += "; Max-Age=" + txt.fromInt(i64(self.maxAge) / 1_000_000_000)
+		} else if self.maxAge < 0 {
+			s += "; Max-Age=0"
+		}
+		if self.httpOnly {
+			s += "; HttpOnly"
+		}
+		if self.secure {
+			s += "; Secure"
+		}
+		return s + "; SameSite=Lax"
+	}
 }
 
 // cookie returns a Cookie for the whole site, readable only by the server
@@ -298,14 +328,13 @@ pub fn cookie(name string, value string, maxAge time.Duration = 0) Cookie {
 // A response.
 pub struct Response {
 	pub status int
-	pub headers gohttp.Header
+	pub headers Headers
 	pub body Body
 
 	// header returns the response with the header field name set.
 	pub fn header(name string, value string) Response {
 		var r = self
-		r.headers = copyHeader(self.headers)
-		r.headers.set(name, value)
+		r.headers = self.headers.with(name, value)
 		return r
 	}
 
@@ -319,17 +348,15 @@ pub struct Response {
 	// cookie returns the response setting the cookie c.
 	pub fn cookie(c Cookie) Response {
 		var r = self
-		r.headers = copyHeader(self.headers)
-		val gc = &gohttp.Cookie(Name: c.name, Value: c.value, Path: c.path, MaxAge: int(c.maxAge / time.Second), HttpOnly: c.httpOnly, Secure: c.secure, SameSite: gohttp.SameSiteLaxMode)
-		r.headers.add("Set-Cookie", gc.string())
+		r.headers = self.headers.adding("Set-Cookie", c.string())
 		return r
 	}
 }
 
 fn response(status int, contentType string, body Body) Response {
-	val h = make(gohttp.Header)
+	var h = Headers([])
 	if contentType != "" {
-		h.set("Content-Type", contentType)
+		h = h.with("Content-Type", contentType)
 	}
 	return Response(status: status, headers: h, body: body)
 }
@@ -367,128 +394,12 @@ pub fn noContent() Response { return response(204, "", Body.Empty) }
 // ends or the client goes away.
 pub fn events(s Stream<Event, Error>) Response { return response(200, "text/event-stream", Body.Events(s)) }
 
-// raw returns a response written by the base layer's handler style, for
-// what the others don't cover.
-pub fn raw(write fn(w gohttp.ResponseWriter, r *gohttp.Request)) Response { return response(200, "", Body.Raw(write)) }
-
-fn writeResponse(w gohttp.ResponseWriter, r *gohttp.Request, res Response) {
-	val h = w.header()
-	for k, vs in res.headers {
-		for v in vs {
-			h.add(k, v)
-		}
-	}
-	match res.body {
-		Empty => { w.writeHeader(res.status) },
-		Text(s) => {
-			w.writeHeader(res.status)
-			_, _ = w.write([]u8(s))
-		},
-		Data(b) => {
-			w.writeHeader(res.status)
-			_, _ = w.write(b)
-		},
-		File(path, download) => {
-			if download {
-				h.set("Content-Disposition", "attachment; filename=" + strconv.quote(basename(path)))
-			}
-			gohttp.serveFile(w, r, path)
-		},
-		Events(s) => { writeEvents(w, r, s) },
-		Raw(write) => { write(w, r) },
-	}
-}
-
-fn basename(p string) string {
-	if val Some(i) = txt.lastIndexOf(p, "/") {
-		return p[i+1:]
-	}
-	return p
-}
-
-fn writeEvents(w gohttp.ResponseWriter, r *gohttp.Request, s Stream<Event, Error>) {
-	val h = w.header()
-	h.set("Cache-Control", "no-cache")
-	h.set("Connection", "keep-alive")
-	w.writeHeader(200)
-	val rc = gohttp.newResponseController(w)
-	_ = rc.flush()
-	val gone = r.context().done()
-	_ = s.feed(e => {
-		select {
-		case <-gone:
-			return false
-		default:
-		}
-		var b = txt.Builder()
-		if e.id != "" {
-			b.add("id: " + e.id + "\n")
-		}
-		if e.name != "" {
-			b.add("event: " + e.name + "\n")
-		}
-		for line in txt.lines(e.data) {
-			b.add("data: " + line + "\n")
-		}
-		b.add("\n")
-		if val _, err = w.write([]u8(b.string())); err != nil {
-			return false
-		}
-		return rc.flush() == nil
-	})
+// chunks returns a response whose body is s, sent as it is made.
+pub fn chunks(s Stream<Bytes, Error>, contentType string = "application/octet-stream") Response {
+	return response(200, contentType, Body.Chunks(s))
 }
 
 // Serving
-
-struct Adapter {
-	h Handler
-	timeout time.Duration
-
-	pub fn serveHTTP(w gohttp.ResponseWriter, r *gohttp.Request) {
-		if self.timeout > 0 {
-			context.deadline = time.now().add(self.timeout).toMono()
-		}
-		// The request's own context ends when the client goes away or the
-		// response is written.
-		context.done = r.context().done()
-		val id = r.Header.get("X-Request-Id")
-		val reqID = switch { case id != "": id; default: newRequestID() }
-		context.values = context.withValue(RequestIdKey(), reqID)
-		val res = runHandler(self.h, requestOf(r, make(Map<string, string>)))
-		switch res {
-		case Ok(resp):
-			writeResponse(w, r, resp)
-		case Err(e):
-			writeError(w, r, e)
-		}
-	}
-}
-
-fn runHandler(h Handler, req Request) Result<Response, Error> {
-	return h(req)
-}
-
-fn writeError(w gohttp.ResponseWriter, r *gohttp.Request, e Error) {
-	val code = e.status()
-	if val Io(cause) = e {
-		log.error("request failed", "path", r.URL.Path, "error", cause.error())
-	}
-	if txt.contains(r.Header.get("Accept"), "application/json") {
-		w.header().set("Content-Type", "application/json")
-		w.writeHeader(code)
-		_, _ = w.write([]u8(jsonfmt.encodeAny(Map<string, any>({"error": e.message()})) + "\n"))
-		return
-	}
-	w.header().set("Content-Type", "text/plain; charset=utf-8")
-	w.writeHeader(code)
-	_, _ = w.write([]u8(e.message() + "\n"))
-}
-
-var requestCounter sync.AtomicInt
-
-fn newRequestID() string {
-	return txt.fromInt(time.now().unixMillis(), 36) + "-" + txt.fromInt(requestCounter.add(1), 36)
-}
 
 // The key of the request ID in the context's values.
 pub struct RequestIdKey {}
@@ -504,9 +415,10 @@ pub fn requestId() Option<string> {
 	return None
 }
 
-// toGoHandler returns app as the base layer's http.Handler.
-pub fn toGoHandler(app Handler | Router, timeout time.Duration = 0) gohttp.Handler {
-	return &Adapter(h: handlerOf(app), timeout: timeout)
+var requestCounter sync.AtomicInt
+
+fn newRequestID() string {
+	return txt.fromInt(time.now().unixMillis(), 36) + "-" + txt.fromInt(requestCounter.add(1), 36)
 }
 
 fn handlerOf(app Handler | Router) Handler {
@@ -526,38 +438,460 @@ pub fn serve(app Handler | Router, port int = 8080, host string = "", timeout ti
 
 // serveOn answers HTTP requests from listener l, as serve does.
 pub fn serveOn(l net.Listener, app Handler | Router, timeout time.Duration = 30 * time.Second) Result<void, net.Error> {
-	val srv = &gohttp.Server(Handler: toGoHandler(app, timeout), ReadHeaderTimeout: 10 * 1_000_000_000)
+	val srv = &Server(handler: handlerOf(app), timeout: timeout, conns: sync.guard(make(Map<int, ConnState>)))
 	val c = Gloss_current()
 	if c.done != nil {
 		val done = c.done
 		go fn() {
 			<-done
-			val ctx, cancel = gocontext.withTimeout(gocontext.background(), 30 * 1_000_000_000)
-			defer cancel()
-			_ = srv.shutdown(ctx)
+			shutdown(srv, l)
 		}()
 	}
-	val err = srv.serve(l.toGo())
-	if err != nil && !errors.is(err, gohttp.ErrServerClosed) {
-		return Err(net.Error.Io(l.address().string(), err))
+	return runServer(srv, l)
+}
+
+// A connection's state, for shutting down.
+struct ConnState {
+	conn net.Conn
+	busy bool
+}
+
+struct Server {
+	handler Handler
+	timeout time.Duration
+	conns sync.Guarded<Map<int, ConnState>>
+	stopping sync.AtomicInt
+	nextId sync.AtomicInt
+}
+
+fn runServer(srv *Server, l net.Listener) Result<void, net.Error> {
+	for {
+		match l.accept() {
+			Ok(conn) => {
+				val id = int(srv.nextId.add(1))
+				srv.conns.change(m => { (*m)[id] = ConnState(conn: conn, busy: false) })
+				go fn() {
+					serveConn(srv, id, conn)
+				}()
+			},
+			Err(net.Error.Closed) => {
+				// Shutting down: wait for the requests in flight.
+				val until = time.now().add(30 * time.Second)
+				for time.now().isBefore(until) && srv.conns.read(m => len(m)) > 0 {
+					_ = time.sleep(time.millis(10))
+				}
+				closeAll(srv, false)
+				return Ok()
+			},
+			Err(e) => {
+				if srv.stopping.load() > 0 {
+					return Ok()
+				}
+				return Err(e)
+			},
+		}
 	}
-	return Ok()
+}
+
+// shutdown stops accepting connections and closes the idle ones.
+fn shutdown(srv *Server, l net.Listener) {
+	_ = srv.stopping.add(1)
+	l.close()
+	closeAll(srv, true)
+}
+
+fn closeAll(srv *Server, idleOnly bool) {
+	val conns = srv.conns.read(m => {
+		var out List<net.Conn> = []
+		for _, st in m {
+			if !idleOnly || !st.busy {
+				out.push(st.conn)
+			}
+		}
+		return out
+	})
+	for c in conns {
+		c.close()
+	}
+}
+
+fn setBusy(srv *Server, id int, busy bool) {
+	srv.conns.change(m => {
+		if val Some(st) = m.get(id) {
+			(*m)[id] = ConnState(conn: st.conn, busy: busy)
+		}
+	})
+}
+
+const idleTimeout = 120 * time.Second
+const headerTimeout = 10 * time.Second
+
+// serveConn answers the requests on a connection, one after another.
+fn serveConn(srv *Server, id int, conn net.Conn) {
+	val br = io.bufferedReader(conn, 4096)
+	defer {
+		conn.close()
+		srv.conns.change(m => { delete(*m, id) })
+	}
+	var first = true
+	for {
+		if srv.stopping.load() > 0 && !first {
+			return
+		}
+		// Waiting for a request: the idle timeout, then the header's.
+		val head = readHeadWithin(br, switch { case first: headerTimeout; default: idleTimeout })
+		first = false
+		var h = Head("", Headers([]))
+		match head {
+			Ok(Some(hd)) => {
+				h = hd
+			},
+			Ok(None) => {
+				return
+			},
+			Err(e) => {
+				writeHeadError(conn, e)
+				return
+			},
+		}
+		setBusy(srv, id, true)
+		val keep = serveRequest(srv, conn, br, h)
+		setBusy(srv, id, false)
+		if !keep {
+			return
+		}
+	}
+}
+
+fn readHeadWithin(br *io.BufferedReader, d time.Duration) Result<Option<Head>, HeadError> {
+	context.deadline = time.now().add(d).toMono()
+	return readHead(br)
+}
+
+fn writeHeadError(conn net.Conn, e HeadError) {
+	val body = e.message + "\n"
+	val msg = "HTTP/1.1 " + txt.fromInt(i64(e.status)) + " " + statusText(e.status) + "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: " + txt.fromInt(i64(len(body))) + "\r\nConnection: close\r\n\r\n" + body
+	context.deadline = time.now().add(5 * time.Second).toMono()
+	_ = conn.write([]u8(msg))
+}
+
+// serveRequest answers one request: whether the connection stays open.
+fn serveRequest(srv *Server, conn net.Conn, br *io.BufferedReader, head Head) bool {
+	val parts = txt.split(head.line, " ").collect()
+	if len(parts) != 3 || !txt.startsWith(parts[2], "HTTP/1.") {
+		writeHeadError(conn, HeadError(400, "malformed request line"))
+		return false
+	}
+	val method = parts[0]
+	val target = parts[1]
+	val proto = parts[2]
+	val h = head.headers
+	val hostHeader = h.get("Host").unwrap("")
+	if proto == "HTTP/1.1" && hostHeader == "" {
+		writeHeadError(conn, HeadError(400, "missing Host header"))
+		return false
+	}
+	val bodyResult = bodyOf(br, h, true)
+	if val Err(e) = bodyResult {
+		writeHeadError(conn, e)
+		return false
+	}
+	val body = bodyResult.expect("body")
+	val parsed = url.parse(switch { case txt.startsWith(target, "/"): "http://" + hostHeader + target; default: target })
+	if parsed.isErr() {
+		writeHeadError(conn, HeadError(400, "malformed request target"))
+		return false
+	}
+	var u = parsed.expect("url")
+	if u.scheme == "" {
+		u.scheme = "http"
+	}
+	val connection = txt.toLower(h.get("Connection").unwrap(""))
+	var keep = switch {
+	case proto == "HTTP/1.1": !txt.contains(connection, "close")
+	default: txt.contains(connection, "keep-alive")
+	}
+	if txt.toLower(h.get("Expect").unwrap("")) == "100-continue" && !body.done {
+		_ = conn.write([]u8("HTTP/1.1 100 Continue\r\n\r\n"))
+	}
+	val req = Request(method: method, url: u, headers: h, remote: conn.remote().string(), body: body, vars: make(Map<string, string>))
+	val res = handle(srv, req)
+	// What the handler didn't read of the body is dropped, if it is small.
+	if !body.done && !body.drain(256 << 10) {
+		keep = false
+	}
+	if srv.stopping.load() > 0 {
+		keep = false
+	}
+	return writeResponse(conn, br, req, res, keep)
+}
+
+// handle runs the handler with the request's deadline and ID, and turns
+// an Error or a panic into a response.
+fn handle(srv *Server, req Request) Response {
+	if srv.timeout > 0 {
+		context.deadline = time.now().add(srv.timeout).toMono()
+	} else {
+		context.deadline = 0
+	}
+	val id = req.headers.get("X-Request-Id").unwrap("")
+	context.values = context.withValue(RequestIdKey(), switch { case id != "": id; default: newRequestID() })
+	var out Result<Response, Error> = Err(Status(500, "internal error"))
+	fn() {
+		defer {
+			if val p = recover(); p != nil {
+				log.error("panic in handler", "path", req.url.path, "panic", Gloss_str(p))
+				out = Err(Status(500, "internal error"))
+			}
+		}
+		out = srv.handler(req)
+	}()
+	return switch out {
+	case Ok(r): r
+	case Err(e): errorResponse(req, e)
+	}
+}
+
+fn errorResponse(req Request, e Error) Response {
+	if val Io(cause) = e {
+		log.error("request failed", "path", req.url.path, "error", cause.error())
+	}
+	if txt.contains(req.headers.get("Accept").unwrap(""), "application/json") {
+		return response(e.status(), "application/json", Body.Text(jsonfmt.encodeAny(Map<string, any>({"error": e.message()})) + "\n"))
+	}
+	return response(e.status(), "text/plain; charset=utf-8", Body.Text(e.message() + "\n"))
+}
+
+// writeResponse writes res: whether the connection stays open.
+fn writeResponse(conn net.Conn, br *io.BufferedReader, req Request, res Response, keep0 bool) bool {
+	context.deadline = 0
+	var keep = keep0
+	var h = res.headers
+	var status = res.status
+	val head = req.method == "HEAD"
+	val noBody = head || status == 204 || status == 304 || status < 200
+	match res.body {
+		Empty => {
+			if !noBody {
+				h = h.with("Content-Length", "0")
+			}
+			return send(conn, status, h, keep, []u8("")) && keep
+		},
+		Text(s) => {
+			h = h.with("Content-Length", txt.fromInt(i64(len(s))))
+			return send(conn, status, h, keep, switch { case noBody: []u8(""); default: []u8(s) }) && keep
+		},
+		Data(b) => {
+			h = h.with("Content-Length", txt.fromInt(i64(len(b))))
+			return send(conn, status, h, keep, switch { case noBody: []u8(""); default: []u8(b) }) && keep
+		},
+		File(path, download) => return sendFile(conn, req, status, h, path, download, keep),
+		Events(s) => {
+			h = h.with("Cache-Control", "no-cache").with("Transfer-Encoding", "chunked")
+			if !send(conn, status, h, false, []u8("")) || head {
+				return false
+			}
+			_ = s.feed(e => {
+				val b = txt.Builder()
+				if e.id != "" {
+					b.add("id: " + e.id + "\n")
+				}
+				if e.name != "" {
+					b.add("event: " + e.name + "\n")
+				}
+				for line in txt.lines(e.data) {
+					b.add("data: " + line + "\n")
+				}
+				b.add("\n")
+				return conn.write(chunk([]u8(b.string()))).isOk()
+			})
+			_ = conn.write([]u8(lastChunk))
+			return false
+		},
+		Chunks(s) => {
+			h = h.with("Transfer-Encoding", "chunked")
+			if !send(conn, status, h, keep, []u8("")) || head {
+				return keep && head
+			}
+			var ok = true
+			val err = s.feed(data => {
+				if len(data) == 0 {
+					return true
+				}
+				ok = conn.write(chunk([]u8(data))).isOk()
+				return ok
+			})
+			if !ok || err.isSome() {
+				return false
+			}
+			return conn.write([]u8(lastChunk)).isOk() && keep
+		},
+		Upgrade(run) => {
+			if !send(conn, status, h, true, []u8("")) {
+				return false
+			}
+			run(conn, br)
+			return false
+		},
+	}
+}
+
+// send writes a response's status line, header fields and body.
+fn send(conn net.Conn, status int, h Headers, keep bool, body []u8) bool {
+	val b = txt.Builder()
+	b.add("HTTP/1.1 ")
+	b.add(txt.fromInt(i64(status)))
+	b.add(" ")
+	b.add(statusText(status))
+	b.add("\r\n")
+	var hs = h
+	if !hs.has("Date") && status >= 200 {
+		hs = hs.with("Date", httpDate(time.now()))
+	}
+	if !keep && status != 101 {
+		hs = hs.with("Connection", "close")
+	}
+	hs.write(&b)
+	b.add("\r\n")
+	var out = []u8(b.string())
+	out = append(out, body...)
+	return conn.write(out).isOk()
+}
+
+// sendFile answers with the file at path: 404 if there is none,
+// If-Modified-Since and a single Range.
+fn sendFile(conn net.Conn, req Request, status int, h0 Headers, path string, download bool, keep bool) bool {
+	var h = h0
+	var p = path
+	var info = fs.info(p)
+	if val Ok(i) = info {
+		if i.isDir() {
+			p = txt.trimSuffix(p, "/") + "/index.html"
+			info = fs.info(p)
+		}
+	}
+	if info.isErr() {
+		return writeResponse(conn, nil, req, errorResponse(req, notFound()), keep)
+	}
+	val i = info.expect("info")
+	if i.isDir() {
+		return writeResponse(conn, nil, req, errorResponse(req, notFound()), keep)
+	}
+	if !h.has("Content-Type") {
+		h = h.with("Content-Type", contentTypeOf(p))
+	}
+	if download {
+		h = h.with("Content-Disposition", "attachment; filename=" + txt.quote(basename(p)))
+	}
+	val modified = i.modified.unix()
+	h = h.with("Last-Modified", httpDate(time.fromUnix(modified))).with("Accept-Ranges", "bytes")
+	if val Some(since) = req.headers.get("If-Modified-Since").andThen(s => parseHttpDate(s)) {
+		if modified <= since {
+			return send(conn, 304, h.without("Content-Type"), keep, []u8("")) && keep
+		}
+	}
+	var start i64 = 0
+	var end = i.size
+	var code = status
+	if val Some(r) = req.headers.get("Range") {
+		val wanted = parseRange(r, i.size)
+		if wanted.isNone() {
+			val bad = h.with("Content-Range", "bytes */" + txt.fromInt(i.size)).with("Content-Length", "0")
+			return send(conn, 416, bad, keep, []u8("")) && keep
+		}
+		val ab = wanted.expect("range")
+		start = ab.0
+		end = ab.1
+		code = 206
+		h = h.with("Content-Range", "bytes " + txt.fromInt(start) + "-" + txt.fromInt(end - 1) + "/" + txt.fromInt(i.size))
+	}
+	h = h.with("Content-Length", txt.fromInt(end - start))
+	if !send(conn, code, h, keep, []u8("")) {
+		return false
+	}
+	if req.method == "HEAD" {
+		return keep
+	}
+	val opened = fs.open(p)
+	if opened.isErr() {
+		return false
+	}
+	val f = opened.expect("open")
+	defer { _ = f.close() }
+	if start > 0 {
+		if val Err(_) = f.seek(start) {
+			return false
+		}
+	}
+	var left = end - start
+	val buf = make([]u8, 64 << 10)
+	for left > 0 {
+		match f.read(buf[:min(i64(len(buf)), left)]) {
+			Ok(Some(n)) => {
+				if conn.write(buf[:n]).isErr() {
+					return false
+				}
+				left -= i64(n)
+			},
+			_ => return false,
+		}
+	}
+	return keep
+}
+
+// parseRange reads a single byte range ("bytes=0-99", "bytes=100-",
+// "bytes=-50") of a file of size bytes: start and end (exclusive).
+fn parseRange(r string, size i64) Option<(i64, i64)> {
+	if !txt.startsWith(r, "bytes=") || txt.contains(r, ",") {
+		return None
+	}
+	val spec = txt.trim(r[6:])
+	val ab = txt.cut(spec, "-")?
+	val a = ab.0
+	val b = ab.1
+	if a == "" {
+		val n = txt.toInt(b).value()?
+		if n <= 0 {
+			return None
+		}
+		return Some((max(size - i64(n), 0), size))
+	}
+	val start = i64(txt.toInt(a).value()?)
+	if start >= size || start < 0 {
+		return None
+	}
+	if b == "" {
+		return Some((start, size))
+	}
+	val last = i64(txt.toInt(b).value()?)
+	if last < start {
+		return None
+	}
+	return Some((start, min(last + 1, size)))
+}
+
+fn basename(p string) string {
+	if val Some(i) = txt.lastIndexOf(p, "/") {
+		return p[i+1:]
+	}
+	return p
 }
 
 // A TestServer serves a handler on a free local port, for tests.
 pub struct TestServer {
 	// url is the server's base URL: "http://127.0.0.1:54321".
 	pub url string
-	srv *gohttp.Server
+	srv *Server
+	l net.Listener
 
 	// close stops the server.
-	pub fn close() { _ = self.srv.close() }
+	pub fn close() { shutdown(self.srv, self.l) }
 }
 
 // testServer starts serving app on a free local port.
 pub fn testServer(app Handler | Router) TestServer {
 	val l = net.listen(0, "127.0.0.1").expect("listen on a local port")
-	val srv = &gohttp.Server(Handler: toGoHandler(app, 0))
-	go fn() { _ = srv.serve(l.toGo()) }()
-	return TestServer(url: "http://" + l.address().string(), srv: srv)
+	val srv = &Server(handler: handlerOf(app), timeout: 0, conns: sync.guard(make(Map<int, ConnState>)))
+	go fn() { _ = runServer(srv, l) }()
+	return TestServer(url: "http://" + l.address().string(), srv: srv, l: l)
 }

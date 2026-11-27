@@ -2,25 +2,17 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-// Package net talks TCP and UDP, and works with IP addresses.
+// Package net makes TCP connections and listeners, UDP sockets, and DNS
+// lookups.
 //
 //	val conn = net.connect("example.com", 80)?
-//	io.write(conn, "GET / HTTP/1.0\r\n\r\n")?
+//	conn.write("HEAD / HTTP/1.0\r\n\r\n".bytes())?
 //
-//	val l = net.listen(9000)?
-//	for conn in l.connections().iter() { sync.spawn(() => serve(conn)) }
-//
-// connect and lookup stop at the context's deadline or cancellation.
-// Most programs use package http instead.
+// Waiting operations stop at the context's deadline with Timeout.
 package net
 
 import (
-	"golang/errors"
-	"golang/net" as gonet
-	"golang/net/netip"
-	"golang/os" as goos
-	"golang/strconv"
-	"golang/syscall"
+	"gloss/sys/host" as hostsys
 	"io"
 	"sync"
 	"text"
@@ -56,29 +48,280 @@ pub enum Error {
 	}
 }
 
-fn fromGo(address string, err error) Error {
-	var dnsErr *gonet.DNSError = nil
-	switch {
-	case errors.as(err, &dnsErr):
-		return DnsFailed(dnsErr.Name)
-	case errors.is(err, syscall.ECONNREFUSED):
-		return Refused(address)
-	case errors.is(err, syscall.EADDRINUSE):
-		return AddressInUse(address)
-	case errors.is(err, syscall.EHOSTUNREACH) || errors.is(err, syscall.ENETUNREACH):
-		return Unreachable(address)
-	case errors.is(err, goos.ErrDeadlineExceeded) || isTimeout(err):
-		return Timeout(address)
-	case errors.is(err, gonet.ErrClosed):
-		return Closed
+fn errorOf(address string, e hostsys.Errno) Error {
+	return switch e {
+	case hostsys.ECONNREFUSED: Refused(address)
+	case hostsys.EADDRINUSE: AddressInUse(address)
+	case hostsys.EHOSTUNREACH, hostsys.ENETUNREACH: Unreachable(address)
+	case hostsys.ETIMEDOUT: Timeout(address)
+	case hostsys.EBADF: Closed
+	default: Io(address, e)
 	}
-	return Io(address, err)
 }
 
-fn isTimeout(err error) bool {
-	var ne gonet.Error = nil
-	return errors.as(err, &ne) && ne.timeout()
+fn ioErrorOf(e hostsys.Errno) io.Error {
+	return switch e {
+	case hostsys.ETIMEDOUT: io.Error.Timeout
+	case hostsys.EBADF: io.Error.Closed
+	default: io.Error.Other(e)
+	}
 }
+
+// IP addresses
+
+// An IP address, version 4 or 6.
+pub struct Ip {
+	b [16]u8
+	v4 bool
+
+	pub fn is4() bool { return self.v4 }
+	pub fn is6() bool { return !self.v4 }
+
+	pub fn isLoopback() bool {
+		if self.v4 {
+			return self.b[12] == 127
+		}
+		for i in 15 {
+			if self.b[i] != 0 {
+				return false
+			}
+		}
+		return self.b[15] == 1
+	}
+
+	pub fn isPrivate() bool {
+		if self.v4 {
+			val a = self.b[12]
+			val b = self.b[13]
+			return a == 10 || a == 172 && b & 0xf0 == 16 || a == 192 && b == 168
+		}
+		return self.b[0] & 0xfe == 0xfc
+	}
+
+	pub fn isUnspecified() bool {
+		val start = switch { case self.v4: 12; default: 0 }
+		for i in 16 - start {
+			if self.b[start + i] != 0 {
+				return false
+			}
+		}
+		return true
+	}
+
+	// bytes returns the address's 4 or 16 bytes.
+	pub fn bytes() Bytes {
+		if self.v4 {
+			return Bytes(self.b[12:16])
+		}
+		return Bytes(self.b[:])
+	}
+
+	// string formats the address: 192.0.2.1, 2001:db8::1.
+	pub fn string() string {
+		if self.v4 {
+			return `${self.b[12]}.${self.b[13]}.${self.b[14]}.${self.b[15]}`
+		}
+		// The longest run of zero groups (two or more) is written ::.
+		var groups [8]int
+		for i in 8 {
+			groups[i] = int(self.b[2 * i]) << 8 | int(self.b[2 * i + 1])
+		}
+		var bestStart = -1
+		var bestLen = 0
+		var i = 0
+		for i < 8 {
+			if groups[i] != 0 {
+				i++
+				continue
+			}
+			var j = i
+			for j < 8 && groups[j] == 0 {
+				j++
+			}
+			if j - i > bestLen && j - i >= 2 {
+				bestStart = i
+				bestLen = j - i
+			}
+			i = j
+		}
+		val b = text.Builder()
+		var k = 0
+		for k < 8 {
+			if k == bestStart {
+				b.add("::")
+				k += bestLen
+				continue
+			}
+			if k > 0 && k != bestStart + bestLen {
+				b.add(":")
+			}
+			b.add(text.fromInt(i64(groups[k]), 16))
+			k++
+		}
+		return b.string()
+	}
+
+	fn sockAddr(port int) hostsys.SockAddr {
+		return hostsys.SockAddr(ip: self.b, is4: self.v4, port: port)
+	}
+}
+
+fn ipOf(a hostsys.SockAddr) Ip { return Ip(b: a.ip, v4: a.is4) }
+
+fn ip4(a u8, b u8, c u8, d u8) Ip {
+	var x [16]u8
+	x[10] = 0xff
+	x[11] = 0xff
+	x[12] = a
+	x[13] = b
+	x[14] = c
+	x[15] = d
+	return Ip(b: x, v4: true)
+}
+
+// parseIp reads an IPv4 or IPv6 address.
+pub fn parseIp(s string) Result<Ip, ParseError> {
+	if val Some(ip) = parse4(s) {
+		return Ok(ip)
+	}
+	if val Some(ip) = parse6(s) {
+		return Ok(ip)
+	}
+	return Err(ParseError.InvalidSyntax(s, 0, "an IP address"))
+}
+
+fn parse4(s string) Option<Ip> {
+	val parts = text.split(s, ".").collect()
+	if len(parts) != 4 {
+		return None
+	}
+	var b [4]u8
+	for i, p in parts {
+		if len(p) == 0 || len(p) > 3 || len(p) > 1 && p[0] == '0' {
+			return None
+		}
+		var n = 0
+		for j in len(p) {
+			val c = p[j]
+			if c < '0' || c > '9' {
+				return None
+			}
+			n = n * 10 + int(c - '0')
+		}
+		if n > 255 {
+			return None
+		}
+		b[i] = u8(n)
+	}
+	return Some(ip4(b[0], b[1], b[2], b[3]))
+}
+
+fn parse6(s0 string) Option<Ip> {
+	var s = s0
+	if val Some((addr, _)) = text.cut(s, "%") {
+		s = addr // a zone: fe80::1%en0
+	}
+	if len(s) < 2 {
+		return None
+	}
+	var head List<int> = []
+	var tail List<int> = []
+	var sawGap = false
+	var rest = s
+	if text.startsWith(rest, "::") {
+		sawGap = true
+		rest = rest[2:]
+	}
+	for rest != "" {
+		var part = rest
+		var next = ""
+		var gapAfter = false
+		if val Some(i) = text.indexOf(rest, ":") {
+			part = rest[:i]
+			next = rest[i + 1:]
+			if text.startsWith(next, ":") {
+				if sawGap {
+					return None
+				}
+				gapAfter = true
+				next = next[1:]
+			} else if next == "" {
+				return None
+			}
+		}
+		// An IPv4 address ends ::ffff:192.0.2.1.
+		if text.contains(part, ".") {
+			if next != "" || gapAfter {
+				return None
+			}
+			match parse4(part) {
+				Some(v4) => {
+					val groups = [int(v4.b[12]) << 8 | int(v4.b[13]), int(v4.b[14]) << 8 | int(v4.b[15])]
+					for g in groups {
+						if sawGap {
+							tail.push(g)
+						} else {
+							head.push(g)
+						}
+					}
+				},
+				None => return None,
+			}
+			rest = ""
+			break
+		}
+		if len(part) == 0 || len(part) > 4 {
+			return None
+		}
+		var g = 0
+		for j in len(part) {
+			val c = part[j]
+			val d = switch {
+			case c >= '0' && c <= '9': int(c - '0')
+			case c >= 'a' && c <= 'f': int(c - 'a') + 10
+			case c >= 'A' && c <= 'F': int(c - 'A') + 10
+			default: -1
+			}
+			if d < 0 {
+				return None
+			}
+			g = g << 4 | d
+		}
+		if sawGap {
+			tail.push(g)
+		} else {
+			head.push(g)
+		}
+		if gapAfter {
+			sawGap = true
+		}
+		rest = next
+	}
+	val n = len(head) + len(tail)
+	if n > 8 || !sawGap && n != 8 || sawGap && n == 8 {
+		return None
+	}
+	var b [16]u8
+	for i, g in head {
+		b[2 * i] = u8(g >> 8)
+		b[2 * i + 1] = u8(g & 0xff)
+	}
+	val off = 8 - len(tail)
+	for i, g in tail {
+		b[2 * (off + i)] = u8(g >> 8)
+		b[2 * (off + i) + 1] = u8(g & 0xff)
+	}
+	// An IPv4-mapped address is IPv4.
+	var mapped = b[10] == 0xff && b[11] == 0xff
+	for i in 10 {
+		if b[i] != 0 {
+			mapped = false
+		}
+	}
+	return Some(Ip(b: b, v4: mapped))
+}
+
+// Addresses
 
 // A host and port.
 pub struct Address {
@@ -86,79 +329,139 @@ pub struct Address {
 	pub port int
 
 	// string formats the address as host:port ([host]:port for IPv6).
-	pub fn string() string { return gonet.joinHostPort(self.host, strconv.itoa(self.port)) }
+	pub fn string() string { return joinHostPort(self.host, self.port) }
 }
 
-fn addressOf(a gonet.Addr) Address {
-	if a == nil {
-		return Address("", 0)
+fn joinHostPort(h string, port int) string {
+	if text.contains(h, ":") {
+		return "[" + h + "]:" + text.fromInt(i64(port))
 	}
-	val h, p, err = gonet.splitHostPort(a.string())
-	if err != nil {
-		return Address(a.string(), 0)
-	}
-	return Address(h, text.toInt(p).unwrap(0))
+	return h + ":" + text.fromInt(i64(port))
 }
 
-// parseAddress reads "host:port".
+fn addressOf(a hostsys.SockAddr) Address {
+	val ip = ipOf(a)
+	return Address(ip.string(), a.port)
+}
+
+// parseAddress reads "host:port" ("[host]:port" for IPv6).
 pub fn parseAddress(s string) Result<Address, ParseError> {
-	val h, p, err = gonet.splitHostPort(s)
-	if err != nil {
-		return Err(ParseError.InvalidSyntax(s, 0, "host:port"))
+	var h = ""
+	var p = ""
+	if text.startsWith(s, "[") {
+		match text.cut(s[1:], "]:") {
+			Some((a, b)) => {
+				h = a
+				p = b
+			},
+			None => return Err(ParseError.InvalidSyntax(s, 0, "host:port")),
+		}
+	} else {
+		match text.cutLast(s, ":") {
+			Some((a, b)) => {
+				h = a
+				p = b
+			},
+			None => return Err(ParseError.InvalidSyntax(s, 0, "host:port")),
+		}
+		if text.contains(h, ":") {
+			return Err(ParseError.InvalidSyntax(s, 0, "[host]:port"))
+		}
 	}
 	val port = text.toInt(p)?
+	if port < 0 || port > 65535 {
+		return Err(ParseError.OutOfRange(p))
+	}
 	return Ok(Address(h, port))
 }
+
+// The context's deadline, for a socket's waits.
+fn deadline() i64 { return i64(Gloss_current().deadline) }
 
 // Connections
 
 // A TCP connection: an io.Reader and io.Writer.
 pub struct Conn {
-	c gonet.Conn
+	s *hostsys.Socket
 
-	pub fn read(buf []u8) Result<Option<int>, io.Error> { return io.fromGoReader(self.c).read(buf) }
+	pub fn read(buf []u8) Result<Option<int>, io.Error> {
+		self.s.setDeadline(deadline(), 'r')
+		val n, e = self.s.read(buf)
+		if e != 0 {
+			return Err(ioErrorOf(e))
+		}
+		if n == 0 && len(buf) > 0 {
+			return Ok(None)
+		}
+		return Ok(Some(n))
+	}
 
-	pub fn write(data []u8) Result<int, io.Error> { return io.fromGoWriter(self.c).write(data) }
+	pub fn write(data []u8) Result<int, io.Error> {
+		self.s.setDeadline(deadline(), 'w')
+		val n, e = self.s.write(data)
+		if e != 0 {
+			return Err(ioErrorOf(e))
+		}
+		return Ok(n)
+	}
 
 	// lines returns the lines the other end sends.
-	pub fn lines() Stream<string, io.Error> { return io.lines(io.fromGoReader(self.c)) }
+	pub fn lines() Stream<string, io.Error> { return io.lines(self) }
 
 	// remote returns the other end's address.
-	pub fn remote() Address { return addressOf(self.c.remoteAddr()) }
+	pub fn remote() Address { return addressOf(self.s.remote()) }
 
 	// local returns this end's address.
-	pub fn local() Address { return addressOf(self.c.localAddr()) }
+	pub fn local() Address { return addressOf(self.s.local()) }
 
-	// close closes the connection.
-	pub fn close() { _ = self.c.close() }
+	// closeWrite tells the other end nothing more will be sent.
+	pub fn closeWrite() { _ = self.s.shutdownWrite() }
 
-	// toGo returns the base layer's net.Conn.
-	pub fn toGo() gonet.Conn { return self.c }
+	// close closes the connection: reads and writes waiting on it end
+	// with Closed.
+	pub fn close() { self.s.close() }
+
+	// fd returns the connection's file descriptor.
+	pub fn fd() int { return self.s.fd }
 }
 
-// connect opens a TCP connection to host and port, stopping at the
-// context's deadline.
+// connect opens a TCP connection to host and port (a name or an IP
+// address), stopping at the context's deadline.
 pub fn connect(host string, port int) Result<Conn, Error> {
-	val address = gonet.joinHostPort(host, strconv.itoa(port))
-	val ctx, cancel = sync.toGoContext()
-	defer cancel()
-	var d gonet.Dialer
-	val c, err = d.dialContext(ctx, "tcp", address)
-	if err != nil {
-		return Err(fromGo(address, err))
+	val address = joinHostPort(host, port)
+	val ips = lookup(host)?
+	var last = Error.Unreachable(address)
+	for ip in ips {
+		val s, e = hostsys.socket(switch { case ip.v4: hostsys.AF_INET; default: hostsys.AF_INET6 }, hostsys.SOCK_STREAM)
+		if e != 0 {
+			last = errorOf(address, e)
+			continue
+		}
+		s.setDeadline(deadline(), 'w')
+		if val ce = s.connect(ip.sockAddr(port)); ce != 0 {
+			s.close()
+			last = errorOf(address, ce)
+			if ce == hostsys.ETIMEDOUT {
+				return Err(last)
+			}
+			continue
+		}
+		s.setDeadline(0, 'w')
+		return Ok(Conn(s))
 	}
-	return Ok(Conn(c))
+	return Err(last)
 }
 
 // A TCP listener.
 pub struct Listener {
-	l gonet.Listener
+	s *hostsys.Socket
 
 	// accept waits for the next connection.
 	pub fn accept() Result<Conn, Error> {
-		val c, err = self.l.accept()
-		if err != nil {
-			return Err(fromGo(self.l.addr().string(), err))
+		self.s.setDeadline(deadline(), 'r')
+		val c, _, e = self.s.accept()
+		if e != 0 {
+			return Err(errorOf(self.address().string(), e))
 		}
 		return Ok(Conn(c))
 	}
@@ -185,107 +488,142 @@ pub struct Listener {
 
 	// address returns the address it listens on (with the port chosen, if
 	// it listened on port 0).
-	pub fn address() Address { return addressOf(self.l.addr()) }
+	pub fn address() Address { return addressOf(self.s.local()) }
 
 	// close stops listening.
-	pub fn close() { _ = self.l.close() }
-
-	// toGo returns the base layer's net.Listener.
-	pub fn toGo() gonet.Listener { return self.l }
+	pub fn close() { self.s.close() }
 }
 
 // listen listens for TCP connections on port (0 picks a free one) at
-// host ("" or "0.0.0.0" for every interface).
+// host ("" for every interface, IPv4 and IPv6).
 pub fn listen(port int, host string = "") Result<Listener, Error> {
-	val address = gonet.joinHostPort(host, strconv.itoa(port))
-	val l, err = gonet.listen("tcp", address)
-	if err != nil {
-		return Err(fromGo(address, err))
+	val address = joinHostPort(host, port)
+	val s = bound(host, port, hostsys.SOCK_STREAM)?
+	if val e = s.listen(); e != 0 {
+		s.close()
+		return Err(errorOf(address, e))
 	}
-	return Ok(Listener(l))
+	return Ok(Listener(s))
+}
+
+// bound returns a socket bound to host and port.
+fn bound(h string, port int, kind int) Result<*hostsys.Socket, Error> {
+	val address = joinHostPort(h, port)
+	var ips List<Ip> = []
+	if h == "" || h == "::" {
+		var any6 [16]u8
+		ips = [Ip(b: any6, v4: false), ip4(0, 0, 0, 0)]
+	} else {
+		ips = lookup(h)?
+	}
+	var last = Error.Unreachable(address)
+	for ip in ips {
+		val s, e = hostsys.socket(switch { case ip.v4: hostsys.AF_INET; default: hostsys.AF_INET6 }, kind)
+		if e != 0 {
+			last = errorOf(address, e)
+			continue
+		}
+		if val be = s.bind(ip.sockAddr(port)); be != 0 {
+			s.close()
+			last = errorOf(address, be)
+			if be == hostsys.EADDRINUSE {
+				return Err(last)
+			}
+			continue
+		}
+		return Ok(s)
+	}
+	return Err(last)
 }
 
 // A UDP socket.
 pub struct UdpSocket {
-	c *gonet.UDPConn
+	s *hostsys.Socket
 
-	// send sends data to address.
+	// send sends a datagram to the address.
 	pub fn send(to Address, data Bytes) Result<void, Error> {
-		val a, err = gonet.resolveUDPAddr("udp", to.string())
-		if err != nil {
-			return Err(fromGo(to.string(), err))
-		}
-		val _, err2 = self.c.writeToUDP(data, a)
-		if err2 != nil {
-			return Err(fromGo(to.string(), err2))
+		val ips = lookup(to.host)?
+		val ip = ips[0]
+		self.s.setDeadline(deadline(), 'w')
+		if val e = self.s.sendTo([]u8(data), ip.sockAddr(to.port)); e != 0 {
+			return Err(errorOf(to.string(), e))
 		}
 		return Ok()
 	}
 
-	// receive waits for a packet, and returns it and who sent it.
+	// receive waits for a datagram, and returns it and who sent it.
 	pub fn receive() Result<(Bytes, Address), Error> {
 		val buf = make([]u8, 65536)
-		val n, from, err = self.c.readFromUDP(buf)
-		if err != nil {
-			return Err(fromGo(self.c.localAddr().string(), err))
+		self.s.setDeadline(deadline(), 'r')
+		val n, from, e = self.s.recvFrom(buf)
+		if e != 0 {
+			return Err(errorOf(self.address().string(), e))
 		}
 		return Ok((Bytes(buf[:n]), addressOf(from)))
 	}
 
-	// address returns the address the socket is bound to.
-	pub fn address() Address { return addressOf(self.c.localAddr()) }
+	// address returns the address it is bound to.
+	pub fn address() Address { return addressOf(self.s.local()) }
 
 	// close closes the socket.
-	pub fn close() { _ = self.c.close() }
+	pub fn close() { self.s.close() }
 }
 
-// udp opens a UDP socket on port (0 picks a free one).
+// udp opens a UDP socket on port (0 picks a free one) at hostsys.
 pub fn udp(port int = 0, host string = "") Result<UdpSocket, Error> {
-	val a, err = gonet.resolveUDPAddr("udp", gonet.joinHostPort(host, strconv.itoa(port)))
-	if err != nil {
-		return Err(fromGo(host, err))
-	}
-	val c, err2 = gonet.listenUDP("udp", a)
-	if err2 != nil {
-		return Err(fromGo(a.string(), err2))
-	}
-	return Ok(UdpSocket(c))
+	return Ok(UdpSocket(bound(host, port, hostsys.SOCK_DGRAM)?))
 }
 
-// Addresses
+// Lookups
 
-// An IP address, v4 or v6. Ips are values: compare them with ==.
-pub struct Ip {
-	a netip.Addr
-
-	pub fn isLoopback() bool { return self.a.isLoopback() }
-	pub fn isPrivate() bool { return self.a.isPrivate() }
-	pub fn is4() bool { return self.a.is4() || self.a.is4In6() }
-	pub fn is6() bool { return self.a.is6() && !self.a.is4In6() }
-	pub fn isUnspecified() bool { return self.a.isUnspecified() }
-	pub fn string() string { return self.a.string() }
+// lookup returns the IP addresses of host: an IP address itself,
+// localhost, an /etc/hosts entry, or a DNS lookup (IPv4 first).
+pub fn lookup(name string) Result<List<Ip>, Error> {
+	if val Ok(ip) = parseIp(name) {
+		return Ok([ip])
+	}
+	if name == "" || text.toLower(name) == "localhost" || text.endsWith(text.toLower(name), ".localhost") {
+		return Ok([ip4(127, 0, 0, 1), parseIp("::1").expect("::1")])
+	}
+	val fromHosts = hostsLookup(name)
+	if len(fromHosts) > 0 {
+		return Ok(fromHosts)
+	}
+	return dnsLookup(name)
 }
 
-// parseIp reads an IP address: "192.168.1.10", "::1".
-pub fn parseIp(s string) Result<Ip, ParseError> {
-	val a, err = netip.parseAddr(s)
-	if err != nil {
-		return Err(ParseError.InvalidSyntax(s, 0, "an IP address"))
+// The /etc/hosts file's entries, read once.
+var hosts = sync.lazy(() => readHosts())
+
+fn readHosts() Map<string, List<Ip>> {
+	val m = make(Map<string, List<Ip>>)
+	val fd, e = hostsys.open("/etc/hosts", hostsys.O_RDONLY, 0)
+	if e != 0 {
+		return m
 	}
-	return Ok(Ip(a))
+	val data = io.readAll(io.Fd(fd)).unwrap(Bytes(""))
+	hostsys.Close(fd)
+	for line0 in text.lines(string(data)) {
+		var line = line0
+		if val Some((before, _)) = text.cut(line, "#") {
+			line = before
+		}
+		val fields = text.words(line).collect()
+		if len(fields) < 2 {
+			continue
+		}
+		if val Ok(ip) = parseIp(fields[0]) {
+			for name in fields[1:] {
+				val key = text.toLower(name)
+				m[key] = m.get(key).unwrap([]).concat([ip])
+			}
+		}
+	}
+	return m
 }
 
-// lookup returns the IP addresses of host.
-pub fn lookup(host string) Result<List<Ip>, Error> {
-	val ctx, cancel = sync.toGoContext()
-	defer cancel()
-	val addrs, err = gonet.DefaultResolver.lookupNetIP(ctx, "ip", host)
-	if err != nil {
-		return Err(fromGo(host, err))
-	}
-	var out List<Ip> = []
-	for a in addrs {
-		out.push(Ip(a.unmap()))
-	}
-	return Ok(out)
+fn hostsLookup(name string) List<Ip> {
+	val all = hosts.get().get(text.toLower(text.trimSuffix(name, "."))).unwrap([])
+	// IPv4 first, as for DNS.
+	return all.filter(ip => ip.v4).collect().concat(all.filter(ip => !ip.v4).collect())
 }

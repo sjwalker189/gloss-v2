@@ -1,0 +1,107 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package http
+
+import (
+	"fs"
+	"text" as txt
+	"io"
+	"net"
+	"test"
+	"testing"
+)
+
+// raw sends text to the server as it is and returns what it answers,
+// until it closes the connection.
+fn raw(t *testing.T, srv TestServer, request string) string {
+	val addr = test.ok(t, net.parseAddress(srv.url[len("http://"):]))
+	val c = test.ok(t, net.connect(addr.host, addr.port))
+	defer c.close()
+	test.ok(t, c.write([]u8(request)))
+	return string(test.ok(t, io.readAll(c)))
+}
+
+pub fn testProtocol(t *testing.T) {
+	val app = Router().
+		get("/hello", _ => Ok(text("hi"))).
+		post("/echo", req => Ok(text(req.text()?))).
+		get("/go", _ => Ok(redirect("/hello")))
+	val srv = testServer(app)
+	defer srv.close()
+
+	// Two requests on one connection; the second asks to close it.
+	val two = raw(t, srv, "GET /hello HTTP/1.1\r\nHost: x\r\n\r\nGET /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+	test.eq(t, txt.count(two, "HTTP/1.1 200 OK"), 2)
+
+	// A chunked body.
+	val chunked = raw(t, srv, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n4;ext=1\r\ndefg\r\n0\r\n\r\n")
+	test.contains(t, chunked, "Content-Length: 7")
+	test.isTrue(t, txt.endsWith(chunked, "abcdefg"))
+
+	// HEAD: the header without the body.
+	val head = raw(t, srv, "HEAD /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+	test.contains(t, head, "Content-Length: 2")
+	test.isTrue(t, txt.endsWith(head, "\r\n\r\n"))
+
+	// Malformed requests.
+	test.contains(t, raw(t, srv, "NONSENSE\r\n\r\n"), "400 Bad Request")
+	test.contains(t, raw(t, srv, "GET / HTTP/1.1\r\n\r\n"), "missing Host")
+
+	// The client follows redirects and reuses connections.
+	val res = test.ok(t, get(srv.url + "/go"))
+	test.eq(t, res.text(), "hi")
+	test.eq(t, test.ok(t, get(srv.url + "/hello")).text(), "hi")
+	test.eq(t, test.ok(t, post(srv.url + "/echo", "body")).text(), "body")
+	test.eq(t, test.ok(t, get(srv.url + "/missing")).status, 404)
+}
+
+pub fn testFilesAndEvents(t *testing.T) {
+	val dir = t.tempDir()
+	test.ok(t, fs.write(dir + "/a.txt", "0123456789"))
+	val app = Router().
+		get("/a", _ => Ok(file(dir + "/a.txt"))).
+		get("/events", _ => Ok(events(stream<Event, Error>(yield => {
+			_ = yield(event("one")) && yield(event("two\nlines").named("multi"))
+			return None
+		}))))
+	val srv = testServer(app)
+	defer srv.close()
+
+	val whole = raw(t, srv, "GET /a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+	test.contains(t, whole, "Content-Type: text/plain; charset=utf-8")
+	test.isTrue(t, txt.endsWith(whole, "0123456789"))
+
+	val part = raw(t, srv, "GET /a HTTP/1.1\r\nHost: x\r\nRange: bytes=2-4\r\nConnection: close\r\n\r\n")
+	test.contains(t, part, "206 Partial Content")
+	test.contains(t, part, "Content-Range: bytes 2-4/10")
+	test.isTrue(t, txt.endsWith(part, "234"))
+
+	val tail = raw(t, srv, "GET /a HTTP/1.1\r\nHost: x\r\nRange: bytes=-3\r\nConnection: close\r\n\r\n")
+	test.isTrue(t, txt.endsWith(tail, "789"))
+	test.contains(t, raw(t, srv, "GET /a HTTP/1.1\r\nHost: x\r\nRange: bytes=20-\r\nConnection: close\r\n\r\n"), "416")
+
+	val modified = test.ok(t, get(srv.url + "/a")).header("Last-Modified").unwrap("")
+	val again = raw(t, srv, "GET /a HTTP/1.1\r\nHost: x\r\nIf-Modified-Since: " + modified + "\r\nConnection: close\r\n\r\n")
+	test.contains(t, again, "304 Not Modified")
+
+	val ev = test.ok(t, get(srv.url + "/events")).text()
+	test.eq(t, ev, "data: one\n\nevent: multi\ndata: two\ndata: lines\n\n")
+}
+
+pub fn testHelpers(t *testing.T) {
+	test.eq(t, canonicalKey("content-type"), "Content-Type")
+	test.eq(t, canonicalKey("x-REQUEST-id"), "X-Request-Id")
+	test.eq(t, canonicalKey("bad key"), "bad key")
+	test.eqSome(t, parseHttpDate("Sun, 06 Nov 1994 08:49:37 GMT"), 784111777)
+	test.eq(t, parseRange("bytes=0-", 10), Some((0, 10)))
+	test.eq(t, parseRange("bytes=5-100", 10), Some((5, 10)))
+	test.eq(t, parseRange("bytes=0-1,3-4", 10), None)
+	test.eq(t, Bytes(sha1([]u8("abc"))).toHex(), "a9993e364706816aba3e25717850c26c9cd0d89d")
+	test.eq(t, acceptKey("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+	val h = headers("A", "1").adding("a", "2").with("B", "3")
+	test.eq(t, h.all("a"), List(["1", "2"]))
+	test.eq(t, h.names(), List(["A", "B"]))
+	test.eq(t, h.without("A").names(), List(["B"]))
+}

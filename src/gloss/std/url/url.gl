@@ -13,8 +13,6 @@ package url
 
 import (
 	"codec"
-	"golang/net/url" as gourl
-	"golang/strconv"
 	"text"
 )
 
@@ -50,14 +48,43 @@ pub struct Url {
 	pub fn queryAs<T any>() Result<T, codec.Error> { return decodeQuery<T>(self.query) }
 
 	// join returns the URL with path resolved against it, as a link in
-	// a page at u would be: "../b", "/c", "d?x=1".
+	// a page at u would be: "../b", "/c", "d?x=1" (RFC 3986).
 	pub fn join(ref string) Result<Url, Error> {
-		val base = self.toGo()
-		val r, err = gourl.parse(ref)
-		if err != nil {
-			return Err(Invalid(ref, causeText(err)))
+		val r = parseParts(ref)?
+		var out = self
+		out.fragment = r.url.fragment
+		if r.url.scheme != "" {
+			var u = r.url
+			u.path = removeDots(u.path)
+			return Ok(u)
 		}
-		return Ok(fromGo(base.resolveReference(r)))
+		if r.hasAuthority {
+			out.user = r.url.user
+			out.host = r.url.host
+			out.port = r.url.port
+			out.path = removeDots(r.url.path)
+			out.query = r.url.query
+			return Ok(out)
+		}
+		if r.url.path == "" {
+			if r.hasQuery {
+				out.query = r.url.query
+			}
+			return Ok(out)
+		}
+		out.query = r.url.query
+		if text.startsWith(r.url.path, "/") {
+			out.path = removeDots(r.url.path)
+		} else {
+			var dir = ""
+			if val Some(i) = text.lastIndexOf(self.path, "/") {
+				dir = self.path[:i + 1]
+			} else if self.host != "" {
+				dir = "/"
+			}
+			out.path = removeDots(dir + r.url.path)
+		}
+		return Ok(out)
 	}
 
 	// withPath returns the URL with its path replaced.
@@ -81,68 +108,188 @@ pub struct Url {
 	}
 
 	// origin returns scheme://host:port.
-	pub fn origin() string {
-		var s = self.scheme + "://" + self.host
+	pub fn origin() string { return self.scheme + "://" + self.hostPort() }
+
+	// hostPort returns host:port ([host]:port for IPv6), or host without a
+	// port.
+	pub fn hostPort() string {
+		var h = self.host
+		if text.contains(h, ":") {
+			h = "[" + h + "]"
+		}
 		if val Some(p) = self.port {
-			s += ":" + strconv.itoa(p)
+			h += ":" + text.fromInt(i64(p))
+		}
+		return h
+	}
+
+	// requestTarget returns the path and query, as an HTTP request names
+	// them: "/search?q=x".
+	pub fn requestTarget() string {
+		var s = escapePathKeepSlashes(self.path)
+		if s == "" {
+			s = "/"
+		}
+		if len(self.query) > 0 {
+			s += "?" + queryText(self.query)
 		}
 		return s
 	}
 
 	// string formats the URL, escaping what needs it.
-	pub fn string() string { return self.toGo().string() }
-
-	// toGo returns the URL as the base layer's *url.URL.
-	pub fn toGo() *gourl.URL {
-		var host = self.host
-		if val Some(p) = self.port {
-			host += ":" + strconv.itoa(p)
+	pub fn string() string {
+		val b = text.Builder()
+		if self.scheme != "" {
+			b.add(self.scheme)
+			b.add(":")
 		}
-		val u = &gourl.URL(Scheme: self.scheme, Host: host, Path: self.path, RawQuery: queryText(self.query), Fragment: self.fragment.unwrap(""))
-		if val Some(user) = self.user {
-			u.User = gourl.user(user)
+		if self.host != "" || self.user.isSome() || self.scheme == "file" {
+			b.add("//")
+			if val Some(u) = self.user {
+				b.add(escapeWith(u, Mode.UserInfo))
+				b.add("@")
+			}
+			b.add(self.hostPort())
 		}
-		return u
+		var p = escapePathKeepSlashes(self.path)
+		if p != "" && !text.startsWith(p, "/") && self.host != "" {
+			p = "/" + p
+		}
+		b.add(p)
+		if len(self.query) > 0 {
+			b.add("?")
+			b.add(queryText(self.query))
+		}
+		if val Some(f) = self.fragment {
+			b.add("#")
+			b.add(escapeWith(f, Mode.Fragment))
+		}
+		return b.string()
 	}
-}
-
-fn causeText(err error) string {
-	switch typeof(err) {
-	case *gourl.Error:
-		return err.Err.error()
-	}
-	return err.error()
 }
 
 // parse reads s as a URL.
-pub fn parse(s string) Result<Url, Error> {
-	val u, err = gourl.parse(s)
-	if err != nil {
-		return Err(Invalid(s, causeText(err)))
-	}
-	if u.Port() != "" {
-		if val Err(_) = text.toInt(u.Port()) {
-			return Err(Invalid(s, "invalid port"))
-		}
-	}
-	return Ok(fromGo(u))
+pub fn parse(s string) Result<Url, Error> { return parseParts(s).map(p => p.url) }
+
+struct Parts {
+	url Url
+	hasAuthority bool
+	hasQuery bool
 }
 
-// fromGo returns the base layer's *url.URL as a Url.
-pub fn fromGo(u *gourl.URL) Url {
-	var port Option<int> = None
-	if u.Port() != "" {
-		port = text.toInt(u.Port()).value()
+fn parseParts(s string) Result<Parts, Error> {
+	for i in len(s) {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return Err(Invalid(s, "invalid control character in URL"))
+		}
 	}
-	var user Option<string> = None
-	if u.User != nil {
-		user = Some(u.User.username())
+	var rest = s
+	var u = Url(scheme: "", user: None, host: "", port: None, path: "", query: make(Map<string, List<string>>), fragment: None)
+	if val Some((before, frag)) = text.cut(rest, "#") {
+		rest = before
+		u.fragment = Some(unescapeWith(frag, false).mapErr(m => Error.Invalid(s, m))?)
 	}
-	var frag Option<string> = None
-	if u.Fragment != "" {
-		frag = Some(u.Fragment)
+	// scheme:
+	var i = 0
+	for i < len(rest) && (isLetter(rest[i]) || i > 0 && (isDigit(rest[i]) || rest[i] == '+' || rest[i] == '-' || rest[i] == '.')) {
+		i++
 	}
-	return Url(scheme: u.Scheme, user: user, host: u.hostname(), port: port, path: u.Path, query: parseQueryText(u.RawQuery), fragment: frag)
+	if i > 0 && i < len(rest) && rest[i] == ':' {
+		u.scheme = text.toLower(rest[:i])
+		rest = rest[i + 1:]
+	} else if i == 0 && len(rest) > 0 && rest[0] == ':' {
+		return Err(Invalid(s, "missing protocol scheme"))
+	}
+	var hasQuery = false
+	if val Some((before, q)) = text.cut(rest, "?") {
+		rest = before
+		hasQuery = true
+		u.query = parseQueryText(q)
+	}
+	var hasAuthority = false
+	if text.startsWith(rest, "//") {
+		hasAuthority = true
+		rest = rest[2:]
+		var authority = rest
+		rest = ""
+		if val Some(j) = text.indexOf(authority, "/") {
+			rest = authority[j:]
+			authority = authority[:j]
+		}
+		if val Some((userinfo, hp)) = text.cutLast(authority, "@") {
+			u.user = Some(unescapeWith(userinfo, false).mapErr(m => Error.Invalid(s, m))?)
+			authority = hp
+		}
+		var h = authority
+		var portText = ""
+		if text.startsWith(h, "[") {
+			match text.cut(h, "]") {
+				Some((inner, after)) => {
+					h = inner[1:]
+					if after != "" {
+						if !text.startsWith(after, ":") {
+							return Err(Invalid(s, "invalid port " + text.quote(after) + " after host"))
+						}
+						portText = after[1:]
+					}
+				},
+				None => return Err(Invalid(s, "missing ']' in host")),
+			}
+		} else if val Some((hh, pp)) = text.cutLast(h, ":") {
+			h = hh
+			portText = pp
+		}
+		if portText != "" {
+			match text.toInt(portText) {
+				Ok(p) => {
+					if p < 0 || p > 65535 {
+						return Err(Invalid(s, "invalid port"))
+					}
+					u.port = Some(p)
+				},
+				Err(_) => return Err(Invalid(s, "invalid port " + text.quote(":" + portText) + " after host")),
+			}
+		}
+		u.host = unescapeWith(h, false).mapErr(m => Error.Invalid(s, m))?
+	}
+	u.path = unescapeWith(rest, false).mapErr(m => Error.Invalid(s, m))?
+	return Ok(Parts(url: u, hasAuthority: hasAuthority, hasQuery: hasQuery))
+}
+
+fn isLetter(c u8) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+fn isDigit(c u8) bool { return c >= '0' && c <= '9' }
+
+// removeDots resolves the "." and ".." segments of a path.
+fn removeDots(p string) string {
+	if p == "" {
+		return ""
+	}
+	val segs = text.split(p, "/").collect()
+	var out List<string> = []
+	for i, seg in segs {
+		val last = i == len(segs) - 1
+		if seg == "." {
+			if last {
+				out.push("")
+			}
+			continue
+		}
+		if seg == ".." {
+			if len(out) > 1 {
+				out = List(out.slice()[:len(out) - 1])
+			}
+			if last {
+				out.push("")
+			}
+			continue
+		}
+		out.push(seg)
+	}
+	var r = text.join(out.iter(), "/")
+	if text.startsWith(p, "/") && !text.startsWith(r, "/") {
+		r = "/" + r
+	}
+	return r
 }
 
 // parseQuery reads a query string, "a=1&b=two&a=3", into its parameters.
@@ -150,25 +297,51 @@ pub fn parseQuery(s string) Map<string, List<string>> { return parseQueryText(te
 
 fn parseQueryText(s string) Map<string, List<string>> {
 	val m = make(Map<string, List<string>>)
-	val vs, _ = gourl.parseQuery(s)
-	for k, v in vs {
-		m[k] = List(v)
+	for pair in text.split(s, "&") {
+		if pair == "" || text.contains(pair, ";") {
+			continue
+		}
+		var k = pair
+		var v = ""
+		if val Some((a, b)) = text.cut(pair, "=") {
+			k = a
+			v = b
+		}
+		val key = unescapeWith(k, true)
+		val value = unescapeWith(v, true)
+		if val Ok(kk) = key {
+			if val Ok(vv) = value {
+				m[kk] = m.get(kk).unwrap([]).concat([vv])
+			}
+		}
 	}
 	return m
 }
 
+// queryText formats parameters as a query string, by name.
 fn queryText(q Map<string, List<string>>) string {
-	val vs = make(gourl.Values)
-	for k, v in q {
-		vs[k] = v.slice()
+	var keys List<string> = []
+	for k in q.keys() {
+		keys.push(k)
 	}
-	return vs.encode()
+	keys.sort((a, b) => switch { case a < b: -1; case a > b: 1; default: 0 })
+	val b = text.Builder()
+	for k in keys {
+		for v in q[k] {
+			if b.len() > 0 {
+				b.add("&")
+			}
+			b.add(escape(k))
+			b.add("=")
+			b.add(escape(v))
+		}
+	}
+	return b.string()
 }
 
 // decodeQuery decodes query parameters into a T, by field name.
 pub fn decodeQuery<T any>(q Map<string, List<string>>) Result<T, codec.Error> {
 	var entries List<(string, codec.Value)> = []
-	val names = codec.fieldNames<T>(codec.options("query"))
 	for k, vs in q {
 		if len(vs) == 1 {
 			entries.push((k, codec.Value.String(vs[0])))
@@ -177,7 +350,6 @@ pub fn decodeQuery<T any>(q Map<string, List<string>>) Result<T, codec.Error> {
 			entries.push((k, codec.Value.Array(xs)))
 		}
 	}
-	_ = names
 	return codec.decode<T>(codec.Value.Object(entries), codec.Options(format: "query", strict: false, fromText: true))
 }
 
@@ -195,26 +367,111 @@ pub fn encodeQuery<T any>(v T) string {
 fn valueTexts(v codec.Value) List<string> {
 	return match v {
 		Null => [],
-		Bool(b) => [strconv.formatBool(b)],
-		Int(n) => [strconv.formatInt(n, 10)],
-		Float(f) => [strconv.formatFloat(f, 'g', -1, 64)],
+		Bool(b) => [switch { case b: "true"; default: "false" }],
+		Int(n) => [text.fromInt(n)],
+		Float(f) => [text.fromFloat(f)],
 		String(s) => [s],
 		Array(xs) => xs.flatMap(x => valueTexts(x).slice()).collect(),
 		Object(_) => [Gloss_str(v)],
 	}
 }
 
+// Escaping
+
+enum Mode {
+	Query
+	PathSegment
+	Path
+	UserInfo
+	Fragment
+}
+
+fn unreserved(c u8) bool { return isLetter(c) || isDigit(c) || c == '-' || c == '_' || c == '.' || c == '~' }
+
+fn keep(c u8, mode Mode) bool {
+	if unreserved(c) {
+		return true
+	}
+	return match mode {
+		Query => false,
+		PathSegment => c == '$' || c == '&' || c == '+' || c == ',' || c == ':' || c == ';' || c == '=' || c == '@',
+		Path => c == '$' || c == '&' || c == '+' || c == ',' || c == '/' || c == ':' || c == ';' || c == '=' || c == '@',
+		UserInfo => c == '$' || c == '&' || c == '+' || c == ',' || c == ';' || c == '=',
+		Fragment => c == '$' || c == '&' || c == '+' || c == ',' || c == '/' || c == ':' || c == ';' || c == '=' || c == '?' || c == '@' || c == '!' || c == '(' || c == ')' || c == '*',
+	}
+}
+
+const hexDigits = "0123456789ABCDEF"
+
+fn escapeWith(s string, mode Mode) string {
+	val b = text.Builder()
+	for i in len(s) {
+		val c = s[i]
+		if keep(c, mode) {
+			b.add(s[i:i + 1])
+		} else if c == ' ' && mode == Mode.Query {
+			b.add("+")
+		} else {
+			b.add("%")
+			val hi = int(c >> 4)
+			val lo = int(c & 15)
+			b.add(hexDigits[hi:hi + 1])
+			b.add(hexDigits[lo:lo + 1])
+		}
+	}
+	return b.string()
+}
+
+fn escapePathKeepSlashes(p string) string { return escapeWith(p, Mode.Path) }
+
+fn unhex(c u8) int {
+	return switch {
+	case c >= '0' && c <= '9': int(c - '0')
+	case c >= 'a' && c <= 'f': int(c - 'a') + 10
+	case c >= 'A' && c <= 'F': int(c - 'A') + 10
+	default: -1
+	}
+}
+
+// unescapeWith decodes %XX escapes (and + as a space, in a query).
+fn unescapeWith(s string, query bool) Result<string, string> {
+	if !text.contains(s, "%") && !(query && text.contains(s, "+")) {
+		return Ok(s)
+	}
+	var out []u8
+	var i = 0
+	for i < len(s) {
+		val c = s[i]
+		if c == '%' {
+			if i + 2 >= len(s) {
+				return Err("invalid URL escape " + text.quote(s[i:]))
+			}
+			val hi = unhex(s[i + 1])
+			val lo = unhex(s[i + 2])
+			if hi < 0 || lo < 0 {
+				return Err("invalid URL escape " + text.quote(s[i:i + 3]))
+			}
+			out = append(out, u8(hi << 4 | lo))
+			i += 3
+			continue
+		}
+		if c == '+' && query {
+			out = append(out, ' ')
+		} else {
+			out = append(out, c)
+		}
+		i++
+	}
+	return Ok(string(out))
+}
+
 // escape escapes s for use as a query parameter's name or value.
-pub fn escape(s string) string { return gourl.queryEscape(s) }
+pub fn escape(s string) string { return escapeWith(s, Mode.Query) }
 
 // escapePath escapes s for use as an element of a URL's path.
-pub fn escapePath(s string) string { return gourl.pathEscape(s) }
+pub fn escapePath(s string) string { return escapeWith(s, Mode.PathSegment) }
 
 // unescape reverses escape.
 pub fn unescape(s string) Result<string, Error> {
-	val u, err = gourl.queryUnescape(s)
-	if err != nil {
-		return Err(Invalid(s, "invalid escape"))
-	}
-	return Ok(u)
+	return unescapeWith(s, true).mapErr(_ => Error.Invalid(s, "invalid escape"))
 }

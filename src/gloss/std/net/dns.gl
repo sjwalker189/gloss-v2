@@ -1,0 +1,292 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package net
+
+import (
+	"gloss/sys/host" as hostsys
+	"io"
+	"sync"
+	"text"
+)
+
+// A DNS client: the name servers and search domains of
+// /etc/resolv.conf, A and AAAA queries over UDP (TCP when the answer is
+// too long).
+
+struct ResolvConf {
+	servers List<Ip>
+	search List<string>
+	ndots int
+	timeoutNs i64
+	attempts int
+}
+
+var resolvConf = sync.lazy(() => readResolvConf())
+
+fn readResolvConf() ResolvConf {
+	var conf = ResolvConf(servers: [], search: [], ndots: 1, timeoutNs: 5_000_000_000, attempts: 2)
+	val fd, e = hostsys.open("/etc/resolv.conf", hostsys.O_RDONLY, 0)
+	if e == 0 {
+		val data = io.readAll(io.Fd(fd)).unwrap(Bytes(""))
+		hostsys.Close(fd)
+		for line in text.lines(string(data)) {
+			val f = text.words(line).collect()
+			if len(f) < 2 || text.startsWith(f[0], "#") || text.startsWith(f[0], ";") {
+				continue
+			}
+			switch f[0] {
+			case "nameserver":
+				if val Ok(ip) = parseIp(f[1]) {
+					conf.servers.push(ip)
+				}
+			case "domain":
+				conf.search = [f[1]]
+			case "search":
+				conf.search = List(f[1:])
+			case "options":
+				for opt in f[1:] {
+					if val Some((k, v)) = text.cut(opt, ":") {
+						val n = text.toInt(v).unwrap(-1)
+						switch k {
+						case "ndots":
+							if n >= 0 {
+								conf.ndots = min(n, 15)
+							}
+						case "timeout":
+							if n > 0 {
+								conf.timeoutNs = i64(n) * 1_000_000_000
+							}
+						case "attempts":
+							if n > 0 {
+								conf.attempts = min(n, 5)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if len(conf.servers) == 0 {
+		conf.servers = [ip4(127, 0, 0, 1), parseIp("::1").expect("::1")]
+	}
+	return conf
+}
+
+const (
+	typeA = 1
+	typeAAAA = 28
+	rcodeNameError = 3
+)
+
+// dnsLookup looks name up in DNS: under each search domain, as the
+// resolver does.
+fn dnsLookup(name string) Result<List<Ip>, Error> {
+	val conf = resolvConf.get()
+	var candidates List<string> = []
+	if text.endsWith(name, ".") {
+		candidates = [name]
+	} else {
+		val dots = text.count(name, ".")
+		val searched = conf.search.map(d => name + "." + text.trimSuffix(d, ".") + ".").collect()
+		if dots >= conf.ndots {
+			candidates = List([name + "."]).concat(searched)
+		} else {
+			candidates = searched.concat([name + "."])
+		}
+	}
+	var lastErr = Option<Error>.None
+	for c in candidates {
+		match queryBoth(conf, c) {
+			Ok(ips) => {
+				if len(ips) > 0 {
+					return Ok(ips)
+				}
+			},
+			Err(e) => {
+				lastErr = Some(e)
+			},
+		}
+	}
+	return Err(lastErr.unwrap(DnsFailed(name)))
+}
+
+// queryBoth asks for name's A and AAAA records, at the same time.
+fn queryBoth(conf ResolvConf, name string) Result<List<Ip>, Error> {
+	val six = sync.spawn(() => query(conf, name, typeAAAA))
+	val four = query(conf, name, typeA)
+	val v6 = six.wait()
+	if val Ok(a) = four {
+		return Ok(a.concat(v6.unwrap([])))
+	}
+	if val Ok(b) = v6 {
+		return Ok(b)
+	}
+	return four
+}
+
+// query asks the name servers, in turn, for name's records of the type.
+fn query(conf ResolvConf, name string, qtype int) Result<List<Ip>, Error> {
+	val id = u16(hostsys.monoNanos() * 7919 & 0xffff)
+	val packet = questionPacket(id, name, qtype)
+	var last = Error.DnsFailed(text.trimSuffix(name, "."))
+	for _ in conf.attempts {
+		for server in conf.servers {
+			match exchange(server, packet, id, conf.timeoutNs) {
+				Ok(answer) => {
+					val rcode, ips = parseAnswer(answer, qtype)
+					if rcode == rcodeNameError {
+						return Ok([])
+					}
+					if rcode == 0 {
+						return Ok(ips)
+					}
+				},
+				Err(e) => {
+					last = e
+				},
+			}
+		}
+	}
+	return Err(last)
+}
+
+fn questionPacket(id u16, name string, qtype int) []u8 {
+	var p = []u8([u8(id >> 8), u8(id & 0xff), 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0])
+	for label in text.split(text.trimSuffix(name, "."), ".") {
+		p = append(p, u8(len(label)))
+		p = append(p, []u8(label)...)
+	}
+	p = append(p, 0, u8(qtype >> 8), u8(qtype & 0xff), 0, 1)
+	return p
+}
+
+// exchange sends a query to the server and returns its answer: over UDP,
+// then TCP if the answer was truncated.
+fn exchange(server Ip, packet []u8, id u16, timeoutNs i64) Result<[]u8, Error> {
+	val address = joinHostPort(server.string(), 53)
+	var until = hostsys.monoNanos() + timeoutNs
+	if val d = deadline(); d != 0 && d < until {
+		until = d
+	}
+	val s, e = hostsys.socket(switch { case server.v4: hostsys.AF_INET; default: hostsys.AF_INET6 }, hostsys.SOCK_DGRAM)
+	if e != 0 {
+		return Err(errorOf(address, e))
+	}
+	defer s.close()
+	s.setDeadline(until, 'r' + 'w')
+	if val ce = s.connect(server.sockAddr(53)); ce != 0 {
+		return Err(errorOf(address, ce))
+	}
+	if val _, we = s.write(packet); we != 0 {
+		return Err(errorOf(address, we))
+	}
+	val buf = make([]u8, 1232)
+	for {
+		val n, re = s.read(buf)
+		if re != 0 {
+			return Err(errorOf(address, re))
+		}
+		if n < 12 || u16(buf[0]) << 8 | u16(buf[1]) != id {
+			continue // not our answer
+		}
+		if buf[2] & 0x02 != 0 {
+			return exchangeTcp(server, packet, until)
+		}
+		return Ok(buf[:n])
+	}
+}
+
+fn exchangeTcp(server Ip, packet []u8, until i64) Result<[]u8, Error> {
+	val address = joinHostPort(server.string(), 53)
+	val s, e = hostsys.socket(switch { case server.v4: hostsys.AF_INET; default: hostsys.AF_INET6 }, hostsys.SOCK_STREAM)
+	if e != 0 {
+		return Err(errorOf(address, e))
+	}
+	defer s.close()
+	s.setDeadline(until, 'r' + 'w')
+	if val ce = s.connect(server.sockAddr(53)); ce != 0 {
+		return Err(errorOf(address, ce))
+	}
+	var framed = []u8([u8(len(packet) >> 8), u8(len(packet) & 0xff)])
+	framed = append(framed, packet...)
+	if val _, we = s.write(framed); we != 0 {
+		return Err(errorOf(address, we))
+	}
+	var got []u8
+	val buf = make([]u8, 4096)
+	for {
+		if len(got) >= 2 {
+			val want = int(got[0]) << 8 | int(got[1])
+			if len(got) >= 2 + want {
+				return Ok(got[2:2 + want])
+			}
+		}
+		val n, re = s.read(buf)
+		if re != 0 {
+			return Err(errorOf(address, re))
+		}
+		if n == 0 {
+			return Err(Io(address, io.Error.UnexpectedEnd))
+		}
+		got = append(got, buf[:n]...)
+	}
+}
+
+// parseAnswer returns an answer's response code and the addresses of the
+// type in it.
+fn parseAnswer(m []u8, qtype int) (int, List<Ip>) {
+	var ips List<Ip> = []
+	if len(m) < 12 {
+		return 2, ips
+	}
+	val rcode = int(m[3] & 0x0f)
+	val qd = int(m[4]) << 8 | int(m[5])
+	val an = int(m[6]) << 8 | int(m[7])
+	var off = 12
+	for _ in qd {
+		off = skipName(m, off)
+		off += 4
+	}
+	for _ in an {
+		off = skipName(m, off)
+		if off < 0 || off + 10 > len(m) {
+			break
+		}
+		val rtype = int(m[off]) << 8 | int(m[off + 1])
+		val rlen = int(m[off + 8]) << 8 | int(m[off + 9])
+		off += 10
+		if off + rlen > len(m) {
+			break
+		}
+		if rtype == typeA && qtype == typeA && rlen == 4 {
+			ips.push(ip4(m[off], m[off + 1], m[off + 2], m[off + 3]))
+		} else if rtype == typeAAAA && qtype == typeAAAA && rlen == 16 {
+			var b [16]u8
+			for i in 16 {
+				b[i] = m[off + i]
+			}
+			ips.push(Ip(b: b, v4: false))
+		}
+		off += rlen
+	}
+	return rcode, ips
+}
+
+// skipName returns the offset after the name at off (-1 if it runs off
+// the end).
+fn skipName(m []u8, off0 int) int {
+	var off = off0
+	for off >= 0 && off < len(m) {
+		val l = int(m[off])
+		if l == 0 {
+			return off + 1
+		}
+		if l & 0xc0 == 0xc0 {
+			return off + 2 // a pointer ends the name
+		}
+		off += 1 + l
+	}
+	return -1
+}

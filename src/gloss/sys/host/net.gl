@@ -1,0 +1,396 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package host
+
+import (
+	"sync"
+	"syscall"
+	"unsafe" as _
+)
+
+// Sockets, non-blocking, waiting in the runtime's network poller (as
+// Go's internal/poll does) instead of blocking a thread.
+
+pub const (
+	AF_INET = syscall.AF_INET
+	AF_INET6 = syscall.AF_INET6
+	SOCK_STREAM = syscall.SOCK_STREAM
+	SOCK_DGRAM = syscall.SOCK_DGRAM
+	ECONNREFUSED = syscall.ECONNREFUSED
+	ECONNRESET = syscall.ECONNRESET
+	EADDRINUSE = syscall.EADDRINUSE
+	EHOSTUNREACH = syscall.EHOSTUNREACH
+	ENETUNREACH = syscall.ENETUNREACH
+	ETIMEDOUT = syscall.ETIMEDOUT
+	EAFNOSUPPORT = syscall.EAFNOSUPPORT
+	EADDRNOTAVAIL = syscall.EADDRNOTAVAIL
+)
+
+//gloss:linkname pollServerInit internal/poll.runtime_pollServerInit
+fn pollServerInit()
+
+//gloss:linkname pollOpen internal/poll.runtime_pollOpen
+fn pollOpen(fd uintptr) (uintptr, int)
+
+//gloss:linkname pollClose internal/poll.runtime_pollClose
+fn pollClose(pd uintptr)
+
+//gloss:linkname pollReset internal/poll.runtime_pollReset
+fn pollReset(pd uintptr, mode int) int
+
+//gloss:linkname pollWait internal/poll.runtime_pollWait
+fn pollWait(pd uintptr, mode int) int
+
+//gloss:linkname pollSetDeadline internal/poll.runtime_pollSetDeadline
+fn pollSetDeadline(pd uintptr, d i64, mode int)
+
+//gloss:linkname pollUnblock internal/poll.runtime_pollUnblock
+fn pollUnblock(pd uintptr)
+
+var pollInit sync.Once
+
+// The poller's results.
+const (
+	pollOk = 0
+	pollClosing = 1
+	pollTimeout = 2
+)
+
+// An IP address and port. ip holds IPv4 addresses in its last 4 bytes
+// (is4 set).
+pub struct SockAddr {
+	pub ip [16]u8
+	pub is4 bool
+	pub port int
+	pub zone u32
+}
+
+fn toSys(a SockAddr) syscall.Sockaddr {
+	if a.is4 {
+		val s = &syscall.SockaddrInet4(Port: a.port)
+		for i in 4 {
+			s.Addr[i] = a.ip[12 + i]
+		}
+		return s
+	}
+	val s = &syscall.SockaddrInet6(Port: a.port, ZoneId: a.zone)
+	s.Addr = a.ip
+	return s
+}
+
+fn fromSys(sa syscall.Sockaddr) SockAddr {
+	var a = SockAddr()
+	if val s4, ok = sa.(*syscall.SockaddrInet4); ok {
+		a.is4 = true
+		a.port = s4.Port
+		a.ip[10] = 0xff
+		a.ip[11] = 0xff
+		for i in 4 {
+			a.ip[12 + i] = s4.Addr[i]
+		}
+	} else if val s6, ok = sa.(*syscall.SockaddrInet6); ok {
+		a.port = s6.Port
+		a.zone = s6.ZoneId
+		a.ip = s6.Addr
+	}
+	return a
+}
+
+// A Socket is an open, non-blocking socket registered with the poller.
+// Its operations wait for the socket to be ready; close wakes them, and
+// they fail with EBADF.
+pub struct Socket {
+	pub fd int
+	pd uintptr
+	mu sync.Mutex
+	refs int
+	closing bool
+
+	// acquire marks an operation as using the descriptor: it isn't
+	// closed until the operation releases it.
+	mut fn acquire() bool {
+		self.mu.Lock()
+		defer self.mu.Unlock()
+		if self.closing {
+			return false
+		}
+		self.refs++
+		return true
+	}
+
+	mut fn release() {
+		self.mu.Lock()
+		self.refs--
+		val last = self.closing && self.refs == 0
+		self.mu.Unlock()
+		if last {
+			self.destroy()
+		}
+	}
+
+	fn destroy() {
+		pollClose(self.pd)
+		_ = syscall.Close(self.fd)
+	}
+
+	// wait waits for the socket to be ready to read ('r') or write ('w').
+	fn wait(mode int) Errno {
+		return switch pollWait(self.pd, mode) {
+		case pollOk: 0
+		case pollClosing: EBADF
+		case pollTimeout: ETIMEDOUT
+		default: syscall.EINVAL
+		}
+	}
+
+	// read reads into buf: 0 bytes at the end of the stream.
+	pub mut fn read(buf []u8) (int, Errno) {
+		if !self.acquire() {
+			return 0, EBADF
+		}
+		defer self.release()
+		if pollReset(self.pd, 'r') != pollOk {
+			return 0, self.wait('r')
+		}
+		for {
+			val n, err = syscall.Read(self.fd, buf)
+			if err == syscall.EAGAIN {
+				if val e = self.wait('r'); e != 0 {
+					return 0, e
+				}
+				continue
+			}
+			if err == syscall.EINTR {
+				continue
+			}
+			if n < 0 {
+				return 0, errnoOf(err)
+			}
+			return n, errnoOf(err)
+		}
+	}
+
+	// write writes all of data.
+	pub mut fn write(data []u8) (int, Errno) {
+		if !self.acquire() {
+			return 0, EBADF
+		}
+		defer self.release()
+		var done = 0
+		for done < len(data) {
+			val n, err = syscall.Write(self.fd, data[done:])
+			if n > 0 {
+				done += n
+			}
+			if err == syscall.EAGAIN {
+				if val e = self.wait('w'); e != 0 {
+					return done, e
+				}
+				continue
+			}
+			if err == syscall.EINTR {
+				continue
+			}
+			if err != nil {
+				return done, errnoOf(err)
+			}
+		}
+		return done, 0
+	}
+
+	// sendTo sends a datagram to the address.
+	pub mut fn sendTo(data []u8, to SockAddr) Errno {
+		if !self.acquire() {
+			return EBADF
+		}
+		defer self.release()
+		for {
+			val err = syscall.Sendto(self.fd, data, 0, toSys(to))
+			if err == syscall.EAGAIN {
+				if val e = self.wait('w'); e != 0 {
+					return e
+				}
+				continue
+			}
+			if err == syscall.EINTR {
+				continue
+			}
+			return errnoOf(err)
+		}
+	}
+
+	// recvFrom receives a datagram into buf.
+	pub mut fn recvFrom(buf []u8) (int, SockAddr, Errno) {
+		if !self.acquire() {
+			return 0, SockAddr(), EBADF
+		}
+		defer self.release()
+		for {
+			val n, from, err = syscall.Recvfrom(self.fd, buf, 0)
+			if err == syscall.EAGAIN {
+				if val e = self.wait('r'); e != 0 {
+					return 0, SockAddr(), e
+				}
+				continue
+			}
+			if err == syscall.EINTR {
+				continue
+			}
+			if err != nil {
+				return 0, SockAddr(), errnoOf(err)
+			}
+			return n, fromSys(from), 0
+		}
+	}
+
+	// accept waits for a connection.
+	pub mut fn accept() (*Socket, SockAddr, Errno) {
+		if !self.acquire() {
+			return nil, SockAddr(), EBADF
+		}
+		defer self.release()
+		for {
+			val fd, sa, err = sysAccept(self.fd)
+			if err == syscall.EAGAIN {
+				if val e = self.wait('r'); e != 0 {
+					return nil, SockAddr(), e
+				}
+				continue
+			}
+			if err == syscall.EINTR || err == syscall.ECONNABORTED {
+				continue
+			}
+			if err != nil {
+				return nil, SockAddr(), errnoOf(err)
+			}
+			val s, e = register(fd)
+			if e != 0 {
+				return nil, SockAddr(), e
+			}
+			_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_TCP, syscall.TCP_NODELAY, 1)
+			return s, fromSys(sa), 0
+		}
+	}
+
+	// connect connects to the address, waiting until it is connected.
+	pub mut fn connect(to SockAddr) Errno {
+		if !self.acquire() {
+			return EBADF
+		}
+		defer self.release()
+		var err = syscall.Connect(self.fd, toSys(to))
+		for err == syscall.EINTR {
+			err = syscall.Connect(self.fd, toSys(to))
+		}
+		if err == nil || err == syscall.EISCONN {
+			return 0
+		}
+		if err != syscall.EINPROGRESS && err != syscall.EALREADY {
+			return errnoOf(err)
+		}
+		for {
+			if val e = self.wait('w'); e != 0 {
+				return e
+			}
+			val v, gerr = syscall.GetsockoptInt(self.fd, syscall.SOL_SOCKET, syscall.SO_ERROR)
+			if gerr != nil {
+				return errnoOf(gerr)
+			}
+			val code = syscall.Errno(v)
+			if code == 0 || code == syscall.EISCONN {
+				return 0
+			}
+			if code != syscall.EINPROGRESS && code != syscall.EALREADY && code != syscall.EINTR {
+				return code
+			}
+		}
+	}
+
+	// bind binds the socket to the address; listen then makes it accept
+	// connections.
+	pub fn bind(at SockAddr) Errno { return errnoOf(syscall.Bind(self.fd, toSys(at))) }
+
+	pub fn listen() Errno { return errnoOf(syscall.Listen(self.fd, syscall.SOMAXCONN)) }
+
+	// local and remote return the socket's own address and its peer's.
+	pub fn local() SockAddr {
+		val sa, err = syscall.Getsockname(self.fd)
+		if err != nil {
+			return SockAddr()
+		}
+		return fromSys(sa)
+	}
+
+	pub fn remote() SockAddr {
+		val sa, err = syscall.Getpeername(self.fd)
+		if err != nil {
+			return SockAddr()
+		}
+		return fromSys(sa)
+	}
+
+	// setDeadline makes waits fail with ETIMEDOUT after the monotonic
+	// time at (monoNanos; 0 for none): mode 'r', 'w', or 'r' + 'w'.
+	pub fn setDeadline(at i64, mode int) {
+		// The poller takes the time from now (0: none, < 0: passed).
+		var d i64 = 0
+		if at != 0 {
+			d = at - monoNanos()
+			if d <= 0 {
+				d = -1
+			}
+		}
+		pollSetDeadline(self.pd, d, mode)
+	}
+
+	// shutdownWrite ends the stream's writing half.
+	pub fn shutdownWrite() Errno { return errnoOf(syscall.Shutdown(self.fd, syscall.SHUT_WR)) }
+
+	// close closes the socket; operations waiting on it fail with EBADF.
+	pub mut fn close() {
+		self.mu.Lock()
+		if self.closing {
+			self.mu.Unlock()
+			return
+		}
+		self.closing = true
+		val idle = self.refs == 0
+		self.mu.Unlock()
+		pollUnblock(self.pd)
+		if idle {
+			self.destroy()
+		}
+	}
+}
+
+fn register(fd int) (*Socket, Errno) {
+	pollInit.Do(pollServerInit)
+	val pd, code = pollOpen(uintptr(fd))
+	if code != 0 {
+		_ = syscall.Close(fd)
+		return nil, syscall.Errno(code)
+	}
+	return &Socket(fd: fd, pd: pd), 0
+}
+
+// socket opens a socket of the family (AF_INET, AF_INET6) and kind
+// (SOCK_STREAM, SOCK_DGRAM).
+pub fn socket(family int, kind int) (*Socket, Errno) {
+	val fd, err = sysSocket(family, kind)
+	if err != nil {
+		return nil, errnoOf(err)
+	}
+	if family == AF_INET6 {
+		// Dual stack: an IPv6 socket on [::] takes IPv4 too.
+		_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, syscall.IPV6_V6ONLY, 0)
+	}
+	if kind == SOCK_STREAM {
+		_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1)
+		_ = syscall.SetsockoptInt(fd, syscall.IPPROTO_TCP, syscall.TCP_NODELAY, 1)
+	} else {
+		_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_BROADCAST, 1)
+	}
+	return register(fd)
+}

@@ -5,16 +5,12 @@
 package http
 
 import (
-	"golang/bufio"
-	"golang/crypto/sha1"
-	"golang/encoding/base64"
-	"golang/encoding/binary"
-	"golang/io" as goio
-	"golang/net" as gonet
-	"golang/net/http" as gohttp
-	"golang/sync" as gosync
+	"io"
+	"net"
 	"random"
+	"sync"
 	"text" as txt
+	"url"
 )
 
 // A WebSocket message.
@@ -58,12 +54,10 @@ pub struct Socket {
 	// close closes the connection.
 	pub fn close() {
 		_ = self.writeFrame(8, []u8([0x03, 0xe8]))
-		_ = self.st.conn.close()
+		self.st.conn.close()
 	}
 
 	fn writeFrame(op u8, payload []u8) Result<void, Error> {
-		self.st.wmu.lock()
-		defer self.st.wmu.unlock()
 		var head = []u8([0x80 | op])
 		val maskBit = switch { case self.st.client: u8(0x80); default: u8(0) }
 		val n = len(payload)
@@ -74,67 +68,60 @@ pub struct Socket {
 			head = append(head, maskBit | 126, u8(n >> 8), u8(n))
 		default:
 			head = append(head, maskBit | 127)
-			head = binary.BigEndian.appendUint64(head, u64(n))
+			for i in 8 {
+				head = append(head, u8(u64(n) >> (56 - 8 * i)))
+			}
 		}
 		var body = payload
 		if self.st.client {
-			val key = random.bytesOf(4)
+			val key = []u8(random.bytesOf(4))
 			head = append(head, key...)
 			body = make([]u8, n)
 			for i, c in payload {
 				body[i] = c ^ key[i % 4]
 			}
 		}
-		if val _, err = self.st.w.write(append(head, body...)); err != nil {
-			return Err(Io(err))
-		}
-		if val err = self.st.w.flush(); err != nil {
-			return Err(Io(err))
-		}
-		return Ok()
+		val frame = append(head, body...)
+		return self.st.writing.with(_ => {
+			return self.st.conn.write(frame).map(_ => void()).mapErr(e => Error.Io(e))
+		})
 	}
 
 	fn readMessage() Result<Option<Message>, Error> {
+		val br = self.st.br
 		var data []u8
 		var kind u8 = 0
 		for {
-			val hdr = make([]u8, 2)
-			if val _, err = goio.readFull(self.st.r, hdr); err != nil {
-				if err == goio.EOF {
+			val got = br.readExactly(2)
+			if val Err(e) = got {
+				if e == io.Error.UnexpectedEnd {
 					return Ok(None)
 				}
-				return Err(Io(err))
+				return Err(Io(e))
 			}
+			val hdr = got.expect("header")
 			val fin = hdr[0] & 0x80 != 0
 			val op = hdr[0] & 0x0f
 			val masked = hdr[1] & 0x80 != 0
 			var n = u64(hdr[1] & 0x7f)
 			if n == 126 {
-				val b = make([]u8, 2)
-				if val _, err = goio.readFull(self.st.r, b); err != nil {
-					return Err(Io(err))
-				}
-				n = u64(binary.BigEndian.uint16(b))
+				val b = br.readExactly(2).mapErr(e => Error.Io(e))?
+				n = u64(b[0]) << 8 | u64(b[1])
 			} else if n == 127 {
-				val b = make([]u8, 8)
-				if val _, err = goio.readFull(self.st.r, b); err != nil {
-					return Err(Io(err))
+				val b = br.readExactly(8).mapErr(e => Error.Io(e))?
+				n = 0
+				for i in 8 {
+					n = n << 8 | u64(b[i])
 				}
-				n = binary.BigEndian.uint64(b)
 			}
 			if n > 64 << 20 {
 				return Err(Status(1009, "message too big"))
 			}
-			var key = make([]u8, 4)
+			var key = Bytes("\x00\x00\x00\x00")
 			if masked {
-				if val _, err = goio.readFull(self.st.r, key); err != nil {
-					return Err(Io(err))
-				}
+				key = br.readExactly(4).mapErr(e => Error.Io(e))?
 			}
-			val payload = make([]u8, n)
-			if val _, err = goio.readFull(self.st.r, payload); err != nil {
-				return Err(Io(err))
-			}
+			val payload = []u8(br.readExactly(int(n)).mapErr(e => Error.Io(e))?)
 			if masked {
 				for i in len(payload) {
 					payload[i] ^= key[i % 4]
@@ -168,19 +155,15 @@ pub struct Socket {
 }
 
 struct SocketState {
-	conn gonet.Conn
-	r *bufio.Reader
-	w *bufio.Writer
-	wmu gosync.Mutex
+	conn Transport
+	br *io.BufferedReader
+	writing sync.Guarded<int>
 	client bool
 }
 
 const wsGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
-fn acceptKey(key string) string {
-	val h = sha1.sum([]u8(key + wsGuid))
-	return base64.StdEncoding.encodeToString(h[:])
-}
+fn acceptKey(key string) string { return Bytes(sha1([]u8(key + wsGuid))).toBase64() }
 
 // upgrade answers a WebSocket handshake and runs f with the connection,
 // in the request's task; the connection closes when f returns.
@@ -193,51 +176,122 @@ pub fn upgrade(req Request, f fn(s Socket)) Response {
 	if key == "" || !txt.contains(txt.toLower(req.header("Upgrade").unwrap("")), "websocket") {
 		return text("expected a WebSocket handshake").withStatus(400)
 	}
-	return raw((w gohttp.ResponseWriter, r *gohttp.Request) => {
-		val conn, rw, err = gohttp.newResponseController(w).hijack()
-		if err != nil {
-			gohttp.error(w, "can't take over the connection", 500)
-			return
-		}
-		_, _ = rw.writeString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + acceptKey(key) + "\r\n\r\n")
-		_ = rw.flush()
-		val s = Socket(&SocketState(conn: conn, r: rw.Reader, w: rw.Writer, client: false))
-		defer s.close()
+	val run = (conn net.Conn, br *io.BufferedReader) => {
+		val s = Socket(&SocketState(conn: conn, br: br, writing: sync.guard(0), client: false))
+		defer { s.close() }
 		f(s)
-	})
+	}
+	return Response(status: 101, headers: headers("Upgrade", "websocket", "Connection", "Upgrade", "Sec-WebSocket-Accept", acceptKey(key)), body: Body.Upgrade(run))
 }
 
-// connectWebSocket opens a WebSocket connection to url ("ws://..." or
-// "http://...").
-pub fn connectWebSocket(url string) Result<Socket, Error> {
-	val u = txt.replaceFirst(txt.replaceFirst(url, "ws://", "http://"), "wss://", "https://")
+// connectWebSocket opens a WebSocket connection to url ("ws://...",
+// "wss://...", or "http(s)://...").
+pub fn connectWebSocket(address string) Result<Socket, Error> {
+	var u = url.parse(address).mapErr(e => Error.Status(400, e.error()))?
+	u.scheme = switch u.scheme {
+	case "ws", "http": "http"
+	case "wss", "https": "https"
+	default: u.scheme
+	}
+	if u.scheme != "http" && u.scheme != "https" {
+		return Err(Status(400, "unsupported WebSocket scheme " + txt.quote(u.scheme)))
+	}
+	val c = dial(u)?
 	val key = random.bytesOf(16).toBase64()
-	val req, err = gohttp.newRequest("GET", u, nil)
-	if err != nil {
-		return Err(Status(400, err.error()))
+	val hs = "GET " + u.requestTarget() + " HTTP/1.1\r\nHost: " + u.hostPort() + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	if val Err(e) = c.t.write([]u8(hs)) {
+		c.t.close()
+		return Err(Io(e))
 	}
-	val host = req.URL.Host
-	var addr = host
-	if !txt.contains(host, ":") {
-		addr = host + ":80"
+	var head = Head("", Headers([]))
+	match readHead(c.br) {
+		Ok(Some(h)) => {
+			head = h
+		},
+		Ok(None) => {
+			c.t.close()
+			return Err(Io(io.Error.UnexpectedEnd))
+		},
+		Err(e) => {
+			c.t.close()
+			return Err(Status(e.status, e.message))
+		},
 	}
-	val conn, err2 = gonet.dial("tcp", addr)
-	if err2 != nil {
-		return Err(Io(err2))
+	val parts = txt.split(head.line, " ").collect()
+	val status = switch { case len(parts) >= 2: txt.toInt(parts[1]).unwrap(0); default: 0 }
+	if status != 101 || head.headers.get("Sec-WebSocket-Accept").unwrap("") != acceptKey(key) {
+		c.t.close()
+		return Err(Status(status, "WebSocket handshake refused"))
 	}
-	val path = switch { case req.URL.RequestURI() == "": "/"; default: req.URL.RequestURI() }
-	val hs = "GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n\r\n"
-	if val _, err3 = conn.write([]u8(hs)); err3 != nil {
-		return Err(Io(err3))
+	return Ok(Socket(&SocketState(conn: c.t, br: c.br, writing: sync.guard(0), client: true)))
+}
+
+// sha1 returns the SHA-1 digest of data (RFC 3174), which the WebSocket
+// handshake uses.
+fn sha1(data []u8) []u8 {
+	var h0 u32 = 0x67452301
+	var h1 u32 = 0xEFCDAB89
+	var h2 u32 = 0x98BADCFE
+	var h3 u32 = 0x10325476
+	var h4 u32 = 0xC3D2E1F0
+	var msg = append([]u8(nil), data...)
+	val bitLen = u64(len(data)) * 8
+	msg = append(msg, 0x80)
+	for len(msg) % 64 != 56 {
+		msg = append(msg, 0)
 	}
-	val br = bufio.newReader(conn)
-	val resp, err4 = gohttp.readResponse(br, req)
-	if err4 != nil {
-		return Err(Io(err4))
+	for i in 8 {
+		msg = append(msg, u8(bitLen >> (56 - 8 * i)))
 	}
-	if resp.StatusCode != 101 || resp.Header.get("Sec-WebSocket-Accept") != acceptKey(key) {
-		_ = conn.close()
-		return Err(Status(resp.StatusCode, "WebSocket handshake refused"))
+	var w [80]u32
+	var off = 0
+	for off < len(msg) {
+		for i in 16 {
+			val j = off + 4 * i
+			w[i] = u32(msg[j]) << 24 | u32(msg[j + 1]) << 16 | u32(msg[j + 2]) << 8 | u32(msg[j + 3])
+		}
+		for i in 64 {
+			val x = w[i + 13] ^ w[i + 8] ^ w[i + 2] ^ w[i]
+			w[i + 16] = x << 1 | x >> 31
+		}
+		var a = h0
+		var b = h1
+		var c = h2
+		var d = h3
+		var e = h4
+		for i in 80 {
+			var f u32 = 0
+			var k u32 = 0
+			if i < 20 {
+				f = b & c | ^b & d
+				k = 0x5A827999
+			} else if i < 40 {
+				f = b ^ c ^ d
+				k = 0x6ED9EBA1
+			} else if i < 60 {
+				f = b & c | b & d | c & d
+				k = 0x8F1BBCDC
+			} else {
+				f = b ^ c ^ d
+				k = 0xCA62C1D6
+			}
+			val t = (a << 5 | a >> 27) + f + e + k + w[i]
+			e = d
+			d = c
+			c = b << 30 | b >> 2
+			b = a
+			a = t
+		}
+		h0 += a
+		h1 += b
+		h2 += c
+		h3 += d
+		h4 += e
+		off += 64
 	}
-	return Ok(Socket(&SocketState(conn: conn, r: br, w: bufio.newWriter(conn), client: true)))
+	var out []u8
+	for v in [h0, h1, h2, h3, h4] {
+		out = append(out, u8(v >> 24), u8(v >> 16), u8(v >> 8), u8(v))
+	}
+	return out
 }
