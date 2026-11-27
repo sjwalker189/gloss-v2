@@ -201,6 +201,44 @@ Renderers use keys to offer services, such as `html.location` and
   `misc/gloss/ui/todo-gui` is a stress test of all of it. `-demo` plays a
   scripted session.
 
+## Styling the GUI, as CSS does
+
+gloss/ui/gui's elements take properties that match CSS's. They are
+plain properties and values, not selectors and cascades: a `Sheet` is a
+reusable set of them.
+
+| CSS | gloss/ui/gui |
+|---|---|
+| `background` | `bg`, `fill`: colors, `linear`, `radial`, `conic` (8 stops; `repeating()`, `oklab()`), animated `effect`s |
+| `border`, per side | `border`, `borderColor`, `borderFill`, `borderStyle` (solid, dashed, dotted, double); `borders`, `borderColors` |
+| `border-radius`, `corner-shape` | `radius`, `corners`; `cornerShape` (round, cut, squircle) |
+| `outline` | `outline` (width, color, offset, style) |
+| `box-shadow` | `shadow`, `shadows` (inset or not) |
+| `opacity`, `isolation` | `opacity` (a group's: children don't show through each other), `isolate` |
+| `mix-blend-mode` | `blend` (multiply, screen, overlay, darken, lighten, dodge, burn, hard and soft light, difference, exclusion, plus) |
+| `filter` | `filter`: `Blur`, `Brightness`, `Contrast`, `Saturate`, `Grayscale`, `Sepia`, `Invert`, `HueRotate`, `DropShadow` |
+| `backdrop-filter` | `backdrop`: the same filters on what is behind (frosted glass) |
+| `mask` | `mask`: a fill whose alpha masks the element |
+| `transform`, `transform-origin` | `dx`, `dy`, `scale`, `rotate`, `skewX`, `skewY` (children inherit them); `origin` |
+| `transition` | `transition`; `transitions` per channel (`on(Channel.Opacity, …)`); easings `Bezier` (cubic-bezier), `SpringOf` (physical, keeping velocity) |
+| `@keyframes`, `animation` | `animation`: keyframes of transform and opacity, iterations or forever, alternating (`spin`, `pulse`); played on the render thread |
+| `@starting-style`, exits | `enter`, `exit` (`rise`, `pop`, `fade`, `collapse`) |
+| `:hover`, `:focus`, `:active` | `hover`, `focusStyle`, `pressed`: Sheets applied in the state, animated |
+| classes | `sheet`: a Sheet applied before the element's own properties |
+| `display: flex` | Box: `direction`, `wrap`, `justify` (start, center, end, between, around, evenly), `align`, `gap`; items: `grow`, `shrink`, `basis`, `alignSelf`, `order` |
+| `display: grid` | Box `columns` (`Px`, `Fr`, `Auto`); items `span` |
+| sizes | `width`, `height`, `widthPct`, `heightPct`, `minWidth`, `maxWidth`, `minHeight`, `maxHeight`, `aspectRatio`; `margin`, `margins`; `padding`, `padX`, `padY`, `pad` |
+| `position` | `position` (relative, absolute, fixed, sticky) with `top`, `right`, `bottom`, `left`; `z` |
+| `overflow` | `clip`; Scroll (`horizontal`, `both`, `snap`, `bounce`) |
+| fonts and text | `size`, `weight`, `bold`, `italic`, `family`, `font` (by name), `tracking`, `color`; Text `wrap`, `align` (start, center, end, justify), `lineHeight`, `maxLines` (ellipsis), `underline`, `strike`, `textShadow`, `selectable`; `Span`s within a Text (styled runs; with `onPress`, links) |
+| `cursor`, `pointer-events` | `cursor`, `pointerEvents` |
+| `prefers-color-scheme` | windows follow the system's appearance (`useSystemDark()`); `useTheme()` sets the theme |
+| `<img>` | `Image` (`src`, `fit`: cover, contain, stretch) |
+
+The `gpu_darwin_test.gl` tests draw scenes of all of these with Metal
+offscreen and with the software renderer, and compare them pixel by
+pixel. The todo app's `-render file.png` draws it without a window.
+
 ## Element syntax
 
 Elements are part of the language (GLOSS.md, "Elements"). The compiler
@@ -232,9 +270,11 @@ Tags resolve by scope like any other name.
   - Windows are macOS's only, on arm64. Other platforms compile the core,
     with plain fonts, and `run` returns an error.
   - A TextArea scrolls to follow the caret, not with the wheel.
-  - A rotation applies to an element's own drawing, not its children.
-  - Group opacity is per primitive, so overlapping children show
-    through.
+  - A clip inside a turned (rotated or skewed) element is its own box
+    only, not intersected with its ancestors' clips.
+  - Keyframes animate transform and opacity only. There is no `:hover`
+    on selectors (no selectors): state sheets are per element.
+  - Text is laid out left to right: no bidirectional wrapping or carets.
   - Calls from C into Gloss must come from a thread inside a call into C,
     as AppKit's do.
 - **Hydration.** The HTML parser must build the tree the server has:
