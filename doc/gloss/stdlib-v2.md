@@ -96,29 +96,36 @@ across packages (below).
   base layer has, rather than argon2id and XChaCha20-Poly1305.
 - `sql` has no drivers: the tree has neither cgo nor a pure driver.
 
-## Compiler issues found (not fixed: library-only scope)
+## Compiler issues found, and fixed (2026-11-27)
 
-1. `val _ = f()` doesn't call `f` (`_ = f()` does).
-2. glossc's front end (M2 unit path) doesn't take default arguments of
-   functions from other packages: `text.toInt(s)` from another package is
-   "not enough arguments". This is what keeps most of std off the M2 gate.
-3. Default arguments are ignored (the call needs every argument) on a
-   pub function whose name equals a type's but for case (`client` beside
-   `Client`, `request` beside `Request`, `event` beside `Event`).
-4. A call of a qualified enum variant whose argument is a method call
-   named `map`, such as `codec.Value.Array(vs.map(...))`, fails to parse
-   ("unexpected keyword map"); a local variable avoids it.
-5. A method of a generic struct with a parameter of type `fn(T) Seq<U>`
-   (`Stream.flatMap`) crashes the compiler (writer.assignStmt, index out of
-   range) when the prelude is built.
-6. glossc's checker: `None` in a `case Ok(None):` pattern is read as a
-   name, so `return None` in that case has the wrong type; a type switch
-   `case error:` before a case listing several types doesn't narrow; and a
-   `(v, err)` call from the base layer used as a Result in a `match` isn't
-   converted.
-7. A named map type's zero value is nil: `Map<K, V>()` and
-   `gourl.Values()` are nil maps that panic on assignment (use `make`).
-   Not a bug, but an easy trap.
+1. `val _ = f()` didn't call `f`: the noder took a val of only blanks for a
+   constant declaration (noder/writer.gl declaresConsts).
+2. glossc's front end didn't declare the `GlossDefault_` constants of the
+   packages it compiled, so their default arguments were lost to other
+   packages (unified/unit.gl declareDefaults; check records each default's
+   value).
+3. Default arguments were ignored on a pub function named like a type
+   (`client` beside `Client`, Go's `Client_`): types2's lookup now also
+   tries the name without the `_`, as the parser named the constants.
+4. `(k, vs.map(f))` failed to parse: peek scanned tokens after the first
+   with the current token as the previous one, so `map` after `.` stayed a
+   keyword (syntax/parser.gl peek).
+5. A `return` in a range-over-func loop in an arrow function with an
+   inferred result type crashed the compiler: the rewrite assigned to
+   result fields the arrow's syntax doesn't have (rangefunc/rewrite.gl
+   gives them fields from its signature).
+6. glossc: `None` in `case Ok(None):` is the variant, not a name; a type
+   switch's `case error:` in a package with `pub fn error` is the type
+   (as in v1); a `(v, err)` call switched or matched on is a Result
+   (check, unified/pattern.gl).
+7. glossc wrote an imported Go method or function by a name rebuilt from
+   its Gloss name (`utc` as `Utc`, not `UTC`); imported functions keep
+   their Go names now.
+
+test/gloss/frontfixes.gl and arrowrangefunc.gl cover them, under v1 and
+glossc's unit path. M2's std gate (misc/gloss/frontend-test.sh) builds 19
+of the packages; the rest need glossc features not written yet (an
+explicitly instantiated generic method, v.captures<Version>(s), first).
 
 ## Not done
 
