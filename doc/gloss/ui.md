@@ -351,8 +351,27 @@ Renderers use keys to offer services, such as `html.location` and
 
     `ax_darwin.gl` shows it to VoiceOver through `GlossAXElement`, an
     `NSAccessibilityElement` subclass, and posts focus, value and layout
-    changes. `GLOSS_GUI_AXDUMP=1` prints the tree as NSAccessibility
-    shows it (`=act` also presses, increments and sets through it).
+    changes. Each window has its own bridge.
+
+    Three Box props reach deeper into screen readers:
+    - `accessibleActions={[action("Delete", f)]}` adds custom actions
+      (VoiceOver's Actions menu, VO-Cmd-Space), besides pressing;
+    - `rotor="Unread"` lists the element in a rotor of that name. The
+      view's rotors (NSAccessibilityCustomRotor) are Headings and Links,
+      when there are some, and the named ones. VoiceOver moves through
+      them in reading order, with its filter;
+    - `live={Live.Polite}` (or `Assertive`) makes a live region: when
+      what screen readers read of it changes, it's announced, politely
+      after what is being said, or at once.
+
+    `App.rotors`, `rotorItems`, `AXNode.actions` and `perform`, and
+    `takeAnnouncements` and `takePoliteAnnouncements` let tests check
+    all of it. `GLOSS_GUI_AXDUMP=1` prints the tree as NSAccessibility
+    shows it, with custom actions, and walks each rotor as VoiceOver
+    does. With `=act` it also presses, increments and sets values, and
+    performs a custom action. Announcements are printed as they're
+    posted. These were checked through NSAccessibility's own calls, not
+    by listening to VoiceOver.
   - **The menu bar.** On macOS the window has the standard menus:
     - the app menu (About, Hide, Hide Others, Show All, Quit);
     - Edit (Undo, Redo, Cut, Copy, Paste, Select All), whose commands

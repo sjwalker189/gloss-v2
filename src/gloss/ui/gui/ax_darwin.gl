@@ -7,8 +7,11 @@
 package gui
 
 import (
+	"fmt"
 	"gloss/sys/objc"
+	"os"
 	"gloss/ui"
+	"strings"
 )
 
 // The bridge from the accessibility tree (access.gl) to macOS's screen
@@ -21,8 +24,15 @@ import (
 
 var axClass = objc.Nil
 
-// The bridge of the running window, for the class's methods.
-var bridge = Option<*AXBridge>.None
+// bridgeOf returns the bridge (and window) whose element o is.
+fn bridgeOf(o objc.Id) ?(*AXBridge, *Window) {
+	for w in windows {
+		if w.ax.nodes.get(o).isSome() {
+			return Some((w.ax, w))
+		}
+	}
+	return None
+}
 
 // An AXBridge holds a window's accessibility elements.
 struct AXBridge {
@@ -30,6 +40,7 @@ struct AXBridge {
 	window  ?*Window
 	objects Map<int, objc.Id> // by node id
 	nodes   Map<objc.Id, AXNode>
+	rotors  Map<objc.Id, string> // the rotors' search delegates, and their rotors' names
 
 	// object returns the node's element, making it if need be.
 	mut fn object(n AXNode) objc.Id {
@@ -92,8 +103,18 @@ struct AXBridge {
 	}
 
 	mut fn post(w *Window) {
+		val trace = os.env("GLOSS_GUI_AXDUMP").isSome()
 		for m in w.app.takeAnnouncements() {
 			objc.axAnnounce(w.win, m)
+			if trace {
+				fmt.eprintln("announce (assertive): " + m)
+			}
+		}
+		for m in w.app.takePoliteAnnouncements() {
+			objc.axAnnounceWith(w.win, m, 50) // medium: after what is being said
+			if trace {
+				fmt.eprintln("announce (polite): " + m)
+			}
 		}
 		var layout = false
 		for ev in w.app.takeEvents() {
@@ -139,15 +160,16 @@ struct AXBridge {
 		}
 		self.nodes = {}
 		self.objects = {}
-		bridge = None
+		for d, _ in self.rotors {
+			objc.release(d)
+		}
+		self.rotors = {}
 	}
 }
 
 fn newAXBridge(view objc.Id) *AXBridge {
 	defineAXClass()
-	val b = &AXBridge(view: view, window: None, objects: {}, nodes: {})
-	bridge = Some(b)
-	return b
+	return &AXBridge(view: view, window: None, objects: {}, nodes: {}, rotors: {})
 }
 
 // axRole returns NSAccessibility's role (and subrole) of a node.
@@ -185,10 +207,13 @@ fn axRole(r AXRole) (string, string) {
 
 // withNode runs f with the node of a callback's receiver.
 fn withNode(f *objc.Frame, g fn(b *AXBridge, n AXNode)) {
-	if val Some(b) = bridge {
+	if val Some((b, w)) = bridgeOf(f.receiver()) {
 		if val Some(n) = b.node(f.receiver()) {
 			if n.elem.screen.attached(n.elem) {
+				val saved = window
+				window = Some(w)
 				ui.current().batch(() => g(b, n))
+				window = saved
 			}
 		}
 	}
@@ -339,6 +364,28 @@ fn defineAXClass() {
 			})
 		}),
 		objc.Method(sel: "accessibilityPerformPress", types: "B@:", imp: f => action(f, n => n.press())),
+		// Custom actions (VoiceOver's Actions menu), each sent back here.
+		objc.Method(sel: "accessibilityCustomActions", types: "@@:", imp: f => {
+			f.retId(objc.Nil)
+			val me = f.receiver()
+			withNode(f, (_, n) => {
+				val names = n.actions()
+				if len(names) == 0 {
+					return
+				}
+				val arr = objc.sendClass("NSMutableArray", "array").id()
+				for name in names {
+					val ca = objc.send(objc.send(objc.sendClass("NSAccessibilityCustomAction", "alloc").id(), "initWithName:target:selector:", objc.obj(objc.str(name)), objc.obj(me), objc.selArg("glossCustomAction:")).id(), "autorelease").id()
+					objc.send(arr, "addObject:", objc.obj(ca))
+				}
+				f.retId(arr)
+			})
+		}),
+		objc.Method(sel: "glossCustomAction:", types: "B@:@", imp: f => {
+			f.retBool(false)
+			val name = objc.goString(objc.send(f.id(2), "name").id())
+			withNode(f, (_, n) => f.retBool(n.perform(name)))
+		}),
 		objc.Method(sel: "accessibilityPerformShowMenu", types: "B@:", imp: f => action(f, n => n.press())),
 		objc.Method(sel: "accessibilityPerformCancel", types: "B@:", imp: f => action(f, n => n.cancel())),
 		objc.Method(sel: "accessibilityPerformIncrement", types: "B@:", imp: f => action(f, n => n.increment())),
@@ -354,4 +401,98 @@ fn defineAXClass() {
 			})
 		}),
 	])
+}
+
+// Rotors: the view lists the tree's (App.rotors), each searched by a
+// delegate that walks its nodes from VoiceOver's current item.
+
+var rotorDelegateClass = objc.Nil
+
+// NSAccessibilityCustomRotorSearchDirection's Next.
+const rotorNext = 1
+
+fn defineRotorDelegate() {
+	if rotorDelegateClass != objc.Nil {
+		return
+	}
+	rotorDelegateClass = objc.defineClass("GlossRotorDelegate", "NSObject", [], [
+		objc.Method(sel: "rotor:resultForSearchParameters:", types: "@@:@@", imp: f => {
+			f.retId(objc.Nil)
+			val me = f.receiver()
+			val params = f.id(3)
+			for w in windows {
+				if val Some(name) = w.ax.rotors.get(me) {
+					val saved = window
+					window = Some(w)
+					f.retId(w.ax.rotorResult(name, params))
+					window = saved
+					return
+				}
+			}
+		}),
+	])
+}
+
+extend AXBridge {
+	// customRotors returns the view's rotors, an NSArray.
+	mut fn customRotors(a *App) objc.Id {
+		defineRotorDelegate()
+		val arr = objc.sendClass("NSMutableArray", "array").id()
+		for name in a.rotors() {
+			var del = objc.Nil
+			for d, n in self.rotors {
+				if n == name {
+					del = d
+				}
+			}
+			if del == objc.Nil {
+				// Rotors hold their delegates weakly: the bridge keeps them.
+				del = objc.send(objc.send(rotorDelegateClass, "alloc").id(), "init").id()
+				self.rotors[del] = name
+			}
+			val r = objc.send(objc.send(objc.sendClass("NSAccessibilityCustomRotor", "alloc").id(), "initWithLabel:itemSearchDelegate:", objc.obj(objc.str(name)), objc.obj(del)).id(), "autorelease").id()
+			objc.send(arr, "addObject:", objc.obj(r))
+		}
+		return arr
+	}
+
+	// rotorResult finds the rotor's item after (or before) VoiceOver's
+	// current one, matching its filter: an item result, or nil.
+	mut fn rotorResult(name string, params objc.Id) objc.Id {
+		var items List<AXNode> = []
+		if val Some(w) = self.window {
+			items = w.app.rotorItems(name)
+		}
+		val cur = objc.send(params, "currentItem").id()
+		var at = -1
+		if cur != objc.Nil {
+			val target = objc.send(cur, "targetElement").id()
+			if val Some(n) = self.node(target) {
+				at = items.findIndex(x => x.id() == n.id())
+			}
+		}
+		val next = objc.send(params, "searchDirection").int() == rotorNext
+		val filterId = objc.send(params, "filterString").id()
+		val filter = switch { case filterId == objc.Nil: ""; default: strings.toLower(objc.goString(filterId)) }
+		var i = switch { case at < 0 && !next: len(items); default: at }
+		for {
+			i += switch { case next: 1; default: -1 }
+			if i < 0 || i >= len(items) {
+				return objc.Nil
+			}
+			if filter == "" || strings.contains(strings.toLower(items[i].name()), filter) {
+				break
+			}
+		}
+		val o = self.object(items[i])
+		return objc.send(objc.send(objc.sendClass("NSAccessibilityCustomRotorItemResult", "alloc").id(), "initWithTargetElement:", objc.obj(o)).id(), "autorelease").id()
+	}
+}
+
+// withRotors adds the view's accessibilityCustomRotors to ms.
+fn withRotors(ms []objc.Method) []objc.Method {
+	return append(ms, objc.Method(sel: "accessibilityCustomRotors", types: "@@:", imp: f => {
+		f.retId(objc.sendClass("NSArray", "array").id())
+		withView(f.receiver(), w => f.retId(w.ax.customRotors(w.app)))
+	}))
 }
