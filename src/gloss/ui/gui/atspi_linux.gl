@@ -1,0 +1,697 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build linux && (arm64 || amd64)
+
+package gui
+
+import (
+	"fmt"
+	"gloss/sys/dbus"
+	"os"
+)
+
+// The bridge from the accessibility tree (access.gl) to Linux's screen
+// readers (Orca), through AT-SPI2 on the accessibility bus (D-Bus, in
+// Gloss: gloss/sys/dbus). The application is the object at
+// /org/a11y/atspi/accessible/root, embedded in the registry's desktop;
+// its children are the windows (frames), theirs the tree's nodes, each
+// an object whose path is its id. A node answers Accessible, Component,
+// Action (press, and its custom actions), Value (sliders, progress) and
+// Text (fields, texts). Focus changes and announcements go out as
+// events.
+
+const atspiRoot = "/org/a11y/atspi/accessible/root"
+const atspiPrefix = "/org/a11y/atspi/accessible/"
+
+// Atspi is the bridge: its connection to the accessibility bus, the
+// registry's desktop (the application's parent), and the nodes it has
+// shown, by path.
+struct Atspi {
+	conn     *dbus.Conn
+	p        *WaylandPlatform
+	desktop  (string, string)
+	nodes    Map<string, (*WlWindow, AXNode)>
+	focused  Map<int, int> // each window's focused node's id, as last told
+	debug    bool
+}
+
+// newAtspi connects to the accessibility bus and embeds the application
+// in the desktop: None without a session bus or the accessibility bus.
+fn newAtspi(p *WaylandPlatform) ?*Atspi {
+	if os.env("GLOSS_GUI_NO_ATSPI").isSome() {
+		return None
+	}
+	val session = os.env("DBUS_SESSION_BUS_ADDRESS").unwrap("")
+	if session == "" {
+		return None
+	}
+	val sc, err = dbus.connect(session)
+	if err != "" {
+		return None
+	}
+	val reply, ok = sc.call("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", "", dbus.writer())
+	sc.close()
+	if !ok {
+		return None
+	}
+	val conn, err2 = dbus.connect(reply.reader().str())
+	if err2 != "" {
+		return None
+	}
+	val a = &Atspi(conn: conn, p: p, desktop: ("", "/org/a11y/atspi/null"), nodes: {}, focused: {}, debug: p.debug)
+	conn.calls = m => a.handle(m)
+	// Embed: the registry answers with its desktop, our parent.
+	val w = dbus.writer()
+	w.beginStruct()
+	w.str(conn.name)
+	w.obj(atspiRoot)
+	val r, ok2 = conn.call("org.a11y.atspi.Registry", atspiRoot, "org.a11y.atspi.Socket", "Embed", "(so)", w)
+	if ok2 {
+		val rr = r.reader()
+		rr.align(8)
+		val name = rr.str()
+		val path = rr.str()
+		a.desktop = (name, path)
+	}
+	if a.debug {
+		fmt.eprintf("gui: AT-SPI as %s, embedded: %v\n", conn.name, ok2)
+	}
+	return Some(a)
+}
+
+// The AT-SPI roles of the tree's.
+fn atspiRole(r AXRole) int {
+	return match r {
+		Group => 39, // panel
+		Button => 43, // push button
+		CheckBox => 7,
+		Switch => 62, // toggle button
+		RadioGroup => 39,
+		RadioButton => 44,
+		TextField => 79, // entry
+		TextArea => 61, // text
+		Link => 88,
+		StaticText => 29, // label
+		Heading => 83,
+		Slider => 51,
+		PopUpButton => 11, // combo box
+		Menu => 33,
+		MenuItem => 35,
+		ScrollArea => 49, // scroll pane
+		ProgressIndicator => 42,
+		SegmentedControl => 39,
+		Segment => 44,
+		Dialog => 16,
+		TabGroup => 38, // page tab list
+		Tab => 37, // page tab
+		Table => 55,
+		Row => 90, // table row
+		Cell => 56, // table cell
+		Outline => 65, // tree
+		Splitter => 50, // separator
+	}
+}
+
+extend Atspi {
+	fn pathOf(n AXNode) string {
+		return atspiPrefix + `${n.id()}`
+	}
+
+	fn windowPath(w *WlWindow) string {
+		return atspiPrefix + "w" + `${w.surface}`
+	}
+
+	// ref writes an object reference (so).
+	fn ref(w *dbus.Writer, path string) {
+		w.beginStruct()
+		w.str(switch { case path == "/org/a11y/atspi/null": ""; default: self.conn.name })
+		w.obj(path)
+	}
+
+	// show remembers a node (by its path), for calls on it.
+	mut fn show(win *WlWindow, n AXNode) string {
+		val path = self.pathOf(n)
+		self.nodes[path] = (win, n)
+		return path
+	}
+
+	// An object: the application, a window, or a node.
+	fn windowOf(path string) ?*WlWindow {
+		return self.p.windows.find(w => self.windowPath(w) == path)
+	}
+
+	// children returns an object's children's paths.
+	mut fn children(path string) List<string> {
+		var out List<string> = []
+		if path == atspiRoot {
+			for w in self.p.windows {
+				out.push(self.windowPath(w))
+			}
+			return out
+		}
+		if val Some(w) = self.windowOf(path) {
+			for n in w.app.axRoots() {
+				out.push(self.show(w, n))
+			}
+			return out
+		}
+		if val Some(entry) = self.nodes.get(path) {
+			for n in entry.1.children() {
+				out.push(self.show(entry.0, n))
+			}
+		}
+		return out
+	}
+
+	// parentOf returns an object's parent's path.
+	mut fn parentOf(path string) string {
+		if path == atspiRoot {
+			return self.desktop.1
+		}
+		if self.windowOf(path).isSome() {
+			return atspiRoot
+		}
+		if val Some(entry) = self.nodes.get(path) {
+			if val Some(p) = entry.1.parent() {
+				return self.show(entry.0, p)
+			}
+			return self.windowPath(entry.0)
+		}
+		return "/org/a11y/atspi/null"
+	}
+
+	// handle answers a call on one of the objects.
+	mut fn handle(m *dbus.Message) (string, *dbus.Writer, string) {
+		val path = m.path
+		val r = m.reader()
+		val w = dbus.writer()
+		if path == "/org/a11y/atspi/cache" && m.member == "GetItems" {
+			// No cache: clients ask the objects.
+			w.endArray(w.beginArray(8))
+			return "a((so)(so)(so)iiassusau)", w, ""
+		}
+		val node = self.nodes.get(path)
+		val isApp = path == atspiRoot
+		val win = self.windowOf(path)
+		if !isApp && win.isNone() && node.isNone() {
+			// A node we haven't shown yet: none of its window's.
+			return "", w, "org.freedesktop.DBus.Error.UnknownObject"
+		}
+		val name = switch {
+			case isApp: "gloss"
+			case win.isSome(): win.map(x => x.title) ?? ""
+			default: node.map(e => e.1.name()) ?? ""
+		}
+		val role = switch {
+			case isApp: 75 // application
+			case win.isSome(): 23 // frame
+			default: node.map(e => atspiRole(e.1.role())) ?? 39
+		}
+		if m.iface == "org.freedesktop.DBus.Properties" {
+			val iface = r.str()
+			val prop = switch { case m.member == "GetAll": ""; default: r.str() }
+			if m.member == "Set" {
+				if prop == "CurrentValue" {
+					r.sig()
+					val v = r.f64()
+					if val Some(e) = node {
+						e.1.setValue(trimNumber(v))
+					}
+				}
+				return "", w, ""
+			}
+			if m.member == "Get" {
+				if !self.property(w, path, iface, prop, name, node, true) {
+					return "", w, "org.freedesktop.DBus.Error.UnknownProperty"
+				}
+				return "v", w, ""
+			}
+			// GetAll: a{sv}.
+			val arr = w.beginArray(8)
+			for p in self.properties(iface) {
+				w.beginStruct()
+				w.str(p)
+				self.property(w, path, iface, p, name, node, true)
+			}
+			w.endArray(arr)
+			return "a{sv}", w, ""
+		}
+		match m.iface + "." + m.member {
+			"org.a11y.atspi.Accessible.GetChildAtIndex" => {
+				val i = r.i32()
+				val kids = self.children(path)
+				self.ref(w, switch { case i >= 0 && i < len(kids): kids[i]; default: "/org/a11y/atspi/null" })
+				return "(so)", w, ""
+			},
+			"org.a11y.atspi.Accessible.GetChildren" => {
+				val arr = w.beginArray(8)
+				for k in self.children(path) {
+					self.ref(w, k)
+				}
+				w.endArray(arr)
+				return "a(so)", w, ""
+			},
+			"org.a11y.atspi.Accessible.GetIndexInParent" => {
+				val parent = self.parentOf(path)
+				w.i32(self.children(parent).findIndex(k => k == path))
+				return "i", w, ""
+			},
+			"org.a11y.atspi.Accessible.GetRelationSet" => {
+				w.endArray(w.beginArray(8))
+				return "a(ua(so))", w, ""
+			},
+			"org.a11y.atspi.Accessible.GetRole" => {
+				w.u32(u32(role))
+				return "u", w, ""
+			},
+			"org.a11y.atspi.Accessible.GetRoleName" | "org.a11y.atspi.Accessible.GetLocalizedRoleName" => {
+				w.str(atspiRoleName(role))
+				return "s", w, ""
+			},
+			"org.a11y.atspi.Accessible.GetState" => {
+				val s = self.states(path, node, win)
+				val arr = w.beginArray(4)
+				w.u32(u32(s & 0xffffffff))
+				w.u32(u32(s >> 32))
+				w.endArray(arr)
+				return "au", w, ""
+			},
+			"org.a11y.atspi.Accessible.GetAttributes" => {
+				val arr = w.beginArray(8)
+				if val Some(e) = node {
+					if e.1.heading() > 0 {
+						w.beginStruct()
+						w.str("level")
+						w.str(`${e.1.heading()}`)
+					}
+				}
+				w.endArray(arr)
+				return "a{ss}", w, ""
+			},
+			"org.a11y.atspi.Accessible.GetApplication" => {
+				self.ref(w, atspiRoot)
+				return "(so)", w, ""
+			},
+			"org.a11y.atspi.Accessible.GetInterfaces" => {
+				val arr = w.beginArray(4)
+				for i in self.interfaces(path, node) {
+					w.str(i)
+				}
+				w.endArray(arr)
+				return "as", w, ""
+			},
+			"org.a11y.atspi.Application.GetLocale" => {
+				w.str("en_US")
+				return "s", w, ""
+			},
+			"org.a11y.atspi.Component.GetExtents" => {
+				val x, y, ww, hh = self.extents(path, node, win)
+				w.beginStruct()
+				w.i32(x)
+				w.i32(y)
+				w.i32(ww)
+				w.i32(hh)
+				return "(iiii)", w, ""
+			},
+			"org.a11y.atspi.Component.GetPosition" => {
+				val x, y, _, _ = self.extents(path, node, win)
+				w.beginStruct()
+				w.i32(x)
+				w.i32(y)
+				return "(ii)", w, ""
+			},
+			"org.a11y.atspi.Component.GetSize" => {
+				val _, _, ww, hh = self.extents(path, node, win)
+				w.beginStruct()
+				w.i32(ww)
+				w.i32(hh)
+				return "(ii)", w, ""
+			},
+			"org.a11y.atspi.Component.Contains" => {
+				val px = r.i32()
+				val py = r.i32()
+				val x, y, ww, hh = self.extents(path, node, win)
+				w.bool(px >= x && py >= y && px < x + ww && py < y + hh)
+				return "b", w, ""
+			},
+			"org.a11y.atspi.Component.GetAccessibleAtPoint" => {
+				val px = r.i32()
+				val py = r.i32()
+				self.ref(w, self.at(path, px, py))
+				return "(so)", w, ""
+			},
+			"org.a11y.atspi.Component.GetLayer" => {
+				w.u32(3) // widget
+				return "u", w, ""
+			},
+			"org.a11y.atspi.Component.GrabFocus" => {
+				if val Some(e) = node {
+					e.1.focus()
+				}
+				w.bool(node.isSome())
+				return "b", w, ""
+			},
+			"org.a11y.atspi.Action.GetActions" => {
+				val arr = w.beginArray(8)
+				for a in self.actionNames(node) {
+					w.beginStruct()
+					w.str(a)
+					w.str(a)
+					w.str("")
+				}
+				w.endArray(arr)
+				return "a(sss)", w, ""
+			},
+			"org.a11y.atspi.Action.GetName" | "org.a11y.atspi.Action.GetLocalizedName" | "org.a11y.atspi.Action.GetDescription" => {
+				val i = r.i32()
+				val names = self.actionNames(node)
+				w.str(switch { case i >= 0 && i < len(names): names[i]; default: "" })
+				return "s", w, ""
+			},
+			"org.a11y.atspi.Action.GetKeyBinding" => {
+				w.str("")
+				return "s", w, ""
+			},
+			"org.a11y.atspi.Action.DoAction" => {
+				val i = r.i32()
+				val names = self.actionNames(node)
+				var did = false
+				if val Some(e) = node {
+					if i == 0 && names.any(a => a == "click") {
+						e.1.press()
+						did = true
+					} else if i >= 0 && i < len(names) {
+						did = e.1.perform(names[i])
+					}
+					e.0.app.screen.relayout()
+				}
+				w.bool(did)
+				return "b", w, ""
+			},
+			"org.a11y.atspi.Text.GetText" => {
+				val a = r.i32()
+				val b = r.i32()
+				val text = node.map(e => e.1.value()) ?? ""
+				val rs = []rune(text)
+				val lo = max(0, min(a, len(rs)))
+				val hi = switch { case b < 0 || b > len(rs): len(rs); default: max(lo, b) }
+				w.str(string(rs[lo:hi]))
+				return "s", w, ""
+			},
+			"org.a11y.atspi.Text.GetNSelections" => {
+				val lo, hi = selOf(node)
+				w.i32(switch { case lo != hi: 1; default: 0 })
+				return "i", w, ""
+			},
+			"org.a11y.atspi.Text.GetSelection" => {
+				val lo, hi = selOf(node)
+				w.beginStruct()
+				w.i32(lo)
+				w.i32(hi)
+				return "(ii)", w, ""
+			},
+			"org.a11y.atspi.EditableText.SetTextContents" => {
+				val s = r.str()
+				if val Some(e) = node {
+					e.1.setValue(s)
+				}
+				w.bool(node.isSome())
+				return "b", w, ""
+			},
+			_ => {},
+		}
+		return "", w, "org.freedesktop.DBus.Error.UnknownMethod"
+	}
+
+	// interfaces returns what an object answers.
+	fn interfaces(path string, node ?(*WlWindow, AXNode)) List<string> {
+		var out = List<string>(["org.a11y.atspi.Accessible", "org.a11y.atspi.Component"])
+		if path == atspiRoot {
+			out.push("org.a11y.atspi.Application")
+			return out
+		}
+		if val Some(e) = node {
+			if len(self.actionNames(node)) > 0 {
+				out.push("org.a11y.atspi.Action")
+			}
+			val r = e.1.role()
+			if r == AXRole.Slider || r == AXRole.ProgressIndicator {
+				out.push("org.a11y.atspi.Value")
+			}
+			if r == AXRole.TextField || r == AXRole.TextArea || r == AXRole.StaticText || r == AXRole.Heading {
+				out.push("org.a11y.atspi.Text")
+			}
+			if r == AXRole.TextField || r == AXRole.TextArea {
+				out.push("org.a11y.atspi.EditableText")
+			}
+		}
+		return out
+	}
+
+	// actionNames: a node's actions, "click" first if it presses.
+	fn actionNames(node ?(*WlWindow, AXNode)) List<string> {
+		var out List<string> = []
+		if val Some(e) = node {
+			match e.1.role() {
+				Button | CheckBox | Switch | RadioButton | Link | PopUpButton | MenuItem | Segment | Tab => out.push("click"),
+				_ => if e.1.elem.onPress.isSome() {
+					out.push("click")
+				},
+			}
+			for a in e.1.actions() {
+				out.push(a)
+			}
+		}
+		return out
+	}
+
+	// properties lists an interface's properties (for GetAll).
+	fn properties(iface string) List<string> {
+		return match iface {
+			"org.a11y.atspi.Accessible" => ["Name", "Description", "Parent", "ChildCount", "Locale", "AccessibleId"],
+			"org.a11y.atspi.Application" => ["ToolkitName", "Version", "AtspiVersion", "Id"],
+			"org.a11y.atspi.Action" => ["NActions"],
+			"org.a11y.atspi.Value" => ["MinimumValue", "MaximumValue", "MinimumIncrement", "CurrentValue"],
+			"org.a11y.atspi.Text" => ["CharacterCount", "CaretOffset"],
+			_ => [],
+		}
+	}
+
+	// property writes a property as a variant: false if there's none.
+	mut fn property(w *dbus.Writer, path, iface, prop, name string, node ?(*WlWindow, AXNode), variant bool) bool {
+		match prop {
+			"Name" => w.variant("s", x => { x.str(name) }),
+			"Description" | "Locale" | "AccessibleId" | "Version" => w.variant("s", x => { x.str(switch { case prop == "Locale": "en_US"; case prop == "Version": "1.0"; default: "" }) }),
+			"ToolkitName" => w.variant("s", x => { x.str("Gloss") }),
+			"AtspiVersion" => w.variant("s", x => { x.str("2.1") }),
+			"Id" => w.variant("i", x => { x.i32(0) }),
+			"Parent" => {
+				val parent = self.parentOf(path)
+				w.sig("(so)")
+				self.ref(w, parent)
+			},
+			"ChildCount" => {
+				val n = len(self.children(path))
+				w.variant("i", x => { x.i32(n) })
+			},
+			"NActions" => w.variant("i", x => { x.i32(len(self.actionNames(node))) }),
+			"MinimumValue" | "MaximumValue" | "CurrentValue" | "MinimumIncrement" => {
+				val v, lo, hi = numOf(node)
+				val out = match prop {
+					"MinimumValue" => lo,
+					"MaximumValue" => hi,
+					"MinimumIncrement" => (hi - lo) / 100,
+					_ => v,
+				}
+				w.variant("d", x => { x.f64(out) })
+			},
+			"CharacterCount" => w.variant("i", x => { x.i32(len([]rune(node.map(e => e.1.value()) ?? ""))) }),
+			"CaretOffset" => {
+				val _, hi = selOf(node)
+				w.variant("i", x => { x.i32(hi) })
+			},
+			_ => return false,
+		}
+		return true
+	}
+
+	// states returns an object's state bits (AtspiStateType).
+	fn states(path string, node ?(*WlWindow, AXNode), win ?*WlWindow) u64 {
+		val bit = (n int) => u64(1) << u64(n)
+		var s = bit(8) | bit(24) | bit(25) | bit(30) // enabled, sensitive, showing, visible
+		if path == atspiRoot {
+			return s
+		}
+		if val Some(w) = win {
+			s |= bit(21) // resizable
+			if self.p.focus.map(f => f == w) ?? false {
+				s |= bit(1) // active
+			}
+			return s
+		}
+		if val Some(e) = node {
+			val n = e.1
+			if !n.enabled() {
+				s &= ^(bit(8) | bit(24))
+			}
+			if n.elem.focusable() {
+				s |= bit(11)
+			}
+			if n.focused() {
+				s |= bit(12)
+			}
+			if val Some(c) = n.checked() {
+				s |= bit(41) // checkable
+				if c {
+					s |= bit(4) | bit(23) // checked, selected
+				}
+			}
+			match n.role() {
+				TextField => { s |= bit(7) | bit(26) }, // editable, single line
+				TextArea => { s |= bit(7) | bit(17) }, // editable, multi line
+				PopUpButton => {
+					s |= bit(42) | bit(9) // has popup, expandable
+					if n.expanded() {
+						s |= bit(10)
+					}
+				},
+				_ => {},
+			}
+		}
+		return s
+	}
+
+	// extents: where an object is, in the window's points.
+	fn extents(path string, node ?(*WlWindow, AXNode), win ?*WlWindow) (int, int, int, int) {
+		if val Some(w) = win {
+			return 0, 0, w.width, w.height
+		}
+		if val Some(e) = node {
+			val x, y, ww, hh = e.1.frame()
+			return int(x), int(y), int(ww), int(hh)
+		}
+		return 0, 0, 0, 0
+	}
+
+	// at returns the deepest object under (x, y) within an object.
+	mut fn at(path string, x, y int) string {
+		var best = "/org/a11y/atspi/null"
+		var level = self.children(path)
+		for {
+			var next = ""
+			for k in level {
+				val node = self.nodes.get(k)
+				val win = self.windowOf(k)
+				val ex, ey, ew, eh = self.extents(k, node, win)
+				if x >= ex && y >= ey && x < ex + ew && y < ey + eh {
+					next = k
+				}
+			}
+			if next == "" {
+				return best
+			}
+			best = next
+			level = self.children(next)
+		}
+	}
+
+	// update emits the events of what changed in a window: its focus, and
+	// what it announces.
+	mut fn update(win *WlWindow) {
+		val a = win.app
+		var fid = -1
+		if val Some(f) = a.screen.focus {
+			fid = AXNode(elem: f, part: -1).id()
+		}
+		val old = self.focused.get(int(win.surface)) ?? -1
+		if fid != old {
+			self.focused[int(win.surface)] = fid
+			if fid >= 0 {
+				val path = self.show(win, AXNode(elem: a.screen.focus.unwrap(a.root), part: -1))
+				self.event(path, "StateChanged", "focused", 1)
+			}
+		}
+		for m in a.takeAnnouncements() {
+			self.announce(self.windowPath(win), m, 2)
+		}
+		for m in a.takePoliteAnnouncements() {
+			self.announce(self.windowPath(win), m, 1)
+		}
+	}
+
+	// event emits an Object event (siiva{sv}).
+	mut fn event(path, member, detail string, d1 int) {
+		val w = dbus.writer()
+		w.str(detail)
+		w.i32(d1)
+		w.i32(0)
+		w.variant("i", x => { x.i32(0) })
+		w.endArray(w.beginArray(8))
+		self.conn.signal(path, "org.a11y.atspi.Event.Object", member, "siiva{sv}", w)
+	}
+
+	// announce emits an announcement: politeness 1 polite, 2 assertive.
+	mut fn announce(path, text string, politeness int) {
+		val w = dbus.writer()
+		w.str("")
+		w.i32(politeness)
+		w.i32(0)
+		w.variant("s", x => { x.str(text) })
+		w.endArray(w.beginArray(8))
+		self.conn.signal(path, "org.a11y.atspi.Event.Object", "Announcement", "siiva{sv}", w)
+		if self.debug {
+			fmt.eprintf("gui: AT-SPI announcement %q\n", text)
+		}
+	}
+}
+
+// selOf returns a node's selection (none: 0, 0).
+fn selOf(node ?(*WlWindow, AXNode)) (int, int) {
+	if val Some(e) = node {
+		return e.1.selection()
+	}
+	return 0, 0
+}
+
+// numOf returns a node's value and range (none: zeros).
+fn numOf(node ?(*WlWindow, AXNode)) (f64, f64, f64) {
+	if val Some(e) = node {
+		return e.1.number()
+	}
+	return 0, 0, 0
+}
+
+// atspiRoleName returns AT-SPI's name of a role.
+fn atspiRoleName(role int) string {
+	return match role {
+		7 => "check box",
+		11 => "combo box",
+		16 => "dialog",
+		23 => "frame",
+		29 => "label",
+		33 => "menu",
+		35 => "menu item",
+		37 => "page tab",
+		38 => "page tab list",
+		39 => "panel",
+		42 => "progress bar",
+		43 => "push button",
+		44 => "radio button",
+		49 => "scroll pane",
+		50 => "separator",
+		51 => "slider",
+		55 => "table",
+		56 => "table cell",
+		61 => "text",
+		62 => "toggle button",
+		65 => "tree",
+		75 => "application",
+		79 => "entry",
+		83 => "heading",
+		88 => "link",
+		90 => "table row",
+		_ => "unknown",
+	}
+}

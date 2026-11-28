@@ -184,6 +184,27 @@ Renderers use keys to offer services, such as `html.location` and
     Not yet: fractional scaling, cursor themes for compositors without
     cursor-shape-v1, client-side decorations (GNOME draws none for
     clients), and the dialogs (they need the desktop portal).
+  - **AT-SPI2.** `atspi_linux.gl` shows the accessibility tree to Linux's
+    screen readers (Orca) on the accessibility bus. It speaks D-Bus
+    through `gloss/sys/dbus`, a client in Gloss: EXTERNAL authentication,
+    marshalling by signature, calls, replies, signals, and answering
+    calls to exported objects.
+    - The application embeds itself in the registry's desktop at
+      `/org/a11y/atspi/accessible/root`. Its children are the windows
+      (frames), and theirs the tree's nodes, one object each.
+    - A node answers Accessible (name, role, states, parent, children,
+      index), Component (extents in the window's points, hit testing,
+      focus), Action (click, and its accessible actions), Value
+      (sliders, progress), Text and EditableText (fields), and
+      Properties.
+    - Focus changes are sent as `state-changed:focused` events, and the
+      live regions' and toasts' announcements as `Announcement` events.
+      The loop polls the bus beside the compositor.
+
+    `misc/gloss/ui/linux/atspi.sh [arm64|amd64]` reads the test app
+    with pyatspi in a D-Bus session, as Orca would. It walks the tree,
+    presses the button by its action, moves the focus and hears the
+    event. `GLOSS_GUI_NO_ATSPI` turns the bridge off.
   - **Vulkan.** `vulkan_linux.gl` draws scenes as Metal's renderer does,
     sharing `gpu.gl` (the instance encoding and the glyph atlases).
     `gloss/sys/vulkan` dlopens the loader and lays Vulkan's structs out

@@ -1,0 +1,710 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build linux
+
+// Package dbus is a D-Bus client in Gloss: a connection to a bus (by its
+// address: unix:path= or unix:abstract=), authenticated as the user
+// (EXTERNAL), messages marshalled by Writers and read by Readers as
+// their signatures say, method calls and their replies, signals, and the
+// calls others make to objects this program exports. gloss/ui/gui's
+// AT-SPI bridge (atspi_linux.gl) is its user.
+package dbus
+
+import (
+	"math"
+	"syscall"
+	"unsafe"
+)
+
+// Message types.
+pub const (
+	MethodCall   = 1
+	MethodReturn = 2
+	Error        = 3
+	Signal       = 4
+)
+
+// A Message is a message received: its header's fields and its body.
+pub struct Message {
+	pub kind        int
+	pub serial      u32
+	pub replySerial u32
+	pub path        string
+	pub iface       string
+	pub member      string
+	pub errorName   string
+	pub sender      string
+	pub dest        string
+	pub signature   string
+	pub body        []byte
+	noReply         bool
+}
+
+extend Message {
+	// reader returns a Reader of the body.
+	pub fn reader() *Reader {
+		return &Reader(b: self.body, pos: 0)
+	}
+}
+
+// A Handler handles a method call to an exported path: it returns the
+// reply's signature and body, or an error name ("" for none).
+pub type Handler = fn(m *Message) (string, *Writer, string)
+
+// A Conn is a connection to a bus.
+pub struct Conn {
+	fd        int
+	serial    u32
+	in        []byte
+	pub name  string // the unique name the bus gave
+	replies   Map<u32, *Message>
+	pub calls Handler // method calls to this program (nil: none)
+	pub err   string
+}
+
+// connect connects to a bus by its address, authenticates and says
+// Hello: err is why it can't.
+pub fn connect(address string) (*Conn, string) {
+	// The first unix: address of the list.
+	var path = ""
+	var abstract = false
+	for part in split(address, ';') {
+		if hasPrefix(part, "unix:") {
+			for kv in split(part[5:], ',') {
+				if hasPrefix(kv, "path=") {
+					path = unescape(kv[5:])
+				} else if hasPrefix(kv, "abstract=") {
+					path = unescape(kv[9:])
+					abstract = true
+				}
+			}
+			if path != "" {
+				break
+			}
+		}
+	}
+	if path == "" {
+		return nil, "dbus: no unix address in " + address
+	}
+	val fd, err = syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM | syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return nil, "dbus: " + err.Error()
+	}
+	val name = switch { case abstract: "@" + path; default: path }
+	if val e = syscall.Connect(fd, &syscall.SockaddrUnix(Name: name)); e != nil {
+		syscall.Close(fd)
+		return nil, "dbus: " + path + ": " + e.Error()
+	}
+	val c = &Conn(fd: fd, serial: 0, in: nil, name: "", replies: {}, calls: nil, err: "")
+	// SASL: a NUL byte, then EXTERNAL as our uid (hex of its digits).
+	val uid = itoa(syscall.Getuid())
+	var hex = ""
+	for i in len(uid) {
+		hex += "3" + string(uid[i])
+	}
+	if !c.writeAll([]byte("\x00AUTH EXTERNAL " + hex + "\r\n")) {
+		return nil, c.err
+	}
+	val line = c.readLine()
+	if !hasPrefix(line, "OK") {
+		syscall.Close(fd)
+		return nil, "dbus: authentication refused: " + line
+	}
+	if !c.writeAll([]byte("BEGIN\r\n")) {
+		return nil, c.err
+	}
+	val reply, ok = c.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", writer())
+	if !ok {
+		return nil, "dbus: Hello failed"
+	}
+	c.name = reply.reader().str()
+	return c, ""
+}
+
+extend Conn {
+	mut fn writeAll(b []byte) bool {
+		var rest = b
+		for len(rest) > 0 {
+			val n, err = syscall.Write(self.fd, rest)
+			if err == syscall.EINTR || err == syscall.EAGAIN {
+				continue
+			}
+			if err != nil || n <= 0 {
+				self.err = "dbus: write failed"
+				return false
+			}
+			rest = rest[n:]
+		}
+		return true
+	}
+
+	// readLine reads an authentication line.
+	mut fn readLine() string {
+		var line []byte
+		var b [1]byte
+		for {
+			val n, err = syscall.Read(self.fd, b[:])
+			if err == syscall.EINTR {
+				continue
+			}
+			if err != nil || n <= 0 {
+				return string(line)
+			}
+			if b[0] == '\n' {
+				return trimCR(string(line))
+			}
+			line = append(line, b[0])
+		}
+	}
+
+	// fd returns the connection's file descriptor, to poll.
+	pub fn fd() int {
+		return self.fd
+	}
+
+	// send sends a message: its serial.
+	pub mut fn send(kind int, dest, path, iface, member string, replySerial u32, errorName string, sig string, body *Writer) u32 {
+		self.serial++
+		var b []byte = nil
+		if body != nil {
+			b = body.b
+		}
+		var h = &Writer(b: nil)
+		h.byte('l')
+		h.byte(byte(kind))
+		h.byte(byte(switch { case kind == MethodCall: 0; default: 1 })) // NO_REPLY_EXPECTED for all but calls
+		h.byte(1)
+		h.u32(u32(len(b)))
+		h.u32(self.serial)
+		// The header's fields: a(yv).
+		val fields = h.beginArray(8)
+		val field = (code byte, sig string, put fn(w *Writer)) => {
+			h.align(8)
+			h.byte(code)
+			h.sig(sig)
+			put(h)
+		}
+		if path != "" {
+			field(1, "o", w => w.str(path))
+		}
+		if iface != "" {
+			field(2, "s", w => w.str(iface))
+		}
+		if member != "" {
+			field(3, "s", w => w.str(member))
+		}
+		if errorName != "" {
+			field(4, "s", w => w.str(errorName))
+		}
+		if replySerial != 0 {
+			field(5, "u", w => w.u32(replySerial))
+		}
+		if dest != "" {
+			field(6, "s", w => w.str(dest))
+		}
+		if sig != "" {
+			field(8, "g", w => w.sig(sig))
+		}
+		h.endArray(fields)
+		h.align(8)
+		if !self.writeAll(append(h.b, b...)) {
+			return 0
+		}
+		return self.serial
+	}
+
+	// call calls a method and waits for its reply (ok false if the
+	// connection broke or the reply is an error), dispatching what else
+	// comes meanwhile.
+	pub mut fn call(dest, path, iface, member, sig string, body *Writer) (*Message, bool) {
+		val serial = self.send(MethodCall, dest, path, iface, member, 0, "", sig, body)
+		if serial == 0 {
+			return &Message(), false
+		}
+		for self.err == "" {
+			if val m, ok = self.replies[serial]; ok {
+				delete(self.replies, serial)
+				return m, m.kind == MethodReturn
+			}
+			self.dispatch(5000)
+		}
+		return &Message(), false
+	}
+
+	// signal emits a signal.
+	pub mut fn signal(path, iface, member, sig string, body *Writer) {
+		self.send(Signal, "", path, iface, member, 0, "", sig, body)
+	}
+
+	// dispatch waits up to timeout milliseconds for messages, reads them,
+	// keeps replies for call, and answers calls with the handler. It
+	// reports whether any came.
+	pub mut fn dispatch(timeout int) bool {
+		if !pollIn(self.fd, timeout) {
+			return false
+		}
+		val buf = make([]byte, 65536)
+		val n, err = syscall.Read(self.fd, buf)
+		if err == syscall.EINTR || err == syscall.EAGAIN {
+			return false
+		}
+		if err != nil || n <= 0 {
+			self.err = "dbus: the bus closed the connection"
+			return false
+		}
+		self.in = append(self.in, buf[:n]...)
+		for {
+			val m, size = parse(self.in)
+			if size == 0 {
+				break
+			}
+			self.in = self.in[size:]
+			if m == nil {
+				continue
+			}
+			match m.kind {
+				MethodReturn | Error => { self.replies[m.replySerial] = m },
+				MethodCall => self.answer(m),
+				_ => {},
+			}
+		}
+		return true
+	}
+
+	// answer answers a method call with the handler (or an error).
+	mut fn answer(m *Message) {
+		var sig = ""
+		var body *Writer = nil
+		var errName = "org.freedesktop.DBus.Error.UnknownMethod"
+		if self.calls != nil {
+			sig, body, errName = self.calls(m)
+		}
+		if m.noReply {
+			return
+		}
+		if errName != "" {
+			self.send(Error, m.sender, "", "", "", m.serial, errName, "s", (&Writer(b: nil)).str(m.iface + "." + m.member))
+			return
+		}
+		self.send(MethodReturn, m.sender, "", "", "", m.serial, "", sig, body)
+	}
+
+	pub mut fn close() {
+		syscall.Close(self.fd)
+	}
+}
+
+// parse reads a message from the front of b: the message (nil if it's
+// one to skip) and its size, or size 0 if b holds less than one.
+fn parse(b []byte) (*Message, int) {
+	if len(b) < 16 {
+		return nil, 0
+	}
+	if b[0] != 'l' {
+		return nil, len(b) // big-endian: not spoken
+	}
+	val bodyLen = int(getU32(b[4:8]))
+	val fieldsLen = int(getU32(b[12:16]))
+	val headerEnd = (16 + fieldsLen + 7) & ^7
+	val total = headerEnd + bodyLen
+	if len(b) < total {
+		return nil, 0
+	}
+	val m = &Message(kind: int(b[1]), serial: getU32(b[8:12]), noReply: b[2] & 1 != 0)
+	val r = &Reader(b: b[:16 + fieldsLen], pos: 16)
+	for r.pos < 16 + fieldsLen {
+		r.align(8)
+		if r.pos >= 16 + fieldsLen {
+			break
+		}
+		val code = r.byte()
+		val sig = r.sig()
+		match code {
+			1 => { m.path = r.str() },
+			2 => { m.iface = r.str() },
+			3 => { m.member = r.str() },
+			4 => { m.errorName = r.str() },
+			5 => { m.replySerial = r.u32() },
+			6 => { m.dest = r.str() },
+			7 => { m.sender = r.str() },
+			8 => { m.signature = r.sig() },
+			_ => r.skip(sig),
+		}
+	}
+	m.body = append([]byte(nil), b[headerEnd:total]...)
+	return m, total
+}
+
+// A Writer marshals values, aligned from the start of its buffer (a
+// body, or a header: both start 8-aligned).
+pub struct Writer {
+	b []byte
+}
+
+// writer returns a new Writer.
+pub fn writer() *Writer {
+	return &Writer(b: nil)
+}
+
+extend Writer {
+	pub mut fn align(n int) {
+		for len(self.b) % n != 0 {
+			self.b = append(self.b, 0)
+		}
+	}
+
+	pub mut fn byte(v byte) *Writer {
+		self.b = append(self.b, v)
+		return self
+	}
+
+	pub mut fn bool(v bool) *Writer {
+		return self.u32(u32(switch { case v: 1; default: 0 }))
+	}
+
+	pub mut fn i32(v int) *Writer {
+		return self.u32(u32(i32(v)))
+	}
+
+	pub mut fn u32(v u32) *Writer {
+		self.align(4)
+		var b [4]byte
+		putU32(b[:], v)
+		self.b = append(self.b, b[:]...)
+		return self
+	}
+
+	pub mut fn i64(v i64) *Writer {
+		self.align(8)
+		val u = u64(v)
+		var b [8]byte
+		putU32(b[0:4], u32(u))
+		putU32(b[4:8], u32(u >> 32))
+		self.b = append(self.b, b[:]...)
+		return self
+	}
+
+	pub mut fn f64(v f64) *Writer {
+		return self.i64(i64(math.Float64bits(v)))
+	}
+
+	pub mut fn str(s string) *Writer {
+		self.u32(u32(len(s)))
+		self.b = append(self.b, s...)
+		self.b = append(self.b, 0)
+		return self
+	}
+
+	// obj writes an object path.
+	pub mut fn obj(s string) *Writer {
+		return self.str(s)
+	}
+
+	pub mut fn sig(s string) *Writer {
+		self.b = append(self.b, byte(len(s)))
+		self.b = append(self.b, s...)
+		self.b = append(self.b, 0)
+		return self
+	}
+
+	// beginArray starts an array of elements aligned to elemAlign: what
+	// endArray takes.
+	pub mut fn beginArray(elemAlign int) Mark {
+		self.u32(0)
+		val lenAt = len(self.b) - 4
+		self.align(elemAlign)
+		return Mark(lenAt: lenAt, first: len(self.b))
+	}
+
+	// endArray ends an array: its length counts its elements' bytes, from
+	// the first (after the padding to their alignment).
+	pub mut fn endArray(m Mark) {
+		putU32(self.b[m.lenAt:m.lenAt + 4], u32(len(self.b) - m.first))
+	}
+
+	// beginStruct starts a struct (or dict entry): 8-aligned.
+	pub mut fn beginStruct() *Writer {
+		self.align(8)
+		return self
+	}
+
+	// variant writes a variant of the signature, its value by put.
+	pub mut fn variant(sig string, put fn(w *Writer)) *Writer {
+		self.sig(sig)
+		put(self)
+		return self
+	}
+}
+
+// A Mark is an array being written: where its length is, and where its
+// elements start.
+pub struct Mark {
+	lenAt int
+	first int
+}
+
+// A Reader reads marshalled values.
+pub struct Reader {
+	b   []byte
+	pos int
+}
+
+extend Reader {
+	pub mut fn align(n int) {
+		for self.pos % n != 0 {
+			self.pos++
+		}
+	}
+
+	pub mut fn byte() byte {
+		if self.pos >= len(self.b) {
+			return 0
+		}
+		val v = self.b[self.pos]
+		self.pos++
+		return v
+	}
+
+	pub mut fn u32() u32 {
+		self.align(4)
+		if self.pos + 4 > len(self.b) {
+			self.pos = len(self.b)
+			return 0
+		}
+		val v = getU32(self.b[self.pos:self.pos + 4])
+		self.pos += 4
+		return v
+	}
+
+	pub mut fn i32() int {
+		return int(i32(self.u32()))
+	}
+
+	pub mut fn bool() bool {
+		return self.u32() != 0
+	}
+
+	pub mut fn i64() i64 {
+		self.align(8)
+		if self.pos + 8 > len(self.b) {
+			self.pos = len(self.b)
+			return 0
+		}
+		val lo = getU32(self.b[self.pos:self.pos + 4])
+		val hi = getU32(self.b[self.pos + 4:self.pos + 8])
+		self.pos += 8
+		return i64(u64(lo) | u64(hi) << 32)
+	}
+
+	pub mut fn f64() f64 {
+		return math.Float64frombits(u64(self.i64()))
+	}
+
+	pub mut fn str() string {
+		val n = int(self.u32())
+		if self.pos + n + 1 > len(self.b) {
+			self.pos = len(self.b)
+			return ""
+		}
+		val s = string(self.b[self.pos:self.pos + n])
+		self.pos += n + 1
+		return s
+	}
+
+	pub mut fn sig() string {
+		val n = int(self.byte())
+		if self.pos + n + 1 > len(self.b) {
+			self.pos = len(self.b)
+			return ""
+		}
+		val s = string(self.b[self.pos:self.pos + n])
+		self.pos += n + 1
+		return s
+	}
+
+	// arrayEnd reads an array's length, aligns to its elements, and
+	// returns where it ends.
+	pub mut fn arrayEnd(elemAlign int) int {
+		val n = int(self.u32())
+		self.align(elemAlign)
+		return self.pos + n
+	}
+
+	pub fn more(end int) bool {
+		return self.pos < end && self.pos < len(self.b)
+	}
+
+	// skip skips a value of the (single complete type's) signature.
+	pub mut fn skip(sig string) {
+		var i = 0
+		self.skipAt(sig, &i)
+	}
+
+	mut fn skipAt(sig string, i *int) {
+		if *i >= len(sig) {
+			return
+		}
+		val c = sig[*i]
+		*i = *i + 1
+		match c {
+			'y' => { self.byte() },
+			'b' | 'i' | 'u' | 'h' => { self.u32() },
+			'n' | 'q' => {
+				self.align(2)
+				self.pos += 2
+			},
+			'x' | 't' | 'd' => { self.i64() },
+			's' | 'o' => { self.str() },
+			'g' => { self.sig() },
+			'v' => {
+				val s = self.sig()
+				self.skip(s)
+			},
+			'a' => {
+				val elem = completeType(sig, *i)
+				val end = self.arrayEnd(alignOf(sig[*i]))
+				self.pos = end
+				*i = *i + len(elem)
+			},
+			'(' | '{' => {
+				self.align(8)
+				for *i < len(sig) && sig[*i] != ')' && sig[*i] != '}' {
+					self.skipAt(sig, i)
+				}
+				*i = *i + 1
+			},
+			_ => {},
+		}
+	}
+}
+
+// completeType returns the single complete type at sig[i:].
+fn completeType(sig string, i int) string {
+	if i >= len(sig) {
+		return ""
+	}
+	val c = sig[i]
+	if c == 'a' {
+		return "a" + completeType(sig, i + 1)
+	}
+	if c == '(' || c == '{' {
+		var depth = 0
+		for j in len(sig) - i {
+			val k = sig[i + j]
+			if k == '(' || k == '{' {
+				depth++
+			} else if k == ')' || k == '}' {
+				depth--
+				if depth == 0 {
+					return sig[i:i + j + 1]
+				}
+			}
+		}
+	}
+	return sig[i:i + 1]
+}
+
+// alignOf returns the alignment of the type starting with c.
+pub fn alignOf(c byte) int {
+	return match c {
+		'y' | 'g' | 'v' => 1,
+		'n' | 'q' => 2,
+		'x' | 't' | 'd' | '(' | '{' => 8,
+		_ => 4,
+	}
+}
+
+// pollIn waits up to timeout milliseconds for fd to be readable.
+fn pollIn(fd int, timeout int) bool {
+	var pfd [8]byte
+	putU32(pfd[0:4], u32(fd))
+	pfd[4] = 1
+	var ts [2]i64
+	var tsp uintptr = 0
+	if timeout >= 0 {
+		ts[0] = i64(timeout / 1000)
+		ts[1] = i64(timeout % 1000) * 1000000
+		tsp = uintptr(unsafe.Pointer(&ts))
+	}
+	for {
+		val n, _, e = syscall.Syscall6(syscall.SYS_PPOLL, uintptr(unsafe.Pointer(&pfd)), 1, tsp, 0, 0, 0)
+		if e == syscall.EINTR {
+			continue
+		}
+		return e == 0 && n > 0
+	}
+}
+
+fn putU32(b []byte, v u32) {
+	b[0] = byte(v)
+	b[1] = byte(v >> 8)
+	b[2] = byte(v >> 16)
+	b[3] = byte(v >> 24)
+}
+
+fn getU32(b []byte) u32 {
+	return u32(b[0]) | u32(b[1]) << 8 | u32(b[2]) << 16 | u32(b[3]) << 24
+}
+
+fn itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var v = n
+	var b []byte
+	for v > 0 {
+		b = append([]byte([byte('0' + v % 10)]), b...)
+		v /= 10
+	}
+	return string(b)
+}
+
+fn split(s string, sep byte) []string {
+	var out []string
+	var start = 0
+	for i in len(s) {
+		if s[i] == sep {
+			out = append(out, s[start:i])
+			start = i + 1
+		}
+	}
+	return append(out, s[start:])
+}
+
+fn hasPrefix(s, p string) bool {
+	return len(s) >= len(p) && s[:len(p)] == p
+}
+
+fn trimCR(s string) string {
+	if len(s) > 0 && s[len(s) - 1] == '\r' {
+		return s[:len(s) - 1]
+	}
+	return s
+}
+
+// unescape undoes an address value's %xx escapes.
+fn unescape(s string) string {
+	var b []byte
+	var i = 0
+	for i < len(s) {
+		if s[i] == '%' && i + 2 < len(s) {
+			b = append(b, hexByte(s[i + 1]) << 4 | hexByte(s[i + 2]))
+			i += 3
+		} else {
+			b = append(b, s[i])
+			i++
+		}
+	}
+	return string(b)
+}
+
+fn hexByte(c byte) byte {
+	return switch {
+		case c >= '0' && c <= '9': c - '0'
+		case c >= 'a' && c <= 'f': c - 'a' + 10
+		case c >= 'A' && c <= 'F': c - 'A' + 10
+		default: 0
+	}
+}
