@@ -147,6 +147,33 @@ Renderers use keys to offer services, such as `html.location` and
     GOARCH=arm64 gloss test -c ./gloss/sys/ffi`, then run the binary
     under `docker run --platform linux/arm64 debian:stable-slim` (and
     the same for amd64).
+  - **Wayland.** `gloss/sys/wayland` speaks the Wayland wire protocol
+    in Gloss, with no libwayland. It has the socket, fd passing,
+    messages, per-object handlers, and memfd-backed shared memory.
+    `wayland_linux.gl` is the Linux platform on top of it:
+    - each window is an `xdg_toplevel` (title, app id, minimum size,
+      full screen) with the compositor's decorations (xdg-decoration)
+      where it offers them;
+    - frames come from the software renderer, converted to ARGB8888 in
+      `wl_shm` buffers, one frame per frame callback;
+    - the scale is the surface's `preferred_buffer_scale`, or the
+      largest scale of its outputs;
+    - the seat's pointer and keyboard go to the window they're over or
+      focused on. Wheels and touchpads send wheel phases (finger
+      scrolling begins, and lifts at `axis_stop`). Keys go through the
+      compositor's keymap (`gloss/sys/xkb`, dlopened libxkbcommon), with
+      repeat done in the loop. Ctrl is the shortcut modifier, as Cmd is
+      on macOS;
+    - cursors are named (cursor-shape-v1).
+
+    Not yet: fractional scaling, cursor themes for compositors without
+    cursor-shape-v1, client-side decorations (GNOME draws none for
+    clients), the dialogs (they need the desktop portal), clipboard,
+    input methods, and a GPU renderer.
+    `misc/gloss/ui/linux/wayland.sh [arm64|amd64]` runs a test app on a
+    headless sway in a container. It types into the app by a virtual
+    keyboard (wtype), clicks by a virtual pointer (`linux/vptr`), and
+    checks both arrived.
   - **Fonts on Linux.** `text_linux.gl` is the desktop's fonts, through
     `gloss/sys/fontlib`. That package dlopens FreeType, HarfBuzz and
     fontconfig when text is first measured; without them, the fonts are
@@ -459,8 +486,8 @@ Renderers use keys to offer services, such as `html.location` and
       cursor (`cursor()`), the menus (`menuBar`), and the window's state
       (`setWindowState`).
 
-    `newPlatform` picks the platform: AppKit's on macOS, none elsewhere
-    yet. A fake platform in `driver_test.gl` runs the loop headlessly.
+    `newPlatform` picks the platform: AppKit's on macOS, Wayland's on
+    Linux (when `WAYLAND_DISPLAY` is set), none elsewhere yet. A fake platform in `driver_test.gl` runs the loop headlessly.
   - **Window looks.** `runWith(app, WindowOptions(...))` and
     `openWindowWith` take a window's title, size, minimum size and
     looks:

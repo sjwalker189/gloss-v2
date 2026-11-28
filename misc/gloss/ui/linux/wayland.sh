@@ -1,0 +1,20 @@
+#!/bin/sh
+# Runs a Gloss interface on a headless Wayland compositor (sway, in a
+# container) and checks typing and clicking reach it; the screenshot is
+# left in $HOME/.cache/gloss-wayland/wayland-input.png.
+# Usage: misc/gloss/ui/linux/wayland.sh [arm64|amd64]
+set -e
+arch=${1:-arm64}
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../../../.." && pwd)
+out="$HOME/.cache/gloss-wayland"
+mkdir -p "$out"
+docker build -q --platform "linux/$arch" -t "gloss-fonts:$arch" "$here" >/dev/null
+docker build -q --platform "linux/$arch" --build-arg ARCH="$arch" -t "gloss-wayland:$arch" "$here/wayland" >/dev/null
+(cd "$here/wlinput" && GOOS=linux GOARCH="$arch" gloss build -o "$out/wlinput" .)
+(cd "$here/vptr" && GOOS=linux GOARCH="$arch" gloss build -o "$out/vptr" .)
+cp "$here/wayland/sway.sh" "$here/wayland/input.sh" "$out/"
+got=$(docker run --rm --platform "linux/$arch" -v "$out":/t "gloss-wayland:$arch" /t/sway.sh /t/input.sh | tail -1)
+echo "$got"
+[ "$got" = "name: Gloss! clicks: 2" ] || { echo "FAIL"; exit 1; }
+echo PASS

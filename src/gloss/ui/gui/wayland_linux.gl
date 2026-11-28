@@ -1,0 +1,790 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build linux && (arm64 || amd64)
+
+package gui
+
+import (
+	"fmt"
+	"gloss/sys/wayland"
+	"gloss/sys/xkb"
+	"gloss/ui"
+	"os"
+	"time"
+)
+
+// Wayland's windows, spoken to the compositor in Gloss (gloss/sys/wayland
+// is the wire protocol). A window is an xdg_toplevel whose frames the
+// software renderer draws into wl_shm buffers, one frame per frame
+// callback. The seat's pointer and keyboard (its keymap through
+// libxkbcommon, keys repeated here) go to the window they're over or
+// focused on. Cursors are named (cursor-shape-v1); decorations are the
+// compositor's (xdg-decoration), where it draws them. Scale is the
+// surface's preferred buffer scale, or its outputs' largest.
+
+// WaylandPlatform is a connection to a compositor and its globals.
+struct WaylandPlatform {
+	conn        *wayland.Conn
+	compositor  u32
+	compVersion int
+	shm         u32
+	wmBase      u32
+	seat        u32
+	cursorShape u32
+	decorations u32
+	outputs     Map<u32, int> // wl_output objects, and their scales
+	pointer     u32
+	keyboard    u32
+	cursorDev   u32
+	xkbLibs     ?*xkb.Libs
+	keymap      ?*xkb.Keymap
+	windows     List<*WlWindow>
+	over        ?*WlWindow // the pointer's
+	focus       ?*WlWindow // the keyboard's
+	px          f64
+	py          f64
+	enterSerial u32
+	buttons     int
+	scrolling   bool // fingers on the touchpad (axis_source finger)
+	repeatRate  int  // keys a second (0: none)
+	repeatDelay int  // milliseconds
+	repeatKey   u32
+	repeatAt    f64
+	start       time.Instant
+	debug       bool
+}
+
+// A WlWindow is a window: its surface and roles, its size and scale, its
+// buffers.
+struct WlWindow {
+	p           *WaylandPlatform
+	app         *App
+	surface     u32
+	xdgSurface  u32
+	toplevel    u32
+	width       int // in points
+	height      int
+	pendingW    int
+	pendingH    int
+	scale       int
+	preferred   int // preferred_buffer_scale (0: none sent)
+	entered     List<u32>
+	configured  bool
+	closed      bool
+	fullscreen  bool
+	pendingFull bool
+	frameWait   bool // a frame callback is pending
+	buffers     List<WlBuffer>
+	cursor      Cursor
+	primary     bool
+	first       bool
+	lastW       int
+}
+
+// A WlBuffer is a wl_buffer over shared memory, and whether the
+// compositor still reads it.
+struct WlBuffer {
+	shm  wayland.Shm
+	id   u32
+	w    int
+	h    int
+	busy bool
+}
+
+// newPlatform connects to the Wayland compositor: None without one.
+fn newPlatform() ?Platform {
+	if os.env("WAYLAND_DISPLAY").isNone() && os.env("WAYLAND_SOCKET").isNone() {
+		return None
+	}
+	val conn, err = wayland.connect()
+	if err != "" {
+		fmt.eprintln("gui: " + err)
+		return None
+	}
+	val libs, ok = xkb.load()
+	val p = &WaylandPlatform(conn: conn, compositor: 0, compVersion: 0, shm: 0, wmBase: 0, seat: 0, cursorShape: 0, decorations: 0, outputs: {},
+		pointer: 0, keyboard: 0, cursorDev: 0, xkbLibs: switch { case ok: Some(libs); default: None }, keymap: None, windows: [], over: None, focus: None,
+		px: 0, py: 0, enterSerial: 0, buttons: 0, scrolling: false, repeatRate: 25, repeatDelay: 600, repeatKey: 0, repeatAt: 0, start: time.now(),
+		debug: os.env("GLOSS_GUI_DEBUG").isSome())
+	p.bindGlobals()
+	if p.compositor == 0 || p.shm == 0 || p.wmBase == 0 {
+		fmt.eprintln("gui: the Wayland compositor lacks wl_compositor, wl_shm or xdg_wm_base")
+		conn.close()
+		return None
+	}
+	return Some(Platform(p))
+}
+
+extend WaylandPlatform {
+	fn now() f64 {
+		return time.since(self.start).seconds()
+	}
+
+	// roundtrip waits until the compositor has handled what was sent.
+	mut fn roundtrip() {
+		var done = false
+		val cb = self.conn.newId((op int, r *wayland.Reader) => { done = true })
+		self.conn.send(1, 0, wayland.args().u32(cb)) // wl_display.sync
+		for !done && self.conn.err == "" {
+			self.conn.dispatch(1000)
+		}
+		self.conn.forget(cb)
+	}
+
+	// bind binds a global: a new object of the interface at the version.
+	mut fn bind(reg, name u32, iface string, version int, h wayland.Handler) u32 {
+		val id = self.conn.newId(h)
+		self.conn.send(reg, 0, wayland.args().u32(name).str(iface).u32(u32(version)).u32(id)) // wl_registry.bind
+		return id
+	}
+
+	// bindGlobals binds the globals windows need.
+	mut fn bindGlobals() {
+		var reg u32 = 0
+		reg = self.conn.newId((op int, r *wayland.Reader) => {
+			if op != 0 {
+				return // global_remove
+			}
+			val name = r.u32()
+			val iface = r.str()
+			val v = int(r.u32())
+			match iface {
+				"wl_compositor" => {
+					self.compVersion = min(v, 6)
+					self.compositor = self.bind(reg, name, iface, self.compVersion, (_ int, _ *wayland.Reader) => {})
+				},
+				"wl_shm" => { self.shm = self.bind(reg, name, iface, 1, (_ int, _ *wayland.Reader) => {}) },
+				"xdg_wm_base" => {
+					var id u32 = 0
+					id = self.bind(reg, name, iface, 1, (op int, r *wayland.Reader) => {
+						if op == 0 { // ping
+							self.conn.send(id, 3, wayland.args().u32(r.u32())) // pong
+						}
+					})
+					self.wmBase = id
+				},
+				"wl_seat" => { self.seat = self.bind(reg, name, iface, min(v, 5), (op int, r *wayland.Reader) => self.seatEvent(op, r)) },
+				"wl_output" => {
+					var id u32 = 0
+					id = self.bind(reg, name, iface, min(v, 2), (op int, r *wayland.Reader) => {
+						if op == 3 { // scale
+							self.outputs[id] = r.i32()
+						}
+					})
+					self.outputs[id] = 1
+				},
+				"wp_cursor_shape_manager_v1" => { self.cursorShape = self.bind(reg, name, iface, 1, (_ int, _ *wayland.Reader) => {}) },
+				"zxdg_decoration_manager_v1" => { self.decorations = self.bind(reg, name, iface, 1, (_ int, _ *wayland.Reader) => {}) },
+				_ => {},
+			}
+		})
+		self.conn.send(1, 1, wayland.args().u32(reg)) // wl_display.get_registry
+		self.roundtrip()
+		self.roundtrip() // the seat's capabilities, the outputs' scales
+	}
+
+	// seatEvent: the seat's pointer and keyboard, as it has them.
+	mut fn seatEvent(op int, r *wayland.Reader) {
+		if op != 0 { // capabilities
+			return
+		}
+		val caps = r.u32()
+		if self.debug {
+			fmt.eprintf("gui: seat capabilities %d\n", caps)
+		}
+		// Devices gone: their objects released (new ones when they come
+		// back).
+		if caps & 1 == 0 && self.pointer != 0 {
+			if self.cursorDev != 0 {
+				self.conn.send(self.cursorDev, 0, wayland.args()) // destroy
+				self.conn.forget(self.cursorDev)
+				self.cursorDev = 0
+			}
+			self.conn.send(self.pointer, 1, wayland.args()) // release
+			self.conn.forget(self.pointer)
+			self.pointer = 0
+			self.over = None
+		}
+		if caps & 2 == 0 && self.keyboard != 0 {
+			self.conn.send(self.keyboard, 0, wayland.args()) // release
+			self.conn.forget(self.keyboard)
+			self.keyboard = 0
+			self.focus = None
+			self.repeatKey = 0
+		}
+		if caps & 1 != 0 && self.pointer == 0 {
+			self.pointer = self.conn.newId((op int, r *wayland.Reader) => self.pointerEvent(op, r))
+			self.conn.send(self.seat, 0, wayland.args().u32(self.pointer)) // get_pointer
+			if self.cursorShape != 0 {
+				self.cursorDev = self.conn.newId((_ int, _ *wayland.Reader) => {})
+				self.conn.send(self.cursorShape, 1, wayland.args().u32(self.cursorDev).u32(self.pointer)) // get_pointer
+			}
+		}
+		if caps & 2 != 0 && self.keyboard == 0 {
+			self.keyboard = self.conn.newId((op int, r *wayland.Reader) => self.keyboardEvent(op, r))
+			self.conn.send(self.seat, 1, wayland.args().u32(self.keyboard)) // get_keyboard
+		}
+	}
+
+	fn windowOf(surface u32) ?*WlWindow {
+		return self.windows.find(w => w.surface == surface)
+	}
+
+	// pointerEvent: wl_pointer's events, to the window under it.
+	mut fn pointerEvent(op int, r *wayland.Reader) {
+		match op {
+			0 => { // enter(serial, surface, x, y)
+				self.enterSerial = r.u32()
+				self.over = self.windowOf(r.u32())
+				self.px = r.fixed()
+				self.py = r.fixed()
+				if val Some(w) = self.over {
+					w.cursor = Cursor.Default
+					self.setCursor(w.app.cursor())
+					w.cursor = w.app.cursor()
+					w.app.pointerMove(self.px, self.py)
+				}
+			},
+			1 => { // leave
+				r.u32()
+				if val Some(w) = self.over {
+					w.app.pointerMove(-1, -1)
+				}
+				self.over = None
+			},
+			2 => { // motion(time, x, y)
+				r.u32()
+				self.px = r.fixed()
+				self.py = r.fixed()
+				if val Some(w) = self.over {
+					w.app.pointerMove(self.px, self.py)
+				}
+			},
+			3 => { // button(serial, time, button, state)
+				r.u32()
+				r.u32()
+				val button = r.u32()
+				val pressed = r.u32() == 1
+				if val Some(w) = self.over {
+					val shift = self.keymap.map(k => k.active("Shift")) ?? false
+					if button == 0x110 { // BTN_LEFT
+						if pressed {
+							w.app.pointerDown(self.px, self.py, shift)
+						} else {
+							w.app.pointerUp(self.px, self.py)
+						}
+					} else if button == 0x111 && pressed { // BTN_RIGHT
+						w.app.contextClick(self.px, self.py)
+					}
+				}
+			},
+			4 => { // axis(time, axis, value)
+				r.u32()
+				val axis = r.u32()
+				val v = r.fixed()
+				if val Some(w) = self.over {
+					if self.scrolling {
+						w.app.setWheelPhase(WheelPhase.Touching, self.px, self.py)
+					}
+					if axis == 0 {
+						w.app.wheel(self.px, self.py, 0, v)
+					} else {
+						w.app.wheel(self.px, self.py, v, 0)
+					}
+				}
+			},
+			6 => { // axis_source
+				val src = r.u32()
+				val finger = src == 1
+				if finger && !self.scrolling {
+					if val Some(w) = self.over {
+						w.app.setWheelPhase(WheelPhase.Began, self.px, self.py)
+					}
+				}
+				self.scrolling = finger
+				if !finger {
+					if val Some(w) = self.over {
+						w.app.setWheelPhase(WheelPhase.Wheel, self.px, self.py)
+					}
+				}
+			},
+			7 => { // axis_stop: the fingers lifted
+				if self.scrolling {
+					self.scrolling = false
+					if val Some(w) = self.over {
+						w.app.setWheelPhase(WheelPhase.Lifted, self.px, self.py)
+					}
+				}
+			},
+			_ => {},
+		}
+	}
+
+	// setCursor names the cursor (cursor-shape-v1's shapes).
+	mut fn setCursor(c Cursor) {
+		if self.cursorDev == 0 {
+			return
+		}
+		val shape = match c {
+			Default => 1,
+			Pointer => 4,
+			Text => 9,
+			Crosshair => 8,
+			NotAllowed => 15,
+			Grab => 16,
+			Grabbing => 17,
+			ResizeLeftRight => 26,
+			ResizeUpDown => 27,
+		}
+		self.conn.send(self.cursorDev, 1, wayland.args().u32(self.enterSerial).u32(u32(shape))) // set_shape
+	}
+
+	// keyboardEvent: wl_keyboard's events, to the focused window.
+	mut fn keyboardEvent(op int, r *wayland.Reader) {
+		match op {
+			0 => { // keymap(format, fd, size)
+				val format = r.u32()
+				val fd = r.fd()
+				val size = int(r.u32())
+				if format != 1 { // xkb_v1
+					wayland.closeFd(fd)
+					return
+				}
+				val text = wayland.readFd(fd, size)
+				if val Some(libs) = self.xkbLibs {
+					if val Some(old) = self.keymap {
+						old.free()
+					}
+					val km, ok = libs.keymap(text)
+					self.keymap = switch { case ok: Some(km); default: None }
+				}
+			},
+			1 => { // enter(serial, surface, keys)
+				r.u32()
+				self.focus = self.windowOf(r.u32())
+				if self.debug {
+					fmt.eprintf("gui: keyboard focus %v\n", self.focus.isSome())
+				}
+			},
+			2 => { // leave
+				r.u32()
+				r.u32()
+				self.focus = None
+				self.repeatKey = 0
+			},
+			3 => { // key(serial, time, key, state)
+				r.u32()
+				r.u32()
+				val code = r.u32() + 8
+				val state = r.u32()
+				if state == 1 {
+					self.keyDown(code)
+					if self.repeatRate > 0 && (self.keymap.map(k => k.repeats(code)) ?? true) {
+						self.repeatKey = code
+						self.repeatAt = self.now() + f64(self.repeatDelay) / 1000
+					}
+				} else if code == self.repeatKey {
+					self.repeatKey = 0
+				}
+			},
+			4 => { // modifiers(serial, depressed, latched, locked, group)
+				r.u32()
+				val d = r.u32()
+				val la = r.u32()
+				val lo = r.u32()
+				val g = r.u32()
+				if val Some(k) = self.keymap {
+					k.update(d, la, lo, g)
+				}
+			},
+			5 => { // repeat_info(rate, delay)
+				self.repeatRate = r.i32()
+				self.repeatDelay = r.i32()
+			},
+			_ => {},
+		}
+	}
+
+	// keyDown gives a key to the focused window: a named key, a shortcut
+	// (Ctrl is the shortcut modifier, as Cmd is on macOS), or text.
+	mut fn keyDown(code u32) {
+		if self.focus.isNone() || self.keymap.isNone() {
+			return
+		}
+		val w = self.focus.unwrap(self.windows[0])
+		val km = self.keymap.unwrap(nil)
+		val sym = km.sym(code)
+		val ctrl = km.active("Control")
+		val alt = km.active("Mod1")
+		val shift = km.active("Shift")
+		val superKey = km.active("Mod4")
+		val mods = Key(name: "", ch: 0, shift: shift, alt: alt, cmd: ctrl, ctrl: superKey)
+		val named = match sym {
+			0xff0d | 0xff8d => "enter",
+			0xff09 => "tab",
+			0xfe20 => "backtab",
+			0xff08 => "backspace",
+			0xffff => "delete",
+			0xff1b => "esc",
+			0x20 => "space",
+			0xff51 => "left",
+			0xff52 => "up",
+			0xff53 => "right",
+			0xff54 => "down",
+			0xff50 => "home",
+			0xff57 => "end",
+			0xff55 => "pageup",
+			0xff56 => "pagedown",
+			_ => "",
+		}
+		if named != "" {
+			val n = switch { case named == "tab" && shift: "backtab"; default: named }
+			w.app.key(Key(...mods, name: n, ch: switch { case n == "space": ' '; default: 0 }))
+			return
+		}
+		if ctrl || superKey {
+			// A shortcut: the key's letter, as it is unshifted.
+			if sym >= 0x20 && sym < 0x7f {
+				var ch = rune(sym)
+				if ch >= 'A' && ch <= 'Z' {
+					ch = ch - 'A' + 'a'
+				}
+				w.app.key(Key(...mods, ch: ch))
+			}
+			return
+		}
+		val text = km.text(code)
+		if text == "" {
+			return
+		}
+		if w.app.focusedInput() {
+			w.app.insertText(text)
+		} else {
+			for ch in text {
+				if ch >= 0x20 && ch != 0x7f {
+					w.app.key(Key(...mods, ch: ch))
+				}
+			}
+		}
+	}
+
+	// open makes a window: a surface, its xdg_surface and toplevel, the
+	// compositor's decorations, and waits for its first configure.
+	mut fn open(app fn() Node, o WindowOptions, primary bool) Surface {
+		val wd = switch { case o.width > 0: o.width; default: 640 }
+		val ht = switch { case o.height > 0: o.height; default: 480 }
+		val a = mountWith(app, f64(wd), f64(ht), 1, Options(theme: light, fonts: None, clipboard: None, followSystem: false))
+		val w = &WlWindow(p: self, app: a, surface: 0, xdgSurface: 0, toplevel: 0, width: wd, height: ht, pendingW: 0, pendingH: 0, scale: 1, preferred: 0,
+			entered: [], configured: false, closed: false, fullscreen: false, pendingFull: false, frameWait: false, buffers: [], cursor: Cursor.Default,
+			primary: primary, first: true, lastW: 0)
+		w.surface = self.conn.newId((op int, r *wayland.Reader) => w.surfaceEvent(op, r))
+		self.conn.send(self.compositor, 0, wayland.args().u32(w.surface)) // create_surface
+		w.xdgSurface = self.conn.newId((op int, r *wayland.Reader) => {
+			if op == 0 { // configure(serial)
+				val serial = r.u32()
+				self.conn.send(w.xdgSurface, 4, wayland.args().u32(serial)) // ack_configure
+				if w.pendingW > 0 && w.pendingH > 0 {
+					w.width = w.pendingW
+					w.height = w.pendingH
+				}
+				w.fullscreen = w.pendingFull
+				w.configured = true
+				w.app.screen.dirty = true
+			}
+		})
+		self.conn.send(self.wmBase, 2, wayland.args().u32(w.xdgSurface).u32(w.surface)) // get_xdg_surface
+		w.toplevel = self.conn.newId((op int, r *wayland.Reader) => {
+			match op {
+				0 => { // configure(width, height, states)
+					w.pendingW = r.i32()
+					w.pendingH = r.i32()
+					val states = r.array()
+					var full = false
+					for var i = 0; i + 4 <= len(states); i += 4 {
+						if states[i] == 2 { // fullscreen
+							full = true
+						}
+					}
+					w.pendingFull = full
+				},
+				1 => { w.closed = true }, // close
+				_ => {},
+			}
+		})
+		self.conn.send(w.xdgSurface, 1, wayland.args().u32(w.toplevel)) // get_toplevel
+		self.conn.send(w.toplevel, 2, wayland.args().str(o.title)) // set_title
+		self.conn.send(w.toplevel, 3, wayland.args().str("gloss")) // set_app_id
+		if o.minWidth > 0 || o.minHeight > 0 {
+			self.conn.send(w.toplevel, 8, wayland.args().i32(o.minWidth).i32(o.minHeight)) // set_min_size
+		}
+		if self.decorations != 0 {
+			val deco = self.conn.newId((_ int, _ *wayland.Reader) => {})
+			self.conn.send(self.decorations, 1, wayland.args().u32(deco).u32(w.toplevel)) // get_toplevel_decoration
+			self.conn.send(deco, 1, wayland.args().u32(2)) // set_mode(server_side)
+		}
+		if o.fullScreen {
+			self.conn.send(w.toplevel, 11, wayland.args().u32(0)) // set_fullscreen
+		}
+		self.conn.send(w.surface, 6, wayland.args()) // commit
+		self.windows.push(w)
+		for !w.configured && self.conn.err == "" {
+			self.conn.dispatch(1000)
+		}
+		if self.debug {
+			fmt.eprintf("gui: Wayland window %v×%v\n", w.width, w.height)
+		}
+		return Surface(w)
+	}
+
+	mut fn started(first Surface) {}
+
+	// wait waits for the compositor's events (or a key's repeat).
+	mut fn wait(seconds f64) {
+		var ms = int(seconds * 1000)
+		if self.repeatKey != 0 {
+			ms = min(ms, max(0, int((self.repeatAt - self.now()) * 1000)))
+		}
+		self.conn.dispatch(ms)
+		if self.conn.err != "" {
+			fmt.eprintln("gui: " + self.conn.err)
+			for w in self.windows {
+				w.closed = true
+			}
+			return
+		}
+		// Keys held repeat.
+		if self.repeatKey != 0 && self.repeatRate > 0 && self.now() >= self.repeatAt {
+			self.keyDown(self.repeatKey)
+			self.repeatAt = self.now() + 1 / f64(self.repeatRate)
+		}
+		for w in self.windows {
+			w.app.tick(w.now())
+		}
+	}
+
+	mut fn keyWindow() ?Surface {
+		if val Some(w) = self.focus {
+			return Some(Surface(w))
+		}
+		return None
+	}
+
+	mut fn toggleFullScreen() {
+		if self.windows.isEmpty() {
+			return
+		}
+		val w = self.focus ?? self.windows[0]
+		self.conn.send(w.toplevel, switch { case w.fullscreen: 12; default: 11 }, switch { case w.fullscreen: wayland.args(); default: wayland.args().u32(0) })
+	}
+
+	// The dialogs need the desktop portal: not yet.
+	mut fn chooseFiles(o OpenOptions) List<string> {
+		return []
+	}
+
+	mut fn chooseSaveFile(o SaveOptions) ?string {
+		return None
+	}
+
+	mut fn alert(message, detail string, buttons List<string>) int {
+		return -1
+	}
+
+	mut fn finish() {
+		self.conn.flush()
+		self.conn.close()
+	}
+}
+
+// A WlWindow is Wayland's Surface.
+extend WlWindow {
+	fn mounted() *App {
+		return self.app
+	}
+
+	fn now() f64 {
+		return self.p.now()
+	}
+
+	fn paced() bool {
+		return false
+	}
+
+	mut fn resume() {}
+
+	fn shown() bool {
+		return !self.closed
+	}
+
+	mut fn updateMenus() {}
+
+	// surfaceEvent: the outputs it's on, and the scale it prefers.
+	mut fn surfaceEvent(op int, r *wayland.Reader) {
+		match op {
+			0 => { self.entered.push(r.u32()) }, // enter
+			1 => { // leave
+				val o = r.u32()
+				self.entered = List(self.entered.filter(x => x != o).collect())
+			},
+			2 => { self.preferred = r.i32() }, // preferred_buffer_scale
+			_ => {},
+		}
+		self.app.screen.dirty = true
+	}
+
+	// wantedScale is the scale to draw at.
+	fn wantedScale() int {
+		if self.preferred > 0 {
+			return self.preferred
+		}
+		var s = 1
+		for o in self.entered {
+			s = max(s, self.p.outputs.get(o) ?? 1)
+		}
+		return s
+	}
+
+	// serve: its size and scale, the interface's state and wake, and a
+	// frame when one is wanted and the last has been shown.
+	mut fn serve(rt *ui.Runtime) {
+		val a = self.app
+		self.scale = self.wantedScale()
+		val aw, ah, as_ = a.size()
+		if f64(self.width) != aw || f64(self.height) != ah || f64(self.scale) != as_ {
+			a.resize(f64(self.width), f64(self.height), f64(self.scale))
+		}
+		a.setWindowState(WindowState(fullScreen: self.fullscreen, key: self.p.focus.map(f => f == self) ?? false, titleBarHeight: 0))
+		if a.wake() > 0 && self.now() >= a.wake() {
+			a.screen.dirty = true
+		}
+		if self.p.over.map(o => o == self) ?? false {
+			val c = a.cursor()
+			if c != self.cursor {
+				self.cursor = c
+				self.p.setCursor(c)
+			}
+		}
+		if self.configured && !self.frameWait && a.dirty() && !a.done {
+			rt.batch(() => self.draw())
+		}
+		self.p.conn.flush()
+	}
+
+	// draw draws a frame into a free buffer and shows it.
+	mut fn draw() {
+		val c = self.app.frame()
+		if self.freeBuffer(c.pw, c.ph).isNone() {
+			return
+		}
+		val b = self.freeBuffer(c.pw, c.ph).unwrap(0)
+		// RGBA to ARGB8888 (B, G, R, A in memory); both premultiplied.
+		val src = c.pix
+		val dst = self.buffers[b].shm.mem
+		for var i = 0; i + 3 < len(src); i += 4 {
+			dst[i] = src[i + 2]
+			dst[i + 1] = src[i + 1]
+			dst[i + 2] = src[i]
+			dst[i + 3] = src[i + 3]
+		}
+		self.buffers[b].busy = true
+		val conn = self.p.conn
+		conn.send(self.surface, 1, wayland.args().u32(self.buffers[b].id).i32(0).i32(0)) // attach
+		if self.p.compVersion >= 3 {
+			conn.send(self.surface, 8, wayland.args().i32(self.scale)) // set_buffer_scale
+		}
+		if self.p.compVersion >= 4 {
+			conn.send(self.surface, 9, wayland.args().i32(0).i32(0).i32(c.pw).i32(c.ph)) // damage_buffer
+		} else {
+			conn.send(self.surface, 2, wayland.args().i32(0).i32(0).i32(c.w).i32(c.h)) // damage
+		}
+		val cb = conn.newId((_ int, _ *wayland.Reader) => {})
+		conn.handle(cb, (_ int, _ *wayland.Reader) => {
+			self.frameWait = false
+			conn.forget(cb)
+		})
+		conn.send(self.surface, 3, wayland.args().u32(cb)) // frame
+		conn.send(self.surface, 6, wayland.args()) // commit
+		self.frameWait = true
+		if self.p.debug && (self.first || len(self.buffers) > 0 && (self.buffers[b].w != self.lastW)) {
+			fmt.eprintf("gui: frame %v×%v pixels, scale %v\n", c.pw, c.ph, self.scale)
+		}
+		self.lastW = c.pw
+		self.first = false
+	}
+
+	// freeBuffer returns a buffer of w×h pixels the compositor isn't
+	// reading, making one if need be.
+	mut fn freeBuffer(w, h int) ?int {
+		for i, b in self.buffers {
+			if !b.busy && b.w == w && b.h == h {
+				return Some(i)
+			}
+		}
+		// Drop free buffers of another size.
+		var keep List<WlBuffer> = []
+		for b in self.buffers {
+			if !b.busy && (b.w != w || b.h != h) {
+				self.p.conn.send(b.id, 0, wayland.args()) // destroy
+				self.p.conn.forget(b.id)
+				b.shm.free()
+			} else {
+				keep.push(b)
+			}
+		}
+		self.buffers = keep
+		if len(self.buffers) >= 3 {
+			return None
+		}
+		val size = w * h * 4
+		val shm, ok = wayland.newShm(size)
+		if !ok {
+			return None
+		}
+		val conn = self.p.conn
+		val pool = conn.newId((_ int, _ *wayland.Reader) => {})
+		conn.send(self.p.shm, 0, wayland.args().u32(pool).fd(shm.fd).i32(size)) // create_pool
+		val id = conn.newId((_ int, _ *wayland.Reader) => {})
+		conn.send(pool, 0, wayland.args().u32(id).i32(0).i32(w).i32(h).i32(w * 4).u32(0)) // create_buffer(ARGB8888)
+		conn.send(pool, 1, wayland.args()) // destroy (the buffer keeps the memory)
+		conn.forget(pool)
+		self.buffers.push(WlBuffer(shm: shm, id: id, w: w, h: h, busy: false))
+		val i = len(self.buffers) - 1
+		conn.handle(id, (op int, _ *wayland.Reader) => {
+			if op == 0 { // release
+				for k in len(self.buffers) {
+					if self.buffers[k].id == id {
+						self.buffers[k].busy = false
+					}
+				}
+			}
+		})
+		return Some(i)
+	}
+
+	mut fn close() {
+		val conn = self.p.conn
+		for b in self.buffers {
+			conn.send(b.id, 0, wayland.args())
+			conn.forget(b.id)
+			b.shm.free()
+		}
+		self.buffers = []
+		conn.send(self.toplevel, 0, wayland.args())
+		conn.send(self.xdgSurface, 0, wayland.args())
+		conn.send(self.surface, 0, wayland.args())
+		conn.forget(self.toplevel)
+		conn.forget(self.xdgSurface)
+		conn.forget(self.surface)
+		conn.flush()
+		self.p.windows = List(self.p.windows.filter(x => x != self).collect())
+		if self.p.focus.map(f => f == self) ?? false {
+			self.p.focus = None
+		}
+		if self.p.over.map(f => f == self) ?? false {
+			self.p.over = None
+		}
+		self.app.close()
+	}
+}
