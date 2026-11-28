@@ -213,6 +213,33 @@ Renderers use keys to offer services, such as `html.location` and
     - the clipboard;
     - double and triple clicks;
     - the platform's input methods (`NSTextInputClient`).
+  - **Overlays.** `Overlay` shows its children above everything else
+    when `open`, though it lives where it is written in the tree (its
+    content reactive and owned there).
+    - **Placement:** it is placed against its parent: below, above,
+      before, after, centred, or at a point (`placement`,
+      `anchorAlign`, `offset`). It flips when there is no room and stays
+      within the window.
+    - **Pointer:** it is drawn last and the pointer finds it first.
+    - **Modal:** a `modal` one dims the screen and takes the pointer;
+      Tab stays inside it (`trapFocus` alone does that too). The focus
+      moves in when it opens and back when it closes.
+    - **Dismissing:** Escape, or a press outside that isn't on its
+      anchor, calls `onDismiss`.
+
+    `Popover` is an Overlay styled as a card. Menus are lists of
+    `MenuItem`s (`item`, `checkItem`, `separator`, `submenu`), drawn by
+    the screen above everything:
+    - an element's `menu` opens below it on a press (Enter or Space);
+    - its `contextMenu` opens at the pointer on a secondary click or a
+      control-click;
+    - the pointer and the arrows choose, and hovering or Right opens a
+      submenu;
+    - Escape and Left close a level;
+    - the open menu is its owner's accessible menu.
+
+    `tooltip` shows a label after the pointer rests 0.6s, and names an
+    element that has no name of its own.
   - **Shared properties.** Every control takes those of:
     - looks: `fill`, `bg`, `border*`, `radius`, `corners`, `cornerShape`,
       `shadow(s)`, `opacity`, `dx`, `dy`, `scale`, `rotate`;
@@ -220,6 +247,7 @@ Renderers use keys to offer services, such as `html.location` and
       (drawn above siblings of lower `z`);
     - animation: `transition`, `layoutTransition`, `enter`, `exit`,
       `animation`;
+    - overlays: `menu`, `contextMenu`, `tooltip`;
     - accessibility: `label`, `disabled`.
 
     The controls are drawn in a `Theme` (`light`, `dark`), set through
