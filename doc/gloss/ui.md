@@ -147,6 +147,29 @@ Renderers use keys to offer services, such as `html.location` and
     GOARCH=arm64 gloss test -c ./gloss/sys/ffi`, then run the binary
     under `docker run --platform linux/arm64 debian:stable-slim` (and
     the same for amd64).
+  - **Fonts on Linux.** `text_linux.gl` is the desktop's fonts, through
+    `gloss/sys/fontlib`. That package dlopens FreeType, HarfBuzz and
+    fontconfig when text is first measured; without them, the fonts are
+    plain.
+    - fontconfig maps a Font to a file: its family (sans-serif, serif,
+      monospace) or name, weight and slant. It also finds a fallback
+      font for a rune the font lacks. Emoji prefer a colour font.
+    - Each word is laid out as CoreText does one. Its runs of one
+      direction are put in the order they show (bidi.gl's rules, inside
+      the word), with trailing spaces last, on the right. HarfBuzz
+      shapes each run of one face in its direction (kerning, ligatures,
+      marks, Arabic joining). Carets come from its clusters, and a
+      ligature's width is shared among its runes.
+    - FreeType draws glyphs with light hinting at a quarter of a pixel's
+      offsets, and colour glyphs as images. A bitmap emoji font's strike
+      is scaled to size. An italic the font lacks is slanted.
+    - Pictures (PNG, JPEG) are decoded by `gloss/internal/image`.
+
+    The Linux goldens (`testdata/*-linux.png`) are made in the
+    container `misc/gloss/ui/linux/Dockerfile` builds: Debian stable
+    with DejaVu, Noto Color Emoji and WenQuanYi Zen Hei. Run
+    `misc/gloss/ui/linux/test.sh [arm64|amd64] [flags]` for the suite;
+    `GLOSS_GUI_UPDATE=1` remakes the goldens.
   - **Primitives.** Boxes have per-corner radii and round, cut or
     squircle corners. Borders are solid, dashed, dotted or double, and
     painted by any fill. Fills are a color, linear, radial and conic

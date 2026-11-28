@@ -1,0 +1,476 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build linux && (arm64 || amd64)
+
+package gui
+
+import (
+	"bytes"
+	"gloss/internal/image"
+	"gloss/internal/image/jpeg" as _
+	"gloss/internal/image/png" as _
+	"gloss/sys/fontlib"
+	"math"
+	"fs"
+	"strings"
+)
+
+// LinuxFonts are the desktop's fonts, through the libraries every Linux
+// desktop has (gloss/sys/fontlib), loaded when first needed so a program
+// runs without them, with plain fonts:
+//   - fontconfig finds a font for a Font, and a fallback font for a rune
+//     the font lacks;
+//   - HarfBuzz shapes each run of one font (kerning, ligatures, marks,
+//     right-to-left scripts);
+//   - FreeType draws glyphs at a quarter of a pixel's offsets, and colour
+//     glyphs (emoji) as images.
+struct LinuxFonts {
+	libs    *fontlib.Libs
+	faces   List<*fontlib.Face>
+	byFile  Map<string, int>         // the faces open, by "path#index" (-1: can't)
+	matched Map<Font, int>           // a Font's face
+	backups Map<(Font, rune), int>   // the face a Font falls back to for a rune
+	sized   List<(int, f64, bool)>   // the glyph table: a face, a size in points, slanted
+	bySize  Map<(int, f64, bool), int>
+	images  Map<string, ?*TextImage> // pictures, decoded once
+}
+
+// fcName returns a Font as a fontconfig name pattern.
+fn fcName(f Font) string {
+	val family = switch {
+		case f.name != "": strings.replaceAll(strings.replaceAll(strings.replaceAll(f.name, "\\", "\\\\"), "-", "\\-"), ":", "\\:")
+		default: match f.family {
+			Serif => "serif",
+			Mono => "monospace",
+			_ => "sans-serif",
+		}
+	}
+	val weight = match f.weight {
+		Light => 50,
+		Regular => 80,
+		Medium => 100,
+		Semibold => 180,
+		Bold => 200,
+	}
+	return family + ":weight=" + `${weight}` + ":slant=" + switch { case f.italic: "100"; default: "0" }
+}
+
+extend LinuxFonts {
+	// faceOf opens a face of a font file, once: -1 if it can't.
+	mut fn faceOf(path string, index int) int {
+		if path == "" {
+			return -1
+		}
+		val key = path + "#" + `${index}`
+		if val Some(i) = self.byFile.get(key) {
+			return i
+		}
+		val face, ok = self.libs.openFace(path, index)
+		var i = -1
+		if ok {
+			self.faces.push(face)
+			i = len(self.faces) - 1
+		}
+		self.byFile[key] = i
+		return i
+	}
+
+	// faceFor returns a Font's face (-1: none).
+	mut fn faceFor(f Font) int {
+		val key = Font(...f, size: 0, tracking: 0)
+		if val Some(i) = self.matched.get(key) {
+			return i
+		}
+		val path, index = self.libs.match(fcName(f), 0)
+		val i = self.faceOf(path, index)
+		self.matched[key] = i
+		return i
+	}
+
+	// faceForRune returns the face a Font draws r in: its own, or a
+	// fallback that has it.
+	mut fn faceForRune(f Font, primary int, r rune) int {
+		val emoji = emojiPresentation(r)
+		if r < 0x20 || r == ' ' || (!emoji && self.faces[primary].hasGlyph(r)) {
+			return primary
+		}
+		val key = (Font(...f, size: 0, tracking: 0), r)
+		if val Some(i) = self.backups.get(key) {
+			return i
+		}
+		var i = -1
+		if emoji {
+			// Emoji in colour, as desktops draw them.
+			val path, index = self.libs.match("emoji:color=true", r)
+			i = self.faceOf(path, index)
+			if i >= 0 && !(self.faces[i].color() && self.faces[i].hasGlyph(r)) {
+				i = -1
+			}
+		}
+		if i < 0 && !self.faces[primary].hasGlyph(r) {
+			val path, index = self.libs.match(fcName(f), r)
+			i = self.faceOf(path, index)
+			if i >= 0 && !self.faces[i].hasGlyph(r) {
+				i = -1
+			}
+		}
+		if i < 0 {
+			i = primary
+		}
+		self.backups[key] = i
+		return i
+	}
+
+	// sizedIndex returns the glyph table's index of a face at a size.
+	mut fn sizedIndex(face int, size f64, oblique bool) int {
+		val key = (face, size, oblique)
+		if val Some(i) = self.bySize.get(key) {
+			return i
+		}
+		self.sized.push(key)
+		self.bySize[key] = len(self.sized) - 1
+		return len(self.sized) - 1
+	}
+
+	// shape lays out s as the platforms do a word: its letters in runs of
+	// one direction, in the order they show (bidi.gl's algorithm within
+	// the word; trailing spaces last, on the right), each in runs of one
+	// face (the font's, or a fallback's) shaped by HarfBuzz; the carets
+	// from its clusters, by rune.
+	pub mut fn shape(s string, f Font) Shaped {
+		if s == "" {
+			return Shaped(glyphs: [], width: 0, carets: [0.0])
+		}
+		val primary = self.faceFor(f)
+		if primary < 0 {
+			return PlainFonts().shape(s, f)
+		}
+		// The runes: their bytes, faces and directions.
+		var offs List<int> = []
+		var faces List<int> = []
+		var classes List<BidiClass> = []
+		var at = 0
+		for r in s {
+			offs.push(at)
+			faces.push(self.faceForRune(f, primary, r))
+			classes.push(bidiClass(r))
+			at += utf8Len(r)
+		}
+		offs.push(len(s))
+		val n = len(faces)
+		var core = n // the runes before the trailing spaces
+		for core > 0 && s[offs[core - 1]] == ' ' {
+			core--
+		}
+		var base = 0
+		for c in classes {
+			if val RTL = c {
+				base = 1
+				break
+			}
+			if val LTR = c {
+				break
+			}
+		}
+		// Each rune's direction (true: right to left): neutrals take their
+		// neighbours' if they agree, else the word's; numbers read left to
+		// right.
+		var rtl = List<bool>([])
+		for i in core {
+			rtl.push(switch { case classes[i] == BidiClass.RTL: true; default: false })
+		}
+		for i in core {
+			if classes[i] == BidiClass.Neutral {
+				var prev = base == 1
+				var next = base == 1
+				for var j = i - 1; j >= 0; j-- {
+					if classes[j] != BidiClass.Neutral {
+						prev = classes[j] != BidiClass.LTR
+						break
+					}
+				}
+				for var j = i + 1; j < core; j++ {
+					if classes[j] != BidiClass.Neutral {
+						next = classes[j] != BidiClass.LTR
+						break
+					}
+				}
+				rtl[i] = switch { case prev == next: prev; default: base == 1 }
+			}
+		}
+		// Runs of one direction, in logical order, and their levels.
+		var runs List<(int, int, bool)> = [] // first rune, end, rtl
+		var levels List<int> = []
+		var i = 0
+		for i < core {
+			var j = i + 1
+			for j < core && rtl[j] == rtl[i] {
+				j++
+			}
+			runs.push((i, j, rtl[i]))
+			levels.push(switch { case rtl[i]: 1; case base == 1: 2; default: 0 })
+			i = j
+		}
+		val text = []byte(s)
+		var gs List<Glyph> = []
+		var lead = List<f64>([])
+		var trail = List<f64>([])
+		for _ in n {
+			lead.push(0)
+			trail.push(0)
+		}
+		var x = 0.0
+		for o in visualOrder(levels) {
+			val a, b, r = runs[o]
+			// Its runs of one face, the last first if right to left.
+			var parts List<(int, int)> = []
+			var k = a
+			for k < b {
+				var m = k + 1
+				for m < b && faces[m] == faces[k] {
+					m++
+				}
+				parts.push((k, m))
+				k = m
+			}
+			if r {
+				parts.reverse()
+			}
+			for part in parts {
+				x = self.shapeRun(s, text, offs, part.0, part.1, faces[part.0], r, f, x, &gs, &lead, &trail)
+			}
+		}
+		if core < n {
+			x = self.shapeRun(s, text, offs, core, n, primary, false, f, x, &gs, &lead, &trail)
+		}
+		var carets = List<f64>([])
+		for k in n {
+			carets.push(lead[k])
+		}
+		carets.push(switch { case core < n: x; default: trail[n - 1] })
+		return Shaped(glyphs: gs, width: x, carets: carets)
+	}
+
+	// shapeRun shapes runes [ra, rb) of s in a face and direction from x0,
+	// adding their glyphs and each rune's leading and trailing edges; it
+	// returns the x after them.
+	mut fn shapeRun(s string, text []byte, offs List<int>, ra, rb, face int, rtl bool, f Font, x0 f64, gs *List<Glyph>, lead *List<f64>, trail *List<f64>) f64 {
+		val a = offs[ra]
+		val b = offs[rb]
+		val shaped = self.faces[face].shape(text, a, b, f.size, rtl)
+		// An italic the face lacks is slanted.
+		val fi = self.sizedIndex(face, f.size, f.italic && !self.faces[face].italic() && !self.faces[face].color())
+		// Glyphs in visual order; each cluster's extent (by its first byte),
+		// with the letter spacing after each cluster.
+		var spans Map<int, (f64, f64)> = {}
+		var x = x0
+		var last = -1
+		for g in shaped {
+			if last >= 0 && g.cluster != last {
+				x += f.tracking
+			}
+			last = g.cluster
+			gs.push(Glyph(font: fi, id: g.id, x: x + g.xOffset))
+			val span = spans.get(g.cluster) ?? (x, x)
+			spans[g.cluster] = (math.min(span.0, x), math.max(span.1, x + g.advance))
+			x += g.advance
+		}
+		if len(shaped) > 0 {
+			x += f.tracking
+		}
+		// A rune's edges: its cluster's extent, shared among its runes (a
+		// ligature's), from the right if right to left.
+		var starts List<int> = []
+		for c, _ in spans {
+			starts.push(c)
+		}
+		starts.sort((p, q) => p - q)
+		for ri in rb - ra {
+			val idx = ra + ri
+			val off = offs[idx]
+			var k = 0
+			for j in len(starts) {
+				if starts[j] <= off {
+					k = j
+				}
+			}
+			val c0 = switch { case len(starts) > 0: starts[k]; default: a }
+			val c1 = switch { case k + 1 < len(starts): starts[k + 1]; default: b }
+			val span = spans.get(c0) ?? (x0, x0)
+			var before = 0
+			var all = 0
+			var o = c0
+			for rr in s[c0:c1] {
+				if o < off {
+					before++
+				}
+				all++
+				o += utf8Len(rr)
+			}
+			val m = f64(math.max(1, f64(all)))
+			val edge = (t f64) => switch { case rtl: span.1 - (span.1 - span.0) * t; default: span.0 + (span.1 - span.0) * t }
+			(*lead)[idx] = edge(f64(before) / m)
+			(*trail)[idx] = edge(f64(before + 1) / m)
+		}
+		return x
+	}
+
+	pub mut fn lineHeight(f Font) (f64, f64) {
+		val face = self.faceFor(f)
+		if face < 0 {
+			return PlainFonts().lineHeight(f)
+		}
+		val upem, asc, desc, height = self.faces[face].metrics()
+		val k = f.size / f64(math.max(1, f64(upem)))
+		return math.ceil(math.max(f64(height) * k, f64(asc - desc) * k)), math.ceil(f64(asc) * k)
+	}
+
+	// glyph draws a glyph with FreeType: its coverage, or a colour
+	// glyph's premultiplied colours (a bitmap font's strike, scaled).
+	pub mut fn glyph(font, id, sub int, scale f64) GlyphImage {
+		val none = GlyphImage(image: None, ox: 0, oy: 0)
+		if font < 0 || font >= len(self.sized) {
+			return none
+		}
+		val face, size, oblique = self.sized[font]
+		val bm, ok = self.faces[face].render(id, sub, size * scale, oblique)
+		if !ok {
+			return none
+		}
+		var w = bm.w
+		var h = bm.h
+		var pix = bm.pix
+		if bm.strike != 1 && bm.color {
+			w = int(math.max(1, math.round(f64(bm.w) * bm.strike)))
+			h = int(math.max(1, math.round(f64(bm.h) * bm.strike)))
+			pix = resample(bm.pix, bm.w, bm.h, w, h)
+		}
+		val img = &TextImage(w: w, h: h, scale: scale, alpha: pix, color: bm.color, id: nextImageId())
+		return GlyphImage(image: Some(img), ox: f64(bm.left) * bm.strike, oy: -f64(bm.top) * bm.strike)
+	}
+
+	// decoded returns the picture in a file as premultiplied RGBA, once.
+	mut fn decoded(src string) ?*TextImage {
+		if val Some(i) = self.images.get(src) {
+			return i
+		}
+		var out = Option<*TextImage>.None
+		if val Ok(data) = fs.readBytes(src) {
+			val img, _, err = image.Decode(bytes.NewReader(data))
+			if err == nil {
+				val b = img.Bounds()
+				val w = b.Dx()
+				val h = b.Dy()
+				val pix = make([]byte, 4 * w * h)
+				for y in h {
+					for x in w {
+						val r, g, bl, a = img.At(b.Min.X + x, b.Min.Y + y).RGBA()
+						val o = 4 * (y * w + x)
+						pix[o] = byte(r >> 8)
+						pix[o + 1] = byte(g >> 8)
+						pix[o + 2] = byte(bl >> 8)
+						pix[o + 3] = byte(a >> 8)
+					}
+				}
+				out = Some(&TextImage(w: w, h: h, scale: 1, alpha: pix, color: true, id: nextImageId()))
+			}
+		}
+		self.images[src] = out
+		return out
+	}
+
+	pub mut fn pictureSize(src string) (f64, f64) {
+		if val Some(img) = self.decoded(src) {
+			return f64(img.w), f64(img.h)
+		}
+		return 0, 0
+	}
+
+	pub mut fn picture(src string, w, h int) ?*TextImage {
+		if w <= 0 || h <= 0 {
+			return None
+		}
+		if val Some(img) = self.decoded(src) {
+			if img.w == w && img.h == h {
+				return Some(img)
+			}
+			return Some(&TextImage(w: w, h: h, scale: 1, alpha: resample(img.alpha, img.w, img.h, w, h), color: true, id: nextImageId()))
+		}
+		return None
+	}
+}
+
+// resample scales premultiplied RGBA pixels to w×h: averaging the source
+// pixels each covers (shrinking), or bilinearly (growing).
+fn resample(pix []byte, sw, sh, w, h int) []byte {
+	val out = make([]byte, 4 * w * h)
+	val fx = f64(sw) / f64(w)
+	val fy = f64(sh) / f64(h)
+	for y in h {
+		for x in w {
+			if fx >= 1 && fy >= 1 {
+				val x0 = int(f64(x) * fx)
+				val y0 = int(f64(y) * fy)
+				val x1 = int(math.max(f64(x0 + 1), math.min(f64(sw), f64(x + 1) * fx)))
+				val y1 = int(math.max(f64(y0 + 1), math.min(f64(sh), f64(y + 1) * fy)))
+				var acc = [4]int([0, 0, 0, 0])
+				for dy in y1 - y0 {
+					for dx in x1 - x0 {
+						for c in 4 {
+							acc[c] += int(pix[4 * ((y0 + dy) * sw + x0 + dx) + c])
+						}
+					}
+				}
+				val n = (x1 - x0) * (y1 - y0)
+				for c in 4 {
+					out[4 * (y * w + x) + c] = byte(acc[c] / n)
+				}
+			} else {
+				val sx = math.max(0, math.min(f64(sw - 1), (f64(x) + 0.5) * fx - 0.5))
+				val sy = math.max(0, math.min(f64(sh - 1), (f64(y) + 0.5) * fy - 0.5))
+				val ix = int(sx)
+				val iy = int(sy)
+				val jx = int(math.min(f64(sw - 1), f64(ix + 1)))
+				val jy = int(math.min(f64(sh - 1), f64(iy + 1)))
+				val tx = sx - f64(ix)
+				val ty = sy - f64(iy)
+				for c in 4 {
+					val p00 = f64(pix[4 * (iy * sw + ix) + c])
+					val p10 = f64(pix[4 * (iy * sw + jx) + c])
+					val p01 = f64(pix[4 * (jy * sw + ix) + c])
+					val p11 = f64(pix[4 * (jy * sw + jx) + c])
+					out[4 * (y * w + x) + c] = byte(math.round((p00 * (1 - tx) + p10 * tx) * (1 - ty) + (p01 * (1 - tx) + p11 * tx) * ty))
+				}
+			}
+		}
+	}
+	return out
+}
+
+// emojiPresentation reports whether r is shown as an emoji by default
+// (the pictographic planes; most older symbols default to text).
+fn emojiPresentation(r rune) bool {
+	return (r >= 0x1F300 && r <= 0x1F5FF) || (r >= 0x1F600 && r <= 0x1F64F) || (r >= 0x1F680 && r <= 0x1F6FF) || (r >= 0x1F900 && r <= 0x1FAFF) || (r >= 0x1F1E6 && r <= 0x1F1FF)
+}
+
+// utf8Len returns how many bytes UTF-8 takes for r.
+fn utf8Len(r rune) int {
+	return switch {
+		case r < 0x80: 1
+		case r < 0x800: 2
+		case r < 0x10000: 3
+		default: 4
+	}
+}
+
+// platformFonts returns the desktop's fonts, or plain ones without
+// FreeType, HarfBuzz and fontconfig.
+fn platformFonts() Fonts {
+	val libs, ok = fontlib.load()
+	if !ok {
+		return Fonts(&PlainFonts())
+	}
+	return Fonts(&LinuxFonts(libs: libs, faces: [], byFile: {}, matched: {}, backups: {}, sized: [], bySize: {}, images: {}))
+}

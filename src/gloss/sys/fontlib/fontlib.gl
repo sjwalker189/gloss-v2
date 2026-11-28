@@ -1,0 +1,354 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build linux && (arm64 || amd64)
+
+// Package fontlib is the Linux desktop's font libraries, loaded with
+// dlopen when first needed: fontconfig (finding fonts), HarfBuzz
+// (shaping) and FreeType (drawing glyphs). gloss/ui/gui's text_linux.gl
+// builds its Fonts on it.
+package fontlib
+
+import (
+	"gloss/sys/ffi"
+	"math"
+	"runtime"
+	"unsafe"
+)
+
+// Libs is the three libraries' functions, loaded.
+pub struct Libs {
+	ftLib          uintptr // the FT_Library
+	newFace        uintptr
+	setCharSize    uintptr
+	selectSize     uintptr
+	setTransform   uintptr
+	loadGlyph      uintptr
+	renderGlyph    uintptr
+	blobFromFile   uintptr
+	faceCreate     uintptr
+	fontCreate     uintptr
+	fontSetScale   uintptr
+	nominalGlyph   uintptr
+	buf            uintptr // a hb_buffer_t, reused
+	bufferClear    uintptr
+	bufferAddUtf8  uintptr
+	bufferGuess    uintptr
+	bufferDir      uintptr
+	bufferSetDir   uintptr
+	shape_         uintptr
+	glyphInfos     uintptr
+	glyphPositions uintptr
+	config         uintptr // the FcConfig
+	nameParse      uintptr
+	substitute     uintptr
+	defaultSubst   uintptr
+	fontMatch      uintptr
+	getString      uintptr
+	getInteger     uintptr
+	patDestroy     uintptr
+	charsetCreate  uintptr
+	charsetAdd     uintptr
+	addCharset     uintptr
+	charsetDestroy uintptr
+}
+
+// load loads the libraries: ok is false if one is missing.
+pub fn load() (*Libs, bool) {
+	val ft, e1 = ffi.open("libfreetype.so.6")
+	val hb, e2 = ffi.open("libharfbuzz.so.0")
+	val fc, e3 = ffi.open("libfontconfig.so.1")
+	if e1 != nil || e2 != nil || e3 != nil {
+		return nil, false
+	}
+	var missing = false
+	val sym = (lib ffi.Library, name string) => {
+		val p = lib.symbol(name)
+		if p == 0 {
+			missing = true
+		}
+		return p
+	}
+	val l = &Libs(
+		newFace: sym(ft, "FT_New_Face"), setCharSize: sym(ft, "FT_Set_Char_Size"), selectSize: sym(ft, "FT_Select_Size"),
+		setTransform: sym(ft, "FT_Set_Transform"), loadGlyph: sym(ft, "FT_Load_Glyph"), renderGlyph: sym(ft, "FT_Render_Glyph"),
+		blobFromFile: sym(hb, "hb_blob_create_from_file"), faceCreate: sym(hb, "hb_face_create"), fontCreate: sym(hb, "hb_font_create"),
+		fontSetScale: sym(hb, "hb_font_set_scale"), nominalGlyph: sym(hb, "hb_font_get_nominal_glyph"),
+		bufferClear: sym(hb, "hb_buffer_clear_contents"), bufferAddUtf8: sym(hb, "hb_buffer_add_utf8"),
+		bufferGuess: sym(hb, "hb_buffer_guess_segment_properties"), bufferDir: sym(hb, "hb_buffer_get_direction"), bufferSetDir: sym(hb, "hb_buffer_set_direction"), shape_: sym(hb, "hb_shape"),
+		glyphInfos: sym(hb, "hb_buffer_get_glyph_infos"), glyphPositions: sym(hb, "hb_buffer_get_glyph_positions"),
+		nameParse: sym(fc, "FcNameParse"), substitute: sym(fc, "FcConfigSubstitute"), defaultSubst: sym(fc, "FcDefaultSubstitute"),
+		fontMatch: sym(fc, "FcFontMatch"), getString: sym(fc, "FcPatternGetString"), getInteger: sym(fc, "FcPatternGetInteger"),
+		patDestroy: sym(fc, "FcPatternDestroy"), charsetCreate: sym(fc, "FcCharSetCreate"), charsetAdd: sym(fc, "FcCharSetAddChar"),
+		addCharset: sym(fc, "FcPatternAddCharSet"), charsetDestroy: sym(fc, "FcCharSetDestroy"))
+	val initFT = sym(ft, "FT_Init_FreeType")
+	val initFC = sym(fc, "FcInitLoadConfigAndFonts")
+	val bufCreate = sym(hb, "hb_buffer_create")
+	if missing {
+		return nil, false
+	}
+	var lib uintptr = 0
+	if ffi.call(initFT, ffi.ptr(uintptr(unsafe.Pointer(&lib)))).int() != 0 {
+		return nil, false
+	}
+	l.ftLib = lib
+	l.config = ffi.call(initFC).ptr()
+	l.buf = ffi.call(bufCreate).ptr()
+	if l.config == 0 || l.buf == 0 {
+		return nil, false
+	}
+	return l, true
+}
+
+extend Libs {
+	// match asks fontconfig for the font a name pattern
+	// ("sans-serif:weight=200") matches, one with a glyph for r if r isn't
+	// 0: its file ("" if none) and face index.
+	pub fn match(name string, r rune) (string, int) {
+		val n = ffi.cstring(name)
+		val pat = ffi.call(self.nameParse, ffi.bytes(n)).ptr()
+		runtime.KeepAlive(n)
+		if pat == 0 {
+			return "", 0
+		}
+		if r != 0 {
+			val cs = ffi.call(self.charsetCreate).ptr()
+			ffi.call(self.charsetAdd, ffi.ptr(cs), ffi.num(int(r)))
+			val key = ffi.cstring("charset")
+			ffi.call(self.addCharset, ffi.ptr(pat), ffi.bytes(key), ffi.ptr(cs))
+			runtime.KeepAlive(key)
+			ffi.call(self.charsetDestroy, ffi.ptr(cs))
+		}
+		ffi.call(self.substitute, ffi.ptr(self.config), ffi.ptr(pat), ffi.num(0)) // FcMatchPattern
+		ffi.call(self.defaultSubst, ffi.ptr(pat))
+		var result i32 = 0
+		val m = ffi.call(self.fontMatch, ffi.ptr(self.config), ffi.ptr(pat), ffi.ptr(uintptr(unsafe.Pointer(&result)))).ptr()
+		ffi.call(self.patDestroy, ffi.ptr(pat))
+		if m == 0 {
+			return "", 0
+		}
+		var file uintptr = 0
+		var index i32 = 0
+		val fk = ffi.cstring("file")
+		val ik = ffi.cstring("index")
+		ffi.call(self.getString, ffi.ptr(m), ffi.bytes(fk), ffi.num(0), ffi.ptr(uintptr(unsafe.Pointer(&file))))
+		ffi.call(self.getInteger, ffi.ptr(m), ffi.bytes(ik), ffi.num(0), ffi.ptr(uintptr(unsafe.Pointer(&index))))
+		runtime.KeepAlive(fk)
+		runtime.KeepAlive(ik)
+		val path = ffi.goString(file)
+		ffi.call(self.patDestroy, ffi.ptr(m))
+		return path, int(index)
+	}
+
+	// openFace opens a face of a font file: ok is false if it can't.
+	pub mut fn openFace(path string, index int) (*Face, bool) {
+		val p = ffi.cstring(path)
+		var face uintptr = 0
+		val err = ffi.call(self.newFace, ffi.ptr(self.ftLib), ffi.bytes(p), ffi.num(index), ffi.ptr(uintptr(unsafe.Pointer(&face)))).int()
+		if err != 0 || face == 0 {
+			return nil, false
+		}
+		val blob = ffi.call(self.blobFromFile, ffi.bytes(p)).ptr()
+		runtime.KeepAlive(p)
+		val hface = ffi.call(self.faceCreate, ffi.ptr(blob), ffi.num(index)).ptr()
+		val font = ffi.call(self.fontCreate, ffi.ptr(hface)).ptr()
+		return &Face(libs: self, ft: face, hb: font), true
+	}
+}
+
+// The FreeType structures' fields Face reads (LP64).
+const (
+	faceFlags      = 16  // FT_FaceRec.face_flags
+	faceStyleFlags = 24  // .style_flags
+	faceUnitsPerEM = 136 // .units_per_EM (FT_UShort)
+	faceAscender   = 138 // .ascender, .descender, .height (FT_Short)
+	faceDescender  = 140
+	faceHeight     = 142
+	faceGlyph      = 152 // .glyph (FT_GlyphSlot)
+	faceSize       = 160 // .size (FT_Size)
+	sizeYPpem      = 26  // FT_SizeRec.metrics.y_ppem (FT_UShort)
+	slotFormat     = 144 // FT_GlyphSlotRec.format
+	slotBitmap     = 152 // .bitmap: rows, width (u32), pitch (i32), buffer at +16, pixel_mode (u8) at +26
+	slotLeft       = 192 // .bitmap_left, .bitmap_top (FT_Int)
+	slotTop        = 196
+)
+
+fn peekU16(p uintptr) int {
+	return int(*(*u16)(unsafe.Pointer(p)))
+}
+
+fn peekI16(p uintptr) int {
+	return int(*(*i16)(unsafe.Pointer(p)))
+}
+
+fn peekI32(p uintptr) int {
+	return int(*(*i32)(unsafe.Pointer(p)))
+}
+
+fn peekU32(p uintptr) int {
+	return int(*(*u32)(unsafe.Pointer(p)))
+}
+
+fn peekU8(p uintptr) int {
+	return int(*(*u8)(unsafe.Pointer(p)))
+}
+
+fn peekPtr(p uintptr) uintptr {
+	return *(*uintptr)(unsafe.Pointer(p))
+}
+
+// A Face is a font file's face open: FreeType's face and HarfBuzz's font.
+pub struct Face {
+	libs *Libs
+	ft   uintptr
+	hb   uintptr
+}
+
+// A ShapedGlyph is a glyph HarfBuzz placed: its id, the byte of the text
+// its cluster starts at, its advance and offset (in points).
+pub struct ShapedGlyph {
+	pub id      int
+	pub cluster int
+	pub advance f64
+	pub xOffset f64
+	pub yOffset f64
+}
+
+// A Bitmap is a glyph drawn: w×h coverage bytes, or premultiplied RGBA
+// for a colour glyph, and its top left's place from the glyph's origin
+// (left, and top above the baseline), in pixels.
+pub struct Bitmap {
+	pub w     int
+	pub h     int
+	pub left  int
+	pub top   int
+	pub pix   []byte
+	pub color bool
+	// strike is how much a bitmap font's image must be scaled to the size
+	// asked for (1 for outlines).
+	pub strike f64
+}
+
+extend Face {
+	// hasGlyph reports whether the face has a glyph for r.
+	pub fn hasGlyph(r rune) bool {
+		var g u32 = 0
+		return ffi.call(self.libs.nominalGlyph, ffi.ptr(self.hb), ffi.num(int(r)), ffi.ptr(uintptr(unsafe.Pointer(&g)))).bool()
+	}
+
+	// color reports whether the face has colour glyphs (emoji).
+	pub fn color() bool {
+		return peekPtr(self.ft + faceFlags) & (1 << 14) != 0 // FT_FACE_FLAG_COLOR
+	}
+
+	// italic reports whether the face is italic or oblique.
+	pub fn italic() bool {
+		return peekPtr(self.ft + faceStyleFlags) & 1 != 0 // FT_STYLE_FLAG_ITALIC
+	}
+
+	// metrics returns the face's units per em, ascender, descender and
+	// line height (in its units).
+	pub fn metrics() (int, int, int, int) {
+		return peekU16(self.ft + faceUnitsPerEM), peekI16(self.ft + faceAscender), peekI16(self.ft + faceDescender), peekI16(self.ft + faceHeight)
+	}
+
+	// shape shapes text[a:b] at size points, right to left if rtl: its
+	// glyphs in visual order.
+	pub fn shape(text []byte, a, b int, size f64, rtl bool) []ShapedGlyph {
+		val l = self.libs
+		val scale = int(math.round(size * 64))
+		ffi.call(l.fontSetScale, ffi.ptr(self.hb), ffi.num(scale), ffi.num(scale))
+		ffi.call(l.bufferClear, ffi.ptr(l.buf))
+		ffi.call(l.bufferAddUtf8, ffi.ptr(l.buf), ffi.bytes(text), ffi.num(len(text)), ffi.num(a), ffi.num(b - a))
+		ffi.call(l.bufferSetDir, ffi.ptr(l.buf), ffi.num(switch { case rtl: 5; default: 4 })) // HB_DIRECTION_RTL, _LTR
+		ffi.call(l.bufferGuess, ffi.ptr(l.buf))
+		ffi.call(l.shape_, ffi.ptr(self.hb), ffi.ptr(l.buf), ffi.num(0), ffi.num(0))
+		runtime.KeepAlive(text)
+		var n u32 = 0
+		val infos = ffi.call(l.glyphInfos, ffi.ptr(l.buf), ffi.ptr(uintptr(unsafe.Pointer(&n)))).ptr()
+		val pos = ffi.call(l.glyphPositions, ffi.ptr(l.buf), ffi.ptr(uintptr(unsafe.Pointer(&n)))).ptr()
+		var out = make([]ShapedGlyph, int(n))
+		for i in int(n) {
+			// hb_glyph_info_t: codepoint, mask, cluster (u32), ... (20
+			// bytes); hb_glyph_position_t: x_advance, y_advance,
+			// x_offset, y_offset (i32), ... (20 bytes).
+			val gi = infos + uintptr(20 * i)
+			val gp = pos + uintptr(20 * i)
+			out[i] = ShapedGlyph(id: peekU32(gi), cluster: peekU32(gi + 8), advance: f64(peekI32(gp)) / 64, xOffset: f64(peekI32(gp + 8)) / 64, yOffset: f64(peekI32(gp + 12)) / 64)
+		}
+		return out
+	}
+
+	// render draws glyph id at px pixels to the em, its origin sub
+	// quarters of a pixel right, slanted if oblique (an italic the face
+	// lacks): ok is false if it draws nothing.
+	pub fn render(id, sub int, px f64, oblique bool) (Bitmap, bool) {
+		val l = self.libs
+		val ft = self.ft
+		var strike = 1.0
+		if peekPtr(ft + faceFlags) & 1 != 0 { // FT_FACE_FLAG_SCALABLE
+			ffi.call(l.setCharSize, ffi.ptr(ft), ffi.num(0), ffi.num(int(math.round(px * 64))), ffi.num(72), ffi.num(72))
+			var delta = [2]int([sub * 16, 0]) // an FT_Vector, 26.6
+			// An FT_Matrix (16.16): x' = x + 0.2 y slants it.
+			var slant = [4]int([0x10000, 0x3333, 0, 0x10000])
+			val m = switch { case oblique: uintptr(unsafe.Pointer(&slant)); default: 0 }
+			ffi.call(l.setTransform, ffi.ptr(ft), ffi.ptr(m), ffi.ptr(uintptr(unsafe.Pointer(&delta))))
+			runtime.KeepAlive(&slant)
+		} else {
+			ffi.call(l.selectSize, ffi.ptr(ft), ffi.num(0))
+			strike = px / f64(math.max(1, f64(peekU16(peekPtr(ft + faceSize) + sizeYPpem))))
+		}
+		val none = Bitmap(w: 0, h: 0, left: 0, top: 0, pix: nil, color: false, strike: 1)
+		// FT_LOAD_TARGET_LIGHT | FT_LOAD_COLOR.
+		if ffi.call(l.loadGlyph, ffi.ptr(ft), ffi.num(id), ffi.num(0x10000 | (1 << 20))).int() != 0 {
+			return none, false
+		}
+		val slot = peekPtr(ft + faceGlyph)
+		if peekU32(slot + slotFormat) != 0x62697473 { // not FT_GLYPH_FORMAT_BITMAP ('bits')
+			if ffi.call(l.renderGlyph, ffi.ptr(slot), ffi.num(0)).int() != 0 {
+				return none, false
+			}
+		}
+		val bm = slot + slotBitmap
+		val rows = peekU32(bm)
+		val width = peekU32(bm + 4)
+		val pitch = peekI32(bm + 8)
+		val buffer = peekPtr(bm + 16)
+		val mode = peekU8(bm + 26)
+		if rows == 0 || width == 0 || buffer == 0 {
+			return none, false
+		}
+		val stride = switch { case pitch < 0: -pitch; default: pitch }
+		val left = peekI32(slot + slotLeft)
+		val top = peekI32(slot + slotTop)
+		if mode == 7 { // FT_PIXEL_MODE_BGRA, premultiplied
+			val pix = make([]byte, 4 * width * rows)
+			for y in rows {
+				val row = buffer + uintptr(y * stride)
+				for x in width {
+					val p = row + uintptr(4 * x)
+					val o = 4 * (y * width + x)
+					pix[o] = byte(peekU8(p + 2))
+					pix[o + 1] = byte(peekU8(p + 1))
+					pix[o + 2] = byte(peekU8(p))
+					pix[o + 3] = byte(peekU8(p + 3))
+				}
+			}
+			return Bitmap(w: width, h: rows, left: left, top: top, pix: pix, color: true, strike: strike), true
+		}
+		// Coverage: 8-bit grey, or 1-bit (FT_PIXEL_MODE_MONO).
+		val cov = make([]byte, width * rows)
+		for y in rows {
+			val row = buffer + uintptr(y * stride)
+			for x in width {
+				if mode == 1 {
+					cov[y * width + x] = switch { case peekU8(row + uintptr(x / 8)) & (0x80 >> (x % 8)) != 0: 255; default: 0 }
+				} else {
+					cov[y * width + x] = byte(peekU8(row + uintptr(x)))
+				}
+			}
+		}
+		return Bitmap(w: width, h: rows, left: left, top: top, pix: cov, color: false, strike: strike), true
+	}
+}
