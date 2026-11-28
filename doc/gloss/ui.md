@@ -149,7 +149,16 @@ Renderers use keys to offer services, such as `html.location` and
     - it pauses when nothing changes.
 
     Colour, size, shadow and the controls' own animations run on the main
-    thread, as in browsers. The todo app's `-jank 300ms` blocks the main
+    thread, as in browsers.
+
+    Scrolling is composited too. A scroll's content is a layer of the
+    frame, and so is its bar's thumb. A wheel moves only the scroll's
+    offset and hands it to the render thread, which moves the layers:
+    nothing is laid out and no frame is made. The elements' places
+    catch up once scrolling rests (0.15s), or at once when the pointer
+    needs them. Scrolls that snap, bounce or have sticky children, and
+    windows drawn by the software renderer, lay out and draw on each
+    wheel, as before. The todo app's `-jank 300ms` blocks the main
     thread every second, to show the difference.
   - **Controls.** Box (with `onPress` it is a button), Text (wrapping,
     headings), Button, Input, Checkbox, Switch, RadioGroup and Radio,
