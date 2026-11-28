@@ -247,9 +247,11 @@ Renderers use keys to offer services, such as `html.location` and
       renderer's on Mesa's lavapipe, in the container
       `misc/gloss/ui/linux/vulkan/Dockerfile` builds.
 
-    Not yet: a compositor thread, zero-copy presentation (dmabuf), and
-    a pipeline cache. lavapipe compiles the shaders when the pipelines
-    are made, which takes seconds.
+    - Pipelines compile through a pipeline cache, kept between runs in
+      `$XDG_CACHE_HOME/gloss`. lavapipe's own shader cache sits beside
+      it, and takes a start from 2.5 s to 0.2 s.
+
+    Not yet: a compositor thread, and zero-copy presentation (dmabuf).
     `misc/gloss/ui/linux/wayland.sh [arm64|amd64]` runs a test app on a
     headless sway in a container. It types into the app by a virtual
     keyboard (wtype), clicks by a virtual pointer (`linux/vptr`), and
