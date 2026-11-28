@@ -278,6 +278,20 @@ Renderers use keys to offer services, such as `html.location` and
         the node's id).
       - Screen readers see an outline.
 
+  - **Fields and pickers.**
+    - `NumberField`: a number within `min` and `max`. Typing is kept
+      while it parses and set within range on Enter; Up, Down and its
+      arrows step it.
+    - `Stepper`: − and + by `step`, each disabled at its end.
+    - `Split`: two panes sharing their space by `fraction`, moved by
+      dragging the handle between them or, focused, the arrows.
+    - `DatePicker`: a button opening a month's calendar, weeks from
+      Monday, with today outlined. A press, or the arrows and Enter,
+      chooses a day; Page Up and Down change the month. It uses
+      `time.Date`.
+    - `ColorPicker`: a swatch opening a saturation-and-value square and
+      a hue bar (both dragged), a hex field and swatches.
+
     Every element also takes the ARIA-like `accessibleRole`,
     `selectedState`, `expandedState` and `focusable` (a container
     taking the keys, or `focusable={false}`: pressed but not a Tab
