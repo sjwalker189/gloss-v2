@@ -20,10 +20,6 @@ import (
 // shade (shade.gl) does: the MSL below mirrors that file function by
 // function. Text images go into an atlas texture.
 
-const instFloats = 160 // floats per primitive: 40 float4s
-
-const atlasSize = 2048
-
 // The instance layout (float4s): 0 kind, corner, border style, clips (0,
 // 1 or 2);
 // 1 rect; 2 radii; 3 bounds; 4 clip; 5 clip radii; 6 matrix; 7 clip
@@ -491,67 +487,12 @@ fragment float4 fblur(VOut in [[stage_in]], texture2d<float> src [[texture(2)]],
 }
 `
 
-// A Shelf is a row of the atlas being filled.
-struct Shelf {
-	y int
-	h int
-	x int
-}
-
-struct AtlasSlot {
-	x int
-	y int
-	w int
-	h int
-}
-
-// An Atlas is a texture of glyph images: one byte a pixel (coverage), or
-// four (color glyphs, premultiplied RGBA).
-struct Atlas {
-	tex     objc.Id
-	bpp     int
-	slots   Map<int, AtlasSlot> // by TextImage id
-	shelves List<Shelf>
-
-	// place returns where the image is in the atlas, uploading it if it
-	// isn't; it reports false when the atlas is full.
-	mut fn place(img *TextImage) Option<AtlasSlot> {
-		if val Some(s) = self.slots.get(img.id) {
-			return Some(s)
-		}
-		val w = img.w + 2
-		val h = img.h + 2
-		if w > atlasSize || h > atlasSize {
-			return None
-		}
-		var slot = Option<AtlasSlot>.None
-		for i in len(self.shelves) {
-			val sh = self.shelves[i]
-			if h <= sh.h && sh.x + w <= atlasSize {
-				slot = Some(AtlasSlot(x: sh.x + 1, y: sh.y + 1, w: img.w, h: img.h))
-				self.shelves[i].x += w
-				break
-			}
-		}
-		if slot.isNone() {
-			val top = switch { case len(self.shelves) == 0: 0; default: self.shelves[len(self.shelves) - 1].y + self.shelves[len(self.shelves) - 1].h }
-			if top + h > atlasSize {
-				return None
-			}
-			self.shelves.push(Shelf(y: top, h: h, x: w))
-			slot = Some(AtlasSlot(x: 1, y: top + 1, w: img.w, h: img.h))
-		}
-		val s = slot.unwrap(AtlasSlot())
+// metalUpload returns how an atlas puts an image into its texture.
+fn metalUpload(tex objc.Id, bpp int) fn(s AtlasSlot, img *TextImage) {
+	return (s AtlasSlot, img *TextImage) => {
 		val region = []int([s.x, s.y, 0, s.w, s.h, 1])
-		objc.send(self.tex, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", objc.ints(region), objc.num(0), objc.bytes(img.alpha), objc.num(img.w * self.bpp))
+		objc.send(tex, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", objc.ints(region), objc.num(0), objc.bytes(img.alpha), objc.num(img.w * bpp))
 		runtime.KeepAlive(region)
-		self.slots[img.id] = s
-		return Some(s)
-	}
-
-	mut fn clear() {
-		self.slots = {}
-		self.shelves = []
 	}
 }
 
@@ -562,6 +503,8 @@ struct MetalRenderer {
 	pipeline     objc.Id
 	layer        objc.Id
 	mono         *Atlas
+	monoTex      objc.Id // the atlases' textures
+	colorTex     objc.Id
 	color        *Atlas
 	composite    objc.Id // pipelines of groups
 	backdropPipe objc.Id
@@ -816,91 +759,7 @@ struct MetalRenderer {
 
 	// encode writes a primitive as the shader's Inst.
 	mut fn encode(d []f32, p *Prim) {
-		val kind = match p.kind {
-			Shape => 0,
-			Shadow => 1,
-			InsetShadow => 2,
-			Text => 3,
-		}
-		for i in instFloats {
-			d[i] = 0
-		}
-		d[0] = f32(kind)
-		d[1] = f32(p.corner)
-		d[2] = f32(p.borderStyle)
-		d[3] = switch { case p.hasClip && p.hasClip2: 2.0; case p.hasClip: 1.0; default: 0.0 }
-		d[4] = f32(p.x)
-		d[5] = f32(p.y)
-		d[6] = f32(p.w)
-		d[7] = f32(p.h)
-		val m = mat(p.m)
-		val cm = mat(p.clipM)
-		for i in 4 {
-			d[8 + i] = f32(p.radii[i])
-			d[16 + i] = f32(p.clip[i])
-			d[20 + i] = f32(p.clipRadii[i])
-			d[24 + i] = f32(m[i])
-			d[28 + i] = f32(cm[i])
-			d[36 + i] = f32(p.borders[i])
-		}
-		var x0, y0, x1, y1 = p.bounds()
-		if p.group != 0 {
-			x0, y0, x1, y1 = p.region[0], p.region[1], p.region[2], p.region[3]
-		}
-		d[12] = f32(x0)
-		d[13] = f32(y0)
-		d[14] = f32(x1)
-		d[15] = f32(y1)
-		d[42] = switch { case p.shaped: 1.0; default: 0.0 }
-		d[43] = f32(p.group)
-		d[32] = f32(p.border)
-		d[33] = f32(p.blur)
-		d[34] = f32(p.opacity)
-		d[35] = f32(p.blend)
-		d[40] = switch { case p.sides: 1.0; default: 0.0 }
-		encodePaint(d[48:96], &p.fill)
-		encodePaint(d[96:144], &p.borderPaint)
-		if p.hasPaintBox {
-			for i in 4 {
-				d[156 + i] = f32(p.paintBox[i])
-			}
-		}
-		if p.hasClip2 {
-			val c2m = mat(p.clip2M)
-			for i in 4 {
-				d[144 + i] = f32(p.clip2[i])
-				d[148 + i] = f32(p.clip2Radii[i])
-				d[152 + i] = f32(c2m[i])
-			}
-		}
-		if val Some(img) = p.image {
-			d[41] = switch { case img.color: 1.0; default: 0.0 }
-			if val Some(s) = self.atlasOf(img).slots.get(img.id) {
-				d[44] = f32(f64(s.x) / atlasSize)
-				d[45] = f32(f64(s.y) / atlasSize)
-				d[46] = f32(f64(s.x + s.w) / atlasSize)
-				d[47] = f32(f64(s.y + s.h) / atlasSize)
-			}
-		}
-	}
-}
-
-fn encodePaint(d []f32, p *Paint) {
-	d[0] = f32(p.kind)
-	d[1] = f32(p.n)
-	d[2] = f32(p.a)
-	d[3] = f32(p.b)
-	d[4] = f32(p.c)
-	d[5] = f32(p.d)
-	d[6] = switch { case p.repeat: 1.0; default: 0.0 }
-	d[7] = switch { case p.oklab: 1.0; default: 0.0 }
-	for i in 8 {
-		d[8 + i] = f32(p.stops[i])
-		val c = p.colors[i]
-		d[16 + 4 * i] = f32(c.r)
-		d[17 + 4 * i] = f32(c.g)
-		d[18 + 4 * i] = f32(c.b)
-		d[19 + 4 * i] = f32(c.a)
+		encodePrim(d, p, self.mono, self.color)
 	}
 }
 
@@ -941,8 +800,8 @@ struct Passes {
 		objc.send(self.enc, "setVertexBytes:length:atIndex:", objc.f32s(u), objc.num(32), objc.num(1))
 		objc.send(self.enc, "setFragmentBytes:length:atIndex:", objc.f32s(u), objc.num(32), objc.num(1))
 		runtime.KeepAlive(u)
-		objc.send(self.enc, "setFragmentTexture:atIndex:", objc.obj(self.m.mono.tex), objc.num(0))
-		objc.send(self.enc, "setFragmentTexture:atIndex:", objc.obj(self.m.color.tex), objc.num(1))
+		objc.send(self.enc, "setFragmentTexture:atIndex:", objc.obj(self.m.monoTex), objc.num(0))
+		objc.send(self.enc, "setFragmentTexture:atIndex:", objc.obj(self.m.colorTex), objc.num(1))
 		if val Some(s) = self.scissor {
 			// The damage, in this texture's pixels (at least one).
 			val x0 = clampInt(s[0] - origin[0], 0, tw - 1)
@@ -1111,11 +970,13 @@ fn newMetalRenderer() Result<*MetalRenderer, error> {
 		val td = objc.sendClass("MTLTextureDescriptor", "texture2DDescriptorWithPixelFormat:width:height:mipmapped:", objc.num(format), objc.num(atlasSize), objc.num(atlasSize), objc.flag(false)).id()
 		return objc.send(device, "newTextureWithDescriptor:", objc.obj(td)).id()
 	}
-	val mono = &Atlas(tex: texture(10), bpp: 1, slots: {}, shelves: [])
-	val color = &Atlas(tex: texture(70), bpp: 4, slots: {}, shelves: [])
+	val monoTex = texture(10)
+	val colorTex = texture(70)
+	val mono = newAtlas(1, metalUpload(monoTex, 1))
+	val color = newAtlas(4, metalUpload(colorTex, 4))
 	return Ok(&MetalRenderer(
 		device: device, queue: objc.send(device, "newCommandQueue").id(), pipeline: pipeline,
-		layer: layer, mono: mono, color: color, composite: pipe("fcomposite"), backdropPipe: pipe("fbackdrop"), blurPipe: pipe("fblur"), pool: {}, data: nil, last: objc.Nil, gpu: 0,
+		layer: layer, mono: mono, color: color, monoTex: monoTex, colorTex: colorTex, composite: pipe("fcomposite"), backdropPipe: pipe("fbackdrop"), blurPipe: pipe("fblur"), pool: {}, data: nil, last: objc.Nil, gpu: 0,
 	))
 }
 

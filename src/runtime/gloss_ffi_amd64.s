@@ -9,18 +9,26 @@
 
 // gloss_ffi_trampoline calls the C function of a gloss_ffiCall struct
 // (System V): integer arguments x[0..5] in DI, SI, DX, CX, R8, R9 and
-// x[6], x[7] on the stack, floating-point ones in X0-X7 (AL says 8, for
+// x[6], x[7], s[0..3] on the stack, floating-point ones in X0-X7 (AL says 8, for
 // variadic functions), and stores AX, DX and X0, X1 back.
 TEXT runtime·gloss_ffi_trampoline(SB),NOSPLIT|NOFRAME,$0
 	PUSHQ	BP
 	MOVQ	SP, BP
 	PUSHQ	BX
-	SUBQ	$24, SP	// 16-byte aligned, with x[6], x[7] at 0(SP), 8(SP)
+	SUBQ	$56, SP	// 16-byte aligned: x[6], x[7], s[0..3] at 0-40(SP)
 	MOVQ	DI, BX
 	MOVQ	56(BX), AX
 	MOVQ	AX, 0(SP)
 	MOVQ	64(BX), AX
 	MOVQ	AX, 8(SP)
+	MOVQ	184(BX), AX
+	MOVQ	AX, 16(SP)
+	MOVQ	192(BX), AX
+	MOVQ	AX, 24(SP)
+	MOVQ	200(BX), AX
+	MOVQ	AX, 32(SP)
+	MOVQ	208(BX), AX
+	MOVQ	AX, 40(SP)
 	MOVSD	72(BX), X0
 	MOVSD	80(BX), X1
 	MOVSD	88(BX), X2
@@ -42,7 +50,7 @@ TEXT runtime·gloss_ffi_trampoline(SB),NOSPLIT|NOFRAME,$0
 	MOVQ	DX, 144(BX)
 	MOVSD	X0, 152(BX)
 	MOVSD	X1, 160(BX)
-	ADDQ	$24, SP
+	ADDQ	$56, SP
 	POPQ	BX
 	POPQ	BP
 	RET

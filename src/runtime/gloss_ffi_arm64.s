@@ -8,12 +8,21 @@
 #include "textflag.h"
 
 // gloss_ffi_trampoline calls the C function of a gloss_ffiCall struct,
-// with integer arguments in R0-R7 and floating-point ones in F0-F7, and
+// with integer arguments in R0-R7 (s[0..3] on the stack) and
+// floating-point ones in F0-F7, and
 // stores R0, R1 and F0-F3 back.
 TEXT runtime·gloss_ffi_trampoline(SB),NOSPLIT,$0
-	SUB	$16, RSP	// push structure pointer
-	MOVD	R0, (RSP)
+	SUB	$48, RSP	// the stack arguments, then the structure pointer
+	MOVD	R0, 32(RSP)
 	MOVD	R0, R9
+	MOVD	184(R9), R10	// s[0..3]: the 9th to 12th integer arguments
+	MOVD	R10, 0(RSP)
+	MOVD	192(R9), R10
+	MOVD	R10, 8(RSP)
+	MOVD	200(R9), R10
+	MOVD	R10, 16(RSP)
+	MOVD	208(R9), R10
+	MOVD	R10, 24(RSP)
 	MOVD	0(R9), R12	// fn
 	FMOVD	72(R9), F0
 	FMOVD	80(R9), F1
@@ -32,8 +41,8 @@ TEXT runtime·gloss_ffi_trampoline(SB),NOSPLIT,$0
 	MOVD	64(R9), R7
 	MOVD	8(R9), R0
 	BL	(R12)
-	MOVD	(RSP), R9	// pop structure pointer
-	ADD	$16, RSP
+	MOVD	32(RSP), R9	// pop structure pointer
+	ADD	$48, RSP
 	MOVD	R0, 136(R9)
 	MOVD	R1, 144(R9)
 	FMOVD	F0, 152(R9)
