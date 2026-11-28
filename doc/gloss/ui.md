@@ -372,6 +372,23 @@ Renderers use keys to offer services, such as `html.location` and
     renderer on the main thread (`GLOSS_GUI_SOFT=1`, or no GPU). Frames
     are timed by display links. With `GLOSS_GUI_DEBUG=1`, both threads
     report their frame gaps every two seconds.
+  - **Windows and dialogs.** `openWindow(app, title, width, height)`
+    opens another window, cascaded from the last. The windows share the
+    program's runtime, so a signal read in two windows updates both. The
+    program ends when its last window closes. Quit closes them all, and
+    setting `App.done` closes that window only. Each window has its own
+    display link and compositor. Events go to the window they're for,
+    and keys go to the key window. The menu bar shows the key window's
+    menus. The modal dialogs return when answered:
+    - `chooseFiles(OpenOptions(title:, types:, multiple:, directories:,
+      dir:))` returns the chosen paths, none if cancelled;
+    - `chooseSaveFile(SaveOptions(title:, name:, types:, dir:))` returns
+      a path, if one was chosen;
+    - `alert(message, detail, buttons...)` returns the index of the
+      button pressed. The first button is the default, and "OK" is used
+      when none are given.
+
+    On other platforms these return nothing for now.
   - **Tests.** `gui.mount(app, w, h, scale)` runs an interface without a
     window: `click`, `press`, `typeText`, `wheel`, `advance`, `settle`,
     `frame` (the software renderer's pixels) and `accessibility` (the
@@ -537,6 +554,8 @@ Tags resolve by scope like any other name.
     element; a change of its size is immediate.
   - There is no `:hover` on selectors (no selectors): state sheets are
     per element.
+  - While a modal dialog is open (`alert`, the file panels), the windows
+    don't animate: their loop waits for the dialog.
   - Bidirectional text is ordered by words. Explicit embeddings and
     isolates (LRE, RLI, ...) aren't read, and a word mixing directions
     is shaped by the platform as a whole. Inputs' carets are the
