@@ -372,6 +372,28 @@ Renderers use keys to offer services, such as `html.location` and
     renderer on the main thread (`GLOSS_GUI_SOFT=1`, or no GPU). Frames
     are timed by display links. With `GLOSS_GUI_DEBUG=1`, both threads
     report their frame gaps every two seconds.
+  - **Window looks.** `runWith(app, WindowOptions(...))` and
+    `openWindowWith` take a window's title, size, minimum size and
+    looks:
+    - `titleBar`: `Standard`, `Transparent` (the content runs under the
+      title bar, and the title shows), or `Hidden` (only the window's
+      buttons show);
+    - `material`: `Sidebar`, `Window`, `Content`, `Titlebar`, `Menu`,
+      `Popover`, `HUD` or `UnderWindow`. The window's background is then
+      clear, and an NSVisualEffectView behind it shows the desktop,
+      blurred (vibrancy) wherever the interface doesn't paint. Those
+      frames are always drawn whole;
+    - `fullScreen`: start in full screen.
+
+    `useWindowState()` follows the window as a signal: `fullScreen`,
+    `key` (dim a sidebar when the window isn't key), and
+    `titleBarHeight`, how far a title bar comes over the content (pad by
+    it). `toggleFullScreen()` takes the key window into full screen or
+    out (View ▸ Enter Full Screen does too). A Box with `windowDrag`
+    moves the window when pressed where nothing else takes the press.
+    Double-clicked, it does what double-clicking a title bar does in the
+    system's settings: zoom, minimize or nothing. That replaces a hidden
+    title bar.
   - **Windows and dialogs.** `openWindow(app, title, width, height)`
     opens another window, cascaded from the last. The windows share the
     program's runtime, so a signal read in two windows updates both. The
