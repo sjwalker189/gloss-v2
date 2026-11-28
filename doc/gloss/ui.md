@@ -144,6 +144,20 @@ Renderers use keys to offer services, such as `html.location` and
       interlacing, transparency and disposal. It animates on the main
       thread, all images in step, waking only for the next frame.
       With motion reduced it shows its first frame.
+  - **Writing systems.** Words are shaped by the platform, right to left
+    inside if they are. `bidi.gl` orders a line's words by Unicode's
+    bidirectional algorithm, at the level of words:
+    - a paragraph's direction is its first strong letter's, or the Text's
+      `direction`;
+    - numbers after right-to-left text stay left to right inside it;
+    - neutrals between two words of one direction take it.
+
+    Right-to-left paragraphs start at the right, and selection follows
+    the words where they show. East Asian text breaks between
+    characters, never before closing punctuation. `vertical` text runs
+    in columns. A word too long for its line breaks at a soft hyphen,
+    or by Liang's algorithm when `setHyphenation` has patterns (TeX's
+    format; none are bundled).
   - **Text.** The platform shapes each line (on macOS, CTLine: kerning,
     ligatures, fallback fonts for emoji and other scripts, carets).
     Glyphs are rasterised one at a time and cached, by font, glyph, scale
@@ -357,6 +371,10 @@ reusable set of them.
 | `text-decoration` | `underline`, `overline`, `strike`; `decorationStyle` (solid, double, dotted, dashed, wavy), `decorationColor`, `decorationThickness` |
 | `background-clip: text` | `textFill`: a gradient or effect across the whole text |
 | `text-transform` | `textTransform` (upper, lower, capitalize) |
+| `direction`, `unicode-bidi` | right-to-left and mixed text by Unicode's bidirectional algorithm; Text `direction` (auto, left to right, right to left) |
+| `writing-mode: vertical-rl` | Text `vertical`: columns right to left, East Asian characters upright, others turned |
+| `hyphens`, `&shy;` | soft hyphens break words (shown as "-"); Text `hyphens` (manual, auto, none); `setHyphenation(patterns)` gives auto TeX's patterns |
+| `line-break` (CJK) | lines break between East Asian characters, not before closing punctuation |
 | `cursor`, `pointer-events` | `cursor`, `pointerEvents` |
 | `prefers-color-scheme` | windows follow the system's appearance (`useSystemDark()`); `useTheme()` sets the theme |
 | `<img>`, inline `<svg>` | `Image` (`src`: a file, or SVG markup; `fit`: cover, contain, stretch; `color`: an SVG's `currentColor`). SVG and GIF are drawn by Gloss; other formats by the platform |
@@ -409,7 +427,14 @@ Tags resolve by scope like any other name.
     element; a change of its size is immediate.
   - There is no `:hover` on selectors (no selectors): state sheets are
     per element.
-  - Text is laid out left to right: no bidirectional wrapping or carets.
+  - Bidirectional text is ordered by words. Explicit embeddings and
+    isolates (LRE, RLI, ...) aren't read, and a word mixing directions
+    is shaped by the platform as a whole. Inputs' carets are the
+    platform's.
+  - Vertical text has no selection or carets, and its sideways runs
+    aren't shaped vertically (no vertical glyph forms).
+  - No hyphenation patterns are bundled: Hyphens.Auto needs
+    `setHyphenation`.
   - Calls from C into Gloss must come from a thread inside a call into C,
     as AppKit's do.
 - **Hydration.** The HTML parser must build the tree the server has:

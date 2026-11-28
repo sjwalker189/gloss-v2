@@ -85,6 +85,7 @@ struct Piece {
 	x     f64
 	w     f64
 	start int // its first rune's index in the element's text
+	lead  f64 // how far right its text is drawn (its spaces then show first)
 }
 
 // A RichLine is a line of laid-out text.
@@ -94,12 +95,16 @@ struct RichLine {
 	ascent f64
 	height f64
 	last   bool // the end of a paragraph
+	rtl    bool // in a right-to-left paragraph
 }
 
 // layoutRich lays out the runs in lines no wider than avail (0: no
 // limit, or no wrapping).
 fn layoutRich(e *Elem, runs List<Run>, avail f64) List<RichLine> {
 	val cache = e.screen.text
+	val vertical = e.style.vertical
+	// How far text goes along its line: across, or down a column.
+	val adv = (s string, f Font) => switch { case vertical: verticalAdvance(cache, s, f); default: cache.width(s, f) }
 	var lines List<RichLine>
 	var cur = RichLine(pieces: [], w: 0, ascent: 0, height: 0, last: false)
 	var x = 0.0
@@ -112,7 +117,7 @@ fn layoutRich(e *Elem, runs List<Run>, avail f64) List<RichLine> {
 		var w = 0.0
 		for p in line.pieces {
 			val trimmed = strings.trimRight(p.text, " ")
-			w = math.max(w, p.x + cache.width(trimmed, runs[p.run].font))
+			w = math.max(w, p.x + adv(trimmed, runs[p.run].font))
 		}
 		line.w = w
 		lines.push(line)
@@ -132,18 +137,55 @@ fn layoutRich(e *Elem, runs List<Run>, avail f64) List<RichLine> {
 				at++
 				continue
 			}
+			// A word: up to a space, or one East Asian character (lines
+			// break between them), with the punctuation that can't start a
+			// line.
 			var j = i
-			for j < len(rs) && rs[j] != ' ' && rs[j] != '\n' {
+			if isWide(rs[i]) {
+				j++
+			} else {
+				for j < len(rs) && rs[j] != ' ' && rs[j] != '\n' && !isWide(rs[j]) {
+					j++
+				}
+			}
+			for j < len(rs) && noBreakBefore(rs[j]) {
 				j++
 			}
 			for j < len(rs) && rs[j] == ' ' {
 				j++
 			}
 			val word = string(rs[i:j])
-			val w = cache.width(word, f)
-			val ww = cache.width(strings.trimRight(word, " "), f)
-			if wrap && len(cur.pieces) > 0 && x + ww > avail {
-				finish(false)
+			val w = adv(word, f)
+			val ww = adv(strings.trimRight(word, " "), f)
+			if wrap && x + ww > avail {
+				// Too long for what is left: broken at a hyphen that fits,
+				// if it has one; else on the next line (tried again).
+				if e.style.hyphens != Hyphens.NoHyphens {
+					val core = []rune(strings.trimRight(word, " "))
+					val pts = breakPoints(core, e.style.hyphens == Hyphens.Auto)
+					var cut = -1
+					var shown = ""
+					for var k = len(pts) - 1; k >= 0; k-- {
+						val s = strings.trimSuffix(string(core[:pts[k]]), "\u00ad") + "-"
+						if x + adv(s, f) <= avail {
+							cut = pts[k]
+							shown = s
+							break
+						}
+					}
+					if cut > 0 {
+						cur.pieces.push(Piece(run: ri, text: shown, x: x, w: adv(shown, f), start: at))
+						metrics(&cur, lh, base)
+						finish(false)
+						at += cut
+						i += cut
+						continue
+					}
+				}
+				if len(cur.pieces) > 0 {
+					finish(false)
+					continue
+				}
 			}
 			cur.pieces.push(Piece(run: ri, text: word, x: x, w: w, start: at))
 			metrics(&cur, lh, base)
@@ -186,7 +228,107 @@ fn layoutRich(e *Elem, runs List<Run>, avail f64) List<RichLine> {
 		lines = List(lines.slice()[:keep])
 		lines[keep - 1] = ellipsize(e, runs, lines[keep - 1], avail, more)
 	}
+	// Bidirectional text: each line's words in the order they show.
+	if !vertical && (e.style.textDir == TextDirection.RightToLeft || runs.any(r => hasRTL(r.text))) {
+		orderBidi(&lines, runs, e.style.textDir, adv)
+	}
 	return lines
+}
+
+// orderBidi orders the words of each line as they show (see bidi.gl),
+// paragraph by paragraph, and marks the lines of right-to-left ones.
+fn orderBidi(lines *List<RichLine>, runs List<Run>, dir TextDirection, adv fn(string, Font) f64) {
+	var a = 0
+	for a < len(*lines) {
+		var b = a
+		for b < len(*lines) - 1 && !(*lines)[b].last {
+			b++
+		}
+		var classes List<BidiClass>
+		for var li = a; li <= b; li++ {
+			for p in (*lines)[li].pieces {
+				classes.push(wordClass(p.text))
+			}
+		}
+		var base = switch { case dir == TextDirection.RightToLeft: 1; default: 0 }
+		if dir == TextDirection.Auto {
+			for c in classes {
+				if val RTL = c {
+					base = 1
+					break
+				}
+				if val LTR = c {
+					break
+				}
+			}
+		}
+		val levels = wordLevels(classes, base)
+		var k = 0
+		for var li = a; li <= b; li++ {
+			var line = (*lines)[li]
+			val n = len(line.pieces)
+			var lv List<int>
+			for i in n {
+				lv.push(levels[k + i])
+			}
+			k += n
+			val order = visualOrder(lv)
+			var ps List<Piece>
+			var x = 0.0
+			for o in order {
+				var p = line.pieces[o]
+				p.x = x
+				x += p.w
+				ps.push(p)
+			}
+			line.rtl = base == 1
+			if line.rtl {
+				// Between words, spaces go the paragraph's way: on the left
+				// of each (the platform draws them after it, on the right).
+				for pi in len(ps) {
+					ps[pi].lead = ps[pi].w - adv(strings.trimRight(ps[pi].text, " "), runs[ps[pi].run].font)
+				}
+			} else if n > 0 {
+				// The width, less the trailing spaces at the end.
+				val p = ps[n - 1]
+				x -= p.w - adv(strings.trimRight(p.text, " "), runs[p.run].font)
+			}
+			line.pieces = ps
+			line.w = x
+			(*lines)[li] = line
+		}
+		a = b + 1
+	}
+}
+
+// verticalAdvance returns how far text goes down a column: wide (East
+// Asian) characters upright, an em each; others turned on their side,
+// their width.
+fn verticalAdvance(cache *TextCache, s string, f Font) f64 {
+	var total = 0.0
+	var run List<rune>
+	for r in s {
+		if isWide(r) {
+			if len(run) > 0 {
+				total += cache.width(string(run.slice()), f)
+				run.clear()
+			}
+			total += f.size
+		} else {
+			run.push(r)
+		}
+	}
+	if len(run) > 0 {
+		total += cache.width(string(run.slice()), f)
+	}
+	return total
+}
+
+// isWide reports whether a character is East Asian wide: set upright in
+// vertical text.
+fn isWide(r rune) bool {
+	return (r >= 0x1100 && r <= 0x115F) || (r >= 0x2E80 && r <= 0xA4CF) || (r >= 0xAC00 && r <= 0xD7A3) || (r >= 0xF900 && r <= 0xFAFF) ||
+		(r >= 0xFE30 && r <= 0xFE4F) || (r >= 0xFF00 && r <= 0xFF60) || (r >= 0xFFE0 && r <= 0xFFE6) || (r >= 0x20000 && r <= 0x3FFFD)
 }
 
 fn metrics(l *RichLine, lh, base f64) {
@@ -236,6 +378,17 @@ fn ellipsize(e *Elem, runs List<Run>, line RichLine, avail f64, always bool) Ric
 
 // richSize returns the size of a text element's laid-out text.
 fn richSize(e *Elem, avail f64) (f64, f64) {
+	if e.style.vertical {
+		// Columns as long as its height (if set) allows, side by side.
+		val cols = layoutRich(e, runsOf(e), e.style.height)
+		var cw = 0.0
+		var ch = 0.0
+		for l in cols {
+			cw += l.height
+			ch = math.max(ch, l.w)
+		}
+		return cw, ch
+	}
 	val lines = layoutRich(e, runsOf(e), avail)
 	var w = 0.0
 	var h = 0.0
@@ -253,7 +406,11 @@ fn lineX(e *Elem, l RichLine, w f64) (f64, f64) {
 	if a == TextAlign.Center {
 		return (w - l.w) / 2, 0
 	}
+	// Start and end are right and left in a right-to-left paragraph.
 	if a == TextAlign.End {
+		return switch { case l.rtl: 0.0; default: w - l.w }, 0
+	}
+	if l.rtl && a == TextAlign.Start && !e.style.center {
 		return w - l.w, 0
 	}
 	if a == TextAlign.Justify {
@@ -271,6 +428,9 @@ fn lineX(e *Elem, l RichLine, w f64) (f64, f64) {
 // richIndexAt returns the rune index nearest (x, y), in layout points, in
 // a text element.
 fn richIndexAt(e *Elem, x, y f64) int {
+	if e.style.vertical {
+		return 0 // not in vertical text
+	}
 	val runs = runsOf(e)
 	val lines = layoutRich(e, runs, e.w)
 	var top = e.y
@@ -283,7 +443,7 @@ fn richIndexAt(e *Elem, x, y f64) int {
 				if p.start < 0 {
 					continue
 				}
-				val px = e.x + x0 + p.x + gap * f64(pi)
+				val px = e.x + x0 + p.x + p.lead + gap * f64(pi)
 				val offs = e.screen.text.offsets(p.text, runs[p.run].font)
 				for k, o in offs {
 					val d = math.abs(px + o - x)
@@ -298,4 +458,11 @@ fn richIndexAt(e *Elem, x, y f64) int {
 		top += l.height
 	}
 	return 0
+}
+
+// noBreakBefore reports whether a line can't start with a character:
+// East Asian closing punctuation and marks (kinsoku).
+fn noBreakBefore(r rune) bool {
+	return r == '、' || r == '。' || r == '，' || r == '．' || r == '」' || r == '』' || r == '）' || r == '】' || r == '〕' || r == '》' || r == '〉' ||
+		r == '！' || r == '？' || r == '：' || r == '；' || r == 'ー' || r == 'ゃ' || r == 'ゅ' || r == 'ょ' || r == 'っ' || r == 'ャ' || r == 'ュ' || r == 'ョ' || r == 'ッ'
 }
