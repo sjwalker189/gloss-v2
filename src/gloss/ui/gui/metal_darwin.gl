@@ -19,20 +19,23 @@ import (
 // shade (shade.gl) does: the MSL below mirrors that file function by
 // function. Text images go into an atlas texture.
 
-const instFloats = 144 // floats per primitive: 36 float4s
+const instFloats = 160 // floats per primitive: 40 float4s
 
 const atlasSize = 2048
 
-// The instance layout (float4s): 0 kind, corner, border style, has clip;
+// The instance layout (float4s): 0 kind, corner, border style, clips (0,
+// 1 or 2);
 // 1 rect; 2 radii; 3 bounds; 4 clip; 5 clip radii; 6 matrix; 7 clip
 // matrix; 8 border, blur, opacity, blend; 9 borders per side; 10 sides,
 // color image; 11 atlas rect; 12-23 fill; 24-35 border paint. A paint:
 // kind, n, a, b; c, d, repeat, oklab; stops 0-3; stops 4-7; colors 0-7.
+// 36 the second clip; 37 its radii; 38 its matrix; 39 the paint box
+// (its width 0: none).
 const shaderSource = `
 #include <metal_stdlib>
 using namespace metal;
 
-struct Inst { float4 v[36]; };
+struct Inst { float4 v[40]; };
 struct Uniforms { float2 size; float scale; float time; };
 struct VOut { float4 pos [[position]]; float2 pt; uint inst [[flat]]; };
 struct FOut { float4 c [[color(0), raster_order_group(0)]]; };
@@ -307,6 +310,38 @@ float4 blendPix(int mode, float4 s, float4 d) {
 	return float4((1.0 - d.a) * s.rgb + (1.0 - s.a) * d.rgb + s.a * d.a * b, s.a + d.a * (1.0 - s.a));
 }
 
+// paintAt and paintHalf are where pt is in the box the fill spans, and
+// its half size: the primitive's own (l, h), or its paint box (v[39]).
+float2 paintAt(const device Inst& I, float2 pt, float2 l) {
+	float4 b = I.v[39];
+	if (b.z <= 0.0) return l;
+	return toLocal(pt - (b.xy + b.zw / 2.0), mat(I.v[6]));
+}
+
+float2 paintHalf(const device Inst& I, float2 h) {
+	float4 b = I.v[39];
+	return b.z > 0.0 ? b.zw / 2.0 : h;
+}
+
+// clipsAt returns how much of the pixel at pt the primitive's clips
+// cover (shade.gl's shade, its clips).
+float clipsAt(const device Inst& I, float2 pt, float aa) {
+	float cov = 1.0;
+	if (I.v[0].w > 0.5) {
+		float4 cl = I.v[4];
+		float2 ch = cl.zw / 2.0;
+		float2 q = toLocal(pt - (cl.xy + ch), mat(I.v[7]));
+		cov = clamp01(0.5 - sdBox(q, ch, cornerRadii(I.v[5], ch), 0) / aa);
+	}
+	if (I.v[0].w > 1.5) {
+		float4 cl = I.v[36];
+		float2 ch = cl.zw / 2.0;
+		float2 q = toLocal(pt - (cl.xy + ch), mat(I.v[38]));
+		cov *= clamp01(0.5 - sdBox(q, ch, cornerRadii(I.v[37], ch), 0) / aa);
+	}
+	return cov;
+}
+
 fragment FOut fmain(VOut in [[stage_in]], const device Inst* insts [[buffer(0)]], constant Uniforms& u [[buffer(1)]],
 		texture2d<float> atlas [[texture(0)]], texture2d<float> colors [[texture(1)]],
 		float4 dst [[color(0), raster_order_group(0)]]) {
@@ -316,15 +351,8 @@ fragment FOut fmain(VOut in [[stage_in]], const device Inst* insts [[buffer(0)]]
 	float2 pt = in.pt;
 	float aa = 1.0 / u.scale;
 	int kind = int(I.v[0].x), corner = int(I.v[0].y), bstyle = int(I.v[0].z);
-	float clipCov = 1.0;
-	if (I.v[0].w > 0.5) {
-		float4 cl = I.v[4];
-		float2 ch = cl.zw / 2.0;
-		float2 q = toLocal(pt - (cl.xy + ch), mat(I.v[7]));
-		float dc = sdBox(q, ch, cornerRadii(I.v[5], ch), 0);
-		clipCov = clamp01(0.5 - dc / aa);
-		if (clipCov <= 0.0) return out;
-	}
+	float clipCov = clipsAt(I, pt, aa);
+	if (clipCov <= 0.0) return out;
 	float4 rect = I.v[1];
 	float2 h = rect.zw / 2.0;
 	float2 l = toLocal(pt - (rect.xy + h), mat(I.v[6]));
@@ -335,7 +363,7 @@ fragment FOut fmain(VOut in [[stage_in]], const device Inst* insts [[buffer(0)]]
 	if (kind == 0) {
 		float d = sdBox(l, h, r, corner);
 		float cov = clamp01(0.5 - d / aa);
-		col = shadePaint(I, 12, l, h, u.time) * cov;
+		col = shadePaint(I, 12, paintAt(I, pt, l), paintHalf(I, h), u.time) * cov;
 		if (I.v[10].x > 0.5) {
 			col = sideBorders(I, col, l, h, r, cov, aa, corner);
 		} else if (border > 0.0 && I.v[24].x > 0.5) {
@@ -368,6 +396,7 @@ fragment FOut fmain(VOut in [[stage_in]], const device Inst* insts [[buffer(0)]]
 		float4 uv = I.v[11];
 		float2 at = uv.xy + f * (uv.zw - uv.xy);
 		if (I.v[10].y > 0.5) col = colors.sample(smp, at) * I.v[16].a;
+		else if (I.v[39].z > 0.0) col = shadePaint(I, 12, paintAt(I, pt, l), paintHalf(I, h), u.time) * atlas.sample(smp, at).r;
 		else col = I.v[16] * atlas.sample(smp, at).r;
 	}
 	col *= clipCov * opacity;
@@ -391,13 +420,7 @@ float4 applyMatrix(constant float* m, float4 c) {
 // maskAt: how much of the pixel a group's box (if shaped) and mask, and
 // its clip, cover.
 float maskAt(const device Inst& I, float2 pt, float aa, float t) {
-	float cov = 1.0;
-	if (I.v[0].w > 0.5) {
-		float4 cl = I.v[4];
-		float2 ch = cl.zw / 2.0;
-		float2 q = toLocal(pt - (cl.xy + ch), mat(I.v[7]));
-		cov = clamp01(0.5 - sdBox(q, ch, cornerRadii(I.v[5], ch), 0) / aa);
-	}
+	float cov = clipsAt(I, pt, aa);
 	bool backdrop = I.v[10].w > 2.5;
 	if (I.v[10].z > 0.5 || backdrop) {
 		float4 rect = I.v[1];
@@ -726,7 +749,7 @@ struct MetalRenderer {
 		d[0] = f32(kind)
 		d[1] = f32(p.corner)
 		d[2] = f32(p.borderStyle)
-		d[3] = switch { case p.hasClip: 1.0; default: 0.0 }
+		d[3] = switch { case p.hasClip && p.hasClip2: 2.0; case p.hasClip: 1.0; default: 0.0 }
 		d[4] = f32(p.x)
 		d[5] = f32(p.y)
 		d[6] = f32(p.w)
@@ -758,6 +781,19 @@ struct MetalRenderer {
 		d[40] = switch { case p.sides: 1.0; default: 0.0 }
 		encodePaint(d[48:96], &p.fill)
 		encodePaint(d[96:144], &p.borderPaint)
+		if p.hasPaintBox {
+			for i in 4 {
+				d[156 + i] = f32(p.paintBox[i])
+			}
+		}
+		if p.hasClip2 {
+			val c2m = mat(p.clip2M)
+			for i in 4 {
+				d[144 + i] = f32(p.clip2[i])
+				d[148 + i] = f32(p.clip2Radii[i])
+				d[152 + i] = f32(c2m[i])
+			}
+		}
 		if val Some(img) = p.image {
 			d[41] = switch { case img.color: 1.0; default: 0.0 }
 			if val Some(s) = self.atlasOf(img).slots.get(img.id) {

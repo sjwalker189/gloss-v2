@@ -166,7 +166,8 @@ Renderers use keys to offer services, such as `html.location` and
       `shadow(s)`, `opacity`, `dx`, `dy`, `scale`, `rotate`;
     - layout: `width`, `height`, `minWidth`, `maxWidth`, `grow`, `z`
       (drawn above siblings of lower `z`);
-    - animation: `transition`, `enter`, `exit`;
+    - animation: `transition`, `layoutTransition`, `enter`, `exit`,
+      `animation`;
     - accessibility: `label`, `disabled`.
 
     The controls are drawn in a `Theme` (`light`, `dark`), set through
@@ -178,6 +179,22 @@ Renderers use keys to offer services, such as `html.location` and
     the layout. Presses ripple, and the controls animate their own states:
     the tick, the switch's knob, the segment's highlight, the progress bar,
     the focus ring and the menu.
+    - `layoutTransition` glides an element to where layout moves it (a
+      reordered row, one pushed by an insertion or a collapse), from where
+      it shows; scrolling and moving parents don't start it.
+    - Keyframe `animation`s play `Look`s. Their transform and opacity run
+      on the render thread. Their paint (`fill`, `borderFill`, `border`,
+      `radius`, `shadows`, text `color`), which replaces the element's,
+      runs on the main thread. Each keyframe can have its own easing;
+      `Steps(n)` ticks; `paused` holds an animation where it is. Enter and
+      exit looks can set paint too.
+  - **Motion and contrast.** `useReducedMotion()` and
+    `useIncreasedContrast()` follow macOS's accessibility display
+    settings, and apps can set them. With motion reduced, movement and
+    size changes and layout transitions are immediate, enter and exit
+    looks only fade, and animated effects hold still (a shimmer goes on).
+    With contrast increased, the theme is drawn `contrasted()` and the
+    focus ring is wider.
   - **Accessibility.** `access.gl` makes a tree of roles, names, values,
     states and actions from the elements:
     - controls, and texts and headings;
@@ -286,7 +303,10 @@ reusable set of them.
 | `mask` | `mask`: a fill whose alpha masks the element |
 | `transform`, `transform-origin` | `dx`, `dy`, `scale`, `rotate`, `skewX`, `skewY` (children inherit them); `origin` |
 | `transition` | `transition`; `transitions` per channel (`on(Channel.Opacity, …)`); easings `Bezier` (cubic-bezier), `SpringOf` (physical, keeping velocity) |
-| `@keyframes`, `animation` | `animation`: keyframes of transform and opacity, iterations or forever, alternating (`spin`, `pulse`); played on the render thread |
+| `@keyframes`, `animation` | `animation`: keyframes of transform and opacity (on the render thread) and of fill, border, radius, shadows and text color; iterations or forever, alternating, per-keyframe easing, `paused` (`animation-play-state`); `spin`, `pulse` |
+| `steps()` | `Easing.Steps(n)` |
+| View Transitions, FLIP | `layoutTransition`: elements glide to their new places in layout |
+| `prefers-reduced-motion`, `prefers-contrast` | `useReducedMotion()`, `useIncreasedContrast()`: the system's settings, applied by the renderer too |
 | `@starting-style`, exits | `enter`, `exit` (`rise`, `pop`, `fade`, `collapse`) |
 | `:hover`, `:focus`, `:active` | `hover`, `focusStyle`, `pressed`: Sheets applied in the state, animated |
 | classes | `sheet`: a Sheet applied before the element's own properties |
@@ -296,6 +316,9 @@ reusable set of them.
 | `position` | `position` (relative, absolute, fixed, sticky) with `top`, `right`, `bottom`, `left`; `z` |
 | `overflow` | `clip`; Scroll (`horizontal`, `both`, `snap`, `bounce`) |
 | fonts and text | `size`, `weight`, `bold`, `italic`, `family`, `font` (by name), `tracking`, `color`; Text `wrap`, `align` (start, center, end, justify), `lineHeight`, `maxLines` (ellipsis), `underline`, `strike`, `textShadow`, `selectable`; `Span`s within a Text (styled runs; with `onPress`, links) |
+| `text-decoration` | `underline`, `overline`, `strike`; `decorationStyle` (solid, double, dotted, dashed, wavy), `decorationColor`, `decorationThickness` |
+| `background-clip: text` | `textFill`: a gradient or effect across the whole text |
+| `text-transform` | `textTransform` (upper, lower, capitalize) |
 | `cursor`, `pointer-events` | `cursor`, `pointerEvents` |
 | `prefers-color-scheme` | windows follow the system's appearance (`useSystemDark()`); `useTheme()` sets the theme |
 | `<img>` | `Image` (`src`, `fit`: cover, contain, stretch) |
@@ -335,10 +358,13 @@ Tags resolve by scope like any other name.
   - Windows are macOS's only, on arm64. Other platforms compile the core,
     with plain fonts, and `run` returns an error.
   - A TextArea scrolls to follow the caret, not with the wheel.
-  - A clip inside a turned (rotated or skewed) element is its own box
-    only, not intersected with its ancestors' clips.
-  - Keyframes animate transform and opacity only. There is no `:hover`
-    on selectors (no selectors): state sheets are per element.
+  - Clips in three or more frames (nested inside differently turned
+    elements) keep the inner two: the outermost is dropped.
+  - Keyframes of paint and layout transitions draw on the main thread
+    (as browsers draw colour animations). A layout transition moves an
+    element; a change of its size is immediate.
+  - There is no `:hover` on selectors (no selectors): state sheets are
+    per element.
   - Text is laid out left to right: no bidirectional wrapping or carets.
   - Calls from C into Gloss must come from a thread inside a call into C,
     as AppKit's do.

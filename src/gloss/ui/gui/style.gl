@@ -4,7 +4,11 @@
 
 package gui
 
-import "math"
+import (
+	"math"
+	"strings"
+	"unicode"
+)
 
 // A Color is a color in sRGB, not premultiplied. The zero Color is
 // transparent.
@@ -261,6 +265,8 @@ pub enum Easing {
 	// its duration is how long it takes to settle, and a change that
 	// interrupts it keeps its velocity.
 	SpringOf(f64, f64)
+	// Steps jumps in n equal steps, each at its end (CSS's steps(n)).
+	Steps(int)
 }
 
 // ease applies the easing to t, from 0 to 1.
@@ -282,6 +288,7 @@ fn easeAt(e Easing, t, dur, v0 f64) f64 {
 		Bounce => bounce(x),
 		Bezier(x1, y1, x2, y2) => bezier(x1, y1, x2, y2, x),
 		SpringOf(k, c) => switch { case x >= 1: 1.0; default: 1 - springX(k, c, -v0, x * dur) },
+		Steps(n) => switch { case n <= 0 || x >= 1: x; default: math.floor(x * f64(n)) / f64(n) },
 	}
 }
 
@@ -384,16 +391,20 @@ pub fn on(c Channel, t Transition) Timing {
 	return Timing(channel: c, transition: t)
 }
 
-// A Keyframe is a look at a point of an animation, from 0 to 1.
+// A Keyframe is a look at a point of an animation, from 0 to 1, and the
+// easing from it to the next (the animation's, if None).
 pub struct Keyframe {
-	pub at   f64
-	pub look Look
+	pub at     f64
+	pub look   Look
+	pub easing ?Easing
 }
 
-// An Animation plays keyframes (of transform and opacity, relative to
-// the element's looks) over a duration, iterations times (0: forever),
-// alternating direction if alternate; easing applies between keyframes.
-// It runs on the render thread.
+// An Animation plays keyframes over a duration, iterations times (0:
+// forever), alternating direction if alternate; easing applies between
+// keyframes. Their transform and opacity, relative to the element's
+// looks, run on the render thread; their paint (fill, border, radius,
+// shadows, text color), which replaces the element's, on the main
+// thread. A paused animation stays where it is until resumed.
 pub struct Animation {
 	pub keyframes  List<Keyframe>
 	pub duration   f64
@@ -401,6 +412,7 @@ pub struct Animation {
 	pub alternate  bool
 	pub easing     Easing
 	pub delay      f64
+	pub paused     bool
 
 	// lookAt returns the animation's look t seconds after it started,
 	// relative to the element's.
@@ -409,6 +421,42 @@ pub struct Animation {
 		if len(ks) == 0 || self.duration <= 0 {
 			return Look(opacity: 1, scale: 1)
 		}
+		val a, b, k = self.segment(t)
+		return mixLookOf(ks[a].look, ks[b].look, k)
+	}
+
+	// paintAt returns the element's looks base with the animation's paint
+	// t seconds after it started.
+	fn paintAt(t f64, base Visual) Visual {
+		val ks = self.keyframes
+		if len(ks) == 0 || self.duration <= 0 {
+			return base
+		}
+		val a, b, k = self.segment(t)
+		return mixVisual(looked(base, ks[a].look), looked(base, ks[b].look), k)
+	}
+
+	// paints reports whether a keyframe sets some paint.
+	fn paints() bool {
+		return self.keyframes.any(k => k.look.paints())
+	}
+
+	// paintsChannel reports whether a keyframe sets paint of the channel
+	// (0 fill, 1 border and corners, 2 shadows, 5 text color).
+	fn paintsChannel(ch int) bool {
+		return self.keyframes.any(k => switch ch {
+		case 0: k.look.fill.isSome() || k.look.borderFill.isSome()
+		case 1: k.look.border.isSome() || k.look.radius.isSome()
+		case 2: k.look.shadows.isSome()
+		case 5: k.look.color.isSome()
+		default: false
+		})
+	}
+
+	// segment returns the keyframes the animation is between t seconds
+	// after it started, and how far from the first to the second, eased.
+	fn segment(t f64) (int, int, f64) {
+		val ks = self.keyframes
 		val p = math.max(0, (t - self.delay) / self.duration)
 		var it = math.floor(p)
 		var f = p - it
@@ -420,16 +468,16 @@ pub struct Animation {
 			f = 1 - f
 		}
 		if f <= ks[0].at {
-			return ks[0].look
+			return 0, 0, 0
 		}
 		for var i = 1; i < len(ks); i++ {
 			if f <= ks[i].at {
 				val span = ks[i].at - ks[i - 1].at
 				val local = switch { case span <= 0: 1.0; default: (f - ks[i - 1].at) / span }
-				return mixLookOf(ks[i - 1].look, ks[i].look, easeAt(self.easing, local, 1, 0))
+				return i - 1, i, easeAt(ks[i - 1].easing ?? self.easing, local, 1, 0)
 			}
 		}
-		return ks[len(ks) - 1].look
+		return len(ks) - 1, len(ks) - 1, 0
 	}
 
 	// end returns when it ends, t seconds after it started (or a very
@@ -487,13 +535,27 @@ pub fn transition(duration f64) Transition {
 // A Look is a change of a box's looks that it enters from or leaves to,
 // animated by its transition: an element with enter appears from it, and
 // one with exit is removed after animating to it.
+//
+// Its paint, when set, replaces the element's: a keyframe or an enter
+// look can change colors, borders, corners and shadows too.
 pub struct Look {
-	pub opacity  f64 // multiplied: 0 is invisible, 1 as is
-	pub dx       f64
-	pub dy       f64
-	pub scale    f64  // multiplied
-	pub rotate   f64  // degrees
-	pub collapse bool // the element's size shrinks to nothing
+	pub opacity    f64 // multiplied: 0 is invisible, 1 as is
+	pub dx         f64
+	pub dy         f64
+	pub scale      f64  // multiplied
+	pub rotate     f64  // degrees
+	pub collapse   bool // the element's size shrinks to nothing
+	pub fill       ?Fill
+	pub borderFill ?Fill
+	pub border     ?f64
+	pub radius     ?f64
+	pub shadows    ?List<Shadow>
+	pub color      ?Color // the text's
+
+	// paints reports whether the look sets some paint.
+	fn paints() bool {
+		return self.fill.isSome() || self.borderFill.isSome() || self.border.isSome() || self.radius.isSome() || self.shadows.isSome() || self.color.isSome()
+	}
 }
 
 // fade is a Look entering or leaving invisible.
@@ -769,6 +831,50 @@ pub enum Fit {
 }
 
 // TextAlign is how lines of text sit in their box.
+// A LineStyle is how a text decoration's line is drawn.
+pub enum LineStyle {
+	Solid
+	Double
+	Dotted
+	Dashed
+	Wavy
+}
+
+// A TextTransform changes the case of text as it is shown (CSS's
+// text-transform).
+pub enum TextTransform {
+	AsWritten
+	Upper
+	Lower
+	Capitalize // each word's first letter
+}
+
+// transformText returns s in the case t shows it in.
+fn transformText(s string, t TextTransform) string {
+	if t == TextTransform.Upper {
+		return strings.toUpper(s)
+	}
+	if t == TextTransform.Lower {
+		return strings.toLower(s)
+	}
+	if t != TextTransform.Capitalize {
+		return s
+	}
+	val rs = []rune(s)
+	var start = true
+	for i in len(rs) {
+		if unicode.isLetter(rs[i]) {
+			if start {
+				rs[i] = unicode.toUpper(rs[i])
+			}
+			start = false
+		} else {
+			start = unicode.isSpace(rs[i]) || rs[i] == '-'
+		}
+	}
+	return string(rs)
+}
+
 pub enum TextAlign {
 	Start
 	Center
