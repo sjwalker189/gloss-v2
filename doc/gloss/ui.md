@@ -292,6 +292,18 @@ Renderers use keys to offer services, such as `html.location` and
     - `ColorPicker`: a swatch opening a saturation-and-value square and
       a hue bar (both dragged), a hex field and swatches.
 
+  - **Pointers.** A pointer is a mouse, a finger or a pen; controls
+    behave the same under each.
+    - A Box's `onPointer` gets every event of a pointer pressed on it,
+      captured to the release: its kind, phase, position in the box,
+      pressure and a pen's tilt. On macOS, tablet events are pens
+      (`setPointerDetail`).
+    - Platforms with touch screens call `App.touch(id, phase, x, y)`:
+      - a tap clicks;
+      - a drag pans the scroll under it and flings on when let go,
+        slowing, or drags a slider or handle;
+      - a long press (0.5s) is a secondary click.
+
     Every element also takes the ARIA-like `accessibleRole`,
     `selectedState`, `expandedState` and `focusable` (a container
     taking the keys, or `focusable={false}`: pressed but not a Tab
@@ -521,6 +533,8 @@ Tags resolve by scope like any other name.
     `setHyphenation`. For English, TeX's `hyph-en-us.tex` (permissive
     licence) has the patterns and exceptions in its format. Bundling it,
     as `gloss/ui/gui/hyphen/en`, is pending a decision.
+  - Touch is one finger at a time: pinching and rotating, and the
+    trackpad's gestures (macOS completeness), aren't read yet.
   - Calls from C into Gloss must come from a thread inside a call into C,
     as AppKit's do.
 - **Hydration.** The HTML parser must build the tree the server has:

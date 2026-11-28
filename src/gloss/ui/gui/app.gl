@@ -143,6 +143,9 @@ pub struct App {
 				menusPointerMove(s, x, y)
 				return
 			}
+			if val Some(pt) = s.captured {
+				sendPointer(pt, PointerPhase.Move, x, y, s.detail, 0)
+			}
 			// A toast under the pointer waits.
 			val th_ = s.toastAt(x, y)
 			val hoverId = switch { case th_.isSome(): s.toasts[th_.unwrap(ToastBox()).i].id; default: 0 }
@@ -239,6 +242,11 @@ pub struct App {
 			if len(s.menus) > 0 {
 				menusPointerDown(s, x, y)
 				return
+			}
+			// A drawing surface: the press is its, to the release.
+			if val Some(pt) = pointerTarget(self.root, x, y) {
+				s.captured = Some(pt)
+				sendPointer(pt, PointerPhase.Down, x, y, s.detail, 0)
 			}
 			// A toast: its action, or else dismissed.
 			if val Some(tb) = s.toastAt(x, y) {
@@ -363,6 +371,10 @@ pub struct App {
 				}
 			}
 			s.drag = None
+			if val Some(pt) = s.captured {
+				s.captured = None
+				sendPointer(pt, PointerPhase.Up, x, y, s.detail, 0)
+			}
 			for x in self.pressing {
 				x.pressOn = false
 				x.stateChanged()
@@ -439,6 +451,116 @@ pub struct App {
 			return
 		}
 		s.relayout()
+	}
+
+	// setPointerDetail tells the interface what the pointer's next events
+	// are of: a mouse, or a pen with its pressure and tilt (the platform's
+	// tablet events).
+	pub mut fn setPointerDetail(kind PointerKind, pressure, tiltX, tiltY f64) {
+		self.screen.detail = PointerDetail(kind: kind, pressure: pressure, tiltX: tiltX, tiltY: tiltY)
+	}
+
+	// touch handles a finger: down, moving, up (or cancelled), id telling
+	// fingers apart. A tap clicks; a drag pans the scroll under it,
+	// flinging on when let go, or drags a slider or handle; a long press
+	// (see Screen.tickLongPresses) is a secondary click. onPointer sees
+	// the finger too.
+	pub mut fn touch(id int, phase PointerPhase, x, y f64) {
+		self.syncScroll()
+		val s = self.screen
+		val d = PointerDetail(kind: PointerKind.Touch, pressure: 1, tiltX: 0, tiltY: 0)
+		val i = s.touches.findIndex(t => t.id == id)
+		match phase {
+			Down => {
+				ui.current().batch(() => {
+					s.tip = None
+					s.flings.clear()
+					s.touches.push(Touch(id: id, x0: x, y0: y, x: x, y: y, t0: s.now, mode: 0, scroll: None, vx: 0, vy: 0, lastT: s.now))
+					s.wakeAt(s.now + longPress)
+					if val Some(pt) = pointerTarget(self.root, x, y) {
+						s.captured = Some(pt)
+						sendPointer(pt, PointerPhase.Down, x, y, d, id)
+					}
+				})
+			},
+			Move => {
+				if i < 0 {
+					return
+				}
+				var t = s.touches[i]
+				ui.current().batch(() => {
+					if val Some(pt) = s.captured {
+						sendPointer(pt, PointerPhase.Move, x, y, d, id)
+					}
+					if t.mode == 0 && math.hypot(x - t.x0, y - t.y0) > touchSlop {
+						// Decided: a slider or handle drags; else the scroll pans.
+						val target = hitAll(self.root, t.x0, t.y0)
+						val drags = target.map(e => e.role == Role.Slider || e.onDrag.isSome()) ?? false
+						if drags {
+							t.mode = 2
+							self.pointerDown(t.x0, t.y0)
+						} else if val Some(sc) = scrollAtAll(self.root, t.x0, t.y0) {
+							t.mode = 1
+							t.scroll = Some(sc)
+						} else {
+							t.mode = 4 // nothing to do with it
+						}
+					}
+					if t.mode == 1 {
+						if val Some(sc) = t.scroll {
+							val dt = math.max(1e-3, s.now - t.lastT)
+							val dy = y - t.y
+							val most = math.max(0, sc.contentH - sc.h)
+							sc.scrollY = clamp(sc.scrollY - dy, 0, most)
+							sc.scrollT = s.now
+							t.vy = 0.6 * t.vy + 0.4 * (-dy / dt)
+							s.relayout()
+						}
+					} else if t.mode == 2 {
+						self.pointerMove(x, y)
+					}
+					t.x = x
+					t.y = y
+					t.lastT = s.now
+				})
+				s.touches[i] = t
+			},
+			Up | Cancel => {
+				if i < 0 {
+					return
+				}
+				val t = s.touches[i]
+				s.touches.removeAt(i)
+				ui.current().batch(() => {
+					if val Some(pt) = s.captured {
+						s.captured = None
+						sendPointer(pt, phase, x, y, d, id)
+					}
+				})
+				if phase == PointerPhase.Cancel {
+					if t.mode == 2 {
+						self.pointerUp(x, y)
+					}
+					return
+				}
+				match t.mode {
+					0 => {
+						// A tap: a click where it started.
+						self.pointerDown(t.x0, t.y0)
+						self.pointerUp(t.x0, t.y0)
+					},
+					1 => if val Some(sc) = t.scroll {
+						// Flung: on it goes, slowing.
+						if math.abs(t.vy) > 50 {
+							s.flings.push((sc, t.vy))
+							s.relayout()
+						}
+					},
+					2 => self.pointerUp(x, y),
+					_ => {},
+				}
+			},
+		}
 	}
 
 	// contextClick handles a secondary click (or a control-click) at (x,
@@ -549,7 +671,7 @@ pub struct App {
 		for _ in 600 {
 			self.layoutNow()
 			self.screen.tick(self.screen.now + 1.0 / 60)
-			if len(self.screen.animating) == 0 && !self.screen.themeAnim {
+			if len(self.screen.animating) == 0 && !self.screen.themeAnim && len(self.screen.flings) == 0 {
 				return
 			}
 		}
