@@ -56,6 +56,24 @@ struct WaylandPlatform {
 	debug       bool
 	serial      u32  // the last input event's (a selection or drag needs one)
 	data        Data // the clipboard, primary selection and drags
+	ime         Ime  // text-input-v3: input methods
+}
+
+// Ime is text-input-v3's state: the text input object, the surface it
+// entered, whether it's enabled (and where the caret was told to be),
+// and what the input method sent since its last done.
+struct Ime {
+	manager   u32
+	input     u32
+	surface   u32
+	enabled   bool
+	rect      (int, int, int, int)
+	commits   u32
+	preedit   string
+	commit    string
+	hasCommit bool
+	before    int // bytes to delete before the caret, and after
+	after     int
 }
 
 // A WlWindow is a window: its surface and roles, its size and scale, its
@@ -110,9 +128,11 @@ fn newPlatform() ?Platform {
 	val p = &WaylandPlatform(conn: conn, compositor: 0, compVersion: 0, shm: 0, wmBase: 0, seat: 0, cursorShape: 0, decorations: 0, outputs: {},
 		pointer: 0, keyboard: 0, cursorDev: 0, xkbLibs: switch { case ok: Some(libs); default: None }, keymap: None, windows: [], over: None, focus: None,
 		px: 0, py: 0, enterSerial: 0, buttons: 0, scrolling: false, repeatRate: 25, repeatDelay: 600, repeatKey: 0, repeatAt: 0, start: time.now(),
-		debug: os.env("GLOSS_GUI_DEBUG").isSome(), serial: 0, data: newData())
+		debug: os.env("GLOSS_GUI_DEBUG").isSome(), serial: 0, data: newData(),
+		ime: Ime(manager: 0, input: 0, surface: 0, enabled: false, rect: (0, 0, 0, 0), commits: 0, preedit: "", commit: "", hasCommit: false, before: 0, after: 0))
 	p.bindGlobals()
 	p.startData()
+	p.startIme()
 	if p.compositor == 0 || p.shm == 0 || p.wmBase == 0 {
 		fmt.eprintln("gui: the Wayland compositor lacks wl_compositor, wl_shm or xdg_wm_base")
 		conn.close()
@@ -181,6 +201,7 @@ extend WaylandPlatform {
 				},
 				"wp_cursor_shape_manager_v1" => { self.cursorShape = self.bind(reg, name, iface, 1, (_ int, _ *wayland.Reader) => {}) },
 				"zxdg_decoration_manager_v1" => { self.decorations = self.bind(reg, name, iface, 1, (_ int, _ *wayland.Reader) => {}) },
+				"zwp_text_input_manager_v3" => { self.ime.manager = self.bind(reg, name, iface, 1, (_ int, _ *wayland.Reader) => {}) },
 				"wl_data_device_manager" => { self.data.manager = self.bind(reg, name, iface, min(v, 3), (_ int, _ *wayland.Reader) => {}) },
 				"zwp_primary_selection_device_manager_v1" => { self.data.primaryManager = self.bind(reg, name, iface, 1, (_ int, _ *wayland.Reader) => {}) },
 				_ => {},
@@ -613,6 +634,120 @@ extend WaylandPlatform {
 	}
 }
 
+extend WaylandPlatform {
+	// startIme gets the seat's text input.
+	mut fn startIme() {
+		if self.ime.manager == 0 || self.seat == 0 {
+			return
+		}
+		self.ime.input = self.conn.newId((op int, r *wayland.Reader) => self.imeEvent(op, r))
+		self.conn.send(self.ime.manager, 1, wayland.args().u32(self.ime.input).u32(self.seat)) // get_text_input
+	}
+
+	// imeEvent: the input method's preedit, commits and deletions,
+	// applied together at done.
+	mut fn imeEvent(op int, r *wayland.Reader) {
+		if self.debug {
+			fmt.eprintf("gui: text input event %d\n", op)
+		}
+		match op {
+			0 => { self.ime.surface = r.u32() }, // enter
+			1 => { // leave
+				r.u32()
+				self.ime.surface = 0
+				self.ime.enabled = false
+			},
+			2 => { // preedit_string(text, cursor_begin, cursor_end)
+				self.ime.preedit = r.str()
+			},
+			3 => { // commit_string(text)
+				self.ime.commit = r.str()
+				self.ime.hasCommit = true
+			},
+			4 => { // delete_surrounding_text(before, after)
+				self.ime.before = int(r.u32())
+				self.ime.after = int(r.u32())
+			},
+			5 => { // done(serial)
+				r.u32()
+				if val Some(w) = self.windowOf(self.ime.surface) {
+					val a = w.app
+					if self.ime.before > 0 || self.ime.after > 0 {
+						deleteAround(a, self.ime.before, self.ime.after)
+					}
+					if self.ime.hasCommit {
+						a.insertText(self.ime.commit)
+					}
+					a.setMarked(self.ime.preedit)
+				}
+				self.ime.preedit = ""
+				self.ime.commit = ""
+				self.ime.hasCommit = false
+				self.ime.before = 0
+				self.ime.after = 0
+			},
+			_ => {},
+		}
+	}
+
+	// updateIme enables the text input while a field of the window it
+	// entered has the focus, and tells it where the caret is.
+	mut fn updateIme(w *WlWindow) {
+		if self.ime.input == 0 || self.ime.surface != w.surface {
+			return
+		}
+		val want = w.app.focusedInput()
+		if want {
+			val x, y, cw, ch = w.app.caretRect()
+			val rect = (int(x), int(y), max(1, int(cw)), max(1, int(ch)))
+			if !self.ime.enabled || rect != self.ime.rect {
+				if !self.ime.enabled {
+					self.conn.send(self.ime.input, 1, wayland.args()) // enable
+					self.conn.send(self.ime.input, 5, wayland.args().u32(0).u32(0)) // set_content_type(none, normal)
+				}
+				self.conn.send(self.ime.input, 6, wayland.args().i32(rect.0).i32(rect.1).i32(rect.2).i32(rect.3)) // set_cursor_rectangle
+				self.conn.send(self.ime.input, 7, wayland.args()) // commit
+				self.ime.enabled = true
+				self.ime.rect = rect
+			}
+		} else if self.ime.enabled {
+			self.conn.send(self.ime.input, 2, wayland.args()) // disable
+			self.conn.send(self.ime.input, 7, wayland.args()) // commit
+			self.ime.enabled = false
+		}
+	}
+}
+
+// deleteAround deletes bytes of text around the focused field's caret
+// (an input method's correction), as runes.
+fn deleteAround(a *App, before, after int) {
+	if val Some(f) = a.screen.focus {
+		if f.role != Role.Input {
+			return
+		}
+		val rs = []rune(f.text)
+		var lo = f.caret
+		var n = 0
+		for lo > 0 && n < before {
+			lo--
+			n += utf8Len(rs[lo])
+		}
+		var hi = f.caret
+		n = 0
+		for hi < len(rs) && n < after {
+			n += utf8Len(rs[hi])
+			hi++
+		}
+		if lo < hi {
+			ui.current().batch(() => {
+				f.anchor = lo
+				f.caret = hi
+				edit(f, "")
+			})
+		}
+	}
+}
+
 // A WlWindow is Wayland's Surface.
 extend WlWindow {
 	fn mounted() *App {
@@ -681,6 +816,7 @@ extend WlWindow {
 				self.p.setCursor(c)
 			}
 		}
+		self.p.updateIme(self)
 		// What is newly selected is the primary selection.
 		val sel = selectedText(a)
 		if sel != self.selected {

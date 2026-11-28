@@ -172,16 +172,23 @@ Renderers use keys to offer services, such as `html.location` and
     - drags from other programs reach `onDrop`: a `text/uri-list` as
       file paths, or text. `dragData` drags out through `start_drag`.
       This path isn't tested automatically yet.
+    - input methods speak text-input-v3. The text input is enabled
+      while a field of the window has the focus, with the caret's
+      rectangle for the candidate window. The input method's preedit is
+      the field's marked text. Its commits are inserted, and its
+      deletions of the text around the caret applied, at each `done`.
 
     Not yet: fractional scaling, cursor themes for compositors without
     cursor-shape-v1, client-side decorations (GNOME draws none for
-    clients), the dialogs (they need the desktop portal), input methods,
-    and a GPU renderer.
+    clients), the dialogs (they need the desktop portal), and a GPU
+    renderer.
     `misc/gloss/ui/linux/wayland.sh [arm64|amd64]` runs a test app on a
     headless sway in a container. It types into the app by a virtual
     keyboard (wtype), clicks by a virtual pointer (`linux/vptr`), and
     checks both arrived. It also checks the clipboard both ways, and
-    the primary selection, against wl-clipboard.
+    the primary selection, against wl-clipboard. An input method in
+    Gloss (`linux/ime`, input-method-v2) composes and commits text into
+    a field.
   - **Fonts on Linux.** `text_linux.gl` is the desktop's fonts, through
     `gloss/sys/fontlib`. That package dlopens FreeType, HarfBuzz and
     fontconfig when text is first measured; without them, the fonts are
