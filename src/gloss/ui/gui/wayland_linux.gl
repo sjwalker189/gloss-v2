@@ -102,6 +102,10 @@ struct WlWindow {
 	cursor      Cursor
 	primary     bool
 	first       bool
+	csd         *CsdState // its decorations (when it draws them)
+	pendingMax  bool
+	edge        int  // the edges the pointer is on, to resize (decorated)
+	cursorStale bool // the cursor must be set again
 	title       string
 	lastW       int
 	selected    string // its selection, as last offered
@@ -300,6 +304,16 @@ extend WaylandPlatform {
 				self.px = r.fixed()
 				self.py = r.fixed()
 				if val Some(w) = self.over {
+					// A decorated window's edges resize it.
+					val edges = w.resizeEdges(self.px, self.py)
+					if edges != w.edge {
+						w.edge = edges
+						if edges != 0 {
+							self.setShape(csdCursor(edges))
+						} else {
+							w.cursorStale = true
+						}
+					}
 					w.app.pointerMove(self.px, self.py)
 				}
 			},
@@ -310,7 +324,10 @@ extend WaylandPlatform {
 				val pressed = r.u32() == 1
 				if val Some(w) = self.over {
 					val shift = self.keymap.map(k => k.active("Shift")) ?? false
-					if button == 0x110 { // BTN_LEFT
+					val edges = w.resizeEdges(self.px, self.py)
+					if button == 0x110 && pressed && edges != 0 && self.seat != 0 {
+						self.conn.send(w.toplevel, 6, wayland.args().u32(self.seat).u32(self.serial).u32(u32(edges))) // resize
+					} else if button == 0x110 { // BTN_LEFT
 						if pressed {
 							w.app.pointerDown(self.px, self.py, shift)
 						} else {
@@ -367,6 +384,13 @@ extend WaylandPlatform {
 				}
 			},
 			_ => {},
+		}
+	}
+
+	// setShape sets a cursor-shape-v1 shape.
+	mut fn setShape(shape int) {
+		if self.cursorDev != 0 {
+			self.conn.send(self.cursorDev, 1, wayland.args().u32(self.enterSerial).u32(u32(shape))) // set_shape
 		}
 	}
 
@@ -523,10 +547,15 @@ extend WaylandPlatform {
 	mut fn open(app fn() Node, o WindowOptions, primary bool) Surface {
 		val wd = switch { case o.width > 0: o.width; default: 640 }
 		val ht = switch { case o.height > 0: o.height; default: 480 }
-		val a = mountWith(app, f64(wd), f64(ht), 1, Options(theme: light, fonts: None, clipboard: Some(Clipboard(&WaylandClipboard(p: self))), followSystem: false))
+		// Decorations: the compositor's where it offers them; ours if it
+		// doesn't, or answers client side (or GLOSS_GUI_CSD asks).
+		val forced = os.env("GLOSS_GUI_CSD").isSome()
+		val csd = &CsdState(on: ui.signal(forced || self.decorations == 0), maximized: ui.signal(false), title: o.title, titleBar: o.titleBar,
+			minimize: () => {}, maximize: () => {}, close: () => {})
+		val a = mountWith(csdFrame(app, csd), f64(wd), f64(ht), 1, Options(theme: light, fonts: None, clipboard: Some(Clipboard(&WaylandClipboard(p: self))), followSystem: false))
 		val w = &WlWindow(p: self, app: a, surface: 0, xdgSurface: 0, toplevel: 0, width: wd, height: ht, pendingW: 0, pendingH: 0, scale: 1, preferred: 0,
 			entered: [], configured: false, closed: false, fullscreen: false, pendingFull: false, frameWait: false, buffers: [], cursor: Cursor.Default,
-			primary: primary, first: true, title: o.title, lastW: 0, selected: "")
+			primary: primary, first: true, csd: csd, pendingMax: false, edge: 0, cursorStale: false, title: o.title, lastW: 0, selected: "")
 		w.surface = self.conn.newId((op int, r *wayland.Reader) => w.surfaceEvent(op, r))
 		self.conn.send(self.compositor, 0, wayland.args().u32(w.surface)) // create_surface
 		w.xdgSurface = self.conn.newId((op int, r *wayland.Reader) => {
@@ -538,6 +567,10 @@ extend WaylandPlatform {
 					w.height = w.pendingH
 				}
 				w.fullscreen = w.pendingFull
+				if w.pendingMax != w.csd.maximized.peek() {
+					val m = w.pendingMax
+					ui.current().batch(() => w.csd.maximized.set(m))
+				}
 				w.configured = true
 				w.app.screen.dirty = true
 			}
@@ -550,12 +583,17 @@ extend WaylandPlatform {
 					w.pendingH = r.i32()
 					val states = r.array()
 					var full = false
+					var maxed = false
 					for var i = 0; i + 4 <= len(states); i += 4 {
 						if states[i] == 2 { // fullscreen
 							full = true
 						}
+						if states[i] == 1 { // maximized
+							maxed = true
+						}
 					}
 					w.pendingFull = full
+					w.pendingMax = maxed
 				},
 				1 => { w.closed = true }, // close
 				_ => {},
@@ -568,10 +606,29 @@ extend WaylandPlatform {
 			self.conn.send(w.toplevel, 8, wayland.args().i32(o.minWidth).i32(o.minHeight)) // set_min_size
 		}
 		if self.decorations != 0 {
-			val deco = self.conn.newId((_ int, _ *wayland.Reader) => {})
+			val deco = self.conn.newId((op int, r *wayland.Reader) => {
+				if op == 0 { // configure(mode): 1 client side, 2 server side
+					val ours = r.u32() == 1 || forced
+					if ours != csd.on.peek() {
+						ui.current().batch(() => csd.on.set(ours))
+					}
+				}
+			})
 			self.conn.send(self.decorations, 1, wayland.args().u32(deco).u32(w.toplevel)) // get_toplevel_decoration
-			self.conn.send(deco, 1, wayland.args().u32(2)) // set_mode(server_side)
+			self.conn.send(deco, 1, wayland.args().u32(u32(switch { case forced: 1; default: 2 }))) // set_mode
 		}
+		csd.minimize = () => self.conn.send(w.toplevel, 13, wayland.args()) // set_minimized
+		csd.maximize = () => self.conn.send(w.toplevel, switch { case csd.maximized.peek(): 10; default: 9 }, wayland.args()) // (un)set_maximized
+		csd.close = () => { w.closed = true }
+		// Pressed on a windowDrag element (the title bar): moved, or
+		// maximized if double-clicked.
+		a.screen.windowDrag = Some((zoom bool) => {
+			if zoom {
+				csd.maximize()
+			} else if self.seat != 0 {
+				self.conn.send(w.toplevel, 5, wayland.args().u32(self.seat).u32(self.serial)) // move
+			}
+		})
 		if o.fullScreen {
 			self.conn.send(w.toplevel, 11, wayland.args().u32(0)) // set_fullscreen
 		}
@@ -771,6 +828,17 @@ fn deleteAround(a *App, before, after int) {
 	}
 }
 
+extend WlWindow {
+	// resizeEdges returns the edges a point is on, if the window draws its
+	// decorations and can be resized there (0: none).
+	fn resizeEdges(x, y f64) int {
+		if !self.csd.on.peek() || self.csd.maximized.peek() || self.fullscreen {
+			return 0
+		}
+		return csdEdges(x, y, f64(self.width), f64(self.height))
+	}
+}
+
 // For the AT-SPI bridge.
 extend WaylandPlatform {
 	fn a11yWindows() List<A11yWindow> {
@@ -857,14 +925,18 @@ extend WlWindow {
 		if f64(self.width) != aw || f64(self.height) != ah || f64(self.scale) != as_ {
 			a.resize(f64(self.width), f64(self.height), f64(self.scale))
 		}
-		a.setWindowState(WindowState(fullScreen: self.fullscreen, key: self.p.focus.map(f => f == self) ?? false, titleBarHeight: 0))
+		// Over a hidden or transparent title bar's content: the buttons'
+		// height.
+		val bar = switch { case self.csd.on.peek() && self.csd.titleBar != TitleBar.Standard: csdBar; default: 0.0 }
+		a.setWindowState(WindowState(fullScreen: self.fullscreen, key: self.p.focus.map(f => f == self) ?? false, titleBarHeight: bar))
 		if a.wake() > 0 && self.now() >= a.wake() {
 			a.screen.dirty = true
 		}
-		if self.p.over.map(o => o == self) ?? false {
+		if (self.p.over.map(o => o == self) ?? false) && self.edge == 0 {
 			val c = a.cursor()
-			if c != self.cursor {
+			if c != self.cursor || self.cursorStale {
 				self.cursor = c
+				self.cursorStale = false
 				self.p.setCursor(c)
 			}
 		}

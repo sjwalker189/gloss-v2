@@ -15,7 +15,7 @@ docker build -q --platform "linux/$arch" --build-arg ARCH="$arch" -t "gloss-wayl
 (cd "$here/vptr" && GOOS=linux GOARCH="$arch" gloss build -o "$out/vptr" .)
 (cd "$here/ime" && GOOS=linux GOARCH="$arch" gloss build -o "$out/ime" .)
 (cd "$here/dnd" && GOOS=linux GOARCH="$arch" gloss build -o "$out/dndhelper" .)
-cp "$here/wayland/sway.sh" "$here/wayland/input.sh" "$here/wayland/clipboard.sh" "$here/wayland/ime.sh" "$here/wayland/vulkan.sh" "$here/wayland/dnd.sh" "$out/"
+cp "$here/wayland/sway.sh" "$here/wayland/input.sh" "$here/wayland/clipboard.sh" "$here/wayland/ime.sh" "$here/wayland/vulkan.sh" "$here/wayland/dnd.sh" "$here/wayland/csd.sh" "$out/"
 got=$(docker run --rm --platform "linux/$arch" -v "$out":/t "gloss-wayland:$arch" /t/sway.sh /t/input.sh | tail -1)
 echo "$got"
 [ "$got" = "name: Gloss! clicks: 2" ] || { echo "FAIL"; exit 1; }
@@ -31,4 +31,7 @@ echo "$vk"
 dnd=$(docker run --rm --platform "linux/$arch" -v "$out":/t "gloss-wayland:$arch" /t/sway.sh /t/dnd.sh | tr '\n' '|')
 echo "$dnd"
 [ "$dnd" = "dropped: hello from dnd|dropped: /tmp/dropped file.txt|received: from gloss|" ] || { echo "FAIL"; exit 1; }
+csd=$(docker run --rm --platform "linux/$arch" -e SWAY_EXTRA='for_window [app_id="gloss"] floating enable' -v "$out":/t "gloss-wayland:$arch" /t/sway.sh /t/csd.sh | tr '\n' '|')
+echo "$csd"
+[ "$csd" = "resized|0|<nil>|" ] || { echo "FAIL"; exit 1; }
 echo PASS

@@ -188,9 +188,20 @@ Renderers use keys to offer services, such as `html.location` and
       modal window of their own. `misc/gloss/ui/linux/dialogs.sh` checks
       them with a stand-in portal (`linux/portal`) on sway and on Xvfb.
 
-    Not yet: fractional scaling, cursor themes for compositors without
-    cursor-shape-v1, and client-side decorations (GNOME draws none for
-    clients).
+    - decorations are the compositor's where it draws them. Where it
+      doesn't (GNOME, any compositor without xdg-decoration, or one
+      that answers "client side"), Gloss draws them (`csd_linux.gl`):
+      - a title bar with the title and buttons to minimize, maximize
+        and close; the bar moves the window (`xdg_toplevel.move`), and
+        a double-click maximizes it;
+      - edges that resize the window (`resize`), with resize cursors;
+      - with a hidden or transparent title bar, only the buttons, over
+        the content's top right, reported as the title bar's height.
+
+      `GLOSS_GUI_CSD=1` forces them.
+
+    Not yet: fractional scaling, and cursor themes for compositors
+    without cursor-shape-v1.
   - **X11.** For desktops without Wayland, `x11_linux.gl` speaks the
     X11 protocol in Gloss (`gloss/sys/x11`: the connection, its cookie
     authentication, requests, and replies matched to them by sequence
@@ -269,7 +280,9 @@ Renderers use keys to offer services, such as `html.location` and
     the primary selection, against wl-clipboard. An input method in
     Gloss (`linux/ime`, input-method-v2) composes and commits text into
     a field. `linux/dnd`, a client that drags text or a file and takes
-    drops, checks drags into the app and out of it.
+    drops, checks drags into the app and out of it. The decorations
+    Gloss draws are checked on a floating window: resized by its edge,
+    moved by its bar, closed by its button.
   - **Fonts on Linux.** `text_linux.gl` is the desktop's fonts, through
     `gloss/sys/fontlib`. That package dlopens FreeType, HarfBuzz and
     fontconfig when text is first measured; without them, the fonts are
