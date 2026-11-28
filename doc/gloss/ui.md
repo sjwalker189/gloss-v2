@@ -258,6 +258,30 @@ Renderers use keys to offer services, such as `html.location` and
     scrolling within it stays on the render thread. With 100,000 rows,
     scrolling to the middle and drawing takes about 2ms. Rows are one
     height.
+  - **Tabs, grids and trees.**
+    - `Tabs`: a strip of tabs and the chosen one's `panel(i)`. Left and
+      Right move between tabs; screen readers see a tab group.
+    - `DataGrid`: `columns` (`column(title, width)`: a width of 0 takes
+      a share of what's left) and `count` rows of `cell(row, col)`,
+      virtualized.
+      - A header's press calls `onSort(col, descending)`; the program
+        sorts what `cell` reads.
+      - A row's press, or the arrows, Page Up/Down, Home and End,
+        select it (`onSelect`). Selection scrolls into view.
+      - Enter or a double press activates (`onActivate`).
+      - Screen readers see a table of rows of cells.
+    - `Tree`: `nodes` (`leaf`, `branch`), flattened to virtual rows, so
+      large trees cost little.
+      - The disclosure or Right expands a node; Left collapses it or
+        goes to its parent.
+      - Up and Down move, and a press or Enter selects (`onSelect`, with
+        the node's id).
+      - Screen readers see an outline.
+
+    Every element also takes the ARIA-like `accessibleRole`,
+    `selectedState`, `expandedState` and `focusable` (a container
+    taking the keys, or `focusable={false}`: pressed but not a Tab
+    stop).
   - **Shared properties.** Every control takes those of:
     - looks: `fill`, `bg`, `border*`, `radius`, `corners`, `cornerShape`,
       `shadow(s)`, `opacity`, `dx`, `dy`, `scale`, `rotate`;
