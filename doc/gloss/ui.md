@@ -389,6 +389,18 @@ Renderers use keys to offer services, such as `html.location` and
       when none are given.
 
     On other platforms these return nothing for now.
+  - **Drag and drop.** These props on a Box work with other programs
+    (Finder, a browser) and between windows:
+    - `onDrop={d => ...}` takes the files (`d.files`, paths) and text
+      (`d.text`) dropped on it, and reports whether it took them;
+    - `onDropHover={over => ...}` hears a drag come over it and leave,
+      so it can light up;
+    - `dragData={() => Some(DragData(text:))}`, or `files:`, drags the
+      element out once a press moves 4 points. The press then doesn't
+      click. Files drag with their Finder icons, and text with a symbol.
+
+    In tests, `App.dragOver`, `dragLeave` and `drop` stand in for the
+    platform. Dragging within a window is still `onDrag`'s job.
   - **Tests.** `gui.mount(app, w, h, scale)` runs an interface without a
     window: `click`, `press`, `typeText`, `wheel`, `advance`, `settle`,
     `frame` (the software renderer's pixels) and `accessibility` (the
