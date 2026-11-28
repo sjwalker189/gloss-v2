@@ -1,0 +1,165 @@
+package ffi
+
+import (
+	"os"
+	"runtime"
+	"sync"
+	"testing"
+	"unsafe"
+)
+
+fn libc(t *testing.T) Library {
+	val name = switch { case runtime.GOOS == "darwin": "/usr/lib/libSystem.B.dylib"; default: "libc.so.6" }
+	val lib, err = open(name)
+	if err != nil {
+		t.fatal(err)
+	}
+	return lib
+}
+
+fn libm(t *testing.T) Library {
+	val name = switch { case runtime.GOOS == "darwin": "/usr/lib/libSystem.B.dylib"; default: "libm.so.6" }
+	val lib, err = open(name)
+	if err != nil {
+		t.fatal(err)
+	}
+	return lib
+}
+
+pub fn testCallsAndLibraries(t *testing.T) {
+	val m = libm(t)
+	val cos = m.symbol("cos")
+	if cos == 0 {
+		t.fatal("no cos")
+	}
+	if val r = call(cos, double(0)).float(); r != 1 {
+		t.fatalf("cos(0) = %v", r)
+	}
+	val c = libc(t)
+	val s = cstring("hello, ffi")
+	if val n = call(c.symbol("strlen"), bytes(s)).int(); n != 10 {
+		t.fatalf("strlen = %d", n)
+	}
+	if c.symbol("no_such_function_here") != 0 {
+		t.fatal("found a missing symbol")
+	}
+	if val _, err = open("libnot-a-library.so.9"); err == nil {
+		t.fatal("opened a missing library")
+	}
+	if runtime.GOOS == "darwin" {
+		return // Apple's arm64 passes variadic arguments on the stack
+	}
+	// Eight integer arguments (two on amd64's stack) and floats, to a
+	// variadic function.
+	val buf = make([]byte, 64)
+	val f = cstring("%d %d %d %d %d %.1f")
+	call(c.symbol("snprintf"), bytes(buf), num(64), bytes(f), num(1), num(2), num(3), num(4), num(5), double(6.5))
+	if val got = goString(uintptr(unsafe.Pointer(&buf[0]))); got != "1 2 3 4 5 6.5" {
+		t.fatalf("snprintf: %q", got)
+	}
+}
+
+pub fn testCallbacks(t *testing.T) {
+	val c = libc(t)
+	var calls = 0
+	val cmp = callback(f => {
+		calls++
+		val a = *(*i32)(unsafe.Pointer(f.arg(0)))
+		val b = *(*i32)(unsafe.Pointer(f.arg(1)))
+		f.retInt(switch { case a < b: -1; case a > b: 1; default: 0 })
+	})
+	val xs = []i32([5, 3, 9, 1, 7, 2])
+	call(c.symbol("qsort"), ptr(uintptr(unsafe.Pointer(&xs[0]))), num(len(xs)), num(4), ptr(cmp))
+	for i in len(xs) - 1 {
+		if xs[i] > xs[i + 1] {
+			t.fatalf("not sorted: %v", xs)
+		}
+	}
+	if calls == 0 {
+		t.fatal("the comparison wasn't called")
+	}
+	// A panic in a callback comes out of the call.
+	val bad = callback(f => panic("boom"))
+	var got any = nil
+	fn() {
+		defer fn() { got = recover() }()
+		call(c.symbol("qsort"), ptr(uintptr(unsafe.Pointer(&xs[0]))), num(len(xs)), num(4), ptr(bad))
+	}()
+	if got != "boom" {
+		t.fatalf("recovered %v", got)
+	}
+}
+
+pub fn testThreadsAreTheCLibrarys(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.skip("Linux's threads")
+	}
+	val c = libc(t)
+	val errnoAt = c.symbol("__errno_location")
+	val malloc = c.symbol("malloc")
+	val free = c.symbol("free")
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var seen Map<uintptr, bool> = {}
+	for _ in 8 {
+		wg.Go(() => {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			val at = call(errnoAt).ptr()
+			// The C library's heap, from many threads at once.
+			for i in 2000 {
+				val p = call(malloc, num(16 + i % 512)).ptr()
+				*(*byte)(unsafe.Pointer(p)) = 1
+				call(free, ptr(p))
+			}
+			mu.Lock()
+			seen[at] = true
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
+	if len(seen) < 2 {
+		t.fatalf("errno at %d place(s): the threads share the C library's thread-local storage", len(seen))
+	}
+}
+
+pub fn testEnvironmentReachesC(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.skip("the runtime sets C's environment with cgo (or ffi) on Linux")
+	}
+	val c = libc(t)
+	os.Setenv("GLOSS_FFI_TEST", "yes")
+	val n = cstring("GLOSS_FFI_TEST")
+	if val v = goString(call(c.symbol("getenv"), bytes(n)).ptr()); v != "yes" {
+		t.fatalf("getenv = %q", v)
+	}
+}
+
+// Collections, preemption signals and goroutines moving between threads,
+// while others are in C.
+pub fn testStress(t *testing.T) {
+	val c = libc(t)
+	val usleep = c.symbol("usleep")
+	val strlen = c.symbol("strlen")
+	var wg sync.WaitGroup
+	for g in 16 {
+		wg.Go(() => {
+			var keep [][]byte
+			for i in 300 {
+				keep = append(keep, make([]byte, 1024 + g * i % 4096))
+				if len(keep) > 64 {
+					keep = keep[1:]
+				}
+				val s = cstring("stress")
+				if call(strlen, bytes(s)).int() != 6 {
+					panic("strlen")
+				}
+				if i % 50 == 0 {
+					call(usleep, num(200))
+					runtime.GC()
+				}
+			}
+		})
+	}
+	wg.Wait()
+}

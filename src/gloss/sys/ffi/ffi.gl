@@ -1,0 +1,265 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build (darwin && arm64) || (linux && (arm64 || amd64))
+
+// Package ffi calls C functions, lets C call Gloss functions, and loads
+// shared libraries, without cgo.
+//
+// A call passes up to 8 integer (or pointer) and 8 floating-point
+// arguments in registers, as the platform's C calling convention does
+// (on amd64 the 7th and 8th integer arguments go on the stack), and
+// returns two integer and up to four (two, on amd64) floating-point
+// registers. Structs are passed as their fields, as C passes small
+// structs of floats (a CGRect is four doubles).
+//
+// On Linux, importing ffi makes the program dynamically linked against
+// the C library, and its threads C library threads (as cgo's are): C
+// code may then use thread-local storage, malloc, and threads of its
+// own.
+package ffi
+
+import (
+	"errors"
+	"runtime"
+	"unsafe"
+)
+
+// Call is the struct the runtime's gloss_ffi_trampoline reads and writes.
+struct Call {
+	fn_ uintptr
+	x   [8]uintptr
+	d   [8]f64
+	r   [2]uintptr
+	f   [4]f64
+}
+
+// ffiCall is provided by the runtime (gloss_ffiCall).
+fn ffiCall(c unsafe.Pointer)
+
+// An Arg is an argument of a call.
+pub struct Arg {
+	pub float bool
+	pub x     uintptr
+	pub d     f64
+}
+
+// ptr, int_, flag and double make arguments.
+pub fn ptr(p uintptr) Arg {
+	return Arg(float: false, x: p, d: 0)
+}
+
+pub fn num(n int) Arg {
+	return Arg(float: false, x: uintptr(n), d: 0)
+}
+
+pub fn flag(b bool) Arg {
+	if b {
+		return num(1)
+	}
+	return num(0)
+}
+
+pub fn double(f f64) Arg {
+	return Arg(float: true, x: 0, d: f)
+}
+
+// bytes returns an argument pointing at the first byte of b, which must
+// stay alive while C uses it (Gloss's collector moves nothing).
+pub fn bytes(b []byte) Arg {
+	if len(b) == 0 {
+		return num(0)
+	}
+	return Arg(float: false, x: uintptr(unsafe.Pointer(&b[0])), d: 0)
+}
+
+// cstring returns s as a NUL-terminated C string.
+pub fn cstring(s string) []byte {
+	val b = make([]byte, len(s) + 1)
+	copy(b, s)
+	return b
+}
+
+// goString returns the NUL-terminated C string at p.
+pub fn goString(p uintptr) string {
+	if p == 0 {
+		return ""
+	}
+	var n = 0
+	for *(*byte)(unsafe.Pointer(p + uintptr(n))) != 0 {
+		n++
+	}
+	return string(unsafe.Slice((*byte)(unsafe.Pointer(p)), n))
+}
+
+// A Ret is what a call returned.
+pub struct Ret {
+	pub x0 uintptr
+	pub x1 uintptr
+	pub f  [4]f64
+
+	pub fn int() int {
+		return int(self.x0)
+	}
+
+	pub fn ptr() uintptr {
+		return self.x0
+	}
+
+	pub fn bool() bool {
+		return self.x0 & 0xff != 0
+	}
+
+	pub fn float() f64 {
+		return self.f[0]
+	}
+}
+
+// call calls the C function at fn_ with the arguments.
+pub fn call(fn_ uintptr, args ...Arg) Ret {
+	val c = &Call()
+	c.fn_ = fn_
+	var nx = 0
+	var nd = 0
+	for a in args {
+		if a.float {
+			if nd == 8 {
+				panic("ffi: more than 8 floating-point arguments")
+			}
+			c.d[nd] = a.d
+			nd++
+		} else {
+			if nx == 8 {
+				panic("ffi: more than 8 integer arguments")
+			}
+			c.x[nx] = a.x
+			nx++
+		}
+	}
+	callRaw(unsafe.Pointer(c))
+	return Ret(x0: c.r[0], x1: c.r[1], f: c.f)
+}
+
+// callRaw calls the C function of a Call struct (fn, x[8], d[8], r[2],
+// f[4]), for packages that lay out their own (gloss/sys/objc).
+pub fn callRaw(c unsafe.Pointer) {
+	ffiCall(c)
+	repanic()
+}
+
+// Calls from C into Gloss. The runtime has a table of C function
+// pointers (callbackEntry); a call of one runs its Gloss function on the
+// goroutine whose call into C is under it, as cgo's callbacks do. So C
+// may call back only while Gloss is calling C on that thread (a sort's
+// comparison, a window system's handler called from inside its event
+// dispatch), not from a thread of its own.
+
+// setCallbackHandler and callbackEntry are provided by the runtime.
+fn setCallbackHandler(h fn(index int, frame unsafe.Pointer))
+fn callbackEntry(i int) uintptr
+
+// A Frame is the registers of a call from C: the arguments, and what the
+// call returns.
+pub struct Frame {
+	pub x [8]uintptr
+	pub d [8]f64
+	pub r [2]uintptr
+	pub f [4]f64
+
+	// arg returns integer or pointer argument i (counting only those).
+	pub fn arg(i int) uintptr {
+		return self.x[i]
+	}
+
+	pub fn int(i int) int {
+		return int(self.x[i])
+	}
+
+	// float returns floating-point argument i (counting only those).
+	pub fn float(i int) f64 {
+		return self.d[i]
+	}
+
+	pub mut fn ret(x uintptr) {
+		self.r[0] = x
+	}
+
+	pub mut fn retInt(n int) {
+		self.r[0] = uintptr(n)
+	}
+
+	pub mut fn retFloat(f f64) {
+		self.f[0] = f
+	}
+}
+
+var callbacks []fn(f *Frame)
+
+// panicked holds a panic of a callback until the call into C under it
+// returns, to panic again there: a panic must not unwind C's frames.
+var panicked any = nil
+var didPanic = false
+
+fn handle(index int, frame unsafe.Pointer) {
+	defer fn() {
+		if val p = recover(); p != nil {
+			if !didPanic {
+				didPanic = true
+				panicked = p
+			}
+		}
+	}()
+	callbacks[index]((*Frame)(frame))
+}
+
+// callback returns a C function pointer whose calls run f, for as long as
+// the program runs. There are 256 of them.
+pub fn callback(f fn(f *Frame)) uintptr {
+	if len(callbacks) == 0 {
+		setCallbackHandler(handle)
+	}
+	val p = callbackEntry(len(callbacks))
+	if p == 0 {
+		panic("ffi: out of callbacks")
+	}
+	callbacks = append(callbacks, f)
+	return p
+}
+
+// repanic panics with what a callback panicked with during a call.
+fn repanic() {
+	if didPanic {
+		val p = panicked
+		didPanic = false
+		panicked = nil
+		panic(p)
+	}
+}
+
+// A Library is a shared library loaded.
+pub struct Library {
+	handle uintptr
+	pub path string
+
+	// symbol returns the address of a function or variable of the
+	// library, or 0 if it has none of the name.
+	pub fn symbol(name string) uintptr {
+		val n = cstring(name)
+		val p = call(dlsymFn(), ptr(self.handle), bytes(n)).ptr()
+		runtime.KeepAlive(n)
+		return p
+	}
+}
+
+// open loads a shared library ("libvulkan.so.1", or a path), with its
+// symbols resolved now and available to libraries loaded later.
+pub fn open(path string) (Library, error) {
+	val p = cstring(path)
+	val h = call(dlopenFn(), bytes(p), num(rtldNow | rtldGlobal)).ptr()
+	runtime.KeepAlive(p)
+	if h == 0 {
+		return Library(handle: 0, path: path), errors.new("ffi: " + goString(call(dlerrorFn()).ptr()))
+	}
+	return Library(handle: h, path: path), nil
+}

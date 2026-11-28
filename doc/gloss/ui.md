@@ -121,10 +121,32 @@ Renderers use keys to offer services, such as `html.location` and
 
   A platform provides the window and its events, fonts, a GPU renderer
   of scenes and the bridge to its screen readers. macOS's (the `_darwin`
-  files) has no cgo: `gloss/sys/objc` calls Objective-C through
-  `runtime.gloss_ffiCall`, and Objective-C calls back into Gloss through
-  the runtime's callback entries (`objc.defineClass` makes classes whose
-  methods are Gloss functions).
+  files) has no cgo. `gloss/sys/objc` calls Objective-C through
+  `gloss/sys/ffi`, and Objective-C calls back into Gloss through ffi's
+  callbacks (`objc.defineClass` makes classes whose methods are Gloss
+  functions).
+  - **ffi.** `gloss/sys/ffi` calls C on darwin/arm64, linux/arm64 and
+    linux/amd64. It provides:
+    - `ffi.call(fn, args...)`, with up to 8 integer and 8 floating-point
+      arguments in registers (on amd64 the 7th and 8th integers go on
+      the stack);
+    - `ffi.callback(f)`, a C function pointer running a Gloss function,
+      which C may call during a call into C (256 of them). A panic in a
+      callback comes out of the call;
+    - `ffi.open(lib)` and `symbol(name)`, through dlopen and dlsym.
+
+    On Linux there is no runtime/cgo, so ffi stands in for it. It sets
+    `runtime.iscgo` and defines the runtime's cgo hooks (`_cgo_init`,
+    `_cgo_thread_start`, `_cgo_setenv`, ...) in Gloss and assembly
+    (`cgo_linux*.s`), so every thread is made by `pthread_create`. C
+    then finds the C library's thread-local storage on all of them
+    (errno, malloc's arenas, a driver's threads), and callbacks find
+    `g` in it. Importing ffi makes a program dynamically linked against
+    libc.so.6 (glibc 2.34 or later); other programs stay static. Its
+    tests run on Linux in containers: build them with `GOOS=linux
+    GOARCH=arm64 gloss test -c ./gloss/sys/ffi`, then run the binary
+    under `docker run --platform linux/arm64 debian:stable-slim` (and
+    the same for amd64).
   - **Primitives.** Boxes have per-corner radii and round, cut or
     squircle corners. Borders are solid, dashed, dotted or double, and
     painted by any fill. Fills are a color, linear, radial and conic

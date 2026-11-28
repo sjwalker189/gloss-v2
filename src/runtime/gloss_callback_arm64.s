@@ -2,7 +2,9 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-// Calls from C into Gloss, for gloss/sys/objc: C function pointers
+//go:build darwin || linux
+
+// Calls from C into Gloss, for gloss/sys/ffi: C function pointers
 // (gloss_callbackEntry) whose calls run a Gloss function on the
 // goroutine whose gloss_ffiCall is under them, as cgo's callbacks do.
 
