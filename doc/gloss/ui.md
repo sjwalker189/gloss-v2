@@ -251,6 +251,13 @@ Renderers use keys to offer services, such as `html.location` and
     - a click dismisses one;
     - screen readers announce them (an NSAccessibility announcement on
       macOS).
+  - **Virtual lists.** `VirtualList` is a Scroll of `count` rows,
+    `rowHeight` points each, that mounts only those in view (and a
+    screenful beyond); `row(i)` makes row i, in the tree's context. The
+    window of mounted rows moves only when the view nears its edge, so
+    scrolling within it stays on the render thread. With 100,000 rows,
+    scrolling to the middle and drawing takes about 2ms. Rows are one
+    height.
   - **Shared properties.** Every control takes those of:
     - looks: `fill`, `bg`, `border*`, `radius`, `corners`, `cornerShape`,
       `shadow(s)`, `opacity`, `dx`, `dy`, `scale`, `rotate`;
