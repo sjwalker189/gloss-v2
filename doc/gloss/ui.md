@@ -391,6 +391,31 @@ Renderers use keys to offer services, such as `html.location` and
     renderer on the main thread (`GLOSS_GUI_SOFT=1`, or no GPU). Frames
     are timed by display links. With `GLOSS_GUI_DEBUG=1`, both threads
     report their frame gaps every two seconds.
+  - **Platforms.** `driver.gl` is the one loop every platform runs: it
+    waits for events, runs what other goroutines posted, opens the
+    windows asked for, shows the key window's menus, closes windows, and
+    serves each one. A platform provides two things:
+    - a `Platform`: open a window, wait for and dispatch events, the key
+      window, full screen, the modal dialogs;
+    - a `Surface` per window: its clock, whether its display paces
+      frames, whether it's still shown, its menus, its work between
+      waits, and closing.
+
+    The interface's side is the same everywhere:
+    - **Events in:** the App's input methods (`pointerMove`/`Down`/`Up`,
+      `wheel` with `setWheelPhase`, `touch`, `key`, `insertText` and
+      `setMarked` for input methods, `dragOver`/`drop`, `pinch`,
+      `swipe`, `contextClick`).
+    - **Frames out:** `scene()` gives the primitives and layers for a
+      renderer, and `frame()` is the software renderer's.
+    - **Accessibility:** `axRoots`, `takeEvents`, `takeAnnouncements`,
+      `takePoliteAnnouncements`, `rotors`.
+    - **The rest:** a `Clipboard` and `Fonts` passed to `mountWith`, the
+      cursor (`cursor()`), the menus (`menuBar`), and the window's state
+      (`setWindowState`).
+
+    `newPlatform` picks the platform: AppKit's on macOS, none elsewhere
+    yet. A fake platform in `driver_test.gl` runs the loop headlessly.
   - **Window looks.** `runWith(app, WindowOptions(...))` and
     `openWindowWith` take a window's title, size, minimum size and
     looks:

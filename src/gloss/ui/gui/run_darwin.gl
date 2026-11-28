@@ -13,7 +13,6 @@ import (
 	"math"
 	"os"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -46,6 +45,8 @@ const (
 struct Window {
 	menuBar  MenuBar
 	first    bool         // no frame drawn yet
+	primary  bool         // the first window (its place is kept, under guidev)
+	dumped   bool         // its accessibility tree was printed (GLOSS_GUI_AXDUMP)
 	pinching bool         // a trackpad pinch (or rotation) under way
 	pinchS   f64          // its scale and rotation so far
 	pinchR   f64
@@ -337,30 +338,10 @@ struct Window {
 // The windows open, and the one being served (its events, callbacks).
 var windows List<*Window> = []
 var window = Option<*Window>.None
-var quitting = false
-
-// Windows to open, from openWindow (opened between events).
-var opening List<(fn() Node, WindowOptions)> = []
 
 // windowOf returns the window of an NSWindow, if it is one of ours.
 fn windowOf(win objc.Id) ?*Window {
 	return windows.find(w => w.win == win)
-}
-
-// openWindow opens another window showing app (the program's windows
-// share its signals). The program ends when its last window closes.
-pub fn openWindow(app fn() Node, title string = "", width int = 480, height int = 360) {
-	openWindowWith(app, WindowOptions(title: title, width: width, height: height))
-}
-
-// openWindowWith opens another window showing app, with its options.
-pub fn openWindowWith(app fn() Node, o WindowOptions) {
-	opening.push((app, o))
-}
-
-// toggleFullScreen takes the key window into full screen, or out.
-pub fn toggleFullScreen() {
-	withWindow(w => objc.send(w.win, "toggleFullScreen:", objc.obj(objc.Nil)))
 }
 
 struct FrameStat {
@@ -716,64 +697,42 @@ fn screenRect(w *Window, x, y, rw, rh f64) objc.Rect {
 	return objc.send(w.win, "convertRectToScreen:", objc.double(inWin.x), objc.double(inWin.y), objc.double(inWin.w), objc.double(inWin.h)).rect()
 }
 
-// run opens a window of width×height points showing app, in a runtime of
-// its own, and runs until the window is closed, the interface calls quit,
-// or Cmd-Q or Cmd-W is pressed. It must be called from the main
-// goroutine.
-pub fn run(app fn() Node, title string = "", width int = 640, height int = 480) error {
-	return runWith(app, WindowOptions(title: title, width: width, height: height))
+// MacPlatform is macOS's: AppKit's application, windows and events.
+struct MacPlatform {
+	nsApp objc.Id
+	mode  objc.Id // the run loop mode events are taken in
 }
 
-// runWith opens a window showing app, with its options, and runs until
-// the program's windows are closed.
-pub fn runWith(app fn() Node, o WindowOptions) error {
-	return ui.withRuntime(ui.newRuntime(), () => runWindow(app, o))
-}
-
-fn runWindow(app fn() Node, o WindowOptions) error {
+// newPlatform returns AppKit's platform, loaded.
+fn newPlatform() ?Platform {
 	objc.loadAppKit()
 	defineView()
-	var pool = objc.poolPush()
+	val pool = objc.poolPush()
 	val nsApp = objc.sendClass("NSApplication", "sharedApplication").id()
 	objc.send(nsApp, "setActivationPolicy:", objc.num(0)) // regular: a Dock icon, focusable
 	objc.poolPop(pool)
-	val first = openNSWindow(app, o, true)
-	pool = objc.poolPush()
-	objc.send(nsApp, "activateIgnoringOtherApps:", objc.flag(true))
-	objc.send(nsApp, "finishLaunching")
-	objc.poolPop(pool)
-	observeDisplaySettings()
-	first.buildMenuBar()
-	val mode = objc.retain(objc.str("kCFRunLoopDefaultMode"))
-	val rt = ui.current()
-	var dumped = os.env("GLOSS_GUI_AXDUMP").isNone()
-	quitting = false
+	return Some(Platform(&MacPlatform(nsApp: nsApp, mode: objc.retain(objc.str("kCFRunLoopDefaultMode")))))
+}
 
-	for len(windows) > 0 {
-		pool = objc.poolPush()
-		// Wait for an event. The display links draw the frames while they
-		// run (from inside the wait); without one, the loop does, and
-		// waits only briefly while something animates. Otherwise wait
-		// until the next wake, or a while: other goroutines may post.
-		var wait = 0.25
-		for w in windows {
-			val a = w.app
-			val now = w.now()
-			val due = a.wake() > 0 && a.wake() <= now
-			val busy = a.tick(now) || a.dirty() || due
-			if w.link != objc.Nil {
-				wait = math.min(wait, 0.1)
-			}
-			if busy && w.link == objc.Nil {
-				wait = 0
-			} else if busy {
-				w.resume()
-			} else if a.wake() > 0 {
-				wait = math.max(0, math.min(wait, a.wake() - now))
-			}
-		}
-		val until = objc.sendClass("NSDate", "dateWithTimeIntervalSinceNow:", objc.double(wait)).id()
-		var ev = objc.send(nsApp, "nextEventMatchingMask:untilDate:inMode:dequeue:", objc.num(-1), objc.obj(until), objc.obj(mode), objc.flag(true)).id()
+extend MacPlatform {
+	fn open(app fn() Node, o WindowOptions, primary bool) Surface {
+		return Surface(openNSWindow(app, o, primary))
+	}
+
+	fn started(first Surface) {
+		val pool = objc.poolPush()
+		objc.send(self.nsApp, "activateIgnoringOtherApps:", objc.flag(true))
+		objc.send(self.nsApp, "finishLaunching")
+		objc.poolPop(pool)
+		observeDisplaySettings()
+		first.updateMenus()
+	}
+
+	fn wait(seconds f64) {
+		val pool = objc.poolPush()
+		defer objc.poolPop(pool)
+		val until = objc.sendClass("NSDate", "dateWithTimeIntervalSinceNow:", objc.double(seconds)).id()
+		var ev = objc.send(self.nsApp, "nextEventMatchingMask:untilDate:inMode:dequeue:", objc.num(-1), objc.obj(until), objc.obj(self.mode), objc.flag(true)).id()
 		// The clock now, before the events: animations they start start
 		// now, not when the wait began.
 		for w in windows {
@@ -783,56 +742,72 @@ fn runWindow(app fn() Node, o WindowOptions) error {
 			// To the window it is for (the key window's, for keys).
 			var to = windowOf(objc.send(ev, "window").id())
 			if to.isNone() && objc.send(ev, "type").int() == evKeyDown {
-				to = windowOf(objc.send(nsApp, "keyWindow").id())
+				to = windowOf(objc.send(self.nsApp, "keyWindow").id())
 			}
 			match to {
 				Some(w) => {
 					window = Some(w)
-					w.event(nsApp, ev)
+					w.event(self.nsApp, ev)
 					window = None
 				},
-				None => objc.send(nsApp, "sendEvent:", objc.obj(ev)),
+				None => objc.send(self.nsApp, "sendEvent:", objc.obj(ev)),
 			}
-			ev = objc.send(nsApp, "nextEventMatchingMask:untilDate:inMode:dequeue:", objc.num(-1), objc.obj(objc.Nil), objc.obj(mode), objc.flag(true)).id()
+			ev = objc.send(self.nsApp, "nextEventMatchingMask:untilDate:inMode:dequeue:", objc.num(-1), objc.obj(objc.Nil), objc.obj(self.mode), objc.flag(true)).id()
 		}
-		runPosted(rt)
-		// Windows asked for.
-		for len(opening) > 0 {
-			val o = opening[0]
-			opening = List(opening.slice()[1:])
-			openNSWindow(o.0, o.1, false)
-		}
-		// The menu bar: the key window's menus.
-		if val Some(kw) = windowOf(objc.send(nsApp, "keyWindow").id()) {
-			if kw.app.menuVersion != kw.menuBar.version || kw.menuBar.target == objc.Nil {
-				kw.buildMenuBar()
-			}
-		}
-		if reloadRequested() {
-			quitting = true
-		}
-		// Windows closed, or done (Quit closes them all).
-		var keep List<*Window> = []
-		for w in windows {
-			if quitting || w.app.done || !objc.send(w.win, "isVisible").bool() {
-				closeNSWindow(w, w == first)
-			} else {
-				keep.push(w)
-			}
-		}
-		windows = keep
-		for w in windows {
-			window = Some(w)
-			w.serve(rt, w == first && !dumped)
-			window = None
-		}
-		if !dumped && first.now() > 1.5 {
-			dumped = true
-		}
-		objc.poolPop(pool)
 	}
-	objc.release(mode)
-	return nil
+
+	fn keyWindow() ?Surface {
+		if val Some(w) = windowOf(objc.send(self.nsApp, "keyWindow").id()) {
+			return Some(Surface(w))
+		}
+		return None
+	}
+
+	fn toggleFullScreen() {
+		withWindow(w => objc.send(w.win, "toggleFullScreen:", objc.obj(objc.Nil)))
+	}
+
+	fn chooseFiles(o OpenOptions) List<string> {
+		return macChooseFiles(o)
+	}
+
+	fn chooseSaveFile(o SaveOptions) ?string {
+		return macChooseSaveFile(o)
+	}
+
+	fn alert(message, detail string, buttons List<string>) int {
+		return macAlert(message, detail, buttons)
+	}
+
+	fn finish() {
+		objc.release(self.mode)
+	}
+}
+
+// A Window is macOS's Surface.
+extend Window {
+	fn mounted() *App {
+		return self.app
+	}
+
+	fn paced() bool {
+		return self.link != objc.Nil
+	}
+
+	fn shown() bool {
+		return objc.send(self.win, "isVisible").bool()
+	}
+
+	mut fn updateMenus() {
+		if self.app.menuVersion != self.menuBar.version || self.menuBar.target == objc.Nil {
+			self.buildMenuBar()
+		}
+	}
+
+	mut fn close() {
+		closeNSWindow(self, self.primary)
+		windows = List(windows.filter(x => x != self).collect())
+	}
 }
 
 // openNSWindow opens a window showing app, w×h points; the first one
@@ -919,6 +894,7 @@ fn openNSWindow(app fn() Node, o WindowOptions, primary bool) *Window {
 	val a = mountWith(app, b.w, b.h, math.max(1, objc.send(win, "backingScaleFactor").float()), Options(theme: switch { case kept.theme == "dark": dark; case kept.theme == "light": light; case isDark(): dark; default: light }, fonts: None, clipboard: Some(Clipboard(&MacClipboard())), followSystem: kept.theme == "", reducedMotion: reduce, increasedContrast: contrast))
 	val w = &Window(app: a, win: win, view: view, metal: metal, layer: layer, start: time.now(), base: uptime(), link: objc.Nil, linked: false, frames: 0, comp: None, debug: debug, cursor: "", ax: newAXBridge(view), keyEvent: objc.Nil, stats: [], first: true, since: time.now(), target: objc.Nil)
 	w.ax.window = Some(w)
+	w.primary = primary
 	if o.material != Material.None {
 		// Clear where the interface doesn't paint: the material shows.
 		if val Some(m) = metal {
@@ -965,7 +941,12 @@ fn closeNSWindow(w *Window, primary bool) {
 extend Window {
 	// serve does a window's work after the events: its size, its wake,
 	// the accessibility dump (GLOSS_GUI_AXDUMP), drawing, the debug report.
-	mut fn serve(rt *ui.Runtime, dump bool) {
+	mut fn serve(rt *ui.Runtime) {
+		val pool = objc.poolPush()
+		defer objc.poolPop(pool)
+		window = Some(self)
+		defer { window = None }
+		val dump = self.primary && !self.dumped && os.env("GLOSS_GUI_AXDUMP").isSome()
 		val a = self.app
 		self.resized()
 		self.reportState()
@@ -973,6 +954,7 @@ extend Window {
 			a.screen.dirty = true
 		}
 		if dump && self.now() > 1.5 {
+			self.dumped = true
 			// GLOSS_GUI_AXDUMP: the accessibility tree as screen readers
 			// see it, through NSAccessibility's messages.
 			axDump(self.view, 0)
@@ -1006,19 +988,6 @@ extend Window {
 			self.since = time.now()
 		}
 	}
-}
-
-// runPosted runs the functions other goroutines posted to the runtime.
-fn runPosted(rt *ui.Runtime) {
-	for sync.select(
-		rt.posted().onReceive(f => {
-			if val Some(f) = f {
-				rt.batch(f)
-			}
-			return true
-		}),
-		sync.otherwise(() => false),
-	) {}
 }
 
 // NSEventPhase's bits.

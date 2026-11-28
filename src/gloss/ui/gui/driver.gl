@@ -1,0 +1,198 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package gui
+
+import (
+	"errors"
+	"gloss/ui"
+	"math"
+	"sync"
+)
+
+// The platform interface. A Platform is an operating system's side of
+// running interfaces: its windows, its events, the menu bar, dialogs
+// and settings. A Surface is one of its windows: a renderer for frames,
+// an accessibility bridge, an input method, the window's state. The
+// interface itself (an App) is the same everywhere: platforms give it
+// input through its methods (pointerDown, key, wheel, touch, insertText,
+// drop, pinch...), and it gives them frames (scene), the accessibility
+// tree, its menus and its cursor. This file drives them: one loop for
+// every platform, serving each window between waits for events.
+
+// A Platform is an operating system's windows, events, menus and
+// dialogs (see newPlatform).
+interface Platform {
+	// open opens a window showing app. The first window is primary: it
+	// takes the last run's place and theme, under guidev.
+	open(app fn() Node, o WindowOptions, primary bool) Surface
+	// started finishes starting, once the first window is open:
+	// activating the program, its menu bar, settings observers.
+	started(first Surface)
+	// wait waits up to seconds for events (less if one comes), and gives
+	// each to its window's interface.
+	wait(seconds f64)
+	// keyWindow returns the window typed into, if it is one of ours.
+	keyWindow() ?Surface
+	// toggleFullScreen takes the key window into full screen, or out.
+	toggleFullScreen()
+	// The modal dialogs (see dialogs.gl).
+	chooseFiles(o OpenOptions) List<string>
+	chooseSaveFile(o SaveOptions) ?string
+	alert(message, detail string, buttons List<string>) int
+	// finish ends the run, once the last window has closed.
+	finish()
+}
+
+// A Surface is a platform's window showing an interface.
+interface Surface {
+	// mounted returns the interface it shows.
+	mounted() *App
+	// now returns its clock, in seconds.
+	now() f64
+	// paced reports whether the display times its frames (a display
+	// link): the loop needn't draw them, only resume it.
+	paced() bool
+	// resume asks for frames, while something changes.
+	resume()
+	// shown reports whether it is still open (not closed by the person).
+	shown() bool
+	// updateMenus shows its menus in the menu bar (it is the key
+	// window), if they changed.
+	updateMenus()
+	// serve does its work between waits: its size and state, the
+	// interface's wake, drawing when not paced, accessibility changes.
+	serve(rt *ui.Runtime)
+	// close closes it: its renderer stopped, the interface unmounted.
+	close()
+}
+
+// The platform running, and its windows.
+var platform = Option<Platform>.None
+var surfaces List<Surface> = []
+
+// Quit asked: every window closes.
+var quitting = false
+
+// Windows to open, from openWindow (opened between events).
+var opening List<(fn() Node, WindowOptions)> = []
+
+// run opens a window showing app, and runs until the program's windows
+// are closed.
+pub fn run(app fn() Node, title string = "", width int = 640, height int = 480) error {
+	return runWith(app, WindowOptions(title: title, width: width, height: height))
+}
+
+// runWith opens a window showing app, with its options, and runs until
+// the program's windows are closed.
+pub fn runWith(app fn() Node, o WindowOptions) error {
+	if val Some(pl) = newPlatform() {
+		return ui.withRuntime(ui.newRuntime(), () => drive(pl, app, o))
+	}
+	return errors.new("gui: no windows on this platform yet")
+}
+
+// openWindow opens another window showing app (the program's windows
+// share its signals). The program ends when its last window closes.
+pub fn openWindow(app fn() Node, title string = "", width int = 480, height int = 360) {
+	openWindowWith(app, WindowOptions(title: title, width: width, height: height))
+}
+
+// openWindowWith opens another window showing app, with its options.
+pub fn openWindowWith(app fn() Node, o WindowOptions) {
+	opening.push((app, o))
+}
+
+// toggleFullScreen takes the key window into full screen, or out.
+pub fn toggleFullScreen() {
+	if val Some(p) = platform {
+		p.toggleFullScreen()
+	}
+}
+
+// drive runs the platform's windows: waiting for events (as long as
+// nothing is due), then serving each window.
+fn drive(p Platform, app fn() Node, o WindowOptions) error {
+	platform = Some(p)
+	quitting = false
+	val first = p.open(app, o, true)
+	surfaces = [first]
+	p.started(first)
+	val rt = ui.current()
+	for len(surfaces) > 0 {
+		// Wait for an event. Display links draw the frames while they
+		// run (from inside the wait); without one, the loop does, and
+		// waits only briefly while something animates. Otherwise wait
+		// until the next wake, or a while: other goroutines may post.
+		var wait = 0.25
+		for s in surfaces {
+			val a = s.mounted()
+			val now = s.now()
+			val due = a.wake() > 0 && a.wake() <= now
+			val busy = a.tick(now) || a.dirty() || due
+			if s.paced() {
+				wait = math.min(wait, 0.1)
+			}
+			if busy && !s.paced() {
+				wait = 0
+			} else if busy {
+				s.resume()
+			} else if a.wake() > 0 {
+				wait = math.max(0, math.min(wait, a.wake() - now))
+			}
+		}
+		p.wait(wait)
+		runPosted(rt)
+		// Windows asked for.
+		for len(opening) > 0 {
+			val w = opening[0]
+			opening = List(opening.slice()[1:])
+			surfaces.push(p.open(w.0, w.1, false))
+		}
+		if val Some(kw) = p.keyWindow() {
+			kw.updateMenus()
+		}
+		if reloadRequested() {
+			quitting = true
+		}
+		// Windows closed, or done (Quit closes them all).
+		var keep List<Surface> = []
+		for s in surfaces {
+			if quitting || s.mounted().done || !s.shown() {
+				s.close()
+			} else {
+				keep.push(s)
+			}
+		}
+		surfaces = keep
+		for s in surfaces {
+			s.serve(rt)
+		}
+	}
+	p.finish()
+	platform = None
+	return nil
+}
+
+// runPosted runs the functions other goroutines posted to the runtime.
+fn runPosted(rt *ui.Runtime) {
+	for sync.select(
+		rt.posted().onReceive(f => {
+			if val Some(f) = f {
+				rt.batch(f)
+			}
+			return true
+		}),
+		sync.otherwise(() => false),
+	) {}
+}
+
+// dialogPlatform returns the platform for a dialog: the running one, or
+// a new one (a dialog before any window).
+fn dialogPlatform() ?Platform {
+	if val Some(p) = platform {
+		return Some(p)
+	}
+	return newPlatform()
+}
