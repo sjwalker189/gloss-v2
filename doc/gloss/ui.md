@@ -178,10 +178,34 @@ Renderers use keys to offer services, such as `html.location` and
       the field's marked text. Its commits are inserted, and its
       deletions of the text around the caret applied, at each `done`.
 
+    - frames are drawn by Vulkan when there is a device (and
+      `GLOSS_GUI_SOFT` isn't set), else by the software renderer.
+
     Not yet: fractional scaling, cursor themes for compositors without
     cursor-shape-v1, client-side decorations (GNOME draws none for
-    clients), the dialogs (they need the desktop portal), and a GPU
-    renderer.
+    clients), and the dialogs (they need the desktop portal).
+  - **Vulkan.** `vulkan_linux.gl` draws scenes as Metal's renderer does,
+    sharing `gpu.gl` (the instance encoding and the glyph atlases).
+    `gloss/sys/vulkan` dlopens the loader and lays Vulkan's structs out
+    by hand.
+    - `shaders/gloss.glsl` is the MSL translated to GLSL 450, compiled
+      to SPIR-V (`shaders/*.spv`, embedded) by
+      `misc/gloss/ui/linux/shaders.sh`. Change it with the MSL and
+      shade.gl.
+    - Fragments can't read the target in Vulkan. So primitives blend by
+      the pipeline, over or plus, in runs. The blend modes that read the
+      target draw one at a time, from a copy of it.
+    - Groups (filters, masks, opacity, drop shadows) and backdrops get
+      their passes, as on Metal. Images stay in the general layout, with
+      a barrier between passes.
+    - The frame is read back for wl_shm, synchronously.
+    - `gpu_linux_test.gl` compares Vulkan's drawing with the software
+      renderer's on Mesa's lavapipe, in the container
+      `misc/gloss/ui/linux/vulkan/Dockerfile` builds.
+
+    Not yet: a compositor thread, zero-copy presentation (dmabuf), and
+    a pipeline cache. lavapipe compiles the shaders when the pipelines
+    are made, which takes seconds.
     `misc/gloss/ui/linux/wayland.sh [arm64|amd64]` runs a test app on a
     headless sway in a container. It types into the app by a virtual
     keyboard (wtype), clicks by a virtual pointer (`linux/vptr`), and

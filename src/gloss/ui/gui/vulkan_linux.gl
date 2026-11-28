@@ -1,0 +1,479 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build linux && (arm64 || amd64)
+
+package gui
+
+import (
+	"embed" as _
+	"fmt"
+	"gloss/sys/vulkan"
+	"math"
+	"os"
+)
+
+// The Vulkan renderer draws a scene as metal_darwin.gl's does: its
+// primitives as instanced quads, shaded by shaders/gloss.glsl (the MSL
+// translated), in runs between groups' passes, glyph images in atlases.
+// Two things differ. Fragments can't read the target, so primitives
+// blend by the pipeline (over, or plus) and the blend modes that read
+// it draw one at a time, from a copy of it. And the frame is read back
+// into memory, for wl_shm buffers. Images stay in the general layout;
+// a barrier separates passes.
+
+//go:embed shaders/vmain.spv
+var spvVmain []byte
+
+//go:embed shaders/fmain.spv
+var spvFmain []byte
+
+//go:embed shaders/fmain_special.spv
+var spvFmainSpecial []byte
+
+//go:embed shaders/fcomposite.spv
+var spvFcomposite []byte
+
+//go:embed shaders/fbackdrop.spv
+var spvFbackdrop []byte
+
+//go:embed shaders/fblur.spv
+var spvFblur []byte
+
+// The push constants: the uniforms (8 floats), then a group's effects or
+// a blur's parameters (32).
+const pcFloats = 40
+
+// VulkanRenderer draws scenes with a Vulkan device.
+struct VulkanRenderer {
+	d          *vulkan.Device
+	rpClear    vulkan.Handle
+	rpLoad     vulkan.Handle
+	setLayout  vulkan.Handle
+	pipeLayout vulkan.Handle
+	over       vulkan.Handle // pipelines
+	plus       vulkan.Handle
+	special    vulkan.Handle
+	compOver   vulkan.Handle
+	compPlus   vulkan.Handle
+	backdrop   vulkan.Handle
+	blurPipe   vulkan.Handle
+	border     vulkan.Handle // samplers
+	edge       vulkan.Handle
+	mono       *Atlas
+	color      *Atlas
+	monoImg    vulkan.Image
+	colorImg   vulkan.Image
+	dummy      vulkan.Image
+	pending    List<(AtlasSlot, *TextImage)>
+	staging    vulkan.Buffer
+	insts      vulkan.Buffer
+	readback   vulkan.Buffer
+	descPool   vulkan.Handle
+	pool       Map<int, List<vulkan.Image>> // offscreen targets, by size
+	main       ?vulkan.Image                // the frame's target
+}
+
+// newVulkanRenderer opens a device and makes the pipelines: an error
+// string if it can't.
+fn newVulkanRenderer() (?*VulkanRenderer, string) {
+	val d, err = vulkan.open()
+	if err != "" {
+		return None, err
+	}
+	val rpClear = d.renderPass(vulkan.FormatBGRA8, true)
+	val rpLoad = d.renderPass(vulkan.FormatBGRA8, false)
+	val setLayout, pipeLayout = d.layout(4 * pcFloats)
+	val vert = d.shader(spvVmain)
+	val pipe = (spv []byte, blend int) => d.pipeline(pipeLayout, rpLoad, vert, d.shader(spv), blend)
+	val r = &VulkanRenderer(d: d, rpClear: rpClear, rpLoad: rpLoad, setLayout: setLayout, pipeLayout: pipeLayout,
+		over: pipe(spvFmain, vulkan.BlendOver), plus: pipe(spvFmain, vulkan.BlendPlus), special: pipe(spvFmainSpecial, vulkan.BlendNone),
+		compOver: pipe(spvFcomposite, vulkan.BlendOver), compPlus: pipe(spvFcomposite, vulkan.BlendPlus), backdrop: pipe(spvFbackdrop, vulkan.BlendOver),
+		blurPipe: pipe(spvFblur, vulkan.BlendNone), border: d.sampler(false), edge: d.sampler(true),
+		mono: newAtlas(1, (_ AtlasSlot, _ *TextImage) => {}), color: newAtlas(4, (_ AtlasSlot, _ *TextImage) => {}),
+		monoImg: d.image(atlasSize, atlasSize, vulkan.FormatR8, vulkan.UsageSampled | vulkan.UsageTransferDst, 0),
+		colorImg: d.image(atlasSize, atlasSize, vulkan.FormatRGBA8, vulkan.UsageSampled | vulkan.UsageTransferDst, 0),
+		dummy: d.image(1, 1, vulkan.FormatBGRA8, vulkan.UsageSampled, 0),
+		pending: [], staging: d.buffer(1 << 20, vulkan.UsageTransferSrc), insts: d.buffer(1 << 20, vulkan.BufferStorage),
+		readback: d.buffer(4, vulkan.UsageTransferDst), descPool: d.descriptorPool(512), pool: {}, main: None)
+	// Uploads are queued, and recorded with the frame.
+	r.mono.upload = (s AtlasSlot, img *TextImage) => r.pending.push((s, img))
+	r.color.upload = (s AtlasSlot, img *TextImage) => r.pending.push((s, img))
+	return Some(r), ""
+}
+
+extend VulkanRenderer {
+	// target returns an offscreen target of at least w×h pixels (rounded
+	// up to 64, so that sizes are reused), from the pool.
+	mut fn target(w, h int) vulkan.Image {
+		val tw = (max(1, w) + 63) / 64 * 64
+		val th = (max(1, h) + 63) / 64 * 64
+		if val Some(list) = self.pool.get(tw * 65536 + th) {
+			if len(list) > 0 {
+				var l = list
+				val t = l.pop().unwrap(self.dummy)
+				self.pool[tw * 65536 + th] = l
+				return t
+			}
+		}
+		return self.d.image(tw, th, vulkan.FormatBGRA8, vulkan.UsageColor | vulkan.UsageSampled | vulkan.UsageTransferSrc | vulkan.UsageTransferDst, self.rpLoad)
+	}
+
+	// free returns a target to the pool (the frame's command buffer has
+	// run by the time it's reused).
+	mut fn free(t vulkan.Image) {
+		val key = t.w * 65536 + t.h
+		var list = self.pool.get(key) ?? List<vulkan.Image>()
+		list.push(t)
+		self.pool[key] = list
+	}
+
+	fn atlasOf(img *TextImage) *Atlas {
+		return switch { case img.color: self.color; default: self.mono }
+	}
+
+	// render draws the primitives into a pw×ph-pixel frame at scale, over
+	// the background, at time t, and returns its pixels: premultiplied
+	// BGRA (wl_shm's ARGB8888).
+	mut fn render(prims List<Prim>, pw, ph int, scale f64, bg Color, t f64) []byte {
+		// The frame's target, kept while its size is.
+		var main = self.main ?? self.dummy
+		if self.main.isNone() || main.w != pw || main.h != ph {
+			if val Some(old) = self.main {
+				self.d.freeImage(old)
+			}
+			main = self.d.image(pw, ph, vulkan.FormatBGRA8, vulkan.UsageColor | vulkan.UsageSampled | vulkan.UsageTransferSrc | vulkan.UsageTransferDst, self.rpLoad)
+			self.main = Some(main)
+		}
+		// Text first: if an atlas fills up, start it again with this
+		// frame's images only.
+		var full = false
+		for i in len(prims) {
+			if val Some(img) = prims[i].image {
+				if self.atlasOf(img).place(img).isNone() {
+					full = true
+					break
+				}
+			}
+		}
+		if full {
+			self.mono.clear()
+			self.color.clear()
+			self.pending = []
+			for i in len(prims) {
+				if val Some(img) = prims[i].image {
+					self.atlasOf(img).place(img)
+				}
+			}
+		}
+		// The instances.
+		val n = len(prims)
+		val bytes = max(1, n) * instFloats * 4
+		if bytes > self.insts.size {
+			self.d.freeBuffer(self.insts)
+			self.insts = self.d.buffer(bytes * 2, vulkan.BufferStorage)
+		}
+		val d = make([]f32, max(1, n) * instFloats)
+		for i in n {
+			encodePrim(d[i * instFloats:(i + 1) * instFloats], &prims[i], self.mono, self.color)
+		}
+		self.insts.writeF32(0, d)
+		if 4 * pw * ph > self.readback.size {
+			self.d.freeBuffer(self.readback)
+			self.readback = self.d.buffer(4 * pw * ph, vulkan.UsageTransferDst)
+		}
+		self.d.resetPool(self.descPool)
+		val cmd = self.d.begin()
+		self.uploads(cmd)
+		val rp = &VkPasses(r: self, cmd: cmd, open: false, cur: main, origin: [0, 0], uni: [f32(f64(pw) / scale), f32(f64(ph) / scale), f32(scale), f32(t)], sets: {}, prims: prims, scale: scale)
+		self.passes(rp, main, prims, n, scale, premul(bg))
+		rp.end()
+		cmd.barrier()
+		cmd.toBuffer(main, self.readback)
+		self.d.submit(cmd)
+		val out = make([]byte, 4 * pw * ph)
+		copy(out, self.readback.data[:4 * pw * ph])
+		return out
+	}
+
+	// uploads records the queued atlas uploads, through the staging
+	// buffer.
+	mut fn uploads(cmd vulkan.Cmd) {
+		if len(self.pending) == 0 {
+			return
+		}
+		var total = 0
+		for p in self.pending {
+			total += len(p.1.alpha)
+		}
+		if total > self.staging.size {
+			self.d.freeBuffer(self.staging)
+			self.staging = self.d.buffer(total * 2, vulkan.UsageTransferSrc)
+		}
+		var off = 0
+		for p in self.pending {
+			val s, img = p
+			copy(self.staging.data[off:], img.alpha)
+			cmd.fromBuffer(self.staging, off, switch { case img.color: self.colorImg; default: self.monoImg }, s.x, s.y, s.w, s.h)
+			// Offsets of copies are multiples of the texel size (4 for
+			// colour images).
+			off += (len(img.alpha) + 3) / 4 * 4
+		}
+		self.pending = []
+		cmd.barrier()
+	}
+
+	// passes draws the frame's passes into the target, cleared to clear:
+	// runs of primitives, and groups' and backdrops' passes between them
+	// (metal_darwin.gl's passes).
+	mut fn passes(rp *VkPasses, tex vulkan.Image, prims List<Prim>, n int, scale f64, clear V4) {
+		val pw = tex.w
+		val ph = tex.h
+		val regionOf = (p *Prim) => {
+			val x0 = clampInt(int(math.floor(p.region[0] * scale)), 0, pw - 1)
+			val y0 = clampInt(int(math.floor(p.region[1] * scale)), 0, ph - 1)
+			val x1 = clampInt(int(math.ceil(p.region[2] * scale)), x0 + 1, pw)
+			val y1 = clampInt(int(math.ceil(p.region[3] * scale)), y0 + 1, ph)
+			val o [2]int = [x0, y0]
+			return (o, x1 - x0, y1 - y0)
+		}
+		var stack List<(vulkan.Image, [2]int)> = [(tex, [0, 0])]
+		var starts List<int>
+		rp.begin(tex, Some(clear), [0, 0])
+		var run = 0
+		for i in n {
+			val g = prims[i].group
+			if g == 0 {
+				continue
+			}
+			rp.draw(run, i)
+			run = i + 1
+			val cur, curO = stack[len(stack) - 1]
+			match g {
+				groupStart => {
+					val o, w, h = regionOf(&prims[i])
+					val gt = self.target(w, h)
+					stack.push((gt, o))
+					starts.push(i)
+					rp.begin(gt, Some(V4()), o)
+				},
+				groupEnd => if len(starts) > 0 {
+					val gt, gO = stack.pop().unwrap((tex, [0, 0]))
+					val si = starts.pop().unwrap(i)
+					val st = &prims[si]
+					val fx = st.effects
+					if fx.blur > 0 {
+						rp.blur(gt, gO, gt, gO, si, fx.blur * scale)
+					}
+					var shadowTex = Option<vulkan.Image>.None
+					if fx.hasShadow {
+						val sh = self.target(gt.w, gt.h)
+						rp.blur(gt, gO, sh, gO, si, fx.shadow.blur / 2 * scale)
+						shadowTex = Some(sh)
+					}
+					val parent, pO = stack[len(stack) - 1]
+					rp.begin(parent, None, pO)
+					val comp = switch { case st.blend == 12: self.compPlus; default: self.compOver }
+					if val Some(sh) = shadowTex {
+						rp.fx(comp, si, sh, gO, fx, 1, fx.shadow.x * scale, fx.shadow.y * scale, fx.shadow.color)
+						self.free(sh)
+					}
+					rp.fx(comp, si, gt, gO, fx, 0, 0, 0, transparent)
+					self.free(gt)
+				},
+				groupBackdrop => {
+					val o, w, h = regionOf(&prims[i])
+					val bt = self.target(w, h)
+					rp.blur(cur, curO, bt, o, i, prims[i].effects.blur * scale)
+					rp.begin(cur, None, curO)
+					rp.fx(self.backdrop, i, bt, o, prims[i].effects, 2, 0, 0, transparent)
+					self.free(bt)
+				},
+				_ => {},
+			}
+		}
+		rp.draw(run, n)
+	}
+}
+
+// VkPasses records a frame's render passes.
+struct VkPasses {
+	r      *VulkanRenderer
+	cmd    vulkan.Cmd
+	open   bool         // a render pass is open
+	cur    vulkan.Image // the pass's target
+	origin [2]int       // its place on the screen, in pixels
+	uni    [4]f32       // the screen in points, the scale, the time
+	sets   Map<int, vulkan.Handle> // descriptor sets, by the source image's view
+	prims  List<Prim>
+	scale  f64
+}
+
+extend VkPasses {
+	// set returns the descriptor set reading src (binding 3).
+	mut fn set(src vulkan.Image) vulkan.Handle {
+		val key = int(src.view)
+		if val Some(s) = self.sets.get(key) {
+			return s
+		}
+		val r = self.r
+		val s = r.d.descriptorSet(r.descPool, r.setLayout, r.insts, [r.monoImg.view, r.colorImg.view, src.view], [r.border, r.border, r.edge])
+		self.sets[key] = s
+		return s
+	}
+
+	// pc returns the push constants: the uniforms, then zeros.
+	fn pc() []f32 {
+		val u = make([]f32, pcFloats)
+		u[0] = self.uni[0]
+		u[1] = self.uni[1]
+		u[2] = self.uni[2]
+		u[3] = self.uni[3]
+		u[4] = f32(self.origin[0])
+		u[5] = f32(self.origin[1])
+		u[6] = f32(self.cur.w)
+		u[7] = f32(self.cur.h)
+		return u
+	}
+
+	// begin starts a pass on the target, clearing it to the color or
+	// keeping what it has (after a barrier: what was drawn before is seen).
+	mut fn begin(tex vulkan.Image, clear ?V4, origin [2]int) {
+		self.end()
+		self.cmd.barrier()
+		self.cur = tex
+		self.origin = origin
+		val c = clear ?? V4()
+		self.cmd.beginPass(switch { case clear.isSome(): self.r.rpClear; default: self.r.rpLoad }, tex, [f32(c.r), f32(c.g), f32(c.b), f32(c.a)], [0, 0, tex.w, tex.h])
+		self.open = true
+	}
+
+	mut fn end() {
+		if self.open {
+			self.cmd.endPass()
+			self.open = false
+		}
+	}
+
+	// draw draws the primitives [from, to): runs of those blended by the
+	// pipeline (over, or plus) in one call each; those whose blend mode
+	// reads the target one at a time, from a copy of it.
+	mut fn draw(from, to int) {
+		var i = from
+		for i < to {
+			val mode = self.prims[i].blend
+			if mode != 0 && mode != 12 {
+				self.special(i)
+				i++
+				continue
+			}
+			var j = i + 1
+			for j < to && self.prims[j].blend == mode {
+				j++
+			}
+			val r = self.r
+			self.cmd.bind(switch { case mode == 12: r.plus; default: r.over }, r.pipeLayout, self.set(r.dummy))
+			self.cmd.push(r.pipeLayout, self.pc())
+			self.cmd.draw(i, j - i)
+			i = j
+		}
+	}
+
+	// special draws primitive i, whose blend mode reads the target: from
+	// a copy of the target as it is.
+	mut fn special(i int) {
+		val r = self.r
+		val tex = self.cur
+		val origin = self.origin
+		val cp = r.target(tex.w, tex.h)
+		self.end()
+		self.cmd.barrier()
+		self.cmd.copyImage(tex, 0, 0, cp, 0, 0, tex.w, tex.h)
+		self.begin(tex, None, origin)
+		self.cmd.bind(r.special, r.pipeLayout, self.set(cp))
+		self.cmd.push(r.pipeLayout, self.pc())
+		self.cmd.draw(i, 1)
+		r.free(cp)
+	}
+
+	// fx draws primitive i (a group's start or a backdrop) with a group
+	// pipeline, reading the texture.
+	mut fn fx(pipe vulkan.Handle, i int, tex vulkan.Image, texOrigin [2]int, e Effects, mode int, ox, oy f64, shadow Color) {
+		val r = self.r
+		val u = self.pc()
+		for k in 20 {
+			u[8 + k] = f32(e.matrix[k])
+		}
+		u[28] = switch { case e.hasMatrix: 1.0; default: 0.0 }
+		u[29] = f32(mode)
+		u[30] = f32(math.round(ox))
+		u[31] = f32(math.round(oy))
+		val sc = premul(shadow)
+		u[32] = f32(sc.r)
+		u[33] = f32(sc.g)
+		u[34] = f32(sc.b)
+		u[35] = f32(sc.a)
+		u[36] = f32(self.origin[0] - texOrigin[0])
+		u[37] = f32(self.origin[1] - texOrigin[1])
+		self.cmd.bind(pipe, r.pipeLayout, self.set(tex))
+		self.cmd.push(r.pipeLayout, u)
+		self.cmd.draw(i, 1)
+	}
+
+	// blur blurs src (at srcOrigin) into dst (at dstOrigin; they may be
+	// the same) by sigma pixels, over primitive i's region: two passes
+	// through a scratch target of dst's size.
+	mut fn blur(src vulkan.Image, srcOrigin [2]int, dst vulkan.Image, dstOrigin [2]int, i int, sigma f64) {
+		val tmp = self.r.target(dst.w, dst.h)
+		val rad = switch { case sigma < 0.3: 0.0; default: math.min(math.ceil(sigma * 3), 120) }
+		// Scratch and fresh targets are cleared first: pooled ones hold old
+		// frames, which the passes' taps beyond the region would read.
+		self.blurPass(src, srcOrigin, tmp, dstOrigin, i, 1, 0, sigma, rad, true)
+		if rad > 0 || src.handle != dst.handle {
+			self.blurPass(tmp, dstOrigin, dst, dstOrigin, i, 0, 1, sigma, rad, src.handle != dst.handle)
+		}
+		self.r.free(tmp)
+	}
+
+	mut fn blurPass(src vulkan.Image, srcOrigin [2]int, dst vulkan.Image, dstOrigin [2]int, i int, dx, dy, sigma, rad f64, clear bool) {
+		self.begin(dst, switch { case clear: Some(V4()); default: Option<V4>.None }, dstOrigin)
+		val r = self.r
+		val u = self.pc()
+		u[28] = f32(dx)
+		u[29] = f32(dy)
+		u[30] = f32(math.max(sigma, 0.3))
+		u[31] = f32(rad)
+		u[36] = f32(dstOrigin[0] - srcOrigin[0])
+		u[37] = f32(dstOrigin[1] - srcOrigin[1])
+		self.cmd.bind(r.blurPipe, r.pipeLayout, self.set(src))
+		self.cmd.push(r.pipeLayout, u)
+		self.cmd.draw(i, 1)
+		self.end()
+	}
+}
+
+// renderer is the windows' Vulkan renderer, opened once (None: software).
+var renderer = Option<*VulkanRenderer>.None
+var rendererTried = false
+
+// gpuRenderer returns the Vulkan renderer, unless GLOSS_GUI_SOFT is set
+// or there's no device.
+fn gpuRenderer(debug bool) ?*VulkanRenderer {
+	if !rendererTried {
+		rendererTried = true
+		if os.env("GLOSS_GUI_SOFT").isNone() {
+			val r, err = newVulkanRenderer()
+			if err != "" && debug {
+				fmt.eprintln("gui: " + err + "; drawing in software")
+			}
+			renderer = r
+			if val Some(rr) = r {
+				if debug {
+					fmt.eprintln("gui: Vulkan on " + rr.d.name)
+				}
+			}
+		}
+	}
+	return renderer
+}

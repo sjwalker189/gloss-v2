@@ -14,7 +14,7 @@ docker build -q --platform "linux/$arch" --build-arg ARCH="$arch" -t "gloss-wayl
 (cd "$here/wlinput" && GOOS=linux GOARCH="$arch" gloss build -o "$out/wlinput" .)
 (cd "$here/vptr" && GOOS=linux GOARCH="$arch" gloss build -o "$out/vptr" .)
 (cd "$here/ime" && GOOS=linux GOARCH="$arch" gloss build -o "$out/ime" .)
-cp "$here/wayland/sway.sh" "$here/wayland/input.sh" "$here/wayland/clipboard.sh" "$here/wayland/ime.sh" "$out/"
+cp "$here/wayland/sway.sh" "$here/wayland/input.sh" "$here/wayland/clipboard.sh" "$here/wayland/ime.sh" "$here/wayland/vulkan.sh" "$out/"
 got=$(docker run --rm --platform "linux/$arch" -v "$out":/t "gloss-wayland:$arch" /t/sway.sh /t/input.sh | tail -1)
 echo "$got"
 [ "$got" = "name: Gloss! clicks: 2" ] || { echo "FAIL"; exit 1; }
@@ -24,4 +24,7 @@ echo "$clip"
 ime=$(docker run --rm --platform "linux/$arch" -v "$out":/t "gloss-wayland:$arch" /t/sway.sh /t/ime.sh | tr '\n' '|')
 echo "$ime"
 [ "$ime" = "ime: active|name: 日本x clicks: 0|" ] || { echo "FAIL"; exit 1; }
+vk=$(docker run --rm --platform "linux/$arch" -v "$out":/t "gloss-wayland:$arch" /t/sway.sh /t/vulkan.sh | tr '\n' '|')
+echo "$vk"
+[ "$vk" = "Vulkan on llvmpipe|framed|" ] || { echo "FAIL"; exit 1; }
 echo PASS

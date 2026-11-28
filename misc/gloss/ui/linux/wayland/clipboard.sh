@@ -1,7 +1,7 @@
 #!/bin/sh
 # Inside the container: the clipboard both ways, and the primary
 # selection, between the test app and wl-clipboard.
-/t/wlinput > /t/wlinput.log 2>&1 &
+GLOSS_GUI_SOFT=1 /t/wlinput > /t/wlinput.log 2>&1 &
 sleep 2
 wl-copy "from outside"
 wtype -s 700 -k Tab -M ctrl v -m ctrl

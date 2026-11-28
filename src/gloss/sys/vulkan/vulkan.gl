@@ -1,0 +1,573 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build linux && (arm64 || amd64)
+
+// Package vulkan is the part of Vulkan gloss/ui/gui's renderer uses,
+// through the loader (libvulkan.so.1, loaded with dlopen): a device and
+// its queue, buffers and images in its memory, render passes, pipelines
+// of SPIR-V shaders, descriptor sets, and command buffers. Structs are
+// laid out by hand (LP64), each written into a byte buffer kept alive
+// over its call.
+package vulkan
+
+import (
+	"gloss/sys/ffi"
+	"runtime"
+	"unsafe"
+)
+
+// A Handle is a Vulkan object (dispatchable or not).
+pub type Handle uintptr
+
+// Formats, layouts, usages and other constants used.
+pub const (
+	FormatR8      = 9
+	FormatRGBA8   = 37
+	FormatBGRA8   = 44
+	LayoutUndefined = 0
+	LayoutGeneral   = 1
+	UsageTransferSrc = 1
+	UsageTransferDst = 2
+	UsageSampled     = 4
+	UsageColor       = 0x10
+	BufferStorage    = 0x20
+	BlendNone = 0
+	BlendOver = 1
+	BlendPlus = 2
+	StageVertex   = 1
+	StageFragment = 0x10
+)
+
+// A Device is a Vulkan device and its queue, and the functions used.
+pub struct Device {
+	instance Handle
+	phys     Handle
+	pub dev  Handle
+	queue    Handle
+	family   int
+	memTypes [32]u32 // property flags of the memory types
+	nTypes   int
+	pub name string
+	fns      Map<string, uintptr>
+	gdpa     uintptr // vkGetDeviceProcAddr
+	pool     Handle  // command pool
+	fence    Handle
+}
+
+// S is a struct being written: bytes, and what they point to, kept alive.
+struct S {
+	b    []byte
+	keep []any
+}
+
+fn st(size int) *S {
+	return &S(b: make([]byte, size), keep: nil)
+}
+
+extend S {
+	mut fn u32(off int, v u32) *S {
+		*(*u32)(unsafe.Pointer(&self.b[off])) = v
+		return self
+	}
+
+	mut fn i32(off int, v int) *S {
+		*(*i32)(unsafe.Pointer(&self.b[off])) = i32(v)
+		return self
+	}
+
+	mut fn u64(off int, v u64) *S {
+		*(*u64)(unsafe.Pointer(&self.b[off])) = v
+		return self
+	}
+
+	mut fn f32(off int, v f32) *S {
+		*(*f32)(unsafe.Pointer(&self.b[off])) = v
+		return self
+	}
+
+	mut fn h(off int, v Handle) *S {
+		return self.u64(off, u64(v))
+	}
+
+	// ptr points the field at another struct (or bytes), kept alive.
+	mut fn ptr(off int, o *S) *S {
+		self.keep = append(self.keep, o)
+		return self.u64(off, u64(uintptr(unsafe.Pointer(&o.b[0]))))
+	}
+
+	mut fn bytes(off int, b []byte) *S {
+		self.keep = append(self.keep, b)
+		return self.u64(off, u64(uintptr(unsafe.Pointer(&b[0]))))
+	}
+
+	fn p() ffi.Arg {
+		return ffi.ptr(uintptr(unsafe.Pointer(&self.b[0])))
+	}
+}
+
+// array lays structs of size bytes out one after another.
+fn array(items []*S, size int) *S {
+	val a = st(max(1, len(items)) * size)
+	for i, it in items {
+		copy(a.b[i * size:], it.b)
+		a.keep = append(a.keep, it)
+	}
+	return a
+}
+
+fn h(v Handle) ffi.Arg {
+	return ffi.ptr(uintptr(v))
+}
+
+fn n(v int) ffi.Arg {
+	return ffi.num(v)
+}
+
+fn out(p *Handle) ffi.Arg {
+	return ffi.ptr(uintptr(unsafe.Pointer(p)))
+}
+
+// open opens the first device (a GPU, or else the software one): err is
+// why it can't.
+pub fn open() (*Device, string) {
+	val lib, err = ffi.open("libvulkan.so.1")
+	if err != nil {
+		return nil, "vulkan: no libvulkan.so.1"
+	}
+	val gipa = lib.symbol("vkGetInstanceProcAddr")
+	if gipa == 0 {
+		return nil, "vulkan: no vkGetInstanceProcAddr"
+	}
+	val global = (name string) => {
+		val c = ffi.cstring(name)
+		val p = ffi.call(gipa, ffi.ptr(0), ffi.bytes(c)).ptr()
+		runtime.KeepAlive(c)
+		return p
+	}
+	val app = st(48).u32(0, 0).bytes(16, ffi.cstring("gloss")).bytes(32, ffi.cstring("gloss")).u32(44, (1 << 22) | (1 << 12)) // Vulkan 1.1
+	val ici = st(64).u32(0, 1).ptr(24, app)
+	var inst Handle = 0
+	if ffi.call(global("vkCreateInstance"), ici.p(), ffi.ptr(0), out(&inst)).int() != 0 {
+		return nil, "vulkan: vkCreateInstance failed"
+	}
+	runtime.KeepAlive(ici)
+	val d = &Device(instance: inst, phys: 0, dev: 0, queue: 0, family: -1, nTypes: 0, name: "", fns: {}, gdpa: 0, pool: 0, fence: 0)
+	val ifn = (name string) => {
+		val c = ffi.cstring(name)
+		val p = ffi.call(gipa, h(inst), ffi.bytes(c)).ptr()
+		runtime.KeepAlive(c)
+		return p
+	}
+	// The devices: a discrete or integrated GPU first, then any.
+	var count u32 = 0
+	ffi.call(ifn("vkEnumeratePhysicalDevices"), h(inst), ffi.ptr(uintptr(unsafe.Pointer(&count))), ffi.ptr(0))
+	if count == 0 {
+		return nil, "vulkan: no devices"
+	}
+	val devs = make([]Handle, int(count))
+	ffi.call(ifn("vkEnumeratePhysicalDevices"), h(inst), ffi.ptr(uintptr(unsafe.Pointer(&count))), ffi.ptr(uintptr(unsafe.Pointer(&devs[0]))))
+	val props = make([]byte, 1024)
+	var best = -1
+	var bestRank = 9
+	for i, pd in devs {
+		ffi.call(ifn("vkGetPhysicalDeviceProperties"), h(pd), ffi.bytes(props))
+		// deviceType at 16: 1 integrated, 2 discrete, 3 virtual, 4 CPU.
+		val t = int(*(*u32)(unsafe.Pointer(&props[16])))
+		val rank = switch { case t == 2: 0; case t == 1: 1; case t == 3: 2; default: 3 }
+		if rank < bestRank {
+			best = i
+			bestRank = rank
+		}
+	}
+	d.phys = devs[best]
+	ffi.call(ifn("vkGetPhysicalDeviceProperties"), h(d.phys), ffi.bytes(props))
+	d.name = ffi.goString(uintptr(unsafe.Pointer(&props[20])))
+	// A graphics queue family.
+	var nq u32 = 0
+	ffi.call(ifn("vkGetPhysicalDeviceQueueFamilyProperties"), h(d.phys), ffi.ptr(uintptr(unsafe.Pointer(&nq))), ffi.ptr(0))
+	val qprops = make([]byte, 24 * max(1, int(nq)))
+	ffi.call(ifn("vkGetPhysicalDeviceQueueFamilyProperties"), h(d.phys), ffi.ptr(uintptr(unsafe.Pointer(&nq))), ffi.bytes(qprops))
+	for i in int(nq) {
+		if *(*u32)(unsafe.Pointer(&qprops[24 * i])) & 1 != 0 { // VK_QUEUE_GRAPHICS_BIT
+			d.family = i
+			break
+		}
+	}
+	if d.family < 0 {
+		return nil, "vulkan: no graphics queue"
+	}
+	val mem = make([]byte, 528)
+	ffi.call(ifn("vkGetPhysicalDeviceMemoryProperties"), h(d.phys), ffi.bytes(mem))
+	d.nTypes = int(*(*u32)(unsafe.Pointer(&mem[0])))
+	for i in d.nTypes {
+		d.memTypes[i] = *(*u32)(unsafe.Pointer(&mem[4 + 8 * i]))
+	}
+	val prio = []f32([1.0])
+	val qci = st(40).u32(0, 2).u32(20, u32(d.family)).u32(24, 1)
+	qci.keep = append(qci.keep, prio)
+	qci.u64(32, u64(uintptr(unsafe.Pointer(&prio[0]))))
+	val dci = st(72).u32(0, 3).u32(20, 1).ptr(24, qci)
+	var dev Handle = 0
+	if ffi.call(ifn("vkCreateDevice"), h(d.phys), dci.p(), ffi.ptr(0), out(&dev)).int() != 0 {
+		return nil, "vulkan: vkCreateDevice failed"
+	}
+	runtime.KeepAlive(dci)
+	d.dev = dev
+	d.gdpa = ifn("vkGetDeviceProcAddr")
+	var q Handle = 0
+	ffi.call(d.proc("vkGetDeviceQueue"), h(dev), n(d.family), n(0), out(&q))
+	d.queue = q
+	val cpi = st(24).u32(0, 39).u32(16, 2).u32(20, u32(d.family)) // RESET_COMMAND_BUFFER
+	var pool Handle = 0
+	ffi.call(d.proc("vkCreateCommandPool"), h(dev), cpi.p(), ffi.ptr(0), out(&pool))
+	d.pool = pool
+	val fci = st(24).u32(0, 8)
+	var fence Handle = 0
+	ffi.call(d.proc("vkCreateFence"), h(dev), fci.p(), ffi.ptr(0), out(&fence))
+	d.fence = fence
+	return d, ""
+}
+
+extend Device {
+	// fn returns a device function.
+	mut fn proc(name string) uintptr {
+		if val p, ok = self.fns[name]; ok {
+			return p
+		}
+		val c = ffi.cstring(name)
+		val p = ffi.call(self.gdpa, h(self.dev), ffi.bytes(c)).ptr()
+		runtime.KeepAlive(c)
+		if p == 0 {
+			panic("vulkan: no " + name)
+		}
+		self.fns[name] = p
+		return p
+	}
+
+	// memType returns a memory type of the bits with the properties.
+	fn memType(bits u32, props u32) int {
+		for i in self.nTypes {
+			if bits & (1 << u32(i)) != 0 && self.memTypes[i] & props == props {
+				return i
+			}
+		}
+		return -1
+	}
+
+	// alloc allocates memory for requirements (size, alignment, bits at
+	// 0, 8, 16) with the properties.
+	mut fn alloc(req []byte, props u32) Handle {
+		val size = *(*u64)(unsafe.Pointer(&req[0]))
+		val bits = *(*u32)(unsafe.Pointer(&req[16]))
+		var t = self.memType(bits, props)
+		if t < 0 {
+			t = self.memType(bits, 0)
+		}
+		val ai = st(32).u32(0, 5).u64(16, size).u32(24, u32(t))
+		var mem Handle = 0
+		ffi.call(self.proc("vkAllocateMemory"), h(self.dev), ai.p(), ffi.ptr(0), out(&mem))
+		return mem
+	}
+}
+
+// A Buffer is a buffer in host-visible memory, mapped.
+pub struct Buffer {
+	pub handle Handle
+	mem        Handle
+	pub size   int
+	pub data   []byte
+}
+
+// An Image is an image in device memory, its view, and its size. Images
+// stay in the general layout.
+pub struct Image {
+	pub handle Handle
+	mem        Handle
+	pub view   Handle
+	pub w      int
+	pub h      int
+	pub format int
+	pub fb     Handle // its framebuffer, if a render target
+}
+
+extend Device {
+	// buffer makes a host-visible, coherent buffer of size bytes.
+	pub mut fn buffer(size int, usage int) Buffer {
+		val bci = st(56).u32(0, 12).u64(24, u64(size)).u32(32, u32(usage))
+		var b Handle = 0
+		ffi.call(self.proc("vkCreateBuffer"), h(self.dev), bci.p(), ffi.ptr(0), out(&b))
+		val req = make([]byte, 24)
+		ffi.call(self.proc("vkGetBufferMemoryRequirements"), h(self.dev), h(b), ffi.bytes(req))
+		val mem = self.alloc(req, 2 | 4) // HOST_VISIBLE | HOST_COHERENT
+		ffi.call(self.proc("vkBindBufferMemory"), h(self.dev), h(b), h(mem), n(0))
+		var p uintptr = 0
+		ffi.call(self.proc("vkMapMemory"), h(self.dev), h(mem), n(0), n(size), n(0), ffi.ptr(uintptr(unsafe.Pointer(&p))))
+		return Buffer(handle: b, mem: mem, size: size, data: unsafe.Slice((*byte)(unsafe.Pointer(p)), size))
+	}
+
+	pub mut fn freeBuffer(b Buffer) {
+		ffi.call(self.proc("vkDestroyBuffer"), h(self.dev), h(b.handle), ffi.ptr(0))
+		ffi.call(self.proc("vkFreeMemory"), h(self.dev), h(b.mem), ffi.ptr(0))
+	}
+
+	// image makes a w×h image in device memory, with its view (and its
+	// framebuffer, for rp, if a render target), and moves it to the
+	// general layout.
+	pub mut fn image(w, h_ int, format int, usage int, rp Handle) Image {
+		val ici = st(88).u32(0, 14).u32(20, 1).u32(24, u32(format)).u32(28, u32(w)).u32(32, u32(h_)).u32(36, 1).u32(40, 1).u32(44, 1).u32(48, 1).u32(56, u32(usage))
+		var img Handle = 0
+		ffi.call(self.proc("vkCreateImage"), h(self.dev), ici.p(), ffi.ptr(0), out(&img))
+		val req = make([]byte, 24)
+		ffi.call(self.proc("vkGetImageMemoryRequirements"), h(self.dev), h(img), ffi.bytes(req))
+		val mem = self.alloc(req, 1) // DEVICE_LOCAL
+		ffi.call(self.proc("vkBindImageMemory"), h(self.dev), h(img), h(mem), n(0))
+		val vci = st(80).u32(0, 15).h(24, img).u32(32, 1).u32(36, u32(format)).u32(56, 1).u32(64, 1).u32(72, 1)
+		var view Handle = 0
+		ffi.call(self.proc("vkCreateImageView"), h(self.dev), vci.p(), ffi.ptr(0), out(&view))
+		var fb Handle = 0
+		if rp != 0 {
+			val views = st(8).h(0, view)
+			val fci = st(64).u32(0, 37).h(24, rp).u32(32, 1).ptr(40, views).u32(48, u32(w)).u32(52, u32(h_)).u32(56, 1)
+			ffi.call(self.proc("vkCreateFramebuffer"), h(self.dev), fci.p(), ffi.ptr(0), out(&fb))
+		}
+		val im = Image(handle: img, mem: mem, view: view, w: w, h: h_, format: format, fb: fb)
+		// To the general layout, once.
+		val cmd = self.begin()
+		cmd.toGeneral(im)
+		self.submit(cmd)
+		return im
+	}
+
+	pub mut fn freeImage(im Image) {
+		if im.fb != 0 {
+			ffi.call(self.proc("vkDestroyFramebuffer"), h(self.dev), h(im.fb), ffi.ptr(0))
+		}
+		ffi.call(self.proc("vkDestroyImageView"), h(self.dev), h(im.view), ffi.ptr(0))
+		ffi.call(self.proc("vkDestroyImage"), h(self.dev), h(im.handle), ffi.ptr(0))
+		ffi.call(self.proc("vkFreeMemory"), h(self.dev), h(im.mem), ffi.ptr(0))
+	}
+
+	// sampler makes a linear sampler: clamped to transparent black (or to
+	// the edge).
+	pub mut fn sampler(edge bool) Handle {
+		val mode = u32(switch { case edge: 2; default: 3 }) // CLAMP_TO_EDGE, CLAMP_TO_BORDER
+		val sci = st(80).u32(0, 31).u32(20, 1).u32(24, 1).u32(32, mode).u32(36, mode).u32(40, mode).f32(68, 0.25).u32(72, 0) // FLOAT_TRANSPARENT_BLACK
+		var s Handle = 0
+		ffi.call(self.proc("vkCreateSampler"), h(self.dev), sci.p(), ffi.ptr(0), out(&s))
+		return s
+	}
+
+	// renderPass makes a render pass of one color attachment, cleared or
+	// loaded, in the general layout.
+	pub mut fn renderPass(format int, clear bool) Handle {
+		val att = st(36).u32(4, u32(format)).u32(8, 1).u32(12, u32(switch { case clear: 1; default: 0 })).u32(16, 0).u32(20, 2).u32(24, 1).u32(28, 1).u32(32, 1)
+		val ref = st(8).u32(0, 0).u32(4, 1)
+		val sub = st(72).u32(4, 0).u32(24, 1).ptr(32, ref)
+		val rpi = st(64).u32(0, 38).u32(20, 1).ptr(24, att).u32(32, 1).ptr(40, sub)
+		var rp Handle = 0
+		ffi.call(self.proc("vkCreateRenderPass"), h(self.dev), rpi.p(), ffi.ptr(0), out(&rp))
+		return rp
+	}
+
+	// shader makes a shader module of SPIR-V.
+	pub mut fn shader(spv []byte) Handle {
+		val smi = st(40).u32(0, 16).u64(24, u64(len(spv))).bytes(32, spv)
+		var m Handle = 0
+		ffi.call(self.proc("vkCreateShaderModule"), h(self.dev), smi.p(), ffi.ptr(0), out(&m))
+		return m
+	}
+
+	// layout makes the descriptor set layout (a storage buffer, then
+	// three sampled images) and the pipeline layout (with push constants
+	// of pcSize bytes) the shaders use.
+	pub mut fn layout(pcSize int) (Handle, Handle) {
+		var binds []*S
+		binds = append(binds, st(24).u32(0, 0).u32(4, 7).u32(8, 1).u32(12, StageVertex | StageFragment))
+		for b in 3 {
+			binds = append(binds, st(24).u32(0, u32(b + 1)).u32(4, 1).u32(8, 1).u32(12, StageFragment))
+		}
+		val dsl = st(32).u32(0, 32).u32(20, 4).ptr(24, array(binds, 24))
+		var set Handle = 0
+		ffi.call(self.proc("vkCreateDescriptorSetLayout"), h(self.dev), dsl.p(), ffi.ptr(0), out(&set))
+		val sets = st(8).h(0, set)
+		val pcr = st(12).u32(0, StageVertex | StageFragment).u32(4, 0).u32(8, u32(pcSize))
+		val pli = st(48).u32(0, 30).u32(20, 1).ptr(24, sets).u32(32, 1).ptr(40, pcr)
+		var pl Handle = 0
+		ffi.call(self.proc("vkCreatePipelineLayout"), h(self.dev), pli.p(), ffi.ptr(0), out(&pl))
+		return set, pl
+	}
+
+	// pipeline makes a graphics pipeline: a triangle strip of the vertex
+	// shader, the fragment shader, the blending (none, over, or plus),
+	// viewport and scissor dynamic.
+	pub mut fn pipeline(layout Handle, rp Handle, vert, frag Handle, blend int) Handle {
+		val main = ffi.cstring("main")
+		val stages = array([st(48).u32(0, 18).u32(20, StageVertex).h(24, vert).bytes(32, main), st(48).u32(0, 18).u32(20, StageFragment).h(24, frag).bytes(32, main)], 48)
+		val vi = st(48).u32(0, 19)
+		val ia = st(32).u32(0, 20).u32(20, 4) // TRIANGLE_STRIP
+		val vp = st(48).u32(0, 22).u32(20, 1).u32(32, 1)
+		val rs = st(64).u32(0, 23).u32(28, 0).u32(32, 0).u32(36, 0).f32(56, 1)
+		val ms = st(48).u32(0, 24).u32(20, 1)
+		// Premultiplied: over is (1, 1 - src alpha); plus is (1, 1).
+		val src = u32(switch { case blend == BlendNone: 1; default: 1 })
+		val dst = u32(switch { case blend == BlendOver: 7; case blend == BlendPlus: 1; default: 0 })
+		val ba = st(32).u32(0, u32(switch { case blend == BlendNone: 0; default: 1 })).u32(4, src).u32(8, dst).u32(12, 0).u32(16, src).u32(20, dst).u32(24, 0).u32(28, 0xf)
+		val cb = st(56).u32(0, 26).u32(28, 1).ptr(32, ba)
+		val dyn = st(8).u32(0, 0).u32(4, 1)
+		val ds = st(32).u32(0, 27).u32(20, 2).ptr(24, dyn)
+		val gpi = st(144).u32(0, 28).u32(20, 2).ptr(24, stages).ptr(32, vi).ptr(40, ia).ptr(56, vp).ptr(64, rs).ptr(72, ms).ptr(88, cb).ptr(96, ds).h(104, layout).h(112, rp).u32(120, 0).i32(136, -1)
+		var p Handle = 0
+		ffi.call(self.proc("vkCreateGraphicsPipelines"), h(self.dev), ffi.ptr(0), n(1), gpi.p(), ffi.ptr(0), out(&p))
+		runtime.KeepAlive(gpi)
+		return p
+	}
+
+	// descriptorPool makes a pool of sets of the layout's kinds.
+	pub mut fn descriptorPool(sets int) Handle {
+		val sizes = array([st(8).u32(0, 7).u32(4, u32(sets)), st(8).u32(0, 1).u32(4, u32(3 * sets))], 8)
+		val dpi = st(40).u32(0, 33).u32(20, u32(sets)).u32(24, 2).ptr(32, sizes)
+		var p Handle = 0
+		ffi.call(self.proc("vkCreateDescriptorPool"), h(self.dev), dpi.p(), ffi.ptr(0), out(&p))
+		return p
+	}
+
+	pub mut fn resetPool(pool Handle) {
+		ffi.call(self.proc("vkResetDescriptorPool"), h(self.dev), h(pool), n(0))
+	}
+
+	// descriptorSet allocates a set of the layout from the pool and
+	// writes it: the storage buffer, and three images with their samplers.
+	pub mut fn descriptorSet(pool Handle, layout Handle, buf Buffer, views [3]Handle, samplers [3]Handle) Handle {
+		val layouts = st(8).h(0, layout)
+		val ai = st(40).u32(0, 34).h(16, pool).u32(24, 1).ptr(32, layouts)
+		var set Handle = 0
+		ffi.call(self.proc("vkAllocateDescriptorSets"), h(self.dev), ai.p(), out(&set))
+		val bi = st(24).h(0, buf.handle).u64(8, 0).u64(16, u64(buf.size))
+		var writes []*S
+		writes = append(writes, st(64).u32(0, 35).h(16, set).u32(24, 0).u32(32, 1).u32(36, 7).ptr(48, bi))
+		for k in 3 {
+			val ii = st(24).h(0, samplers[k]).h(8, views[k]).u32(16, LayoutGeneral)
+			writes = append(writes, st(64).u32(0, 35).h(16, set).u32(24, u32(k + 1)).u32(32, 1).u32(36, 1).ptr(40, ii))
+		}
+		val arr = array(writes, 64)
+		ffi.call(self.proc("vkUpdateDescriptorSets"), h(self.dev), n(4), arr.p(), n(0), ffi.ptr(0))
+		runtime.KeepAlive(arr)
+		return set
+	}
+
+	// begin starts a command buffer.
+	pub mut fn begin() Cmd {
+		val ai = st(32).u32(0, 40).h(16, self.pool).u32(24, 0).u32(28, 1)
+		var cb Handle = 0
+		ffi.call(self.proc("vkAllocateCommandBuffers"), h(self.dev), ai.p(), out(&cb))
+		val bi = st(32).u32(0, 42).u32(16, 1)
+		ffi.call(self.proc("vkBeginCommandBuffer"), h(cb), bi.p())
+		return Cmd(d: self, cb: cb)
+	}
+
+	// submit ends a command buffer, runs it and waits for it.
+	pub mut fn submit(c Cmd) {
+		ffi.call(self.proc("vkEndCommandBuffer"), h(c.cb))
+		val cbs = st(8).h(0, c.cb)
+		val si = st(72).u32(0, 4).u32(40, 1).ptr(48, cbs)
+		ffi.call(self.proc("vkQueueSubmit"), h(self.queue), n(1), si.p(), h(self.fence))
+		val fences = st(8).h(0, self.fence)
+		ffi.call(self.proc("vkWaitForFences"), h(self.dev), n(1), fences.p(), n(1), ffi.ptr(^uintptr(0)))
+		ffi.call(self.proc("vkResetFences"), h(self.dev), n(1), fences.p())
+		ffi.call(self.proc("vkFreeCommandBuffers"), h(self.dev), h(self.pool), n(1), cbs.p())
+		runtime.KeepAlive(si)
+	}
+}
+
+// A Cmd is a command buffer being recorded.
+pub struct Cmd {
+	d  *Device
+	cb Handle
+}
+
+extend Cmd {
+	// toGeneral moves a new image to the general layout.
+	pub fn toGeneral(im Image) {
+		val b = st(72).u32(0, 45).u32(16, 0).u32(20, 0x1000 | 0x20 | 0x100).u32(24, LayoutUndefined).u32(28, LayoutGeneral).u32(32, ^u32(0)).u32(36, ^u32(0)).h(40, im.handle).u32(48, 1).u32(56, 1).u32(64, 1)
+		ffi.call(self.d.proc("vkCmdPipelineBarrier"), h(self.cb), n(1), n(0x10000), n(0), n(0), ffi.ptr(0), n(0), ffi.ptr(0), n(1), b.p())
+		runtime.KeepAlive(b)
+	}
+
+	// barrier makes every write before it visible to every read after.
+	pub fn barrier() {
+		val m = st(24).u32(0, 46).u32(16, 0x1ffff).u32(20, 0x1ffff)
+		ffi.call(self.d.proc("vkCmdPipelineBarrier"), h(self.cb), n(0x10000), n(0x10000), n(0), n(1), m.p(), n(0), ffi.ptr(0), n(0), ffi.ptr(0))
+		runtime.KeepAlive(m)
+	}
+
+	// beginPass starts a render pass on the image's framebuffer, cleared
+	// to the color if rp clears, viewport the whole image, scissor the
+	// rectangle (x, y, w, h).
+	pub fn beginPass(rp Handle, im Image, clear [4]f32, scissor [4]int) {
+		val cv = st(16).f32(0, clear[0]).f32(4, clear[1]).f32(8, clear[2]).f32(12, clear[3])
+		val bi = st(64).u32(0, 43).h(16, rp).h(24, im.fb).i32(32, 0).i32(36, 0).u32(40, u32(im.w)).u32(44, u32(im.h)).u32(48, 1).ptr(56, cv)
+		ffi.call(self.d.proc("vkCmdBeginRenderPass"), h(self.cb), bi.p(), n(0))
+		val vp = st(24).f32(0, 0).f32(4, 0).f32(8, f32(im.w)).f32(12, f32(im.h)).f32(16, 0).f32(20, 1)
+		ffi.call(self.d.proc("vkCmdSetViewport"), h(self.cb), n(0), n(1), vp.p())
+		val sc = st(16).i32(0, scissor[0]).i32(4, scissor[1]).u32(8, u32(scissor[2])).u32(12, u32(scissor[3]))
+		ffi.call(self.d.proc("vkCmdSetScissor"), h(self.cb), n(0), n(1), sc.p())
+		runtime.KeepAlive(bi)
+		runtime.KeepAlive(vp)
+		runtime.KeepAlive(sc)
+	}
+
+	pub fn endPass() {
+		ffi.call(self.d.proc("vkCmdEndRenderPass"), h(self.cb))
+	}
+
+	pub fn bind(p Handle, layout Handle, set Handle) {
+		ffi.call(self.d.proc("vkCmdBindPipeline"), h(self.cb), n(0), h(p))
+		val sets = st(8).h(0, set)
+		ffi.call(self.d.proc("vkCmdBindDescriptorSets"), h(self.cb), n(0), h(layout), n(0), n(1), sets.p(), n(0), ffi.ptr(0))
+		runtime.KeepAlive(sets)
+	}
+
+	pub fn push(layout Handle, data []f32) {
+		ffi.call(self.d.proc("vkCmdPushConstants"), h(self.cb), h(layout), n(StageVertex | StageFragment), n(0), n(4 * len(data)), ffi.ptr(uintptr(unsafe.Pointer(&data[0]))))
+		runtime.KeepAlive(data)
+	}
+
+	// draw draws count instances of a 4-vertex strip, from first.
+	pub fn draw(first, count int) {
+		ffi.call(self.d.proc("vkCmdDraw"), h(self.cb), n(4), n(count), n(0), n(first))
+	}
+
+	// copyImage copies a w×h region of src at (sx, sy) to dst at (dx, dy).
+	pub fn copyImage(src Image, sx, sy int, dst Image, dx, dy, w, h_ int) {
+		val r = st(68).u32(0, 1).u32(12, 1).i32(16, sx).i32(20, sy).u32(28, 1).u32(40, 1).i32(44, dx).i32(48, dy).u32(56, u32(w)).u32(60, u32(h_)).u32(64, 1)
+		ffi.call(self.d.proc("vkCmdCopyImage"), h(self.cb), h(src.handle), n(LayoutGeneral), h(dst.handle), n(LayoutGeneral), n(1), r.p())
+		runtime.KeepAlive(r)
+	}
+
+	// toBuffer copies an image into a buffer (its rows packed).
+	pub fn toBuffer(im Image, buf Buffer) {
+		val r = st(56).u32(16, 1).u32(28, 1).u32(44, u32(im.w)).u32(48, u32(im.h)).u32(52, 1)
+		ffi.call(self.d.proc("vkCmdCopyImageToBuffer"), h(self.cb), h(im.handle), n(LayoutGeneral), h(buf.handle), n(1), r.p())
+		runtime.KeepAlive(r)
+	}
+
+	// fromBuffer copies w×h pixels from a buffer at offset into an image
+	// at (x, y).
+	pub fn fromBuffer(buf Buffer, offset int, im Image, x, y, w, h_ int) {
+		val r = st(56).u64(0, u64(offset)).u32(16, 1).u32(28, 1).i32(32, x).i32(36, y).u32(44, u32(w)).u32(48, u32(h_)).u32(52, 1)
+		ffi.call(self.d.proc("vkCmdCopyBufferToImage"), h(self.cb), h(buf.handle), h(im.handle), n(LayoutGeneral), n(1), r.p())
+		runtime.KeepAlive(r)
+	}
+}
+
+extend Buffer {
+	// writeF32 writes floats at a byte offset.
+	pub fn writeF32(off int, d []f32) {
+		if len(d) == 0 {
+			return
+		}
+		copy(self.data[off:off + 4 * len(d)], unsafe.Slice((*byte)(unsafe.Pointer(&d[0])), 4 * len(d)))
+	}
+}

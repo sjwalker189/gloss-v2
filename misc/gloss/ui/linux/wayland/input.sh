@@ -2,7 +2,7 @@
 # Inside the container: runs the input test app, types into its field by
 # a virtual keyboard, clicks its button twice by a virtual pointer, and
 # screenshots it.
-/t/wlinput > /t/wlinput.log 2>&1 &
+GLOSS_GUI_SOFT=1 /t/wlinput > /t/wlinput.log 2>&1 &
 sleep 2
 # One virtual keyboard, after a pause for the client to take it.
 wtype -s 700 -k Tab -s 50 "hello wayland" -M ctrl a -m ctrl -s 50 "Gloss!"
