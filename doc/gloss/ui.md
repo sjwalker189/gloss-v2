@@ -401,6 +401,21 @@ Renderers use keys to offer services, such as `html.location` and
 
     In tests, `App.dragOver`, `dragLeave` and `drop` stand in for the
     platform. Dragging within a window is still `onDrag`'s job.
+  - **Trackpad gestures.** Scrolling knows its phase: fingers on the
+    pad, lifted, or the momentum after them (`WheelPhase`, which the
+    platform reports through `App.setWheelPhase`).
+    - A bouncing scroll stretches only under the fingers and holds the
+      stretch while they rest. When they lift, it springs back (or
+      snaps).
+    - Momentum that runs past an end overshoots a little, by its speed,
+      and the rest is dropped as the scroll springs back.
+    - `onPinch={p => ...}` on a Box follows a pinch and turn:
+      `p.scale` and `p.rotation` (degrees, counterclockwise) since it
+      began, its centre, and its phase. It comes from the trackpad's
+      magnify and rotate events, or from two fingers on a touch screen.
+    - `onSwipe={d => ...}` hears a swipe (`SwipeDirection`, the way the
+      content is pushed). That is a scroll gesture of 60 points or more,
+      mostly one way, that no scroll moved for, or a three-finger swipe.
   - **Tests.** `gui.mount(app, w, h, scale)` runs an interface without a
     window: `click`, `press`, `typeText`, `wheel`, `advance`, `settle`,
     `frame` (the software renderer's pixels) and `accessibility` (the
