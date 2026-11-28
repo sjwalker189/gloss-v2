@@ -204,9 +204,9 @@ Renderers use keys to offer services, such as `html.location` and
 
     `misc/gloss/ui/linux/x11.sh [arm64|amd64]` runs the test app on
     Xvfb, typing and clicking with xdotool and checking the clipboard
-    with xclip. Not yet: input methods (XIM), the primary selection,
-    drag and drop (XDND), and screen readers on X11 (the AT-SPI bridge
-    serves Wayland).
+    with xclip. Screen readers reach X11's windows through the same
+    AT-SPI bridge as Wayland's. Not yet: input methods (XIM), the
+    primary selection, and drag and drop (XDND).
   - **AT-SPI2.** `atspi_linux.gl` shows the accessibility tree to Linux's
     screen readers (Orca) on the accessibility bus. It speaks D-Bus
     through `gloss/sys/dbus`, a client in Gloss: EXTERNAL authentication,
@@ -224,8 +224,11 @@ Renderers use keys to offer services, such as `html.location` and
       live regions' and toasts' announcements as `Announcement` events.
       The loop polls the bus beside the compositor.
 
+    The bridge works through the `A11yWindow` and `A11yHost`
+    interfaces, which both Wayland's and X11's windows implement.
     `misc/gloss/ui/linux/atspi.sh [arm64|amd64]` reads the test app
-    with pyatspi in a D-Bus session, as Orca would. It walks the tree,
+    with pyatspi in a D-Bus session, as Orca would, on sway and then on
+    Xvfb. It walks the tree,
     presses the button by its action, moves the focus and hears the
     event. `GLOSS_GUI_NO_ATSPI` turns the bridge off.
   - **Vulkan.** `vulkan_linux.gl` draws scenes as Metal's renderer does,
