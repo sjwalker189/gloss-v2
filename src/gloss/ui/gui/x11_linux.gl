@@ -1,0 +1,743 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build linux && (arm64 || amd64)
+
+package gui
+
+import (
+	"fmt"
+	"gloss/sys/x11"
+	"gloss/ui"
+	"math"
+	"os"
+	"strings"
+	"time"
+)
+
+// X11's windows, for desktops without Wayland (and XWayland), spoken to
+// the server in Gloss (gloss/sys/x11). A window is an X window; its
+// frames are drawn (by Vulkan or the software renderer) and put in bands
+// (PutImage). Keys go through the server's keyboard mapping, the
+// pointer's buttons 4-7 are the wheel, cursors are the cursor font's,
+// the scale is Xft.dpi's, full screen is _NET_WM_STATE's, and the
+// clipboard is the CLIPBOARD selection.
+
+// X11Platform is a connection to an X server.
+struct X11Platform {
+	conn      *x11.Conn
+	windows   List<*X11Window>
+	focus     ?*X11Window
+	over      ?*X11Window
+	keysyms   []u32 // by (keycode - minCode) * perCode
+	perCode   int
+	gc        u32
+	cursorFont u32
+	cursors   Map<int, u32>
+	scale     f64
+	atoms     Map<string, u32>
+	clipText  string // what we own of CLIPBOARD
+	owning    bool
+	start     time.Instant
+	debug     bool
+}
+
+struct X11Window {
+	p        *X11Platform
+	app      *App
+	id       u32
+	width    int // in points
+	height   int
+	closed   bool
+	fullscreen bool
+	cursor   Cursor
+	title    string
+	mapped   bool
+	lastW    int
+}
+
+// newX11Platform connects to $DISPLAY: None without it.
+fn newX11Platform() ?Platform {
+	if os.env("DISPLAY").isNone() {
+		return None
+	}
+	val conn, err = x11.connect()
+	if err != "" {
+		fmt.eprintln("gui: " + err)
+		return None
+	}
+	val p = &X11Platform(conn: conn, windows: [], focus: None, over: None, keysyms: [], perCode: 0, gc: 0, cursorFont: 0, cursors: {}, scale: 1,
+		atoms: {}, clipText: "", owning: false, start: time.now(), debug: os.env("GLOSS_GUI_DEBUG").isSome())
+	p.keyboardMapping()
+	p.scale = p.dpiScale()
+	if p.debug {
+		fmt.eprintf("gui: X11 %v×%v, depth %v, scale %v\n", conn.width, conn.height, conn.rootDepth, p.scale)
+	}
+	return Some(Platform(p))
+}
+
+extend X11Platform {
+	fn now() f64 {
+		return time.since(self.start).seconds()
+	}
+
+	mut fn atom(name string) u32 {
+		if val Some(a) = self.atoms.get(name) {
+			return a
+		}
+		val a = self.conn.atom(name)
+		self.atoms[name] = a
+		return a
+	}
+
+	// keyboardMapping reads the keysyms of every keycode.
+	mut fn keyboardMapping() {
+		val c = self.conn
+		val count = c.maxCode - c.minCode + 1
+		val w = x11.req(101, 0) // GetKeyboardMapping
+		w.byte(byte(c.minCode))
+		w.byte(byte(count))
+		w.u16(0)
+		val r = c.reply(c.request(w))
+		if len(r) < 32 {
+			return
+		}
+		self.perCode = int(r[1])
+		var syms []u32
+		for var i = 32; i + 4 <= len(r); i += 4 {
+			syms = append(syms, x11.u32At(r, i))
+		}
+		self.keysyms = syms
+	}
+
+	// dpiScale is Xft.dpi's (of the root's RESOURCE_MANAGER) over 96.
+	mut fn dpiScale() f64 {
+		val text = self.property(self.conn.root, self.atom("RESOURCE_MANAGER"))
+		for line in strings.split(text, "\n") {
+			if strings.hasPrefix(line, "Xft.dpi:") {
+				val v = strings.trimSpace(strings.trimPrefix(line, "Xft.dpi:"))
+				var dpi = 0.0
+				for ch in v {
+					if ch >= '0' && ch <= '9' {
+						dpi = dpi * 10 + f64(ch - '0')
+					} else {
+						break
+					}
+				}
+				if dpi >= 96 {
+					return math.round(dpi / 96 * 4) / 4
+				}
+			}
+		}
+		return 1
+	}
+
+	// property reads a window's property as text.
+	mut fn property(win u32, prop u32) string {
+		val w = x11.req(20, 0) // GetProperty
+		w.u32(win)
+		w.u32(prop)
+		w.u32(0)
+		w.u32(0)
+		w.u32(1 << 20)
+		val r = self.conn.reply(self.conn.request(w))
+		if len(r) < 32 {
+			return ""
+		}
+		val format = int(r[1])
+		val n = int(x11.u32At(r, 16)) * max(1, format / 8)
+		if 32 + n > len(r) {
+			return ""
+		}
+		return string(r[32:32 + n])
+	}
+
+	// setProperty replaces a window's property (format 8 or 32).
+	mut fn setProperty(win, prop, kind u32, format int, data []byte) {
+		val w = x11.req(18, 0) // ChangeProperty, replace
+		w.u32(win)
+		w.u32(prop)
+		w.u32(kind)
+		w.byte(byte(format))
+		w.byte(0)
+		w.u16(0)
+		w.u32(u32(len(data) / (format / 8)))
+		w.bytesPadded(data)
+		self.conn.request(w)
+	}
+
+	// keyOf returns a key event's keysym, as shifted.
+	fn symOf(code int, state int) u32 {
+		if self.perCode == 0 {
+			return 0
+		}
+		val base = (code - self.conn.minCode) * self.perCode
+		if base < 0 || base + 1 >= len(self.keysyms) {
+			return 0
+		}
+		val lower = self.keysyms[base]
+		val upper = switch { case self.keysyms[base + 1] != 0: self.keysyms[base + 1]; default: lower }
+		val shift = state & 1 != 0
+		val caps = state & 2 != 0
+		val letter = (lower >= 'a' && lower <= 'z')
+		return switch {
+			case shift != (caps && letter): upper
+			default: lower
+		}
+	}
+
+	// keyDown gives a key to the focused window: named, a shortcut (Ctrl,
+	// as Cmd on macOS), or text.
+	mut fn keyDown(code int, state int) {
+		if self.focus.isNone() {
+			return
+		}
+		val w = self.focus.unwrap(self.windows[0])
+		val sym = self.symOf(code, state)
+		val shift = state & 1 != 0
+		val ctrl = state & 4 != 0
+		val alt = state & 8 != 0
+		val superKey = state & 0x40 != 0
+		val mods = Key(name: "", ch: 0, shift: shift, alt: alt, cmd: ctrl, ctrl: superKey)
+		val named = match sym {
+			0xff0d | 0xff8d => "enter",
+			0xff09 => switch { case shift: "backtab"; default: "tab" },
+			0xfe20 => "backtab",
+			0xff08 => "backspace",
+			0xffff => "delete",
+			0xff1b => "esc",
+			0x20 => "space",
+			0xff51 => "left",
+			0xff52 => "up",
+			0xff53 => "right",
+			0xff54 => "down",
+			0xff50 => "home",
+			0xff57 => "end",
+			0xff55 => "pageup",
+			0xff56 => "pagedown",
+			_ => "",
+		}
+		if named != "" {
+			w.app.key(Key(...mods, name: named, ch: switch { case named == "space": ' '; default: 0 }))
+			return
+		}
+		// Latin-1 keysyms are their code points; others are 0x01000000 +
+		// the code point.
+		var ch = rune(0)
+		if (sym >= 0x20 && sym < 0x7f) || (sym >= 0xa0 && sym <= 0xff) {
+			ch = rune(sym)
+		} else if sym & 0xff000000 == 0x01000000 {
+			ch = rune(sym & 0xffffff)
+		}
+		if ch == 0 {
+			return
+		}
+		if ctrl || superKey {
+			if ch >= 'A' && ch <= 'Z' {
+				ch = ch - 'A' + 'a'
+			}
+			w.app.key(Key(...mods, ch: ch))
+			return
+		}
+		if w.app.focusedInput() {
+			w.app.insertText(string(ch))
+		} else {
+			w.app.key(Key(...mods, ch: ch))
+		}
+	}
+
+	fn windowOf(id u32) ?*X11Window {
+		return self.windows.find(w => w.id == id)
+	}
+
+	// event handles an X event.
+	mut fn event(e []byte) {
+		val code = int(e[0] & 0x7f)
+		match code {
+			2 => { // KeyPress
+				self.keyDown(int(e[1]), int(x11.u16At(e, 28)))
+			},
+			4 | 5 => { // ButtonPress, ButtonRelease
+				val w = self.windowOf(x11.u32At(e, 12))
+				if val Some(win) = w {
+					val s = self.scale
+					val x = f64(x11.i16At(e, 24)) / s
+					val y = f64(x11.i16At(e, 26)) / s
+					val button = int(e[1])
+					val press = code == 4
+					val state = int(x11.u16At(e, 28))
+					match button {
+						1 => if press {
+							win.app.pointerDown(x, y, state & 1 != 0)
+						} else {
+							win.app.pointerUp(x, y)
+						},
+						3 => if press {
+							win.app.contextClick(x, y)
+						},
+						4 | 5 | 6 | 7 => if press {
+							// The wheel: a notch scrolls 40 points.
+							val d = switch { case button == 4 || button == 6: -40.0; default: 40.0 }
+							win.app.setWheelPhase(WheelPhase.Wheel, x, y)
+							if button <= 5 {
+								win.app.wheel(x, y, 0, d)
+							} else {
+								win.app.wheel(x, y, d, 0)
+							}
+						},
+						_ => {},
+					}
+				}
+			},
+			6 => { // MotionNotify
+				if val Some(win) = self.windowOf(x11.u32At(e, 12)) {
+					self.over = Some(win)
+					win.app.pointerMove(f64(x11.i16At(e, 24)) / self.scale, f64(x11.i16At(e, 26)) / self.scale)
+				}
+			},
+			7 => { self.over = self.windowOf(x11.u32At(e, 12)) }, // EnterNotify
+			8 => { // LeaveNotify
+				if val Some(win) = self.windowOf(x11.u32At(e, 12)) {
+					win.app.pointerMove(-1, -1)
+				}
+				self.over = None
+			},
+			9 => { self.focus = self.windowOf(x11.u32At(e, 4)) }, // FocusIn
+			10 => { // FocusOut
+				if self.focus.map(f => f.id == x11.u32At(e, 4)) ?? false {
+					self.focus = None
+				}
+			},
+			12 => { // Expose
+				if val Some(win) = self.windowOf(x11.u32At(e, 4)) {
+					win.app.screen.dirty = true
+				}
+			},
+			22 => { // ConfigureNotify
+				if val Some(win) = self.windowOf(x11.u32At(e, 8)) {
+					win.width = int(math.round(f64(x11.u16At(e, 20)) / self.scale))
+					win.height = int(math.round(f64(x11.u16At(e, 22)) / self.scale))
+					win.app.screen.dirty = true
+				}
+			},
+			19 => { // MapNotify
+				if val Some(win) = self.windowOf(x11.u32At(e, 8)) {
+					win.mapped = true
+				}
+			},
+			33 => { // ClientMessage: WM_DELETE_WINDOW
+				if val Some(win) = self.windowOf(x11.u32At(e, 4)) {
+					if x11.u32At(e, 12) == self.atom("WM_DELETE_WINDOW") {
+						win.closed = true
+					}
+				}
+			},
+			29 => { self.owning = false }, // SelectionClear
+			30 => self.selectionRequest(e), // SelectionRequest
+			_ => {},
+		}
+	}
+
+	// cursorId returns a cursor of the cursor font.
+	mut fn cursorId(c Cursor) u32 {
+		val glyph = match c {
+			Default => 68, // left_ptr
+			Pointer => 60, // hand2
+			Text => 152, // xterm
+			Crosshair => 34,
+			NotAllowed => 88, // X_cursor
+			Grab => 58, // hand1
+			Grabbing => 52, // fleur
+			ResizeLeftRight => 108, // sb_h_double_arrow
+			ResizeUpDown => 116, // sb_v_double_arrow
+		}
+		if val Some(id) = self.cursors.get(glyph) {
+			return id
+		}
+		val c11 = self.conn
+		if self.cursorFont == 0 {
+			self.cursorFont = c11.id()
+			val w = x11.req(45, 0) // OpenFont
+			w.u32(self.cursorFont)
+			w.u16(6)
+			w.u16(0)
+			w.bytesPadded([]byte("cursor"))
+			c11.request(w)
+		}
+		val id = c11.id()
+		val w = x11.req(94, 0) // CreateGlyphCursor
+		w.u32(id)
+		w.u32(self.cursorFont)
+		w.u32(self.cursorFont)
+		w.u16(glyph)
+		w.u16(glyph + 1)
+		w.u16(0).u16(0).u16(0)
+		w.u16(0xffff).u16(0xffff).u16(0xffff)
+		c11.request(w)
+		self.cursors[glyph] = id
+		return id
+	}
+
+	// Platform.
+
+	mut fn open(app fn() Node, o WindowOptions, primary bool) Surface {
+		val wd = switch { case o.width > 0: o.width; default: 640 }
+		val ht = switch { case o.height > 0: o.height; default: 480 }
+		val a = mountWith(app, f64(wd), f64(ht), self.scale, Options(theme: light, fonts: None, clipboard: Some(Clipboard(&X11Clipboard(p: self))), followSystem: false))
+		val c = self.conn
+		val id = c.id()
+		val w = x11.req(1, c.rootDepth) // CreateWindow
+		w.u32(id)
+		w.u32(c.root)
+		w.u16(0).u16(0)
+		w.u16(int(f64(wd) * self.scale)).u16(int(f64(ht) * self.scale))
+		w.u16(0)
+		w.u16(1) // InputOutput
+		w.u32(0) // the parent's visual
+		w.u32(0x1 | 0x800) // background pixmap, event mask
+		w.u32(0) // no background: frames cover it
+		// Keys, buttons, enter, leave, motion, exposure, structure, focus.
+		w.u32(0x1 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x8000 | 0x20000 | 0x200000)
+		c.request(w)
+		val win = &X11Window(p: self, app: a, id: id, width: wd, height: ht, closed: false, fullscreen: false, cursor: Cursor.Default, title: o.title, mapped: false, lastW: 0)
+		val utf8 = self.atom("UTF8_STRING")
+		self.setProperty(id, self.atom("_NET_WM_NAME"), utf8, 8, []byte(o.title))
+		self.setProperty(id, 39, 31, 8, []byte(o.title)) // WM_NAME, STRING
+		self.setProperty(id, 67, 31, 8, []byte("gloss\x00Gloss\x00")) // WM_CLASS
+		val del = self.atom("WM_DELETE_WINDOW")
+		self.setProperty(id, self.atom("WM_PROTOCOLS"), 4, 32, []byte([byte(del), byte(del >> 8), byte(del >> 16), byte(del >> 24)])) // ATOM
+		if o.minWidth > 0 || o.minHeight > 0 {
+			// WM_NORMAL_HINTS: PMinSize.
+			val hints = make([]byte, 72)
+			hints[0] = 16
+			val mw = int(f64(o.minWidth) * self.scale)
+			val mh = int(f64(o.minHeight) * self.scale)
+			hints[20] = byte(mw)
+			hints[21] = byte(mw >> 8)
+			hints[24] = byte(mh)
+			hints[25] = byte(mh >> 8)
+			self.setProperty(id, 40, 41, 32, hints) // WM_NORMAL_HINTS, WM_SIZE_HINTS
+		}
+		if self.gc == 0 {
+			self.gc = c.id()
+			val g = x11.req(55, 0) // CreateGC
+			g.u32(self.gc)
+			g.u32(id)
+			g.u32(0)
+			c.request(g)
+		}
+		val m = x11.req(8, 0) // MapWindow
+		m.u32(id)
+		c.request(m)
+		self.windows.push(win)
+		if o.fullScreen {
+			self.fullScreen(win, true)
+		}
+		// Wait for it to show.
+		var waited = 0
+		for !win.mapped && waited < 100 && c.err == "" {
+			val e = c.next(20)
+			if len(e) >= 32 {
+				self.event(e)
+			} else {
+				waited++
+			}
+		}
+		self.focus = Some(win)
+		return Surface(win)
+	}
+
+	mut fn started(first Surface) {}
+
+	mut fn wait(seconds f64) {
+		val c = self.conn
+		var e = c.next(int(seconds * 1000))
+		for len(e) >= 32 {
+			self.event(e)
+			if !c.pending() {
+				break
+			}
+			e = c.next(0)
+		}
+		if c.err != "" {
+			fmt.eprintln("gui: " + c.err)
+			for w in self.windows {
+				w.closed = true
+			}
+		}
+		for w in self.windows {
+			w.app.tick(w.now())
+		}
+	}
+
+	mut fn keyWindow() ?Surface {
+		if val Some(w) = self.focus {
+			return Some(Surface(w))
+		}
+		return None
+	}
+
+	// fullScreen asks the window manager (_NET_WM_STATE) to make a window
+	// full screen, or not.
+	mut fn fullScreen(w *X11Window, on bool) {
+		val ev = make([]byte, 32)
+		ev[0] = 33 // ClientMessage
+		ev[1] = 32
+		val put = (at int, v u32) => {
+			ev[at] = byte(v)
+			ev[at + 1] = byte(v >> 8)
+			ev[at + 2] = byte(v >> 16)
+			ev[at + 3] = byte(v >> 24)
+		}
+		put(4, w.id)
+		put(8, self.atom("_NET_WM_STATE"))
+		put(12, u32(switch { case on: 1; default: 0 }))
+		put(16, self.atom("_NET_WM_STATE_FULLSCREEN"))
+		val s = x11.req(25, 0) // SendEvent
+		s.u32(self.conn.root)
+		s.u32(0x100000 | 0x80000) // SubstructureRedirect | SubstructureNotify
+		s.bytes(ev)
+		self.conn.request(s)
+		w.fullscreen = on
+	}
+
+	mut fn toggleFullScreen() {
+		if val Some(w) = self.focus {
+			self.fullScreen(w, !w.fullscreen)
+		}
+	}
+
+	mut fn chooseFiles(o OpenOptions) List<string> {
+		return []
+	}
+
+	mut fn chooseSaveFile(o SaveOptions) ?string {
+		return None
+	}
+
+	mut fn alert(message, detail string, buttons List<string>) int {
+		return -1
+	}
+
+	mut fn finish() {
+		self.conn.close()
+	}
+
+	// The clipboard: the CLIPBOARD selection.
+
+	// own makes this program the owner of CLIPBOARD, with text.
+	mut fn own(text string) {
+		if self.windows.isEmpty() {
+			return
+		}
+		self.clipText = text
+		self.owning = true
+		val w = x11.req(22, 0) // SetSelectionOwner
+		w.u32(self.windows[0].id)
+		w.u32(self.atom("CLIPBOARD"))
+		w.u32(0)
+		self.conn.request(w)
+	}
+
+	// selectionRequest answers another program's request for CLIPBOARD:
+	// its targets, or its text.
+	mut fn selectionRequest(e []byte) {
+		val requestor = x11.u32At(e, 12)
+		val selection = x11.u32At(e, 16)
+		val target = x11.u32At(e, 20)
+		var property = x11.u32At(e, 24)
+		if property == 0 {
+			property = target
+		}
+		val utf8 = self.atom("UTF8_STRING")
+		val targets = self.atom("TARGETS")
+		if target == targets {
+			var d []byte
+			for a in [targets, utf8, 31] {
+				d = append(d, byte(a), byte(a >> 8), byte(a >> 16), byte(a >> 24))
+			}
+			self.setProperty(requestor, property, 4, 32, d)
+		} else if self.owning && (target == utf8 || target == 31) {
+			self.setProperty(requestor, property, target, 8, []byte(self.clipText))
+		} else {
+			property = 0
+		}
+		// SelectionNotify.
+		val ev = make([]byte, 32)
+		ev[0] = 31
+		val put = (at int, v u32) => {
+			ev[at] = byte(v)
+			ev[at + 1] = byte(v >> 8)
+			ev[at + 2] = byte(v >> 16)
+			ev[at + 3] = byte(v >> 24)
+		}
+		put(8, requestor)
+		put(12, selection)
+		put(16, target)
+		put(20, property)
+		val s = x11.req(25, 0)
+		s.u32(requestor)
+		s.u32(0)
+		s.bytes(ev)
+		self.conn.request(s)
+	}
+
+	// paste returns CLIPBOARD's text: ours, or its owner's (asked for
+	// UTF8_STRING into a property of our window).
+	mut fn paste() string {
+		if self.owning {
+			return self.clipText
+		}
+		if self.windows.isEmpty() {
+			return ""
+		}
+		val win = self.windows[0].id
+		val prop = self.atom("GLOSS_PASTE")
+		val w = x11.req(24, 0) // ConvertSelection
+		w.u32(win)
+		w.u32(self.atom("CLIPBOARD"))
+		w.u32(self.atom("UTF8_STRING"))
+		w.u32(prop)
+		w.u32(0)
+		self.conn.request(w)
+		// Wait for the SelectionNotify, handling other events meanwhile.
+		var waited = 0
+		for waited < 50 && self.conn.err == "" {
+			val e = self.conn.next(20)
+			if len(e) < 32 {
+				waited++
+				continue
+			}
+			if e[0] & 0x7f == 31 {
+				if x11.u32At(e, 20) == 0 {
+					return ""
+				}
+				return self.property(win, prop)
+			}
+			self.event(e)
+		}
+		return ""
+	}
+}
+
+// X11Clipboard is the clipboard, through the platform.
+struct X11Clipboard {
+	p *X11Platform
+
+	pub fn read() string {
+		return self.p.paste()
+	}
+
+	pub fn write(s string) {
+		self.p.own(s)
+	}
+}
+
+// An X11Window is X11's Surface.
+extend X11Window {
+	fn mounted() *App {
+		return self.app
+	}
+
+	fn now() f64 {
+		return self.p.now()
+	}
+
+	fn paced() bool {
+		return false
+	}
+
+	mut fn resume() {}
+
+	fn shown() bool {
+		return !self.closed
+	}
+
+	mut fn updateMenus() {}
+
+	mut fn serve(rt *ui.Runtime) {
+		val a = self.app
+		val s = self.p.scale
+		val aw, ah, as_ = a.size()
+		if f64(self.width) != aw || f64(self.height) != ah || s != as_ {
+			a.resize(f64(self.width), f64(self.height), s)
+		}
+		a.setWindowState(WindowState(fullScreen: self.fullscreen, key: self.p.focus.map(f => f == self) ?? false, titleBarHeight: 0))
+		if a.wake() > 0 && self.now() >= a.wake() {
+			a.screen.dirty = true
+		}
+		val c = a.cursor()
+		if c != self.cursor {
+			self.cursor = c
+			val w = x11.req(2, 0) // ChangeWindowAttributes
+			w.u32(self.id)
+			w.u32(0x4000) // cursor
+			w.u32(self.p.cursorId(c))
+			self.p.conn.request(w)
+		}
+		if self.mapped && a.dirty() && !a.done {
+			rt.batch(() => self.draw())
+		}
+	}
+
+	// draw draws a frame and puts it in the window, in bands of rows each
+	// within the longest request.
+	mut fn draw() {
+		val aw, ah, s = self.app.size()
+		val pw = int(math.ceil(math.ceil(aw) * s))
+		val ph = int(math.ceil(math.ceil(ah) * s))
+		var bgra []byte
+		if val Some(r) = gpuRenderer(self.p.debug) {
+			val f = self.app.scene()
+			val now = self.app.screen.now
+			bgra = r.render(f.resolve(now, []), pw, ph, s, f.bg, now)
+		} else {
+			val canvas = self.app.frame()
+			val src = canvas.pix
+			bgra = make([]byte, len(src))
+			for var i = 0; i + 3 < len(src); i += 4 {
+				bgra[i] = src[i + 2]
+				bgra[i + 1] = src[i + 1]
+				bgra[i + 2] = src[i]
+				bgra[i + 3] = src[i + 3]
+			}
+		}
+		val c = self.p.conn
+		val rows = max(1, (c.maxReq - 24) / (pw * 4))
+		if self.p.debug && pw != self.lastW {
+			self.lastW = pw
+			fmt.eprintf("gui: X11 frame %v×%v in bands of %v rows\n", pw, ph, rows)
+			for e in c.errors {
+				fmt.eprintln("gui: " + e)
+			}
+			c.errors = nil
+		}
+		var y = 0
+		for y < ph {
+			val n = min(rows, ph - y)
+			val w = x11.req(72, 2) // PutImage, ZPixmap
+			w.u32(self.id)
+			w.u32(self.p.gc)
+			w.u16(pw).u16(n)
+			w.u16(0).u16(y)
+			w.byte(0)
+			w.byte(byte(c.rootDepth))
+			w.u16(0)
+			w.bytes(bgra[y * pw * 4:(y + n) * pw * 4])
+			c.request(w)
+			y += n
+		}
+	}
+
+	mut fn close() {
+		val w = x11.req(4, 0) // DestroyWindow
+		w.u32(self.id)
+		self.p.conn.request(w)
+		self.p.windows = List(self.p.windows.filter(x => x != self).collect())
+		if self.p.focus.map(f => f == self) ?? false {
+			self.p.focus = None
+		}
+		self.app.close()
+	}
+}

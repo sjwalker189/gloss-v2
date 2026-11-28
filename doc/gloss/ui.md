@@ -184,6 +184,29 @@ Renderers use keys to offer services, such as `html.location` and
     Not yet: fractional scaling, cursor themes for compositors without
     cursor-shape-v1, client-side decorations (GNOME draws none for
     clients), and the dialogs (they need the desktop portal).
+  - **X11.** For desktops without Wayland, `x11_linux.gl` speaks the
+    X11 protocol in Gloss (`gloss/sys/x11`: the connection, its cookie
+    authentication, requests, and replies matched to them by sequence
+    among the events).
+    - A window is an X window (`WM_DELETE_WINDOW`, minimum size,
+      `_NET_WM_NAME`). Its frames, drawn by Vulkan or the software
+      renderer, go out by `PutImage` in bands of rows within the
+      longest request.
+    - Keys go through the server's keyboard mapping (keysyms, shifted
+      and caps-locked; Latin-1 and Unicode keysyms to text). Ctrl is the
+      shortcut modifier.
+    - Buttons 4 to 7 are the wheel, and cursors come from the cursor
+      font.
+    - The scale is `Xft.dpi`'s over 96, and full screen is
+      `_NET_WM_STATE`'s.
+    - The clipboard is the CLIPBOARD selection: owned with
+      `UTF8_STRING` and `TARGETS`, and pasted by `ConvertSelection`.
+
+    `misc/gloss/ui/linux/x11.sh [arm64|amd64]` runs the test app on
+    Xvfb, typing and clicking with xdotool and checking the clipboard
+    with xclip. Not yet: input methods (XIM), the primary selection,
+    drag and drop (XDND), and screen readers on X11 (the AT-SPI bridge
+    serves Wayland).
   - **AT-SPI2.** `atspi_linux.gl` shows the accessibility tree to Linux's
     screen readers (Orca) on the accessibility bus. It speaks D-Bus
     through `gloss/sys/dbus`, a client in Gloss: EXTERNAL authentication,
@@ -546,8 +569,9 @@ Renderers use keys to offer services, such as `html.location` and
       cursor (`cursor()`), the menus (`menuBar`), and the window's state
       (`setWindowState`).
 
-    `newPlatform` picks the platform: AppKit's on macOS, Wayland's on
-    Linux (when `WAYLAND_DISPLAY` is set), none elsewhere yet. A fake platform in `driver_test.gl` runs the loop headlessly.
+    `newPlatform` picks the platform: AppKit's on macOS; on Linux,
+    Wayland's (when `WAYLAND_DISPLAY` is set), else X11's (when
+    `DISPLAY` is); none elsewhere yet. A fake platform in `driver_test.gl` runs the loop headlessly.
   - **Window looks.** `runWith(app, WindowOptions(...))` and
     `openWindowWith` take a window's title, size, minimum size and
     looks:

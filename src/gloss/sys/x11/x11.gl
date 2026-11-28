@@ -1,0 +1,401 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build linux
+
+// Package x11 speaks the X11 protocol to an X server, in Gloss: no Xlib
+// or xcb. A Conn connects to $DISPLAY (authenticated by the cookie in
+// $XAUTHORITY, or ~/.Xauthority), sends requests as bytes, waits for
+// their replies by sequence number, and queues the events that come
+// meanwhile. The windows themselves are gloss/ui/gui's x11_linux.gl.
+package x11
+
+import (
+	"syscall"
+	"unsafe"
+)
+
+// A Conn is a connection to an X server and what its setup said.
+pub struct Conn {
+	fd            int
+	seq           u16
+	in            []byte
+	events        [][]byte // 32-byte events, queued
+	replies       Map<u16, []byte>
+	nextId        u32
+	idMask        u32
+	pub root      u32
+	pub rootDepth int
+	pub rootVisual u32
+	pub width     int // the screen, in pixels
+	pub height    int
+	pub minCode   int // keycodes
+	pub maxCode   int
+	pub maxReq    int // the longest request, in bytes
+	pub err       string
+	pub errors    []string // the server's errors, as they came
+}
+
+// connect connects to the X server $DISPLAY names: err is why not.
+pub fn connect() (*Conn, string) {
+	val display = getenv("DISPLAY")
+	if display == "" {
+		return nil, "x11: DISPLAY isn't set"
+	}
+	// ":N" or ":N.S" on this machine, by its socket.
+	var num = ""
+	var i = indexOf(display, ':')
+	if i < 0 {
+		return nil, "x11: can't read DISPLAY " + display
+	}
+	for j in len(display) - i - 1 {
+		val c = display[i + 1 + j]
+		if c == '.' {
+			break
+		}
+		num += string(c)
+	}
+	val fd, err = syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM | syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return nil, "x11: " + err.Error()
+	}
+	if val e = syscall.Connect(fd, &syscall.SockaddrUnix(Name: "/tmp/.X11-unix/X" + num)); e != nil {
+		syscall.Close(fd)
+		return nil, "x11: display " + display + ": " + e.Error()
+	}
+	val c = &Conn(fd: fd, seq: 0, in: nil, events: nil, replies: {}, nextId: 0, idMask: 0, err: "")
+	val authName, authData = cookie(num)
+	// The setup request: little-endian, protocol 11.0, the cookie.
+	var w = &Writer(b: nil)
+	w.byte('l')
+	w.byte(0)
+	w.u16(11)
+	w.u16(0)
+	w.u16(len(authName))
+	w.u16(len(authData))
+	w.u16(0)
+	w.bytesPadded([]byte(authName))
+	w.bytesPadded(authData)
+	if !c.write(w.b) {
+		return nil, c.err
+	}
+	val head = c.readN(8)
+	if len(head) < 8 {
+		return nil, "x11: no setup reply"
+	}
+	val more = c.readN(int(u16At(head, 6)) * 4)
+	if head[0] != 1 {
+		return nil, "x11: the server refused: " + string(more)
+	}
+	val s = append(head, more...)
+	c.nextId = u32At(s, 12)
+	c.idMask = u32At(s, 16)
+	val vendorLen = int(u16At(s, 24))
+	c.maxReq = int(u16At(s, 26)) * 4
+	val nFormats = int(s[29])
+	c.minCode = int(s[34])
+	c.maxCode = int(s[35])
+	var off = 40 + pad4(vendorLen) + 8 * nFormats
+	// The first screen.
+	c.root = u32At(s, off)
+	c.width = int(u16At(s, off + 20))
+	c.height = int(u16At(s, off + 22))
+	c.rootVisual = u32At(s, off + 32)
+	c.rootDepth = int(s[off + 38])
+	return c, ""
+}
+
+// cookie returns this display's MIT-MAGIC-COOKIE-1 from the authority
+// file (none: empty).
+fn cookie(num string) (string, []byte) {
+	var path = getenv("XAUTHORITY")
+	if path == "" {
+		path = getenv("HOME") + "/.Xauthority"
+	}
+	val fd, err = syscall.Open(path, syscall.O_RDONLY | syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return "", nil
+	}
+	var data []byte
+	val buf = make([]byte, 4096)
+	for {
+		val n, e = syscall.Read(fd, buf)
+		if e != nil || n <= 0 {
+			break
+		}
+		data = append(data, buf[:n]...)
+	}
+	syscall.Close(fd)
+	// Entries: family u16, then address, number, name, data (each a
+	// big-endian u16 length and bytes).
+	var p = 0
+	val field = () => {
+		if p + 2 > len(data) {
+			p = len(data)
+			return []byte(nil)
+		}
+		val n = int(data[p]) << 8 | int(data[p + 1])
+		p += 2
+		if p + n > len(data) {
+			p = len(data)
+			return []byte(nil)
+		}
+		val f = data[p:p + n]
+		p += n
+		return f
+	}
+	for p + 2 <= len(data) {
+		p += 2 // family
+		field() // address
+		val number = string(field())
+		val name = string(field())
+		val d = field()
+		if (number == num || number == "") && name == "MIT-MAGIC-COOKIE-1" {
+			return name, append([]byte(nil), d...)
+		}
+	}
+	return "", nil
+}
+
+extend Conn {
+	mut fn write(b []byte) bool {
+		var rest = b
+		for len(rest) > 0 {
+			val n, err = syscall.Write(self.fd, rest)
+			if err == syscall.EINTR || err == syscall.EAGAIN {
+				continue
+			}
+			if err != nil || n <= 0 {
+				self.err = "x11: the connection broke"
+				return false
+			}
+			rest = rest[n:]
+		}
+		return true
+	}
+
+	mut fn readN(n int) []byte {
+		var out []byte
+		val buf = make([]byte, max(1, n))
+		for len(out) < n {
+			val k, err = syscall.Read(self.fd, buf[:n - len(out)])
+			if err == syscall.EINTR {
+				continue
+			}
+			if err != nil || k <= 0 {
+				self.err = "x11: the server closed the connection"
+				return out
+			}
+			out = append(out, buf[:k]...)
+		}
+		return out
+	}
+
+	// fd returns the connection's file descriptor, to poll.
+	pub fn fd() int {
+		return self.fd
+	}
+
+	// id returns a new resource id.
+	pub mut fn id() u32 {
+		val v = self.nextId
+		self.nextId++
+		return v
+	}
+
+	// request sends a request (its bytes, length field filled in): its
+	// sequence number.
+	pub mut fn request(w *Writer) u16 {
+		w.align()
+		val words = len(w.b) / 4
+		w.b[2] = byte(words)
+		w.b[3] = byte(words >> 8)
+		self.seq++
+		self.write(w.b)
+		return self.seq
+	}
+
+	// reply waits for the reply to a request (nil-like empty slice if it
+	// failed), queueing events that come first.
+	pub mut fn reply(seq u16) []byte {
+		for self.err == "" {
+			if val r, ok = self.replies[seq]; ok {
+				delete(self.replies, seq)
+				return r
+			}
+			self.readMessage()
+		}
+		return []byte{}
+	}
+
+	// readMessage reads one reply, error or event.
+	mut fn readMessage() {
+		val head = self.readN(32)
+		if len(head) < 32 {
+			return
+		}
+		match head[0] & 0x7f {
+			0 => { // an error: an empty reply, and noted
+				self.replies[u16At(head, 2)] = []byte{}
+				self.errors = append(self.errors, "x11: error " + itoa(int(head[1])) + " for request " + itoa(int(head[10])) + " (sequence " + itoa(int(u16At(head, 2))) + ")")
+			},
+			1 => {
+				val extra = self.readN(int(u32At(head, 4)) * 4)
+				self.replies[u16At(head, 2)] = append(head, extra...)
+			},
+			_ => { self.events = append(self.events, head) },
+		}
+	}
+
+	// next returns the next event (an empty slice if none comes within
+	// timeout milliseconds).
+	pub mut fn next(timeout int) []byte {
+		if len(self.events) == 0 {
+			if !pollIn(self.fd, timeout) {
+				return []byte{}
+			}
+			self.readMessage()
+		}
+		if len(self.events) == 0 {
+			return []byte{}
+		}
+		val e = self.events[0]
+		self.events = self.events[1:]
+		return e
+	}
+
+	// pending reports whether an event is queued or readable now.
+	pub mut fn pending() bool {
+		return len(self.events) > 0 || pollIn(self.fd, 0)
+	}
+
+	// atom returns the atom of a name, making it.
+	pub mut fn atom(name string) u32 {
+		val w = req(16, 0)
+		w.u16(len(name))
+		w.u16(0)
+		w.bytesPadded([]byte(name))
+		val r = self.reply(self.request(w))
+		if len(r) < 12 {
+			return 0
+		}
+		return u32At(r, 8)
+	}
+
+	pub mut fn close() {
+		syscall.Close(self.fd)
+	}
+}
+
+// A Writer writes a request.
+pub struct Writer {
+	pub b []byte
+}
+
+// req starts a request: its opcode, its data byte, room for its length.
+pub fn req(op int, data int) *Writer {
+	return &Writer(b: []byte([byte(op), byte(data), 0, 0]))
+}
+
+extend Writer {
+	pub mut fn byte(v byte) *Writer {
+		self.b = append(self.b, v)
+		return self
+	}
+
+	pub mut fn u16(v int) *Writer {
+		self.b = append(self.b, byte(v), byte(v >> 8))
+		return self
+	}
+
+	pub mut fn u32(v u32) *Writer {
+		self.b = append(self.b, byte(v), byte(v >> 8), byte(v >> 16), byte(v >> 24))
+		return self
+	}
+
+	pub mut fn bytes(d []byte) *Writer {
+		self.b = append(self.b, d...)
+		return self
+	}
+
+	pub mut fn bytesPadded(d []byte) *Writer {
+		self.b = append(self.b, d...)
+		self.align()
+		return self
+	}
+
+	pub mut fn align() {
+		for len(self.b) % 4 != 0 {
+			self.b = append(self.b, 0)
+		}
+	}
+}
+
+// u16At, u32At and i16At read little-endian numbers.
+pub fn u16At(b []byte, i int) u16 {
+	return u16(b[i]) | u16(b[i + 1]) << 8
+}
+
+pub fn i16At(b []byte, i int) int {
+	return int(i16(u16At(b, i)))
+}
+
+pub fn u32At(b []byte, i int) u32 {
+	return u32(b[i]) | u32(b[i + 1]) << 8 | u32(b[i + 2]) << 16 | u32(b[i + 3]) << 24
+}
+
+fn itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var v = n
+	var b []byte
+	for v > 0 {
+		b = append([]byte([byte('0' + v % 10)]), b...)
+		v /= 10
+	}
+	return string(b)
+}
+
+fn pad4(n int) int {
+	return (n + 3) & ^3
+}
+
+fn indexOf(s string, c byte) int {
+	for i in len(s) {
+		if s[i] == c {
+			return i
+		}
+	}
+	return -1
+}
+
+fn getenv(k string) string {
+	val v, _ = syscall.Getenv(k)
+	return v
+}
+
+// pollIn waits up to timeout milliseconds for fd to be readable.
+fn pollIn(fd int, timeout int) bool {
+	var pfd [8]byte
+	pfd[0] = byte(fd)
+	pfd[1] = byte(fd >> 8)
+	pfd[2] = byte(fd >> 16)
+	pfd[3] = byte(fd >> 24)
+	pfd[4] = 1
+	var ts [2]i64
+	var tsp uintptr = 0
+	if timeout >= 0 {
+		ts[0] = i64(timeout / 1000)
+		ts[1] = i64(timeout % 1000) * 1000000
+		tsp = uintptr(unsafe.Pointer(&ts))
+	}
+	for {
+		val n, _, e = syscall.Syscall6(syscall.SYS_PPOLL, uintptr(unsafe.Pointer(&pfd)), 1, tsp, 0, 0, 0)
+		if e == syscall.EINTR {
+			continue
+		}
+		return e == 0 && n > 0
+	}
+}
