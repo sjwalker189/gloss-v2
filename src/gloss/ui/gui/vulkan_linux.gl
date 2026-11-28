@@ -72,6 +72,7 @@ struct VulkanRenderer {
 	staging    vulkan.Buffer
 	insts      vulkan.Buffer
 	readback   vulkan.Buffer
+	imports    Map<int, vulkan.Buffer> // shared-memory buffers the GPU copies frames into, by their key
 	descPool   vulkan.Handle
 	pool       Map<int, List<vulkan.Image>> // offscreen targets, by size
 	main       ?vulkan.Image                // the frame's target
@@ -106,7 +107,7 @@ fn newVulkanRenderer() (?*VulkanRenderer, string) {
 		colorImg: d.image(atlasSize, atlasSize, vulkan.FormatRGBA8, vulkan.UsageSampled | vulkan.UsageTransferDst, 0),
 		dummy: d.image(1, 1, vulkan.FormatBGRA8, vulkan.UsageSampled, 0),
 		pending: [], staging: d.buffer(1 << 20, vulkan.UsageTransferSrc), insts: d.buffer(1 << 20, vulkan.BufferStorage),
-		readback: d.buffer(4, vulkan.UsageTransferDst), descPool: d.descriptorPool(512), pool: {}, main: None)
+		readback: d.buffer(4, vulkan.UsageTransferDst), imports: {}, descPool: d.descriptorPool(512), pool: {}, main: None)
 	val data = d.cacheData()
 	if len(data) > 0 && len(data) != len(cached) {
 		_ = fs.mkdir(cachePath[:strings.lastIndex(cachePath, "/").unwrap(0)])
@@ -152,6 +153,48 @@ extend VulkanRenderer {
 	// the background, at time t, and returns its pixels: premultiplied
 	// BGRA (wl_shm's ARGB8888).
 	mut fn render(prims List<Prim>, pw, ph int, scale f64, bg Color, t f64) []byte {
+		self.renderTo(prims, pw, ph, scale, bg, t, None)
+		val out = make([]byte, 4 * pw * ph)
+		copy(out, self.readback.data[:4 * pw * ph])
+		return out
+	}
+
+	// renderInto draws a frame into dst (a shared-memory buffer the
+	// compositor reads, its key naming it): the GPU's copy lands in it
+	// directly, if the device can import it, else by way of the readback
+	// buffer.
+	mut fn renderInto(prims List<Prim>, pw, ph int, scale f64, bg Color, t f64, key int, dst []byte) {
+		var buf = self.imports.get(key)
+		if buf.isNone() && self.d.hostImport {
+			val b, ok = self.d.importHost(dst)
+			if ok {
+				self.imports[key] = b
+				buf = Some(b)
+				if !importLogged && os.env("GLOSS_GUI_DEBUG").isSome() {
+					importLogged = true
+					fmt.eprintln("gui: Vulkan copies frames straight into shared memory")
+				}
+			}
+		}
+		if val Some(b) = buf {
+			self.renderTo(prims, pw, ph, scale, bg, t, Some(b))
+			return
+		}
+		self.renderTo(prims, pw, ph, scale, bg, t, None)
+		copy(dst, self.readback.data[:min(len(dst), 4 * pw * ph)])
+	}
+
+	// forget drops a shared-memory buffer's import (it's being freed).
+	mut fn forget(key int) {
+		if val Some(b) = self.imports.get(key) {
+			self.d.freeBuffer(b)
+			delete(self.imports, key)
+		}
+	}
+
+	// renderTo draws a frame and copies it into out (the readback buffer
+	// if None).
+	mut fn renderTo(prims List<Prim>, pw, ph int, scale f64, bg Color, t f64, out ?vulkan.Buffer) {
 		// The frame's target, kept while its size is.
 		var main = self.main ?? self.dummy
 		if self.main.isNone() || main.w != pw || main.h != ph {
@@ -205,11 +248,8 @@ extend VulkanRenderer {
 		self.passes(rp, main, prims, n, scale, premul(bg))
 		rp.end()
 		cmd.barrier()
-		cmd.toBuffer(main, self.readback)
+		cmd.toBuffer(main, out ?? self.readback)
 		self.d.submit(cmd)
-		val out = make([]byte, 4 * pw * ph)
-		copy(out, self.readback.data[:4 * pw * ph])
-		return out
 	}
 
 	// uploads records the queued atlas uploads, through the staging
@@ -480,6 +520,8 @@ fn pipelineCachePath(device string) string {
 	}
 	return dir + "/gloss/vulkan-" + name + ".cache"
 }
+
+var importLogged = false
 
 // renderer is the windows' Vulkan renderer, opened once (None: software).
 var renderer = Option<*VulkanRenderer>.None

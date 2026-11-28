@@ -263,7 +263,16 @@ Renderers use keys to offer services, such as `html.location` and
     - Groups (filters, masks, opacity, drop shadows) and backdrops get
       their passes, as on Metal. Images stay in the general layout, with
       a barrier between passes.
-    - The frame is read back for wl_shm, synchronously.
+    - On Wayland, frames are drawn on a GPU worker goroutine
+      (`gpuworker_linux.gl`). The main thread builds the scene and hands
+      it over with the `wl_shm` buffer it goes into. The worker draws it
+      and wakes the loop through a pipe, and the loop commits the
+      buffer; input is handled meanwhile.
+    - Where the device can import the program's memory
+      (`VK_EXT_external_memory_host`), the GPU's copy lands in the
+      shared-memory buffer itself, with no readback copy. Buffers are
+      rounded to whole pages for that. Elsewhere, and on X11 (which
+      draws synchronously), the frame is read back.
     - `gpu_linux_test.gl` compares Vulkan's drawing with the software
       renderer's on Mesa's lavapipe, in the container
       `misc/gloss/ui/linux/vulkan/Dockerfile` builds.
@@ -272,7 +281,9 @@ Renderers use keys to offer services, such as `html.location` and
       `$XDG_CACHE_HOME/gloss`. lavapipe's own shader cache sits beside
       it, and takes a start from 2.5 s to 0.2 s.
 
-    Not yet: a compositor thread, and zero-copy presentation (dmabuf).
+    Not yet: dma-buf presentation, where the compositor reads the GPU's
+    image with no copy at all. It needs a GPU to test, and containers
+    have no DRM device.
     `misc/gloss/ui/linux/wayland.sh [arm64|amd64]` runs a test app on a
     headless sway in a container. It types into the app by a virtual
     keyboard (wtype), clicks by a virtual pointer (`linux/vptr`), and

@@ -55,6 +55,10 @@ pub struct Device {
 	pool     Handle  // command pool
 	fence    Handle
 	cache    Handle  // the pipeline cache (0: none)
+	// hostImport: buffers can be made over memory of the program's
+	// (VK_EXT_external_memory_host), aligned to hostAlign.
+	pub hostImport bool
+	pub hostAlign  int
 }
 
 // S is a struct being written: bytes, and what they point to, kept alive.
@@ -154,7 +158,7 @@ pub fn open() (*Device, string) {
 		return nil, "vulkan: vkCreateInstance failed"
 	}
 	runtime.KeepAlive(ici)
-	val d = &Device(instance: inst, phys: 0, dev: 0, queue: 0, family: -1, nTypes: 0, name: "", fns: {}, gdpa: 0, pool: 0, fence: 0)
+	val d = &Device(instance: inst, phys: 0, dev: 0, queue: 0, family: -1, nTypes: 0, name: "", fns: {}, gdpa: 0, pool: 0, fence: 0, cache: 0, hostImport: false, hostAlign: 0)
 	val ifn = (name string) => {
 		val c = ffi.cstring(name)
 		val p = ffi.call(gipa, h(inst), ffi.bytes(c)).ptr()
@@ -209,7 +213,34 @@ pub fn open() (*Device, string) {
 	val qci = st(40).u32(0, 2).u32(20, u32(d.family)).u32(24, 1)
 	qci.keep = append(qci.keep, prio)
 	qci.u64(32, u64(uintptr(unsafe.Pointer(&prio[0]))))
+	// Extensions: importing the program's memory, if the device can.
+	var next u32 = 0
+	ffi.call(ifn("vkEnumerateDeviceExtensionProperties"), h(d.phys), ffi.ptr(0), ffi.ptr(uintptr(unsafe.Pointer(&next))), ffi.ptr(0))
+	val exts = make([]byte, 260 * max(1, int(next)))
+	ffi.call(ifn("vkEnumerateDeviceExtensionProperties"), h(d.phys), ffi.ptr(0), ffi.ptr(uintptr(unsafe.Pointer(&next))), ffi.bytes(exts))
+	for i in int(next) {
+		if ffi.goString(uintptr(unsafe.Pointer(&exts[260 * i]))) == "VK_EXT_external_memory_host" {
+			d.hostImport = true
+		}
+	}
 	val dci = st(72).u32(0, 3).u32(20, 1).ptr(24, qci)
+	if d.hostImport {
+		val name = ffi.cstring("VK_EXT_external_memory_host")
+		val names = st(8)
+		names.bytes(0, name)
+		dci.u32(48, 1).ptr(56, names)
+		// VkPhysicalDeviceExternalMemoryHostPropertiesEXT, in properties2.
+		val hp = st(24).u32(0, 1000178002)
+		val p2 = st(16 + 1024).u32(0, 1000059001).ptr(8, hp)
+		val gp2 = ifn("vkGetPhysicalDeviceProperties2")
+		if gp2 != 0 {
+			ffi.call(gp2, h(d.phys), p2.p())
+			d.hostAlign = int(*(*u64)(unsafe.Pointer(&hp.b[16])))
+		}
+		if d.hostAlign <= 0 {
+			d.hostAlign = 4096
+		}
+	}
 	var dev Handle = 0
 	if ffi.call(ifn("vkCreateDevice"), h(d.phys), dci.p(), ffi.ptr(0), out(&dev)).int() != 0 {
 		return nil, "vulkan: vkCreateDevice failed"
@@ -306,6 +337,47 @@ extend Device {
 		var p uintptr = 0
 		ffi.call(self.proc("vkMapMemory"), h(self.dev), h(mem), n(0), n(size), n(0), ffi.ptr(uintptr(unsafe.Pointer(&p))))
 		return Buffer(handle: b, mem: mem, size: size, data: unsafe.Slice((*byte)(unsafe.Pointer(p)), size))
+	}
+
+	// importHost makes a buffer over memory of the program's (mapped,
+	// aligned to hostAlign, its size a multiple of it): GPU copies into
+	// it land in that memory. ok false if the device can't.
+	pub mut fn importHost(mem []byte) (Buffer, bool) {
+		if !self.hostImport || len(mem) == 0 || len(mem) % self.hostAlign != 0 {
+			return Buffer(handle: 0, mem: 0, size: 0, data: nil), false
+		}
+		val ptr = uintptr(unsafe.Pointer(&mem[0]))
+		if int(ptr % uintptr(self.hostAlign)) != 0 {
+			return Buffer(handle: 0, mem: 0, size: 0, data: nil), false
+		}
+		// The buffer, for host-allocation memory (handle type 0x80).
+		val ext = st(24).u32(0, 1000072000).u32(16, 0x80)
+		val bci = st(56).u32(0, 12).ptr(8, ext).u64(24, u64(len(mem))).u32(32, UsageTransferDst)
+		var b Handle = 0
+		if ffi.call(self.proc("vkCreateBuffer"), h(self.dev), bci.p(), ffi.ptr(0), out(&b)).int() != 0 {
+			return Buffer(handle: 0, mem: 0, size: 0, data: nil), false
+		}
+		// The memory types the pointer allows.
+		val props = st(24).u32(0, 1000178001)
+		ffi.call(self.proc("vkGetMemoryHostPointerPropertiesEXT"), h(self.dev), n(0x80), ffi.ptr(ptr), props.p())
+		val bits = *(*u32)(unsafe.Pointer(&props.b[16]))
+		val req = make([]byte, 24)
+		ffi.call(self.proc("vkGetBufferMemoryRequirements"), h(self.dev), h(b), ffi.bytes(req))
+		val t = self.memType(bits & *(*u32)(unsafe.Pointer(&req[16])), 2) // HOST_VISIBLE
+		if t < 0 {
+			ffi.call(self.proc("vkDestroyBuffer"), h(self.dev), h(b), ffi.ptr(0))
+			return Buffer(handle: 0, mem: 0, size: 0, data: nil), false
+		}
+		val imp = st(32).u32(0, 1000178000).u32(16, 0x80).u64(24, u64(ptr))
+		val ai = st(32).u32(0, 5).ptr(8, imp).u64(16, u64(len(mem))).u32(24, u32(t))
+		var dm Handle = 0
+		if ffi.call(self.proc("vkAllocateMemory"), h(self.dev), ai.p(), ffi.ptr(0), out(&dm)).int() != 0 {
+			ffi.call(self.proc("vkDestroyBuffer"), h(self.dev), h(b), ffi.ptr(0))
+			return Buffer(handle: 0, mem: 0, size: 0, data: nil), false
+		}
+		ffi.call(self.proc("vkBindBufferMemory"), h(self.dev), h(b), h(dm), n(0))
+		runtime.KeepAlive(mem)
+		return Buffer(handle: b, mem: dm, size: len(mem), data: mem), true
 	}
 
 	pub mut fn freeBuffer(b Buffer) {

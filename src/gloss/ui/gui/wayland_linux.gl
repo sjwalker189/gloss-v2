@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"gloss/sys/wayland"
 	"math"
+	"sync"
 	"gloss/sys/xkb"
 	"gloss/ui"
 	"os"
@@ -106,6 +107,7 @@ struct WlWindow {
 	pendingMax  bool
 	edge        int  // the edges the pointer is on, to resize (decorated)
 	cursorStale bool // the cursor must be set again
+	inflight    ?(int, sync.Channel<bool>) // a frame the GPU's worker is drawing: its buffer
 	title       string
 	lastW       int
 	selected    string // its selection, as last offered
@@ -555,7 +557,7 @@ extend WaylandPlatform {
 		val a = mountWith(csdFrame(app, csd), f64(wd), f64(ht), 1, Options(theme: light, fonts: None, clipboard: Some(Clipboard(&WaylandClipboard(p: self))), followSystem: false))
 		val w = &WlWindow(p: self, app: a, surface: 0, xdgSurface: 0, toplevel: 0, width: wd, height: ht, pendingW: 0, pendingH: 0, scale: 1, preferred: 0,
 			entered: [], configured: false, closed: false, fullscreen: false, pendingFull: false, frameWait: false, buffers: [], cursor: Cursor.Default,
-			primary: primary, first: true, csd: csd, pendingMax: false, edge: 0, cursorStale: false, title: o.title, lastW: 0, selected: "")
+			primary: primary, first: true, csd: csd, pendingMax: false, edge: 0, cursorStale: false, inflight: None, title: o.title, lastW: 0, selected: "")
 		w.surface = self.conn.newId((op int, r *wayland.Reader) => w.surfaceEvent(op, r))
 		self.conn.send(self.compositor, 0, wayland.args().u32(w.surface)) // create_surface
 		w.xdgSurface = self.conn.newId((op int, r *wayland.Reader) => {
@@ -652,17 +654,24 @@ extend WaylandPlatform {
 		if self.repeatKey != 0 {
 			ms = min(ms, max(0, int((self.repeatAt - self.now()) * 1000)))
 		}
+		// The compositor's events, the GPU's worker's finished frames, or
+		// the screen readers' calls.
+		self.conn.flush()
+		var fds = [self.conn.fd(), gpuWaker.fd()]
 		if val Some(a) = self.atspi {
-			// The compositor's events, or the screen readers' calls.
-			val ready = wayland.pollReadable([self.conn.fd(), a.conn.fd()], ms)
-			if ready[0] {
-				self.conn.dispatch(0)
-			}
-			if ready[1] {
+			fds = append(fds, a.conn.fd())
+		}
+		val ready = wayland.pollReadable(fds, ms)
+		if ready[0] {
+			self.conn.dispatch(0)
+		}
+		if ready[1] {
+			gpuWaker.drain()
+		}
+		if len(ready) > 2 && ready[2] {
+			if val Some(a) = self.atspi {
 				a.conn.dispatch(0)
 			}
-		} else {
-			self.conn.dispatch(ms)
 		}
 		if self.conn.err != "" {
 			fmt.eprintln("gui: " + self.conn.err)
@@ -839,6 +848,18 @@ extend WlWindow {
 	}
 }
 
+// forgetImport has the GPU's worker drop a buffer's import (if it has
+// one), and waits: the buffer's memory is unmapped next.
+fn forgetImport(key int) {
+	if gpuStarted {
+		if val Some(r) = renderer {
+			val done = sync.Channel<bool>(buffer: 1)
+			gpuSubmit(r, GpuJob(prims: [], pw: 0, ph: 0, scale: 1, bg: Color(), t: 0, key: key, dst: nil, forget: true, done: done))
+			done.receive()
+		}
+	}
+}
+
 // For the AT-SPI bridge.
 extend WaylandPlatform {
 	fn a11yWindows() List<A11yWindow> {
@@ -952,7 +973,14 @@ extend WlWindow {
 				self.p.setPrimary(sel)
 			}
 		}
-		if self.configured && !self.frameWait && a.dirty() && !a.done {
+		// A frame the GPU's worker finished: shown.
+		if val Some(fl) = self.inflight {
+			if gpuDone(fl.1) {
+				self.inflight = None
+				self.commit(fl.0)
+			}
+		}
+		if self.configured && !self.frameWait && self.inflight.isNone() && a.dirty() && !a.done {
 			rt.batch(() => self.draw())
 		}
 		self.p.conn.flush()
@@ -960,50 +988,49 @@ extend WlWindow {
 
 	// draw draws a frame into a free buffer and shows it.
 	mut fn draw() {
-		// The frame: drawn by Vulkan into BGRA, or by the software renderer
-		// into RGBA.
+		// The frame: drawn by Vulkan, on the GPU's worker, into a
+		// shared-memory buffer (committed when done, in serve), or by the
+		// software renderer, here.
 		val aw, ah, as_ = self.app.size()
 		val pw = int(math.ceil(math.ceil(aw) * as_))
 		val ph = int(math.ceil(math.ceil(ah) * as_))
-		var gpuPix = Option<[]byte>.None
-		val cw = int(math.ceil(aw))
-		val ch = int(math.ceil(ah))
-		var softPix = Option<[]byte>.None
+		if self.freeBuffer(pw, ph).isNone() {
+			return
+		}
+		val b = self.freeBuffer(pw, ph).unwrap(0)
+		self.buffers[b].busy = true
+		val dst = self.buffers[b].shm.mem
 		if val Some(r) = gpuRenderer(self.p.debug) {
 			val f = self.app.scene()
 			val now = self.app.screen.now
-			gpuPix = Some(r.render(f.resolve(now, []), pw, ph, as_, f.bg, now))
-		} else {
-			val canvas = self.app.frame()
-			softPix = Some(canvas.pix)
-		}
-		val c = Canvas(w: cw, h: ch, scale: as_, pw: pw, ph: ph, pix: nil)
-		if self.freeBuffer(c.pw, c.ph).isNone() {
+			val done = sync.Channel<bool>(buffer: 1)
+			gpuSubmit(r, GpuJob(prims: f.resolve(now, []), pw: pw, ph: ph, scale: as_, bg: f.bg, t: now, key: int(self.buffers[b].id), dst: dst, forget: false, done: done))
+			self.inflight = Some((b, done))
 			return
 		}
-		val b = self.freeBuffer(c.pw, c.ph).unwrap(0)
-		val dst = self.buffers[b].shm.mem
-		if val Some(px) = gpuPix {
-			copy(dst, px)
-		} else if val Some(src) = softPix {
-			// RGBA to ARGB8888 (B, G, R, A in memory); both premultiplied.
-			for var i = 0; i + 3 < len(src) && i + 3 < len(dst); i += 4 {
-				dst[i] = src[i + 2]
-				dst[i + 1] = src[i + 1]
-				dst[i + 2] = src[i]
-				dst[i + 3] = src[i + 3]
-			}
+		val src = self.app.frame().pix
+		// RGBA to ARGB8888 (B, G, R, A in memory); both premultiplied.
+		for var i = 0; i + 3 < len(src) && i + 3 < len(dst); i += 4 {
+			dst[i] = src[i + 2]
+			dst[i + 1] = src[i + 1]
+			dst[i + 2] = src[i]
+			dst[i + 3] = src[i + 3]
 		}
-		self.buffers[b].busy = true
+		self.commit(b)
+	}
+
+	// commit shows buffer b, asking for a frame callback.
+	mut fn commit(b int) {
+		val buf = self.buffers[b]
 		val conn = self.p.conn
-		conn.send(self.surface, 1, wayland.args().u32(self.buffers[b].id).i32(0).i32(0)) // attach
+		conn.send(self.surface, 1, wayland.args().u32(buf.id).i32(0).i32(0)) // attach
 		if self.p.compVersion >= 3 {
 			conn.send(self.surface, 8, wayland.args().i32(self.scale)) // set_buffer_scale
 		}
 		if self.p.compVersion >= 4 {
-			conn.send(self.surface, 9, wayland.args().i32(0).i32(0).i32(c.pw).i32(c.ph)) // damage_buffer
+			conn.send(self.surface, 9, wayland.args().i32(0).i32(0).i32(buf.w).i32(buf.h)) // damage_buffer
 		} else {
-			conn.send(self.surface, 2, wayland.args().i32(0).i32(0).i32(c.w).i32(c.h)) // damage
+			conn.send(self.surface, 2, wayland.args().i32(0).i32(0).i32(self.width).i32(self.height)) // damage
 		}
 		val cb = conn.newId((_ int, _ *wayland.Reader) => {})
 		conn.handle(cb, (_ int, _ *wayland.Reader) => {
@@ -1013,10 +1040,10 @@ extend WlWindow {
 		conn.send(self.surface, 3, wayland.args().u32(cb)) // frame
 		conn.send(self.surface, 6, wayland.args()) // commit
 		self.frameWait = true
-		if self.p.debug && (self.first || len(self.buffers) > 0 && (self.buffers[b].w != self.lastW)) {
-			fmt.eprintf("gui: frame %v×%v pixels, scale %v\n", c.pw, c.ph, self.scale)
+		if self.p.debug && (self.first || buf.w != self.lastW) {
+			fmt.eprintf("gui: frame %v×%v pixels, scale %v\n", buf.w, buf.h, self.scale)
 		}
-		self.lastW = c.pw
+		self.lastW = buf.w
 		self.first = false
 	}
 
@@ -1032,6 +1059,7 @@ extend WlWindow {
 		var keep List<WlBuffer> = []
 		for b in self.buffers {
 			if !b.busy && (b.w != w || b.h != h) {
+				forgetImport(int(b.id))
 				self.p.conn.send(b.id, 0, wayland.args()) // destroy
 				self.p.conn.forget(b.id)
 				b.shm.free()
@@ -1043,7 +1071,8 @@ extend WlWindow {
 		if len(self.buffers) >= 3 {
 			return None
 		}
-		val size = w * h * 4
+		// Rounded up to whole pages: the GPU can import it so.
+		val size = (w * h * 4 + 4095) / 4096 * 4096
 		val shm, ok = wayland.newShm(size)
 		if !ok {
 			return None
@@ -1071,7 +1100,13 @@ extend WlWindow {
 
 	mut fn close() {
 		val conn = self.p.conn
+		if val Some(fl) = self.inflight {
+			// Let the worker finish with its buffer first.
+			fl.1.receive()
+			self.inflight = None
+		}
 		for b in self.buffers {
+			forgetImport(int(b.id))
 			conn.send(b.id, 0, wayland.args())
 			conn.forget(b.id)
 			b.shm.free()
