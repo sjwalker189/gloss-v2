@@ -240,6 +240,17 @@ Renderers use keys to offer services, such as `html.location` and
 
     `tooltip` shows a label after the pointer rests 0.6s, and names an
     element that has no name of its own.
+
+    `Dialog` is a modal Overlay in the middle of the window, styled as a
+    card; screen readers see it as a dialog. Toasts come from
+    `useToasts()`:
+    - kinds: `info`, `success`, `warning`, `failure`, or `withAction`
+      (an Undo);
+    - they stack at the bottom right and go by themselves after a
+      while, but not while the pointer is on them;
+    - a click dismisses one;
+    - screen readers announce them (an NSAccessibility announcement on
+      macOS).
   - **Shared properties.** Every control takes those of:
     - looks: `fill`, `bg`, `border*`, `radius`, `corners`, `cornerShape`,
       `shadow(s)`, `opacity`, `dx`, `dy`, `scale`, `rotate`;

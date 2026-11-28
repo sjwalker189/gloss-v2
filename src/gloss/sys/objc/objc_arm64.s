@@ -54,6 +54,8 @@ TEXT ·objc_MTLCreateSystemDefaultDevice_trampoline(SB),NOSPLIT,$0-0
 	JMP	objc_MTLCreateSystemDefaultDevice(SB)
 TEXT ·objc_NSAccessibilityPostNotification_trampoline(SB),NOSPLIT,$0-0
 	JMP	objc_NSAccessibilityPostNotification(SB)
+TEXT ·objc_NSAccessibilityPostNotificationWithUserInfo_trampoline(SB),NOSPLIT,$0-0
+	JMP	objc_NSAccessibilityPostNotificationWithUserInfo(SB)
 TEXT ·objc_sel_getName_trampoline(SB),NOSPLIT,$0-0
 	JMP	objc_sel_getName(SB)
 TEXT ·objc_object_getClass_trampoline(SB),NOSPLIT,$0-0
