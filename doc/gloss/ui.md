@@ -223,13 +223,21 @@ Renderers use keys to offer services, such as `html.location` and
     - The scale is `Xft.dpi`'s over 96, and full screen is
       `_NET_WM_STATE`'s.
     - The clipboard is the CLIPBOARD selection: owned with
-      `UTF8_STRING` and `TARGETS`, and pasted by `ConvertSelection`.
+      `UTF8_STRING` and `TARGETS`, and pasted by `ConvertSelection`. A
+      field's selection becomes PRIMARY, and the middle button pastes
+      it.
+    - Drag and drop is XDND, version 5 (`x11_data_linux.gl`). Windows
+      are `XdndAware` and answer enter, position, leave and drop, taking
+      a `text/uri-list` as paths, or text, from `XdndSelection`.
+      `dragData` drags out: the pointer is grabbed, and the aware window
+      under it is told.
 
     `misc/gloss/ui/linux/x11.sh [arm64|amd64]` runs the test app on
     Xvfb, typing and clicking with xdotool and checking the clipboard
-    with xclip. Screen readers reach X11's windows through the same
-    AT-SPI bridge as Wayland's. Not yet: input methods (XIM), the
-    primary selection, and drag and drop (XDND).
+    with xclip. It also drags between two app windows, and checks the
+    primary selection both ways. Screen readers reach X11's windows
+    through the same AT-SPI bridge as Wayland's. Not yet: input
+    methods.
   - **AT-SPI2.** `atspi_linux.gl` shows the accessibility tree to Linux's
     screen readers (Orca) on the accessibility bus. It speaks D-Bus
     through `gloss/sys/dbus`, a client in Gloss: EXTERNAL authentication,

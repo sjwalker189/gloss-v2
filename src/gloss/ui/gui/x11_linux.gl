@@ -38,8 +38,8 @@ struct X11Platform {
 	cursors   Map<int, u32>
 	scale     f64
 	atoms     Map<string, u32>
-	clipText  string // what we own of CLIPBOARD
-	owning    bool
+	owned     Map<u32, (string, List<u32>)> // selections we own: their data, and the targets it's offered as
+	dnd       X11Dnd // drags in and out (XDND)
 	start     time.Instant
 	debug     bool
 	atspi     ?*Atspi // the screen readers' bridge
@@ -57,6 +57,7 @@ struct X11Window {
 	title    string
 	mapped   bool
 	lastW    int
+	selected string // its selection, as last offered
 }
 
 // newX11Platform connects to $DISPLAY: None without it.
@@ -70,7 +71,7 @@ fn newX11Platform() ?Platform {
 		return None
 	}
 	val p = &X11Platform(conn: conn, windows: [], focus: None, over: None, keysyms: [], perCode: 0, gc: 0, cursorFont: 0, cursors: {}, scale: 1,
-		atoms: {}, clipText: "", owning: false, start: time.now(), debug: os.env("GLOSS_GUI_DEBUG").isSome(), atspi: None)
+		atoms: {}, owned: {}, dnd: newX11Dnd(), start: time.now(), debug: os.env("GLOSS_GUI_DEBUG").isSome(), atspi: None)
 	p.keyboardMapping()
 	p.scale = p.dpiScale()
 	p.atspi = newAtspi(A11yHost(p), p.debug)
@@ -262,6 +263,10 @@ extend X11Platform {
 				self.keyDown(int(e[1]), int(x11.u16At(e, 28)))
 			},
 			4 | 5 => { // ButtonPress, ButtonRelease
+				if code == 5 && self.dnd.dragging {
+					self.dragRelease(e)
+					return
+				}
 				val w = self.windowOf(x11.u32At(e, 12))
 				if val Some(win) = w {
 					val s = self.scale
@@ -275,6 +280,15 @@ extend X11Platform {
 							win.app.pointerDown(x, y, state & 1 != 0)
 						} else {
 							win.app.pointerUp(x, y)
+						},
+						2 => if press {
+							// The primary selection, pasted where clicked.
+							val text = self.paste(self.atom("PRIMARY"))
+							win.app.pointerDown(x, y)
+							win.app.pointerUp(x, y)
+							if text != "" && win.app.focusedInput() {
+								win.app.insertText(text)
+							}
 						},
 						3 => if press {
 							win.app.contextClick(x, y)
@@ -294,6 +308,10 @@ extend X11Platform {
 				}
 			},
 			6 => { // MotionNotify
+				if self.dnd.dragging {
+					self.dragMotion(e)
+					return
+				}
 				if val Some(win) = self.windowOf(x11.u32At(e, 12)) {
 					self.over = Some(win)
 					win.app.pointerMove(f64(x11.i16At(e, 24)) / self.scale, f64(x11.i16At(e, 26)) / self.scale)
@@ -329,14 +347,17 @@ extend X11Platform {
 					win.mapped = true
 				}
 			},
-			33 => { // ClientMessage: WM_DELETE_WINDOW
+			33 => { // ClientMessage: WM_DELETE_WINDOW, or XDND's
+				val kind = x11.u32At(e, 8)
 				if val Some(win) = self.windowOf(x11.u32At(e, 4)) {
-					if x11.u32At(e, 12) == self.atom("WM_DELETE_WINDOW") {
+					if kind == self.atom("WM_PROTOCOLS") && x11.u32At(e, 12) == self.atom("WM_DELETE_WINDOW") {
 						win.closed = true
+					} else {
+						self.xdndMessage(win, kind, e)
 					}
 				}
 			},
-			29 => { self.owning = false }, // SelectionClear
+			29 => { delete(self.owned, x11.u32At(e, 8)) }, // SelectionClear
 			30 => self.selectionRequest(e), // SelectionRequest
 			_ => {},
 		}
@@ -393,7 +414,22 @@ extend X11Platform {
 		val w = x11.req(1, c.rootDepth) // CreateWindow
 		w.u32(id)
 		w.u32(c.root)
-		w.u16(0).u16(0)
+		// Where it opens (GLOSS_GUI_X11_AT=x,y places it, for tests without
+		// a window manager).
+		var at = [0, 0]
+		if val Some(v) = os.env("GLOSS_GUI_X11_AT") {
+			val parts = strings.split(v, ",")
+			for k in min(2, len(parts)) {
+				var n = 0
+				for ch in parts[k] {
+					if ch >= '0' && ch <= '9' {
+						n = n * 10 + int(ch - '0')
+					}
+				}
+				at[k] = n
+			}
+		}
+		w.u16(at[0]).u16(at[1])
 		w.u16(int(f64(wd) * self.scale)).u16(int(f64(ht) * self.scale))
 		w.u16(0)
 		w.u16(1) // InputOutput
@@ -403,9 +439,12 @@ extend X11Platform {
 		// Keys, buttons, enter, leave, motion, exposure, structure, focus.
 		w.u32(0x1 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x8000 | 0x20000 | 0x200000)
 		c.request(w)
-		val win = &X11Window(p: self, app: a, id: id, width: wd, height: ht, closed: false, fullscreen: false, cursor: Cursor.Default, title: o.title, mapped: false, lastW: 0)
+		val win = &X11Window(p: self, app: a, id: id, width: wd, height: ht, closed: false, fullscreen: false, cursor: Cursor.Default, title: o.title, mapped: false, lastW: 0, selected: "")
 		val utf8 = self.atom("UTF8_STRING")
 		self.setProperty(id, self.atom("_NET_WM_NAME"), utf8, 8, []byte(o.title))
+		// Drops welcome: XDND version 5.
+		self.setProperty(id, self.atom("XdndAware"), 4, 32, []byte([5, 0, 0, 0]))
+
 		self.setProperty(id, 39, 31, 8, []byte(o.title)) // WM_NAME, STRING
 		self.setProperty(id, 67, 31, 8, []byte("gloss\x00Gloss\x00")) // WM_CLASS
 		val del = self.atom("WM_DELETE_WINDOW")
@@ -433,6 +472,7 @@ extend X11Platform {
 		val m = x11.req(8, 0) // MapWindow
 		m.u32(id)
 		c.request(m)
+		a.screen.startDrag = Some((d DragData, _ f64, _ f64, _ f64, _ f64) => self.startDrag(win, d))
 		self.windows.push(win)
 		if o.fullScreen {
 			self.fullScreen(win, true)
@@ -537,102 +577,6 @@ extend X11Platform {
 	mut fn finish() {
 		self.conn.close()
 	}
-
-	// The clipboard: the CLIPBOARD selection.
-
-	// own makes this program the owner of CLIPBOARD, with text.
-	mut fn own(text string) {
-		if self.windows.isEmpty() {
-			return
-		}
-		self.clipText = text
-		self.owning = true
-		val w = x11.req(22, 0) // SetSelectionOwner
-		w.u32(self.windows[0].id)
-		w.u32(self.atom("CLIPBOARD"))
-		w.u32(0)
-		self.conn.request(w)
-	}
-
-	// selectionRequest answers another program's request for CLIPBOARD:
-	// its targets, or its text.
-	mut fn selectionRequest(e []byte) {
-		val requestor = x11.u32At(e, 12)
-		val selection = x11.u32At(e, 16)
-		val target = x11.u32At(e, 20)
-		var property = x11.u32At(e, 24)
-		if property == 0 {
-			property = target
-		}
-		val utf8 = self.atom("UTF8_STRING")
-		val targets = self.atom("TARGETS")
-		if target == targets {
-			var d []byte
-			for a in [targets, utf8, 31] {
-				d = append(d, byte(a), byte(a >> 8), byte(a >> 16), byte(a >> 24))
-			}
-			self.setProperty(requestor, property, 4, 32, d)
-		} else if self.owning && (target == utf8 || target == 31) {
-			self.setProperty(requestor, property, target, 8, []byte(self.clipText))
-		} else {
-			property = 0
-		}
-		// SelectionNotify.
-		val ev = make([]byte, 32)
-		ev[0] = 31
-		val put = (at int, v u32) => {
-			ev[at] = byte(v)
-			ev[at + 1] = byte(v >> 8)
-			ev[at + 2] = byte(v >> 16)
-			ev[at + 3] = byte(v >> 24)
-		}
-		put(8, requestor)
-		put(12, selection)
-		put(16, target)
-		put(20, property)
-		val s = x11.req(25, 0)
-		s.u32(requestor)
-		s.u32(0)
-		s.bytes(ev)
-		self.conn.request(s)
-	}
-
-	// paste returns CLIPBOARD's text: ours, or its owner's (asked for
-	// UTF8_STRING into a property of our window).
-	mut fn paste() string {
-		if self.owning {
-			return self.clipText
-		}
-		if self.windows.isEmpty() {
-			return ""
-		}
-		val win = self.windows[0].id
-		val prop = self.atom("GLOSS_PASTE")
-		val w = x11.req(24, 0) // ConvertSelection
-		w.u32(win)
-		w.u32(self.atom("CLIPBOARD"))
-		w.u32(self.atom("UTF8_STRING"))
-		w.u32(prop)
-		w.u32(0)
-		self.conn.request(w)
-		// Wait for the SelectionNotify, handling other events meanwhile.
-		var waited = 0
-		for waited < 50 && self.conn.err == "" {
-			val e = self.conn.next(20)
-			if len(e) < 32 {
-				waited++
-				continue
-			}
-			if e[0] & 0x7f == 31 {
-				if x11.u32At(e, 20) == 0 {
-					return ""
-				}
-				return self.property(win, prop)
-			}
-			self.event(e)
-		}
-		return ""
-	}
 }
 
 // X11Clipboard is the clipboard, through the platform.
@@ -640,11 +584,11 @@ struct X11Clipboard {
 	p *X11Platform
 
 	pub fn read() string {
-		return self.p.paste()
+		return self.p.paste(self.p.atom("CLIPBOARD"))
 	}
 
 	pub fn write(s string) {
-		self.p.own(s)
+		self.p.own(self.p.atom("CLIPBOARD"), s, [])
 	}
 }
 
@@ -721,6 +665,14 @@ extend X11Window {
 		}
 		if val Some(at) = self.p.atspi {
 			at.update(A11yWindow(self))
+		}
+		// What is newly selected is the primary selection.
+		val sel = selectedText(a)
+		if sel != self.selected {
+			self.selected = sel
+			if sel != "" {
+				self.p.own(self.p.atom("PRIMARY"), sel, [])
+			}
 		}
 		if self.mapped && a.dirty() && !a.done {
 			rt.batch(() => self.draw())

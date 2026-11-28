@@ -1,0 +1,376 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build linux && (arm64 || amd64)
+
+package gui
+
+import (
+	"gloss/sys/x11"
+	"strings"
+)
+
+// X11's data: selections (CLIPBOARD, PRIMARY, and XDND's XdndSelection)
+// owned and answered, or asked for and read; and drag and drop with
+// other programs by XDND (version 5), as target (XdndAware windows,
+// answering XdndEnter, XdndPosition, XdndLeave and XdndDrop) and as
+// source (the pointer grabbed, the window under it found and told).
+
+// X11Dnd is the drags in progress.
+struct X11Dnd {
+	source   u32        // a drag over one of our windows: its source window,
+	types    List<u32>  // what it offers,
+	win      ?*X11Window // the window,
+	x        f64        // and where, in the window's points
+	y        f64
+	dragging bool       // a drag out: under way,
+	data     DragData   // what it carries,
+	from     ?*X11Window
+	target   u32        // the window it's over (0: none),
+	accepted bool       // and whether that window takes it
+	rootX    int
+	rootY    int
+}
+
+fn newX11Dnd() X11Dnd {
+	return X11Dnd(source: 0, types: [], win: None, x: 0, y: 0, dragging: false, data: DragData(), from: None, target: 0, accepted: false, rootX: 0, rootY: 0)
+}
+
+extend X11Platform {
+	// own makes this program a selection's owner, with text (its targets:
+	// UTF8_STRING and STRING, or those given).
+	mut fn own(selection u32, text string, types List<u32>) {
+		if self.windows.isEmpty() {
+			return
+		}
+		val offered = switch { case len(types) > 0: types; default: List<u32>([self.atom("UTF8_STRING"), 31]) }
+		self.owned[selection] = (text, offered)
+		val w = x11.req(22, 0) // SetSelectionOwner
+		w.u32(self.windows[0].id)
+		w.u32(selection)
+		w.u32(0)
+		self.conn.request(w)
+	}
+
+	// selectionRequest answers another program's request for a selection
+	// we own: its targets, or its data.
+	mut fn selectionRequest(e []byte) {
+		val requestor = x11.u32At(e, 12)
+		val selection = x11.u32At(e, 16)
+		val target = x11.u32At(e, 20)
+		var property = x11.u32At(e, 24)
+		if property == 0 {
+			property = target
+		}
+		val targets = self.atom("TARGETS")
+		if val Some(o) = self.owned.get(selection) {
+			val text, offered = o
+			if target == targets {
+				var d []byte
+				var all = List<u32>([targets])
+				for a in offered {
+					all.push(a)
+				}
+				for a in all {
+					d = append(d, byte(a), byte(a >> 8), byte(a >> 16), byte(a >> 24))
+				}
+				self.setProperty(requestor, property, 4, 32, d)
+			} else if offered.contains(target) {
+				self.setProperty(requestor, property, target, 8, []byte(text))
+			} else {
+				property = 0
+			}
+		} else {
+			property = 0
+		}
+		// SelectionNotify.
+		val ev = make([]byte, 32)
+		ev[0] = 31
+		putU32(ev, 8, requestor)
+		putU32(ev, 12, selection)
+		putU32(ev, 16, target)
+		putU32(ev, 20, property)
+		val s = x11.req(25, 0) // SendEvent
+		s.u32(requestor)
+		s.u32(0)
+		s.bytes(ev)
+		self.conn.request(s)
+	}
+
+	// convert asks a selection's owner for it as target, into a property of
+	// our window, and reads it ("" if it won't).
+	mut fn convert(selection, target u32, time u32) string {
+		if self.windows.isEmpty() {
+			return ""
+		}
+		val win = self.windows[0].id
+		val prop = self.atom("GLOSS_PASTE")
+		val w = x11.req(24, 0) // ConvertSelection
+		w.u32(win)
+		w.u32(selection)
+		w.u32(target)
+		w.u32(prop)
+		w.u32(time)
+		self.conn.request(w)
+		// Wait for the SelectionNotify, handling other events meanwhile.
+		var waited = 0
+		for waited < 100 && self.conn.err == "" {
+			val e = self.conn.next(20)
+			if len(e) < 32 {
+				waited++
+				continue
+			}
+			if e[0] & 0x7f == 31 {
+				if x11.u32At(e, 20) == 0 {
+					return ""
+				}
+				return self.property(win, prop)
+			}
+			self.event(e)
+		}
+		return ""
+	}
+
+	// paste returns a selection's text: ours, or its owner's.
+	mut fn paste(selection u32) string {
+		if val Some(o) = self.owned.get(selection) {
+			return o.0
+		}
+		return self.convert(selection, self.atom("UTF8_STRING"), 0)
+	}
+
+	// clientMessage sends an XDND message to a window: five longs.
+	mut fn clientMessage(to u32, kind u32, data [5]u32) {
+		val ev = make([]byte, 32)
+		ev[0] = 33
+		ev[1] = 32
+		putU32(ev, 4, to)
+		putU32(ev, 8, kind)
+		for k in 5 {
+			putU32(ev, 12 + 4 * k, data[k])
+		}
+		val s = x11.req(25, 0) // SendEvent
+		s.u32(to)
+		s.u32(0)
+		s.bytes(ev)
+		self.conn.request(s)
+	}
+
+	// The target side.
+
+	// xdndMessage handles an XDND message to one of our windows.
+	mut fn xdndMessage(win *X11Window, kind u32, e []byte) {
+		val l = (k int) => x11.u32At(e, 12 + 4 * k)
+		if kind == self.atom("XdndEnter") {
+			self.dnd.source = l(0)
+			self.dnd.win = Some(win)
+			var types List<u32> = []
+			if l(1) & 1 != 0 {
+				// More than three: the source's XdndTypeList.
+				val raw = self.propertyBytes(l(0), self.atom("XdndTypeList"))
+				for var i = 0; i + 4 <= len(raw); i += 4 {
+					types.push(x11.u32At(raw, i))
+				}
+			} else {
+				for k in 3 {
+					if l(2 + k) != 0 {
+						types.push(l(2 + k))
+					}
+				}
+			}
+			self.dnd.types = types
+		} else if kind == self.atom("XdndPosition") {
+			val rx = int(l(2) >> 16)
+			val ry = int(l(2) & 0xffff)
+			val x, y = self.toWindow(win, rx, ry)
+			self.dnd.x = x
+			self.dnd.y = y
+			val took = win.app.dragOver(x, y, self.dndGuess())
+			// XdndStatus: accepting, with copy.
+			self.clientMessage(l(0), self.atom("XdndStatus"), [win.id, u32(switch { case took: 3; default: 2 }), 0, 0, switch { case took: self.atom("XdndActionCopy"); default: 0 }])
+		} else if kind == self.atom("XdndLeave") {
+			win.app.dragLeave()
+			self.dnd.source = 0
+		} else if kind == self.atom("XdndDrop") {
+			val guess = self.dndGuess()
+			var d = DragData()
+			if len(guess.files) > 0 {
+				d = DragData(files: filesOf(self.convert(self.atom("XdndSelection"), self.atom("text/uri-list"), l(2))), text: "")
+			} else if guess.text != "" {
+				val t = self.dndTextType()
+				d = DragData(files: [], text: self.convert(self.atom("XdndSelection"), t, l(2)))
+			}
+			val took = win.app.drop(self.dnd.x, self.dnd.y, d)
+			self.clientMessage(l(0), self.atom("XdndFinished"), [win.id, u32(switch { case took: 1; default: 0 }), switch { case took: self.atom("XdndActionCopy"); default: 0 }, 0, 0])
+			self.dnd.source = 0
+		} else if kind == self.atom("XdndStatus") && self.dnd.dragging {
+			if l(0) == self.dnd.target {
+				self.dnd.accepted = l(1) & 1 != 0
+			}
+		} else if kind == self.atom("XdndFinished") {
+			delete(self.owned, self.atom("XdndSelection"))
+		}
+	}
+
+	// dndGuess is what a drag over us will give, as its types tell.
+	mut fn dndGuess() DragData {
+		if self.dnd.types.contains(self.atom("text/uri-list")) {
+			return DragData(files: ["…"], text: "")
+		}
+		if self.dndTextType() != 0 {
+			return DragData(files: [], text: "…")
+		}
+		return DragData()
+	}
+
+	// dndTextType is the drag's text type we take (0: none).
+	mut fn dndTextType() u32 {
+		for name in ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING"] {
+			val a = self.atom(name)
+			if self.dnd.types.contains(a) {
+				return a
+			}
+		}
+		return 0
+	}
+
+	// propertyBytes reads a window's property's raw bytes.
+	mut fn propertyBytes(win, prop u32) []byte {
+		return []byte(self.property(win, prop))
+	}
+
+	// toWindow turns root coordinates into a window's points.
+	mut fn toWindow(win *X11Window, rx, ry int) (f64, f64) {
+		val w = x11.req(40, 0) // TranslateCoordinates
+		w.u32(self.conn.root)
+		w.u32(win.id)
+		w.u16(rx).u16(ry)
+		val r = self.conn.reply(self.conn.request(w))
+		if len(r) < 16 {
+			return 0, 0
+		}
+		return f64(x11.i16At(r, 12)) / self.scale, f64(x11.i16At(r, 14)) / self.scale
+	}
+
+	// The source side.
+
+	// startDrag drags d out of a window: XdndSelection owned with its data,
+	// the pointer grabbed until it's let go.
+	mut fn startDrag(win *X11Window, d DragData) {
+		val files = len(d.files) > 0
+		var payload = d.text
+		var types = List<u32>([self.atom("text/plain;charset=utf-8"), self.atom("UTF8_STRING")])
+		if files {
+			var uris List<string> = []
+			for f in d.files {
+				uris.push("file://" + uriEscape(f))
+			}
+			payload = strings.join(uris.slice(), "\r\n") + "\r\n"
+			types = [self.atom("text/uri-list")]
+		}
+		self.own(self.atom("XdndSelection"), payload, types)
+		val w = x11.req(26, 0) // GrabPointer, owner events off
+		w.u32(win.id)
+		w.u16(0x8 | 0x40) // ButtonRelease, PointerMotion
+		w.byte(1).byte(1) // asynchronous
+		w.u32(0) // no confining
+		w.u32(self.cursorId(Cursor.Grabbing))
+		w.u32(0)
+		self.conn.reply(self.conn.request(w))
+		self.dnd.dragging = true
+		self.dnd.data = d
+		self.dnd.from = Some(win)
+		self.dnd.target = 0
+		self.dnd.accepted = false
+	}
+
+	// awareUnder returns the XdndAware window under a root point (0:
+	// none), descending through children.
+	mut fn awareUnder(rx, ry int) u32 {
+		var win = self.conn.root
+		val aware = self.atom("XdndAware")
+		for depth in 8 {
+			val w = x11.req(38, 0) // QueryPointer
+			w.u32(win)
+			val r = self.conn.reply(self.conn.request(w))
+			if len(r) < 32 {
+				return 0
+			}
+			val child = x11.u32At(r, 12)
+			if child == 0 {
+				return 0
+			}
+			if self.property(child, aware) != "" {
+				return child
+			}
+			win = child
+			_ = depth
+		}
+		return 0
+	}
+
+	// dragMotion: the window under the pointer told (XdndEnter on
+	// entering, XdndLeave on leaving, XdndPosition always).
+	mut fn dragMotion(e []byte) {
+		val rx = x11.i16At(e, 20)
+		val ry = x11.i16At(e, 22)
+		self.dnd.rootX = rx
+		self.dnd.rootY = ry
+		val target = self.awareUnder(rx, ry)
+		val me = self.dnd.from.map(w => w.id) ?? 0
+		if target != self.dnd.target {
+			if self.dnd.target != 0 {
+				self.clientMessage(self.dnd.target, self.atom("XdndLeave"), [me, 0, 0, 0, 0])
+			}
+			self.dnd.target = target
+			self.dnd.accepted = false
+			if target != 0 {
+				val types = self.owned.get(self.atom("XdndSelection")).map(o => o.1) ?? []
+				var t = [0, 0, 0]
+				for k in min(3, len(types)) {
+					t[k] = int(types[k])
+				}
+				self.clientMessage(target, self.atom("XdndEnter"), [me, 5 << 24, u32(t[0]), u32(t[1]), u32(t[2])])
+			}
+		}
+		if target != 0 {
+			self.clientMessage(target, self.atom("XdndPosition"), [me, 0, u32(rx) << 16 | u32(ry), 0, self.atom("XdndActionCopy")])
+		}
+	}
+
+	// dragRelease: dropped (XdndDrop) if the window under it takes it, the
+	// pointer let go.
+	mut fn dragRelease(e []byte) {
+		// The target's last XdndStatus may still be coming.
+		var waited = 0
+		for self.dnd.target != 0 && !self.dnd.accepted && waited < 10 {
+			val ev = self.conn.next(20)
+			if len(ev) >= 32 {
+				self.event(ev)
+			} else {
+				waited++
+			}
+		}
+		val me = self.dnd.from.map(w => w.id) ?? 0
+		if self.dnd.target != 0 {
+			if self.dnd.accepted {
+				self.clientMessage(self.dnd.target, self.atom("XdndDrop"), [me, 0, 0, 0, 0])
+			} else {
+				self.clientMessage(self.dnd.target, self.atom("XdndLeave"), [me, 0, 0, 0, 0])
+			}
+		}
+		val w = x11.req(27, 0) // UngrabPointer
+		w.u32(0)
+		self.conn.request(w)
+		self.dnd.dragging = false
+		self.dnd.target = 0
+	}
+}
+
+fn putU32(b []byte, at int, v u32) {
+	b[at] = byte(v)
+	b[at + 1] = byte(v >> 8)
+	b[at + 2] = byte(v >> 16)
+	b[at + 3] = byte(v >> 24)
+}
