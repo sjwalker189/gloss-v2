@@ -177,6 +177,24 @@ plan is to make glossc's own front end (`cst`, `ast`, `check`,
    through a type parameter (gloss/ui's `parent.newMarker`); the base
    layer's Go forms (`goto`, embedding, nil pointers, `iota`) through
    the writer.
+
+   Status 2026-11-29, after the stdlib rewrite:
+   - gloss/ui compiled with `GLOSSFRONT=gloss/ui`, apart from the
+     gaps below.
+   - Closed: methods through type parameters; `if val Ok(v)` and match
+     on a Go `(v, err)`; constants in patterns; `unsafe.Slice`/
+     `String`/`SliceData`; unions from another package (the field
+     package and v1's unclosed `gloss:"variant` tag); defaults of a
+     function named like a type.
+   - Open, all from the new stdlib:
+     - instances of generic methods: `req.json<T>()`,
+       `v.captures<T>()`, `self.spawn<void>`, in html, regex, url, sync
+       and test/gloss stdv2;
+     - pipelines into a generic function: `xs.iter() |> enumerate`, in
+       test/gloss prelude2;
+     - `"golang/..."` imports, which gloss/ui/gui's tests use;
+     - the importer tests' Go `fmt`, which moved.
+   - Survey: 61 of 63. Gloss by Example: 80 of 80.
 3. **Make it the default**: glossc runs its front end for every
    package; `GLOSSFRONT` goes.
 4. **Delete** `backend/syntax`, `backend/types2` and the parts of

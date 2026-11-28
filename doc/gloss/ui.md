@@ -434,7 +434,9 @@ Tags resolve by scope like any other name.
   - Vertical text has no selection or carets, and its sideways runs
     aren't shaped vertically (no vertical glyph forms).
   - No hyphenation patterns are bundled: Hyphens.Auto needs
-    `setHyphenation`.
+    `setHyphenation`. For English, TeX's `hyph-en-us.tex` (permissive
+    licence) has the patterns and exceptions in its format. Bundling it,
+    as `gloss/ui/gui/hyphen/en`, is pending a decision.
   - Calls from C into Gloss must come from a thread inside a call into C,
     as AppKit's do.
 - **Hydration.** The HTML parser must build the tree the server has:
