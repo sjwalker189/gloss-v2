@@ -1,0 +1,152 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build linux && (arm64 || amd64)
+
+package gui
+
+import (
+	"gloss/sys/dbus"
+	"gloss/ui"
+	"os"
+	"strings"
+)
+
+// Linux's dialogs. Files are chosen through the desktop portal
+// (org.freedesktop.portal.FileChooser, on the session bus): the desktop's
+// own dialog (GNOME's, KDE's), outside the sandbox if there is one. Its
+// answer comes as a Response signal on a request's path, predicted from
+// our name and a token, and subscribed to before asking. Alerts have no
+// portal: they are drawn by Gloss, in a window of their own, modal.
+
+var portalTokens = 0
+
+// portalFiles asks the portal to choose files to open (save false) or a
+// file to save: their paths, none if cancelled or there's no portal.
+fn portalFiles(save bool, title string, types List<string>, multiple, directories bool, dir, name string) List<string> {
+	val session = os.env("DBUS_SESSION_BUS_ADDRESS").unwrap("")
+	if session == "" {
+		return []
+	}
+	val c, err = dbus.connect(session)
+	if err != "" {
+		return []
+	}
+	defer c.close()
+	portalTokens++
+	val token = "gloss" + `${portalTokens}`
+	// The request's path: /org/freedesktop/portal/desktop/request/SENDER/TOKEN,
+	// SENDER our name without its colon, its dots underscores.
+	val sender = strings.replaceAll(strings.trimPrefix(c.name, ":"), ".", "_")
+	val path = "/org/freedesktop/portal/desktop/request/" + sender + "/" + token
+	c.addMatch("type='signal',interface='org.freedesktop.portal.Request',member='Response',path='" + path + "'")
+	val w = dbus.writer()
+	w.str("") // the parent window
+	w.str(switch { case title != "": title; case save: "Save"; default: "Open" })
+	// Options: a{sv}.
+	val opts = w.beginArray(8)
+	val opt = (key, sig string, put fn(x *dbus.Writer)) => {
+		w.beginStruct()
+		w.str(key)
+		w.variant(sig, put)
+	}
+	opt("handle_token", "s", x => { x.str(token) })
+	if !save {
+		opt("multiple", "b", x => { x.bool(multiple) })
+		opt("directory", "b", x => { x.bool(directories) })
+	}
+	if save && name != "" {
+		opt("current_name", "s", x => { x.str(name) })
+	}
+	if dir != "" {
+		// A byte string, NUL-terminated.
+		opt("current_folder", "ay", x => {
+			val m = x.beginArray(1)
+			for i in len(dir) {
+				x.byte(dir[i])
+			}
+			x.byte(0)
+			x.endArray(m)
+		})
+	}
+	if len(types) > 0 {
+		// filters: a(sa(us)), one filter of the extensions' globs.
+		opt("filters", "a(sa(us))", x => {
+			val fs = x.beginArray(8)
+			x.beginStruct()
+			x.str(strings.join(types.slice(), ", "))
+			val globs = x.beginArray(8)
+			for t in types {
+				x.beginStruct()
+				x.u32(0)
+				x.str("*." + t)
+			}
+			x.endArray(globs)
+			x.endArray(fs)
+		})
+	}
+	w.endArray(opts)
+	val _, ok = c.call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.FileChooser", switch { case save: "SaveFile"; default: "OpenFile" }, "ssa{sv}", w)
+	if !ok {
+		return []
+	}
+	// Response(u response, a{sv} results): 0 is chosen; results' "uris"
+	// are file URIs.
+	val m, got = c.waitSignal(path, "Response", -1)
+	if !got {
+		return []
+	}
+	val r = m.reader()
+	if r.u32() != 0 {
+		return []
+	}
+	var out List<string> = []
+	val end = r.arrayEnd(8)
+	for r.more(end) {
+		r.align(8)
+		val key = r.str()
+		val sig = r.sig()
+		if key == "uris" && sig == "as" {
+			val uend = r.arrayEnd(4)
+			for r.more(uend) {
+				for f in filesOf(r.str()) {
+					out.push(f)
+				}
+			}
+		} else {
+			r.skip(sig)
+		}
+	}
+	return out
+}
+
+// modalAlert shows an alert in a window of its own, opened by the
+// platform, and serves it (the other windows wait) until a button is
+// pressed or it's closed: the button's index, or the last's if closed.
+fn modalAlert(p Platform, message, detail string, buttons List<string>) int {
+	val labels = switch { case len(buttons) == 0: List<string>(["OK"]); default: buttons }
+	var answer = -1
+	val app = () => {
+		val th = useTheme()
+		var row List<Node> = []
+		for i, b in labels {
+			row.push(<Button onPress={() => { answer = i }} label={b}>{b}</Button>)
+		}
+		return Node(<Box padding={20} gap={12} grow={1} bg={th.get().bg}>
+			<Text size={15} weight={Weight.Semibold} wrap>{message}</Text>
+			<Text size={13} wrap color={th.get().muted}>{detail}</Text>
+			<Box grow={1} />
+			<Box direction={Direction.Row} gap={8} justify={Justify.End}>{fragment(...row)}</Box>
+		</Box>)
+	}
+	val s = p.open(app, WindowOptions(title: message, width: 380, height: 160), false)
+	val rt = ui.current()
+	for answer < 0 && s.shown() {
+		p.wait(0.05)
+		runPosted(rt)
+		s.serve(rt)
+	}
+	s.close()
+	return switch { case answer >= 0: answer; default: len(labels) - 1 }
+}

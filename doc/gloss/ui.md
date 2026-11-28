@@ -180,9 +180,17 @@ Renderers use keys to offer services, such as `html.location` and
     - frames are drawn by Vulkan when there is a device (and
       `GLOSS_GUI_SOFT` isn't set), else by the software renderer.
 
+    - the dialogs (`dialogs_linux.gl`, on X11 too): files are chosen
+      through the desktop portal's FileChooser on the session bus, the
+      desktop's own dialog. Its answer is a `Response` signal on a
+      request path predicted from our name and a token, and subscribed
+      to before asking. Alerts have no portal, so Gloss draws them in a
+      modal window of their own. `misc/gloss/ui/linux/dialogs.sh` checks
+      them with a stand-in portal (`linux/portal`) on sway and on Xvfb.
+
     Not yet: fractional scaling, cursor themes for compositors without
-    cursor-shape-v1, client-side decorations (GNOME draws none for
-    clients), and the dialogs (they need the desktop portal).
+    cursor-shape-v1, and client-side decorations (GNOME draws none for
+    clients).
   - **X11.** For desktops without Wayland, `x11_linux.gl` speaks the
     X11 protocol in Gloss (`gloss/sys/x11`: the connection, its cookie
     authentication, requests, and replies matched to them by sequence
@@ -615,7 +623,8 @@ Renderers use keys to offer services, such as `html.location` and
       button pressed. The first button is the default, and "OK" is used
       when none are given.
 
-    On other platforms these return nothing for now.
+    On Linux, files are chosen through the desktop portal, and alerts
+    are drawn by Gloss. Elsewhere these return nothing for now.
   - **Drag and drop.** These props on a Box work with other programs
     (Finder, a browser) and between windows:
     - `onDrop={d => ...}` takes the files (`d.files`, paths) and text

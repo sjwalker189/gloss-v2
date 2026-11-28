@@ -3,4 +3,4 @@
 # does; and an X server (Xvfb), to read it on X11 too.
 ARG ARCH=arm64
 FROM gloss-wayland:${ARCH}
-RUN apt-get update && apt-get install -y --no-install-recommends dbus at-spi2-core python3-pyatspi gir1.2-atspi-2.0 python3-gi xvfb && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends dbus at-spi2-core python3-pyatspi gir1.2-atspi-2.0 python3-gi xvfb xdotool && rm -rf /var/lib/apt/lists/*
