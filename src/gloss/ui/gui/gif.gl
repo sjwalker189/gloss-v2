@@ -1,0 +1,375 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package gui
+
+import "math"
+
+// Animated pictures: GIF, decoded by Gloss on every platform (LZW, local
+// palettes, interlacing, transparency and the disposal of frames), each
+// frame composed into a whole picture.
+
+// A Frames is a picture's frames, premultiplied RGBA of
+// w×h pixels each, and how long each shows (seconds).
+struct Frames {
+	w      int
+	h      int
+	frames List<[]byte>
+	delays List<f64>
+
+	// total returns how long one loop lasts.
+	fn total() f64 {
+		var t = 0.0
+		for d in self.delays {
+			t += d
+		}
+		return t
+	}
+
+	// frameAt returns the frame shown t seconds in (looping), and how long
+	// until the next.
+	fn frameAt(t f64) (int, f64) {
+		val total = self.total()
+		if len(self.frames) <= 1 || total <= 0 {
+			return 0, 1e18
+		}
+		var at = t - math.floor(t / total) * total
+		for i, d in self.delays {
+			if at < d {
+				return i, d - at
+			}
+			at -= d
+		}
+		return len(self.frames) - 1, self.delays[len(self.delays) - 1]
+	}
+}
+
+// isGIF reports whether the bytes are a GIF's.
+fn isGIF(b []byte) bool {
+	return len(b) >= 6 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8' && (b[4] == '7' || b[4] == '9') && b[5] == 'a'
+}
+
+// decodeGIF decodes a GIF's frames, or returns None if it is malformed
+// (frames before the fault are kept).
+fn decodeGIF(b []byte) ?Frames {
+	if !isGIF(b) || len(b) < 13 {
+		return None
+	}
+	val w = int(b[6]) | int(b[7]) << 8
+	val h = int(b[8]) | int(b[9]) << 8
+	if w <= 0 || h <= 0 || w > 8192 || h > 8192 {
+		return None
+	}
+	val flags = b[10]
+	var pos = 13
+	var global List<[3]u8>
+	if flags & 0x80 != 0 {
+		val n = 1 << (int(flags & 7) + 1)
+		if pos + 3 * n > len(b) {
+			return None
+		}
+		for k in n {
+			global.push([b[pos + 3 * k], b[pos + 3 * k + 1], b[pos + 3 * k + 2]])
+		}
+		pos += 3 * n
+	}
+	// The picture so far (straight RGBA), and the frames composed.
+	var canvas = make([]byte, 4 * w * h)
+	var out = Frames(w: w, h: h, frames: [], delays: [])
+	var delay = 0.1
+	var transparent = -1
+	var disposal = 0
+	for pos < len(b) {
+		val kind = b[pos]
+		pos++
+		if kind == 0x3B {
+			break // the trailer
+		}
+		if kind == 0x21 {
+			// An extension: graphic control (delay, transparency,
+			// disposal), or others, skipped.
+			if pos >= len(b) {
+				break
+			}
+			val label = b[pos]
+			pos++
+			if label == 0xF9 && pos + 5 <= len(b) && b[pos] >= 4 {
+				val f = b[pos + 1]
+				disposal = int(f >> 2) & 7
+				val cs = int(b[pos + 2]) | int(b[pos + 3]) << 8
+				// As browsers: under 2 hundredths is 10.
+				delay = switch { case cs < 2: 0.1; default: f64(cs) / 100 }
+				transparent = switch { case f & 1 != 0: int(b[pos + 4]); default: -1 }
+			}
+			pos = skipBlocks(b, pos)
+			continue
+		}
+		if kind != 0x2C || pos + 9 > len(b) {
+			break
+		}
+		// An image: its place, palette and pixels.
+		val fx = int(b[pos]) | int(b[pos + 1]) << 8
+		val fy = int(b[pos + 2]) | int(b[pos + 3]) << 8
+		val fw = int(b[pos + 4]) | int(b[pos + 5]) << 8
+		val fh = int(b[pos + 6]) | int(b[pos + 7]) << 8
+		val iflags = b[pos + 8]
+		pos += 9
+		var palette = global
+		if iflags & 0x80 != 0 {
+			val n = 1 << (int(iflags & 7) + 1)
+			if pos + 3 * n > len(b) {
+				break
+			}
+			palette = []
+			for k in n {
+				palette.push([b[pos + 3 * k], b[pos + 3 * k + 1], b[pos + 3 * k + 2]])
+			}
+			pos += 3 * n
+		}
+		if pos >= len(b) {
+			break
+		}
+		val minCode = int(b[pos])
+		pos++
+		// The image's data blocks, joined.
+		var data List<u8>
+		for pos < len(b) {
+			val n = int(b[pos])
+			pos++
+			if n == 0 {
+				break
+			}
+			if pos + n > len(b) {
+				pos = len(b)
+				break
+			}
+			for k in n {
+				data.push(b[pos + k])
+			}
+			pos += n
+		}
+		val idx = lzwDecode(data.slice(), minCode, fw * fh)
+		// What disposal 3 restores.
+		val before = switch { case disposal == 3: copyBytes(canvas); default: []byte(nil) }
+		val interlaced = iflags & 0x40 != 0
+		val rows = interlaceRows(fh, interlaced)
+		for r, sy in rows {
+			val y = fy + sy
+			if y < 0 || y >= h {
+				continue
+			}
+			for x in fw {
+				val k = r * fw + x
+				if k >= len(idx) {
+					break
+				}
+				val c = int(idx[k])
+				val px = fx + x
+				if px < 0 || px >= w || c == transparent || c >= len(palette) {
+					continue
+				}
+				val o = 4 * (y * w + px)
+				canvas[o] = palette[c][0]
+				canvas[o + 1] = palette[c][1]
+				canvas[o + 2] = palette[c][2]
+				canvas[o + 3] = 255
+			}
+		}
+		out.frames.push(premultiplied(canvas))
+		out.delays.push(delay)
+		// Disposed of before the next: kept, cleared, or as before.
+		if disposal == 2 {
+			for var y = max(0, fy); y < min(h, fy + fh); y++ {
+				for var x = max(0, fx); x < min(w, fx + fw); x++ {
+					val o = 4 * (y * w + x)
+					canvas[o] = 0
+					canvas[o + 1] = 0
+					canvas[o + 2] = 0
+					canvas[o + 3] = 0
+				}
+			}
+		} else if disposal == 3 && len(before) == len(canvas) {
+			canvas = before
+		}
+		delay = 0.1
+		transparent = -1
+		disposal = 0
+	}
+	if len(out.frames) == 0 {
+		return None
+	}
+	return Some(out)
+}
+
+// skipBlocks returns where the sub-blocks starting at pos end.
+fn skipBlocks(b []byte, start int) int {
+	var pos = start
+	for pos < len(b) {
+		val n = int(b[pos])
+		pos++
+		if n == 0 {
+			break
+		}
+		pos += n
+	}
+	return pos
+}
+
+fn copyBytes(b []byte) []byte {
+	var c = make([]byte, len(b))
+	copy(c, b)
+	return c
+}
+
+// premultiplied returns straight RGBA premultiplied.
+fn premultiplied(b []byte) []byte {
+	var out = make([]byte, len(b))
+	for i in len(b) / 4 {
+		val a = int(b[4 * i + 3])
+		out[4 * i] = byte(int(b[4 * i]) * a / 255)
+		out[4 * i + 1] = byte(int(b[4 * i + 1]) * a / 255)
+		out[4 * i + 2] = byte(int(b[4 * i + 2]) * a / 255)
+		out[4 * i + 3] = byte(a)
+	}
+	return out
+}
+
+// interlaceRows returns the row each of an image's h rows of data is:
+// in order, or interlaced (every 8th from 0, every 8th from 4, every 4th
+// from 2, every 2nd from 1).
+fn interlaceRows(h int, interlaced bool) List<int> {
+	var rows List<int>
+	if !interlaced {
+		for y in h {
+			rows.push(y)
+		}
+		return rows
+	}
+	for var y = 0; y < h; y += 8 {
+		rows.push(y)
+	}
+	for var y = 4; y < h; y += 8 {
+		rows.push(y)
+	}
+	for var y = 2; y < h; y += 4 {
+		rows.push(y)
+	}
+	for var y = 1; y < h; y += 2 {
+		rows.push(y)
+	}
+	return rows
+}
+
+// lzwDecode decodes GIF's LZW (codes from minCode+1 bits up to 12, least
+// significant bit first) into at most n palette indexes.
+fn lzwDecode(data []u8, minCode, n int) []u8 {
+	var out = make([]u8, 0, n)
+	if minCode < 2 || minCode > 11 {
+		return out
+	}
+	val clear = 1 << minCode
+	val end = clear + 1
+	var prefix = make([]int, 4096)
+	var suffix = make([]u8, 4096)
+	var length = make([]int, 4096)
+	for i in clear {
+		suffix[i] = u8(i)
+		length[i] = 1
+	}
+	var next = end + 1
+	var size = minCode + 1
+	var prev = -1
+	var bits = 0
+	var nbits = 0
+	var pos = 0
+	var stack = make([]u8, 4096)
+	for len(out) < n {
+		for nbits < size && pos < len(data) {
+			bits |= int(data[pos]) << nbits
+			nbits += 8
+			pos++
+		}
+		if nbits < size {
+			break
+		}
+		val code = bits & ((1 << size) - 1)
+		bits >>= size
+		nbits -= size
+		if code == clear {
+			next = end + 1
+			size = minCode + 1
+			prev = -1
+			continue
+		}
+		if code == end {
+			break
+		}
+		var c = code
+		var first = 0
+		if code >= next {
+			// The code being made: the previous string and its own first.
+			if prev < 0 || code > next {
+				break
+			}
+			c = prev
+		}
+		// The string of c, written backwards.
+		var sp = 0
+		var k = c
+		for k >= clear {
+			if sp >= 4096 {
+				return out
+			}
+			stack[sp] = suffix[k]
+			sp++
+			k = prefix[k]
+		}
+		stack[sp] = suffix[k]
+		sp++
+		first = int(stack[sp - 1])
+		for var i = sp - 1; i >= 0 && len(out) < n; i-- {
+			out = append(out, stack[i])
+		}
+		if code >= next && len(out) < n {
+			out = append(out, u8(first))
+		}
+		if prev >= 0 && next < 4096 {
+			prefix[next] = prev
+			suffix[next] = u8(first)
+			length[next] = length[prev] + 1
+			next++
+			if next == 1 << size && size < 12 {
+				size++
+			}
+		}
+		prev = code
+	}
+	return out
+}
+
+// scaleRGBA resamples a premultiplied RGBA picture to w×h, bilinearly.
+fn scaleRGBA(src []byte, sw, sh, w, h int) []byte {
+	if sw == w && sh == h {
+		return src
+	}
+	var out = make([]byte, 4 * w * h)
+	for y in h {
+		val fy = (f64(y) + 0.5) * f64(sh) / f64(h) - 0.5
+		val y0 = clampInt(int(math.floor(fy)), 0, sh - 1)
+		val y1 = min(sh - 1, y0 + 1)
+		val ty = clamp01(fy - f64(y0))
+		for x in w {
+			val fx = (f64(x) + 0.5) * f64(sw) / f64(w) - 0.5
+			val x0 = clampInt(int(math.floor(fx)), 0, sw - 1)
+			val x1 = min(sw - 1, x0 + 1)
+			val tx = clamp01(fx - f64(x0))
+			for c in 4 {
+				val a = f64(src[4 * (y0 * sw + x0) + c]) * (1 - tx) + f64(src[4 * (y0 * sw + x1) + c]) * tx
+				val b = f64(src[4 * (y1 * sw + x0) + c]) * (1 - tx) + f64(src[4 * (y1 * sw + x1) + c]) * tx
+				out[4 * (y * w + x) + c] = byte(math.round(a * (1 - ty) + b * ty))
+			}
+		}
+	}
+	return out
+}

@@ -1,0 +1,1418 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package gui
+
+import (
+	"math"
+	"strings"
+)
+
+// SVG pictures, drawn by Gloss on every platform: a parser of the parts
+// icons and illustrations use, and a rasterizer.
+//
+// Supported: svg (width, height, viewBox), g, defs, use, path (every
+// command, arcs too), rect (rounded), circle, ellipse, line, polyline,
+// polygon; transforms; fill and stroke as colors (hex, rgb(), names,
+// currentColor), linear and radial gradients (either units), none;
+// fill-rule, opacity, fill- and stroke-opacity, stroke-width,
+// -linejoin, -linecap, -miterlimit; presentation attributes and style.
+// Not: text, images, filters, masks, clip paths, patterns, markers, CSS
+// selectors.
+
+// An SVGDoc is a parsed picture: its size, its view box, and its shapes.
+struct SVGDoc {
+	w      f64
+	h      f64
+	vb     [4]f64 // x, y, w, h
+	shapes List<SVGShape>
+}
+
+// An SVGShape is a path in its own user space (m maps it to the
+// document's) and how it is painted.
+struct SVGShape {
+	path       List<SubPath>
+	m          [6]f64 // a, b, c, d, e, f
+	fill       SVGPaint
+	fillOp     f64
+	evenOdd    bool
+	stroke     SVGPaint
+	strokeOp   f64
+	strokeW    f64
+	join       int // 0 miter, 1 round, 2 bevel
+	cap        int // 0 butt, 1 round, 2 square
+	miterLimit f64
+	opacity    f64
+}
+
+// A SubPath is a run of segments from a point.
+struct SubPath {
+	start  [2]f64
+	segs   List<Seg>
+	closed bool
+}
+
+// A Seg is a line to p, or a cubic Bézier through c1 and c2 to p.
+struct Seg {
+	cubic bool
+	c1    [2]f64
+	c2    [2]f64
+	p     [2]f64
+}
+
+enum SVGPaint {
+	NoPaint
+	Solid(Color)
+	Current // currentColor, the element's color
+	Gradient(SVGGradient)
+}
+
+struct SVGGradient {
+	radial bool
+	bbox   bool   // in objectBoundingBox units
+	coords [5]f64 // x1, y1, x2, y2; or cx, cy, r
+	stops  List<Stop>
+	m      [6]f64 // gradientTransform
+}
+
+// ---- XML ----
+
+struct XNode {
+	name     string
+	attrs    Map<string, string>
+	children List<*XNode>
+}
+
+// parseXML returns the root element of an XML document: only elements
+// and attributes (text, comments and declarations are skipped).
+fn parseXML(src string) ?*XNode {
+	val root = &XNode(name: "", attrs: {}, children: [])
+	var stack List<*XNode> = [root]
+	var i = 0
+	val n = len(src)
+	for i < n {
+		if src[i] != '<' {
+			i++
+			continue
+		}
+		if strings.hasPrefix(src[i:], "<!--") {
+			val e = xIndex(src[i:], "-->")
+			i = switch { case e < 0: n; default: i + e + 3 }
+			continue
+		}
+		if strings.hasPrefix(src[i:], "<![CDATA[") {
+			val e = xIndex(src[i:], "]]>")
+			i = switch { case e < 0: n; default: i + e + 3 }
+			continue
+		}
+		if strings.hasPrefix(src[i:], "<?") || strings.hasPrefix(src[i:], "<!") {
+			val e = xIndexByte(src[i:], '>')
+			i = switch { case e < 0: n; default: i + e + 1 }
+			continue
+		}
+		if strings.hasPrefix(src[i:], "</") {
+			val e = xIndexByte(src[i:], '>')
+			i = switch { case e < 0: n; default: i + e + 1 }
+			if len(stack) > 1 {
+				stack.pop()
+			}
+			continue
+		}
+		// A start tag: its name, then attributes.
+		i++
+		var j = i
+		for j < n && !isXSpace(src[j]) && src[j] != '>' && src[j] != '/' {
+			j++
+		}
+		val el = &XNode(name: localName(src[i:j]), attrs: {}, children: [])
+		i = j
+		var selfClosing = false
+		for i < n {
+			for i < n && isXSpace(src[i]) {
+				i++
+			}
+			if i >= n {
+				break
+			}
+			if src[i] == '>' {
+				i++
+				break
+			}
+			if src[i] == '/' {
+				selfClosing = true
+				i++
+				continue
+			}
+			var k = i
+			for k < n && src[k] != '=' && !isXSpace(src[k]) && src[k] != '>' && src[k] != '/' {
+				k++
+			}
+			val name = localName(src[i:k])
+			i = k
+			for i < n && isXSpace(src[i]) {
+				i++
+			}
+			if i < n && src[i] == '=' {
+				i++
+				for i < n && isXSpace(src[i]) {
+					i++
+				}
+				if i < n && (src[i] == '"' || src[i] == '\'') {
+					val q = src[i]
+					val e = xIndexByte(src[i + 1:], q)
+					val end = switch { case e < 0: n; default: i + 1 + e }
+					el.attrs[name] = unescapeXML(src[i + 1:end])
+					i = min(n, end + 1)
+				}
+			} else {
+				el.attrs[name] = ""
+			}
+		}
+		stack[len(stack) - 1].children.push(el)
+		if !selfClosing {
+			stack.push(el)
+		}
+	}
+	for c in root.children {
+		return Some(c)
+	}
+	return None
+}
+
+// xIndex, xIndexByte and xLastIndexByte are strings' index functions,
+// -1 for not found.
+fn xIndex(s, sub string) int {
+	return strings.index(s, sub) ?? -1
+}
+
+fn xIndexByte(s string, c u8) int {
+	return strings.indexByte(s, c) ?? -1
+}
+
+fn xLastIndexByte(s string, c u8) int {
+	return strings.lastIndexByte(s, c) ?? -1
+}
+
+fn isXSpace(c u8) bool {
+	return c == ' ' || c == '\n' || c == '\t' || c == '\r'
+}
+
+// localName drops a namespace prefix (xlink:href is href).
+fn localName(s string) string {
+	val i = xLastIndexByte(s, ':')
+	return switch { case i < 0: s; default: s[i + 1:] }
+}
+
+fn unescapeXML(s string) string {
+	if xIndexByte(s, '&') < 0 {
+		return s
+	}
+	var r = strings.replaceAll(s, "&lt;", "<")
+	r = strings.replaceAll(r, "&gt;", ">")
+	r = strings.replaceAll(r, "&quot;", "\"")
+	r = strings.replaceAll(r, "&apos;", "'")
+	return strings.replaceAll(r, "&amp;", "&")
+}
+
+// ---- Numbers and lists ----
+
+// A NumScanner reads SVG numbers from a string: 1, -.5, 1e-3, 1.5.5 (two).
+struct NumScanner {
+	s string
+	i int
+
+	mut fn skip() {
+		for self.i < len(self.s) && (isXSpace(self.s[self.i]) || self.s[self.i] == ',') {
+			self.i++
+		}
+	}
+
+	mut fn done() bool {
+		self.skip()
+		return self.i >= len(self.s)
+	}
+
+	// number reads a number, or reports false.
+	mut fn number() (f64, bool) {
+		self.skip()
+		val s = self.s
+		var i = self.i
+		val start = i
+		var neg = false
+		if i < len(s) && (s[i] == '-' || s[i] == '+') {
+			neg = s[i] == '-'
+			i++
+		}
+		var v = 0.0
+		var digits = false
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			v = v * 10 + f64(s[i] - '0')
+			i++
+			digits = true
+		}
+		if i < len(s) && s[i] == '.' {
+			i++
+			var f = 0.1
+			for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+				v += f * f64(s[i] - '0')
+				f *= 0.1
+				i++
+				digits = true
+			}
+		}
+		if !digits {
+			self.i = start
+			return 0, false
+		}
+		if i < len(s) && (s[i] == 'e' || s[i] == 'E') && i + 1 < len(s) && (s[i + 1] == '-' || s[i + 1] == '+' || (s[i + 1] >= '0' && s[i + 1] <= '9')) {
+			i++
+			var eneg = false
+			if s[i] == '-' || s[i] == '+' {
+				eneg = s[i] == '-'
+				i++
+			}
+			var e = 0.0
+			for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+				e = e * 10 + f64(s[i] - '0')
+				i++
+			}
+			v *= math.pow(10, switch { case eneg: -e; default: e })
+		}
+		self.i = i
+		return switch { case neg: -v; default: v }, true
+	}
+
+	// flag reads an arc's flag: 0 or 1, which need no separator.
+	mut fn flag() (bool, bool) {
+		self.skip()
+		if self.i < len(self.s) && (self.s[self.i] == '0' || self.s[self.i] == '1') {
+			val f = self.s[self.i] == '1'
+			self.i++
+			return f, true
+		}
+		return false, false
+	}
+}
+
+fn numbers(s string) List<f64> {
+	var sc = NumScanner(s: s, i: 0)
+	var out List<f64>
+	for {
+		val v, ok = sc.number()
+		if !ok {
+			break
+		}
+		out.push(v)
+	}
+	return out
+}
+
+// length reads a length (px, or no unit; a percentage of ref).
+fn lengthOf(s string, ref f64, def f64) f64 {
+	val t = strings.trimSpace(s)
+	if t == "" {
+		return def
+	}
+	var sc = NumScanner(s: t, i: 0)
+	val v, ok = sc.number()
+	if !ok {
+		return def
+	}
+	if strings.hasSuffix(t, "%") {
+		return v / 100 * ref
+	}
+	return v
+}
+
+// ---- Transforms ----
+
+fn identity6() [6]f64 {
+	return [1, 0, 0, 1, 0, 0]
+}
+
+// mul6 returns a then b: b's coordinates mapped by a (a × b).
+fn mul6(a, b [6]f64) [6]f64 {
+	return [
+		a[0] * b[0] + a[2] * b[1],
+		a[1] * b[0] + a[3] * b[1],
+		a[0] * b[2] + a[2] * b[3],
+		a[1] * b[2] + a[3] * b[3],
+		a[0] * b[4] + a[2] * b[5] + a[4],
+		a[1] * b[4] + a[3] * b[5] + a[5],
+	]
+}
+
+fn apply6(m [6]f64, p [2]f64) [2]f64 {
+	return [m[0] * p[0] + m[2] * p[1] + m[4], m[1] * p[0] + m[3] * p[1] + m[5]]
+}
+
+fn invert6(m [6]f64) [6]f64 {
+	val det = m[0] * m[3] - m[1] * m[2]
+	if math.abs(det) < 1e-12 {
+		return identity6()
+	}
+	val a = m[3] / det
+	val b = -m[1] / det
+	val c = -m[2] / det
+	val d = m[0] / det
+	return [a, b, c, d, -(a * m[4] + c * m[5]), -(b * m[4] + d * m[5])]
+}
+
+// parseTransform reads a transform list: matrix, translate, scale,
+// rotate (about a point), skewX, skewY.
+fn parseTransform(s string) [6]f64 {
+	var m = identity6()
+	var rest = s
+	for {
+		val open = xIndexByte(rest, '(')
+		if open < 0 {
+			break
+		}
+		val close = xIndexByte(rest, ')')
+		if close < open {
+			break
+		}
+		val name = strings.trimSpace(strings.trim(rest[:open], " ,\t\n"))
+		val a = numbers(rest[open + 1:close])
+		rest = rest[close + 1:]
+		val at = (i int, def f64) => switch { case i < len(a): a[i]; default: def }
+		var t = identity6()
+		if name == "matrix" && len(a) >= 6 {
+			t = [a[0], a[1], a[2], a[3], a[4], a[5]]
+		} else if name == "translate" {
+			t = [1, 0, 0, 1, at(0, 0), at(1, 0)]
+		} else if name == "scale" {
+			val sx = at(0, 1)
+			t = [sx, 0, 0, at(1, sx), 0, 0]
+		} else if name == "rotate" {
+			val r = at(0, 0) * math.pi / 180
+			val c = math.cos(r)
+			val sn = math.sin(r)
+			val cx = at(1, 0)
+			val cy = at(2, 0)
+			t = mul6(mul6([1, 0, 0, 1, cx, cy], [c, sn, -sn, c, 0, 0]), [1, 0, 0, 1, -cx, -cy])
+		} else if name == "skewX" {
+			t = [1, 0, math.tan(at(0, 0) * math.pi / 180), 1, 0, 0]
+		} else if name == "skewY" {
+			t = [1, math.tan(at(0, 0) * math.pi / 180), 0, 1, 0, 0]
+		}
+		m = mul6(m, t)
+	}
+	return m
+}
+
+// ---- Paths ----
+
+// parsePath reads path data: M L H V C S Q T A Z, absolute and relative.
+fn parsePath(d string) List<SubPath> {
+	var out List<SubPath>
+	var sc = NumScanner(s: d, i: 0)
+	var cur = SubPath(start: [0, 0], segs: [], closed: false)
+	var has = false
+	var p [2]f64 = [0, 0]
+	var lastC [2]f64 = [0, 0] // the last cubic's second control point (S)
+	var lastQ [2]f64 = [0, 0] // the last quadratic's control point (T)
+	var prev = ' '
+	var cmd = ' '
+	val flush = () => {
+		if has {
+			out.push(cur)
+		}
+		has = false
+	}
+	val num = () => {
+		val v, _ = sc.number()
+		return v
+	}
+	val quad = (q, to [2]f64) => {
+		cur.segs.push(Seg(cubic: true, c1: [p[0] + 2.0 / 3 * (q[0] - p[0]), p[1] + 2.0 / 3 * (q[1] - p[1])], c2: [to[0] + 2.0 / 3 * (q[0] - to[0]), to[1] + 2.0 / 3 * (q[1] - to[1])], p: to))
+	}
+	for !sc.done() {
+		val c = sc.s[sc.i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+			cmd = rune(c)
+			sc.i++
+		} else if cmd == ' ' {
+			break
+		}
+		val rel = cmd >= 'a'
+		val up = switch { case rel: cmd - 32; default: cmd }
+		val origin [2]f64 = [0, 0]
+		val base = switch { case rel: p; default: origin }
+		if up == 'Z' {
+			if has {
+				cur.closed = true
+				p = cur.start
+				flush()
+			}
+			prev = up
+			cmd = ' '
+			continue
+		}
+		val start = sc.i
+		match up {
+			'M' => {
+				flush()
+				val x = num()
+				val y = num()
+				p = [base[0] + x, base[1] + y]
+				cur = SubPath(start: p, segs: [], closed: false)
+				has = true
+				// Pairs after the first are lines.
+				cmd = switch { case rel: 'l'; default: 'L' }
+			},
+			'L' => {
+				val x = num()
+				val y = num()
+				p = [base[0] + x, base[1] + y]
+				cur.segs.push(Seg(cubic: false, p: p))
+			},
+			'H' => {
+				val x = num()
+				p = [switch { case rel: p[0] + x; default: x }, p[1]]
+				cur.segs.push(Seg(cubic: false, p: p))
+			},
+			'V' => {
+				val y = num()
+				p = [p[0], switch { case rel: p[1] + y; default: y }]
+				cur.segs.push(Seg(cubic: false, p: p))
+			},
+			'C' => {
+				val c1 [2]f64 = [base[0] + num(), base[1] + num()]
+				val c2 [2]f64 = [base[0] + num(), base[1] + num()]
+				val to [2]f64 = [base[0] + num(), base[1] + num()]
+				cur.segs.push(Seg(cubic: true, c1: c1, c2: c2, p: to))
+				lastC = c2
+				p = to
+			},
+			'S' => {
+				val c1 [2]f64 = switch { case prev == 'C' || prev == 'S': [2 * p[0] - lastC[0], 2 * p[1] - lastC[1]]; default: p }
+				val c2 [2]f64 = [base[0] + num(), base[1] + num()]
+				val to [2]f64 = [base[0] + num(), base[1] + num()]
+				cur.segs.push(Seg(cubic: true, c1: c1, c2: c2, p: to))
+				lastC = c2
+				p = to
+			},
+			'Q' => {
+				val q [2]f64 = [base[0] + num(), base[1] + num()]
+				val to [2]f64 = [base[0] + num(), base[1] + num()]
+				quad(q, to)
+				lastQ = q
+				p = to
+			},
+			'T' => {
+				val q [2]f64 = switch { case prev == 'Q' || prev == 'T': [2 * p[0] - lastQ[0], 2 * p[1] - lastQ[1]]; default: p }
+				val to [2]f64 = [base[0] + num(), base[1] + num()]
+				quad(q, to)
+				lastQ = q
+				p = to
+			},
+			'A' => {
+				val rx = num()
+				val ry = num()
+				val rot = num()
+				val large, _ = sc.flag()
+				val sweep, _ = sc.flag()
+				val to [2]f64 = [base[0] + num(), base[1] + num()]
+				for s in arcToCubics(p, to, rx, ry, rot, large, sweep) {
+					cur.segs.push(s)
+				}
+				p = to
+			},
+			_ => {
+				// Unknown: stop.
+				cmd = ' '
+				sc.i = len(sc.s)
+			},
+		}
+		if !has && up != 'M' {
+			// Drawing without a move: from the current point.
+			cur = SubPath(start: p, segs: cur.segs, closed: false)
+			has = true
+		}
+		prev = up
+		if sc.i == start {
+			// No progress: malformed.
+			break
+		}
+	}
+	flush()
+	return out
+}
+
+// arcToCubics returns an elliptical arc as cubic Béziers (SVG's endpoint
+// form, converted to its center form; at most 90 degrees each).
+fn arcToCubics(p0, p1 [2]f64, rxIn, ryIn, rotDeg f64, large, sweep bool) List<Seg> {
+	var out List<Seg>
+	var rx = math.abs(rxIn)
+	var ry = math.abs(ryIn)
+	if rx == 0 || ry == 0 || (p0[0] == p1[0] && p0[1] == p1[1]) {
+		if p0[0] != p1[0] || p0[1] != p1[1] {
+			out.push(Seg(cubic: false, p: p1))
+		}
+		return out
+	}
+	val phi = rotDeg * math.pi / 180
+	val cp = math.cos(phi)
+	val sp = math.sin(phi)
+	val dx = (p0[0] - p1[0]) / 2
+	val dy = (p0[1] - p1[1]) / 2
+	val x1 = cp * dx + sp * dy
+	val y1 = -sp * dx + cp * dy
+	val lam = x1 * x1 / (rx * rx) + y1 * y1 / (ry * ry)
+	if lam > 1 {
+		val s = math.sqrt(lam)
+		rx *= s
+		ry *= s
+	}
+	val num = rx * rx * ry * ry - rx * rx * y1 * y1 - ry * ry * x1 * x1
+	val den = rx * rx * y1 * y1 + ry * ry * x1 * x1
+	var k = math.sqrt(math.max(0, num / den))
+	if large == sweep {
+		k = -k
+	}
+	val cxp = k * rx * y1 / ry
+	val cyp = -k * ry * x1 / rx
+	val cx = cp * cxp - sp * cyp + (p0[0] + p1[0]) / 2
+	val cy = sp * cxp + cp * cyp + (p0[1] + p1[1]) / 2
+	val ang = (ux, uy, vx, vy f64) => {
+		val a = math.atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+		return a
+	}
+	val t1 = ang(1, 0, (x1 - cxp) / rx, (y1 - cyp) / ry)
+	var dt = ang((x1 - cxp) / rx, (y1 - cyp) / ry, (-x1 - cxp) / rx, (-y1 - cyp) / ry)
+	if !sweep && dt > 0 {
+		dt -= 2 * math.pi
+	} else if sweep && dt < 0 {
+		dt += 2 * math.pi
+	}
+	val segs = int(math.ceil(math.abs(dt) / (math.pi / 2) - 1e-9))
+	val step = dt / f64(max(1, segs))
+	val alpha = 4.0 / 3 * math.tan(step / 4)
+	val pt = (t f64) => {
+		val ex = rx * math.cos(t)
+		val ey = ry * math.sin(t)
+		val r [2]f64 = [cp * ex - sp * ey + cx, sp * ex + cp * ey + cy]
+		return r
+	}
+	val dpt = (t f64) => {
+		val ex = -rx * math.sin(t)
+		val ey = ry * math.cos(t)
+		val r [2]f64 = [cp * ex - sp * ey, sp * ex + cp * ey]
+		return r
+	}
+	var t = t1
+	for i in max(1, segs) {
+		val a = pt(t)
+		val b = pt(t + step)
+		val da = dpt(t)
+		val db = dpt(t + step)
+		val end = switch { case i == max(1, segs) - 1: p1; default: b }
+		out.push(Seg(cubic: true, c1: [a[0] + alpha * da[0], a[1] + alpha * da[1]], c2: [b[0] - alpha * db[0], b[1] - alpha * db[1]], p: end))
+		t += step
+	}
+	return out
+}
+
+// ---- Styles ----
+
+// An SVGStyle is what an element inherits from its ancestors.
+struct SVGStyle {
+	fill       SVGPaint
+	fillOp     f64
+	evenOdd    bool
+	stroke     SVGPaint
+	strokeOp   f64
+	strokeW    f64
+	join       int
+	cap        int
+	miterLimit f64
+	color      ?Color
+}
+
+fn defaultSVGStyle() SVGStyle {
+	return SVGStyle(fill: SVGPaint.Solid(black), fillOp: 1, evenOdd: false, stroke: SVGPaint.NoPaint, strokeOp: 1, strokeW: 1, join: 0, cap: 0, miterLimit: 4, color: None)
+}
+
+// propsOf returns an element's presentation attributes, with its style
+// attribute's over them.
+fn propsOf(n *XNode) Map<string, string> {
+	var m Map<string, string> = {}
+	for k, v in n.attrs {
+		m[k] = v
+	}
+	if val Some(st) = n.attrs.get("style") {
+		for decl in strings.split(st, ";") {
+			val i = xIndexByte(decl, ':')
+			if i > 0 {
+				m[strings.trimSpace(decl[:i])] = strings.trimSpace(decl[i + 1:])
+			}
+		}
+	}
+	return m
+}
+
+var svgNames Map<string, Color> = {
+	"black": rgb(0, 0, 0), "white": rgb(255, 255, 255), "red": rgb(255, 0, 0), "green": rgb(0, 128, 0),
+	"blue": rgb(0, 0, 255), "yellow": rgb(255, 255, 0), "orange": rgb(255, 165, 0), "purple": rgb(128, 0, 128),
+	"gray": rgb(128, 128, 128), "grey": rgb(128, 128, 128), "silver": rgb(192, 192, 192), "maroon": rgb(128, 0, 0),
+	"navy": rgb(0, 0, 128), "teal": rgb(0, 128, 128), "lime": rgb(0, 255, 0), "aqua": rgb(0, 255, 255),
+	"cyan": rgb(0, 255, 255), "fuchsia": rgb(255, 0, 255), "magenta": rgb(255, 0, 255), "olive": rgb(128, 128, 0),
+	"pink": rgb(255, 192, 203), "brown": rgb(165, 42, 42), "gold": rgb(255, 215, 0), "indigo": rgb(75, 0, 130),
+	"violet": rgb(238, 130, 238), "crimson": rgb(220, 20, 60), "coral": rgb(255, 127, 80), "salmon": rgb(250, 128, 114),
+	"tomato": rgb(255, 99, 71), "skyblue": rgb(135, 206, 235), "steelblue": rgb(70, 130, 180), "darkgray": rgb(169, 169, 169),
+	"lightgray": rgb(211, 211, 211), "darkgreen": rgb(0, 100, 0), "darkblue": rgb(0, 0, 139), "darkred": rgb(139, 0, 0),
+	"transparent": Color(),
+}
+
+// parseColor reads a color: #rgb, #rgba, #rrggbb, #rrggbbaa, rgb(),
+// rgba(), or a name.
+fn parseColor(s string) ?Color {
+	val t = strings.toLower(strings.trimSpace(s))
+	if strings.hasPrefix(t, "#") {
+		val h = t[1:]
+		val hex = (c u8) => switch {
+		case c >= '0' && c <= '9': int(c - '0')
+		case c >= 'a' && c <= 'f': int(c - 'a') + 10
+		default: 0
+		}
+		if len(h) == 3 || len(h) == 4 {
+			val a = switch { case len(h) == 4: hex(h[3]) * 17; default: 255 }
+			return Some(rgba(hex(h[0]) * 17, hex(h[1]) * 17, hex(h[2]) * 17, f64(a) / 255))
+		}
+		if len(h) == 6 || len(h) == 8 {
+			val byte_ = (i int) => hex(h[i]) * 16 + hex(h[i + 1])
+			val a = switch { case len(h) == 8: byte_(6); default: 255 }
+			return Some(rgba(byte_(0), byte_(2), byte_(4), f64(a) / 255))
+		}
+		return None
+	}
+	if strings.hasPrefix(t, "rgb") {
+		val open = xIndexByte(t, '(')
+		val close = xIndexByte(t, ')')
+		if open < 0 || close < open {
+			return None
+		}
+		val parts = strings.split(t[open + 1:close], ",")
+		var v List<f64>
+		for i, p in parts {
+			val q = strings.trimSpace(p)
+			var sc = NumScanner(s: q, i: 0)
+			val x, _ = sc.number()
+			if strings.hasSuffix(q, "%") {
+				v.push(switch { case i == 3: x / 100; default: x * 2.55 })
+			} else {
+				v.push(x)
+			}
+		}
+		if len(v) < 3 {
+			return None
+		}
+		val a = switch { case len(v) > 3: v[3]; default: 1.0 }
+		return Some(rgba(int(math.round(v[0])), int(math.round(v[1])), int(math.round(v[2])), a))
+	}
+	return svgNames.get(t)
+}
+
+// ---- Loading ----
+
+// A SVGBuilder walks a document, gathering shapes.
+struct SVGBuilder {
+	ids    Map<string, *XNode>
+	shapes List<SVGShape>
+	depth  int
+
+	mut fn collectIds(n *XNode) {
+		if val Some(id) = n.attrs.get("id") {
+			self.ids[id] = n
+		}
+		for c in n.children {
+			self.collectIds(c)
+		}
+	}
+
+	// paintOf reads a fill or stroke: none, a color, currentColor, or a
+	// gradient (url(#id)).
+	mut fn paintOf(v string, inherited SVGPaint) SVGPaint {
+		val t = strings.trimSpace(v)
+		if t == "" || t == "inherit" {
+			return inherited
+		}
+		if t == "none" {
+			return SVGPaint.NoPaint
+		}
+		if t == "currentColor" || t == "currentcolor" {
+			return SVGPaint.Current
+		}
+		if strings.hasPrefix(t, "url(") {
+			val e = xIndexByte(t, ')')
+			var id = strings.trimSpace(t[4:switch { case e < 0: len(t); default: e }])
+			id = strings.trim(id, "'\"#")
+			if val Some(g) = self.gradient(id, 0) {
+				return SVGPaint.Gradient(g)
+			}
+			// A fallback after the url, if any.
+			if e >= 0 && e + 1 < len(t) {
+				return self.paintOf(t[e + 1:], inherited)
+			}
+			return SVGPaint.NoPaint
+		}
+		if val Some(c) = parseColor(t) {
+			return SVGPaint.Solid(c)
+		}
+		return inherited
+	}
+
+	// gradient returns the gradient of an id: its own attributes, and
+	// stops (or those of the one it refers to).
+	mut fn gradient(id string, depth int) ?SVGGradient {
+		val n = self.ids.get(id)
+		if val None = n {
+			return None
+		}
+		val g = n.unwrap(&XNode(name: "", attrs: {}, children: []))
+		if g.name != "linearGradient" && g.name != "radialGradient" {
+			return None
+		}
+		var base = Option<SVGGradient>.None
+		if val Some(h) = g.attrs.get("href") {
+			if depth < 8 {
+				base = self.gradient(strings.trimPrefix(h, "#"), depth + 1)
+			}
+		}
+		val radial = g.name == "radialGradient"
+		val units = g.attrs.get("gradientUnits") ?? ""
+		val bbox = switch { case units == "": base.map(b => b.bbox) ?? true; default: units != "userSpaceOnUse" }
+		val num = (k string, def f64) => {
+			if val Some(v) = g.attrs.get(k) {
+				return lengthOf(v, 1, def)
+			}
+			return def
+		}
+		var coords [5]f64 = [0, 0, 1, 0, 0]
+		if radial {
+			coords = [num("cx", 0.5), num("cy", 0.5), num("r", 0.5), 0, 0]
+		} else {
+			coords = [num("x1", 0), num("y1", 0), num("x2", 1), num("y2", 0), 0]
+		}
+		var stops List<Stop>
+		for s in g.children {
+			if s.name != "stop" {
+				continue
+			}
+			val p = propsOf(s)
+			val off = clamp01(lengthOf(p.get("offset") ?? "0", 1, 0))
+			var c = parseColor(p.get("stop-color") ?? "black") ?? black
+			if val Some(op) = p.get("stop-opacity") {
+				c = c.alpha(f64(c.a) / 255 * lengthOf(op, 1, 1))
+			}
+			stops.push(Stop(at: off, color: c))
+		}
+		if len(stops) == 0 {
+			if val Some(b) = base {
+				stops = b.stops
+			}
+		}
+		var m = identity6()
+		if val Some(t) = g.attrs.get("gradientTransform") {
+			m = parseTransform(t)
+		}
+		return Some(SVGGradient(radial: radial, bbox: bbox, coords: coords, stops: stops, m: m))
+	}
+
+	// walk gathers the shapes of n and its children, under the transform
+	// m and the style inherited, at the opacity.
+	mut fn walk(n *XNode, m [6]f64, parent SVGStyle, opacity f64) {
+		if self.depth > 64 {
+			return
+		}
+		val p = propsOf(n)
+		if (p.get("display") ?? "") == "none" {
+			return
+		}
+		if n.name == "defs" || n.name == "linearGradient" || n.name == "radialGradient" || n.name == "clipPath" || n.name == "mask" || n.name == "symbol" || n.name == "title" || n.name == "desc" || n.name == "style" || n.name == "metadata" {
+			return
+		}
+		var st = parent
+		if val Some(c) = p.get("color") {
+			st.color = parseColor(c) ?? st.color
+		}
+		if val Some(v) = p.get("fill") {
+			st.fill = self.paintOf(v, parent.fill)
+		}
+		if val Some(v) = p.get("stroke") {
+			st.stroke = self.paintOf(v, parent.stroke)
+		}
+		if val Some(v) = p.get("fill-opacity") {
+			st.fillOp = clamp01(lengthOf(v, 1, 1))
+		}
+		if val Some(v) = p.get("stroke-opacity") {
+			st.strokeOp = clamp01(lengthOf(v, 1, 1))
+		}
+		if val Some(v) = p.get("stroke-width") {
+			st.strokeW = math.max(0, lengthOf(v, 1, 1))
+		}
+		if val Some(v) = p.get("fill-rule") {
+			st.evenOdd = strings.trimSpace(v) == "evenodd"
+		}
+		if val Some(v) = p.get("stroke-linejoin") {
+			st.join = switch strings.trimSpace(v) { case "round": 1; case "bevel": 2; default: 0 }
+		}
+		if val Some(v) = p.get("stroke-linecap") {
+			st.cap = switch strings.trimSpace(v) { case "round": 1; case "square": 2; default: 0 }
+		}
+		if val Some(v) = p.get("stroke-miterlimit") {
+			st.miterLimit = math.max(1, lengthOf(v, 1, 4))
+		}
+		var op = opacity
+		if val Some(v) = p.get("opacity") {
+			op *= clamp01(lengthOf(v, 1, 1))
+		}
+		var mm = m
+		if val Some(t) = n.attrs.get("transform") {
+			mm = mul6(m, parseTransform(t))
+		}
+		val num = (k string) => lengthOf(p.get(k) ?? "", 1, 0)
+		var path List<SubPath>
+		match n.name {
+			"g" | "svg" | "a" | "switch" => {
+				for c in n.children {
+					self.depth++
+					self.walk(c, mm, st, op)
+					self.depth--
+				}
+				return
+			},
+			"use" => {
+				val href = strings.trimPrefix(n.attrs.get("href") ?? "", "#")
+				if val Some(target) = self.ids.get(href) {
+					self.depth++
+					val moved = mul6(mm, [1, 0, 0, 1, num("x"), num("y")])
+					if target.name == "symbol" {
+						for c in target.children {
+							self.walk(c, moved, st, op)
+						}
+					} else {
+						self.walk(target, moved, st, op)
+					}
+					self.depth--
+				}
+				return
+			},
+			"path" => { path = parsePath(p.get("d") ?? "") },
+			"rect" => { path = rectPath(num("x"), num("y"), num("width"), num("height"), lengthOf(p.get("rx") ?? "", 1, -1), lengthOf(p.get("ry") ?? "", 1, -1)) },
+			"circle" => { path = ellipsePath(num("cx"), num("cy"), num("r"), num("r")) },
+			"ellipse" => { path = ellipsePath(num("cx"), num("cy"), num("rx"), num("ry")) },
+			"line" => { path = [SubPath(start: [num("x1"), num("y1")], segs: [Seg(cubic: false, p: [num("x2"), num("y2")])], closed: false)] },
+			"polyline" | "polygon" => {
+				val v = numbers(p.get("points") ?? "")
+				if len(v) >= 4 {
+					var sp = SubPath(start: [v[0], v[1]], segs: [], closed: n.name == "polygon")
+					for var i = 2; i + 1 < len(v); i += 2 {
+						sp.segs.push(Seg(cubic: false, p: [v[i], v[i + 1]]))
+					}
+					path = [sp]
+				}
+			},
+			_ => { return },
+		}
+		if len(path) == 0 {
+			return
+		}
+		// A line has no inside: no fill.
+		val fill = switch { case n.name == "line": SVGPaint.NoPaint; default: st.fill }
+		self.shapes.push(SVGShape(path: path, m: mm, fill: fill, fillOp: st.fillOp, evenOdd: st.evenOdd, stroke: st.stroke, strokeOp: st.strokeOp,
+			strokeW: st.strokeW, join: st.join, cap: st.cap, miterLimit: st.miterLimit, opacity: op))
+	}
+}
+
+fn rectPath(x, y, w, h, rxIn, ryIn f64) List<SubPath> {
+	if w <= 0 || h <= 0 {
+		return []
+	}
+	var rx = rxIn
+	var ry = ryIn
+	if rx < 0 && ry < 0 {
+		rx = 0
+		ry = 0
+	} else if rx < 0 {
+		rx = ry
+	} else if ry < 0 {
+		ry = rx
+	}
+	rx = math.min(rx, w / 2)
+	ry = math.min(ry, h / 2)
+	if rx <= 0 || ry <= 0 {
+		return [SubPath(start: [x, y], segs: [Seg(cubic: false, p: [x + w, y]), Seg(cubic: false, p: [x + w, y + h]), Seg(cubic: false, p: [x, y + h])], closed: true)]
+	}
+	val k = 0.5522847498
+	return [SubPath(start: [x + rx, y], segs: [
+		Seg(cubic: false, p: [x + w - rx, y]),
+		Seg(cubic: true, c1: [x + w - rx + k * rx, y], c2: [x + w, y + ry - k * ry], p: [x + w, y + ry]),
+		Seg(cubic: false, p: [x + w, y + h - ry]),
+		Seg(cubic: true, c1: [x + w, y + h - ry + k * ry], c2: [x + w - rx + k * rx, y + h], p: [x + w - rx, y + h]),
+		Seg(cubic: false, p: [x + rx, y + h]),
+		Seg(cubic: true, c1: [x + rx - k * rx, y + h], c2: [x, y + h - ry + k * ry], p: [x, y + h - ry]),
+		Seg(cubic: false, p: [x, y + ry]),
+		Seg(cubic: true, c1: [x, y + ry - k * ry], c2: [x + rx - k * rx, y], p: [x + rx, y]),
+		], closed: true)]
+}
+
+fn ellipsePath(cx, cy, rx, ry f64) List<SubPath> {
+	if rx <= 0 || ry <= 0 {
+		return []
+	}
+	val k = 0.5522847498
+	return [SubPath(start: [cx + rx, cy], segs: [
+		Seg(cubic: true, c1: [cx + rx, cy + k * ry], c2: [cx + k * rx, cy + ry], p: [cx, cy + ry]),
+		Seg(cubic: true, c1: [cx - k * rx, cy + ry], c2: [cx - rx, cy + k * ry], p: [cx - rx, cy]),
+		Seg(cubic: true, c1: [cx - rx, cy - k * ry], c2: [cx - k * rx, cy - ry], p: [cx, cy - ry]),
+		Seg(cubic: true, c1: [cx + k * rx, cy - ry], c2: [cx + rx, cy - k * ry], p: [cx + rx, cy]),
+		], closed: true)]
+}
+
+// parseSVG parses an SVG document.
+fn parseSVG(src string) ?SVGDoc {
+	val root = parseXML(src)
+	if val None = root {
+		return None
+	}
+	val r = root.unwrap(&XNode(name: "", attrs: {}, children: []))
+	if r.name != "svg" {
+		return None
+	}
+	var vb [4]f64 = [0, 0, 0, 0]
+	if val Some(v) = r.attrs.get("viewBox") {
+		val a = numbers(v)
+		if len(a) == 4 && a[2] > 0 && a[3] > 0 {
+			vb = [a[0], a[1], a[2], a[3]]
+		}
+	}
+	var w = lengthOf(r.attrs.get("width") ?? "", vb[2], 0)
+	var h = lengthOf(r.attrs.get("height") ?? "", vb[3], 0)
+	if w <= 0 {
+		w = switch { case vb[2] > 0: vb[2]; default: 300 }
+	}
+	if h <= 0 {
+		h = switch { case vb[3] > 0: vb[3]; default: 150 }
+	}
+	if vb[2] <= 0 {
+		vb = [0, 0, w, h]
+	}
+	var b = SVGBuilder(ids: {}, shapes: [], depth: 0)
+	b.collectIds(r)
+	b.walk(r, identity6(), defaultSVGStyle(), 1)
+	return Some(SVGDoc(w: w, h: h, vb: vb, shapes: b.shapes))
+}
+
+// ---- Rasterizing ----
+
+// rasterSVG draws the document into a w×h-pixel premultiplied RGBA
+// image, its view box stretched to it, currentColor being color.
+fn rasterSVG(doc SVGDoc, w, h int, color Color) []byte {
+	var acc = make([]V4, w * h)
+	val view [6]f64 = [f64(w) / doc.vb[2], 0, 0, f64(h) / doc.vb[3], -doc.vb[0] * f64(w) / doc.vb[2], -doc.vb[1] * f64(h) / doc.vb[3]]
+	for s in doc.shapes {
+		val m = mul6(view, s.m)
+		val scale = math.sqrt(math.abs(m[0] * m[3] - m[1] * m[2]))
+		val polys = flattenPath(s.path, m)
+		val bb = pathBBox(s.path)
+		if painted(s.fill) {
+			fillPolys(&acc, w, h, polys, s.evenOdd, s.fill, s.fillOp * s.opacity, m, bb, color)
+		}
+		if painted(s.stroke) && s.strokeW > 0 {
+			val outline = strokeOutline(polys, closedFlags(s.path), s.strokeW * scale / 2, s.join, s.cap, s.miterLimit)
+			fillPolys(&acc, w, h, outline, false, s.stroke, s.strokeOp * s.opacity, m, bb, color)
+		}
+	}
+	var out = make([]byte, 4 * w * h)
+	for i in w * h {
+		val c = acc[i]
+		out[4 * i] = byte(math.round(clamp01(c.r) * 255))
+		out[4 * i + 1] = byte(math.round(clamp01(c.g) * 255))
+		out[4 * i + 2] = byte(math.round(clamp01(c.b) * 255))
+		out[4 * i + 3] = byte(math.round(clamp01(c.a) * 255))
+	}
+	return out
+}
+
+fn painted(p SVGPaint) bool {
+	if val NoPaint = p {
+		return false
+	}
+	return true
+}
+
+fn closedFlags(path List<SubPath>) List<bool> {
+	return path.map(sp => sp.closed).collect()
+}
+
+// pathBBox returns a path's bounding box in its user space (control
+// points included: close enough for gradients' units).
+fn pathBBox(path List<SubPath>) [4]f64 {
+	var x0 = 1e18
+	var y0 = 1e18
+	var x1 = -1e18
+	var y1 = -1e18
+	val add = (p [2]f64) => {
+		x0 = math.min(x0, p[0])
+		y0 = math.min(y0, p[1])
+		x1 = math.max(x1, p[0])
+		y1 = math.max(y1, p[1])
+	}
+	for sp in path {
+		add(sp.start)
+		for s in sp.segs {
+			add(s.p)
+			if s.cubic {
+				add(s.c1)
+				add(s.c2)
+			}
+		}
+	}
+	return [x0, y0, x1, y1]
+}
+
+// flattenPath returns the path's subpaths as polylines in pixels (curves
+// cut finely enough to look smooth).
+fn flattenPath(path List<SubPath>, m [6]f64) List<List<[2]f64>> {
+	var out List<List<[2]f64>>
+	for sp in path {
+		var pts List<[2]f64> = [apply6(m, sp.start)]
+		var p = sp.start
+		for s in sp.segs {
+			if !s.cubic {
+				pts.push(apply6(m, s.p))
+			} else {
+				val a = apply6(m, p)
+				val b = apply6(m, s.c1)
+				val c = apply6(m, s.c2)
+				val d = apply6(m, s.p)
+				val l = math.hypot(b[0] - a[0], b[1] - a[1]) + math.hypot(c[0] - b[0], c[1] - b[1]) + math.hypot(d[0] - c[0], d[1] - c[1])
+				val n = clampInt(int(math.ceil(math.sqrt(l) * 1.5)), 2, 128)
+				for var k = 1; k < n + 1; k++ {
+					val t = f64(k) / f64(n)
+					val u = 1 - t
+					pts.push([
+						u * u * u * a[0] + 3 * u * u * t * b[0] + 3 * u * t * t * c[0] + t * t * t * d[0],
+						u * u * u * a[1] + 3 * u * u * t * b[1] + 3 * u * t * t * c[1] + t * t * t * d[1],
+					])
+				}
+			}
+			p = s.p
+		}
+		out.push(pts)
+	}
+	return out
+}
+
+// strokeOutline returns polygons whose union (nonzero) is the stroke of
+// the polylines, hw pixels to each side, with joins and caps.
+fn strokeOutline(polys List<List<[2]f64>>, closed List<bool>, hw f64, join, cap int, miterLimit f64) List<List<[2]f64>> {
+	var out List<List<[2]f64>>
+	val circle = (c [2]f64) => {
+		val n = clampInt(int(math.ceil(hw * 2)), 8, 64)
+		var pts List<[2]f64>
+		for k in n {
+			val a = 2 * math.pi * f64(k) / f64(n)
+			pts.push([c[0] + hw * math.cos(a), c[1] + hw * math.sin(a)])
+		}
+		out.push(pts)
+	}
+	for pi, raw in polys {
+		// Without repeated points.
+		var pts List<[2]f64>
+		for p in raw {
+			if len(pts) == 0 || math.hypot(p[0] - pts[len(pts) - 1][0], p[1] - pts[len(pts) - 1][1]) > 1e-6 {
+				pts.push(p)
+			}
+		}
+		val isClosed = pi < len(closed) && closed[pi]
+		if isClosed && len(pts) > 1 && math.hypot(pts[0][0] - pts[len(pts) - 1][0], pts[0][1] - pts[len(pts) - 1][1]) < 1e-6 {
+			pts.pop()
+		}
+		if len(pts) == 1 {
+			// A dot: only round and square caps show.
+			if cap == 1 {
+				circle(pts[0])
+			} else if cap == 2 {
+				val p = pts[0]
+				out.push([[p[0] - hw, p[1] - hw], [p[0] + hw, p[1] - hw], [p[0] + hw, p[1] + hw], [p[0] - hw, p[1] + hw]])
+			}
+			continue
+		}
+		val n = len(pts)
+		val segCount = switch { case isClosed: n; default: n - 1 }
+		for i in segCount {
+			var a = pts[i]
+			var b = pts[(i + 1) % n]
+			val dx = b[0] - a[0]
+			val dy = b[1] - a[1]
+			val l = math.hypot(dx, dy)
+			val ux = dx / l
+			val uy = dy / l
+			if !isClosed && cap == 2 {
+				// Square caps lengthen the ends.
+				if i == 0 {
+					a = [a[0] - ux * hw, a[1] - uy * hw]
+				}
+				if i == segCount - 1 {
+					b = [b[0] + ux * hw, b[1] + uy * hw]
+				}
+			}
+			val nx = -uy * hw
+			val ny = ux * hw
+			out.push([[a[0] + nx, a[1] + ny], [b[0] + nx, b[1] + ny], [b[0] - nx, b[1] - ny], [a[0] - nx, a[1] - ny]])
+		}
+		// Joins, at the points between segments.
+		val first = switch { case isClosed: 0; default: 1 }
+		val last = switch { case isClosed: n; default: n - 1 }
+		for var i = first; i < last; i++ {
+			val v = pts[i]
+			val p0 = pts[(i - 1 + n) % n]
+			val p1 = pts[(i + 1) % n]
+			val d0x = v[0] - p0[0]
+			val d0y = v[1] - p0[1]
+			val d1x = p1[0] - v[0]
+			val d1y = p1[1] - v[1]
+			val l0 = math.hypot(d0x, d0y)
+			val l1 = math.hypot(d1x, d1y)
+			if l0 < 1e-9 || l1 < 1e-9 {
+				continue
+			}
+			val cross = d0x * d1y - d0y * d1x
+			if math.abs(cross) < 1e-9 * l0 * l1 && d0x * d1x + d0y * d1y > 0 {
+				continue // straight on
+			}
+			if join == 1 {
+				circle(v)
+				continue
+			}
+			// The outer side: the normals there.
+			val side = switch { case cross > 0: -1.0; default: 1.0 }
+			val n0 [2]f64 = [-d0y / l0 * hw * side, d0x / l0 * hw * side]
+			val n1 [2]f64 = [-d1y / l1 * hw * side, d1x / l1 * hw * side]
+			val a [2]f64 = [v[0] + n0[0], v[1] + n0[1]]
+			val b [2]f64 = [v[0] + n1[0], v[1] + n1[1]]
+			if join == 0 {
+				// Miter: where the outer edges meet, if not too far.
+				val mx = n0[0] + n1[0]
+				val my = n0[1] + n1[1]
+				val ml = math.hypot(mx, my)
+				if ml > 1e-9 {
+					val cosHalf = ml / (2 * hw)
+					val miter = hw / math.max(cosHalf, 1e-9)
+					if miter / hw <= miterLimit {
+						val tip [2]f64 = [v[0] + mx / ml * miter, v[1] + my / ml * miter]
+						out.push([v, a, tip, b])
+						continue
+					}
+				}
+			}
+			out.push([v, a, b])
+		}
+		if !isClosed && cap == 1 {
+			circle(pts[0])
+			circle(pts[n - 1])
+		}
+	}
+	// One orientation, so that nonzero filling makes their union.
+	for i in len(out) {
+		if polyArea(out[i]) < 0 {
+			out[i] = reversed(out[i])
+		}
+	}
+	return out
+}
+
+fn polyArea(p List<[2]f64>) f64 {
+	var a = 0.0
+	for i in len(p) {
+		val q = p[i]
+		val r = p[(i + 1) % len(p)]
+		a += q[0] * r[1] - r[0] * q[1]
+	}
+	return a / 2
+}
+
+fn reversed(p List<[2]f64>) List<[2]f64> {
+	var out List<[2]f64>
+	for var i = len(p) - 1; i >= 0; i-- {
+		out.push(p[i])
+	}
+	return out
+}
+
+// An Edge is a polygon's edge for the scanline filler: from its top to
+// its bottom, and its direction (1 down, -1 up).
+struct Edge {
+	x0  f64
+	y0  f64
+	x1  f64
+	y1  f64
+	dir int
+}
+
+const svgSubsamples = 5
+
+// fillPolys fills the polygons (pixels) into acc, w×h, by the rule, with
+// the paint at the opacity: anti-aliased, with sub-scanlines and exact
+// horizontal coverage.
+fn fillPolys(acc *[]V4, w, h int, polys List<List<[2]f64>>, evenOdd bool, paint SVGPaint, opacity f64, m [6]f64, bbox [4]f64, current Color) {
+	var edges List<Edge>
+	var top = 1e18
+	var bottom = -1e18
+	for p in polys {
+		for i in len(p) {
+			val a = p[i]
+			val b = p[(i + 1) % len(p)]
+			if a[1] == b[1] {
+				continue
+			}
+			if a[1] < b[1] {
+				edges.push(Edge(x0: a[0], y0: a[1], x1: b[0], y1: b[1], dir: 1))
+			} else {
+				edges.push(Edge(x0: b[0], y0: b[1], x1: a[0], y1: a[1], dir: -1))
+			}
+			top = math.min(top, math.min(a[1], b[1]))
+			bottom = math.max(bottom, math.max(a[1], b[1]))
+		}
+	}
+	if len(edges) == 0 {
+		return
+	}
+	edges.sort((a, b) => switch { case a.y0 < b.y0: -1; case a.y0 > b.y0: 1; default: 0 })
+	val ys = clampInt(int(math.floor(top)), 0, h)
+	val ye = clampInt(int(math.ceil(bottom)), 0, h)
+	// The paint, per pixel.
+	val inv = invert6(m)
+	var solid = V4()
+	var grad = Option<SVGGradient>.None
+	match paint {
+		Solid(c) => { solid = premul(c) },
+		Current => { solid = premul(current) },
+		Gradient(g) => { grad = Some(g) },
+		NoPaint => { return },
+	}
+	val gradAt = (g SVGGradient, px, py f64) => {
+		// The pixel, back in the shape's user space; then in the
+		// gradient's (its bounding box, if in those units; and its own
+		// transform).
+		var u = apply6(inv, [px, py])
+		if g.bbox {
+			val bw = math.max(bbox[2] - bbox[0], 1e-9)
+			val bh = math.max(bbox[3] - bbox[1], 1e-9)
+			u = [(u[0] - bbox[0]) / bw, (u[1] - bbox[1]) / bh]
+		}
+		u = apply6(invert6(g.m), u)
+		var t = 0.0
+		if g.radial {
+			t = math.hypot(u[0] - g.coords[0], u[1] - g.coords[1]) / math.max(g.coords[2], 1e-9)
+		} else {
+			val dx = g.coords[2] - g.coords[0]
+			val dy = g.coords[3] - g.coords[1]
+			val l2 = math.max(dx * dx + dy * dy, 1e-12)
+			t = ((u[0] - g.coords[0]) * dx + (u[1] - g.coords[1]) * dy) / l2
+		}
+		return premul(stopsAt(g.stops, clamp01(t)))
+	}
+	var cov = make([]f64, w)
+	var active List<Edge>
+	var next = 0
+	var xs List<(f64, int)>
+	for var y = ys; y < ye; y++ {
+		for x in w {
+			cov[x] = 0
+		}
+		var minX = w
+		var maxX = -1
+		for s in svgSubsamples {
+			val sy = f64(y) + (f64(s) + 0.5) / f64(svgSubsamples)
+			for next < len(edges) && edges[next].y0 <= sy {
+				active.push(edges[next])
+				next++
+			}
+			xs.clear()
+			var keep List<Edge>
+			for e in active {
+				if e.y1 <= sy {
+					continue
+				}
+				keep.push(e)
+				if e.y0 <= sy {
+					xs.push((e.x0 + (sy - e.y0) / (e.y1 - e.y0) * (e.x1 - e.x0), e.dir))
+				}
+			}
+			active = keep
+			xs.sort((a, b) => switch { case a.0 < b.0: -1; case a.0 > b.0: 1; default: 0 })
+			var wind = 0
+			for i in len(xs) {
+				val was = switch { case evenOdd: wind % 2 != 0; default: wind != 0 }
+				wind += xs[i].1
+				val now = switch { case evenOdd: wind % 2 != 0; default: wind != 0 }
+				if !was && now && i + 1 < len(xs) {
+					// A span begins here; it ends where inside stops.
+					var j = i + 1
+					var wj = wind
+					for j < len(xs) {
+						wj += xs[j].1
+						val inside = switch { case evenOdd: wj % 2 != 0; default: wj != 0 }
+						if !inside {
+							break
+						}
+						j++
+					}
+					if j >= len(xs) {
+						j = len(xs) - 1
+					}
+					val xa = math.max(0, xs[i].0)
+					val xb = math.min(f64(w), xs[j].0)
+					if xb > xa {
+						val ia = int(math.floor(xa))
+						val ib = min(w - 1, int(math.floor(xb)))
+						for var ix = ia; ix < ib + 1; ix++ {
+							val o = math.min(xb, f64(ix + 1)) - math.max(xa, f64(ix))
+							if o > 0 {
+								cov[ix] += o / f64(svgSubsamples)
+							}
+						}
+						minX = min(minX, ia)
+						maxX = max(maxX, ib)
+					}
+				}
+			}
+		}
+		for var x = max(0, minX); x < min(w, maxX + 1); x++ {
+			val c = math.min(1, cov[x])
+			if c <= 0 {
+				continue
+			}
+			var src = solid
+			if val Some(g) = grad {
+				src = gradAt(g, f64(x) + 0.5, f64(y) + 0.5)
+			}
+			src = src.scale(c * opacity)
+			val i = y * w + x
+			(*acc)[i] = src.add((*acc)[i].scale(1 - src.a))
+		}
+	}
+}
+
+// stopsAt returns a gradient's color at t, from 0 to 1.
+fn stopsAt(stops List<Stop>, t f64) Color {
+	if len(stops) == 0 {
+		return transparent
+	}
+	if t <= stops[0].at {
+		return stops[0].color
+	}
+	for var i = 1; i < len(stops); i++ {
+		if t <= stops[i].at {
+			val span = stops[i].at - stops[i - 1].at
+			val k = switch { case span <= 0: 1.0; default: (t - stops[i - 1].at) / span }
+			return stops[i - 1].color.mix(stops[i].color, k)
+		}
+	}
+	return stops[len(stops) - 1].color
+}

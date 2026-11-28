@@ -132,6 +132,18 @@ Renderers use keys to offer services, such as `html.location` and
     shimmer. Shadows drop or are inset. `shade.gl` shades a primitive per
     pixel; `metal_darwin.gl`'s MSL is the same functions, drawing
     instanced quads. Layout snaps edges to the screen's pixels.
+  - **Pictures.** `Image` draws SVG and GIF itself, the same on every
+    platform. Other formats (PNG, JPEG, ...) are the platform's.
+    - SVG (`svg.gl`) parses the parts icons and illustrations use:
+      paths with every command (arcs too), shapes, groups and `use`,
+      transforms, fills and strokes (joins, caps, miter limits), even-odd
+      and nonzero rules, opacity, and linear and radial gradients.
+      `currentColor` is the Image's `color`. It is rasterized
+      anti-aliased at the size and scale shown, so it stays sharp.
+    - GIF (`gif.gl`) decodes every frame, with local palettes,
+      interlacing, transparency and disposal. It animates on the main
+      thread, all images in step, waking only for the next frame.
+      With motion reduced it shows its first frame.
   - **Text.** The platform shapes each line (on macOS, CTLine: kerning,
     ligatures, fallback fonts for emoji and other scripts, carets).
     Glyphs are rasterised one at a time and cached, by font, glyph, scale
@@ -347,7 +359,7 @@ reusable set of them.
 | `text-transform` | `textTransform` (upper, lower, capitalize) |
 | `cursor`, `pointer-events` | `cursor`, `pointerEvents` |
 | `prefers-color-scheme` | windows follow the system's appearance (`useSystemDark()`); `useTheme()` sets the theme |
-| `<img>` | `Image` (`src`, `fit`: cover, contain, stretch) |
+| `<img>`, inline `<svg>` | `Image` (`src`: a file, or SVG markup; `fit`: cover, contain, stretch; `color`: an SVG's `currentColor`). SVG and GIF are drawn by Gloss; other formats by the platform |
 
 The `gpu_darwin_test.gl` tests draw scenes of all of these with Metal
 offscreen and with the software renderer, and compare them pixel by
@@ -384,6 +396,9 @@ Tags resolve by scope like any other name.
   - Windows are macOS's only, on arm64. Other platforms compile the core,
     with plain fonts, and `run` returns an error.
   - A TextArea scrolls to follow the caret, not with the wheel.
+  - SVG has no text, embedded images, filters, masks, clip paths,
+    patterns, markers or CSS selectors. Animated PNG and WebP aren't
+    decoded.
   - Layers aren't rasterized apart: a moving layer's primitives are
     shaded again each frame (scrolling, transitions). Unchanged areas
     come from the back buffer.
