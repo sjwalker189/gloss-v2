@@ -158,7 +158,24 @@ Renderers use keys to offer services, such as `html.location` and
     catch up once scrolling rests (0.15s), or at once when the pointer
     needs them. Scrolls that snap, bounce or have sticky children, and
     windows drawn by the software renderer, lay out and draw on each
-    wheel, as before. The todo app's `-jank 300ms` blocks the main
+    wheel, as before.
+
+    The render thread draws only what changed (`damage.gl`). It keeps
+    the last frame in a back buffer and fingerprints each primitive.
+    The next frame's damage is the area of primitives that differ, plus
+    effects that move with the time. Damage reaching a group or a
+    backdrop takes in its whole region, since blurs read around them.
+    It is drawn again, as at most four rectangles, each pass scissored
+    to them. An unchanged frame isn't drawn at all.
+
+    Groups, blurs and backdrops draw into textures the size of their
+    region, not the window's. Blurs wider than 12 pixels take at most 25
+    taps a pass, read between pixels. The software renderer does the
+    same. With `GLOSS_GUI_DEBUG=1` the render thread also reports how
+    much of the screen it redrew. `GLOSS_GUI_NODAMAGE=1` draws all of
+    every frame, for comparison. In the todo app these took the GPU from
+    5.4ms to 2.5ms a frame. Its animated blurs damage most of what
+    changes, so there the gain is from the smaller textures and blur. The todo app's `-jank 300ms` blocks the main
     thread every second, to show the difference.
   - **Controls.** Box (with `onPress` it is a button), Text (wrapping,
     headings), Button, Input, Checkbox, Switch, RadioGroup and Radio,
@@ -367,6 +384,9 @@ Tags resolve by scope like any other name.
   - Windows are macOS's only, on arm64. Other platforms compile the core,
     with plain fonts, and `run` returns an error.
   - A TextArea scrolls to follow the caret, not with the wheel.
+  - Layers aren't rasterized apart: a moving layer's primitives are
+    shaded again each frame (scrolling, transitions). Unchanged areas
+    come from the back buffer.
   - Clips in three or more frames (nested inside differently turned
     elements) keep the inner two: the outermost is dropped.
   - Keyframes of paint and layout transitions draw on the main thread

@@ -1,0 +1,236 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package gui
+
+import (
+	"math"
+	"unsafe"
+)
+
+// Damage tracking: a renderer that keeps its last frame (a back buffer)
+// redraws only what changed. Each frame's primitives are fingerprinted
+// and their bounds kept; the next frame's damage is the bounds, old and
+// new, of the primitives that differ, and of those whose paint moves
+// with the time (effects). A group or a backdrop reads around what it
+// draws (its blur), so damage reaching into one takes in all of it.
+
+// A Damage is what of the screen to draw again, in points: all of it,
+// a few rectangles (at most maxDamageRects), or nothing.
+struct Damage {
+	full  bool
+	rects List<[4]f64> // x0, y0, x1, y1
+
+	// empty reports whether nothing is to be drawn.
+	fn empty() bool {
+		return !self.full && len(self.rects) == 0
+	}
+
+	// add takes in a rectangle, merging it with those it overlaps or that
+	// would cost little more drawn together.
+	mut fn add(b [4]f64) {
+		if b[2] <= b[0] || b[3] <= b[1] {
+			return
+		}
+		var r = b
+		var merged = true
+		for merged {
+			merged = false
+			for i in len(self.rects) {
+				val x = self.rects[i]
+				val u = unionOf(r, x)
+				if overlap(r, x) || areaOf(u) <= 1.3 * (areaOf(r) + areaOf(x)) {
+					r = u
+					self.rects.removeAt(i)
+					merged = true
+					break
+				}
+			}
+		}
+		self.rects.push(r)
+		// Too many: merge the pair that grows least together.
+		for len(self.rects) > maxDamageRects {
+			var bi = 0
+			var bj = 1
+			var best = 1e300
+			for i in len(self.rects) {
+				for var j = i + 1; j < len(self.rects); j++ {
+					val grow = areaOf(unionOf(self.rects[i], self.rects[j])) - areaOf(self.rects[i]) - areaOf(self.rects[j])
+					if grow < best {
+						best = grow
+						bi = i
+						bj = j
+					}
+				}
+			}
+			val u = unionOf(self.rects[bi], self.rects[bj])
+			self.rects.removeAt(bj)
+			self.rects[bi] = u
+		}
+	}
+
+	fn overlaps(b [4]f64) bool {
+		return self.rects.any(r => overlap(r, b))
+	}
+
+	fn covers(b [4]f64) bool {
+		return self.rects.any(r => b[0] >= r[0] && b[2] <= r[2] && b[1] >= r[1] && b[3] <= r[3])
+	}
+
+	// pixels returns the rectangles as whole pixels (x, y, w, h) of a
+	// w×h-point screen at the scale.
+	fn pixels(w, h, scale f64) List<[4]int> {
+		val pw = int(math.ceil(w * scale))
+		val ph = int(math.ceil(h * scale))
+		var out List<[4]int>
+		for r in self.rects {
+			val x0 = max(0, int(math.floor(r[0] * scale)) - 1)
+			val y0 = max(0, int(math.floor(r[1] * scale)) - 1)
+			val x1 = min(pw, int(math.ceil(r[2] * scale)) + 1)
+			val y1 = min(ph, int(math.ceil(r[3] * scale)) + 1)
+			if x1 > x0 && y1 > y0 {
+				out.push([x0, y0, x1 - x0, y1 - y0])
+			}
+		}
+		return out
+	}
+
+	// fraction returns how much of a w×h screen it is, from 0 to 1.
+	fn fraction(w, h f64) f64 {
+		if self.full {
+			return 1
+		}
+		if w <= 0 || h <= 0 {
+			return 0
+		}
+		var a = 0.0
+		for r in self.rects {
+			a += math.max(0, math.min(r[2], w) - math.max(r[0], 0)) * math.max(0, math.min(r[3], h) - math.max(r[1], 0))
+		}
+		return clamp01(a / (w * h))
+	}
+}
+
+const maxDamageRects = 4
+
+fn noDamage() Damage {
+	return Damage(full: false, rects: [])
+}
+
+fn overlap(a, b [4]f64) bool {
+	return a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+}
+
+fn unionOf(a, b [4]f64) [4]f64 {
+	return [math.min(a[0], b[0]), math.min(a[1], b[1]), math.max(a[2], b[2]), math.max(a[3], b[3])]
+}
+
+fn areaOf(a [4]f64) f64 {
+	return math.max(0, a[2] - a[0]) * math.max(0, a[3] - a[1])
+}
+
+// A DamageTracker remembers a frame's primitives, by fingerprint and
+// bounds, to find what the next frame changes.
+struct DamageTracker {
+	hashes List<u64>
+	bounds List<[4]f64>
+	w      f64
+	h      f64
+	scale  f64
+	valid  bool
+
+	// diff returns what of the frame of prims (a w×h-point screen at the
+	// scale) differs from the last one, and remembers it.
+	mut fn diff(prims List<Prim>, w, h, scale f64) Damage {
+		val n = len(prims)
+		val same = self.valid && len(self.hashes) == n && self.w == w && self.h == h && self.scale == scale
+		var d = noDamage()
+		var hashes = make(List<u64>, 0, n)
+		var bounds = make(List<[4]f64>, 0, n)
+		for i in n {
+			val p = &prims[i]
+			val hs = primHash(p)
+			val b = primArea(p)
+			hashes.push(hs)
+			bounds.push(b)
+			if !same {
+				continue
+			}
+			if hs != self.hashes[i] {
+				d.add(self.bounds[i])
+				d.add(b)
+			} else if movesWithTime(p) {
+				d.add(b)
+			}
+		}
+		self.hashes = hashes
+		self.bounds = bounds
+		self.w = w
+		self.h = h
+		self.scale = scale
+		self.valid = true
+		if !same {
+			return Damage(full: true, rects: [])
+		}
+		// Groups and backdrops blur around what they draw: damage reaching
+		// into one takes in all of it (until no more are reached).
+		var grew = true
+		for grew && !d.empty() {
+			grew = false
+			for i in n {
+				val g = prims[i].group
+				if (g == groupStart || g == groupBackdrop) && d.overlaps(bounds[i]) && !d.covers(bounds[i]) {
+					d.add(bounds[i])
+					grew = true
+				}
+			}
+		}
+		// Within the screen; all of it, if one covers it.
+		var kept List<[4]f64>
+		for r in d.rects {
+			val c [4]f64 = [math.max(0, r[0]), math.max(0, r[1]), math.min(w, r[2]), math.min(h, r[3])]
+			if c[2] > c[0] && c[3] > c[1] {
+				if c[0] <= 0 && c[1] <= 0 && c[2] >= w && c[3] >= h {
+					return Damage(full: true, rects: [])
+				}
+				kept.push(c)
+			}
+		}
+		d.rects = kept
+		return d
+	}
+
+	// invalidate makes the next frame's damage all of it.
+	mut fn invalidate() {
+		self.valid = false
+	}
+}
+
+// primArea returns where a primitive may draw, in points: its bounds, or
+// a group's or backdrop's region.
+fn primArea(p *Prim) [4]f64 {
+	if p.group != 0 {
+		return [p.region[0], p.region[1], p.region[2], p.region[3]]
+	}
+	val x0, y0, x1, y1 = p.bounds()
+	return [x0, y0, x1, y1]
+}
+
+// movesWithTime reports whether a primitive's paint changes with the
+// time (an effect moving).
+fn movesWithTime(p *Prim) bool {
+	return (p.fill.kind >= paintSwirl && p.fill.a != 0) || (p.border > 0 && p.borderPaint.kind >= paintSwirl && p.borderPaint.a != 0)
+}
+
+// primHash returns a fingerprint of everything about a primitive: its
+// bytes, eight at a time.
+fn primHash(p *Prim) u64 {
+	val words = unsafe.Slice((*u64)(unsafe.Pointer(p)), unsafe.Sizeof(*p) / 8)
+	var h = u64(14695981039346656037)
+	for w in words {
+		h = (h ^ w) * 1099511628211
+		h ^= h >> 29
+	}
+	return h
+}
