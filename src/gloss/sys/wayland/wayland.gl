@@ -166,7 +166,10 @@ extend Conn {
 			if size < 8 || len(self.in) < size {
 				break
 			}
-			val r = &Reader(data: self.in[8:size], pos: 0, conn: self)
+			// Taken off the buffer first: a handler may dispatch again (a
+			// paste reading our own selection).
+			val r = &Reader(data: append([]byte(nil), self.in[8:size]...), pos: 0, conn: self)
+			self.in = self.in[size:]
 			if id == 1 && op == 0 {
 				// wl_display.error(object, code, message).
 				val obj = r.u32()
@@ -176,7 +179,6 @@ extend Conn {
 			} else if val h, ok = self.handlers[id]; ok {
 				h(op, r)
 			}
-			self.in = self.in[size:]
 		}
 		return true
 	}
@@ -408,5 +410,92 @@ pub fn readFd(fd int, size int) []byte {
 pub fn closeFd(fd int) {
 	if fd >= 0 {
 		syscall.Close(fd)
+	}
+}
+
+// writeAndClose writes data to fd (a pipe a data source was asked to
+// send through) and closes it.
+pub fn writeAndClose(fd int, data []byte) {
+	var rest = data
+	for len(rest) > 0 {
+		val n, err = syscall.Write(fd, rest)
+		if err == syscall.EINTR || err == syscall.EAGAIN {
+			continue
+		}
+		if err != nil || n <= 0 {
+			break
+		}
+		rest = rest[n:]
+	}
+	syscall.Close(fd)
+}
+
+extend Conn {
+	// receive asks an offer (a selection's, a drag's) for its data as
+	// mime, by its request op (offer.receive(mime, fd)), and reads it
+	// from a pipe, dispatching meanwhile (the source may be this
+	// program): what came within timeout milliseconds.
+	pub mut fn receive(offer u32, op int, mime string, timeout int) []byte {
+		var p [2]int
+		if syscall.Pipe2(p[:], syscall.O_CLOEXEC) != nil {
+			return nil
+		}
+		self.send(offer, op, args().str(mime).fd(p[1]))
+		syscall.Close(p[1])
+		if !self.flush() {
+			syscall.Close(p[0])
+			return nil
+		}
+		var out []byte
+		val buf = make([]byte, 16384)
+		var waited = 0
+		for waited < timeout {
+			// The pipe, or the connection (our own source's send).
+			val which = poll2(p[0], self.fd, 50)
+			if which == 2 {
+				self.dispatch(0)
+				continue
+			}
+			if which == 0 {
+				waited += 50
+				continue
+			}
+			val n, err = syscall.Read(p[0], buf)
+			if err == syscall.EINTR || err == syscall.EAGAIN {
+				continue
+			}
+			if err != nil || n <= 0 {
+				break
+			}
+			out = append(out, buf[:n]...)
+		}
+		syscall.Close(p[0])
+		return out
+	}
+}
+
+// poll2 waits up to timeout milliseconds for a or b to be readable: 1
+// for a, 2 for b, 0 for neither.
+fn poll2(a, b int, timeout int) int {
+	var pfd [16]byte
+	putU32(pfd[0:4], u32(a))
+	pfd[4] = 1
+	putU32(pfd[8:12], u32(b))
+	pfd[12] = 1
+	var ts [2]i64
+	ts[0] = i64(timeout / 1000)
+	ts[1] = i64(timeout % 1000) * 1000000
+	for {
+		val n, _, e = syscall.Syscall6(syscall.SYS_PPOLL, uintptr(unsafe.Pointer(&pfd)), 2, uintptr(unsafe.Pointer(&ts)), 0, 0, 0)
+		if e == syscall.EINTR {
+			continue
+		}
+		if e != 0 || n <= 0 {
+			return 0
+		}
+		if pfd[6] & 0x19 != 0 { // POLLIN | POLLERR | POLLHUP
+			return 1
+		}
+		return 2
 	}
 }

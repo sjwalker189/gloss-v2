@@ -54,6 +54,8 @@ struct WaylandPlatform {
 	repeatAt    f64
 	start       time.Instant
 	debug       bool
+	serial      u32  // the last input event's (a selection or drag needs one)
+	data        Data // the clipboard, primary selection and drags
 }
 
 // A WlWindow is a window: its surface and roles, its size and scale, its
@@ -81,6 +83,7 @@ struct WlWindow {
 	primary     bool
 	first       bool
 	lastW       int
+	selected    string // its selection, as last offered
 }
 
 // A WlBuffer is a wl_buffer over shared memory, and whether the
@@ -107,8 +110,9 @@ fn newPlatform() ?Platform {
 	val p = &WaylandPlatform(conn: conn, compositor: 0, compVersion: 0, shm: 0, wmBase: 0, seat: 0, cursorShape: 0, decorations: 0, outputs: {},
 		pointer: 0, keyboard: 0, cursorDev: 0, xkbLibs: switch { case ok: Some(libs); default: None }, keymap: None, windows: [], over: None, focus: None,
 		px: 0, py: 0, enterSerial: 0, buttons: 0, scrolling: false, repeatRate: 25, repeatDelay: 600, repeatKey: 0, repeatAt: 0, start: time.now(),
-		debug: os.env("GLOSS_GUI_DEBUG").isSome())
+		debug: os.env("GLOSS_GUI_DEBUG").isSome(), serial: 0, data: newData())
 	p.bindGlobals()
+	p.startData()
 	if p.compositor == 0 || p.shm == 0 || p.wmBase == 0 {
 		fmt.eprintln("gui: the Wayland compositor lacks wl_compositor, wl_shm or xdg_wm_base")
 		conn.close()
@@ -177,6 +181,8 @@ extend WaylandPlatform {
 				},
 				"wp_cursor_shape_manager_v1" => { self.cursorShape = self.bind(reg, name, iface, 1, (_ int, _ *wayland.Reader) => {}) },
 				"zxdg_decoration_manager_v1" => { self.decorations = self.bind(reg, name, iface, 1, (_ int, _ *wayland.Reader) => {}) },
+				"wl_data_device_manager" => { self.data.manager = self.bind(reg, name, iface, min(v, 3), (_ int, _ *wayland.Reader) => {}) },
+				"zwp_primary_selection_device_manager_v1" => { self.data.primaryManager = self.bind(reg, name, iface, 1, (_ int, _ *wayland.Reader) => {}) },
 				_ => {},
 			}
 		})
@@ -237,6 +243,7 @@ extend WaylandPlatform {
 		match op {
 			0 => { // enter(serial, surface, x, y)
 				self.enterSerial = r.u32()
+				self.serial = self.enterSerial
 				self.over = self.windowOf(r.u32())
 				self.px = r.fixed()
 				self.py = r.fixed()
@@ -263,7 +270,7 @@ extend WaylandPlatform {
 				}
 			},
 			3 => { // button(serial, time, button, state)
-				r.u32()
+				self.serial = r.u32()
 				r.u32()
 				val button = r.u32()
 				val pressed = r.u32() == 1
@@ -277,6 +284,13 @@ extend WaylandPlatform {
 						}
 					} else if button == 0x111 && pressed { // BTN_RIGHT
 						w.app.contextClick(self.px, self.py)
+					} else if button == 0x112 && pressed { // BTN_MIDDLE: paste the primary selection there
+						val text = self.readPrimary()
+						w.app.pointerDown(self.px, self.py)
+						w.app.pointerUp(self.px, self.py)
+						if text != "" && w.app.focusedInput() {
+							w.app.insertText(text)
+						}
 					}
 				}
 			},
@@ -362,7 +376,7 @@ extend WaylandPlatform {
 				}
 			},
 			1 => { // enter(serial, surface, keys)
-				r.u32()
+				self.serial = r.u32()
 				self.focus = self.windowOf(r.u32())
 				if self.debug {
 					fmt.eprintf("gui: keyboard focus %v\n", self.focus.isSome())
@@ -375,7 +389,7 @@ extend WaylandPlatform {
 				self.repeatKey = 0
 			},
 			3 => { // key(serial, time, key, state)
-				r.u32()
+				self.serial = r.u32()
 				r.u32()
 				val code = r.u32() + 8
 				val state = r.u32()
@@ -475,10 +489,10 @@ extend WaylandPlatform {
 	mut fn open(app fn() Node, o WindowOptions, primary bool) Surface {
 		val wd = switch { case o.width > 0: o.width; default: 640 }
 		val ht = switch { case o.height > 0: o.height; default: 480 }
-		val a = mountWith(app, f64(wd), f64(ht), 1, Options(theme: light, fonts: None, clipboard: None, followSystem: false))
+		val a = mountWith(app, f64(wd), f64(ht), 1, Options(theme: light, fonts: None, clipboard: Some(Clipboard(&WaylandClipboard(p: self))), followSystem: false))
 		val w = &WlWindow(p: self, app: a, surface: 0, xdgSurface: 0, toplevel: 0, width: wd, height: ht, pendingW: 0, pendingH: 0, scale: 1, preferred: 0,
 			entered: [], configured: false, closed: false, fullscreen: false, pendingFull: false, frameWait: false, buffers: [], cursor: Cursor.Default,
-			primary: primary, first: true, lastW: 0)
+			primary: primary, first: true, lastW: 0, selected: "")
 		w.surface = self.conn.newId((op int, r *wayland.Reader) => w.surfaceEvent(op, r))
 		self.conn.send(self.compositor, 0, wayland.args().u32(w.surface)) // create_surface
 		w.xdgSurface = self.conn.newId((op int, r *wayland.Reader) => {
@@ -528,6 +542,7 @@ extend WaylandPlatform {
 			self.conn.send(w.toplevel, 11, wayland.args().u32(0)) // set_fullscreen
 		}
 		self.conn.send(w.surface, 6, wayland.args()) // commit
+		a.screen.startDrag = Some((d DragData, _ f64, _ f64, _ f64, _ f64) => self.startDrag(w, d))
 		self.windows.push(w)
 		for !w.configured && self.conn.err == "" {
 			self.conn.dispatch(1000)
@@ -664,6 +679,14 @@ extend WlWindow {
 			if c != self.cursor {
 				self.cursor = c
 				self.p.setCursor(c)
+			}
+		}
+		// What is newly selected is the primary selection.
+		val sel = selectedText(a)
+		if sel != self.selected {
+			self.selected = sel
+			if sel != "" {
+				self.p.setPrimary(sel)
 			}
 		}
 		if self.configured && !self.frameWait && a.dirty() && !a.done {

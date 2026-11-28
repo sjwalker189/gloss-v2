@@ -1,0 +1,396 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build linux && (arm64 || amd64)
+
+package gui
+
+import (
+	"gloss/sys/wayland"
+	"strings"
+)
+
+// Wayland's data: the clipboard and the primary selection (what is
+// selected, pasted with the middle button), through data sources this
+// program offers and data offers others make, and drag and drop with
+// other programs (wl_data_device).
+
+// The text and file types offered and taken.
+const textMime = "text/plain;charset=utf-8"
+const uriMime = "text/uri-list"
+
+// WaylandClipboard is the clipboard, through the platform.
+struct WaylandClipboard {
+	p *WaylandPlatform
+
+	pub fn read() string {
+		return self.p.readSelection()
+	}
+
+	pub fn write(s string) {
+		self.p.writeSelection(s)
+	}
+}
+
+// Data is what the platform keeps of sources and offers.
+struct Data {
+	manager        u32 // wl_data_device_manager
+	device         u32
+	primaryManager u32 // zwp_primary_selection_device_manager_v1
+	primaryDevice  u32
+	offers         Map<u32, List<string>> // offers' types
+	selection      u32 // the clipboard's offer (0: none, or ours)
+	primary        u32 // the primary selection's offer
+	clipText       string
+	clipSource     u32
+	primaryText    string
+	primarySource  u32
+	dnd            u32 // a drag's offer, over a window
+	dndWindow      ?*WlWindow
+	dndX           f64
+	dndY           f64
+	dndSerial      u32
+	dragSource     u32
+}
+
+fn newData() Data {
+	return Data(manager: 0, device: 0, primaryManager: 0, primaryDevice: 0, offers: {}, selection: 0, primary: 0, clipText: "", clipSource: 0,
+		primaryText: "", primarySource: 0, dnd: 0, dndWindow: None, dndX: 0, dndY: 0, dndSerial: 0, dragSource: 0)
+}
+
+extend WaylandPlatform {
+	// startData gets the seat's data devices.
+	mut fn startData() {
+		if self.seat == 0 {
+			return
+		}
+		if self.data.manager != 0 {
+			self.data.device = self.conn.newId((op int, r *wayland.Reader) => self.deviceEvent(op, r))
+			self.conn.send(self.data.manager, 1, wayland.args().u32(self.data.device).u32(self.seat)) // get_data_device
+		}
+		if self.data.primaryManager != 0 {
+			self.data.primaryDevice = self.conn.newId((op int, r *wayland.Reader) => {
+				match op {
+					0 => self.newOffer(r.u32(), 0), // data_offer
+					1 => { self.data.primary = r.u32() }, // selection
+					_ => {},
+				}
+			})
+			self.conn.send(self.data.primaryManager, 1, wayland.args().u32(self.data.primaryDevice).u32(self.seat)) // get_device
+		}
+	}
+
+	// newOffer follows an offer's types (its offer events are op 0 for
+	// both kinds).
+	mut fn newOffer(id u32, kind int) {
+		self.data.offers[id] = []
+		self.conn.handle(id, (op int, r *wayland.Reader) => {
+			if op == 0 {
+				val types = self.data.offers.get(id) ?? []
+				types.push(r.str())
+				self.data.offers[id] = types
+			}
+		})
+	}
+
+	// dropOffer destroys an offer (by its destroy request).
+	mut fn dropOffer(id u32, destroyOp int) {
+		if id == 0 {
+			return
+		}
+		self.conn.send(id, destroyOp, wayland.args())
+		self.conn.forget(id)
+		delete(self.data.offers, id)
+	}
+
+	// deviceEvent: wl_data_device's events — offers, the clipboard's
+	// selection, and drags over windows.
+	mut fn deviceEvent(op int, r *wayland.Reader) {
+		match op {
+			0 => self.newOffer(r.u32(), 1), // data_offer
+			1 => { // enter(serial, surface, x, y, offer)
+				self.data.dndSerial = r.u32()
+				self.data.dndWindow = self.windowOf(r.u32())
+				self.data.dndX = r.fixed()
+				self.data.dndY = r.fixed()
+				self.data.dnd = r.u32()
+				self.dragAt()
+			},
+			2 => { // leave
+				if val Some(w) = self.data.dndWindow {
+					w.app.dragLeave()
+				}
+				self.dropOffer(self.data.dnd, 2)
+				self.data.dnd = 0
+				self.data.dndWindow = None
+			},
+			3 => { // motion(time, x, y)
+				r.u32()
+				self.data.dndX = r.fixed()
+				self.data.dndY = r.fixed()
+				self.dragAt()
+			},
+			4 => self.dropped(), // drop
+			5 => { // selection(offer)
+				val id = r.u32()
+				if self.data.selection != 0 && self.data.selection != id {
+					self.dropOffer(self.data.selection, 2)
+				}
+				self.data.selection = id
+			},
+			_ => {},
+		}
+	}
+
+	// dragGuess is what a drag's offer will give, as far as its types
+	// tell (the data comes on the drop).
+	fn dragGuess(offer u32) DragData {
+		val types = self.data.offers.get(offer) ?? []
+		if types.any(t => t == uriMime) {
+			return DragData(files: ["…"], text: "")
+		}
+		if types.any(t => t == textMime || t == "text/plain" || t == "UTF8_STRING") {
+			return DragData(files: [], text: "…")
+		}
+		return DragData()
+	}
+
+	// dragAt tells the window under a drag where it is, and the compositor
+	// whether it takes it.
+	mut fn dragAt() {
+		if self.data.dnd == 0 {
+			return
+		}
+		var took = false
+		if val Some(w) = self.data.dndWindow {
+			took = w.app.dragOver(self.data.dndX, self.data.dndY, self.dragGuess(self.data.dnd))
+		}
+		val guess = self.dragGuess(self.data.dnd)
+		val mime = switch { case len(guess.files) > 0: uriMime; default: textMime }
+		if took {
+			self.conn.send(self.data.dnd, 0, wayland.args().u32(self.data.dndSerial).str(mime)) // accept
+			self.conn.send(self.data.dnd, 4, wayland.args().u32(1).u32(1)) // set_actions(copy, copy)
+		} else {
+			self.conn.send(self.data.dnd, 0, wayland.args().u32(self.data.dndSerial).u32(0)) // accept(null)
+			self.conn.send(self.data.dnd, 4, wayland.args().u32(0).u32(0))
+		}
+	}
+
+	// dropped reads a drop's data and gives it to the window.
+	mut fn dropped() {
+		val offer = self.data.dnd
+		if offer == 0 {
+			return
+		}
+		val guess = self.dragGuess(offer)
+		var d = DragData()
+		if len(guess.files) > 0 {
+			d = DragData(files: filesOf(string(self.conn.receive(offer, 1, uriMime, 2000))), text: "")
+		} else if guess.text != "" {
+			d = DragData(files: [], text: string(self.conn.receive(offer, 1, textMime, 2000)))
+		}
+		if val Some(w) = self.data.dndWindow {
+			w.app.drop(self.data.dndX, self.data.dndY, d)
+		}
+		self.conn.send(offer, 3, wayland.args()) // finish
+		self.dropOffer(offer, 2)
+		self.data.dnd = 0
+		self.data.dndWindow = None
+	}
+
+	// readSelection returns the clipboard's text: ours, or the offer's.
+	mut fn readSelection() string {
+		if self.data.clipSource != 0 {
+			return self.data.clipText
+		}
+		val offer = self.data.selection
+		if offer == 0 {
+			return ""
+		}
+		val types = self.data.offers.get(offer) ?? []
+		var mime = ""
+		for want in ["UTF8_STRING", "text/plain", textMime] {
+			if types.any(t => t == want) {
+				mime = want
+			}
+		}
+		if mime == "" {
+			return ""
+		}
+		return string(self.conn.receive(offer, 1, mime, 1000))
+	}
+
+	// source makes a data source offering text (or files) that sends
+	// what text() returns, calling cancelled when another takes its place.
+	mut fn source(manager u32, types List<string>, text fn() string, cancelled fn()) u32 {
+		val id = self.conn.newId((_ int, _ *wayland.Reader) => {})
+		self.conn.send(manager, 0, wayland.args().u32(id)) // create_data_source / create_source
+		for t in types {
+			self.conn.send(id, 0, wayland.args().str(t)) // offer
+		}
+		val primary = manager == self.data.primaryManager
+		// wl_data_source: send 1, cancelled 2, dnd_finished 4; the primary
+		// selection's source: send 0, cancelled 1.
+		self.conn.handle(id, (op int, r *wayland.Reader) => {
+			val sendOp = switch { case primary: 0; default: 1 }
+			val cancelOp = switch { case primary: 1; default: 2 }
+			if op == sendOp {
+				r.str()
+				wayland.writeAndClose(r.fd(), []byte(text()))
+			} else if op == cancelOp || (!primary && op == 4) {
+				self.conn.send(id, 1, wayland.args()) // destroy
+				self.conn.forget(id)
+				cancelled()
+			}
+		})
+		return id
+	}
+
+	// writeSelection puts text on the clipboard.
+	mut fn writeSelection(s string) {
+		if self.data.manager == 0 || self.data.device == 0 {
+			return
+		}
+		self.data.clipText = s
+		var me u32 = 0
+		me = self.source(self.data.manager, [textMime, "text/plain", "UTF8_STRING"], () => self.data.clipText, () => {
+			if self.data.clipSource == me {
+				self.data.clipSource = 0
+			}
+		})
+		self.data.clipSource = me
+		self.conn.send(self.data.device, 1, wayland.args().u32(me).u32(self.serial)) // set_selection
+		self.conn.flush()
+	}
+
+	// setPrimary makes text the primary selection.
+	mut fn setPrimary(s string) {
+		if self.data.primaryDevice == 0 || s == self.data.primaryText {
+			return
+		}
+		self.data.primaryText = s
+		var me u32 = 0
+		me = self.source(self.data.primaryManager, [textMime, "text/plain", "UTF8_STRING"], () => self.data.primaryText, () => {
+			if self.data.primarySource == me {
+				self.data.primarySource = 0
+			}
+		})
+		self.data.primarySource = me
+		self.conn.send(self.data.primaryDevice, 0, wayland.args().u32(me).u32(self.serial)) // set_selection
+	}
+
+	// readPrimary returns the primary selection's text.
+	mut fn readPrimary() string {
+		if self.data.primarySource != 0 {
+			return self.data.primaryText
+		}
+		if self.data.primary == 0 {
+			return ""
+		}
+		return string(self.conn.receive(self.data.primary, 0, textMime, 1000))
+	}
+
+	// startDrag drags d out of a window, from the press under way.
+	mut fn startDrag(w *WlWindow, d DragData) {
+		if self.data.manager == 0 || self.data.device == 0 {
+			return
+		}
+		val files = len(d.files) > 0
+		var payload = d.text
+		if files {
+			var uris List<string> = []
+			for f in d.files {
+				uris.push("file://" + uriEscape(f))
+			}
+			payload = strings.join(uris.slice(), "\r\n") + "\r\n"
+		}
+		val types = switch { case files: [uriMime]; default: [textMime, "text/plain"] }
+		var me u32 = 0
+		me = self.source(self.data.manager, types, () => payload, () => {
+			if self.data.dragSource == me {
+				self.data.dragSource = 0
+			}
+		})
+		self.conn.send(me, 2, wayland.args().u32(1)) // set_actions(copy)
+		self.data.dragSource = me
+		self.conn.send(self.data.device, 0, wayland.args().u32(me).u32(w.surface).u32(0).u32(self.serial)) // start_drag
+		self.conn.flush()
+	}
+}
+
+// selectedText returns the text selected in the focused field (or
+// selectable text), if any.
+fn selectedText(a *App) string {
+	if val Some(e) = a.screen.focus {
+		if e.anchor != e.caret && (e.role == Role.Input || e.role == Role.Label) {
+			val rs = []rune(switch { case e.role == Role.Input: e.text; default: e.inlineText() })
+			val lo = max(0, min(e.anchor, e.caret))
+			val hi = min(len(rs), max(e.anchor, e.caret))
+			if lo < hi {
+				return string(rs[lo:hi])
+			}
+		}
+	}
+	return ""
+}
+
+// filesOf returns the paths of a text/uri-list's file URIs.
+fn filesOf(list string) List<string> {
+	var out List<string> = []
+	for line in strings.split(list, "\n") {
+		val l = strings.trimSpace(line)
+		if strings.hasPrefix(l, "file://") {
+			var p = strings.trimPrefix(l, "file://")
+			// file://host/path: the host (usually empty) is dropped.
+			if !strings.hasPrefix(p, "/") {
+				if val Some(i) = strings.index(p, "/") {
+					p = p[i:]
+				}
+			}
+			out.push(uriUnescape(p))
+		}
+	}
+	return out
+}
+
+fn uriUnescape(s string) string {
+	var b []byte
+	var i = 0
+	for i < len(s) {
+		val h = switch { case s[i] == '%' && i + 2 < len(s): hexVal(s[i + 1]); default: -1 }
+		val l = switch { case h >= 0: hexVal(s[i + 2]); default: -1 }
+		if h >= 0 && l >= 0 {
+			b = append(b, byte(h * 16 + l))
+			i += 3
+		} else {
+			b = append(b, s[i])
+			i++
+		}
+	}
+	return string(b)
+}
+
+fn hexVal(c byte) int {
+	return switch {
+		case c >= '0' && c <= '9': int(c - '0')
+		case c >= 'a' && c <= 'f': int(c - 'a') + 10
+		case c >= 'A' && c <= 'F': int(c - 'A') + 10
+		default: -1
+	}
+}
+
+fn uriEscape(path string) string {
+	var b []byte
+	val hex = "0123456789ABCDEF"
+	for i in len(path) {
+		val c = path[i]
+		val plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' || c == '-' || c == '_' || c == '.' || c == '~'
+		if plain {
+			b = append(b, c)
+		} else {
+			b = append(b, '%', hex[c >> 4], hex[c & 15])
+		}
+	}
+	return string(b)
+}
