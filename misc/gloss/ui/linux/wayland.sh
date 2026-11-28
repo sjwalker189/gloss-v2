@@ -15,7 +15,7 @@ docker build -q --platform "linux/$arch" --build-arg ARCH="$arch" -t "gloss-wayl
 (cd "$here/vptr" && GOOS=linux GOARCH="$arch" gloss build -o "$out/vptr" .)
 (cd "$here/ime" && GOOS=linux GOARCH="$arch" gloss build -o "$out/ime" .)
 (cd "$here/dnd" && GOOS=linux GOARCH="$arch" gloss build -o "$out/dndhelper" .)
-cp "$here/wayland/sway.sh" "$here/wayland/input.sh" "$here/wayland/clipboard.sh" "$here/wayland/ime.sh" "$here/wayland/vulkan.sh" "$here/wayland/dnd.sh" "$here/wayland/csd.sh" "$here/wayland/frac.sh" "$out/"
+cp "$here/wayland/sway.sh" "$here/wayland/input.sh" "$here/wayland/clipboard.sh" "$here/wayland/ime.sh" "$here/wayland/vulkan.sh" "$here/wayland/dnd.sh" "$here/wayland/csd.sh" "$here/wayland/frac.sh" "$here/wayland/xcursor.sh" "$out/"
 got=$(docker run --rm --platform "linux/$arch" -v "$out":/t "gloss-wayland:$arch" /t/sway.sh /t/input.sh | tail -1)
 echo "$got"
 [ "$got" = "name: Gloss! clicks: 2" ] || { echo "FAIL"; exit 1; }
@@ -37,4 +37,7 @@ echo "$csd"
 frac=$(docker run --rm --platform "linux/$arch" -e SCALE=1.5 -v "$out":/t "gloss-wayland:$arch" /t/sway.sh /t/frac.sh)
 echo "$frac"
 [ "$frac" = "frame 1023×768 pixels, scale 1.5" ] || { echo "FAIL"; exit 1; }
+xc=$(docker run --rm --platform "linux/$arch" -v "$out":/t "gloss-wayland:$arch" /t/sway.sh /t/xcursor.sh | tr '\n' '|')
+echo "$xc"
+[ "$xc" = "cursor default from the theme|cursor text from the theme|0|" ] || { echo "FAIL"; exit 1; }
 echo PASS

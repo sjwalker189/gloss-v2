@@ -42,6 +42,9 @@ struct WaylandPlatform {
 	pointer     u32
 	keyboard    u32
 	cursorDev   u32
+	themed      bool // cursors from the Xcursor theme (no cursor-shape-v1, or GLOSS_GUI_XCURSOR)
+	cursorSurf  u32  // the themed cursor's surface
+	cursorBufs  Map<string, (u32, int, int, int)> // themed cursors' buffers, hot spots and scales, by name and scale
 	xkbLibs     ?*xkb.Libs
 	keymap      ?*xkb.Keymap
 	windows     List<*WlWindow>
@@ -148,11 +151,12 @@ fn newWaylandPlatform() ?Platform {
 	}
 	val libs, ok = xkb.load()
 	val p = &WaylandPlatform(conn: conn, compositor: 0, compVersion: 0, shm: 0, wmBase: 0, seat: 0, cursorShape: 0, decorations: 0, fractions: 0, viewporter: 0, outputs: {},
-		pointer: 0, keyboard: 0, cursorDev: 0, xkbLibs: switch { case ok: Some(libs); default: None }, keymap: None, windows: [], over: None, focus: None,
+		pointer: 0, keyboard: 0, cursorDev: 0, themed: false, cursorSurf: 0, cursorBufs: {}, xkbLibs: switch { case ok: Some(libs); default: None }, keymap: None, windows: [], over: None, focus: None,
 		px: 0, py: 0, enterSerial: 0, buttons: 0, scrolling: false, repeatRate: 25, repeatDelay: 600, repeatKey: 0, repeatAt: 0, start: time.now(),
 		debug: os.env("GLOSS_GUI_DEBUG").isSome(), serial: 0, data: newData(),
 		atspi: None, ime: Ime(manager: 0, input: 0, surface: 0, enabled: false, rect: (0, 0, 0, 0), commits: 0, preedit: "", commit: "", hasCommit: false, before: 0, after: 0))
 	p.bindGlobals()
+	p.themed = p.cursorShape == 0 || os.env("GLOSS_GUI_XCURSOR").isSome()
 	p.startData()
 	p.startIme()
 	p.atspi = newAtspi(A11yHost(p), p.debug)
@@ -269,7 +273,7 @@ extend WaylandPlatform {
 		if caps & 1 != 0 && self.pointer == 0 {
 			self.pointer = self.conn.newId((op int, r *wayland.Reader) => self.pointerEvent(op, r))
 			self.conn.send(self.seat, 0, wayland.args().u32(self.pointer)) // get_pointer
-			if self.cursorShape != 0 {
+			if self.cursorShape != 0 && !self.themed {
 				self.cursorDev = self.conn.newId((_ int, _ *wayland.Reader) => {})
 				self.conn.send(self.cursorShape, 1, wayland.args().u32(self.cursorDev).u32(self.pointer)) // get_pointer
 			}
@@ -397,13 +401,19 @@ extend WaylandPlatform {
 
 	// setShape sets a cursor-shape-v1 shape.
 	mut fn setShape(shape int) {
-		if self.cursorDev != 0 {
+		if self.themed {
+			self.setThemed(shapeNames(shape))
+		} else if self.cursorDev != 0 {
 			self.conn.send(self.cursorDev, 1, wayland.args().u32(self.enterSerial).u32(u32(shape))) // set_shape
 		}
 	}
 
 	// setCursor names the cursor (cursor-shape-v1's shapes).
 	mut fn setCursor(c Cursor) {
+		if self.themed {
+			self.setThemed(cursorNames(c))
+			return
+		}
 		if self.cursorDev == 0 {
 			return
 		}
@@ -419,6 +429,69 @@ extend WaylandPlatform {
 			ResizeUpDown => 27,
 		}
 		self.conn.send(self.cursorDev, 1, wayland.args().u32(self.enterSerial).u32(u32(shape))) // set_shape
+	}
+
+	// setThemed sets the pointer's cursor from the Xcursor theme: the
+	// first of the names it has, at the scale of the window it's over.
+	mut fn setThemed(names List<string>) {
+		if self.pointer == 0 {
+			return
+		}
+		val scale = max(1, int(math.ceil(self.over.map(w => w.scale) ?? 1.0)))
+		val key = names[0] + "@" + `${scale}`
+		if self.cursorBufs.get(key).isNone() {
+			var size = 24
+			if val Some(v) = os.env("XCURSOR_SIZE") {
+				var n = 0
+				for ch in v {
+					if ch >= '0' && ch <= '9' {
+						n = n * 10 + int(ch - '0')
+					}
+				}
+				if n > 0 {
+					size = n
+				}
+			}
+			val found = loadCursor(names, size * scale)
+			if found.isNone() {
+				return
+			}
+			val img = found.unwrap(XImage(pix: nil, w: 0, h: 0, hotX: 0, hotY: 0, nominal: 0))
+			val bytes = (img.w * img.h * 4 + 4095) / 4096 * 4096
+			val shm, ok = wayland.newShm(bytes)
+			if !ok {
+				return
+			}
+			copy(shm.mem, img.pix)
+			val pool = self.conn.newId((_ int, _ *wayland.Reader) => {})
+			self.conn.send(self.shm, 0, wayland.args().u32(pool).fd(shm.fd).i32(bytes)) // create_pool
+			val buf = self.conn.newId((_ int, _ *wayland.Reader) => {})
+			self.conn.send(pool, 0, wayland.args().u32(buf).i32(0).i32(img.w).i32(img.h).i32(img.w * 4).u32(0)) // create_buffer
+			self.conn.send(pool, 1, wayland.args()) // destroy
+			self.conn.forget(pool)
+			// The image's own scale: its nominal size over the size asked.
+			val imgScale = max(1, img.nominal / max(1, size))
+			self.cursorBufs[key] = (buf, img.hotX, img.hotY, imgScale)
+			if self.debug {
+				fmt.eprintf("gui: cursor %s from the theme, %v×%v\n", names[0], img.w, img.h)
+			}
+		}
+		if self.cursorBufs.get(key).isNone() {
+			return
+		}
+		val buf, hx, hy, sc = self.cursorBufs.get(key).unwrap((0, 0, 0, 1))
+		if self.cursorSurf == 0 {
+			self.cursorSurf = self.conn.newId((_ int, _ *wayland.Reader) => {})
+			self.conn.send(self.compositor, 0, wayland.args().u32(self.cursorSurf)) // create_surface
+		}
+		val surf = self.cursorSurf
+		self.conn.send(surf, 1, wayland.args().u32(buf).i32(0).i32(0)) // attach
+		if self.compVersion >= 3 {
+			self.conn.send(surf, 8, wayland.args().i32(sc)) // set_buffer_scale
+		}
+		self.conn.send(surf, 2, wayland.args().i32(0).i32(0).i32(1 << 20).i32(1 << 20)) // damage
+		self.conn.send(surf, 6, wayland.args()) // commit
+		self.conn.send(self.pointer, 0, wayland.args().u32(self.enterSerial).u32(surf).i32(hx / sc).i32(hy / sc)) // set_cursor
 	}
 
 	// keyboardEvent: wl_keyboard's events, to the focused window.

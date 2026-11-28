@@ -167,7 +167,11 @@ Renderers use keys to offer services, such as `html.location` and
       compositor's keymap (`gloss/sys/xkb`, dlopened libxkbcommon), with
       repeat done in the loop. Ctrl is the shortcut modifier, as Cmd is
       on macOS;
-    - cursors are named (cursor-shape-v1);
+    - cursors are named (cursor-shape-v1). Where the compositor lacks
+      that (or `GLOSS_GUI_XCURSOR` is set), they come from the Xcursor
+      theme (`xcursor_linux.gl`): `XCURSOR_THEME` and the themes it
+      inherits, in the icon directories, at the size nearest
+      `XCURSOR_SIZE` times the scale, set by `wl_pointer.set_cursor`;
     - the clipboard is the data device's selection. Copying offers UTF-8
       text from a data source; pasting reads the selection's offer
       through a pipe. A field's selection becomes the primary selection,
@@ -203,7 +207,6 @@ Renderers use keys to offer services, such as `html.location` and
 
       `GLOSS_GUI_CSD=1` forces them.
 
-    Not yet: cursor themes for compositors without cursor-shape-v1.
   - **X11.** For desktops without Wayland, `x11_linux.gl` speaks the
     X11 protocol in Gloss (`gloss/sys/x11`: the connection, its cookie
     authentication, requests, and replies matched to them by sequence
