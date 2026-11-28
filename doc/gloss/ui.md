@@ -353,6 +353,20 @@ Renderers use keys to offer services, such as `html.location` and
     `NSAccessibilityElement` subclass, and posts focus, value and layout
     changes. `GLOSS_GUI_AXDUMP=1` prints the tree as NSAccessibility
     shows it (`=act` also presses, increments and sets through it).
+  - **The menu bar.** On macOS the window has the standard menus:
+    - the app menu (About, Hide, Hide Others, Show All, Quit);
+    - Edit (Undo, Redo, Cut, Copy, Paste, Select All), whose commands
+      reach the focused control as their keys;
+    - View, where AppKit adds Enter Full Screen;
+    - Window (Minimize, Zoom, Close).
+
+    The program adds its own menus between Edit and View with
+    `useMenuBar(() => [topMenu(title, items)])`. They follow the
+    signals they read, and an item's shortcut ("⇧⌘S") works whether or
+    not the menu is open. Key events go to the menu bar first. Without
+    a native bar, the core matches the shortcuts. Fields keep an undo
+    history: typing coalesces, and ⌘Z and ⇧⌘Z step back and forth.
+    `GLOSS_GUI_MENUDUMP=1` prints the built menu bar.
   - **Running.** `gui.run(app:, title:, width:, height:)` opens a window.
     It renders with Metal on the render thread, or with the software
     renderer on the main thread (`GLOSS_GUI_SOFT=1`, or no GPU). Frames
