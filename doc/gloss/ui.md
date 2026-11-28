@@ -171,7 +171,6 @@ Renderers use keys to offer services, such as `html.location` and
       and the middle button pastes it where it's clicked;
     - drags from other programs reach `onDrop`: a `text/uri-list` as
       file paths, or text. `dragData` drags out through `start_drag`.
-      This path isn't tested automatically yet.
     - input methods speak text-input-v3. The text input is enabled
       while a field of the window has the focus, with the caret's
       rectangle for the candidate window. The input method's preedit is
@@ -261,7 +260,8 @@ Renderers use keys to offer services, such as `html.location` and
     checks both arrived. It also checks the clipboard both ways, and
     the primary selection, against wl-clipboard. An input method in
     Gloss (`linux/ime`, input-method-v2) composes and commits text into
-    a field.
+    a field. `linux/dnd`, a client that drags text or a file and takes
+    drops, checks drags into the app and out of it.
   - **Fonts on Linux.** `text_linux.gl` is the desktop's fonts, through
     `gloss/sys/fontlib`. That package dlopens FreeType, HarfBuzz and
     fontconfig when text is first measured; without them, the fonts are

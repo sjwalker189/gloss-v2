@@ -1,0 +1,188 @@
+package main
+
+// dnd is a Wayland client for drag-and-drop tests: a window that, pressed,
+// starts a drag of text ("dnd text") or of a file ("dnd files"), and takes
+// what is dropped on it, printing it ("received: ..."). It runs for a few
+// seconds.
+import (
+	"fmt"
+	"gloss/sys/wayland"
+	"os"
+	"time"
+)
+
+var c *wayland.Conn = wayland.dummy()
+var reg u32 = 0
+
+fn bind(name u32, iface string, v int) u32 {
+	val id = c.newId((_ int, _ *wayland.Reader) => {})
+	c.send(reg, 0, wayland.args().u32(name).str(iface).u32(u32(v)).u32(id))
+	return id
+}
+
+fn sync() {
+	var done = false
+	val cb = c.newId((_ int, _ *wayland.Reader) => { done = true })
+	c.send(1, 0, wayland.args().u32(cb))
+	for !done && c.err == "" {
+		c.dispatch(1000)
+	}
+}
+
+fn main() {
+	val mode = switch { case os.args().contains("files"): "files"; default: "text" }
+	val conn, err = wayland.connect()
+	if err != "" {
+		fmt.println(err)
+		return
+	}
+	c = conn
+	var compositor u32 = 0
+	var shm u32 = 0
+	var wm u32 = 0
+	var seat u32 = 0
+	var ddm u32 = 0
+	reg = c.newId((op int, r *wayland.Reader) => {
+		if op != 0 {
+			return
+		}
+		val name = r.u32()
+		val iface = r.str()
+		r.u32()
+		match iface {
+			"wl_compositor" => { compositor = bind(name, iface, 4) },
+			"wl_shm" => { shm = bind(name, iface, 1) },
+			"xdg_wm_base" => { wm = bind(name, iface, 1) },
+			"wl_seat" => { seat = bind(name, iface, 5) },
+			"wl_data_device_manager" => { ddm = bind(name, iface, 3) },
+			_ => {},
+		}
+	})
+	c.send(1, 1, wayland.args().u32(reg))
+	sync()
+	// A window, its first configure, a buffer of its size.
+	val surface = c.newId((_ int, _ *wayland.Reader) => {})
+	c.send(compositor, 0, wayland.args().u32(surface))
+	var w = 0
+	var h = 0
+	var configured = false
+	val xs = c.newId((_ int, _ *wayland.Reader) => {})
+	c.handle(xs, (op int, r *wayland.Reader) => {
+		if op == 0 {
+			c.send(xs, 4, wayland.args().u32(r.u32()))
+			configured = true
+		}
+	})
+	c.send(wm, 2, wayland.args().u32(xs).u32(surface))
+	val top = c.newId((op int, r *wayland.Reader) => {
+		if op == 0 {
+			w = r.i32()
+			h = r.i32()
+		}
+	})
+	c.send(xs, 1, wayland.args().u32(top))
+	c.send(top, 2, wayland.args().str("dnd"))
+	c.send(surface, 6, wayland.args())
+	for !configured && c.err == "" {
+		c.dispatch(1000)
+	}
+	if w <= 0 || h <= 0 {
+		w = 400
+		h = 300
+	}
+	val mem, ok = wayland.newShm(w * h * 4)
+	if ok {
+		for i in w * h {
+			mem.mem[4 * i] = 0x40
+			mem.mem[4 * i + 1] = 0xa0
+			mem.mem[4 * i + 2] = 0x40
+			mem.mem[4 * i + 3] = 0xff
+		}
+		val pool = c.newId((_ int, _ *wayland.Reader) => {})
+		c.send(shm, 0, wayland.args().u32(pool).fd(mem.fd).i32(w * h * 4))
+		val buf = c.newId((_ int, _ *wayland.Reader) => {})
+		c.send(pool, 0, wayland.args().u32(buf).i32(0).i32(w).i32(h).i32(w * 4).u32(0))
+		c.send(surface, 1, wayland.args().u32(buf).i32(0).i32(0))
+		c.send(surface, 2, wayland.args().i32(0).i32(0).i32(w).i32(h))
+		c.send(surface, 6, wayland.args())
+	}
+	// The data device: drags in, and the drag we start.
+	val dev = c.newId((_ int, _ *wayland.Reader) => {})
+	var offers Map<u32, []string> = {}
+	var current u32 = 0
+	var serial u32 = 0
+	c.handle(dev, (op int, r *wayland.Reader) => {
+		match op {
+			0 => { // data_offer
+				val id = r.u32()
+				offers[id] = []
+				c.handle(id, (op2 int, r2 *wayland.Reader) => {
+					if op2 == 0 {
+						offers[id] = append(offers.get(id) ?? [], r2.str())
+					}
+				})
+			},
+			1 => { // enter
+				serial = r.u32()
+				r.u32()
+				r.fixed()
+				r.fixed()
+				current = r.u32()
+				val types = offers.get(current) ?? []
+				val mime = switch { case types.contains("text/uri-list"): "text/uri-list"; default: "text/plain;charset=utf-8" }
+				c.send(current, 0, wayland.args().u32(serial).str(mime))
+				c.send(current, 4, wayland.args().u32(1).u32(1))
+			},
+			4 => { // drop
+				val types = offers.get(current) ?? []
+				val mime = switch { case types.contains("text/uri-list"): "text/uri-list"; default: "text/plain;charset=utf-8" }
+				val data = c.receive(current, 1, mime, 2000)
+				fmt.println("received: " + string(data))
+				c.send(current, 3, wayland.args())
+			},
+			_ => {},
+		}
+	})
+	c.send(ddm, 1, wayland.args().u32(dev).u32(seat))
+	// Pressed: start a drag.
+	val onPointer = (op int, r *wayland.Reader) => {
+		if op == 3 { // button
+			val s = r.u32()
+			r.u32()
+			r.u32()
+			if r.u32() == 1 {
+				val src = c.newId((_ int, _ *wayland.Reader) => {})
+				val payload = switch { case mode == "files": "file:///tmp/dropped%20file.txt\r\n"; default: "hello from dnd" }
+				val mime = switch { case mode == "files": "text/uri-list"; default: "text/plain;charset=utf-8" }
+				c.send(ddm, 0, wayland.args().u32(src))
+				c.send(src, 0, wayland.args().str(mime))
+				c.send(src, 2, wayland.args().u32(1))
+				c.handle(src, (op2 int, r2 *wayland.Reader) => {
+					if op2 == 1 { // send
+						r2.str()
+						wayland.writeAndClose(r2.fd(), []byte(payload))
+					}
+				})
+				c.send(dev, 0, wayland.args().u32(src).u32(surface).u32(0).u32(s))
+				fmt.println("dragging " + mode)
+			}
+		}
+	}
+	// Ids are made as they are sent: the compositor wants them in order.
+	var got = false
+	c.handle(seat, (op int, r *wayland.Reader) => {
+		if op == 0 && r.u32() & 1 != 0 && !got {
+			got = true
+			val ptr = c.newId(onPointer)
+			c.send(seat, 0, wayland.args().u32(ptr))
+		}
+	})
+	sync()
+	val start = time.now()
+	for time.since(start).seconds() < 8 && c.err == "" {
+		c.dispatch(100)
+	}
+	if c.err != "" {
+		fmt.println(c.err)
+	}
+}
