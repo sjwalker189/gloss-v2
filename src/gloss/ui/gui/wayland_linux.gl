@@ -36,6 +36,8 @@ struct WaylandPlatform {
 	seat        u32
 	cursorShape u32
 	decorations u32
+	fractions   u32 // wp_fractional_scale_manager_v1
+	viewporter  u32
 	outputs     Map<u32, int> // wl_output objects, and their scales
 	pointer     u32
 	keyboard    u32
@@ -91,7 +93,9 @@ struct WlWindow {
 	height      int
 	pendingW    int
 	pendingH    int
-	scale       int
+	scale       f64
+	fraction    f64 // wp_fractional_scale_v1's preferred scale (0: none)
+	viewport    u32 // its wp_viewport, which shows the buffer at its size in points
 	preferred   int // preferred_buffer_scale (0: none sent)
 	entered     List<u32>
 	configured  bool
@@ -143,7 +147,7 @@ fn newWaylandPlatform() ?Platform {
 		return None
 	}
 	val libs, ok = xkb.load()
-	val p = &WaylandPlatform(conn: conn, compositor: 0, compVersion: 0, shm: 0, wmBase: 0, seat: 0, cursorShape: 0, decorations: 0, outputs: {},
+	val p = &WaylandPlatform(conn: conn, compositor: 0, compVersion: 0, shm: 0, wmBase: 0, seat: 0, cursorShape: 0, decorations: 0, fractions: 0, viewporter: 0, outputs: {},
 		pointer: 0, keyboard: 0, cursorDev: 0, xkbLibs: switch { case ok: Some(libs); default: None }, keymap: None, windows: [], over: None, focus: None,
 		px: 0, py: 0, enterSerial: 0, buttons: 0, scrolling: false, repeatRate: 25, repeatDelay: 600, repeatKey: 0, repeatAt: 0, start: time.now(),
 		debug: os.env("GLOSS_GUI_DEBUG").isSome(), serial: 0, data: newData(),
@@ -219,6 +223,8 @@ extend WaylandPlatform {
 					self.outputs[id] = 1
 				},
 				"wp_cursor_shape_manager_v1" => { self.cursorShape = self.bind(reg, name, iface, 1, (_ int, _ *wayland.Reader) => {}) },
+				"wp_fractional_scale_manager_v1" => { self.fractions = self.bind(reg, name, iface, 1, (_ int, _ *wayland.Reader) => {}) },
+				"wp_viewporter" => { self.viewporter = self.bind(reg, name, iface, 1, (_ int, _ *wayland.Reader) => {}) },
 				"zxdg_decoration_manager_v1" => { self.decorations = self.bind(reg, name, iface, 1, (_ int, _ *wayland.Reader) => {}) },
 				"zwp_text_input_manager_v3" => { self.ime.manager = self.bind(reg, name, iface, 1, (_ int, _ *wayland.Reader) => {}) },
 				"wl_data_device_manager" => { self.data.manager = self.bind(reg, name, iface, min(v, 3), (_ int, _ *wayland.Reader) => {}) },
@@ -555,11 +561,24 @@ extend WaylandPlatform {
 		val csd = &CsdState(on: ui.signal(forced || self.decorations == 0), maximized: ui.signal(false), title: o.title, titleBar: o.titleBar,
 			minimize: () => {}, maximize: () => {}, close: () => {})
 		val a = mountWith(csdFrame(app, csd), f64(wd), f64(ht), 1, Options(theme: light, fonts: None, clipboard: Some(Clipboard(&WaylandClipboard(p: self))), followSystem: false))
-		val w = &WlWindow(p: self, app: a, surface: 0, xdgSurface: 0, toplevel: 0, width: wd, height: ht, pendingW: 0, pendingH: 0, scale: 1, preferred: 0,
+		val w = &WlWindow(p: self, app: a, surface: 0, xdgSurface: 0, toplevel: 0, width: wd, height: ht, pendingW: 0, pendingH: 0, scale: 1, fraction: 0, viewport: 0, preferred: 0,
 			entered: [], configured: false, closed: false, fullscreen: false, pendingFull: false, frameWait: false, buffers: [], cursor: Cursor.Default,
 			primary: primary, first: true, csd: csd, pendingMax: false, edge: 0, cursorStale: false, inflight: None, title: o.title, lastW: 0, selected: "")
 		w.surface = self.conn.newId((op int, r *wayland.Reader) => w.surfaceEvent(op, r))
 		self.conn.send(self.compositor, 0, wayland.args().u32(w.surface)) // create_surface
+		// Fractional scales (125%, 150%): drawn at that scale, shown at the
+		// window's size in points by a viewport.
+		if self.fractions != 0 && self.viewporter != 0 {
+			val fs = self.conn.newId((op int, r *wayland.Reader) => {
+				if op == 0 { // preferred_scale, in 120ths
+					w.fraction = f64(r.u32()) / 120
+					w.app.screen.dirty = true
+				}
+			})
+			self.conn.send(self.fractions, 1, wayland.args().u32(fs).u32(w.surface)) // get_fractional_scale
+			w.viewport = self.conn.newId((_ int, _ *wayland.Reader) => {})
+			self.conn.send(self.viewporter, 1, wayland.args().u32(w.viewport).u32(w.surface)) // get_viewport
+		}
 		w.xdgSurface = self.conn.newId((op int, r *wayland.Reader) => {
 			if op == 0 { // configure(serial)
 				val serial = r.u32()
@@ -926,15 +945,18 @@ extend WlWindow {
 	}
 
 	// wantedScale is the scale to draw at.
-	fn wantedScale() int {
+	fn wantedScale() f64 {
+		if self.fraction > 0 {
+			return self.fraction
+		}
 		if self.preferred > 0 {
-			return self.preferred
+			return f64(self.preferred)
 		}
 		var s = 1
 		for o in self.entered {
 			s = max(s, self.p.outputs.get(o) ?? 1)
 		}
-		return s
+		return f64(s)
 	}
 
 	// serve: its size and scale, the interface's state and wake, and a
@@ -943,8 +965,8 @@ extend WlWindow {
 		val a = self.app
 		self.scale = self.wantedScale()
 		val aw, ah, as_ = a.size()
-		if f64(self.width) != aw || f64(self.height) != ah || f64(self.scale) != as_ {
-			a.resize(f64(self.width), f64(self.height), f64(self.scale))
+		if f64(self.width) != aw || f64(self.height) != ah || self.scale != as_ {
+			a.resize(f64(self.width), f64(self.height), self.scale)
 		}
 		// Over a hidden or transparent title bar's content: the buttons'
 		// height.
@@ -1024,8 +1046,14 @@ extend WlWindow {
 		val buf = self.buffers[b]
 		val conn = self.p.conn
 		conn.send(self.surface, 1, wayland.args().u32(buf.id).i32(0).i32(0)) // attach
-		if self.p.compVersion >= 3 {
-			conn.send(self.surface, 8, wayland.args().i32(self.scale)) // set_buffer_scale
+		if self.viewport != 0 {
+			// The buffer at scale 1, shown at the window's size.
+			if self.p.compVersion >= 3 {
+				conn.send(self.surface, 8, wayland.args().i32(1)) // set_buffer_scale
+			}
+			conn.send(self.viewport, 2, wayland.args().i32(self.width).i32(self.height)) // set_destination
+		} else if self.p.compVersion >= 3 {
+			conn.send(self.surface, 8, wayland.args().i32(int(self.scale))) // set_buffer_scale
 		}
 		if self.p.compVersion >= 4 {
 			conn.send(self.surface, 9, wayland.args().i32(0).i32(0).i32(buf.w).i32(buf.h)) // damage_buffer

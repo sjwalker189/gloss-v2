@@ -156,7 +156,10 @@ Renderers use keys to offer services, such as `html.location` and
       where it offers them;
     - frames come from the software renderer, converted to ARGB8888 in
       `wl_shm` buffers, one frame per frame callback;
-    - the scale is the surface's `preferred_buffer_scale`, or the
+    - the scale is the compositor's preferred fractional scale
+      (wp_fractional_scale_v1). The frame is drawn at that scale and
+      shown at the window's size in points by a viewport (wp_viewporter).
+      Without those, it's the surface's `preferred_buffer_scale`, or the
       largest scale of its outputs;
     - the seat's pointer and keyboard go to the window they're over or
       focused on. Wheels and touchpads send wheel phases (finger
@@ -200,8 +203,7 @@ Renderers use keys to offer services, such as `html.location` and
 
       `GLOSS_GUI_CSD=1` forces them.
 
-    Not yet: fractional scaling, and cursor themes for compositors
-    without cursor-shape-v1.
+    Not yet: cursor themes for compositors without cursor-shape-v1.
   - **X11.** For desktops without Wayland, `x11_linux.gl` speaks the
     X11 protocol in Gloss (`gloss/sys/x11`: the connection, its cookie
     authentication, requests, and replies matched to them by sequence
