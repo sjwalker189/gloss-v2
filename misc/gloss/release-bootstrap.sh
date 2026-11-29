@@ -3,24 +3,30 @@
 # Use of this source code is governed by a BSD-style
 # license that can be found in the LICENSE file.
 
-# release-bootstrap.sh publishes bootstrap toolchains, the ones
-# misc/gloss/bootstrap.sh makes, as a GitHub release, so that install.sh
-# can fetch one on a machine that has no Gloss (misc/gloss/fetch-bootstrap.sh).
+# release-bootstrap.sh publishes a Gloss release: the toolchain of HEAD,
+# which must be committed and pushed, for each platform Gloss supports
+# (darwin/arm64, linux/arm64, linux/amd64), as the release
+# bootstrap-<yyyymmdd>-<commit>. install.sh fetches its bootstrap
+# toolchains on a machine that has no Gloss (misc/gloss/fetch-bootstrap.sh).
 #
-#	misc/gloss/release-bootstrap.sh
+#	misc/gloss/release-bootstrap.sh          # built natively, by GitHub Actions
+#	misc/gloss/release-bootstrap.sh -local   # cross-built here
 #
-# It builds the toolchain of HEAD, which must be committed and pushed, for
-# each platform Gloss supports, and uploads gloss-bootstrap-<goos>-<goarch>.tar.gz
-# and SHA256SUMS to the release bootstrap-<yyyymmdd>-<commit>. It needs gh,
-# signed in to the repository ($GLOSS_BOOTSTRAP_REPO, default
-# sjwalker189/gloss-v2).
+# By default it runs the release workflow (.github/workflows/release.yml)
+# on HEAD's branch and waits for it: each platform is built, tested and
+# packaged on a machine of its own, from the newest release's bootstrap.
+# A change that release can't build (the compiler's, or the std's it
+# uses) needs -local first: it builds the bootstrap toolchains with this
+# checkout's installed one, for every platform, and uploads them alone.
+# Both need gh, signed in to the repository ($GLOSS_BOOTSTRAP_REPO,
+# default sjwalker189/gloss-v2).
 set -e
 GOROOT=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
 export GOROOT
 repo=${GLOSS_BOOTSTRAP_REPO:-sjwalker189/gloss-v2}
 platforms="darwin/arm64 linux/arm64 linux/amd64"
 cd "$GOROOT"
-if [ -n "$(git status --porcelain)" ]; then
+if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
 	echo "release-bootstrap.sh: the tree has uncommitted changes" >&2
 	exit 2
 fi
@@ -29,19 +35,33 @@ if [ -z "$(git branch -r --contains "$commit")" ]; then
 	echo "release-bootstrap.sh: HEAD ($commit) is not pushed" >&2
 	exit 2
 fi
+
+if [ "$1" != "-local" ]; then
+	branch=$(git rev-parse --abbrev-ref HEAD)
+	if [ "$(git rev-parse "origin/$branch" 2>/dev/null)" != "$commit" ]; then
+		echo "release-bootstrap.sh: HEAD is not origin/$branch's head, which the workflow builds" >&2
+		exit 2
+	fi
+	gh workflow run release.yml -R "$repo" --ref "$branch"
+	sleep 5
+	run=$(gh run list -R "$repo" --workflow release.yml --branch "$branch" --limit 1 --json databaseId --jq '.[0].databaseId')
+	echo "release-bootstrap.sh: running https://github.com/$repo/actions/runs/$run"
+	gh run watch "$run" -R "$repo" --exit-status
+	echo "release-bootstrap.sh: published $(gh release list -R "$repo" --limit 1 --json tagName --jq '.[0].tagName')"
+	exit 0
+fi
+
 tag=bootstrap-$(date -u +%Y%m%d)-$(git rev-parse --short=10 HEAD)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-
 for p in $platforms; do
 	name=gloss-bootstrap-${p%/*}-${p#*/}
 	misc/gloss/bootstrap.sh "$work/$name" "$p"
 	tar -C "$work" -czf "$work/$name.tar.gz" "$name"
 done
 (cd "$work" && shasum -a 256 ./*.tar.gz | sed 's| \./| |' >SHA256SUMS)
-
 gh release create "$tag" -R "$repo" --target "$commit" \
 	--title "Bootstrap toolchain $tag" \
-	--notes "Gloss toolchains built from $commit, for misc/gloss/install.sh on a machine with no Gloss (misc/gloss/fetch-bootstrap.sh)." \
+	--notes "Gloss toolchains cross-built from $commit, for misc/gloss/install.sh on a machine with no Gloss (misc/gloss/fetch-bootstrap.sh)." \
 	"$work"/*.tar.gz "$work/SHA256SUMS"
 echo "release-bootstrap.sh: published $tag"

@@ -24,6 +24,17 @@ runtime and libraries.
 
 You don't need Go or a C compiler. Gloss builds itself.
 
+To use Gloss without building it, download a release instead: each has
+`gloss-<tag>-<os>-<arch>.tar.gz` for macOS arm64, Linux amd64 and Linux
+arm64, built and tested on that platform. Unpack it anywhere and put
+`gloss/bin` on your PATH (no `GOROOT` needed):
+
+```sh
+gh release download -R sjwalker189/gloss-v2 -p 'gloss-*-linux-amd64.tar.gz' -p SHA256SUMS
+grep linux-amd64 SHA256SUMS | grep -v bootstrap | sha256sum -c -
+tar -xzf gloss-*-linux-amd64.tar.gz && export PATH=$PWD/gloss/bin:$PATH
+```
+
 ### 2. Clone and build
 
 ```sh
@@ -35,7 +46,7 @@ misc/gloss/install.sh
 
 Because Gloss is written in Gloss, a Gloss toolchain has to build it. On a
 fresh checkout, `install.sh` downloads one for your machine from the newest
-`bootstrap-*` release, checks it against the release's `SHA256SUMS`, and
+`bootstrap-*` (or `v*`) release, checks it against the release's `SHA256SUMS`, and
 caches it in `~/.cache/gloss`. It then builds this tree's toolchain twice:
 once with the downloaded toolchain, then again with that result. It
 installs the second build into `bin/gloss` and `pkg/tool/<os>_<arch>/`
@@ -141,10 +152,15 @@ compile times before and after.
   `tree-sitter-gloss: ...`.
 - **Gloss is implemented in Gloss.** Don't add Go source, or forward Gloss
   code to Go code to save effort.
-- **Bootstrap releases:** if the compiler's own source starts using a
-  feature that the current bootstrap toolchain can't compile, publish a
-  new bootstrap after pushing: `misc/gloss/release-bootstrap.sh`. If you
-  skip this, fresh checkouts fail to build.
+- **Releases:** `misc/gloss/release-bootstrap.sh` (after pushing) runs
+  the release workflow (`.github/workflows/release.yml`): GitHub Actions
+  builds the toolchain natively on macOS arm64, Linux amd64 and Linux
+  arm64, runs the language and unit tests on each, and
+  publishes one release of all three. Pushing a `v*` tag does the same.
+  Each platform builds from the newest release, so if the compiler's own
+  source starts using a feature that release can't compile, publish a
+  cross-built bootstrap first, `misc/gloss/release-bootstrap.sh -local`,
+  then the release. If you skip this, fresh checkouts fail to build.
 
 ### Troubleshooting
 
