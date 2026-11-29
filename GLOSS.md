@@ -227,6 +227,7 @@ layer between Gloss and Go):
 | Struct embedding | a named field, and spread (`T(...base, x: 1)`) to copy fields; interface embedding stays |
 | Composite literals `T{...}` | `T(...)`, `{f: v}`, `[...]`, `{k: v}` |
 | `func` | `fn` |
+| `//go:build` constraints | `#build linux && arm64`, before the file's code |
 | Capitalized names for exporting | `pub` |
 
 Test functions are `pub fn testName(t *testing.T)` (or

@@ -110,9 +110,13 @@ module.exports = grammar(Go, {
     // A Gloss file holds declarations only (Go's grammar also accepts
     // statements, which would make `fn (r T) map[...]` ambiguous).
     source_file: $ => seq(
+      optional(seq($.build_constraint, terminator)),
       repeat(seq(choice($._top_level_declaration, $._declaration), terminator)),
       optional(choice($._top_level_declaration, $._declaration)),
     ),
+
+    // The file's build constraint, before its code: #build linux && arm64.
+    build_constraint: _ => token(seq('#build', /[ \t][^\n]*/)),
 
     // Types are declared keyword first, with their methods in their
     // braces: struct T { ... }; fn (r T) m() is gone.

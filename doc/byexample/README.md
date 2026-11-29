@@ -18,7 +18,7 @@ The generated static site is in `site/` (open `site/index.html`).
   that isn't built yet, and is shown as a note.
 - An example with a `future.txt` file shows a planned feature. It is not
   run: `future.txt` holds its expected output, and its `.gl` files start
-  with `//go:build ignore` so today's toolchain skips them. The index
+  with `#build ignore` so today's toolchain skips them. The index
   tags these pages "Planned".
 
 With the Gloss toolchain on your `PATH`:

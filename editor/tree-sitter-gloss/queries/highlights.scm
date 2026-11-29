@@ -218,6 +218,8 @@
   name: (field_identifier) @variable.member)
 
 ; Comments
+(build_constraint) @keyword.directive
+
 (comment) @comment @spell
 
 ; Doc Comments
