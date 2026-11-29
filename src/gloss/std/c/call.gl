@@ -1,0 +1,708 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+#build (darwin && arm64) || (linux && (arm64 || amd64))
+
+package c
+
+import (
+	"gloss/std/reflect"
+	"gloss/sys/ffi"
+	"math"
+	"runtime"
+	"sync"
+	"unsafe"
+)
+
+// Foreign calls as the platform's C makes them. The compiler gives each
+// foreign function a body that fills a Gloss_Call with its arguments in
+// order (Gloss_put), calls (Gloss_do), and reads the result
+// (Gloss_result); an export fn's wrapper reads its arguments from a
+// Gloss_Frame (Gloss_param) and returns through it (Gloss_return).
+//
+// Arguments go as C's calling conventions put them: integers and
+// pointers in integer registers (8 on arm64, 6 on amd64), floats in
+// floating-point ones (8), the rest on the stack, in 8-byte slots (on
+// Apple's arm64 at their natural alignment, packed). Structs by value:
+//
+//   - arm64: a homogeneous float aggregate (up to four floats or doubles)
+//     in floating-point registers, one per member; anything else up to 16
+//     bytes in one or two integer registers; larger structs as a pointer
+//     to a copy. A larger struct result is written where R8 points.
+//   - amd64: up to 16 bytes, each eightbyte in an integer register, or a
+//     floating-point one if all it holds is floats; larger structs on the
+//     stack. A larger struct result is written where a hidden first
+//     argument points.
+//
+// A struct that doesn't fit the registers left goes on the stack whole.
+
+const arm64 = runtime.GOARCH == "arm64"
+const appleStack = runtime.GOOS == "darwin" && runtime.GOARCH == "arm64"
+
+fn intRegs() int {
+	return switch { case arm64: 8; default: 6 }
+}
+
+// A Gloss_Call is a foreign call being made: gloss_ffiCall2's struct
+// (its first fields, laid out as the runtime's trampoline reads them),
+// then where the arguments have got to.
+pub struct Gloss_Call {
+	fn_ uintptr
+	x   [8]uintptr
+	d   [8]f64
+	r   [2]uintptr
+	f   [4]f64
+	x8  uintptr
+	n   uintptr
+	stk uintptr
+
+	nx    int
+	nd    int
+	stack []byte
+	keep  List<any>      // what the call's pointers point to
+	ret   unsafe.Pointer // where a struct result in memory goes
+}
+
+// Gloss_newCall starts a call. It is on the heap: a callback during the
+// call may move the goroutine's stack.
+pub fn Gloss_newCall() *Gloss_Call {
+	return &Gloss_Call()
+}
+
+// A Shape is how C passes a struct type.
+struct Shape {
+	size   int
+	align  int
+	hfa    int      // arm64: how many members, if it's a homogeneous float aggregate
+	hfaF32 bool     // and whether they're floats (not doubles)
+	sse    [2]bool  // amd64: which eightbytes go in floating-point registers
+	memory bool     // passed by reference (arm64) or on the stack (amd64), returned in memory
+}
+
+// A Leaf is a number in a struct: where it is, its size, and whether
+// it's a float.
+struct Leaf {
+	off   int
+	size  int
+	float bool
+}
+
+fn leaves(t reflect.Type, base int, out *List<Leaf>) {
+	switch t.kind() {
+	case reflect.Struct:
+		for i in t.numField() {
+			val f = t.field(i)
+			leaves(f.Type, base + int(f.Offset), out)
+		}
+	case reflect.array:
+		val e = t.elem()
+		for i in t.len() {
+			leaves(e, base + i * int(e.size()), out)
+		}
+	case reflect.f32, reflect.f64:
+		out.push(Leaf(off: base, size: int(t.size()), float: true))
+	default:
+		out.push(Leaf(off: base, size: int(t.size()), float: false))
+	}
+}
+
+var shapes = sync.guard<Map<reflect.Type, Shape>>({})
+
+fn shapeOf(t reflect.Type) Shape {
+	val cached, ok = shapes.with((m *Map<reflect.Type, Shape>) => {
+		if val got, found = (*m)[t]; found {
+			return (got, true)
+		}
+		return (Shape(), false)
+	})
+	if ok {
+		return cached
+	}
+	var ls List<Leaf> = []
+	leaves(t, 0, &ls)
+	val size = int(t.size())
+	var s = Shape(size: size, align: int(t.align()), hfa: 0, hfaF32: false, sse: [false, false], memory: false)
+	if arm64 {
+		var same = len(ls) >= 1 && len(ls) <= 4
+		for l in ls {
+			if !l.float || l.size != ls[0].size {
+				same = false
+			}
+		}
+		if same {
+			s.hfa = len(ls)
+			s.hfaF32 = ls[0].size == 4
+		} else {
+			s.memory = size > 16
+		}
+	} else {
+		s.memory = size > 16
+		for i in 2 {
+			var all = true
+			var any_ = false
+			for l in ls {
+				if l.off / 8 == i {
+					any_ = true
+					all = all && l.float
+				}
+			}
+			s.sse[i] = any_ && all
+		}
+	}
+	shapes.change((m *Map<reflect.Type, Shape>) => {
+		(*m)[t] = s
+	})
+	return s
+}
+
+fn isStruct<T any>() bool {
+	val k = reflect.typeFor<T>().kind()
+	return k == reflect.Struct
+}
+
+// The kinds of scalar C value.
+const kInt = 0
+const kF64 = 1
+const kF32 = 2
+const kStr = 3
+const kBool = 4
+
+fn kindOf<T any>() int {
+	var zero T
+	switch typeof(zero) {
+	case f64:
+		return kF64
+	case f32:
+		return kF32
+	case Cstring:
+		return kStr
+	case bool:
+		return kBool
+	default:
+	}
+	return kInt
+}
+
+var escapes = false
+var escapeSink any = nil
+
+// bitsOf returns the bits of the integer or pointer x, zero-extended.
+fn bitsOf<T any>(x *T) uintptr {
+	unsafe {
+		val p = unsafe.Pointer(x)
+		return switch unsafe.sizeof(*x) {
+		case 1: uintptr(*(*u8)(p))
+		case 2: uintptr(*(*u16)(p))
+		case 4: uintptr(*(*u32)(p))
+		default: *(*uintptr)(p)
+		}
+	}
+}
+
+// setBits sets the integer or pointer at x from bits.
+fn setBits<T any>(x *T, bits uintptr) {
+	unsafe {
+		val p = unsafe.Pointer(x)
+		switch unsafe.sizeof(*x) {
+		case 1:
+			*(*u8)(p) = u8(bits)
+		case 2:
+			*(*u16)(p) = u16(bits)
+		case 4:
+			*(*u32)(p) = u32(bits)
+		default:
+			*(*uintptr)(p) = bits
+		}
+	}
+}
+
+fn f32Bits(f f32) f64 {
+	return math.float64frombits(u64(math.float32bits(f)))
+}
+
+extend Gloss_Call {
+	// stackPut puts size bytes of b on the stack, aligned to align.
+	mut fn stackPut(b []byte, align int) {
+		var a = switch { case appleStack: max(align, 1); default: 8 }
+		if !appleStack && align > 8 {
+			a = align
+		}
+		for len(self.stack) % a != 0 {
+			self.stack = append(self.stack, 0)
+		}
+		self.stack = append(self.stack, b...)
+		if !appleStack {
+			for len(self.stack) % 8 != 0 {
+				self.stack = append(self.stack, 0)
+			}
+		}
+	}
+
+	mut fn stackWord(bits uintptr, size int) {
+		var b [8]byte
+		for i in 8 {
+			b[i] = byte(bits >> (8 * i))
+		}
+		self.stackPut(b[:size], size)
+	}
+
+	mut fn int(bits uintptr, size int) {
+		if self.nx < intRegs() {
+			self.x[self.nx] = bits
+			self.nx++
+		} else {
+			self.stackWord(bits, size)
+		}
+	}
+
+	mut fn float(d f64, size int) {
+		if self.nd < 8 {
+			self.d[self.nd] = d
+			self.nd++
+		} else {
+			self.stackWord(uintptr(math.float64bits(d)), size)
+		}
+	}
+
+	// structArg passes the struct of shape s at p.
+	mut fn structArg(p unsafe.Pointer, s Shape) {
+		val b = unsafe.slice((*byte)(p), s.size)
+		if arm64 {
+			if s.hfa > 0 {
+				if self.nd + s.hfa <= 8 {
+					for i in s.hfa {
+						unsafe {
+							if s.hfaF32 {
+								self.d[self.nd] = f32Bits(*(*f32)(unsafe.add(p, i * 4)))
+							} else {
+								self.d[self.nd] = *(*f64)(unsafe.add(p, i * 8))
+							}
+						}
+						self.nd++
+					}
+					return
+				}
+				self.nd = 8
+				self.stackPut(b, s.align)
+				return
+			}
+			if s.memory {
+				val copy_ = append([]byte([]), b...)
+				self.keep.push(copy_)
+				self.int(uintptr(unsafe.Pointer(&copy_[0])), 8)
+				return
+			}
+			val words = (s.size + 7) / 8
+			if self.nx + words <= 8 {
+				for i in words {
+					self.x[self.nx] = wordAt(b, i)
+					self.nx++
+				}
+				return
+			}
+			self.nx = 8
+			self.stackPut(b, max(s.align, 8))
+			return
+		}
+		// amd64
+		if !s.memory {
+			val words = (s.size + 7) / 8
+			var ni = 0
+			var nf = 0
+			for i in words {
+				if s.sse[i] {
+					nf++
+				} else {
+					ni++
+				}
+			}
+			if self.nx + ni <= 6 && self.nd + nf <= 8 {
+				for i in words {
+					if s.sse[i] {
+						self.d[self.nd] = math.float64frombits(u64(wordAt(b, i)))
+						self.nd++
+					} else {
+						self.x[self.nx] = wordAt(b, i)
+						self.nx++
+					}
+				}
+				return
+			}
+		}
+		self.stackPut(b, max(s.align, 8))
+	}
+}
+
+// wordAt returns eightbyte i of b, zero-padded.
+fn wordAt(b []byte, i int) uintptr {
+	var w uintptr = 0
+	for j in 8 {
+		if 8 * i + j < len(b) {
+			w |= uintptr(b[8 * i + j]) << (8 * j)
+		}
+	}
+	return w
+}
+
+// Gloss_put passes the next argument, x.
+pub fn Gloss_put<T any>(call *Gloss_Call, x T) {
+	// What x points to must be on the heap, as cgo's arguments are: C
+	// may keep the pointer while Gloss code runs (a callback), which can
+	// move a goroutine's stack. (escapes is never true; the compiler
+	// can't tell.)
+	if escapes {
+		escapeSink = x
+	}
+	if isStruct<T>() {
+		val cp = &x
+		call.keep.push(cp)
+		call.structArg(unsafe.Pointer(cp), shapeOf(reflect.typeFor<T>()))
+		return
+	}
+	var v = x
+	switch kindOf<T>() {
+	case kF64:
+		unsafe {
+			call.float(*(*f64)(unsafe.Pointer(&v)), 8)
+		}
+	case kF32:
+		unsafe {
+			call.float(f32Bits(*(*f32)(unsafe.Pointer(&v))), 4)
+		}
+	case kStr:
+		val s = *(*Cstring)(unsafe.Pointer(&v))
+		val b = ffi.cstring(string(s))
+		call.keep.push(b)
+		call.int(uintptr(unsafe.Pointer(&b[0])), 8)
+	case kBool:
+		call.int(bitsOf(&v) & 1, 1)
+	default:
+		call.int(bitsOf(&v), int(unsafe.sizeof(v)))
+	}
+}
+
+// Gloss_prepare readies call for a result of type R: a struct returned
+// in memory gets its buffer.
+pub fn Gloss_prepare<R any>(call *Gloss_Call) {
+	if !isStruct<R>() || !shapeOf(reflect.typeFor<R>()).memory {
+		return
+	}
+	val buf = &R()
+	call.keep.push(buf)
+	call.ret = unsafe.Pointer(buf)
+	if arm64 {
+		call.x8 = uintptr(call.ret)
+	} else {
+		call.x[0] = uintptr(call.ret)
+		call.nx = 1
+	}
+}
+
+// Gloss_do calls the foreign function s.
+pub fn Gloss_do(s *Gloss_Sym, call *Gloss_Call) {
+	if s.addr == 0 {
+		panic("foreign function " + s.name + ": " + s.err)
+	}
+	call.fn_ = s.addr
+	call.n = uintptr(len(call.stack))
+	if len(call.stack) > 0 {
+		call.stk = uintptr(unsafe.Pointer(&call.stack[0]))
+	}
+	ffi.callRaw2(unsafe.Pointer(call))
+	runtime.KeepAlive(call)
+}
+
+// Gloss_result returns the call's result, as an R.
+pub fn Gloss_result<R any>(call *Gloss_Call) R {
+	var out R
+	resultInto(&out, call.r, call.f, call.ret)
+	return out
+}
+
+// resultInto sets *out from the registers C returned in (or the memory
+// it wrote).
+fn resultInto<R any>(out *R, r [2]uintptr, f [4]f64, mem unsafe.Pointer) {
+	if isStruct<R>() {
+		val s = shapeOf(reflect.typeFor<R>())
+		val dst = unsafe.slice((*byte)(unsafe.Pointer(out)), s.size)
+		if s.memory {
+			copy(dst, unsafe.slice((*byte)(mem), s.size))
+			return
+		}
+		if arm64 && s.hfa > 0 {
+			for i in s.hfa {
+				unsafe {
+					if s.hfaF32 {
+						*(*f32)(unsafe.add(unsafe.Pointer(out), i * 4)) = math.float32frombits(u32(math.float64bits(f[i])))
+					} else {
+						*(*f64)(unsafe.add(unsafe.Pointer(out), i * 8)) = f[i]
+					}
+				}
+			}
+			return
+		}
+		var ri = 0
+		var fi = 0
+		for i in (s.size + 7) / 8 {
+			var w uintptr
+			if !arm64 && s.sse[i] {
+				w = uintptr(math.float64bits(f[fi]))
+				fi++
+			} else {
+				w = r[ri]
+				ri++
+			}
+			for j in 8 {
+				if 8 * i + j < s.size {
+					dst[8 * i + j] = byte(w >> (8 * j))
+				}
+			}
+		}
+		return
+	}
+	unsafe {
+		val p = unsafe.Pointer(out)
+		switch kindOf<R>() {
+		case kF64:
+			*(*f64)(p) = f[0]
+		case kF32:
+			*(*f32)(p) = math.float32frombits(u32(math.float64bits(f[0])))
+		case kStr:
+			*(*Cstring)(p) = Cstring(ffi.goString(r[0]))
+		case kBool:
+			*(*bool)(p) = r[0] & 0xff != 0
+		default:
+			setBits(out, r[0])
+		}
+	}
+}
+
+// Calls from C: an export fn's C function reads its arguments from a
+// Gloss_Frame, C's registers and stack, as C put them.
+
+// A Gloss_Frame is a call from C to an export fn: C's registers, and how
+// far its arguments have been read.
+pub struct Gloss_Frame {
+	f    *ffi.Frame
+	nx   int
+	nd   int
+	soff int            // how far into C's stack arguments
+	ret  unsafe.Pointer // where a struct result in memory goes
+}
+
+extend Gloss_Frame {
+	// stackAt returns where the next stack argument of size bytes,
+	// aligned to align, is.
+	mut fn stackAt(size, align int) unsafe.Pointer {
+		var a = switch { case appleStack: max(align, 1); default: max(align, 8) }
+		for self.soff % a != 0 {
+			self.soff++
+		}
+		val p = unsafe.add(unsafe.Pointer(self.f.sp), self.soff)
+		self.soff += size
+		if !appleStack {
+			for self.soff % 8 != 0 {
+				self.soff++
+			}
+		}
+		return p
+	}
+
+	mut fn int(size int) uintptr {
+		if self.nx < intRegs() {
+			val x = self.f.x[self.nx]
+			self.nx++
+			return x
+		}
+		val p = self.stackAt(size, size)
+		return *(*uintptr)(p)
+	}
+
+	mut fn float(size int) f64 {
+		if self.nd < 8 {
+			val d = self.f.d[self.nd]
+			self.nd++
+			return d
+		}
+		val p = self.stackAt(size, size)
+		unsafe {
+			if size == 4 {
+				return f32Bits(*(*f32)(p))
+			}
+			return *(*f64)(p)
+		}
+	}
+
+	// structParam copies the next argument, a struct of shape s, to p.
+	mut fn structParam(p unsafe.Pointer, s Shape) {
+		val dst = unsafe.slice((*byte)(p), s.size)
+		val fromStack = (src unsafe.Pointer) => {
+			copy(dst, unsafe.slice((*byte)(src), s.size))
+		}
+		if arm64 {
+			if s.hfa > 0 {
+				if self.nd + s.hfa <= 8 {
+					for i in s.hfa {
+						unsafe {
+							if s.hfaF32 {
+								*(*f32)(unsafe.add(p, i * 4)) = math.float32frombits(u32(math.float64bits(self.f.d[self.nd])))
+							} else {
+								*(*f64)(unsafe.add(p, i * 8)) = self.f.d[self.nd]
+							}
+						}
+						self.nd++
+					}
+					return
+				}
+				self.nd = 8
+				fromStack(self.stackAt(s.size, s.align))
+				return
+			}
+			if s.memory {
+				fromStack(unsafe.Pointer(self.int(8)))
+				return
+			}
+			val words = (s.size + 7) / 8
+			if self.nx + words <= 8 {
+				for i in words {
+					putWord(dst, i, self.f.x[self.nx])
+					self.nx++
+				}
+				return
+			}
+			self.nx = 8
+			fromStack(self.stackAt(s.size, max(s.align, 8)))
+			return
+		}
+		if !s.memory {
+			val words = (s.size + 7) / 8
+			var ni = 0
+			var nf = 0
+			for i in words {
+				if s.sse[i] {
+					nf++
+				} else {
+					ni++
+				}
+			}
+			if self.nx + ni <= 6 && self.nd + nf <= 8 {
+				for i in words {
+					if s.sse[i] {
+						putWord(dst, i, uintptr(math.float64bits(self.f.d[self.nd])))
+						self.nd++
+					} else {
+						putWord(dst, i, self.f.x[self.nx])
+						self.nx++
+					}
+				}
+				return
+			}
+		}
+		fromStack(self.stackAt(s.size, max(s.align, 8)))
+	}
+}
+
+fn putWord(dst []byte, i int, w uintptr) {
+	for j in 8 {
+		if 8 * i + j < len(dst) {
+			dst[8 * i + j] = byte(w >> (8 * j))
+		}
+	}
+}
+
+// Gloss_frame starts reading a call from C to an export fn returning R
+// (on amd64, a struct result in memory takes the first argument).
+pub fn Gloss_frame<R any>(f *ffi.Frame) *Gloss_Frame {
+	val fr = &Gloss_Frame(f: f, nx: 0, nd: 0, soff: 0, ret: nil)
+	if isStruct<R>() && shapeOf(reflect.typeFor<R>()).memory {
+		if arm64 {
+			fr.ret = unsafe.Pointer(f.x8)
+		} else {
+			fr.ret = unsafe.Pointer(f.x[0])
+			fr.nx = 1
+		}
+	}
+	return fr
+}
+
+// Gloss_param reads the next argument of a call from C, as a T.
+pub fn Gloss_param<T any>(fr *Gloss_Frame) T {
+	var out T
+	if isStruct<T>() {
+		fr.structParam(unsafe.Pointer(&out), shapeOf(reflect.typeFor<T>()))
+		return out
+	}
+	unsafe {
+		val p = unsafe.Pointer(&out)
+		switch kindOf<T>() {
+		case kF64:
+			*(*f64)(p) = fr.float(8)
+		case kF32:
+			*(*f32)(p) = math.float32frombits(u32(math.float64bits(fr.float(4))))
+		case kStr:
+			*(*Cstring)(p) = Cstring(ffi.goString(fr.int(8)))
+		case kBool:
+			*(*bool)(p) = fr.int(1) & 0xff != 0
+		default:
+			setBits(&out, fr.int(int(unsafe.sizeof(out))))
+		}
+	}
+	return out
+}
+
+// Gloss_return returns v to C.
+pub fn Gloss_return<R any>(fr *Gloss_Frame, v R) {
+	val f = fr.f
+	if isStruct<R>() {
+		val s = shapeOf(reflect.typeFor<R>())
+		var cp = v
+		val src = unsafe.slice((*byte)(unsafe.Pointer(&cp)), s.size)
+		if s.memory {
+			copy(unsafe.slice((*byte)(fr.ret), s.size), src)
+			if !arm64 {
+				f.r[0] = uintptr(fr.ret)
+			}
+			return
+		}
+		if arm64 && s.hfa > 0 {
+			for i in s.hfa {
+				unsafe {
+					if s.hfaF32 {
+						f.f[i] = f32Bits(*(*f32)(unsafe.add(unsafe.Pointer(&cp), i * 4)))
+					} else {
+						f.f[i] = *(*f64)(unsafe.add(unsafe.Pointer(&cp), i * 8))
+					}
+				}
+			}
+			return
+		}
+		var ri = 0
+		var fi = 0
+		for i in (s.size + 7) / 8 {
+			val w = wordAt(src, i)
+			if !arm64 && s.sse[i] {
+				f.f[fi] = math.float64frombits(u64(w))
+				fi++
+			} else {
+				f.r[ri] = w
+				ri++
+			}
+		}
+		return
+	}
+	var cp = v
+	unsafe {
+		val p = unsafe.Pointer(&cp)
+		switch kindOf<R>() {
+		case kF64:
+			f.f[0] = *(*f64)(p)
+		case kF32:
+			f.f[0] = f32Bits(*(*f32)(p))
+		case kBool:
+			f.r[0] = bitsOf(&cp) & 1
+		default:
+			f.r[0] = bitsOf(&cp)
+		}
+	}
+}

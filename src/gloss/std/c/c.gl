@@ -13,12 +13,12 @@
 // gets a copy that lives until it returns. A foreign function that
 // returns a cstring returns a Gloss copy of C's string.
 //
-// The Gloss_ functions are what the compiler's foreign blocks call.
+// The Gloss_ functions are what the compiler's foreign blocks and export
+// fns call (call.gl).
 package c
 
 import (
 	"gloss/sys/ffi"
-	"math"
 	"runtime"
 	"sync"
 	"unsafe"
@@ -48,13 +48,18 @@ pub type cstring string
 // malloc allocates n bytes of C memory, which the garbage collector
 // doesn't move or free: for memory C keeps after a call returns.
 pub fn malloc(n Size_t) unsafe.Pointer {
-	return unsafe.Pointer(Gloss_call(mallocSym.get(), [Gloss_arg(n)]).x0)
+	val call = Gloss_newCall()
+	Gloss_put(call, n)
+	Gloss_do(mallocSym.get(), call)
+	return Gloss_result<unsafe.Pointer>(call)
 }
 
 // free frees memory from malloc, or from a C function that says it's
 // the caller's to free.
 pub fn free(p unsafe.Pointer) {
-	Gloss_call(freeSym.get(), [Gloss_arg(p)])
+	val call = Gloss_newCall()
+	Gloss_put(call, p)
+	Gloss_do(freeSym.get(), call)
 }
 
 var mallocSym = sync.lazy(() => Gloss_sym("system:c", "malloc"))
@@ -116,121 +121,6 @@ pub fn Gloss_sym(spec, name string) *Gloss_Sym {
 	return &Gloss_Sym(lib: spec, name: name, addr: addr, err: "")
 }
 
-// A Gloss_Arg is an argument of a foreign call, and what it keeps
-// alive until the call returns.
-pub struct Gloss_Arg {
-	a    ffi.Arg
-	keep []byte
-}
-
-// Gloss_arg passes x as C does: numbers and pointers in integer
-// registers, floats in floating-point ones, a cstring as a pointer to a
-// NUL-terminated copy.
-pub fn Gloss_arg<T any>(x T) Gloss_Arg {
-	// What x points to must be on the heap, as cgo's arguments are: C
-	// may keep the pointer while Gloss code runs (a callback), which can
-	// move a goroutine's stack. (escapes is never true; the compiler
-	// can't tell.)
-	if escapes {
-		escapeSink = x
-	}
-	switch typeof(x) {
-	case f64:
-		return Gloss_Arg(a: ffi.double(x), keep: nil)
-	case f32:
-		// A float goes in the low half of its register.
-		return Gloss_Arg(a: ffi.Arg(float: true, x: 0, d: math.float64frombits(u64(math.float32bits(x)))), keep: nil)
-	case bool:
-		return Gloss_Arg(a: ffi.flag(x), keep: nil)
-	case Cstring:
-		val b = ffi.cstring(string(x))
-		return Gloss_Arg(a: ffi.bytes(b), keep: b)
-	case string:
-		val b = ffi.cstring(x)
-		return Gloss_Arg(a: ffi.bytes(b), keep: b)
-	default:
-	}
-	// Integers and pointers: their bits, widened as C widens them.
-	var bits uintptr = 0
-	unsafe {
-		switch unsafe.sizeof(x) {
-		case 1:
-			bits = uintptr(*(*u8)(unsafe.Pointer(&x)))
-		case 2:
-			bits = uintptr(*(*u16)(unsafe.Pointer(&x)))
-		case 4:
-			bits = uintptr(*(*u32)(unsafe.Pointer(&x)))
-		case 8:
-			bits = *(*uintptr)(unsafe.Pointer(&x))
-		default:
-			panic("c: a foreign call can't pass a struct by value")
-		}
-	}
-	return Gloss_Arg(a: ffi.ptr(bits), keep: nil)
-}
-
-var escapes = false
-var escapeSink any = nil
-
-// Gloss_call calls a foreign function.
-pub fn Gloss_call(s *Gloss_Sym, args []Gloss_Arg) ffi.Ret {
-	if s.addr == 0 {
-		panic("foreign function " + s.name + ": " + s.err)
-	}
-	var raw = make([]ffi.Arg, 0, len(args))
-	for a in args {
-		raw = append(raw, a.a)
-	}
-	val r = ffi.call(s.addr, raw...)
-	runtime.KeepAlive(args)
-	return r
-}
-
-// Gloss_ret returns what a foreign call returned, as R.
-pub fn Gloss_ret<R any>(r ffi.Ret) R {
-	var out R
-	var kind = 0
-	switch typeof(out) {
-	case f64:
-		kind = 1
-	case f32:
-		kind = 2
-	case bool:
-		kind = 3
-	case Cstring:
-		kind = 4
-	default:
-	}
-	unsafe {
-		val p = unsafe.Pointer(&out)
-		switch kind {
-		case 1:
-			*(*f64)(p) = r.f[0]
-		case 2:
-			*(*f32)(p) = math.float32frombits(u32(math.float64bits(r.f[0])))
-		case 3:
-			*(*bool)(p) = r.bool()
-		case 4:
-			*(*Cstring)(p) = Cstring(ffi.goString(r.x0))
-		default:
-			// Integers and pointers: the register's low bytes.
-			switch unsafe.sizeof(out) {
-			case 1:
-				*(*u8)(p) = u8(r.x0)
-			case 2:
-				*(*u16)(p) = u16(r.x0)
-			case 4:
-				*(*u32)(p) = u32(r.x0)
-			case 8:
-				*(*uintptr)(p) = r.x0
-			default:
-				panic("c: a foreign call can't return a struct by value")
-			}
-		}
-	}
-	return out
-}
-
 // Calls from C: an export fn's address, and the wrapper the compiler
 // gives it (Gloss_export), which reads its arguments from C's registers.
 // C may call it from any thread: one calling back during a call from
@@ -264,60 +154,16 @@ pub fn funcptr(f any) unsafe.Pointer {
 	return p
 }
 
-// A Gloss_Frame is a call from C to an export fn: C's registers, and how
-// many integer and floating-point arguments have been read.
-pub struct Gloss_Frame {
-	f  *ffi.Frame
-	nx int
-	nd int
-}
+// A Gloss_CFrame is the registers of a call from C (ffi's Frame).
+pub type Gloss_CFrame = ffi.Frame
 
 // Gloss_export makes the C function for the export fn f, whose calls run
 // w.
-pub fn Gloss_export(f any, w fn(fr *Gloss_Frame)) unsafe.Pointer {
-	val p = unsafe.Pointer(ffi.callback((frame *ffi.Frame) => {
-		w(&Gloss_Frame(f: frame, nx: 0, nd: 0))
-	}))
+pub fn Gloss_export(f any, w fn(fr *Gloss_CFrame)) unsafe.Pointer {
+	val p = unsafe.Pointer(ffi.callback(w))
 	val k = funcKey(f)
 	exported.change((m *Map<uintptr, unsafe.Pointer>) => {
 		(*m)[k] = p
 	})
 	return p
-}
-
-// Gloss_param reads the next argument of a call from C, as a T.
-pub fn Gloss_param<T any>(fr *Gloss_Frame) T {
-	var zero T
-	var float = false
-	switch typeof(zero) {
-	case f64:
-		float = true
-	case f32:
-		float = true
-	default:
-	}
-	if float {
-		if fr.nd >= 8 {
-			panic("c: an export fn takes at most 8 floating-point arguments")
-		}
-		val d = fr.f.d[fr.nd]
-		fr.nd++
-		return Gloss_ret<T>(ffi.Ret(x0: 0, x1: 0, f: [d, 0, 0, 0]))
-	}
-	if fr.nx >= 8 {
-		panic("c: an export fn takes at most 8 integer and pointer arguments")
-	}
-	val x = fr.f.x[fr.nx]
-	fr.nx++
-	return Gloss_ret<T>(ffi.Ret(x0: x, x1: 0, f: [0, 0, 0, 0]))
-}
-
-// Gloss_result returns v to C.
-pub fn Gloss_result<R any>(fr *Gloss_Frame, v R) {
-	val a = Gloss_arg(v)
-	if a.a.float {
-		fr.f.f[0] = a.a.d
-	} else {
-		fr.f.r[0] = a.a.x
-	}
 }
