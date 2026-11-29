@@ -418,7 +418,7 @@ GLOSS_BOOTSTRAP=/path/to/toolchain misc/gloss/install.sh  # with a toolchain fro
 On a fresh checkout, with no toolchain installed and no `GLOSS_BOOTSTRAP`,
 `install.sh` downloads a bootstrap toolchain for this machine from the
 repository's newest `bootstrap-*` GitHub release
-(`misc/gloss/fetch-bootstrap.sh`; it needs `gh`, signed in, and caches the
+(`misc/gloss/fetch-bootstrap.sh`; it caches the
 toolchain in `~/.cache/gloss`). `misc/gloss/release-bootstrap.sh`
 publishes a new one from HEAD; do so when the compiler's source starts
 using something an older toolchain cannot compile.

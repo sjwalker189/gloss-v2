@@ -18,9 +18,8 @@ runtime and libraries.
 - **macOS on Apple silicon, or Linux on arm64 or amd64.** These are the
   platforms with a published bootstrap toolchain.
 - **git**.
-- **[gh](https://cli.github.com), signed in** (`gh auth login`) with access
-  to this repository. The first build downloads a bootstrap toolchain from
-  the repository's releases, and the repository is private.
+- **curl** (or **wget**). The first build downloads a bootstrap toolchain
+  from the repository's releases.
 
 You don't need Go or a C compiler. Gloss builds itself.
 
@@ -32,9 +31,11 @@ Unpack it anywhere and put `gloss/bin` on your PATH (no `GOROOT`
 needed):
 
 ```sh
-gh release download -R sjwalker189/gloss-v2 -p 'gloss-[0-9v]*-linux-amd64.tar.gz' -p SHA256SUMS
-grep -E ' gloss-[0-9v][^ ]*-linux-amd64.tar.gz$' SHA256SUMS | sha256sum -c -
-tar -xzf gloss-[0-9v]*-linux-amd64.tar.gz && export PATH=$PWD/gloss/bin:$PATH
+curl -fsSLO https://github.com/sjwalker189/gloss-v2/releases/latest/download/SHA256SUMS
+file=$(grep -E ' gloss-[0-9v][^ ]*-linux-amd64\.tar\.gz$' SHA256SUMS | awk '{print $2}')
+curl -fsSLO "https://github.com/sjwalker189/gloss-v2/releases/latest/download/$file"
+grep " $file\$" SHA256SUMS | sha256sum -c -
+tar -xzf "$file" && export PATH=$PWD/gloss/bin:$PATH
 ```
 
 ### 2. Clone and build
@@ -168,9 +169,9 @@ compile times before and after.
 
 | Symptom | Fix |
 |---|---|
-| `install.sh: no Gloss toolchain to build with` | Install `gh` and run `gh auth login`, or point `GLOSS_BOOTSTRAP` at a toolchain directory made with `misc/gloss/bootstrap.sh` |
+| `install.sh: no Gloss toolchain to build with` | Ensure `curl` or `wget` is installed and you can reach GitHub, or point `GLOSS_BOOTSTRAP` at a toolchain directory made with `misc/gloss/bootstrap.sh` |
 | `gloss` can't find standard packages, or builds look like stock Go | `GOROOT` points somewhere else. Use the wrapper, or `export GOROOT=$PWD` |
-| Your installed toolchain can't build an older commit | Build with the release made around that commit (see `gh release list`): `GLOSS_BOOTSTRAP=$(GLOSS_BOOTSTRAP_TAG=bootstrap-<date>-<commit> misc/gloss/fetch-bootstrap.sh) misc/gloss/install.sh` |
+| Your installed toolchain can't build an older commit | Build with the release made around that commit (see the [releases page](https://github.com/sjwalker189/gloss-v2/releases)): `GLOSS_BOOTSTRAP=$(GLOSS_BOOTSTRAP_TAG=bootstrap-<date>-<commit> misc/gloss/fetch-bootstrap.sh) misc/gloss/install.sh` |
 | Build changes don't show up in the editor | Run `misc/gloss/install.sh` again, then restart the language server |
 
 ## License

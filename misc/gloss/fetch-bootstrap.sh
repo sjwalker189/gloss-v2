@@ -14,8 +14,7 @@
 #
 # It takes the newest release (bootstrap-* or v*), or $GLOSS_BOOTSTRAP_TAG, from
 # $GLOSS_BOOTSTRAP_REPO (default sjwalker189/gloss-v2), and caches it in
-# ${XDG_CACHE_HOME:-~/.cache}/gloss/<tag>. It needs gh, signed in
-# (gh auth login): the repository is private.
+# ${XDG_CACHE_HOME:-~/.cache}/gloss/<tag>.
 set -e
 repo=${GLOSS_BOOTSTRAP_REPO:-sjwalker189/gloss-v2}
 
@@ -29,16 +28,76 @@ arm64 | aarch64) goarch=arm64 ;;
 x86_64 | amd64) goarch=amd64 ;;
 *) echo "fetch-bootstrap.sh: no bootstrap toolchain for $(uname -m)" >&2; exit 2 ;;
 esac
+case $goos/$goarch in
+darwin/arm64 | linux/amd64 | linux/arm64) ;;
+*) echo "fetch-bootstrap.sh: no bootstrap toolchain for $goos/$goarch" >&2; exit 2 ;;
+esac
 name=gloss-bootstrap-$goos-$goarch
 
-if ! command -v gh >/dev/null 2>&1; then
-	echo "fetch-bootstrap.sh: needs gh (https://cli.github.com), signed in with gh auth login" >&2
-	exit 2
-fi
-tag=${GLOSS_BOOTSTRAP_TAG:-$(gh release list -R "$repo" --limit 100 --json tagName \
-	--jq '[.[].tagName | select(startswith("bootstrap-") or startswith("v"))][0] // empty')}
+download() {
+	if command -v curl >/dev/null 2>&1; then
+		curl -fsSL -o "$2" "$1"
+	elif command -v wget >/dev/null 2>&1; then
+		wget -q -O "$2" "$1"
+	else
+		echo "fetch-bootstrap.sh: needs curl or wget" >&2
+		exit 2
+	fi
+}
+
+latest_tag() {
+	url=
+	if command -v curl >/dev/null 2>&1; then
+		url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest" 2>/dev/null || true)
+	elif command -v wget >/dev/null 2>&1; then
+		url=$(wget -q --max-redirect=10 --spider -S "https://github.com/$repo/releases/latest" 2>&1 | sed -n 's/^[[:space:]]*[Ll]ocation: *//p' | tail -n 1 | tr -d '\r' || true)
+	else
+		echo "fetch-bootstrap.sh: needs curl or wget" >&2
+		exit 2
+	fi
+	case $url in
+	*/releases/tag/*)
+		t=${url##*/releases/tag/}
+		t=${t%%\?*}
+		t=${t%%#*}
+		case $t in
+		bootstrap-* | v*)
+			echo "$t"
+			return 0
+			;;
+		esac
+		;;
+	esac
+
+	# Fallback: query the releases API and pick the newest bootstrap-* or v*
+	# release by published_at (the API list order is not always chronological).
+	api=$(mktemp)
+	if download "https://api.github.com/repos/$repo/releases?per_page=100" "$api"; then
+		awk '
+		function val(line,   s) {
+			s = line
+			sub(/^[^:]*:[[:space:]]*"/, "", s)
+			sub(/",?[[:space:]]*$/, "", s)
+			return s
+		}
+		/"tag_name":/ { tag = val($0); draft = 0; pub = "" }
+		/"draft":[[:space:]]*true/ { draft = 1 }
+		/"published_at":/ {
+			pub = val($0)
+			if (!draft && (tag ~ /^bootstrap-/ || tag ~ /^v/) && pub > best_pub) {
+				best_pub = pub
+				best_tag = tag
+			}
+		}
+		END { if (best_tag != "") print best_tag }
+		' "$api"
+	fi
+	rm -f "$api"
+}
+
+tag=${GLOSS_BOOTSTRAP_TAG:-$(latest_tag)}
 if [ -z "$tag" ]; then
-	echo "fetch-bootstrap.sh: $repo has no bootstrap-* release" >&2
+	echo "fetch-bootstrap.sh: $repo has no bootstrap-* or v* release" >&2
 	exit 2
 fi
 
@@ -47,9 +106,12 @@ if [ ! -x "$dir/$name/bin/gloss" ]; then
 	echo "fetch-bootstrap.sh: downloading $name from $repo $tag" >&2
 	work=$(mktemp -d)
 	trap 'rm -rf "$work"' EXIT
-	gh release download "$tag" -R "$repo" -D "$work" -p "$name.tar.gz" -p SHA256SUMS
+	base=https://github.com/$repo/releases/download/$tag
+	download "$base/$name.tar.gz" "$work/$name.tar.gz"
+	download "$base/SHA256SUMS" "$work/SHA256SUMS"
 	if command -v shasum >/dev/null 2>&1; then sum="shasum -a 256"; else sum=sha256sum; fi
-	(cd "$work" && grep " $name.tar.gz\$" SHA256SUMS | $sum -c - >&2)
+	line=$(cd "$work" && grep " $name.tar.gz\$" SHA256SUMS)
+	(cd "$work" && printf '%s\n' "$line" | $sum -c - >&2)
 	tar -C "$work" -xzf "$work/$name.tar.gz"
 	mkdir -p "$dir"
 	rm -rf "$dir/$name"
