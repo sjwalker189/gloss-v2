@@ -163,8 +163,8 @@ fn validate(o Order) Result<Order, error> { todo "check stock levels" }
 | `List<T>`, `Map<K, V>` | prelude types made of a slice and a map, with chainable methods (`map`, `filter`, `reduce`, `find`, `groupBy`, ..., `keys`, `values`, `entries`, `get`): a literal is a List or Map where one is expected, `List(xs)` and `Map(m)` convert (inferring the type arguments), `xs.slice()` hands back the slice; indexing, `len`, `append` and `range` work as for slices and maps |
 | Pipelines | `x \|> f` is `f(x)`, `x \|> f(a)` is `f(x, a)`, `x \|> f(a, _)` is `f(a, x)`, `x \|> _.m(a)` is `x.m(a)` (Scala-style); binds tighter than comparisons and looser than `+` (as in Gleam) |
 | Overload sets | `fn name = { f, g }`; resolved by argument types at compile time |
-| Unsafe code | a file that imports `unsafe` has Go's pointers (nil, `uintptr`); `*p`, `&` of a variable, `unsafe.add`, `unsafe.slice`/`string` and converting an `unsafe.Pointer` to a pointer go in `unsafe { }` blocks (`unsafe` is a keyword only before `{`) |
-| Foreign functions | `foreign import libc "system:c"` names a library and `foreign libc { fn strlen(s c.cstring) c.size_t }` declares its functions, called in `unsafe { }` blocks through `gloss/sys/ffi` (no cgo); package `c` has C's types (`c.int`, `c.size_t`, `c.double`, `c.cstring`, a string C gets as a `char*`) and `c.malloc`/`c.free`; `extern struct T { ... }` has C's layout and C-typed fields; `export fn` checks a function's types are C's (exporting its symbol to C is planned) |
+| Unsafe code | `*T` is always safe; a file that imports `unsafe` may also use `rawptr`, a pointer to anything that may be nil (Go's `unsafe.Pointer`, which Gloss code writes `rawptr`), and `uintptr`. Turning a `rawptr` into a `*T`, `unsafe.add`, `unsafe.slice`/`string` and foreign calls go in `unsafe { }` blocks (`unsafe` is a keyword only before `{`) |
+| Foreign functions | `foreign import libc "system:c"` names a library and `foreign libc { fn strlen(s c.cstring) c.size_t }` declares its functions, called in `unsafe { }` blocks through `gloss/sys/ffi` (no cgo); package `c` has C's types (`c.int`, `c.size_t`, `c.double`, `c.cstring`, a string C gets as a `char*`) and `c.malloc`/`c.free`; `extern struct T { ... }` has C's layout and C-typed fields; `export fn f` is callable from C, its C function `c.funcptr(f)` (for callbacks, while Gloss is calling C on that thread) |
 | Conversions | `T(x)`; `transmute(T) x` reinterprets bits (same size, no pointers). Odin's `cast(T) x` and `auto_cast x` are errors (the ported std still uses them) |
 | Tuples | `(a, b)`, `t.0`, destructuring, `f(...t)`; multi-valued calls are tuples where a value is expected; `f(...xs)` and `append(xs, ...ys)` also spread slices, like Go's `xs...`; there is no empty tuple `()` |
 | Sized numbers | written as in Odin: `i8` `i16` `i32` `i64`, `u8` `u16` `u32` `u64`, `f32` `f64` (Go's `int32`, `uint8`, `float64`, ...); `int`, `uint`, `uintptr`, `byte` (`u8`), `rune` (`i32`) and `complex64`/`complex128` keep their names. There is no `char`: a string's bytes are `u8`, its code points `rune`. Messages and `%T` use the short names; `reflect`'s kinds are `reflect.i32` and so on. Predeclared in Gloss code only |
@@ -215,7 +215,7 @@ layer between Gloss and Go):
 | `x := v` | `val x = v`, or `var x = v` to assign `x` later |
 | `for k, v := range x` | `for k, v in x` (`for x in xs` for the elements) |
 | `const` in a function | `val n = 4` (a val of constant values is a constant) |
-| `nil` as a pointer | `?*T` (`Option<*T>`); pointers are never nil, except in a file that imports `unsafe`, which does `*p`, `&v`, `unsafe.add`, `unsafe.slice` and `unsafe.string` in `unsafe { }` blocks |
+| `nil` as a pointer | `?*T` (`Option<*T>`); pointers are never nil (a file that imports `unsafe` has `rawptr`, which may be) |
 | Changing parameters and receivers | a local copy, a new value returned, a pointer, or a `mut fn` |
 | `type T struct {...}`, methods `fn (r T) m()` | `struct T { ... fn m() ... }` with `self` |
 | Renamed and dot imports, `import f "fmt"` | `import "fmt" as f`, `import "fmt" as { names }`, `import "fmt" as *` |
@@ -226,7 +226,7 @@ layer between Gloss and Go):
 | `iota` | enums |
 | `goto`, `fallthrough` | labeled `break`/`continue`, several values in one `case` |
 | `complex64`, `complex128`, `complex`, `real`, `imag` | (none) |
-| `uintptr` | only in a file that imports `unsafe` |
+| `uintptr`, `unsafe.Pointer` | in a file that imports `unsafe`: `uintptr`, and `rawptr` |
 | Struct embedding | a named field, and spread (`T(...base, x: 1)`) to copy fields; interface embedding stays |
 | Composite literals `T{...}` | `T(...)`, `{f: v}`, `[...]`, `{k: v}` |
 | `func` | `fn` |
