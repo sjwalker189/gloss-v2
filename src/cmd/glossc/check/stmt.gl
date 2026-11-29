@@ -342,9 +342,15 @@ extend Checker {
 					self.error(u.syntax(), "an unsafe block is only allowed in a file that imports \"unsafe\"")
 				}
 				if val Some(b) = u.body() {
+					val outer = self.unsafeUsed
+					self.unsafeUsed = false
 					self.unsafeDepth++
 					self.block(b)
 					self.unsafeDepth--
+					if !self.unsafeUsed && self.shrunk && !types.nilPointers && self.fileImportsUnsafe() && self.recording {
+						self.warn(u.syntax(), "unsafe block with nothing unsafe in it")
+					}
+					self.unsafeUsed = outer || self.unsafeUsed
 				}
 			},
 			Decl(d) => self.localDecl(d),
@@ -669,7 +675,8 @@ extend Checker {
 				}
 			}
 		}
-		if len(values) != len(targets) {
+		// (No values: the parser has reported the right-hand side.)
+		if len(values) != len(targets) && len(values) > 0 {
 			self.error(a.syntax(), `assignment mismatch: ${len(targets)} variables but ${len(values)} values`)
 		}
 	}
@@ -1866,6 +1873,35 @@ extend Checker {
 				return self.missingList(sl.elem, lists)
 			}
 		}
+		// Tuples, column by column.
+		if val tt, ok = t.underlying().(*types.Tuple); ok {
+			var rows List<List<ast.Pattern>> = []
+			for p in flattenOr(pats) {
+				if val ast.Pattern.Tuple(tp) = p {
+					val els = tp.elements()
+					if len(els) == len(tt.elems) {
+						rows.push(els)
+					}
+				}
+			}
+			if val Some(cols) = self.missingRow(tt.elems, rows) {
+				return Some("(" + strings.join(cols, ", ") + ")")
+			}
+			return None
+		}
+		// A bool takes true and false; another basic value a pattern
+		// that matches anything (checked above).
+		if val b, ok = t.underlying().(*types.Basic); ok {
+			if isBoolean(b) {
+				for lit in ["true", "false"] {
+					if !flattenOr(pats).any(p => isLiteral(p, lit)) {
+						return Some(lit)
+					}
+				}
+				return None
+			}
+			return Some("_")
+		}
 		val target = derefEnum(t)
 		switch val u = target.underlying(); typeof(u) {
 		case *types.Enum:
@@ -1916,6 +1952,57 @@ extend Checker {
 		return None
 	}
 
+	// missingRow returns values of the types none of the rows of
+	// patterns matches (one pattern for each), if there are some: the
+	// first column's cases (true and false, an enum's variants, or
+	// anything else), each with the rows that match it, then the rest.
+	mut fn missingRow(ts List<types.Type>, rows List<List<ast.Pattern>>) ?List<string> {
+		if len(ts) == 0 {
+			if len(rows) == 0 {
+				return Some([])
+			}
+			return None
+		}
+		val t = ts[0]
+		val rest = ts.skip(1).collect()
+		var cases List<string> = []
+		if isBoolean(t) {
+			cases = ["true", "false"]
+		} else if val e, ok = derefEnum(t).underlying().(*types.Enum); ok {
+			cases = e.variants.map(v => v.name).collect()
+		}
+		if len(cases) == 0 {
+			// Values without a list of cases: the rows that match anything.
+			val left = rows.filter(r => self.matchesAll(r[0], t)).map(r => r.skip(1).collect()).collect()
+			if val Some(m) = self.missingRow(rest, left) {
+				return Some(["_"].concat(m))
+			}
+			return None
+		}
+		for c in cases {
+			val left = rows.filter(r => self.matchesAll(r[0], t) || self.patternIs(r[0], c)).map(r => r.skip(1).collect()).collect()
+			if val Some(m) = self.missingRow(rest, left) {
+				return Some([c].concat(m))
+			}
+		}
+		return None
+	}
+
+	// patternIs reports whether p matches the case c of a value (true,
+	// false, a variant's name), whatever its parts.
+	mut fn patternIs(p ast.Pattern, c string) bool {
+		match p {
+			Literal(_) => return isLiteral(p, c),
+			Bind(_) => return ast.patternName(p) == Some(c),
+			Variant(vp) => {
+				val path = vp.path()
+				return len(path) > 0 && path[len(path) - 1].text() == c
+			},
+			Or(op) => return op.alternatives().any(a => self.patternIs(a, c)),
+			_ => return false,
+		}
+	}
+
 	// matchesAll reports whether a pattern matches every value of type t.
 	mut fn matchesAll(p ast.Pattern, t types.Type) bool {
 		match p {
@@ -1924,12 +2011,16 @@ extend Checker {
 				if val Some(_) = self.armType(p, t) {
 					return false
 				}
-				// A bare name that is a unit variant tests for it.
-				if val e, ok = derefEnum(t).underlying().(*types.Enum); ok {
-					if val Some(n) = ast.patternName(p) {
+				// A bare name that is a unit variant or a constant tests
+				// for it.
+				if val Some(n) = ast.patternName(p) {
+					if val e, ok = derefEnum(t).underlying().(*types.Enum); ok {
 						if val Some(_) = e.variant(n) {
 							return false
 						}
+					}
+					if val Some(_) = self.constNamed(n) {
+						return false
 					}
 				}
 				return true
@@ -2092,6 +2183,14 @@ fn coreType(t types.Type) types.Type {
 
 // flattenOr returns the patterns with or-patterns' alternatives in
 // their place.
+// isLiteral reports whether p is the literal text (true, false).
+fn isLiteral(p ast.Pattern, text string) bool {
+	if val ast.Pattern.Literal(l) = p {
+		return strings.trimSpace(l.syntax().text()) == text
+	}
+	return false
+}
+
 fn flattenOr(ps List<ast.Pattern>) List<ast.Pattern> {
 	var out List<ast.Pattern>
 	for p in ps {

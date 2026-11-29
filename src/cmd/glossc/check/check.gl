@@ -17,6 +17,7 @@ import (
 	"../ast"
 	"../cst"
 	"../importer"
+	"../syntax"
 	"../types"
 	"fmt"
 	"path/filepath"
@@ -26,10 +27,14 @@ import (
 
 // A Diagnostic is an error found in a package.
 pub struct Diagnostic {
-	pub pos types.Pos
-	pub msg string
+	pub pos     types.Pos
+	pub msg     string
+	pub warning bool // reported, but the package still compiles
 
 	pub fn string() string {
+		if self.warning {
+			return `${self.pos.string()}: warning: ${self.msg}`
+		}
 		return `${self.pos.string()}: ${self.msg}`
 	}
 }
@@ -51,6 +56,7 @@ pub struct File {
 	// fns (see desugarForeign), by name.
 	pub foreign Map<string, bool>
 	pub exports List<string>
+	foreignErrors List<(u32, string)>
 
 	// pos returns the position of a byte offset.
 	pub mut fn pos(off u32) types.Pos {
@@ -79,7 +85,7 @@ pub fn parseFile(name, srcIn string) *File {
 		}
 	}
 	val tree = cst.parse(src)
-	return &File(name: name, dir: filepath.dir(name), src: src, tree: tree, root: ast.sourceFile(tree), lines: lines, scope: types.newScope(None), foreign: fi.foreign, exports: fi.exports)
+	return &File(name: name, dir: filepath.dir(name), src: src, tree: tree, root: ast.sourceFile(tree), lines: lines, scope: types.newScope(None), foreign: fi.foreign, exports: fi.exports, foreignErrors: fi.errors)
 }
 
 // A Checker checks one package.
@@ -148,6 +154,8 @@ pub struct Checker {
 	inIfVal bool
 	// unsafeDepth counts the unsafe blocks around the code being checked.
 	unsafeDepth int
+	// unsafeUsed reports something unsafe in the innermost unsafe block.
+	unsafeUsed bool
 	// blanks holds package-level var _ = x declarations, to check.
 	blanks List<DeclInfo>
 	// argContext names the call whose arguments are checked: argument to
@@ -162,12 +170,19 @@ pub struct Checker {
 	extends List<(*File, ast.ExtendDecl)>
 
 	mut fn errorAt(f *File, off u32, msg string) {
-		self.diags.push(Diagnostic(pos: f.pos(off), msg: msg))
+		self.diags.push(Diagnostic(pos: f.pos(off), msg: msg, warning: false))
 	}
 
 	mut fn error(node cst.Node, msg string) {
 		if val Some(f) = self.file {
 			self.errorAt(f, node.start(), msg)
+		}
+	}
+
+	// warn reports msg at node without failing the package.
+	mut fn warn(node cst.Node, msg string) {
+		if val Some(f) = self.file {
+			self.diags.push(Diagnostic(pos: f.pos(node.start()), msg: msg, warning: true))
 		}
 	}
 
@@ -221,6 +236,11 @@ pub fn checkPackage(path string, files List<*File>, imp *importer.Importer) (*ty
 		for e in f.tree.errors() {
 			c.errorAt(f, e.start, e.message)
 		}
+		for fe in f.foreignErrors {
+			val off, msg = fe
+			c.errorAt(f, off, msg)
+		}
+		c.checkDirectives(f)
 	}
 	// The prelude: gloss/core's (the prelude itself has none).
 	val prelude = switch {
@@ -245,7 +265,7 @@ pub fn checkPackage(path string, files List<*File>, imp *importer.Importer) (*ty
 		// (The base layer, Go's library translated, has no prelude.)
 		Err(e) => {
 			if !types.isBasePkg(path) && path != "gloss/sys" && !strings.hasPrefix(path, "gloss/sys/") {
-				c.diags.push(Diagnostic(pos: types.Pos(), msg: `can't import the prelude: ${e}`))
+				c.diags.push(Diagnostic(pos: types.Pos(), msg: `can't import the prelude: ${e}`, warning: false))
 			}
 			// Without a prelude, float, List and Map are still there (as
 			// v1 declares them): f64, []T and map<K, V>.
@@ -265,6 +285,44 @@ pub fn checkPackage(path string, files List<*File>, imp *importer.Importer) (*ty
 		return a.pos.col - b.pos.col
 	})
 	return pkg, c.info, c.diags
+}
+
+extend Checker {
+	// checkDirectives reports a file's //go:build lines (Gloss writes
+	// #build), its #forms other than #build, and a #build after its code.
+	mut fn checkDirectives(f *File) {
+		if !strings.contains(f.src, "#") && !strings.contains(f.src, "//go:build") {
+			return
+		}
+		var sawCode = false
+		for t in syntax.tokenize(f.src) {
+			if t.kind != syntax.TokenKind.Comment {
+				if !syntax.isTrivia(t.kind) && t.kind != syntax.TokenKind.EOF {
+					sawCode = true
+				}
+				continue
+			}
+			val text = f.src[t.start:t.start + t.len]
+			if strings.hasPrefix(text, "//go:build") && (t.start == 0 || f.src[t.start - 1] == '\n') {
+				val expr = strings.trimSpace(strings.trimPrefix(text, "//go:build"))
+				self.errorAt(f, t.start, `a build constraint is written #build ${expr}, not //go:build`)
+				continue
+			}
+			if !strings.hasPrefix(text, "#") {
+				continue
+			}
+			var n = 1
+			for n < len(text) && ('a' <= text[n] && text[n] <= 'z' || 'A' <= text[n] && text[n] <= 'Z' || '0' <= text[n] && text[n] <= '9') {
+				n++
+			}
+			val form = text[1:n]
+			if form != "build" {
+				self.errorAt(f, t.start, `unknown #${form}`)
+			} else if sawCode {
+				self.errorAt(f, t.start, "#build must come before the file's code")
+			}
+		}
+	}
 }
 
 fn packageName(path string, files List<*File>) string {

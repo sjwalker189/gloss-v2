@@ -6,6 +6,7 @@ package check
 
 import (
 	"strings"
+	"../ast"
 	"../syntax"
 	"../types"
 )
@@ -31,12 +32,13 @@ import (
 pub struct ForeignInfo {
 	pub foreign Map<string, bool> // the foreign functions
 	pub exports List<string>      // the export fns
+	pub errors  List<(u32, string)> // what the rewrite found wrong, by offset
 }
 
 // desugarForeign rewrites the foreign imports, foreign blocks and export
 // fns of src, returning the source to parse.
 pub fn desugarForeign(src string) (string, ForeignInfo) {
-	var info = ForeignInfo(foreign: {}, exports: [])
+	var info = ForeignInfo(foreign: {}, exports: [], errors: [])
 	if !strings.contains(src, "foreign") && !strings.contains(src, "export") {
 		return src, info
 	}
@@ -100,9 +102,19 @@ pub fn desugarForeign(src string) (string, ForeignInfo) {
 			val lib = text(toks[i + 1])
 			val spec = libs.get(lib).unwrap("")
 			if spec == "" || cpkg == "" {
-				// Left for the parser to report (no foreign import, or no
-				// import "c").
-				i++
+				// No foreign import, or no import "c": reported, and the
+				// block left out.
+				if spec == "" {
+					info.errors.push((toks[i + 1].start, `no foreign import ${lib} (foreign import ${lib} "system:..." names a library)`))
+				} else {
+					info.errors.push((t.start, "a foreign block needs import \"c\" (C's types, and what foreign calls use)"))
+				}
+				var j = i + 3
+				for j < len(toks) && toks[j].kind != syntax.TokenKind.RBrace {
+					j++
+				}
+				blank(t.start, end(toks[min(j, len(toks) - 1)]))
+				i = j + 1
 				continue
 			}
 			blank(t.start, end(toks[i + 2]))
@@ -180,6 +192,13 @@ pub fn desugarForeign(src string) (string, ForeignInfo) {
 			i = j + 1
 			continue
 		}
+		// export fn NAME<T>(...): reported by checkForeign, not registered.
+		if t.kind == syntax.TokenKind.Ident && text(t) == "export" && i + 3 < len(toks) && toks[i + 1].kind == syntax.TokenKind.Fn && toks[i + 3].kind == syntax.TokenKind.Lt && cpkg != "" {
+			info.exports.push(text(toks[i + 2]))
+			blank(t.start, end(t))
+			i++
+			continue
+		}
 		// export fn NAME(params) R {
 		if t.kind == syntax.TokenKind.Ident && text(t) == "export" && i + 3 < len(toks) && toks[i + 1].kind == syntax.TokenKind.Fn && toks[i + 3].kind == syntax.TokenKind.LParen && cpkg != "" {
 			val name = text(toks[i + 2])
@@ -221,6 +240,19 @@ pub fn desugarForeign(src string) (string, ForeignInfo) {
 	if len(inserts) == 0 && len(added) == 0 && len(libs) == 0 {
 		return src, info
 	}
+	// The errors' offsets in the rewritten source: after the text
+	// inserted before them.
+	info.errors = info.errors.map(e => {
+		val off, msg = e
+		var shift u32 = 0
+		for ins in inserts {
+			val at, txt = ins
+			if at <= off {
+				shift += u32(len(txt))
+			}
+		}
+		return (off + shift, msg)
+	}).collect()
 	// The inserts are in order of offset.
 	var parts List<string>
 	var at u32 = 0
@@ -319,7 +351,7 @@ extend Checker {
 					}
 				}
 				if len(f.sig.results) > 1 {
-					self.diags.push(Diagnostic(pos: at, msg: `${what} returns at most one value`))
+					self.diags.push(Diagnostic(pos: at, msg: switch { case foreign: "a foreign function returns at most one value"; default: `${what} returns at most one value` }))
 				}
 				for r in f.sig.results {
 					if !foreign && isCString(r.typ) {
@@ -328,6 +360,27 @@ extend Checker {
 					}
 					if !isCType(r.typ, false) {
 						self.diags.push(Diagnostic(pos: at, msg: `${what} returns ${r.typ.string()}, which isn't a C type (a number, bool, pointer, rawptr, extern struct or c.cstring)`))
+					}
+				}
+			}
+		}
+		// An extern struct's fields are C's.
+		for fl in self.files {
+			self.file = Some(fl)
+			for dcl in fl.root.decls() {
+				if val ast.Decl.Struct(sd) = dcl {
+					if !sd.syntax().hasToken(syntax.TokenKind.Extern) {
+						continue
+					}
+					val name = must(sd.name()).text()
+					if val tn, ok = self.pkg.scope.lookup(name).unwrap(nil).(*types.TypeName); ok {
+						if val st, isStruct = tn.objType().underlying().(*types.Struct); isStruct {
+							for fld in st.fields {
+								if !isCType(fld.typ, true) {
+									self.diags.push(Diagnostic(pos: fld.pos, msg: `extern struct ${name}: field ${fld.name} has type ${fld.typ.string()}, which C doesn't have (its fields are numbers, raw pointers, arrays and extern structs)`))
+								}
+							}
+						}
 					}
 				}
 			}
