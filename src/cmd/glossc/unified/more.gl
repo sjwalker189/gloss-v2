@@ -619,7 +619,18 @@ extend B {
 			self.convExpr(Some(bt), base, true)
 		}
 		self.posOf(f.syntax())
-		self.w.e.len(0) // no embedded fields
+		// A method of an embedded field (the base layer's Go structs): the
+		// path of fields to it.
+		val path = embedPath(bt, m.name).unwrap([])
+		self.w.e.len(len(path))
+		for ix in path {
+			var st = bt
+			if val p, ok = st.underlying().(*types.Pointer); ok {
+				st = p.elem
+			}
+			bt = st.underlying().(*types.Struct).fields[ix].typ
+			self.w.e.len(ix)
+		}
 		// The receiver's type may be a generic type's: compare shapes.
 		var typ = bt
 		val bp = isPointerType(bt)
@@ -850,6 +861,15 @@ extend B {
 			keyT = types.Int
 			valT = Some(u.elem)
 			two = true
+		// A pointer to an array: its elements (the base layer's).
+		case *types.Pointer:
+			if val a, ok = u.elem.underlying().(*types.Array); ok {
+				keyT = types.Int
+				valT = Some(a.elem)
+				two = true
+			} else {
+				self.fail(st.syntax(), `a range over ${xt.string()}`)
+			}
 		case *types.MapType:
 			keyT = u.key
 			valT = Some(u.elem)
@@ -1145,7 +1165,8 @@ extend B {
 						self.posOf(k.syntax())
 						self.convExpr(Some(u.key), k, true)
 					},
-					None => self.fail(en.syntax(), "a map entry keyed by a name"),
+					// {k: v} of a map: the key is what the name k denotes.
+					None => self.labelKey(must(en.label()), u.key),
 				}
 				self.convExpr(Some(u.elem), v, true)
 			}
@@ -1177,13 +1198,75 @@ extend B {
 				self.convExpr(Some(u.fields[idx].typ), must(en.value()), true)
 			}
 		case *types.Slice:
-			self.w.e.int(len(entries))
-			for en in entries {
-				self.convExpr(Some(u.elem), must(en.value()), true)
-			}
+			self.keyedElems(entries, u.elem)
+		case *types.Array:
+			// [N]T({i: v, ...}): elements by index (the base layer's).
+			self.keyedElems(entries, u.elem)
 		default:
 			self.fail(o.syntax(), "an object of another type")
 		}
+	}
+
+	// keyedElems writes the elements of a slice or array literal, some
+	// keyed by their index, as v1 writes Go's.
+	mut fn keyedElems(entries List<ast.ObjectEntry>, elem types.Type) {
+		if !entries.any(en => en.key().isSome() || en.label().isSome()) {
+			self.w.e.int(len(entries))
+			for en in entries {
+				self.convExpr(Some(elem), must(en.value()), true)
+			}
+			return
+		}
+		self.w.e.int(-len(entries))
+		for en in entries {
+			val keyed = en.key().isSome() || en.label().isSome()
+			if self.w.e.bool(keyed) {
+				match en.key() {
+					Some(k) => {
+						self.posOf(k.syntax())
+						self.convExpr(None, k, true)
+					},
+					None => self.labelKey(must(en.label()), types.Int),
+				}
+			}
+			self.convExpr(Some(elem), must(en.value()), true)
+		}
+	}
+
+	// labelKey writes the key a name denotes, as in {k: v} of a map:
+	// a constant, or a variable.
+	mut fn labelKey(tok cst.SyntaxToken, keyType types.Type) {
+		self.pos(tok.start()) // the key's position, as for a key expression
+		if check.labelIsString(keyType, self.w.x.cur.path) {
+			self.w.e.code(exprConst)
+			self.pos(tok.start())
+			self.w.typ(keyType)
+			self.w.e.value(constant.makeString(tok.text()))
+			return
+		}
+		var found = self.use(tok)
+		// (Checking records no use of a key's name: look it up.)
+		if found.isNone() {
+			found = self.u.info.files[self.file].scope.lookupParent(tok.text()).map(p => p.1)
+		}
+		if found.isNone() {
+			panic("unified: a key naming nothing checking resolved: " + tok.text())
+		}
+		val o = must(found)
+		if val c, ok = o.(*types.Const); ok {
+			self.w.e.code(exprConst)
+			self.pos(tok.start())
+			self.w.typ(idealType(keyType, c.value))
+			self.w.e.value(c.value)
+			return
+		}
+		if val v, ok = o.(*types.Var); ok && !isGlobal(v) {
+			self.w.e.code(exprLocal)
+			self.useLocal(v)
+			return
+		}
+		self.w.e.code(exprGlobal)
+		self.w.obj(o, nil)
 	}
 
 	// funcLit writes an arrow function or a fn literal: its body, and the
@@ -1903,4 +1986,36 @@ fn isLocalGeneric(m *types.Func) bool {
 // their first letters (a Go field New, labeled new).
 fn sameFirstFold(a, b string) bool {
 	return len(a) == len(b) && len(a) > 0 && strings.equalFold(a[:1], b[:1]) && a[1:] == b[1:]
+}
+
+// embedPath returns the indices of the embedded fields through which t
+// has the method name ([] if t has it itself), or None.
+fn embedPath(t types.Type, name string) ?List<int> {
+	var base = t
+	if val p, ok = base.underlying().(*types.Pointer); ok {
+		base = p.elem
+	}
+	if val n, ok = types.unalias(base).(*types.Named); ok {
+		if (n.origin ?? n).methods.any(m => m.name == name) {
+			return Some<List<int>>([])
+		}
+	}
+	if val it, ok = base.underlying().(*types.Interface); ok {
+		if val MethodSel(_, _) = types.lookup(it, name) {
+			return Some<List<int>>([])
+		}
+		return None
+	}
+	if val st, ok = base.underlying().(*types.Struct); ok {
+		for i, f in st.fields {
+			if f.embedded {
+				if val Some(rest) = embedPath(f.typ, name) {
+					var p List<int> = [i]
+					p.push(...rest)
+					return Some(p)
+				}
+			}
+		}
+	}
+	return None
 }
