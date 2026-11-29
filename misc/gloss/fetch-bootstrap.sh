@@ -4,15 +4,15 @@
 # license that can be found in the LICENSE file.
 
 # fetch-bootstrap.sh downloads a bootstrap toolchain for this machine from
-# the repository's GitHub releases (misc/gloss/release-bootstrap.sh
-# publishes them), checks it against the release's SHA256SUMS, unpacks it
+# the repository's GitHub releases (the release workflow publishes them:
+# misc/gloss/release-bootstrap.sh), checks it against the release's SHA256SUMS, unpacks it
 # into a cache, and prints its directory, for GLOSS_BOOTSTRAP:
 #
 #	GLOSS_BOOTSTRAP=$(misc/gloss/fetch-bootstrap.sh) misc/gloss/install.sh
 #
 # install.sh runs it itself when it has no toolchain to build with.
 #
-# It takes the newest bootstrap-* release, or $GLOSS_BOOTSTRAP_TAG, from
+# It takes the newest release (bootstrap-* or v*), or $GLOSS_BOOTSTRAP_TAG, from
 # $GLOSS_BOOTSTRAP_REPO (default sjwalker189/gloss-v2), and caches it in
 # ${XDG_CACHE_HOME:-~/.cache}/gloss/<tag>. It needs gh, signed in
 # (gh auth login): the repository is private.
@@ -36,7 +36,7 @@ if ! command -v gh >/dev/null 2>&1; then
 	exit 2
 fi
 tag=${GLOSS_BOOTSTRAP_TAG:-$(gh release list -R "$repo" --limit 100 --json tagName \
-	--jq '[.[].tagName | select(startswith("bootstrap-"))][0] // empty')}
+	--jq '[.[].tagName | select(startswith("bootstrap-") or startswith("v"))][0] // empty')}
 if [ -z "$tag" ]; then
 	echo "fetch-bootstrap.sh: $repo has no bootstrap-* release" >&2
 	exit 2
