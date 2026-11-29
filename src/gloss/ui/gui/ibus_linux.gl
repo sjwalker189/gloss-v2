@@ -1,0 +1,228 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build linux && (arm64 || amd64)
+
+package gui
+
+import (
+	"fmt"
+	"fs"
+	"gloss/sys/dbus"
+	"os"
+	"strings"
+)
+
+// X11's input methods, through IBus's D-Bus interface (ibus-daemon's own
+// bus, or Fcitx5's IBus frontend): an input context, focused while a
+// field has the focus, told where the caret is, and given each key
+// first. What it composes comes back as signals: the preedit, shown
+// marked in the field, and the text it commits.
+
+// IBus capabilities: preedit text, and focus.
+const ibusCaps = u32(1 | 8)
+
+const ibusContext = "org.freedesktop.IBus.InputContext"
+
+const ibusName = "org.freedesktop.IBus"
+
+// An IBus is a connection to the input method, and our input context.
+struct IBus {
+	conn    *dbus.Conn
+	path    string // the input context
+	focused bool
+	rect    (int, int, int, int)
+	debug   bool
+}
+
+// A Forwarded is a key the input method gives back, to handle as typed.
+struct Forwarded {
+	sym   u32
+	state int
+}
+
+// ibusAddress finds the IBus bus: $IBUS_ADDRESS, or the file ibus-daemon
+// writes for the display (~/.config/ibus/bus/MACHINE-HOST-DISPLAY).
+fn ibusAddress() string {
+	if val Some(a) = os.env("IBUS_ADDRESS") {
+		return a
+	}
+	val home = os.env("HOME").unwrap("")
+	val config = os.env("XDG_CONFIG_HOME").unwrap(home + "/.config")
+	var machine = ""
+	for f in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
+		if val Ok(t) = fs.readText(f) {
+			machine = strings.trimSpace(t)
+			break
+		}
+	}
+	if machine == "" {
+		return ""
+	}
+	// DISPLAY is [host]:number[.screen].
+	val display = os.env("DISPLAY").unwrap(":0")
+	val colon = strings.lastIndex(display, ":").unwrap(-1)
+	if colon < 0 {
+		return ""
+	}
+	val host = switch { case colon == 0: "unix"; default: display[:colon] }
+	var number = display[colon + 1:]
+	if val Some(dot) = strings.index(number, ".") {
+		number = number[:dot]
+	}
+	if val Ok(t) = fs.readText(config + "/ibus/bus/" + machine + "-" + host + "-" + number) {
+		for line in strings.split(t, "\n") {
+			if strings.hasPrefix(line, "IBUS_ADDRESS=") {
+				return strings.trimSpace(line[len("IBUS_ADDRESS="):])
+			}
+		}
+	}
+	return ""
+}
+
+// newIBus connects to the input method and makes an input context: None
+// if there's none (GLOSS_GUI_NO_IME: don't look).
+fn newIBus(debug bool) ?*IBus {
+	if os.env("GLOSS_GUI_NO_IME").isSome() {
+		return None
+	}
+	val address = ibusAddress()
+	if address == "" {
+		return None
+	}
+	val c, err = dbus.connect(address)
+	if err != "" {
+		if debug {
+			fmt.eprintln("gui: ibus: " + err)
+		}
+		return None
+	}
+	val w = dbus.writer()
+	w.str("gloss")
+	val reply, ok = c.call("org.freedesktop.IBus", "/org/freedesktop/IBus", "org.freedesktop.IBus", "CreateInputContext", "s", w)
+	if !ok {
+		if debug {
+			fmt.eprintln("gui: ibus: no input context")
+		}
+		c.close()
+		return None
+	}
+	val path = reply.reader().str()
+	c.addMatch("type='signal',interface='" + ibusContext + "',path='" + path + "'")
+	val ib = &IBus(conn: c, path: path, focused: false, rect: (0, 0, 0, 0), debug: debug)
+	ib.callNoReply("SetCapabilities", "u", dbus.writer().u32(ibusCaps))
+	if debug {
+		fmt.eprintln("gui: ibus: " + path)
+	}
+	return Some(ib)
+}
+
+extend IBus {
+	// callNoReply calls one of the context's methods, not waiting.
+	mut fn callNoReply(member, sig string, w *dbus.Writer) {
+		self.conn.send(dbus.MethodCall, ibusName, self.path, ibusContext, member, 0, "", sig, w)
+	}
+
+	// focus focuses the context (a field has the focus), or not.
+	mut fn focus(on bool) {
+		if on != self.focused {
+			self.focused = on
+			self.callNoReply(switch { case on: "FocusIn"; default: "FocusOut" }, "", dbus.writer())
+			if !on {
+				self.rect = (0, 0, 0, 0)
+			}
+		}
+	}
+
+	// cursor tells it where the caret is, in the screen's pixels.
+	mut fn cursor(rect (int, int, int, int)) {
+		if rect != self.rect {
+			self.rect = rect
+			self.callNoReply("SetCursorLocation", "iiii", dbus.writer().i32(rect.0).i32(rect.1).i32(rect.2).i32(rect.3))
+		}
+	}
+
+	// key gives it a key (an X keycode, its keysym and modifiers), pressed
+	// or let go: whether it took it.
+	mut fn key(sym u32, code int, state int, release bool) bool {
+		var st = u32(state)
+		if release {
+			st |= 1 << 30
+		}
+		val w = dbus.writer().u32(sym).u32(u32(code - 8)).u32(st)
+		val r, ok = self.conn.call(ibusName, self.path, ibusContext, "ProcessKeyEvent", "uuu", w)
+		return ok && r.reader().bool()
+	}
+
+	// apply applies what it sent to the app (commits, the preedit,
+	// deletions): the keys it forwarded, to handle as typed.
+	mut fn apply(a ?*App) List<Forwarded> {
+		var forwarded List<Forwarded> = []
+		for m in self.conn.takeSignals() {
+			if m.path != self.path || m.iface != ibusContext {
+				continue
+			}
+			val r = m.reader()
+			match m.member {
+				"CommitText" => {
+					val text = ibusText(r)
+					if self.debug {
+						fmt.eprintln("gui: ibus: commit " + text)
+					}
+					if val Some(app) = a {
+						app.setMarked("")
+						app.insertText(text)
+					}
+				},
+				"UpdatePreeditText" => {
+					val text = ibusText(r)
+					r.u32() // the cursor
+					val visible = r.bool()
+					if val Some(app) = a {
+						app.setMarked(switch { case visible: text; default: "" })
+					}
+				},
+				"HidePreeditText" => {
+					if val Some(app) = a {
+						app.setMarked("")
+					}
+				},
+				"DeleteSurroundingText" => {
+					val offset = r.i32()
+					val n = int(r.u32())
+					if val Some(app) = a {
+						// offset is from the caret: negative is before it.
+						val before = switch { case offset < 0: -offset; default: 0 }
+						deleteAround(app, before, max(0, n - before))
+					}
+				},
+				"ForwardKeyEvent" => {
+					val sym = r.u32()
+					r.u32()
+					val state = int(r.u32())
+					if state & (1 << 30) == 0 {
+						forwarded.push(Forwarded(sym: sym, state: state))
+					}
+				},
+				_ => {},
+			}
+		}
+		return forwarded
+	}
+}
+
+// ibusText reads an IBusText, a variant of (sa{sv}sv): its text.
+fn ibusText(r *dbus.Reader) string {
+	val sig = r.sig()
+	if sig != "(sa{sv}sv)" {
+		r.skip(sig)
+		return ""
+	}
+	r.align(8)
+	r.str() // "IBusText"
+	r.skip("a{sv}")
+	val text = r.str()
+	r.skip("v")
+	return text
+}

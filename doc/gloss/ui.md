@@ -231,13 +231,19 @@ Renderers use keys to offer services, such as `html.location` and
       a `text/uri-list` as paths, or text, from `XdndSelection`.
       `dragData` drags out: the pointer is grabbed, and the aware window
       under it is told.
+    - Input methods are IBus's, over D-Bus (`ibus_linux.gl`): ibus-daemon,
+      or Fcitx5's IBus frontend, found by `IBUS_ADDRESS` or the file
+      ibus-daemon writes for the display. An input context is focused
+      while a field is, told where the caret is, and given each key
+      first. Its preedit is shown marked in the field, and what it
+      commits is typed. `GLOSS_GUI_NO_IME` leaves it out.
 
     `misc/gloss/ui/linux/x11.sh [arm64|amd64]` runs the test app on
     Xvfb, typing and clicking with xdotool and checking the clipboard
     with xclip. It also drags between two app windows, and checks the
     primary selection both ways. Screen readers reach X11's windows
-    through the same AT-SPI bridge as Wayland's. Not yet: input
-    methods.
+    through the same AT-SPI bridge as Wayland's. A stand-in IBus
+    (`linux/ibus`) composes 你好 into a field.
   - **AT-SPI2.** `atspi_linux.gl` shows the accessibility tree to Linux's
     screen readers (Orca) on the accessibility bus. It speaks D-Bus
     through `gloss/sys/dbus`, a client in Gloss: EXTERNAL authentication,

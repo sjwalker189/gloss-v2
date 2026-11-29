@@ -22,8 +22,9 @@ import (
 // frames are drawn (by Vulkan or the software renderer) and put in bands
 // (PutImage). Keys go through the server's keyboard mapping, the
 // pointer's buttons 4-7 are the wheel, cursors are the cursor font's,
-// the scale is Xft.dpi's, full screen is _NET_WM_STATE's, and the
-// clipboard is the CLIPBOARD selection.
+// the scale is Xft.dpi's, full screen is _NET_WM_STATE's, the
+// clipboard is the CLIPBOARD selection, drags are XDND's, and input
+// methods are IBus's.
 
 // X11Platform is a connection to an X server.
 struct X11Platform {
@@ -43,6 +44,7 @@ struct X11Platform {
 	start     time.Instant
 	debug     bool
 	atspi     ?*Atspi // the screen readers' bridge
+	ibus      ?*IBus  // the input method
 }
 
 struct X11Window {
@@ -58,6 +60,7 @@ struct X11Window {
 	mapped   bool
 	lastW    int
 	selected string // its selection, as last offered
+	caret    (int, int, int, int) // the caret, as the input method was last told
 }
 
 // newX11Platform connects to $DISPLAY: None without it.
@@ -71,10 +74,11 @@ fn newX11Platform() ?Platform {
 		return None
 	}
 	val p = &X11Platform(conn: conn, windows: [], focus: None, over: None, keysyms: [], perCode: 0, gc: 0, cursorFont: 0, cursors: {}, scale: 1,
-		atoms: {}, owned: {}, dnd: newX11Dnd(), start: time.now(), debug: os.env("GLOSS_GUI_DEBUG").isSome(), atspi: None)
+		atoms: {}, owned: {}, dnd: newX11Dnd(), start: time.now(), debug: os.env("GLOSS_GUI_DEBUG").isSome(), atspi: None, ibus: None)
 	p.keyboardMapping()
 	p.scale = p.dpiScale()
 	p.atspi = newAtspi(A11yHost(p), p.debug)
+	p.ibus = newIBus(p.debug)
 	if p.debug {
 		fmt.eprintf("gui: X11 %v×%v, depth %v, scale %v\n", conn.width, conn.height, conn.rootDepth, p.scale)
 	}
@@ -191,14 +195,39 @@ extend X11Platform {
 		}
 	}
 
+	// keyEvent handles a key pressed or let go: the input method's first,
+	// while a field has the focus, then the window's.
+	mut fn keyEvent(code int, state int, release bool) {
+		if val Some(ib) = self.ibus {
+			if ib.focused {
+				val took = ib.key(self.symOf(code, state), code, state, release)
+				self.imeApply()
+				if took {
+					return
+				}
+			}
+		}
+		if !release {
+			self.keyDown(self.symOf(code, state), state)
+		}
+	}
+
+	// imeApply applies what the input method sent to the focused window.
+	mut fn imeApply() {
+		if val Some(ib) = self.ibus {
+			for f in ib.apply(self.focus.map(w => w.app)) {
+				self.keyDown(f.sym, f.state)
+			}
+		}
+	}
+
 	// keyDown gives a key to the focused window: named, a shortcut (Ctrl,
 	// as Cmd on macOS), or text.
-	mut fn keyDown(code int, state int) {
+	mut fn keyDown(sym u32, state int) {
 		if self.focus.isNone() {
 			return
 		}
 		val w = self.focus.unwrap(self.windows[0])
-		val sym = self.symOf(code, state)
 		val shift = state & 1 != 0
 		val ctrl = state & 4 != 0
 		val alt = state & 8 != 0
@@ -260,7 +289,10 @@ extend X11Platform {
 		val code = int(e[0] & 0x7f)
 		match code {
 			2 => { // KeyPress
-				self.keyDown(int(e[1]), int(x11.u16At(e, 28)))
+				self.keyEvent(int(e[1]), int(x11.u16At(e, 28)), false)
+			},
+			3 => { // KeyRelease
+				self.keyEvent(int(e[1]), int(x11.u16At(e, 28)), true)
 			},
 			4 | 5 => { // ButtonPress, ButtonRelease
 				if code == 5 && self.dnd.dragging {
@@ -328,6 +360,9 @@ extend X11Platform {
 			10 => { // FocusOut
 				if self.focus.map(f => f.id == x11.u32At(e, 4)) ?? false {
 					self.focus = None
+					if val Some(ib) = self.ibus {
+						ib.focus(false)
+					}
 				}
 			},
 			12 => { // Expose
@@ -496,15 +531,24 @@ extend X11Platform {
 	mut fn wait(seconds f64) {
 		val c = self.conn
 		var timeout = int(seconds * 1000)
-		if val Some(a) = self.atspi {
-			// The server's events, or the screen readers' calls.
-			if !c.pending() {
-				val ready = wayland.pollReadable([c.fd(), a.conn.fd()], timeout)
+		if (self.atspi.isSome() || self.ibus.isSome()) && !c.pending() {
+			// The server's events, the screen readers' calls, or the input
+			// method's signals.
+			val a = self.atspi.map(x => x.conn.fd()) ?? -1
+			val ib = self.ibus.map(x => x.conn.fd()) ?? -1
+			val ready = wayland.pollReadable([c.fd(), a, ib], timeout)
+			if val Some(at) = self.atspi {
 				if ready[1] {
-					a.conn.dispatch(0)
+					at.conn.dispatch(0)
 				}
-				timeout = 0
 			}
+			if val Some(i) = self.ibus {
+				if ready[2] {
+					i.conn.dispatch(0)
+					self.imeApply()
+				}
+			}
+			timeout = 0
 		}
 		var e = c.next(timeout)
 		for len(e) >= 32 {
@@ -665,6 +709,23 @@ extend X11Window {
 		}
 		if val Some(at) = self.p.atspi {
 			at.update(A11yWindow(self))
+		}
+		// The input method, focused while a field is, told where its caret
+		// is.
+		if val Some(ib) = self.p.ibus {
+			if self.p.focus.map(f => f == self) ?? false {
+				val want = a.focusedInput()
+				ib.focus(want)
+				if want {
+					val x, y, cw, ch = a.caretRect()
+					val local = (int(x * s), int(y * s), max(1, int(cw * s)), max(1, int(ch * s)))
+					if local != self.caret || ib.rect == (0, 0, 0, 0) {
+						self.caret = local
+						val ox, oy = self.p.origin(self)
+						ib.cursor((ox + local.0, oy + local.1, local.2, local.3))
+					}
+				}
+			}
 		}
 		// What is newly selected is the primary selection.
 		val sel = selectedText(a)
