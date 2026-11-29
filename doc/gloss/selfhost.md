@@ -197,6 +197,14 @@ plan is to make glossc's own front end (`cst`, `ast`, `check`,
    - Survey: 61 of 63. Gloss by Example: 80 of 80.
 3. **Make it the default**: glossc runs its front end for every
    package; `GLOSSFRONT` goes.
+
+   Done 2026-11-29: glossc's front end compiles every package, glossc
+   included (`selfhost.bash`: stage 1 and stage 2 the same bytes);
+   test/gloss 95/95, Gloss by Example, the gloss/... and cmd/glossc/...
+   tests, and gloss/... built for Linux all pass, and building gloss/...
+   and cmd/glossc takes 10s against v1's 11s. `GLOSSFRONT=v1` (v1's
+   front end) and `GLOSSFRONT=prefix,...` stay for bisecting until
+   step 4; the go command keys its cache by `GLOSSFRONT`.
 4. **Delete** `backend/syntax`, `backend/types2` and the parts of
    `backend/noder` that read syntax trees. The tools that use them
    (gofmt, vet, the LSP) move onto `cst` and `check`.
