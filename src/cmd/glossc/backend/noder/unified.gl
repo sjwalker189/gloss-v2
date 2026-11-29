@@ -20,7 +20,6 @@ import (
 	"cmd/glossc/backend/pgoir"
 	"cmd/glossc/backend/typecheck"
 	"cmd/glossc/backend/types"
-	"cmd/glossc/backend/types2"
 	"cmd/glossc/internal/src"
 )
 
@@ -148,53 +147,6 @@ fn lookupMethod(pkg *types.Pkg, symName string) (*ir.Func, error) {
 	return nil, fmt.errorf("method %s missing from method set of %v", symName, typ)
 }
 
-// unified constructs the local package's Internal Representation (IR)
-// from its syntax tree (AST).
-//
-// The pipeline contains 2 steps:
-//
-//  1. Generate the export data "stub".
-//
-//  2. Generate the IR from the export data above.
-//
-// The package data "stub" at step (1) contains everything from the local package,
-// but nothing that has been imported. When we're actually writing out export data
-// to the output files (see writeNewExport), we run the "linker", which:
-//
-//   - Updates compiler extensions data (e.g. inlining cost, escape analysis results).
-//
-//   - Handles re-exporting any transitive dependencies.
-//
-//   - Prunes out any unnecessary details (e.g. non-inlineable functions, because any
-//     downstream importers only care about inlinable functions).
-//
-// The source files are typechecked twice: once before writing the export data
-// using types2, and again after reading the export data using gc/typecheck.
-// The duplication of work will go away once we only use the types2 type checker,
-// removing the gc/typecheck step. For now, it is kept because:
-//
-//   - It reduces the engineering costs in maintaining a fork of typecheck
-//     (e.g. no need to backport fixes like CL 327651).
-//
-//   - It makes it easier to pass toolstash -cmp.
-//
-//   - Historically, we would always re-run the typechecker after importing a package,
-//     even though we know the imported data is valid. It's not ideal, but it's
-//     not causing any problems either.
-//
-//   - gc/typecheck is still in charge of some transformations, such as rewriting
-//     multi-valued function calls or transforming ir.OINDEX to ir.OINDEXMAP.
-//
-// Using the syntax tree with types2, which has a complete representation of generics,
-// the unified IR has the full typed AST needed for introspection during step (1).
-// In other words, we have all the necessary information to build the generic IR form
-// (see writer.captureVars for an example).
-fn unified(m PosMap, noders []*Noder) {
-	val data = writePkgStub(m, noders)
-	base.timer.start("fe", "read")
-	unifiedData(data)
-}
-
 // unifiedData reads the package from its unified IR, data.
 fn unifiedData(data string) {
 	inline.inlineCall = unifiedInlineCall
@@ -318,96 +270,6 @@ fn readBodies(target *ir.Package, duringInlining bool, profile *pgoir.Profile) {
 			fn_.body = nil // free memory
 		}
 	}
-}
-
-// writePkgStub type checks the given parsed source files,
-// writes an export data package stub representing them,
-// and returns the result.
-fn writePkgStub(m PosMap, noders []*Noder) string {
-	base.timer.start("fe", "typecheck")
-	val pkg, info, otherInfo = checkFiles(m, noders)
-
-	base.timer.start("fe", "write")
-	val pw = newPkgWriter(m, pkg, info, otherInfo)
-	pw.gloss = isGlossPackage(noders)
-	glossUnit = pw.gloss
-
-	pw.collectDecls(noders)
-
-	val publicRootWriter = pw.newWriter(pkgbits.sectionMeta, pkgbits.syncPublic)
-	val privateRootWriter = pw.newWriter(pkgbits.sectionMeta, pkgbits.syncPrivate)
-
-	assert(publicRootWriter.idx == pkgbits.publicRootIdx)
-	assert(privateRootWriter.idx == pkgbits.privateRootIdx)
-
-	{
-		val w = publicRootWriter
-		w.pkg(pkg)
-
-		if w.version().has(pkgbits.hasInit) {
-			w.bool(false)
-		}
-
-		val scope = pkg.scope()
-		val names = scope.names()
-		w.len(len(names))
-		for name in names {
-			w.obj(scope.lookup(name), nil)
-		}
-
-		w.sync(pkgbits.syncEOF)
-		w.flush()
-	}
-
-	{
-		val w = privateRootWriter
-		w.pkgInit(noders)
-		w.flush()
-	}
-
-	var sb strings.Builder
-	pw.dumpTo(&sb)
-
-	// At this point, we're done with types2. Make sure the package is
-	// garbage collected.
-	freePackage(pkg)
-
-	return sb.string()
-}
-
-// freePackage ensures the given package is garbage collected.
-fn freePackage(pkg *types2.Package) {
-	// The GC test below relies on a precise GC that runs finalizers as
-	// soon as objects are unreachable. Our implementation provides
-	// this, but other/older implementations may not (e.g., Go 1.4 does
-	// not because of #22350). To avoid imposing unnecessary
-	// restrictions on the GOROOT_BOOTSTRAP toolchain, we skip the test
-	// during bootstrapping.
-	if base.compilerBootstrap || base.debug.gcCheck == 0 {
-		*pkg = types2.Package()
-		return
-	}
-
-	// Set a finalizer on pkg so we can detect if/when it's collected.
-	val done = make(chan struct{})
-	runtime.setFinalizer(pkg, fn(*types2.Package) { close(done) })
-
-	// Important: objects involved in cycles are not finalized, so zero
-	// out pkg to break its cycles and allow the finalizer to run.
-	*pkg = types2.Package()
-
-	// It typically takes just 1 or 2 cycles to release pkg, but it
-	// doesn't hurt to try a few more times.
-	for var i = 0; i < 10; i++ {
-		select {
-		case <-done:
-			return
-		default:
-			runtime.gc()
-		}
-	}
-
-	base.fatalf("package never finalized")
 }
 
 // readPackage reads package export data from pr to populate
