@@ -1,0 +1,193 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// This file implements completion of import paths: in import "ui/| the
+// packages whose path, or a tail of it starting at a /, begins with what
+// is typed (gloss/ui/html, gloss/ui/tui, ...).
+
+package glosstoolmain
+
+import (
+	"golang/io/fs"
+	"golang/os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"golang/sync"
+)
+
+var (
+	importOnce  sync.Once
+	importPaths []string // the standard and gloss/ packages' import paths
+)
+
+// importString reports whether the cursor, after before on line l of
+// lines, is in the path of an import, and the column of the path's
+// opening quote.
+fn importString(lines []string, l int, before string) (int, bool) {
+	val q = strings.lastIndexByte(before, '"').unwrap(-1)
+	if q < 0 || strings.count(before, "\"") % 2 == 0 {
+		return 0, false
+	}
+	val head = strings.trimSpace(before[:q])
+	if strings.hasPrefix(head, "import") {
+		val rest = strings.trimSpace(strings.trimPrefix(head, "import"))
+		return q, rest == "" || rest == "(" || isAlias(rest)
+	}
+	if head != "" && !isAlias(head) {
+		return 0, false
+	}
+	// A line of an import ( ... ) block.
+	for var i = l - 1; i >= 0; i-- {
+		val t = strings.trimSpace(lines[i])
+		if strings.hasPrefix(t, "import") && strings.hasSuffix(t, "(") {
+			return q, true
+		}
+		if t != "" && !strings.hasPrefix(t, "\"") && !strings.hasPrefix(t, "//") && !strings.contains(t, " \"") {
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
+// isAlias reports whether s is the name an import gives its package.
+fn isAlias(s string) bool { return s == "_" || s == "." || isIdent(s) }
+
+// glossImportPaths returns the import paths of the standard packages
+// (strings, http/server, ...), the gloss/ packages (gloss/ui/html, ...)
+// and unsafe, leaving out internal ones.
+fn glossImportPaths() []string {
+	importOnce.do(fn() {
+		var paths = []string(["unsafe"])
+		for _, ps in stdPackages() {
+			paths = append(paths, ps...)
+		}
+		val root = filepath.join(goroot(), "src", "gloss")
+		paths = append(paths, packageDirs(root, "gloss", fn(rel string) bool { return rel == "std" })...)
+		sort.strings(paths)
+		importPaths = paths
+	})
+	return importPaths
+}
+
+// packageDirs returns the import paths, prefix/rel, of the directories
+// under root holding Gloss source, but not internal, testdata, vendor or
+// hidden ones, nested modules, or those skip reports.
+fn packageDirs(root, prefix string, skip fn(string) bool) []string {
+	var paths = []string([])
+	filepath.walkDir(root, fn(p string, d fs.DirEntry, err error) error {
+		if err != nil || !d.isDir() {
+			return nil
+		}
+		val rel, err = filepath.rel(root, p)
+		if err != nil {
+			return nil
+		}
+		if rel != "." {
+			val name = d.name()
+			if name == "internal" || name == "testdata" || name == "vendor" || strings.hasPrefix(name, ".") || strings.hasPrefix(name, "_") || skip(filepath.toSlash(rel)) {
+				return filepath.skipDir
+			}
+			if isFile(filepath.join(p, "gloss.mod")) || isFile(filepath.join(p, "go.mod")) {
+				return filepath.skipDir
+			}
+		}
+		if hasGlossFile(p) {
+			if rel == "." {
+				paths = append(paths, prefix)
+			} else {
+				paths = append(paths, prefix + "/" + filepath.toSlash(rel))
+			}
+		}
+		return nil
+	})
+	return paths
+}
+
+fn isFile(p string) bool {
+	val _, err = os.stat(p)
+	return err == nil
+}
+
+// modulePackages returns the import paths of the packages of the module
+// holding dir, but not dir's own.
+fn modulePackages(dir string) []string {
+	var root = dir
+	var data []byte
+	for {
+		if val b, err = os.readFile(filepath.join(root, "gloss.mod")); err == nil {
+			data = b
+			break
+		}
+		if val b, err = os.readFile(filepath.join(root, "go.mod")); err == nil {
+			data = b
+			break
+		}
+		val up = filepath.dir(root)
+		if up == root {
+			return []string([])
+		}
+		root = up
+	}
+	var mod = ""
+	for l in strings.split(string(data), "\n") {
+		if val rest, ok = stringsCutPrefix(strings.trimSpace(l), "module "); ok {
+			mod = strings.trim(strings.trimSpace(rest), "\"")
+			break
+		}
+	}
+	if mod == "" || root == filepath.join(goroot(), "src") {
+		return []string([])
+	}
+	var own = mod
+	if val rel, err = filepath.rel(root, dir); err == nil && rel != "." {
+		own = mod + "/" + filepath.toSlash(rel)
+	}
+	var paths = []string([])
+	for p in packageDirs(root, mod, fn(string) bool { return false }) {
+		if p != own {
+			paths = append(paths, p)
+		}
+	}
+	return paths
+}
+
+// importCompletion returns the completions of the import path being
+// written on line l from the opening quote at column q to the cursor at
+// column c, for the file path.
+fn importCompletion(path string, l, q, c int, typed string) []map<string, any> {
+	var items = []map<string, any>([])
+	val r = LspRange(Position(l, q + 1), Position(l, c))
+	val add = fn(ipath, detail string) {
+		var filter = ""
+		if strings.hasPrefix(ipath, typed) {
+			filter = ipath
+		} else {
+			for i, ch in ipath {
+				if ch == '/' && strings.hasPrefix(ipath[i+1:], typed) {
+					filter = ipath[i+1:]
+					break
+				}
+			}
+			if filter == "" {
+				return
+			}
+		}
+		items = append(items, map<string, any>({
+			"label":      ipath,
+			"kind":       kindModule,
+			"detail":     detail,
+			"filterText": filter,
+			"sortText":   filter,
+			"textEdit":   TextEdit(Range: r, newText: ipath),
+		}))
+	}
+	for p in modulePackages(filepath.dir(path)) {
+		add(p, "module package")
+	}
+	for p in glossImportPaths() {
+		add(p, "")
+	}
+	return items
+}
