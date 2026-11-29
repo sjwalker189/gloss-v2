@@ -1,0 +1,887 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package lsp
+
+// Completion: the members of a value, type or package after a dot; the
+// variants of the enum expected in a pattern or a value; the names in
+// scope; the standard packages, importing them; and import paths.
+
+import (
+	"../cst"
+	"../syntax"
+	"../types"
+	"json"
+	"path/filepath"
+	"strings"
+)
+
+// completion item kinds (the protocol's CompletionItemKind)
+const kindMethod = 2
+const kindFunction = 3
+const kindField = 5
+const kindVariable = 6
+const kindModule = 9
+const kindKeyword = 14
+const kindEnumMember = 20
+const kindConstant = 21
+const kindStruct = 22
+
+// placeholder completes a selector being written (x.), so that the line
+// parses and x is checked.
+const placeholder = "lspCompletion__"
+
+// An Item is a completion item.
+struct Item {
+	label  string
+	kind   int
+	detail string
+	// sort, if set, sorts the item first (the variants expected).
+	sort   string
+	module string // the package an item imports
+	edits  List<json.Value>
+
+	fn json() json.Value {
+		var e = List<(string, json.Value)>([("label", jstr(self.label)), ("kind", jint(self.kind)), ("detail", jstr(self.detail))])
+		if self.sort != "" {
+			e.push(("sortText", jstr(self.sort)))
+			e.push(("preselect", jbool(true)))
+		}
+		if self.module != "" {
+			e.push(("labelDetails", jobj([("description", jstr(self.module))])))
+			e.push(("additionalTextEdits", jarr(self.edits)))
+		}
+		return jobj(e)
+	}
+}
+
+extend Server {
+	mut fn completion(path string, p Position) json.Value {
+		val lines = self.lines(path)
+		if p.line < 0 || p.line >= len(lines) {
+			return jarr([])
+		}
+		val line = lines[p.line]
+		val col = min(max(p.character, 0), len(line))
+		val before = line[:col]
+
+		// The path of an import: the packages there are.
+		if val Some(q) = importString(lines, p.line, before) {
+			return jarr(importCompletion(path, p.line, q, col, before[q + 1:]))
+		}
+
+		var k = len(before)
+		for k > 0 && isIdentByte(before[k - 1]) {
+			k--
+		}
+		val prefix = before[k:]
+		val rest = before[:k]
+		val ps = self.completionState(path, lines, p.line, col, prefix, rest)
+		var items = List<Item>([])
+		val add = (label string, kind int, detail string) => {
+			if strings.hasPrefix(label, prefix) && !strings.hasPrefix(label, "Gloss_") && !strings.hasPrefix(label, "GlossDefault_") && label != placeholder && !strings.contains(label, ".") && !items.any(it => it.label == label) {
+				items.push(Item(label: label, kind: kind, detail: detail, sort: "", module: "", edits: []))
+			}
+		}
+		val fi = ps.fileIndex(path)
+		if val None = fi {
+			for kw in keywords {
+				add(kw, kindKeyword, "")
+			}
+			return jarr(items.map(it => it.json()).collect())
+		}
+		val i = must(fi)
+		val actions = Actions(ps: ps, fi: i, path: path, uri: pathToURI(path), lines: lines)
+
+		if strings.hasSuffix(rest, ".") {
+			val chain = strings.hasSuffix(rest, "?.")
+			val dot = ps.offset(i, Position(line: p.line, character: len(rest) - switch { case chain: 2; default: 1 }))
+			for it in ps.members(i, dot, chain, prefix, &actions) {
+				if strings.hasPrefix(it.label, prefix) && !items.any(x => x.label == it.label) {
+					items.push(it)
+				}
+			}
+			return jarr(items.map(it => it.json()).collect())
+		}
+
+		val off = ps.offset(i, Position(line: p.line, character: col))
+		// A pattern of a match or switch: the variants of the type
+		// expected.
+		if val Some(vs) = ps.patternVariants(i, off, lines, p.line, before) {
+			for v in vs {
+				add(v.0, kindEnumMember, v.1)
+			}
+			return jarr(items.map(it => it.json()).collect())
+		}
+
+		// A value of an expected enum type: its variants first.
+		for v in ps.valueVariants(i, lines, p.line, before) {
+			if strings.hasPrefix(v.0, prefix) && !items.any(x => x.label == v.0) {
+				items.push(Item(label: v.0, kind: kindEnumMember, detail: v.1, sort: "0" + v.0, module: "", edits: []))
+			}
+		}
+
+		// The names in scope.
+		var seen Map<string, bool> = {}
+		for o in ps.namesAt(i, off) {
+			seen[o.0] = true
+			add(o.0, o.1, o.2)
+		}
+		// The standard packages not imported, each importing itself.
+		if prefix != "" {
+			for name, paths in stdPackages() {
+				if seen.get(name).unwrap(false) || !strings.hasPrefix(name, prefix) {
+					continue
+				}
+				for ip in paths {
+					val edits = switch val e = actions.importEdit(ip); e { case Some(x): [x]; default: List<json.Value>([]) }
+					items.push(Item(label: name, kind: kindModule, detail: `import "${ip}"`, sort: "", module: ip, edits: edits))
+				}
+			}
+		}
+		for kw in keywords {
+			add(kw, kindKeyword, "")
+		}
+		return jarr(items.map(it => it.json()).collect())
+	}
+
+	// completionState returns the package of path checked with the line
+	// being written completed: a name after a dot, and the brackets it
+	// leaves open closed, so that it parses and what is before the
+	// cursor is checked.
+	mut fn completionState(path string, lines List<string>, line, col int, prefix, rest string) *Package {
+		val text = lines[line]
+		val after = text[col:]
+		var ins = ""
+		if prefix == "" && strings.hasSuffix(rest, ".") {
+			ins = placeholder
+		}
+		if strings.trimSpace(after) == "" {
+			var stack List<u8>
+			var i = 0
+			val before = text[:col]
+			for i < len(before) {
+				val c = before[i]
+				match c {
+					'(' => stack.push(')'),
+					'[' => stack.push(']'),
+					'{' => stack.push('}'),
+					')' | ']' | '}' => {
+						if len(stack) > 0 {
+							stack = stack[:len(stack) - 1]
+						}
+					},
+					'"' | '\'' | '`' => {
+						i++
+						for i < len(before) && before[i] != c {
+							if before[i] == '\\' {
+								i++
+							}
+							i++
+						}
+					},
+					'/' => {
+						if i + 1 < len(before) && before[i + 1] == '/' {
+							i = len(before)
+						}
+					},
+					_ => {},
+				}
+				i++
+			}
+			for var j = len(stack) - 1; j >= 0; j-- {
+				ins += string(rune(stack[j]))
+			}
+			val t = strings.trimSpace(text)
+			if (strings.hasPrefix(t, "if ") || strings.hasPrefix(t, "for ") || strings.hasPrefix(t, "match ") || strings.hasPrefix(t, "switch ")) && !strings.contains(t, "{") {
+				ins += " {}"
+			}
+		}
+		if ins == "" {
+			return self.state(path)
+		}
+		var docs Map<string, string> = {}
+		for k, v in self.docs {
+			docs[k] = v
+		}
+		var ls = lines.concat([])
+		ls[line] = text[:col] + ins + after
+		docs[path] = strings.join(ls, "\n")
+		return load(filepath.dir(path), docs)
+	}
+}
+
+extend Package {
+	// members returns the completions of x. whose dot is at the offset
+	// dot of the file fi (or, in an optional chain x?., the ?).
+	mut fn members(fi int, dot u32, chain bool, prefix string, actions *Actions) List<Item> {
+		var out List<Item>
+		val add = (o types.Object) => {
+			val name = o.objName()
+			if !out.any(x => x.label == name) {
+				out.push(Item(label: name, kind: objectKind(o), detail: self.describe(o), sort: "", module: "", edits: []))
+			}
+		}
+		// The operand: the selector whose dot is here, or the name before
+		// it.
+		var base = Option<cst.Node>.None
+		walk(self.root(fi), n => {
+			if isSome(base) || n.start() > dot || dot > n.end() {
+				return false
+			}
+			if n.kind() == cst.NodeKind.FieldExpr {
+				for t in n.tokens() {
+					if t.start() == dot && (t.kind() == syntax.TokenKind.Period || t.kind() == syntax.TokenKind.QDot) {
+						base = n.children().first()
+					}
+				}
+			}
+			return true
+		})
+		var typ = Option<types.Type>.None
+		var nameTok = Option<Name>.None
+		if val Some(b) = base {
+			if b.kind() == cst.NodeKind.NameExpr {
+				if val Some(t) = firstName(b) {
+					nameTok = Some(Name(tok: t, parent: b))
+				}
+			}
+			typ = self.typeOf(fi, b)
+		} else if dot > 0 {
+			if val Some(n) = nameAt(self.root(fi), dot) {
+				if n.tok.end() == dot {
+					nameTok = Some(n)
+				}
+			}
+		}
+		if val Some(n) = nameTok {
+			val obj = self.objectOf(fi, n.tok, n.parent)
+			match obj {
+				Some(o) => {
+					switch typeof(o) {
+					case *types.PkgName:
+						for name in o.imported.scope.names() {
+							if val Some(m) = o.imported.scope.lookup(name) {
+								if m.objName() == name && m.isPub() {
+									add(m)
+								}
+							}
+						}
+						return out
+					case *types.TypeName:
+						if val e, ok = o.objType().underlying().(*types.Enum); ok {
+							for v in e.variants {
+								out.push(Item(label: v.name, kind: kindEnumMember, detail: o.name + "." + v.name, sort: "", module: "", edits: []))
+							}
+						}
+						return out
+					}
+					if val None = typ {
+						typ = Some(o.objType())
+					}
+				},
+				None => {
+					if !chain && !isSome(typ) && !self.isSelected(fi, n) {
+						// A standard package not imported yet: its members,
+						// each importing it.
+						for ip in stdPackages().get(n.tok.text()) ?? [] {
+							val pkg = importStd(self.dir, ip)
+							if val None = pkg {
+								continue
+							}
+							val edits = switch val e = actions.importEdit(ip); e { case Some(x): [x]; default: List<json.Value>([]) }
+							val p = must(pkg)
+							for name in p.scope.names() {
+								if val Some(m) = p.scope.lookup(name) {
+									if m.objName() == name && m.isPub() && strings.hasPrefix(name, prefix) {
+										out.push(Item(label: name, kind: objectKind(m), detail: self.describe(m), sort: "", module: ip, edits: edits))
+									}
+								}
+							}
+							break // the shortest path: strconv, not some/strconv
+						}
+						return out
+					}
+				},
+			}
+		}
+		if val None = typ {
+			return out
+		}
+		var t = must(typ)
+		if t == types.Invalid {
+			return out
+		}
+		if chain {
+			match optionElem(t) {
+				Some(e) => {
+					t = e
+				},
+				None => return out,
+			}
+		}
+		for o in membersOf(t) {
+			add(o)
+		}
+		if val Some(lt) = self.collectionOf(t) {
+			for o in membersOf(lt) {
+				add(o)
+			}
+		}
+		if val ch, ok = t.underlying().(*types.Chan); ok {
+			val elem = self.typeString(ch.elem)
+			if ch.dir != types.ChanDir.RecvOnly {
+				out.push(Item(label: "send", kind: kindMethod, detail: "fn send(v " + elem + ")", sort: "", module: "", edits: []))
+				out.push(Item(label: "close", kind: kindMethod, detail: "fn close()", sort: "", module: "", edits: []))
+			}
+			if ch.dir != types.ChanDir.SendOnly {
+				out.push(Item(label: "receive", kind: kindMethod, detail: "fn receive() ?" + elem, sort: "", module: "", edits: []))
+			}
+		}
+		return out
+	}
+
+	// isSelected reports whether the name n is itself selected, the f of
+	// x.f, so not a package's name.
+	fn isSelected(fi int, n Name) bool {
+		val src = self.files[fi].src
+		var i = int(n.tok.start())
+		for i > 0 && (src[i - 1] == ' ' || src[i - 1] == '\t') {
+			i--
+		}
+		return i > 0 && src[i - 1] == '.'
+	}
+
+	// namesAt returns the names in scope at the offset off of the file fi:
+	// the locals declared before it in the blocks around it, the
+	// package's, the file's imports, the prelude's and the predeclared.
+	// Each is its name, completion kind and detail.
+	mut fn namesAt(fi int, off u32) List<(string, int, string)> {
+		var out List<(string, int, string)>
+		var seen Map<string, bool> = {}
+		val add = (name string, o types.Object) => {
+			if !seen.get(name).unwrap(false) && name != "_" {
+				seen[name] = true
+				out.push((name, objectKind(o), self.describe(o)))
+			}
+		}
+		if !self.checked {
+			return out
+		}
+		// Locals, innermost first.
+		var locals List<(u32, string, types.Object)>
+		for kv in self.info.defs.entries() {
+			val k, o = kv
+			if k.file != fi || k.start >= off {
+				continue
+			}
+			if val Some(n) = nameAt(self.root(fi), k.start) {
+				if val Some(sc) = scopeNode(n.parent) {
+					if sc.start() <= off && off <= sc.end() && sc.kind() != cst.NodeKind.SourceFile {
+						locals.push((k.start, n.tok.text(), o))
+					}
+				}
+			}
+		}
+		locals.sort((a, b) => int(b.0) - int(a.0))
+		for l in locals {
+			add(l.1, l.2)
+		}
+		// self, in a method.
+		if val Some(n) = innermostAt(self.root(fi), off, c => c.kind() == cst.NodeKind.FnDecl) {
+			if val Some(p) = n.parent() {
+				if p.kind() != cst.NodeKind.SourceFile && p.kind() != cst.NodeKind.DeclGroup {
+					if !seen.get("self").unwrap(false) {
+						seen["self"] = true
+						out.push(("self", kindVariable, "self"))
+					}
+				}
+			}
+		}
+		if val Some(pkg) = self.pkg {
+			for name in pkg.scope.names() {
+				if val Some(o) = pkg.scope.lookup(name) {
+					if o.objName() == name {
+						add(name, o)
+					}
+				}
+			}
+		}
+		val fsc = self.files[fi].scope
+		for name, o in fsc.elems {
+			add(name, o)
+		}
+		if val Some(pp) = self.prelude() {
+			if val Some(pkg) = self.pkg {
+				if pp != pkg {
+					for name in pp.scope.names() {
+						if val Some(o) = pp.scope.lookup(name) {
+							if o.objName() == name && o.isPub() {
+								add(name, o)
+							}
+						}
+					}
+				}
+			}
+		}
+		val u = types.universeScope()
+		for name in u.names() {
+			if types.removedUniverse(name) != "" || name == "byte" || name == "rune" || name == "uintptr" {
+				continue
+			}
+			if val Some(o) = u.lookup(name) {
+				add(name, o)
+			}
+		}
+		return out
+	}
+
+	// patternVariants returns the variants that can complete the pattern
+	// being written at the offset off, line l of the file fi, where
+	// before is the line's text before it: in match r { Err(| the
+	// variants of r's error type. It returns None if off is not in a
+	// pattern, or no enum type is expected there.
+	mut fn patternVariants(fi int, off u32, lines List<string>, l int, before string) ?List<(string, string)> {
+		// The innermost match or switch whose braces hold off.
+		var subject = Option<cst.Node>.None
+		var isMatch = false
+		walk(self.root(fi), n => {
+			if n.start() > off || off > n.end() {
+				return false
+			}
+			if n.kind() == cst.NodeKind.MatchExpr || n.kind() == cst.NodeKind.SwitchStmt || n.kind() == cst.NodeKind.SwitchExpr {
+				if val Some(lb) = n.token(syntax.TokenKind.LBrace) {
+					if lb.start() < off {
+						if val Some(s) = n.children().first() {
+							if s.end() <= lb.start() && s.kind() != cst.NodeKind.Block {
+								subject = Some(s)
+								isMatch = n.kind() == cst.NodeKind.MatchExpr
+							}
+						}
+					}
+				}
+			}
+			return true
+		})
+		if val None = subject {
+			return None
+		}
+		val s = must(subject)
+		if s.kind() == cst.NodeKind.CallExpr && strings.hasPrefix(s.text(), "typeof") {
+			return None
+		}
+		val typ = self.typeOf(fi, s)
+		if val None = typ {
+			return None
+		}
+		// off must be directly in the braces (not in an arm's block), and
+		// in the arm's pattern: before => in a match, after case in a
+		// switch.
+		val end = self.position(fi, s.end())
+		var depth = 0
+		for var k = end.line; k <= l && k < len(lines); k++ {
+			var text = lines[k]
+			if k == l {
+				text = before
+			}
+			if k == end.line && end.character <= len(text) {
+				text = text[end.character:]
+			}
+			depth += strings.count(text, "{") - strings.count(text, "}")
+		}
+		if depth != 1 {
+			return None
+		}
+		var pat = strings.trimSpace(before)
+		if isMatch {
+			if strings.contains(pat, "=>") {
+				return None
+			}
+		} else {
+			if val Some(after) = strings.cutPrefix(pat, "case ") {
+				pat = after
+			} else {
+				return None
+			}
+			if strings.contains(pat, ":") {
+				return None
+			}
+		}
+		return Some(self.variantsIn(must(typ), pat))
+	}
+
+	// valueVariants returns the variants that can complete the value
+	// being written on line l, where before is the line's text before the
+	// cursor, if an enum type is expected there: an argument of a call,
+	// the value of an assignment or declaration, or of a return (or of
+	// an arm of a match or switch returned).
+	mut fn valueVariants(fi int, lines List<string>, l int, before string) List<(string, string)> {
+		if val Some(vs) = self.argVariants(fi, l, before) {
+			return vs
+		}
+		if val Some(vs) = self.assignVariants(fi, l, before) {
+			return vs
+		}
+		val trimmed = strings.trimSpace(before)
+		var expr = ""
+		if val Some(i) = strings.lastIndex(before, "=>") {
+			// An arm's value: the match must be returned.
+			expr = before[i + 2:]
+			var depth = 0
+			var returned = false
+			for var k = l - 1; k >= 0; k-- {
+				depth += strings.count(lines[k], "}") - strings.count(lines[k], "{")
+				if depth < 0 {
+					val t = strings.trimSpace(lines[k])
+					returned = strings.hasPrefix(t, "return match ") || strings.hasPrefix(t, "return switch ")
+					break
+				}
+			}
+			if !returned {
+				return []
+			}
+		} else if val Some(r) = strings.cutPrefix(trimmed, "return ") {
+			expr = r
+		} else if trimmed == "return" {
+			expr = ""
+		} else {
+			return []
+		}
+		val off = self.offset(fi, Position(line: l, character: len(before)))
+		val typ = self.funcResult(fi, off)
+		if val None = typ {
+			return []
+		}
+		return self.variantsIn(must(typ), expr)
+	}
+
+	// funcResult returns the result type of the function whose body holds
+	// the offset off, if it has one.
+	mut fn funcResult(fi int, off u32) ?types.Type {
+		val fd = innermostAt(self.root(fi), off, n => n.kind() == cst.NodeKind.FnDecl)
+		if val None = fd {
+			return None
+		}
+		val n = must(fd)
+		val name = firstName(n)
+		if val None = name {
+			return None
+		}
+		val obj = self.objectOf(fi, must(name), n)
+		if val Some(o) = obj {
+			if val f, ok = o.(*types.Func); ok && len(f.sig.results) == 1 {
+				return Some(f.sig.results[0].typ)
+			}
+		}
+		return None
+	}
+
+	// argVariants returns the variants that can complete an argument of a
+	// call being written, if the parameter's type is an enum (or holds one
+	// through the variants open in the argument): in f(|, f(Some(| or
+	// f(x, Wrap(| . The innermost call whose function is known decides.
+	mut fn argVariants(fi int, l int, before string) ?List<(string, string)> {
+		var opens List<int>
+		var i = 0
+		for i < len(before) {
+			val c = before[i]
+			match c {
+				'(' | '[' | '{' => opens.push(i),
+				')' | ']' | '}' => {
+					if len(opens) > 0 {
+						opens = opens[:len(opens) - 1]
+					}
+				},
+				'"' | '\'' | '`' => {
+					i++
+					for i < len(before) && before[i] != c {
+						if before[i] == '\\' {
+							i++
+						}
+						i++
+					}
+				},
+				_ => {},
+			}
+			i++
+		}
+		for var k = len(opens) - 1; k >= 0; k-- {
+			val o = opens[k]
+			if before[o] != '(' {
+				return None // in a literal or block
+			}
+			if o == 0 {
+				continue
+			}
+			// The argument being written, and its index.
+			var arg = o + 1
+			var idx = 0
+			var depth = 0
+			for var j = o + 1; j < len(before); j++ {
+				match before[j] {
+					'(' | '[' | '{' => {
+						depth++
+					},
+					')' | ']' | '}' => {
+						depth--
+					},
+					',' => {
+						if depth == 0 {
+							idx++
+							arg = j + 1
+						}
+					},
+					_ => {},
+				}
+			}
+			val pt = self.paramType(fi, self.offset(fi, Position(line: l, character: o - 1)), idx)
+			if val Some(t) = pt {
+				return Some(self.variantsIn(t, before[arg:]))
+			}
+		}
+		return None
+	}
+
+	// paramType returns the type of parameter idx of the function named at
+	// the offset off, if it is known and not generic.
+	mut fn paramType(fi int, off u32, idx int) ?types.Type {
+		val name = nameAt(self.root(fi), off)
+		if val None = name {
+			return None
+		}
+		val n = must(name)
+		var sig = Option<*types.Signature>.None
+		if val Some(o) = self.objectOf(fi, n.tok, n.parent) {
+			switch typeof(o) {
+			case *types.Func:
+				sig = Some(o.sig)
+			case *types.Var:
+				if val s, ok = o.typ.underlying().(*types.Signature); ok {
+					sig = Some(s)
+				}
+			}
+		}
+		if val None = sig {
+			return None
+		}
+		val s = must(sig)
+		if len(s.tparams) > 0 || len(s.params) == 0 {
+			return None
+		}
+		var k = idx
+		if k >= len(s.params) {
+			if !s.variadic {
+				return None
+			}
+			k = len(s.params) - 1
+		}
+		var t = s.params[k].typ
+		if s.variadic && k == len(s.params) - 1 {
+			if val sl, ok = t.(*types.Slice); ok {
+				t = sl.elem
+			}
+		}
+		return Some(t)
+	}
+
+	// assignVariants returns the variants that can complete the value of
+	// an assignment or declaration of a variable of an enum type: var x T
+	// = |, x = |.
+	mut fn assignVariants(fi int, l int, before string) ?List<(string, string)> {
+		val t = strings.trimSpace(before)
+		val eq = strings.index(t, "=")
+		if val None = eq {
+			return None
+		}
+		val i = must(eq)
+		if i == 0 || strings.containsAny(t[i - 1:i], "!<>:=+-*/%&|^") || i + 1 < len(t) && (t[i + 1] == '=' || t[i + 1] == '>') {
+			return None // not = (a comparison, =>, op=)
+		}
+		var lhs = strings.trimSpace(t[:i])
+		if val Some(d) = strings.cutPrefix(lhs, "var ") {
+			lhs = strings.split(strings.trimSpace(d), " ")[0]
+		} else if val Some(d) = strings.cutPrefix(lhs, "val ") {
+			lhs = strings.split(strings.trimSpace(d), " ")[0]
+		}
+		if !isIdent(lhs) {
+			return None
+		}
+		val col = strings.index(before, lhs) ?? -1
+		if col < 0 {
+			return None
+		}
+		if val Some(n) = nameAt(self.root(fi), self.offset(fi, Position(line: l, character: col))) {
+			if val Some(o) = self.objectOf(fi, n.tok, n.parent) {
+				return Some(self.variantsIn(o.objType(), t[i + 1:]))
+			}
+		}
+		return None
+	}
+
+	// variantsIn returns the variants of the enum type expected at the end
+	// of the text pat, where typ is expected at its start: following the
+	// variants whose parentheses are open, in Err(Wrap(| the variants of
+	// the payload of Wrap in the payload of Err. Each is its name and a
+	// detail.
+	mut fn variantsIn(typ types.Type, pat string) List<(string, string)> {
+		var t = typ
+		for open in openVariants(pat) {
+			val e = enumOf(t)
+			if val None = e {
+				return []
+			}
+			var next = Option<types.Type>.None
+			for v in must(e).variants {
+				if v.name == open.0 && open.1 < len(v.fields) {
+					next = Some(v.fields[open.1].typ)
+				}
+			}
+			if val None = next {
+				return []
+			}
+			t = must(next)
+		}
+		val e = enumOf(t)
+		if val None = e {
+			return []
+		}
+		val name = self.typeString(t)
+		var out List<(string, string)>
+		for v in must(e).variants {
+			var detail = name + "." + v.name
+			if len(v.fields) > 0 {
+				detail += "(" + strings.join(v.fields.map(f => switch { case f.name != "": f.name + " " + self.typeString(f.typ); default: self.typeString(f.typ) }).collect(), ", ") + ")"
+			}
+			out.push((v.name, detail))
+		}
+		return out
+	}
+}
+
+// enumOf returns the enum type t is, through a pointer.
+fn enumOf(t types.Type) ?*types.Enum {
+	var u = t.underlying()
+	if val p, ok = u.(*types.Pointer); ok {
+		u = p.elem.underlying()
+	}
+	if val e, ok = u.(*types.Enum); ok {
+		return Some(e)
+	}
+	return None
+}
+
+// openVariants returns the variant patterns open at the end of the text
+// pat, outermost first, each with the index of the element being
+// written: [(Err, 0)] for "Err(", [(Ok, 0), (Pair, 1)] for "Ok(Pair(a, ".
+fn openVariants(pat string) List<(string, int)> {
+	var stack List<(string, int)>
+	var name = ""
+	for r in pat {
+		if r < 128 && isIdentByte(u8(r)) || r == '.' {
+			name += string(r)
+			continue
+		}
+		match r {
+			'(' => {
+				if val Some(i) = strings.lastIndex(name, ".") {
+					name = name[i + 1:] // Error.Wrap( is Wrap(
+				}
+				stack.push((name, 0))
+			},
+			')' => {
+				if len(stack) > 0 {
+					stack = stack[:len(stack) - 1]
+				}
+			},
+			',' => {
+				if len(stack) > 0 {
+					val top = stack[len(stack) - 1]
+					stack[len(stack) - 1] = (top.0, top.1 + 1)
+				}
+			},
+			_ => {},
+		}
+		name = ""
+	}
+	return stack
+}
+
+// scopeNode returns the node whose extent is the scope of a name
+// declared in the node n: the block, function, loop, arm or case around
+// it.
+fn scopeNode(n cst.Node) ?cst.Node {
+	return ancestor(n, c => match c.kind() {
+		Block | FnDecl | ArrowFn | FnLit | ForStmt | IfStmt | MatchArm | CaseClause | SourceFile => true,
+		_ => false,
+	})
+}
+
+// objectKind returns the completion kind of o.
+fn objectKind(o types.Object) int {
+	switch typeof(o) {
+	case *types.Func:
+		if isSome(o.sig.recv) {
+			return kindMethod
+		}
+		return kindFunction
+	case *types.Var:
+		if o.isField {
+			return kindField
+		}
+		return kindVariable
+	case *types.Const:
+		return kindConstant
+	case *types.TypeName:
+		return kindStruct
+	case *types.PkgName:
+		return kindModule
+	case *types.Builtin:
+		return kindFunction
+	}
+	return kindVariable
+}
+
+// membersOf returns the fields and methods of values of type t.
+fn membersOf(t types.Type) List<types.Object> {
+	var out List<types.Object>
+	var base = types.unalias(t)
+	if val p, ok = base.underlying().(*types.Pointer); ok {
+		if val _, named = base.(*types.Named); !named {
+			base = types.unalias(p.elem)
+		}
+	}
+	if val n, ok = base.(*types.Named); ok {
+		for m in n.allMethods() {
+			out.push(m)
+		}
+	}
+	switch val u = base.underlying(); typeof(u) {
+	case *types.Struct:
+		for f in u.fields {
+			if f.name != "_" && !out.any(o => o.objName() == f.name) {
+				out.push(f)
+			}
+		}
+	case *types.Interface:
+		for m in types.methodSet(u) {
+			if !out.any(o => o.objName() == m.name) {
+				out.push(m)
+			}
+		}
+	}
+	return out
+}
+
+// importStd imports the standard package ipath for the package in dir.
+fn importStd(dir, ipath string) ?*types.Package {
+	val cands = importCandidates(ipath)
+	resolveExports(dir, cands)
+	val imp = newImporter(dir)
+	for c in cands {
+		if val Ok(p) = imp.importPkg(c) {
+			return Some(p)
+		}
+	}
+	return None
+}

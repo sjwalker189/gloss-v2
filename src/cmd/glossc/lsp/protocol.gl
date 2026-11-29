@@ -1,0 +1,235 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package lsp
+
+// The protocol's messages, read and written as JSON values, and its
+// positions, whose columns count UTF-16 code units where the server's
+// count bytes.
+
+import (
+	"bufio"
+	"fmt"
+	"golang/io"
+	"json"
+	"net/url"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
+)
+
+// A Position is a 0-based line and column: in the server, a byte column;
+// in the protocol, a UTF-16 one.
+struct Position {
+	line      int
+	character int
+}
+
+// readMessage reads a message: its Content-Length header, a blank line,
+// and its JSON body. It returns None at the end of the input.
+fn readMessage(r *bufio.Reader) Result<?json.Value, error> {
+	var length = -1
+	for {
+		val line, err = r.readString('\n')
+		if err != nil {
+			if err == io.EOF && strings.trimSpace(line) == "" {
+				return Ok(None)
+			}
+			return Err(err)
+		}
+		val l = strings.trimRight(line, "\r\n")
+		if l == "" {
+			break
+		}
+		if val Some(v) = strings.cutPrefix(l, "Content-Length:") {
+			match strconv.atoi(strings.trimSpace(v)) {
+				Ok(n) => {
+					length = n
+				},
+				Err(e) => return Err(fmt.errorf("bad Content-Length: %v", e)),
+			}
+		}
+	}
+	if length < 0 {
+		return Err(fmt.errorf("missing Content-Length"))
+	}
+	val body = make([]byte, length)
+	if val _, err = io.readFull(r, body); err != nil {
+		return Err(err)
+	}
+	match json.parse(string(body)) {
+		Ok(v) => return Ok(Some(v)),
+		Err(e) => return Err(fmt.errorf("bad message: %s", e.error())),
+	}
+}
+
+// JSON values.
+
+fn jstr(s string) json.Value { return json.Value.String(s) }
+
+fn jint(n int) json.Value { return json.Value.Int(i64(n)) }
+
+fn jbool(b bool) json.Value { return json.Value.Bool(b) }
+
+fn jarr(xs List<json.Value>) json.Value { return json.Value.Array(xs) }
+
+fn jobj(entries List<(string, json.Value)>) json.Value { return json.Value.Object(entries) }
+
+fn jnull() json.Value { return json.Value.Null }
+
+// getStr, getInt and getBool read the value at a dotted path of v.
+fn getStr(v json.Value, path string) string {
+	if val Some(json.Value.String(s)) = v.get(path) {
+		return s
+	}
+	return ""
+}
+
+fn getInt(v json.Value, path string) int {
+	match v.get(path) {
+		Some(json.Value.Int(n)) => return int(n),
+		Some(json.Value.Float(f)) => return int(f),
+		_ => return 0,
+	}
+}
+
+fn getBool(v json.Value, path string) bool {
+	if val Some(json.Value.Bool(b)) = v.get(path) {
+		return b
+	}
+	return false
+}
+
+fn getArr(v json.Value, path string) List<json.Value> {
+	if val Some(json.Value.Array(xs)) = v.get(path) {
+		return xs
+	}
+	return []
+}
+
+// The protocol's shapes.
+
+fn jpos(p Position) json.Value {
+	return jobj([("line", jint(p.line)), ("character", jint(p.character))])
+}
+
+fn jrange(start, end Position) json.Value {
+	return jobj([("start", jpos(start)), ("end", jpos(end))])
+}
+
+fn jlocation(uri string, r json.Value) json.Value {
+	return jobj([("uri", jstr(uri)), ("range", r)])
+}
+
+fn textEdit(r json.Value, text string) json.Value {
+	return jobj([("range", r), ("newText", jstr(text))])
+}
+
+fn markdown(value string) json.Value {
+	return jobj([("contents", jobj([("kind", jstr("markdown")), ("value", jstr(value))]))])
+}
+
+// URIs.
+
+fn uriToPath(uri string) string {
+	if val Ok(u) = url.parse(uri) {
+		if u.scheme == "file" {
+			return filepath.clean(u.path)
+		}
+	}
+	return uri
+}
+
+fn pathToURI(path string) string {
+	return "file://" + strings.join(strings.split(path, "/").map(s => url.pathEscape(s)).collect(), "/")
+}
+
+// Columns: the protocol counts UTF-16 code units, the server bytes.
+
+// utf16ToByte returns the byte column of the UTF-16 column c of line.
+fn utf16ToByte(line string, c int) int {
+	var u = 0
+	for i, r in line {
+		if u >= c {
+			return i
+		}
+		if r == utf8.RuneError {
+			u += 1
+		} else {
+			u += utf16.runeLen(r)
+		}
+	}
+	return len(line) + max(0, c - u)
+}
+
+// byteToUTF16 returns the UTF-16 column of the byte column b of line.
+fn byteToUTF16(line string, b int) int {
+	if b > len(line) {
+		return utf16Len(line) + b - len(line)
+	}
+	return utf16Len(line[:max(b, 0)])
+}
+
+fn utf16Len(s string) int {
+	var n = 0
+	for r in s {
+		val k = utf16.runeLen(r)
+		if k > 0 {
+			n += k
+		} else {
+			n += 1
+		}
+	}
+	return n
+}
+
+// protoRange returns the protocol range of the n bytes at the 0-based
+// line and byte column col of the text lines.
+fn protoRange(lines List<string>, line, col, n int) json.Value {
+	var text = ""
+	if line >= 0 && line < len(lines) {
+		text = lines[line]
+	}
+	return jrange(Position(line: line, character: byteToUTF16(text, col)), Position(line: line, character: byteToUTF16(text, col + n)))
+}
+
+fn isIdentByte(c u8) bool {
+	return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c >= 0x80
+}
+
+// wordAt returns the identifier at the byte column col of line.
+fn wordAt(line string, col int) string {
+	var start = min(max(col, 0), len(line))
+	var end = start
+	for start > 0 && isIdentByte(line[start - 1]) {
+		start--
+	}
+	for end < len(line) && isIdentByte(line[end]) {
+		end++
+	}
+	return line[start:end]
+}
+
+// isIdent reports whether s can name something.
+fn isIdent(s string) bool {
+	if s == "" || s == "_" {
+		return false
+	}
+	for i, r in s {
+		if !(r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r > 127 || i > 0 && r >= '0' && r <= '9') {
+			return false
+		}
+	}
+	return !keywords.contains(s)
+}
+
+// keywords are Gloss's keywords, offered by completion.
+var keywords = List<string>(["as", "break", "case", "const", "continue", "default", "defer", "echo", "else", "enum", "extend", "fn", "for", "if", "import", "in", "interface", "is", "match", "matches", "mut", "package", "pub", "return", "struct", "switch", "type", "typeof", "unsafe", "val", "var", "yield"])
+
+// leadingSpace returns the indentation of s.
+fn leadingSpace(s string) string {
+	return s[:len(s) - len(strings.trimLeft(s, " \t"))]
+}

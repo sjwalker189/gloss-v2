@@ -1,0 +1,407 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package lsp
+
+// A loaded package, and the queries the requests ask of it: what is at a
+// position, the object a name denotes, the type of an expression.
+
+import (
+	"../ast"
+	"../check"
+	"../cst"
+	"../syntax"
+	"../types"
+	"strings"
+)
+
+// A Package is a package as the server last loaded it.
+struct Package {
+	dir string
+	// The package's files, in the checker's order (Info's file
+	// indices), their text as loaded, and the offsets of their lines.
+	paths  List<string>
+	texts  List<string>
+	files  List<*check.File>
+	starts List<List<u32>>
+	pkg    ?*types.Package
+	info   check.Info
+	// checked is set once the checker has run (it may have panicked).
+	checked bool
+	diags   List<Diag>
+
+	mut fn add(path, text string, f *check.File) {
+		self.paths.push(path)
+		self.texts.push(text)
+		self.files.push(f)
+		self.starts.push(lineStarts(f.src))
+	}
+
+	// fileIndex returns the index of the file path.
+	fn fileIndex(path string) ?int {
+		for i, p in self.paths {
+			if p == path {
+				return Some(i)
+			}
+		}
+		return None
+	}
+
+	// isMain reports whether the package is a command: package main, or
+	// files without a package clause declaring fn main.
+	fn isMain() bool {
+		for f in self.files {
+			if val Some(t) = f.root.packageName() {
+				return t.text() == "main"
+			}
+		}
+		for f in self.files {
+			for d in f.root.decls() {
+				if val ast.Decl.Fn(fd) = d {
+					if val Some(n) = fd.name() {
+						if n.text() == "main" {
+							return true
+						}
+					}
+				}
+			}
+		}
+		return false
+	}
+
+	// lines returns the source lines of the file fi, as checked.
+	fn lines(fi int) List<string> {
+		return strings.split(self.files[fi].src, "\n")
+	}
+
+	// offset returns the byte offset of the 0-based line and byte column
+	// in the file fi, clamped to the line.
+	fn offset(fi int, p Position) u32 {
+		val st = self.starts[fi]
+		val src = self.files[fi].src
+		if p.line < 0 {
+			return 0
+		}
+		if p.line >= len(st) {
+			return u32(len(src))
+		}
+		var end = u32(len(src))
+		if p.line + 1 < len(st) {
+			end = st[p.line + 1] - 1
+		}
+		val off = st[p.line] + u32(max(p.character, 0))
+		return min(off, end)
+	}
+
+	// position returns the 0-based line and byte column of an offset in
+	// the file fi.
+	fn position(fi int, off u32) Position {
+		val st = self.starts[fi]
+		var lo = 0
+		var hi = len(st)
+		for hi - lo > 1 {
+			val mid = (lo + hi) / 2
+			if st[mid] <= off {
+				lo = mid
+			} else {
+				hi = mid
+			}
+		}
+		return Position(line: lo, character: int(off - st[lo]))
+	}
+
+	// root returns the syntax tree of the file fi.
+	fn root(fi int) cst.Node {
+		return self.files[fi].tree.root()
+	}
+
+	// objectOf returns the object the name token t of file fi denotes or
+	// declares, as the checker recorded it, or, for the name of a
+	// selector x.name, as x's type has it.
+	mut fn objectOf(fi int, t cst.SyntaxToken, parent cst.Node) ?types.Object {
+		if !self.checked {
+			return None
+		}
+		val k = check.tokenKey(fi, t)
+		if val Some(o) = self.info.uses.get(k) {
+			return Some(o)
+		}
+		if val Some(o) = self.info.defs.get(k) {
+			return Some(o)
+		}
+		if parent.kind() == cst.NodeKind.FieldExpr {
+			return self.selected(fi, parent, t)
+		}
+		if parent.kind() == cst.NodeKind.NameType {
+			return self.typeName(fi, t, parent)
+		}
+		return self.declared(fi, t, parent)
+	}
+
+	// typeName returns what a name of the type n (pkg.T, T or T<A>)
+	// denotes: the type's name, or the package's.
+	mut fn typeName(fi int, t cst.SyntaxToken, n cst.Node) ?types.Object {
+		var path List<cst.SyntaxToken>
+		for tk in n.tokens() {
+			if isNameKind(tk.kind()) {
+				path.push(tk)
+			}
+		}
+		if len(path) == 0 {
+			return None
+		}
+		if path[len(path) - 1].id() != t.id() {
+			// The package of pkg.T.
+			if val Some((_, o)) = self.files[fi].scope.lookupParent(t.text()) {
+				return Some(o)
+			}
+			return None
+		}
+		if val Some(typ) = self.typeOf(fi, n) {
+			switch val u = typ; typeof(u) {
+			case *types.Named:
+				return Some<types.Object>((u.origin ?? u).obj)
+			case *types.TypeParam:
+				return Some<types.Object>(u.obj)
+			case *types.Alias:
+				return Some<types.Object>(u.obj)
+			}
+		}
+		if len(path) == 1 {
+			if val Some((_, o)) = self.files[fi].scope.lookupParent(t.text()) {
+				if val _, ok = o.(*types.TypeName); ok {
+					return Some(o)
+				}
+			}
+		}
+		return None
+	}
+
+	// selected returns what the selector x.name (the FieldExpr f, with
+	// the name token t) selects.
+	mut fn selected(fi int, f cst.Node, t cst.SyntaxToken) ?types.Object {
+		val base = f.children().first()
+		if val None = base {
+			return None
+		}
+		val b = must(base)
+		val name = t.text()
+		// A package's member: pkg.name.
+		if b.kind() == cst.NodeKind.NameExpr {
+			if val Some(bt) = b.token(syntax.TokenKind.Ident) {
+				if val Some(o) = self.info.uses.get(check.tokenKey(fi, bt)) {
+					if val pn, ok = o.(*types.PkgName); ok {
+						return pn.imported.scope.lookup(name)
+					}
+				}
+			}
+		}
+		var bt = self.typeOf(fi, b) ?? types.Invalid
+		if bt == types.Invalid {
+			return None
+		}
+		if f.hasToken(syntax.TokenKind.QDot) {
+			bt = optionElem(bt) ?? bt
+		}
+		// A variant of an enum type: T.V.
+		if val Some(tm) = self.info.types.get(check.nodeKey(fi, b)) {
+			if tm.mode == check.Mode.TypeExpr {
+				return None
+			}
+		}
+		match types.lookup(bt, name) {
+			FieldSel(fld, _) => return Some<types.Object>(fld),
+			MethodSel(m, _) => return Some<types.Object>(m),
+			NoSel => {},
+		}
+		if val Some(lt) = self.collectionOf(bt) {
+			if val MethodSel(m, _) = types.lookup(lt, name) {
+				return Some<types.Object>(m)
+			}
+		}
+		return None
+	}
+
+	// declared returns the object a declaration's name token declares,
+	// where the checker records none: a field or a method, found by its
+	// position.
+	mut fn declared(fi int, t cst.SyntaxToken, parent cst.Node) ?types.Object {
+		val kind = parent.kind()
+		if kind != cst.NodeKind.FieldDecl && kind != cst.NodeKind.FnDecl && kind != cst.NodeKind.Variant {
+			return None
+		}
+		val pos = self.files[fi].pos(t.start())
+		// The type declaring it: the struct, enum or interface around.
+		var n = parent.parent()
+		for val Some(p) = n {
+			switch p.kind() {
+			case cst.NodeKind.StructDecl, cst.NodeKind.EnumDecl, cst.NodeKind.InterfaceDecl, cst.NodeKind.TypeDecl:
+				var nameTok = Option<cst.SyntaxToken>.None
+				for tk in p.tokens() {
+					if tk.kind() == syntax.TokenKind.Ident || tk.kind() == syntax.TokenKind.TypeIdent {
+						nameTok = Some(tk)
+						break
+					}
+				}
+				if val Some(nt) = nameTok {
+					if val Some(o) = self.info.defs.get(check.tokenKey(fi, nt)) {
+						return memberAt(o.objType(), t.text(), pos)
+					}
+				}
+				return None
+			case cst.NodeKind.ExtendDecl:
+				return None
+			default: {}
+			}
+			n = p.parent()
+		}
+		return None
+	}
+
+	// typeOf returns the type the checker recorded for the expression n
+	// of file fi.
+	mut fn typeOf(fi int, n cst.Node) ?types.Type {
+		if !self.checked {
+			return None
+		}
+		if val Some(tm) = self.info.types.get(check.nodeKey(fi, n)) {
+			if tm.typ != types.Invalid {
+				return Some(tm.typ)
+			}
+		}
+		return None
+	}
+
+	// collectionOf returns the prelude's List or Map type a slice or map
+	// type has the methods of.
+	mut fn collectionOf(t types.Type) ?types.Type {
+		val prelude = self.prelude()
+		if val None = prelude {
+			return None
+		}
+		val p = must(prelude)
+		switch val u = t.underlying(); typeof(u) {
+		case *types.Slice:
+			if val Some(o) = p.scope.lookup("List") {
+				return Some(types.instantiate(o.objType(), [u.elem]))
+			}
+		case *types.MapType:
+			if val Some(o) = p.scope.lookup("Map") {
+				return Some(types.instantiate(o.objType(), [u.key, u.elem]))
+			}
+		}
+		return None
+	}
+
+	// prelude returns the prelude package the package was checked with.
+	fn prelude() ?*types.Package {
+		if val Some(p) = self.pkg {
+			if p.path == "gloss/core" {
+				return Some(p)
+			}
+			for q in p.imports {
+				if q.path == "gloss/core" {
+					return Some(q)
+				}
+			}
+			// The prelude is the parent of the package's scope's parent.
+			if val Some(ctx) = p.scope.parent {
+				if val Some(ps) = ctx.parent {
+					if val Some(o) = ps.lookup("Option") {
+						if val Some(pp) = o.objPkg() {
+							return Some(pp)
+						}
+					}
+				}
+			}
+		}
+		return None
+	}
+
+	// lint adds the diagnostics the language server reports beyond the
+	// checker's: imports not used.
+	mut fn lint() {
+		for i, f in self.files {
+			// The package names the imports declare, by the position of
+			// their paths.
+			var names Map<int, *types.PkgName> = {}
+			for _, o in f.scope.elems {
+				if val pn, ok = o.(*types.PkgName); ok {
+					names[pn.pos.line * 100000 + pn.pos.col] = pn
+				}
+			}
+			for d in f.root.imports() {
+				if val Some(t) = d.path() {
+					val tp = f.pos(t.start())
+					if val Some(pn) = names.get(tp.line * 100000 + tp.col) {
+						if !pn.used {
+							val p = self.position(i, t.start())
+							self.diags.push(Diag(file: self.paths[i], line: p.line, col: p.character, msg: `${t.text()} imported and not used`, warning: true))
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+fn newPackage(dir string) *Package {
+	return &Package(dir: dir, paths: [], texts: [], files: [], starts: [], pkg: None, checked: false, diags: [])
+}
+
+// lineStarts returns the offsets at which the lines of src start.
+fn lineStarts(src string) List<u32> {
+	var out List<u32> = [0]
+	for i, c in src {
+		if c == '\n' {
+			out.push(u32(i + 1))
+		}
+	}
+	return out
+}
+
+// memberAt returns the field, method or variant of the type t named name
+// and declared at pos.
+fn memberAt(t types.Type, name string, pos types.Pos) ?types.Object {
+	if val n, ok = types.unalias(t).(*types.Named); ok {
+		for m in n.methods {
+			if m.name == name && m.pos.line == pos.line && m.pos.col == pos.col {
+				return Some<types.Object>(m)
+			}
+		}
+	}
+	switch val u = t.underlying(); typeof(u) {
+	case *types.Struct:
+		for f in u.fields {
+			if f.name == name && f.pos.line == pos.line && f.pos.col == pos.col {
+				return Some<types.Object>(f)
+			}
+		}
+	case *types.Interface:
+		for m in u.methods {
+			if m.name == name {
+				return Some<types.Object>(m)
+			}
+		}
+	}
+	return None
+}
+
+// optionElem returns T of the Option type ?T.
+fn optionElem(t types.Type) ?types.Type {
+	if !types.isOption(t) {
+		return None
+	}
+	if val n, ok = types.unalias(t).(*types.Named); ok && len(n.targs) == 1 {
+		return Some(n.targs[0])
+	}
+	return None
+}
+
+fn must<T any>(o ?T) T {
+	match o {
+		Some(v) => return v,
+		None => panic("lsp: must of None"),
+	}
+}

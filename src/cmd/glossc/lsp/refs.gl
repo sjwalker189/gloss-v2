@@ -1,0 +1,317 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package lsp
+
+// References, document highlights and rename.
+
+import (
+	"../check"
+	"../types"
+	"golang/os"
+	"json"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+// A Ref is an occurrence of an object's name.
+struct Ref {
+	path string
+	pos  Position // byte column
+	len  int
+	def  bool // the declaration
+}
+
+// sameObject reports whether a and b are one object: the same, or (an
+// instance's field or method, an imported object) declared at one place.
+fn sameObject(a, b types.Object) bool {
+	if a == b {
+		return true
+	}
+	if a.objName() != b.objName() {
+		return false
+	}
+	val pa = a.objPos()
+	val pb = b.objPos()
+	return pa.line > 0 && pa.line == pb.line && pa.col == pb.col && filepath.base(pa.file) == filepath.base(pb.file)
+}
+
+extend Package {
+	// refs returns the occurrences in the package of the object named at
+	// the offset off of the file fi, and the object.
+	mut fn refs(fi int, off u32) (List<Ref>, ?types.Object) {
+		val name = nameAt(self.root(fi), off)
+		if val None = name {
+			return (List<Ref>([]), Option<types.Object>.None)
+		}
+		val n = must(name)
+		val obj = self.objectOf(fi, n.tok, n.parent)
+		if val None = obj {
+			return (List<Ref>([]), Option<types.Object>.None)
+		}
+		return (self.refsOf(must(obj)), obj)
+	}
+
+	// refsOf returns the occurrences of obj in the package.
+	mut fn refsOf(obj types.Object) List<Ref> {
+		var out List<Ref>
+		for i, path in self.paths {
+			eachName(self.root(i), n => {
+				if n.tok.text() != obj.objName() {
+					return
+				}
+				if val Some(o) = self.objectOf(i, n.tok, n.parent) {
+					if sameObject(o, obj) {
+						val p = self.position(i, n.tok.start())
+						out.push(Ref(path: path, pos: p, len: len(n.tok.text()), def: self.isDecl(i, n)))
+					}
+				}
+			})
+		}
+		return out
+	}
+
+	// isDecl reports whether the name n of the file fi declares what it
+	// names.
+	mut fn isDecl(fi int, n Name) bool {
+		val k = check.tokenKey(fi, n.tok)
+		if isSome(self.info.defs.get(k)) {
+			return true
+		}
+		if isSome(self.info.uses.get(k)) {
+			return false
+		}
+		return match n.parent.kind() {
+			FieldDecl | FnDecl | Variant | StructDecl | EnumDecl | InterfaceDecl | TypeDecl | Param => true,
+			_ => false,
+		}
+	}
+}
+
+extend Server {
+	mut fn references(path string, p Position, includeDecl bool) json.Value {
+		val here = self.at(path, p)
+		if val None = here {
+			return jarr([])
+		}
+		val ps, fi, off = must(here)
+		val refs, obj = ps.refs(fi, off)
+		var all = refs
+		if val Some(o) = obj {
+			all = all.concat(self.importerRefs(ps, o))
+		}
+		var out List<json.Value>
+		for r in all {
+			if r.def && !includeDecl {
+				continue
+			}
+			out.push(jlocation(pathToURI(r.path), protoRange(self.lines(r.path), r.pos.line, r.pos.character, r.len)))
+		}
+		return jarr(out)
+	}
+
+	mut fn highlights(path string, p Position) json.Value {
+		val here = self.at(path, p)
+		if val None = here {
+			return jarr([])
+		}
+		val ps, fi, off = must(here)
+		val refs, _ = ps.refs(fi, off)
+		val lines = self.lines(path)
+		var out List<json.Value>
+		for r in refs {
+			if r.path != path {
+				continue
+			}
+			val kind = switch { case r.def: 3; default: 2 } // Write, Read
+			out.push(jobj([("range", protoRange(lines, r.pos.line, r.pos.character, r.len)), ("kind", jint(kind))]))
+		}
+		return jarr(out)
+	}
+
+	// rename returns the edits renaming the object named at p to newName,
+	// in the package and the packages of the program importing it, or why
+	// it can't: objects of other packages, and names that aren't names,
+	// can't be renamed.
+	mut fn rename(path string, p Position, newName string) Result<json.Value, string> {
+		val here = self.at(path, p)
+		if val None = here {
+			return Err("no name to rename here")
+		}
+		val ps, fi, off = must(here)
+		val refs, obj = ps.refs(fi, off)
+		if val None = obj {
+			return Err("no name to rename here")
+		}
+		val o = must(obj)
+		val own = switch { case isSome(o.objPkg()) && isSome(ps.pkg): must(o.objPkg()) == must(ps.pkg); default: false }
+		if !own {
+			return Err(`${o.objName()} is declared in another package: rename it there`)
+		}
+		if !isIdent(newName) {
+			return Err(`"${newName}" is not a name`)
+		}
+		if val Some(pkg) = ps.pkg {
+			if val Some(_) = pkg.scope.elems.get(o.objName()) {
+				if val Some(_) = pkg.scope.elems.get(newName) {
+					return Err(`${newName} is already declared in the package`)
+				}
+			}
+		}
+		var changes Map<string, List<json.Value>> = {}
+		var order List<string>
+		for r in refs.concat(self.importerRefs(ps, o)) {
+			val uri = pathToURI(r.path)
+			if !isSome(changes.get(uri)) {
+				order.push(uri)
+			}
+			changes[uri] = (changes.get(uri) ?? []).concat([textEdit(protoRange(self.lines(r.path), r.pos.line, r.pos.character, r.len), newName)])
+		}
+		var entries List<(string, json.Value)>
+		for u in order {
+			entries.push((u, jarr(changes.get(u) ?? [])))
+		}
+		return Ok(jobj([("changes", jobj(entries))]))
+	}
+
+	// importerRefs returns the uses of obj, a package-level object (or a
+	// field or method) of the package ps, in the packages of the program
+	// importing it, matched by the position of its declaration.
+	mut fn importerRefs(ps *Package, obj types.Object) List<Ref> {
+		if val None = ps.pkg {
+			return []
+		}
+		val pkg = must(ps.pkg)
+		if val Some(p) = obj.objPkg() {
+			if p != pkg {
+				return []
+			}
+		} else {
+			return []
+		}
+		// Package-level: in the package's scope, or a field or method.
+		var exported = false
+		if val Some(o) = pkg.scope.elems.get(obj.objName()) {
+			exported = o == obj
+		}
+		switch typeof(obj) {
+		case *types.Var:
+			exported = exported || obj.isField
+		case *types.Func:
+			exported = exported || isSome(obj.sig.recv)
+		}
+		if !exported || obj.objPos().line <= 0 {
+			return []
+		}
+		var root = moduleRoot(ps.dir)
+		if self.root != "" && (ps.dir == self.root || strings.hasPrefix(ps.dir, self.root + "/")) {
+			root = self.root
+		}
+		val pkgPath = packagePath(ps.dir)
+		var out List<Ref>
+		for dir in packageDirsUnder(root) {
+			if dir == ps.dir || !importsPackage(dir, ps.dir, pkgPath) {
+				continue
+			}
+			val other = self.load(dir)
+			for i, path in other.paths {
+				eachName(other.root(i), n => {
+					if n.tok.text() != obj.objName() {
+						return
+					}
+					if val Some(o) = other.objectOf(i, n.tok, n.parent) {
+						if sameObject(o, obj) {
+							out.push(Ref(path: path, pos: other.position(i, n.tok.start()), len: len(n.tok.text()), def: false))
+						}
+					}
+				})
+			}
+		}
+		return out
+	}
+}
+
+// importsPackage reports whether a file of the package in dir imports
+// the package in pdir, whose import path is ppath: by that path, or
+// relatively.
+fn importsPackage(dir, pdir, ppath string) bool {
+	var quoted List<string> = [strconv.quote(ppath)]
+	if val Ok(rel) = filepath.rel(dir, pdir) {
+		var r = filepath.toSlash(rel)
+		if !strings.hasPrefix(r, "..") {
+			r = "./" + r
+		}
+		quoted.push(strconv.quote(r))
+	}
+	for f in glossFiles(dir) {
+		val text = readText(f)
+		if quoted.any(q => strings.contains(text, q)) {
+			return true
+		}
+	}
+	return false
+}
+
+// glossFiles returns the .gl files in dir.
+fn glossFiles(dir string) List<string> {
+	var out List<string>
+	if val Ok(entries) = os.readDir(dir) {
+		for e in entries {
+			if !e.isDir() && strings.hasSuffix(e.name(), ".gl") {
+				out.push(filepath.join(dir, e.name()))
+			}
+		}
+	}
+	return out
+}
+
+// packageDirsUnder returns the directories under root holding Gloss
+// files, but not hidden, testdata or vendor ones.
+fn packageDirsUnder(root string) List<string> {
+	var out List<string>
+	var stack List<string> = [root]
+	for len(stack) > 0 {
+		val dir = stack[len(stack) - 1]
+		stack = stack[:len(stack) - 1]
+		var hasGloss = false
+		if val Ok(entries) = os.readDir(dir) {
+			for e in entries {
+				val name = e.name()
+				if e.isDir() {
+					if !strings.hasPrefix(name, ".") && !strings.hasPrefix(name, "_") && name != "testdata" && name != "vendor" && name != "node_modules" {
+						stack.push(filepath.join(dir, name))
+					}
+				} else if strings.hasSuffix(name, ".gl") {
+					hasGloss = true
+				}
+			}
+		}
+		if hasGloss {
+			out.push(dir)
+		}
+		if len(out) > 2000 {
+			break
+		}
+	}
+	return out
+}
+
+// moduleRoot returns the directory of the program dir is in: the
+// directory above it with a .git, gloss.mod or go.mod, or else dir.
+fn moduleRoot(dir string) string {
+	var d = dir
+	for {
+		for f in ["gloss.mod", "go.mod", ".git"] {
+			if val Ok(_) = os.stat(filepath.join(d, f)) {
+				return d
+			}
+		}
+		val up = filepath.dir(d)
+		if up == d {
+			return dir
+		}
+		d = up
+	}
+}

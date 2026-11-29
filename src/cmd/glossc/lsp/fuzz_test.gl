@@ -1,0 +1,280 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package lsp
+
+import (
+	"../format"
+	"../syntax"
+	"fmt"
+	"golang/os"
+	"golang/time"
+	"path/filepath"
+	"runtime/debug"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// testFuzzLSP mutates Gloss programs the way editing does (truncating
+// them, cutting lines, deleting, duplicating and inserting tokens) and
+// runs the language server's checker, formatter and requests on each
+// mutant, at many positions. Any panic is a bug; so is a formatting that
+// changes the tokens or isn't idempotent.
+//
+// It runs only when GLOSS_FUZZ is set to the number of mutants, as in
+// GLOSS_FUZZ=2000 gloss test -run FuzzLSP. GLOSS_FUZZ_SEED picks the
+// random seed and GLOSS_FUZZ_OUT a directory for the failing mutants.
+pub fn testFuzzLSP(t *testing.T) {
+	val n = strconv.atoi(os.getenv("GLOSS_FUZZ")).unwrap(0)
+	if n == 0 {
+		t.skip("set GLOSS_FUZZ to the number of mutants")
+	}
+	needsToolchain(t)
+	var rng = Rng(state: u64(strconv.atoi(os.getenv("GLOSS_FUZZ_SEED")).unwrap(0)) * 2654435761 + 88172645463325252)
+	val out = os.getenv("GLOSS_FUZZ_OUT")
+
+	var seeds List<string>
+	for pat in ["doc/byexample/examples/*/*.gl", "test/gloss/*.gl"] {
+		val m, _ = filepath.glob(filepath.join(goroot(), pat))
+		seeds = seeds.concat(m)
+	}
+	seeds.sort((a, b) => strings.compare(a, b))
+	var srcs List<string>
+	for f in seeds {
+		val text = readText(f)
+		if text != "" && !strings.contains(text, "// skip") && !strings.contains(text, "// errorcheck") {
+			srcs.push(text)
+		}
+	}
+	if len(srcs) == 0 {
+		t.skip("no seed programs")
+	}
+
+	val dir = module(t, "example.com/fuzz")
+	val path = filepath.join(dir, "main.gl")
+
+	var bugs Map<string, int> = {} // by first frame of the stack
+	val report = (what, src string, r any, stack string) => {
+		val key = what + ": " + firstFrame(stack)
+		bugs[key] = bugs.get(key).unwrap(0) + 1
+		if bugs[key] > 1 {
+			return
+		}
+		t.errorf("%s: panic: %v\n%s", key, r, stack)
+		if out != "" {
+			val name = filepath.join(out, fmt.sprintf("bug%d.gl", len(bugs)))
+			os.writeFile(name, []byte(src), 0o666)
+			t.logf("mutant written to %s", name)
+		}
+	}
+	val try = (what, src string, f fn()) => {
+		defer fn() {
+			if val r = recover(); r != nil {
+				report(what, src, r, string(debug.stack()))
+			}
+		}()
+		f()
+	}
+
+	for var i = 0; i < n; i++ {
+		val src = mutate(&rng, srcs[rng.intn(len(srcs))])
+		if out != "" {
+			// The mutant being run, for a run killed by a hang.
+			os.writeFile(filepath.join(out, "current.gl"), []byte(src), 0o666)
+		}
+		// A mutant that takes this long hangs: fail with its source.
+		val watchdog = time.afterFunc(60 * time.second, () => {
+			panic(fmt.sprintf("a mutant hangs the checker or a request (in GLOSS_FUZZ_OUT/current.gl):\n%s", src))
+		})
+
+		try("format", src, () => {
+			if val Ok(got) = format.source(src) {
+				if tokens(src) != tokens(got) {
+					t.errorf("format changed the tokens of:\n%s\ngot:\n%s", src, got)
+				}
+				if val Ok(again) = format.source(got) {
+					if again != got {
+						t.errorf("format not idempotent on:\n%s\nfirst:\n%s\nsecond:\n%s", src, got, again)
+					}
+				}
+			}
+		})
+
+		val s = newServer(&strings.Builder())
+		s.docs[path] = src
+		checkPanicHook = Some((r any, stack string) => { report("check", src, r, stack) })
+		var loaded = false
+		try("check", src, () => {
+			val ps = s.load(dir)
+			s.pkgs[dir] = ps
+			s.dirty[dir] = false
+			loaded = true
+		})
+		if !loaded {
+			watchdog.stop()
+			continue
+		}
+		val lines = strings.split(src, "\n")
+		for var k = 0; k < 12; k++ {
+			val l = rng.intn(len(lines))
+			val p = Position(line: l, character: rng.intn(len(lines[l]) + 1))
+			try("hover", src, () => { s.hover(path, p) })
+			try("definition", src, () => { s.definition(path, p) })
+			try("highlights", src, () => { s.highlights(path, p) })
+			try("signatureHelp", src, () => { s.signatureHelp(path, p) })
+			if k < 2 {
+				try("completion", src, () => { s.completion(path, p) })
+				try("references", src, () => { s.references(path, p, true) })
+				try("rename", src, () => { s.rename(path, p, "renamed") })
+			}
+		}
+		try("symbols", src, () => { s.symbols(path) })
+		try("semanticTokens", src, () => { s.semanticTokens(path) })
+		try("inlayHints", src, () => { s.inlayHints(path, 0, len(lines)) })
+		try("codeAction", src, () => {
+			s.codeAction(obj({
+				"textDocument": docOf(path),
+				"range": obj({"start": pos(0, 0), "end": pos(len(lines), 0)}),
+				"context": obj({"diagnostics": jarr([])}),
+			}))
+		})
+		checkPanicHook = None
+		watchdog.stop()
+	}
+	for k, c in bugs {
+		t.logf("%d× %s", c, k)
+	}
+}
+
+// An Rng makes pseudo-random numbers (xorshift64*), the same for a seed.
+struct Rng {
+	state u64
+
+	mut fn next() u64 {
+		var x = self.state
+		x ^= x >> 12
+		x ^= x << 25
+		x ^= x >> 27
+		self.state = x
+		return x * 2685821657736338717
+	}
+
+	// intn returns a number from 0 up to, not including, n.
+	mut fn intn(n int) int {
+		if n <= 0 {
+			return 0
+		}
+		return int(self.next() % u64(n))
+	}
+}
+
+// mutate returns src changed as editing changes it.
+fn mutate(rng *Rng, src string) string {
+	var s = src
+	val toks = tokenList(s)
+	for _ in 1 + rng.intn(3) {
+		var lines = strings.split(s, "\n")
+		match rng.intn(7) {
+			0 => {
+				// truncate: the rest isn't written yet
+				s = s[:rng.intn(len(s) + 1)]
+			},
+			1 => {
+				// cut a line at a column
+				val l = rng.intn(len(lines))
+				lines[l] = lines[l][:rng.intn(len(lines[l]) + 1)]
+				s = strings.join(lines, "\n")
+			},
+			2 => {
+				// delete a line
+				val l = rng.intn(len(lines))
+				s = strings.join(lines[:l].concat(lines[l + 1:]), "\n")
+			},
+			3 => {
+				// duplicate a line
+				val l = rng.intn(len(lines))
+				s = strings.join(lines[:l + 1].concat(lines[l:]), "\n")
+			},
+			4 | 5 => {
+				// insert a token
+				if len(toks) > 0 {
+					val i = rng.intn(len(s) + 1)
+					s = s[:i] + " " + toks[rng.intn(len(toks))] + " " + s[i:]
+				}
+			},
+			_ => {
+				// delete a span of bytes
+				val i = rng.intn(len(s) + 1)
+				val j = min(len(s), i + rng.intn(12))
+				s = s[:i] + s[j:]
+			},
+		}
+	}
+	return s
+}
+
+// tokenList returns the tokens of src, and some Gloss punctuation and
+// keywords, to insert.
+fn tokenList(src string) List<string> {
+	var list List<string> = ["(", ")", "{", "}", "[", "]", "<", ">", ",", ":", "=>", "|>", "?", ".", "match", "fn", "mut", "struct", "enum", "case", "_", "self", "void", "Some(", "None", "Ok()", "Err(", "&", "*", "...", "`a ${", "\"", "//"]
+	for tk in syntax.tokenize(src) {
+		if syntax.isTrivia(tk.kind) || tk.kind == syntax.TokenKind.EOF {
+			continue
+		}
+		val text = src[tk.start:tk.start + tk.len]
+		if !strings.contains(text, "\n") {
+			list.push(text)
+		}
+	}
+	return list
+}
+
+// tokens returns the token sequence of src, without white space, for
+// comparing a formatting with its source.
+fn tokens(src string) string {
+	var list List<string>
+	for tk in syntax.tokenize(src) {
+		if tk.kind == syntax.TokenKind.Whitespace || tk.kind == syntax.TokenKind.EOF {
+			continue
+		}
+		var text = src[tk.start:tk.start + tk.len]
+		if tk.kind == syntax.TokenKind.Comment {
+			text = strings.trimRight(text, " \t\r") // trailing space is removed
+		}
+		if tk.kind == syntax.TokenKind.ElementText {
+			text = strings.join(strings.fields(text), " ") // its lines are indented
+		}
+		list.push(text)
+	}
+	return strings.join(list, " ")
+}
+
+// firstFrame returns the first frame of stack in glossc's code, after
+// the panic.
+fn firstFrame(stack string) string {
+	var lines = strings.split(stack, "\n")
+	for i, l in lines {
+		if strings.contains(l, "panic(") {
+			lines = lines[i:]
+			break
+		}
+	}
+	for l in lines {
+		val f = strings.trimSpace(l)
+		val j = strings.index(f, "cmd/glossc/") ?? -1
+		if !strings.hasPrefix(l, "\t") || j < 0 {
+			continue
+		}
+		var frame = f[j + len("cmd/glossc/"):]
+		if val Some(k) = strings.index(frame, " +0x") {
+			frame = frame[:k]
+		}
+		if strings.contains(frame, "fuzz_test") || strings.contains(frame, "lsp/load.gl") {
+			continue
+		}
+		return frame
+	}
+	return "?"
+}

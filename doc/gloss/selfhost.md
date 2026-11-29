@@ -248,7 +248,7 @@ compiler:
   the build cache, test running and the LSP host. It is much smaller than
   cmd/go, because Gloss has no modules, no GOPATH and no vendoring. The
   LSP (glosstool) moves onto glossc's front end, which was designed to
-  serve it.
+  serve it. (Done: cmd/glossc/lsp.)
 
 ### M6: Runtime
 

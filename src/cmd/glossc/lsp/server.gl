@@ -1,0 +1,337 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package lsp is Gloss's language server (gloss lsp): the Language
+// Server Protocol over a reader and a writer, on glossc's front end.
+//
+// The server keeps the text of the open documents and checks a
+// document's package when a request needs it after an edit, and when
+// the editor has nothing more to say: it then publishes the package's
+// diagnostics.
+package lsp
+
+import (
+	"bufio"
+	"fmt"
+	"golang/io"
+	"golang/os"
+	"json"
+	"path/filepath"
+	"runtime/debug"
+	"strings"
+	"../format"
+)
+
+// run serves the protocol, reading requests from in and writing
+// responses and notifications to out, until exit or the end of in.
+pub fn run(in io.Reader, out io.Writer) Result<void, error> {
+	val s = newServer(out)
+	val r = bufio.newReader(in)
+	for {
+		match readMessage(r) {
+			Ok(None) => return Ok(),
+			Ok(Some(msg)) => {
+				if getStr(msg, "method") == "exit" {
+					return Ok()
+				}
+				s.handle(msg)
+				// Nothing more to read for now: check what was edited.
+				if r.buffered() == 0 {
+					s.checkDirty()
+				}
+			},
+			Err(e) => return Err(e),
+		}
+	}
+}
+
+// A Server is the language server's state.
+struct Server {
+	out *bufio.Writer
+	// docs holds the open documents' text, by path.
+	docs Map<string, string>
+	// pkgs holds the packages loaded, by directory, and dirty those
+	// edited since.
+	pkgs  Map<string, *Package>
+	dirty Map<string, bool>
+	// published holds the files of each package with diagnostics.
+	published Map<string, List<string>>
+	// root is the workspace's directory, from initialize.
+	root     string
+	shutdown bool
+
+	mut fn send(msg json.Value) {
+		val body = json.render(msg)
+		fmt.fprintf(self.out, "Content-Length: %d\r\n\r\n", len(body))
+		self.out.writeString(body)
+		self.out.flush()
+	}
+
+	mut fn reply(id json.Value, result json.Value) {
+		self.send(jobj([("jsonrpc", jstr("2.0")), ("id", id), ("result", result)]))
+	}
+
+	mut fn replyError(id json.Value, code int, message string) {
+		self.send(jobj([("jsonrpc", jstr("2.0")), ("id", id), ("error", jobj([("code", jint(code)), ("message", jstr(message))]))]))
+	}
+
+	mut fn notify(method string, params json.Value) {
+		self.send(jobj([("jsonrpc", jstr("2.0")), ("method", jstr(method)), ("params", params)]))
+	}
+
+	// handle answers a request or takes a notification.
+	mut fn handle(msg json.Value) {
+		val method = getStr(msg, "method")
+		val id = msg.field("id")
+		// A bug in one request must not stop the server: answer it with
+		// an error and carry on.
+		defer fn() {
+			if val r = recover(); r != nil {
+				fmt.fprintf(os.stderr, "gloss lsp: %s: panic: %v\n%s", method, r, string(debug.stack()))
+				if val Some(i) = id {
+					self.replyError(i, -32603, fmt.sprintf("internal error: %v", r))
+				}
+			}
+		}()
+		val params = msg.field("params") ?? jnull()
+		val path = uriToPath(getStr(params, "textDocument.uri"))
+		val result = self.dispatch(method, params, path, id)
+		if val Some(i) = id {
+			match result {
+				Ok(v) => self.reply(i, v),
+				Err((code, message)) => self.replyError(i, code, message),
+			}
+		}
+	}
+
+	// dispatch carries out a request or notification and returns its
+	// result, or an error code and message.
+	mut fn dispatch(method string, params json.Value, path string, id ?json.Value) Result<json.Value, (int, string)> {
+		match method {
+			"initialize" => {
+				var root = getStr(params, "rootUri")
+				if root == "" {
+					val folders = getArr(params, "workspaceFolders")
+					if len(folders) > 0 {
+						root = getStr(folders[0], "uri")
+					}
+				}
+				if root != "" {
+					self.root = uriToPath(root)
+				}
+				return Ok(capabilities())
+			},
+			"initialized" => {},
+			"shutdown" => {
+				self.shutdown = true
+			},
+			"textDocument/didOpen" => {
+				self.setDoc(path, getStr(params, "textDocument.text"))
+			},
+			"textDocument/didChange" => {
+				val changes = getArr(params, "contentChanges")
+				if len(changes) > 0 {
+					self.setDoc(path, getStr(changes[len(changes) - 1], "text"))
+				}
+			},
+			"textDocument/didSave" => {
+				self.dirty[filepath.dir(path)] = true
+			},
+			"textDocument/didClose" => {
+				delete(self.docs, path)
+				self.dirty[filepath.dir(path)] = true
+			},
+			"textDocument/hover" => return Ok(self.hover(path, self.position(path, params))),
+			"textDocument/definition" => return Ok(self.definition(path, self.position(path, params))),
+			"textDocument/completion" => return Ok(self.completion(path, self.position(path, params))),
+			"textDocument/references" => return Ok(self.references(path, self.position(path, params), getBool(params, "context.includeDeclaration"))),
+			"textDocument/documentHighlight" => return Ok(self.highlights(path, self.position(path, params))),
+			"textDocument/signatureHelp" => return Ok(self.signatureHelp(path, self.position(path, params))),
+			"textDocument/rename" => {
+				match self.rename(path, self.position(path, params), getStr(params, "newName")) {
+					Ok(v) => return Ok(v),
+					Err(e) => return Err((-32803, e)),
+				}
+			},
+			"textDocument/formatting" => return Ok(self.format(path)),
+			"textDocument/codeAction" => return Ok(self.codeAction(params)),
+			"textDocument/semanticTokens/full" => return Ok(self.semanticTokens(path)),
+			"textDocument/inlayHint" => return Ok(self.inlayHints(path, getInt(params, "range.start.line"), getInt(params, "range.end.line"))),
+			"textDocument/documentSymbol" => return Ok(self.symbols(path)),
+			"workspace/symbol" => return Ok(self.workspaceSymbols(getStr(params, "query"))),
+			_ => {
+				if val Some(_) = id {
+					return Err((-32601, "method not supported: " + method))
+				}
+			},
+		}
+		return Ok(jnull())
+	}
+
+	// position returns the request's position, its column in bytes.
+	mut fn position(path string, params json.Value) Position {
+		val line = getInt(params, "position.line")
+		val col = getInt(params, "position.character")
+		val lines = self.lines(path)
+		if line < 0 || line >= len(lines) {
+			return Position(line: line, character: col)
+		}
+		return Position(line: line, character: utf16ToByte(lines[line], col))
+	}
+
+	// setDoc records the text of an open document; its package is to be
+	// checked again.
+	mut fn setDoc(path, text string) {
+		self.docs[path] = text
+		self.dirty[filepath.dir(path)] = true
+	}
+
+	// text returns the current text of a file: the open document's, or
+	// the file's on disk.
+	mut fn text(path string) ?string {
+		if val Some(t) = self.docs.get(path) {
+			return Some(t)
+		}
+		if val Ok(b) = os.readFile(path) {
+			return Some(string(b))
+		}
+		return None
+	}
+
+	mut fn lines(path string) List<string> {
+		return strings.split(self.text(path) ?? "", "\n")
+	}
+
+	// load loads the package in dir with the open documents' text.
+	mut fn load(dir string) *Package {
+		return load(dir, self.docs)
+	}
+
+	// state returns the package of the file path, checked with the
+	// current text: checking it now, and publishing its diagnostics, if
+	// it was edited since.
+	mut fn state(path string) *Package {
+		val dir = filepath.dir(path)
+		if val Some(ps) = self.pkgs.get(dir) {
+			if !self.dirty.get(dir).unwrap(false) {
+				return ps
+			}
+		}
+		self.check(dir)
+		return must(self.pkgs.get(dir))
+	}
+
+	// checkDirty checks the packages edited since they were last checked.
+	mut fn checkDirty() {
+		for dir, d in self.dirty {
+			if d {
+				self.check(dir)
+			}
+		}
+	}
+
+	// check checks the package in dir and publishes its diagnostics.
+	mut fn check(dir string) {
+		val ps = self.load(dir)
+		self.pkgs[dir] = ps
+		self.dirty[dir] = false
+		var byFile Map<string, List<json.Value>> = {}
+		for p in ps.paths {
+			byFile[p] = []
+		}
+		for f in self.published.get(dir) ?? [] {
+			byFile[f] = byFile.get(f) ?? []
+		}
+		var lineCache Map<string, List<string>> = {}
+		for d in ps.diags {
+			if d.file == "" {
+				continue
+			}
+			if !isSome(lineCache.get(d.file)) {
+				lineCache[d.file] = self.lines(d.file)
+			}
+			val lines = lineCache.get(d.file) ?? []
+			val severity = switch { case d.warning: 2; default: 1 }
+			val diag = jobj([
+				("range", protoRange(lines, d.line, d.col, tokenLen(lines, d.line, d.col))),
+				("severity", jint(severity)),
+				("source", jstr("gloss")),
+				("message", jstr(d.msg)),
+			])
+			byFile[d.file] = (byFile.get(d.file) ?? []).concat([diag])
+		}
+		var reported List<string>
+		for f, diags in byFile {
+			self.notify("textDocument/publishDiagnostics", jobj([("uri", jstr(pathToURI(f))), ("diagnostics", jarr(diags))]))
+			if len(diags) > 0 {
+				reported.push(f)
+			}
+		}
+		self.published[dir] = reported
+	}
+
+	// format formats the document.
+	mut fn format(path string) json.Value {
+		val text = self.text(path)
+		if val None = text {
+			return jnull()
+		}
+		val t = must(text)
+		match format.source(t) {
+			Ok(out) => {
+				if out == t {
+					return jarr([])
+				}
+				val n = strings.count(t, "\n") + 1
+				return jarr([textEdit(jrange(Position(line: 0, character: 0), Position(line: n, character: 0)), out)])
+			},
+			Err(_) => return jarr([]),
+		}
+	}
+}
+
+fn newServer(out io.Writer) *Server {
+	return &Server(out: bufio.newWriter(out), docs: {}, pkgs: {}, dirty: {}, published: {}, root: "", shutdown: false)
+}
+
+// capabilities returns what the server can do.
+fn capabilities() json.Value {
+	val strs = (xs List<string>) => jarr(xs.map(x => jstr(x)).collect())
+	return jobj([
+		("capabilities", jobj([
+			("textDocumentSync", jint(1)), // full
+			("hoverProvider", jbool(true)),
+			("definitionProvider", jbool(true)),
+			("documentFormattingProvider", jbool(true)),
+			("documentSymbolProvider", jbool(true)),
+			("codeActionProvider", jobj([("codeActionKinds", strs(["quickfix", "source.organizeImports"]))])),
+			("completionProvider", jobj([("triggerCharacters", strs([".", "(", "\"", "/"]))])),
+			("referencesProvider", jbool(true)),
+			("workspaceSymbolProvider", jbool(true)),
+			("inlayHintProvider", jbool(true)),
+			("semanticTokensProvider", jobj([
+				("legend", jobj([("tokenTypes", strs(tokenTypes)), ("tokenModifiers", strs(tokenModifiers))])),
+				("full", jbool(true)),
+			])),
+			("documentHighlightProvider", jbool(true)),
+			("renameProvider", jbool(true)),
+			("signatureHelpProvider", jobj([("triggerCharacters", strs(["(", ","])), ("retriggerCharacters", strs([","]))])),
+		])),
+		("serverInfo", jobj([("name", jstr("gloss")), ("version", jstr("0.2"))])),
+	])
+}
+
+// tokenLen returns the length in bytes of the name or number at the line
+// and byte column col of lines, which a diagnostic there underlines, or 1.
+fn tokenLen(lines List<string>, line, col int) int {
+	if line < 0 || line >= len(lines) || col >= len(lines[line]) {
+		return 1
+	}
+	val l = lines[line]
+	var end = col
+	for end < len(l) && isIdentByte(l[end]) {
+		end++
+	}
+	return max(end - col, 1)
+}

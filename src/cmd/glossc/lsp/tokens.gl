@@ -1,0 +1,387 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package lsp
+
+// Semantic tokens, inlay hints and symbols.
+
+import (
+	"../ast"
+	"../check"
+	"../cst"
+	"../syntax"
+	"../types"
+	"json"
+	"path/filepath"
+	"strings"
+)
+
+// Semantic tokens: what each name in a file denotes, from the checker,
+// for editors to color on top of their syntax highlighting.
+
+var tokenTypes = List<string>(["namespace", "type", "typeParameter", "parameter", "variable", "property", "enumMember", "function", "method", "enum", "struct", "interface"])
+
+var tokenModifiers = List<string>(["declaration", "readonly", "defaultLibrary"])
+
+const modDeclaration = 1
+const modReadonly = 2
+const modDefaultLibrary = 4
+
+fn tokenType(name string) int {
+	return tokenTypes.indexOf(name) ?? 0
+}
+
+// semanticOnly holds the token types sent: those syntax highlighting
+// can't tell, a package (strings in strings.toUpper), a parameter where
+// it is used, a type parameter. Sending the rest, which tree-sitter
+// colors already, recolored them with the editor's semantic groups as
+// the tokens arrived.
+var semanticOnly = List<string>(["namespace", "parameter", "typeParameter"])
+
+extend Package {
+	// params returns the parameters the functions of the file fi declare
+	// (their names are in Params).
+	mut fn params(fi int) List<types.Object> {
+		var out List<types.Object>
+		eachName(self.root(fi), n => {
+			if n.parent.kind() == cst.NodeKind.Param {
+				if val Some(o) = self.info.defs.get(check.tokenKey(fi, n.tok)) {
+					out.push(o)
+				}
+			}
+		})
+		return out
+	}
+
+	// classify returns the token type and modifiers of a name denoting o.
+	fn classify(o types.Object, params List<types.Object>) ?(string, int) {
+		var mods = 0
+		val lib = switch { case isSome(o.objPkg()): must(o.objPkg()).path == "gloss/core"; default: true }
+		if lib {
+			mods |= modDefaultLibrary
+		}
+		switch typeof(o) {
+		case *types.PkgName:
+			return Some(("namespace", mods))
+		case *types.TypeName:
+			switch val u = types.unalias(o.objType()); typeof(u) {
+			case *types.TypeParam:
+				return Some(("typeParameter", mods))
+			}
+			switch typeof(o.objType().underlying()) {
+			case *types.Enum:
+				return Some(("enum", mods))
+			case *types.Interface:
+				return Some(("interface", mods))
+			case *types.Struct:
+				return Some(("struct", mods))
+			}
+			return Some(("type", mods))
+		case *types.Func:
+			if isSome(o.sig.recv) {
+				return Some(("method", mods))
+			}
+			return Some(("function", mods))
+		case *types.Builtin:
+			return Some(("function", mods))
+		case *types.Const:
+			return Some(("variable", mods | modReadonly))
+		case *types.Var:
+			if o.isField {
+				return Some(("property", mods))
+			}
+			if params.any(p => p == o) {
+				return Some(("parameter", mods))
+			}
+			return Some(("variable", mods))
+		}
+		return None
+	}
+}
+
+extend Server {
+	// semanticTokens returns the semantic tokens of path, encoded as the
+	// protocol has them.
+	mut fn semanticTokens(path string) json.Value {
+		val ps = self.state(path)
+		val empty = jobj([("data", jarr([]))])
+		val fi = ps.fileIndex(path)
+		if val None = fi {
+			return empty
+		}
+		val i = must(fi)
+		if !ps.checked {
+			return empty
+		}
+		val params = ps.params(i)
+		val lines = ps.lines(i)
+		struct Tok {
+			line int
+			col  int
+			len  int
+			typ  int
+			mods int
+		}
+		var toks List<Tok>
+		eachName(ps.root(i), n => {
+			if n.tok.text() == "_" {
+				return
+			}
+			val obj = ps.objectOf(i, n.tok, n.parent)
+			if val None = obj {
+				return
+			}
+			val o = must(obj)
+			val c = ps.classify(o, params)
+			if val None = c {
+				return
+			}
+			val typ, mods0 = must(c)
+			if !semanticOnly.contains(typ) {
+				return
+			}
+			// self keeps the editor's builtin color.
+			if n.tok.text() == "self" {
+				return
+			}
+			// cond(x) keeps the editor's color of a call.
+			if typ == "parameter" && isCallee(n) {
+				return
+			}
+			var mods = mods0
+			if isSome(ps.info.defs.get(check.tokenKey(i, n.tok))) {
+				mods |= modDeclaration
+			}
+			val p = ps.position(i, n.tok.start())
+			val line = switch { case p.line < len(lines): lines[p.line]; default: "" }
+			val col = byteToUTF16(line, p.character)
+			toks.push(Tok(line: p.line, col: col, len: byteToUTF16(line, p.character + len(n.tok.text())) - col, typ: tokenType(typ), mods: mods))
+		})
+		toks.sort((a, b) => switch { case a.line != b.line: a.line - b.line; default: a.col - b.col })
+		var data List<json.Value>
+		var pl = 0
+		var pc = 0
+		for t in toks {
+			val dl = t.line - pl
+			val dc = switch { case dl == 0: t.col - pc; default: t.col }
+			data = data.concat([jint(dl), jint(dc), jint(t.len), jint(t.typ), jint(t.mods)])
+			pl = t.line
+			pc = t.col
+		}
+		return jobj([("data", jarr(data))])
+	}
+
+	// inlayHints returns the types of the variables declared without one
+	// (val x = v, for x in xs) in path, between lines from and to, shown
+	// after their names.
+	mut fn inlayHints(path string, from, to int) json.Value {
+		val ps = self.state(path)
+		val fi = ps.fileIndex(path)
+		if val None = fi {
+			return jarr([])
+		}
+		val i = must(fi)
+		if !ps.checked {
+			return jarr([])
+		}
+		val lines = ps.lines(i)
+		var out List<json.Value>
+		walk(ps.root(i), n => {
+			if n.kind() != cst.NodeKind.DeclareStmt {
+				return true
+			}
+			// The names before =, or in, without a type.
+			var names List<cst.SyntaxToken>
+			var typed = false
+			var done = false
+			for e in n.elements() {
+				if done {
+					break
+				}
+				match e {
+					ChildToken(t) => {
+						match t.kind() {
+							Assign | In | Declare => {
+								done = true
+							},
+							Ident | TypeIdent => names.push(t),
+							_ => {},
+						}
+					},
+					ChildNode(c) => {
+						if c.kind() == cst.NodeKind.NameExpr {
+							if val Some(t) = firstName(c) {
+								names.push(t)
+							}
+						} else if c.kind() == cst.NodeKind.TuplePat || c.kind() == cst.NodeKind.ListPat {
+							typed = true
+						} else {
+							typed = typed || isTypeKind(c.kind())
+						}
+					},
+				}
+			}
+			if typed {
+				return true
+			}
+			for t in names {
+				if t.text() == "_" {
+					continue
+				}
+				if val Some(o) = ps.info.defs.get(check.tokenKey(i, t)) {
+					val ty = o.objType()
+					if ty == types.Invalid {
+						continue
+					}
+					val p = ps.position(i, t.end())
+					if p.line < from || p.line > to {
+						continue
+					}
+					val line = switch { case p.line < len(lines): lines[p.line]; default: "" }
+					out.push(jobj([("position", jpos(Position(line: p.line, character: byteToUTF16(line, p.character)))), ("label", jstr(" " + ps.typeString(ty))), ("kind", jint(1))]))
+				}
+			}
+			return true
+		})
+		return jarr(out)
+	}
+
+	// symbols returns the declarations of the file path.
+	mut fn symbols(path string) json.Value {
+		val text = self.text(path)
+		if val None = text {
+			return jarr([])
+		}
+		return jarr(fileSymbols(must(text)).map(s => s.json()).collect())
+	}
+
+	// workspaceSymbols returns the declarations in the workspace's Gloss
+	// files whose names contain query, ignoring case: the workspace's
+	// from initialize, or else the programs of the open documents.
+	mut fn workspaceSymbols(query string) json.Value {
+		var roots List<string>
+		if self.root != "" {
+			roots.push(self.root)
+		} else {
+			for path, _ in self.docs {
+				val r = moduleRoot(filepath.dir(path))
+				if !roots.contains(r) {
+					roots.push(r)
+				}
+			}
+		}
+		roots.sort((a, b) => strings.compare(a, b))
+		val q = strings.toLower(query)
+		var out List<json.Value>
+		for root in roots {
+			for dir in packageDirsUnder(root) {
+				for f in glossFiles(dir) {
+					val text = self.text(f) ?? ""
+					for s in fileSymbols(text) {
+						if q != "" && !strings.contains(strings.toLower(s.name), q) {
+							continue
+						}
+						out.push(jobj([("name", jstr(s.name)), ("kind", jint(s.kind)), ("location", jlocation(pathToURI(f), s.selection())), ("containerName", jstr(filepath.base(dir)))]))
+						if len(out) >= 500 {
+							return jarr(out)
+						}
+					}
+				}
+			}
+		}
+		return jarr(out)
+	}
+}
+
+// isCallee reports whether the name n is the function of a call: f in
+// f(x).
+fn isCallee(n Name) bool {
+	if n.parent.kind() != cst.NodeKind.NameExpr {
+		return false
+	}
+	if val Some(p) = n.parent.parent() {
+		if p.kind() == cst.NodeKind.CallExpr {
+			if val Some(c) = p.children().first() {
+				return c.id() == n.parent.id()
+			}
+		}
+	}
+	return false
+}
+
+fn isTypeKind(k cst.NodeKind) bool {
+	return match k {
+		NameType | SliceType | PointerType | FnType | TupleType | UnionType | OptionType | ChanType | InterfaceType | StructType | GenericArgList => true,
+		_ => false,
+	}
+}
+
+// A Symbol is a declaration of a file.
+struct Symbol {
+	name  string
+	kind  int      // the protocol's SymbolKind
+	start Position // the declaration's
+	end   Position
+	sel   Position // the name's
+	line  string   // the name's line
+
+	fn selection() json.Value {
+		val c = byteToUTF16(self.line, self.sel.character)
+		return jrange(Position(line: self.sel.line, character: c), Position(line: self.sel.line, character: c + utf16Len(self.name)))
+	}
+
+	fn json() json.Value {
+		return jobj([("name", jstr(self.name)), ("kind", jint(self.kind)), ("range", jrange(self.start, self.end)), ("selectionRange", self.selection())])
+	}
+}
+
+// fileSymbols returns the declarations of a file's source.
+fn fileSymbols(src string) List<Symbol> {
+	val tree = cst.parse(syntax.desugarForeign(src).0)
+	val starts = lineStarts(src)
+	val lines = strings.split(src, "\n")
+	val at = (off u32) => {
+		var lo = 0
+		var hi = len(starts)
+		for hi - lo > 1 {
+			val mid = (lo + hi) / 2
+			if starts[mid] <= off {
+				lo = mid
+			} else {
+				hi = mid
+			}
+		}
+		return Position(line: lo, character: int(off - starts[lo]))
+	}
+	var out List<Symbol>
+	val add = (name ?cst.SyntaxToken, kind int, node cst.Node) => {
+		if val Some(t) = name {
+			if t.text() == "_" || t.text() == "" {
+				return
+			}
+			val s = at(t.start())
+			val e = at(node.end())
+			val line = switch { case s.line < len(lines): lines[s.line]; default: "" }
+			out.push(Symbol(name: t.text(), kind: kind, start: Position(line: s.line, character: 0), end: Position(line: max(e.line, s.line), character: switch { case e.line < len(lines): byteToUTF16(lines[e.line], e.character); default: 0 }), sel: s, line: line))
+		}
+	}
+	for d in ast.sourceFile(tree).decls() {
+		match d {
+			Fn(fd) => add(fd.name(), 12, fd.syntax()),
+			Struct(sd) => add(sd.name(), 23, sd.syntax()),
+			Enum(ed) => add(ed.name(), 10, ed.syntax()),
+			Interface(id) => add(id.name(), 11, id.syntax()),
+			Type(td) => add(td.name(), 26, td.syntax()),
+			Const(vd) => for n in vd.names() {
+				add(Some(n), 14, vd.syntax())
+			},
+			Var(vd) => for n in vd.names() {
+				add(Some(n), 13, vd.syntax())
+			},
+			Overload(od) => add(od.name(), 12, od.syntax()),
+			_ => {},
+		}
+	}
+	return out
+}

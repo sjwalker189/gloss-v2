@@ -1,0 +1,670 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package lsp
+
+import (
+	"golang/os"
+	"json"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const lspSrc = `package main
+
+import (
+	"fmt"
+	"os"
+)
+
+struct Pending {}
+struct Connected {}
+struct Closed {}
+
+struct Server<T any> {
+	state T
+
+	fn connect() Server<Connected> { return Server<Connected>(...self) }
+
+	fn stop() Server<Closed> { return Server<Closed>(...self) }
+}
+enum Op {
+	Add
+	Sub
+}
+
+fn apply(o Op) int {
+	return switch o {
+	case Add: 1
+	}
+}
+
+struct Idle {}
+struct Ready { n int }
+
+type Phase = Idle | Ready
+
+struct Job<T Phase> {
+	state T
+
+	mut fn describe() string {
+		return switch typeof(self.state) {
+		case Idle: "idle"
+		case Ready: ` + "`" + `ready \${self.state.n}` + "`" + `
+		}
+	}
+}
+
+// run is the command's main.
+pub fn run() {
+	val ch = chan[int](1)
+	ch.send(1)
+	val srv = Server<Pending>()
+	val srv = srv.connect()
+	srv.stop()
+	fmt.println(apply(Add), strings.repeat("x", 2))
+}
+`
+
+pub fn testLSP(t *testing.T) {
+	needsToolchain(t)
+	val dir = module(t, "example.com/lsptest")
+	val path = filepath.join(dir, "main.gl")
+	writeFile(t, path, lspSrc)
+	val c = startLSP(t)
+	c.open(path, lspSrc)
+	val atNeedle = (needle string) => {
+		val l, col = lineOf(lspSrc, needle)
+		if l < 0 {
+			t.fatalf("no %q in source", needle)
+		}
+		return (l, col)
+	}
+
+	t.run("completion", (t *testing.T) => {
+		for needle, want in Map<string, string>({"val srv = srv.": "connect", "\tsrv.": "stop", "\tch.": "receive"}) {
+			val l, col = atNeedle(needle)
+			val got = labels(c.call("textDocument/completion", at(path, l, col)))
+			if !strings.contains(strings.join(got, " "), want) {
+				t.errorf("completion after %q = %v, want %s", needle, got, want)
+			}
+		}
+	})
+
+	t.run("hover", (t *testing.T) => {
+		val l, col = atNeedle("srv.conn")
+		val res = c.call("textDocument/hover", at(path, l, col))
+		val want = "connect() Server<Connected>"
+		if !strings.contains(getStr(res, "contents.value"), want) {
+			t.errorf("hover = %s, want %s", getStr(res, "contents.value"), want)
+		}
+	})
+
+	t.run("typeof", (t *testing.T) => {
+		val kl, kc = atNeedle("switch typeof(self.st")
+		val fl, fc = atNeedle("typeof(self.st")
+		val vl, vc = atNeedle("${self.st")
+		for tc in List<(int, int, string)>([
+			(kl, kc - 10, "switch typeof(x)"), // on typeof
+			(fl, fc, "field state T"),
+			(vl, vc, "var self.state Ready"),
+		]) {
+			val res = c.call("textDocument/hover", at(path, tc.0, tc.1))
+			if !strings.contains(str(res), tc.2) {
+				t.errorf("hover at %d:%d = %s, want %s", tc.0, tc.1, str(res), tc.2)
+			}
+		}
+	})
+
+	t.run("gloss names", (t *testing.T) => {
+		val l, col = atNeedle("fmt.")
+		val s = str(c.call("textDocument/completion", at(path, l, col)))
+		if !strings.contains(s, `"println"`) || strings.contains(s, `"Println"`) {
+			t.errorf("completion after fmt. = %.300s, want println, not Println", s)
+		}
+	})
+
+	t.run("definition", (t *testing.T) => {
+		val l, col = atNeedle("srv.sto")
+		val res = c.call("textDocument/definition", at(path, l, col))
+		if getInt(res, "range.start.line") != 16 {
+			t.errorf("definition = %s, want 0-based line 16 (stop)", str(res))
+		}
+	})
+
+	t.run("codeAction", (t *testing.T) => {
+		val n = len(strings.split(lspSrc, "\n"))
+		val res = c.call("textDocument/codeAction", obj({
+			"textDocument": docOf(path),
+			"range": obj({"start": pos(0, 0), "end": pos(n, 0)}),
+			"context": obj({"diagnostics": jarr([])}),
+		}))
+		for want in ["Add missing case Sub", `Add import \"strings\"`, `Remove unused import \"os\"`, "Organize imports"] {
+			if !strings.contains(str(res), want) {
+				t.errorf("code actions = %s, missing %s", str(res), want)
+			}
+		}
+	})
+}
+
+const lspMatchSrc = `package main
+
+import "fmt"
+
+enum Cause {
+	NotFound
+	Gone
+}
+
+enum Error {
+	Missing
+	Wrapped(Cause, string)
+}
+
+fn request() Result<void, Error> { return Err(Missing) }
+
+fn main() {
+	match request() {
+		Ok() => fmt.println("ok"),
+		Err(Wrapped(N
+		E
+	}
+	switch request() {
+	case Er
+	}
+}
+
+`
+
+// testLSPPatternCompletion checks that completion in the pattern of a
+// match or switch arm offers the variants of the type expected there.
+pub fn testLSPPatternCompletion(t *testing.T) {
+	needsToolchain(t)
+	val dir = module(t, "example.com/m")
+	val path = filepath.join(dir, "main.gl")
+	writeFile(t, path, lspMatchSrc)
+	val c = startLSP(t)
+	c.open(path, lspMatchSrc)
+	for tc in List<(string, string, string)>([
+		("Err(Wrapped(N", "NotFound", "Missing"), // the first element of Wrapped, a Cause
+		("\t\tE", "Err", "Missing"), // an arm of the Result
+		("case Er", "Err", "Error"),
+	]) {
+		val l, col = endOf(lspMatchSrc, tc.0)
+		val got = " " + strings.join(labels(c.call("textDocument/completion", at(path, l, col))), " ") + " "
+		if !strings.contains(got, " " + tc.1 + " ") || strings.contains(got, " " + tc.2 + " ") {
+			t.errorf("completion after %q = %v, want %s and not %s", tc.0, got, tc.1, tc.2)
+		}
+	}
+}
+
+// testLSPValueCompletion checks that completion where an enum value is
+// expected, as in return Some(| in a function returning Option<Kind>,
+// offers the variants of the type expected first. Each source has the
+// one incomplete line being written.
+pub fn testLSPValueCompletion(t *testing.T) {
+	needsToolchain(t)
+	val head = "package main\n\nenum Kind {\n\tPackage\n\tImport\n\tPub\n}\n\n"
+	for tc in List<(string, string, string, string)>([
+		("fn keyword(text string) Option<Kind> {\n\treturn match text {\n\t\t\"package\" => Some(Package)\n\t\t\"import\" => Some(\n\t\t_ => None\n\t}\n}\n", "\"import\" => Some(", "Import", "Ok"),
+		("fn keyword(text string) Option<Kind> {\n\treturn match text {\n\t\t\"pub\" => Some(Pu\n\t\t_ => None\n\t}\n}\n", "\"pub\" => Some(Pu", "Pub", "Package"),
+		("fn first() Option<Kind> {\n\treturn Some(Im\n}\n", "return Some(Im", "Import", "Pub"),
+		("fn first() Option<Kind> {\n\treturn N\n}\n", "return N", "None", "Some"),
+		("fn paint(k Kind, n int) {}\n\nfn main() {\n\tpaint(Pu\n}\n", "paint(Pu", "Pub", "Import"),
+		("fn want(n int, o Option<Kind>) {}\n\nfn main() {\n\twant(1, Some(\n}\n", "want(1, Some(", "Import", "Ok"),
+		("fn main() {\n\tvar k Kind = I\n\t_ = k\n}\n", "var k Kind = I", "Import", "Pub"),
+		("fn main() {\n\tvar k = Kind.Pub\n\tk = Pa\n\t_ = k\n}\n", "k = Pa", "Package", "Pub"),
+	]) {
+		val dir = module(t, "example.com/m")
+		val src = head + tc.0
+		val path = filepath.join(dir, "main.gl")
+		writeFile(t, path, src)
+		val c = startLSP(t)
+		c.open(path, src)
+		val l, col = endOf(src, tc.1)
+		val res = c.call("textDocument/completion", at(path, l, col))
+		var variants List<string>
+		for it in elems(res) {
+			if getStr(it, "sortText") != "" {
+				variants.push(getStr(it, "label"))
+			}
+		}
+		val got = " " + strings.join(variants, " ") + " "
+		if !strings.contains(got, " " + tc.2 + " ") || strings.contains(got, " " + tc.3 + " ") {
+			t.errorf("completion after %q: variants %v, want %s and not %s", tc.1, variants, tc.2, tc.3)
+		}
+	}
+}
+
+// testLSPHoverDocs checks that hover shows the documentation of
+// builtins and the doc comments of declarations.
+pub fn testLSPHoverDocs(t *testing.T) {
+	needsToolchain(t)
+	val src = `package main
+
+// double returns twice x.
+fn double(x int) int { return x * 2 }
+
+fn main() {
+	val m = make(map<string, int>)
+	val s = inspect(m)
+	val c = clone m
+	var v void = void()
+	_, _, _ = s, c, v
+	_ = double(len(s))
+	_ = Some(1)
+}
+`
+	val dir = module(t, "example.com/m")
+	val path = filepath.join(dir, "main.gl")
+	writeFile(t, path, src)
+	val c = startLSP(t)
+	c.open(path, src)
+	for tc in List<(string, string)>([
+		("make(", "Makes a slice, map or channel"),
+		("inspect(", "in Gloss syntax"),
+		("clone m", "deep copy"),
+		("var v void", "unit type"),
+		("len(", "The length of v"),
+		("double(len", "double returns twice x."),
+		("Some(", "Some returns the Option holding v."),
+	]) {
+		val l, end = lineOf(src, tc.0)
+		var col = end - len(tc.0) + 1
+		if tc.0 == "var v void" {
+			col = end - len(tc.0) + len("var v v")
+		}
+		val res = c.call("textDocument/hover", at(path, l, col))
+		if !strings.contains(getStr(res, "contents.value"), tc.1) {
+			t.errorf("hover on %q = %q, want %q", tc.0, getStr(res, "contents.value"), tc.1)
+		}
+	}
+}
+
+// testLSPNavigation checks references, document highlights, rename,
+// signature help, hover on a Go function called by its Gloss name, and
+// UTF-16 columns.
+pub fn testLSPNavigation(t *testing.T) {
+	needsToolchain(t)
+	val src = `package main
+
+import "fmt"
+
+// total adds a and b.
+fn total(a int, b int) int { return a + b }
+
+fn main() {
+	val n = total(1, 2)
+	val s = "héllo→" + fmt.sprint(total(n, n))
+	fmt.println(s, n)
+}
+`
+	val dir = module(t, "example.com/m")
+	val path = filepath.join(dir, "main.gl")
+	writeFile(t, path, src)
+	val c = startLSP(t)
+	c.open(path, src)
+	val uri = pathToURI(path)
+
+	// references of total, from its use on line 8
+	var res = c.call("textDocument/references", obj({"textDocument": docOf(path), "position": pos(8, 10), "context": obj({"includeDeclaration": jbool(true)})}))
+	val locs = elems(res)
+	if len(locs) != 3 {
+		t.errorf("references of total = %s, want 3", str(res))
+	}
+	// The use after "héllo→" is at UTF-16 column 31: é and → are one
+	// code unit each, but 2 and 3 bytes.
+	if !locs.any(l => getInt(l, "range.start.line") == 9 && getInt(l, "range.start.character") == 31 && getInt(l, "range.end.character") == 36) {
+		t.errorf("references of total = %s, want one at 9:31-36 (UTF-16)", str(res))
+	}
+
+	res = c.call("textDocument/documentHighlight", at(path, 8, 5))
+	if len(elems(res)) != 4 {
+		t.errorf("highlights of n = %s, want 4", str(res))
+	}
+
+	res = c.call("textDocument/rename", obj({"textDocument": docOf(path), "position": pos(5, 4), "newName": jstr("sum")}))
+	if len(elems(res.field("changes").map(ch => ch.field(uri) ?? jnull()).unwrap(jnull()))) != 3 {
+		t.errorf("rename total = %s, want 3 edits", str(res))
+	}
+
+	// signature help in total(n, |n) at UTF-16 column 38
+	res = c.call("textDocument/signatureHelp", at(path, 9, 39))
+	val sigs = getArr(res, "signatures")
+	if len(sigs) != 1 || getStr(sigs[0], "label") != "total(a int, b int) int" || getInt(res, "activeParameter") != 1 || !strings.contains(getStr(sigs[0], "documentation.value"), "total adds") {
+		t.errorf("signature help = %s", str(res))
+	}
+
+	// hover on fmt.println, which is Go's Println
+	res = c.call("textDocument/hover", at(path, 10, 7))
+	if !strings.contains(str(res), "fn fmt.println") {
+		t.errorf("hover on println = %s", str(res))
+	}
+}
+
+// testLSPTokensHintsSymbols checks semantic tokens, inlay hints,
+// workspace symbols and the range of a diagnostic.
+pub fn testLSPTokensHintsSymbols(t *testing.T) {
+	needsToolchain(t)
+	val src = `package main
+
+import "strings"
+
+enum Kind {
+	Pkg
+	Fn
+}
+
+fn shout(s string) string { return strings.toUpper(s) }
+
+fn apply(cond fn(int) bool) bool { return cond(1) }
+
+struct Box {
+	n int
+
+	fn get() int { return self.n }
+}
+
+fn main() {
+	val k = Kind.Fn
+	val words = ["a", "b"]
+	for i, w in words {
+		_, _, _ = i, w, k
+	}
+	_ = shout(undefinedName)
+}
+`
+	val dir = module(t, "example.com/m")
+	val path = filepath.join(dir, "main.gl")
+	writeFile(t, path, src)
+	val c = startLSP(t)
+	c.open(path, src)
+
+	// semantic tokens: strings is a namespace, s a parameter, Fn a variant
+	val decode = (text string, res json.Value) => {
+		val data = getArr(res, "data").map(v => switch v { case json.Value.Int(n): int(n); default: 0 }).collect()
+		val lines = strings.split(text, "\n")
+		var out List<(string, string)>
+		var line = 0
+		var col = 0
+		for var i = 0; i + 5 <= len(data); i += 5 {
+			if data[i] > 0 {
+				col = 0
+			}
+			line += data[i]
+			col += data[i + 1]
+			out.push((lines[line][col:col + data[i + 2]], tokenTypes[data[i + 3]]))
+		}
+		return out
+	}
+	var toks = decode(src, c.call("textDocument/semanticTokens/full", obj({"textDocument": docOf(path)})))
+	var got Map<string, string> = {}
+	var count Map<string, int> = {}
+	for tk in toks {
+		got[tk.0] = tk.1
+		count[tk.0] = count.get(tk.0).unwrap(0) + 1
+	}
+	// A called parameter keeps the editor's color of a call.
+	if count.get("cond").unwrap(0) != 1 {
+		t.errorf("cond has %d tokens, want 1, its declaration", count.get("cond").unwrap(0))
+	}
+	// Only what syntax highlighting can't tell is sent.
+	for word, want in Map<string, string>({"strings": "namespace", "s": "parameter", "Kind": "", "shout": "", "words": "", "self": ""}) {
+		if got.get(word).unwrap("") != want {
+			t.errorf("token %s = %q, want %q (all: %v)", word, got.get(word).unwrap(""), want, got)
+		}
+	}
+
+	// Tokens asked for right after an edit are those of the new text:
+	// with a line added above, strings is a line further down.
+	val edited = "// a new first line\n" + src
+	c.notify("textDocument/didChange", obj({"textDocument": obj({"uri": jstr(pathToURI(path)), "version": jint(2)}), "contentChanges": jarr([obj({"text": jstr(edited)})])}))
+	toks = decode(edited, c.call("textDocument/semanticTokens/full", obj({"textDocument": docOf(path)})))
+	for tk in toks {
+		if tk.0 != "strings" && tk.0 != "s" && tk.0 != "cond" {
+			t.errorf("after an edit, a token covers %q", tk.0)
+		}
+	}
+	c.notify("textDocument/didChange", obj({"textDocument": obj({"uri": jstr(pathToURI(path)), "version": jint(3)}), "contentChanges": jarr([obj({"text": jstr(src)})])}))
+
+	// inlay hints: k Kind, words []string, i int, w string
+	val hints = str(c.call("textDocument/inlayHint", obj({"textDocument": docOf(path), "range": obj({"start": pos(0, 0), "end": pos(30, 0)})})))
+	for want in [`" Kind"`, `" []string"`, `" int"`, `" string"`] {
+		if !strings.contains(hints, want) {
+			t.errorf("inlay hints = %s, missing %s", hints, want)
+		}
+	}
+
+	// workspace symbols, from the documents' module
+	val syms = str(c.call("workspace/symbol", obj({"query": jstr("sho")})))
+	if !strings.contains(syms, `"shout"`) || strings.contains(syms, `"main"`) {
+		t.errorf("workspace symbols for sho = %s", syms)
+	}
+}
+
+// testLSPRenameAcrossPackages checks that references and rename of a
+// pub function include its uses in another package of the program,
+// which imports it relatively, and that files need no package clause.
+pub fn testLSPRenameAcrossPackages(t *testing.T) {
+	needsToolchain(t)
+	val dir = t.tempDir()
+	os.mkdirAll(filepath.join(dir, ".git"), 0o777) // the program's root
+	os.mkdirAll(filepath.join(dir, "util"), 0o777)
+	val lib = "// A comment.\n\n// greet greets.\npub fn greet(name string) string { return \"hi \" + name }\n"
+	val app = "import (\n\t\"fmt\"\n\n\t\"./util\"\n)\n\nfn main() {\n\tfmt.println(util.greet(\"a\"), util.greet(\"b\"))\n}\n"
+	val libPath = filepath.join(dir, "util", "util.gl")
+	writeFile(t, libPath, lib)
+	writeFile(t, filepath.join(dir, "main.gl"), app)
+	val c = startLSP(t)
+	c.open(libPath, lib)
+	var res = c.call("textDocument/references", obj({"textDocument": docOf(libPath), "position": pos(3, 8), "context": obj({"includeDeclaration": jbool(true)})}))
+	if len(elems(res)) != 3 {
+		t.errorf("references of greet = %s, want 3 (the declaration and two uses in main.gl)", str(res))
+	}
+	res = c.call("textDocument/rename", obj({"textDocument": docOf(libPath), "position": pos(3, 8), "newName": jstr("welcome")}))
+	val mainURI = pathToURI(filepath.join(dir, "main.gl"))
+	val n = len(elems(res.field("changes").map(ch => ch.field(mainURI) ?? jnull()).unwrap(jnull())))
+	if n != 2 {
+		t.errorf("rename edits in main.gl = %d (%s), want 2", n, str(res))
+	}
+}
+
+// testLSPMemberCompletionMidEdit checks that completing self. in a
+// method offers the methods declared after it: the line being typed must
+// not make the parser swallow the closing brace and the declarations
+// after it.
+pub fn testLSPMemberCompletionMidEdit(t *testing.T) {
+	needsToolchain(t)
+	for line in ["\t\tself.", "\t\tself.pu", "\t\tfoo(self.", "\t\tif self.", "\t\tfor t in self."] {
+		val src = "package main\n\nstruct Lexer {\n\tpos int\n\n\tmut fn first() {\n" + line + "\n\t}\n\n\tmut fn push(n int) {\n\t\tself.pos += n\n\t}\n\n\tfn later() int { return 1 }\n}\n"
+		val dir = module(t, "example.com/m")
+		val path = filepath.join(dir, "main.gl")
+		writeFile(t, path, src)
+		val c = startLSP(t)
+		c.open(path, src)
+		val got = labels(c.call("textDocument/completion", at(path, 6, (strings.lastIndex(line, ".") ?? 0) + 1)))
+		for want in ["first", "push", "later", "pos"] {
+			if !got.contains(want) {
+				t.errorf("completion after %q: no %s in %v", line, want, got)
+			}
+		}
+	}
+}
+
+pub fn testLSPOptionalChainCompletion(t *testing.T) {
+	needsToolchain(t)
+	for line in ["\tu?.", "\tu?.na", "\t_ = u?.address?."] {
+		val src = "struct Address { city string }\n\nstruct User {\n\tname string\n\taddress ?*Address\n\n\tfn greet() string { return self.name }\n}\n\nfn f(u ?*User) {\n" + line + "\n}\n"
+		val dir = t.tempDir()
+		os.mkdir(filepath.join(dir, ".git"), 0o777)
+		val path = filepath.join(dir, "main.gl")
+		writeFile(t, path, src)
+		val c = startLSP(t)
+		c.open(path, src)
+		val got = labels(c.call("textDocument/completion", at(path, 10, len(line))))
+		var want List<string> = ["name", "address", "greet"]
+		if strings.contains(line, "address?.") {
+			want = ["city"]
+		} else if strings.hasSuffix(line, "na") {
+			want = ["name"]
+		}
+		for w in want {
+			if !got.contains(w) {
+				t.errorf("completion after %q: no %s in %v", line, w, got)
+			}
+		}
+	}
+}
+
+// testLSPAddImportNoPackageClause checks that the add-import quick fix
+// in a file without a package clause puts the import above the first
+// declaration, not below it.
+pub fn testLSPAddImportNoPackageClause(t *testing.T) {
+	needsToolchain(t)
+	val src = "// The input.\nconst start = 50\n\nfn main() {\n\tprintln(strings.toUpper(\"x\"), start)\n}\n"
+	val dir = t.tempDir()
+	val path = filepath.join(dir, "main.gl")
+	writeFile(t, path, src)
+	val c = startLSP(t)
+	c.open(path, src)
+	val s = str(c.call("textDocument/codeAction", obj({
+		"textDocument": docOf(path),
+		"range": obj({"start": pos(0, 0), "end": pos(6, 0)}),
+		"context": obj({"diagnostics": jarr([])}),
+	})))
+	if !strings.contains(s, `Add import \"strings\"`) || !strings.contains(s, `"newText":"import \"strings\"\n\n"`) || !strings.contains(s, `"start":{"character":0,"line":0}`) {
+		t.errorf("code actions = %s, want import \"strings\" inserted at line 0", s)
+	}
+}
+
+// testLSPChainAndUnimportedCompletion checks completion after a call,
+// as in strconv.atoi("1")., and of standard packages that aren't
+// imported: their names and, after pkg., their members, each adding the
+// import.
+pub fn testLSPChainAndUnimportedCompletion(t *testing.T) {
+	needsToolchain(t)
+	for tc in List<(string, List<string>, string)>([
+		("\tstrconv.atoi(\"1\").", ["expect", "unwrap", "isOk"], ""),
+		("\tstrconv.atoi(\"1\").ex", ["expect"], ""),
+		("\tval p = P(n: 1).get().", ["n", "twice"], ""),
+		("\tval q = ps()[0].", ["n", "twice"], ""),
+		("\tstrconv.atoi(\"1\").error()?.", ["error"], ""),
+		("\tstrc", ["strconv"], "import \"strconv\""),
+		("\tval x = strings.toU", ["toUpper"], "import \"strings\""),
+		("\tunicode.isU", ["isUpper"], "import \"unicode\""),
+	]) {
+		val line, want, edit = tc
+		var src = "import \"strconv\"\n\nstruct P {\n\tn int\n\n\tfn get() P { return self }\n\tfn twice() int { return 2 * self.n }\n}\n\nfn ps() []P { return []P([]) }\n\nfn f() {\n" + line + "\n}\n"
+		if !strings.contains(line, "strconv") {
+			src = strings.replace(src, "import \"strconv\"\n\n", "", 1)
+		}
+		val dir = t.tempDir()
+		os.mkdir(filepath.join(dir, ".git"), 0o777)
+		val path = filepath.join(dir, "main.gl")
+		writeFile(t, path, src)
+		val c = startLSP(t)
+		c.open(path, src)
+		val l = strings.count(src[:strings.index(src, line) ?? 0], "\n")
+		val res = c.call("textDocument/completion", at(path, l, len(line)))
+		var got Map<string, string> = {}
+		for it in elems(res) {
+			var e = ""
+			for te in getArr(it, "additionalTextEdits") {
+				e += getStr(te, "newText")
+			}
+			got[getStr(it, "label")] = e
+		}
+		for w in want {
+			match got.get(w) {
+				None => t.errorf("completion after %q: no %s in %s", line, w, str(res)),
+				Some(e) => {
+					if !strings.contains(e, edit) || edit == "" && e != "" {
+						t.errorf("completion after %q: %s adds %q, want %q", line, w, e, edit)
+					}
+				},
+			}
+		}
+	}
+}
+
+// testLSPCollectSeq checks the quick fix for indexing a lazy Seq: it
+// collects the Seq where the val holding it is declared, else at the
+// operand.
+pub fn testLSPCollectSeq(t *testing.T) {
+	needsToolchain(t)
+	for tc in List<(string, string)>([
+		("\tval xs = s\n\t\t|> strings.split(\" \")\n\t\t|> _.map(p => len(p)) // lengths\n\n\treturn xs[0]\n", "\"newText\":\"\\n\\t\\t|\\u003e _.collect()\",\"range\":{\"end\":{\"character\":23,\"line\":5}"),
+		("\tval xs = strings.split(s, \" \") |> _.map(p => len(p))\n\treturn xs[1]\n", "\"newText\":\" |\\u003e _.collect()\",\"range\":{\"end\":{\"character\":53,\"line\":3}"),
+		("\treturn seq(s)[0]\n", `"newText":".collect()","range":{"end":{"character":14,"line":3}`),
+	]) {
+		val src = "import \"strings\"\n\nfn f(s string) int {\n" + tc.0 + "}\n\nfn seq(s string) Seq<int> { return strings.split(s, \" \") |> _.map(p => len(p)) }\n"
+		val dir = t.tempDir()
+		os.mkdir(filepath.join(dir, ".git"), 0o777)
+		val path = filepath.join(dir, "main.gl")
+		writeFile(t, path, src)
+		val c = startLSP(t)
+		c.open(path, src)
+		val s = str(c.call("textDocument/codeAction", obj({
+			"textDocument": docOf(path),
+			"range": obj({"start": pos(0, 0), "end": pos(12, 0)}),
+			"context": obj({"diagnostics": jarr([])}),
+		})))
+		if !strings.contains(s, "Collect the Seq into a List") || !strings.contains(s, tc.1) {
+			t.errorf("%s: code actions = %s, want %s", tc.0, s, tc.1)
+		}
+	}
+}
+
+// testLSPImportPathCompletion checks completion in the path of an
+// import: the packages whose path, or a tail of it after a /, starts
+// with what is typed, among them the module's own.
+pub fn testLSPImportPathCompletion(t *testing.T) {
+	for tc in List<(string, List<string>, string)>([
+		("import \"ui/", ["gloss/ui/html", "gloss/ui/tui"], "strings"),
+		("import \"str", ["strings", "strconv"], "gloss/ui"),
+		("import (\n\t\"fmt\"\n\t\"gloss/ui/", ["gloss/ui/html"], "fmt"),
+		("import (\n\th \"htt", ["http"], "fmt"),
+		("import \"example.com/m/", ["example.com/m/sub"], "example.com/m"),
+	]) {
+		val src, want, not = tc
+		val dir = module(t, "example.com/m")
+		os.mkdir(filepath.join(dir, "sub"), 0o777)
+		writeFile(t, filepath.join(dir, "sub", "sub.gl"), "pub fn f() {}\n")
+		val path = filepath.join(dir, "main.gl")
+		writeFile(t, path, src)
+		val c = startLSP(t)
+		c.open(path, src)
+		val lines = strings.split(src, "\n")
+		val last = len(lines) - 1
+		val got = " " + strings.join(labels(c.call("textDocument/completion", at(path, last, len(lines[last])))), " ") + " "
+		for w in want {
+			if !strings.contains(got, " " + w + " ") {
+				t.errorf("completion in %q: no %s in %v", src, w, got)
+			}
+		}
+		if strings.contains(got, " " + not + " ") {
+			t.errorf("completion in %q: %s in %v", src, not, got)
+		}
+	}
+}
+
+// testRun checks the protocol's framing: run reads messages from its
+// input and writes their responses until exit.
+pub fn testRun(t *testing.T) {
+	val msg = (body string) => "Content-Length: " + strings.repeat("", 0) + itoa(len(body)) + "\r\n\r\n" + body
+	val input = msg(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}`) + msg(`{"jsonrpc":"2.0","id":2,"method":"nonsense"}`) + msg(`{"jsonrpc":"2.0","method":"exit"}`)
+	var out = strings.Builder()
+	if val Err(e) = run(strings.newReader(input), &out) {
+		t.fatal(e)
+	}
+	val s = out.string()
+	if !strings.contains(s, `"hoverProvider":true`) || !strings.contains(s, "method not supported: nonsense") {
+		t.errorf("run wrote %s", s)
+	}
+}
+
+fn itoa(n int) string {
+	return json.render(jint(n))
+}

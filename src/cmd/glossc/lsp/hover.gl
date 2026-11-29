@@ -1,0 +1,664 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package lsp
+
+// Hover, definition and signature help, and how objects are described.
+
+import (
+	"../check"
+	"../cst"
+	"../types"
+	"golang/os"
+	"json"
+	"path/filepath"
+	"strings"
+)
+
+extend Server {
+	// at returns the package of the file path, the file's index in it and
+	// the offset of the position p, if the file is the package's.
+	mut fn at(path string, p Position) ?(*Package, int, u32) {
+		val ps = self.state(path)
+		if val Some(fi) = ps.fileIndex(path) {
+			return Some((ps, fi, ps.offset(fi, p)))
+		}
+		return None
+	}
+
+	mut fn hover(path string, p Position) json.Value {
+		val lines = self.lines(path)
+		if p.line < 0 || p.line >= len(lines) {
+			return jnull()
+		}
+		val word = wordAt(lines[p.line], p.character)
+		if word == "typeof" {
+			return markdown("```gloss\nswitch typeof(x) { case T: ... }\n```\n" + typeofDoc)
+		}
+		val here = self.at(path, p)
+		if val None = here {
+			return builtinHover(word)
+		}
+		val ps, fi, off = must(here)
+		val name = nameAt(ps.root(fi), off)
+		if val None = name {
+			// clone x, echo x, todo: keywords.
+			return builtinHover(word)
+		}
+		val n = must(name)
+		// A field path narrowed by switch typeof(path): its type in the
+		// case.
+		if val Some((text, t)) = ps.narrowedAt(fi, n) {
+			return markdown("```gloss\nvar " + text + " " + ps.typeString(t) + "\n```")
+		}
+		var obj = ps.objectOf(fi, n.tok, n.parent)
+		if val None = obj {
+			if val Some((et, v)) = ps.variantAt(fi, n) {
+				return markdown("```gloss\nvariant " + ps.variantString(et, v) + "\n```")
+			}
+		}
+		if val None = obj {
+			// A variant of the prelude's (Some, Ok, Err) is its function.
+			if val Some(pp) = ps.prelude() {
+				if val Some(o) = pp.scope.lookup(n.tok.text()) {
+					if val _, ok = o.(*types.Func); ok {
+						obj = Some(o)
+					}
+				}
+			}
+		}
+		match obj {
+			Some(o) => {
+				if isPredeclared(o) {
+					if val Some(d) = builtinDocs.get(o.objName()) {
+						return markdown("```gloss\n" + d.sig + "\n```\n" + d.doc)
+					}
+				}
+				var text = ps.describe(o)
+				val doc = docComment(o)
+				if doc != "" {
+					text = text + "\n```\n" + doc
+				} else {
+					text = text + "\n```"
+				}
+				return markdown("```gloss\n" + text)
+			},
+			None => {
+				if val Some(_) = builtinDocs.get(word) {
+					return builtinHover(word)
+				}
+				if val Some(t) = ps.typeOf(fi, n.parent) {
+					return markdown("```gloss\n" + n.tok.text() + " " + ps.typeString(t) + "\n```")
+				}
+				return jnull()
+			},
+		}
+	}
+
+	mut fn definition(path string, p Position) json.Value {
+		val here = self.at(path, p)
+		if val None = here {
+			return jnull()
+		}
+		val ps, fi, off = must(here)
+		val name = nameAt(ps.root(fi), off)
+		if val None = name {
+			return jnull()
+		}
+		val n = must(name)
+		val obj = ps.objectOf(fi, n.tok, n.parent)
+		if val None = obj {
+			// A variant: in its enum's declaration.
+			if val Some((et, v)) = ps.variantAt(fi, n) {
+				if val Some((dfi, tok)) = ps.variantDecl(et, v.name) {
+					val dp = ps.position(dfi, tok.start())
+					return jlocation(pathToURI(ps.paths[dfi]), protoRange(ps.lines(dfi), dp.line, dp.character, 0))
+				}
+			}
+			return jnull()
+		}
+		val o = must(obj)
+		// Declared in the package: where the checker saw its name.
+		if val Some((dfi, tok)) = ps.declaration(o) {
+			val dp = ps.position(dfi, tok.start())
+			return jlocation(pathToURI(ps.paths[dfi]), protoRange(ps.lines(dfi), dp.line, dp.character, 0))
+		}
+		val pos = o.objPos()
+		val file = sourceFile(pos.file)
+		if pos.line <= 0 || !filepath.isAbs(file) {
+			return jnull()
+		}
+		val lines = strings.split(readText(file), "\n")
+		return jlocation(pathToURI(file), protoRange(lines, pos.line - 1, max(pos.col - 1, 0), 0))
+	}
+
+	// signatureHelp shows the signature of the function being called at
+	// p, with the parameter being written highlighted.
+	mut fn signatureHelp(path string, p Position) json.Value {
+		val lines = self.lines(path)
+		if p.line < 0 || p.line >= len(lines) {
+			return jnull()
+		}
+		// The unclosed ( before p, on this line or the few before, and the
+		// commas between it and p.
+		var depth = 0
+		var commas = 0
+		var open = Position(line: -1, character: -1)
+		var l = p.line
+		for open.line < 0 && l >= 0 && l > p.line - 12 {
+			val text = lines[l]
+			var i = len(text) - 1
+			if l == p.line {
+				i = min(p.character, len(text)) - 1
+			}
+			for open.line < 0 && i >= 0 {
+				match text[i] {
+					')' | ']' | '}' => {
+						depth++
+					},
+					'[' | '{' => {
+						if depth == 0 {
+							return jnull() // in a literal or block, not a call
+						}
+						depth--
+					},
+					'(' => {
+						if depth == 0 {
+							open = Position(line: l, character: i)
+						} else {
+							depth--
+						}
+					},
+					',' => {
+						if depth == 0 {
+							commas++
+						}
+					},
+					_ => {},
+				}
+				i--
+			}
+			l--
+		}
+		if open.line < 0 || open.character == 0 {
+			return jnull()
+		}
+		val sig = self.signatureAt(path, Position(line: open.line, character: open.character - 1))
+		if val None = sig {
+			return jnull()
+		}
+		val label, params, doc = must(sig)
+		var active = commas
+		if len(params) > 0 && active >= len(params) && strings.contains(params[len(params) - 1], "...") {
+			active = len(params) - 1
+		}
+		var entries = List<(string, json.Value)>([
+			("label", jstr(label)),
+			("parameters", jarr(params.map(x => jobj([("label", jstr(x))])).collect())),
+			("activeParameter", jint(active)),
+		])
+		if doc != "" {
+			entries.push(("documentation", jobj([("kind", jstr("markdown")), ("value", jstr(doc))])))
+		}
+		return jobj([("signatures", jarr([jobj(entries)])), ("activeSignature", jint(0)), ("activeParameter", jint(active))])
+	}
+
+	// signatureAt returns the signature of the function named at p,
+	// written in Gloss, its parameters and its documentation.
+	mut fn signatureAt(path string, p Position) ?(string, List<string>, string) {
+		val lines = self.lines(path)
+		val word = wordAt(lines[p.line], p.character)
+		var obj = Option<types.Object>.None
+		var ps = Option<*Package>.None
+		if val Some((pkg, fi, off)) = self.at(path, p) {
+			ps = Some(pkg)
+			if val Some(n) = nameAt(pkg.root(fi), off) {
+				obj = pkg.objectOf(fi, n.tok, n.parent)
+			}
+		}
+		var sig = Option<*types.Signature>.None
+		if val Some(o) = obj {
+			switch typeof(o) {
+			case *types.Func:
+				sig = Some(o.sig)
+			case *types.Var:
+				if val s, ok = o.typ.underlying().(*types.Signature); ok {
+					sig = Some(s)
+				}
+			}
+		}
+		if val None = sig {
+			if val Some(d) = builtinDocs.get(word) {
+				if strings.hasPrefix(d.sig, "fn ") {
+					val label = strings.trimPrefix(d.sig, "fn ")
+					var params List<string>
+					if val Some(i) = strings.index(label, "(") {
+						if val Some(j) = strings.lastIndex(label, ")") {
+							if j > i {
+								params = splitParams(label[i + 1:j])
+							}
+						}
+					}
+					return Some((label, params, d.doc))
+				}
+			}
+			return None
+		}
+		val s = must(sig)
+		val pkg = must(ps)
+		var params List<string>
+		for i, v in s.params {
+			var t = pkg.typeString(v.typ)
+			if s.variadic && i == len(s.params) - 1 {
+				if val sl, ok = v.typ.(*types.Slice); ok {
+					t = "..." + pkg.typeString(sl.elem)
+				}
+			}
+			if v.name != "" && v.name != "_" {
+				t = v.name + " " + t
+			}
+			params.push(t)
+		}
+		val label = word + "(" + strings.join(params, ", ") + ")" + pkg.resultString(s)
+		return Some((label, params, docComment(must(obj))))
+	}
+}
+
+extend Package {
+	// variantAt returns the enum type and the variant the name n denotes,
+	// if it is a variant: V, .V, T.V, V(...) as a value or pattern.
+	mut fn variantAt(fi int, n Name) ?(types.Type, *types.Variant) {
+		if !self.checked {
+			return None
+		}
+		var nodes List<cst.Node> = [n.parent]
+		if val Some(p) = n.parent.parent() {
+			nodes.push(p)
+		}
+		for node in nodes {
+			if val Some(vu) = self.info.variants.get(check.nodeKey(fi, node)) {
+				if val Some(e) = enumOf(vu.typ) {
+					if vu.index >= 0 && vu.index < len(e.variants) && e.variants[vu.index].name == n.tok.text() {
+						return Some((vu.typ, e.variants[vu.index]))
+					}
+				}
+			}
+		}
+		return None
+	}
+
+	// variantString writes a variant: Shape.Circle(r f64).
+	fn variantString(et types.Type, v *types.Variant) string {
+		var s = self.typeString(et) + "." + v.name
+		if len(v.fields) > 0 {
+			var fs List<string>
+			for f in v.fields {
+				if f.name != "" {
+					fs.push(f.name + " " + self.typeString(f.typ))
+				} else {
+					fs.push(self.typeString(f.typ))
+				}
+			}
+			s += "(" + strings.join(fs, ", ") + ")"
+		}
+		return s
+	}
+
+	// variantDecl returns the file and name token of the variant named
+	// name of the enum type et, if the package declares it.
+	mut fn variantDecl(et types.Type, name string) ?(int, cst.SyntaxToken) {
+		if val named, ok = types.unalias(et).(*types.Named); ok {
+			if val Some((fi, tok)) = self.declaration((named.origin ?? named).obj) {
+				if val Some(nm) = nameAt(self.root(fi), tok.start()) {
+					if val Some(decl) = ancestor(nm.parent, x => x.kind() == cst.NodeKind.EnumDecl) {
+						for v in decl.childrenOf(cst.NodeKind.Variant) {
+							if val Some(t) = firstName(v) {
+								if t.text() == name {
+									return Some((fi, t))
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		return None
+	}
+
+	// declaration returns the file and name token declaring o in the
+	// package, if it is declared there.
+	mut fn declaration(o types.Object) ?(int, cst.SyntaxToken) {
+		if !self.checked {
+			return None
+		}
+		for kv in self.info.defs.entries() {
+			val k, d = kv
+			if d == o && k.file >= 0 && k.file < len(self.files) {
+				if val Some(n) = nameAt(self.root(k.file), k.start) {
+					if n.tok.start() == k.start {
+						return Some((k.file, n.tok))
+					}
+				}
+			}
+		}
+		// A field or method: by its position.
+		val pos = o.objPos()
+		if pos.line <= 0 {
+			return None
+		}
+		for i, path in self.paths {
+			if path == pos.file || filepath.base(path) == filepath.base(pos.file) && sameDir(path, pos.file) {
+				val off = self.offset(i, Position(line: pos.line - 1, character: pos.col - 1))
+				if val Some(n) = nameAt(self.root(i), off) {
+					if n.tok.start() == off && n.tok.text() == o.objName() {
+						return Some((i, n.tok))
+					}
+				}
+			}
+		}
+		return None
+	}
+
+	// narrowedAt returns the field path the name n ends and its type, if
+	// a switch typeof(path) around narrows it.
+	mut fn narrowedAt(fi int, n Name) ?(string, types.Type) {
+		if n.parent.kind() != cst.NodeKind.FieldExpr {
+			return None
+		}
+		val text = strings.trimSpace(n.parent.text())
+		var cur = n.parent.parent()
+		for val Some(c) = cur {
+			if c.kind() == cst.NodeKind.CaseClause {
+				if val Some(sw) = c.parent() {
+					if val Some(t) = self.typeofCase(fi, sw, c, text) {
+						return Some((text, t))
+					}
+				}
+			}
+			cur = c.parent()
+		}
+		return None
+	}
+
+	// typeofCase returns the type of the case c of the switch sw, if sw
+	// is switch typeof(path) and c has one type.
+	mut fn typeofCase(fi int, sw cst.Node, c cst.Node, path string) ?types.Type {
+		val subject = sw.children().find(x => x.kind() == cst.NodeKind.CallExpr)
+		if val None = subject {
+			return None
+		}
+		val call = strings.replaceAll(must(subject).text(), " ", "")
+		if call != "typeof(" + strings.replaceAll(path, " ", "") + ")" {
+			return None
+		}
+		var values List<cst.Node>
+		for v in c.children() {
+			if v.kind() != cst.NodeKind.Block && v.kind() != cst.NodeKind.ExprStmt && !isStmtKind(v.kind()) {
+				values.push(v)
+			}
+		}
+		if len(values) == 0 {
+			return None
+		}
+		if val Some(tm) = self.info.types.get(check.nodeKey(fi, values[0])) {
+			if tm.mode == check.Mode.TypeExpr {
+				return Some(tm.typ)
+			}
+		}
+		return None
+	}
+
+	// typeString writes t as the package's code does: its own types and
+	// the prelude's without a package.
+	fn typeString(t types.Type) string {
+		val s = t.string()
+		if val Some(p) = self.pkg {
+			if p.name != "" {
+				return strings.replaceAll(s, p.name + ".", "")
+			}
+		}
+		return s
+	}
+
+	// resultString writes the results of a signature after its
+	// parameters.
+	fn resultString(s *types.Signature) string {
+		return match len(s.results) {
+			0 => "",
+			1 => " " + self.typeString(s.results[0].typ),
+			_ => " (" + strings.join(s.results.map(r => self.typeString(r.typ)).collect(), ", ") + ")",
+		}
+	}
+
+	// describe writes the declaration of o, in Gloss.
+	mut fn describe(o types.Object) string {
+		var qual = ""
+		if val Some(p) = o.objPkg() {
+			val own = switch { case isSome(self.pkg): must(self.pkg) == p; default: false }
+			if !own && p.path != "gloss/core" && p.name != "" {
+				qual = p.name + "."
+			}
+		}
+		switch typeof(o) {
+		case *types.Func:
+			val sig = o.sig
+			val params = strings.trimPrefix(self.typeString(&types.Signature(tparams: sig.tparams, params: sig.params, results: [], variadic: sig.variadic)), "fn")
+			var head = "fn "
+			if o.mut_ {
+				head = "mut fn "
+			}
+			if val Some(r) = sig.recv {
+				return head + "(" + self.typeString(r.typ) + ") " + o.name + params + self.resultString(sig)
+			}
+			return head + qual + o.name + params + self.resultString(sig)
+		case *types.Var:
+			if o.isField {
+				return "field " + o.name + " " + self.typeString(o.typ)
+			}
+			return "var " + qual + o.name + " " + self.typeString(o.typ)
+		case *types.Const:
+			if o.value == nil {
+				return "const " + qual + o.name + " " + self.typeString(o.typ)
+			}
+			return "const " + qual + o.name + " " + self.typeString(o.typ) + " = " + o.value.string()
+		case *types.TypeName:
+			val t = o.objType()
+			switch val u = types.unalias(t); typeof(u) {
+			case *types.TypeParam:
+				return "type parameter " + o.name + " " + self.typeString(u.constraint)
+			case *types.Named:
+				val head = qual + u.string()
+				switch val under = u.underlying(); typeof(under) {
+				case *types.Enum:
+					return "enum " + head + " { " + strings.join(under.variants.map(v => v.name).collect(), "; ") + " }"
+				case *types.Struct:
+					return "struct " + head
+				case *types.Interface:
+					return "interface " + head
+				default:
+					return "type " + head + " " + self.typeString(under)
+				}
+			}
+			if val a, ok = t.(*types.Alias); ok {
+				return "type " + qual + o.name + " = " + self.typeString(a.rhs)
+			}
+			return "type " + qual + o.name + " " + self.typeString(t)
+		case *types.PkgName:
+			return "import \"" + o.imported.path + "\" (package " + o.imported.name + ")"
+		case *types.Builtin:
+			return "fn " + o.name
+		}
+		return o.objName()
+	}
+}
+
+fn isStmtKind(k cst.NodeKind) bool {
+	return match k {
+		DeclareStmt | AssignStmt | IfStmt | ForStmt | SwitchStmt | ReturnStmt | BreakStmt | ContinueStmt | DeferStmt | YieldStmt | EchoStmt | IncDecStmt => true,
+		_ => false,
+	}
+}
+
+// isPredeclared reports whether o is a predeclared name's.
+fn isPredeclared(o types.Object) bool {
+	if val Some(_) = o.objPkg() {
+		return false
+	}
+	switch typeof(o) {
+	case *types.Var:
+		return o.name == "nil"
+	case *types.Func:
+		return false
+	}
+	return true
+}
+
+fn builtinHover(word string) json.Value {
+	if val Some(d) = builtinDocs.get(word) {
+		return markdown("```gloss\n" + d.sig + "\n```\n" + d.doc)
+	}
+	return jnull()
+}
+
+fn sameDir(a, b string) bool {
+	val da = filepath.dir(a)
+	val db = filepath.dir(b)
+	if da == db {
+		return true
+	}
+	// /var and /private/var on macOS.
+	return strings.hasSuffix(da, db) || strings.hasSuffix(db, da)
+}
+
+// sourceFile returns the path of a position's file: $GOROOT in export
+// data is the Gloss tree.
+fn sourceFile(file string) string {
+	if val Some(rest) = strings.cutPrefix(file, "$GOROOT") {
+		return goroot() + rest
+	}
+	return file
+}
+
+fn readText(path string) string {
+	if val Ok(b) = os.readFile(path) {
+		return string(b)
+	}
+	return ""
+}
+
+// docComment returns the doc comment of the declaration of o: the
+// comment lines right above it, without the //.
+fn docComment(o types.Object) string {
+	val pos = o.objPos()
+	val file = sourceFile(pos.file)
+	if pos.line <= 1 || !filepath.isAbs(file) {
+		return ""
+	}
+	val lines = strings.split(readText(file), "\n")
+	val l = pos.line - 1
+	if l >= len(lines) {
+		return ""
+	}
+	var doc List<string>
+	var i = l - 1
+	for i >= 0 {
+		val t = strings.trimSpace(lines[i])
+		if val Some(c) = strings.cutPrefix(t, "//") {
+			doc.push(strings.trimPrefix(c, " "))
+		} else {
+			break
+		}
+		i--
+	}
+	return strings.join(doc.reverse().collect(), "\n")
+}
+
+// splitParams splits a parameter list at its top-level commas.
+fn splitParams(s string) List<string> {
+	var out List<string>
+	var depth = 0
+	var start = 0
+	for i, r in s {
+		match r {
+			'(' | '[' | '<' | '{' => {
+				depth++
+			},
+			')' | ']' | '>' | '}' => {
+				depth--
+			},
+			',' => {
+				if depth == 0 {
+					out.push(strings.trimSpace(s[start:i]))
+					start = i + 1
+				}
+			},
+			_ => {},
+		}
+	}
+	val t = strings.trimSpace(s[start:])
+	if t != "" {
+		out.push(t)
+	}
+	return out
+}
+
+const typeofDoc = "Matches the type of x: a type parameter's value, a union, or an interface value. In each case, x (a variable or a field path such as s.state) has the case's type. On a type parameter limited to a list of types, the cases must cover the list (or have a default), and each instantiation keeps only its own case. Works as a statement and as a switch expression."
+
+// A BuiltinDoc is the hover text of a predeclared name: its signature,
+// written in Gloss, and what it does.
+struct BuiltinDoc {
+	sig string
+	doc string
+}
+
+fn bd(sig, doc string) BuiltinDoc {
+	return BuiltinDoc(sig: sig, doc: doc)
+}
+
+// builtinDocs documents the predeclared functions and types.
+var builtinDocs = Map<string, BuiltinDoc>({
+	"append": bd("fn append<S ~[]E, E any>(s S, elems ...E) S", "Appends elems to the end of the slice s and returns the result, which shares s's array if it has room. `append(xs, ...ys)` appends a slice."),
+	"cap": bd("fn cap(v Type) int", "The capacity of v: the length of a slice's array, an array's length, or a channel's buffer size."),
+	"clear": bd("fn clear<T ~[]Type | ~map<K, V>>(t T)", "Deletes every entry of a map, or sets every element of a slice to its zero value."),
+	"close": bd("fn close(c chan<T>)", "Closes a channel. In Gloss code, use `ch.close()` on a `sync.Channel`."),
+	"copy": bd("fn copy(dst, src []Type) int", "Copies elements from src to dst, as many as the shorter holds, and returns how many."),
+	"delete": bd("fn delete(m map<K, V>, key K)", "Deletes the entry for key from the map m; does nothing if there is none."),
+	"len": bd("fn len(v Type) int", "The length of v: the bytes of a string, the elements of a slice, array or List, the entries of a map, or the values buffered in a channel."),
+	"make": bd("fn make(t Type, size ...int) Type", "Makes a slice, map or channel of type t. `make([]T, n)` and `make([]T, n, cap)` make a slice of n zero values; `make(map<K, V>)` and `make(map<K, V>, n)` an empty map, with room for n entries. In Gloss a literal is usually simpler: `[]`, `{}`, `List<T>()`."),
+	"max": bd("fn max<T cmp.Ordered>(x T, y ...T) T", "The largest of its arguments."),
+	"min": bd("fn min<T cmp.Ordered>(x T, y ...T) T", "The smallest of its arguments."),
+	"new": bd("fn new(T Type) *T", "Allocates a zero value of type T and returns a pointer to it. `&T()` does the same."),
+	"panic": bd("fn panic(v any)", "Stops the normal running of the current goroutine: deferred functions run, and the program crashes unless a deferred call recovers. Prefer `Result` and `?` for errors a caller can handle."),
+	"print": bd("fn print(args ...Type)", "Writes its arguments to standard error, for debugging the runtime. Use `fmt.print`, `echo` or `inspect` instead."),
+	"println": bd("fn println(args ...Type)", "Writes its arguments, separated by spaces, and a newline to standard error, for debugging the runtime. Use `fmt.println`, `echo` or `inspect` instead."),
+	"recover": bd("fn recover() any", "In a deferred function, stops a panic and returns the value passed to panic; otherwise returns nil."),
+	"inspect": bd("fn inspect(v any) string", "A representation of v in Gloss syntax, for debugging: strings quoted, `[a, b]`, `{k: v}`, `T(f: v)`, `Some(x)`, `(a, b)`."),
+	"clone": bd("clone x", "A deep copy of x: slices, maps, pointers, structs, enums and tuples are copied; strings are shared, and channels and functions copied as references."),
+	"matches": bd("fn matches<T any>(a, b T) bool", "Reports whether a and b are deeply equal: by their contents, through slices, maps, pointers, structs, enums and tuples. A nil and an empty slice or map are equal."),
+	"echo": bd("echo x", "Prints the source position and x, formatted by `inspect`, to standard error, and is x: `echo f(x)` can wrap any expression while debugging."),
+	"todo": bd("todo \"message\"", "Marks unfinished code: it compiles anywhere a value or statement is expected, and panics with the message if it runs."),
+	"void": bd("type void = struct{}", "The unit type, whose only value is `void()`. A function that can fail without a value returns `Result<void, E>`, and `Ok()` is `Ok(void())`."),
+	"any": bd("type any = interface{}", "The interface every type implements."),
+	"comparable": bd("type comparable interface{ comparable }", "The constraint of the types whose values can be compared with == and !=, as map keys must be."),
+	"error": bd("type error interface { fn error() string }", "The interface of errors: a value with an `error()` method describing what went wrong. Gloss functions that can fail return `Result<T, error>`."),
+	"bool": bd("type bool", "The truth values `true` and `false`."),
+	"string": bd("type string", "An immutable sequence of bytes, usually UTF-8 text. `s[i]` is a byte; `for r in s` gives runes."),
+	"int": bd("type int", "A signed integer, 64 bits on 64-bit platforms."),
+	"uint": bd("type uint", "An unsigned integer, the size of int."),
+	"f64": bd("type f64", "A 64-bit IEEE 754 floating-point number."),
+	"f32": bd("type f32", "A 32-bit IEEE 754 floating-point number."),
+	"float": bd("type float = f64", "A 64-bit IEEE 754 floating-point number."),
+	"i8": bd("type i8", "A signed 8-bit integer."),
+	"i16": bd("type i16", "A signed 16-bit integer."),
+	"i32": bd("type i32", "A signed 32-bit integer."),
+	"i64": bd("type i64", "A signed 64-bit integer."),
+	"u8": bd("type u8", "An unsigned 8-bit integer; the elements of strings and Bytes."),
+	"u16": bd("type u16", "An unsigned 16-bit integer."),
+	"u32": bd("type u32", "An unsigned 32-bit integer."),
+	"u64": bd("type u64", "An unsigned 64-bit integer."),
+	"uintptr": bd("type uintptr", "An unsigned integer large enough to hold a pointer's bits."),
+	"true": bd("const true bool", "The true boolean value."),
+	"false": bd("const false bool", "The false boolean value."),
+	"nil": bd("nil", "The zero value of pointers, slices, maps, channels, functions and interfaces in Go code. Gloss pointers are never nil: an absent value is `None`."),
+})

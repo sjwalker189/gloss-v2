@@ -1,0 +1,577 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package lsp
+
+// Code actions:
+//
+//   - quick fixes: add the missing cases of a switch or match, remove an
+//     unused import, import a standard package for an undefined name,
+//     collect a lazy Seq that is indexed;
+//   - source.organizeImports: drop unused imports and sort the rest.
+
+import (
+	"../ast"
+	"../cst"
+	"../syntax"
+	"../types"
+	"json"
+	"strconv"
+	"strings"
+)
+
+extend Server {
+	mut fn codeAction(params json.Value) json.Value {
+		val uri = getStr(params, "textDocument.uri")
+		val path = uriToPath(uri)
+		val only = getArr(params, "context.only").map(v => switch v { case json.Value.String(s): s; default: "" }).collect()
+		val want = (kind string) => len(only) == 0 || only.any(k => kind == k || strings.hasPrefix(kind, k + "."))
+		val ps = self.state(path)
+		val fi = ps.fileIndex(path)
+		if val None = fi {
+			return jarr([])
+		}
+		val a = Actions(ps: ps, fi: must(fi), path: path, uri: uri, lines: ps.lines(must(fi)))
+		val from = getInt(params, "range.start.line")
+		val to = getInt(params, "range.end.line")
+		var out List<json.Value>
+		if want("quickfix") {
+			for d in ps.diags {
+				if d.file != path || d.line < from || d.line > to {
+					continue
+				}
+				out = out.concat(a.quickFixes(d))
+			}
+		}
+		if want("source.organizeImports") {
+			if val Some(ca) = a.organizeImports() {
+				out.push(ca)
+			}
+		}
+		return jarr(out)
+	}
+}
+
+// Actions makes the code actions of a file.
+struct Actions {
+	ps    *Package
+	fi    int
+	path  string
+	uri   string
+	lines List<string>
+
+	fn action(title, kind string, d ?Diag, preferred bool, edits List<json.Value>) json.Value {
+		var e = List<(string, json.Value)>([
+			("title", jstr(title)),
+			("kind", jstr(kind)),
+			("edit", jobj([("changes", jobj([(self.uri, jarr(edits))]))])),
+		])
+		if val Some(diag) = d {
+			e.push(("diagnostics", jarr([jobj([
+				("range", jrange(Position(line: diag.line, character: diag.col), Position(line: diag.line, character: diag.col + 1))),
+				("severity", jint(1)),
+				("source", jstr("gloss")),
+				("message", jstr(diag.msg)),
+			])])))
+		}
+		if preferred {
+			e.push(("isPreferred", jbool(true)))
+		}
+		return jobj(e)
+	}
+
+	fn root() cst.Node {
+		return self.ps.root(self.fi)
+	}
+
+	// offsetOf returns the offset of a diagnostic's position.
+	fn offsetOf(d Diag) u32 {
+		return self.ps.offset(self.fi, Position(line: d.line, character: d.col))
+	}
+
+	mut fn quickFixes(d Diag) List<json.Value> {
+		if strings.contains(d.msg, " is not exhaustive: missing case ") {
+			if val Some(ca) = self.addMissingCases(d) {
+				return [ca]
+			}
+		} else if strings.hasSuffix(d.msg, " imported and not used") {
+			if val Some(ca) = self.removeImport(d) {
+				return [ca]
+			}
+		} else if strings.hasPrefix(d.msg, "undefined: ") && !strings.contains(d.msg, ".") {
+			return self.addImport(d, strings.trimPrefix(d.msg, "undefined: "))
+		} else if strings.hasPrefix(d.msg, "cannot index Seq<") || strings.hasPrefix(d.msg, "cannot slice Seq<") || strings.contains(d.msg, "a Seq is lazy") {
+			if val Some(ca) = self.collectSeq(d) {
+				return [ca]
+			}
+		}
+		return []
+	}
+
+	// addMissingCases adds an arm or case with a todo body for each
+	// variant of the enum (or member of the union) the match or switch at
+	// d doesn't name; if it names them all, the case the checker
+	// reported.
+	mut fn addMissingCases(d Diag) ?json.Value {
+		val off = self.offsetOf(d)
+		val node = nodeStartingAt(self.root(), off, n => n.kind() == cst.NodeKind.SwitchStmt || n.kind() == cst.NodeKind.SwitchExpr || n.kind() == cst.NodeKind.MatchExpr)
+		if val None = node {
+			return None
+		}
+		val sw = must(node)
+		val isMatch = sw.kind() == cst.NodeKind.MatchExpr
+		val isExpr = sw.kind() != cst.NodeKind.SwitchStmt
+		var missing List<string>
+		if val Some(s) = sw.children().first() {
+			if val Some(t) = self.ps.typeOf(self.fi, s) {
+				missing = self.uncovered(t, sw)
+			}
+		}
+		if len(missing) == 0 {
+			// Every variant is named; add the case the checker found
+			// missing.
+			if val Some((_, w)) = strings.cut(d.msg, " is not exhaustive: missing case ") {
+				missing = [w]
+			}
+		}
+		// Insert before the closing brace, which must start its line.
+		val rb = lastToken(sw, syntax.TokenKind.RBrace)
+		if val None = rb {
+			return None
+		}
+		val p = self.ps.position(self.fi, must(rb).start())
+		if p.line >= len(self.lines) || strings.trimSpace(self.lines[p.line][:p.character]) != "" {
+			return None
+		}
+		val indent = self.lines[p.line][:p.character]
+		var b = ""
+		for c in missing {
+			if isMatch {
+				b += indent + "\t" + c + " => todo,\n"
+			} else if isExpr {
+				b += indent + "case " + c + ": todo\n"
+			} else {
+				b += indent + "case " + c + ":\n" + indent + "\ttodo\n"
+			}
+		}
+		val title = switch { case len(missing) == 1: "Add missing case " + missing[0]; default: "Add " + strconv.itoa(len(missing)) + " missing cases" }
+		val at = Position(line: p.line, character: 0)
+		return Some(self.action(title, "quickfix", Some(d), true, [textEdit(jrange(at, at), b)]))
+	}
+
+	// uncovered returns the patterns of the variants (or union members)
+	// of the subject type t that no case or arm of sw names at its top
+	// level.
+	mut fn uncovered(t types.Type, sw cst.Node) List<string> {
+		var patterns List<cst.Node>
+		for c in sw.children() {
+			match c.kind() {
+				CaseClause => {
+					if c.hasToken(syntax.TokenKind.Default) {
+						return []
+					}
+					for v in c.children() {
+						if !isStmtKind(v.kind()) && v.kind() != cst.NodeKind.Block && v.kind() != cst.NodeKind.ExprStmt {
+							patterns.push(v)
+						}
+					}
+				},
+				MatchArm => {
+					if val Some(p) = c.children().first() {
+						if p.kind() == cst.NodeKind.WildcardPat {
+							return []
+						}
+						if p.kind() == cst.NodeKind.OrPat {
+							patterns = patterns.concat(p.children())
+						} else {
+							patterns.push(p)
+						}
+					}
+				},
+				_ => {},
+			}
+		}
+		val named = patterns.map(p => variantName(p)).collect()
+		if val Some(e) = enumOf(t) {
+			return e.variants.filter(v => !named.contains(v.name)).map(v => v.name).collect()
+		}
+		if val u, ok = t.underlying().(*types.Union); ok {
+			var out List<string>
+			for m in u.members {
+				val ms = self.ps.typeString(m)
+				if !patterns.any(p => strings.trimSpace(p.text()) == ms) {
+					out.push(ms)
+				}
+			}
+			if u.hasNil && !patterns.any(p => strings.trimSpace(p.text()) == "nil") {
+				out.push("nil")
+			}
+			return out
+		}
+		return []
+	}
+
+	// imports returns the file's imports.
+	fn imports() List<ast.ImportDecl> {
+		return self.ps.files[self.fi].root.imports()
+	}
+
+	// lineOf returns the 0-based line of the start of a node.
+	fn lineOf(n cst.Node) int {
+		return self.ps.position(self.fi, n.start()).line
+	}
+
+	mut fn removeImport(d Diag) ?json.Value {
+		for imp in self.imports() {
+			if self.lineOf(imp.syntax()) != d.line {
+				continue
+			}
+			val line = d.line
+			val inGroup = switch val p = imp.syntax().parent(); p { case Some(g): g.kind() == cst.NodeKind.ImportGroup; default: false }
+			if !inGroup && !strings.hasPrefix(strings.trimSpace(self.lines[line]), "import") {
+				return None
+			}
+			val title = "Remove unused import " + switch val t = imp.path(); t { case Some(tok): tok.text(); default: "" }
+			return Some(self.action(title, "quickfix", Some(d), true, [deleteLine(line)]))
+		}
+		return None
+	}
+
+	// addImport offers to import each standard package whose name is name.
+	mut fn addImport(d Diag, name string) List<json.Value> {
+		var out List<json.Value>
+		val paths = stdPackages().get(name) ?? []
+		for p in paths {
+			if val Some(e) = self.importEdit(p) {
+				out.push(self.action(`Add import "${p}"`, "quickfix", Some(d), len(paths) == 1, [e]))
+			}
+		}
+		return out
+	}
+
+	// importEdit returns the edit adding import path to the file: into
+	// its import group in sorted position, after its last import, or
+	// after the package clause (above the first declaration if it has
+	// none). None if the file imports it already.
+	fn importEdit(path string) ?json.Value {
+		val quoted = strconv.quote(path)
+		val imps = self.imports()
+		for imp in imps {
+			if val Some(t) = imp.path() {
+				if t.text() == quoted {
+					return None
+				}
+			}
+		}
+		val at = (line int, text string) => {
+			val p = Position(line: line, character: 0)
+			return Some(textEdit(jrange(p, p), text))
+		}
+		if len(imps) == 0 {
+			val root = self.root()
+			if val Some(pc) = root.firstChild(cst.NodeKind.PackageClause) {
+				return at(self.lineOf(pc) + 1, "\nimport " + quoted + "\n")
+			}
+			// No package clause: above the first declaration and its doc
+			// comment.
+			var line = 0
+			if val Some(first) = root.children().first() {
+				line = self.lineOf(first)
+			}
+			for line > 0 && line <= len(self.lines) && strings.hasPrefix(strings.trimSpace(self.lines[line - 1]), "//") {
+				line--
+			}
+			return at(line, "import " + quoted + "\n\n")
+		}
+		val group = imps.filter(i => switch val p = i.syntax().parent(); p { case Some(g): g.kind() == cst.NodeKind.ImportGroup; default: false }).collect()
+		if len(group) > 0 {
+			// Before the first spec whose path sorts after path, else
+			// after the last one.
+			val indent = leadingSpace(self.lines[self.lineOf(group[0].syntax())])
+			for imp in group {
+				if val Some(t) = imp.path() {
+					if t.text() > quoted {
+						return at(self.lineOf(imp.syntax()), indent + quoted + "\n")
+					}
+				}
+			}
+			return at(self.lineOf(group[len(group) - 1].syntax()) + 1, indent + quoted + "\n")
+		}
+		return at(self.lineOf(imps[len(imps) - 1].syntax()) + 1, "import " + quoted + "\n")
+	}
+
+	// organizeImports replaces the file's imports by one sorted group
+	// without the unused ones. It declines a file whose import lines hold
+	// comments.
+	mut fn organizeImports() ?json.Value {
+		val imps = self.imports()
+		if len(imps) == 0 {
+			return None
+		}
+		// The lines of the import declarations and groups.
+		var first = len(self.lines)
+		var last = -1
+		for n in self.root().children() {
+			if n.kind() == cst.NodeKind.ImportDecl || n.kind() == cst.NodeKind.ImportGroup {
+				first = min(first, self.lineOf(n))
+				last = max(last, self.ps.position(self.fi, n.end()).line)
+			}
+		}
+		if last < 0 || last >= len(self.lines) {
+			return None
+		}
+		for l in self.lines[first:last + 1] {
+			if strings.contains(l, "//") || strings.contains(l, "/*") {
+				return None
+			}
+		}
+		var unused List<int>
+		for d in self.ps.diags {
+			if d.file == self.path && strings.hasSuffix(d.msg, " imported and not used") {
+				unused.push(d.line)
+			}
+		}
+		var specs List<string>
+		for imp in imps {
+			if unused.contains(self.lineOf(imp.syntax())) {
+				continue
+			}
+			var spec = strings.trimSpace(imp.syntax().text())
+			spec = strings.trimSpace(strings.trimPrefix(spec, "import"))
+			if !specs.contains(spec) {
+				specs.push(spec)
+			}
+		}
+		specs.sort((a, b) => strings.compare(specPath(a), specPath(b)))
+		var b = ""
+		if len(specs) == 1 {
+			b = "import " + specs[0] + "\n"
+		} else if len(specs) > 1 {
+			b = "import (\n"
+			for s in specs {
+				b += "\t" + s + "\n"
+			}
+			b += ")\n"
+		}
+		val old = strings.join(self.lines[first:last + 1], "\n") + "\n"
+		if b == old {
+			return None
+		}
+		val e = textEdit(jrange(Position(line: first, character: 0), Position(line: last + 1, character: 0)), b)
+		return Some(self.action("Organize imports", "source.organizeImports", None, false, [e]))
+	}
+
+	// collectSeq collects the lazy Seq indexed or sliced at d into a
+	// List: it adds |> _.collect() to the value of the val or var holding
+	// the Seq, so that each use sees the List, or else .collect() to the
+	// operand.
+	mut fn collectSeq(d Diag) ?json.Value {
+		val off = self.offsetOf(d)
+		val node = nodeStartingAt(self.root(), off, n => n.kind() == cst.NodeKind.IndexExpr || n.kind() == cst.NodeKind.SliceExpr)
+		if val None = node {
+			return None
+		}
+		val x = must(node)
+		val op = x.children().first()
+		val bracket = x.token(syntax.TokenKind.LBracket)
+		if val None = op {
+			return None
+		}
+		if val None = bracket {
+			return None
+		}
+		val title = "Collect the Seq into a List"
+		val o = must(op)
+		if o.kind() == cst.NodeKind.NameExpr {
+			if val Some(t) = firstName(o) {
+				if val Some(obj) = self.ps.objectOf(self.fi, t, o) {
+					if val Some(e) = self.collectAtDecl(obj) {
+						return Some(self.action(title, "quickfix", Some(d), true, [e]))
+					}
+				}
+			}
+		}
+		val p = self.ps.position(self.fi, must(bracket).start())
+		return Some(self.action(title, "quickfix", Some(d), true, [textEdit(jrange(p, p), ".collect()")]))
+	}
+
+	// collectAtDecl returns the edit adding |> _.collect() to the value of
+	// the val or var declaring v alone: on a line of its own if the value
+	// is a pipeline whose last step starts a line.
+	mut fn collectAtDecl(v types.Object) ?json.Value {
+		val decl = self.ps.declaration(v)
+		if val None = decl {
+			return None
+		}
+		val dfi, tok = must(decl)
+		if dfi != self.fi {
+			return None
+		}
+		val name = nameAt(self.root(), tok.start())
+		if val None = name {
+			return None
+		}
+		val stmt = ancestor(must(name).parent, n => n.kind() == cst.NodeKind.DeclareStmt)
+		if val None = stmt {
+			return None
+		}
+		val assign = must(stmt).token(syntax.TokenKind.Assign)
+		if val None = assign {
+			return None
+		}
+		val ap = self.ps.position(self.fi, must(assign).end())
+		val endLast = exprEnd(self.lines, ap.line, ap.character)
+		val end, lastLine = endLast
+		if end.line < 0 {
+			return None
+		}
+		if lastLine != ap.line && strings.hasPrefix(strings.trimSpace(self.lines[lastLine]), "|>") {
+			return Some(textEdit(jrange(end, end), "\n" + leadingSpace(self.lines[lastLine]) + "|> _.collect()"))
+		}
+		return Some(textEdit(jrange(end, end), " |> _.collect()"))
+	}
+}
+
+// lastToken returns the last token of the kind directly in n.
+fn lastToken(n cst.Node, kind syntax.TokenKind) ?cst.SyntaxToken {
+	var found = Option<cst.SyntaxToken>.None
+	for t in n.tokens() {
+		if t.kind() == kind {
+			found = Some(t)
+		}
+	}
+	return found
+}
+
+// variantName returns the variant a pattern or case value names at its
+// top level: V, .V, T.V, or any of them with a payload, or "".
+fn variantName(p cst.Node) string {
+	var n = p
+	if n.kind() == cst.NodeKind.CallExpr || n.kind() == cst.NodeKind.VariantPat {
+		if val Some(c) = n.children().first() {
+			if c.kind() != cst.NodeKind.ArgList {
+				n = c
+			}
+		}
+	}
+	if val Some(t) = lastName(n) {
+		return t.text()
+	}
+	// A name nested deeper: the last of the node's own text's names.
+	var last = ""
+	eachName(n, x => {
+		if last == "" || n.kind() == cst.NodeKind.FieldExpr {
+			last = x.tok.text()
+		}
+	})
+	return last
+}
+
+// deleteLine is the edit deleting line n.
+fn deleteLine(n int) json.Value {
+	return textEdit(jrange(Position(line: n, character: 0), Position(line: n + 1, character: 0)), "")
+}
+
+fn specPath(spec string) string {
+	if val Some(i) = strings.lastIndex(spec, " ") {
+		return spec[i + 1:]
+	}
+	return spec
+}
+
+// exprEnd returns the position just after the expression that starts at
+// the 0-based line and col of lines, and the line of its last character:
+// the expression ends at a newline outside brackets that no line starting
+// with |> continues, or at a ; or closing bracket of its own. The
+// position's line is -1 if it isn't found.
+fn exprEnd(lines List<string>, line, col int) (Position, int) {
+	var depth = 0
+	var end = Position(line: -1, character: 0)
+	var last = line
+	var l = line
+	var c = col
+	for l < len(lines) {
+		var stop = false
+		for !stop && c < len(lines[l]) {
+			val s = lines[l]
+			val ch = s[c]
+			match ch {
+				' ' | '\t' | '\r' => {
+					c++
+					continue
+				},
+				'"' | '\'' => {
+					// a string or rune on this line
+					var i = c + 1
+					for i < len(s) && s[i] != ch {
+						if s[i] == '\\' {
+							i++
+						}
+						i++
+					}
+					c = i
+				},
+				'`' => {
+					// a raw string or template, which may span lines
+					var i = c + 1
+					for {
+						for i < len(lines[l]) && lines[l][i] != '`' {
+							i++
+						}
+						if i < len(lines[l]) || l + 1 >= len(lines) {
+							break
+						}
+						l++
+						i = 0
+					}
+					c = i
+				},
+				'/' => {
+					if c + 1 < len(s) && s[c + 1] == '/' {
+						stop = true
+						continue
+					}
+				},
+				'(' | '[' | '{' => {
+					depth++
+				},
+				')' | ']' | '}' => {
+					if depth == 0 {
+						return (end, last)
+					}
+					depth--
+				},
+				';' => {
+					if depth == 0 {
+						return (end, last)
+					}
+				},
+				_ => {},
+			}
+			end = Position(line: l, character: c + 1)
+			last = l
+			c++
+		}
+		if depth == 0 {
+			// Continued by a line starting with |>, past blank and
+			// comment lines?
+			var j = l + 1
+			for j < len(lines) {
+				val t = strings.trimSpace(lines[j])
+				if t != "" && !strings.hasPrefix(t, "//") {
+					break
+				}
+				j++
+			}
+			if j >= len(lines) || !strings.hasPrefix(strings.trimSpace(lines[j]), "|>") {
+				return (end, last)
+			}
+			l = j
+		} else {
+			l++
+		}
+		c = 0
+	}
+	return (end, last)
+}
