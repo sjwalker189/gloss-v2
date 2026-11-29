@@ -674,7 +674,8 @@ fn asmbMacho(ctxt *Link) {
 	if !*flagD {
 		// must match doMachoLink below
 		val s1 = ldr.symSize(ldr.lookup(".machorebase", 0))
-		val s2 = ldr.symSize(ldr.lookup(".machobind", 0))
+		val s2 = ldr.symSize(ldr.lookup(".machobind", 0)) + ldr.symSize(ldr.lookup(".machoexport", 0))
+		val sE = ldr.symSize(ldr.lookup(".machoexport", 0))
 		val s3 = ldr.symSize(ldr.lookup(".machosymtab", 0))
 		val s4 = ldr.symSize(ctxt.ArchSyms.linkEditPLT)
 		val s5 = ldr.symSize(ctxt.ArchSyms.linkEditGOT)
@@ -698,13 +699,19 @@ fn asmbMacho(ctxt *Link) {
 			ml.data[0] = u32(linkoff)      // rebase off
 			ml.data[1] = u32(s1)           // rebase size
 			ml.data[2] = u32(linkoff + s1) // bind off
-			ml.data[3] = u32(s2)           // bind size
+			ml.data[3] = u32(s2 - sE)      // bind size
 			ml.data[4] = 0                    // weak bind off
 			ml.data[5] = 0                    // weak bind size
 			ml.data[6] = 0                    // lazy bind off
 			ml.data[7] = 0                    // lazy bind size
 			ml.data[8] = 0                    // export
 			ml.data[9] = 0                    // export size
+			if sE > 0 {
+				// Gloss's export fns (glossExport): the exports trie,
+				// after the bind table.
+				ml.data[8] = u32(linkoff + s1 + s2 - sE)
+				ml.data[9] = u32(sE)
+			}
 		}
 
 		val ml = newMachoLoad(ctxt.arch, imacho.lc_SYMTAB, 4)
@@ -1056,12 +1063,13 @@ fn doMachoLink(ctxt *Link) i64 {
 	// write data that will be linkedit section
 	val s1 = ldr.lookup(".machorebase", 0)
 	val s2 = ldr.lookup(".machobind", 0)
+	val s2e = ldr.lookup(".machoexport", 0)
 	val s3 = ldr.lookup(".machosymtab", 0)
 	val s4 = ctxt.ArchSyms.linkEditPLT
 	val s5 = ctxt.ArchSyms.linkEditGOT
 	val s6 = ldr.lookup(".machosymstr", 0)
 
-	var size = ldr.symSize(s1) + ldr.symSize(s2) + ldr.symSize(s3) + ldr.symSize(s4) + ldr.symSize(s5) + ldr.symSize(s6)
+	var size = ldr.symSize(s1) + ldr.symSize(s2) + ldr.symSize(s2e) + ldr.symSize(s3) + ldr.symSize(s4) + ldr.symSize(s5) + ldr.symSize(s6)
 
 	// Force the linkedit section to end on a 16-byte
 	// boundary. This allows pure (non-cgo) Go binaries
@@ -1094,6 +1102,7 @@ fn doMachoLink(ctxt *Link) i64 {
 
 		ctxt.out.write(ldr.data(s1))
 		ctxt.out.write(ldr.data(s2))
+		ctxt.out.write(ldr.data(s2e))
 		ctxt.out.write(ldr.data(s3))
 		ctxt.out.write(ldr.data(s4))
 		ctxt.out.write(ldr.data(s5))
@@ -1296,9 +1305,24 @@ fn machoDyldInfo(ctxt *Link) {
 	val ldr = ctxt.loader
 	val rebase = ldr.createSymForUpdate(".machorebase", 0)
 	val bind = ldr.createSymForUpdate(".machobind", 0)
+	val export = ldr.createSymForUpdate(".machoexport", 0)
 
 	if !(ctxt.isPIE() && ctxt.isInternal()) {
 		return
+	}
+
+	// The exports trie: Gloss's export fns, so that dlsym finds them.
+	var exports List<(string, u64)> = []
+	for s in ctxt.dynexp {
+		if ldr.attrCgoExportDynamic(s) && ldr.symType(s).isText() && ldr.attrReachable(s) {
+			exports.push(("_" + ldr.symExtname(s), u64(ldr.symValue(s)) - (segtext.vaddr - u64(HEADR))))
+		}
+	}
+	if len(exports) > 0 {
+		export.addBytes(machoExportTrie(exports))
+		val n = rnd(export.size(), 8)
+		export.grow(n)
+		export.setSize(n)
 	}
 
 	val segId = fn(seg *sym.Segment) u8 {
@@ -1491,4 +1515,130 @@ fn machoCodeSign(ctxt *Link, fname string) error {
 	}
 	err = f.truncate(sigOff + sz)
 	return err
+}
+
+// A MachoTrieNode is a node of a Mach-O exports trie: the edge into it,
+// its children, and the symbol that ends at it, if any.
+struct MachoTrieNode {
+	label    string
+	children List<*MachoTrieNode>
+	terminal bool
+	addr     u64
+	off      int
+}
+
+fn trieInsert(n *MachoTrieNode, name string, addr u64) {
+	for i, c in n.children {
+		var p = 0
+		for p < len(c.label) && p < len(name) && c.label[p] == name[p] {
+			p++
+		}
+		if p == 0 {
+			continue
+		}
+		var child = c
+		if p < len(c.label) {
+			// Split the edge where the names part.
+			val mid = &MachoTrieNode(label: c.label[:p], children: [c], terminal: false, addr: 0, off: 0)
+			c.label = c.label[p:]
+			n.children[i] = mid
+			child = mid
+		}
+		if p == len(name) {
+			child.terminal = true
+			child.addr = addr
+		} else {
+			trieInsert(child, name[p:], addr)
+		}
+		return
+	}
+	n.children.push(&MachoTrieNode(label: name, children: [], terminal: true, addr: addr, off: 0))
+}
+
+fn ulebLen(v u64) int {
+	var n = 1
+	var x = v >> 7
+	for x != 0 {
+		n++
+		x >>= 7
+	}
+	return n
+}
+
+fn putUleb(b []byte, v u64) []byte {
+	var x = v
+	var out = b
+	for {
+		val c = byte(x & 0x7f)
+		x >>= 7
+		if x == 0 {
+			return append(out, c)
+		}
+		out = append(out, c | 0x80)
+	}
+}
+
+fn trieTerminalSize(n *MachoTrieNode) int {
+	if !n.terminal {
+		return 0
+	}
+	return ulebLen(0) + ulebLen(n.addr) // flags (a regular symbol), address
+}
+
+fn trieNodeSize(n *MachoTrieNode) int {
+	val t = trieTerminalSize(n)
+	var size = ulebLen(u64(t)) + t + 1
+	for c in n.children {
+		size += len(c.label) + 1 + ulebLen(u64(c.off))
+	}
+	return size
+}
+
+fn trieNodes(n *MachoTrieNode, out *List<*MachoTrieNode>) {
+	out.push(n)
+	for c in n.children {
+		trieNodes(c, out)
+	}
+}
+
+// machoExportTrie encodes an exports trie of the symbols (names with
+// their _, and their addresses from the Mach-O header), as dyld reads it
+// (mach-o/loader.h): each node is its terminal information's size, that
+// information (flags and address), its children's count, and for each
+// child the edge's string and the child's offset.
+fn machoExportTrie(syms List<(string, u64)>) []byte {
+	val root = &MachoTrieNode(label: "", children: [], terminal: false, addr: 0, off: 0)
+	for sym_ in syms {
+		trieInsert(root, sym_.0, sym_.1)
+	}
+	var nodes List<*MachoTrieNode> = []
+	trieNodes(root, &nodes)
+	// Offsets depend on their own encoded sizes: settle them.
+	var changed = true
+	for changed {
+		changed = false
+		var off = 0
+		for n in nodes {
+			if n.off != off {
+				n.off = off
+				changed = true
+			}
+			off += trieNodeSize(n)
+		}
+	}
+	var b []byte
+	for n in nodes {
+		b = putUleb(b, u64(trieTerminalSize(n)))
+		if n.terminal {
+			b = putUleb(b, 0)
+			b = putUleb(b, n.addr)
+		}
+		b = append(b, byte(len(n.children)))
+		for c in n.children {
+			b = append(b, c.label...)
+			b = append(b, 0)
+			b = putUleb(b, u64(c.off))
+		}
+	}
+	return b
 }

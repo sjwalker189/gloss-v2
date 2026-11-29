@@ -284,7 +284,23 @@ TEXT runtime·gloss_callbackasm(SB),NOSPLIT|NOFRAME,$0
 TEXT runtime·gloss_callbackasm1(SB),NOSPLIT|NOFRAME,$0
 	MOVQ	0(SP), AX	// where the entry's CALL returns
 	ADDQ	$8, SP	// as if C had called here
+	// The index: (return - table) / 5 - 1, keeping DX (an argument).
+	MOVQ	DX, R10
+	LEAQ	runtime·gloss_callbackasm(SB), R11
+	SUBQ	R11, AX
+	XORQ	DX, DX
+	MOVQ	$5, R11
+	DIVQ	R11
+	DECQ	AX
+	MOVQ	AX, R11
+	MOVQ	R10, DX
+	JMP	runtime·gloss_callbackasm2(SB)
+
+// gloss_callbackasm2 runs callback R11 for a call from C (the stub of an
+// export fn jumps here, cmd/glossc's linker makes it).
+TEXT runtime·gloss_callbackasm2(SB),NOSPLIT|NOFRAME,$0
 	SUBQ	$280, SP
+	MOVQ	R11, 24(SP)	// the index
 	MOVQ	BX, 224(SP)
 	MOVQ	BP, 232(SP)
 	MOVQ	R12, 240(SP)
@@ -319,14 +335,6 @@ TEXT runtime·gloss_callbackasm1(SB),NOSPLIT|NOFRAME,$0
 	MOVQ	$0, 192(SP)
 	MOVQ	$0, 200(SP)
 
-	// The index: (return - table) / 5 - 1.
-	LEAQ	runtime·gloss_callbackasm(SB), R11
-	SUBQ	R11, AX
-	XORQ	DX, DX
-	MOVQ	$5, R11
-	DIVQ	R11
-	DECQ	AX
-	MOVQ	AX, 24(SP)
 
 	LEAQ	runtime·gloss_callbackWrap<ABIInternal>(SB), AX
 	MOVQ	AX, 0(SP)
