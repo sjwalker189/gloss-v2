@@ -1,0 +1,375 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package check
+
+import (
+	"strings"
+	"../syntax"
+	"../types"
+)
+
+// Foreign functions (doc/byexample, Foreign Functions) are C functions
+// declared in a foreign block, of a library named by a foreign import;
+// an export fn is a Gloss function C can call. As v1's parser does
+// (backend/syntax/gloss_foreign.gl), a file's source is rewritten before
+// it is parsed:
+//
+//	foreign import libc "system:c"     (blanked: the library is recorded)
+//	foreign libc {                     (blanked)
+//		fn strlen(s c.cstring) c.size_t  (given a body calling through package c)
+//	}                                  (blanked)
+//	export fn area(w c.int) c.int {    (export blanked: the name is recorded)
+//
+// and declarations are added at its end: each foreign function's symbol,
+// looked up when the program starts, and each export fn's registration.
+// Only blanks replace text and bodies go at the end of their lines, so the
+// lines and columns of the rest of the file are kept.
+
+// A ForeignInfo is what desugarForeign found in a file.
+pub struct ForeignInfo {
+	pub foreign Map<string, bool> // the foreign functions
+	pub exports List<string>      // the export fns
+}
+
+// desugarForeign rewrites the foreign imports, foreign blocks and export
+// fns of src, returning the source to parse.
+pub fn desugarForeign(src string) (string, ForeignInfo) {
+	var info = ForeignInfo(foreign: {}, exports: [])
+	if !strings.contains(src, "foreign") && !strings.contains(src, "export") {
+		return src, info
+	}
+	var toks List<syntax.Token>
+	for t in syntax.tokenize(src) {
+		if !syntax.isTrivia(t.kind) {
+			toks.push(t)
+		}
+	}
+	val text = (t syntax.Token) => src[t.start:t.start + t.len]
+	val end = (t syntax.Token) => t.start + t.len
+
+	// The name the file imports package c as.
+	var cpkg = ""
+	for i, t in toks {
+		if t.kind == syntax.TokenKind.String && text(t) == `"c"` {
+			cpkg = "c"
+			if i + 2 < len(toks) && toks[i + 1].kind == syntax.TokenKind.As && (toks[i + 2].kind == syntax.TokenKind.Ident || toks[i + 2].kind == syntax.TokenKind.TypeIdent) {
+				cpkg = text(toks[i + 2])
+			}
+		}
+	}
+
+	var out = []u8(src)
+	val blank = (from u32, to u32) => {
+		for var k = from; k < to; k++ {
+			if out[k] != '\n' {
+				out[k] = ' '
+			}
+		}
+	}
+	// Text to insert after an offset, and the declarations to add.
+	var inserts List<(u32, string)>
+	var added List<string>
+	var libs Map<string, string> = {}
+
+	var depth = 0
+	var i = 0
+	for i < len(toks) {
+		val t = toks[i]
+		switch t.kind {
+		case syntax.TokenKind.LBrace, syntax.TokenKind.LParen, syntax.TokenKind.LBracket:
+			depth++
+		case syntax.TokenKind.RBrace, syntax.TokenKind.RParen, syntax.TokenKind.RBracket:
+			depth--
+		default:
+		}
+		if depth != 0 {
+			i++
+			continue
+		}
+		// foreign import NAME "spec"
+		if t.kind == syntax.TokenKind.Foreign && i + 3 < len(toks) && toks[i + 1].kind == syntax.TokenKind.Import && toks[i + 3].kind == syntax.TokenKind.String {
+			libs[text(toks[i + 2])] = strings.trim(text(toks[i + 3]), "\"`")
+			blank(t.start, end(toks[i + 3]))
+			i += 4
+			continue
+		}
+		// foreign NAME { fn ... }
+		if t.kind == syntax.TokenKind.Foreign && i + 2 < len(toks) && toks[i + 2].kind == syntax.TokenKind.LBrace {
+			val lib = text(toks[i + 1])
+			val spec = libs.get(lib).unwrap("")
+			if spec == "" || cpkg == "" {
+				// Left for the parser to report (no foreign import, or no
+				// import "c").
+				i++
+				continue
+			}
+			blank(t.start, end(toks[i + 2]))
+			var j = i + 3
+			for j < len(toks) && toks[j].kind != syntax.TokenKind.RBrace {
+				if toks[j].kind != syntax.TokenKind.Fn || j + 2 >= len(toks) || toks[j + 2].kind != syntax.TokenKind.LParen {
+					j++
+					continue
+				}
+				val name = text(toks[j + 1])
+				// The parameters: ranges of tokens, split at commas inside
+				// the parentheses.
+				val params, rparen = splitParams(toks, j + 3)
+				// The result: the tokens after ) on its line.
+				val lineEnd = lineEndAfter(src, end(toks[rparen]))
+				var r = rparen + 1
+				for r < len(toks) && toks[r].start < lineEnd && toks[r].kind != syntax.TokenKind.Fn && toks[r].kind != syntax.TokenKind.RBrace {
+					r++
+				}
+				var result = ""
+				var sigEnd = end(toks[rparen])
+				if r > rparen + 1 {
+					result = src[toks[rparen + 1].start:end(toks[r - 1])]
+					sigEnd = end(toks[r - 1])
+				}
+				// Name the unnamed parameters (fn abs(c.int)): the
+				// signature is rewritten.
+				var names List<string>
+				var rewrite = false
+				var sigParams List<string>
+				for pi, pr in params {
+					val a, b = pr
+					val named = b - a >= 2 && toks[a].kind == syntax.TokenKind.Ident && toks[a + 1].kind != syntax.TokenKind.Period && toks[a + 1].kind != syntax.TokenKind.LAngle
+					val ptext = src[toks[a].start:end(toks[b - 1])]
+					if named {
+						names.push(text(toks[a]))
+						sigParams.push(ptext)
+					} else {
+						val pn = `Gloss_p${pi}`
+						names.push(pn)
+						sigParams.push(pn + " " + ptext)
+						rewrite = true
+					}
+				}
+				val sym = "Gloss_foreign_" + name
+				var body List<string> = [`val Gloss_call = ${cpkg}.Gloss_newCall()`]
+				if result != "" {
+					body.push(`${cpkg}.Gloss_prepare<${result}>(Gloss_call)`)
+				}
+				for n in names {
+					body.push(`${cpkg}.Gloss_put(Gloss_call, ${n})`)
+				}
+				body.push(`${cpkg}.Gloss_do(${sym}, Gloss_call)`)
+				if result != "" {
+					body.push(`return ${cpkg}.Gloss_result<${result}>(Gloss_call)`)
+				}
+				val bodyText = " { " + strings.join(body.slice(), "; ") + " }"
+				if rewrite {
+					var sig = `fn ${name}(${strings.join(sigParams.slice(), ", ")})`
+					if result != "" {
+						sig += " " + result
+					}
+					blank(toks[j].start, sigEnd)
+					inserts.push((toks[j].start, sig + bodyText))
+				} else {
+					inserts.push((sigEnd, bodyText))
+				}
+				added.push(`var ${sym} = ${cpkg}.Gloss_sym(${quote(spec)}, ${quote(name)})`)
+				info.foreign[name] = true
+				j = max(r, rparen + 1)
+			}
+			if j < len(toks) {
+				blank(toks[j].start, end(toks[j])) // }
+			}
+			i = j + 1
+			continue
+		}
+		// export fn NAME(params) R {
+		if t.kind == syntax.TokenKind.Ident && text(t) == "export" && i + 3 < len(toks) && toks[i + 1].kind == syntax.TokenKind.Fn && toks[i + 3].kind == syntax.TokenKind.LParen && cpkg != "" {
+			val name = text(toks[i + 2])
+			val params, k = splitParams(toks, i + 4)
+			var result = ""
+			if k + 1 < len(toks) && toks[k + 1].kind != syntax.TokenKind.LBrace {
+				var r = k + 1
+				for r < len(toks) && toks[r].kind != syntax.TokenKind.LBrace {
+					r++
+				}
+				result = src[toks[k + 1].start:end(toks[r - 1])]
+			}
+			var args List<string>
+			for pr in params {
+				val a, b = pr
+				// name T: the type is all but the name.
+				var ty = src[toks[a].start:end(toks[b - 1])]
+				if b - a >= 2 && toks[a].kind == syntax.TokenKind.Ident && toks[a + 1].kind != syntax.TokenKind.Period {
+					ty = src[toks[a + 1].start:end(toks[b - 1])]
+				}
+				args.push(`${cpkg}.Gloss_param<${ty}>(Gloss_fr)`)
+			}
+			var call = `${name}(${strings.join(args.slice(), ", ")})`
+			var res = "int"
+			if result != "" {
+				res = result
+				call = `${cpkg}.Gloss_return<${result}>(Gloss_fr, ${call})`
+			}
+			added.push(`var Gloss_slot_${name} = 0`)
+			added.push(`var Gloss_cptr_${name} = 0`)
+			added.push(`var Gloss_export_${name} = ${cpkg}.Gloss_export(${name}, (Gloss_f *${cpkg}.Gloss_CFrame) => { val Gloss_fr = ${cpkg}.Gloss_frame<${res}>(Gloss_f); ${call} }, &Gloss_slot_${name}, &Gloss_cptr_${name})`)
+			info.exports.push(name)
+			blank(t.start, end(t))
+			i++
+			continue
+		}
+		i++
+	}
+	if len(inserts) == 0 && len(added) == 0 && len(libs) == 0 {
+		return src, info
+	}
+	// The inserts are in order of offset.
+	var parts List<string>
+	var at u32 = 0
+	for ins in inserts {
+		val off, txt = ins
+		parts.push(string(out[at:off]))
+		parts.push(txt)
+		at = off
+	}
+	parts.push(string(out[at:]))
+	if len(added) > 0 {
+		parts.push("\n" + strings.join(added.slice(), "\n") + "\n")
+	}
+	return strings.join(parts.slice(), ""), info
+}
+
+// lineEndAfter returns the offset of the end of the line holding off.
+fn lineEndAfter(src string, off u32) u32 {
+	var k = off
+	for int(k) < len(src) && src[k] != '\n' {
+		k++
+	}
+	return k
+}
+
+// quote returns s as a string literal.
+fn quote(s string) string {
+	return "\"" + strings.replaceAll(strings.replaceAll(s, "\\", "\\\\"), "\"", "\\\"") + "\""
+}
+
+// splitParams returns the parameters of a signature whose ( is just
+// before toks[from], as ranges of token indices, and the index of its ).
+fn splitParams(toks List<syntax.Token>, from int) (List<(int, int)>, int) {
+	var params List<(int, int)>
+	var k = from
+	var start = from
+	var d = 0
+	for k < len(toks) && !(d == 0 && toks[k].kind == syntax.TokenKind.RParen) {
+		val kt = toks[k]
+		if kt.kind == syntax.TokenKind.LParen || kt.kind == syntax.TokenKind.LBracket || kt.kind == syntax.TokenKind.LAngle {
+			d++
+		} else if kt.kind == syntax.TokenKind.RParen || kt.kind == syntax.TokenKind.RBracket || kt.kind == syntax.TokenKind.RAngle {
+			d--
+		}
+		if d == 0 && kt.kind == syntax.TokenKind.Comma {
+			params.push((start, k))
+			start = k + 1
+		}
+		k++
+	}
+	if k > start {
+		params.push((start, k))
+	}
+	return params, k
+}
+
+extend Checker {
+	// isForeign reports whether f is a foreign function of the package.
+	mut fn isForeign(f *types.Func) bool {
+		if f.pkg != Some(self.pkg) || f.sig.recv.isSome() {
+			return false
+		}
+		return self.files.any(fl => fl.foreign.get(f.name).unwrap(false))
+	}
+
+	// checkForeign checks that foreign functions and export fns have C's
+	// types, and that a file with foreign functions imports unsafe.
+	mut fn checkForeign() {
+		for fl in self.files {
+			self.file = Some(fl)
+			var names List<(string, bool)>
+			for n, _ in fl.foreign {
+				names.push((n, true))
+			}
+			for n in fl.exports {
+				names.push((n, false))
+			}
+			for nf in names {
+				val name, foreign = nf
+				val what = switch { case foreign: "foreign function " + name; default: "export fn " + name }
+				val fo = self.pkg.scope.lookup(name).unwrap(nil)
+				val f, ok = fo.(*types.Func)
+				if !ok {
+					continue
+				}
+				val at = f.pos
+				if foreign && !fl.importsUnsafe {
+					self.diags.push(Diagnostic(pos: at, msg: `${what} needs import "unsafe" in its file`))
+				}
+				if !foreign && len(f.sig.tparams) > 0 {
+					self.diags.push(Diagnostic(pos: at, msg: `${what} can't have type parameters: C calls it`))
+				}
+				for p in f.sig.params {
+					if !isCType(p.typ, false) {
+						self.diags.push(Diagnostic(pos: at, msg: `${what}: ${p.name} has type ${p.typ.string()}, which isn't a C type (a number, bool, pointer, rawptr, extern struct or c.cstring)`))
+					}
+				}
+				if len(f.sig.results) > 1 {
+					self.diags.push(Diagnostic(pos: at, msg: `${what} returns at most one value`))
+				}
+				for r in f.sig.results {
+					if !foreign && isCString(r.typ) {
+						self.diags.push(Diagnostic(pos: at, msg: `${what} can't return a c.cstring: C would keep Gloss's memory (return a rawptr from c.malloc)`))
+						continue
+					}
+					if !isCType(r.typ, false) {
+						self.diags.push(Diagnostic(pos: at, msg: `${what} returns ${r.typ.string()}, which isn't a C type (a number, bool, pointer, rawptr, extern struct or c.cstring)`))
+					}
+				}
+			}
+		}
+		self.file = None
+	}
+}
+
+// isCString reports whether t is package c's cstring.
+fn isCString(t types.Type) bool {
+	if val n, ok = types.unalias(t).(*types.Named); ok {
+		if val Some(p) = n.obj.pkg {
+			return p.path == "gloss/std/c" && strings.toLower(n.obj.name) == "cstring"
+		}
+	}
+	return false
+}
+
+// isCType reports whether C has the type t: a number, bool, pointer,
+// rawptr, struct of C's types or c.cstring, and in a struct's fields
+// also an array of one (inStruct).
+fn isCType(t types.Type, inStruct bool) bool {
+	if isCString(t) {
+		return !inStruct
+	}
+	switch val u = t.underlying(); typeof(u) {
+	case *types.Basic:
+		return isNumeric(u) && !isComplexKind(u.kind) || u.kind == types.BasicKind.Bool || u.kind == types.BasicKind.UnsafePointer
+	case *types.Pointer:
+		return true
+	case *types.Array:
+		return inStruct && isCType(u.elem, true)
+	case *types.Struct:
+		if val _, named = types.unalias(t).(*types.Named); !named {
+			return false
+		}
+		return u.fields.all(f => isCType(f.typ, true))
+	default:
+	}
+	return false
+}
+
+fn isComplexKind(k types.BasicKind) bool {
+	return k == types.BasicKind.Complex64 || k == types.BasicKind.Complex128
+}
