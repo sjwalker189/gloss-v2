@@ -26,7 +26,7 @@ module.exports = grammar(Go, {
   name: 'gloss',
 
   // val is a keyword only where a name follows it (src/scanner.c).
-  externals: $ => [$._val, $._pipe_newline],
+  externals: $ => [$._val, $._pipe_newline, $._unsafe],
 
   reserved: {
     // Go's keywords, with `fn` for `func`.
@@ -114,6 +114,9 @@ module.exports = grammar(Go, {
       repeat(seq(choice($._top_level_declaration, $._declaration), terminator)),
       optional(choice($._top_level_declaration, $._declaration)),
     ),
+
+    // unsafe { ... }: unsafe is a keyword only before { (src/scanner.c).
+    unsafe_block: $ => seq(alias($._unsafe, 'unsafe'), $.block),
 
     // The file's build constraint, before its code: #build linux && arm64.
     build_constraint: _ => token(seq('#build', /[ \t][^\n]*/)),
@@ -539,6 +542,7 @@ module.exports = grammar(Go, {
     _statement: ($, original) => choice(
       original,
       $.yield_statement,
+      $.unsafe_block,
       $.struct_declaration,
       $.enum_declaration,
       $.interface_declaration,

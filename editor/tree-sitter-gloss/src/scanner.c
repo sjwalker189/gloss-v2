@@ -1,5 +1,5 @@
-// The external scanner of tree-sitter-gloss: the keyword val, and |> at
-// the start of a line.
+// The external scanner of tree-sitter-gloss: the keywords val and unsafe,
+// and |> at the start of a line. unsafe is a keyword only before {.
 //
 // val is contextual in Gloss, as in the compiler's parser: it declares
 // only when a name follows it (val x = v, val Some(x) = v), or a space and
@@ -10,7 +10,7 @@
 
 #include <stdbool.h>
 
-enum TokenType { VAL, PIPE_NEWLINE };
+enum TokenType { VAL, PIPE_NEWLINE, UNSAFE };
 
 void *tree_sitter_gloss_external_scanner_create(void) { return NULL; }
 void tree_sitter_gloss_external_scanner_destroy(void *payload) {}
@@ -65,11 +65,35 @@ bool tree_sitter_gloss_external_scanner_scan(void *payload, TSLexer *lexer, cons
   if (valid_symbols[PIPE_NEWLINE] && !valid_symbols[VAL] && scan_pipe_newline(lexer)) {
     return true;
   }
-  if (!valid_symbols[VAL]) {
+  if (!valid_symbols[VAL] && !valid_symbols[UNSAFE]) {
     return false;
   }
   while (lexer->lookahead == ' ' || lexer->lookahead == '\t' || lexer->lookahead == '\r' || lexer->lookahead == '\n') {
     lexer->advance(lexer, true);
+  }
+  if (valid_symbols[UNSAFE] && lexer->lookahead == 'u') {
+    const char *uk = "unsafe";
+    for (int i = 0; uk[i]; i++) {
+      if (lexer->lookahead != uk[i]) {
+        return false;
+      }
+      lexer->advance(lexer, false);
+    }
+    if (is_ident(lexer->lookahead, false)) {
+      return false;
+    }
+    lexer->mark_end(lexer);
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t') {
+      lexer->advance(lexer, false);
+    }
+    if (lexer->lookahead != '{') {
+      return false;
+    }
+    lexer->result_symbol = UNSAFE;
+    return true;
+  }
+  if (!valid_symbols[VAL]) {
+    return false;
   }
   const char *kw = "val";
   for (int i = 0; kw[i]; i++) {

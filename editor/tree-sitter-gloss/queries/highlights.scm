@@ -220,6 +220,8 @@
 ; Comments
 (build_constraint) @keyword.directive
 
+(unsafe_block "unsafe" @keyword)
+
 (comment) @comment @spell
 
 ; Doc Comments

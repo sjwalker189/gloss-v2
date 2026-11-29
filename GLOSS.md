@@ -213,7 +213,7 @@ layer between Gloss and Go):
 | `x := v` | `val x = v`, or `var x = v` to assign `x` later |
 | `for k, v := range x` | `for k, v in x` (`for x in xs` for the elements) |
 | `const` in a function | `val n = 4` (a val of constant values is a constant) |
-| `nil` as a pointer | `?*T` (`Option<*T>`); pointers are never nil |
+| `nil` as a pointer | `?*T` (`Option<*T>`); pointers are never nil, except in a file that imports `unsafe`, which does `*p`, `&v`, `unsafe.add`, `unsafe.slice` and `unsafe.string` in `unsafe { }` blocks |
 | Changing parameters and receivers | a local copy, a new value returned, a pointer, or a `mut fn` |
 | `type T struct {...}`, methods `fn (r T) m()` | `struct T { ... fn m() ... }` with `self` |
 | Renamed and dot imports, `import f "fmt"` | `import "fmt" as f`, `import "fmt" as { names }`, `import "fmt" as *` |
@@ -223,7 +223,8 @@ layer between Gloss and Go):
 | Go's names of the sized numeric types: `int32`, `uint8`, `float64` | `i32`, `u8`, `f64` (`glosstool v1 -types` rewrites them) |
 | `iota` | enums |
 | `goto`, `fallthrough` | labeled `break`/`continue`, several values in one `case` |
-| `complex64`, `complex128`, `complex`, `real`, `imag`, `uintptr` | (none) |
+| `complex64`, `complex128`, `complex`, `real`, `imag` | (none) |
+| `uintptr` | only in a file that imports `unsafe` |
 | Struct embedding | a named field, and spread (`T(...base, x: 1)`) to copy fields; interface embedding stays |
 | Composite literals `T{...}` | `T(...)`, `{f: v}`, `[...]`, `{k: v}` |
 | `func` | `fn` |
