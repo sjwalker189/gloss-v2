@@ -132,6 +132,36 @@ module.exports = grammar(Go, {
       $.enum_declaration,
       $.interface_declaration,
       $.extend_declaration,
+      $.foreign_import_declaration,
+      $.foreign_declaration,
+    ),
+
+    // foreign import libc "system:c"
+    foreign_import_declaration: $ => seq(
+      'foreign',
+      'import',
+      field('name', $.identifier),
+      field('path', $._string_literal),
+    ),
+
+    // foreign libc { fn strlen(s c.cstring) c.size_t }
+    foreign_declaration: $ => seq(
+      'foreign',
+      field('library', $.identifier),
+      '{',
+      optional(seq(
+        $.foreign_function,
+        repeat(seq(terminator, $.foreign_function)),
+        optional(terminator),
+      )),
+      '}',
+    ),
+
+    foreign_function: $ => seq(
+      'fn',
+      field('name', $.identifier),
+      field('parameters', $.parameter_list),
+      field('result', optional($._result)),
     ),
 
     // import "fmt" as format, import "fmt" as { printf, println },
@@ -156,6 +186,7 @@ module.exports = grammar(Go, {
     // pub struct Counter[T any] { n int; pub mut fn inc() { self.n++ } }
     struct_declaration: $ => seq(
       optional('pub'),
+      optional('extern'),
       'struct',
       field('name', alias($.identifier, $.type_identifier)),
       field('type_parameters', optional($.type_parameter_list)),
@@ -333,7 +364,7 @@ module.exports = grammar(Go, {
     _result: $ => choice($.parameter_list, $._simple_type, $.union_type),
 
     function_declaration: $ => prec.right(1, seq(
-      optional('pub'),
+      optional(choice('pub', 'export')),
       'fn',
       field('name', choice($.identifier, alias('select', $.identifier))),
       field('type_parameters', optional($.type_parameter_list)),

@@ -222,6 +222,14 @@
 
 (unsafe_block "unsafe" @keyword)
 
+[
+  "foreign"
+  "extern"
+  "export"
+] @keyword
+
+(foreign_function name: (identifier) @function)
+
 (comment) @comment @spell
 
 ; Doc Comments

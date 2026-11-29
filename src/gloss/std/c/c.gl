@@ -1,0 +1,222 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+#build (darwin && arm64) || (linux && (arm64 || amd64))
+
+// Package c has C's types, for the functions of foreign blocks
+// (doc/byexample, Foreign Functions), and C's memory: malloc and free.
+//
+// Its numeric types are C's on the 64-bit systems Gloss runs on (int is
+// 32 bits, long 64), as aliases of Gloss's. A cstring is a Gloss string
+// that a foreign call passes as a NUL-terminated char*: the C function
+// gets a copy that lives until it returns. A foreign function that
+// returns a cstring returns a Gloss copy of C's string.
+//
+// The Gloss_ functions are what the compiler's foreign blocks call.
+package c
+
+import (
+	"gloss/sys/ffi"
+	"math"
+	"runtime"
+	"sync"
+	"unsafe"
+)
+
+pub type char = i8
+pub type schar = i8
+pub type uchar = u8
+pub type short = i16
+pub type ushort = u16
+pub type int = i32
+pub type uint = u32
+pub type long = i64
+pub type ulong = u64
+pub type longlong = i64
+pub type ulonglong = u64
+pub type size_t = u64
+pub type ssize_t = i64
+pub type intptr_t = i64
+pub type uintptr_t = u64
+pub type float = f32
+pub type double = f64
+
+// A cstring is a string passed to C as a NUL-terminated char*.
+pub type cstring string
+
+// malloc allocates n bytes of C memory, which the garbage collector
+// doesn't move or free: for memory C keeps after a call returns.
+pub fn malloc(n Size_t) unsafe.Pointer {
+	return unsafe.Pointer(Gloss_call(mallocSym.get(), [Gloss_arg(n)]).x0)
+}
+
+// free frees memory from malloc, or from a C function that says it's
+// the caller's to free.
+pub fn free(p unsafe.Pointer) {
+	Gloss_call(freeSym.get(), [Gloss_arg(p)])
+}
+
+var mallocSym = sync.lazy(() => Gloss_sym("system:c", "malloc"))
+var freeSym = sync.lazy(() => Gloss_sym("system:c", "free"))
+
+// libraryPath returns where a foreign import's library is: "system:c"
+// is the C library, "system:m" the maths library, "system:NAME" the
+// system's libNAME, and anything else a path or name for dlopen.
+fn libraryPath(spec string) string {
+	if len(spec) < 7 || spec[0:7] != "system:" {
+		return spec
+	}
+	val name = spec[7:]
+	if runtime.GOOS == "darwin" {
+		if name == "c" || name == "m" || name == "System" {
+			return "/usr/lib/libSystem.B.dylib"
+		}
+		return "lib" + name + ".dylib"
+	}
+	if name == "c" || name == "m" {
+		return "lib" + name + ".so.6"
+	}
+	return "lib" + name + ".so"
+}
+
+// The libraries loaded, by their foreign import's spec.
+var libraries = sync.guard<Map<string, ffi.Library>>({})
+
+// A Gloss_Sym is a foreign function: its library, its name, and where
+// it is (0 if it couldn't be found, with why).
+pub struct Gloss_Sym {
+	lib  string
+	name string
+	addr uintptr
+	err  string
+}
+
+// Gloss_sym finds the function name in the library of the foreign import
+// spec.
+pub fn Gloss_sym(spec, name string) *Gloss_Sym {
+	val lib, err = libraries.with((m *Map<string, ffi.Library>) => {
+		if val l, ok = (*m)[spec]; ok {
+			return (l, "")
+		}
+		val l, e = ffi.open(libraryPath(spec))
+		if e != nil {
+			return (l, e.Error())
+		}
+		(*m)[spec] = l
+		return (l, "")
+	})
+	if err != "" {
+		return &Gloss_Sym(lib: spec, name: name, addr: 0, err: err)
+	}
+	val addr = lib.symbol(name)
+	if addr == 0 {
+		return &Gloss_Sym(lib: spec, name: name, addr: 0, err: "no function " + name + " in " + libraryPath(spec))
+	}
+	return &Gloss_Sym(lib: spec, name: name, addr: addr, err: "")
+}
+
+// A Gloss_Arg is an argument of a foreign call, and what it keeps
+// alive until the call returns.
+pub struct Gloss_Arg {
+	a    ffi.Arg
+	keep []byte
+}
+
+// Gloss_arg passes x as C does: numbers and pointers in integer
+// registers, floats in floating-point ones, a cstring as a pointer to a
+// NUL-terminated copy.
+pub fn Gloss_arg<T any>(x T) Gloss_Arg {
+	switch typeof(x) {
+	case f64:
+		return Gloss_Arg(a: ffi.double(x), keep: nil)
+	case f32:
+		// A float goes in the low half of its register.
+		return Gloss_Arg(a: ffi.Arg(float: true, x: 0, d: math.float64frombits(u64(math.float32bits(x)))), keep: nil)
+	case bool:
+		return Gloss_Arg(a: ffi.flag(x), keep: nil)
+	case Cstring:
+		val b = ffi.cstring(string(x))
+		return Gloss_Arg(a: ffi.bytes(b), keep: b)
+	case string:
+		val b = ffi.cstring(x)
+		return Gloss_Arg(a: ffi.bytes(b), keep: b)
+	default:
+	}
+	// Integers and pointers: their bits, widened as C widens them.
+	var bits uintptr = 0
+	unsafe {
+		switch unsafe.sizeof(x) {
+		case 1:
+			bits = uintptr(*(*u8)(unsafe.Pointer(&x)))
+		case 2:
+			bits = uintptr(*(*u16)(unsafe.Pointer(&x)))
+		case 4:
+			bits = uintptr(*(*u32)(unsafe.Pointer(&x)))
+		case 8:
+			bits = *(*uintptr)(unsafe.Pointer(&x))
+		default:
+			panic("c: a foreign call can't pass a struct by value")
+		}
+	}
+	return Gloss_Arg(a: ffi.ptr(bits), keep: nil)
+}
+
+// Gloss_call calls a foreign function.
+pub fn Gloss_call(s *Gloss_Sym, args []Gloss_Arg) ffi.Ret {
+	if s.addr == 0 {
+		panic("foreign function " + s.name + ": " + s.err)
+	}
+	var raw = make([]ffi.Arg, 0, len(args))
+	for a in args {
+		raw = append(raw, a.a)
+	}
+	val r = ffi.call(s.addr, raw...)
+	runtime.KeepAlive(args)
+	return r
+}
+
+// Gloss_ret returns what a foreign call returned, as R.
+pub fn Gloss_ret<R any>(r ffi.Ret) R {
+	var out R
+	var kind = 0
+	switch typeof(out) {
+	case f64:
+		kind = 1
+	case f32:
+		kind = 2
+	case bool:
+		kind = 3
+	case Cstring:
+		kind = 4
+	default:
+	}
+	unsafe {
+		val p = unsafe.Pointer(&out)
+		switch kind {
+		case 1:
+			*(*f64)(p) = r.f[0]
+		case 2:
+			*(*f32)(p) = math.float32frombits(u32(math.float64bits(r.f[0])))
+		case 3:
+			*(*bool)(p) = r.bool()
+		case 4:
+			*(*Cstring)(p) = Cstring(ffi.goString(r.x0))
+		default:
+			// Integers and pointers: the register's low bytes.
+			switch unsafe.sizeof(out) {
+			case 1:
+				*(*u8)(p) = u8(r.x0)
+			case 2:
+				*(*u16)(p) = u16(r.x0)
+			case 4:
+				*(*u32)(p) = u32(r.x0)
+			case 8:
+				*(*uintptr)(p) = r.x0
+			default:
+				panic("c: a foreign call can't return a struct by value")
+			}
+		}
+	}
+	return out
+}

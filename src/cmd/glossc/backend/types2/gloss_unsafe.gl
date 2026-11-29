@@ -24,16 +24,19 @@ import (
 
 // UnsafeCode is what a package's files say about unsafe code.
 struct UnsafeCode {
-	files  map<*syntax.PosBase, bool> // the files that import unsafe
-	blocks []*syntax.BlockStmt        // their unsafe blocks
-	used   map<*syntax.BlockStmt, bool>
+	files   map<*syntax.PosBase, bool> // the files that import unsafe
+	blocks  []*syntax.BlockStmt        // their unsafe blocks
+	used    map<*syntax.BlockStmt, bool>
+	decls   map<*Func, *syntax.FuncDecl>     // foreign functions and export fns
+	externs map<*TypeName, *syntax.TypeDecl> // extern structs
 }
 
 extend Checker {
 	// initUnsafe finds the files that import unsafe and their unsafe
 	// blocks, and reports unsafe blocks in the other files.
 	mut fn initUnsafe(files []*syntax.File) {
-		self.unsafeCode = UnsafeCode(files: make(map<*syntax.PosBase, bool>), blocks: nil, used: make(map<*syntax.BlockStmt, bool>))
+		self.unsafeCode = UnsafeCode(files: make(map<*syntax.PosBase, bool>), blocks: nil, used: make(map<*syntax.BlockStmt, bool>),
+			decls: make(map<*Func, *syntax.FuncDecl>), externs: make(map<*TypeName, *syntax.TypeDecl>))
 		for file in files {
 			var imports = false
 			for d in file.declList {
@@ -96,4 +99,104 @@ fn unsafeSpelling(name string) string {
 		return name
 	}
 	return string(rune(name[0]) - 'A' + 'a') + name[1:]
+}
+
+// Foreign functions (doc/byexample, Foreign Functions): the parser gives
+// them their bodies (syntax/gloss_foreign.gl); the checker checks that
+// their types are C's, that their files import unsafe, and that calls of
+// them are in unsafe blocks. An export fn's types are C's too, and an
+// extern struct's fields.
+
+extend Checker {
+	// foreignCall reports a call of a foreign function outside an unsafe
+	// block.
+	mut fn foreignCall(call *syntax.CallExpr) {
+		val n, ok = syntax.unparen(call.fun).(*syntax.Name)
+		if !ok {
+			return
+		}
+		val f, isFunc = self.lookup(n.value).(*Func)
+		if !isFunc {
+			return
+		}
+		val d = self.unsafeCode.decls[f]
+		if d == nil || !d.foreign {
+			return
+		}
+		if self.nonNil() && !self.unsafeCode.files[call.pos().base()] {
+			self.errorf(call, unsupportedFeature, "calling foreign function %s needs import \"unsafe\" and an unsafe { } block", n.value)
+			return
+		}
+		self.needUnsafe(call, "calling foreign function " + n.value)
+	}
+
+	// checkForeign checks the types of foreign functions, export fns and
+	// extern structs.
+	mut fn checkForeign() {
+		for f, d in self.unsafeCode.decls {
+			val what = switch { case d.foreign: "foreign function " + d.name.value; default: "export fn " + d.name.value }
+			if d.foreign && !self.unsafeCode.files[d.pos().base()] {
+				self.errorf(d.name, unsupportedFeature, "%s needs import \"unsafe\" in its file", what)
+			}
+			if d.export && len(d.tParamList) > 0 {
+				self.errorf(d.name, unsupportedFeature, "%s can't have type parameters: C calls it", what)
+			}
+			val sig, ok = f.typ.(*Signature)
+			if !ok {
+				continue
+			}
+			for i in sig.params().len() {
+				val v = sig.params().at(i)
+				if !self.isCType(v.typ, false) {
+					self.errorf(v, unsupportedFeature, "%s: %s has type %s, which isn't a C type (a number, bool, pointer, unsafe.Pointer or c.cstring)", what, v.name_, v.typ)
+				}
+			}
+			if sig.results().len() > 1 && d.export {
+				self.errorf(d.name, unsupportedFeature, "%s returns at most one value", what)
+			}
+			for i in sig.results().len() {
+				val v = sig.results().at(i)
+				if !self.isCType(v.typ, false) {
+					self.errorf(d.name, unsupportedFeature, "%s returns %s, which isn't a C type (a number, bool, pointer, unsafe.Pointer or c.cstring)", what, v.typ)
+				}
+			}
+		}
+		for tn, d in self.unsafeCode.externs {
+			val st, ok = tn.typ.underlying().(*Struct)
+			if !ok {
+				continue
+			}
+			for fld in st.fields {
+				if !self.isCType(fld.typ, true) {
+					self.errorf(fld, unsupportedFeature, "extern struct %s: field %s has type %s, which C doesn't have (its fields are numbers, raw pointers, arrays and extern structs)", d.name.value, fld.name_, fld.typ)
+				}
+			}
+		}
+	}
+}
+
+extend Checker {
+	// isCType reports whether C has the type t: a number, bool, pointer,
+	// unsafe.Pointer or c.cstring, and in a struct's fields also an array
+	// of one or an extern struct (inStruct).
+	mut fn isCType(t Type, inStruct bool) bool {
+		if val n = asNamed(t); n != nil {
+			if val obj = n.obj(); obj != nil && obj.pkg() != nil && obj.pkg().path_ == "gloss/std/c" && obj.name_ == "Cstring" {
+				return !inStruct
+			}
+		}
+		switch val u = t.underlying(); typeof(u) {
+		case *Basic:
+			return u.info()&(isInteger|isFloat|isBoolean) != 0 && u.info()&isComplex == 0 || u.kind_ == unsafePointer
+		case *Pointer:
+			return true
+		case *Array:
+			return inStruct && self.isCType(u.elem_, true)
+		case *Struct:
+			val n = asNamed(t)
+			return inStruct && n != nil && n.obj() != nil && self.unsafeCode.externs[n.obj()] != nil
+		default:
+		}
+		return false
+	}
 }
