@@ -1,0 +1,524 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package format formats Gloss source: gloss fmt, and the language
+// server's formatting.
+//
+// The formatter keeps all tokens, comments and line breaks; it only
+// normalizes white space and aligns struct fields like gofmt: each line
+// is indented with tabs by its bracket nesting (one level per line that
+// leaves brackets open; case and default clauses at the level of their
+// switch), trailing white space is removed, runs of blank lines are
+// collapsed to one, and the file ends with a single newline. A binary
+// operator has one space on each side (x * 2, xs[i + 1]), wherever it is.
+// Lines inside multi-line raw strings, template literals and comments
+// are kept as they are.
+package format
+
+import (
+	"strings"
+	"unicode/utf8"
+	"../ast"
+	"../cst"
+	"../syntax"
+)
+
+// source formats src, or reports why it doesn't parse.
+pub fn source(src string) Result<string, string> {
+	// Refuse to format what does not parse. (Foreign blocks and export
+	// fns are parsed as the compiler parses them, rewritten: the rewrite
+	// keeps lines and the columns of the rest.)
+	var tree = cst.parse(syntax.desugarForeign(src).0)
+	if val Some(e) = tree.errors().first() {
+		val l = linesOf(src)
+		val line, col = l.at(e.start)
+		return Err(`${line}:${col}: ${e.message}`)
+	}
+
+	var lines = strings.split(src, "\n")
+	val n = len(lines)
+	spaceOperators(tree, &lines)
+	val spaced = strings.join(lines.slice(), "\n")
+	if spaced != src {
+		// Positions for aligning fields, in the spaced text.
+		tree = cst.parse(syntax.desugarForeign(spaced).0)
+	}
+	alignFields(tree, &lines)
+
+	val pos = linesOf(src)
+	var verbatim = make(List<bool>, n + 2) // lines inside multi-line tokens (1-based)
+	var indent = make(List<int>, n + 2)    // indentation of each line (1-based)
+	var firstTok = make(List<syntax.TokenKind>, n + 2)
+	var seen = make(List<bool>, n + 2)
+	var pipeLine = make(List<bool>, n + 2) // lines starting with |>, which continue a pipeline
+
+	// The open brackets, by the line that opened them.
+	var stack List<int>
+	// levels returns the number of distinct lines among the open brackets.
+	val levels = () => {
+		var k = 0
+		for i, o in stack {
+			if i == 0 || o != stack[i - 1] {
+				k++
+			}
+		}
+		return k
+	}
+	// pipeLevels returns the number of distinct lines among the open
+	// brackets that continue a pipeline: what is inside is indented one
+	// level more, as those lines are.
+	val pipeLevels = () => {
+		var k = 0
+		for i, o in stack {
+			if (i == 0 || o != stack[i - 1]) && o < len(pipeLine) && pipeLine[o] {
+				k++
+			}
+		}
+		return k
+	}
+	val markVerbatim = (line int, text string) => {
+		for var i = 1; i <= strings.count(text, "\n"); i++ {
+			if line + i < len(verbatim) {
+				verbatim[line + i] = true
+			}
+		}
+	}
+
+	// Elements: the lines inside an element are indented one level more
+	// than its first line (its closing tag's line is not).
+	var extra = make(List<int>, n + 2)
+	walk(tree.root(), nd => {
+		if nd.kind() != cst.NodeKind.Element {
+			return
+		}
+		val first, _ = pos.at(nd.start())
+		val last, _ = pos.at(max(nd.end(), 1) - 1)
+		for var l = first + 1; l <= last && l < len(extra); l++ {
+			val t = strings.trimLeft(lines[l - 1], " \t")
+			if l == last && (strings.hasPrefix(t, "</") || strings.hasPrefix(t, "/>") || strings.hasPrefix(t, ">")) {
+				continue
+			}
+			extra[l]++
+		}
+	})
+
+	var tmplStart List<int> // first lines of the template literals being scanned
+	var leading = false     // the current line starts with closing brackets
+	var leadLine = 0
+	for t in syntax.tokenize(src) {
+		if t.kind == syntax.TokenKind.EOF {
+			break
+		}
+		val text = src[t.start:t.start + t.len]
+		val line, _ = pos.at(t.start)
+		match t.kind {
+			// (Element text is not scanned for brackets.)
+			syntax.TokenKind.Whitespace | syntax.TokenKind.ElementText => continue,
+			syntax.TokenKind.Comment => {
+				if strings.hasPrefix(text, "/*") {
+					markVerbatim(line, text)
+				}
+				continue
+			},
+			_ => {},
+		}
+		if line != leadLine {
+			leadLine = line
+			leading = false
+		}
+		if t.kind == syntax.TokenKind.String && strings.hasPrefix(text, "`") {
+			markVerbatim(line, text)
+		}
+		// A template literal is kept as written from its second line to
+		// its end, including its ${ } expressions.
+		if t.kind == syntax.TokenKind.TemplateHead {
+			tmplStart.push(line)
+		}
+		if t.kind == syntax.TokenKind.TemplateTail && len(tmplStart) > 0 {
+			val start = tmplStart.pop().unwrap(0)
+			val end = line + strings.count(text, "\n")
+			for var l = start + 1; l <= end && l < len(verbatim); l++ {
+				verbatim[l] = true
+			}
+		}
+		val closer = t.kind == syntax.TokenKind.RParen || t.kind == syntax.TokenKind.RBracket || t.kind == syntax.TokenKind.RBrace
+		if line < len(seen) && !seen[line] && t.kind != syntax.TokenKind.SemiColon {
+			seen[line] = true
+			firstTok[line] = t.kind
+			pipeLine[line] = t.kind == syntax.TokenKind.Pipe
+			leading = closer
+			indent[line] = levels() + pipeLevels()
+		}
+		if leading && line == leadLine && closer {
+			// The closing brackets starting a line are indented like the
+			// line that opened them.
+			var opener = 0
+			if len(stack) > 0 {
+				opener = stack.pop().unwrap(0)
+			}
+			indent[line] = levels() + pipeLevels()
+			if opener < len(pipeLine) && pipeLine[opener] {
+				// }) closing what a |> line opened: indented as that line
+				indent[line] = indent[opener] + 1
+			}
+			continue
+		}
+		if line != leadLine || !closer {
+			leading = false
+		}
+		match t.kind {
+			syntax.TokenKind.LParen | syntax.TokenKind.LBracket | syntax.TokenKind.LBrace => stack.push(line),
+			syntax.TokenKind.RParen | syntax.TokenKind.RBracket | syntax.TokenKind.RBrace => {
+				stack.pop()
+			},
+			_ => {},
+		}
+	}
+
+	var out strings.Builder
+	var blank = 0
+	var prev = "" // the last line written
+	for i, l in lines {
+		val line = i + 1
+		if verbatim[line] {
+			out.writeString(l)
+			out.writeByte('\n')
+			blank = 0
+			continue
+		}
+		val text = strings.trimRight(strings.trimLeft(l, " \t"), " \t\r")
+		if text == "" {
+			blank++
+			continue
+		}
+		if blank > 0 && out.len() > 0 {
+			out.writeByte('\n')
+		}
+		blank = 0
+		var level = indent[line] + extra[line]
+		if pipeLine[line] {
+			level++
+		}
+		if seen[line] && (firstTok[line] == syntax.TokenKind.Case || firstTok[line] == syntax.TokenKind.Default || isLabelLine(text)) && level > 0 {
+			level--
+		}
+		if !seen[line] {
+			// a comment-only line: indent like the next code line
+			for var j = line + 1; j < len(seen); j++ {
+				if seen[j] {
+					level = indent[j]
+					if pipeLine[j] {
+						level++
+					}
+					match firstTok[j] {
+						syntax.TokenKind.Case | syntax.TokenKind.Default => level--,
+						// the last lines of a block
+						syntax.TokenKind.RBrace | syntax.TokenKind.RParen | syntax.TokenKind.RBracket => level++,
+						_ => {},
+					}
+					break
+				}
+			}
+		}
+		if seen[line] && continues(prev) {
+			level++ // the line continues an expression the last one broke
+		}
+		prev = text
+		out.writeString(strings.repeat("\t", max(level, 0)))
+		out.writeString(text)
+		out.writeByte('\n')
+	}
+	return Ok(out.string())
+}
+
+// Lines maps the offsets of a source to lines and columns.
+struct Lines {
+	starts List<u32> // the offsets at which lines start
+
+	// at returns the 1-based line and column (in bytes) of off.
+	fn at(off u32) (int, int) {
+		var lo = 0
+		var hi = len(self.starts)
+		for hi - lo > 1 {
+			val mid = (lo + hi) / 2
+			if self.starts[mid] <= off {
+				lo = mid
+			} else {
+				hi = mid
+			}
+		}
+		return lo + 1, int(off - self.starts[lo]) + 1
+	}
+}
+
+fn linesOf(src string) Lines {
+	var starts List<u32> = [0]
+	for i, c in []u8(src) {
+		if c == '\n' {
+			starts.push(u32(i + 1))
+		}
+	}
+	return Lines(starts: starts)
+}
+
+// walk calls f for n and each node under it.
+fn walk(n cst.Node, f fn(cst.Node)) {
+	f(n)
+	for c in n.children() {
+		walk(c, f)
+	}
+}
+
+// isLabelLine reports whether text (a trimmed line) is a statement label,
+// alone or labeling a for, switch or select statement. Like gofmt, the
+// formatter outdents labels by one level.
+fn isLabelLine(text string) bool {
+	var i = 0
+	for i < len(text) && (text[i] == '_' || 'a' <= text[i] && text[i] <= 'z' || 'A' <= text[i] && text[i] <= 'Z' || i > 0 && '0' <= text[i] && text[i] <= '9') {
+		i++
+	}
+	if i == 0 || i >= len(text) || text[i] != ':' || strings.hasPrefix(text[i:], ":=") {
+		return false
+	}
+	val rest = strings.trimSpace(text[i + 1:])
+	return rest == "" || strings.hasPrefix(rest, "//") ||
+		strings.hasPrefix(rest, "for ") || strings.hasPrefix(rest, "for{") || rest == "for" ||
+		strings.hasPrefix(rest, "switch ") || strings.hasPrefix(rest, "switch{") ||
+		strings.hasPrefix(rest, "select ") || strings.hasPrefix(rest, "select{")
+}
+
+// An Op is a binary operator's place in its line (0-based).
+struct Op {
+	col int
+	len int
+}
+
+// spaceOperators puts one space on each side of the binary operators of
+// tree in lines, its source (a binary operator that ends a line gets no
+// space after it).
+fn spaceOperators(tree *cst.Tree, lines *List<string>) {
+	val src = tree.source()
+	val pos = linesOf(src)
+	var ops Map<int, List<Op>> = {} // by 0-based line
+	walk(tree.root(), nd => {
+		if nd.kind() != cst.NodeKind.BinaryExpr {
+			return
+		}
+		if val Some(ast.Expr.Binary(b)) = ast.expr(nd) {
+			if val Some(op) = b.op() {
+				if val Some(r) = b.rhs() {
+					val line, col = pos.at(op.start())
+					// The operator's text: to the right operand (>> is two
+					// tokens).
+					val text = strings.trimRight(src[op.start():r.syntax().start()], " \t\r\n")
+					if !strings.contains(text, "\n") && line - 1 < len(*lines) {
+						ops[line - 1] = ops.get(line - 1).unwrap([]).concat([Op(col: col - 1, len: len(text))])
+					}
+				}
+			}
+		}
+	})
+	for l, list in ops {
+		// Right to left, so that the columns before an edit stay put.
+		var sorted = list
+		sorted.sort((a Op, b Op) => b.col - a.col)
+		var line = (*lines)[l]
+		for o in sorted {
+			val end = o.col + o.len
+			if o.col < 1 || end > len(line) {
+				continue
+			}
+			val before = strings.trimRight(line[:o.col], " \t")
+			val after = strings.trimLeft(line[end:], " \t")
+			if strings.trimSpace(before) == "" {
+				continue // an operator that starts a line keeps its indentation
+			}
+			val sep = switch { case after == "": ""; default: " " }
+			line = before + " " + line[o.col:end] + sep + after
+		}
+		(*lines)[l] = line
+	}
+}
+
+// continues reports whether the line text ends with a binary operator,
+// so that the next line continues its expression.
+fn continues(text string) bool {
+	var t = text
+	if val Some(i) = strings.index(t, "//") {
+		t = strings.trimSpace(t[:i]) // (a // in a string is rare)
+	}
+	if strings.hasSuffix(t, "++") || strings.hasSuffix(t, "--") {
+		return false
+	}
+	for op in ["||", "&&", "|>", "==", "!=", "<=", ">=", "<", ">", "+", "-", "*", "/", "%", "|", "&", "^", "<<", ">>", "&^"] {
+		if strings.hasSuffix(t, " " + op) {
+			return true
+		}
+	}
+	return false
+}
+
+// A FieldLine is a line declaring struct fields, in cells to align.
+struct FieldLine {
+	prefix string       // the text before the names
+	cells  List<string> // names, type, then a tag and a comment if present
+}
+
+// alignFields aligns the fields of the structs of tree in lines, its
+// source, like gofmt: in a run of consecutive lines that each declare
+// fields on their own, the names, types, tags and trailing comments start
+// in the same columns. A blank line, a comment line or anything else ends
+// a run.
+fn alignFields(tree *cst.Tree, lines *List<string>) {
+	val pos = linesOf(tree.source())
+	var rows Map<int, FieldLine> = {} // by 0-based line
+	var broken Map<int, bool> = {}    // lines that hold fields but can't align
+	walk(tree.root(), nd => {
+		if nd.kind() != cst.NodeKind.FieldDecl {
+			return
+		}
+		if val Some(p) = nd.parent() {
+			if p.kind() != cst.NodeKind.StructDecl && p.kind() != cst.NodeKind.StructType {
+				return
+			}
+		}
+		// The type: the first child that is one; the names are the tokens
+		// before it (none for an embedded field).
+		var typ = Option<cst.Node>.None
+		for c in nd.children() {
+			if ast.typeRef(c).isSome() {
+				typ = Some(c)
+				break
+			}
+		}
+		val ty = match typ {
+			Some(t) => t,
+			None => return,
+		}
+		val l = pos.at(nd.start()).0 - 1
+		if nd.start() == ty.start() || l < 0 || l >= len(*lines) {
+			return
+		}
+		if rows.get(l).isSome() || broken[l] {
+			// more than one declaration on the line
+			delete(rows, l)
+			broken[l] = true
+			return
+		}
+		val tag = nd.token(syntax.TokenKind.String)
+		val tl, tcol = pos.at(ty.start())
+		if tl - 1 != l || pos.at(max(ty.end(), 1) - 1).0 - 1 != l {
+			broken[l] = true
+			return
+		}
+		if val Some(tg) = tag {
+			if pos.at(tg.start()).0 - 1 != l {
+				broken[l] = true
+				return
+			}
+		}
+		// The names: on the line, before the type.
+		for tk in nd.tokens() {
+			if tk.start() < ty.start() && pos.at(tk.start()).0 - 1 != l {
+				broken[l] = true
+			}
+		}
+		if broken[l] {
+			return
+		}
+		val line = (*lines)[l]
+		val nameCol = pos.at(nd.start()).1 - 1
+		val typeCol = tcol - 1
+		if nameCol < 0 || typeCol > len(line) || nameCol > typeCol {
+			broken[l] = true
+			return
+		}
+		var row = FieldLine(prefix: line[:nameCol], cells: [strings.trimRight(line[nameCol:typeCol], " \t")])
+		var rest = line[typeCol:]
+		if val Some(tg) = tag {
+			val tagCol = pos.at(tg.start()).1 - 1
+			val tagText = tg.text()
+			if tagCol < typeCol || tagCol + len(tagText) > len(line) {
+				broken[l] = true
+				return
+			}
+			row.cells.push(strings.trimRight(line[typeCol:tagCol], " \t"))
+			row.cells.push(tagText)
+			rest = line[tagCol + len(tagText):]
+		} else if val k = commentStart(rest); k >= 0 {
+			row.cells.push(strings.trimRight(rest[:k], " \t"))
+			rest = rest[k:]
+		} else {
+			row.cells.push(strings.trimRight(rest, " \t"))
+			rest = ""
+		}
+		rest = strings.trimSpace(rest)
+		if rest != "" {
+			if !strings.hasPrefix(rest, "//") && !strings.hasPrefix(rest, "/*") {
+				broken[l] = true
+				return
+			}
+			row.cells.push(rest)
+		}
+		rows[l] = row
+	})
+
+	// Align each column over the runs of consecutive lines in which a cell
+	// follows it, as gofmt's tabwriter does.
+	for l, _ in rows {
+		if rows.get(l - 1).isSome() {
+			continue // not the first line of a run
+		}
+		var run List<FieldLine>
+		for var k = l; rows.get(k).isSome(); k++ {
+			run.push(rows[k])
+		}
+		var widths List<List<int>> = run.map(r => make(List<int>, len(r.cells))).collect() // padded width of each cell
+		for var c = 0; ; c++ {
+			var any = false
+			for var i = 0; i < len(run); {
+				if len(run[i].cells) <= c + 1 {
+					i++
+					continue
+				}
+				any = true
+				var j = i
+				var w = 0
+				for ; j < len(run) && len(run[j].cells) > c + 1; j++ {
+					w = max(w, utf8.runeCountInString(run[j].cells[c]))
+				}
+				for var k = i; k < j; k++ {
+					widths[k][c] = w
+				}
+				i = j
+			}
+			if !any {
+				break
+			}
+		}
+		for i, r in run {
+			var b strings.Builder
+			b.writeString(r.prefix)
+			for c, cell in r.cells {
+				b.writeString(cell)
+				if c < len(r.cells) - 1 {
+					b.writeString(strings.repeat(" ", widths[i][c] - utf8.runeCountInString(cell) + 1))
+				}
+			}
+			(*lines)[l + i] = b.string()
+		}
+	}
+}
+
+// commentStart returns the index of the comment ending the text of a
+// field's type, or -1. (A type holds no strings: tags are separate.)
+fn commentStart(s string) int {
+	var i = strings.index(s, "//").unwrap(-1)
+	if val Some(j) = strings.index(s, "/*") {
+		if i < 0 || j < i {
+			i = j
+		}
+	}
+	return i
+}
