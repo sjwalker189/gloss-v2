@@ -6,13 +6,11 @@
 # frontend-test.sh runs packages' tests with the glossc of this checkout
 # (doc/gloss/selfhost.md): it builds cmd/glossc, then runs gloss test with
 # that glossc as the compiler (-toolexec), so a change to the front end is
-# tested without installing it. glossc's own front end compiles every
-# package; GLOSSFRONT=v1 compiles with v1's instead, and GLOSSFRONT=
-# prefix,... only those packages with glossc's (for bisecting). A fresh
-# build cache keeps other objects out.
+# tested without installing it. A fresh build cache keeps other objects
+# out.
 #
 #	misc/gloss/frontend-test.sh                     # gloss/...
-#	GLOSSFRONT=gloss/ misc/gloss/frontend-test.sh gloss/std/strings
+#	misc/gloss/frontend-test.sh gloss/std/strings
 set -e
 root=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
 export GOROOT="$root"
