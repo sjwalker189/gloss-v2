@@ -25,14 +25,16 @@ runtime and libraries.
 You don't need Go or a C compiler. Gloss builds itself.
 
 To use Gloss without building it, download a release instead: each has
-`gloss-<tag>-<os>-<arch>.tar.gz` for macOS arm64, Linux amd64 and Linux
-arm64, built and tested on that platform. Unpack it anywhere and put
-`gloss/bin` on your PATH (no `GOROOT` needed):
+`gloss-<version>-<os>-<arch>.tar.gz` for macOS arm64, Linux amd64 and
+Linux arm64, built and tested on that platform (the
+`gloss-bootstrap-*` files are the toolchain alone, for `install.sh`).
+Unpack it anywhere and put `gloss/bin` on your PATH (no `GOROOT`
+needed):
 
 ```sh
-gh release download -R sjwalker189/gloss-v2 -p 'gloss-*-linux-amd64.tar.gz' -p SHA256SUMS
-grep linux-amd64 SHA256SUMS | grep -v bootstrap | sha256sum -c -
-tar -xzf gloss-*-linux-amd64.tar.gz && export PATH=$PWD/gloss/bin:$PATH
+gh release download -R sjwalker189/gloss-v2 -p 'gloss-[0-9v]*-linux-amd64.tar.gz' -p SHA256SUMS
+grep -E ' gloss-[0-9v][^ ]*-linux-amd64.tar.gz$' SHA256SUMS | sha256sum -c -
+tar -xzf gloss-[0-9v]*-linux-amd64.tar.gz && export PATH=$PWD/gloss/bin:$PATH
 ```
 
 ### 2. Clone and build

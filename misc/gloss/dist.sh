@@ -8,7 +8,8 @@
 #
 #	misc/gloss/dist.sh outdir tag
 #
-# outdir gets gloss-<tag>-<goos>-<goarch>.tar.gz, a distribution (the
+# outdir gets gloss-<version>-<goos>-<goarch>.tar.gz (the version is the
+# tag, without a bootstrap- prefix), a distribution (the
 # committed tree, with bin/gloss and pkg/ built: unpack it anywhere and
 # put its bin on PATH), and gloss-bootstrap-<goos>-<goarch>.tar.gz, the
 # toolchain alone, for install.sh on a machine with no Gloss
@@ -39,7 +40,8 @@ cp "$GOROOT/bin/gloss" "$d/bin/"
 cp "$GOROOT/pkg/tool/$host/"* "$d/pkg/tool/$host/"
 cp "$GOROOT/pkg/include/"* "$d/pkg/include/"
 echo "$tag $(cd "$GOROOT" && git rev-parse HEAD)" >"$d/RELEASE"
-tar -C "$work" -czf "$out/gloss-$tag-$goos-$goarch.tar.gz" gloss
+version=${tag#bootstrap-}
+tar -C "$work" -czf "$out/gloss-$version-$goos-$goarch.tar.gz" gloss
 
 # The bootstrap toolchain.
 b=$work/gloss-bootstrap-$goos-$goarch
@@ -49,4 +51,4 @@ for t in glossc glossasm glosslink glosstool; do
 	cp "$GOROOT/pkg/tool/$host/$t" "$b/pkg/tool/$host/"
 done
 tar -C "$work" -czf "$out/gloss-bootstrap-$goos-$goarch.tar.gz" "gloss-bootstrap-$goos-$goarch"
-echo "dist.sh: $out/gloss-$tag-$goos-$goarch.tar.gz, $out/gloss-bootstrap-$goos-$goarch.tar.gz"
+echo "dist.sh: $out/gloss-$version-$goos-$goarch.tar.gz, $out/gloss-bootstrap-$goos-$goarch.tar.gz"
