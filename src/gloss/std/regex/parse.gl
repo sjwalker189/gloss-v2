@@ -1,0 +1,921 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regex
+
+import (
+	"strings"
+	"unicode/utf8"
+)
+
+// A Node is a node of a parsed regular expression.
+enum Node {
+	NoMatch
+	Empty
+	// Literal matches its runes in order; with fold, in any case. A folded
+	// literal holds the least rune of each fold orbit.
+	Literal(runes List<rune>, fold bool)
+	// Class matches a rune in its clean list of ranges.
+	Class(ranges List<Range>)
+	AnyNotNL
+	AnyChar
+	BeginLine
+	EndLine
+	BeginText
+	EndText
+	WordBoundary
+	NoWordBoundary
+	Capture(index int, name string, sub *Node)
+	Star(sub *Node, greedy bool)
+	Plus(sub *Node, greedy bool)
+	Quest(sub *Node, greedy bool)
+	// Repeat matches sub min to max times; a max of -1 is no limit.
+	Repeat(sub *Node, min int, max int, greedy bool)
+	Concat(subs List<Node>)
+	Alternate(subs List<Node>)
+}
+
+fn box(n Node) *Node {
+	var b = n
+	return &b
+}
+
+// The limits on a pattern: its nesting, the length of the program it
+// compiles to, and its counted repetitions.
+const (
+	maxHeight = 1000
+	maxSize   = 128 << 20 / 40
+	maxRepeat = 1000
+)
+
+// An ErrorCode says what is wrong with a pattern.
+enum ErrorCode {
+	InvalidCharRange
+	InvalidEscape
+	InvalidNamedCapture
+	InvalidPerlOp
+	InvalidRepeatOp
+	InvalidRepeatSize
+	InvalidUTF8
+	MissingBracket
+	MissingParen
+	MissingRepeatArgument
+	TrailingBackslash
+	UnexpectedParen
+	NestingDepth
+	Large
+
+	fn string() string {
+		return match self {
+			InvalidCharRange => "invalid character class range",
+			InvalidEscape => "invalid escape sequence",
+			InvalidNamedCapture => "invalid named capture",
+			InvalidPerlOp => "invalid or unsupported Perl syntax",
+			InvalidRepeatOp => "invalid nested repetition operator",
+			InvalidRepeatSize => "invalid repeat count",
+			InvalidUTF8 => "invalid UTF-8",
+			MissingBracket => "missing closing ]",
+			MissingParen => "missing closing )",
+			MissingRepeatArgument => "missing argument to repetition operator",
+			TrailingBackslash => "trailing backslash at end of expression",
+			UnexpectedParen => "unexpected )",
+			NestingDepth => "expression nests too deeply",
+			Large => "expression too large",
+		}
+	}
+}
+
+// A SyntaxError is what is wrong with a pattern, and the part of it that
+// is wrong.
+struct SyntaxError {
+	code ErrorCode
+	expr string
+
+	fn message() string { return self.code.string() + ": `" + self.expr + "`" }
+}
+
+// The flags a pattern can set with (?flags).
+struct Flags {
+	fold      bool // i: letters match either case
+	multiLine bool // m: ^ and $ match at line breaks too
+	dotNL     bool // s: . matches \n
+	ungreedy  bool // U: repetitions prefer fewer
+}
+
+// A Parsed is a parsed pattern: its tree and the names of its groups, ""
+// for unnamed ones, with the whole match as group 0.
+struct Parsed {
+	node  Node
+	names List<string>
+}
+
+// parse reads a pattern written in RE2's syntax.
+fn parse(pattern string) Result<Parsed, SyntaxError> {
+	var p = Parser(pattern: pattern, pos: 0, flags: Flags(), names: [""])
+	val node = p.alternation()?
+	if p.more() {
+		return Err(SyntaxError(UnexpectedParen, pattern))
+	}
+	if height(node) > maxHeight {
+		return Err(SyntaxError(NestingDepth, pattern))
+	}
+	if size(node) > maxSize {
+		return Err(SyntaxError(Large, pattern))
+	}
+	return Ok(Parsed(node, p.names))
+}
+
+// A Parser reads a pattern by recursive descent.
+struct Parser {
+	pattern string
+	pos     int
+	flags   Flags
+	names   List<string>
+
+	fn more() bool { return self.pos < len(self.pattern) }
+
+	fn rest() string { return self.pattern[self.pos:] }
+
+	fn at(prefix string) bool { return strings.hasPrefix(self.rest(), prefix) }
+
+	// nextRune reads a rune; at the end it reads utf8.runeError.
+	mut fn nextRune() Result<rune, SyntaxError> {
+		val c, size = utf8.decodeRuneInString(self.rest())
+		if c == utf8.runeError && size == 1 {
+			return Err(SyntaxError(InvalidUTF8, self.rest()))
+		}
+		self.pos += size
+		return Ok(c)
+	}
+
+	// alternation reads a|b|..., up to a ) or the end.
+	mut fn alternation() Result<Node, SyntaxError> {
+		var alts List<Node> = [self.concatenation()?]
+		for self.more() && self.pattern[self.pos] == '|' {
+			self.pos++
+			alts.push(self.concatenation()?)
+		}
+		return Ok(alternate(alts))
+	}
+
+	// concatenation reads a sequence of repeated atoms, up to a |, a ) or
+	// the end.
+	mut fn concatenation() Result<Node, SyntaxError> {
+		var items List<Node> = []
+		// Where the last item's repetition operator began, if it has one.
+		var lastRepeat Option<int> = None
+		for self.more() {
+			val c = self.pattern[self.pos]
+			if c == '|' || c == ')' {
+				break
+			}
+			val start = self.pos
+			if c == '*' || c == '+' || c == '?' || c == '{' {
+				if self.repetition(&items, lastRepeat)? {
+					lastRepeat = Some(start)
+					continue
+				}
+				// A { that doesn't start a count is a literal.
+				self.pos++
+				items.push(self.literal('{'))
+			} else if c == '(' {
+				if val Some(group) = self.group()? {
+					items.push(group)
+				}
+			} else if self.at(`\Q`) {
+				// Each rune is an item, so a repetition after \Q...\E
+				// applies to the last.
+				items = append(items, ...self.quoted()?)
+			} else {
+				items.push(self.atom()?)
+			}
+			lastRepeat = None
+		}
+		return Ok(concat(items))
+	}
+
+	// repetition applies the operator at pos (*, +, ?, {n,m}, each
+	// perhaps followed by ? to prefer fewer) to the last item. It reports
+	// false, reading nothing, at a { that doesn't start a count.
+	mut fn repetition(items *List<Node>, lastRepeat Option<int>) Result<bool, SyntaxError> {
+		val start = self.pos
+		val op = self.pattern[self.pos]
+		var lo = 0
+		var hi = -1
+		if op == '{' {
+			match self.repeatCount() {
+				Some((m, n)) => {
+					lo = m
+					hi = n
+				},
+				None => return Ok(false),
+			}
+			if lo < 0 || lo > maxRepeat || hi > maxRepeat || hi >= 0 && lo > hi {
+				return Err(SyntaxError(InvalidRepeatSize, self.pattern[start:self.pos]))
+			}
+		} else {
+			self.pos++
+		}
+		var greedy = !self.flags.ungreedy
+		if self.more() && self.pattern[self.pos] == '?' {
+			self.pos++
+			greedy = !greedy
+		}
+		if val Some(last) = lastRepeat {
+			// a** is an error, not a doubled star.
+			return Err(SyntaxError(InvalidRepeatOp, self.pattern[last:self.pos]))
+		}
+		val sub = match items.pop() {
+			Some(sub) => box(sub),
+			None => return Err(SyntaxError(MissingRepeatArgument, self.pattern[start:self.pos])),
+		}
+		var node = Node.Repeat(sub, lo, hi, greedy)
+		if op == '*' {
+			node = Star(sub, greedy)
+		} else if op == '+' {
+			node = Plus(sub, greedy)
+		} else if op == '?' {
+			node = Quest(sub, greedy)
+		} else if (lo >= 2 || hi >= 2) && !repeatIsValid(node, maxRepeat) {
+			return Err(SyntaxError(InvalidRepeatSize, self.pattern[start:self.pos]))
+		}
+		items.push(node)
+		return Ok(true)
+	}
+
+	// repeatCount reads {n}, {n,} or {n,m}, giving a max of -1 for no
+	// limit and a min of -1 for a number too large. It reads nothing and
+	// returns None if the text isn't of that form.
+	mut fn repeatCount() Option<(int, int)> {
+		val start = self.pos
+		self.pos++
+		var lo = 0
+		match self.decimal() {
+			Some(n) => lo = n,
+			None => {
+				self.pos = start
+				return None
+			},
+		}
+		var hi = lo
+		if self.more() && self.pattern[self.pos] == ',' {
+			self.pos++
+			if self.more() && self.pattern[self.pos] == '}' {
+				hi = -1
+			} else {
+				match self.decimal() {
+					Some(n) => hi = n,
+					None => {
+						self.pos = start
+						return None
+					},
+				}
+				if hi < 0 {
+					// Too large.
+					return self.endCount(start, -1, 0)
+				}
+			}
+		}
+		return self.endCount(start, lo, hi)
+	}
+
+	mut fn endCount(start int, lo int, hi int) Option<(int, int)> {
+		if !self.more() || self.pattern[self.pos] != '}' {
+			self.pos = start
+			return None
+		}
+		self.pos++
+		return Some((lo, hi))
+	}
+
+	// decimal reads a number with no leading zeros: -1 if it's too large.
+	mut fn decimal() Option<int> {
+		val s = self.rest()
+		if s == "" || s[0] < '0' || s[0] > '9' || len(s) >= 2 && s[0] == '0' && '0' <= s[1] && s[1] <= '9' {
+			return None
+		}
+		var n = 0
+		for self.more() && '0' <= self.pattern[self.pos] && self.pattern[self.pos] <= '9' {
+			if n >= 100_000_000 {
+				n = -1
+			} else if n >= 0 {
+				n = n * 10 + int(self.pattern[self.pos] - '0')
+			}
+			self.pos++
+		}
+		return Some(n)
+	}
+
+	// group reads a parenthesized group, or a flag setting like (?i),
+	// for which it returns None.
+	mut fn group() Result<Option<Node>, SyntaxError> {
+		if !self.at("(?") {
+			self.pos++
+			val index = len(self.names)
+			self.names.push("")
+			return Ok(Some(self.groupBody(index, "", self.flags)?))
+		}
+
+		// Named groups: (?P<name>expr) and (?<name>expr).
+		val t = self.rest()
+		val startsWithP = len(t) > 4 && t[2] == 'P' && t[3] == '<'
+		if startsWithP || len(t) > 3 && t[2] == '<' {
+			var nameStart = 3
+			if startsWithP {
+				nameStart = 4
+			}
+			val found = strings.indexByte(t, '>')
+			if found.isNone() {
+				checkUTF8(t)?
+				return Err(SyntaxError(InvalidNamedCapture, t))
+			}
+			val end = found.unwrap(0)
+			val name = t[nameStart:end]
+			checkUTF8(name)?
+			if !isValidCaptureName(name) {
+				return Err(SyntaxError(InvalidNamedCapture, t[:end + 1]))
+			}
+			self.pos += end + 1
+			val index = len(self.names)
+			self.names.push(name)
+			return Ok(Some(self.groupBody(index, name, self.flags)?))
+		}
+
+		// Flags, and perhaps a non-capturing group: (?i) (?i-s:expr) (?:expr).
+		val start = self.pos
+		self.pos += 2
+		var flags = self.flags
+		var negated = false
+		var sawFlag = false
+		for self.more() {
+			val c = self.nextRune()?
+			if c == 'i' || c == 'm' || c == 's' || c == 'U' {
+				match c {
+					'i' => flags.fold = !negated,
+					'm' => flags.multiLine = !negated,
+					's' => flags.dotNL = !negated,
+					_ => flags.ungreedy = !negated,
+				}
+				sawFlag = true
+			} else if c == '-' && !negated {
+				negated = true
+				sawFlag = false
+			} else if (c == ':' || c == ')') && (!negated || sawFlag) {
+				if c == ')' {
+					self.flags = flags
+					return Ok(None)
+				}
+				return Ok(Some(self.groupBody(0, "", flags)?))
+			} else {
+				return Err(SyntaxError(InvalidPerlOp, self.pattern[start:self.pos]))
+			}
+		}
+		return Err(SyntaxError(InvalidPerlOp, self.pattern[start:self.pos]))
+	}
+
+	// groupBody reads a group's alternation, with the given flags, and its
+	// closing ). An index above 0 makes it a capturing group.
+	mut fn groupBody(index int, name string, flags Flags) Result<Node, SyntaxError> {
+		val outer = self.flags
+		self.flags = flags
+		val sub = self.alternation()?
+		if !self.more() {
+			return Err(SyntaxError(MissingParen, self.pattern))
+		}
+		self.pos++
+		self.flags = outer
+		if index > 0 {
+			return Ok(Capture(index, name, box(sub)))
+		}
+		return Ok(sub)
+	}
+
+	// literal is the node for the rune r.
+	fn literal(r rune) Node {
+		if self.flags.fold {
+			return Literal([minFoldRune(r)], true)
+		}
+		return Literal([r], false)
+	}
+
+	// atom reads anything but a group or a repetition.
+	mut fn atom() Result<Node, SyntaxError> {
+		val c = self.pattern[self.pos]
+		if c == '^' || c == '$' || c == '.' {
+			self.pos++
+			val m = self.flags.multiLine
+			if c == '^' {
+				return Ok(match m {
+					true => BeginLine,
+					false => BeginText,
+				})
+			}
+			if c == '$' {
+				return Ok(match m {
+					true => EndLine,
+					false => EndText,
+				})
+			}
+			return Ok(match self.flags.dotNL {
+				true => AnyChar,
+				false => AnyNotNL,
+			})
+		}
+		if c == '[' {
+			return self.class()
+		}
+		if c != '\\' {
+			return Ok(self.literal(self.nextRune()?))
+		}
+		if len(self.rest()) >= 2 {
+			val op = self.pattern[self.pos + 1]
+			if op == 'A' || op == 'z' || op == 'b' || op == 'B' {
+				self.pos += 2
+				return Ok(match op {
+					'A' => BeginText,
+					'z' => EndText,
+					'b' => WordBoundary,
+					_ => NoWordBoundary,
+				})
+			}
+			if op == 'C' {
+				// Any byte: not supported.
+				return Err(SyntaxError(InvalidEscape, self.pattern[self.pos:self.pos + 2]))
+			}
+		}
+		if val Some(class) = self.unicodeClass([])? {
+			return Ok(Class(class))
+		}
+		if val Some(class) = self.perlClass([]) {
+			return Ok(Class(class))
+		}
+		return Ok(self.literal(self.escape()?))
+	}
+
+	// quoted reads \Q...\E, whose text is literal, as a literal per rune.
+	mut fn quoted() Result<List<Node>, SyntaxError> {
+		self.pos += 2
+		val end = match strings.index(self.rest(), `\E`) {
+			Some(i) => self.pos + i,
+			None => len(self.pattern),
+		}
+		var lits List<Node> = []
+		for self.pos < end {
+			lits.push(self.literal(self.nextRune()?))
+		}
+		self.pos = min(end + 2, len(self.pattern))
+		return Ok(lits)
+	}
+
+	// escape reads an escape sequence for a single rune, such as \n,
+	// \x41 or \.
+	mut fn escape() Result<rune, SyntaxError> {
+		val start = self.pos
+		self.pos++
+		if !self.more() {
+			return Err(SyntaxError(TrailingBackslash, ""))
+		}
+		val c = self.nextRune()?
+		if c < utf8.runeSelf && !isAlnum(c) {
+			// Escaped punctuation is itself.
+			return Ok(c)
+		}
+		if '0' <= c && c <= '7' {
+			// Octal, with up to three digits. \1 to \7 alone would be
+			// backreferences, which are not supported.
+			if c == '0' || self.more() && isOctal(self.pattern[self.pos]) {
+				var r = c - '0'
+				for var i = 1; i < 3 && self.more() && isOctal(self.pattern[self.pos]); i++ {
+					r = r * 8 + rune(self.pattern[self.pos] - '0')
+					self.pos++
+				}
+				return Ok(r)
+			}
+		} else if c == 'x' && self.more() {
+			if val Some(r) = self.hexEscape()? {
+				return Ok(r)
+			}
+		} else {
+			match c {
+				'a' => return Ok('\a'),
+				'f' => return Ok('\f'),
+				'n' => return Ok('\n'),
+				'r' => return Ok('\r'),
+				't' => return Ok('\t'),
+				'v' => return Ok('\v'),
+				_ => {},
+			}
+		}
+		return Err(SyntaxError(InvalidEscape, self.pattern[start:self.pos]))
+	}
+
+	// hexEscape reads the digits of \x41 or \x{263a}, after the x: None
+	// if they are malformed.
+	mut fn hexEscape() Result<Option<rune>, SyntaxError> {
+		val c = self.nextRune()?
+		if c != '{' {
+			val x = unhex(c)
+			val y = unhex(self.nextRune()?)
+			if x < 0 || y < 0 {
+				return Ok(None)
+			}
+			return Ok(Some(x * 16 + y))
+		}
+		var r = rune(0)
+		var digits = 0
+		for {
+			if !self.more() {
+				return Ok(None)
+			}
+			val d = self.nextRune()?
+			if d == '}' {
+				if digits == 0 {
+					return Ok(None)
+				}
+				return Ok(Some(r))
+			}
+			val v = unhex(d)
+			if v < 0 {
+				return Ok(None)
+			}
+			r = r * 16 + v
+			if r > maxRune {
+				return Ok(None)
+			}
+			digits++
+		}
+		return Ok(None)
+	}
+
+	// class reads a bracketed character class.
+	mut fn class() Result<Node, SyntaxError> {
+		val whole = self.rest()
+		self.pos++
+		var negated = false
+		if self.more() && self.pattern[self.pos] == '^' {
+			negated = true
+			self.pos++
+		}
+		var class List<Range> = []
+		// ] is a literal as the first character.
+		var first = true
+		for first || !self.more() || self.pattern[self.pos] != ']' {
+			first = false
+			if self.at("[:") {
+				if val Some(c) = self.posixClass(class)? {
+					class = c
+					continue
+				}
+			}
+			if val Some(c) = self.unicodeClass(class)? {
+				class = c
+				continue
+			}
+			if val Some(c) = self.perlClass(class) {
+				class = c
+				continue
+			}
+			val start = self.pos
+			val lo = self.classChar(whole)?
+			var hi = lo
+			// [a-] is a and -.
+			val t = self.rest()
+			if len(t) >= 2 && t[0] == '-' && t[1] != ']' {
+				self.pos++
+				hi = self.classChar(whole)?
+				if hi < lo {
+					return Err(SyntaxError(InvalidCharRange, self.pattern[start:self.pos]))
+				}
+			}
+			if self.flags.fold {
+				class = addFoldedRange(class, lo, hi)
+			} else {
+				class = addRange(class, lo, hi)
+			}
+		}
+		self.pos++
+		class = clean(class)
+		if negated {
+			class = negate(class)
+		}
+		return Ok(Class(class))
+	}
+
+	// classChar reads a rune of a class, plain or escaped.
+	mut fn classChar(whole string) Result<rune, SyntaxError> {
+		if !self.more() {
+			return Err(SyntaxError(MissingBracket, whole))
+		}
+		if self.pattern[self.pos] == '\\' {
+			return self.escape()
+		}
+		return self.nextRune()
+	}
+
+	// posixClass reads a class like [:alpha:], adding it to class. It
+	// reads nothing and returns None if there is no :] to end it.
+	mut fn posixClass(class List<Range>) Result<Option<List<Range>>, SyntaxError> {
+		val end = match strings.index(self.rest()[2:], ":]") {
+			Some(i) => i + 4,
+			None => return Ok(None),
+		}
+		val name = self.rest()[:end]
+		val group = match posixGroups.get(name) {
+			Some(g) => g,
+			None => return Err(SyntaxError(InvalidCharRange, name)),
+		}
+		self.pos += end
+		return Ok(Some(self.addGroup(class, group)))
+	}
+
+	// perlClass reads a class like \d, adding it to class.
+	mut fn perlClass(class List<Range>) Option<List<Range>> {
+		val t = self.rest()
+		if len(t) < 2 || t[0] != '\\' {
+			return None
+		}
+		val group = perlGroups.get(t[:2])?
+		self.pos += 2
+		return Some(self.addGroup(class, group))
+	}
+
+	fn addGroup(class List<Range>, g Group) List<Range> {
+		var ranges = g.ranges
+		if self.flags.fold {
+			ranges = clean(addFoldedClass([], g.ranges))
+		}
+		if g.negated {
+			return addNegatedClass(class, ranges)
+		}
+		return addClass(class, ranges)
+	}
+
+	// unicodeClass reads a Unicode class like \pL or \p{Greek}, or its
+	// negation \PL or \p{^Greek}, adding it to class.
+	mut fn unicodeClass(class List<Range>) Result<Option<List<Range>>, SyntaxError> {
+		val s = self.rest()
+		if len(s) < 2 || s[0] != '\\' || s[1] != 'p' && s[1] != 'P' {
+			return Ok(None)
+		}
+		var negated = s[1] == 'P'
+		val c, size = utf8.decodeRuneInString(s[2:])
+		if c == utf8.runeError && size == 1 {
+			return Err(SyntaxError(InvalidUTF8, s[2:]))
+		}
+		var seq = s[:2 + size]
+		var name = s[2:2 + size]
+		if c == '{' {
+			val found = strings.indexByte(s, '}')
+			if found.isNone() {
+				checkUTF8(s)?
+				return Err(SyntaxError(InvalidCharRange, s))
+			}
+			val end = found.unwrap(0)
+			seq = s[:end + 1]
+			name = s[3:end]
+			checkUTF8(name)?
+		}
+		if name != "" && name[0] == '^' {
+			negated = !negated
+			name = name[1:]
+		}
+		val uc = match lookupUnicodeClass(name) {
+			Some(uc) => uc,
+			None => return Err(SyntaxError(InvalidCharRange, seq)),
+		}
+		self.pos += len(seq)
+		if uc.negated {
+			negated = !negated
+		}
+		var ranges = tableRanges(uc.table)
+		if self.flags.fold {
+			if val Some(fold) = uc.fold {
+				ranges = clean(addClass(ranges, tableRanges(fold)))
+			}
+		}
+		if negated {
+			return Ok(Some(addNegatedClass(class, ranges)))
+		}
+		return Ok(Some(addClass(class, ranges)))
+	}
+}
+
+// concat is the concatenation of items, with runs of literals joined.
+fn concat(items List<Node>) Node {
+	var out List<Node> = []
+	for item in items {
+		match item {
+			Concat(subs) => {
+				for sub in subs {
+					out = appendJoined(out, sub)
+				}
+			},
+			_ => out = appendJoined(out, item),
+		}
+	}
+	return match len(out) {
+		0 => Empty,
+		1 => out[0],
+		_ => Concat(out),
+	}
+}
+
+// appendJoined appends n, joining it to a literal before it of the same
+// case sensitivity.
+fn appendJoined(out List<Node>, n Node) List<Node> {
+	if val Literal(runes, fold) = n {
+		if val Some(Literal(prev, prevFold)) = out.last() {
+			if prevFold == fold {
+				// The literals are the parser's own, so prev can grow in
+				// place.
+				out[len(out) - 1] = Literal(append(prev, ...runes), fold)
+				return out
+			}
+		}
+	}
+	return append(out, n)
+}
+
+// alternate is the alternation of alts. Runs of alternatives that match
+// a single rune become one class.
+fn alternate(alts List<Node>) Node {
+	var flat List<Node> = []
+	for alt in alts {
+		match alt {
+			Alternate(subs) => flat = append(flat, ...subs),
+			_ => flat.push(alt),
+		}
+	}
+	var out List<Node> = []
+	var i = 0
+	for i < len(flat) {
+		var j = i
+		for j < len(flat) && singleRune(flat[j]) {
+			j++
+		}
+		if j - i >= 2 {
+			var class List<Range> = []
+			for n in flat[i:j] {
+				class = addSingleRune(class, n)
+			}
+			out.push(Class(clean(class)))
+			i = j
+		} else {
+			out.push(flat[i])
+			i++
+		}
+	}
+	return match len(out) {
+		0 => NoMatch,
+		1 => out[0],
+		_ => Alternate(out),
+	}
+}
+
+// singleRune reports whether n always matches exactly one rune.
+fn singleRune(n Node) bool {
+	return match n {
+		Literal(runes, _) => len(runes) == 1,
+		Class | AnyChar | AnyNotNL => true,
+		_ => false,
+	}
+}
+
+fn addSingleRune(class List<Range>, n Node) List<Range> {
+	return match n {
+		Literal(runes, fold) => addLiteral(class, runes[0], fold),
+		Class(ranges) => addClass(class, ranges),
+		AnyChar => addRange(class, 0, maxRune),
+		AnyNotNL => addRange(addRange(class, 0, '\n' - 1), '\n' + 1, maxRune),
+		_ => class,
+	}
+}
+
+// repeatIsValid reports whether the repetitions nested in n, multiplied
+// together, repeat nothing more than n times.
+fn repeatIsValid(n Node, limit int) bool {
+	var limit = limit
+	if val Repeat(_, min, max, _) = n {
+		var m = max
+		if m == 0 {
+			return true
+		}
+		if m < 0 {
+			m = min
+		}
+		if m > limit {
+			return false
+		}
+		if m > 0 {
+			limit /= m
+		}
+	}
+	for sub in children(n) {
+		if !repeatIsValid(sub, limit) {
+			return false
+		}
+	}
+	return true
+}
+
+// children returns the nodes directly under n.
+fn children(n Node) List<Node> {
+	return match n {
+		Capture(_, _, sub) => [*sub],
+		Star(sub, _) => [*sub],
+		Plus(sub, _) => [*sub],
+		Quest(sub, _) => [*sub],
+		Repeat(sub, _, _, _) => [*sub],
+		Concat(subs) => subs,
+		Alternate(subs) => subs,
+		_ => [],
+	}
+}
+
+// height is the depth of the tree under n.
+fn height(n Node) int {
+	var h = 1
+	for sub in children(n) {
+		h = max(h, 1 + height(sub))
+	}
+	return h
+}
+
+// size estimates the length of n's program, pessimistically.
+fn size(n Node) i64 {
+	val s = match n {
+		Literal(runes, _) => i64(len(runes)),
+		Capture(_, _, sub) => 2 + size(*sub),
+		Star(sub, _) => 2 + size(*sub),
+		Plus(sub, _) => 1 + size(*sub),
+		Quest(sub, _) => 1 + size(*sub),
+		Concat(subs) => sumSizes(subs),
+		Alternate(subs) => sumSizes(subs) + i64(len(subs)) - 1,
+		Repeat(sub, min, max, _) => repeatSize(size(*sub), min, max),
+		_ => i64(1),
+	}
+	return max(1, s)
+}
+
+fn sumSizes(subs List<Node>) i64 {
+	var s = i64(0)
+	for sub in subs {
+		s += size(sub)
+	}
+	return s
+}
+
+fn repeatSize(sub i64, min int, max int) i64 {
+	if max == -1 {
+		if min == 0 {
+			return 2 + sub // x*
+		}
+		return 1 + i64(min) * sub // xxx+
+	}
+	return i64(max) * sub + i64(max - min) // xx(x(x)?)?
+}
+
+fn checkUTF8(s string) Result<void, SyntaxError> {
+	var i = 0
+	for i < len(s) {
+		val c, size = utf8.decodeRuneInString(s[i:])
+		if c == utf8.runeError && size == 1 {
+			return Err(SyntaxError(InvalidUTF8, s[i:]))
+		}
+		i += size
+	}
+	return Ok()
+}
+
+// isValidCaptureName reports whether name is [A-Za-z0-9_]+.
+fn isValidCaptureName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for c in name {
+		if c != '_' && !isAlnum(c) {
+			return false
+		}
+	}
+	return true
+}
+
+fn isAlnum(c rune) bool {
+	return '0' <= c && c <= '9' || 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z'
+}
+
+fn isOctal(c u8) bool { return '0' <= c && c <= '7' }
+
+fn unhex(c rune) rune {
+	if '0' <= c && c <= '9' {
+		return c - '0'
+	}
+	if 'a' <= c && c <= 'f' {
+		return c - 'a' + 10
+	}
+	if 'A' <= c && c <= 'F' {
+		return c - 'A' + 10
+	}
+	return -1
+}

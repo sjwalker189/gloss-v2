@@ -14,12 +14,18 @@
 //
 //	struct Version { pub major int; pub minor int }
 //	val v = version.captures<Version>("v1.27")   // Some(Version(1, 27))
+//
+// A pattern is parsed (parse.gl), simplified and compiled to a program
+// for a Thompson-style machine (compile.gl), and run by a backtracker
+// when the program and text are small, or by a Pike VM (exec.gl).
 package regex
 
 import (
 	"golang/reflect"
-	"golang/regexp"
+	"strings"
 	"text"
+	"unicode"
+	"unicode/utf8"
 )
 
 // An Error says why a pattern isn't valid.
@@ -35,56 +41,57 @@ pub enum Error {
 
 // compile reads pattern as a regular expression.
 pub fn compile(pattern string) Result<Regex, Error> {
-	val re, err = regexp.compile(pattern)
-	if err != nil {
-		var msg = err.error()
-		if val Some((_, after)) = text.cut(msg, ": ") {
-			msg = after
-		}
-		return Err(Syntax(pattern, msg))
+	val parsed = match parse(pattern) {
+		Ok(p) => p,
+		Err(e) => return Err(Syntax(pattern, e.message())),
 	}
-	return Ok(Regex(re))
+	var prog = compileProg(parsed)
+	return Ok(Regex(pattern, &prog, parsed.names))
 }
 
 // must reads pattern as a regular expression, and panics if it isn't
 // valid: for patterns written in the program, where a bad one is a bug.
 pub fn must(pattern string) Regex {
-	switch compile(pattern) {
-	case Ok(r):
-		return r
-	case Err(e):
-		panic(e.error())
+	return match compile(pattern) {
+		Ok(r) => r,
+		Err(e) => panic(e.error()),
 	}
-	panic("unreachable")
 }
 
 // quote returns s with the regular expression metacharacters escaped, to
 // match s literally.
-pub fn quote(s string) string { return regexp.quoteMeta(s) }
+pub fn quote(s string) string {
+	var b []u8
+	for i in len(s) {
+		if strings.indexByte(`\.+*?()|[]{}^$`, s[i]).isSome() {
+			b = append(b, '\\')
+		}
+		b = append(b, s[i])
+	}
+	return string(b)
+}
 
 // A compiled regular expression. It is safe to use from many tasks.
 pub struct Regex {
-	re *regexp.Regexp
+	pattern string
+	prog    *Prog
+	// names are the groups' names, "" for unnamed ones; the whole match
+	// is group 0.
+	names List<string>
 
 	// matches reports whether the pattern matches somewhere in s.
-	pub fn matches(s string) bool { return self.re.matchString(s) }
+	pub fn matches(s string) bool {
+		return execute(self.prog, Search(text: s, pos: 0, slots: 0)).isSome()
+	}
 
 	// matchesAll reports whether the pattern matches all of s.
 	pub fn matchesAll(s string) bool {
-		return self.wholeMatch(s)
-	}
-
-	fn wholeMatch(s string) bool {
-		val anchored = regexp.mustCompile(`^(?:` + self.re.string() + `)$`)
-		return anchored.matchString(s)
+		return execute(self.prog, Search(text: s, pos: 0, anchored: true, toEnd: true, slots: 0)).isSome()
 	}
 
 	// find returns the first match in s.
 	pub fn find(s string) Option<Match> {
-		val loc = self.re.findStringSubmatchIndex(s)
-		if loc == nil {
-			return None
-		}
+		val loc = execute(self.prog, Search(text: s, pos: 0, slots: self.prog.slots))?
 		return Some(self.matchOf(s, loc))
 	}
 
@@ -92,10 +99,35 @@ pub struct Regex {
 	pub fn findAll(s string) Seq<Match> {
 		val r = self
 		return fn(yield fn(Match) bool) {
-			for loc in r.re.findAllStringSubmatchIndex(s, -1) {
-				if !yield(r.matchOf(s, loc)) {
-					return
+			r.eachMatch(s, r.prog.slots, loc => yield(r.matchOf(s, loc)))
+		}
+	}
+
+	// eachMatch calls f with the capture slots of each match in s, left
+	// to right, until it returns false. An empty match right after
+	// another match doesn't count.
+	fn eachMatch(s string, slots int, f fn(List<int>) bool) {
+		var pos = 0
+		var prevEnd = -1
+		for pos <= len(s) {
+			val loc = match execute(self.prog, Search(text: s, pos: pos, slots: slots)) {
+				Some(loc) => loc,
+				None => return,
+			}
+			var accept = true
+			if loc[1] == pos {
+				// An empty match: move on a rune.
+				if loc[0] == prevEnd {
+					accept = false
 				}
+				val _, width = decodeAt(s, pos)
+				pos += max(width, 1)
+			} else {
+				pos = loc[1]
+			}
+			prevEnd = loc[1]
+			if accept && !f(loc) {
+				return
 			}
 		}
 	}
@@ -125,8 +157,89 @@ pub struct Regex {
 	}
 
 	// replace returns s with each match replaced by with, in which $name
-	// and ${name} (or $1) stand for groups.
-	pub fn replace(s string, with string) string { return self.re.replaceAllString(s, with) }
+	// and ${name} (or $1) stand for groups, and $$ for $.
+	pub fn replace(s string, with string) string {
+		var slots = 2
+		if strings.contains(with, "$") {
+			slots = self.prog.slots
+		}
+		var b []u8
+		var lastEnd = 0
+		var pos = 0
+		for pos <= len(s) {
+			val loc = match execute(self.prog, Search(text: s, pos: pos, slots: slots)) {
+				Some(loc) => loc,
+				None => return string(append(b, s[lastEnd:]...)),
+			}
+			b = append(b, s[lastEnd:loc[0]]...)
+			// An empty match right after another isn't replaced.
+			if loc[1] > lastEnd || loc[0] == 0 {
+				b = self.expand(b, with, s, loc)
+			}
+			lastEnd = loc[1]
+			// Move on at least a rune.
+			val _, width = decodeAt(s, pos)
+			if pos + width > loc[1] {
+				pos += width
+			} else if pos + 1 > loc[1] {
+				pos++
+			} else {
+				pos = loc[1]
+			}
+		}
+		return string(append(b, s[lastEnd:]...))
+	}
+
+	// expand appends template to b, with its $ references to the groups
+	// of the match loc in s filled in.
+	fn expand(b []u8, template string, s string, loc List<int>) []u8 {
+		var b = b
+		var rest = template
+		for {
+			val before, after = match strings.cut(rest, "$") {
+				Some(parts) => parts,
+				None => return append(b, rest...),
+			}
+			b = append(b, before...)
+			if strings.hasPrefix(after, "$") {
+				b = append(b, '$')
+				rest = after[1:]
+				continue
+			}
+			match groupReference(after) {
+				Some((name, next)) => {
+					b = append(b, self.groupText(name, s, loc)...)
+					rest = next
+				},
+				None => {
+					// Not a reference: the $ is itself.
+					b = append(b, '$')
+					rest = after
+				},
+			}
+		}
+		return b
+	}
+
+	// groupText is the text of the group a reference names, by number or
+	// name: "" if there is no such group or it took no part.
+	fn groupText(name string, s string, loc List<int>) string {
+		var index = -1
+		if val Some(n) = groupNumber(name) {
+			index = n
+		} else {
+			for i, n in self.names {
+				if n == name && 2 * i + 1 < len(loc) && loc[2 * i] >= 0 {
+					index = i
+					break
+				}
+			}
+		}
+		if index < 0 || 2 * index + 1 >= len(loc) || loc[2 * index] < 0 {
+			return ""
+		}
+		return s[loc[2 * index]:loc[2 * index + 1]]
+	}
 
 	// replaceWith returns s with each match replaced by what f returns
 	// for it.
@@ -144,20 +257,31 @@ pub struct Regex {
 
 	// split returns the parts of s between matches.
 	pub fn split(s string) Seq<string> {
-		val parts = self.re.split(s, -1)
-		return fn(yield fn(string) bool) {
-			for p in parts {
-				if !yield(p) {
-					return
+		var parts List<string> = []
+		if self.pattern != "" && s == "" {
+			parts.push("")
+		} else {
+			var start = 0
+			var end = 0
+			self.eachMatch(s, 2, loc => {
+				end = loc[0]
+				if loc[1] != 0 {
+					parts.push(s[start:end])
 				}
+				start = loc[1]
+				return true
+			})
+			if end != len(s) {
+				parts.push(s[start:])
 			}
 		}
+		return parts.iter()
 	}
 
 	// groupNames returns the names of the pattern's named groups.
 	pub fn groupNames() List<string> {
 		var out List<string> = []
-		for n in self.re.subexpNames() {
+		for n in self.names {
 			if n != "" {
 				out.push(n)
 			}
@@ -166,11 +290,57 @@ pub struct Regex {
 	}
 
 	// string returns the pattern.
-	pub fn string() string { return self.re.string() }
+	pub fn string() string { return self.pattern }
 
-	fn matchOf(s string, loc []int) Match {
-		return Match(text: s[loc[0]:loc[1]], start: loc[0], end: loc[1], src: s, loc: loc, names: self.re.subexpNames())
+	fn matchOf(s string, loc List<int>) Match {
+		return Match(text: s[loc[0]:loc[1]], start: loc[0], end: loc[1], src: s, loc: loc, names: self.names)
 	}
+}
+
+// groupReference reads the name after a $ in a replacement, a run of
+// letters, digits and _ that may be in braces, and returns it and the
+// text after it.
+fn groupReference(s string) Option<(string, string)> {
+	var t = s
+	val braced = strings.hasPrefix(t, "{")
+	if braced {
+		t = t[1:]
+	}
+	var i = 0
+	for i < len(t) {
+		val r, size = utf8.decodeRuneInString(t[i:])
+		if !unicode.isLetter(r) && !unicode.isDigit(r) && r != '_' {
+			break
+		}
+		i += size
+	}
+	if i == 0 {
+		return None
+	}
+	val name = t[:i]
+	if braced {
+		if i >= len(t) || t[i] != '}' {
+			return None
+		}
+		i++
+	}
+	return Some((name, t[i:]))
+}
+
+// groupNumber reads a group reference made of digits, with no leading
+// zero.
+fn groupNumber(name string) Option<int> {
+	if len(name) > 1 && name[0] == '0' {
+		return None
+	}
+	var n = 0
+	for i in len(name) {
+		if name[i] < '0' || name[i] > '9' || n >= 100_000_000 {
+			return None
+		}
+		n = n * 10 + int(name[i] - '0')
+	}
+	return Some(n)
 }
 
 fn setField(f reflect.Value, g Option<string>) bool {
@@ -206,10 +376,12 @@ pub struct Match {
 	pub text string
 	// start and end are its byte offsets in the text searched.
 	pub start int
-	pub end int
-	src string
-	loc []int
-	names []string
+	pub end   int
+	src       string
+	// loc holds the start and end of each group, -1 for one that took
+	// no part.
+	loc   List<int>
+	names List<string>
 
 	// group returns the text of the named group, if it took part.
 	pub fn group(name string) Option<string> {
@@ -224,17 +396,17 @@ pub struct Match {
 	// groupAt returns the text of group i (0 is the whole match), if it
 	// took part.
 	pub fn groupAt(i int) Option<string> {
-		if i < 0 || 2*i+1 >= len(self.loc) || self.loc[2*i] < 0 {
+		if i < 0 || 2 * i + 1 >= len(self.loc) || self.loc[2 * i] < 0 {
 			return None
 		}
-		return Some(self.src[self.loc[2*i]:self.loc[2*i+1]])
+		return Some(self.src[self.loc[2 * i]:self.loc[2 * i + 1]])
 	}
 
 	// groups returns the texts of the numbered groups, "" for one that
 	// didn't take part.
 	pub fn groups() List<string> {
 		var out List<string> = []
-		for var i = 1; 2*i+1 < len(self.loc); i++ {
+		for var i = 1; 2 * i + 1 < len(self.loc); i++ {
 			out.push(self.groupAt(i).unwrap(""))
 		}
 		return out

@@ -1,0 +1,433 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regex
+
+import (
+	"strings"
+	"unicode/utf8"
+)
+
+// A Search is one run of a program over a text.
+struct Search {
+	text     string
+	pos      int  // where to start looking
+	anchored bool // match only at pos
+	toEnd    bool // the match must run to the end of the text
+	slots    int  // how many capture slots to fill: 0 to only ask whether
+}
+
+// execute returns the capture slots of the first match (leftmost, and of
+// the matches there, the one the pattern prefers), -1 for groups that
+// took no part; or None if there is no match.
+fn execute(p *Prog, s Search) Option<List<int>> {
+	val cond = p.cond?
+	if len(s.text) < p.minLen || cond & atBeginText != 0 && s.pos != 0 {
+		return None
+	}
+	if len(p.insts) <= maxBacktrackProg && len(s.text) - s.pos < maxBacktrackBits / len(p.insts) {
+		return backtrack(p, s, cond)
+	}
+	var m = Machine(prog: p, search: s, pool: [], matched: false, matchcap: unset(s.slots))
+	if !m.run(cond) {
+		return None
+	}
+	return Some(m.matchcap)
+}
+
+// unset is n capture slots, all -1.
+fn unset(n int) List<int> {
+	var caps = List<int>(make([]int, n))
+	for i in n {
+		caps[i] = -1
+	}
+	return caps
+}
+
+// decodeAt returns the rune at pos and its width: -1 and 0 at the end.
+fn decodeAt(text string, pos int) (rune, int) {
+	if pos >= len(text) {
+		return -1, 0
+	}
+	val c = text[pos]
+	if c < utf8.runeSelf {
+		return rune(c), 1
+	}
+	return utf8.decodeRuneInString(text[pos:])
+}
+
+// positionAt is the position before the byte at pos.
+fn positionAt(text string, pos int) Position {
+	var before = rune(-1)
+	if pos > 0 {
+		val r, _ = utf8.decodeLastRuneInString(text[:pos])
+		before = r
+	}
+	val after, _ = decodeAt(text, pos)
+	return Position(before, after)
+}
+
+// The Pike VM: it runs every thread of the program in step over the
+// text, in time linear in its length.
+
+// A Thread is a path through the program, and its captures so far.
+struct Thread {
+	pc   int
+	caps List<int>
+}
+
+struct Entry {
+	pc     int
+	thread ?*Thread
+}
+
+// A Queue is the threads at one position, in order of preference, as a
+// sparse set of their instructions.
+struct Queue {
+	sparse List<int>
+	dense  List<Entry>
+
+	fn contains(pc int) bool {
+		val j = self.sparse[pc]
+		return j < len(self.dense) && self.dense[j].pc == pc
+	}
+}
+
+fn newQueue(n int) Queue {
+	return Queue(List<int>(make([]int, n)), List<Entry>(make([]Entry, 0, n)))
+}
+
+struct Machine {
+	prog     *Prog
+	search   Search
+	pool     List<*Thread> // threads to reuse
+	matched  bool
+	matchcap List<int>
+
+	mut fn alloc() *Thread {
+		if val Some(t) = self.pool.pop() {
+			return t
+		}
+		return &Thread(0, List<int>(make([]int, len(self.matchcap))))
+	}
+
+	// run looks for a match, starting at the search's position.
+	mut fn run(cond Conditions) bool {
+		val text = self.search.text
+		val start = self.search.pos
+		// Whether threads can start only at the first position.
+		val anchored = self.search.anchored || cond & atBeginText != 0
+		val prefix = self.prog.prefix
+		var q0 = newQueue(len(self.prog.insts))
+		var q1 = newQueue(len(self.prog.insts))
+		var runq = &q0
+		var nextq = &q1
+		var pos = start
+		var r, width = decodeAt(text, pos)
+		var r1, width1 = decodeAt(text, pos + width)
+		var at = positionAt(text, pos)
+		for {
+			if len(runq.dense) == 0 {
+				if anchored && pos != start || self.matched {
+					break
+				}
+				if !anchored && prefix != "" && r != self.prog.prefixRune() {
+					// Skip to where the prefix next appears.
+					match strings.index(text[pos:], prefix) {
+						Some(skip) => pos += skip,
+						None => return false,
+					}
+					r, width = decodeAt(text, pos)
+					r1, width1 = decodeAt(text, pos + width)
+					at = positionAt(text, pos)
+				}
+			}
+			if !self.matched && (!anchored || pos == start) {
+				if len(self.matchcap) > 0 {
+					self.matchcap[0] = pos
+				}
+				_ = self.add(runq, self.prog.start, pos, self.matchcap, at, None)
+			}
+			at = Position(r, r1)
+			self.step(runq, nextq, pos, pos + width, r, at)
+			if width == 0 || len(self.matchcap) == 0 && self.matched {
+				break
+			}
+			pos += width
+			r = r1
+			width = width1
+			if r >= 0 {
+				r1, width1 = decodeAt(text, pos + width)
+			}
+			val q = runq
+			runq = nextq
+			nextq = q
+		}
+		return self.matched
+	}
+
+	// step advances the threads of runq over the rune c at pos, adding
+	// the ones that consume it to nextq.
+	mut fn step(runq *Queue, nextq *Queue, pos int, nextPos int, c rune, next Position) {
+		var j = 0
+		for j < len(runq.dense) {
+			val e = runq.dense[j]
+			j++
+			val t = match e.thread {
+				Some(t) => t,
+				None => continue,
+			}
+			val i = &self.prog.insts[t.pc]
+			var keep ?*Thread = Some(t)
+			if i.op == Done {
+				if !self.search.toEnd || pos == len(self.search.text) {
+					if len(t.caps) > 0 {
+						t.caps[1] = pos
+						copy(self.matchcap, t.caps)
+					}
+					// The threads after this one are less preferred: drop
+					// them.
+					for rest in runq.dense[j:] {
+						if val Some(u) = rest.thread {
+							self.pool.push(u)
+						}
+					}
+					runq.dense = runq.dense[:0]
+					self.matched = true
+				}
+			} else if i.matchRune(c) {
+				keep = self.add(nextq, i.out, nextPos, t.caps, next, Some(t))
+			}
+			if val Some(u) = keep {
+				self.pool.push(u)
+			}
+		}
+		runq.dense = runq.dense[:0]
+	}
+
+	// add adds the thread at pc to q, following the instructions that
+	// consume nothing, with caps its captures. It uses t for the thread
+	// if it can, returning it if not.
+	mut fn add(q *Queue, pc int, pos int, caps List<int>, at Position, t ?*Thread) ?*Thread {
+		var pc = pc
+		var t = t
+		for pc != 0 && !q.contains(pc) {
+			val j = len(q.dense)
+			q.dense.push(Entry(pc, None))
+			q.sparse[pc] = j
+			val i = &self.prog.insts[pc]
+			match i.op {
+				Fail => return t,
+				Split => {
+					t = self.add(q, i.out, pos, caps, at, t)
+					pc = i.arg
+				},
+				Assert => {
+					if !at.satisfies(Conditions(i.arg)) {
+						return t
+					}
+					pc = i.out
+				},
+				Nop => pc = i.out,
+				Save => {
+					if i.arg >= len(caps) {
+						pc = i.out
+					} else {
+						val old = caps[i.arg]
+						caps[i.arg] = pos
+						_ = self.add(q, i.out, pos, caps, at, None)
+						caps[i.arg] = old
+						return t
+					}
+				},
+				_ => {
+					// Done, or a rune instruction: a thread waits here.
+					val th = match t {
+						Some(th) => th,
+						None => self.alloc(),
+					}
+					th.pc = pc
+					copy(th.caps, caps)
+					q.dense[j].thread = Some(th)
+					return None
+				},
+			}
+		}
+		return t
+	}
+}
+
+// The backtracker: a depth-first search that remembers the states it
+// has tried, so it too is linear, but in the text's length times the
+// program's. It is fast for small programs and texts.
+
+const (
+	maxBacktrackProg = 500
+	maxBacktrackBits = 256 * 1024
+)
+
+struct Job {
+	pc  int
+	pos int
+	// arg is set for the second half of a Split, and for restoring a
+	// capture slot, whose old value pos then holds.
+	arg bool
+}
+
+struct Backtracker {
+	prog     *Prog
+	text     string
+	base     int // where the search starts: it visits nothing before
+	toEnd    bool
+	caps     List<int>
+	matchcap List<int>
+	jobs     List<Job>
+	// visited has a bit per position from base and instruction, grown as
+	// the search reaches further, so a short match costs little however
+	// long the text.
+	visited List<u32>
+
+	mut fn shouldVisit(pc int, pos int) bool {
+		val n = (pos - self.base) * len(self.prog.insts) + pc
+		val w = n >> 5
+		if w >= len(self.visited) {
+			val grown = max(w + 1, 2 * len(self.visited), 16)
+			self.visited = append(self.visited, ...make([]u32, grown - len(self.visited)))
+		}
+		val bit = u32(1) << u32(n & 31)
+		if self.visited[w] & bit != 0 {
+			return false
+		}
+		self.visited[w] |= bit
+		return true
+	}
+
+	mut fn push(pc int, pos int, arg bool) {
+		if self.prog.insts[pc].op != Fail && (arg || self.shouldVisit(pc, pos)) {
+			self.jobs.push(Job(pc, pos, arg))
+		}
+	}
+
+	// try looks for a match starting at pos.
+	mut fn try(pos int) bool {
+		self.push(self.prog.start, pos, false)
+		for len(self.jobs) > 0 {
+			val job = self.jobs[len(self.jobs) - 1]
+			self.jobs = self.jobs[:len(self.jobs) - 1]
+			var pc = job.pc
+			var pos = job.pos
+			var arg = job.arg
+			// The job's first state was marked when it was pushed.
+			var check = false
+			for {
+				if check && !self.shouldVisit(pc, pos) {
+					break
+				}
+				check = true
+				val i = &self.prog.insts[pc]
+				var goOn = true
+				match i.op {
+					Fail => goOn = false,
+					Split => {
+						if arg {
+							arg = false
+							pc = i.arg
+						} else {
+							self.push(pc, pos, true)
+							pc = i.out
+						}
+					},
+					Save => {
+						if arg {
+							self.caps[i.arg] = pos
+							goOn = false
+						} else {
+							if i.arg < len(self.caps) {
+								// Come back to restore the slot.
+								self.push(pc, self.caps[i.arg], true)
+								self.caps[i.arg] = pos
+							}
+							pc = i.out
+						}
+					},
+					Assert => {
+						if positionAt(self.text, pos).satisfies(Conditions(i.arg)) {
+							pc = i.out
+						} else {
+							goOn = false
+						}
+					},
+					Nop => pc = i.out,
+					Done => {
+						if !self.toEnd || pos == len(self.text) {
+							if len(self.caps) > 1 {
+								self.caps[1] = pos
+							}
+							copy(self.matchcap, self.caps)
+							return true
+						}
+						goOn = false
+					},
+					_ => {
+						val r, width = decodeAt(self.text, pos)
+						if i.matchRune(r) {
+							pos += width
+							pc = i.out
+						} else {
+							goOn = false
+						}
+					},
+				}
+				if !goOn {
+					break
+				}
+			}
+		}
+		return false
+	}
+}
+
+fn backtrack(p *Prog, s Search, cond Conditions) Option<List<int>> {
+	var b = Backtracker(
+		prog: p,
+		text: s.text,
+		base: s.pos,
+		toEnd: s.toEnd,
+		caps: unset(s.slots),
+		matchcap: unset(s.slots),
+		jobs: List<Job>(make([]Job, 0, 32)),
+		// Enough for the whole text when it is short.
+		visited: List<u32>(make([]u32, min((len(p.insts) * (len(s.text) - s.pos + 1) + 31) / 32, 256))),
+	)
+	var pos = s.pos
+	if s.anchored || cond & atBeginText != 0 {
+		if s.slots > 0 {
+			b.caps[0] = pos
+		}
+		if !b.try(pos) {
+			return None
+		}
+		return Some(b.matchcap)
+	}
+	for pos <= len(s.text) {
+		if p.prefix != "" {
+			match strings.index(s.text[pos:], p.prefix) {
+				Some(skip) => pos += skip,
+				None => return None,
+			}
+		}
+		if s.slots > 0 {
+			b.caps[0] = pos
+		}
+		if b.try(pos) {
+			return Some(b.matchcap)
+		}
+		val _, width = decodeAt(s.text, pos)
+		if width == 0 {
+			return None
+		}
+		pos += width
+	}
+	return None
+}
