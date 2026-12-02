@@ -1,0 +1,310 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package idiom rewrites translated code into Gloss that Gloss's own
+// rules accept (glosstool idiom): it checks each package as if it had no
+// exemption (types.strictPkg), and fixes what the errors point at, in
+// rewrites that keep the code valid by the rules it is checked by today.
+//
+//	glosstool idiom [-w] [-pass p,...] packages...
+//
+// Passes:
+//
+//	params  a parameter assigned to is copied first: var p = p
+package idiom
+
+import (
+	"../check"
+	"../cst"
+	"../importer"
+	"../types"
+	"bytes"
+	"fmt"
+	"golang/io"
+	"golang/os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+)
+
+// An Edit inserts text at an offset of a file.
+struct Edit {
+	off  u32
+	text string
+}
+
+// A Pkg is a package to rewrite.
+struct Pkg {
+	path  string
+	dir   string
+	files List<string> // names in dir
+}
+
+// run is glosstool idiom's main.
+pub fn run(args List<string>) int {
+	var write = false
+	var passes = ["params"]
+	var patterns List<string>
+	var i = 0
+	for i < len(args) {
+		val a = args[i]
+		if a == "-w" {
+			write = true
+		} else if a == "-pass" && i + 1 < len(args) {
+			passes = strings.split(args[i + 1], ",")
+			i++
+		} else {
+			patterns.push(a)
+		}
+		i++
+	}
+	if len(patterns) == 0 {
+		fmt.fprintln(os.stderr, "usage: glosstool idiom [-w] [-pass p,...] packages...")
+		return 2
+	}
+	val exports = exportFiles(patterns)
+	var total = 0
+	var fixed = 0
+	for p in targets(patterns) {
+		val n, f = rewrite(p, exports, passes, write)
+		total += n
+		fixed += f
+	}
+	fmt.printf("%d errors by Gloss's rules, %d fixed\n", total, fixed)
+	return 0
+}
+
+// glossList runs the gloss command's list with args.
+fn glossList(args List<string>) string {
+	val root = goroot()
+	val cmd = exec.command(filepath.join(root, "bin", "gloss"), ...["list"].concat(args))
+	cmd.Env = os.environ().concat(["GLOSSROOT=" + root])
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = os.stderr
+	_ = cmd.run()
+	return out.string()
+}
+
+// goroot returns the Gloss tree: GLOSSROOT, else the tree glosstool was
+// built in.
+fn goroot() string {
+	if val r = os.getenv("GLOSSROOT"); r != "" {
+		return r
+	}
+	return runtime.GOROOT()
+}
+
+// exportFiles returns the export data files of the packages patterns
+// name and of their dependencies, by import path.
+fn exportFiles(patterns List<string>) Map<string, string> {
+	var out Map<string, string> = {}
+	for line in strings.split(glossList(["-e", "-deps", "-export", "-f", "{{.ImportPath}}\t{{.Export}}"].concat(patterns)), "\n") {
+		if val Some((path, file)) = strings.cut(line, "\t") {
+			if file != "" {
+				out[path] = file
+			}
+		}
+	}
+	return out
+}
+
+// targets returns the packages patterns name.
+fn targets(patterns List<string>) List<Pkg> {
+	var out List<Pkg>
+	for line in strings.split(glossList(["-e", "-f", "{{.ImportPath}}\t{{.Dir}}\t{{.GoFiles}}"].concat(patterns)), "\n") {
+		val parts = strings.split(line, "\t")
+		if len(parts) != 3 {
+			continue
+		}
+		// [a.gl b.gl]
+		val files = strings.fields(strings.trim(parts[2], "[]"))
+		if len(files) == 0 {
+			continue
+		}
+		out.push(Pkg(path: parts[0], dir: parts[1], files: files))
+	}
+	return out
+}
+
+// rewrite checks the package by Gloss's rules and fixes what the passes
+// can, writing the files if write. It returns the errors and the fixes.
+fn rewrite(p Pkg, exports Map<string, string>, passes List<string>, write bool) (int, int) {
+	var files List<*check.File>
+	var srcs List<string>
+	for name in p.files {
+		val path = filepath.join(p.dir, name)
+		match os.readFile(path) {
+			Ok(b) => {
+				val f = check.parseFile(path, string(b))
+				f.dir = p.dir
+				files.push(f)
+				srcs.push(string(b))
+			},
+			Err(e) => {
+				fmt.fprintln(os.stderr, e)
+				return 0, 0
+			},
+		}
+	}
+	val imp = importer.newImporterWith((path string) => {
+		match exports.get(path) {
+			Some(file) => match os.open(file) {
+				Ok(r) => return Ok<io.ReadCloser, error>(r),
+				Err(e) => return Err<io.ReadCloser, error>(e),
+			},
+			None => return Err<io.ReadCloser, error>(fmt.errorf("no export data for %q", path)),
+		}
+	})
+	types.strictPkg = p.path
+	val _, _, diags = check.checkPackage(p.path, files, imp)
+	types.strictPkg = ""
+	var edits List<List<Edit>> = files.map(_ => List<Edit>([])).collect()
+	var fixed = 0
+	for d in diags {
+		var fi = -1
+		for k, f in files {
+			if f.name == d.pos.file {
+				fi = k
+			}
+		}
+		if fi < 0 {
+			continue
+		}
+		val off = offsetOf(srcs[fi], d.pos.line, d.pos.col)
+		if passes.contains("params") {
+			if val Some(e) = paramFix(files[fi], srcs[fi], off, d.msg) {
+				if !edits[fi].any(x => x.off == e.off && x.text == e.text) {
+					edits[fi].push(e)
+				}
+				fixed++
+				continue
+			}
+		}
+	}
+	for fi, f in files {
+		if len(edits[fi]) == 0 {
+			continue
+		}
+		val out = apply(srcs[fi], edits[fi])
+		if write {
+			_ = os.writeFile(f.name, []byte(out), 0o666)
+		} else {
+			fmt.printf("%s: %d edits\n", f.name, len(edits[fi]))
+		}
+	}
+	fmt.printf("%s: %d errors, %d fixed\n", p.path, len(diags), fixed)
+	return len(diags), fixed
+}
+
+// offsetOf returns the offset of the 1-based line and column in src.
+fn offsetOf(src string, line, col int) u32 {
+	var l = 1
+	var i = 0
+	for i < len(src) && l < line {
+		if src[i] == '\n' {
+			l++
+		}
+		i++
+	}
+	return u32(i + col - 1)
+}
+
+// apply returns src with the edits made.
+fn apply(src string, edits List<Edit>) string {
+	var sorted = edits
+	sorted.sort((a Edit, b Edit) => int(a.off) - int(b.off))
+	var b strings.Builder
+	var at u32 = 0
+	for e in sorted {
+		b.writeString(src[at:e.off])
+		b.writeString(e.text)
+		at = e.off
+	}
+	b.writeString(src[at:])
+	return b.string()
+}
+
+// paramFix fixes "cannot assign to x: parameter p is immutable": the
+// function that declares p copies it first (var p = p), at the start of
+// its body.
+fn paramFix(f *check.File, src string, off u32, msg string) ?Edit {
+	val i = strings.index(msg, ": parameter ").unwrap(-1)
+	if i < 0 || !strings.hasSuffix(msg, " is immutable") {
+		return None
+	}
+	val name = strings.trimSuffix(msg[i + len(": parameter "):], " is immutable")
+	// The innermost function around off that declares name.
+	var n = nodeAt(f.tree.root(), off)
+	for {
+		val k = n.kind()
+		if k == cst.NodeKind.FnDecl || k == cst.NodeKind.FnLit || k == cst.NodeKind.ArrowFn {
+			if declaresParam(n, name) {
+				return bodyInsert(n, src, `var ${name} = ${name}`)
+			}
+		}
+		match n.parent() {
+			Some(p) => n = p,
+			None => return None,
+		}
+	}
+}
+
+// nodeAt returns the innermost node of root that holds off.
+fn nodeAt(root cst.Node, off u32) cst.Node {
+	var n = root
+	for {
+		var next = Option<cst.Node>.None
+		for c in n.children() {
+			if c.start() <= off && off < c.end() {
+				next = Some(c)
+				break
+			}
+		}
+		match next {
+			Some(c) => n = c,
+			None => return n,
+		}
+	}
+}
+
+// declaresParam reports whether the function node fn declares the
+// parameter name.
+fn declaresParam(fn_ cst.Node, name string) bool {
+	for c in fn_.children() {
+		if c.kind() == cst.NodeKind.ParamList {
+			for p in c.children() {
+				for t in p.tokens() {
+					if t.text() == name {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// bodyInsert inserts the statement text at the start of the body of the
+// function node fn_, on a line of its own.
+fn bodyInsert(fn_ cst.Node, src string, text string) ?Edit {
+	for c in fn_.children() {
+		if c.kind() == cst.NodeKind.Block {
+			// After the {, at the indentation of the function's line plus
+			// one tab.
+			val brace = c.start()
+			var ls = int(fn_.start())
+			for ls > 0 && src[ls - 1] != '\n' {
+				ls--
+			}
+			var indent = ""
+			for var k = ls; k < len(src) && src[k] == '\t'; k++ {
+				indent += "\t"
+			}
+			return Some(Edit(off: brace + 1, text: "\n" + indent + "\t" + text))
+		}
+	}
+	return None
+}
