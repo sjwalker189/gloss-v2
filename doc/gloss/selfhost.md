@@ -209,6 +209,14 @@ plan is to make glossc's own front end (`cst`, `ast`, `check`,
    `backend/noder` that read syntax trees. The tools that use them
    (gofmt, vet, the LSP) move onto `cst` and `check`.
 
+   Done 2026-11-30: glossc reads only its front end's unit (noder keeps
+   the unit and export data readers); `gloss fmt` is cmd/glossc/format
+   and the language server cmd/glossc/lsp, both on `cst` and `check`;
+   glosstool's Go-porting and migration commands are gone; and
+   `backend/syntax`, `backend/types2`, `backend/importer`,
+   `backend/midway` and `backend/rangefunc` are deleted. Generics keep
+   Go's shapes (the writer's dictionaries).
+
 The decision on generics (shapes or monomorphisation) is taken here.
 
 **Gate:**
