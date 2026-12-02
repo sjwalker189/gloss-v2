@@ -41,7 +41,7 @@ by types, and safe defaults.
 | io | done (Reader returns Result<Option<int>, Error>; fromGoReader/toGoWriter bridge the base layer) |
 | time | done |
 | sync | done: Guarded, Atomic, AtomicInt, Lazy, Limit, scope, mapAll, race, withTimeout; Mutex and WaitGroup gone (golang/sync has them) |
-| math, random | done: math.roundTo, clamp, mean, BigInt, Decimal (divWith/roundWith take a Rounding); random secure by default, seeded via random.withSource |
+| math, random | done: math.roundTo, clamp, mean, BigInt, Decimal (divWith/roundWith take a Rounding; native, over gloss/std/internal/bignum, which also has modPow, modInverse, gcd and bytes for crypto); random secure by default, seeded via random.withSource |
 | process | done |
 | log | done: log.info("msg", "name", value, ...); sinks text, json, memory; with/withSink/withLevel |
 | test | done: eq, eqOk, eqErr, eqSome, ok, err, some, none, isTrue, contains, panics, snapshot, tempDir, setEnv (functions taking t) |
