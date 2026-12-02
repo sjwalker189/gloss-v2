@@ -1,0 +1,468 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package build
+
+// Loading packages: finding a package's directory from its import path
+// and the import paths of its imports, choosing its files for the
+// target, and reading their headers.
+//
+// Packages are named by import paths: a package of the tree (src/P) is P,
+// one under a gloss.mod is the module's path and its directory below the
+// gloss.mod (the file's module line; Gloss has no module downloads), and
+// any other directory D is _D. A program imports its own packages by
+// relative path ("./syntax"); the standard library by its paths, which in
+// a Gloss package mean gloss/std's packages where they exist.
+
+import (
+	"fs"
+	"strings"
+)
+
+// A Package is a directory's package, as loaded.
+struct Package {
+	path       string // import path
+	dir        string // absolute directory
+	name       string // package name
+	tree       bool   // in the tree's src
+	files      List<string> // its .gl files, by name in dir
+	asmFiles   List<string> // its .s files
+	testFiles  List<string> // the _test.gl files in the package
+	xtestFiles List<string> // the _test.gl files of package name_test
+	imports    List<Import> // of files, and the prelude
+	testImports  List<Import> // of testFiles
+	xtestImports List<Import> // of xtestFiles, and the prelude
+	embeds     List<string> // the files files embed
+	testEmbeds List<string> // and test files
+	errors     List<string>
+	cmdline    bool // named on the command line
+
+	// display returns the path to show for the package: a local
+	// directory relative to the working directory.
+	fn display(cwd string) string {
+		if !strings.hasPrefix(self.path, "_/") {
+			return self.path
+		}
+		return relPath(cwd, self.dir)
+	}
+
+	fn hasTests() bool { return len(self.testFiles) + len(self.xtestFiles) > 0 }
+}
+
+// An Import is an import as written and the import path it means.
+struct Import {
+	raw  string
+	path string
+}
+
+// relPath returns dir relative to cwd, ./x or ../x, or dir itself if it
+// is far away.
+fn relPath(cwd string, dir string) string {
+	if dir == cwd {
+		return "."
+	}
+	if val Some(r) = fs.relative(cwd, dir) {
+		if strings.hasPrefix(r, "../../..") {
+			return dir
+		}
+		return switch { case strings.hasPrefix(r, ".."): r; default: "./" + r }
+	}
+	return dir
+}
+
+// The prelude, which Gloss packages import implicitly.
+const prelude = "gloss/core"
+
+// isStandard reports whether path is a standard import path: its first
+// element has no dot.
+fn isStandard(path string) bool {
+	val first = strings.cut(path, "/").map(c => c.0).unwrap(path)
+	return !strings.contains(first, ".") && first != "" && first != "_"
+}
+
+// isBasePath reports whether path is of Gloss's base layer: the runtime
+// and the packages that were Go's standard library, translated with Go's
+// rules (types2's IsGlossBasePath is the same).
+fn isBasePath(path string) bool {
+	if strings.hasPrefix(path, "cmd/vendor/") || strings.hasPrefix(path, "gloss/internal/") {
+		return true
+	}
+	val first = strings.cut(path, "/").map(c => c.0).unwrap(path)
+	return ["archive", "arena", "bufio", "builtin", "bytes", "cmp", "compress", "container",
+		"context", "crypto", "database", "debug", "embed", "encoding", "errors", "expvar",
+		"flag", "fmt", "go", "hash", "html", "image", "index", "internal", "io", "iter",
+		"log", "maps", "math", "mime", "net", "os", "path", "plugin", "reflect", "regexp",
+		"runtime", "simd", "slices", "sort", "strconv", "strings", "structs", "sync",
+		"syscall", "testing", "text", "time", "unicode", "unique", "unsafe", "uuid",
+		"vendor", "weak"].contains(first)
+}
+
+// belowPrelude reports whether the package path is one the prelude is
+// built on, which doesn't import it.
+fn belowPrelude(path string) bool {
+	return path == prelude || path == "gloss/sys" || strings.hasPrefix(path, "gloss/sys/") || isBasePath(path)
+}
+
+// isRelative reports whether an import path is relative to the importer.
+fn isRelative(path string) bool {
+	return path == "." || path == ".." || strings.hasPrefix(path, "./") || strings.hasPrefix(path, "../")
+}
+
+// A Loader loads packages, once each.
+struct Loader {
+	cfg     Config
+	tags    Tags
+	pkgs    Map<string, *Package> // by import path
+	glDirs  Map<string, bool>     // whether a directory has .gl files
+	modules Map<string, string>   // a directory's module path ("" if none), by directory
+
+	// hasGloss reports whether dir holds .gl files.
+	mut fn hasGloss(dir string) bool {
+		if val Some(b) = self.glDirs.get(dir) {
+			return b
+		}
+		var has = false
+		if val Ok(es) = fs.list(dir).collect() {
+			has = es.any(e => !e.isDir() && strings.hasSuffix(e.name, ".gl"))
+		}
+		self.glDirs[dir] = has
+		return has
+	}
+
+	// relocated returns the package a standard path means where Go's
+	// rules hold: src/path, or src/gloss/internal/path where Go's package
+	// was moved.
+	mut fn relocated(path string) string {
+		if !isStandard(path) || path == "C" || path == "unsafe" || strings.hasPrefix(path, "gloss/") || strings.hasPrefix(path, "cmd/") {
+			return path
+		}
+		if self.hasGloss(fs.join(self.cfg.src(), path)) {
+			return path
+		}
+		if self.hasGloss(fs.join(self.cfg.src(), "gloss/internal", path)) {
+			return "gloss/internal/" + path
+		}
+		return path
+	}
+
+	// importPath returns the import path that path, imported by the
+	// package parent, means. In a Gloss package other than the prelude and
+	// those below it, a standard package P is gloss/std/P where that has
+	// .gl files (Gloss's version shadows Go's), and golang/P is Go's P.
+	mut fn importPath(parent string, path string) string {
+		if path == "testing" && !isBasePath(parent) {
+			return "gloss/std/testing"
+		}
+		if belowPrelude(parent) {
+			return self.relocated(path)
+		}
+		if val Some(rest) = strings.cutPrefix(path, "golang/") {
+			if isStandard(rest) {
+				return self.relocated(rest)
+			}
+		}
+		if !isStandard(path) || path == "C" || path == "unsafe" || strings.hasPrefix(path, "gloss/") {
+			return path
+		}
+		if self.hasGloss(fs.join(self.cfg.src(), "gloss/std", path)) {
+			return "gloss/std/" + path
+		}
+		return self.relocated(path)
+	}
+
+	// module returns the gloss.mod directory above dir and its module
+	// path, if there is one.
+	mut fn module(dir string) Option<(string, string)> {
+		var d = dir
+		for {
+			if val Some(m) = self.modules.get(d) {
+				if m == "" {
+					return None
+				}
+				return Some((d, m))
+			}
+			if val Ok(text) = fs.readText(fs.join(d, "gloss.mod")) {
+				var m = ""
+				for line in strings.split(text, "\n") {
+					if val Some(rest) = strings.cutPrefix(strings.trimSpace(line), "module ") {
+						m = strings.trim(strings.trimSpace(rest), "\"")
+						break
+					}
+				}
+				if m != "" {
+					self.modules[d] = m
+					return Some((d, m))
+				}
+			}
+			val up = fs.dir(d)
+			if up == d {
+				return None
+			}
+			d = up
+		}
+		return None
+	}
+
+	// pathOf returns the import path of the package in dir.
+	mut fn pathOf(dir string) string {
+		val src = self.cfg.src()
+		if dir == src {
+			return "_" + dir
+		}
+		if strings.hasPrefix(dir, src + "/") {
+			return dir[len(src) + 1:]
+		}
+		if val Some((mdir, m)) = self.module(dir) {
+			if dir == mdir {
+				return m
+			}
+			return m + "/" + dir[len(mdir) + 1:]
+		}
+		return "_" + dir
+	}
+
+	// dirOf returns the directory of the package path, as named on the
+	// command line or imported by a package in from.
+	mut fn dirOf(path string, from string) Result<string, string> {
+		if val Some(d) = strings.cutPrefix(path, "_/") {
+			return Ok("/" + d)
+		}
+		if isStandard(path) {
+			val dir = fs.join(self.cfg.src(), path)
+			if self.hasGloss(dir) {
+				return Ok(dir)
+			}
+			return Err(`cannot find package "${path}" in ${dir}`)
+		}
+		if val Some((mdir, m)) = self.module(from) {
+			if path == m {
+				return Ok(mdir)
+			}
+			if val Some(rest) = strings.cutPrefix(path, m + "/") {
+				return Ok(fs.join(mdir, rest))
+			}
+		}
+		return Err(`cannot find package "${path}": there is no such standard package, and a program's own packages are imported by relative path, as in import "./syntax"`)
+	}
+
+	// resolve returns the import path that raw, imported by p, means, and
+	// loads its package.
+	mut fn resolve(p *Package, raw string) Result<*Package, string> {
+		if isRelative(raw) {
+			val dir = fs.clean(fs.join(p.dir, raw))
+			return Ok(self.load(self.pathOf(dir), dir))
+		}
+		val path = self.importPath(p.path, raw)
+		if !isStandard(path) && p.tree {
+			// The tree's vendored packages: d/vendor/path for a
+			// directory d at or above the importer's in src.
+			var d = p.dir
+			for strings.hasPrefix(d, self.cfg.src()) {
+				val v = fs.join(d, "vendor", path)
+				if self.hasGloss(v) {
+					return Ok(self.load(self.pathOf(v), v))
+				}
+				d = fs.dir(d)
+			}
+			val v = fs.join(self.cfg.src(), "gloss/internal/vendor", path)
+			if self.hasGloss(v) {
+				return Ok(self.load(self.pathOf(v), v))
+			}
+		}
+		if val Some(q) = self.pkgs.get(path) {
+			return Ok(q)
+		}
+		val dir = self.dirOf(path, p.dir)?
+		return Ok(self.load(path, dir))
+	}
+
+	// load loads the package path in dir (not its imports).
+	mut fn load(path string, dir string) *Package {
+		if val Some(p) = self.pkgs.get(path) {
+			return p
+		}
+		val p = &Package(path: path, dir: dir, name: "", tree: strings.hasPrefix(dir, self.cfg.src() + "/"),
+			files: [], asmFiles: [], testFiles: [], xtestFiles: [], imports: [], testImports: [], xtestImports: [],
+			embeds: [], testEmbeds: [], errors: [], cmdline: false)
+		self.pkgs[path] = p
+		val entries = fs.list(dir).collect()
+		if val Err(e) = entries {
+			p.errors.push(`cannot find package "${path}": ${e.error()}`)
+			return p
+		}
+		var names List<string>
+		for e in entries.unwrap([]) {
+			if !e.isDir() {
+				names.push(e.name)
+			}
+		}
+		self.readFiles(p, names)
+		return p
+	}
+
+	// readFiles chooses the files of p among names, in its directory,
+	// and reads their headers.
+	mut fn readFiles(p *Package, names List<string>) {
+		var raw List<string>
+		var testRaw List<string>
+		var xtestRaw List<string>
+		var implicit = false
+		var hasMain = false
+		var named = ""
+		var xname = ""
+		for name in names {
+			val asm = strings.hasSuffix(name, ".s")
+			if !asm && !strings.hasSuffix(name, ".gl") || strings.hasPrefix(name, "_") || strings.hasPrefix(name, ".") {
+				continue
+			}
+			if !goodFileName(name, self.tags.os, self.tags.arch) {
+				continue
+			}
+			val src = fs.readText(fs.join(p.dir, name))
+			if val Err(e) = src {
+				p.errors.push(e.error())
+				continue
+			}
+			val h = readHeader(src.unwrap(""), asm)
+			if h.constraint != "" {
+				val t = self.tags
+				match matchConstraint(h.constraint, tag => t.has(tag)) {
+					Ok(false) => continue,
+					Err(e) => {
+						p.errors.push(`${name}: ${e}`)
+						continue
+					},
+					Ok(true) => {},
+				}
+			}
+			if h.err != "" {
+				p.errors.push(`${fs.join(p.dir, name)}:${h.err}`)
+			}
+			if asm {
+				p.asmFiles.push(name)
+				continue
+			}
+			val paths = h.imports.map(i => i.path).collect()
+			if strings.hasSuffix(name, "_test.gl") {
+				if strings.hasSuffix(h.name, "_test") {
+					p.xtestFiles.push(name)
+					xtestRaw.push(...paths)
+					xname = h.name
+				} else {
+					p.testFiles.push(name)
+					testRaw.push(...paths)
+					p.testEmbeds.push(...h.embeds)
+				}
+				continue
+			}
+			p.files.push(name)
+			raw.push(...paths)
+			p.embeds.push(...h.embeds)
+			hasMain = hasMain || h.hasMain
+			if h.name == "" {
+				implicit = true
+			} else if named == "" {
+				named = h.name
+			}
+		}
+		p.name = named
+		if named == "" && implicit {
+			p.name = switch { case hasMain: "main"; default: dirName(p.dir) }
+		}
+		if p.name == "" && xname != "" {
+			p.name = strings.trimSuffix(xname, "_test")
+		}
+		if p.name == "" && len(p.testFiles) > 0 {
+			p.name = dirName(p.dir)
+		}
+		if p.name == "main" && len(p.xtestFiles) > 0 && xname == "main_test" {
+			// (fine: main's external tests)
+		}
+		if len(p.files) + len(p.testFiles) + len(p.xtestFiles) == 0 && len(p.errors) == 0 {
+			p.errors.push(`no Gloss files in ${p.dir}`)
+		}
+		p.imports = self.resolveAll(p, dedupe(raw), true)
+		p.testImports = self.resolveAll(p, dedupe(testRaw), false)
+		if len(p.xtestFiles) > 0 {
+			p.xtestImports = self.resolveAll(p, dedupe(xtestRaw), true)
+		}
+	}
+
+	// resolveAll resolves the imports raw of p (not loading them), adding
+	// the prelude if p is above it.
+	mut fn resolveAll(p *Package, raw List<string>, withPrelude bool) List<Import> {
+		var out List<Import>
+		for r in raw {
+			if r == "unsafe" || r == "C" {
+				out.push(Import(raw: r, path: r))
+				continue
+			}
+			if isRelative(r) {
+				out.push(Import(raw: r, path: self.pathOf(fs.clean(fs.join(p.dir, r)))))
+				continue
+			}
+			out.push(Import(raw: r, path: self.importPath(p.path, r)))
+		}
+		if withPrelude && !belowPrelude(p.path) && !out.any(i => i.path == prelude) {
+			out.push(Import(raw: prelude, path: prelude))
+		}
+		return out
+	}
+
+	// imported returns the packages p's imports name, loading them; an
+	// import that can't be loaded is an error of p.
+	mut fn imported(p *Package, imports List<Import>) List<*Package> {
+		var out List<*Package>
+		for i, imp in imports {
+			if imp.path == "unsafe" || imp.path == "C" {
+				continue
+			}
+			match self.resolve(p, imp.raw) {
+				Ok(q) => {
+					// A vendored package's path is its directory's.
+					imports[i] = Import(raw: imp.raw, path: q.path)
+					out.push(q)
+				},
+				Err(e) => {
+					if !p.errors.contains(e) {
+						p.errors.push(e)
+					}
+				},
+			}
+		}
+		return out
+	}
+}
+
+// dirName returns the package name of a directory whose files have no
+// package clause: its last element, made an identifier.
+fn dirName(dir string) string {
+	var b = []u8(fs.base(dir))
+	for i, c in b {
+		if !isIdent(c) {
+			b[i] = '_'
+		}
+	}
+	if len(b) == 0 || '0' <= b[0] && b[0] <= '9' {
+		return "_" + string(b)
+	}
+	return string(b)
+}
+
+fn dedupe(xs List<string>) List<string> {
+	var out List<string>
+	var seen Map<string, bool> = {}
+	for x in xs {
+		if !seen.get(x).unwrap(false) {
+			seen[x] = true
+			out.push(x)
+		}
+	}
+	return out
+}
+
+fn newLoader(cfg Config, user List<string>) Loader {
+	return Loader(cfg: cfg, tags: Tags(os: cfg.os, arch: cfg.arch, user: user), pkgs: {}, glDirs: {}, modules: {})
+}
+

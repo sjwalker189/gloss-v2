@@ -1,0 +1,303 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package build
+
+// Reading what a source file's first lines say: its build constraint,
+// package clause and imports, and the files it embeds.
+
+import (
+	"strings"
+)
+
+// A Header is what the start of a source file says about it.
+struct Header {
+	name       string          // the package clause's name; "" if it has none
+	imports    List<RawImport> // in the order written
+	constraint string          // the #build (//go:build in assembly) expression
+	embeds     List<string>    // the files #embed("file") reads
+	hasMain    bool            // it declares fn main
+	err        string          // what is wrong with the header
+}
+
+// A RawImport is an import as written.
+struct RawImport {
+	path string
+	line int
+}
+
+// readHeader reads the header of a Gloss file, or of an assembly file
+// (only its constraint) if asm.
+fn readHeader(src string, asm bool) Header {
+	var h = Header(name: "", imports: [], constraint: "", embeds: [], hasMain: false, err: "")
+	var r = Scanner(src: src, i: 0, line: 1)
+	r.skipSpace(h: &h, asm: asm)
+	if asm {
+		return h
+	}
+	if r.word() == "package" {
+		r.i += len("package")
+		r.skipSpace(h: &h, asm: false)
+		h.name = r.word()
+		r.i += len(h.name)
+		r.skipSpace(h: &h, asm: false)
+	}
+	for r.word() == "import" {
+		r.i += len("import")
+		r.skipSpace(h: &h, asm: false)
+		if r.peek() == '(' {
+			r.i++
+			r.skipSpace(h: &h, asm: false)
+			for r.i < len(src) && r.peek() != ')' {
+				if !r.importSpec(&h) {
+					return h
+				}
+				r.skipSpace(h: &h, asm: false)
+			}
+			r.i++
+		} else if !r.importSpec(&h) {
+			return h
+		}
+		r.skipSpace(h: &h, asm: false)
+	}
+	if strings.contains(src, "#embed(") {
+		h.embeds = embeds(src)
+	}
+	h.hasMain = declaresMain(src)
+	return h
+}
+
+// A Scanner reads a file's header.
+struct Scanner {
+	src  string
+	i    int
+	line int
+
+	fn peek() u8 {
+		if self.i < len(self.src) {
+			return self.src[self.i]
+		}
+		return 0
+	}
+
+	// word returns the identifier at the scanner.
+	fn word() string {
+		var j = self.i
+		for j < len(self.src) && isIdent(self.src[j]) {
+			j++
+		}
+		return self.src[self.i:j]
+	}
+
+	// skipSpace skips blanks, comments, semicolons and constraint lines,
+	// recording the constraint.
+	mut fn skipSpace(h *Header, asm bool) {
+		val s = self.src
+		for self.i < len(s) {
+			val c = s[self.i]
+			val lineStart = self.i == 0 || s[self.i - 1] == '\n'
+			switch {
+			case c == '\n':
+				self.line++
+				self.i++
+			case c == ' ' || c == '\t' || c == '\r' || c == ';':
+				self.i++
+			case strings.hasPrefix(s[self.i:], "//"):
+				val end = self.lineEnd()
+				if asm && lineStart && strings.hasPrefix(s[self.i:end], "//go:build ") {
+					h.constraint = strings.trimSpace(s[self.i + len("//go:build "):end])
+				}
+				self.i = end
+			case strings.hasPrefix(s[self.i:], "/*"):
+				val end = strings.index(s[self.i + 2:], "*/").map(k => self.i + 2 + k + 2).unwrap(len(s))
+				self.line += strings.count(s[self.i:end], "\n")
+				self.i = end
+			case lineStart && !asm && strings.hasPrefix(s[self.i:], "#build") && (self.i + 6 == len(s) || s[self.i + 6] == ' ' || s[self.i + 6] == '\t'):
+				val end = self.lineEnd()
+				h.constraint = strings.trimSpace(s[self.i + 6:end])
+				self.i = end
+			default:
+				return
+			}
+		}
+	}
+
+	fn lineEnd() int {
+		return strings.indexByte(self.src[self.i:], '\n').map(k => self.i + k).unwrap(len(self.src))
+	}
+
+	// importSpec reads "path" [as name | as * | as { names }].
+	mut fn importSpec(h *Header) bool {
+		val s = self.src
+		val q = self.peek()
+		if q != '"' && q != '`' {
+			h.err = `${self.line}: expected an import path`
+			return false
+		}
+		var j = self.i + 1
+		for j < len(s) && s[j] != q && s[j] != '\n' {
+			if s[j] == '\\' && q == '"' {
+				j++
+			}
+			j++
+		}
+		if j >= len(s) || s[j] != q {
+			h.err = `${self.line}: unterminated import path`
+			return false
+		}
+		h.imports.push(RawImport(path: s[self.i + 1:j], line: self.line))
+		self.i = j + 1
+		// An "as" clause.
+		var k = self.i
+		for k < len(s) && (s[k] == ' ' || s[k] == '\t') {
+			k++
+		}
+		if strings.hasPrefix(s[k:], "as") && k + 2 < len(s) && !isIdent(s[k + 2]) {
+			self.i = k + 2
+			for self.i < len(s) && (s[self.i] == ' ' || s[self.i] == '\t') {
+				self.i++
+			}
+			switch self.peek() {
+			case '*':
+				self.i++
+			case '{':
+				val end = strings.indexByte(s[self.i:], '}').map(e => self.i + e + 1).unwrap(len(s))
+				self.line += strings.count(s[self.i:end], "\n")
+				self.i = end
+			default:
+				self.i += len(self.word())
+			}
+		}
+		return true
+	}
+}
+
+fn isIdent(c u8) bool {
+	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '_' || c >= 0x80
+}
+
+// declaresMain reports whether src declares a top-level fn main.
+fn declaresMain(src string) bool {
+	return strings.hasPrefix(src, "fn main(") || strings.contains(src, "\nfn main(") || strings.contains(src, "\nfn main (")
+}
+
+// embeds returns the paths of the #embed("file") forms of src that are
+// outside comments and strings.
+fn embeds(src string) List<string> {
+	var out List<string>
+	var i = 0
+	for i < len(src) {
+		val c = src[i]
+		switch {
+		case strings.hasPrefix(src[i:], "//"):
+			i = strings.indexByte(src[i:], '\n').map(k => i + k).unwrap(len(src))
+		case strings.hasPrefix(src[i:], "/*"):
+			i = strings.index(src[i + 2:], "*/").map(k => i + 2 + k + 2).unwrap(len(src))
+		case c == '"' || c == '\'':
+			i++
+			for i < len(src) && src[i] != c && src[i] != '\n' {
+				if src[i] == '\\' {
+					i++
+				}
+				i++
+			}
+			i++
+		case c == '`':
+			i = strings.indexByte(src[i + 1:], '`').map(k => i + 1 + k + 1).unwrap(len(src))
+		case strings.hasPrefix(src[i:], "#embed("):
+			var j = i + len("#embed(")
+			for j < len(src) && (src[j] == ' ' || src[j] == '\t') {
+				j++
+			}
+			i = j
+			if j < len(src) && src[j] == '"' {
+				if val Some(k) = strings.indexAny(src[j + 1:], "\"\n") {
+					if src[j + 1 + k] == '"' {
+						out.push(src[j + 1:j + 1 + k])
+					}
+				}
+			}
+		default:
+			i++
+		}
+	}
+	return out
+}
+
+// Build constraints
+
+// matchConstraint evaluates the constraint expression expr (tags, !,
+// &&, || and parentheses), with tag saying which tags are set.
+fn matchConstraint(expr string, tag fn(string) bool) Result<bool, string> {
+	var p = ExprParser(s: expr, i: 0, tag: tag)
+	val v = p.or()?
+	p.space()
+	if p.i < len(p.s) {
+		return Err(`unexpected ${p.s[p.i:]} in #build ${expr}`)
+	}
+	return Ok(v)
+}
+
+struct ExprParser {
+	s   string
+	i   int
+	tag fn(string) bool
+
+	mut fn space() {
+		for self.i < len(self.s) && (self.s[self.i] == ' ' || self.s[self.i] == '\t') {
+			self.i++
+		}
+	}
+
+	mut fn eat(op string) bool {
+		self.space()
+		if strings.hasPrefix(self.s[self.i:], op) {
+			self.i += len(op)
+			return true
+		}
+		return false
+	}
+
+	mut fn or() Result<bool, string> {
+		var v = self.and()?
+		for self.eat("||") {
+			val w = self.and()?
+			v = v || w
+		}
+		return Ok(v)
+	}
+
+	mut fn and() Result<bool, string> {
+		var v = self.not()?
+		for self.eat("&&") {
+			val w = self.not()?
+			v = v && w
+		}
+		return Ok(v)
+	}
+
+	mut fn not() Result<bool, string> {
+		if self.eat("!") {
+			return self.not().map(v => !v)
+		}
+		if self.eat("(") {
+			val v = self.or()?
+			if !self.eat(")") {
+				return Err(`missing ) in #build ${self.s}`)
+			}
+			return Ok(v)
+		}
+		self.space()
+		var j = self.i
+		for j < len(self.s) && (isIdent(self.s[j]) || self.s[j] == '.') {
+			j++
+		}
+		if j == self.i {
+			return Err(`expected a tag in #build ${self.s}`)
+		}
+		val name = self.s[self.i:j]
+		self.i = j
+		return Ok(self.tag(name))
+	}
+}

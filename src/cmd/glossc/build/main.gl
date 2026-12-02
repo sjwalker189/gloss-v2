@@ -1,0 +1,534 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package build is the gloss command: it builds, runs and tests Gloss
+// programs, and runs the toolchain's other tools.
+//
+//	gloss build [-o out] [build flags] [packages]
+//	gloss run [build flags] [package | files.gl] [arguments]
+//	gloss test [build flags] [test flags] [packages] [-args ...]
+//	gloss list [-f template | -json] [-deps] [-export] [-e] [packages]
+//	gloss install [build flags] [packages]
+//	gloss env [-json] [names]
+//	gloss version
+//	gloss fmt [packages | files]
+//	gloss lsp
+//	gloss tool name [arguments]
+//	gloss clean
+//
+// The build flags are -a, -x, -v, -o, -tags, -gcflags, -ldflags,
+// -toolexec and -trimpath. GLOSSOS and GLOSSARCH choose the target,
+// GLOSSCACHE the build cache and GLOSSROOT the tree.
+package build
+
+import (
+	"fs"
+	"io"
+	"os"
+	"process"
+	"strings"
+	"text"
+)
+
+fn fmt_print(s string) { _ = io.write(io.stdout, s) }
+
+fn fmt_eprint(s string) { _ = io.write(io.stderr, s) }
+
+fn warn(s string) { fmt_eprint(s + "\n") }
+
+// fail prints the gloss command's error and exits.
+fn fail(msg string) {
+	fmt_eprint("gloss: " + msg + "\n")
+	os.exit(1)
+}
+
+// command runs the gloss command.
+pub fn command() {
+	val args = os.args()
+	if len(args) == 0 {
+		fmt_eprint(usage)
+		os.exit(2)
+	}
+	val rest = args.skip(1).collect()
+	switch args[0] {
+	case "build":
+		build(rest, false)
+	case "install":
+		build(rest, true)
+	case "run":
+		run(rest)
+	case "test":
+		test(rest)
+	case "list":
+		list(rest)
+	case "env":
+		envCmd(rest)
+	case "version":
+		val cfg = config()
+		fmt_print("gloss version " + cfg.version + " " + cfg.hostOS + "/" + cfg.hostArch + "\n")
+	case "tool":
+		tool(rest)
+	case "fmt":
+		fmtCmd(rest)
+	case "lsp":
+		exec(config().tool("glosstool"), ["lsp"].concat(rest))
+	case "clean":
+		val cfg = config()
+		if val Err(e) = fs.remove(path: cfg.cache, recursive: true) {
+			fail(e.error())
+		}
+	case "help", "-h", "-help", "--help":
+		help(rest)
+	default:
+		fail("unknown command " + text.quote(args[0]) + "\nRun 'gloss help' for usage.")
+	}
+}
+
+var usage = `Gloss is a tool for managing Gloss source code.
+
+Usage:
+
+	gloss <command> [arguments]
+
+The commands are:
+
+	build       compile packages and programs
+	clean       remove the build cache
+	env         print the Gloss environment
+	fmt         format Gloss source files
+	install     compile and install programs
+	list        list packages
+	lsp         run the Gloss language server
+	run         compile and run a Gloss program
+	test        test packages
+	tool        run a Gloss tool
+	version     print the Gloss version
+
+Use "gloss help <command>" for more information about a command.
+`
+
+var helps Map<string, string> = {
+	"build": "usage: gloss build [-o output] [build flags] [packages]\n\nBuild compiles the packages named, and their imports. A main package is\nlinked into a program: -o names it (by default, the package's directory\nname, in the working directory).\n\nThe build flags are -a (rebuild everything), -x (print the commands),\n-v (print the packages built), -tags list, -gcflags [pattern=]flags,\n-ldflags [pattern=]flags, -toolexec 'cmd args' and -trimpath.\nGLOSSOS and GLOSSARCH choose the target: darwin/arm64, linux/amd64 or\nlinux/arm64.\n",
+	"run": "usage: gloss run [build flags] [package | files.gl] [arguments...]\n\nRun compiles and runs the main package named (the one in the working\ndirectory by default) with the arguments.\n",
+	"test": "usage: gloss test [build flags] [-c] [-run regexp] [-v] [-count n] [-bench regexp] [packages] [-args ...]\n\nTest builds each package with its _test.gl files and runs its tests,\nprinting ok or FAIL for it.\n",
+	"list": "usage: gloss list [-f template | -json] [-deps] [-export] [-e] [packages]\n\nList prints the packages named: their import paths, or with -f a\ntemplate of their fields ({{.ImportPath}}, {{.Name}}, {{.Dir}},\n{{.GoFiles}}, {{.Imports}}, {{.Deps}}, {{.Export}}, {{.Error}}, ...).\n",
+	"env": "usage: gloss env [-json] [names]\n\nEnv prints the Gloss environment: GLOSSROOT, GLOSSOS, GLOSSARCH,\nGLOSSHOSTOS, GLOSSHOSTARCH, GLOSSCACHE, GLOSSTOOLDIR and GLOSSVERSION.\n",
+	"version": "usage: gloss version\n\nVersion prints the version of the Gloss toolchain.\n",
+	"fmt": "usage: gloss fmt [packages | files.gl]\n\nFmt formats the Gloss files named, or those of the packages named, in\nplace, and prints the names of those it changed.\n",
+	"lsp": "usage: gloss lsp\n\nLsp runs the Gloss language server, which speaks the Language Server\nProtocol over standard input and output: editors start it for .gl files.\n",
+	"tool": "usage: gloss tool [name [arguments]]\n\nTool runs the Gloss tool name (glossc, glossasm, glosslink, glosstool)\nwith the arguments, or lists the tools.\n",
+	"install": "usage: gloss install [build flags] [packages]\n\nInstall builds the main packages named and puts their programs in\n$GLOSSBIN (by default, the tree's bin).\n",
+	"clean": "usage: gloss clean\n\nClean removes the build cache.\n",
+}
+
+fn help(args List<string>) {
+	if len(args) == 0 {
+		fmt_print(usage)
+		return
+	}
+	if val Some(h) = helps.get(args[0]) {
+		fmt_print(h)
+		return
+	}
+	fail("unknown help topic " + text.quote(args[0]))
+}
+
+// orFail returns r's value, or fails with its error.
+fn orFail<T any>(r Result<T, string>) T {
+	if val Err(e) = r {
+		fail(e)
+	}
+	return r.expect("failed")
+}
+
+fn config() Config {
+	return orFail(loadConfig())
+}
+
+// Flags
+
+// A Flags is a command's flags, as they are parsed.
+struct Flags {
+	opts Options
+	set  Map<string, string> // the other flags, by name ("" for a flag without a value)
+	rest List<string>        // the arguments after the flags
+}
+
+// The flags that take values, of all commands.
+var valueFlags List<string> = ["o", "tags", "gcflags", "ldflags", "toolexec", "f", "run", "count", "bench", "benchtime", "timeout",
+	"cpu", "skip", "list", "shuffle", "p", "exec", "parallel", "coverprofile"]
+
+// parseFlags parses the flags at the start of args.
+fn parseFlags(args List<string>) Flags {
+	var f = Flags(opts: Options(all: false, x: false, v: false, trimpath: false, gcflags: [], ldflags: [], toolexec: [], tags: [], output: ""),
+		set: {}, rest: [])
+	var i = 0
+	for i < len(args) {
+		val a = args[i]
+		if a == "--" {
+			i++
+			break
+		}
+		if !strings.hasPrefix(a, "-") || a == "-" || a == "-args" {
+			break
+		}
+		var name = strings.trimLeft(a, "-")
+		var value = ""
+		var hasValue = false
+		if val Some((n, v)) = strings.cut(name, "=") {
+			name = n
+			value = v
+			hasValue = true
+		}
+		i++
+		if !hasValue && valueFlags.contains(name) {
+			if i >= len(args) {
+				fail("flag needs an argument: -" + name)
+			}
+			value = args[i]
+			hasValue = true
+			i++
+		}
+		switch name {
+		case "a": f.opts.all = value != "false"
+		case "x": f.opts.x = value != "false"
+		case "v": f.opts.v = value != "false"
+		case "trimpath": f.opts.trimpath = value != "false"
+		case "o": f.opts.output = value
+		case "tags": f.opts.tags = strings.fieldsFunc(value, r => r == ',' || r == ' ')
+		case "gcflags":
+			val t = patternFlags(value)
+			f.opts.gcflags.push(t)
+		case "ldflags":
+			val t = patternFlags(value)
+			f.opts.ldflags.push(t)
+		case "toolexec": f.opts.toolexec = splitQuoted(value)
+		case "n", "race", "msan", "asan", "mod", "modfile", "buildvcs", "work":
+			// Go's, which have no meaning here.
+		default: f.set[name] = value
+		}
+	}
+	f.rest = args.skip(i).collect()
+	return f
+}
+
+// patternFlags splits a -gcflags or -ldflags value into its package
+// pattern (pattern=flags) and flags.
+fn patternFlags(v string) (string, string) {
+	if !strings.hasPrefix(v, "-") {
+		if val Some((p, f)) = strings.cut(v, "=") {
+			return (p, f)
+		}
+	}
+	return ("", v)
+}
+
+// setup loads the configuration and the packages args name, with their
+// imports, and makes a Builder.
+fn setup(opts Options, args List<string>, tests bool) (*Builder, List<*Package>) {
+	val cfg = config()
+	var ld = &newLoader(cfg, opts.tags)
+	val pkgs = orFail(ld.packages(args))
+	ld.loadDeps(pkgs, tests)
+	val b = orFail(newBuilder(cfg, opts, ld))
+	return (b, pkgs)
+}
+
+// finish removes the work directory and exits with code.
+fn finish(b *Builder, code int) {
+	_ = fs.remove(path: b.work, recursive: true)
+	os.exit(code)
+}
+
+// The commands
+
+fn build(args List<string>, install bool) {
+	val f = parseFlags(args)
+	val b, pkgs = setup(f.opts, f.rest, false)
+	val mains = pkgs.filter(p => p.name == "main").collect()
+	var out = f.opts.output
+	if install {
+		out = env("GLOSSBIN")
+		if out == "" {
+			out = fs.join(b.cfg.root, "bin")
+		}
+	}
+	var ok = true
+	if out != "" && len(mains) > 1 && !fs.isDir(out) && !strings.hasSuffix(out, "/") {
+		fail("-o names one file, and there are several programs")
+	}
+	var tasks List<*Unit>
+	for p in pkgs {
+		val u = b.unit(p)
+		b.start(u)
+		tasks.push(u)
+	}
+	for i, p in pkgs {
+		val u = tasks[i]
+		if p.name != "main" || len(pkgs) > 1 && out == "" {
+			ok = b.build(u).ok && ok
+			continue
+		}
+		var target = out
+		val name = programName(p)
+		if target == "" {
+			target = fs.join(b.cfg.cwd, name)
+		} else if fs.isDir(target) || strings.hasSuffix(target, "/") {
+			target = fs.join(target, name)
+		}
+		ok = linkTo(b, u, target) && ok
+	}
+	finish(b, switch { case ok: 0; default: 1 })
+}
+
+// programName returns the name of p's program: its directory's, or its
+// first file's.
+fn programName(p *Package) string {
+	if p.path == "command-line-arguments" && len(p.files) > 0 {
+		return strings.trimSuffix(p.files[0], ".gl")
+	}
+	return fs.base(p.dir)
+}
+
+// linkTo links u's program to target.
+fn linkTo(b *Builder, u *Unit, target string) bool {
+	if target == "/dev/null" {
+		return b.link(u, fs.join(b.work, "a.out"), false)
+	}
+	val tmp = fs.join(b.work, "exe" + text.fromInt(b.next.add(1)))
+	if !b.link(u, tmp, false) {
+		return false
+	}
+	// A program is replaced, not written over: macOS kills a signed
+	// program changed in place.
+	_ = fs.remove(target)
+	if val Err(_) = fs.move(tmp, target) {
+		if val Err(e) = fs.copy(tmp, target) {
+			fmt_eprint("gloss: " + e.error() + "\n")
+			return false
+		}
+		_ = process.run("chmod", "+x", target)
+	}
+	return true
+}
+
+fn run(args List<string>) {
+	val f = parseFlags(args)
+	var pkgArgs List<string>
+	var progArgs List<string>
+	if len(f.rest) > 0 && strings.hasSuffix(f.rest[0], ".gl") {
+		var i = 0
+		for i < len(f.rest) && strings.hasSuffix(f.rest[i], ".gl") {
+			pkgArgs.push(f.rest[i])
+			i++
+		}
+		progArgs = f.rest.skip(i).collect()
+	} else if len(f.rest) > 0 {
+		pkgArgs = [f.rest[0]]
+		progArgs = f.rest.skip(1).collect()
+	}
+	val b, pkgs = setup(f.opts, pkgArgs, false)
+	if len(pkgs) != 1 || pkgs[0].name != "main" {
+		if len(pkgs) == 1 && len(pkgs[0].errors) == 0 {
+			fail("package " + pkgs[0].display(b.cfg.cwd) + " is not a main package")
+		}
+	}
+	val u = b.unit(pkgs[0])
+	u.omitDebug = true
+	val exe = fs.join(b.work, "exe", programName(pkgs[0]))
+	_ = fs.mkdir(fs.dir(exe))
+	if !b.link(u, exe, false) {
+		finish(b, 1)
+	}
+	b.showCmd(".", [exe].concat(progArgs))
+	val r = process.command(exe, ...progArgs).terminal().allowFailure().run()
+	var code = 0
+	match r {
+		Ok(out) => {
+			code = out.code
+		},
+		Err(e) => {
+			fmt_eprint(e.error() + "\n")
+			code = 1
+		},
+	}
+	finish(b, code)
+}
+
+fn test(args List<string>) {
+	// The test flags may come before or after the packages.
+	var buildArgs List<string>
+	var pkgArgs List<string>
+	var binArgs List<string>
+	var i = 0
+	for i < len(args) {
+		val a = args[i]
+		if a == "-args" {
+			binArgs.push(...args.skip(i + 1).collect())
+			break
+		}
+		if strings.hasPrefix(a, "-") {
+			buildArgs.push(a)
+			val name = strings.trimLeft(strings.cut(a, "=").map(c => c.0).unwrap(a), "-")
+			if !strings.contains(a, "=") && valueFlags.contains(name) && i + 1 < len(args) {
+				buildArgs.push(args[i + 1])
+				i++
+			}
+		} else {
+			pkgArgs.push(a)
+		}
+		i++
+	}
+	val f = parseFlags(buildArgs)
+	var opts = TestOptions(args: [], compile: false, verbose: f.opts.v)
+	if f.opts.v {
+		opts.args.push("-test.v=true")
+	}
+	for name, value in f.set {
+		switch name {
+		case "c":
+			opts.compile = true
+		case "json", "cover", "covermode", "coverpkg", "coverprofile", "vet", "exec", "p":
+		default:
+			opts.args.push("-test." + name + switch { case value == "": ""; default: "=" + value })
+		}
+	}
+	opts.args = opts.args.sorted(strings.compare)
+	opts.args.push(...binArgs)
+	var testOpts = f.opts
+	testOpts.v = false
+	val b, pkgs = setup(testOpts, pkgArgs, true)
+	val ok = runTests(b, pkgs, opts)
+	if !ok && !opts.compile {
+		fmt_print("FAIL\n")
+	}
+	finish(b, switch { case ok: 0; default: 1 })
+}
+
+fn list(args List<string>) {
+	val f = parseFlags(args)
+	val deps = f.set.get("deps").isSome()
+	val export = f.set.get("export").isSome()
+	val tolerant = f.set.get("e").isSome()
+	val json = f.set.get("json").isSome()
+	val tmpl = f.set.get("f").unwrap("{{.ImportPath}}")
+	val nodes = orFail(parseTemplate(tmpl + "\n"))
+	val b, pkgs = setup(f.opts, f.rest, false)
+	val all = orFail(b.ld.deps(pkgs, false))
+	val shown = switch { case deps: all; default: pkgs }
+	var exports Map<string, string> = {}
+	if export {
+		for p in shown {
+			if len(p.errors) == 0 {
+				b.start(b.unit(p))
+			}
+		}
+		for p in shown {
+			if len(p.errors) == 0 {
+				val r = b.build(b.unit(p))
+				if r.ok {
+					exports[p.path] = r.archive
+				}
+			}
+		}
+	}
+	var ok = true
+	for p in shown {
+		if len(p.errors) > 0 && !tolerant {
+			fmt_eprint(strings.join(p.errors.slice(), "\n") + "\n")
+			ok = false
+			continue
+		}
+		var pdeps List<string>
+		if json {
+			pdeps = b.ld.deps([p], false).unwrap([]).filter(q => q.path != p.path).map(q => q.path).collect().sorted(strings.compare)
+		}
+		val l = Listed(pkg: p, deps: pdeps, export: exports.get(p.path).unwrap(""), cwd: b.cfg.cwd)
+		if json {
+			fmt_print(l.json())
+		} else {
+			var s = strings.Builder()
+			execute(nodes, l, "", &s)
+			fmt_print(s.string())
+		}
+	}
+	finish(b, switch { case ok: 0; default: 1 })
+}
+
+fn envCmd(args List<string>) {
+	val cfg = config()
+	val json = args.contains("-json")
+	val vars = [
+		("GLOSSROOT", cfg.root),
+		("GLOSSOS", cfg.os),
+		("GLOSSARCH", cfg.arch),
+		("GLOSSHOSTOS", cfg.hostOS),
+		("GLOSSHOSTARCH", cfg.hostArch),
+		("GLOSSCACHE", cfg.cache),
+		("GLOSSTOOLDIR", cfg.toolDir),
+		("GLOSSVERSION", cfg.version),
+	]
+	// Go's names, which scripts used, mean the same.
+	val old = {"GOROOT": "GLOSSROOT", "GOOS": "GLOSSOS", "GOARCH": "GLOSSARCH", "GOHOSTOS": "GLOSSHOSTOS",
+		"GOHOSTARCH": "GLOSSHOSTARCH", "GOCACHE": "GLOSSCACHE", "GOTOOLDIR": "GLOSSTOOLDIR", "GOVERSION": "GLOSSVERSION"}
+	val names = args.filter(a => a != "-json").collect()
+	if len(names) == 0 {
+		for v in vars {
+			if json {
+				fmt_print(text.quote(v.0) + ": " + text.quote(v.1) + "\n")
+			} else {
+				fmt_print(v.0 + "=" + text.quote(v.1) + "\n")
+			}
+		}
+		return
+	}
+	for n in names {
+		val name = Map(old).get(n).unwrap(n)
+		fmt_print(vars.find(v => v.0 == name).map(v => v.1).unwrap("") + "\n")
+	}
+}
+
+fn tool(args List<string>) {
+	val cfg = config()
+	if len(args) == 0 {
+		for e in fs.list(cfg.toolDir).collect().unwrap([]) {
+			fmt_print(e.name + "\n")
+		}
+		return
+	}
+	val path = cfg.tool(args[0])
+	if !fs.exists(path) {
+		fail("no such tool " + text.quote(args[0]))
+	}
+	exec(path, args.skip(1).collect())
+}
+
+// exec runs a program with this one's input and output, and exits as it
+// does.
+fn exec(path string, args List<string>) {
+	match process.command(path, ...args).terminal().allowFailure().run() {
+		Ok(out) => os.exit(out.code),
+		Err(e) => fail(e.error()),
+	}
+}
+
+fn fmtCmd(args List<string>) {
+	val cfg = config()
+	var files List<string>
+	if len(args) > 0 && args.all(a => strings.hasSuffix(a, ".gl")) {
+		files = args
+	} else {
+		var ld = &newLoader(cfg, [])
+		val pkgs = orFail(ld.packages(args))
+		for p in pkgs {
+			for f in p.files.concat(p.testFiles).concat(p.xtestFiles) {
+				files.push(relPath(cfg.cwd, fs.join(p.dir, f)))
+			}
+		}
+	}
+	if len(files) == 0 {
+		return
+	}
+	exec(cfg.tool("glosstool"), ["fmt", "-l", "-w"].concat(files))
+}
