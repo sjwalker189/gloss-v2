@@ -55,61 +55,63 @@ struct spanSet {
 	mut fn push(s *mspan) {
 		// Obtain our slot.
 		val cursor = uintptr(self.index.incTail().tail() - 1)
-		val top, bottom = cursor/spanSetBlockEntries, cursor%spanSetBlockEntries
+		val top, bottom = cursor / spanSetBlockEntries, cursor % spanSetBlockEntries
 
 		// Do we need to add a block?
 		var spineLen = self.spineLen.Load()
 		var block *spanSetBlock
-	retry:
-		if top < spineLen {
-			block = self.spine.Load().lookup(top).Load()
-		} else {
-			// Add a new block to the spine, potentially growing
-			// the spine.
-			lock(&self.spineLock)
-			// spineLen cannot change until we release the lock,
-			// but may have changed while we were waiting.
-			spineLen = self.spineLen.Load()
+	retry: for {
 			if top < spineLen {
+				block = self.spine.Load().lookup(top).Load()
+			} else {
+				// Add a new block to the spine, potentially growing
+				// the spine.
+				lock(&self.spineLock)
+				// spineLen cannot change until we release the lock,
+				// but may have changed while we were waiting.
+				spineLen = self.spineLen.Load()
+				if top < spineLen {
+					unlock(&self.spineLock)
+					continue retry
+				}
+
+				var spine = self.spine.Load()
+				if spineLen == self.spineCap {
+					// Grow the spine.
+					var newCap = self.spineCap * 2
+					if newCap == 0 {
+						newCap = spanSetInitSpineCap
+					}
+					val newSpine = persistentalloc(newCap * goarch.PtrSize, cpu.CacheLineSize, &memstats.gcMiscSys)
+					if self.spineCap != 0 {
+						// Blocks are allocated off-heap, so
+						// no write barriers.
+						memmove(newSpine, spine.p, self.spineCap * goarch.PtrSize)
+					}
+					spine = spanSetSpinePointer(newSpine)
+
+					// Spine is allocated off-heap, so no write barrier.
+					self.spine.StoreNoWB(spine)
+					self.spineCap = newCap
+					// We can't immediately free the old spine
+					// since a concurrent push with a lower index
+					// could still be reading from it. We let it
+					// leak because even a 1TB heap would waste
+					// less than 2MB of memory on old spines. If
+					// this is a problem, we could free old spines
+					// during STW.
+				}
+
+				// Allocate a new block from the pool.
+				block = spanSetBlockPool.alloc()
+
+				// Add it to the spine.
+				// Blocks are allocated off-heap, so no write barrier.
+				spine.lookup(top).StoreNoWB(block)
+				self.spineLen.Store(spineLen + 1)
 				unlock(&self.spineLock)
-				goto retry
 			}
-
-			var spine = self.spine.Load()
-			if spineLen == self.spineCap {
-				// Grow the spine.
-				var newCap = self.spineCap * 2
-				if newCap == 0 {
-					newCap = spanSetInitSpineCap
-				}
-				val newSpine = persistentalloc(newCap*goarch.PtrSize, cpu.CacheLineSize, &memstats.gcMiscSys)
-				if self.spineCap != 0 {
-					// Blocks are allocated off-heap, so
-					// no write barriers.
-					memmove(newSpine, spine.p, self.spineCap*goarch.PtrSize)
-				}
-				spine = spanSetSpinePointer(newSpine)
-
-				// Spine is allocated off-heap, so no write barrier.
-				self.spine.StoreNoWB(spine)
-				self.spineCap = newCap
-				// We can't immediately free the old spine
-				// since a concurrent push with a lower index
-				// could still be reading from it. We let it
-				// leak because even a 1TB heap would waste
-				// less than 2MB of memory on old spines. If
-				// this is a problem, we could free old spines
-				// during STW.
-			}
-
-			// Allocate a new block from the pool.
-			block = spanSetBlockPool.alloc()
-
-			// Add it to the spine.
-			// Blocks are allocated off-heap, so no write barrier.
-			spine.lookup(top).StoreNoWB(block)
-			self.spineLen.Store(spineLen + 1)
-			unlock(&self.spineLock)
+			break
 		}
 
 		// We have a block. Insert the span atomically, since there may be
@@ -137,7 +139,7 @@ struct spanSet {
 			// Check if the head position we want to claim is actually
 			// backed by a block.
 			val spineLen = self.spineLen.Load()
-			if spineLen <= uintptr(head)/spanSetBlockEntries {
+			if spineLen <= uintptr(head) / spanSetBlockEntries {
 				// We're racing with a spine growth and the allocation of
 				// a new block (and maybe a new spine!), and trying to grab
 				// the span at the index which is currently being pushed.
@@ -151,7 +153,7 @@ struct spanSet {
 			// tail, so keep trying while the head isn't changing.
 			val want = head
 			for want == head {
-				if self.index.cas(headtail, makeHeadTailIndex(want+1, tail)) {
+				if self.index.cas(headtail, makeHeadTailIndex(want + 1, tail)) {
 					break claimLoop
 				}
 				// Use a backoff approach to reduce demand to the shared memory location
@@ -169,7 +171,7 @@ struct spanSet {
 			// meaning a popper got ahead of us. Try again from the top because
 			// the buf may not be empty.
 		}
-		val top, bottom = head/spanSetBlockEntries, head%spanSetBlockEntries
+		val top, bottom = head / spanSetBlockEntries, head % spanSetBlockEntries
 
 		// We may be reading a stale spine pointer, but because the length
 		// grows monotonically and we've already verified it, we'll definitely
@@ -317,7 +319,7 @@ struct spanSetSpinePointer {
 
 	// lookup returns &s[idx].
 	fn lookup(idx uintptr) *atomic.Pointer<spanSetBlock> { unsafe {
-		return (*atomic.Pointer<spanSetBlock>)(add(self.p, goarch.PtrSize*idx))
+		return (*atomic.Pointer<spanSetBlock>)(add(self.p, goarch.PtrSize * idx))
 	}}
 }
 
@@ -366,7 +368,7 @@ type headTailIndex u64 {
 // makeHeadTailIndex creates a headTailIndex value from a separate
 // head and tail.
 fn makeHeadTailIndex(head, tail u32) headTailIndex {
-	return headTailIndex(u64(head)<<32 | u64(tail))
+	return headTailIndex(u64(head) << 32 | u64(tail))
 }
 
 // atomicHeadTailIndex is an atomically-accessed headTailIndex.
@@ -424,4 +426,3 @@ struct atomicMSpanPointer {
 		self.p.StoreNoWB(unsafe.Pointer(s))
 	}
 }
-

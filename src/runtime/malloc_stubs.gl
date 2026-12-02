@@ -86,7 +86,7 @@ fn mallocStub(size uintptr, typ *_type, needzero bool) rawptr {
 			if isTiny_ {
 				return mallocgcTinySlowPath(size, typ, needzero)
 			} else {
-				val spc = spanClass(sizeclass_<<1) | spanClass(noscanint_)
+				val spc = spanClass(sizeclass_ << 1) | spanClass(noscanint_)
 				val elemsize = uintptr(elemsize_)
 				return mallocgcSlowPathStub(size, typ, needzero, spc, elemsize)
 			}
@@ -224,106 +224,108 @@ fn smallStub(mp *m, size uintptr, typ *_type, needzero bool) rawptr { unsafe {
 
 	var checkGCTrigger = false
 	val c = getMCache(mp)
-	val spc = spanClass(sizeclass<<1) | spanClass(noscanint_)
+	val spc = spanClass(sizeclass << 1) | spanClass(noscanint_)
 	var span = c.alloc[spc]
 
 	var v gclinkptr
 	var x rawptr
-	if isNoScan_ {
-		// First, check for a reusable object.
-		if runtimeFreegcEnabled && c.hasReusableNoscan(spc) {
-			// We have a reusable object, use it.
-			x = mallocgcSmallNoscanReuse(c, span, spc, elemsize, needzero)
-			mp.mallocing = 0
-			releasem(mp)
-			if isSlowPath_ {
-				// postMallocgc only does anything in the slow path.
-				goto post
-			} else {
-				return x
+post: switch {
+	default:
+		if isNoScan_ {
+			// First, check for a reusable object.
+			if runtimeFreegcEnabled && c.hasReusableNoscan(spc) {
+				// We have a reusable object, use it.
+				x = mallocgcSmallNoscanReuse(c, span, spc, elemsize, needzero)
+				mp.mallocing = 0
+				releasem(mp)
+				if isSlowPath_ {
+					// postMallocgc only does anything in the slow path.
+					break post
+				} else {
+					return x
+				}
 			}
 		}
-	}
-	// This is in a block so that the goto above doesn't jump past the
-	// definition of nextFreeFastResult that's introduced when nextFreeFastStub
-	// is inlined.
-	{
-		v = nextFreeFastStub(span, elemsize)
-		if v == 0 {
-			v, span, checkGCTrigger = c.nextFree(spc)
+		// This is in a block so that the goto above doesn't jump past the
+		// definition of nextFreeFastResult that's introduced when nextFreeFastStub
+		// is inlined.
+		{
+			v = nextFreeFastStub(span, elemsize)
+			if v == 0 {
+				v, span, checkGCTrigger = c.nextFree(spc)
+			}
+			x = unsafe.Pointer(v)
 		}
-		x = unsafe.Pointer(v)
-	}
-	if isNoScan_ {
-		if needzero && span.needzero != 0 {
-			memclrNoHeapPointers(x, elemsize)
+		if isNoScan_ {
+			if needzero && span.needzero != 0 {
+				memclrNoHeapPointers(x, elemsize)
+			}
 		}
-	}
-	if !isNoScan_ {
-		if span.needzero != 0 {
-			memclrNoHeapPointers(x, elemsize)
+		if !isNoScan_ {
+			if span.needzero != 0 {
+				memclrNoHeapPointers(x, elemsize)
+			}
+			if goarch.PtrSize == 8 && elemsize == 8 {
+				// initHeapBits already set the pointer bits for the 8-byte sizeclass
+				// on 64-bit platforms.
+				c.scanAlloc += 8
+			} else {
+				val dataSize = size // make the inliner happy
+				val x = uintptr(x)
+				val scanSize = heapSetTypeNoHeaderStub(x, dataSize, typ, span)
+				c.scanAlloc += scanSize
+			}
 		}
-		if goarch.PtrSize == 8 && elemsize == 8 {
-			// initHeapBits already set the pointer bits for the 8-byte sizeclass
-			// on 64-bit platforms.
-			c.scanAlloc += 8
+
+		// Ensure that the stores above that initialize x to
+		// type-safe memory and set the heap bits occur before
+		// the caller can make x observable to the garbage
+		// collector. Otherwise, on weakly ordered machines,
+		// the garbage collector could follow a pointer to x,
+		// but see uninitialized memory or stale heap bits.
+		publicationBarrier()
+
+		if isSlowPath_ && writeBarrier.enabled {
+			// Allocate black during GC.
+			// All slots hold nil so no scanning is needed.
+			// This may be racing with GC so do it atomically if there can be
+			// a race marking the bit.
+			gcmarknewobject(span, uintptr(x))
 		} else {
-			val dataSize = size // make the inliner happy
-			val x = uintptr(x)
-			val scanSize = heapSetTypeNoHeaderStub(x, dataSize, typ, span)
-			c.scanAlloc += scanSize
+			// Track the last free index before the mark phase. This field
+			// is only used by the garbage collector. During the mark phase
+			// this is used by the conservative scanner to filter out objects
+			// that are both free and recently-allocated. It's safe to do that
+			// because we allocate-black if the GC is enabled. The conservative
+			// scanner produces pointers out of thin air, so without additional
+			// synchronization it might otherwise observe a partially-initialized
+			// object, which could crash the program.
+			span.freeIndexForScan = span.freeindex
 		}
-	}
 
-	// Ensure that the stores above that initialize x to
-	// type-safe memory and set the heap bits occur before
-	// the caller can make x observable to the garbage
-	// collector. Otherwise, on weakly ordered machines,
-	// the garbage collector could follow a pointer to x,
-	// but see uninitialized memory or stale heap bits.
-	publicationBarrier()
-
-	if isSlowPath_ && writeBarrier.enabled {
-		// Allocate black during GC.
-		// All slots hold nil so no scanning is needed.
-		// This may be racing with GC so do it atomically if there can be
-		// a race marking the bit.
-		gcmarknewobject(span, uintptr(x))
-	} else {
-		// Track the last free index before the mark phase. This field
-		// is only used by the garbage collector. During the mark phase
-		// this is used by the conservative scanner to filter out objects
-		// that are both free and recently-allocated. It's safe to do that
-		// because we allocate-black if the GC is enabled. The conservative
-		// scanner produces pointers out of thin air, so without additional
-		// synchronization it might otherwise observe a partially-initialized
-		// object, which could crash the program.
-		span.freeIndexForScan = span.freeindex
-	}
-
-	// Note cache c only valid while m acquired; see #47302
-	//
-	// N.B. Use the full size because that matches how the GC
-	// will update the mem profile on the "free" side.
-	//
-	// TODO(mknyszek): We should really count the header as part
-	// of gc_sys or something. The code below just pretends it is
-	// internal fragmentation and matches the GC's accounting by
-	// using the whole allocation slot.
-	c.nextSample -= i64(elemsize)
-	if c.nextSample < 0 || MemProfileRate != c.memProfRate {
-		profilealloc(mp, x, elemsize)
-	}
-	mp.mallocing = 0
-	releasem(mp)
-
-	if checkGCTrigger {
-		if val t = (gcTrigger(kind: gcTriggerHeap)); t.test() {
-			gcStart(t)
+		// Note cache c only valid while m acquired; see #47302
+		//
+		// N.B. Use the full size because that matches how the GC
+		// will update the mem profile on the "free" side.
+		//
+		// TODO(mknyszek): We should really count the header as part
+		// of gc_sys or something. The code below just pretends it is
+		// internal fragmentation and matches the GC's accounting by
+		// using the whole allocation slot.
+		c.nextSample -= i64(elemsize)
+		if c.nextSample < 0 || MemProfileRate != c.memProfRate {
+			profilealloc(mp, x, elemsize)
 		}
-	}
+		mp.mallocing = 0
+		releasem(mp)
 
-post:
+		if checkGCTrigger {
+			if val t = (gcTrigger(kind: gcTriggerHeap)); t.test() {
+				gcStart(t)
+			}
+		}
+
+	}
 	if isSlowPath_ {
 		postMallocgc(x, typ, size, elemsize)
 	}
@@ -398,7 +400,7 @@ fn tinyStub(mp *m, size uintptr, typ *_type, needzero bool) rawptr { unsafe {
 	val c = getMCache(mp)
 	var off = c.tinyoffset
 	// Align tiny pointer for required (conservative) alignment.
-	if size&7 == 0 {
+	if size & 7 == 0 {
 		off = alignUp(off, 8)
 	} else if goarch.PtrSize == 4 && size == 12 {
 		// Conservatively align 12-byte objects to 8 bytes on 32-bit
@@ -408,12 +410,12 @@ fn tinyStub(mp *m, size uintptr, typ *_type, needzero bool) rawptr { unsafe {
 		// TODO(mknyszek): Remove this workaround if/when issue 36606
 		// is resolved.
 		off = alignUp(off, 8)
-	} else if size&3 == 0 {
+	} else if size & 3 == 0 {
 		off = alignUp(off, 4)
-	} else if size&1 == 0 {
+	} else if size & 1 == 0 {
 		off = alignUp(off, 2)
 	}
-	if off+size <= maxTinySize && c.tiny != 0 {
+	if off + size <= maxTinySize && c.tiny != 0 {
 		// The object fits into existing tiny block.
 		val x = unsafe.Pointer(c.tiny + off)
 		c.tinyoffset = off + size
@@ -505,11 +507,11 @@ fn nextFreeFastTiny(span *mspan) gclinkptr {
 		val result = span.freeindex + u16(theBit)
 		if result < nelems {
 			val freeidx = result + 1
-			if !(freeidx%64 == 0 && freeidx != nelems) {
+			if !(freeidx % 64 == 0 && freeidx != nelems) {
 				span.allocCache >>= uint(theBit + 1)
 				span.freeindex = freeidx
 				span.allocCount++
-				nextFreeFastResult = gclinkptr(uintptr(result)*elemsize_ + span.base())
+				nextFreeFastResult = gclinkptr(uintptr(result) * elemsize_ + span.base())
 			}
 		}
 	}
@@ -523,11 +525,11 @@ fn nextFreeFastStub(span *mspan, elemsize uintptr) gclinkptr {
 		val result = span.freeindex + u16(theBit)
 		if result < span.nelems {
 			val freeidx = result + 1
-			if !(freeidx%64 == 0 && freeidx != span.nelems) {
+			if !(freeidx % 64 == 0 && freeidx != span.nelems) {
 				span.allocCache >>= uint(theBit + 1)
 				span.freeindex = freeidx
 				span.allocCount++
-				nextFreeFastResult = gclinkptr(uintptr(result)*elemsize + span.base())
+				nextFreeFastResult = gclinkptr(uintptr(result) * elemsize + span.base())
 			}
 		}
 	}
@@ -569,7 +571,7 @@ fn writeHeapBitsSmallStub(span *mspan, x, dataSize uintptr, typ *_type) uintptr 
 		// N.B. We rely on dataSize being an exact multiple of the type size.
 		// The alternative is to be defensive and mask out src to the length
 		// of dataSize. The purpose is to save on one additional masking operation.
-		if doubleCheckHeapSetType && !asanenabled && dataSize%typ.Size_ != 0 {
+		if doubleCheckHeapSetType && !asanenabled && dataSize % typ.Size_ != 0 {
 			throw("runtime: (*mspan).writeHeapBitsSmall: dataSize is not a multiple of typ.Size_")
 		}
 		scanSize = typ.PtrBytes
@@ -595,19 +597,19 @@ fn writeHeapBitsSmallStub(span *mspan, x, dataSize uintptr, typ *_type) uintptr 
 	// a power of two less than or equal to ptrBits, the compiler can remove the
 	// 'two writes' branch of the if statement and always do only one write without
 	// the check.
-	var bitsIsPowerOfTwo = bits&(bits-1) == 0
-	if bits > ptrBits || (!bitsIsPowerOfTwo && j+bits > ptrBits) {
+	var bitsIsPowerOfTwo = bits & (bits - 1) == 0
+	if bits > ptrBits || (!bitsIsPowerOfTwo && j + bits > ptrBits) {
 		// Two writes.
 		val bits0 = ptrBits - j
 		val bits1 = bits - bits0
-		val dst0 = (*uintptr)(add(dst, (i+0)*goarch.PtrSize))
-		val dst1 = (*uintptr)(add(dst, (i+1)*goarch.PtrSize))
-		*dst0 = (*dst0)&(^uintptr(0)>>bits0) | (src << j)
-		*dst1 = (*dst1)&^((1<<bits1)-1) | (src >> bits0)
+		val dst0 = (*uintptr)(add(dst, (i + 0) * goarch.PtrSize))
+		val dst1 = (*uintptr)(add(dst, (i + 1) * goarch.PtrSize))
+		*dst0 = (*dst0) & (^uintptr(0) >> bits0) | (src << j)
+		*dst1 = (*dst1) &^ ((1 << bits1) - 1) | (src >> bits0)
 	} else {
 		// One write.
-		val dst = (*uintptr)(add(dst, i*goarch.PtrSize))
-		*dst = (*dst)&^(((1<<(min(bits, ptrBits)))-1)<<j) | (src << j) // We're taking the min so this compiles on 32 bit platforms. But if bits > ptrbits we always take the other branch
+		val dst = (*uintptr)(add(dst, i * goarch.PtrSize))
+		*dst = (*dst) &^ (((1 << (min(bits, ptrBits))) - 1) << j) | (src << j) // We're taking the min so this compiles on 32 bit platforms. But if bits > ptrbits we always take the other branch
 	}
 
 	val doubleCheck = false

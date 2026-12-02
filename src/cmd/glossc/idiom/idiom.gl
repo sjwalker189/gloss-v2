@@ -16,11 +16,17 @@
 //	unsafe  a function doing what must be in an unsafe block has its body
 //	        in one (there is no unsafe fn)
 //	new     new(T) is &T(), or the address of a zero (&u32(0))
+//	goto    goto L is break L out of a switch around the statements up to
+//	        a label after it, or continue L of a loop around the
+//	        statements from a label before it
 package idiom
 
 import (
+	"../ast"
 	"../check"
 	"../cst"
+	"../format"
+	"../syntax"
 	"../importer"
 	"../types"
 	"bytes"
@@ -36,6 +42,9 @@ import (
 // stats (-stats) counts the errors left by kind: the first words of
 // their messages.
 var stats = false
+
+// gotoFixed counts the files the goto pass rewrote.
+var gotoFixed = 0
 var kinds Map<string, int> = {}
 
 // An Edit replaces del bytes at an offset of a file with text.
@@ -55,7 +64,7 @@ struct Pkg {
 // run is glosstool idiom's main.
 pub fn run(args List<string>) int {
 	var write = false
-	var passes = ["params", "rawptr", "unsafe", "new"]
+	var passes = ["params", "rawptr", "unsafe", "new", "goto"]
 	var patterns List<string>
 	var i = 0
 	for i < len(args) {
@@ -84,7 +93,7 @@ pub fn run(args List<string>) int {
 		total += n
 		fixed += f
 	}
-	fmt.printf("%d errors by Gloss's rules, %d fixed\n", total, fixed)
+	fmt.printf("%d errors by Gloss's rules, %d fixed; goto rewritten in %d files\n", total, fixed, gotoFixed)
 	if stats {
 		var keys = kinds.keys().collect()
 		keys.sort((a string, b string) => kinds[b] - kinds[a])
@@ -157,10 +166,24 @@ fn rewrite(p Pkg, exports Map<string, string>, passes List<string>, write bool) 
 		val path = filepath.join(p.dir, name)
 		match os.readFile(path) {
 			Ok(b) => {
-				val f = check.parseFile(path, string(b))
+				var text = string(b)
+				if passes.contains("goto") && strings.contains(text, "goto ") {
+					var out = expandGotos(text)
+					if out != text {
+						if val Ok(f) = format.source(out) {
+							out = f
+						}
+						gotoFixed++
+						if write {
+							_ = os.writeFile(path, []byte(out), 0o666)
+						}
+						text = out
+					}
+				}
+				val f = check.parseFile(path, text)
 				f.dir = p.dir
 				files.push(f)
-				srcs.push(string(b))
+				srcs.push(text)
 			},
 			Err(e) => {
 				fmt.fprintln(os.stderr, e)
@@ -416,4 +439,385 @@ fn newFix(f *check.File, fi int, src string, off u32, info *check.Info) ?List<Ed
 		}
 	}
 	return None
+}
+
+// expandGotos rewrites the gotos of src it can, one label at a time.
+fn expandGotos(src string) string {
+	var text = src
+	var skip Map<string, bool> = {} // labels left, by function offset and name
+	for _ in 1000 {
+		match gotoOnce(text, &skip) {
+			Some(out) => text = out,
+			None => return text,
+		}
+	}
+	return text
+}
+
+// gotoOnce rewrites the gotos to one label of src, if it finds one it
+// can rewrite.
+fn gotoOnce(src string, skip *Map<string, bool>) ?string {
+	val tree = cst.parse(src)
+	if len(tree.errors()) > 0 {
+		if os.getenv("IDIOMDEBUG") != "" {
+			fmt.fprintln(os.stderr, "goto: parse error:", tree.errors()[0].message, tree.errors()[0].start)
+		}
+		return None
+	}
+	var result = Option<string>.None
+	walkFns(tree.root(), fn_ => {
+		if result.isSome() {
+			return
+		}
+		// The gotos of the function, and the labels break or continue name.
+		var gotos Map<string, List<cst.Node>> = {}
+		var branches Map<string, bool> = {}
+		walkIn(fn_, n => {
+			if n.kind() == cst.NodeKind.GotoStmt {
+				if val Some(l) = labelOf(n) {
+					gotos[l] = gotos.get(l).unwrap([]).concat([n])
+				}
+			} else if n.kind() == cst.NodeKind.BreakStmt || n.kind() == cst.NodeKind.ContinueStmt {
+				if val Some(l) = labelOf(n) {
+					branches[l] = true
+				}
+			}
+		})
+		if os.getenv("IDIOMDEBUG") != "" && len(gotos) > 0 {
+			fmt.fprintln(os.stderr, "goto: fn at", fn_.start(), "labels", gotos.keys().collect())
+		}
+		if len(gotos) == 0 {
+			return
+		}
+		// Each statement list: a block's statements, a case's.
+		walkIn(fn_, list => {
+			if result.isSome() || list.kind() != cst.NodeKind.Block && list.kind() != cst.NodeKind.CaseClause {
+				return
+			}
+			val stmts = list.children().filter(c => ast.stmt(c).isSome()).collect()
+			for k, st in stmts {
+				if st.kind() != cst.NodeKind.LabeledStmt {
+					continue
+				}
+				val label = labelOf(st).unwrap("")
+				val key = `${fn_.start()}.${label}`
+				val gs = gotos.get(label).unwrap([])
+				if len(gs) == 0 || branches.get(label).isSome() || skip.get(key).isSome() {
+					continue
+				}
+				val ends = fnHasResults(fn_) && endsFn(list, fn_)
+				result = rewriteLabel(src, stmts, k, st, label, gs, gotos, ends)
+				if os.getenv("IDIOMDEBUG") != "" {
+					fmt.fprintln(os.stderr, "goto: label", label, len(gs), result.isSome())
+				}
+				if result.isSome() {
+					return
+				}
+				(*skip)[key] = true
+			}
+		})
+	})
+	return result
+}
+
+// rewriteLabel rewrites the gotos gs to the label of stmts[k].
+fn rewriteLabel(src string, stmts List<cst.Node>, k int, labeled cst.Node, label string, gs List<cst.Node>, all Map<string, List<cst.Node>>, endsFn bool) ?string {
+	// The statements of the list the gotos are in.
+	var lo = len(stmts)
+	var hi = -1
+	for g in gs {
+		var found = false
+		for i, st in stmts {
+			if st.start() <= g.start() && g.start() < st.end() {
+				lo = min(lo, i)
+				hi = max(hi, i)
+				found = true
+			}
+		}
+		if !found {
+			return None
+		}
+	}
+	// The labeled statement without its label.
+	val inner = labeled.children().filter(c => ast.stmt(c).isSome()).collect()
+	if len(inner) != 1 {
+		return None
+	}
+	val labelText = src[labeled.start():inner[0].start()]
+	// The statements wrapped: no goto may jump into them from outside.
+	var from = k
+	var to = hi
+	if hi < k {
+		from = lo
+		to = k - 1
+	}
+	for i in to - from + 1 {
+		val st = stmts[from + i]
+		var bad = false
+		walkIn(st, n => {
+			if n.kind() == cst.NodeKind.LabeledStmt {
+				if val Some(l) = labelOf(n) {
+					for g in all.get(l).unwrap([]) {
+						if g.start() < stmts[from].start() || g.start() >= stmts[to].end() {
+							bad = true
+						}
+					}
+				}
+			}
+		})
+		if st.kind() == cst.NodeKind.LabeledStmt && st != labeled {
+			if val Some(l) = labelOf(st) {
+				for g in all.get(l).unwrap([]) {
+					if g.start() < stmts[from].start() || g.start() >= stmts[to].end() {
+						bad = true
+					}
+				}
+			}
+		}
+		if bad {
+			return None
+		}
+	}
+	var edits List<Edit>
+	if hi < k {
+		// Forward: L: switch { default: stmts[lo..k-1] } then stmts[k].
+		for var i = lo; i < k; i++ {
+			if captures(stmts[i], false) {
+				return None
+			}
+		}
+		var names List<string>
+		for var i = lo; i < k; i++ {
+			names = names.concat(declaredNames(src, stmts[i]))
+		}
+		val after = src[labeled.start():]
+		for n in names {
+			if containsWord(after, n) {
+				return None
+			}
+		}
+		edits.push(Edit(off: stmts[lo].start(), del: 0, text: label + ": switch {\ndefault:\n"))
+		edits.push(Edit(off: labeled.start(), del: u32(len(labelText)), text: "}\n"))
+		for g in gs {
+			edits.push(Edit(off: g.start(), del: g.end() - g.start(), text: "break " + label))
+		}
+	} else if lo >= k {
+		// Backward: L: for { stmts[k..hi]; break }.
+		for var i = k; i <= hi; i++ {
+			if captures(stmts[i], true) {
+				return None
+			}
+		}
+		// Declarations in the loop must not be used after it.
+		var names List<string>
+		for var i = k; i <= hi; i++ {
+			names = names.concat(declaredNames(src, stmts[i]))
+		}
+		val after = src[stmts[hi].end():]
+		for n in names {
+			if containsWord(after, n) {
+				return None
+			}
+		}
+		edits.push(Edit(off: labeled.start(), del: u32(len(labelText)), text: label + ": for {\n"))
+		// (A loop ending in a return needs no break, and with one the
+		// function would not end in a terminating statement.)
+		// (The last statements of a function with results terminate: no
+		// break after them, which would make the loop end, and the
+		// function with it.)
+		val last = stmts[hi].kind()
+		if last == cst.NodeKind.ReturnStmt || endsFn && hi == len(stmts) - 1 {
+			edits.push(Edit(off: stmts[hi].end(), del: 0, text: "\n}"))
+		} else {
+			edits.push(Edit(off: stmts[hi].end(), del: 0, text: "\nbreak\n}"))
+		}
+		for g in gs {
+			edits.push(Edit(off: g.start(), del: g.end() - g.start(), text: "continue " + label))
+		}
+	} else {
+		return None
+	}
+	return Some(apply(src, edits))
+}
+
+// captures reports whether n has an unlabeled break (or continue, if
+// loop) that a new switch (loop) around it would take.
+fn captures(n cst.Node, loop bool) bool {
+	val k = n.kind()
+	if k == cst.NodeKind.FnLit || k == cst.NodeKind.ArrowFn {
+		return false
+	}
+	if k == cst.NodeKind.BreakStmt && labelOf(n).isNone() {
+		return true
+	}
+	if loop && k == cst.NodeKind.ContinueStmt && labelOf(n).isNone() {
+		return true
+	}
+	for c in n.children() {
+		val ck = c.kind()
+		// A loop takes its own breaks and continues; a switch or select
+		// its breaks.
+		if ck == cst.NodeKind.ForStmt {
+			continue
+		}
+		if (ck == cst.NodeKind.SwitchStmt || ck == cst.NodeKind.SelectStmt) && !loop {
+			continue
+		}
+		if (ck == cst.NodeKind.SwitchStmt || ck == cst.NodeKind.SelectStmt) && loop {
+			if capturesContinue(c) {
+				return true
+			}
+			continue
+		}
+		if captures(c, loop) {
+			return true
+		}
+	}
+	return false
+}
+
+// capturesContinue reports whether n has an unlabeled continue outside
+// a loop in it.
+fn capturesContinue(n cst.Node) bool {
+	if n.kind() == cst.NodeKind.ContinueStmt && labelOf(n).isNone() {
+		return true
+	}
+	for c in n.children() {
+		if c.kind() == cst.NodeKind.ForStmt || c.kind() == cst.NodeKind.FnLit || c.kind() == cst.NodeKind.ArrowFn {
+			continue
+		}
+		if capturesContinue(c) {
+			return true
+		}
+	}
+	return false
+}
+
+// labelOf returns the label a labeled statement declares, or a goto,
+// break or continue names.
+fn labelOf(n cst.Node) ?string {
+	var names List<string>
+	for t in n.tokens() {
+		if t.kind() == syntax.TokenKind.Ident || t.kind() == syntax.TokenKind.TypeIdent {
+			names.push(t.text())
+		}
+	}
+	if n.kind() == cst.NodeKind.LabeledStmt {
+		return names.first()
+	}
+	// goto L (goto is a word, not a keyword), break L, continue L.
+	if n.kind() == cst.NodeKind.GotoStmt {
+		if len(names) >= 2 {
+			return Some(names[len(names) - 1])
+		}
+		return None
+	}
+	return names.first()
+}
+
+// declaredNames returns the names a statement declares at its level.
+fn declaredNames(src string, n cst.Node) List<string> {
+	var out List<string>
+	// L: val x = ...
+	if n.kind() == cst.NodeKind.LabeledStmt {
+		for c in n.children() {
+			if ast.stmt(c).isSome() {
+				return declaredNames(src, c)
+			}
+		}
+	}
+	val k = n.kind()
+	if k == cst.NodeKind.DeclareStmt || k == cst.NodeKind.VarDecl || k == cst.NodeKind.ConstDecl || k == cst.NodeKind.DeclGroup {
+		// The words before =: the names (and maybe a type, which only
+		// makes this more careful).
+		var text = src[n.start():n.end()]
+		if val Some(i) = strings.index(text, "=") {
+			text = text[:i]
+		}
+		var word = ""
+		for c in []u8(text + " ") {
+			if isWordByte(c) {
+				word += string(rune(c))
+			} else {
+				if word != "" && word != "val" && word != "var" && word != "const" {
+					out.push(word)
+				}
+				word = ""
+			}
+		}
+	}
+	return out
+}
+
+// containsWord reports whether s has w as a whole word.
+fn containsWord(s, w string) bool {
+	var from = 0
+	for {
+		val i = strings.index(s[from:], w).unwrap(-1)
+		if i < 0 {
+			return false
+		}
+		val at = from + i
+		val before = at == 0 || !isWordByte(s[at - 1])
+		val end = at + len(w)
+		val after = end >= len(s) || !isWordByte(s[end])
+		if before && after {
+			return true
+		}
+		from = at + 1
+	}
+}
+
+fn isWordByte(c u8) bool {
+	return c == '_' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9'
+}
+
+// walkFns calls f for each function declaration and literal under n.
+fn walkFns(n cst.Node, f fn(cst.Node)) {
+	if n.kind() == cst.NodeKind.FnDecl || n.kind() == cst.NodeKind.FnLit {
+		f(n)
+	}
+	for c in n.children() {
+		walkFns(c, f)
+	}
+}
+
+// walkIn calls f for each node under n, not into function literals.
+fn walkIn(n cst.Node, f fn(cst.Node)) {
+	for c in n.children() {
+		if c.kind() == cst.NodeKind.FnLit || c.kind() == cst.NodeKind.ArrowFn {
+			continue
+		}
+		f(c)
+		walkIn(c, f)
+	}
+}
+
+// fnHasResults reports whether the function node has a result type.
+fn fnHasResults(fn_ cst.Node) bool {
+	for c in fn_.children() {
+		if ast.typeRef(c).isSome() {
+			return true
+		}
+	}
+	return false
+}
+
+// endsFn reports whether the statement list is the function's body, or
+// an unsafe block that ends it.
+fn endsFn(list cst.Node, fn_ cst.Node) bool {
+	if list.parent() == Some(fn_) {
+		return true
+	}
+	if val Some(u) = list.parent() {
+		if u.kind() == cst.NodeKind.UnsafeStmt {
+			if val Some(body) = u.parent() {
+				if body.parent() == Some(fn_) {
+					val last = body.children().filter(c => ast.stmt(c).isSome()).collect()
+					return len(last) > 0 && last[len(last) - 1] == u
+				}
+			}
+		}
+	}
+	return false
 }
