@@ -425,13 +425,11 @@ using something an older toolchain cannot compile.
 
 `misc/gloss/bootstrap.sh dir [goos/goarch]` makes a bootstrap toolchain
 from an installed tree, for darwin/arm64, linux/arm64 or linux/amd64. `misc/gloss/gloss-wrapper.sh` runs the toolchain from
-anywhere: symlink it onto your `PATH` as `gloss`. It pins `GOROOT` to this
-tree.
-
-**Always point `GOROOT` at this tree** when using the toolchain:
+anywhere: symlink it onto your `PATH` as `gloss`. The gloss command
+finds its tree from its own location (`GLOSSROOT` overrides it), and
+`GLOSSOS`/`GLOSSARCH` choose the target:
 
 ```sh
-export GOROOT=$PWD
 export PATH=$PWD/bin:$PATH
 ```
 
@@ -452,7 +450,7 @@ cd doc/byexample && gloss run ./gen      # every Gloss by Example program
 | Parser (`GlossMode`, new nodes, keyword declarations, `extend`) | `src/cmd/glossc/backend/syntax` |
 | Type checking | `src/cmd/glossc/backend/types2` (`gloss*.gl`) |
 | Lowering to IR, middle and back end | `src/cmd/glossc/backend/{noder,ssa,ssagen,...}` |
-| Build command | `src/cmd/glossc/backend/gocmd`, `gomain` |
+| Build command (`gloss`) | `src/cmd/glossc/build` |
 | Formatter and language server | `src/cmd/glossc/backend/glosstoolmain`; `gloss fmt`, `gloss lsp` |
 | glossc's own front end (replacing the translated one) | `src/cmd/glossc/{syntax,cst,ast}` |
 | Prelude (`Option`, `Result`, collections, `Seq`, `Context`) | `src/gloss/core` |
