@@ -8,13 +8,15 @@ import (
 	"../format"
 	"../syntax"
 	"fmt"
-	"golang/os"
-	"golang/time"
-	"path/filepath"
+	"fs"
+	"io"
+	"os"
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // testFuzzLSP mutates Gloss programs the way editing does (truncating
@@ -27,18 +29,19 @@ import (
 // GLOSS_FUZZ=2000 gloss test -run FuzzLSP. GLOSS_FUZZ_SEED picks the
 // random seed and GLOSS_FUZZ_OUT a directory for the failing mutants.
 pub fn testFuzzLSP(t *testing.T) {
-	val n = strconv.atoi(os.getenv("GLOSS_FUZZ")).unwrap(0)
+	val n = strconv.atoi(os.env("GLOSS_FUZZ").unwrap("")).unwrap(0)
 	if n == 0 {
 		t.skip("set GLOSS_FUZZ to the number of mutants")
 	}
 	needsToolchain(t)
-	var rng = Rng(state: u64(strconv.atoi(os.getenv("GLOSS_FUZZ_SEED")).unwrap(0)) * 2654435761 + 88172645463325252)
-	val out = os.getenv("GLOSS_FUZZ_OUT")
+	var rng = Rng(state: u64(strconv.atoi(os.env("GLOSS_FUZZ_SEED").unwrap("")).unwrap(0)) * 2654435761 + 88172645463325252)
+	val out = os.env("GLOSS_FUZZ_OUT").unwrap("")
 
 	var seeds List<string>
-	for pat in ["doc/byexample/examples/*/*.gl", "test/gloss/*.gl"] {
-		val m, _ = filepath.glob(filepath.join(goroot(), pat))
-		seeds = seeds.concat(m)
+	for dir, glob in {"doc/byexample/examples": "*/*.gl", "test/gloss": "*.gl"} {
+		for e in fs.walk(fs.join(goroot(), dir), glob).collect().unwrap([]) {
+			seeds.push(e.path)
+		}
 	}
 	seeds.sort((a, b) => strings.compare(a, b))
 	var srcs List<string>
@@ -53,7 +56,7 @@ pub fn testFuzzLSP(t *testing.T) {
 	}
 
 	val dir = module(t, "example.com/fuzz")
-	val path = filepath.join(dir, "main.gl")
+	val path = fs.join(dir, "main.gl")
 
 	var bugs Map<string, int> = {} // by first frame of the stack
 	val report = (what, src string, r any, stack string) => {
@@ -64,8 +67,8 @@ pub fn testFuzzLSP(t *testing.T) {
 		}
 		t.errorf("%s: panic: %v\n%s", key, r, stack)
 		if out != "" {
-			val name = filepath.join(out, fmt.sprintf("bug%d.gl", len(bugs)))
-			os.writeFile(name, []byte(src), 0o666)
+			val name = fs.join(out, fmt.sprintf("bug%d.gl", len(bugs)))
+			_ = fs.write(name, src)
 			t.logf("mutant written to %s", name)
 		}
 	}
@@ -82,10 +85,10 @@ pub fn testFuzzLSP(t *testing.T) {
 		val src = mutate(&rng, srcs[rng.intn(len(srcs))])
 		if out != "" {
 			// The mutant being run, for a run killed by a hang.
-			os.writeFile(filepath.join(out, "current.gl"), []byte(src), 0o666)
+			_ = fs.write(fs.join(out, "current.gl"), src)
 		}
 		// A mutant that takes this long hangs: fail with its source.
-		val watchdog = time.afterFunc(60 * time.second, () => {
+		val stopWatchdog = watchdog(60 * time.Second, () => {
 			panic(fmt.sprintf("a mutant hangs the checker or a request (in GLOSS_FUZZ_OUT/current.gl):\n%s", src))
 		})
 
@@ -102,7 +105,7 @@ pub fn testFuzzLSP(t *testing.T) {
 			}
 		})
 
-		val s = newServer(&strings.Builder())
+		val s = newServer(&io.Buffer())
 		s.docs[path] = src
 		checkPanicHook = Some((r any, stack string) => { report("check", src, r, stack) })
 		var loaded = false
@@ -113,7 +116,7 @@ pub fn testFuzzLSP(t *testing.T) {
 			loaded = true
 		})
 		if !loaded {
-			watchdog.stop()
+			stopWatchdog()
 			continue
 		}
 		val lines = strings.split(src, "\n")
@@ -141,7 +144,7 @@ pub fn testFuzzLSP(t *testing.T) {
 			}))
 		})
 		checkPanicHook = None
-		watchdog.stop()
+		stopWatchdog()
 	}
 	for k, c in bugs {
 		t.logf("%d× %s", c, k)
@@ -249,6 +252,19 @@ fn tokens(src string) string {
 		list.push(text)
 	}
 	return strings.join(list, " ")
+}
+
+// watchdog calls f after d, unless the function it returns is called
+// first.
+fn watchdog(d time.Duration, f fn()) fn() {
+	val stop = sync.Channel<bool>(1)
+	sync.spawnVoid(() => {
+		val stopped = sync.select(stop.onReceive((_ Option<bool>) => true), sync.after(d).onReceive((_ Option<time.Instant>) => false))
+		if !stopped {
+			f()
+		}
+	})
+	return () => { stop.send(true) }
 }
 
 // firstFrame returns the first frame of stack in glossc's code, after
