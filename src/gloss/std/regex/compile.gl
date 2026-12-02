@@ -1,0 +1,524 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package regex
+
+import (
+	"unicode"
+	"unicode/utf8"
+)
+
+// simplify rewrites counted repetitions as plain ones: x{2,4} becomes
+// xx(x(x)?)? and x{2,} becomes xx+. It also drops repetitions of the
+// empty string and of a repetition of the same kind.
+fn simplify(n Node) Node {
+	return match n {
+		Capture(index, name, sub) => Capture(index, name, box(simplify(*sub))),
+		Concat(subs) => Concat(simplifyAll(subs)),
+		Alternate(subs) => Alternate(simplifyAll(subs)),
+		Star(sub, greedy) => star(simplify(*sub), greedy),
+		Plus(sub, greedy) => plus(simplify(*sub), greedy),
+		Quest(sub, greedy) => quest(simplify(*sub), greedy),
+		Repeat(sub, min, max, greedy) => expand(simplify(*sub), min, max, greedy),
+		_ => n,
+	}
+}
+
+fn simplifyAll(subs List<Node>) List<Node> {
+	var out List<Node> = []
+	for sub in subs {
+		out.push(simplify(sub))
+	}
+	return out
+}
+
+// star is sub*, which is sub itself when that is empty or a star of the
+// same greed; plus and quest are the same for + and ?.
+fn star(sub Node, greedy bool) Node {
+	return match sub {
+		Empty => sub,
+		Star(_, g) => sameGreed(sub, g, Star(box(sub), greedy), greedy),
+		_ => Star(box(sub), greedy),
+	}
+}
+
+fn plus(sub Node, greedy bool) Node {
+	return match sub {
+		Empty => sub,
+		Plus(_, g) => sameGreed(sub, g, Plus(box(sub), greedy), greedy),
+		_ => Plus(box(sub), greedy),
+	}
+}
+
+fn quest(sub Node, greedy bool) Node {
+	return match sub {
+		Empty => sub,
+		Quest(_, g) => sameGreed(sub, g, Quest(box(sub), greedy), greedy),
+		_ => Quest(box(sub), greedy),
+	}
+}
+
+// sameGreed is sub when its greed is the one wanted, else wrapped.
+fn sameGreed(sub Node, subGreedy bool, wrapped Node, greedy bool) Node {
+	if subGreedy == greedy {
+		return sub
+	}
+	return wrapped
+}
+
+// expand is sub{min,max}, written with *, + and ?.
+fn expand(sub Node, min int, max int, greedy bool) Node {
+	if min == 0 && max == 0 {
+		return Empty
+	}
+	if max == -1 {
+		if min == 0 {
+			return star(sub, greedy)
+		}
+		if min == 1 {
+			return plus(sub, greedy)
+		}
+		// x{4,} is xxx+.
+		var subs List<Node> = []
+		for var i = 0; i < min - 1; i++ {
+			subs.push(sub)
+		}
+		subs.push(plus(sub, greedy))
+		return Concat(subs)
+	}
+	if min == 1 && max == 1 {
+		return sub
+	}
+	// x{n,m} is n copies of x and then m-n nested optional ones.
+	var subs List<Node> = []
+	for var i = 0; i < min; i++ {
+		subs.push(sub)
+	}
+	if max > min {
+		var suffix = quest(sub, greedy)
+		for var i = min + 1; i < max; i++ {
+			suffix = quest(Concat([sub, suffix]), greedy)
+		}
+		subs.push(suffix)
+	}
+	return match len(subs) {
+		0 => NoMatch,
+		1 => subs[0],
+		_ => Concat(subs),
+	}
+}
+
+// minLength is the fewest bytes any match of n can be.
+fn minLength(n Node) int {
+	return match n {
+		AnyChar | AnyNotNL | Class => 1,
+		Literal(runes, _) => runesLength(runes),
+		Capture(_, _, sub) => minLength(*sub),
+		Plus(sub, _) => minLength(*sub),
+		Repeat(sub, min, _, _) => min * minLength(*sub),
+		Concat(subs) => subs.reduce((sum, sub) => sum + minLength(sub), 0),
+		Alternate(subs) => subs.reduce((least, sub) => min(least, minLength(sub)), minLength(subs[0])),
+		_ => 0,
+	}
+}
+
+fn runesLength(runes List<rune>) int {
+	var n = 0
+	for r in runes {
+		// U+FFFD also matches a single invalid byte.
+		if r == utf8.runeError {
+			n++
+		} else {
+			n += utf8.runeLen(r).unwrap(1)
+		}
+	}
+	return n
+}
+
+// Programs.
+
+// An InstOp is what an instruction does.
+enum InstOp {
+	Fail
+	Done         // a match
+	Split        // go on at out, and at arg if that fails
+	Save         // record the position in capture slot arg
+	Assert       // check the empty-width conditions arg
+	Nop
+	Rune1        // match the rune r
+	RuneFold     // match r in any case
+	RuneClass    // match a rune in ranges
+	AnyRune
+	AnyRuneNotNL
+}
+
+// An Inst is an instruction of a program.
+struct Inst {
+	op     InstOp
+	out    int
+	arg    int
+	r      rune
+	ranges List<Range>
+
+	// matchRune reports whether the instruction consumes r. It is only
+	// for the rune instructions.
+	fn matchRune(r rune) bool {
+		return match self.op {
+			Rune1 => r == self.r,
+			RuneFold => r == self.r || foldsTo(self.r, r),
+			RuneClass => inClass(r, self.ranges),
+			AnyRune => r >= 0,
+			AnyRuneNotNL => r >= 0 && r != '\n',
+			_ => false,
+		}
+	}
+
+	fn consumes() bool {
+		return match self.op {
+			Rune1 | RuneFold | RuneClass | AnyRune | AnyRuneNotNL => true,
+			_ => false,
+		}
+	}
+}
+
+// foldsTo reports whether r is in the fold orbit of r0.
+fn foldsTo(r0 rune, r rune) bool {
+	for var f = unicode.simpleFold(r0); f != r0; f = unicode.simpleFold(f) {
+		if f == r {
+			return true
+		}
+	}
+	return false
+}
+
+// Empty-width conditions, a bit set.
+type Conditions u8
+
+const (
+	atBeginLine      Conditions = 1 << 0
+	atEndLine        Conditions = 1 << 1
+	atBeginText      Conditions = 1 << 2
+	atEndText        Conditions = 1 << 3
+	atWordBoundary   Conditions = 1 << 4
+	atNoWordBoundary Conditions = 1 << 5
+)
+
+// A Position is the place between two runes: the rune before, -1 at the
+// start of the text, and the rune after, -1 at its end.
+struct Position {
+	before rune
+	after  rune
+
+	// satisfies reports whether the conditions hold here.
+	fn satisfies(c Conditions) bool {
+		if c == 0 {
+			return true
+		}
+		if c & atBeginLine != 0 && self.before != '\n' && self.before >= 0 {
+			return false
+		}
+		if c & atBeginText != 0 && self.before >= 0 {
+			return false
+		}
+		if c & atEndLine != 0 && self.after != '\n' && self.after >= 0 {
+			return false
+		}
+		if c & atEndText != 0 && self.after >= 0 {
+			return false
+		}
+		val boundary = isWordChar(self.before) != isWordChar(self.after)
+		if c & atWordBoundary != 0 && !boundary {
+			return false
+		}
+		if c & atNoWordBoundary != 0 && boundary {
+			return false
+		}
+		return true
+	}
+}
+
+// isWordChar reports whether r is an ASCII word character, for \b.
+fn isWordChar(r rune) bool {
+	return 'a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_'
+}
+
+// A Prog is a compiled pattern.
+struct Prog {
+	insts List<Inst>
+	start int
+	// slots is the number of capture positions: two per group, counting
+	// the whole match as group 0.
+	slots int
+	// cond is the conditions every match starts with, or None if no
+	// match is possible.
+	cond Option<Conditions>
+	// prefix is a literal string every unanchored match starts with.
+	prefix string
+	minLen int
+
+	// prefixRune is the first rune of the prefix.
+	fn prefixRune() rune {
+		val r, _ = utf8.decodeRuneInString(self.prefix)
+		return r
+	}
+}
+
+// compileProg compiles a parsed pattern.
+fn compileProg(parsed Parsed) Prog {
+	val node = simplify(parsed.node)
+	var c = Compiler(insts: [Inst(op: Fail)])
+	val f = c.compile(node)
+	c.patch(f.holes, c.emit(Done))
+	var p = Prog(insts: c.insts, start: f.start, slots: 2 * len(parsed.names), cond: None, prefix: "", minLen: minLength(node))
+	p.cond = startConditions(p)
+	p.prefix = literalPrefix(p)
+	return p
+}
+
+// startConditions are the empty-width conditions at the start of every
+// match: None if there can be no match.
+fn startConditions(p Prog) Option<Conditions> {
+	var cond Conditions = 0
+	var pc = p.start
+	for {
+		val i = p.insts[pc]
+		match i.op {
+			Assert => cond |= Conditions(i.arg),
+			Fail => return None,
+			Save | Nop => {},
+			_ => return Some(cond),
+		}
+		pc = i.out
+	}
+	return Some(cond)
+}
+
+// literalPrefix is the text every match starts with, when the program
+// begins with plain runes.
+fn literalPrefix(p Prog) string {
+	var b []u8
+	var i = p.insts[skipNops(p, p.start)]
+	for i.op == Rune1 && i.r != utf8.runeError {
+		b = utf8.appendRune(b, i.r)
+		i = p.insts[skipNops(p, i.out)]
+	}
+	return string(b)
+}
+
+fn skipNops(p Prog, pc int) int {
+	var pc = pc
+	for p.insts[pc].op == Nop || p.insts[pc].op == Save {
+		pc = p.insts[pc].out
+	}
+	return pc
+}
+
+// A Hole is an instruction's out (or arg) still to be pointed somewhere.
+struct Hole {
+	pc  int
+	arg bool
+}
+
+// A Frag is a compiled piece of a program: its first instruction (0, the
+// Fail instruction, if it can't match) and the holes where it ends.
+struct Frag {
+	start    int
+	holes    List<Hole>
+	nullable bool // whether it can match the empty string
+}
+
+// A Compiler compiles a simplified tree into instructions, Thompson's way.
+struct Compiler {
+	insts List<Inst>
+
+	mut fn emit(op InstOp) int {
+		self.insts.push(Inst(op: op))
+		return len(self.insts) - 1
+	}
+
+	mut fn patch(holes List<Hole>, pc int) {
+		for h in holes {
+			if h.arg {
+				self.insts[h.pc].arg = pc
+			} else {
+				self.insts[h.pc].out = pc
+			}
+		}
+	}
+
+	// single is a fragment of one instruction that goes on at its out.
+	mut fn single(op InstOp) Frag {
+		val pc = self.emit(op)
+		return Frag(pc, [Hole(pc, false)], true)
+	}
+
+	mut fn compile(n Node) Frag {
+		return match n {
+			NoMatch => Frag(0, [], false),
+			Empty => self.single(Nop),
+			Literal(runes, fold) => self.literal(runes, fold),
+			Class(ranges) => self.class(ranges),
+			AnyNotNL => self.consume(AnyRuneNotNL, 0),
+			AnyChar => self.consume(AnyRune, 0),
+			BeginLine => self.assert(atBeginLine),
+			EndLine => self.assert(atEndLine),
+			BeginText => self.assert(atBeginText),
+			EndText => self.assert(atEndText),
+			WordBoundary => self.assert(atWordBoundary),
+			NoWordBoundary => self.assert(atNoWordBoundary),
+			Capture(index, _, sub) => self.capture(index, *sub),
+			Star(sub, greedy) => self.star(self.compile(*sub), greedy),
+			Plus(sub, greedy) => self.plus(self.compile(*sub), greedy),
+			Quest(sub, greedy) => self.quest(self.compile(*sub), greedy),
+			Repeat(sub, min, max, greedy) => self.compile(expand(*sub, min, max, greedy)),
+			Concat(subs) => self.concat(subs),
+			Alternate(subs) => self.alternate(subs),
+		}
+	}
+
+	mut fn capture(index int, sub Node) Frag {
+		val open = self.save(2 * index)
+		val body = self.compile(sub)
+		val close = self.save(2 * index + 1)
+		return self.cat(self.cat(open, body), close)
+	}
+
+	mut fn concat(subs List<Node>) Frag {
+		if len(subs) == 0 {
+			return self.single(Nop)
+		}
+		var f = self.compile(subs[0])
+		for sub in subs[1:] {
+			f = self.cat(f, self.compile(sub))
+		}
+		return f
+	}
+
+	mut fn alternate(subs List<Node>) Frag {
+		var f = Frag(0, [], false)
+		for sub in subs {
+			f = self.alt(f, self.compile(sub))
+		}
+		return f
+	}
+
+	mut fn literal(runes List<rune>, fold bool) Frag {
+		if len(runes) == 0 {
+			return self.single(Nop)
+		}
+		var f = Frag(0, [], false)
+		for i, r in runes {
+			var op = InstOp.Rune1
+			if fold && unicode.simpleFold(r) != r {
+				op = RuneFold
+			}
+			val g = self.consume(op, r)
+			if i == 0 {
+				f = g
+			} else {
+				f = self.cat(f, g)
+			}
+		}
+		return f
+	}
+
+	mut fn class(ranges List<Range>) Frag {
+		if len(ranges) == 1 && ranges[0].lo == ranges[0].hi {
+			return self.consume(Rune1, ranges[0].lo)
+		}
+		if isAnyRune(ranges) {
+			return self.consume(AnyRune, 0)
+		}
+		if isAnyRuneNotNL(ranges) {
+			return self.consume(AnyRuneNotNL, 0)
+		}
+		val f = self.consume(RuneClass, 0)
+		self.insts[f.start].ranges = ranges
+		return f
+	}
+
+	mut fn consume(op InstOp, r rune) Frag {
+		var f = self.single(op)
+		self.insts[f.start].r = r
+		f.nullable = false
+		return f
+	}
+
+	mut fn assert(cond Conditions) Frag {
+		val f = self.single(Assert)
+		self.insts[f.start].arg = int(cond)
+		return f
+	}
+
+	mut fn save(slot int) Frag {
+		val f = self.single(Save)
+		self.insts[f.start].arg = slot
+		return f
+	}
+
+	mut fn cat(f1 Frag, f2 Frag) Frag {
+		if f1.start == 0 || f2.start == 0 {
+			return Frag(0, [], false)
+		}
+		self.patch(f1.holes, f2.start)
+		return Frag(f1.start, f2.holes, f1.nullable && f2.nullable)
+	}
+
+	mut fn alt(f1 Frag, f2 Frag) Frag {
+		if f1.start == 0 {
+			return f2
+		}
+		if f2.start == 0 {
+			return f1
+		}
+		val pc = self.emit(Split)
+		self.insts[pc].out = f1.start
+		self.insts[pc].arg = f2.start
+		var holes = f1.holes
+		holes = append(holes, ...f2.holes)
+		return Frag(pc, holes, f1.nullable || f2.nullable)
+	}
+
+	// quest is f1?: a Split preferring f1 when greedy, else skipping it.
+	mut fn quest(f1 Frag, greedy bool) Frag {
+		val pc = self.emit(Split)
+		var holes List<Hole> = []
+		if greedy {
+			self.insts[pc].out = f1.start
+			holes.push(Hole(pc, true))
+		} else {
+			self.insts[pc].arg = f1.start
+			holes.push(Hole(pc, false))
+		}
+		holes = append(holes, ...f1.holes)
+		return Frag(pc, holes, true)
+	}
+
+	// loop is a Split that runs f1 and comes back to itself.
+	mut fn loop(f1 Frag, greedy bool) Frag {
+		val pc = self.emit(Split)
+		var hole = Hole(pc, false)
+		if greedy {
+			self.insts[pc].out = f1.start
+			hole = Hole(pc, true)
+		} else {
+			self.insts[pc].arg = f1.start
+		}
+		self.patch(f1.holes, pc)
+		return Frag(pc, [hole], true)
+	}
+
+	mut fn star(f1 Frag, greedy bool) Frag {
+		if f1.nullable {
+			// (f1+)? keeps the order of preference right when f1 can
+			// match the empty string.
+			return self.quest(self.plus(f1, greedy), greedy)
+		}
+		return self.loop(f1, greedy)
+	}
+
+	mut fn plus(f1 Frag, greedy bool) Frag {
+		return Frag(f1.start, self.loop(f1, greedy).holes, f1.nullable)
+	}
+}
