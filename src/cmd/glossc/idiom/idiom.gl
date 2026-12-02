@@ -12,6 +12,10 @@
 // Passes:
 //
 //	params  a parameter assigned to is copied first: var p = p
+//	rawptr  unsafe.Pointer is written rawptr
+//	unsafe  a function doing what must be in an unsafe block has its body
+//	        in one (there is no unsafe fn)
+//	new     new(T) is &T(), or the address of a zero (&u32(0))
 package idiom
 
 import (
@@ -29,9 +33,15 @@ import (
 	"strings"
 )
 
-// An Edit inserts text at an offset of a file.
+// stats (-stats) counts the errors left by kind: the first words of
+// their messages.
+var stats = false
+var kinds Map<string, int> = {}
+
+// An Edit replaces del bytes at an offset of a file with text.
 struct Edit {
 	off  u32
+	del  u32
 	text string
 }
 
@@ -45,13 +55,15 @@ struct Pkg {
 // run is glosstool idiom's main.
 pub fn run(args List<string>) int {
 	var write = false
-	var passes = ["params"]
+	var passes = ["params", "rawptr", "unsafe", "new"]
 	var patterns List<string>
 	var i = 0
 	for i < len(args) {
 		val a = args[i]
 		if a == "-w" {
 			write = true
+		} else if a == "-stats" {
+			stats = true
 		} else if a == "-pass" && i + 1 < len(args) {
 			passes = strings.split(args[i + 1], ",")
 			i++
@@ -73,6 +85,13 @@ pub fn run(args List<string>) int {
 		fixed += f
 	}
 	fmt.printf("%d errors by Gloss's rules, %d fixed\n", total, fixed)
+	if stats {
+		var keys = kinds.keys().collect()
+		keys.sort((a string, b string) => kinds[b] - kinds[a])
+		for k in keys.take(40).collect() {
+			fmt.printf("%6d  %s\n", kinds[k], k)
+		}
+	}
 	return 0
 }
 
@@ -159,11 +178,16 @@ fn rewrite(p Pkg, exports Map<string, string>, passes List<string>, write bool) 
 		}
 	})
 	types.strictPkg = p.path
-	val _, _, diags = check.checkPackage(p.path, files, imp)
+	val _, info, diags = check.checkPackage(p.path, files, imp)
 	types.strictPkg = ""
 	var edits List<List<Edit>> = files.map(_ => List<Edit>([])).collect()
 	var fixed = 0
 	for d in diags {
+		if stats {
+			val words = strings.fields(d.msg)
+			val key = strings.join(words.slice()[:min(5, len(words))], " ")
+			kinds[key] = kinds[key] + 1
+		}
 		var fi = -1
 		for k, f in files {
 			if f.name == d.pos.file {
@@ -174,14 +198,32 @@ fn rewrite(p Pkg, exports Map<string, string>, passes List<string>, write bool) 
 			continue
 		}
 		val off = offsetOf(srcs[fi], d.pos.line, d.pos.col)
+		var fix = Option<List<Edit>>.None
 		if passes.contains("params") {
 			if val Some(e) = paramFix(files[fi], srcs[fi], off, d.msg) {
-				if !edits[fi].any(x => x.off == e.off && x.text == e.text) {
+				fix = Some([e])
+			}
+		}
+		if fix.isNone() && passes.contains("rawptr") && d.msg == "Gloss writes unsafe.Pointer as rawptr" {
+			// The error is at Pointer, of unsafe.Pointer.
+			val start = off - u32(len("unsafe."))
+			if srcs[fi][start:off + u32(len("Pointer"))] == "unsafe.Pointer" {
+				fix = Some([Edit(off: start, del: u32(len("unsafe.Pointer")), text: "rawptr")])
+			}
+		}
+		if fix.isNone() && passes.contains("unsafe") && strings.hasSuffix(d.msg, "must be inside an unsafe { } block") {
+			fix = unsafeFix(files[fi], srcs[fi], off)
+		}
+		if fix.isNone() && passes.contains("new") && strings.hasPrefix(d.msg, "Gloss has no new") {
+			fix = newFix(files[fi], fi, srcs[fi], off, &info)
+		}
+		if val Some(es) = fix {
+			for e in es {
+				if !edits[fi].any(x => x.off == e.off && x.del == e.del && x.text == e.text) {
 					edits[fi].push(e)
 				}
-				fixed++
-				continue
 			}
+			fixed++
 		}
 	}
 	for fi, f in files {
@@ -219,9 +261,12 @@ fn apply(src string, edits List<Edit>) string {
 	var b strings.Builder
 	var at u32 = 0
 	for e in sorted {
+		if e.off < at {
+			continue // overlaps an edit made
+		}
 		b.writeString(src[at:e.off])
 		b.writeString(e.text)
-		at = e.off
+		at = e.off + e.del
 	}
 	b.writeString(src[at:])
 	return b.string()
@@ -303,7 +348,71 @@ fn bodyInsert(fn_ cst.Node, src string, text string) ?Edit {
 			for var k = ls; k < len(src) && src[k] == '\t'; k++ {
 				indent += "\t"
 			}
-			return Some(Edit(off: brace + 1, text: "\n" + indent + "\t" + text))
+			return Some(Edit(off: brace + 1, del: 0, text: "\n" + indent + "\t" + text))
+		}
+	}
+	return None
+}
+
+// unsafeFix puts the body of the function around off in an unsafe block:
+// unsafe { after its {, and } before its }.
+fn unsafeFix(f *check.File, src string, off u32) ?List<Edit> {
+	var n = nodeAt(f.tree.root(), off)
+	for {
+		val k = n.kind()
+		if k == cst.NodeKind.FnDecl || k == cst.NodeKind.FnLit || k == cst.NodeKind.ArrowFn {
+			for c in n.children() {
+				if c.kind() == cst.NodeKind.Block {
+					// Already one unsafe block: nothing to add.
+					if strings.hasPrefix(strings.trimSpace(src[c.start() + 1:c.end()]), "unsafe {") {
+						return None
+					}
+					return Some([
+						Edit(off: c.start() + 1, del: 0, text: " unsafe {"),
+						Edit(off: c.end() - 1, del: 0, text: "}"),
+					])
+				}
+			}
+			return None
+		}
+		match n.parent() {
+			Some(p) => n = p,
+			None => return None,
+		}
+	}
+}
+
+// newFix rewrites new(T) at off as &T() for a struct, or the address of
+// T's zero for a number, bool or string.
+fn newFix(f *check.File, fi int, src string, off u32, info *check.Info) ?List<Edit> {
+	var n = nodeAt(f.tree.root(), off)
+	for n.kind() != cst.NodeKind.CallExpr {
+		match n.parent() {
+			Some(p) => n = p,
+			None => return None,
+		}
+	}
+	val text = src[n.start():n.end()]
+	if !strings.hasPrefix(text, "new(") || !strings.hasSuffix(text, ")") {
+		return None
+	}
+	val typ = text[4:len(text) - 1]
+	val tv = info.types.get(check.nodeKey(fi, n))
+	if val Some(t) = tv {
+		if val p, ok = t.typ.underlying().(*types.Pointer); ok {
+			val zero = switch val u = p.elem.underlying(); typeof(u) {
+				case *types.Struct: Some(`&${typ}()`)
+				case *types.Basic: switch {
+					case u.kind == types.BasicKind.Bool: Some(`&${typ}(false)`)
+					case u.kind == types.BasicKind.String: Some(`&${typ}("")`)
+					case u.kind == types.BasicKind.UnsafePointer || u.kind == types.BasicKind.UntypedNil: Option<string>.None
+					default: Some(`&${typ}(0)`)
+				}
+				default: Option<string>.None
+			}
+			if val Some(z) = zero {
+				return Some([Edit(off: n.start(), del: n.end() - n.start(), text: z)])
+			}
 		}
 	}
 	return None
