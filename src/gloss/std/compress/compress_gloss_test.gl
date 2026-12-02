@@ -1,0 +1,171 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package compress
+
+import (
+	"fmt"
+	"fs"
+	"io"
+	"test"
+	"testing"
+)
+
+fn sample(t *testing.T) Bytes {
+	return test.ok(t, fs.readBytes("testdata/sample.txt"))
+}
+
+// noise returns n bytes of pseudo-random data.
+fn noise(n int) Bytes {
+	val b = make([]u8, n)
+	var x = u32(12345)
+	for i in n {
+		x = x * 1103515245 + 12345
+		b[i] = u8(x >> 16)
+	}
+	return Bytes(b)
+}
+
+// inputs returns data of several shapes: empty, tiny, random, runs, text.
+fn inputs(t *testing.T) List<(string, Bytes)> {
+	val runs = make([]u8, 100000)
+	for i in len(runs) {
+		runs[i] = u8(i / 1000 % 3)
+	}
+	val s = sample(t)
+	return List([
+		("empty", Bytes([]u8([]))),
+		("one", Bytes("x")),
+		("short", Bytes("hello, hello, hello world")),
+		("noise", noise(70000)),
+		("zeros", Bytes(make([]u8, 300000))),
+		("runs", Bytes(runs)),
+		("text", s),
+		("text4", s.concat(s, s, s)),
+	])
+}
+
+pub fn testChecksums(t *testing.T) {
+	test.eq(t, crc32([]u8("123456789")), u32(0xcbf43926))
+	test.eq(t, crc32([]u8("")), u32(0))
+	test.eq(t, crc32([]u8("6789"), crc32([]u8("12345"))), u32(0xcbf43926))
+	test.eq(t, crc32([]u8("The quick brown fox jumps over the lazy dog")), u32(0x414fa339))
+	test.eq(t, adler32([]u8("Wikipedia")), u32(0x11e60398))
+	test.eq(t, adler32([]u8("")), u32(1))
+	val big = noise(100000)
+	test.eq(t, adler32(big[50000:], adler32(big[:50000])), adler32(big))
+	test.eq(t, crc32(big[33:], crc32(big[:33])), crc32(big))
+}
+
+pub fn testRoundTrips(t *testing.T) {
+	for item in inputs(t) { val name, data = item
+		for level in 10 {
+			val z = deflate(data, level)
+			match inflate(z) {
+				Ok(back) => if !back.equals(data) {
+					t.fatalf("%s level %d: round trip differs (%d bytes, want %d)", name, level, len(back), len(data))
+				},
+				Err(e) => t.fatalf("%s level %d: %v", name, level, e),
+			}
+		}
+		test.eqOk(t, gunzip(gzip(data)).map(b => b.equals(data)), true)
+		test.eqOk(t, unzlib(zlib(data, 9)).map(b => b.equals(data)), true)
+	}
+}
+
+pub fn testRatios(t *testing.T) {
+	val s = sample(t)
+	val l1 = len(deflate(s, 1))
+	val l6 = len(deflate(s, 6))
+	val l9 = len(deflate(s, 9))
+	test.isTrue(t, l6 <= l1 && l9 <= l6, fmt.sprintf("sizes by level %d %d %d", l1, l6, l9))
+	// Go's level 6 output is 11957 bytes.
+	test.isTrue(t, l6 < 12500, fmt.sprintf("level 6 is %d bytes", l6))
+	test.isTrue(t, len(deflate(Bytes(make([]u8, 300000)))) < 1000, "zeros")
+	test.isTrue(t, len(deflate(noise(70000))) <= 70000 + 64, "noise grows")
+}
+
+// Data compressed by Go's compress/gzip, zlib and flate.
+pub fn testGoVectors(t *testing.T) {
+	val s = sample(t)
+	for level in [-2, 0, 1, 6, 9] {
+		val z = test.ok(t, fs.readBytes(fmt.sprintf("testdata/go-%d.gz", level)))
+		test.eqOk(t, gunzip(z).map(b => b.equals(s)), true)
+		test.eqOk(t, readAll(reader(io.fromBytes(z), Gzip)).map(b => b.equals(s)), true)
+	}
+	test.eqOk(t, unzlib(test.ok(t, fs.readBytes("testdata/go-6.zlib"))).map(b => b.equals(s)), true)
+	test.eqOk(t, inflate(test.ok(t, fs.readBytes("testdata/go-6.deflate"))).map(b => b.equals(s)), true)
+	test.eqOk(t, gunzip(test.ok(t, fs.readBytes("testdata/go-multi.gz"))).map(b => string(b)), "hello, world\n")
+}
+
+fn readAll(r io.Reader) Result<Bytes, io.Error> { return io.readAll(r) }
+
+pub fn testStreams(t *testing.T) {
+	for item in inputs(t) { val name, data = item
+		for format in [Format.Gzip, Zlib, Raw] {
+			val buf = &io.Buffer()
+			val w = writer(buf, format, 6)
+			// Write in uneven pieces.
+			var rest = []u8(data)
+			var k = 1
+			for len(rest) > 0 {
+				val n = min(len(rest), k * 997)
+				test.ok(t, w.write(rest[:n]))
+				rest = rest[n:]
+				k++
+			}
+			test.ok(t, w.close())
+			val packed = buf.bytes()
+			test.eqOk(t, decode(packed, format).map(b => b.equals(data)), true)
+			// Read in small pieces.
+			val r = reader(io.fromBytes(packed), format)
+			var got []u8
+			val piece = make([]u8, 1000)
+			var more = true
+			for more {
+				match r.read(piece) {
+					Ok(Some(n)) => got = append(got, piece[:n]...),
+					Ok(None) => more = false,
+					Err(e) => t.fatalf("%s %v: %v", name, format, e),
+				}
+			}
+			if !Bytes(got).equals(data) {
+				t.fatalf("%s %v: streamed round trip differs", name, format)
+			}
+		}
+	}
+}
+
+pub fn testFlush(t *testing.T) {
+	val buf = &io.Buffer()
+	val w = writer(buf, Raw)
+	test.ok(t, w.write([]u8("first part, ")))
+	test.ok(t, w.flush())
+	// What is flushed decompresses without the rest.
+	val r = reader(io.fromBytes(buf.bytes()), Raw)
+	val part = make([]u8, 100)
+	test.eqOk(t, r.read(part), Some(12))
+	test.ok(t, w.write([]u8("second part")))
+	test.ok(t, w.close())
+	test.eqOk(t, inflate(buf.bytes()).map(b => string(b)), "first part, second part")
+}
+
+pub fn testCorrupt(t *testing.T) {
+	val z = gzip(sample(t))
+	test.eqErr(t, gunzip(z[:len(z) - 5]), UnexpectedEnd)
+	test.eqErr(t, gunzip(z[:len(z) / 2]), UnexpectedEnd)
+	val flipped = z.mutable()
+	flipped[len(flipped) - 6] ^= 1
+	test.eqErr(t, gunzip(Bytes(flipped)), Error.Checksum)
+	test.eqErr(t, gunzip(Bytes("not gzip at all")), Corrupt("gzip header"))
+	test.eqErr(t, gunzip(Bytes([]u8([]))), UnexpectedEnd)
+	test.eqErr(t, inflate(Bytes([]u8([0xff]))), Corrupt("block type 3"))
+	test.eqErr(t, unzlib(Bytes([]u8([0x78, 0x9c + 1]))), Corrupt("zlib header"))
+	// Garbage never panics.
+	for i in 200 {
+		val g = noise(i * 7 + 1).mutable()
+		g[0] = u8(i)
+		_ = inflate(Bytes(g))
+	}
+}

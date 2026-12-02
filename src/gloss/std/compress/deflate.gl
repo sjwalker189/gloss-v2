@@ -1,0 +1,559 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package compress
+
+import "math/bits"
+
+// A BitWriter writes bits first-bit-lowest, as deflate does.
+struct BitWriter {
+	out   []u8
+	bits  u64
+	count int
+
+	mut fn put(value u32, n int) {
+		self.bits |= u64(value) << self.count
+		self.count += n
+		if self.count >= 32 {
+			val b = self.bits
+			self.out = append(self.out, u8(b), u8(b >> 8), u8(b >> 16), u8(b >> 24))
+			self.bits >>= 32
+			self.count -= 32
+		}
+	}
+
+	// align writes what is left of the last byte as zero bits.
+	mut fn align() {
+		for self.count > 0 {
+			self.out = append(self.out, u8(self.bits))
+			self.bits >>= 8
+			self.count = max(0, self.count - 8)
+		}
+		self.bits = 0
+	}
+
+	// raw writes whole bytes; the writer must be aligned.
+	mut fn raw(data []u8) {
+		self.out = append(self.out, data...)
+	}
+
+	// take returns the whole bytes written so far, and forgets them.
+	mut fn take() []u8 {
+		val out = self.out
+		self.out = nil
+		return out
+	}
+}
+
+// The search settings of a compression level, as zlib has them.
+struct Settings {
+	// good: a match this long cuts the search of the next to a quarter.
+	good int
+	// lazy: in lazy mode, a match this long isn't improved on; in greedy
+	// mode, a longer match's positions aren't hashed.
+	lazy int
+	// nice: a match this long ends the search.
+	nice int
+	// chain: how many earlier positions to try.
+	chain int
+	// greedy takes the first match found, rather than also trying one
+	// at the next position.
+	greedy bool
+}
+
+fn settings(level int) Settings {
+	return match level {
+		1 => Settings(4, 4, 8, 4, true),
+		2 => Settings(4, 5, 16, 8, true),
+		3 => Settings(4, 6, 32, 32, true),
+		4 => Settings(4, 4, 16, 16, false),
+		5 => Settings(8, 16, 32, 32, false),
+		6 => Settings(8, 16, 128, 128, false),
+		7 => Settings(8, 32, 128, 256, false),
+		8 => Settings(32, 128, 258, 1024, false),
+		_ => Settings(32, 258, 258, 4096, false),
+	}
+}
+
+// clampLevel returns level within 0-9; a negative level is the default.
+fn clampLevel(level int) int {
+	return switch {
+	case level < 0: 6
+	case level > 9: 9
+	default: level
+	}
+}
+
+const hashBits = 15
+
+const hashSize = 1 << hashBits
+
+// maxTokens is how many literals and matches a block holds.
+const maxTokens = 1 << 14
+
+// lookahead is how much input a non-final pass leaves for the next, so
+// that every match it looks for can be its longest.
+const lookahead = maxMatch + minMatch + 1
+
+// A match token has this bit set, its length less 3 in bits 16-23 and
+// its distance less 1 in bits 0-15; a literal token is the byte.
+const matchFlag = u32(1) << 31
+
+// A Deflater compresses with LZ77 and Huffman coding (RFC 1951).
+// Positions index win, which holds the window behind the input and the
+// input not yet compressed.
+struct Deflater {
+	level int
+	set   Settings
+	win   []u8
+	// pos is the next position to compress.
+	pos int
+	// blockStart is the position of the current block's first byte, and
+	// covered the number of bytes its tokens stand for.
+	blockStart int
+	covered    int
+	// head holds the last position+1 with each hash, 0 for none; prev the
+	// position+1 before each position (by position mod windowSize) with
+	// the same hash.
+	head     []i32
+	prev     []i32
+	tokens   []u32
+	litFreq  []i32
+	distFreq []i32
+	bw       BitWriter
+	// The lazy search's pending match, at pos-1, when held.
+	held     bool
+	heldLen  int
+	heldDist int
+
+	// compress compresses the input to where the last lookahead bytes
+	// start, or with all to its end.
+	mut fn compress(all bool) {
+		if self.level == 0 {
+			self.pos = len(self.win)
+			self.covered = self.pos - self.blockStart
+			return
+		}
+		val end = switch { case all: len(self.win); default: len(self.win) - lookahead }
+		if self.set.greedy {
+			self.greedy(end)
+		} else {
+			self.lazy(end)
+		}
+		if all && self.held {
+			self.literal(self.win[self.pos - 1])
+			self.held = false
+		}
+	}
+
+	// finish compresses the rest of the input as the last block.
+	mut fn finish() {
+		self.compress(true)
+		self.flushBlock(true)
+	}
+
+	// insert hashes position p, and returns the last earlier position
+	// with the same hash, or -1.
+	mut fn insert(p int) int {
+		if p + minMatch > len(self.win) {
+			return -1
+		}
+		val w = self.win
+		val h = (u32(w[p]) | u32(w[p + 1]) << 8 | u32(w[p + 2]) << 16) * 0x1e35a7bd >> (32 - hashBits)
+		val last = int(self.head[h]) - 1
+		self.prev[p & windowMask] = self.head[h]
+		self.head[h] = i32(p + 1)
+		return last
+	}
+
+	// longest returns the longest match at p of more than best bytes,
+	// trying the positions from start back along the hash chain: its
+	// length, or best if none, and distance.
+	fn longest(p int, start int, best int) (int, int) {
+		val w = self.win
+		val most = min(maxMatch, len(w) - p)
+		var bestLen = best
+		var bestDist = 0
+		if bestLen >= most {
+			return bestLen, 0
+		}
+		var chain = self.set.chain
+		if best >= self.set.good {
+			chain >>= 2
+		}
+		val nice = min(self.set.nice, most)
+		var cand = start
+		for cand >= 0 && p - cand <= windowSize && chain > 0 {
+			if w[cand + bestLen] == w[p + bestLen] && w[cand] == w[p] && w[cand + 1] == w[p + 1] {
+				val n = matchLength(w, cand, p, most)
+				if n > bestLen {
+					bestLen = n
+					bestDist = p - cand
+					if n >= nice {
+						break
+					}
+				}
+			}
+			val next = int(self.prev[cand & windowMask]) - 1
+			// A slot overwritten by a later position ends the chain.
+			if next >= cand {
+				break
+			}
+			cand = next
+			chain--
+		}
+		return bestLen, bestDist
+	}
+
+	// greedy compresses to end taking each match found (levels 1-3).
+	mut fn greedy(end int) {
+		for self.pos < end {
+			val p = self.pos
+			val cand = self.insert(p)
+			var n = 0
+			var dist = 0
+			if cand >= 0 && p - cand <= windowSize {
+				n, dist = self.longest(p, cand, minMatch - 1)
+			}
+			if n >= minMatch {
+				self.match(n, dist)
+				if n <= self.set.lazy {
+					for var q = p + 1; q < p + n; q++ {
+						self.insert(q)
+					}
+				}
+				self.pos = p + n
+			} else {
+				self.literal(self.win[p])
+				self.pos = p + 1
+			}
+		}
+	}
+
+	// lazy compresses to end, taking a match only if the next position
+	// doesn't have a longer one (levels 4-9).
+	mut fn lazy(end int) {
+		for self.pos < end {
+			val p = self.pos
+			val cand = self.insert(p)
+			val prevLen = switch { case self.held: self.heldLen; default: minMatch - 1 }
+			var n = minMatch - 1
+			var dist = 0
+			if cand >= 0 && p - cand <= windowSize && prevLen < self.set.lazy {
+				n, dist = self.longest(p, cand, prevLen)
+				// A short match far away costs more than its literals.
+				if n == minMatch && dist > 4096 {
+					n = minMatch - 1
+				}
+				if dist == 0 {
+					n = minMatch - 1
+				}
+			}
+			if self.held && self.heldLen >= minMatch && n <= self.heldLen {
+				// The held match at p-1 is better: take it.
+				val last = p - 1 + self.heldLen
+				self.match(self.heldLen, self.heldDist)
+				for var q = p + 1; q < last; q++ {
+					self.insert(q)
+				}
+				self.pos = last
+				self.held = false
+			} else {
+				if self.held {
+					self.literal(self.win[p - 1])
+				}
+				self.held = true
+				self.heldLen = n
+				self.heldDist = dist
+				self.pos = p + 1
+			}
+		}
+	}
+
+	mut fn literal(b u8) {
+		self.tokens = append(self.tokens, u32(b))
+		self.litFreq[b]++
+		self.covered++
+		if len(self.tokens) >= maxTokens {
+			self.flushBlock(false)
+		}
+	}
+
+	mut fn match(n int, dist int) {
+		self.tokens = append(self.tokens, matchFlag | u32(n - minMatch) << 16 | u32(dist - 1))
+		self.litFreq[257 + int(lengthCodes[n - minMatch])]++
+		self.distFreq[distCode(dist)]++
+		self.covered += n
+		if len(self.tokens) >= maxTokens {
+			self.flushBlock(false)
+		}
+	}
+
+	// flushBlock writes the current block in whichever of the stored,
+	// fixed and dynamic forms is smallest.
+	mut fn flushBlock(final bool) {
+		val raw = self.win[self.blockStart:self.blockStart + self.covered]
+		val last = u32(switch { case final: 1; default: 0 })
+		if self.level == 0 {
+			self.stored(raw, final)
+		} else if len(self.tokens) > 0 || final {
+			self.litFreq[endOfBlock]++
+			val litLens = codeLengths(self.litFreq, 15)
+			var anyDist = false
+			for f in self.distFreq {
+				if f > 0 {
+					anyDist = true
+				}
+			}
+			if !anyDist {
+				self.distFreq[0] = 1
+			}
+			val distLens = codeLengths(self.distFreq, 15)
+			var numLit = numLitLen
+			for numLit > 257 && litLens[numLit - 1] == 0 {
+				numLit--
+			}
+			var numD = numDist
+			for numD > 1 && distLens[numD - 1] == 0 {
+				numD--
+			}
+			// The code lengths, run-length coded.
+			val runs = codeLengthRuns(litLens[:numLit], distLens[:numD])
+			val clFreq = make([]i32, 19)
+			for r in runs {
+				clFreq[r & 0x1f]++
+			}
+			// zlib rejects a code length code of one symbol: give it two.
+			var usedCl = 0
+			for f in clFreq {
+				if f > 0 {
+					usedCl++
+				}
+			}
+			if usedCl < 2 {
+				clFreq[switch { case clFreq[0] == 0: 0; default: 1 }] = 1
+			}
+			val clLens = codeLengths(clFreq, 7)
+			var numCl = 19
+			for numCl > 4 && clLens[codeLengthOrder[numCl - 1]] == 0 {
+				numCl--
+			}
+
+			// The sizes of the three forms, in bits.
+			var extra = 0
+			for code in 29 {
+				extra += int(self.litFreq[257 + code]) * int(lengthExtra[code])
+			}
+			for code in numDist {
+				extra += int(self.distFreq[code]) * int(distExtra[code])
+			}
+			var dynamic = 3 + 5 + 5 + 4 + 3 * numCl + extra
+			for r in runs {
+				dynamic += int(clLens[r & 0x1f]) + int(r >> 12)
+			}
+			var fixed = 3 + extra
+			val fixedLens = fixedLitLenLengths()
+			for s in numLitLen {
+				dynamic += int(self.litFreq[s]) * int(litLens[s])
+				fixed += int(self.litFreq[s]) * int(fixedLens[s])
+			}
+			for s in numDist {
+				dynamic += int(self.distFreq[s]) * int(distLens[s])
+				fixed += int(self.distFreq[s]) * 5
+			}
+			val storedBits = (len(raw) / 65535 + 1) * (3 + 7 + 32) + 8 * len(raw)
+
+			if storedBits <= fixed && storedBits <= dynamic {
+				self.stored(raw, final)
+			} else if fixed <= dynamic {
+				self.bw.put(last | 1 << 1, 3)
+				self.writeTokens(fixedLitLenCodes, fixedLens, fixedDistCodes, fixedDistLengths())
+			} else {
+				self.bw.put(last | 2 << 1, 3)
+				self.bw.put(u32(numLit - 257), 5)
+				self.bw.put(u32(numD - 1), 5)
+				self.bw.put(u32(numCl - 4), 4)
+				for i in numCl {
+					self.bw.put(u32(clLens[codeLengthOrder[i]]), 3)
+				}
+				val clCodes = canonicalCodes(clLens)
+				for r in runs {
+					val sym = r & 0x1f
+					self.bw.put(u32(clCodes[sym]), int(clLens[sym]))
+					if r >> 12 > 0 {
+						self.bw.put((r >> 5) & 0x7f, int(r >> 12))
+					}
+				}
+				self.writeTokens(canonicalCodes(litLens), litLens, canonicalCodes(distLens), distLens)
+			}
+		}
+		if final {
+			self.bw.align()
+		}
+		self.blockStart += self.covered
+		self.covered = 0
+		self.tokens = self.tokens[:0]
+		for i in len(self.litFreq) {
+			self.litFreq[i] = 0
+		}
+		for i in len(self.distFreq) {
+			self.distFreq[i] = 0
+		}
+	}
+
+	// stored writes raw as stored blocks of up to 65535 bytes.
+	mut fn stored(raw []u8, final bool) {
+		var rest = raw
+		for {
+			val n = min(len(rest), 65535)
+			val last = final && n == len(rest)
+			self.bw.put(u32(switch { case last: 1; default: 0 }), 3)
+			self.bw.align()
+			self.bw.put(u32(n) | u32(^u16(n)) << 16, 32)
+			self.bw.raw(rest[:n])
+			rest = rest[n:]
+			if len(rest) == 0 {
+				return
+			}
+		}
+	}
+
+	mut fn writeTokens(litCodes []u16, litLens []u8, distCodes []u16, distLens []u8) {
+		for t in self.tokens {
+			if t & matchFlag == 0 {
+				self.bw.put(u32(litCodes[t]), int(litLens[t]))
+				continue
+			}
+			val n = int((t >> 16) & 0xff)
+			val code = int(lengthCodes[n])
+			self.bw.put(u32(litCodes[257 + code]), int(litLens[257 + code]))
+			if lengthExtra[code] > 0 {
+				self.bw.put(u32(n + minMatch - lengthBase[code]), int(lengthExtra[code]))
+			}
+			val dist = int(t & 0xffff) + 1
+			val dc = distCode(dist)
+			self.bw.put(u32(distCodes[dc]), int(distLens[dc]))
+			if distExtra[dc] > 0 {
+				self.bw.put(u32(dist - distBase[dc]), int(distExtra[dc]))
+			}
+		}
+		self.bw.put(u32(litCodes[endOfBlock]), int(litLens[endOfBlock]))
+	}
+
+	// sync ends the current block and writes an empty stored block, so
+	// that everything written so far can be decompressed.
+	mut fn sync() {
+		self.compress(true)
+		self.flushBlock(false)
+		self.bw.put(0, 3)
+		self.bw.align()
+		self.bw.put(0xffff0000, 32)
+	}
+
+	// slide drops the input more than a window behind pos, once there is
+	// enough of it, keeping head and prev in step.
+	mut fn slide() {
+		val k = (self.pos - windowSize) / windowSize * windowSize
+		if k < windowSize {
+			return
+		}
+		if self.blockStart < k {
+			self.flushBlock(false)
+		}
+		copy(self.win, self.win[k:])
+		self.win = self.win[:len(self.win) - k]
+		self.pos -= k
+		self.blockStart -= k
+		val shift = i32(k)
+		for i in len(self.head) {
+			self.head[i] = max(0, self.head[i] - shift)
+		}
+		for i in len(self.prev) {
+			self.prev[i] = max(0, self.prev[i] - shift)
+		}
+	}
+}
+
+// matchLength returns how many bytes, up to most, are the same at a and
+// b in w, comparing eight at a time.
+fn matchLength(w []u8, a int, b int, most int) int {
+	var n = 0
+	for n + 8 <= most {
+		val x = load64(w, a + n) ^ load64(w, b + n)
+		if x != 0 {
+			return n + bits.trailingZeros64(x) >> 3
+		}
+		n += 8
+	}
+	for n < most && w[a + n] == w[b + n] {
+		n++
+	}
+	return n
+}
+
+// load64 returns the eight bytes of b at i, little-endian.
+fn load64(b []u8, i int) u64 {
+	val s = b[i:i + 8]
+	return u64(s[0]) | u64(s[1]) << 8 | u64(s[2]) << 16 | u64(s[3]) << 24 |
+		u64(s[4]) << 32 | u64(s[5]) << 40 | u64(s[6]) << 48 | u64(s[7]) << 56
+}
+
+fn newDeflater(level int, win []u8) Deflater {
+	val l = clampLevel(level)
+	return Deflater(
+		level: l,
+		set: settings(l),
+		win: win,
+		head: make([]i32, hashSize),
+		prev: make([]i32, windowSize),
+		tokens: make([]u32, 0, maxTokens),
+		litFreq: make([]i32, numLitLen),
+		distFreq: make([]i32, numDist),
+		bw: BitWriter(out: make([]u8, 0, len(win) / 2 + 64)),
+	)
+}
+
+// codeLengthRuns run-length codes the literal/length and distance code
+// lengths as code length symbols: each is the symbol in bits 0-4, its
+// extra bits' value in bits 5-11 and their number in bits 12-15.
+fn codeLengthRuns(lit []u8, dist []u8) []u32 {
+	val all = append(append([]u8([]), lit...), dist...)
+	var out []u32
+	var i = 0
+	for i < len(all) {
+		val l = all[i]
+		var run = 1
+		for i + run < len(all) && all[i + run] == l {
+			run++
+		}
+		i += run
+		if l == 0 {
+			for run >= 11 {
+				val n = min(run, 138)
+				out = append(out, runSymbol(18, n - 11, 7))
+				run -= n
+			}
+			if run >= 3 {
+				out = append(out, runSymbol(17, run - 3, 3))
+				run = 0
+			}
+		} else {
+			out = append(out, u32(l))
+			run--
+			for run >= 3 {
+				val n = min(run, 6)
+				out = append(out, runSymbol(16, n - 3, 2))
+				run -= n
+			}
+		}
+		for _ in run {
+			out = append(out, u32(l))
+		}
+	}
+	return out
+}
+
+fn runSymbol(sym int, value int, bits int) u32 {
+	return u32(sym) | u32(value) << 5 | u32(bits) << 12
+}

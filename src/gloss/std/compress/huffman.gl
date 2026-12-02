@@ -1,0 +1,208 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package compress
+
+import "slices"
+
+// A node of package-merge: a symbol, or a package of two nodes.
+struct MergeNode {
+	weight i64
+	// symbol is the symbol of a leaf, or -1 for a package.
+	symbol int
+	left   int
+	right  int
+}
+
+// codeLengths returns the length of each symbol's code in an optimal
+// prefix code for the frequencies freq with no code longer than limit:
+// a length-limited Huffman code, built by package-merge. Unused symbols
+// get length 0; a lone used symbol gets length 1.
+fn codeLengths(freq []i32, limit int) []u8 {
+	val lens = make([]u8, len(freq))
+	// The used symbols, by frequency then symbol: freq << 16 | symbol.
+	var keys []i64
+	for s, f in freq {
+		if f > 0 {
+			keys = append(keys, i64(f) << 16 | i64(s))
+		}
+	}
+	val n = len(keys)
+	if n == 0 {
+		return lens
+	}
+	if n == 1 {
+		lens[keys[0] & 0xffff] = 1
+		return lens
+	}
+	slices.sort(keys)
+
+	var nodes = make([]MergeNode, 0, n * 2 * limit)
+	val leaves = make([]int, n)
+	for i, k in keys {
+		leaves[i] = len(nodes)
+		nodes = append(nodes, MergeNode(weight: k >> 16, symbol: int(k & 0xffff), left: -1, right: -1))
+	}
+	// Only the first 2n-2 items of a list are ever taken.
+	val keep = 2 * n - 2
+	var list = leaves
+	for _ in limit - 1 {
+		// Package the list's items in pairs ...
+		var packages = make([]int, 0, len(list) / 2)
+		for var j = 0; j + 1 < len(list); j += 2 {
+			packages = append(packages, len(nodes))
+			nodes = append(nodes, MergeNode(weight: nodes[list[j]].weight + nodes[list[j + 1]].weight, symbol: -1, left: list[j], right: list[j + 1]))
+		}
+		// ... and merge them with the leaves, leaves first on ties.
+		var merged = make([]int, 0, min(keep, n + len(packages)))
+		var a = 0
+		var b = 0
+		for len(merged) < keep && (a < n || b < len(packages)) {
+			if b >= len(packages) || (a < n && nodes[leaves[a]].weight <= nodes[packages[b]].weight) {
+				merged = append(merged, leaves[a])
+				a++
+			} else {
+				merged = append(merged, packages[b])
+				b++
+			}
+		}
+		list = merged
+	}
+	// A symbol's length is the number of times it appears in the first
+	// 2n-2 items.
+	var stack []int
+	for i in min(keep, len(list)) {
+		stack = append(stack, list[i])
+		for len(stack) > 0 {
+			val node = nodes[stack[len(stack) - 1]]
+			stack = stack[:len(stack) - 1]
+			if node.symbol >= 0 {
+				lens[node.symbol]++
+			} else {
+				stack = append(stack, node.left, node.right)
+			}
+		}
+	}
+	return lens
+}
+
+// canonicalCodes returns the codes of a canonical prefix code with the
+// lengths lens, bit-reversed as deflate writes them (first bit lowest).
+fn canonicalCodes(lens []u8) []u16 {
+	var count [16]int
+	for l in lens {
+		count[l]++
+	}
+	count[0] = 0
+	var next [16]int
+	var code = 0
+	for var bits = 1; bits < 16; bits++ {
+		code = (code + count[bits - 1]) << 1
+		next[bits] = code
+	}
+	val codes = make([]u16, len(lens))
+	for s, l in lens {
+		if l > 0 {
+			codes[s] = reverseBits(next[l], int(l))
+			next[l]++
+		}
+	}
+	return codes
+}
+
+// reverseBits returns the low n bits of code in reverse order.
+fn reverseBits(code int, n int) u16 {
+	var r = 0
+	var c = code
+	for _ in n {
+		r = r << 1 | (c & 1)
+		c >>= 1
+	}
+	return u16(r)
+}
+
+// primaryBits is the number of bits a decoding table looks up at once;
+// longer codes continue in a second-level table.
+const primaryBits = 9
+
+// linkFlag marks a table entry that points to a second-level table.
+const linkFlag = 0x100
+
+// A Huffman decoding table. An entry holds a symbol << 16 | its code
+// length, or, with linkFlag, a second-level table's offset << 16 | its
+// index bits. A zero entry is a code that isn't in the table.
+struct Decoder {
+	table []u32
+}
+
+// newDecoder returns the decoding table for a code with the lengths
+// lens, or None if the lengths aren't a prefix code. An incomplete code
+// is accepted only as a lone code of length 1.
+fn newDecoder(lens []u8) Option<Decoder> {
+	var count [16]int
+	var used = 0
+	for l in lens {
+		count[l]++
+		if l > 0 {
+			used++
+		}
+	}
+	// Check the lengths fit a prefix code: no length oversubscribed.
+	var left = 1
+	for var bits = 1; bits < 16; bits++ {
+		left = left << 1 - count[bits]
+		if left < 0 {
+			return None
+		}
+	}
+	if left > 0 && !(used == 1 && count[1] == 1) && used != 0 {
+		return None
+	}
+	val codes = canonicalCodes(lens)
+	// The longest code under each primary index sizes its second-level
+	// table.
+	val mask = 1 << primaryBits - 1
+	var longest = make([]u8, 1 << primaryBits)
+	for s, l in lens {
+		if int(l) > primaryBits {
+			val p = int(codes[s]) & mask
+			longest[p] = max(longest[p], l)
+		}
+	}
+	var size = 1 << primaryBits
+	val offset = make([]int, 1 << primaryBits)
+	for p, l in longest {
+		if l > 0 {
+			offset[p] = size
+			size += 1 << (int(l) - primaryBits)
+		}
+	}
+	val table = make([]u32, size)
+	for p, l in longest {
+		if l > 0 {
+			table[p] = u32(offset[p]) << 16 | linkFlag | u32(int(l) - primaryBits)
+		}
+	}
+	for s, l in lens {
+		if l == 0 {
+			continue
+		}
+		val n = int(l)
+		val code = int(codes[s])
+		val entry = u32(s) << 16 | u32(n)
+		if n <= primaryBits {
+			for var i = code; i < 1 << primaryBits; i += 1 << n {
+				table[i] = entry
+			}
+		} else {
+			val p = code & mask
+			val sub = offset[p]
+			val subBits = int(longest[p]) - primaryBits
+			for var i = code >> primaryBits; i < 1 << subBits; i += 1 << (n - primaryBits) {
+				table[sub + i] = entry
+			}
+		}
+	}
+	return Some(Decoder(table))
+}
