@@ -13,28 +13,25 @@ import (
 	"../check"
 	"../importer"
 	"../types"
-	"bytes"
 	"fmt"
-	"golang/io"
-	"golang/os"
-	"golang/sync"
-	"golang/time"
-	"os/exec"
-	"path/filepath"
+	"fs"
+	"io"
+	"os"
+	"process"
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
+	"time"
 )
 
 // goroot returns the root of the Gloss tree: GOROOT if it names one (not
 // Go's own, which version managers export), else the tree the server was
 // built in.
 fn goroot() string {
-	if val r = os.getenv("GOROOT"); r != "" {
-		if val Ok(fi) = os.stat(filepath.join(r, "src", "gloss", "core")) {
-			if fi.isDir() {
-				return r
-			}
+	if val Some(r) = os.env("GOROOT") {
+		if r != "" && fs.isDir(fs.join(r, "src", "gloss", "core")) {
+			return r
 		}
 	}
 	return runtime.GOROOT()
@@ -42,22 +39,15 @@ fn goroot() string {
 
 // glossList runs gloss list with args in dir and returns its output.
 fn glossList(dir string, args List<string>) string {
-	val cmd = exec.command(filepath.join(goroot(), "bin", "gloss"), ...["list"].concat(args))
-	cmd.Dir = dir
-	cmd.Env = os.environ().concat(["GOROOT=" + goroot()])
-	var out bytes.Buffer
-	var errb bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errb
-	_ = cmd.run()
-	return out.string()
+	val cmd = process.command(fs.join(goroot(), "bin", "gloss"), ...["list"].concat(args))
+	return cmd.dir(dir).env("GOROOT", goroot()).allowFailure().run().map(out => out.stdout).unwrap("")
 }
 
 // An ExportEntry is the export data file of a package ("" if there is
 // none), and when it was looked up.
 struct ExportEntry {
 	file string
-	when time.Time
+	when time.Instant
 
 	// fresh reports whether the entry for path can be used: a standard
 	// package's doesn't change; a program's own packages are looked up
@@ -67,7 +57,7 @@ struct ExportEntry {
 		if isStdPath(path) && (self.file == "" || strings.hasPrefix(self.file, goroot())) {
 			return true
 		}
-		return time.since(self.when) < 3 * time.second
+		return time.since(self.when) < 3 * time.Second
 	}
 }
 
@@ -78,35 +68,40 @@ fn isStdPath(path string) bool {
 }
 
 // The export data found, by import path (and, for a relative import, by
-// directory and path), shared by the servers of the process.
-var exportMu sync.Mutex
-var exports Map<string, ExportEntry> = {}
-var pkgPaths Map<string, string> = {} // directory -> import path
+// directory and path), and the import paths of directories, shared by the
+// servers of the process.
+struct Found {
+	exports Map<string, ExportEntry>
+	pkgPaths Map<string, string> // directory -> import path
+}
+
+var found = sync.guard(Found(exports: {}, pkgPaths: {}))
 
 // resolveExports finds the export data of the packages paths, as
 // imported from dir, building them if need be.
 fn resolveExports(dir string, paths List<string>) {
-	exportMu.lock()
-	var missing List<string>
-	for p in paths {
-		if p == "unsafe" || p == "C" || p == "" || missing.contains(p) {
-			continue
-		}
-		if val Some(e) = exports.get(exportKey(dir, p)) {
-			if e.fresh(p) {
+	val missing = found.read((f Found) => {
+		var missing List<string>
+		for p in paths {
+			if p == "unsafe" || p == "C" || p == "" || missing.contains(p) {
 				continue
 			}
+			if val Some(e) = f.exports.get(exportKey(dir, p)) {
+				if e.fresh(p) {
+					continue
+				}
+			}
+			missing.push(p)
 		}
-		missing.push(p)
-	}
-	exportMu.unlock()
+		return missing
+	})
 	if len(missing) == 0 {
 		return
 	}
 	val now = time.now()
-	var found Map<string, ExportEntry> = {}
+	var entries Map<string, ExportEntry> = {}
 	for p in missing {
-		found[exportKey(dir, p)] = ExportEntry(file: "", when: now)
+		entries[exportKey(dir, p)] = ExportEntry(file: "", when: now)
 	}
 	// A relative import is listed alone: its import path isn't what the
 	// checker asks for.
@@ -114,7 +109,7 @@ fn resolveExports(dir string, paths List<string>) {
 	for p in missing {
 		if isRelative(p) {
 			val file = strings.trimSpace(glossList(dir, ["-e", "-export", "-f", "{{.Export}}", p]))
-			found[exportKey(dir, p)] = ExportEntry(file: file, when: now)
+			entries[exportKey(dir, p)] = ExportEntry(file: file, when: now)
 		} else {
 			plain.push(p)
 		}
@@ -124,16 +119,16 @@ fn resolveExports(dir string, paths List<string>) {
 		for line in strings.split(out, "\n") {
 			if val Some((path, file)) = strings.cut(line, "\t") {
 				if file != "" {
-					found[path] = ExportEntry(file: file, when: now)
+					entries[path] = ExportEntry(file: file, when: now)
 				}
 			}
 		}
 	}
-	exportMu.lock()
-	for k, e in found {
-		exports[k] = e
-	}
-	exportMu.unlock()
+	found.change((f *Found) => {
+		for k, e in entries {
+			f.exports[k] = e
+		}
+	})
 }
 
 fn isRelative(path string) bool {
@@ -152,25 +147,20 @@ fn exportKey(dir, path string) string {
 // "".
 fn exportFile(dir, path string) string {
 	resolveExports(dir, [path])
-	exportMu.lock()
-	defer exportMu.unlock()
-	if val Some(e) = exports.get(exportKey(dir, path)) {
-		return e.file
-	}
-	return ""
+	return found.read((f Found) => f.exports.get(exportKey(dir, path)).map(e => e.file).unwrap(""))
 }
 
 // lookupFrom is the importer's lookup of export data for the package in
 // dir.
-fn lookupFrom(dir string) fn(string) Result<io.ReadCloser, error> {
+fn lookupFrom(dir string) fn(string) Result<io.Reader, error> {
 	return (p string) => {
 		val file = exportFile(dir, p)
 		if file == "" {
-			return Err<io.ReadCloser, error>(fmt.errorf("can't find export data for %q", p))
+			return Err<io.Reader, error>(fmt.errorf("can't find export data for %q", p))
 		}
-		match os.open(file) {
-			Ok(f) => return Ok<io.ReadCloser, error>(f),
-			Err(e) => return Err<io.ReadCloser, error>(e),
+		match fs.open(file) {
+			Ok(f) => return Ok<io.Reader, error>(f),
+			Err(e) => return Err<io.Reader, error>(e),
 		}
 	}
 }
@@ -194,19 +184,16 @@ fn importCandidates(path string) List<string> {
 
 // packagePath returns the import path of the package in dir.
 fn packagePath(dir string) string {
-	exportMu.lock()
-	val cached = pkgPaths.get(dir)
-	exportMu.unlock()
-	if val Some(p) = cached {
+	if val Some(p) = found.read((f Found) => f.pkgPaths.get(dir)) {
 		return p
 	}
 	var p = strings.trimSpace(glossList(dir, ["-e", "-f", "{{.ImportPath}}", "."]))
 	if p == "" || strings.contains(p, "\n") {
-		p = filepath.base(dir)
+		p = fs.base(dir)
 	}
-	exportMu.lock()
-	pkgPaths[dir] = p
-	exportMu.unlock()
+	found.change((f *Found) => {
+		f.pkgPaths[dir] = p
+	})
 	return p
 }
 
@@ -229,15 +216,15 @@ var checkPanicHook ?fn(any, string) = None
 fn load(dir string, docs Map<string, string>) *Package {
 	val ps = newPackage(dir)
 	var names List<string>
-	if val Ok(entries) = os.readDir(dir) {
+	if val Ok(entries) = fs.list(dir).collect() {
 		for e in entries {
-			if strings.hasSuffix(e.name(), ".gl") && !e.isDir() {
-				names.push(filepath.join(dir, e.name()))
+			if strings.hasSuffix(e.name, ".gl") && !e.isDir() {
+				names.push(e.path)
 			}
 		}
 	}
 	for path, _ in docs {
-		if filepath.dir(path) == dir && strings.hasSuffix(path, ".gl") && !names.contains(path) {
+		if fs.dir(path) == dir && strings.hasSuffix(path, ".gl") && !names.contains(path) {
 			names.push(path)
 		}
 	}
@@ -248,8 +235,8 @@ fn load(dir string, docs Map<string, string>) *Package {
 		var text = ""
 		if val Some(t) = docs.get(path) {
 			text = t
-		} else if val Ok(b) = os.readFile(path) {
-			text = string(b)
+		} else if val Ok(t) = fs.readText(path) {
+			text = t
 		} else {
 			continue
 		}
@@ -325,7 +312,7 @@ fn protect(dir string, ps *Package, f fn()) {
 			if val Some(h) = checkPanicHook {
 				h(r, stack)
 			}
-			fmt.fprintf(os.stderr, "gloss lsp: checking %s: panic: %v\n%s", dir, r, stack)
+			fmt.eprintf("gloss lsp: checking %s: panic: %v\n%s", dir, r, stack)
 			var first = ""
 			if len(ps.paths) > 0 {
 				first = ps.paths[0]

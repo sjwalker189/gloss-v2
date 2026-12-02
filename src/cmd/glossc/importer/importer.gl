@@ -15,17 +15,17 @@
 package importer
 
 import (
-	"bufio"
 	"cmd/glossc/types"
 	"fmt"
+	"fs"
+	// The back end's translated packages: constant values, as types
+	// holds them, and the unified IR encoding the back end writes.
 	"go/constant"
-	"internal/exportdata"
 	"internal/pkgbits"
-	"golang/io"
-	"golang/os"
-	"os/exec"
-	"path/filepath"
+	"io"
+	"process"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
@@ -37,43 +37,30 @@ pub struct Importer {
 	// couldn't: each is tried once.
 	loaded Map<string, *types.Package>
 	failed Map<string, error>
-	// lookup opens a package's export data; by default, it finds the
-	// package with the go command's rules (exportdata.findPkg).
-	lookup ?fn(path string) Result<io.ReadCloser, error>
+	// lookup opens a package's export data (an archive as the compiler
+	// writes it); by default, the gloss command finds it. A reader that
+	// is an io.Closer is closed once read.
+	lookup ?fn(path string) Result<io.Reader, error>
 
 	// importFrom imports a package by a path relative to dir: "./greet".
 	pub mut fn importFrom(path, dir string) Result<*types.Package, error> {
-		val abs = filepath.join(dir, path)
+		val abs = fs.join(dir, path)
 		if val Some(p) = self.packages.get(abs) {
 			return Ok(p)
 		}
-		val file = exportFileIn(path, dir)?
-		val f, openErr = os.open(file)
-		if openErr != nil {
-			return Err(openErr)
-		}
-		defer f.close()
-		val data, err = exportdata.readUnified(bufio.newReader(f))
-		if err != nil {
-			return Err(fmt.errorf("import %q: %v", path, err))
-		}
-		val pr = &PkgReader(pd: pkgbits.newPkgDecoder(abs, string(data)), imp: self, objs: {}, pkgs: {}, typs: {})
+		val data = readFrom(path, exportFileIn(path, dir).andThen(openExport))?
+		val pr = &PkgReader(pd: pkgbits.newPkgDecoder(abs, data), imp: self, objs: {}, pkgs: {}, typs: {})
 		val p = pr.readPackage()
 		self.packages[abs] = p
 		return Ok(p)
 	}
 
 	// open opens the export data of the package with the path.
-	mut fn open(path string) Result<io.ReadCloser, error> {
+	mut fn open(path string) Result<io.Reader, error> {
 		if val Some(l) = self.lookup {
 			return l(path)
 		}
-		val filename = exportFile(path)?
-		val f, err = os.open(filename)
-		if err != nil {
-			return Err<io.ReadCloser, error>(err)
-		}
-		return Ok<io.ReadCloser, error>(f)
+		return exportFile(path).andThen(openExport)
 	}
 
 	// importPkg returns the package with the path, read from its export
@@ -89,23 +76,14 @@ pub struct Importer {
 		if val Some(e) = self.failed.get(path) {
 			return Err(e)
 		}
-		var rc io.ReadCloser
-		match self.open(path) {
-			Ok(f) => {
-				rc = f
-			},
-			Err(e) => {
-				self.failed[path] = e
-				return Err(e)
-			},
+		val opened = self.open(path)
+		if val Err(e) = opened {
+			self.failed[path] = e
+			return Err(e)
 		}
-		defer rc.close()
-		val data, err = exportdata.readUnified(bufio.newReader(rc))
-		if err != nil {
-			return Err(fmt.errorf("import %q: %v", path, err))
-		}
+		val data = readFrom(path, opened)?
 		val pr = &PkgReader(
-			pd: pkgbits.newPkgDecoder(path, string(data)),
+			pd: pkgbits.newPkgDecoder(path, data),
 			imp: self,
 			objs: {},
 			pkgs: {},
@@ -117,49 +95,123 @@ pub struct Importer {
 	}
 }
 
+// readFrom reads the unified export data of the package with the path
+// from what open opened, and closes it.
+fn readFrom(path string, opened Result<io.Reader, error>) Result<string, error> {
+	val r = opened?
+	val data = readUnified(r)
+	switch typeof(r) {
+	case io.Closer:
+		_ = r.close()
+	}
+	if val Err(e) = data {
+		return Err(fmt.errorf("import %q: %s", path, e))
+	}
+	return Ok(data.unwrap(""))
+}
+
+// openExport opens the export data file.
+fn openExport(file string) Result<io.Reader, error> {
+	match fs.open(file) {
+		Ok(f) => return Ok<io.Reader, error>(f),
+		Err(e) => return Err<io.Reader, error>(e),
+	}
+}
+
+// readUnified reads the unified export data of an archive as the
+// compiler writes it:
+//
+//	!<arch>\n              the archive's signature
+//	__.PKGDEF ... size ...  the header of its first file, 60 bytes
+//	go object ...\n         the object header
+//	...\n                   other headers, such as the build ID
+//	$$B\n                   the binary format's marker
+//	u<data>                 the unified export data
+//	\n$$\n                  the end of the section
+//
+// Only the first file is read.
+fn readUnified(r io.Reader) Result<string, string> {
+	val br = io.bufferedReader(r)
+	val sig = br.readExactly(8)
+	if val Err(e) = sig {
+		return Err(`can't find export data (${e.error()})`)
+	}
+	if string(sig.unwrap(Bytes(""))) != "!<arch>\n" {
+		return Err(`not the start of an archive file (${strconv.quote(string(sig.unwrap(Bytes(""))))})`)
+	}
+	val hdr = string(br.readExactly(60).unwrap(Bytes("")))
+	if len(hdr) < 60 || !strings.hasPrefix(strings.trim(hdr[0:16], " "), "__.PKGDEF") {
+		return Err("not a package file")
+	}
+	val size = strconv.atoi(strings.trim(hdr[48:58], " ")).unwrap(0)
+	if size <= 0 {
+		return Err("not a package file")
+	}
+	val read = br.readExactly(size)
+	if val Err(e) = read {
+		return Err(`can't read export data (${e.error()})`)
+	}
+	val def = string(read.unwrap(Bytes("")))
+	if !strings.hasPrefix(def, "go object ") {
+		return Err("not a go object file: " + strings.cut(def, "\n").map(c => c.0).unwrap(def))
+	}
+	// The headers, up to the line starting with $$.
+	var i = 0
+	for !strings.hasPrefix(def[i:], "$$") {
+		val nl = strings.index(def[i:], "\n")
+		if val None = nl {
+			return Err("can't find export data (no $$ marker)")
+		}
+		i += nl.unwrap(0) + 1
+	}
+	val rest = def[i:]
+	if strings.hasPrefix(rest, "$$\n") {
+		return Err("old textual export format no longer supported (recompile package)")
+	}
+	if !strings.hasPrefix(rest, "$$B\n") {
+		return Err("unknown export data header: " + strconv.quote(strings.cut(rest, "\n").map(c => c.0 + "\n").unwrap(rest)))
+	}
+	if len(rest) < 5 || rest[4] != 'u' {
+		return Err("binary export format no longer supported (recompile package)")
+	}
+	val marker = "\n$$\n"
+	if len(rest) < 5 + len(marker) || !strings.hasSuffix(rest, marker) {
+		return Err("missing the end-of-section marker \"\\n$$\\n\"")
+	}
+	return Ok(rest[5:len(rest) - len(marker)])
+}
+
+// glossCommand returns this toolchain's gloss command. (The gloss command
+// finds its own tree: it ignores a GOROOT that is not a Gloss tree, such
+// as a Go installation's.)
+fn glossCommand() string {
+	if val root = runtime.GOROOT(); root != "" && fs.isDir(fs.join(root, "src", "gloss", "core")) {
+		return fs.join(root, "bin", "gloss")
+	}
+	return "gloss"
+}
+
 // exportFileIn is exportFile for a relative path, from dir.
 fn exportFileIn(path, dir string) Result<string, error> {
-	var gloss = "gloss"
-	if val root = runtime.GOROOT(); root != "" {
-		if val Ok(_) = os.stat(filepath.join(root, "src", "gloss", "core")) {
-			gloss = filepath.join(root, "bin", "gloss")
-		}
+	match process.command(glossCommand(), "list", "-export", "-f", "{{.Export}}", path).dir(dir).run() {
+		Ok(out) => return exportFileOf(path, out.stdout),
+		Err(e) => return Err(fmt.errorf("can't find export data for %s in %s: %s", path, dir, e.error())),
 	}
-	val cmd = exec.command(gloss, "list", "-export", "-f", "{{.Export}}", path)
-	cmd.Dir = dir
-	val out, err = cmd.output()
-	if err != nil {
-		return Err(fmt.errorf("can't find export data for %s in %s: %v", path, dir, err))
-	}
-	val file = strings.trimSpace(string(out))
-	if file == "" {
-		return Err(fmt.errorf("no export data for %s", path))
-	}
-	return Ok(file)
 }
 
 // exportFile returns the file holding the export data of the package
 // with the path, building it if need be, with this toolchain's gloss
 // command.
 fn exportFile(path string) Result<string, error> {
-	// The gloss command finds its own tree (it ignores a GOROOT that is
-	// not a Gloss tree, such as a Go installation's).
-	var gloss = "gloss"
-	if val root = runtime.GOROOT(); root != "" {
-		if val Ok(_) = os.stat(filepath.join(root, "src", "gloss", "core")) {
-			gloss = filepath.join(root, "bin", "gloss")
-		}
+	match process.run(glossCommand(), "list", "-export", "-f", "{{.Export}}", path) {
+		Ok(out) => return exportFileOf(path, out.stdout),
+		Err(process.Error.Failed(_, _, stderr)) => return Err(fmt.errorf("can't find export data for %s: %s", path, strings.trimSpace(stderr))),
+		Err(e) => return Err(fmt.errorf("can't find export data for %s: %s", path, e.error())),
 	}
-	val cmd = exec.command(gloss, "list", "-export", "-f", "{{.Export}}", path)
-	val out, err = cmd.output()
-	if err != nil {
-		var msg = err.error()
-		if val e, ok = err.(*exec.ExitError); ok {
-			msg = strings.trimSpace(string(e.Stderr))
-		}
-		return Err(fmt.errorf("can't find export data for %s: %s", path, msg))
-	}
-	val file = strings.trimSpace(string(out))
+}
+
+fn exportFileOf(path, out string) Result<string, error> {
+	val file = strings.trimSpace(out)
 	if file == "" {
 		return Err(fmt.errorf("no export data for %s", path))
 	}
@@ -172,8 +224,9 @@ pub fn newImporter() *Importer {
 	return &Importer(packages: {}, loaded: {}, failed: {}, lookup: None)
 }
 
-// newImporterWith returns an importer opening export data with lookup.
-pub fn newImporterWith(lookup fn(path string) Result<io.ReadCloser, error>) *Importer {
+// newImporterWith returns an importer reading the export data lookup
+// opens (closing a reader that is an io.Closer).
+pub fn newImporterWith(lookup fn(path string) Result<io.Reader, error>) *Importer {
 	return &Importer(packages: {}, loaded: {}, failed: {}, lookup: Some(lookup))
 }
 
