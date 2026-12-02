@@ -1,0 +1,346 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package bignum
+
+import "math/bits"
+
+const digitChars = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+// The largest base for text and parse: digits, then lower case, then
+// upper case letters. Up to base 36 the letters' case doesn't matter.
+pub const maxBase = 62
+
+// Numbers of more limbs than this are converted to text by halves, each
+// divided by a power of the base close to its square root.
+const leafSize = 8
+
+// maxPow returns the largest power of b that fits in a limb, and its
+// exponent.
+fn maxPow(b u64) (u64, int) {
+	var p = b
+	var n = 1
+	val most = ^u64(0) / b
+	for p <= most {
+		p *= b
+		n++
+	}
+	return p, n
+}
+
+// powWord returns x**n, mod 2^64.
+fn powWord(x u64, n int) u64 {
+	var p u64 = 1
+	var b = x
+	var e = n
+	for e > 0 {
+		if e & 1 != 0 {
+			p *= b
+		}
+		b *= b
+		e >>= 1
+	}
+	return p
+}
+
+// natText formats x in base (2 to maxBase).
+fn natText(x []u64, base int) string {
+	if base < 2 || base > maxBase {
+		panic("bignum: invalid base")
+	}
+	if len(x) == 0 {
+		return "0"
+	}
+	val b = u64(base)
+	if b & (b - 1) == 0 {
+		return string(powerOfTwoText(x, b))
+	}
+	// Room for every digit, with one to spare for rounding.
+	val size = int(f64(natBitLen(x)) / log2(base)) + 2
+	val s = make([]u8, size)
+	val bb, ndigits = maxPow(b)
+	val table = divisors(len(x), b, ndigits, bb)
+	convertWords(x, s, b, ndigits, bb, table)
+	var i = 0
+	for s[i] == '0' {
+		i++
+	}
+	return string(s[i:])
+}
+
+// log2 returns log₂(base) for base >= 2, good to about 1e-15.
+fn log2(base int) f64 {
+	// Count the whole bits, then square the remainder (in [1, 2)) for
+	// each bit of the fraction.
+	var e = bits.len64(u64(base)) - 1
+	var m = f64(base) / f64(u64(1) << uint(e))
+	var r = f64(e)
+	var bit = 0.5
+	for _ in 52 {
+		m *= m
+		if m >= 2 {
+			m /= 2
+			r += bit
+		}
+		bit /= 2
+	}
+	return r
+}
+
+// powerOfTwoText formats x in a base that is a power of two, straight
+// from its bits.
+fn powerOfTwoText(x []u64, b u64) []u8 {
+	val shift = uint(bits.trailingZeros64(b))
+	val mask = b - 1
+	val size = (natBitLen(x) + int(shift) - 1) / int(shift)
+	val s = make([]u8, size)
+	var i = size
+	var w = x[0]  // the current limb
+	var nbits = uint(64) // its unprocessed bits
+	for var k = 1; k < len(x); k++ {
+		for nbits >= shift {
+			i--
+			s[i] = digitChars[w & mask]
+			w >>= shift
+			nbits -= shift
+		}
+		if nbits == 0 {
+			w = x[k]
+			nbits = 64
+		} else {
+			// A digit straddles two limbs.
+			w |= x[k] << nbits
+			i--
+			s[i] = digitChars[w & mask]
+			w = x[k] >> (shift - nbits)
+			nbits = 64 - (shift - nbits)
+		}
+	}
+	for w != 0 && i > 0 {
+		i--
+		s[i] = digitChars[w & mask]
+		w >>= shift
+	}
+	return s[i:]
+}
+
+// A divisor is a power of the base, bbb = bb^(leafSize·2^i), by which
+// convertWords splits a number into halves.
+struct divisor {
+	bbb     []u64
+	nbits   int // bit length of bbb
+	ndigits int // the number of base digits bbb holds
+}
+
+// divisors returns the divisors for converting numbers of m limbs: each
+// the square of the last, up to about half of m.
+fn divisors(m int, b u64, ndigits int, bb u64) []divisor {
+	if m <= leafSize {
+		return []
+	}
+	var k = 1
+	for var words = leafSize; words < m >> 1; words <<= 1 {
+		k++
+	}
+	val table = make([]divisor, k)
+	for i in k {
+		var d []u64
+		var nd int
+		if i == 0 {
+			d = natPowWord(bb, leafSize)
+			nd = ndigits * leafSize
+		} else {
+			d = natSqr(table[i - 1].bbb)
+			nd = 2 * table[i - 1].ndigits
+		}
+		// Grow by one digit at a time while it fits in as many limbs.
+		for {
+			val larger = natMulAddWord(d, b, 0)
+			if len(larger) > len(d) {
+				break
+			}
+			d = larger
+			nd++
+		}
+		table[i] = divisor(bbb: d, nbits: natBitLen(d), ndigits: nd)
+	}
+	return table
+}
+
+// natPowWord returns x**n.
+fn natPowWord(x u64, n int) []u64 {
+	var z = natOf(1)
+	var p = natOf(x)
+	var e = n
+	for e > 0 {
+		if e & 1 != 0 {
+			z = natMul(z, p)
+		}
+		e >>= 1
+		if e > 0 {
+			p = natSqr(p)
+		}
+	}
+	return z
+}
+
+// convertWords writes q's digits into s, right-aligned and padded on the
+// left with zeros. Long numbers are split by the largest divisor in table
+// below their square root and the halves converted recursively, which
+// takes Karatsuba-speed divisions rather than one limb division per
+// digit group.
+fn convertWords(q0 []u64, s0 []u8, b u64, ndigits int, bb u64, table []divisor) {
+	var q = q0
+	var s = s0
+	if len(table) > 0 {
+		var index = len(table) - 1
+		for len(q) > leafSize {
+			val maxLength = natBitLen(q)
+			val minLength = maxLength >> 1
+			for index > 0 && table[index - 1].nbits > minLength {
+				index--
+			}
+			if table[index].nbits >= maxLength && natCmp(table[index].bbb, q) >= 0 {
+				index--
+				if index < 0 {
+					panic("bignum: conversion table")
+				}
+			}
+			val qq, r = natDiv(q, table[index].bbb)
+			val h = len(s) - table[index].ndigits
+			convertWords(r, s[h:], b, ndigits, bb, table[:index])
+			s = s[:h]
+			q = qq
+		}
+	}
+
+	// Convert the rest a limb's worth of digits at a time.
+	var i = len(s)
+	if len(q) > 0 {
+		val buf = make([]u64, len(q))
+		copy(buf, q)
+		var qn = buf
+		for len(qn) > 0 {
+			var r = divWVW(qn, 0, qn, bb)
+			qn = norm(qn)
+			if b == 10 {
+				for _ in ndigits {
+					if i == 0 {
+						break
+					}
+					i--
+					val t = r / 10
+					s[i] = '0' + u8(r - t * 10)
+					r = t
+				}
+			} else {
+				for _ in ndigits {
+					if i == 0 {
+						break
+					}
+					i--
+					s[i] = digitChars[r % b]
+					r /= b
+				}
+			}
+		}
+	}
+	for i > 0 {
+		i--
+		s[i] = '0'
+	}
+}
+
+// digitValue returns the value of the digit c in base, or base if it isn't
+// one.
+fn digitValue(c u8, base int) int {
+	var d = base
+	if '0' <= c && c <= '9' {
+		d = int(c - '0')
+	} else if 'a' <= c && c <= 'z' {
+		d = int(c - 'a') + 10
+	} else if 'A' <= c && c <= 'Z' {
+		if base <= 36 {
+			d = int(c - 'A') + 10
+		} else {
+			d = int(c - 'A') + 36
+		}
+	}
+	if d >= base {
+		return base
+	}
+	return d
+}
+
+// Inputs of more digits than this are parsed by halves.
+const parseLeafDigits = 4000
+
+// natParse reads s, which is all digits in base (2 to maxBase), or returns
+// None if it isn't or is empty.
+fn natParse(s string, base int) Option<[]u64> {
+	if base < 2 || base > maxBase {
+		panic("bignum: invalid base")
+	}
+	if len(s) == 0 {
+		return None
+	}
+	for i in len(s) {
+		if digitValue(s[i], base) == base {
+			return None
+		}
+	}
+	val b = u64(base)
+	if b & (b - 1) == 0 {
+		return Some(powerOfTwoParse(s, uint(bits.trailingZeros64(b))))
+	}
+	val bb, n = maxPow(b)
+	return Some(parseDigits(s, b, bb, n))
+}
+
+// powerOfTwoParse reads the valid digits s in base 2^shift.
+fn powerOfTwoParse(s string, shift uint) []u64 {
+	val z = make([]u64, (len(s) * int(shift) + 63) / 64)
+	var bit uint = 0
+	for var i = len(s) - 1; i >= 0; i-- {
+		val d = u64(digitValue(s[i], 1 << shift))
+		val k = int(bit / 64)
+		val off = bit % 64
+		z[k] |= d << off
+		if off + shift > 64 {
+			z[k + 1] |= d >> (64 - off)
+		}
+		bit += shift
+	}
+	return norm(z)
+}
+
+// parseDigits reads the valid digits s in base b, given the largest limb
+// power of b, bb = b^n. Long inputs are split in two, hi·b^len(lo) + lo,
+// so that the work is in a few large multiplications.
+fn parseDigits(s string, b, bb u64, n int) []u64 {
+	if len(s) > parseLeafDigits {
+		val half = (len(s) / 2 + n - 1) / n * n // a whole number of limb groups
+		val cut = len(s) - half
+		val hi = parseDigits(s[:cut], b, bb, n)
+		val lo = parseDigits(s[cut:], b, bb, n)
+		val scale = natPowWord(bb, half / n)
+		return natAdd(natMul(hi, scale), lo)
+	}
+	var z []u64
+	var di u64 = 0
+	var i = 0
+	for k in len(s) {
+		di = di * b + u64(digitValue(s[k], int(b)))
+		i++
+		if i == n {
+			z = natMulAddWord(z, bb, di)
+			di = 0
+			i = 0
+		}
+	}
+	if i > 0 {
+		z = natMulAddWord(z, powWord(b, i), di)
+	}
+	return z
+}
