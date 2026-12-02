@@ -21,11 +21,10 @@
 # Both need gh, signed in to the repository ($GLOSS_BOOTSTRAP_REPO,
 # default sjwalker189/gloss-v2).
 set -e
-GOROOT=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
-export GOROOT
+root=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
 repo=${GLOSS_BOOTSTRAP_REPO:-sjwalker189/gloss-v2}
 platforms="darwin/arm64 linux/arm64 linux/amd64"
-cd "$GOROOT"
+cd "$root"
 if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
 	echo "release-bootstrap.sh: the tree has uncommitted changes" >&2
 	exit 2

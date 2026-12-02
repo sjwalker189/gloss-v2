@@ -1,0 +1,734 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package build
+
+// Building: compiling each package (a Unit) into an archive, in
+// dependency order and in parallel, through the build cache, and linking
+// programs.
+//
+// A compile's action ID is a hash of everything that goes into it: the
+// tools (their -V=full, which names their build), the flags, the sources
+// and the content IDs of the archives it imports. Its archive is kept in
+// the cache under that ID, with its content ID: a hash of the archive
+// without its build ID. The build ID written into an archive is
+// actionID/contentID, as Go's are.
+
+import (
+	"crypto"
+	"fs"
+	"os"
+	"process"
+	"strings"
+	"sync"
+	"text"
+	"time"
+)
+
+// Options are the build flags.
+struct Options {
+	all      bool   // -a: rebuild everything
+	x        bool   // -x: print the commands
+	v        bool   // -v: print the packages as they are built
+	trimpath bool
+	gcflags  List<(string, string)> // pattern, flags
+	ldflags  List<(string, string)>
+	toolexec List<string>
+	tags     List<string>
+	output   string // -o
+}
+
+// A Unit is a package compiled one way: as itself, with its tests, or
+// against another package's test variant.
+struct Unit {
+	pkg     *Package
+	key     string       // its identity in the build
+	path    string       // -p
+	files   List<string> // its .gl files, by name in pkg.dir (or absolute)
+	asm     List<string>
+	embeds  List<string>
+	imports List<Import>
+	deps    List<*Unit>  // the units its imports are
+	omitDebug bool       // a test or gloss run program: -dwarf=false
+
+	fn display(cwd string) string {
+		if self.path == "main" && self.pkg.path != "main" {
+			return self.pkg.display(cwd)
+		}
+		if strings.hasSuffix(self.key, "]") {
+			return self.pkg.display(cwd) + strings.cutPrefix(self.key, self.pkg.path).unwrap("")
+		}
+		return switch { case self.path == self.pkg.path: self.pkg.display(cwd); default: self.path }
+	}
+}
+
+// A Built is a unit's archive, or why there isn't one.
+struct Built {
+	ok      bool
+	archive string // the archive's file
+	action  string // the action ID, hex
+	content string // the content ID, hex
+}
+
+var failed = Built(ok: false, archive: "", action: "", content: "")
+
+// A Builder builds units.
+struct Builder {
+	cfg      Config
+	opts     Options
+	ld       *Loader
+	work     string
+	units    Map<string, *Unit>
+	tasks    sync.Guarded<Map<string, sync.Task<Built>>>
+	limit    sync.Limit
+	ids      sync.Guarded<Map<string, string>> // tool IDs; file hashes
+	next     *sync.AtomicInt // work directory numbers
+	running  *sync.AtomicInt // compiles running
+	printing sync.Guarded<int>
+
+	// unit returns p's unit.
+	mut fn unit(p *Package) *Unit {
+		if val Some(u) = self.units.get(p.path) {
+			return u
+		}
+		val u = &Unit(pkg: p, key: p.path, path: switch { case p.name == "main": "main"; default: p.path },
+			files: p.files, asm: p.asmFiles, embeds: p.embeds, imports: p.imports, deps: [], omitDebug: false)
+		self.units[u.key] = u
+		u.deps = self.depUnits(p, p.imports, None)
+		return u
+	}
+
+	// depUnits returns the units of the imports of p, with sub in place of
+	// its package and of what depends on it.
+	mut fn depUnits(p *Package, imports List<Import>, sub Option<*Unit>) List<*Unit> {
+		var out List<*Unit>
+		for imp in imports {
+			if imp.path == "unsafe" || imp.path == "C" {
+				continue
+			}
+			if val Some(q) = self.ld.pkgs.get(imp.path) {
+				if q.path != p.path {
+					out.push(self.unitIn(q, sub))
+				}
+			}
+		}
+		return out
+	}
+
+	// unitIn returns p's unit where sub stands for its package: p's own
+	// unit unless p depends on sub's package, when p is compiled again
+	// against sub.
+	mut fn unitIn(p *Package, sub Option<*Unit>) *Unit {
+		if val Some(s) = sub {
+			if p.path == s.pkg.path {
+				return s
+			}
+			if self.dependsOn(p, s.pkg.path, {}) {
+				val key = p.path + " [" + s.pkg.path + ".test]"
+				if val Some(u) = self.units.get(key) {
+					return u
+				}
+				val u = &Unit(pkg: p, key: key, path: p.path, files: p.files, asm: p.asmFiles, embeds: p.embeds,
+					imports: p.imports, deps: [], omitDebug: false)
+				self.units[key] = u
+				u.deps = self.depUnits(p, p.imports, sub)
+				return u
+			}
+		}
+		return self.unit(p)
+	}
+
+	// dependsOn reports whether p imports path, directly or not.
+	fn dependsOn(p *Package, path string, seen Map<string, bool>) bool {
+		for imp in p.imports {
+			if imp.path == path {
+				return true
+			}
+			if seen.get(imp.path).unwrap(false) {
+				continue
+			}
+			seen[imp.path] = true
+			if val Some(q) = self.ld.pkgs.get(imp.path) {
+				if self.dependsOn(q, path, seen) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	// build returns the archive of u, building what it needs.
+	mut fn build(u *Unit) Built {
+		return self.start(u).wait()
+	}
+
+	// start starts building u, and what it imports, once.
+	mut fn start(u *Unit) sync.Task<Built> {
+		if val Some(t) = self.tasks.read(m => m.get(u.key)) {
+			return t
+		}
+		var deps List<sync.Task<Built>>
+		for d in u.deps {
+			deps.push(self.start(d))
+		}
+		val b = self
+		return self.tasks.with(m => {
+			if val Some(t) = m.get(u.key) {
+				return t
+			}
+			val t = sync.spawn(() => {
+				var built List<Built>
+				for d in deps {
+					built.push(d.wait())
+				}
+				if built.any(x => !x.ok) {
+					return failed
+				}
+				return b.limit.run(() => b.compile(u, built)).unwrap(failed)
+			})
+			(*m)[u.key] = t
+			return t
+		})
+	}
+
+	// closure returns the units u imports, directly or not, the direct
+	// ones first.
+	fn closure(u *Unit) List<*Unit> {
+		var out List<*Unit>
+		var seen Map<string, bool> = {}
+		var queue = u.deps
+		for d in queue {
+			seen[d.key] = true
+		}
+		out.push(...queue)
+		var i = 0
+		for i < len(out) {
+			for d in out[i].deps {
+				if !seen.get(d.key).unwrap(false) {
+					seen[d.key] = true
+					out.push(d)
+				}
+			}
+			i++
+		}
+		return out
+	}
+
+	// built returns the archives of units, which have been built.
+	fn built(units List<*Unit>) List<Built> {
+		return units.map(d => self.tasks.read(m => m.get(d.key)).expect("built").wait()).collect()
+	}
+
+	// compile compiles u, whose imports are built (deps).
+	mut fn compile(u *Unit, deps List<Built>) Built {
+		val p = u.pkg
+		if len(p.errors) > 0 {
+			self.report(u.display(self.cfg.cwd), strings.join(p.errors.slice(), "\n") + "\n")
+			return failed
+		}
+		if len(u.files) == 0 {
+			self.report(u.display(self.cfg.cwd), "no Gloss files in " + p.dir + "\n")
+			return failed
+		}
+		val all = self.closure(u)
+		val allBuilt = self.built(all)
+		val glossc = self.toolID("glossc")
+		var importmap List<string>
+		for imp in u.imports {
+			if imp.raw != imp.path && imp.path != "unsafe" {
+				importmap.push("importmap " + imp.raw + "=" + imp.path)
+			}
+		}
+		importmap = importmap.sorted(strings.compare)
+		val flags = self.compileFlags(u)
+		val asmID = self.asmFlags(u, "$WORK/")
+
+		// The action ID.
+		var id = strings.Builder()
+		id.writeString(`compile ${u.path} ${self.cfg.os}/${self.cfg.arch}` + "\n" + `${glossc}` + "\n" + `${p.dir}` + "\n" + `${self.cfg.root}` + "\n")
+		id.writeString(strings.join(flags.slice(), " ") + "\n")
+		for f in u.files {
+			id.writeString(`file ${f} ${self.fileHash(fs.join(p.dir, f))}` + "\n")
+		}
+		if len(u.asm) > 0 {
+			id.writeString(`asm ${self.toolID("glossasm")}` + "\n" + `${strings.join(asmID.slice(), " ")}` + "\n")
+			for f in u.asm {
+				id.writeString(`file ${f} ${self.fileHash(fs.join(p.dir, f))}` + "\n")
+			}
+			for f in fs.list(p.dir).collect().unwrap([]) {
+				if strings.hasSuffix(f.name, ".h") {
+					id.writeString(`header ${f.name} ${self.fileHash(f.path)}` + "\n")
+				}
+			}
+		}
+		for e in u.embeds {
+			id.writeString(`embed ${e} ${self.fileHash(fs.join(p.dir, e))}` + "\n")
+		}
+		for l in importmap {
+			id.writeString(l + "\n")
+		}
+		for i, d in all {
+			id.writeString(`import ${d.path} ${allBuilt[i].content}` + "\n")
+		}
+		val action = crypto.checksum(id.string())
+
+		if !self.opts.all {
+			if val Some((b, log)) = self.cached(action) {
+				if log != "" {
+					// The compiler's messages, as it printed them.
+					self.report(u.display(self.cfg.cwd), log)
+				}
+				return b
+			}
+		}
+		if self.opts.v {
+			self.print(u.display(self.cfg.cwd) + "\n")
+		}
+
+		val dir = fs.join(self.work, "b" + text.fromInt(self.next.add(1)))
+		_ = fs.mkdir(dir)
+		val obj = dir + "/"
+		val asmFlags = self.asmFlags(u, obj)
+		var cfg = strings.Builder()
+		cfg.writeString("# import config\n")
+		for l in importmap {
+			cfg.writeString(l + "\n")
+		}
+		for i, d in all {
+			cfg.writeString(`packagefile ${d.path}=${allBuilt[i].archive}` + "\n")
+		}
+		self.writeFile(obj + "importcfg", cfg.string())
+		val buildID = shortID(action) + "/" + shortID(action)
+		var args List<string> = ["-o", obj + "_pkg_.a", "-trimpath", self.trimpath(u, obj), "-p", u.path, "-lang=go1.27"]
+		args.push(...flags)
+		args.push("-buildid", buildID, "-goversion", self.cfg.version)
+		if len(u.asm) > 0 {
+			_ = fs.write(obj + "go_asm.h", "")
+			var sym = asmFlags.concat(["-gensymabis", "-o", obj + "symabis"])
+			sym.push(...u.asm.map(f => "./" + f).collect())
+			if !self.run(u, p.dir, self.cfg.tool("glossasm"), sym) {
+				return failed
+			}
+			args.push("-symabis", obj + "symabis")
+		}
+		val c = self.concurrency()
+		if c > 1 {
+			args.push("-c=" + text.fromInt(i64(c)))
+		}
+		args.push("-nolocalimports", "-importcfg", obj + "importcfg")
+		if len(u.embeds) > 0 {
+			args.push("-embedcfg", obj + "embedcfg")
+			_ = fs.write(obj + "embedcfg", embedConfig(p.dir, u.embeds))
+		}
+		args.push("-pack")
+		if len(u.asm) > 0 {
+			args.push("-asmhdr", obj + "go_asm.h")
+		}
+		for f in u.files {
+			args.push(self.sourcePath(p.dir, f))
+		}
+		val ok, log = self.capture(self.cfg.cwd, self.cfg.tool("glossc"), args)
+		self.running.add(-1)
+		if log != "" {
+			self.report(u.display(self.cfg.cwd), log)
+		}
+		if !ok {
+			return failed
+		}
+		if len(u.asm) > 0 {
+			var objs List<string>
+			for f in u.asm {
+				val o = obj + strings.trimSuffix(f, ".s") + ".o"
+				objs.push(o)
+				if !self.run(u, p.dir, self.cfg.tool("glossasm"), asmFlags.concat(["-o", o, "./" + f])) {
+					return failed
+				}
+			}
+			self.showCmd(p.dir, ["gloss", "tool", "pack", "r", obj + "_pkg_.a"].concat(objs))
+			if val Err(e) = appendToArchive(obj + "_pkg_.a", objs) {
+				self.report(u.display(self.cfg.cwd), e + "\n")
+				return failed
+			}
+		}
+		return self.store(u, action, buildID, obj + "_pkg_.a", log)
+	}
+
+	// store sets the content ID in the archive's build ID and moves it into
+	// the cache.
+	fn store(u *Unit, action string, buildID string, archive string, log string) Built {
+		val data = fs.readBytes(archive)
+		if val Err(e) = data {
+			self.report(u.display(self.cfg.cwd), e.error() + "\n")
+			return failed
+		}
+		val s = string(data.unwrap(Bytes("")))
+		val content = crypto.checksum(strings.replaceAll(s, buildID, strings.repeat("\x00", len(buildID))))
+		self.showCmd(u.pkg.dir, ["gloss", "tool", "buildid", "-w", archive])
+		val final = shortID(action) + "/" + shortID(content)
+		val file = self.cacheFile(action, "-d")
+		_ = fs.mkdir(fs.dir(file))
+		val tmp = file + ".tmp" + text.fromInt(i64(os.pid()))
+		if val Err(e) = fs.write(tmp, strings.replaceAll(s, buildID, final)) {
+			self.report(u.display(self.cfg.cwd), e.error() + "\n")
+			return failed
+		}
+		_ = fs.move(tmp, file)
+		_ = fs.write(self.cacheFile(action, "-a"), content + "\n" + log)
+		return Built(ok: true, archive: file, action: action, content: content)
+	}
+
+	fn cacheFile(action string, suffix string) string {
+		return fs.join(self.cfg.cache, action[:2], action + suffix)
+	}
+
+	// cached returns the archive the cache has for an action.
+	fn cached(action string) Option<(Built, string)> {
+		val c = fs.readText(self.cacheFile(action, "-a"))
+		if val Ok(entry) = c {
+			val content, log = strings.cut(entry, "\n").unwrap((entry, ""))
+			val file = self.cacheFile(action, "-d")
+			if fs.exists(file) && len(content) == 64 {
+				return Some((Built(ok: true, archive: file, action: action, content: content), log))
+			}
+		}
+		return None
+	}
+
+	// compileFlags returns the flags of u's compile that aren't paths.
+	fn compileFlags(u *Unit) List<string> {
+		var f List<string>
+		if u.pkg.tree {
+			f.push("-std")
+		}
+		if len(u.asm) == 0 && !incomplete.contains(u.pkg.path) {
+			f.push("-complete")
+		}
+		if u.omitDebug {
+			f.push("-dwarf=false")
+		}
+		if self.cfg.os == "darwin" {
+			f.push("-shared")
+		}
+		f.push(...self.userFlags(self.opts.gcflags, u.pkg))
+		return f
+	}
+
+	fn asmFlags(u *Unit, obj string) List<string> {
+		var f List<string> = ["-p", u.path, "-trimpath", self.trimpath(u, obj),
+			"-I", obj, "-I", fs.join(self.cfg.root, "pkg", "include"),
+			"-D", "GOOS_" + self.cfg.os, "-D", "GOARCH_" + self.cfg.arch]
+		if self.cfg.os == "darwin" {
+			f.push("-shared")
+		}
+		if u.pkg.tree {
+			f.push("-std")
+		}
+		if self.cfg.arch == "amd64" {
+			f.push("-D", "GOAMD64_v1")
+		}
+		return f
+	}
+
+	// trimpath returns the -trimpath rewrites of u's compile in dir.
+	fn trimpath(u *Unit, dir string) string {
+		if !self.opts.trimpath {
+			return dir + "=>"
+		}
+		val to = switch { case strings.hasPrefix(u.pkg.path, "_/"): fs.base(u.pkg.dir); default: u.pkg.path }
+		return u.pkg.dir + "=>" + to + ";" + dir + "=>"
+	}
+
+	// userFlags returns the flags of -gcflags or -ldflags for p.
+	fn userFlags(settings List<(string, string)>, p *Package) List<string> {
+		var out List<string> = []
+		for s in settings {
+			val pattern, flags = s
+			if pattern == "" && p.cmdline || pattern != "" && matchPattern(pattern, p, self.cfg.cwd) {
+				out = splitQuoted(flags)
+			}
+		}
+		return out
+	}
+
+	// sourcePath returns how the compiler is given the file f of dir:
+	// absolute, as the archive (cached for any working directory) records
+	// it. (report shows the paths below the working directory relative.)
+	fn sourcePath(dir string, f string) string {
+		if fs.isAbsolute(f) {
+			return f
+		}
+		return fs.join(dir, f)
+	}
+
+	// concurrency returns the -c of a compile starting: the processors
+	// shared among the compiles running.
+	fn concurrency() int {
+		val n = int(self.running.add(1))
+		val cpus = os.cpus()
+		return max(min(cpus, max(4, cpus * 2 / n)), 1)
+	}
+
+	// toolID returns the identity of a tool: its -V=full, which names its
+	// build.
+	fn toolID(name string) string {
+		val key = "tool " + name
+		if val Some(id) = self.ids.read(m => m.get(key)) {
+			return id
+		}
+		val c = self.command(self.cfg.tool(name), ["-V=full"])
+		val id = match c.run() {
+			Ok(out) => strings.trimSpace(out.stdout),
+			Err(e) => "unknown " + e.error(),
+		}
+		self.ids.change(m => { (*m)[key] = id })
+		return id
+	}
+
+	// fileHash returns the hash of a file's content.
+	fn fileHash(path string) string {
+		if val Some(h) = self.ids.read(m => m.get(path)) {
+			return h
+		}
+		val h = match fs.readBytes(path) {
+			Ok(b) => crypto.checksum(b),
+			Err(e) => "missing " + e.error(),
+		}
+		self.ids.change(m => { (*m)[path] = h })
+		return h
+	}
+
+	// command returns the command running tool with args, through
+	// -toolexec, in the tools' environment.
+	fn command(tool string, args List<string>) process.Command {
+		var c = process.command(tool, ...args)
+		if len(self.opts.toolexec) > 0 {
+			c = process.command(self.opts.toolexec[0], ...self.opts.toolexec.skip(1).collect().concat([tool]).concat(args))
+		}
+		return c.env("GLOSSROOT", self.cfg.root).env("GLOSSOS", self.cfg.os).env("GLOSSARCH", self.cfg.arch).withoutEnv("GOROOT", "GOOS", "GOARCH", "GOEXPERIMENT", "GOARM64", "GOAMD64", "GOFLAGS", "GO386", "GOARM").allowFailure()
+	}
+
+	// run runs a tool for u in dir, reporting its output.
+	fn run(u *Unit, dir string, tool string, args List<string>) bool {
+		return self.runEnv(u.display(self.cfg.cwd), dir, tool, args, [])
+	}
+
+	// capture runs a tool in dir and returns whether it succeeded and what
+	// it printed.
+	fn capture(dir string, tool string, args List<string>) (bool, string) {
+		self.showCmd(dir, [tool].concat(args))
+		return match self.command(tool, args).dir(dir).mergeOutput().run() {
+			Ok(out) => (out.code == 0, out.stdout),
+			Err(e) => (false, e.error() + "\n"),
+		}
+	}
+
+	fn runEnv(what string, dir string, tool string, args List<string>, env List<(string, string)>) bool {
+		self.showCmd(dir, [tool].concat(args))
+		var c = self.command(tool, args).dir(dir)
+		for kv in env {
+			c = c.env(kv.0, kv.1)
+		}
+		match c.run() {
+			Ok(out) => {
+				val text = out.stdout + out.stderr
+				if out.code != 0 || text != "" {
+					self.report(what, text)
+				}
+				return out.code == 0
+			},
+			Err(e) => {
+				self.report(what, e.error() + "\n")
+				return false
+			},
+		}
+	}
+
+	// showCmd prints a command with -x.
+	fn showCmd(dir string, args List<string>) {
+		if !self.opts.x {
+			return
+		}
+		var b = strings.Builder()
+		b.writeString("cd " + dir + "\n")
+		for i, a in args {
+			if i > 0 {
+				b.writeByte(' ')
+			}
+			val w = strings.replaceAll(a, self.work, "$WORK")
+			b.writeString(switch { case w == "" || strings.containsAny(w, " \t\"'"): text.quote(w); default: w })
+		}
+		self.eprint(b.string() + "\n")
+	}
+
+	// writeFile writes a file of the build, showing it with -x.
+	fn writeFile(path string, content string) {
+		if self.opts.x {
+			self.eprint(strings.replaceAll("cat >" + path + " << 'EOF'\n" + content + "EOF\n", self.work, "$WORK"))
+		}
+		_ = fs.write(path, content)
+	}
+
+	// report prints a tool's output for what.
+	fn report(what string, out string) {
+		val o = strings.replaceAll(strings.replaceAll(out, self.work, "$WORK"), self.cfg.cwd + "/", "./")
+		self.eprint("# " + what + "\n" + o)
+	}
+
+	fn print(s string) {
+		self.printing.change(_ => { fmt_print(s) })
+	}
+
+	fn eprint(s string) {
+		self.printing.change(_ => { fmt_eprint(s) })
+	}
+
+	// link links the program of the main unit u to out.
+	mut fn link(u *Unit, out string, test bool) bool {
+		val main = self.build(u)
+		if !main.ok {
+			return false
+		}
+		val all = self.closure(u)
+		val built = self.built(all)
+		val dir = fs.join(self.work, "b" + text.fromInt(self.next.add(1)))
+		_ = fs.mkdir(dir)
+		var cfg = strings.Builder()
+		var id = strings.Builder()
+		id.writeString(`link ${self.cfg.os}/${self.cfg.arch}` + "\n" + `${self.toolID("glosslink")}` + "\n" + `${main.content}` + "\n")
+		for i, d in all {
+			cfg.writeString(`packagefile ${d.path}=${built[i].archive}` + "\n")
+			id.writeString(`${d.path} ${built[i].content}` + "\n")
+		}
+		self.writeFile(fs.join(dir, "importcfg.link"), cfg.string())
+		var flags List<string> = ["-o", out, "-importcfg", fs.join(dir, "importcfg.link")]
+		if u.omitDebug {
+			flags.push("-s", "-w")
+		}
+		val ld = self.userFlags(self.opts.ldflags, u.pkg)
+		id.writeString(strings.join(ld.slice(), " ") + "\n")
+		val action = shortID(crypto.checksum(id.string()))
+		val buildID = action + "/" + shortID(main.action) + "/" + shortID(main.content) + "/" + action
+		if u.pkg.tree && strings.hasPrefix(u.pkg.path, "cmd/") {
+			flags.push("-X=cmd/glossc/internal/objabi.buildID=" + buildID)
+		}
+		flags.push("-buildmode=" + switch { case self.cfg.os == "darwin": "pie"; default: "exe" })
+		flags.push("-buildid=" + buildID)
+		flags.push(...ld)
+		if test {
+			flags.push("-X", "gloss/std/testing.testBinary=1")
+		}
+		flags.push("-extld=" + switch { case self.cfg.os == "darwin": "clang"; default: "gcc" })
+		flags.push(main.archive)
+		val root = switch { case self.opts.trimpath: ""; default: self.cfg.root }
+		return self.runEnv(u.display(self.cfg.cwd), ".", self.cfg.tool("glosslink"), flags, [("GLOSSROOT", root)])
+	}
+}
+
+// The standard packages with declarations supplied by the runtime (Go's
+// cmd/go doesn't give their compiles -complete).
+var incomplete List<string> = ["bytes", "internal/poll", "net", "os", "gloss/internal/bytes", "gloss/internal/internal/poll",
+	"gloss/internal/net", "gloss/internal/os", "runtime/metrics", "runtime/pprof", "runtime/trace", "sync", "syscall",
+	"time", "gloss/internal/time"]
+
+fn newBuilder(cfg Config, opts Options, ld *Loader) Result<*Builder, string> {
+	val work = fs.join(cfg.cache, "work", "gloss-build" + text.fromInt(i64(os.pid())) + "-" + text.fromInt(time.now().unixNanos() % 1_000_000_000))
+	if val Err(e) = fs.mkdir(work) {
+		return Err(e.error())
+	}
+	if opts.x {
+		fmt_eprint("WORK=" + work + "\n")
+	}
+	return Ok(&Builder(cfg: cfg, opts: opts, ld: ld, work: work, units: {}, tasks: sync.guard<Map<string, sync.Task<Built>>>({}),
+		limit: sync.limit(os.cpus()), ids: sync.guard<Map<string, string>>({}), next: &sync.AtomicInt(), running: &sync.AtomicInt(),
+		printing: sync.guard(0)))
+}
+
+// shortID returns the 20-character form of a hash (hex), as build IDs
+// are written.
+fn shortID(hex string) string {
+	return text.decodeHex(hex[:30]).unwrap(Bytes("")).toBase64(url: true)
+}
+
+// embedConfig returns the -embedcfg of a package in dir embedding files.
+fn embedConfig(dir string, files List<string>) string {
+	var b = strings.Builder()
+	b.writeString("{\n\t\"Patterns\": {")
+	for i, f in files {
+		b.writeString(switch { case i > 0: ",\n\t\t"; default: "\n\t\t" })
+		b.writeString(text.quote(f) + ": [" + text.quote(f) + "]")
+	}
+	b.writeString("\n\t},\n\t\"Files\": {")
+	for i, f in files {
+		b.writeString(switch { case i > 0: ",\n\t\t"; default: "\n\t\t" })
+		b.writeString(text.quote(f) + ": " + text.quote(fs.join(dir, f)))
+	}
+	b.writeString("\n\t}\n}\n")
+	return b.string()
+}
+
+// matchPattern reports whether a -gcflags pattern matches p: all, an
+// import path or directory, either ending in /... for those below it.
+fn matchPattern(pattern string, p *Package, cwd string) bool {
+	if pattern == "all" {
+		return true
+	}
+	val d = p.display(cwd)
+	if val Some(prefix) = strings.cutSuffix(pattern, "/...") {
+		return p.path == prefix || strings.hasPrefix(p.path, prefix + "/") || d == prefix || strings.hasPrefix(d, prefix + "/") || prefix == "." && strings.hasPrefix(d, "./")
+	}
+	return p.path == pattern || d == pattern
+}
+
+// splitQuoted splits s into words at spaces, keeping quoted words
+// ('a b' or "a b") whole.
+fn splitQuoted(s string) List<string> {
+	var out List<string>
+	var cur = strings.Builder()
+	var quote u8 = 0
+	var inWord = false
+	for i in len(s) {
+		val c = s[i]
+		switch {
+		case quote != 0 && c == quote:
+			quote = 0
+		case quote != 0:
+			cur.writeByte(c)
+		case c == '\'' || c == '"':
+			quote = c
+			inWord = true
+		case c == ' ' || c == '\t' || c == '\n':
+			if inWord {
+				out.push(cur.string())
+				cur.reset()
+				inWord = false
+			}
+		default:
+			cur.writeByte(c)
+			inWord = true
+		}
+	}
+	if inWord {
+		out.push(cur.string())
+	}
+	return out
+}
+
+// appendToArchive appends the object files objs to the Go archive
+// (gloss tool pack r).
+fn appendToArchive(archive string, objs List<string>) Result<void, string> {
+	var b = strings.Builder()
+	for o in objs {
+		val data = fs.readBytes(o).mapErr(e => e.error())?
+		var name = fs.base(o)
+		name = switch { case len(name) > 16: name[:16]; default: text.padEnd(name, 16) }
+		b.writeString(name)
+		b.writeString(text.padEnd("0", 12) + text.padEnd("0", 6) + text.padEnd("0", 6) + text.padEnd("644", 8))
+		b.writeString(text.padEnd(text.fromInt(i64(len(data))), 10) + "`\n")
+		b.writeString(string(data))
+		if len(data) % 2 == 1 {
+			b.writeByte(0)
+		}
+	}
+	return fs.append(archive, b.string()).mapErr(e => e.error())
+}

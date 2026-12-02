@@ -143,8 +143,8 @@ Renderers use keys to offer services, such as `html.location` and
     (errno, malloc's arenas, a driver's threads), and callbacks find
     `g` in it. Importing ffi makes a program dynamically linked against
     libc.so.6 (glibc 2.34 or later); other programs stay static. Its
-    tests run on Linux in containers: build them with `GOOS=linux
-    GOARCH=arm64 gloss test -c ./gloss/sys/ffi`, then run the binary
+    tests run on Linux in containers: build them with `GLOSSOS=linux
+    GLOSSARCH=arm64 gloss test -c ./gloss/sys/ffi`, then run the binary
     under `docker run --platform linux/arm64 debian:stable-slim` (and
     the same for amd64).
   - **Wayland.** `gloss/sys/wayland` speaks the Wayland wire protocol

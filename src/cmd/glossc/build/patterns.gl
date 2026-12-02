@@ -1,0 +1,205 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package build
+
+// The packages a command names: directories (".", "./x", "./..."),
+// import paths ("gloss/std/fmt", "gloss/..."), or .gl files of one
+// directory (the package command-line-arguments).
+
+import (
+	"fs"
+	"strings"
+)
+
+extend Loader {
+	// packages loads the packages args name (the one in the working
+	// directory if there are none).
+	mut fn packages(args List<string>) Result<List<*Package>, string> {
+		var list = args
+		if len(list) == 0 {
+			list = ["."]
+		}
+		if list.all(a => strings.hasSuffix(a, ".gl")) {
+			return Ok([self.filesPackage(list)?])
+		}
+		var out List<*Package>
+		for a in list {
+			if strings.hasSuffix(a, ".gl") {
+				return Err(`named files must all be .gl files in one directory; have ${a} and packages`)
+			}
+			val found = self.match(a)?
+			if len(found) == 0 {
+				warn(`gloss: warning: "${a}" matched no packages`)
+			}
+			for p in found {
+				if !out.contains(p) {
+					p.cmdline = true
+					out.push(p)
+				}
+			}
+		}
+		return Ok(out)
+	}
+
+	// match returns the packages of one argument.
+	mut fn match(arg string) Result<List<*Package>, string> {
+		val wild = arg == "..." || strings.hasSuffix(arg, "/...")
+		val base = switch { case arg == "...": "."; case wild: arg[:len(arg) - 4]; default: arg }
+		var dir = ""
+		if isRelative(base) || fs.isAbsolute(base) {
+			dir = fs.clean(switch { case fs.isAbsolute(base): base; default: fs.join(self.cfg.cwd, base) })
+		} else if !wild {
+			if val Some(v) = strings.cutPrefix(base, "vendor/") {
+				val d = fs.join(self.cfg.src(), "gloss/internal/vendor", v)
+				return Ok([self.load(self.pathOf(d), d)])
+			}
+			// An import path, as it is (no Gloss shadowing): the tree's,
+			// or the working directory's module's.
+			match self.dirOf(base, self.cfg.cwd) {
+				Ok(d) => return Ok([self.load(base, d)]),
+				Err(e) => {
+					// A package that can't be found: an error gloss list -e
+					// shows.
+					val p = self.load(base, fs.join(self.cfg.src(), base))
+					p.errors = [e]
+					return Ok([p])
+				},
+			}
+		} else {
+			dir = switch {
+			case isStandard(base): fs.join(self.cfg.src(), base)
+			default: self.dirOf(base, self.cfg.cwd)?
+			}
+		}
+		if !wild {
+			if !fs.isDir(dir) {
+				return Err(`directory ${relPath(self.cfg.cwd, dir)} does not exist`)
+			}
+			return Ok([self.load(self.pathOf(dir), dir)])
+		}
+		var out List<*Package>
+		self.walk(dir, strings.contains(arg, "vendor"), &out)
+		return Ok(out)
+	}
+
+	// walk adds the packages in dir and below it to out.
+	mut fn walk(dir string, vendor bool, out *List<*Package>) {
+		if self.hasGloss(dir) {
+			val p = self.load(self.pathOf(dir), dir)
+			if len(p.files) + len(p.testFiles) + len(p.xtestFiles) > 0 {
+				out.push(p)
+			}
+		}
+		for e in fs.list(dir).collect().unwrap([]) {
+			val n = e.name
+			if !e.isDir() || n == "testdata" || strings.hasPrefix(n, ".") || strings.hasPrefix(n, "_") || n == "vendor" && !vendor {
+				continue
+			}
+			self.walk(e.path, vendor, out)
+		}
+	}
+
+	// filesPackage loads the package of the .gl files names.
+	mut fn filesPackage(names List<string>) Result<*Package, string> {
+		var dir = ""
+		var base List<string>
+		for n in names {
+			val abs = fs.clean(switch { case fs.isAbsolute(n): n; default: fs.join(self.cfg.cwd, n) })
+			if dir != "" && fs.dir(abs) != dir {
+				return Err("named files must all be in one directory; have " + dir + " and " + fs.dir(abs))
+			}
+			dir = fs.dir(abs)
+			base.push(fs.base(abs))
+		}
+		val p = &Package(path: "command-line-arguments", dir: dir, name: "", tree: false,
+			files: [], asmFiles: [], testFiles: [], xtestFiles: [], imports: [], testImports: [], xtestImports: [],
+			embeds: [], testEmbeds: [], errors: [], cmdline: true)
+		self.pkgs[p.path] = p
+		self.readFiles(p, base)
+		// Named files are built even if their names or constraints say
+		// otherwise, as Go's are.
+		if len(p.files) == 0 && len(p.errors) == 0 {
+			p.files = base.filter(n => !strings.hasSuffix(n, "_test.gl")).collect()
+		}
+		return Ok(p)
+	}
+
+	// loadDeps loads the packages ps import, and theirs, with their test
+	// imports if tests.
+	mut fn loadDeps(ps List<*Package>, tests bool) {
+		var queue List<*Package>
+		for p in ps {
+			queue.push(p)
+		}
+		if tests {
+			// What the test main imports.
+			for path in ["gloss/std/fmt", "gloss/std/regex", "gloss/std/testing", prelude] {
+				queue.push(self.load(path, fs.join(self.cfg.src(), path)))
+			}
+		}
+		var seen Map<string, bool> = {}
+		for len(queue) > 0 {
+			val p = queue[0]
+			queue = queue.skip(1).collect()
+			if seen.get(p.path).unwrap(false) {
+				continue
+			}
+			seen[p.path] = true
+			for q in self.imported(p, p.imports) {
+				queue.push(q)
+			}
+			if tests && p.cmdline {
+				for q in self.imported(p, p.testImports) {
+					queue.push(q)
+				}
+				for q in self.imported(p, p.xtestImports) {
+					queue.push(q)
+				}
+			}
+		}
+	}
+
+	// get returns the loaded package path.
+	fn get(path string) *Package {
+		return self.pkgs.get(path).expect("package " + path + " not loaded")
+	}
+
+	// deps returns the packages p imports (as files, or as test files with
+	// tests), and theirs, each after those it imports.
+	fn deps(roots List<*Package>, tests bool) Result<List<*Package>, string> {
+		var out List<*Package>
+		var state Map<string, int> = {} // 1 visiting, 2 done
+		var visit fn(p *Package, stack List<string>) Result<void, string>
+		visit = (p *Package, stack List<string>) => {
+			match state.get(p.path).unwrap(0) {
+				2 => return Ok(),
+				1 => return Err("import cycle not allowed: " + strings.join(stack.concat([p.path]).slice(), " -> ")),
+				_ => {},
+			}
+			state[p.path] = 1
+			for imp in p.imports.sorted((a, b) => strings.compare(a.path, b.path)) {
+				if val Some(q) = self.pkgs.get(imp.path) {
+					visit(q, stack.concat([p.path]))?
+				}
+			}
+			state[p.path] = 2
+			out.push(p)
+			return Ok()
+		}
+		for p in roots {
+			visit(p, [])?
+		}
+		if tests {
+			for p in roots {
+				for imp in p.testImports.concat(p.xtestImports) {
+					if val Some(q) = self.pkgs.get(imp.path) {
+						visit(q, [p.path])?
+					}
+				}
+			}
+		}
+		return Ok(out)
+	}
+}

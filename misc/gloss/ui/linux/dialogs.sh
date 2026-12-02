@@ -11,8 +11,8 @@ mkdir -p "$out"
 docker build -q --platform "linux/$arch" -t "gloss-fonts:$arch" "$here" >/dev/null
 docker build -q --platform "linux/$arch" --build-arg ARCH="$arch" -t "gloss-wayland:$arch" "$here/wayland" >/dev/null
 docker build -q --platform "linux/$arch" --build-arg ARCH="$arch" -t "gloss-atspi:$arch" "$here/atspi" >/dev/null
-(cd "$here/portal" && GOOS=linux GOARCH="$arch" gloss build -o "$out/portal" .)
-(cd "$here/dialogs" && GOOS=linux GOARCH="$arch" gloss build -o "$out/dialogs" .)
+(cd "$here/portal" && GLOSSOS=linux GLOSSARCH="$arch" gloss build -o "$out/portal" .)
+(cd "$here/dialogs" && GLOSSOS=linux GLOSSARCH="$arch" gloss build -o "$out/dialogs" .)
 cp "$here/wayland/sway.sh" "$here/wayland/dialogs.sh" "$out/"
 cp "$here/x11/dialogs.sh" "$out/dialogs-x11.sh"
 want="open: /tmp/picked one.png|save: /tmp/saved.txt|alert: 0|"

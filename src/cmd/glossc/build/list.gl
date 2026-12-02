@@ -1,0 +1,225 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package build
+
+// gloss list: the packages named, one per line, as JSON (-json), or as a
+// template (-f) gives them. A template has {{.Field}}, {{if .Field}}
+// ... {{else}} ... {{end}} and {{range .Field}} ... {{.}} ... {{end}};
+// a list field prints as [a b c].
+
+import (
+	"strings"
+	"text"
+)
+
+// A Value is a field of a listed package.
+enum Value {
+	Str(s string)
+	Strs(list List<string>)
+	Flag(b bool)
+
+	fn truth() bool {
+		return match self {
+			Str(s) => s != "",
+			Strs(l) => len(l) > 0,
+			Flag(b) => b,
+		}
+	}
+
+	fn string() string {
+		return match self {
+			Str(s) => s,
+			Strs(l) => "[" + strings.join(l.slice(), " ") + "]",
+			Flag(b) => switch { case b: "true"; default: "false" },
+		}
+	}
+
+	fn json(indent string) string {
+		return match self {
+			Str(s) => text.quote(s),
+			Strs(l) => "[\n" + strings.join(l.map(x => indent + "\t" + text.quote(x)).collect().slice(), ",\n") + "\n" + indent + "]",
+			Flag(b) => self.string(),
+		}
+	}
+}
+
+// A Listed is a package as gloss list shows it.
+struct Listed {
+	pkg    *Package
+	deps   List<string>
+	export string
+	cwd    string
+
+	// fields returns the package's fields, in order.
+	fn fields() List<(string, Value)> {
+		val p = self.pkg
+		var errs = ""
+		if len(p.errors) > 0 {
+			errs = strings.join(p.errors.slice(), "\n")
+		}
+		var imports List<string>
+		for i in p.imports {
+			if !imports.contains(i.path) {
+				imports.push(i.path)
+			}
+		}
+		var importMap List<string>
+		for i in p.imports {
+			if i.raw != i.path {
+				importMap.push(i.raw + "=" + i.path)
+			}
+		}
+		return [
+			("Dir", Value.Str(p.dir)),
+			("ImportPath", Value.Str(p.path)),
+			("Name", Value.Str(p.name)),
+			("Export", Value.Str(self.export)),
+			("Standard", Value.Flag(p.tree)),
+			("GoFiles", Value.Strs(p.files)),
+			("SFiles", Value.Strs(p.asmFiles)),
+			("EmbedFiles", Value.Strs(p.embeds)),
+			("Imports", Value.Strs(imports.sorted(strings.compare))),
+			("ImportMap", Value.Strs(importMap)),
+			("Deps", Value.Strs(self.deps)),
+			("TestGoFiles", Value.Strs(p.testFiles)),
+			("XTestGoFiles", Value.Strs(p.xtestFiles)),
+			("TestImports", Value.Strs(p.testImports.map(i => i.path).collect())),
+			("XTestImports", Value.Strs(p.xtestImports.map(i => i.path).collect())),
+			("Error", Value.Str(errs)),
+		]
+	}
+
+	fn field(name string) Value {
+		for f in self.fields() {
+			if f.0 == name {
+				return f.1
+			}
+		}
+		return Value.Str("")
+	}
+
+	fn json() string {
+		var b = strings.Builder()
+		b.writeString("{\n")
+		var first = true
+		for f in self.fields() {
+			if !f.1.truth() {
+				continue
+			}
+			if !first {
+				b.writeString(",\n")
+			}
+			first = false
+			b.writeString("\t" + text.quote(f.0) + ": " + f.1.json("\t"))
+		}
+		b.writeString("\n}\n")
+		return b.string()
+	}
+}
+
+// A template action or text.
+enum Node {
+	Text(s string)
+	Field(name string)        // {{.Name}}; "" is {{.}}
+	If(name string, then List<Node>, otherwise List<Node>)
+	Range(name string, body List<Node>)
+}
+
+// parseTemplate parses t.
+fn parseTemplate(t string) Result<List<Node>, string> {
+	var tokens List<string> // text, or "{{...}}" actions
+	var s = t
+	for len(s) > 0 {
+		match strings.index(s, "{{") {
+			None => {
+				tokens.push(s)
+				s = ""
+			},
+			Some(i) => {
+				if i > 0 {
+					tokens.push(s[:i])
+				}
+				val j = strings.index(s[i:], "}}").okOr("unterminated {{ in template")?
+				tokens.push(s[i:i + j + 2])
+				s = s[i + j + 2:]
+			},
+		}
+	}
+	var pos = 0
+	val nodes, stop = parseNodes(tokens, &pos)?
+	if stop != "" {
+		return Err("unexpected {{" + stop + "}} in template")
+	}
+	return Ok(nodes)
+}
+
+// parseNodes parses tokens from *pos up to an {{else}} or {{end}}, which
+// it returns.
+fn parseNodes(tokens List<string>, pos *int) Result<(List<Node>, string), string> {
+	var out List<Node>
+	for *pos < len(tokens) {
+		val tok = tokens[*pos]
+		*pos++
+		if !strings.hasPrefix(tok, "{{") {
+			out.push(Node.Text(tok))
+			continue
+		}
+		val action = strings.trimSpace(strings.trim(tok[2:len(tok) - 2], "-"))
+		if action == "end" || action == "else" {
+			return Ok((out, action))
+		}
+		if val Some(f) = strings.cutPrefix(action, "if ") {
+			val then, stop = parseNodes(tokens, pos)?
+			var otherwise List<Node>
+			if stop == "else" {
+				val o, stop2 = parseNodes(tokens, pos)?
+				if stop2 != "end" {
+					return Err("missing {{end}} in template")
+				}
+				otherwise = o
+			} else if stop != "end" {
+				return Err("missing {{end}} in template")
+			}
+			out.push(Node.If(fieldName(f), then, otherwise))
+			continue
+		}
+		if val Some(f) = strings.cutPrefix(action, "range ") {
+			val body, stop = parseNodes(tokens, pos)?
+			if stop != "end" {
+				return Err("missing {{end}} in template")
+			}
+			out.push(Node.Range(fieldName(f), body))
+			continue
+		}
+		if !strings.hasPrefix(action, ".") {
+			return Err("unsupported {{" + action + "}} in template")
+		}
+		out.push(Node.Field(fieldName(action)))
+	}
+	return Ok((out, ""))
+}
+
+fn fieldName(f string) string { return strings.trimPrefix(strings.trimSpace(f), ".") }
+
+// execute writes the nodes for l, with dot the element of a range.
+fn execute(nodes List<Node>, l Listed, dot string, b *strings.Builder) {
+	for n in nodes {
+		match n {
+			Node.Text(s) => b.writeString(s),
+			Node.Field(name) => b.writeString(switch { case name == "": dot; default: l.field(name).string() }),
+			Node.If(name, then, otherwise) => {
+				val v = switch { case name == "": dot != ""; default: l.field(name).truth() }
+				execute(switch { case v: then; default: otherwise }, l, dot, b)
+			},
+			Node.Range(name, body) => {
+				if val Value.Strs(xs) = l.field(name) {
+					for x in xs {
+						execute(body, l, x, b)
+					}
+				}
+			},
+		}
+	}
+}

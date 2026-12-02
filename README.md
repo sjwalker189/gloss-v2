@@ -28,8 +28,7 @@ To use Gloss without building it, download a release instead: each has
 `gloss-<version>-<os>-<arch>.tar.gz` for macOS arm64, Linux amd64 and
 Linux arm64, built and tested on that platform (the
 `gloss-bootstrap-*` files are the toolchain alone, for `install.sh`).
-Unpack it anywhere and put `gloss/bin` on your PATH (no `GOROOT`
-needed):
+Unpack it anywhere and put `gloss/bin` on your PATH:
 
 ```sh
 gh release download -R sjwalker189/gloss-v2 -p 'gloss-[0-9v]*-linux-amd64.tar.gz' -p SHA256SUMS
@@ -58,24 +57,21 @@ it never downloads anything again.
 
 ### 3. Put `gloss` on your PATH
 
-The toolchain finds its compiler and libraries through `GOROOT`, which
-must point at this checkout. The simplest way is the wrapper, which sets
-`GOROOT` for you:
+`gloss` finds its tree (its compiler and libraries) from where it is: the
+directory above its `bin`, through symbolic links. Put the checkout's
+`bin` on your PATH, or link the command (or the wrapper) into a directory
+on it:
 
 ```sh
+export PATH=$PWD/bin:$PATH
+# or
 ln -s "$PWD/misc/gloss/gloss-wrapper.sh" ~/.local/bin/gloss   # any directory on PATH
 ```
 
-Or set the variables in your shell:
-
-```sh
-export GOROOT=$PWD PATH=$PWD/bin:$PATH
-```
-
-> **GOROOT pitfall:** tools such as mise, asdf or a system Go install
-> export a `GOROOT` for stock Go. If that `GOROOT` wins, `gloss` can't find
-> its standard library and fails in confusing ways. The wrapper avoids
-> this. If you set the variables by hand, check `gloss env GOROOT`.
+`GLOSSROOT` overrides the tree; `gloss env` shows the configuration
+(`GLOSSROOT`, `GLOSSOS`/`GLOSSARCH`, the target, and `GLOSSCACHE`, the
+build cache). Go's variables (`GOROOT`, `GOOS`, ...) mean nothing to it,
+so a stock Go's don't get in the way.
 
 ### 4. Check it works
 
@@ -169,7 +165,7 @@ compile times before and after.
 | Symptom | Fix |
 |---|---|
 | `install.sh: no Gloss toolchain to build with` | Install `gh` and run `gh auth login`, or point `GLOSS_BOOTSTRAP` at a toolchain directory made with `misc/gloss/bootstrap.sh` |
-| `gloss` can't find standard packages, or builds look like stock Go | `GOROOT` points somewhere else. Use the wrapper, or `export GOROOT=$PWD` |
+| `gloss` can't find the Gloss tree | Run the checkout's `bin/gloss` (or a link to it), or set `GLOSSROOT` to the checkout |
 | Your installed toolchain can't build an older commit | Build with the release made around that commit (see `gh release list`): `GLOSS_BOOTSTRAP=$(GLOSS_BOOTSTRAP_TAG=bootstrap-<date>-<commit> misc/gloss/fetch-bootstrap.sh) misc/gloss/install.sh` |
 | Build changes don't show up in the editor | Run `misc/gloss/install.sh` again, then restart the language server |
 

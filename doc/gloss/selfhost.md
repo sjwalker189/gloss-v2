@@ -346,8 +346,9 @@ source left, and building it needs no Go toolchain.
 
 Still to do: glossc's own front end (M1, M2) replacing the translated
 `syntax` and `types2`; rewriting the translations idiomatically (`?*T`
-for nil, no embedding); a Gloss version string (the toolchain still calls
-itself go1.27-devel, which the build command's version logic expects).
+for nil, no embedding). (Since 2026-12-02 the toolchain calls itself
+gloss0.2-devel, and the gloss command is a new one, written in Gloss:
+`cmd/glossc/build`.)
 
 ## Status: self-hosted (2026-11-25)
 
@@ -356,7 +357,7 @@ toolchain is written in Gloss:
 
 | Program | Is | Source |
 |---|---|---|
-| `gloss` (`bin/gloss`) | the go command | `cmd/glossc/gloss`, `backend/gomain`, `backend/gocmd/...` |
+| `gloss` (`bin/gloss`) | the build command (Go's go command until 2026-12-02) | `cmd/glossc/gloss`, `cmd/glossc/build` |
 | `glossc` | the compiler | `cmd/glossc`, `backend/...` |
 | `glossasm` | the assembler | `cmd/glossc/glossasm`, `backend/asm/...`, `backend/asmmain` |
 | `glosslink` | the linker | `cmd/glossc/glosslink`, `backend/link/...`, `backend/linkmain` |

@@ -12,6 +12,6 @@ root=$(cd "$here/../../../.." && pwd)
 mkdir -p "$HOME/.cache"
 out=$(mktemp -d "$HOME/.cache/gloss-linux-test.XXXXXX")
 docker build -q --platform "linux/$arch" -t "gloss-fonts:$arch" "$here" >/dev/null
-(cd "$root/src" && GOOS=linux GOARCH="$arch" gloss test -c -o "$out/gui.test" ./gloss/ui/gui)
+(cd "$root/src" && GLOSSOS=linux GLOSSARCH="$arch" gloss test -c -o "$out/gui.test" ./gloss/ui/gui)
 docker run --rm --platform "linux/$arch" -e GLOSS_GUI_UPDATE -v "$root/src/gloss/ui/gui":/pkg -v "$out":/t -w /pkg "gloss-fonts:$arch" /t/gui.test "$@"
 rm -rf "$out"
