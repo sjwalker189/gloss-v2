@@ -14,8 +14,8 @@ docker build -q --platform "linux/$arch" -t "gloss-fonts:$arch" "$here" >/dev/nu
 docker build -q --platform "linux/$arch" --build-arg ARCH="$arch" -t "gloss-x11:$arch" "$here/x11" >/dev/null
 docker build -q --platform "linux/$arch" --build-arg ARCH="$arch" -t "gloss-wayland:$arch" "$here/wayland" >/dev/null
 docker build -q --platform "linux/$arch" --build-arg ARCH="$arch" -t "gloss-atspi:$arch" "$here/atspi" >/dev/null
-(cd "$here/wlinput" && GOOS=linux GOARCH="$arch" gloss build -o "$out/wlinput" .)
-(cd "$here/ibus" && GOOS=linux GOARCH="$arch" gloss build -o "$out/ibus" .)
+(cd "$here/wlinput" && GLOSSOS=linux GLOSSARCH="$arch" gloss build -o "$out/wlinput" .)
+(cd "$here/ibus" && GLOSSOS=linux GLOSSARCH="$arch" gloss build -o "$out/ibus" .)
 cp "$here/x11/run.sh" "$here/x11/data.sh" "$here/x11/ime.sh" "$out/"
 got=$(docker run --rm --platform "linux/$arch" -v "$out":/t "gloss-x11:$arch" /t/run.sh | tr '\n' '|')
 echo "$got"

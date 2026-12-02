@@ -13,16 +13,15 @@
 # dir gets bin/gloss and pkg/tool/<goos>_<goarch>/{glossc,glossasm,
 # glosslink,glosstool}.
 set -e
-GOROOT=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
-export GOROOT
+root=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
 dir=${1:?usage: bootstrap.sh dir [goos/goarch]}
-target=${2:-$("$GOROOT/bin/gloss" env GOHOSTOS)/$("$GOROOT/bin/gloss" env GOHOSTARCH)}
+target=${2:-$("$root/bin/gloss" env GLOSSHOSTOS)/$("$root/bin/gloss" env GLOSSHOSTARCH)}
 goos=${target%/*}
 goarch=${target#*/}
 mkdir -p "$dir/bin" "$dir/pkg/tool/${goos}_$goarch"
-cd "$GOROOT/src/cmd"
+cd "$root/src/cmd"
 for t in glossc glossc/glossasm glossc/glosslink glossc/glosstool; do
-	GOOS=$goos GOARCH=$goarch "$GOROOT/bin/gloss" build -o "$dir/pkg/tool/${goos}_$goarch/$(basename "$t")" "./$t"
+	GLOSSOS=$goos GLOSSARCH=$goarch "$root/bin/gloss" build -o "$dir/pkg/tool/${goos}_$goarch/$(basename "$t")" "./$t"
 done
-GOOS=$goos GOARCH=$goarch "$GOROOT/bin/gloss" build -o "$dir/bin/gloss" ./glossc/gloss
+GLOSSOS=$goos GLOSSARCH=$goarch "$root/bin/gloss" build -o "$dir/bin/gloss" ./glossc/gloss
 echo "bootstrap.sh: a Gloss toolchain for $target in $dir"

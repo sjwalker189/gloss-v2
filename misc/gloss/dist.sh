@@ -15,16 +15,15 @@
 # toolchain alone, for install.sh on a machine with no Gloss
 # (fetch-bootstrap.sh).
 set -e
-GOROOT=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
-export GOROOT
+root=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
 out=${1:?usage: dist.sh outdir tag}
 tag=${2:?usage: dist.sh outdir tag}
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
-goos=$("$GOROOT/bin/gloss" env GOHOSTOS)
-goarch=$("$GOROOT/bin/gloss" env GOHOSTARCH)
+goos=$("$root/bin/gloss" env GLOSSHOSTOS)
+goarch=$("$root/bin/gloss" env GLOSSHOSTARCH)
 host=${goos}_$goarch
-if [ ! -x "$GOROOT/pkg/tool/$host/glossc" ]; then
+if [ ! -x "$root/pkg/tool/$host/glossc" ]; then
 	echo "dist.sh: no toolchain installed for $host (run misc/gloss/install.sh)" >&2
 	exit 2
 fi
@@ -34,21 +33,21 @@ trap 'rm -rf "$work"' EXIT
 # The distribution: what's committed, and the toolchain.
 d=$work/gloss
 mkdir -p "$d"
-(cd "$GOROOT" && git archive --format=tar HEAD) | tar -C "$d" -xf -
+(cd "$root" && git archive --format=tar HEAD) | tar -C "$d" -xf -
 mkdir -p "$d/bin" "$d/pkg/tool/$host" "$d/pkg/include"
-cp "$GOROOT/bin/gloss" "$d/bin/"
-cp "$GOROOT/pkg/tool/$host/"* "$d/pkg/tool/$host/"
-cp "$GOROOT/pkg/include/"* "$d/pkg/include/"
-echo "$tag $(cd "$GOROOT" && git rev-parse HEAD)" >"$d/RELEASE"
+cp "$root/bin/gloss" "$d/bin/"
+cp "$root/pkg/tool/$host/"* "$d/pkg/tool/$host/"
+cp "$root/pkg/include/"* "$d/pkg/include/"
+echo "$tag $(cd "$root" && git rev-parse HEAD)" >"$d/RELEASE"
 version=${tag#bootstrap-}
 tar -C "$work" -czf "$out/gloss-$version-$goos-$goarch.tar.gz" gloss
 
 # The bootstrap toolchain.
 b=$work/gloss-bootstrap-$goos-$goarch
 mkdir -p "$b/bin" "$b/pkg/tool/$host"
-cp "$GOROOT/bin/gloss" "$b/bin/"
+cp "$root/bin/gloss" "$b/bin/"
 for t in glossc glossasm glosslink glosstool; do
-	cp "$GOROOT/pkg/tool/$host/$t" "$b/pkg/tool/$host/"
+	cp "$root/pkg/tool/$host/$t" "$b/pkg/tool/$host/"
 done
 tar -C "$work" -czf "$out/gloss-bootstrap-$goos-$goarch.tar.gz" "gloss-bootstrap-$goos-$goarch"
 echo "dist.sh: $out/gloss-$version-$goos-$goarch.tar.gz, $out/gloss-bootstrap-$goos-$goarch.tar.gz"

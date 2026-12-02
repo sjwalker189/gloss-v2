@@ -16,9 +16,9 @@
 #
 #	misc/gloss/selfhost.bash
 set -euo pipefail
-GOROOT=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
-export GOROOT
-export PATH="$GOROOT/bin:$PATH"
+root=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
+# (Stage 1's gloss runs outside the tree's bin: GLOSSROOT names the tree.)
+export GLOSSROOT="$root" PATH="$root/bin:$PATH"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/stage1" "$work/stage1cmp" "$work/stage2"
@@ -40,7 +40,7 @@ flags=(-a -trimpath -ldflags=-buildid=)
 cmpflags=(-a -trimpath "-ldflags=-buildid= -B none -X=cmd/glossc/internal/objabi.buildID=")
 tools=(glossc glossc/glossasm glossc/glosslink glossc/glosstool glossc/gloss)
 
-cd "$GOROOT/src/cmd"
+cd "$root/src/cmd"
 echo "stage 1: built by the installed toolchain"
 for t in "${tools[@]}"; do
 	gloss build "${flags[@]}" -o "$work/stage1/$(basename "$t")" "./$t"
@@ -56,7 +56,7 @@ for t in "${tools[@]}"; do
 	echo "ok: $b: stage 1 and stage 2 are the same ($(wc -c <"$work/stage2/$b" | tr -d ' ') bytes)"
 done
 
-cd "$GOROOT/doc/byexample/examples/hello-world"
+cd "$root/doc/byexample/examples/hello-world"
 gloss build "${flags[@]}" -o "$work/hello.1" .
 "$work/stage1/gloss" build "${flags[@]}" -toolexec="$work/exec.sh" -o "$work/hello.2" .
 cmp "$work/hello.1" "$work/hello.2"

@@ -12,7 +12,7 @@ mkdir -p "$out"
 docker build -q --platform "linux/$arch" -t "gloss-fonts:$arch" "$here" >/dev/null
 docker build -q --platform "linux/$arch" --build-arg ARCH="$arch" -t "gloss-wayland:$arch" "$here/wayland" >/dev/null
 docker build -q --platform "linux/$arch" --build-arg ARCH="$arch" -t "gloss-atspi:$arch" "$here/atspi" >/dev/null
-(cd "$here/wlinput" && GOOS=linux GOARCH="$arch" gloss build -o "$out/wlinput" .)
+(cd "$here/wlinput" && GLOSSOS=linux GLOSSARCH="$arch" gloss build -o "$out/wlinput" .)
 cp "$here/wayland/sway.sh" "$here/atspi/run.sh" "$here/atspi/run-x11.sh" "$here/atspi/reader.py" "$out/"
 check() {
 	echo "$1"

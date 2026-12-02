@@ -11,10 +11,10 @@ out="$HOME/.cache/gloss-wayland"
 mkdir -p "$out"
 docker build -q --platform "linux/$arch" -t "gloss-fonts:$arch" "$here" >/dev/null
 docker build -q --platform "linux/$arch" --build-arg ARCH="$arch" -t "gloss-wayland:$arch" "$here/wayland" >/dev/null
-(cd "$here/wlinput" && GOOS=linux GOARCH="$arch" gloss build -o "$out/wlinput" .)
-(cd "$here/vptr" && GOOS=linux GOARCH="$arch" gloss build -o "$out/vptr" .)
-(cd "$here/ime" && GOOS=linux GOARCH="$arch" gloss build -o "$out/ime" .)
-(cd "$here/dnd" && GOOS=linux GOARCH="$arch" gloss build -o "$out/dndhelper" .)
+(cd "$here/wlinput" && GLOSSOS=linux GLOSSARCH="$arch" gloss build -o "$out/wlinput" .)
+(cd "$here/vptr" && GLOSSOS=linux GLOSSARCH="$arch" gloss build -o "$out/vptr" .)
+(cd "$here/ime" && GLOSSOS=linux GLOSSARCH="$arch" gloss build -o "$out/ime" .)
+(cd "$here/dnd" && GLOSSOS=linux GLOSSARCH="$arch" gloss build -o "$out/dndhelper" .)
 cp "$here/wayland/sway.sh" "$here/wayland/input.sh" "$here/wayland/clipboard.sh" "$here/wayland/ime.sh" "$here/wayland/vulkan.sh" "$here/wayland/dnd.sh" "$here/wayland/csd.sh" "$here/wayland/frac.sh" "$here/wayland/xcursor.sh" "$out/"
 got=$(docker run --rm --platform "linux/$arch" -v "$out":/t "gloss-wayland:$arch" /t/sway.sh /t/input.sh | tail -1)
 echo "$got"
