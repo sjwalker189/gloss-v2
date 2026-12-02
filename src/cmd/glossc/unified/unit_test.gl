@@ -1,97 +1,95 @@
 package unified
 
 import (
-	"bytes"
-	"golang/time"
-	"runtime/debug"
-	"fmt"
-	"golang/io"
-	"strconv"
 	"../check"
 	"../importer"
-	"golang/os"
-	"os/exec"
-	"path/filepath"
+	"fmt"
+	"fs"
+	"io"
+	"os"
+	"process"
+	"runtime/debug"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
+
+// env returns the environment variable name, or "".
+fn env(name string) string { return os.env(name).unwrap("") }
+
+// combined runs c and returns its standard output and error, together,
+// or why it failed (with them).
+fn combined(c process.Command) Result<string, string> {
+	val r = c.mergeOutput().allowFailure().run()
+	if val Err(e) = r {
+		return Err(e.error())
+	}
+	val out = r.unwrap(process.Output(stdout: "", stderr: "", code: 0))
+	if out.code != 0 {
+		return Err(`exit status ${out.code}\n${out.stdout}`)
+	}
+	return Ok(out.stdout)
+}
 
 // runProgram checks the program in file with glossc's front end, writes
 // its unit, compiles that with v1's back end (glossc -glossunit), links
 // and runs it, and returns its output.
 fn runProgram(t *testing.T, file string) Result<string, string> {
-	val src = string(os.readFile(file).unwrap([]byte("")))
+	val src = fs.readText(file).unwrap("")
 	val f = check.parseFile(file, src)
 	val pkg, info, diags = check.checkPackage("main", [f], importer.newImporter())
 	if len(diags) > 0 {
 		return Err(`checking: ${diags[0]}`)
 	}
 	val dir = t.tempDir()
-	val unit = filepath.join(dir, "unit")
-	os.writeFile(unit, []byte(writeUnit(pkg, info, filepath.dir(file))), 0o644)
+	val unit = fs.join(dir, "unit")
+	_ = fs.write(unit, writeUnit(pkg, info, fs.dir(file)))
 
 	// The packages it imports, and theirs, as the go command lists them.
-	val list, err = exec.command("gloss", "list", "-deps", "-export", "-f", "{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}", file).output()
-	if err != nil {
-		return Err(`listing: ${err}`)
+	val list = process.run("gloss", "list", "-deps", "-export", "-f", "{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}", file)
+	if val Err(e) = list {
+		return Err(`listing: ${e.error()}`)
 	}
-	val cfg = filepath.join(dir, "importcfg")
-	os.writeFile(cfg, list, 0o644)
+	val cfg = fs.join(dir, "importcfg")
+	_ = fs.write(cfg, list.map(o => o.stdout).unwrap(""))
 
-	val toolOut, _ = exec.command("gloss", "env", "GOTOOLDIR").output()
-	val tools = strings.trimSpace(string(toolOut))
-	val obj = filepath.join(dir, "main.a")
-	val out1, err1 = exec.command(filepath.join(tools, "glossc"), "-p", "main", "-glossunit", unit, "-importcfg", cfg, "-pack", "-o", obj, file).combinedOutput()
-	if err1 != nil {
-		return Err(`compiling: ${err1}\n${string(out1)}`)
+	val tools = process.run("gloss", "env", "GOTOOLDIR").map(o => strings.trimSpace(o.stdout)).unwrap("")
+	val obj = fs.join(dir, "main.a")
+	val compiled = combined(process.command(fs.join(tools, "glossc"), "-p", "main", "-glossunit", unit, "-importcfg", cfg, "-pack", "-o", obj, file))
+	if val Err(e) = compiled {
+		return Err(`compiling: ${e}`)
 	}
-	if os.getenv("UNITSHOWCOMPILE") != "" {
-		t.log(string(out1))
+	if env("UNITSHOWCOMPILE") != "" {
+		t.log(compiled.unwrap(""))
 	}
-	if os.getenv("UNITKEEP") != "" {
-		exec.command("cp", obj, os.getenv("UNITKEEP")).run()
+	if env("UNITKEEP") != "" {
+		_ = fs.copy(obj, env("UNITKEEP"))
 	}
-	val prog = filepath.join(dir, "prog")
-	val out2, err2 = exec.command(filepath.join(tools, "glosslink"), "-importcfg", cfg, "-o", prog, obj).combinedOutput()
-	if err2 != nil {
-		return Err(`linking: ${err2}\n${string(out2)}`)
+	val prog = fs.join(dir, "prog")
+	if val Err(e) = combined(process.command(fs.join(tools, "glosslink"), "-importcfg", cfg, "-o", prog, obj)) {
+		return Err(`linking: ${e}`)
 	}
-	if os.getenv("UNITKEEPBIN") != "" {
-		exec.command("cp", prog, os.getenv("UNITKEEPBIN")).run()
+	if env("UNITKEEPBIN") != "" {
+		_ = fs.copy(prog, env("UNITKEEPBIN"))
 	}
-	// At most 20 seconds a program: killed then, and its output pipes
-	// given up a second later (a child may hold them).
-	val cmd = exec.command(prog)
-	cmd.dir = filepath.dir(file) // as gloss run in the program's directory
-	var out3 bytes.Buffer
-	cmd.stdout = &out3
-	cmd.stderr = &out3
-	cmd.waitDelay = time.second
-	if val err = cmd.start(); err != nil {
-		return Err(`running: ${err}`)
-	}
-	val timer = time.afterFunc(20 * time.second, () => {
-		cmd.process.kill()
-	})
-	val err3 = cmd.wait()
-	timer.stop()
-	if err3 != nil {
-		return Err(`running: ${err3}\n${out3.string()}`)
-	}
-	return Ok(out3.string())
+	// At most 20 seconds a program, in its directory (as gloss run runs
+	// it).
+	return sync.withTimeout(20 * time.Second, () => combined(process.command(prog).dir(fs.dir(file)))).mapErr(e => `running: ${e}`)
 }
 
 // unitPrograms are the programs of test/gloss written as units so far.
 var unitPrograms = List<string>(["hello.gl"])
 
 pub fn testUnitPrograms(t *testing.T) {
-	val root = os.getenv("GLOSSTREE")
+	val root = env("GLOSSTREE")
 	if root == "" {
 		t.skip("GLOSSTREE not set")
 	}
 	for name in unitPrograms {
-		val file = filepath.join(root, "test", "gloss", name)
-		val want = string(os.readFile(strings.trimSuffix(file, ".gl") + ".out").unwrap([]byte("")))
+		val file = fs.join(root, "test", "gloss", name)
+		val want = fs.readText(strings.trimSuffix(file, ".gl") + ".out").unwrap("")
 		match runProgram(t, file) {
 			Ok(got) => if got != want {
 				t.errorf("%s: got\n%s\nwant\n%s", name, got, want)
@@ -104,21 +102,21 @@ pub fn testUnitPrograms(t *testing.T) {
 // TestUnitSurvey (GLOSSSURVEY=1) runs every program of test/gloss with an
 // output and reports how far each gets.
 pub fn testUnitSurvey(t *testing.T) {
-	val root = os.getenv("GLOSSTREE")
-	if root == "" || os.getenv("GLOSSSURVEY") == "" {
+	val root = env("GLOSSTREE")
+	if root == "" || env("GLOSSSURVEY") == "" {
 		t.skip("GLOSSTREE or GLOSSSURVEY not set")
 	}
-	val dir = filepath.join(root, "test", "gloss")
+	val dir = fs.join(root, "test", "gloss")
 	var ok = 0
 	var total = 0
-	for e in os.readDir(dir).unwrap(nil) {
-		val name = e.name()
+	for e in fs.list(dir).collect().unwrap([]) {
+		val name = e.name
 		if !strings.hasSuffix(name, ".out") {
 			continue
 		}
-		val file = filepath.join(dir, strings.trimSuffix(name, ".out") + ".gl")
+		val file = fs.join(dir, strings.trimSuffix(name, ".out") + ".gl")
 		total++
-		val want = string(os.readFile(filepath.join(dir, name)).unwrap([]byte("")))
+		val want = fs.readText(fs.join(dir, name)).unwrap("")
 		val res = runSafely(t, file)
 		match res {
 			Ok(got) => {
@@ -149,7 +147,7 @@ fn runSafely(t *testing.T, file string) (res Result<string, string>) {
 					break
 				}
 			}
-			if os.getenv("UNITSTACK") != "" {
+			if env("UNITSTACK") != "" {
 				at = st
 			}
 			res = Err(fmt.sprint(r) + " at " + at)
@@ -160,12 +158,12 @@ fn runSafely(t *testing.T, file string) (res Result<string, string>) {
 
 // TestUnitOne (GLOSSPROG=name.gl) runs one program and shows its output.
 pub fn testUnitOne(t *testing.T) {
-	val root = os.getenv("GLOSSTREE")
-	val name = os.getenv("GLOSSPROG")
+	val root = env("GLOSSTREE")
+	val name = env("GLOSSPROG")
 	if root == "" || name == "" {
 		t.skip("GLOSSTREE or GLOSSPROG not set")
 	}
-	val file = filepath.join(root, "test", "gloss", name)
+	val file = fs.join(root, "test", "gloss", name)
 	match runSafely(t, file) {
 		Ok(got) => t.logf("output:\n%s", got),
 		Err(e) => t.errorf("%s", e),
@@ -175,7 +173,7 @@ pub fn testUnitOne(t *testing.T) {
 // TestUnitProgram runs the program UNITPROG (a file) and prints its
 // output or why it failed: for working on one program.
 pub fn testUnitProgram(t *testing.T) {
-	val file = os.getenv("UNITPROG")
+	val file = env("UNITPROG")
 	if file == "" {
 		t.skip("UNITPROG not set")
 	}
@@ -189,29 +187,29 @@ pub fn testUnitProgram(t *testing.T) {
 // doc/byexample with glossc's front end and compares its output with
 // v1's (gloss run). BYEXAMPLE=slug,slug limits it to some.
 pub fn testByExample(t *testing.T) {
-	val root = os.getenv("GLOSSTREE")
-	if root == "" || os.getenv("GLOSSBYEXAMPLE") == "" {
+	val root = env("GLOSSTREE")
+	if root == "" || env("GLOSSBYEXAMPLE") == "" {
 		t.skip("GLOSSTREE or GLOSSBYEXAMPLE not set")
 	}
-	val only = os.getenv("BYEXAMPLE")
-	val dir = filepath.join(root, "doc", "byexample", "examples")
+	val only = env("BYEXAMPLE")
+	val dir = fs.join(root, "doc", "byexample", "examples")
 	var ok = 0
 	var total = 0
-	for e in os.readDir(dir).unwrap(nil) {
-		val slug = e.name()
+	for e in fs.list(dir).collect().unwrap([]) {
+		val slug = e.name
 		if only != "" && !strings.split(only, ",").contains(slug) {
 			continue
 		}
-		val ex = filepath.join(dir, slug)
-		if os.stat(filepath.join(ex, "future.txt")).isOk() {
+		val ex = fs.join(dir, slug)
+		if fs.exists(fs.join(ex, "future.txt")) {
 			continue
 		}
-		val file = filepath.join(ex, slug + ".gl")
-		if os.stat(file).isErr() {
+		val file = fs.join(ex, slug + ".gl")
+		if !fs.exists(file) {
 			continue
 		}
 		// A library (testing's package): nothing to run.
-		val src = string(os.readFile(file).unwrap([]byte("")))
+		val src = fs.readText(file).unwrap("")
 		val declares = strings.hasPrefix(src, "package ") || strings.contains(src, "\npackage ")
 		if declares && !strings.hasPrefix(src, "package main") && !strings.contains(src, "\npackage main") {
 			continue
@@ -225,7 +223,7 @@ pub fn testByExample(t *testing.T) {
 					fmt.printf("PASS %s\n", slug)
 				} else {
 					fmt.printf("DIFF %s\n", slug)
-					if os.getenv("BYEXAMPLESHOW") != "" {
+					if env("BYEXAMPLESHOW") != "" {
 						fmt.printf("--- got\n%s--- want\n%s", got, want)
 					}
 				}
@@ -242,22 +240,14 @@ pub fn testByExample(t *testing.T) {
 // v1Run returns the output of gloss run file (v1's front end), without
 // the build's lines (# pkg, warnings).
 fn v1Run(file string) string {
-	val cmd = exec.command("gloss", "run", filepath.base(file))
-	cmd.dir = filepath.dir(file)
-	var out bytes.Buffer
-	cmd.stdout = &out
-	cmd.stderr = &out
-	cmd.waitDelay = time.second
-	if cmd.start() != nil {
-		return "(gloss run failed to start)"
+	val cmd = process.command("gloss", "run", fs.base(file)).dir(fs.dir(file)).mergeOutput().allowFailure()
+	val run = sync.withTimeout(60 * time.Second, () => cmd.run())
+	if val Err(_) = run {
+		return "(gloss run failed)"
 	}
-	val timer = time.afterFunc(60 * time.second, () => {
-		cmd.process.kill()
-	})
-	val err = cmd.wait()
-	timer.stop()
+	val out = run.map(o => o.stdout).unwrap("")
 	var lines List<string>
-	for l in strings.splitAfter(out.string(), "\n") {
+	for l in strings.splitAfter(out, "\n") {
 		if strings.hasPrefix(l, "# ") || strings.contains(l, ": warning:") {
 			continue
 		}
@@ -266,27 +256,26 @@ fn v1Run(file string) string {
 		}
 		lines.push(l)
 	}
-	var _ = err
 	return strings.join(lines, "")
 }
 
 // TestWriteBench (UNITBENCH=dir) checks the package in dir once and
 // writes its unit 20 times: for profiling the writer (-cpuprofile).
 pub fn testWriteBench(t *testing.T) {
-	val dir = os.getenv("UNITBENCH")
+	val dir = env("UNITBENCH")
 	if dir == "" {
 		t.skip("UNITBENCH not set")
 	}
 	var files List<*check.File>
-	for e in os.readDir(dir).unwrap(nil) {
-		val name = e.name()
+	for e in fs.list(dir).collect().unwrap([]) {
+		val name = e.name
 		if !strings.hasSuffix(name, ".gl") || strings.hasSuffix(name, "_test.gl") {
 			continue
 		}
-		val path = filepath.join(dir, name)
-		files.push(check.parseFile(path, string(os.readFile(path).unwrap([]byte("")))))
+		val path = fs.join(dir, name)
+		files.push(check.parseFile(path, fs.readText(path).unwrap("")))
 	}
-	val pkgPath = os.getenv("UNITBENCHPKG")
+	val pkgPath = env("UNITBENCHPKG")
 	val pkg, info, diags = check.checkPackage(pkgPath, files, importer.newImporter())
 	if len(diags) > 0 {
 		t.fatalf("%v", diags[0])
@@ -302,53 +291,51 @@ pub fn testWriteBench(t *testing.T) {
 // check with a fresh importer, write) over the packages FRONTBENCHN times
 // (default 10), timing each phase: for profiling (-cpuprofile).
 pub fn testFrontBench(t *testing.T) {
-	val root = os.getenv("GLOSSTREE")
-	val pkgs = os.getenv("FRONTBENCH")
+	val root = env("GLOSSTREE")
+	val pkgs = env("FRONTBENCH")
 	if root == "" || pkgs == "" {
 		t.skip("GLOSSTREE or FRONTBENCH not set")
 	}
 	var n = 10
-	if val Ok(k) = strconv.atoi(os.getenv("FRONTBENCHN")) {
+	if val Ok(k) = strconv.atoi(env("FRONTBENCHN")) {
 		n = k
 	}
 	val paths = strings.split(pkgs, ",")
 	// The export data of the packages and what they import.
-	val out = exec.command("gloss", ["list", "-deps", "-export", "-f", "{{.ImportPath}}={{.Export}}"].concat(paths)...).output().unwrap([]byte(""))
+	val out = process.run("gloss", ...["list", "-deps", "-export", "-f", "{{.ImportPath}}={{.Export}}"].concat(paths)).map(o => o.stdout).unwrap("")
 	var exports Map<string, string> = {}
-	for line in strings.split(string(out), "\n") {
+	for line in strings.split(out, "\n") {
 		if val Some((p, f)) = strings.cut(line, "=") {
 			exports[p] = f
 		}
 	}
 	val lookup = (p string) => {
 		match exports.get(p) {
-			Some(f) => match os.open(f) {
-				Ok(r) => return Ok<io.ReadCloser, error>(r),
-				Err(e) => return Err<io.ReadCloser, error>(e),
+			Some(f) => match fs.open(f) {
+				Ok(r) => return Ok<io.Reader, error>(r),
+				Err(e) => return Err<io.Reader, error>(e),
 			},
-			None => return Err<io.ReadCloser, error>(fmt.errorf("no export data for %q", p)),
+			None => return Err<io.Reader, error>(fmt.errorf("no export data for %q", p)),
 		}
 	}
 	var srcs Map<string, List<(string, string)>> = {}
 	for p in paths {
-		val dir = filepath.join(root, "src", p)
-		var fs List<(string, string)>
-		for e in os.readDir(dir).unwrap(nil) {
-			val name = e.name()
-			if strings.hasSuffix(name, ".gl") && !strings.hasSuffix(name, "_test.gl") {
-				val f = filepath.join(dir, name)
-				fs.push((f, string(os.readFile(f).unwrap([]byte("")))))
+		val dir = fs.join(root, "src", p)
+		var texts List<(string, string)>
+		for e in fs.list(dir).collect().unwrap([]) {
+			if strings.hasSuffix(e.name, ".gl") && !strings.hasSuffix(e.name, "_test.gl") {
+				texts.push((e.path, fs.readText(e.path).unwrap("")))
 			}
 		}
-		srcs[p] = fs
+		srcs[p] = texts
 	}
 	var tParse, tCheck, tWrite time.Duration
 	for _ in n {
 		for p in paths {
 			val t0 = time.now()
 			var files List<*check.File>
-			for fs in srcs[p] {
-				val name, src = fs
+			for text in srcs[p] {
+				val name, src = text
 				files.push(check.parseFile(name, src))
 			}
 			val t1 = time.now()
@@ -357,7 +344,7 @@ pub fn testFrontBench(t *testing.T) {
 				t.fatalf("%s: %v", p, diags[0])
 			}
 			val t2 = time.now()
-			writeUnit(pkg, info, filepath.join(root, "src", p))
+			writeUnit(pkg, info, fs.join(root, "src", p))
 			tParse += t1.sub(t0)
 			tCheck += t2.sub(t1)
 			tWrite += time.since(t2)
