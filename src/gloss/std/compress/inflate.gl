@@ -1,0 +1,337 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package compress
+
+import "io"
+
+// Where an Inflater is in its stream.
+enum Block {
+	// Header: at the start of a block.
+	Header
+	// Stored: in a stored block with left bytes to copy.
+	Stored(left int)
+	// Coded: in a Huffman-coded block.
+	Coded(lit Decoder, dist Decoder)
+	// Done: past the last block.
+	Done
+}
+
+// An Inflater decompresses a deflate stream (RFC 1951). It reads its
+// input from in, and from src when that runs out, and appends what it
+// decompresses to out.
+struct Inflater {
+	in  []u8
+	at  int
+	src Option<io.Reader>
+	// Unread input bits, first bit lowest.
+	bits  u64
+	count int
+	out   []u8
+	block Block
+	last  bool
+
+	// more reads more input from src; false at its end.
+	mut fn more() Result<bool, Error> {
+		if self.src.isNone() {
+			return Ok(false)
+		}
+		val r = self.src.expect("src")
+		if cap(self.in) < 32 * 1024 {
+			self.in = make([]u8, 32 * 1024)
+		}
+		self.in = self.in[:cap(self.in)]
+		for {
+			match r.read(self.in) {
+				Ok(Some(n)) => if n > 0 {
+					self.in = self.in[:n]
+					self.at = 0
+					return Ok(true)
+				},
+				Ok(None) => {
+					self.in = self.in[:0]
+					self.at = 0
+					self.src = None
+					return Ok(false)
+				},
+				Err(e) => return Err(Io(e)),
+			}
+		}
+	}
+
+	// fill reads input into bits, up to 56 of them, as far as it can
+	// without reading src.
+	mut fn fill() {
+		for self.count <= 56 && self.at < len(self.in) {
+			self.bits |= u64(self.in[self.at]) << self.count
+			self.at++
+			self.count += 8
+		}
+	}
+
+	// need makes sure n bits are ready.
+	mut fn need(n int) Result<void, Error> {
+		for self.count < n {
+			self.fill()
+			if self.count < n && self.at >= len(self.in) && !self.more()? {
+				return Err(UnexpectedEnd)
+			}
+		}
+		return Ok()
+	}
+
+	mut fn take(n int) u32 {
+		val v = u32(self.bits & (u64(1) << n - 1))
+		self.bits >>= n
+		self.count -= n
+		return v
+	}
+
+	mut fn read(n int) Result<u32, Error> {
+		self.need(n)?
+		return Ok(self.take(n))
+	}
+
+	// symbol decodes the next symbol of d.
+	mut fn symbol(d Decoder) Result<int, Error> {
+		if self.count < 15 {
+			self.fill()
+			if self.count < 15 && self.src.isSome() {
+				// Read on until 15 bits, or the input ends.
+				for self.count < 15 && (self.at < len(self.in) || self.more()?) {
+					self.fill()
+				}
+			}
+		}
+		var e = d.table[self.bits & (1 << primaryBits - 1)]
+		if e & linkFlag != 0 {
+			e = d.table[int(e >> 16) + int((self.bits >> primaryBits) & (u64(1) << (e & 0xff) - 1))]
+		}
+		val n = int(e & 0xff)
+		if n == 0 {
+			return Err(Corrupt("invalid code"))
+		}
+		if n > self.count {
+			return Err(UnexpectedEnd)
+		}
+		self.bits >>= n
+		self.count -= n
+		return Ok(int(e >> 16))
+	}
+
+	// byte reads a whole byte after the stream, first dropping the bits
+	// left in the last byte.
+	mut fn byte() Result<u8, Error> {
+		self.take(self.count % 8)
+		if self.count >= 8 {
+			return Ok(u8(self.take(8)))
+		}
+		if self.at >= len(self.in) && !self.more()? {
+			return Err(UnexpectedEnd)
+		}
+		self.at++
+		return Ok(self.in[self.at - 1])
+	}
+
+	// atEnd reports whether the input is all read.
+	mut fn atEnd() Result<bool, Error> {
+		self.take(self.count % 8)
+		return Ok(self.count == 0 && self.at >= len(self.in) && !self.more()?)
+	}
+
+	// restart starts a new deflate stream, on the same input.
+	mut fn restart() {
+		self.block = Header
+		self.last = false
+	}
+
+	fn done() bool { return match self.block { Done => true, _ => false } }
+
+	// step decompresses until out holds limit bytes or the stream ends.
+	mut fn step(limit int) Result<void, Error> {
+		for len(self.out) < limit {
+			match self.block {
+				Header => self.header()?,
+				Stored(left) => {
+					if self.count > 0 {
+						self.out = append(self.out, self.byte()?)
+						self.block = self.next(left - 1)
+						continue
+					}
+					if self.at >= len(self.in) && !self.more()? {
+						return Err(UnexpectedEnd)
+					}
+					val n = min(left, len(self.in) - self.at, limit - len(self.out))
+					self.out = append(self.out, self.in[self.at:self.at + n]...)
+					self.at += n
+					self.block = self.next(left - n)
+				},
+				Coded(lit, dist) => {
+					if self.codes(lit, dist, limit)? {
+						self.block = self.next(0)
+					}
+				},
+				Done => return Ok(),
+			}
+		}
+		return Ok()
+	}
+
+	// next is the state after a block with left bytes to go.
+	fn next(left int) Block {
+		return switch {
+		case left > 0: Stored(left)
+		case self.last: Done
+		default: Header
+		}
+	}
+
+	// header reads a block's header.
+	mut fn header() Result<void, Error> {
+		val h = self.read(3)?
+		self.last = h & 1 == 1
+		match h >> 1 {
+			0 => {
+				self.take(self.count % 8)
+				val n = self.read(16)?
+				val nn = self.read(16)?
+				if n != ^nn & 0xffff {
+					return Err(Corrupt("stored block length"))
+				}
+				self.block = self.next(int(n))
+			},
+			1 => self.block = Coded(fixedLitLenDecoder, fixedDistDecoder),
+			2 => self.block = self.dynamic()?,
+			_ => return Err(Corrupt("block type 3")),
+		}
+		return Ok()
+	}
+
+	// dynamic reads the codes of a dynamic block.
+	mut fn dynamic() Result<Block, Error> {
+		val numLit = int(self.read(5)?) + 257
+		val numD = int(self.read(5)?) + 1
+		val numCl = int(self.read(4)?) + 4
+		if numLit > numLitLen || numD > numDist {
+			return Err(Corrupt("too many codes"))
+		}
+		val clLens = make([]u8, 19)
+		for i in numCl {
+			clLens[codeLengthOrder[i]] = u8(self.read(3)?)
+		}
+		val cl = match newDecoder(clLens) {
+			Some(d) => d,
+			None => return Err(Corrupt("code length code")),
+		}
+		val lens = make([]u8, numLit + numD)
+		var i = 0
+		for i < len(lens) {
+			val sym = self.symbol(cl)?
+			if sym < 16 {
+				lens[i] = u8(sym)
+				i++
+				continue
+			}
+			var value = u8(0)
+			var n = 0
+			match sym {
+				16 => {
+					if i == 0 {
+						return Err(Corrupt("repeat with no length"))
+					}
+					value = lens[i - 1]
+					n = 3 + int(self.read(2)?)
+				},
+				17 => n = 3 + int(self.read(3)?),
+				_ => n = 11 + int(self.read(7)?),
+			}
+			if i + n > len(lens) {
+				return Err(Corrupt("code lengths overrun"))
+			}
+			for _ in n {
+				lens[i] = value
+				i++
+			}
+		}
+		if lens[endOfBlock] == 0 {
+			return Err(Corrupt("no end of block code"))
+		}
+		val lit = newDecoder(lens[:numLit])
+		val dist = newDecoder(lens[numLit:])
+		if lit.isNone() || dist.isNone() {
+			return Err(Corrupt("bad code lengths"))
+		}
+		return Ok(Coded(lit.expect("lit"), dist.expect("dist")))
+	}
+
+	// codes decodes a Huffman-coded block until out holds limit bytes;
+	// true at the block's end.
+	mut fn codes(lit Decoder, dist Decoder, limit int) Result<bool, Error> {
+		for len(self.out) < limit {
+			if self.count < 15 {
+				self.fill()
+			}
+			// With 15 bits ready, a literal is decoded here, the rest by
+			// symbol.
+			var sym = 0
+			val e = lit.table[self.bits & (1 << primaryBits - 1)]
+			if self.count >= 15 && e & linkFlag == 0 && e != 0 {
+				val n = int(e & 0xff)
+				self.bits >>= n
+				self.count -= n
+				sym = int(e >> 16)
+			} else {
+				sym = self.symbol(lit)?
+			}
+			if sym < 256 {
+				self.out = append(self.out, u8(sym))
+				continue
+			}
+			if sym == endOfBlock {
+				return Ok(true)
+			}
+			val code = sym - 257
+			if code >= 29 {
+				return Err(Corrupt("invalid length code"))
+			}
+			var n = lengthBase[code]
+			if lengthExtra[code] > 0 {
+				n += int(self.read(int(lengthExtra[code]))?)
+			}
+			val dc = self.symbol(dist)?
+			if dc >= numDist {
+				return Err(Corrupt("invalid distance code"))
+			}
+			var d = distBase[dc]
+			if distExtra[dc] > 0 {
+				d += int(self.read(int(distExtra[dc]))?)
+			}
+			val from = len(self.out) - d
+			if from < 0 {
+				return Err(Corrupt("distance too far back"))
+			}
+			if d >= n {
+				self.out = append(self.out, self.out[from:from + n]...)
+			} else {
+				// The match overlaps itself: copy what is there, doubling.
+				var out = self.out
+				val start = len(out)
+				if cap(out) - start < n {
+					out = append(out, make([]u8, n)...)
+				}
+				out = out[:start + n]
+				var k = 0
+				for k < n {
+					k += copy(out[start + k:start + n], out[from + k:start + k])
+				}
+				self.out = out
+			}
+		}
+		return Ok(false)
+	}
+}
+
+fn newInflater(input []u8, src Option<io.Reader>) Inflater {
+	return Inflater(in: input, src: src, block: Header)
+}

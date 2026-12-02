@@ -1,0 +1,507 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package png reads and writes PNG images as RGBA pixels.
+//
+//	val img = png.decode(fs.readBytes("icon.png")?)?
+//	val px = img.pixels[4 * (y * img.width + x):][:4]    // r, g, b, a
+//	fs.write("copy.png", png.encode(img))?
+//
+// decode reads every standard kind of PNG: gray, gray with alpha, RGB,
+// RGBA and palette images, at any bit depth, interlaced or not. 16-bit
+// samples are cut to 8 bits. encode writes 8-bit RGBA, or RGB when every
+// pixel is opaque.
+package png
+
+import "compress"
+
+// An image: width × height pixels of 4 bytes, red, green, blue and alpha,
+// row after row from the top. Alpha is straight: the colours aren't
+// multiplied by it.
+pub struct Image {
+	pub width  int
+	pub height int
+	pub pixels Bytes
+
+	// at returns the red, green, blue and alpha of the pixel at (x, y).
+	pub fn at(x int, y int) (u8, u8, u8, u8) {
+		val i = 4 * (y * self.width + x)
+		return self.pixels[i], self.pixels[i + 1], self.pixels[i + 2], self.pixels[i + 3]
+	}
+}
+
+// Why a PNG couldn't be read.
+pub enum Error {
+	// Malformed: the data isn't a valid PNG.
+	Malformed(message string)
+	// Unsupported: a valid PNG this package can't read.
+	Unsupported(message string)
+	// Compression: the image data doesn't decompress.
+	Compression(cause compress.Error)
+
+	pub fn error() string {
+		return match self {
+			Malformed(m) => "png: malformed: " + m,
+			Unsupported(m) => "png: unsupported: " + m,
+			Compression(cause) => "png: " + cause.error(),
+		}
+	}
+}
+
+const signature = "\x89PNG\r\n\x1a\n"
+
+// The colour types.
+const gray = 0
+
+const rgb = 2
+
+const indexed = 3
+
+const grayAlpha = 4
+
+const rgba = 6
+
+// maxPixels bounds the size of an image decode will allocate.
+const maxPixels = 1 << 28
+
+// The header of a PNG.
+struct Header {
+	width      int
+	height     int
+	depth      int
+	colorType  int
+	interlaced bool
+
+	// channels is the number of samples per pixel.
+	fn channels() int {
+		return match self.colorType {
+			rgb => 3,
+			grayAlpha => 2,
+			rgba => 4,
+			_ => 1,
+		}
+	}
+
+	// rowBytes is the size of a row w pixels wide, without its filter
+	// byte.
+	fn rowBytes(w int) int { return (w * self.channels() * self.depth + 7) / 8 }
+
+	// pixelBytes is the distance filters look back: a pixel's bytes, at
+	// least 1.
+	fn pixelBytes() int { return max(1, self.channels() * self.depth / 8) }
+}
+
+// decode reads a PNG image.
+pub fn decode(data Bytes) Result<Image, Error> {
+	if len(data) < len(signature) || string(data[:len(signature)]) != signature {
+		return Err(Malformed("not a PNG file"))
+	}
+	var at = len(signature)
+	var header Option<Header> = None
+	var palette []u8 // RGBA entries
+	var key Option<[3]int> = None // the transparent colour of gray and RGB
+	var idat []u8
+	var ended = false
+	for !ended {
+		if at + 8 > len(data) {
+			return Err(Malformed("truncated chunk"))
+		}
+		val n = int(be32(data, at))
+		val kind = string(data[at + 4:at + 8])
+		if n < 0 || n > len(data) - at - 12 {
+			return Err(Malformed("truncated " + kind + " chunk"))
+		}
+		val body = data[at + 8:at + 8 + n]
+		if be32(data, at + 8 + n) != compress.crc32(data[at + 4:at + 8 + n]) {
+			return Err(Malformed("checksum of " + kind + " chunk"))
+		}
+		at += n + 12
+		if kind != "IHDR" && header.isNone() {
+			return Err(Malformed("no IHDR chunk first"))
+		}
+		match kind {
+			"IHDR" => header = Some(readHeader(body)?),
+			"PLTE" => {
+				if n % 3 != 0 || n == 0 || n > 3 * 256 {
+					return Err(Malformed("palette size"))
+				}
+				palette = make([]u8, 4 * (n / 3))
+				for i in n / 3 {
+					palette[4 * i] = body[3 * i]
+					palette[4 * i + 1] = body[3 * i + 1]
+					palette[4 * i + 2] = body[3 * i + 2]
+					palette[4 * i + 3] = 255
+				}
+			},
+			"tRNS" => {
+				val h = header.expect("header")
+				match h.colorType {
+					indexed => {
+						if n > len(palette) / 4 {
+							return Err(Malformed("transparency longer than the palette"))
+						}
+						for i in n {
+							palette[4 * i + 3] = body[i]
+						}
+					},
+					gray => {
+						if n < 2 {
+							return Err(Malformed("transparency size"))
+						}
+						val g = int(body[0]) << 8 | int(body[1])
+						key = Some([g, g, g])
+					},
+					rgb => {
+						if n < 6 {
+							return Err(Malformed("transparency size"))
+						}
+						key = Some([int(body[0]) << 8 | int(body[1]), int(body[2]) << 8 | int(body[3]), int(body[4]) << 8 | int(body[5])])
+					},
+					_ => {},
+				}
+			},
+			"IDAT" => idat = append(idat, body...),
+			"IEND" => ended = true,
+			_ => {
+				// An unknown critical chunk (an upper-case first letter)
+				// changes the image; others can be skipped.
+				if kind[0] & 0x20 == 0 {
+					return Err(Unsupported("chunk " + kind))
+				}
+			},
+		}
+	}
+	val h = header.expect("header")
+	if h.colorType == indexed && len(palette) == 0 {
+		return Err(Malformed("no palette"))
+	}
+	val raw = match compress.unzlib(Bytes(idat)) {
+		Ok(b) => b,
+		Err(e) => return Err(Compression(e)),
+	}
+	val pix = make([]u8, 4 * h.width * h.height)
+	var pos = 0
+	if h.interlaced {
+		// Adam7: seven passes over a grid of 8×8 squares.
+		val xs = [0, 4, 0, 2, 0, 1, 0]
+		val ys = [0, 0, 4, 0, 2, 0, 1]
+		val dx = [8, 8, 4, 4, 2, 2, 1]
+		val dy = [8, 8, 8, 4, 4, 2, 2]
+		for pass in 7 {
+			val w = (h.width - xs[pass] + dx[pass] - 1) / dx[pass]
+			val ht = (h.height - ys[pass] + dy[pass] - 1) / dy[pass]
+			if w > 0 && ht > 0 {
+				pos = readPass(h, []u8(raw), pos, w, ht, pix, xs[pass], ys[pass], dx[pass], dy[pass], palette, key)?
+			}
+		}
+	} else {
+		pos = readPass(h, []u8(raw), 0, h.width, h.height, pix, 0, 0, 1, 1, palette, key)?
+	}
+	return Ok(Image(width: h.width, height: h.height, pixels: Bytes(pix)))
+}
+
+fn be32(b []u8, i int) u32 {
+	return u32(b[i]) << 24 | u32(b[i + 1]) << 16 | u32(b[i + 2]) << 8 | u32(b[i + 3])
+}
+
+fn readHeader(b []u8) Result<Header, Error> {
+	if len(b) != 13 {
+		return Err(Malformed("IHDR size"))
+	}
+	val w = int(be32(b, 0))
+	val ht = int(be32(b, 4))
+	if w <= 0 || ht <= 0 || w > 1 << 24 || ht > 1 << 24 || w * ht > maxPixels {
+		return Err(Unsupported("image size"))
+	}
+	val depth = int(b[8])
+	val ct = int(b[9])
+	val ok = match ct {
+		gray => depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16,
+		indexed => depth == 1 || depth == 2 || depth == 4 || depth == 8,
+		rgb | grayAlpha | rgba => depth == 8 || depth == 16,
+		_ => false,
+	}
+	if !ok {
+		return Err(Malformed("colour type and bit depth"))
+	}
+	if b[10] != 0 || b[11] != 0 || b[12] > 1 {
+		return Err(Malformed("compression, filter or interlace method"))
+	}
+	return Ok(Header(width: w, height: ht, depth: depth, colorType: ct, interlaced: b[12] == 1))
+}
+
+// readPass unfilters the w×ht pixels of a pass starting at raw[pos], and
+// puts them in pix at (x0 + i*dx, y0 + j*dy); it returns where the pass
+// ends.
+fn readPass(h Header, raw []u8, pos int, w int, ht int, pix []u8, x0 int, y0 int, dx int, dy int, palette []u8, key Option<[3]int>) Result<int, Error> {
+	val n = h.rowBytes(w)
+	val bpp = h.pixelBytes()
+	var prior = make([]u8, n)
+	var row = make([]u8, n)
+	var at = pos
+	for j in ht {
+		if at + 1 + n > len(raw) {
+			return Err(Malformed("image data too short"))
+		}
+		val filter = raw[at]
+		copy(row, raw[at + 1:at + 1 + n])
+		at += 1 + n
+		unfilter(filter, row, prior, bpp)?
+		val y = y0 + j * dy
+		for i in w {
+			val o = 4 * (y * h.width + x0 + i * dx)
+			setPixel(h, row, i, pix[o:o + 4], palette, key)
+		}
+		prior, row = row, prior
+	}
+	return Ok(at)
+}
+
+// unfilter undoes the filter of a row, given the row above.
+fn unfilter(filter u8, row []u8, prior []u8, bpp int) Result<void, Error> {
+	match filter {
+		0 => {},
+		1 => for var i = bpp; i < len(row); i++ {
+			row[i] += row[i - bpp]
+		},
+		2 => for i in len(row) {
+			row[i] += prior[i]
+		},
+		3 => {
+			for i in min(bpp, len(row)) {
+				row[i] += prior[i] / 2
+			}
+			for var i = bpp; i < len(row); i++ {
+				row[i] += u8((int(row[i - bpp]) + int(prior[i])) / 2)
+			}
+		},
+		4 => {
+			for i in min(bpp, len(row)) {
+				row[i] += prior[i]
+			}
+			for var i = bpp; i < len(row); i++ {
+				row[i] += paeth(row[i - bpp], prior[i], prior[i - bpp])
+			}
+		},
+		_ => return Err(Malformed("filter type")),
+	}
+	return Ok()
+}
+
+// paeth predicts a byte from the ones left, above and above-left.
+fn paeth(a u8, b u8, c u8) u8 {
+	val p = int(a) + int(b) - int(c)
+	val pa = abs(p - int(a))
+	val pb = abs(p - int(b))
+	val pc = abs(p - int(c))
+	return switch {
+	case pa <= pb && pa <= pc: a
+	case pb <= pc: b
+	default: c
+	}
+}
+
+fn abs(x int) int {
+	return switch { case x < 0: -x; default: x }
+}
+
+// sample returns the i-th sample of a row, at its full bit depth.
+fn sample(row []u8, i int, depth int) int {
+	switch depth {
+	case 8:
+		return int(row[i])
+	case 16:
+		return int(row[2 * i]) << 8 | int(row[2 * i + 1])
+	}
+	val bit = i * depth
+	val shift = 8 - depth - bit % 8
+	return (int(row[bit / 8]) >> shift) & (1 << depth - 1)
+}
+
+// setPixel puts pixel i of a row in out as RGBA.
+fn setPixel(h Header, row []u8, i int, out []u8, palette []u8, key Option<[3]int>) {
+	val d = h.depth
+	// to8 scales a sample to 8 bits.
+	val to8 = (v int) => match d {
+		16 => u8(v >> 8),
+		8 => u8(v),
+		_ => u8(v * 255 / (1 << d - 1)),
+	}
+	match h.colorType {
+		gray => {
+			val g = sample(row, i, d)
+			val v = to8(g)
+			out[0], out[1], out[2], out[3] = v, v, v, 255
+			if val Some(k) = key {
+				if g == k[0] {
+					out[3] = 0
+				}
+			}
+		},
+		grayAlpha => {
+			val v = to8(sample(row, 2 * i, d))
+			out[0], out[1], out[2], out[3] = v, v, v, to8(sample(row, 2 * i + 1, d))
+		},
+		rgb => {
+			val r = sample(row, 3 * i, d)
+			val g = sample(row, 3 * i + 1, d)
+			val b = sample(row, 3 * i + 2, d)
+			out[0], out[1], out[2], out[3] = to8(r), to8(g), to8(b), 255
+			if val Some(k) = key {
+				if r == k[0] && g == k[1] && b == k[2] {
+					out[3] = 0
+				}
+			}
+		},
+		rgba => {
+			for c in 4 {
+				out[c] = to8(sample(row, 4 * i + c, d))
+			}
+		},
+		_ => {
+			// An index past the palette's end is black, as most decoders
+			// read it.
+			val p = 4 * sample(row, i, d)
+			if p + 4 <= len(palette) {
+				copy(out, palette[p:p + 4])
+			} else {
+				out[0], out[1], out[2], out[3] = 0, 0, 0, 255
+			}
+		},
+	}
+}
+
+// encode writes img as a PNG, compressed at level 0 (not at all) to 9
+// (smallest, slowest).
+pub fn encode(img Image, level int = 6) Bytes {
+	val w = img.width
+	val ht = img.height
+	val pix = []u8(img.pixels)
+	var opaque = true
+	for var i = 3; i < len(pix); i += 4 {
+		if pix[i] != 255 {
+			opaque = false
+			break
+		}
+	}
+	val bpp = switch { case opaque: 3; default: 4 }
+	val n = w * bpp
+	// The rows, each a filter byte then the filtered row.
+	var raw = make([]u8, 0, (n + 1) * ht)
+	var prior = make([]u8, n)
+	var row = make([]u8, n)
+	val trial = make([]u8, n)
+	val best = make([]u8, n)
+	for y in ht {
+		val line = pix[4 * w * y:4 * w * (y + 1)]
+		if opaque {
+			for x in w {
+				row[3 * x] = line[4 * x]
+				row[3 * x + 1] = line[4 * x + 1]
+				row[3 * x + 2] = line[4 * x + 2]
+			}
+		} else {
+			copy(row, line)
+		}
+		if level == 0 {
+			raw = append(raw, 0)
+			raw = append(raw, row...)
+		} else {
+			// Each filter is tried, and the one whose bytes are smallest
+			// taken as signed numbers kept, as libpng does.
+			var bestFilter = u8(0)
+			var bestCost = -1
+			for f in 5 {
+				filter(u8(f), row, prior, bpp, trial)
+				var cost = 0
+				for b in trial {
+					cost += abs(int(i8(b)))
+				}
+				if bestCost < 0 || cost < bestCost {
+					bestCost = cost
+					bestFilter = u8(f)
+					copy(best, trial)
+				}
+			}
+			raw = append(raw, bestFilter)
+			raw = append(raw, best...)
+		}
+		prior, row = row, prior
+	}
+	var out = []u8(signature)
+	var hdr = make([]u8, 13)
+	putBe32(hdr, 0, u32(w))
+	putBe32(hdr, 4, u32(ht))
+	hdr[8] = 8
+	hdr[9] = u8(switch { case opaque: rgb; default: rgba })
+	out = chunk(out, "IHDR", hdr)
+	out = chunk(out, "IDAT", []u8(compress.zlib(Bytes(raw), level)))
+	out = chunk(out, "IEND", [])
+	return Bytes(out)
+}
+
+// filter puts row filtered with filter f in out.
+fn filter(f u8, row []u8, prior []u8, bpp int, out []u8) {
+	for i in len(row) {
+		val a = switch { case i >= bpp: row[i - bpp]; default: 0 }
+		val c = switch { case i >= bpp: prior[i - bpp]; default: 0 }
+		val b = prior[i]
+		out[i] = row[i] - match f {
+			0 => 0,
+			1 => a,
+			2 => b,
+			3 => u8((int(a) + int(b)) / 2),
+			_ => paeth(a, b, c),
+		}
+	}
+}
+
+fn putBe32(b []u8, i int, v u32) {
+	b[i] = u8(v >> 24)
+	b[i + 1] = u8(v >> 16)
+	b[i + 2] = u8(v >> 8)
+	b[i + 3] = u8(v)
+}
+
+fn chunk(out []u8, kind string, data []u8) []u8 {
+	var o = out
+	val start = len(o)
+	o = append(o, 0, 0, 0, 0)
+	putBe32(o, start, u32(len(data)))
+	o = append(o, kind...)
+	o = append(o, data...)
+	val sum = compress.crc32(o[start + 4:])
+	o = append(o, 0, 0, 0, 0)
+	putBe32(o, len(o) - 4, sum)
+	return o
+}
+
+// premultiply returns RGBA pixels with straight alpha as premultiplied:
+// each colour times its alpha.
+pub fn premultiply(pixels Bytes) Bytes {
+	val out = []u8(pixels.mutable())
+	for var i = 0; i + 3 < len(out); i += 4 {
+		val a = u32(out[i + 3])
+		if a != 255 {
+			for c in 3 {
+				out[i + c] = u8((u32(out[i + c]) * a + 127) / 255)
+			}
+		}
+	}
+	return Bytes(out)
+}
+
+// unpremultiply returns premultiplied RGBA pixels with straight alpha.
+pub fn unpremultiply(pixels Bytes) Bytes {
+	val out = []u8(pixels.mutable())
+	for var i = 0; i + 3 < len(out); i += 4 {
+		val a = u32(out[i + 3])
+		if a != 255 && a != 0 {
+			for c in 3 {
+				out[i + c] = u8(min(255, (u32(out[i + c]) * 255 + a / 2) / a))
+			}
+		}
+	}
+	return Bytes(out)
+}

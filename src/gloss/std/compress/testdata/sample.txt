@@ -1,0 +1,1731 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package io is the low layer under files, sockets and HTTP bodies:
+// Readers and Writers of bytes, with helpers that read everything, read
+// lines or chunks as a Stream, and copy between them.
+//
+// Most programs don't need it: fs.readText, fs.lines and http's typed
+// bodies cover the common cases.
+package io
+
+import (
+	"gloss/sys/host"
+	"sync"
+)
+
+// An Error says why a read or write failed.
+pub enum Error {
+	// Closed: the reader or writer was closed.
+	Closed
+	// UnexpectedEnd: the data ended in the middle of a value.
+	UnexpectedEnd
+	// Timeout: the context's deadline passed.
+	Timeout
+	// Other: any other failure, from the system or the other end.
+	Other(cause error)
+
+	pub fn error() string {
+		return match self {
+			Closed => "closed",
+			UnexpectedEnd => "unexpected end of data",
+			Timeout => "timed out",
+			Other(cause) => cause.error(),
+		}
+	}
+
+	// unwrap returns the cause of an Other error, for errors.is.
+	pub fn unwrap() Option<error> {
+		if val Other(cause) = self {
+			return Some(cause)
+		}
+		return None
+	}
+}
+
+// A Reader reads bytes into buf: it returns how many it read, or None at
+// the end of the data.
+pub interface Reader {
+	read(buf []u8) Result<Option<int>, Error>
+}
+
+// A Writer writes all of data, or fails.
+pub interface Writer {
+	write(data []u8) Result<int, Error>
+}
+
+// A Closer releases what it holds.
+pub interface Closer {
+	close() Result<void, Error>
+}
+
+// A file descriptor of the operating system, read and written directly.
+pub struct Fd {
+	pub fd int
+
+	pub fn read(buf []u8) Result<Option<int>, Error> {
+		if len(buf) == 0 {
+			return Ok(Some(0))
+		}
+		val n, e = host.read(self.fd, buf)
+		if e != 0 {
+			return Err(errnoError(e))
+		}
+		if n == 0 {
+			return Ok(None)
+		}
+		return Ok(Some(n))
+	}
+
+	pub fn write(data []u8) Result<int, Error> {
+		val n, e = host.write(self.fd, data)
+		if e != 0 {
+			return Err(errnoError(e))
+		}
+		return Ok(n)
+	}
+
+	pub fn close() Result<void, Error> {
+		if val e = host.Close(self.fd); e != 0 {
+			return Err(errnoError(e))
+		}
+		return Ok()
+	}
+}
+
+// errnoError returns the system error e as an Error.
+pub fn errnoError(e host.Errno) Error {
+	if e == host.EBADF {
+		return Closed
+	}
+	return Other(e)
+}
+
+// The process's standard streams.
+pub var stdin Reader = Fd(0)
+pub var stdout Writer = Fd(1)
+pub var stderr Writer = Fd(2)
+
+// readAll reads r to its end.
+pub fn readAll(r Reader) Result<Bytes, Error> {
+	var out = make([]u8, 0, 512)
+	for {
+		if len(out) == cap(out) {
+			out = append(out, 0)[:len(out)]
+		}
+		switch r.read(out[len(out):cap(out)]) {
+		case Ok(Some(n)):
+			out = out[:len(out) + n]
+		case Ok(None):
+			return Ok(Bytes(out))
+		case Err(e):
+			return Err(e)
+		}
+	}
+}
+
+// readText reads r to its end as text.
+pub fn readText(r Reader) Result<string, Error> {
+	return readAll(r).map(b => string(b))
+}
+
+// lines returns the lines of r, without their line endings ("\n", or
+// "\r\n").
+pub fn lines(r Reader) Stream<string, Error> {
+	return stream<string, Error>(yield => {
+		val buf = make([]u8, 32 * 1024)
+		var pending []u8
+		for {
+			switch r.read(buf) {
+			case Ok(Some(n)):
+				var start = 0
+				for i in n {
+					if buf[i] == '\n' {
+						var line []u8
+						if len(pending) > 0 {
+							line = append(pending, buf[start:i]...)
+							pending = nil
+						} else {
+							line = buf[start:i]
+						}
+						if len(line) > 0 && line[len(line)-1] == '\r' {
+							line = line[:len(line)-1]
+						}
+						if !yield(string(line)) {
+							return None
+						}
+						start = i + 1
+					}
+				}
+				pending = append(pending, buf[start:n]...)
+			case Ok(None):
+				if len(pending) > 0 {
+					var line = pending
+					if line[len(line)-1] == '\r' {
+						line = line[:len(line)-1]
+					}
+					yield(string(line))
+				}
+				return None
+			case Err(e):
+				return Some(e)
+			}
+		}
+	})
+}
+
+// chunks returns the data of r in pieces of at most size bytes.
+pub fn chunks(r Reader, size int = 65536) Stream<Bytes, Error> {
+	return stream<Bytes, Error>(yield => {
+		for {
+			val buf = make([]u8, size)
+			switch r.read(buf) {
+			case Ok(Some(n)):
+				if n > 0 && !yield(Bytes(buf[:n])) {
+					return None
+				}
+			case Ok(None):
+				return None
+			case Err(e):
+				return Some(e)
+			}
+		}
+	})
+}
+
+// copy writes everything r reads to w, and returns the number of bytes.
+pub fn copy(to Writer, from Reader) Result<i64, Error> {
+	val buf = make([]u8, 32 * 1024)
+	var total i64 = 0
+	for {
+		switch from.read(buf) {
+		case Ok(Some(n)):
+			if n > 0 {
+				switch to.write(buf[:n]) {
+				case Ok(_):
+				case Err(e):
+					return Err(e)
+				}
+				total += i64(n)
+			}
+		case Ok(None):
+			return Ok(total)
+		case Err(e):
+			return Err(e)
+		}
+	}
+}
+
+// write writes data, text or bytes, to w.
+pub fn write(w Writer, data string | Bytes) Result<void, Error> {
+	val b = switch typeof(data) { case string: []u8(data); case Bytes: []u8(data) }
+	return w.write(b).map(_ => void())
+}
+
+// writeLine writes s and a line break to w.
+pub fn writeLine(w Writer, s string) Result<void, Error> {
+	return w.write([]u8(s + "\n")).map(_ => void())
+}
+
+// limit returns a Reader that reads at most n bytes of r.
+pub fn limit(r Reader, n i64) Reader {
+	return &Limited(r, n)
+}
+
+struct Limited {
+	r Reader
+	left i64
+
+	pub mut fn read(buf []u8) Result<Option<int>, Error> {
+		if self.left <= 0 {
+			return Ok(None)
+		}
+		var b = buf
+		if i64(len(b)) > self.left {
+			b = b[:self.left]
+		}
+		val res = self.r.read(b)
+		if val Ok(Some(n)) = res {
+			self.left -= i64(n)
+		}
+		return res
+	}
+}
+
+// tee returns a Reader that writes to w everything it reads from r.
+pub fn tee(r Reader, copyTo Writer) Reader {
+	return &Tee(r, copyTo)
+}
+
+struct Tee {
+	r Reader
+	w Writer
+
+	pub fn read(buf []u8) Result<Option<int>, Error> {
+		val res = self.r.read(buf)
+		if val Ok(Some(n)) = res {
+			if n > 0 {
+				if val Err(e) = self.w.write(buf[:n]) {
+					return Err(e)
+				}
+			}
+		}
+		return res
+	}
+}
+
+// concat returns a Reader of the data of each of rs in turn.
+pub fn concat(rs ...Reader) Reader {
+	return &Concat(List(rs))
+}
+
+struct Concat {
+	rs List<Reader>
+
+	pub mut fn read(buf []u8) Result<Option<int>, Error> {
+		for len(self.rs) > 0 {
+			switch self.rs[0].read(buf) {
+			case Ok(Some(n)):
+				return Ok(Some(n))
+			case Ok(None):
+				self.rs = self.rs[1:]
+			case Err(e):
+				return Err(e)
+			}
+		}
+		return Ok(None)
+	}
+}
+
+// fanOut returns a Writer that writes to each of ws.
+pub fn fanOut(ws ...Writer) Writer {
+	return &FanOut(List(ws))
+}
+
+struct FanOut {
+	ws List<Writer>
+
+	pub fn write(data []u8) Result<int, Error> {
+		for w in self.ws {
+			if val Err(e) = w.write(data) {
+				return Err(e)
+			}
+		}
+		return Ok(len(data))
+	}
+}
+
+// discard is a Writer that drops what it is given.
+pub var discard Writer = &Discard()
+
+struct Discard {
+	pub fn write(data []u8) Result<int, Error> { return Ok(len(data)) }
+}
+
+// A Buffer is a growable Reader and Writer of bytes. Its zero value is
+// empty and ready to use.
+pub struct Buffer {
+	buf []u8
+	off int
+
+	// write appends data.
+	pub mut fn write(data []u8) Result<int, Error> {
+		self.buf = append(self.buf, data...)
+		return Ok(len(data))
+	}
+
+	// writeText appends s.
+	pub mut fn writeText(s string) {
+		self.buf = append(self.buf, s...)
+	}
+
+	// read takes bytes from the front of b.
+	pub mut fn read(buf []u8) Result<Option<int>, Error> {
+		if self.off >= len(self.buf) {
+			if len(buf) == 0 {
+				return Ok(Some(0))
+			}
+			return Ok(None)
+		}
+		val n = copy(buf, self.buf[self.off:])
+		self.off += n
+		return Ok(Some(n))
+	}
+
+	// bytes returns the unread bytes of b.
+	pub fn bytes() Bytes { return Bytes(self.buf[self.off:]) }
+
+	// text returns the unread bytes of b as text.
+	pub fn text() string { return string(self.buf[self.off:]) }
+
+	// len returns the number of unread bytes.
+	pub fn len() int { return len(self.buf) - self.off }
+
+	// clear empties b.
+	pub mut fn clear() {
+		self.buf = self.buf[:0]
+		self.off = 0
+	}
+}
+
+// fromText returns a Reader of the bytes of s.
+pub fn fromText(s string) Reader {
+	val b = &Buffer()
+	b.writeText(s)
+	return b
+}
+
+// fromBytes returns a Reader of b.
+pub fn fromBytes(b Bytes) Reader {
+	val buf = &Buffer()
+	_ = buf.write(b)
+	return buf
+}
+
+// A BufferedWriter gathers small writes into larger ones; flush writes
+// what is gathered.
+pub struct BufferedWriter {
+	st *BufState
+
+	pub fn write(data []u8) Result<int, Error> {
+		val s = self.st
+		if len(s.buf) + len(data) > s.size {
+			self.flush()?
+			if len(data) >= s.size {
+				return s.w.write(data)
+			}
+		}
+		s.buf = append(s.buf, data...)
+		return Ok(len(data))
+	}
+
+	// flush writes what is gathered.
+	pub fn flush() Result<void, Error> {
+		val s = self.st
+		if len(s.buf) == 0 {
+			return Ok()
+		}
+		val r = s.w.write(s.buf)
+		s.buf = s.buf[:0]
+		return r.map(_ => void())
+	}
+}
+
+struct BufState {
+	w Writer
+	size int
+	buf []u8
+}
+
+// buffered returns a BufferedWriter writing to w in pieces of size bytes.
+pub fn buffered(w Writer, size int = 4096) BufferedWriter {
+	return BufferedWriter(&BufState(w: w, size: size, buf: make([]u8, 0, size)))
+}
+
+// pipe returns the two ends of an in-memory pipe: what is written to the
+// Writer is read from the Reader. Closing the Writer ends the Reader's
+// data.
+pub fn pipe() (Reader, PipeWriter) {
+	val st = &PipeState(ch: sync.Channel<Bytes>(), done: sync.Channel<void>())
+	return (&PipeReader(st, nil), PipeWriter(st))
+}
+
+struct PipeState {
+	ch sync.Channel<Bytes>
+	done sync.Channel<void>
+}
+
+struct PipeReader {
+	st *PipeState
+	left []u8
+
+	pub mut fn read(buf []u8) Result<Option<int>, Error> {
+		if len(self.left) == 0 {
+			switch self.st.ch.receive() {
+			case Some(b):
+				self.left = b
+			case None:
+				return Ok(None)
+			}
+		}
+		val n = copy(buf, self.left)
+		self.left = self.left[n:]
+		return Ok(Some(n))
+	}
+}
+
+// A PipeWriter is the writing end of a pipe.
+pub struct PipeWriter {
+	st *PipeState
+
+	pub fn write(data []u8) Result<int, Error> {
+		if len(data) == 0 {
+			return Ok(0)
+		}
+		val b = make([]u8, len(data))
+		copy(b, data)
+		self.st.ch.send(Bytes(b))
+		return Ok(len(data))
+	}
+
+	pub fn close() Result<void, Error> {
+		self.st.ch.close()
+		return Ok()
+	}
+}
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package json reads and writes JSON, decoding into and encoding from
+// Gloss types as package codec describes.
+//
+//	struct User {
+//		pub id int
+//		pub name string `json:"display_name"`
+//		pub email ?string       // absent or null is None
+//		pub role Role           // an enum: "admin" | "viewer"
+//	}
+//	val u = json.decode<User>(body)?      // Err says where: "field users.3.email: ..."
+//	val out = json.encode(u)              // a string
+//
+// For JSON whose shape isn't known, parse returns a Value tree.
+package json
+
+import (
+	"codec"
+	"golang/math" as gomath
+	"golang/strconv"
+	"golang/unicode/utf16"
+	"golang/unicode/utf8"
+	"io"
+	"text"
+)
+
+// A JSON value.
+pub type Value = codec.Value
+
+// Where JSON didn't fit, or wasn't JSON.
+pub type Error = codec.Error
+
+// decode reads text as JSON and decodes it into a T; with strict, an
+// object field T doesn't have is an error.
+pub fn decode<T any>(data string | Bytes, strict bool = false) Result<T, Error> {
+	val s = switch typeof(data) { case string: data; case Bytes: string(data) }
+	val v = parse(s)?
+	var opts = codec.options("json")
+	opts.strict = strict
+	return codec.decode<T>(v, opts)
+}
+
+// encode returns v as JSON; with pretty, indented over lines.
+pub fn encode<T any>(v T, pretty bool = false) string {
+	return render(codec.encode(v, codec.options("json")), pretty)
+}
+
+// encodeAny returns v, of any type, as JSON.
+pub fn encodeAny(v any, pretty bool = false) string {
+	return render(codec.encodeAny(v, codec.options("json")), pretty)
+}
+
+// decodeStream decodes the values of r, one JSON value per line
+// (newline-delimited JSON), or the elements of one top-level array.
+pub fn decodeStream<T any>(r io.Reader) Stream<T, Error> {
+	return stream<T, Error>(yield => {
+		var buffered List<string> = []
+		var sawArray = false
+		var lineErr Option<Error> = None
+		val err = io.lines(r).feed(line => {
+			val l = text.trim(line)
+			if l == "" {
+				return true
+			}
+			if sawArray || (len(buffered) == 0 && text.startsWith(l, "[")) {
+				sawArray = true
+				buffered.push(line)
+				return true
+			}
+			switch decode<T>(l) {
+			case Ok(v):
+				return yield(v)
+			case Err(e):
+				lineErr = Some(e)
+				return false
+			}
+		})
+		if val Some(e) = err {
+			return Some(codec.Error.Invalid("", e.error()))
+		}
+		if lineErr.isSome() {
+			return lineErr
+		}
+		if sawArray {
+			val parsed = parse(text.join(buffered.iter(), "\n"))
+			if val Err(e) = parsed {
+				return Some(e)
+			}
+			if val Ok(codec.Value.Array(xs)) = parsed {
+				for i, x in xs {
+					switch codec.decode<T>(x, codec.options("json")) {
+					case Ok(v):
+						if !yield(v) {
+							return None
+						}
+					case Err(e):
+						return Some(prefix(e, i))
+					}
+				}
+			}
+		}
+		return None
+	})
+}
+
+fn prefix(e Error, i int) Error {
+	val p = strconv.itoa(i)
+	return match e {
+		Missing(path) => Error.Missing(joinPath(p, path)),
+		WrongType(path, a, b) => Error.WrongType(joinPath(p, path), a, b),
+		Invalid(path, m) => Error.Invalid(joinPath(p, path), m),
+		Unknown(path) => Error.Unknown(joinPath(p, path)),
+		_ => e,
+	}
+}
+
+fn joinPath(a string, b string) string {
+	if b == "" {
+		return a
+	}
+	return a + "." + b
+}
+
+// encodeStream writes each of values to w as a line of JSON.
+pub fn encodeStream<T any>(w io.Writer, values Seq<T>) Result<void, io.Error> {
+	for v in values {
+		io.write(w, encode(v) + "\n")?
+	}
+	return Ok()
+}
+
+// Parsing
+
+// parse reads text as a JSON Value.
+pub fn parse(s string) Result<Value, Error> {
+	var p = Parser(s: s, i: 0)
+	p.space()
+	val v = p.value(0)?
+	p.space()
+	if p.i < len(p.s) {
+		return Err(p.fail("unexpected " + p.what() + " after the value"))
+	}
+	return Ok(v)
+}
+
+struct Parser {
+	s string
+	i int
+
+	mut fn space() {
+		for self.i < len(self.s) {
+			switch self.s[self.i] {
+			case ' ', '\t', '\n', '\r':
+				self.i++
+			default:
+				return
+			}
+		}
+	}
+
+	fn fail(message string) Error {
+		var line = 1
+		var col = 1
+		for var j = 0; j < self.i && j < len(self.s); j++ {
+			if self.s[j] == '\n' {
+				line++
+				col = 1
+			} else {
+				col++
+			}
+		}
+		return Error.Syntax(line, col, message)
+	}
+
+	fn what() string {
+		if self.i >= len(self.s) {
+			return "end of input"
+		}
+		val r, _ = utf8.decodeRuneInString(self.s[self.i:])
+		return text.quote(string(r))
+	}
+
+	mut fn value(depth int) Result<Value, Error> {
+		if depth > 1000 {
+			return Err(self.fail("nested too deeply"))
+		}
+		if self.i >= len(self.s) {
+			return Err(self.fail("unexpected end of input"))
+		}
+		val c = self.s[self.i]
+		switch {
+		case c == '{':
+			return self.object(depth)
+		case c == '[':
+			return self.array(depth)
+		case c == '"':
+			return self.str().map(s => Value.String(s))
+		case c == 't':
+			return self.word("true", Value.Bool(true))
+		case c == 'f':
+			return self.word("false", Value.Bool(false))
+		case c == 'n':
+			return self.word("null", Value.Null)
+		case c == '-' || (c >= '0' && c <= '9'):
+			return self.number()
+		}
+		return Err(self.fail("unexpected " + self.what()))
+	}
+
+	mut fn word(w string, v Value) Result<Value, Error> {
+		if text.startsWith(self.s[self.i:], w) {
+			self.i += len(w)
+			return Ok(v)
+		}
+		return Err(self.fail("unexpected " + self.what()))
+	}
+
+	mut fn object(depth int) Result<Value, Error> {
+		self.i++ // {
+		var entries List<(string, Value)> = []
+		self.space()
+		if self.i < len(self.s) && self.s[self.i] == '}' {
+			self.i++
+			return Ok(Value.Object(entries))
+		}
+		for {
+			self.space()
+			if self.i >= len(self.s) || self.s[self.i] != '"' {
+				return Err(self.fail("expected a field name in quotes, found " + self.what()))
+			}
+			val key = self.str()?
+			self.space()
+			if self.i >= len(self.s) || self.s[self.i] != ':' {
+				return Err(self.fail("expected : after the field name, found " + self.what()))
+			}
+			self.i++
+			self.space()
+			val v = self.value(depth + 1)?
+			entries.push((key, v))
+			self.space()
+			if self.i < len(self.s) && self.s[self.i] == ',' {
+				self.i++
+				continue
+			}
+			if self.i < len(self.s) && self.s[self.i] == '}' {
+				self.i++
+				return Ok(Value.Object(entries))
+			}
+			return Err(self.fail("expected , or } in an object, found " + self.what()))
+		}
+	}
+
+	mut fn array(depth int) Result<Value, Error> {
+		self.i++ // [
+		var xs List<Value> = []
+		self.space()
+		if self.i < len(self.s) && self.s[self.i] == ']' {
+			self.i++
+			return Ok(Value.Array(xs))
+		}
+		for {
+			self.space()
+			xs.push(self.value(depth + 1)?)
+			self.space()
+			if self.i < len(self.s) && self.s[self.i] == ',' {
+				self.i++
+				continue
+			}
+			if self.i < len(self.s) && self.s[self.i] == ']' {
+				self.i++
+				return Ok(Value.Array(xs))
+			}
+			return Err(self.fail("expected , or ] in an array, found " + self.what()))
+		}
+	}
+
+	mut fn str() Result<string, Error> {
+		self.i++ // "
+		var b = text.Builder()
+		var start = self.i
+		for self.i < len(self.s) {
+			val c = self.s[self.i]
+			switch {
+			case c == '"':
+				b.add(self.s[start:self.i])
+				self.i++
+				return Ok(b.string())
+			case c == '\\':
+				b.add(self.s[start:self.i])
+				self.i++
+				if self.i >= len(self.s) {
+					return Err(self.fail("unterminated string"))
+				}
+				val e = self.s[self.i]
+				self.i++
+				switch e {
+				case '"', '\\', '/':
+					b.addRune(rune(e))
+				case 'b':
+					b.add("\b")
+				case 'f':
+					b.add("\f")
+				case 'n':
+					b.add("\n")
+				case 'r':
+					b.add("\r")
+				case 't':
+					b.add("\t")
+				case 'u':
+					var r = self.hex4()?
+					if utf16.isSurrogate(r) && self.i + 6 <= len(self.s) && self.s[self.i] == '\\' && self.s[self.i+1] == 'u' {
+						self.i += 2
+						val r2 = self.hex4()?
+						r = utf16.decodeRune(r, r2)
+					}
+					b.addRune(r)
+				default:
+					self.i--
+					return Err(self.fail("invalid escape \\" + string(rune(e))))
+				}
+				start = self.i
+			case c < 0x20:
+				return Err(self.fail("control character in a string"))
+			default:
+				self.i++
+			}
+		}
+		return Err(self.fail("unterminated string"))
+	}
+
+	mut fn hex4() Result<rune, Error> {
+		if self.i + 4 > len(self.s) {
+			return Err(self.fail("short \\u escape"))
+		}
+		val n, err = strconv.parseUint(self.s[self.i:self.i+4], 16, 32)
+		if err != nil {
+			return Err(self.fail("invalid \\u escape"))
+		}
+		self.i += 4
+		return Ok(rune(n))
+	}
+
+	mut fn number() Result<Value, Error> {
+		val start = self.i
+		if self.s[self.i] == '-' {
+			self.i++
+		}
+		var isFloat = false
+		for self.i < len(self.s) {
+			val c = self.s[self.i]
+			if c >= '0' && c <= '9' {
+				self.i++
+			} else if c == '.' || c == 'e' || c == 'E' || ((c == '+' || c == '-') && (self.s[self.i-1] == 'e' || self.s[self.i-1] == 'E')) {
+				isFloat = true
+				self.i++
+			} else {
+				break
+			}
+		}
+		val lit = self.s[start:self.i]
+		if !isFloat {
+			val n, err = strconv.parseInt(lit, 10, 64)
+			if err == nil {
+				return Ok(Value.Int(n))
+			}
+		}
+		val f, err = strconv.parseFloat(lit, 64)
+		if err != nil {
+			self.i = start
+			return Err(self.fail("invalid number " + text.quote(lit)))
+		}
+		return Ok(Value.Float(f))
+	}
+}
+
+// Printing
+
+// render returns v as JSON; with pretty, indented with two spaces.
+pub fn render(v Value, pretty bool = false) string {
+	var b = text.Builder()
+	write(&b, v, pretty, 0)
+	return b.string()
+}
+
+fn write(b *text.Builder, v Value, pretty bool, depth int) {
+	match v {
+		Null => { b.add("null") },
+		Bool(x) => { b.add(switch { case x: "true"; default: "false" }) },
+		Int(n) => { b.add(strconv.formatInt(n, 10)) },
+		Float(f) => { b.add(formatFloat(f)) },
+		String(s) => { quoteTo(b, s) },
+		Array(xs) => {
+			if len(xs) == 0 {
+				b.add("[]")
+				return
+			}
+			b.add("[")
+			for i, x in xs {
+				if i > 0 {
+					b.add(",")
+				}
+				newline(b, pretty, depth + 1)
+				write(b, x, pretty, depth + 1)
+			}
+			newline(b, pretty, depth)
+			b.add("]")
+		},
+		Object(entries) => {
+			if len(entries) == 0 {
+				b.add("{}")
+				return
+			}
+			b.add("{")
+			for i, e in entries {
+				if i > 0 {
+					b.add(",")
+				}
+				newline(b, pretty, depth + 1)
+				quoteTo(b, e.0)
+				b.add(":")
+				if pretty {
+					b.add(" ")
+				}
+				write(b, e.1, pretty, depth + 1)
+			}
+			newline(b, pretty, depth)
+			b.add("}")
+		},
+	}
+}
+
+fn newline(b *text.Builder, pretty bool, depth int) {
+	if pretty {
+		b.add("\n")
+		b.add(text.repeat("  ", depth))
+	}
+}
+
+fn formatFloat(f f64) string {
+	if gomath.isNaN(f) || gomath.isInf(f, 0) {
+		return "null"
+	}
+	val abs = gomath.abs(f)
+	var format = u8('f')
+	if abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+		format = 'e'
+	}
+	val s = strconv.formatFloat(f, format, -1, 64)
+	if format == 'f' && !text.contains(s, ".") {
+		return s + ".0"
+	}
+	return s
+}
+
+fn quoteTo(b *text.Builder, s string) {
+	b.add("\"")
+	var start = 0
+	for var i = 0; i < len(s); {
+		val c = s[i]
+		if c < 0x20 || c == '"' || c == '\\' {
+			b.add(s[start:i])
+			switch c {
+			case '"':
+				b.add("\\\"")
+			case '\\':
+				b.add("\\\\")
+			case '\n':
+				b.add("\\n")
+			case '\r':
+				b.add("\\r")
+			case '\t':
+				b.add("\\t")
+			default:
+				b.add("\\u00")
+				b.add("0123456789abcdef"[c>>4:c>>4+1])
+				b.add("0123456789abcdef"[c&15:c&15+1])
+			}
+			i++
+			start = i
+			continue
+		}
+		if c < utf8.RuneSelf {
+			i++
+			continue
+		}
+		val r, size = utf8.decodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			b.add(s[start:i])
+			b.add("\\ufffd")
+			i++
+			start = i
+			continue
+		}
+		i += size
+	}
+	b.add(s[start:])
+	b.add("\"")
+}
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package fs reads and writes files and directories, and works with
+// paths.
+//
+// The common cases are one call each:
+//
+//	val config = fs.readText("app.toml")?
+//	fs.write("out.txt", report)?
+//	val n = fs.lines("access.log").filter(l => text.contains(l, "500")).count()?
+//
+// Failures are an Error that names the path and what went wrong, so
+// callers match on it instead of testing for sentinel values:
+//
+//	match fs.readText(path) {
+//		Ok(text) => use(text),
+//		Err(NotFound(_)) => useDefaults(),
+//		Err(e) => return Err(e),
+//	}
+//
+// Paths are strings, using the host's separator.
+package fs
+
+import (
+	"gloss/sys/host"
+	"io"
+	"text"
+	"time"
+)
+
+// An Error says which path an operation failed on, and why.
+pub enum Error {
+	NotFound(path string)
+	PermissionDenied(path string, op Op)
+	AlreadyExists(path string)
+	NotADirectory(path string)
+	IsADirectory(path string)
+	NotEmpty(path string)
+	Io(path string, op Op, cause error)
+
+	pub fn error() string {
+		return match self {
+			NotFound(path) => path + ": not found",
+			PermissionDenied(path, op) => path + ": permission denied (" + op.string() + ")",
+			AlreadyExists(path) => path + ": already exists",
+			NotADirectory(path) => path + ": not a directory",
+			IsADirectory(path) => path + ": is a directory",
+			NotEmpty(path) => path + ": directory not empty",
+			Io(path, op, cause) => path + ": " + op.string() + ": " + cause.error(),
+		}
+	}
+
+	// path returns the path the operation failed on.
+	pub fn path() string {
+		return match self {
+			NotFound(p) => p,
+			PermissionDenied(p, _) => p,
+			AlreadyExists(p) => p,
+			NotADirectory(p) => p,
+			IsADirectory(p) => p,
+			NotEmpty(p) => p,
+			Io(p, _, _) => p,
+		}
+	}
+}
+
+// An Op is the kind of operation that failed.
+pub enum Op {
+	Reading
+	Writing
+	Creating
+	Removing
+	Renaming
+	Listing
+	Inspecting
+	Opening
+
+	pub fn string() string {
+		return match self {
+			Reading => "reading",
+			Writing => "writing",
+			Creating => "creating",
+			Removing => "removing",
+			Renaming => "renaming",
+			Listing => "listing",
+			Inspecting => "inspecting",
+			Opening => "opening",
+		}
+	}
+}
+
+// A Kind is what a path names.
+pub enum Kind {
+	RegularFile
+	Directory
+	Symlink
+	Other
+}
+
+// errorOf turns the system error e of an operation on path into an Error.
+fn errorOf(path string, op Op, e host.Errno) Error {
+	return switch e {
+	case host.ENOENT: NotFound(path)
+	case host.EACCES, host.EPERM: PermissionDenied(path, op)
+	case host.EEXIST: AlreadyExists(path)
+	case host.ENOTDIR: NotADirectory(path)
+	case host.EISDIR: IsADirectory(path)
+	case host.ENOTEMPTY: NotEmpty(path)
+	default: Io(path, op, e)
+	}
+}
+
+fn check(path string, op Op, e host.Errno) Result<void, Error> {
+	if e != 0 {
+		return Err(errorOf(path, op, e))
+	}
+	return Ok()
+}
+
+fn dataBytes(data string | Bytes) []u8 {
+	return switch typeof(data) { case string: []u8(data); case Bytes: []u8(data) }
+}
+
+// Whole files
+
+// readText reads the file at path as text.
+pub fn readText(path string) Result<string, Error> {
+	return readBytes(path).map(b => string(b))
+}
+
+// readBytes reads the file at path.
+pub fn readBytes(path string) Result<Bytes, Error> {
+	val fd, e = host.open(path, host.O_RDONLY, 0)
+	if e != 0 {
+		return Err(errorOf(path, Reading, e))
+	}
+	defer host.Close(fd)
+	var size = 512
+	if val st, e2 = host.fstat(fd); e2 == 0 && st.size > 0 {
+		size = int(st.size) + 1
+	}
+	var out = make([]u8, 0, size)
+	for {
+		if len(out) == cap(out) {
+			out = append(out, 0)[:len(out)]
+		}
+		val n, e3 = host.read(fd, out[len(out):cap(out)])
+		if e3 != 0 {
+			return Err(errorOf(path, Reading, e3))
+		}
+		if n == 0 {
+			return Ok(Bytes(out))
+		}
+		out = out[:len(out) + n]
+	}
+}
+
+// lines returns the lines of the file at path, without their line
+// endings. The file is opened when the stream is consumed, and closed when
+// it ends.
+pub fn lines(path string) Stream<string, Error> {
+	return stream<string, Error>(yield => {
+		val fd, e = host.open(path, host.O_RDONLY, 0)
+		if e != 0 {
+			return Some(errorOf(path, Opening, e))
+		}
+		defer host.Close(fd)
+		return io.lines(io.Fd(fd)).mapErr(err => ioError(path, Reading, err)).feed(yield)
+	})
+}
+
+fn ioError(path string, op Op, e io.Error) Error {
+	if val io.Error.Other(cause) = e {
+		switch typeof(cause) {
+		case host.Errno:
+			return errorOf(path, op, cause)
+		}
+		return Io(path, op, cause)
+	}
+	return Io(path, op, e)
+}
+
+fn writeAll(path string, flags int, data []u8, op Op) Result<void, Error> {
+	val fd, e = host.open(path, flags, 0o644)
+	if e != 0 {
+		return Err(errorOf(path, op, e))
+	}
+	val _, e2 = host.write(fd, data)
+	val e3 = host.Close(fd)
+	if e2 != 0 {
+		return Err(errorOf(path, Writing, e2))
+	}
+	return check(path, Writing, e3)
+}
+
+// write replaces the file at path with data, creating it if needed.
+pub fn write(path string, data string | Bytes) Result<void, Error> {
+	return writeAll(path, host.O_WRONLY | host.O_CREATE | host.O_TRUNC, dataBytes(data), Writing)
+}
+
+var tempCounter = 0
+
+fn tempName(dir string, prefix string) string {
+	tempCounter++
+	val n = u64(host.wallNanos()) ^ u64(host.getpid()) << 32 ^ u64(tempCounter) * 0x9e3779b97f4a7c15
+	return join(dir, prefix + text.fromInt(i64(n % 1_000_000_000_000), 36))
+}
+
+// writeAtomic replaces the file at path with data so that readers see
+// either the old file or the new one, never a part: it writes a temporary
+// file beside it and renames it over the old one.
+pub fn writeAtomic(path string, data string | Bytes) Result<void, Error> {
+	for _ in 100 {
+		val tmp = tempName(dir(path), "." + base(path) + ".")
+		val fd, e = host.open(tmp, host.O_WRONLY | host.O_CREATE | host.O_EXCL, 0o644)
+		if e == host.EEXIST {
+			continue
+		}
+		if e != 0 {
+			return Err(errorOf(path, Creating, e))
+		}
+		val _, e2 = host.write(fd, dataBytes(data))
+		val e3 = host.fsync(fd)
+		val e4 = host.Close(fd)
+		val failed = switch { case e2 != 0: e2; case e3 != 0: e3; default: e4 }
+		if failed != 0 {
+			host.unlink(tmp)
+			return Err(errorOf(path, Writing, failed))
+		}
+		if val e5 = host.rename(tmp, path); e5 != 0 {
+			host.unlink(tmp)
+			return Err(errorOf(path, Renaming, e5))
+		}
+		return Ok()
+	}
+	return Err(AlreadyExists(path))
+}
+
+// append adds data to the end of the file at path, creating it if needed.
+pub fn append(path string, data string | Bytes) Result<void, Error> {
+	return writeAll(path, host.O_WRONLY | host.O_CREATE | host.O_APPEND, dataBytes(data), Opening)
+}
+
+// Handles
+
+// A File is an open file: an io.Reader and io.Writer.
+pub struct File {
+	pub path string
+	fd int
+
+	// read reads into buf: the number of bytes read, or None at the end.
+	pub fn read(buf []u8) Result<Option<int>, io.Error> { return io.Fd(self.fd).read(buf) }
+
+	// write writes data at the file's offset.
+	pub fn write(data []u8) Result<int, io.Error> { return io.Fd(self.fd).write(data) }
+
+	// writeText writes s.
+	pub fn writeText(s string) Result<void, Error> {
+		val _, e = host.write(self.fd, []u8(s))
+		return check(self.path, Writing, e)
+	}
+
+	// lines returns the lines of the rest of the file.
+	pub fn lines() Stream<string, Error> {
+		val path = self.path
+		return io.lines(io.Fd(self.fd)).mapErr(e => ioError(path, Reading, e))
+	}
+
+	// readText reads the rest of the file as text.
+	pub fn readText() Result<string, Error> {
+		val path = self.path
+		return io.readText(io.Fd(self.fd)).mapErr(e => ioError(path, Reading, e))
+	}
+
+	// info returns the file's metadata.
+	pub fn info() Result<Info, Error> {
+		val st, e = host.fstat(self.fd)
+		if e != 0 {
+			return Err(errorOf(self.path, Inspecting, e))
+		}
+		return Ok(infoOf(self.path, st))
+	}
+
+	// seek moves the offset for the next read or write to offset from the
+	// start (or, negative, from the end).
+	pub fn seek(offset i64) Result<void, Error> {
+		val whence = switch { case offset < 0: 2; default: 0 }
+		val _, e = host.seek(self.fd, offset, whence)
+		return check(self.path, Reading, e)
+	}
+
+	// sync writes the file's data to the disk.
+	pub fn sync() Result<void, Error> { return check(self.path, Writing, host.fsync(self.fd)) }
+
+	// close closes the file.
+	pub fn close() Result<void, Error> { return check(self.path, Writing, host.Close(self.fd)) }
+
+	// fd returns the file's descriptor, for code that needs it.
+	pub fn fd() int { return self.fd }
+}
+
+// open opens the file at path for reading.
+pub fn open(path string) Result<File, Error> {
+	val fd, e = host.open(path, host.O_RDONLY, 0)
+	if e != 0 {
+		return Err(errorOf(path, Opening, e))
+	}
+	return Ok(File(path, fd))
+}
+
+// create opens the file at path for writing, creating it, and emptying it
+// if it exists; without overwrite an existing file is an AlreadyExists
+// error.
+pub fn create(path string, overwrite bool = true) Result<File, Error> {
+	val flags = switch {
+	case overwrite: host.O_RDWR | host.O_CREATE | host.O_TRUNC
+	default: host.O_RDWR | host.O_CREATE | host.O_EXCL
+	}
+	val fd, e = host.open(path, flags, 0o644)
+	if e != 0 {
+		return Err(errorOf(path, Creating, e))
+	}
+	return Ok(File(path, fd))
+}
+
+// openAppend opens the file at path for adding to its end, creating it if
+// needed.
+pub fn openAppend(path string) Result<File, Error> {
+	val fd, e = host.open(path, host.O_WRONLY | host.O_CREATE | host.O_APPEND, 0o644)
+	if e != 0 {
+		return Err(errorOf(path, Opening, e))
+	}
+	return Ok(File(path, fd))
+}
+
+// Directories
+
+fn sortedNames(names []string) []string {
+	for var i = 1; i < len(names); i++ {
+		for var j = i; j > 0 && names[j] < names[j-1]; j-- {
+			val t = names[j]
+			names[j] = names[j-1]
+			names[j-1] = t
+		}
+	}
+	return names
+}
+
+fn entryAt(dir string, name string) Entry {
+	val p = join(dir, name)
+	val st, e = host.lstat(p)
+	val kind = switch { case e != 0: Kind.Other; default: kindOf(st.kind) }
+	return Entry(path: p, name: name, kind: kind)
+}
+
+// list returns the entries of the directory dir, sorted by name.
+pub fn list(dir string) Stream<Entry, Error> {
+	return stream<Entry, Error>(yield => {
+		val names, e = host.readDir(dir)
+		if e != 0 {
+			return Some(errorOf(dir, Listing, e))
+		}
+		for name in sortedNames(names) {
+			if !yield(entryAt(dir, name)) {
+				break
+			}
+		}
+		return None
+	})
+}
+
+// walk returns the files and directories under dir (not dir itself), in
+// lexical order, whose paths relative to dir match glob ("**" matches
+// any number of directories). Symbolic links aren't followed.
+pub fn walk(dir string, glob string = "**") Stream<Entry, Error> {
+	return stream<Entry, Error>(yield => {
+		var stop = false
+		val err = walkDir(dir, "", glob, yield, &stop)
+		return err
+	})
+}
+
+fn walkDir(root string, rel string, glob string, yield fn(Entry) bool, stop *bool) Option<Error> {
+	val d = switch { case rel == "": root; default: join(root, rel) }
+	val names, e = host.readDir(d)
+	if e != 0 {
+		return Some(errorOf(d, Listing, e))
+	}
+	for name in sortedNames(names) {
+		if *stop {
+			return None
+		}
+		val ent = entryAt(d, name)
+		val r = switch { case rel == "": name; default: rel + "/" + name }
+		if glob == "**" || matchGlob(glob, r) {
+			if !yield(ent) {
+				*stop = true
+				return None
+			}
+		}
+		if ent.kind == Directory {
+			if val Some(err) = walkDir(root, r, glob, yield, stop) {
+				return Some(err)
+			}
+		}
+	}
+	return None
+}
+
+// mkdir makes the directory path, and with parents (the default) the
+// directories above it that don't exist; an existing directory is fine.
+pub fn mkdir(path string, parents bool = true) Result<void, Error> {
+	if !parents {
+		return check(path, Creating, host.mkdir(path, 0o755))
+	}
+	if val st, e = host.stat(path); e == 0 {
+		if st.kind == host.KindDir {
+			return Ok()
+		}
+		return Err(NotADirectory(path))
+	}
+	val parent = dir(path)
+	if parent != path && parent != "." && parent != "/" {
+		mkdir(parent, true)?
+	}
+	val e = host.mkdir(path, 0o755)
+	if e == host.EEXIST && isDir(path) {
+		return Ok()
+	}
+	return check(path, Creating, e)
+}
+
+// copy copies the file at from to to, replacing it.
+pub fn copy(from string, to string) Result<void, Error> {
+	val src, e = host.open(from, host.O_RDONLY, 0)
+	if e != 0 {
+		return Err(errorOf(from, Opening, e))
+	}
+	defer host.Close(src)
+	if val st, e2 = host.fstat(src); e2 == 0 && st.kind == host.KindDir {
+		return Err(IsADirectory(from))
+	}
+	val dst, e3 = host.open(to, host.O_WRONLY | host.O_CREATE | host.O_TRUNC, 0o644)
+	if e3 != 0 {
+		return Err(errorOf(to, Creating, e3))
+	}
+	val buf = make([]u8, 64 * 1024)
+	for {
+		val n, e4 = host.read(src, buf)
+		if e4 != 0 {
+			host.Close(dst)
+			return Err(errorOf(from, Reading, e4))
+		}
+		if n == 0 {
+			break
+		}
+		if val _, e5 = host.write(dst, buf[:n]); e5 != 0 {
+			host.Close(dst)
+			return Err(errorOf(to, Writing, e5))
+		}
+	}
+	return check(to, Writing, host.Close(dst))
+}
+
+// move renames from to to, moving it between directories if needed.
+pub fn move(from string, to string) Result<void, Error> {
+	val e = host.rename(from, to)
+	if e == host.EXDEV {
+		// Another file system: copy, then remove.
+		Copy(from, to)?
+		return remove(from)
+	}
+	return check(from, Renaming, e)
+}
+
+// remove deletes the file or empty directory at path; with recursive,
+// a directory and everything in it (a path that doesn't exist is then
+// fine).
+pub fn remove(path string, recursive bool = false) Result<void, Error> {
+	val st, e = host.lstat(path)
+	if e != 0 {
+		if recursive && e == host.ENOENT {
+			return Ok()
+		}
+		return Err(errorOf(path, Removing, e))
+	}
+	if st.kind != host.KindDir {
+		return check(path, Removing, host.unlink(path))
+	}
+	if recursive {
+		val names, e2 = host.readDir(path)
+		if e2 != 0 {
+			return Err(errorOf(path, Listing, e2))
+		}
+		for name in names {
+			remove(join(path, name), true)?
+		}
+	}
+	return check(path, Removing, host.rmdir(path))
+}
+
+// tempDir makes a new, empty directory for temporary files and returns
+// its path.
+pub fn tempDir(prefix string = "gloss") Result<string, Error> {
+	for _ in 100 {
+		val d = tempName(host.tempDir(), prefix + "-")
+		val e = host.mkdir(d, 0o700)
+		if e == host.EEXIST {
+			continue
+		}
+		if e != 0 {
+			return Err(errorOf(d, Creating, e))
+		}
+		return Ok(d)
+	}
+	return Err(AlreadyExists(host.tempDir()))
+}
+
+// withTempDir calls f with a new temporary directory, and removes the
+// directory after it.
+pub fn withTempDir<T any>(f fn(dir string) T) Result<T, Error> {
+	val d = tempDir()?
+	defer remove(d, true)
+	return Ok(f(d))
+}
+
+// Metadata
+
+// exists reports whether path names something.
+pub fn exists(path string) bool {
+	val _, e = host.lstat(path)
+	return e == 0
+}
+
+// isDir reports whether path names a directory.
+pub fn isDir(path string) bool {
+	val st, e = host.stat(path)
+	return e == 0 && st.kind == host.KindDir
+}
+
+// info returns the metadata of what path names (following symbolic links).
+pub fn info(path string) Result<Info, Error> {
+	val st, e = host.stat(path)
+	if e != 0 {
+		return Err(errorOf(path, Inspecting, e))
+	}
+	return Ok(infoOf(path, st))
+}
+
+// The metadata of a file or directory.
+pub struct Info {
+	pub path string
+	pub kind Kind
+	pub size i64
+	pub modified time.Instant
+	pub mode u32
+
+	// isDir reports whether the path is a directory.
+	pub fn isDir() bool { return self.kind == Directory }
+}
+
+fn kindOf(k int) Kind {
+	return switch k {
+	case host.KindFile: RegularFile
+	case host.KindDir: Directory
+	case host.KindSymlink: Symlink
+	default: Kind.Other
+	}
+}
+
+fn infoOf(path string, st host.Stat) Info {
+	return Info(path: path, kind: kindOf(st.kind), size: st.size, modified: time.fromUnixNanos(st.modNanos), mode: st.perm)
+}
+
+// An entry of a directory.
+pub struct Entry {
+	pub path string
+	pub name string
+	pub kind Kind
+
+	// info returns the entry's metadata.
+	pub fn info() Result<Info, Error> {
+		val st, e = host.lstat(self.path)
+		if e != 0 {
+			return Err(errorOf(self.path, Inspecting, e))
+		}
+		return Ok(infoOf(self.path, st))
+	}
+
+	// isDir reports whether the entry is a directory.
+	pub fn isDir() bool { return self.kind == Directory }
+}
+
+// Changes and watching
+
+// A change to a watched path.
+pub enum Change {
+	Created(path string)
+	Modified(path string)
+	Removed(path string)
+}
+
+// watch returns the changes to the files under path (or to the file at
+// path), found by looking every interval, until the context is cancelled.
+pub fn watch(path string, interval time.Duration = 500 * time.Millisecond) Stream<Change, Error> {
+	return stream<Change, Error>(yield => {
+		var seen = snapshot(path)
+		for {
+			if val Err(_) = time.sleep(interval) {
+				return None
+			}
+			val now = snapshot(path)
+			var changes []Change
+			for p, m in now {
+				switch seen.get(p) {
+				case Some(old):
+					if old != m {
+						changes = append(changes, Change.Modified(p))
+					}
+				case None:
+					changes = append(changes, Change.Created(p))
+				}
+			}
+			for p, _ in seen {
+				if !now.get(p).isSome() {
+					changes = append(changes, Change.Removed(p))
+				}
+			}
+			sortChanges(changes)
+			for c in changes {
+				if !yield(c) {
+					return None
+				}
+			}
+			seen = now
+		}
+	})
+}
+
+fn sortChanges(cs []Change) {
+	for var i = 1; i < len(cs); i++ {
+		for var j = i; j > 0 && changePath(cs[j]) < changePath(cs[j-1]); j-- {
+			val t = cs[j]
+			cs[j] = cs[j-1]
+			cs[j-1] = t
+		}
+	}
+}
+
+fn changePath(c Change) string {
+	return match c {
+		Created(p) => p,
+		Modified(p) => p,
+		Removed(p) => p,
+	}
+}
+
+// snapshot returns the modification times and sizes of the files under p.
+fn snapshot(p string) Map<string, (i64, i64)> {
+	val out = make(Map<string, (i64, i64)>)
+	if val st, e = host.stat(p); e == 0 && st.kind != host.KindDir {
+		out[p] = (st.modNanos, st.size)
+		return out
+	}
+	_ = walk(p).forEach(ent => {
+		if ent.kind != Directory {
+			if val st, e = host.lstat(ent.path); e == 0 {
+				out[ent.path] = (st.modNanos, st.size)
+			}
+		}
+	})
+	return out
+}
+
+// Virtual trees
+
+// An Fs is a tree of files: the machine's, an in-memory one for tests, or
+// files compiled into the program.
+pub interface Fs {
+	readBytes(path string) Result<Bytes, Error>
+	list(dir string) Stream<Entry, Error>
+	exists(path string) bool
+}
+
+// host returns the machine's files, paths relative to the working
+// directory.
+pub fn host() Fs { return HostFs() }
+
+struct HostFs {
+	pub fn readBytes(path string) Result<Bytes, Error> { return readBytes(path) }
+	pub fn list(dir string) Stream<Entry, Error> { return list(dir) }
+	pub fn exists(path string) bool { return exists(path) }
+}
+
+// memory returns a tree of the files given, by path ("a/b.txt") and text.
+pub fn memory(files Map<string, string>) Fs {
+	val m = make(Map<string, string>)
+	for p, t in files {
+		m[clean(p)] = t
+	}
+	return MemoryFs(m)
+}
+
+struct MemoryFs {
+	files Map<string, string>
+
+	pub fn readBytes(path string) Result<Bytes, Error> {
+		return switch self.files.get(clean(path)) {
+		case Some(t): Ok<Bytes, Error>(Bytes(t))
+		case None: Err<Bytes, Error>(NotFound(path))
+		}
+	}
+
+	pub fn exists(path string) bool {
+		val p = clean(path)
+		return self.files.get(p).isSome() || self.files.keys().any(k => text.startsWith(k, p + "/"))
+	}
+
+	pub fn list(dir string) Stream<Entry, Error> {
+		val d = clean(dir)
+		val files = self.files
+		return stream<Entry, Error>(yield => {
+			val prefix = switch { case d == ".": ""; default: d + "/" }
+			var names = make(Map<string, Kind>)
+			for p in files.keys() {
+				if !text.startsWith(p, prefix) {
+					continue
+				}
+				val rest = p[len(prefix):]
+				switch text.cut(rest, "/") {
+				case Some((first, _)):
+					names[first] = Directory
+				case None:
+					names[rest] = RegularFile
+				}
+			}
+			if len(names) == 0 {
+				return Some(NotFound(dir))
+			}
+			var keys []string
+			for k in names.keys() {
+				keys = append(keys, k)
+			}
+			for n in sortedNames(keys) {
+				if !yield(Entry(path: join(d, n), name: n, kind: names[n])) {
+					break
+				}
+			}
+			return None
+		})
+	}
+}

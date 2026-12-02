@@ -1,0 +1,403 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package compress compresses data with deflate (RFC 1951), the method
+// of gzip, zlib, zip and PNG, and checks it with CRC-32 and Adler-32.
+//
+//	val packed = compress.gzip(data)              // level 6; 0 stores, 9 is smallest
+//	val back = compress.gunzip(packed)?           // Err if corrupt or truncated
+//	val raw = compress.deflate(data, level: 1)    // no header or checksum
+//
+// For data too large to hold at once, writer and reader compress and
+// decompress streams:
+//
+//	val w = compress.writer(file, Gzip)            // level 6
+//	io.copy(w, source)?
+//	w.close()?                                     // writes the trailer
+//	val text = io.readText(compress.reader(body, Gzip))?
+package compress
+
+import "io"
+
+// Why compressed data couldn't be read.
+pub enum Error {
+	// Corrupt: the data isn't valid compressed data.
+	Corrupt(message string)
+	// UnexpectedEnd: the data ends in the middle.
+	UnexpectedEnd
+	// Checksum: the data doesn't match its checksum or length.
+	Checksum
+	// Unsupported: valid data that needs a feature this package lacks,
+	// such as a zlib preset dictionary.
+	Unsupported(message string)
+	// Io: reading the compressed data failed.
+	Io(cause io.Error)
+
+	pub fn error() string {
+		return match self {
+			Corrupt(m) => "corrupt compressed data: " + m,
+			UnexpectedEnd => "compressed data ends unexpectedly",
+			Checksum => "compressed data doesn't match its checksum",
+			Unsupported(m) => "unsupported compressed data: " + m,
+			Io(cause) => cause.error(),
+		}
+	}
+
+	// unwrap returns the cause of an Io error, for errors.is.
+	pub fn unwrap() Option<error> {
+		if val Io(cause) = self {
+			val e error = cause
+			return Some(e)
+		}
+		return None
+	}
+}
+
+// The framing around deflate data.
+pub enum Format {
+	// Gzip: a gzip file (RFC 1952), with a CRC-32 and the length.
+	Gzip
+	// Zlib: a zlib stream (RFC 1950), with an Adler-32.
+	Zlib
+	// Raw: deflate data alone.
+	Raw
+}
+
+// deflate compresses data to raw deflate data, at level 0 (stored, not
+// compressed) to 9 (smallest, slowest).
+pub fn deflate(data Bytes, level int = 6) Bytes { return encode(data, Raw, level) }
+
+// inflate decompresses raw deflate data.
+pub fn inflate(data Bytes) Result<Bytes, Error> { return decode(data, Raw) }
+
+// gzip compresses data to the gzip format, at level 0 to 9.
+pub fn gzip(data Bytes, level int = 6) Bytes { return encode(data, Gzip, level) }
+
+// gunzip decompresses gzip data; several gzip members one after
+// another decompress to their data joined.
+pub fn gunzip(data Bytes) Result<Bytes, Error> { return decode(data, Gzip) }
+
+// zlib compresses data to the zlib format, at level 0 to 9.
+pub fn zlib(data Bytes, level int = 6) Bytes { return encode(data, Zlib, level) }
+
+// unzlib decompresses zlib data.
+pub fn unzlib(data Bytes) Result<Bytes, Error> { return decode(data, Zlib) }
+
+// encode compresses data in format.
+pub fn encode(data Bytes, format Format, level int = 6) Bytes {
+	val raw = []u8(data)
+	var d = newDeflater(level, raw)
+	d.bw.raw(frameHeader(format, d.level))
+	d.finish()
+	d.bw.raw(frameTrailer(format, sumOf(format, raw, initialSum(format)), u32(len(raw))))
+	return Bytes(d.bw.take())
+}
+
+// decode decompresses data in format.
+pub fn decode(data Bytes, format Format) Result<Bytes, Error> {
+	var r = Reader(format: format, inf: newInflater([]u8(data), None))
+	r.inf.out = make([]u8, 0, 4 * len(data) + 64)
+	for !r.finished {
+		r.advance(maxInt)?
+	}
+	return Ok(Bytes(r.inf.out))
+}
+
+const maxInt = int(^uint(0) >> 1)
+
+fn initialSum(format Format) u32 {
+	return match format {
+		Zlib => 1,
+		_ => 0,
+	}
+}
+
+fn sumOf(format Format, data []u8, sum u32) u32 {
+	return match format {
+		Gzip => crc32(data, sum),
+		Zlib => adler32(data, sum),
+		Raw => 0,
+	}
+}
+
+fn frameHeader(format Format, level int) []u8 {
+	match format {
+		Gzip => {
+			// No name or time; the OS is "unknown".
+			val xfl = u8(switch { case level == 9: 2; case level == 1: 4; default: 0 })
+			return [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, xfl, 255]
+		},
+		Zlib => {
+			// A 32K window, and the level in two bits as zlib gives it.
+			val cmf = 0x78
+			val flevel = switch { case level < 2: 0; case level < 6: 1; case level == 6: 2; default: 3 }
+			var flg = flevel << 6
+			flg += 31 - (cmf << 8 + flg) % 31
+			return [u8(cmf), u8(flg)]
+		},
+		Raw => return [],
+	}
+	return []
+}
+
+fn frameTrailer(format Format, sum u32, size u32) []u8 {
+	return match format {
+		Gzip => [u8(sum), u8(sum >> 8), u8(sum >> 16), u8(sum >> 24), u8(size), u8(size >> 8), u8(size >> 16), u8(size >> 24)],
+		Zlib => [u8(sum >> 24), u8(sum >> 16), u8(sum >> 8), u8(sum)],
+		Raw => [],
+	}
+}
+
+// writer returns a Writer that compresses what is written to it in
+// format to w, at level 0 to 9. Close it to finish the data.
+pub fn writer(w io.Writer, format Format, level int = 6) *Writer {
+	val d = newDeflater(level, make([]u8, 0, 2 * windowSize + 1 << 16 + lookahead))
+	return &Writer(to: w, format: format, d: d, sum: initialSum(format))
+}
+
+// A Writer compresses what is written to it to another Writer.
+pub struct Writer {
+	to      io.Writer
+	format  Format
+	d       Deflater
+	sum     u32
+	size    u32
+	started bool
+	closed  bool
+
+	// write compresses data; it may hold some back until a later write,
+	// flush or close.
+	pub mut fn write(data []u8) Result<int, io.Error> {
+		if self.closed {
+			return Err(io.Error.Closed)
+		}
+		self.start()
+		self.sum = sumOf(self.format, data, self.sum)
+		self.size += u32(len(data))
+		self.d.win = append(self.d.win, data...)
+		if len(self.d.win) - self.d.pos >= 1 << 16 + lookahead {
+			self.d.compress(false)
+			self.d.slide()
+			self.drain()?
+		}
+		return Ok(len(data))
+	}
+
+	// flush writes everything written so far, so that a reader can
+	// decompress it all; it costs a few bytes, and some compression.
+	pub mut fn flush() Result<void, io.Error> {
+		if self.closed {
+			return Err(io.Error.Closed)
+		}
+		self.start()
+		self.d.sync()
+		self.d.slide()
+		return self.drain()
+	}
+
+	// close writes the rest of the compressed data. It doesn't close the
+	// Writer underneath.
+	pub mut fn close() Result<void, io.Error> {
+		if self.closed {
+			return Ok()
+		}
+		self.start()
+		self.d.finish()
+		self.d.bw.raw(frameTrailer(self.format, self.sum, self.size))
+		self.closed = true
+		return self.drain()
+	}
+
+	mut fn start() {
+		if !self.started {
+			self.d.bw.raw(frameHeader(self.format, self.d.level))
+			self.started = true
+		}
+	}
+
+	// drain writes the compressed bytes ready.
+	mut fn drain() Result<void, io.Error> {
+		val out = self.d.bw.take()
+		if len(out) > 0 {
+			self.to.write(out)?
+		}
+		return Ok()
+	}
+}
+
+// reader returns a Reader that decompresses the data of r in format.
+pub fn reader(r io.Reader, format Format) *Reader {
+	return &Reader(format: format, inf: newInflater([], Some(r)), stream: true)
+}
+
+// A Reader decompresses the data of another Reader. Its errors are
+// io.Other of an Error.
+pub struct Reader {
+	format Format
+	inf    Inflater
+	// stream: slide the window along, keeping only what matches need.
+	stream bool
+	// out[:taken] has been read, and out[:summed] checksummed.
+	taken  int
+	summed int
+	sum    u32
+	size   u32
+	// started: inside a member, past its header.
+	started  bool
+	finished bool
+	failed   Option<Error>
+
+	pub mut fn read(buf []u8) Result<Option<int>, io.Error> {
+		if len(buf) == 0 {
+			return Ok(Some(0))
+		}
+		for {
+			if self.taken < len(self.inf.out) {
+				val n = copy(buf, self.inf.out[self.taken:])
+				self.taken += n
+				return Ok(Some(n))
+			}
+			if val Some(e) = self.failed {
+				return Err(io.Error.Other(e))
+			}
+			if self.finished {
+				return Ok(None)
+			}
+			// An error waits until what was decompressed before it is read.
+			if val Err(e) = self.advance(len(self.inf.out) + 1 << 16) {
+				self.failed = Some(e)
+			}
+		}
+	}
+
+	// advance decompresses until out holds limit bytes, reading the
+	// headers and trailers on the way.
+	mut fn advance(limit int) Result<void, Error> {
+		if !self.started {
+			self.header()?
+			self.started = true
+		}
+		if !self.inf.done() {
+			if self.stream {
+				self.slide()
+			}
+			self.inf.step(limit)?
+			self.checksum()
+			return Ok()
+		}
+		self.trailer()?
+		self.started = false
+		if self.format != Gzip || self.inf.atEnd()? {
+			self.finished = true
+		}
+		return Ok()
+	}
+
+	mut fn checksum() {
+		val fresh = self.inf.out[self.summed:]
+		self.sum = sumOf(self.format, fresh, self.sum)
+		self.size += u32(len(fresh))
+		self.summed = len(self.inf.out)
+	}
+
+	// slide drops the output that is read and more than a window back.
+	mut fn slide() {
+		val drop = min(self.taken, len(self.inf.out) - windowSize)
+		if drop < 2 * windowSize {
+			return
+		}
+		copy(self.inf.out, self.inf.out[drop:])
+		self.inf.out = self.inf.out[:len(self.inf.out) - drop]
+		self.taken -= drop
+		self.summed -= drop
+	}
+
+	mut fn header() Result<void, Error> {
+		self.inf.restart()
+		self.sum = initialSum(self.format)
+		self.size = 0
+		match self.format {
+			Raw => {},
+			Zlib => {
+				val cmf = self.inf.byte()?
+				val flg = self.inf.byte()?
+				if cmf & 0x0f != 8 || cmf >> 4 > 7 || (int(cmf) << 8 | int(flg)) % 31 != 0 {
+					return Err(Corrupt("zlib header"))
+				}
+				if flg & 0x20 != 0 {
+					return Err(Unsupported("zlib preset dictionary"))
+				}
+			},
+			Gzip => self.gzipHeader()?,
+		}
+		return Ok()
+	}
+
+	mut fn gzipHeader() Result<void, Error> {
+		var h []u8
+		for _ in 10 {
+			h = append(h, self.inf.byte()?)
+		}
+		if h[0] != 0x1f || h[1] != 0x8b || h[2] != 8 {
+			return Err(Corrupt("gzip header"))
+		}
+		val flags = h[3]
+		if flags & 0x04 != 0 {
+			// Extra fields.
+			val lo = self.inf.byte()?
+			val hi = self.inf.byte()?
+			h = append(h, lo, hi)
+			for _ in int(lo) | int(hi) << 8 {
+				h = append(h, self.inf.byte()?)
+			}
+		}
+		// A file name, then a comment, each ending in a zero byte.
+		for bit in [u8(0x08), 0x10] {
+			if flags & bit != 0 {
+				for {
+					val b = self.inf.byte()?
+					h = append(h, b)
+					if b == 0 {
+						break
+					}
+				}
+			}
+		}
+		if flags & 0x02 != 0 {
+			val lo = self.inf.byte()?
+			val hi = self.inf.byte()?
+			if u32(lo) | u32(hi) << 8 != crc32(h) & 0xffff {
+				return Err(Error.Checksum)
+			}
+		}
+		return Ok()
+	}
+
+	mut fn trailer() Result<void, Error> {
+		match self.format {
+			Raw => {},
+			Zlib => {
+				var want = u32(0)
+				for _ in 4 {
+					want = want << 8 | u32(self.inf.byte()?)
+				}
+				if want != self.sum {
+					return Err(Error.Checksum)
+				}
+			},
+			Gzip => {
+				var t [8]u32
+				for i in 8 {
+					t[i] = u32(self.inf.byte()?)
+				}
+				val crc = t[0] | t[1] << 8 | t[2] << 16 | t[3] << 24
+				val size = t[4] | t[5] << 8 | t[6] << 16 | t[7] << 24
+				if crc != self.sum || size != self.size {
+					return Err(Error.Checksum)
+				}
+			},
+		}
+		return Ok()
+	}
+}
