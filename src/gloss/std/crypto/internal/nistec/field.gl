@@ -1,0 +1,288 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package nistec implements the NIST P-256 and P-384 elliptic curves
+// (FIPS 186-5, SP 800-186), for ECDH and ECDSA.
+//
+// The field arithmetic is Montgomery multiplication over 64-bit limbs,
+// the same code for both primes, and the point arithmetic is the complete
+// projective formulas of Renes, Costello and Batina (2015) for a = -3.
+// Both are constant-time: no branch or memory access depends on the
+// values, only on the curve. Scalar multiplication is a fixed 4-bit
+// window with a constant-time table lookup.
+package nistec
+
+import "math/bits"
+
+// The most limbs a field element has (P-384's six).
+const maxLimbs = 6
+
+// A prime field GF(p), with p of n limbs, and the constants of its
+// Montgomery form, where an element x is stored as x·R mod p, R = 2^(64n).
+pub struct Field {
+	n    int
+	p    [6]u64
+	pinv u64    // -p⁻¹ mod 2⁶⁴
+	rr   [6]u64 // R² mod p, plain
+	pm2  []u8   // p - 2, big-endian: the exponent of inversion
+
+	// one returns 1.
+	pub fn one() Fe {
+		var x = Fe()
+		x.l[0] = 1
+		var r = Fe()
+		r.l = self.rr
+		x.mul(&self, &x, &r)
+		return x
+	}
+
+	// fromBytes returns the element with big-endian encoding b, which is
+	// 8n bytes and below p.
+	pub fn fromBytes(b []u8) Option<Fe> {
+		val n = self.n
+		if len(b) != 8 * n {
+			return None
+		}
+		var x = Fe()
+		for i in n {
+			var w u64 = 0
+			val o = 8 * (n - 1 - i)
+			for j in 8 {
+				w = w << 8 | u64(b[o + j])
+			}
+			x.l[i] = w
+		}
+		// Below p?
+		var borrow u64 = 0
+		for j in n {
+			val _, bb = bits.sub64(x.l[j], self.p[j], borrow)
+			borrow = bb
+		}
+		if borrow == 0 {
+			return None
+		}
+		var r = Fe()
+		r.l = self.rr
+		x.mul(&self, &x, &r)
+		return Some(x)
+	}
+
+	// bytes returns the big-endian encoding of x, 8n bytes.
+	pub fn bytes(x *Fe) []u8 {
+		var one = Fe()
+		one.l[0] = 1
+		var y = Fe()
+		y.mul(&self, x, &one)
+		return limbsToBytes(y.l, self.n)
+	}
+}
+
+// fieldOf returns the field of the prime with big-endian hex digits hex.
+fn fieldOf(hex string) Field {
+	val p = limbsOfHex(hex)
+	val n = (len(hex) + 15) / 16
+	// pinv = -p⁻¹ mod 2⁶⁴ by Newton's iteration: each step doubles the
+	// correct low bits of the inverse.
+	var inv u64 = 1
+	for _ in 6 {
+		inv *= 2 - p[0] * inv
+	}
+	var f = Field(n: n, p: p, pinv: 0 - inv)
+	// R mod p, then R² mod p, by doubling 1.
+	var x = Fe()
+	x.l[0] = 1
+	for _ in 2 * 64 * n {
+		x.add(&f, &x, &x)
+	}
+	f.rr = x.l
+	// p - 2, as bytes.
+	var pm2 = p
+	val d, borrow = bits.sub64(pm2[0], 2, 0)
+	pm2[0] = d
+	var b = borrow
+	for var i = 1; i < n; i++ {
+		val di, bi = bits.sub64(pm2[i], 0, b)
+		pm2[i] = di
+		b = bi
+	}
+	f.pm2 = limbsToBytes(pm2, n)
+	return f
+}
+
+// limbsOfHex returns the number with big-endian hex digits s as
+// little-endian limbs.
+fn limbsOfHex(s string) [6]u64 {
+	var out [6]u64
+	var k = 0
+	var shift uint = 0
+	for var i = len(s) - 1; i >= 0; i-- {
+		val c = s[i]
+		val v = switch {
+		case c >= '0' && c <= '9': u64(c - '0')
+		case c >= 'a' && c <= 'f': u64(c - 'a' + 10)
+		default: u64(c - 'A' + 10)
+		}
+		out[k] |= v << shift
+		shift += 4
+		if shift == 64 {
+			shift = 0
+			k++
+		}
+	}
+	return out
+}
+
+// limbsToBytes returns the n limbs l as 8n big-endian bytes.
+fn limbsToBytes(l [6]u64, n int) []u8 {
+	val out = make([]u8, 8 * n)
+	for i in n {
+		val w = l[i]
+		val o = 8 * (n - 1 - i)
+		for j in 8 {
+			out[o + 7 - j] = u8(w >> (8 * uint(j)))
+		}
+	}
+	return out
+}
+
+// mac returns t + a·b + c as (hi, lo); it can't overflow 128 bits.
+fn mac(t u64, a u64, b u64, c u64) (u64, u64) {
+	val hi, lo = bits.mul64(a, b)
+	val lo1, c1 = bits.add64(lo, t, 0)
+	val lo2, c2 = bits.add64(lo1, c, 0)
+	return hi + c1 + c2, lo2
+}
+
+// An element of a Field, in Montgomery form. Fe() is zero. Its
+// operations take the field and set the element they're called on;
+// arguments may be the element itself.
+pub struct Fe {
+	l [6]u64
+
+	// mul sets self = a·b.
+	pub mut fn mul(f *Field, a *Fe, b *Fe) {
+		val n = f.n
+		var t [8]u64
+		for i in n {
+			val bi = b.l[i]
+			var c u64 = 0
+			for j in n {
+				val hi, lo = mac(t[j], a.l[j], bi, c)
+				t[j] = lo
+				c = hi
+			}
+			val s, c2 = bits.add64(t[n], c, 0)
+			t[n] = s
+			t[n + 1] = c2
+			// Add m·p, which makes t divisible by 2⁶⁴, and shift a limb.
+			val m = t[0] * f.pinv
+			val h0, _ = mac(t[0], m, f.p[0], 0)
+			c = h0
+			for var j = 1; j < n; j++ {
+				val hi, lo = mac(t[j], m, f.p[j], c)
+				t[j - 1] = lo
+				c = hi
+			}
+			val s2, c3 = bits.add64(t[n], c, 0)
+			t[n - 1] = s2
+			t[n] = t[n + 1] + c3
+		}
+		self.reduce(f, t)
+	}
+
+	// square sets self = a².
+	pub mut fn square(f *Field, a *Fe) { self.mul(f, a, a) }
+
+	// add sets self = a + b.
+	pub mut fn add(f *Field, a *Fe, b *Fe) {
+		var t [8]u64
+		var c u64 = 0
+		for j in f.n {
+			val s, cc = bits.add64(a.l[j], b.l[j], c)
+			t[j] = s
+			c = cc
+		}
+		t[f.n] = c
+		self.reduce(f, t)
+	}
+
+	// sub sets self = a - b.
+	pub mut fn sub(f *Field, a *Fe, b *Fe) {
+		var t [6]u64
+		var borrow u64 = 0
+		for j in f.n {
+			val d, bb = bits.sub64(a.l[j], b.l[j], borrow)
+			t[j] = d
+			borrow = bb
+		}
+		// Add p back if it went below zero.
+		val mask = 0 - borrow
+		var c u64 = 0
+		for j in f.n {
+			val s, cc = bits.add64(t[j], f.p[j] & mask, c)
+			t[j] = s
+			c = cc
+		}
+		self.l = t
+	}
+
+	// reduce sets self to t (n+1 limbs, below 2p) mod p.
+	mut fn reduce(f *Field, t [8]u64) {
+		val n = f.n
+		var s [6]u64
+		var borrow u64 = 0
+		for j in n {
+			val d, bb = bits.sub64(t[j], f.p[j], borrow)
+			s[j] = d
+			borrow = bb
+		}
+		val _, b2 = bits.sub64(t[n], 0, borrow)
+		// b2 is 1 if t < p: keep t.
+		val keep = 0 - b2
+		for j in n {
+			self.l[j] = t[j] & keep | s[j] & ^keep
+		}
+	}
+
+	// invert sets self = 1/a (0 for 0), as a^(p-2).
+	pub mut fn invert(f *Field, a *Fe) {
+		val x = *a
+		var z = f.one()
+		for b in f.pm2 {
+			for k in 8 {
+				z.square(f, &z)
+				if (b >> (7 - uint(k))) & 1 == 1 {
+					z.mul(f, &z, &x)
+				}
+			}
+		}
+		*self = z
+	}
+
+	// select sets self = a if cond is 1 and b if it is 0.
+	pub mut fn select(a *Fe, b *Fe, cond int) {
+		val m = 0 - u64(cond)
+		for j in maxLimbs {
+			self.l[j] = a.l[j] & m | b.l[j] & ^m
+		}
+	}
+
+	// isZero returns 1 if self is 0, and 0 otherwise.
+	pub fn isZero() int {
+		var v u64 = 0
+		for j in maxLimbs {
+			v |= self.l[j]
+		}
+		return int(((v | (0 - v)) >> 63) ^ 1)
+	}
+
+	// equal returns 1 if self and u are the same element, and 0 otherwise.
+	pub fn equal(u *Fe) int {
+		var v u64 = 0
+		for j in maxLimbs {
+			v |= self.l[j] ^ u.l[j]
+		}
+		return int(((v | (0 - v)) >> 63) ^ 1)
+	}
+}
