@@ -5,12 +5,9 @@
 package sql
 
 import (
+	"codec"
 	"fs"
-	"golang/database/sql" as gosql
-	"golang/database/sql/driver"
-	"golang/errors"
-	"golang/io" as goio
-	"golang/sync" as gosync
+	"sync"
 	"test"
 	"testing"
 	"text"
@@ -19,7 +16,7 @@ import (
 // A fake driver: one table of users (id, name, team_id) and the
 // migrations table, understood by the queries the tests send.
 struct FakeDriver {
-	pub fn open(name string) (driver.Conn, error) { return &FakeConn(), nil }
+	pub fn connect(dsn string) Result<Conn, Error> { return Ok(Conn(&FakeConn())) }
 }
 
 struct UserRow {
@@ -28,97 +25,79 @@ struct UserRow {
 	team ?i64
 }
 
-var store = &Store(users: [], migrations: [], execs: [])
-
 struct Store {
-	mu gosync.Mutex
 	users List<UserRow>
 	migrations List<string>
 	execs List<string>
 }
 
+var store = sync.guard(Store(users: [], migrations: [], execs: []))
+
 struct FakeConn {
-	pub fn prepare(q string) (driver.Stmt, error) { return &FakeStmt(q), nil }
-	pub fn close() error { return nil }
-	pub fn begin() (driver.Tx, error) { return &FakeTx(), nil }
-}
+	pub fn begin() Result<void, Error> { return Ok() }
+	pub fn commit() Result<void, Error> { return Ok() }
+	pub fn rollback() Result<void, Error> { return Ok() }
+	pub fn close() {}
 
-struct FakeTx {
-	pub fn commit() error { return nil }
-	pub fn rollback() error { return nil }
-}
-
-struct FakeStmt {
-	q string
-
-	pub fn close() error { return nil }
-	pub fn numInput() int { return -1 }
-
-	pub fn exec(args []driver.Value) (driver.Result, error) {
-		store.mu.lock()
-		defer store.mu.unlock()
-		store.execs.push(self.q)
-		switch {
-		case text.startsWith(self.q, "insert into users"):
-			val id = args[0].(i64)
-			if store.users.any(u => u.id == id) {
-				return nil, errors.new("UNIQUE constraint failed: users.id")
-			}
-			store.users.push(UserRow(id, args[1].(string), None))
-			return driver.RowsAffected(1), nil
-		case text.startsWith(self.q, "insert into gloss_migrations"):
-			store.migrations.push(args[0].(string))
-			return driver.RowsAffected(1), nil
-		case text.contains(self.q, "oops"):
-			return nil, errors.new(`near "oops": syntax error`)
-		}
-		return driver.RowsAffected(0), nil
-	}
-
-	pub fn query(args []driver.Value) (driver.Rows, error) {
-		store.mu.lock()
-		defer store.mu.unlock()
-		switch {
-		case self.q == "select name from gloss_migrations":
-			var rows [][]driver.Value
-			for m in store.migrations {
-				rows = append(rows, []driver.Value([m]))
-			}
-			return &FakeRows(cols: ["name"], rows: rows), nil
-		case text.startsWith(self.q, "select id, name, team_id from users"):
-			var rows [][]driver.Value
-			for u in store.users {
-				var team driver.Value = nil
-				if val Some(t) = u.team {
-					team = t
+	pub fn exec(q string, args List<codec.Value>) Result<i64, Error> {
+		return store.with(st => {
+			st.execs.push(q)
+			switch {
+			case text.startsWith(q, "insert into users"):
+				val id = match args[0] { Int(n) => n, _ => -1 }
+				if st.users.any(u => u.id == id) {
+					return Err(Other("UNIQUE constraint failed: users.id"))
 				}
-				rows = append(rows, []driver.Value([u.id, []u8(u.name), team]))
+				val name = match args[1] { String(n) => n, _ => "" }
+				st.users.push(UserRow(id, name, None))
+				return Ok(1)
+			case text.startsWith(q, "insert into gloss_migrations"):
+				st.migrations.push(match args[0] { String(n) => n, _ => "" })
+				return Ok(1)
+			case text.contains(q, "oops"):
+				return Err(Other(`near "oops": syntax error`))
 			}
-			return &FakeRows(cols: ["id", "name", "team_id"], rows: rows), nil
-		case text.startsWith(self.q, "select count(*)"):
-			return &FakeRows(cols: ["count"], rows: [[i64(len(store.users))]]), nil
-		case text.startsWith(self.q, "select bad"):
-			return &FakeRows(cols: ["id", "name"], rows: [["x", "y"]]), nil
-		}
-		return nil, errors.new(`near "oops": syntax error`)
+			return Ok(0)
+		})
+	}
+
+	pub fn query(q string, args List<codec.Value>) Result<Rows, Error> {
+		return store.with(st => {
+			switch {
+			case q == "select name from gloss_migrations":
+				return Ok(rowsOf(["name"], st.migrations.map(m => List<codec.Value>([codec.Value.String(m)])).collect()))
+			case text.startsWith(q, "select id, name, team_id from users"):
+				return Ok(rowsOf(["id", "name", "team_id"], st.users.map(u => List<codec.Value>([
+					codec.Value.Int(u.id),
+					codec.Value.String(u.name),
+					match u.team { Some(t) => codec.Value.Int(t), None => codec.Value.Null },
+				])).collect()))
+			case text.startsWith(q, "select count(*)"):
+				return Ok(rowsOf(["count"], [[codec.Value.Int(i64(len(st.users)))]]))
+			case text.startsWith(q, "select bad"):
+				return Ok(rowsOf(["id", "name"], [[codec.Value.String("x"), codec.Value.String("y")]]))
+			}
+			return Err(Other(`near "oops": syntax error`))
+		})
 	}
 }
+
+fn rowsOf(cols List<string>, rows List<List<codec.Value>>) Rows { return &FakeRows(cols: cols, rows: rows, i: 0) }
 
 struct FakeRows {
-	cols []string
-	rows [][]driver.Value
+	cols List<string>
+	rows List<List<codec.Value>>
 	i int
 
-	pub fn columns() []string { return self.cols }
-	pub fn close() error { return nil }
+	pub fn columns() List<string> { return self.cols }
+	pub fn close() {}
 
-	pub mut fn next(dest []driver.Value) error {
+	pub mut fn next() Result<Option<List<codec.Value>>, Error> {
 		if self.i >= len(self.rows) {
-			return goio.EOF
+			return Ok(None)
 		}
-		copy(dest, self.rows[self.i])
 		self.i++
-		return nil
+		return Ok(Some(self.rows[self.i - 1]))
 	}
 }
 
@@ -128,11 +107,7 @@ pub struct User {
 	pub teamId ?int
 }
 
-fn registerOnce() {
-	once.do(() => { gosql.register("glossfake", &FakeDriver()) })
-}
-
-var once gosync.Once
+fn registerOnce() { register("glossfake", FakeDriver()) }
 
 pub fn testQueries(t *testing.T) {
 	registerOnce()
@@ -170,5 +145,5 @@ pub fn testMigrate(t *testing.T) {
 	test.ok(t, fs.write(fs.join(dir, "notes.txt"), "not sql"))
 	test.eqOk(t, db.migrate(dir), 2)
 	test.eqOk(t, db.migrate(dir), 0)
-	test.eq(t, store.migrations, ["001_a.sql", "002_b.sql"])
+	test.eq(t, store.get().migrations, ["001_a.sql", "002_b.sql"])
 }
