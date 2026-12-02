@@ -6,6 +6,7 @@
 
 package runtime
 
+import "internal/abi"
 import (
 	"internal/runtime/sys"
 	"internal/trace/tracev2"
@@ -24,9 +25,9 @@ const traceBytesPerNumber = 10
 // just regular arguments. However, this style is not load-bearing, and
 // we can change it if it's deemed too error-prone.
 struct traceWriter {
-	traceLocker
-	exp tracev2.Experiment
-	*traceBuf
+	traceLocker traceLocker
+	exp         tracev2.Experiment
+	traceBuf    *traceBuf
 
 	// event writes out the bytes of an event into the event stream.
 	//
@@ -39,15 +40,15 @@ struct traceWriter {
 		// the stack growth related invariants for writing events.
 
 		// Make sure we have room.
-		self, _ = self.ensure(1 + (len(args)+1)*traceBytesPerNumber)
+		self, _ = self.ensure(1 + (len(args) + 1) * traceBytesPerNumber)
 
 		// Compute the timestamp diff that we'll put in the trace.
 		var ts = traceClockNow()
-		if ts <= self.traceBuf.lastTime {
-			ts = self.traceBuf.lastTime + 1
+		if ts <= self.traceBuf.traceBufHeader.lastTime {
+			ts = self.traceBuf.traceBufHeader.lastTime + 1
 		}
-		val tsDiff = u64(ts - self.traceBuf.lastTime)
-		self.traceBuf.lastTime = ts
+		val tsDiff = u64(ts - self.traceBuf.traceBufHeader.lastTime)
+		self.traceBuf.traceBufHeader.lastTime = ts
 
 		// Write out event.
 		self.byte(byte(ev))
@@ -65,18 +66,18 @@ struct traceWriter {
 	//
 	@nosplit
 	fn end() {
-		if self.mp == nil {
+		if self.traceLocker.mp == nil {
 			// Tolerate a nil mp. It makes code that creates traceWriters directly
 			// less error-prone.
 			return
 		}
-		self.mp.trace.buf[self.gen%2][self.exp] = self.traceBuf
+		self.traceLocker.mp.trace.buf[self.traceLocker.gen % 2][self.exp] = self.traceBuf
 		if debugTraceReentrancy {
 			// The writer is no longer live, we can drop throwsplit (if it wasn't
 			// already set upon entry).
 			val gp = getg()
 			if gp == gp.m.curg {
-				gp.throwsplit = self.mp.trace.oldthrowsplit
+				gp.throwsplit = self.traceLocker.mp.trace.oldthrowsplit
 			}
 		}
 	}
@@ -107,7 +108,7 @@ struct traceWriter {
 		systemstack(fn() {
 			lock(&trace.lock)
 			if self.traceBuf != nil {
-				traceBufFlush(self.traceBuf, self.gen)
+				traceBufFlush(self.traceBuf, self.traceLocker.gen)
 			}
 			unlock(&trace.lock)
 		})
@@ -120,11 +121,11 @@ struct traceWriter {
 		systemstack(fn() { unsafe {
 			lock(&trace.lock)
 			if self.traceBuf != nil {
-				traceBufFlush(self.traceBuf, self.gen)
+				traceBufFlush(self.traceBuf, self.traceLocker.gen)
 			}
 			if trace.empty != nil {
 				self.traceBuf = trace.empty
-				trace.empty = self.traceBuf.link
+				trace.empty = self.traceBuf.traceBufHeader.link
 				unlock(&trace.lock)
 			} else {
 				unlock(&trace.lock)
@@ -136,17 +137,17 @@ struct traceWriter {
 		}})
 		// Initialize the buffer.
 		var ts = traceClockNow()
-		if ts <= self.traceBuf.lastTime {
-			ts = self.traceBuf.lastTime + 1
+		if ts <= self.traceBuf.traceBufHeader.lastTime {
+			ts = self.traceBuf.traceBufHeader.lastTime + 1
 		}
-		self.traceBuf.lastTime = ts
-		self.traceBuf.link = nil
-		self.traceBuf.pos = 0
+		self.traceBuf.traceBufHeader.lastTime = ts
+		self.traceBuf.traceBufHeader.link = nil
+		self.traceBuf.traceBufHeader.pos = 0
 
 		// Tolerate a nil mp.
 		var mID = ^u64(0)
-		if self.mp != nil {
-			mID = self.mp.procid
+		if self.traceLocker.mp != nil {
+			mID = self.traceLocker.mp.procid
 		}
 
 		// Write the buffer's header.
@@ -156,10 +157,10 @@ struct traceWriter {
 			self.byte(byte(tracev2.EvExperimentalBatch))
 			self.byte(byte(self.exp))
 		}
-		self.varint(u64(self.gen))
+		self.varint(u64(self.traceLocker.gen))
 		self.varint(mID)
 		self.varint(u64(ts))
-		self.traceBuf.lenPos = self.varintReserve()
+		self.traceBuf.traceBufHeader.lenPos = self.varintReserve()
 		return self
 	}
 }
@@ -185,13 +186,13 @@ extend traceLocker {
 				gp.throwsplit = true
 			}
 		}
-		return traceWriter(traceLocker: self, traceBuf: self.mp.trace.buf[self.gen%2][tracev2.NoExperiment])
+		return traceWriter(traceLocker: self, traceBuf: self.mp.trace.buf[self.gen % 2][tracev2.NoExperiment])
 	}
 
 	// expWriter returns a traceWriter that writes into the current M's stream for
 	// the given experiment.
 	fn expWriter(exp tracev2.Experiment) traceWriter {
-		return traceWriter(traceLocker: self, traceBuf: self.mp.trace.buf[self.gen%2][exp], exp: exp)
+		return traceWriter(traceLocker: self, traceBuf: self.mp.trace.buf[self.gen % 2][exp], exp: exp)
 	}
 }
 
@@ -229,11 +230,11 @@ struct traceBufQueue {
 
 	// push queues buf into queue of buffers.
 	mut fn push(buf *traceBuf) {
-		buf.link = nil
+		buf.traceBufHeader.link = nil
 		if self.head == nil {
 			self.head = buf
 		} else {
-			self.tail.link = buf
+			self.tail.traceBufHeader.link = buf
 		}
 		self.tail = buf
 	}
@@ -244,11 +245,11 @@ struct traceBufQueue {
 		if buf == nil {
 			return nil
 		}
-		self.head = buf.link
+		self.head = buf.traceBufHeader.link
 		if self.head == nil {
 			self.tail = nil
 		}
-		buf.link = nil
+		buf.traceBufHeader.link = nil
 		return buf
 	}
 
@@ -269,9 +270,9 @@ struct traceBufHeader {
 //
 // TODO(mknyszek): Rename traceBuf to traceBatch, since they map 1:1 with event batches.
 struct traceBuf {
-	_ sys.NotInHeap
-	traceBufHeader
-	arr [tracev2.MaxBatchSize - unsafe.Sizeof(traceBufHeader())]byte // underlying buffer for traceBufHeader.buf
+	_              sys.NotInHeap
+	traceBufHeader traceBufHeader
+	arr            [tracev2.MaxBatchSize - unsafe.Sizeof(traceBufHeader())]byte // underlying buffer for traceBufHeader.buf
 
 	// byte appends v to buf.
 	//
@@ -280,8 +281,8 @@ struct traceBuf {
 	//
 	@nosplit
 	mut fn byte(v byte) {
-		self.arr[self.pos] = v
-		self.pos++
+		self.arr[self.traceBufHeader.pos] = v
+		self.traceBufHeader.pos++
 	}
 
 	// varint appends v to buf in little-endian-base-128 encoding.
@@ -291,8 +292,8 @@ struct traceBuf {
 	//
 	@nosplit
 	mut fn varint(v u64) {
-		var pos = self.pos
-		val arr = self.arr[pos : pos+traceBytesPerNumber]
+		var pos = self.traceBufHeader.pos
+		val arr = self.arr[pos : pos + traceBytesPerNumber]
 		for i, _ in arr {
 			if v < 0x80 {
 				pos += i + 1
@@ -302,7 +303,7 @@ struct traceBuf {
 			arr[i] = 0x80 | byte(v)
 			v >>= 7
 		}
-		self.pos = pos
+		self.traceBufHeader.pos = pos
 	}
 
 	// varintReserve reserves enough space in buf to hold any varint.
@@ -314,8 +315,8 @@ struct traceBuf {
 	//
 	@nosplit
 	mut fn varintReserve() int {
-		val p = self.pos
-		self.pos += traceBytesPerNumber
+		val p = self.traceBufHeader.pos
+		self.traceBufHeader.pos += traceBytesPerNumber
 		return p
 	}
 
@@ -326,7 +327,7 @@ struct traceBuf {
 	//
 	@nosplit
 	mut fn stringData(s string) {
-		self.pos += copy(self.arr[self.pos:], s)
+		self.traceBufHeader.pos += copy(self.arr[self.traceBufHeader.pos:], s)
 	}
 
 	// nosplit because it's part of writing an event for an M, which must not
@@ -334,7 +335,7 @@ struct traceBuf {
 	//
 	@nosplit
 	mut fn available(size int) bool {
-		return len(self.arr)-self.pos >= size
+		return len(self.arr) - self.traceBufHeader.pos >= size
 	}
 
 	// varintAt writes varint v at byte position pos in buf. This always
@@ -348,7 +349,7 @@ struct traceBuf {
 	@nosplit
 	mut fn varintAt(pos int, v u64) {
 		for var i = 0; i < traceBytesPerNumber; i++ {
-			if i < traceBytesPerNumber-1 {
+			if i < traceBytesPerNumber - 1 {
 				self.arr[pos] = 0x80 | byte(v)
 			} else {
 				self.arr[pos] = byte(v)
@@ -378,12 +379,71 @@ fn traceBufFlush(buf *traceBuf, gen uintptr) {
 	// quite difficult to preserve, and if we include the header we
 	// force serializers to do more work. Nothing else actually needs
 	// padding.
-	buf.varintAt(buf.lenPos, u64(buf.pos-(buf.lenPos+traceBytesPerNumber)))
-	trace.full[gen%2].push(buf)
+	buf.varintAt(buf.traceBufHeader.lenPos, u64(buf.traceBufHeader.pos - (buf.traceBufHeader.lenPos + traceBytesPerNumber)))
+	trace.full[gen % 2].push(buf)
 
 	// Notify the scheduler that there's work available and that the trace
 	// reader should be scheduled.
 	if !trace.workAvailable.Load() {
 		trace.workAvailable.Store(true)
 	}
+}
+
+// traceWriter's methods of the types it holds.
+extend traceWriter {
+	fn GCActive() { self.traceLocker.GCActive() }
+	fn GCDone() { self.traceLocker.GCDone() }
+	fn GCMarkAssistDone() { self.traceLocker.GCMarkAssistDone() }
+	fn GCMarkAssistStart() { self.traceLocker.GCMarkAssistStart() }
+	fn GCStart() { self.traceLocker.GCStart() }
+	fn GCSweepDone() { self.traceLocker.GCSweepDone() }
+	fn GCSweepSpan(bytesSwept uintptr) { self.traceLocker.GCSweepSpan(bytesSwept) }
+	fn GCSweepStart() { self.traceLocker.GCSweepStart() }
+	fn GoCreate(newg *g, pc uintptr, blocked bool) { self.traceLocker.GoCreate(newg, pc, blocked) }
+	fn GoCreateSyscall(gp *g) { self.traceLocker.GoCreateSyscall(gp) }
+	fn GoDestroySyscall() { self.traceLocker.GoDestroySyscall() }
+	fn GoEnd() { self.traceLocker.GoEnd() }
+	fn GoPark(reason traceBlockReason, skip int) { self.traceLocker.GoPark(reason, skip) }
+	fn GoPreempt() { self.traceLocker.GoPreempt() }
+	fn GoSched() { self.traceLocker.GoSched() }
+	fn GoStart() { self.traceLocker.GoStart() }
+	fn GoStop(reason traceGoStopReason) { self.traceLocker.GoStop(reason) }
+	fn GoSwitch(nextg *g, destroy bool) { self.traceLocker.GoSwitch(nextg, destroy) }
+	fn GoSysCall() { self.traceLocker.GoSysCall() }
+	fn GoSysExit(lostP bool) { self.traceLocker.GoSysExit(lostP) }
+	fn GoUnpark(gp *g, skip int) { self.traceLocker.GoUnpark(gp, skip) }
+	fn Gomaxprocs(procs i32) { self.traceLocker.Gomaxprocs(procs) }
+	fn GoroutineStackAlloc(base, size uintptr) { self.traceLocker.GoroutineStackAlloc(base, size) }
+	fn GoroutineStackExists(base, size uintptr) { self.traceLocker.GoroutineStackExists(base, size) }
+	fn GoroutineStackFree(base uintptr) { self.traceLocker.GoroutineStackFree(base) }
+	fn HeapAlloc(live u64) { self.traceLocker.HeapAlloc(live) }
+	fn HeapGoal() { self.traceLocker.HeapGoal() }
+	fn HeapObjectAlloc(addr uintptr, typ *abi.Type) { self.traceLocker.HeapObjectAlloc(addr, typ) }
+	fn HeapObjectExists(addr uintptr, typ *abi.Type) { self.traceLocker.HeapObjectExists(addr, typ) }
+	fn HeapObjectFree(addr uintptr) { self.traceLocker.HeapObjectFree(addr) }
+	fn ProcStart() { self.traceLocker.ProcStart() }
+	fn ProcSteal(pp *p) { self.traceLocker.ProcSteal(pp) }
+	fn ProcStop(pp *p) { self.traceLocker.ProcStop(pp) }
+	fn STWDone() { self.traceLocker.STWDone() }
+	fn STWStart(reason stwReason) { self.traceLocker.STWStart(reason) }
+	fn SpanAlloc(s *mspan) { self.traceLocker.SpanAlloc(s) }
+	fn SpanExists(s *mspan) { self.traceLocker.SpanExists(s) }
+	fn SpanFree(s *mspan) { self.traceLocker.SpanFree(s) }
+	fn available(size int) bool { return self.traceBuf.available(size) }
+	fn byte(v byte) { self.traceBuf.byte(v) }
+	fn emitUnblockStatus(gp *g, gen uintptr) { self.traceLocker.emitUnblockStatus(gp, gen) }
+	fn eventWriter(goStatus tracev2.GoStatus, procStatus tracev2.ProcStatus) traceEventWriter { return self.traceLocker.eventWriter(goStatus, procStatus) }
+	fn expWriter(exp tracev2.Experiment) traceWriter { return self.traceLocker.expWriter(exp) }
+	fn ok() bool { return self.traceLocker.ok() }
+	fn rawEventWriter() traceEventWriter { return self.traceLocker.rawEventWriter() }
+	fn rtype(typ *abi.Type) traceArg { return self.traceLocker.rtype(typ) }
+	fn stack(skip int) traceArg { return self.traceLocker.stack(skip) }
+	fn startPC(pc uintptr) traceArg { return self.traceLocker.startPC(pc) }
+	fn string(s string) traceArg { return self.traceLocker.string(s) }
+	fn stringData(s string) { self.traceBuf.stringData(s) }
+	fn uniqueString(s string) traceArg { return self.traceLocker.uniqueString(s) }
+	fn varint(v u64) { self.traceBuf.varint(v) }
+	fn varintAt(pos int, v u64) { self.traceBuf.varintAt(pos, v) }
+	fn varintReserve() int { return self.traceBuf.varintReserve() }
+	fn writer() traceWriter { return self.traceLocker.writer() }
 }
