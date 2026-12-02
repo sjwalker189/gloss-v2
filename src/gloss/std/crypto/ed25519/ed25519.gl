@@ -1,0 +1,199 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package ed25519 implements the Ed25519 signature algorithm (RFC 8032).
+//
+//	val key = ed25519.generate()
+//	val sig = key.sign(message)                 // [64]u8
+//	val ok = key.public().verify(message, sig[:])
+//
+// Keys are stored as their 32-byte seed (seed and fromSeed) or, as other
+// libraries do, as the seed followed by the public key (bytes and
+// privateKeyFrom).
+package ed25519
+
+import (
+	"crypto/internal/edwards25519"
+	"crypto/sha512"
+	"crypto/subtle"
+	"gloss/sys/host"
+	"strconv"
+)
+
+// The length of a private key's seed in bytes.
+pub const seedSize = 32
+
+// The length of a public key in bytes.
+pub const publicKeySize = 32
+
+// The length of a private key in bytes: the seed, then the public key.
+pub const privateKeySize = 64
+
+// The length of a signature in bytes.
+pub const signatureSize = 64
+
+// A private key, for signing.
+pub struct PrivateKey {
+	seedBytes [32]u8
+	pubKey    [32]u8
+	s         edwards25519.Scalar // the secret scalar, from the seed's hash
+	prefix    [32]u8              // the hash's other half, for the nonce
+
+	// public returns the key that verifies this key's signatures.
+	pub fn public() PublicKey { return PublicKey(self.pubKey) }
+
+	// seed returns the 32-byte seed the key is made from.
+	pub fn seed() [32]u8 { return self.seedBytes }
+
+	// bytes returns the seed followed by the public key.
+	pub fn bytes() [64]u8 {
+		var out [64]u8
+		copy(out[:32], self.seedBytes[:])
+		copy(out[32:], self.pubKey[:])
+		return out
+	}
+
+	// sign returns the signature of message (RFC 8032 section 5.1.6).
+	pub fn sign(message []u8) [64]u8 {
+		// r = SHA-512(prefix || message) mod l
+		val mh = sha512.hasher()
+		mh.write(self.prefix[:])
+		mh.write(message)
+		val r = edwards25519.uniformScalar(digest(mh.sum()))
+		val rBytes = edwards25519.scalarBaseMult(r).bytes()
+
+		// k = SHA-512(R || A || message) mod l
+		val kh = sha512.hasher()
+		kh.write(rBytes[:])
+		kh.write(self.pubKey[:])
+		kh.write(message)
+		val k = edwards25519.uniformScalar(digest(kh.sum()))
+
+		// S = k * s + r mod l
+		val s = k.multiplyAdd(self.s, r).bytes()
+		var sig [64]u8
+		copy(sig[:32], rBytes[:])
+		copy(sig[32:], s[:])
+		return sig
+	}
+
+	pub fn string() string { return "ed25519.PrivateKey(…)" }
+}
+
+// A public key, for verifying signatures.
+pub struct PublicKey {
+	a [32]u8
+
+	// bytes returns the key's encoding.
+	pub fn bytes() [32]u8 { return self.a }
+
+	// verify reports whether sig is a valid signature of message by this
+	// key (RFC 8032 section 5.1.7, without the cofactor, as Go's
+	// crypto/ed25519 does; S must be canonical).
+	pub fn verify(message []u8, sig []u8) bool {
+		if len(sig) != signatureSize || sig[63] & 224 != 0 {
+			return false
+		}
+		val aPoint = edwards25519.pointFromBytes(self.a[:])
+		if aPoint.isNone() {
+			return false
+		}
+		val sScalar = edwards25519.canonicalScalar(sig[32:])
+		if sScalar.isNone() {
+			return false
+		}
+		val kh = sha512.hasher()
+		kh.write(sig[:32])
+		kh.write(self.a[:])
+		kh.write(message)
+		val k = edwards25519.uniformScalar(digest(kh.sum()))
+
+		// R' = S * B - k * A, which is R for a valid signature.
+		val a = aPoint.expect("checked")
+		var minusA = edwards25519.identity()
+		minusA.negate(&a)
+		val r = edwards25519.varTimeDoubleScalarBaseMult(k, &minusA, sScalar.expect("checked")).bytes()
+		return subtle.equal(sig[:32], r[:])
+	}
+}
+
+// Why a key couldn't be made from bytes.
+pub enum Error {
+	// WrongLength: the bytes aren't as long as the key is.
+	WrongLength(what string, want int, got int)
+	// Mismatch: a private key's public half isn't its seed's.
+	Mismatch
+
+	pub fn error() string {
+		return match self {
+			WrongLength(what, want, got) => "ed25519: " + what + " is " + strconv.itoa(want) + " bytes, not " + strconv.itoa(got),
+			Mismatch => "ed25519: the public key isn't the seed's",
+		}
+	}
+}
+
+// generate returns a new random private key.
+pub fn generate() PrivateKey {
+	var seed [32]u8
+	host.randomBytes(seed[:])
+	return keyFromSeed(seed)
+}
+
+// fromSeed returns the private key with seed seed (32 bytes).
+pub fn fromSeed(seed []u8) Result<PrivateKey, Error> {
+	if len(seed) != seedSize {
+		return Err(WrongLength("a seed", seedSize, len(seed)))
+	}
+	var s [32]u8
+	copy(s[:], seed)
+	return Ok(keyFromSeed(s))
+}
+
+// privateKeyFrom returns the private key with bytes b: the seed, then
+// the public key, which must be the seed's.
+pub fn privateKeyFrom(b []u8) Result<PrivateKey, Error> {
+	if len(b) != privateKeySize {
+		return Err(WrongLength("a private key", privateKeySize, len(b)))
+	}
+	var s [32]u8
+	copy(s[:], b[:32])
+	val key = keyFromSeed(s)
+	if !subtle.equal(key.pubKey[:], b[32:]) {
+		return Err(Mismatch)
+	}
+	return Ok(key)
+}
+
+// publicKeyFrom returns the public key with encoding b (32 bytes).
+// verify rejects a key that isn't a point on the curve.
+pub fn publicKeyFrom(b []u8) Result<PublicKey, Error> {
+	if len(b) != publicKeySize {
+		return Err(WrongLength("a public key", publicKeySize, len(b)))
+	}
+	var a [32]u8
+	copy(a[:], b)
+	return Ok(PublicKey(a))
+}
+
+// sign returns the signature of message by key.
+pub fn sign(key PrivateKey, message []u8) [64]u8 { return key.sign(message) }
+
+// verify reports whether sig is key's signature of message.
+pub fn verify(key PublicKey, message []u8, sig []u8) bool { return key.verify(message, sig) }
+
+fn keyFromSeed(seed [32]u8) PrivateKey {
+	val h = sha512.sum(seed[:])
+	var head [32]u8
+	var prefix [32]u8
+	copy(head[:], h[:32])
+	copy(prefix[:], h[32:])
+	val s = edwards25519.clampedScalar(head)
+	return PrivateKey(seedBytes: seed, pubKey: edwards25519.scalarBaseMult(s).bytes(), s: s, prefix: prefix)
+}
+
+fn digest(b []u8) [64]u8 {
+	var out [64]u8
+	copy(out[:], b)
+	return out
+}

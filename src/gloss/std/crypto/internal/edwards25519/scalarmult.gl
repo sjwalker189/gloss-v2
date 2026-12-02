@@ -1,0 +1,208 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package edwards25519
+
+import "crypto/subtle"
+
+// scalarBaseMult returns x times the base point, in constant time.
+pub fn scalarBaseMult(x Scalar) Point {
+	val table = basePointTable.get()
+	// x = sum(x_i * 16^i), so with B_i = 16^(2i) B:
+	//
+	//	x * B = sum(x_(2i) B_i) + 16 * sum(x_(2i+1) B_i)
+	//
+	// The odd digits first, then four doublings, then the even ones.
+	val digits = x.signedRadix16()
+	var v = identity()
+	var multiple = AffineCached()
+	var tmp1 = ProjP1xP1()
+	var tmp2 = ProjP2()
+	for var i = 1; i < 64; i += 2 {
+		table[i / 2].selectInto(&multiple, digits[i])
+		tmp1.addAffine(&v, &multiple)
+		v.fromP1xP1(&tmp1)
+	}
+	tmp2.fromP3(&v)
+	tmp1.double(&tmp2)    //  2v
+	tmp2.fromP1xP1(&tmp1)
+	tmp1.double(&tmp2)    //  4v
+	tmp2.fromP1xP1(&tmp1)
+	tmp1.double(&tmp2)    //  8v
+	tmp2.fromP1xP1(&tmp1)
+	tmp1.double(&tmp2)    // 16v
+	v.fromP1xP1(&tmp1)
+	for var i = 0; i < 64; i += 2 {
+		table[i / 2].selectInto(&multiple, digits[i])
+		tmp1.addAffine(&v, &multiple)
+		v.fromP1xP1(&tmp1)
+	}
+	return v
+}
+
+// scalarMult returns x times q, in constant time.
+pub fn scalarMult(x Scalar, q *Point) Point {
+	checkInitialized(q)
+	var table = ProjTable()
+	table.fromP3(q)
+	// Horner's rule over the signed radix-16 digits, from the top.
+	val digits = x.signedRadix16()
+	var multiple = ProjCached()
+	var tmp1 = ProjP1xP1()
+	var tmp2 = ProjP2()
+	table.selectInto(&multiple, digits[63])
+	var v = identity()
+	tmp1.add(&v, &multiple) // x_63 Q
+	for var i = 62; i >= 0; i-- {
+		tmp2.fromP1xP1(&tmp1)
+		tmp1.double(&tmp2)    //  2 prev
+		tmp2.fromP1xP1(&tmp1)
+		tmp1.double(&tmp2)    //  4 prev
+		tmp2.fromP1xP1(&tmp1)
+		tmp1.double(&tmp2)    //  8 prev
+		tmp2.fromP1xP1(&tmp1)
+		tmp1.double(&tmp2)    // 16 prev
+		v.fromP1xP1(&tmp1)
+		table.selectInto(&multiple, digits[i])
+		tmp1.add(&v, &multiple) // x_i Q + 16 prev
+	}
+	v.fromP1xP1(&tmp1)
+	return v
+}
+
+// varTimeDoubleScalarBaseMult returns a * A + b * B, where B is the base
+// point. Its running time depends on a and b, so they must be public, as
+// in signature verification.
+pub fn varTimeDoubleScalarBaseMult(a Scalar, aPoint *Point, b Scalar) Point {
+	checkInitialized(aPoint)
+	// A width-5 NAF for a, whose table is made here, and a width-8 one for
+	// b with the precomputed table of the base point.
+	val bTable = basePointNafTable.get()
+	var aTable = NafTable5()
+	aTable.fromP3(aPoint)
+	val aNaf = a.nonAdjacentForm(5)
+	val bNaf = b.nonAdjacentForm(8)
+
+	// Skip the leading zero digits.
+	var i = 255
+	for i >= 0 && aNaf[i] == 0 && bNaf[i] == 0 {
+		i--
+	}
+	var v = identity()
+	var tmp1 = ProjP1xP1()
+	var tmp2 = ProjP2()
+	tmp2.fromP3(&v)
+	for ; i >= 0; i-- {
+		tmp1.double(&tmp2)
+		// Only update v if there's a digit to add.
+		if aNaf[i] > 0 {
+			v.fromP1xP1(&tmp1)
+			tmp1.add(&v, &aTable.points[aNaf[i] / 2])
+		} else if aNaf[i] < 0 {
+			v.fromP1xP1(&tmp1)
+			tmp1.sub(&v, &aTable.points[-aNaf[i] / 2])
+		}
+		if bNaf[i] > 0 {
+			v.fromP1xP1(&tmp1)
+			tmp1.addAffine(&v, &bTable.points[bNaf[i] / 2])
+		} else if bNaf[i] < 0 {
+			v.fromP1xP1(&tmp1)
+			tmp1.subAffine(&v, &bTable.points[-bNaf[i] / 2])
+		}
+		tmp2.fromP1xP1(&tmp1)
+	}
+	v.fromP2(&tmp2)
+	return v
+}
+
+// 1Q, 2Q, ..., 8Q, for constant-time lookups by a signed digit.
+struct ProjTable {
+	points [8]ProjCached
+
+	mut fn fromP3(q *Point) {
+		self.points[0].fromP3(q)
+		var tmpP3 = Point()
+		var tmpP1xP1 = ProjP1xP1()
+		for i in 7 {
+			// (i+2)Q = Q + (i+1)Q
+			tmpP1xP1.add(q, &self.points[i])
+			tmpP3.fromP1xP1(&tmpP1xP1)
+			self.points[i + 1].fromP3(&tmpP3)
+		}
+	}
+
+	// selectInto sets dest = x Q, for -8 <= x <= 8, reading every entry
+	// so that the time doesn't depend on x.
+	mut fn selectInto(dest *ProjCached, x i8) {
+		// |x| and x's sign, without branches.
+		val xmask = x >> 7
+		val xabs = u8((x + xmask) ^ xmask)
+		*dest = cachedIdentity()
+		for j in 8 {
+			dest.select(&self.points[j], dest, subtle.byteEq(xabs, u8(j + 1)))
+		}
+		dest.condNeg(int(xmask & 1))
+	}
+}
+
+struct AffineTable {
+	points [8]AffineCached
+
+	mut fn fromP3(q *Point) {
+		self.points[0].fromP3(q)
+		var tmpP3 = Point()
+		var tmpP1xP1 = ProjP1xP1()
+		for i in 7 {
+			tmpP1xP1.addAffine(q, &self.points[i])
+			tmpP3.fromP1xP1(&tmpP1xP1)
+			self.points[i + 1].fromP3(&tmpP3)
+		}
+	}
+
+	mut fn selectInto(dest *AffineCached, x i8) {
+		val xmask = x >> 7
+		val xabs = u8((x + xmask) ^ xmask)
+		*dest = affineCachedIdentity()
+		for j in 8 {
+			dest.select(&self.points[j], dest, subtle.byteEq(xabs, u8(j + 1)))
+		}
+		dest.condNeg(int(xmask & 1))
+	}
+}
+
+// 1Q, 3Q, 5Q, ..., 15Q, for lookups by a NAF digit (not constant time).
+struct NafTable5 {
+	points [8]ProjCached
+
+	mut fn fromP3(q *Point) {
+		self.points[0].fromP3(q)
+		var q2 = Point()
+		q2.add(q, q)
+		var tmpP3 = Point()
+		var tmpP1xP1 = ProjP1xP1()
+		for i in 7 {
+			tmpP1xP1.add(&q2, &self.points[i])
+			tmpP3.fromP1xP1(&tmpP1xP1)
+			self.points[i + 1].fromP3(&tmpP3)
+		}
+	}
+}
+
+// 1Q, 3Q, 5Q, ..., 127Q.
+struct NafTable8 {
+	points [64]AffineCached
+
+	mut fn fromP3(q *Point) {
+		self.points[0].fromP3(q)
+		var q2 = Point()
+		q2.add(q, q)
+		var tmpP3 = Point()
+		var tmpP1xP1 = ProjP1xP1()
+		for i in 63 {
+			tmpP1xP1.addAffine(&q2, &self.points[i])
+			tmpP3.fromP1xP1(&tmpP1xP1)
+			self.points[i + 1].fromP3(&tmpP3)
+		}
+	}
+}

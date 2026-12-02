@@ -1,0 +1,404 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package edwards25519 implements group operations on the twisted Edwards
+// curve
+//
+//	-x^2 + y^2 = 1 + -(121665/121666)*x^2*y^2
+//
+// over GF(2^255-19), the group of Ed25519 (RFC 8032), and arithmetic on
+// its scalars. Operations are constant time unless their name says
+// "varTime".
+//
+// Like field elements, points are set in place by mut fns (they are 160
+// bytes); arguments may be the receiver itself. Scalars are values.
+//
+//	var a = edwards25519.identity()
+//	a.scalarBaseMult(&s)    // a = s * B
+//	a.add(&a, &q)           // a = a + q
+package edwards25519
+
+import (
+	"crypto/internal/edwards25519/field"
+	"sync"
+)
+
+// A point on the curve, in extended coordinates (X:Y:Z:T) with x = X/Z,
+// y = Y/Z and xy = T/Z. Point() isn't a valid point: start from
+// identity(), generator() or pointFromBytes.
+pub struct Point {
+	x field.Element
+	y field.Element
+	z field.Element
+	t field.Element
+
+	// bytes returns the canonical 32-byte encoding (RFC 8032 section
+	// 5.1.2).
+	pub fn bytes() [32]u8 {
+		checkInitialized(&self)
+		var zInv = field.Element()
+		zInv.invert(&self.z)
+		var x = field.Element()
+		x.mul(&self.x, &zInv) // x = X / Z
+		var y = field.Element()
+		y.mul(&self.y, &zInv) // y = Y / Z
+		var out = y.bytes()
+		out[31] |= u8(x.isNegative() << 7)
+		return out
+	}
+
+	// add sets self = p + q.
+	pub mut fn add(p *Point, q *Point) {
+		checkInitialized(p)
+		checkInitialized(q)
+		var qCached = ProjCached()
+		qCached.fromP3(q)
+		var r = ProjP1xP1()
+		r.add(p, &qCached)
+		self.fromP1xP1(&r)
+	}
+
+	// sub sets self = p - q.
+	pub mut fn sub(p *Point, q *Point) {
+		checkInitialized(p)
+		checkInitialized(q)
+		var qCached = ProjCached()
+		qCached.fromP3(q)
+		var r = ProjP1xP1()
+		r.sub(p, &qCached)
+		self.fromP1xP1(&r)
+	}
+
+	// negate sets self = -p.
+	pub mut fn negate(p *Point) {
+		checkInitialized(p)
+		self.x.negate(&p.x)
+		self.y = p.y
+		self.z = p.z
+		self.t.negate(&p.t)
+	}
+
+	// equal returns 1 if self and u are the same point, and 0 otherwise.
+	pub fn equal(u *Point) int {
+		checkInitialized(&self)
+		checkInitialized(u)
+		var t1 = field.Element()
+		var t2 = field.Element()
+		var t3 = field.Element()
+		var t4 = field.Element()
+		t1.mul(&self.x, &u.z)
+		t2.mul(&u.x, &self.z)
+		t3.mul(&self.y, &u.z)
+		t4.mul(&u.y, &self.z)
+		return t1.equal(&t2) & t3.equal(&t4)
+	}
+
+	// mulByCofactor sets self = 8 * p.
+	pub mut fn mulByCofactor(p *Point) {
+		checkInitialized(p)
+		var r = ProjP1xP1()
+		var s = ProjP2()
+		s.fromP3(p)
+		r.double(&s)
+		s.fromP1xP1(&r)
+		r.double(&s)
+		s.fromP1xP1(&r)
+		r.double(&s)
+		self.fromP1xP1(&r)
+	}
+
+	mut fn fromP1xP1(p *ProjP1xP1) {
+		self.x.mul(&p.x, &p.t)
+		self.y.mul(&p.y, &p.z)
+		self.z.mul(&p.z, &p.t)
+		self.t.mul(&p.x, &p.y)
+	}
+
+	mut fn fromP2(p *ProjP2) {
+		self.x.mul(&p.x, &p.z)
+		self.y.mul(&p.y, &p.z)
+		self.z.square(&p.z)
+		self.t.mul(&p.x, &p.y)
+	}
+}
+
+// identity returns the neutral element.
+pub fn identity() Point { return Point(field.Element(), field.one(), field.one(), field.Element()) }
+
+// generator returns the canonical generator of the prime-order subgroup.
+pub fn generator() Point { return basePoint }
+
+// pointFromBytes returns the point with encoding x (RFC 8032 section
+// 5.1.3), or None if x isn't a valid encoding. Non-canonical encodings of
+// y (2^255-19 and up) are accepted, as most implementations do.
+pub fn pointFromBytes(x []u8) Option<Point> {
+	val yo = field.fromBytes(x)
+	if yo.isNone() {
+		return None
+	}
+	val y = yo.expect("checked")
+	// -x^2 + y^2 = 1 + d*x^2*y^2
+	// x^2 + d*x^2*y^2 = y^2 - 1
+	// x^2 = (y^2 - 1) / (d*y^2 + 1)
+	val one = field.one()
+	var y2 = field.Element()
+	y2.square(&y)
+	var u = field.Element()
+	u.sub(&y2, &one)
+	var v = field.Element()
+	v.mul(&y2, &d)
+	v.add(&v, &one)
+	var xx = field.Element()
+	if xx.sqrtRatio(&u, &v) == 0 {
+		return None
+	}
+	// Take the root whose sign the top bit says (sqrtRatio's is
+	// non-negative).
+	var xxNeg = field.Element()
+	xxNeg.negate(&xx)
+	xx.select(&xxNeg, &xx, int(x[31] >> 7))
+	var t = field.Element()
+	t.mul(&xx, &y)
+	return Some(Point(xx, y, one, t))
+}
+
+fn checkInitialized(p *Point) {
+	if p.x == field.Element() && p.y == field.Element() {
+		panic("edwards25519: use of uninitialized Point")
+	}
+}
+
+// Other coordinates, for the steps of addition and doubling:
+//
+// ProjP2 is (X:Y:Z) with x = X/Z and y = Y/Z; ProjP1xP1 is ((X:Z),(Y:T))
+// with x = X/Z and y = Y/T; and the cached forms keep the values that
+// adding a point needs: Y+X, Y-X, 2dT and Z (1 for the affine form).
+
+struct ProjP1xP1 {
+	x field.Element
+	y field.Element
+	z field.Element
+	t field.Element
+
+	mut fn add(p *Point, q *ProjCached) {
+		var yPlusX = field.Element()
+		var yMinusX = field.Element()
+		var pp = field.Element()
+		var mm = field.Element()
+		var tt2d = field.Element()
+		var zz2 = field.Element()
+		yPlusX.add(&p.y, &p.x)
+		yMinusX.sub(&p.y, &p.x)
+		pp.mul(&yPlusX, &q.yPlusX)
+		mm.mul(&yMinusX, &q.yMinusX)
+		tt2d.mul(&p.t, &q.t2d)
+		zz2.mul(&p.z, &q.z)
+		zz2.add(&zz2, &zz2)
+		self.x.sub(&pp, &mm)
+		self.y.add(&pp, &mm)
+		self.z.add(&zz2, &tt2d)
+		self.t.sub(&zz2, &tt2d)
+	}
+
+	mut fn sub(p *Point, q *ProjCached) {
+		var yPlusX = field.Element()
+		var yMinusX = field.Element()
+		var pp = field.Element()
+		var mm = field.Element()
+		var tt2d = field.Element()
+		var zz2 = field.Element()
+		yPlusX.add(&p.y, &p.x)
+		yMinusX.sub(&p.y, &p.x)
+		pp.mul(&yPlusX, &q.yMinusX) // flipped sign
+		mm.mul(&yMinusX, &q.yPlusX) // flipped sign
+		tt2d.mul(&p.t, &q.t2d)
+		zz2.mul(&p.z, &q.z)
+		zz2.add(&zz2, &zz2)
+		self.x.sub(&pp, &mm)
+		self.y.add(&pp, &mm)
+		self.z.sub(&zz2, &tt2d) // flipped sign
+		self.t.add(&zz2, &tt2d) // flipped sign
+	}
+
+	mut fn addAffine(p *Point, q *AffineCached) {
+		var yPlusX = field.Element()
+		var yMinusX = field.Element()
+		var pp = field.Element()
+		var mm = field.Element()
+		var tt2d = field.Element()
+		var z2 = field.Element()
+		yPlusX.add(&p.y, &p.x)
+		yMinusX.sub(&p.y, &p.x)
+		pp.mul(&yPlusX, &q.yPlusX)
+		mm.mul(&yMinusX, &q.yMinusX)
+		tt2d.mul(&p.t, &q.t2d)
+		z2.add(&p.z, &p.z)
+		self.x.sub(&pp, &mm)
+		self.y.add(&pp, &mm)
+		self.z.add(&z2, &tt2d)
+		self.t.sub(&z2, &tt2d)
+	}
+
+	mut fn subAffine(p *Point, q *AffineCached) {
+		var yPlusX = field.Element()
+		var yMinusX = field.Element()
+		var pp = field.Element()
+		var mm = field.Element()
+		var tt2d = field.Element()
+		var z2 = field.Element()
+		yPlusX.add(&p.y, &p.x)
+		yMinusX.sub(&p.y, &p.x)
+		pp.mul(&yPlusX, &q.yMinusX) // flipped sign
+		mm.mul(&yMinusX, &q.yPlusX) // flipped sign
+		tt2d.mul(&p.t, &q.t2d)
+		z2.add(&p.z, &p.z)
+		self.x.sub(&pp, &mm)
+		self.y.add(&pp, &mm)
+		self.z.sub(&z2, &tt2d) // flipped sign
+		self.t.add(&z2, &tt2d) // flipped sign
+	}
+
+	mut fn double(p *ProjP2) {
+		var xx = field.Element()
+		var yy = field.Element()
+		var zz2 = field.Element()
+		var xPlusYSq = field.Element()
+		xx.square(&p.x)
+		yy.square(&p.y)
+		zz2.square(&p.z)
+		zz2.add(&zz2, &zz2)
+		xPlusYSq.add(&p.x, &p.y)
+		xPlusYSq.square(&xPlusYSq)
+		self.y.add(&yy, &xx)
+		self.z.sub(&yy, &xx)
+		self.x.sub(&xPlusYSq, &self.y)
+		self.t.sub(&zz2, &self.z)
+	}
+}
+
+struct ProjP2 {
+	x field.Element
+	y field.Element
+	z field.Element
+
+	mut fn fromP1xP1(p *ProjP1xP1) {
+		self.x.mul(&p.x, &p.t)
+		self.y.mul(&p.y, &p.z)
+		self.z.mul(&p.z, &p.t)
+	}
+
+	mut fn fromP3(p *Point) {
+		self.x = p.x
+		self.y = p.y
+		self.z = p.z
+	}
+}
+
+struct ProjCached {
+	yPlusX  field.Element
+	yMinusX field.Element
+	z       field.Element
+	t2d     field.Element
+
+	mut fn fromP3(p *Point) {
+		self.yPlusX.add(&p.y, &p.x)
+		self.yMinusX.sub(&p.y, &p.x)
+		self.z = p.z
+		self.t2d.mul(&p.t, &d2)
+	}
+
+	// select sets self = a if cond is 1 and b if cond is 0, in constant
+	// time.
+	mut fn select(a *ProjCached, b *ProjCached, cond int) {
+		self.yPlusX.select(&a.yPlusX, &b.yPlusX, cond)
+		self.yMinusX.select(&a.yMinusX, &b.yMinusX, cond)
+		self.z.select(&a.z, &b.z, cond)
+		self.t2d.select(&a.t2d, &b.t2d, cond)
+	}
+
+	// condNeg negates self if cond is 1, in constant time.
+	mut fn condNeg(cond int) {
+		self.yPlusX.swap(&self.yMinusX, cond)
+		var neg = field.Element()
+		neg.negate(&self.t2d)
+		self.t2d.select(&neg, &self.t2d, cond)
+	}
+}
+
+struct AffineCached {
+	yPlusX  field.Element
+	yMinusX field.Element
+	t2d     field.Element
+
+	mut fn fromP3(p *Point) {
+		self.yPlusX.add(&p.y, &p.x)
+		self.yMinusX.sub(&p.y, &p.x)
+		self.t2d.mul(&p.t, &d2)
+		var invZ = field.Element()
+		invZ.invert(&p.z)
+		self.yPlusX.mul(&self.yPlusX, &invZ)
+		self.yMinusX.mul(&self.yMinusX, &invZ)
+		self.t2d.mul(&self.t2d, &invZ)
+	}
+
+	mut fn select(a *AffineCached, b *AffineCached, cond int) {
+		self.yPlusX.select(&a.yPlusX, &b.yPlusX, cond)
+		self.yMinusX.select(&a.yMinusX, &b.yMinusX, cond)
+		self.t2d.select(&a.t2d, &b.t2d, cond)
+	}
+
+	mut fn condNeg(cond int) {
+		self.yPlusX.swap(&self.yMinusX, cond)
+		var neg = field.Element()
+		neg.negate(&self.t2d)
+		self.t2d.select(&neg, &self.t2d, cond)
+	}
+}
+
+// The neutral element in the cached forms.
+fn cachedIdentity() ProjCached { return ProjCached(field.one(), field.one(), field.one(), field.Element()) }
+
+fn affineCachedIdentity() AffineCached { return AffineCached(field.one(), field.one(), field.Element()) }
+
+// The curve's d, -121665/121666, and 2d.
+var d = field.fromArray([0xa3, 0x78, 0x59, 0x13, 0xca, 0x4d, 0xeb, 0x75,
+	0xab, 0xd8, 0x41, 0x41, 0x4d, 0x0a, 0x70, 0x00,
+	0x98, 0xe8, 0x79, 0x77, 0x79, 0x40, 0xc7, 0x8c,
+	0x73, 0xfe, 0x6f, 0x2b, 0xee, 0x6c, 0x03, 0x52])
+
+var d2 = doubled(d)
+
+fn doubled(e field.Element) field.Element {
+	var r = field.Element()
+	r.add(&e, &e)
+	return r
+}
+
+var basePoint = pointFromBytes([0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+	0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+	0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
+	0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66]).expect("the base point")
+
+// Precomputed tables, made when first used.
+
+// For scalarBaseMult: table i holds 1..8 times 16^(2i) times the base
+// point.
+var basePointTable = sync.lazy(() => {
+	var table [32]AffineTable
+	var p = basePoint
+	for i in 32 {
+		table[i].fromP3(&p)
+		for _ in 8 {
+			p.add(&p, &p)
+		}
+	}
+	return &table
+})
+
+// For varTimeDoubleScalarBaseMult: the odd multiples 1B, 3B, ..., 127B.
+var basePointNafTable = sync.lazy(() => {
+	var table = NafTable8()
+	table.fromP3(&basePoint)
+	return &table
+})

@@ -1,0 +1,164 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package gcm implements AES-GCM (NIST SP 800-38D), which encrypts a
+// message and authenticates it and associated data together:
+//
+//	val g = gcm.withKey(key)?                      // a 16-, 24- or 32-byte AES key
+//	val sealed = g.seal(nonce, plaintext, header)  // ciphertext and 16-byte tag
+//	val plain = g.open(nonce, sealed, header)?     // or AuthError if changed
+//
+// A nonce must never be used twice with the same key: random 12-byte
+// nonces are safe for about 2³² messages per key.
+package gcm
+
+import (
+	"crypto/aes"
+	"crypto/internal/byteorder"
+	"crypto/subtle"
+)
+
+// The standard nonce length in bytes.
+pub const nonceSize = 12
+
+// The length of the authentication tag in bytes.
+pub const tagSize = 16
+
+// open was given data that was changed, or sealed with a different key,
+// nonce or associated data.
+pub struct AuthError {
+	pub fn error() string { return "gcm: message authentication failed" }
+}
+
+// withKey returns AES-GCM with key, a 16-, 24- or 32-byte AES key.
+pub fn withKey(key []u8) Result<Gcm, aes.KeySizeError> {
+	return Ok(withCipher(aes.cipher(key)?))
+}
+
+// withCipher returns GCM with the AES cipher c.
+pub fn withCipher(c aes.Cipher) Gcm {
+	var h [16]u8
+	c.encrypt(h[:], h[:])
+	return Gcm(cipher: c, key: ghashKey(h))
+}
+
+// GCM with an AES key (from withKey or withCipher).
+pub struct Gcm {
+	cipher aes.Cipher
+	key    GhashKey
+
+	pub fn nonceSize() int { return nonceSize }
+
+	pub fn overhead() int { return tagSize }
+
+	// seal encrypts and authenticates plaintext, and authenticates data,
+	// and returns the ciphertext followed by the tag. nonce is usually
+	// nonceSize bytes, and must not be empty.
+	pub fn seal(nonce []u8, plaintext []u8, data []u8) []u8 {
+		return self.appendSeal([], nonce, plaintext, data)
+	}
+
+	// appendSeal is seal appending to dst, which mustn't overlap
+	// plaintext unless it is plaintext[:0].
+	pub fn appendSeal(dst []u8, nonce []u8, plaintext []u8, data []u8) []u8 {
+		if len(nonce) == 0 {
+			panic("gcm: empty nonce")
+		}
+		val n = len(dst)
+		var out = append(dst, ...plaintext)
+		out = append(out, ...make([]u8, tagSize))
+		val ct = out[n:n + len(plaintext)]
+		var counter = self.firstCounter(nonce)
+		var tagMask [16]u8
+		self.cipher.encrypt(tagMask[:], counter[:])
+		inc32(&counter)
+		self.ctr(ct, ct, counter)
+		val tag = self.tag(ct, data, tagMask)
+		copy(out[n + len(plaintext):], tag[:])
+		return out
+	}
+
+	// open authenticates sealed (from seal) and data, and returns the
+	// plaintext, or AuthError if either was changed.
+	pub fn open(nonce []u8, sealed []u8, data []u8) Result<[]u8, AuthError> {
+		return self.appendOpen([], nonce, sealed, data)
+	}
+
+	// appendOpen is open appending the plaintext to dst.
+	pub fn appendOpen(dst []u8, nonce []u8, sealed []u8, data []u8) Result<[]u8, AuthError> {
+		if len(nonce) == 0 {
+			panic("gcm: empty nonce")
+		}
+		if len(sealed) < tagSize {
+			return Err(AuthError())
+		}
+		val ct = sealed[:len(sealed) - tagSize]
+		var counter = self.firstCounter(nonce)
+		var tagMask [16]u8
+		self.cipher.encrypt(tagMask[:], counter[:])
+		inc32(&counter)
+		val want = self.tag(ct, data, tagMask)
+		if !subtle.equal(want[:], sealed[len(ct):]) {
+			return Err(AuthError())
+		}
+		val n = len(dst)
+		val out = append(dst, ...ct)
+		self.ctr(out[n:], out[n:], counter)
+		return Ok(out)
+	}
+
+	pub fn string() string { return "gcm.Gcm(…)" }
+
+	// firstCounter returns the counter block J0 for nonce.
+	fn firstCounter(nonce []u8) [16]u8 {
+		var counter [16]u8
+		if len(nonce) == nonceSize {
+			copy(counter[:], nonce)
+			counter[15] = 1
+			return counter
+		}
+		var lengths [16]u8
+		byteorder.putBe64(lengths[8:], u64(len(nonce)) * 8)
+		var g = Ghash(key: self.key)
+		g.update(nonce)
+		g.update(lengths[:])
+		return g.sum()
+	}
+
+	// ctr xors src with the key stream from counter into dst.
+	fn ctr(dst []u8, src []u8, start [16]u8) {
+		var counter = start
+		var mask [16]u8
+		var i = 0
+		for ; i + 16 <= len(src); i += 16 {
+			self.cipher.encrypt(mask[:], counter[:])
+			inc32(&counter)
+			subtle.xor(dst[i:], src[i:i + 16], mask[:])
+		}
+		if i < len(src) {
+			self.cipher.encrypt(mask[:], counter[:])
+			subtle.xor(dst[i:], src[i:], mask[:])
+		}
+	}
+
+	// tag returns the tag of ciphertext ct and data.
+	fn tag(ct []u8, data []u8, tagMask [16]u8) [16]u8 {
+		var g = Ghash(key: self.key)
+		g.update(data)
+		g.update(ct)
+		var lengths [16]u8
+		byteorder.putBe64(lengths[:], u64(len(data)) * 8)
+		byteorder.putBe64(lengths[8:], u64(len(ct)) * 8)
+		g.update(lengths[:])
+		val s = g.sum()
+		var out [16]u8
+		subtle.xor(out[:], s[:], tagMask[:])
+		return out
+	}
+}
+
+// inc32 increments the counter in the last four bytes of a block.
+fn inc32(block *[16]u8) {
+	byteorder.putBe32(block[12:], byteorder.be32(block[12:]) + 1)
+}
