@@ -1,0 +1,504 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package field implements arithmetic modulo 2^255-19, the field of
+// Curve25519's coordinates, in constant time.
+//
+// The operations are mut fns that set the element they are called on,
+// as math/big does, so that the hot loops of curve arithmetic keep their
+// elements in place instead of copying 40-byte values around; arguments
+// may be the receiver itself.
+//
+//	var x = field.Element()
+//	x.mul(&a, &b)     // x = a * b
+//	x.add(&x, &c)     // x = x + c
+package field
+
+import (
+	"crypto/internal/byteorder"
+	"crypto/subtle"
+	"math/bits"
+)
+
+// An element of GF(2^255-19): the integer
+//
+//	l0 + l1*2^51 + l2*2^102 + l3*2^153 + l4*2^204
+//
+// with each limb below 2^52 between operations. Element() is zero.
+pub struct Element {
+	l0 u64
+	l1 u64
+	l2 u64
+	l3 u64
+	l4 u64
+
+	// zero sets self = 0.
+	pub mut fn zero() { *self = Element() }
+
+	// one sets self = 1.
+	pub mut fn one() { *self = Element(1, 0, 0, 0, 0) }
+
+	// add sets self = a + b.
+	pub mut fn add(a *Element, b *Element) {
+		self.l0 = a.l0 + b.l0
+		self.l1 = a.l1 + b.l1
+		self.l2 = a.l2 + b.l2
+		self.l3 = a.l3 + b.l3
+		self.l4 = a.l4 + b.l4
+		self.carryPropagate()
+	}
+
+	// sub sets self = a - b.
+	pub mut fn sub(a *Element, b *Element) {
+		// Add 2p first, so the subtraction can't underflow, then take b,
+		// which can be up to 2^255 + 2^13 * 19.
+		self.l0 = (a.l0 + 0xFFFFFFFFFFFDA) - b.l0
+		self.l1 = (a.l1 + 0xFFFFFFFFFFFFE) - b.l1
+		self.l2 = (a.l2 + 0xFFFFFFFFFFFFE) - b.l2
+		self.l3 = (a.l3 + 0xFFFFFFFFFFFFE) - b.l3
+		self.l4 = (a.l4 + 0xFFFFFFFFFFFFE) - b.l4
+		self.carryPropagate()
+	}
+
+	// negate sets self = -a.
+	pub mut fn negate(a *Element) {
+		val z = Element()
+		self.sub(&z, a)
+	}
+
+	// mul sets self = a * b.
+	pub mut fn mul(a *Element, b *Element) {
+		val a0 = a.l0
+		val a1 = a.l1
+		val a2 = a.l2
+		val a3 = a.l3
+		val a4 = a.l4
+		val b0 = b.l0
+		val b1 = b.l1
+		val b2 = b.l2
+		val b3 = b.l3
+		val b4 = b.l4
+
+		// Schoolbook multiplication, with the limbs above 2^255 folded
+		// back in times 19 (2^255 = 19 mod p):
+		//
+		//	r0 = a0×b0 + 19×(a1×b4 + a2×b3 + a3×b2 + a4×b1)
+		//	r1 = a0×b1 + a1×b0 + 19×(a2×b4 + a3×b3 + a4×b2)
+		//	r2 = a0×b2 + a1×b1 + a2×b0 + 19×(a3×b4 + a4×b3)
+		//	r3 = a0×b3 + a1×b2 + a2×b1 + a3×b0 + 19×a4×b4
+		//	r4 = a0×b4 + a1×b3 + a2×b2 + a3×b1 + a4×b0
+		val b1x19 = mul19(b1)
+		val b2x19 = mul19(b2)
+		val b3x19 = mul19(b3)
+		val b4x19 = mul19(b4)
+
+		var r0 = mul(a0, b0)
+		r0 = addMul(r0, a1, b4x19)
+		r0 = addMul(r0, a2, b3x19)
+		r0 = addMul(r0, a3, b2x19)
+		r0 = addMul(r0, a4, b1x19)
+
+		var r1 = mul(a0, b1)
+		r1 = addMul(r1, a1, b0)
+		r1 = addMul(r1, a2, b4x19)
+		r1 = addMul(r1, a3, b3x19)
+		r1 = addMul(r1, a4, b2x19)
+
+		var r2 = mul(a0, b2)
+		r2 = addMul(r2, a1, b1)
+		r2 = addMul(r2, a2, b0)
+		r2 = addMul(r2, a3, b4x19)
+		r2 = addMul(r2, a4, b3x19)
+
+		var r3 = mul(a0, b3)
+		r3 = addMul(r3, a1, b2)
+		r3 = addMul(r3, a2, b1)
+		r3 = addMul(r3, a3, b0)
+		r3 = addMul(r3, a4, b4x19)
+
+		var r4 = mul(a0, b4)
+		r4 = addMul(r4, a1, b3)
+		r4 = addMul(r4, a2, b2)
+		r4 = addMul(r4, a3, b1)
+		r4 = addMul(r4, a4, b0)
+
+		self.reduce128(r0, r1, r2, r3, r4)
+	}
+
+	// square sets self = a * a.
+	pub mut fn square(a *Element) { self.squareN(a, 1) }
+
+	// squareN sets self = a^(2^n), for n > 0.
+	pub mut fn squareN(a *Element, n int) {
+		var l0 = a.l0
+		var l1 = a.l1
+		var l2 = a.l2
+		var l3 = a.l3
+		var l4 = a.l4
+		for _ in n {
+			// Squaring halves the products of multiplication:
+			//
+			//	r0 = l0×l0 + 19×2×(l1×l4 + l2×l3)
+			//	r1 = 2×l0×l1 + 19×(2×l2×l4 + l3×l3)
+			//	r2 = 2×l0×l2 + l1×l1 + 19×2×l3×l4
+			//	r3 = 2×l0×l3 + 2×l1×l2 + 19×l4×l4
+			//	r4 = 2×l0×l4 + 2×l1×l3 + l2×l2
+			val l0x2 = l0 * 2
+			val l1x2 = l1 * 2
+			val l1x38 = mul19(l1) * 2
+			val l2x38 = mul19(l2) * 2
+			val l3x38 = mul19(l3) * 2
+			val l3x19 = mul19(l3)
+			val l4x19 = mul19(l4)
+
+			var r0 = mul(l0, l0)
+			r0 = addMul(r0, l1x38, l4)
+			r0 = addMul(r0, l2x38, l3)
+
+			var r1 = mul(l0x2, l1)
+			r1 = addMul(r1, l2x38, l4)
+			r1 = addMul(r1, l3x19, l3)
+
+			var r2 = mul(l0x2, l2)
+			r2 = addMul(r2, l1, l1)
+			r2 = addMul(r2, l3x38, l4)
+
+			var r3 = mul(l0x2, l3)
+			r3 = addMul(r3, l1x2, l2)
+			r3 = addMul(r3, l4x19, l4)
+
+			var r4 = mul(l0x2, l4)
+			r4 = addMul(r4, l1x2, l3)
+			r4 = addMul(r4, l2, l2)
+
+			// As in reduce128.
+			val c0 = shiftRightBy51(r0)
+			val c1 = shiftRightBy51(r1)
+			val c2 = shiftRightBy51(r2)
+			val c3 = shiftRightBy51(r3)
+			val c4 = shiftRightBy51(r4)
+			val rr0 = (r0.lo & maskLow51Bits) + mul19(c4)
+			val rr1 = (r1.lo & maskLow51Bits) + c0
+			val rr2 = (r2.lo & maskLow51Bits) + c1
+			val rr3 = (r3.lo & maskLow51Bits) + c2
+			val rr4 = (r4.lo & maskLow51Bits) + c3
+			l0 = (rr0 & maskLow51Bits) + mul19(rr4 >> 51)
+			l1 = (rr1 & maskLow51Bits) + (rr0 >> 51)
+			l2 = (rr2 & maskLow51Bits) + (rr1 >> 51)
+			l3 = (rr3 & maskLow51Bits) + (rr2 >> 51)
+			l4 = (rr4 & maskLow51Bits) + (rr3 >> 51)
+		}
+		self.l0 = l0
+		self.l1 = l1
+		self.l2 = l2
+		self.l3 = l3
+		self.l4 = l4
+	}
+
+	// mul32 sets self = a * y.
+	pub mut fn mul32(a *Element, y u32) {
+		val x0lo, x0hi = mul51(a.l0, y)
+		val x1lo, x1hi = mul51(a.l1, y)
+		val x2lo, x2hi = mul51(a.l2, y)
+		val x3lo, x3hi = mul51(a.l3, y)
+		val x4lo, x4hi = mul51(a.l4, y)
+		// The hi parts are at most 32 bits, plus any excess, so there is no
+		// need to propagate carries.
+		self.l0 = x0lo + 19 * x4hi
+		self.l1 = x1lo + x0hi
+		self.l2 = x2lo + x1hi
+		self.l3 = x3lo + x2hi
+		self.l4 = x4lo + x3hi
+	}
+
+	// invert sets self = 1/z, or zero if z is zero.
+	pub mut fn invert(z *Element) {
+		// z^(p-2), in 254 squarings and 11 multiplications.
+		var z11 = Element()
+		var t0 = Element()
+		var t1 = Element()
+		var t2 = Element()
+		var t = Element()
+		t1.square(z)          // 2
+		t.square(&t1)         // 4
+		t.square(&t)          // 8
+		t2.mul(&t, z)         // 9
+		z11.mul(&t2, &t1)     // 11
+		t.square(&z11)        // 22
+		t0.mul(&t, &t2)       // 31 = 2^5 - 2^0
+		t.squareN(&t0, 5)     // 2^10 - 2^5
+		t2.mul(&t, &t0)       // 2^10 - 1
+		t.squareN(&t2, 5)     // 2^15 - 2^5
+		t0.mul(&t, &t0)       // 2^15 - 1
+		t.squareN(&t0, 15)    // 2^30 - 2^15
+		t1.mul(&t, &t0)       // 2^30 - 1
+		t.squareN(&t1, 30)    // 2^60 - 2^30
+		t0.mul(&t, &t1)       // 2^60 - 1
+		t.squareN(&t0, 60)    // 2^120 - 2^60
+		t1.mul(&t, &t0)       // 2^120 - 1
+		t.squareN(&t1, 120)   // 2^240 - 2^120
+		t.mul(&t, &t1)        // 2^240 - 1
+		t.squareN(&t, 10)     // 2^250 - 2^10
+		t.mul(&t, &t2)        // 2^250 - 1
+		t.squareN(&t, 5)      // 2^255 - 2^5
+		self.mul(&t, &z11)    // 2^255 - 21
+	}
+
+	// pow22523 sets self = x^((p-5)/8), that is x^(2^252-3).
+	pub mut fn pow22523(x *Element) {
+		var t0 = Element()
+		var t1 = Element()
+		var t2 = Element()
+		t0.square(x)          // x^2
+		t1.mul(x, &t0)        // x^3
+		t0.square(&t1)        // x^6
+		t0.square(&t0)        // x^12
+		t0.mul(&t1, &t0)      // x^15
+		t0.square(&t0)        // x^30
+		t0.mul(x, &t0)        // x^31 = 2^5 - 1
+		t1.squareN(&t0, 5)    // 2^10 - 2^5
+		t1.mul(&t1, &t0)      // 2^10 - 1
+		t2.squareN(&t1, 5)    // 2^15 - 2^5
+		t0.mul(&t2, &t0)      // 2^15 - 1
+		t2.squareN(&t0, 15)   // 2^30 - 2^15
+		t2.mul(&t2, &t0)      // 2^30 - 1
+		t0.squareN(&t2, 30)   // 2^60 - 2^30
+		t0.mul(&t0, &t2)      // 2^60 - 1
+		t2.squareN(&t0, 60)   // 2^120 - 2^60
+		t2.mul(&t2, &t0)      // 2^120 - 1
+		t0.squareN(&t2, 120)  // 2^240 - 2^120
+		t0.mul(&t0, &t2)      // 2^240 - 1
+		t0.squareN(&t0, 10)   // 2^250 - 2^10
+		t0.mul(&t0, &t1)      // 2^250 - 1
+		t0.squareN(&t0, 2)    // 2^252 - 4
+		self.mul(&t0, x)      // 2^252 - 3
+	}
+
+	// sqrtRatio sets self to the non-negative square root of u/v and
+	// returns 1 if u/v is a square. If it isn't, it sets self as section
+	// 4.3 of draft-irtf-cfrg-ristretto255-decaf448-00 says and returns 0.
+	pub mut fn sqrtRatio(u *Element, v *Element) int {
+		var t0 = Element()
+		// r = (u * v^3) * (u * v^7)^((p-5)/8)
+		var v2 = Element()
+		v2.square(v)
+		var uv3 = Element()
+		t0.mul(&v2, v)
+		uv3.mul(u, &t0)
+		var uv7 = Element()
+		t0.square(&v2)
+		uv7.mul(&uv3, &t0)
+		var r = Element()
+		t0.pow22523(&uv7)
+		r.mul(&uv3, &t0)
+
+		var check = Element()
+		t0.square(&r)
+		check.mul(v, &t0) // v * r^2
+
+		var uNeg = Element()
+		uNeg.negate(u)
+		val correctSignSqrt = check.equal(u)
+		val flippedSignSqrt = check.equal(&uNeg)
+		t0.mul(&uNeg, &sqrtM1)
+		val flippedSignSqrtI = check.equal(&t0)
+
+		// r = r * sqrt(-1) if the sign was flipped
+		var rPrime = Element()
+		rPrime.mul(&r, &sqrtM1)
+		r.select(&rPrime, &r, flippedSignSqrt | flippedSignSqrtI)
+		self.absolute(&r) // the non-negative root
+		return correctSignSqrt | flippedSignSqrt
+	}
+
+	// select sets self = a if cond is 1 and b if cond is 0, in constant
+	// time.
+	pub mut fn select(a *Element, b *Element, cond int) {
+		val m = mask64Bits(cond)
+		self.l0 = (m & a.l0) | (^m & b.l0)
+		self.l1 = (m & a.l1) | (^m & b.l1)
+		self.l2 = (m & a.l2) | (^m & b.l2)
+		self.l3 = (m & a.l3) | (^m & b.l3)
+		self.l4 = (m & a.l4) | (^m & b.l4)
+	}
+
+	// swap exchanges self and u if cond is 1, and leaves them if cond is
+	// 0, in constant time.
+	pub mut fn swap(u *Element, cond int) {
+		val m = mask64Bits(cond)
+		var t = m & (self.l0 ^ u.l0)
+		self.l0 ^= t
+		u.l0 ^= t
+		t = m & (self.l1 ^ u.l1)
+		self.l1 ^= t
+		u.l1 ^= t
+		t = m & (self.l2 ^ u.l2)
+		self.l2 ^= t
+		u.l2 ^= t
+		t = m & (self.l3 ^ u.l3)
+		self.l3 ^= t
+		u.l3 ^= t
+		t = m & (self.l4 ^ u.l4)
+		self.l4 ^= t
+		u.l4 ^= t
+	}
+
+	// absolute sets self = |u|.
+	pub mut fn absolute(u *Element) {
+		var neg = Element()
+		neg.negate(u)
+		self.select(&neg, u, u.isNegative())
+	}
+
+	// bytes returns the canonical 32-byte little-endian encoding.
+	pub fn bytes() [32]u8 {
+		var t = self
+		t.reduce()
+		// Pack the five 51-bit limbs into four 64-bit words.
+		var out [32]u8
+		byteorder.putLe64(out[0:], t.l1 << 51 | t.l0)
+		byteorder.putLe64(out[8:], t.l2 << (102 - 64) | t.l1 >> (64 - 51))
+		byteorder.putLe64(out[16:], t.l3 << (153 - 128) | t.l2 >> (128 - 102))
+		byteorder.putLe64(out[24:], t.l4 << (204 - 192) | t.l3 >> (192 - 153))
+		return out
+	}
+
+	// equal returns 1 if self and u are the same element, and 0 otherwise.
+	pub fn equal(u *Element) int {
+		val a = self.bytes()
+		val b = u.bytes()
+		return switch { case subtle.equal(a[:], b[:]): 1; default: 0 }
+	}
+
+	// isNegative returns 1 if self is negative (odd), and 0 otherwise.
+	pub fn isNegative() int {
+		val b = self.bytes()
+		return int(b[0] & 1)
+	}
+
+	// isZero returns 1 if self is zero, and 0 otherwise.
+	pub fn isZero() int {
+		val z = Element()
+		return self.equal(&z)
+	}
+
+	// reduce reduces self fully modulo p.
+	mut fn reduce() {
+		self.carryPropagate()
+		// Now self < 2^255 + 2^13 * 19, but it should be below 2^255 - 19.
+		// If self >= 2^255 - 19, then self + 19 >= 2^255 and carries out
+		// of the top limb: c is 1 then, 0 otherwise.
+		var c = (self.l0 + 19) >> 51
+		c = (self.l1 + c) >> 51
+		c = (self.l2 + c) >> 51
+		c = (self.l3 + c) >> 51
+		c = (self.l4 + c) >> 51
+		// Subtracting p is adding 19 and dropping 2^255.
+		self.l0 += 19 * c
+		self.l1 += self.l0 >> 51
+		self.l0 &= maskLow51Bits
+		self.l2 += self.l1 >> 51
+		self.l1 &= maskLow51Bits
+		self.l3 += self.l2 >> 51
+		self.l2 &= maskLow51Bits
+		self.l4 += self.l3 >> 51
+		self.l3 &= maskLow51Bits
+		self.l4 &= maskLow51Bits
+	}
+
+	// carryPropagate brings the limbs below 2^52 again.
+	mut fn carryPropagate() {
+		val l0 = self.l0
+		self.l0 = (self.l0 & maskLow51Bits) + mul19(self.l4 >> 51)
+		self.l4 = (self.l4 & maskLow51Bits) + (self.l3 >> 51)
+		self.l3 = (self.l3 & maskLow51Bits) + (self.l2 >> 51)
+		self.l2 = (self.l2 & maskLow51Bits) + (self.l1 >> 51)
+		self.l1 = (self.l1 & maskLow51Bits) + (l0 >> 51)
+	}
+
+	// reduce128 sets self from the 128-bit column sums of a product.
+	mut fn reduce128(r0 U128, r1 U128, r2 U128, r3 U128, r4 U128) {
+		// Each r is below 2^115: shift the top bits into the next column
+		// (r4's into r0, times 19), leaving limbs below 2^51 + 2^64 * 19.
+		val c0 = shiftRightBy51(r0)
+		val c1 = shiftRightBy51(r1)
+		val c2 = shiftRightBy51(r2)
+		val c3 = shiftRightBy51(r3)
+		val c4 = shiftRightBy51(r4)
+		val rr0 = (r0.lo & maskLow51Bits) + mul19(c4)
+		val rr1 = (r1.lo & maskLow51Bits) + c0
+		val rr2 = (r2.lo & maskLow51Bits) + c1
+		val rr3 = (r3.lo & maskLow51Bits) + c2
+		val rr4 = (r4.lo & maskLow51Bits) + c3
+		// One more carry brings them below 2^52.
+		self.l0 = (rr0 & maskLow51Bits) + mul19(rr4 >> 51)
+		self.l1 = (rr1 & maskLow51Bits) + (rr0 >> 51)
+		self.l2 = (rr2 & maskLow51Bits) + (rr1 >> 51)
+		self.l3 = (rr3 & maskLow51Bits) + (rr2 >> 51)
+		self.l4 = (rr4 & maskLow51Bits) + (rr3 >> 51)
+	}
+}
+
+const maskLow51Bits u64 = (1 << 51) - 1
+
+// one returns 1.
+pub fn one() Element { return Element(1, 0, 0, 0, 0) }
+
+// fromBytes returns the element with 32-byte little-endian encoding x,
+// or None if x isn't 32 bytes long.
+//
+// As RFC 7748 says, the top bit of the last byte is ignored, and
+// non-canonical values (2^255-19 to 2^255-1) are accepted, as most
+// Ed25519 implementations do.
+pub fn fromBytes(x []u8) Option<Element> {
+	if len(x) != 32 {
+		return None
+	}
+	return Some(Element(
+		byteorder.le64(x[0:8]) & maskLow51Bits,           // bits 0:51
+		(byteorder.le64(x[6:14]) >> 3) & maskLow51Bits,   // bits 51:102
+		(byteorder.le64(x[12:20]) >> 6) & maskLow51Bits,  // bits 102:153
+		(byteorder.le64(x[19:27]) >> 1) & maskLow51Bits,  // bits 153:204
+		(byteorder.le64(x[24:32]) >> 12) & maskLow51Bits, // bits 204:255
+	))
+}
+
+// fromArray is fromBytes for a [32]u8, which can't fail.
+pub fn fromArray(x [32]u8) Element { return fromBytes(x[:]).expect("32 bytes") }
+
+// sqrtM1 is 2^((p-1)/4), whose square is -1 (Euler's criterion).
+var sqrtM1 = Element(1718705420411056, 234908883556509, 2233514472574048, 2117202627021982, 765476049583133)
+
+// mask64Bits returns all ones if cond is 1, and 0 if it is 0.
+fn mask64Bits(cond int) u64 { return ^(u64(cond) - 1) }
+
+// mul51 returns lo + hi * 2^51 = a * b.
+fn mul51(a u64, b u32) (u64, u64) {
+	val mh, ml = bits.mul64(a, u64(b))
+	return ml & maskLow51Bits, (mh << 13) | (ml >> 51)
+}
+
+// A 128-bit product.
+struct U128 {
+	lo u64
+	hi u64
+}
+
+fn mul(a u64, b u64) U128 {
+	val hi, lo = bits.mul64(a, b)
+	return U128(lo, hi)
+}
+
+// addMul returns v + a * b.
+fn addMul(v U128, a u64, b u64) U128 {
+	val hi, lo = bits.mul64(a, b)
+	val lo2, c = bits.add64(lo, v.lo, 0)
+	val hi2, _ = bits.add64(hi, v.hi, c)
+	return U128(lo2, hi2)
+}
+
+// mul19 returns v * 19.
+fn mul19(v u64) u64 { return v + ((v + (v << 3)) << 1) }
+
+fn shiftRightBy51(a U128) u64 { return (a.hi << (64 - 51)) | (a.lo >> 51) }
