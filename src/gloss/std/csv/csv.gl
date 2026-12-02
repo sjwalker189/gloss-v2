@@ -16,11 +16,9 @@ package csv
 
 import (
 	"codec"
-	"golang/encoding/csv" as gocsv
-	"golang/errors"
-	"golang/io" as goio
 	"golang/strconv"
 	"io"
+	"strings"
 )
 
 // Where a row didn't fit, or the file wasn't CSV: paths start with the
@@ -31,33 +29,157 @@ fn options() codec.Options {
 	return codec.Options(format: "csv", strict: false, fromText: true)
 }
 
-// records returns the rows of r as lists of cells.
+// records returns the rows of r as lists of cells. Empty lines are
+// skipped; a cell in double quotes can hold separators, line breaks and
+// doubled quotes ("").
 pub fn records(r io.Reader, separator rune = ',') Stream<List<string>, Error> {
 	return stream<List<string>, Error>(yield => {
-		val cr = gocsv.newReader(io.toGoReader(r))
-		cr.Comma = separator
-		cr.FieldsPerRecord = -1
+		var p = Parser(r: io.bufferedReader(r), sep: separator, line: 1, col: 0, peeked: None)
 		for {
-			val rec, err = cr.read()
-			if err == goio.EOF {
-				return None
-			}
-			if err != nil {
-				return Some(syntaxError(err))
-			}
-			if !yield(List(rec)) {
-				return None
+			match p.record() {
+				Ok(Some(rec)) => {
+					if !yield(rec) {
+						return None
+					}
+				},
+				Ok(None) => return None,
+				Err(e) => return Some(e),
 			}
 		}
 	})
 }
 
-fn syntaxError(err error) Error {
-	var pe *gocsv.ParseError = nil
-	if errors.as(err, &pe) {
-		return Error.Syntax(pe.Line, pe.Column, pe.Err.error())
+// A Parser reads records a character at a time.
+struct Parser {
+	r      *io.BufferedReader
+	sep    rune
+	line   int // of the next character
+	col    int // characters read on the line
+	peeked ?rune
+
+	// next returns the next character, with "\r\n" read as "\n".
+	mut fn next() Result<Option<rune>, Error> {
+		if val Some(c) = self.peeked {
+			self.peeked = None
+			return Ok(Some(self.advance(c)))
+		}
+		val c = match self.byte()? {
+			Some(c) => c,
+			None => return Ok(None),
+		}
+		if c == '\r' {
+			match self.byte()? {
+				Some('\n') => return Ok(Some(self.advance('\n'))),
+				Some(d) => self.peeked = Some(d),
+				None => {},
+			}
+		}
+		return Ok(Some(self.advance(c)))
 	}
-	return Error.Invalid("", err.error())
+
+	mut fn advance(c rune) rune {
+		if c == '\n' {
+			self.line++
+			self.col = 0
+		} else {
+			self.col++
+		}
+		return c
+	}
+
+	// peek returns the next character without reading it.
+	mut fn peek() Result<Option<rune>, Error> {
+		if self.peeked.isNone() {
+			self.peeked = self.byte()?
+		}
+		return Ok(self.peeked)
+	}
+
+	mut fn byte() Result<Option<rune>, Error> {
+		var b = make([]u8, 1)
+		return match self.r.read(b) {
+			Ok(Some(_)) => Ok(Some(rune(b[0]))),
+			Ok(None) => Ok(None),
+			Err(e) => Err(Error.Invalid("", e.error())),
+		}
+	}
+
+	// record reads a record: None at the end of the data.
+	mut fn record() Result<Option<List<string>>, Error> {
+		// Skip empty lines.
+		for {
+			val c = self.peek()?
+			if c.isNone() {
+				return Ok(None)
+			}
+			if c != Some('\n') && c != Some('\r') {
+				break
+			}
+			_ = self.next()?
+		}
+		var cells List<string> = []
+		for {
+			val cell, more = self.cell()?
+			cells.push(cell)
+			if !more {
+				return Ok(Some(cells))
+			}
+		}
+		return Ok(None)
+	}
+
+	// cell reads a cell and the separator or line end after it, and
+	// reports whether another cell of the record follows.
+	mut fn cell() Result<(string, bool), Error> {
+		var b []u8
+		if self.peek()? == Some('"') {
+			_ = self.next()?
+			for {
+				match self.next()? {
+					None => return Err(Error.Syntax(self.line, self.col + 1, errQuote)),
+					Some('"') => {
+						match self.peek()? {
+							Some('"') => {
+								_ = self.next()?
+								b = append(b, '"')
+							},
+							Some(c) if c == self.sep => {
+								_ = self.next()?
+								return Ok((string(b), true))
+							},
+							Some('\n') | Some('\r') => {
+								_ = self.next()?
+								return Ok((string(b), false))
+							},
+							None => return Ok((string(b), false)),
+							Some(_) => return Err(Error.Syntax(self.line, self.col + 1, errQuote)),
+						}
+					},
+					Some(c) => b = appendRune(b, c),
+				}
+			}
+		}
+		for {
+			match self.next()? {
+				None | Some('\n') => return Ok((string(b), false)),
+				Some(c) if c == self.sep => return Ok((string(b), true)),
+				Some('"') => return Err(Error.Syntax(self.line, self.col, errBareQuote)),
+				Some(c) => b = appendRune(b, c),
+			}
+		}
+		return Ok(("", false))
+	}
+}
+
+const errQuote = `extraneous or missing " in quoted-field`
+const errBareQuote = `bare " in non-quoted-field`
+
+// appendRune appends c: a byte as read, or a separator rune as UTF-8.
+fn appendRune(b []u8, c rune) []u8 {
+	if c < 0x100 {
+		return append(b, u8(c))
+	}
+	return append(b, []u8(string(c))...)
 }
 
 // read returns the rows of r as values of T.
@@ -101,25 +223,45 @@ pub fn read<T any>(r io.Reader, header bool = true, separator rune = ',') Stream
 // write writes rows to w, as a header row of the fields' names (unless
 // header is false) and a row per value.
 pub fn write<T any>(w io.Writer, rows Seq<T>, header bool = true, separator rune = ',') Result<void, io.Error> {
-	val cw = gocsv.newWriter(io.toGoWriter(w))
-	cw.Comma = separator
+	var out = io.buffered(w)
 	if header {
-		cw.write(codec.fieldNames<T>(options()).slice())
+		io.write(out, rowText(codec.fieldNames<T>(options()), separator))?
 	}
 	for v in rows {
-		var cells []string
+		var cells List<string> = []
 		if val codec.Value.Object(entries) = codec.encode(v, options()) {
 			for e in entries {
-				cells = append(cells, cellText(e.1))
+				cells.push(cellText(e.1))
 			}
 		}
-		cw.write(cells)
+		io.write(out, rowText(cells, separator))?
 	}
-	cw.flush()
-	if val err = cw.error(); err != nil {
-		return Err(io.fromGoError(err))
+	return out.flush()
+}
+
+// rowText returns cells as a line of CSV.
+fn rowText(cells List<string>, separator rune) string {
+	var line = ""
+	for i, c in cells {
+		if i > 0 {
+			line += string(separator)
+		}
+		line += quoted(c, separator)
 	}
-	return Ok()
+	return line + "\n"
+}
+
+// quoted returns the cell in double quotes when it needs them: when it
+// holds the separator, a quote or a line break, or starts with a space.
+fn quoted(cell string, separator rune) string {
+	if cell == "" {
+		return cell
+	}
+	val needs = cell == `\.` || strings.containsRune(cell, separator) || strings.containsAny(cell, "\"\r\n") || cell[0] == ' ' || cell[0] == '\t'
+	if !needs {
+		return cell
+	}
+	return `"` + strings.replaceAll(cell, `"`, `""`) + `"`
 }
 
 fn cellText(v codec.Value) string {
