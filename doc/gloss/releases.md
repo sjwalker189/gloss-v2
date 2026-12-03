@@ -61,3 +61,9 @@ the tag without `bootstrap-`), `gloss-bootstrap-<os>-<arch>.tar.gz` and
   toolchain takes no more than 10% longer than with the bootstrap
   release's;
 - the tests (`misc/gloss/testgloss`, `gloss test ./gloss/... ./cmd/glossc/...`).
+
+Some golden files are per architecture (`gloss/std/math`'s
+`testdata/*-amd64.golden`): run the workflow by hand with
+`record-golden` (`gh workflow run ci.yml -f record-golden=true`) to
+record them on CI's machines, then take them from the run's
+`golden-<platform>` artifact.
