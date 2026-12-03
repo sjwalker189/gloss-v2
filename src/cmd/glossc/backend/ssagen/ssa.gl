@@ -18,6 +18,7 @@ import (
 	"internal/buildcfg"
 	"internal/goexperiment"
 	"internal/runtime/gc"
+	"math"
 	"golang/os"
 	"path/filepath"
 	"slices"
@@ -2577,6 +2578,11 @@ struct StateImpl {
 			val et = types.floatForComplex(tt)
 			v_ = self.conv(n, v_, ft, et)
 			return self.newValue2(ssa.opComplexMake, tt, v_, self.zeroVal(et))
+		}
+
+		if ft.isFloat() && tt.isInteger() && !self.softFloat &&
+			(arch.linkArch.family == sys.arm64 || arch.linkArch.family == sys.amd64) {
+			return self.floatToIntSat(v_, ft, tt)
 		}
 
 		if ft.isFloat() || tt.isFloat() {
@@ -5749,6 +5755,125 @@ struct StateImpl {
 		return self.variable(n, n.Type())
 	}
 
+	// floatToIntSat converts the float x to the integer type tt the way
+	// every Gloss target does: a value too big for tt gives tt's maximum,
+	// one too small gives its minimum, NaN gives 0, and anything else
+	// truncates toward zero. Out-of-range results are fixed up with
+	// conditional selects keyed on comparisons that are false for every
+	// in-range value, so in-range conversions stay branch-free.
+	mut fn floatToIntSat(x *ssa.Value, ft, tt *types.Type) *ssa.Value {
+		val c = satConvFor(ft, tt)
+		val bits = int(tt.size() * 8)
+		val tBool = types.types[types.tbool]
+
+		if arch.linkArch.family == sys.arm64 {
+			// FCVTZS and FCVTZU saturate to 32 or 64 bits and give 0 for
+			// NaN; narrower results clamp the 32-bit one.
+			if bits >= 32 {
+				return self.newValue1(c.cvt, tt, x)
+			}
+			val it = c.it
+			var r = self.newValue1(c.cvt, it, x)
+			val hi = self.satConst(it, c.max)
+			if tt.isSigned() {
+				val lo = self.satConst(it, -c.max - 1)
+				r = self.newValue3(ssa.opCondSelect, it, hi, r, self.newValue2(ssa.opLess32, tBool, hi, r))
+				r = self.newValue3(ssa.opCondSelect, it, lo, r, self.newValue2(ssa.opLess32, tBool, r, lo))
+				return self.newValue1(c.trunc, tt, r)
+			}
+			r = self.newValue3(ssa.opCondSelect, it, hi, r, self.newValue2(ssa.opLess32U, tBool, hi, r))
+			return self.newValue1(c.trunc, tt, r)
+		}
+
+		// amd64: CVTTSS2SL, CVTTSD2SQ and the like give the "integer
+		// indefinite" value, the minimum, for NaN and out-of-range values.
+		if !tt.isSigned() && bits == 64 {
+			return self.floatToUint64Sat(c, x, ft, tt)
+		}
+		val it = c.it
+		var r = self.newValue1(c.cvt, it, x)
+		if tt.isSigned() {
+			// Too big: the maximum. Too small already gives the minimum
+			// at 32 and 64 bits; narrower results clamp to it.
+			r = self.newValue3(ssa.opCondSelect, it, self.satConst(it, c.max), r,
+				self.newValue2(c.leqf, tBool, self.satFloat(ft, c.limit), x))
+			if bits < 32 {
+				val lo = self.satConst(it, -c.max - 1)
+				r = self.newValue3(ssa.opCondSelect, it, lo, r, self.newValue2(ssa.opLess32, tBool, r, lo))
+			}
+			r = self.newValue3(ssa.opCondSelect, it, self.satConst(it, 0), r, self.newValue2(c.neqf, tBool, x, x))
+			return self.newValue1(c.trunc, tt, r)
+		}
+		// Unsigned, at most 32 bits: the conversion is to a wider signed
+		// integer that holds every in-range value. A negative result
+		// (from a negative value, or the indefinite value for NaN and
+		// huge values) gives 0, then values from 2^bits up the maximum.
+		val zero = self.satConst(it, 0)
+		r = self.newValue3(ssa.opCondSelect, it, zero, r, self.newValue2(c.lt, tBool, r, zero))
+		r = self.newValue3(ssa.opCondSelect, it, self.satConst(it, c.max), r,
+			self.newValue2(c.leqf, tBool, self.satFloat(ft, c.limit), x))
+		return self.newValue1(c.trunc, tt, r)
+	}
+
+	// floatToUint64Sat is floatToIntSat to a 64-bit unsigned integer on
+	// amd64. Below 2^63, the likely case, a signed conversion is exact
+	// and a negative result becomes 0. Otherwise the value less 2^63 is
+	// converted and its top bit set; values from 2^64 up give the
+	// maximum and NaN gives 0.
+	mut fn floatToUint64Sat(c SatConv, x *ssa.Value, ft, tt *types.Type) *ssa.Value {
+		val tBool = types.types[types.tbool]
+		val resVar = ssaMarker("f2u64")
+
+		val cutoff = self.satFloat(ft, 9223372036854775808.0)
+		val cmp = self.newValue2(c.ltf, tBool, x, cutoff)
+		val b = self.endBlock()
+		b.kind = ssa.blockIf
+		b.setControl(cmp)
+		b.likely = ssa.branchLikely
+
+		val bThen = self.f.newBlock(ssa.blockPlain)
+		val bElse = self.f.newBlock(ssa.blockPlain)
+		val bAfter = self.f.newBlock(ssa.blockPlain)
+
+		b.addEdgeTo(bThen)
+		self.startBlock(bThen)
+		val a = self.newValue1(c.cvt, tt, x)
+		val zero = self.constInt64(tt, 0)
+		self.vars[resVar] = self.newValue3(ssa.opCondSelect, tt, zero, a, self.newValue2(ssa.opLess64, tBool, a, zero))
+		self.endBlock().addEdgeTo(bAfter)
+
+		b.addEdgeTo(bElse)
+		self.startBlock(bElse)
+		val y = self.newValue1(c.cvt, tt, self.newValue2(c.subf, ft, x, cutoff))
+		var r = self.newValue2(ssa.opOr64, tt, y, self.constInt64(tt, -1 << 63))
+		r = self.newValue3(ssa.opCondSelect, tt, self.constInt64(tt, -1), r,
+			self.newValue2(c.leqf, tBool, self.satFloat(ft, c.limit), x))
+		r = self.newValue3(ssa.opCondSelect, tt, zero, r, self.newValue2(c.neqf, tBool, x, x))
+		self.vars[resVar] = r
+		self.endBlock().addEdgeTo(bAfter)
+
+		self.startBlock(bAfter)
+		val res = self.variable(resVar, tt)
+		delete(self.vars, resVar)
+		return res
+	}
+
+	// satConst is the integer constant v of the 32- or 64-bit type t.
+	mut fn satConst(t *types.Type, v i64) *ssa.Value {
+		if t.size() == 8 {
+			return self.constInt64(t, v)
+		}
+		return self.constInt32(t, i32(v))
+	}
+
+	// satFloat is the constant v of ft's float type.
+	mut fn satFloat(ft *types.Type, v f64) *ssa.Value {
+		if ft.size() == 4 {
+			return self.constFloat32(types.types[types.tfloat32], v)
+		}
+		return self.constFloat64(types.types[types.tfloat64], v)
+	}
+
 	// dottype generates SSA for a type assertion node.
 	// commaok indicates whether to panic or return a bool.
 	// If commaok is false, resok will be nil.
@@ -6869,6 +6994,79 @@ var f64_u32 = F2uCvtTab(
 	cutoff:     1 << 31,
 )
 
+// SatConv is how floatToIntSat converts one float type to one integer type.
+struct SatConv {
+	cvt   ssa.Op      // the hardware conversion
+	it    *types.Type // its result type
+	trunc ssa.Op      // from it to the destination
+	lt    ssa.Op      // signed less-than on it
+	ltf   ssa.Op      // less-than on the float
+	leqf  ssa.Op      // less-or-equal on the float
+	neqf  ssa.Op      // not-equal on the float
+	subf  ssa.Op      // subtraction on the float
+	limit f64         // the least float above the range: 2^(bits-1) signed, 2^bits unsigned
+	max   i64         // the destination's maximum
+}
+
+fn satConvFor(ft, tt *types.Type) SatConv {
+	val arm64 = arch.linkArch.family == sys.arm64
+	val bits = int(tt.size() * 8)
+	val signed = tt.isSigned()
+	var c = SatConv(
+		cvt: ssa.opCvt64Fto32,
+		it: types.types[types.tint32],
+		trunc: ssa.opCopy,
+		lt: ssa.opLess32,
+		ltf: ssa.opLess64F,
+		leqf: ssa.opLeq64F,
+		neqf: ssa.opNeq64F,
+		subf: ssa.opSub64F,
+	)
+	if signed {
+		c.limit = math.ldexp(1, bits - 1)
+		c.max = i64(1) << (bits - 1) - 1
+	} else {
+		c.limit = math.ldexp(1, bits)
+		c.max = i64(u64(1) << bits - 1)
+	}
+	if bits == 64 || (!signed && bits == 32 && !arm64) {
+		// 64-bit results, and on amd64 32-bit unsigned ones, come from
+		// a 64-bit signed (or on arm64 unsigned) conversion.
+		c.cvt = ssa.opCvt64Fto64
+		c.it = types.types[types.tint64]
+		c.lt = ssa.opLess64
+		if bits == 64 {
+			c.it = tt
+		} else {
+			c.trunc = ssa.opTrunc64to32
+		}
+		if arm64 && !signed {
+			c.cvt = ssa.opCvt64Fto64U
+		}
+	} else if arm64 && !signed {
+		c.cvt = ssa.opCvt64Fto32U
+		c.it = types.types[types.tuint32]
+	}
+	if bits == 8 {
+		c.trunc = ssa.opTrunc32to8
+	} else if bits == 16 {
+		c.trunc = ssa.opTrunc32to16
+	}
+	if ft.size() == 4 {
+		c.ltf, c.leqf, c.neqf, c.subf = ssa.opLess32F, ssa.opLeq32F, ssa.opNeq32F, ssa.opSub32F
+		switch c.cvt {
+		case ssa.opCvt64Fto32:
+			c.cvt = ssa.opCvt32Fto32
+		case ssa.opCvt64Fto64:
+			c.cvt = ssa.opCvt32Fto64
+		case ssa.opCvt64Fto32U:
+			c.cvt = ssa.opCvt32Fto32U
+		case ssa.opCvt64Fto64U:
+			c.cvt = ssa.opCvt32Fto64U
+		}
+	}
+	return c
+}
 
 // Branch is an unresolved branch.
 pub struct Branch {
