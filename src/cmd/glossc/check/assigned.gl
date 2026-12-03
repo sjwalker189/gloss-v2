@@ -1,0 +1,372 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package check
+
+// Definite assignment. A local variable declared without a value whose
+// type has no meaningful zero value (a Result, a union without nil) must
+// be assigned on every path before it is read:
+//
+//	var r Result<int, error>
+//	if ok { r = Ok(1) }
+//	use(r) // error: r may be read before it is assigned
+//
+// The analysis runs over a function's body after it is checked, for the
+// variables localValue collected (Checker.unassigned). A state is the set
+// of those variables certainly assigned, as bits (the first 64); the
+// state of code that can't be reached is every bit (daDead). It is
+// conservative where that is simple: a loop's body may not run, a
+// switch without default may match no case, and a closure (or a block in
+// an expression) reads the variables it uses when it is created, its
+// assignments counting only inside it.
+
+import (
+	"../ast"
+	"../cst"
+	"../syntax"
+	"../types"
+)
+
+const daDead = ^u64(0)
+
+// needsAssignment reports whether a local of type t declared without a
+// value must be assigned before it is read.
+fn needsAssignment(t types.Type) bool {
+	if types.isResult(t) {
+		return true
+	}
+	if types.isTypeParam(t) {
+		return false
+	}
+	if val u, ok = t.underlying().(*types.Union); ok {
+		return !u.hasNil
+	}
+	return false
+}
+
+extend Checker {
+	// checkAssigned reports the reads of the variables of
+	// self.unassigned, in body, before they are certainly assigned.
+	mut fn checkAssigned(body ast.Block) {
+		self.daIndex = {}
+		self.daReported = 0
+		self.daBreaks = nil
+		for i, v in self.unassigned {
+			if i < 64 {
+				self.daIndex[v] = i
+			}
+		}
+		self.daStmts(body.stmts(), 0)
+	}
+
+	// daBit returns the bit of the variable a name token denotes or
+	// declares, or 0.
+	mut fn daBit(t cst.SyntaxToken, def bool) u64 {
+		if t.kind() != syntax.TokenKind.Ident && t.kind() != syntax.TokenKind.TypeIdent {
+			return 0
+		}
+		val k = self.keyOfTok(t)
+		val o = switch { case def: self.info.defs.get(k); default: self.info.uses.get(k) }
+		if val Some(obj) = o {
+			if val v, ok = obj.(*types.Var); ok {
+				if val Some(i) = self.daIndex.get(v) {
+					return u64(1) << u64(i)
+				}
+			}
+		}
+		return 0
+	}
+
+	// daRead reports t if it reads a variable not assigned in state s.
+	mut fn daRead(t cst.SyntaxToken, s u64) {
+		val b = self.daBit(t, false)
+		if b == 0 || s & b != 0 || self.daReported & b != 0 {
+			return
+		}
+		self.daReported |= b
+		var what = "a union variable without nil"
+		if val Some(obj) = self.info.uses.get(self.keyOfTok(t)) {
+			if types.isResult(obj.objType()) {
+				what = "a Result variable"
+			}
+		}
+		self.errorTok(t, `${t.text()} may be read before it is assigned: ${what} declared without a value has no zero value to read; assign it on every path before this, or give it a value where it is declared`)
+	}
+
+	// daScan checks the reads of the names in n, in state s. Statements
+	// and blocks in it (a closure's body, a match arm's) are followed
+	// from s, their assignments counting only inside them.
+	mut fn daScan(n cst.Node, s u64) {
+		for el in n.elements() {
+			match el {
+				ChildToken(t) => self.daRead(t, s),
+				ChildNode(c) => {
+					val st = switch { case c.kind() == cst.NodeKind.Block: ast.stmt(c); default: stmtNode(c) }
+					if val Some(x) = st {
+						self.daStmt(x, s)
+					} else {
+						self.daScan(c, s)
+					}
+				},
+			}
+		}
+	}
+
+	mut fn daStmts(list List<ast.Stmt>, in u64) u64 {
+		var s = in
+		for st in list {
+			s = self.daStmt(st, s)
+			if terminates([st]) {
+				s = daDead
+			}
+		}
+		return s
+	}
+
+	// daStmt returns the state after st, given the state s before it.
+	mut fn daStmt(st ast.Stmt, s u64) u64 {
+		match st {
+			Block(b) => {
+				return self.daStmts(b.stmts(), s)
+			},
+			Expr(e) => {
+				if val Some(ast.Expr.Match(m)) = e.expr() {
+					return self.daMatch(m, s)
+				}
+				self.daScan(e.syntax(), s)
+				return s
+			},
+			Assign(a) => {
+				return self.daAssign(a, s)
+			},
+			If(i) => {
+				return self.daIf(i, s)
+			},
+			For(f) => {
+				return self.daFor(f, s)
+			},
+			Switch(sw) => {
+				var s1 = s
+				if val Some(init) = sw.init() {
+					s1 = self.daStmt(init, s1)
+				}
+				if val Some(x) = sw.subject() {
+					self.daScan(x.syntax(), s1)
+				}
+				return self.daCases(sw.cases(), s1, false)
+			},
+			Select(sel) => {
+				return self.daCases(sel.cases(), s, true)
+			},
+			Return(r) => {
+				self.daScan(r.syntax(), s)
+				return daDead
+			},
+			Break(j) => {
+				if isSome(j.label()) {
+					for i, b in self.daBreaks {
+						self.daBreaks[i] = b & s
+					}
+				} else if len(self.daBreaks) > 0 {
+					val top = len(self.daBreaks) - 1
+					self.daBreaks[top] = self.daBreaks[top] & s
+				}
+				return daDead
+			},
+			Continue(_) => {
+				return daDead
+			},
+			Goto(_) => {
+				return daDead
+			},
+			Unsafe(u) => {
+				if val Some(b) = u.body() {
+					return self.daStmts(b.stmts(), s)
+				}
+				return s
+			},
+			Labeled(l) => {
+				if val Some(inner) = l.stmt() {
+					return self.daStmt(inner, s)
+				}
+				return s
+			},
+			Decl(d) => {
+				self.daScan(d.syntax(), s)
+				// A variable declared (again, in a loop) is unassigned.
+				var out = s
+				if val ast.Decl.Var(vd) = d {
+					for n in vd.names() {
+						out = out & ^self.daBit(n, true)
+					}
+				}
+				return out
+			},
+			_ => {
+				self.daScan(st.syntax(), s)
+				return s
+			},
+		}
+	}
+
+	mut fn daAssign(a ast.AssignStmt, s u64) u64 {
+		for v in a.values() {
+			self.daScan(v.syntax(), s)
+		}
+		var isSet = false
+		if val Some(op) = a.op() {
+			isSet = op.kind() == syntax.TokenKind.Assign
+		}
+		var out = s
+		for t in a.targets() {
+			var b = u64(0)
+			if val ast.Expr.Name(n) = t {
+				if val Some(tok) = n.name() {
+					if isSet {
+						b = self.daBit(tok, false)
+					}
+				}
+			}
+			if b != 0 {
+				out = out | b
+			} else {
+				self.daScan(t.syntax(), s)
+			}
+		}
+		return out
+	}
+
+	mut fn daIf(i ast.IfStmt, s u64) u64 {
+		var s1 = s
+		if val Some(init) = i.init() {
+			s1 = self.daStmt(init, s1)
+		}
+		if val Some(b) = i.binding() {
+			self.daScan(b.syntax(), s1)
+		}
+		if val Some(c) = i.condition() {
+			self.daScan(c.syntax(), s1)
+		}
+		var then = s1
+		if val Some(b) = i.then() {
+			then = self.daStmts(b.stmts(), s1)
+		}
+		var els = s1
+		if val Some(ei) = i.elseIf() {
+			els = self.daIf(ei, s1)
+		} else if val Some(eb) = i.elseBlock() {
+			els = self.daStmts(eb.stmts(), s1)
+		}
+		return then & els
+	}
+
+	// daFor follows a loop: its body may not run, so what it assigns
+	// counts after the loop only for a loop without a condition, left by
+	// break.
+	mut fn daFor(f ast.ForStmt, s u64) u64 {
+		var s1 = s
+		if val Some(init) = f.init() {
+			s1 = self.daStmt(init, s1)
+		}
+		if val Some(c) = f.condition() {
+			self.daScan(c.syntax(), s1)
+		}
+		self.daBreaks.push(daDead)
+		if val Some(b) = f.body() {
+			self.daStmts(b.stmts(), s1)
+		}
+		if val Some(p) = f.post() {
+			self.daStmt(p, s1)
+		}
+		val br = self.daBreaks.pop().unwrap(daDead)
+		if !f.isRange() && isNone(f.condition()) {
+			return br
+		}
+		return s1
+	}
+
+	// daCases follows the cases of a switch or select: after it, a
+	// variable is assigned if every case (and break) assigns it, and a
+	// switch without default may run none.
+	mut fn daCases(cases List<ast.CaseClause>, s u64, isSelect bool) u64 {
+		self.daBreaks.push(daDead)
+		var out = daDead
+		var hasDefault = isSelect
+		for c in cases {
+			var s1 = s
+			if isSelect {
+				if val Some(comm) = c.comm() {
+					s1 = self.daStmt(comm, s1)
+				}
+			} else {
+				for v in c.values() {
+					self.daScan(v.syntax(), s1)
+				}
+				if val Some(g) = c.guard() {
+					self.daScan(g.syntax(), s1)
+				}
+			}
+			if c.isDefault() {
+				hasDefault = true
+			}
+			out = out & self.daStmts(c.body(), s1)
+		}
+		val br = self.daBreaks.pop().unwrap(daDead)
+		out = out & br
+		if !hasDefault {
+			out = out & s
+		}
+		return out
+	}
+
+	// daMatch follows a match statement: it is exhaustive, so after it a
+	// variable is assigned if every arm assigns it.
+	mut fn daMatch(m ast.MatchExpr, s u64) u64 {
+		if val Some(x) = m.subject() {
+			self.daScan(x.syntax(), s)
+		}
+		val arms = m.arms()
+		if len(arms) == 0 {
+			return s
+		}
+		self.daBreaks.push(daDead)
+		var out = daDead
+		for a in arms {
+			if val Some(g) = a.guard() {
+				self.daScan(g.syntax(), s)
+			}
+			match a.body() {
+				Some(.Value(v)) => {
+					self.daScan(v.syntax(), s)
+					if !isPanicCall(v) {
+						out = out & s
+					}
+				},
+				Some(.Statement(st)) => {
+					var o = self.daStmt(st, s)
+					if terminates([st]) {
+						o = daDead
+					}
+					out = out & o
+				},
+				None => {
+					out = out & s
+				},
+			}
+		}
+		val br = self.daBreaks.pop().unwrap(daDead)
+		return out & br
+	}
+}
+
+// stmtNode returns the statement n is, if it is one (not a declaration:
+// a closure's parameters and the like are scanned as they are).
+fn stmtNode(n cst.Node) ?ast.Stmt {
+	switch n.kind() {
+	case cst.NodeKind.ExprStmt, cst.NodeKind.AssignStmt, cst.NodeKind.IfStmt, cst.NodeKind.ForStmt, cst.NodeKind.SwitchStmt, cst.NodeKind.ReturnStmt, cst.NodeKind.IncDecStmt, cst.NodeKind.LabeledStmt, cst.NodeKind.SelectStmt:
+		return ast.stmt(n)
+	default:
+	}
+	return None
+}
