@@ -4,9 +4,9 @@ Gloss changed a great deal on the way to 1.0. This page lists what code
 written for earlier versions needs, in the order the changes were made,
 and which tool rewrites each one.
 
-The migration tools are not in the current toolchain: they did their
-work on the Gloss tree itself and were removed (commit 3c776e2453). They
-ship in the bootstrap releases up to and including
+The tools of sections 1 to 3 are not in the current toolchain (section
+6's is): they did their work on the Gloss tree itself and were removed
+(commit 3c776e2453). They ship in the bootstrap releases up to and including
 `bootstrap-20261129-cf071be399`. To use them, fetch that release and run
 its `glosstool` on your code:
 
@@ -95,3 +95,32 @@ These changes have no tool and are made by hand:
 a Go function's `(T, error)` results still arrive as a `Result`. Both
 are going away before 1.0: use `gloss/std` packages, which are the
 default for every import path they cover.
+
+## 6. Collection types (`glosstool collections`)
+
+The collection types became named generics, and every list and map has
+the collection methods, so nothing wraps them any more.
+
+| Before | After |
+|---|---|
+| `[]T` | `List<T>` |
+| `[N]T` | `Array<T, N>` (`N` is any constant expression) |
+| `[...]T{...}` | `Array<T, _>` (the length comes from the literal) |
+| `map<K, V>` | `Map<K, V>` |
+| `List(xs).filter(p)`, `xs \|> List \|> ...` | `xs.filter(p)`, `xs \|> ...` |
+| `Map(m).get(k)` | `m.get(k)` |
+| `xs.slice()` | `xs` (`slice` still works and returns the list) |
+
+Unlike the earlier passes, this tool is in the current toolchain, and it
+works on the syntax alone, so the code need not type-check:
+
+```sh
+gloss tool glosstool collections .         # list the files that would change
+gloss tool glosstool collections -w .      # rewrite them
+```
+
+A path is a `.gl` file, a `.md` file (its ```` ```gloss ```` blocks) or a
+directory. It leaves `List(x)` and `Map(x)` alone in a package that
+declares its own `List` or `Map`, and it doesn't touch comments. The old
+forms are errors that name the new one: `write List<int>, not []int`,
+`write xs, not List(xs): every list has List's methods`.
