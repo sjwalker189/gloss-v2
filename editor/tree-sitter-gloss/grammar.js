@@ -11,6 +11,8 @@
 /// <reference types="tree-sitter-cli/dsl" />
 // @ts-check
 
+const Go = require("./go");
+
 const terminator = choice(/\n/, ";", "\0");
 
 const PREC = {
@@ -20,7 +22,7 @@ const PREC = {
   arrow: -2,
 };
 
-module.exports = grammar({
+module.exports = grammar(Go, {
   name: "gloss",
 
   // val is a keyword only where a name follows it (src/scanner.c).
@@ -72,6 +74,8 @@ module.exports = grammar({
       [$._expression, $.arrow_parameters],
       [$.literal_value, $.block],
       [$.implicit_length_array_type, $.rest_pattern],
+      [$._expression, $._array_length],
+      [$._expression, $.array_length],
       [$._simple_type, $.union_type],
       [$.type_elem, $.union_type],
       [$.parenthesized_expression, $.tuple_expression],
@@ -486,11 +490,26 @@ module.exports = grammar({
     _element_child: ($) => choice($.element_text, $.element_expression, $.element, $.fragment),
 
     // Type parameters and arguments are written in angle brackets:
-    // fn f<T any>, List<int>, map<K, V>.
+    // fn f<T any>, List<int>, Map<K, V>, Array<u8, 4>.
     type_parameter_list: ($) =>
       seq("<", commaSep1($.type_parameter_declaration), optional(","), ">"),
 
-    type_arguments: ($) => prec.dynamic(2, seq("<", commaSep1($.type_elem), optional(","), ">")),
+    // An Array's length is a constant: Array<u8, 4>, Array<int, N * 2>,
+    // Array<int, _>.
+    type_arguments: ($) =>
+      prec.dynamic(2, seq("<", commaSep1(choice($.type_elem, $._array_length)), optional(","), ">")),
+
+    _array_length: ($) => choice($.int_literal, $.parenthesized_expression, $.array_length),
+
+    // N * 2, 1 << 4: arithmetic, which a > would end.
+    array_length: ($) =>
+      prec.left(
+        seq(
+          choice($.int_literal, $.identifier, $.parenthesized_expression, $.array_length),
+          choice("*", "/", "%", "<<", "+", "-", "&"),
+          choice($.int_literal, $.identifier, $.parenthesized_expression),
+        ),
+      ),
 
     // As in the compiler, a < that can start type arguments does:
     // Option<int>.None, f(a < b, c > (d)).
