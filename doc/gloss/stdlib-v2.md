@@ -38,7 +38,7 @@ by types, and safe defaults.
 | text | done |
 | fs | done, with the Fs interface (host, memory, fromGo for embed.FS) and polling watch |
 | os | done (files in fs, commands in process) |
-| io | done (Reader returns Result<Option<int>, Error>; fromGoReader/toGoWriter bridge the base layer) |
+| io | done (Reader returns Result<Option<int>, Error>; fmt's fprint/fscan and strings.Reader use it; the Go bridge is gone) |
 | time | done |
 | sync | done: Guarded, Atomic, AtomicInt, Lazy, Limit, scope, mapAll, race, withTimeout; Mutex and WaitGroup gone (golang/sync has them) |
 | math, random | done: math.roundTo, clamp, mean, BigInt, Decimal (divWith/roundWith take a Rounding; native, over gloss/std/internal/bignum, which also has modPow, modInverse, gcd and bytes for crypto); random secure by default, seeded via random.withSource |
