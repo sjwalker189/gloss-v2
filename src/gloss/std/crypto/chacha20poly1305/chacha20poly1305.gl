@@ -1,0 +1,306 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package chacha20poly1305 implements the ChaCha20-Poly1305 AEAD (RFC
+// 8439), which encrypts a message and authenticates it and associated
+// data together:
+//
+//	val c = chacha20poly1305.withKey(key)?          // a 32-byte key
+//	val sealed = c.seal(nonce, plaintext, header)   // ciphertext and 16-byte tag
+//	val plain = c.open(nonce, sealed, header)?      // or AuthError if changed
+//
+// A nonce (12 bytes) must never be used twice with the same key. Both
+// ChaCha20 and Poly1305 are constant-time.
+package chacha20poly1305
+
+import (
+	"crypto/internal/byteorder"
+	"crypto/subtle"
+	"math/bits"
+)
+
+// The length of a key in bytes.
+pub const keySize = 32
+
+// The length of a nonce in bytes.
+pub const nonceSize = 12
+
+// The length of the authentication tag in bytes.
+pub const tagSize = 16
+
+// The key was not 32 bytes.
+pub struct KeySizeError {
+	pub size int
+
+	pub fn error() string { return `chacha20poly1305: a key is 32 bytes, not ${self.size}` }
+}
+
+// open was given data that was changed, or sealed with a different key,
+// nonce or associated data.
+pub struct AuthError {
+	pub fn error() string { return "chacha20poly1305: message authentication failed" }
+}
+
+// withKey returns ChaCha20-Poly1305 with key, 32 bytes.
+pub fn withKey(key []u8) Result<Aead, KeySizeError> {
+	if len(key) != keySize {
+		return Err(KeySizeError(len(key)))
+	}
+	var k [8]u32
+	for i in 8 {
+		k[i] = byteorder.le32(key[4 * i:])
+	}
+	return Ok(Aead(k))
+}
+
+// ChaCha20-Poly1305 with a key (from withKey).
+pub struct Aead {
+	key [8]u32
+
+	pub fn nonceSize() int { return nonceSize }
+
+	pub fn overhead() int { return tagSize }
+
+	// seal encrypts and authenticates plaintext, and authenticates data,
+	// and returns the ciphertext followed by the tag.
+	pub fn seal(nonce []u8, plaintext []u8, data []u8) []u8 {
+		return self.appendSeal([], nonce, plaintext, data)
+	}
+
+	// appendSeal is seal appending to dst, which mustn't overlap
+	// plaintext unless it is plaintext[:0].
+	pub fn appendSeal(dst []u8, nonce []u8, plaintext []u8, data []u8) []u8 {
+		if len(nonce) != nonceSize {
+			panic("chacha20poly1305: a nonce is 12 bytes")
+		}
+		val n = len(dst)
+		var out = append(dst, ...plaintext)
+		out = append(out, ...make([]u8, tagSize))
+		val ct = out[n:n + len(plaintext)]
+		self.xorStream(ct, ct, nonce, 1)
+		val tag = self.tag(nonce, ct, data)
+		copy(out[n + len(plaintext):], tag[:])
+		return out
+	}
+
+	// open authenticates sealed (from seal) and data, and returns the
+	// plaintext, or AuthError if either was changed.
+	pub fn open(nonce []u8, sealed []u8, data []u8) Result<[]u8, AuthError> {
+		return self.appendOpen([], nonce, sealed, data)
+	}
+
+	// appendOpen is open appending the plaintext to dst.
+	pub fn appendOpen(dst []u8, nonce []u8, sealed []u8, data []u8) Result<[]u8, AuthError> {
+		if len(nonce) != nonceSize {
+			panic("chacha20poly1305: a nonce is 12 bytes")
+		}
+		if len(sealed) < tagSize {
+			return Err(AuthError())
+		}
+		val ct = sealed[:len(sealed) - tagSize]
+		val want = self.tag(nonce, ct, data)
+		if !subtle.equal(want[:], sealed[len(ct):]) {
+			return Err(AuthError())
+		}
+		val n = len(dst)
+		val out = append(dst, ...ct)
+		self.xorStream(out[n:], out[n:], nonce, 1)
+		return Ok(out)
+	}
+
+	pub fn string() string { return "chacha20poly1305.Aead(…)" }
+
+	// tag returns the Poly1305 tag of data and ct, keyed by the first
+	// block of the key stream.
+	fn tag(nonce []u8, ct []u8, data []u8) [16]u8 {
+		var polyKey [64]u8
+		self.xorStream(polyKey[:], polyKey[:], nonce, 0)
+		var m = poly1305Of(polyKey[:32])
+		m.write(data)
+		m.pad()
+		m.write(ct)
+		m.pad()
+		var lengths [16]u8
+		byteorder.putLe64(lengths[:], u64(len(data)))
+		byteorder.putLe64(lengths[8:], u64(len(ct)))
+		m.write(lengths[:])
+		return m.sum()
+	}
+
+	// xorStream xors src with the ChaCha20 key stream for nonce from
+	// block counter into dst.
+	fn xorStream(dst []u8, src []u8, nonce []u8, counter u32) {
+		var state [16]u32
+		state[0] = 0x61707865
+		state[1] = 0x3320646e
+		state[2] = 0x79622d32
+		state[3] = 0x6b206574
+		for i in 8 {
+			state[4 + i] = self.key[i]
+		}
+		state[12] = counter
+		state[13] = byteorder.le32(nonce[0:])
+		state[14] = byteorder.le32(nonce[4:])
+		state[15] = byteorder.le32(nonce[8:])
+		var block [64]u8
+		var i = 0
+		for i < len(src) {
+			chachaBlock(&state, &block)
+			state[12]++
+			val n = subtle.xor(dst[i:], src[i:], block[:])
+			i += n
+		}
+	}
+}
+
+// chachaBlock writes the key stream block of state to out.
+fn chachaBlock(state *[16]u32, out *[64]u8) {
+	var x = *state
+	for _ in 10 {
+		quarter(&x, 0, 4, 8, 12)
+		quarter(&x, 1, 5, 9, 13)
+		quarter(&x, 2, 6, 10, 14)
+		quarter(&x, 3, 7, 11, 15)
+		quarter(&x, 0, 5, 10, 15)
+		quarter(&x, 1, 6, 11, 12)
+		quarter(&x, 2, 7, 8, 13)
+		quarter(&x, 3, 4, 9, 14)
+	}
+	for i in 16 {
+		byteorder.putLe32(out[4 * i:], x[i] + state[i])
+	}
+}
+
+fn quarter(x *[16]u32, a int, b int, c int, d int) {
+	x[a] += x[b]
+	x[d] = bits.rotateLeft32(x[d] ^ x[a], 16)
+	x[c] += x[d]
+	x[b] = bits.rotateLeft32(x[b] ^ x[c], 12)
+	x[a] += x[b]
+	x[d] = bits.rotateLeft32(x[d] ^ x[a], 8)
+	x[c] += x[d]
+	x[b] = bits.rotateLeft32(x[b] ^ x[c], 7)
+}
+
+// Poly1305 (RFC 8439 section 2.5) over 64-bit limbs: the accumulator
+// h0 + h1·2⁶⁴ + h2·2¹²⁸ is kept below about 2¹³⁰.
+struct Poly1305 {
+	r0  u64
+	r1  u64
+	s0  u64
+	s1  u64
+	h0  u64
+	h1  u64
+	h2  u64
+	buf [16]u8
+	n   int // bytes in buf
+
+	// write adds p to the message.
+	mut fn write(p []u8) {
+		var p = p
+		if self.n > 0 {
+			val k = copy(self.buf[self.n:], p)
+			self.n += k
+			p = p[k:]
+			if self.n < 16 {
+				return
+			}
+			self.block(self.buf[:], 1)
+			self.n = 0
+		}
+		for len(p) >= 16 {
+			self.block(p[:16], 1)
+			p = p[16:]
+		}
+		if len(p) > 0 {
+			self.n = copy(self.buf[:], p)
+		}
+	}
+
+	// pad fills the message to a multiple of 16 bytes with zeros.
+	mut fn pad() {
+		if self.n > 0 {
+			for i in 16 - self.n {
+				self.buf[self.n + i] = 0
+			}
+			self.block(self.buf[:], 1)
+			self.n = 0
+		}
+	}
+
+	// block adds the 16 bytes m and the bit 2¹²⁸·hibit to h, and
+	// multiplies by r.
+	mut fn block(m []u8, hibit u64) {
+		val a0, c0 = bits.add64(self.h0, byteorder.le64(m[0:]), 0)
+		val a1, c1 = bits.add64(self.h1, byteorder.le64(m[8:]), c0)
+		val a2 = self.h2 + c1 + hibit
+		// h·r, with r1 and r0 clamped (r0, r1 < 2⁶⁰, low bits of r1 clear).
+		val h0r0hi, h0r0lo = bits.mul64(a0, self.r0)
+		val h1r0hi, h1r0lo = bits.mul64(a1, self.r0)
+		val h0r1hi, h0r1lo = bits.mul64(a0, self.r1)
+		val h1r1hi, h1r1lo = bits.mul64(a1, self.r1)
+		val h2r0 = a2 * self.r0
+		val h2r1 = a2 * self.r1
+		val m1lo, mc1 = bits.add64(h1r0lo, h0r1lo, 0)
+		val m1hi = h1r0hi + h0r1hi + mc1
+		val m2lo, mc2 = bits.add64(h2r0, h1r1lo, 0)
+		val m2hi = h1r1hi + mc2
+		val t0 = h0r0lo
+		val t1, tc1 = bits.add64(m1lo, h0r0hi, 0)
+		val t2, tc2 = bits.add64(m2lo, m1hi, tc1)
+		val t3 = h2r1 + m2hi + tc2
+		// Reduce modulo 2¹³⁰ - 5: the bits above 130, times 5, go back
+		// in at the bottom (as 4x + x).
+		var h0 = t0
+		var h1 = t1
+		var h2 = t2 & 3
+		val cLo = t2 & ^u64(3)
+		val cHi = t3
+		val s0, d0 = bits.add64(h0, cLo, 0)
+		val s1, d1 = bits.add64(h1, cHi, d0)
+		h0 = s0
+		h1 = s1
+		h2 += d1
+		val qLo = cLo >> 2 | cHi << 62
+		val qHi = cHi >> 2
+		val u0, e0 = bits.add64(h0, qLo, 0)
+		val u1, e1 = bits.add64(h1, qHi, e0)
+		self.h0 = u0
+		self.h1 = u1
+		self.h2 = h2 + e1
+	}
+
+	// sum returns the tag of the message written.
+	mut fn sum() [16]u8 {
+		if self.n > 0 {
+			// The last partial block, with a 1 after it.
+			self.buf[self.n] = 1
+			for var i = self.n + 1; i < 16; i++ {
+				self.buf[i] = 0
+			}
+			self.block(self.buf[:], 0)
+			self.n = 0
+		}
+		// h mod p: subtract p = 2¹³⁰ - 5 if that doesn't go below zero.
+		val g0, b0 = bits.sub64(self.h0, 0xfffffffffffffffb, 0)
+		val g1, b1 = bits.sub64(self.h1, 0xffffffffffffffff, b0)
+		val _, b2 = bits.sub64(self.h2, 3, b1)
+		val keep = 0 - b2 // all ones if h < p
+		val h0 = self.h0 & keep | g0 & ^keep
+		val h1 = self.h1 & keep | g1 & ^keep
+		// + s, mod 2¹²⁸
+		val f0, c = bits.add64(h0, self.s0, 0)
+		val f1, _ = bits.add64(h1, self.s1, c)
+		var out [16]u8
+		byteorder.putLe64(out[:], f0)
+		byteorder.putLe64(out[8:], f1)
+		return out
+	}
+}
+
+// poly1305Of returns a Poly1305 with the 32-byte one-time key.
+fn poly1305Of(key []u8) Poly1305 {
+	return Poly1305(r0: byteorder.le64(key[0:]) & 0x0ffffffc0fffffff, r1: byteorder.le64(key[8:]) & 0x0ffffffc0ffffffc,
+		s0: byteorder.le64(key[16:]), s1: byteorder.le64(key[24:]))
+}

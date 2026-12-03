@@ -1,0 +1,262 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package rsa verifies RSA signatures (RFC 8017), PKCS #1 v1.5 and PSS,
+// as certificates and TLS servers make them:
+//
+//	val key = rsa.publicKeyFromPkcs1(der)?
+//	val ok = key.verifyPkcs1v15(rsa.Hash.Sha256, sha256.sum(msg)[:], sig)
+//
+// Only verification is here: it works on public values, so it needn't
+// be constant-time, and its arithmetic uses bignum.
+package rsa
+
+import (
+	"crypto/hash"
+	"crypto/internal/der"
+	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/subtle"
+	"internal/bignum"
+)
+
+// A hash that signatures are made over.
+pub enum Hash {
+	Sha256
+	Sha384
+	Sha512
+
+	// size is the length of the digest in bytes.
+	pub fn size() int {
+		return match self {
+			Sha256 => 32,
+			Sha384 => 48,
+			Sha512 => 64,
+		}
+	}
+
+	// hasher returns a new hash of this kind.
+	pub fn hasher() hash.Hash {
+		return match self {
+			Sha256 => sha256.hasher(),
+			Sha384 => sha512.hasher384(),
+			Sha512 => sha512.hasher(),
+		}
+	}
+
+	// digest returns the hash of data.
+	pub fn digest(data []u8) []u8 {
+		val h = self.hasher()
+		h.write(data)
+		return h.sum()
+	}
+
+	// digestInfo is the DER prefix of a PKCS #1 v1.5 DigestInfo for the
+	// hash, which the digest follows.
+	fn digestInfo() []u8 {
+		return match self {
+			Sha256 => [0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20],
+			Sha384 => [0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30],
+			Sha512 => [0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40],
+		}
+	}
+}
+
+// Why a public key couldn't be read.
+pub enum Error {
+	// Malformed: the bytes aren't a PKCS #1 RSAPublicKey.
+	Malformed
+	// Unsupported: the modulus is too small or too large, or the
+	// exponent is out of range.
+	Unsupported(reason string)
+
+	pub fn error() string {
+		return match self {
+			Malformed => "rsa: malformed public key",
+			Unsupported(r) => "rsa: unsupported public key: " + r,
+		}
+	}
+}
+
+// The smallest and largest moduli accepted, in bits.
+const minBits = 1024
+const maxBits = 16384
+
+// A public key, for verifying signatures.
+pub struct PublicKey {
+	n bignum.Int
+	e int
+
+	// size returns the length of the modulus, and of signatures, in bytes.
+	pub fn size() int { return (self.n.bitLen() + 7) / 8 }
+
+	// bits returns the length of the modulus in bits.
+	pub fn bits() int { return self.n.bitLen() }
+
+	// modulus returns the modulus as big-endian bytes.
+	pub fn modulus() []u8 { return self.n.bytes() }
+
+	// exponent returns the public exponent.
+	pub fn exponent() int { return self.e }
+
+	// encrypt returns sig^e mod n as size() bytes, or None if sig isn't
+	// as long as the modulus or is not below it.
+	fn encrypt(sig []u8) Option<[]u8> {
+		val k = self.size()
+		if len(sig) != k {
+			return None
+		}
+		val s = bignum.fromBytes(sig)
+		if s.compare(self.n) >= 0 {
+			return None
+		}
+		val m = s.modPow(bignum.fromI64(i64(self.e)), self.n)?
+		val em = make([]u8, k)
+		m.fillBytes(em)
+		return Some(em)
+	}
+
+	// verifyPkcs1v15 reports whether sig is this key's RSASSA-PKCS1-v1_5
+	// signature of digest, made with hash h.
+	pub fn verifyPkcs1v15(h Hash, digest []u8, sig []u8) bool {
+		if len(digest) != h.size() {
+			return false
+		}
+		val emOpt = self.encrypt(sig)
+		if emOpt.isNone() {
+			return false
+		}
+		val em = emOpt.expect("checked")
+		val prefix = h.digestInfo()
+		val k = len(em)
+		val tLen = len(prefix) + len(digest)
+		if k < tLen + 11 {
+			return false
+		}
+		// EM = 0x00 || 0x01 || PS (0xff...) || 0x00 || T
+		val want = make([]u8, k)
+		want[1] = 1
+		for i in k - tLen - 3 {
+			want[2 + i] = 0xff
+		}
+		copy(want[k - tLen:], prefix)
+		copy(want[k - len(digest):], digest)
+		return subtle.equal(em, want)
+	}
+
+	// verifyPss reports whether sig is this key's RSASSA-PSS signature of
+	// digest, made with hash h and MGF1 over h, with any salt length.
+	pub fn verifyPss(h Hash, digest []u8, sig []u8) bool {
+		return self.verifyPssSalt(h, digest, sig, -1)
+	}
+
+	// verifyPssSalt is verifyPss with a salt of saltLen bytes, or any
+	// length for -1.
+	pub fn verifyPssSalt(h Hash, digest []u8, sig []u8, saltLen int) bool {
+		val hLen = h.size()
+		if len(digest) != hLen {
+			return false
+		}
+		val emOpt = self.encrypt(sig)
+		if emOpt.isNone() {
+			return false
+		}
+		var em = emOpt.expect("checked")
+		val emBits = self.bits() - 1
+		val emLen = (emBits + 7) / 8
+		// The encoded message is emLen bytes; with emBits a multiple of 8
+		// the modulus-length block has a zero byte in front.
+		if len(em) > emLen {
+			if em[0] != 0 {
+				return false
+			}
+			em = em[1:]
+		}
+		if emLen < hLen + 2 || em[emLen - 1] != 0xbc {
+			return false
+		}
+		val maskedDb = em[:emLen - hLen - 1]
+		val hh = em[emLen - hLen - 1:emLen - 1]
+		val topMask = u8(0xff >> (8 * emLen - emBits))
+		if maskedDb[0] & ^topMask != 0 {
+			return false
+		}
+		val db = mgf1(h, hh, len(maskedDb))
+		for i in len(db) {
+			db[i] ^= maskedDb[i]
+		}
+		db[0] &= topMask
+		// DB = PS (zeros) || 0x01 || salt
+		var i = 0
+		for i < len(db) && db[i] == 0 {
+			i++
+		}
+		if i == len(db) || db[i] != 1 {
+			return false
+		}
+		val salt = db[i + 1:]
+		if saltLen >= 0 && len(salt) != saltLen {
+			return false
+		}
+		// H' = Hash(0x00 * 8 || digest || salt)
+		val m = h.hasher()
+		m.write(make([]u8, 8))
+		m.write(digest)
+		m.write(salt)
+		return subtle.equal(m.sum(), hh)
+	}
+
+	pub fn string() string { return `rsa.PublicKey(${self.bits()} bits)` }
+}
+
+// mgf1 returns length bytes of MGF1 over h with seed.
+fn mgf1(h Hash, seed []u8, length int) []u8 {
+	var out = make([]u8, 0, length + h.size())
+	var counter u32 = 0
+	for len(out) < length {
+		val m = h.hasher()
+		m.write(seed)
+		m.write([u8(counter >> 24), u8(counter >> 16), u8(counter >> 8), u8(counter)])
+		out = m.appendSum(out)
+		counter++
+	}
+	return out[:length]
+}
+
+// publicKey returns the key with modulus n (big-endian bytes) and public
+// exponent e.
+pub fn publicKey(n []u8, e int) Result<PublicKey, Error> {
+	val modulus = bignum.fromBytes(n)
+	val bits = modulus.bitLen()
+	if bits < minBits {
+		return Err(Unsupported(`a ${bits}-bit modulus is too small`))
+	}
+	if bits > maxBits {
+		return Err(Unsupported(`a ${bits}-bit modulus is too large`))
+	}
+	if !modulus.isOdd() {
+		return Err(Unsupported("the modulus is even"))
+	}
+	if e < 3 || e > (1 << 31) - 1 || e & 1 == 0 {
+		return Err(Unsupported(`exponent ${e}`))
+	}
+	return Ok(PublicKey(n: modulus, e: e))
+}
+
+// publicKeyFromPkcs1 returns the key with PKCS #1 encoding b: a DER
+// SEQUENCE of the modulus and exponent.
+pub fn publicKeyFromPkcs1(b []u8) Result<PublicKey, Error> {
+	var p = der.parser(b)
+	val seq = p.expect(der.sequence).okOr(Error.Malformed)?
+	if !p.isEmpty() {
+		return Err(Malformed)
+	}
+	var q = der.parser(seq)
+	val n = q.unsignedInteger().okOr(Error.Malformed)?
+	val e = q.smallInteger().okOr(Error.Malformed)?
+	if !q.isEmpty() || e > i64((1 << 31) - 1) {
+		return Err(Malformed)
+	}
+	return publicKey(n, int(e))
+}
