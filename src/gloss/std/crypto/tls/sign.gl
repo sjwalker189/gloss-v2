@@ -11,6 +11,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/rsa"
+	"crypto/x509"
 )
 
 // The schemes this package checks, preferred first, as offered in
@@ -124,15 +125,74 @@ pub struct Ed25519Signer {
 	}
 }
 
-// TODO(x509): signers for ECDSA and RSA keys, once crypto/ecdsa and
-// crypto/rsa sign:
-//
-//	pub struct EcdsaSigner { pub key ecdsa.PrivateKey ... }  // EcdsaP256Sha256 or EcdsaP384Sha384 by curve
-//	pub struct RsaSigner { pub key rsa.PrivateKey ... }      // RsaPss* (salt = hash length), then RsaPkcs1* for TLS 1.2
-//
-// and a constructor from a PEM certificate chain and key:
-//
-//	pub fn certificateFromPem(chain string, key string) Result<Certificate, x509.Error>
+// A Signer with an ECDSA key: P-256 signs with SHA-256, P-384 with
+// SHA-384.
+pub struct EcdsaSigner {
+	pub key ecdsa.PrivateKey
+
+	pub fn schemes() List<SignatureScheme> {
+		return match self.key.public().curve {
+			P256 => [SignatureScheme.EcdsaP256Sha256],
+			P384 => [SignatureScheme.EcdsaP384Sha384],
+		}
+	}
+
+	pub fn sign(scheme SignatureScheme, message List<u8>) Result<List<u8>, Error> {
+		if !self.schemes().contains(scheme) {
+			return fail(Alert.InternalError, "this ECDSA key can't sign with " + scheme.string())
+		}
+		return Ok(self.key.sign(rsaHash(scheme).digest(message)))
+	}
+}
+
+// A Signer with an RSA key: PSS (salt as long as the hash), and
+// PKCS #1 v1.5 for TLS 1.2 peers that ask for it.
+pub struct RsaSigner {
+	pub key rsa.PrivateKey
+
+	pub fn schemes() List<SignatureScheme> {
+		return [
+			SignatureScheme.RsaPssSha256, SignatureScheme.RsaPssSha384, SignatureScheme.RsaPssSha512,
+			SignatureScheme.RsaPkcs1Sha256, SignatureScheme.RsaPkcs1Sha384, SignatureScheme.RsaPkcs1Sha512,
+		]
+	}
+
+	pub fn sign(scheme SignatureScheme, message List<u8>) Result<List<u8>, Error> {
+		if !isRsa(scheme) {
+			return fail(Alert.InternalError, "an RSA key can't sign with " + scheme.string())
+		}
+		val h = rsaHash(scheme)
+		val r = switch { case isPkcs1(scheme): self.key.signPkcs1v15(h, h.digest(message)); default: self.key.signPss(h, h.digest(message)) }
+		return match r {
+			Ok(sig) => Ok(sig),
+			Err(e) => fail(Alert.InternalError, e.error()),
+		}
+	}
+}
+
+// signerOf returns the Signer of a private key.
+pub fn signerOf(key x509.PrivateKey) Signer {
+	match key {
+		RsaPrivateKey(k) => return RsaSigner(key: k),
+		EcdsaPrivateKey(k) => return EcdsaSigner(key: k),
+		Ed25519PrivateKey(k) => return Ed25519Signer(key: k),
+	}
+}
+
+// certificateFromPem returns a server's Certificate from a PEM chain
+// (the leaf first) and the leaf's private key in PEM (PKCS #8, PKCS #1
+// or SEC 1), checking that the key is the leaf's.
+pub fn certificateFromPem(chain string, key string) Result<Certificate, x509.Error> {
+	val certs = x509.parsePem(chain)?
+	if len(certs) == 0 {
+		return Err(x509.Error.Malformed("no certificate in the chain"))
+	}
+	val k = x509.parsePrivateKeyPem(key)?
+	if !k.public().equals(certs[0].publicKey) {
+		return Err(x509.Error.Malformed("the private key isn't the certificate's"))
+	}
+	return Ok(Certificate(chain: certs.map(c => c.raw).collect(), signer: signerOf(k)))
+}
 
 // verifyChain checks the server's chain with the client's verifier, or
 // with crypto/x509 against the system roots.
@@ -143,23 +203,28 @@ fn verifyChain(config ClientConfig, chain List<List<u8>>) Result<PublicKey, Erro
 	if val Some(verify) = config.verify {
 		return verify(chain, config.serverName)
 	}
-	return systemVerify(chain, config.serverName)
+	return systemVerify(chain, config.serverName, config.roots)
 }
 
-// systemVerify checks chain against the system's roots for serverName.
-fn systemVerify(chain List<List<u8>>, serverName string) Result<PublicKey, Error> {
-	// TODO(x509): verify with crypto/x509 when it lands:
-	//
-	//	val leaf = x509.parse(chain[0]).mapErr(e => Error.BadCertificate(e.error()))?
-	//	var intermediates List<x509.Certificate>
-	//	for der in chain[1:] {
-	//		intermediates = append(intermediates, x509.parse(der).mapErr(e => Error.BadCertificate(e.error()))?)
-	//	}
-	//	leaf.verify(x509.VerifyOptions(dnsName: serverName, intermediates: intermediates, roots: x509.systemRoots()))
-	//		.mapErr(e => Error.BadCertificate(e.error()))?
-	//	return publicKeyOf(leaf.publicKey)
-	//
-	// with publicKeyOf mapping x509.PublicKey's RsaKey, EcdsaKey and
-	// Ed25519Key to this package's (and the rest to UnsupportedCertificate).
-	return Err(Error.BadCertificate("no verifier: crypto/x509 isn't wired in yet; set ClientConfig.verify"))
+// systemVerify checks chain with crypto/x509 for serverName (a DNS
+// name or an IP address), against roots or else the system's.
+fn systemVerify(chain List<List<u8>>, serverName string, roots Option<x509.Pool>) Result<PublicKey, Error> {
+	var certs List<x509.Certificate>
+	for der in chain {
+		match x509.parse(der) {
+			Ok(c) => certs.push(c),
+			Err(e) => return Err(Error.BadCertificate(e.error())),
+		}
+	}
+	val leaf = certs[0]
+	val opts = x509.VerifyOptions(dnsName: serverName, intermediates: x509.poolOf(certs[1:]), roots: roots)
+	if val Err(e) = leaf.verify(opts) {
+		return Err(Error.BadCertificate(e.error()))
+	}
+	return match leaf.publicKey {
+		RsaKey(k) => Ok(PublicKey.RsaKey(k)),
+		EcdsaKey(k) => Ok(PublicKey.EcdsaKey(k)),
+		Ed25519Key(k) => Ok(PublicKey.Ed25519Key(k)),
+		UnsupportedKey(alg) => Err(Error.BadCertificate("the certificate's key is " + alg + ", which TLS here doesn't use")),
+	}
 }

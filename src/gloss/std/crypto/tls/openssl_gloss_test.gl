@@ -10,6 +10,8 @@ package tls
 // flags and Ed25519, so it runs only the cases it can.
 
 import (
+	"crypto/x509"
+	"fs"
 	"io"
 	"net"
 	"process"
@@ -163,12 +165,12 @@ struct ClientCase {
 }
 
 // serveLine accepts one connection on l, reads a line and answers it.
-fn serveLine(l net.Listener) Result<Served, Error> {
+fn serveLine(l net.Listener, cert Certificate) Result<Served, Error> {
 	val tcp = match l.accept() {
 		Ok(c) => c,
 		Err(e) => return Err(Error.Io(io.Error.Other(e))),
 	}
-	val conn = server(tcp, ServerConfig(certificate: testCertificate(), alpn: ["http/1.1"]))
+	val conn = server(tcp, ServerConfig(certificate: cert, alpn: ["http/1.1"]))
 	if val Err(e) = conn.handshake() {
 		tcp.close()
 		return Err(e)
@@ -188,11 +190,11 @@ fn serveLine(l net.Listener) Result<Served, Error> {
 }
 
 pub fn testOpensslClient(t *testing.T) {
-	if openssl(t) {
-		// TODO(x509): run these against LibreSSL too with an ECDSA
-		// certificate, once crypto/ecdsa signs.
-		t.skip("LibreSSL has no Ed25519, and this package signs only with Ed25519 for now")
-	}
+	val libre = openssl(t)
+	// An ECDSA P-256 certificate, which LibreSSL takes too (it has no
+	// Ed25519), read as a server would read its own.
+	val crt, key = makeCert(t, t.tempDir(), "p256")
+	val cert = test.ok(t, certificateFromPem(test.ok(t, fs.readText(crt)), test.ok(t, fs.readText(key))))
 	val cases = [
 		ClientCase(Version.Tls13, ["-ciphersuites", "TLS_AES_128_GCM_SHA256"], CipherSuite.Aes128GcmSha256, false),
 		ClientCase(Version.Tls13, ["-ciphersuites", "TLS_AES_256_GCM_SHA384"], CipherSuite.Aes256GcmSha384, false),
@@ -206,20 +208,91 @@ pub fn testOpensslClient(t *testing.T) {
 	]
 	for c in cases {
 		t.run(c.version.string() + "/" + strings.join(c.flags, " "), t => {
+			if libre && c.flags[0] == "-ciphersuites" {
+				t.skip("LibreSSL's s_client can't choose TLS 1.3 cipher suites")
+			}
 			val l = test.ok(t, net.listen(0, "127.0.0.1"))
 			val port = l.address().port
-			val task = sync.spawn(() => sync.withTimeout(20 * time.Second, () => serveLine(l)))
+			val task = sync.spawn(() => sync.withTimeout(20 * time.Second, () => serveLine(l, cert)))
 			val out = sync.withTimeout(20 * time.Second, () => process.command("openssl", "s_client", "-connect", "127.0.0.1:" + Gloss_str(port),
-				"-servername", "localhost", "-alpn", "http/1.1", "-brief", "-ign_eof", versionFlag(c.version)).withArgs(...c.flags).
+				"-servername", "localhost", "-alpn", "http/1.1", "-quiet", versionFlag(c.version)).withArgs(...c.flags).
 				input("hello\n").mergeOutput().allowFailure().run())
 			// The server may still be waiting for a client that failed.
 			l.close()
-			val served = test.ok(t, task.wait())
-			test.contains(t, test.ok(t, out).stdout, "echo: hello")
+			val o = test.ok(t, out)
+			if val Err(e) = task.wait() {
+				t.fatalf("server: %v\nopenssl s_client:\n%s", e, o.stdout)
+			}
+			val served = task.wait().expect("checked")
+			test.contains(t, o.stdout, "echo: hello")
 			test.eq(t, served.version, c.suite)
 			test.eq(t, served.alpn, "http/1.1")
 			test.eq(t, served.name, "localhost")
 			test.eq(t, served.retried, c.retried)
 		})
 	}
+}
+
+// makeCa makes a CA in dir and a certificate for localhost and
+// 127.0.0.1 it signs, with a key of kind ("p256", "p384" or "rsa"),
+// and returns the files of the CA, the certificate and its key.
+fn makeCa(t *testing.T, dir string, kind string) (string, string, string) {
+	val ca, caKey = dir + "/ca.crt", dir + "/ca.key"
+	test.ok(t, process.run("openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", caKey))
+	test.ok(t, process.run("openssl", "req", "-new", "-x509", "-key", caKey, "-out", ca, "-subj", "/CN=Test CA", "-days", "2", "-sha256",
+		"-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign"))
+	val key, csr, cert = dir + "/leaf.key", dir + "/leaf.csr", dir + "/leaf.crt"
+	if kind == "rsa" {
+		test.ok(t, process.run("openssl", "genrsa", "-out", key, "2048"))
+	} else {
+		val curve = switch { case kind == "p256": "prime256v1"; default: "secp384r1" }
+		test.ok(t, process.run("openssl", "ecparam", "-name", curve, "-genkey", "-noout", "-out", key))
+	}
+	test.ok(t, process.run("openssl", "req", "-new", "-key", key, "-out", csr, "-subj", "/CN=localhost"))
+	val ext = dir + "/leaf.ext"
+	test.ok(t, fs.write(ext, "subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n"))
+	test.ok(t, process.run("openssl", "x509", "-req", "-in", csr, "-CA", ca, "-CAkey", caKey, "-CAcreateserial",
+		"-out", cert, "-days", "2", "-sha256", "-extfile", ext))
+	return (ca, cert, key)
+}
+
+// Chains checked by crypto/x509, with each kind of server key.
+pub fn testVerifiedChains(t *testing.T) {
+	openssl(t)
+	for kind in ["p256", "p384", "rsa"] {
+		t.run(kind, t => {
+			val dir = t.tempDir()
+			val ca, crt, key = makeCa(t, dir, kind)
+			val cert = test.ok(t, certificateFromPem(test.ok(t, fs.readText(crt)), test.ok(t, fs.readText(key))))
+			val roots = x509.poolOf(test.ok(t, x509.parsePem(test.ok(t, fs.readText(ca)))))
+			for version in [Version.Tls13, Tls12] {
+				for name in ["localhost", "127.0.0.1"] {
+					val cc = ClientConfig(serverName: name, roots: Some(roots), minVersion: Some(version), maxVersion: Some(version))
+					val r, task = connectPair(cc, ServerConfig(certificate: cert))
+					val conn = test.ok(t, r)
+					echo(t, conn, pattern(100))
+					conn.close()
+					test.ok(t, task.wait())
+				}
+				// A name the certificate isn't for, and a CA it isn't from.
+				val wrongName = ClientConfig(serverName: "example.com", roots: Some(roots), minVersion: Some(version), maxVersion: Some(version))
+				val r1, task1 = connectPair(wrongName, ServerConfig(certificate: cert))
+				test.isTrue(t, r1.isErr())
+				test.eqErr(t, task1.wait(), Error.Received(Alert.BadCertificate))
+				val wrongCa = ClientConfig(serverName: "localhost", roots: Some(x509.Pool()), minVersion: Some(version), maxVersion: Some(version))
+				val r2, task2 = connectPair(wrongCa, ServerConfig(certificate: cert))
+				test.isTrue(t, r2.isErr())
+				test.eqErr(t, task2.wait(), Error.Received(Alert.BadCertificate))
+			}
+		})
+	}
+}
+
+// A key that isn't the certificate's is refused.
+pub fn testCertificateFromPemMismatch(t *testing.T) {
+	openssl(t)
+	val dir = t.tempDir()
+	val _, crt, _ = makeCa(t, dir, "p256")
+	val _, other = makeCert(t, t.tempDir(), "p256")
+	test.isTrue(t, certificateFromPem(test.ok(t, fs.readText(crt)), test.ok(t, fs.readText(other))).isErr())
 }
