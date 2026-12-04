@@ -1,0 +1,225 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package tls
+
+// Interoperation with the openssl command: its s_server for this
+// package's client, its s_client for the server. The tests are skipped
+// without it. LibreSSL (macOS's /usr/bin/openssl) lacks some of OpenSSL's
+// flags and Ed25519, so it runs only the cases it can.
+
+import (
+	"io"
+	"net"
+	"process"
+	"strings"
+	"sync"
+	"test"
+	"testing"
+	"time"
+)
+
+// openssl returns whether the openssl command is LibreSSL, or skips the
+// test if there is none.
+fn openssl(t *testing.T) bool {
+	if process.which("openssl").isNone() {
+		t.skip("no openssl command")
+	}
+	val out = test.ok(t, process.run("openssl", "version"))
+	return strings.contains(out.stdout, "LibreSSL")
+}
+
+// makeCert makes a self-signed certificate for localhost in dir with a
+// key of kind, and returns the files of the certificate and key.
+fn makeCert(t *testing.T, dir string, kind string) (string, string) {
+	val key = dir + "/" + kind + ".key"
+	val cert = dir + "/" + kind + ".crt"
+	// EC keys come from ecparam, for a named curve on LibreSSL too.
+	if kind == "p256" || kind == "p384" {
+		val curve = switch {
+		case kind == "p256": "prime256v1"
+		default: "secp384r1"
+		}
+		test.ok(t, process.run("openssl", "ecparam", "-name", curve, "-genkey", "-noout", "-param_enc", "named_curve", "-out", key))
+	}
+	val keyArgs = match kind {
+		"rsa" => ["-newkey", "rsa:2048"],
+		"p256" | "p384" => ["-key", key],
+		_ => ["-newkey", "ed25519"],
+	}
+	test.ok(t, process.command("openssl", "req", "-new", "-x509").withArgs(...keyArgs).
+		withArgs("-nodes", "-keyout", key, "-out", cert, "-subj", "/CN=localhost", "-days", "2").run())
+	return (cert, key)
+}
+
+fn freePort() int {
+	val l = net.listen(0, "127.0.0.1").expect("listen")
+	val port = l.address().port
+	l.close()
+	return port
+}
+
+// connectRetry connects to a server that may still be starting.
+fn connectRetry(port int) Result<net.Conn, net.Error> {
+	var r = net.connect("127.0.0.1", port)
+	for _ in 100 {
+		if r.isOk() {
+			break
+		}
+		_ = time.sleep(50 * time.Millisecond)
+		r = net.connect("127.0.0.1", port)
+	}
+	return r
+}
+
+fn versionFlag(v Version) string {
+	return match v {
+		Tls13 => "-tls1_3",
+		Tls12 => "-tls1_2",
+	}
+}
+
+struct ServerCase {
+	cert    string
+	version Version
+	flags   List<string>
+	suite   CipherSuite
+	libre   bool // LibreSSL can run it
+}
+
+pub fn testOpensslServer(t *testing.T) {
+	val libre = openssl(t)
+	val dir = t.tempDir()
+	val cases = [
+		ServerCase("p256", Version.Tls13, [], CipherSuite.Aes128GcmSha256, true),
+		ServerCase("p256", Version.Tls13, ["-ciphersuites", "TLS_AES_256_GCM_SHA384", "-groups", "P-256"], CipherSuite.Aes256GcmSha384, false),
+		ServerCase("p384", Version.Tls13, ["-ciphersuites", "TLS_CHACHA20_POLY1305_SHA256", "-groups", "P-384"], CipherSuite.Chacha20Poly1305Sha256, false),
+		// LibreSSL: a HelloRetryRequest for P-256.
+		ServerCase("p384", Version.Tls13, ["-groups", "P-256"], CipherSuite.Aes128GcmSha256, true),
+		ServerCase("rsa", Version.Tls13, [], CipherSuite.Aes128GcmSha256, true),
+		ServerCase("rsa", Version.Tls13, ["-sigalgs", "rsa_pss_rsae_sha384"], CipherSuite.Aes128GcmSha256, false),
+		ServerCase("rsa", Version.Tls13, ["-sigalgs", "rsa_pss_rsae_sha512"], CipherSuite.Aes128GcmSha256, false),
+		ServerCase("ed25519", Version.Tls13, [], CipherSuite.Aes128GcmSha256, false),
+		ServerCase("p256", Version.Tls12, ["-cipher", "ECDHE-ECDSA-AES128-GCM-SHA256"], CipherSuite.EcdheEcdsaAes128GcmSha256, true),
+		ServerCase("p384", Version.Tls12, ["-cipher", "ECDHE-ECDSA-AES256-GCM-SHA384", "-groups", "P-256"], CipherSuite.EcdheEcdsaAes256GcmSha384, true),
+		ServerCase("p256", Version.Tls12, ["-cipher", "ECDHE-ECDSA-CHACHA20-POLY1305"], CipherSuite.EcdheEcdsaChacha20Poly1305, true),
+		ServerCase("ed25519", Version.Tls12, ["-cipher", "ECDHE-ECDSA-CHACHA20-POLY1305"], CipherSuite.EcdheEcdsaChacha20Poly1305, false),
+		ServerCase("rsa", Version.Tls12, ["-cipher", "ECDHE-RSA-AES128-GCM-SHA256"], CipherSuite.EcdheRsaAes128GcmSha256, true),
+		ServerCase("rsa", Version.Tls12, ["-cipher", "ECDHE-RSA-AES256-GCM-SHA384", "-sigalgs", "RSA+SHA384"], CipherSuite.EcdheRsaAes256GcmSha384, false),
+		ServerCase("rsa", Version.Tls12, ["-cipher", "ECDHE-RSA-CHACHA20-POLY1305", "-sigalgs", "RSA+SHA512"], CipherSuite.EcdheRsaChacha20Poly1305, false),
+	]
+	var certs = Map<string, (string, string)>({})
+	for c in cases {
+		if libre && !c.libre {
+			continue
+		}
+		t.run(c.cert + "/" + c.version.string() + "/" + strings.join(c.flags, " "), t => {
+			if certs.get(c.cert).isNone() {
+				certs[c.cert] = makeCert(t, dir, c.cert)
+			}
+			val cert, key = certs[c.cert]
+			val port = freePort()
+			val child = test.ok(t, process.command("openssl", "s_server", "-accept", Gloss_str(port), "-cert", cert, "-key", key,
+				"-www", "-alpn", "http/1.1", versionFlag(c.version)).withArgs(...c.flags).allowFailure().spawn())
+			defer child.kill()
+			val conn, page = test.ok(t, sync.withTimeout(20 * time.Second, () => fetchPage(port)))
+			test.eqSome(t, conn.version(), c.version)
+			test.eqSome(t, conn.cipherSuite(), c.suite)
+			test.eq(t, conn.alpn(), "http/1.1")
+			test.contains(t, page, "HTTP/1.0 200 ok")
+		})
+	}
+}
+
+// fetchPage gets s_server's status page with the default client: any
+// version, suite and group.
+fn fetchPage(port int) Result<(Conn, string), Error> {
+	val tcp = match connectRetry(port) {
+		Ok(c) => c,
+		Err(e) => return Err(Error.Io(io.Error.Other(e))),
+	}
+	val conn = client(tcp, ClientConfig(serverName: "localhost", verify: Some(trustAnything), alpn: ["http/1.1"]))
+	conn.handshake()?
+	conn.st.write(List<u8>("GET / HTTP/1.0\r\n\r\n"))?
+	var page List<u8>
+	var buf = make(List<u8>, 4096)
+	for {
+		val n = conn.st.read(buf)?
+		if n.isNone() {
+			break
+		}
+		page = append(page, ...buf[:n.expect("checked")])
+	}
+	conn.close()
+	return Ok((conn, string(page)))
+}
+
+struct ClientCase {
+	version Version
+	flags   List<string>
+	suite   CipherSuite
+	retried bool
+}
+
+// serveLine accepts one connection on l, reads a line and answers it.
+fn serveLine(l net.Listener) Result<Served, Error> {
+	val tcp = match l.accept() {
+		Ok(c) => c,
+		Err(e) => return Err(Error.Io(io.Error.Other(e))),
+	}
+	val conn = server(tcp, ServerConfig(certificate: testCertificate(), alpn: ["http/1.1"]))
+	if val Err(e) = conn.handshake() {
+		tcp.close()
+		return Err(e)
+	}
+	var line List<u8>
+	var buf = make(List<u8>, 100)
+	for !line.contains('\n') {
+		val n = conn.st.read(buf)?
+		if n.isNone() {
+			break
+		}
+		line = append(line, ...buf[:n.expect("checked")])
+	}
+	conn.st.write(List<u8>("echo: " + string(line)))?
+	conn.close()
+	return Ok(Served(conn.st.suite, conn.alpn(), conn.st.retried, conn.serverName(), len(line)))
+}
+
+pub fn testOpensslClient(t *testing.T) {
+	if openssl(t) {
+		// TODO(x509): run these against LibreSSL too with an ECDSA
+		// certificate, once crypto/ecdsa signs.
+		t.skip("LibreSSL has no Ed25519, and this package signs only with Ed25519 for now")
+	}
+	val cases = [
+		ClientCase(Version.Tls13, ["-ciphersuites", "TLS_AES_128_GCM_SHA256"], CipherSuite.Aes128GcmSha256, false),
+		ClientCase(Version.Tls13, ["-ciphersuites", "TLS_AES_256_GCM_SHA384"], CipherSuite.Aes256GcmSha384, false),
+		ClientCase(Version.Tls13, ["-ciphersuites", "TLS_CHACHA20_POLY1305_SHA256"], CipherSuite.Chacha20Poly1305Sha256, false),
+		// A key share for P-256, where the server prefers X25519.
+		ClientCase(Version.Tls13, ["-groups", "P-256:X25519"], CipherSuite.Aes128GcmSha256, true),
+		ClientCase(Version.Tls13, ["-groups", "P-384"], CipherSuite.Aes128GcmSha256, false),
+		ClientCase(Version.Tls12, ["-cipher", "ECDHE-ECDSA-AES128-GCM-SHA256"], CipherSuite.EcdheEcdsaAes128GcmSha256, false),
+		ClientCase(Version.Tls12, ["-cipher", "ECDHE-ECDSA-AES256-GCM-SHA384", "-groups", "P-256"], CipherSuite.EcdheEcdsaAes256GcmSha384, false),
+		ClientCase(Version.Tls12, ["-cipher", "ECDHE-ECDSA-CHACHA20-POLY1305"], CipherSuite.EcdheEcdsaChacha20Poly1305, false),
+	]
+	for c in cases {
+		t.run(c.version.string() + "/" + strings.join(c.flags, " "), t => {
+			val l = test.ok(t, net.listen(0, "127.0.0.1"))
+			val port = l.address().port
+			val task = sync.spawn(() => sync.withTimeout(20 * time.Second, () => serveLine(l)))
+			val out = sync.withTimeout(20 * time.Second, () => process.command("openssl", "s_client", "-connect", "127.0.0.1:" + Gloss_str(port),
+				"-servername", "localhost", "-alpn", "http/1.1", "-brief", "-ign_eof", versionFlag(c.version)).withArgs(...c.flags).
+				input("hello\n").mergeOutput().allowFailure().run())
+			// The server may still be waiting for a client that failed.
+			l.close()
+			val served = test.ok(t, task.wait())
+			test.contains(t, test.ok(t, out).stdout, "echo: hello")
+			test.eq(t, served.version, c.suite)
+			test.eq(t, served.alpn, "http/1.1")
+			test.eq(t, served.name, "localhost")
+			test.eq(t, served.retried, c.retried)
+		})
+	}
+}
