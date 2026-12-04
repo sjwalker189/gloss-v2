@@ -1,0 +1,234 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package tls
+
+// Client and server of this package talking over TCP on loopback.
+
+import (
+	"crypto/ed25519"
+	"net"
+	"sync"
+	"test"
+	"testing"
+)
+
+// What the server saw of a connection.
+struct Served {
+	version CipherSuite
+	alpn    string
+	retried bool
+	name    string
+	echoed  int
+}
+
+// serveOnce accepts one connection on l, completes the handshake and
+// echoes what it reads until the client closes.
+fn serveOnce(l net.Listener, config ServerConfig) Result<Served, Error> {
+	val tcp = l.accept().expect("accept")
+	l.close()
+	val conn = server(tcp, config)
+	if val Err(e) = conn.handshake() {
+		tcp.close()
+		return Err(e)
+	}
+	var buf = make(List<u8>, 5000)
+	var echoed = 0
+	for {
+		val n = conn.st.read(buf)?
+		if n.isNone() {
+			break
+		}
+		conn.st.write(buf[:n.expect("checked")])?
+		echoed += n.expect("checked")
+	}
+	conn.close()
+	return Ok(Served(conn.st.suite, conn.alpn(), conn.st.retried, conn.serverName(), echoed))
+}
+
+// connectPair runs a handshake between a client and a server with the
+// configurations, and returns the client's connection, or the error of
+// whichever end failed first, and the server's task.
+fn connectPair(cc ClientConfig, sc ServerConfig) (Result<Conn, Error>, sync.Task<Result<Served, Error>>) {
+	val l = net.listen(0, "127.0.0.1").expect("listen")
+	val task = sync.spawn(() => serveOnce(l, sc))
+	val tcp = net.connect("127.0.0.1", l.address().port).expect("connect")
+	val conn = client(tcp, cc)
+	if val Err(e) = conn.handshake() {
+		tcp.close()
+		return (Err(e), task)
+	}
+	return (Ok(conn), task)
+}
+
+fn clientConfig(version Version) ClientConfig {
+	return ClientConfig(serverName: "localhost", verify: Some(trustAnything), minVersion: Some(version), maxVersion: Some(version))
+}
+
+fn serverConfig() ServerConfig { return ServerConfig(certificate: testCertificate()) }
+
+// echo writes data and reads it back.
+fn echo(t *testing.T, conn Conn, data List<u8>) {
+	test.ok(t, conn.write(data))
+	var got List<u8>
+	var buf = make(List<u8>, 3000)
+	for len(got) < len(data) {
+		match conn.read(buf) {
+			Ok(Some(n)) => got = append(got, ...buf[:n])
+			Ok(None) => {
+				t.fatalf("EOF after %d of %d bytes", len(got), len(data))
+			}
+			Err(e) => t.fatalf("read: %v", e)
+		}
+	}
+	test.isTrue(t, equalBytes(got, data), "echoed data differs")
+}
+
+fn pattern(n int) List<u8> {
+	var b = make(List<u8>, n)
+	for i in n {
+		b[i] = u8(i * 7 + i / 251)
+	}
+	return b
+}
+
+pub fn testLoopbackMatrix(t *testing.T) {
+	val v13 = [CipherSuite.Aes128GcmSha256, Aes256GcmSha384, Chacha20Poly1305Sha256]
+	val v12 = [CipherSuite.EcdheEcdsaAes128GcmSha256, EcdheEcdsaAes256GcmSha384, EcdheEcdsaChacha20Poly1305]
+	for suite in [...v13, ...v12] {
+		for group in allGroups {
+			t.run(suite.string() + "/" + group.string(), t => {
+				var cc = clientConfig(suite.version())
+				cc.suites = [suite]
+				cc.groups = [group]
+				val r, task = connectPair(cc, serverConfig())
+				val conn = test.ok(t, r)
+				test.eqSome(t, conn.version(), suite.version())
+				test.eqSome(t, conn.cipherSuite(), suite)
+				echo(t, conn, List<u8>("hello"))
+				echo(t, conn, pattern(40000))
+				conn.close()
+				val served = test.ok(t, task.wait())
+				test.eq(t, served.version, suite)
+				test.eq(t, served.echoed, 40005)
+				test.eq(t, served.name, "localhost")
+				test.isTrue(t, !served.retried)
+			})
+		}
+	}
+}
+
+pub fn testDefaultsNegotiateTls13(t *testing.T) {
+	val r, task = connectPair(ClientConfig(serverName: "localhost", verify: Some(trustAnything)), serverConfig())
+	val conn = test.ok(t, r)
+	test.eqSome(t, conn.version(), Version.Tls13)
+	test.eqSome(t, conn.cipherSuite(), CipherSuite.Aes128GcmSha256)
+	test.eq(t, len(conn.peerCertificates()), 1)
+	conn.close()
+	test.ok(t, task.wait())
+
+	// A TLS 1.2 server, and a client that would take TLS 1.3.
+	var sc = serverConfig()
+	sc.maxVersion = Some(Version.Tls12)
+	val r2, task2 = connectPair(ClientConfig(serverName: "localhost", verify: Some(trustAnything)), sc)
+	val conn2 = test.ok(t, r2)
+	test.eqSome(t, conn2.version(), Version.Tls12)
+	echo(t, conn2, List<u8>("downgraded"))
+	conn2.close()
+	test.ok(t, task2.wait())
+}
+
+pub fn testHelloRetryRequest(t *testing.T) {
+	for group in [Group.P256, P384] {
+		var cc = clientConfig(Version.Tls13)
+		cc.groups = [Group.X25519, group]
+		var sc = serverConfig()
+		sc.groups = [group]
+		val r, task = connectPair(cc, sc)
+		val conn = test.ok(t, r)
+		test.isTrue(t, conn.st.retried, "no HelloRetryRequest")
+		echo(t, conn, List<u8>("retried"))
+		conn.close()
+		val served = test.ok(t, task.wait())
+		test.isTrue(t, served.retried)
+	}
+}
+
+pub fn testAlpn(t *testing.T) {
+	var cc = clientConfig(Version.Tls13)
+	cc.alpn = ["h2", "http/1.1"]
+	var sc = serverConfig()
+	sc.alpn = ["http/1.1"]
+	for version in [Version.Tls13, Tls12] {
+		cc.minVersion = Some(version)
+		cc.maxVersion = Some(version)
+		val r, task = connectPair(cc, sc)
+		val conn = test.ok(t, r)
+		test.eq(t, conn.alpn(), "http/1.1")
+		conn.close()
+		test.eq(t, test.ok(t, task.wait()).alpn, "http/1.1")
+	}
+
+	// No protocol in common.
+	sc.alpn = ["spdy/3"]
+	val r, task = connectPair(cc, sc)
+	test.eqErr(t, r, Error.Received(Alert.NoApplicationProtocol))
+	test.isTrue(t, task.wait().isErr())
+}
+
+pub fn testKeyUpdate(t *testing.T) {
+	val r, task = connectPair(clientConfig(Version.Tls13), serverConfig())
+	val conn = test.ok(t, r)
+	echo(t, conn, List<u8>("before"))
+	for _ in 3 {
+		test.ok(t, conn.updateKeys())
+		echo(t, conn, pattern(20000))
+	}
+	conn.close()
+	test.eq(t, test.ok(t, task.wait()).echoed, 6 + 60000)
+}
+
+pub fn testFailures(t *testing.T) {
+	// The client doesn't trust the certificate.
+	var cc = clientConfig(Version.Tls13)
+	cc.verify = Some((chain, name) => Err(Error.BadCertificate("untrusted")))
+	for version in [Version.Tls13, Tls12] {
+		cc.minVersion = Some(version)
+		cc.maxVersion = Some(version)
+		val r, task = connectPair(cc, serverConfig())
+		test.eqErr(t, r, Error.BadCertificate("untrusted"))
+		test.eqErr(t, task.wait(), Error.Received(Alert.BadCertificate))
+	}
+
+	// No version in common.
+	var sc = serverConfig()
+	sc.minVersion = Some(Version.Tls13)
+	val r, task = connectPair(clientConfig(Version.Tls12), sc)
+	test.eqErr(t, r, Error.Received(Alert.ProtocolVersion))
+	test.isTrue(t, task.wait().isErr())
+
+	// No group in common.
+	var cc2 = clientConfig(Version.Tls13)
+	cc2.groups = [Group.X25519]
+	var sc2 = serverConfig()
+	sc2.groups = [Group.P256]
+	val r2, task2 = connectPair(cc2, sc2)
+	test.eqErr(t, r2, Error.Received(Alert.HandshakeFailure))
+	test.isTrue(t, task2.wait().isErr())
+
+	// The server signs with the wrong key.
+	var sc3 = serverConfig()
+	sc3.certificate.signer = Ed25519Signer(ed25519.generate())
+	for version in [Version.Tls13, Tls12] {
+		val r3, task3 = connectPair(clientConfig(version), sc3)
+		test.eqErr(t, r3, Error.Sent(Alert.DecryptError, "invalid ed25519 signature"))
+		test.eqErr(t, task3.wait(), Error.Received(Alert.DecryptError))
+	}
+}
+
+pub fn testNoVerifierFailsClosed(t *testing.T) {
+	val r, task = connectPair(ClientConfig(serverName: "localhost"), serverConfig())
+	test.isTrue(t, r.isErr())
+	test.eqErr(t, task.wait(), Error.Received(Alert.BadCertificate))
+}
