@@ -29,3 +29,7 @@ gloss run ./gen                 # run every example and regenerate site/
 gloss run ./gen -check          # only run the examples
 gloss run ./gen -only enums     # rebuild some pages
 ```
+
+The index links to the standard library reference (`doc/reference`), at
+`../reference/index.html` unless `-reference URL` says where it is
+published.
