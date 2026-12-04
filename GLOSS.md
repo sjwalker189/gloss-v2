@@ -307,12 +307,21 @@ earlier syntax: `glosstool v1` then brings it up to date).
   migrates Gloss written before v1.
 - `editor/tree-sitter-gloss` is a tree-sitter grammar (Go's, extended)
   with highlight, local, indent and fold queries.
-- Debugging: Delve works on Gloss binaries (they are Go binaries; build
-  with `gloss build -gcflags=all="-N -l"`). Enums, unions and tuples are
-  plain structs in DWARF, so `print` shows their payloads and `_tag`;
-  `source $GOROOT/misc/gloss/dlv/gloss.star` adds a `gp` command that
-  prints them in Gloss syntax (`Shape.Rect(w: 2, h: 3)`, `Some(5)`,
-  `(1, "a")`, `string("x")`). On macOS, Delve needs developer mode
+- Debugging: lldb, and gdb on Linux (build with
+  `gloss build -gcflags=all="-N -l"`). The debug information names its
+  units' language DW_LANG_Gloss (0x8e10, a vendor code), not Go: lldb
+  has no Go support and reads nothing from Go units. Enums and unions
+  carry DWARF variant parts (DW_TAG_variant_part, chosen by the tag, or
+  by the pointer of an `Option<*T>`), and each enum variant `V` of `T`
+  has a struct type `T.V` with its payload fields at their slots' offsets.
+  gdb reads variant parts itself; lldb reads them only for Rust, so
+  `command script import $GLOSSROOT/misc/gloss/lldb/gloss.py` adds
+  formatters that print `Shape.Rect(w: 2, h: 3)`, `Some(5)`, `(1, "a")`,
+  a union as the value it holds, strings and lists, and show a variant's
+  payload as its children. Maps print their length only. DWARF is not
+  compressed on macOS, where lldb and dsymutil can't read compressed
+  sections. Delve is not supported: it treats non-Go units as C. On
+  macOS, debugging a running program needs developer mode
   (`sudo DevToolsSecurity -enable`).
 - `go tool glosstool v1 [-ref] [-decls] [-lazy] [-generics] dirs...` migrates code to
   the v1 language using its types: `Ref` to pointers, `type T struct`
@@ -351,8 +360,9 @@ earlier syntax: `glosstool v1` then brings it up to date).
   slot, other fields share slots of their own type), and each slot keeps a
   Go type so the garbage collector's pointer maps stay static; fields of
   other types (a float and a struct, say) still don't overlap. An enum
-  with a split string has generated equality and hash functions, and the
-  Delve `gp` command prints its strings as `string(N bytes)`.
+  with a split string has generated equality and hash functions; its
+  debug information has the string as two fields, `s.ptr` and `s.len`,
+  which the lldb formatters join.
 - Stack allocation of changed contexts.
 - `?` and switch expressions in `for` post statements, `case` expressions
   and `select` cases; `?` in arrow functions whose result type is

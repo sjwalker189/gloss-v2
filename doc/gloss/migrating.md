@@ -88,6 +88,9 @@ These changes have no tool and are made by hand:
   `GLOSSROOT`, `GLOSSOS`, `GLOSSARCH` and `GLOSSCACHE`; the `GO*`
   variables are ignored. `gloss env GOHOSTOS` and `GOHOSTARCH` still
   answer, for scripts.
+- Debug with lldb (or gdb on Linux), not Delve: the debug information
+  no longer says its language is Go. `misc/gloss/dlv` is gone; load
+  `misc/gloss/lldb/gloss.py` in lldb instead of `gloss.star` in Delve.
 
 ## 5. Go packages
 

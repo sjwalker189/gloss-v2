@@ -330,7 +330,7 @@ Each milestone is independently shippable and gated on the perf checks in Verifi
 - **M9 — Tooling:**
   - `gloss fmt`, built on `syntax/printer.go`.
   - A Gloss LSP built on the fork's `syntax` and `types2`. gopls cannot be used because it depends on `go/types`.
-  - Delve pretty-printers for enums, unions and tuples. DWARF already works because the lowered types are plain structs.
+  - Debugger support for enums, unions and tuples: done 5 Dec 2026 (DWARF variant parts, DW_LANG_Gloss, lldb formatters in misc/gloss/lldb; Delve dropped).
 
 Then: overlapped enum layout (v2), stack-allocated context (v2), `into` error conversion, linear types.
 

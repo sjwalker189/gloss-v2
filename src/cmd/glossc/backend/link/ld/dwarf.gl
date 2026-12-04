@@ -195,7 +195,7 @@ struct Dwctxt {
 
 		var st sym.SymKind
 		switch abbrev {
-		case dwarf.dw_ABRV_FUNCTYPEPARAM, dwarf.dw_ABRV_FUNCTYPEOUTPARAM, dwarf.dw_ABRV_DOTDOTDOT, dwarf.dw_ABRV_STRUCTFIELD, dwarf.dw_ABRV_ARRAYRANGE:
+		case dwarf.dw_ABRV_FUNCTYPEPARAM, dwarf.dw_ABRV_FUNCTYPEOUTPARAM, dwarf.dw_ABRV_DOTDOTDOT, dwarf.dw_ABRV_STRUCTFIELD, dwarf.dw_ABRV_ARRAYRANGE, dwarf.dw_ABRV_VARIANT_PART, dwarf.dw_ABRV_VARIANT, dwarf.dw_ABRV_VARIANT_DEFAULT:
 			// There are no relocations against these dies, and their names
 			// are not unique, so don't create a symbol.
 			return die
@@ -526,6 +526,7 @@ struct Dwctxt {
 			typedefdie = self.dotypedef(&dwtypes, name, die)
 			newattr(die, dwarf.dw_AT_byte_size, dwarf.dw_CLS_CONSTANT, bytesize, 0)
 			val nfields = decodetypeStructFieldCount(self.ldr, self.arch, gotype)
+			var members List<*dwarf.DWDie>
 			for var i = 0; i < nfields; i++ {
 				var f = decodetypeStructFieldName(self.ldr, self.arch, gotype, i)
 				val s = decodetypeStructFieldType(self.linkctxt, self.arch, gotype, i)
@@ -540,7 +541,9 @@ struct Dwctxt {
 				if decodetypeStructFieldEmbedded(self.ldr, self.arch, gotype, i) {
 					newattr(fld, dwarf.dw_AT_go_embedded_field, dwarf.dw_CLS_FLAG, 1, 0)
 				}
+				members.push(fld)
 			}
+			self.glossVariants(die, gotype, name, bytesize, members)
 
 		case abi.unsafePointer:
 			die = self.newdie(&dwtypes, dwarf.dw_ABRV_BARE_PTRTYPE, name)
@@ -576,6 +579,118 @@ struct Dwctxt {
 			return typedefdie
 		}
 		return die
+	}
+
+	// glossVariants adds a variant part to the DIE of a struct that is a
+	// Gloss enum or union, so a debugger can tell which variant a value
+	// holds and show only its payload. The struct's own members (the
+	// payload slots and the tag) stay, for debuggers that don't read
+	// variant parts. An enum is
+	//
+	//	struct { _ [0]struct { V P "gloss:\"variant,1,2+3\""; ... } "gloss:\"variants\""; _0 S0; ...; _tag uint8 "gloss:\"enum\"" }
+	//
+	// where variant V's payload fields are in the numbered fields (two
+	// for a split string), and a union is
+	//
+	//	struct { _tag uint8 "gloss:\"union\""; [Nil struct{}]; V1 T1; ... }
+	//
+	// A niche enum (Option<*T>) has a [0]uint8 tag: its pointer is the
+	// discriminant, 0 for the first variant and anything else for the
+	// second.
+	mut fn glossVariants(die *dwarf.DWDie, gotype loader.Sym, name string, bytesize i64, members List<*dwarf.DWDie>) {
+		val ldr = self.ldr
+		val arch = self.arch
+		val n = len(members)
+		if n < 1 {
+			return
+		}
+		val first = decodetypeStructFieldTag(ldr, arch, gotype, 0)
+		if first == `gloss:"union"` {
+			val vp = self.newdie(die, dwarf.dw_ABRV_VARIANT_PART, "variants")
+			self.newrefattr(vp, dwarf.dw_AT_discr, self.memberSym(members[0], name))
+			for var i = 1; i < n; i++ {
+				val f = decodetypeStructFieldName(ldr, arch, gotype, i)
+				val v = self.newdie(vp, dwarf.dw_ABRV_VARIANT, f)
+				newattr(v, dwarf.dw_AT_discr_value, dwarf.dw_CLS_CONSTANT, i64(i-1), nil)
+				if f == "Nil" {
+					continue
+				}
+				val t = decodetypeStructFieldType(self.linkctxt, arch, gotype, i)
+				val m = self.newdie(v, dwarf.dw_ABRV_STRUCTFIELD, self.ldr.symName(t)[len("type:"):])
+				self.newrefattr(m, dwarf.dw_AT_type, self.defgotype(t))
+				newmemberoffsetattr(m, i32(decodetypeStructFieldOffset(ldr, arch, gotype, i)))
+			}
+			return
+		}
+		if n < 2 || first != `gloss:"variants"` || decodetypeStructFieldTag(ldr, arch, gotype, n-1) != `gloss:"enum"` {
+			return
+		}
+		val tagType = decodetypeStructFieldType(self.linkctxt, arch, gotype, n-1)
+		val niche = decodetypeSize(arch, ldr.data(tagType)) == 0
+		val discr = switch { case niche: members[1]; default: members[n-1] }
+		val vp = self.newdie(die, dwarf.dw_ABRV_VARIANT_PART, "variants")
+		self.newrefattr(vp, dwarf.dw_AT_discr, self.memberSym(discr, name))
+		val desc = decodetypeArrayElem(self.linkctxt, arch, decodetypeStructFieldType(self.linkctxt, arch, gotype, 0))
+		val nv = decodetypeStructFieldCount(ldr, arch, desc)
+		for var j = 0; j < nv; j++ {
+			val vname = decodetypeStructFieldName(ldr, arch, desc, j)
+			val vtag = decodetypeStructFieldTag(ldr, arch, desc, j)
+			val payload = decodetypeStructFieldType(self.linkctxt, arch, desc, j)
+			var v *dwarf.DWDie
+			if niche && j == 1 {
+				v = self.newdie(vp, dwarf.dw_ABRV_VARIANT_DEFAULT, vname)
+			} else {
+				v = self.newdie(vp, dwarf.dw_ABRV_VARIANT, vname)
+				newattr(v, dwarf.dw_AT_discr_value, dwarf.dw_CLS_CONSTANT, i64(j), nil)
+			}
+			// The variant's payload as a struct the enum's size, its fields
+			// at the offsets of the slots they are kept in.
+			val vt = self.newdie(&dwtypes, dwarf.dw_ABRV_STRUCTTYPE, name + "." + vname)
+			newattr(vt, dwarf.dw_AT_byte_size, dwarf.dw_CLS_CONSTANT, bytesize, 0)
+			newattr(vt, dwarf.dw_AT_go_kind, dwarf.dw_CLS_CONSTANT, i64(abi.Struct), 0)
+			val isTuple = decodetypeStructFieldCount(ldr, arch, payload) > 0 && decodetypeStructFieldTag(ldr, arch, payload, 0) == `gloss:"tuple"`
+			var i = 0
+			for s in strings.split(strings.trimSuffix(strings.trimPrefix(vtag, `gloss:"variant`), `"`), ",") {
+				if s == "" {
+					continue
+				}
+				var fname = decodetypeStructFieldName(ldr, arch, payload, i)
+				if isTuple {
+					fname = fmt.sprintf("%d", i)
+				}
+				val slots = strings.split(s, "+")
+				if len(slots) == 1 {
+					val k = atoiSlot(slots[0])
+					val m = self.newdie(vt, dwarf.dw_ABRV_STRUCTFIELD, fname)
+					self.newrefattr(m, dwarf.dw_AT_type, self.defgotype(decodetypeStructFieldType(self.linkctxt, arch, payload, i)))
+					newmemberoffsetattr(m, i32(decodetypeStructFieldOffset(ldr, arch, gotype, k)))
+				} else {
+					// A string split into a data slot and a length slot.
+					for p, part in ["ptr", "len"] {
+						val k = atoiSlot(slots[p])
+						val m = self.newdie(vt, dwarf.dw_ABRV_STRUCTFIELD, fname + "." + part)
+						self.newrefattr(m, dwarf.dw_AT_type, self.defgotype(decodetypeStructFieldType(self.linkctxt, arch, gotype, k)))
+						newmemberoffsetattr(m, i32(decodetypeStructFieldOffset(ldr, arch, gotype, k)))
+					}
+				}
+				i++
+			}
+			val m = self.newdie(v, dwarf.dw_ABRV_STRUCTFIELD, vname)
+			self.newrefattr(m, dwarf.dw_AT_type, loader.Sym(vt.sym.(DwSym)))
+			newmemberoffsetattr(m, 0)
+		}
+	}
+
+	// memberSym gives a struct member's DIE a symbol of its own, so a
+	// variant part's DW_AT_discr can refer to it, and returns it.
+	mut fn memberSym(m *dwarf.DWDie, typeName string) loader.Sym {
+		val ds = self.ldr.lookupOrCreateSym(dwarf.infoPrefix + typeName + "..discr", 0)
+		val dsu = self.ldr.makeSymbolUpdater(ds)
+		dsu.setType(sym.sdwarftype)
+		self.ldr.setAttrNotInSymbolTable(ds, true)
+		self.ldr.setAttrReachable(ds, true)
+		m.sym = DwSym(ds)
+		return ds
 	}
 
 	mut fn nameFromDIESym(dwtypeDIESym loader.Sym) string {
@@ -2070,6 +2185,15 @@ fn reversetree(list **dwarf.DWDie) {
 	}
 }
 
+// atoiSlot parses a slot number in a Gloss enum's variant tag.
+fn atoiSlot(s string) int {
+	var n = 0
+	for c in List<byte>(s) {
+		n = n*10 + int(c-'0')
+	}
+	return n
+}
+
 fn newmemberoffsetattr(die *dwarf.DWDie, offs i32) {
 	newattr(die, dwarf.dw_AT_data_member_location, dwarf.dw_CLS_CONSTANT, i64(offs), nil)
 }
@@ -2289,7 +2413,7 @@ fn dwarfGenerateDebugInfo(ctxt *Link) {
 				cuabrv = dwarf.dw_ABRV_COMPUNIT_TEXTLESS
 			}
 			unit.dwInfo = d.newdie(&dwroot, cuabrv, unit.lib.pkg)
-			newattr(unit.dwInfo, dwarf.dw_AT_language, dwarf.dw_CLS_CONSTANT, i64(dwarf.dw_LANG_Go), 0)
+			newattr(unit.dwInfo, dwarf.dw_AT_language, dwarf.dw_CLS_CONSTANT, i64(dwarf.dw_LANG_Gloss), 0)
 			// OS X linker requires compilation dir or absolute path in comp unit name to output debug info.
 			val compDir = getCompilationDir()
 			// TODO: Make this be the actual compilation directory, not
@@ -2473,7 +2597,8 @@ fn dwarfcompress(ctxt *Link) {
 		syms       List<loader.Sym>
 	}
 
-	val supported = ctxt.Target.isELF || ctxt.isWindows() || ctxt.isDarwin()
+	// Not on macOS: lldb and dsymutil read only uncompressed __debug sections.
+	val supported = ctxt.Target.isELF || ctxt.isWindows()
 	if !ctxt.compressDWARF || !supported || ctxt.isExternal() {
 		return
 	}

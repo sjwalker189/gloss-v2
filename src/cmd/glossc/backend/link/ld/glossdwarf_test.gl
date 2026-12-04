@@ -1,0 +1,156 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package ld
+
+import (
+	"debug/dwarf"
+	"debug/elf"
+	"debug/macho"
+	"fs"
+	"process"
+	"strings"
+	"testing"
+)
+
+const variantsProgram = `import "fmt"
+
+enum Shape {
+	Circle(r f64)
+	Rect(w, h f64)
+	Empty
+}
+
+struct Point { x, y int }
+
+fn main() {
+	val shape = Shape.Rect(w: 2, h: 3)
+	val ptr = Some(&Point(x: 1, y: 2))
+	var id int | string = "x"
+	fmt.println(shape, ptr, id)
+}
+`
+
+// buildDwarf builds src and returns its debug information.
+fn buildDwarf(t *testing.T, src string) *dwarf.Data {
+	val dir = fs.tempDir("glossdwarf").expect("temp dir")
+	defer { _ = fs.remove(dir, true) }
+	fs.write(fs.join(dir, "main.gl"), src).expect("write main.gl")
+	val app = fs.join(dir, "app")
+	if val Err(e) = process.command("gloss", "build", "-o", app, "main.gl").dir(dir).run() {
+		t.fatalf("gloss build: %s", e.error())
+	}
+	if val mf, err = macho.Open(app); err == nil {
+		defer mf.Close()
+		val d, err2 = mf.DWARF()
+		if err2 != nil {
+			t.fatalf("DWARF: %v", err2)
+		}
+		return d
+	}
+	val ef, err = elf.Open(app)
+	if err != nil {
+		t.fatalf("open %s: %v", app, err)
+	}
+	defer ef.Close()
+	val d, err2 = ef.DWARF()
+	if err2 != nil {
+		t.fatalf("DWARF: %v", err2)
+	}
+	return d
+}
+
+// A variant part as read back: the variants' member names, and how
+// many variants have no discriminant value (the default).
+struct readVariants {
+	names    List<string>
+	defaults int
+}
+
+// variantsOf returns the variant part of each named struct type.
+fn variantsOf(t *testing.T, d *dwarf.Data) (Map<string, readVariants>, Map<string, i64>) {
+	var out Map<string, readVariants> = {}
+	var langs Map<string, i64> = {}
+	val r = d.Reader()
+	var depth = 0
+	var current = ""
+	var structDepth = -1
+	var inVariant = false
+	for {
+		val e, err = r.Next()
+		if err != nil {
+			t.fatalf("reading DWARF: %v", err)
+		}
+		if e == nil {
+			break
+		}
+		if e.Tag == 0 {
+			depth--
+			if depth <= structDepth {
+				structDepth = -1
+				current = ""
+			}
+			continue
+		}
+		val name = switch val v = e.Val(dwarf.AttrName); typeof(v) {
+		case string: v
+		default: ""
+		}
+		switch e.Tag {
+		case dwarf.TagCompileUnit:
+			if val l, ok = e.Val(dwarf.AttrLanguage).(i64); ok {
+				langs[name] = l
+			}
+		case dwarf.TagStructType:
+			if structDepth < 0 {
+				current = name
+				structDepth = depth
+			}
+		case dwarf.TagVariant:
+			inVariant = true
+			if e.Val(dwarf.AttrDiscrValue) == nil {
+				var rv = out[current]
+				rv.defaults++
+				out[current] = rv
+			}
+		case dwarf.TagMember:
+			if inVariant && current != "" {
+				var rv = out[current]
+				rv.names.push(name)
+				out[current] = rv
+				inVariant = false
+			}
+		default:
+		}
+		if e.Children {
+			depth++
+		}
+	}
+	return (out, langs)
+}
+
+pub fn testGlossVariantParts(t *testing.T) {
+	val d = buildDwarf(t, variantsProgram)
+	val vs, langs = variantsOf(t, d)
+	if langs["main"] != 0x8e10 {
+		t.errorf("main's compile unit language = %#x, want DW_LANG_Gloss (0x8e10)", langs["main"])
+	}
+	val shape = vs["main.Shape"]
+	if strings.join(shape.names, ",") != "Circle,Rect,Empty" || shape.defaults != 0 {
+		t.errorf("main.Shape variants = %v (%d default), want Circle,Rect,Empty", shape.names, shape.defaults)
+	}
+	val opt = vs["gloss/core.Option[*main.Point]"]
+	if strings.join(opt.names, ",") != "None,Some" || opt.defaults != 1 {
+		t.errorf("Option[*main.Point] variants = %v (%d default), want None,Some with Some the default", opt.names, opt.defaults)
+	}
+	var union = ""
+	for name, rv in vs {
+		if strings.contains(name, "union") {
+			union = strings.join(rv.names, ",")
+		}
+	}
+	if union != "int,string" {
+		t.errorf("int | string variants = %q, want int,string", union)
+	}
+}
