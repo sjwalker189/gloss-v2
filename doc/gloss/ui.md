@@ -368,7 +368,8 @@ Renderers use keys to offer services, such as `html.location` and
     characters, never before closing punctuation. `vertical` text runs
     in columns. A word too long for its line breaks at a soft hyphen,
     or by Liang's algorithm when `setHyphenation` has patterns (TeX's
-    format; none are bundled).
+    format; `gloss/ui/gui/hyphen/en` bundles American English's, from
+    `hyph-en-us.tex`, and `en.use()` sets them).
   - **Text.** The platform shapes each line (on macOS, CTLine: kerning,
     ligatures, fallback fonts for emoji and other scripts, carets).
     Glyphs are rasterised one at a time and cached, by font, glyph, scale
@@ -806,7 +807,7 @@ reusable set of them.
 | `text-transform` | `textTransform` (upper, lower, capitalize) |
 | `direction`, `unicode-bidi` | right-to-left and mixed text by Unicode's bidirectional algorithm; Text `direction` (auto, left to right, right to left) |
 | `writing-mode: vertical-rl` | Text `vertical`: columns right to left, East Asian characters upright, others turned |
-| `hyphens`, `&shy;` | soft hyphens break words (shown as "-"); Text `hyphens` (manual, auto, none); `setHyphenation(patterns)` gives auto TeX's patterns |
+| `hyphens`, `&shy;` | soft hyphens break words (shown as "-"); Text `hyphens` (manual, auto, none); `setHyphenation(patterns)` gives auto TeX's patterns; `gloss/ui/gui/hyphen/en`'s `en.use()` sets English's |
 | `line-break` (CJK) | lines break between East Asian characters, not before closing punctuation |
 | `cursor`, `pointer-events` | `cursor`, `pointerEvents` |
 | `prefers-color-scheme` | windows follow the system's appearance (`useSystemDark()`); `useTheme()` sets the theme |
@@ -868,10 +869,10 @@ Tags resolve by scope like any other name.
     platform's.
   - Vertical text has no selection or carets, and its sideways runs
     aren't shaped vertically (no vertical glyph forms).
-  - No hyphenation patterns are bundled: Hyphens.Auto needs
-    `setHyphenation`. For English, TeX's `hyph-en-us.tex` (permissive
-    licence) has the patterns and exceptions in its format. Bundling it,
-    as `gloss/ui/gui/hyphen/en`, is pending a decision.
+  - Only American English's hyphenation patterns are bundled
+    (`gloss/ui/gui/hyphen/en`, TeX's `hyph-en-us.tex`): other languages'
+    need `setHyphenation` with their TeX patterns, and the patterns are
+    one language for the whole program, not per Text.
   - Touch is one finger at a time: pinching and rotating, and the
     trackpad's gestures (macOS completeness), aren't read yet.
   - Calls from C into Gloss must come from a thread inside a call into C,
