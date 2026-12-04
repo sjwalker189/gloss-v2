@@ -1,0 +1,1061 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package doc describes the pub API of Gloss packages, read from their
+// source with glossc's own parser, for glosstool doc:
+//
+//	glosstool doc [-json] dir...
+//
+// For each package directory (dir/... names every package below dir) it
+// lists the package's doc comment and each pub declaration in source
+// order, grouped by kind: the declaration as written (default
+// arguments, generics and types exactly as in the source, whitespace
+// normalized; for structs, enums, interfaces and types with methods only
+// their pub members, without bodies), its doc comment, and where it is.
+// A pub name without a doc comment is marked "documented": false and
+// counted. With -json the packages are written as one JSON object
+// {"packages": [...]}; without, as text.
+//
+// The files of a package are its non-test .gl files built for the
+// target ($GLOSSOS and $GLOSSARCH, or the host): those with another
+// system's _os or _arch suffix, or a #build line that doesn't hold, are
+// left out.
+package doc
+
+import (
+	"../../cst"
+	"../../syntax"
+	"fmt"
+	"fs"
+	"io"
+	"json"
+	"os"
+	"strings"
+	"text"
+)
+
+// A Package is the pub API of one package.
+pub struct Package {
+	pub importPath   string
+	pub name         string
+	pub dir          string
+	pub doc          string
+	pub files        List<string>
+	pub names        int // the pub names counted for documented: declarations and methods
+	pub undocumented int
+	pub functions    List<Decl>
+	pub structs      List<Decl>
+	pub enums        List<Decl>
+	pub interfaces   List<Decl>
+	pub types        List<Decl>
+	pub consts       List<Decl>
+	pub vars         List<Decl>
+	pub overloads    List<Decl>
+	pub extends      List<Decl>
+
+	// all returns every declaration of the package in source order.
+	pub fn all() List<Decl> {
+		var out List<Decl> = []
+		out.push(...self.functions)
+		out.push(...self.structs)
+		out.push(...self.enums)
+		out.push(...self.interfaces)
+		out.push(...self.types)
+		out.push(...self.consts)
+		out.push(...self.vars)
+		out.push(...self.overloads)
+		out.push(...self.extends)
+		out.sort((a, b) => a.order - b.order)
+		return out
+	}
+}
+
+// A Decl is a pub declaration, or a member of one: a field, method,
+// variant or interface method.
+pub struct Decl {
+	pub name string
+	// fn, struct, enum, interface, type, alias, const, var, overload,
+	// extend; and for members field, embedded, method, variant.
+	pub kind string
+	// The declaration as written; for a struct, enum, interface or type
+	// with methods, its pub members are listed without bodies.
+	pub decl string
+	// For a struct, enum, interface or type: the declaration without
+	// methods (a struct's pub fields, an enum's variants).
+	pub header     ?string
+	pub doc        string
+	pub documented bool
+	pub file       string
+	pub line       int
+	pub order      int     // the position in the package's source order
+	pub typ        ?string `json:"type"` // a field's type
+	pub fields     ?List<Decl>
+	pub methods    ?List<Decl>
+	pub variants   ?List<Decl>
+	pub payload    ?List<PayloadItem> // a variant's
+	pub attributes ?List<string>      // @noinline, @deprecated("...")
+}
+
+// A PayloadItem is one value a variant holds.
+pub struct PayloadItem {
+	pub name ?string
+	pub typ  string `json:"type"`
+}
+
+// An Output is what glosstool doc -json writes.
+pub struct Output {
+	pub packages List<Package>
+}
+
+// run is glosstool doc: it describes the packages in the directories of
+// args.
+pub fn run(args List<string>) int {
+	var asJSON = false
+	var dirs List<string> = []
+	for a in args {
+		match a {
+			"-json" => {
+				asJSON = true
+			},
+			_ => {
+				if len(a) > 1 && a[0] == '-' {
+					fmt.eprintf("glosstool doc: unknown flag %s\n", a)
+					fmt.eprint("usage: glosstool doc [-json] dir...\n")
+					return 2
+				}
+				dirs.push(a)
+			},
+		}
+	}
+	if len(dirs) == 0 {
+		dirs = ["."]
+	}
+	val t = target()
+	var pkgs List<Package> = []
+	var status = 0
+	for d in dirs {
+		val expanded = expand(d)
+		if val Err(e) = expanded {
+			fmt.eprintln("glosstool doc:", e)
+			status = 1
+			continue
+		}
+		for dir in expanded.unwrap([]) {
+			match load(dir, t) {
+				Ok(p) => pkgs.push(p),
+				Err(e) => {
+					fmt.eprintf("glosstool doc: %s: %s\n", dir, e)
+					status = 1
+				},
+			}
+		}
+	}
+	if asJSON {
+		_ = io.write(io.stdout, json.encode(Output(packages: pkgs), true) + "\n")
+	} else {
+		for p in pkgs {
+			_ = io.write(io.stdout, textOf(p))
+		}
+	}
+	return status
+}
+
+// expand returns dir, or for dir/... every package directory below dir.
+fn expand(arg string) Result<List<string>, string> {
+	val root = match strings.cutSuffix(arg, "/...") {
+		Some(r) => r,
+		None => return Ok([arg]),
+	}
+	var out List<string> = []
+	if hasSource(root) {
+		out.push(root)
+	}
+	val entries = fs.walk(root).collect().mapErr(e => e.error())?
+	for e in entries {
+		if !e.isDir() {
+			continue
+		}
+		val rel = e.path[len(root) + 1:]
+		if text.split(rel, "/").any(p => p == "testdata" || text.startsWith(p, "_") || text.startsWith(p, ".")) {
+			continue
+		}
+		if hasSource(e.path) {
+			out.push(e.path)
+		}
+	}
+	return Ok(out)
+}
+
+// hasSource reports whether dir holds a non-test .gl file.
+fn hasSource(dir string) bool {
+	val entries = fs.list(dir).collect().unwrap([])
+	return entries.any(e => !e.isDir() && isSource(e.name))
+}
+
+fn isSource(name string) bool {
+	return text.endsWith(name, ".gl") && !text.endsWith(name, "_test.gl") && !text.startsWith(name, "_") && !text.startsWith(name, ".")
+}
+
+// A Target is the system and architecture whose files are read.
+struct Target {
+	os   string
+	arch string
+}
+
+fn target() Target {
+	val hostOS = switch os.system() { case os.System.MacOS: "darwin"; default: os.system().string() }
+	return Target(
+		os: os.env("GLOSSOS").filter(s => s != "").unwrap(hostOS),
+		arch: os.env("GLOSSARCH").filter(s => s != "").unwrap(os.arch()),
+	)
+}
+
+// A Source is one file of a package, parsed.
+struct Source {
+	name  string
+	src   string
+	lines List<int> // the offset each line starts at
+	tree  *cst.Tree
+}
+
+// sourceOf parses the file name, with the text src.
+fn sourceOf(name string, src string) Source {
+	val s = syntax.desugarForeign(src).0
+	return Source(name: name, src: s, lines: lineStarts(s), tree: cst.parse(s))
+}
+
+// load reads the package in dir.
+fn load(dir string, t Target) Result<Package, string> {
+	var files List<Source> = []
+	val entries = fs.list(dir).collect().mapErr(e => e.error())?
+	for e in entries {
+		if e.isDir() || !isSource(e.name) || !goodFileName(e.name, t.os, t.arch) {
+			continue
+		}
+		val raw = fs.readText(e.path).mapErr(e => e.error())?
+		if !matchHeader(raw, t)? {
+			continue
+		}
+		files.push(sourceOf(e.name, raw))
+	}
+	if len(files) == 0 {
+		return Err("no Gloss files")
+	}
+	var p = Package(
+		importPath: importPath(dir),
+		name: "",
+		dir: dir,
+		doc: "",
+		files: files.map(f => f.name).collect(),
+		names: 0,
+		undocumented: 0,
+		functions: [],
+		structs: [],
+		enums: [],
+		interfaces: [],
+		types: [],
+		consts: [],
+		vars: [],
+		overloads: [],
+		extends: [],
+	)
+	var r = Reader(order: 0)
+	for f in files {
+		val root = f.tree.root()
+		if val Some(pc) = root.firstChild(cst.NodeKind.PackageClause) {
+			if p.name == "" {
+				if val Some(n) = pc.token(Ident) {
+					p.name = n.text()
+				}
+			}
+			val d = docAbove(f, pc)
+			// The package's doc is the first one, or doc.gl's.
+			if d != "" && (p.doc == "" || f.name == "doc.gl") {
+				p.doc = d
+			}
+		}
+		for n in root.children() {
+			r.top(f, n, &p)
+		}
+	}
+	if p.name == "" {
+		p.name = fs.base(dir)
+	}
+	for d in p.all() {
+		count(&p, d)
+	}
+	return Ok(p)
+}
+
+// count adds d and its methods to p's count of pub names, and those
+// without docs to the undocumented.
+fn count(p *Package, d Decl) {
+	p.names++
+	if !d.documented {
+		p.undocumented++
+	}
+	if d.kind == "interface" {
+		return // its methods are documented by the interface
+	}
+	for m in d.methods ?? [] {
+		p.names++
+		if !m.documented {
+			p.undocumented++
+		}
+	}
+}
+
+// importPath returns the import path of the package in dir: its path
+// below the tree's src (the standard library's below src/gloss/std).
+fn importPath(dir string) string {
+	val abs = fs.clean(fs.absolute(dir).unwrap(dir))
+	var rel = abs
+	if val Some(root) = os.env("GLOSSROOT").filter(r => r != "") {
+		if val Some(r) = strings.cutPrefix(abs, fs.clean(root) + "/src/") {
+			rel = r
+		}
+	}
+	if rel == abs {
+		if val Some((_, r)) = text.cutLast(abs, "/src/") {
+			rel = r
+		} else {
+			rel = fs.base(abs)
+		}
+	}
+	return text.trimPrefix(rel, "gloss/std/")
+}
+
+// A Reader turns a file's declarations into Decls.
+struct Reader {
+	order int
+
+	mut fn next() int {
+		self.order++
+		return self.order
+	}
+
+	// top reads n, a child of a file's root, into p.
+	mut fn top(f Source, n cst.Node, p *Package) {
+		match n.kind() {
+			FnDecl => {
+				if n.hasToken(Pub) {
+					p.functions.push(self.fnDecl(f, n, "fn"))
+				}
+			},
+			StructDecl => if n.hasToken(Pub) {
+				p.structs.push(self.container(f, n, "struct"))
+			},
+			EnumDecl => if n.hasToken(Pub) {
+				p.enums.push(self.container(f, n, "enum"))
+			},
+			InterfaceDecl => if n.hasToken(Pub) {
+				p.interfaces.push(self.container(f, n, "interface"))
+			},
+			TypeDecl => if n.hasToken(Pub) {
+				p.types.push(self.typeDecl(f, n, None))
+			},
+			ConstDecl => if n.hasToken(Pub) {
+				p.consts.push(...self.valueDecl(f, n, None))
+			},
+			VarDecl => if n.hasToken(Pub) {
+				p.vars.push(...self.valueDecl(f, n, None))
+			},
+			DeclGroup => if n.hasToken(Pub) {
+				for spec in n.children() {
+					match spec.kind() {
+						TypeDecl => p.types.push(self.typeDecl(f, spec, Some(n))),
+						ConstDecl => p.consts.push(...self.valueDecl(f, spec, Some(n))),
+						VarDecl => p.vars.push(...self.valueDecl(f, spec, Some(n))),
+						_ => {},
+					}
+				}
+			},
+			OverloadDecl => if n.hasToken(Pub) {
+				val name = nameIn(n)
+				p.overloads.push(self.decl(f, n, name, "overload", flatten(n, skipAttrs)))
+			},
+			ExtendDecl => {
+				val d = self.container(f, n, "extend")
+				if len(d.methods ?? []) > 0 {
+					p.extends.push(d)
+				}
+			},
+			_ => {},
+		}
+	}
+
+	// decl makes the Decl of the node n.
+	mut fn decl(f Source, n cst.Node, name string, kind string, src string) Decl {
+		val doc = docOf(f, n)
+		return Decl(
+			name: name,
+			kind: kind,
+			decl: src,
+			header: None,
+			doc: doc,
+			documented: doc != "",
+			file: f.name,
+			line: lineOf(f, n.start()),
+			order: self.next(),
+			typ: None,
+			fields: None,
+			methods: None,
+			variants: None,
+			payload: None,
+			attributes: attributesOf(n),
+		)
+	}
+
+	mut fn fnDecl(f Source, n cst.Node, kind string) Decl {
+		return self.decl(f, n, nameIn(n), kind, flatten(n, skipBody))
+	}
+
+	// container reads a struct, enum, interface or extend: the
+	// declaration's header and its pub members.
+	mut fn container(f Source, n cst.Node, kind string) Decl {
+		val head = headerOf(n)
+		val name = switch {
+		case kind == "extend": text.trim(text.trimPrefix(head, "extend"))
+		default: nameIn(n)
+		}
+		var d = self.decl(f, n, name, kind, head)
+		var fields List<Decl> = []
+		var methods List<Decl> = []
+		var variants List<Decl> = []
+		var lines List<string> = [] // the members shown in decl
+		var hidden = false
+		for c in n.children() {
+			match c.kind() {
+				FieldDecl => {
+					if !c.hasToken(Pub) {
+						hidden = true
+						continue
+					}
+					val src = flatten(c, skipAttrs)
+					val typ = typeOf(c)
+					var names = namesIn(c)
+					val kind = switch { case len(names) == 0: "embedded"; default: "field" }
+					if len(names) == 0 {
+						names = [typ]
+					}
+					for nm in names {
+						var fd = self.decl(f, c, nm, kind, src)
+						fd.typ = Some(typ)
+						fields.push(fd)
+					}
+					lines.push(src)
+				},
+				FnDecl => {
+					if kind != "interface" && !c.hasToken(Pub) {
+						continue
+					}
+					val m = self.fnDecl(f, c, "method")
+					methods.push(m)
+					lines.push(m.decl)
+				},
+				Variant => {
+					var v = self.decl(f, c, nameIn(c), "variant", flatten(c, skipAttrs))
+					v.payload = Some(payloadOf(c))
+					variants.push(v)
+					lines.push(v.decl)
+				},
+				_ => {
+					// An interface's embedded interfaces and type sets.
+					if kind == "interface" && isType(c) {
+						lines.push(flatten(c, skipAttrs))
+					}
+				},
+			}
+		}
+		val headLines = lines.filter(l => !isMethodLine(l, kind)).collect()
+		d.decl = block(head, lines, hidden)
+		d.header = Some(block(head, headLines, hidden))
+		d.methods = Some(methods)
+		if kind == "struct" {
+			d.fields = Some(fields)
+		}
+		if kind == "enum" {
+			d.variants = Some(variants)
+		}
+		return d
+	}
+
+	// typeDecl reads type Name T, type Name = T, or type Name T { methods },
+	// alone or in a group (then group is the DeclGroup).
+	mut fn typeDecl(f Source, n cst.Node, group Option<cst.Node>) Decl {
+		val kind = switch { case n.hasToken(Assign): "alias"; default: "type" }
+		var head = headerOf(n)
+		if val Some(g) = group {
+			head = groupPrefix(g) + head
+		}
+		var d = self.decl(f, n, nameIn(n), kind, head)
+		if val Some(g) = group {
+			if d.doc == "" {
+				d.doc = docOf(f, g)
+				d.documented = d.doc != ""
+			}
+		}
+		var methods List<Decl> = []
+		for c in n.childrenOf(cst.NodeKind.FnDecl) {
+			if c.hasToken(Pub) {
+				methods.push(self.fnDecl(f, c, "method"))
+			}
+		}
+		if len(methods) > 0 {
+			d.decl = block(head, methods.map(m => m.decl).collect(), false)
+			d.header = Some(head)
+			d.methods = Some(methods)
+		}
+		return d
+	}
+
+	// valueDecl reads const or var declarations, one per name.
+	mut fn valueDecl(f Source, n cst.Node, group Option<cst.Node>) List<Decl> {
+		val kind = switch { case n.kind() == cst.NodeKind.ConstDecl: "const"; default: "var" }
+		var src = flatten(n, c => switch {
+		case c.kind() == cst.NodeKind.DeclAttribute: Some("")
+		case isValue(c): Some(elide(flatten(c, skipAttrs)))
+		default: None
+		})
+		if val Some(g) = group {
+			src = groupPrefix(g) + src
+		}
+		var out List<Decl> = []
+		for nm in valueNames(n) {
+			var d = self.decl(f, n, nm, kind, src)
+			if val Some(g) = group {
+				if d.doc == "" {
+					d.doc = docOf(f, g)
+					d.documented = d.doc != ""
+				}
+			}
+			out.push(d)
+		}
+		return out
+	}
+}
+
+// block renders a declaration's header and member lines:
+// "head {\n\tline\n}".
+fn block(head string, lines List<string>, hidden bool) string {
+	if len(lines) == 0 && !hidden {
+		return head + " {}"
+	}
+	var b = text.Builder()
+	b.add(head).add(" {\n")
+	for l in lines {
+		b.add("\t").add(l).add("\n")
+	}
+	if hidden {
+		b.add("\t// has private fields\n")
+	}
+	b.add("}")
+	return b.string()
+}
+
+// isMethodLine reports whether a member line of decl is a method.
+fn isMethodLine(l string, kind string) bool {
+	return kind == "interface" && text.contains(l, "(") && !text.startsWith(l, "~") || text.startsWith(l, "pub fn ") || text.startsWith(l, "pub mut fn ") || text.startsWith(l, "fn ") || text.startsWith(l, "mut fn ")
+}
+
+// groupPrefix is the keyword of a group, "pub const ", to put before a
+// spec of it.
+fn groupPrefix(g cst.Node) string {
+	var s = ""
+	for t in g.tokens() {
+		match t.kind() {
+			Pub => s += "pub ",
+			Const => return s + "const ",
+			Var => return s + "var ",
+			Type => return s + "type ",
+			_ => {},
+		}
+	}
+	return s
+}
+
+// headerOf is the text of n before its first {, the start of its body.
+fn headerOf(n cst.Node) string {
+	var f = Flattener(out: "", ws: 0, comma: false, done: false)
+	for el in n.elements() {
+		if val ChildToken(t) = el {
+			if t.kind() == LBrace {
+				break
+			}
+			f.token(t.kind(), t.text())
+		} else if val ChildNode(c) = el {
+			f.node(c, skipAttrs)
+		}
+	}
+	return f.out
+}
+
+fn skipAttrs(n cst.Node) Option<string> {
+	if n.kind() == cst.NodeKind.DeclAttribute {
+		return Some("")
+	}
+	return None
+}
+
+fn skipBody(n cst.Node) Option<string> {
+	if n.kind() == cst.NodeKind.Block || n.kind() == cst.NodeKind.DeclAttribute {
+		return Some("")
+	}
+	return None
+}
+
+// flatten renders n as one line: its tokens, without comments, with
+// a single space where the source has white space on a line, none just
+// inside brackets that it broke over lines, and no trailing commas.
+// replace gives the text to put in place of a node, "" to leave it out.
+fn flatten(n cst.Node, replace fn(cst.Node) Option<string>) string {
+	var f = Flattener(out: "", ws: 0, comma: false, done: false)
+	f.node(n, replace)
+	return f.out
+}
+
+struct Flattener {
+	out   string
+	ws    int  // 0: no white space before the next token, 1: a space, 2: a line break
+	comma bool // a comma waits for the next token
+	done  bool
+
+	mut fn node(n cst.Node, replace fn(cst.Node) Option<string>) {
+		if val Some(s) = replace(n) {
+			if s != "" {
+				self.token(Ident, s)
+			}
+			return
+		}
+		for el in n.elements() {
+			match el {
+				ChildToken(t) => self.token(t.kind(), t.text()),
+				ChildNode(c) => self.node(c, replace),
+			}
+		}
+	}
+
+	mut fn token(kind syntax.TokenKind, s string) {
+		switch kind {
+		case Whitespace:
+			if text.contains(s, "\n") {
+				self.ws = 2
+			} else if self.ws == 0 {
+				self.ws = 1
+			}
+			return
+		case Comment:
+			if self.ws == 0 {
+				self.ws = 1
+			}
+			return
+		case Comma:
+			self.comma = true
+			self.ws = 0
+			return
+		}
+		val closer = s == ")" || s == "]" || s == "}"
+		if self.comma && !closer {
+			self.out += ","
+		}
+		if self.out != "" {
+			val opener = text.endsWith(self.out, "(") || text.endsWith(self.out, "[")
+			if self.ws == 1 && !(self.comma && closer) || self.ws == 2 && !opener && !closer {
+				self.out += " "
+			}
+		}
+		self.out += s
+		self.ws = 0
+		self.comma = false
+	}
+}
+
+// elide shortens a long value: its text up to its first bracket, then
+// "…" and the closing bracket.
+fn elide(s string) string {
+	if len(s) <= 80 {
+		return s
+	}
+	for i in len(s) {
+		val close = switch s[i] {
+		case '{': "}"
+		case '[': "]"
+		case '(': ")"
+		case '`', '"': "!"
+		default: ""
+		}
+		if close == "!" {
+			break
+		}
+		if close != "" {
+			return s[:i + 1] + "…" + close
+		}
+	}
+	return text.truncate(s, 80)
+}
+
+fn isValue(n cst.Node) bool {
+	return match n.kind() {
+		Literal | NameExpr | ParenExpr | TupleExpr | ListExpr | PrefixExpr | BinaryExpr | CallExpr | IndexExpr | SliceExpr | FieldExpr | ArrowFn | MatchExpr | TypeExpr | SwitchExpr | CastExpr | InstantiateExpr | FnLit | ObjectExpr | TemplateExpr | IsExpr | TryExpr => true,
+		_ => false,
+	}
+}
+
+fn isType(n cst.Node) bool {
+	return match n.kind() {
+		NameType | SliceType | PointerType | FnType | TupleType | UnionType | OptionType | TildeType | ChanType | InterfaceType | StructType => true,
+		_ => false,
+	}
+}
+
+// nameIn is the name a declaration declares: its first identifier.
+fn nameIn(n cst.Node) string {
+	for t in n.tokens() {
+		match t.kind() {
+			Pub | Mut | Fn | Struct | Enum | Interface | Type | Const | Var | Extern | Foreign | At => {},
+			Ident | TypeIdent => return t.text(),
+			_ => if isWord(t.text()) {
+				return t.text() // a keyword used as a name: pub fn as()
+			},
+		}
+	}
+	return ""
+}
+
+fn isWord(s string) bool {
+	return len(s) > 0 && (s[0] == '_' || s[0] >= 'a' && s[0] <= 'z' || s[0] >= 'A' && s[0] <= 'Z')
+}
+
+// namesIn is the names of a field: x, y of pub x, y int.
+fn namesIn(n cst.Node) List<string> {
+	var out List<string> = []
+	for t in n.tokens() {
+		match t.kind() {
+			Pub | Comma | String | Assign => {},
+			_ => if isWord(t.text()) {
+				out.push(t.text())
+			},
+		}
+	}
+	return out
+}
+
+// valueNames is the names of a const or var spec.
+fn valueNames(n cst.Node) List<string> {
+	var out List<string> = []
+	for t in n.tokens() {
+		if t.kind() == Assign {
+			break
+		}
+		match t.kind() {
+			Pub | Const | Var | Val | Comma => {},
+			_ => if isWord(t.text()) {
+				out.push(t.text())
+			},
+		}
+	}
+	return out
+}
+
+// typeOf is the type of a field.
+fn typeOf(n cst.Node) string {
+	for c in n.children() {
+		if isType(c) {
+			return flatten(c, skipAttrs)
+		}
+	}
+	return ""
+}
+
+// payloadOf is the values a variant holds.
+fn payloadOf(n cst.Node) List<PayloadItem> {
+	var out List<PayloadItem> = []
+	var pending List<string> = [] // the names of a, b T waiting for T
+	for c in n.children() {
+		if c.kind() == cst.NodeKind.Param {
+			var name Option<string> = None
+			var typ = ""
+			for t in c.tokens() {
+				if t.kind() == Ident || t.kind() == TypeIdent {
+					name = Some(t.text())
+					break
+				}
+			}
+			for cc in c.children() {
+				if isType(cc) {
+					typ = flatten(cc, skipAttrs)
+				}
+			}
+			if typ == "" {
+				// Only a name, so far: a, b T. (A lone type name is parsed
+				// as a name too.)
+				pending.push(name ?? "")
+				continue
+			}
+			for p in pending {
+				out.push(PayloadItem(name: Some(p), typ: typ))
+			}
+			pending = []
+			out.push(PayloadItem(name: name, typ: typ))
+		} else if isType(c) {
+			for p in pending {
+				out.push(PayloadItem(name: None, typ: p))
+			}
+			pending = []
+			out.push(PayloadItem(name: None, typ: flatten(c, skipAttrs)))
+		}
+	}
+	for p in pending {
+		out.push(PayloadItem(name: None, typ: p))
+	}
+	return out
+}
+
+fn attributesOf(n cst.Node) ?List<string> {
+	val attrs = n.childrenOf(cst.NodeKind.DeclAttribute).map(a => flatten(a, skipAttrs)).collect()
+	if len(attrs) == 0 {
+		return None
+	}
+	return Some(attrs)
+}
+
+// Doc comments
+
+// lineStarts returns the offset each line of src starts at.
+fn lineStarts(src string) List<int> {
+	var out List<int> = [0]
+	for i in len(src) {
+		if src[i] == '\n' {
+			out.push(i + 1)
+		}
+	}
+	return out
+}
+
+// lineOf is the line, from 1, of the offset off.
+fn lineOf(f Source, off u32) int {
+	val o = int(off)
+	var lo, hi = 0, len(f.lines)
+	for hi - lo > 1 {
+		val mid = (lo + hi) / 2
+		if f.lines[mid] <= o {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return lo + 1
+}
+
+// lineText is the text of line i (from 0) of f.
+fn lineText(f Source, i int) string {
+	val start = f.lines[i]
+	val end = switch { case i + 1 < len(f.lines): f.lines[i + 1] - 1; default: len(f.src) }
+	return f.src[start:end]
+}
+
+// docOf is the doc comment of n: the // lines directly above it, or else
+// a // comment after it on its last line.
+fn docOf(f Source, n cst.Node) string {
+	val d = docAbove(f, n)
+	if d != "" {
+		return d
+	}
+	val last = lineOf(f, n.end()) - 1
+	val rest = f.src[int(n.end()):f.lines[last] + len(lineText(f, last))]
+	val t = text.trim(rest)
+	if text.startsWith(t, "//") {
+		return commentText([t])
+	}
+	return ""
+}
+
+// docAbove is the block of // lines directly above n, markers stripped.
+fn docAbove(f Source, n cst.Node) string {
+	var i = lineOf(f, n.start()) - 1
+	// The text before n on its own line must be blank.
+	if text.trim(f.src[f.lines[i]:int(n.start())]) != "" {
+		return ""
+	}
+	var first = i
+	for first > 0 && text.startsWith(text.trim(lineText(f, first - 1)), "//") {
+		first--
+	}
+	var lines List<string> = []
+	for var j = first; j < i; j++ {
+		lines.push(text.trim(lineText(f, j)))
+	}
+	val doc = commentText(lines)
+	if text.startsWith(doc, "Copyright ") {
+		return ""
+	}
+	return doc
+}
+
+// commentText is the text of // comment lines: without the markers and
+// the space after them, and without directives (//go:...).
+fn commentText(lines List<string>) string {
+	var out List<string> = []
+	for l in lines {
+		var s = l[2:]
+		if text.startsWith(s, "go:") || text.startsWith(s, "line ") {
+			continue
+		}
+		s = text.trimPrefix(s, " ")
+		out.push(text.trimEnd(s))
+	}
+	for len(out) > 0 && out[0] == "" {
+		out = out[1:]
+	}
+	for len(out) > 0 && out[len(out) - 1] == "" {
+		out = out[:len(out) - 1]
+	}
+	return strings.join(out, "\n")
+}
+
+// Files built for the target
+
+var unixSystems List<string> = ["aix", "android", "darwin", "dragonfly", "freebsd", "hurd", "illumos", "ios", "linux", "netbsd", "openbsd", "solaris"]
+
+var knownSystems List<string> = ["aix", "android", "darwin", "dragonfly", "freebsd", "hurd", "illumos", "ios", "js", "linux", "nacl", "netbsd", "openbsd", "plan9", "solaris", "wasip1", "windows", "zos"]
+
+var knownArchs List<string> = ["386", "amd64", "amd64p32", "arm", "armbe", "arm64", "arm64be", "loong64", "mips", "mipsle", "mips64", "mips64le", "mips64p32", "mips64p32le", "ppc", "ppc64", "ppc64le", "riscv", "riscv64", "s390", "s390x", "sparc", "sparc64", "wasm"]
+
+// goodFileName reports whether the file name is built for the target by
+// its _os, _arch or _os_arch suffix (as gloss build decides).
+fn goodFileName(name string, os string, arch string) bool {
+	val stem = text.trimSuffix(fs.stem(name), "_test")
+	val parts = text.split(stem, "_").collect()
+	val n = len(parts)
+	if n < 2 {
+		return true
+	}
+	if n >= 3 && knownSystems.contains(parts[n - 2]) && knownArchs.contains(parts[n - 1]) {
+		return parts[n - 2] == os && parts[n - 1] == arch
+	}
+	if knownSystems.contains(parts[n - 1]) {
+		return parts[n - 1] == os
+	}
+	if knownArchs.contains(parts[n - 1]) {
+		return parts[n - 1] == arch
+	}
+	return true
+}
+
+// matchHeader reports whether the #build line of src, if it has one
+// before its first declaration, holds for the target.
+fn matchHeader(src string, t Target) Result<bool, string> {
+	for l in text.split(src, "\n") {
+		val line = text.trim(l)
+		if line == "" || text.startsWith(line, "//") {
+			continue
+		}
+		if val Some(expr) = strings.cutPrefix(line, "#build") {
+			var p = ExprParser(s: expr, i: 0, t: t)
+			val v = p.or()?
+			p.space()
+			if p.i < len(p.s) {
+				return Err("bad #build line: " + line)
+			}
+			return Ok(v)
+		}
+		break
+	}
+	return Ok(true)
+}
+
+// An ExprParser evaluates a #build expression: tags, !, &&, || and
+// parentheses.
+struct ExprParser {
+	s string
+	i int
+	t Target
+
+	fn has(tag string) bool {
+		return tag == self.t.os || tag == self.t.arch || tag == "gc" || tag == "unix" && unixSystems.contains(self.t.os)
+	}
+
+	mut fn space() {
+		for self.i < len(self.s) && (self.s[self.i] == ' ' || self.s[self.i] == '\t') {
+			self.i++
+		}
+	}
+
+	mut fn eat(op string) bool {
+		self.space()
+		if text.startsWith(self.s[self.i:], op) {
+			self.i += len(op)
+			return true
+		}
+		return false
+	}
+
+	mut fn or() Result<bool, string> {
+		var v = self.and()?
+		for self.eat("||") {
+			val w = self.and()?
+			v = v || w
+		}
+		return Ok(v)
+	}
+
+	mut fn and() Result<bool, string> {
+		var v = self.not()?
+		for self.eat("&&") {
+			val w = self.not()?
+			v = v && w
+		}
+		return Ok(v)
+	}
+
+	mut fn not() Result<bool, string> {
+		if self.eat("!") {
+			return self.not().map(v => !v)
+		}
+		if self.eat("(") {
+			val v = self.or()?
+			if !self.eat(")") {
+				return Err("missing ) in #build" + self.s)
+			}
+			return Ok(v)
+		}
+		self.space()
+		var j = self.i
+		for j < len(self.s) && (isWord(self.s[j:j + 1]) || self.s[j] >= '0' && self.s[j] <= '9' || self.s[j] == '.') {
+			j++
+		}
+		if j == self.i {
+			return Err("expected a tag in #build" + self.s)
+		}
+		val name = self.s[self.i:j]
+		self.i = j
+		return Ok(self.has(name))
+	}
+}
+
+// Text output
+
+// textOf renders p as text: its doc, then each declaration, marking
+// those without docs.
+fn textOf(p Package) string {
+	var b = text.Builder()
+	b.add("package ").add(p.name).add(" // import \"").add(p.importPath).add("\"\n\n")
+	if p.doc != "" {
+		b.add(p.doc).add("\n\n")
+	}
+	b.add(fmt.sprintf("%d pub names, %d undocumented\n\n", p.names, p.undocumented))
+	for d in p.all() {
+		b.add(d.decl).add("\n")
+		if !d.documented {
+			b.add("    (undocumented)\n")
+		}
+		for m in d.methods ?? [] {
+			if !m.documented && d.kind != "interface" {
+				b.add("    (undocumented: ").add(m.name).add(")\n")
+			}
+		}
+	}
+	b.add("\n")
+	return b.string()
+}
