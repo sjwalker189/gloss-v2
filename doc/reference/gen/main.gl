@@ -1,0 +1,496 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Gen builds the Gloss standard library reference. It runs
+// "gloss tool glosstool doc -json" over src/gloss/std/... of the Gloss tree
+// and renders the static site into site/: an index of the packages and
+// a page for each.
+//
+// Usage, from doc/reference:
+//
+//	gloss run ./gen                       # regenerate site/
+//	gloss run ./gen -check                # only read the packages and report
+//	gloss run ./gen -byexample URL        # where Gloss by Example is
+//
+// Packages under an internal directory aren't part of the reference.
+// The stylesheet is Gloss by Example's (../byexample/site/site.css) with
+// what the reference adds, so the two sites read as companions.
+package main
+
+import (
+	"cli"
+	"fmt"
+	"fs"
+	"json"
+	"os"
+	"process"
+	"regex"
+	"strings"
+	"text"
+)
+
+// The command line. (Each flag also takes a single dash: -check.)
+pub struct Args {
+	pub check bool `cli:"short=check" help:"read the packages and report, without writing the site"`
+	pub byexample string `cli:"short=byexample" default:"../byexample/index.html" help:"the URL of Gloss by Example, linked from the index"`
+}
+
+// What glosstool doc -json writes (cmd/glossc/glosstool/doc).
+pub struct Output {
+	pub packages List<Package>
+}
+
+pub struct Package {
+	pub importPath string
+	pub name string
+	pub doc string
+	pub files List<string>
+	pub names int
+	pub undocumented int
+	pub functions List<Decl>
+	pub structs List<Decl>
+	pub enums List<Decl>
+	pub interfaces List<Decl>
+	pub types List<Decl>
+	pub consts List<Decl>
+	pub vars List<Decl>
+	pub overloads List<Decl>
+	pub extends List<Decl>
+}
+
+pub struct Decl {
+	pub name string
+	pub kind string
+	pub decl string
+	pub header ?string
+	pub doc string
+	pub documented bool
+	pub file string
+	pub line int
+	pub order int
+	pub fields ?List<Decl>
+	pub methods ?List<Decl>
+	pub variants ?List<Decl>
+}
+
+fn main() {
+	val args = cli.parse<Args>()
+	val pkgs = orFail(readPackages()).filter(p => !isInternal(p.importPath)).collect()
+	var site = Site(pkgs: pkgs, byName: {}, anchors: {}, broken: [], current: "")
+	site.index()
+
+	// Render every page, also with -check: it finds the broken links.
+	var pages List<(string, string)> = []
+	for p in pkgs {
+		pages.push((pageName(p.importPath), site.packagePage(p)))
+	}
+	var total, undoc = 0, 0
+	for p in pkgs {
+		total += p.names
+		undoc += p.undocumented
+	}
+	if args.check {
+		val rows = pkgs.map(p => [p.importPath, fmt.sprint(p.names), fmt.sprint(p.undocumented)]).collect()
+		fmt.print(text.table([["package", "names", "undocumented"], ...rows]))
+		fmt.printf("%d packages, %d pub names, %d undocumented\n", len(pkgs), total, undoc)
+		for b in site.broken {
+			fmt.println("unresolved doc link:", b)
+		}
+		return
+	}
+
+	orFail(fs.mkdir("site"))
+	val baseCSS = orFail(fs.readText("../byexample/site/site.css"))
+	orFail(fs.write("site/site.css", baseCSS + css))
+	orFail(fs.write("site/index.html", site.indexPage(args.byexample, total, undoc)))
+	for pg in pages {
+		val name, html = pg
+		orFail(fs.write("site/" + name, html))
+	}
+	fmt.printf("wrote site/: %d packages, %d pub names, %d undocumented\n", len(pkgs), total, undoc)
+}
+
+// glossRoot returns the Gloss tree: $GLOSSROOT (or $GOROOT), or else the
+// tree of the gloss command in $PATH.
+fn glossRoot() string {
+	for name in ["GLOSSROOT", "GOROOT"] {
+		if val Some(r) = os.env(name).filter(r => r != "") {
+			return r
+		}
+	}
+	return process.run("gloss", "env", "GLOSSROOT").map(o => text.trim(o.stdout)).unwrap("")
+}
+
+// readPackages describes the standard library with glosstool doc.
+fn readPackages() Result<List<Package>, string> {
+	val root = glossRoot()
+	if root == "" {
+		return Err("can't find the Gloss tree: set GLOSSROOT")
+	}
+	val out = process.command("gloss", "tool", "glosstool", "doc", "-json", fs.join(root, "src", "gloss", "std") + "/...").
+		env("GLOSSROOT", root).
+		env("GOROOT", root).
+		env("PATH", fs.join(root, "bin") + ":" + os.env("PATH").unwrap("")).
+		run().mapErr(e => e.error())?
+	val o = json.decode<Output>(out.stdout).mapErr(e => "reading glosstool doc's JSON: " + e.error())?
+	return Ok(o.packages)
+}
+
+fn isInternal(path string) bool {
+	return text.split(path, "/").any(p => p == "internal")
+}
+
+// pageName is the page of the package path: crypto/sha256 is
+// crypto-sha256.html.
+fn pageName(path string) string {
+	return text.replace(path, "/", "-") + ".html"
+}
+
+// synopsis is the first sentence of the package's doc, without its
+// "Package name ".
+fn synopsis(p Package) string {
+	val para = text.split(p.doc, "\n\n").first().unwrap("")
+	var s = strings.join(text.split(para, "\n").map(l => text.trim(l)).collect(), " ")
+	if val Some(i) = text.indexOf(s, ". ") {
+		s = s[:i + 1]
+	}
+	// "Package strings implements ..." reads as "Implements ...", but
+	// "Package io is ..." stays whole.
+	if val Some(rest) = strings.cutPrefix(s, "Package " + p.name + " ") {
+		if !text.startsWith(rest, "is ") && !text.startsWith(rest, "are ") {
+			s = text.capitalize(rest)
+		}
+	}
+	return s
+}
+
+// all returns the declarations of p in source order.
+fn all(p Package) List<Decl> {
+	var out List<Decl> = []
+	out.push(...p.functions, ...p.structs, ...p.enums, ...p.interfaces, ...p.types, ...p.consts, ...p.vars, ...p.overloads, ...p.extends)
+	out.sort((a, b) => a.order - b.order)
+	return out
+}
+
+// The site: what links in docs and declarations can point at.
+struct Site {
+	pkgs    List<Package>
+	byName  Map<string, string>          // a package's name, if only one has it, to its path
+	anchors Map<string, Map<string, bool>> // the anchors of each package's page
+	broken  List<string>                 // [links] in docs that name nothing
+	current string                       // the path of the page being rendered
+
+	// index records the names and anchors of the packages.
+	mut fn index() {
+		var count Map<string, int> = {}
+		for p in self.pkgs {
+			count[p.name] = count[p.name] + 1
+		}
+		for p in self.pkgs {
+			if count[p.name] == 1 {
+				self.byName[p.name] = p.importPath
+			}
+			self.byName[p.importPath] = p.importPath
+			var a Map<string, bool> = {}
+			for d in all(p) {
+				a[d.name] = true
+				for m in members(d) {
+					a[d.name + "." + m.name] = true
+				}
+			}
+			self.anchors[p.importPath] = a
+		}
+	}
+
+	// resolve returns the URL of the declaration name in the package
+	// named qual ("" for the page's own package), if there is one.
+	fn resolve(qual string, name string) Option<string> {
+		val path = switch {
+		case qual == "": self.current
+		default: self.byName[qual]
+		}
+		if path == "" {
+			return None
+		}
+		if name == "" {
+			return Some(pageName(path))
+		}
+		if !self.anchors[path][name] {
+			return None
+		}
+		val page = switch { case path == self.current: ""; default: pageName(path) }
+		return Some(page + "#" + name)
+	}
+
+	// link returns the URL [ref] in a doc comment means: Name,
+	// Type.method, pkg, pkg.Name or pkg.Type.method.
+	mut fn link(ref string) Option<string> {
+		if val Some(u) = self.resolve("", ref) {
+			return Some(u)
+		}
+		if val Some(u) = self.resolve(ref, "") {
+			return Some(u)
+		}
+		// pkg.Name, crypto/sha256.Name
+		if val Some((pkg, name)) = text.cut(ref, ".") {
+			if val Some(u) = self.resolve(pkg, name) {
+				return Some(u)
+			}
+		}
+		if val Some((pkg, name)) = text.cutLast(ref, ".") {
+			if val Some(u) = self.resolve(pkg, name) {
+				return Some(u)
+			}
+		}
+		val b = self.current + ": [" + ref + "]"
+		if !self.broken.contains(b) {
+			self.broken.push(b)
+		}
+		return None
+	}
+}
+
+// members returns the fields, variants and methods of d.
+fn members(d Decl) List<Decl> {
+	var out List<Decl> = []
+	out.push(...(d.fields ?? []), ...(d.variants ?? []), ...(d.methods ?? []))
+	return out
+}
+
+var inlineCode = regex.must("`([^`]+)`")
+// A [link], not an index (s[i]): not just after a name or bracket.
+var docLink = regex.must(`(^|[^A-Za-z0-9_\])])\[([A-Za-z_][A-Za-z0-9_/]*(\.[A-Za-z_][A-Za-z0-9_]*)*)\]`)
+var url = regex.must(`https?://[^\s<>()]*[^\s<>().,;:]`)
+
+// prose renders a doc comment: blank lines separate paragraphs, lines
+// indented with a tab (or more spaces than the paragraph) are
+// preformatted, lines starting with "- " are a list, `x` is code and
+// [name] links to the declaration it names.
+fn prose(site *Site, doc string) string {
+	var b = text.Builder()
+	var para, pre, items List<string> = [], [], []
+	val inline = (s string) => {
+		var t = escape(s)
+		t = inlineCode.replaceWith(t, m => "<code>" + m.groupAt(1).unwrap("") + "</code>")
+		t = url.replaceWith(t, m => `<a href="` + m.groupAt(0).unwrap("") + `">` + m.groupAt(0).unwrap("") + "</a>")
+		t = docLink.replaceWith(t, m => {
+			val before = m.groupAt(1).unwrap("")
+			val ref = m.groupAt(2).unwrap("")
+			return match site.link(ref) {
+				Some(u) => before + `<a href="` + escapeValue(u) + `"><code>` + ref + "</code></a>",
+				None => m.groupAt(0).unwrap(""),
+			}
+		})
+		return t
+	}
+	val flush = () => {
+		if len(para) > 0 {
+			b.add("<p>" + inline(strings.join(para, " ")) + "</p>\n")
+			para = []
+		}
+		if len(items) > 0 {
+			b.add("<ul>\n")
+			for it in items {
+				b.add("<li>" + inline(it) + "</li>\n")
+			}
+			b.add("</ul>\n")
+			items = []
+		}
+		if len(pre) > 0 {
+			b.add("<pre>" + highlight(site, text.dedent(strings.join(pre, "\n"))) + "</pre>\n")
+			pre = []
+		}
+	}
+	for l in text.split(doc, "\n") {
+		val trimmed = text.trimStart(l)
+		switch {
+		case l == "":
+			if len(pre) > 0 {
+				pre.push("") // a blank line inside code
+			} else {
+				flush()
+			}
+		case text.startsWith(l, "\t") || text.startsWith(l, "    ") && len(items) == 0:
+			if len(para) > 0 || len(items) > 0 {
+				val p = pre
+				pre = []
+				flush()
+				pre = p
+			}
+			pre.push(l)
+		case text.startsWith(trimmed, "- ") || text.startsWith(trimmed, "* "):
+			if len(para) > 0 || len(pre) > 0 {
+				flush()
+			}
+			items.push(trimmed[2:])
+		case len(items) > 0 && text.startsWith(l, " "):
+			items[len(items) - 1] += " " + trimmed // a list item's next line
+		default:
+			if len(pre) > 0 || len(items) > 0 {
+				flush()
+			}
+			para.push(l)
+		}
+	}
+	// Code ends at the last line that isn't blank.
+	for len(pre) > 0 && pre[len(pre) - 1] == "" {
+		pre = pre[:len(pre) - 1]
+	}
+	flush()
+	return b.string()
+}
+
+var keywords = wordSet(`break case const continue default defer else
+	for if import in interface map package return mut as val extend
+	struct switch match type var fn pub clone matches yield enum is transmute echo todo`)
+
+var builtins = wordSet(`any bool byte comparable complex64 complex128 error
+	f32 f64 int i8 i16 i32 i64 rune string uint u8 u16
+	u32 u64 uintptr true false nil iota append cap clear close copy delete
+	len make max min new panic print println recover context Option Result
+	Some None Ok Err List Map Array Bytes Seq Stream void self`)
+
+fn wordSet(words string) Map<string, bool> {
+	var m Map<string, bool> = {}
+	for w in text.words(words) {
+		m[w] = true
+	}
+	return m
+}
+
+fn isIdent(c byte) bool {
+	return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c >= 0x80
+}
+
+fn isUpper(c byte) bool {
+	return c >= 'A' && c <= 'Z'
+}
+
+// highlight marks up Gloss source as Gloss by Example does: comments,
+// strings, numbers, keywords, predeclared names and the operators => and
+// ?. A capitalized name the page's package declares links to it, and
+// pkg.Name to the other package's page.
+fn highlight(site *Site, code string) string {
+	var b = text.Builder()
+	val span = (class string, s string) => {
+		b.add(`<span class="` + class + `">` + escape(s) + `</span>`)
+	}
+	var prev = "" // the identifier just before a ., for pkg.Name
+	var afterFn = false // the next name is the one fn declares
+	for var i = 0; i < len(code); {
+		val c = code[i]
+		switch {
+		case text.startsWith(code[i:], "//"):
+			val j = strings.indexByte(code[i:], '\n').unwrap(len(code) - i)
+			span("c", code[i:i + j])
+			i += j
+		case c == '"' || c == '\'' || c == '`':
+			var j = i + 1
+			for j < len(code) && code[j] != c && (c == '`' || code[j] != '\n') {
+				if code[j] == '\\' && c != '`' {
+					j++
+				}
+				j++
+			}
+			j = min(j + 1, len(code))
+			span("s", code[i:j])
+			i = j
+		case c >= '0' && c <= '9':
+			var j = i
+			for j < len(code) && (isIdent(code[j]) || code[j] == '.' && j + 1 < len(code) && code[j + 1] >= '0' && code[j + 1] <= '9') {
+				j++
+			}
+			span("n", code[i:j])
+			i = j
+		case isIdent(c):
+			var j = i
+			for j < len(code) && isIdent(code[j]) {
+				j++
+			}
+			val w = code[i:j]
+			val qualified = i > 0 && code[i - 1] == '.' && prev != ""
+			var target Option<string> = None
+			if qualified && isUpper(w[0]) {
+				target = site.resolve(prev, w)
+			} else if !qualified && isUpper(w[0]) && !builtins[w] {
+				target = site.resolve("", w)
+			}
+			switch {
+			case target.isSome():
+				b.add(`<a href="` + escapeValue(target.unwrap("")) + `">` + escape(w) + "</a>")
+			case keywords[w]:
+				span("k", w)
+			case builtins[w] && !afterFn:
+				span("b", w)
+			default:
+				b.add(escape(w))
+			}
+			prev = switch { case j < len(code) && code[j] == '.': w; default: "" }
+			afterFn = w == "fn"
+			i = j
+		case text.startsWith(code[i:], "=>"):
+			span("o", "=>")
+			i += 2
+		case text.startsWith(code[i:], "?.") || text.startsWith(code[i:], "??"):
+			span("o", code[i:i + 2])
+			i += 2
+		case c == '?':
+			span("o", "?")
+			i++
+		default:
+			b.add(escape(code[i:i + 1]))
+			if c != '.' {
+				prev = ""
+			}
+			i++
+		}
+	}
+	return b.string()
+}
+
+// escape escapes the HTML special characters of s: < > & ' and ".
+fn escape(s string) string {
+	return escapeWith(s, false)
+}
+
+// escapeValue escapes text put in a page: like escape, and also + and
+// NUL, as html/template did.
+fn escapeValue(s string) string {
+	return escapeWith(s, true)
+}
+
+fn escapeWith(s string, value bool) string {
+	var b = text.Builder()
+	var last = 0
+	for i in len(s) {
+		val r = switch s[i] {
+		case '<': "&lt;"
+		case '>': "&gt;"
+		case '&': "&amp;"
+		case '\'': "&#39;"
+		case '"': "&#34;"
+		case '+': switch { case value: "&#43;"; default: "" }
+		case 0: switch { case value: "�"; default: "" }
+		default: ""
+		}
+		if r != "" {
+			b.add(s[last:i])
+			b.add(r)
+			last = i + 1
+		}
+	}
+	if last == 0 {
+		return s
+	}
+	b.add(s[last:])
+	return b.string()
+}
+
+// orFail returns the value of r, or ends the program with its error.
+fn orFail<T any, E any>(r Result<T, E>) T {
+	if val Err(e) = r {
+		os.fail(fmt.sprint("gen: ", e))
+	}
+	return r.expect("ok")
+}
