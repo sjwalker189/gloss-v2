@@ -7,92 +7,41 @@ package lsp
 import (
 	"../format"
 	"../syntax"
-	"fmt"
 	"fs"
 	"io"
-	"os"
 	"runtime/debug"
-	"strconv"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 )
 
-// testFuzzLSP mutates Gloss programs the way editing does (truncating
+// fuzzLSP mutates Gloss programs the way editing does (truncating
 // them, cutting lines, deleting, duplicating and inserting tokens) and
 // runs the language server's checker, formatter and requests on each
 // mutant, at many positions. Any panic is a bug; so is a formatting that
 // changes the tokens or isn't idempotent.
 //
-// It runs only when GLOSS_FUZZ is set to the number of mutants, as in
-// GLOSS_FUZZ=2000 gloss test -run FuzzLSP. GLOSS_FUZZ_SEED picks the
-// random seed and GLOSS_FUZZ_OUT a directory for the failing mutants.
-pub fn testFuzzLSP(t *testing.T) {
-	val n = strconv.atoi(os.env("GLOSS_FUZZ").unwrap("")).unwrap(0)
-	if n == 0 {
-		t.skip("set GLOSS_FUZZ to the number of mutants")
-	}
-	needsToolchain(t)
-	var rng = Rng(state: u64(strconv.atoi(os.env("GLOSS_FUZZ_SEED").unwrap("")).unwrap(0)) * 2654435761 + 88172645463325252)
-	val out = os.env("GLOSS_FUZZ_OUT").unwrap("")
-
-	var seeds List<string>
-	for dir, glob in {"doc/byexample/examples": "*/*.gl", "test/gloss": "*.gl"} {
-		for e in fs.walk(fs.join(goroot(), dir), glob).collect().unwrap([]) {
-			seeds.push(e.path)
-		}
-	}
-	seeds.sort((a, b) => strings.compare(a, b))
-	var srcs List<string>
-	for f in seeds {
-		val text = readText(f)
-		if text != "" && !strings.contains(text, "// skip") && !strings.contains(text, "// errorcheck") {
-			srcs.push(text)
-		}
-	}
-	if len(srcs) == 0 {
-		t.skip("no seed programs")
-	}
-
-	val dir = module(t, "example.com/fuzz")
-	val path = fs.join(dir, "main.gl")
-
-	var bugs Map<string, int> = {} // by first frame of the stack
-	val report = (what, src string, r any, stack string) => {
-		val key = what + ": " + firstFrame(stack)
-		bugs[key] = bugs.get(key).unwrap(0) + 1
-		if bugs[key] > 1 {
+// gloss test -run=FuzzLSP -fuzz=FuzzLSP ./cmd/glossc/lsp fuzzes it, from
+// the programs of doc/byexample and test/gloss; -fuzzseed picks the
+// run, and a failing mutant is written to testdata/fuzz/FuzzLSP.
+pub fn fuzzLSP(f *testing.F) {
+	addPrograms(f)
+	f.mutate((r *testing.FuzzRand, src string) => mutate(r, src))
+	f.fuzz((t *testing.T, src string) => {
+		if !isFile(fs.join(goroot(), "bin", "gloss")) {
 			return
 		}
-		t.errorf("%s: panic: %v\n%s", key, r, stack)
-		if out != "" {
-			val name = fs.join(out, fmt.sprintf("bug%d.gl", len(bugs)))
-			_ = fs.write(name, src)
-			t.logf("mutant written to %s", name)
+		val dir = module(t, "example.com/fuzz")
+		val path = fs.join(dir, "main.gl")
+		val try = (what string, f fn()) => {
+			defer fn() {
+				if val r = recover(); r != nil {
+					t.errorf("%s: panic: %v\n%s", what, r, string(debug.stack()))
+				}
+			}()
+			f()
 		}
-	}
-	val try = (what, src string, f fn()) => {
-		defer fn() {
-			if val r = recover(); r != nil {
-				report(what, src, r, string(debug.stack()))
-			}
-		}()
-		f()
-	}
 
-	for var i = 0; i < n; i++ {
-		val src = mutate(&rng, srcs[rng.intn(len(srcs))])
-		if out != "" {
-			// The mutant being run, for a run killed by a hang.
-			_ = fs.write(fs.join(out, "current.gl"), src)
-		}
-		// A mutant that takes this long hangs: fail with its source.
-		val stopWatchdog = watchdog(60 * time.Second, () => {
-			panic(fmt.sprintf("a mutant hangs the checker or a request (in GLOSS_FUZZ_OUT/current.gl):\n%s", src))
-		})
-
-		try("format", src, () => {
+		try("format", () => {
 			if val Ok(got) = format.source(src) {
 				if tokens(src) != tokens(got) {
 					t.errorf("format changed the tokens of:\n%s\ngot:\n%s", src, got)
@@ -107,74 +56,104 @@ pub fn testFuzzLSP(t *testing.T) {
 
 		val s = newServer(&io.Buffer())
 		s.docs[path] = src
-		checkPanicHook = Some((r any, stack string) => { report("check", src, r, stack) })
+		checkPanicHook = Some((r any, stack string) => { t.errorf("check: panic: %v\n%s", r, stack) })
+		defer fn() { checkPanicHook = None }()
 		var loaded = false
-		try("check", src, () => {
+		try("check", () => {
 			val ps = s.load(dir)
 			s.pkgs[dir] = ps
 			s.dirty[dir] = false
 			loaded = true
 		})
 		if !loaded {
-			stopWatchdog()
-			continue
+			return
 		}
+		// The positions asked about come from the source, so a mutant
+		// asks the same each time it runs.
+		var h u64 = 14695981039346656037
+		for i in len(src) {
+			h = (h ^ u64(src[i])) * 1099511628211
+		}
+		var r = testing.fuzzRand(h)
 		val lines = strings.split(src, "\n")
 		for var k = 0; k < 12; k++ {
-			val l = rng.intn(len(lines))
-			val p = Position(line: l, character: rng.intn(len(lines[l]) + 1))
-			try("hover", src, () => { s.hover(path, p) })
-			try("definition", src, () => { s.definition(path, p) })
-			try("highlights", src, () => { s.highlights(path, p) })
-			try("signatureHelp", src, () => { s.signatureHelp(path, p) })
+			val l = r.intn(len(lines))
+			val p = Position(line: l, character: r.intn(len(lines[l]) + 1))
+			try("hover", () => { s.hover(path, p) })
+			try("definition", () => { s.definition(path, p) })
+			try("highlights", () => { s.highlights(path, p) })
+			try("signatureHelp", () => { s.signatureHelp(path, p) })
 			if k < 2 {
-				try("completion", src, () => { s.completion(path, p) })
-				try("references", src, () => { s.references(path, p, true) })
-				try("rename", src, () => { s.rename(path, p, "renamed") })
+				try("completion", () => { s.completion(path, p) })
+				try("references", () => { s.references(path, p, true) })
+				try("rename", () => { s.rename(path, p, "renamed") })
 			}
 		}
-		try("symbols", src, () => { s.symbols(path) })
-		try("semanticTokens", src, () => { s.semanticTokens(path) })
-		try("inlayHints", src, () => { s.inlayHints(path, 0, len(lines)) })
-		try("codeAction", src, () => {
+		try("symbols", () => { s.symbols(path) })
+		try("semanticTokens", () => { s.semanticTokens(path) })
+		try("inlayHints", () => { s.inlayHints(path, 0, len(lines)) })
+		try("codeAction", () => {
 			s.codeAction(obj({
 				"textDocument": docOf(path),
 				"range": obj({"start": pos(0, 0), "end": pos(len(lines), 0)}),
 				"context": obj({"diagnostics": jarr([])}),
 			}))
 		})
-		checkPanicHook = None
-		stopWatchdog()
-	}
-	for k, c in bugs {
-		t.logf("%d× %s", c, k)
-	}
+	})
 }
 
-// An Rng makes pseudo-random numbers (xorshift64*), the same for a seed.
-struct Rng {
-	state u64
-
-	mut fn next() u64 {
-		var x = self.state
-		x ^= x >> 12
-		x ^= x << 25
-		x ^= x >> 27
-		self.state = x
-		return x * 2685821657736338717
-	}
-
-	// intn returns a number from 0 up to, not including, n.
-	mut fn intn(n int) int {
-		if n <= 0 {
-			return 0
+// fuzzCompiler builds mutated programs with gloss build: the compiler
+// must not crash on any, and must report the errors the language server
+// does, at the same places.
+//
+// gloss test -run=FuzzCompiler -fuzz=FuzzCompiler ./cmd/glossc/lsp
+// fuzzes it.
+pub fn fuzzCompiler(f *testing.F) {
+	addPrograms(f)
+	f.mutate((r *testing.FuzzRand, src string) => mutate(r, src))
+	f.fuzz((t *testing.T, src string) => {
+		if !isFile(fs.join(goroot(), "bin", "gloss")) {
+			return
 		}
-		return int(self.next() % u64(n))
+		val dir = module(t, "example.com/fuzz")
+		writeFile(t, fs.join(dir, "main.gl"), src)
+		val out = build(dir)
+		if val Some(why) = crashed(out) {
+			t.fatalf("gloss build crashes: %s", why)
+		}
+		checkPanicHook = Some((r any, stack string) => { t.errorf("check: panic: %v\n%s", r, stack) })
+		defer fn() { checkPanicHook = None }()
+		if val Some(why) = disagreement(dir, out) {
+			t.error(why)
+		}
+	})
+}
+
+// addPrograms adds a few programs to f's corpus, or, when fuzzing, the
+// programs of doc/byexample and test/gloss.
+fn addPrograms(f *testing.F) {
+	f.add("package main\n\nimport \"fmt\"\n\nfn main() {\n\tfmt.println(\"hello\")\n}\n")
+	f.add("package main\n\nstruct Point {\n\tx int\n\ty int\n\n\tfn sum() int { return self.x + self.y }\n}\n\nenum Shape {\n\tCircle(r float)\n\tRect(w float, h float)\n}\n\nfn area(s Shape) float {\n\treturn match s {\n\t\tCircle(r) => 3.14 * r * r,\n\t\tRect(w, h) => w * h,\n\t}\n}\n\nfn main() {\n\tval p = Point(x: 1, y: 2)\n\tfor i in [1, 2, 3] {\n\t\t_ = i + p.sum()\n\t}\n\t_ = area(.Circle(r: 1))\n}\n")
+	if !testing.fuzzing() {
+		return
+	}
+	var paths List<string>
+	for dir, glob in {"doc/byexample/examples": "*/*.gl", "test/gloss": "*.gl"} {
+		for e in fs.walk(fs.join(goroot(), dir), glob).collect().unwrap([]) {
+			paths.push(e.path)
+		}
+	}
+	paths.sort((a, b) => strings.compare(a, b))
+	for p in paths {
+		val text = readText(p)
+		if text != "" {
+			f.add(text)
+		}
 	}
 }
 
 // mutate returns src changed as editing changes it.
-fn mutate(rng *Rng, src string) string {
+fn mutate(rng *testing.FuzzRand, src string) string {
 	var s = src
 	val toks = tokenList(s)
 	for _ in 1 + rng.intn(3) {
@@ -252,45 +231,4 @@ fn tokens(src string) string {
 		list.push(text)
 	}
 	return strings.join(list, " ")
-}
-
-// watchdog calls f after d, unless the function it returns is called
-// first.
-fn watchdog(d time.Duration, f fn()) fn() {
-	val stop = sync.Channel<bool>(1)
-	sync.spawnVoid(() => {
-		val stopped = sync.select(stop.onReceive((_ Option<bool>) => true), sync.after(d).onReceive((_ Option<time.Instant>) => false))
-		if !stopped {
-			f()
-		}
-	})
-	return () => { stop.send(true) }
-}
-
-// firstFrame returns the first frame of stack in glossc's code, after
-// the panic.
-fn firstFrame(stack string) string {
-	var lines = strings.split(stack, "\n")
-	for i, l in lines {
-		if strings.contains(l, "panic(") {
-			lines = lines[i:]
-			break
-		}
-	}
-	for l in lines {
-		val f = strings.trimSpace(l)
-		val j = strings.index(f, "cmd/glossc/") ?? -1
-		if !strings.hasPrefix(l, "\t") || j < 0 {
-			continue
-		}
-		var frame = f[j + len("cmd/glossc/"):]
-		if val Some(k) = strings.index(frame, " +0x") {
-			frame = frame[:k]
-		}
-		if strings.contains(frame, "fuzz_test") || strings.contains(frame, "lsp/load.gl") {
-			continue
-		}
-		return frame
-	}
-	return "?"
 }

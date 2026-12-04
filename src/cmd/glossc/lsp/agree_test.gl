@@ -1,0 +1,210 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package lsp
+
+import (
+	"fmt"
+	"fs"
+	"process"
+	"strings"
+	"testing"
+)
+
+// testDiagnosticsAgree builds each program of test/gloss (the
+// errorcheck ones too) and doc/byexample with gloss build, loads it as
+// the language server does, and checks that both report the same
+// errors at the same places: what the editor shows is what the compiler
+// says.
+pub fn testDiagnosticsAgree(t *testing.T) {
+	needsToolchain(t)
+	var programs List<string> // a file, or an example's directory
+	for e in fs.walk(fs.join(goroot(), "test/gloss"), "*.gl").collect().unwrap([]) {
+		programs.push(e.path)
+	}
+	// An example is its directory: its files, packages and data.
+	var dirs List<string>
+	for e in fs.walk(fs.join(goroot(), "doc/byexample/examples"), "*/*.gl").collect().unwrap([]) {
+		if !dirs.contains(fs.dir(e.path)) {
+			dirs.push(fs.dir(e.path))
+		}
+	}
+	for d in dirs {
+		programs.push(d)
+	}
+	if len(programs) == 0 {
+		t.skip("no programs")
+	}
+	if testing.short() {
+		programs = programs[:min(len(programs), 20)]
+	}
+	for src in programs {
+		val name = strings.trimPrefix(src, goroot() + "/")
+		t.run(name, (t *testing.T) => {
+			val dir = module(t, "example.com/agree")
+			if fs.isDir(src) {
+				for e in fs.walk(src).collect().unwrap([]) {
+					val to = fs.join(dir, strings.trimPrefix(e.path, src + "/"))
+					if e.isDir() {
+						_ = fs.mkdir(to)
+					} else if val Err(err) = fs.copy(e.path, to) {
+						t.fatal(err)
+					}
+				}
+			} else {
+				writeFile(t, fs.join(dir, "main.gl"), readText(src))
+			}
+			val out = build(dir)
+			if val Some(why) = crashed(out) {
+				t.fatalf("gloss build crashes: %s", why)
+			}
+			if val Some(why) = disagreement(dir, out) {
+				t.error(why)
+			}
+		})
+	}
+}
+
+// build runs gloss build on the program in dir.
+fn build(dir string) Result<process.Output, process.Error> {
+	val cmd = process.command(fs.join(goroot(), "bin", "gloss"), "build", "-o", fs.join(dir, "a.out"), ".")
+	return cmd.dir(dir).env("GOROOT", goroot()).allowFailure().run()
+}
+
+// crashed returns how gloss build crashed, if its output says it did: it
+// panicked, died of a signal, or failed in an unexpected way.
+fn crashed(out Result<process.Output, process.Error>) ?string {
+	match out {
+		Ok(o) => {
+			// (At a line's start: a message may quote source saying panic:.)
+			for line in strings.split(o.stderr, "\n") {
+				for sign in ["panic: ", "fatal error: ", "[signal ", "unexpected fault"] {
+					if strings.hasPrefix(line, sign) {
+						return Some(o.stderr)
+					}
+				}
+				if strings.contains(line, ": internal compiler error: ") {
+					return Some(o.stderr)
+				}
+			}
+			if o.code != 0 && o.code != 1 {
+				return Some(fmt.sprintf("exit status %d:\n%s", o.code, o.stderr))
+			}
+			return None
+		},
+		Err(e) => return Some(e.error()),
+	}
+}
+
+// disagreement returns how gloss build's errors for the program in dir,
+// in out, differ from the language server's, or None if they don't.
+fn disagreement(dir string, out Result<process.Output, process.Error>) ?string {
+	val compiler = compilerErrors(out)
+	val server = serverErrors(dir)
+	var missing List<string>
+	var extra List<string>
+	for e in compiler {
+		if !server.contains(e) {
+			missing.push(e)
+		}
+	}
+	for e in server {
+		if !compiler.contains(e) {
+			extra.push(e)
+		}
+	}
+	if len(missing) == 0 && len(extra) == 0 {
+		return None
+	}
+	var why = "the compiler and the language server disagree:"
+	for e in missing {
+		why += "\n\tonly the compiler: " + e
+	}
+	for e in extra {
+		why += "\n\tonly the server:   " + e
+	}
+	return Some(why)
+}
+
+// compilerErrors returns the errors in gloss build's output, as
+// "file:line:col: message" (warnings left out), and its other output,
+// as "build: line", if it failed without saying where.
+fn compilerErrors(out Result<process.Output, process.Error>) List<string> {
+	var errs List<string>
+	var other List<string>
+	var failed = false
+	match out {
+		Ok(o) => {
+			failed = o.code != 0
+			for line in strings.split(o.stderr, "\n") {
+				if line == "" || strings.hasPrefix(line, "# ") {
+					continue
+				}
+				if val Some(e) = positioned(line) {
+					if !strings.contains(e, ": warning: ") {
+						errs.push(e)
+					}
+				} else if strings.hasPrefix(line, "no Gloss files in ") {
+					// Every file is left out (#build ignore): the server
+					// has no package, and nothing to say either.
+					return []
+				} else if !strings.hasPrefix(line, "\t") {
+					other.push("build: " + line)
+				}
+			}
+		},
+		Err(e) => return ["build: " + e.error()],
+	}
+	if len(errs) == 0 && failed {
+		if len(other) == 0 {
+			return ["build: failed"]
+		}
+		return other
+	}
+	errs.sort((a, b) => strings.compare(a, b))
+	return errs
+}
+
+// positioned returns a compiler's error line as file:line:col: msg, with
+// the file's base name, or None if it doesn't name a position in a .gl
+// file.
+fn positioned(line string) ?string {
+	val i = strings.index(line, ".gl:") ?? -1
+	if i < 0 {
+		return None
+	}
+	val path = line[:i + 3]
+	val rest = line[i + 4:]
+	val parts = strings.splitN(rest, ":", 3)
+	if len(parts) < 3 || !isNumber(parts[0]) || !isNumber(parts[1]) {
+		return None
+	}
+	return Some(fmt.sprintf("%s:%s:%s:%s", fs.base(path), parts[0], parts[1], parts[2]))
+}
+
+fn isNumber(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i in len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// serverErrors returns the language server's errors for the program in
+// dir, as compilerErrors formats them.
+fn serverErrors(dir string) List<string> {
+	val ps = load(dir, {})
+	var errs List<string>
+	for d in ps.diags {
+		if !d.warning {
+			errs.push(fmt.sprintf("%s:%d:%d: %s", fs.base(d.file), d.line + 1, d.col + 1, d.msg))
+		}
+	}
+	errs.sort((a, b) => strings.compare(a, b))
+	return errs
+}

@@ -16,6 +16,7 @@ struct Header {
 	name       string          // the package clause's name; "" if it has none
 	imports    List<RawImport> // in the order written
 	constraint string          // the #build (//go:build in assembly) expression
+	constraintLine int         // its line
 	embeds     List<string>    // the files #embed("file") reads
 	hasMain    bool            // it declares fn main
 	err        string          // what is wrong with the header
@@ -30,7 +31,7 @@ struct RawImport {
 // readHeader reads the header of a Gloss file, or of an assembly file
 // (only its constraint) if asm.
 fn readHeader(src string, asm bool) Header {
-	var h = Header(name: "", imports: [], constraint: "", embeds: [], hasMain: false, err: "")
+	var h = Header(name: "", imports: [], constraint: "", constraintLine: 0, embeds: [], hasMain: false, err: "")
 	var r = Scanner(src: src, i: 0, line: 1)
 	r.skipSpace(h: &h, asm: asm, top: true)
 	if asm {
@@ -41,23 +42,49 @@ fn readHeader(src string, asm bool) Header {
 		r.skipSpace(h: &h, asm: false, top: false)
 		h.name = r.word()
 		r.i += len(h.name)
+		// The rest of the package line is a mistake the parser skips.
+		val restOfLine = strings.trimSpace(src[r.i:r.lineEnd()])
+		if restOfLine != "" && !strings.hasPrefix(restOfLine, ";") && !strings.hasPrefix(restOfLine, "//") && !strings.hasPrefix(restOfLine, "/*") {
+			r.i = r.lineEnd()
+		}
 		r.skipSpace(h: &h, asm: false, top: false)
 	}
-	for r.word() == "import" {
+	// The imports. A line the scanner can't read is skipped, as the
+	// parser recovers from it, so the compiler gets the imports the
+	// parser finds (and the language server sees).
+	for r.i < len(src) {
+		val w = r.word()
+		if w != "import" {
+			if declStarts.contains(w) || r.peek() == '@' || r.peek() == '#' || !r.junkLine() {
+				break
+			}
+			if h.err == "" {
+				h.err = `${r.line}: expected an import, not ${strings.trimSpace(src[r.i:r.lineEnd()])}`
+			}
+			r.i = r.lineEnd()
+			r.skipSpace(h: &h, asm: false, top: false)
+			continue
+		}
 		r.i += len("import")
 		r.skipSpace(h: &h, asm: false, top: false)
 		if r.peek() == '(' {
 			r.i++
 			r.skipSpace(h: &h, asm: false, top: false)
 			for r.i < len(src) && r.peek() != ')' {
-				if !r.importSpec(&h) {
-					return h
+				if !r.importSpec(&h) && !r.retrySpec(&h) {
+					r.i = r.lineEnd()
 				}
 				r.skipSpace(h: &h, asm: false, top: false)
 			}
+			if r.i >= len(src) {
+				if h.err == "" {
+					h.err = `${r.line}: missing ) after the imports`
+				}
+				break
+			}
 			r.i++
-		} else if !r.importSpec(&h) {
-			return h
+		} else if !r.importSpec(&h) && !r.retrySpec(&h) {
+			r.i = r.lineEnd()
 		}
 		r.skipSpace(h: &h, asm: false, top: false)
 	}
@@ -67,6 +94,9 @@ fn readHeader(src string, asm bool) Header {
 	h.hasMain = declaresMain(src)
 	return h
 }
+
+// The words starting a declaration: the end of the header.
+var declStarts List<string> = ["fn", "pub", "struct", "enum", "type", "var", "val", "const", "extend", "interface", "trait", "union", "extern", "foreign", "export", "mut", "test"]
 
 // A Scanner reads a file's header.
 struct Scanner {
@@ -116,11 +146,46 @@ struct Scanner {
 			case top && lineStart && !asm && strings.hasPrefix(s[self.i:], "#build") && (self.i + 6 == len(s) || s[self.i + 6] == ' ' || s[self.i + 6] == '\t'):
 				val end = self.lineEnd()
 				h.constraint = strings.trimSpace(s[self.i + 6:end])
+				h.constraintLine = self.line
 				self.i = end
 			default:
 				return
 			}
 		}
+	}
+
+	// junkLine reports whether the line at the scanner is one to skip
+	// in the header: no brackets, braces or strings, which would start a
+	// declaration.
+	fn junkLine() bool {
+		var l = self.src[self.i:self.lineEnd()]
+		if val Some((code, _)) = strings.cut(l, "//") {
+			l = code
+		}
+		for c in ["{", "(", "\"", "`", "="] {
+			if strings.contains(l, c) {
+				return false
+			}
+		}
+		return true
+	}
+
+	// retrySpec reads an import path after something else on its line
+	// (. "sync", or a stray word), as the parser does.
+	mut fn retrySpec(h *Header) bool {
+		val end = self.lineEnd()
+		var j = self.i
+		for j < end && self.src[j] != '"' && self.src[j] != '`' {
+			if self.src[j] == '/' && j + 1 < end && self.src[j + 1] == '/' {
+				return false
+			}
+			j++
+		}
+		if j >= end {
+			return false
+		}
+		self.i = j
+		return self.importSpec(h)
 	}
 
 	fn lineEnd() int {
@@ -132,7 +197,9 @@ struct Scanner {
 		val s = self.src
 		val q = self.peek()
 		if q != '"' && q != '`' {
-			h.err = `${self.line}: expected an import path`
+			if h.err == "" {
+				h.err = `${self.line}: expected an import path`
+			}
 			return false
 		}
 		var j = self.i + 1
@@ -143,7 +210,9 @@ struct Scanner {
 			j++
 		}
 		if j >= len(s) || s[j] != q {
-			h.err = `${self.line}: unterminated import path`
+			if h.err == "" {
+				h.err = `${self.line}: unterminated import path`
+			}
 			return false
 		}
 		h.imports.push(RawImport(path: s[self.i + 1:j], line: self.line))
@@ -300,4 +369,43 @@ struct ExprParser {
 		self.i = j
 		return Ok(self.tag(name))
 	}
+}
+
+// mainPackage reports whether gloss build makes the Gloss files of a
+// directory (base names and sources) a main package: package main, or no
+// package clause and a main function. The language server decides it so.
+pub fn mainPackage(files List<(string, string)>) bool {
+	var named = ""
+	var implicit = false
+	var hasMain = false
+	for f in files {
+		val name, src = f
+		if strings.hasSuffix(name, "_test.gl") {
+			continue
+		}
+		val h = readHeader(src, false)
+		hasMain = hasMain || h.hasMain
+		if h.name == "" {
+			implicit = true
+		} else if named == "" {
+			named = h.name
+		}
+	}
+	if named != "" {
+		return named == "main"
+	}
+	return implicit && hasMain
+}
+
+// constraintError returns the line and the error of a file's #build
+// line that doesn't parse, or None.
+pub fn constraintError(src string) ?(int, string) {
+	val h = readHeader(src, false)
+	if h.constraint == "" {
+		return None
+	}
+	if val Err(e) = matchConstraint(h.constraint, _ => false) {
+		return Some((h.constraintLine, e))
+	}
+	return None
 }
