@@ -3,8 +3,7 @@
 ## The version
 
 The toolchain's version is the constant `version` in
-`src/gloss/internal/internal/buildcfg/zbootstrap.gl` (it moves with
-buildcfg when gloss/internal goes). The linker writes it into every
+`src/cmd/glossc/internal/golang/internal/buildcfg/zbootstrap.gl`. The linker writes it into every
 program, `os.build().gloss` returns it, and `gloss version` prints it:
 
 ```

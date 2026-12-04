@@ -169,7 +169,7 @@ fn validate(o Order) Result<Order, error> { todo "check stock levels" }
 | Sized numbers | written as in Odin: `i8` `i16` `i32` `i64`, `u8` `u16` `u32` `u64`, `f32` `f64` (Go's `int32`, `uint8`, `float64`, ...); `int`, `uint`, `uintptr`, `byte` (`u8`), `rune` (`i32`) and `complex64`/`complex128` keep their names. There is no `char`: a string's bytes are `u8`, its code points `rune`. Messages and `%T` use the short names; `reflect`'s kinds are `reflect.i32` and so on. Predeclared in Gloss code only |
 | `void` | the unit type, Go's `struct{}` (and printed `void`); its value is `void()`, and a variant whose payload is `void` is constructed and matched without arguments: `Result<void, error>`, `Ok()` and the pattern `Ok()`. A predeclared name in Gloss code only |
 | Enums | `enum T { ... }`: unit `V`, tuple `V(T, U)` and struct `V(f T, g U)` variants, constructed `V(a, b)` or `V(f: a, g: b)`; generic enums; methods in the braces; `T.V`, or `V` alone where the type is expected (including arguments and `==` operands; `.V` also works); recursive enums hold pointers (`Add(&l, &r)`); the zero value is the first variant (`None` for `Option`) |
-| Pointers | Go's `*T`, `&x` (of any variable, field or element), `*p` and `mut fn` methods; `&T(...)` makes a new value (there is no `new`). A pointer is never nil in Gloss code: `nil` is not a pointer, an absent one is `?*T` (`Option<*T>`, stored as the bare pointer with nil for `None`), and a type holding a pointer has no zero value, so `var x T` needs a value, a constructor must give pointer fields, `make(List<*T>, n)` must be empty (`make(List<*T>, 0, n)`), and a map of pointers is read with `m.get(k)`. The standard library (`gloss/...`) and the base layer (the runtime layer and the library Go had, translated with Go's rules: `runtime`, `gloss/internal/os`, ...) are exempt: ported from Go, they still use nil pointers, so a pointer it returns may be nil, and its types keep Go's zero values. `&` of a value that isn't a variable boxes a copy (`&f(x)`, `&0`, `&int(0)`). There is no `Ref` |
+| Pointers | Go's `*T`, `&x` (of any variable, field or element), `*p` and `mut fn` methods; `&T(...)` makes a new value (there is no `new`). A pointer is never nil in Gloss code: `nil` is not a pointer, an absent one is `?*T` (`Option<*T>`, stored as the bare pointer with nil for `None`), and a type holding a pointer has no zero value, so `var x T` needs a value, a constructor must give pointer fields, `make(List<*T>, n)` must be empty (`make(List<*T>, 0, n)`), and a map of pointers is read with `m.get(k)`. The standard library (`gloss/...`) and the base layer (the runtime layer, and the toolchain's copy of the library Go had, translated with Go's rules: `runtime`, `cmd/glossc/internal/golang/os`, ...) are exempt: ported from Go, they still use nil pointers, so a pointer it returns may be nil, and its types keep Go's zero values. `&` of a value that isn't a variable boxes a copy (`&f(x)`, `&0`, `&int(0)`). There is no `Ref` |
 | Directives | compiler directives are written `//gloss:name`, such as `//gloss:noinline` and `//gloss:linkname local pkg.name`; the base layer's `//go:name` spelling means the same |
 | Immutable parameters | parameters and `self` can't be assigned or changed in place (`p.x = 1`, `n++`); local variables can. What a parameter points to can change: the value of a `*T`, and the elements of lists and maps, so a `mut fn` changes the value through `self`. A `mut fn` can be called on a local variable (it takes its address) |
 | Declarations | `val x = v` declares a name that can't be assigned (`x = 1`, `x++` are errors; its fields, elements and `mut fn` methods can still change it), `var x = v` one that can; `val a, b = f()`, `val x T = v`, `var x T`. Each declares all its names: a name already declared in the block is shadowed for the rest of it, possibly with another type (`val srv = connect(srv)`), so there is no "no new variables" error. A `val` whose values are all constant is a constant (`val n = 4; var buf [n]byte`). An unused `val` or `var` is an error. They work in statement headers (`if val x = f(); x > 0`, `for var i = 0; i < n; i++`, `switch val x = v; x`). Go's `x := v` is an error (`glosstool valvar` rewrites it) |
@@ -264,12 +264,13 @@ http.serve(http.Router().get("/users/:id", getUser), port: os.envInt("PORT") ?? 
 
 `import "P"` imports `gloss/std/P`. Below the library is the runtime
 layer (`runtime`, `reflect`, `sync`, `syscall`, `strconv`, `math`,
-`unicode`, ...), which `import "golang/P"` names with Go's API; the rest
-of Go's library, translated, is the tree's own implementation in
-`gloss/internal`, which only the tree (the library, the toolchain, its
-tests and tools) imports: there, an `import "P"` that names neither
-`gloss/std/P` nor the runtime layer is `gloss/internal/P`, and the
-translated compiler's `golang/os` is Go's `os` there. `glosstool port` translates a Go package to a first draft (in the
+`unicode`, ...), which `import "golang/P"` names with Go's API. No other
+Go package is importable: the standard library, gloss/sys, gloss/ui and
+the tools are written on `gloss/std`. The translated toolchain alone keeps
+a copy of the Go packages it was written against, in
+`cmd/glossc/internal/golang`: in its packages, an `import "P"` that names
+neither `gloss/std/P` nor the runtime layer is
+`cmd/glossc/internal/golang/P`, and `golang/os` is Go's `os` there. `glosstool port` translates a Go package to a first draft (in the
 earlier syntax: `glosstool v1` then brings it up to date).
 
 ### Tools

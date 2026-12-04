@@ -329,7 +329,7 @@ Renderers use keys to offer services, such as `html.location` and
     - FreeType draws glyphs with light hinting at a quarter of a pixel's
       offsets, and colour glyphs as images. A bitmap emoji font's strike
       is scaled to size. An italic the font lacks is slanted.
-    - Pictures (PNG, JPEG) are decoded by `gloss/internal/image`.
+    - Pictures are PNG, decoded by `gloss/std/image/png`.
 
     The Linux goldens (`testdata/*-linux.png`) are made in the
     container `misc/gloss/ui/linux/Dockerfile` builds: Debian stable
