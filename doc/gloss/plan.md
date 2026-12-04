@@ -258,6 +258,9 @@ func handle(r Request) Response {
 - `E` is converted to the enclosing function's error type through an `into`-style conversion (an `E → F` overload set). This is a later addition. v1 requires identical types.
 
 ### 14. Go interop: `(v, err)` becomes `Result`
+
+*Removed 4 Dec 2026: a `(v, err)` call is an ordinary tuple, whatever package declares it.*
+
 ```gloss
 import "os"
 import "strconv"

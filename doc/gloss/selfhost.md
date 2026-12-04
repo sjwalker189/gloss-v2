@@ -271,7 +271,7 @@ The goal's second milestone, "Go is gone", is reached here.
   - the assembly the runtime needs, for the three targets.
 - **gloss/sys** gets its own implementation instead of importing Go.
 - The **Go import path is removed**: `.go` files, Go interop, and the
-  translation from `(v, err)` to Result.
+  translation from `(v, err)` to Result (removed 4 Dec 2026).
 
 This needs the language features that are only planned today:
 
