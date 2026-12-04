@@ -1,0 +1,310 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package x509 reads X.509 certificates (RFC 5280) and verifies that a
+// chain of them leads from a server's certificate to a trusted root:
+//
+//	val certs = x509.parsePem(fs.readText("chain.pem")?)?
+//	val chain = certs[0].verify(x509.VerifyOptions(dnsName: "example.com",
+//		intermediates: x509.poolOf(certs[1:])))?
+//
+// With no roots in the options, verify uses the system's (systemRoots).
+// It reads the keys TLS uses (RSA, ECDSA on P-256 and P-384, Ed25519)
+// and checks signatures made with SHA-256, SHA-384 and SHA-512, PKCS #1
+// v1.5 and PSS (not SHA-1 or MD5, as browsers don't); names in the
+// subject alternative name extension (not the common name); validity
+// periods; basic constraints and path lengths; extended key usages; and
+// DNS and IP name constraints. It also reads the private keys TLS
+// servers are configured with: PKCS #8, PKCS #1 and SEC 1 (keys.gl).
+package x509
+
+import (
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/pem"
+	"crypto/rsa"
+	"time"
+)
+
+// Why a certificate or key couldn't be read, or a certificate verified.
+pub enum Error {
+	// Malformed: the bytes aren't what was to be read.
+	Malformed(what string)
+	// Unsupported: a key of an algorithm or form this package doesn't
+	// read.
+	Unsupported(what string)
+	// Expired: a certificate in the chain is outside its validity
+	// period.
+	Expired(subject string, notBefore time.Instant, notAfter time.Instant)
+	// UnknownAuthority: no chain leads to a trusted root.
+	UnknownAuthority(subject string, issuer string, reason string)
+	// HostnameMismatch: the certificate isn't valid for the name.
+	HostnameMismatch(name string, valid List<string>)
+	// NotAuthorizedToSign: a certificate that signs another isn't a CA's.
+	NotAuthorizedToSign(subject string)
+	// TooManyIntermediates: a CA's path length constraint is exceeded.
+	TooManyIntermediates(subject string)
+	// IncompatibleUsage: a certificate in the chain isn't for the usage
+	// asked for (server authentication unless said otherwise).
+	IncompatibleUsage(subject string)
+	// NameConstraint: a name is outside what a CA may sign for.
+	NameConstraint(name string, subject string)
+	// UnhandledCriticalExtension: a certificate has a critical
+	// extension this package doesn't know.
+	UnhandledCriticalExtension(subject string, oid string)
+	// NoRoots: there's no root store to verify with.
+	NoRoots(reason string)
+
+	pub fn error() string {
+		return match self {
+			Malformed(w) => "x509: malformed " + w,
+			Unsupported(w) => "x509: unsupported " + w,
+			Expired(s, nb, na) => `x509: certificate for ${s} is valid from ${nb} to ${na}, not now`,
+			UnknownAuthority(s, i, r) => `x509: certificate for ${s} is signed by an unknown authority (${i})` + (switch { case r != "": ": " + r; default: "" }),
+			HostnameMismatch(n, v) => `x509: certificate is not valid for ${n}` + (switch { case len(v) > 0: ", only for " + joinNames(v, ", "); default: "" }),
+			NotAuthorizedToSign(s) => `x509: certificate for ${s} is not a CA's, but signs another`,
+			TooManyIntermediates(s) => `x509: too many intermediates under ${s} for its path length constraint`,
+			IncompatibleUsage(s) => `x509: certificate for ${s} is not for the usage asked for`,
+			NameConstraint(n, s) => `x509: ${n} is outside the names ${s} may sign for`,
+			UnhandledCriticalExtension(s, o) => `x509: certificate for ${s} has an unhandled critical extension ${o}`,
+			NoRoots(r) => "x509: no root certificates: " + r,
+		}
+	}
+}
+
+// A public key in a certificate.
+pub enum PublicKey {
+	RsaKey(key rsa.PublicKey)
+	EcdsaKey(key ecdsa.PublicKey)
+	Ed25519Key(key ed25519.PublicKey)
+	// UnsupportedKey: a key of another algorithm or curve, or out of
+	// range; certificates with one read, but can't verify signatures.
+	UnsupportedKey(algorithm string)
+
+	// equals reports whether o is the same key.
+	pub fn equals(o PublicKey) bool {
+		return match (self, o) {
+			(RsaKey(a), RsaKey(b)) => a.equals(b),
+			(EcdsaKey(a), EcdsaKey(b)) => a.equals(b),
+			(Ed25519Key(a), Ed25519Key(b)) => a.bytes() == b.bytes(),
+			_ => false,
+		}
+	}
+
+	pub fn string() string {
+		return match self {
+			RsaKey(k) => `RSA (${k.bits()} bits)`,
+			EcdsaKey(k) => "ECDSA (" + k.curve.string() + ")",
+			Ed25519Key(_) => "Ed25519",
+			UnsupportedKey(a) => a,
+		}
+	}
+}
+
+// How a certificate is signed.
+pub enum SignatureAlgorithm {
+	RsaPkcs1(hash rsa.Hash)
+	RsaPss(hash rsa.Hash, saltLength int)
+	EcdsaSig(hash rsa.Hash)
+	Ed25519Sig
+	// Other: an algorithm this package doesn't verify (SHA-1, MD5,
+	// DSA...), by name if it's a known one and by OID if not.
+	Other(name string)
+
+	pub fn string() string {
+		return match self {
+			RsaPkcs1(h) => hashName(h) + "-RSA",
+			RsaPss(h, _) => hashName(h) + "-RSAPSS",
+			EcdsaSig(h) => "ECDSA-" + hashName(h),
+			Ed25519Sig => "Ed25519",
+			Other(n) => n,
+		}
+	}
+}
+
+fn hashName(h rsa.Hash) string {
+	return match h {
+		Sha256 => "SHA256",
+		Sha384 => "SHA384",
+		Sha512 => "SHA512",
+	}
+}
+
+// An extended key usage: what a certificate's key may be used for.
+pub enum ExtKeyUsage {
+	Any
+	ServerAuth
+	ClientAuth
+	// Other: another usage, by OID (code signing, email protection...).
+	Other(oid string)
+}
+
+// Key usages (RFC 5280 section 4.2.1.3), the bits of
+// Certificate.keyUsage.
+pub const keyUsageDigitalSignature = 1 << 0
+pub const keyUsageContentCommitment = 1 << 1
+pub const keyUsageKeyEncipherment = 1 << 2
+pub const keyUsageDataEncipherment = 1 << 3
+pub const keyUsageKeyAgreement = 1 << 4
+pub const keyUsageCertSign = 1 << 5
+pub const keyUsageCrlSign = 1 << 6
+
+// An attribute of a distinguished name: its type ("CN", "O", ... or a
+// dotted OID for others) and its value.
+pub struct Attribute {
+	pub type  string
+	pub value string
+}
+
+// A distinguished name.
+pub struct Name {
+	// raw is the DER encoding, which issuers are matched by.
+	pub raw        List<u8>
+	pub attributes List<Attribute>
+
+	// get returns the first value of the attribute of type typ ("CN").
+	pub fn get(typ string) Option<string> {
+		for a in self.attributes {
+			if a.type == typ {
+				return Some(a.value)
+			}
+		}
+		return None
+	}
+
+	pub fn commonName() string { return self.get("CN").unwrap("") }
+
+	pub fn organization() string { return self.get("O").unwrap("") }
+
+	// string returns the name as RFC 4514 writes it, most specific
+	// first: "CN=example.com,O=Example".
+	pub fn string() string {
+		var parts = List<string>([])
+		for var i = len(self.attributes) - 1; i >= 0; i-- {
+			val a = self.attributes[i]
+			parts = append(parts, a.type + "=" + a.value)
+		}
+		return joinNames(parts, ",")
+	}
+}
+
+// An X.509 certificate.
+pub struct Certificate {
+	// raw is the whole certificate as encoded, rawTbs the signed part
+	// and rawPublicKey the SubjectPublicKeyInfo.
+	pub raw                List<u8>
+	pub rawTbs             List<u8>
+	pub rawPublicKey       List<u8>
+	pub version            int      // 1 or 3 (or 2)
+	pub serial             List<u8> // the INTEGER's two's-complement bytes
+	pub issuer             Name
+	pub subject            Name
+	pub notBefore          time.Instant
+	pub notAfter           time.Instant
+	pub publicKey          PublicKey
+	pub signatureAlgorithm SignatureAlgorithm
+	pub signature          List<u8>
+
+	// Subject alternative names.
+	pub dnsNames       List<string>
+	pub ipAddresses    List<List<u8>> // 4 or 16 bytes each
+	pub emailAddresses List<string>
+	pub uris           List<string>
+
+	// Basic constraints: whether the certificate is a CA's, and how many
+	// intermediates may follow it (-1 for any).
+	pub isCa       bool
+	pub maxPathLen int
+
+	// keyUsage is the key usage bits (keyUsageDigitalSignature...), if
+	// the extension is there.
+	pub keyUsage    Option<int>
+	pub extKeyUsage List<ExtKeyUsage> // empty: any
+
+	pub subjectKeyId   List<u8>
+	pub authorityKeyId List<u8>
+
+	// Name constraints: DNS names (RFC 5280 section 4.2.1.10) and IP
+	// ranges, as address and mask (8 or 32 bytes).
+	pub permittedDns List<string>
+	pub excludedDns  List<string>
+	pub permittedIps List<List<u8>>
+	pub excludedIps  List<List<u8>>
+	// The tags of the name forms constrained that aren't checked (email,
+	// URI, directory name and others): a certificate under this one with
+	// a name of such a form is refused.
+	uncheckedForms List<u8>
+
+	// unhandled is the OID of a critical extension this package doesn't
+	// know, or "".
+	unhandled string
+
+	// checkSignatureFrom reports whether parent's key signed self.
+	pub fn checkSignatureFrom(parent Certificate) Result<void, Error> {
+		if !verifySignature(parent.publicKey, self.signatureAlgorithm, self.rawTbs, self.signature) {
+			val reason = match (self.signatureAlgorithm, parent.publicKey) {
+				(Other(n), _) => n + " signatures aren't accepted",
+				(_, UnsupportedKey(a)) => "the issuer's key is unsupported: " + a,
+				_ => "the signature doesn't verify",
+			}
+			return Err(UnknownAuthority(self.subject.string(), parent.subject.string(), reason))
+		}
+		return Ok()
+	}
+
+	// verify returns a chain from this certificate to one of opts'
+	// roots (or the system's), through its intermediates: this
+	// certificate first, the root last. Every certificate in it is valid
+	// at opts.currentTime and allows the usage, every signature checks
+	// out, and every CA may sign what's below it and for this
+	// certificate's names.
+	pub fn verify(opts VerifyOptions) Result<List<Certificate>, Error> { return verifyChain(self, opts) }
+
+	// verifyHostname checks that the certificate is valid for host: a
+	// DNS name, which its DNS names match (a wildcard in a first label
+	// standing for any one label), or an IP address, one of its IP
+	// addresses.
+	pub fn verifyHostname(host string) Result<void, Error> { return checkHostname(self, host) }
+
+	// equals reports whether o is the same certificate.
+	pub fn equals(o Certificate) bool { return string(self.raw) == string(o.raw) }
+
+	pub fn string() string { return "x509.Certificate(" + self.subject.string() + ")" }
+}
+
+// verifySignature reports whether sig is key's signature of signed with
+// algorithm alg.
+pub fn verifySignature(key PublicKey, alg SignatureAlgorithm, signed List<u8>, sig List<u8>) bool {
+	return match alg {
+		RsaPkcs1(h) => match key {
+			RsaKey(k) => k.verifyPkcs1v15(h, h.digest(signed), sig),
+			_ => false,
+		},
+		RsaPss(h, salt) => match key {
+			RsaKey(k) => k.verifyPssSalt(h, h.digest(signed), sig, salt),
+			_ => false,
+		},
+		EcdsaSig(h) => match key {
+			EcdsaKey(k) => k.verify(h.digest(signed), sig),
+			_ => false,
+		},
+		Ed25519Sig => match key {
+			Ed25519Key(k) => k.verify(signed, sig),
+			_ => false,
+		},
+		Other(_) => false,
+	}
+}
+
+// parsePem returns the certificates in the CERTIFICATE blocks of data,
+// in order.
+pub fn parsePem(data string) Result<List<Certificate>, Error> {
+	var out = List<Certificate>([])
+	for b in pem.decodeAll(data) {
+		if b.type == "CERTIFICATE" {
+			out = append(out, parse(b.bytes)?)
+		}
+	}
+	return Ok(out)
+}

@@ -1,0 +1,383 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package x509
+
+import (
+	"net"
+	"text"
+	"time"
+)
+
+// What Certificate.verify checks a chain against.
+pub struct VerifyOptions {
+	// dnsName is the name the certificate must be valid for: a DNS name
+	// or an IP address, matched against its subject alternative names.
+	// "" checks no name.
+	pub dnsName string
+	// intermediates are certificates chains may go through.
+	pub intermediates Pool
+	// roots are the trusted roots; None for the system's (systemRoots).
+	pub roots Option<Pool>
+	// currentTime is when the chain must be valid; None for now.
+	pub currentTime Option<time.Instant>
+	// keyUsages are the extended key usages the chain must allow, one of
+	// them at least, at every certificate; empty is ServerAuth, and Any
+	// is anything.
+	pub keyUsages List<ExtKeyUsage>
+}
+
+// The longest chain built, in certificates, and the most signatures
+// checked building one.
+const maxChainLength = 10
+const maxSignatureChecks = 100
+
+// verifyChain is Certificate.verify.
+fn verifyChain(leaf Certificate, opts VerifyOptions) Result<List<Certificate>, Error> {
+	if leaf.unhandled != "" {
+		return Err(UnhandledCriticalExtension(leaf.subject.string(), leaf.unhandled))
+	}
+	if opts.dnsName != "" {
+		checkHostname(leaf, opts.dnsName)?
+	}
+	val now = match opts.currentTime {
+		Some(t) => t,
+		None => time.now(),
+	}
+	checkValidity(leaf, now)?
+	val roots = match opts.roots {
+		Some(p) => p,
+		None => systemRoots()?,
+	}
+	val usages = switch { case len(opts.keyUsages) == 0: List<ExtKeyUsage>([ServerAuth]); default: opts.keyUsages }
+	// A trusted certificate is a chain of its own.
+	if roots.contains(leaf) {
+		checkUsages([leaf], usages)?
+		return Ok([leaf])
+	}
+	var b = ChainBuilder(roots: roots, intermediates: opts.intermediates, now: now, usages: usages)
+	if val Some(chain) = b.build([leaf]) {
+		return Ok(chain)
+	}
+	return Err(b.err.unwrap(Error.UnknownAuthority(leaf.subject.string(), leaf.issuer.string(), "")))
+}
+
+// A depth-first search for a chain from a leaf to a root.
+struct ChainBuilder {
+	roots         Pool
+	intermediates Pool
+	now           time.Instant
+	usages        List<ExtKeyUsage>
+	checks        int
+	// err is why the most promising chain failed.
+	err Option<Error>
+
+	// note keeps e as the reason, unless the reason is already more
+	// specific than an unknown authority.
+	mut fn note(e Error) {
+		match self.err {
+			None => self.err = Some(e),
+			Some(UnknownAuthority(_, _, _)) => self.err = Some(e),
+			_ => {},
+		}
+	}
+
+	// build returns a chain extending chain to a root, if there is one.
+	mut fn build(chain List<Certificate>) Option<List<Certificate>> {
+		val c = chain[len(chain) - 1]
+		var candidates = 0
+		for pass in 2 {
+			val isRoot = pass == 0
+			val pool = switch { case isRoot: self.roots; default: self.intermediates }
+			for parent in pool.issuersOf(c) {
+				if inChain(chain, parent) {
+					continue
+				}
+				candidates++
+				if self.checks >= maxSignatureChecks {
+					self.note(UnknownAuthority(c.subject.string(), c.issuer.string(), "too many signatures to check"))
+					return None
+				}
+				self.checks++
+				if val Err(e) = c.checkSignatureFrom(parent) {
+					self.note(e)
+					continue
+				}
+				if val Err(e) = checkIssuer(parent, isRoot, chain, self.now) {
+					self.note(e)
+					continue
+				}
+				var next = List<Certificate>([])
+				next = append(next, ...chain)
+				next = append(next, parent)
+				if isRoot {
+					if val Err(e) = checkUsages(next, self.usages) {
+						self.note(e)
+						continue
+					}
+					return Some(next)
+				}
+				if len(next) >= maxChainLength {
+					self.note(UnknownAuthority(parent.subject.string(), parent.issuer.string(), "the chain is too long"))
+					continue
+				}
+				if val Some(done) = self.build(next) {
+					return Some(done)
+				}
+			}
+		}
+		if candidates == 0 {
+			self.note(UnknownAuthority(c.subject.string(), c.issuer.string(), ""))
+		}
+		return None
+	}
+}
+
+// inChain reports whether c is in chain already.
+fn inChain(chain List<Certificate>, c Certificate) bool {
+	for x in chain {
+		if x.equals(c) {
+			return true
+		}
+	}
+	return false
+}
+
+fn checkValidity(c Certificate, now time.Instant) Result<void, Error> {
+	if now.isBefore(c.notBefore) || now.isAfter(c.notAfter) {
+		return Err(Expired(c.subject.string(), c.notBefore, c.notAfter))
+	}
+	return Ok()
+}
+
+// checkIssuer checks a certificate that signed the last of chain: that
+// it may, now, and for the leaf's names.
+fn checkIssuer(parent Certificate, isRoot bool, chain List<Certificate>, now time.Instant) Result<void, Error> {
+	val subject = parent.subject.string()
+	if parent.unhandled != "" {
+		return Err(UnhandledCriticalExtension(subject, parent.unhandled))
+	}
+	checkValidity(parent, now)?
+	// Roots are trusted as they are; an intermediate must say it is a
+	// CA's, and its key usage, if it has one, must allow signing
+	// certificates.
+	if !isRoot {
+		if !parent.isCa {
+			return Err(NotAuthorizedToSign(subject))
+		}
+		if val Some(u) = parent.keyUsage {
+			if u & keyUsageCertSign == 0 {
+				return Err(NotAuthorizedToSign(subject))
+			}
+		}
+	}
+	// The intermediates below it: the chain without the leaf.
+	if parent.maxPathLen >= 0 && len(chain) - 1 > parent.maxPathLen {
+		return Err(TooManyIntermediates(subject))
+	}
+	return checkConstraints(parent, chain[0])
+}
+
+// checkUsages checks that every certificate in chain allows one of the
+// usages, the same one.
+fn checkUsages(chain List<Certificate>, usages List<ExtKeyUsage>) Result<void, Error> {
+	var refused = chain[0]
+	for u in usages {
+		if u == ExtKeyUsage.Any {
+			return Ok()
+		}
+		var ok = true
+		for c in chain {
+			if !allowsUsage(c, u) {
+				ok = false
+				refused = c
+				break
+			}
+		}
+		if ok {
+			return Ok()
+		}
+	}
+	return Err(IncompatibleUsage(refused.subject.string()))
+}
+
+// allowsUsage reports whether c's extended key usages allow u: they
+// include it, or Any, or there are none.
+fn allowsUsage(c Certificate, u ExtKeyUsage) bool {
+	if len(c.extKeyUsage) == 0 {
+		return true
+	}
+	for e in c.extKeyUsage {
+		if e == ExtKeyUsage.Any || e == u {
+			return true
+		}
+	}
+	return false
+}
+
+// checkHostname is Certificate.verifyHostname.
+fn checkHostname(c Certificate, host string) Result<void, Error> {
+	var h = host
+	if text.startsWith(h, "[") && text.endsWith(h, "]") {
+		h = h[1:len(h) - 1]
+	}
+	if val Ok(ip) = net.parseIp(h) {
+		val b = string(ip.bytes())
+		var valid = List<string>([])
+		for a in c.ipAddresses {
+			if string(a) == b {
+				return Ok()
+			}
+			valid = append(valid, ipString(a))
+		}
+		return Err(HostnameMismatch(host, valid))
+	}
+	val name = canonical(h)
+	for pattern in c.dnsNames {
+		if matchHostname(canonical(pattern), name) {
+			return Ok()
+		}
+	}
+	return Err(HostnameMismatch(host, c.dnsNames))
+}
+
+// canonical returns a DNS name in lower case without a final dot.
+fn canonical(name string) string { return text.toLower(text.trimSuffix(name, ".")) }
+
+// matchHostname reports whether host matches the certificate's name
+// pattern, which may have a wildcard for its whole first label
+// ("*.example.com"), standing for exactly one label.
+fn matchHostname(pattern string, host string) bool {
+	if pattern == "" || host == "" {
+		return false
+	}
+	if !text.startsWith(pattern, "*.") {
+		return pattern == host
+	}
+	return match text.indexOf(host, ".") {
+		Some(dot) => dot > 0 && host[dot:] == pattern[1:],
+		None => false,
+	}
+}
+
+// checkConstraints checks the leaf's names against ca's name
+// constraints.
+fn checkConstraints(ca Certificate, leaf Certificate) Result<void, Error> {
+	val subject = ca.subject.string()
+	if len(ca.permittedDns) > 0 || len(ca.excludedDns) > 0 {
+		for name in leaf.dnsNames {
+			if !dnsPermitted(ca, canonical(name)) {
+				return Err(NameConstraint(name, subject))
+			}
+		}
+	}
+	if len(ca.permittedIps) > 0 || len(ca.excludedIps) > 0 {
+		for ip in leaf.ipAddresses {
+			if !ipPermitted(ca, ip) {
+				return Err(NameConstraint(ipString(ip), subject))
+			}
+		}
+	}
+	// Forms constrained but not checked: refused if the leaf has names
+	// of the form (RFC 5280 section 4.2.1.10).
+	for form in ca.uncheckedForms {
+		if form == tagEmail && len(leaf.emailAddresses) > 0 {
+			return Err(NameConstraint(leaf.emailAddresses[0], subject))
+		}
+		if form == tagUri && len(leaf.uris) > 0 {
+			return Err(NameConstraint(leaf.uris[0], subject))
+		}
+		if form == tagDirectoryName && len(leaf.subject.attributes) > 0 {
+			return Err(NameConstraint(leaf.subject.string(), subject))
+		}
+	}
+	return Ok()
+}
+
+fn dnsPermitted(ca Certificate, name string) bool {
+	for ex in ca.excludedDns {
+		val c = canonical(ex)
+		if matchDomain(name, c) {
+			return false
+		}
+		// A wildcard stands for any first label, so it is excluded if a
+		// name it stands for is: *.example.com by bad.example.com.
+		if text.startsWith(name, "*.") && trimFirstLabel(c) == name[2:] {
+			return false
+		}
+	}
+	if len(ca.permittedDns) == 0 {
+		return true
+	}
+	for p in ca.permittedDns {
+		if matchDomain(name, canonical(p)) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchDomain reports whether name is within the DNS name constraint:
+// the domain itself and its subdomains for "example.com", only the
+// subdomains for ".example.com", and anything for "".
+fn matchDomain(name string, constraint string) bool {
+	if constraint == "" {
+		return true
+	}
+	if constraint[0] == '.' {
+		return len(name) > len(constraint) && text.endsWith(name, constraint)
+	}
+	return name == constraint || text.endsWith(name, "." + constraint)
+}
+
+fn trimFirstLabel(name string) string {
+	return match text.indexOf(name, ".") {
+		Some(i) => name[i + 1:],
+		None => "",
+	}
+}
+
+fn ipPermitted(ca Certificate, ip List<u8>) bool {
+	for ex in ca.excludedIps {
+		if inRange(ip, ex) {
+			return false
+		}
+	}
+	if len(ca.permittedIps) == 0 {
+		return true
+	}
+	for p in ca.permittedIps {
+		if inRange(ip, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// inRange reports whether ip is in the range r: an address and a mask
+// of its length.
+fn inRange(ip List<u8>, r List<u8>) bool {
+	val n = len(r) / 2
+	if len(ip) != n {
+		return false
+	}
+	for i in n {
+		if ip[i] & r[n + i] != r[i] & r[n + i] {
+			return false
+		}
+	}
+	return true
+}
+
+// ipString formats a 4- or 16-byte address.
+fn ipString(ip List<u8>) string {
+	if len(ip) == 4 {
+		return `${ip[0]}.${ip[1]}.${ip[2]}.${ip[3]}`
+	}
+	var parts = List<string>([])
+	for var i = 0; i + 1 < len(ip); i += 2 {
+		parts = append(parts, text.fromInt(i64(int(ip[i]) << 8 | int(ip[i + 1])), 16))
+	}
+	return joinNames(parts, ":")
+}

@@ -1,0 +1,154 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package x509
+
+import (
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/internal/der"
+	"crypto/pem"
+	"crypto/rsa"
+)
+
+// A private key, as a TLS server is configured with.
+pub enum PrivateKey {
+	RsaPrivateKey(key rsa.PrivateKey)
+	EcdsaPrivateKey(key ecdsa.PrivateKey)
+	Ed25519PrivateKey(key ed25519.PrivateKey)
+
+	// public returns the key's public half, to match against a
+	// certificate's.
+	pub fn public() PublicKey {
+		return match self {
+			RsaPrivateKey(k) => PublicKey.RsaKey(k.public()),
+			EcdsaPrivateKey(k) => PublicKey.EcdsaKey(k.public()),
+			Ed25519PrivateKey(k) => PublicKey.Ed25519Key(k.public()),
+		}
+	}
+
+	pub fn string() string {
+		return match self {
+			RsaPrivateKey(k) => k.string(),
+			EcdsaPrivateKey(k) => k.string(),
+			Ed25519PrivateKey(k) => k.string(),
+		}
+	}
+}
+
+fn badKey() Error { return Error.Malformed("private key") }
+
+// parsePrivateKeyPem returns the key in the first PRIVATE KEY, RSA
+// PRIVATE KEY or EC PRIVATE KEY block of data.
+pub fn parsePrivateKeyPem(data string) Result<PrivateKey, Error> {
+	for b in pem.decodeAll(data) {
+		match b.type {
+			"PRIVATE KEY" => { return parsePkcs8PrivateKey(b.bytes) },
+			"RSA PRIVATE KEY" => { return parsePkcs1PrivateKey(b.bytes) },
+			"EC PRIVATE KEY" => { return parseEcPrivateKey(b.bytes) },
+			_ => {},
+		}
+	}
+	return Err(Malformed("private key: no PRIVATE KEY block"))
+}
+
+// parsePrivateKey reads a DER private key in any of the encodings:
+// PKCS #8, PKCS #1 or SEC 1.
+pub fn parsePrivateKey(b List<u8>) Result<PrivateKey, Error> {
+	if val Ok(k) = parsePkcs8PrivateKey(b) {
+		return Ok(k)
+	}
+	if val Ok(k) = parsePkcs1PrivateKey(b) {
+		return Ok(k)
+	}
+	return parseEcPrivateKey(b)
+}
+
+// parsePkcs8PrivateKey reads a PKCS #8 PrivateKeyInfo (RFC 5208, 5958)
+// of an RSA, ECDSA (P-256, P-384) or Ed25519 key.
+pub fn parsePkcs8PrivateKey(b List<u8>) Result<PrivateKey, Error> {
+	var outer = der.parser(b)
+	var p = der.parser(outer.expect(der.sequence).okOr(badKey())?)
+	val version = p.smallInteger().okOr(badKey())?
+	var alg = der.parser(p.expect(der.sequence).okOr(badKey())?)
+	val key = p.expect(der.octetString).okOr(badKey())?
+	// Attributes [0] and the public key [1] (version 1) may follow.
+	if !outer.isEmpty() || (version != 0 && version != 1) {
+		return Err(badKey())
+	}
+	val oid = der.oidString(alg.oid().okOr(badKey())?)
+	val params = alg.rest()
+	switch oid {
+	case oidRsa:
+		return parsePkcs1PrivateKey(key)
+	case oidEcPublicKey:
+		var pp = der.parser(params)
+		val curve = ecCurve(der.oidString(pp.oid().okOr(badKey())?)).okOr(Error.Unsupported("private key: an ECDSA curve other than P-256 and P-384"))?
+		return parseSec1(key, Some(curve))
+	case oidEd25519:
+		var kp = der.parser(key)
+		val seed = kp.expect(der.octetString).okOr(badKey())?
+		if !kp.isEmpty() || len(params) != 0 {
+			return Err(badKey())
+		}
+		return match ed25519.fromSeed(seed) {
+			Ok(k) => Ok(Ed25519PrivateKey(k)),
+			Err(_) => Err(badKey()),
+		}
+	}
+	return Err(Unsupported("private key algorithm " + oid))
+}
+
+// parsePkcs1PrivateKey reads a PKCS #1 RSAPrivateKey.
+pub fn parsePkcs1PrivateKey(b List<u8>) Result<PrivateKey, Error> {
+	return match rsa.privateKeyFromPkcs1(b) {
+		Ok(k) => Ok(RsaPrivateKey(k)),
+		Err(e) => Err(Malformed("private key: " + e.error())),
+	}
+}
+
+// parseEcPrivateKey reads a SEC 1 ECPrivateKey (RFC 5915), on P-256 or
+// P-384.
+pub fn parseEcPrivateKey(b List<u8>) Result<PrivateKey, Error> { return parseSec1(b, None) }
+
+// parseSec1 reads an ECPrivateKey, whose curve is curve if PKCS #8 said
+// it, or else is in the key.
+fn parseSec1(b List<u8>, curve Option<ecdsa.Curve>) Result<PrivateKey, Error> {
+	var outer = der.parser(b)
+	var p = der.parser(outer.expect(der.sequence).okOr(badKey())?)
+	if p.smallInteger().okOr(badKey())? != 1 || !outer.isEmpty() {
+		return Err(badKey())
+	}
+	val scalar = p.expect(der.octetString).okOr(badKey())?
+	var c = curve
+	if val Some(params) = p.optional(der.contextSpecific(0, true)).okOr(badKey())? {
+		var pp = der.parser(params)
+		val named = ecCurve(der.oidString(pp.oid().okOr(badKey())?)).okOr(Error.Unsupported("private key: an ECDSA curve other than P-256 and P-384"))?
+		if c.isSome() && c != Some(named) {
+			return Err(badKey())
+		}
+		c = Some(named)
+	}
+	val curveOf = c.okOr(Error.Malformed("private key: no curve"))?
+	// The public key [1] may follow; it's computed again.
+	val size = match curveOf {
+		P256 => 32,
+		P384 => 48,
+	}
+	if len(scalar) > size {
+		return Err(badKey())
+	}
+	// Some encoders leave out leading zeros.
+	var d = make(List<u8>, size - len(scalar))
+	d = append(d, ...scalar)
+	return match ecdsa.privateKeyFrom(curveOf, d) {
+		Ok(k) => Ok(EcdsaPrivateKey(k)),
+		Err(_) => Err(badKey()),
+	}
+}
+
+// parsePublicKey reads a DER SubjectPublicKeyInfo, as certificates have.
+pub fn parsePublicKey(b List<u8>) Result<PublicKey, Error> {
+	return parseSpki(b).okOr(Error.Malformed("public key"))
+}
