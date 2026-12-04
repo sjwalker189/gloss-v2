@@ -1,0 +1,165 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package tls
+
+// Handshake signatures: checking the peer's, making this end's, and the
+// seam to crypto/x509 for certificates.
+
+import (
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/rsa"
+)
+
+// The schemes this package checks, preferred first, as offered in
+// signature_algorithms.
+var verifiedSchemes = List<SignatureScheme>([
+	Ed25519, EcdsaP256Sha256, EcdsaP384Sha384, RsaPssSha256, RsaPssSha384, RsaPssSha512,
+	RsaPkcs1Sha256, RsaPkcs1Sha384, RsaPkcs1Sha512,
+])
+
+fn isPkcs1(s SignatureScheme) bool {
+	return match s {
+		RsaPkcs1Sha256 | RsaPkcs1Sha384 | RsaPkcs1Sha512 => true,
+		_ => false,
+	}
+}
+
+fn isRsa(s SignatureScheme) bool {
+	return match s {
+		RsaPssSha256 | RsaPssSha384 | RsaPssSha512 => true,
+		_ => isPkcs1(s),
+	}
+}
+
+// rsaHash is the hash a scheme signs a digest of (Ed25519 signs the
+// message itself).
+fn rsaHash(s SignatureScheme) rsa.Hash {
+	return match s {
+		EcdsaP384Sha384 | RsaPssSha384 | RsaPkcs1Sha384 => rsa.Hash.Sha384,
+		RsaPssSha512 | RsaPkcs1Sha512 => rsa.Hash.Sha512,
+		_ => rsa.Hash.Sha256,
+	}
+}
+
+// signedContent13 is what a TLS 1.3 CertificateVerify signs.
+fn signedContent13(server bool, transcriptHash List<u8>) List<u8> {
+	var b = make(List<u8>, 64)
+	for i in 64 {
+		b[i] = 0x20
+	}
+	val context = switch {
+	case server: "TLS 1.3, server CertificateVerify"
+	default: "TLS 1.3, client CertificateVerify"
+	}
+	b = append(b, ...List<u8>(context))
+	b = append(b, 0)
+	return append(b, ...transcriptHash)
+}
+
+// verifySignature checks that sig is key's signature of message by
+// scheme, which must suit the key and version.
+fn verifySignature(version Version, key PublicKey, scheme SignatureScheme, message List<u8>, sig List<u8>) Result<void, Error> {
+	val ok = match key {
+		Ed25519Key(k) => scheme == SignatureScheme.Ed25519 && k.verify(message, sig),
+		EcdsaKey(k) => verifyEcdsa(version, k, scheme, message, sig),
+		RsaKey(k) => verifyRsa(version, k, scheme, message, sig),
+	}
+	if !ok {
+		return fail(Alert.DecryptError, "invalid " + scheme.string() + " signature")
+	}
+	return Ok()
+}
+
+fn verifyEcdsa(version Version, k ecdsa.PublicKey, scheme SignatureScheme, message List<u8>, sig List<u8>) bool {
+	// TLS 1.3 ties the hash to the curve; TLS 1.2 doesn't.
+	val curveOk = match scheme {
+		EcdsaP256Sha256 => version == Version.Tls12 || k.curve == ecdsa.Curve.P256,
+		EcdsaP384Sha384 => version == Version.Tls12 || k.curve == ecdsa.Curve.P384,
+		_ => false,
+	}
+	return curveOk && k.verify(rsaHash(scheme).digest(message), sig)
+}
+
+fn verifyRsa(version Version, k rsa.PublicKey, scheme SignatureScheme, message List<u8>, sig List<u8>) bool {
+	if !isRsa(scheme) {
+		return false
+	}
+	val h = rsaHash(scheme)
+	if isPkcs1(scheme) {
+		// TLS 1.3 handshakes are signed with PSS only.
+		return version == Version.Tls12 && k.verifyPkcs1v15(h, h.digest(message), sig)
+	}
+	return k.verifyPssSalt(h, h.digest(message), sig, h.size())
+}
+
+// chooseScheme returns the first of signer's schemes that the peer
+// accepts (all, if it didn't say) and that suits version.
+fn chooseScheme(version Version, signer Signer, peer List<int>) Option<SignatureScheme> {
+	for s in signer.schemes() {
+		if version == Version.Tls13 && isPkcs1(s) {
+			continue
+		}
+		if len(peer) == 0 || peer.contains(s.code()) {
+			return Some(s)
+		}
+	}
+	return None
+}
+
+// A Signer with an Ed25519 key.
+pub struct Ed25519Signer {
+	pub key ed25519.PrivateKey
+
+	pub fn schemes() List<SignatureScheme> { return [SignatureScheme.Ed25519] }
+
+	pub fn sign(scheme SignatureScheme, message List<u8>) Result<List<u8>, Error> {
+		if scheme != SignatureScheme.Ed25519 {
+			return fail(Alert.InternalError, "an Ed25519 key can't sign with " + scheme.string())
+		}
+		val sig = self.key.sign(message)
+		return Ok(sig[:])
+	}
+}
+
+// TODO(x509): signers for ECDSA and RSA keys, once crypto/ecdsa and
+// crypto/rsa sign:
+//
+//	pub struct EcdsaSigner { pub key ecdsa.PrivateKey ... }  // EcdsaP256Sha256 or EcdsaP384Sha384 by curve
+//	pub struct RsaSigner { pub key rsa.PrivateKey ... }      // RsaPss* (salt = hash length), then RsaPkcs1* for TLS 1.2
+//
+// and a constructor from a PEM certificate chain and key:
+//
+//	pub fn certificateFromPem(chain string, key string) Result<Certificate, x509.Error>
+
+// verifyChain checks the server's chain with the client's verifier, or
+// with crypto/x509 against the system roots.
+fn verifyChain(config ClientConfig, chain List<List<u8>>) Result<PublicKey, Error> {
+	if len(chain) == 0 {
+		return fail(Alert.DecodeError, "the server sent no certificate")
+	}
+	if val Some(verify) = config.verify {
+		return verify(chain, config.serverName)
+	}
+	return systemVerify(chain, config.serverName)
+}
+
+// systemVerify checks chain against the system's roots for serverName.
+fn systemVerify(chain List<List<u8>>, serverName string) Result<PublicKey, Error> {
+	// TODO(x509): verify with crypto/x509 when it lands:
+	//
+	//	val leaf = x509.parse(chain[0]).mapErr(e => Error.BadCertificate(e.error()))?
+	//	var intermediates List<x509.Certificate>
+	//	for der in chain[1:] {
+	//		intermediates = append(intermediates, x509.parse(der).mapErr(e => Error.BadCertificate(e.error()))?)
+	//	}
+	//	leaf.verify(x509.VerifyOptions(dnsName: serverName, intermediates: intermediates, roots: x509.systemRoots()))
+	//		.mapErr(e => Error.BadCertificate(e.error()))?
+	//	return publicKeyOf(leaf.publicKey)
+	//
+	// with publicKeyOf mapping x509.PublicKey's RsaKey, EcdsaKey and
+	// Ed25519Key to this package's (and the rest to UnsupportedCertificate).
+	return Err(Error.BadCertificate("no verifier: crypto/x509 isn't wired in yet; set ClientConfig.verify"))
+}

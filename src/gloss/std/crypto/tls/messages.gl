@@ -1,0 +1,507 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package tls
+
+// Handshake messages (RFC 8446 section 4, RFC 5246 section 7.4). Each
+// encode returns the whole message, header included; each parse takes the
+// body and returns None if it is malformed.
+
+// Handshake message types.
+const (
+	typeClientHello         = 1
+	typeServerHello         = 2
+	typeNewSessionTicket    = 4
+	typeEncryptedExtensions = 8
+	typeCertificate         = 11
+	typeServerKeyExchange   = 12
+	typeCertificateRequest  = 13
+	typeServerHelloDone     = 14
+	typeCertificateVerify   = 15
+	typeClientKeyExchange   = 16
+	typeFinished            = 20
+	typeKeyUpdate           = 24
+	typeMessageHash         = 254
+)
+
+// Extensions.
+const (
+	extServerName          = 0
+	extSupportedGroups     = 10
+	extPointFormats        = 11
+	extSignatureAlgorithms = 13
+	extAlpn                = 16
+	extExtendedMaster      = 23
+	extSupportedVersions   = 43
+	extCookie              = 44
+	extKeyShare            = 51
+	extRenegotiationInfo   = 0xff01
+)
+
+// The ServerHello random of a HelloRetryRequest.
+var helloRetryRandom = List<u8>([
+	0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+	0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+])
+
+// The end of a TLS 1.3 server's random when it negotiates TLS 1.2.
+var downgradeTls12 = List<u8>("DOWNGRD\x01")
+
+struct KeyShare {
+	group int
+	data  List<u8>
+}
+
+struct ClientHello {
+	version   int
+	random    List<u8>
+	sessionId List<u8>
+	suites    List<int>
+	// Extensions.
+	serverName          string
+	groups              List<int>
+	pointFormats        bool
+	schemes             List<int>
+	alpn                List<string>
+	ems                 bool
+	versions            List<int>
+	cookie              List<u8>
+	keyShares           List<KeyShare>
+	secureRenegotiation bool
+
+	fn encode() List<u8> {
+		var b = Builder()
+		b.put16(self.version)
+		b.putBytes(self.random)
+		b.vec8(self.sessionId)
+		val suites = b.open(2)
+		for s in self.suites {
+			b.put16(s)
+		}
+		b.close(suites)
+		b.vec8([0])
+		val exts = b.open(2)
+		if self.serverName != "" {
+			b.put16(extServerName)
+			val e = b.open(2)
+			val list = b.open(2)
+			b.put8(0) // host_name
+			b.vec16(List<u8>(self.serverName))
+			b.close(list)
+			b.close(e)
+		}
+		if len(self.groups) > 0 {
+			b.put16(extSupportedGroups)
+			val e = b.open(2)
+			val list = b.open(2)
+			for g in self.groups {
+				b.put16(g)
+			}
+			b.close(list)
+			b.close(e)
+		}
+		if self.pointFormats {
+			b.put16(extPointFormats)
+			b.vec16([1, 0]) // uncompressed
+		}
+		if len(self.schemes) > 0 {
+			b.put16(extSignatureAlgorithms)
+			val e = b.open(2)
+			val list = b.open(2)
+			for s in self.schemes {
+				b.put16(s)
+			}
+			b.close(list)
+			b.close(e)
+		}
+		if len(self.alpn) > 0 {
+			b.put16(extAlpn)
+			val e = b.open(2)
+			val list = b.open(2)
+			for p in self.alpn {
+				b.vec8(List<u8>(p))
+			}
+			b.close(list)
+			b.close(e)
+		}
+		if self.ems {
+			b.put16(extExtendedMaster)
+			b.put16(0)
+		}
+		if self.secureRenegotiation {
+			b.put16(extRenegotiationInfo)
+			b.vec16([0])
+		}
+		if len(self.versions) > 0 {
+			b.put16(extSupportedVersions)
+			val e = b.open(2)
+			val list = b.open(1)
+			for v in self.versions {
+				b.put16(v)
+			}
+			b.close(list)
+			b.close(e)
+		}
+		if len(self.cookie) > 0 {
+			b.put16(extCookie)
+			val e = b.open(2)
+			b.vec16(self.cookie)
+			b.close(e)
+		}
+		if len(self.keyShares) > 0 {
+			b.put16(extKeyShare)
+			val e = b.open(2)
+			val list = b.open(2)
+			for ks in self.keyShares {
+				b.put16(ks.group)
+				b.vec16(ks.data)
+			}
+			b.close(list)
+			b.close(e)
+		}
+		b.close(exts)
+		return handshakeMessage(typeClientHello, b.b)
+	}
+}
+
+fn parseClientHello(body List<u8>) Option<ClientHello> {
+	var r = Reader(body)
+	var m = ClientHello(version: r.get16()?, random: r.take(32)?, sessionId: r.vec8()?)
+	if len(m.sessionId) > 32 {
+		return None
+	}
+	m.suites = r.list16()?
+	val compression = r.vec8()?
+	if !compression.contains(0) {
+		return None
+	}
+	if r.done() {
+		return Some(m)
+	}
+	var exts = Reader(r.vec16()?)
+	if !r.done() {
+		return None
+	}
+	var seen = Map<int, bool>({})
+	for !exts.done() {
+		val kind = exts.get16()?
+		var e = Reader(exts.vec16()?)
+		if seen[kind] {
+			return None
+		}
+		seen[kind] = true
+		switch kind {
+		case extServerName:
+			var names = Reader(e.vec16()?)
+			for !names.done() {
+				val nameType = names.get8()?
+				val name = names.vec16()?
+				if nameType == 0 {
+					m.serverName = string(name)
+				}
+			}
+		case extSupportedGroups:
+			m.groups = e.list16()?
+		case extPointFormats:
+			val formats = e.vec8()?
+			m.pointFormats = formats.contains(0)
+		case extSignatureAlgorithms:
+			m.schemes = e.list16()?
+		case extAlpn:
+			var list = Reader(e.vec16()?)
+			for !list.done() {
+				val p = list.vec8()?
+				if len(p) == 0 {
+					return None
+				}
+				m.alpn = append(m.alpn, string(p))
+			}
+		case extExtendedMaster:
+			m.ems = true
+		case extRenegotiationInfo:
+			if len(e.vec8()?) != 0 {
+				return None
+			}
+			m.secureRenegotiation = true
+		case extSupportedVersions:
+			var list = Reader(e.vec8()?)
+			for !list.done() {
+				m.versions = append(m.versions, list.get16()?)
+			}
+		case extCookie:
+			m.cookie = e.vec16()?
+		case extKeyShare:
+			var list = Reader(e.vec16()?)
+			for !list.done() {
+				m.keyShares = append(m.keyShares, KeyShare(list.get16()?, list.vec16()?))
+			}
+		default:
+			e = Reader()
+		}
+		if !e.done() {
+			return None
+		}
+	}
+	// The signaling cipher suite value: secure renegotiation.
+	if m.suites.contains(0x00ff) {
+		m.secureRenegotiation = true
+	}
+	return Some(m)
+}
+
+// A ServerHello, or a HelloRetryRequest (with helloRetryRandom).
+struct ServerHello {
+	version   int
+	random    List<u8>
+	sessionId List<u8>
+	suite     int
+	// Extensions.
+	supportedVersion    int // TLS 1.3
+	keyShare            Option<KeyShare>
+	selectedGroup       int // HelloRetryRequest
+	cookie              List<u8>
+	alpn                string // TLS 1.2
+	ems                 bool
+	pointFormats        bool
+	secureRenegotiation bool
+
+	fn isRetry() bool { return equalBytes(self.random, helloRetryRandom) }
+
+	fn encode() List<u8> {
+		var b = Builder()
+		b.put16(self.version)
+		b.putBytes(self.random)
+		b.vec8(self.sessionId)
+		b.put16(self.suite)
+		b.put8(0)
+		val exts = b.open(2)
+		if val Some(ks) = self.keyShare {
+			b.put16(extKeyShare)
+			val e = b.open(2)
+			b.put16(ks.group)
+			b.vec16(ks.data)
+			b.close(e)
+		}
+		if self.supportedVersion != 0 {
+			b.put16(extSupportedVersions)
+			b.put16(2)
+			b.put16(self.supportedVersion)
+		}
+		if self.selectedGroup != 0 {
+			b.put16(extKeyShare)
+			b.put16(2)
+			b.put16(self.selectedGroup)
+		}
+		if len(self.cookie) > 0 {
+			b.put16(extCookie)
+			val e = b.open(2)
+			b.vec16(self.cookie)
+			b.close(e)
+		}
+		if self.alpn != "" {
+			b.put16(extAlpn)
+			val e = b.open(2)
+			val list = b.open(2)
+			b.vec8(List<u8>(self.alpn))
+			b.close(list)
+			b.close(e)
+		}
+		if self.ems {
+			b.put16(extExtendedMaster)
+			b.put16(0)
+		}
+		if self.secureRenegotiation {
+			b.put16(extRenegotiationInfo)
+			b.vec16([0])
+		}
+		if self.pointFormats {
+			b.put16(extPointFormats)
+			b.vec16([1, 0])
+		}
+		b.close(exts)
+		return handshakeMessage(typeServerHello, b.b)
+	}
+}
+
+fn parseServerHello(body List<u8>) Option<ServerHello> {
+	var r = Reader(body)
+	var m = ServerHello(version: r.get16()?, random: r.take(32)?, sessionId: r.vec8()?, suite: r.get16()?)
+	if r.get8()? != 0 {
+		return None
+	}
+	if r.done() {
+		return Some(m)
+	}
+	var exts = Reader(r.vec16()?)
+	if !r.done() {
+		return None
+	}
+	val retry = m.isRetry()
+	for !exts.done() {
+		val kind = exts.get16()?
+		var e = Reader(exts.vec16()?)
+		switch kind {
+		case extSupportedVersions:
+			m.supportedVersion = e.get16()?
+		case extKeyShare:
+			if retry {
+				m.selectedGroup = e.get16()?
+			} else {
+				m.keyShare = Some(KeyShare(e.get16()?, e.vec16()?))
+			}
+		case extCookie:
+			m.cookie = e.vec16()?
+			if len(m.cookie) == 0 {
+				return None
+			}
+		case extAlpn:
+			var list = Reader(e.vec16()?)
+			m.alpn = string(list.vec8()?)
+			if !list.done() || m.alpn == "" {
+				return None
+			}
+		case extExtendedMaster:
+			m.ems = true
+		case extRenegotiationInfo:
+			if len(e.vec8()?) != 0 {
+				return None
+			}
+			m.secureRenegotiation = true
+		default:
+			e = Reader()
+		}
+		if !e.done() {
+			return None
+		}
+	}
+	return Some(m)
+}
+
+// encryptedExtensions returns TLS 1.3's EncryptedExtensions, with the
+// chosen application protocol if any.
+fn encryptedExtensions(alpn string) List<u8> {
+	var b = Builder()
+	val exts = b.open(2)
+	if alpn != "" {
+		b.put16(extAlpn)
+		val e = b.open(2)
+		val list = b.open(2)
+		b.vec8(List<u8>(alpn))
+		b.close(list)
+		b.close(e)
+	}
+	b.close(exts)
+	return handshakeMessage(typeEncryptedExtensions, b.b)
+}
+
+// parseEncryptedExtensions returns the application protocol chosen, or
+// "" if none was.
+fn parseEncryptedExtensions(body List<u8>) Option<string> {
+	var r = Reader(body)
+	var exts = Reader(r.vec16()?)
+	if !r.done() {
+		return None
+	}
+	var alpn = ""
+	for !exts.done() {
+		val kind = exts.get16()?
+		var e = Reader(exts.vec16()?)
+		if kind == extAlpn {
+			var list = Reader(e.vec16()?)
+			alpn = string(list.vec8()?)
+			if !list.done() || !e.done() || alpn == "" {
+				return None
+			}
+		}
+	}
+	return Some(alpn)
+}
+
+// certificateMessage returns a Certificate message with chain: TLS 1.3's
+// has a request context and extensions per certificate.
+fn certificateMessage(version Version, chain List<List<u8>>) List<u8> {
+	var b = Builder()
+	if version == Version.Tls13 {
+		b.vec8([])
+	}
+	val list = b.open(3)
+	for c in chain {
+		b.vec24(c)
+		if version == Version.Tls13 {
+			b.put16(0)
+		}
+	}
+	b.close(list)
+	return handshakeMessage(typeCertificate, b.b)
+}
+
+fn parseCertificate(version Version, body List<u8>) Option<List<List<u8>>> {
+	var r = Reader(body)
+	if version == Version.Tls13 {
+		_ = r.vec8()?
+	}
+	var list = Reader(r.vec24()?)
+	if !r.done() {
+		return None
+	}
+	var chain List<List<u8>>
+	for !list.done() {
+		chain = append(chain, list.vec24()?)
+		if version == Version.Tls13 {
+			_ = list.vec16()?
+		}
+	}
+	return Some(chain)
+}
+
+// certificateRequest13 returns a TLS 1.3 CertificateRequest.
+fn certificateRequest13(schemes List<int>) List<u8> {
+	var b = Builder()
+	b.vec8([])
+	val exts = b.open(2)
+	b.put16(extSignatureAlgorithms)
+	val e = b.open(2)
+	val list = b.open(2)
+	for s in schemes {
+		b.put16(s)
+	}
+	b.close(list)
+	b.close(e)
+	b.close(exts)
+	return handshakeMessage(typeCertificateRequest, b.b)
+}
+
+// signatureMessage returns a CertificateVerify, or the signature at the
+// end of a ServerKeyExchange.
+fn signed(scheme SignatureScheme, sig List<u8>) List<u8> {
+	var b = Builder()
+	b.put16(scheme.code())
+	b.vec16(sig)
+	return b.b
+}
+
+fn parseSigned(r *Reader) Option<(int, List<u8>)> {
+	return Some((r.get16()?, r.vec16()?))
+}
+
+// serverKeyExchange returns the ECDHE parameters of a TLS 1.2
+// ServerKeyExchange: a named curve and its point.
+fn ecdheParams(group Group, public List<u8>) List<u8> {
+	var b = Builder()
+	b.put8(3) // named_curve
+	b.put16(group.code())
+	b.vec8(public)
+	return b.b
+}
+
+// keyUpdate returns a KeyUpdate message.
+fn keyUpdate(requestUpdate bool) List<u8> {
+	return handshakeMessage(typeKeyUpdate, [u8(switch { case requestUpdate: 1; default: 0 })])
+}
+
+// messageHash replaces the first ClientHello in the transcript after a
+// HelloRetryRequest (RFC 8446 section 4.4.1).
+fn messageHash(suite CipherSuite, clientHello List<u8>) List<u8> {
+	return handshakeMessage(typeMessageHash, digest(hashOf(suite), clientHello))
+}

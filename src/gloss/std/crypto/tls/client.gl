@@ -1,0 +1,328 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package tls
+
+// The client's handshake.
+
+import (
+	"crypto/ecdh"
+	"crypto/subtle"
+	"gloss/sys/host"
+)
+
+fn randomBytes(n int) List<u8> {
+	val b = make(List<u8>, n)
+	host.randomBytes(b)
+	return b
+}
+
+fn curveOf(g Group) ecdh.Curve {
+	return match g {
+		X25519 => ecdh.Curve.X25519,
+		P256 => ecdh.Curve.P256,
+		P384 => ecdh.Curve.P384,
+	}
+}
+
+// decoded returns the value of a parsed message, or a decode_error.
+fn decoded<T any>(o Option<T>, what string) Result<T, Error> {
+	return match o {
+		Some(v) => Ok(v),
+		None => fail(Alert.DecodeError, "malformed " + what),
+	}
+}
+
+// sharedSecret returns the (EC)DHE secret of key and the peer's share.
+fn sharedSecret(key ecdh.PrivateKey, peer List<u8>) Result<List<u8>, Error> {
+	return match key.ecdh(peer) {
+		Ok(s) => Ok(s),
+		Err(e) => fail(Alert.IllegalParameter, e.error()),
+	}
+}
+
+// isIpLiteral reports whether name is an IPv4 or IPv6 address, which SNI
+// doesn't carry.
+fn isIpLiteral(name string) bool {
+	var dots, colons = 0, 0
+	for c in name {
+		if c == '.' {
+			dots++
+		} else if c == ':' {
+			colons++
+		} else if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') && !(c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return dots == 3 || colons > 0
+}
+
+fn clientHandshake(st *State) Result<void, Error> {
+	val config = st.clientConfig
+	st.serverName = config.serverName
+	val lo, hi = match versionRange(config.minVersion, config.maxVersion) {
+		Some(r) => r,
+		None => return fail(Alert.InternalError, "minVersion is above maxVersion"),
+	}
+	val groups = switch {
+	case len(config.groups) == 0: allGroups
+	default: config.groups
+	}
+	val allowed = switch {
+	case len(config.suites) == 0: allSuites
+	default: config.suites
+	}
+	val suites = allowed.filter(s => s.version().code() >= lo.code() && s.version().code() <= hi.code()).collect()
+	if len(suites) == 0 {
+		return fail(Alert.InternalError, "no cipher suites for the versions allowed")
+	}
+	var hello = ClientHello(version: 0x0303, random: randomBytes(32))
+	hello.suites = suites.map(s => s.code()).collect()
+	if !isIpLiteral(config.serverName) {
+		hello.serverName = config.serverName
+	}
+	hello.groups = groups.map(g => g.code()).collect()
+	hello.schemes = verifiedSchemes.map(s => s.code()).collect()
+	hello.alpn = config.alpn
+	var key = ecdh.generate(curveOf(groups[0]))
+	if hi == Version.Tls13 {
+		// A session ID, for middlebox compatibility (RFC 8446 D.4).
+		hello.sessionId = randomBytes(32)
+		hello.versions = [Version.Tls13.code()]
+		hello.keyShares = [KeyShare(groups[0].code(), key.publicKey())]
+	}
+	if lo == Version.Tls12 {
+		hello.ems = true
+		hello.pointFormats = true
+		hello.secureRenegotiation = true
+		if hi == Version.Tls13 {
+			hello.versions = append(hello.versions, Version.Tls12.code())
+		}
+	}
+	var chMsg = hello.encode()
+	st.writeRecord(recordHandshake, chMsg)?
+
+	var body, msg = st.expect(typeServerHello)?
+	var sh = decoded(parseServerHello(body), "ServerHello")?
+	if sh.supportedVersion != 0 {
+		if sh.supportedVersion != Version.Tls13.code() || hi != Version.Tls13 {
+			return fail(Alert.IllegalParameter, "the server chose a version that wasn't offered")
+		}
+		st.version = Version.Tls13
+	} else {
+		if sh.version != Version.Tls12.code() || lo != Version.Tls12 {
+			return fail(Alert.ProtocolVersion, "the server chose a version that wasn't offered")
+		}
+		if hi == Version.Tls13 && equalBytes(sh.random[24:], downgradeTls12) {
+			return fail(Alert.IllegalParameter, "downgrade from TLS 1.3 detected")
+		}
+		st.version = Version.Tls12
+	}
+	val suite = suiteOf(sh.suite)
+	if suite.isNone() || !suites.contains(suite.expect("checked")) || suite.expect("checked").version() != st.version {
+		return fail(Alert.IllegalParameter, "the server chose a cipher suite that wasn't offered")
+	}
+	st.suite = suite.expect("checked")
+	if st.version == Version.Tls12 {
+		return client12(st, hello, sh, concat(chMsg, msg))
+	}
+	if !equalBytes(sh.sessionId, hello.sessionId) {
+		return fail(Alert.IllegalParameter, "the server didn't echo the session ID")
+	}
+
+	var transcript = chMsg
+	if sh.isRetry() {
+		st.retried = true
+		val group = groupOf(sh.selectedGroup)
+		if group.isNone() || !groups.contains(group.expect("checked")) || group.expect("checked") == groups[0] {
+			return fail(Alert.IllegalParameter, "the server asked for a key share it can't have")
+		}
+		transcript = concat(messageHash(st.suite, chMsg), msg)
+		key = ecdh.generate(curveOf(group.expect("checked")))
+		hello.keyShares = [KeyShare(sh.selectedGroup, key.publicKey())]
+		hello.cookie = sh.cookie
+		chMsg = hello.encode()
+		st.writeRecord(recordHandshake, chMsg)?
+		transcript = concat(transcript, chMsg)
+		body, msg = st.expect(typeServerHello)?
+		val retried = sh
+		sh = decoded(parseServerHello(body), "ServerHello")?
+		if sh.isRetry() || sh.supportedVersion != Version.Tls13.code() || sh.suite != retried.suite ||
+			!equalBytes(sh.sessionId, hello.sessionId) {
+			return fail(Alert.IllegalParameter, "the ServerHello doesn't follow the HelloRetryRequest")
+		}
+	}
+	return client13(st, hello, sh, key, concat(transcript, msg))
+}
+
+fn client13(st *State, hello ClientHello, sh ServerHello, key ecdh.PrivateKey, transcript0 List<u8>) Result<void, Error> {
+	val config = st.clientConfig
+	var transcript = transcript0
+	val share = match sh.keyShare {
+		Some(ks) => ks,
+		None => return fail(Alert.MissingExtension, "the ServerHello has no key share"),
+	}
+	if share.group != hello.keyShares[0].group {
+		return fail(Alert.IllegalParameter, "the server's key share isn't for the group offered")
+	}
+	var sched = schedule(st.suite)
+	sched.next(sharedSecret(key, share.data)?)
+	val clientSecret = sched.derive("c hs traffic", transcript)
+	val serverSecret = sched.derive("s hs traffic", transcript)
+	st.setIn(sched.protection(serverSecret))?
+	// From here, alerts too go encrypted.
+	st.sendChangeCipherSpec()?
+	st.out = sched.protection(clientSecret)
+
+	var body, msg = st.expect(typeEncryptedExtensions)?
+	st.alpn = decoded(parseEncryptedExtensions(body), "EncryptedExtensions")?
+	if st.alpn != "" && !config.alpn.contains(st.alpn) {
+		return fail(Alert.IllegalParameter, "the server chose a protocol that wasn't offered")
+	}
+	transcript = concat(transcript, msg)
+
+	var kind = 0
+	kind, body, msg = st.readMessage()?
+	// A request for a client certificate: none is sent.
+	var requestContext Option<List<u8>> = None
+	if kind == typeCertificateRequest {
+		var r = Reader(body)
+		requestContext = Some(decoded(r.vec8(), "CertificateRequest")?)
+		transcript = concat(transcript, msg)
+		kind, body, msg = st.readMessage()?
+	}
+	if kind != typeCertificate {
+		return fail(Alert.UnexpectedMessage, "expected the server's Certificate")
+	}
+	st.peerChain = decoded(parseCertificate(Version.Tls13, body), "Certificate")?
+	val publicKey = verifyChain(config, st.peerChain)?
+	transcript = concat(transcript, msg)
+
+	body, msg = st.expect(typeCertificateVerify)?
+	var r = Reader(body)
+	val code, sig = decoded(parseSigned(&r), "CertificateVerify")?
+	val scheme = schemeOf(code)
+	if scheme.isNone() || !r.done() {
+		return fail(Alert.IllegalParameter, "the server signed with a scheme that wasn't offered")
+	}
+	val signedHash = digest(sched.hash(), transcript)
+	verifySignature(Version.Tls13, publicKey, scheme.expect("checked"), signedContent13(true, signedHash), sig)?
+	transcript = concat(transcript, msg)
+
+	body, msg = st.expect(typeFinished)?
+	if !subtle.equal(body, sched.finished(serverSecret, transcript)) {
+		return fail(Alert.DecryptError, "the server's Finished is wrong")
+	}
+	transcript = concat(transcript, msg)
+
+	sched.next([])
+	val clientApp = sched.derive("c ap traffic", transcript)
+	val serverApp = sched.derive("s ap traffic", transcript)
+
+	var flight List<u8>
+	if val Some(context) = requestContext {
+		var b = Builder()
+		b.vec8(context)
+		b.put24(0)
+		val empty = handshakeMessage(typeCertificate, b.b)
+		transcript = concat(transcript, empty)
+		flight = empty
+	}
+	flight = concat(flight, handshakeMessage(typeFinished, sched.finished(clientSecret, transcript)))
+	st.writeRecord(recordHandshake, flight)?
+
+	st.setIn(sched.protection(serverApp))?
+	st.out = sched.protection(clientApp)
+	st.schedule = sched
+	st.inSecret = serverApp
+	st.outSecret = clientApp
+	return Ok()
+}
+
+fn client12(st *State, hello ClientHello, sh ServerHello, transcript0 List<u8>) Result<void, Error> {
+	val config = st.clientConfig
+	var transcript = transcript0
+	if sh.alpn != "" && !config.alpn.contains(sh.alpn) {
+		return fail(Alert.IllegalParameter, "the server chose a protocol that wasn't offered")
+	}
+	st.alpn = sh.alpn
+
+	var body, msg = st.expect(typeCertificate)?
+	st.peerChain = decoded(parseCertificate(Version.Tls12, body), "Certificate")?
+	val publicKey = verifyChain(config, st.peerChain)?
+	val rsaSuite = match st.suite {
+		EcdheRsaAes128GcmSha256 | EcdheRsaAes256GcmSha384 | EcdheRsaChacha20Poly1305 => true,
+		_ => false,
+	}
+	val rsaKey = match publicKey {
+		RsaKey => true,
+		_ => false,
+	}
+	if rsaSuite != rsaKey {
+		return fail(Alert.UnsupportedCertificate, "the certificate's key doesn't suit the cipher suite")
+	}
+	transcript = concat(transcript, msg)
+
+	body, msg = st.expect(typeServerKeyExchange)?
+	var r = Reader(body)
+	val curveType = decoded(r.get8(), "ServerKeyExchange")?
+	val groupCode = decoded(r.get16(), "ServerKeyExchange")?
+	val point = decoded(r.vec8(), "ServerKeyExchange")?
+	val params = body[:4 + len(point)]
+	val code, sig = decoded(parseSigned(&r), "ServerKeyExchange")?
+	if !r.done() {
+		return fail(Alert.DecodeError, "malformed ServerKeyExchange")
+	}
+	val group = groupOf(groupCode)
+	if curveType != 3 || group.isNone() || !hello.groups.contains(groupCode) {
+		return fail(Alert.IllegalParameter, "the server chose a group that wasn't offered")
+	}
+	val scheme = schemeOf(code)
+	if scheme.isNone() {
+		return fail(Alert.IllegalParameter, "the server signed with a scheme that wasn't offered")
+	}
+	verifySignature(Version.Tls12, publicKey, scheme.expect("checked"), concat(hello.random, sh.random, params), sig)?
+	transcript = concat(transcript, msg)
+
+	var kind = 0
+	kind, body, msg = st.readMessage()?
+	val certRequested = kind == typeCertificateRequest
+	if certRequested {
+		transcript = concat(transcript, msg)
+		kind, body, msg = st.readMessage()?
+	}
+	if kind != typeServerHelloDone || len(body) != 0 {
+		return fail(Alert.UnexpectedMessage, "expected ServerHelloDone")
+	}
+	transcript = concat(transcript, msg)
+
+	val key = ecdh.generate(curveOf(group.expect("checked")))
+	val preMaster = sharedSecret(key, point)?
+	var flight List<u8>
+	if certRequested {
+		flight = certificateMessage(Version.Tls12, [])
+	}
+	var b = Builder()
+	b.vec8(key.publicKey())
+	flight = concat(flight, handshakeMessage(typeClientKeyExchange, b.b))
+	transcript = concat(transcript, flight)
+	st.writeRecord(recordHandshake, flight)?
+
+	val ems = sh.ems && hello.ems
+	val master = masterSecret12(st.suite, preMaster, ems, transcript, hello.random, sh.random)
+	val clientProt, serverProt = protections12(st.suite, master, hello.random, sh.random)
+	st.sendChangeCipherSpec()?
+	st.out = clientProt
+	val finished = handshakeMessage(typeFinished, finished12(st.suite, master, "client finished", transcript))
+	st.writeRecord(recordHandshake, finished)?
+	transcript = concat(transcript, finished)
+
+	st.readChangeCipherSpec()?
+	st.setIn(serverProt)?
+	body, msg = st.expect(typeFinished)?
+	if !subtle.equal(body, finished12(st.suite, master, "server finished", transcript)) {
+		return fail(Alert.DecryptError, "the server's Finished is wrong")
+	}
+	return Ok()
+}

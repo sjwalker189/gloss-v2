@@ -1,0 +1,298 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package tls
+
+// Cipher suite parameters, record protection, the TLS 1.3 key schedule
+// (RFC 8446 section 7) and the TLS 1.2 PRF (RFC 5246 section 5).
+
+import (
+	"crypto/chacha20poly1305"
+	"crypto/gcm"
+	"crypto/hash"
+	"crypto/hkdf"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/sha512"
+)
+
+// hashOf returns the suite's hash, for HKDF or the PRF and the transcript.
+fn hashOf(s CipherSuite) fn() hash.Hash {
+	return match s {
+		Aes256GcmSha384 | EcdheEcdsaAes256GcmSha384 | EcdheRsaAes256GcmSha384 => sha512.hasher384,
+		_ => sha256.hasher,
+	}
+}
+
+fn isChacha(s CipherSuite) bool {
+	return match s {
+		Chacha20Poly1305Sha256 | EcdheEcdsaChacha20Poly1305 | EcdheRsaChacha20Poly1305 => true,
+		_ => false,
+	}
+}
+
+fn keyLen(s CipherSuite) int {
+	return match s {
+		Aes128GcmSha256 | EcdheEcdsaAes128GcmSha256 | EcdheRsaAes128GcmSha256 => 16,
+		_ => 32,
+	}
+}
+
+// ivLen is the length of the fixed IV: TLS 1.2's AES-GCM takes 4 bytes
+// from the key block and sends the other 8 with each record.
+fn ivLen(s CipherSuite) int {
+	if s.version() == Version.Tls12 && !isChacha(s) {
+		return 4
+	}
+	return 12
+}
+
+fn digest(of fn() hash.Hash, data List<u8>) List<u8> {
+	val h = of()
+	h.write(data)
+	return h.sum()
+}
+
+// An AEAD a record protection uses.
+enum Aead {
+	AesGcm(gcm.Gcm)
+	Chacha(chacha20poly1305.Aead)
+
+	fn seal(nonce List<u8>, plaintext List<u8>, data List<u8>) List<u8> {
+		return match self {
+			AesGcm(a) => a.seal(nonce, plaintext, data),
+			Chacha(a) => a.seal(nonce, plaintext, data),
+		}
+	}
+
+	fn open(nonce List<u8>, sealed List<u8>, data List<u8>) Option<List<u8>> {
+		match self {
+			AesGcm(a) => if val Ok(plain) = a.open(nonce, sealed, data) {
+				return Some(plain)
+			}
+			Chacha(a) => if val Ok(plain) = a.open(nonce, sealed, data) {
+				return Some(plain)
+			}
+		}
+		return None
+	}
+}
+
+fn aeadOf(s CipherSuite, key List<u8>) Aead {
+	if isChacha(s) {
+		return Aead.Chacha(chacha20poly1305.withKey(key).expect("a 32-byte key"))
+	}
+	return Aead.AesGcm(gcm.withKey(key).expect("an AES key"))
+}
+
+// The protection of one direction of records: plaintext, or an AEAD with
+// its IV and sequence number.
+struct Protection {
+	version Version
+	aead    Option<Aead>
+	iv      List<u8>
+	seq     u64
+
+	fn encrypted() bool { return self.aead.isSome() }
+
+	// nonce returns the record nonce: the IV xor the sequence number, or
+	// for TLS 1.2 AES-GCM the IV followed by the sequence number.
+	fn nonce() List<u8> {
+		var n = make(List<u8>, 12)
+		if len(self.iv) == 4 {
+			copy(n, self.iv)
+			for i in 8 {
+				n[4 + i] = u8(self.seq >> (56 - 8 * u64(i)))
+			}
+			return n
+		}
+		copy(n, self.iv)
+		for i in 8 {
+			n[4 + i] ^= u8(self.seq >> (56 - 8 * u64(i)))
+		}
+		return n
+	}
+
+	// seal returns the payload of a record of type kind holding data.
+	mut fn seal(kind int, data List<u8>) List<u8> {
+		if val Some(aead) = self.aead {
+			val nonce = self.nonce()
+			var out List<u8>
+			if self.version == Version.Tls13 {
+				val inner = append(append(List<u8>([]), ...data), u8(kind))
+				val ad = [u8(recordApplicationData), 3, 3, u8((len(inner) + 16) >> 8), u8(len(inner) + 16)]
+				out = aead.seal(nonce, inner, ad)
+			} else {
+				var ad = Builder()
+				ad.put64(self.seq)
+				ad.put8(kind)
+				ad.put16(0x0303)
+				ad.put16(len(data))
+				if len(self.iv) == 4 {
+					out = append(nonce[4:], ...aead.seal(nonce, data, ad.b))
+				} else {
+					out = aead.seal(nonce, data, ad.b)
+				}
+			}
+			self.seq++
+			return out
+		}
+		return data
+	}
+
+	// open returns the type and content of a record of type kind with
+	// payload, or None if it doesn't authenticate.
+	mut fn open(kind int, payload List<u8>) Option<(int, List<u8>)> {
+		if val Some(aead) = self.aead {
+			var plain List<u8>
+			var nonce = self.nonce()
+			if self.version == Version.Tls13 {
+				val ad = [u8(kind), 3, 3, u8(len(payload) >> 8), u8(len(payload))]
+				plain = aead.open(nonce, payload, ad)?
+			} else {
+				var sealed = payload
+				if len(self.iv) == 4 {
+					if len(payload) < 8 {
+						return None
+					}
+					copy(nonce[4:], payload[:8])
+					sealed = payload[8:]
+				}
+				if len(sealed) < 16 {
+					return None
+				}
+				var ad = Builder()
+				ad.put64(self.seq)
+				ad.put8(kind)
+				ad.put16(0x0303)
+				ad.put16(len(sealed) - 16)
+				plain = aead.open(nonce, sealed, ad.b)?
+			}
+			self.seq++
+			if self.version == Version.Tls12 {
+				return Some((kind, plain))
+			}
+			// TLSInnerPlaintext: the content, its type, then zero padding.
+			var i = len(plain) - 1
+			for i >= 0 && plain[i] == 0 {
+				i--
+			}
+			if i < 0 {
+				return Some((-1, []))
+			}
+			return Some((int(plain[i]), plain[:i]))
+		}
+		return Some((kind, payload))
+	}
+}
+
+// TLS 1.3
+
+// expandLabel is HKDF-Expand-Label.
+fn expandLabel(of fn() hash.Hash, secret List<u8>, label string, context List<u8>, length int) List<u8> {
+	var b = Builder()
+	b.put16(length)
+	b.vec8(List<u8>("tls13 " + label))
+	b.vec8(context)
+	return hkdf.expand(of, secret, b.b, length)
+}
+
+// The TLS 1.3 key schedule of a connection: its suite's hash and the
+// current secret (early, handshake, then master).
+struct Schedule {
+	suite  CipherSuite
+	secret List<u8>
+
+	fn hash() fn() hash.Hash { return hashOf(self.suite) }
+
+	fn size() int { return self.hash()().size() }
+
+	// derive is Derive-Secret over the transcript bytes.
+	fn derive(label string, transcript List<u8>) List<u8> {
+		return expandLabel(self.hash(), self.secret, label, digest(self.hash(), transcript), self.size())
+	}
+
+	// next extracts the next secret from input, salted with the current.
+	mut fn next(input List<u8>) {
+		val ikm = switch {
+		case len(input) == 0: make(List<u8>, self.size())
+		default: input
+		}
+		self.secret = hkdf.extract(self.hash(), ikm, self.derive("derived", []))
+	}
+
+	// protection returns the protection of records with traffic secret.
+	fn protection(secret List<u8>) Protection {
+		val key = expandLabel(self.hash(), secret, "key", [], keyLen(self.suite))
+		val iv = expandLabel(self.hash(), secret, "iv", [], 12)
+		return Protection(version: Version.Tls13, aead: Some(aeadOf(self.suite, key)), iv: iv)
+	}
+
+	// finished returns the verify_data of a Finished message from the
+	// side with traffic secret, over the transcript.
+	fn finished(secret List<u8>, transcript List<u8>) List<u8> {
+		val key = expandLabel(self.hash(), secret, "finished", [], self.size())
+		return hmac.sum(self.hash(), key, digest(self.hash(), transcript))
+	}
+
+	// nextSecret is the traffic secret after a KeyUpdate.
+	fn nextSecret(secret List<u8>) List<u8> {
+		return expandLabel(self.hash(), secret, "traffic upd", [], self.size())
+	}
+}
+
+// schedule returns the key schedule for suite at the early secret (with
+// no PSK).
+fn schedule(suite CipherSuite) Schedule {
+	val of = hashOf(suite)
+	val zeros = make(List<u8>, of().size())
+	return Schedule(suite: suite, secret: hkdf.extract(of, zeros, []))
+}
+
+// TLS 1.2
+
+// prf is TLS 1.2's PRF, P_hash with the suite's hash.
+fn prf(of fn() hash.Hash, secret List<u8>, label string, seed List<u8>, length int) List<u8> {
+	val labelSeed = concat(List<u8>(label), seed)
+	val mac = hmac.hasher(of, secret)
+	var a = labelSeed
+	var out List<u8>
+	for len(out) < length {
+		mac.reset()
+		mac.write(a)
+		a = mac.sum()
+		mac.reset()
+		mac.write(a)
+		mac.write(labelSeed)
+		out = append(out, ...mac.sum())
+	}
+	return out[:length]
+}
+
+// masterSecret12 returns the TLS 1.2 master secret: the extended one
+// (RFC 7627) over the transcript to the ClientKeyExchange when ems.
+fn masterSecret12(suite CipherSuite, preMaster List<u8>, ems bool, transcript List<u8>, clientRandom List<u8>, serverRandom List<u8>) List<u8> {
+	val of = hashOf(suite)
+	if ems {
+		return prf(of, preMaster, "extended master secret", digest(of, transcript), 48)
+	}
+	return prf(of, preMaster, "master secret", concat(clientRandom, serverRandom), 48)
+}
+
+// protections12 returns the client's and the server's record protection
+// from the master secret.
+fn protections12(suite CipherSuite, master List<u8>, clientRandom List<u8>, serverRandom List<u8>) (Protection, Protection) {
+	val kl = keyLen(suite)
+	val il = ivLen(suite)
+	val block = prf(hashOf(suite), master, "key expansion", concat(serverRandom, clientRandom), 2 * (kl + il))
+	val client = Protection(version: Version.Tls12, aead: Some(aeadOf(suite, block[:kl])), iv: block[2 * kl:2 * kl + il])
+	val server = Protection(version: Version.Tls12, aead: Some(aeadOf(suite, block[kl:2 * kl])), iv: block[2 * kl + il:])
+	return (client, server)
+}
+
+// finished12 returns the verify_data of a TLS 1.2 Finished message.
+fn finished12(suite CipherSuite, master List<u8>, label string, transcript List<u8>) List<u8> {
+	val of = hashOf(suite)
+	return prf(of, master, label, digest(of, transcript), 12)
+}
