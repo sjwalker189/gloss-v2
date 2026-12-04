@@ -1,0 +1,137 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+#build darwin
+
+package x509
+
+import (
+	"c"
+	"unsafe"
+)
+
+// macOS's roots come from Security.framework, by foreign calls: the
+// system's anchors (SecTrustCopyAnchorCertificates), and the
+// certificates the administrator and user have trusted as roots in
+// Keychain Access (SecTrustSettingsCopyCertificates), those whose
+// trust settings say so for every use. Certificates the user has
+// distrusted aren't taken out of the system's anchors. If the framework
+// gives none, /etc/ssl/cert.pem (a bundle macOS keeps) is read.
+
+foreign import security "/System/Library/Frameworks/Security.framework/Security"
+foreign import corefoundation "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+
+foreign security {
+	fn SecTrustCopyAnchorCertificates(anchors rawptr) c.int
+	fn SecTrustSettingsCopyCertificates(domain c.int, certs rawptr) c.int
+	fn SecTrustSettingsCopyTrustSettings(cert rawptr, domain c.int, settings rawptr) c.int
+	fn SecCertificateCopyData(cert rawptr) rawptr
+}
+
+foreign corefoundation {
+	fn CFArrayGetCount(array rawptr) c.long
+	fn CFArrayGetValueAtIndex(array rawptr, i c.long) rawptr
+	fn CFDataGetLength(data rawptr) c.long
+	fn CFDataGetBytePtr(data rawptr) rawptr
+	fn CFDictionaryGetValue(dict rawptr, key rawptr) rawptr
+	fn CFNumberGetValue(number rawptr, typ c.long, out rawptr) u8
+	fn CFStringCreateWithCString(alloc rawptr, s c.cstring, encoding u32) rawptr
+	fn CFRelease(ref rawptr)
+}
+
+// Trust settings domains and results (SecTrustSettings.h).
+const domainUser c.int = 0
+const domainAdmin c.int = 1
+const resultTrustRoot = 1
+const resultTrustAsRoot = 2
+const cfNumberSInt32 c.long = 3
+const cfStringUtf8 u32 = 0x08000100
+
+fn platformRoots() Result<Pool, Error> {
+	var p = Pool()
+	var anchors rawptr
+	unsafe {
+		if SecTrustCopyAnchorCertificates(rawptr(&anchors)) == 0 && anchors != nil {
+			addArray(&p, anchors, -1)
+			CFRelease(anchors)
+		}
+	}
+	for domain in [domainAdmin, domainUser] {
+		var certs rawptr
+		unsafe {
+			if SecTrustSettingsCopyCertificates(domain, rawptr(&certs)) == 0 && certs != nil {
+				addArray(&p, certs, int(domain))
+				CFRelease(certs)
+			}
+		}
+	}
+	if p.len() == 0 {
+		addFile(&p, "/etc/ssl/cert.pem")
+	}
+	return nonEmpty(p, "none in the system's trust store or /etc/ssl/cert.pem")
+}
+
+// addArray adds the certificates of a CFArray of SecCertificates to p:
+// all of them for domain -1, and those trusted as roots in domain for
+// the others.
+fn addArray(p *Pool, array rawptr, domain int) {
+	unsafe {
+		val n = int(CFArrayGetCount(array))
+		for i in n {
+			val cert = CFArrayGetValueAtIndex(array, c.long(i))
+			if domain >= 0 && !trustedAsRoot(cert, c.int(domain)) {
+				continue
+			}
+			val data = SecCertificateCopyData(cert)
+			if data == nil {
+				continue
+			}
+			val length = int(CFDataGetLength(data))
+			val bytes = unsafe.slice((*u8)(CFDataGetBytePtr(data)), length)
+			val der = make(List<u8>, length)
+			copy(der, bytes)
+			CFRelease(data)
+			if val Ok(cert) = parse(der) {
+				p.add(cert)
+			}
+		}
+	}
+}
+
+// trustedAsRoot reports whether cert's trust settings in domain make it
+// a root: they're empty (trusted for everything), or one of them
+// applies to every use (it names no policy) and trusts it as a root.
+fn trustedAsRoot(cert rawptr, domain c.int) bool {
+	var settings rawptr
+	unsafe {
+		if SecTrustSettingsCopyTrustSettings(cert, domain, rawptr(&settings)) != 0 || settings == nil {
+			return false
+		}
+		defer CFRelease(settings)
+		val n = int(CFArrayGetCount(settings))
+		if n == 0 {
+			return true
+		}
+		val policyKey = CFStringCreateWithCString(nil, c.cstring("kSecTrustSettingsPolicy"), cfStringUtf8)
+		val resultKey = CFStringCreateWithCString(nil, c.cstring("kSecTrustSettingsResult"), cfStringUtf8)
+		defer CFRelease(policyKey)
+		defer CFRelease(resultKey)
+		for i in n {
+			val d = CFArrayGetValueAtIndex(settings, c.long(i))
+			if CFDictionaryGetValue(d, policyKey) != nil {
+				continue
+			}
+			// No result is "trust as root".
+			var result i32 = resultTrustRoot
+			val r = CFDictionaryGetValue(d, resultKey)
+			if r != nil {
+				CFNumberGetValue(r, cfNumberSInt32, rawptr(&result))
+			}
+			if result == resultTrustRoot || result == resultTrustAsRoot {
+				return true
+			}
+		}
+	}
+	return false
+}

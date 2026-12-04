@@ -2,14 +2,21 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-// Package rsa verifies RSA signatures (RFC 8017), PKCS #1 v1.5 and PSS,
-// as certificates and TLS servers make them:
+// Package rsa makes and verifies RSA signatures (RFC 8017), PKCS #1 v1.5
+// and PSS, as certificates and TLS use them:
 //
 //	val key = rsa.publicKeyFromPkcs1(der)?
 //	val ok = key.verifyPkcs1v15(rsa.Hash.Sha256, sha256.sum(msg)[:], sig)
 //
-// Only verification is here: it works on public values, so it needn't
-// be constant-time, and its arithmetic uses bignum.
+//	val priv = rsa.privateKeyFromPkcs1(keyDer)?
+//	val sig = priv.signPss(rsa.Hash.Sha256, digest)?
+//
+// The arithmetic uses bignum, which isn't constant-time. Verification
+// works on public values; signing blinds the message with a random
+// factor first, so the time it takes doesn't depend on the message or
+// the key in a way an observer can use, and checks its result, so a
+// fault can't leak the key. There is no key generation or encryption:
+// TLS 1.3 needs neither.
 package rsa
 
 import (
@@ -18,6 +25,7 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"crypto/subtle"
+	"gloss/sys/host"
 	"internal/bignum"
 )
 
@@ -63,18 +71,29 @@ pub enum Hash {
 	}
 }
 
-// Why a public key couldn't be read.
+// Why a key couldn't be read or used.
 pub enum Error {
-	// Malformed: the bytes aren't a PKCS #1 RSAPublicKey.
+	// Malformed: the bytes aren't a PKCS #1 RSAPublicKey or
+	// RSAPrivateKey.
 	Malformed
 	// Unsupported: the modulus is too small or too large, or the
 	// exponent is out of range.
 	Unsupported(reason string)
+	// InvalidKey: a private key's values don't agree.
+	InvalidKey(reason string)
+	// InvalidDigest: the digest isn't as long as the hash's.
+	InvalidDigest
+	// SigningFailed: the signature didn't check out, which a fault in
+	// the computation would cause.
+	SigningFailed
 
 	pub fn error() string {
 		return match self {
-			Malformed => "rsa: malformed public key",
-			Unsupported(r) => "rsa: unsupported public key: " + r,
+			Malformed => "rsa: malformed key",
+			Unsupported(r) => "rsa: unsupported key: " + r,
+			InvalidKey(r) => "rsa: invalid private key: " + r,
+			InvalidDigest => "rsa: the digest's length isn't the hash's",
+			SigningFailed => "rsa: signing failed",
 		}
 	}
 }
@@ -128,21 +147,10 @@ pub struct PublicKey {
 			return false
 		}
 		val em = emOpt.expect("checked")
-		val prefix = h.digestInfo()
-		val k = len(em)
-		val tLen = len(prefix) + len(digest)
-		if k < tLen + 11 {
-			return false
+		return match pkcs1v15Encode(h, digest, len(em)) {
+			Some(want) => subtle.equal(em, want),
+			None => false,
 		}
-		// EM = 0x00 || 0x01 || PS (0xff...) || 0x00 || T
-		val want = make(List<u8>, k)
-		want[1] = 1
-		for i in k - tLen - 3 {
-			want[2 + i] = 0xff
-		}
-		copy(want[k - tLen:], prefix)
-		copy(want[k - len(digest):], digest)
-		return subtle.equal(em, want)
 	}
 
 	// verifyPss reports whether sig is this key's RSASSA-PSS signature of
@@ -207,7 +215,62 @@ pub struct PublicKey {
 		return subtle.equal(m.sum(), hh)
 	}
 
+	// equals reports whether o is the same key.
+	pub fn equals(o PublicKey) bool { return self.e == o.e && self.n.equals(o.n) }
+
 	pub fn string() string { return `rsa.PublicKey(${self.bits()} bits)` }
+}
+
+// pkcs1v15Encode returns the k-byte EMSA-PKCS1-v1_5 encoding of digest,
+// made with h: 0x00 || 0x01 || PS (0xff...) || 0x00 || DigestInfo, or
+// None if k is too short for it.
+fn pkcs1v15Encode(h Hash, digest List<u8>, k int) Option<List<u8>> {
+	val prefix = h.digestInfo()
+	val tLen = len(prefix) + len(digest)
+	if k < tLen + 11 {
+		return None
+	}
+	val em = make(List<u8>, k)
+	em[1] = 1
+	for i in k - tLen - 3 {
+		em[2 + i] = 0xff
+	}
+	copy(em[k - tLen:], prefix)
+	copy(em[k - len(digest):], digest)
+	return Some(em)
+}
+
+// pssEncode returns the EMSA-PSS encoding of digest, made with h and a
+// random salt as long as the digest, for a modulus of emBits + 1 bits:
+// maskedDB || H || 0xbc, emBits long.
+fn pssEncode(h Hash, digest List<u8>, emBits int) Option<List<u8>> {
+	val hLen = h.size()
+	val sLen = hLen
+	val emLen = (emBits + 7) / 8
+	if emLen < hLen + sLen + 2 {
+		return None
+	}
+	val salt = make(List<u8>, sLen)
+	host.randomBytes(salt)
+	// H = Hash(0x00 * 8 || digest || salt)
+	val m = h.hasher()
+	m.write(make(List<u8>, 8))
+	m.write(digest)
+	m.write(salt)
+	val hh = m.sum()
+	// DB = PS (zeros) || 0x01 || salt, masked with MGF1(H).
+	val db = make(List<u8>, emLen - hLen - 1)
+	db[len(db) - sLen - 1] = 1
+	copy(db[len(db) - sLen:], salt)
+	val mask = mgf1(h, hh, len(db))
+	for i in len(db) {
+		db[i] ^= mask[i]
+	}
+	db[0] &= u8(0xff >> (8 * emLen - emBits))
+	var em = make(List<u8>, 0, emLen)
+	em = append(em, ...db)
+	em = append(em, ...hh)
+	return Some(append(em, 0xbc))
 }
 
 // mgf1 returns length bytes of MGF1 over h with seed.
@@ -259,4 +322,154 @@ pub fn publicKeyFromPkcs1(b List<u8>) Result<PublicKey, Error> {
 		return Err(Malformed)
 	}
 	return publicKey(n, int(e))
+}
+
+// A private key, for signing. Its CRT values make signing about four
+// times faster than with d alone.
+pub struct PrivateKey {
+	pk   PublicKey
+	d    bignum.Int
+	p    bignum.Int
+	q    bignum.Int
+	dp   bignum.Int // d mod (p-1)
+	dq   bignum.Int // d mod (q-1)
+	qinv bignum.Int // q⁻¹ mod p
+
+	// public returns the key's public half.
+	pub fn public() PublicKey { return self.pk }
+
+	// size returns the length of the key's signatures in bytes.
+	pub fn size() int { return self.pk.size() }
+
+	// signPkcs1v15 returns the RSASSA-PKCS1-v1_5 signature of digest,
+	// made with hash h.
+	pub fn signPkcs1v15(h Hash, digest List<u8>) Result<List<u8>, Error> {
+		if len(digest) != h.size() {
+			return Err(InvalidDigest)
+		}
+		val em = pkcs1v15Encode(h, digest, self.size()).okOr(Error.Unsupported("the key is too small for the hash"))?
+		return self.decrypt(em)
+	}
+
+	// signPss returns an RSASSA-PSS signature of digest, made with hash
+	// h, MGF1 over h and a random salt as long as the digest, as TLS
+	// 1.3 requires.
+	pub fn signPss(h Hash, digest List<u8>) Result<List<u8>, Error> {
+		if len(digest) != h.size() {
+			return Err(InvalidDigest)
+		}
+		val em = pssEncode(h, digest, self.pk.bits() - 1).okOr(Error.Unsupported("the key is too small for the hash"))?
+		return self.decrypt(em)
+	}
+
+	// decrypt returns em^d mod n as size() bytes, em being below n. It
+	// blinds em with a random r: it computes (em·r^e)^d = em^d·r and
+	// divides r out, so the exponentiation's input is random. It uses
+	// the CRT, and checks the result against the public key.
+	fn decrypt(em List<u8>) Result<List<u8>, Error> {
+		val n = self.pk.n
+		val e = bignum.fromI64(i64(self.pk.e))
+		val m = bignum.fromBytes(em)
+		val r, rInv = blinding(n)
+		val c = m.mul(r.modPow(e, n).expect("e > 0")).mod(n)
+		val m1 = c.modPow(self.dp, self.p).expect("dp > 0")
+		val m2 = c.modPow(self.dq, self.q).expect("dq > 0")
+		val h = self.qinv.mul(m1.sub(m2)).mod(self.p)
+		val s = m2.add(h.mul(self.q)).mul(rInv).mod(n)
+		if !s.modPow(e, n).expect("e > 0").equals(m) {
+			return Err(SigningFailed)
+		}
+		val out = make(List<u8>, self.size())
+		s.fillBytes(out)
+		return Ok(out)
+	}
+
+	pub fn string() string { return `rsa.PrivateKey(${self.pk.bits()} bits, …)` }
+}
+
+// blinding returns a random r below n with an inverse mod n, and the
+// inverse.
+fn blinding(n bignum.Int) (bignum.Int, bignum.Int) {
+	val b = make(List<u8>, (n.bitLen() + 7) / 8 + 8)
+	for {
+		host.randomBytes(b)
+		val r = bignum.fromBytes(b).mod(n)
+		if r.isZero() {
+			continue
+		}
+		if val Some(inv) = r.modInverse(n) {
+			return (r, inv)
+		}
+	}
+}
+
+// privateKey returns the key with modulus n, public exponent e, private
+// exponent d and primes p and q (big-endian bytes), after checking
+// that they agree.
+pub fn privateKey(n List<u8>, e int, d List<u8>, p List<u8>, q List<u8>) Result<PrivateKey, Error> {
+	val pk = publicKey(n, e)?
+	val one = bignum.fromI64(1)
+	val bd = bignum.fromBytes(d)
+	val bp = bignum.fromBytes(p)
+	val bq = bignum.fromBytes(q)
+	if bp.compare(one) <= 0 || bq.compare(one) <= 0 || !bp.mul(bq).equals(pk.n) {
+		return Err(InvalidKey("p·q isn't the modulus"))
+	}
+	if bd.sign() <= 0 || bd.compare(pk.n) >= 0 {
+		return Err(InvalidKey("d is out of range"))
+	}
+	val be = bignum.fromI64(i64(e))
+	val p1 = bp.sub(one)
+	val q1 = bq.sub(one)
+	val dp = bd.mod(p1)
+	val dq = bd.mod(q1)
+	if !be.mul(dp).mod(p1).equals(one) || !be.mul(dq).mod(q1).equals(one) {
+		return Err(InvalidKey("d isn't the inverse of e"))
+	}
+	val qinv = bq.modInverse(bp).okOr(Error.InvalidKey("p and q aren't coprime"))?
+	return Ok(PrivateKey(pk: pk, d: bd, p: bp, q: bq, dp: dp, dq: dq, qinv: qinv))
+}
+
+// privateKeyFromPrimes returns the key with primes p and q (big-endian
+// bytes) and public exponent e.
+pub fn privateKeyFromPrimes(p List<u8>, q List<u8>, e int = 65537) Result<PrivateKey, Error> {
+	val one = bignum.fromI64(1)
+	val bp = bignum.fromBytes(p)
+	val bq = bignum.fromBytes(q)
+	if bp.compare(one) <= 0 || bq.compare(one) <= 0 || bp.equals(bq) {
+		return Err(InvalidKey("p and q must be distinct primes"))
+	}
+	val p1 = bp.sub(one)
+	val q1 = bq.sub(one)
+	val lambda = p1.mul(q1).quo(p1.gcd(q1))
+	val d = bignum.fromI64(i64(e)).modInverse(lambda).okOr(Error.InvalidKey("e isn't coprime with p-1 and q-1"))?
+	return privateKey(bp.mul(bq).bytes(), e, d.bytes(), p, q)
+}
+
+// privateKeyFromPkcs1 returns the key with PKCS #1 encoding b: a DER
+// RSAPrivateKey, of two primes.
+pub fn privateKeyFromPkcs1(b List<u8>) Result<PrivateKey, Error> {
+	var outer = der.parser(b)
+	val seq = outer.expect(der.sequence).okOr(Error.Malformed)?
+	if !outer.isEmpty() {
+		return Err(Malformed)
+	}
+	var f = der.parser(seq)
+	val version = f.smallInteger().okOr(Error.Malformed)?
+	if version != 0 {
+		return Err(Unsupported("multi-prime keys"))
+	}
+	val n = f.unsignedInteger().okOr(Error.Malformed)?
+	val e = f.smallInteger().okOr(Error.Malformed)?
+	val d = f.unsignedInteger().okOr(Error.Malformed)?
+	val p = f.unsignedInteger().okOr(Error.Malformed)?
+	val q = f.unsignedInteger().okOr(Error.Malformed)?
+	// dp, dq and qinv are computed again, and checked by that.
+	for _ in 3 {
+		f.unsignedInteger().okOr(Error.Malformed)?
+	}
+	if !f.isEmpty() || e < 3 || e > i64((1 << 31) - 1) {
+		return Err(Malformed)
+	}
+	return privateKey(n, int(e), d, p, q)
 }
