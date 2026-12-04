@@ -1,0 +1,952 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package testing
+
+import (
+	"gloss/sys"
+	"gloss/sys/host"
+	"gloss/sys/reflect" as reflectsys
+	"runtime"
+)
+
+// Fuzzing.
+//
+// A fuzz test is pub fn fuzzName(f *testing.F): it adds seed inputs with
+// f.add and tests inputs with f.fuzz((t, a, b, ...) => { ... }), whose
+// parameters after t are strings, List<u8>, bools, integers or floats.
+//
+// gloss test runs the seeds, and the inputs saved in testdata/fuzz/Name/,
+// as subtests. gloss test -fuzz=Pattern also mutates them: for
+// -fuzztime (a duration, or Nx for N inputs; 10s by default) it calls
+// the test with inputs derived from the corpus by a random generator
+// seeded with -fuzzseed (1 by default), so the same seed and corpus give
+// the same inputs in the same order. There is no coverage guidance.
+//
+// An input that fails (or panics) is made smaller while it still fails,
+// written to testdata/fuzz/Name/<hash>, and reported; from then on plain
+// gloss test runs it, as the subtest Name/<hash>. An input that runs
+// longer than a minute is written there too before the run stops.
+
+// A FuzzRand is the fuzzer's random generator (splitmix64), for custom
+// mutators.
+pub struct FuzzRand {
+	state u64
+
+	pub mut fn next() u64 {
+		self.state += 0x9e3779b97f4a7c15
+		var z = self.state
+		z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+		z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+		return z ^ (z >> 31)
+	}
+
+	// intn returns a number in [0, n), or 0 if n <= 0.
+	pub mut fn intn(n int) int {
+		if n <= 0 {
+			return 0
+		}
+		return int(self.next() % u64(n))
+	}
+}
+
+// fuzzRand returns a FuzzRand seeded with seed, for a fuzz test's own
+// choices: the same for the same seed.
+pub fn fuzzRand(seed u64) FuzzRand { return FuzzRand(state: seed) }
+
+// fuzzing reports whether gloss test was run with -fuzz: a fuzz test can
+// add a large seed corpus only then.
+pub fn fuzzing() bool { return flags.fuzz != "" }
+
+// The kinds of value a fuzz input holds, one per parameter after t.
+enum FuzzKind {
+	Str
+	Bytes
+	Bool
+	Signed(bits int)
+	Unsigned(bits int)
+	Float(bits int)
+}
+
+fn fuzzKindOf(t reflectsys.ReflectType) Option<FuzzKind> {
+	switch t.Kind().String() {
+	case "string": return Some(FuzzKind.Str)
+	case "slice":
+		if t.Elem().Kind().String() == "uint8" {
+			return Some(FuzzKind.Bytes)
+		}
+	case "bool": return Some(FuzzKind.Bool)
+	case "int", "int64": return Some(FuzzKind.Signed(64))
+	case "int8": return Some(FuzzKind.Signed(8))
+	case "int16": return Some(FuzzKind.Signed(16))
+	case "int32": return Some(FuzzKind.Signed(32))
+	case "uint", "uint64", "uintptr": return Some(FuzzKind.Unsigned(64))
+	case "uint8": return Some(FuzzKind.Unsigned(8))
+	case "uint16": return Some(FuzzKind.Unsigned(16))
+	case "uint32": return Some(FuzzKind.Unsigned(32))
+	case "float64": return Some(FuzzKind.Float(64))
+	case "float32": return Some(FuzzKind.Float(32))
+	}
+	return None
+}
+
+// kindWord is a kind's word in a corpus file.
+fn kindWord(k FuzzKind) string {
+	return match k {
+		Str => "string",
+		Bytes => "bytes",
+		Bool => "bool",
+		Signed => "int",
+		Unsigned => "uint",
+		Float => "float",
+	}
+}
+
+fn kindBits(k FuzzKind) int {
+	return match k {
+		Signed(b) => b,
+		Unsigned(b) => b,
+		Float(b) => b,
+		_ => 0,
+	}
+}
+
+// A fuzz value: bytes for strings and List<u8>, the integer's bits, or
+// a float.
+struct FuzzVal {
+	bytes List<u8>
+	int u64
+	float f64
+}
+
+fn fuzzValOf(k FuzzKind, a any) Option<FuzzVal> {
+	val rv = reflectsys.reflectValueOf(a)
+	val got = fuzzKindOf(rv.Type())
+	if val Some(g) = got {
+		// A seed's integer may be an int literal for any integer parameter.
+		val same = kindWord(g) == kindWord(k) || (kindWord(g) == "int" && kindWord(k) == "uint")
+		if !same {
+			return None
+		}
+		return match k {
+			Str => Some(FuzzVal(bytes: List<u8>(rv.String()))),
+			Bytes => Some(FuzzVal(bytes: append(List<u8>([]), rv.Bytes()...))),
+			Bool => Some(FuzzVal(int: switch { case rv.Bool(): 1; default: 0 })),
+			Signed => Some(FuzzVal(int: u64(rv.Int()))),
+			Unsigned => Some(FuzzVal(int: switch { case kindWord(g) == "int": u64(rv.Int()); default: rv.Uint() })),
+			Float => Some(FuzzVal(float: rv.Float())),
+		}
+	}
+	return None
+}
+
+fn fuzzArg(k FuzzKind, t reflectsys.ReflectType, v FuzzVal) reflectsys.ReflectValue {
+	return match k {
+		Str => reflectsys.reflectValueOf(string(v.bytes)).Convert(t),
+		Bytes => reflectsys.reflectValueOf(append(List<u8>([]), v.bytes...)).Convert(t),
+		Bool => reflectsys.reflectValueOf(v.int != 0).Convert(t),
+		Signed => reflectsys.reflectValueOf(i64(v.int)).Convert(t),
+		Unsigned => reflectsys.reflectValueOf(v.int).Convert(t),
+		Float => reflectsys.reflectValueOf(v.float).Convert(t),
+	}
+}
+
+fn fuzzClone(in List<FuzzVal>) List<FuzzVal> {
+	var out List<FuzzVal>
+	for v in in {
+		out.push(FuzzVal(bytes: append(List<u8>([]), v.bytes...), int: v.int, float: v.float))
+	}
+	return out
+}
+
+// The corpus file format:
+//
+//	gloss fuzz v1
+//	string "a quoted string"
+//	bytes "\x00\xff"
+//	int -5
+//	uint 7
+//	bool true
+//	float 1.5 0x3ff8000000000000
+fn fuzzEncode(kinds List<FuzzKind>, vals List<FuzzVal>) string {
+	var b = "gloss fuzz v1\n"
+	for i, k in kinds {
+		val v = vals[i]
+		b += match k {
+			Str => "string " + fuzzQuote(v.bytes),
+			Bytes => "bytes " + fuzzQuote(v.bytes),
+			Bool => switch { case v.int != 0: "bool true"; default: "bool false" },
+			Signed => "int " + sprintf("%d", i64(v.int)),
+			Unsigned => "uint " + sprintf("%d", v.int),
+			// (Its bits too: the decimal may not read back exactly.)
+			Float => "float " + sprintf("%v", v.float) + " " + sprintf("%#x", transmute(u64) v.float),
+		} + "\n"
+	}
+	return b
+}
+
+fn fuzzDecode(kinds List<FuzzKind>, text string) Result<List<FuzzVal>, string> {
+	var lines = splitAll(trimSuffix(text, "\n"), "\n")
+	if len(lines) > 0 && trimSpace(lines[0]) == "go test fuzz v1" {
+		// Go's corpus format, of the packages translated from Go:
+		// []byte("..."), string("..."), int(5), rune('a') and the like.
+		var conv List<string> = ["gloss fuzz v1"]
+		for line in lines.skip(1) {
+			match goCorpusLine(trimSpace(line)) {
+				Some(l) => conv.push(l),
+				None => return Err(sprintf("can't read the go test fuzz v1 value %s", line)),
+			}
+		}
+		lines = conv
+	}
+	if len(lines) == 0 || trimSpace(lines[0]) != "gloss fuzz v1" {
+		return Err("not a gloss fuzz v1 file")
+	}
+	if len(lines) - 1 != len(kinds) {
+		return Err(sprintf("has %d values, the test takes %d", len(lines) - 1, len(kinds)))
+	}
+	var out List<FuzzVal>
+	for i, k in kinds {
+		val line = lines[i + 1]
+		var word = line
+		var rest = ""
+		if val Some((w, r)) = cut(line, " ") {
+			word = w
+			rest = r
+		}
+		val want = kindWord(k)
+		if word != want {
+			return Err(sprintf("value %d is a %s, the test takes a %s", i + 1, word, want))
+		}
+		switch want {
+		case "string", "bytes":
+			if val Some(b) = fuzzUnquote(rest) {
+				out.push(FuzzVal(bytes: b))
+			} else {
+				return Err(sprintf("value %d: bad quoted string", i + 1))
+			}
+		case "bool":
+			out.push(FuzzVal(int: switch { case rest == "true": 1; default: 0 }))
+		case "int":
+			var neg = false
+			var s = rest
+			if startsWith(s, "-") {
+				neg = true
+				s = s[1:]
+			}
+			var n u64 = 0
+			for c in List<u8>(s) {
+				n = n * 10 + u64(c - '0')
+			}
+			out.push(FuzzVal(int: switch { case neg: u64(-i64(n)); default: n }))
+		case "uint":
+			var n u64 = 0
+			for c in List<u8>(rest) {
+				n = n * 10 + u64(c - '0')
+			}
+			out.push(FuzzVal(int: n))
+		default:
+			if val Some((_, bits)) = cut(rest, " ") {
+				if startsWith(bits, "0x") {
+					var n u64 = 0
+					for c in List<u8>(bits[2:]) {
+						n = n * 16 + u64(hexVal(c))
+					}
+					out.push(FuzzVal(float: transmute(f64) n))
+					continue
+				}
+			}
+			out.push(FuzzVal(float: parseFuzzFloat(rest)))
+		}
+	}
+	return Ok(out)
+}
+
+// goCorpusLine returns a value of Go's corpus format, T(v), as a gloss
+// fuzz v1 line, or None.
+fn goCorpusLine(line string) Option<string> {
+	val open = indexOf(line, "(")
+	if open < 0 || !endsWith(line, ")") {
+		return None
+	}
+	val t = line[:open]
+	var v = line[open + 1:len(line) - 1]
+	// A character literal: its number.
+	if startsWith(v, "'") && endsWith(v, "'") && len(v) >= 3 {
+		match fuzzUnquote("\"" + v[1:len(v) - 1] + "\"") {
+			Some(b) => {
+				var r = 0
+				val n = len(b)
+				// (UTF-8 decoded by hand: no unicode here.)
+				if n == 1 {
+					r = int(b[0])
+				} else if n == 2 {
+					r = (int(b[0]) & 0x1f) << 6 | int(b[1]) & 0x3f
+				} else if n == 3 {
+					r = (int(b[0]) & 0x0f) << 12 | (int(b[1]) & 0x3f) << 6 | int(b[2]) & 0x3f
+				} else if n == 4 {
+					r = (int(b[0]) & 0x07) << 18 | (int(b[1]) & 0x3f) << 12 | (int(b[2]) & 0x3f) << 6 | int(b[3]) & 0x3f
+				}
+				v = sprintf("%d", r)
+			},
+			None => return None,
+		}
+	}
+	switch t {
+	case "[]byte": return Some("bytes " + v)
+	case "string": return Some("string " + v)
+	case "bool": return Some("bool " + v)
+	case "int", "int8", "int16", "int32", "int64", "rune": return Some("int " + v)
+	case "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "byte": return Some("uint " + v)
+	case "float32", "float64": return Some("float " + v)
+	}
+	return None
+}
+
+fn parseFuzzFloat(s string) f64 {
+	switch s {
+	case "NaN": return 0.0 / zeroFloat()
+	case "+Inf": return 1.0 / zeroFloat()
+	case "-Inf": return -1.0 / zeroFloat()
+	}
+	var neg = false
+	var t = s
+	if startsWith(t, "-") {
+		neg = true
+		t = t[1:]
+	}
+	var mant f64 = 0
+	var scale f64 = 1
+	var frac = false
+	var exp = 0
+	var i = 0
+	val b = List<u8>(t)
+	for i < len(b) {
+		val c = b[i]
+		if c == '.' {
+			frac = true
+		} else if c == 'e' || c == 'E' {
+			var j = i + 1
+			var eneg = false
+			if j < len(b) && (b[j] == '-' || b[j] == '+') {
+				eneg = b[j] == '-'
+				j++
+			}
+			for j < len(b) {
+				exp = exp * 10 + int(b[j] - '0')
+				j++
+			}
+			if eneg {
+				exp = -exp
+			}
+			break
+		} else {
+			mant = mant * 10 + f64(c - '0')
+			if frac {
+				scale *= 10
+			}
+		}
+		i++
+	}
+	var v = mant / scale
+	for exp > 0 {
+		v *= 10
+		exp--
+	}
+	for exp < 0 {
+		v /= 10
+		exp++
+	}
+	return switch { case neg: -v; default: v }
+}
+
+var zeroF f64 = 0
+
+fn zeroFloat() f64 { return zeroF }
+
+fn fuzzQuote(b List<u8>) string {
+	val hex = "0123456789abcdef"
+	var out = List<u8>(['"'])
+	for c in b {
+		switch {
+		case c == '"': out.push(...List<u8>("\\\""))
+		case c == '\\': out.push(...List<u8>("\\\\"))
+		case c == '\n': out.push(...List<u8>("\\n"))
+		case c == '\t': out.push(...List<u8>("\\t"))
+		case c == '\r': out.push(...List<u8>("\\r"))
+		case c >= 0x20 && c < 0x7f: out.push(c)
+		default:
+			out.push('\\', 'x', hex[c >> 4], hex[c & 15])
+		}
+	}
+	out.push('"')
+	return string(out)
+}
+
+fn fuzzUnquote(s string) Option<List<u8>> {
+	val b = List<u8>(trimSpace(s))
+	if len(b) < 2 || b[0] != '"' || b[len(b) - 1] != '"' {
+		return None
+	}
+	var out List<u8>
+	var i = 1
+	for i < len(b) - 1 {
+		val c = b[i]
+		if c != '\\' {
+			out.push(c)
+			i++
+			continue
+		}
+		if i + 1 >= len(b) - 1 {
+			return None
+		}
+		val e = b[i + 1]
+		i += 2
+		switch e {
+		case 'n': out.push('\n')
+		case 't': out.push('\t')
+		case 'r': out.push('\r')
+		case '"': out.push('"')
+		case '\\': out.push('\\')
+		// (And Go's escapes, of its corpus files.)
+		case 'a': out.push(7)
+		case 'b': out.push(8)
+		case 'f': out.push(12)
+		case 'v': out.push(11)
+		case '\'': out.push('\'')
+		case 'u', 'U':
+			val n = switch { case e == 'u': 4; default: 8 }
+			if i + n > len(b) - 1 {
+				return None
+			}
+			var r = 0
+			for k in n {
+				val d = hexVal(b[i + k])
+				if d < 0 {
+					return None
+				}
+				r = r * 16 + d
+			}
+			i += n
+			if r < 0x80 {
+				out.push(u8(r))
+			} else if r < 0x800 {
+				out.push(u8(0xc0 | r >> 6), u8(0x80 | r & 0x3f))
+			} else if r < 0x10000 {
+				out.push(u8(0xe0 | r >> 12), u8(0x80 | r >> 6 & 0x3f), u8(0x80 | r & 0x3f))
+			} else {
+				out.push(u8(0xf0 | r >> 18), u8(0x80 | r >> 12 & 0x3f), u8(0x80 | r >> 6 & 0x3f), u8(0x80 | r & 0x3f))
+			}
+		case '0', '1', '2', '3':
+			if i + 2 > len(b) - 1 {
+				return None
+			}
+			val d1 = int(b[i]) - '0'
+			val d2 = int(b[i + 1]) - '0'
+			if d1 < 0 || d1 > 7 || d2 < 0 || d2 > 7 {
+				return None
+			}
+			out.push(u8((int(e) - '0') * 64 + d1 * 8 + d2))
+			i += 2
+		case 'x':
+			if i + 2 > len(b) - 1 {
+				return None
+			}
+			val h = hexVal(b[i])
+			val l = hexVal(b[i + 1])
+			if h < 0 || l < 0 {
+				return None
+			}
+			out.push(u8(h * 16 + l))
+			i += 2
+		default:
+			return None
+		}
+	}
+	return Some(out)
+}
+
+fn hexVal(c u8) int {
+	return switch {
+	case c >= '0' && c <= '9': int(c - '0')
+	case c >= 'a' && c <= 'f': int(c - 'a') + 10
+	case c >= 'A' && c <= 'F': int(c - 'A') + 10
+	default: -1
+	}
+}
+
+// fnv64 hashes a corpus file's text for its name.
+fn fnv64(s string) string {
+	var h u64 = 0xcbf29ce484222325
+	for c in List<u8>(s) {
+		h ^= u64(c)
+		h *= 0x100000001b3
+	}
+	val hex = "0123456789abcdef"
+	var out List<u8>
+	for var i = 15; i >= 0; i-- {
+		out.push(hex[(h >> (u64(i) * 4)) & 15])
+	}
+	return string(out)
+}
+
+fn readFile(path string) Option<string> {
+	val fd, e = host.open(path, host.O_RDONLY, 0)
+	if e != 0 {
+		return None
+	}
+	var out List<u8>
+	var buf = make(List<u8>, 1 << 16)
+	for {
+		val n, re = host.read(fd, buf)
+		if re != 0 || n <= 0 {
+			break
+		}
+		out.push(...buf[:n])
+	}
+	_ = host.close(fd)
+	return Some(string(out))
+}
+
+fn writeFile(path string, text string) bool {
+	val fd, e = host.open(path, host.O_WRONLY | host.O_CREATE | host.O_TRUNC, 0o644)
+	if e != 0 {
+		return false
+	}
+	val n, we = host.write(fd, List<u8>(text))
+	_ = host.close(fd)
+	return we == 0 && n == len(text)
+}
+
+fn corpusDir(name string) string { return "testdata/fuzz/" + name }
+
+// saveInput writes an input to the target's corpus and returns its path.
+fn saveInput(name string, text string) string {
+	_ = host.mkdir("testdata", 0o755)
+	_ = host.mkdir("testdata/fuzz", 0o755)
+	_ = host.mkdir(corpusDir(name), 0o755)
+	val path = corpusDir(name) + "/" + fnv64(text)
+	if !writeFile(path, text) {
+		return "(not written: " + path + ")"
+	}
+	return path
+}
+
+// Mutation.
+
+var interestingBytes = List<u8>([0, 1, 0x7f, 0x80, 0xff, '\n', ' ', '"', '\'', '\\', '{', '}', '[', ']', '(', ')', '<', '>', ',', ':', '.', '0', '9', 'a', 'z', '-', '+', '*', '/', '=', '&', '%', '#'])
+var interestingInts = List<i64>([0, 1, -1, 2, 7, 8, 15, 16, 31, 32, 63, 64, 127, 128, 255, 256, 1023, 1024, 4095, 4096, 65535, 65536, 0x7fffffff, -0x80000000, 0x7fffffffffffffff, -0x7fffffffffffffff - 1])
+
+fn mutateBytes(r *FuzzRand, b List<u8>, dict List<string>, others List<List<u8>>) List<u8> {
+	var out = append(List<u8>([]), b...)
+	val ops = 1 + r.intn(4)
+	for _ in ops {
+		val n = len(out)
+		switch r.intn(11) {
+		case 0:
+			if n > 0 {
+				val i = r.intn(n)
+				out[i] ^= u8(1) << u8(r.intn(8))
+			}
+		case 1:
+			if n > 0 {
+				out[r.intn(n)] = u8(r.intn(256))
+			}
+		case 2:
+			if n > 0 {
+				out[r.intn(n)] = interestingBytes[r.intn(len(interestingBytes))]
+			}
+		case 3:
+			// Insert random bytes.
+			val at = r.intn(n + 1)
+			var ins List<u8>
+			for _ in 1 + r.intn(8) {
+				ins.push(u8(r.intn(256)))
+			}
+			out = append(append(append(List<u8>([]), out[:at]...), ins...), out[at:]...)
+		case 4, 5:
+			// Delete a range.
+			if n > 0 {
+				val at = r.intn(n)
+				val k = 1 + r.intn(min(n - at, 16))
+				out = append(append(List<u8>([]), out[:at]...), out[at + k:]...)
+			}
+		case 6:
+			// Duplicate a range.
+			if n > 0 {
+				val at = r.intn(n)
+				val k = 1 + r.intn(min(n - at, 32))
+				val to = r.intn(n + 1)
+				val piece = append(List<u8>([]), out[at:at + k]...)
+				out = append(append(append(List<u8>([]), out[:to]...), piece...), out[to:]...)
+			}
+		case 7:
+			// Swap two bytes.
+			if n > 1 {
+				val i = r.intn(n)
+				val j = r.intn(n)
+				val c = out[i]
+				out[i] = out[j]
+				out[j] = c
+			}
+		case 8, 9:
+			// Insert a dictionary word, or an interesting byte.
+			val at = r.intn(n + 1)
+			val word = switch { case len(dict) > 0: List<u8>(dict[r.intn(len(dict))]); default: List<u8>([interestingBytes[r.intn(len(interestingBytes))]]) }
+			out = append(append(append(List<u8>([]), out[:at]...), word...), out[at:]...)
+		default:
+			// Splice in part of another corpus entry.
+			if len(others) > 0 {
+				val o = others[r.intn(len(others))]
+				if len(o) > 0 {
+					val at = r.intn(len(o))
+					val k = 1 + r.intn(len(o) - at)
+					val to = r.intn(n + 1)
+					val cutEnd = min(n, to + r.intn(k + 1))
+					out = append(append(append(List<u8>([]), out[:to]...), o[at:at + k]...), out[cutEnd:]...)
+				}
+			}
+		}
+	}
+	if len(out) > 1 << 20 {
+		out = out[:1 << 20]
+	}
+	return out
+}
+
+fn mutateVal(r *FuzzRand, k FuzzKind, v FuzzVal, dict List<string>, others List<List<u8>>, custom Option<fn(r *FuzzRand, s string) string>) FuzzVal {
+	switch kindWord(k) {
+	case "string":
+		if val Some(m) = custom {
+			if r.intn(4) != 0 {
+				return FuzzVal(bytes: List<u8>(m(r, string(v.bytes))))
+			}
+		}
+		return FuzzVal(bytes: mutateBytes(r, v.bytes, dict, others))
+	case "bytes":
+		return FuzzVal(bytes: mutateBytes(r, v.bytes, dict, others))
+	case "bool":
+		return FuzzVal(int: v.int ^ 1)
+	case "int", "uint":
+		return mutateInt(r, k, v)
+	}
+	val specials = [0.0, -0.0, 1.0, -1.0, 0.5, 1e-300, 1e300, 3.4e38, 1.0 / zeroFloat(), -1.0 / zeroFloat(), 0.0 / zeroFloat()]
+	return switch r.intn(3) {
+	case 0: FuzzVal(float: specials[r.intn(len(specials))])
+	case 1: FuzzVal(float: v.float * f64(r.intn(10) - 5))
+	default: FuzzVal(float: v.float + f64(r.intn(100)) / 7.0)
+	}
+}
+
+fn mutateInt(r *FuzzRand, k FuzzKind, v FuzzVal) FuzzVal {
+	val bits = kindBits(k)
+	var x = v.int
+	switch r.intn(4) {
+	case 0: x += u64(1 + r.intn(16))
+	case 1: x -= u64(1 + r.intn(16))
+	case 2: x = u64(interestingInts[r.intn(len(interestingInts))])
+	default: x ^= u64(1) << u64(r.intn(bits))
+	}
+	if bits < 64 {
+		val mask = (u64(1) << u64(bits)) - 1
+		x &= mask
+		if kindWord(k) == "int" && x & (u64(1) << u64(bits - 1)) != 0 {
+			x |= ^mask // sign-extend
+		}
+	}
+	return FuzzVal(int: x)
+}
+
+// Running inputs.
+
+// The input being run, and since when, for the hang watchdog.
+var fuzzWatchMu sys.Mutex
+var fuzzWatchStart i64 = 0
+var fuzzWatchText = ""
+var fuzzWatchName = ""
+var fuzzWatchOn = false
+
+const fuzzHang = 60 * 1_000_000_000
+
+fn startFuzzWatchdog() {
+	if fuzzWatchOn {
+		return
+	}
+	fuzzWatchOn = true
+	go fn() {
+		for {
+			host.sleep(500_000_000)
+			fuzzWatchMu.Lock()
+			val start = fuzzWatchStart
+			val text = fuzzWatchText
+			val name = fuzzWatchName
+			fuzzWatchMu.Unlock()
+			if start != 0 && host.monoNanos() - start > fuzzHang {
+				val path = saveInput(name, text)
+				emit("--- FAIL: " + name + "\n    fuzz: an input has run for over " + durationString(fuzzHang) + "; it is written to " + path + "\n    gloss test -run=" + name + "/" + fnv64(text) + " runs it\n" + framing() + "FAIL\n")
+				host.exit(2)
+			}
+		}
+	}()
+}
+
+// tryInput runs ff with an input in a test of its own, quietly, and
+// returns whether it passed and what it logged or panicked with.
+fn tryInput(name string, fv reflectsys.ReflectValue, args List<reflectsys.ReflectValue>) (bool, string) {
+	val t = &T(fullName: name, depth: 1)
+	val done = make(chan void)
+	var panicked = ""
+	go fn() {
+		defer fn() {
+			val r = recover()
+			if r != nil {
+				t.didFail = true
+				val buf = make(List<u8>, 64 << 10)
+				val n = runtime.Stack(buf, false)
+				panicked = sprintf("panic: %v\n%s", r, string(buf[:n]))
+			}
+			runCleanups(t)
+			close(done)
+		}()
+		fv.Call(List<reflectsys.ReflectValue>([reflectsys.reflectValueOf(t)]).concat(args))
+		t.finished = true
+	}()
+	<-done
+	return (!t.didFail, t.out.string() + panicked)
+}
+
+// minimize makes the failing input smaller while it still fails: lines
+// of its strings first, then bytes.
+fn minimize(name string, fv reflectsys.ReflectValue, kinds List<FuzzKind>, types List<reflectsys.ReflectType>, vals List<FuzzVal>) List<FuzzVal> {
+	var best = fuzzClone(vals)
+	val deadline = host.monoNanos() + 30 * 1_000_000_000
+	val fails = (cand List<FuzzVal>) => {
+		var args List<reflectsys.ReflectValue>
+		for i, k in kinds {
+			args.push(fuzzArg(k, types[i], cand[i]))
+		}
+		fuzzWatchMu.Lock()
+		fuzzWatchStart = host.monoNanos()
+		fuzzWatchText = fuzzEncode(kinds, cand)
+		fuzzWatchMu.Unlock()
+		val ok, _ = tryInput(name, fv, args)
+		return !ok
+	}
+	for i, k in kinds {
+		val w = kindWord(k)
+		if w != "string" && w != "bytes" {
+			continue
+		}
+		// Lines.
+		var lines = splitAll(string(best[i].bytes), "\n")
+		var j = 0
+		for j < len(lines) && len(lines) > 1 && host.monoNanos() < deadline {
+			var cand = fuzzClone(best)
+			val rest = append(append(List<string>([]), lines[:j]...), lines[j + 1:]...)
+			cand[i].bytes = List<u8>(joinAll(rest, "\n"))
+			if fails(cand) {
+				best = cand
+				lines = rest
+			} else {
+				j++
+			}
+		}
+		// Byte ranges, halving.
+		var chunk = len(best[i].bytes) / 2
+		for chunk >= 1 && host.monoNanos() < deadline {
+			var at = 0
+			for at < len(best[i].bytes) && host.monoNanos() < deadline {
+				var cand = fuzzClone(best)
+				val b = best[i].bytes
+				val end = min(len(b), at + chunk)
+				cand[i].bytes = append(append(List<u8>([]), b[:at]...), b[end:]...)
+				if fails(cand) {
+					best = cand
+				} else {
+					at += chunk
+				}
+			}
+			chunk /= 2
+		}
+	}
+	return best
+}
+
+fn fuzzTimeLimit() (i64, int) {
+	val s = flags.fuzztime
+	if s == "" {
+		return (10 * 1_000_000_000, 0)
+	}
+	if endsWith(s, "x") {
+		return (0, atoiOr(s[:len(s) - 1], 1))
+	}
+	if val Some(d) = parseDuration(s) {
+		return (d, 0)
+	}
+	return (10 * 1_000_000_000, 0)
+}
+
+fn fuzzMatches(name string) bool {
+	if flags.fuzz == "" {
+		return false
+	}
+	match deps.compile(flags.fuzz) {
+		Ok(m) => return m(name),
+		Err(_) => return false,
+	}
+}
+
+// fuzzRun is F.fuzz: the corpus as subtests, then mutation if -fuzz
+// names the test.
+fn fuzzRun(f *F, ff any) {
+	val fv = reflectsys.reflectValueOf(ff)
+	val ft = fv.Type()
+	if ft.Kind().String() != "func" || ft.NumIn() < 1 {
+		f.t.fatalf("f.fuzz takes a function of a *testing.T and the input's values")
+		return
+	}
+	var kinds List<FuzzKind>
+	var types List<reflectsys.ReflectType>
+	for var i = 1; i < ft.NumIn(); i++ {
+		val pt = ft.In(i)
+		match fuzzKindOf(pt) {
+			Some(k) => {
+				kinds.push(k)
+				types.push(pt)
+			},
+			None => {
+				f.t.fatalf("f.fuzz: parameter %d is a %s; inputs are strings, List<u8>, bools, integers and floats", i, pt.String())
+				return
+			},
+		}
+	}
+	val name = f.t.fullName
+	// The corpus: the seeds, then the saved inputs.
+	var corpus List<(string, List<FuzzVal>)>
+	for i, seed in f.seeds {
+		if len(seed) != len(kinds) {
+			f.t.fatalf("f.add: seed %d has %d values, the test takes %d", i, len(seed), len(kinds))
+			return
+		}
+		var vals List<FuzzVal>
+		for j, a in seed {
+			match fuzzValOf(kinds[j], a) {
+				Some(v) => vals.push(v),
+				None => {
+					f.t.fatalf("f.add: seed %d's value %d doesn't match the test's parameter", i, j + 1)
+					return
+				},
+			}
+		}
+		corpus.push((sprintf("seed#%d", i), vals))
+	}
+	val files, _ = host.readDir(corpusDir(name))
+	var sortedFiles = append(List<string>([]), files...)
+	sortedFiles.sort((a, b) => switch { case a < b: -1; case a > b: 1; default: 0 })
+	for file in sortedFiles {
+		val text = readFile(corpusDir(name) + "/" + file)
+		if val Some(tx) = text {
+			match fuzzDecode(kinds, tx) {
+				Ok(vals) => corpus.push((file, vals)),
+				Err(e) => f.t.errorf("%s/%s: %s", corpusDir(name), file, e),
+			}
+		}
+	}
+	for c in corpus {
+		val cname, vals = c
+		f.t.run(cname, t => {
+			var args = List<reflectsys.ReflectValue>([reflectsys.reflectValueOf(t)])
+			for i, k in kinds {
+				args.push(fuzzArg(k, types[i], vals[i]))
+			}
+			fv.Call(args)
+		})
+	}
+	if f.t.didFail || !fuzzMatches(name) {
+		return
+	}
+
+	// Mutation.
+	startFuzzWatchdog()
+	fuzzWatchMu.Lock()
+	fuzzWatchName = name
+	fuzzWatchMu.Unlock()
+	var rng = FuzzRand(state: flags.fuzzseed ^ u64(len(name)) * 0x2545f4914f6cdd1d)
+	for c in List<u8>(name) {
+		rng.state = rng.state * 31 + u64(c)
+	}
+	var pool List<List<FuzzVal>>
+	for c in corpus {
+		val _, vals = c
+		pool.push(vals)
+	}
+	if len(pool) == 0 {
+		var zero List<FuzzVal>
+		for _ in kinds {
+			zero.push(FuzzVal())
+		}
+		pool.push(zero)
+	}
+	val limitNs, limitN = fuzzTimeLimit()
+	val start = host.monoNanos()
+	var lastReport = start
+	var execs = 0
+	emit(sprintf("fuzz: %s: seed %d (-fuzzseed=%d repeats this run), corpus %d\n", name, flags.fuzzseed, flags.fuzzseed, len(pool)))
+	for {
+		if limitN > 0 {
+			if execs >= limitN {
+				break
+			}
+		} else if host.monoNanos() - start >= limitNs {
+			break
+		}
+		val base = pool[rng.intn(len(pool))]
+		var vals = fuzzClone(base)
+		val which = rng.intn(len(kinds))
+		var others List<List<u8>>
+		for p in pool[:min(len(pool), 64)] {
+			others.push(p[which].bytes)
+		}
+		vals[which] = mutateVal(&rng, kinds[which], vals[which], f.words, others, f.mutator)
+		var args List<reflectsys.ReflectValue>
+		for i, k in kinds {
+			args.push(fuzzArg(k, types[i], vals[i]))
+		}
+		fuzzWatchMu.Lock()
+		fuzzWatchStart = host.monoNanos()
+		fuzzWatchText = fuzzEncode(kinds, vals)
+		fuzzWatchMu.Unlock()
+		val ok, log = tryInput(name, fv, args)
+		execs++
+		if !ok {
+			val small = minimize(name, fv, kinds, types, vals)
+			fuzzWatchMu.Lock()
+			fuzzWatchStart = 0
+			fuzzWatchMu.Unlock()
+			val text = fuzzEncode(kinds, small)
+			val path = saveInput(name, text)
+			var args2 List<reflectsys.ReflectValue>
+			for i, k in kinds {
+				args2.push(fuzzArg(k, types[i], small[i]))
+			}
+			val _, log2 = tryInput(name, fv, args2)
+			f.t.errorf("fuzz: input %d (seed %d) fails; made smaller and written to %s:\n%s\n%s\ngloss test -run=%s/%s runs it", execs, flags.fuzzseed, path, text, indent(switch { case log2 == "": log; default: log2 }, "    "), name, fnv64(text))
+			return
+		}
+		// Keep some inputs, so mutations build on mutations.
+		if rng.intn(8) == 0 && len(pool) < 4096 {
+			pool.push(vals)
+		}
+		val now = host.monoNanos()
+		if now - lastReport >= 3_000_000_000 {
+			lastReport = now
+			val secs = (now - start) / 1_000_000_000
+			emit(sprintf("fuzz: %s: elapsed %ds, execs %d (%d/s), corpus %d\n", name, secs, execs, i64(execs) * 1_000_000_000 / max(now - start, 1), len(pool)))
+		}
+	}
+	fuzzWatchMu.Lock()
+	fuzzWatchStart = 0
+	fuzzWatchMu.Unlock()
+	emit(sprintf("fuzz: %s: %d inputs in %s, no failures (seed %d)\n", name, execs, seconds(host.monoNanos() - start), flags.fuzzseed))
+}

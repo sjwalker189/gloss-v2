@@ -298,7 +298,11 @@ earlier syntax: `glosstool v1` then brings it up to date).
   an unused import, import a standard package for an undefined name, and
   organize imports. Columns are UTF-16, as the protocol has them. A panic
   in the checker is reported as a diagnostic, not a crash.
-  `GLOSS_FUZZ=N gloss test -run TestFuzzLSP ./cmd/glossc/backend/glosstoolmain` fuzzes it.
+  `gloss test -run=FuzzLSP -fuzz=FuzzLSP ./cmd/glossc/lsp` fuzzes it, and
+  `-fuzz=FuzzCompiler` fuzzes `gloss build` against it: the compiler must
+  not crash, and must report the errors the language server does, at the
+  same places (`TestDiagnosticsAgree` checks that for every program of
+  `test/gloss` and `doc/byexample`).
 - `fmt` prints Gloss values as Gloss writes them: `Shape.Rect(w: 2, h: 3)`,
   `(1, "a")` as `(1, a)`, a union as the value it holds, `void()`, and
   `Ok()` for `Ok(void())`; `%#v` keeps Go's form. `%T` writes type names
@@ -448,6 +452,19 @@ cd src && gloss test ./gloss/... ./cmd/glossc/...
 cd doc/byexample && gloss run ./gen      # every Gloss by Example program
 ```
 
+A fuzz test, `pub fn fuzzName(f *testing.F)`, runs its seed inputs (and
+the saved ones in `testdata/fuzz/FuzzName`) as an ordinary test. With
+`-fuzz=Name` it mutates them for `-fuzztime` (a duration, or `Nx` inputs;
+10s by default). A run is repeatable: `-fuzzseed=N` (1 by default) picks
+the mutations, so the same seed and corpus run the same inputs. A failing
+input is made smaller and written to `testdata/fuzz/FuzzName/<hash>`,
+where it runs as a test from then on (`-run=FuzzName/<hash>`); so is an
+input that hangs for a minute. `f.dict` adds words to insert, and
+`f.mutate` a mutator of its own for string arguments (the compiler's
+fuzzers edit programs as typing does). The standard library's parsers
+have fuzz tests: json, toml, csv, url, regex, image/png, the http request
+reader, compress, crypto/x509 and time.
+
 ## Where Gloss lives
 
 | What | Where |
@@ -457,7 +474,7 @@ cd doc/byexample && gloss run ./gen      # every Gloss by Example program
 | Type checking | `src/cmd/glossc/backend/types2` (`gloss*.gl`) |
 | Lowering to IR, middle and back end | `src/cmd/glossc/backend/{noder,ssa,ssagen,...}` |
 | Build command (`gloss`) | `src/cmd/glossc/build` |
-| Formatter and language server | `src/cmd/glossc/backend/glosstoolmain`; `gloss fmt`, `gloss lsp` |
+| Formatter and language server | `src/cmd/glossc/format`, `src/cmd/glossc/lsp`; `gloss fmt`, `gloss lsp` |
 | glossc's own front end (replacing the translated one) | `src/cmd/glossc/{syntax,cst,ast}` |
 | Prelude (`Option`, `Result`, collections, `Seq`, `Context`) | `src/gloss/core` |
 | Standard library | `src/gloss/std`, and `src/gloss/sys` below it |
