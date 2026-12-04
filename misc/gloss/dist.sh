@@ -40,7 +40,7 @@ cp "$root/pkg/tool/$host/"* "$d/pkg/tool/$host/"
 cp "$root/pkg/include/"* "$d/pkg/include/"
 echo "$tag $(cd "$root" && git rev-parse HEAD)" >"$d/RELEASE"
 version=${tag#bootstrap-}
-tar -C "$work" -czf "$out/gloss-$version-$goos-$goarch.tar.gz" gloss
+COPYFILE_DISABLE=1 tar --no-xattrs -C "$work" -czf "$out/gloss-$version-$goos-$goarch.tar.gz" gloss
 
 # The bootstrap toolchain.
 b=$work/gloss-bootstrap-$goos-$goarch
@@ -49,5 +49,5 @@ cp "$root/bin/gloss" "$b/bin/"
 for t in glossc glossasm glosslink glosstool; do
 	cp "$root/pkg/tool/$host/$t" "$b/pkg/tool/$host/"
 done
-tar -C "$work" -czf "$out/gloss-bootstrap-$goos-$goarch.tar.gz" "gloss-bootstrap-$goos-$goarch"
+COPYFILE_DISABLE=1 tar --no-xattrs -C "$work" -czf "$out/gloss-bootstrap-$goos-$goarch.tar.gz" "gloss-bootstrap-$goos-$goarch"
 echo "dist.sh: $out/gloss-$version-$goos-$goarch.tar.gz, $out/gloss-bootstrap-$goos-$goarch.tar.gz"

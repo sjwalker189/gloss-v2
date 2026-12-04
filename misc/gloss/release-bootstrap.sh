@@ -56,7 +56,8 @@ trap 'rm -rf "$work"' EXIT
 for p in $platforms; do
 	name=gloss-bootstrap-${p%/*}-${p#*/}
 	misc/gloss/bootstrap.sh "$work/$name" "$p"
-	tar -C "$work" -czf "$work/$name.tar.gz" "$name"
+	# (No extended attributes: macOS adds its own, which GNU tar warns about.)
+	COPYFILE_DISABLE=1 tar --no-xattrs -C "$work" -czf "$work/$name.tar.gz" "$name"
 done
 (cd "$work" && shasum -a 256 ./*.tar.gz | sed 's| \./| |' >SHA256SUMS)
 gh release create "$tag" -R "$repo" --target "$commit" \
