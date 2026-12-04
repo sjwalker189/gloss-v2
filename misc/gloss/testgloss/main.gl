@@ -17,52 +17,44 @@
 package main
 
 import (
-	"bytes"
-	"flag"
+	"cli"
 	"fmt"
-	"golang/os"
-	"os/exec"
-	"path/filepath"
-	"regexp"
-	"sort"
-	"strconv"
+	"fs"
+	"os"
+	"process"
+	"regex"
+	"slices"
 	"strings"
+	"text"
 )
 
-var (
-	runFilter = flag.String("run", "", "run only the tests whose file names match this regular expression")
-	verbose   = flag.Bool("v", false, "list each test as it runs")
-)
+pub struct Args {
+	pub run Option<string> `cli:"short=run" help:"run only the tests whose file names match this regular expression"`
+	pub verbose bool `cli:"short=v" help:"list each test as it runs"`
+	pub dir string `cli:"positional" default:"test/gloss" help:"the directory of the tests"`
+}
 
 fn main() {
-	flag.Parse()
-	var dir = "test/gloss"
-	if flag.NArg() > 0 {
-		dir = flag.Arg(0)
+	val args = cli.parse<Args>()
+	var filter Option<regex.Regex> = None
+	if val Some(p) = args.run {
+		filter = Some(orFail(regex.compile(p)))
 	}
-	var filter ?*regexp.Regexp
-	if *runFilter != "" {
-		filter = Some(regexp.MustCompile(*runFilter))
-	}
-	val names, err = filepath.Glob(filepath.Join(dir, "*.gl"))
-	if err != nil {
-		fail(err.Error())
-	}
-	sort.Strings(names)
+	val entries = orFail(fs.list(args.dir).collect())
 	var failed, ran = 0, 0
-	for name in names {
+	for e in entries {
+		if !text.endsWith(e.name, ".gl") {
+			continue
+		}
 		if val Some(rx) = filter {
-			if !rx.MatchString(filepath.Base(name)) {
+			if !rx.matches(e.name) {
 				continue
 			}
 		}
-		val data, err = os.readFile(name)
-		if err != nil {
-			fail(err.Error())
-		}
-		val src = string(data)
-		val first = strings.Split(src, "\n")[0]
-		val words = strings.Fields(strings.TrimPrefix(strings.TrimSpace(first), "//"))
+		val name = e.path
+		val src = orFail(fs.readText(name))
+		val first = text.lines(src).first().unwrap("")
+		val words = text.words(text.trimPrefix(text.trim(first), "//")).collect()
 		if len(words) == 0 {
 			continue
 		}
@@ -78,145 +70,149 @@ fn main() {
 		ran++
 		if problem != "" {
 			failed++
-			fmt.Printf("FAIL %s\n%s\n", name, indent(problem))
-		} else if *verbose {
-			fmt.Printf("ok   %s\n", name)
+			fmt.printf("FAIL %s\n%s\n", name, indent(problem))
+		} else if args.verbose {
+			fmt.printf("ok   %s\n", name)
 		}
 	}
 	if failed > 0 {
-		fmt.Printf("%d of %d tests failed\n", failed, ran)
-		os.Exit(1)
+		fmt.printf("%d of %d tests failed\n", failed, ran)
+		os.exit(1)
 	}
-	fmt.Printf("ok: %d tests\n", ran)
+	fmt.printf("ok: %d tests\n", ran)
 }
 
 // runTest builds and runs the program name, and reports how its output
 // differs from its .out file.
 fn runTest(name string) string {
 	// Built first, so that the compiler's warnings aren't the output.
-	val tmp, err = os.mkdirTemp("", "testgloss")
-	if err != nil {
-		return err.Error()
+	val tmp = match fs.tempDir("testgloss") {
+		Ok(d) => d,
+		Err(e) => return e.error(),
 	}
-	defer { os.RemoveAll(tmp) }
-	val bin = filepath.Join(tmp, "prog")
-	val build = exec.Command("gloss", "build", "-o", bin, filepath.Base(name))
-	build.Dir = filepath.Dir(name)
-	if val out, err = build.CombinedOutput(); err != nil {
-		return fmt.Sprintf("build: %v\n%s", err, out)
+	defer fs.remove(tmp, true)
+	val bin = fs.join(tmp, "prog")
+	val build = run(process.command("gloss", "build", "-o", bin, fs.base(name)).dir(fs.dir(name)))
+	if build.0 != "" {
+		return "build: " + build.0 + "\n" + build.1
 	}
-	val cmd = exec.Command(bin)
-	cmd.Dir = filepath.Dir(name)
-	val out, runErr = cmd.CombinedOutput()
-	if val err = runErr; err != nil {
-		return fmt.Sprintf("%v\n%s", err, out)
+	val ran = run(process.command(bin).dir(fs.dir(name)))
+	if ran.0 != "" {
+		return ran.0 + "\n" + ran.1
 	}
 	// (No .out file: no output.)
-	val want, _ = os.readFile(strings.TrimSuffix(name, ".gl") + ".out")
-	if !bytes.Equal(out, want) {
-		return fmt.Sprintf("output differs:\n--- got\n%s--- want\n%s", out, want)
+	val want = fs.readText(text.trimSuffix(name, ".gl") + ".out").unwrap("")
+	if ran.1 != want {
+		return "output differs:\n--- got\n" + ran.1 + "--- want\n" + want
 	}
 	return ""
 }
 
+// run runs c with its standard output and error together, and returns
+// why it failed ("" if it didn't) and what it wrote.
+fn run(c process.Command) (string, string) {
+	return match c.mergeOutput().allowFailure().run() {
+		Ok(out) if out.code != 0 => ("exit status " + text.fromInt(i64(out.code)), out.stdout),
+		Ok(out) => ("", out.stdout),
+		Err(Killed(_, signal)) => ("signal: " + signal, ""),
+		Err(e) => (e.error(), ""),
+	}
+}
+
 // diag matches a diagnostic of the compiler: file:line:col: message.
-var diag = regexp.MustCompile(`^(?:\./)?([^:\s]+\.gl):(\d+)(?::\d+)?: (.*)$`)
+var diag = regex.must(`^(?:\./)?([^:\s]+\.gl):(\d+)(?::\d+)?: (.*)$`)
 
 // errorCheck compiles the file name, whose source is src, and reports how
 // its diagnostics differ from what its // ERROR comments want.
-fn errorCheck(name, src string, flags List<string>) string {
+fn errorCheck(name string, src string, flags List<string>) string {
 	var gcflags = "-e"
 	for f in flags {
 		if f != "-0" { // (-0: optimizations on, as they are)
 			gcflags += " " + f
 		}
 	}
-	val cmd = exec.Command("gloss", "build", "-gcflags="+gcflags, "-o", os.DevNull, filepath.Base(name))
-	cmd.Dir = filepath.Dir(name)
-	val out, _ = cmd.CombinedOutput()
+	val base = fs.base(name)
+	val _, out = run(process.command("gloss", "build", "-gcflags=" + gcflags, "-o", "/dev/null", base).dir(fs.dir(name)))
 	// The messages by line (a message's continuation lines are its own).
-	val got = make(Map<int, List<string>>)
+	var got Map<int, List<string>> = {}
 	var last = -1
-	for line in strings.Split(string(out), "\n") {
-		if val m = diag.FindStringSubmatch(line); m != nil && m[1] == filepath.Base(name) {
-			val n = strconv.atoi(m[2]).unwrap(0)
+	for line in text.split(out, "\n") {
+		val m = diag.find(line).filter(m => m.groupAt(1) == Some(base))
+		if val Some(m) = m {
+			val n = text.toInt(m.groupAt(2).unwrap("")).unwrap(0)
 			// (The tests name their package p, as Go's test runner
 			// compiles them.)
-			got[n] = append(got[n], strings.ReplaceAll(m[3], "command-line-arguments.", "p."))
+			val msg = text.replace(m.groupAt(3).unwrap(""), "command-line-arguments.", "p.")
+			got[n] = got.get(n).unwrap([]).concat([msg])
 			last = n
-		} else if strings.HasPrefix(line, "\t") && last >= 0 {
+		} else if text.startsWith(line, "\t") && last >= 0 {
 			val msgs = got[last]
-			msgs[len(msgs)-1] += "\n" + line
+			msgs[len(msgs) - 1] += "\n" + line
 		} else {
 			last = -1
 		}
 	}
-	var problems List<string>
-	for i, line in strings.Split(src, "\n") {
+	var problems List<string> = []
+	for i, line in text.split(src, "\n").collect() {
 		val n = i + 1
-		var comment string
-		if val Some(at) = strings.Index(line, "// ERROR ") {
-			comment = line[at+len("// ERROR "):]
-		} else {
-			continue
+		val comment = match text.cut(line, "// ERROR ") {
+			Some((_, c)) => c,
+			None => continue,
 		}
 		var res List<string>
 		switch quoted(comment) {
 		case Ok(r):
 			res = r
 		case Err(e):
-			problems = append(problems, fmt.Sprintf("%d: bad ERROR comment: %s", n, e))
+			problems.push(fmt.sprintf("%d: bad ERROR comment: %s", n, e))
 			continue
 		}
-		val msgs = got[n]
+		val msgs = got.get(n).unwrap([])
 		delete(got, n)
 		val matched = make(List<bool>, len(msgs))
 		for re in res {
-			val rx, err = regexp.Compile(re)
-			if err != nil {
-				problems = append(problems, fmt.Sprintf("%d: bad regexp %q: %v", n, re, err))
+			var rx regex.Regex
+			switch regex.compile(re) {
+			case Ok(r):
+				rx = r
+			case Err(e):
+				problems.push(fmt.sprintf("%d: bad regexp %q: %v", n, re, e.error()))
 				continue
 			}
 			var any = false
 			for j, m in msgs {
-				if rx.MatchString(m) {
+				if rx.matches(m) {
 					matched[j] = true
 					any = true
 				}
 			}
 			if !any {
-				problems = append(problems, fmt.Sprintf("%d: no error matches %q (got %q)", n, re, msgs))
+				problems.push(fmt.sprintf("%d: no error matches %q (got %q)", n, re, msgs))
 			}
 		}
 		for j, m in msgs {
 			if !matched[j] {
-				problems = append(problems, fmt.Sprintf("%d: unexpected error: %s", n, m))
+				problems.push(fmt.sprintf("%d: unexpected error: %s", n, m))
 			}
 		}
 	}
-	var lines List<int>
-	for n in got {
-		lines = append(lines, n)
-	}
-	sort.Ints(lines)
+	var lines = got.keys().collect()
+	slices.sort(lines)
 	for n in lines {
 		for m in got[n] {
-			problems = append(problems, fmt.Sprintf("%d: unexpected error: %s", n, m))
+			problems.push(fmt.sprintf("%d: unexpected error: %s", n, m))
 		}
 	}
-	return strings.Join(problems, "\n")
+	return text.join(problems.iter(), "\n")
 }
 
 // errQuotes matches the regexps of an ERROR comment, which are quoted
 // but not escaped: "a \(b\)" is the regexp a \(b\).
-var errQuotes = regexp.MustCompile(`"([^"]*)"|` + "`([^`]*)`")
+var errQuotes = regex.must(`"([^"]*)"|` + "`([^`]*)`")
 
 // quoted returns the regexps of the ERROR comment text s.
 fn quoted(s string) Result<List<string>, string> {
-	var out List<string>
-	for m in errQuotes.FindAllStringSubmatch(s, -1) {
-		out = append(out, m[1] + m[2])
-	}
+	val out = errQuotes.findAll(s).map(m => m.groupAt(1).unwrap("") + m.groupAt(2).unwrap("")).collect()
 	if len(out) == 0 {
 		return Err("no regexp")
 	}
@@ -224,10 +220,14 @@ fn quoted(s string) Result<List<string>, string> {
 }
 
 fn indent(s string) string {
-	return "\t" + strings.ReplaceAll(strings.TrimRight(s, "\n"), "\n", "\n\t")
+	return "\t" + text.replace(strings.trimRight(s, "\n"), "\n", "\n\t")
 }
 
-fn fail(msg string) {
-	fmt.eprintln("testgloss:", msg)
-	os.Exit(2)
+// orFail returns the value of r, or ends the program with its error.
+fn orFail<T any, E error>(r Result<T, E>) T {
+	if val Err(e) = r {
+		fmt.eprintln("testgloss:", e.error())
+		os.exit(2)
+	}
+	return r.expect("ok")
 }
