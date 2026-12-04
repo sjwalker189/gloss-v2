@@ -1,0 +1,413 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+// Package tls implements TLS 1.3 (RFC 8446) and TLS 1.2 (RFC 5246), client
+// and server, over a connection such as a net.Conn:
+//
+//	val tcp = net.connect("example.com", 443)?
+//	val conn = tls.client(tcp, tls.ClientConfig(serverName: "example.com"))
+//	conn.handshake()?
+//	conn.write(List<u8>("GET / HTTP/1.1\r\n..."))?
+//
+// and
+//
+//	val conn = tls.server(tcp, tls.ServerConfig(certificate: cert))
+//
+// Both versions use ephemeral (EC)DHE key exchange (X25519, P-256, P-384)
+// and AEAD ciphers (AES-GCM, ChaCha20-Poly1305) only: there is no CBC, RSA
+// key exchange, renegotiation, compression, resumption or 0-RTT.
+package tls
+
+import (
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/rsa"
+	"io"
+)
+
+// A protocol version.
+pub enum Version {
+	Tls12
+	Tls13
+
+	fn code() int {
+		return match self {
+			Tls12 => 0x0303,
+			Tls13 => 0x0304,
+		}
+	}
+
+	pub fn string() string {
+		return match self {
+			Tls12 => "TLS 1.2",
+			Tls13 => "TLS 1.3",
+		}
+	}
+}
+
+// A group for the (EC)DHE key exchange.
+pub enum Group {
+	X25519
+	P256
+	P384
+
+	fn code() int {
+		return match self {
+			X25519 => 0x001d,
+			P256 => 0x0017,
+			P384 => 0x0018,
+		}
+	}
+
+	pub fn string() string {
+		return match self {
+			X25519 => "X25519",
+			P256 => "P-256",
+			P384 => "P-384",
+		}
+	}
+}
+
+var allGroups = List<Group>([X25519, P256, P384])
+
+fn groupOf(code int) Option<Group> { return allGroups.find(g => g.code() == code) }
+
+// A cipher suite. The first three are TLS 1.3's, the rest TLS 1.2's, all
+// with ECDHE key exchange.
+pub enum CipherSuite {
+	Aes128GcmSha256
+	Aes256GcmSha384
+	Chacha20Poly1305Sha256
+	EcdheEcdsaAes128GcmSha256
+	EcdheEcdsaAes256GcmSha384
+	EcdheEcdsaChacha20Poly1305
+	EcdheRsaAes128GcmSha256
+	EcdheRsaAes256GcmSha384
+	EcdheRsaChacha20Poly1305
+
+	fn code() int {
+		return match self {
+			Aes128GcmSha256 => 0x1301,
+			Aes256GcmSha384 => 0x1302,
+			Chacha20Poly1305Sha256 => 0x1303,
+			EcdheEcdsaAes128GcmSha256 => 0xc02b,
+			EcdheEcdsaAes256GcmSha384 => 0xc02c,
+			EcdheEcdsaChacha20Poly1305 => 0xcca9,
+			EcdheRsaAes128GcmSha256 => 0xc02f,
+			EcdheRsaAes256GcmSha384 => 0xc030,
+			EcdheRsaChacha20Poly1305 => 0xcca8,
+		}
+	}
+
+	// version is the protocol version the suite belongs to.
+	pub fn version() Version {
+		return match self {
+			Aes128GcmSha256 | Aes256GcmSha384 | Chacha20Poly1305Sha256 => Tls13,
+			_ => Tls12,
+		}
+	}
+
+	pub fn string() string {
+		return match self {
+			Aes128GcmSha256 => "TLS_AES_128_GCM_SHA256",
+			Aes256GcmSha384 => "TLS_AES_256_GCM_SHA384",
+			Chacha20Poly1305Sha256 => "TLS_CHACHA20_POLY1305_SHA256",
+			EcdheEcdsaAes128GcmSha256 => "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+			EcdheEcdsaAes256GcmSha384 => "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+			EcdheEcdsaChacha20Poly1305 => "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+			EcdheRsaAes128GcmSha256 => "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+			EcdheRsaAes256GcmSha384 => "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+			EcdheRsaChacha20Poly1305 => "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+		}
+	}
+}
+
+var allSuites = List<CipherSuite>([
+	Aes128GcmSha256, Aes256GcmSha384, Chacha20Poly1305Sha256,
+	EcdheEcdsaAes128GcmSha256, EcdheEcdsaAes256GcmSha384, EcdheEcdsaChacha20Poly1305,
+	EcdheRsaAes128GcmSha256, EcdheRsaAes256GcmSha384, EcdheRsaChacha20Poly1305,
+])
+
+fn suiteOf(code int) Option<CipherSuite> { return allSuites.find(s => s.code() == code) }
+
+// A signature algorithm, for handshake signatures and certificates.
+pub enum SignatureScheme {
+	Ed25519
+	EcdsaP256Sha256
+	EcdsaP384Sha384
+	RsaPssSha256
+	RsaPssSha384
+	RsaPssSha512
+	RsaPkcs1Sha256
+	RsaPkcs1Sha384
+	RsaPkcs1Sha512
+
+	fn code() int {
+		return match self {
+			Ed25519 => 0x0807,
+			EcdsaP256Sha256 => 0x0403,
+			EcdsaP384Sha384 => 0x0503,
+			RsaPssSha256 => 0x0804,
+			RsaPssSha384 => 0x0805,
+			RsaPssSha512 => 0x0806,
+			RsaPkcs1Sha256 => 0x0401,
+			RsaPkcs1Sha384 => 0x0501,
+			RsaPkcs1Sha512 => 0x0601,
+		}
+	}
+
+	pub fn string() string {
+		return match self {
+			Ed25519 => "ed25519",
+			EcdsaP256Sha256 => "ecdsa_secp256r1_sha256",
+			EcdsaP384Sha384 => "ecdsa_secp384r1_sha384",
+			RsaPssSha256 => "rsa_pss_rsae_sha256",
+			RsaPssSha384 => "rsa_pss_rsae_sha384",
+			RsaPssSha512 => "rsa_pss_rsae_sha512",
+			RsaPkcs1Sha256 => "rsa_pkcs1_sha256",
+			RsaPkcs1Sha384 => "rsa_pkcs1_sha384",
+			RsaPkcs1Sha512 => "rsa_pkcs1_sha512",
+		}
+	}
+}
+
+var allSchemes = List<SignatureScheme>([
+	Ed25519, EcdsaP256Sha256, EcdsaP384Sha384, RsaPssSha256, RsaPssSha384, RsaPssSha512,
+	RsaPkcs1Sha256, RsaPkcs1Sha384, RsaPkcs1Sha512,
+])
+
+fn schemeOf(code int) Option<SignatureScheme> { return allSchemes.find(s => s.code() == code) }
+
+// A public key a peer's certificate holds, to check its handshake
+// signature with.
+pub enum PublicKey {
+	Ed25519Key(ed25519.PublicKey)
+	EcdsaKey(ecdsa.PublicKey)
+	RsaKey(rsa.PublicKey)
+}
+
+// A Signer signs handshakes with a certificate's private key.
+pub interface Signer {
+	// schemes returns the schemes the key signs with, preferred first.
+	schemes() List<SignatureScheme>
+	// sign returns the signature of message (not yet hashed) by scheme.
+	sign(scheme SignatureScheme, message List<u8>) Result<List<u8>, Error>
+}
+
+// A certificate chain and the signer of its leaf's key.
+pub struct Certificate {
+	// chain holds DER certificates, the leaf first.
+	pub chain List<List<u8>>
+	pub signer Signer
+}
+
+// A Verifier checks a server's certificate chain (DER, the leaf first)
+// for serverName, and returns the leaf's public key.
+pub type Verifier = fn(chain List<List<u8>>, serverName string) Result<PublicKey, Error>
+
+// A client's settings.
+pub struct ClientConfig {
+	// serverName is sent in SNI, and the certificate is checked for it.
+	pub serverName string
+	// alpn lists the application protocols to offer, such as "http/1.1".
+	pub alpn List<string>
+	// verify checks the server's chain. None checks it against the
+	// system's roots with crypto/x509.
+	pub verify Option<Verifier>
+	// minVersion and maxVersion bound the versions offered: TLS 1.2 and
+	// TLS 1.3 by default.
+	pub minVersion Option<Version>
+	pub maxVersion Option<Version>
+	// groups are the key exchange groups offered, preferred first; a key
+	// share is sent for the first. The default is X25519, P-256, P-384.
+	pub groups List<Group>
+	// suites are the cipher suites offered, by default all of them.
+	pub suites List<CipherSuite>
+}
+
+// A server's settings.
+pub struct ServerConfig {
+	pub certificate Certificate
+	// alpn lists the application protocols the server speaks, preferred
+	// first. A client offering none of them is refused.
+	pub alpn List<string>
+	pub minVersion Option<Version>
+	pub maxVersion Option<Version>
+	// groups are the key exchange groups accepted, preferred first.
+	pub groups List<Group>
+	// suites are the cipher suites accepted, preferred first.
+	pub suites List<CipherSuite>
+}
+
+// A TLS alert: why a connection is being closed.
+pub enum Alert {
+	CloseNotify
+	UnexpectedMessage
+	BadRecordMac
+	RecordOverflow
+	HandshakeFailure
+	BadCertificate
+	UnsupportedCertificate
+	CertificateRevoked
+	CertificateExpired
+	CertificateUnknown
+	IllegalParameter
+	UnknownCa
+	AccessDenied
+	DecodeError
+	DecryptError
+	ProtocolVersion
+	InsufficientSecurity
+	InternalError
+	InappropriateFallback
+	UserCanceled
+	MissingExtension
+	UnsupportedExtension
+	UnrecognizedName
+	CertificateRequired
+	NoApplicationProtocol
+	// Other: an alert this package doesn't name.
+	Other(u8)
+
+	fn code() u8 {
+		return match self {
+			CloseNotify => 0,
+			UnexpectedMessage => 10,
+			BadRecordMac => 20,
+			RecordOverflow => 22,
+			HandshakeFailure => 40,
+			BadCertificate => 42,
+			UnsupportedCertificate => 43,
+			CertificateRevoked => 44,
+			CertificateExpired => 45,
+			CertificateUnknown => 46,
+			IllegalParameter => 47,
+			UnknownCa => 48,
+			AccessDenied => 49,
+			DecodeError => 50,
+			DecryptError => 51,
+			ProtocolVersion => 70,
+			InsufficientSecurity => 71,
+			InternalError => 80,
+			InappropriateFallback => 86,
+			UserCanceled => 90,
+			MissingExtension => 109,
+			UnsupportedExtension => 110,
+			UnrecognizedName => 112,
+			CertificateRequired => 116,
+			NoApplicationProtocol => 120,
+			Other(c) => c,
+		}
+	}
+
+	pub fn string() string {
+		return match self {
+			CloseNotify => "close notify",
+			UnexpectedMessage => "unexpected message",
+			BadRecordMac => "bad record MAC",
+			RecordOverflow => "record overflow",
+			HandshakeFailure => "handshake failure",
+			BadCertificate => "bad certificate",
+			UnsupportedCertificate => "unsupported certificate",
+			CertificateRevoked => "revoked certificate",
+			CertificateExpired => "expired certificate",
+			CertificateUnknown => "unknown certificate",
+			IllegalParameter => "illegal parameter",
+			UnknownCa => "unknown certificate authority",
+			AccessDenied => "access denied",
+			DecodeError => "error decoding message",
+			DecryptError => "error decrypting message",
+			ProtocolVersion => "protocol version not supported",
+			InsufficientSecurity => "insufficient security level",
+			InternalError => "internal error",
+			InappropriateFallback => "inappropriate fallback",
+			UserCanceled => "user canceled",
+			MissingExtension => "missing extension",
+			UnsupportedExtension => "unsupported extension",
+			UnrecognizedName => "unrecognized name",
+			CertificateRequired => "certificate required",
+			NoApplicationProtocol => "no application protocol",
+			Other(c) => `alert(${c})`,
+		}
+	}
+}
+
+var namedAlerts = List<Alert>([
+	CloseNotify, UnexpectedMessage, BadRecordMac, RecordOverflow, HandshakeFailure,
+	BadCertificate, UnsupportedCertificate, CertificateRevoked, CertificateExpired,
+	CertificateUnknown, IllegalParameter, UnknownCa, AccessDenied, DecodeError, DecryptError,
+	ProtocolVersion, InsufficientSecurity, InternalError, InappropriateFallback, UserCanceled,
+	MissingExtension, UnsupportedExtension, UnrecognizedName, CertificateRequired,
+	NoApplicationProtocol,
+])
+
+fn alertOf(code u8) Alert { return namedAlerts.find(a => a.code() == code).unwrap(Other(code)) }
+
+// Why a TLS connection failed.
+pub enum Error {
+	// Io: the underlying connection failed.
+	Io(io.Error)
+	// Received: the peer sent a fatal alert.
+	Received(Alert)
+	// Sent: the peer broke the protocol, so this end sent it the alert.
+	Sent(alert Alert, reason string)
+	// BadCertificate: the peer's certificate isn't trusted for the
+	// connection.
+	BadCertificate(reason string)
+	// Closed: the connection was closed.
+	Closed
+
+	pub fn error() string {
+		return match self {
+			Io(e) => "tls: " + e.error(),
+			Received(a) => "tls: received alert: " + a.string(),
+			Sent(a, reason) => "tls: " + reason + " (sent alert: " + a.string() + ")",
+			BadCertificate(reason) => "tls: bad certificate: " + reason,
+			Closed => "tls: use of closed connection",
+		}
+	}
+
+	// alert is the alert to send the peer for the error.
+	fn alert() Option<Alert> {
+		return match self {
+			Sent(a, _) => Some(a),
+			BadCertificate => Some(Alert.BadCertificate),
+			_ => None,
+		}
+	}
+}
+
+// fail returns a Sent error: the alert goes to the peer as the handshake
+// or connection fails.
+fn fail<T any>(a Alert, reason string) Result<T, Error> { return Err(Error.Sent(a, reason)) }
+
+// A connection TLS runs over, such as a net.Conn.
+pub interface Transport {
+	read(buf List<u8>) Result<Option<int>, io.Error>
+	write(data List<u8>) Result<int, io.Error>
+	close()
+}
+
+// client returns a TLS client over conn. The handshake runs on the first
+// read or write, or on handshake.
+pub fn client(conn Transport, config ClientConfig) Conn {
+	return Conn(&State(conn: conn, isClient: true, clientConfig: config))
+}
+
+// server returns a TLS server over conn. The handshake runs on the first
+// read or write, or on handshake.
+pub fn server(conn Transport, config ServerConfig) Conn {
+	return Conn(&State(conn: conn, serverConfig: config))
+}
+
+// versionRange returns the lowest and highest version allowed by min and
+// max, or None if none is.
+fn versionRange(min Option<Version>, max Option<Version>) Option<(Version, Version)> {
+	val lo = min.unwrap(Version.Tls12)
+	val hi = max.unwrap(Version.Tls13)
+	if lo.code() > hi.code() {
+		return None
+	}
+	return Some((lo, hi))
+}

@@ -1,0 +1,465 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package tls
+
+// The connection and its record layer (RFC 8446 section 5, RFC 5246
+// section 6).
+
+import (
+	"gloss/sys"
+	"io"
+)
+
+// Record content types.
+const (
+	recordChangeCipherSpec = 20
+	recordAlert            = 21
+	recordHandshake        = 22
+	recordApplicationData  = 23
+)
+
+// The most plaintext a record carries.
+const maxPlaintext = 16384
+
+// A TLS connection over a Transport, from client or server. Reads and
+// writes may run in two tasks at once, but not two reads or two writes.
+pub struct Conn {
+	st *State
+
+	// handshake runs the handshake if it hasn't run. A failed handshake
+	// fails every later call too.
+	pub fn handshake() Result<void, Error> { return self.st.handshake() }
+
+	// read reads application data into buf: how many bytes, or None once
+	// the peer has closed the connection.
+	pub fn read(buf List<u8>) Result<Option<int>, io.Error> {
+		return self.st.read(buf).mapErr(ioError)
+	}
+
+	// write writes all of data, as one or more records.
+	pub fn write(data List<u8>) Result<int, io.Error> {
+		return self.st.write(data).mapErr(ioError)
+	}
+
+	// close sends close_notify, if the handshake is done, and closes the
+	// underlying connection.
+	pub fn close() { self.st.close() }
+
+	// version is the version negotiated, once the handshake is done.
+	pub fn version() Option<Version> {
+		return match self.st.done {
+			true => Some(self.st.version),
+			false => None,
+		}
+	}
+
+	// cipherSuite is the suite negotiated, once the handshake is done.
+	pub fn cipherSuite() Option<CipherSuite> {
+		return match self.st.done {
+			true => Some(self.st.suite),
+			false => None,
+		}
+	}
+
+	// alpn is the application protocol negotiated, or "" if none was.
+	pub fn alpn() string { return self.st.alpn }
+
+	// serverName is the name the client asked for (on a server) or
+	// checked (on a client).
+	pub fn serverName() string { return self.st.serverName }
+
+	// peerCertificates is the chain the peer sent, DER, the leaf first.
+	pub fn peerCertificates() List<List<u8>> { return self.st.peerChain }
+
+	// transport is the connection TLS runs over.
+	pub fn transport() Transport { return self.st.conn }
+}
+
+// ioError returns e as an io.Error, for Transport methods.
+fn ioError(e Error) io.Error {
+	if val Io(cause) = e {
+		return cause
+	}
+	return io.Error.Other(e)
+}
+
+// The state of a Conn.
+struct State {
+	conn         Transport
+	isClient     bool
+	clientConfig ClientConfig
+	serverConfig ServerConfig
+
+	// What was negotiated.
+	done       bool
+	version    Version
+	suite      CipherSuite
+	alpn       string
+	serverName string
+	peerChain  List<List<u8>>
+	// The TLS 1.3 schedule and traffic secrets, for KeyUpdate.
+	schedule  Schedule
+	inSecret  List<u8>
+	outSecret List<u8>
+
+	// The first failure, which every later call returns.
+	failure Option<Error>
+
+	// Reading.
+	in         Protection
+	raw        List<u8> // received, not yet a whole record
+	handshakes List<u8> // handshake bytes, not yet a whole message
+	appData    List<u8> // decrypted, not yet read
+	peerClosed bool
+
+	// Writing.
+	writing sys.Mutex
+	out     Protection
+	closed  bool
+
+	mut fn handshake() Result<void, Error> {
+		if self.done {
+			return Ok()
+		}
+		if val Some(e) = self.failure {
+			return Err(e)
+		}
+		val r = switch {
+		case self.isClient: clientHandshake(self)
+		default: serverHandshake(self)
+		}
+		if val Err(e) = r {
+			self.fatal(e)
+			return Err(e)
+		}
+		self.done = true
+		return Ok()
+	}
+
+	// fatal records the connection's failure, telling the peer why if
+	// the failure was this end's to report.
+	mut fn fatal(e Error) {
+		if self.failure.isSome() {
+			return
+		}
+		self.failure = Some(e)
+		if val Some(a) = e.alert() {
+			_ = self.sendAlert(a)
+		}
+	}
+
+	mut fn read(buf List<u8>) Result<Option<int>, Error> {
+		self.handshake()?
+		for len(self.appData) == 0 {
+			if self.peerClosed {
+				return Ok(None)
+			}
+			if val Some(e) = self.failure {
+				return Err(e)
+			}
+			if len(buf) == 0 {
+				return Ok(Some(0))
+			}
+			val r = self.readRecord()
+			if val Err(Io(io.Error.Closed)) = r {
+				// The transport ended without close_notify, between
+				// records.
+				self.peerClosed = true
+				return Ok(None)
+			}
+			if val Err(e) = r {
+				self.fatal(e)
+				return Err(e)
+			}
+			val kind, content = r.expect("checked")
+			var handled Result<void, Error> = Ok()
+			switch kind {
+			case recordApplicationData:
+				self.appData = content
+			case recordHandshake:
+				handled = self.postHandshake(content)
+			case recordAlert:
+				handled = self.receiveAlert(content)
+			default:
+				handled = fail(Alert.UnexpectedMessage, "unexpected record after the handshake")
+			}
+			if val Err(e) = handled {
+				if e == Error.Closed {
+					self.peerClosed = true
+					return Ok(None)
+				}
+				self.fatal(e)
+				return Err(e)
+			}
+		}
+		val n = copy(buf, self.appData)
+		self.appData = self.appData[n:]
+		return Ok(Some(n))
+	}
+
+	mut fn write(data List<u8>) Result<int, Error> {
+		self.handshake()?
+		if self.closed {
+			return Err(Error.Closed)
+		}
+		if val Some(e) = self.failure {
+			return Err(e)
+		}
+		self.writeRecord(recordApplicationData, data)?
+		return Ok(len(data))
+	}
+
+	mut fn close() {
+		if self.closed {
+			return
+		}
+		if self.done && self.failure.isNone() {
+			_ = self.sendAlert(Alert.CloseNotify)
+		}
+		self.closed = true
+		self.conn.close()
+	}
+
+	// postHandshake handles handshake messages after the handshake: TLS
+	// 1.3's NewSessionTicket (ignored: there's no resumption) and
+	// KeyUpdate.
+	mut fn postHandshake(content List<u8>) Result<void, Error> {
+		if self.version == Version.Tls12 {
+			return fail(Alert.UnexpectedMessage, "renegotiation is not supported")
+		}
+		self.handshakes = append(self.handshakes, ...content)
+		for len(self.handshakes) >= 4 {
+			val n = int(self.handshakes[1]) << 16 | int(self.handshakes[2]) << 8 | int(self.handshakes[3])
+			if len(self.handshakes) < 4 + n {
+				break
+			}
+			val kind = int(self.handshakes[0])
+			val body = self.handshakes[4:4 + n]
+			self.handshakes = self.handshakes[4 + n:]
+			if kind == typeNewSessionTicket && self.isClient {
+				continue
+			}
+			if kind != typeKeyUpdate || len(body) != 1 || body[0] > 1 {
+				return fail(Alert.UnexpectedMessage, "unexpected handshake message after the handshake")
+			}
+			if len(self.handshakes) > 0 {
+				return fail(Alert.UnexpectedMessage, "data after a KeyUpdate in its record")
+			}
+			self.inSecret = self.schedule.nextSecret(self.inSecret)
+			self.in = self.schedule.protection(self.inSecret)
+			if body[0] == 1 {
+				self.updateKeys(false)?
+			}
+		}
+		return Ok()
+	}
+
+	// updateKeys sends a KeyUpdate and changes to the next write keys.
+	mut fn updateKeys(requestUpdate bool) Result<void, Error> {
+		self.writing.lock()
+		defer self.writing.unlock()
+		self.writeRecordLocked(recordHandshake, keyUpdate(requestUpdate))?
+		self.outSecret = self.schedule.nextSecret(self.outSecret)
+		self.out = self.schedule.protection(self.outSecret)
+		return Ok()
+	}
+
+	// receiveAlert returns the error an alert record means: Closed for
+	// close_notify.
+	fn receiveAlert(content List<u8>) Result<void, Error> {
+		if len(content) != 2 {
+			return fail(Alert.DecodeError, "malformed alert")
+		}
+		val a = alertOf(content[1])
+		if a == Alert.CloseNotify {
+			return Err(Error.Closed)
+		}
+		// TLS 1.2 warnings (other than user_canceled's companions) are
+		// fatal here too: renegotiation and the like aren't supported.
+		if content[0] == 1 && a == Alert.UserCanceled {
+			return Ok()
+		}
+		return Err(Error.Received(a))
+	}
+
+	// Record reading.
+
+	// fill reads from the transport until n bytes are buffered.
+	mut fn fill(n int) Result<void, Error> {
+		for len(self.raw) < n {
+			var buf = make(List<u8>, max(n - len(self.raw), 4096))
+			match self.conn.read(buf) {
+				Ok(Some(k)) => self.raw = append(self.raw, ...buf[:k])
+				Ok(None) => {
+					if len(self.raw) == 0 {
+						return Err(Error.Io(io.Error.Closed))
+					}
+					return Err(Error.Io(io.Error.UnexpectedEnd))
+				}
+				Err(e) => return Err(Error.Io(e))
+			}
+		}
+		return Ok()
+	}
+
+	// readRecord returns the next record's type and content, decrypted.
+	mut fn readRecord() Result<(int, List<u8>), Error> {
+		self.fill(5)?
+		val kind = int(self.raw[0])
+		val length = int(self.raw[3]) << 8 | int(self.raw[4])
+		if kind < recordChangeCipherSpec || kind > recordApplicationData {
+			return fail(Alert.UnexpectedMessage, "not a TLS record")
+		}
+		if self.raw[1] != 3 {
+			return fail(Alert.ProtocolVersion, "unsupported record version")
+		}
+		if length > maxPlaintext + 2048 {
+			return fail(Alert.RecordOverflow, "record too large")
+		}
+		self.fill(5 + length)?
+		val payload = self.raw[5:5 + length]
+		self.raw = self.raw[5 + length:]
+		// TLS 1.3 peers may send an unprotected change_cipher_spec during
+		// the handshake, for middleboxes (RFC 8446 appendix D.4).
+		if kind == recordChangeCipherSpec && self.version == Version.Tls13 {
+			return Ok((kind, payload))
+		}
+		if self.in.encrypted() && self.version == Version.Tls13 && kind != recordApplicationData {
+			return fail(Alert.UnexpectedMessage, "unprotected record after keys changed")
+		}
+		match self.in.open(kind, payload) {
+			Some((k, content)) => {
+				if k < 0 {
+					return fail(Alert.UnexpectedMessage, "record with no content type")
+				}
+				if len(content) > maxPlaintext {
+					return fail(Alert.RecordOverflow, "record plaintext too large")
+				}
+				return Ok((k, content))
+			}
+			None => return fail(Alert.BadRecordMac, "record failed to authenticate")
+		}
+	}
+
+	// readMessage returns the next handshake message during the handshake:
+	// its type, body and whole encoding (for the transcript).
+	mut fn readMessage() Result<(int, List<u8>, List<u8>), Error> {
+		for {
+			if len(self.handshakes) >= 4 {
+				val n = int(self.handshakes[1]) << 16 | int(self.handshakes[2]) << 8 | int(self.handshakes[3])
+				if n > 65536 {
+					return fail(Alert.RecordOverflow, "handshake message too large")
+				}
+				if len(self.handshakes) >= 4 + n {
+					val msg = self.handshakes[:4 + n]
+					self.handshakes = self.handshakes[4 + n:]
+					return Ok((int(msg[0]), msg[4:], msg))
+				}
+			}
+			val kind, content = self.readRecord()?
+			switch kind {
+			case recordHandshake:
+				if len(content) == 0 {
+					return fail(Alert.UnexpectedMessage, "empty handshake record")
+				}
+				self.handshakes = append(self.handshakes, ...content)
+			case recordChangeCipherSpec:
+				if self.version != Version.Tls13 || len(content) != 1 || content[0] != 1 {
+					return fail(Alert.UnexpectedMessage, "unexpected change_cipher_spec")
+				}
+			case recordAlert:
+				self.receiveAlert(content)?
+			default:
+				return fail(Alert.UnexpectedMessage, "unexpected record during the handshake")
+			}
+		}
+	}
+
+	// expect returns the body and encoding of the next handshake message,
+	// which must be of type kind.
+	mut fn expect(kind int) Result<(List<u8>, List<u8>), Error> {
+		val k, body, msg = self.readMessage()?
+		if k != kind {
+			return fail(Alert.UnexpectedMessage, `expected handshake message ${kind}, got ${k}`)
+		}
+		return Ok((body, msg))
+	}
+
+	// readChangeCipherSpec reads TLS 1.2's change_cipher_spec.
+	mut fn readChangeCipherSpec() Result<void, Error> {
+		if len(self.handshakes) > 0 {
+			return fail(Alert.UnexpectedMessage, "change_cipher_spec inside a handshake message")
+		}
+		val kind, content = self.readRecord()?
+		if kind == recordAlert {
+			self.receiveAlert(content)?
+		}
+		if kind != recordChangeCipherSpec || len(content) != 1 || content[0] != 1 {
+			return fail(Alert.UnexpectedMessage, "expected change_cipher_spec")
+		}
+		return Ok()
+	}
+
+	// setIn changes the keys records are read with, which must be at a
+	// message boundary.
+	mut fn setIn(p Protection) Result<void, Error> {
+		if len(self.handshakes) > 0 {
+			return fail(Alert.UnexpectedMessage, "handshake message spans a key change")
+		}
+		self.in = p
+		return Ok()
+	}
+
+	// Record writing.
+
+	mut fn writeRecord(kind int, data List<u8>) Result<void, Error> {
+		self.writing.lock()
+		defer self.writing.unlock()
+		return self.writeRecordLocked(kind, data)
+	}
+
+	mut fn writeRecordLocked(kind int, data List<u8>) Result<void, Error> {
+		var rest = data
+		var out List<u8>
+		for {
+			val n = min(len(rest), maxPlaintext)
+			val payload = self.out.seal(kind, rest[:n])
+			val outer = switch {
+			case self.out.encrypted() && self.out.version == Version.Tls13: recordApplicationData
+			default: kind
+			}
+			// The first ClientHello goes in a TLS 1.0 record, for old
+			// servers (RFC 8446 section 5.1).
+			val minor = switch {
+			case kind == recordHandshake && len(data) > 0 && data[0] == typeClientHello: 1
+			default: 3
+			}
+			out = append(out, u8(outer), 3, u8(minor), u8(len(payload) >> 8), u8(len(payload)))
+			out = append(out, ...payload)
+			rest = rest[n:]
+			if len(rest) == 0 {
+				break
+			}
+		}
+		if val Err(e) = self.conn.write(out) {
+			return Err(Error.Io(e))
+		}
+		return Ok()
+	}
+
+	mut fn sendAlert(a Alert) Result<void, Error> {
+		val level = switch {
+		case a == Alert.CloseNotify || a == Alert.UserCanceled: 1
+		default: 2
+		}
+		return self.writeRecord(recordAlert, [u8(level), a.code()])
+	}
+
+	// sendChangeCipherSpec sends a change_cipher_spec: TLS 1.2's, or TLS
+	// 1.3's for middleboxes.
+	mut fn sendChangeCipherSpec() Result<void, Error> {
+		return self.writeRecord(recordChangeCipherSpec, [1])
+	}
+}
