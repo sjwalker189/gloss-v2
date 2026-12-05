@@ -263,6 +263,11 @@ val head = text.trim((process.run("git", "rev-parse", "HEAD")?).stdout)
 http.serve(http.Router().get("/users/:id", getUser), port: os.envInt("PORT")? ?? 8080)
 ```
 
+The 1.0 compatibility promise covers the packages' pub names, except
+those beginning `Gloss_`: they are compiler and toolchain hooks (the calls
+foreign blocks, export fns and the test runner compile to), which
+`glosstool doc` and the reference leave out and which may change.
+
 `import "P"` imports `gloss/std/P`. Below the library is the runtime
 layer (`runtime`, `reflect`, `sync`, `syscall`, `strconv`, `math`,
 `unicode`, ...), which `import "golang/P"` names with Go's API. No other
