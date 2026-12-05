@@ -1,0 +1,401 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package check
+
+// Narrowing ?*T: a pointer that may be absent is *T where a test against
+// None says it is there, so it is used without unwrapping, and the
+// unwrapping costs what Go's nil check did (it is the Option's payload,
+// a plain pointer).
+//
+//	if p != None { p.v }            // p is *T in the then block
+//	if p == None { return }; p.v    // and after the if, for the rest of the block
+//	for p != None { p.v; p = p.next }
+//	p != None && p.v > 0            // and on the right of &&
+//
+// A path is a local (p) or a selector path from one (self.next, p.a.b).
+// Reads of a narrowed path are *T; writes to it end its narrowing, as a
+// call or any store through memory ends every selector path's (it may
+// change the field). A loop ends, as it starts, the narrowing of what it
+// assigns anywhere in it; a closure starts with nothing narrowed, and a
+// name a closure assigns is never narrowed.
+
+import (
+	"../ast"
+	"../cst"
+	"../types"
+	"internal/strings"
+)
+
+// A NilNarrowing is a narrowed path: the *T its reads have, and the
+// object it starts at (a variable shadowing it isn't narrowed).
+struct NilNarrowing {
+	typ  types.Type
+	root types.Object
+}
+
+// NilSaved is the narrowing state around a function's body.
+struct NilSaved {
+	narrow       Map<string, NilNarrowing>
+	unnarrowable Map<string, bool>
+	guards       List<string>
+}
+
+// pathKey returns the text of a path, a name or a selector path from
+// one (p, self.next), or None.
+fn pathKey(e ast.Expr) ?string {
+	match e {
+		Name(n) => {
+			if val Some(t) = n.name() {
+				return Some(t.text())
+			}
+		},
+		Field(f) => {
+			if f.isOptional() {
+				return None
+			}
+			if val Some(b) = f.base() {
+				if val Some(k) = pathKey(b) {
+					if val Some(t) = f.field() {
+						return Some(k + "." + t.text())
+					}
+				}
+			}
+		},
+		Paren(p) => {
+			if val Some(x) = p.inner() {
+				return pathKey(x)
+			}
+		},
+		_ => {},
+	}
+	return None
+}
+
+fn isNoneExpr(e ast.Expr) bool {
+	return strings.trimSpace(e.syntax().text()) == "None"
+}
+
+// effectsIn adds to names the names the subtree assigns, and reports
+// whether it calls anything or stores through memory (x.f = v, *p = v).
+fn effectsIn(n cst.Node, names Map<string, bool>) bool {
+	var mem = false
+	for c in n.children() {
+		if c.kind() == cst.NodeKind.AssignStmt {
+			if val Some(ast.Stmt.Assign(a)) = ast.stmt(c) {
+				for t in a.targets() {
+					if val ast.Expr.Name(nm) = t {
+						if val Some(tok) = nm.name() {
+							names[tok.text()] = true
+							continue
+						}
+					}
+					mem = true
+				}
+			}
+		} else if c.kind() == cst.NodeKind.CallExpr {
+			mem = true
+		}
+		if effectsIn(c, names) {
+			mem = true
+		}
+	}
+	return mem
+}
+
+extend Checker {
+	// nilNarrowed returns x, the value of e, as its narrowed type if e is
+	// a narrowed path read here.
+	mut fn nilNarrowed(e ast.Expr, x Operand) Operand {
+		if len(self.nilNarrow) == 0 || !x.isValid() {
+			return x
+		}
+		match e {
+			Name(_) | Field(_) => {},
+			_ => return x,
+		}
+		val start = e.syntax().start()
+		val end = e.syntax().end()
+		// The target of an assignment, and the operand of &, are the
+		// Option.
+		if self.storeEnd != 0 && start == self.storeAt && end == self.storeEnd || start == self.addrStart && end == self.addrEnd {
+			return x
+		}
+		val k = pathKey(e)
+		if val None = k {
+			return x
+		}
+		val n = self.nilNarrow.get(must(k))
+		if val None = n {
+			return x
+		}
+		val nn = must(n)
+		if !self.rootIs(e, nn.root) {
+			return x
+		}
+		if self.recording {
+			self.info.narrowed.set(self.keyOf(e.syntax()), x.typ)
+		}
+		var y = x
+		y.typ = nn.typ
+		return y
+	}
+
+	// rootIs reports whether the path e starts at the object o.
+	mut fn rootIs(e ast.Expr, o types.Object) bool {
+		if val Some((_, ro)) = self.scope.lookupParent(rootName(e)) {
+			return ro == o
+		}
+		return false
+	}
+
+	// nilTests returns the ?*T paths the condition c tests against None.
+	// With some: the X of each X != None in an && chain (c true says each
+	// is there). Without: the X of each X == None in an || chain (c
+	// false says each is there). A selector path counts only if c calls
+	// nothing, which could change it after the test.
+	mut fn nilTests(c ast.Expr, some bool) List<(string, NilNarrowing)> {
+		val out = self.nilTests0(c, some)
+		if len(out) == 0 || !out.any(kn => strings.contains(kn.0, ".")) {
+			return out
+		}
+		var names Map<string, bool> = {}
+		if !effectsIn(c.syntax(), names) {
+			return out
+		}
+		return out.filter(kn => !strings.contains(kn.0, ".")).collect()
+	}
+
+	mut fn nilTests0(c ast.Expr, some bool) List<(string, NilNarrowing)> {
+		var out List<(string, NilNarrowing)> = []
+		match c {
+			Paren(p) => {
+				if val Some(x) = p.inner() {
+					out.push(...self.nilTests0(x, some))
+				}
+			},
+			Binary(b) => {
+				var op = ""
+				if val Some(t) = b.op() {
+					op = t.text()
+				}
+				val chain = switch { case some: "&&"; default: "||" }
+				val cmp = switch { case some: "!="; default: "==" }
+				if val Some(l) = b.lhs() {
+					if val Some(r) = b.rhs() {
+						if op == chain {
+							out.push(...self.nilTests0(l, some))
+							out.push(...self.nilTests0(r, some))
+						} else if op == cmp {
+							if isNoneExpr(r) {
+								if val Some(kn) = self.nilNarrowingOf(l) {
+									out.push(kn)
+								}
+							} else if isNoneExpr(l) {
+								if val Some(kn) = self.nilNarrowingOf(r) {
+									out.push(kn)
+								}
+							}
+						}
+					}
+				}
+			},
+			_ => {},
+		}
+		return out
+	}
+
+	// nilNarrowingOf returns the narrowing of the path e if it is a ?*T.
+	mut fn nilNarrowingOf(e ast.Expr) ?(string, NilNarrowing) {
+		val k = pathKey(e)
+		if val None = k {
+			return None
+		}
+		val root = rootName(e)
+		if self.unnarrowable[root] {
+			return None
+		}
+		val tm = self.info.types.get(self.keyOf(e.syntax()))
+		if val None = tm {
+			return None
+		}
+		val t = must(tm).typ
+		if !types.isOption(t) {
+			return None
+		}
+		val elem = self.optionElem(t)
+		if val None = elem {
+			return None
+		}
+		if !types.isPointer(must(elem)) {
+			return None
+		}
+		if val Some((_, o)) = self.scope.lookupParent(root) {
+			return Some((must(k), NilNarrowing(typ: must(elem), root: o)))
+		}
+		return None
+	}
+
+	// narrowNil narrows the paths; it returns the ones it added (not
+	// those narrowed already), for unnarrowNil.
+	mut fn narrowNil(ns List<(string, NilNarrowing)>) List<string> {
+		var added List<string> = []
+		for kn in ns {
+			if val None = self.nilNarrow.get(kn.0) {
+				self.nilNarrow[kn.0] = kn.1
+				added.push(kn.0)
+			}
+		}
+		return added
+	}
+
+	mut fn unnarrowNil(added List<string>) {
+		for k in added {
+			delete(self.nilNarrow, k)
+		}
+	}
+
+	// killNilName ends the narrowing of the name and the paths from it.
+	mut fn killNilName(name string) {
+		if self.closureDepth > 0 {
+			self.closureAssigns[name] = true
+		}
+		if len(self.nilNarrow) == 0 {
+			return
+		}
+		var dead List<string> = []
+		for k, _ in self.nilNarrow {
+			if k == name || strings.hasPrefix(k, name + ".") {
+				dead.push(k)
+			}
+		}
+		self.unnarrowNil(dead)
+	}
+
+	// killNilSelectors ends the narrowing of every selector path: a call,
+	// or a store through memory, may change any field.
+	mut fn killNilSelectors() {
+		if len(self.nilNarrow) == 0 {
+			return
+		}
+		var dead List<string> = []
+		for k, _ in self.nilNarrow {
+			if strings.contains(k, ".") {
+				dead.push(k)
+			}
+		}
+		self.unnarrowNil(dead)
+	}
+
+	// assignEffects ends the narrowings an assignment to t ends.
+	mut fn assignEffects(t ast.Expr) {
+		if val ast.Expr.Name(n) = t {
+			if val Some(tok) = n.name() {
+				self.killNilName(tok.text())
+				return
+			}
+		}
+		self.killNilSelectors()
+	}
+
+	// callEffects ends the narrowings a call may end: a conversion, and a
+	// builtin that changes no memory, end none.
+	mut fn callEffects(c ast.CallExpr) {
+		if len(self.nilNarrow) == 0 {
+			return
+		}
+		if val Some(callee) = c.callee() {
+			if val Some(tm) = self.info.types.get(self.keyOf(callee.syntax())) {
+				if tm.mode == Mode.TypeExpr {
+					return
+				}
+				if tm.mode == Mode.BuiltinMode {
+					switch strings.trimSpace(callee.syntax().text()) {
+					case "len", "cap", "min", "max", "print", "println", "unsafe.sizeof", "unsafe.alignof", "unsafe.offsetof", "unsafe.add", "unsafe.slice", "unsafe.string", "unsafe.stringData", "unsafe.sliceData":
+						return
+					}
+				}
+			}
+		}
+		self.killNilSelectors()
+	}
+
+	// loopEffects ends, as a loop starts, the narrowings of what it
+	// changes anywhere in it.
+	mut fn loopEffects(loop cst.Node) {
+		if len(self.nilNarrow) == 0 {
+			return
+		}
+		var names Map<string, bool> = {}
+		val mem = effectsIn(loop, names)
+		for name, _ in names {
+			self.killNilName(name)
+		}
+		if mem {
+			self.killNilSelectors()
+		}
+	}
+
+	// closureStart starts checking a closure's body: nothing is narrowed
+	// in it. closureEnd ends it: the names it assigns are never narrowed
+	// again in the function.
+	mut fn closureStart() NilSaved {
+		val saved = NilSaved(narrow: self.nilNarrow, unnarrowable: self.unnarrowable, guards: self.nilGuards)
+		self.nilNarrow = {}
+		self.nilGuards = nil
+		self.closureDepth++
+		return saved
+	}
+
+	mut fn closureEnd(saved NilSaved) {
+		self.closureDepth--
+		self.nilNarrow = saved.narrow
+		self.nilGuards = saved.guards
+		if self.closureDepth == 0 {
+			for name, _ in self.closureAssigns {
+				self.unnarrowable[name] = true
+				self.killNilName(name)
+			}
+			self.closureAssigns = {}
+		}
+	}
+
+	// funcStart starts checking a declared function's body, with nothing
+	// narrowed; funcEnd ends it.
+	mut fn funcStart() NilSaved {
+		val saved = NilSaved(narrow: self.nilNarrow, unnarrowable: self.unnarrowable, guards: self.nilGuards)
+		self.nilNarrow = {}
+		self.unnarrowable = {}
+		self.nilGuards = nil
+		return saved
+	}
+
+	mut fn funcEnd(saved NilSaved) {
+		self.nilNarrow = saved.narrow
+		self.unnarrowable = saved.unnarrowable
+		self.nilGuards = saved.guards
+	}
+
+	// postNarrowing returns the narrowings of a loop's condition that
+	// hold in its post statement, which runs after the body: those of
+	// paths the body doesn't change.
+	mut fn postNarrowing(f ast.ForStmt, cond List<(string, NilNarrowing)>) List<(string, NilNarrowing)> {
+		if len(cond) == 0 {
+			return cond
+		}
+		var names Map<string, bool> = {}
+		var mem = false
+		if val Some(b) = f.body() {
+			mem = effectsIn(b.syntax(), names)
+		}
+		var out List<(string, NilNarrowing)> = []
+		for kn in cond {
+			val root = strings.split(kn.0, ".")[0]
+			if !names[root] && (!mem || !strings.contains(kn.0, ".")) {
+				out.push(kn)
+			}
+		}
+		return out
+	}
+}

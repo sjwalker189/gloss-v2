@@ -89,7 +89,14 @@ self-host check and the bootstrap check.
    left to step 7: nearly all are structs with pointer fields.
 5. Compiler: `?*T` narrows on `== None` and `!= None`, for locals and
    for selector paths with no write or call between the test and the
-   use, as union narrowing does. LSP and docs too.
+   use. Done (check/narrow.gl): the then block of `p != None`, the
+   else of `p == None`, after `if p == None { return }`, the body and
+   post statement of `for p != None`, the right of `&&` and `||`. A
+   narrowed read is the Option's payload (unified writes it so), not a
+   new variable, so `p = p.next` assigns the Option. An assignment to
+   p ends it; a call or a store ends every selector path's; a loop
+   ends, as it starts, what it assigns; a closure's body starts with
+   nothing narrowed, and a name a closure assigns is never narrowed.
 6. **A bootstrap release (the user's).** The bootstrap compiler builds
    the runtime, so the runtime can't use narrowing before one exists.
 7. Nil pointers to `?*T`, package by package: internal/runtime first,
