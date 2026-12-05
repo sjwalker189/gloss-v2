@@ -69,9 +69,11 @@ self-host check and the bootstrap check.
    after a runtime edit, run a program before installing, since a loop
    that never exits hangs the toolchain at startup); `new` (done: `&T()`,
    and `&(&cell<T>(v: x)).v` for a value that is not a struct, since the
-   runtime allocates only explicitly); then struct embedding, channel
-   and `go` uses, assignments to receivers, and types with no zero
-   value.
+   runtime allocates only explicitly); complex numbers (done: the
+   helpers the compiler calls for the toolchain's library take a
+   complex value's parts, passed as the value is); then struct
+   embedding, channel and `go` uses, assignments to receivers, and
+   types with no zero value.
 5. Compiler: `?*T` narrows on `== None` and `!= None`, for locals and
    for selector paths with no write or call between the test and the
    use, as union narrowing does. LSP and docs too.
