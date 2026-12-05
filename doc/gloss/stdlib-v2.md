@@ -90,8 +90,7 @@ across packages (below).
   since methods can't be added to `testing.T`; `test.eqOk`, `eqErr` and
   `eqSome` exist because `Ok(42)` alone can't infer its error type.
 - `http.html` takes the page as text (ui/html's renderToString makes it),
-  so http doesn't depend on ui; `http.clientFor` and `http.newRequest`
-  (default arguments are lost on a function named like a type, below).
+  so http doesn't depend on ui.
 - `crypto` uses PBKDF2-SHA256 (600,000 rounds) and AES-256-GCM, which the
   base layer has, rather than argon2id and XChaCha20-Poly1305.
 - `sql` has no drivers: the tree has neither cgo nor a pure driver.

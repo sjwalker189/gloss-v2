@@ -42,10 +42,6 @@ import (
 	"url"
 )
 
-pub const (
-	StatusOk = 200
-)
-
 // An Error is a failed request: its status code and a message for the
 // client. Handlers return them; client calls return them for failures.
 pub enum Error {
@@ -56,7 +52,7 @@ pub enum Error {
 	// Timeout: the deadline passed (a 504).
 	Timeout
 	// Io: the connection failed (a 502 for a client, 500 for a server).
-	Io(cause error)
+	Io(cause io.Error)
 
 	// status returns the error's status code.
 	pub fn status() int {
@@ -68,6 +64,7 @@ pub enum Error {
 		}
 	}
 
+	// error describes the error, with its status code.
 	pub fn error() string {
 		return match self {
 			Status(code, message) => txt.fromInt(i64(code)) + " " + message,
@@ -83,6 +80,15 @@ pub enum Error {
 			Decode(cause) => cause.error(),
 			Timeout => "timed out",
 			Io(_) => "internal error",
+		}
+	}
+
+	// unwrap returns the failure a Decode or Io error wraps.
+	pub fn unwrap() Option<error> {
+		return match self {
+			Decode(cause) => Some<error>(cause),
+			Io(cause) => Some<error>(cause),
+			_ => None,
 		}
 	}
 }
@@ -119,7 +125,7 @@ pub struct Request {
 	pub url     url.Url
 	pub headers Headers
 	// remote is the client's address.
-	pub remote string
+	pub remote net.Address
 	body   *BodyReader
 	vars   Map<string, string>
 
@@ -265,8 +271,13 @@ pub enum Body {
 	// Chunks: the body as it is made, for long or slow responses.
 	Chunks(stream Stream<Bytes, Error>)
 	// Upgrade: the connection, taken over by another protocol after the
-	// response's header (a WebSocket).
-	Upgrade(run fn(conn net.Conn, reader io.BufferedReader))
+	// response's header (a WebSocket; upgrade makes one).
+	Upgrade(takeover Takeover)
+}
+
+// A Takeover is what runs on a connection after an Upgrade response.
+pub struct Takeover {
+	run fn(conn net.Conn, reader io.BufferedReader)
 }
 
 // A server-sent event.
@@ -275,8 +286,8 @@ pub struct Event {
 	pub data string
 	pub id   string
 
-	// named returns the event with a name (the event field).
-	pub fn named(name string) Event {
+	// withName returns the event with a name (the event field).
+	pub fn withName(name string) Event {
 		var e = self
 		e.name = name
 		return e
@@ -331,33 +342,36 @@ pub fn cookie(name string, value string, maxAge time.Duration = 0) Cookie {
 
 // A response.
 pub struct Response {
-	pub status  i16
+	// status is the status code: 200, 404.
+	pub status  int
+	// headers are the response's header fields.
 	pub headers Headers
+	// body is what follows the header.
 	pub body    Body
 
-	// header returns the response with the header field name set.
-	pub fn header(name string, value string) Response {
+	// withHeader returns the response with the header field name set.
+	pub fn withHeader(name string, value string) Response {
 		var r = self
 		r.headers = self.headers.with(name, value)
 		return r
 	}
 
 	// withStatus returns the response with another status code.
-	pub fn withStatus(code i16) Response {
+	pub fn withStatus(code int) Response {
 		var r = self
 		r.status = code
 		return r
 	}
 
-	// cookie returns the response setting the cookie c.
-	pub fn cookie(c Cookie) Response {
+	// withCookie returns the response setting the cookie c.
+	pub fn withCookie(c Cookie) Response {
 		var r = self
 		r.headers = self.headers.adding("Set-Cookie", c.string())
 		return r
 	}
 }
 
-fn response(status i16, contentType string, body Body) Response {
+fn response(status int, contentType string, body Body) Response {
 	var h = Headers([])
 	if contentType != "" {
 		h = h.with("Content-Type", contentType)
@@ -365,8 +379,8 @@ fn response(status i16, contentType string, body Body) Response {
 	return Response(status: status, headers: h, body: body)
 }
 
-// json returns a 200 response of v as JSON.
-pub fn json<T any>(v T, status i16 = StatusOk) Response {
+// json returns a response of v as JSON, a 200 unless status says.
+pub fn json<T any>(v T, status int = 200) Response {
 	return response(status, "application/json", Body.Text(jsonfmt.encode(v)))
 }
 
@@ -390,7 +404,7 @@ pub fn file(path string, download bool = false) Response { return response(200, 
 // or a 301 if permanent.
 pub fn redirect(to string, permanent bool = false) Response {
 	val r = response(switch { case permanent: 301; default: 302 }, "", Body.Empty)
-	return r.header("Location", to)
+	return r.withHeader("Location", to)
 }
 
 // noContent returns a 204 response.
@@ -408,7 +422,7 @@ pub fn chunks(s Stream<Bytes, Error>, contentType string = "application/octet-st
 // Serving
 
 // The key of the request ID in the context's values.
-pub struct RequestIdKey {}
+struct RequestIdKey {}
 
 // requestId returns the ID of the request being handled, if any.
 pub fn requestId() Option<string> {
@@ -620,7 +634,7 @@ fn serveRequest(srv *Server, conn net.Conn, br io.BufferedReader, head Head) boo
 	if txt.toLower(h.get("Expect").unwrap("")) == "100-continue" && !body.done {
 		_ = conn.write(List<u8>("HTTP/1.1 100 Continue\r\n\r\n"))
 	}
-	val req = Request(method: method, url: u, headers: h, remote: conn.remote().string(), body: body, vars: make(Map<string, string>))
+	val req = Request(method: method, url: u, headers: h, remote: conn.remote(), body: body, vars: make(Map<string, string>))
 	val res = handle(srv, req)
 	// What the handler didn't read of the body is dropped, if it is small.
 	if !body.done && !body.drain(256 << 10) {
@@ -663,9 +677,9 @@ fn errorResponse(req Request, e Error) Response {
 		log.error("request failed", ("path", req.url.path), ("error", cause.error()))
 	}
 	if txt.contains(req.headers.get("Accept").unwrap(""), "application/json") {
-		return response(i16(e.status()), "application/json", Body.Text(jsonfmt.encode(Map<string, string>({"error": e.message()})) + "\n"))
+		return response(e.status(), "application/json", Body.Text(jsonfmt.encode(Map<string, string>({"error": e.message()})) + "\n"))
 	}
-	return response(i16(e.status()), "text/plain; charset=utf-8", Body.Text(e.message() + "\n"))
+	return response(e.status(), "text/plain; charset=utf-8", Body.Text(e.message() + "\n"))
 }
 
 // writeResponse writes res: whether the connection stays open.
@@ -736,11 +750,11 @@ fn writeResponse(conn net.Conn, br io.BufferedReader, req Request, res Response,
 			}
 			return conn.write(List<u8>(lastChunk)).isOk() && keep
 		},
-		Upgrade(run) => {
+		Upgrade(takeover) => {
 			if !send(conn, status, h, true, List<u8>("")) {
 				return false
 			}
-			run(conn, br)
+			takeover.run(conn, br)
 			return false
 		},
 	}
