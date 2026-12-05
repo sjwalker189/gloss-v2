@@ -759,7 +759,7 @@ fn main() {
   	a.clickText("Click me")
   	a.settle()
   	if val None = a.find("Clicked 1 times") {
-  		t.fatalf("the count didn't change")
+  		t.fatal("the count didn't change")
   	}
   	guitest.golden(t, "testdata", "counter", app, 420, 300)
   }
