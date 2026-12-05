@@ -306,7 +306,8 @@ earlier syntax: `glosstool v1` then brings it up to date).
   `test/gloss` and `doc/byexample`).
 - `fmt` prints Gloss values as Gloss writes them: `Shape.Rect(w: 2, h: 3)`,
   `(1, "a")` as `(1, a)`, a union as the value it holds, `void()`, and
-  `Ok()` for `Ok(void())`; `%#v` keeps Go's form. `%T` writes type names
+  `Ok()` for `Ok(void())`; `%#v` writes Gloss literals (`Point(x: 1, y: 2)`,
+  `[1, 2]`, `{"a": 1}`, or a `Debug` value's `debugString()`). `%T` writes type names
   in Gloss syntax: `main.Stack<int>`, `Map<string, int>`, `List<u8>`, `fn(int) bool`.
 - `glosstool port` translates a Go package to Gloss v1, and `glosstool v1`
   migrates Gloss written before v1.
@@ -397,9 +398,9 @@ earlier syntax: `glosstool v1` then brings it up to date).
 - Error messages print
   constructions as composite literals in some messages; expressions
   quoted in messages print map types Go's way (`map[K]V`).
-- `reflect` and `%#v` name types Go's way, with square brackets:
-  `main.Stack[int]`. (`%T` writes `main.Stack<int>`, and `inspect` leaves
-  type arguments out.)
+- `reflect` names types Go's way, with square brackets:
+  `main.Stack[int]`. (`%T` and `%#v` write `main.Stack<int>`, and
+  `inspect` leaves type arguments out.)
 - Generic struct types can't infer their type arguments from a
   constructor's fields: `Pair<int, string>(a: 1, b: "x")`.
 - A list or map literal passed to a generic function takes its type from
