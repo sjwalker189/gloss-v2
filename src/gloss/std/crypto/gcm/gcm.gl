@@ -6,8 +6,8 @@
 // message and authenticates it and associated data together:
 //
 //	val g = gcm.withKey(key)?                      // a 16-, 24- or 32-byte AES key
-//	val sealed = g.seal(nonce, plaintext, header)  // ciphertext and 16-byte tag
-//	val plain = g.open(nonce, sealed, header)?     // or AuthError if changed
+//	val sealed = g.seal(nonce, plaintext, header)? // ciphertext and 16-byte tag
+//	val plain = g.open(nonce, sealed, header)?     // or Error.Auth if changed
 //
 // A nonce must never be used twice with the same key: random 12-byte
 // nonces are safe for about 2³² messages per key.
@@ -25,45 +25,64 @@ pub const NonceSize = 12
 // The length of the authentication tag in bytes.
 pub const TagSize = 16
 
-// open was given data that was changed, or sealed with a different key,
-// nonce or associated data.
-pub struct AuthError {
-	pub fn error() string { return "gcm: message authentication failed" }
+// Why AES-GCM couldn't be made or used.
+pub enum Error {
+	// KeySize: the key was size bytes, not 16, 24 or 32.
+	KeySize(size int)
+	// NonceSize: seal was given a nonce of size bytes, not NonceSize.
+	NonceSize(size int)
+	// Auth: open was given data that was changed, or sealed with a
+	// different key, nonce or associated data.
+	Auth
+
+	// error describes the error.
+	pub fn error() string {
+		return match self {
+			KeySize(n) => `gcm: a key is 16, 24 or 32 bytes, not ${n}`,
+			NonceSize(n) => `gcm: a nonce is 12 bytes, not ${n}`,
+			Auth => "gcm: message authentication failed",
+		}
+	}
 }
 
 // withKey returns AES-GCM with key, a 16-, 24- or 32-byte AES key.
-pub fn withKey(key List<u8>) Result<Gcm, aes.KeySizeError> {
-	return Ok(withCipher(aes.cipher(key)?))
+pub fn withKey(key List<u8>) Result<Aead, Error> {
+	return match aes.withKey(key) {
+		Ok(c) => Ok(withCipher(c)),
+		Err(KeySize(n)) => Err(Error.KeySize(n)),
+	}
 }
 
 // withCipher returns GCM with the AES cipher c.
-pub fn withCipher(c aes.Cipher) Gcm {
+pub fn withCipher(c aes.Cipher) Aead {
 	var h Array<u8, 16>
 	c.encrypt(h[:], h[:])
-	return Gcm(cipher: c, key: ghashKey(h))
+	return Aead(cipher: c, key: ghashKey(h))
 }
 
 // GCM with an AES key (from withKey or withCipher).
-pub struct Gcm {
+pub struct Aead {
 	cipher aes.Cipher
 	key    GhashKey
 
+	// nonceSize is the length of a nonce in bytes: NonceSize.
 	pub fn nonceSize() int { return NonceSize }
 
+	// overhead is how much longer sealing makes a message: TagSize.
 	pub fn overhead() int { return TagSize }
 
-	// seal encrypts and authenticates plaintext, and authenticates data,
-	// and returns the ciphertext followed by the tag. nonce is usually
-	// nonceSize bytes, and must not be empty.
-	pub fn seal(nonce List<u8>, plaintext List<u8>, data List<u8>) List<u8> {
-		return self.appendSeal([], nonce, plaintext, data)
+	// seal encrypts and authenticates plaintext, and authenticates aad
+	// (associated data, often empty), and returns the ciphertext followed
+	// by the tag. nonce is NonceSize bytes.
+	pub fn seal(nonce List<u8>, plaintext List<u8>, aad List<u8>) Result<Bytes, Error> {
+		return Ok(Bytes(self.appendSeal([], nonce, plaintext, aad)?))
 	}
 
 	// appendSeal is seal appending to dst, which mustn't overlap
 	// plaintext unless it is plaintext[:0].
-	pub fn appendSeal(dst List<u8>, nonce List<u8>, plaintext List<u8>, data List<u8>) List<u8> {
-		if len(nonce) == 0 {
-			panic("gcm: empty nonce")
+	pub fn appendSeal(dst List<u8>, nonce List<u8>, plaintext List<u8>, aad List<u8>) Result<List<u8>, Error> {
+		if len(nonce) != NonceSize {
+			return Err(Error.NonceSize(len(nonce)))
 		}
 		val n = len(dst)
 		var out = append(dst, ...plaintext)
@@ -74,33 +93,31 @@ pub struct Gcm {
 		self.cipher.encrypt(tagMask[:], counter[:])
 		inc32(&counter)
 		self.ctr(ct, ct, counter)
-		val tag = self.tag(ct, data, tagMask)
+		val tag = self.tag(ct, aad, tagMask)
 		copy(out[n + len(plaintext):], tag[:])
-		return out
+		return Ok(out)
 	}
 
-	// open authenticates sealed (from seal) and data, and returns the
-	// plaintext, or AuthError if either was changed.
-	pub fn open(nonce List<u8>, sealed List<u8>, data List<u8>) Result<List<u8>, AuthError> {
-		return self.appendOpen([], nonce, sealed, data)
+	// open authenticates sealed (from seal) and aad, and returns the
+	// plaintext, or Auth if either was changed or nonce is the wrong
+	// length.
+	pub fn open(nonce List<u8>, sealed List<u8>, aad List<u8>) Result<Bytes, Error> {
+		return Ok(Bytes(self.appendOpen([], nonce, sealed, aad)?))
 	}
 
 	// appendOpen is open appending the plaintext to dst.
-	pub fn appendOpen(dst List<u8>, nonce List<u8>, sealed List<u8>, data List<u8>) Result<List<u8>, AuthError> {
-		if len(nonce) == 0 {
-			panic("gcm: empty nonce")
-		}
-		if len(sealed) < TagSize {
-			return Err(AuthError())
+	pub fn appendOpen(dst List<u8>, nonce List<u8>, sealed List<u8>, aad List<u8>) Result<List<u8>, Error> {
+		if len(nonce) != NonceSize || len(sealed) < TagSize {
+			return Err(Auth)
 		}
 		val ct = sealed[:len(sealed) - TagSize]
 		var counter = self.firstCounter(nonce)
 		var tagMask Array<u8, 16>
 		self.cipher.encrypt(tagMask[:], counter[:])
 		inc32(&counter)
-		val want = self.tag(ct, data, tagMask)
+		val want = self.tag(ct, aad, tagMask)
 		if !subtle.equal(want[:], sealed[len(ct):]) {
-			return Err(AuthError())
+			return Err(Auth)
 		}
 		val n = len(dst)
 		val out = append(dst, ...ct)
@@ -108,22 +125,17 @@ pub struct Gcm {
 		return Ok(out)
 	}
 
-	pub fn string() string { return "gcm.Gcm(…)" }
+	// string hides the key.
+	pub fn string() string { return "gcm.Aead(…)" }
 
 	// firstCounter returns the counter block J0 for nonce.
 	fn firstCounter(nonce List<u8>) Array<u8, 16> {
+		// (nonce is NonceSize bytes: the GHASH-derived J0 of other
+		// lengths isn't offered.)
 		var counter Array<u8, 16>
-		if len(nonce) == NonceSize {
-			copy(counter[:], nonce)
-			counter[15] = 1
-			return counter
-		}
-		var lengths Array<u8, 16>
-		byteorder.putBe64(lengths[8:], u64(len(nonce)) * 8)
-		var g = Ghash(key: self.key)
-		g.update(nonce)
-		g.update(lengths[:])
-		return g.sum()
+		copy(counter[:], nonce)
+		counter[15] = 1
+		return counter
 	}
 
 	// ctr xors src with the key stream from counter into dst.
