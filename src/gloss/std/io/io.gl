@@ -20,40 +20,47 @@ pub enum Error {
 	UnexpectedEnd
 	// Timeout: the context's deadline passed.
 	Timeout
-	// Other: any other failure, from the system or the other end.
-	Other(cause error)
+	// LineTooLong: a line was longer than max bytes.
+	LineTooLong(max int)
+	// Io: any other failure, from the system or the other end.
+	Io(cause error)
 
 	pub fn error() string {
 		return match self {
 			Closed => "closed",
 			UnexpectedEnd => "unexpected end of data",
 			Timeout => "timed out",
-			Other(cause) => cause.error(),
+			LineTooLong(max) => `line longer than ${max} bytes`,
+			Io(cause) => cause.error(),
 		}
 	}
 
-	// unwrap returns the cause of an Other error, for errors.is.
+	// unwrap returns the cause of an Io error, for errors.is.
 	pub fn unwrap() Option<error> {
-		if val Other(cause) = self {
+		if val Io(cause) = self {
 			return Some(cause)
 		}
 		return None
 	}
 }
 
-// A Reader reads bytes into buf: it returns how many it read, or None at
-// the end of the data.
+// A Reader reads bytes.
 pub interface Reader {
+	// read reads up to len(buf) bytes into buf and returns how many it
+	// read (at least one when buf isn't empty), or None at the end of the
+	// data.
 	read(buf List<u8>) Result<Option<int>, Error>
 }
 
-// A Writer writes all of data, or fails.
+// A Writer writes bytes.
 pub interface Writer {
-	write(data List<u8>) Result<int, Error>
+	// write writes all of data, or fails.
+	write(data List<u8>) Result<void, Error>
 }
 
 // A Closer releases what it holds.
 pub interface Closer {
+	// close releases it; using it afterwards fails with Closed.
 	close() Result<void, Error>
 }
 
@@ -61,6 +68,7 @@ pub interface Closer {
 pub struct Fd {
 	pub fd int
 
+	// read reads from the descriptor, as Reader's read does.
 	pub fn read(buf List<u8>) Result<Option<int>, Error> {
 		if len(buf) == 0 {
 			return Ok(Some(0))
@@ -75,14 +83,21 @@ pub struct Fd {
 		return Ok(Some(n))
 	}
 
-	pub fn write(data List<u8>) Result<int, Error> {
-		val n, e = host.write(self.fd, data)
-		if e != 0 {
-			return Err(errnoError(e))
+	// write writes all of data to the descriptor, in as many system
+	// writes as it takes (a pipe or socket may take part of it at a time).
+	pub fn write(data List<u8>) Result<void, Error> {
+		var rest = data
+		for len(rest) > 0 {
+			val n, e = host.write(self.fd, rest)
+			if e != 0 {
+				return Err(errnoError(e))
+			}
+			rest = rest[n:]
 		}
-		return Ok(n)
+		return Ok()
 	}
 
+	// close closes the descriptor.
 	pub fn close() Result<void, Error> {
 		if val e = host.close(self.fd); e != 0 {
 			return Err(errnoError(e))
@@ -96,7 +111,7 @@ fn errnoError(e host.Errno) Error {
 	if e == host.EBADF {
 		return Closed
 	}
-	return Other(e)
+	return Io(e)
 }
 
 // stdin returns the process's standard input.
@@ -195,17 +210,16 @@ pub fn chunks(r Reader, size int = 65536) Stream<Bytes, Error> {
 	})
 }
 
-// copy writes everything r reads to w, and returns the number of bytes.
-pub fn copy(to Writer, from Reader) Result<i64, Error> {
+// copy writes everything from reads to to, and returns the number of
+// bytes: r |> io.copy(w).
+pub fn copy(from Reader, to Writer) Result<i64, Error> {
 	val buf = make(List<u8>, 32 * 1024)
 	var total i64 = 0
 	for {
 		switch from.read(buf) {
 		case Ok(Some(n)):
 			if n > 0 {
-				switch to.write(buf[:n]) {
-				case Ok(_):
-				case Err(e):
+				if val Err(e) = to.write(buf[:n]) {
 					return Err(e)
 				}
 				total += i64(n)
@@ -221,12 +235,12 @@ pub fn copy(to Writer, from Reader) Result<i64, Error> {
 // write writes data, text or bytes, to w.
 pub fn write(w Writer, data string | Bytes) Result<void, Error> {
 	val b = switch typeof(data) { case string: List<u8>(data); case Bytes: List<u8>(data) }
-	return w.write(b).map(_ => void())
+	return w.write(b)
 }
 
 // writeLine writes s and a line break to w.
 pub fn writeLine(w Writer, s string) Result<void, Error> {
-	return w.write(List<u8>(s + "\n")).map(_ => void())
+	return w.write(List<u8>(s + "\n"))
 }
 
 // limit returns a Reader that reads at most n bytes of r.
@@ -307,13 +321,11 @@ pub fn fanOut(ws ...Writer) Writer {
 struct FanOut {
 	ws List<Writer>
 
-	pub fn write(data List<u8>) Result<int, Error> {
+	pub fn write(data List<u8>) Result<void, Error> {
 		for w in self.ws {
-			if val Err(e) = w.write(data) {
-				return Err(e)
-			}
+			w.write(data)?
 		}
-		return Ok(len(data))
+		return Ok()
 	}
 }
 
@@ -323,7 +335,7 @@ pub fn discard() Writer { return discardWriter }
 var discardWriter Writer = &Discard()
 
 struct Discard {
-	pub fn write(data List<u8>) Result<int, Error> { return Ok(len(data)) }
+	pub fn write(data List<u8>) Result<void, Error> { return Ok() }
 }
 
 // A Buffer is a growable Reader and Writer of bytes. Its zero value is
@@ -333,9 +345,9 @@ pub struct Buffer {
 	off int
 
 	// write appends data.
-	pub mut fn write(data List<u8>) Result<int, Error> {
+	pub mut fn write(data List<u8>) Result<void, Error> {
 		self.buf = append(self.buf, data...)
-		return Ok(len(data))
+		return Ok()
 	}
 
 	// writeText appends s.
@@ -387,11 +399,13 @@ pub fn fromBytes(b Bytes) Reader {
 }
 
 // A BufferedWriter gathers small writes into larger ones; flush writes
-// what is gathered.
+// what is gathered, and close flushes. Copies share the buffer.
 pub struct BufferedWriter {
 	st *BufState
 
-	pub fn write(data List<u8>) Result<int, Error> {
+	// write gathers data, writing what was gathered first when there
+	// isn't room.
+	pub fn write(data List<u8>) Result<void, Error> {
 		val s = self.st
 		if len(s.buf) + len(data) > s.size {
 			self.flush()?
@@ -400,7 +414,7 @@ pub struct BufferedWriter {
 			}
 		}
 		s.buf = append(s.buf, data...)
-		return Ok(len(data))
+		return Ok()
 	}
 
 	// flush writes what is gathered.
@@ -411,7 +425,16 @@ pub struct BufferedWriter {
 		}
 		val r = s.w.write(s.buf)
 		s.buf = s.buf[:0]
-		return r.map(_ => void())
+		return r
+	}
+
+	// close flushes, then closes the Writer written to if it is a Closer.
+	pub fn close() Result<void, Error> {
+		self.flush()?
+		if val c, ok = self.st.w.(Closer); ok {
+			return c.close()
+		}
+		return Ok()
 	}
 }
 
@@ -421,8 +444,9 @@ struct BufState {
 	buf List<u8>
 }
 
-// buffered returns a BufferedWriter writing to w in pieces of size bytes.
-pub fn buffered(w Writer, size int = 4096) BufferedWriter {
+// bufferedWriter returns a BufferedWriter writing to w in pieces of size
+// bytes.
+pub fn bufferedWriter(w Writer, size int = 4096) BufferedWriter {
 	return BufferedWriter(&BufState(w: w, size: size, buf: make(List<u8>, 0, size)))
 }
 
@@ -462,16 +486,18 @@ struct PipeReader {
 pub struct PipeWriter {
 	st *PipeState
 
-	pub fn write(data List<u8>) Result<int, Error> {
+	// write sends data to the reading end, waiting until it is read.
+	pub fn write(data List<u8>) Result<void, Error> {
 		if len(data) == 0 {
-			return Ok(0)
+			return Ok()
 		}
 		val b = make(List<u8>, len(data))
 		copy(b, data)
 		self.st.ch <- Bytes(b)
-		return Ok(len(data))
+		return Ok()
 	}
 
+	// close ends the data of the reading end.
 	pub fn close() Result<void, Error> {
 		close(self.st.ch)
 		return Ok()
