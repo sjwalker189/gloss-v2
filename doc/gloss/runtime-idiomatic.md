@@ -1,0 +1,76 @@
+# The runtime in idiomatic Gloss
+
+No-go step 5, the last open item in Toolchain and platforms. The user
+chose on 6 Dec 2026 to go all the way: the runtime drops its
+translated-code exemption (`types.isLegacyPkg`) completely, nil pointers
+included. That reverses the 4 Dec decision to keep the exemption through
+1.0.
+
+## Scope
+
+The runtime layer: `runtime` and `internal/runtime/...` (allocator, GC,
+scheduler, maps, atomics, system calls), and the small `internal`
+packages they stand on (`abi`, `goarch`, `cpu`, `bytealg`,
+`stringslite`).
+
+Not in scope: `runtime/debug`, `runtime/metrics`, `runtime/pprof` and
+`runtime/trace`. Only the translated toolchain imports them; they are
+Go's API, and they move to `cmd/glossc/internal/golang/runtime/...` with
+the rest of the toolchain's copy of Go's library, which keeps its
+exemption through 1.x.
+
+## Where it stands (6 Dec)
+
+Checked by Gloss's rules (`glosstool idiom -stats`, or check's TestStd
+with `GLOSSSTRICT=1`):
+
+| Package | Errors |
+|---|---|
+| runtime | ~1,700 after bd9e4af774, 1,195 of them nil pointers |
+| internal/runtime/... | ~90 |
+| internal/abi and friends | ~45 |
+
+These counts understate the work: there are 2,399 `uintptr` uses but 64
+`uintptr` errors, and each fix uncovers the next layer.
+
+## Decisions
+
+- **uintptr is uint.** Every target is 64-bit, and the GC treats both as
+  non-pointers. Addresses held as integers stay integers; `rawptr` is
+  the pointer that may be nil.
+- **A pointer that may be nil is `?*T`,** stored as a plain pointer.
+  Unwrapping must not cost the runtime more than Go's nil check did, so
+  the compiler narrows: after `p == None` returns, or inside
+  `if p != None`, `p` is `*T`, as `is` narrows unions. No `.expect()`
+  noise.
+- **The runtime keeps its Go-shaped public names** (`runtime.GC`,
+  `KeepAlive`, `SetFinalizer`) while the translated toolchain calls them;
+  renaming them is part of moving the toolchain off Go's library (1.x).
+
+## Steps
+
+Each step builds with the current bootstrap unless it says otherwise,
+and is committed and pushed on its own after the full suite, the
+self-host check and the bootstrap check.
+
+1. The idiom passes (params, rawptr, unsafe, new). Done: bd9e4af774,
+   268 errors.
+2. Strict checking keeps the base layer's imports, prelude and names
+   (`isBasePkg` ignores `strictPkg`), so the survey shows the runtime's
+   own errors rather than import cascades.
+3. Move runtime/debug, metrics, pprof and trace to the toolchain's
+   library.
+4. `uintptr` to `uint`; then `goto`, `new`, struct embedding, channel and
+   `go` uses, assignments to receivers, and types with no zero value.
+5. Compiler: `?*T` narrows on `== None` and `!= None`, for locals and
+   for selector paths with no write or call between the test and the
+   use, as union narrowing does. LSP and docs too.
+6. **A bootstrap release (the user's).** The bootstrap compiler builds
+   the runtime, so the runtime can't use narrowing before one exists.
+7. Nil pointers to `?*T`, package by package: internal/runtime first,
+   then runtime by subsystem (scheduler, allocator, GC, the rest).
+8. Remove the runtime layer from `isLegacyPkg` and `isShrunkPkg`;
+   TestStd checks it strictly from then on. It stays in `isBasePkg`: the
+   base layer has no prelude (gloss/core stands on the runtime), resolves
+   its imports to the base layer, and keeps the symbol names that
+   assembly and linknames refer to.
