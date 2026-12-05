@@ -35,9 +35,11 @@ These counts understate the work: there are 2,399 `uintptr` uses but 64
 
 ## Decisions
 
-- **uintptr is uint.** Every target is 64-bit, and the GC treats both as
-  non-pointers. Addresses held as integers stay integers; `rawptr` is
-  the pointer that may be nil.
+- **uintptr stays, with unsafe.** Gloss already has `uintptr` where
+  `unsafe` is imported; since 6 Dec that is any file of a package that
+  imports it, because uintptr values pass between a package's files.
+  The two runtime packages that never imported unsafe
+  (internal/runtime/math and gc) do now, for their word size.
 - **A pointer that may be nil is `?*T`,** stored as a plain pointer.
   Unwrapping must not cost the runtime more than Go's nil check did, so
   the compiler narrows: after `p == None` returns, or inside
@@ -62,8 +64,9 @@ self-host check and the bootstrap check.
    library. Done: their linknames name the new paths, and pprof's one
    pull of a runtime symbol is a push from the runtime, which old
    linkers accept.
-4. `uintptr` to `uint`; then `goto`, `new`, struct embedding, channel and
-   `go` uses, assignments to receivers, and types with no zero value.
+4. `uintptr` (done: allowed package-wide with unsafe); then `goto`,
+   `new`, struct embedding, channel and `go` uses, assignments to
+   receivers, and types with no zero value.
 5. Compiler: `?*T` narrows on `== None` and `!= None`, for locals and
    for selector paths with no write or call between the test and the
    use, as union narrowing does. LSP and docs too.
