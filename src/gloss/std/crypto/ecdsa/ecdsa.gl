@@ -9,7 +9,7 @@
 //	val ok = key.verify(sha256.sum(message), derSignature)
 //
 //	val priv = ecdsa.generate(ecdsa.Curve.P256)
-//	val sig = priv.sign(sha256.sum(message))
+//	val sig = priv.sign(sha256.sum(message))       // or sign(digest, deterministic: true)
 //
 // Verification works on public values, so it needn't be constant-time,
 // and its scalar arithmetic uses bignum. Signing is constant-time: its
@@ -50,9 +50,20 @@ fn nist(c Curve) *nistec.Curve {
 	}
 }
 
-// The bytes aren't a point on the curve, or a scalar from 1 to n-1.
-pub struct InvalidKey {
-	pub fn error() string { return "ecdsa: invalid key" }
+// Why a key couldn't be read.
+pub enum Error {
+	// BadPrivateKey: the bytes aren't a scalar from 1 to n-1.
+	BadPrivateKey
+	// BadPublicKey: the bytes aren't a point on the curve.
+	BadPublicKey
+
+	// error describes the error.
+	pub fn error() string {
+		return match self {
+			BadPrivateKey => "ecdsa: invalid private key",
+			BadPublicKey => "ecdsa: invalid public key",
+		}
+	}
 }
 
 // A public key, for verifying signatures.
@@ -61,14 +72,14 @@ pub struct PublicKey {
 	point     List<u8> // uncompressed
 
 	// bytes returns the key's uncompressed encoding (0x04, x, y).
-	pub fn bytes() List<u8> { return self.point }
+	pub fn bytes() Bytes { return Bytes(self.point) }
 
 	// equals reports whether o is the same key.
 	pub fn equals(o PublicKey) bool { return self.curve == o.curve && string(self.point) == string(o.point) }
 
 	// verify reports whether sig, an ASN.1 DER SEQUENCE of r and s, is
-	// this key's signature of the digest hash.
-	pub fn verify(hash List<u8>, sig List<u8>) bool {
+	// this key's signature of digest.
+	pub fn verify(digest List<u8>, sig List<u8>) bool {
 		var p = der.parser(sig)
 		val seq = p.expect(der.Sequence)
 		if seq.isNone() || !p.isEmpty() {
@@ -80,12 +91,16 @@ pub struct PublicKey {
 		if r.isNone() || s.isNone() || !q.isEmpty() {
 			return false
 		}
-		return self.verifyRaw(hash, r.expect("checked"), s.expect("checked"))
+		return self.verifyRaw(digest, r.expect("checked"), s.expect("checked"))
 	}
 
 	// verifyRaw reports whether (r, s), big-endian integers, is this
-	// key's signature of the digest hash.
-	pub fn verifyRaw(hash List<u8>, rb List<u8>, sb List<u8>) bool {
+	// key's signature of digest.
+	pub fn verifyRaw(digest List<u8>, r List<u8>, s List<u8>) bool {
+		return self.checkRaw(digest, r, s)
+	}
+
+	fn checkRaw(digest List<u8>, rb List<u8>, sb List<u8>) bool {
 		val c = nist(self.curve)
 		val n = bignum.fromBytes(c.order)
 		val r = bignum.fromBytes(rb)
@@ -98,7 +113,7 @@ pub struct PublicKey {
 			return false
 		}
 		val q = qOpt.expect("checked")
-		val e = hashToInt(hash, n)
+		val e = hashToInt(digest, n)
 		val w = s.modInverse(n).expect("n is prime")
 		val u1 = e.mul(w).mod(n)
 		val u2 = r.mul(w).mod(n)
@@ -115,10 +130,10 @@ pub struct PublicKey {
 
 // publicKeyFrom returns the key on curve with encoding b: the
 // uncompressed point (0x04, x, y).
-pub fn publicKeyFrom(curve Curve, b List<u8>) Result<PublicKey, InvalidKey> {
+pub fn publicKeyFrom(curve Curve, b List<u8>) Result<PublicKey, Error> {
 	val c = nist(curve)
 	if len(b) == 0 || b[0] != 4 || c.pointFromBytes(b).isNone() {
-		return Err(InvalidKey())
+		return Err(BadPublicKey)
 	}
 	return Ok(PublicKey(curve: curve, point: append(List<u8>([]), ...b)))
 }
@@ -156,41 +171,39 @@ pub struct PrivateKey {
 
 	// bytes returns the private scalar, big-endian, 32 bytes for P-256
 	// and 48 for P-384.
-	pub fn bytes() List<u8> { return self.d }
+	pub fn bytes() Bytes { return Bytes(self.d) }
 
-	// sign returns a signature of the digest hash, as an ASN.1 DER
-	// SEQUENCE of r and s.
-	pub fn sign(hash List<u8>) List<u8> {
-		val r, s = self.signRaw(hash)
-		return encodeSignature(r, s)
+	// sign returns a signature of digest, as an ASN.1 DER SEQUENCE of r
+	// and s. Its nonce is RFC 6979's with random bytes mixed in, or, if
+	// deterministic, RFC 6979's alone, so the signature is the same each
+	// time (its HMAC uses the SHA-2 as long as the digest, or SHA-256).
+	pub fn sign(digest List<u8>, deterministic bool = false) Bytes {
+		val r, s = self.signRaw(digest, deterministic)
+		return Bytes(encodeSignature(r, s))
 	}
 
-	// signRaw returns a signature of the digest hash as (r, s),
-	// big-endian, each as long as the curve's order.
-	pub fn signRaw(hash List<u8>) (List<u8>, List<u8>) {
-		val extra = make(List<u8>, 32)
-		host.randomBytes(extra)
-		return self.signWith(hash, extra)
-	}
-
-	// signDeterministic returns RFC 6979's signature of the digest
-	// hash, as a DER SEQUENCE: the same each time. Its nonce's HMAC
-	// uses the SHA-2 as long as the digest (SHA-256 for a shorter one).
-	pub fn signDeterministic(hash List<u8>) List<u8> {
-		val r, s = self.signWith(hash, [])
-		return encodeSignature(r, s)
+	// signRaw is sign returning (r, s), big-endian, each as long as the
+	// curve's order.
+	pub fn signRaw(digest List<u8>, deterministic bool = false) (Bytes, Bytes) {
+		var extra List<u8> = []
+		if !deterministic {
+			extra = make(List<u8>, 32)
+			host.randomBytes(extra)
+		}
+		val r, s = self.signWith(digest, extra)
+		return (Bytes(r), Bytes(s))
 	}
 
 	// signWith signs with RFC 6979's nonces, with extra added to the
 	// generator's seed.
-	fn signWith(hash List<u8>, extra List<u8>) (List<u8>, List<u8>) {
+	fn signWith(digest List<u8>, extra List<u8>) (List<u8>, List<u8>) {
 		val c = nist(self.pk.curve)
 		val f = c.scalarField()
 		val size = c.size()
-		// e is the leftmost bits of the hash, reduced mod n.
-		var e = f.reduce(fixed(hashToInt(hash, bignum.fromBytes(c.order)), size))
+		// e is the leftmost bits of the digest, reduced mod n.
+		var e = f.reduce(fixed(hashToInt(digest, bignum.fromBytes(c.order)), size))
 		var d = f.fromBytes(self.d).expect("0 < d < n")
-		var gen = drbg(self.d, f.bytes(&e), extra, macHash(len(hash)))
+		var gen = drbg(self.d, f.bytes(&e), extra, macHash(len(digest)))
 		for {
 			val k = gen.next(size)
 			if !inRange(k, c.order) {
@@ -318,10 +331,10 @@ pub fn generate(curve Curve) PrivateKey {
 // privateKeyFrom returns the key on curve with private scalar d,
 // big-endian, from 1 to n-1 and as long as the order (32 bytes for
 // P-256, 48 for P-384).
-pub fn privateKeyFrom(curve Curve, d List<u8>) Result<PrivateKey, InvalidKey> {
+pub fn privateKeyFrom(curve Curve, d List<u8>) Result<PrivateKey, Error> {
 	val c = nist(curve)
 	if len(d) != c.size() || !inRange(d, c.order) {
-		return Err(InvalidKey())
+		return Err(BadPrivateKey)
 	}
 	val scalar = append(List<u8>([]), ...d)
 	val p = c.scalarBaseMult(scalar)
