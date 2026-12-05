@@ -8,6 +8,7 @@ package tls
 
 import (
 	"crypto/ed25519"
+	"crypto/x509"
 	"net"
 	"sync"
 	"test"
@@ -25,10 +26,10 @@ struct Served {
 
 // serveOnce accepts one connection on l, completes the handshake and
 // echoes what it reads until the client closes.
-fn serveOnce(l net.Listener, config ServerConfig) Result<Served, Error> {
+fn serveOnce(l net.Listener, cert Certificate, config ServerConfig) Result<Served, Error> {
 	val tcp = l.accept().expect("accept")
 	l.close()
-	val conn = server(tcp, config)
+	val conn = server(tcp, cert, config)
 	if val Err(e) = conn.handshake() {
 		tcp.close()
 		return Err(e)
@@ -44,17 +45,22 @@ fn serveOnce(l net.Listener, config ServerConfig) Result<Served, Error> {
 		echoed += n.expect("checked")
 	}
 	conn.close()
-	return Ok(Served(conn.st.suite, conn.alpn(), conn.st.retried, conn.serverName(), echoed))
+	return Ok(Served(conn.st.suite, conn.alpn().unwrap(""), conn.st.retried, conn.serverName(), echoed))
 }
 
-// connectPair runs a handshake between a client and a server with the
-// configurations, and returns the client's connection, or the error of
-// whichever end failed first, and the server's task.
-fn connectPair(cc ClientConfig, sc ServerConfig) (Result<Conn, Error>, sync.Task<Result<Served, Error>>) {
+// connectPair runs a handshake between a client of name and a server
+// with the test certificate, and returns the client's connection, or the
+// error of whichever end failed first, and the server's task.
+fn connectPair(cc ClientConfig, sc ServerConfig, name string = "localhost") (Result<Conn, Error>, sync.Task<Result<Served, Error>>) {
+	return connectPairWith(testCertificate(), cc, sc, name)
+}
+
+// connectPairWith is connectPair with the server's certificate cert.
+fn connectPairWith(cert Certificate, cc ClientConfig, sc ServerConfig, name string = "localhost") (Result<Conn, Error>, sync.Task<Result<Served, Error>>) {
 	val l = net.listen(0, "127.0.0.1").expect("listen")
-	val task = sync.spawn(() => serveOnce(l, sc))
+	val task = sync.spawn(() => serveOnce(l, cert, sc))
 	val tcp = net.connect("127.0.0.1", l.address().port).expect("connect")
-	val conn = client(tcp, cc)
+	val conn = client(tcp, name, cc)
 	if val Err(e) = conn.handshake() {
 		tcp.close()
 		return (Err(e), task)
@@ -63,10 +69,10 @@ fn connectPair(cc ClientConfig, sc ServerConfig) (Result<Conn, Error>, sync.Task
 }
 
 fn clientConfig(version Version) ClientConfig {
-	return ClientConfig(serverName: "localhost", verify: Some(trustAnything), minVersion: Some(version), maxVersion: Some(version))
+	return ClientConfig(verify: Some(trustAnything), minVersion: Some(version), maxVersion: Some(version))
 }
 
-fn serverConfig() ServerConfig { return ServerConfig(certificate: testCertificate()) }
+fn serverConfig() ServerConfig { return ServerConfig() }
 
 // echo writes data and reads it back.
 fn echo(t *testing.T, conn Conn, data List<u8>) {
@@ -120,7 +126,7 @@ pub fn testLoopbackMatrix(t *testing.T) {
 }
 
 pub fn testDefaultsNegotiateTls13(t *testing.T) {
-	val r, task = connectPair(ClientConfig(serverName: "localhost", verify: Some(trustAnything)), serverConfig())
+	val r, task = connectPair(ClientConfig(verify: Some(trustAnything)), serverConfig())
 	val conn = test.ok(t, r)
 	test.eqSome(t, conn.version(), Version.Tls13)
 	test.eqSome(t, conn.cipherSuite(), CipherSuite.Aes128GcmSha256)
@@ -131,7 +137,7 @@ pub fn testDefaultsNegotiateTls13(t *testing.T) {
 	// A TLS 1.2 server, and a client that would take TLS 1.3.
 	var sc = serverConfig()
 	sc.maxVersion = Some(Version.Tls12)
-	val r2, task2 = connectPair(ClientConfig(serverName: "localhost", verify: Some(trustAnything)), sc)
+	val r2, task2 = connectPair(ClientConfig(verify: Some(trustAnything)), sc)
 	val conn2 = test.ok(t, r2)
 	test.eqSome(t, conn2.version(), Version.Tls12)
 	echo(t, conn2, List<u8>("downgraded"))
@@ -165,7 +171,7 @@ pub fn testAlpn(t *testing.T) {
 		cc.maxVersion = Some(version)
 		val r, task = connectPair(cc, sc)
 		val conn = test.ok(t, r)
-		test.eq(t, conn.alpn(), "http/1.1")
+		test.eqSome(t, conn.alpn(), "http/1.1")
 		conn.close()
 		test.eq(t, test.ok(t, task.wait()).alpn, "http/1.1")
 	}
@@ -192,12 +198,13 @@ pub fn testKeyUpdate(t *testing.T) {
 pub fn testFailures(t *testing.T) {
 	// The client doesn't trust the certificate.
 	var cc = clientConfig(Version.Tls13)
-	cc.verify = Some((chain, name) => Err(Error.BadCertificate("untrusted")))
+	val untrusted = x509.Error.NoRoots("untrusted")
+	cc.verify = Some((chain, name) => Err(untrusted))
 	for version in [Version.Tls13, Tls12] {
 		cc.minVersion = Some(version)
 		cc.maxVersion = Some(version)
 		val r, task = connectPair(cc, serverConfig())
-		test.eqErr(t, r, Error.BadCertificate("untrusted"))
+		test.eqErr(t, r, Error.BadCertificate(untrusted))
 		test.eqErr(t, task.wait(), Error.Received(Alert.BadCertificate))
 	}
 
@@ -218,10 +225,9 @@ pub fn testFailures(t *testing.T) {
 	test.isTrue(t, task2.wait().isErr())
 
 	// The server signs with the wrong key.
-	var sc3 = serverConfig()
-	sc3.certificate.signer = Ed25519Signer(ed25519.generate())
+	val wrongKey = Certificate(chain: testCertificate().chain, signer: Ed25519Signer(ed25519.generate()))
 	for version in [Version.Tls13, Tls12] {
-		val r3, task3 = connectPair(clientConfig(version), sc3)
+		val r3, task3 = connectPairWith(wrongKey, clientConfig(version), serverConfig())
 		test.eqErr(t, r3, Error.Sent(Alert.DecryptError, "invalid ed25519 signature"))
 		test.eqErr(t, task3.wait(), Error.Received(Alert.DecryptError))
 	}
@@ -230,18 +236,18 @@ pub fn testFailures(t *testing.T) {
 pub fn testEmptyServerNameIsRefused(t *testing.T) {
 	// Without a name the system verifier would accept a trusted
 	// certificate for any host, so the client refuses before sending.
-	val r, task = connectPair(ClientConfig(), serverConfig())
-	test.eqErr(t, r, Error.BadCertificate("ClientConfig.serverName is empty, so the server's certificate can't be checked for a host name; set it to the host being connected to, or check the certificate with verify"))
+	val r, task = connectPair(ClientConfig(), serverConfig(), "")
+	test.eqErr(t, r, Error.Sent(Alert.InternalError, "the server name is empty, so the server's certificate can't be checked for a host name; pass the host being connected to, or check the certificate with ClientConfig.verify"))
 	_ = task.wait()
 	// A verifier of the caller's own may do without one.
-	val r2, task2 = connectPair(ClientConfig(verify: Some(trustAnything)), serverConfig())
+	val r2, task2 = connectPair(ClientConfig(verify: Some(trustAnything)), serverConfig(), "")
 	val conn2 = test.ok(t, r2)
 	conn2.close()
 	test.ok(t, task2.wait())
 }
 
 pub fn testNoVerifierFailsClosed(t *testing.T) {
-	val r, task = connectPair(ClientConfig(serverName: "localhost"), serverConfig())
+	val r, task = connectPair(ClientConfig(), serverConfig())
 	test.isTrue(t, r.isErr())
 	test.eqErr(t, task.wait(), Error.Received(Alert.BadCertificate))
 }

@@ -10,6 +10,7 @@ import (
 	"crypto/ed25519"
 	"crypto/internal/der"
 	"crypto/rsa"
+	"net"
 	"text"
 	"time"
 )
@@ -64,7 +65,7 @@ fn parseCertificate(input List<u8>) Option<Certificate> {
 		return None
 	}
 
-	var c = Certificate(raw: all, rawTbs: rawTbs, signature: signature, version: 1, maxPathLen: -1)
+	var c = Certificate(raw: all, rawTbs: rawTbs, signature: signature, version: 1)
 	var tbs = der.parser(tbsBody)
 	if val Some(v) = tbs.optional(der.contextSpecific(0, true))? {
 		var vp = der.parser(v)
@@ -134,16 +135,16 @@ fn parseSignatureAlgorithm(b List<u8>) Option<SignatureAlgorithm> {
 	case "1.2.840.113549.1.1.13":
 		alg = RsaPkcs1(hash.Algorithm.Sha512)
 	case "1.2.840.10045.4.3.2":
-		alg = EcdsaSig(hash.Algorithm.Sha256)
+		alg = SignatureAlgorithm.Ecdsa(hash.Algorithm.Sha256)
 		rsaParams = false
 	case "1.2.840.10045.4.3.3":
-		alg = EcdsaSig(hash.Algorithm.Sha384)
+		alg = SignatureAlgorithm.Ecdsa(hash.Algorithm.Sha384)
 		rsaParams = false
 	case "1.2.840.10045.4.3.4":
-		alg = EcdsaSig(hash.Algorithm.Sha512)
+		alg = SignatureAlgorithm.Ecdsa(hash.Algorithm.Sha512)
 		rsaParams = false
 	case oidEd25519:
-		alg = Ed25519Sig
+		alg = SignatureAlgorithm.Ed25519
 		rsaParams = false
 	case oidRsaPss:
 		return Some(parsePssParams(params).unwrap(SignatureAlgorithm.Other("RSAPSS with unsupported parameters")))
@@ -225,7 +226,7 @@ fn parseHashAlgorithm(b List<u8>) Option<hash.Algorithm> {
 
 // parseSpki reads a SubjectPublicKeyInfo. A key of an algorithm or
 // curve this package doesn't support, or out of range, is an
-// UnsupportedKey; only a malformed one is None.
+// Unsupported; only a malformed one is None.
 fn parseSpki(b List<u8>) Option<PublicKey> {
 	var outer = der.parser(b)
 	var p = der.parser(outer.expect(der.Sequence)?)
@@ -242,8 +243,8 @@ fn parseSpki(b List<u8>) Option<PublicKey> {
 			return None
 		}
 		return match rsa.publicKeyFromPkcs1(key) {
-			Ok(k) => Some(PublicKey.RsaKey(k)),
-			Err(e) => switch { case e == rsa.Error.Malformed: None; default: Some(PublicKey.UnsupportedKey(e.error())) },
+			Ok(k) => Some(PublicKey.Rsa(k)),
+			Err(e) => switch { case e == rsa.Error.Malformed: None; default: Some(PublicKey.Unsupported(e.error())) },
 		}
 	case oidEcPublicKey:
 		var pp = der.parser(params)
@@ -253,10 +254,10 @@ fn parseSpki(b List<u8>) Option<PublicKey> {
 		}
 		val curve = ecCurve(curveOid)
 		if curve.isNone() {
-			return Some(PublicKey.UnsupportedKey("ECDSA on " + curveName(curveOid)))
+			return Some(PublicKey.Unsupported("ECDSA on " + curveName(curveOid)))
 		}
 		return match ecdsa.publicKeyFrom(curve.expect("checked"), key) {
-			Ok(k) => Some(PublicKey.EcdsaKey(k)),
+			Ok(k) => Some(PublicKey.Ecdsa(k)),
 			Err(_) => None,
 		}
 	case oidEd25519:
@@ -264,13 +265,13 @@ fn parseSpki(b List<u8>) Option<PublicKey> {
 			return None
 		}
 		return match ed25519.publicKeyFrom(key) {
-			Ok(k) => Some(PublicKey.Ed25519Key(k)),
+			Ok(k) => Some(PublicKey.Ed25519(k)),
 			Err(_) => None,
 		}
 	case oidRsaPss:
-		return Some(PublicKey.UnsupportedKey("RSA-PSS keys"))
+		return Some(PublicKey.Unsupported("RSA-PSS keys"))
 	}
-	return Some(PublicKey.UnsupportedKey(oid))
+	return Some(PublicKey.Unsupported(oid))
 }
 
 // ecCurve returns the curve with the OID, if it's supported.
@@ -452,7 +453,7 @@ fn parseExtensions(c *Certificate, b List<u8>) Option<void> {
 				if n < 0 || n > 1000 {
 					return None
 				}
-				c.maxPathLen = int(n)
+				c.maxPathLen = Some(int(n))
 			}
 			if !bc.isEmpty() || !outer.isEmpty() {
 				return None
@@ -460,10 +461,10 @@ fn parseExtensions(c *Certificate, b List<u8>) Option<void> {
 		case oidExtKeyUsage:
 			var kp = der.parser(value)
 			val bits, _ = kp.bitStringBits()?
-			var usage = 0
+			var usage = Set<KeyUsage>()
 			for i in min(len(bits) * 8, 9) {
 				if (bits[i / 8] >> (7 - uint(i % 8))) & 1 == 1 {
-					usage |= 1 << i
+					usage.add(keyUsages[i])
 				}
 			}
 			c.keyUsage = Some(usage)
@@ -531,10 +532,7 @@ fn parseSan(c *Certificate, b List<u8>) Option<void> {
 		case tagUri:
 			c.uris = append(c.uris, ia5(v)?)
 		case tagIp:
-			if len(v) != 4 && len(v) != 16 {
-				return None
-			}
-			c.ipAddresses = append(c.ipAddresses, v)
+			c.ipAddresses = append(c.ipAddresses, net.ipFrom(v)?)
 		}
 	}
 	return Some(void())
@@ -573,9 +571,9 @@ fn parseNameConstraints(c *Certificate, b List<u8>) Option<void> {
 // parseSubtrees reads GeneralSubtrees: their DNS names and IP ranges.
 // (Their minimum and maximum, which RFC 5280 says aren't used, are
 // ignored.)
-fn parseSubtrees(c *Certificate, b List<u8>) Option<(List<string>, List<List<u8>>)> {
+fn parseSubtrees(c *Certificate, b List<u8>) Option<(List<string>, List<IpRange>)> {
 	var dns = List<string>([])
-	var ips = List<List<u8>>([])
+	var ips = List<IpRange>([])
 	var p = der.parser(b)
 	for !p.isEmpty() {
 		var st = der.parser(p.expect(der.Sequence)?)
@@ -587,7 +585,11 @@ fn parseSubtrees(c *Certificate, b List<u8>) Option<(List<string>, List<List<u8>
 			if len(v) != 8 && len(v) != 32 {
 				return None
 			}
-			ips = append(ips, v)
+			val n = len(v) / 2
+			val address = net.ipFrom(v[:n])?
+			// An IPv4-mapped address is IPv4, with the mask's last 4 bytes.
+			val mask = switch { case address.is4(): v[2 * n - 4:]; default: v[n:] }
+			ips = append(ips, IpRange(address: address, mask: Bytes(mask)))
 		default:
 			var known = false
 			for f in c.uncheckedForms {
