@@ -32,5 +32,5 @@ cd "$work/hello"
 got=$("$gloss" run main.gl)
 [ "$got" = "hello, gloss" ] || { echo "smoke.sh: hello printed \"$got\"" >&2; exit 1; }
 echo "smoke.sh: hello ok"
-(cd "$work/gloss/src" && "$gloss" test ./gloss/std/strings ./gloss/std/json)
+(cd "$work/gloss/src" && "$gloss" test ./gloss/std/internal/strings ./gloss/std/json)
 echo "smoke.sh: ok"

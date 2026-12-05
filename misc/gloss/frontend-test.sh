@@ -10,7 +10,7 @@
 # out.
 #
 #	misc/gloss/frontend-test.sh                     # gloss/...
-#	misc/gloss/frontend-test.sh gloss/std/strings
+#	misc/gloss/frontend-test.sh gloss/std/internal/strings
 set -e
 root=$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)
 export GLOSSROOT="$root"

@@ -20,7 +20,7 @@ generation, so the optimizer, the garbage collector and the debugger work
 unchanged.
 
 ```gloss
-import "strings" as { toUpper }  // import names; "fmt" as format renames; "math" as * imports all
+import "text" as { toUpper }     // import names; "fmt" as format renames; "math" as * imports all
 
 // Declarations: val can't be assigned, var can; declaring a name again shadows it
 fn sum(xs List<int>) int {
@@ -77,7 +77,7 @@ plus(:a, :b)                      // a: a, b: b
 
 // Option, Result and ? (from the prelude, gloss/core)
 fn parsePort(s string) Result<int, error> {
-	val p = strconv.atoi(s)?      // a (v, err) call used as a value is a Result
+	val p = text.toInt(s)?        // ? returns the error, or gives the value
 	if p <= 0 {
 		return Err(errors.new("port must be positive"))
 	}
@@ -98,7 +98,7 @@ fn show(x int | string | nil) string {
 	if x is string {
 		return x                  // x is a string here
 	}
-	return switch x { case int: strconv.itoa(x); case nil: "none" }
+	return switch x { case int: text.fromInt(x); case nil: "none" }
 }
 
 // Tuples
@@ -153,7 +153,7 @@ fn validate(o Order) Result<Order, error> { todo "check stock levels" }
 | Type declarations | keyword first: `struct T { ... }`, `enum T { ... }`, `interface T { ... }`, generic as `struct Box<T any> { ... }`; other defined types and aliases keep `type` (`type Celsius float`, `type ID = int \| string`). Local types too (`struct Seg { ... }` in a function), without methods. `type T struct {...}` is an error |
 | Methods | declared in their type's braces, mixed with its fields or variants: `fn m()` has the receiver `self`, a copy of the value (immutable, like a parameter); `mut fn m()` has `self` as a pointer (`*T`), so it can change the value. A result of type `self` has the receiver's type (`*T` in a `mut fn`), so `mut fn set(v int) self { ...; return self }` chains: `x.set(1).set(2)`. A `mut fn` with a result can be called on a value that isn't a variable, `new().set(1).set(2)`: it changes a copy, kept through the result; one without a result is an error there, since its change would be lost. `pub fn`, `pub mut fn`. A type that isn't a struct, enum or interface takes a block of methods after its type: `type Celsius float { fn f() float { ... } }`. A type's methods can also be declared in another file of its package, in an `extend T { ... }` (`extend List<T> { ... }`) block there, such as a file for one system (`os_linux.gl`). Methods with Go's receiver syntax, `fn (r T) m()`, are an error (`glosstool v1` rewrites them) |
 | Generics | type parameters and arguments are written in angle brackets: `fn keys<K comparable, V any>(m Map<K, V>) List<K>`, `struct Pair<K, V any> { ... }`, `List<List<int>>`. In an expression, `name<` starts type arguments when what follows up to the matching `>` is a list of types and the `>` is followed by a token that can follow an operand (`(`, `.`, `)`, `,`, `{`, `=>`, `|>`, ...), so `List<int>()`, `sync.spawn<int>(f)` and `xs \|> List<string>` are instantiations and `a < b && c > d` is a comparison (like C#'s rule; `f(a < b, c > (d))` reads as a call with type arguments). Square brackets are for indexing and slicing only |
-| Imports | `import "fmt" as format` renames a package; `import "strings" as { toUpper, repeat }` declares the named members in the file (written lowerCamel, as they are called) without declaring the package; `import "math" as *` declares everything the package exports. Go's `import f "fmt"` and `import . "fmt"` are errors |
+| Imports | `import "fmt" as format` renames a package; `import "text" as { toUpper, repeat }` declares the named members in the file (written lowerCamel, as they are called) without declaring the package; `import "math" as *` declares everything the package exports. Go's `import f "fmt"` and `import . "fmt"` are errors |
 | Functions | declared with `fn`; `pub` marks what other packages can use (`pub fn`, `pub struct`, `pub enum`, `pub interface`, `pub type`, `pub var`, `pub const`, methods), and capitalization doesn't decide visibility: functions, methods and local variables are lowerCamelCase, and a `pub` function's Go name is capitalized (`pub fn words` is Go's `Words`, so a `pub fn string()` method satisfies `fmt.Stringer`). A `pub` function may share its name, but for case, with a type of its package: `pub fn lexer` beside `struct Lexer` is Go's `Lexer_`. Types, constants and package variables start with a capital letter: `time.Saturday`, `math.Pi`, `utf8.RuneError` (a `pub const` or `pub var` named otherwise is an error). A name is written as it is declared: `math.pi` or `fmt.Println` is an error that says to write `math.Pi` or `fmt.println`; a leading initialism is lower case (`utf8.validString`, `http.newRequest`). A struct field marked `pub` (`pub name string`) is visible to other packages (and to Go's reflection, as in `encoding/json`); other fields are private to the package. The methods of a `pub` interface are pub (so `pub` methods and Go's implement it), and a method of another interface can be marked `pub` (`pub flush() error`). A private field and a `pub` method may share a name (`next`): `x.next()` calls the method, and `(x.next)()` a function the field holds. Keywords can follow `.` (`xs.map`, `errors.is`) |
 | Labeled arguments | `f(a: 1, b: 2)` in any order, `f(:a)` for `f(a: a)`; a call is all positional or all labeled |
 | Default values | `fn dial(host string, port int = 80, tls bool = false)`: trailing parameters of a declared function or method can have constant default values; a call leaves them out from the end, or labels the others (`dial(host: "x", tls: true)`). A function value's type has no defaults. Each default is a hidden package constant (`GlossDefault_dial_port`), so callers in other packages see it |
@@ -194,7 +194,7 @@ fn validate(o Order) Result<Order, error> { todo "check stock levels" }
 | `echo` | `echo x` (or `echo(x)`) prints `file:line` and `x` in Gloss syntax (`inspect(x)`) to standard error and evaluates to `x`; the compiler warns about each one |
 | `todo` | `todo` and `todo "message"` (the message is the rest of the expression: `todo "area of " + name`): an expression of any (expected) type, or a statement ending a function, that panics if evaluated; the compiler warns about each one. `todo("message")` is an error |
 | `inspect` | `inspect(v)` returns `v` in Gloss syntax: `Point(X: 1)`, `[1, 2]`, `{"a": 1}`, `Shape.Rect(w: 2, h: 3)`, `Some(3)` |
-| `unwrap`, `okOr` | `o.unwrap(fallback)` on `Option` and `Result` always takes the value to use instead; nothing in the prelude panics. `o.okOr(err)` turns an `Option` into a `Result`, for `?`: `val k, v = strings.cut(s, "=").okOr(errBad)?` |
+| `unwrap`, `okOr` | `o.unwrap(fallback)` on `Option` and `Result` always takes the value to use instead; nothing in the prelude panics. `o.okOr(err)` turns an `Option` into a `Result`, for `?`: `val k, v = text.cut(s, "=").okOr(errBad)?` |
 | `clone`, `matches` | `clone x` is a deep copy (lists, arrays, maps, pointers, structs, enums, tuples; strings are shared, channels and functions copied as references); `matches(a, b)` is deep equality (nil and empty lists or maps are equal). For types known at compile time the compiler generates a copy or comparison function per type (`reflectdata/gloss_deep.go`); generic code uses the prelude's reflective versions |
 | Generators | a function returning `Seq<T>` (`iter.Seq<T>` is the same type) with `yield v` statements is an iterator; stopping the loop early stops it. A sequence of pairs is a `Seq<(K, V)>`: `yield (k, v)`, and `for k, v in it` gives each pair's elements. There is no `Seq2` |
 | Tasks | no syntax: `sync.spawn(() => f(x))` runs a function in a new goroutine and returns a `sync.Task<T>` of its result; `t.wait()` waits and returns it, `t.done()` reports whether it has. An arrow function whose block returns no value, `spawn(() => { work() })`, gives a `Task<void>` (it calls `sync.spawnVoid`). `go`, `spawn f(x)` and `spawn { ... }` are errors in Gloss code |
@@ -251,7 +251,8 @@ cancellation, the clock, randomness and the logger.
 | Foundation | `text`, `fs`, `io`, `os`, `process`, `time`, `sync`, `math`, `random`, `regex`, `log`, `test` |
 | Data and network | `codec`, `json`, `toml`, `csv`, `url`, `net`, `http` |
 | Application | `cli`, `config`, `sql`, `crypto`, `id` |
-| Go-shaped (kept) | `fmt`, `strings`, `strconv`, `errors`, `cmp`, `slices`, `iter`, `unicode`, `reflect`, `testing` |
+| Go-shaped (kept) | `fmt`, `errors`, `cmp`, `slices`, `iter`, `unicode`, `reflect`, `testing` |
+| Internal to std | `strings` and `strconv` are `internal/strings` and `internal/strconv`, for the standard library's own code; importing them is an error that points at `text` |
 
 ```gloss
 val cfg = config.load<Settings>(file: "app.toml", envPrefix: "APP")?
