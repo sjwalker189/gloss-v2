@@ -57,9 +57,11 @@ self-host check and the bootstrap check.
    268 errors.
 2. Strict checking keeps the base layer's imports, prelude and names
    (`isBasePkg` ignores `strictPkg`), so the survey shows the runtime's
-   own errors rather than import cascades.
+   own errors rather than import cascades. Done: 342f148920.
 3. Move runtime/debug, metrics, pprof and trace to the toolchain's
-   library.
+   library. Done: their linknames name the new paths, and pprof's one
+   pull of a runtime symbol is a push from the runtime, which old
+   linkers accept.
 4. `uintptr` to `uint`; then `goto`, `new`, struct embedding, channel and
    `go` uses, assignments to receivers, and types with no zero value.
 5. Compiler: `?*T` narrows on `== None` and `!= None`, for locals and
