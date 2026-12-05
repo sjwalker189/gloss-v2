@@ -64,6 +64,14 @@ pub enum Error {
 			Io(p, _, _) => p,
 		}
 	}
+
+	// unwrap returns the cause of an Io error, for errors.is.
+	pub fn unwrap() Option<error> {
+		if val Io(_, _, cause) = self {
+			return Some(cause)
+		}
+		return None
+	}
 }
 
 // An Op is the kind of operation that failed.
@@ -76,6 +84,7 @@ pub enum Op {
 	Listing
 	Inspecting
 	Opening
+	Seeking
 
 	pub fn string() string {
 		return match self {
@@ -87,6 +96,7 @@ pub enum Op {
 			Listing => "listing",
 			Inspecting => "inspecting",
 			Opening => "opening",
+			Seeking => "seeking",
 		}
 	}
 }
@@ -297,12 +307,24 @@ pub struct File {
 		return Ok(infoOf(self.path, st))
 	}
 
-	// seek moves the offset for the next read or write to offset from the
-	// start (or, negative, from the end).
-	pub fn seek(offset i64) Result<void, Error> {
-		val whence = switch { case offset < 0: 2; default: 0 }
-		val _, e = host.seek(self.fd, offset, whence)
-		return check(self.path, Reading, e)
+	// seek moves the offset for the next read or write to offset bytes
+	// from the start, and returns it.
+	pub fn seek(offset i64) Result<i64, Error> { return self.seekFrom(offset, 0) }
+
+	// seekFromEnd moves the offset for the next read or write to offset
+	// bytes from the end (0 or less: seekFromEnd(0) is the end), and
+	// returns it counted from the start.
+	pub fn seekFromEnd(offset i64) Result<i64, Error> { return self.seekFrom(offset, 2) }
+
+	// position returns the offset of the next read or write.
+	pub fn position() Result<i64, Error> { return self.seekFrom(0, 1) }
+
+	fn seekFrom(offset i64, whence int) Result<i64, Error> {
+		val at, e = host.seek(self.fd, offset, whence)
+		if e != 0 {
+			return Err(errorOf(self.path, Seeking, e))
+		}
+		return Ok(at)
 	}
 
 	// sync writes the file's data to the disk.
@@ -551,16 +573,25 @@ pub fn withTempDir<T any>(f fn(dir string) T) Result<T, Error> {
 
 // Metadata
 
-// exists reports whether path names something.
+// exists reports whether path names something, a symbolic link
+// included (even one whose target is missing).
 pub fn exists(path string) bool {
 	val _, e = host.lstat(path)
 	return e == 0
 }
 
-// isDir reports whether path names a directory.
+// isDir reports whether path names a directory, following symbolic
+// links.
 pub fn isDir(path string) bool {
 	val st, e = host.stat(path)
 	return e == 0 && st.kind == host.KindDir
+}
+
+// isFile reports whether path names a regular file, following symbolic
+// links.
+pub fn isFile(path string) bool {
+	val st, e = host.stat(path)
+	return e == 0 && st.kind == host.KindFile
 }
 
 // info returns the metadata of what path names (following symbolic links).
@@ -578,10 +609,17 @@ pub struct Info {
 	pub kind Kind
 	pub size i64
 	pub modified time.Instant
-	pub mode u32
+	// permissions are the Unix permission bits: 0o644, 0o755.
+	pub permissions u32
 
 	// isDir reports whether the path is a directory.
 	pub fn isDir() bool { return self.kind == Directory }
+
+	// isFile reports whether the path is a regular file.
+	pub fn isFile() bool { return self.kind == RegularFile }
+
+	// isSymlink reports whether the path is a symbolic link.
+	pub fn isSymlink() bool { return self.kind == Symlink }
 }
 
 fn kindOf(k int) Kind {
@@ -594,7 +632,7 @@ fn kindOf(k int) Kind {
 }
 
 fn infoOf(path string, st host.Stat) Info {
-	return Info(path: path, kind: kindOf(st.kind), size: st.size, modified: time.fromUnixNanos(st.modNanos), mode: st.perm)
+	return Info(path: path, kind: kindOf(st.kind), size: st.size, modified: time.fromUnixNanos(st.modNanos), permissions: st.perm)
 }
 
 // An entry of a directory.
@@ -614,6 +652,12 @@ pub struct Entry {
 
 	// isDir reports whether the entry is a directory.
 	pub fn isDir() bool { return self.kind == Directory }
+
+	// isFile reports whether the entry is a regular file.
+	pub fn isFile() bool { return self.kind == RegularFile }
+
+	// isSymlink reports whether the entry is a symbolic link.
+	pub fn isSymlink() bool { return self.kind == Symlink }
 }
 
 // Changes and watching
@@ -699,41 +743,53 @@ fn snapshot(p string) Map<string, (i64, i64)> {
 
 // Virtual trees
 
-// An Fs is a tree of files: the machine's, an in-memory one for tests, or
-// files compiled into the program.
-pub interface Fs {
+// A Tree is a tree of files: the machine's, an in-memory one for tests,
+// or files compiled into the program. Code that reads files through a
+// Tree can be given any of them.
+pub interface Tree {
+	// readBytes reads the file at path.
 	readBytes(path string) Result<Bytes, Error>
+	// readText reads the file at path as text.
+	readText(path string) Result<string, Error>
+	// list returns the entries of the directory dir, sorted by name.
 	list(dir string) Stream<Entry, Error>
+	// exists reports whether path names a file or directory.
 	exists(path string) bool
 }
 
 // host returns the machine's files, paths relative to the working
 // directory.
-pub fn host() Fs { return HostFs() }
+pub fn host() Tree { return HostTree() }
 
-struct HostFs {
+struct HostTree {
 	pub fn readBytes(path string) Result<Bytes, Error> { return readBytes(path) }
+	pub fn readText(path string) Result<string, Error> { return readText(path) }
 	pub fn list(dir string) Stream<Entry, Error> { return list(dir) }
 	pub fn exists(path string) bool { return exists(path) }
 }
 
-// memory returns a tree of the files given, by path ("a/b.txt") and text.
-pub fn memory(files Map<string, string>) Fs {
-	val m = make(Map<string, string>)
-	for p, t in files {
-		m[clean(p)] = t
+// memory returns a tree of the files given, by path ("a/b.txt") and
+// contents, text or bytes.
+pub fn memory(files Map<string, string | Bytes>) Tree {
+	val m = make(Map<string, Bytes>)
+	for p, data in files {
+		m[clean(p)] = Bytes(dataBytes(data))
 	}
-	return MemoryFs(m)
+	return MemoryTree(m)
 }
 
-struct MemoryFs {
-	files Map<string, string>
+struct MemoryTree {
+	files Map<string, Bytes>
 
 	pub fn readBytes(path string) Result<Bytes, Error> {
 		return switch self.files.get(clean(path)) {
-		case Some(t): Ok<Bytes, Error>(Bytes(t))
+		case Some(b): Ok<Bytes, Error>(b)
 		case None: Err<Bytes, Error>(NotFound(path))
 		}
+	}
+
+	pub fn readText(path string) Result<string, Error> {
+		return self.readBytes(path).map(b => string(b))
 	}
 
 	pub fn exists(path string) bool {

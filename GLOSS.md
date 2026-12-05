@@ -260,7 +260,7 @@ val users = json.decode<List<User>>(fs.readText("users.json")?)?
 val counts = fs.lines("access.log").flatMap(l => text.words(l).collect()).countBy(w => w)?
 val pages = urls |> sync.mapAll(fetch, 8)?
 val head = text.trim((process.run("git", "rev-parse", "HEAD")?).stdout)
-http.serve(http.Router().get("/users/:id", getUser), port: os.envInt("PORT") ?? 8080)
+http.serve(http.Router().get("/users/:id", getUser), port: os.envInt("PORT")? ?? 8080)
 ```
 
 `import "P"` imports `gloss/std/P`. Below the library is the runtime
