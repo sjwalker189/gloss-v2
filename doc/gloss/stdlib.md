@@ -232,7 +232,7 @@ code idiomatic removes the helpers.
 | `errors` | done: `new`, `is`, `join` as Go's; `as<E>(err) Option<E>` replaces `As` and `AsType`; `unwrap` returns `Option<error>`; comparability check through `gloss/sys` |
 | `internal/stringslite` | done (shadows Go's for the Gloss packages) |
 | `strings` | done: index functions return `Option<int>`; `cut`, `cutLast` return `Option<(string, string)>`, `cutPrefix`, `cutSuffix` `Option<string>`; splitters return `List<string>`; `Map` is `mapRunes`, `Clone` is `duplicate`; no `title`; identical to Go on differential tests; 1.0x Go (`trim` 0.65x). Made with `misc/gloss/stdport/{pre,post}/strings.py` |
-| `iter` | done: `Seq` and `Seq2` are aliases of Go's (through `gloss/sys`), so Gloss and Go code share iterators; `pull`'s next returns `Option<V>`, `pull2`'s `Option<(K, V)>` |
+| `iter` | done: `Seq` is the prelude's `Seq` (pairs are `Seq<(K, V)>`; there is no `Seq2`); `pull`'s next returns `Option<V>` |
 | `slices` | done: `index`, `indexFunc` return `Option<int>`; `min`, `max`, `minFunc`, `maxFunc` return `Option<E>` instead of panicking; `Clone` is `duplicate`; identical to Go (sorts compared on random data); 1.01x Go |
 | `sync/atomic` | done: the types are Go's (aliases through `gloss/sys`); the functions take `Ref`s and compile to the same instructions as Go's |
 | `sync` | done: the types are Go's (aliases through `gloss/sys`): they rest on the runtime; `onceFunc`, `onceValue`, `onceValues`. Gloss's concurrency API is here too (`tasks.gl`): `spawn`/`Task`, `Channel`, `select` with `onReceive`/`onSend`/`otherwise`, `after`; it imports Go's `reflect` (select's fallback) and `time` |
