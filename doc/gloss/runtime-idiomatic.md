@@ -64,8 +64,10 @@ self-host check and the bootstrap check.
    library. Done: their linknames name the new paths, and pprof's one
    pull of a runtime symbol is a push from the runtime, which old
    linkers accept.
-4. `uintptr` (done: allowed package-wide with unsafe); then `goto`,
-   `new`, struct embedding, channel and `go` uses, assignments to
+4. `uintptr` (done: allowed package-wide with unsafe); `goto` (done:
+   each is a labeled `for`, `continue L` back and `break L` forward;
+   after a runtime edit, run a program before installing, since a loop
+   that never exits hangs the toolchain at startup); then `new`, struct embedding, channel and `go` uses, assignments to
    receivers, and types with no zero value.
 5. Compiler: `?*T` narrows on `== None` and `!= None`, for locals and
    for selector paths with no write or call between the test and the

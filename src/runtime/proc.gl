@@ -3404,384 +3404,109 @@ fn findRunnable() (gp *g, inheritTime, tryWakeP bool) { unsafe {
 	// an M.
 
 top:
-	// We may have collected an allp snapshot below. The snapshot is only
-	// required in each loop iteration. Clear it to all GC to collect the
-	// slice.
-	mp.clearAllpSnapshot()
+	for {
+		// We may have collected an allp snapshot below. The snapshot is only
+		// required in each loop iteration. Clear it to all GC to collect the
+		// slice.
+		mp.clearAllpSnapshot()
 
-	val pp = mp.p.ptr()
-	if sched.gcwaiting.Load() {
-		gcstopm()
-		goto top
-	}
-	if pp.runSafePointFn != 0 {
-		runSafePointFn()
-	}
-
-	// now and pollUntil are saved for work stealing later,
-	// which may steal timers. It's important that between now
-	// and then, nothing blocks, so these numbers remain mostly
-	// relevant.
-	var now, pollUntil, _ = pp.timers.check(0, nil)
-
-	// Try to schedule the trace reader.
-	if traceEnabled() || traceShuttingDown() {
-		val gp = traceReader()
-		if gp != nil {
-			val trace = traceAcquire()
-			casgstatus(gp, _Gwaiting, _Grunnable)
-			if trace.ok() {
-				trace.GoUnpark(gp, 0)
-				traceRelease(trace)
-			}
-			return gp, false, true
+		val pp = mp.p.ptr()
+		if sched.gcwaiting.Load() {
+			gcstopm()
+			continue top
 		}
-	}
-
-	// Try to schedule a GC worker.
-	if gcBlackenEnabled != 0 {
-		val gp, tnow = gcController.findRunnableGCWorker(pp, now)
-		if gp != nil {
-			return gp, false, true
-		}
-		now = tnow
-	}
-
-	// Check the global runnable queue once in a while to ensure fairness.
-	// Otherwise two goroutines can completely occupy the local runqueue
-	// by constantly respawning each other.
-	if pp.schedtick % 61 == 0 && !sched.runq.empty() {
-		lock(&sched.lock)
-		val gp = globrunqget()
-		unlock(&sched.lock)
-		if gp != nil {
-			return gp, false, false
-		}
-	}
-
-	// Wake up the finalizer G.
-	if fingStatus.Load() & (fingWait | fingWake) == fingWait | fingWake {
-		if val gp = wakefing(); gp != nil {
-			ready(gp, 0, true)
-		}
-	}
-
-	// Wake up one or more cleanup Gs.
-	if gcCleanups.needsWake() {
-		gcCleanups.wake()
-	}
-
-	if *cgo_yield != nil {
-		asmcgocall(*cgo_yield, nil)
-	}
-
-	// local runq
-	if val gp, inheritTime = runqget(pp); gp != nil {
-		return gp, inheritTime, false
-	}
-
-	// global runq
-	if !sched.runq.empty() {
-		lock(&sched.lock)
-		val gp, q = globrunqgetbatch(i32(len(pp.runq)) / 2)
-		unlock(&sched.lock)
-		if gp != nil {
-			if runqputbatch(pp, &q); !q.empty() {
-				throw("Couldn't put Gs into empty local runq")
-			}
-			return gp, false, false
-		}
-	}
-
-	// Poll network.
-	// This netpoll is only an optimization before we resort to stealing.
-	// We can safely skip it if there are no waiters or a thread is blocked
-	// in netpoll already. If there is any kind of logical race with that
-	// blocked thread (e.g. it has already returned from netpoll, but does
-	// not set lastpoll yet), this thread will do blocking netpoll below
-	// anyway.
-	// We only poll from one thread at a time to avoid kernel contention
-	// on machines with many cores.
-	if netpollinited() && netpollAnyWaiters() && sched.lastpoll.Load() != 0 && sched.pollingNet.Swap(1) == 0 {
-		val list, delta = netpoll(0)
-		sched.pollingNet.Store(0)
-		if !list.empty() { // non-blocking
-			val gp = list.pop()
-			injectglist(&list)
-			netpollAdjustWaiters(delta)
-			val trace = traceAcquire()
-			casgstatus(gp, _Gwaiting, _Grunnable)
-			if trace.ok() {
-				trace.GoUnpark(gp, 0)
-				traceRelease(trace)
-			}
-			return gp, false, false
-		}
-	}
-
-	// Spinning Ms: steal work from other Ps.
-	//
-	// Limit the number of spinning Ms to half the number of busy Ps.
-	// This is necessary to prevent excessive CPU consumption when
-	// GOMAXPROCS>>1 but the program parallelism is low.
-	if mp.spinning || 2 * sched.nmspinning.Load() < gomaxprocs - sched.npidle.Load() {
-		if !mp.spinning {
-			mp.becomeSpinning()
+		if pp.runSafePointFn != 0 {
+			runSafePointFn()
 		}
 
-		val gp, inheritTime, tnow, w, newWork = stealWork(now)
-		if gp != nil {
-			// Successfully stole.
-			return gp, inheritTime, false
-		}
-		if newWork {
-			// There may be new timer or GC work; restart to
-			// discover.
-			goto top
-		}
+		// now and pollUntil are saved for work stealing later,
+		// which may steal timers. It's important that between now
+		// and then, nothing blocks, so these numbers remain mostly
+		// relevant.
+		var now, pollUntil, _ = pp.timers.check(0, nil)
 
-		now = tnow
-		if w != 0 && (pollUntil == 0 || w < pollUntil) {
-			// Earlier timer to wait for.
-			pollUntil = w
-		}
-	}
-
-	// We have nothing to do.
-	//
-	// If we're in the GC mark phase, can safely scan and blacken objects,
-	// and have work to do, run idle-time marking rather than give up the P.
-	if gcBlackenEnabled != 0 && gcShouldScheduleWorker(pp) && gcController.addIdleMarkWorker() {
-		val node = (*gcBgMarkWorkerNode)(gcBgMarkWorkerPool.pop())
-		if node != nil {
-			pp.gcMarkWorkerMode = gcMarkWorkerIdleMode
-			val gp = node.gp.ptr()
-
-			val trace = traceAcquire()
-			casgstatus(gp, _Gwaiting, _Grunnable)
-			if trace.ok() {
-				trace.GoUnpark(gp, 0)
-				traceRelease(trace)
-			}
-			return gp, false, false
-		}
-		gcController.removeIdleMarkWorker()
-	}
-
-	// wasm only:
-	// If a callback returned and no other goroutine is awake,
-	// then wake event handler goroutine which pauses execution
-	// until a callback was triggered.
-	var otherReady bool
-	gp, otherReady = beforeIdle(now, pollUntil)
-	if gp != nil {
-		val trace = traceAcquire()
-		casgstatus(gp, _Gwaiting, _Grunnable)
-		if trace.ok() {
-			trace.GoUnpark(gp, 0)
-			traceRelease(trace)
-		}
-		return gp, false, false
-	}
-	if otherReady {
-		goto top
-	}
-
-	// Before we drop our P, make a snapshot of the allp slice,
-	// which can change underfoot once we no longer block
-	// safe-points. We don't need to snapshot the contents because
-	// everything up to cap(allp) is immutable.
-	//
-	// We clear the snapshot from the M after return via
-	// mp.clearAllpSnapshop (in schedule) and on each iteration of the top
-	// loop.
-	val allpSnapshot = mp.snapshotAllp()
-	// Also snapshot masks. Value changes are OK, but we can't allow
-	// len to change out from under us.
-	val idlepMaskSnapshot = idlepMask
-	val timerpMaskSnapshot = timerpMask
-
-	// return P and block
-	lock(&sched.lock)
-	if sched.gcwaiting.Load() || pp.runSafePointFn != 0 {
-		unlock(&sched.lock)
-		goto top
-	}
-	if !sched.runq.empty() {
-		val gp, q = globrunqgetbatch(i32(len(pp.runq)) / 2)
-		unlock(&sched.lock)
-		if gp == nil {
-			throw("global runq empty with non-zero runqsize")
-		}
-		if runqputbatch(pp, &q); !q.empty() {
-			throw("Couldn't put Gs into empty local runq")
-		}
-		return gp, false, false
-	}
-	if !mp.spinning && sched.needspinning.Load() == 1 {
-		// See "Delicate dance" comment below.
-		mp.becomeSpinning()
-		unlock(&sched.lock)
-		goto top
-	}
-	if releasep() != pp {
-		throw("findRunnable: wrong p")
-	}
-	now = pidleput(pp, now)
-	unlock(&sched.lock)
-
-	// Delicate dance: thread transitions from spinning to non-spinning
-	// state, potentially concurrently with submission of new work. We must
-	// drop nmspinning first and then check all sources again (with
-	// #StoreLoad memory barrier in between). If we do it the other way
-	// around, another thread can submit work after we've checked all
-	// sources but before we drop nmspinning; as a result nobody will
-	// unpark a thread to run the work.
-	//
-	// This applies to the following sources of work:
-	//
-	// * Goroutines added to the global or a per-P run queue.
-	// * New/modified-earlier timers on a per-P timer heap.
-	// * Idle-priority GC work (barring golang.org/issue/19112).
-	//
-	// If we discover new work below, we need to restore m.spinning as a
-	// signal for resetspinning to unpark a new worker thread (because
-	// there can be more than one starving goroutine).
-	//
-	// However, if after discovering new work we also observe no idle Ps
-	// (either here or in resetspinning), we have a problem. We may be
-	// racing with a non-spinning M in the block above, having found no
-	// work and preparing to release its P and park. Allowing that P to go
-	// idle will result in loss of work conservation (idle P while there is
-	// runnable work). This could result in complete deadlock in the
-	// unlikely event that we discover new work (from netpoll) right as we
-	// are racing with _all_ other Ps going idle.
-	//
-	// We use sched.needspinning to synchronize with non-spinning Ms going
-	// idle. If needspinning is set when they are about to drop their P,
-	// they abort the drop and instead become a new spinning M on our
-	// behalf. If we are not racing and the system is truly fully loaded
-	// then no spinning threads are required, and the next thread to
-	// naturally become spinning will clear the flag.
-	//
-	// Also see "Worker thread parking/unparking" comment at the top of the
-	// file.
-	val wasSpinning = mp.spinning
-	if mp.spinning {
-		mp.spinning = false
-		if sched.nmspinning.Add(-1) < 0 {
-			throw("findRunnable: negative nmspinning")
-		}
-
-		// Note the for correctness, only the last M transitioning from
-		// spinning to non-spinning must perform these rechecks to
-		// ensure no missed work. However, the runtime has some cases
-		// of transient increments of nmspinning that are decremented
-		// without going through this path, so we must be conservative
-		// and perform the check on all spinning Ms.
-		//
-		// See https://go.dev/issue/43997.
-
-		// Check global and P runqueues again.
-
-		lock(&sched.lock)
-		if !sched.runq.empty() {
-			val pp, _ = pidlegetSpinning(0)
-			if pp != nil {
-				val gp, q = globrunqgetbatch(i32(len(pp.runq)) / 2)
-				unlock(&sched.lock)
-				if gp == nil {
-					throw("global runq empty with non-zero runqsize")
+		// Try to schedule the trace reader.
+		if traceEnabled() || traceShuttingDown() {
+			val gp = traceReader()
+			if gp != nil {
+				val trace = traceAcquire()
+				casgstatus(gp, _Gwaiting, _Grunnable)
+				if trace.ok() {
+					trace.GoUnpark(gp, 0)
+					traceRelease(trace)
 				}
-				if runqputbatch(pp, &q); !q.empty() {
-					throw("Couldn't put Gs into empty local runq")
-				}
-				acquirep(pp)
-				mp.becomeSpinning()
+				return gp, false, true
+			}
+		}
+
+		// Try to schedule a GC worker.
+		if gcBlackenEnabled != 0 {
+			val gp, tnow = gcController.findRunnableGCWorker(pp, now)
+			if gp != nil {
+				return gp, false, true
+			}
+			now = tnow
+		}
+
+		// Check the global runnable queue once in a while to ensure fairness.
+		// Otherwise two goroutines can completely occupy the local runqueue
+		// by constantly respawning each other.
+		if pp.schedtick % 61 == 0 && !sched.runq.empty() {
+			lock(&sched.lock)
+			val gp = globrunqget()
+			unlock(&sched.lock)
+			if gp != nil {
 				return gp, false, false
 			}
 		}
-		unlock(&sched.lock)
 
-		val pp = checkRunqsNoP(allpSnapshot, idlepMaskSnapshot)
-		if pp != nil {
-			acquirep(pp)
-			mp.becomeSpinning()
-			goto top
-		}
-
-		// Check for idle-priority GC work again.
-		val pp, gp = checkIdleGCNoP()
-		if pp != nil {
-			acquirep(pp)
-			mp.becomeSpinning()
-
-			// Run the idle worker.
-			pp.gcMarkWorkerMode = gcMarkWorkerIdleMode
-			val trace = traceAcquire()
-			casgstatus(gp, _Gwaiting, _Grunnable)
-			if trace.ok() {
-				trace.GoUnpark(gp, 0)
-				traceRelease(trace)
-			}
-			return gp, false, false
-		}
-
-		// Finally, check for timer creation or expiry concurrently with
-		// transitioning from spinning to non-spinning.
-		//
-		// Note that we cannot use checkTimers here because it calls
-		// adjusttimers which may need to allocate memory, and that isn't
-		// allowed when we don't have an active P.
-		pollUntil = checkTimersNoP(allpSnapshot, timerpMaskSnapshot, pollUntil)
-	}
-
-	// We don't need allp anymore at this pointer, but can't clear the
-	// snapshot without a P for the write barrier..
-
-	// Poll network until next timer.
-	if netpollinited() && (netpollAnyWaiters() || pollUntil != 0) && sched.lastpoll.Swap(0) != 0 {
-		sched.pollUntil.Store(pollUntil)
-		if mp.p != 0 {
-			throw("findRunnable: netpoll with p")
-		}
-		if mp.spinning {
-			throw("findRunnable: netpoll with spinning")
-		}
-		var delay = i64(-1)
-		if pollUntil != 0 {
-			if now == 0 {
-				now = nanotime()
-			}
-			delay = pollUntil - now
-			if delay < 0 {
-				delay = 0
+		// Wake up the finalizer G.
+		if fingStatus.Load() & (fingWait | fingWake) == fingWait | fingWake {
+			if val gp = wakefing(); gp != nil {
+				ready(gp, 0, true)
 			}
 		}
-		if faketime != 0 {
-			// When using fake time, just poll.
-			delay = 0
+
+		// Wake up one or more cleanup Gs.
+		if gcCleanups.needsWake() {
+			gcCleanups.wake()
 		}
-		val list, delta = netpoll(delay) // block until new work is available
-		// Refresh now again, after potentially blocking.
-		now = nanotime()
-		sched.pollUntil.Store(0)
-		sched.lastpoll.Store(now)
-		if faketime != 0 && list.empty() {
-			// Using fake time and nothing is ready; stop M.
-			// When all M's stop, checkdead will call timejump.
-			stopm()
-			goto top
+
+		if *cgo_yield != nil {
+			asmcgocall(*cgo_yield, nil)
 		}
-		lock(&sched.lock)
-		val pp, _ = pidleget(now)
-		unlock(&sched.lock)
-		if pp == nil {
-			injectglist(&list)
-			netpollAdjustWaiters(delta)
-		} else {
-			acquirep(pp)
-			if !list.empty() {
+
+		// local runq
+		if val gp, inheritTime = runqget(pp); gp != nil {
+			return gp, inheritTime, false
+		}
+
+		// global runq
+		if !sched.runq.empty() {
+			lock(&sched.lock)
+			val gp, q = globrunqgetbatch(i32(len(pp.runq)) / 2)
+			unlock(&sched.lock)
+			if gp != nil {
+				if runqputbatch(pp, &q); !q.empty() {
+					throw("Couldn't put Gs into empty local runq")
+				}
+				return gp, false, false
+			}
+		}
+
+		// Poll network.
+		// This netpoll is only an optimization before we resort to stealing.
+		// We can safely skip it if there are no waiters or a thread is blocked
+		// in netpoll already. If there is any kind of logical race with that
+		// blocked thread (e.g. it has already returned from netpoll, but does
+		// not set lastpoll yet), this thread will do blocking netpoll below
+		// anyway.
+		// We only poll from one thread at a time to avoid kernel contention
+		// on machines with many cores.
+		if netpollinited() && netpollAnyWaiters() && sched.lastpoll.Load() != 0 && sched.pollingNet.Swap(1) == 0 {
+			val list, delta = netpoll(0)
+			sched.pollingNet.Store(0)
+			if !list.empty() { // non-blocking
 				val gp = list.pop()
 				injectglist(&list)
 				netpollAdjustWaiters(delta)
@@ -3793,19 +3518,296 @@ top:
 				}
 				return gp, false, false
 			}
-			if wasSpinning {
+		}
+
+		// Spinning Ms: steal work from other Ps.
+		//
+		// Limit the number of spinning Ms to half the number of busy Ps.
+		// This is necessary to prevent excessive CPU consumption when
+		// GOMAXPROCS>>1 but the program parallelism is low.
+		if mp.spinning || 2 * sched.nmspinning.Load() < gomaxprocs - sched.npidle.Load() {
+			if !mp.spinning {
 				mp.becomeSpinning()
 			}
-			goto top
+
+			val gp, inheritTime, tnow, w, newWork = stealWork(now)
+			if gp != nil {
+				// Successfully stole.
+				return gp, inheritTime, false
+			}
+			if newWork {
+				// There may be new timer or GC work; restart to
+				// discover.
+				continue top
+			}
+
+			now = tnow
+			if w != 0 && (pollUntil == 0 || w < pollUntil) {
+				// Earlier timer to wait for.
+				pollUntil = w
+			}
 		}
-	} else if pollUntil != 0 && netpollinited() {
-		val pollerPollUntil = sched.pollUntil.Load()
-		if pollerPollUntil == 0 || pollerPollUntil > pollUntil {
-			netpollBreak()
+
+		// We have nothing to do.
+		//
+		// If we're in the GC mark phase, can safely scan and blacken objects,
+		// and have work to do, run idle-time marking rather than give up the P.
+		if gcBlackenEnabled != 0 && gcShouldScheduleWorker(pp) && gcController.addIdleMarkWorker() {
+			val node = (*gcBgMarkWorkerNode)(gcBgMarkWorkerPool.pop())
+			if node != nil {
+				pp.gcMarkWorkerMode = gcMarkWorkerIdleMode
+				val gp = node.gp.ptr()
+
+				val trace = traceAcquire()
+				casgstatus(gp, _Gwaiting, _Grunnable)
+				if trace.ok() {
+					trace.GoUnpark(gp, 0)
+					traceRelease(trace)
+				}
+				return gp, false, false
+			}
+			gcController.removeIdleMarkWorker()
 		}
+
+		// wasm only:
+		// If a callback returned and no other goroutine is awake,
+		// then wake event handler goroutine which pauses execution
+		// until a callback was triggered.
+		var otherReady bool
+		gp, otherReady = beforeIdle(now, pollUntil)
+		if gp != nil {
+			val trace = traceAcquire()
+			casgstatus(gp, _Gwaiting, _Grunnable)
+			if trace.ok() {
+				trace.GoUnpark(gp, 0)
+				traceRelease(trace)
+			}
+			return gp, false, false
+		}
+		if otherReady {
+			continue top
+		}
+
+		// Before we drop our P, make a snapshot of the allp slice,
+		// which can change underfoot once we no longer block
+		// safe-points. We don't need to snapshot the contents because
+		// everything up to cap(allp) is immutable.
+		//
+		// We clear the snapshot from the M after return via
+		// mp.clearAllpSnapshop (in schedule) and on each iteration of the top
+		// loop.
+		val allpSnapshot = mp.snapshotAllp()
+		// Also snapshot masks. Value changes are OK, but we can't allow
+		// len to change out from under us.
+		val idlepMaskSnapshot = idlepMask
+		val timerpMaskSnapshot = timerpMask
+
+		// return P and block
+		lock(&sched.lock)
+		if sched.gcwaiting.Load() || pp.runSafePointFn != 0 {
+			unlock(&sched.lock)
+			continue top
+		}
+		if !sched.runq.empty() {
+			val gp, q = globrunqgetbatch(i32(len(pp.runq)) / 2)
+			unlock(&sched.lock)
+			if gp == nil {
+				throw("global runq empty with non-zero runqsize")
+			}
+			if runqputbatch(pp, &q); !q.empty() {
+				throw("Couldn't put Gs into empty local runq")
+			}
+			return gp, false, false
+		}
+		if !mp.spinning && sched.needspinning.Load() == 1 {
+			// See "Delicate dance" comment below.
+			mp.becomeSpinning()
+			unlock(&sched.lock)
+			continue top
+		}
+		if releasep() != pp {
+			throw("findRunnable: wrong p")
+		}
+		now = pidleput(pp, now)
+		unlock(&sched.lock)
+
+		// Delicate dance: thread transitions from spinning to non-spinning
+		// state, potentially concurrently with submission of new work. We must
+		// drop nmspinning first and then check all sources again (with
+		// #StoreLoad memory barrier in between). If we do it the other way
+		// around, another thread can submit work after we've checked all
+		// sources but before we drop nmspinning; as a result nobody will
+		// unpark a thread to run the work.
+		//
+		// This applies to the following sources of work:
+		//
+		// * Goroutines added to the global or a per-P run queue.
+		// * New/modified-earlier timers on a per-P timer heap.
+		// * Idle-priority GC work (barring golang.org/issue/19112).
+		//
+		// If we discover new work below, we need to restore m.spinning as a
+		// signal for resetspinning to unpark a new worker thread (because
+		// there can be more than one starving goroutine).
+		//
+		// However, if after discovering new work we also observe no idle Ps
+		// (either here or in resetspinning), we have a problem. We may be
+		// racing with a non-spinning M in the block above, having found no
+		// work and preparing to release its P and park. Allowing that P to go
+		// idle will result in loss of work conservation (idle P while there is
+		// runnable work). This could result in complete deadlock in the
+		// unlikely event that we discover new work (from netpoll) right as we
+		// are racing with _all_ other Ps going idle.
+		//
+		// We use sched.needspinning to synchronize with non-spinning Ms going
+		// idle. If needspinning is set when they are about to drop their P,
+		// they abort the drop and instead become a new spinning M on our
+		// behalf. If we are not racing and the system is truly fully loaded
+		// then no spinning threads are required, and the next thread to
+		// naturally become spinning will clear the flag.
+		//
+		// Also see "Worker thread parking/unparking" comment at the top of the
+		// file.
+		val wasSpinning = mp.spinning
+		if mp.spinning {
+			mp.spinning = false
+			if sched.nmspinning.Add(-1) < 0 {
+				throw("findRunnable: negative nmspinning")
+			}
+
+			// Note the for correctness, only the last M transitioning from
+			// spinning to non-spinning must perform these rechecks to
+			// ensure no missed work. However, the runtime has some cases
+			// of transient increments of nmspinning that are decremented
+			// without going through this path, so we must be conservative
+			// and perform the check on all spinning Ms.
+			//
+			// See https://go.dev/issue/43997.
+
+			// Check global and P runqueues again.
+
+			lock(&sched.lock)
+			if !sched.runq.empty() {
+				val pp, _ = pidlegetSpinning(0)
+				if pp != nil {
+					val gp, q = globrunqgetbatch(i32(len(pp.runq)) / 2)
+					unlock(&sched.lock)
+					if gp == nil {
+						throw("global runq empty with non-zero runqsize")
+					}
+					if runqputbatch(pp, &q); !q.empty() {
+						throw("Couldn't put Gs into empty local runq")
+					}
+					acquirep(pp)
+					mp.becomeSpinning()
+					return gp, false, false
+				}
+			}
+			unlock(&sched.lock)
+
+			val pp = checkRunqsNoP(allpSnapshot, idlepMaskSnapshot)
+			if pp != nil {
+				acquirep(pp)
+				mp.becomeSpinning()
+				continue top
+			}
+
+			// Check for idle-priority GC work again.
+			val pp, gp = checkIdleGCNoP()
+			if pp != nil {
+				acquirep(pp)
+				mp.becomeSpinning()
+
+				// Run the idle worker.
+				pp.gcMarkWorkerMode = gcMarkWorkerIdleMode
+				val trace = traceAcquire()
+				casgstatus(gp, _Gwaiting, _Grunnable)
+				if trace.ok() {
+					trace.GoUnpark(gp, 0)
+					traceRelease(trace)
+				}
+				return gp, false, false
+			}
+
+			// Finally, check for timer creation or expiry concurrently with
+			// transitioning from spinning to non-spinning.
+			//
+			// Note that we cannot use checkTimers here because it calls
+			// adjusttimers which may need to allocate memory, and that isn't
+			// allowed when we don't have an active P.
+			pollUntil = checkTimersNoP(allpSnapshot, timerpMaskSnapshot, pollUntil)
+		}
+
+		// We don't need allp anymore at this pointer, but can't clear the
+		// snapshot without a P for the write barrier..
+
+		// Poll network until next timer.
+		if netpollinited() && (netpollAnyWaiters() || pollUntil != 0) && sched.lastpoll.Swap(0) != 0 {
+			sched.pollUntil.Store(pollUntil)
+			if mp.p != 0 {
+				throw("findRunnable: netpoll with p")
+			}
+			if mp.spinning {
+				throw("findRunnable: netpoll with spinning")
+			}
+			var delay = i64(-1)
+			if pollUntil != 0 {
+				if now == 0 {
+					now = nanotime()
+				}
+				delay = pollUntil - now
+				if delay < 0 {
+					delay = 0
+				}
+			}
+			if faketime != 0 {
+				// When using fake time, just poll.
+				delay = 0
+			}
+			val list, delta = netpoll(delay) // block until new work is available
+			// Refresh now again, after potentially blocking.
+			now = nanotime()
+			sched.pollUntil.Store(0)
+			sched.lastpoll.Store(now)
+			if faketime != 0 && list.empty() {
+				// Using fake time and nothing is ready; stop M.
+				// When all M's stop, checkdead will call timejump.
+				stopm()
+				continue top
+			}
+			lock(&sched.lock)
+			val pp, _ = pidleget(now)
+			unlock(&sched.lock)
+			if pp == nil {
+				injectglist(&list)
+				netpollAdjustWaiters(delta)
+			} else {
+				acquirep(pp)
+				if !list.empty() {
+					val gp = list.pop()
+					injectglist(&list)
+					netpollAdjustWaiters(delta)
+					val trace = traceAcquire()
+					casgstatus(gp, _Gwaiting, _Grunnable)
+					if trace.ok() {
+						trace.GoUnpark(gp, 0)
+						traceRelease(trace)
+					}
+					return gp, false, false
+				}
+				if wasSpinning {
+					mp.becomeSpinning()
+				}
+				continue top
+			}
+		} else if pollUntil != 0 && netpollinited() {
+			val pollerPollUntil = sched.pollUntil.Load()
+			if pollerPollUntil == 0 || pollerPollUntil > pollUntil {
+				netpollBreak()
+			}
+		}
+		stopm()
+		continue top
 	}
-	stopm()
-	goto top
 }}
 
 // pollWork reports whether there is non-background work this P could
@@ -4164,83 +4166,85 @@ fn schedule() {
 	}
 
 top:
-	var pp = mp.p.ptr()
-	pp.preempt = false
+	for {
+		var pp = mp.p.ptr()
+		pp.preempt = false
 
-	// Safety check: if we are spinning, the run queue should be empty.
-	// Check this before calling checkTimers, as that might call
-	// goready to put a ready goroutine on the local run queue.
-	if mp.spinning && (pp.runnext != 0 || pp.runqhead != pp.runqtail) {
-		throw("schedule: spinning with local work")
-	}
-
-	val gp, inheritTime, tryWakeP = findRunnable() // blocks until work is available
-
-	// May be on a new P.
-	pp = mp.p.ptr()
-
-	// findRunnable may have collected an allp snapshot. The snapshot is
-	// only required within findRunnable. Clear it to all GC to collect the
-	// slice.
-	mp.clearAllpSnapshot()
-
-	// If the P was assigned a next GC mark worker but findRunnable
-	// selected anything else, release the worker so another P may run it.
-	//
-	// N.B. If this occurs because a higher-priority goroutine was selected
-	// (trace reader), then tryWakeP is set, which will wake another P to
-	// run the worker. If this occurs because the GC is no longer active,
-	// there is no need to wakep.
-	gcController.releaseNextGCMarkWorker(pp)
-
-	if debug.dontfreezetheworld > 0 && freezing.Load() {
-		// See comment in freezetheworld. We don't want to perturb
-		// scheduler state, so we didn't gcstopm in findRunnable, but
-		// also don't want to allow new goroutines to run.
-		//
-		// Deadlock here rather than in the findRunnable loop so if
-		// findRunnable is stuck in a loop we don't perturb that
-		// either.
-		lock(&deadlock)
-		lock(&deadlock)
-	}
-
-	// This thread is going to run a goroutine and is not spinning anymore,
-	// so if it was marked as spinning we need to reset it now and potentially
-	// start a new spinning M.
-	if mp.spinning {
-		resetspinning()
-	}
-
-	if sched.disable.user && !schedEnabled(gp) {
-		// Scheduling of this goroutine is disabled. Put it on
-		// the list of pending runnable goroutines for when we
-		// re-enable user scheduling and look again.
-		lock(&sched.lock)
-		if schedEnabled(gp) {
-			// Something re-enabled scheduling while we
-			// were acquiring the lock.
-			unlock(&sched.lock)
-		} else {
-			sched.disable.runnable.pushBack(gp)
-			unlock(&sched.lock)
-			goto top
+		// Safety check: if we are spinning, the run queue should be empty.
+		// Check this before calling checkTimers, as that might call
+		// goready to put a ready goroutine on the local run queue.
+		if mp.spinning && (pp.runnext != 0 || pp.runqhead != pp.runqtail) {
+			throw("schedule: spinning with local work")
 		}
-	}
 
-	// If about to schedule a not-normal goroutine (a GCworker or tracereader),
-	// wake a P if there is one.
-	if tryWakeP {
-		wakep()
-	}
-	if gp.lockedm != 0 {
-		// Hands off own p to the locked m,
-		// then blocks waiting for a new p.
-		startlockedm(gp)
-		goto top
-	}
+		val gp, inheritTime, tryWakeP = findRunnable() // blocks until work is available
 
-	execute(gp, inheritTime)
+		// May be on a new P.
+		pp = mp.p.ptr()
+
+		// findRunnable may have collected an allp snapshot. The snapshot is
+		// only required within findRunnable. Clear it to all GC to collect the
+		// slice.
+		mp.clearAllpSnapshot()
+
+		// If the P was assigned a next GC mark worker but findRunnable
+		// selected anything else, release the worker so another P may run it.
+		//
+		// N.B. If this occurs because a higher-priority goroutine was selected
+		// (trace reader), then tryWakeP is set, which will wake another P to
+		// run the worker. If this occurs because the GC is no longer active,
+		// there is no need to wakep.
+		gcController.releaseNextGCMarkWorker(pp)
+
+		if debug.dontfreezetheworld > 0 && freezing.Load() {
+			// See comment in freezetheworld. We don't want to perturb
+			// scheduler state, so we didn't gcstopm in findRunnable, but
+			// also don't want to allow new goroutines to run.
+			//
+			// Deadlock here rather than in the findRunnable loop so if
+			// findRunnable is stuck in a loop we don't perturb that
+			// either.
+			lock(&deadlock)
+			lock(&deadlock)
+		}
+
+		// This thread is going to run a goroutine and is not spinning anymore,
+		// so if it was marked as spinning we need to reset it now and potentially
+		// start a new spinning M.
+		if mp.spinning {
+			resetspinning()
+		}
+
+		if sched.disable.user && !schedEnabled(gp) {
+			// Scheduling of this goroutine is disabled. Put it on
+			// the list of pending runnable goroutines for when we
+			// re-enable user scheduling and look again.
+			lock(&sched.lock)
+			if schedEnabled(gp) {
+				// Something re-enabled scheduling while we
+				// were acquiring the lock.
+				unlock(&sched.lock)
+			} else {
+				sched.disable.runnable.pushBack(gp)
+				unlock(&sched.lock)
+				continue top
+			}
+		}
+
+		// If about to schedule a not-normal goroutine (a GCworker or tracereader),
+		// wake a P if there is one.
+		if tryWakeP {
+			wakep()
+		}
+		if gp.lockedm != 0 {
+			// Hands off own p to the locked m,
+			// then blocks waiting for a new p.
+			startlockedm(gp)
+			continue top
+		}
+
+		execute(gp, inheritTime)
+	}
 }
 
 // dropg removes the association between m and the current goroutine m->curg (gp for short).
@@ -7558,10 +7562,12 @@ fn runqput(pp *p, gp *g, next bool) {
 	}
 
 	if next {
-	retryNext:
-		val oldnext = pp.runnext
-		if !pp.runnext.cas(oldnext, guintptr(unsafe.Pointer(gp))) {
-			goto retryNext
+		var oldnext guintptr
+		for {
+			oldnext = pp.runnext
+			if pp.runnext.cas(oldnext, guintptr(unsafe.Pointer(gp))) {
+				break
+			}
 		}
 		if oldnext == 0 {
 			return
@@ -7571,21 +7577,23 @@ fn runqput(pp *p, gp *g, next bool) {
 	}
 
 retry:
-	val h = atomic.LoadAcq(&pp.runqhead) // load-acquire, synchronize with consumers
-	val t = pp.runqtail
-	if t - h < u32(len(pp.runq)) {
-		pp.runq[t % u32(len(pp.runq))].set(gp)
-		atomic.StoreRel(&pp.runqtail, t + 1) // store-release, makes the item available for consumption
-		return
+	for {
+		val h = atomic.LoadAcq(&pp.runqhead) // load-acquire, synchronize with consumers
+		val t = pp.runqtail
+		if t - h < u32(len(pp.runq)) {
+			pp.runq[t % u32(len(pp.runq))].set(gp)
+			atomic.StoreRel(&pp.runqtail, t + 1) // store-release, makes the item available for consumption
+			return
+		}
+		if runqputslow(pp, gp, h, t) {
+			return
+		}
+		// the queue is not full, now the put above must succeed
+		continue retry
 	}
-	if runqputslow(pp, gp, h, t) {
-		return
-	}
-	// the queue is not full, now the put above must succeed
-	goto retry
-}
 
-// Put g and a batch of work from local runnable queue on global queue.
+	// Put g and a batch of work from local runnable queue on global queue.
+}
 // Executed only by the owner P.
 fn runqputslow(pp *p, gp *g, h, t u32) bool {
 	var batch Array<*g, len(pp.runq) / 2 + 1>
@@ -7693,32 +7701,34 @@ fn runqdrain(pp *p) (drainQ gQueue) {
 	}
 
 retry:
-	val h = atomic.LoadAcq(&pp.runqhead) // load-acquire, synchronize with other consumers
-	val t = pp.runqtail
-	val qn = t - h
-	if qn == 0 {
+	for {
+		val h = atomic.LoadAcq(&pp.runqhead) // load-acquire, synchronize with other consumers
+		val t = pp.runqtail
+		val qn = t - h
+		if qn == 0 {
+			return
+		}
+		if qn > u32(len(pp.runq)) { // read inconsistent h and t
+			continue retry
+		}
+
+		if !atomic.CasRel(&pp.runqhead, h, h + qn) { // cas-release, commits consume
+			continue retry
+		}
+
+		// We've inverted the order in which it gets G's from the local P's runnable queue
+		// and then advances the head pointer because we don't want to mess up the statuses of G's
+		// while runqdrain() and runqsteal() are running in parallel.
+		// Thus we should advance the head pointer before draining the local P into a gQueue,
+		// so that we can update any gp.schedlink only after we take the full ownership of G,
+		// meanwhile, other P's can't access to all G's in local P's runnable queue and steal them.
+		// See https://groups.google.com/g/golang-dev/c/0pTKxEKhHSc/m/6Q85QjdVBQAJ for more details.
+		for var i = u32(0); i < qn; i++ {
+			val gp = pp.runq[(h + i) % u32(len(pp.runq))].ptr()
+			drainQ.pushBack(gp)
+		}
 		return
 	}
-	if qn > u32(len(pp.runq)) { // read inconsistent h and t
-		goto retry
-	}
-
-	if !atomic.CasRel(&pp.runqhead, h, h + qn) { // cas-release, commits consume
-		goto retry
-	}
-
-	// We've inverted the order in which it gets G's from the local P's runnable queue
-	// and then advances the head pointer because we don't want to mess up the statuses of G's
-	// while runqdrain() and runqsteal() are running in parallel.
-	// Thus we should advance the head pointer before draining the local P into a gQueue,
-	// so that we can update any gp.schedlink only after we take the full ownership of G,
-	// meanwhile, other P's can't access to all G's in local P's runnable queue and steal them.
-	// See https://groups.google.com/g/golang-dev/c/0pTKxEKhHSc/m/6Q85QjdVBQAJ for more details.
-	for var i = u32(0); i < qn; i++ {
-		val gp = pp.runq[(h + i) % u32(len(pp.runq))].ptr()
-		drainQ.pushBack(gp)
-	}
-	return
 }
 
 // Grabs a batch of goroutines from pp's runnable queue into batch.
