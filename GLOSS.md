@@ -251,8 +251,8 @@ cancellation, the clock, randomness and the logger.
 | Foundation | `text`, `fs`, `io`, `os`, `process`, `time`, `sync`, `math`, `random`, `regex`, `log`, `test` |
 | Data and network | `codec`, `json`, `toml`, `csv`, `url`, `net`, `http` |
 | Application | `cli`, `config`, `sql`, `crypto`, `id` |
-| Go-shaped (kept) | `fmt`, `errors`, `cmp`, `slices`, `iter`, `unicode`, `reflect`, `testing` |
-| Internal to std | `strings` and `strconv` are `internal/strings` and `internal/strconv`, for the standard library's own code; importing them is an error that points at `text` |
+| Go-shaped (kept) | `fmt`, `errors`, `cmp`, `slices`, `iter`, `unicode`, `testing` |
+| Internal to std | `strings`, `strconv`, `reflect` and the codec engine are `internal/strings`, `internal/strconv`, `internal/reflect` and `internal/codec`, for the standard library and the toolchain; importing one from outside the Gloss tree is an error (for strings and strconv it points at `text`) |
 
 ```gloss
 val cfg = config.load<Settings>(file: "app.toml", envPrefix: "APP")?
@@ -403,7 +403,7 @@ earlier syntax: `glosstool v1` then brings it up to date).
 - Error messages print
   constructions as composite literals in some messages; expressions
   quoted in messages print map types Go's way (`map[K]V`).
-- `reflect` names types Go's way, with square brackets:
+- Reflection (`internal/reflect`, under fmt and codec) names types Go's way, with square brackets:
   `main.Stack[int]`. (`%T` and `%#v` write `main.Stack<int>`, and
   `inspect` leaves type arguments out.)
 - Generic struct types can't infer their type arguments from a
