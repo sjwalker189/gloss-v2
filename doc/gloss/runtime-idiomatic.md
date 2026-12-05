@@ -45,6 +45,16 @@ These counts understate the work: there are 2,399 `uintptr` uses but 64
   the compiler narrows: after `p == None` returns, or inside
   `if p != None`, `p` is `*T`, as `is` narrows unions. No `.expect()`
   noise.
+- **Goroutines and channels stay in the runtime and gloss/std/sync.**
+  They are what Gloss's tasks and channels are made of: sync.spawn and
+  sync.Channel are `go` and `chan` underneath, and the runtime's own
+  background goroutines (sweeper, scavenger, finalizers, mark workers,
+  trace reader, signal handling) use them as sync does. A runtime
+  spawn(f) helper is no replacement: the runtime may not allocate
+  implicitly, and a closure passed to a helper escapes, where a `go`
+  statement's closure is an explicit allocation. Step 8 gives these
+  two packages their own predicate for `go`, `chan`, send, receive and
+  `select`, instead of the translated-code exemption.
 - **The runtime keeps its Go-shaped public names** (`runtime.GC`,
   `KeepAlive`, `SetFinalizer`) while the translated toolchain calls them;
   renaming them is part of moving the toolchain off Go's library (1.x).
@@ -71,9 +81,12 @@ self-host check and the bootstrap check.
    and `&(&cell<T>(v: x)).v` for a value that is not a struct, since the
    runtime allocates only explicitly); complex numbers (done: the
    helpers the compiler calls for the toolchain's library take a
-   complex value's parts, passed as the value is); then struct
-   embedding, channel and `go` uses, assignments to receivers, and
-   types with no zero value.
+   complex value's parts, passed as the value is); channels and `go`
+   (they stay: see Decisions); struct embedding (done: named fields,
+   `_ sys.NotInHeap` for the not-in-heap marker); assignments to
+   parameters and receivers (done: `var x = x`, `var self = self` in a
+   value method that changes its copy). Types with no zero value are
+   left to step 7: nearly all are structs with pointer fields.
 5. Compiler: `?*T` narrows on `== None` and `!= None`, for locals and
    for selector paths with no write or call between the test and the
    use, as union narrowing does. LSP and docs too.
@@ -81,7 +94,9 @@ self-host check and the bootstrap check.
    the runtime, so the runtime can't use narrowing before one exists.
 7. Nil pointers to `?*T`, package by package: internal/runtime first,
    then runtime by subsystem (scheduler, allocator, GC, the rest).
-8. Remove the runtime layer from `isLegacyPkg` and `isShrunkPkg`;
+8. Remove the runtime layer from `isLegacyPkg` and `isShrunkPkg`, with
+   a predicate for the two packages that implement tasks (runtime and
+   gloss/std/sync) keeping `go`, `chan` and `select`;
    TestStd checks it strictly from then on. It stays in `isBasePkg`: the
    base layer has no prelude (gloss/core stands on the runtime), resolves
    its imports to the base layer, and keeps the symbol names that
