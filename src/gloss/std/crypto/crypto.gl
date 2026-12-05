@@ -8,20 +8,25 @@
 //	val stored = crypto.hashPassword(pw)          // to keep in the database
 //	val ok = crypto.verifyPassword(attempt, stored)
 //	val key = crypto.newKey()
-//	val box = crypto.seal(key, "secret")          // encrypted and authenticated
-//	val plain = crypto.open(key, box)?
+//	val box = crypto.seal(key, "secret", "user 42") // encrypted, authenticated, bound to "user 42"
+//	val plain = crypto.open(key, box, "user 42")?
 //	val session = crypto.token()                  // 32 random bytes, URL-safe
 //
-// Outputs name their algorithm where one is stored ("$pbkdf2-sha256$..."),
-// so a later version can change it and still read old ones. The packages
-// under crypto/ (sha256, sha512, hmac, pbkdf2, aes, gcm, ed25519, subtle)
-// have the primitives, for protocols that dictate them.
+// Outputs name their algorithm where one is stored ("$pbkdf2-sha256$..."
+// for passwords, a version byte for sealed data), so a later version can
+// change it and still read old ones. The packages under crypto/ have the
+// primitives, for protocols that dictate them: hashes (hash, sha256,
+// sha512), MACs and key derivation (hmac, hkdf, pbkdf2), ciphers (aes,
+// gcm, chacha20poly1305), signatures and key exchange (ed25519, ecdsa,
+// rsa, ecdh), certificates (pem, x509), TLS (tls) and constant-time
+// helpers (subtle).
 package crypto
 
 import (
-	"crypto/hash"
+	"crypto/chacha20poly1305"
 	"crypto/ed25519"
-	"crypto/gcm"
+	"crypto/hash"
+	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/pbkdf2"
 	"crypto/sha256"
@@ -112,9 +117,12 @@ pub fn needsRehash(stored string) bool {
 
 // Sealing
 
-// A secret key for seal and mac.
+// A secret key for seal and mac. Each derives its own key from it
+// (HKDF-SHA-256), so one Key serves both.
 pub struct Key {
-	k List<u8>
+	k       List<u8>
+	sealKey List<u8>
+	macKey  List<u8>
 
 	// bytes returns the key's 32 bytes, to store.
 	pub fn bytes() Bytes { return Bytes(self.k) }
@@ -122,38 +130,56 @@ pub struct Key {
 	pub fn string() string { return "Key(…)" }
 }
 
+fn keyOf(k List<u8>) Key {
+	val sub = (info string) => List<u8>(hkdf.key(hash.Algorithm.Sha256, k, 32, [], List<u8>(info)))
+	return Key(k: k, sealKey: sub("gloss/crypto seal v1"), macKey: sub("gloss/crypto mac v1"))
+}
+
 // newKey returns a random key.
-pub fn newKey() Key { return Key(randomBytes(32)) }
+pub fn newKey() Key { return keyOf(randomBytes(32)) }
 
 // keyFrom returns the key with bytes b (32 of them), from bytes().
 pub fn keyFrom(b Bytes) Result<Key, Error> {
 	if len(b) != 32 {
 		return Err(Malformed(`a key is 32 bytes, not ${len(b)}`))
 	}
-	return Ok(Key(b.mutable()))
+	return Ok(keyOf(b.mutable()))
 }
 
-// seal encrypts and authenticates plaintext with key (AES-256-GCM, with a
-// random nonce at the front of the result).
-pub fn seal(key Key, plaintext string | Bytes) Bytes {
-	val nonce = randomBytes(gcm.NonceSize)
-	return Bytes(aead(key).appendSeal(nonce, nonce, data(plaintext), []).expect("a 12-byte nonce"))
+// The version byte sealed data starts with: 1 is ChaCha20-Poly1305 with a
+// random 12-byte nonce.
+const sealVersion u8 = 1
+
+// seal encrypts and authenticates plaintext with key, bound to context:
+// open needs the same context, so a value sealed for one row, user or
+// purpose can't be passed off as another's. The result is a version
+// byte, a random nonce, and the ChaCha20-Poly1305 ciphertext and tag.
+pub fn seal(key Key, plaintext string | Bytes, context string = "") Bytes {
+	return sealWith(key, randomBytes(chacha20poly1305.NonceSize), data(plaintext), context)
 }
 
-// open decrypts what seal made with key, or fails if it was changed or
-// the key is wrong.
-pub fn open(key Key, sealed Bytes) Result<Bytes, Error> {
-	val n = gcm.NonceSize
-	if len(sealed) < n {
+fn sealWith(key Key, nonce List<u8>, plaintext List<u8>, context string) Bytes {
+	val out = List<u8>([sealVersion]).concat(nonce)
+	return Bytes(aead(key).appendSeal(out, nonce, plaintext, List<u8>(context)).expect("a 12-byte nonce"))
+}
+
+// open decrypts what seal made with key and context, or fails if it was
+// changed, or the key or context is wrong.
+pub fn open(key Key, sealed Bytes, context string = "") Result<Bytes, Error> {
+	val n = chacha20poly1305.NonceSize
+	if len(sealed) < 1 + n + chacha20poly1305.TagSize {
 		return Err(Malformed("too short to be sealed data"))
 	}
-	return match aead(key).open(sealed[:n], sealed[n:], []) {
-		Ok(plain) => Ok(Bytes(plain)),
+	if sealed[0] != sealVersion {
+		return Err(Malformed(`unknown sealed data version ${sealed[0]}`))
+	}
+	return match aead(key).open(sealed[1:1 + n], sealed[1 + n:], List<u8>(context)) {
+		Ok(plain) => Ok(plain),
 		Err(_) => Err(Tampered),
 	}
 }
 
-fn aead(key Key) gcm.Aead { return gcm.withKey(key.k).expect("a Key is 32 bytes") }
+fn aead(key Key) chacha20poly1305.Aead { return chacha20poly1305.withKey(key.sealKey).expect("a Key is 32 bytes") }
 
 // Signing
 
@@ -165,10 +191,7 @@ pub struct SigningKey {
 	pub fn public() PublicKey { return PublicKey(self.k.public()) }
 
 	// bytes returns the key's seed, to store.
-	pub fn bytes() Bytes {
-		val seed = self.k.seed()
-		return Bytes(seed[:])
-	}
+	pub fn bytes() Bytes { return self.k.seed() }
 
 	pub fn string() string { return "SigningKey(…)" }
 }
@@ -178,10 +201,7 @@ pub struct PublicKey {
 	k ed25519.PublicKey
 
 	// bytes returns the key, to share.
-	pub fn bytes() Bytes {
-		val b = self.k.bytes()
-		return Bytes(b[:])
-	}
+	pub fn bytes() Bytes { return self.k.bytes() }
 }
 
 // newSigningKey returns a random signing key.
@@ -210,10 +230,7 @@ pub fn publicKeyFrom(b Bytes) Result<PublicKey, Error> {
 }
 
 // sign returns the signature of message by key.
-pub fn sign(key SigningKey, message string | Bytes) Bytes {
-	val sig = key.k.sign(data(message))
-	return Bytes(sig[:])
-}
+pub fn sign(key SigningKey, message string | Bytes) Bytes { return key.k.sign(data(message)) }
 
 // verify reports whether signature is key's signature of message.
 pub fn verify(key PublicKey, message string | Bytes, signature Bytes) bool {
@@ -225,14 +242,13 @@ pub fn verify(key PublicKey, message string | Bytes, signature Bytes) bool {
 // checksum returns the SHA-256 hash of data, in hexadecimal: for
 // detecting changes, not for passwords.
 pub fn checksum(d string | Bytes) string {
-	val h = sha256.sum(data(d))
-	return Bytes(h[:]).toHex()
+	return sha256.sum(data(d)).toHex()
 }
 
-// mac returns the HMAC-SHA-256 of message with key: a tag that proves it
-// came from someone with the key.
+// mac returns the HMAC-SHA-256 of message with key (with its own key,
+// derived from key): a tag that proves it came from someone with the key.
 pub fn mac(key Key, message string | Bytes) Bytes {
-	return Bytes(hmac.sum(hash.Algorithm.Sha256, key.k, data(message)))
+	return hmac.sum(hash.Algorithm.Sha256, key.macKey, data(message))
 }
 
 // equal reports whether a and b are the same, in time that doesn't depend
