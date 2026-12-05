@@ -1,0 +1,242 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package lsp
+
+// Renaming many names at once, across a tree: glosstool rename.
+
+import (
+	"../types"
+	"fs"
+	"process"
+	"strings"
+)
+
+// A Rename renames a name declared in the package in dir: a
+// package-level name (pi), or a field or method of one of its types
+// (Builder.writeString).
+pub struct Rename {
+	pub dir     string
+	pub name    string
+	pub newName string
+}
+
+// An Edit replaces len bytes at offset off of a file with text.
+pub struct Edit {
+	pub off  int
+	pub len  int
+	pub text string
+}
+
+// renameTarget returns the object r names in the package ps.
+fn renameTarget(ps *Package, r Rename) Result<types.Object, string> {
+	if val None = ps.pkg {
+		return Err(`${r.dir}: the package didn't load`)
+	}
+	val pkg = must(ps.pkg)
+	val parts = strings.split(r.name, ".")
+	val top = pkg.scope.elems.get(parts[0])
+	if val None = top {
+		return Err(`${r.dir}: no ${parts[0]} in package ${pkg.name}`)
+	}
+	if len(parts) == 1 {
+		return Ok(must(top))
+	}
+	val tn, ok = must(top).(*types.TypeName)
+	if !ok || len(parts) != 2 {
+		return Err(`${r.dir}: ${r.name} is not Type.member`)
+	}
+	return match types.lookup(must(tn.typ), parts[1]) {
+		FieldSel(f, _) => Ok<types.Object, string>(f),
+		MethodSel(m, _) => Ok<types.Object, string>(m),
+		_ => Err(`${r.dir}: ${parts[0]} has no field or method ${parts[1]}`),
+	}
+}
+
+// renameAll returns the edits, by file, that make the renames rs: every
+// use of each name in its package and in the packages under root that
+// import it. Program directories holding a main package per file
+// (test/gloss) get a textual edit of pkg.name for package-level names.
+pub fn renameAll(root string, rs List<Rename>) Result<Map<string, List<Edit>>, string> {
+	var edits Map<string, List<Edit>> = {}
+	val add = (path string, off int, n int, text string) => {
+		var l = edits.get(path) ?? []
+		for e in l {
+			if e.off == off {
+				return
+			}
+		}
+		l.push(Edit(off: off, len: n, text: text))
+		edits[path] = l
+	}
+	// The objects, by the directory declaring them.
+	var targets List<(Rename, types.Object, string)>
+	var loaded Map<string, *Package> = {}
+	val loadDir = (dir string) => {
+		if val Some(p) = loaded.get(dir) {
+			return p
+		}
+		val p = load(dir, {})
+		loaded[dir] = p
+		return p
+	}
+	for r in rs {
+		val ps = loadDir(r.dir)
+		val o = renameTarget(ps, r)?
+		targets.push((r, o, packagePath(r.dir)))
+	}
+	val dirs = trackedDirs(root)
+	for dir in dirs {
+		var wanted List<(Rename, types.Object)>
+		for t in targets {
+			val r, o, ppath = t
+			if dir == r.dir || importsPackage(dir, r.dir, ppath) {
+				wanted.push((r, o))
+			}
+		}
+		if len(wanted) == 0 {
+			continue
+		}
+		if perFileMains(dir) {
+			for f in glossFiles(dir) {
+				textualRenames(f, wanted, add)
+			}
+			continue
+		}
+		val ps = loadDir(dir)
+		for i, path in ps.paths {
+			eachName(ps.root(i), n => {
+				val text = n.tok.text()
+				for w in wanted {
+					val r, o = w
+					val last = lastPart(r.name)
+					if text != last && text != flipCase(last) {
+						continue
+					}
+					if val Some(obj) = ps.objectOf(i, n.tok, n.parent) {
+						if sameDecl(obj, o) {
+							add(path, int(n.tok.start()), len(text), lastPart(r.newName))
+						}
+					}
+				}
+			})
+		}
+	}
+	return Ok(edits)
+}
+
+// textualRenames edits pkg.name in the file path, for each package-level
+// rename of a package the file imports.
+fn textualRenames(path string, wanted List<(Rename, types.Object)>, add fn(string, int, int, string)) {
+	val src = readText(path)
+	for w in wanted {
+		val r, o = w
+		if strings.contains(r.name, ".") {
+			continue
+		}
+		val pkgName = must(o.objPkg()).name
+		for old in [r.name, flipCase(r.name)] {
+			val needle = pkgName + "." + old
+			var from = 0
+			for {
+				val found = strings.index(src[from:], needle)
+				if val None = found {
+					break
+				}
+				val start = from + must(found)
+				val end = start + len(needle)
+				val before = switch { case start == 0: ' '; default: rune(src[start - 1]) }
+				val after = switch { case end >= len(src): ' '; default: rune(src[end]) }
+				if !isIdentRune(before) && before != '.' && !isIdentRune(after) {
+					add(path, start + len(pkgName) + 1, len(old), r.newName)
+				}
+				from = end
+			}
+		}
+	}
+}
+
+// sameDecl reports whether a and b are declared at one place, whatever
+// case an importer's Go-name lookup gave the name.
+fn sameDecl(a, b types.Object) bool {
+	if a == b {
+		return true
+	}
+	val pa = a.objPos()
+	val pb = b.objPos()
+	return pa.line > 0 && pa.line == pb.line && pa.col == pb.col && pa.file == pb.file
+}
+
+// lastPart returns the part of a dotted name after its last dot.
+fn lastPart(name string) string {
+	return match strings.lastIndex(name, ".") {
+		Some(i) => name[i + 1:],
+		None => name,
+	}
+}
+
+fn isIdentRune(c rune) bool {
+	return c == '_' || ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9')
+}
+
+// perFileMains reports whether dir is a directory of programs, one per
+// file, rather than one package.
+fn perFileMains(dir string) bool {
+	var mains = 0
+	for f in glossFiles(dir) {
+		if strings.hasSuffix(f, "_test.gl") {
+			continue
+		}
+		val text = readText(f)
+		if strings.contains(text, "\npackage main\n") && strings.contains(text, "\nfn main()") {
+			mains++
+		}
+	}
+	return mains > 1
+}
+
+// trackedDirs returns the directories under root with .gl files that git
+// tracks, but not testdata ones; or, outside a git checkout, every
+// directory with .gl files.
+fn trackedDirs(root string) List<string> {
+	if val Ok(out) = process.command("git", "ls-files", "*.gl").dir(root).run() {
+		var seen Map<string, bool> = {}
+		var dirs List<string>
+		for line in strings.split(out.stdout, "\n") {
+			if line == "" || strings.contains(line, "/testdata/") {
+				continue
+			}
+			val d = fs.join(root, fs.dir(line))
+			if !seen.get(d).unwrap(false) {
+				seen[d] = true
+				dirs.push(d)
+			}
+		}
+		return dirs
+	}
+	return packageDirsUnder(root)
+}
+
+// flipCase returns name with the case of its first letter changed.
+fn flipCase(name string) string {
+	if len(name) == 0 {
+		return name
+	}
+	val first = name[:1]
+	if strings.toUpper(first) == first {
+		return strings.toLower(first) + name[1:]
+	}
+	return strings.toUpper(first) + name[1:]
+}
+
+// applyEdits returns src with the edits made.
+pub fn applyEdits(src string, edits List<Edit>) string {
+	var sorted = edits
+	sorted.sort((a, b) => b.off - a.off)
+	var out = src
+	for e in sorted {
+		out = out[:e.off] + e.text + out[e.off + e.len:]
+	}
+	return out
+}
