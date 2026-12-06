@@ -529,7 +529,7 @@ TEXT runtime·cgoSigtramp(SB),NOSPLIT|NOFRAME,$0
 	MOVW	m_ncgo(R6), R7
 	CBZW	R7, sigtramp    // g.m.ncgo = 0
 	MOVD	m_curg(R6), R8
-	CBZ	R8, sigtramp    // g.m.curg == nil
+	CBZ	R8, sigtramp    // g.m.curg == None
 	MOVD	g_syscallsp(R8), R7
 	CBZ	R7,	sigtramp    // g.m.curg.syscallsp == 0
 	MOVD	m_cgoCallers(R6), R4 // R4 is the fifth arg in C calling convention.

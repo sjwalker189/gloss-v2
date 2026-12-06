@@ -421,7 +421,7 @@ TEXT runtime·cgoSigtramp(SB),NOSPLIT,$0
 	JZ	sigtramp        // g.m.ncgo == 0
 	MOVQ	m_curg(AX), CX
 	TESTQ	CX, CX
-	JZ	sigtramp        // g.m.curg == nil
+	JZ	sigtramp        // g.m.curg == None
 	MOVQ	g_syscallsp(CX), CX
 	TESTQ	CX, CX
 	JZ	sigtramp        // g.m.curg.syscallsp == 0

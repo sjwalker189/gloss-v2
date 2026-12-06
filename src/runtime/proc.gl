@@ -459,7 +459,7 @@ fn gopark(unlockf fn(*g, rawptr) bool, lock rawptr, reason waitReason, traceReas
 		checkTimeouts() // timeouts may expire while two goroutines keep the scheduler busy
 	}
 	val mp = acquirem()
-	val gp = mp.curg
+	val gp = mp.running()
 	val status = readgstatus(gp)
 	if status != _Grunning && status != _Gscanrunning {
 		throw("gopark: bad g status")
@@ -1100,6 +1100,16 @@ fn pprof_makeProfStack() List<uintptr> { return makeProfStack() }
 extend m {
 	// curp returns the P this M holds. Code that calls it runs with a P;
 	// an M without one is a scheduler bug.
+	// running returns the user goroutine this M is running. Code that calls
+	// it runs on that goroutine or knows the M is in the middle of one.
+	@nosplit
+	mut fn running() *g {
+		if self.curg == None {
+			throwAbsent("m has no curg")
+		}
+		unsafe { return (*g)(rawptr(self.curg)) }
+	}
+
 	// takeNextp hands over the P another M passed this one before waking
 	// it.
 	mut fn takeNextp() *p {
@@ -1687,7 +1697,7 @@ fn stopTheWorldWithSema(reason stwReason) worldStop {
 	//
 	// N.B. The execution tracer is not aware of this status transition and
 	// handles it specially based on the wait reason.
-	casGToWaitingForSuspendG(curm().curg, _Grunning, waitReasonStoppingTheWorld)
+	casGToWaitingForSuspendG(curm().running(), _Grunning, waitReasonStoppingTheWorld)
 
 	val trace = traceAcquire()
 	if trace.ok() {
@@ -1790,7 +1800,7 @@ fn stopTheWorldWithSema(reason stwReason) worldStop {
 	worldStopped()
 
 	// Switch back to _Grunning, now that the world is stopped.
-	casgstatus(curm().curg, _Gwaiting, _Grunning)
+	casgstatus(curm().running(), _Gwaiting, _Grunning)
 
 	return worldStop(
 		reason:           reason,
@@ -2082,19 +2092,21 @@ fn mexit(osStack bool) {
 
 	// Remove m from allm.
 	lock(&sched.lock)
-found: switch {
-	default:
-		for var pprev = &allm; *pprev != nil; pprev = &(*pprev).alllink {
-			if *pprev == mp {
-				*pprev = mp.alllink
-				break found
-			}
+	var pprev = &allm
+	for {
+		val cur = *pprev
+		if cur == None {
+			throw("m not found in allm")
 		}
-		throw("m not found in allm")
+		if cur == mp {
+			*pprev = mp.alllink
+			break
+		}
+		pprev = &cur.alllink
 	}
 	mp.freeWait.Store(freeMWait)
 	mp.freelink = sched.freem
-	sched.freem = mp
+	sched.freem = Some(mp)
 	unlock(&sched.lock)
 
 	atomic.Xadd64(&ncgocall, i64(mp.ncgocall))
@@ -2152,7 +2164,7 @@ found: switch {
 // part of the current goroutine's stack, since the GC may move it.
 fn forEachP(reason waitReason, fn_ fn(*p)) {
 	systemstack(fn() {
-		val gp = curm().curg
+		val gp = curm().running()
 		// Mark the user stack as preemptible so that it may be scanned
 		// by the GC or observed by the execution tracer. Otherwise, our
 		// attempt to force all P's to a safepoint could result in a
@@ -2323,17 +2335,18 @@ fn allocm(pp *p, fn_ fn(), id i64) *m {
 
 	// Release the free M list. We need to do this somewhere and
 	// this may free up a stack we can use.
-	if sched.freem != nil {
+	if sched.freem != None {
 		lock(&sched.lock)
-		var newList *m
-		for var freem = sched.freem; freem != nil; {
+		var newList ?*m
+		var next = sched.freem
+		for next != None {
+			val freem = next
+			next = freem.freelink
 			// Wait for freeWait to indicate that freem's stack is unused.
 			val wait = freem.freeWait.Load()
 			if wait == freeMWait {
-				val next = freem.freelink
 				freem.freelink = newList
-				newList = freem
-				freem = next
+				newList = Some(freem)
 				continue
 			}
 			// Drop any remaining trace resources.
@@ -2357,7 +2370,6 @@ fn allocm(pp *p, fn_ fn(), id i64) *m {
 					}
 				})
 			}
-			freem = freem.freelink
 		}
 		sched.freem = newList
 		unlock(&sched.lock)
@@ -2495,7 +2507,7 @@ fn needm(signal bool) {
 	}
 
 	// mp.curg is now a real goroutine.
-	casgstatus(mp.curg, _Gdeadextra, _Gsyscall)
+	casgstatus(mp.running(), _Gdeadextra, _Gsyscall)
 	sched.ngsys.Add(-1)
 
 	// This is technically inaccurate, but we set isExtraInC to false above,
@@ -2510,7 +2522,7 @@ fn needm(signal bool) {
 
 	if !signal {
 		if trace.ok() {
-			trace.GoCreateSyscall(mp.curg)
+			trace.GoCreateSyscall(mp.running())
 			traceRelease(trace)
 		}
 	}
@@ -2565,7 +2577,7 @@ fn oneNewExtraM() {
 	// from traceback and stack scans.
 	casgstatus(gp, _Gidle, _Gdeadextra)
 	gp.m = Some(mp)
-	mp.curg = gp
+	mp.curg = Some(gp)
 	mp.isextra = true
 	// mark we are in C by default.
 	mp.isExtraInC = true
@@ -2638,8 +2650,8 @@ fn dropm() {
 	}
 
 	// Return mp.curg to _Gdeadextra state.
-	casgstatus(mp.curg, _Gsyscall, _Gdeadextra)
-	mp.curg.preemptStop = false
+	casgstatus(mp.running(), _Gsyscall, _Gdeadextra)
+	mp.running().preemptStop = false
 	sched.ngsys.Add(1)
 	decGSyscallNoP(mp)
 
@@ -2667,7 +2679,7 @@ fn dropm() {
 
 	// Reset trace state unconditionally. This goroutine is being 'destroyed'
 	// from the perspective of the tracer.
-	mp.curg.trace.reset()
+	mp.running().trace.reset()
 
 	// Flush all the M's buffers. This is necessary because the M might
 	// be used on a different thread with a different procid, so we have
@@ -2914,7 +2926,7 @@ fn newm(fn_ fn(), pp *p, id i64) {
 	val mp = allocm(pp, fn_, id)
 	mp.nextp.set(Some(pp))
 	mp.sigmask = initSigmask
-	if val gp = getg(); gp != nil && gp.mp() != nil && (gp.mp().lockedExt != 0 || gp.mp().incgo) && GOOS != "plan9" {
+	if val gp = getg(); gp != nil && gp.m != None && (gp.m.lockedExt != 0 || gp.m.incgo) && GOOS != "plan9" {
 		// We're on a locked M or a thread that may have been
 		// started by C. The kernel state of this thread may
 		// be strange (the user may have locked it for that
@@ -3378,7 +3390,7 @@ fn execute(gp *g, inheritTime bool) {
 	}
 
 	// Assign gp.m before entering _Grunning so running Gs have an M.
-	mp.curg = gp
+	mp.curg = Some(gp)
 	gp.m = Some(mp)
 	gp.syncSafePoint = false // Clear the flag, which may have been set by morestack.
 	casgstatus(gp, _Grunnable, _Grunning)
@@ -4286,7 +4298,7 @@ top:
 fn dropg() {
 	val gp = getg()
 
-	setMNoWB(&gp.mp().curg.m, nil)
+	setMNoWB(&gp.mp().running().m, nil)
 	setGNoWB(&gp.mp().curg, nil)
 }
 
@@ -5234,7 +5246,7 @@ fn decGSyscallNoP(mp *m) {
 @linkname("syscall.runtime_BeforeFork")
 @nosplit
 fn syscall_runtime_BeforeFork() {
-	val gp = curm().curg
+	val gp = curm().running()
 
 	// Block signals during a fork, so that the child does not run
 	// a signal handler before exec if a signal is sent to the process
@@ -5263,7 +5275,7 @@ fn syscall_runtime_BeforeFork() {
 @linkname("syscall.runtime_AfterFork")
 @nosplit
 fn syscall_runtime_AfterFork() {
-	val gp = curm().curg
+	val gp = curm().running()
 
 	// See the comments in beforefork.
 	gp.stackguard0 = gp.stack.lo + stackGuard
@@ -5434,8 +5446,8 @@ fn newproc1(fn_ *funcval, callergp *g, callerpc uintptr, parked bool, waitreason
 	} else {
 		// Only user goroutines inherit synctest groups and pprof labels.
 		newg.bubble = callergp.bubble
-		if mp.curg != nil {
-			newg.labels = mp.curg.labels
+		if mp.curg != None {
+			newg.labels = mp.running().labels
 		}
 		if goroutineProfile.active {
 			// A concurrent goroutine profile is running. It should include
@@ -5879,7 +5891,7 @@ fn sigprof(pc, sp, lr uintptr, gp *g, mp *m) {
 	var u unwinder
 	var stk Array<uintptr, maxCPUProfStack>
 	var n = 0
-	if mp.ncgo > 0 && mp.curg != nil && mp.curg.syscallpc != 0 && mp.curg.syscallsp != 0 {
+	if mp.ncgo > 0 && mp.running() != nil && mp.running().syscallpc != 0 && mp.running().syscallsp != 0 {
 		var cgoOff = 0
 		// Check cgoCallersUse to make sure that we are not
 		// interrupting other code that is fiddling with
@@ -5895,7 +5907,7 @@ fn sigprof(pc, sp, lr uintptr, gp *g, mp *m) {
 		}
 
 		// Collect Go stack that leads to the cgo call.
-		u.initAt(mp.curg.syscallpc, mp.curg.syscallsp, 0, mp.curg, unwindSilentErrors)
+		u.initAt(mp.running().syscallpc, mp.running().syscallsp, 0, mp.running(), unwindSilentErrors)
 	} else if usesLibcall() && mp.libcallg != 0 && mp.libcallpc != 0 && mp.libcallsp != 0 {
 		// Libcall, i.e. runtime syscall on windows.
 		// Collect Go stack that leads to the call.
@@ -5932,8 +5944,8 @@ fn sigprof(pc, sp, lr uintptr, gp *g, mp *m) {
 		// with no g, so gp could nil. The other nil checks are done out of
 		// caution, but not expected to be nil in practice.
 		var tagPtr *rawptr
-		if gp != nil && gp.m != None && gp.m.curg != nil {
-			tagPtr = &gp.mp().curg.labels
+		if gp != nil && gp.m != None && gp.m.curg != None {
+			tagPtr = &gp.mp().running().labels
 		}
 		cpuprof.add(tagPtr, stk[:n])
 
@@ -5942,8 +5954,8 @@ fn sigprof(pc, sp, lr uintptr, gp *g, mp *m) {
 		var pp ?*p
 		if gp != nil {
 			if val Some(gm) = gp.m {
-				if gm.curg != nil {
-					gprof = gm.curg
+				if gm.curg != None {
+					gprof = gm.running()
 				}
 				mp = Some(gm)
 				pp = gm.p.ptr()
@@ -6914,7 +6926,7 @@ fn setBlockOnExitSyscall(pp *p) (syscallingThread, bool) {
 		return syscallingThread(), false
 	}
 	val gp = mp.curg
-	if gp == nil {
+	if gp == None {
 		// Nothing to do.
 		return syscallingThread(), false
 	}
@@ -6973,7 +6985,7 @@ fn preemptone(pp *p) bool {
 		return false
 	}
 	val gp = mp.curg
-	if gp == nil || gp == mp.g0 {
+	if gp == None || gp == mp.g0 {
 		return false
 	}
 	if readgstatus(gp) &^ _Gscan == _Gsyscall {
@@ -7055,7 +7067,7 @@ fn schedtrace(detailed bool) {
 		return
 	}
 
-	for var mp = allm; mp != nil; mp = mp.alllink {
+	for var mp = allm; mp != None; mp = mp.alllink {
 		val pp = mp.p.ptr()
 		print("  M", mp.id, ": p=")
 		if pp != None {
@@ -7064,8 +7076,8 @@ fn schedtrace(detailed bool) {
 			print("nil")
 		}
 		print(" curg=")
-		if mp.curg != nil {
-			print(mp.curg.goid)
+		if mp.curg != None {
+			print(mp.running().goid)
 		} else {
 			print("nil")
 		}
@@ -7786,7 +7798,7 @@ fn runqgrab(pp *p, batch *Array<guintptr, 256>, batchHead u32, stealRunNextG boo
 				if val next = pp.runnext; next != 0 {
 					if pp.status == _Prunning {
 						if val mp = pp.m.ptr(); mp != nil {
-							if val gp = mp.curg; gp == nil || readgstatus(gp) &^ _Gscan != _Gsyscall {
+							if val gp = mp.curg; gp == None || readgstatus(gp) &^ _Gscan != _Gsyscall {
 								// Sleep to ensure that pp isn't about to run the g
 								// we are about to steal.
 								// The important use case here is when the g running
