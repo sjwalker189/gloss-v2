@@ -32,7 +32,7 @@ import (
 //
 // The zero value of Pinner is ready to use.
 struct Pinner {
-	pinner *pinner
+	pinner ?*pinner
 
 	// Pin pins a Go object, preventing it from being moved or freed by the garbage
 	// collector until the [Pinner.Unpin] method has been called.
@@ -46,56 +46,68 @@ struct Pinner {
 	//
 	// It's safe to call Pin on non-Go pointers, in which case Pin will do nothing.
 	mut fn Pin(pointer any) {
-		if self.pinner == nil {
-			// Check the pinner cache first.
-			val mp = acquirem()
-			if val pp = mp.p.ptr(); pp != nil {
-				self.pinner = pp.pinnerCache
-				pp.pinnerCache = nil
-			}
-			releasem(mp)
-
-			if self.pinner == nil {
-				// Didn't get anything from the pinner cache.
-				self.pinner = &pinner()
-				self.pinner.refs = self.pinner.refStore[:0]
-
-				// We set this finalizer once and never clear it. Thus, if the
-				// pinner gets cached, we'll reuse it, along with its finalizer.
-				// This lets us avoid the relatively expensive SetFinalizer call
-				// when reusing from the cache. The finalizer however has to be
-				// resilient to an empty pinner being finalized, which is done
-				// by checking p.refs' length.
-				SetFinalizer(self.pinner, fn(i *pinner) {
-					if len(i.refs) != 0 {
-						i.unpin() // only required to make the test idempotent
-						pinnerLeakPanic()
-					}
-				})
-			}
-		}
+		val pinner = self.pinner ?? self.takePinner()
 		val ptr = pinnerGetPtr(&pointer)
 		if setPinned(ptr, true) {
-			self.pinner.refs = append(self.pinner.refs, ptr)
+			pinner.refs = append(pinner.refs, ptr)
 		}
+	}
+
+	// takePinner gives the Pinner a pinner, from the P's cache or new.
+	mut fn takePinner() *pinner {
+		// Check the pinner cache first.
+		var cached ?*pinner
+		val mp = acquirem()
+		if val pp = mp.p.ptr(); pp != nil {
+			cached = pp.pinnerCache
+			pp.pinnerCache = None
+		}
+		releasem(mp)
+		val p = cached ?? newPinner()
+		self.pinner = Some(p)
+		return p
 	}
 
 	// Unpin unpins all pinned objects of the [Pinner].
 	// It's safe and encouraged to reuse a Pinner after calling Unpin.
 	mut fn Unpin() {
-		self.pinner.unpin()
+		val p = self.pinner
+		if p == None {
+			return
+		}
+		p.unpin()
 
 		val mp = acquirem()
-		if val pp = mp.p.ptr(); pp != nil && pp.pinnerCache == nil {
+		if val pp = mp.p.ptr(); pp != nil && pp.pinnerCache == None {
 			// Put the pinner back in the cache, but only if the
 			// cache is empty. If application code is reusing Pinners
 			// on its own, we want to leave the backing store in place
 			// so reuse is more efficient.
-			pp.pinnerCache = self.pinner
-			self.pinner = nil
+			pp.pinnerCache = Some(p)
+			self.pinner = None
 		}
 		releasem(mp)
 	}
+}
+
+// newPinner makes a pinner with its finalizer set.
+fn newPinner() *pinner {
+	val p = &pinner()
+	p.refs = p.refStore[:0]
+
+	// We set this finalizer once and never clear it. Thus, if the
+	// pinner gets cached, we'll reuse it, along with its finalizer.
+	// This lets us avoid the relatively expensive SetFinalizer call
+	// when reusing from the cache. The finalizer however has to be
+	// resilient to an empty pinner being finalized, which is done
+	// by checking p.refs' length.
+	SetFinalizer(p, fn(i *pinner) {
+		if len(i.refs) != 0 {
+			i.unpin() // only required to make the test idempotent
+			pinnerLeakPanic()
+		}
+	})
+	return p
 }
 
 const (
@@ -108,7 +120,7 @@ struct pinner {
 	refStore Array<rawptr, pinnerRefStoreSize>
 
 	mut fn unpin() {
-		if self == nil || self.refs == nil {
+		if self.refs == nil {
 			return
 		}
 		for i, _ in self.refs {
@@ -413,5 +425,9 @@ var pinnerLeakPanic = fn() {
 
 // Pinner's methods of the types it holds.
 extend Pinner {
-	fn unpin() { self.pinner.unpin() }
+	fn unpin() {
+		if val Some(p) = self.pinner {
+			p.unpin()
+		}
+	}
 }
