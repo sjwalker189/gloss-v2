@@ -361,7 +361,7 @@ fn deferproc(fn_ fn()) {
 
 	val d = newdefer()
 	d.link = gp._defer
-	gp._defer = d
+	gp._defer = Some(d)
 	d.fn_ = fn_
 	d.pc = sys.GetCallerPC()
 	// We must not be preempted between calling GetCallerSP and
@@ -466,7 +466,7 @@ fn deferrangefunc() any {
 
 	val d = newdefer()
 	d.link = gp._defer
-	gp._defer = d
+	gp._defer = Some(d)
 	d.pc = sys.GetCallerPC()
 	// We must not be preempted between calling GetCallerSP and
 	// storing it to d.sp because GetCallerSP's result is a
@@ -495,10 +495,10 @@ fn deferprocat(fn_ fn(), frame any) {
 	d1.fn_ = fn_
 	for {
 		d1.link = head.Load()
-		if d1.link == badDefer() {
+		if d1.link == Some(badDefer()) {
 			throw("defer after range func returned")
 		}
-		if head.CompareAndSwap(d1.link, d1) {
+		if head.CompareAndSwap(d1.link, Some(d1)) {
 			break
 		}
 	}
@@ -515,25 +515,28 @@ fn deferconvert(d0 *_defer) {
 	val tail = d0.link
 	d0.rangefunc = false
 
-	var d *_defer
+	var d ?*_defer
 	for {
 		d = head.Load()
-		if head.CompareAndSwap(d, badDefer()) {
+		if head.CompareAndSwap(d, Some(badDefer())) {
 			break
 		}
 	}
-	if d == nil {
+	if d == None {
 		return
 	}
-	for var d1 = d; ; d1 = d1.link {
+	var d1 *_defer = d
+	for {
 		d1.sp = d0.sp
 		d1.pc = d0.pc
-		if d1.link == nil {
+		val next = d1.link
+		if next == None {
 			d1.link = tail
 			break
 		}
+		d1 = next
 	}
-	d0.link = d
+	d0.link = Some(d)
 	return
 }
 
@@ -578,31 +581,31 @@ fn deferprocStack(d *_defer) { unsafe {
 // Each defer must be released with freedefer.  The defer is not
 // added to any defer chain yet.
 fn newdefer() *_defer {
-	var d *_defer
+	var pooled ?*_defer
 	var mp = acquirem()
 	var pp = mp.p.ptr()
-	if len(pp.deferpool) == 0 && sched.deferpool != nil {
+	if len(pp.deferpool) == 0 && sched.deferpool != None {
 		lock(&sched.deferlock)
-		for len(pp.deferpool) < cap(pp.deferpool) / 2 && sched.deferpool != nil {
+		for len(pp.deferpool) < cap(pp.deferpool) / 2 {
 			val d = sched.deferpool
+			if d == None {
+				break
+			}
 			sched.deferpool = d.link
-			d.link = nil
+			d.link = None
 			pp.deferpool = append(pp.deferpool, d)
 		}
 		unlock(&sched.deferlock)
 	}
 	if val n = len(pp.deferpool); n > 0 {
-		d = pp.deferpool[n - 1]
-		pp.deferpool[n - 1] = nil
+		pooled = Some(pp.deferpool[n - 1])
 		pp.deferpool = pp.deferpool[:n - 1]
 	}
 	releasem(mp)
 	mp, pp = nil, nil
 
-	if d == nil {
-		// Allocate new defer.
-		d = &_defer()
-	}
+	// Allocate a new defer if the pool had none.
+	val d = pooled ?? &_defer()
 	d.heap = true
 	return d
 }
@@ -610,6 +613,9 @@ fn newdefer() *_defer {
 // popDefer pops the head of gp's defer list and frees it.
 fn popDefer(gp *g) {
 	val d = gp._defer
+	if d == None {
+		throw("popDefer: no defer")
+	}
 	d.fn_ = nil // Can in theory point to the stack
 	// We must not copy the stack between the updating gp._defer and setting
 	// d.link to nil. Between these two steps, d is not on any defer list, so
@@ -627,21 +633,22 @@ fn popDefer(gp *g) {
 	var pp = mp.p.ptr()
 	if len(pp.deferpool) == cap(pp.deferpool) {
 		// Transfer half of local cache to the central cache.
-		var first, last *_defer
+		var first, last ?*_defer
 		for len(pp.deferpool) > cap(pp.deferpool) / 2 {
 			val n = len(pp.deferpool)
 			val d = pp.deferpool[n - 1]
-			pp.deferpool[n - 1] = nil
 			pp.deferpool = pp.deferpool[:n - 1]
-			if first == nil {
-				first = d
+			if val Some(l) = last {
+				l.link = Some(d)
 			} else {
-				last.link = d
+				first = Some(d)
 			}
-			last = d
+			last = Some(d)
 		}
 		lock(&sched.deferlock)
-		last.link = sched.deferpool
+		if val Some(l) = last {
+			l.link = sched.deferpool
+		}
 		sched.deferpool = first
 		unlock(&sched.deferlock)
 	}
@@ -701,8 +708,8 @@ fn Goexit() { unsafe {
 
 // Call all Error and String methods before freezing the world.
 // Used when crashing with panicking.
-fn preprintpanics(p *_panic) {
-	var p = p
+fn preprintpanics(first *_panic) {
+	var p = first
 	defer fn() {
 		val text = "panic while printing panic value"
 		switch val r = recover(); typeof(r) {
@@ -714,33 +721,42 @@ fn preprintpanics(p *_panic) {
 			throw(text + ": type " + toRType(efaceOf(&r)._type).string())
 		}
 	}()
-	for p != nil {
-		if p.link != nil && *efaceOf(&p.link.arg) == *efaceOf(&p.arg) {
-			// This panic contains the same value as the next one in the chain.
-			// Mark it as repanicked. We will skip printing it twice in a row.
-			p.link.repanicked = true
-			p = p.link
-			continue
+	for {
+		val link = p.link
+		var repeated = false
+		if val Some(next) = link {
+			if *efaceOf(&next.arg) == *efaceOf(&p.arg) {
+				// This panic contains the same value as the next one in the chain.
+				// Mark it as repanicked. We will skip printing it twice in a row.
+				next.repanicked = true
+				repeated = true
+			}
 		}
-		switch val v = p.arg; typeof(v) {
-		case error:
-			p.arg = v.Error()
-		case stringer:
-			p.arg = v.String()
+		if !repeated {
+			switch val v = p.arg; typeof(v) {
+			case error:
+				p.arg = v.Error()
+			case stringer:
+				p.arg = v.String()
+			}
 		}
-		p = p.link
+		if val Some(next) = link {
+			p = next
+		} else {
+			break
+		}
 	}
 }
 
 // Print all currently active panics. Used when crashing.
 // Should only be called after preprintpanics.
 fn printpanics(p *_panic) {
-	if p.link != nil {
-		printpanics(p.link)
-		if p.link.repanicked {
+	if val Some(link) = p.link {
+		printpanics(link)
+		if link.repanicked {
 			return
 		}
-		if !p.link.goexit {
+		if !link.goexit {
 			print("\t")
 		}
 	}
@@ -919,7 +935,7 @@ extend _panic {
 		}
 
 		self.link = gp._panic
-		gp._panic = (*_panic)(noescape(unsafe.Pointer(self)))
+		gp._panic = Some((*_panic)(noescape(unsafe.Pointer(self))))
 
 		// Initialize state machine, and find the first frame with a defer.
 		//
@@ -940,7 +956,7 @@ extend _panic {
 		val gp = getg()
 
 		if !self.deferreturn {
-			if gp._panic != self {
+			if gp._panic != Some(self) {
 				throw("bad panic stack")
 			}
 
@@ -978,7 +994,7 @@ extend _panic {
 			}
 
 		Recheck: for {
-				if val d = gp._defer; d != nil && d.sp == uintptr(self.sp) {
+				if val d = gp._defer; d != None && d.sp == uintptr(self.sp) {
 					if d.rangefunc {
 						deferconvert(d)
 						popDefer(gp)
@@ -1012,7 +1028,7 @@ extend _panic {
 		val gp = getg()
 		systemstack(fn() { unsafe {
 			var limit uintptr
-			if val d = gp._defer; d != nil {
+			if val d = gp._defer; d != None {
 				limit = d.sp
 			}
 
@@ -1037,19 +1053,21 @@ extend _panic {
 					break // found a frame with open-coded defers
 				}
 
-				if self.link != nil && uintptr(u.frame.sp) == uintptr(self.link.startSP) && uintptr(self.link.sp) > u.frame.sp {
-					// Skip ahead to where the next panic up the stack was last looking
-					// for defers. See issue 77062.
-					//
-					// The startSP condition is to check when we have walked up the stack
-					// to where the next panic up the stack started. If so, the processing
-					// of that panic has run all the defers up to its current scanning
-					// position.
-					//
-					// The final condition is just to make sure that the line below
-					// is actually helpful.
-					u.initAt(self.link.pc, uintptr(self.link.sp), 0, gp, 0)
-					continue
+				if val Some(next) = self.link {
+					if uintptr(u.frame.sp) == uintptr(next.startSP) && uintptr(next.sp) > u.frame.sp {
+						// Skip ahead to where the next panic up the stack was last looking
+						// for defers. See issue 77062.
+						//
+						// The startSP condition is to check when we have walked up the stack
+						// to where the next panic up the stack started. If so, the processing
+						// of that panic has run all the defers up to its current scanning
+						// position.
+						//
+						// The final condition is just to make sure that the line below
+						// is actually helpful.
+						u.initAt(next.pc, uintptr(next.sp), 0, gp, 0)
+						continue
+					}
 				}
 
 				u.next()
@@ -1095,7 +1113,7 @@ extend _panic {
 fn gorecover() any {
 	val gp = getg()
 	val p = gp._panic
-	if p == nil || p.goexit || p.recovered {
+	if p == None || p.goexit || p.recovered {
 		return nil
 	}
 
@@ -1143,6 +1161,7 @@ fn gorecover() any {
 	//     defer recover()
 	// because there are 0 non-wrapper frames.
 	var canRecover = false
+	val startSP = p.startSP
 	systemstack(fn() {
 		var u unwinder
 		u.init(gp, 0)
@@ -1157,7 +1176,7 @@ fn gorecover() any {
 				case abi.FuncIDWrapper:
 					continue
 				case abi.FuncID_gopanic:
-					if u.frame.sp == uintptr(p.startSP) && nonWrapperFrames > 0 {
+					if u.frame.sp == uintptr(startSP) && nonWrapperFrames > 0 {
 						canRecover = true
 					}
 					break loop
@@ -1282,19 +1301,21 @@ fn fatal(s string) {
 
 // printPreFatalDeferPanic prints the panic
 // when fatal occurs in panics while running defer.
-fn printPreFatalDeferPanic(p *_panic) {
+fn printPreFatalDeferPanic(p ?*_panic) {
 	// Don`t call preprintpanics, because
 	// don't want to call String/Error on the panicked values.
 	// When we fatal we really want to just print and exit,
 	// no more executing user Go code.
-	for var x = p; x != nil; x = x.link {
-		if x.link != nil && *efaceOf(&x.link.arg) == *efaceOf(&x.arg) {
-			// This panic contains the same value as the next one in the chain.
-			// Mark it as repanicked. We will skip printing it twice in a row.
-			x.link.repanicked = true
+	for var x = p; x != None; x = x.link {
+		if val Some(next) = x.link {
+			if *efaceOf(&next.arg) == *efaceOf(&x.arg) {
+				// This panic contains the same value as the next one in the chain.
+				// Mark it as repanicked. We will skip printing it twice in a row.
+				next.repanicked = true
+			}
 		}
 	}
-	if p != nil {
+	if val Some(p) = p {
 		printpanics(p)
 		// make fatal have the same indentation as non-first panics.
 		print("\t")
@@ -1320,9 +1341,13 @@ var paniclk mutex
 // return into the Goexit loop instead, so it can continue processing
 // defers instead.
 fn recovery(gp *g) {
+	val p0 = gp._panic
+	if p0 == None {
+		throw("recovery: no panic")
+	}
+	var pc, sp, fp = p0.retpc, uintptr(p0.sp), uintptr(p0.fp)
+	var saveOpenDeferState = p0.deferBitsPtr != nil && *p0.deferBitsPtr != 0
 	var p = gp._panic
-	var pc, sp, fp = p.retpc, uintptr(p.sp), uintptr(p.fp)
-	var p0, saveOpenDeferState = p, p.deferBitsPtr != nil && *p.deferBitsPtr != 0
 
 	// The linker records the f-relative address of a call to deferreturn in f's funcInfo.
 	// Assuming a "normal" call to recover() inside one of f's deferred functions
@@ -1334,7 +1359,7 @@ fn recovery(gp *g) {
 	var gotoPc = f.entry() + uintptr(f._func.deferreturn)
 
 	// Unwind the panic stack.
-	for ; p != nil && uintptr(p.startSP) < sp; p = p.link {
+	for ; p != None && uintptr(p.startSP) < sp; p = p.link {
 		// Don't allow jumping past a pending Goexit.
 		// Instead, have its _panic.start() call return again.
 		//
@@ -1364,7 +1389,7 @@ fn recovery(gp *g) {
 	}
 	gp._panic = p
 
-	if p == nil { // must be done with signal
+	if p == None { // must be done with signal
 		gp.sig = 0
 	}
 
@@ -1744,13 +1769,13 @@ fn dumpPanicDeferState(where string, gp *g) {
 			// Print frame.
 			println("  frame sp=", hex(u.frame.sp), "fp=", hex(u.frame.fp), "pc=", pcName(u.frame.pc), "+", pcOff(u.frame.pc))
 			// Print panic.
-			for p != nil && uintptr(p.sp) == u.frame.sp {
+			for p != None && uintptr(p.sp) == u.frame.sp {
 				println("    panic", p, "sp=", p.sp, "fp=", p.fp, "arg=", p.arg, "recovered=", p.recovered, "pc=", pcName(p.pc), "+", pcOff(p.pc), "retpc=", pcName(p.retpc), "+", pcOff(p.retpc), "startsp=", p.startSP, "startPC=", hex(p.startPC), pcName(p.startPC), "+", pcOff(p.startPC))
 				p = p.link
 			}
 
 			// Print linked defers.
-			for d != nil && d.sp == u.frame.sp {
+			for d != None && d.sp == u.frame.sp {
 				println("    defer(link)", "heap=", d.heap, "rangefunc=", d.rangefunc, fnName(d.fn_))
 				d = d.link
 			}
@@ -1774,10 +1799,10 @@ fn dumpPanicDeferState(where string, gp *g) {
 			}
 
 		}
-		if p != nil {
+		if p != None {
 			println("  REMAINING PANICS!", p)
 		}
-		if d != nil {
+		if d != None {
 			println("  REMAINING DEFERS!")
 		}
 	}})
