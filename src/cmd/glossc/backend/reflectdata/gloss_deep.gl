@@ -133,11 +133,19 @@ fn glossDeepCall(call *ir.CallExpr) ir.Node {
 
 // needsDeepClone reports whether copying a value of type t shares
 // mutable state that clone must copy.
-fn needsDeepClone(t *types.Type) bool {
+fn needsDeepClone(t *types.Type) bool { return needsDeepCloneIn(t, nil) }
+
+// needsDeepCloneIn is needsDeepClone of t inside the enums in, which hold
+// themselves (their own fields are being asked about).
+fn needsDeepCloneIn(t *types.Type, in List<*types.Type>) bool {
 	if val e, _ = glossEnumOf(t); e != nil {
+		if in.any(x => types.identical(x, t)) {
+			return false
+		}
+		val inner = [...in, t]
 		for v in e.variants {
 			for f in v.fields {
-				if needsDeepClone(f.typ) {
+				if needsDeepCloneIn(f.typ, inner) {
 					return true
 				}
 			}
@@ -148,10 +156,10 @@ fn needsDeepClone(t *types.Type) bool {
 	case types.tptr, types.tslice, types.tmap, types.tinter:
 		return true
 	case types.tarray:
-		return t.numElem() > 0 && needsDeepClone(t.elem())
+		return t.numElem() > 0 && needsDeepCloneIn(t.elem(), in)
 	case types.tstruct:
 		for f in t.fields() {
-			if !f.sym.isBlank() && needsDeepClone(f.Type) {
+			if !f.sym.isBlank() && needsDeepCloneIn(f.Type, in) {
 				return true
 			}
 		}
@@ -163,7 +171,8 @@ fn needsDeepClone(t *types.Type) bool {
 // type t.
 fn needsDeepEq(t *types.Type) bool {
 	if val e, split = glossEnumOf(t); e != nil {
-		if split {
+		// A payload stored apart is compared through its pointer.
+		if split || e.variants.any(v => v.boxed) {
 			return true
 		}
 		for v in e.variants {
@@ -284,6 +293,27 @@ fn cloneFunc(t *types.Type) *ir.Func {
 			body = append(body, ir.newAssignStmt(pos, out, x))
 			for i, v in e.variants {
 				var list List<ir.Node>
+				if v.boxed {
+					// A payload stored apart: a new copy of it, its fields
+					// cloned, in out's slot.
+					if !v.fields.any(f => needsDeepClone(f.typ)) {
+						continue
+					}
+					val nb = typecheck.tempAt(pos, fn_, v.box)
+					val old = typecheck.conv(typecheck.expr(ir.newSelectorExpr(pos, ir.oxdot, x, v.boxSlot.sym)), v.box)
+					list = append(list,
+						ir.newAssignStmt(pos, nb, ir.newUnaryExpr(pos, ir.onew, ir.typeNode(v.box.elem()))),
+						ir.newAssignStmt(pos, ir.newStarExpr(pos, nb), ir.newStarExpr(pos, old)))
+					for f in v.fields {
+						if needsDeepClone(f.typ) {
+							val fld = ir.newSelectorExpr(pos, ir.oxdot, ir.newStarExpr(pos, nb), f.boxField.sym)
+							list = append(list, ir.newAssignStmt(pos, fld, clone_(ir.newSelectorExpr(pos, ir.oxdot, ir.newStarExpr(pos, nb), f.boxField.sym), f.typ)))
+						}
+					}
+					list = append(list, ir.newAssignStmt(pos, ir.newSelectorExpr(pos, ir.oxdot, out, v.boxSlot.sym), typecheck.conv(nb, v.boxSlot.Type)))
+					body = append(body, ir.newIfStmt(pos, e.isVariant(pos, x, i), list, nil))
+					continue
+				}
 				for f in v.fields {
 					if !needsDeepClone(f.typ) || len(f.slots) != 1 {
 						continue // strings are immutable
@@ -518,15 +548,27 @@ struct GlossEnum {
 
 struct GlossVariant {
 	fields List<GlossPayloadField>
+	// boxed: the payload is stored apart, a *P (box) in boxSlot.
+	boxed   bool
+	box     *types.Type
+	boxSlot *types.Field
 }
 
 struct GlossPayloadField {
 	typ   *types.Type
 	slots List<*types.Field> // one, or two (data, length) for a split string
+	// box is *P for a field of a payload stored apart (a variant that
+	// holds its enum): the slot points to a P, whose field is boxField.
+	box      *types.Type
+	boxField *types.Field
 
 	// decode returns the value of the payload field f of the enum value x.
 	fn decode(pos src.XPos, x ir.Node) ir.Node {
 		val slot = fn(s *types.Field) ir.Node { return ir.newSelectorExpr(pos, ir.oxdot, x, s.sym) }
+		if self.box != nil {
+			val p = typecheck.conv(typecheck.expr(slot(self.slots[0])), self.box)
+			return typecheck.expr(ir.newSelectorExpr(pos, ir.oxdot, ir.newStarExpr(pos, p), self.boxField.sym))
+		}
 		if len(self.slots) == 2 {
 			val data = typecheck.expr(slot(self.slots[0]))
 			val n = typecheck.conv(typecheck.expr(slot(self.slots[1])), types.types[types.tint])
@@ -563,6 +605,18 @@ fn glossEnumOf(t *types.Type) (*GlossEnum, bool) {
 		if v.Type.isStruct() {
 			payload = v.Type.fields()
 		}
+		if strings.hasPrefix(atoms, ",*") {
+			// A payload stored apart: every field is in the one slot's P.
+			gv.boxed = true
+			val n, _ = strconvAtoi(atoms[2:])
+			gv.boxSlot = fs[n]
+			gv.box = v.Type
+			for pf in v.Type.elem().fields() {
+				gv.fields = append(gv.fields, GlossPayloadField(typ: pf.Type, slots: List<*types.Field>([fs[n]]), box: v.Type, boxField: pf))
+			}
+			e.variants = append(e.variants, gv)
+			continue
+		}
 		var i = 0
 		for f in strings.split(atoms, ",") {
 			if f == "" {
@@ -586,8 +640,8 @@ fn glossEnumOf(t *types.Type) (*GlossEnum, bool) {
 
 // isGlossSplitEnum reports whether t is a Gloss enum with split strings.
 fn isGlossSplitEnum_(t *types.Type) bool {
-	val _, split = glossEnumOf(t)
-	return split
+	val e, split = glossEnumOf(t)
+	return split || e != nil && e.variants.any(v => v.boxed)
 }
 
 // IsGlossSplitEnum reports whether t is a Gloss enum with split strings,
@@ -617,9 +671,7 @@ fn glossEnumEqFunc(t *types.Type) *ir.Func {
 	val a = ir.newStarExpr(pos, typecheck.conv(fn_.dcl[0], t.ptrTo()))
 	val b = ir.newStarExpr(pos, typecheck.conv(fn_.dcl[1], t.ptrTo()))
 	val ret = fn(v bool) ir.Node { return ir.newReturnStmt(pos, List<ir.Node>([ir.newBool(pos, v)])) }
-	val tagA = ir.newSelectorExpr(pos, ir.oxdot, a, e.tag.sym)
-	val tagB = ir.newSelectorExpr(pos, ir.oxdot, b, e.tag.sym)
-	var body = List<ir.Node>([ir.newIfStmt(pos, ir.newBinaryExpr(pos, ir.one, tagA, tagB), List<ir.Node>([ret(false)]), nil)])
+	var body = List<ir.Node>([ir.newIfStmt(pos, ir.newUnaryExpr(pos, ir.onot, e.sameVariant(pos, a, b)), List<ir.Node>([ret(false)]), nil)])
 	for i, v in e.variants {
 		if len(v.fields) == 0 {
 			continue
@@ -629,8 +681,7 @@ fn glossEnumEqFunc(t *types.Type) *ir.Func {
 			val ne = ir.newBinaryExpr(pos, ir.one, f.decode(pos, a), f.decode(pos, b))
 			tests = append(tests, ir.newIfStmt(pos, ne, List<ir.Node>([ret(false)]), nil))
 		}
-		val isV = ir.newBinaryExpr(pos, ir.oeq, ir.newSelectorExpr(pos, ir.oxdot, a, e.tag.sym), ir.newInt(pos, i64(i)))
-		body = append(body, ir.newIfStmt(pos, isV, tests, nil))
+		body = append(body, ir.newIfStmt(pos, e.isVariant(pos, a, i), tests, nil))
 	}
 	body = append(body, ret(true))
 	fn_.body = body
@@ -675,7 +726,10 @@ fn glossEnumHashFunc(t *types.Type) *ir.Func {
 		return ir.newAssignStmt(pos, nh, call)
 	}
 	val tag = ir.newSelectorExpr(pos, ir.oxdot, a, e.tag.sym)
-	var body = List<ir.Node>([hash(typecheck.conv(typecheck.nodAddr(tag), types.types[types.tunsafeptr]), e.tag.Type)])
+	var body List<ir.Node>
+	if !e.niche {
+		body = append(body, hash(typecheck.conv(typecheck.nodAddr(tag), types.types[types.tunsafeptr]), e.tag.Type))
+	}
 	for i, v in e.variants {
 		if len(v.fields) == 0 {
 			continue
@@ -686,8 +740,7 @@ fn glossEnumHashFunc(t *types.Type) *ir.Func {
 			list = append(list, ir.newAssignStmt(pos, tmp, f.decode(pos, a)))
 			list = append(list, hash(typecheck.conv(typecheck.nodAddr(tmp), types.types[types.tunsafeptr]), f.typ))
 		}
-		val isV = ir.newBinaryExpr(pos, ir.oeq, ir.newSelectorExpr(pos, ir.oxdot, a, e.tag.sym), ir.newInt(pos, i64(i)))
-		body = append(body, ir.newIfStmt(pos, isV, list, nil))
+		body = append(body, ir.newIfStmt(pos, e.isVariant(pos, a, i), list, nil))
 	}
 	body = append(body, ir.newReturnStmt(pos, List<ir.Node>([nh])))
 	fn_.body = body

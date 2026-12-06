@@ -25,8 +25,20 @@ struct Layout {
 	slots List<types.Type>
 	// For each variant, for each payload field, the indices of its slots
 	// (among the enum struct's fields: the variants' description is 0).
+	// A boxed variant's fields are all in the one pointer slot of its
+	// payload, stored apart.
 	atoms List<List<List<int>>>
 	tags  List<string>
+	boxed List<bool>
+	// noeq: a zero-size field before the tag makes the struct
+	// incomparable, as the enum is, when a payload that isn't (a list) is
+	// stored apart, behind a pointer that would compare.
+	noeq bool
+
+	// tagIndex is the index of the tag field.
+	fn tagIndex() int {
+		return len(self.slots) + 1 + switch { case self.noeq: 1; default: 0 }
+	}
 }
 
 fn payloadAtoms(t types.Type, split bool) List<types.Type> {
@@ -59,6 +71,9 @@ fn enumLayout(e *types.Enum) Layout {
 	val count = (v *types.Variant) => {
 		var np = 0
 		var nw = 0
+		if v.boxed {
+			return (1, 0)
+		}
 		for f in v.fields {
 			for a in payloadAtoms(f.typ, false) {
 				if a == types.UnsafePointer {
@@ -81,6 +96,27 @@ fn enumLayout(e *types.Enum) Layout {
 		var tag = `gloss:"variant`
 		var used Map<int, bool> = {}
 		var fieldAtoms List<List<int>>
+		l.boxed.push(v.boxed)
+		if v.boxed {
+			// One pointer slot for the payload: ,*k.
+			var k = -1
+			for i, sl in l.slots {
+				if types.identical(sl, types.UnsafePointer) {
+					k = i
+					break
+				}
+			}
+			if k < 0 {
+				k = len(l.slots)
+				l.slots.push(types.UnsafePointer)
+			}
+			for _ in v.fields {
+				fieldAtoms.push([1 + k])
+			}
+			l.tags.push(tag + `,*${1 + k}"`)
+			l.atoms.push(fieldAtoms)
+			continue
+		}
 		for f in v.fields {
 			var atoms = payloadAtoms(f.typ, false)
 			val split = payloadAtoms(f.typ, true)
@@ -115,6 +151,7 @@ fn enumLayout(e *types.Enum) Layout {
 		l.tags.push(tag + `"`)
 		l.atoms.push(fieldAtoms)
 	}
+	l.noeq = l.boxed.any(b => b) && !types.isComparable(e)
 	return l
 }
 
@@ -123,12 +160,19 @@ fn enumFields(e *types.Enum) List<Field> {
 	val l = enumLayout(e)
 	var vs List<Field>
 	for i, v in e.variants {
-		vs.push(Field(name: v.name, typ: variantPayload(v), tag: l.tags[i]))
+		var pt = variantPayload(v)
+		if v.boxed {
+			pt = &types.Pointer(elem: pt)
+		}
+		vs.push(Field(name: v.name, typ: pt, tag: l.tags[i]))
 	}
 	val desc = &VariantsDesc(fields: vs)
 	var fs List<Field> = [Field(name: "_", typ: &types.Array(len: 0, elem: desc), tag: `gloss:"variants"`)]
 	for k, s in l.slots {
 		fs.push(Field(name: `_${k}`, typ: s, tag: ""))
+	}
+	if l.noeq {
+		fs.push(Field(name: "_noeq", typ: &types.Array(len: 0, elem: &types.Signature()), tag: ""))
 	}
 	fs.push(Field(name: "_tag", typ: types.U8, tag: `gloss:"enum"`))
 	return fs
@@ -144,14 +188,23 @@ fn variantPayload(v *types.Variant) types.Type {
 	}
 }
 
+// variantPayloadOf returns the payload type of variant i of the enum
+// type t (an instance's, substituted).
+fn variantPayloadOf(t types.Type, i int) types.Type {
+	return variantPayload(must(enumOf(t)).variants[i])
+}
+
 // tagIndex returns the index of an enum struct's tag field.
 fn tagIndex(e *types.Enum) int {
-	return len(enumLayout(e).slots) + 1
+	return enumLayout(e).tagIndex()
 }
 
 // isNiche reports whether v1 stores the enum as a bare pointer (as
 // Option<*T>): two variants, a unit one and one of a single pointer.
 fn isNiche(e *types.Enum) bool {
+	if len(e.variants) == 2 && len(e.variants[0].fields) == 0 && e.variants[1].boxed {
+		return true
+	}
 	if len(e.variants) != 2 || len(e.variants[0].fields) != 0 || len(e.variants[1].fields) != 1 {
 		return false
 	}
@@ -242,18 +295,54 @@ extend B {
 		for k, _ in values {
 			n += len(l.atoms[vu.index][k])
 		}
+		val boxed = l.boxed[vu.index]
+		if boxed {
+			n = switch { case len(v.fields) > 0: 1; default: 0 }
+		}
 		self.w.e.code(exprCompLit)
 		self.w.e.sync(pkgbits.syncCompLit)
 		self.pos(at.start())
 		self.w.typ(t)
 		self.w.e.int(-(1 + n))
-		val tag = len(l.slots) + 1
+		val tag = l.tagIndex()
 		self.pos(at.start())
 		self.w.e.int(tag)
 		self.w.e.code(exprConst)
 		self.pos(at.start())
 		self.w.typ(types.U8)
 		self.w.e.value(constant.makeInt64(i64(vu.index)))
+		if boxed {
+			if len(v.fields) > 0 {
+				// The payload, stored apart: unsafe.Pointer(&P{fields}).
+				val pt = variantPayloadOf(t, vu.index)
+				val ptr = &types.Pointer(elem: pt)
+				self.pos(at.start())
+				self.w.e.int(l.atoms[vu.index][0][0])
+				self.w.e.code(exprConvert)
+				self.w.e.bool(false)
+				self.w.typ(types.UnsafePointer)
+				self.pos(at.start())
+				self.convRTTI(ptr, types.UnsafePointer)
+				self.w.e.bool(false)
+				self.w.e.bool(false)
+				self.w.e.code(exprNew)
+				self.posOf(at)
+				self.w.e.bool(true)
+				self.w.e.code(exprCompLit)
+				self.w.e.sync(pkgbits.syncCompLit)
+				self.pos(at.start())
+				self.w.typ(pt)
+				self.w.e.int(-len(values)) // keyed (the payload has no tag)
+				for k, f in v.fields {
+					if val Some(write) = values.get(k) {
+						self.pos(at.start())
+						self.w.e.int(k)
+						write(f.typ)
+					}
+				}
+			}
+			return
+		}
 		for k, f in v.fields {
 			if val Some(write) = values.get(k) {
 				val atoms = l.atoms[vu.index][k]
