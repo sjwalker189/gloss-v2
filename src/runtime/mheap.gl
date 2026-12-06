@@ -427,6 +427,9 @@ struct mheap {
 				for var j = uint(0); j < 8; j++ {
 					if inUseUnmarked & (1 << j) != 0 {
 						val s = ha.spans[arenaPage + uint(i) * 8 + j]
+						if s == None {
+							throw("in-use page without a span")
+						}
 						if val s, ok = sl.tryAcquire(s); ok {
 							val npages = s.mspan.npages
 							unlock(&self.lock)
@@ -468,11 +471,11 @@ struct mheap {
 	//
 	// Returns a span that has been fully initialized. span.needzero indicates
 	// whether the span has been zeroed. Note that it may not be.
-	mut fn alloc(npages uintptr, spanclass spanClass) *mspan {
+	mut fn alloc(npages uintptr, spanclass spanClass) ?*mspan {
 		// Don't do any operations that lock the heap on the G stack.
 		// It might trigger stack growth, and the stack growth code needs
 		// to be able to allocate heap.
-		var s *mspan
+		var s ?*mspan
 		systemstack(fn() {
 			// To prevent excessive heap growth, before allocating n pages
 			// we need to sweep and reclaim at least n pages.
@@ -501,7 +504,7 @@ struct mheap {
 	// existing spanAllocType value and instead declare a new one.
 	//
 	@systemstack
-	mut fn allocManual(npages uintptr, typ spanAllocType) *mspan {
+	mut fn allocManual(npages uintptr, typ spanAllocType) ?*mspan {
 		if !typ.manual() {
 			throw("manual span allocation called with non-manually-managed type")
 		}
@@ -520,7 +523,7 @@ struct mheap {
 				ai = arenaIndex(base + n * pageSize)
 				ha = self.arenas[ai.l1()][ai.l2()]
 			}
-			ha.spans[i] = s
+			ha.spans[i] = Some(s)
 		}
 	}
 
@@ -601,7 +604,7 @@ struct mheap {
 	// may be relaxed if its use is necessary elsewhere.
 	//
 	@systemstack
-	mut fn tryAllocMSpan() *mspan {
+	mut fn tryAllocMSpan() ?*mspan {
 		val pp = getg().m.p.ptr()
 		// If we don't have a p or the cache is empty, we can't do
 		// anything here.
@@ -611,7 +614,7 @@ struct mheap {
 		// Pull off the last entry in the cache.
 		val s = pp.mspancache.buf[pp.mspancache.len - 1]
 		pp.mspancache.len--
-		return s
+		return Some(s)
 	}
 
 	// allocMSpanLocked allocates an mspan object.
@@ -688,7 +691,7 @@ struct mheap {
 	// the heap lock and because it must block GC transitions.
 	//
 	@systemstack
-	mut fn allocSpan(npages uintptr, typ spanAllocType, spanclass spanClass) (s *mspan) { unsafe {
+	mut fn allocSpan(npages uintptr, typ spanAllocType, spanclass spanClass) (s ?*mspan) { unsafe {
 		// Function-global state.
 		val gp = getg()
 		var base, scav = uintptr(0), uintptr(0)
@@ -719,7 +722,7 @@ struct mheap {
 				base, scav = c.alloc(npages)
 				if base != 0 {
 					s = self.tryAllocMSpan()
-					if s != nil {
+					if s != None {
 						break HaveSpan
 					}
 					// We have a base but no mspan, so we need
@@ -776,13 +779,17 @@ struct mheap {
 					}
 				}
 			}
-			if s == nil {
+			if s == None {
 				// We failed to get an mspan earlier, so grab
 				// one now that we have the heap lock.
-				s = self.allocMSpanLocked()
+				s = Some(self.allocMSpanLocked())
 			}
 			unlock(&self.lock)
 
+		}
+		val span = s
+		if span == None {
+			throw("allocSpan: no span")
 		}
 		var bytesToScavenge = uintptr(0)
 		var forceScavenge = false
@@ -849,7 +856,7 @@ struct mheap {
 		}
 
 		// Initialize the span.
-		self.initSpan(s, typ, spanclass, base, npages, scav)
+		self.initSpan(span, typ, spanclass, base, npages, scav)
 
 		if valgrindenabled {
 			valgrindMempoolMalloc(unsafe.Pointer(arenaBase(arenaIndex(base))), unsafe.Pointer(base), npages * pageSize)
@@ -886,11 +893,11 @@ struct mheap {
 		if traceAllocFreeEnabled() {
 			val trace = traceAcquire()
 			if trace.ok() {
-				trace.SpanAlloc(s)
+				trace.SpanAlloc(span)
 				traceRelease(trace)
 			}
 		}
-		return s
+		return Some(span)
 	}}
 
 	// initSpan initializes a blank span s which will represent the range
@@ -1287,7 +1294,7 @@ struct heapArena {
 	// known to contain in-use or stack spans. This means there
 	// must not be a safe-point between establishing that an
 	// address is live and looking it up in the spans array.
-	spans Array<*mspan, pagesPerArena>
+	spans Array<?*mspan, pagesPerArena>
 
 	// pageInUse is a bitmap that indicates which spans are in
 	// state mSpanInUse. This bitmap is indexed by page number,
@@ -1429,9 +1436,9 @@ struct mSpanStateBox {
 
 struct mspan {
 	_    sys.NotInHeap
-	next *mspan     // next span in list, or nil if none
-	prev *mspan     // previous span in list, or nil if none
-	list *mSpanList // For debugging.
+	next ?*mspan     // next span in list, or nil if none
+	prev ?*mspan     // previous span in list, or nil if none
+	list ?*mSpanList // For debugging.
 
 	startAddr uintptr // address of first byte of span aka s.base()
 	npages    uintptr // number of pages in span
@@ -1722,7 +1729,7 @@ fn inheap(b uintptr) bool {
 @nosplit
 fn inHeapOrStack(b uintptr) bool {
 	val s = spanOf(b)
-	if s == nil || b < s.base() {
+	if s == None || b < s.base() {
 		return false
 	}
 	switch s.state.get() {
@@ -1744,7 +1751,7 @@ fn inHeapOrStack(b uintptr) bool {
 // Must be nosplit because it has callers that are nosplit.
 //
 @nosplit
-fn spanOf(p uintptr) *mspan {
+fn spanOf(p uintptr) ?*mspan {
 	// This function looks big, but we use a lot of constant
 	// folding around arenaL1Bits to get it under the inlining
 	// budget. Also, many of the checks here are safety checks
@@ -1781,7 +1788,10 @@ fn spanOf(p uintptr) *mspan {
 @nosplit
 fn spanOfUnchecked(p uintptr) *mspan {
 	val ai = arenaIndex(p)
-	return mheap_.arenas[ai.l1()][ai.l2()].spans[(p / pageSize) % pagesPerArena]
+	if val Some(s) = mheap_.arenas[ai.l1()][ai.l2()].spans[(p / pageSize) % pagesPerArena] {
+		return s
+	}
+	throw("spanOfUnchecked: pointer not in a span")
 }
 
 // spanOfHeap is like spanOf, but returns nil if p does not point to a
@@ -1790,17 +1800,17 @@ fn spanOfUnchecked(p uintptr) *mspan {
 // Must be nosplit because it has callers that are nosplit.
 //
 @nosplit
-fn spanOfHeap(p uintptr) *mspan {
+fn spanOfHeap(p uintptr) ?*mspan {
 	val s = spanOf(p)
 	// s is nil if it's never been allocated. Otherwise, we check
 	// its state first because we don't trust this pointer, so we
 	// have to synchronize with span initialization. Then, it's
 	// still possible we picked up a stale span pointer, so we
 	// have to check the span's bounds.
-	if s == nil || s.state.get() != mSpanInUse || p < s.base() || p >= s.limit {
+	if s == None || s.state.get() != mSpanInUse || p < s.base() || p >= s.limit {
 		return nil
 	}
-	return s
+	return Some(s)
 }
 
 // pageIndexOf returns the arena, page index, and page mask for pointer p.
@@ -1858,8 +1868,8 @@ fn runtime_debug_freeOSMemory() {
 // mSpanList heads a linked list of spans.
 struct mSpanList {
 	_     sys.NotInHeap
-	first *mspan // first span in list, or nil if none
-	last  *mspan // last span in list, or nil if none
+	first ?*mspan // first span in list, or nil if none
+	last  ?*mspan // last span in list, or nil if none
 
 	// Initialize an empty doubly-linked list.
 	mut fn init() {
@@ -1868,24 +1878,24 @@ struct mSpanList {
 	}
 
 	mut fn remove(span *mspan) {
-		if span.list != self {
+		if span.list != Some(self) {
 			print("runtime: failed mSpanList.remove span.npages=", span.npages,
-				" span=", span, " prev=", span.prev, " span.list=", span.list, " list=", self, "\n")
+				" span=", span, " prev=", optPtr(span.prev), " span.list=", optPtr(span.list), " list=", self, "\n")
 			throw("mSpanList.remove")
 		}
-		if self.first == span {
+		if val Some(prev) = span.prev {
+			prev.next = span.next
+		} else {
 			self.first = span.next
-		} else {
-			span.prev.next = span.next
 		}
-		if self.last == span {
+		if val Some(next) = span.next {
+			next.prev = span.prev
+		} else {
 			self.last = span.prev
-		} else {
-			span.next.prev = span.prev
 		}
-		span.next = nil
-		span.prev = nil
-		span.list = nil
+		span.next = None
+		span.prev = None
+		span.list = None
 	}
 
 	mut fn isEmpty() bool {
@@ -1894,37 +1904,37 @@ struct mSpanList {
 
 	mut fn insert(span *mspan) {
 		if span.next != nil || span.prev != nil || span.list != nil {
-			println("runtime: failed mSpanList.insert", span, span.next, span.prev, span.list)
+			println("runtime: failed mSpanList.insert", span, optPtr(span.next), optPtr(span.prev), optPtr(span.list))
 			throw("mSpanList.insert")
 		}
 		span.next = self.first
-		if self.first != nil {
+		if self.first != None {
 			// The list contains at least one span; link it in.
 			// The last span in the list doesn't change.
-			self.first.prev = span
+			self.first.prev = Some(span)
 		} else {
 			// The list contains no spans, so this is also the last span.
-			self.last = span
+			self.last = Some(span)
 		}
-		self.first = span
-		span.list = self
+		self.first = Some(span)
+		span.list = Some(self)
 	}
 
 	mut fn insertBack(span *mspan) {
 		if span.next != nil || span.prev != nil || span.list != nil {
-			println("runtime: failed mSpanList.insertBack", span, span.next, span.prev, span.list)
+			println("runtime: failed mSpanList.insertBack", span, optPtr(span.next), optPtr(span.prev), optPtr(span.list))
 			throw("mSpanList.insertBack")
 		}
 		span.prev = self.last
-		if self.last != nil {
+		if self.last != None {
 			// The list contains at least one span.
-			self.last.next = span
+			self.last.next = Some(span)
 		} else {
 			// The list contains no spans, so this is also the first span.
-			self.first = span
+			self.first = Some(span)
 		}
-		self.last = span
-		span.list = self
+		self.last = Some(span)
+		span.list = Some(self)
 	}
 
 	// takeAll removes all spans from other and inserts them at the front
@@ -1935,8 +1945,8 @@ struct mSpanList {
 		}
 
 		// Reparent everything in other to list.
-		for var s = other.first; s != nil; s = s.next {
-			s.list = self
+		for var s = other.first; s != None; s = s.next {
+			s.list = Some(self)
 		}
 
 		// Concatenate the lists.
@@ -1944,12 +1954,16 @@ struct mSpanList {
 			*self = *other
 		} else {
 			// Neither list is empty. Put other before list.
-			other.last.next = self.first
-			self.first.prev = other.last
+			if val Some(last) = other.last {
+				last.next = self.first
+			}
+			if val Some(first) = self.first {
+				first.prev = other.last
+			}
 			self.first = other.first
 		}
 
-		other.first, other.last = nil, nil
+		other.first, other.last = None, None
 	}
 }
 
@@ -2014,7 +2028,7 @@ fn spanHasNoSpecials(s *mspan) {
 // already exists unless force is set to true.)
 fn addspecial(p rawptr, s *special, force bool) bool {
 	val span = spanOfHeap(uintptr(p))
-	if span == nil {
+	if span == None {
 		throw("addspecial on invalid pointer")
 	}
 
@@ -2052,7 +2066,7 @@ fn addspecial(p rawptr, s *special, force bool) bool {
 // The caller must FixAlloc_Free the result.
 fn removespecial(p rawptr, kind u8) *special {
 	val span = spanOfHeap(uintptr(p))
-	if span == nil {
+	if span == None {
 		throw("removespecial on invalid pointer")
 	}
 
@@ -2110,13 +2124,13 @@ fn addfinalizer(p rawptr, f *funcval, nret uintptr, fint *_type, ot *ptrtype) bo
 		// situation where it's possible that markrootSpans
 		// has already run but mark termination hasn't yet.
 		if gcphase != _GCoff {
-			val base, span, _ = findObject(uintptr(p), 0, 0)
+			val found = findObject(uintptr(p), 0, 0)
 			val mp = acquirem()
 			val gcw = &mp.p.ptr().gcw
 			// Mark everything reachable from the object
 			// so it's retained for the finalizer.
-			if !span.spanclass.noscan() {
-				scanObject(base, gcw)
+			if val Some(o) = found; !o.span.spanclass.noscan() {
+				scanObject(o.base, gcw)
 			}
 			// Mark the finalizer itself, since the
 			// special isn't part of the GC'd heap.
@@ -2230,7 +2244,7 @@ fn getCleanupContext(ptr uintptr, cleanupID u64) *specialCheckFinalizer { unsafe
 	assertWorldStopped()
 
 	val span = spanOfHeap(ptr)
-	if span == nil {
+	if span == None {
 		return nil
 	}
 	var found *specialCheckFinalizer
@@ -2271,7 +2285,7 @@ fn clearFinalizerContext(ptr uintptr) {
 fn clearCleanupContext(ptr uintptr, cleanupID u64) { unsafe {
 	// The following block removes the Special record of type cleanup for the object c.ptr.
 	val span = spanOfHeap(ptr)
-	if span == nil {
+	if span == None {
 		return
 	}
 	// Ensure that the span is swept.
@@ -2355,7 +2369,7 @@ fn inTinyBlock(ptr uintptr) bool {
 
 	ptr = alignDown(ptr, maxTinySize)
 	val span = spanOfHeap(ptr)
-	if span == nil {
+	if span == None {
 		return false
 	}
 	val offset = ptr - span.base()
@@ -2426,7 +2440,7 @@ fn internal_weak_runtime_makeStrongFromWeak(u rawptr) rawptr { unsafe {
 	// swept and released already. It's always safe to ensure a span is swept, though,
 	// even if it's just some random span.
 	val span = spanOfHeap(p)
-	if span == nil {
+	if span == None {
 		// If it's immortal, then just return the pointer.
 		//
 		// Stay non-preemptible so the GC can't see us convert this potentially
@@ -2589,7 +2603,7 @@ fn getOrAddWeakHandle(p rawptr) *atomic.Uintptr { unsafe {
 
 fn getWeakHandle(p rawptr) *atomic.Uintptr { unsafe {
 	val span = spanOfHeap(uintptr(p))
-	if span == nil {
+	if span == None {
 		if isGoPointerWithoutSpan(p) {
 			return mheap_.immortalWeakHandles.getOrAdd(uintptr(p))
 		}

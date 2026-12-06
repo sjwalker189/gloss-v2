@@ -193,36 +193,8 @@ fn stacklog2(n uintptr) int {
 // stackpool[order].item.mu held.
 fn stackpoolalloc(order u8) gclinkptr {
 	val list = &stackpool[order].item.span
-	var s = list.first
 	lockWithRankMayAcquire(&mheap_.lock, lockRankMheap)
-	if s == nil {
-		// no free stacks. Allocate another span worth.
-		s = mheap_.allocManual(_StackCacheSize >> gc.PageShift, spanAllocStack)
-		if s == nil {
-			throw("out of memory")
-		}
-		if s.allocCount != 0 {
-			throw("bad allocCount")
-		}
-		if s.manualFreeList.ptr() != nil {
-			throw("bad manualFreeList")
-		}
-		osStackAlloc(s)
-		s.elemsize = fixedStack << order
-		for var i = uintptr(0); i < _StackCacheSize; i += s.elemsize {
-			val x = gclinkptr(s.base() + i)
-			if valgrindenabled {
-				// The address of x.ptr() becomes the base of stacks. We need to
-				// mark it allocated here and in stackfree and stackpoolfree, and free'd in
-				// stackalloc in order to avoid overlapping allocations and
-				// uninitialized memory errors in valgrind.
-				valgrindMalloc(unsafe.Pointer(x.ptr()), unsafe.Sizeof(x.ptr()))
-			}
-			x.ptr().next = s.manualFreeList
-			s.manualFreeList = x
-		}
-		list.insert(s)
-	}
+	val s = list.first ?? stackpoolGrow(list, order)
 	val x = s.manualFreeList
 	if x.ptr() == nil {
 		throw("span has no free stacks")
@@ -234,6 +206,50 @@ fn stackpoolalloc(order u8) gclinkptr {
 		list.remove(s)
 	}
 	return x
+}
+
+// stackallocLarge allocates a new large stack of n bytes, npage pages,
+// from the heap.
+fn stackallocLarge(npage uintptr, n u32) *mspan {
+	val s = mheap_.allocManual(npage, spanAllocStack)
+	if s == None {
+		throw("out of memory")
+	}
+	osStackAlloc(s)
+	s.elemsize = uintptr(n)
+	return s
+}
+
+// stackpoolGrow allocates a span of free stacks of the given order and
+// adds it to list.
+fn stackpoolGrow(list *mSpanList, order u8) *mspan {
+	// no free stacks. Allocate another span worth.
+	val s = mheap_.allocManual(_StackCacheSize >> gc.PageShift, spanAllocStack)
+	if s == None {
+		throw("out of memory")
+	}
+	if s.allocCount != 0 {
+		throw("bad allocCount")
+	}
+	if s.manualFreeList.ptr() != nil {
+		throw("bad manualFreeList")
+	}
+	osStackAlloc(s)
+	s.elemsize = fixedStack << order
+	for var i = uintptr(0); i < _StackCacheSize; i += s.elemsize {
+		val x = gclinkptr(s.base() + i)
+		if valgrindenabled {
+			// The address of x.ptr() becomes the base of stacks. We need to
+			// mark it allocated here and in stackfree and stackpoolfree, and free'd in
+			// stackalloc in order to avoid overlapping allocations and
+			// uninitialized memory errors in valgrind.
+			valgrindMalloc(unsafe.Pointer(x.ptr()), unsafe.Sizeof(x.ptr()))
+		}
+		x.ptr().next = s.manualFreeList
+		s.manualFreeList = x
+	}
+	list.insert(s)
+	return s
 }
 
 // Adds stack x to the free pool. Must be called with stackpool[order].item.mu held.
@@ -405,29 +421,21 @@ fn stackalloc(n u32) stack {
 			}
 			v = unsafe.Pointer(x)
 		} else {
-			var s *mspan
+			var cached ?*mspan
 			val npage = uintptr(n) >> gc.PageShift
 			val log2npage = stacklog2(npage)
 
 			// Try to get a stack from the large stack cache.
 			lock(&stackLarge.lock)
-			if !stackLarge.free[log2npage].isEmpty() {
-				s = stackLarge.free[log2npage].first
-				stackLarge.free[log2npage].remove(s)
+			if val Some(first) = stackLarge.free[log2npage].first {
+				cached = Some(first)
+				stackLarge.free[log2npage].remove(first)
 			}
 			unlock(&stackLarge.lock)
 
 			lockWithRankMayAcquire(&mheap_.lock, lockRankMheap)
 
-			if s == nil {
-				// Allocate a new stack from the heap.
-				s = mheap_.allocManual(npage, spanAllocStack)
-				if s == nil {
-					throw("out of memory")
-				}
-				osStackAlloc(s)
-				s.elemsize = uintptr(n)
-			}
+			val s = cached ?? stackallocLarge(npage, n)
 			v = unsafe.Pointer(s.base())
 		}
 
@@ -1349,7 +1357,7 @@ fn freeStackSpans() {
 	for order, _ in stackpool {
 		lock(&stackpool[order].item.mu)
 		val list = &stackpool[order].item.span
-		for var s = list.first; s != nil; {
+		for var s = list.first; s != None; {
 			val next = s.next
 			if s.allocCount == 0 {
 				list.remove(s)
@@ -1365,7 +1373,7 @@ fn freeStackSpans() {
 	// Free large stack spans.
 	lock(&stackLarge.lock)
 	for i, _ in stackLarge.free {
-		for var s = stackLarge.free[i].first; s != nil; {
+		for var s = stackLarge.free[i].first; s != None; {
 			val next = s.next
 			stackLarge.free[i].remove(s)
 			osStackFree(s)

@@ -54,6 +54,20 @@ These counts understate the work: there are 2,399 `uintptr` uses but 64
   `Name.Bytes`. In unsafe code a `rawptr` converts to and from `?*T`
   (nil is None), as pointers that may be nil come from atomic loads
   and offsets into type data.
+- **A runtime invariant that a value is present throws where it is
+  read,** as Go's nil dereference would have crashed: a select case
+  in the lock order has a channel (`scase.ch()`), a page with the
+  specials bit has a span, `spanOfUnchecked` finds one. Lazy
+  initialisation is `cached ?? make()` with the slow path in its own
+  function (`stackpoolGrow`), and a lookup that can fail returns an
+  Option of what it found (`findObject` gives `?heapObject`: base,
+  span and index).
+- **A struct that forwards to an embedded pointer keeps it as `*T`**
+  (sweepLocked, liveUserArenaChunk): its methods are the embedding's
+  forwarders, and the nil Go stored there only invalidated it.
+- **g.m, m.curg and the P pointers wait for their own pass.** About 475
+  sites use `gp.m.` against about 20 that test it, so they need a
+  design (the running g always has an m) rather than unwraps.
 - **Goroutines and channels stay in the runtime and gloss/std/sync.**
   They are what Gloss's tasks and channels are made of: sync.spawn and
   sync.Channel are `go` and `chan` underneath, and the runtime's own
@@ -129,7 +143,8 @@ self-host check and the bootstrap check.
      (its accessors, Elem, StructType, Uncommon, Key, ripple into about
      330 call sites in reflect, runtime and the backend), then
      internal/runtime, then runtime by subsystem (scheduler,
-     allocator, GC, the rest).
+     allocator, GC, the rest). Done in the runtime: sudog lists,
+     channels, timers and synctest bubbles, heap spans.
 8. Remove the runtime layer from `isLegacyPkg` and `isShrunkPkg`, with
    a predicate for the two packages that implement tasks (runtime and
    gloss/std/sync) keeping `go`, `chan` and `select`;

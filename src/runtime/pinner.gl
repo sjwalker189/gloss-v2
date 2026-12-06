@@ -144,7 +144,7 @@ fn pinnerGetPtr(i *any) rawptr {
 @nosplit
 fn isPinned(ptr rawptr) bool {
 	val span = spanOfHeap(uintptr(ptr))
-	if span == nil {
+	if span == None {
 		// this code is only called for Go pointer, so this must be a
 		// linker-allocated global object.
 		return true
@@ -167,8 +167,65 @@ fn isPinned(ptr rawptr) bool {
 // It will panic while trying to unpin a non-Go pointer,
 // which should not happen in normal usage.
 fn setPinned(ptr rawptr, pin bool) bool {
-	val span = spanOfHeap(uintptr(ptr))
-	if span == nil {
+	if val Some(span) = spanOfHeap(uintptr(ptr)) {
+
+		// ensure that the span is swept, b/c sweeping accesses the specials list
+		// w/o locks.
+		val mp = acquirem()
+		span.ensureSwept()
+		KeepAlive(ptr) // make sure ptr is still alive after span is swept
+
+		val objIndex = span.objIndex(uintptr(ptr))
+
+		lock(&span.speciallock) // guard against concurrent calls of setPinned on same span
+
+		var pinnerBits = span.getPinnerBits()
+		if pinnerBits == nil {
+			pinnerBits = span.newPinnerBits()
+			span.setPinnerBits(pinnerBits)
+		}
+		val pinState = pinnerBits.ofObject(objIndex)
+		if pin {
+			if pinState.isPinned() {
+				// multiple pins on same object, set multipin bit
+				pinState.setMultiPinned(true)
+				// and increase the pin counter
+				// TODO(mknyszek): investigate if systemstack is necessary here
+				systemstack(fn() {
+					val offset = objIndex * span.elemsize
+					span.incPinCounter(offset)
+				})
+			} else {
+				// set pin bit
+				pinState.setPinned(true)
+			}
+		} else {
+			// unpin
+			if pinState.isPinned() {
+				if pinState.isMultiPinned() {
+					var exists bool
+					// TODO(mknyszek): investigate if systemstack is necessary here
+					systemstack(fn() {
+						val offset = objIndex * span.elemsize
+						exists = span.decPinCounter(offset)
+					})
+					if !exists {
+						// counter is 0, clear multipin bit
+						pinState.setMultiPinned(false)
+					}
+				} else {
+					// no multipins recorded. unpin object.
+					pinState.setPinned(false)
+				}
+			} else {
+				// unpinning unpinned object, bail out
+				throw("runtime.Pinner: object already unpinned")
+			}
+		}
+		unlock(&span.speciallock)
+		releasem(mp)
+		return true
+	} else {
 		if !pin {
 			panic(errorString("tried to unpin non-Go pointer"))
 		}
@@ -176,63 +233,6 @@ fn setPinned(ptr rawptr, pin bool) bool {
 		// nothing to do, silently ignore it.
 		return false
 	}
-
-	// ensure that the span is swept, b/c sweeping accesses the specials list
-	// w/o locks.
-	val mp = acquirem()
-	span.ensureSwept()
-	KeepAlive(ptr) // make sure ptr is still alive after span is swept
-
-	val objIndex = span.objIndex(uintptr(ptr))
-
-	lock(&span.speciallock) // guard against concurrent calls of setPinned on same span
-
-	var pinnerBits = span.getPinnerBits()
-	if pinnerBits == nil {
-		pinnerBits = span.newPinnerBits()
-		span.setPinnerBits(pinnerBits)
-	}
-	val pinState = pinnerBits.ofObject(objIndex)
-	if pin {
-		if pinState.isPinned() {
-			// multiple pins on same object, set multipin bit
-			pinState.setMultiPinned(true)
-			// and increase the pin counter
-			// TODO(mknyszek): investigate if systemstack is necessary here
-			systemstack(fn() {
-				val offset = objIndex * span.elemsize
-				span.incPinCounter(offset)
-			})
-		} else {
-			// set pin bit
-			pinState.setPinned(true)
-		}
-	} else {
-		// unpin
-		if pinState.isPinned() {
-			if pinState.isMultiPinned() {
-				var exists bool
-				// TODO(mknyszek): investigate if systemstack is necessary here
-				systemstack(fn() {
-					val offset = objIndex * span.elemsize
-					exists = span.decPinCounter(offset)
-				})
-				if !exists {
-					// counter is 0, clear multipin bit
-					pinState.setMultiPinned(false)
-				}
-			} else {
-				// no multipins recorded. unpin object.
-				pinState.setPinned(false)
-			}
-		} else {
-			// unpinning unpinned object, bail out
-			throw("runtime.Pinner: object already unpinned")
-		}
-	}
-	unlock(&span.speciallock)
-	releasem(mp)
-	return true
 }
 
 struct pinState {
@@ -388,14 +388,18 @@ extend mspan {
 
 // only for tests
 fn pinnerGetPinCounter(addr rawptr) *uintptr { unsafe {
-	val _, span, objIndex = findObject(uintptr(addr), 0, 0)
-	val offset = objIndex * span.elemsize
-	val t, exists = span.specialFindSplicePoint(offset, _KindSpecialPinCounter)
-	if !exists {
-		return nil
+	if val Some(o) = findObject(uintptr(addr), 0, 0) {
+		val span, objIndex = o.span, o.index
+		val offset = objIndex * span.elemsize
+		val t, exists = span.specialFindSplicePoint(offset, _KindSpecialPinCounter)
+		if !exists {
+			return nil
+		}
+		val counter = (*specialPinCounter)(unsafe.Pointer(*t))
+		return &counter.counter
+	} else {
+		throw("pinnerGetPinCounter: pointer not in the heap")
 	}
-	val counter = (*specialPinCounter)(unsafe.Pointer(*t))
-	return &counter.counter
 }}
 
 // to be able to test that the GC panics when a pinned pointer is leaking, this
