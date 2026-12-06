@@ -876,10 +876,11 @@ extend mheap {
 					if size == 0 {
 						size = physPageSize
 					}
-					val newArray = (*notInHeap)(persistentalloc(size, goarch.PtrSize, &memstats.gcMiscSys))
-					if newArray == nil {
+					val mem = persistentalloc(size, goarch.PtrSize, &memstats.gcMiscSys)
+					if mem == nil {
 						throw("out of memory allocating allArenas")
 					}
+					val newArray = (*notInHeap)(mem)
 					val oldSlice = (*arenaList)
 					*(*notInHeapSlice)(unsafe.Pointer(&(*arenaList))) = notInHeapSlice(newArray, len((*arenaList)), int(size / goarch.PtrSize))
 					copy((*arenaList), oldSlice)
@@ -2301,8 +2302,34 @@ fn fastexprand(mean int) i32 {
 }
 
 struct persistentAlloc {
-	base *notInHeap
+	base ?*notInHeap
 	off  uintptr
+
+	// newChunk starts a new chunk, adds it to persistentChunks and returns
+	// its base. global says whether this is globalAlloc's, whose mutex is
+	// held and must be released before throwing.
+	mut fn newChunk(align uintptr, global bool) *notInHeap { unsafe {
+		val mem = sysAlloc(persistentChunkSize, &memstats.other_sys, "immortal metadata")
+		if mem == nil {
+			if global {
+				unlock(&globalAlloc.mutex)
+			}
+			throw("runtime: cannot allocate memory")
+		}
+
+		// Add the new chunk to the persistentChunks list.
+		for {
+			val chunks = uintptr(unsafe.Pointer(persistentChunks))
+			*(*uintptr)(mem) = chunks
+			if atomic.Casuintptr((*uintptr)(unsafe.Pointer(&persistentChunks)), chunks, uintptr(mem)) {
+				break
+			}
+		}
+		val base = (*notInHeap)(mem)
+		self.base = Some(base)
+		self.off = alignUp(goarch.PtrSize, align)
+		return base
+	}}
 }
 
 var globalAlloc struct {
@@ -2376,26 +2403,12 @@ fn persistentalloc1(size, align uintptr, sysStat *sysMemStat) *notInHeap {
 			persistent = &globalAlloc.persistentAlloc
 		}
 		persistent.off = alignUp(persistent.off, align)
-		if persistent.off + size > persistentChunkSize || persistent.base == nil {
-			persistent.base = (*notInHeap)(sysAlloc(persistentChunkSize, &memstats.other_sys, "immortal metadata"))
-			if persistent.base == nil {
-				if persistent == &globalAlloc.persistentAlloc {
-					unlock(&globalAlloc.mutex)
-				}
-				throw("runtime: cannot allocate memory")
-			}
-
-			// Add the new chunk to the persistentChunks list.
-			for {
-				val chunks = uintptr(unsafe.Pointer(persistentChunks))
-				*(*uintptr)(unsafe.Pointer(persistent.base)) = chunks
-				if atomic.Casuintptr((*uintptr)(unsafe.Pointer(&persistentChunks)), chunks, uintptr(unsafe.Pointer(persistent.base))) {
-					break
-				}
-			}
-			persistent.off = alignUp(goarch.PtrSize, align)
+		val global = persistent == &globalAlloc.persistentAlloc
+		var base = persistent.base ?? persistent.newChunk(align, global)
+		if persistent.off + size > persistentChunkSize {
+			base = persistent.newChunk(align, global)
 		}
-		val p = persistent.base.add(persistent.off)
+		val p = base.add(persistent.off)
 		persistent.off += size
 		releasem(mp)
 		if persistent == &globalAlloc.persistentAlloc {
