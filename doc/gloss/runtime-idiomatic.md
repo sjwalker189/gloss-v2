@@ -45,6 +45,15 @@ These counts understate the work: there are 2,399 `uintptr` uses but 64
   the compiler narrows: after `p == None` returns, or inside
   `if p != None`, `p` is `*T`, as `is` narrows unions. No `.expect()`
   noise.
+- **A lookup that a caller's own check makes certain doesn't return
+  `?*T`.** internal/abi's Elem, Key and kind casts (StructType, ...)
+  panic for a type of the wrong kind, as reflect's do, and the few
+  callers that probed for nil test `Kind()` first; nearly every caller
+  has switched on the kind already, and an Option would make each
+  unwrap it. What may really be absent is an Option: `Uncommon()`,
+  `Name.Bytes`. In unsafe code a `rawptr` converts to and from `?*T`
+  (nil is None), as pointers that may be nil come from atomic loads
+  and offsets into type data.
 - **Goroutines and channels stay in the runtime and gloss/std/sync.**
   They are what Gloss's tasks and channels are made of: sync.spawn and
   sync.Channel are `go` and `chan` underneath, and the runtime's own
@@ -113,6 +122,7 @@ self-host check and the bootstrap check.
      Go's method names (`Error`, `Unwrap`) and the interfaces it
      satisfies see them. Then a bootstrap release.
    - 7c. Nil pointers to `?*T`, package by package: internal/abi first
+     (done, with the rawptr conversion, e6c694b88b and a release)
      (its accessors, Elem, StructType, Uncommon, Key, ripple into about
      330 call sites in reflect, runtime and the backend), then
      internal/runtime, then runtime by subsystem (scheduler,
