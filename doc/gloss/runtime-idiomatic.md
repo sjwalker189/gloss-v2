@@ -122,7 +122,10 @@ self-host check and the bootstrap check.
      Go's method names (`Error`, `Unwrap`) and the interfaces it
      satisfies see them. Then a bootstrap release.
    - 7c. Nil pointers to `?*T`, package by package: internal/abi first
-     (done, with the rawptr conversion, e6c694b88b and a release)
+     (done, with the rawptr conversion, e6c694b88b and a release),
+     then internal/runtime and the small packages (done: a nil map is
+     a None `?*Map` at the entry points the compiler calls, the map
+     iterator's fields are Options, and an interface's type word is)
      (its accessors, Elem, StructType, Uncommon, Key, ripple into about
      330 call sites in reflect, runtime and the backend), then
      internal/runtime, then runtime by subsystem (scheduler,
