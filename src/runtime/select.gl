@@ -18,8 +18,17 @@ const debugSelect = false
 // Known to compiler.
 // Changes here must also be made in src/cmd/compile/internal/walk/select.go's scasetype.
 struct scase {
-	c    *hchan // chan
-	elem rawptr // data element
+	c    ?*hchan // chan
+	elem rawptr  // data element
+
+	// ch is the case's channel. The poll and lock orders hold only the
+	// cases that have one.
+	fn ch() *hchan {
+		if val Some(c) = self.c {
+			return c
+		}
+		throw("select: case without a channel")
+	}
 }
 
 var (
@@ -32,12 +41,12 @@ fn selectsetpc(pc *uintptr) {
 }
 
 fn sellock(scases List<scase>, lockorder List<u16>) {
-	var c *hchan
+	var c ?*hchan
 	for o in lockorder {
-		val c0 = scases[o].c
-		if c0 != c {
-			c = c0
-			lock(&c.lock)
+		val c0 = scases[o].ch()
+		if c != Some(c0) {
+			c = Some(c0)
+			lock(&c0.lock)
 		}
 	}
 }
@@ -52,8 +61,8 @@ fn selunlock(scases List<scase>, lockorder List<u16>) {
 	// When the G runs on another M, it locks all the locks and frees sel.
 	// Now if the first M touches sel, it will access freed memory.
 	for var i = len(lockorder) - 1; i >= 0; i-- {
-		val c = scases[lockorder[i]].c
-		if i > 0 && c == scases[lockorder[i - 1]].c {
+		val c = scases[lockorder[i]].ch()
+		if i > 0 && c == scases[lockorder[i - 1]].ch() {
 			continue // will unlock it on the next iteration
 		}
 		unlock(&c.lock)
@@ -81,9 +90,9 @@ fn selparkcommit(gp *g, _ rawptr) bool {
 	// particular, it must not access the *hselect. That's okay,
 	// because by the time this is called, gp.waiting has all
 	// channels in lock order.
-	var lastc *hchan
+	var lastc ?*hchan
 	for var sg = gp.waiting; sg != None; sg = sg.waitlink {
-		if sg.c.get() != lastc && lastc != nil {
+		if sg.c.get() != lastc && lastc != None {
 			// As soon as we unlock the channel, fields in
 			// any sudog with that channel may change,
 			// including c and waitlink. Since multiple
@@ -94,7 +103,7 @@ fn selparkcommit(gp *g, _ rawptr) bool {
 		}
 		lastc = sg.c.get()
 	}
-	if lastc != nil {
+	if lastc != None {
 		unlock(&lastc.lock)
 	}
 	return true
@@ -171,21 +180,21 @@ fn selectgo(cas0 *scase, order0 *u16, pc0 *uintptr, nsends, nrecvs int, block bo
 		val cas = &scases[i]
 
 		// Omit cases without channels from the poll and lock orders.
-		if cas.c == nil {
+		if cas.c == None {
 			cas.elem = nil // allow GC
 			continue
 		}
 
-		if cas.c.bubble != nil {
-			if getg().bubble != cas.c.bubble {
+		if cas.ch().bubble != nil {
+			if getg().bubble != cas.ch().bubble {
 				fatal("select on synctest channel from outside bubble")
 			}
 		} else {
 			allSynctest = false
 		}
 
-		if cas.c.timer != nil {
-			cas.c.timer.maybeRunChan(cas.c)
+		if val Some(t) = cas.ch().timer {
+			t.maybeRunChan(cas.ch())
 		}
 
 		val j = cheaprandn(u32(norder + 1))
@@ -208,8 +217,8 @@ fn selectgo(cas0 *scase, order0 *u16, pc0 *uintptr, nsends, nrecvs int, block bo
 	for i, _ in lockorder {
 		var j = i
 		// Start with the pollorder to permute cases on the same channel.
-		val c = scases[pollorder[i]].c
-		for j > 0 && scases[lockorder[(j - 1) / 2]].c.sortkey() < c.sortkey() {
+		val c = scases[pollorder[i]].ch()
+		for j > 0 && scases[lockorder[(j - 1) / 2]].ch().sortkey() < c.sortkey() {
 			val k = (j - 1) / 2
 			lockorder[j] = lockorder[k]
 			j = k
@@ -218,7 +227,7 @@ fn selectgo(cas0 *scase, order0 *u16, pc0 *uintptr, nsends, nrecvs int, block bo
 	}
 	for var i = len(lockorder) - 1; i >= 0; i-- {
 		val o = lockorder[i]
-		val c = scases[o].c
+		val c = scases[o].ch()
 		lockorder[i] = lockorder[0]
 		var j = 0
 		for {
@@ -226,10 +235,10 @@ fn selectgo(cas0 *scase, order0 *u16, pc0 *uintptr, nsends, nrecvs int, block bo
 			if k >= i {
 				break
 			}
-			if k + 1 < i && scases[lockorder[k]].c.sortkey() < scases[lockorder[k + 1]].c.sortkey() {
+			if k + 1 < i && scases[lockorder[k]].ch().sortkey() < scases[lockorder[k + 1]].ch().sortkey() {
 				k++
 			}
-			if c.sortkey() < scases[lockorder[k]].c.sortkey() {
+			if c.sortkey() < scases[lockorder[k]].ch().sortkey() {
 				lockorder[j] = lockorder[k]
 				j = k
 				continue
@@ -241,7 +250,7 @@ fn selectgo(cas0 *scase, order0 *u16, pc0 *uintptr, nsends, nrecvs int, block bo
 
 	if debugSelect {
 		for var i = 0; i + 1 < len(lockorder); i++ {
-			if scases[lockorder[i]].c.sortkey() > scases[lockorder[i + 1]].c.sortkey() {
+			if scases[lockorder[i]].ch().sortkey() > scases[lockorder[i + 1]].ch().sortkey() {
 				print("i=", i, " x=", lockorder[i], " y=", lockorder[i + 1], "\n")
 				throw("select: broken sort")
 			}
@@ -284,7 +293,7 @@ sclose: switch {
 								for casei in pollorder {
 									casi = int(casei)
 									cas = &scases[casi]
-									c = cas.c
+									c = cas.ch()
 
 									if casi >= nsends {
 										sg = c.sendq.dequeue()
@@ -328,7 +337,7 @@ sclose: switch {
 								for casei in lockorder {
 									casi = int(casei)
 									cas = &scases[casi]
-									c = cas.c
+									c = cas.ch()
 									val sg = acquireSudog()
 									sg.g = gp
 									sg.isSelect = true
@@ -339,7 +348,7 @@ sclose: switch {
 									if t0 != 0 {
 										sg.releasetime = -1
 									}
-									sg.c.set(c)
+									sg.c.set(Some(c))
 									// Construct waiting list in lock order.
 									*nextp = Some(sg)
 									nextp = &sg.waitlink
@@ -389,8 +398,8 @@ sclose: switch {
 
 								for casei in lockorder {
 									k = &scases[casei]
-									if k.c.timer != nil {
-										unblockTimerChan(k.c)
+									if k.ch().timer != nil {
+										unblockTimerChan(k.ch())
 									}
 									if sglist == None {
 										throw("selectgo: short waiting list")
@@ -404,7 +413,7 @@ sclose: switch {
 											caseReleaseTime = sglist.releasetime
 										}
 									} else {
-										c = k.c
+										c = k.ch()
 										if int(casei) < nsends {
 											c.sendq.dequeueSudoG(sglist)
 										} else {
@@ -421,7 +430,7 @@ sclose: switch {
 									throw("selectgo: bad wakeup")
 								}
 
-								c = cas.c
+								c = cas.ch()
 
 								if debugSelect {
 									print("wait-return: cas0=", cas0, " c=", c, " cas=", cas, " send=", casi < nsends, "\n")
@@ -569,9 +578,9 @@ extend hchan {
 // This must match ../reflect/value.go:/runtimeSelect
 struct runtimeSelect {
 	dir selectDir
-	typ rawptr // channel type (not used here)
-	ch  *hchan // channel
-	val rawptr // ptr to data (SendDir) or ptr to receive buffer (RecvDir)
+	typ rawptr  // channel type (not used here)
+	ch  ?*hchan // channel
+	val rawptr  // ptr to data (SendDir) or ptr to receive buffer (RecvDir)
 }
 
 // These values must match ../reflect/value.go:/SelectDir.
