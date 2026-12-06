@@ -199,6 +199,26 @@ fn needsDeepEq(t *types.Type) bool {
 	return !types.isComparable(t)
 }
 
+// isMemSlice reports whether t is a slice whose elements compare as
+// their memory (integers, pointers, structs of them without padding).
+fn isMemSlice(t *types.Type) bool {
+	return t.isSlice() && t.elem().size() > 0 && types.algType(t.elem()) == types.amem
+}
+
+// memSliceEq returns len(x) == len(y) && memequal(x.ptr, y.ptr,
+// len(x)*size), comparing the slices x and y of type t (isMemSlice) in
+// one call instead of element by element.
+fn memSliceEq(pos src.XPos, x, y ir.Node, t *types.Type) ir.Node {
+	val uptr = types.types[types.tunsafeptr]
+	val uintptr_ = types.types[types.tuintptr]
+	val xp = ir.newConvExpr(pos, ir.oconvnop, uptr, ir.newUnaryExpr(pos, ir.osptr, x))
+	val yp = ir.newConvExpr(pos, ir.oconvnop, uptr, ir.newUnaryExpr(pos, ir.osptr, y))
+	val n = typecheck.expr(ir.newBinaryExpr(pos, ir.omul, typecheck.conv(ir.newUnaryExpr(pos, ir.olen, ir.deepCopy(pos, x)), uintptr_), typecheck.conv(ir.newInt(pos, t.elem().size()), uintptr_)))
+	val mem = typecheck.call(pos, typecheck.lookupRuntime("memequal"), List<ir.Node>([xp, yp, n]), false)
+	val lenEq = ir.newBinaryExpr(pos, ir.oeq, ir.newUnaryExpr(pos, ir.olen, ir.deepCopy(pos, x)), ir.newUnaryExpr(pos, ir.olen, ir.deepCopy(pos, y)))
+	return ir.newLogicalExpr(pos, ir.oandand, lenEq, mem)
+}
+
 // glossCoreFunc returns the prelude function name with signature sig.
 fn glossCoreFunc(name string, sig *types.Type) *ir.Name {
 	val sym = types.newPkg(glossCorePath, "core").lookup(name)
@@ -397,6 +417,9 @@ fn deepEqFunc(t *types.Type) *ir.Func {
 		if !needsDeepEq(et) {
 			return ir.newBinaryExpr(pos, ir.oeq, x, y)
 		}
+		if isMemSlice(et) {
+			return memSliceEq(pos, x, y, et)
+		}
 		return typecheck.call(pos, deepEqFunc(et).nname, List<ir.Node>([x, y]), false)
 	}
 	// ifNot returns: if !cond { return false }.
@@ -416,6 +439,35 @@ fn deepEqFunc(t *types.Type) *ir.Func {
 			ir.newIfStmt(pos, ir.newLogicalExpr(pos, ir.ooror, isNil(a), isNil(b)), List<ir.Node>([retBool(false)]), nil),
 			ret(eq(ir.newStarExpr(pos, a), ir.newStarExpr(pos, b), t.elem())))
 	case types.tslice, types.tarray:
+		if isMemSlice(t) {
+			body = append(body, ret(memSliceEq(pos, a, b, t)))
+			break
+		}
+		if isMemSlice(t.elem()) {
+			// Lists of short lists (rows) compare best with the inner loop
+			// here rather than a call per row:
+			// for i := range a { x, y := a[i], b[i]
+			//   if len(x) != len(y) { return false }
+			//   for j := range x { if x[j] != y[j] { return false } } }
+			val i = typecheck.tempAt(pos, fn_, types.types[types.tint])
+			val j = typecheck.tempAt(pos, fn_, types.types[types.tint])
+			val x = typecheck.tempAt(pos, fn_, t.elem())
+			val y = typecheck.tempAt(pos, fn_, t.elem())
+			val inner = ir.newRangeStmt(pos, j, nil, x, List<ir.Node>([
+				ifNot(ir.newBinaryExpr(pos, ir.oeq, ir.newIndexExpr(pos, x, j), ir.newIndexExpr(pos, y, j))),
+			]), false)
+			val row = List<ir.Node>([
+				ir.newAssignStmt(pos, x, ir.newIndexExpr(pos, a, i)),
+				ir.newAssignStmt(pos, y, ir.newIndexExpr(pos, b, i)),
+				ifNot(ir.newBinaryExpr(pos, ir.oeq, ir.newUnaryExpr(pos, ir.olen, x), ir.newUnaryExpr(pos, ir.olen, y))),
+				inner,
+			])
+			if t.isSlice() {
+				body = append(body, ifNot(lenEq()))
+			}
+			body = append(body, ir.newRangeStmt(pos, i, nil, a, row, false), retBool(true))
+			break
+		}
 		// if len(a) != len(b) { return false }
 		// for i := range a { if !eq(a[i], b[i]) { return false } }; return true
 		val i = typecheck.tempAt(pos, fn_, types.types[types.tint])
@@ -456,8 +508,23 @@ fn deepEqFunc(t *types.Type) *ir.Func {
 			body = append(body, retBool(true))
 			break
 		}
+		// The cheap tests first, so that values that differ return early:
+		// the fields == compares, and the lengths of lists and maps; then
+		// the deep comparisons.
 		for f in t.fields() {
 			if f.sym.isBlank() {
+				continue
+			}
+			val x = ir.newSelectorExpr(pos, ir.oxdot, a, f.sym)
+			val y = ir.newSelectorExpr(pos, ir.oxdot, b, f.sym)
+			if !needsDeepEq(f.Type) {
+				body = append(body, ifNot(ir.newBinaryExpr(pos, ir.oeq, x, y)))
+			} else if f.Type.isSlice() || f.Type.isMap() {
+				body = append(body, ifNot(ir.newBinaryExpr(pos, ir.oeq, ir.newUnaryExpr(pos, ir.olen, x), ir.newUnaryExpr(pos, ir.olen, y))))
+			}
+		}
+		for f in t.fields() {
+			if f.sym.isBlank() || !needsDeepEq(f.Type) {
 				continue
 			}
 			val x = ir.newSelectorExpr(pos, ir.oxdot, a, f.sym)
