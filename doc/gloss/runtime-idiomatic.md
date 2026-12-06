@@ -97,14 +97,30 @@ self-host check and the bootstrap check.
    p ends it; a call or a store ends every selector path's; a loop
    ends, as it starts, what it assigns; a closure's body starts with
    nothing narrowed, and a name a closure assigns is never narrowed.
-6. **A bootstrap release (the user's).** The bootstrap compiler builds
-   the runtime, so the runtime can't use narrowing before one exists.
-7. Nil pointers to `?*T`, package by package: internal/runtime first,
-   then runtime by subsystem (scheduler, allocator, GC, the rest).
+6. A bootstrap release, since the bootstrap compiler builds the runtime
+   and the runtime can't use narrowing before one exists. Done:
+   bootstrap-20261205-2931fafdd0.
+7. Option moves down. The base layer has no prelude (gloss/core stands
+   on the runtime), so the runtime had no `?T`, `None` or `Some`.
+   - 7a. The compiler treats internal/core as a core package (its
+     Option and Result are the core ones) and as the base layer's
+     prelude: its pub names are in scope in every base package. Done:
+     9ccc06e70a, then a bootstrap release.
+   - 7b. internal/core holds Option, Result (with their methods),
+     ContextError and the error helper; gloss/core re-exports them with
+     generic aliases and sets the formatter internal/core prints
+     payloads with. internal/core is a base package, so it spells
+     Go's method names (`Error`, `Unwrap`) and the interfaces it
+     satisfies see them. Then a bootstrap release.
+   - 7c. Nil pointers to `?*T`, package by package: internal/abi first
+     (its accessors, Elem, StructType, Uncommon, Key, ripple into about
+     330 call sites in reflect, runtime and the backend), then
+     internal/runtime, then runtime by subsystem (scheduler,
+     allocator, GC, the rest).
 8. Remove the runtime layer from `isLegacyPkg` and `isShrunkPkg`, with
    a predicate for the two packages that implement tasks (runtime and
    gloss/std/sync) keeping `go`, `chan` and `select`;
-   TestStd checks it strictly from then on. It stays in `isBasePkg`: the
-   base layer has no prelude (gloss/core stands on the runtime), resolves
-   its imports to the base layer, and keeps the symbol names that
-   assembly and linknames refer to.
+   TestStd checks it strictly from then on. It stays in `isBasePkg`: its
+   prelude is internal/core (gloss/core stands on the runtime), it
+   resolves its imports to the base layer, and it keeps the symbol
+   names that assembly and linknames refer to.
