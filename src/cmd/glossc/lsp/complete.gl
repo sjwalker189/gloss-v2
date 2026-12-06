@@ -41,6 +41,11 @@ struct Item {
 	sort   string
 	module string // the package an item imports
 	edits  List<json.Value>
+	// edit, if set, replaces the text it ranges over: x.f becomes
+	// pkg.f(x); filter is then the text the client matches.
+	edit    ?json.Value = None
+	filter  string      = ""
+	snippet bool        = false
 
 	fn json() json.Value {
 		var e = List<(string, json.Value)>([("label", jstr(self.label)), ("kind", jint(self.kind)), ("detail", jstr(self.detail))])
@@ -51,6 +56,13 @@ struct Item {
 		if self.module != "" {
 			e.push(("labelDetails", jobj([("description", jstr(self.module))])))
 			e.push(("additionalTextEdits", jarr(self.edits)))
+		}
+		if val Some(te) = self.edit {
+			e.push(("textEdit", te))
+			e.push(("filterText", jstr(self.filter)))
+			if self.snippet {
+				e.push(("insertTextFormat", jint(2)))
+			}
 		}
 		return jobj(e)
 	}
@@ -241,7 +253,9 @@ extend Package {
 		})
 		var typ = Option<types.Type>.None
 		var nameTok = Option<Name>.None
+		var recv = Option<u32>.None // where the operand starts
 		if val Some(b) = base {
+			recv = Some(b.start())
 			if b.kind() == cst.NodeKind.NameExpr {
 				if val Some(t) = firstName(b) {
 					nameTok = Some(Name(tok: t, parent: b))
@@ -252,6 +266,7 @@ extend Package {
 			if val Some(n) = nameAt(self.root(fi), dot) {
 				if n.tok.end() == dot {
 					nameTok = Some(n)
+					recv = Some(n.tok.start())
 				}
 			}
 		}
@@ -329,6 +344,15 @@ extend Package {
 				add(o)
 			}
 		}
+		if val Some(r) = recv {
+			if !chain {
+				for it in self.postfix(fi, t, r, dot, prefix, actions) {
+					if !out.any(x => x.label == it.label) {
+						out.push(it)
+					}
+				}
+			}
+		}
 		if val ch, ok = t.underlying().(*types.Chan); ok {
 			val elem = self.typeString(ch.elem)
 			if ch.dir != types.ChanDir.RecvOnly {
@@ -337,6 +361,74 @@ extend Package {
 			}
 			if ch.dir != types.ChanDir.SendOnly {
 				out.push(Item(label: "receive", kind: kindMethod, detail: "fn receive() ?" + elem, sort: "", module: "", edits: []))
+			}
+		}
+		return out
+	}
+
+	// postfix returns the functions of the package that serves values of
+	// type t (text for a string, unicode for a rune, math for a float64)
+	// that take one first: x.f, the operand x at recv and its dot at dot,
+	// becomes pkg.f(x), importing pkg.
+	mut fn postfix(fi int, ut types.Type, recv, dot u32, prefix string, actions *Actions) List<Item> {
+		var out List<Item>
+		val t = types.defaultType(ut) // a constant's: val r = 'a'
+		val name = switch types.unalias(t).string() {
+		case "string": "text"
+		case "rune", "i32", "int32": "unicode"
+		case "f64", "float64": "math"
+		default: ""
+		}
+		if name == "" {
+			return out
+		}
+		val ip = (stdPackages().get(name) ?? []).first() ?? ""
+		if ip == "" {
+			return out
+		}
+		// The package and its name in the file, if it is imported.
+		var pkg = Option<*types.Package>.None
+		var qual = name
+		for _, o in self.files[fi].scope.elems {
+			if val pn, ok = o.(*types.PkgName); ok && pn.imported.path == ip {
+				pkg = Some(pn.imported)
+				qual = pn.name
+			}
+		}
+		if val None = pkg {
+			pkg = importStd(self.dir, ip)
+		}
+		if val None = pkg {
+			return out
+		}
+		val p = must(pkg)
+		val src = self.files[fi].src
+		val x = src[int(recv):int(dot)]
+		val end = dot + 1 + u32(len(prefix))
+		val rng = jrange(self.position(fi, recv), self.position(fi, end))
+		val edits = switch val e = actions.importEdit(ip); e { case Some(ed): [ed]; default: List<json.Value>([]) }
+		for fname in p.scope.names() {
+			if !strings.hasPrefix(fname, prefix) || isGenerated(fname) {
+				continue
+			}
+			if val Some(o) = p.scope.lookup(fname) {
+				if val f, ok = o.(*types.Func); ok && f.isPub() && f.name == fname {
+					val sig = f.sig
+					if len(sig.tparams) > 0 || len(sig.params) == 0 || !types.identical(sig.params[0].typ, t) || len(sig.params) == 1 && sig.variadic {
+						continue
+					}
+					var more = false
+					for var k = 1; k < len(sig.params); k++ {
+						if !sig.params[k].hasDefault && !(sig.variadic && k == len(sig.params) - 1) {
+							more = true
+						}
+					}
+					var text = qual + "." + fname + "(" + x + ")"
+					if more {
+						text = qual + "." + fname + "(" + snippetEscape(x) + ", $1)$0"
+					}
+					out.push(Item(label: fname, kind: kindFunction, detail: self.describe(o), sort: "", module: ip, edits: edits, edit: Some(textEdit(rng, text)), filter: x + "." + fname, snippet: more))
+				}
 			}
 		}
 		return out
@@ -771,6 +863,18 @@ extend Package {
 		}
 		return out
 	}
+}
+
+// snippetEscape escapes s for the text of a snippet.
+fn snippetEscape(s string) string {
+	var b = ""
+	for r in s {
+		if r == '$' || r == '}' || r == '\\' {
+			b += "\\"
+		}
+		b += string(r)
+	}
+	return b
 }
 
 // isGenerated reports whether name is one the compiler or the standard
