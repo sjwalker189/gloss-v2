@@ -28,7 +28,7 @@ struct itabTableType {
 
 	// find finds the given interface/type pair in t.
 	// Returns nil if the given interface/type pair isn't present.
-	mut fn find(inter *interfacetype, typ *_type) *itab { unsafe {
+	mut fn find(inter *interfacetype, typ *_type) ?*itab { unsafe {
 		// Implemented using quadratic probing.
 		// Probe sequence is h(i) = h0 + i*(i+1)/2 mod 2^k.
 		// We're guaranteed to hit all table entries using this probe sequence.
@@ -39,12 +39,13 @@ struct itabTableType {
 			// Use atomic read here so if we see m != nil, we also see
 			// the initializations of the fields of m.
 			// m := *p
-			val m = (*itab)(atomic.Loadp(unsafe.Pointer(p)))
-			if m == nil {
-				return nil
-			}
-			if m.Inter == inter && m.Type == typ {
-				return m
+			val m = (?*itab)(atomic.Loadp(unsafe.Pointer(p)))
+			if val Some(e) = m {
+				if e.Inter == inter && e.Type == typ {
+					return m
+				}
+			} else {
+				return None
 			}
 			h += i
 			h &= mask
@@ -59,16 +60,16 @@ struct itabTableType {
 		val mask = self.size - 1
 		var h = itabHashFunc(m.Inter, m.Type) & mask
 		for var i = uintptr(1); ; i++ {
-			val p = (**itab)(add(unsafe.Pointer(&self.entries), h * goarch.PtrSize))
-			val m2 = *p
-			if m2 == m {
-				// A given itab may be used in more than one module
-				// and thanks to the way global symbol resolution works, the
-				// pointed-to itab may already have been inserted into the
-				// global 'hash'.
-				return
-			}
-			if m2 == nil {
+			val p = (*?*itab)(add(unsafe.Pointer(&self.entries), h * goarch.PtrSize))
+			if val Some(m2) = *p {
+				if m2 == m {
+					// A given itab may be used in more than one module
+					// and thanks to the way global symbol resolution works, the
+					// pointed-to itab may already have been inserted into the
+					// global 'hash'.
+					return
+				}
+			} else {
 				// Use atomic write here so if a reader sees m, it also
 				// sees the correctly initialized fields of m.
 				// NoWB is ok because m is not in heap memory.
@@ -97,7 +98,7 @@ fn itabHashFunc(inter *interfacetype, typ *_type) uintptr {
 // See go.dev/issue/67401.
 //
 @linkname
-fn getitab(inter *interfacetype, typ *_type, canfail bool) *itab { unsafe {
+fn getitab(inter *interfacetype, typ *_type, canfail bool) ?*itab { unsafe {
 	if len(inter.Methods) == 0 {
 		throw("internal error - misuse of itab")
 	}
@@ -105,51 +106,23 @@ fn getitab(inter *interfacetype, typ *_type, canfail bool) *itab { unsafe {
 	// easy case
 	if typ.TFlag & abi.TFlagUncommon == 0 {
 		if canfail {
-			return nil
+			return None
 		}
 		val name = toRType(&inter.Type).nameOff(inter.Methods[0].Name)
 		panic(&TypeAssertionError(nil, Some(typ), &inter.Type, name.Name()))
 	}
-
-	var m *itab
 
 	// First, look in the existing table to see if we can find the itab we need.
 	// This is by far the most common case, so do it without locks.
 	// Use atomic to ensure we see any previous writes done by the thread
 	// that updates the itabTable field (with atomic.Storep in itabAdd).
 	val t = (*itabTableType)(atomic.Loadp(unsafe.Pointer(&itabTable)))
-finish: switch {
-	default:
-		if m = t.find(inter, typ); m != nil {
-			break finish
-		}
-
-		// Not found.  Grab the lock and try again.
-		lock(&itabLock)
-		if m = itabTable.find(inter, typ); m != nil {
-			unlock(&itabLock)
-			break finish
-		}
-
-		// Entry doesn't exist yet. Make a new entry & add it.
-		m = (*itab)(persistentalloc(unsafe.Sizeof(itab()) + uintptr(len(inter.Methods) - 1) * goarch.PtrSize, 0, &memstats.other_sys))
-		m.Inter = inter
-		m.Type = typ
-		// The hash is used in type switches. However, compiler statically generates itab's
-		// for all interface/type pairs used in switches (which are added to itabTable
-		// in itabsinit). The dynamically-generated itab's never participate in type switches,
-		// and thus the hash is irrelevant.
-		// Note: m.Hash is _not_ the hash used for the runtime itabTable hash table.
-		m.Hash = 0
-		itabInit(m, true)
-		itabAdd(m)
-		unlock(&itabLock)
-	}
+	val m = t.find(inter, typ) ?? itabLocked(inter, typ)
 	if m.Fun[0] != 0 {
-		return m
+		return Some(m)
 	}
 	if canfail {
-		return nil
+		return None
 	}
 	// this can only happen if the conversion
 	// was already done once using the , ok form
@@ -158,6 +131,30 @@ finish: switch {
 	// interface function was missing, so initialize
 	// the itab again to get the missing function name.
 	panic(&TypeAssertionError(concrete: Some(typ), asserted: &inter.Type, missingMethod: itabInit(m, false)))
+}}
+
+// itabLocked finds the itab for inter and typ under itabLock, making
+// and adding it if it is not there yet.
+fn itabLocked(inter *interfacetype, typ *_type) *itab { unsafe {
+	lock(&itabLock)
+	if val Some(m) = itabTable.find(inter, typ) {
+		unlock(&itabLock)
+		return m
+	}
+	// Entry doesn't exist yet. Make a new entry & add it.
+	val m = (*itab)(persistentalloc(unsafe.Sizeof(itab()) + uintptr(len(inter.Methods) - 1) * goarch.PtrSize, 0, &memstats.other_sys))
+	m.Inter = inter
+	m.Type = typ
+	// The hash is used in type switches. However, compiler statically generates itab's
+	// for all interface/type pairs used in switches (which are added to itabTable
+	// in itabsinit). The dynamically-generated itab's never participate in type switches,
+	// and thus the hash is irrelevant.
+	// Note: m.Hash is _not_ the hash used for the runtime itabTable hash table.
+	m.Hash = 0
+	itabInit(m, true)
+	itabAdd(m)
+	unlock(&itabLock)
+	return m
 }}
 
 // itabAdd adds the given itab to the itab hash table.
@@ -305,12 +302,11 @@ fn panicdottypeE(have, want, iface *_type) {
 
 // panicdottypeI is called when doing an i.(T) conversion and the conversion fails.
 // Same args as panicdottypeE, but "have" is the dynamic itab we have.
-fn panicdottypeI(have *itab, want, iface *_type) {
-	var t *_type
-	if have != nil {
-		t = have.Type
+fn panicdottypeI(have ?*itab, want, iface *_type) {
+	if val Some(tab) = have {
+		panicdottypeE(tab.Type, want, iface)
 	}
-	panicdottypeE(t, want, iface)
+	panic(&TypeAssertionError(Some(iface), None, want, ""))
 }
 
 // panicnildottype is called when doing an i.(T) conversion and the interface i is nil.
@@ -473,7 +469,7 @@ fn convTslice(val List<byte>) (x rawptr) { unsafe {
 	return
 }}
 
-fn assertE2I(inter *interfacetype, t *_type) *itab {
+fn assertE2I(inter *interfacetype, t *_type) ?*itab {
 	if t == nil {
 		// explicit conversions require non-nil interface value.
 		panic(&TypeAssertionError(nil, nil, &inter.Type, ""))
@@ -481,9 +477,9 @@ fn assertE2I(inter *interfacetype, t *_type) *itab {
 	return getitab(inter, t, false)
 }
 
-fn assertE2I2(inter *interfacetype, t *_type) *itab {
+fn assertE2I2(inter *interfacetype, t *_type) ?*itab {
 	if t == nil {
-		return nil
+		return None
 	}
 	return getitab(inter, t, true)
 }
@@ -491,8 +487,8 @@ fn assertE2I2(inter *interfacetype, t *_type) *itab {
 // typeAssert builds an itab for the concrete type t and the
 // interface type s.Inter. If the conversion is not possible it
 // panics if s.CanFail is false and returns nil if s.CanFail is true.
-fn typeAssert(s *abi.TypeAssert, t *_type) *itab { unsafe {
-	var tab *itab
+fn typeAssert(s *abi.TypeAssert, t *_type) ?*itab { unsafe {
+	var tab ?*itab
 	if t == nil {
 		if !s.CanFail {
 			panic(&TypeAssertionError(nil, nil, &s.Inter.Type, ""))
@@ -531,7 +527,7 @@ fn typeAssert(s *abi.TypeAssert, t *_type) *itab { unsafe {
 	return tab
 }}
 
-fn buildTypeAssertCache(oldC *abi.TypeAssertCache, typ *_type, tab *itab) *abi.TypeAssertCache { unsafe {
+fn buildTypeAssertCache(oldC *abi.TypeAssertCache, typ *_type, tab ?*itab) *abi.TypeAssertCache { unsafe {
 	val oldEntries = unsafe.Slice(&oldC.Entries[0], oldC.Mask + 1)
 
 	// Count the number of entries we need.
@@ -555,12 +551,12 @@ fn buildTypeAssertCache(oldC *abi.TypeAssertCache, typ *_type, tab *itab) *abi.T
 	val newEntries = unsafe.Slice(&newC.Entries[0], newN)
 
 	// Fill the new table.
-	val addEntry = fn(typ *_type, tab *itab) {
+	val addEntry = fn(typ *_type, tab ?*itab) {
 		var h = int(typ.Hash) & (newN - 1)
 		for {
 			if newEntries[h].Typ == 0 {
 				newEntries[h].Typ = uintptr(unsafe.Pointer(typ))
-				newEntries[h].Itab = uintptr(unsafe.Pointer(tab))
+				newEntries[h].Itab = uintptr(optPtr(tab))
 				return
 			}
 			h = (h + 1) & (newN - 1)
@@ -568,7 +564,7 @@ fn buildTypeAssertCache(oldC *abi.TypeAssertCache, typ *_type, tab *itab) *abi.T
 	}
 	for e in oldEntries {
 		if e.Typ != 0 {
-			addEntry((*_type)(unsafe.Pointer(e.Typ)), (*itab)(unsafe.Pointer(e.Itab)))
+			addEntry((*_type)(unsafe.Pointer(e.Typ)), (?*itab)(unsafe.Pointer(e.Itab)))
 		}
 	}
 	addEntry(typ, tab)
@@ -585,17 +581,17 @@ var emptyTypeAssertCache = abi.TypeAssertCache(Mask: 0)
 // an itab for the pair <t, s.Cases[i]>.
 // If there is no match, return N,nil, where N is the number
 // of cases.
-fn interfaceSwitch(s *abi.InterfaceSwitch, t *_type) (int, *itab) { unsafe {
+fn interfaceSwitch(s *abi.InterfaceSwitch, t *_type) (int, ?*itab) { unsafe {
 	val cases = unsafe.Slice(&s.Cases[0], s.NCases)
 
 	// Results if we don't find a match.
 	var case_ = len(cases)
-	var tab *itab
+	var tab ?*itab
 
 	// Look through each case in order.
 	for i, c in cases {
 		tab = getitab(c, t, true)
-		if tab != nil {
+		if tab != None {
 			case_ = i
 			break
 		}
@@ -637,7 +633,7 @@ fn interfaceSwitch(s *abi.InterfaceSwitch, t *_type) (int, *itab) { unsafe {
 // buildInterfaceSwitchCache constructs an interface switch cache
 // containing all the entries from oldC plus the new entry
 // (typ,case_,tab).
-fn buildInterfaceSwitchCache(oldC *abi.InterfaceSwitchCache, typ *_type, case_ int, tab *itab) *abi.InterfaceSwitchCache { unsafe {
+fn buildInterfaceSwitchCache(oldC *abi.InterfaceSwitchCache, typ *_type, case_ int, tab ?*itab) *abi.InterfaceSwitchCache { unsafe {
 	val oldEntries = unsafe.Slice(&oldC.Entries[0], oldC.Mask + 1)
 
 	// Count the number of entries we need.
@@ -661,13 +657,13 @@ fn buildInterfaceSwitchCache(oldC *abi.InterfaceSwitchCache, typ *_type, case_ i
 	val newEntries = unsafe.Slice(&newC.Entries[0], newN)
 
 	// Fill the new table.
-	val addEntry = fn(typ *_type, case_ int, tab *itab) {
+	val addEntry = fn(typ *_type, case_ int, tab ?*itab) {
 		var h = int(typ.Hash) & (newN - 1)
 		for {
 			if newEntries[h].Typ == 0 {
 				newEntries[h].Typ = uintptr(unsafe.Pointer(typ))
 				newEntries[h].Case = case_
-				newEntries[h].Itab = uintptr(unsafe.Pointer(tab))
+				newEntries[h].Itab = uintptr(optPtr(tab))
 				return
 			}
 			h = (h + 1) & (newN - 1)
@@ -675,7 +671,7 @@ fn buildInterfaceSwitchCache(oldC *abi.InterfaceSwitchCache, typ *_type, case_ i
 	}
 	for e in oldEntries {
 		if e.Typ != 0 {
-			addEntry((*_type)(unsafe.Pointer(e.Typ)), e.Case, (*itab)(unsafe.Pointer(e.Itab)))
+			addEntry((*_type)(unsafe.Pointer(e.Typ)), e.Case, (?*itab)(unsafe.Pointer(e.Itab)))
 		}
 	}
 	addEntry(typ, case_, tab)
@@ -711,8 +707,7 @@ fn iterate_itabs(fn_ fn(*itab)) { unsafe {
 	// so no other locks/atomics needed.
 	val t = itabTable
 	for var i = uintptr(0); i < t.size; i++ {
-		val m = *(**itab)(add(unsafe.Pointer(&t.entries), i * goarch.PtrSize))
-		if m != nil {
+		if val Some(m) = *(*?*itab)(add(unsafe.Pointer(&t.entries), i * goarch.PtrSize)) {
 			fn_(m)
 		}
 	}

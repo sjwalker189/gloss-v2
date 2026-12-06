@@ -101,7 +101,7 @@ struct gcWork {
 	// next.
 	//
 	// Invariant: Both wbuf1 and wbuf2 are nil or neither are.
-	wbuf1, wbuf2 *workbuf
+	wbuf1, wbuf2 ?*workbuf
 
 	// spanq is a queue of spans to process.
 	//
@@ -135,13 +135,32 @@ struct gcWork {
 	// stats are scan stats broken down by size class.
 	stats Array<sizeClassScanStats, gc.NumSizeClasses>
 
-	mut fn init() {
-		self.wbuf1 = getempty()
-		var wbuf2 = trygetfull()
-		if wbuf2 == nil {
-			wbuf2 = getempty()
+	// init gets both work buffers and returns the primary one.
+	mut fn init() *workbuf {
+		val wbuf = getempty()
+		self.wbuf1 = Some(wbuf)
+		self.wbuf2 = Some(trygetfull() ?? getempty())
+		return wbuf
+	}
+
+	// primary returns wbuf1, getting both buffers if w has none.
+	mut fn primary() *workbuf {
+		if val Some(wbuf) = self.wbuf1 {
+			return wbuf
 		}
-		self.wbuf2 = wbuf2
+		return self.init()
+	}
+
+	// swap exchanges the primary and secondary buffers and returns the
+	// new primary. w must have both.
+	mut fn swap() *workbuf {
+		val old = self.wbuf1
+		self.wbuf1 = self.wbuf2
+		self.wbuf2 = old
+		if val Some(wbuf) = self.wbuf1 {
+			return wbuf
+		}
+		throw("gcWork: missing work buffer")
 	}
 
 	// putObj enqueues a pointer for the garbage collector to trace.
@@ -150,23 +169,18 @@ struct gcWork {
 	@nowritebarrierrec
 	mut fn putObj(obj uintptr) {
 		var flushed = false
-		var wbuf = self.wbuf1
 		// Record that this may acquire the wbufSpans or heap lock to
 		// allocate a workbuf.
 		lockWithRankMayAcquire(&work.wbufSpans.lock, lockRankWbufSpans)
 		lockWithRankMayAcquire(&mheap_.lock, lockRankMheap)
-		if wbuf == nil {
-			self.init()
-			wbuf = self.wbuf1
-			// wbuf is empty at this point.
-		} else if wbuf.workbufhdr.nobj == len(wbuf.obj) {
-			self.wbuf1, self.wbuf2 = self.wbuf2, self.wbuf1
-			wbuf = self.wbuf1
+		var wbuf = self.primary()
+		if wbuf.workbufhdr.nobj == len(wbuf.obj) {
+			wbuf = self.swap()
 			if wbuf.workbufhdr.nobj == len(wbuf.obj) {
 				putfull(wbuf)
 				self.flushedWork = true
 				wbuf = getempty()
-				self.wbuf1 = wbuf
+				self.wbuf1 = Some(wbuf)
 				flushed = true
 			}
 		}
@@ -192,14 +206,14 @@ struct gcWork {
 	//
 	@nowritebarrierrec
 	mut fn putObjFast(obj uintptr) bool {
-		val wbuf = self.wbuf1
-		if wbuf == nil || wbuf.workbufhdr.nobj == len(wbuf.obj) {
-			return false
+		if val Some(wbuf) = self.wbuf1 {
+			if wbuf.workbufhdr.nobj < len(wbuf.obj) {
+				wbuf.obj[wbuf.workbufhdr.nobj] = obj
+				wbuf.workbufhdr.nobj++
+				return true
+			}
 		}
-
-		wbuf.obj[wbuf.workbufhdr.nobj] = obj
-		wbuf.workbufhdr.nobj++
-		return true
+		return false
 	}
 
 	// putObjBatch performs a put on every pointer in obj. See put for
@@ -213,18 +227,15 @@ struct gcWork {
 		}
 
 		var flushed = false
-		var wbuf = self.wbuf1
-		if wbuf == nil {
-			self.init()
-			wbuf = self.wbuf1
-		}
+		var wbuf = self.primary()
 
 		for len(obj) > 0 {
 			for wbuf.workbufhdr.nobj == len(wbuf.obj) {
 				putfull(wbuf)
 				self.flushedWork = true
-				self.wbuf1, self.wbuf2 = self.wbuf2, getempty()
-				wbuf = self.wbuf1
+				wbuf = self.wbuf2 ?? getempty()
+				self.wbuf1 = Some(wbuf)
+				self.wbuf2 = Some(getempty())
 				flushed = true
 			}
 			val n = copy(wbuf.obj[wbuf.workbufhdr.nobj:], obj)
@@ -249,23 +260,17 @@ struct gcWork {
 	//
 	@nowritebarrierrec
 	mut fn tryGetObj() uintptr {
-		var wbuf = self.wbuf1
-		if wbuf == nil {
-			self.init()
-			wbuf = self.wbuf1
-			// wbuf is empty at this point.
-		}
+		var wbuf = self.primary()
 		if wbuf.workbufhdr.nobj == 0 {
-			self.wbuf1, self.wbuf2 = self.wbuf2, self.wbuf1
-			wbuf = self.wbuf1
+			wbuf = self.swap()
 			if wbuf.workbufhdr.nobj == 0 {
-				val owbuf = wbuf
-				wbuf = trygetfull()
-				if wbuf == nil {
+				val full = trygetfull()
+				if full == None {
 					return 0
 				}
-				putempty(owbuf)
-				self.wbuf1 = wbuf
+				putempty(wbuf)
+				wbuf = full
+				self.wbuf1 = Some(full)
 			}
 		}
 
@@ -279,13 +284,13 @@ struct gcWork {
 	//
 	@nowritebarrierrec
 	mut fn tryGetObjFast() uintptr {
-		val wbuf = self.wbuf1
-		if wbuf == nil || wbuf.workbufhdr.nobj == 0 {
-			return 0
+		if val Some(wbuf) = self.wbuf1 {
+			if wbuf.workbufhdr.nobj > 0 {
+				wbuf.workbufhdr.nobj--
+				return wbuf.obj[wbuf.workbufhdr.nobj]
+			}
 		}
-
-		wbuf.workbufhdr.nobj--
-		return wbuf.obj[wbuf.workbufhdr.nobj]
+		return 0
 	}
 
 	// dispose returns any cached pointers to the global queue.
@@ -296,23 +301,13 @@ struct gcWork {
 	//
 	@nowritebarrierrec
 	mut fn dispose() {
-		if var wbuf = self.wbuf1; wbuf != nil {
-			if wbuf.workbufhdr.nobj == 0 {
-				putempty(wbuf)
-			} else {
-				putfull(wbuf)
-				self.flushedWork = true
-			}
-			self.wbuf1 = nil
-
-			wbuf = self.wbuf2
-			if wbuf.workbufhdr.nobj == 0 {
-				putempty(wbuf)
-			} else {
-				putfull(wbuf)
-				self.flushedWork = true
-			}
-			self.wbuf2 = nil
+		if val Some(wbuf) = self.wbuf1 {
+			self.release(wbuf)
+			self.wbuf1 = None
+		}
+		if val Some(wbuf) = self.wbuf2 {
+			self.release(wbuf)
+			self.wbuf2 = None
 		}
 		if !self.spanq.empty() {
 			self.spanq.flush() // Flush any local work.
@@ -342,20 +337,32 @@ struct gcWork {
 		}
 	}
 
+	// release puts wbuf on the empty or full list.
+	mut fn release(wbuf *workbuf) {
+		if wbuf.workbufhdr.nobj == 0 {
+			putempty(wbuf)
+		} else {
+			putfull(wbuf)
+			self.flushedWork = true
+		}
+	}
+
 	// balance moves some work that's cached in this gcWork back on the
 	// global queue.
 	//
 	@nowritebarrierrec
 	mut fn balance() {
-		if self.wbuf1 == nil {
+		val wbuf1 = self.wbuf1
+		val wbuf2 = self.wbuf2
+		if wbuf1 == None || wbuf2 == None {
 			return
 		}
-		if val wbuf = self.wbuf2; wbuf.workbufhdr.nobj != 0 {
-			putfull(wbuf)
+		if wbuf2.workbufhdr.nobj != 0 {
+			putfull(wbuf2)
 			self.flushedWork = true
-			self.wbuf2 = getempty()
-		} else if val wbuf = self.wbuf1; wbuf.workbufhdr.nobj > 4 {
-			self.wbuf1 = handoff(wbuf)
+			self.wbuf2 = Some(getempty())
+		} else if wbuf1.workbufhdr.nobj > 4 {
+			self.wbuf1 = Some(handoff(wbuf1))
 			self.flushedWork = true // handoff did putfull
 		} else {
 			return
@@ -374,7 +381,19 @@ struct gcWork {
 	//
 	@nowritebarrierrec
 	mut fn empty() bool {
-		return (self.wbuf1 == nil || (self.wbuf1.workbufhdr.nobj == 0 && self.wbuf2.workbufhdr.nobj == 0)) && self.spanq.empty()
+		return self.bufferedObjs() == 0 && self.spanq.empty()
+	}
+
+	// bufferedObjs returns the number of pointers in w's work buffers.
+	fn bufferedObjs() int {
+		var n = 0
+		if val Some(wbuf) = self.wbuf1 {
+			n += wbuf.workbufhdr.nobj
+		}
+		if val Some(wbuf) = self.wbuf2 {
+			n += wbuf.workbufhdr.nobj
+		}
+		return n
 	}
 }
 
@@ -423,58 +442,58 @@ struct workbuf {
 //
 @nowritebarrier
 fn getempty() *workbuf { unsafe {
-	var b *workbuf
+	var b ?*workbuf
 	if work.empty != 0 {
-		b = (*workbuf)(work.empty.pop())
-		if b != nil {
-			b.checkempty()
+		b = (?*workbuf)(work.empty.pop())
+		if val Some(e) = b {
+			e.checkempty()
 		}
 	}
 	// Record that this may acquire the wbufSpans or heap lock to
 	// allocate a workbuf.
 	lockWithRankMayAcquire(&work.wbufSpans.lock, lockRankWbufSpans)
 	lockWithRankMayAcquire(&mheap_.lock, lockRankMheap)
-	if b == nil {
-		// Allocate more workbufs.
-		var s ?*mspan
-		if work.wbufSpans.free.first != nil {
+	if val Some(e) = b {
+		return e
+	}
+	// Allocate more workbufs.
+	var s ?*mspan
+	if work.wbufSpans.free.first != nil {
+		lock(&work.wbufSpans.lock)
+		s = work.wbufSpans.free.first
+		if s != None {
+			work.wbufSpans.free.remove(s)
+			work.wbufSpans.busy.insert(s)
+		}
+		unlock(&work.wbufSpans.lock)
+	}
+	if s == None {
+		systemstack(fn() {
+			s = mheap_.allocManual(workbufAlloc / pageSize, spanAllocWorkBuf)
+		})
+		if val Some(span) = s {
+			// Record the new span in the busy list.
 			lock(&work.wbufSpans.lock)
-			s = work.wbufSpans.free.first
-			if s != None {
-				work.wbufSpans.free.remove(s)
-				work.wbufSpans.busy.insert(s)
-			}
+			work.wbufSpans.busy.insert(span)
 			unlock(&work.wbufSpans.lock)
 		}
-		if s == None {
-			systemstack(fn() {
-				s = mheap_.allocManual(workbufAlloc / pageSize, spanAllocWorkBuf)
-			})
-			if val Some(span) = s {
-				// Record the new span in the busy list.
-				lock(&work.wbufSpans.lock)
-				work.wbufSpans.busy.insert(span)
-				unlock(&work.wbufSpans.lock)
-			}
-		}
-		val span = s
-		if span == None {
-			throw("out of memory")
-		}
-		// Slice up the span into new workbufs. Return one and
-		// put the rest on the empty list.
-		for var i = uintptr(0); i + _WorkbufSize <= workbufAlloc; i += _WorkbufSize {
-			val newb = (*workbuf)(unsafe.Pointer(span.base() + i))
-			newb.workbufhdr.nobj = 0
-			lfnodeValidate(&newb.workbufhdr.node)
-			if i == 0 {
-				b = newb
-			} else {
-				putempty(newb)
-			}
-		}
 	}
-	return b
+	val span = s
+	if span == None {
+		throw("out of memory")
+	}
+	// Slice up the span into new workbufs. Return one and
+	// put the rest on the empty list.
+	val first = (*workbuf)(unsafe.Pointer(span.base()))
+	first.workbufhdr.nobj = 0
+	lfnodeValidate(&first.workbufhdr.node)
+	for var i = uintptr(_WorkbufSize); i + _WorkbufSize <= workbufAlloc; i += _WorkbufSize {
+		val newb = (*workbuf)(unsafe.Pointer(span.base() + i))
+		newb.workbufhdr.nobj = 0
+		lfnodeValidate(&newb.workbufhdr.node)
+		putempty(newb)
+	}
+	return first
 }}
 
 // putempty puts a workbuf onto the work.empty list.
@@ -500,11 +519,10 @@ fn putfull(b *workbuf) {
 // If one is not immediately available return nil.
 //
 @nowritebarrier
-fn trygetfull() *workbuf { unsafe {
-	val b = (*workbuf)(work.full.pop())
-	if b != nil {
-		b.checknonempty()
-		return b
+fn trygetfull() ?*workbuf { unsafe {
+	val b = (?*workbuf)(work.full.pop())
+	if val Some(f) = b {
+		f.checknonempty()
 	}
 	return b
 }}
