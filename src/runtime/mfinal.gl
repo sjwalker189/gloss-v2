@@ -25,8 +25,8 @@ const finBlockSize = 4 * 1024
 // queue does not grow during marking (but it can shrink).
 struct finBlock {
 	_       sys.NotInHeap
-	alllink *finBlock
-	next    *finBlock
+	alllink ?*finBlock
+	next    ?*finBlock
 	cnt     u32
 	_       i32
 	fin     Array<finalizer, (finBlockSize - 2 * goarch.PtrSize - 2 * 4) / unsafe.Sizeof(finalizer())>
@@ -46,14 +46,14 @@ const (
 var (
 	finlock     mutex     // protects the following variables
 	fing        *g        // goroutine that runs finalizers
-	finq        *finBlock // list of finalizers that are to be executed
-	finc        *finBlock // cache of free blocks
+	finq        ?*finBlock // list of finalizers that are to be executed
+	finc        ?*finBlock // cache of free blocks
 	finptrmask  Array<byte, finBlockSize / goarch.PtrSize / 8>
 	finqueued   u64 // monotonic count of queued finalizers
 	finexecuted u64 // monotonic count of executed finalizers
 )
 
-var allfin *finBlock // list of all blocks
+var allfin ?*finBlock // list of all blocks
 
 // NOTE: Layout known to queuefinalizer.
 struct finalizer {
@@ -111,34 +111,9 @@ fn queuefinalizer(p rawptr, fn_ *funcval, nret uintptr, fint *_type, ot *ptrtype
 
 	lock(&finlock)
 
-	if finq == nil || finq.cnt == u32(len(finq.fin)) {
-		if finc == nil {
-			finc = (*finBlock)(persistentalloc(finBlockSize, 0, &memstats.gcMiscSys))
-			finc.alllink = allfin
-			allfin = finc
-			if finptrmask[0] == 0 {
-				// Build pointer mask for Finalizer array in block.
-				// Check assumptions made in finalizer1 array above.
-				if (unsafe.Sizeof(finalizer()) != 5 * goarch.PtrSize ||
-						unsafe.Offsetof(finalizer().fn_) != 0 ||
-						unsafe.Offsetof(finalizer().arg) != goarch.PtrSize ||
-						unsafe.Offsetof(finalizer().nret) != 2 * goarch.PtrSize ||
-						unsafe.Offsetof(finalizer().fint) != 3 * goarch.PtrSize ||
-						unsafe.Offsetof(finalizer().ot) != 4 * goarch.PtrSize) {
-					throw("finalizer out of sync")
-				}
-				for i, _ in finptrmask {
-					finptrmask[i] = finalizer1[i % len(finalizer1)]
-				}
-			}
-		}
-		val block = finc
-		finc = block.next
-		block.next = finq
-		finq = block
-	}
-	val f = &finq.fin[finq.cnt]
-	atomic.Xadd(&finq.cnt, +1) // Sync with markroots
+	val q = finqBlock()
+	val f = &q.fin[q.cnt]
+	atomic.Xadd(&q.cnt, +1) // Sync with markroots
 	f.fn_ = fn_
 	f.nret = nret
 	f.fint = fint
@@ -149,9 +124,47 @@ fn queuefinalizer(p rawptr, fn_ *funcval, nret uintptr, fint *_type, ot *ptrtype
 	fingStatus.Or(fingWake)
 }}
 
+// finqBlock returns the head block of finq, pushing a new block if
+// finq is empty or its head is full. finlock must be held.
+fn finqBlock() *finBlock {
+	if val Some(q) = finq {
+		if q.cnt < u32(len(q.fin)) {
+			return q
+		}
+	}
+	val block = finc ?? newFinBlock()
+	finc = block.next
+	block.next = finq
+	finq = Some(block)
+	return block
+}
+
+// newFinBlock allocates a finalizer block and links it into allfin.
+fn newFinBlock() *finBlock { unsafe {
+	val block = (*finBlock)(persistentalloc(finBlockSize, 0, &memstats.gcMiscSys))
+	block.alllink = allfin
+	allfin = Some(block)
+	if finptrmask[0] == 0 {
+		// Build pointer mask for Finalizer array in block.
+		// Check assumptions made in finalizer1 array above.
+		if (unsafe.Sizeof(finalizer()) != 5 * goarch.PtrSize ||
+				unsafe.Offsetof(finalizer().fn_) != 0 ||
+				unsafe.Offsetof(finalizer().arg) != goarch.PtrSize ||
+				unsafe.Offsetof(finalizer().nret) != 2 * goarch.PtrSize ||
+				unsafe.Offsetof(finalizer().fint) != 3 * goarch.PtrSize ||
+				unsafe.Offsetof(finalizer().ot) != 4 * goarch.PtrSize) {
+			throw("finalizer out of sync")
+		}
+		for i, _ in finptrmask {
+			finptrmask[i] = finalizer1[i % len(finalizer1)]
+		}
+	}
+	return block
+}}
+
 @nowritebarrier
 fn iterate_finq(callback fn(*funcval, rawptr, uintptr, *_type, *ptrtype)) {
-	for var fb = allfin; fb != nil; fb = fb.alllink {
+	for var fb = allfin; fb != None; fb = fb.alllink {
 		for var i = u32(0); i < fb.cnt; i++ {
 			val f = &fb.fin[i]
 			callback(f.fn_, f.arg, f.nret, f.fint, f.ot)
@@ -205,8 +218,8 @@ fn runFinalizers() { unsafe {
 	for {
 		lock(&finlock)
 		var fb = finq
-		finq = nil
-		if fb == nil {
+		finq = None
+		if fb == None {
 			gopark(finalizercommit, unsafe.Pointer(&finlock), waitReasonFinalizerWait, traceBlockSystemGoroutine, 1)
 			continue
 		}
@@ -215,7 +228,7 @@ fn runFinalizers() { unsafe {
 		if raceenabled {
 			racefingo()
 		}
-		for fb != nil {
+		for fb != None {
 			val n = fb.cnt
 			for var i = n; i > 0; i-- {
 				val f = &fb.fin[i - 1]
@@ -285,7 +298,7 @@ fn runFinalizers() { unsafe {
 			lock(&finlock)
 			finexecuted += u64(n)
 			fb.next = finc
-			finc = fb
+			finc = Some(fb)
 			unlock(&finlock)
 			fb = next
 		}
@@ -328,7 +341,7 @@ fn blockUntilEmptyFinalizerQueue(timeout i64) bool {
 		lock(&finlock)
 		// We know the queue has been drained when both finq is nil
 		// and the finalizer g has stopped executing.
-		var empty = finq == nil
+		var empty = finq == None
 		empty = empty && readgstatus(fing) == _Gwaiting && fing.waitreason == waitReasonFinalizerWait
 		unlock(&finlock)
 		if empty {

@@ -1504,7 +1504,7 @@ struct mspan {
 	// out memory.
 	allocBits  *gcBits
 	gcmarkBits *gcBits
-	pinnerBits *gcBits // bitmap for pinned objects; accessed atomically
+	pinnerBits ?*gcBits // bitmap for pinned objects; accessed atomically
 
 	// sweep generation:
 	// if sweepgen == h->sweepgen - 2, the span needs sweeping
@@ -1552,7 +1552,7 @@ struct mspan {
 		self.freeIndexForScan = 0
 		self.allocBits = nil
 		self.gcmarkBits = nil
-		self.pinnerBits = nil
+		self.pinnerBits = None
 		self.state.set(mSpanDead)
 		lockInit(&self.speciallock, lockRankMspanSpecial)
 	}
@@ -2141,7 +2141,7 @@ fn addfinalizer(p rawptr, f *funcval, nret uintptr, fint *_type, ot *ptrtype) bo
 			}
 			// Mark the finalizer itself, since the
 			// special isn't part of the GC'd heap.
-			scanblock(uintptr(unsafe.Pointer(&s.fn_)), goarch.PtrSize, &oneptrmask[0], gcw, nil)
+			scanblock(uintptr(unsafe.Pointer(&s.fn_)), goarch.PtrSize, &oneptrmask[0], gcw, None)
 			releasem(mp)
 		}
 		return true
@@ -2569,7 +2569,7 @@ fn getOrAddWeakHandle(p rawptr) *atomic.Uintptr { unsafe {
 			val gcw = &mp.p.ptr().gcw
 			// Mark the weak handle itself, since the
 			// special isn't part of the GC'd heap.
-			scanblock(uintptr(unsafe.Pointer(&s.handle)), goarch.PtrSize, &oneptrmask[0], gcw, nil)
+			scanblock(uintptr(unsafe.Pointer(&s.handle)), goarch.PtrSize, &oneptrmask[0], gcw, None)
 			releasem(mp)
 		}
 
@@ -2906,32 +2906,40 @@ struct gcBitsArena {
 	_ sys.NotInHeap
 	// gcBitsHeader // side step recursive type bug (issue 14620) by including fields by hand.
 	free uintptr // free is the index into bits of the next free byte; read/write atomically
-	next *gcBitsArena
+	next ?*gcBitsArena
 	bits Array<gcBits, gcBitsChunkBytes - gcBitsHeaderBytes>
 
-	// tryAlloc allocates from b or returns nil if b does not have enough room.
+	// tryAlloc allocates from b or returns None if b does not have enough room.
 	// This is safe to call concurrently.
-	mut fn tryAlloc(bytes uintptr) *gcBits {
-		if self == nil || atomic.Loaduintptr(&self.free) + bytes > uintptr(len(self.bits)) {
-			return nil
+	mut fn tryAlloc(bytes uintptr) ?*gcBits {
+		if atomic.Loaduintptr(&self.free) + bytes > uintptr(len(self.bits)) {
+			return None
 		}
 		// Try to allocate from this block.
 		val end = atomic.Xadduintptr(&self.free, bytes)
 		if end > uintptr(len(self.bits)) {
-			return nil
+			return None
 		}
 		// There was enough room.
 		val start = end - bytes
-		return &self.bits[start]
+		return Some(&self.bits[start])
 	}
 }
 
 var gcBitsArenas struct {
 	lock     mutex
-	free     *gcBitsArena
-	next     *gcBitsArena // Read atomically. Write atomically under lock.
-	current  *gcBitsArena
-	previous *gcBitsArena
+	free     ?*gcBitsArena
+	next     ?*gcBitsArena // Read atomically. Write atomically under lock.
+	current  ?*gcBitsArena
+	previous ?*gcBitsArena
+}
+
+// tryAllocIn allocates from arena a, if there is one and it has room.
+fn tryAllocIn(a ?*gcBitsArena, bytes uintptr) ?*gcBits {
+	if val Some(arena) = a {
+		return arena.tryAlloc(bytes)
+	}
+	return None
 }
 
 // newMarkBits returns a pointer to 8 byte aligned bytes
@@ -2941,8 +2949,8 @@ fn newMarkBits(nelems uintptr) *gcBits { unsafe {
 	val bytesNeeded = blocksNeeded * 8
 
 	// Try directly allocating from the current head arena.
-	val head = (*gcBitsArena)(atomic.Loadp(unsafe.Pointer(&gcBitsArenas.next)))
-	if val p = head.tryAlloc(bytesNeeded); p != nil {
+	val head = (?*gcBitsArena)(atomic.Loadp(unsafe.Pointer(&gcBitsArenas.next)))
+	if val Some(p) = tryAllocIn(head, bytesNeeded) {
 		return p
 	}
 
@@ -2952,7 +2960,7 @@ fn newMarkBits(nelems uintptr) *gcBits { unsafe {
 	// Try the head arena again, since it may have changed. Now
 	// that we hold the lock, the list head can't change, but its
 	// free position still can.
-	if val p = gcBitsArenas.next.tryAlloc(bytesNeeded); p != nil {
+	if val Some(p) = tryAllocIn(gcBitsArenas.next, bytesNeeded) {
 		unlock(&gcBitsArenas.lock)
 		return p
 	}
@@ -2962,11 +2970,11 @@ fn newMarkBits(nelems uintptr) *gcBits { unsafe {
 	// If newArenaMayUnlock dropped the lock, another thread may
 	// have put a fresh arena on the "next" list. Try allocating
 	// from next again.
-	if val p = gcBitsArenas.next.tryAlloc(bytesNeeded); p != nil {
+	if val Some(p) = tryAllocIn(gcBitsArenas.next, bytesNeeded) {
 		// Put fresh back on the free list.
 		// TODO: Mark it "already zeroed"
 		fresh.next = gcBitsArenas.free
-		gcBitsArenas.free = fresh
+		gcBitsArenas.free = Some(fresh)
 		unlock(&gcBitsArenas.lock)
 		return p
 	}
@@ -2974,7 +2982,7 @@ fn newMarkBits(nelems uintptr) *gcBits { unsafe {
 	// Allocate from the fresh arena. We haven't linked it in yet, so
 	// this cannot race and is guaranteed to succeed.
 	val p = fresh.tryAlloc(bytesNeeded)
-	if p == nil {
+	if p == None {
 		throw("markBits overflow")
 	}
 
@@ -3012,17 +3020,18 @@ fn newAllocBits(nelems uintptr) *gcBits {
 // The gcBitsArenas.previous is released to the gcBitsArenas.free list.
 fn nextMarkBitArenaEpoch() {
 	lock(&gcBitsArenas.lock)
-	if gcBitsArenas.previous != nil {
-		if gcBitsArenas.free == nil {
-			gcBitsArenas.free = gcBitsArenas.previous
-		} else {
-			// Find end of previous arenas.
-			var last = gcBitsArenas.previous
-			for last = gcBitsArenas.previous; last.next != nil; last = last.next {
+	if val Some(previous) = gcBitsArenas.previous {
+		// Find end of previous arenas and put them all on the free list.
+		var last = previous
+		for {
+			val next = last.next
+			if next == None {
+				break
 			}
-			last.next = gcBitsArenas.free
-			gcBitsArenas.free = gcBitsArenas.previous
+			last = next
 		}
+		last.next = gcBitsArenas.free
+		gcBitsArenas.free = Some(previous)
 	}
 	gcBitsArenas.previous = gcBitsArenas.current
 	gcBitsArenas.current = gcBitsArenas.next
@@ -3034,19 +3043,20 @@ fn nextMarkBitArenaEpoch() {
 // The caller must hold gcBitsArena.lock. This may temporarily release it.
 fn newArenaMayUnlock() *gcBitsArena { unsafe {
 	var result *gcBitsArena
-	if gcBitsArenas.free == nil {
+	if val Some(free) = gcBitsArenas.free {
+		result = free
+		gcBitsArenas.free = free.next
+		memclrNoHeapPointers(unsafe.Pointer(result), gcBitsChunkBytes)
+	} else {
 		unlock(&gcBitsArenas.lock)
-		result = (*gcBitsArena)(sysAlloc(gcBitsChunkBytes, &memstats.gcMiscSys, "gc bits"))
-		if result == nil {
+		val mem = sysAlloc(gcBitsChunkBytes, &memstats.gcMiscSys, "gc bits")
+		if mem == nil {
 			throw("runtime: cannot allocate memory")
 		}
+		result = (*gcBitsArena)(mem)
 		lock(&gcBitsArenas.lock)
-	} else {
-		result = gcBitsArenas.free
-		gcBitsArenas.free = gcBitsArenas.free.next
-		memclrNoHeapPointers(unsafe.Pointer(result), gcBitsChunkBytes)
 	}
-	result.next = nil
+	result.next = None
 	// If result.bits is not 8 byte aligned adjust index so
 	// that &result.bits[result.free] is 8 byte aligned.
 	if unsafe.Offsetof(gcBitsArena().bits) & 7 == 0 {

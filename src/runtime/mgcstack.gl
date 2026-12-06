@@ -114,7 +114,7 @@ struct stackWorkBuf {
 struct stackWorkBufHdr {
 	_          sys.NotInHeap
 	workbufhdr workbufhdr
-	next       *stackWorkBuf // linked list of workbufs
+	next       ?*stackWorkBuf // linked list of workbufs
 	// Note: we could theoretically repurpose lfnode.next as this next pointer.
 	// It would save 1 word, but that probably isn't worth busting open
 	// the lfnode API.
@@ -131,7 +131,7 @@ struct stackObjectBuf {
 struct stackObjectBufHdr {
 	_          sys.NotInHeap
 	workbufhdr workbufhdr
-	next       *stackObjectBuf
+	next       ?*stackObjectBuf
 }
 
 fn init() {
@@ -147,19 +147,19 @@ fn init() {
 // its address taken.
 struct stackObject {
 	_     sys.NotInHeap
-	off   u32                // offset above stack.lo
-	size  u32                // size of object
-	r     *stackObjectRecord // info of the object (for ptr/nonptr bits). nil if object has been scanned.
-	left  *stackObject       // objects with lower addresses
-	right *stackObject       // objects with higher addresses
+	off   u32                 // offset above stack.lo
+	size  u32                 // size of object
+	r     ?*stackObjectRecord // info of the object (for ptr/nonptr bits). None if object has been scanned.
+	left  ?*stackObject       // objects with lower addresses
+	right ?*stackObject       // objects with higher addresses
 
 	// obj.r = r, but with no write barrier.
 	//
 	@nowritebarrier
-	mut fn setRecord(r *stackObjectRecord) { unsafe {
+	mut fn setRecord(r ?*stackObjectRecord) { unsafe {
 		// Types of stack objects are always in read-only memory, not the heap.
 		// So not using a write barrier is ok.
-		*(*uintptr)(unsafe.Pointer(&self.r)) = uintptr(unsafe.Pointer(r))
+		*(*uintptr)(unsafe.Pointer(&self.r)) = uintptr(optPtr(r))
 	}}
 }
 
@@ -176,25 +176,25 @@ struct stackScanState {
 	// buf contains the set of possible pointers to stack objects.
 	// Organized as a LIFO linked list of buffers.
 	// All buffers except possibly the head buffer are full.
-	buf     *stackWorkBuf
-	freeBuf *stackWorkBuf // keep around one free buffer for allocation hysteresis
+	buf     ?*stackWorkBuf
+	freeBuf ?*stackWorkBuf // keep around one free buffer for allocation hysteresis
 
 	// cbuf contains conservative pointers to stack objects. If
 	// all pointers to a stack object are obtained via
 	// conservative scanning, then the stack object may be dead
 	// and may contain dead pointers, so it must be scanned
 	// defensively.
-	cbuf *stackWorkBuf
+	cbuf ?*stackWorkBuf
 
 	// list of stack objects
 	// Objects are in increasing address order.
-	head  *stackObjectBuf
-	tail  *stackObjectBuf
+	head  ?*stackObjectBuf
+	tail  ?*stackObjectBuf
 	nobjs int
 
 	// root of binary tree for fast object lookup by address
 	// Initialized by buildIndex.
-	root *stackObject
+	root ?*stackObject
 
 	// Add p as a potential pointer to a stack object.
 	// p must be a stack address.
@@ -206,26 +206,20 @@ struct stackScanState {
 		if conservative {
 			head = &self.cbuf
 		}
-		var buf = *head
-		if buf == nil {
-			// Initial setup.
-			buf = (*stackWorkBuf)(unsafe.Pointer(getempty()))
-			buf.stackWorkBufHdr.workbufhdr.nobj = 0
-			buf.stackWorkBufHdr.next = nil
-			*head = buf
-		} else if buf.stackWorkBufHdr.workbufhdr.nobj == len(buf.obj) {
-			if self.freeBuf != nil {
-				buf = self.freeBuf
-				self.freeBuf = nil
-			} else {
-				buf = (*stackWorkBuf)(unsafe.Pointer(getempty()))
+		if val Some(buf) = *head {
+			if buf.stackWorkBufHdr.workbufhdr.nobj < len(buf.obj) {
+				buf.obj[buf.stackWorkBufHdr.workbufhdr.nobj] = p
+				buf.stackWorkBufHdr.workbufhdr.nobj++
+				return
 			}
-			buf.stackWorkBufHdr.workbufhdr.nobj = 0
-			buf.stackWorkBufHdr.next = *head
-			*head = buf
 		}
-		buf.obj[buf.stackWorkBufHdr.workbufhdr.nobj] = p
-		buf.stackWorkBufHdr.workbufhdr.nobj++
+		// No buffer yet, or the head buffer is full: push a new one.
+		val buf = self.freeBuf ?? (*stackWorkBuf)(unsafe.Pointer(getempty()))
+		self.freeBuf = None
+		buf.stackWorkBufHdr.workbufhdr.nobj = 1
+		buf.stackWorkBufHdr.next = *head
+		buf.obj[0] = p
+		*head = Some(buf)
 	}}
 
 	// Remove and return a potential pointer to a stack object.
@@ -234,63 +228,54 @@ struct stackScanState {
 	// This prefers non-conservative pointers so we scan stack objects
 	// precisely if there are any non-conservative pointers to them.
 	mut fn getPtr() (p uintptr, conservative bool) { unsafe {
-		for head in List<**stackWorkBuf>([&self.buf, &self.cbuf]) {
-			var buf = *head
-			if buf == nil {
-				// Never had any data.
-				continue
-			}
-			if buf.stackWorkBufHdr.workbufhdr.nobj == 0 {
-				if self.freeBuf != nil {
-					// Free old freeBuf.
-					putempty((*workbuf)(unsafe.Pointer(self.freeBuf)))
-				}
-				// Move buf to the freeBuf.
-				self.freeBuf = buf
-				buf = buf.stackWorkBufHdr.next
-				*head = buf
-				if buf == nil {
-					// No more data in this list.
-					continue
+		for head in List<*?*stackWorkBuf>([&self.buf, &self.cbuf]) {
+			if val Some(buf) = *head {
+				if buf.stackWorkBufHdr.workbufhdr.nobj == 0 {
+					if val Some(free) = self.freeBuf {
+						// Free old freeBuf.
+						putempty((*workbuf)(unsafe.Pointer(free)))
+					}
+					// Move buf to the freeBuf; the rest of the list is full.
+					self.freeBuf = Some(buf)
+					*head = buf.stackWorkBufHdr.next
 				}
 			}
-			buf.stackWorkBufHdr.workbufhdr.nobj--
-			return buf.obj[buf.stackWorkBufHdr.workbufhdr.nobj], head == &self.cbuf
+			if val Some(buf) = *head {
+				buf.stackWorkBufHdr.workbufhdr.nobj--
+				return buf.obj[buf.stackWorkBufHdr.workbufhdr.nobj], head == &self.cbuf
+			}
 		}
 		// No more data in either list.
-		if self.freeBuf != nil {
-			putempty((*workbuf)(unsafe.Pointer(self.freeBuf)))
-			self.freeBuf = nil
+		if val Some(free) = self.freeBuf {
+			putempty((*workbuf)(unsafe.Pointer(free)))
+			self.freeBuf = None
 		}
 		return 0, false
 	}}
 
 	// addObject adds a stack object at addr of type typ to the set of stack objects.
 	mut fn addObject(addr uintptr, r *stackObjectRecord) { unsafe {
-		var x = self.tail
-		if x == nil {
+		var x = self.tail ?? newStackObjectBuf()
+		if self.tail == None {
 			// initial setup
-			x = (*stackObjectBuf)(unsafe.Pointer(getempty()))
-			x.stackObjectBufHdr.next = nil
-			self.head = x
-			self.tail = x
+			self.head = Some(x)
+			self.tail = Some(x)
 		}
 		if x.stackObjectBufHdr.workbufhdr.nobj > 0 && u32(addr - self.stack.lo) < x.obj[x.stackObjectBufHdr.workbufhdr.nobj - 1].off + x.obj[x.stackObjectBufHdr.workbufhdr.nobj - 1].size {
 			throw("objects added out of order or overlapping")
 		}
 		if x.stackObjectBufHdr.workbufhdr.nobj == len(x.obj) {
 			// full buffer - allocate a new buffer, add to end of linked list
-			val y = (*stackObjectBuf)(unsafe.Pointer(getempty()))
-			y.stackObjectBufHdr.next = nil
-			x.stackObjectBufHdr.next = y
-			self.tail = y
+			val y = newStackObjectBuf()
+			x.stackObjectBufHdr.next = Some(y)
+			self.tail = Some(y)
 			x = y
 		}
 		val obj = &x.obj[x.stackObjectBufHdr.workbufhdr.nobj]
 		x.stackObjectBufHdr.workbufhdr.nobj++
 		obj.off = u32(addr - self.stack.lo)
 		obj.size = u32(r.size)
-		obj.setRecord(r)
+		obj.setRecord(Some(r))
 		// obj.left and obj.right will be initialized by buildIndex before use.
 		self.nobjs++
 	}}
@@ -304,22 +289,21 @@ struct stackScanState {
 
 	// findObject returns the stack object containing address a, if any.
 	// Must have called buildIndex previously.
-	mut fn findObject(a uintptr) *stackObject {
+	mut fn findObject(a uintptr) ?*stackObject {
 		val off = u32(a - self.stack.lo)
-		var obj = self.root
+		var next = self.root
 		for {
-			if obj == nil {
-				return nil
+			val obj = next
+			if obj == None {
+				return None
 			}
 			if off < obj.off {
-				obj = obj.left
-				continue
+				next = obj.left
+			} else if off >= obj.off + obj.size {
+				next = obj.right
+			} else {
+				return Some(obj)
 			}
-			if off >= obj.off + obj.size {
-				obj = obj.right
-				continue
-			}
-			return obj
 		}
 	}
 }
@@ -329,22 +313,33 @@ struct stackScanState {
 // Returns the root of that tree, and the buf+idx of the nth object after x.obj[idx].
 // (The first object that was not included in the binary search tree.)
 // If n == 0, returns nil, x.
-fn binarySearchTree(x *stackObjectBuf, idx int, n int) (root *stackObject, restBuf *stackObjectBuf, restIdx int) {
+fn binarySearchTree(x ?*stackObjectBuf, idx int, n int) (?*stackObject, ?*stackObjectBuf, int) {
 	var x = x
 	var idx = idx
 	if n == 0 {
-		return nil, x, idx
+		return None, x, idx
 	}
-	var left, right *stackObject
+	var left, right ?*stackObject
 	left, x, idx = binarySearchTree(x, idx, n / 2)
-	root = &x.obj[idx]
+	val buf = x
+	if buf == None {
+		throw("binarySearchTree: ran out of stack objects")
+	}
+	val root = &buf.obj[idx]
 	idx++
-	if idx == len(x.obj) {
-		x = x.stackObjectBufHdr.next
+	if idx == len(buf.obj) {
+		x = buf.stackObjectBufHdr.next
 		idx = 0
 	}
 	right, x, idx = binarySearchTree(x, idx, n - n / 2 - 1)
 	root.left = left
 	root.right = right
-	return root, x, idx
+	return Some(root), x, idx
 }
+
+// newStackObjectBuf takes an empty workbuf for stack objects.
+fn newStackObjectBuf() *stackObjectBuf { unsafe {
+	val x = (*stackObjectBuf)(unsafe.Pointer(getempty()))
+	x.stackObjectBufHdr.next = None
+	return x
+}}

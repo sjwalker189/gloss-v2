@@ -353,7 +353,7 @@ var cleanupBlockPtrMask Array<byte, cleanupBlockSize / goarch.PtrSize / 8>
 struct cleanupBlockHeader {
 	_       sys.NotInHeap
 	lfnode  lfnode
-	alllink *cleanupBlock
+	alllink ?*cleanupBlock
 
 	// n is sometimes accessed atomically.
 	//
@@ -465,31 +465,36 @@ struct cleanupQueue {
 	mut fn enqueue(c cleanupFn) { unsafe {
 		val mp = acquirem()
 		val pp = mp.p.ptr()
-		var b = pp.cleanups
-		if b == nil {
-			if self.flushed.Load() {
-				self.flushed.Store(false)
-			}
-			b = (*cleanupBlock)(self.free.pop())
-			if b == nil {
-				b = (*cleanupBlock)(persistentalloc(cleanupBlockSize, tagAlign, &memstats.gcMiscSys))
-				for {
-					val next = (*cleanupBlock)(self.all.Load())
-					b.cleanupBlockHeader.alllink = next
-					if self.all.CompareAndSwap(unsafe.Pointer(next), unsafe.Pointer(b)) {
-						break
-					}
-				}
-			}
-			pp.cleanups = b
-		}
-		if val full = b.enqueue(c); full {
+		val b = pp.cleanups ?? self.blockFor(pp)
+		if b.enqueue(c) {
 			self.full.push(&b.cleanupBlockHeader.lfnode)
-			pp.cleanups = nil
+			pp.cleanups = None
 			self.addWork(1)
 		}
 		pp.cleanupsQueued++
 		releasem(mp)
+	}}
+
+	// blockFor gives pp an empty block, from the free list or new.
+	mut fn blockFor(pp *p) *cleanupBlock { unsafe {
+		if self.flushed.Load() {
+			self.flushed.Store(false)
+		}
+		val b = (?*cleanupBlock)(self.free.pop()) ?? self.allocBlock()
+		pp.cleanups = Some(b)
+		return b
+	}}
+
+	// allocBlock allocates a block and links it into the all list.
+	mut fn allocBlock() *cleanupBlock { unsafe {
+		val b = (*cleanupBlock)(persistentalloc(cleanupBlockSize, tagAlign, &memstats.gcMiscSys))
+		for {
+			val next = (?*cleanupBlock)(self.all.Load())
+			b.cleanupBlockHeader.alllink = next
+			if self.all.CompareAndSwap(optPtr(next), unsafe.Pointer(b)) {
+				return b
+			}
+		}
 	}}
 
 	// dequeue pops a block of cleanups from the queue. Blocks until one is available
@@ -542,7 +547,7 @@ struct cleanupQueue {
 		// Coalesce the partially-filled blocks to present a more accurate picture of demand.
 		// We use the number of coalesced blocks to process as a signal for demand to create
 		// new cleanup goroutines.
-		var cb *cleanupBlock
+		var cb ?*cleanupBlock
 		for pp in allp {
 			if pp == nil {
 				// This function is reachable via mallocgc in the
@@ -551,31 +556,30 @@ struct cleanupQueue {
 				missing++
 				continue
 			}
-			var b = pp.cleanups
-			if b == nil {
+			val b = pp.cleanups
+			if b == None {
 				missing++
 				continue
 			}
-			pp.cleanups = nil
-			if cb == nil {
-				cb = b
+			pp.cleanups = None
+			val acc = cb
+			if acc == None {
+				cb = Some(b)
 				continue
 			}
-			// N.B. After take, either cb is full, b is empty, or both.
-			cb.take(b)
-			if cb.full() {
-				self.full.push(&cb.cleanupBlockHeader.lfnode)
+			// N.B. After take, either acc is full, b is empty, or both.
+			acc.take(b)
+			if acc.full() {
+				self.full.push(&acc.cleanupBlockHeader.lfnode)
 				flushed++
-				cb = b
-				b = nil
-			}
-			if b != nil && b.empty() {
+				cb = Some(b)
+			} else if b.empty() {
 				self.free.push(&b.cleanupBlockHeader.lfnode)
 				emptied++
 			}
 		}
-		if cb != nil {
-			self.full.push(&cb.cleanupBlockHeader.lfnode)
+		if val Some(acc) = cb {
+			self.full.push(&acc.cleanupBlockHeader.lfnode)
 			flushed++
 		}
 		if flushed != 0 {
