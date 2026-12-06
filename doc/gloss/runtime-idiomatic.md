@@ -65,9 +65,29 @@ These counts understate the work: there are 2,399 `uintptr` uses but 64
 - **A struct that forwards to an embedded pointer keeps it as `*T`**
   (sweepLocked, liveUserArenaChunk): its methods are the embedding's
   forwarders, and the nil Go stored there only invalidated it.
-- **g.m, m.curg and the P pointers wait for their own pass.** About 475
-  sites use `gp.m.` against about 20 that test it, so they need a
-  design (the running g always has an m) rather than unwraps.
+- **g.m, m.curg and the P pointers say when they may be absent.** About
+  280 sites use `gp.m.` and 140 `getg().m.` against about 20 that test
+  it, so the design keeps the reads short where presence is an
+  invariant and makes the tests honest where it is not:
+  - `getg()` stays `*g`: code runs on a goroutine. The few places that
+    can run with no g (signal handlers on foreign threads, early
+    startup) call `getgOrNone() ?*g` instead.
+  - `g.m`, `m.curg`, `m.gsignal`, `m.alllink`, `allm` and `sudog.g`
+    become Options. A running goroutine always has an M, so
+    `curm() *m` (the current M) replaces `getg().m`, and `gp.mp()`
+    throws "g has no m" where the code requires one; a test of
+    presence is `if val mp = gp.m`.
+  - `m.g0` stays `*g`: every M is created with one.
+  - The handle types `guintptr`, `muintptr` and `puintptr` return
+    Options from `ptr()`, since 0 is their idle state. `m.p` is read
+    through `mp.curp() *p`, which throws "m has no p" where Go would
+    have dereferenced nil, and `mp.p.ptr()` remains for the tests.
+  - Scheduler results that may find nothing (`runqget`, `globrunqget`,
+    `findRunnable`'s parts, `netpollunblock`, `pidleget`, `mget`)
+    return Options, and queue walks narrow the link in the loop condition
+    as the other lists do.
+  Each field is converted on its own, survey-driven, and committed after
+  the suite.
 - **Goroutines and channels stay in the runtime and gloss/std/sync.**
   They are what Gloss's tasks and channels are made of: sync.spawn and
   sync.Channel are `go` and `chan` underneath, and the runtime's own

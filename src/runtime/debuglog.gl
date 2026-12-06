@@ -70,6 +70,40 @@ fn dlogFake() dloggerFake {
 	return dloggerFake()
 }
 
+// takeDlogger takes an unowned logger from the global pool, or
+// allocates a new one.
+@nosplit
+@nowritebarrierrec
+fn takeDlogger() *dloggerImpl { unsafe {
+	val allp = (*uintptr)(unsafe.Pointer(&allDloggers))
+	val all = (?*dloggerImpl)(unsafe.Pointer(atomic.Loaduintptr(allp)))
+	for var l1 = all; l1 != None; l1 = l1.allLink {
+		if l1.owned.Load() == 0 && l1.owned.CompareAndSwap(0, 1) {
+			return l1
+		}
+	}
+
+	// Use sysAllocOS instead of sysAlloc because we want to interfere
+	// with the runtime as little as possible, and sysAlloc updates accounting.
+	val mem = sysAllocOS(unsafe.Sizeof(dloggerImpl()), "debug log")
+	if mem == nil {
+		throw("failed to allocate debug log")
+	}
+	val l = (*dloggerImpl)(mem)
+	l.w.r.data = &l.w.data
+	l.owned.Store(1)
+
+	// Prepend to allDloggers list.
+	val headp = (*uintptr)(unsafe.Pointer(&allDloggers))
+	for {
+		val head = atomic.Loaduintptr(headp)
+		l.allLink = (?*dloggerImpl)(unsafe.Pointer(head))
+		if atomic.Casuintptr(headp, head, uintptr(unsafe.Pointer(l))) {
+			return l
+		}
+	}
+}}
+
 @nosplit
 @nowritebarrierrec
 fn dlogImpl() *dloggerImpl { unsafe {
@@ -77,42 +111,7 @@ fn dlogImpl() *dloggerImpl { unsafe {
 	val tick, nano = u64(cputicks()), u64(nanotime())
 
 	// Try to get a cached logger.
-	var l = getCachedDlogger()
-
-	// If we couldn't get a cached logger, try to get one from the
-	// global pool.
-	if l == nil {
-		val allp = (*uintptr)(unsafe.Pointer(&allDloggers))
-		val all = (*dloggerImpl)(unsafe.Pointer(atomic.Loaduintptr(allp)))
-		for var l1 = all; l1 != nil; l1 = l1.allLink {
-			if l1.owned.Load() == 0 && l1.owned.CompareAndSwap(0, 1) {
-				l = l1
-				break
-			}
-		}
-	}
-
-	// If that failed, allocate a new logger.
-	if l == nil {
-		// Use sysAllocOS instead of sysAlloc because we want to interfere
-		// with the runtime as little as possible, and sysAlloc updates accounting.
-		l = (*dloggerImpl)(sysAllocOS(unsafe.Sizeof(dloggerImpl()), "debug log"))
-		if l == nil {
-			throw("failed to allocate debug log")
-		}
-		l.w.r.data = &l.w.data
-		l.owned.Store(1)
-
-		// Prepend to allDloggers list.
-		val headp = (*uintptr)(unsafe.Pointer(&allDloggers))
-		for {
-			val head = atomic.Loaduintptr(headp)
-			l.allLink = (*dloggerImpl)(unsafe.Pointer(head))
-			if atomic.Casuintptr(headp, head, uintptr(unsafe.Pointer(l))) {
-				break
-			}
-		}
-	}
+	val l = getCachedDlogger() ?? takeDlogger()
 
 	// If the time delta is getting too high, write a new sync
 	// packet. We set the limit so we don't write more than 6
@@ -148,7 +147,7 @@ struct dloggerImpl {
 	w debugLogWriter
 
 	// allLink is the next dlogger in the allDloggers list.
-	allLink *dloggerImpl
+	allLink ?*dloggerImpl
 
 	// owned indicates that this dlogger is owned by an M. This is
 	// accessed atomically.
@@ -343,7 +342,7 @@ struct dloggerImpl {
 // allDloggers is a list of all dloggers, linked through
 // dlogger.allLink. This is accessed atomically. This is prepend only,
 // so it doesn't need to protect against ABA races.
-var allDloggers *dloggerImpl
+var allDloggers ?*dloggerImpl
 
 // A dloggerFake is a no-op implementation of dlogger.
 struct dloggerFake {
@@ -795,11 +794,11 @@ fn printDebugLogImpl() { unsafe {
 
 	// Get the list of all debug logs.
 	val allp = (*uintptr)(unsafe.Pointer(&allDloggers))
-	val all = (*dloggerImpl)(unsafe.Pointer(atomic.Loaduintptr(allp)))
+	val all = (?*dloggerImpl)(unsafe.Pointer(atomic.Loaduintptr(allp)))
 
 	// Count the logs.
 	var n = 0
-	for var l = all; l != nil; l = l.allLink {
+	for var l = all; l != None; l = l.allLink {
 		n++
 	}
 	if n == 0 {
@@ -824,14 +823,18 @@ fn printDebugLogImpl() { unsafe {
 	}
 	val state = (*Array<readState, 1 << 20>)(state1)[:n]
 	{
-		var l = all
+		var next = all
 		for i, _ in state {
+			val l = next
+			if l == None {
+				throw("printDebugLog: log list shrank")
+			}
 			val s = &state[i]
 			s.debugLogReader = l.w.r
 			s.first = true
 			s.lost = l.w.r.begin
 			s.nextTick = s.debugLogReader.peek()
-			l = l.allLink
+			next = l.allLink
 		}
 	}
 
