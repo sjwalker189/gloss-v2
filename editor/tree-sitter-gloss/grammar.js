@@ -274,12 +274,14 @@ module.exports = grammar(Go, {
       ),
 
     // extend File { fn readdir() ... }: methods of a type of the package
-    // declared in another file
+    // declared in another file; extend Square: Shape { ... } also declares
+    // the interfaces the type implements
     extend_declaration: ($) =>
       seq(
         "extend",
         field("name", alias($.identifier, $.type_identifier)),
         field("type_parameters", optional($.type_parameter_list)),
+        optional(seq(":", commaSep1(field("interface", $._type)))),
         field("body", $.method_block),
       ),
 
@@ -614,12 +616,16 @@ module.exports = grammar(Go, {
       ),
 
     // interface { pub read(p []byte) Result[int, error] }
+    // describe() string { ... }: a default method, with a body
     method_elem: ($) =>
       seq(
         optional("pub"),
+        optional("mut"),
+        optional("fn"),
         field("name", $._field_identifier),
         field("parameters", $.parameter_list),
         field("result", optional(choice($.parameter_list, $._simple_type))),
+        optional(field("body", $.block)),
       ),
 
     // xs.map(f), x.select(f): any keyword can follow `.`
