@@ -301,6 +301,10 @@
 (extend_declaration
   name: (type_identifier) @type)
 
+(extend_declaration
+  name: (generic_type
+    type: (type_identifier) @type))
+
 (import_names
   (identifier) @function)
 

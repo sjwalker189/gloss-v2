@@ -275,12 +275,13 @@ module.exports = grammar(Go, {
 
     // extend File { fn readdir() ... }: methods of a type of the package
     // declared in another file; extend Square: Shape { ... } also declares
-    // the interfaces the type implements
+    // the interfaces the type implements. Of any other type (extend string,
+    // extend Door<Closed>, extend<T Number> List<T>): extension methods
     extend_declaration: ($) =>
       seq(
         "extend",
-        field("name", alias($.identifier, $.type_identifier)),
         field("type_parameters", optional($.type_parameter_list)),
+        field("name", $._type),
         optional(seq(":", commaSep1(field("interface", $._type)))),
         field("body", $.method_block),
       ),

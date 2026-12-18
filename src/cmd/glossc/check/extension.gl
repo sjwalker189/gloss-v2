@@ -1,0 +1,363 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package check
+
+// Extension methods.
+//
+// extend X { methods } adds methods to the type X. When X is a type of
+// this package as it is declared (extend Box, extend Box<T>), they are
+// X's own methods, like those in its braces. Otherwise they are extension
+// methods:
+//
+//	extend string { pub fn shout() string { ... } }        // another package's type
+//	extend Door<Closed> { pub fn open() Door<Open> { ... } } // one instantiation
+//	extend<T Number> List<T> { pub fn sum() T { ... } }    // the types that fit
+//
+// Each is the function GlossExt_m_n_k<E..., M...>(self X, params...), of
+// the extension's type parameters E (k of them) and the method's own M
+// (glossExt_ when it isn't pub). x.m(...) calls it when x's type has no
+// field or method m of its own (own methods win: an extension method of a
+// name the type has gets a warning), and X matches x's type. The extension
+// methods x.m can find are those of this package and of the packages this
+// file imports, but not the packages those import. Two that match are an
+// error where they are called. Extension methods don't make their type
+// implement interfaces, and are only called: x.m without a call is an
+// error.
+
+import (
+	"../ast"
+	"../cst"
+	"../types"
+	"internal/strconv"
+	"internal/strings"
+)
+
+// An ExtRef is an extension method: its function, and how many of the
+// function's type parameters are the extension's.
+pub struct ExtRef {
+	pub name string
+	pub fn_  *types.Func
+	pub k    int
+}
+
+// An ExtSel is a call of an extension method: the function, its type
+// arguments for the extension's type parameters, and whether the
+// receiver is passed by its address (&x) or what it points to (*x).
+pub struct ExtSel {
+	pub fn_   *types.Func
+	pub targs List<types.Type>
+	pub addr  bool
+	pub deref bool
+}
+
+// extFuncName names an extension method's function.
+fn extFuncName(m string, n, k int, pub_ bool) string {
+	val name = `${m}_${n}_${k}`
+	if pub_ {
+		return "GlossExt_" + name
+	}
+	return "glossExt_" + name
+}
+
+// parseExtFunc returns the method name and k of an extension method's
+// function name, if it is one.
+pub fn parseExtFunc(name string) ?(string, int) {
+	var rest = ""
+	if val Some(r) = strings.cutPrefix(name, "GlossExt_") ?? strings.cutPrefix(name, "glossExt_") {
+		rest = r
+	} else {
+		return None
+	}
+	val i = strings.lastIndex(rest, "_") ?? -1
+	if i <= 0 {
+		return None
+	}
+	val k = strconv.atoi(rest[i + 1:]).unwrap(-1)
+	val j = strings.lastIndex(rest[:i], "_") ?? -1
+	if k < 0 || j <= 0 {
+		return None
+	}
+	return Some((rest[:j], k))
+}
+
+extend Checker {
+	// extendDecl resolves X of extend X { ... }. For a type of this
+	// package as it is declared, it returns its generic type and the scope
+	// of its methods, which names the type's parameters as X writes them
+	// (in extend Box<X>, X is Box's first type parameter). Otherwise it
+	// declares the block's extension methods and returns None.
+	mut fn extendDecl(ed ast.ExtendDecl, tr ast.TypeRef, f *File) ?(*types.Named, *types.Scope) {
+		val gps = ed.genericParams()
+		var sc = self.genericScope(f.scope, gps, None)
+		var etps List<*types.TypeParam>
+		if sc == f.scope {
+			sc = types.newScope(Some(f.scope))
+		} else {
+			for name in sc.names() {
+				if val Some(o) = sc.lookup(name) {
+					if val tp, ok = o.objType().(*types.TypeParam); ok {
+						etps.push(tp)
+					}
+				}
+			}
+			etps.sortBy((a, b) => a.index - b.index)
+		}
+		// The names written as type arguments that aren't types.
+		var fresh List<(int, cst.SyntaxToken)>
+		var nargs = 0
+		var base = Option<*types.Named>.None
+		if val Name(nt) = tr {
+			val args = nt.args()
+			nargs = len(args)
+			for i, a in args {
+				if val Name(an) = a {
+					val p = an.path()
+					if len(p) == 1 && len(an.args()) == 0 && sc.lookupParent(p[0].text()).isNone() {
+						fresh.push((i, p[0]))
+					}
+				}
+			}
+			base = self.extendBase(nt, f)
+		}
+		// The package's own type, with its own type parameters in order.
+		var own = false
+		if val Some(n) = base {
+			if val Some(p) = n.obj.pkg {
+				own = p == self.pkg && len(gps) == 0 && (nargs == 0 || nargs == len(n.tparams) && len(fresh) == nargs)
+			}
+		}
+		if own && types.isInterface(must(base)) {
+			self.error(tr.syntax(), `cannot extend ${must(base).obj.name}: an interface's methods are declared in it`)
+			return None
+		}
+		if own {
+			val n = must(base)
+			for ip in fresh {
+				val i, tok = ip
+				sc.insert(&types.TypeName(name: tok.text(), typ: Some<types.Type>(n.tparams[i]), pkg: Some(self.pkg), pos: self.posOf(tok)))
+			}
+			if nargs == 0 {
+				for tp in n.tparams {
+					sc.insert(tp.obj)
+				}
+			}
+			self.typeOf(tr, sc)
+			return Some((n, sc))
+		}
+		// An extension: the fresh names are its type parameters.
+		for ip in fresh {
+			val i, tok = ip
+			val tn = &types.TypeName(name: tok.text(), pkg: Some(self.pkg), pos: self.posOf(tok))
+			var constraint = types.Type(types.AnyType)
+			if val Some(n) = base {
+				if i < len(n.tparams) {
+					constraint = n.tparams[i].constraint
+				}
+			}
+			val tp = &types.TypeParam(obj: tn, index: len(etps), constraint: constraint)
+			tn.typ = Some<types.Type>(tp)
+			sc.insert(tn)
+			etps.push(tp)
+		}
+		val x = self.typeOf(tr, sc)
+		if x == types.Invalid {
+			return None
+		}
+		if types.isInterface(x) || types.isTypeParam(x) {
+			self.error(tr.syntax(), `cannot extend ${x.string()}: an interface's methods are declared in it`)
+			return None
+		}
+		self.extendStatic[len(self.extendStatic) - 1] = true
+		for m in ed.methods() {
+			self.extensionMethod(x, etps, m, sc, tr)
+		}
+		return None
+	}
+
+	// extendBase returns the defined type extend X<...> names, without its
+	// type arguments.
+	mut fn extendBase(nt ast.NameType, f *File) ?*types.Named {
+		val path = nt.path()
+		var obj = Option<types.Object>.None
+		if len(path) == 1 {
+			obj = f.scope.lookupParent(path[0].text()).map(found => found.1)
+		} else if len(path) == 2 {
+			if val Some((_, o)) = f.scope.lookupParent(path[0].text()) {
+				if val pn, ok = o.(*types.PkgName); ok {
+					obj = pn.imported.scope.lookup(path[1].text())
+				}
+			}
+		}
+		if val Some(o) = obj {
+			if val tn, ok = o.(*types.TypeName); ok {
+				if val n, ok = tn.objType().(*types.Named); ok {
+					return Some(n)
+				}
+			}
+		}
+		return None
+	}
+
+	// extensionMethod declares the extension method m of the type x, whose
+	// type parameters are etps.
+	mut fn extensionMethod(x types.Type, etps List<*types.TypeParam>, m ast.FnDecl, sc *types.Scope, at ast.TypeRef) {
+		val n = must(m.name())
+		var recvType = x
+		if m.isMut() {
+			recvType = &types.Pointer(elem: x)
+		}
+		val recv = &types.Var(name: "self", typ: recvType, pkg: Some(self.pkg))
+		val sig = self.signature(m, sc, Some(recv))
+		// The method's own type parameters follow the extension's.
+		for i, tp in sig.tparams {
+			tp.index = len(etps) + i
+		}
+		val tparams = etps.concat(sig.tparams)
+		val pub_ = m.isPub()
+		val fn_ = &types.Func(name: extFuncName(n.text(), len(self.exts), len(etps), pub_), sig: &types.Signature(tparams: tparams, params: [recv].concat(sig.params), results: sig.results, variadic: sig.variadic), pkg: Some(self.pkg), pos: self.posOf(n), pub_: pub_, mut_: m.isMut())
+		self.pkg.scope.insert(fn_)
+		self.recordDef(n, fn_)
+		val bodySig = &types.Signature(tparams: tparams, params: sig.params, results: sig.results, variadic: sig.variadic, recv: Some(recv))
+		self.ifaceDefaults.push(IfaceDefault(file: self.file.unwrap(self.files[0]), decl: m, sig: bodySig, scope: sc))
+		self.info.defaultBodies[fn_] = (m, self.fileIndex())
+		self.exts.push(ExtRef(name: n.text(), fn_: fn_, k: len(etps)))
+		// Own methods win: this one is never called on x.
+		match types.lookup(x, n.text()) {
+			NoSel => {},
+			_ => self.warnTok(n, `${x.string()} has a field or method ${n.text()} of its own, which x.${n.text()} finds first: this extension method is only reached by its function`),
+		}
+	}
+
+	// extsNamed returns the extension methods named name that code in the
+	// file being checked can call: this package's and those of the
+	// packages it imports.
+	mut fn extsNamed(name string) List<ExtRef> {
+		var out = self.exts.filter(e => e.name == name).collect()
+		if val Some(f) = self.file {
+			for _, o in f.scope.elems {
+				if val pn, ok = o.(*types.PkgName); ok {
+					if val Some(es) = self.importedExts(pn.imported).get(name) {
+						out.push(...es)
+					}
+				}
+			}
+		}
+		return out
+	}
+
+	// importedExts returns the pub extension methods of an imported
+	// package, by name.
+	mut fn importedExts(p *types.Package) Map<string, List<ExtRef>> {
+		if val Some(m) = self.extsOf.get(p) {
+			return m
+		}
+		var m Map<string, List<ExtRef>> = {}
+		var names = p.scope.lazyNames()
+		for n in p.scope.elems.keys() {
+			names.push(n)
+		}
+		for n in names {
+			if !strings.hasPrefix(n, "GlossExt_") {
+				continue
+			}
+			if val Some((name, k)) = parseExtFunc(n) {
+				if val Some(o) = p.scope.lookup(n) {
+					if val fn_, ok = o.(*types.Func); ok && len(fn_.sig.params) > 0 {
+						if !(m.get(name) ?? []).any(e => e.fn_ == fn_) {
+							m[name] = (m.get(name) ?? []).concat([ExtRef(name: name, fn_: fn_, k: k)])
+						}
+					}
+				}
+			}
+		}
+		self.extsOf[p] = m
+		return m
+	}
+
+	// extensionSel finds the extension method name of x's type for x.name,
+	// and returns the method's value: its signature without the receiver.
+	mut fn extensionSel(f ast.FieldExpr, x Operand, t cst.SyntaxToken, name string) ?Operand {
+		var found List<(ExtRef, ExtSel)> = []
+		// "hi".shout(): an untyped constant has its default type.
+		val vt = types.defaultType(x.typ)
+		for e in self.extsNamed(name) {
+			if val Some(sel) = extMatch(e, vt) {
+				found.push((e, sel))
+			}
+		}
+		if len(found) == 0 {
+			return None
+		}
+		if len(found) > 1 {
+			val pkgs = found.map(p => p.0.fn_.pkg.map(p => p.path).unwrap("")).collect()
+			self.errorTok(t, `${name} is ambiguous: ${strings.join(pkgs, " and ")} both extend ${vt.string()} with ${name}`)
+			return Some(invalid())
+		}
+		val e, sel = found[0]
+		if !self.inCallee {
+			self.errorTok(t, `${name} is an extension method of ${x.typ.string()}: it can only be called, ${strings.trimSpace(f.syntax().text())}(...)`)
+			return Some(invalid())
+		}
+		if sel.addr && self.notVariable(must(f.base()), x) {
+			self.errorTok(t, `cannot call mut fn ${name} on ${must(f.base()).syntax().text()}: it isn't a variable`)
+		} else if sel.addr && x.inParam {
+			self.errorTok(t, `cannot call mut fn ${name} on ${must(f.base()).syntax().text()}: a parameter can't change`)
+		}
+		self.info.extSels.set(self.keyOf(f.syntax()), sel)
+		self.recordUse(t, e.fn_)
+		val s = e.fn_.sig
+		val sub = types.Subst(params: s.tparams[:e.k], args: sel.targs)
+		val ms = sub.signature(&types.Signature(tparams: s.tparams[e.k:], params: s.params[1:], results: s.results, variadic: s.variadic))
+		return Some(Operand(mode: Mode.Value, typ: ms, val: None, obj: None, readonly: true, inParam: false))
+	}
+}
+
+// extMatch reports whether the extension method e applies to a value of
+// type v, and how it is called.
+fn extMatch(e ExtRef, v types.Type) ?ExtSel {
+	val s = e.fn_.sig
+	val recv = s.params[0].typ
+	val etps = s.tparams[:e.k]
+	if val Some(targs) = matchRecv(recv, v, etps) {
+		return Some(ExtSel(fn_: e.fn_, targs: targs, addr: false, deref: false))
+	}
+	// A mut fn's receiver is *X: x's address.
+	if val p, ok = types.unalias(recv).(*types.Pointer); ok {
+		if val Some(targs) = matchRecv(p.elem, v, etps) {
+			return Some(ExtSel(fn_: e.fn_, targs: targs, addr: true, deref: false))
+		}
+	} else if val p, ok = types.unalias(v).(*types.Pointer); ok {
+		// x of type *X: what it points to.
+		if val Some(targs) = matchRecv(recv, p.elem, etps) {
+			return Some(ExtSel(fn_: e.fn_, targs: targs, addr: false, deref: true))
+		}
+	}
+	return None
+}
+
+// matchRecv returns the type arguments for etps that make recv v, if
+// there are some that satisfy their constraints.
+fn matchRecv(recv, v types.Type, etps List<*types.TypeParam>) ?List<types.Type> {
+	var m Map<*types.TypeParam, types.Type> = {}
+	unify(recv, v, m)
+	var targs List<types.Type>
+	for tp in etps {
+		if val Some(a) = m.get(tp) {
+			targs.push(a)
+		} else {
+			return None
+		}
+	}
+	val sub = types.Subst(params: etps, args: targs)
+	if !types.identical(sub.apply(recv), v) {
+		return None
+	}
+	for i, tp in etps {
+		if val Err(_) = types.satisfies(targs[i], sub.apply(tp.constraint)) {
+			return None
+		}
+	}
+	return Some(targs)
+}
