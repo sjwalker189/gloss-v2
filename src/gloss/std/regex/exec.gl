@@ -19,19 +19,65 @@ struct Search {
 // execute returns the capture slots of the first match (leftmost, and of
 // the matches there, the one the pattern prefers), -1 for groups that
 // took no part; or None if there is no match.
-fn execute(p: *Prog, s: Search) Option<List<int>> {
+//
+// A caller that searches one text again and again passes the same
+// scratch each time, and the searches share what they allocate.
+fn execute(p: *Prog, s: Search, scratch: ?*Backtracker = None) Option<List<int>> {
 	val cond = p.cond?;
 	if len(s.text) < p.minLen || cond & atBeginText != 0 && s.pos != 0 {
 		return None;
 	}
 	if len(p.insts) <= maxBacktrackProg && len(s.text) - s.pos < maxBacktrackBits / len(p.insts) {
-		return backtrack(p, s, cond);
+		return backtrack(p, s, cond, scratch);
 	}
-	var m = Machine(prog: p, search: s, pool: [], matched: false, matchcap: unset(s.slots));
-	if !m.run(cond) {
+	val m = p.machine(s);
+	val found = m.run(cond);
+	val caps = m.matchcap;
+	p.keep(m);
+	if !found {
 		return None;
 	}
-	return Some(m.matchcap);
+	return Some(caps);
+}
+
+impl Prog {
+	// machine returns a machine for the search: the one the last search
+	// left, if no other search has it.
+	fn machine(&self, s: Search) *Machine {
+		self.lock.lock();
+		val spare = self.spare;
+		self.spare = None;
+		self.lock.unlock();
+		if val Some(m) = spare {
+			if m.slots == s.slots {
+				m.search = s;
+				m.matched = false;
+				m.matchcap = unset(s.slots);
+				return m;
+			}
+		}
+		val n = len(self.insts);
+		val sparse = List<int>(make(List<int>, 2 * n));
+		val dense = List<Entry>(make(List<Entry>, 2 * n));
+		return &Machine(
+			prog: self,
+			search: s,
+			slots: s.slots,
+			q0: Queue(sparse[:n], dense[:0:n]),
+			q1: Queue(sparse[n:], dense[n:n]),
+			pool: List<*Thread>(make(List<*Thread>, 0, 8)),
+			matched: false,
+			matchcap: unset(s.slots),
+		);
+	}
+
+	// keep has the next search use m.
+	fn keep(&self, m: *Machine) {
+		m.search.text = "";
+		self.lock.lock();
+		self.spare = Some(m);
+		self.lock.unlock();
+	}
 }
 
 // unset is n capture slots, all -1.
@@ -95,13 +141,12 @@ impl Queue {
 	}
 }
 
-fn newQueue(n: int) Queue {
-	return Queue(List<int>(make(List<int>, n)), List<Entry>(make(List<Entry>, 0, n)));
-}
-
 struct Machine {
 	prog: *Prog,
 	search: Search,
+	slots: int, // of its threads' captures
+	q0: Queue,
+	q1: Queue,
 	pool: List<*Thread>, // threads to reuse
 	matched: bool,
 	matchcap: List<int>,
@@ -112,7 +157,17 @@ impl Machine {
 		if val Some(t) = self.pool.pop() {
 			return t;
 		}
-		return &Thread(0, List<int>(make(List<int>, len(self.matchcap))));
+		// Threads come eight at a time, their captures in one list.
+		val n = len(self.matchcap);
+		val threads = List<Thread>(make(List<Thread>, 8));
+		val caps = List<int>(make(List<int>, 8 * n));
+		for i in 8 {
+			threads[i].caps = caps[i * n : (i + 1) * n : (i + 1) * n];
+			if i > 0 {
+				self.pool.push(&threads[i]);
+			}
+		}
+		return &threads[0];
 	}
 
 	// run looks for a match, starting at the search's position.
@@ -122,10 +177,8 @@ impl Machine {
 		// Whether threads can start only at the first position.
 		val anchored = self.search.anchored || cond & atBeginText != 0;
 		val prefix = self.prog.prefix;
-		var q0 = newQueue(len(self.prog.insts));
-		var q1 = newQueue(len(self.prog.insts));
-		var runq = &q0;
-		var nextq = &q1;
+		var runq = &self.q0;
+		var nextq = &self.q1;
 		var pos = start;
 		var r, width = decodeAt(text, pos);
 		var r1, width1 = decodeAt(text, pos + width);
@@ -166,6 +219,15 @@ impl Machine {
 			val q = runq;
 			runq = nextq;
 			nextq = q;
+		}
+		// The threads still waiting are the next search's.
+		for q in [runq, nextq] {
+			for e in q.dense {
+				if val Some(t) = e.thread {
+					self.pool.push(t);
+				}
+			}
+			q.dense = q.dense[:0];
 		}
 		return self.matched;
 	}
@@ -290,6 +352,8 @@ struct Backtracker {
 	// the search reaches further, so a short match costs little however
 	// long the text.
 	visited: List<u32>,
+	// used is how many words of visited have a bit set.
+	used: int,
 }
 
 impl Backtracker {
@@ -305,6 +369,7 @@ impl Backtracker {
 			return false;
 		}
 		self.visited[w] |= bit;
+		self.used = max(self.used, w + 1);
 		return true;
 	}
 
@@ -393,18 +458,28 @@ impl Backtracker {
 	}
 }
 
-fn backtrack(p: *Prog, s: Search, cond: Conditions) Option<List<int>> {
-	var b = Backtracker(
-		prog: p,
-		text: s.text,
-		base: s.pos,
-		toEnd: s.toEnd,
-		caps: unset(s.slots),
-		matchcap: unset(s.slots),
-		jobs: List<Job>(make(List<Job>, 0, 32)),
+fn backtrack(p: *Prog, s: Search, cond: Conditions, scratch: ?*Backtracker) Option<List<int>> {
+	var fresh = Backtracker(prog: p, text: s.text, toEnd: s.toEnd);
+	val b = scratch ?? &fresh;
+	if len(b.caps) != s.slots || b.jobs == nil {
+		b.caps = unset(s.slots);
+		b.jobs = List<Job>(make(List<Job>, 0, 32));
 		// Enough for the whole text when it is short.
-		visited: List<u32>(make(List<u32>, min((len(p.insts) * (len(s.text) - s.pos + 1) + 31) / 32, 256))),
-	);
+		b.visited = List<u32>(make(List<u32>, min((len(p.insts) * (len(s.text) - s.pos + 1) + 31) / 32, 256)));
+	} else {
+		// What the last search left: its marks, and its captures.
+		clear(b.visited[:b.used]);
+		for i in len(b.caps) {
+			b.caps[i] = -1;
+		}
+		b.jobs = b.jobs[:0];
+	}
+	b.used = 0;
+	b.text = s.text;
+	b.toEnd = s.toEnd;
+	b.base = s.pos;
+	// (The caller keeps the match's slots.)
+	b.matchcap = unset(s.slots);
 	var pos = s.pos;
 	if s.anchored || cond & atBeginText != 0 {
 		if s.slots > 0 {
