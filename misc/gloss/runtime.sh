@@ -8,7 +8,8 @@
 # of misc/gloss/perf (glbench: the language; stdbench: the standard
 # library), compiled by the tree's toolchain with the tree's library, and
 # by the release's toolchain with the library of the release's commit
-# (taken from git, fetched if the checkout doesn't have it).
+# (taken from git: commit is the release's tag, fetched if the checkout
+# doesn't have it, or any commit it does have).
 #
 #	misc/gloss/runtime.sh [-max ratio] [-each ratio] [-spent ratio] [-runs n] [-time d] bootstrap-dir commit
 #
@@ -47,7 +48,7 @@ trap 'rm -rf "$work"' EXIT
 
 # The release's root: its tools and its commit's library.
 if ! git -C "$root" cat-file -e "$commit^{commit}" 2>/dev/null; then
-	git -C "$root" fetch -q --depth 1 origin "$commit"
+	git -C "$root" fetch -q --depth 1 origin "refs/tags/$commit:refs/tags/$commit"
 fi
 old=$work/old
 mkdir -p "$old/bin" "$old/pkg/tool/$host"
