@@ -17,7 +17,7 @@
 # time in both and the ratio, and fails when the geometric mean of the
 # ratios times -spent (default 1) is more than -max (default 1.05), or
 # one benchmark's ratio is more than -each (default 1.30), or than its
-# own limit in -allow.
+# own limit in -allow, after five more runs of it.
 # misc/gloss/perfgate.sh runs it with the anchor's numbers.
 set -euo pipefail
 max=1.05
@@ -78,6 +78,36 @@ for i in $(seq "$runs"); do
 		done
 	done
 	echo "run $i done" >&2
+done
+
+# A benchmark over its limit runs again, alone and five more times each
+# way: one that depends on how the machine schedules it (Spawn, on a
+# runner with a few shared processors) has slow runs that are not the
+# tree's doing, and its least time settles. One that is slower stays so.
+slow=$(awk -v each="$each" -v allow="$allow" '
+BEGIN {
+	na = split(allow, as, " ")
+	for (i = 1; i <= na; i++) { split(as[i], kv, "="); own[kv[1]] = kv[2] + 0 }
+}
+{ if (!(($1, $2) in best) || $3 + 0 < best[$1, $2]) best[$1, $2] = $3 + 0; seen[$2] = 1 }
+END {
+	for (k in seen) {
+		if (!(("old", k) in best) || !(("new", k) in best)) continue
+		name = k; sub(/^Benchmark/, "", name)
+		lim = (name in own) ? own[name] : each
+		if (best["new", k] / best["old", k] > lim) print k
+	}
+}' "$work/times")
+for b in $slow; do
+	echo "again: ${b#Benchmark}" >&2
+	for i in 1 2 3 4 5; do
+		for name in old new; do
+			for pkg in $pkgs; do
+				"$work/$name-$pkg.test" -test.run '^$' -test.bench "^$b\$" -test.benchtime "$benchtime" |
+					awk -v n=$name '/^Benchmark/ { sub(/-[0-9]+$/, "", $1); print n, $1, $3 }' >>"$work/times"
+			done
+		done
+	done
 done
 
 awk -v max="$max" -v each="$each" -v spent="$spent" -v allow="$allow" '
