@@ -337,12 +337,20 @@ extend Checker {
 		self.scope = sc
 		if val Some(b) = body {
 			self.recordScope(b.syntax(), sc)
+			// The body's last expression, without a ;, is its result.
+			var tail = false
+			if len(sig.results) > 0 {
+				tail = self.routeTail(b.syntax(), &TailCtx(ret: true, result: None, any: false, need: true, what: "function"))
+			}
+			val savedLoops = self.loops
+			self.loops = nil
 			self.stmts(b.stmts())
+			self.loops = savedLoops
 			// A body with a syntax error in it may end early: no
 			// missing return on top of that error.
 			val f0 = self.file.unwrap(self.files[0])
 			val broken = !b.syntax().hasToken(syntax.TokenKind.RBrace) || f0.tree.errors().any(e => e.start >= b.syntax().start() && e.start <= b.syntax().end())
-			if len(sig.results) > 0 && !broken && !self.terminates(b.stmts()) && !strings.contains(b.syntax().text(), "yield") {
+			if len(sig.results) > 0 && !broken && !tail && !self.terminates(b.stmts()) && !strings.contains(b.syntax().text(), "yield") {
 				self.errorAt(self.file.unwrap(self.files[0]), b.syntax().end() - 1, "missing return")
 			}
 			if topLevel && len(self.unassigned) > 0 && self.recording && !broken {
@@ -388,6 +396,17 @@ extend Checker {
 	}
 
 	mut fn stmt(s ast.Stmt) {
+		if len(self.tails) > 0 {
+			if val Some(ctx) = self.tails.get(self.keyOf(s.syntax())) {
+				delete(self.tails, self.keyOf(s.syntax()))
+				self.tailStmt(s, ctx)
+				return
+			}
+		}
+		self.stmt0(s)
+	}
+
+	mut fn stmt0(s ast.Stmt) {
 		match s {
 			Block(b) => self.block(b),
 			Expr(e) => {
@@ -414,7 +433,9 @@ extend Checker {
 			For(f) => self.forStmt(f),
 			Switch(sw) => self.switchStmt(sw),
 			Return(r) => self.returnStmt(r),
-			Break(_) => {},
+			Break(j) => if self.file.isSome() && j.syntax().semis() {
+				self.breakValue(j)
+			},
 			Continue(_) => {},
 			Defer(k) => self.keywordStmt(k),
 			Yield(k) => self.keywordStmt(k),
@@ -895,6 +916,14 @@ extend Checker {
 	}
 
 	mut fn forStmt(f ast.ForStmt) {
+		val lc = self.nextLoop
+		self.nextLoop = None
+		self.loops.push(lc)
+		self.forStmt0(f)
+		self.loops.pop()
+	}
+
+	mut fn forStmt0(f ast.ForStmt) {
 		val outer = self.scope
 		self.scope = types.newScope(Some(outer))
 		self.loopEffects(f.syntax())
@@ -1346,7 +1375,11 @@ extend Checker {
 	}
 
 	mut fn returnStmt(r ast.ReturnStmt) {
-		val values = r.values()
+		self.returnValues(r.values(), r.syntax())
+	}
+
+	// returnValues checks the values a function returns.
+	mut fn returnValues(values List<ast.Expr>, at cst.Node) {
 		if val Some(ctx) = self.fctx {
 			if ctx.infer {
 				for v in values {
@@ -1385,7 +1418,7 @@ extend Checker {
 					return
 				}
 				if x.isValid() {
-					self.error(r.syntax(), `not enough return values: have 1, want ${len(want)}`)
+					self.error(at, `not enough return values: have 1, want ${len(want)}`)
 				}
 				return
 			}
@@ -1399,9 +1432,9 @@ extend Checker {
 				self.assign(x, want[i].typ, v.syntax(), "return statement")
 			}
 			if len(values) < len(want) && len(values) > 0 {
-				self.error(r.syntax(), `not enough return values: have ${len(values)}, want ${len(want)}`)
+				self.error(at, `not enough return values: have ${len(values)}, want ${len(want)}`)
 			} else if len(values) == 0 && len(want) > 0 && want[0].name == "" {
-				self.error(r.syntax(), `not enough return values: want ${len(want)}`)
+				self.error(at, `not enough return values: want ${len(want)}`)
 			}
 		}
 	}
@@ -1685,7 +1718,13 @@ extend Checker {
 				}
 			}
 			self.fctx = Some(ctx)
+			if ctx.infer || len(ctx.results) > 0 {
+				self.routeTail(b.syntax(), &TailCtx(ret: true, result: None, any: false, need: !ctx.infer, what: "function"))
+			}
+			val savedLoops = self.loops
+			self.loops = nil
 			self.stmts(b.stmts())
+			self.loops = savedLoops
 			if ctx.infer {
 				if val Some(t) = ctx.inferred {
 					sig.results.push(&types.Var(name: "", typ: t))
@@ -1701,6 +1740,10 @@ extend Checker {
 
 	// matchExpr checks match x { pattern => value, ... }.
 	mut fn matchExpr(m ast.MatchExpr, hint ?types.Type) Operand {
+		// A match parsed as a statement is a value as a tail.
+		val isStmt = switch val p = m.syntax().parent(); p { case Some(n): n.kind() == cst.NodeKind.ExprStmt; default: false }
+		val asValue = !isStmt || self.valueMatch
+		self.valueMatch = false
 		var subject = types.Invalid
 		if val Some(s) = m.subject() {
 			subject = self.valueExpr(s, None).typ
@@ -1753,8 +1796,8 @@ extend Checker {
 			if val Some(g) = arm.guard() {
 				self.valueExpr(g, Some<types.Type>(types.Bool))
 			}
-			if val Some(body) = arm.body() {
-				match body {
+			if val Some(body0) = arm.body() {
+				match valueArm(body0, isStmt && asValue) {
 					Value(e) => {
 						val x = self.expr(e, result)
 						if x.isValid() && x.mode != Mode.NoValue {
@@ -1771,7 +1814,25 @@ extend Checker {
 							}
 						}
 					},
-					Statement(s) => self.stmt(s),
+					Statement(s) => {
+						// A block's last expression: the arm's value.
+						var tctx = Option<*TailCtx>.None
+						if val ast.Stmt.Block(b) = s {
+							if asValue {
+								val c = &TailCtx(ret: false, result: result, any: false, need: false, what: "match arm")
+								if self.routeTail(b.syntax(), c) {
+									tctx = Some(c)
+								}
+							}
+						}
+						self.stmt(s)
+						if val Some(c) = tctx {
+							if c.any {
+								any = true
+								result = c.result
+							}
+						}
+					},
 				}
 			}
 			self.scope = outer

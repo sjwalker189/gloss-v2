@@ -1,0 +1,240 @@
+// Copyright 2026 The Gloss Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package check
+
+// Blocks as values (a file of `;`s, as in Rust).
+//
+// A block's last statement, not ended with `;`, is its value (its tail,
+// ast.tailOf): a function's body returns it, and an if, a block or a
+// match arm's block used as a value has it. The tail of an if (each of
+// its branches') and of a block is theirs in turn; a loop's value is
+// what break gives it:
+//
+//	fn sign(n: int) int { if n < 0 { -1 } else if n == 0 { 0 } else { 1 } }
+//	val v = { val a = f(); a * 2 };
+//	val first = loop { if val Some(x) = next() { break x; } };
+//
+// Checking marks each tail with what it gives its value to (a TailCtx),
+// and checks it when it gets to it.
+
+import (
+	"../ast"
+	"../cst"
+	"../types"
+)
+
+// A TailCtx is where a tail's value goes.
+struct TailCtx {
+	// ret: the function's result (the tail is returned).
+	ret bool
+	// The value's type: the first tail's, if not known.
+	result ?types.Type
+	// any: a tail gave a value.
+	any bool
+	// need: every branch must give a value (or end its function).
+	need bool
+	// What the value is of, for messages: "if", "block", "loop".
+	what string
+}
+
+extend Checker {
+	// routeTail marks the tail of a block (or of a statement list in n)
+	// as giving its value to ctx; it reports whether there is one.
+	mut fn routeTail(n cst.Node, ctx *TailCtx) bool {
+		if val Some(t) = ast.tailOf(n) {
+			self.tails[self.keyOf(t.syntax())] = ctx
+			return true
+		}
+		return false
+	}
+
+	// routeBranch marks a branch's tail, or reports the branch that
+	// gives no value though one is needed.
+	mut fn routeBranch(b ast.Block, ctx *TailCtx) {
+		if self.routeTail(b.syntax(), ctx) || !ctx.need || self.terminates(b.stmts()) {
+			return
+		}
+		val end = b.syntax().end() - 1
+		if ctx.ret {
+			self.errorAt(self.file.unwrap(self.files[0]), end, "missing return")
+		} else {
+			self.errorAt(self.file.unwrap(self.files[0]), end, `this block has no value: the ${ctx.what}'s value is the last expression of each of its blocks, without a ;`)
+		}
+	}
+
+	// tailStmt checks the tail s, giving its value to ctx.
+	mut fn tailStmt(s ast.Stmt, ctx *TailCtx) {
+		match s {
+			Expr(es) => if val Some(e) = es.expr() {
+				self.tailValue(e, ctx)
+				return
+			},
+			If(i) => {
+				self.routeIf(i, ctx)
+			},
+			Block(b) => self.routeBranch(b, ctx),
+			For(f) => if f.isLoop() {
+				self.nextLoop = Some(ctx)
+			},
+			_ => {},
+		}
+		self.stmt0(s)
+	}
+
+	// routeIf marks the tails of an if's branches.
+	mut fn routeIf(i ast.IfStmt, ctx *TailCtx) {
+		if val Some(t) = i.then() {
+			self.routeBranch(t, ctx)
+		}
+		if val Some(ei) = i.elseIf() {
+			self.routeIf(ei, ctx)
+		} else if val Some(eb) = i.elseBlock() {
+			self.routeBranch(eb, ctx)
+		} else if ctx.need {
+			self.error(i.syntax(), `an if without an else has no value: add an else`)
+		}
+	}
+
+	// tailValue checks the expression e, a tail, giving its value to ctx.
+	mut fn tailValue(e ast.Expr, ctx *TailCtx) {
+		if ctx.ret {
+			val fc = must(self.fctx)
+			if !fc.infer && len(fc.results) > 1 {
+				self.returnValues([e], e.syntax())
+				return
+			}
+			var hint = fc.inferred
+			if !fc.infer && len(fc.results) == 1 {
+				hint = Some(fc.results[0].typ)
+			}
+			self.valueMatch = isMatch(e)
+			val x = self.expr(e, hint)
+			if !x.isValid() {
+				return
+			}
+			if x.mode == Mode.NoValue {
+				if ctx.need && !terminates([ast.Stmt.Expr(ast.ExprStmt(node: must(e.syntax().parent())))]) {
+					self.error(e.syntax(), `${e.syntax().text()} (no value) used as the function's result: it ends its body without a ;`)
+				}
+				return
+			}
+			if fc.infer {
+				if val Some(t) = fc.inferred {
+					self.assign(x, t, e.syntax(), "return statement")
+				} else {
+					fc.inferred = Some(types.defaultType(x.typ))
+				}
+				return
+			}
+			if len(fc.results) == 0 {
+				self.error(e.syntax(), `too many return values: ${e.syntax().text()} ends the body without a ; (the function has no result)`)
+				return
+			}
+			self.assign(x, fc.results[0].typ, e.syntax(), "return statement")
+			return
+		}
+		self.valueMatch = isMatch(e)
+		val x = self.expr(e, ctx.result)
+		if !x.isValid() {
+			return
+		}
+		if x.mode == Mode.NoValue {
+			if ctx.need && !terminates([ast.Stmt.Expr(ast.ExprStmt(node: must(e.syntax().parent())))]) {
+				self.error(e.syntax(), `${e.syntax().text()} (no value) used as the ${ctx.what}'s value`)
+			}
+			return
+		}
+		ctx.any = true
+		if val Some(t) = ctx.result {
+			if t == types.UntypedNil && x.typ != types.UntypedNil {
+				ctx.result = Some(types.defaultType(x.typ))
+			} else {
+				self.assign(x, t, e.syntax(), `${ctx.what} value`)
+			}
+		} else {
+			ctx.result = Some(types.defaultType(x.typ))
+		}
+	}
+
+	// stmtExpr checks an if, a block or a loop used as a value.
+	mut fn stmtExpr(se ast.StmtExpr, hint ?types.Type) Operand {
+		val s = se.stmt()
+		if val None = s {
+			return invalid()
+		}
+		val st = must(s)
+		val ctx = &TailCtx(ret: false, result: hint, any: false, need: true, what: "block")
+		match st {
+			If(i) => {
+				ctx.what = "if"
+				self.routeIf(i, ctx)
+				self.stmt0(st)
+			},
+			Block(b) => {
+				self.routeBranch(b, ctx)
+				self.stmt0(st)
+			},
+			For(_) => {
+				ctx.what = "loop"
+				self.nextLoop = Some(ctx)
+				self.stmt0(st)
+			},
+			_ => self.stmt0(st),
+		}
+		if !ctx.any {
+			if ctx.what == "loop" {
+				self.error(se.syntax(), "this loop has no value: give it one with break value")
+				return invalid()
+			}
+			return noValue()
+		}
+		val r = value(ctx.result ?? types.Invalid)
+		self.recordType(se.syntax(), r)
+		return r
+	}
+
+	// breakValue checks break v: the value of the loop it ends.
+	mut fn breakValue(j ast.JumpStmt) {
+		val v = j.value()
+		if val None = v {
+			// break in a loop that has a value: one with a value too.
+			if val Some(Some(ctx)) = self.loops.last() {
+				if !ctx.ret {
+					self.error(j.syntax(), "break without a value from a loop with one: break value")
+				}
+			}
+			return
+		}
+		val e = must(v)
+		match self.loops.last() {
+			Some(Some(ctx)) => self.tailValue(e, ctx),
+			_ => {
+				self.expr(e, None)
+				self.error(j.syntax(), "break with a value is only allowed in a loop used as a value (val x = loop { ... })")
+			},
+		}
+	}
+}
+
+fn isMatch(e ast.Expr) bool {
+	if val Match(_) = e {
+		return true
+	}
+	return false
+}
+
+// valueArm returns the value of a match arm written as a statement: the
+// expression of a match used as a value (a tail) that was parsed as a
+// statement's.
+pub fn valueArm(body ast.ArmBody, asValue bool) ast.ArmBody {
+	if asValue {
+		if val Statement(ast.Stmt.Expr(es)) = body {
+			if val Some(e) = es.expr() {
+				return ast.ArmBody.Value(e)
+			}
+		}
+	}
+	return body
+}

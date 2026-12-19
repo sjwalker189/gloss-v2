@@ -50,6 +50,12 @@ struct Parser {
 	semis bool
 	// The position after the last `const ( ... )` group's `)`.
 	groupEnd int
+	// The labels of the statements being parsed: `break name` names one
+	// of them, or else breaks with a value.
+	labels List<string>
+	// Parsing the header of an if, for, switch or match: `loop {` there
+	// is a name and the block after it.
+	header bool
 
 	// Parsing a match arm's statement: a `,` that ends a line (or comes
 	// before `}`) ends the arm rather than continuing a list.
@@ -234,6 +240,19 @@ struct Parser {
 
 	// Records an error at the current token. Only the first error at a
 	// position is kept, so one mistake doesn't report a cascade.
+	// errorAfter records an error at the end of the last token parsed
+	// (a missing `;` belongs to the line it ends).
+	mut fn errorAfter(message string) {
+		for var i = self.pos - 1; i >= 0; i -= 1 {
+			val t = self.tokens[i]
+			if !syntax.isTrivia(t.kind) {
+				self.b.tree.errors.push(SyntaxError(message: message, start: t.start + t.len))
+				return
+			}
+		}
+		self.error(message)
+	}
+
 	mut fn error(message string) {
 		val start = self.currentStart()
 		val n = len(self.b.tree.errors)
@@ -288,7 +307,7 @@ struct Parser {
 			// With `;`, a declaration that doesn't end in braces or a
 			// group's parentheses ends with one.
 			if self.semis && !self.eat(SemiColon) && !self.atEOF() && !self.afterBrace() && self.groupEnd != self.pos {
-				self.error("expected `;` after the declaration")
+				self.errorAfter("expected `;` after the declaration")
 			}
 		}
 		self.flushTrivia()
@@ -947,7 +966,7 @@ struct Parser {
 		}
 		if self.semis {
 			if !self.at(RBrace) && !self.atEOF() && !self.afterBrace() {
-				self.error("expected `,` or `;`")
+				self.errorAfter("expected `,` or `;`")
 			}
 			return
 		}
@@ -1479,6 +1498,8 @@ struct Parser {
 	mut fn block() {
 		val arm = self.armStmt
 		self.armStmt = false
+		val h = self.header
+		self.header = false
 		self.start(Block)
 		if self.expect(LBrace, "`{`") {
 			self.statements()
@@ -1488,6 +1509,7 @@ struct Parser {
 		}
 		self.finish()
 		self.armStmt = arm
+		self.header = h
 	}
 
 	// Statements up to `}`, or up to the next `case` / `default` inside a
@@ -1523,7 +1545,7 @@ struct Parser {
 				// The last statement, before `}`, may leave out its `;`:
 				// it is the block's value. So may one ending in a block.
 				if !self.at(RBrace) && !self.at(Case) && !self.at(Default) && !self.atEOF() && !self.afterBrace() {
-					self.error("expected `;` after the statement")
+					self.errorAfter("expected `;` after the statement")
 				}
 				continue
 			}
@@ -1613,13 +1635,16 @@ struct Parser {
 				case (self.at(Ident) || self.at(TypeIdent)) && self.nth(1) == Colon && !self.armStmt: {
 						// `label: for ...`
 						self.start(LabeledStmt)
+						self.labels.push(self.currentText())
 						self.bump()
 						self.bump()
 						if !self.at(RBrace) {
 							self.statement()
 						}
+						self.labels.pop()
 						self.finish()
 					}
+				case self.atLoop(): self.loopStmt()
 				case self.atGo(): self.keywordStmt(GoStmt)
 				case self.atWord("select") && self.nth(1) == LBrace: self.selectStmt()
 				case self.atWord("goto") && (self.nth(1) == Ident || self.nth(1) == TypeIdent) && !self.newlineBeforeNth(1): self.jumpStmt(GotoStmt)
@@ -1900,10 +1925,13 @@ struct Parser {
 	mut fn ifStmt() {
 		self.start(IfStmt)
 		self.bump()
+		val h = self.header
+		self.header = true
 		self.simpleStmt(false)
 		if self.eat(SemiColon) {
 			self.expr()
 		}
+		self.header = h
 		self.block()
 		if self.eat(Else) {
 			if self.at(If) {
@@ -1920,6 +1948,8 @@ struct Parser {
 	mut fn forStmt() {
 		self.start(ForStmt)
 		self.bump()
+		val h = self.header
+		self.header = true
 		if !self.at(LBrace) {
 			if !self.at(SemiColon) {
 				self.simpleStmt(false)
@@ -1934,6 +1964,7 @@ struct Parser {
 				}
 			}
 		}
+		self.header = h
 		self.block()
 		self.finish()
 	}
@@ -2013,10 +2044,67 @@ struct Parser {
 	mut fn jumpStmt(kind NodeKind) {
 		self.start(kind)
 		self.bump()
+		if self.semis && kind == BreakStmt {
+			// break, break label, or break with the loop's value.
+			if self.at(SemiColon) || self.at(RBrace) || self.at(Comma) || self.atEOF() {
+			} else if (self.at(Ident) || self.at(TypeIdent)) && self.labels.contains(self.currentText()) && (self.nth(1) == SemiColon || self.nth(1) == RBrace || self.nth(1) == Comma) {
+				self.bump()
+			} else {
+				self.expr()
+			}
+			self.finish()
+			return
+		}
 		if (self.at(Ident) || self.at(TypeIdent)) && !self.newlineBefore() {
 			self.bump()
 		}
 		self.finish()
+	}
+
+	// atLoop reports whether the current token starts loop { }.
+	mut fn atLoop() bool {
+		return self.atWord("loop") && self.nth(1) == LBrace
+	}
+
+	// loopStmt parses loop { }: a for loop without a header.
+	mut fn loopStmt() {
+		self.start(ForStmt)
+		self.remap(For)
+		self.bump()
+		self.block()
+		self.finish()
+	}
+
+	// blockAhead reports whether the `{` at the current token starts a
+	// block used as a value rather than a map or an object: its first
+	// token starts a statement, or it has a `;`.
+	mut fn blockAhead() bool {
+		switch self.nth(1) {
+		case RBrace: return false
+		case If, For, Return, Break, Continue, Defer, Match, Unsafe, Var, Val, Const: return true
+		default: {}
+		}
+		if self.nthIsWord(1, "val") || self.nthIsWord(1, "var") || self.nthIsWord(1, "loop") {
+			return true
+		}
+		var depth = 0
+		for var i = 1; ; i++ {
+			switch self.nth(i) {
+			case EOF: return false
+			case LBrace, LParen, LBracket: depth += 1
+			case RBrace, RParen, RBracket: {
+					if depth == 0 {
+						return false
+					}
+					depth -= 1
+				}
+			case SemiColon: if depth == 0 {
+					return true
+				}
+			default: {}
+			}
+		}
+		return false
 	}
 
 	// `defer e`, `defer { }`, `yield e`, `echo e`, `go e`, `go { }`
@@ -2328,6 +2416,11 @@ struct Parser {
 		case Ident, TypeIdent: {
 				switch {
 				case self.nth(1) == FatArrow: self.arrowFn()
+				case self.semis && !self.header && self.atLoop(): {
+						self.start(StmtExpr)
+						self.loopStmt()
+						self.finish()
+					}
 				case self.atChanType(): self.typeExpr()
 				// make(map<K, V>): a map type as a value.
 				case self.atWord("map") && self.nth(1) == Lt: self.typeExpr()
@@ -2381,7 +2474,24 @@ struct Parser {
 					self.listExpr()
 				}
 			}
-		case LBrace: self.objectExpr()
+		case LBrace: {
+				if self.semis && self.blockAhead() {
+					self.start(StmtExpr)
+					self.block()
+					self.finish()
+				} else {
+					self.objectExpr()
+				}
+			}
+		case If: {
+				if !self.semis {
+					self.errorBump("expected an expression")
+					return false
+				}
+				self.start(StmtExpr)
+				self.ifStmt()
+				self.finish()
+			}
 		case Fn: {
 				// `fn(a A) R { body }` or the type `fn(A) R`
 				val cp = self.checkpoint()

@@ -34,6 +34,9 @@ import (
 // its functions and what checking found.
 pub struct Unit {
 	info  check.Info
+	// The tails of blocks used as values, and where their values go
+	// (tail.gl).
+	tails Map<check.NodeKey, TailTo>
 	// The declaration of each function and method, and its file's index.
 	decls Map<*types.Func, (ast.FnDecl, int)>
 	// What the package's //go: comments say (the base layer's).
@@ -71,7 +74,7 @@ pub fn writeUnitTo(pkg *types.Package, info check.Info, dir string, w io.Writer)
 	defer {
 		types.CurrentPkg = savedCur
 	}
-	val u = &Unit(info: info, decls: {}, inits: [], fieldDefaults: {}, defaultFuncs: {}, paths: {}, dirs: Directives(flags: {}, linknames: {}, cgo: []))
+	val u = &Unit(info: info, tails: {}, decls: {}, inits: [], fieldDefaults: {}, defaultFuncs: {}, paths: {}, dirs: Directives(flags: {}, linknames: {}, cgo: []))
 	for i, f in info.files {
 		for d in f.root.decls() {
 			u.collect(pkg, d, i)
@@ -539,6 +542,10 @@ struct B {
 	// skipIfInit: the if statement being written had its init written
 	// before it.
 	skipIfInit bool
+	// The loops being written, with where the values of those used as
+	// values go, and that of the next loop to write (tail.gl).
+	loops    List<?TailTo>
+	nextLoop ?TailTo
 	// rangeLabel is the label of the statement being written, for a
 	// range over a function's jumps to it.
 	rangeLabel string
@@ -790,6 +797,22 @@ struct B {
 		}
 	}
 
+	// forStmt1 writes a for statement.
+	mut fn forStmt1(st ast.ForStmt) {
+		if self.isRangeFunc(st) {
+			self.rangeFunc(st)
+			return
+		}
+		if val Some(rf) = self.rf {
+			rf.loops++
+		}
+		self.w.e.code(stmtFor)
+		self.forStmt(st)
+		if val Some(rf) = self.rf {
+			rf.loops--
+		}
+	}
+
 	mut fn stmt1(s ast.Stmt) {
 		match s {
 			Expr(es) => if val Some(e) = es.expr() {
@@ -832,18 +855,12 @@ struct B {
 				self.ifStmt(st)
 			},
 			For(st) => {
-				if self.isRangeFunc(st) {
-					self.rangeFunc(st)
-					return
-				}
-				if val Some(rf) = self.rf {
-					rf.loops++
-				}
-				self.w.e.code(stmtFor)
-				self.forStmt(st)
-				if val Some(rf) = self.rf {
-					rf.loops--
-				}
+				// (A loop used as a value has where its breaks' values go.)
+				val lt = self.nextLoop
+				self.nextLoop = None
+				self.loops.push(lt)
+				self.forStmt1(st)
+				self.loops.pop()
 			},
 			Switch(sw) => {
 				if val Some(rf) = self.rf {
@@ -862,8 +879,14 @@ struct B {
 				self.callStmt(k, opDefer)
 			},
 			Go(k) => self.callStmt(k, opGo),
-			Break(j) => if !self.rangeJump(j, opBreak) {
-				self.branch(j, opBreak)
+			Break(j) => {
+				if val Some(v) = j.value() {
+					self.breakValue(j, v)
+					return
+				}
+				if !self.rangeJump(j, opBreak) {
+					self.branch(j, opBreak)
+				}
 			},
 			// goto and fallthrough: the base layer's.
 			Goto(j) => self.branch(j, opGoto),
@@ -2501,6 +2524,10 @@ extend B {
 			return
 		}
 		val at = body.syntax()
+		// The body's last expression, without a ;, is its result.
+		if len(self.sig.results) > 0 && self.rf.isNone() && self.gen.isNone() {
+			self.routeTail(at, TailTo.Return)
+		}
 		// (Most bodies don't mention the context: no walk for them.)
 		if !strings.contains(body.syntax().text(), "context") || !self.assignsContext(body.syntax()) {
 			self.w.e.sync(pkgbits.syncStmts)
@@ -2539,6 +2566,14 @@ extend B {
 	mut fn unreachableEnd(body ast.Block) {
 		if len(self.sig.results) == 0 {
 			return
+		}
+		// A tail with a value is returned.
+		if val Some(ast.Stmt.Expr(es)) = ast.blockTail(body) {
+			if val Some(e) = es.expr() {
+				if self.tv(e).mode != check.Mode.NoValue {
+					return
+				}
+			}
 		}
 		val ss = body.stmts()
 		if len(ss) == 0 {
