@@ -47,6 +47,24 @@ struct Case {
 	conds: List<fn()>, // empty: the default case
 	binds: List<Bind>,
 	body: fn(),       // writes the case's statements
+	keys: List<fn()> = [], // in a switch with a tag: the constants it's compared with
+}
+
+// A KeyedArm is an arm of a match lowered to a switch with a tag: the
+// constants its key is compared with (empty: any value), and the names it
+// declares.
+struct KeyedArm {
+	arm: ast.MatchArm,
+	keys: List<fn()>,
+	binds: List<Bind>,
+}
+
+// A Keyed is how an arm's pattern tests the key: against constants, or
+// not at all (the names it declares), or in a way a tag can't.
+enum Keyed {
+	Consts(List<constant.Value>, List<Bind>),
+	Any(List<Bind>),
+	No,
 }
 
 impl B {
@@ -612,6 +630,12 @@ impl B {
 	// lowSwitch writes a switch of conditions: init declares the
 	// subject's temporary.
 	fn lowSwitch(&self, at: cst.Node, init: fn(), cases: List<Case>) {
+		self.lowSwitchTag(at, init, None, cases);
+	}
+
+	// lowSwitchTag writes a switch of conditions, or with a tag (each
+	// case's keys compared with it, for binary search and jump tables).
+	fn lowSwitchTag(&self, at: cst.Node, init: fn(), tag: ?fn(), cases: List<Case>) {
 		self.w.e.code(stmtSwitch);
 		self.w.e.sync(pkgbits.syncSwitchStmt);
 		self.openScope(at.start());
@@ -621,7 +645,13 @@ impl B {
 		self.w.e.code(stmtEnd);
 		self.w.e.sync(pkgbits.syncStmtsEnd);
 		self.w.e.bool(false); // not a type switch
-		self.w.e.bool(false); // no tag: conditions
+		match tag {
+			Some(t) => {
+				self.w.e.bool(true);
+				t();
+			},
+			None => self.w.e.bool(false), // conditions
+		}
 		self.w.e.len(len(cases));
 		for i, c in cases {
 			if i > 0 {
@@ -631,7 +661,12 @@ impl B {
 			self.posOf(c.at);
 			self.w.e.sync(pkgbits.syncExprList);
 			self.w.e.sync(pkgbits.syncExprs);
-			if len(c.conds) == 0 {
+			if tag.isSome() {
+				self.w.e.len(len(c.keys));
+				for k in c.keys {
+					k();
+				}
+			} else if len(c.conds) == 0 {
 				self.w.e.len(0);
 			} else {
 				self.w.e.len(1);
@@ -777,6 +812,14 @@ impl B {
 		val tmp = self.newTemp(t, s.syntax());
 		val subject = self.localAccess(tmp);
 		var cases: List<Case>;
+		if val Some((tag, arms)) = self.keyedArms(m, subject) {
+			for ka in arms {
+				val body = must(ka.arm.body());
+				cases.push(Case(at: ka.arm.syntax(), conds: [], binds: ka.binds, body: () => self.armBody(body, result), keys: ka.keys));
+			}
+			self.lowSwitchTag(m.syntax(), () => self.defineStmt(tmp, () => self.convExpr(Some(t), s, true)), Some(tag.write), cases);
+			return;
+		}
 		for arm in m.arms() {
 			var pm = PatMatch();
 			self.pattern(must(arm.pattern()), subject, &pm);
@@ -796,6 +839,156 @@ impl B {
 			cases.push(Case(at: arm.syntax(), conds: conds, binds: pm.binds, body: () => self.armBody(body, result)));
 		}
 		self.lowSwitch(m.syntax(), () => self.defineStmt(tmp, () => self.convExpr(Some(t), s, true)), cases);
+	}
+
+	// keyedArms returns the key of a match whose arms test one value
+	// against constants (the subject, of an integer, string or bool type,
+	// or the tag of an enum subject) with no guards, and its arms up to the
+	// first that matches any value, each constant in the first arm that
+	// has it; None for any other match. Lowered to a switch with a tag, it
+	// gets the binary search and jump tables of Go's switch.
+	fn keyedArms(&self, m: ast.MatchExpr, subject: Access) ?(Access, List<KeyedArm>) {
+		if types.isInterface(subject.typ) {
+			return None;
+		}
+		val at = m.syntax();
+		val ea = self.enumAccess(subject, at);
+		var key = subject;
+		var isEnum = false;
+		if val Some(_) = enumOf(ea.typ) {
+			key = self.fieldAccess(ea, typePkg(ea.typ), "_tag", types.U8, at);
+			isEnum = true;
+		} else if val b, ok = subject.typ.underlying().(*types.Basic); ok {
+			if !b.isInteger() && b.kind != types.BasicKind.String && b.kind != types.BasicKind.Bool {
+				return None;
+			}
+		} else {
+			return None;
+		}
+		val kt = key.typ;
+		var seen: Map<string, bool> = {};
+		var arms: List<KeyedArm>;
+		for arm in m.arms() {
+			if arm.guard().isSome() {
+				return None;
+			}
+			match self.keyed(must(arm.pattern()), subject, ea, isEnum) {
+				Consts(vs, binds) => {
+					var keys: List<fn()>;
+					for v in vs {
+						val id = v.ExactString();
+						if seen.get(id) ?? false {
+							continue;
+						}
+						seen[id] = true;
+						val pat = arm.syntax();
+						keys.push(() => {
+							self.w.e.code(exprConst);
+							self.posOf(pat);
+							self.w.typ(kt);
+							self.w.e.value(v);
+						});
+					}
+					if len(keys) > 0 {
+						arms.push(KeyedArm(arm: arm, keys: keys, binds: binds));
+					}
+				},
+				Any(binds) => {
+					arms.push(KeyedArm(arm: arm, keys: [], binds: binds));
+					break; // the arms after it are never reached
+				},
+				No => return None,
+			}
+		}
+		return Some((key, arms));
+	}
+
+	// keyed returns how the pattern p of a keyed match tests its key: a
+	// is the subject, ea the enum it is (or points to) when isEnum.
+	fn keyed(&self, p: ast.Pattern, a: Access, ea: Access, isEnum: bool) Keyed {
+		match p {
+			Wildcard(_) => return Keyed.Any([]),
+			Bind(b) => {
+				val tok = must(b.name());
+				if val Some(o) = self.def(tok) {
+					return Keyed.Any([Bind(v: o.(*types.Var), a: a)]);
+				}
+				if val Some(o) = self.use(tok) {
+					if val k, ok = o.(*types.Const); ok {
+						return if isEnum { Keyed.No } else { Keyed.Consts([k.value], []) };
+					}
+				}
+				if !isEnum {
+					return Keyed.No;
+				}
+				val vi = self.variantIndex(ea.typ, tok.text(), p.syntax());
+				return Keyed.Consts([constant.makeInt64(i64(vi))], []);
+			},
+			Variant(vp) => {
+				if !isEnum {
+					if len(vp.args()) > 0 || len(vp.fields()) > 0 {
+						return Keyed.No;
+					}
+					if val Some(cv) = self.recordedConst(p.syntax()) {
+						return Keyed.Consts([cv], []);
+					}
+					return Keyed.No;
+				}
+				val vi = self.variantIndex(ea.typ, must(vp.name()).text(), p.syntax());
+				val fields = must(enumOf(ea.typ)).variants[vi].fields;
+				var pm = PatMatch();
+				for i, sp in vp.args() {
+					self.pattern(sp, self.payloadAccess(ea, vi, i, p.syntax()), &pm);
+				}
+				for fp in vp.fields() {
+					val k = fields.findIndex(f => f.name == must(fp.name()).text()) ?? -1;
+					if k < 0 {
+						return Keyed.No;
+					}
+					val fa = self.payloadAccess(ea, vi, k, p.syntax());
+					match fp.pattern() {
+						Some(sp) => self.pattern(sp, fa, &pm),
+						None => if val Some(o) = self.def(must(fp.name())) {
+							pm.binds.push(Bind(v: o.(*types.Var), a: fa));
+						},
+					}
+				}
+				if len(pm.conds) > 0 {
+					return Keyed.No; // a payload pattern that can fail
+				}
+				return Keyed.Consts([constant.makeInt64(i64(vi))], pm.binds);
+			},
+			Literal(lp) => {
+				if isEnum {
+					return Keyed.No;
+				}
+				if val Some(tok) = lp.token() {
+					if tok.kind() == syntax.TokenKind.Nil {
+						return Keyed.No;
+					}
+				}
+				if val Some(cv) = self.recordedConst(p.syntax()) {
+					return Keyed.Consts([cv], []);
+				}
+				return Keyed.No;
+			},
+			Or(op) => {
+				var vs: List<constant.Value>;
+				for alt in op.alternatives() {
+					match self.keyed(alt, a, ea, isEnum) {
+						Consts(cs, binds) => {
+							if len(binds) > 0 {
+								return Keyed.No;
+							}
+							vs.push(...cs);
+						},
+						_ => return Keyed.No,
+					}
+				}
+				return Keyed.Consts(vs, []);
+			},
+			_ => return Keyed.No,
+		}
 	}
 
 	// isTypeArm reports whether p names a type (int, []string, nil).
