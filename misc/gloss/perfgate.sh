@@ -21,6 +21,13 @@ if [ "$which" = all ] || [ "$which" = compile ]; then
 	bash "$root/misc/gloss/compiletime.sh" -max "$compile_max" -spent "$compile_spent" "$dir" || status=1
 fi
 if [ "$which" = all ] || [ "$which" = runtime ]; then
-	bash "$root/misc/gloss/runtime.sh" -max "$runtime_max" -each "$runtime_each" -spent "$runtime_spent" "$dir" "$pin" || status=1
+	# The anchor's allowances for this platform: runtime_allow_linux_amd64.
+	case $(uname -m) in
+	x86_64) arch=amd64 ;;
+	aarch64 | arm64) arch=arm64 ;;
+	*) arch=$(uname -m) ;;
+	esac
+	allow=runtime_allow_$(uname -s | tr '[:upper:]' '[:lower:]')_$arch
+	bash "$root/misc/gloss/runtime.sh" -max "$runtime_max" -each "$runtime_each" -allow "${!allow:-}" -spent "$runtime_spent" "$dir" "$pin" || status=1
 fi
 exit $status

@@ -11,23 +11,26 @@
 # (taken from git: commit is the release's tag, fetched if the checkout
 # doesn't have it, or any commit it does have).
 #
-#	misc/gloss/runtime.sh [-max ratio] [-each ratio] [-spent ratio] [-runs n] [-time d] bootstrap-dir commit
+#	misc/gloss/runtime.sh [-max ratio] [-each ratio] [-allow "Name=ratio ..."] [-spent ratio] [-runs n] [-time d] bootstrap-dir commit
 #
 # The runs alternate between the two. It prints each benchmark's least
 # time in both and the ratio, and fails when the geometric mean of the
 # ratios times -spent (default 1) is more than -max (default 1.05), or
-# one benchmark's ratio is more than -each (default 1.30).
+# one benchmark's ratio is more than -each (default 1.30), or than its
+# own limit in -allow.
 # misc/gloss/perfgate.sh runs it with the anchor's numbers.
 set -euo pipefail
 max=1.05
 each=1.30
 spent=1
+allow=
 runs=3
 benchtime=300ms
 while [ $# -gt 2 ]; do
 	case $1 in
 	-max) max=$2; shift 2 ;;
 	-each) each=$2; shift 2 ;;
+	-allow) allow=$2; shift 2 ;;
 	-spent) spent=$2; shift 2 ;;
 	-runs) runs=$2; shift 2 ;;
 	-time) benchtime=$2; shift 2 ;;
@@ -35,7 +38,7 @@ while [ $# -gt 2 ]; do
 	esac
 done
 if [ $# -ne 2 ]; then
-	echo "usage: runtime.sh [-max ratio] [-each ratio] [-spent ratio] [-runs n] [-time d] bootstrap-dir commit" >&2
+	echo "usage: runtime.sh [-max ratio] [-each ratio] [-allow list] [-spent ratio] [-runs n] [-time d] bootstrap-dir commit" >&2
 	exit 2
 fi
 boot=$(cd "$1" && pwd)
@@ -77,7 +80,11 @@ for i in $(seq "$runs"); do
 	echo "run $i done" >&2
 done
 
-awk -v max="$max" -v each="$each" -v spent="$spent" '
+awk -v max="$max" -v each="$each" -v spent="$spent" -v allow="$allow" '
+BEGIN {
+	na = split(allow, as, " ")
+	for (i = 1; i <= na; i++) { split(as[i], kv, "="); own[kv[1]] = kv[2] + 0 }
+}
 {
 	k = $2
 	if (!(k in seen)) { seen[k] = 1; order[++n] = k }
@@ -91,8 +98,10 @@ END {
 		r = best["new", k] / best["old", k]
 		sum += log(r); m++
 		flag = ""
-		if (r > each) { flag = "  SLOWER"; bad++ }
 		name = k; sub(/^Benchmark/, "", name)
+		lim = each
+		if (name in own) { lim = own[name]; flag = sprintf("  (allowed %s)", lim) }
+		if (r > lim) { flag = "  SLOWER"; bad++ }
 		printf "%-34s %12.1f %12.1f %7.3f%s\n", name, best["new", k], best["old", k], r, flag
 	}
 	g = exp(sum / m)

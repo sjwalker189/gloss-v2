@@ -62,7 +62,9 @@ the tag without `bootstrap-`), `gloss-bootstrap-<os>-<arch>.tar.gz` and
   change since the first pin: building the compiler may take 10% more
   CPU time (`compiletime.sh`), and the benchmarks of `misc/gloss/perf`
   may run 5% slower overall, none of them 30% slower (`runtime.sh`).
-  The anchor file says how to move the pin;
+  The anchor file says how to move the pin, and holds, with its
+  reason, any benchmark's own limit on a platform (the same machine
+  code can run slower at another address);
 - the tests (`misc/gloss/testgloss`, `gloss test ./gloss/... ./cmd/glossc/...`).
 
 Some golden files are per architecture (`gloss/std/math`'s
