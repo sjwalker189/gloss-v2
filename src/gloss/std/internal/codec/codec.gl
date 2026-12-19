@@ -7,6 +7,7 @@
 // columns, error paths. See gloss/std/codec for how types are written.
 package codec;
 
+import "gloss/sys";
 import "io";
 import "math" as gomath;
 import "internal/reflect";
@@ -151,9 +152,29 @@ pub fn options(format: string) Options { return Options(format: format, strict: 
 
 // Encoding
 
+// A Sink takes a value as the encoder walks it: scalars, and arrays and
+// objects as what lies between their begin and end. A format that
+// writes text as the walk goes implements it, and so skips the Value in
+// between.
+pub interface Sink {
+	fn null(self);
+	fn bool(self, b: bool);
+	fn int(self, n: i64);
+	fn float(self, f: f64);
+	fn string(self, s: string);
+	fn beginArray(self);
+	fn endArray(self);
+	fn beginObject(self);
+	// key names the object entry whose value comes next.
+	fn key(self, k: string);
+	fn endObject(self);
+}
+
 // encode returns v as a Value.
 pub fn encode<T any>(v: T, opts: Options) Value {
-	return encodeValue(reflect.valueOf(&v).elem(), opts);
+	var b = Builder();
+	walk(reflect.valueOf(&v).elem(), opts, &b);
+	return b.result;
 }
 
 // encodeAny returns v, a value of any type, as a Value.
@@ -161,7 +182,88 @@ pub fn encodeAny(v: any, opts: Options) Value {
 	if v == nil {
 		return Null;
 	}
-	return encodeValue(reflect.valueOf(v), opts);
+	var b = Builder();
+	walk(reflect.valueOf(v), opts, &b);
+	return b.result;
+}
+
+// encodeTo hands v to sink, piece by piece.
+pub fn encodeTo<T any>(v: T, opts: Options, sink: Sink) {
+	walk(reflect.valueOf(&v).elem(), opts, sink);
+}
+
+// A Builder is the Sink that makes a Value.
+struct Builder {
+	result: Value,
+	open: List<Frame>,
+}
+
+// An array or object a Builder is in the middle of.
+struct Frame {
+	object: bool,
+	key: string,
+	xs: List<Value>,
+	entries: List<(string, Value)>,
+}
+
+impl Builder {
+	fn put(&self, v: Value) {
+		val n = len(self.open);
+		if n == 0 {
+			self.result = v;
+		} else if self.open[n - 1].object {
+			self.open[n - 1].entries.push((self.open[n - 1].key, v));
+		} else {
+			self.open[n - 1].xs.push(v);
+		}
+	}
+
+	pub fn null(&self) { self.put(Null); }
+	pub fn bool(&self, b: bool) { self.put(Bool(b)); }
+	pub fn int(&self, n: i64) { self.put(Int(n)); }
+	pub fn float(&self, f: f64) { self.put(Float(f)); }
+	pub fn string(&self, s: string) { self.put(String(s)); }
+	pub fn beginArray(&self) { self.open.push(Frame(object: false, key: "", xs: [], entries: [])); }
+	pub fn beginObject(&self) { self.open.push(Frame(object: true, key: "", xs: [], entries: [])); }
+	pub fn key(&self, k: string) { self.open[len(self.open) - 1].key = k; }
+
+	pub fn endArray(&self) {
+		val f = self.open[len(self.open) - 1];
+		self.open = self.open[:len(self.open) - 1];
+		self.put(Array(f.xs));
+	}
+
+	pub fn endObject(&self) {
+		val f = self.open[len(self.open) - 1];
+		self.open = self.open[:len(self.open) - 1];
+		self.put(Object(f.entries));
+	}
+}
+
+// emit hands a Value to sink.
+pub fn emit(v: Value, sink: Sink) {
+	match v {
+		Null => sink.null(),
+		Bool(b) => sink.bool(b),
+		Int(n) => sink.int(n),
+		Float(f) => sink.float(f),
+		String(s) => sink.string(s),
+		Array(xs) => {
+			sink.beginArray();
+			for x in xs {
+				emit(x, sink);
+			}
+			sink.endArray();
+		}
+		Object(entries) => {
+			sink.beginObject();
+			for e in entries {
+				sink.key(e.0);
+				emit(e.1, sink);
+			}
+			sink.endObject();
+		}
+	}
 }
 
 var valueType = reflect.typeOf(Value.Null);
@@ -175,55 +277,77 @@ var durationType = reflect.typeOf(time.Second);
 var decimalType = reflect.typeOf(math.decimal(0));
 var bigIntType = reflect.typeOf(math.bigInt(0));
 
-fn encodeValue(v: reflect.Value, opts: Options) Value {
+// isSpecial reports whether t is one of std's types that are written as
+// text (times, durations, decimals, big integers).
+fn isSpecial(t: reflect.Type) bool {
+	return t == instantType || t == dateType || t == dateTimeType || t == timeOfDayType || t == zonedType || t == durationType || t == decimalType || t == bigIntType;
+}
+
+fn walk(v: reflect.Value, opts: Options, sink: Sink) {
 	if !v.isValid() {
-		return Null;
-	}
-	val t = v.type();
-	match t {
-		_ if t == valueType => {
-			return v.interface().(Value);
-		}
-		_ if t == bytesType => {
-			return String(Bytes(v.bytes()).toBase64());
-		}
-		_ if t == instantType || t == dateType || t == dateTimeType || t == timeOfDayType || t == zonedType || t == durationType || t == decimalType || t == bigIntType => {
-			return String(callString(v));
-		}
+		sink.null();
+		return;
 	}
 	match v.kind() {
 		reflect.Bool => {
-			return Bool(v.bool());
+			sink.bool(v.bool());
+			return;
 		}
-		reflect.Int | reflect.I8 | reflect.I16 | reflect.I32 | reflect.I64 => {
-			return Int(v.int());
+		reflect.Int | reflect.I8 | reflect.I16 | reflect.I32 => {
+			sink.int(v.int());
+			return;
+		}
+		reflect.I64 => {
+			if v.type() == durationType {
+				sink.string(callString(v));
+				return;
+			}
+			sink.int(v.int());
+			return;
 		}
 		reflect.Uint | reflect.U8 | reflect.U16 | reflect.U32 | reflect.U64 | reflect.Uintptr => {
 			val u = v.uint();
 			if u > u64(1 << 63 - 1) {
-				return Float(f64(u));
+				sink.float(f64(u));
+				return;
 			}
-			return Int(i64(u));
+			sink.int(i64(u));
+			return;
 		}
 		reflect.F32 | reflect.F64 => {
-			return Float(v.float());
+			sink.float(v.float());
+			return;
 		}
 		reflect.String => {
-			return String(v.string());
+			sink.string(v.string());
+			return;
 		}
 		reflect.Slice | reflect.Array => {
-			if v.kind() == reflect.Slice && v.isNil() {
-				return Array([]);
+			if v.type() == bytesType {
+				sink.string(Bytes(v.bytes()).toBase64());
+				return;
 			}
-			var xs: List<Value> = [];
-			for i in v.len() {
-				xs.push(encodeValue(v.index(i), opts));
+			sink.beginArray();
+			if v.kind() == reflect.Array || !v.isNil() {
+				for i in v.len() {
+					walk(v.index(i), opts, sink);
+				}
 			}
-			return Array(xs);
+			sink.endArray();
+			return;
 		}
 		reflect.Map => {
-			var entries: List<(string, Value)> = [];
 			val keys = v.mapKeys();
+			if v.type().key().kind() == reflect.String {
+				sortKeys(keys);
+				sink.beginObject();
+				for k in keys {
+					sink.key(k.string());
+					walk(v.mapIndex(k), opts, sink);
+				}
+				sink.endObject();
+				return;
+			}
 			var names: List<string>;
 			var byName = make(Map<string, reflect.Value>);
 			for k in keys {
@@ -232,29 +356,40 @@ fn encodeValue(v: reflect.Value, opts: Options) Value {
 				byName[name] = v.mapIndex(k);
 			}
 			sortStrings(names);
+			sink.beginObject();
 			for n in names {
-				entries.push((n, encodeValue(byName[n], opts)));
+				sink.key(n);
+				walk(byName[n], opts, sink);
 			}
-			return Object(entries);
+			sink.endObject();
+			return;
 		}
-		reflect.Pointer => {
+		reflect.Pointer | reflect.Interface => {
 			if v.isNil() {
-				return Null;
+				sink.null();
+				return;
 			}
-			return encodeValue(v.elem(), opts);
-		}
-		reflect.Interface => {
-			if v.isNil() {
-				return Null;
-			}
-			return encodeValue(v.elem(), opts);
+			walk(v.elem(), opts, sink);
+			return;
 		}
 		reflect.Struct => {
-			return encodeStruct(v, opts);
+			walkStruct(v, opts, sink);
+			return;
 		}
 		_ => {},
 	}
-	return String(Gloss_str(v.interface()));
+	sink.string(Gloss_str(v.interface()));
+}
+
+// sortKeys sorts string map keys in place.
+fn sortKeys(xs: List<reflect.Value>) {
+	for var i = 1; i < len(xs); i++ {
+		for var j = i; j > 0 && xs[j].string() < xs[j - 1].string(); j-- {
+			val t = xs[j];
+			xs[j] = xs[j - 1];
+			xs[j - 1] = t;
+		}
+	}
 }
 
 fn callString(v: reflect.Value) string {
@@ -281,72 +416,157 @@ fn keyText(k: reflect.Value) string {
 	return Gloss_str(k.interface());
 }
 
-fn encodeStruct(v: reflect.Value, opts: Options) Value {
+fn walkStruct(v: reflect.Value, opts: Options, sink: Sink) {
 	val t = v.type();
-	match Gloss_kind(t) {
-		"enum" => {
-			return encodeEnum(v, opts);
+	val p = planOf(t, opts.format);
+	match p.kind {
+		AsValue => {
+			emit(v.interface().(Value), sink);
 		}
-		"tuple" => {
-			var xs: List<Value> = [];
+		AsSpecial => {
+			sink.string(callString(v));
+		}
+		AsOption | AsEnum => {
+			walkEnum(v, p, opts, sink);
+		}
+		AsTuple => {
+			sink.beginArray();
 			for i in t.numField() {
-				xs.push(encodeValue(v.field(i), opts));
+				walk(v.field(i), opts, sink);
 			}
-			return Array(xs);
+			sink.endArray();
 		}
-		"union" => {
-			return String(Gloss_str(v.interface()));
+		AsUnion => {
+			sink.string(Gloss_str(v.interface()));
 		}
-		_ => {},
-	}
-	if t.numField() == 0 {
-		return Null; // void
-	}
-	var entries: List<(string, Value)> = [];
-	for f in fieldsOf(t, opts) {
-		val fv = v.fieldByIndex(f.index);
-		if isOption(fv.type()) {
-			if Gloss_enumTag(fv) == 0 {
-				continue; // None: left out
+		AsVoid => {
+			sink.null();
+		}
+		_ => {
+			sink.beginObject();
+			for f in p.fields {
+				val fv = v.fieldByIndex(f.index);
+				if f.optional {
+					if Gloss_enumTag(fv) == 0 {
+						continue; // None: left out
+					}
+					sink.key(f.name);
+					walk(Gloss_enumPayload(fv)[0], opts, sink);
+					continue;
+				}
+				sink.key(f.name);
+				walk(fv, opts, sink);
 			}
-			val _, _, values, _ = Gloss_enumParts(fv);
-			entries.push((f.name, encodeValue(values[0], opts)));
-			continue;
+			sink.endObject();
 		}
-		entries.push((f.name, encodeValue(fv, opts)));
 	}
-	return Object(entries);
 }
 
-fn encodeEnum(v: reflect.Value, opts: Options) Value {
-	val t = v.type();
-	val variants = Gloss_enumVariants(t);
+fn walkEnum(v: reflect.Value, p: *Plan, opts: Options, sink: Sink) {
 	val tag = Gloss_enumTag(v);
-	val variant = variants[tag];
-	val _, _, values, _ = Gloss_enumParts(v);
-	if isOption(t) {
+	if p.kind == AsOption {
 		if tag == 0 {
-			return Null;
+			sink.null();
+			return;
 		}
-		return encodeValue(values[0], opts);
+		walk(Gloss_enumPayload(v)[0], opts, sink);
+		return;
 	}
-	val name = lowerFirst(variant.name);
-	if len(values) == 0 {
-		return String(name);
+	val variant = p.variants[tag];
+	val name = p.names[tag];
+	if len(variant.types) == 0 {
+		sink.string(name);
+		return;
 	}
-	var entries: List<(string, Value)> = [("type", String(name))];
+	val values = Gloss_enumPayload(v);
+	sink.beginObject();
+	sink.key("type");
+	sink.string(name);
 	if variant.fields == nil {
-		var xs: List<Value> = [];
+		sink.key("values");
+		sink.beginArray();
 		for x in values {
-			xs.push(encodeValue(x, opts));
+			walk(x, opts, sink);
 		}
-		entries.push(("values", Array(xs)));
+		sink.endArray();
 	} else {
 		for i, x in values {
-			entries.push((lowerFirst(variant.fields[i]), encodeValue(x, opts)));
+			sink.key(lowerFirst(variant.fields[i]));
+			walk(x, opts, sink);
 		}
 	}
-	return Object(entries);
+	sink.endObject();
+}
+
+// What a struct type is to the codec.
+enum PlanKind {
+	AsStruct,
+	AsValue,
+	AsSpecial,
+	AsOption,
+	AsEnum,
+	AsTuple,
+	AsUnion,
+	AsVoid,
+}
+
+// A Plan is what the codec works out once about a struct type, for a
+// format: which kind of Gloss type it is, and its fields or variants.
+struct Plan {
+	kind: PlanKind,
+	fields: List<FieldInfo>,
+	// byName finds a field's index in fields.
+	byName: Map<string, int>,
+	variants: List<Gloss_Variant>,
+	// names are the variants' names as written (lowerFirst).
+	names: List<string>,
+}
+
+struct PlanKey {
+	t: reflect.Type,
+	format: string,
+}
+
+var planLock: sys.Mutex;
+var plans = make(Map<PlanKey, *Plan>);
+
+// planOf returns the Plan of the struct type t in a format.
+fn planOf(t: reflect.Type, format: string) *Plan {
+	val key = PlanKey(t, format);
+	planLock.lock();
+	val have, ok = plans[key];
+	planLock.unlock();
+	if ok {
+		return have;
+	}
+	var p = &Plan(kind: AsStruct, fields: [], byName: {}, variants: [], names: []);
+	val gk = Gloss_kind(t);
+	if t == valueType {
+		p.kind = AsValue;
+	} else if isSpecial(t) {
+		p.kind = AsSpecial;
+	} else if gk == "enum" {
+		p.kind = if isOption(t) { AsOption } else { AsEnum };
+		p.variants = Gloss_enumVariants(t);
+		for variant in p.variants {
+			p.names.push(lowerFirst(variant.name));
+		}
+	} else if gk == "tuple" {
+		p.kind = AsTuple;
+	} else if gk == "union" {
+		p.kind = AsUnion;
+	} else if t.numField() == 0 {
+		p.kind = AsVoid;
+	} else {
+		p.fields = fieldsOf(t, Options(format: format, strict: false, fromText: false));
+		for i, f in p.fields {
+			p.byName[f.name] = i;
+		}
+	}
+	planLock.lock();
+	plans[key] = p;
+	planLock.unlock();
+	return p;
 }
 
 fn isOption(t: reflect.Type) bool {
@@ -448,11 +668,229 @@ pub fn decode<T any>(value: Value, opts: Options) Result<T, Error> {
 	return Ok(out);
 }
 
+// A Source is a document read a piece at a time: what a format's parser
+// gives decodeFrom, so that arrays and objects go straight into lists,
+// maps and structs. Every method skips the space before what it reads.
+pub interface Source {
+	// value reads one whole value, or None if it isn't well formed.
+	fn value(self) Option<Value>;
+	// null reads a null, if that is what comes next.
+	fn null(self) bool;
+	// text reads a string, if that is what comes next and it is well
+	// formed.
+	fn text(self) (string, bool);
+	// beginObject reads the start of an object, if one comes next.
+	fn beginObject(self) bool;
+	// key reads the next key of the object being read, up to its value
+	// (Item), or the object's end. first says no entry has been read
+	// yet. The key may share the document's memory.
+	fn key(self, first: bool) (string, Step);
+	// beginArray reads the start of an array, if one comes next.
+	fn beginArray(self) bool;
+	// more reports whether the array being read has another element
+	// (Item), reading the comma before it, or the array's end.
+	fn more(self, first: bool) Step;
+}
+
+// What a Source found where an array or object goes on or ends.
+pub enum Step {
+	// Another element, or entry.
+	Item,
+	// The end of the array or object.
+	End,
+	// Neither: the document isn't well formed.
+	Malformed,
+}
+
+// decodeFrom decodes the document src reads into a T, or returns None
+// when it doesn't fit, isn't well formed, or needs the whole value to
+// decide (an object naming a field twice): the caller then decodes the
+// parsed Value, which gives the same T or says what is wrong and where.
+pub fn decodeFrom<T any>(src: Source, opts: Options) Option<T> {
+	var out: T;
+	if pull(src, reflect.valueOf(&out).elem(), opts, 0) {
+		return Some(out);
+	}
+	return None;
+}
+
+// pull decodes the next value of src into v, which is the zero value of
+// its type; false is decodeFrom's None.
+fn pull(src: Source, v: reflect.Value, opts: Options, depth: int) bool {
+	if depth > 1000 {
+		return false;
+	}
+	val t = v.type();
+	match v.kind() {
+		reflect.Slice => {
+			if t == bytesType || !src.beginArray() {
+				return pullValue(src, v, opts);
+			}
+			v.set(reflect.makeSlice(t, 0, 0));
+			var n = 0;
+			for {
+				val step = src.more(n == 0);
+				if step != Step.Item {
+					return step == Step.End;
+				}
+				v.grow(1);
+				v.setLen(n + 1);
+				if !pull(src, v.index(n), opts, depth + 1) {
+					return false;
+				}
+				n++;
+			}
+		}
+		reflect.Array => {
+			if !src.beginArray() {
+				return pullValue(src, v, opts);
+			}
+			var n = 0;
+			for {
+				val step = src.more(n == 0);
+				if step != Step.Item {
+					return step == Step.End && n == v.len();
+				}
+				if n >= v.len() || !pull(src, v.index(n), opts, depth + 1) {
+					return false;
+				}
+				n++;
+			}
+		}
+		reflect.Map => {
+			if t.key().kind() != reflect.String || !src.beginObject() {
+				return pullValue(src, v, opts);
+			}
+			val m = reflect.makeMap(t);
+			var first = true;
+			for {
+				val name, step = src.key(first);
+				if step != Step.Item {
+					v.set(m);
+					return step == Step.End;
+				}
+				val k = strings.copyOf(name);
+				first = false;
+				val x = reflect.new(t.elem()).elem();
+				if !pull(src, x, opts, depth + 1) {
+					return false;
+				}
+				m.setMapIndex(reflect.valueOf(k).convert(t.key()), x);
+			}
+		}
+		reflect.String => {
+			val text, ok = src.text();
+			if ok {
+				v.setString(text);
+				return true;
+			}
+		}
+		reflect.Pointer => {
+			val p = reflect.new(t.elem());
+			if !pull(src, p.elem(), opts, depth + 1) {
+				return false;
+			}
+			v.set(p);
+			return true;
+		}
+		reflect.Struct => {
+			return pullStruct(src, v, opts, depth);
+		}
+		_ => {},
+	}
+	return pullValue(src, v, opts);
+}
+
+// pullValue decodes the next value of src into v by way of a Value.
+fn pullValue(src: Source, v: reflect.Value, opts: Options) bool {
+	if val Some(x) = src.value() {
+		return decodeInto(x, v, "", opts).isOk();
+	}
+	return false;
+}
+
+fn pullStruct(src: Source, v: reflect.Value, opts: Options, depth: int) bool {
+	val t = v.type();
+	val p = planOf(t, opts.format);
+	if p.kind == AsOption {
+		if src.null() {
+			return true; // None, the zero Option
+		}
+		val x = reflect.new(p.variants[1].types[0]).elem();
+		if !pull(src, x, opts, depth + 1) {
+			return false;
+		}
+		v.set(Gloss_enumMake(t, 1, [x]));
+		return true;
+	}
+	if p.kind != AsStruct || len(p.fields) > 64 || !src.beginObject() {
+		return pullValue(src, v, opts);
+	}
+	var seen: u64 = 0;
+	var first = true;
+	for {
+		val name, step = src.key(first);
+		if step == Step.Malformed {
+			return false;
+		}
+		if step == Step.End {
+			break;
+		}
+		val i = p.find(name);
+		first = false;
+		if i < 0 {
+			if opts.strict || src.value().isNone() {
+				return false;
+			}
+			continue;
+		}
+		if seen & (1 << u64(i)) != 0 {
+			return false; // named twice: the last one counts, as a Value has it
+		}
+		seen |= 1 << u64(i);
+		if !pull(src, v.fieldByIndex(p.fields[i].index), opts, depth + 1) {
+			return false;
+		}
+	}
+	for i, f in p.fields {
+		if seen & (1 << u64(i)) != 0 || f.optional {
+			continue;
+		}
+		if val Some(d) = f.defaultText {
+			if decodeInto(String(d), v.fieldByIndex(f.index), "", Options(format: opts.format, strict: opts.strict, fromText: true)).isErr() {
+				return false;
+			}
+			continue;
+		}
+		return false;
+	}
+	return true;
+}
+
+impl Plan {
+	// find returns the index of the field called name, or -1.
+	fn find(self, name: string) int {
+		if len(self.fields) <= 8 {
+			for i, f in self.fields {
+				if f.name == name {
+					return i;
+				}
+			}
+			return -1;
+		}
+		if val i, ok = self.byName[name]; ok {
+			return i;
+		}
+		return -1;
+	}
+}
+
 fn kindText(v: Value) string { return v.kind(); }
 
 fn decodeInto(value: Value, v: reflect.Value, path: string, opts: Options) Result<void, Error> {
 	val t = v.type();
-	match t {
+	val k = v.kind();
+	if k == reflect.Struct || k == reflect.Slice || k == reflect.I64 { match t {
 		_ if t == valueType => {
 			v.set(reflect.valueOf(value));
 			return Ok();
@@ -467,10 +905,10 @@ fn decodeInto(value: Value, v: reflect.Value, path: string, opts: Options) Resul
 			}
 			return Err(WrongType(path, "base64 text", kindText(value)));
 		}
-		_ if t == instantType || t == dateType || t == dateTimeType || t == timeOfDayType || t == zonedType || t == durationType || t == decimalType || t == bigIntType => {
+		_ if isSpecial(t) => {
 			return decodeSpecial(value, v, path);
 		}
-	}
+	} }
 	match v.kind() {
 		reflect.Bool => {
 			match value {
