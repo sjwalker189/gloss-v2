@@ -66,8 +66,10 @@ has it): each workload written the way Go would have it.
 | Tuples | 956 ns | 956 ns | 1.00 |
 
 Geometric mean 0.96. ExprBuild and ExprEval are a recursive enum against Go's
-interface of pointers, and the two furthest behind; why has not been
-looked into.
+interface of pointers, and the two furthest behind. An Expr is three
+words (a string or an int, and its variant), so the pair an Add holds
+is 48 bytes where Go's two interfaces are 32: building the tree makes
+the same 267 allocations, of 11.2 KB to Go's 7.5 KB.
 
 ## Compiling
 
@@ -82,6 +84,10 @@ looked into.
 | stdbench's tests: after an edit | 0.18 s | 0.25 s | 0.11 s |
 | stdbench's tests: functions in its object | 128 | 416 | |
 | stdbench and all it imports: functions compiled | 13,772 | 16,725 | |
+
+hello, world is larger for its debugging information alone: on macOS
+Gloss leaves DWARF as lldb and dsymutil read it (2.6 MB), where Go
+compresses it (0.7 MB). Its code and data are 1.85 MB to Go's 1.70 MB.
 
 A line of Gloss still costs about 1.2 times the CPU a line of Go does.
 Compiling cmd/glossc/unified, 84% of the time is the back end Gloss
