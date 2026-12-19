@@ -14,6 +14,7 @@
 package gcm;
 
 import "crypto/aes";
+import "crypto/internal/aeshw";
 import "crypto/internal/byteorder";
 import "crypto/subtle";
 
@@ -48,7 +49,18 @@ impl Error {
 // withKey returns AES-GCM with key, a 16-, 24- or 32-byte AES key.
 pub fn withKey(key: List<u8>) Result<Aead, Error> {
 	return match aes.withKey(key) {
-		Ok(c) => Ok(withCipher(c)),
+		Ok(c) => {
+			var g = withCipher(c);
+			if aeshw.supported() {
+				// The processor's instructions do the whole of it.
+				val rounds = len(key) / 4 + 6;
+				val hw = &Hardware(enc: make(List<u32>, aeshw.words(rounds)), table: []);
+				aeshw.expandKey(rounds, key, hw.enc, make(List<u32>, aeshw.words(rounds)));
+				aeshw.gcmInit(&hw.table, hw.enc);
+				g.hw = Some(hw);
+			}
+			Ok(g)
+		},
 		Err(KeySize(n)) => Err(Error.KeySize(n)),
 	};
 }
@@ -57,13 +69,22 @@ pub fn withKey(key: List<u8>) Result<Aead, Error> {
 pub fn withCipher(c: aes.Cipher) Aead {
 	var h: Array<u8, 16>;
 	c.encrypt(h[:], h[:]);
-	return Aead(cipher: c, key: ghashKey(h));
+	return Aead(cipher: c, key: ghashKey(h), hw: None);
 }
 
 // GCM with an AES key (from withKey or withCipher).
 pub struct Aead {
 	cipher: aes.Cipher,
 	key: GhashKey,
+	// hw is set when the processor's instructions do the work.
+	hw: ?*Hardware,
+}
+
+// What aeshw works with: the encryption round keys and the hash key, in
+// its form.
+struct Hardware {
+	enc: List<u32>,
+	table: aeshw.Gcm,
 }
 
 impl Aead {
@@ -93,6 +114,14 @@ impl Aead {
 		var counter = self.firstCounter(nonce);
 		var tagMask: Array<u8, 16>;
 		self.cipher.encrypt(tagMask[:], counter[:]);
+		if val Some(hw) = self.hw {
+			var tag: Array<u8, 16>;
+			aeshw.gcmData(&hw.table, aad, &tag);
+			aeshw.gcmEncrypt(&hw.table, ct, ct, &counter, &tag, hw.enc);
+			aeshw.gcmFinish(&hw.table, &tagMask, &tag, len(plaintext), len(aad));
+			copy(out[n + len(plaintext):], tag[:]);
+			return Ok(out);
+		}
 		inc32(&counter);
 		self.ctr(ct, ct, counter);
 		val tag = self.tag(ct, aad, tagMask);
@@ -116,6 +145,22 @@ impl Aead {
 		var counter = self.firstCounter(nonce);
 		var tagMask: Array<u8, 16>;
 		self.cipher.encrypt(tagMask[:], counter[:]);
+		if val Some(hw) = self.hw {
+			var tag: Array<u8, 16>;
+			aeshw.gcmData(&hw.table, aad, &tag);
+			val n = len(dst);
+			val out = append(dst, ...ct);
+			aeshw.gcmDecrypt(&hw.table, out[n:], out[n:], &counter, &tag, hw.enc);
+			aeshw.gcmFinish(&hw.table, &tagMask, &tag, len(ct), len(aad));
+			if !subtle.equal(tag[:], sealed[len(ct):]) {
+				// Nothing of a message that isn't authentic is let out.
+				for i in len(ct) {
+					out[n + i] = 0;
+				}
+				return Err(Auth);
+			}
+			return Ok(out);
+		}
 		inc32(&counter);
 		val want = self.tag(ct, aad, tagMask);
 		if !subtle.equal(want[:], sealed[len(ct):]) {
