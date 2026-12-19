@@ -119,139 +119,144 @@ fn suspendG(gp: *g) suspendGState {
 	var asyncGen: u32;
 	var nextPreemptM: i64;
 	for var i = 0; ; i++ {
-		switch var s = readgstatus(gp); s {
-		default:
-			if s & _Gscan != 0 {
-				// Someone else is suspending it. Wait
-				// for them to finish.
-				//
-				// TODO: It would be nicer if we could
-				// coalesce suspends.
-				break;
-			}
+		sw: {
+			{
+				var s = readgstatus(gp);
+				match s {
+					_Gdead | _Gdeadextra => {
+						// Nothing to suspend.
+						//
+						// preemptStop may need to be cleared, but
+						// doing that here could race with goroutine
+						// reuse. Instead, goexit0 clears it.
+						return suspendGState(dead: true);
+					}
+					_Gcopystack => {}
+					// The stack is being copied. We need to wait
+					// until this is done.
+					_Gpreempted => {
+						// We (or someone else) suspended the G. Claim
+						// ownership of it by transitioning it to
+						// _Gwaiting.
+						if !casGFromPreempted(gp, _Gpreempted, _Gwaiting) {
+							break sw;
+						}
 
-			dumpgstatus(gp);
-			throw("invalid g status");
+						// We stopped the G, so we have to ready it later.
+						stopped = true;
 
-		case _Gdead, _Gdeadextra:
-			// Nothing to suspend.
-			//
-			// preemptStop may need to be cleared, but
-			// doing that here could race with goroutine
-			// reuse. Instead, goexit0 clears it.
-			return suspendGState(dead: true);
+						s = _Gwaiting;
+						if !castogscanstatus(gp, s, s | _Gscan) {
+							break sw;
+						}
 
-		case _Gcopystack:
-		// The stack is being copied. We need to wait
-		// until this is done.
+						// Clear the preemption request. It's safe to
+						// reset the stack guard because we hold the
+						// _Gscan bit and thus own the stack.
+						gp.preemptStop = false;
+						gp.preempt = false;
+						gp.stackguard0 = gp.stack.lo + stackGuard;
 
-		case _Gpreempted:
-			// We (or someone else) suspended the G. Claim
-			// ownership of it by transitioning it to
-			// _Gwaiting.
-			if !casGFromPreempted(gp, _Gpreempted, _Gwaiting) {
-				break;
-			}
+						// The goroutine was already at a safe-point
+						// and we've now locked that in.
+						//
+						// TODO: It would be much better if we didn't
+						// leave it in _Gscan, but instead gently
+						// prevented its scheduling until resumption.
+						// Maybe we only use this to bump a suspended
+						// count and the scheduler skips suspended
+						// goroutines? That wouldn't be enough for
+						// {_Gsyscall,_Gwaiting} -> _Grunning. Maybe
+						// for all those transitions we need to check
+						// suspended and deschedule?
+						return suspendGState(g: gp, stopped: stopped);
+					}
+					_Grunnable | _Gsyscall | _Gwaiting | _Gleaked => {
+						// Claim goroutine by setting scan bit.
+						// This may race with execution or readying of gp.
+						// The scan bit keeps it from transition state.
+						if !castogscanstatus(gp, s, s | _Gscan) {
+							break sw;
+						}
 
-			// We stopped the G, so we have to ready it later.
-			stopped = true;
+						// Clear the preemption request. It's safe to
+						// reset the stack guard because we hold the
+						// _Gscan bit and thus own the stack.
+						gp.preemptStop = false;
+						gp.preempt = false;
+						gp.stackguard0 = gp.stack.lo + stackGuard;
 
-			s = _Gwaiting;
-			if !castogscanstatus(gp, s, s | _Gscan) {
-				break;
-			}
+						// The goroutine was already at a safe-point
+						// and we've now locked that in.
+						//
+						// TODO: It would be much better if we didn't
+						// leave it in _Gscan, but instead gently
+						// prevented its scheduling until resumption.
+						// Maybe we only use this to bump a suspended
+						// count and the scheduler skips suspended
+						// goroutines? That wouldn't be enough for
+						// {_Gsyscall,_Gwaiting} -> _Grunning. Maybe
+						// for all those transitions we need to check
+						// suspended and deschedule?
+						return suspendGState(g: gp, stopped: stopped);
+					}
+					_Grunning => {
+						// Optimization: if there is already a pending preemption request
+						// (from the previous loop iteration), don't bother with the atomics.
+						if gp.preemptStop && gp.preempt && gp.stackguard0 == stackPreempt && gp.runsOn(asyncM) && asyncM.preemptGen.Load() == asyncGen {
+							break sw;
+						}
 
-			// Clear the preemption request. It's safe to
-			// reset the stack guard because we hold the
-			// _Gscan bit and thus own the stack.
-			gp.preemptStop = false;
-			gp.preempt = false;
-			gp.stackguard0 = gp.stack.lo + stackGuard;
+						// Temporarily block state transitions.
+						if !castogscanstatus(gp, _Grunning, _Gscanrunning) {
+							break sw;
+						}
 
-			// The goroutine was already at a safe-point
-			// and we've now locked that in.
-			//
-			// TODO: It would be much better if we didn't
-			// leave it in _Gscan, but instead gently
-			// prevented its scheduling until resumption.
-			// Maybe we only use this to bump a suspended
-			// count and the scheduler skips suspended
-			// goroutines? That wouldn't be enough for
-			// {_Gsyscall,_Gwaiting} -> _Grunning. Maybe
-			// for all those transitions we need to check
-			// suspended and deschedule?
-			return suspendGState(g: gp, stopped: stopped);
+						// Request synchronous preemption.
+						gp.preemptStop = true;
+						gp.preempt = true;
+						gp.stackguard0 = stackPreempt;
 
-		case _Grunnable, _Gsyscall, _Gwaiting, _Gleaked:
-			// Claim goroutine by setting scan bit.
-			// This may race with execution or readying of gp.
-			// The scan bit keeps it from transition state.
-			if !castogscanstatus(gp, s, s | _Gscan) {
-				break;
-			}
+						// Prepare for asynchronous preemption.
+						val asyncM2 = gp.mp();
+						val asyncGen2 = asyncM2.preemptGen.Load();
+						val needAsync = asyncM != asyncM2 || asyncGen != asyncGen2;
+						asyncM = asyncM2;
+						asyncGen = asyncGen2;
 
-			// Clear the preemption request. It's safe to
-			// reset the stack guard because we hold the
-			// _Gscan bit and thus own the stack.
-			gp.preemptStop = false;
-			gp.preempt = false;
-			gp.stackguard0 = gp.stack.lo + stackGuard;
+						casfrom_Gscanstatus(gp, _Gscanrunning, _Grunning);
 
-			// The goroutine was already at a safe-point
-			// and we've now locked that in.
-			//
-			// TODO: It would be much better if we didn't
-			// leave it in _Gscan, but instead gently
-			// prevented its scheduling until resumption.
-			// Maybe we only use this to bump a suspended
-			// count and the scheduler skips suspended
-			// goroutines? That wouldn't be enough for
-			// {_Gsyscall,_Gwaiting} -> _Grunning. Maybe
-			// for all those transitions we need to check
-			// suspended and deschedule?
-			return suspendGState(g: gp, stopped: stopped);
+						// Send asynchronous preemption. We do this
+						// after CASing the G back to _Grunning
+						// because preemptM may be synchronous and we
+						// don't want to catch the G just spinning on
+						// its status.
+						if preemptMSupported && debug.asyncpreemptoff == 0 && needAsync {
+							// Rate limit preemptM calls. This is
+							// particularly important on Windows
+							// where preemptM is actually
+							// synchronous and the spin loop here
+							// can lead to live-lock.
+							val now = nanotime();
+							if now >= nextPreemptM {
+								nextPreemptM = now + yieldDelay / 2;
+								preemptM(asyncM);
+							}
+						}
+					}
+					_ => {
+						if s & _Gscan != 0 {
+							// Someone else is suspending it. Wait
+							// for them to finish.
+							//
+							// TODO: It would be nicer if we could
+							// coalesce suspends.
+							break sw;
+						}
 
-		case _Grunning:
-			// Optimization: if there is already a pending preemption request
-			// (from the previous loop iteration), don't bother with the atomics.
-			if gp.preemptStop && gp.preempt && gp.stackguard0 == stackPreempt && gp.runsOn(asyncM) && asyncM.preemptGen.Load() == asyncGen {
-				break;
-			}
-
-			// Temporarily block state transitions.
-			if !castogscanstatus(gp, _Grunning, _Gscanrunning) {
-				break;
-			}
-
-			// Request synchronous preemption.
-			gp.preemptStop = true;
-			gp.preempt = true;
-			gp.stackguard0 = stackPreempt;
-
-			// Prepare for asynchronous preemption.
-			val asyncM2 = gp.mp();
-			val asyncGen2 = asyncM2.preemptGen.Load();
-			val needAsync = asyncM != asyncM2 || asyncGen != asyncGen2;
-			asyncM = asyncM2;
-			asyncGen = asyncGen2;
-
-			casfrom_Gscanstatus(gp, _Gscanrunning, _Grunning);
-
-			// Send asynchronous preemption. We do this
-			// after CASing the G back to _Grunning
-			// because preemptM may be synchronous and we
-			// don't want to catch the G just spinning on
-			// its status.
-			if preemptMSupported && debug.asyncpreemptoff == 0 && needAsync {
-				// Rate limit preemptM calls. This is
-				// particularly important on Windows
-				// where preemptM is actually
-				// synchronous and the spin loop here
-				// can lead to live-lock.
-				val now = nanotime();
-				if now >= nextPreemptM {
-					nextPreemptM = now + yieldDelay / 2;
-					preemptM(asyncM);
+						dumpgstatus(gp);
+						throw("invalid g status");
+					}
 				}
 			}
 		}
@@ -284,16 +289,15 @@ fn resumeG(state: suspendGState) {
 	}
 
 	val gp = state.g;
-	switch val s = readgstatus(gp); s {
-	default:
-		dumpgstatus(gp);
-		throw("unexpected g status");
-
-	case _Grunnable | _Gscan,
-		_Gwaiting | _Gscan,
-		_Gleaked | _Gscan,
-		_Gsyscall | _Gscan:
-		casfrom_Gscanstatus(gp, s, s &^ _Gscan);
+	{
+		val s = readgstatus(gp);
+		match s {
+			_ if s == (_Grunnable | _Gscan) || s == (_Gwaiting | _Gscan) || s == (_Gleaked | _Gscan) || s == (_Gsyscall | _Gscan) => casfrom_Gscanstatus(gp, s, s &^ _Gscan),
+			_ => {
+				dumpgstatus(gp);
+				throw("unexpected g status");
+			}
+		}
 	}
 
 	if state.stopped {
@@ -500,17 +504,20 @@ fn isAsyncSafePoint(gp: *g, pc: uintptr, sp: uintptr, lr: uintptr) (bool, uintpt
 		// in incrementally.
 		return false, 0;
 	}
-	switch up {
-	case abi.UnsafePointRestart1, abi.UnsafePointRestart2:
-		// Restartable instruction sequence. Back off PC to
-		// the start PC.
-		if startpc == 0 || startpc > pc || pc - startpc > 20 {
-			throw("bad restart PC");
+	match up {
+		abi.UnsafePointRestart1 | abi.UnsafePointRestart2 => {
+			// Restartable instruction sequence. Back off PC to
+			// the start PC.
+			if startpc == 0 || startpc > pc || pc - startpc > 20 {
+				throw("bad restart PC");
+			}
+			return true, startpc;
 		}
-		return true, startpc;
-	case abi.UnsafePointRestartAtEntry:
-		// Restart from the function entry at resumption.
-		return true, f.entry();
+		abi.UnsafePointRestartAtEntry => {
+			// Restart from the function entry at resumption.
+			return true, f.entry();
+		}
+		_ => {},
 	}
 	return true, pc;
 }
