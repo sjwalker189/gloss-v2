@@ -467,9 +467,32 @@
   operand: (type_instantiation_expression)
   field: (field_identifier) @constructor)
 
-; self as a method's result type, mut fn set() self
+; self as a method's result type, fn set(&self) self
 ((type_identifier) @type.builtin
   (#eq? @type.builtin "self"))
+
+; Self, the type of an impl block
+((type_identifier) @type.builtin
+  (#eq? @type.builtin "Self"))
+
+((identifier) @type.builtin
+  (#eq? @type.builtin "Self"))
+
+; fn m(self): the receiver, which parses as a parameter of type self
+(parameter_declaration
+  type: (type_identifier) @variable.builtin
+  (#eq? @variable.builtin "self"))
+
+; User.new(...): a static function
+(call_expression
+  function: (selector_expression
+    operand: (identifier) @type
+    field: (field_identifier) @function.call)
+  (#match? @type "^[A-Z]"))
+
+; impl Shape for Square
+(extend_declaration
+  "for" @keyword)
 
 ; Elements
 (element_open name: (_) @tag)
