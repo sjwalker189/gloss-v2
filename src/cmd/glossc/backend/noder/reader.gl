@@ -375,6 +375,9 @@ impl PkgReader {
 					name.Func.setDupok(true);
 					if r.dict.shaped {
 						setType(name, shapeSig(name.Func, r.dict));
+					} else if sel == nil && self.wantsMono(r.dict, 3) {
+						r.dict.mono = true;
+						monoFuncs[name] = true;
 					} else {
 						todoDicts = append(todoDicts, fn() {
 							r.dict.shapedObj = self.objIdx(idx, implicits, explicits, true).(*ir.Name);
@@ -623,7 +626,53 @@ impl PkgReader {
 
 		return self.dictNameOf(dict);
 	}
+
+	// wantsMono reports whether the generic function of dict, which
+	// holds its type arguments themselves, is to be compiled for them
+	// and not once for their shapes: whether it calls a method of a type
+	// parameter, or a generic function that does (depth calls down).
+	//
+	// A function compiled for a shape finds such a method in its
+	// dictionary and calls it through a pointer: 5 times the direct
+	// call's cost in a loop over a List<Vec>, as it can't be inlined
+	// (misc/gloss/perf/zerocost, Constraint). Compiled for Vec, the call
+	// is of Vec's method by name. Functions that only move their T's
+	// about, or use its operators, are as fast shared, and stay so.
+	fn wantsMono(&self, dict: *ReaderDict, depth: int) bool {
+		if len(dict.typeParamMethodExprs) > 0 {
+			return true;
+		}
+		if depth == 0 {
+			return false;
+		}
+		for info in dict.subdicts {
+			if self.calleeWantsMono(info.idx, dict.targs, self.typListIdx(info.explicits, dict), depth - 1) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	fn calleeWantsMono(&self, idx: Index, implicits: List<*types.Type>, explicits: List<*types.Type>, depth: int) bool {
+		val rname = self.newReader(pkgbits.sectionName, idx, pkgbits.syncObject1);
+		val _, sym = rname.qualifiedIdent();
+		val tag = pkgbits.CodeObj(rname.code(pkgbits.syncCodeObj));
+		if tag == pkgbits.objStub {
+			val pri, ok = objReader[sym];
+			return ok && pri.pr.calleeWantsMono(pri.idx, nil, explicits, depth);
+		}
+		if tag != pkgbits.objFunc {
+			return false;
+		}
+		val dict, err = self.objDictIdx(sym, idx, implicits, explicits, false);
+		return err == nil && !dict.shaped && self.wantsMono(dict, depth);
+	}
 }
+
+// monoFuncs holds the instances of generic functions that have their
+// own bodies (ReaderDict.mono): a call of one is of it, with no
+// dictionary.
+var monoFuncs = Map<*ir.Name, bool>({});
 
 fn newPkgReader(pr: pkgbits.PkgDecoder) *PkgReader {
 	val pr_ = pr;
@@ -1261,7 +1310,7 @@ impl Reader {
 	fn funcBody(&self, fn_: *ir.Func) {
 		self.curfn = fn_;
 		self.closureVars = fn_.closureVars;
-		if len(self.closureVars) != 0 && self.hasTypeParams() {
+		if len(self.closureVars) != 0 && self.hasTypeParams() && !self.dict.mono {
 			self.dictParam = self.closureVars[len(self.closureVars) - 1]; // dictParam is last; see reader.funcLit
 		}
 
@@ -1297,7 +1346,7 @@ impl Reader {
 
 		// If this function has type parameters and isn't shaped, then we
 		// just tail call its corresponding shaped variant.
-		if self.hasTypeParams() && !self.dict.shaped {
+		if self.hasTypeParams() && !self.dict.shaped && !self.dict.mono {
 			self.callShaped(pos);
 			return true;
 		}
@@ -2238,7 +2287,9 @@ impl Reader {
 						val pos = self.pos();
 						val _, shapedFn, dictPtr = self.funcInst(pos);
 						fun = shapedFn;
-						args.append(dictPtr);
+						if dictPtr != nil {
+							args.append(dictPtr);
+						}
 					} else {
 						fun = self.expr();
 					}
@@ -2510,25 +2561,33 @@ impl Reader {
 			implicits = self.dict.targs;
 		}
 
+		var info: ObjInfo;
 		if self.bool() { // dynamic subdictionary
 			val idx = self.len();
-			val info = self.dict.subdicts[idx];
-			val explicits = self.p.typListIdx(info.explicits, self.dict);
+			info = self.dict.subdicts[idx];
+			if !self.dict.mono {
+				val explicits = self.p.typListIdx(info.explicits, self.dict);
 
-			baseFn = self.p.objIdx(info.idx, implicits, explicits, true).(*ir.Name);
+				baseFn = self.p.objIdx(info.idx, implicits, explicits, true).(*ir.Name);
 
-			// TODO(mdempsky): Is there a more robust way to get the
-			// dictionary pointer type here?
-			val dictPtrType = baseFn.Type().param(0).Type;
-			dictPtr = typecheck.expr(ir.newConvExpr(pos, ir.oconvnop, dictPtrType, self.dictWord(pos, self.dict.subdictsOffset() + idx)));
+				// TODO(mdempsky): Is there a more robust way to get the
+				// dictionary pointer type here?
+				val dictPtrType = baseFn.Type().param(0).Type;
+				dictPtr = typecheck.expr(ir.newConvExpr(pos, ir.oconvnop, dictPtrType, self.dictWord(pos, self.dict.subdictsOffset() + idx)));
 
-			return;
+				return;
+			}
+			// The type arguments are known here: as below.
+		} else {
+			info = self.objInfo();
 		}
-
-		val info = self.objInfo();
 		val explicits = self.p.typListIdx(info.explicits, self.dict);
 
 		wrapperFn = self.p.objIdx(info.idx, implicits, explicits, false).(*ir.Name);
+		if monoFuncs[wrapperFn.(*ir.Name)] {
+			// It has its own body, and no dictionary.
+			return wrapperFn, wrapperFn, nil;
+		}
 		baseFn = self.p.objIdx(info.idx, implicits, explicits, true).(*ir.Name);
 
 		val dictName = self.p.objDictName(info.idx, implicits, explicits);
@@ -2744,6 +2803,11 @@ impl Reader {
 
 		if self.bool() { // type parameter method expression
 			val idx = self.len();
+			if self.dict.mono {
+				// The type parameter is its argument here: the method by name.
+				val fn_ = typecheck.newMethodExpr(pos, recv, sym);
+				return fn_, fn_, nil;
+			}
 			val word = self.dictWord(pos, self.dict.typeParamMethodExprsOffset() + idx);
 
 			// TODO(mdempsky): If the type parameter was instantiated with an
@@ -2759,24 +2823,31 @@ impl Reader {
 			return fn_, fn_, nil;
 		}
 
+		var info: ObjInfo;
+		var known = false;
 		if self.bool() { // dynamic subdictionary
 			val idx = self.len();
-			val info = self.dict.subdicts[idx];
-			val explicits = self.p.typListIdx(info.explicits, self.dict);
+			info = self.dict.subdicts[idx];
+			if !self.dict.mono {
+				val explicits = self.p.typListIdx(info.explicits, self.dict);
 
-			val shapedObj = self.p.objIdx(info.idx, nil, explicits, true).(*ir.Name);
-			val shapedFn = shapedMethodExpr(pos, shapedObj, sym);
+				val shapedObj = self.p.objIdx(info.idx, nil, explicits, true).(*ir.Name);
+				val shapedFn = shapedMethodExpr(pos, shapedObj, sym);
 
-			// TODO(mdempsky): Is there a more robust way to get the
-			// dictionary pointer type here?
-			val dictPtrType = shapedFn.Type().param(1).Type;
-			val dictPtr = typecheck.expr(ir.newConvExpr(pos, ir.oconvnop, dictPtrType, self.dictWord(pos, self.dict.subdictsOffset() + idx)));
+				// TODO(mdempsky): Is there a more robust way to get the
+				// dictionary pointer type here?
+				val dictPtrType = shapedFn.Type().param(1).Type;
+				val dictPtr = typecheck.expr(ir.newConvExpr(pos, ir.oconvnop, dictPtrType, self.dictWord(pos, self.dict.subdictsOffset() + idx)));
 
-			return nil, shapedFn, dictPtr;
+				return nil, shapedFn, dictPtr;
+			}
+			known = true; // the type arguments are known here: as below
 		}
 
-		if self.bool() { // static dictionary
-			val info = self.objInfo();
+		if known || self.bool() { // static dictionary
+			if !known {
+				info = self.objInfo();
+			}
 			val explicits = self.p.typListIdx(info.explicits, self.dict);
 
 			val shapedObj = self.p.objIdx(info.idx, nil, explicits, true).(*ir.Name);
@@ -3112,6 +3183,10 @@ impl Reader {
 			val idx = self.len();
 			val info = self.dict.rtypes[idx];
 			typ = self.p.typIdx(info, self.dict, true);
+			if self.dict.mono {
+				rtype = reflectdata.typePtrAt(pos, typ);
+				return;
+			}
 			rtype = self.rttiWord(pos, self.dict.rtypesOffset() + idx);
 			return;
 		}
@@ -3125,6 +3200,9 @@ impl Reader {
 	fn varDictIndex(&self, name: *ir.Name) {
 		if self.bool() {
 			val idx = 1 + self.dict.rtypesOffset() + self.len();
+			if self.dict.mono {
+				return; // its type is the type itself
+			}
 			if int(u16(idx)) != idx {
 				base.fatalfAt(name.pos(), "DictIndex overflow for %v: %v", name, idx);
 			}
@@ -3150,7 +3228,7 @@ impl Reader {
 		}
 
 		if !typ.isInterface() && iface.isInterface() && !iface.isEmptyInterface() {
-			if idx >= 0 {
+			if idx >= 0 && !self.dict.mono {
 				itab = self.rttiWord(pos, self.dict.itabsOffset() + idx);
 			} else {
 				base.assertfAt(!typ.hasShape(), pos, "%v is a shape type", typ);
@@ -3504,6 +3582,12 @@ impl Reader {
 // dictionaries.
 struct ReaderDict {
 	shaped: bool, // whether this is a shaped dictionary
+
+	// mono is whether this is the dictionary of a function compiled for
+	// its type arguments themselves and not for their shapes: its body
+	// is read with what the runtime dictionary would hold written in
+	// (see PkgReader.wantsMono).
+	mono: bool,
 
 	// baseSym is the symbol for the object this dictionary belongs to.
 	// If the object is an instantiated function or defined type, then
@@ -3955,7 +4039,7 @@ fn unifiedInlineCall(callerfn: *ir.Func, call: *ir.CallExpr, fn_: *ir.Func, inlI
 		}
 		r.closureVars[i] = cv.outer;
 	}
-	if len(r.closureVars) != 0 && r.hasTypeParams() {
+	if len(r.closureVars) != 0 && r.hasTypeParams() && !r.dict.mono {
 		r.dictParam = r.closureVars[len(r.closureVars) - 1]; // dictParam is last; see reader.funcLit
 	}
 
